@@ -318,6 +318,9 @@ re-export of the runtime-agnostic concurrency wrapper. No axum/tokio, no HTTP.
   `TimeTravelConfig`) — the SAME `fork → update → publish` + generation-pinning model
   `sparq-server` wraps behind its endpoint. A reader `ring.current()` pins an
   immutable snapshot; the writer publishes new generations without blocking readers.
+  `GraphApplier::dropping_unused_terms()` lets the writer drop terms that no triple uses any
+  more, which renumbers the others: only without an index that follows the term ids from one
+  generation to the next.
 - **Stability — API tier-1 (proposed-stable):** the proposed semver-stable embedding
   surface in the [API stability & deprecation policy](../../docs/api-stability.md), but
   **NOT yet frozen** — the formal freeze is the maintainer's to ratify on #1248 / #1346
@@ -968,7 +971,8 @@ entry, never as an empty commit. The relay runs **off the writer thread** (a bro
 the relay, never commits), and feeding `delivered_through_seq()` into
 `RetentionPolicy::acked_through_seq` keeps retention from trimming past it (a trimmed watermark
 fails the pump closed). One in-tree sink ships — `NatsSink` (core NATS over plain TCP, std-only,
-**no TLS**). There is deliberately **no in-tree Kafka client**: Kafka (and TLS/SASL/retries) is
+**no TLS**). After an error it sends nothing more: connect again and replace it through
+`BrokerRelay::sink_mut`. There is deliberately **no in-tree Kafka client**: Kafka (and TLS/SASL/retries) is
 reached by implementing `ChangeSink` over the host's own client, so no broker client and no async
 runtime enter the library-first crate. Payloads are plaintext, unsigned JSON — same boundary as the
 backup family — so pointing a relay at a broker is a data-egress decision.
@@ -1745,6 +1749,8 @@ env overrides the default.
 | `--query-timeout SECS` | `SPARQ_QUERY_TIMEOUT` | `30` (`0`=off) | per-request timeout → `503` |
 | `--update-where-timeout SECS` | `SPARQ_UPDATE_WHERE_TIMEOUT` | unset (`0`/unset = use `--query-timeout`) | **separate, typically-SHORTER writer-side WHERE deadline for SPARQL UPDATE** — bounds writer-queue **head-of-line blocking** from a slow update (the single sequenced writer is released within this window instead of holding it for the full read timeout); the update WHERE budget is `min(query_timeout, update_where_timeout)` → slow update `503` (`sq-nulp`) |
 | `--no-adaptive-commit` | `SPARQ_ADAPTIVE_COMMIT` (`0` disables) | adaptive **on** | **adaptive group-commit**: a serial interactive client commits in engine-time (µs) instead of paying a fixed group-commit window; concurrent load still batches. Pure latency change — FIFO/atomicity/durability unchanged. `--no-adaptive-commit` restores the always-windowed writer (`sq-p7kk5`) |
+| `--persist-compact-bytes N` | `SPARQ_PERSIST_COMPACT_BYTES` | `268435456` (`0`=never) | with `--persist`: compact the store in the background when its logs have N bytes and a quarter of the size of the rest; see "The store compacts itself" |
+| `--persist-in-files-bytes N` | `SPARQ_PERSIST_IN_FILES_BYTES` | `4294967296` | with `--persist`: a store of N bytes or more stays in its files; updates bring a smaller one into memory; see "A large store stays in its files" |
 | `--max-body-bytes N` | `SPARQ_MAX_BODY_BYTES` | `1048576` | body cap → `413` |
 | `--max-concurrent N` | `SPARQ_MAX_CONCURRENT` | `32` | in-flight cap, load-shed → `429` |
 | `--stale-stream-timeout SECS` | `SPARQ_STALE_STREAM_TIMEOUT` | `60` (`0`=off) | **paused readers during writes**: how long the client of a streamed JSON SELECT too large to buffer may accept no bytes while its stream keeps a superseded store generation in memory; any progress restarts it. Exceeded without a free permit → truncated with reason `snapshot-pressure`; see "Slow readers and old generations" |
@@ -2224,6 +2230,27 @@ identities and resource IRIs by design (see the privacy-boundary note above).
   published snapshot, and a recovered write is durable across a restart — covered for a transient
   burst, a permanent jam, AND (sq-bif.14) an INTERLEAVED recover→fail→recover sequence whose final
   durable set is exactly the successful writes (no refused write resurrects).
+- **The store compacts itself.** Every update makes the logs of a `--persist` store longer, and a
+  restart reads them again. When they reach `--persist-compact-bytes` (256 MiB) and a quarter of
+  the size of the rest, the server writes a new base beside the old one and swaps it in, while it
+  serves queries and takes updates; only the start and the swap run between two updates. It looks
+  once a minute, or less often if that takes long because of many named graphs. The volume needs
+  room for the whole store again: with less, or after another failure, the server logs a warning,
+  keeps the logs and tries again after an hour. `0` leaves compaction to `/admin/compact`, and is
+  the default on Windows, which doesn't let `DIR` be replaced while its files are served. This
+  does not replace `/admin/compact` for erasure: deleted values can stay in the dictionary on disk.
+- **Values that change all the time take no more and more memory.** A value that no triple has any
+  more stays in the dictionary at first. When such values are more than half of the dictionary, the
+  next fold of the changes in memory drops them, and the next compaction leaves them out of the new
+  base. A store that is served from its files (see below) keeps them until `/admin/compact`.
+- **A large store stays in its files.** Queries read a `--persist` store from its files, and the
+  operating system keeps in memory what they need. New changes are held in memory. Every few
+  thousand changes the server folds them into the indexes: for a store below
+  `--persist-in-files-bytes` (4 GiB) in memory, which then holds a copy of the whole store, and
+  for a larger one in the files, by the compaction in the background. That one also starts at
+  about a million changes, however short the logs are. A lower limit saves memory, but every
+  compaction writes the whole store anew, and until then each commit copies the changes in
+  memory. Without the compaction (`--persist-compact-bytes 0`) every store gets into memory.
 - **Durable UPDATE journals include named-graph existence.** One committed frame records
   inserts, deletes, creates and drops in order. Recovery supports both the previous data-only
   journal and the current operation format. A failed journal materialization or indeterminate
@@ -2256,8 +2283,8 @@ identities and resource IRIs by design (see the privacy-boundary note above).
   that same lock (`Graph::restore_in_place`, `Graph::vacuum`), and a swap renames `DIR`, so it
   needs `DIR.lock`: with `--persist` at a volume root on a read-only root filesystem (`/data`,
   whose `DIR.lock` would go in `/`) the server starts and keeps one writer through the inside
-  lock, but those two endpoints are refused with an error naming the parent; point `--persist`
-  at a subdirectory (`/data/store`) to have both. Never delete either lock file as stale while
+  lock, but those two endpoints are refused with an error naming the parent, and the logs are not
+  compacted; point `--persist` at a subdirectory (`/data/store`) to have all of it. Never delete either lock file as stale while
   `DIR` may be in use.
 - **Online backup/restore — opt-in `backup` feature (default OFF).** Build with
   `--features backup` to mount the WRITE-gated, POST-only `/admin/backup` (stream a

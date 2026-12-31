@@ -50,8 +50,8 @@ backup = ["sparq-engine/serialize-rdf"]
 # streams onward) — not just an in-memory broadcast. The serving core (ring + sequenced
 # writer) is fully buildable WITHOUT it: the `change_stream` module is `#[cfg]`-stripped, so
 # a build without the feature is byte-identical to before. It is a LEAN feature: like
-# `backup`, it adds NO new external dependency (the change-set is the same N-Quads quad-set
-# diff via sparq-engine's dependency-free `serialize-rdf`; the digest reuses `backup`'s
+# `backup`, it adds NO new external dependency (the change-set comes from
+# sparq-core's `Graph::changes_since`; the digest reuses `backup`'s
 # self-contained FNV-1a; framing/IO is std-only). No HTTP, no async runtime (library-first
 # §6.1). sparq-server's `GET /streams` HTTP poll endpoint is a SEPARATE later opt-in.
 change-stream = ["sparq-engine/serialize-rdf"]

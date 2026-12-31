@@ -18,6 +18,8 @@
 //!   O(graph). (The very first fork of a freshly loaded flat graph pays a
 //!   one-time O(n) dictionary/cache freeze to mint the shared base; every later
 //!   generation is cheap, and compaction re-freezes, so the cost never recurs.)
+//!   Named graphs that a commit leaves alone are shared with the generation before it, and
+//!   compaction passes over them too.
 //! - [`apply`](ApplyUpdates::apply) is the unchanged T17 delta-overlay path
 //!   (`update_in_place`, measured 17 µs/update §4.3).
 //! - [`seal`](ApplyUpdates::seal) carries the **compaction policy**: published
@@ -29,7 +31,11 @@
 //!   [`DEFAULT_COMPACT_THRESHOLD`]), seal folds it flat via [`Graph::compact`]
 //!   — the old O(graph) cost, now amortised over the ~threshold/batch-size
 //!   commits between compactions instead of paid on EVERY commit, and bounding
-//!   both the merge-on-read overhead and the per-fork delta copy.
+//!   both the merge-on-read overhead and the per-fork delta copy. `compact` keeps every term
+//!   that a generation ever had; an applier made with
+//!   [`dropping_unused_terms`](GraphApplier::dropping_unused_terms) uses [`Graph::vacuum`]
+//!   instead when more than half of the terms are unused. It counts them only when the
+//!   dictionary is twice as large as after the last count.
 //!
 //! A compaction failure (impossible for the in-memory graphs this path serves —
 //! `compact` only errs on directory-backed I/O) publishes the un-compacted
@@ -56,17 +62,61 @@ pub const DEFAULT_COMPACT_THRESHOLD: usize = 16_384;
 
 /// The production [`ApplyUpdates`]: `Graph` snapshots, SPARQL Update strings.
 /// See the module docs for the structural-fork design and the compaction policy.
-#[derive(Debug)]
+#[derive(Debug, Default)]
 pub struct GraphApplier {
+    folds: Folds,
+}
+
+/// The compaction policy of both appliers (module docs).
+#[derive(Debug)]
+struct Folds {
     /// Fold the working copy's pending delta flat when it reaches this size
     /// (entries; see [`Graph::pending_delta_len`]).
     compact_threshold: usize,
+    drops_unused_terms: bool,
+    /// How many terms the dictionaries hold when the unused ones are counted next: twice as many
+    /// as after the last time, so that counting costs little for each term that was added.
+    count_unused_from: Option<usize>,
 }
 
-impl Default for GraphApplier {
+impl Default for Folds {
     fn default() -> Self {
-        GraphApplier {
-            compact_threshold: DEFAULT_COMPACT_THRESHOLD,
+        Self::at(DEFAULT_COMPACT_THRESHOLD)
+    }
+}
+
+impl Folds {
+    fn at(threshold: usize) -> Self {
+        Self {
+            compact_threshold: threshold.max(1),
+            drops_unused_terms: false,
+            count_unused_from: None,
+        }
+    }
+
+    /// Fold the pending delta flat once it reaches the threshold, so overlay
+    /// merge-on-read cost and per-fork delta copies stay bounded while the O(graph)
+    /// fold runs only once per ~threshold/batch commits.
+    ///
+    /// In-memory compaction cannot fail; a (directory-backed) failure publishes the
+    /// correct-but-uncompacted copy and retries next seal.
+    fn fold_if_due(&mut self, working: &mut Graph) {
+        if self.drops_unused_terms && self.count_unused_from.is_none() {
+            self.count_unused_from = Some(2 * working.stored_terms());
+        }
+        if working.pending_delta_len() < self.compact_threshold {
+            return;
+        }
+        let count = self
+            .count_unused_from
+            .is_some_and(|from| working.stored_terms() >= from);
+        let _ = if count && working.unused_terms() > working.stored_terms() / 2 {
+            working.vacuum()
+        } else {
+            working.compact()
+        };
+        if count {
+            self.count_unused_from = Some(2 * working.stored_terms());
         }
     }
 }
@@ -81,8 +131,21 @@ impl GraphApplier {
     /// (values below 1 are treated as 1 — compact after every batch).
     pub fn with_compact_threshold(threshold: usize) -> Self {
         GraphApplier {
-            compact_threshold: threshold.max(1),
+            folds: Folds::at(threshold),
         }
+    }
+
+    /// Let a fold also drop the terms that no triple uses any more, once they are most of the
+    /// terms. Without this, the memory of a graph whose values change all the time grows with
+    /// every new value.
+    ///
+    /// **Such a fold gives the other terms new ids.** Don't use it with an index that is kept
+    /// up to date from one generation to the next and holds ids, such as `sparq_text::TextIndex`
+    /// or `sparq_geo::GeoIndex`.
+    #[must_use]
+    pub fn dropping_unused_terms(mut self) -> Self {
+        self.folds.drops_unused_terms = true;
+        self
     }
 }
 
@@ -104,16 +167,9 @@ impl ApplyUpdates for GraphApplier {
         sparq_engine::update_in_place(working, update)
     }
 
-    /// The compaction policy (module docs): fold the pending delta flat once it
-    /// reaches the threshold, so overlay merge-on-read cost and per-fork delta
-    /// copies stay bounded while the O(graph) fold runs only once per
-    /// ~threshold/batch commits.
+    /// The compaction policy (module docs).
     fn seal(&mut self, mut working: Graph) -> Result<Graph, String> {
-        if working.pending_delta_len() >= self.compact_threshold {
-            // In-memory compaction cannot fail; a (directory-backed) failure
-            // publishes the correct-but-uncompacted copy and retries next seal.
-            let _ = working.compact();
-        }
+        self.folds.fold_if_due(&mut working);
         // [OPUS-4.8] (sq-vpx4) This applier has no durable side, so seal never fails.
         Ok(working)
     }
@@ -151,18 +207,9 @@ impl ApplyUpdates for GraphApplier {
 /// Only with the opt-in `params` feature — the serving core (ring + sequenced writer) is
 /// fully buildable without it; a build without the feature is byte-identical to before.
 #[cfg(feature = "params")]
-#[derive(Debug)]
+#[derive(Debug, Default)]
 pub struct PreparedGraphApplier {
-    compact_threshold: usize,
-}
-
-#[cfg(feature = "params")]
-impl Default for PreparedGraphApplier {
-    fn default() -> Self {
-        PreparedGraphApplier {
-            compact_threshold: DEFAULT_COMPACT_THRESHOLD,
-        }
-    }
+    folds: Folds,
 }
 
 #[cfg(feature = "params")]
@@ -176,8 +223,15 @@ impl PreparedGraphApplier {
     /// (values below 1 are treated as 1 — compact after every batch).
     pub fn with_compact_threshold(threshold: usize) -> Self {
         PreparedGraphApplier {
-            compact_threshold: threshold.max(1),
+            folds: Folds::at(threshold),
         }
+    }
+
+    /// See [`GraphApplier::dropping_unused_terms`].
+    #[must_use]
+    pub fn dropping_unused_terms(mut self) -> Self {
+        self.folds.drops_unused_terms = true;
+        self
     }
 }
 
@@ -203,9 +257,7 @@ impl ApplyUpdates for PreparedGraphApplier {
 
     /// Identical compaction policy to [`GraphApplier::seal`] — see the module docs.
     fn seal(&mut self, mut working: Graph) -> Result<Graph, String> {
-        if working.pending_delta_len() >= self.compact_threshold {
-            let _ = working.compact();
-        }
+        self.folds.fold_if_due(&mut working);
         Ok(working)
     }
 
@@ -219,5 +271,133 @@ impl ApplyUpdates for PreparedGraphApplier {
     /// granularity, which never calls `footprint`).
     fn footprint(&self, _update: &sparq_engine::PreparedUpdate) -> Footprint {
         Footprint::Barrier
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The pending changes of the copy that is published after each of three inserts.
+    fn pending_after_each_insert<A>(mut applier: A, update: impl Fn(&str) -> A::Update) -> Vec<usize>
+    where
+        A: ApplyUpdates<Snapshot = Graph, Working = Graph>,
+    {
+        // With all terms present, one inserted triple is one pending entry.
+        let triples = ["a", "b", "c"].map(|name| format!("<http://ex/{name}> <http://ex/p> <http://ex/o> .\n"));
+        let mut graph = Graph::load_dataset(&triples.concat(), "nquads").expect("load");
+        ["a", "b", "c"]
+            .iter()
+            .map(|name| {
+                let mut working = applier.fork(&graph).expect("fork");
+                let text = format!("INSERT DATA {{ <http://ex/o> <http://ex/p> <http://ex/{name}> }}");
+                applier.apply(&mut working, &update(&text)).expect("apply");
+                graph = applier.seal(working).expect("seal");
+                graph.pending_delta_len()
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_copy_is_folded_as_soon_as_it_reaches_the_threshold() {
+        for (threshold, pending) in [(0, [0, 0, 0]), (1, [0, 0, 0]), (2, [1, 0, 1]), (3, [1, 2, 0])] {
+            let applier = GraphApplier::with_compact_threshold(threshold);
+            assert_eq!(pending_after_each_insert(applier, str::to_string), pending, "{threshold}");
+            #[cfg(feature = "params")]
+            {
+                let parse = |text: &str| sparq_engine::PreparedUpdate::parse(text).expect("parse");
+                let applier = PreparedGraphApplier::with_compact_threshold(threshold);
+                assert_eq!(pending_after_each_insert(applier, parse), pending, "{threshold}");
+            }
+        }
+        assert_eq!(
+            GraphApplier::new().folds.compact_threshold,
+            DEFAULT_COMPACT_THRESHOLD
+        );
+        #[cfg(feature = "params")]
+        assert_eq!(
+            PreparedGraphApplier::new().folds.compact_threshold,
+            DEFAULT_COMPACT_THRESHOLD
+        );
+    }
+
+    /// The terms that a graph of four rows holds after each of 40 commits. Each gives `changed`
+    /// rows a new value.
+    fn terms_over_time<A>(
+        mut applier: A,
+        update: impl Fn(&str) -> A::Update,
+        changed: usize,
+    ) -> Vec<usize>
+    where
+        A: ApplyUpdates<Snapshot = Graph, Working = Graph>,
+    {
+        let row = |row: usize, value: usize| {
+            format!("<http://ex/s{row}> <http://ex/p> \"{row}-{value}\"")
+        };
+        let mut rows = [0; 4]
+            .into_iter()
+            .enumerate()
+            .map(|(i, value)| row(i, value))
+            .collect::<Vec<_>>();
+        let mut graph = Graph::load_str(&(rows.join(" .\n") + " ."), "turtle").expect("load");
+        (1..=40)
+            .map(|commit| {
+                let mut working = applier.fork(&graph).expect("fork");
+                for i in (0..changed).map(|i| (commit + i) % 4) {
+                    let new = row(i, commit);
+                    let text = format!("DELETE DATA {{ {} }}; INSERT DATA {{ {new} }}", rows[i]);
+                    applier.apply(&mut working, &update(&text)).expect("apply");
+                    rows[i] = new;
+                }
+                graph = applier.seal(working).expect("seal");
+                let mut held: Vec<_> = graph
+                    .iter_ids()
+                    .map(|ids| ids.map(|id| graph.dict().term(id).to_string()).join(" "))
+                    .collect();
+                held.sort();
+                assert_eq!(held, rows, "commit {commit}");
+                graph.stored_terms()
+            })
+            .collect()
+    }
+
+    #[test]
+    fn unused_terms_go_when_they_are_most_of_twice_as_many() {
+        // Four subjects, the predicate and four values.
+        let growing = |by: usize| (1..=40).map(move |commit| 9 + by * commit);
+        // The first count is due at twice the terms after the first commit, 26 or 20, and the
+        // next one at twice the nine terms that are left. For four new values at a time that is
+        // at 21, of which twelve are unused. For one it is at 18, of which nine are unused: too
+        // few, so the count after that is at 36.
+        let all: Vec<_> = [13, 17, 21, 25]
+            .into_iter()
+            .chain([9, 13, 17].into_iter().cycle())
+            .take(40)
+            .collect();
+        let one: Vec<_> = (10..20).chain((9..36).cycle()).take(40).collect();
+        let parse = |text: &str| text.to_owned();
+        for (changed, dropping) in [(4, &all), (1, &one)] {
+            let keeping = GraphApplier::with_compact_threshold(1);
+            assert!(terms_over_time(keeping, parse, changed)
+                .into_iter()
+                .eq(growing(changed)));
+            let applier = GraphApplier::with_compact_threshold(1).dropping_unused_terms();
+            assert_eq!(terms_over_time(applier, parse, changed), *dropping);
+            #[cfg(feature = "params")]
+            {
+                let parse = |text: &str| sparq_engine::PreparedUpdate::parse(text).expect("parse");
+                let applier =
+                    PreparedGraphApplier::with_compact_threshold(1).dropping_unused_terms();
+                assert_eq!(terms_over_time(applier, parse, changed), *dropping);
+            }
+        }
+    }
+
+    /// Without its text, a prepared update may only stand alone in a group.
+    #[cfg(feature = "params")]
+    #[test]
+    fn a_prepared_update_commutes_with_nothing() {
+        let update = sparq_engine::PreparedUpdate::parse("INSERT DATA { <a:a> <a:b> <a:c> }").expect("parse");
+        assert!(PreparedGraphApplier::new().footprint(&update).is_barrier());
     }
 }

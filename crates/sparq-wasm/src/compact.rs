@@ -3,12 +3,10 @@
 //! leave behind.
 //!
 //! `sparq_core::Graph::compact` folds the delta overlay but keeps the dictionary, because
-//! native callers rely on stable ids. No id crosses the wasm boundary, so this rebuild also
-//! drops the terms no live triple uses. Survivors keep their relative id order, so an index
-//! scan yields them in the order it did before.
+//! native callers rely on stable ids. No id crosses the wasm boundary, so this is
+//! `Graph::vacuum`, which also drops the terms no live triple uses. Survivors keep their
+//! relative id order, so an index scan yields them in the order it did before.
 
-use sparq_core::dict::{is_inline, Id};
-use sparq_core::Graph;
 use wasm_bindgen::prelude::*;
 
 use crate::Store;
@@ -32,44 +30,7 @@ impl Store {
     /// The rebuild is O(store) and holds the old and new forms of one graph at a time, so
     /// call it when a batch of deletes is done rather than after each write.
     pub fn compact(&mut self) -> Result<(), JsError> {
-        compact(&mut self.graph).map_err(|e| JsError::new(&e))
-    }
-}
-
-/// Compacts the default graph and every named graph of an in-memory `graph`.
-fn compact(graph: &mut Graph) -> Result<(), String> {
-    let named = graph.take_named()?;
-    let mut compacted = rebuilt(std::mem::take(graph));
-    // Named graphs keep their position, and an empty one stays declared.
-    let named = named.into_iter().map(|(name, g)| (name, rebuilt(g)));
-    let result = compacted.extend_named(named);
-    *graph = compacted;
-    result
-}
-
-/// `graph` (without named graphs) rebuilt over the terms its triples use.
-fn rebuilt(graph: Graph) -> Graph {
-    let mut triples: Vec<[Id; 3]> = graph.iter_ids().collect();
-    let mut live = vec![false; graph.dict().len()];
-    for &id in triples.iter().flatten().filter(|&&id| !is_inline(id)) {
-        live[id as usize - 1] = true;
-    }
-    if !graph.store().has_overlay() && live.iter().all(|&l| l) {
-        return graph;
-    }
-    let compressed = graph.store().is_compressed();
-    // `into_dict` frees the old indexes before the new ones are built.
-    let (dict, remap) = graph
-        .into_dict()
-        .rebuild_filtered(|id| live[id as usize - 1]);
-    for id in triples.iter_mut().flatten().filter(|id| !is_inline(**id)) {
-        *id = remap[*id as usize - 1];
-    }
-    let graph = Graph::from_parts(dict, triples);
-    if compressed {
-        graph.into_compressed()
-    } else {
-        graph
+        self.graph.vacuum().map_err(|e| JsError::new(&e))
     }
 }
 
