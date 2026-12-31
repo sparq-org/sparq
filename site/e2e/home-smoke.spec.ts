@@ -87,3 +87,35 @@ test("the home route renders the hero headline and the primary nav with no conso
   // throw / bad import / hydration fault that still paints (issue #835's "unexpected bugs").
   expect(consoleErrors, `console errors: ${consoleErrors.join("\n")}`).toEqual([]);
 });
+
+// The engine is by far the largest file of the site. The home page fetches it before anybody asks,
+// so that the first query runs at once, but not for a visitor who pays for that dearly.
+for (const [who, connection] of [
+  ["asked their browser to save data", { saveData: true, effectiveType: "4g" }],
+  ["is on a very slow line", { saveData: false, effectiveType: "2g" }],
+] as const) {
+  test(`a visitor who ${who} gets the engine only when they turn to the query`, async ({ page }) => {
+    await page.addInitScript((value) => {
+      Object.defineProperty(navigator, "connection", { get: () => value });
+    }, connection);
+    const engine: string[] = [];
+    page.on("request", (r) => {
+      if (/\/wasm\/sparq_wasm/.test(r.url())) engine.push(r.url());
+    });
+    await gotoSettled(page, ROUTE);
+    const query = page.getByRole("textbox", { name: /query/i }).first();
+    await expect(query).toBeEditable();
+    // The engine would be fetched in the first idle moment. Let several of them pass.
+    await page.evaluate(async () => {
+      for (let i = 0; i < 5; i++) {
+        await new Promise<void>((done) =>
+          "requestIdleCallback" in window ? requestIdleCallback(() => done()) : setTimeout(done, 50),
+        );
+      }
+    });
+    expect(engine).toEqual([]);
+
+    await query.focus();
+    await expect.poll(() => engine.length).toBeGreaterThan(0);
+  });
+}
