@@ -16,9 +16,12 @@ SCRIPT = str(Path(__file__).resolve().parents[1] / "check-issue-links.py")
 with mock.patch.dict(os.environ, GITHUB_REPOSITORY="org/my.repo"), mock.patch.object(sys, "path", sys.path[:]):
     checker = runpy.run_path(SCRIPT)
 
-offline = mock.patch.object(checker["bot_issues"], "gh", side_effect=AssertionError("unexpected gh"))
-poison = offline.start()
-unittest.addModuleCleanup(offline.stop)
+
+def setUpModule():
+    global poison
+    offline = mock.patch.object(checker["bot_issues"], "gh", side_effect=AssertionError("unexpected gh"))
+    poison = offline.start()
+    unittest.addModuleCleanup(offline.stop)
 
 
 class Text(unittest.TestCase):
@@ -46,6 +49,7 @@ class Text(unittest.TestCase):
                         "> Closes #7", "  > > Addresses #7", '"Fixes #7"', "‘Fixes #7’", "'Fixes #7'",
                         "```Fixes #7```", "<blockquote>Fixes #7</blockquote>", "<code>Fix #7</code>"):
             self.assertLinks(f"{example}\r\nCloses #8", {8})
+        self.assertLinks("~~~\n~~~`\nFixes #7\n~~~\nCloses #8", {8})
         self.assertLinks("Fixes `example` #7")
         self.assertLinks("```\nFixes #7")
 
@@ -123,7 +127,7 @@ class Merge(unittest.TestCase):
         self.assertEqual(self.run_check(None, {}), (0, ["Closes no issue"]))
 
     def test_commit_pages_and_body_are_independent(self):
-        for size in (101, 251):
+        for size in (101, 250, 251):
             messages = ["Fix #2"] + ["docs"] * (size - 3) + ["```\nFix #3", "fix: x\n\nFixes #1"]
             self.assertEqual(self.run_check("Addresses #1", {1: issue(), 2: issue()}, messages),
                              (0, ["Closes #1", "Closes #2"]))

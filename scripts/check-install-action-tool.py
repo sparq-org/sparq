@@ -47,6 +47,7 @@ from __future__ import annotations
 
 import argparse
 import re
+import shlex
 from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
@@ -57,7 +58,7 @@ ACTION = "taiki-e/install-action"
 _SHA_RE = re.compile(r"^[0-9a-f]{40}$")
 # `uses: <action>@<ref>` with an optional trailing `# comment`. The ref runs up to
 # whitespace or a `#`.
-_USES_RE = re.compile(r"^uses:\s*(\S+?)@(\S+?)(?:\s|#|$)")
+_USES_RE = re.compile(r"""^uses:\s*['"]?([^@'"\s]+)@([^'"\s#]+)['"]?(?:\s|#|$)""")
 
 
 def _indent(line: str) -> int:
@@ -114,48 +115,47 @@ def split_steps(text: str) -> list[list[str]]:
     return blocks
 
 
-def _step_uses(block: list[str]) -> tuple[str, str] | None:
-    """Return (action, ref) for the step's `uses:` line, else None. The first line of
-    a `- uses: ...` block has the dash; strip a leading `- ` before matching."""
+def _step_lines(block: list[str]):
+    """Yield each key with the dash counted as indentation."""
     for raw in block:
-        s = raw.lstrip(" ")
-        if s.startswith("- "):
-            s = s[2:]
-        m = _USES_RE.match(s)
-        if m:
+        if not raw.strip() or raw.lstrip().startswith("#"):
+            continue
+        if raw.lstrip().startswith("- "):
+            raw = raw.replace("-", " ", 1)
+        yield _indent(raw), raw.lstrip()
+
+
+def _step_uses(block: list[str]) -> tuple[str, str] | None:
+    """Read only the step's own uses key."""
+    level = None
+    for ind, key in _step_lines(block):
+        if level is None:
+            level = ind
+        if ind == level and (m := _USES_RE.match(key)):
             return m.group(1), m.group(2)
     return None
 
 
 def _has_with_tool(block: list[str]) -> bool:
-    """True if the step block contains a `with:` mapping carrying a `tool:` key.
-
-    We locate the `with:` line (at the step-body indent), then read the lines
-    indented DEEPER than `with:` for a `tool:` key. This correctly ignores a `tool:`
-    that might appear under some other mapping and a `with:` that has no `tool:`."""
-    with_indent: int | None = None
-    for raw in block:
-        if not raw.strip() or raw.lstrip(" ").startswith("#"):
-            continue
-        # Normalise: a key introduced on the dash line itself logically begins after
-        # the "- "; account for that in both the indent and the key text.
-        ind = _indent(raw)
-        key_part = raw.lstrip(" ")
-        if key_part.startswith("- "):
-            ind += 2
-            key_part = key_part[2:]
-        if with_indent is None:
-            if key_part.startswith("with:"):
-                with_indent = ind
-            continue
-        # Inside the `with:` mapping while indented deeper than `with:`.
-        if ind <= with_indent:
-            # Dedented out of the `with:` block; this line could itself open another
-            # `with:` (not idiomatic, but handle it).
-            with_indent = ind if key_part.startswith("with:") else None
-            continue
-        if key_part.startswith("tool:"):
-            return True
+    """Only a direct child of the step's with mapping is an input."""
+    level = child = None
+    inside = False
+    for ind, key in _step_lines(block):
+        if level is None:
+            level = ind
+        if ind == level:
+            inside = key.startswith("with:")
+            child = None
+            if inside and key[5:].lstrip().startswith("{"):
+                fields = shlex.shlex(key[5:].lstrip()[1:], posix=True)
+                fields.whitespace = ",}"
+                fields.whitespace_split = True
+                return any(field.partition(":")[0].strip() == "tool" for field in fields)
+        elif inside:
+            if child is None:
+                child = ind
+            if ind == child and key.startswith("tool:"):
+                return True
     return False
 
 
@@ -189,10 +189,7 @@ def scan_workflows(root: Path) -> list[tuple[Path, str]]:
     actions_dir = root / ".github" / "actions"
     paths += [*actions_dir.rglob("action.yml"), *actions_dir.rglob("action.yaml")]
     for path in sorted(paths):
-        try:
-            text = path.read_text(encoding="utf-8", errors="ignore")
-        except OSError:
-            continue
+        text = path.read_text(encoding="utf-8")
         for offence in scan_text(text):
             results.append((path, offence))
     return results
@@ -337,7 +334,11 @@ def main(argv: list[str] | None = None) -> int:
     if args.self_test:
         return self_test()
 
-    offences = scan_workflows(Path(args.root))
+    try:
+        offences = scan_workflows(Path(args.root))
+    except (OSError, UnicodeError) as error:
+        print(f"Cannot read workflow or action: {error}")
+        return 1
     if not offences:
         print(
             "install-action tool-selector gate: PASS — every SHA-pinned "

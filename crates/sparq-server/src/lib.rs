@@ -53,6 +53,8 @@ pub use jsonld::JsonLdDocuments;
 #[cfg(feature = "server")]
 mod multipart;
 #[cfg(feature = "server")]
+mod partial;
+#[cfg(feature = "server")]
 mod small_query;
 
 #[cfg(feature = "server")]

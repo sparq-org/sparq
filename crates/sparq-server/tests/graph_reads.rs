@@ -144,6 +144,14 @@ async fn every_query_form_has_one_record() {
             get(&format!("SELECT * {mixed}"), JSON),
             &both,
         ),
+        (
+            "partial",
+            Request::get(format!("/sparql?partial=true&query={}", encode(every)))
+                .header("accept", JSON)
+                .body(Body::empty())
+                .unwrap(),
+            &named,
+        ),
         ("select csv", get(every, "text/csv"), &named),
         (
             "select xml",

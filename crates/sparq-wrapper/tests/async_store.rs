@@ -7,7 +7,7 @@
 mod common;
 
 use common::{block_on, delayed_store, iri, poll_once, term, FakeState, FakeStore, Traversal};
-use oxrdf::{Literal, Term};
+use oxrdf::{Literal, Term, Triple};
 use sparq_wrapper::proposed::async_store::{AsyncStore, AsyncStoreError, TermStream};
 use std::pin::Pin;
 use std::rc::Rc;
@@ -229,6 +229,27 @@ fn next_yields_every_node_in_producer_order_then_ends() {
     assert!(state.drained.get());
 }
 
+// #2874: a backend stream must not be polled again after its end, and `next` did.
+#[test]
+fn the_end_of_a_stream_is_final_and_leaves_the_backend_alone() {
+    let (state, store) = delayed_store(0);
+    let alice = store.node(iri("alice"));
+    let mut stream = alice.out(&iri("absent"));
+
+    assert!(block_on(stream.next()).is_none());
+    let polls = state.stream_polls.get();
+    assert!(polls > 0);
+
+    // A term that arrives later belongs to the next traversal, not to this one.
+    block_on(alice.add(iri("absent"), term("bob")).unwrap()).unwrap();
+    assert!(block_on(stream.next()).is_none());
+    assert!(matches!(
+        poll_once(|cx| stream.poll_next(cx)),
+        Poll::Ready(None)
+    ));
+    assert_eq!(state.stream_polls.get(), polls);
+}
+
 #[test]
 fn in_traversal_streams_subjects_and_into_values_unwraps() {
     let (_, store) = delayed_store(0);
@@ -283,37 +304,36 @@ fn backend_read_errors_surface_through_the_wrapped_stream() {
 }
 
 #[test]
-fn literal_subjects_are_rejected_before_the_backend_is_called() {
+fn literals_and_triple_terms_are_rejected_as_subjects_before_the_backend_is_called() {
     let (state, store) = delayed_store(0);
-    let literal = Literal::new_simple_literal("not a subject");
     let knows = iri("knows");
+    let bob = || term("bob");
 
-    for error in [
-        store
-            .add(literal.clone(), knows.clone(), term("bob"))
-            .err()
-            .map(|e| e.to_string()),
-        store
-            .has(literal.clone(), knows.clone(), term("bob"))
-            .err()
-            .map(|e| e.to_string()),
-        store
-            .delete(literal.clone(), knows.clone(), term("bob"))
-            .err()
-            .map(|e| e.to_string()),
-        store
-            .node(literal)
-            .add(knows, term("bob"))
-            .err()
-            .map(|e| e.to_string()),
+    for (subject, expected) in [
+        (
+            Term::from(Literal::new_simple_literal("not a subject")),
+            "RDF literals cannot be triple subjects",
+        ),
+        (
+            Triple::new(iri("s"), iri("p"), iri("o")).into(),
+            "RDF triple terms cannot be triple subjects",
+        ),
     ] {
-        assert_eq!(
-            error.as_deref(),
-            Some("RDF literals cannot be triple subjects")
-        );
+        let node = store.node(subject.clone());
+        for error in [
+            store.add(subject.clone(), knows.clone(), bob()).err(),
+            store.has(subject.clone(), knows.clone(), bob()).err(),
+            store.delete(subject.clone(), knows.clone(), bob()).err(),
+            node.add(knows.clone(), bob()).err(),
+            node.has(knows.clone(), bob()).err(),
+            node.delete(knows.clone(), bob()).err(),
+        ] {
+            assert_eq!(error.map(|e| e.to_string()).as_deref(), Some(expected));
+        }
     }
 
-    assert_eq!(state.triples.borrow().len(), 3, "no write was attempted");
+    assert_eq!(state.writes_issued.get(), 0, "no write was attempted");
+    assert_eq!(state.triples.borrow().len(), 3);
 }
 
 #[test]

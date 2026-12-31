@@ -16,8 +16,8 @@ conventions. This file only adds the human-facing bits.
 
 ## The gate — what must be green to land a change
 
-The full definition lives in `AGENTS.md`; in short, a change lands only when **all** of
-these pass (CI enforces them — see [`docs/branch-protection.md`](./docs/branch-protection.md)):
+The full local gate lives in `AGENTS.md`. The required PR check is `ci-fast`, scoped to
+the diff (see [`docs/branch-protection.md`](./docs/branch-protection.md)). Run these checks locally.
 
 - `cargo build --workspace` and `cargo test --workspace`.
 - `cargo clippy --workspace --exclude sparq-py --all-targets -- -D warnings`
@@ -26,8 +26,8 @@ these pass (CI enforces them — see [`docs/branch-protection.md`](./docs/branch
   gate** — see [The gates a change must pass](#the-gates-a-change-must-pass) below.
 - The W3C SPARQL / SHACL / inference **conformance ratchets** and the performance/
   coverage ratchets, all green.
-- If your change touches Cargo dependencies: `cargo audit` + `cargo deny check` (and the
-  SBOM) once those gates are in place.
+- If your change touches Cargo dependencies, run `cargo deny check` and `cargo vet`
+  and check the SBOM.
 
 Use the [pull-request template](./.github/PULL_REQUEST_TEMPLATE.md) — its checklist is
 tied directly to the post-batch re-evaluation table in `AGENTS.md`.
@@ -36,8 +36,9 @@ tied directly to the post-batch re-evaluation table in `AGENTS.md`.
 
 The conformance floors are **ratchets: they only ever go UP.** They are reported by
 [`sparq-conformance`](crates/sparq-conformance) — the SPARQL report (`conformance-report.md`)
-is git-ignored and regenerated locally by `cargo run -p sparq-conformance` (CI re-runs it and
-publishes it as an artifact), while the inference report is committed at
+is git-ignored. Fetch the suites with `scripts/fetch-conformance.sh`, then run
+`cargo run -p sparq-conformance` to regenerate it. CI publishes it as an artifact.
+The inference report is committed at
 [`inference-conformance-report.md`](inference-conformance-report.md). The SHACL floors,
 `bench/perf-baseline.json`, and the coverage floors ratchet the same way. Never lower a ratchet
 to make a change pass — fix the regression instead. If a test newly diverges for a *documented,
@@ -120,9 +121,8 @@ gate lives in [`AGENTS.md`](./AGENTS.md) and the workflows under
 - **Justify every `unsafe` site.** A new `unsafe` block needs an inline `// SAFETY:` comment
   stating the invariant you rely on and why it holds. Adding `unsafe` is visible in CI: the
   `unsafe report (cargo-geiger, informational)` step in [`ci.yml`](./.github/workflows/ci.yml)
-  surfaces the count in the run summary. (A consolidated per-site justification register is a
-  tracked gap, GX-5, not yet a file in the repo — until it lands, the inline `// SAFETY:`
-  comment at the site is the register of record.)
+  reports on `sparq-core` and its dependencies. Record each site in the
+  [unsafe register](./compliance/memsafety/unsafe-register.md) as described above.
 - **Run it under the UB lanes.** Pure-Rust `unsafe` in `sparq-core` is exercised by the
   `miri` lane ([`miri.yml`](./.github/workflows/miri.yml)) and the parser/loader fuzzers
   ([`fuzz.yml`](./.github/workflows/fuzz.yml)). The mmap sites that Miri cannot reach are
@@ -142,20 +142,20 @@ gate lives in [`AGENTS.md`](./AGENTS.md) and the workflows under
 
 ### Supply chain
 
-- If your change touches `Cargo.toml`/`Cargo.lock`, the supply-chain gate applies:
-  `cargo deny check bans sources licenses` gates on every PR
-  ([`supply-chain.yml`](./.github/workflows/supply-chain.yml)), the daily advisory watchdog
-  ([`dependency-monitoring.yml`](./.github/workflows/dependency-monitoring.yml)) flags new
-  RustSec advisories, and a CycloneDX SBOM is generated per build. The policy lives in
-  [`deny.toml`](./deny.toml).
+- For dependency changes, [`docs-quality.yml`](./.github/workflows/docs-quality.yml)
+  runs cargo-vet and cargo-deny integrity checks on the PR.
+  [`supply-chain.yml`](./.github/workflows/supply-chain.yml) runs after merges and on a
+  schedule. It also checks advisories and generates CycloneDX SBOMs. The daily
+  [advisory watchdog](./.github/workflows/dependency-monitoring.yml) flags new RustSec
+  advisories. The policy lives in [`deny.toml`](./deny.toml).
 - Add the **smallest** dependency that does the job, from a maintained source, and record any
   tolerated advisory with a justification in `deny.toml` (each `ignore` entry carries a
   reason and a tracking bead).
 
 ### The gates a change must pass
 
-A contribution lands only when the gate in **"The gate"** above is green: `cargo build` /
-`cargo test`, `cargo clippy --workspace --all-targets -- -D warnings` (a hard gate),
+The local gate above includes `cargo build --workspace`,
+`cargo test --workspace`, `cargo clippy --workspace --exclude sparq-py --all-targets -- -D warnings`,
 and the W3C conformance + performance/coverage ratchets (never lowered). `cargo fmt --all
 --check` also runs in CI but is currently **informational** (`continue-on-error: true`),
 to be flipped to a hard gate once the one-time `cargo fmt --all` reformat lands.
@@ -172,8 +172,8 @@ Security-specific lanes also run: **CodeQL** SAST
 ([`codeql.yml`](./.github/workflows/codeql.yml), `security-and-quality` queries), **miri**,
 **fuzz**, **supply-chain**, and the **OpenSSF Scorecard** analysis
 ([`scorecard.yml`](./.github/workflows/scorecard.yml)). The one required check is `ci-fast` (one job,
-`ci-fast.yml`; the same suite runs again after the merge as `ci-main`);
-the heavy suites run nightly and on `workflow_dispatch` (see
+`ci-fast.yml`). `ci-main` runs after merges.
+The heavy suites run on relevant changes to main at most daily and on `workflow_dispatch` (see
 [`docs/branch-protection.md`](./docs/branch-protection.md)).
 
 ### Reporting a vulnerability you find while contributing
@@ -243,8 +243,9 @@ Wire the README into rustdoc so the two never drift: `#![doc = include_str!("../
 the crate root, and `[package.metadata.docs.rs] all-features = true` in `Cargo.toml`. If a
 Quickstart block contains a ```` ```rust ```` fence, `cargo test --doc -p <crate>` must pass.
 
-**Internal crate (`publish = false`).** A **~15-line stub**, *no badges*: title + 3–5 lines of
-what/why + a one-line "internal crate, not published to crates.io" note + a link to `AGENTS.md`.
+**Internal crate (`publish = false`).** For a stub, include `<!-- internal-stub -->` and stay
+within 30 lines. Aim for 15 lines without badges. Include a title, 3–5 lines on what the crate
+does, an "internal crate, not published to crates.io" note and a link to `AGENTS.md`.
 
 **Tone.** Plain, factual, honest about scope. State limitations rather than overselling; move the
 caveats and edge-cases into the SKILL.md / rustdoc rather than the README. Do not delete content

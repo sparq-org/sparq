@@ -52,10 +52,10 @@ the engine's shipped mitigations, and the operator action that closes each. Seve
 
 | # | Risk (engine-intrinsic) | Engine mitigation (evidence) | Residual | Operator action to close |
 |---|---|---|---|---|
-| **B1** | **Excessive collection via logging** — personal data captured incidentally in logs | Request logging **OFF by default**; metrics aggregate-only; no telemetry (`crates/sparq-server/src/http.rs:1447`, `:276`; `metrics.rs`) — `privacy/evidence.md` §P-2 | **Low** | Keep `--verbose` off, or enable log redaction (PR-G4 / sq-toze.34) |
-| **B2** | **Personal data leaked in an error response** | Generic structured error bodies; no query text/rows/paths echoed (`http.rs:1429,1963,2090`); one residual: UPDATE *parse* errors echo a query fragment | **Low** | Track PR-G1 (sq-toze.32); don't expose raw server to untrusted clients without a gateway |
+| **B1** | **Excessive collection via logging** — personal data captured incidentally in logs | Request logging **OFF by default**; metrics aggregate-only; no telemetry (`crates/sparq-server/src/http.rs:1447`, `:276`; `metrics.rs`) — `privacy/evidence.md` §P-2 | **Low** | Keep `--verbose` off, or keep its default log redaction on: do not pass `--log-full-requests` (PR-G4 / sq-toze.34, closed) |
+| **B2** | **Personal data leaked in an error response** | Error bodies name a generic class; `crates/sparq-server/tests/hardening.rs` (`no_echo_*`) checks that query, UPDATE, RDF-body and gzip errors do not repeat the input (PR-G1, `sq-cz89`, closed) | **Low** | Don't expose the raw server to untrusted clients without a gateway |
 | **B3** | **Unauthorised access to personal data** (no per-user auth in the bare server — boundary B3) | Optional constant-time Bearer auth (`http.rs:567,629`); `sparq-solid` fail-closed graph-level WAC/ACP (`sparq-solid/README.md`, tests) | **Medium** if neither enabled; **Low** with `sparq-solid` or a gateway | **Front with a gateway or `sparq-solid`** — the documented B3 decision |
-| **B4** | **Incomplete erasure** — a `DELETE`d triple survives in the `--persist` WAL | SPARQL `DELETE`/`DROP`/`CLEAR` durable ops (`update.rs:429-465`); in-memory default loses data on restart | **Medium** for persisted stores | Run `DELETE`/`DROP` **and rotate/compact the WAL**; adopt the retention runbook (PR-G3 / sq-toze.33) |
+| **B4** | **Incomplete erasure** — a `DELETE`d triple survives in the `--persist` directory, and in the generations kept for pinned reads | SPARQL `DELETE`/`DROP`/`CLEAR`; `POST /admin/compact` or `sparq-cli compact` rewrites the store without the deleted values (`sq-x32t`); in-memory default loses data on restart | **Medium** for persisted stores until compacted | Run `DELETE`/`DROP` **and compact the store**; follow the retention runbook §7 (PR-G3, closed) |
 | **B5** | **Data exfiltration via federation** (`SERVICE`/`LOAD` turns query text into outbound requests) | `SERVICE` **deny-all by default**, explicit allowlist (`main.rs:24-29`); SSRF guard, boundary B4 | **Low** | Keep the allowlist tight; review `LOAD` write authorisation |
 | **B6** | **Availability DoS** (a pathological query starves the service — a privacy-relevant denial) | `QueryBudget` (timeout + max-rows), body-size + concurrency caps, explicit 413/503 (`engine/src/lib.rs:56-78`; `http.rs:1435,2076`) | **Low** | Set budgets/caps to the deployment's needs |
 | **B7** | **At-rest exposure** — plaintext persist WAL / archive on disk | None engine-side **by design** — at-rest encryption is the operator's | **Operator-owned** | Full-disk/volume encryption + FS permissions on the persist dir |
@@ -68,7 +68,7 @@ the engine's shipped mitigations, and the operator action that closes each. Seve
 ## Part C — Conclusion of the engine-side assessment
 
 Assuming a competent operator deployment (TLS termination, disk encryption, `sparq-solid` or a
-gateway for authz, tight `SERVICE` allowlist, a retention/erasure process that rotates the WAL),
+gateway for authz, tight `SERVICE` allowlist, a retention/erasure process that compacts the store),
 **the engine-intrinsic data-protection residual risk is LOW.** The engine's conservative defaults
 (no logging, in-memory only, deny-all egress, generic errors, fail-closed authz) actively support
 a data-minimising deployment.

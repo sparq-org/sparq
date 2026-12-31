@@ -1,6 +1,8 @@
 // Runs the ODRL evaluator in the tab, from its own wasm bundle (crates/sparq-policy-wasm →
 // public/wasm/policy). As with the other per-demo bundles (src/lib/sparq-text-wasm.ts), the glue is
 // imported at runtime with webpackIgnore, so none of it is in a page bundle.
+import { initWasm } from "@sparq/client";
+
 import { expandIri, type AccessRequest, type Decision, type ValueKind } from "./policy";
 
 interface WasmPolicy {
@@ -33,24 +35,18 @@ interface PolicyModule {
 export class PolicyEngineError extends Error {}
 
 let modulePromise: Promise<PolicyModule> | null = null;
-let failedLoads = 0;
 
 /** Loads the bundle once. A failed load is forgotten, so a later call tries again. */
 export function loadPolicyEngine(): Promise<PolicyModule> {
   modulePromise ??= (async () => {
     const base = `${process.env.NEXT_PUBLIC_BASE_PATH ?? "/sparq"}/wasm/policy`;
-    // A browser may keep a failed import for the life of the page, so a retry needs a new URL.
-    const retry = failedLoads > 0 ? `?retry=${failedLoads}` : "";
     try {
-      const mod = (await import(
-        /* webpackIgnore: true */ `${base}/sparq_policy_wasm.js${retry}`
-      )) as PolicyModule;
-      const wasm = new URL(`${base}/sparq_policy_wasm_bg.wasm`, window.location.origin);
-      await mod.default({ module_or_path: wasm });
-      return mod;
+      return await initWasm<PolicyModule>(
+        `${base}/sparq_policy_wasm.js`,
+        new URL(`${base}/sparq_policy_wasm_bg.wasm`, window.location.origin),
+      );
     } catch (cause) {
       modulePromise = null;
-      failedLoads += 1;
       throw new PolicyEngineError("The policy engine did not load.", { cause });
     }
   })();
