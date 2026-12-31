@@ -1,15 +1,14 @@
 {
  "pr": 8190,
- "sha": "3927a07338ed26a2c41d28e1ae868cac9a7ad6cd",
+ "sha": "53ba15db1ea162c9951faa801e8b127319f25d79",
  "title": "fix(engine): right answers from bound parameters and path listing",
  "message": "",
  "thread": "cmsg_01SxfworQBfyevnJT75QXMSGG78DbmPZBSmit8y7Npk7jP",
  "joined": "2026-12-31T01:35:25.189352+00:00",
- "hold_from": "2026-12-31T02:21:06.222890+00:00",
+ "hold_from": "2026-12-31T05:40:12.164884+00:00",
  "reruns": 0,
  "built_with": "",
  "fixes_main": "",
- "note": "waits for #7966, which is before it: both change crates/sparq-engine/",
- "side_check_ok": "",
- "state": "waiting"
+ "note": "",
+ "side_check_ok": ""
 }
