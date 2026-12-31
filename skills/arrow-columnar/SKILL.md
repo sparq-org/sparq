@@ -70,7 +70,9 @@ serialization of the same RecordBatch projection; it does not use a second term
 encoding. `parquet_variables_from_bytes` validates and reads only the stored schema,
 while `parquet_row_count_from_bytes` reads the total row count from file metadata;
 neither decodes row groups. `from_parquet_bytes` additionally rejects invalid RDF
-lexical components while decoding rows.
+lexical components while decoding rows. A Parquet file without columns has no rows, so
+`to_parquet_bytes` returns an error for a zero-variable result that has rows. Compression
+codecs are not compiled in: write files for `from_parquet_bytes` uncompressed.
 
 ## Use Arrow IPC stream bytes
 
@@ -124,7 +126,9 @@ error. `csv_variables_from_bytes` validates and reads only the header row.
 - Language-tagged literals use `language`; RDF 1.2 directional literals additionally
   use `direction` with `"ltr"` or `"rtl"`.
 - RDF 1.2 triple terms use `kind = "triple"` and store their N-Triples lexical form in
-  `value`.
+  `value`. The importers reject other syntax there, such as Turtle's bare numbers.
+- The importers accept every IRI that sparq loads from N-Triples, also ones that RFC 3987
+  does not allow (`http://example.com/a[1]`), so any exported result can be read again.
 - Numeric and temporal literals remain lexical strings plus datatype IRIs. This surface
   does not narrow them into native Arrow numeric or temporal columns.
 
