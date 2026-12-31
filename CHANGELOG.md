@@ -45,6 +45,10 @@ is not on npm or PyPI. 0.2.1 is the first complete release with the changes list
 
 ### Added
 
+- **sparq-server:** `partial=true` on a SELECT with JSON results returns the rows found before a time,
+  row or byte limit in a complete document. Its last member, `partial`, gives the reason and a token
+  for the next part. The parts joined are the complete answer (#2709). In `sparq-engine`,
+  `query_json_part_prepared_with_budget` evaluates one part.
 - **Which graphs a query reads.** `sparq_engine::with_read_trace` (feature `read-trace`)
   reports the graphs that queries read, across worker threads and under a `DatasetView`.
   `sparq-server --access-audit-graphs` (feature `access-audit`) writes them to the
