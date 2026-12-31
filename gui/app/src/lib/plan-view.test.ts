@@ -111,9 +111,9 @@ test("hotOperatorPath – the largest measured nanos wins (a child, not the root
   assert.deepEqual(hotOperatorPath(t2), [1, 0]);
 });
 
-test("hotOperatorPath – no measured time (dry run / wasm zeros) → null, no fake hot op", () => {
+test("hotOperatorPath – no measured time (dry run / all zeros) → null, no fake hot op", () => {
   assert.equal(hotOperatorPath(node({ operator: "BGP" })), null);
-  // A wasm ANALYZE: every node reads 0 nanos — unmeasured, so no hot operator.
+  // Every operator was too short for the browser's rounded clock, so no hot operator.
   const zeros: PlanNode = node({
     operator: "root",
     nanos: 0,
@@ -132,9 +132,9 @@ test("planNodeId – stable row ids from the child-index path", () => {
 // Honest formatting.
 // ---------------------------------------------------------------------------
 
-test("formatNanos – 0/null render as unmeasured '—', real nanos scale units", () => {
+test("formatNanos – 0/null render as '—', real nanos scale units", () => {
   assert.equal(formatNanos(null), "—");
-  assert.equal(formatNanos(0), "—"); // wasm32 reads 0 = unmeasured, NOT "0 ns"
+  assert.equal(formatNanos(0), "—"); // too short for the clock, NOT "0 ns"
   assert.equal(formatNanos(999), "999 ns");
   assert.equal(formatNanos(1_500), "1.5 µs");
   assert.equal(formatNanos(2_500_000), "2.5 ms");

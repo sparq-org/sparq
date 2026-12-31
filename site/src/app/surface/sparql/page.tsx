@@ -58,7 +58,7 @@ export default function SparqlSurfacePage() {
           (available in the native build). The query-budget deadline (wall-clock
           timeout) is native-only — the wasm bundle enforces a row cap instead — and{" "}
           <code className="font-mono">EXPLAIN ANALYZE</code> reports exact per-operator
-          row counts but zero wall-times under wasm32 (no monotonic clock).
+          row counts, and wall times from the browser&rsquo;s rounded clock.
         </p>
       }
       readmeHref="https://github.com/sparq-org/sparq/tree/main/crates/sparq-engine"

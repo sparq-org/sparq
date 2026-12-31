@@ -4,8 +4,8 @@
 // One schema, three sources: `sparq-engine`'s typed EXPLAIN tree
 // (`explain_json::PlanNode`, sq-u4lgr/#902) reaches the GUI as identical camelCase JSON
 // from (a) the in-tab wasm engine (`Store.explainPlanJson` / `explainPlanAnalyzeJson`),
-// (b) the desktop-native Tauri command (`explain_native` — the only source with REAL
-// per-operator wall nanos; wasm reads 0, no monotonic clock), and (c) a remote
+// (b) the desktop-native Tauri command (`explain_native`, with exact per-operator
+// wall nanos; the browser rounds those of the wasm engine), and (c) a remote
 // `sparq-server` (`Accept: application/x-sparq-explain+json` on `/sparql`). This module
 // owns the shared TYPE (the sq-jbqh4 schema contract), the defensive parse, and the
 // endpoint-mode fetch with its HONEST degradation ladder:
@@ -35,8 +35,9 @@ import {
  * - `estimated` — the planner's cardinality estimate (BGP/conjunctive leaves; `null`
  *   elsewhere, and on every node of a query form the planner does not estimate).
  * - `actual` — output rows observed by EXPLAIN ANALYZE (`null` in a plan-only dry run).
- * - `nanos` — wall time observed by ANALYZE (`null` plan-only; **reads 0 on wasm32** —
- *   no monotonic clock — so a 0 from the in-tab engine means "unmeasured", not "free").
+ * - `nanos` — wall time observed by ANALYZE (`null` plan-only). The in-tab engine reads
+ *   `performance.now()`, which browsers round, so a 0 means "too short to measure", not
+ *   "free".
  * - `qError` — max(est/actual, actual/est); `null` without both sides non-zero.
  */
 export interface PlanNode {

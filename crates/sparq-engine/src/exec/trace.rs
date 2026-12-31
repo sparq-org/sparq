@@ -16,6 +16,52 @@ pub(crate) struct Node {
     pub(crate) est: Option<f64>,
 }
 
+/// Measures how long an operator runs.
+///
+/// `Instant` panics on wasm32-unknown-unknown. The host's clock is read there with the
+/// feature `wasm-trace-clock`. Without it every time is 0.
+pub(crate) struct Timer {
+    #[cfg(not(target_arch = "wasm32"))]
+    start: std::time::Instant,
+    #[cfg(target_arch = "wasm32")]
+    start: f64,
+}
+
+impl Timer {
+    pub(crate) fn start() -> Timer {
+        #[cfg(not(target_arch = "wasm32"))]
+        let start = std::time::Instant::now();
+        #[cfg(target_arch = "wasm32")]
+        let start = host_millis();
+        Timer { start }
+    }
+
+    pub(crate) fn nanos(&self) -> u64 {
+        #[cfg(not(target_arch = "wasm32"))]
+        let nanos = self.start.elapsed().as_nanos() as u64;
+        #[cfg(target_arch = "wasm32")]
+        let nanos = ((host_millis() - self.start) * 1e6) as u64;
+        nanos
+    }
+}
+
+/// `performance.now()`, or 0 for a host without it.
+#[cfg(all(target_arch = "wasm32", feature = "wasm-trace-clock"))]
+fn host_millis() -> f64 {
+    use js_sys::wasm_bindgen::prelude::*;
+    #[wasm_bindgen(wasm_bindgen = js_sys::wasm_bindgen)]
+    extern "C" {
+        #[wasm_bindgen(catch, js_namespace = performance)]
+        fn now() -> Result<f64, JsValue>;
+    }
+    now().unwrap_or(0.0)
+}
+
+#[cfg(all(target_arch = "wasm32", not(feature = "wasm-trace-clock")))]
+fn host_millis() -> f64 {
+    0.0
+}
+
 thread_local! {
     static ENABLED: Cell<bool> = const { Cell::new(false) };
     static DEPTH: Cell<usize> = const { Cell::new(0) };
@@ -145,4 +191,14 @@ pub(super) fn rewind(mark: usize) {
 /// Drains the recorded nodes (pre-order). Call before the guard drops.
 pub(crate) fn take() -> Vec<Node> {
     NODES.with(|n| std::mem::take(&mut *n.borrow_mut()))
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn a_timer_counts_nanoseconds() {
+        let timer = super::Timer::start();
+        std::thread::sleep(std::time::Duration::from_millis(2));
+        assert!(timer.nanos() >= 2_000_000);
+    }
 }

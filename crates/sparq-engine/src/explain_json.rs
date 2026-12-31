@@ -31,9 +31,9 @@
 //!   `estimated = None` and therefore no q-error; this is by design, not a gap.
 //! * A zero estimate, zero result or value join stopped at its cap has no
 //!   comparable pair of full counts. These nodes report `q_error = None`.
-//! * On `wasm32` the wall `nanos` are always 0 (no monotonic clock), exactly as
-//!   the text trace already documents, so `slowest`-by-time is row-count-only
-//!   there.
+//! * On `wasm32` the wall `nanos` come from the host's `performance.now()` with
+//!   the feature `wasm-trace-clock`, as in the text trace. Browsers round that
+//!   clock, so a short operator can read 0. Without the feature all of them are 0.
 //!
 
 use std::collections::VecDeque;
@@ -66,8 +66,8 @@ pub struct PlanNode {
     /// The actual output row count, filled in by [`explain_plan_analyze`]; `None`
     /// for a planning-only [`explain_plan`].
     pub actual: Option<usize>,
-    /// The operator's wall-clock time in nanoseconds (ANALYZE only; always 0 on
-    /// `wasm32`). `None` for a planning-only plan.
+    /// The operator's wall-clock time in nanoseconds (ANALYZE only; 0 on
+    /// `wasm32` without the feature `wasm-trace-clock`). `None` for a planning-only plan.
     pub nanos: Option<u64>,
     /// The per-operator q-error `max(est/actual, actual/est)` — 1.0 is a perfect
     /// estimate, larger means a worse estimate in either direction. `None` when no
@@ -445,7 +445,8 @@ pub struct SlowQuery {
     pub sparql: String,
     /// The analyzed plan tree (with per-operator actuals + q-errors).
     pub plan: PlanNode,
-    /// Total wall-clock execution time in nanoseconds (0 on `wasm32`).
+    /// Total wall-clock execution time in nanoseconds (0 on `wasm32` without the
+    /// feature `wasm-trace-clock`).
     pub total_nanos: u64,
     /// The result row count.
     pub total_rows: usize,
@@ -459,8 +460,9 @@ pub struct SlowQuery {
 /// Intended for an ops/admin slow-query view (the server-side opt-in described in
 /// #902); the engine provides the data structure, the server decides the policy.
 ///
-/// On `wasm32` wall times are 0, so the ring degenerates to "most recent N" — still
-/// useful (it keeps the latest analyzed plans) but not time-ordered there.
+/// On `wasm32` without the feature `wasm-trace-clock` wall times are 0, so the ring
+/// degenerates to "most recent N" — still useful (it keeps the latest analyzed plans)
+/// but not time-ordered there.
 #[derive(Debug, Clone)]
 pub struct SlowQueryRing {
     capacity: usize,
@@ -483,13 +485,9 @@ impl SlowQueryRing {
     /// malformed). The plan is built via [`explain_plan_analyze`], so the query IS
     /// executed — call only where running the query is acceptable.
     pub fn record(&mut self, graph: &Graph, sparql: &str) -> Result<SlowQuery, String> {
-        #[cfg(not(target_arch = "wasm32"))]
-        let start = std::time::Instant::now();
+        let timer = exec::trace::Timer::start();
         let plan = explain_plan_analyze(graph, sparql)?;
-        #[cfg(not(target_arch = "wasm32"))]
-        let total_nanos = start.elapsed().as_nanos() as u64;
-        #[cfg(target_arch = "wasm32")]
-        let total_nanos = 0u64;
+        let total_nanos = timer.nanos();
         let total_rows = plan.actual.unwrap_or(0);
         let q = SlowQuery {
             sparql: sparql.to_string(),

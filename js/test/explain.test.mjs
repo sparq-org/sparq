@@ -60,18 +60,35 @@ test('explainPlanJson() returns the camelCase typed tree (planning-only)', async
   assert.equal(tree.qError, null);
 });
 
-test('explainPlanAnalyzeJson() executes and fills exact actual rows (nanos read 0 on wasm)', async () => {
+test('explainPlanAnalyzeJson() executes and fills exact actual rows', async () => {
   const store = await load();
   const tree = JSON.parse(
     store.explainPlanAnalyzeJson('PREFIX ex: <http://ex/> SELECT ?n WHERE { ?s ex:name ?n }'),
   );
   // Two ex:name triples in the fixture — exact row counts cross the boundary.
   assert.equal(tree.actual, 2);
-  // The documented wasm32 caveat: wall nanos read 0 (a NUMBER, not null) — unmeasured, not free.
-  assert.equal(tree.nanos, 0);
   // Graph-valued forms are rejected, matching the Rust API.
   assert.throws(
     () => store.explainPlanAnalyzeJson('CONSTRUCT { ?s ?p ?o } WHERE { ?s ?p ?o }'),
     /EXPLAIN ANALYZE/,
   );
+});
+
+test('the times of ANALYZE come from performance.now()', async (t) => {
+  const store = await load();
+  const query =
+    'PREFIX ex: <http://ex/> SELECT (COUNT(?n) AS ?c) WHERE { ?s ex:name ?n } GROUP BY ?s';
+  const times = (node) => [node.nanos, ...node.children.flatMap(times)];
+  // Each look at this clock takes 1 ms, and each operator looks at it before and after.
+  let millis = 0;
+  const clock = t.mock.method(performance, 'now', () => ++millis);
+  const measured = times(JSON.parse(store.explainPlanAnalyzeJson(query)));
+  assert.deepEqual(measured, [5e6, 3e6, 1e6]);
+  assert.match(store.explainAnalyze(query), /BGP .* rows=2 {2}time=1\.00ms/);
+  // A host without the clock measures nothing.
+  clock.mock.mockImplementation(() => {
+    throw new TypeError('performance is not defined');
+  });
+  const unmeasured = times(JSON.parse(store.explainPlanAnalyzeJson(query)));
+  assert.deepEqual(unmeasured, [0, 0, 0]);
 });

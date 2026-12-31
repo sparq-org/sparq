@@ -75,8 +75,8 @@ pub fn run() {
             // [FABLE-5] sq-ixc3.19 — the plan explorer's ONE native command (the second
             // reviewed exception, after query_service): structured EXPLAIN / EXPLAIN
             // ANALYZE over a native snapshot of the live workspace store, because only
-            // the native engine can measure REAL per-operator wall time (the in-tab wasm
-            // engine reads 0 nanos — no monotonic clock on wasm32). Pure local
+            // the native engine can measure exact per-operator wall time (the browser rounds
+            // the clock of the in-tab wasm engine). Pure local
             // computation (no FS, no egress); under the `federation` build every call
             // pins the STRICT EMPTY egress allowlist so an ANALYZE of a SERVICE-bearing
             // query is refused pre-HTTP, never dialed (explain.rs).

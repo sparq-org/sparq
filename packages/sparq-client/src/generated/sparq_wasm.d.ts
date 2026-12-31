@@ -178,17 +178,18 @@ export class Store {
      * only) and appends a per-operator execution trace — output row count per
      * operator, plus totals — after the plan. The returned string matches the
      * Rust API (`sparq_engine::explain_analyze`) and the HTTP `explain=analyze`
-     * response. Wall times read 0 on `wasm32` (no monotonic clock — `Instant` is
-     * unusable there); the row counts are exact. A CONSTRUCT / DESCRIBE / UPDATE
-     * query is rejected with a clear error — use [`explain`](Self::explain) for
-     * the graph-valued forms.
+     * response. The wall times come from the host's `performance.now()`, which
+     * browsers round; a build without the feature `explain-json` has no clock and
+     * reports 0. The row counts are exact. A CONSTRUCT / DESCRIBE / UPDATE query is
+     * rejected with a clear error — use [`explain`](Self::explain) for the
+     * graph-valued forms.
      */
     explainAnalyze(sparql: string): string;
     /**
      * STRUCTURED `EXPLAIN ANALYZE` — executes the query (SELECT / ASK only) and
      * returns the typed plan tree as camelCase JSON with each operator's `actual`
-     * output rows, wall `nanos` (0 on `wasm32` — no monotonic clock), and `qError`
-     * (= max(est/actual, actual/est)) filled in.
+     * output rows, wall `nanos` (from `performance.now()`, which browsers round), and
+     * `qError` (= max(est/actual, actual/est)) filled in.
      *
      * A CONSTRUCT / DESCRIBE / UPDATE query is rejected with a clear error — use
      * [`explainPlanJson`](Self::explain_plan_json) for the graph-valued forms.
