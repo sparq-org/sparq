@@ -429,7 +429,7 @@ pub(super) fn columnar_aggregate(
                             let sum_i128 = reduce_sum(&group_ids)?;
                             // Guard the i128→i64 narrowing: group cardinality is unbounded so
                             // the sum CAN exceed i64::MAX. Decline to scalar on overflow; the
-                            // scalar path promotes via Num::Double, matching scalar semantics.
+                            // scalar path has larger integers.
                             // (C1-fix sq-pntvh.4 adversarial review)
                             let sum_i64 = crate::reduce::narrow_sum_to_i64(sum_i128)?;
                             // Mirrors scalar: sum_values → num_canonical_term → value_to_id.

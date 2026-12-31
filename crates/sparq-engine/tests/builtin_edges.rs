@@ -1,6 +1,20 @@
 // Manual value/error goldens, independent of engine output generation.
 use sparq_core::Graph;
 
+/// How to ask a case. The proof evaluators share the file, and its cases of the kind
+/// `implementation_capacity` end the integers at 64 bits, as canonical answers do. See
+/// `large_integers.rs` for the engine's own integers.
+fn budget(case: &serde_json::Value) -> Option<sparq_engine::QueryBudget> {
+    let budget = sparq_engine::QueryBudget::unlimited();
+    if case["expectation_kind"] != "implementation_capacity" {
+        return Some(budget);
+    }
+    #[cfg(feature = "canonical-answers")]
+    return Some(sparq_engine::QueryBudget { canonical_answers: true, ..budget });
+    #[cfg(not(feature = "canonical-answers"))]
+    None
+}
+
 #[test]
 fn deterministic_builtin_edges() {
     let corpus: serde_json::Value =
@@ -8,9 +22,10 @@ fn deterministic_builtin_edges() {
     let mut failures = Vec::new();
     for case in corpus["cases"].as_array().unwrap() {
         let query = case["query"].as_str().unwrap();
+        let Some(budget) = budget(case) else { continue };
         let graph =
             Graph::load_str(case["dataset_ntriples"].as_str().unwrap_or(""), "n-triples").unwrap();
-        let result = std::panic::catch_unwind(|| sparq_engine::query(&graph, query));
+        let result = std::panic::catch_unwind(|| sparq_engine::query_with_budget(&graph, query, &budget));
         let actual = match result {
             Ok(Ok(result)) => serde_json::json!(result
                 .rows

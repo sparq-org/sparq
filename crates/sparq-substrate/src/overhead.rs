@@ -619,7 +619,7 @@ fn bench_num_int_add(reps: u32) -> Kernel {
 fn inline_num_binop(x: Num, y: Num, op: ArithOp) -> Option<Num> {
     fn rank(n: Num) -> u8 {
         match n {
-            Num::Int(_) => 0,
+            Num::Int(_) | Num::Big(_) => 0,
             Num::Dec(_) => 1,
             Num::Float(_) => 2,
             Num::Double(_) => 3,
@@ -672,25 +672,26 @@ fn inline_num_binop(x: Num, y: Num, op: ArithOp) -> Option<Num> {
         };
     }
     if r == 0 {
-        let (xi, yi) = (
-            match x {
-                Num::Int(i) => i,
-                _ => unreachable!(),
-            },
-            match y {
-                Num::Int(i) => i,
-                _ => unreachable!(),
-            },
-        );
-        let rr = match op {
-            ArithOp::Add => xi.checked_add(yi),
-            ArithOp::Sub => xi.checked_sub(yi),
-            ArithOp::Mul => xi.checked_mul(yi),
+        if let (Num::Int(xi), Num::Int(yi)) = (x, y) {
+            let v = match op {
+                ArithOp::Add => xi.checked_add(yi),
+                ArithOp::Sub => xi.checked_sub(yi),
+                ArithOp::Mul => xi.checked_mul(yi),
+                ArithOp::Div => unreachable!(),
+            };
+            if let Some(i) = v {
+                return Some(Num::Int(i));
+            }
+        }
+        let v = match op {
+            ArithOp::Add => a.mant.checked_add(b.mant),
+            ArithOp::Sub => a.mant.checked_sub(b.mant),
+            ArithOp::Mul => a.mant.checked_mul(b.mant),
             ArithOp::Div => unreachable!(),
         };
-        return Some(match rr {
-            Some(i) => Num::Int(i),
-            None => Num::Double(apply(xi as f64, yi as f64, op)),
+        return Some(match v {
+            Some(i) => Num::integer(i),
+            None => Num::Double(apply(f64_of(x), f64_of(y), op)),
         });
     }
     let rr = match op {

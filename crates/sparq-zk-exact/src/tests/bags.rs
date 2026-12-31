@@ -95,18 +95,19 @@ fn compare(r: &Request, graph: &sparq_core::Graph, p: &Relation) {
     compare_using(r, graph, p, &Default::default());
 }
 
+// The engine's own integers reach 128 bits. In canonical answers, as in the
+// circuits, a result beyond 64 bits is a double.
+fn canonical() -> sparq_engine::QueryBudget {
+    sparq_engine::QueryBudget {
+        canonical_answers: true,
+        ..Default::default()
+    }
+}
+
 // Use only when neither ORDER BY nor the choice between equal extrema
 // can affect the answer. The engine has separate canonical tie rules.
 fn compare_expressions(r: &Request, graph: &sparq_core::Graph, p: &Relation) {
-    compare_using(
-        r,
-        graph,
-        p,
-        &sparq_engine::QueryBudget {
-            canonical_answers: true,
-            ..Default::default()
-        },
-    );
+    compare_using(r, graph, p, &canonical());
 }
 
 fn check_expressions(r: &Request, doc: &Credential) -> Relation {
