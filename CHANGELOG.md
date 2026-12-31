@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.2.1] - 2026-12-31
+
+0.2.0 was tagged, but its release build stopped, because the native Solid server did not
+compile on Windows. Only container images of it were published: it has no GitHub Release and
+is not on npm or PyPI. 0.2.1 is the first complete release with the changes listed under
+0.2.0, including its security fixes. Read that section too before you upgrade from 0.1.10.
+
 ### Changed
 
 - **Native Solid server:** a running server now folds the logs of its index one graph at a
@@ -17,7 +24,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   (sparq-core) and `EmbeddedSparqClient::compact_graph` (sparq-lws-core) fold the log of one
   named graph and leave the other graphs alone. (#7189)
 
-## [0.2.0] - 2026-12-30
+- **sparq-jsonld:** documents that name the same context by URL share the parsed and processed
+  context, as long as the loader returns the same text. The loader is still asked for each
+  document. Many small documents with a large context, such as the one of schema.org, load
+  much faster. (#7991)
 
 ### Added
 
@@ -25,6 +35,56 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   reports the graphs that queries read, across worker threads and under a `DatasetView`.
   `sparq-server --access-audit-graphs` (feature `access-audit`) writes them to the
   access-audit sink for each query on `/sparql` (#3376).
+
+- **sparq-fedclient:** `Federation::query_partial` goes on without the sources that fail or
+  miss a deadline, and reports what came from each. It gives no answer where missing data
+  could make a solution wrong, such as a count. Pattern probes now run at the same time, so
+  `Fetcher` implementations must be `Sync` (#2948).
+
+- **sparq-pod-mirror:** new internal crate. `Mirror` copies what one reader may read in many
+  Solid pods and answers SPARQL from the copy, with the resources behind each solution. It
+  asks the pods for these again first, and drops what the reader may not read any more.
+  `Mirror::search` does the same for a search by words, ranked over all pods together, and
+  `Mirror::nearest` for a search by meaning with an embedder of the caller's choice. The
+  new function `cite` of `sparq-fedclient` finds the named graphs behind each solution, and
+  `SignedHttp::without_default_graphs` lets queries with `GRAPH` work on such pods (#2948).
+
+- **sparq-pod-chat:** new internal crate. `Conversation` answers questions in everyday words
+  from a `Mirror`, each statement with its sources. One language model plans without seeing
+  text from the pods, another writes from numbered evidence (#2948).
+
+- **sparq-pod-mirror:** with `Mirror::with_schema`, queries find what follows from statements
+  about classes and properties, such as "each student is a person". A statement counts only
+  from where its term is defined, or from the reader. `Schema::rewrite` does the same for
+  queries to remote sources (#2948).
+
+### Merged changes
+
+- fix(lws): compile on Windows
+- perf(shacl): compare each value with the least limit first (#8031)
+- perf(engine): evaluate EXISTS groups with OPTIONAL, MINUS and subqueries once (#7954)
+- perf(jsonld): reuse contexts given by URL for later documents (#8006)
+- fix(reason): use an OWL list only when it is whole (#7988)
+- feat(gui): find resources by name in forms and the command palette (#7959)
+- feat(lws): fold the index logs one graph at a time while serving \(\#7948\) (#7948)
+- feat(engine,server): record which graphs each query reads (#7945)
+
+### Package plan
+
+- `@sparq-org/eyereasoner-compat` — ship v0.2.1
+- `@sparq-org/solid-server` — ship v0.2.1
+- `@sparq-org/sparq` — ship v0.2.1
+- `ghcr.io/sparq-org/sparq-server` — ship v0.2.1
+- `sparq-rdf` — ship v0.2.1
+
+The CLI and desktop archives follow the tag. See the [release notes](https://github.com/sparq-org/sparq/releases/tag/v0.2.1) for verified registry versions.
+
+## [0.2.0] - 2026-12-30
+
+Only container images were published. Use 0.2.1.
+
+### Added
+
 - **OWL 2 EL, QL and RL membership** on the full structural model in `sparq-reason-dl`.
   `owl2dl::check_profiles` combines the OWL 2 DL report with the profile grammars and
   EL property chain restrictions. It reports violations with source triple indices,
@@ -104,24 +164,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   are given by URL, from a caller's `DocumentLoader`.
 - **sparq-jsonld:** `JsonLdError::limit_message` names the processor limit that a document
   passed.
-- **sparq-pod-mirror:** new internal crate. `Mirror` copies what one reader may read in many
-  Solid pods and answers SPARQL from the copy, with the resources behind each solution. It
-  asks the pods for these again first, and drops what the reader may not read any more.
-  `Mirror::search` does the same for a search by words, ranked over all pods together, and
-  `Mirror::nearest` for a search by meaning with an embedder of the caller's choice. The
-  new function `cite` of `sparq-fedclient` finds the named graphs behind each solution, and
-  `SignedHttp::without_default_graphs` lets queries with `GRAPH` work on such pods (#2948).
-- **sparq-pod-chat:** new internal crate. `Conversation` answers questions in everyday words
-  from a `Mirror`, each statement with its sources. One language model plans without seeing
-  text from the pods, another writes from numbered evidence (#2948).
-- **sparq-pod-mirror:** with `Mirror::with_schema`, queries find what follows from statements
-  about classes and properties, such as "each student is a person". A statement counts only
-  from where its term is defined, or from the reader. `Schema::rewrite` does the same for
-  queries to remote sources (#2948).
-- **sparq-fedclient:** `Federation::query_partial` goes on without the sources that fail or
-  miss a deadline, and reports what came from each. It gives no answer where missing data
-  could make a solution wrong, such as a count. Pattern probes now run at the same time, so
-  `Fetcher` implementations must be `Sync` (#2948).
 - **sparq-fedclient:** `SignedHttp` queries and discovers private sources, such as Solid
   pods. Each `Storage` has its own token or signing function, which is sent only to URLs
   under its base URL, and can name the default graph of its queries (#2948).
@@ -170,10 +212,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   beginning with `=` pass through the N3 parser. Datalog `NOT` groups stop at
   the first match for each distinct outer key. The public APIs and compiled N3
   limits are unchanged.
-- **sparq-jsonld:** documents that name the same context by URL share the parsed and processed
-  context, as long as the loader returns the same text. The loader is still asked for each
-  document. Many small documents with a large context, such as the one of schema.org, load
-  much faster. (#7991)
 - **zk/sparql-evaluator:** the RISC Zero SDK moves to 3.2.0, with `risc0-build` 3.0.8 and the
   matching circuit crates. Some of the versions used before are yanked from crates.io. The guest images
   have new identities, the backend identifiers of the zkVM methods name 3.2.0, and `r0vm` 3.2.0 is
@@ -2884,7 +2922,8 @@ reproduce):
   single-pattern/FILTER comparisons short-circuit via index range-counting and are excluded
   from the claims above.
 
-[Unreleased]: https://github.com/sparq-org/sparq/compare/v0.2.0...HEAD
+[Unreleased]: https://github.com/sparq-org/sparq/compare/v0.2.1...HEAD
+[0.2.1]: https://github.com/sparq-org/sparq/compare/v0.2.0...v0.2.1
 [0.2.0]: https://github.com/sparq-org/sparq/compare/v0.1.10...v0.2.0
 [0.1.10]: https://github.com/sparq-org/sparq/compare/v0.1.9...v0.1.10
 [0.1.9]: https://github.com/sparq-org/sparq/compare/v0.1.8...v0.1.9

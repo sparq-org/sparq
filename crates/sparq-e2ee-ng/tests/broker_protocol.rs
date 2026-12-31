@@ -1019,3 +1019,111 @@ fn frames_split_anywhere_are_put_together() {
         "refused before the body arrives"
     );
 }
+
+fn bundle(blocks: impl IntoIterator<Item = u8>, announcement: Option<PublishEvent>) -> Bundle {
+    Bundle {
+        blocks: blocks.into_iter().map(block).collect(),
+        announcement,
+    }
+}
+
+#[test]
+fn an_upload_has_one_encoding() {
+    for upload in [
+        bundle([], None),
+        bundle([1, 2], None),
+        bundle([], Some(event(1))),
+        bundle([1, 2], Some(event(1))),
+    ] {
+        let bytes = upload.encode().unwrap();
+        assert_eq!(Bundle::decode(&bytes).unwrap(), upload);
+        for end in 0..bytes.len() {
+            assert!(Bundle::decode(&bytes[..end]).is_err(), "{end}");
+        }
+        assert!(Bundle::decode(&[&bytes[..], &[0]].concat()).is_err());
+    }
+    let one = |n| enc_bytes(block(n).bytes());
+    let written = |version, more: Vec<(u64, Vec<u8>)>| {
+        let fields = vec![(1, enc_uint(version)), (2, enc_array(&[one(1), one(2)]))];
+        enc_map(fields.into_iter().chain(more).collect())
+    };
+    assert_eq!(written(0, vec![]), bundle([1, 2], None).encode().unwrap());
+    for wrong in [written(1, vec![]), written(0, vec![(4, enc_uint(0))])] {
+        assert!(Bundle::decode(&wrong).is_err());
+    }
+}
+
+#[test]
+fn an_upload_announces_nothing_that_is_not_signed() {
+    let good = event(1);
+    for change in [
+        |e: &mut PublishEvent| e.commit = CommitId([9; 32]),
+        |e: &mut PublishEvent| e.root_block = BlockId([9; 32]),
+        |e: &mut PublishEvent| e.topic = TopicId([9; 32]),
+        |e: &mut PublishEvent| e.epoch = Epoch(5),
+        |e: &mut PublishEvent| e.publisher = admin().public().to_bytes(),
+    ] {
+        let mut forged = good.clone();
+        change(&mut forged);
+        let bytes = bundle([1], Some(forged)).encode().unwrap();
+        assert_eq!(Bundle::decode(&bytes), Err(Error::BadSignature));
+    }
+}
+
+#[test]
+fn an_upload_has_a_largest_size() {
+    // A block of the largest padding class fits, with an announcement and small ones.
+    let mut envelope = envelope(1);
+    envelope.pad_class = 4 << 20;
+    envelope.ciphertext = vec![0; (4 << 20) + 16];
+    let mut upload = bundle([], Some(event(1)));
+    let largest = OpaqueBlock::from_envelope(&envelope).unwrap();
+    upload.blocks.push(largest);
+    let mut size = 0;
+    while let Ok(bytes) = upload.encode() {
+        assert_eq!(Bundle::decode(&bytes).unwrap(), upload);
+        size = bytes.len();
+        upload.blocks.push(block(1));
+    }
+    assert!(upload.blocks.len() > 3);
+    let one_more = block(1).bytes().len() + 3;
+    assert!((Bundle::MAX_BYTES - one_more..=Bundle::MAX_BYTES).contains(&size));
+
+    let many = |count: usize| bundle(std::iter::repeat_n(1, count), None);
+    let full = many(Bundle::MAX_BLOCKS);
+    assert_eq!(Bundle::decode(&full.encode().unwrap()).unwrap(), full);
+    let too_many = many(Bundle::MAX_BLOCKS + 1);
+    assert!(matches!(too_many.encode(), Err(Error::LimitExceeded(_))));
+    let blocks = vec![enc_bytes(block(1).bytes()); Bundle::MAX_BLOCKS + 1];
+    let bytes = enc_map(vec![(1, enc_uint(0)), (2, enc_array(&blocks))]);
+    assert!(Bundle::decode(&bytes).is_err());
+
+    let long = vec![0; Bundle::MAX_BYTES + 1];
+    assert_eq!(
+        Bundle::decode(&long),
+        Err(Error::LimitExceeded("bundle too large"))
+    );
+}
+
+#[test]
+fn a_note_on_a_retired_topic_has_one_encoding() {
+    let note = Retirement {
+        topic: TOPIC,
+        transition_commit: CommitId([6; 32]),
+    };
+    let fields = |version, topic: &[u8]| {
+        let commit = enc_bytes(&[6; 32]);
+        vec![(1, enc_uint(version)), (2, enc_bytes(topic)), (3, commit)]
+    };
+    let bytes = note.encode();
+    assert_eq!(bytes, enc_map(fields(0, &[3; 32])));
+    assert_eq!(Retirement::decode(&bytes).unwrap(), note);
+    for end in 0..bytes.len() {
+        assert!(Retirement::decode(&bytes[..end]).is_err());
+    }
+    assert!(Retirement::decode(&[&bytes[..], &[0]].concat()).is_err());
+    assert!(Retirement::decode(&enc_map(fields(1, &[3; 32]))).is_err());
+    assert!(Retirement::decode(&enc_map(fields(0, &[3; 31]))).is_err());
+    let more = [fields(0, &[3; 32]), vec![(4, enc_uint(0))]].concat();
+    assert!(Retirement::decode(&enc_map(more)).is_err());
+}
