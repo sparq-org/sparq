@@ -26,28 +26,20 @@ cargo-auditable/vet) have **already landed** in the codebase and are cited as ev
 | **SSDF task** | PW.6.2 (use build features that preserve provenance/reproducibility) |
 | **Cross-cutting id** | GX-8 |
 | **Severity** | P2 (raises assurance; not a vulnerability) |
-| **Bead** | **sq-toze.9** (`[cert][gap GX-8] Reproducible-build evidence`) — already open under epic `sq-toze` |
-| **Status** | Open — **PW.6.2 honest statement DELIVERED** ([`../slsa/reproducible-build.md`](../slsa/reproducible-build.md)); bead stays open for the optional CI rebuild-and-diff ratchet. |
-| **What's missing** | ~~No documented reproducible-build claim or evidence.~~ **Now documented** — remediation step (3) is done: a measured double-build of `sparq-cli` (`--release --locked`, same tier flags) is **identical size + byte-identical apart from 22 bytes**, all from **one** non-determinism source (the C-compiled `mimalloc` `__DATE__`/`__TIME__` `.rodata` banner + the build-id it perturbs). That is the honest PW.6.2 statement SSDF wanted. What remains for a *byte-for-byte* claim (and to flip the bead to closed): the `SOURCE_DATE_EPOCH`/feature-drop fix + a CI lane that rebuilds and diffs digests. |
-| **Remediation plan** | (1) ✓ DONE — double-build + diff of `sparq-cli`, recorded in [`../slsa/reproducible-build.md`](../slsa/reproducible-build.md). (2) result was **not** byte-identical; (3) ✓ DONE — the specific non-determinism source (`mimalloc` build-time `__DATE__`/`__TIME__` banner; the build-id is downstream) is documented as the honest PW.6.2 statement and linked from `controls.md`. REMAINING (keeps the bead open): pin `SOURCE_DATE_EPOCH` (or drop the opt-in `mimalloc` default) for the reproducible artifact + add a CI rebuild-and-diff ratchet → a byte-for-byte claim. |
+| **Bead** | **sq-toze.9** (`[cert][gap GX-8] Reproducible-build evidence`) — closed with the documented statement |
+| **Status** | Open — **PW.6.2 honest statement DELIVERED** ([`../slsa/reproducible-build.md`](../slsa/reproducible-build.md)); the optional CI rebuild-and-diff ratchet is not built. |
+| **What's missing** | ~~No documented reproducible-build claim or evidence.~~ **Now documented** — remediation step (3) is done: a measured double-build of `sparq-cli` (`--release --locked`, same tier flags) is **identical size + byte-identical apart from 22 bytes**, all from **one** non-determinism source (the C-compiled `mimalloc` `__DATE__`/`__TIME__` `.rodata` banner + the build-id it perturbs). That is the honest PW.6.2 statement SSDF wanted. What remains for a *byte-for-byte* claim: the `SOURCE_DATE_EPOCH`/feature-drop fix + a CI lane that rebuilds and diffs digests. |
+| **Remediation plan** | (1) ✓ DONE — double-build + diff of `sparq-cli`, recorded in [`../slsa/reproducible-build.md`](../slsa/reproducible-build.md). (2) result was **not** byte-identical; (3) ✓ DONE — the specific non-determinism source (`mimalloc` build-time `__DATE__`/`__TIME__` banner; the build-id is downstream) is documented as the honest PW.6.2 statement and linked from `controls.md`. REMAINING: pin `SOURCE_DATE_EPOCH` (or drop the opt-in `mimalloc` default) for the reproducible artifact + add a CI rebuild-and-diff ratchet → a byte-for-byte claim. |
 | **Target** | Before a 1.0 release; not a pre-1.0 blocker (the project is explicitly pre-1.0, `SECURITY.md`). |
 | **Owner** | @jeswr |
 
-## Watch items (not gaps — evidence present, bead still open)
+## Shared controls that are met (not gaps)
 
-These are **not** SSDF gaps: the technical control is present and cited in `controls.md`.
-They are listed only so the auditor knows the corresponding `sq-toze` bead is still open
-(closing it is a bookkeeping act once the lead consolidates), so there is no
-record-vs-reality drift.
-
-| Item | SSDF tasks | Evidence (present) | Bead (open) |
-|---|---|---|---|
-| cargo-auditable + cargo-vet | PW.4.1, PS.3.2, PW.6.1 | `supply-chain.yml#vet` (gating), `release.yml` (`cargo auditable build`), `supply-chain/config.toml` | sq-toze.8 (GX-7) |
-
-> The bead for the **advisories PR-gate** (GX-1, sq-toze.2), the **per-release SBOM+VEX**
+> The beads for the **advisories PR-gate** (GX-1, sq-toze.2), the **per-release SBOM+VEX**
 > (GX-2, sq-toze.3), **`security.txt`** (GX-3, sq-toze.4), the **unsafe register + site check**
-> (GX-5, sq-toze.6), and the **secure-coding section** (GX-6, sq-toze.7) are all **closed**
-> and their controls are cited as met evidence in `controls.md` — they are not gaps.
+> (GX-5, sq-toze.6), the **secure-coding section** (GX-6, sq-toze.7) and **cargo-auditable +
+> cargo-vet** (GX-7, sq-toze.8) are all **closed**, and their controls are cited as met evidence in
+> `controls.md` — they are not gaps.
 
 ## Discovered work (new beads filed by this SSDF pass)
 

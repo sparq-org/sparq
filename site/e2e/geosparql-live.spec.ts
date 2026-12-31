@@ -4,7 +4,6 @@ import { test as networkTest } from "./support/fixtures";
 import { expect, expectRows, openDemo, requiresBundle, test } from "./support/surface-demo";
 
 requiresBundle("geo/sparq_geo_wasm_bg.wasm");
-test.use({ serviceWorkers: "block" });
 
 test("GeoSPARQL runs the samples and highlights only features returned by an edit", async ({ page }) => {
   const { demo, table } = await liveExamples(page, "geosparql", GEO_QUERIES);

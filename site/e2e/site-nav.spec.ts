@@ -11,19 +11,13 @@
 // full sidebar tree is GONE, that there is NO "Try" nav item, and that both the legacy /gui path
 // and the removed /try path redirect to /app.
 // [OPUS-4.8] sq-ymr2e.1 — migrated onto the shared E2E foundation: the hermetic + deterministic
-// `test` (e2e/support) and the shared `gotoAppReady` barrier, which absorbs the coi-serviceworker
-// one-time reload via the SW-controller signal and waits for the app-shell hydration — replacing
-// the fixed 500ms sleep with deterministic signals (research/web-gui-test-program.md §1).
+// `test` (e2e/support) and the shared `gotoAppReady` barrier, which waits for the app-shell
+// hydration (research/web-gui-test-program.md §1).
 import { test, expect, gotoAppReady } from "./support";
 import { type Page } from "@playwright/test";
 
 const MOD = "Control";
 
-// The site ships the coi-serviceworker shim which reloads the tab ONCE on a fresh visit to take
-// effect. That reload tears down any pending client-side navigation, so a click-then-navigate
-// test can race it. `gotoAppReady` waits until the SW is CONTROLLING the page — the deterministic
-// signal that the one-time reload has already happened and won't fire again — plus the app-shell
-// hydration barrier, before returning.
 async function gotoSettled(page: Page, route: string): Promise<void> {
   await gotoAppReady(page, route);
 }
@@ -86,9 +80,8 @@ test("Capabilities is reachable from the top bar and renders the 5 themes", asyn
 test("the top bar points App at the GUI (/app)", async ({ page }) => {
   await gotoSettled(page, "");
   const primary = page.getByRole("navigation", { name: "Primary" }).first();
-  // The App destination points at the live operational GUI (assert the href directly —
-  // deterministic, and not subject to the dev-server's one-time coi-serviceworker reload racing a
-  // click-then-navigate).
+  // The App destination points at the live operational GUI (assert the href directly, which is
+  // deterministic).
   await expect(primary.getByRole("link", { name: "App", exact: true })).toHaveAttribute(
     "href",
     /\/app\/?$/,

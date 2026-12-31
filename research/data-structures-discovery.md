@@ -6,7 +6,7 @@ for structures sparq's blueprint does **not** already name. This report dedupes
 those finds against the known set, groups the genuinely-novel ones by subsystem,
 names the top-5 to investigate, and parks the speculative long tail.
 
-**Scope / method.** Triaged against `research/ARCHITECTURE.md` (the decided
+**Scope / method.** Triaged against `research/architecture-blueprint.md` (the decided
 design) and `research/bit-level-encoding.md` (a prior, *measured* assessment of
 the bitwise/succinct corner). No `research/data-structures.md` existed at write
 time, so dedup is against those two documents plus the architecture's findings
@@ -36,7 +36,7 @@ These appeared in the sweep (or are trivial variants of sweep items) but are
 **already in sparq's docs**, so they are *not* counted as discoveries:
 
 - **The Ring** (BWT + wavelet-tree single-permutation WCOJ self-index) —
-  `ARCHITECTURE.md` `[ring-csa-single-perm]`, evaluated at length in
+  `architecture-blueprint.md` `[ring-csa-single-perm]`, evaluated at length in
   `bit-level-encoding.md` §2.3 (M5+ compression endgame). *RDFCSA and CompactLTJ
   below are adjacent to the Ring but structurally distinct — kept, flagged.*
 - **k²-trees / k²-triples / wavelet trees / BitMat / Roaring / WAH / EWAH / BSI**
@@ -45,7 +45,7 @@ These appeared in the sweep (or are trivial variants of sweep items) but are
 - **HDT BitmapTriples, RDF-3X leaf byte format, Elias-Fano (basic), Gap/Delta +
   SIMD-BP128 / FastPFOR, characteristic sets, LFTJ / Generic Join / COLT,
   Free Join, factorized DBs, DPhyp, AGM/ρ\*, FSST + Plain Front-Coding (vocab),
-  PFOR** — all named in `ARCHITECTURE.md`. (FSST is *known for the vocab*; the
+  PFOR** — all named in `architecture-blueprint.md`. (FSST is *known for the vocab*; the
   sweep's **OnPair** successor is the only novel slice — see Dictionary below.)
 - **Learned RMI/PGM, GNN cardinality (GNCE), KG embeddings, HNSW/IVF, GPU/tensor
   SpMV (MAGiQ)** — evaluated/rejected in `bit-level-encoding.md` §3–4.
@@ -331,7 +331,7 @@ different; kept with the caveat called out.
   counts** for LFTJ ordering — UltraLogLog gives them at a fraction of HLL bytes,
   **mergeable across index shards/snapshots**, cheap to keep WASM-resident. *Honest
   note:* sparq's block metadata **already yields exact 1-/2-prefix counts for free**
-  (`ARCHITECTURE.md` §3.2), so the win is only for **per-snapshot mergeable** distinct
+  (`architecture-blueprint.md` §3.2), so the win is only for **per-snapshot mergeable** distinct
   counts under future mutability, or for higher-arity distinct stats the prefix counts
   don't cover. Incremental. Source: https://arxiv.org/pdf/2308.16862
 
@@ -422,7 +422,7 @@ different; kept with the caveat called out.
   ratio for short strings with fast random access. **[measured]**. *Fit:* IRIs/literals
   are extremely prefix/substring-repetitive → OnPair shrinks the vocab further than the
   already-planned FSST while keeping O(1) random access by id. *Honest note:* a
-  **marginal upgrade** over FSST which `ARCHITECTURE.md` already names — measure ratio
+  **marginal upgrade** over FSST which `architecture-blueprint.md` already names — measure ratio
   vs FSST before adopting. Source: https://arxiv.org/pdf/2508.02280
 
 ### Updates / snapshots / mutability (the M5 goal)
@@ -455,7 +455,7 @@ different; kept with the caveat called out.
   materializing Cartesian products on skewed RDF stars; linear-chaining is more
   bandwidth-friendly than bucket-chaining for hash-join paths; caching factored
   sub-results could accelerate repeated SPARQL sub-patterns. *Honest note:*
-  factorized output is already named in `ARCHITECTURE.md` §4 (fhtw); this is the
+  factorized output is already named in `architecture-blueprint.md` §4 (fhtw); this is the
   **adaptive runtime mechanism**, the novel slice. Source:
   https://vldb.org/cidrdb/papers/2025/p21-gro.pdf
 
