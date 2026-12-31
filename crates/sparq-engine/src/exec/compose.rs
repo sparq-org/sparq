@@ -146,7 +146,10 @@ fn optional_right(
     // left input once, including all rows with no remote match.
     #[cfg(feature = "service")]
     if let Some(r) = try_bound_join_service(graph, local, _left, right)? {
-        return Ok(r);
+        return Ok(if local.scope.is_some() { context::restrict(graph, local, r) } else { r });
+    }
+    if local.scope.is_some() {
+        return context::operand(graph, local, _left, right);
     }
     eval_graph_pattern(graph, local, right)
 }

@@ -34,7 +34,7 @@ pub(super) fn certain_vars(p: &GraphPattern, out: &mut FxHashSet<Variable>) {
                 out.insert(v.clone());
             }
         }
-        G::Join { left, right } => {
+        G::Join { left, right } | G::Lateral { left, right } => {
             certain_vars(left, out);
             certain_vars(right, out);
         }

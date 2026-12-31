@@ -7405,6 +7405,7 @@ pub(crate) fn make_budget(config: &ServerConfig, apply_max_results: bool) -> Que
         strict_numeric_capacity: false, // Proof-only numeric capacity is opt-in.
         canonical_answers: false,
         ebv_semantics: None, // Retain an announced version, otherwise REC 2013.
+        exists_semantics: None, // As above.
         cancel: None,
     }
 }
@@ -7432,6 +7433,7 @@ fn update_budget(config: &ServerConfig) -> QueryBudget {
         strict_numeric_capacity: false, // Proof-only numeric capacity is opt-in.
         canonical_answers: false,
         ebv_semantics: None, // Retain an announced version, otherwise REC 2013.
+        exists_semantics: None, // As above.
         cancel: None,
     }
 }

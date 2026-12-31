@@ -60,9 +60,11 @@ An ordinary DISTINCT subquery can test a hidden outer variable with BOUND
 even if a different captured variable appears in the projection.
 [Correlated EXISTS with MINUS](exists-minus.md) documents how captured bindings
 affect solution domains, including those of eligible `SELECT DISTINCT` projections.
+A query with `VERSION "1.2"` follows [the rule of SPARQL 1.2](exists-minus.md#sparql-12):
+each group inside EXISTS starts with the tested solution.
 
-Query options can pin [EBV rules](ebv-dialects.md) to REC 2013 or the
-12 September 2026 SPARQL 1.2 draft. VERSION announcements are retained and
+Query options can pin [the rules for EBV and EXISTS](ebv-dialects.md) to REC 2013 or the
+SPARQL 1.2 drafts of 12 September and 22 December 2026. VERSION announcements are retained and
 explicit contradictions reject evaluation; this is not full 1.2 conformance.
 With your own `SparqlParser`, keep them via
 `parse_versioned_query`/`parse_versioned_update` (stable upstream parser API).
@@ -80,7 +82,7 @@ methods documented in [data formats](../data-formats/named-accessors.md).
 ```toml
 [dependencies]
 sparq-core = "0.1"
-sparq-engine = "0.1"   # default features: parallel, regex, digest, canonical-answers, spatial-join
+sparq-engine = "0.1"   # default features: parallel, regex, digest, canonical-answers, spatial-join, lateral
 oxrdf = { version = "0.3", features = ["rdf-12"] }   # only if you build Terms yourself
 ```
 
@@ -186,7 +188,7 @@ The ordinary text-query entry points take `&Graph` + `&str` and return `Result<_
 - A blank node label belongs to one basic graph pattern. `BIND` and `VALUES` end the
   pattern. A `FILTER` retains it, with a separate pattern inside `EXISTS` or `NOT EXISTS`.
   This also applies to UPDATE, where separate `WHERE` clauses cannot share labels.
-- `pub struct QueryBudget { pub ebv_semantics: Option<EbvSemantics>, pub deadline: Option<Instant> /*native only*/, pub max_rows: Option<usize>, pub max_bytes: Option<usize>, pub temporal_year_range: Option<(i64, i64)>, pub strict_numeric_capacity: bool, pub canonical_answers: bool, pub cancel: Option<Arc<AtomicBool>> }`
+- `pub struct QueryBudget { pub ebv_semantics: Option<EbvSemantics>, pub exists_semantics: Option<ExistsSemantics>, pub deadline: Option<Instant> /*native only*/, pub max_rows: Option<usize>, pub max_bytes: Option<usize>, pub temporal_year_range: Option<(i64, i64)>, pub strict_numeric_capacity: bool, pub canonical_answers: bool, pub cancel: Option<Arc<AtomicBool>> }`
   — `QueryBudget::unlimited()` is the no-op default. `max_rows` caps the working-set ROW count;
   `max_bytes` (`sq-s5is`) is the byte-accounted companion — it prices row WIDTH
   (`rows × vars × size_of::<Id>()`) plus the bytes of query-computed (BIND/aggregate/CONSTRUCT)
@@ -526,6 +528,30 @@ sparq_engine::query(&g,
 sparq_engine::query(&g,
     "SELECT ?s WHERE { { SELECT ?s WHERE { ?s <http://ex/age> ?a } ORDER BY DESC(?a) LIMIT 1 } }").unwrap();
 ```
+
+<a id="lateral"></a>**The first few for each solution: `LATERAL`** ([SEP-0006](https://github.com/w3c/sparql-dev/blob/main/SEP/SEP-0006/sep-0006.md),
+an extension of SPARQL). `A LATERAL { B }` evaluates `B` for each solution of `A`, whose values `B`
+sees. A sub-`SELECT` alone can't do this, because its `LIMIT` counts over all solutions:
+
+```rust
+sparq_engine::query(&g, "PREFIX ex: <http://ex/>
+    SELECT * WHERE {
+      ?team a ex:Team
+      LATERAL { SELECT ?team ?member ?age { ?member ex:team ?team ; ex:age ?age } ORDER BY DESC(?age) LIMIT 2 }
+    }").unwrap(); // the two oldest members of each team
+```
+
+- A sub-`SELECT` has to return the shared variable (`?team` above). Otherwise the `?team` in it is
+  another variable, as in every sub-`SELECT`. The same holds for `GROUP BY`.
+- `FILTER`, `BIND`, `OPTIONAL` and `MINUS` in `B` see the values of `A`. `BIND … AS` and `VALUES` in
+  `B` can't assign a variable of `A`: that is a syntax error.
+- A `B` that is an ordinary join is planned and evaluated as one. Otherwise each distinct set of
+  values that `B` uses costs one evaluation, which starts from these values. `EXPLAIN` then shows
+  `Lateral`, and `EXPLAIN ANALYZE` the sums over all evaluations.
+- With `SERVICE` in `B` (feature `service`), the endpoint gets the values in the text of the request,
+  and `SERVICE ?endpoint` can take its address from `A`. Unless it is an ordinary join, each distinct
+  set of values is one request. A limit on requests is checked before the first.
+- A query with `LATERAL` has no zero-knowledge trace.
 
 `GROUP_CONCAT` skips unbound members. An expression error or a bound blank node or
 triple term leaves the aggregate unbound, including with `DISTINCT`. IRIs and literals
@@ -1314,7 +1340,7 @@ SPARQL Update `USING` identity behavior.
   generation), so the check is re-run against the LIVE graph every eval — an UPDATE inserting a
   literal object publishes a new snapshot the next query re-checks; the verdict never outlives its
   snapshot (there is no plan/inference cache across snapshots; the result cache is keyed by
-  `(query, version, resolved EBV semantics)`). The same snapshot-aware column set is now also installed at the FUSED
+  `(query, version, resolved EBV and EXISTS semantics)`). The same snapshot-aware column set is now also installed at the FUSED
   conjunctive residual-FILTER sites (`eval_flat_conjunctive`, `eval_bgp_binary_capped`), drain-safe
   via `with_idfast_nonlit_cols` (the set drains on the first consuming `apply_filter`, so a nested
   EXISTS on a different `Bindings` layout sees the empty default). A differential test witnesses the
@@ -1667,7 +1693,7 @@ SPARQL Update `USING` identity behavior.
   The `value-join` test suite compares result bags with these optimizations disabled.
 - **Materialised-view / query-result cache** is the non-default `result-cache` cargo feature (bead
   `sq-a9cn`): `ResultCache::new(capacity)` is a bounded, version-aware LRU that stores a SELECT/ASK
-  `QueryResult` keyed by algebra, graph version, EBV semantics, canonical answer rules
+  `QueryResult` keyed by algebra, graph version, EBV and EXISTS semantics, canonical answer rules
   and numeric and temporal capacity settings. You can
   serve a prepared query through `cache.get_or_eval_prepared(&graph, &query, version, &budget)` (returns an `Arc<QueryResult>`). It re-serves
   the same read query against a slowly-changing graph without re-executing. **Soundness contract**:
@@ -1787,13 +1813,14 @@ SPARQL Update `USING` identity behavior.
   });
   # Ok::<(), String>(())
   ```
-- **Default cargo features** (`parallel`, `regex`, `digest`, `canonical-answers`, `spatial-join`):
+- **Default cargo features** (`parallel`, `regex`, `digest`, `canonical-answers`, `spatial-join`, `lateral`):
   `canonical-answers` adds [canonical answers](#canonical-answers); `spatial-join` joins geometries
   through an installed spatial index; `regex` powers REGEX/REPLACE; `digest`
-  powers MD5/SHA*; `parallel` enables rayon scan/join/sort/aggregate. The **wasm** crate
-  (`sparq-wasm`) disables defaults, so on `wasm32-unknown-unknown` REGEX/hash builtins and
-  `QueryBudget::deadline` are absent (`max_rows` still works) unless `sparq-wasm` forwards its
-  `regex` / `digest` features. NOW()/RAND()/UUID()/STRUUID() need `wasm-volatile-builtins` on
+  powers MD5/SHA*; `lateral` evaluates [`LATERAL`](#lateral); `parallel` enables rayon
+  scan/join/sort/aggregate. The **wasm** crate
+  (`sparq-wasm`) disables defaults, so on `wasm32-unknown-unknown` REGEX/hash builtins, `LATERAL`
+  and `QueryBudget::deadline` are absent (`max_rows` still works) unless `sparq-wasm` forwards its
+  `regex` / `digest` / `lateral` features. NOW()/RAND()/UUID()/STRUUID() need `wasm-volatile-builtins` on
   wasm32. Standalone browser builds can generate blank node identifiers without enabling
   those functions. Native builds always include them.
 - **Composition**: `with_functions` and `with_view` install thread-locally (propagated into rayon

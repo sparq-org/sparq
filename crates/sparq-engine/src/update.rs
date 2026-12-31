@@ -719,6 +719,9 @@ fn require_update_budget(budget: &crate::QueryBudget) -> Result<(), String> {
     if budget.ebv_semantics.is_some_and(|rule| rule != crate::EbvSemantics::Rec2013) {
         return Err("UPDATE supports only REC 2013 EBV semantics".into());
     }
+    if budget.exists_semantics.is_some_and(|rule| rule != crate::ExistsSemantics::Rec2013) {
+        return Err("UPDATE supports only REC 2013 EXISTS semantics".into());
+    }
     Ok(())
 }
 
@@ -735,7 +738,7 @@ fn operation_base(update: &Update, index: usize) -> Option<crate::exec::QueryBas
 fn apply_update_rebuild(graph: &Graph, upd: &Update) -> Result<Graph, String> {
     // A graph that refuses writes (opened read-only) is not updated, not even into a copy.
     graph.check_writable()?;
-    crate::exec::budget::with_query_budget(&crate::QueryBudget::unlimited(), crate::EbvSemantics::Rec2013, false, || {
+    crate::exec::budget::with_dialect(&crate::QueryBudget::unlimited(), crate::Dialect::default(), false, || {
         let mut ds = Dataset::decode(graph)?;
         let _shared = crate::exec::query_base_worker_install(&upd.base_iri);
         for (index, op) in upd.operations.iter().enumerate() {
