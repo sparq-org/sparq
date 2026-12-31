@@ -11,6 +11,8 @@
 //!
 //! A slot opens under its own lock, so opening one must never wait for the Rayon pool, whose
 //! workers may be waiting for that lock.
+//! A compaction and a vacuum, which need every slot, open several at a time on that pool: they
+//! have the store to themselves, and a slot opened through `&mut` takes no lock.
 
 use super::*;
 
@@ -22,10 +24,12 @@ use super::*;
 /// error instead, and [`Graph::open_all_named`] to find it out for every slot at once.
 pub struct NamedGraph(Slot);
 
-// The open graph stays inline: it is the common case, and boxing it would add a pointer hop.
-#[allow(clippy::large_enum_variant)]
+// The graph is behind a pointer: a store lists every named graph it holds, and one that nothing
+// reads must not take the space of an open graph. Removing a named graph moves all that come
+// after it in the list, but not their contents: see `a_named_graph_is_small_to_move`. A graph in
+// memory may be shared with the forks of its dataset.
 enum Slot {
-    Open(Graph),
+    Open(std::sync::Arc<Graph>),
     #[cfg(feature = "mmap")]
     Deferred(DeferredSlot),
 }
@@ -33,20 +37,23 @@ enum Slot {
 /// A store slot not yet opened through `&mut`.
 #[cfg(feature = "mmap")]
 struct DeferredSlot {
-    graph: std::sync::OnceLock<Graph>,
+    graph: std::sync::OnceLock<std::sync::Arc<Graph>>,
     pending: Box<PendingSlot>,
 }
 
-/// Everything a deferred slot open needs from its store.
+/// Everything a deferred slot open needs from its store. There is one per named graph, so what
+/// the store's slots have in common is shared.
 #[cfg(feature = "mmap")]
 pub(crate) struct PendingSlot {
-    pub(crate) dir: std::path::PathBuf,
+    /// The directory that holds the store's slot directories.
+    pub(crate) named_dir: std::sync::Arc<std::path::Path>,
+    pub(crate) slot: u32,
     pub(crate) lock: Option<std::sync::Arc<dir_lock::DirLock>>,
     pub(crate) writable: bool,
     /// The store's durable tree, joined on open. `None` for a read-only store.
     pub(crate) tree: Option<std::sync::Arc<TreeState>>,
     /// Why the store refuses writes, when it was frozen before this slot opened.
-    pub(crate) frozen: Option<String>,
+    pub(crate) frozen: Option<std::sync::Arc<str>>,
     /// Serialises concurrent first opens through `&self`.
     opening: std::sync::Mutex<()>,
 }
@@ -66,24 +73,32 @@ pub(crate) mod slot_visits {
     }
 }
 
+// The named graphs that this thread has looked into, once for each time.
+#[cfg(test)]
+thread_local! {
+    pub(crate) static LOOKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 impl NamedGraph {
     /// A named graph that is already open.
     #[inline]
     pub(crate) fn new(graph: Graph) -> Self {
-        Self(Slot::Open(graph))
+        Self(Slot::Open(std::sync::Arc::new(graph)))
     }
 
     /// A store slot that opens on first access.
     #[cfg(feature = "mmap")]
     pub(crate) fn deferred(
-        dir: std::path::PathBuf,
+        named_dir: std::sync::Arc<std::path::Path>,
+        slot: u32,
         lock: Option<std::sync::Arc<dir_lock::DirLock>>,
         writable: bool,
     ) -> Self {
         Self(Slot::Deferred(DeferredSlot {
             graph: std::sync::OnceLock::new(),
             pending: Box::new(PendingSlot {
-                dir,
+                named_dir,
+                slot,
                 lock,
                 writable,
                 tree: None,
@@ -100,6 +115,8 @@ impl NamedGraph {
     /// other graphs are unaffected.
     #[inline]
     pub fn try_graph(&self) -> std::io::Result<&Graph> {
+        #[cfg(test)]
+        LOOKS.set(LOOKS.get() + 1);
         match &self.0 {
             Slot::Open(graph) => Ok(graph),
             #[cfg(feature = "mmap")]
@@ -115,12 +132,17 @@ impl NamedGraph {
         if let Slot::Deferred(slot) = &mut self.0 {
             let graph = match slot.graph.take() {
                 Some(graph) => graph,
-                None => slot.pending.open()?,
+                None => std::sync::Arc::new(slot.pending.open()?),
             };
             self.0 = Slot::Open(graph);
         }
         match &mut self.0 {
-            Slot::Open(graph) => Ok(graph),
+            Slot::Open(graph) => {
+                if std::sync::Arc::get_mut(graph).is_none() {
+                    *graph = std::sync::Arc::new(graph.try_fork()?);
+                }
+                Ok(std::sync::Arc::get_mut(graph).expect("the graph was just forked"))
+            }
             #[cfg(feature = "mmap")]
             Slot::Deferred(_) => unreachable!("opened above"),
         }
@@ -130,7 +152,9 @@ impl NamedGraph {
     pub(crate) fn try_into_graph(mut self) -> std::io::Result<Graph> {
         self.try_graph_mut()?;
         match self.0 {
-            Slot::Open(graph) => Ok(graph),
+            Slot::Open(graph) => {
+                Ok(std::sync::Arc::into_inner(graph).expect("the only owner after a write access"))
+            }
             #[cfg(feature = "mmap")]
             Slot::Deferred(_) => unreachable!("opened above"),
         }
@@ -139,10 +163,12 @@ impl NamedGraph {
     /// The graph when its slot is already open, without opening it.
     #[inline]
     pub(crate) fn opened(&self) -> Option<&Graph> {
+        #[cfg(test)]
+        LOOKS.set(LOOKS.get() + 1);
         match &self.0 {
             Slot::Open(graph) => Some(graph),
             #[cfg(feature = "mmap")]
-            Slot::Deferred(slot) => slot.graph.get(),
+            Slot::Deferred(slot) => slot.graph.get().map(std::sync::Arc::as_ref),
         }
     }
 
@@ -178,6 +204,26 @@ impl NamedGraph {
         self.deref_graph().is_directory_backed()
     }
 
+    /// Whether this is an open graph that [`share`](Self::share) may give to a fork: nothing in
+    /// it belongs to a store.
+    pub(crate) fn is_in_memory(&self) -> bool {
+        matches!(&self.0, Slot::Open(graph) if graph.is_in_memory())
+    }
+
+    /// The same graph for a fork of its dataset. Whoever writes to it first takes a fork.
+    pub(crate) fn share(&self) -> NamedGraph {
+        match &self.0 {
+            Slot::Open(graph) => Self(Slot::Open(std::sync::Arc::clone(graph))),
+            #[cfg(feature = "mmap")]
+            Slot::Deferred(_) => unreachable!("only graphs in memory are shared"),
+        }
+    }
+
+    /// Whether both are one graph that a fork shares.
+    pub(crate) fn is_shared_with(&self, other: &NamedGraph) -> bool {
+        matches!((&self.0, &other.0), (Slot::Open(a), Slot::Open(b)) if std::sync::Arc::ptr_eq(a, b))
+    }
+
     #[inline]
     fn deref_graph(&self) -> &Graph {
         match self.try_graph() {
@@ -205,16 +251,22 @@ impl DeferredSlot {
         if let Some(graph) = self.graph.get() {
             return Ok(graph);
         }
-        let graph = self.pending.open()?;
+        let graph = std::sync::Arc::new(self.pending.open()?);
         Ok(self.graph.get_or_init(|| graph))
     }
 }
 
 #[cfg(feature = "mmap")]
 impl PendingSlot {
+    /// The slot's own directory.
+    pub(crate) fn dir(&self) -> std::path::PathBuf {
+        self.named_dir.join(self.slot.to_string())
+    }
+
     fn open(&self) -> std::io::Result<Graph> {
         Graph::open_deferred_slot(self).map_err(|e| {
-            let dir = self.dir.display();
+            let dir = self.dir();
+            let dir = dir.display();
             std::io::Error::new(
                 e.kind(),
                 format!("the named graph in {dir} could not be opened: {e}"),
@@ -234,13 +286,9 @@ impl std::ops::Deref for NamedGraph {
 
 impl std::ops::DerefMut for NamedGraph {
     fn deref_mut(&mut self) -> &mut Graph {
-        if let Err(e) = self.try_graph_mut() {
-            open_failed(&e);
-        }
-        match &mut self.0 {
-            Slot::Open(graph) => graph,
-            #[cfg(feature = "mmap")]
-            Slot::Deferred(_) => unreachable!("opened above"),
+        match self.try_graph_mut() {
+            Ok(graph) => graph,
+            Err(e) => open_failed(&e),
         }
     }
 }

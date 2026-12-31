@@ -150,3 +150,43 @@ fn sched_error_display_is_distinct_and_nonempty() {
     let err: &dyn std::error::Error = &SchedError::Shutdown;
     assert!(err.source().is_none());
 }
+
+/// Dropping the scheduler refuses the jobs that still wait, and returns only when the running
+/// ones are done.
+#[test]
+fn a_drop_refuses_queued_jobs_and_waits_for_running_ones() {
+    let sched = Scheduler::<u32>::new(SchedulerConfig {
+        workers: 2,
+        heavy_concurrency: 1,
+        heavy_threshold: 100,
+    });
+    let (started, ready) = mpsc::channel();
+    let running = [1, 100].map(|cost| {
+        let started = started.clone();
+        let (release, gate) = mpsc::channel::<()>();
+        let ticket = sched.submit(cost, move || {
+            let _ = started.send(());
+            let _ = gate.recv();
+            7
+        });
+        (release, ticket)
+    });
+    for _ in 0..2 {
+        ready.recv_timeout(Duration::from_secs(60)).expect("the job starts");
+    }
+    let queued = [1, 100].map(|cost| sched.submit(cost, || 8));
+    assert_eq!(sched.depth(), (1, 1, 1));
+
+    let (releases, tickets): (Vec<_>, Vec<_>) = running.into_iter().unzip();
+    // The running jobs end only after the queued ones were refused.
+    let refused = std::thread::spawn(move || {
+        let outcomes = queued.map(|ticket| ticket.wait());
+        drop(releases);
+        outcomes
+    });
+    drop(sched);
+    for ticket in &tickets {
+        assert_eq!(ticket.try_take(), Some(Ok(7)), "the drop waited for the job");
+    }
+    assert_eq!(refused.join().expect("join"), [Err(SchedError::Shutdown), Err(SchedError::Shutdown)]);
+}

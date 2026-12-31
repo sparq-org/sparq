@@ -1095,6 +1095,13 @@ Rules that follow:
   wait for it; `vacuum` also waits for its own, so that what it erased is gone when it returns.
   If the process dies first, the next writable open removes the rest; a read-only open is
   refused until then, as after any interrupted swap.
+- **Compacting while updates go on.** `compact` keeps the graph borrowed until the new base is
+  written. `begin_compaction()?` returns a `Compaction` instead, whose `write()?` does that on
+  any thread, while the graph is read and changed; `finish_compaction(written)?` then adds the
+  changes made meanwhile and swaps the base in. Until then, or until the value is dropped, other
+  rewrites of the store fail. `StoreSize::of(dir)?` says how long the logs are (`logs`), the rest
+  (`base`), and what a compaction needs on the volume (`needed()`, `free`);
+  `WrittenCompaction::size()?` gives the same for the new base.
 - **A failed swap** (`compact`, `vacuum`, `restore_in_place`) leaves the directory old-or-new,
   never lost: it is recovered at once, under the graph's lock. Completed, the call succeeds and
   the graph is the new store; rolled back, the error is returned and the graph keeps logging to

@@ -113,7 +113,8 @@ raising `replicaCount`.
 - For `sparq-server`, with the read-only root filesystem, give `--persist` a subdirectory of the
   volume (`/data/store`): a compaction or restore renames the store directory and
   needs the lock file beside it, so with `--persist /data` (lock file in `/`) the
-  server starts, but `/admin/compact` and durable restores are refused.
+  server starts, but `/admin/compact` and durable restores are refused, and the logs of the
+  store grow with every update.
 - Leave `image.repository` empty for the selector-dependent canonical image.
   Set `image.repository`, `image.tag`, and `imagePullSecrets` for a fork, pinned
   release, or private registry. The default `latest` tag uses pull policy
