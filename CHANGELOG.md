@@ -29,12 +29,23 @@ is not on npm or PyPI. 0.2.1 is the first complete release with the changes list
   document. Many small documents with a large context, such as the one of schema.org, load
   much faster. (#7991)
 
+- **sparq-cli:** `tabular` refuses a mapping without any triples map instead of importing nothing.
+  A referencing object map without a join condition works if both sides read the same source.
+  With a mapping, `--out` writes the statements in the same order on every run.
+- **sparq-cli:** `tabular` keeps the base direction of a constant in a mapping (`"x"@ar--rtl`).
+
 ### Added
 
 - **Which graphs a query reads.** `sparq_engine::with_read_trace` (feature `read-trace`)
   reports the graphs that queries read, across worker threads and under a `DatasetView`.
   `sparq-server --access-audit-graphs` (feature `access-audit`) writes them to the
   access-audit sink for each query on `/sparql` (#3376).
+
+- **sparq-cli:** `tabular` (feature `tabular`) reads JSON and JSON Lines files with an RML mapping,
+  in the current and the first RML vocabulary, and joins them with CSV files (#8091).
+- **sparq-cli:** the opt-in feature `tabular-sqlite` lets `tabular` read SQLite files: a direct
+  mapping of all tables with their keys and foreign keys, and tables, views and queries
+  (`rr:sqlQuery`) in R2RML and RML mappings (#8091).
 
 ### Merged changes
 

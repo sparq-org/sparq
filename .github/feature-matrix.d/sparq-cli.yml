@@ -56,16 +56,23 @@
   test: true
 
 # sq-lsp7k.8: the `tabular` subcommand — materializing tabular→RDF import (CSV
-# direct mapping + the R2RML materializing subset over CSV logical tables). The module,
-# its inline unit tests, and tests/tabular_cli.rs (incl. the data-driven W3C-adapted R2RML
-# fixture suite under tests/fixtures/r2rml/) are all `#[cfg(feature = "tabular")]`, so the
-# default build never compiles or runs them — this leg is what keeps them lit in CI.
-# Zero new deps (first-party RFC-4180 reader; mappings parse via sparq-core's Turtle path).
-# Verified: `cargo test -p sparq-cli --features tabular -- --list` shows the 29 inline
-# tabular::tests + 9 tabular_cli tests.
+# direct mapping, the R2RML materializing subset over CSV logical tables, RML over JSON and
+# CSV files). The module, its inline unit tests, tests/tabular_cli.rs (incl. the data-driven
+# W3C-adapted R2RML fixture suite under tests/fixtures/r2rml/) and tests/tabular_rml_cli.rs are
+# all `#[cfg(feature = "tabular")]`, so the default build never compiles or runs them — this leg
+# is what keeps them lit in CI. JSON files are read with json-event-parser.
 - name: "sparq-cli (tabular)"
   crate: "sparq-cli"
   features: "tabular"
+  test: true
+
+# `tabular-sqlite` adds SQLite files to `tabular` and compiles the C library of SQLite, so it is
+# a feature of its own. The leg above covers a build without it: `tabular/no_sqlite.rs` and the
+# message that names the missing feature. This one runs tests/tabular_sqlite_cli.rs and the unit
+# tests of `tabular/sqlite.rs`.
+- name: "sparq-cli (tabular-sqlite)"
+  crate: "sparq-cli"
+  features: "tabular-sqlite"
   test: true
 
 # sq-lsp7k.28: the deterministic RDF triple-set `diff` subcommand and its

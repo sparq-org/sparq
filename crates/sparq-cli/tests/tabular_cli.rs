@@ -450,3 +450,15 @@ fn errors_are_loud_and_typed() {
         assert_eq!(code, 2, "{}: {err}", out.display());
     }
 }
+
+/// Without the feature `tabular-sqlite`, an SQLite file is named as one, not read as CSV.
+#[cfg(not(feature = "tabular-sqlite"))]
+#[test]
+fn an_sqlite_file_needs_its_feature() {
+    let dir = scratch("sqlite-off");
+    let db = dir.join("shop.db");
+    std::fs::write(&db, b"SQLite format 3\0 and more").unwrap();
+    let (code, _, err) = run3(&["tabular", s(&db)]);
+    assert_eq!(code, 1, "{err}");
+    assert!(err.contains("--features tabular-sqlite"), "{err}");
+}
