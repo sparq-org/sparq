@@ -1131,6 +1131,7 @@ fn drain_from_env() -> Result<Drain, &'static str> {
     let token = std::env::var_os(ENV_DRAIN_TOKEN)
         .map(|v| v.into_string().map_err(|_| "SOLID_SERVER_DRAIN_TOKEN must be ASCII"))
         .transpose()?;
+    #[cfg(unix)]
     if env_flag(ENV_DRAIN_ON_SIGTERM) {
         eprintln!("  HANDOVER: SIGTERM starts a drain ({ENV_DRAIN_ON_SIGTERM})");
     }
