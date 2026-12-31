@@ -1530,13 +1530,14 @@ curl -X POST -H 'Content-Type: application/json' http://127.0.0.1:3030/terse/tra
 ```
 
 - `--terse-vectors FILE` / `SPARQ_TERSE_VECTORS` opens a `.spqv` store (see the `vector-search`
-  skill). Its vectors belong to the ids of one stored database. So build it from
-  `Graph::open(<dir>)`, and start the server with that directory as `--persist`. Anything else is
-  a start-up error.
-- After a write the store no longer fits the data: phrases without a label are a `409` until you
-  build it again. A restore retires it too. The start-up check can't see that an import or a
-  restore gave the same terms other ids, so always build the store again after one.
-- A phrase without a label and without a vector is a `400`, and so is a vector of the wrong
+  skill). Build it from `Graph::open(<dir>)` and use that directory for `--persist`. Startup
+  requires `--terse`, an existing database and no `--restore`. It cannot verify the term ids.
+- When no label matches, the vector lookup returns `409` if the graph fingerprint differs from
+  the store's, even if the request omitted the vector. The fingerprint covers the dictionary
+  term set and default graph triple count. A write can leave both unchanged, and a new import
+  can assign different ids to the same terms. Rebuild the store and restart the server after
+  writes, imports or restores. A live restore drops the loaded vector store.
+- Otherwise a phrase without a label and without a vector is a `400`, and so is a vector of the wrong
   length. At most 8 phrases of 256 bytes and 1 MiB of JSON per request.
 - A server with `--solid-authz` refuses phrases (`403`): labels are not filtered per user.
 

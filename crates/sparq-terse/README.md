@@ -79,7 +79,9 @@ for r in &exp.resolutions {
 - **The §6 soundness envelope, enforced.** Every bind echoes IRI + score + runner-up +
   confidence + method; below the confidence floor or inside the ambiguity margin `V()`
   refuses to bind (`TerseError::Unresolved` with candidates) — loud-fail beats
-  silent-wrong; a stale vector store is a hard `TerseError::StaleStore` (§6.5).
+  silent-wrong. A graph fingerprint mismatch returns `TerseError::StaleStore` (§6.5).
+  The check misses reassigned term ids. Use the exact persisted graph the vectors came from
+  and rebuild the store after writes, imports or restores.
 - **Opt-in / lean-core by construction.** The default build depends only on
   `spargebra` (to re-parse its own output). The `vectors` feature is the only thing
   that pulls `sparq-core`/`sparq-nlq`/`sparq-vectors`. **Zero edits** to `sparq-core`,

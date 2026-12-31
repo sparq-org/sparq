@@ -764,18 +764,18 @@ pub struct ServerConfig {
     ///
     /// This field exists only with the `terse` cargo feature (like [`tpf`](Self::tpf) under
     /// `tpf`); a build without that feature compiles no terse code and pays zero cost. Set by the
-    /// binary's `--terse` flag / `SPARQ_TERSE=1` env. Transpiling neither reads nor mutates the
-    /// store, but it is a query-shaped operation, so the endpoint is gated by the read auth like a
-    /// GET. A `V("phrase")` is a `400` unless the `terse-vectors` feature is compiled in: it then
-    /// becomes the entity with that label in the default graph.
+    /// binary's `--terse` flag / `SPARQ_TERSE=1` env. The endpoint requires read access like a
+    /// GET and never modifies the store. Keywords need no data. A `V("phrase")` returns `400`
+    /// without the `terse-vectors` feature. With it, phrase lookup reads labels in the default
+    /// graph and can fall back to a vector search.
     #[cfg(feature = "terse")]
     pub terse: bool,
     /// The `.spqv` vector store for a `V("phrase")` that no label matches; the client sends the
     /// phrase's vector. Vectors are keyed by the ids of one stored database, so this needs
     /// [`terse`](Self::terse) and a [`persist_dir`](Self::persist_dir) that already holds the
-    /// database the store was built from; anything else is a start-up error. After a write the
-    /// store no longer fits, and only labels work. Set by `--terse-vectors` /
-    /// `SPARQ_TERSE_VECTORS`.
+    /// database the store was built from. Vector lookup returns `409` if the graph fingerprint
+    /// differs. The fingerprint cannot detect reassigned term ids or every write. Rebuild the
+    /// store after writes, imports or restores. Set by `--terse-vectors` / `SPARQ_TERSE_VECTORS`.
     #[cfg(feature = "terse-vectors")]
     pub terse_vectors: Option<std::path::PathBuf>,
     /// (sq-lsp7k.10) OPT-IN named-parameterized-template surface. When `true`, the
