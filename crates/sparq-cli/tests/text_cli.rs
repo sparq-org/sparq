@@ -104,6 +104,21 @@ fn every_form_of_query_searches() {
     }
 }
 
+#[test]
+fn a_search_sees_what_was_inferred() {
+    let dir = Dir::new("reason");
+    let sub = "http://www.w3.org/2000/01/rdf-schema#subPropertyOf";
+    let data = dir.file(
+        "data.nt",
+        &format!("<urn:p> <{sub}> <urn:q> .\n<urn:a> <urn:p> \"fox\" .\n"),
+    );
+    let query = format!("{PREFIX} SELECT ?s {{ ?s <urn:q> ?t . ?t text:matches \"fox\" }}");
+    let mut args = vec!["query", &data, "ntriples", &query, "--format", "tsv"];
+    assert_eq!(print(&args), "?s\n");
+    args.extend(["--reason", "rdfs"]);
+    assert_eq!(print(&args), "?s\n<urn:a>\n");
+}
+
 /// `VERSION` chooses the rules of the language, here for a number that is not one.
 #[test]
 fn a_query_keeps_its_version() {
