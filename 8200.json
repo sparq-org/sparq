@@ -1,0 +1,14 @@
+{
+ "pr": 8200,
+ "sha": "d717b40374789299e7e9a57f48746b91b64f18c1",
+ "title": "fix(core): read RDF/XML as specified, refuse cut-off documents",
+ "message": "",
+ "thread": "cmsg_01SxfworQBfyevnJT75QXMSGC1w4MnhD8pu33AoSaq7Mke",
+ "joined": "2026-12-31T01:42:34.562275+00:00",
+ "hold_from": "2026-12-31T01:42:34.562275+00:00",
+ "reruns": 0,
+ "built_with": "",
+ "fixes_main": "",
+ "note": "",
+ "side_check_ok": ""
+}
