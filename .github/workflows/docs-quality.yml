@@ -26,6 +26,9 @@ on:
     # checks that read them.
     types: [opened, synchronize, reopened]
   merge_group:
+  # Several queued pull requests that are tested together (scripts/merge/batch.py).
+  push:
+    branches: ["claude/merge-batch-*"]
   # Started on main after merges by post-merge.yml (ci/post-merge.toml).
   workflow_dispatch:
 
@@ -334,6 +337,10 @@ jobs:
           # needs: workflows Cargo.toml rust-toolchain* **/rust-toolchain* scripts/tests/_yaml_seam.py
           # needs: scripts/tests/test_rust_toolchains.py
           python3 scripts/tests/test_rust_toolchains.py
+
+          # The command that merges main into a branch, and the changelog entries in files of their own.
+          # needs: tools changelog/**
+          python3 scripts/tests/test_update_branch.py
 
           # SUITES OF THE CI SCRIPTS, which read only scripts, workflows and their settings.
           # needs: tools

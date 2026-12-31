@@ -10,6 +10,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from pathlib import Path
 from unittest.mock import patch
@@ -21,6 +22,7 @@ shared = importlib.import_module("merge_state")
 spec = importlib.util.spec_from_file_location("queue_under_test", MERGE / "merge_queue.py")
 q = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(q)
+batch = importlib.import_module("batch")
 
 
 REAL_RUN = shared.State.run
@@ -95,8 +97,12 @@ class Fake:
     def pull(self, n):
         return self.prs[n]["pull"]
 
-    def files(self, n, count):
-        return self.prs[n]["files"]
+    def touched(self, s):
+        return next(p["files"] for p in self.prs.values() if p["pull"]["head"]["sha"] == s)
+
+    def clash(self, ours, theirs, shared):
+        assert shared
+        return self.merge(ours, theirs) is None
 
     def docs_runs(self, head):
         self.docs_reads.append(head)
@@ -126,7 +132,7 @@ class Fake:
     def fetch(self, prs):
         pass
 
-    def merge(self, a, b):
+    def merge(self, a, b, message=""):
         def names(x):
             if isinstance(x, frozenset):
                 return x
@@ -136,7 +142,7 @@ class Fake:
         both = names(a) | names(b) | {0}
         return None if any(set(c) <= both for c in self.conflicts) else both - {0} or frozenset([-1])
 
-    def land(self, e):
+    def land(self, e, batch=""):
         n = e["pr"]
         if n in self.codes:
             return self.codes[n], "code"
@@ -161,6 +167,10 @@ class Order(unittest.TestCase):
             self.addCleanup(item.stop)
         os.environ.pop("SIDE_CHECK_OK", None)
         self.gh = Fake()
+        # Without batches. The class Together has them.
+        small = patch.object(batch, "SIZE", 1)
+        small.start()
+        self.addCleanup(small.stop)
 
     def add(self, n, at=0):
         return q.add(self.gh, n, sha(n), "t", "m", T0 + at * MIN)
@@ -216,7 +226,9 @@ class Order(unittest.TestCase):
 
         self.gh.fetch, self.gh.merge = fetch, simulate
         self.drain(4)
-        self.assertEqual(seen, [("tip-0/main", sha(1)), ("tip-1/main", sha(2)), ("tip-2/main", sha(3))])
+        # Some were read ahead with an older main too, but the last look counts.
+        self.assertEqual({head: base for base, head in seen},
+                         {sha(1): "tip-0/main", sha(2): "tip-1/main", sha(3): "tip-2/main"})
         self.assertEqual(self.gh.landed, [1, 2, 3])
 
     def test_ready_entry_passes_first_check_then_older_entry_retests_and_merges(self):
@@ -501,15 +513,15 @@ class Order(unittest.TestCase):
         for n in (1, 2, 3):
             self.gh.pr(n, ["a.md"])
             self.add(n)
-        load = q.load
+        read = self.state.read
 
-        def vanish(name):
-            if name == q.entry_path(1):
-                self.state.data.pop(name, None)
-            return load(name)
+        def vanish():
+            files = read()
+            self.state.data.pop("1.json", None)
+            return files
 
         self.gh.fetch = lambda prs: self.state.data.pop("2.json", None)
-        with patch.object(q, "load", vanish):
+        with patch.object(self.state, "read", vanish), patch.object(q, "AGE", 0):
             self.drain(1)
         self.assertEqual((self.gh.landed, self.left()), ([3], []))
 
@@ -518,16 +530,88 @@ class Order(unittest.TestCase):
         self.gh.pr(2, ["crates/b/y.rs"])
         self.add(1)
         self.add(2)
-        real = self.gh.files
+        real = self.gh.touched
 
-        def files(n, count):
-            if n == 1:
+        def touched(s):
+            if s == sha(1):
                 raise RuntimeError("offline")
-            return real(n, count)
+            return real(s)
 
-        self.gh.files = files
+        self.gh.touched = touched
         self.assertIn("offline", self.drain(3))
         self.assertEqual((self.gh.landed, self.left()), ([2], [1]))
+
+    def test_a_drain_stops_by_itself_and_says_so(self):
+        for n in (1, 2):
+            self.gh.pr(n, [f"crates/{n}/x.rs"])
+            self.add(n, n)
+        with patch.object(q, "LIMIT", -1), patch.object(self.gh, "newest_run") as asked:
+            self.assertIn("Run the same command again", self.drain(3))
+        self.assertEqual((self.gh.landed, self.left(), asked.call_count), ([], [1, 2], 0))
+        self.assertNotIn(shared.LEASE, self.state.data)
+        self.assertNotIn("Run the same command again", self.drain(4))
+        self.assertEqual(self.gh.landed, [1, 2])
+
+    def test_notes_share_a_commit_but_a_merge_and_a_rerun_are_written_at_once(self):
+        for n, check in ((1, "running"), (2, "running"), (3, "success"), (4, "success"), (5, "running")):
+            self.gh.pr(n, [f"crates/{n}/x.rs"], check)
+            self.add(n, n)
+        self.gh.stale.add(4)
+        commits, change = [], self.state.change
+
+        def count(edit):
+            before = self.state.read()
+            change(edit)
+            commits.append(sorted(n for n in before.keys() | self.state.read().keys()
+                                  if before.get(n) != self.state.read().get(n) and n != shared.LEASE))
+
+        with patch.object(self.state, "change", count):
+            self.drain(6)
+        self.assertEqual([c for c in commits if c], [["1.json", "2.json", "3.json"],
+                                                       ["4.json", "5.json"], ["4.json"]])
+        self.assertIn("was started again", self.state.entry(4)["note"])
+
+    def test_a_hold_during_the_drain_stops_everything_but_the_fix(self):
+        for n in (1, 2, 3):
+            self.gh.pr(n, [f"crates/{n}/x.rs"])
+            self.add(n, n)
+        with patch.dict(os.environ, {"FIXES_MAIN": "1"}):
+            self.add(3, 3)
+        land = self.gh.land
+
+        def hold(entry, batch=""):
+            self.state.data[q.MAIN_HOLD] = "fix #3\n"
+            return land(entry)
+
+        self.gh.land = hold
+        with patch.object(q, "AGE", 0):
+            self.drain(4)
+        self.assertEqual((self.gh.landed, self.left()), ([1, 3], [2]))
+        self.assertEqual(q.load(q.entry_path(2))["note"], "")
+
+    def test_no_entry_expires_when_a_hold_begins_during_the_drain(self):
+        for n, at in ((2, 1), (1, 12 * 60)):
+            self.gh.pr(n, [f"crates/{n}/x.rs"])
+            self.add(n, at)
+
+        def hold(*args):
+            self.state.data[q.MAIN_HOLD] = "main is broken\n"
+
+        with patch.object(q, "AGE", 0), patch.object(self.gh, "fetch", hold):
+            self.drain(13 * 60)
+        self.assertEqual((self.gh.landed, self.left()), ([], [2, 1]))
+
+    def test_only_a_file_that_both_change_is_compared(self):
+        self.gh.pr(1, ["docs/a.md"], "running")
+        self.gh.pr(2, ["docs/b.md"])
+        self.gh.pr(3, ["docs/a.md", "docs/c.md"])
+        for n in (1, 2, 3):
+            self.add(n, n)
+        with patch.object(self.gh, "clash", return_value=True) as clash:
+            self.assertIn("#3 (thread cmsg_3) waiting: waits for #1, which is before it: they conflict",
+                          self.drain(4))
+        self.assertEqual([call.args[1:] for call in clash.call_args_list], [(sha(1), {"docs/a.md"})])
+        self.assertEqual(self.gh.landed, [2])
 
     def test_each_stuck_thread_and_its_next_action_are_shown_even_when_another_merges(self):
         for n in (1, 2, 3):
@@ -586,6 +670,8 @@ class Order(unittest.TestCase):
 
                 self.gh.land = change
                 self.drain(5)
+                self.assertEqual((self.gh.landed, self.gh.reruns), ([], []))
+                self.drain(6)
                 self.assertEqual((self.gh.landed, self.gh.reruns), ([2], []))
 
     def test_a_check_that_started_during_the_drain_does_not_get_repeated(self):
@@ -665,6 +751,67 @@ class Git(unittest.TestCase):
             with self.assertRaises(RuntimeError):
                 gh.merge("main", "nothing")
             self.assertEqual(g("show", "-s", "--format=%P", after), g("rev-parse", "main"))
+
+
+    def test_the_short_comparison_agrees_with_the_whole_merge(self):
+        with tempfile.TemporaryDirectory() as d:
+            gh, lines = q.GitHub(), [f"line {n}" for n in range(40)]
+            gh.dir = d
+
+            def g(*a):
+                r = gh.git("-c", "user.name=a", "-c", "user.email=a@a", *a)
+                self.assertEqual(r.returncode, 0, r.stderr)
+                return r.stdout.strip()
+
+            def branch(name, change):
+                g("checkout", "-qfB", name, "main")
+                change(Path(d))
+                g("add", "-A")
+                g("commit", "-qm", name)
+                return g("rev-parse", name)
+
+            def text(at, new, name="log.md"):
+                return lambda root: (root / name).write_text(
+                    "\n".join([*lines[:at], new, *lines[at:]]) + "\n")
+
+            g("init", "-qb", "main")
+            for name in ("log.md", "old.md"):
+                Path(d, name).write_text("\n".join(lines) + "\n")
+            Path(d, "data.bin").write_bytes(bytes(range(256)))
+            Path(d, "latin.txt").write_bytes("é\n".encode("latin-1") * 40)
+            g("add", ".")
+            g("commit", "-qm", "0")
+            gh.main = g("rev-parse", "main")
+            heads = {name: branch(name.replace(" ", "-"), change) for name, change in {
+                "top": text(0, "one"), "also the top": text(0, "two"), "end": text(40, "three"),
+                "the same as top": text(0, "one"),
+                "removed": lambda root: (root / "log.md").unlink(),
+                "added": text(0, "x", "new.md"), "added too": text(3, "y", "new.md"),
+                "moved": lambda root: (root / "old.md").rename(root / "moved.md"),
+                "edited": text(5, "z", "old.md"),
+                "not UTF-8": lambda root: (root / "latin.txt").write_bytes(b"\xe8\n" + b"\xe9\n" * 39),
+                "nor this": lambda root: (root / "latin.txt").write_bytes(b"\xe9\n" * 39 + b"\xe8\n"),
+                "binary": lambda root: (root / "data.bin").write_bytes(b"\0a"),
+                "binary too": lambda root: (root / "data.bin").write_bytes(b"\0b"),
+            }.items()}
+            verdicts = {}
+            for one, a in heads.items():
+                after = gh.merge(gh.main, a)
+                for two, b in heads.items():
+                    both = set(gh.touched(a)) & set(gh.touched(b))
+                    if one != two and both:
+                        verdicts[one, two] = gh.clash(after, b, both)
+                        self.assertEqual(verdicts[one, two], gh.merge(after, b) is None, (one, two))
+            self.assertEqual(gh.touched(heads["moved"]), ["moved.md", "old.md"])
+            conflicts = {frozenset(pair) for pair, found in verdicts.items() if found}
+            self.assertEqual(conflicts, {frozenset(pair) for pair in (
+                ("top", "also the top"), ("the same as top", "also the top"), ("removed", "top"),
+                ("removed", "also the top"), ("removed", "end"), ("removed", "the same as top"),
+                ("added", "added too"), ("binary", "binary too"))})
+            # The usual case needs no whole merge.
+            after = gh.merge(gh.main, heads["top"])
+            with patch.object(gh, "merge", side_effect=AssertionError("a whole merge")):
+                self.assertFalse(gh.clash(after, heads["end"], {"log.md"}))
 
 
 class Shared(unittest.TestCase):
@@ -771,7 +918,7 @@ class Shared(unittest.TestCase):
 
 # A different process per REST call, as in production. All writes stop in the log.
 FAKE_GH = r"""#!/usr/bin/env python3
-import json, os, sys
+import json, os, sys, time
 from pathlib import Path
 
 assert sys.argv[1] == "api" and sys.argv[2].startswith("repos/sparq-org/sparq/"), sys.argv
@@ -785,6 +932,9 @@ routes = json.loads(Path(os.environ["ROUTES"]).read_text())
 result = routes.get(path, routes.get(key, "ERROR"))
 if isinstance(result, dict) and "then" in result:
     result = result["then"][min(previous, len(result["then"]) - 1)]
+if result == "STOP":  # The session stops the script that waits for this answer.
+    os.kill(os.getppid(), 15)
+    time.sleep(20)
 if result == "ERROR":
     sys.exit(f"cannot read {path}")
 if result is not None:
@@ -935,6 +1085,12 @@ class Guard(unittest.TestCase):
         git("checkout", "-qb", "dependabot/docker/debian-14", cls.tip)
         (cls.repo / "Dockerfile").write_text("FROM debian:14\n")
         cls.debian = commit(20, "Bump debian")
+        # Another pull request in the same crate, from different versions of the workflow.
+        cls.sixth = []
+        for start in (cls.old, cls.empty_version, cls.version, cls.tip):
+            git("checkout", "-qB", "older", start)
+            (cls.repo / "crates/a/kept.rs").write_text("also reviewed\n")
+            cls.sixth.append(commit(20, "older pull request"))
         git("update-ref", "refs/pull/7/head", cls.head)
         origin = "https://github.com/sparq-org/sparq"
         git("remote", "add", "origin", origin)
@@ -1091,6 +1247,15 @@ class Guard(unittest.TestCase):
         self.assertNotIn("7.json", self.remote.read())
         other.confirm(self.remote.read())
 
+    def test_a_drain_that_is_stopped_returns_the_lease(self):
+        self.data[MAIN] = "ERROR"
+        self.invoke(1, "merge-clean.sh")
+        self.data["pulls"] = "STOP"
+        started = time.monotonic()
+        self.assertIn("Stopped.", self.invoke(1, "merge_queue.py", ["drain"]))
+        self.assertLess(time.monotonic() - started, 15)
+        self.assertEqual(sorted(self.remote.read()), ["7.json", "README.md"])
+
     def test_a_missing_pull_ref_does_not_stop_the_next_pr(self):
         self.data["pulls/8"] = {**self.pull, "number": 8}
         other = shared.Lease(self.remote)
@@ -1202,13 +1367,12 @@ class Guard(unittest.TestCase):
         self.assertEqual(self.writes, [])
 
     def test_first_check_uses_the_reviewed_workflow_and_one_run_listing(self):
-        self.data["pulls/6/files"] = [{"filename": "crates/a/kept.rs"}]
-        for head, passed, allow in (
-            (self.old, False, False),            # The step is commented out.
-            (self.empty_version, False, False),  # The step name is ambiguous.
-            (self.version, True, False),         # A prior run passed on this head.
-            (self.tip, False, True),
-        ):
+        for head, (passed, allow) in zip(self.sixth, (
+            (False, False),  # The step is commented out.
+            (False, False),  # The step name is ambiguous.
+            (True, False),   # A prior run passed on this head.
+            (False, True),
+        ), strict=True):
             with self.subTest(head=head), patch.object(q, "STATE", self.remote):
                 pull = {**self.pull, "number": 6, "head": {"sha": head, "ref": "older"}}
                 self.data["pulls/6"] = pull
@@ -1223,7 +1387,55 @@ class Guard(unittest.TestCase):
                     self.assertIn("waits for #6", out)
                 reads = [r for r in self.requests
                          if head in r[0] or r[0].startswith(("pulls/6", "actions/runs/"))]
-                self.assertEqual(reads, [["pulls/6"], ["pulls/6/files?per_page=100&page=1"], [path]])
+                self.assertEqual(sorted(reads), [[path], ["pulls/6"]])
+
+    def test_two_old_runs_are_replaced_by_one_batch(self):
+        head = self.sixth[3]  # Changes the same crate.
+        sixth = {**self.pull, "number": 6, "head": {"sha": head, "ref": "older"}, "merged_at": None}
+        self.pull["merged_at"] = None
+        self.run_info.update(created_at=self.when(40), run_started_at=self.when(40))
+        run = {**self.run_info, "id": 61, "head_sha": head, "head_branch": "older", "pull_requests": [sixth]}
+        path = f"{FAST}?head_sha={head}&event=pull_request&per_page=100&page=1"
+        self.data.update({"pulls": [self.pull, sixth], "pulls/6": sixth, path: listing(run),
+                          "pulls/6/ccr/review_threads": []})
+        with patch.object(q, "STATE", self.remote):
+            q.add(None, 6, head, "older", "", self.at + MIN, sixth)
+        self.remote.put("7.json", json.dumps({
+            "pr": 7, "sha": self.head, "title": "first", "message": "", "thread": "", "reruns": 0,
+            "joined": self.at.isoformat(), "hold_from": self.at.isoformat(), "built_with": "",
+            "fixes_main": "", "note": "", "side_check_ok": ""}))
+        self.addCleanup(subprocess.run, ["git", "-C", str(self.repo), "update-ref", "-d",
+                                         "refs/heads/claude/merge-batch-1"], check=True)
+        out = self.invoke(0, "merge_queue.py", ["drain"])
+        self.assertIn("Testing #7 #6 together", out)
+        self.assertEqual(self.writes, [], "no check is repeated")
+        [stored] = json.loads(self.remote.read()["batches.json"])
+        gh = q.GitHub()
+        gh.dir = str(self.repo)
+        tested = gh.output("rev-parse", "refs/heads/claude/merge-batch-1").strip()
+        self.assertEqual(stored["head"], tested)
+        self.assertEqual(gh.parents(tested)[0], self.tip)
+        self.assertIn("is tested together with #6", self.invoke(0, "merge_queue.py", ["list"]))
+
+        def ended(check, conclusion="success"):
+            self.data[f"actions/workflows/{check}.yml/runs?head_sha={tested}&event=push&per_page=100"
+                      "&page=1"] = listing({
+                "head_sha": tested, "event": "push", "head_branch": "claude/merge-batch-1",
+                "head_repository": {"full_name": "sparq-org/sparq"}, "run_number": 1, "run_attempt": 1,
+                "status": "completed", "conclusion": conclusion})
+
+        ended("ci-fast")
+        ended("docs-quality", "failure")
+        self.invoke(3, args=["7", self.head, "first"])
+        self.assertIn("crates/a/", self.invoke(3, args=["7", self.head, "first"], BATCH=tested))
+        ended("docs-quality")
+        self.invoke(3, args=["7", self.head, "first"])
+        self.invoke(0, args=["7", self.head, "first"], put=True, BATCH=tested)
+        # Main here never gets number 7, so number 6 is not what the batch tested.
+        out = self.invoke(0, "merge_queue.py", ["drain"], put=True)
+        self.assertIn("merged #7", out)
+        self.assertNotIn("merged #6", out)
+        self.assertEqual([w[0] for w in self.writes], [MERGE_PR])
 
     def test_a_missing_or_unrelated_origin_cannot_be_used(self):
         other = self.cwd / "other-clone"
@@ -1967,7 +2179,7 @@ class Dependabot(unittest.TestCase):
             "number": n, "state": "open", "draft": False, "merged": False, "title": f"chore(deps): bump {n}",
             "body": "thread=cmsg_changelog", "user": user, "commits": 1, "changed_files": len(changes),
             "head": {"ref": ref, "sha": head, "repo": {"full_name": "sparq-org/sparq"}},
-            "base": {"ref": "main"}, "mergeable_state": "clean",
+            "base": {"ref": "main"}, "mergeable_state": "clean", "merged_at": None,
         }
         self.gh.routes["pulls"] = [p for p in self.gh.routes["pulls"] if p["number"] != n] + [pull]
         self.gh.routes[f"pulls/{n}"] = pull
@@ -2274,13 +2486,13 @@ class Dependabot(unittest.TestCase):
     def test_looking_for_them_ends_after_a_while(self):
         self.update(7, self.ITERTOOLS)
         self.thread(9, {"docs/a.md": "new\n"})
-        clock, limits, read = iter([0, q.FINDING + 1]), [], self.state.read
+        limits, read = [], self.state.read
 
         def timed():
             limits.append((self.gh.timeout, self.state.timeout))
             return read()
 
-        with patch.object(q.time, "monotonic", lambda: next(clock)), patch.object(self.state, "read", timed):
+        with patch.object(q, "FINDING", -1), patch.object(self.state, "read", timed):
             self.assertIn("takes too long", self.drain())
         self.assertEqual(self.landed, [9])
         self.assertIn((q.ONE_REQUEST, q.ONE_REQUEST), limits)
@@ -2334,7 +2546,14 @@ class Dependabot(unittest.TestCase):
     def test_a_thread_that_cannot_be_compared_is_waited_for(self):
         self.update(7, self.ITERTOOLS)
         self.thread(9, {"docs/a.md": "new\n"}, status="in_progress")
-        self.gh.routes["pulls/9/files"] = RuntimeError("502")
+        touched, thread = self.gh.touched, self.gh.routes["pulls/9"]["head"]["sha"]
+
+        def unreadable(head):
+            if head == thread:
+                raise RuntimeError("bad object")
+            return touched(head)
+
+        self.gh.touched = unreadable
         self.assertIn("cannot compare them", self.drain())
         self.assertEqual(self.landed, [])
 
@@ -2599,6 +2818,424 @@ class Dependabot(unittest.TestCase):
         self.assertIn("so a drain would repeat it", second)
         self.assertIn("held for Dockerfile (guest images)", third)
         self.assertEqual((self.gh.writes, self.gh.landed, self.state.data), ([], [], {}))
+
+
+class Team(q.GitHub):
+    """Real commits, with the checks as data. A tree with a file `bad` in it fails its checks."""
+
+    def __init__(self, repo):
+        super().__init__()
+        self.dir, self.pulls, self.runs_of, self.reruns, self.landed = str(repo), {}, {}, [], []
+        self.pushes, self.threads, self.codes, self.refuse = [], set(), {}, False
+
+    def pages(self, path, key=None):
+        if path.startswith("pulls?"):
+            return iter([p["pull"] for p in self.pulls.values() if p["pull"]["state"] == "open"])
+        head = q.re.search(r"head_sha=(\w+)&event=push", path)[1]
+        name = path.split("/")[2].removesuffix(".yml")
+        return iter([self.runs_of[head][name]] if name in self.runs_of.get(head, {}) else [])
+
+    def pull(self, n):
+        return self.pulls[n]["pull"]
+
+    def newest_run(self, sha):
+        [p] = [p for p in self.pulls.values() if p["pull"]["head"]["sha"] == sha]
+        n = p["pull"]["number"]
+        return {"id": n, "run_attempt": 1 + self.reruns.count(n), "repeats": self.reruns.count(n),
+                "status": "completed" if p["check"] else "in_progress", "conclusion": p["check"] or None}
+
+    def docs_runs(self, sha):
+        return []
+
+    def can_retest(self, run, check="ci-fast"):
+        return True
+
+    def unresolved(self, n):
+        return n in self.threads
+
+    def rerun(self, n):
+        self.reruns.append(n)
+        self.pulls[n].update(check="", main=self.main)
+
+    def fetch(self, prs, branches=None):
+        self.main = self.output("rev-parse", "refs/heads/main").strip()
+
+    def push(self, commit, branch):
+        if self.refuse:
+            raise RuntimeError("refused")
+        self.pushes.append(branch)
+        self.runs_of[commit] = {name: {
+            "head_sha": commit, "event": "push", "head_branch": branch, "run_number": 1, "run_attempt": 1,
+            "head_repository": {"full_name": "sparq-org/sparq"}, "status": "in_progress",
+            "conclusion": None} for name in ("ci-fast", "docs-quality")}
+
+    def finish(self, *branches):
+        """Every check that runs ends."""
+        for head, runs in self.runs_of.items():
+            if not branches or runs["ci-fast"]["head_branch"][-1] in branches:
+                fine = "bad" not in self.output("ls-tree", "-r", "--name-only", head)
+                runs["docs-quality"].update(status="completed", conclusion="success")
+                runs["ci-fast"].update(status="completed", conclusion="success" if fine else "failure")
+        for p in self.pulls.values():
+            fine = "bad" not in self.output("ls-tree", "-r", "--name-only", p["pull"]["head"]["sha"])
+            p["check"] = p["check"] or ("success" if fine or p["passed"] else "failure")
+            p["passed"] = False
+
+    def land(self, e, head=""):
+        n = e["pr"]
+        if codes := self.codes.get(n):
+            return codes.pop(0), "not now"
+        p, sha = self.pulls[n], e["sha"]
+        files = self.touched(sha)
+        since = self.output("diff", "--name-only", p["main"], self.main).split()
+        if (q.crates(files) & q.crates(since)
+                and not batch.tested(self, self.main, n, sha, files, head)):
+            return q.STALE, "main changed a crate since the green run. Test with current main."
+        self.output("update-ref", "refs/heads/main", self.merge(self.main, sha))
+        self.landed.append(n)
+        p["pull"].update(state="closed", merged=True, merged_at="now")
+        return 0, f"merged #{n}"
+
+
+class Together(unittest.TestCase):
+    """Batches over real commits, with nothing on the network."""
+
+    git, commit = staticmethod(lambda *a: Dependabot.git(*a)), Dependabot.commit
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.repo, self.state, self.minutes = Path(tmp.name), Memory(), 0
+        self.git(self.repo, "init", "-qb", "main")
+        self.commit(self.repo, {"crates/a/0.rs": "0\n", "crates/b/0.rs": "0\n", "crates/c/0.rs": "0\n",
+                                "docs/a.md": "0\n"})
+        for item in (patch.object(q, "STATE", self.state), patch.object(batch.time, "sleep"),
+                     patch.dict(os.environ, {"BUILT_WITH": "", "FIXES_MAIN": ""})):
+            item.start()
+            self.addCleanup(item.stop)
+        os.environ.pop("SIDE_CHECK_OK", None)
+        self.gh = Team(self.repo)
+
+    def pr(self, n, *paths, text=None, passed=True, joined=None, **more):
+        """A pull request that passed alone on the main of now."""
+        main = self.git(self.repo, "rev-parse", "main")
+        self.git(self.repo, "checkout", "-qfB", f"pr-{n}", main)
+        head = self.commit(self.repo, {path: text or f"{n}\n" for path in paths})
+        self.git(self.repo, "checkout", "-qf", "--detach", main)
+        self.gh.pulls[n] = {"check": "success", "main": main, "passed": passed, "pull": {
+            "number": n, "state": "open", "draft": False, "merged": False, "merged_at": None,
+            "head": {"sha": head, "ref": f"topic-{n}"}, "base": {"ref": "main"}, "body": f"thread=cmsg_{n}",
+            "user": {"login": "somebody"}, **more}}
+        q.add(self.gh, n, head, "t", "m", T0 + (n if joined is None else joined) * dt.timedelta(seconds=1))
+        return head
+
+    def drain(self, minutes=10):
+        self.minutes += minutes
+        out, self.gh.landed = io.StringIO(), []
+        drain = q.Queue(self.gh, T0 + self.minutes * MIN)
+        at = patch.object(batch, "now", lambda: T0 + self.minutes * MIN)
+        with contextlib.redirect_stdout(out), at:
+            drain.drain()
+        self.out = out.getvalue() + "\n".join(drain.say)
+        return self.gh.landed
+
+    def note(self, n):
+        return self.state.entry(n)["note"]
+
+    def batches(self):
+        return [[m["pr"] for m in b["members"]] for b in json.loads(self.state.data.get(batch.STORE, "[]"))]
+
+    def main_files(self):
+        return self.git(self.repo, "ls-tree", "-r", "--name-only", "main").split()
+
+    def test_a_chain_needs_one_more_check_and_no_repeats(self):
+        for n in range(1, 7):
+            self.pr(n, f"crates/a/{n}.rs")
+        self.assertEqual((self.drain(), self.batches()), ([1], [[2, 3, 4, 5, 6]]))
+        self.assertIn("is tested together with #2 #4 #5 #6: https://github.com/", self.note(3))
+        [head] = self.gh.runs_of
+        main, last = self.gh.parents(head)
+        self.assertEqual(main, self.git(self.repo, "rev-parse", "main"), "both checks read HEAD^1")
+        self.assertEqual(self.gh.tree(head), self.gh.tree(last))
+        self.assertEqual((self.drain(), self.gh.pushes), ([], ["claude/merge-batch-1"]))
+        self.gh.finish()
+        self.assertEqual((self.drain(), self.batches()), ([2, 3, 4, 5, 6], []))
+        self.assertEqual((self.gh.reruns, len(self.gh.pushes)), ([], 1))
+        self.assertEqual(self.gh.tree(head), self.gh.tree("main"), "main has what the batch tested")
+        self.assertEqual(q.read_queue(), [])
+
+    def test_a_fault_is_found_by_halves_and_the_others_merge(self):
+        self.pr(9, "crates/a/first.rs", joined=0)
+        for n in range(1, 9):
+            self.pr(n, "crates/a/bad" if n == 3 else f"crates/a/{n}.txt", f"crates/a/{n}.rs")
+        landed = self.drain()
+        for _ in range(12):
+            self.gh.finish()
+            landed += self.drain()
+        self.assertEqual(sorted(landed), [1, 2, 4, 5, 6, 7, 8, 9])
+        self.assertEqual([(e["pr"], e["state"]) for e in q.read_queue()], [(3, "stuck")])
+        self.assertIn("ci-fast ended as failure", self.note(3))
+        self.assertLess(len(self.gh.pushes) + len(self.gh.reruns), 10)
+
+    def test_the_next_batch_starts_from_the_end_of_the_one_before(self):
+        with patch.object(batch, "SIZE", 2):
+            for n in range(1, 10):
+                self.pr(n, f"crates/a/{n}.rs")
+            self.assertEqual((self.drain(), self.batches()), ([1], [[2, 3], [4, 5], [6, 7]]))
+            self.assertIn("waits for #2, which is being tested", self.drain() or self.note(8))
+            # A pull request in another crate merges meanwhile, and the next batch has it too.
+            self.pr(20, "crates/b/20.rs")
+            self.pr(21, "crates/b/21.rs", "crates/a/21.rs")
+            self.assertEqual(self.drain(), [20])
+            self.gh.finish("1")
+            self.assertEqual((self.drain(), self.batches()), ([2, 3], [[4, 5], [6, 7], [8, 9]]))
+            self.gh.finish("2")
+            self.assertEqual((self.drain(), self.batches()), ([4, 5], [[6, 7], [8, 9]]))
+            self.gh.finish()
+            self.assertEqual((self.drain(), self.batches()), ([6, 7, 8, 9], []))
+            self.assertEqual(self.gh.reruns, [21])
+
+    def test_a_batch_that_passed_waits_for_the_one_before_it(self):
+        with patch.object(batch, "SIZE", 2):
+            for n in range(1, 6):
+                self.pr(n, f"crates/a/{n}.rs")
+            self.drain()
+            self.gh.finish("2")
+            self.assertEqual((self.drain(), self.batches()), ([], [[2, 3], [4, 5]]))
+            self.gh.finish("1")
+            self.assertEqual((self.drain(), self.batches()), ([2, 3, 4, 5], []))
+
+    def test_a_batch_on_top_of_one_that_failed_is_tested_again(self):
+        with patch.object(batch, "SIZE", 2):
+            for n, crate in ((1, "a"), (2, "a"), (3, "a"), (4, "a"), (5, "a"), (6, "b"), (7, "b"), (8, "b")):
+                self.pr(n, f"crates/{crate}/{n}.rs", *(["crates/a/bad"] if n == 2 else []))
+            self.assertEqual((self.drain(), self.batches()), ([1, 6], [[2, 3], [4, 5], [7, 8]]))
+            for runs in self.gh.runs_of.values():
+                failed = runs["ci-fast"]["head_branch"].endswith("1")
+                for run in runs.values():
+                    run.update(status="completed", conclusion="failure" if failed else "success")
+            # The third shares no crate with the first two, so it can merge.
+            self.assertEqual(self.drain(), [7, 8])
+            self.assertIn("The batch #2 #3 failed: ci-fast ended as failure", self.out)
+            self.assertEqual((self.gh.reruns, self.batches()), ([2], []))
+            self.assertEqual([e.get("together") for e in q.read_queue()], [1, 1, None, None])
+
+    def test_a_change_of_main_makes_a_batch_too_old(self):
+        for n in range(1, 4):
+            self.pr(n, f"crates/a/{n}.rs", *(["crates/b/2.rs"] if n == 2 else []))
+        self.assertEqual((self.drain(), self.batches()), ([1], [[2, 3]]))
+        self.gh.finish()
+        # Somebody repairs crate b, which only #2 changes. #3 was tested on top of #2.
+        self.pr(9, "crates/b/fix.rs")
+        self.gh.land(self.state.entry(9))
+        self.assertEqual((self.drain(), self.batches()), ([], [[2, 3]]))
+        self.gh.finish()
+        self.assertEqual(self.drain(), [2, 3])
+
+    def test_a_member_that_changed_takes_only_the_ones_after_it_along(self):
+        for case in ("moved", "left"):
+            with self.subTest(case):
+                self.setUp()
+                self.pr(1, "crates/a/1.rs", "crates/b/1.rs")
+                for n, crate in ((2, "a"), (3, "a"), (4, "b"), (5, "a")):
+                    self.pr(n, f"crates/{crate}/{n}.rs")
+                self.assertEqual((self.drain(), self.batches()), ([1], [[2, 3, 4, 5]]))
+                self.gh.finish()
+                if case == "moved":
+                    self.pr(3, "crates/a/3.rs", text="another head\n")
+                else:
+                    q.leave(3)
+                self.drain()
+                self.assertEqual(self.gh.landed[:2], [2, 4])
+                self.assertNotIn(5, self.gh.landed)
+
+    def test_a_head_that_was_replaced_does_not_stop_the_drain(self):
+        for n in range(1, 5):
+            self.pr(n, f"crates/a/{n}.rs")
+        self.drain()
+        self.pr(5, "crates/b/5.rs")
+        gone, touched = self.gh.pulls[3]["pull"]["head"]["sha"], self.gh.touched
+
+        def without(sha):
+            """A new clone doesn't have the commit that a force-push replaced."""
+            if sha == gone:
+                raise RuntimeError(f"git merge-base: Not a valid object name {sha}")
+            return touched(sha)
+
+        with patch.object(self.gh, "touched", without):
+            self.assertEqual((self.drain(), self.batches()), ([5], [[2, 3, 4]]))
+            self.gh.finish()
+            self.gh.codes = {3: [1]}
+            self.assertEqual(self.drain()[:1], [2])
+
+    def test_an_older_pull_request_waits_for_a_batch_in_its_crate(self):
+        for n in range(1, 4):
+            self.pr(n, f"crates/a/{n}.rs")
+        self.gh.pulls[9] = None
+        self.pr(9, "crates/a/9.rs", joined=0)
+        self.gh.pulls[9]["check"] = ""
+        self.assertEqual((self.drain(), self.batches()), ([1], [[2, 3]]))
+        self.gh.pulls[9]["check"] = "success"
+        self.assertEqual(self.drain(), [])
+        self.assertIn("waits for #2, which is being tested: both change crates/a/", self.note(9))
+
+    def test_what_cannot_merge_is_not_tested_with_the_others(self):
+        self.pr(1, "crates/a/1.rs")
+        self.pr(2, "crates/a/2.rs")
+        self.pr(3, "crates/a/2.rs", text="the same file\n")
+        self.pr(4, "crates/a/4.rs")
+        self.pr(5, "crates/a/5.rs")
+        self.gh.threads.add(4)
+        self.pr(6, "docs/a.md")
+        self.pr(7, "docs/a.md", text="another\n")
+        self.drain()
+        self.assertEqual(self.gh.landed, [1, 6])
+        # Number 3 will conflict once 2 is merged, so it does not stand in the way of 5.
+        # Number 4 needs its thread, but it only keeps its crate until the next drain.
+        self.assertEqual(self.batches(), [])
+        self.assertIn("unresolved or unreadable review threads", self.note(4))
+        self.gh.pulls[4]["pull"]["draft"] = True
+        self.gh.finish()
+        self.assertEqual(self.drain(), [2])
+        self.assertEqual(self.state.entry(3)["state"], "stuck")
+
+    def test_a_change_of_the_check_itself_is_tested_alone(self):
+        self.pr(1, "crates/a/1.rs", "scripts/x.py")
+        self.pr(2, "crates/a/2.rs", "scripts/ci_fast_scope.py")
+        self.pr(3, "crates/a/3.rs")
+        self.assertEqual((self.drain(), self.gh.reruns, self.batches()), ([1], [2], []))
+
+    def test_nothing_starts_or_merges_during_a_hold(self):
+        for n in range(1, 4):
+            self.pr(n, f"crates/a/{n}.rs")
+        self.drain()
+        self.gh.finish()
+        self.state.data[q.MAIN_HOLD] = "main is broken\n"
+        self.assertEqual((self.drain(), self.batches()), ([], [[2, 3]]))
+        q.resume(T0)
+        self.assertEqual(self.drain(), [2, 3])
+
+    def test_a_hold_during_the_drain_starts_nothing(self):
+        for n in range(1, 4):
+            self.pr(n, f"crates/a/{n}.rs")
+        with patch.object(q.Queue, "drain_all", lambda queue, holders, real=q.Queue.drain_all: (
+                real(queue, holders), self.state.data.update({q.MAIN_HOLD: "broken\n"}))):
+            self.drain()
+        self.assertEqual((self.gh.pushes, self.gh.reruns), ([], []))
+
+    def test_a_hold_after_the_first_batch_stops_the_second(self):
+        for n in range(1, 6):
+            self.pr(n, f"crates/a/{n}.rs")
+        push = self.gh.push
+
+        def hold(*args):
+            push(*args)
+            self.state.data[q.MAIN_HOLD] = "broken\n"
+
+        with patch.object(batch, "SIZE", 2), patch.object(self.gh, "push", hold):
+            self.assertEqual((self.drain(), self.batches()), ([1], [[2, 3]]))
+
+    def test_without_batches_each_one_repeats_its_own_check(self):
+        for n in range(1, 4):
+            self.pr(n, f"crates/a/{n}.rs")
+        self.gh.refuse = True
+        self.assertEqual((self.drain(), self.gh.reruns), ([1], [2]))
+        self.assertIn("Cannot start a batch: refused", self.out)
+
+    def test_checks_that_never_start_or_end_count_as_failed(self):
+        for hours in (0, 4):
+            with self.subTest(hours=hours):
+                self.setUp()
+                for n in range(1, 6):
+                    self.pr(n, f"crates/a/{n}.rs")
+                self.drain()
+                if not hours:
+                    self.gh.runs_of.clear()
+                    self.assertEqual((self.drain(), self.batches()), ([], [[2, 3, 4, 5]]))
+                self.drain(20 + 60 * hours)
+                # If GitHub starts nothing for a batch, half of it would not start either.
+                self.assertEqual((self.gh.reruns, len(self.gh.pushes)), ([], 2) if hours else ([2], 1))
+
+    def test_the_rest_of_a_batch_waits_for_the_next_drain(self):
+        for n in range(1, 5):
+            self.pr(n, f"crates/a/{n}.rs")
+        self.drain()
+        self.gh.finish()
+        self.gh.codes = {2: [q.RUNNING], 3: [q.RUNNING] * 4}
+        self.assertEqual((self.drain(), self.batches()), ([2], [[2, 3, 4]]))
+        self.assertIn("passed together with #2 #3, but it has to wait: not now", self.note(4))
+        self.gh.codes = {3: [q.WAITS]}
+        self.assertEqual((self.drain(), self.batches()), ([], [[2, 3, 4]]))
+        self.assertEqual((self.drain(), self.batches(), self.gh.reruns), ([3, 4], [], []))
+
+    def test_unreadable_answers_leave_the_batches_alone(self):
+        for n in range(1, 5):
+            self.pr(n, f"crates/a/{n}.rs")
+        self.drain()
+        with patch.object(self.gh, "pages", side_effect=RuntimeError("no answer")):
+            self.assertEqual((self.drain(), self.batches()), ([], [[2, 3, 4]]))
+        self.assertIn("Cannot look at the batches", self.out)
+        # Without the shared state nobody knows what is being tested, so the drain ends.
+        look, answers = q.Queue.look, [RuntimeError("no state")]
+
+        def fails_once(queue):
+            if answers:
+                raise answers.pop()
+            return look(queue)
+
+        with patch.object(q.Queue, "look", fails_once), self.assertRaisesRegex(RuntimeError, "no state"):
+            self.drain()
+        self.assertEqual(self.batches(), [[2, 3, 4]])
+        self.state.data[batch.STORE] = "broken"
+        self.drain()
+        self.assertEqual((self.batches(), len(self.gh.pushes)), ([[2, 3, 4]], 2))
+
+    def test_the_last_step_believes_only_git_and_the_runs(self):
+        for n in range(1, 4):
+            self.pr(n, f"crates/a/{n}.rs", *(["scripts/three.py"] if n == 3 else []))
+        self.drain()
+        [head] = self.gh.runs_of
+        self.gh.finish()
+        base, last = self.gh.parents(head)
+        shas = {n: self.gh.pulls[n]["pull"]["head"]["sha"] for n in (1, 2, 3)}
+
+        def tested(n, main=base, batch_head=head, files=(), sha=""):
+            return batch.tested(self.gh, main, n, sha or shas[n], [f"crates/a/{n}.rs", *files],
+                                batch_head)
+
+        two = self.gh.merge(base, shas[2])
+        self.assertTrue(tested(2))
+        self.assertTrue(tested(3, two))
+        self.assertFalse(tested(3), "without number 2")
+        self.assertFalse(tested(2, batch_head=""))
+        # A change of another crate or of a document does not matter, one of the same script does.
+        for path, good in (("crates/b/new.rs", True), ("crates/a/README.md", True),
+                           ("scripts/three.py", False), ("scripts/four.py", True)):
+            self.git(self.repo, "checkout", "-qf", "--detach", two)
+            main = self.commit(self.repo, {path: "new\n"})
+            with self.subTest(path):
+                self.assertIs(tested(3, main, files=["scripts/three.py"]), good)
+        with self.assertRaises(ValueError):
+            tested(1)
+        with self.assertRaises(ValueError):
+            tested(2, sha=shas[3])
+        # A commit that names a head but has something else in it.
+        wrong = self.gh.commit(self.gh.tree(self.gh.merge(base, shas[3])), f"#2 {shas[2]}", base)
+        forged = self.gh.commit(self.gh.tree(wrong), "x", base, wrong)
+        with self.assertRaises(ValueError):
+            tested(2, batch_head=forged)
+        with self.assertRaises(ValueError):
+            tested(2, batch_head=self.gh.commit(self.gh.tree(base), "x", base, last))
+        runs = self.gh.runs_of[head]
+        for name, change in (("docs-quality", {"conclusion": "failure"}), ("ci-fast", {"status": "queued"})):
+            with patch.dict(runs[name], change):
+                self.assertFalse(tested(2))
+        with patch.dict(runs, clear=True):
+            self.assertFalse(tested(2))
+        for change in ({"head_branch": "topic"}, {"event": "pull_request"}, {"head_sha": last},
+                       {"head_repository": {"full_name": "someone/sparq"}}):
+            with patch.dict(runs["ci-fast"], change), self.assertRaises(ValueError):
+                tested(2)
 
 
 if __name__ == "__main__":

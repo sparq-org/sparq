@@ -101,6 +101,12 @@ If you change any **public API** (a `pub` item, a CLI flag, an HTTP route, or a 
 binding), update the corresponding `skills/<surface>/SKILL.md` **in the same change**.
 This is a required, enforced convention — see the MAINTENANCE RULE in `AGENTS.md`.
 
+### Changelog entries go into files of their own
+
+A change that users notice gets an entry in a new file in [`changelog/`](./changelog/README.md), not
+in `CHANGELOG.md`: two pull requests that add to the same place there conflict. The next version
+collects the files.
+
 ## Secure coding
 
 <!-- [OPUS-4.8] Secure-coding standard (bead sq-toze.7 / gap GX-6). Maps the cert

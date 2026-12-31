@@ -40,6 +40,7 @@ from unittest.mock import call, patch
 sys.path[:0] = [str(Path(__file__).resolve().parent), str(Path(__file__).resolve().parents[1])]
 import ci_fast_scope  # noqa: E402
 import ci_select  # noqa: E402
+import side_checks  # noqa: E402
 from _yaml_seam import yaml_or_local_skip  # noqa: E402
 from workspace_members import workspace_members  # noqa: E402
 
@@ -990,6 +991,32 @@ class Repeat(PlannerCase):
         self.assertEqual(ci_fast_scope.plan(self.root, "HEAD^1"), self.first)
         self.api.assert_not_called()
 
+    def test_a_batch_of_the_merge_queue_gets_the_plan_of_a_repeat(self):
+        for path, linted in (("crates/sparq-core/src/store.rs", "-p sparq-core -p sparq-engine "
+                              "-p sparq-lws-core -p sparq-zk-exact -p sparq-zkrdf"),
+                             ("crates/leaf/src/lib.rs", "-p leaf")):
+            repeat = self.plan_for(path)
+            again = ci_fast_scope.outputs(repeat)
+            for ref, short in (("refs/heads/claude/merge-batch-3", True), ("refs/heads/main", False),
+                               ("refs/tags/claude/merge-batch-3", False), ("", False)):
+                with (self.subTest(path=path, ref=ref),
+                      patch.dict(os.environ, GITHUB_EVENT_NAME="push", GITHUB_REF=ref,
+                                 GITHUB_RUN_ATTEMPT="1"),
+                      patch.object(ci_fast_scope, "_diff", lambda *_a, **_k: ("base", [path]))):
+                    p = self.plan("push", base="")
+                    if not short:
+                        self.assertEqual((p.tier, p.affected), ("full", ci_fast_scope.EVERYTHING))
+                        continue
+                    self.assertEqual((p.tier, p.changed, p.affected, p.paths),
+                                     (repeat.tier, repeat.changed, repeat.affected, repeat.paths))
+                    values = ci_fast_scope.outputs(p)
+                    self.assertEqual(values["clippy"], linted)
+                    self.assertEqual(values, {**again, "batch": "true"})
+                    # A batch can change many crates, so it frees disk space first.
+                    disk = next(s for s in gate_steps() if s.get("name") == "Free runner disk")
+                    self.assertEqual([would_run(disk, v) for v in (values, again)],
+                                     [True, again["tier"] == "full"])
+
     def test_only_a_completed_success_for_the_requested_attempt_matches(self):
         wrong = {"id": [82, "81", 81.0], "run_attempt": [2, 0, True, "1"],
                  "repository": [{"full_name": "org/other"}],
@@ -1573,7 +1600,17 @@ class Wiring(unittest.TestCase):
 
     def test_each_file_is_reached_by_its_own_events_only(self):
         gate = self.workflow.get("on", self.workflow.get(True))
-        self.assertEqual(sorted(gate), ["merge_group", "pull_request"])
+        self.assertEqual(sorted(gate), ["merge_group", "pull_request", "push"])
+        # The queue pushes a batch there (scripts/merge/batch.py), and nothing else starts one.
+        self.assertEqual(gate["push"], {"branches": ["claude/merge-batch-*"]})
+        folder = ci_fast_scope.ROOT / "scripts/merge"
+        with patch.object(sys, "path", [str(folder), *sys.path]):
+            batch = runpy.run_path(str(folder / "batch.py"))
+        self.assertEqual(batch["BRANCH"], "claude/merge-batch-")
+        for file in (ci_fast_scope, side_checks):
+            self.assertEqual(file.BATCHES, "refs/heads/" + batch["BRANCH"])
+        side = yaml.safe_load(SIDE_FILE.read_text())
+        self.assertEqual(side.get("on", side.get(True))["push"], gate["push"])
         self.assertEqual(gate["pull_request"]["types"], ["opened", "synchronize", "reopened"])
         main = self.main.get("on", self.main.get(True))
         self.assertEqual(sorted(main), ["workflow_dispatch"])  # see ci/post-merge.toml

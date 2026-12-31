@@ -19,8 +19,8 @@ There is exactly **one** required status check (maintainer decision, 2026-10-05)
 |---|---|---|
 | **`ci-fast`** | [`.github/workflows/ci-fast.yml`](../.github/workflows/ci-fast.yml) | Clippy `-D warnings`, the unsafe register check, the out-of-crate-input audit, the selection's own guards, nextest and doctests, the W3C SPARQL conformance ratchet, the frozen SHA Merkle suite, and the native zkRDF tests with the published ASK exchange. It is **ONE job** of that exact name: it plans the change and runs the steps its tier calls for, in one runner and one target directory, with no aggregating job and nothing to wait for. |
 
-**Two files, and why.** `ci-fast.yml` is triggered by `pull_request` and `merge_group`
-only, and holds that one job with **no `if:`, no `needs:` and no job-level concurrency**.
+**Two files, and why.** `ci-fast.yml` is triggered by `pull_request`, `merge_group` and the
+batches of the merge queue (below) only, and holds that one job with **no `if:`, no `needs:` and no job-level concurrency**.
 A required check must be one that cannot be *satisfied* without running, and there are two
 ways to lose that: a skipped check-run reads as satisfied to branch protection, and GitHub
 documents that on cancellation it re-evaluates a running job's `if:` and keeps the job whose
@@ -54,8 +54,11 @@ another session was faster, GitHub refuses the push and the script tries again f
 - **Lease.** Only its holder can merge, from the last read of `main` until GitHub confirms the
   squash. A drain keeps it for all its merges. If a session dies, its lease ends after at most
   ten minutes. Nobody has to clear it: run the same command again.
+- **Time limit.** A drain stops by itself after eight minutes and says so, because many sessions
+  may run a command for ten. Run the same command again for the rest.
 - **Hold.** If `main` is broken, run `merge_queue.py hold "<what is broken, and the PR that fixes it>"`.
-  Every merge then waits, in every project. The fix merges with `FIXES_MAIN=1`. Afterwards run
+  Every merge then waits, in every project, also in a drain that is already going. The fix merges
+  with `FIXES_MAIN=1`. Afterwards run
   `merge_queue.py resume`. During a hold, a drain checks only the fix and the caller's own entry,
   and no entry expires. `resume` starts each entry's time again but keeps its place.
 
@@ -75,12 +78,26 @@ alone and prints it at merge, even when someone else drains the queue.
 needs a reason.
 
 A ready PR can pass an older PR in the same crate while the older PR's first
-`ci-fast` check is queued or running. Conflicts still block it. The older PR
+`ci-fast` check is queued or running. Conflicts still block it. The queue compares only the
+files that both change. The older PR
 holds its crates if the queue cannot read or refresh the run. Once `ci-fast`
 passes, that head keeps its hold through reruns. Only a new reviewed head or
 an automatic rerun resets the deadline.
 Failed checks, drafts, moved heads and conflicts with main release their turns.
 Entries expire after 12 hours without a new reviewed head or automatic rerun.
+
+**Conflicts with main.** Run `python3 scripts/merge/update_branch.py <checkout>` from a current
+main. It merges main into the branch of the pull request and commits that if nothing is left to
+decide. It takes away two conflicts that come from the way things merge here:
+
+- The branch was built on another pull request, which has merged since. Its squash is a new commit,
+  so Git would take the same change for two different ones. The command tells Git what the branch
+  has of it.
+- The branch adds an entry to `CHANGELOG.md`, where many others add one at the same place. The entry
+  moves to a file of its own in [`changelog/`](../changelog/README.md).
+
+Other conflicts stay in the files with the usual markers. It never pushes: run the tests of what the
+merge touches first, and push once.
 
 A green check is stale when `main` has since changed one of these:
 
@@ -100,7 +117,29 @@ tested the PR locally with main, `BUILT_WITH=<main-sha>` counts changes after th
 A successful refresh can supersede an older local build. The queue checks main again
 immediately before the squash. The merge API pins only the reviewed head.
 
-**What this gives up.** Files that only depend on each other do not count: a PR that
+**Tested together.** Each repeat tests one PR, and the next PR in the same crate has to wait for
+its merge. So the queue tests several at once ([`batch.py`](../scripts/merge/batch.py)). At the end
+of a drain it takes up to ten PRs, in the order of the queue, whose green run is stale or that wait
+for one of the others. It puts them on top of `main`, one commit for each, and pushes that to a
+branch of its own, `claude/merge-batch-1` to `-3`. The push starts `ci-fast` and `docs-quality` once
+for all of them. `ci-fast` then runs what a repeat runs (see below), because each PR passed alone.
+A second and a third batch start from the end of the one before.
+
+- When both checks pass, the next drain merges the PRs one by one, each as its own squash and after
+  every usual check. Instead of a repeat, `merge_now.py` compares Git trees: the batch tested the
+  reviewed head, and in every crate and script that the PR changes, `main` is exactly what the batch
+  had before it. Otherwise the PR is stale as before.
+- When a check fails, the queue tests the same PRs again in batches of half the size, down to one,
+  which repeats its own check. The same happens to a batch whose checks do not start.
+- While a batch is tested, it holds its crates, also against an older PR. That one joins the next batch.
+- A PR that changes `ci-fast.yml` or its planner is always tested alone.
+- During a hold, no batch starts or merges.
+
+Do not push to these branches. A result there lets nothing merge by itself, because GitHub wants
+a green `ci-fast` on the head of the PR.
+
+**What this gives up.** While a batch lands, `main` is for a moment a state that no check tested,
+and it stays one if the rest of the batch cannot merge. Files that only depend on each other do not count: a PR that
 changes a workflow and another that changes only its test can still break `main` together.
 Other shared files, such as `CHANGELOG.md` and `docs/`, do not count either, because
 nearly every PR would repeat its checks.
@@ -194,7 +233,8 @@ to quick tests only after the planner verifies a successful earlier attempt of t
 same PR run, head and workflow. The log and summary name the first success, which
 still counts after a failed or cancelled repeat. The new merge keeps the static
 checks, full Clippy including proof crates, and the usual W3C ratchet. Failures
-confined to dependent, slow or proof tests may first surface after merge.
+confined to dependent, slow or proof tests may first surface after merge. A batch of the merge
+queue gets the same plan.
 
 **Shared inputs and proof suites.** On the full tier, each shared input selects the
 whole build and ordinary tests. Its `proofs` flag says whether to run both

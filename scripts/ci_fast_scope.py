@@ -99,6 +99,8 @@ _GUARD_INPUTS = ("scripts/", ".github/workflows/", ".github/actions/")
 #: A crate joins the workspace by its directory alone. Its manifest runs the guards, so a
 #: new sensitive crate that is missing from `_FULL_TIER` turns this check red.
 _CRATE_MANIFEST = re.compile(r"crates/[^/]+/Cargo\.toml")
+#: The branches of scripts/merge/batch.py.
+BATCHES = "refs/heads/claude/merge-batch-"
 #: Inputs to the unsafe site check. Checked from the
 #: diff this selector already has, rather than from a second path filter reading a capped
 #: file list out of the API.
@@ -371,7 +373,9 @@ class Plan:
     #: None keeps every path-based gate on for the whole set.
     paths: list[str] | None = None
     all_proofs: bool = False  # Also test proof crates that did not change.
-    repeat_of: int | None = None  # First success of this run.
+    #: The first success of this run, or 0 for a batch of the merge queue, whose pull requests
+    #: each passed alone.
+    repeat_of: int | None = None
     #: A shared input or an uncertainty: which crates depend on the change is not known, so
     #: every crate of the set is tested.
     whole: bool = False
@@ -544,16 +548,29 @@ def _first_success(root: Path) -> int | None:
     return None
 
 
+def _is_batch() -> bool:
+    """Did the merge queue push several green pull requests to test them together?
+
+    scripts/merge/batch.py makes the pushed commit a merge into the main of then, as GitHub's
+    test merge is. A push to this branch by anybody else only gets the shorter tests too: a
+    result there counts for no pull request, unless the queue finds that pull request in it and
+    a green run of its own.
+    """
+    return (os.environ.get("GITHUB_EVENT_NAME") == "push"
+            and os.environ.get("GITHUB_REF", "").startswith(BATCHES))
+
+
 def plan(root: Path = ROOT, base: str | None = None) -> Plan:
     """The tier for this change. Every uncertainty answers `everything()`."""
     event = os.environ.get("GITHUB_EVENT_NAME", "")
-    if base is None and event != "pull_request":
+    batch = base is None and _is_batch()
+    if base is None and event != "pull_request" and not batch:
         # merge_group is the queue's own ref, whose diff is not this selector's shape:
         # the whole set runs there, every time. Any other event is not a shape it knows at
         # all, which is itself an uncertainty.
         return everything(f"{event or 'unknown'} event: the whole set runs",
                           _touched(root), root)
-    if base is None and os.environ.get("GITHUB_BASE_REF") != "main":
+    if base is None and not batch and os.environ.get("GITHUB_BASE_REF") != "main":
         return everything("not a pull request into main: its result would stay on the "
                           "commit after a retarget", _touched(root), root)
     paths: list[str] | None = None
@@ -607,6 +624,10 @@ def plan(root: Path = ROOT, base: str | None = None) -> Plan:
 
         # Only known full plans reach here. Shared inputs expand the build, so
         # use the original diff for quick tests.
+        if batch:
+            return Plan("quick", True, "each pull request of this batch passed its full plan alone. "
+                        "Running quick tests with full Clippy on all of them together.",
+                        sorted(changed), full.affected, full.paths, repeat_of=0)
         if base is None and (number := _first_success(root)):
             reason = (f"ci-fast repeat after attempt {number} passed the full plan for this head. "
                       "Running quick tests with full Clippy on current main.")
@@ -678,6 +699,7 @@ def outputs(p: Plan, root: Path = ROOT) -> dict[str, str]:
             f"command line here would be a green check that ran nothing. Reason: {p.reason}")
     return {
         "tier": p.tier,
+        "batch": str(_is_batch()).lower(),
         "rust": str(p.rust).lower(),
         "profile": "ci" if p.tier == "full" else "quick",
         "clippy": _packages(clippy),
@@ -789,7 +811,7 @@ def main(argv: list[str] | None = None) -> int:
         return 0
     with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as fh:
         fh.writelines(f"{key}={value}\n" for key, value in values.items())
-    if p.repeat_of and (summary := os.environ.get("GITHUB_STEP_SUMMARY")):
+    if p.repeat_of is not None and (summary := os.environ.get("GITHUB_STEP_SUMMARY")):
         with open(summary, "a", encoding="utf-8") as fh:
             print(p.reason, file=fh)
     return 0

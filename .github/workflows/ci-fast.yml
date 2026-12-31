@@ -31,6 +31,9 @@ name: ci-fast
 # planner has no first-parent diff to read, so it answers with the constant whole set —
 # every crate this check tests today, not a tier narrowed from a diff.
 #
+# BATCHES: scripts/merge/ pushes several queued pull requests to a `claude/merge-batch-*` branch
+# to test them together. Each passed this check alone, so the plan is that of a repeat.
+#
 # SELECTION: the changed crates (tests) and their reverse-dependency closure (clippy),
 # attributed through crate directories and the audited ci/path-ownership.toml, with the
 # fail-closed constant set for every uncertainty. Steps skip, never the job, so the one required job always
@@ -45,6 +48,10 @@ on:
     # repeat the run for the same head.
     types: [opened, synchronize, reopened]
   merge_group:
+  # Several queued pull requests that are tested together (scripts/merge/batch.py). GitHub lets
+  # no pull request merge on this result, because each head still needs a green run of its own.
+  push:
+    branches: ["claude/merge-batch-*"]
 
 permissions:
   contents: read
@@ -289,9 +296,10 @@ jobs:
 
       # --- tests --------------------------------------------------------------------
       # The core crates' test binaries are large and some runner images start nearly full,
-      # so the full tier reclaims space first. Quick tests link fewer binaries.
+      # so the full tier reclaims space first, and so does a batch, which can change many
+      # crates. The quick tests of one pull request link fewer binaries.
       - name: Free runner disk
-        if: steps.plan.outputs.tier == 'full'
+        if: steps.plan.outputs.tier == 'full' || steps.plan.outputs.batch == 'true'
         run: ./scripts/ci-free-disk.sh
       # PINNED. .config/nextest.toml carries a `[sparq.slow-tests]` table that nextest
       # itself does not define and tolerates, and `profile.quick`'s `default-filter`

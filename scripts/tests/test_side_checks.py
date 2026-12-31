@@ -130,6 +130,16 @@ class ReadingTheChange(Folder):
             with self.subTest(event):
                 self.assertTrue(self.plan(event).everything)
 
+    def test_a_batch_of_the_merge_queue_is_read_like_a_pull_request(self):
+        self.merge(lambda: self.write("docs/a.md"))
+        for ref, plan in (("refs/heads/claude/merge-batch-1", side_checks.Plan(paths=("docs/a.md",))),
+                          ("refs/heads/main", None), ("refs/heads/claude/merge-queue-state", None)):
+            with self.subTest(ref):
+                self.set_env(GITHUB_REF=ref)
+                self.assertEqual(self.plan("push"), plan or side_checks.Plan(
+                    everything="the event is push, not a pull request"))
+                self.assertTrue(self.plan("workflow_dispatch").everything)
+
     def test_a_checkout_that_is_not_the_merge_runs_everything(self):
         self.merge(lambda: self.write("docs/a.md"))
         self.assertFalse(self.plan().everything)
@@ -271,8 +281,10 @@ class Running(Folder):
         text = ("# on a pull request: ci-fast\necho th''ere\n\n"
                 "# on a pull request: ci-fats\necho he''re\n")
         for event, here in (("pull_request", ["here"]), ("merge_group", ["here", "there"]),
-                            ("workflow_dispatch", ["here", "there"]), ("", ["here", "there"])):
+                            ("workflow_dispatch", ["here", "there"]), ("", ["here", "there"]),
+                            ("push", ["here"])):
             with self.subTest(event):
+                self.set_env(GITHUB_REF="refs/heads/claude/merge-batch-2")
                 self.set_env(GITHUB_EVENT_NAME=event)
                 code, out = self.run_list(text)
                 self.assertEqual((code, sorted(re.findall(r"(?m)^(?:t?here)$", out))), (0, here))
