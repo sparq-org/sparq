@@ -38,3 +38,10 @@
   crate: "sparq-fedclient"
   features: "pattern_probe"
   test: true
+
+# `federate` answers whole queries. It implies `pattern_probe` and turns on
+# `sparq-engine/service-local`. Its random comparison with the engine runs only here.
+- name: "sparq-fedclient (federate)"
+  crate: "sparq-fedclient"
+  features: "federate"
+  test: true

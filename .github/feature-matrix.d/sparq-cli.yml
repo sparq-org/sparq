@@ -157,3 +157,9 @@
   crate: "sparq-cli"
   features: "reason-profile"
   test: true
+
+# The `federate` subcommand: tests/federate_cli.rs compiles only with the feature.
+- name: "sparq-cli (federate)"
+  crate: "sparq-cli"
+  features: "federate"
+  test: true

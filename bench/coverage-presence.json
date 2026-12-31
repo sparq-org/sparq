@@ -234,6 +234,10 @@
       "had_integration_dir": false,
       "min_tests": 13
     },
+    "sparq-pod-testbed": {
+      "had_integration_dir": true,
+      "min_tests": 11
+    },
     "sparq-policy": {
       "had_integration_dir": true,
       "min_tests": 130

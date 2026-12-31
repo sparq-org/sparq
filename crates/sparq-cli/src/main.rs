@@ -8,6 +8,8 @@ use std::time::Instant;
 
 #[cfg(feature = "reason-profile")]
 mod reason_profile;
+#[cfg(feature = "federate")]
+mod federate;
 // (sq-lsp7k.8) Materializing tabular→RDF import (CSV direct mapping + the R2RML
 // materializing subset over CSV logical tables). The whole module exists only under the
 // opt-in `tabular` feature; the default CLI build carries none of it.
@@ -387,6 +389,8 @@ fn main() {
         // subcommand is absent.
         #[cfg(feature = "tabular")]
         Some("tabular") => tabular::cmd_tabular(&args),
+        #[cfg(feature = "federate")]
+        Some("federate") => federate::cmd_federate(&args),
         _ => {
             eprintln!("usage:\n  {QUERY_USAGE}\n  sparq-cli bench <data-file> <format> <queries-dir> [iters]\n  sparq-cli memstat <data-file> <format> [compressed]  # deterministic memory-composition breakdown (B/triple) + RSS\n  sparq-cli ingest <file[.gz|.bz2|.zst]> [parse|intern|full] [max_millions]\n  sparq-cli save <data-file> <format> <dir> [compressed]  # build + persist indexes to disk\n  sparq-cli recompress <src-dir> <dst-dir>          # re-persist with block-compressed indexes\n  sparq-cli compact <persist-dir>                   # WAL compact/vacuum: physically purge erased data (offline)\n  sparq-cli query-mmap <dir> <sparql> [--format <table|tsv|csv|xml|json|ntriples>] [--count] [--shapes <shapes-file>]  # query with indexes MEMORY-MAPPED (out-of-core)\n\n  env SPARQ_STORE_PROFILE=raw|compressed selects the in-RAM store profile on the shared load path (query/bench/reason/scaling); unset=raw; unknown value is a hard error");
             std::process::exit(2);
