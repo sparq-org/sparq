@@ -111,3 +111,18 @@ test("PALETTE_COMMAND_GROUP_ORDER lists the operational groups in render order",
     "Workspaces",
   ]);
 });
+
+test("a preview counts whole characters including the ellipsis", () => {
+  assert.equal(previewQuery("A😀BC", 3), "A😀…");
+  assert.equal(previewQuery("A😀B", 3), "A😀B");
+  assert.equal(previewQuery("ASK {}", 1), "…");
+  assert.equal(previewQuery("ASK {}", 0), "");
+});
+
+test("recent queries respect custom limits and replace padded history", () => {
+  const old = [{ query: " ASK {} ", ranAt: 1 }, { query: "SELECT * {}", ranAt: 2 }];
+  assert.deepEqual(pushRecentQuery(old, "ASK {}", 3, 2), [
+    { query: "ASK {}", ranAt: 3 }, old[1],
+  ]);
+  assert.deepEqual(pushRecentQuery(old, "ASK {}", 3, -1), []);
+});

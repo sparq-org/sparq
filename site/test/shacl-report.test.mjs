@@ -27,7 +27,7 @@ const DATATYPE_VIOLATION = {
       sourceConstraintComponent:
         "http://www.w3.org/ns/shacl#DatatypeConstraintComponent",
       severity: "http://www.w3.org/ns/shacl#Violation",
-      message: "ex:age must be exactly one xsd:integer",
+      message: "ex:age is required and each value must be an xsd:integer",
     },
   ],
 };
@@ -93,7 +93,7 @@ test("reportToTurtle emits the per-violation W3C vocabulary", () => {
   );
   assert.match(
     ttl,
-    /sh:resultMessage "ex:age must be exactly one xsd:integer"/,
+    /sh:resultMessage "ex:age is required and each value must be an xsd:integer"/,
   );
   // The blank-node and the report both terminate correctly.
   assert.match(ttl, /\] \./);
@@ -169,4 +169,14 @@ test("reportToTurtle: an IRI that cannot be written as-is is refused", () => {
       /N-Triples IRI cannot hold/,
     );
   }
+});
+
+test("an empty result message survives alongside a result with no message", () => {
+  const result = DATATYPE_VIOLATION.results[0];
+  const ttl = reportToTurtle({ conforms: false, results: [
+    { ...result, message: "" }, { ...result, message: null, path: null, value: null },
+  ] });
+  assert.match(ttl, /sh:resultMessage ""\n  \] ;\n  sh:result \[/);
+  assert.equal(ttl.match(/sh:resultMessage/g).length, 1);
+  assert.match(ttl, /sh:sourceShape _:b0\n  \] \.\n$/);
 });

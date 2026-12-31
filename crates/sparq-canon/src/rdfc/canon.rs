@@ -9,6 +9,7 @@ use super::{
 use digest::Digest;
 use super::dataset::Dataset;
 use itertools::Itertools;
+use sparq_jsonld::sort::{sort_by, sort_by_cached_key};
 use oxrdf02::{
     BlankNode, GraphName, GraphNameRef, Quad, QuadRef, Subject, SubjectRef, Term, TermRef,
 };
@@ -473,7 +474,7 @@ pub fn canonicalize_core<D: Digest>(
         .entered();
 
         // TODO: check if the `sort()` here is actually in **Unicode code point order**
-        hash_path_list.sort();
+        sort_by(&mut hash_path_list, |a, b| a.cmp(b));
 
         // [SPARQ PATCH §1] Results whose N-degree hashes TIE are, per spec, issued in an
         // unspecified order; sorting by hash alone leaves them in identifier-list order,
@@ -495,8 +496,9 @@ pub fn canonicalize_core<D: Digest>(
                     .take_while(|r| r.hash == hash_path_list[start].hash)
                     .count();
             if end - start > 1 {
-                hash_path_list[start..end]
-                    .sort_by_cached_key(|r| canonical_tie_break_key(&state, &r.issuer));
+                sort_by_cached_key(&mut hash_path_list[start..end], |r| {
+                    canonical_tie_break_key(&state, &r.issuer)
+                });
             }
             start = end;
         }
@@ -588,12 +590,13 @@ pub fn canonicalize_core<D: Digest>(
 /// [SPARQ PATCH §5] Existing identifiers in the order `issuer` issued them. The issued
 /// ones share a prefix and count up, so a shorter one is older: `b9` comes before `b10`.
 fn issued_in_order(issuer: &IdentifierIssuer) -> Vec<&String> {
-    let inverted_map: BTreeMap<_, _> = issuer
+    let mut inverted: Vec<_> = issuer
         .issued_identifiers_map
         .iter()
         .map(|(k, v)| ((v.len(), v), k))
         .collect();
-    inverted_map.into_values().collect()
+    sort_by(&mut inverted, |a, b| a.0.cmp(&b.0));
+    inverted.into_iter().map(|(_, k)| k).collect()
 }
 
 /// [SPARQ PATCH §1] Label-independent secondary sort key for 4.4.3 (5.3) results whose
@@ -683,7 +686,7 @@ fn structural_key<'a>(
             lines.push(format!("{subject} {} {object}{graph} .\n", quad.predicate));
         }
     }
-    lines.sort_unstable();
+    sort_by(&mut lines, String::cmp);
     lines.dedup();
     lines.concat()
 }
@@ -779,7 +782,7 @@ fn hash_first_degree_quads<D: Digest>(
 
     // 4) Sort nquads in Unicode code point order.
     // TODO: check if `sort()` here is actually sorting in **Unicode code point order**
-    nquads.sort();
+    sort_by(&mut nquads, String::cmp);
 
     // 5) Return the hash that results from passing the sorted and concatenated
     // nquads through the hash algorithm.
@@ -1380,11 +1383,11 @@ pub fn serialize(dataset: &Dataset, serialization: NQuadsSerialization) -> Strin
             .iter()
             .map(|quad| serialization.quad_line(quad))
             .collect();
-        lines.sort_unstable();
+        sort_by(&mut lines, String::cmp);
         return lines.concat();
     }
     let mut ordered_dataset: Vec<QuadRef> = dataset.iter().collect();
-    ordered_dataset.sort_by_cached_key(|q| q.to_string());
+    sort_by_cached_key(&mut ordered_dataset, |q| q.to_string());
     ordered_dataset
         .iter()
         .map(|q| q.to_string() + " .\n")

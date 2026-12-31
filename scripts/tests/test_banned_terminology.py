@@ -161,6 +161,25 @@ class TestFixtureMutation(unittest.TestCase):
 
 
 class TestSurfaceCoverage(unittest.TestCase):
+    def test_no_files_is_not_clean(self):
+        with mock.patch.object(GATE, "surface_files", return_value=[]):
+            self.assertEqual(GATE.run([]), 1)
+
+    def test_missing_explicit_file_fails(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = str(Path(tmp) / "missing file.md")
+            result = run_gate(path)
+            self.assertEqual(result.returncode, 1)
+            self.assertIn(path, result.stderr)
+            self.assertNotIn("clean", result.stdout)
+
+    def test_paths_are_not_git_quoted(self):
+        with mock.patch.object(GATE.subprocess, "run") as run:
+            run.return_value.stdout = "docs/café.md\0docs/two words.md\0"
+            self.assertEqual(GATE.surface_files({"include": ["*.md"]}),
+                             ["docs/café.md", "docs/two words.md"])
+            self.assertIn("-z", run.call_args.args[0])
+
     """Pins the #3811 ROOT CAUSE: the term must be checked in code + vocabulary."""
 
     def test_term_is_declared(self):
@@ -248,6 +267,9 @@ class TestEscapeDiscipline(unittest.TestCase):
         self.assertTrue(term.line_allowed(f"TrustEnvelope {allow_marker}: recorded rename"))
         # A bare marker with no `:` justification does NOT exempt.
         self.assertFalse(term.line_allowed(f"TrustEnvelope {allow_marker}"))
+        self.assertFalse(term.line_allowed(f"TrustEnvelope {allow_marker}:  \n"))
+        self.assertFalse(term.line_allowed(f"TrustEnvelope <!-- {allow_marker}: -->"))
+        self.assertFalse(term.line_allowed(f"TrustEnvelope no-{allow_marker}: no"))
 
     def test_term_has_no_blanket_allow_pattern(self):
         cfg = json.loads(CONFIG.read_text())

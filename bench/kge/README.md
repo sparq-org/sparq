@@ -2,7 +2,8 @@
 <!-- internal-stub -->
 # KGE link-prediction quality bench
 
-Phase 1 published-numbers comparison (sq-hmd7l.23). Phase 2 same-box run: sq-hmd7l.37.
+The default and `--smoke` print the same citation table from `published-numbers.tsv`.
+The same-box mode `--measure` exits 1.
 
 ## Running
 
@@ -10,4 +11,6 @@ Phase 1 published-numbers comparison (sq-hmd7l.23). Phase 2 same-box run: sq-hmd
 bash bench/kge/run.sh --published-only   # exit 0, emits citation table
 ```
 
-See `run.sh` for env knobs and `research/gap-kge-2026-07.md` for the gap record.
+`SHOW_SPARQ_SYNTHETIC=1` also runs `KGE_ABLATION_BIN` if executable
+(default `target/release/examples/kge_ablation`). Keep those synthetic rows
+separate from the published results. See `research/gap-kge-2026-07.md`.
