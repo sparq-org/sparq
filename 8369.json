@@ -1,0 +1,14 @@
+{
+ "pr": 8369,
+ "sha": "223fbf37131e94190b7fd6450371694a1048dece",
+ "title": "fix(text): search in the language of the tag, and keep a score with its search",
+ "message": "",
+ "thread": "cmsg_01SxfworQBfyevnJT75QXMSGNDRnoou2gtdF51g3ZaPv6U",
+ "joined": "2026-12-31T04:40:09.325617+00:00",
+ "hold_from": "2026-12-31T04:40:09.325617+00:00",
+ "reruns": 0,
+ "built_with": "",
+ "fixes_main": "",
+ "note": "",
+ "side_check_ok": ""
+}
