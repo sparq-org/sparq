@@ -55,22 +55,13 @@ use sparq_core::dict::Id;
 
 // ───────────────────────────── shared helpers ─────────────────────────────
 
-/// L2 norm of `v`.
-fn norm(v: &[f32]) -> f32 {
-    v.iter().map(|x| x * x).sum::<f32>().sqrt()
-}
-
-/// L2-normalizes `v` into `out` (same length); leaves an all-zero vector unchanged (no
-/// direction). Stored vectors are never zero ([`VectorStore::put`] rejects them); a degenerate
-/// zero query simply yields a zero row, whose distances are uninformative but never panic.
+/// L2-normalizes `v` into `out` (same length). Stored vectors always have a direction
+/// ([`VectorStore::put`] rejects the others); a degenerate query without one simply yields a
+/// zero row, whose distances are uninformative but never panic.
 fn normalize_into(v: &[f32], out: &mut [f32]) {
-    let n = norm(v);
-    if n > 0.0 {
-        for (o, &x) in out.iter_mut().zip(v) {
-            *o = x / n;
-        }
-    } else {
-        out.copy_from_slice(v);
+    match crate::simd::normalized(v) {
+        Some(unit) => out.iter_mut().zip(unit).for_each(|(o, x)| *o = x),
+        None => out.fill(0.0),
     }
 }
 

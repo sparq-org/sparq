@@ -177,7 +177,7 @@ pub fn postfilter_exact(
     mask: &IdMask,
     k: usize,
 ) -> Vec<(Id, f32)> {
-    if mask.is_empty() || k == 0 || query.iter().all(|&v| v == 0.0) {
+    if mask.is_empty() || k == 0 || !crate::simd::has_direction(query) {
         return Vec::new();
     }
     // Full unfiltered ranking (best-first, deterministic ties). `k = store.len()` so it is the

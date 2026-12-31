@@ -16,33 +16,26 @@
 //!
 //! # Two strategies (selectivity decides)
 //!
-//! Both strategies return **exactly** the same neighbours an exact full scan restricted to the
-//! mask would — but cost differently as the mask's selectivity changes:
+//! The first is exact. The second is as good as the unfiltered index:
 //!
 //! - **Pre-filter** ([`nearest_exact_filtered`]): scan only the masked ids and rank them by
-//!   cosine. Cost is O(|mask|·dim). When the mask is **very selective** (few eligible nodes) this
-//!   is both *exact* and *cheapest* — touching the whole ANN graph to find a handful of accepted
-//!   nodes would be wasteful, and a filtered graph traversal can even fail to reach an isolated
-//!   accepted node through unaccepted hops.
+//!   cosine. Cost is O(|mask|·dim), so it is the cheapest when the mask is small.
 //!
-//! - **Filtered traversal** ([`DiskAnnIndex::nearest_filtered`], ACORN / NaviX-style): walk the
-//!   Vamana proximity graph **predicate-agnostically** — expand through *every* neighbour for
-//!   connectivity — but **only accept** (collect into the result) nodes that are in the mask
-//!   (*predicate-aware acceptance*). This keeps the graph's short search paths while filtering the
-//!   output, and is the right choice when the mask is broad (a large fraction of the store passes),
-//!   where pre-filtering would scan almost everything.
+//! - **Filtered traversal** ([`DiskAnnIndex::nearest_filtered`]): walk the Vamana graph towards the
+//!   query through *every* neighbour, masked or not, and keep the masked nodes of the final beam.
+//!   The beam holds the nodes that are nearest to the query, so `k` masked ones among them are the
+//!   nearest masked ones. If there are fewer, the masked nodes lie elsewhere and the walk can't
+//!   tell which of them are the nearest: then the pre-filter answers.
 //!
 //! The crossover is governed by a **selectivity threshold** (see [`FilterConfig`]): below it the
 //! mask is "selective" and we pre-filter; above it we traverse. The default
-//! ([`FilterConfig::default`]) pre-filters when the mask admits **≤ 1%** of the store *or* ≤ 256
-//! nodes (whichever is larger), an honestly conservative line — pre-filter is exact, so erring
-//! toward it never hurts recall, only (mildly) throughput on a mid-selective mask. Callers that
-//! know their workload can move the line with [`FilterConfig`].
+//! ([`FilterConfig::default`]) pre-filters when the mask admits **≤ 1%** of the store *or* ≤ 4,096
+//! nodes (whichever is larger). Callers that know their workload can move the line with
+//! [`FilterConfig`]; it changes the time and never makes the answer shorter.
 //!
-//! Filtered traversal over an approximate graph is itself approximate: a target accepted node can
-//! sit behind a region the beam prunes. [`DiskAnnIndex::nearest_filtered`] therefore widens its
-//! own search beam (it must visit more nodes to *accept* `k`), and the
-//! [`tests`](../tests/filtered.rs) measure recall against the exact-filtered ground truth.
+//! The graph index is approximate, with or without a mask: it can miss a near node that its walk
+//! did not reach. [`DiskAnnIndex::nearest_filtered`] uses a wider beam than the unfiltered search,
+//! and the [`tests`](../tests/filtered.rs) measure recall against the exact-filtered ground truth.
 //!
 //! # Why the on-disk Vamana index and not the HNSW one
 //!
@@ -124,7 +117,7 @@ impl FromIterator<Id> for IdMask {
 /// Tuning for the [filtered ANN](self) strategy choice and beam.
 ///
 /// The two knobs pick the pre-filter ↔ filtered-traversal crossover; the third widens the beam so
-/// filtered traversal can still *accept* `k` despite skipping unmasked nodes.
+/// the final one still has `k` masked nodes.
 #[derive(Clone, Copy, Debug)]
 pub struct FilterConfig {
     /// Pre-filter (exact scan over the mask) when `mask.len()` is at most this **fraction** of the
@@ -135,22 +128,18 @@ pub struct FilterConfig {
     /// …or when `mask.len()` is at most this **absolute** count — a floor so a tiny mask over a
     /// huge store always pre-filters even if the fraction would not trip.
     pub prefilter_floor: usize,
-    /// Filtered traversal multiplies the search beam by this factor (≥ 1): because traversal only
-    /// *accepts* masked nodes, it must visit proportionally more nodes to collect `k`. Higher =
-    /// better filtered recall, more work.
+    /// Filtered traversal multiplies the search beam by this factor (≥ 1). A wider beam costs more
+    /// and has `k` masked nodes for smaller masks, which saves the scan of the mask.
     pub traversal_beam_factor: usize,
 }
 
 impl Default for FilterConfig {
     fn default() -> Self {
-        // Conservative line: pre-filter (exact) up to 1% of the store or 256 nodes, whichever is
-        // larger. Pre-filter never costs recall, only mild throughput on a mid-selective mask, so
-        // erring toward it is the honest default. Traversal beam ×4 so accepting k stays robust
-        // under a moderately selective mask. non-canonical: see tests/filtered.rs for
-        // the measured recall these defaults clear.
+        // A walk with the default beam (4 × 100 nodes, up to 32 neighbours each) computes
+        // thousands of distances, so scanning up to 4,096 masked vectors costs no more.
         FilterConfig {
             prefilter_fraction: 0.01,
-            prefilter_floor: 256,
+            prefilter_floor: 4_096,
             traversal_beam_factor: 4,
         }
     }
@@ -179,7 +168,7 @@ pub fn nearest_exact_filtered(
     mask: &IdMask,
     k: usize,
 ) -> Vec<(Id, f32)> {
-    if mask.is_empty() || query.iter().all(|&v| v == 0.0) {
+    if mask.is_empty() || !crate::simd::has_direction(query) {
         return Vec::new();
     }
     let mut scored: Vec<(Id, f32)> = mask

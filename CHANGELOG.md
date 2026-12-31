@@ -288,6 +288,19 @@ Only container images were published. Use 0.2.1.
 
 ### Fixed
 
+- **`vec:` search inside SPARQL** (`sparq-vectors`, features `vec-predicate` and
+  `filtered-ann`). A request inside the `EXISTS` of a `FILTER`, a `BIND`, an `ORDER BY`, a
+  `HAVING` or the condition of an `OPTIONAL` was ignored, so it matched nothing; now it is
+  answered. A collection such as `ex:colors ( "red" "green" )` beside a request stays a
+  condition. The candidates of a filtered search now also follow blank nodes and triple terms,
+  and come from the graphs that `GRAPH` and `FROM` name. A `vec:` predicate in a property
+  path, a query vector with `NaN` or an infinite number, and a subject list that names a
+  variable twice are errors (#2874).
+- **Vectors with very large or very small numbers** (`sparq-vectors`). Above about 1e19 or below
+  about 1e-19, cosine similarity was 0 or not a number, an index over such vectors could not be
+  built, and quantization lost their direction. They now rank like the same vectors of ordinary
+  length. A query vector with `NaN` or an infinite number returns no results from the search
+  functions, like an all-zero one (#2874).
 - **sparq-engine:** row, byte and time limits now stop a join inside one group of equal
   keys. Before, a limit was checked only after the whole group had been expanded, so a
   short query over one very common value could use far more memory than its limit allows.
@@ -392,6 +405,12 @@ Only container images were published. Use 0.2.1.
   of it. (#7733)
 - **sparq-core:** saving or building a store over an earlier one removes its write-ahead
   logs, so the next open does not replay old records over the new data.
+- **sparq-vectors:** a filtered `vec:` query could use the filter of an earlier query after an
+  update that replaced triples without changing their number or the terms, and after a switch
+  to another dataset with the same terms. It then missed answers. Each query now derives its
+  filter from its own graph. `DiskAnnIndex::nearest_filtered` could return too few or wrong
+  neighbours when the matches lie away from the query; it now scans the matches in that case.
+  The default `FilterConfig::prefilter_floor` is 4,096 instead of 256. (#3194)
 
 - **sparq-reason-ql** now returns answers that require two projected variables to
   agree or a projected variable to equal a constant. Branch filters and VALUES see

@@ -18,7 +18,7 @@
 
 use oxrdf::{NamedNode, Term};
 use sparq_core::Graph;
-use sparq_vectors::{query_vec, QueryResult, VectorStore};
+use sparq_vectors::{query_vec, rewrite_query, QueryResult, VectorStore};
 
 fn tmp_path(name: &str) -> std::path::PathBuf {
     let mut p = std::env::temp_dir();
@@ -240,12 +240,8 @@ fn empty_constraint_yields_no_rows() {
     );
 }
 
-/// (sq-36ol) ADVERSARIAL end-to-end cache-invalidation through the PUBLIC
-/// `query_vec` seam: the derived-mask cache must never serve a stale mask after the graph
-/// changes. We run the same constrained `vec:` query against graph g1 (Cars {a,b,c}), then
-/// against a MUTATED graph g2 that demotes `c` to a Boat. With a sound cache the second query
-/// must reflect the change — `c` is no longer an admissible Car neighbour — NOT replay the
-/// cached g1 result. (Caching is transparent: the only observable is the correct answer.)
+/// The same query against graph g1 (cars a, b, c) and then against g2, where `c` is a boat. The
+/// second answer has no `c`. `tests/filtered_snapshots.rs` has updates that keep the terms.
 #[test]
 fn mutation_changes_filtered_result_through_query_vec() {
     // g1: a,b,c are Cars (matches the standard fixture's kinds for a,b,c).
@@ -268,10 +264,7 @@ fn mutation_changes_filtered_result_through_query_vec() {
         "g1: the three Cars are admissible"
     );
 
-    // g2: MUTATION — `c` is now a Boat (its :kind triple changed). The store is rebuilt against
-    // g2 so the fingerprint binding holds; the constraining sub-BGP is byte-identical to g1's, so
-    // a sub-BGP-only cache would WRONGLY replay the g1 mask (still admitting `c`). The graph
-    // fingerprint differs (a changed triple), so the real cache MISSES and recomputes.
+    // g2: `c` is now a boat. The store is rebuilt against g2.
     let g2 = Graph::load_str(
         r#"
         <http://ex/a> <http://ex/kind> <http://ex/Car> .
@@ -298,11 +291,9 @@ fn mutation_changes_filtered_result_through_query_vec() {
 
     let mut got2 = iris(&query_vec(&g2, &q, &store2).unwrap(), 0);
     got2.sort();
-    // `c` is no longer a Car: it MUST be gone. The stale g1 result (which still contained c) must
-    // NOT be served. Remaining admissible Cars are {a, b}.
     assert!(
         !got2.contains(&"http://ex/c".to_string()),
-        "after demoting c to a Boat, the cache must NOT replay the stale result still admitting c: {got2:?}"
+        "c is a boat now: {got2:?}"
     );
     assert_eq!(
         got2,
@@ -332,4 +323,91 @@ fn seed_form_filtered_excludes_self_and_non_candidates() {
         vec!["http://ex/c".to_string()],
         "neighbours of a, restricted to Cars, exclude self (a) and the Boat f → c: {r:?}"
     );
+}
+
+/// The candidates come from the patterns as the query itself matches them: joined through
+/// `[]` and inside triple terms, and against the graphs that the query names. The store holds
+/// `a`, `b` and `c`, from the nearest to `1,0` to the farthest.
+#[test]
+fn candidates_are_what_the_query_itself_would_match() {
+    let g = Graph::load_dataset(
+        r#"PREFIX ex: <http://ex/>
+        ex:a ex:kind ex:Car ; ex:owns ex:x .
+        ex:b ex:kind ex:Car ; ex:owns ex:y .
+        ex:c ex:kind ex:Boat ; ex:owns ex:y .
+        ex:x ex:kind ex:Wheel .
+        ex:y ex:kind ex:Sail .
+        ex:r ex:states <<( ex:b ex:kind ex:Car )>> .
+        ex:g1 { ex:a ex:in ex:there . ex:b ex:in ex:here . ex:c ex:in ex:here }
+        ex:g2 { ex:c ex:in ex:here }
+        "#,
+        "trig",
+    )
+    .unwrap();
+    let id = |name: &str| {
+        let iri = NamedNode::new(format!("http://ex/{name}")).unwrap();
+        g.id_of(&Term::NamedNode(iri)).unwrap()
+    };
+    let mut store = VectorStore::create(tmp_path("candidates"), 2).unwrap();
+    store.put(id("a"), &[1.0, 0.0]).unwrap();
+    store.put(id("b"), &[0.9, 0.1]).unwrap();
+    store.put(id("c"), &[0.0, 1.0]).unwrap();
+
+    const NEAREST: &str = "?node vec:nearest ( \"1,0\" 1 ) .";
+    for (query, want) in [
+        (
+            format!("{{ {NEAREST} ?node ex:owns [ ex:kind ex:Sail ] }}"),
+            "b",
+        ),
+        (
+            format!("{{ {NEAREST} ex:r ex:states <<( ?node ex:kind ex:Car )>> }}"),
+            "b",
+        ),
+        (
+            format!("{{ GRAPH ex:g1 {{ {NEAREST} ?node ex:in ex:here }} }}"),
+            "b",
+        ),
+        (
+            format!("{{ GRAPH ex:g2 {{ {NEAREST} ?node ex:in ex:here }} }}"),
+            "c",
+        ),
+        (
+            format!("{{ GRAPH ?g {{ {NEAREST} ?node ex:in ex:here }} }}"),
+            "b",
+        ),
+        (
+            format!("FROM ex:g2 {{ {NEAREST} ?node ex:in ex:here }}"),
+            "c",
+        ),
+        (
+            format!("FROM NAMED ex:g2 {{ GRAPH ?g {{ {NEAREST} ?node ex:in ex:here }} }}"),
+            "c",
+        ),
+        // In an expression too, whose pattern is matched inside the same graph.
+        (
+            format!(
+                "{{ GRAPH ex:g1 {{
+                     ?node ex:in ?place FILTER EXISTS {{ {NEAREST} ?node ex:in ex:here }} }} }}"
+            ),
+            "b",
+        ),
+    ] {
+        let query = format!("{PFX} PREFIX ex: <http://ex/> SELECT ?node {query}");
+        let result = query_vec(&g, &query, &store).unwrap();
+        assert_eq!(iris(&result, 0), [format!("http://ex/{want}")], "{query}");
+    }
+}
+
+/// Another server matches the patterns of a `SERVICE`. What this graph has for them says
+/// nothing about it, so the hits that are sent along are the plain nearest ones.
+#[test]
+fn patterns_of_another_server_are_no_candidates_here() {
+    let (g, store) = fixture("service");
+    let query = format!(
+        "{PFX} SELECT ?node WHERE {{ SERVICE <http://other/sparql> {{
+           ?node vec:nearest ( \"1,0\" 1 ) . ?node <http://ex/kind> <http://ex/Boat> }} }}"
+    );
+    let query = spargebra::SparqlParser::new().parse_query(&query).unwrap();
+    let rewritten = rewrite_query(query, &g, &store).unwrap().to_string();
+    assert!(rewritten.contains("( <http://ex/a> )"), "{rewritten}");
 }

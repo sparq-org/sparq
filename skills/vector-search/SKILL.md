@@ -235,9 +235,9 @@ sibling_graph_path(&Path) -> PathBuf                                            
 IdMask::new() / ::from_ids(impl IntoIterator<Item=Id>) / FromIterator<Id>   // the BGP-selected "visit mask" of permitted dict-ids
 impl IdMask { fn insert(&mut self, Id) -> &mut Self; fn contains(Id)->bool; fn len()/is_empty(); fn iter() -> impl Iterator<Item=Id> }
 nearest_exact_filtered(&VectorStore, query: &[f32], &IdMask, k) -> Vec<(Id, f32)>   // EXACT ground truth = pre-filter strategy (scan only the mask)
-FilterConfig { prefilter_fraction: f32 /*0.01*/, prefilter_floor: usize /*256*/, traversal_beam_factor: usize /*4*/ }
+FilterConfig { prefilter_fraction: f32 /*0.01*/, prefilter_floor: usize /*4096*/, traversal_beam_factor: usize /*4*/ }
 impl FilterConfig { fn prefer_prefilter(mask_len, store_len) -> bool }       // selectivity crossover: <= max(frac*store, floor) -> pre-filter
-impl DiskAnnIndex { fn nearest_filtered(&self, &[f32], &IdMask, &VectorStore, k) -> Vec<(Id, f32)>     // ACORN/NaviX filtered traversal OR pre-filter, by selectivity
+impl DiskAnnIndex { fn nearest_filtered(&self, &[f32], &IdMask, &VectorStore, k) -> Vec<(Id, f32)>     // walk + mask, or pre-filter: for a small mask, and when the walk found < k masked ids
                     fn nearest_filtered_with(&self, &[f32], &IdMask, &VectorStore, k, FilterConfig) -> Vec<(Id, f32)> }
 impl VectorIndex  { fn nearest_filtered(&self, &[f32], &IdMask, &VectorStore, k) -> Vec<(Id, f32)> }   // HNSW: exact pre-filter only (instant-distance adjacency not exposed)
 // empty mask -> no results; full mask -> equals the unfiltered search; every returned id is guaranteed in the mask
@@ -301,13 +301,9 @@ query_vec_approx(&Graph, &str, &VectorStore, &DiskAnnIndex) -> Result<QueryResul
 query_vec_approx_with_budget(&Graph, &str, &VectorStore, &DiskAnnIndex, &QueryBudget) -> Result<QueryResult, String>
 prepare_vec_approx(&Graph, &str, &VectorStore, &DiskAnnIndex) -> Result<PreparedQuery, String>
 //   The FILTERED path is unchanged (still cost-model'd nearest_filtered_costed_tiebreak); approx seam = unfiltered scan only.
-// sq-36ol: with `filtered-ann` ALSO on, the BGP→IdMask a constrained `vec:` neighbour
-//   derives is CACHED across prepares, keyed by (constraining sub-BGP, graph Fingerprint). The
-//   fingerprint folds dict_len + triple_count + a content hash over the dict term SET in a
-//   dict-id-order-INDEPENDENT (sorted) order (sq-xhiv), so ANY genuine graph change misses the cache
-//   and recomputes — a stale mask is never served (invalidation is SOUND; when in doubt it misses) —
-//   while a thread-count-only dict-id permutation of an unchanged graph correctly HITS (same mask).
-//   The cache is thread-local and transparent (no API change; same answers).
+// With `filtered-ann` ALSO on, each query derives the BGP→IdMask of a constrained `vec:` neighbour from
+//   the graph that it was given. The filter, the search and the join read that one graph, so a query on a
+//   snapshot (`Graph::fork`) sees no later update. The store has to belong to the same terms (`check_graph`).
 
 // --- hybrid retrieval + reranking (src/hybrid.rs + `vec:hybrid`) --- feature = "vec-predicate" ONLY sq-lhcot.4
 // SPARQL surface (subject list is PREFIX-OPTIONAL: ?node | ( ?node ?score ) | ( ?node ?score ?rank ) | + ?prov):
@@ -631,8 +627,10 @@ The argument lists `( … )` are ordinary SPARQL RDF collections (spargebra lowe
 `rdf:first`/`rdf:rest`, which the rewrite walks). Hard query errors (not silent mismatches):
 the neighbour position(s) must be variables; `query`/`k` must be constants; the object list must
 be exactly `( query k )` and the `vec:search` subject exactly `( ?node ?score )`; a query-vector
-literal's dimension must match the store; any other `vec:` IRI is unknown. An absent/unembedded
-seed IRI yields no rows. By default the unfiltered search is the **exact** full scan
+literal's dimension must match the store and its numbers must be finite; a subject list must not
+name a variable twice; any other `vec:` IRI is unknown; and a `vec:` predicate can't be part of a
+property path. An absent/unembedded seed IRI yields no rows. A request may stand wherever a
+pattern may, also in the `EXISTS` of a `FILTER`, a `BIND` or an `ORDER BY`. By default the unfiltered search is the **exact** full scan
 (deterministic, answer-exact — a fine default below ~10⁵ vectors), with top-k membership at a
 boundary score tie decided by ascending N-Triples codepoint order (VG-TIE-1, sq-tb9p0) so two
 answer-exact implementations return the same top-k set on the same store. The rule is fail-closed
@@ -672,7 +670,13 @@ The constraint is the **join-connected sub-BGP** of the neighbour variable (sq-3
 patterns that *directly mention* it, but every pattern reachable from it through shared variables
 — so the mask honours **transitive / multi-variable** constraints. A direct-mention-only BGP is a
 special case of this (the connected component is just those patterns), so the single-variable
-behaviour from sq-bvmd is unchanged.
+behaviour from sq-bvmd is unchanged. A blank node (`?node ex:owns [ a ex:Vehicle ]`) joins like a
+variable, and a pattern may name `?node` inside a triple term.
+
+The candidates come from the graphs that the patterns are matched against: the `FROM` clauses of
+the query, and the `GRAPH` around the request. Under `GRAPH ?g` they are the candidates of all
+those graphs together, so one graph can keep fewer than `k` of them. Inside `SERVICE` the
+patterns belong to another server and choose no candidates.
 
 ```rust
 // Direct (single-variable): ?node is the neighbour AND is itself a :Car —
@@ -750,9 +754,10 @@ let mask: IdMask = car_ids.into_iter().collect();          // empty mask => no r
 let hits = nearest_exact_filtered(&store, query, &mask, 10); // every id is guaranteed in the mask
 
 // 2b. On-disk DiskANN filtered: picks the strategy by SELECTIVITY (FilterConfig::default):
-//   selective mask (<= 1% of store, or <= 256) -> exact pre-filter scan;
-//   broad mask -> ACORN/NaviX filtered traversal (walk the graph through ALL nodes for
-//   connectivity, ACCEPT only masked ones; the beam is widened so k accepted hits are collected).
+//   selective mask (<= 1% of store, or <= 4096) -> exact pre-filter scan;
+//   broad mask -> walk the graph through ALL nodes with a wider beam and keep the masked ones of the
+//   final beam. Fewer than k there: the matches lie away from the query -> exact pre-filter scan.
+//   So you get k hits whenever the mask admits k stored vectors.
 let idx = DiskAnnIndex::open("entities.spqg")?;
 let approx = idx.nearest_filtered(query, &mask, &store, 10); // recall@10 vs exact-filtered ~0.998 on a ~50% mask
 

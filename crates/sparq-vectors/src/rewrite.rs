@@ -31,7 +31,7 @@
 //! ## The rewrite
 //!
 //! [`rewrite_query`] walks the parsed spargebra algebra; in every basic graph
-//! pattern, each magic triple pattern
+//! pattern, also those of an `EXISTS` inside an expression, each magic triple pattern
 //!
 //! - `?node vec:nearest ( <query> <k> )` — bind `?node` to the `<k>` nearest
 //!   neighbours (best first) of the query;
@@ -147,12 +147,18 @@ use crate::vocab;
 use crate::diskann::DiskAnnIndex;
 use oxrdf::{Literal, NamedNode, Term};
 use rustc_hash::FxHashMap;
-use spargebra::algebra::GraphPattern;
+#[cfg(feature = "filtered-ann")]
+use rustc_hash::FxHashSet;
+use spargebra::algebra::{
+    AggregateExpression, Expression, GraphPattern, OrderExpression, PropertyPathExpression,
+    QueryDataset,
+};
 use spargebra::term::{GroundTerm, NamedNodePattern, TermPattern, TriplePattern, Variable};
 use spargebra::Query;
 use sparq_core::dict::{is_inline, Id, NO_ID};
 use sparq_core::Graph;
 use sparq_engine::{PreparedQuery, QueryBudget, QueryResult};
+use std::cell::Cell;
 
 // (sq-bvmd, epic sq-3183) Filtered-ANN BGP→IdMask wiring: when a `vec:`
 // request shares its neighbour variable with ordinary patterns in the SAME BGP, those
@@ -167,13 +173,6 @@ use sparq_engine::{PreparedQuery, QueryBudget, QueryResult};
 use crate::cost::{nearest_filtered_costed_tiebreak, CostModel};
 #[cfg(feature = "filtered-ann")]
 use crate::filter::IdMask;
-// (sq-36ol, epic sq-3183) The derived-mask cache: a `vec:` predicate that shares its
-// neighbour variable with constraining patterns re-evaluates that sub-BGP (a full SELECT through
-// the engine) on EVERY prepare to build the `IdMask`. Against an unchanged graph the answer is
-// identical every time, so we cache it keyed by (constraining sub-BGP, graph fingerprint) — see
-// `mask_cache` below. Gated on `filtered-ann` (the only feature with a mask to cache).
-#[cfg(feature = "filtered-ann")]
-use crate::fingerprint::Fingerprint;
 
 /// `rdf:first`, `rdf:rest`, `rdf:nil` — the collection vocabulary spargebra
 /// lowers `( … )` argument lists into.
@@ -457,51 +456,185 @@ fn rewrite_query_with(
     searcher: &dyn UnfilteredSearch,
     hybrid: Option<&HybridConfig<'_>>,
 ) -> Result<Query, String> {
-    let pattern = match &mut query {
-        Query::Select { pattern, .. }
-        | Query::Construct { pattern, .. }
-        | Query::Describe { pattern, .. }
-        | Query::Ask { pattern, .. } => pattern,
+    let (Query::Select {
+        pattern, dataset, ..
+    }
+    | Query::Construct {
+        pattern, dataset, ..
+    }
+    | Query::Describe {
+        pattern, dataset, ..
+    }
+    | Query::Ask {
+        pattern, dataset, ..
+    }) = &mut query;
+    let scope = Scope {
+        dataset: dataset.as_ref(),
+        place: Place::DefaultGraph,
     };
-    rewrite_pattern(pattern, graph, store, searcher, hybrid)?;
+    rewrite_pattern(pattern, scope, graph, store, searcher, hybrid)?;
     Ok(query)
 }
 
-/// Recursively rewrites the magic patterns inside `p`.
+/// What the patterns next to a `vec:` request are matched against. The candidates that they
+/// leave for the search come from there too.
+#[derive(Clone, Copy)]
+#[cfg_attr(not(feature = "filtered-ann"), allow(dead_code))]
+struct Scope<'a> {
+    /// The `FROM` clauses of the query.
+    dataset: Option<&'a QueryDataset>,
+    place: Place<'a>,
+}
+
+#[derive(Clone, Copy)]
+#[cfg_attr(not(feature = "filtered-ann"), allow(dead_code))]
+enum Place<'a> {
+    DefaultGraph,
+    /// Inside `GRAPH`.
+    Graph(&'a NamedNodePattern),
+    /// Inside `SERVICE`: another server matches the patterns.
+    Service,
+}
+
+/// Rewrites the magic patterns inside `pattern`, also those in the expressions of a filter,
+/// an `OPTIONAL`, a `BIND`, an aggregate or an `ORDER BY`, which reach them through `EXISTS`.
 fn rewrite_pattern(
-    p: &mut GraphPattern,
+    pattern: &mut GraphPattern,
+    scope: Scope<'_>,
     graph: &Graph,
     store: &VectorStore,
     searcher: &dyn UnfilteredSearch,
     hybrid: Option<&HybridConfig<'_>>,
 ) -> Result<(), String> {
-    match p {
-        GraphPattern::Bgp { patterns } => {
-            let patterns = std::mem::take(patterns);
-            *p = rewrite_bgp(patterns, graph, store, searcher, hybrid)?;
+    use Expression as E;
+    use GraphPattern as P;
+
+    // What is still to visit. A stack of its own, because a long `&&` or `UNION` is as deep
+    // as it is long.
+    let mut patterns = vec![(pattern, scope)];
+    let mut expressions: Vec<(&mut Expression, Scope<'_>)> = Vec::new();
+    loop {
+        while let Some((expression, scope)) = expressions.pop() {
+            let mut visit = |e| expressions.push((e, scope));
+            match expression {
+                E::Exists(inner) => patterns.push((inner, scope)),
+                E::Or(a, b)
+                | E::And(a, b)
+                | E::Equal(a, b)
+                | E::SameTerm(a, b)
+                | E::Greater(a, b)
+                | E::GreaterOrEqual(a, b)
+                | E::Less(a, b)
+                | E::LessOrEqual(a, b)
+                | E::Add(a, b)
+                | E::Subtract(a, b)
+                | E::Multiply(a, b)
+                | E::Divide(a, b) => {
+                    visit(a);
+                    visit(b);
+                }
+                E::UnaryPlus(a) | E::UnaryMinus(a) | E::Not(a) => visit(a),
+                E::If(a, b, c) => {
+                    visit(a);
+                    visit(b);
+                    visit(c);
+                }
+                E::In(a, list) => {
+                    visit(a);
+                    list.iter_mut().for_each(visit);
+                }
+                E::Coalesce(list) | E::FunctionCall(_, list) => list.iter_mut().for_each(visit),
+                E::NamedNode(_) | E::Literal(_) | E::Variable(_) | E::Bound(_) => {}
+            }
         }
-        GraphPattern::Join { left, right }
-        | GraphPattern::LeftJoin { left, right, .. }
-        | GraphPattern::Union { left, right }
-        | GraphPattern::Minus { left, right }
-        | GraphPattern::Lateral { left, right } => {
-            rewrite_pattern(left, graph, store, searcher, hybrid)?;
-            rewrite_pattern(right, graph, store, searcher, hybrid)?;
+        let Some((p, scope)) = patterns.pop() else {
+            return Ok(());
+        };
+        match p {
+            P::Bgp { patterns } => {
+                let patterns = std::mem::take(patterns);
+                *p = rewrite_bgp(patterns, scope, graph, store, searcher, hybrid)?;
+            }
+            P::LeftJoin {
+                left,
+                right,
+                expression,
+            } => {
+                patterns.push((left, scope));
+                patterns.push((right, scope));
+                expressions.extend(expression.as_mut().map(|e| (e, scope)));
+            }
+            P::Join { left, right }
+            | P::Union { left, right }
+            | P::Minus { left, right }
+            | P::Lateral { left, right } => {
+                patterns.push((left, scope));
+                patterns.push((right, scope));
+            }
+            P::Filter {
+                inner,
+                expr: expression,
+            }
+            | P::Extend {
+                inner, expression, ..
+            } => {
+                patterns.push((inner, scope));
+                expressions.push((expression, scope));
+            }
+            P::OrderBy { inner, expression } => {
+                patterns.push((inner, scope));
+                for OrderExpression::Asc(e) | OrderExpression::Desc(e) in expression {
+                    expressions.push((e, scope));
+                }
+            }
+            P::Group {
+                inner, aggregates, ..
+            } => {
+                patterns.push((inner, scope));
+                for (_, aggregate) in aggregates {
+                    if let AggregateExpression::FunctionCall { expr, .. } = aggregate {
+                        expressions.push((expr, scope));
+                    }
+                }
+            }
+            P::Graph { name, inner } => {
+                let place = Place::Graph(name);
+                patterns.push((inner, Scope { place, ..scope }));
+            }
+            P::Service { inner, .. } => {
+                let place = Place::Service;
+                patterns.push((inner, Scope { place, ..scope }));
+            }
+            P::Project { inner, .. }
+            | P::Distinct { inner }
+            | P::Reduced { inner }
+            | P::Slice { inner, .. } => patterns.push((inner, scope)),
+            P::Path { path, .. } => check_path(path)?,
+            P::Values { .. } => {}
         }
-        GraphPattern::Filter { inner, .. }
-        | GraphPattern::Graph { inner, .. }
-        | GraphPattern::Extend { inner, .. }
-        | GraphPattern::OrderBy { inner, .. }
-        | GraphPattern::Project { inner, .. }
-        | GraphPattern::Distinct { inner }
-        | GraphPattern::Reduced { inner }
-        | GraphPattern::Slice { inner, .. }
-        | GraphPattern::Group { inner, .. }
-        | GraphPattern::Service { inner, .. } => {
-            rewrite_pattern(inner, graph, store, searcher, hybrid)?
+    }
+}
+
+/// A `vec:` predicate in a property path has no rows to inline, and as an ordinary predicate
+/// it would match nothing without a word. A negated one is no request.
+fn check_path(path: &PropertyPathExpression) -> Result<(), String> {
+    use PropertyPathExpression as Path;
+
+    let mut paths = vec![path];
+    while let Some(path) = paths.pop() {
+        match path {
+            Path::NamedNode(p) if p.as_str().starts_with(vocab::VEC_NS) => {
+                return Err(format!(
+                    "vec: <{}> can't be part of a property path",
+                    p.as_str()
+                ));
+            }
+            Path::NamedNode(_) | Path::NegatedPropertySet(_) => {}
+            Path::Sequence(a, b) | Path::Alternative(a, b) => paths.extend([&**a, &**b]),
+            Path::Reverse(a) | Path::ZeroOrMore(a) | Path::OneOrMore(a) | Path::ZeroOrOne(a) => {
+                paths.push(a)
+            }
         }
-        // No BGPs inside: property paths and inline VALUES pass through.
-        GraphPattern::Path { .. } | GraphPattern::Values { .. } => {}
     }
     Ok(())
 }
@@ -555,6 +688,7 @@ struct HybridReq {
 /// lists are consumed by the rewrite and removed from the surviving BGP.
 fn rewrite_bgp(
     patterns: Vec<TriplePattern>,
+    #[cfg_attr(not(feature = "filtered-ann"), allow(unused_variables))] scope: Scope<'_>,
     graph: &Graph,
     store: &VectorStore,
     searcher: &dyn UnfilteredSearch,
@@ -572,10 +706,9 @@ fn rewrite_bgp(
     // Blank-node-subject rdf:first/rdf:rest cells are the lowered
     // form of `( … )` argument lists. They are only an implementation detail of
     // a `vec:` predicate, so we *defer* the decision to drop them: they are
-    // consumed (removed) ONLY if this BGP actually contains a `vec:` request.
-    // If no `vec:` predicate is present the BGP passes through unchanged —
-    // including any legitimate RDF-collection query — and these deferred cells
-    // are restored into `rest` below. User-authored `rdf:first`/`rest` patterns
+    // consumed (removed) ONLY if the arguments of a `vec:` request run through
+    // them. The cells of every other collection are restored into `rest` below.
+    // User-authored `rdf:first`/`rest` patterns
     // with variable/IRI subjects are never deferred (they fall through to
     // `rest` like any other ordinary pattern).
     let mut deferred_lists: Vec<&TriplePattern> = Vec::new();
@@ -634,13 +767,22 @@ fn rewrite_bgp(
         rest.extend(deferred_lists.into_iter().cloned());
         return Ok(GraphPattern::Bgp { patterns: rest });
     }
+    rest.extend(
+        deferred_lists
+            .into_iter()
+            .filter(|cell| !lists.is_argument(cell))
+            .cloned(),
+    );
 
     // (sq-bvmd) The ordinary patterns that survive this BGP are also the
     // patterns that *constrain* each `vec:` neighbour variable: the subjects they admit
     // are the candidate id-set for a filtered ANN search. Derive that set from `rest`
     // BEFORE it is moved into the output (the borrow ends with `mask_constraint`).
     #[cfg(feature = "filtered-ann")]
-    let mask_constraint = rest.clone();
+    let mask_constraint = Constraint {
+        patterns: rest.clone(),
+        scope,
+    };
 
     // Join the hit tables onto the remaining ordinary patterns.
     let mut out = GraphPattern::Bgp { patterns: rest };
@@ -744,9 +886,8 @@ fn join_values(out: GraphPattern, values: GraphPattern) -> GraphPattern {
 /// a `( … )` collection. The blank-node-subject restriction is
 /// load-bearing: it means user-authored collection patterns with variable or
 /// IRI subjects (e.g. `?x rdf:first ?y`) are NOT treated as argument-list cells
-/// and survive into the engine. (Combined with the caller only dropping these
-/// when a `vec:` predicate is present, a query with no `vec:` pattern is left
-/// entirely unchanged.)
+/// and survive into the engine. The caller drops only the
+/// cells that the arguments of a `vec:` predicate run through.
 fn is_list_cell(tp: &TriplePattern) -> bool {
     matches!(&tp.subject, TermPattern::BlankNode(_))
         && matches!(&tp.predicate, NamedNodePattern::NamedNode(p) if p.as_str() == RDF_FIRST || p.as_str() == RDF_REST)
@@ -755,8 +896,8 @@ fn is_list_cell(tp: &TriplePattern) -> bool {
 /// The `rdf:first`/`rdf:rest` cells of every collection in a BGP, keyed by the
 /// list-cell blank node, so an argument list can be walked from its head.
 struct ListCells<'a> {
-    /// blank-node id → (first element, rest cell)
-    cells: FxHashMap<&'a str, (&'a TermPattern, &'a TermPattern)>,
+    /// blank-node id → (first element, rest cell, whether it was read as an argument)
+    cells: FxHashMap<&'a str, (&'a TermPattern, &'a TermPattern, Cell<bool>)>,
 }
 
 impl<'a> ListCells<'a> {
@@ -782,9 +923,23 @@ impl<'a> ListCells<'a> {
         }
         let cells = firsts
             .iter()
-            .filter_map(|(&b, &first)| rests.get(b).map(|&rest| (b, (first, rest))))
+            .filter_map(|(&b, &first)| {
+                rests
+                    .get(b)
+                    .map(|&rest| (b, (first, rest, Cell::new(false))))
+            })
             .collect();
         ListCells { cells }
+    }
+
+    /// Whether [`elements`](Self::elements) ran through `cell`.
+    fn is_argument(&self, cell: &TriplePattern) -> bool {
+        let TermPattern::BlankNode(b) = &cell.subject else {
+            return false;
+        };
+        self.cells
+            .get(b.as_str())
+            .is_some_and(|(_, _, argument)| argument.get())
     }
 
     /// Walks the collection whose head is `head` into its element [`TermPattern`]s.
@@ -799,11 +954,12 @@ impl<'a> ListCells<'a> {
             match cur {
                 TermPattern::NamedNode(n) if n.as_str() == RDF_NIL => return Ok(out),
                 TermPattern::BlankNode(b) => {
-                    let Some(&(first, rest)) = self.cells.get(b.as_str()) else {
+                    let Some((first, rest, argument)) = self.cells.get(b.as_str()) else {
                         return Err(
                             "vec: malformed argument list (dangling rdf:rest cell)".to_string()
                         );
                     };
+                    argument.set(true);
                     out.push(first);
                     cur = rest;
                 }
@@ -845,6 +1001,7 @@ fn parse_search(tp: &TriplePattern, lists: &ListCells) -> Result<KnnReq, String>
     };
     let node = require_var(node, "the first vec:search subject element")?;
     let score = require_var(score, "the second vec:search subject element")?;
+    require_distinct(&[&node, &score])?;
     let (query, k) = parse_obj_args(&tp.object, lists)?;
     Ok(KnnReq {
         node,
@@ -881,6 +1038,7 @@ fn parse_hybrid(tp: &TriplePattern, lists: &ListCells) -> Result<HybridReq, Stri
     for (t, what) in subj.iter().zip(names) {
         vars.push(require_var(t, what)?);
     }
+    require_distinct(&vars.iter().collect::<Vec<_>>())?;
     let mut vars = vars.into_iter();
     let node = vars.next().expect("the list is non-empty");
     let (query, k) = parse_hybrid_obj_args(&tp.object, lists)?;
@@ -972,6 +1130,7 @@ fn parse_vector_literal(l: &Literal) -> Result<Vec<f32>, String> {
     if v.is_empty() {
         return Err("vec: the query vector literal is empty".to_string());
     }
+    check_finite(&v, "the query literal")?;
     Ok(v)
 }
 
@@ -995,6 +1154,14 @@ fn require_var(t: &TermPattern, what: &str) -> Result<Variable, String> {
     match t {
         TermPattern::Variable(v) => Ok(v.clone()),
         other => Err(format!("vec: {what} must be a variable, got {other}")),
+    }
+}
+
+/// Requires each position of a subject list to have a variable of its own: a node is no score.
+fn require_distinct(vars: &[&Variable]) -> Result<(), String> {
+    match (1..vars.len()).find(|&i| vars[..i].contains(&vars[i])) {
+        Some(i) => Err(format!("vec: the subject list names {} twice", vars[i])),
+        None => Ok(()),
     }
 }
 
@@ -1035,7 +1202,7 @@ fn run_knn(
     graph: &Graph,
     store: &VectorStore,
     searcher: &dyn UnfilteredSearch,
-    #[cfg(feature = "filtered-ann")] constraint: &[TriplePattern],
+    #[cfg(feature = "filtered-ann")] constraint: &Constraint<'_>,
 ) -> Result<Vec<(Id, f32)>, String> {
     // Derive the candidate id-set (IdMask) from the patterns that constrain `req.node`.
     // `None` => no constraining pattern => fall through to the unfiltered path.
@@ -1082,7 +1249,7 @@ fn run_knn(
             // Approximate backend: over-fetch by one and drop the seed itself (recall < 1 —
             // no true boundary exists to tie-break at).
             Ok(searcher
-                .search(query, req.k + 1)
+                .search(query, req.k.saturating_add(1))
                 .into_iter()
                 .filter(|&(n, _)| n != id)
                 .take(req.k)
@@ -1152,7 +1319,7 @@ fn run_hybrid(
     store: &VectorStore,
     searcher: &dyn UnfilteredSearch,
     cfg: &HybridConfig<'_>,
-    #[cfg(feature = "filtered-ann")] constraint: &[TriplePattern],
+    #[cfg(feature = "filtered-ann")] constraint: &Constraint<'_>,
 ) -> Result<Vec<FusedHit>, String> {
     let candidates = cfg.candidates(req.k);
 
@@ -1174,6 +1341,7 @@ fn run_hybrid(
         HybridQueryArg::Text(t, lang) => {
             let v = cfg.embed_query(t, lang)?;
             check_dim(v.len(), store.dim(), "the configured query embedder")?;
+            check_finite(&v, "the vector of the configured query embedder")?;
             (
                 QueryArg::Vector(v.clone()),
                 None,
@@ -1320,7 +1488,7 @@ fn run_aux_arms(
     query: &ArmQuery<'_>,
     candidates: usize,
     node: &Variable,
-    constraint: &[TriplePattern],
+    constraint: &Constraint<'_>,
 ) -> Result<Vec<ArmRanking>, String> {
     if cfg.arm_count() == 0 {
         // Nothing to restrict, so do not pay the constraining sub-BGP evaluation for it.
@@ -1419,6 +1587,26 @@ fn check_dim(got: usize, want: usize, what: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// Rejects a query vector with an infinite component or a NaN: it has no direction, so every
+/// ranking by it would be arbitrary. `1e40` is infinite as an `f32` too.
+fn check_finite(v: &[f32], what: &str) -> Result<(), String> {
+    match v.iter().position(|x| !x.is_finite()) {
+        Some(i) => Err(format!(
+            "vec: {what} must have finite 32-bit numbers, component {} is {}",
+            i + 1,
+            v[i]
+        )),
+        None => Ok(()),
+    }
+}
+
+/// The ordinary patterns next to a `vec:` request, and what they are matched against.
+#[cfg(feature = "filtered-ann")]
+struct Constraint<'a> {
+    patterns: Vec<TriplePattern>,
+    scope: Scope<'a>,
+}
+
 /// (sq-3tjd, epic sq-3183) Builds the candidate [`IdMask`] for `node` from the
 /// surrounding BGP `constraint` patterns — the dictionary ids of every binding `node` takes
 /// when the **join-connected** constraining sub-BGP is evaluated against `graph`, then
@@ -1446,47 +1634,42 @@ fn check_dim(got: usize, want: usize, what: &str) -> Result<(), String> {
 ///
 /// The connected sub-BGP is evaluated through the standard engine (the same seam the outer
 /// query uses), so shared join variables are honoured correctly: the mask is exactly the set
-/// the engine binds to `node` for that component.
+/// the engine binds to `node` for that component. It is evaluated where the outer query
+/// evaluates it: against the graphs of its `FROM` clauses, and inside the `GRAPH` around it
+/// (for a variable, the candidates of all those graphs together). Inside `SERVICE` another
+/// server matches the patterns, so they leave no candidates here to choose from.
 #[cfg(feature = "filtered-ann")]
 fn derive_mask(
     node: &Variable,
-    constraint: &[TriplePattern],
+    constraint: &Constraint<'_>,
     graph: &Graph,
 ) -> Result<Option<IdMask>, String> {
     // The connected component of the BGP join-graph that contains `node`: every pattern
     // join-reachable from `node` through shared variables. A direct-mention-only BGP yields
     // exactly the same patterns the old single-variable rule did (strict no-regression).
-    let sub = connected_component(node, constraint);
+    let sub = connected_component(node, &constraint.patterns);
     if sub.is_empty() {
         return Ok(None);
     }
-
-    // (sq-36ol) The mask the connected sub-BGP derives is a pure function of (the
-    // sub-BGP, the graph) — re-deriving it for the SAME sub-BGP against the SAME graph always
-    // yields the same ids. So cache it keyed by (sub-BGP terms, graph fingerprint). Crucially the
-    // sub-BGP here is the **connected component** (sq-3tjd) `connected_component` computed above,
-    // so a cached entry corresponds to the full TRANSITIVE constraint — caching wraps the
-    // transitive derivation, not the old single-variable one. The fingerprint folds dict_len +
-    // triple_count + an id-ordered content hash (see `crate::fingerprint`), so ANY mutation that
-    // could change which ids the sub-BGP binds — an added/removed triple, a shifted dict id, a
-    // changed term — changes the fingerprint and therefore MISSES the cache (recompute). The query
-    // variable `?node` is normalised to a fixed name so two queries that differ only in the
-    // neighbour variable's name share the entry (the derived id-set is independent of that name).
-    // A cache HIT returns an `IdMask` byte-identical to a fresh derivation; a MISS recomputes
-    // through the engine as before.
-    let fp = Fingerprint::of(graph);
-    let key = mask_cache::key(&sub, node);
-    if let Some(mask) = mask_cache::get(&key, fp) {
-        return Ok(Some(mask));
+    let mut inner = GraphPattern::Bgp { patterns: sub };
+    match constraint.scope.place {
+        Place::DefaultGraph => {}
+        Place::Graph(name) => {
+            inner = GraphPattern::Graph {
+                name: name.clone(),
+                inner: Box::new(inner),
+            }
+        }
+        Place::Service => return Ok(None),
     }
 
     // SELECT ?node WHERE { <connected sub-BGP> } — evaluate the constraint through the engine
     // and collect the ids it binds to `node`. Projecting `node` discards the intermediate
     // join variables (e.g. `?x` above), so the mask is precisely the eligible neighbour set.
     let select = Query::Select {
-        dataset: None,
+        dataset: constraint.scope.dataset.cloned(),
         pattern: GraphPattern::Project {
-            inner: Box::new(GraphPattern::Bgp { patterns: sub }),
+            inner: Box::new(inner),
             variables: vec![node.clone()],
         },
         base_iri: None,
@@ -1502,149 +1685,25 @@ fn derive_mask(
         .filter_map(|row| row.first().and_then(|c| c.as_ref()))
         .filter_map(|term| graph.id_of(term))
         .collect();
-    mask_cache::put(key, fp, mask.clone());
     Ok(Some(mask))
 }
 
-/// (sq-36ol, epic sq-3183) Cross-prepare cache for the filtered-ANN `IdMask` that
-/// [`derive_mask`] computes from a constraining sub-BGP. Keyed by **(canonical sub-BGP, graph
-/// [`Fingerprint`])**; reused on a hit, invalidated — by construction — on any graph change.
-///
-/// # Why the invalidation is SOUND (the load-bearing property)
-///
-/// The cached value is the set of dictionary ids the sub-BGP binds to the neighbour variable
-/// against a specific graph. That set is a pure function of (sub-BGP, graph content). The
-/// [`Fingerprint`] folds the graph's `dict_len`, `triple_count`, and an **id-ordered content
-/// hash** over every dictionary term (see [`crate::fingerprint`]). Any mutation that could
-/// change which ids the sub-BGP binds necessarily changes one of those: adding/removing a triple
-/// bumps `triple_count`; adding/removing/changing a term changes `dict_len` and/or the content
-/// hash; even a pure dict-id *shift* (same terms, different interning order) changes the content
-/// hash because each term's id is folded in. A changed fingerprint is a DIFFERENT key, so a
-/// post-mutation lookup MISSES and recomputes — a stale mask can never be served. When in doubt
-/// we miss: the fingerprint is conservative (it can differ for two graphs that happen to bind the
-/// same ids), which only ever costs a recompute, never correctness.
-///
-/// The cache lives in a `thread_local!` so it needs no change to the `&Graph`/`&VectorStore`
-/// shared-reference API and stays internal to the `vec:` rewrite — `sparq-core`/`sparq-engine`
-/// are untouched. It is bounded (LRU-ish capacity cap) so a long-lived process running many
-/// distinct queries cannot grow it without bound.
-#[cfg(feature = "filtered-ann")]
-mod mask_cache {
-    use super::{Fingerprint, IdMask, TriplePattern, Variable};
-    use spargebra::term::TermPattern;
-    use std::cell::RefCell;
-    use std::collections::HashMap;
-
-    /// Cache key: the canonicalised constraining sub-BGP. The neighbour variable is renamed to a
-    /// fixed placeholder so two otherwise-identical constraints that differ only in the neighbour
-    /// variable's *name* share an entry — the derived id-set does not depend on that name.
-    #[derive(Clone, PartialEq, Eq, Hash)]
-    pub(super) struct Key {
-        patterns: Vec<TriplePattern>,
-    }
-
-    /// Builds a [`Key`] from the constraining `sub` patterns, normalising occurrences of `node`
-    /// to a fixed variable name so the entry is shared across neighbour-variable renamings.
-    pub(super) fn key(sub: &[TriplePattern], node: &Variable) -> Key {
-        let placeholder = Variable::new_unchecked("\u{0}vec_node");
-        let rename = |t: &TermPattern| -> TermPattern {
-            match t {
-                TermPattern::Variable(v) if v == node => TermPattern::Variable(placeholder.clone()),
-                other => other.clone(),
-            }
-        };
-        let patterns = sub
-            .iter()
-            .map(|tp| TriplePattern {
-                subject: rename(&tp.subject),
-                predicate: match &tp.predicate {
-                    spargebra::term::NamedNodePattern::Variable(v) if v == node => {
-                        spargebra::term::NamedNodePattern::Variable(placeholder.clone())
-                    }
-                    other => other.clone(),
-                },
-                object: rename(&tp.object),
-            })
-            .collect();
-        Key { patterns }
-    }
-
-    /// Soft cap on distinct cached entries. A long-lived process issuing many distinct
-    /// constraint/graph combinations clears the cache wholesale on overflow rather than growing
-    /// unbounded — correctness is unaffected (a cleared entry just re-derives).
-    const CAPACITY: usize = 256;
-
-    thread_local! {
-        // (Key, Fingerprint) → mask. The fingerprint is PART of the key so an entry for a stale
-        // graph can never be read — a changed graph yields a different fingerprint, hence a miss.
-        static CACHE: RefCell<HashMap<(Key, Fingerprint), IdMask>> = RefCell::new(HashMap::new());
-    }
-
-    /// Returns the cached mask for `(key, fp)`, or `None` on a miss (different sub-BGP OR a
-    /// different graph fingerprint — i.e. any graph mutation).
-    pub(super) fn get(key: &Key, fp: Fingerprint) -> Option<IdMask> {
-        CACHE.with(|c| c.borrow().get(&(key.clone(), fp)).cloned())
-    }
-
-    /// Inserts the freshly-derived mask under `(key, fp)`.
-    pub(super) fn put(key: Key, fp: Fingerprint, mask: IdMask) {
-        CACHE.with(|c| {
-            let mut m = c.borrow_mut();
-            if m.len() >= CAPACITY {
-                m.clear();
-            }
-            m.insert((key, fp), mask);
-        });
-    }
-
-    /// Test-only: drop all entries so a test starts from a known-cold cache.
-    #[cfg(test)]
-    pub(super) fn clear() {
-        CACHE.with(|c| c.borrow_mut().clear());
-    }
-
-    /// Test-only: number of live entries (to assert a hit reused rather than re-inserted).
-    #[cfg(test)]
-    pub(super) fn len() -> usize {
-        CACHE.with(|c| c.borrow().len())
-    }
-}
-
-/// (sq-3tjd) The connected component of the BGP join-graph containing `node`.
-///
-/// Models the BGP as a graph whose nodes are *variables* and whose edges link the variables
-/// that co-occur in a triple pattern; the component is every pattern reachable from `node`
-/// through shared variables. Implemented as a worklist over a frontier of "live" variables:
-/// seed with `node`, and repeatedly admit any not-yet-taken pattern that mentions a live
-/// variable, adding that pattern's own variables to the frontier — a transitive closure that
-/// terminates because each pass either consumes a pattern or grows no further.
-///
-/// Returns the patterns in the component (empty iff no pattern mentions `node`, i.e. `node`
-/// is unconstrained). The order mirrors the input BGP for determinism.
+/// (sq-3tjd) The connected component of the BGP join-graph containing `node`: every pattern
+/// that `node` reaches through shared variables and blank nodes (`[]` in a query joins like a
+/// variable), in the order of the BGP. Empty iff no pattern mentions `node`.
 #[cfg(feature = "filtered-ann")]
 fn connected_component(node: &Variable, patterns: &[TriplePattern]) -> Vec<TriplePattern> {
-    // Live variables whose patterns are (transitively) part of the component.
-    let mut live: Vec<Variable> = vec![node.clone()];
-    // `taken[i]` once pattern `i` has been pulled into the component.
+    let mut live = FxHashSet::from_iter([Name::Variable(node.as_str())]);
     let mut taken = vec![false; patterns.len()];
-
+    // Each pass takes a pattern or is the last one.
     loop {
         let mut grew = false;
-        for (i, tp) in patterns.iter().enumerate() {
-            if taken[i] {
-                continue;
-            }
-            let vars = pattern_vars(tp);
-            if vars.iter().any(|v| live.contains(v)) {
-                taken[i] = true;
-                grew = true;
-                // Promote this pattern's other variables into the live frontier so the
-                // closure follows the join transitively.
-                for v in vars {
-                    if !live.contains(&v) {
-                        live.push(v);
-                    }
-                }
+        for (tp, taken) in patterns.iter().zip(&mut taken) {
+            let mut names = Vec::new();
+            pattern_names(tp, &mut names);
+            if !*taken && names.iter().any(|n| live.contains(n)) {
+                (*taken, grew) = (true, true);
+                live.extend(names);
             }
         }
         if !grew {
@@ -1660,31 +1719,35 @@ fn connected_component(node: &Variable, patterns: &[TriplePattern]) -> Vec<Tripl
         .collect()
 }
 
-/// (sq-3tjd) The variables `tp` mentions, in any term position (subject,
-/// predicate, object).
+/// What two patterns are joined on.
 #[cfg(feature = "filtered-ann")]
-fn pattern_vars(tp: &TriplePattern) -> Vec<Variable> {
-    let mut out = Vec::with_capacity(3);
-    if let TermPattern::Variable(v) = &tp.subject {
-        out.push(v.clone());
-    }
-    if let NamedNodePattern::Variable(v) = &tp.predicate {
-        out.push(v.clone());
-    }
-    if let TermPattern::Variable(v) = &tp.object {
-        out.push(v.clone());
-    }
-    out
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+enum Name<'a> {
+    Variable(&'a str),
+    BlankNode(&'a str),
 }
 
-// (sq-36ol, epic sq-3183) Unit tests for the derived-mask cache. These reach the
-// PRIVATE `mask_cache` (entry count, clear) so they can assert a HIT *reused* rather than
-// re-derived, and that a graph mutation *misses*. The end-to-end public-API behaviour is also
-// covered in tests/filtered_bgp.rs. Gated on both features (the cache only exists with them).
+/// (sq-3tjd) Collects the variables and blank nodes of `tp`, in any position, also inside its
+/// triple terms.
+#[cfg(feature = "filtered-ann")]
+fn pattern_names<'a>(tp: &'a TriplePattern, out: &mut Vec<Name<'a>>) {
+    if let NamedNodePattern::Variable(v) = &tp.predicate {
+        out.push(Name::Variable(v.as_str()));
+    }
+    for term in [&tp.subject, &tp.object] {
+        match term {
+            TermPattern::Variable(v) => out.push(Name::Variable(v.as_str())),
+            TermPattern::BlankNode(b) => out.push(Name::BlankNode(b.as_str())),
+            TermPattern::Triple(inner) => pattern_names(inner, out),
+            TermPattern::NamedNode(_) | TermPattern::Literal(_) => {}
+        }
+    }
+}
+
 #[cfg(all(test, feature = "filtered-ann"))]
-mod mask_cache_tests {
+mod inline_domain_tests {
     use super::*;
-    use sparq_core::dict::{Id, INLINE_BASE};
+    use sparq_core::dict::INLINE_BASE;
 
     /// (review #4519, round 5) `INLINE_DOMAIN` restates a `sparq-core` invariant that
     /// crate does not export, and `run_aux_arms`'s paging backstop is only sound if it is exact:
@@ -1699,210 +1762,5 @@ mod mask_cache_tests {
             "the inline sub-domain must hold exactly {} ids",
             INLINE_DOMAIN
         );
-    }
-
-    /// A constraining sub-BGP `?node <kind> :Car` over the given variable name.
-    fn car_constraint(node: &str) -> (Variable, Vec<TriplePattern>) {
-        let node = Variable::new_unchecked(node);
-        let tp = TriplePattern {
-            subject: TermPattern::Variable(node.clone()),
-            predicate: NamedNodePattern::NamedNode(NamedNode::new("http://ex/kind").unwrap()),
-            object: TermPattern::NamedNode(NamedNode::new("http://ex/Car").unwrap()),
-        };
-        (node, vec![tp])
-    }
-
-    /// Sorted ids of a mask, for an order-independent identity comparison (IdMask is a set).
-    fn sorted(mask: &IdMask) -> Vec<Id> {
-        let mut v: Vec<Id> = mask.iter().collect();
-        v.sort_unstable();
-        v
-    }
-
-    fn cars_graph() -> Graph {
-        Graph::load_str(
-            "<http://ex/a> <http://ex/kind> <http://ex/Car> .\n\
-             <http://ex/b> <http://ex/kind> <http://ex/Car> .\n\
-             <http://ex/d> <http://ex/kind> <http://ex/Boat> .\n",
-            "ntriples",
-        )
-        .unwrap()
-    }
-
-    /// A HIT returns a mask byte-identical (same id set) to a fresh derivation, and reuses the
-    /// SAME entry (no second insertion) — proving the second prepare didn't re-run the engine.
-    #[test]
-    fn hit_returns_identical_mask_without_reinserting() {
-        mask_cache::clear();
-        let g = cars_graph();
-        let (node, sub) = car_constraint("node");
-
-        let first = derive_mask(&node, &sub, &g).unwrap().unwrap();
-        let after_first = mask_cache::len();
-        assert_eq!(after_first, 1, "first derivation must populate one entry");
-
-        let second = derive_mask(&node, &sub, &g).unwrap().unwrap();
-        assert_eq!(
-            mask_cache::len(),
-            after_first,
-            "a HIT must reuse the entry, not insert another"
-        );
-        assert_eq!(
-            sorted(&first),
-            sorted(&second),
-            "the cached mask must be identical to the freshly-derived one"
-        );
-        // {a, b} are the Cars.
-        assert_eq!(sorted(&first).len(), 2, "two Cars in the fixture");
-    }
-
-    /// ADVERSARIAL invalidation: the same constraining sub-BGP against a MUTATED graph must NOT
-    /// serve the stale mask. We construct a second graph that adds a Car (`c`) — the mask must
-    /// now include it. Because the fingerprint folds triple_count + an id-ordered content hash,
-    /// the post-mutation lookup is a different key → a miss → a recompute → the CHANGED mask.
-    ///
-    /// The mutation is deliberately the hard case: the new graph keeps every original triple AND
-    /// every original (a, b, d) dict id binding, adding only `c`. A naive cache keyed on the
-    /// sub-BGP alone (or on triple_count alone, had the change been a pure dict-id permutation)
-    /// would wrongly hit. The full fingerprint catches it.
-    #[test]
-    fn mutation_invalidates_and_recomputes_changed_mask() {
-        mask_cache::clear();
-        let (node, sub) = car_constraint("node");
-
-        let g1 = cars_graph();
-        let mask1 = derive_mask(&node, &sub, &g1).unwrap().unwrap();
-        assert_eq!(sorted(&mask1).len(), 2, "g1 has two Cars (a, b)");
-
-        // Mutation: add a third Car `c` (a new triple AND a new term). Anything that could change
-        // the bound id-set changes the fingerprint.
-        let g2 = Graph::load_str(
-            "<http://ex/a> <http://ex/kind> <http://ex/Car> .\n\
-             <http://ex/b> <http://ex/kind> <http://ex/Car> .\n\
-             <http://ex/c> <http://ex/kind> <http://ex/Car> .\n\
-             <http://ex/d> <http://ex/kind> <http://ex/Boat> .\n",
-            "ntriples",
-        )
-        .unwrap();
-
-        let mask2 = derive_mask(&node, &sub, &g2).unwrap().unwrap();
-        assert_eq!(
-            sorted(&mask2).len(),
-            3,
-            "after adding Car c the mask must include it — NOT the stale 2-Car set"
-        );
-        // The stale mask must never be served: the new mask differs from the old one.
-        assert_ne!(
-            sorted(&mask1),
-            sorted(&mask2),
-            "the post-mutation mask must differ from the pre-mutation (stale) one"
-        );
-        // And it resolves to the live graph's Car ids (soundness against g2's dictionary).
-        for iri in ["http://ex/a", "http://ex/b", "http://ex/c"] {
-            let id = g2
-                .id_of(&Term::NamedNode(NamedNode::new(iri).unwrap()))
-                .unwrap();
-            assert!(mask2.contains(id), "{iri} must be admitted by the g2 mask");
-        }
-    }
-
-    /// ADVERSARIAL: two graphs that bind the SAME Car IRIs but have DIFFERENT fingerprints must
-    /// occupy distinct cache entries — the fingerprint is PART of the key, so the cache can never
-    /// serve g1's mask for a query against g2 even when the constraining sub-BGP is byte-identical.
-    /// Here g2 adds an unrelated triple (`x p y`): the Car set {a,b} is unchanged but the
-    /// fingerprint (triple_count + content hash) differs, which is the exact soundness property —
-    /// the cache keys on the WHOLE-graph fingerprint, conservatively missing whenever it changes.
-    #[test]
-    fn different_fingerprint_same_constraint_misses() {
-        mask_cache::clear();
-        let (node, sub) = car_constraint("node");
-
-        let g1 = Graph::load_str(
-            "<http://ex/a> <http://ex/kind> <http://ex/Car> .\n\
-             <http://ex/b> <http://ex/kind> <http://ex/Car> .\n",
-            "ntriples",
-        )
-        .unwrap();
-        // g2: same two Cars PLUS an unrelated triple → same Car id-set, DIFFERENT fingerprint.
-        let g2 = Graph::load_str(
-            "<http://ex/a> <http://ex/kind> <http://ex/Car> .\n\
-             <http://ex/b> <http://ex/kind> <http://ex/Car> .\n\
-             <http://ex/x> <http://ex/p> <http://ex/y> .\n",
-            "ntriples",
-        )
-        .unwrap();
-        // Precondition: the two graphs genuinely differ in fingerprint (the cache key's graph half).
-        assert_ne!(
-            Fingerprint::of(&g1),
-            Fingerprint::of(&g2),
-            "the two graphs must have distinct fingerprints for this test to be meaningful"
-        );
-
-        let _m1 = derive_mask(&node, &sub, &g1).unwrap().unwrap();
-        let entries_after_g1 = mask_cache::len();
-        let m2 = derive_mask(&node, &sub, &g2).unwrap().unwrap();
-        // A different fingerprint → a second, distinct entry (the g1 mask was not served).
-        assert_eq!(
-            mask_cache::len(),
-            entries_after_g1 + 1,
-            "a different graph fingerprint must MISS and insert a fresh entry (never reuse a stale one)"
-        );
-        // The g2 mask must resolve to g2's own ids for a and b.
-        for iri in ["http://ex/a", "http://ex/b"] {
-            let id = g2
-                .id_of(&Term::NamedNode(NamedNode::new(iri).unwrap()))
-                .unwrap();
-            assert!(m2.contains(id), "{iri} must be admitted against g2's dict");
-        }
-    }
-
-    /// The key distinguishes DIFFERENT sub-BGPs against the same graph: a `:Car` constraint and a
-    /// `:Boat` constraint must not share an entry, and must yield different masks.
-    #[test]
-    fn distinct_sub_bgps_do_not_collide() {
-        mask_cache::clear();
-        let g = cars_graph();
-
-        let (node, car_sub) = car_constraint("node");
-        let boat_sub = vec![TriplePattern {
-            subject: TermPattern::Variable(node.clone()),
-            predicate: NamedNodePattern::NamedNode(NamedNode::new("http://ex/kind").unwrap()),
-            object: TermPattern::NamedNode(NamedNode::new("http://ex/Boat").unwrap()),
-        }];
-
-        let car_mask = derive_mask(&node, &car_sub, &g).unwrap().unwrap();
-        let boat_mask = derive_mask(&node, &boat_sub, &g).unwrap().unwrap();
-        assert_eq!(
-            mask_cache::len(),
-            2,
-            "two distinct sub-BGPs must occupy two distinct entries"
-        );
-        assert_ne!(
-            sorted(&car_mask),
-            sorted(&boat_mask),
-            "the Car and Boat constraints must derive different masks"
-        );
-        assert_eq!(sorted(&car_mask).len(), 2); // a, b
-        assert_eq!(sorted(&boat_mask).len(), 1); // d
-    }
-
-    /// Two queries that differ ONLY in the neighbour variable's name share an entry (the derived
-    /// id-set is independent of that name) — the key normalises the neighbour variable.
-    #[test]
-    fn neighbour_variable_rename_shares_entry() {
-        mask_cache::clear();
-        let g = cars_graph();
-
-        let (node_a, sub_a) = car_constraint("node");
-        let (node_b, sub_b) = car_constraint("entity"); // same shape, different var name
-
-        let ma = derive_mask(&node_a, &sub_a, &g).unwrap().unwrap();
-        let mb = derive_mask(&node_b, &sub_b, &g).unwrap().unwrap();
-        assert_eq!(
-            mask_cache::len(),
-            1,
-            "a neighbour-variable rename must share the cache entry"
-        );
-        assert_eq!(sorted(&ma), sorted(&mb));
     }
 }

@@ -193,7 +193,7 @@ pub fn propose_by_vector(store: &VectorStore, seed: Id, k: usize) -> Vec<Id> {
         return Vec::new();
     };
     // Over-fetch by one so excluding the seed still yields up to k candidates.
-    nearest_exact(store, query, k + 1)
+    nearest_exact(store, query, k.saturating_add(1))
         .into_iter()
         .map(|(id, _score)| id)
         .filter(|&id| id != seed)
