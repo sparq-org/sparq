@@ -40,8 +40,8 @@ serde_json = "1"
 sha2 = "0.10"
 # The store behind the query view, the engine that evaluates `WHERE`, and the algebra
 # it takes. With the engine features that every SPARQL 1.1 builtin needs.
-sparq-core = { path = "../sparq-core", version = "0.2.0", default-features = false, optional = true }
-sparq-engine = { path = "../sparq-engine", version = "0.2.0", default-features = false, features = ["canonical-answers", "digest", "regex"], optional = true }
+sparq-core = { path = "../sparq-core", version = "0.2.1", default-features = false, optional = true }
+sparq-engine = { path = "../sparq-engine", version = "0.2.1", default-features = false, features = ["canonical-answers", "digest", "regex"], optional = true }
 spargebra = { workspace = true, optional = true }
 
 # The exclusive lock on a replica directory. There is no file system to lock on
