@@ -39,6 +39,10 @@ mod superseded;
 #[cfg(feature = "mmap")]
 mod named_append;
 #[cfg(feature = "mmap")]
+mod named_fold;
+#[cfg(all(test, feature = "mmap"))]
+mod named_fold_tests;
+#[cfg(feature = "mmap")]
 mod group;
 #[cfg(feature = "mmap")]
 mod store_role;
@@ -1868,6 +1872,35 @@ impl Graph {
             sub.try_graph()?.open_all_named()?;
         }
         Ok(())
+    }
+
+    /// [`open_all_named`](Self::open_all_named) for a caller that has the tree to itself: it
+    /// opens several slots at a time. No slot's lock is taken, so waiting for the Rayon pool is
+    /// safe here (`named_slot`).
+    ///
+    /// # Errors
+    /// As for [`open_all_named`](Self::open_all_named), the first slot in the order of the named
+    /// graphs that cannot be opened. Some slots after it may be open then.
+    #[cfg(feature = "mmap")]
+    fn open_all_named_mut(&mut self) -> std::io::Result<()> {
+        fn open((_, sub): &mut (Term, NamedGraph)) -> Option<std::io::Error> {
+            let opened = sub.try_graph_mut().and_then(Graph::open_all_named_mut);
+            opened.err()
+        }
+        #[cfg(feature = "parallel")]
+        {
+            // What a test has armed or records is known to its own thread alone.
+            #[cfg(test)]
+            let one_thread = fault::is_armed() || crash::is_recording();
+            #[cfg(not(test))]
+            let one_thread = false;
+            if !one_thread {
+                use rayon::prelude::*;
+                let failure = self.named.par_iter_mut().find_map_first(open);
+                return failure.map_or(Ok(()), Err);
+            }
+        }
+        self.named.iter_mut().find_map(open).map_or(Ok(()), Err)
     }
 
     /// The first position of the exact name term in [`named`](Self::named), or `None`.
@@ -5126,7 +5159,7 @@ impl Graph {
         self.begin_durable_write()?;
         // A compaction rewrites the whole tree, so every slot is opened (and recovered) first.
         #[cfg(feature = "mmap")]
-        self.open_all_named().map_err(|e| e.to_string())?;
+        self.open_all_named_mut().map_err(|e| e.to_string())?;
         // A directory-backed graph compacts its complete tree in one image swap.
         #[cfg(feature = "mmap")]
         if self.wal.is_durable() {
@@ -5164,33 +5197,9 @@ impl Graph {
         // No-ops on a never-forked graph.
         for i in 0..self.named.len() {
             #[cfg(feature = "mmap")]
-            let compacted = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                self.named[i].1.compact()
-            })) {
-                Ok(compacted) => compacted,
-                Err(panic) => {
-                    if self.named[i].1.is_frozen() {
-                        self.detach("a named graph's directory swap panicked: drop this graph and re-open the directory");
-                    }
-                    std::panic::resume_unwind(panic);
-                }
-            };
+            self.compact_named_at(i)?;
             #[cfg(not(feature = "mmap"))]
-            let compacted = self.named[i].1.compact();
-            // A named graph whose swap froze it has lost its log: the root must not go on
-            // writing (a named-graph drop would re-save the frozen graph's view and lose its
-            // data), so it is frozen too.
-            #[cfg(feature = "mmap")]
-            if let Err(e) = &compacted {
-                if self.named[i].1.is_frozen() {
-                    self.detach(&format!(
-                        "the swap of a named graph ({}) failed: {e}; drop this graph and re-open \
-                         the directory",
-                        self.named[i].0
-                    ));
-                }
-            }
-            compacted?;
+            self.named[i].1.compact()?;
         }
         if self.dict.is_forked() {
             self.dict = self.dict.compacted();
@@ -5473,7 +5482,12 @@ impl Graph {
         };
         let role = staged.role;
         let tree = std::sync::Arc::clone(&self.tree);
-        tree.record_tree_replacement(&dir);
+        if role.is_root() || !self.named.is_empty() {
+            tree.record_tree_replacement(&dir);
+        } else {
+            // Nothing below it to forget, so no walk of what was replaced elsewhere.
+            tree.record_replacement(&dir);
+        }
         // Release every file this graph has in the directory; the placeholder keeps the lock.
         *self = Graph::frozen_placeholder(
             lock.clone(),
@@ -5795,7 +5809,7 @@ impl Graph {
         self.begin_durable_write()?;
         // A vacuum re-interns the whole tree, so every slot is opened (and recovered) first.
         #[cfg(feature = "mmap")]
-        self.open_all_named().map_err(|e| e.to_string())?;
+        self.open_all_named_mut().map_err(|e| e.to_string())?;
         #[cfg(feature = "mmap")]
         self.checkpoint_before_base_rewrite().map_err(|e| e.to_string())?;
         // Re-intern the whole live dataset into a fresh graph with an EMPTY dictionary, so any
@@ -6164,7 +6178,10 @@ fn fault_point(step: &str, path: &std::path::Path) -> std::io::Result<()> {
 #[cfg(all(feature = "mmap", not(windows)))]
 fn publish_rename(from: &std::path::Path, to: &std::path::Path) -> std::io::Result<()> {
     fault_point("rename", from)?;
-    std::fs::rename(from, to)
+    std::fs::rename(from, to)?;
+    #[cfg(test)]
+    crash::renamed(from, to);
+    Ok(())
 }
 
 /// See the other variant.
@@ -6205,6 +6222,8 @@ fn publish_rename(from: &std::path::Path, to: &std::path::Path) -> std::io::Resu
             )
         };
         if moved != 0 {
+            #[cfg(test)]
+            crash::renamed(from, to);
             return Ok(());
         }
         let e = std::io::Error::last_os_error();
@@ -7735,7 +7754,7 @@ where
         // From here to `finish`, every sync below `new_dir` is left to one barrier
         // (`staged_sync`), which knows only the files written as a `FreshFile`:
         // `write_new_base` may put no others there, save empty ones.
-        let sync = staged_sync::StagedSync::begin(&new_dir)?;
+        let sync = staged_sync::StagedSync::begin(&new_dir, role)?;
         write_marker(&new_dir, role, &id)?;
         write_new_base(&new_dir, role)?;
         verify_new_base(&new_dir, role)?;
