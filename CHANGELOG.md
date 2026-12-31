@@ -13,6 +13,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   JSON-LD). They were merged into the default graph, so `GRAPH` found nothing. A query that
   relied on the merged graph now needs `GRAPH ?g { … }`.
 
+- **sparq-server:** the change log (`--change-stream`) says where it misses changes. After a restart
+  or a restore the first commits were left out, as many as the log had seen before, and nothing said
+  so. A start, a restore and a record that could not be written now leave an entry with
+  `"op": "REBASE"`, and every commit after it is recorded.
+
 - HDT files (`sparq-hdt`): `header()` failed for the whole header as soon as one text in it
   contained a quotation mark, a backslash or a line break; it now reads them. `save` wrote
   the classes of the dataset and the formats of its parts as text, so that a search for
