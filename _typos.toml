@@ -93,6 +93,7 @@ hax = "hax"              # [FABLE] Cryspen's `hax` Rust→F*/Coq verification to
 nce = "nce"              # format-string named arg holding the write-marker NONCE (store/sparql.rs)
 bacl = "bacl"            # test-fixture blob key ("blob acl") in ldp/handler.rs unit tests
 onn = "onn"              # deliberate near-miss garbage value in the tls.rs affirmative-env-parse test vector
+customEngingeOptions = "customEngingeOptions"  # an option of the npm package `rdf-test-suite`, spelled this way there
 
 [default.extend-words]
 COSE = "COSE"            # CBOR Object Signing and Encryption (RFC 9052), e.g. the Nitro attestation document's COSE_Sign1 envelope

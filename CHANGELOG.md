@@ -65,6 +65,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `--allow-remote-contexts HOSTS`.
 - **sparq-py:** `expand`, `compact`, `flatten` and `frame`, and `context`, `frame` and
   `options` for `Graph.serialize`.
+- **JavaScript:** `packages/comunica-compat`, a package in this repository that is not published
+  yet, has the API of Comunica's `QueryEngine` on top of `@sparq-org/sparq`: queries and updates over
+  any number of RDF/JS stores, documents, SPARQL endpoints and pattern fragments at once. It runs
+  Comunica's own tests and the SPARQL tests of the W3C, with a list of the ones that fail and why
+  (#1576).
 - **sparq-wasm, @sparq-org/sparq:** `SparqStore.fromStream` loads a document from the
   chunks of a stream, `compact()` frees the space of deleted triples and unused terms,
   and `serializeFramed` writes framed JSON-LD.
@@ -248,6 +253,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **sparq-engine:** row, byte and time limits now stop a join inside one group of equal
   keys. Before, a limit was checked only after the whole group had been expanded, so a
   short query over one very common value could use far more memory than its limit allows.
+
+- **@sparq-org/sparq:** `SparqlJsonRowsParser` reads SPARQL JSON results with spaces or line
+  breaks before the first row, as many endpoints write them. It found no rows in them. (#1576)
 
 - **sparq-engine:** a deadline or a cancelled query now also stops the loops of `FILTER`,
   `BIND`, `ORDER BY` keys, aggregates, `VALUES`, `MINUS`, `OPTIONAL` conditions, update
