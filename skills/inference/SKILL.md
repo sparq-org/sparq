@@ -553,6 +553,7 @@ let rules = parse_program(&mut dict, r#"@prefix ex: <http://ex/> .
 let closure = eval(&mut dict, &facts, &rules)?; // inputs + derivations, a SET
 ```
 
+Constants are read as in Turtle: absolute IRIs, and strings with the same escapes.
 Grouped absence accepts `NOT { atom, atom }` or `NOT EXISTS { atom, atom }`; atoms
 may be comma- or period-separated. The whole conjunction is tested jointly, with
 free variables existential and group-local. Legacy `NOT atom` is unchanged. Variable

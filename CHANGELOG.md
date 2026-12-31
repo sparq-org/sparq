@@ -17,6 +17,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   (sparq-core) and `EmbeddedSparqClient::compact_graph` (sparq-lws-core) fold the log of one
   named graph and leave the other graphs alone. (#7189)
 
+### Fixed
+
+- **Datalog rules** (`sparq-reason`, feature `datalog`): a string or an IRI in a rule now
+  decodes its escapes as Turtle does, so `"a\nb"` or `"say \"hi\""` matches the data. A lone
+  `-` or `+`, a relative IRI, and an `AGGREGATE` output that is also an `ON` variable are now
+  errors. Before, such a rule loaded and matched nothing, or joined on the computed value.
+
 ## [0.2.0] - 2026-12-30
 
 ### Added
