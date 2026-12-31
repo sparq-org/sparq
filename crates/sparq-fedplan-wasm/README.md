@@ -46,15 +46,15 @@ const { selection, plan } = JSON.parse(FederationPlanner.explain(JSON.stringify(
   - `id` (required) and `totalTriples` (`void:triples`, default 0).
   - `predicates`: `{ predicate, triples, distinctSubjects, distinctObjects }`, one per
     `void:propertyPartition`. The planner treats the list as complete, so a source is pruned for
-    a predicate it does not declare.
-  - `classes`: `{ class, entities }`, one per `void:classPartition`. Leave it out when the
-    source does not list its classes.
+    an undeclared predicate unless class partitions establish `rdf:type` coverage.
+  - `classes`: `{ class, entities }`, one per `void:classPartition`. A nonempty list
+    prunes `rdf:type` patterns bound to unlisted classes. Omit it if incomplete.
   - `characteristicSets`: `{ subjects, predicates: [{ predicate, avgMultiplicity }] }`, the
     `scs:CharacteristicSet`s a `sparq-server` publishes.
   - `authoritiesComplete` (default `false`): set it only when the declared IRIs name every
     authority the source uses. A false claim can prune a source that holds answers.
-- **`patterns`** (required): `[subject, predicate, object]` triples. Each term is `?variable`,
-  `<iri>` or a quoted literal in N-Triples syntax.
+- **`patterns`** (required): `[subject, predicate, object]` triples. Use `?variable` or
+  `<iri>` in any position. Only the object can be a quoted literal in N-Triples syntax.
 - **`options`**: `requestCost`, `streamThreshold` and `usePredicateSelectivity`. What you leave
   out keeps the default of `PlanOptions`.
 
@@ -70,10 +70,10 @@ measurements.
 
 ### Errors and limits
 
-`explain` throws an `Error` that names the entry at fault: an unknown field, a negative or
-fractional count, a relative IRI, a predicate declared twice, or statistics so large that an
-estimate overflows. A request is limited to 256 KiB, 32 sources, 32 patterns, 512
-characteristic sets and 2,048 bytes per term.
+`explain` throws an `Error` for an unknown field, a negative or fractional count,
+a relative IRI, a duplicate predicate in a list or an overflowing plan estimate.
+A request needs 1–32 sources and 1–32 patterns. Limits are 256 KiB per request,
+512 characteristic sets in total and 2,048 bytes per term, IRI or source ID.
 
 ## 📚 Learn more
 

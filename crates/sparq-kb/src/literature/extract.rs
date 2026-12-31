@@ -113,7 +113,7 @@ impl RecordedExtractor {
             for c in candidates {
                 out.push(parse_candidate(&source_doi, c)?);
             }
-            by_doi.insert(source_doi, out);
+            by_doi.entry(source_doi).or_default().extend(out);
         }
         Ok(Self { by_doi })
     }
@@ -149,16 +149,7 @@ fn parse_candidate(source_doi: &str, c: &Value) -> Result<CandidateFinding, Stri
         .and_then(Value::as_str)
         .ok_or("candidate: missing justification")?
         .to_string();
-    let cited_dois = c
-        .get("cited_dois")
-        .and_then(Value::as_array)
-        .map(|a| {
-            a.iter()
-                .filter_map(Value::as_str)
-                .filter_map(super::connector::normalise_doi)
-                .collect::<Vec<_>>()
-        })
-        .unwrap_or_default();
+    let cited_dois = parse_cited_dois(c)?;
     Ok(CandidateFinding {
         source_doi: source_doi.to_string(),
         verdict,
@@ -169,10 +160,30 @@ fn parse_candidate(source_doi: &str, c: &Value) -> Result<CandidateFinding, Stri
     })
 }
 
+pub(super) fn parse_cited_dois(c: &Value) -> Result<Vec<String>, String> {
+    let Some(citations) = c.get("cited_dois") else {
+        return Ok(Vec::new());
+    };
+    citations
+        .as_array()
+        .ok_or("candidate: cited_dois must be an array")?
+        .iter()
+        .map(|v| {
+            v.as_str()
+                .and_then(super::connector::normalise_doi)
+                .ok_or_else(|| "candidate: invalid cited DOI".to_string())
+        })
+        .collect()
+}
+
 impl Extractor for RecordedExtractor {
     fn extract(&self, stubs: &[SourceStub]) -> Result<Vec<CandidateFinding>, String> {
         let mut out = Vec::new();
+        let mut seen = std::collections::HashSet::new();
         for stub in stubs {
+            if !seen.insert(&stub.doi) {
+                continue;
+            }
             // Replay the recorded candidates for this DOI. A stub with no tape entry yields
             // zero candidates (a DeadEnd source) — that is a valid outcome, not an error.
             if let Some(cands) = self.by_doi.get(&stub.doi) {

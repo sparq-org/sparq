@@ -4,7 +4,7 @@ SHACL Compact Syntax (1.2 + extended) parser for the sparq RDF engine —
 **generated** from one [rdf-shuttle](https://github.com/jeswr/rdf-shuttle)
 Shuttle grammar, emitting the same `oxrdf` shapes triples `sparq-shacl`
 validates. This is the compact-syntax parser the products use: `sparq-wasm`'s
-opt-in feature `scs` calls `parse_strict` for `Store.parseShaclCompact`. No
+opt-in feature `scs` calls `parse_strict` for `store.parseShaclCompact(text, base)`. No
 default build depends on this crate, so core builds and the lean bundle carry
 zero SCS code.
 

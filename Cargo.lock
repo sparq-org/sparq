@@ -5943,6 +5943,7 @@ dependencies = [
  "sparq-shacl",
  "sparq-spargebra",
  "sparq-terse",
+ "sparq-vectors",
  "ureq",
  "zstd",
 ]
@@ -5961,6 +5962,7 @@ dependencies = [
 name = "sparq-conformance"
 version = "0.2.1"
 dependencies = [
+ "mimalloc",
  "oxjsonld",
  "oxrdf 0.3.3",
  "oxrdfxml",
@@ -6728,6 +6730,7 @@ dependencies = [
 name = "sparq-nlq"
 version = "0.2.1"
 dependencies = [
+ "aho-corasick",
  "oxrdf 0.3.3",
  "proptest",
  "reqwest 0.12.28",
@@ -6991,6 +6994,7 @@ dependencies = [
  "sparq-terse",
  "sparq-text",
  "sparq-trust",
+ "sparq-vectors",
  "sparq-zk",
  "tokio",
  "tokio-rustls",

@@ -2,16 +2,16 @@
 
 The self-issued authentication suites of the Linked Web Storage authorization server
 (`lws10-authn-ssi-did-key` and `lws10-authn-ssi-cid`): a JWT the agent signs itself, exchanged for an access token. Its subject is
-a did:key (the key comes from the identifier) or an HTTPS controlled identifier (the key comes
-from the identifier's document).
+a did:key (the key comes from the identifier) or a controlled identifier (the key comes
+from its document). The default fetch policy requires HTTPS. HTTP needs `allow_insecure_fetch`.
 
 ## 🚀 Quickstart
 
 ```bash
 # On by default in sparq-lws-core (feature `authn-ssi`)
-cargo run -p sparq-lws-core
+SOLID_SERVER_PROTOCOL=lws cargo run -p sparq-lws-core
 # Offer only the self-issued suites
-SOLID_SERVER_LWS_AUTHN=ssi cargo run -p sparq-lws-core
+SOLID_SERVER_LWS_AUTHN=ssi SOLID_SERVER_PROTOCOL=lws cargo run -p sparq-lws-core
 cargo test -p sparq-lws-authn-ssi
 ```
 
