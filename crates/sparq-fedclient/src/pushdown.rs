@@ -303,7 +303,11 @@ fn collect_vars(e: &spargebra::algebra::Expression, out: &mut Vec<String>, pushi
         E::UnaryPlus(a) | E::UnaryMinus(a) | E::Not(a) => visit(a),
         E::In(a, list) => visit(a) && list.iter().all(visit),
         E::If(a, b, c) => visit(a) && visit(b) && visit(c),
-        E::FunctionCall(F::Rand | F::Uuid | F::StrUuid | F::BNode | F::Now, _) if pushing => false,
+        // IRI() resolves against the BASE of the query, which a request doesn't have.
+        E::FunctionCall(
+            F::Rand | F::Uuid | F::StrUuid | F::BNode | F::Now | F::Iri,
+            _,
+        ) if pushing => false,
         E::Coalesce(list) | E::FunctionCall(_, list) => list.iter().all(visit),
         E::Exists(_) => false,
     }
@@ -479,7 +483,7 @@ pub struct PushedGroup {
 /// [`common_variable_check`] — otherwise it is recorded in `local_filters` for the residual.
 /// A conjunct whose expression is not exactly one SPARQL expression over its declared
 /// variables (see [`Filter::expr`]) is kept local too. A constant or an expression using
-/// RAND, UUID, STRUUID, BNODE or NOW always stays local.
+/// RAND, UUID, STRUUID, BNODE, NOW or IRI (which depends on the BASE) always stays local.
 /// `order_keys` and `limit` are pushed only when the capability's `order_limit` is set.
 ///
 /// The pushed shape depends on the interface:

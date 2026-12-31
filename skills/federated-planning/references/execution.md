@@ -26,10 +26,47 @@ The native client executes those plans.
   caller applies them, and then ORDER BY, the projection and LIMIT. Joined groups
   (`{ … } { … }`) count as one pattern as long as each FILTER reads variables of its own
   group. Every answer gets its own blank node names, and a join on a blank node of two
-  answers is an error. The example `federate` combines this with discovery, pattern probes
-  and `sparq-engine` for the rest of the query, and prints the answer as JSON.
-  `tests/federate.rs` compares it with the engine over the merged data on random queries
-  and random partitions.
+  answers is an error. A triple that several sources return counts once.
+- **Whole queries** (`federation`, feature `federate`): `Federation::query` splits a query into
+  parts. A part whose triples all lie at one source goes there as one request, with OPTIONAL,
+  paths, aggregates and EXISTS as far as the source supports them. A basic graph pattern over
+  several sources runs through `Select::stream`. `sparq-engine` evaluates the rest here and
+  reads the solutions of each part as a table, through a `SERVICE` handler inside the process.
+  - The solutions found so far restrict the next part of a join, the right side of OPTIONAL
+    and MINUS, and the patterns in EXISTS. Only variables that are bound in every solution,
+    and never to a blank node, are used so.
+  - A path over several sources is followed step by step. Each step asks for the edges of the
+    nodes that the step before found.
+  - For EXISTS, the triples that its patterns can match are loaded into a local graph, over
+    which the engine evaluates it.
+  - `NOW()` is one time for the whole query. `IRI()` stays here if the source could resolve it
+    against another base.
+  - If the query compares blank nodes of two answers, it runs again. Each source first gives
+    its triples with blank nodes that match a pattern, in one answer. Together they are one
+    more source in this process, and the others then leave out such triples. A path that can
+    have length zero at any node needs all triples with blank nodes, which is a third run.
+  - `tests/federate.rs` compares all this with the engine over the merged data, for random
+    queries and random partitions of the data. The example `federate` prints an answer as JSON.
+- **Private sources** (`signed`): `SignedHttp` is a `Transport` and a `Fetcher` that signs in,
+  for example to Solid pods. Give it one `Storage` for each base URL with credentials:
+
+  ```rust
+  let http = SignedHttp::from_guard(&guard).with_storage(
+      Storage::new("https://pods.example/alice/")?
+          .bearer(token)
+          .default_graph(UNION_DEFAULT_GRAPH),
+  );
+  let source = http.endpoint("https://pods.example/alice/sparql");
+  let found = discover("https://pods.example/alice/sparql", &http)?;
+  ```
+
+  Credentials go only to URLs under their base URL. A redirect out of it is an error, and a
+  request that starts outside every storage stays without credentials. `default_graph` sends
+  `default-graph-uri`: a Solid server keeps each document in its own graph, so patterns
+  outside `GRAPH` need `UNION_DEFAULT_GRAPH`. `Storage::sign_with` takes a function of the
+  method and the URL instead of a token, for tokens that expire and for DPoP proofs. The
+  module doesn't log in and doesn't answer a server's DPoP nonce. Without credentials a pod
+  answers from its public data, so a forgotten `Storage` gives fewer results, not an error.
 - **Multi-source UNION-per-leaf fan-out** (`sq-7yf0`) — `materialize_multi_source` /
   `stream_multi_source` lift the single-source `InterpError::MultiSource` guard: a leaf the
   planner retained >1 source for is answered as the **bag-union** of every retained source's
