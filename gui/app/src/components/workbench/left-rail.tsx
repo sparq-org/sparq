@@ -11,7 +11,6 @@
 
 import * as React from "react";
 import {
-  ChevronRight,
   Plus,
   Database,
   FolderTree,
@@ -344,15 +343,7 @@ function Section({
 }
 
 export function LeftRail({ tools, activeId, onOpenTool }: LeftRailProps) {
-  // [SONNET-4.6] sq-1odi9 — rail honesty regrouping: split working tools from coming-soon stubs.
-  const [comingSoonOpen, setComingSoonOpen] = React.useState(false);
-
-  // Grouping is DATA-DRIVEN off resolveTool(id).group so panel-file overrides (sq-lxomy /
-  // sq-9nwab / sq-kwb74 / sq-iemfq) auto-move tools when they flip their panel override.
-  const workingTools = tools.filter((t) => (resolveTool(t.id) ?? t).group === "working");
-  const comingSoonTools = tools.filter((t) => (resolveTool(t.id) ?? t).group === "coming-soon");
-
-  function renderToolButton(tool: ToolDef, toolGroup: "working" | "coming-soon") {
+  function renderToolButton(tool: ToolDef) {
     const Icon = tool.icon;
     const resolved = resolveTool(tool.id) ?? tool;
     const tier = TIER_META[resolved.tier];
@@ -363,7 +354,6 @@ export function LeftRail({ tools, activeId, onOpenTool }: LeftRailProps) {
             tool in the rail (the tauri-driver smoke clicks data-tool="shacl"). */}
         <button
           data-tool={tool.id}
-          data-tool-group={toolGroup}
           onClick={() => onOpenTool(tool.id)}
           className={cn(
             "group flex w-full items-center gap-2 rounded px-2 py-1.5 text-left text-xs hover:bg-sidebar-accent/50",
@@ -401,33 +391,11 @@ export function LeftRail({ tools, activeId, onOpenTool }: LeftRailProps) {
         <DatasetsTree />
       </Section>
 
-      {/* (3) TOOLS — each a VERB opened as a tab with its honesty-tier dot.
-          [SONNET-4.6] sq-1odi9 — split into working (visible) + coming-soon (collapsed subgroup). */}
+      {/* (3) TOOLS — each a VERB opened as a tab with its honesty-tier dot. */}
       <Section label="Tools">
         <ul className="px-1 pb-1">
-          {workingTools.map((tool) => renderToolButton(tool, "working"))}
+          {tools.map(renderToolButton)}
         </ul>
-
-        {/* Coming soon subgroup — collapsed by default; expand to see honest stubs. */}
-        <div className="px-1 pb-2">
-          <button
-            data-rail-section="coming-soon-toggle"
-            aria-expanded={comingSoonOpen}
-            onClick={() => setComingSoonOpen((o) => !o)}
-            className="flex w-full items-center gap-1 px-2 py-1 text-[10px] font-semibold uppercase tracking-wider text-muted-foreground hover:text-foreground"
-          >
-            <ChevronRight
-              className={cn("size-3 shrink-0 transition-transform", comingSoonOpen && "rotate-90")}
-            />
-            <span>Coming soon</span>
-            <span className="ml-1 tabular-nums">({comingSoonTools.length})</span>
-          </button>
-          {comingSoonOpen && (
-            <ul className="mt-0.5">
-              {comingSoonTools.map((tool) => renderToolButton(tool, "coming-soon"))}
-            </ul>
-          )}
-        </div>
       </Section>
     </nav>
   );
