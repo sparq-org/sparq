@@ -236,6 +236,13 @@ async fn service_description_served_on_get_no_query() {
         body.contains("/.well-known/void#dataset"),
         "SD must link the VoID dataset: {body}"
     );
+    let head = client()
+        .head(format!("{base}/sparql"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(head.status(), 200);
+    assert_eq!(head.headers()["vary"], "Accept");
 }
 
 #[tokio::test]

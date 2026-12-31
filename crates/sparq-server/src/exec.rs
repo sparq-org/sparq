@@ -11,8 +11,8 @@
 //!   `sparq_engine::construct` / `sparq_engine::describe`), serialised as
 //!   N-Triples / Turtle per content negotiation.
 
-use spargebra::algebra::QueryDataset;
-use spargebra::term::NamedNode;
+use spargebra::algebra::{GraphTarget, QueryDataset};
+use spargebra::term::{GraphName, GraphNamePattern, NamedNode};
 use spargebra::{GraphUpdateOperation, Query, SparqlParser, Update};
 
 /// The classified form of a parsed SPARQL query.
@@ -338,6 +338,59 @@ pub fn apply_update_dataset(
     for op in &mut parsed.operations {
         if let GraphUpdateOperation::DeleteInsert { using, .. } = op {
             *using = Some(dataset.clone());
+        }
+    }
+    Ok(parsed.to_string())
+}
+
+/// `update` with the graph `iri` in place of the default graph wherever it writes: in the data and
+/// templates outside `GRAPH`, and for `LOAD`, `CLEAR DEFAULT` and `DROP DEFAULT`. What the `WHERE`
+/// clauses read is left to [`apply_update_dataset`].
+pub(crate) fn default_graph_to(update: &str, iri: &str) -> Result<String, UpdateDatasetError> {
+    let mut parsed: Update = sparq_engine::parse_update_rec2013(update)
+        .map_err(|e| UpdateDatasetError::Malformed(e.to_string()))?;
+    let graph = NamedNode::new(iri)
+        .map_err(|e| UpdateDatasetError::BadGraphUri(format!("invalid graph IRI '{iri}': {e}")))?;
+    let name = |to: &mut GraphName| {
+        if *to == GraphName::DefaultGraph {
+            *to = graph.clone().into();
+        }
+    };
+    let pattern = |to: &mut GraphNamePattern| {
+        if *to == GraphNamePattern::DefaultGraph {
+            *to = graph.clone().into();
+        }
+    };
+    for operation in &mut parsed.operations {
+        match operation {
+            GraphUpdateOperation::InsertData { data } => {
+                data.iter_mut().for_each(|quad| name(&mut quad.graph_name));
+            }
+            GraphUpdateOperation::DeleteData { data } => {
+                data.iter_mut().for_each(|quad| name(&mut quad.graph_name));
+            }
+            GraphUpdateOperation::DeleteInsert { delete, insert, .. } => {
+                delete
+                    .iter_mut()
+                    .for_each(|quad| pattern(&mut quad.graph_name));
+                insert
+                    .iter_mut()
+                    .for_each(|quad| pattern(&mut quad.graph_name));
+            }
+            GraphUpdateOperation::Load { destination, .. } => name(destination),
+            // Emptying the default graph cannot fail, so neither may this if the graph is absent.
+            GraphUpdateOperation::Clear {
+                silent,
+                graph: target,
+            }
+            | GraphUpdateOperation::Drop {
+                silent,
+                graph: target,
+            } if *target == GraphTarget::DefaultGraph => {
+                *silent = true;
+                *target = GraphTarget::NamedNode(graph.clone());
+            }
+            _ => {}
         }
     }
     Ok(parsed.to_string())

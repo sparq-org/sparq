@@ -479,26 +479,31 @@ async fn delta_route_is_gated_and_validates_from() {
 
     // `from` >= current (no movement yet, current is 0): from=0 is not earlier than current=0,
     // so the range check rejects with 400.
-    let (status, _b) = backup_delta(&cl, &open, 0).await;
+    let (status, body) = backup_delta(&cl, &open, 0).await;
     assert_eq!(
         status,
         reqwest::StatusCode::BAD_REQUEST,
         "from must be earlier than the current generation"
     );
+    assert!(String::from_utf8(body)
+        .unwrap()
+        .contains("nothing has changed"));
 
-    // An aged-out `from` (never retained without time-travel; far beyond current) -> 410 Gone.
+    // A `from` that this store never had, as after a restore -> 410 Gone: take a full backup.
     post_update(
         &cl,
         &open,
         "INSERT DATA { <http://ex/a> <http://ex/p> <http://ex/b> }",
     )
     .await;
-    let (status, _b) = backup_delta(&cl, &open, 999).await;
+    let (status, body) = backup_delta(&cl, &open, 999).await;
     assert_eq!(
         status,
         reqwest::StatusCode::GONE,
         "a `from` generation that is not retained is 410 Gone"
     );
+    let body = String::from_utf8(body).unwrap();
+    assert!(body.contains("this store has no generation 999 (current generation: 1)"));
 }
 
 /// A unique scratch persist directory removed on drop (the persist.rs hygiene pattern).

@@ -278,8 +278,10 @@ async fn relative_iris_in_a_graph_resolve_against_its_name() {
     let patch = server.request(Method::PATCH, named);
     let patch = patch.header("content-type", "application/sparql-update");
     text(patch.body("INSERT { <http://ex/patched> <http://ex/q> <> } WHERE {}")).await;
-    let patched = server.csv("SELECT ?o { <http://ex/patched> ?p ?o }").await;
-    assert_eq!(patched, "o http://ex/dir/doc");
+    let patched = server
+        .csv("SELECT ?g ?o { GRAPH ?g { <http://ex/patched> ?p ?o } }")
+        .await;
+    assert_eq!(patched, "g,o http://ex/dir/doc,http://ex/dir/doc");
 
     // The default graph has no name that would do.
     let before = server.csv(OBJECTS).await;
@@ -416,4 +418,149 @@ async fn an_error_always_says_what_is_wrong() {
         (status, error.as_str()),
         (StatusCode::METHOD_NOT_ALLOWED, "method not allowed")
     );
+}
+
+#[tokio::test]
+async fn a_patch_writes_to_the_graph_it_names() {
+    let server = Server::start().await;
+    let patch = |update: &str| {
+        server
+            .request(Method::PATCH, "/sparql/graph?graph=http://ex/g1")
+            .header("content-type", "application/sparql-update")
+            .body(update.to_owned())
+    };
+    let all = || async {
+        let default = server.csv(OBJECTS).await;
+        let named = "SELECT ?g ?o WHERE { GRAPH ?g { ?s ?p ?o } } ORDER BY ?g ?o";
+        (default, server.csv(named).await)
+    };
+    let default = "o http://ex/default";
+    let two = "http://ex/g2,http://ex/two";
+    for (update, g1) in [
+        (
+            "INSERT DATA { <http://ex/s> <http://ex/p> 1 }",
+            "http://ex/g1,http://ex/one http://ex/g1,1 ",
+        ),
+        (
+            "DELETE DATA { <http://ex/s> <http://ex/p> 1 }",
+            "http://ex/g1,http://ex/one ",
+        ),
+        (
+            "DELETE { ?s ?p ?o } INSERT { ?s ?p 2 } WHERE { ?s ?p ?o }",
+            "http://ex/g1,2 ",
+        ),
+        ("DELETE WHERE { ?s ?p ?o }", ""),
+        (
+            "INSERT DATA { <s> <p> 3 } ; CLEAR DEFAULT ; INSERT DATA { <s> <p> 4 }",
+            "http://ex/g1,4 ",
+        ),
+        ("DROP DEFAULT", ""),
+        ("DROP DEFAULT", ""),
+        // A graph that the update names itself stays what it is.
+        (
+            "INSERT { <s> <p> ?o . GRAPH <http://ex/g1> { <s> <p> 5 } } WHERE { VALUES ?o { 6 } }",
+            "http://ex/g1,5 http://ex/g1,6 ",
+        ),
+    ] {
+        text(patch(update)).await;
+        let expected = (default.to_owned(), format!("g,o {g1}{two}"));
+        assert_eq!(all().await, expected, "{update}");
+    }
+    text(patch(
+        "INSERT DATA { GRAPH <http://ex/g2> { <http://ex/s> <http://ex/p> 7 } }",
+    ))
+    .await;
+    assert!(all().await.1.contains("http://ex/g2,7"));
+}
+
+#[tokio::test]
+async fn a_graph_can_be_read_as_it_was() {
+    let server = Server::start().await;
+    let direct = "/graphs/doc";
+    let doc = format!("{}{direct}", server.url);
+    server
+        .update(&format!(
+            "INSERT DATA {{ <http://ex/s> <http://ex/p> 1
+             GRAPH <{doc}> {{ <http://ex/s> <http://ex/p> 1 }} }}"
+        ))
+        .await;
+    server
+        .update(&format!("CLEAR DEFAULT ; CLEAR GRAPH <{doc}>"))
+        .await;
+    for path in ["/sparql/graph?default&", &format!("{direct}?")] {
+        for (pin, number, full) in [("", "2", false), ("generation=1", "1", true)] {
+            for method in [Method::GET, Method::HEAD] {
+                let read = server.request(method.clone(), &format!("{path}{pin}"));
+                let answer = read.send().await.unwrap();
+                assert_eq!(answer.status(), StatusCode::OK, "{path}{pin}");
+                assert_eq!(answer.headers()["sparq-generation"], number, "{path}{pin}");
+                let some = !answer.text().await.unwrap().is_empty();
+                assert_eq!(some, full && method == Method::GET, "{path}{pin}");
+            }
+        }
+        for (pin, status) in [("9", 400), ("x", 400)] {
+            let read = server.request(Method::GET, &format!("{path}generation={pin}"));
+            assert_eq!(refused(read).await.0, status, "{path}{pin}");
+        }
+    }
+    for i in 0..20 {
+        server
+            .update(&format!(
+                "INSERT DATA {{ <http://ex/s> <http://ex/p> {i} }}"
+            ))
+            .await;
+    }
+    let old = server.request(Method::GET, "/sparql/graph?default&generation=1");
+    assert_eq!(refused(old).await.0, StatusCode::GONE);
+}
+
+#[tokio::test]
+async fn a_write_with_a_generation_is_refused_in_every_form() {
+    let server = Server::start().await;
+    let before = server.csv(OBJECTS).await;
+    let triple = "<http://ex/s> <http://ex/p> 1 .";
+    let update = "INSERT+DATA+%7B+%3Chttp%3A%2F%2Fex%2Fs%3E+%3Chttp%3A%2F%2Fex%2Fp%3E+1+%7D";
+    let mut requests = vec![
+        server.form("POST", "/sparql", &format!("generation=0&update={update}")),
+        server.form("POST", "/sparql?generation=0", &format!("update={update}")),
+        server.request(Method::DELETE, "/sparql/graph?default&generation=0"),
+        server.request(Method::PATCH, "/sparql/graph?default&generation=0"),
+    ];
+    for path in [
+        "/sparql/graph?default&generation=0",
+        "/graphs/doc?generation=0",
+    ] {
+        requests.push(server.typed(path, "text/turtle", triple));
+        requests.push(
+            server
+                .request(Method::PUT, path)
+                .header("content-type", "text/turtle")
+                .body(triple),
+        );
+    }
+    for request in requests {
+        let (status, error) = refused(request).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert!(error.contains("updates always apply to the current generation"));
+    }
+    assert_eq!(server.csv(OBJECTS).await, before);
+    // Another method is no write.
+    let options = server.request(Method::OPTIONS, "/sparql/graph?default&generation=0");
+    assert_eq!(refused(options).await.0, StatusCode::METHOD_NOT_ALLOWED);
+}
+
+#[tokio::test]
+async fn answers_name_the_headers_that_chose_their_form() {
+    let server = Server::start().await;
+    for (query, vary) in [
+        (OBJECTS, "Accept"),
+        ("ASK {}", "Accept"),
+        ("CONSTRUCT WHERE { ?s ?p ?o }", "Accept, Link"),
+    ] {
+        let answer = server.query(query).send().await.unwrap();
+        let found = answer.headers()["vary"].to_str().unwrap();
+        assert!(vary.starts_with(found), "{query}: {found}");
+    }
+    let refused = server.request(Method::PUT, "/sparql").send().await.unwrap();
+    assert_eq!(refused.headers()["allow"], "GET, HEAD, POST, QUERY");
 }

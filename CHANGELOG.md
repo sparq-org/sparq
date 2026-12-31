@@ -15,6 +15,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **sparq-server:** faults at its less used requests (#2874).
+  - `PATCH` of a named graph with a SPARQL Update writes to that graph. Triples outside a `GRAPH`
+    block went to the default graph.
+  - `generation=N` also pins a Graph Store read. It was ignored there, as it was in the body of an
+    update form, where it is now a `400`.
+  - A query stopped with `DELETE /queries/{id}` says so, and a delta backup says why it is refused.
+  - With `--cors-allow-origin`, a page may send `PATCH` and read `Sparq-Generation`, and every answer
+    carries `Vary: Origin`. Query answers, descriptors and fragments carry `Vary: Accept`.
+  - `HEAD /sparql` answers like `GET` when it serves the service description, and the `405` there
+    names `QUERY`.
+
 - **sparq-server:** requests that the SPARQL Protocol and the Graph Store HTTP Protocol describe
   and the server got wrong. The W3C's protocol tests now run against it. (#2874)
   - Relative IRIs resolve against the URL of the endpoint in queries and updates, and against the

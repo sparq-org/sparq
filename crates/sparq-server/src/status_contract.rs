@@ -54,6 +54,7 @@
 //! | `429 Too Many Requests` | in-flight concurrency cap (`--max-concurrent`) tripped; the request was **shed, never started** | **TRANSIENT** | back off and retry -- the work was not done |
 //! | `503 Service Unavailable` | query/UPDATE **timeout** (`--query-timeout`); **durable-write** error on the `--persist` mirror (write refused, NOT applied); a subscription registration refused for capacity | **TRANSIENT** | back off and retry; a timeout may also warrant simplifying the query |
 //! | `500 Internal Server Error` | a handler panic (caught, connection kept alive) or an unclassified engine execution error | **treat as permanent** | a `500` is a server bug, not a load signal -- do not hot-retry; surface it |
+//! | `500 Internal Server Error` | (`query-registry` feature) a query or update stopped with `DELETE /queries/{id}`; the message says so | **permanent** | somebody stopped it on purpose -- do not send it again by itself |
 //!
 //! ## Transient vs permanent -- the rule a classifier should encode
 //!
