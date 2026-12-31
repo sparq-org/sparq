@@ -1,0 +1,14 @@
+{
+ "pr": 8318,
+ "sha": "abf94acca5f01f6ee88d80ea190a8ec79096f953",
+ "title": "feat(reason): bind variables with log:equalTo and cut lists in N3 rules",
+ "message": "",
+ "thread": "cmsg_01SxfworQBfyevnJT75QXMSG71WpuZrJZ52kpFLFf7DRoX",
+ "joined": "2026-12-31T03:46:39.001742+00:00",
+ "hold_from": "2026-12-31T03:46:39.001742+00:00",
+ "reruns": 0,
+ "built_with": "",
+ "fixes_main": "",
+ "note": "",
+ "side_check_ok": ""
+}
