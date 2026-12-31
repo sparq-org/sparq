@@ -151,7 +151,7 @@ test.describe("keyboard-spine", () => {
     const selected = strip.getByRole("tab", { selected: true });
     await selected.focus();
     await page.keyboard.press("ArrowLeft");
-    await expect(selected).toHaveText("Paste");
+    await expect(selected).toHaveText("Pod");
     await expect(selected).toBeFocused();
     await expect(strip.locator('[tabindex="0"]')).toHaveCount(1);
     await page.keyboard.press("Home");

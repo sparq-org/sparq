@@ -38,7 +38,12 @@ import {
   type WorkspaceSummary,
 } from "@sparq/client";
 
-import { useEngine, type ImportRequest } from "@/lib/engine-context";
+import {
+  useEngine,
+  type CombineQuads,
+  type ImportRequest,
+  type ImportResult,
+} from "@/lib/engine-context";
 import { canReadFilesAgain, type LocalFileHandle } from "@/lib/file-ingest";
 import type { LocalFiles, TrackedImport } from "@/lib/local-files";
 import { hasNativeLoader } from "@/lib/tauri-ipc";
@@ -83,7 +88,10 @@ export interface WorkspaceContextValue {
    * updates its existing entry in place rather than appending a duplicate. Resolves to whether the
    * workspace was saved.
    */
-  recordImport: (source: WorkspaceSourceMeta, snapshot: string | null) => Promise<boolean>;
+  recordImport: (
+    source: WorkspaceSourceMeta | WorkspaceSourceMeta[],
+    snapshot: string | null,
+  ) => Promise<boolean>;
   /**
    * Import RDF into the live store. Every import of the UI goes through here, because it may
    * supply quads that so far belonged to a file that can be read again (lib/local-files.ts).
@@ -96,6 +104,17 @@ export interface WorkspaceContextValue {
    * the user, and then nothing has changed.
    */
   rereadFile: (source: WorkspaceSourceMeta) => Promise<{ added: number; removed: number }>;
+  /**
+   * Put N-Quads into the live store the way `combine` says, record their `sources`, and save.
+   * Rejects, without a change, if another workspace than `workspaceId` is open by now.
+   */
+  importQuads: (update: {
+    workspaceId: string | null;
+    label: string;
+    quads: string;
+    combine: CombineQuads;
+    sources: WorkspaceSourceMeta[];
+  }) => Promise<ImportResult>;
   /** Give up the access to a source's file. Its data stays. */
   forgetFile: (source: WorkspaceSourceMeta) => Promise<void>;
   /**
@@ -304,14 +323,17 @@ export function WorkspaceProvider({ children }: { children: React.ReactNode }) {
   );
 
   const recordImport = React.useCallback(
-    async (source: WorkspaceSourceMeta, snapshot: string | null): Promise<boolean> => {
+    async (
+      source: WorkspaceSourceMeta | WorkspaceSourceMeta[],
+      snapshot: string | null,
+    ): Promise<boolean> => {
       const base = workspaceRef.current ?? newWorkspace("default workspace", STARTER_QUERY);
       const next: Workspace = {
         ...base,
         // [OPUS-5] sq-ixc3.13 — UPSERT, not append: re-fetching a recorded `url` source updates
         // that entry in place (fresher importedAt / bytes / format) instead of growing a duplicate
         // rail row. Local imports always append (they have no re-fetch identity).
-        sources: upsertSource(base.sources, source),
+        sources: [source].flat().reduce(upsertSource, base.sources),
         dataSnapshot: snapshot ?? base.dataSnapshot,
         updatedAt: Date.now(),
       };
@@ -389,6 +411,25 @@ export function WorkspaceProvider({ children }: { children: React.ReactNode }) {
       });
     },
     [enqueueImport, localFiles, recordImport],
+  );
+
+  const importQuads = React.useCallback<WorkspaceContextValue["importQuads"]>(
+    ({ workspaceId, label, quads, combine, sources }) =>
+      enqueueImport(async () => {
+        const isOpen = () => (workspaceRef.current?.id ?? null) === workspaceId;
+        const result = await engineRef.current.importRdf(
+          { kind: "url", mode: "add", preserveGraphs: true, label, format: "nquads", text: quads },
+          (current, incoming) => {
+            if (!isOpen()) {
+              throw new Error("Another workspace was opened in the meantime. Nothing was imported.");
+            }
+            return combine(current, incoming);
+          },
+        );
+        if (isOpen()) await recordImport(sources, engineRef.current.snapshotStore());
+        return result;
+      }),
+    [enqueueImport, recordImport],
   );
 
   const forgetFile = React.useCallback(
@@ -744,6 +785,7 @@ export function WorkspaceProvider({ children }: { children: React.ReactNode }) {
       recordImport,
       importRdf,
       rereadFile,
+      importQuads,
       forgetFile,
       setEditorQuery,
       setBuilderDraft,
@@ -771,6 +813,7 @@ export function WorkspaceProvider({ children }: { children: React.ReactNode }) {
       recordImport,
       importRdf,
       rereadFile,
+      importQuads,
       forgetFile,
       setEditorQuery,
       setBuilderDraft,

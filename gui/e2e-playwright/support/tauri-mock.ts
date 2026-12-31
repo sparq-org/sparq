@@ -107,12 +107,21 @@ export const tauriMockScript: string = `
   window.__TAURI_HTTP__ = {};
   function httpAnswer(args) {
     var answer = window.__TAURI_HTTP__[args.request.url];
+    // A test can also pass requests on to a real server (support/pod.ts).
+    if (!answer && window.__TAURI_HTTP_RELAY__) {
+      return window.__TAURI_HTTP_RELAY__(args.request).then(function (relayed) {
+        return deliver(args, relayed);
+      });
+    }
     if (!answer) {
       return Promise.reject(
         "You did not allow a connection to " + new URL(args.request.url).origin + "."
       );
     }
     if (answer.error) return Promise.reject(answer.error);
+    return deliver(args, answer);
+  }
+  function deliver(args, answer) {
     setTimeout(function () {
       args.onBody.onmessage(new TextEncoder().encode(answer.body || "").buffer);
       args.onBody.onmessage({ done: true });
@@ -121,7 +130,7 @@ export const tauriMockScript: string = `
       status: answer.status || 200,
       statusText: "",
       headers: Object.entries(answer.headers || {}),
-      url: args.request.url
+      url: answer.url || args.request.url
     });
   }
 
@@ -166,6 +175,13 @@ export const tauriMockScript: string = `
             ? Promise.resolve(null)
             : Promise.reject("The app opens only web addresses.");
         }
+        // The way back from the system browser (gui/src-tauri/src/sign_in.rs). A test sends the
+        // user back with __TAURI_COME_BACK__(query).
+        if (cmd === "begin_sign_in")     return Promise.resolve(45678);
+        if (cmd === "await_sign_in")     return new Promise(function (resolve) {
+          window.__TAURI_COME_BACK__ = resolve;
+        });
+        if (cmd === "end_sign_in")       return Promise.resolve(null);
         if (cmd === "odrl_preview") {
           var policyText = (args && args.policy) || "";
           var reqs = (args && args.requesters) || [];

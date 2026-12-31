@@ -64,6 +64,11 @@ export interface WorkspaceSourceMeta {
    * additive: absent for a file that can only be picked again.
    */
   fileId?: string;
+  /**
+   * True for a document of a Solid pod, or a folder of them if `url` ends with a slash: each
+   * document is a graph named by its address, which a re-fetch replaces. Optional and additive.
+   */
+  pod?: boolean;
 }
 
 /** Which engine the editor was driving when the workspace was saved. */
@@ -332,6 +337,7 @@ function parseSource(value: unknown): WorkspaceSourceMeta | null {
     bytes: typeof s.bytes === "number" ? s.bytes : undefined,
     importedAt: typeof s.importedAt === "number" ? s.importedAt : Date.now(),
     fileId: typeof s.fileId === "string" ? s.fileId : undefined,
+    pod: s.pod === true ? true : undefined,
   };
 }
 

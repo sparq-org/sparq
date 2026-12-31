@@ -146,9 +146,17 @@ fn pages_in_the_browser_have_an_answer_of_their_own() {
     }
     assert_eq!(user.questions().len(), 1);
     assert!(user.questions()[0].contains("browser?\n\nhttps://example.org\n"));
-    // It does not let the app itself connect, nor the other way round.
+    // It does not let the app itself connect.
     consent.permit_url(&page, None, &*user.ask()).unwrap();
     assert_eq!(user.questions().len(), 2);
+    // Where the app may connect, a page needs no question.
+    let server = url("https://id.example.org/");
+    consent.permit_url(&server, None, &*user.ask()).unwrap();
+    let nobody = User::who(false);
+    let page = url("https://id.example.org/authorize?x");
+    assert_eq!(consent.permit_page(&page, &*nobody.ask()), Ok(true));
+    let other_port = url("https://id.example.org:8443/authorize");
+    assert_eq!(consent.permit_page(&other_port, &*nobody.ask()), Ok(false));
     consent
         .permit_service(&list(&["example.org"]), &*user.ask())
         .unwrap();
@@ -158,6 +166,7 @@ fn pages_in_the_browser_have_an_answer_of_their_own() {
             "https://example.org (pages in your browser)",
             "example.org (queries with SERVICE)",
             "https://example.org",
+            "https://id.example.org",
         ]
     );
 }

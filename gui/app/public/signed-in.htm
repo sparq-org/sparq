@@ -1,0 +1,25 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width" />
+    <meta name="referrer" content="no-referrer" />
+    <title>sparq</title>
+    <style>
+      :root { color-scheme: light dark; }
+      body { font: 16px/1.5 system-ui, sans-serif; margin: 20vh auto; max-width: 24rem; padding: 0 1rem; text-align: center; }
+    </style>
+  </head>
+  <body>
+    <p>Back to sparq: you can close this window.</p>
+    <script>
+      // The identity provider sent the user back here (src/lib/solid/redirect.ts). Hands its answer
+      // to the workbench, which only pages of this site can hear, and forgets it.
+      const channel = new BroadcastChannel("sparq-signed-in");
+      channel.postMessage(location.search);
+      history.replaceState(null, "", location.pathname);
+      channel.close();
+      window.close();
+    </script>
+  </body>
+</html>

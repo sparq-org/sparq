@@ -19,6 +19,7 @@ mod forms;
 mod links;
 mod network;
 mod odrl;
+mod sign_in;
 
 use engine::EngineState;
 
@@ -46,6 +47,7 @@ pub fn run() {
         // The servers that the user agreed to, and the requests in flight.
         .manage(network::Consent::default())
         .manage(network::HttpRuns::default())
+        .manage(sign_in::SignIns::default())
         .setup(|app| {
             network::load_consent(app.handle());
             Ok(())
@@ -112,6 +114,10 @@ pub fn run() {
             // Hand a link to the system browser. The user agrees once to every site but the
             // project's own (links.rs).
             links::open_link,
+            // The way back from a sign-in in that browser, on 127.0.0.1 (sign_in.rs).
+            sign_in::begin_sign_in,
+            sign_in::await_sign_in,
+            sign_in::end_sign_in,
         ])
         .run(tauri::generate_context!())
         .expect("error while running the sparq Tauri application");

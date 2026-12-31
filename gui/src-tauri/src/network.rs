@@ -66,7 +66,6 @@ impl Consent {
         answers.file = Some(file);
     }
 
-    #[cfg_attr(not(feature = "federation"), allow(dead_code))]
     fn allows(&self, server: &str) -> bool {
         lock(&self.answers).allowed.contains(server)
     }
@@ -154,8 +153,12 @@ impl Consent {
     }
 
     /// Ask whether pages of the site of `url` may open in the user's browser. Returns the answer.
+    /// A server that the app may connect to learns nothing new from it.
     pub fn permit_page(&self, url: &Url, ask: &Ask) -> Result<bool, String> {
         let site = server_of(url);
+        if self.allows(&site) {
+            return Ok(true);
+        }
         let question = |_: &[String]| {
             format!("Open pages of this site in your browser?\n\n{site}\n\nThe address of a page can contain some of your data.")
         };

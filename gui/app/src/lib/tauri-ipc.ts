@@ -318,3 +318,26 @@ export async function nativeOpenLink(url: string): Promise<void> {
   if (!invoke) throw new Error("There is no desktop shell to open a browser.");
   await invoke<void>("open_link", { url });
 }
+
+/**
+ * The way back into the desktop app after signing in on a page in the system browser: the shell
+ * listens on this computer until the answer with this `state` arrives, which is then its query
+ * (gui/src-tauri/src/sign_in.rs). Resolves to the port.
+ */
+export function nativeBeginSignIn(state: string): Promise<number> {
+  return signInCommand("begin_sign_in", state);
+}
+
+export function nativeAwaitSignIn(state: string): Promise<string> {
+  return signInCommand("await_sign_in", state);
+}
+
+export function nativeEndSignIn(state: string): Promise<void> {
+  return signInCommand("end_sign_in", state);
+}
+
+async function signInCommand<T>(command: string, state: string): Promise<T> {
+  const invoke = tauriInvoke();
+  if (!invoke) throw new Error("There is no desktop shell to come back to.");
+  return invoke<T>(command, { state });
+}

@@ -32,12 +32,12 @@ mode for "drive my deployed server / a third-party endpoint".
 
 Within the app, work is organised into persistent, cross-session **workspaces** (§2a) —
 each with its own imported data, SPARQL editor state, optional natural-language querying
-(gated on a user-supplied model API key), and live inference-mode toggles. A Credentials workspace opens on the Credentials tool. The Solid workspace is a proposal (§2b).
+(gated on a user-supplied model API key), and live inference-mode toggles. A Credentials workspace opens on the Credentials tool. Any workspace can import from a Solid pod (§2b).
 
 This record (1) records the framework decision + why (shipped), (2) defines the workspace
 model and the per-workspace feature surface, (3) defines the MVP/phase feature set (early
 phases shipped), (4) gives a maintenance / architecture plan (component sharing with the
-site, CI, tests, releases, versioning), and (5) describes the Credentials tool and the Solid proposal.
+site, CI, tests, releases, versioning), and (5) describes the Credentials tool and imports from Solid pods.
 
 ## Honesty preamble (load-bearing, non-negotiable)
 
@@ -242,7 +242,7 @@ GUI framework decision and several phases have **shipped to `main`**. What exist
 
 What is **still greenfield**: there is no `uniffi` / `cargo-ndk` / `xcframework` in the tree
 (the mobile leg is unstarted). The persistent **workspace model**, the per-workspace
-**inference toggles**, the **Credentials** workspace and in-workspace NLQ are available. The Solid workspace remains a proposal.
+**inference toggles**, the **Credentials** workspace, in-workspace NLQ and imports from **Solid pods** are available.
 
 ### The reuse surface that already exists
 
@@ -463,7 +463,7 @@ not built. A key is never sent over plain `http://` to another computer, and req
 redirect. **The data:** the summary holds sample values. The bar says so, names the host and
 shows the exact text before the first request.
 
-## 2b. Credentials workspace and Solid proposal
+## 2b. Credentials workspace and Solid pods
 
 <!-- [OPUS-4.8] sq-uau8 — proposal per maintainer #757 ("Perhaps we have different types of
      workspaces customised based on the features enabled? Could you propose the right
@@ -504,36 +504,38 @@ keychain (macOS Keychain / Windows Credential Manager / libsecret). This is a ne
 are already handled correctly by the shipped connect panel (sent only in the `Authorization`
 header, never logged) — extend that discipline to all credential types.
 
-### Solid workspace (proposed)
+### Solid pods (`sq-tlo2`)
 
-- **What is feasible-now.** The engine half already exists: `sparq-solid` does WAC/ACP-aware
-  query rewriting — `rewrite_for(sparql, allowed)` injects a `FROM NAMED <g>` clause per
-  authorised graph and maps the empty set to a guaranteed-absent sentinel
-  (`urn:sparq:nothing`) so an ungranted query is **fail-closed** (zero rows, never an
-  accidental union-of-everything) (`crates/sparq-solid/src/rewrite.rs`, mirrored in
-  `site/src/lib/solid-acl.ts`). The crate also has loader / materialize / ACP-conformance
-  modules. So "query a Solid Pod under its access-control decision" is **already an engine
-  capability**, and the embedded app can link it directly.
-- **What is new (the auth flow).** What does *not* exist is the interactive **WebID / Solid
-  OIDC login + DPoP-bound token acquisition** and the **Pod resource discovery** that feeds
-  the Pod's named graphs into the workspace. That is net-new GUI + a thin client. Two
-  options: (a) run the OIDC flow in the Tauri webview against the user's identity provider
-  and hold the DPoP key in the OS keychain; (b) shell to an external browser for login and
-  catch the redirect via a custom URL scheme. **Recommendation:** (a) — keeps the flow
-  in-app and the key in the keychain — but flag this as the **highest-uncertainty piece**:
-  Solid-OIDC + DPoP in a Tauri webview is unproven *in this repo* and warrants a spike before
-  committing (a future bead).
-- **Honesty.** The access-control *restriction* is the real SPARQL engine (`live`); on the
-  static site the access *decision* is materialised at build time (`solid-pairs-demo.tsx`),
-  but in the embedded app with a live Solid session the decision comes from the Pod's actual
-  WAC/ACP — an honest upgrade, but only once the live auth flow exists. Until then, the Solid
-  workspace type is **proposed**, not shipped.
+The Import drawer's **Pod** tab opens a pod by its owner's WebID or its address, shows the
+folders, and imports documents and folders of it (`gui/app/src/lib/solid/`).
+
+- **A source, not a workspace type.** The earlier proposal was a workspace of type `solid`
+  whose queries `sparq-solid` rewrites to the graphs that the user may read. The pod's own
+  server already decides that for every document, with the user's real identity, so what
+  arrives is exactly what they may read. A second decision in the app could only differ from
+  it. Pod data can then be joined with any other data of the workspace.
+- **One graph for each document**, named by its address. A re-fetch replaces the graphs of the
+  chosen documents and folders, so what was deleted in the pod goes here too. The graph of a
+  document that could not be read stays as it was. Labels of blank nodes get a prefix for each
+  document, so the same label in two documents is two nodes.
+- **Sign-in** follows Solid-OIDC: OpenID Connect with PKCE, dynamic client registration, and
+  tokens bound to a key of the session (DPoP, ES256). The proposal preferred the app's own
+  webview for the provider's page. Built is the other option, the user's own browser: there the
+  user can see whose page asks for the password, and is often signed in already (RFC 8252). The
+  answer comes back to a port on this computer that is open only for the sign-in
+  (`gui/src-tauri/src/sign_in.rs`). The browser build uses a second window and a small page of
+  the app (`gui/app/public/signed-in.htm`).
+- **The session lives in memory** and ends with the window, so the rule above has nothing to
+  store. The private key cannot be exported. The token goes only to servers whose pods the user
+  opened. A document that a redirect leads to elsewhere is requested without it.
+- **Not built:** writing changes back to the pod, staying signed in across restarts, and
+  providers without dynamic registration.
 
 ## 2c. Feature set — MVP and later phases (MVP + Phase 2 shipped)
 
 The GUI is **not greenfield in features**: the site already has a genuinely-live in-tab
 SPARQL engine and ~20 showcase surfaces, and the MVP workbench + server-connect phases have
-**shipped** (§0). See §2a for workspaces and §2b for Credentials and the Solid proposal.
+**shipped** (§0). See §2a for workspaces and §2b for Credentials and Solid pods.
 
 ### Engine capability → GUI feature → current tier
 
@@ -628,7 +630,7 @@ b. **Per-workspace inference-mode toggles (`sq-tp1m`)** — RDFS/OWL-RL/N3 on/of
    embedded engine; `live-new-wasm` tier. Depends on (a).
 c. **In-workspace NLQ with the user's own model (`sq-96o1`)** — shipped as **Ask** in the
    Query tool (§2a); NOT a silent live-upgrade of the captured `walkthrough`.
-d. **Solid workspace** remains a proposal (§2b).
+d. **Solid pods** are a source of imports on both hosts (§2b), not a workspace type of their own.
 e. **Credentials** supports import and query on both hosts (§2b).
 
 ### Phase 3 — visualisation + heavier showcases going live (proposed)
@@ -801,14 +803,13 @@ does not re-open it.
   (`sq-8n1c`); the basePath-aware service-worker fallback (`sq-9zjy`).
 - **Proposed (design-for-review — this revision's new surface):** the persistent
   cross-session **workspace model** + Tauri local persistence (`sq-atb0`); per-workspace
-  **inference toggles** (`sq-tp1m`); **Solid workspace** (`sq-tlo2`); plus the Phase-3 viz/heavy-showcase beads
+  **inference toggles** (`sq-tp1m`); plus the Phase-3 viz/heavy-showcase beads
   (`sq-lyp8` / `sq-zeai` / `sq-6v53` / `sq-9w4t`) and the still-greenfield **mobile** leg
   (no `uniffi`/`cargo-ndk` yet).
 - **Hard `needs:user` blockers (cannot be designed away):** Apple notarization / Windows
   Authenticode / Android keystore credentials for a *distributable* GUI; the `sq-svtt`
-  Pages-root decision; branch-protection required-contexts if the GUI lane is to be a *hard*
-  merge gate; and the highest-uncertainty new piece, the **Solid OIDC/DPoP auth flow** in a
-  Tauri webview (spike-gated). Mobile GUI artifacts are net-new — no rows in `release.yml`.
+  Pages-root decision; and branch-protection required-contexts if the GUI lane is to be a *hard*
+  merge gate. Mobile GUI artifacts are net-new — no rows in `release.yml`.
 - **Caveats (honesty tiers preserved):** **in-workspace NLQ is model-backed** — live only
   with the user's own reachable model; the site keeps its captured
   `walkthrough` (`IS_LIVE_LLM = false`, `genai.ts`) — and exec-accuracy is **not** a

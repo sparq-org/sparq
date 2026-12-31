@@ -162,6 +162,14 @@ indeterminate. A successful import records a `WorkspaceSourceMeta` + a workspace
 `sq-atb0` save/open cache). The full on-disk workspace persistence path activates once the shell
 grants the `fs` capability (`sq-ixc3.6`).
 
+**Solid pods.** The drawer's **Pod** tab opens a pod by a WebID or an address, on both hosts
+(`app/src/lib/solid/`, design in [`research/gui-design.md`](../research/gui-design.md) §2b). Each
+document becomes a graph named by its address, and **Re-fetch** in the rail replaces the graphs of
+that document or folder. For what is not public the user signs in at their identity provider: in a
+second window in the browser, in the system browser for the desktop app, which listens on
+`127.0.0.1` until the answer arrives (`src-tauri/src/sign_in.rs`). Keys and tokens stay in memory.
+In a browser the pod's server has to allow requests from other sites (CORS), as Solid servers do.
+
 For **federation** (`sq-ixc3.14`), a SERVICE-bearing SELECT/ASK in the Query tool routes to the
 native `query_service` command (behind the crate's opt-in `federation` feature, which forwards to
 `sparq-engine/service`): the live store's N-Quads snapshot is evaluated natively, joining remote
