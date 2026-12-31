@@ -7,7 +7,8 @@
 //!
 //! As with constant windows, the provider must agree with the deterministic
 //! geof functions it serves. Check every other conjunct for calls that could
-//! abort or observe how often they run. Leave captured bindings, checked
+//! abort or observe how often they run: any extension function except a
+//! registered geof one. Leave captured bindings, checked
 //! operands and proof traces to the ordinary plan. Under these conditions
 //! skipping a non-match and moving a local filter cannot change an answer or
 //! hide a query error. A conjunction passes only when every operand is
@@ -83,6 +84,18 @@ fn accepts(
         .is_some_and(|v| v.is_empty())
 }
 
+/// A provider that serves a join vouches for all registered `geof:` functions, so
+/// the other conjuncts may call them too. The edge itself relies on the same.
+fn can_skip(call: &Function) -> bool {
+    match call {
+        Function::Custom(iri) => {
+            let iri = iri.as_str();
+            iri.starts_with(GEOF_NS) && functions::lookup(iri).is_some()
+        }
+        _ => can_skip_call(call),
+    }
+}
+
 pub(crate) struct Plan<'a> {
     pub(crate) groups: Vec<Component>,
     pub(crate) residual: Vec<Expression>,
@@ -121,7 +134,7 @@ pub(crate) fn plan<'a>(
     for conjunct in filters.iter().flat_map(top_conjuncts) {
         if let Some(e) = edge(conjunct) {
             edges.push(e);
-        } else if !can_skip_expression(conjunct) {
+        } else if !can_skip_expression_if(conjunct, can_skip) {
             return None;
         }
     }
@@ -649,6 +662,80 @@ impl<'a> JoinOutput<'a> {
         self.pending.rows = self.kept;
         Ok(self.pending)
     }
+}
+
+/// A group's FILTERs apply after its BINDs, which hides the patterns from
+/// [`plan`]. The conjuncts that read no BIND variable can run first. The
+/// expressions left above then see fewer rows, so all of them must be skippable.
+pub(crate) struct BelowBinds<'a> {
+    pub(crate) patterns: Vec<TriplePattern>,
+    pub(crate) filters: Vec<Expression>,
+    /// Outermost first.
+    pub(crate) binds: Vec<(&'a Variable, &'a Expression)>,
+    pub(crate) rest: Vec<&'a Expression>,
+}
+
+pub(crate) fn below_binds<'a>(
+    expr: &'a Expression,
+    inner: &'a GraphPattern,
+) -> Option<BelowBinds<'a>> {
+    let mut binds = Vec::new();
+    let mut base = inner;
+    while let GraphPattern::Extend {
+        inner,
+        variable,
+        expression,
+    } = base
+    {
+        binds.push((variable, expression));
+        base = inner;
+    }
+    if binds.is_empty() || !is_conjunctive(base) {
+        return None;
+    }
+    let mut vars = FxHashSet::default();
+    collect_pattern_vars(base, &mut vars);
+    for (bound, _) in &binds {
+        vars.remove(*bound);
+    }
+    let (first, rest): (Vec<_>, Vec<_>) = top_conjuncts(expr)
+        .into_iter()
+        .partition(|c| filter_scope_ok(c, &vars));
+    let mut above = binds.iter().map(|(_, e)| *e).chain(rest.iter().copied());
+    if first.is_empty() || !above.all(|e| can_skip_expression_if(e, can_skip)) {
+        return None;
+    }
+    let (mut patterns, mut filters) = (Vec::new(), Vec::new());
+    flatten_conjunction(base, &mut patterns, &mut filters);
+    filters.extend(first.into_iter().cloned());
+    Some(BelowBinds {
+        patterns,
+        filters,
+        binds,
+        rest,
+    })
+}
+
+pub(super) fn try_below_binds(
+    graph: &Graph,
+    local: &mut LocalVocab,
+    inner: &GraphPattern,
+    expr: &Expression,
+    index: &dyn SpatialProvider,
+) -> Result<Option<Bindings>, String> {
+    let Some(below) = below_binds(expr, inner) else {
+        return Ok(None);
+    };
+    let Some(mut b) = try_join(graph, local, &below.patterns, &below.filters, index, None)? else {
+        return Ok(None);
+    };
+    for (variable, expression) in below.binds.into_iter().rev() {
+        b = extend_bindings(graph, local, b, variable, expression)?;
+    }
+    for filter in below.rest {
+        apply_filter(graph, local, &mut b, filter)?;
+    }
+    Ok(Some(b))
 }
 
 /// The property rewrite places its FILTER immediately above two independent

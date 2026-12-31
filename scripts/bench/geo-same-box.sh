@@ -53,15 +53,14 @@
 #     a sparq win — design record §4 point 6).
 #
 # GEOGRAPHICA (opt-in second workload family, GEO_GEOGRAPHICA=1)
-# (sq-hmd7l.29): the reviewer-recognized real-world suite — the LGD/GeoNames
-# slices of Geographica (ISWC 2013) fetched+pinned+normalised by
-# bench/geo/geographica.sh (gather-only, /tmp), replayed from the pinned
-# translations in bench/geo/queries-geographica/ (micro non-topological +
-# spatial selections + the one LGD/GeoNames spatial join). Same invariant:
+# (sq-hmd7l.29): the real-world part of Geographica (ISWC 2013), its data
+# fetched+pinned+normalised by bench/geo/geographica.sh (gather-only, /tmp) and
+# replayed from the pinned translations in bench/geo/queries-geographica/ (the
+# micro queries and the statistics and rapid mapping scenarios). Same invariant:
 # sparq runs in-process (`bench_geo query`, counts recorded vs the pinned
 # expected-geographica.tsv oracle), jena replays the same pinned queries over
-# HTTP (a `.jena.rq` rendering only where the standard form is non-executable
-# on jena 5.4.0 — research/gap-geo-2026-07.md §6d), and NO TIMING enters the
+# HTTP (a `.jena.rq` rendering only where the standard form doesn't work on
+# jena 5.4.0 — research/gap-geo-2026-07.md §6d and §7), and NO TIMING enters the
 # family envelope without result-set-size agreement. Emits a SECOND envelope
 # (geo-geographica-<ts>.json); the base fixed-corpus flow is unchanged.
 #
@@ -90,7 +89,7 @@
 #   FUSEKI_STOP_S   graceful server shutdown cap             (default 30)
 #   BENCH_GEO       the sparq bench_geo binary (default: build it)
 #   GEO_GEOGRAPHICA 1 = also run the Geographica real-world family (default 0)
-#   GG_WORKLOADS    Geographica workload subset (default: all pinned .rq stems)
+#   GG_WORKLOADS    Geographica workload subset (default: all with a pinned count)
 #   GG_TIMEOUT_S    per-workload cap for the family, s      (default TIMEOUT_S)
 #   GG_FUSEKI_PORT  the family's own fuseki port            (default FUSEKI_PORT+1)
 #
@@ -132,12 +131,8 @@ GG_TIMEOUT_S="${GG_TIMEOUT_S:-$TIMEOUT_S}"
 GG_FUSEKI_PORT="${GG_FUSEKI_PORT:-$((FUSEKI_PORT + 1))}"
 GG_QUERIES="$ROOT/bench/geo/queries-geographica"
 GG_EXPECTED="$GG_QUERIES/expected-geographica.tsv"
-# Every pinned .rq stem: micro non-topological (q04/q05), spatial selections
-# (q07..q17) and the LGD/GeoNames spatial join (q19).
-GG_WORKLOADS="${GG_WORKLOADS:-q04_buffer_geonames q05_buffer_lgd q07_equals_lgd_line \
-q09_intersects_lgd_poly q12_crosses_lgd_line q13_within_geonames_poly \
-q14_within_geonames_pointbuffer q15_distance_geonames_point \
-q16_disjoint_geonames_poly q17_disjoint_lgd_poly q19_join_intersects_geonames_lgd}"
+# Every query with a pinned count.
+GG_WORKLOADS="${GG_WORKLOADS:-$(awk '!/^#/ { printf "%s ", $1 }' "$GG_EXPECTED")}"
 
 # Shared by the base and Geographica families (sq-hmd7l.29): resolve
 # java + the executable uber-jar. Prints a "skipped: ..." reason on stdout and
@@ -236,7 +231,7 @@ sb_scratch geo-same-box
 # ---- 0. sparq binary + the shared fixed corpus --------------------------------
 if [ ! -x "$BENCH_GEO" ]; then
   log "building sparq bench_geo (cargo -p sparq-geo --example bench_geo)"
-  cargo build --release -q -p sparq-geo --example bench_geo
+  cargo build --release -q -p sparq-geo --features geof_aggregates --example bench_geo
   BENCH_GEO="$ROOT/target/release/examples/bench_geo"
 fi
 # The FIXED ~100k-point corpus (cached, deterministic). expected.tsv is pinned to
@@ -557,7 +552,7 @@ envelope = {
         "bench/competitors.json."
     ),
     "geographica": (
-        "WIRED (sq-hmd7l.29): the Geographica real-world LGD/GeoNames family "
+        "WIRED (sq-hmd7l.29): the Geographica real-world family "
         "is the opt-in GEO_GEOGRAPHICA=1 second workload family of this same "
         "script (pinned recipe bench/geo/geographica.sh, pinned queries "
         "bench/geo/queries-geographica/); it emits its own "
@@ -582,9 +577,9 @@ PYEOF
 log "envelope: $OUT"
 
 # ---- 4. Geographica real-world family (OPT-IN: GEO_GEOGRAPHICA=1) --------------
-# sq-hmd7l.29 — the LGD/GeoNames slices of the Geographica suite,
-# replayed from the pinned translations in bench/geo/queries-geographica/ under
-# the SAME counts-before-timing invariant, into a SECOND envelope. All failure
+# sq-hmd7l.29 — the real-world part of the Geographica suite, replayed from the
+# pinned translations in bench/geo/queries-geographica/ under the SAME
+# counts-before-timing invariant, into a SECOND envelope. All failure
 # modes degrade gracefully (a skip/ERROR is a recorded result, never an abort):
 # the hard per-commit correctness gate stays bench/geo/run.sh, untouched.
 if [ "$GEO_GEOGRAPHICA" = 1 ]; then
@@ -631,8 +626,8 @@ if [ "$GEO_GEOGRAPHICA" = 1 ]; then
     # jena-geosparql: HTTP replay of the SAME pinned queries against a fresh
     # in-memory dataset holding the geographica corpus (its own port; the base
     # instance is stopped first so two JVMs never compete during timing). A
-    # `.jena.rq` rendering is used only where the standard form is
-    # non-executable on jena 5.4.0 (research/gap-geo-2026-07.md §6d).
+    # `.jena.rq` rendering is used only where the standard form doesn't
+    # work on jena 5.4.0 (research/gap-geo-2026-07.md §6d and §7).
     if want jena-geosparql; then
       if SKIP_REASON="$(ensure_jena_jar)"; then
         GG_JENA_STATUS="pending"
@@ -789,14 +784,14 @@ envelope = {
     "smoke": smoke,
     "git_commit": os.environ["GIT_COMMIT"],
     "suite": "geo-geographica",
-    "scale": "Geographica real-world LGD/GeoNames slices, %s triples (%s, sha256 %s)"
+    "scale": "Geographica real-world data, %s triples (%s, sha256 %s)"
     % (
         os.environ.get("GG_NTRIPLES", "n/a"),
         os.environ.get("GG_CORPUS", "n/a"),
         os.environ.get("GG_CORPUS_SHA", "n/a"),
     ),
     "corpus_provenance": (
-        "bench/geo/geographica.sh: the LGD/GeoNames slices of the Geographica "
+        "bench/geo/geographica.sh: the six files of the Geographica "
         "real-world workload (geographica2.di.uoa.gr), upstream tarballs and "
         "the merged corpus PINNED by sha256 in the recipe. NORMALISATION: the "
         "upstream Strabon-era `<.../crs/EPSG/4326> ` lon-lat anchor is "
@@ -809,19 +804,21 @@ envelope = {
     "timeout_s_per_workload": int(os.environ["GG_TIMEOUT_S"]),
     "queries": (
         "bench/geo/queries-geographica/<workload>.rq — pinned COUNT-wrapped "
-        "translations of the upstream micro queries (provenance + the exact "
+        "translations of the upstream queries (provenance + the exact "
         "translation deltas in each file header); <workload>.jena.rq only "
         "where the standard form is non-executable on jena 5.4.0 (q15: "
         "geof:distance+uom:metre -> spatialF:nearby, same great-circle "
-        "semantic; research/gap-geo-2026-07.md §6d)."
+        "semantic; research/gap-geo-2026-07.md §6d) or never true there "
+        "(q18: geof:sfEquals of two points -> geof:relate)."
     ),
     "engines": engines_meta,
     "statuses": statuses,
     "count_crosscheck": cross,
     "count_crosscheck_note": (
         "COUNTS-NOT-COORDINATES: only result-set SIZES are compared. "
-        "Both engines agreed on all pinned counts. For q19 jena needs a "
-        "longer cap than the default. "
+        "Both engines agreed on all pinned counts except q06: jena 5.4.0 has "
+        "no area function and counts 0 there. For the largest joins jena "
+        "needs a longer cap than the default. "
         "sparq timing requires "
         "sparq == expected; a jena timing requires jena == sparq (live). "
         "Disagreement is a recorded RESULT; the timing is withheld, never "
@@ -831,8 +828,8 @@ envelope = {
     "timings_note": (
         "per-workload best-of-N microseconds. MODE ASYMMETRY: sparq is "
         "in-process, jena is a full HTTP SPARQL round-trip — recorded, not "
-        "adjusted. For q19 sparq probes the R-tree on the two layer "
-        "predicates and applies the exact intersection filter."
+        "adjusted. For the joins sparq probes the R-tree on the layer "
+        "predicates and applies the exact filter."
     ),
     "env": {
         "host": platform.node(),

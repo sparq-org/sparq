@@ -1,36 +1,62 @@
-# [FABLE-5] sq-hmd7l.29 — Geographica real-world family DETERMINISTIC golden COUNTS
-# over the PINNED merged LGD/GeoNames corpus (bench/geo/geographica.sh, merged
-# sha256 48810b8d2be084c9757157d4e444b1b77da3a79a27f6ee9d9d38f747c0cdd6d7:
-# 563 885 triples, 21 990 GeoNames POINT + 12 097 LGD wktLiterals).
+# Pinned counts of the Geographica queries over the corpus that
+# bench/geo/geographica.sh builds (merged sha256
+# 011001784c6037380324811ab6b4d59326a43b356b5bdecd2283c6bee20164da).
 # Format: <workload>\t<count>.
 #
-# COUNTS-NOT-COORDINATES: floating-point geometry is NOT bit-stable, so only
-# result-set SIZES are pinned — never a coordinate value. Each count was
-# DERIVED BY RUNNING (not guessed) BOTH engines on the pinned corpus at pin
-# time — sparq (bench_geo query, in-process geof: registry) and
-# jena-fuseki-geosparql 5.4.0 (HTTP replay of the same pinned .rq files) —
-# with EXACT agreement on every workload. Internal consistency also
-# holds: q13 + q16 = 21 990 (within + disjoint partition the GeoNames points;
-# zero boundary cases) and q09 = 12 097 − q17 (intersects is the complement of
-# disjoint over the LGD geometries).
+# COUNTS-NOT-COORDINATES: floating-point geometry is not bit-stable, so only the
+# number of results is pinned, never a coordinate. Three sources gave the same
+# counts: sparq (bench_geo query), jena-fuseki-geosparql 5.4.0 over HTTP, and
+# GEOS without any SPARQL engine.
 #
-# scripts/bench/geo-same-box.sh (GEO_GEOGRAPHICA=1) cross-checks sparq's live
-# counts against this file (drift => timing WITHHELD, recorded as a result)
-# and jena's live counts against sparq's. This file is for the optional
-# comparison. CI uses bench/geo/run.sh and bench_geo join-checks.
+#   * q06, q28 and q29 are the exceptions: Jena 5.4.0 has no area function and no
+#     spatial aggregates, and counts 0.
+#   * q15 and q18 have their own form for Jena, see their .jena.rq files.
+#   * q18, q19, q27 and rapid5: Jena checks very many pairs and can need a longer
+#     GG_TIMEOUT_S than the default.
+#   * q13 + q16 are all 21 990 GeoNames points, and q09 + q17 all 12 097 LGD
+#     geometries: intersects and disjoint are complements, and no point lies
+#     exactly on the boundary.
+#   * q20 = q22: no GeoNames point lies exactly on a municipal boundary.
 #
-# The comparator needs a longer cap than the default for q19, which it runs as a
-# cross product. Its 0 was confirmed later with such a run of the pinned query,
-# and by a brute-force pass over all pairs with the GEOS library. No point lies
-# exactly on a line, although some points are very close to one.
+# scripts/bench/geo-same-box.sh (GEO_GEOGRAPHICA=1) compares sparq's live counts
+# with this file and Jena's live counts with sparq's. A timing whose count
+# differs is withheld. The list of queries that it runs comes from this file. CI
+# does not run this family, it runs bench/geo/run.sh and bench_geo join-checks.
+q01_boundary_clc	44834
+q02_envelope_clc	44834
+q03_convexhull_clc	44834
 q04_buffer_geonames	21990
 q05_buffer_lgd	12097
+q06_area_clc	44834
 q07_equals_lgd_line	1
+q08_equals_gag_poly	1
 q09_intersects_lgd_poly	216
+q10_intersects_clc_line	20
+q11_overlaps_clc_poly	132
 q12_crosses_lgd_line	14
 q13_within_geonames_poly	136
 q14_within_geonames_pointbuffer	150
 q15_distance_geonames_point	153
 q16_disjoint_geonames_poly	21854
 q17_disjoint_lgd_poly	11881
+q18_join_equals_geonames_dbpedia	91
 q19_join_intersects_geonames_lgd	0
+q20_join_intersects_geonames_gag	18689
+q21_join_intersects_lgd_gag	13318
+q22_join_within_geonames_gag	18689
+q23_join_within_lgd_gag	10673
+q24_join_within_clc_gag	34083
+q25_join_crosses_lgd_gag	2645
+q26_join_touches_gag_gag	1022
+q27_join_overlaps_gag_clc	17005
+q28_extent_gag	1
+q29_union_gag	1
+stat0_clc_categories	34
+stat1_geonames_categories	13
+stat2_geonames_in_urban_fabric	1
+rapid0_clc_areas	30453
+rapid1_highways	4559
+rapid2_municipalities	248
+rapid3_hotspots	32
+rapid4_coniferous_forests	50
+rapid5_road_segments	17275

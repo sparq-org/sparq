@@ -21,6 +21,8 @@
 )]
 #![forbid(unsafe_code)] // sq-emay: crate has zero `unsafe`
 
+#[cfg(feature = "geof_aggregates")]
+pub mod aggregates;
 mod crossings;
 pub mod geof;
 pub mod gml; // sq-zy0: GML-SF geometry parser (geo:gmlLiteral)
@@ -41,6 +43,8 @@ pub mod reproject;
 #[cfg(feature = "geosparql_rewrite")]
 pub mod rewrite;
 
+#[cfg(feature = "geof_aggregates")]
+pub use aggregates::geof_aggregate_registry;
 pub use geof::Unit;
 pub use gml::parse_gml_literal; //
 pub use index::GeoIndex;

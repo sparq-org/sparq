@@ -239,6 +239,24 @@ fn stratified_blank_scope_is_per_stratum() {
 }
 
 #[test]
+fn a_carried_blank_is_one_node_inside_and_outside_a_value() {
+    // The second stratum reads the node out of a value and then looks it up as a subject.
+    for (value, member) in
+        [("( _:b )", "?v rdf:first ?n"), ("<<( _:b :in :t )>>", "?s :value <<( ?n :in :t )>>")]
+    {
+        let (c, _) = strat_closure(&[
+            &format!("@prefix : <http://ex/> .\n:a :value {value} . _:b :name \"b\" ."),
+            &format!(
+                "@prefix : <http://ex/> .\n\
+                 @prefix rdf: <http://www.w3.org/1999/02/22-rdf-syntax-ns#> .\n\
+                 {{ ?s :value ?v . {member} . ?n :name ?l }} => {{ ?s :found ?l }} ."
+            ),
+        ]);
+        assert!(c.iter().any(|(_, p, _)| p == &iri("found")), "{value}: {c:?}");
+    }
+}
+
+#[test]
 fn stratified_carried_blank_survives_a_colliding_source_label() {
     // Regression: stratum 2's source explicitly uses `_:__st0_b` — the exact
     // label a FIXED `__st0_` carry rename would give stratum 1's `_:b`. The

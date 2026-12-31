@@ -101,12 +101,13 @@
       "unviable": 25
     },
     "sparq-rsp": {
-      "caught": 296,
-      "caught_pct": 86.49,
-      "ceiling": 52,
-      "measured_surviving": 50,
-      "timeout": 24,
-      "unviable": 51
+      "_note": "features session_windows,window-origin,window-aggregate, as in mutants.yml",
+      "caught": 320,
+      "caught_pct": 100.0,
+      "ceiling": 2,
+      "measured_surviving": 0,
+      "timeout": 19,
+      "unviable": 63
     },
     "sparq-serve": {
       "caught": 108,

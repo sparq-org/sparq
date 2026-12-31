@@ -3769,6 +3769,58 @@ mod tests {
         );
     }
 
+    /// The closure of `triples` as a set.
+    fn closed(dict: &mut Dict, triples: &[[Id; 3]]) -> FxHashSet<[Id; 3]> {
+        let mut triples = triples.to_vec();
+        materialize_owl_rl(dict, &mut triples);
+        triples.into_iter().collect()
+    }
+
+    /// An axiom that the closure derives in a round of its own applies to the facts of the
+    /// rounds before it, as the same axiom does when it is asserted.
+    #[test]
+    fn a_derived_axiom_applies_to_earlier_facts() {
+        let mut dict = Dict::new();
+        let (a, b, p, q) = (
+            ex(&mut dict, "a"),
+            ex(&mut dict, "b"),
+            ex(&mut dict, "p"),
+            ex(&mut dict, "q"),
+        );
+        let [says0, says1, says2] =
+            ["says0", "says1", "says2"].map(|l| ex(&mut dict, l));
+        let ty = dict.intern_iri(rdf::TYPE.as_str());
+        let sp = dict.intern_iri("http://www.w3.org/2000/01/rdf-schema#subPropertyOf");
+        let same_as = owl(&mut dict, "sameAs");
+        let inverse_of = owl(&mut dict, "inverseOf");
+        let equiv_prop = owl(&mut dict, "equivalentProperty");
+        let equiv_class = owl(&mut dict, "equivalentClass");
+        for (axiom, fact, conclusion) in [
+            (inverse_of, [a, p, b], [b, q, a]),
+            (inverse_of, [a, q, b], [b, p, a]),
+            (equiv_prop, [a, p, b], [a, q, b]),
+            (equiv_prop, [a, q, b], [a, p, b]),
+            (equiv_class, [a, ty, p], [a, ty, q]),
+            (equiv_class, [a, ty, q], [a, ty, p]),
+        ] {
+            // `says0 sameAs says1` and `says1 sp says2 sp axiom`: the equality has to be
+            // applied before `p says0 q` becomes the axiom.
+            let derived = closed(
+                &mut dict,
+                &[
+                    fact,
+                    [p, says0, q],
+                    [says0, same_as, says1],
+                    [says1, sp, says2],
+                    [says2, sp, axiom],
+                ],
+            );
+            let what = dict.term(axiom).to_string();
+            assert!(derived.contains(&[p, axiom, q]), "{what} is derived");
+            assert!(derived.contains(&conclusion), "{what} applies to {fact:?}");
+        }
+    }
+
     #[test]
     fn all_different_distinct_members_predicate() {
         // eq-diff: owl:AllDifferent declared via owl:distinctMembers (the alternate
