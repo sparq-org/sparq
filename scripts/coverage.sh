@@ -271,6 +271,7 @@ PER_COMMIT_CRATES=(
   sparq-merkle-suite
   sparq-metamorph
   sparq-n3-patch
+  sparq-pod-mirror
   sparq-pod-testbed
   sparq-prov-wasm
   sparq-query-protocol
@@ -432,11 +433,12 @@ SHARD_GROUPS=(
     sparq-wac-oracle
     sparq-wasm
   "
-  # shard 4 (#5139): the LWS server crate is as large as a shard by itself, and the pod
-  # testbed runs that server. In the nightly tier this shard also measures sparq-engine (see
+  # shard 4 (#5139): the LWS server crate is as large as a shard by itself, and the tests of
+  # the pod testbed and the pod mirror run that server. In the nightly tier this shard also measures sparq-engine (see
   # the COVERAGE_SHARD arm below).
   "
     sparq-lws-core
+    sparq-pod-mirror
     sparq-pod-testbed
   "
 )

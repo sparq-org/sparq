@@ -7,7 +7,8 @@ Generated private Solid pods in one process, for tests of queries over many pods
   replies, and says who may read which document. The same seed gives the same world.
 - `Testbed::start(world)` runs one `sparq-lws-core` server for each pod on this machine.
   `client(reader)` signs in to all of them, `set_fault` makes a pod late, refuse or break off,
-  and `take_exchanges` returns every request with its answer.
+  and `take_exchanges` returns every request with its answer. `set_readers`, `write` and
+  `delete` change the documents of a running pod.
 - `World::questions()` has one question of each kind in words and as SPARQL. The correct
   answer is that of the query over `World::view(reader)`, the merged documents that the
   reader may read.

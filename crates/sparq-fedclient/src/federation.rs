@@ -43,12 +43,14 @@
 
 mod algebra;
 mod blanks;
+mod cited;
 mod graphs;
 mod partial;
 mod paths;
 mod rewrite;
 
-pub use partial::{Outcome, PartialAnswer};
+pub use cited::{cite, Cited, CitedRow};
+pub use partial::{more_data_only_adds, Outcome, PartialAnswer};
 
 use crate::discovery::{discover, Fetcher};
 use crate::execute::{ask_each, Answers, Source};

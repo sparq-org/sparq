@@ -196,6 +196,9 @@
     "sparq-parse": {
       "floor": 91
     },
+    "sparq-pod-mirror": {
+      "floor": 97
+    },
     "sparq-pod-testbed": {
       "floor": 97
     },

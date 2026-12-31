@@ -6714,6 +6714,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "sparq-pod-mirror"
+version = "0.2.0"
+dependencies = [
+ "oxrdf 0.3.3",
+ "sparq-core",
+ "sparq-engine",
+ "sparq-fedclient",
+ "sparq-pod-testbed",
+]
+
+[[package]]
 name = "sparq-pod-testbed"
 version = "0.2.0"
 dependencies = [

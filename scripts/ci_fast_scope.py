@@ -206,6 +206,7 @@ _FULL_TIER: list[tuple[str, str]] = [
     # -- what carries bytes to and from somewhere else -------------------------
     ("crates/sparq-http3/**", "the HTTP/3-over-QUIC transport bridge"),
     ("crates/sparq-fedclient/**", "outbound federated fetches to remote endpoints"),
+    ("crates/sparq-pod-mirror/**", "copies of private pods, dropped when the reader's rights end"),
     ("crates/sparq-engine-service/**", "the outbound SERVICE client and its egress limits"),
     ("crates/sparq-serve/**", "the serving core's snapshot ring"),
     ("crates/sparq-mcp/**", "an exposed protocol server"),

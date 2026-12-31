@@ -261,8 +261,16 @@ fn a_query_names_the_default_graph_of_its_storage() {
     http.get(&url("/a?myquery=1"), "*/*").unwrap();
     http.get(&url("/a"), "*/*").unwrap();
     http.fetch(&url("/b"), "ASK {}").unwrap();
-    let seen: Vec<_> = server
-        .seen()
+    // The token stays, and `http` itself doesn't change.
+    http.without_default_graphs()
+        .fetch(&url("/a"), "ASK {}")
+        .unwrap();
+    http.fetch(&url("/a"), "ASK {}").unwrap();
+    let seen = server.seen();
+    for request in seen.iter().filter(|r| r.line.contains("/a")) {
+        assert_eq!(request.header("authorization"), Some("Bearer t1"));
+    }
+    let seen: Vec<_> = seen
         .iter()
         .map(|r| r.line.clone() + " " + &r.body)
         .collect();
@@ -275,6 +283,8 @@ fn a_query_names_the_default_graph_of_its_storage() {
             "GET /a?myquery=1 ".to_owned(),
             "GET /a ".to_owned(),
             "POST /b query=ASK%20%7B%7D".to_owned(),
+            "POST /a query=ASK%20%7B%7D".to_owned(),
+            format!("POST /a query=ASK%20%7B%7D&{graph}"),
         ]
     );
 }

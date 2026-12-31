@@ -4,7 +4,8 @@
 A streaming federation **client** for SPARQL endpoints, brTPF, TPF and the local engine.
 `Federation` (feature `federate`) answers a whole SPARQL query over several endpoints as if
 their data were one dataset. `Federation::query_partial` goes on without the sources that fail
-and reports them. The [`federate`](examples/federate.rs) example runs one query.
+and reports them. `cite` names the graphs behind each solution of a query over one local
+graph. The [`federate`](examples/federate.rs) example runs one query.
 
 Below it, `select::Select` plans one basic graph pattern with FILTER, ORDER BY and LIMIT for
 `sparq-fedplan`, also in the [workbench planner](../sparq-fedclient-wasm/README.md), and

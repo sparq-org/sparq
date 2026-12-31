@@ -223,6 +223,43 @@ match found.answer {
 - A source that refuses the reader's token is `Failed`. A Solid pod that got no token answers
   from its public data, so it is `Answered`.
 
+### Work on a copy of private pods
+
+`sparq-pod-mirror` copies what one reader may read in many Solid pods, with one query for each.
+Questions are then answered here, and no pod sees them:
+
+```rust
+use sparq_pod_mirror::Mirror;
+
+let mut mirror = Mirror::new(&http); // a SignedHttp with a Storage for each pod
+mirror.load(&[("https://alice.example/", "https://alice.example/sparql")]);
+
+let answer = mirror.query("SELECT ?note { ?note <https://schema.org/text> ?text }")?;
+for row in answer.found.iter().flat_map(|found| &found.rows) {
+    show(&row.values, &row.sources); // the resources behind this solution
+}
+for (pod, why) in &answer.missing {
+    println!("{pod} is missing: {why}");
+}
+```
+
+- **Rights that end:** before `query` returns, it asks the pods again for the resources behind
+  the answer. What the reader may not read any more goes from the copy, and the question is
+  answered again. The pod learns the names of these resources and nothing else.
+- **Other searches:** `graph()` is a normal `Graph` with one named graph for each resource and
+  their union as the default graph, for example for `sparq-text`. `confirm` runs any search
+  over it and asks for its sources again in the same way. An index is out of date when
+  `revision()` has changed.
+- **Out of date:** a new or changed resource that is not behind an answer is unknown until the
+  next `load`. `refresh` reads single resources again, for example after a notification.
+- **Failures:** nothing of a pod stays here if a request to it fails. `answer.found` is then
+  `None` in the same cases as with `query_partial`. `load` brings the pod back.
+- **Large pods:** `with_max_triples` leaves them out. Ask those with `Federation`.
+- A pod can only name resources below its own storage URL. Otherwise it is left out.
+
+`sparq_fedclient::cite(&graph, sparql)` finds the sources of each solution in any graph whose
+default graph is the union of its named graphs.
+
 ## Plan the join (bind vs hash)
 
 ```rust

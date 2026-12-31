@@ -1,7 +1,7 @@
 //! The pods of a [`World`] as LWS servers on this machine, with faults and a record of all
 //! requests.
 
-use crate::world::{person, Document, Readers, World};
+use crate::world::{person, Document, Pod, Readers, World};
 use axum::body::{to_bytes, Body, Bytes};
 use axum::extract::{Request, State};
 use axum::http::{header, StatusCode};
@@ -48,6 +48,8 @@ struct Wire {
 
 struct Server {
     cfg: LwsConfig,
+    /// The path of the access grant.
+    grant: Mutex<Option<String>>,
     /// Without the faults and the record.
     app: Router,
     wire: Arc<Wire>,
@@ -95,6 +97,11 @@ impl Testbed {
         &self.world
     }
 
+    /// The URL of pod `pod`. That of a document is its name behind it.
+    pub fn storage(&self, pod: usize) -> String {
+        format!("{}/", self.servers[pod].cfg.base_url)
+    }
+
     /// The SPARQL endpoint of pod `pod`.
     pub fn endpoint(&self, pod: usize) -> String {
         format!("{}/.lws/sparql", self.servers[pod].cfg.base_url)
@@ -130,6 +137,42 @@ impl Testbed {
         };
         self.runtime.block_on(self.servers[pod].create(&document));
         self.world.pods[pod].documents.push(document);
+    }
+
+    /// Lets others read a document from now on. Its owner always can.
+    pub fn set_readers(&mut self, pod: usize, name: &str, readers: Readers) {
+        self.document(pod, name).readers = readers;
+        let Pod {
+            contacts,
+            documents,
+        } = &self.world.pods[pod];
+        self.runtime
+            .block_on(self.servers[pod].grant(contacts, documents));
+    }
+
+    /// Replaces the content of a document.
+    pub fn write(&mut self, pod: usize, name: &str, triples: &str) {
+        self.document(pod, name).triples = triples.to_owned();
+        let headers = [("content-type", "text/turtle"), ("if-match", "*")];
+        let path = format!("/{name}");
+        let request = self.servers[pod].send("PUT", &path, &headers, triples.to_owned());
+        self.runtime.block_on(request);
+    }
+
+    /// Deletes a document.
+    pub fn delete(&mut self, pod: usize, name: &str) {
+        self.document(pod, name);
+        self.world.pods[pod].documents.retain(|d| d.name != name);
+        let path = format!("/{name}");
+        let request = self.servers[pod].send("DELETE", &path, &[], String::new());
+        self.runtime.block_on(request);
+    }
+
+    fn document(&mut self, pod: usize, name: &str) -> &mut Document {
+        let mut documents = self.world.pods[pod].documents.iter_mut();
+        documents
+            .find(|d| d.name == name)
+            .expect("the pod has the document")
     }
 
     /// Lets a pod fail from now on, or work again.
@@ -207,7 +250,12 @@ impl Server {
         let served = app.clone().layer(from_fn_with_state(wire.clone(), record));
         let never = std::future::pending();
         tokio::spawn(sparq_server::serve(listener, served, None, None, never));
-        Server { cfg, app, wire }
+        Server {
+            cfg,
+            grant: Mutex::default(),
+            app,
+            wire,
+        }
     }
 
     fn token(&self, who: &str) -> String {
@@ -216,11 +264,12 @@ impl Server {
 
     /// The owner creates a document.
     async fn create(&self, document: &Document) {
-        let body = document.triples.clone();
-        self.post("/", &document.name, "text/turtle", body).await;
+        let headers = [("content-type", "text/turtle"), ("slug", &document.name)];
+        self.send("POST", "/", &headers, document.triples.clone())
+            .await;
     }
 
-    /// The owner lets the others read what [`Document::readers`] says.
+    /// The owner lets the others read what [`Document::readers`] says, and nothing else.
     async fn grant(&self, contacts: &BTreeSet<usize>, documents: &[Document]) {
         let base = &self.cfg.base_url;
         let mut policies = Vec::new();
@@ -248,25 +297,35 @@ impl Server {
             "access": [{}]}}"#,
             policies.join(", ")
         );
-        self.post("/.lws/grants/", "grant", "application/ld+json", grant)
-            .await;
+        let old = self.grant.lock().unwrap().take();
+        if let Some(old) = old {
+            self.send("DELETE", &old, &[], String::new()).await;
+        }
+        let headers = [("content-type", "application/ld+json")];
+        let answer = self.send("POST", "/.lws/grants/", &headers, grant).await;
+        let url = answer.headers()[header::LOCATION].to_str().expect("a URL");
+        *self.grant.lock().unwrap() = Some(url.trim_start_matches(base.as_str()).to_owned());
     }
 
-    async fn post(&self, container: &str, slug: &str, content_type: &str, body: String) {
+    /// Sends a request of the owner, which has to succeed.
+    async fn send(
+        &self,
+        method: &str,
+        path: &str,
+        headers: &[(&str, &str)],
+        body: String,
+    ) -> Response {
         let owner = self.cfg.owner.as_deref().expect("every pod has an owner");
-        let request = Request::post(container)
-            .header(
-                header::AUTHORIZATION,
-                format!("Bearer {}", self.token(owner)),
-            )
-            .header(header::CONTENT_TYPE, content_type)
-            .header("slug", slug)
-            .body(Body::from(body))
-            .expect("a valid request");
+        let token = format!("Bearer {}", self.token(owner));
+        let mut request = Request::builder().method(method).uri(path);
+        for (name, value) in [("authorization", &token[..])].iter().chain(headers) {
+            request = request.header(*name, *value);
+        }
+        let request = request.body(Body::from(body)).expect("a valid request");
         let answer = self.app.clone().oneshot(request).await;
         let answer = answer.unwrap_or_else(|never| match never {});
-        let status = answer.status();
-        assert_eq!(status, StatusCode::CREATED, "{container}{slug}: {answer:?}");
+        assert!(answer.status().is_success(), "{method} {path}: {answer:?}");
+        answer
     }
 }
 

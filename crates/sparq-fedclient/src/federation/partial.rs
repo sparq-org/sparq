@@ -112,7 +112,9 @@ impl Federation<'_> {
             answer: None,
             outcomes,
         };
-        if found.is_complete() || !matches!(answer, Answer::Boolean(false)) && grows(sparql) {
+        if found.is_complete()
+            || !matches!(answer, Answer::Boolean(false)) && more_data_only_adds(sparql)
+        {
             found.answer = Some(answer);
         }
         Ok(found)
@@ -210,8 +212,10 @@ impl Fetcher for Watching {
     }
 }
 
-/// Whether more data can only add to the answer.
-fn grows(sparql: &str) -> bool {
+/// Whether each solution, triple or `true` that a query gives also holds with more data, apart
+/// from variables that OPTIONAL leaves without a value and that could then have one. `false` if
+/// this is unknown or the query is invalid.
+pub fn more_data_only_adds(sparql: &str) -> bool {
     match SparqlParser::new().parse_query(sparql) {
         Ok(
             Query::Select { pattern, .. }

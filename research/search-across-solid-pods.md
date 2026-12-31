@@ -132,11 +132,14 @@ search hides the question too, but at a cost that fits very large public collect
 What a mirror costs:
 
 - **Rights that end.** The client cannot undo that the reader has seen something, and neither can a pod
-  today after a plain `GET`. But the client must stop using it. Rule: before an answer cites a
-  resource, the client asks for it again with `If-None-Match`. `304` keeps it. `401`, `403`, `404` and
-  `410` remove it with its index entries and vectors, and the turn is answered again. This costs
-  requests only for the cited resources. A query result carries no `ETag`, so the first check of a
-  resource is a full `GET`, and later ones are short.
+  today after a plain `GET`. But the client must stop using it. Rule: before an answer cites
+  resources, the client asks their pods for them again, by name, with one SPARQL query per pod. The
+  answer has the content of those that the reader may still read. The others go, with their index
+  entries and vectors, and the turn is answered again. A pod that refuses or doesn't answer goes as a
+  whole and is in the coverage report. This costs requests only for the cited resources. The
+  alternative is a `GET` with `If-None-Match` for each resource. It returns less data and suits a
+  server whose SPARQL endpoint doesn't apply the rights of the moment. But it needs one request per
+  resource and a parser for each format, and a query result has no `ETag` to start from.
 - **Terms of use.** If a policy forbids copies, or allows them for one purpose only, the pod
   is asked remotely (option 3) or left out, with a line in the coverage report.
 - **Encrypted pods.** For end-to-end encrypted data the client is the only place that can build an
@@ -243,7 +246,7 @@ pod needs to return only what beats it. The result stays exact and the answers g
 
 1. Candidates are resources and entities with a score and a pod.
 2. The client fetches their neighbourhood (`grounding.rs`) and keeps each triple with its
-   resource, pod and `ETag`.
+   resource and pod.
 3. An exact SPARQL query over the collected evidence decides. If pods answer SPARQL themselves, the
    client sends each its own part and joins the results locally.
 4. **Minimal:** remove every piece of evidence without which the answer still follows. For a query,
@@ -378,7 +381,7 @@ One turn:
    all. Questions with "all", "none" or "how many" need all pods that the cards cannot safely rule out.
 3. Search the mirror. Ask the remote pods at the same time, with a deadline.
 4. Merge, collect the evidence, run the exact query, reason if needed.
-5. Ask again for the cited resources (`If-None-Match`).
+5. Ask again for the cited resources (§4.1).
 6. Write the answer, with a source for each statement (pod and resource) and one line on coverage, such
    as "94 of 100 pods answered, 4 refused, 2 did not answer in time".
 7. If a late pod changes the answer, say so in the next turn.
@@ -400,7 +403,7 @@ instead of absent.
 ### 8.2 Staying up to date
 
 - Notifications of the pod name the changed resource. The client then replaces the triples, text
-  entries and vectors of that resource only. Pods without notifications are checked by `ETag` when a
+  entries and vectors of that resource only. Pods without notifications are copied again when a
   conversation starts.
 - `TextIndex::apply_delta` ignores deletions on purpose, so counts keep including deleted text until
   a rebuild. For a mirror with changing rights that is not enough. Segments per resource (§4.2) solve
@@ -451,7 +454,7 @@ Solid server. Work in `sparq-fedclient` is agreed with whoever extends that crat
 | 1. Signed-in sources | A transport that signs in, with credentials per origin; tokens stay with their origin; the default graph of a Solid endpoint can be chosen | `sparq-fedclient` | A query over two private pods in process returns what the reader may read, and a redirect to another origin carries no token |
 | 2. Coverage report | Optional mode that continues without failed sources and says which; deadline; no value for aggregates and negation if incomplete | `sparq-fedclient` | Each injected fault appears in the report; the default is unchanged |
 | 3. Test bed | 100 generated pods, readers, reference, disclosure log | new test crate, using `sparq-acbench` | Properties A to D are checked for steps 1 and 2 |
-| 4. Mirror | Load the views, keep them current per resource, ask again before citing, drop on refusal | new crate next to `sparq-fedclient` | Property E holds; local results equal the reference |
+| 4. Mirror | Load the views, keep them current per resource, ask again before citing, drop on refusal | new crate `sparq-pod-mirror` | Property E holds; local results equal the reference |
 | 5. Comparable scores | Keyword search with given counts, counts per resource, exact deletion; merge function for keywords and vectors that refuses unequal provenance | `sparq-text`, `sparq-vectors` | Merged ranking equals the ranking of one index on random splits |
 | 6. Conversation | Turn loop over named graphs, planning without pod text, permission for values, citations with pod and resource | `sparq-nlq`, then `sparq-mcp` | Recorded replies pass the question set, including the planted instruction |
 | 7. Inference | Collect schemas, accept axioms by authority, rewrite for remote pods, bounded rounds for recursive rules | `sparq-introspect`, `sparq-reason-ql`, mirror crate | §7.1 is a property test; results equal the closure of the reference |

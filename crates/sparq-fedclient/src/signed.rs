@@ -237,6 +237,16 @@ impl SignedHttp {
         self
     }
 
+    /// This client without [`Storage::default_graph`]. A server that is asked for a default
+    /// graph shows no named graphs, so a query with `GRAPH` finds something only without.
+    pub fn without_default_graphs(&self) -> SignedHttp {
+        let mut http = self.clone();
+        for storage in Arc::make_mut(&mut http.storages) {
+            storage.default_graph = None;
+        }
+        http
+    }
+
     /// The SPARQL endpoint at `url`, with this client as its transport and the same guard.
     pub fn endpoint(&self, url: impl Into<String>) -> Endpoint {
         Endpoint::with_guard(url, Box::new(self.clone()), self.guard.clone())

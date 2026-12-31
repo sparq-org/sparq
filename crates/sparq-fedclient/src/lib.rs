@@ -245,7 +245,10 @@ pub use planner::{select_sources_with_pattern_probes, ProbeSource};
 #[cfg(feature = "federate")]
 pub mod federation;
 #[cfg(feature = "federate")]
-pub use federation::{Answer, Federation, Member, Outcome, PartialAnswer, QueryError};
+pub use federation::{
+    cite, more_data_only_adds, Answer, Cited, CitedRow, Federation, Member, Outcome, PartialAnswer,
+    QueryError,
+};
 
 /// §4.3 — **capability-aware pushdown**: per leaf / FedX exclusive group, build the
 /// MOST PRECISE sub-query a source can answer (projection + common-variable-checked
