@@ -21,7 +21,7 @@ import {
 } from "./builder-model.js";
 import { parseQuery } from "./builder-parse.js";
 import { generateQuery, iriFromText } from "./builder-sparql.js";
-import { mergeSuggestions, pickerEntries } from "./builder-schema.js";
+import { mergeSuggestions, nodeContext, pickerEntries, readShapeProperties, readValueTypes } from "./builder-schema.js";
 import { initialState, reduceBuilder, type BuilderAction, type BuilderState } from "./builder-state.js";
 
 const EX = "http://example.org/";
@@ -277,4 +277,159 @@ test("a typed name is read with the query's prefixes first, and Enter takes it w
   assert.deepEqual(order(`${EX}name`), ["name", "nameOf"]);
   assert.deepEqual(order(`${EX}na`), ["na", "nameOf", "name"]);
   assert.deepEqual(order("ex:"), [""]);
+});
+
+test("boolean keywords ignore case", () => {
+  const read = parseQuery("SELECT * { ?s ?p TrUe FILTER(?s != <urn:s>) }");
+  assert.ok(read.ok);
+  assert.match(generateQuery(read.model).text, /\?s \?p true \./);
+  assert.equal(reasonFor("SELECT * { ?s ?p ?x FILTER(?x = FALSE) }"), "shown");
+});
+
+test("a trailing semicolon can precede a filter or optional", () => {
+  assert.equal(reasonFor("SELECT * { ?s ?p ?x ; FILTER(BOUND(?x)) }"), "shown");
+  assert.equal(reasonFor("SELECT * { ?s ?p ?x ; OPTIONAL { ?s ?q ?y } }"), "shown");
+});
+
+test("the canvas reads escaped IRIs and keeps escaped names distinct from comments", () => {
+  const read = parseQuery(String.raw`PREFIX e: <urn:\u00E9:> SELECT * { ?s e:a\#b <urn:\U0001F600> }`);
+  assert.ok(read.ok);
+  assert.equal(read.comments, false);
+  assert.match(generateQuery(read.model).text, /<urn:é:a#b> <urn:😀>/);
+});
+
+test("typed prefixed names decode local escapes and preserve percent encodings", () => {
+  const prefixes = [{ prefix: "e", iri: "urn:é:" }];
+  assert.equal(iriFromText("e:a\\#b", prefixes), "urn:é:a#b");
+  assert.equal(iriFromText("e:a%23b", prefixes), "urn:é:a%23b");
+});
+
+for (const text of [
+  "PREFIX bad.: <urn:x:> SELECT * { ?s bad.:p ?o }",
+  "PREFIX e: <relative> SELECT * { ?s ?p ?o }",
+  String.raw`SELECT * { ?s ?p "\uD83D\uDE00" }`,
+]) {
+  test(`invalid syntax stays as text: ${text}`, () => {
+    assert.equal(parseQuery(text).ok, false);
+  });
+}
+
+test("a carriage return advances the error line, with or without a line feed", () => {
+  for (const eol of ["\r", "\r\n", "\n"]) {
+    assert.match(reasonFor(`SELECT * {${eol}# comment${eol}BIND(1 AS ?x) }`), /line 3/);
+  }
+});
+
+test("the token limit is independent of trailing whitespace", () => {
+  const start = "SELECT * { " + "?s ?p ?o . ".repeat(249);
+  assert.ok(parseQuery(start + "} # end").ok);
+  for (const suffix of ["}", "} "]) assert.match(reasonFor(start.slice(0, -2) + "; . " + suffix), /too long/);
+});
+
+test("a draft cannot merge branches or reuse an item id for a group", () => {
+  const model = fullModel();
+  const group = model.groups[0];
+  assert.ok(group.kind === "union");
+  for (const branches of [
+    [group.branches[0], group.branches[0]],
+    [group.branches[0], "required"],
+    [group.branches[0], model.nodes[0].id],
+  ]) {
+    const groups: BuilderModel["groups"] = [{ ...group, branches }, model.groups[1]];
+    assert.equal(parseDraft(serializeDraft({ model: { ...model, groups }, text: null })), null);
+  }
+  const groups = [...model.groups, model.groups[1]];
+  assert.equal(parseDraft(serializeDraft({ model: { ...model, groups }, text: null })), null);
+});
+
+test("large numbers and grouped branch filters survive a text edit and reload", () => {
+  const text = 'SELECT ?x { { ?x <urn:p> ?v FILTER(?v > 9007199254740993) } UNION { ?x <urn:q> "x"@fr } } LIMIT 0';
+  const s = run([{ type: "text", text }]);
+  assert.equal(s.unshown, null);
+  const next = initialState(serializeDraft(s));
+  const query = generateQuery(next.model);
+  assert.deepEqual(query.omitted, []);
+  assert.match(query.text, /FILTER\(\?v > 9007199254740993\)\s+\} UNION \{\s+\?x <urn:q> "x"@fr/);
+  assert.match(query.text, /LIMIT 0$/);
+  assert.match(reasonFor(text.replace("LIMIT 0", "LIMIT 9007199254740993")), /limit/i);
+});
+
+test("a cycle and an isolated node avoid an existing position on the canvas", () => {
+  const initial = parseQuery("SELECT * { ?x ?p ?y }");
+  assert.ok(initial.ok);
+  const first = initial.model.nodes[0];
+  const moved = moveNode(initial.model, first.id, { x: 320, y: 40 });
+  const read = parseQuery("SELECT * { ?x ?p ?z . ?z ?p ?x . ?a a <urn:Class> }", moved);
+  assert.ok(read.ok);
+  const [x, z, a] = read.model.nodes;
+  assert.deepEqual([x.x, x.y], [320, 40]);
+  assert.ok(z.x > a.x && z.y > x.y);
+});
+
+test("changing a predicate excludes that link when narrowing the choices", () => {
+  const a = addNode(emptyModel(), { kind: "variable", name: "a" });
+  const link = addLink(a.model, a.id, null, { kind: "iri", iri: "urn:p" });
+  assert.deepEqual(nodeContext(link.model, link.to), { kind: "reached", predicate: "urn:p", from: null });
+  assert.deepEqual(nodeContext(link.model, link.to, { ignoreLink: link.id }), { kind: "any" });
+  const lit = addNode(a.model, { kind: "literal", value: 'a"b', language: "fr" });
+  const context = nodeContext(lit.model, lit.id);
+  assert.ok(context.kind === "constant");
+  assert.equal(context.token, '"a\\"b"@fr');
+});
+
+test("shape rows fill missing fields without overwriting the first name", () => {
+  const iri = (value: string) => ({ type: "uri" as const, value });
+  const literal = (value: string) => ({ type: "literal" as const, value });
+  const path = iri("urn:p");
+  assert.deepEqual(readShapeProperties([
+    { path, name: literal("City") },
+    { path, name: literal("Place"), class: iri("urn:City") },
+    { path: literal("ignored") },
+  ]), [{ path: "urn:p", name: "City", class: "urn:City", datatype: undefined }]);
+  assert.deepEqual(readValueTypes([
+    { dt: iri("urn:d"), lang: literal(""), n: literal("12") },
+    { dt: iri("urn:l"), lang: literal("fr"), n: literal("2") },
+    { lang: literal("en") },
+  ]), [{ datatype: "urn:d", count: 12 }, { datatype: "urn:l", language: "fr", count: 2 }]);
+});
+
+test("a union in a draft needs at least two branches", () => {
+  const model = addGroup(emptyModel(), "union").model;
+  const group = model.groups[0];
+  assert.ok(group.kind === "union");
+  group.branches.pop();
+  assert.equal(parseDraft(serializeDraft({ model, text: null })), null);
+});
+
+test("a prefixed subject may follow the triple dot without spaces", () => {
+  const read = parseQuery("PREFIX e: <urn:e:> SELECT * { ?s ?p ?o.e:a e:b ?c }");
+  assert.ok(read.ok);
+  assert.match(generateQuery(read.model).text, /e:a e:b \?c/);
+});
+
+test("the canvas reads its own prefix with a combining mark", () => {
+  const a = addNode(emptyModel(), { kind: "variable", name: "a" });
+  const typed = addClass(a.model, a.id, "urn:test:Class");
+  const query = generateQuery({ ...typed, prefixes: [{ prefix: "e\u0301", iri: "urn:test:" }] });
+  assert.match(query.text, /a e\u0301:Class/);
+  const read = parseQuery(query.text);
+  assert.ok(read.ok);
+  assert.equal(generateQuery(read.model).text, query.text);
+});
+
+test("a self link does not reapply the class being edited", () => {
+  const a = addNode(emptyModel(), { kind: "variable", name: "a" });
+  const typed = addClass(a.model, a.id, "urn:Person");
+  const loop = addLink(typed, a.id, a.id, { kind: "iri", iri: "urn:knows" });
+  assert.deepEqual(nodeContext(loop.model, a.id, { ignoreClass: true }),
+    { kind: "reached", predicate: "urn:knows", from: null });
+});
+
+test("undo stops at the history limit and redo restores all retained changes", () => {
+  const setLimit = (limit: number): BuilderAction => ({ type: "edit", change: (m) => setOptions(m, { limit }) });
+  let state = run(Array.from({ length: 101 }, (_, i) => setLimit(i)));
+  for (let i = 0; i < 101; i++) state = reduceBuilder(state, { type: "undo" });
+  assert.equal(state.model.limit, 0);
+  for (let i = 0; i < 101; i++) state = reduceBuilder(state, { type: "redo" });
+  assert.equal(state.model.limit, 100);
 });

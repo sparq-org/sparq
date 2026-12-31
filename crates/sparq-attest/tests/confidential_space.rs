@@ -408,3 +408,70 @@ fn key_sets_and_discovery() {
         "OIDC key set is not served over HTTPS"
     );
 }
+
+#[test]
+fn rsa_components_must_be_nonempty_unsigned_integers_in_minimal_form() {
+    for name in ["n", "e"] {
+        for bytes in [&[][..], &[0], &[0, 1]] {
+            let mut key = jwk(KID, &key_a());
+            key[name] = json!(b64(bytes));
+            let set = serde_json::to_vec(&json!({"keys": [key]})).unwrap();
+            assert_eq!(
+                Jwks::from_json(&set).unwrap_err().to_string(),
+                "malformed JSON Web Key",
+                "{name} = {bytes:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn reporting_the_digest_ignores_unrelated_claim_types() {
+    let mut body = claims(AUDIENCE, &[], 1_700_000_000);
+    body["aud"] = json!(42);
+    let token = sign(&key_a(), &header(), &body);
+    assert_eq!(cs::stated_image_digest(token.as_bytes()).unwrap(), DIGEST);
+}
+
+#[test]
+fn digest_reporting_respects_the_token_size_limit() {
+    let mut token = sign(&key_a(), &header(), &claims(AUDIENCE, &[], 1_700_000_000)).into_bytes();
+    token.resize(cs::MAX_TOKEN_BYTES, b'A');
+    assert_eq!(cs::stated_image_digest(&token).unwrap(), DIGEST);
+    token.push(b'A');
+    assert_eq!(
+        cs::stated_image_digest(&token).unwrap_err().0,
+        "attestation token capacity"
+    );
+}
+
+#[test]
+fn look_up_rsa_components_by_key_id() {
+    use ring::signature::RsaPublicKeyComponents;
+    let b = key_b();
+    let set = json!({"keys": [jwk(KID, &key_a()), jwk("b", &b)]});
+    let keys = Jwks::from_json(&serde_json::to_vec(&set).unwrap()).unwrap();
+    let public = RsaPublicKeyComponents::<Vec<u8>>::from(b.public());
+    assert_eq!(
+        keys.rsa_key("b"),
+        Some((public.n.as_slice(), public.e.as_slice()))
+    );
+    assert_eq!(keys.rsa_key("unknown"), None);
+}
+
+#[test]
+fn token_limits_are_inclusive() {
+    let policy = policy();
+    let now = 1_700_000_000;
+    let token = sign(&key_a(), &header(), &claims(AUDIENCE, &[], now));
+    for clock in [(now - 60) * 1000, now * 1000 + policy.max_age_ms] {
+        let (facts, _) = cs::verify_token(token.as_bytes(), &policy, clock).unwrap();
+        assert_eq!(facts.issued_at, now);
+    }
+    assert_eq!(
+        cs::verify_token(&vec![b'x'; cs::MAX_TOKEN_BYTES], &policy, now * 1000)
+            .unwrap_err()
+            .0,
+        "attestation is not a JWT"
+    );
+}

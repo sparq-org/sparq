@@ -95,13 +95,15 @@ default-**on** build feature, but runtime selection "stays EXPLICIT via this var
 operator did not choose)" (`src/main.rs:220-226`; `Cargo.toml:362-366`). A default build
 that is never configured therefore serves the in-memory double, not the engine.
 
-**Rationale, as stated in the code** (`src/store/embedded.rs:14-30`) — three points, none
+**Rationale, as stated in the code** (the module docs of `src/store/embedded.rs`) — three points, none
 of them a performance claim:
 
-1. **Same queries, different transport.** Every query/update is built by the *same*
-   injection-safe builders in `store::sparql` that the HTTP client uses, "VERBATIM, no new
-   query strings", so conformance-equivalence to the HTTP and in-memory impls is trivial:
-   identical SPARQL, identical named-graph model, only the execution path differs.
+1. **Same updates, same named-graph model.** Every update, and every query over many
+   records, is built by the *same* injection-safe builders in `store::sparql` that the HTTP
+   client uses. Lookups of one record or one listing were such queries too. They now read
+   the resource's own graph directly (`store/embedded/record.rs`), because each request
+   makes several of them, and a `/sparql` query some for every resource. Tests hold them to
+   the answers of the queries.
 2. **Named-graph isolation is real here.** The engine's `query`/`update_in_place` support
    `GRAPH <g> { … }` over a single `Graph` holding the default graph plus named graphs
    (graph IRI == resource IRI — the WAC-design model). The code records that the live HTTP

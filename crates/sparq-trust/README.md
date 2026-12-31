@@ -91,6 +91,8 @@ view; `--features trust-graph-did` forwards the DID issuer-key binding (`sq-pfae
   via `with_did_issuer`, `did` feature) **before** trusting its bits. **Fail-closed**: an unsigned / bad-sig / wrong-key / unresolvable-issuer list VC is `Unknown` (deny).
 - **Public-key re-exports** (`public_key_from_hex`, `PublicKey`, `sq-0hu2w`) — downstream crates reach the issuer-key helpers via `sparq-trust` directly, avoiding a separate `sparq-zk` dependency.
 
+Both `audit_invocation` and `justify_status_decision` set `prov:startedAtTime` and `prov:endedAtTime` on the activity to the same UTC `xsd:dateTime`. Without a timestamp they omit both.
+
 ## Honest scope — what this does and does NOT do
 
 - **No privacy / unlinkability / anonymity.** The credential is admitted **in the clear** — the verifier learns the

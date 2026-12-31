@@ -234,16 +234,7 @@ fn parse_live_candidate(source_doi: &str, c: &Value) -> Result<CandidateFinding,
         .and_then(Value::as_str)
         .ok_or("live candidate: missing justification")?
         .to_string();
-    let cited_dois = c
-        .get("cited_dois")
-        .and_then(Value::as_array)
-        .map(|a| {
-            a.iter()
-                .filter_map(Value::as_str)
-                .filter_map(normalise_doi)
-                .collect::<Vec<_>>()
-        })
-        .unwrap_or_default();
+    let cited_dois = super::extract::parse_cited_dois(c)?;
     Ok(CandidateFinding {
         source_doi: source_doi.to_string(),
         verdict,
