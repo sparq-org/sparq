@@ -29,8 +29,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `math:integerQuotient` rounds down for a negative divisor too: `(-7 -2)` gives 3, not 4.
   `math:exponentiation` over integers and decimals binds nothing where there is no finite
   value, such as `(0 -2)`, instead of `"inf"^^xsd:decimal`. `math:rounded` no longer moves
-  a double that lies just below a half or past 2^52. The words `nan`, `inf` and `infinity`
-  are not numbers. `time:day` reads the day of a date with a time zone, and
+  a double that lies just below a half or past 2^52. A literal with the datatype
+  `xsd:double` or `xsd:float` is computed as one also when its text has no exponent, so
+  that `("0.1"^^xsd:double 0.2) math:sum` gives a double. The words `nan`, `inf` and
+  `infinity` are not numbers. `time:day` reads the day of a date with a time zone, and
   `time:timeZone` its time zone. (#2874)
 
 ## [0.2.0] - 2026-12-30
