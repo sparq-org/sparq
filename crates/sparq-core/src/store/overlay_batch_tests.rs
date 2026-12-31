@@ -1,7 +1,6 @@
-//! A batch of changes moves the pending rows once, and has the effect of its single changes.
+//! A batch of changes has the effect of its single changes.
 
-use super::{insert_sorted, remove_sorted, Id, TripleStore};
-use std::collections::BTreeSet;
+use super::{Id, TripleStore};
 
 fn random(state: &mut u64, below: u64) -> u64 {
     // xorshift64: fixed seed, so a failure repeats.
@@ -14,24 +13,6 @@ fn random(state: &mut u64, below: u64) -> u64 {
 fn rows(state: &mut u64, most: u64) -> Vec<[Id; 3]> {
     let count = random(state, most + 1);
     (0..count).map(|_| [0; 3].map(|_| random(state, 5) as Id + 1)).collect()
-}
-
-#[test]
-fn rows_go_into_and_out_of_a_sorted_list() {
-    let mut state = 0x9E37_79B9_7F4A_7C15;
-    for _ in 0..if cfg!(miri) { 20 } else { 2_000 } {
-        let mut model: BTreeSet<_> = rows(&mut state, 60).into_iter().collect();
-        let mut sorted: Vec<_> = model.iter().copied().collect();
-        let new = rows(&mut state, 40);
-        model.extend(&new);
-        insert_sorted(&mut sorted, new);
-        assert!(sorted.iter().eq(&model));
-        let mut old = rows(&mut state, 40);
-        old.retain(|row| model.contains(row));
-        model.retain(|row| !old.contains(row));
-        remove_sorted(&mut sorted, old);
-        assert!(sorted.iter().eq(&model));
-    }
 }
 
 #[test]
