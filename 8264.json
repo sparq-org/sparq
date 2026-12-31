@@ -1,11 +1,11 @@
 {
  "pr": 8264,
- "sha": "5f331c55e15598a42d16cee955474e6219f8873a",
+ "sha": "b57faa917cfd4d6ce0ea0506956509f72494b2ba",
  "title": "feat(gui): ask in plain language with your own model",
  "message": "",
  "thread": "cmsg_01SxfworQBfyevnJT75QXMSGQgwnDCRQ5XWC68w4ZypPqX",
  "joined": "2026-12-31T02:46:58.687892+00:00",
- "hold_from": "2026-12-31T03:06:54.920418+00:00",
+ "hold_from": "2026-12-31T05:06:46.868168+00:00",
  "reruns": 0,
  "built_with": "",
  "fixes_main": "",
