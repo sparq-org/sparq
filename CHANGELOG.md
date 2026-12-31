@@ -239,6 +239,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   keys. Before, a limit was checked only after the whole group had been expanded, so a
   short query over one very common value could use far more memory than its limit allows.
 
+- **sparq-engine:** `xsd:string` writes a double or float of a million or more, or below
+  0.000001, as XPath defines it (`1.0E7`, before `10000000`), and `xsd:dateTime` of an
+  `xsd:date` gives its midnight instead of an error.
+
 - **sparq-engine:** a deadline or a cancelled query now also stops the loops of `FILTER`,
   `BIND`, `ORDER BY` keys, aggregates, `VALUES`, `MINUS`, `OPTIONAL` conditions, update
   templates and result writing.

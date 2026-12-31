@@ -556,7 +556,11 @@ Integer arithmetic, `SUM` and casts to `xsd:integer` are exact up to 128 bits
 (`i128`), so `9223372036854775807 + 1` is `9223372036854775808`. A result of
 integers beyond that is an `xsd:double`. Integer casts truncate toward zero;
 casts beyond 128 bits become expression errors (unbound BIND or projected cells,
-excluded FILTER rows). A longer valid integer is still numeric. `SUBSTR` requires valid integer or derived
+excluded FILTER rows). A longer valid integer is still numeric.
+`xsd:string` of a double or float has plain
+digits from 0.000001 up to below 1000000 (`xsd:string(1.5e2)` is `"150"`) and the
+canonical form otherwise (`"1.0E7"`); `STR` keeps the form of the literal. `xsd:dateTime`
+of an `xsd:date` is its midnight. `SUBSTR` requires valid integer or derived
 integer start/length operands, rejecting decimal, float, double and invalid facets.
 This follows SPARQL's declared integer argument signature; the linked XPath
 `substring` function has a wider numeric signature, so this is an explicit
