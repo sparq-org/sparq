@@ -1,15 +1,14 @@
 {
  "pr": 8123,
- "sha": "316c65cf3c16709b3dab7759201974fe01eb77ad",
+ "sha": "5be0d0591ca50bc6139a9c1130bfcb734e336d8d",
  "title": "feat(cli): import SQLite files",
  "message": "",
  "thread": "cmsg_01SxfworQBfyevnJT75QXMSG2LYD2SXdzvtTkU7UuAqzxS",
  "joined": "2026-12-31T00:15:45.814551+00:00",
- "hold_from": "2026-12-31T04:25:45.771314+00:00",
+ "hold_from": "2026-12-31T05:24:38.352555+00:00",
  "reruns": 0,
  "built_with": "",
  "fixes_main": "",
- "note": "waiting for ci-fast to finish",
- "side_check_ok": "",
- "state": "waiting"
+ "note": "",
+ "side_check_ok": ""
 }
