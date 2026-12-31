@@ -23,10 +23,9 @@
 //! `estimated` is the planner's cardinality estimate (populated on BGP/conjunctive
 //! leaves, `null` elsewhere); `actual` (output rows), `nanos` (wall time) and
 //! `qError` (= max(est/actual, actual/est)) are filled only by the ANALYZE form and
-//! are `null` in the planning-only dry run. On `wasm32` `nanos` reads 0 (no monotonic
-//! clock — the same caveat as the text `explainAnalyze`); row counts and q-errors are
-//! exact. Real per-operator wall times come from the desktop-native
-//! (`explain_native` Tauri command) or server (`explain-format=json`) paths.
+//! are `null` in the planning-only dry run. `nanos` is read from the host's
+//! `performance.now()`. Browsers round that clock, so a short operator can read 0; row
+//! counts and q-errors are exact.
 //!
 //! This module compiles ONLY under the opt-in `explain-json` feature, so the default
 //! (lean) browser bundle carries zero plan-tree code.
@@ -53,8 +52,8 @@ impl Store {
 
     /// STRUCTURED `EXPLAIN ANALYZE` — executes the query (SELECT / ASK only) and
     /// returns the typed plan tree as camelCase JSON with each operator's `actual`
-    /// output rows, wall `nanos` (0 on `wasm32` — no monotonic clock), and `qError`
-    /// (= max(est/actual, actual/est)) filled in.
+    /// output rows, wall `nanos` (from `performance.now()`, which browsers round), and
+    /// `qError` (= max(est/actual, actual/est)) filled in.
     ///
     /// A CONSTRUCT / DESCRIBE / UPDATE query is rejected with a clear error — use
     /// [`explainPlanJson`](Self::explain_plan_json) for the graph-valued forms.

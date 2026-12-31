@@ -144,8 +144,8 @@ export type QueryOutcome =
   // [FABLE-5] sq-ixc3.19 — `tree` is the STRUCTURED plan (the sq-jbqh4 schema contract)
   // when the source can produce one; `plan` keeps the text form (the lean-bundle
   // fallback — exactly one of the two is populated, never a fabricated tree from text).
-  // `source` drives the wall-time honesty note: the in-tab wasm engine reads 0 nanos
-  // (no monotonic clock), only the desktop-native / endpoint sources measure real time.
+  // `source` drives the wall-time honesty note: the in-tab wasm engine reads the
+  // browser's rounded clock, the desktop-native / endpoint sources read an exact one.
   | {
       kind: "explain";
       mode: "explain" | "analyze";
@@ -210,8 +210,8 @@ export interface RunOptions {
   /**
    * [FABLE-5] sq-ixc3.19 — with mode `"explain"`/`"analyze"`, run the explain over the
    * DESKTOP-NATIVE engine (the `explain_native` Tauri command) instead of the in-tab wasm
-   * engine: the only source that measures REAL per-operator wall nanos (wasm reads 0 — no
-   * monotonic clock). Snapshot semantics match federation (`query_service`): the whole
+   * engine, whose per-operator wall nanos are exact (the browser rounds the clock of the wasm
+   * engine). Snapshot semantics match federation (`query_service`): the whole
    * (possibly reasoned) target store crosses as N-Quads. Web builds degrade to a clear
    * error, never a silent wasm fallback mislabelled as native. Ignored for mode `"run"`.
    */
@@ -1406,10 +1406,10 @@ export function EngineProvider({ children }: { children: React.ReactNode }) {
           //
           // [FABLE-5] sq-ixc3.19 — three-way source selection for the plan explorer:
           //   * `native` (desktop only): the `explain_native` Tauri command over an N-Quads
-          //     snapshot of the SAME target store (federation's snapshot semantics) — the one
-          //     source with REAL per-operator wall nanos.
+          //     snapshot of the SAME target store (federation's snapshot semantics), with
+          //     exact per-operator wall nanos.
           //   * structured wasm (`explainPlanJson` / `explainPlanAnalyzeJson`, present in the
-          //     published bundle): the typed tree; exact rows + q-error, nanos read 0 on wasm32.
+          //     published bundle): the typed tree; exact rows + q-error, rounded nanos.
           //     For ANALYZE exactly ONE binding runs — the text and JSON analyze forms would
           //     each execute the query, so calling both would double the measured work.
           //   * text (a lean bundle without the explain-json feature): today's `<pre>` plan.
@@ -1425,7 +1425,7 @@ export function EngineProvider({ children }: { children: React.ReactNode }) {
               outcome = {
                 kind: "error",
                 message:
-                  "Native EXPLAIN runs only in the desktop app — the hosted web build has no native engine. The in-tab EXPLAIN/ANALYZE still works (row counts and q-error are exact; wall times are unmeasured).",
+                  "Native EXPLAIN runs only in the desktop app — the hosted web build has no native engine. The in-tab EXPLAIN/ANALYZE still works (row counts and q-error are exact; the browser rounds wall times).",
               };
             } else {
               outcome = { kind: "explain", mode, plan: "", tree: parsePlanJson(json), source: "native" };

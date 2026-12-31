@@ -2728,15 +2728,9 @@ fn eval_graph_pattern_traced(
             trace::set_est(idx, est);
         }
     }
-    #[cfg(not(target_arch = "wasm32"))]
-    let start = std::time::Instant::now();
+    let timer = trace::Timer::start();
     let r = eval();
-    #[cfg(not(target_arch = "wasm32"))]
-    let nanos = start.elapsed().as_nanos() as u64;
-    // `Instant` is unusable on wasm32-unknown-unknown (it panics): rows only there.
-    #[cfg(target_arch = "wasm32")]
-    let nanos = 0u64;
-    trace::exit(idx, r.as_ref().map_or(0, |b| b.rows.len()), nanos);
+    trace::exit(idx, r.as_ref().map_or(0, |b| b.rows.len()), timer.nanos());
     r
 }
 

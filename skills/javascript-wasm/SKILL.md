@@ -454,7 +454,7 @@ const shapesTurtle = store.parseShaclCompact(
 const plan = raw.explain('PREFIX ex: <http://ex/> SELECT ?n ?a WHERE { ?s ex:name ?n . ?s ex:age ?a }');
 // "EXPLAIN (SELECT) — planning-only dry run; nothing is executed.\n...Plan:\n  ..."
 const trace = raw.explainAnalyze('PREFIX ex: <http://ex/> SELECT ?n WHERE { ?s ex:name ?n }');
-// plan + per-operator output rows (wall times read 0 on wasm32 — no monotonic clock)
+// plan + per-operator output rows (wall times from performance.now())
 ```
 
 **Structured plan tree (`explainPlanJson` / `explainPlanAnalyzeJson`, explain-json bundle
@@ -463,14 +463,14 @@ renders: `sparq-engine`'s `explain_json::PlanNode` as camelCase JSON — per ope
 `{"operator", "estimated", "actual", "nanos", "qError", "children"}` (the sq-jbqh4 schema
 contract, identical to the server's `Accept: application/x-sparq-explain+json` response).
 The dry-run form populates only `estimated`; the analyze form (SELECT/ASK only) fills
-`actual` rows and `qError` = max(est/actual, actual/est) exactly — `nanos` still reads 0 on
-wasm32 (the same no-monotonic-clock caveat as `explainAnalyze`; real per-operator wall
-times come from the desktop-native or server paths). `@sparq/client` exports the matching
+`actual` rows and `qError` = max(est/actual, actual/est) exactly. `nanos` comes from
+`performance.now()`, which browsers round, so a short operator can read 0 (exact
+per-operator wall times come from the desktop-native or server paths). `@sparq/client` exports the matching
 `PlanNode` type + the `parsePlanJson` defensive parse.
 
 ```js
 const tree = JSON.parse(raw.explainPlanAnalyzeJson('SELECT ?n WHERE { ?s <http://ex/name> ?n }'));
-// { operator: "...", estimated: ..., actual: ..., nanos: 0, qError: ..., children: [...] }
+// { operator: "...", estimated: ..., actual: ..., nanos: ..., qError: ..., children: [...] }
 ```
 
 **SHACL validation (`SparqStore.validate`, shipped by default).** `validate(data, shapes, format?)` validates an RDF **data graph** against a SHACL **shapes graph** and returns a typed `ValidationReport` (the JSON the wasm binding emits, parsed for you). It runs `sparq-shacl`'s SHACL Core + SHACL-SPARQL (`sh:sparql`) engine inside wasm — a drop-in for `rdf-validate-shacl`. It is **stateless** (does not consult the store's own triples). `format` defaults to `'turtle'` and accepts the same set as `fromString`.
@@ -543,7 +543,7 @@ const store = Store.load('<a> <b> <c> .', 'ntriples');
 - **Browser gzip truncation.** Browsers silently truncate **multi-member gzip** to the first member; `fromCompressed` uses `node:zlib` in Node (loops members) and `DecompressionStream` in the browser (single-member only). Multi-frame **zstd** decodes fully everywhere via fzstd. fzstd cannot decode zstd **dictionary** frames — for those supply a dict-capable decoder via `SparqDictionaryClient`'s `decodeWithDictionary` hook.
 - **Lifetime.** Call `.free()` (or use `using`) to release wasm linear memory; the store and any held cursors must not be used afterward. wasm32 caps linear memory at 4 GB (a real tab is happier under ~2 GB): ~30 M triples raw, ~75 M with `compressed`.
 - **Raw `Store` budget knobs are wasm-portable only.** `askWithMaxRows` bounds the working set by row count; the engine's wall-clock deadline budget is native-only (`std::time::Instant` is unusable on wasm32).
-- **`explainAnalyze` wall times read 0 on wasm32.** There is no monotonic clock in the wasm bundle, so the per-operator trace reports 0 for every wall time; the per-operator **row counts are exact**. `explainAnalyze` executes the query (SELECT/ASK only) — CONSTRUCT/DESCRIBE/UPDATE are rejected; use `explain` (a non-executing dry run that accepts every query form) for those.
+- **`explainAnalyze` wall times are rounded by the browser.** They come from `performance.now()`, so a short operator can read 0; the per-operator **row counts are exact**. A lean build (without `explain-json`) has no clock and reports 0 for every wall time. `explainAnalyze` executes the query (SELECT/ASK only) — CONSTRUCT/DESCRIBE/UPDATE are rejected; use `explain` (a non-executing dry run that accepts every query form) for those.
 - **Bundle size.** `build:wasm` and `build:wasm:node` use the workspace `release-wasm` profile with `crates/sparq-wasm/npm.toml` to optimise the query engine, JSON-LD, SHACL and pattern parsing for size. Storage and join kernels keep their workspace settings. The `wasm-opt` level comes from `[package.metadata.wasm-pack.profile.custom]` in the crate's `Cargo.toml`; wasm-pack ignores the `release` block for `--profile release-wasm`. Run `node --test test/wasm-budget.test.mjs` from `js/` after `npm run build` to check both shipped engines against the Solid Suite SDK budget, raw and gzipped. The separate `wasm_bundle_bytes` ratchet measures the lean Cargo artifact before wasm-bindgen and wasm-opt.
 - **Benchmarking the bundle vs the JS/WASM ecosystem (sq-hmd7l.17).** `bench/wasm-compare/run.sh --bundle-only` is the DETERMINISTIC shipped-bundle-bytes comparison vs the pinned `oxigraph` npm artifact (the one wasm metric that can be canonical without a quiet box); `bench/wasm-compare/browser/` holds the per-phase browser harness (sq-3ul2n.1: Chromium/Firefox/WebKit + Node, shipped bundle only) and `compare.mjs`, the cross-library latency comparison (sparq vs oxigraph-npm vs N3.js+quadstore) on the same oracle-checked workload — no latency row without row-count agreement. Competitor packages are gather-only installs; first-read gap record `research/gap-wasm-2026-07.md`.
 

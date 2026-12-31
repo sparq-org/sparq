@@ -46,6 +46,9 @@ digest = ["dep:md-5", "dep:sha1", "dep:sha2"]
 # already in the sparq-wasm dependency graph. No effect on native builds; off by default so
 # the lean wasm bundle is unchanged.
 wasm-volatile-builtins = ["dep:js-sys", "dep:getrandom"]
+# The times of EXPLAIN ANALYZE on wasm32, from the host's `performance.now()`. Without it
+# they are 0 there. No effect on native builds.
+wasm-trace-clock = ["dep:js-sys"]
 # Detached graph-result guest support: deterministic collision-free
 # template nodes and anonymous parser labels; this feature is off by default.
 deterministic-blank-nodes = ["spargebra/sparq-deterministic-blank-nodes"]
@@ -470,9 +473,10 @@ regex = { version = "1", optional = true }
 [target.'cfg(all(not(target_arch = "wasm32"), not(target_os = "zkvm")))'.dependencies]
 uuid = { version = "1", features = ["v4"] }
 
-# The `wasm-volatile-builtins` clock and entropy sources (see [features]).
+# The clocks and the entropy source of `wasm-volatile-builtins` and `wasm-trace-clock`.
 [target.'cfg(target_arch = "wasm32")'.dependencies]
-js-sys = { version = "0.3", optional = true }
+# `wasm-trace-clock` imports the clock through the `wasm_bindgen` that js-sys passes on.
+js-sys = { version = "0.3.99", optional = true }
 getrandom = { version = "0.3", optional = true, features = ["wasm_js"] }
 
 [dev-dependencies]

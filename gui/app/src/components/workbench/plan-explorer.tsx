@@ -7,7 +7,8 @@
 // Three plan sources, one schema (the sq-jbqh4 `PlanNode` contract), rendered by the shared
 // `PlanTree`:
 //   * IN-TAB — the live workspace store's wasm engine (`run(query, {mode})`, the same canonical
-//     EXPLAIN path as the Query tool). Exact rows + q-error; wall times unmeasured on wasm32.
+//     EXPLAIN path as the Query tool). Exact rows + q-error; wall times from the
+//     browser's rounded clock.
 //   * NATIVE (desktop only) — the `explain_native` Tauri command over an N-Quads snapshot of the
 //     same store: the one source with REAL per-operator wall nanos.
 //   * ENDPOINT — a remote sparq-server (`Accept: application/x-sparq-explain+json`), degrading
@@ -216,7 +217,7 @@ function QueryPlan({ active }: { active: boolean }) {
             variant="outline"
             disabled={!engineReady || state.kind === "running"}
             onClick={() => void runLocal("analyze", false)}
-            title="Execute over the live in-tab store and trace per-operator rows + q-error (wall times unmeasured in wasm)"
+            title="Execute over the live in-tab store and trace per-operator rows + q-error and time"
             data-plan-analyze
           >
             <Activity className="size-3.5" aria-hidden />

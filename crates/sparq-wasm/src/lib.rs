@@ -518,10 +518,11 @@ impl Store {
     /// only) and appends a per-operator execution trace — output row count per
     /// operator, plus totals — after the plan. The returned string matches the
     /// Rust API (`sparq_engine::explain_analyze`) and the HTTP `explain=analyze`
-    /// response. Wall times read 0 on `wasm32` (no monotonic clock — `Instant` is
-    /// unusable there); the row counts are exact. A CONSTRUCT / DESCRIBE / UPDATE
-    /// query is rejected with a clear error — use [`explain`](Self::explain) for
-    /// the graph-valued forms.
+    /// response. The wall times come from the host's `performance.now()`, which
+    /// browsers round; a build without the feature `explain-json` has no clock and
+    /// reports 0. The row counts are exact. A CONSTRUCT / DESCRIBE / UPDATE query is
+    /// rejected with a clear error — use [`explain`](Self::explain) for the
+    /// graph-valued forms.
     #[wasm_bindgen(js_name = explainAnalyze)]
     pub fn explain_analyze(&self, sparql: &str) -> Result<String, JsError> {
         sparq_engine::explain_analyze(&self.graph, sparql).map_err(|e| JsError::new(&e))

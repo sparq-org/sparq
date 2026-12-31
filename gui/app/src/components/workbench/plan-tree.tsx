@@ -10,8 +10,8 @@
 // thresholds, hot path, honest formatting) lives in lib/plan-view.ts where it is
 // unit-tested; this file is the thin renderer.
 //
-// HONESTY: a wasm ANALYZE reads 0 wall nanos (no monotonic clock on wasm32) — those render
-// as "—" with an explicit note, never as "0 ns"; the tree itself is never synthesised from
+// HONESTY: the in-tab engine reads the browser's clock, which is rounded. A time of 0 is too
+// short for it and renders as "—" with an explicit note, never as "0 ns"; the tree itself is never synthesised from
 // the text plan (a text-only source renders as text, upstream).
 
 import * as React from "react";
@@ -54,7 +54,7 @@ export interface PlanTreeProps {
   analyzed: boolean;
   /**
    * Where the plan came from — drives the wall-time honesty note: `wasm` ANALYZE times
-   * read 0 (unmeasured), only `native` / `endpoint` measure real per-operator time.
+   * come from the browser's rounded clock, `native` / `endpoint` times from an exact one.
    */
   source?: "wasm" | "native" | "endpoint" | "federated";
 }
@@ -97,8 +97,8 @@ export function PlanTree({ tree, analyzed, source }: PlanTreeProps) {
     });
   }, [hotPath]);
 
-  // A wasm ANALYZE cannot measure wall time — say so rather than showing a column of "—"
-  // with no explanation (and never render "0 ns").
+  // A wasm ANALYZE reads the browser's rounded clock — say so rather than showing "—" for
+  // the short operators with no explanation (and never render "0 ns").
   const wasmTimeNote = analyzed && source === "wasm";
 
   return (
@@ -126,9 +126,9 @@ export function PlanTree({ tree, analyzed, source }: PlanTreeProps) {
       </div>
       {wasmTimeNote && (
         <p className="border-b border-border px-3 py-1.5 text-[11px] text-muted-foreground" data-plan-time-note>
-          Wall times are unmeasured in the in-tab engine (wasm has no monotonic clock) — row
-          counts and q-error are exact. Use the desktop app&apos;s native ANALYZE or a server
-          endpoint for real per-operator times.
+          The browser rounds its clock, so times are approximate and &ldquo;—&rdquo; means too
+          short to measure. Row counts and q-error are exact. The desktop app&apos;s native
+          ANALYZE and server endpoints measure exact times.
         </p>
       )}
       <ul role="tree" aria-label="Query plan operators" className="py-1">

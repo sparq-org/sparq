@@ -3,8 +3,8 @@
 // Everything a rendered operator row derives from the typed EXPLAIN tree (the sq-jbqh4
 // `PlanNode` schema contract, `@sparq/client`) lives here so it is unit-testable with the
 // gui/app node test runner: q-error severity bucketing (the heat scale), the hot-operator
-// path (jump-to-hot + auto-expand), honest number formatting (a wasm ANALYZE reads 0 wall
-// nanos — "unmeasured", never "free"), and the plan summary line. The React tree component
+// path (jump-to-hot + auto-expand), honest number formatting (0 wall nanos from the
+// browser's rounded clock mean "too short to measure", never "free"), and the plan summary line. The React tree component
 // (components/workbench/plan-tree.tsx) is a thin renderer over these.
 
 import type { PlanNode } from "@sparq/client";
@@ -75,7 +75,7 @@ export function planNodeId(path: number[]): string {
 
 /**
  * Format an operator's wall time. `null` (not analyzed) and `0` both render as `"—"`:
- * a 0 from the in-tab wasm engine means UNMEASURED (no monotonic clock on wasm32), and
+ * a 0 from the in-tab wasm engine is too short for the browser's rounded clock, and
  * claiming "0 ns" would misread as "free". Real (positive) nanos scale to the readable
  * unit. The panel-level source note explains WHY times may be absent.
  */

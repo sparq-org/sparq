@@ -433,7 +433,8 @@ worse in either direction). `PlanNode::to_json()` emits a hand-written JSON proj
 N worst-by-wall-time analyzed plans (`record` / `push` / `slowest` / `to_json`) for an ops slow-query
 view; `slowest_with_time` adds when each was pushed. Honest boundaries: only BGP nodes carry an estimate (the only operators the planner sizes);
 q-error is `None` when either count is zero or a value join stopped at its cap.
-`nanos` are always zero on wasm32.
+On wasm32 `nanos` come from the host's `performance.now()` with the feature `wasm-trace-clock`
+(browsers round that clock) and are zero without it.
 
 Under the same `explain-json` feature, `plan.to_mermaid()` and `plan.to_dot()` return
 standalone Mermaid flowchart and Graphviz DOT source, respectively (no new dependencies).
