@@ -581,6 +581,9 @@ builds. Build it from source with `npm run build` in `js/zk-exact`.
   session of the person and send its `carrier`. `verify(request, presentation)` returns `answer`
   and any `select`, `graph`, `conditions` and `pseudonym`, or throws. `openReplayStore(name)` is a
   durable store in SQLite or IndexedDB. Your own store needs one method `accept`.
+- On a memory-constrained client, `openVerifier({ store, maxPending: 1 })` allows one outstanding
+  worker call on that verifier. Excess calls reject locally with `Busy` before posting. Wait for
+  capacity before retrying. The optional positive safe integer limits concurrent calls, not bytes.
 - As holder, `openHolder()`, then `present(carrier, options)` with `origin`, `issuers` or
   `trustList`, `credentials` in dataset order, `minRegistry`, `releaseAt` and an asynchronous
   `consent({ request, answer })`. The promise settles in the second `releaseAt` in every case.
