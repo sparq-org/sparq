@@ -1,0 +1,14 @@
+{
+ "pr": 8424,
+ "sha": "a797e14c99f9ea087253997953a5ea98d4279f85",
+ "title": "test(core): compare directory identities on Unix only (#8424)",
+ "message": "A test of the per-graph fold expected a new identity for the folded directory. The test helper reads identities on Unix only, so the comparison failed on Windows. The folded content is still checked on both systems.\n\nThe release tag moves to this commit.\n",
+ "thread": "",
+ "joined": "2026-12-31T08:00:18.551188+00:00",
+ "hold_from": "2026-12-31T08:00:18.551188+00:00",
+ "reruns": 0,
+ "built_with": "",
+ "fixes_main": "1",
+ "note": "",
+ "side_check_ok": ""
+}
