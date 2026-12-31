@@ -587,6 +587,20 @@ fn a_context_that_loads_itself_is_an_error_except_to_define_a_term() {
         let context = format!(r#"{{"p": {{"@id": "ex:p", "@context": {scoped}}}}}"#);
         assert_eq!(read(&context), Ok(true), "{context}");
     }
+
+    // Each document of a circle is asked for once.
+    struct Circle(std::cell::Cell<usize>);
+    impl DocumentLoader for Circle {
+        fn load_document(&self, url: &str) -> Result<RemoteDocument, JsonLdError> {
+            self.0.set(self.0.get() + 1);
+            let next = if url.ends_with('a') { "b" } else { "a" };
+            Ok(RemoteDocument::new(format!(r#"{{"@context": "{next}"}}"#), url))
+        }
+    }
+    let loader = Circle(Default::default());
+    let context = Json::Str("http://c.example/a".into());
+    let read = ActiveContext::new(None).process(&context, None, &loader, &JsonLdOptions::default());
+    assert_eq!((read.unwrap_err().code(), loader.0.get()), (JsonLdErrorCode::ContextOverflow, 2));
 }
 
 #[test]

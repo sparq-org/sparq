@@ -297,11 +297,13 @@ pub(crate) fn process_inner(
         if let Json::Str(iri) = context {
             let resolved = env.resolve(iri)?;
             // 5.2.2: skip a context already loaded when not re-validating.
-            if !env.validate_scoped && env.remote_contexts.contains(&resolved) {
+            let recurs = env.remote_contexts.contains(&resolved);
+            if recurs && !env.validate_scoped {
                 continue;
             }
-            // 5.2.3: recursion guard.
-            if env.remote_contexts.len() >= MAX_REMOTE_CONTEXTS {
+            // 5.2.3: recursion guard. A context inside itself would come back to this point for
+            // ever, so it need not be loaded again to find out.
+            if recurs || env.remote_contexts.len() >= MAX_REMOTE_CONTEXTS {
                 return Err(JsonLdError::new(E::ContextOverflow));
             }
             env.remote_contexts.push(resolved.clone());

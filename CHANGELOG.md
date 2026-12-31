@@ -35,6 +35,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   it. It reads language maps, which it refused, and leaves out `@direction` and `@included`. A JSON
   literal or a second entry for `@type` is an error there, and compaction puts no value without a
   language tag or an index into a map.
+- **sparq-jsonld:** a context document that loads itself is an error (`context overflow`), as the
+  specification asks. It was read as an empty context, and the data that used its terms was lost.
+- **sparq-jsonld:** framing with `"@default": []` writes an empty array. It wrote an array with an
+  empty node, which other processors read as a blank node.
 
 ## [0.2.0] - 2026-12-30
 
