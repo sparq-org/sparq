@@ -1,0 +1,14 @@
+{
+ "pr": 8377,
+ "sha": "9b3a4b226208e2fc3a610862963b731ffdba0b7e",
+ "title": "fix(reason): draw the OWL 2 RL conclusions that some ontologies missed",
+ "message": "",
+ "thread": "cmsg_01SxfworQBfyevnJT75QXMSG71WpuZrJZ52kpFLFf7DRoX",
+ "joined": "2026-12-31T04:46:49.313098+00:00",
+ "hold_from": "2026-12-31T04:46:49.313098+00:00",
+ "reruns": 0,
+ "built_with": "",
+ "fixes_main": "",
+ "note": "",
+ "side_check_ok": ""
+}
