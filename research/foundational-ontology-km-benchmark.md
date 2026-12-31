@@ -310,7 +310,8 @@ tasks", and report that verdict if true. The convergent reasons:
   `research/dogfooding-sparq-knowledge-graph.md` §3.2) found structure priors are **no-ops
   on plain triple sets** and fire only on the gUFO/ontology-rich slice — but there the
   **per-seed variance was on the order of the mean** (the effect was *not statistically
-  firm*), and type-constrained negatives **depress** the gUFO result (REJECTED, default off).
+  firm*), and type-constrained negatives **depress** the gUFO result (REJECTED, default off;
+  corrected on 2026-12-31: only when all entities are ranked, see the notes there).
   The brief's "sign-unstable / not robustly positive" framing is consistent with this
   recorded verdict. Metric 2's pre-registered expectation is therefore **the null**: a
   gUFO/FO closure prior is adopted **only if** `PairedDelta.significant_at(k)` clears on a

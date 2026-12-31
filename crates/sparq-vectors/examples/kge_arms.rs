@@ -135,9 +135,11 @@ fn run() -> Result<(), String> {
     };
     let (graph, counts) = reduce(&args)?;
     let mut cfg = EvalConfig::small(0);
-    if args.uniform {
-        cfg.train.sampling = SamplingMode::Unconstrained;
-    }
+    cfg.train.sampling = if args.uniform {
+        SamplingMode::Unconstrained
+    } else {
+        SamplingMode::TypeConstrained
+    };
     cfg.train.epochs = args.epochs.unwrap_or(cfg.train.epochs);
     cfg.train.dim = args.dim.unwrap_or(cfg.train.dim);
     cfg.train.l2 = args.l2.unwrap_or(cfg.train.l2);
@@ -159,10 +161,11 @@ fn run() -> Result<(), String> {
                             let _ = writeln!(
                                 text,
                                 "{{\"arm\": {name:?}, \"seed\": {seed}, \"queries\": {}, \
-                                 \"mrr\": {}, \"all_candidates\": {}, \"ruled_out\": {}}}",
+                                 \"mrr\": {}, \"all_candidates\": {}, \"right_type\": {}, \"ruled_out\": {}}}",
                                 run.masked.queries,
                                 run.masked.mrr,
                                 run.all_candidates.mrr,
+                                run.right_type.mrr,
                                 run.ruled_out,
                             );
                         }

@@ -904,7 +904,8 @@ outside it) and serves no exact answer.
    (`Unconstrained` / `TypeConstrained`) is the **on/off ablation switch** (design §6.B) — a harness
    measures Hits@k/MRR both ways on the same seed. **No benchmark numbers exist; none are claimed.**
    A model that saw only samples of the right type does not know that an entity of another type is
-   wrong, and may rank it first. Remove such candidates before ranking, or use `Unconstrained`.
+   wrong, and may rank it first. Remove such candidates before ranking, or use `Unconstrained`
+   (which `EvalConfig::small` does).
 
 ```rust,ignore
 # // cargo build -p sparq-vectors --features structure
@@ -988,12 +989,17 @@ let ttl = synthetic_relational_ttl(400, /*seed*/ 42);   // or your own KG text
 let template = EvalConfig::small(13);                    // ComplEx by default
 let cells = run_ablation_multiseed(&ttl, "turtle", template, &[1,2,3,4,5])?;  // [(F,F),(F,T),(T,F),(T,T)]
 for c in &cells {
-    println!("closure={} type-neg={} MRR={:.4}+/-{:.4}",
-        c.closure, c.type_constrained, c.metrics.mrr.mean, c.metrics.mrr.std);
+    println!("closure={} type-neg={} MRR={:.4}+/-{:.4}, among the right type {:.4}",
+        c.closure, c.type_constrained, c.metrics.mrr.mean, c.metrics.mrr.std, c.right_type.mrr.mean);
 }
 # Ok::<(), String>(())
 // A delta smaller than the combined spread of the two cells is NOT yet evidence.
 ```
+
+`metrics` ranks all entities. `right_type` ranks only those with a type that the relation has at that
+end, taken from the closed training graph. Judge type-constrained negatives by `right_type` (paired:
+`type_neg_right_type_mrr`): among all entities they look bad, because that model never saw an
+entity of another type as a wrong answer.
 
 **Read the effect off the PAIRED delta, not the unpaired means (sq-4891y).** Comparing two cells'
 `mean ± std` and eyeballing the gap is the *unpaired* view — needlessly noisy, because the four cells
@@ -1038,8 +1044,8 @@ subset), on a **canonical machine**, under the **asymmetric model**, with **mult
 under more general ones. Each arm is a Turtle document with `rdfs:subClassOf` and
 `owl:disjointWith` axioms; an empty one is the baseline. All arms and seeds share the split, the
 entities to rank and the rule for the negative samples. An `ArmRun` has the metrics with all
-candidates, those without the candidates that the disjoint classes rule out, and the share that
-they rule out. `RankedPart::Valid` ranks the validation part, for choosing settings. An arm that
+candidates, with those of the right type, and without the candidates that the disjoint classes rule
+out, and the share that they rule out. `RankedPart::Valid` ranks the validation part, for choosing settings. An arm that
 contradicts the graph is an error.
 
 ```rust,ignore

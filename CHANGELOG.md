@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- **sparq-vectors:** `EvalConfig::small` trains with negative samples of any type. With samples of
+  the right type only, the model put entities of the wrong type first (#8040). The runners of the
+  ablation also rank among the entities of the right type: `AblationCell::right_type`,
+  `MultiSeedCell::right_type`, `ArmRun::right_type` and `PairedAblation::type_neg_right_type_mrr`.
+
 ## [0.2.0] - 2026-12-30
 
 ### Added

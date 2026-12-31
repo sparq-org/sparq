@@ -342,7 +342,8 @@ pub enum SamplingMode {
     /// predicate's domain types, tail corruptions to its range types (the ablation **on** arm).
     ///
     /// The model then never learns that an entity of another type is a wrong answer, and may rank
-    /// it first. Use this mode where something else removes such candidates.
+    /// it first. Use this mode where something else removes such candidates, and measure it with
+    /// `AblationCell::right_type`.
     TypeConstrained,
 }
 

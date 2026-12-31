@@ -571,6 +571,11 @@ pkg:SupersedesShape a sh:NodeShape ; sh:targetClass pkg:Technique ;
   ablation gives no reason for or against closing before vectorising. Type-constrained negatives
   still do worse. The harness also closed the graph before it split off the test triples, which
   matters under OWL rules; both are fixed (#3247).
+  **Correction, 2026-12-31:** type-constrained negatives do worse only when the harness ranks all
+  entities. A model that never saw an entity of the wrong type as a wrong answer puts many of them
+  first. Among the entities of the right type they do slightly better than uniform ones on the gUFO
+  slice, and equally well on this knowledge graph (#8040). The default stays off: uniform negatives
+  fit both rankings.
 - **Wiring gap.** None of nlq / introspect / grounding / vector structure features
   are exposed via CLI or HTTP — today an agent dogfooding the KG embeds the Rust
   crates in-process or drives raw SPARQL over the HTTP endpoint. The

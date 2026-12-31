@@ -39,6 +39,10 @@
 //! [`ModelKind`](crate::train::ModelKind) on [`EvalConfig::train`]; it is the same for all four
 //! cells of a single run so the deltas isolate the prior.
 //!
+//! Read the negative-sampling axis off [`AblationCell::right_type`]. A model that saw only samples
+//! of the right type has never learned that an entity of another type is a wrong answer, so
+//! a ranking of all entities says nothing about how well it tells those of the right type apart.
+//!
 //! # The gUFO-prior axis (wired, default OFF) — kern/ufo-priors
 //!
 //! The gUFO-prior axis ([`AblationCell::gufo_prior`], toggled by [`EvalConfig::gufo_prior`]) is now
@@ -327,6 +331,9 @@ pub struct AblationCell {
     pub quoted_terms: bool,
     /// Filtered metrics over the test split for this cell.
     pub metrics: Metrics,
+    /// The same ranking, but only entities with a type that the relation has at that end are
+    /// candidates. The types come from the closed training graph for all cells.
+    pub right_type: Metrics,
     /// Long-tail breakdown for this cell.
     pub long_tail: LongTail,
     /// The trainer's loss curve for this cell (non-canonical learning signal).
@@ -346,7 +353,7 @@ fn filtered_rank(
     splits: &Splits,
     triple: [Id; 3],
     side: Side,
-    ufo_mask: Option<&UfoMask>,
+    left_out: Option<LeftOut>,
 ) -> Option<u32> {
     let [h, r, t] = triple;
     // The held-out true score must be computable.
@@ -374,15 +381,9 @@ fn filtered_rank(
         if splits.is_true(&cand) {
             continue;
         }
-        // kern/ufo-priors: the gUFO-prior serve-time hard mask (only under
-        // `EvalConfig::gufo_prior`, else `None` and this arm is byte-identical to the baseline).
-        // Drops a candidate whose type is PROVABLY disjoint from the relation's declared
-        // domain/range class — answer-safe (see `UfoMask::provably_excluded`; the held-out
-        // answer was already skipped above, so it can never be masked).
-        if let Some(mask) = ufo_mask {
-            if mask.provably_excluded(r, side, c) {
-                continue;
-            }
+        // The held-out answer was skipped above, so nothing can leave it out.
+        if left_out.is_some_and(|left_out| left_out(r, side, c)) {
+            continue;
         }
         let Some(cs) = model.score(cand[0], cand[1], cand[2]) else {
             continue; // candidate not scorable (no row) → cannot outrank
@@ -411,6 +412,9 @@ enum Side {
     Tail,
 }
 
+/// Says which entities are no candidates for an end of a relation.
+type LeftOut<'a> = &'a dyn Fn(Id, Side, Id) -> bool;
+
 /// Accumulate filtered metrics (and the long-tail split) over a test set. For each test triple we
 /// run both a head- and a tail-ranking query; each contributes to the overall metrics and to the
 /// head/tail bucket chosen by the **answer** entity's train-frequency. The ranking pool + filter
@@ -422,7 +426,7 @@ fn evaluate(
     model: &TrainedModel,
     splits: &Splits,
     long_tail_threshold: u32,
-    ufo_mask: Option<&UfoMask>,
+    left_out: Option<LeftOut>,
 ) -> (Metrics, LongTail) {
     let mut acc = MetricAcc::default();
     let mut head_acc = MetricAcc::default();
@@ -430,7 +434,7 @@ fn evaluate(
 
     for &triple in &splits.test {
         for side in [Side::Head, Side::Tail] {
-            if let Some(rank) = filtered_rank(model, splits, triple, side, ufo_mask) {
+            if let Some(rank) = filtered_rank(model, splits, triple, side, left_out) {
                 acc.add(rank);
                 let answer = match side {
                     Side::Head => triple[0],
@@ -519,10 +523,11 @@ pub struct EvalConfig {
 }
 
 impl EvalConfig {
-    /// A small, work-box-sized preset.
+    /// A small, work-box-sized preset. Its negative samples have any type, because the metrics
+    /// rank all entities.
     pub fn small(seed: u64) -> EvalConfig {
         EvalConfig {
-            train: TrainConfig::small(crate::structure::SamplingMode::TypeConstrained, seed),
+            train: TrainConfig::small(crate::structure::SamplingMode::Unconstrained, seed),
             profile: Profile::Rdfs,
             train_frac: 0.8,
             valid_frac: 0.1,
@@ -673,6 +678,7 @@ pub fn run_ablation(
     // One split for all four cells: they are tested on the same triples.
     let held_out = HeldOut::new(&base_dict, &base_triples, &cfg, cfg.split_seed);
     let splits = &held_out.splits;
+    let signatures = TypeConstraints::mine(&held_out.closed_train);
 
     let mut cells = Vec::with_capacity(4);
     for closure in [false, true] {
@@ -706,8 +712,16 @@ pub fn run_ablation(
             let (model, report) = train(train_graph, &train_tc, tcfg);
 
             // Rank over the FULL entity pool and filter against ALL splits (filtered protocol).
-            let (metrics, long_tail) =
-                evaluate(&model, splits, cfg.long_tail_threshold, ufo_mask.as_ref());
+            let masked = |r, side, c| {
+                ufo_mask
+                    .as_ref()
+                    .is_some_and(|mask| mask.provably_excluded(r, side, c))
+            };
+            let measure = |left_out| evaluate(&model, splits, cfg.long_tail_threshold, left_out);
+            let (metrics, long_tail) = measure(Some(&masked));
+            let (right_type, _) = measure(Some(&|r, side, c| {
+                masked(r, side, c) || !has_right_type(&signatures, r, side, c)
+            }));
 
             cells.push(AblationCell {
                 closure,
@@ -719,6 +733,7 @@ pub fn run_ablation(
                 // is the instrument that measures the axis.
                 quoted_terms: tcfg.term_scope == TermScope::Embeddable,
                 metrics,
+                right_type,
                 long_tail,
                 report,
             });
@@ -781,6 +796,8 @@ pub struct MultiSeedCell {
     pub type_constrained: bool,
     /// The overall-test metric aggregate over seeds.
     pub metrics: CellStats,
+    /// The aggregate of [`AblationCell::right_type`].
+    pub right_type: CellStats,
     /// The long-tail (rare-answer) aggregate over seeds.
     pub tail: CellStats,
     /// The head (frequent-answer) aggregate over seeds.
@@ -855,8 +872,12 @@ pub struct PairedAblation {
     /// closure-materialised types most plausibly help cold/rare entities.
     pub closure_mrr_tail: PairedDelta,
     /// Paired MRR delta of the **type-constrained-negatives** axis, averaged over the two closure
-    /// settings (the other P0 prior, reported for completeness).
+    /// settings (the other P0 prior, reported for completeness). Among all entities, a training
+    /// with samples of the right type only is at a disadvantage: see `type_neg_right_type_mrr`.
     pub type_neg_mrr: PairedDelta,
+    /// The same delta for [`AblationCell::right_type`]: do these samples help to tell the entities
+    /// of the right type apart?
+    pub type_neg_right_type_mrr: PairedDelta,
 }
 
 /// Run the 2×2 ablation once per seed in `seeds` and aggregate each cell's metrics to a mean ± std.
@@ -905,6 +926,7 @@ pub fn run_ablation_multiseed(
                 closure,
                 type_constrained,
                 metrics: samples[ci].overall.finish(),
+                right_type: samples[ci].right_type.finish(),
                 tail: samples[ci].tail.finish(),
                 head: samples[ci].head.finish(),
             }
@@ -938,6 +960,7 @@ pub fn run_ablation_multiseed_paired(
     let mut closure_overall: Vec<f64> = Vec::with_capacity(seeds.len());
     let mut closure_tail: Vec<f64> = Vec::with_capacity(seeds.len());
     let mut type_neg_overall: Vec<f64> = Vec::with_capacity(seeds.len());
+    let mut type_neg_right_type: Vec<f64> = Vec::with_capacity(seeds.len());
 
     for (si, &seed) in seeds.iter().enumerate() {
         let mut cfg = template;
@@ -950,11 +973,13 @@ pub fn run_ablation_multiseed_paired(
         // Fixed order: 0=(C off,N unif) 1=(C off,N type) 2=(C on,N unif) 3=(C on,N type).
         let m = |i: usize| cells[i].metrics.mrr;
         let mt = |i: usize| cells[i].long_tail.tail.mrr;
+        let mr = |i: usize| cells[i].right_type.mrr;
         // Closure axis = on − off, averaged over the two negative settings (paired within seed).
         closure_overall.push(0.5 * ((m(2) - m(0)) + (m(3) - m(1))));
         closure_tail.push(0.5 * ((mt(2) - mt(0)) + (mt(3) - mt(1))));
         // Type-negative axis = type − unif, averaged over the two closure settings.
         type_neg_overall.push(0.5 * ((m(1) - m(0)) + (m(3) - m(2))));
+        type_neg_right_type.push(0.5 * ((mr(1) - mr(0)) + (mr(3) - mr(2))));
 
         for (ci, cell) in cells.iter().enumerate() {
             if si == 0 {
@@ -971,6 +996,7 @@ pub fn run_ablation_multiseed_paired(
                 closure,
                 type_constrained,
                 metrics: samples[ci].overall.finish(),
+                right_type: samples[ci].right_type.finish(),
                 tail: samples[ci].tail.finish(),
                 head: samples[ci].head.finish(),
             }
@@ -982,6 +1008,7 @@ pub fn run_ablation_multiseed_paired(
         closure_mrr: PairedDelta::of(&closure_overall),
         closure_mrr_tail: PairedDelta::of(&closure_tail),
         type_neg_mrr: PairedDelta::of(&type_neg_overall),
+        type_neg_right_type_mrr: PairedDelta::of(&type_neg_right_type),
     })
 }
 
@@ -1365,6 +1392,7 @@ pub fn run_quoted_ablation(
 #[derive(Default)]
 struct CellSamples {
     overall: BucketSamples,
+    right_type: BucketSamples,
     head: BucketSamples,
     tail: BucketSamples,
 }
@@ -1372,6 +1400,7 @@ struct CellSamples {
 impl CellSamples {
     fn push(&mut self, cell: &AblationCell) {
         self.overall.push(&cell.metrics);
+        self.right_type.push(&cell.right_type);
         self.head.push(&cell.long_tail.head);
         self.tail.push(&cell.long_tail.tail);
     }
@@ -1497,6 +1526,9 @@ pub struct ArmRun {
     /// Every wrong entity is a candidate. This shows what the entailed types do as training
     /// triples.
     pub all_candidates: Metrics,
+    /// Only entities with a type that the relation has at that end are candidates. The types come
+    /// from the graph without the overlay, so all arms rank the same ones.
+    pub right_type: Metrics,
     /// Without the candidates that the disjoint classes of the arm rule out.
     pub masked: Metrics,
     /// The share of the candidates that they rule out.
@@ -1567,12 +1599,21 @@ pub fn run_arms(
             runs.push(ArmRun {
                 seed,
                 all_candidates: measure(None),
-                masked: measure(Some(&mask)),
+                right_type: measure(Some(&|r, side, c| !has_right_type(&signatures, r, side, c))),
+                masked: measure(Some(&|r, side, c| mask.provably_excluded(r, side, c))),
                 ruled_out: mask.share_ruled_out(&held_out.splits),
             });
         }
     }
     Ok(runs)
+}
+
+/// Does `entity` have a type that `relation` has at this end?
+fn has_right_type(constraints: &TypeConstraints, relation: Id, side: Side, entity: Id) -> bool {
+    match side {
+        Side::Head => constraints.admissible_subject(relation, entity),
+        Side::Tail => constraints.admissible_object(relation, entity),
+    }
 }
 
 /// The types of `graph`, with the domains and ranges that the graph without an overlay has.
@@ -2144,7 +2185,7 @@ pub fn synthetic_rdf12_ttl(n_entities: usize, seed: u64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::structure::close_for_vectorise;
+    use crate::structure::{close_for_vectorise, SamplingMode};
 
     fn small_graph() -> Graph {
         let ttl = synthetic_gufo_ttl(40, 1);
@@ -2284,6 +2325,43 @@ mod tests {
         @prefix owl: <http://www.w3.org/2002/07/owl#> .\n\
         @prefix rdfs: <http://www.w3.org/2000/01/rdf-schema#> .\n";
 
+    #[test]
+    fn samples_of_the_right_type_are_judged_among_entities_of_that_type() {
+        let template = EvalConfig::small(0);
+        assert_eq!(template.train.sampling, SamplingMode::Unconstrained);
+        let r = run_ablation_multiseed_paired(&workers_and_tools(), "turtle", template, &[1, 2, 3]);
+        let r = r.unwrap();
+        for c in &r.cells {
+            assert_eq!(c.right_type.queries.mean, c.metrics.queries.mean);
+            let gain = c.right_type.mrr.mean - c.metrics.mrr.mean;
+            // Fewer candidates can only help. Tools never came up as wrong answers for a worker,
+            // so without them the ranking gets much better.
+            assert!(gain >= 0.0);
+            assert_eq!(gain > 0.1, c.type_constrained, "{c:?}");
+        }
+        let (all, right) = (r.type_neg_mrr.mean, r.type_neg_right_type_mrr.mean);
+        assert!(all < -0.1 && right > all + 0.1, "{all} {right}");
+    }
+
+    #[test]
+    fn the_right_type_depends_on_the_end_of_the_relation() {
+        let (dict, triples) = Graph::parse_to_triples(&workers_and_tools(), "turtle").unwrap();
+        let held_out = HeldOut::new(&dict, &triples, &EvalConfig::small(0), 1);
+        let signatures = TypeConstraints::mine(&held_out.closed_train);
+        let id = |name: &str| dict.lookup(&iri(&format!("http://ex/{name}")));
+        for (relation, side, worker, tool) in [
+            ("owns", Side::Head, true, false),
+            ("owns", Side::Tail, false, true),
+            ("knows", Side::Head, true, false),
+            ("knows", Side::Tail, true, false),
+        ] {
+            for (entity, fits) in [("w3", worker), ("t3", tool), ("Worker", false)] {
+                let found = has_right_type(&signatures, id(relation), side, id(entity));
+                assert_eq!(found, fits, "{relation} {entity}");
+            }
+        }
+    }
+
     /// Both classes under one root, and nothing else that a run may use.
     fn one_root() -> String {
         format!(
@@ -2305,11 +2383,12 @@ mod tests {
         let mut cfg = EvalConfig::small(0);
         cfg.train.epochs = 5;
         for (a, b) in arms[0].iter().zip(&arms[1]) {
-            // The fourth cell of the matrix: closure and type-constrained negatives.
+            // The third cell of the matrix: closure and negatives of any type.
             cfg.train.seed = a.seed;
             cfg.split_seed = a.seed ^ 0xF00D;
-            let cell = &run_ablation(&workers_and_tools(), "turtle", cfg).unwrap()[3];
+            let cell = &run_ablation(&workers_and_tools(), "turtle", cfg).unwrap()[2];
             assert_metrics_bit_equal(&a.all_candidates, &cell.metrics, "the matrix");
+            assert_metrics_bit_equal(&a.right_type, &cell.right_type, "the right type");
             assert_metrics_bit_equal(&a.all_candidates, &b.all_candidates, "the other arm");
             // Without disjoint classes there is nothing to rule out.
             assert_metrics_bit_equal(&a.all_candidates, &a.masked, "the mask");

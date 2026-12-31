@@ -91,6 +91,10 @@ fn main() {
             c.tail.mrr.std,
             c.tail.hits10.mean,
         );
+        println!(
+            "    among the entities of the right type: MRR={:.4}+/-{:.4} H@10={:.4}",
+            c.right_type.mrr.mean, c.right_type.mrr.std, c.right_type.hits10.mean,
+        );
     };
 
     let run_slice = |name: &str, ttl: &str| {
@@ -172,14 +176,19 @@ fn main() {
                     dt.se,
                     dt.significant_at(1.0),
                 );
-                let dn = &r.type_neg_mrr;
-                println!(
-                    "  PAIRED type-neg: delta={:.4}  std={:.4}  se={:.4}  [sig@1se={}]",
-                    dn.mean,
-                    dn.std,
-                    dn.se,
-                    dn.significant_at(1.0),
-                );
+                for (candidates, dn) in [
+                    ("all", &r.type_neg_mrr),
+                    ("right type", &r.type_neg_right_type_mrr),
+                ] {
+                    println!(
+                        "  PAIRED type-neg: delta={:.4}  std={:.4}  se={:.4}  [sig@1se={}]  \
+                         (candidates: {candidates})",
+                        dn.mean,
+                        dn.std,
+                        dn.se,
+                        dn.significant_at(1.0),
+                    );
+                }
                 println!(
                     "  (read: a positive PAIRED delta clearing 2*se is the firm-up bar; the paired \
                      std should be << the unpaired sum-of-std.)"
