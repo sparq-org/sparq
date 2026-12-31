@@ -1,15 +1,14 @@
 {
  "pr": 8120,
- "sha": "68cb8bec9cb5d9075771384f1cd1fccb85b37b4c",
+ "sha": "0685df627665a60a2e554ea1cfa56d5dcda2e561",
  "title": "fix(release): publish an SBOM for the Solid server binary",
  "message": "",
  "thread": "cmsg_01SxfworQBfyevnJT75QXMSGFcdXWassgvMbi3iYi4z9Ni",
  "joined": "2026-12-30T23:53:01.900688+00:00",
- "hold_from": "2026-12-30T23:53:01.900688+00:00",
+ "hold_from": "2026-12-31T00:05:30.680441+00:00",
  "reruns": 0,
  "built_with": "",
  "fixes_main": "",
- "note": "waiting for ci-fast to finish",
- "side_check_ok": "",
- "state": "waiting"
+ "note": "",
+ "side_check_ok": ""
 }
