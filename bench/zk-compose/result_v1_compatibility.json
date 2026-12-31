@@ -5,17 +5,17 @@
     "note": "Earlier GPT-6 comparison over superseded Noir bytes (older compose_core/src/lib.nr, no version-4 files). Kept for history only; it is not the measurement bound to source_files."
   },
   "measured_source": {
-    "source_commit": "af993908f50198fd011af7be0d8f29e18d3ba731",
-    "source_tree": "e8780540748bd7d923e04c4104ea0ac393abf0c7",
-    "observed_at_utc": "2026-12-31T02:44:32Z",
+    "source_commit": "2c7bbb22990c6dbe24d4780a23978b1269a358fa",
+    "source_tree": "9ca1234af981e5c806e7af903c9c1fcb300e21fc",
+    "observed_at_utc": "2026-12-31T02:52:12Z",
     "platform": "Linux x86_64",
     "canonical": false,
     "tool_executable_sha256": {
       "nargo": "0852cd5631ac5ca25f744f25c931e3cff16351d9bcdbfb03cebb48a4494a0fe3",
       "bb": "d7621dfb151f55c23fb04bf274f366a6a1e0516b85a3cf0ae9165a9952509793"
     },
-    "job_sha256": "40c439b8c4b1f74be378c7494a80beed59f41d834552fb2059ab9f9b1523c838",
-    "independent_handoff_sha256": "1280d636080f9ae532917b73be03a8b31d4361a7e0d10f3e8f09b5a6644a413e"
+    "job_sha256": "c66c2941763ecbc4d95cd43662e7f46cef993d89d3583c35ba900a7f5c52840a",
+    "independent_handoff_sha256": "a823dadf4bfe8d9ff254d121d53a9df180e677758cf022604624be1bcb61addc"
   },
   "measurement_method": "At measured_source, two independent runs from clean git archives of source_commit compiled every listed member with the pinned nargo, hashed the ACIR bytecode, ABI and artifact, measured `bb gates -s ultra_honk` and, for the v1 members, regenerated the noir-recursive verification key (bench/zk-compose/scripts/remeasure_result_evidence.py). The two runs agreed on every circuit size, ACIR, ABI, key and gate log hash; every v1 ACIR, ABI and key equalled its baseline record. The compiled artifact embeds its checkout path, so artifact_sha256 is kept as recorded. The two-run agreement was checked outside the repository and cannot be reproduced from it alone: job_sha256 and independent_handoff_sha256 identify the job manifest and the second run's output, which are retained outside the repository, and that output includes path-dependent artifact hashes, so a rerun will not reproduce its digest.",
   "limitations": "Non-canonical: measured on a shared work box, not a dedicated machine; future CI replays are still required. Static compile, circuit size and key identity only; no timing, soundness or external-audit claim. source_files, not source_commit, binds the Noir bytes.",
@@ -89,6 +89,7 @@
     "zk/compose/join_eq_v2dl_na16_nb16/src/main.nr": "8ecf71991946c2b702aa20c4112f2e67cc68a2d5ab06954aa213b82164cb9176",
     "zk/compose/n3_k1_n16_r2_p2_c1_m4_v4/src/main.nr": "6a6fac9ce860c5b7d87c9bed10be85c957ad0d1d6da8fbfc52d97718beb3bbcd",
     "zk/compose/n3_k1_n16_r2_p3_c1_m4_v4_o4/src/main.nr": "2c144463325d19f84a51824d2574c00bd78b37b4c91ee98f6c765f20c02c790e",
+    "zk/compose/n3_k1_n16_r4_p3_c1_m8_v4/src/main.nr": "9a6892cb8da7d941abf12430127acec1e3da7e0013856f15d3511be3dbc8eac9",
     "zk/compose/path_reach_d2_k1_n16/src/main.nr": "9c3ee9067922b3bda087b7c16dfe8558c6c4be6e25fa6615de79eb8f03db6ec6",
     "zk/compose/path_reach_d4_k1_n16/src/main.nr": "7d4ee47c79a2dfd97e1a23b0192d94ff5ad65a77b1981fe6ef2f314693bad5dc",
     "zk/compose/path_reach_d4_k2_n16/src/main.nr": "248b22018630687e409ad23e3c49634f413a9c71077c2d736f466c62d375dc65",
