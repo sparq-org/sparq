@@ -43,25 +43,32 @@ def inventory(root: Path) -> dict[str, bool]:
 def compile_sum(root: Path) -> bool:
     """Fresh output paths prevent stale bytecode from satisfying the check."""
     with TemporaryDirectory() as directory:
-        programs = Path(directory) / "Programs"
-        for part in ("Source", "Schedules", "Bytecode", "Public-Input"):
-            (programs / part).mkdir(parents=True)
-        source = programs / "Source" / f"{PROGRAM}.mpc"
-        source.write_text(SOURCE, encoding="ascii")
-        # -F specifies usable bits, not a field modulus or a sparq encoding.
-        subprocess.run(
-            [sys.executable, "-B", str(root.resolve() / "compile.py"), "-F", "64", str(source)],
-            cwd=directory,
-            stdin=subprocess.DEVNULL,
-            stdout=sys.stderr,
-            timeout=60,
-            check=True,
-        )
-        outputs = (
-            programs / "Schedules" / f"{PROGRAM}.sch",
-            programs / "Bytecode" / f"{PROGRAM}-0.bc",
-        )
-        return all(path.is_file() and path.stat().st_size > 0 for path in outputs)
+        return compile_in(root, Path(directory))
+
+
+def compile_in(root: Path, directory: Path) -> bool:
+    """Compile in a caller-owned fresh directory, refusing existing Programs."""
+    directory = directory.resolve()
+    (directory / "Programs").mkdir()
+    programs = Path(directory) / "Programs"
+    for part in ("Source", "Schedules", "Bytecode", "Public-Input"):
+        (programs / part).mkdir(parents=True)
+    source = programs / "Source" / f"{PROGRAM}.mpc"
+    source.write_text(SOURCE, encoding="ascii")
+    # -F specifies usable bits, not a field modulus or a sparq encoding.
+    subprocess.run(
+        [sys.executable, "-B", str(root.resolve() / "compile.py"), "-F", "64", str(source)],
+        cwd=directory,
+        stdin=subprocess.DEVNULL,
+        stdout=sys.stderr,
+        timeout=60,
+        check=True,
+    )
+    outputs = (
+        programs / "Schedules" / f"{PROGRAM}.sch",
+        programs / "Bytecode" / f"{PROGRAM}-0.bc",
+    )
+    return all(path.is_file() and path.stat().st_size > 0 for path in outputs)
 
 
 def main() -> int:
