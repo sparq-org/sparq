@@ -48,7 +48,7 @@ def checked_batch(batch, stream):
     remaining = expected_batch(batch)
     rows = []
     for line in stream:
-        name, unit, value, *counts = line.rstrip("\n").split("\t")
+        name, unit, value, *counts = line.removesuffix("\n").removesuffix("\r").split("\t")
         if name not in remaining:
             raise ValueError(f"unexpected or duplicate measurement: {name}")
         expected_unit, count = remaining.pop(name)

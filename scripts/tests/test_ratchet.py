@@ -18,6 +18,14 @@ with patch.object(sys, "path", [str(SCRIPTS), *sys.path]):
 
 
 class RatchetTest(unittest.TestCase):
+    def test_only_manifest_files_mark_crates(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "other").mkdir()
+            (root / "crate").mkdir()
+            (root / "crate/Cargo.toml").touch()
+            self.assertEqual(ratchet.crates_on_disk(root), ["crate"])
+
     def test_strict_direction_and_equality(self):
         for direction, better, worse in [(ratchet.FLOOR, 6, 4), (ratchet.CEILING, 4, 6)]:
             with self.subTest(direction=direction):

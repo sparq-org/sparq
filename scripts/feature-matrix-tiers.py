@@ -282,7 +282,7 @@ def _feature_in_test_cfg(node: _CfgNode, feature: str) -> bool:
     return _mentions_feature(node, feature) and _has_test_predicate(node)
 
 
-def _feature_adjacent_to_test_attr(content: str, feature: str) -> bool:
+def _feature_adjacent_to_test_attr(content: str, feature: str, safe: Optional[str] = None) -> bool:
     """Return True if #[cfg(feature = "F")] and #[test] appear adjacent in source.
 
     Detects the b-direct pattern: a feature-gated #[test] function in src/ where
@@ -298,21 +298,20 @@ def _feature_adjacent_to_test_attr(content: str, feature: str) -> bool:
     """
     escaped = re.escape(feature)
     cfg_pat = re.compile(
-        r'#\s*\[?\s*cfg\s*\(\s*feature\s*=\s*"' + escaped + r'"\s*\)'
+        r'#\s*\[\s*cfg\s*\(\s*feature\s*=\s*"' + escaped + r'"\s*\)'
     )
-    test_pat = re.compile(r"#\s*\[?\s*test\s*\]")
-    lines = content.splitlines()
-    cfg_lines: List[int] = []
-    test_lines: List[int] = []
-    for i, line in enumerate(lines):
-        if cfg_pat.search(line):
-            cfg_lines.append(i)
-        if test_pat.search(line):
-            test_lines.append(i)
+    if safe is None:
+        safe = _sanitize_for_cfg_scan(content)
+    test_lines = [safe.count("\n", 0, m.start())
+                  for m in re.finditer(r"#\s*\[\s*test\s*\]", safe)]
+    if not test_lines:
+        return False
     # Adjacent within 3 lines (covers #[cfg(...)] then #[test] then fn body)
-    for ci in cfg_lines:
-        for ti in test_lines:
-            if abs(ci - ti) <= 3:
+    for m in cfg_pat.finditer(content):
+        if safe[m.start()] == "#":
+            first = safe.count("\n", 0, m.start())
+            last = safe.count("\n", 0, m.end())
+            if any(first - 3 <= ti <= last + 3 for ti in test_lines):
                 return True
     return False
 
@@ -322,7 +321,7 @@ def _feature_adjacent_to_test_attr(content: str, feature: str) -> bool:
 # ---------------------------------------------------------------------------
 
 # Pattern to find the start of cfg / cfg_attr attributes (inner and outer form).
-_CFG_START_RE = re.compile(r"#!?\[cfg(?:_attr)?\s*\(")
+_CFG_START_RE = re.compile(r"#\s*!?\s*\[\s*cfg(?:_attr)?\s*\(")
 
 def _sanitize_for_cfg_scan(content: str) -> str:
     """Prepare Rust source content for safe cfg-expression extraction.
@@ -417,7 +416,7 @@ def _sanitize_for_cfg_scan(content: str) -> str:
     return "".join(safe)
 
 
-def _extract_cfg_expressions(content: str) -> List[str]:
+def _extract_cfg_expressions(content: str, safe: Optional[str] = None) -> List[str]:
     """Extract all cfg predicate strings from Rust source file content.
 
     For ``#[cfg(...)]`` / ``#![cfg(...)]``: returns the inner content.
@@ -436,7 +435,8 @@ def _extract_cfg_expressions(content: str) -> List[str]:
     Raises ParseError if a balanced-paren extraction or arg split fails.
     """
     # _sanitize_for_cfg_scan preserves string length (no chars removed).
-    safe = _sanitize_for_cfg_scan(content)
+    if safe is None:
+        safe = _sanitize_for_cfg_scan(content)
     assert len(safe) == len(content), "sanitize must preserve string length"
 
     results: List[str] = []
@@ -608,7 +608,8 @@ def _classify_feature_in_src_files(
         for fpath in rust_files:
             try:
                 content = fpath.read_text(encoding="utf-8", errors="replace")
-                exprs = _extract_cfg_expressions(content)
+                safe = _sanitize_for_cfg_scan(content)
+                exprs = _extract_cfg_expressions(content, safe)
             except (OSError, ParseError) as exc:
                 msg = "error reading/scanning {}: {}".format(fpath, exc)
                 if fail_open:
@@ -647,7 +648,7 @@ def _classify_feature_in_src_files(
                     )
             # (b) b-direct form 2: #[cfg(feature = "F")] adjacent to #[test]
             # (checked per file after scanning all cfg expressions)
-            if _feature_adjacent_to_test_attr(content, feature):
+            if _feature_adjacent_to_test_attr(content, feature, safe):
                 return LegClassification(
                     sensitive=True,
                     reasons=[
@@ -840,7 +841,7 @@ def cmd_enforce(legs: List[dict]) -> int:
         features = _features_from_leg(leg)
         declared_tier = str(leg.get("tier", "test") or "test").strip()
         tier_reason = leg.get("tier-reason", "") or ""
-        test_reason = str(leg.get("test-reason", "") or "").strip()
+        test_reason = leg.get("test-reason")
         test_flag = bool(leg.get("test", True))
 
         clf = classify_leg(_crate_dir(crate), features)
@@ -857,7 +858,7 @@ def cmd_enforce(legs: List[dict]) -> int:
             for f in features:
                 if (crate, f) not in feature_has_test_leg:
                     feature_has_test_leg[(crate, f)] = False
-                if test_reason:
+                if isinstance(test_reason, str) and test_reason.strip():
                     test_reason_exempt[(crate, f)] = test_reason
 
         # Invariant (1): tier: check + sensitive + no override => VIOLATION
@@ -914,7 +915,7 @@ def cmd_report_unlegged(legs: List[dict]) -> None:
     legged: set = set()
     for leg in legs:
         for f in _features_from_leg(leg):
-            legged.add(f)
+            legged.add((leg["crate"], f))
 
     # Scan Cargo.tomls for declared features
     if not CRATES_DIR.is_dir():
@@ -945,7 +946,7 @@ def cmd_report_unlegged(legs: List[dict]) -> None:
                 fname = m.group(1)
                 if fname == "default":
                     continue
-                if fname in legged:
+                if (cargo_toml.parent.name, fname) in legged:
                     continue
                 if fname in SCOPE_ALLOWLIST:
                     continue

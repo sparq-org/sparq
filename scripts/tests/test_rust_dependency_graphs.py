@@ -112,6 +112,15 @@ class GraphCoverage(unittest.TestCase):
         self.assertIn(Path("zk/sparql-evaluator/methods/guest-mpc-input/member5.cdx.json"), paths)
         self.assertIn(Path("proof-methods/member6.cdx.json"), paths)
 
+    def test_metadata_must_resolve_every_member(self):
+        responses = self.metadata()
+        data = json.loads(responses[0])
+        data["workspace_members"].append("absent")
+        responses[0] = json.dumps(data)
+        with patch.object(gate.subprocess, "check_output", side_effect=responses):
+            with self.assertRaisesRegex(ValueError, "incomplete workspace"):
+                gate.sbom_paths(self.root)
+
     def test_root_sboms_cannot_mask_missing_guest_sbom(self):
         for missing in (2, 3, 4, 5):
             with self.subTest(missing=missing):
@@ -291,6 +300,7 @@ class GraphCoverage(unittest.TestCase):
                 # Without a name for everything there is nothing to compare.
                 ("vet", vet.replace("2 unvetted", "3 unvetted"), []), ("vet", vet + "ERROR x\n", []),
                 ("vet", "Violations Found!\n", []), ("vet", "", []), ("fetch", "error: no network\n", []),
+                ("fetch", stale + "error: no network\n", []),
                 ("deny-integrity", deny + "error: failed to fetch\n", []), ("deny-integrity", "", []),
                 ("deny-integrity", deny + "error[banned]: crate is banned\n", []),
                 ("deny-integrity", deny + "2026-01-01 [ERROR] no config\n", [])):
@@ -324,6 +334,7 @@ class GraphCoverage(unittest.TestCase):
 
         stale = "error: cannot update the lock file x because --locked was passed to prevent this\n"
         for reasons, code in [({"proof-methods": stale}, 1), ({"proof-methods": "error: no network\n"}, 2),
+                              ({"proof-methods": stale + "error: no network\n"}, 2),
                               ({"proof-methods": stale, "bench/ac": "error: no network\n"}, 2),
                               ({"proof-methods": "error: no network\n", "bench/ac": stale}, 2)]:
             def refuse(args, **kwargs):

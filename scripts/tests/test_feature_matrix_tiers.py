@@ -26,6 +26,9 @@
 from __future__ import annotations
 
 import importlib.util
+import io
+from contextlib import redirect_stdout
+from unittest.mock import patch
 import os
 import stat
 import sys
@@ -656,6 +659,19 @@ class TestCrossCrateFeatureNameCollision(unittest.TestCase):
             "A test:false leg carrying a written test-reason: must pass invariant (2).",
         )
 
+    def test_boolean_is_not_a_written_reason(self):
+        self.assertEqual(self._run({"test-reason": True}), 1)
+
+    def test_unlegged_report_is_crate_local(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            crate = Path(tmp) / "b"
+            crate.mkdir()
+            (crate / "Cargo.toml").write_text('[features]\nshared = []\n')
+            output = io.StringIO()
+            with patch.object(det, "CRATES_DIR", Path(tmp)), redirect_stdout(output):
+                det.cmd_report_unlegged([{"crate": "a", "features": "shared"}])
+            self.assertIn("b/shared", output.getvalue())
+
     def test_blank_test_reason_does_not_exempt_the_leg(self):
         """An empty/whitespace test-reason: is not a justification."""
         self.assertNotEqual(
@@ -779,6 +795,15 @@ class TestNonSensitive(unittest.TestCase):
 class TestBDirectPattern(unittest.TestCase):
     """Acceptance criterion (i): cfg(all(test, feature)) in src/ => SENSITIVE."""
 
+    def test_adjacent_attributes_must_be_code(self):
+        live = '#[cfg(feature = "a")]\n#[test]\nfn f() {}\n'
+        for source, expected in ((live, True), ('const S: &str = r#"\n' + live + '"#;', False),
+                                 ("/*\n" + live + "*/", False),
+                                 ('# [cfg(\nfeature = "a"\n)]\n#[test]\nfn f() {}', True)):
+            with self.subTest(source=source), tempfile.TemporaryDirectory() as tmp:
+                root = _make_crate(tmp, src_files={"lib.rs": source})
+                self.assertEqual(det.classify_leg(root, ["a"]).sensitive, expected)
+
     def test_all_test_feature_in_src_sensitive(self):
         """#[cfg(all(test, feature = "my-feature"))] in src/lib.rs => sensitive."""
         with tempfile.TemporaryDirectory() as tmp:
@@ -840,6 +865,10 @@ class TestCfgExtraction(unittest.TestCase):
             exprs,
             ['feature = "vector-r"', 'not(feature = "quoted-triples")'],
         )
+
+    def test_spaced_inner_cfg(self):
+        content = '#! [ cfg (not(feature = "foo")) ]\r\n'
+        self.assertEqual(det._extract_cfg_expressions(content), ['not(feature = "foo")'])
 
     def test_extract_inner_cfg(self):
         content = '#![cfg(feature = "foo")]\nfn f() {}\n'

@@ -307,8 +307,12 @@ def load_valid_legs(path):
             or not isinstance(leg.get("name"), str)
             or not isinstance(leg.get("crate"), str)
             or not isinstance(leg.get("features"), str)
+            or not isinstance(leg.get("test"), bool)
         ):
             _report_error(f"valid-legs file {path!r} carries a malformed leg: {leg!r}")
+            return None
+        if leg["name"] in valid:
+            _report_error(f"valid-legs file {path!r} repeats leg {leg['name']!r}")
             return None
         valid[leg["name"]] = leg
     return valid
@@ -372,8 +376,9 @@ def post_check_run(repo, head_sha, name, group, leg, failed_step, details_url, f
     check_name = f"opt-in {name}"
     if failed_step is None:
         conclusion, title = "success", "leg passed"
+        steps = "build/test/clippy" if leg["test"] else "build/clippy"
         summary = (
-            f"build/test/clippy green for `-p {leg['crate']} --features "
+            f"{steps} green for `-p {leg['crate']} --features "
             f"{leg['features']}` (grouped leg — ran inside feature-matrix group "
             f"`{group}`; posted by the trusted reporter job)."
         )
