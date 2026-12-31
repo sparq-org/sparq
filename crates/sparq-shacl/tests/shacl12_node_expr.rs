@@ -1034,3 +1034,29 @@ fn declared_functions_cannot_compete_with_other_calls() {
         ints(&[3])
     );
 }
+
+#[test]
+fn a_single_predicate_must_identify_one_function_even_without_annotations() {
+    for (key, call) in [
+        ("ex:key", "ex:key 3"),
+        ("shnex:count", "shnex:count (1 2)"),
+        ("sh:path", "sh:path ex:p"),
+        ("sparql:abs", "sparql:abs (-3)"),
+        ("ex:echo", "ex:echo (3)"),
+        ("shnex:nodes", "shnex:nodes (1 2); shnex:limit 1"),
+    ] {
+        for annotation in ["", "; rdfs:comment 'annotated'"] {
+            let shapes = graph(&format!(
+                "{FUNCTIONS}
+                 ex:other a sh:NamedParameterExpressionFunction;
+                     sh:parameter [sh:path {key}; sh:keyParameter true];
+                     sh:bodyExpression 42 .
+                 ex:Decl ex:expr [{call}{annotation}] ."
+            ));
+            assert!(
+                run(&graph(""), &shapes, &Scope::default()).is_err(),
+                "{call}{annotation}"
+            );
+        }
+    }
+}

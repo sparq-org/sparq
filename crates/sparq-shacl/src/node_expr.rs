@@ -274,7 +274,7 @@ fn parse_blank_node_expr(g: &GraphView, model: &ShapesModel, node: &Term) -> Opt
     if properties.is_empty() {
         return Some(NodeExpr::List(Vec::new()));
     }
-    if properties.len() > 1 && is_ambiguous(g, &properties) {
+    if is_ambiguous(g, &properties) {
         return None;
     }
     // Intersection / union: a SHACL list of member node expressions
@@ -356,12 +356,14 @@ const OTHER_PARAMETERS: [&str; 5] = ["desc", "else", "focusNode", "nodes", "then
 /// meaning would depend on which one is read first. `limit` and `offset` go together.
 fn is_ambiguous(g: &GraphView, properties: &[(Term, Term)]) -> bool {
     let mut seen = FxHashSet::default();
-    let mut other = FxHashMap::default();
+    let mut counts = FxHashMap::default();
     let mut calls = 0usize;
     for (predicate, _) in properties {
         let Term::NamedNode(p) = predicate else {
             continue;
         };
+        // A declared key may collide with a built-in predicate too.
+        *counts.entry(predicate).or_default() += 1;
         let iri = p.as_str();
         let legacy = iri.strip_prefix(crate::model::SH);
         if iri.starts_with(SPARQL) || matches!(legacy, Some("select" | "sparqlExpr")) {
@@ -379,8 +381,6 @@ fn is_ambiguous(g: &GraphView, properties: &[(Term, Term)]) -> bool {
             if KEYS.contains(&name) {
                 calls += 1;
             }
-        } else {
-            *other.entry(predicate).or_default() += 1;
         }
     }
     if seen.contains("limit") && seen.contains("offset") {
@@ -393,7 +393,7 @@ fn is_ambiguous(g: &GraphView, properties: &[(Term, Term)]) -> bool {
     {
         return true;
     }
-    calls > 1 || (!other.is_empty() && func::conflicting_calls(g, &other, calls == 1))
+    calls > 1 || func::conflicting_calls(g, &counts, calls == 1)
 }
 
 /// The input/start node expression of a path / filter expression, defaulting to

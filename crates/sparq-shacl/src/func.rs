@@ -451,44 +451,54 @@ fn is_key(g: &GraphView, parameter: &Term) -> bool {
         == Some(true)
 }
 
-/// Check only predicates left over after recognizing the built-ins. Unknown
-/// predicates may annotate the call, but a declared function is another call.
+/// Even one predicate can identify multiple functions. Find named function
+/// declarations through the parameter path index so an ordinary built-in
+/// call need not scan the declarations in the shapes graph.
 pub(super) fn conflicting_calls(
     g: &GraphView,
     properties: &rustc_hash::FxHashMap<&Term, usize>,
     mut has_call: bool,
 ) -> bool {
     let list_class = NamedNode::new_unchecked(sh("ListParameterExpressionFunction")).into();
-    for (&predicate, &count) in properties {
-        if g.has_type(predicate, &sh("SPARQLFunction")) || g.is_instance_of(predicate, &list_class)
-        {
-            if has_call || count > 1 {
-                return true;
-            }
-            has_call = true;
-        }
-    }
-    // Multiple distinct key parameters may name the same function.
     let named_class = NamedNode::new_unchecked(sh("NamedParameterExpressionFunction")).into();
-    for function in g.instances_of(&named_class) {
-        let mut matches = false;
-        let mut repeated = false;
-        for p in g.objects(&function, &sh("parameter")) {
-            if let Some(path) = g.object(&p, &sh("path")) {
-                if let Some(&count) = properties.get(&path) {
-                    matches |= is_key(g, &p);
-                    repeated |= count > 1;
+    let mut named = None;
+    for (&predicate, &count) in properties {
+        for matches in [
+            g.has_type(predicate, &sh("SPARQLFunction")),
+            g.is_instance_of(predicate, &list_class),
+        ] {
+            if matches {
+                if has_call || count > 1 {
+                    return true;
                 }
+                has_call = true;
             }
         }
-        if matches {
-            if has_call || repeated {
-                return true;
+        for param in g.subjects(&sh("path"), predicate) {
+            if !is_key(g, &param) {
+                continue;
             }
-            has_call = true;
+            for function in g.subjects(&sh("parameter"), &param) {
+                // Multiple distinct key parameters may name the same function.
+                if named.as_ref() == Some(&function) || !g.is_instance_of(&function, &named_class) {
+                    continue;
+                }
+                if has_call {
+                    return true;
+                }
+                has_call = true;
+                named = Some(function);
+            }
         }
     }
-    false
+    // Check the non-key parameters of the selected function for duplicates too.
+    named.is_some_and(|function| {
+        g.objects(&function, &sh("parameter")).iter().any(|param| {
+            g.object(param, &sh("path"))
+                .and_then(|path| properties.get(&path))
+                .is_some_and(|&count| count > 1)
+        })
+    })
 }
 
 /// Parses a custom `sh:SPARQLFunction` application `[ <funcIRI> ( args… ) ]`.
