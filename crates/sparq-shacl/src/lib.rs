@@ -208,10 +208,12 @@ fn validate_asserted_with_model(
             None => eval::validate_graph(data, model, severity),
             Some((nodes, extra)) => eval::validate_nodes(data, model, severity, nodes, extra),
         });
+    let message = "SHACL processing failure: a SPARQL solution declared it, or a query, \
+                   function or node expression could not be evaluated";
     diagnostics.extend(failures.into_iter().map(|node| ShapeDiagnostic {
         source_shape: node,
         source_component: model::sh("failure"),
-        message: "A SPARQL solution declared a SHACL processing failure".into(),
+        message: message.into(),
     }));
     // (sq-c1v3e) Surface the parse-time records of rejected queries and ill-formed
     // constructs ([`ShapesModel::ill_formed`]) on the LENIENT path too, as report
@@ -436,7 +438,7 @@ pub fn graph_from_triples<I: IntoIterator<Item = Triple>>(triples: I) -> Graph {
 ///
 /// It delegates to the validator's own focus-node enumeration (`eval`), so it
 /// stays in lock-step with validation — including the SHACL-1.2 data-dependent
-/// targets (`sh:targetWhere`, the SPARQL-valued `sh:targetNode`, and the
+/// targets (`sh:targetWhere`, the computed `sh:targetNode`, and the
 /// `sh:shape` data-graph link) that a pure shapes-graph scan cannot express.
 pub fn count_focus_nodes(data: &Graph, model: &ShapesModel) -> usize {
     let severity = report::SeverityPolicy::Shacl12;

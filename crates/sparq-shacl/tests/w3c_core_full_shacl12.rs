@@ -104,7 +104,7 @@ fn run_entry(entry: &Entry, unimpl: &[String]) -> Result<Outcome, String> {
         return Ok(Outcome::Skip(why));
     }
     let report = validate(data.as_ref().unwrap_or(entry.graph), shapes);
-    compare_report(entry, &report, false)
+    compare_report(entry, &report)
 }
 
 /// The reason (if any) the shapes graph uses a constraint **predicate** this

@@ -350,7 +350,7 @@ pub focus_node: oxrdf::Term;
 pub path: Option<sparq_shacl::Path>;        // sh:resultPath (property shapes / sh:closed)
 pub value: Option<oxrdf::Term>;             // offending value node
 pub source_shape: oxrdf::Term;
-pub source_constraint: Option<oxrdf::Term>; // sh:sourceConstraint — the sh:SPARQLConstraint node (sh:sparql results only; None for Core + §6 components)
+pub source_constraint: Option<oxrdf::Term>; // sh:sourceConstraint — the sh:SPARQLConstraint node of sh:sparql, the node of sh:expression, the computed shape of sh:nodeByExpression (None for Core + §6 components)
 pub source_component: String;               // constraint-component IRI, e.g. ".../MinCountConstraintComponent"
 pub severity: String;                       // severity IRI (default ".../shacl#Violation")
 pub messages: Vec<oxrdf::Term>;             // sh:message literals
@@ -538,22 +538,29 @@ property shape's results directly, with no composite result — only `{| sh:deac
 is observable.
 
 **SHACL-1.2 targets & SPARQL node expressions (always on, no feature flag, sq-rnkdh).**
-Beyond `sh:targetNode`/`Class`/`SubjectsOf`/`ObjectsOf` + implicit class targets:
+Beyond `sh:targetNode`/`Class`/`SubjectsOf`/`ObjectsOf` + implicit class targets (a shape
+that is also a class; for a type such as `owl:Class`, the shapes graph has to say that it is
+an `rdfs:subClassOf` of `rdfs:Class`):
 - **`sh:targetWhere [ <inline shape> ]`** — focus nodes are every data-graph node that
   CONFORMS to the inline (object) shape (conformance is checked through the validator).
 - **`sh:shape`** — a DATA-graph triple `?n sh:shape ?S` makes `?n` a focus node of
-  shape `?S` (the data-driven dual of `sh:targetNode`).
+  shape `?S` (the data-driven dual of `sh:targetNode`). `?S` needs no type in the shapes
+  graph: a node with any SHACL parameter is a shape.
 - **`sh:ShapeClass`** — a class that is ALSO a node shape; its instances (via the
   subclass closure) are implicit-class-targeted, no `rdfs:Class`+`sh:NodeShape` pair.
-- **SPARQL-valued targets / value nodes** — `sh:targetNode [ sh:select "…" ]` computes
-  focus nodes from the first result variable, with `$this` = the shape itself (so a query
-  that selects `?this` gives only the shape; use another name). On a property shape `sh:values [ sh:select
-  "…" ]` / `[ sh:sparqlExpr "EXPR" ]` COMPUTES the value nodes (with `$this` = focus
-  node) in addition to the nodes reached by `sh:path`. Constant IRI/literal
-  `sh:values` also supplement the path. `sh:defaultValue` (constant or SPARQL
-  expression) applies only when the union is empty; values are deduplicated.
-  The reported `sh:resultPath` stays the path. SPARQL-valued `sh:deactivated`
-  suppresses validation when its only output is boolean true.
+- **Computed targets / value nodes** — `sh:targetNode`, `sh:values`, `sh:defaultValue` and
+  `sh:deactivated` take a node expression: a constant, `[ sh:select "…" ]` or
+  `[ sh:sparqlExpr "EXPR" ]` in every build, and with the feature `shacl-af` also a list, `[]`
+  and the `shnex:` and `sparql:` functions. Without the feature such an expression is recorded
+  as ill-formed. `sh:targetNode [ shnex:instancesOf ex:C ]` computes the focus nodes, with the
+  shape itself as `$this` (so a query that selects `?this` gives only the shape; use another
+  name). On a property shape
+  `sh:values [ sh:sparqlExpr "EXPR" ]` or `[ shnex:count [ shnex:pathValues ex:p ] ]` computes
+  value nodes (with `$this` = focus node) in addition to the nodes reached by `sh:path`.
+  `sh:defaultValue` applies only when the union is empty; values are deduplicated. The
+  reported `sh:resultPath` stays the path. A computed `sh:deactivated` suppresses validation
+  when its only output is boolean true. An expression that cannot be read is ill-formed, and
+  one that fails is a failure in `diagnostics`; `validate_strict` rejects both.
 - A constraint-level **`sh:severity`** on a `sh:SPARQLConstraint` overrides the shape's
   default severity for the results it produces.
 
@@ -687,8 +694,8 @@ and rule sets, including unselected and deactivated nodes and included sets.
   `xsd:decimal`. Adding zero or cancelling opposite-signed operands stays exact when
   the sum fits at the greater operand scale. Floating operands promote as in engine
   arithmetic. Exact addition that exceeds mantissa capacity falls back to double.
-  A valid operand beyond the arithmetic tower yields no sum result. `sum` ignores
-  non-numeric and ill-typed members. Empty input sums to integer zero.
+  Empty input sums to integer zero. As in SPARQL, the sum is an error if a member is no
+  valid number or lies beyond the arithmetic tower.
 
 ## See also
 

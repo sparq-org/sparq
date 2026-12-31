@@ -72,7 +72,9 @@ nest.
 the focus; any other name resolves against a caller-supplied `Scope`, sq-u5rxj) —
 plus a custom `sh:SPARQLFunction` IRI applied to a `sh:list` of arguments
 (dispatched through the SPARQL engine with the ordered `sh:parameter` variables
-pre-bound). An unregistered function IRI is dropped (lenient), inferring nothing. Queries in node
+pre-bound). An unregistered function IRI is dropped (lenient), inferring nothing. So is an
+expression that names two functions (only `limit` and `offset` go together), gives a parameter
+two values, or has a `limit`, `offset` or `desc` of the wrong type. Queries in node
 expressions follow the pre-binding rules too: one that binds `$this`, a scope variable or a
 parameter itself is an error of `eval_node_expression_result`.
 
@@ -92,14 +94,16 @@ violates when its `sh:expression` node expression does NOT evaluate to `{ true }
 (value = focus on a node shape; each path value on a property shape).
 
 Expression constraints evaluate using the original shape focus and bind the
-current value node to the scope variable `value`.
+current value node to the scope variable `value`. The result has the expression as its
+`sh:sourceConstraint`.
 
 **`sh:nodeByExpression` constraint** (`sh:NodeByExpressionConstraintComponent`):
 like `sh:node`, but the node shape is *computed* by a node expression. For each
 value node `v`, the expression is evaluated against `v` as focus to a set of
-node-shape terms; `v` violates when it does NOT conform to one of them. A constant
-IRI expression is the `sh:node` special case; an expression result naming no parsed
-shape is skipped (lenient).
+node-shape terms; `v` violates when it does NOT conform to one of them, and the result
+has that shape as its `sh:sourceConstraint`. A constant IRI expression is the `sh:node`
+special case. An output node that is not the IRI of a shape in the shapes graph is a
+failure: `diagnostics` records it, and `validate_strict` rejects it.
 
 **Explicit graph scopes + dataset-preserving expansion (gh-6614, a capability
 addition — not a conformance fix).** `apply_rules` / `expand` see the DEFAULT graph
