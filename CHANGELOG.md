@@ -149,6 +149,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **sparq-jsonld:** the number `-0.0` typed as `xsd:double` becomes `0.0E0`, as the specification says.
   `untrusted::check_unique_keys` refuses a JSON text with a repeated key, and `quads::to_quads`
   (feature `oxrdf`, off by default) converts a document to `oxrdf` quads.
+- **sparq-serve, sparq-server:** a full backup (feature `backup`) is written in pieces. It no longer
+  holds every triple and the whole text in memory first. A store with a triple that could not be
+  restored, such as one with a literal as predicate, gives an error instead of a panic.
 - **sparq-server:** paused clients no longer keep superseded store generations in memory
   indefinitely while the store is being written. Materialised results release their generation
   before sending. A streamed JSON SELECT buffers a bounded remainder; if a larger one's client

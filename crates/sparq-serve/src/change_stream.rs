@@ -20,9 +20,7 @@
 //!
 //! This is the **opt-in `change-stream` feature** (default OFF). The serving core (ring +
 //! sequenced writer) builds, clips, and tests byte-identically without it; turning it on
-//! pulls only `sparq-engine/serialize-rdf` (the N-Quads serialiser already used by
-//! [`backup`](crate::backup)) — no new external dependency, no HTTP, no async runtime
-//! (library-first §6.1).
+//! adds no dependency, no HTTP, no async runtime (library-first §6.1).
 //!
 //! ## Where the change-set comes from (same-lineage quad diff)
 //!

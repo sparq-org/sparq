@@ -33,15 +33,13 @@ readme = "README.md"
 # one (fail-closed on a corrupt/mismatched artifact). The serving core (the ring + the
 # sequenced writer) is fully buildable WITHOUT it — the module + its one crate-private
 # `PodEpochs::set` reconstruction hook are `#[cfg]`-stripped, so a build without the feature
-# is byte-identical to before. No new dependency: the body uses the N-Quads serialiser already
-# in sparq-engine and the loader already in sparq-core; the integrity digest is a self-contained
+# is byte-identical to before. No new dependency: the body is written term by term in N-Quads
+# syntax and read by the loader already in sparq-core; the integrity digest is a self-contained
 # (non-cryptographic) checksum. At-rest ENCRYPTION of the artifact is a SEPARATE concern, out of
 # scope here. sparq-server's opt-in `backup` feature mounts the HTTP `/admin/backup` +
 # `/admin/restore` routes on top of this.
 default = []
-# Pulls sparq-engine's (dependency-free) `serialize-rdf` so the artifact body can be written
-# as N-Quads via `sparq_engine::serialize::graph_to_nquads`.
-backup = ["sparq-engine/serialize-rdf"]
+backup = []
 # [OPUS-4.8] sq-b4fns (gh-906): `change-stream` (default OFF) — a DURABLE, REPLAYABLE
 # change-data-capture stream in the Neptune-Streams shape. Each commit emits an ordered,
 # monotonically-sequenced change record (op, quad(s), commit seq/generation, timestamp)
@@ -54,7 +52,7 @@ backup = ["sparq-engine/serialize-rdf"]
 # sparq-core's `Graph::changes_since`; the digest reuses `backup`'s
 # self-contained FNV-1a; framing/IO is std-only). No HTTP, no async runtime (library-first
 # §6.1). sparq-server's `GET /streams` HTTP poll endpoint is a SEPARATE later opt-in.
-change-stream = ["sparq-engine/serialize-rdf"]
+change-stream = []
 # [OPUS-5] sq-l6zks (gh-3216): `change-sink` (default OFF) — the SEPARATE, HEAVIER opt-in the
 # `change-stream` comment above defers: the external-broker seam over that durable log. It adds
 # a `ChangeSink` trait, a stable JSON broker-message encoding (the same per-change entry shape
@@ -117,3 +115,7 @@ sparq-engine = { path = "../sparq-engine", version = "0.2.0" }
 # SPARQL Update text (`Footprint::of_sparql`). Workspace-patched to the vendored
 # W3C-conformance fork, same as the engine — both parsers must agree on syntax.
 spargebra.workspace = true
+
+[dev-dependencies]
+# The tests compare backups and change records with whole N-Quads dumps.
+sparq-engine = { path = "../sparq-engine", version = "0.2.0", features = ["serialize-rdf"] }

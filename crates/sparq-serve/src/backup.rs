@@ -37,10 +37,11 @@
 //! [`BackupError`], so a restore-on-start that fails leaves the operator with a clean error
 //! rather than a silently-wrong store.
 
+use std::fmt::Write as _;
 use std::io::{self, BufRead, Read, Write};
 
+use oxrdf::Term;
 use sparq_core::Graph;
-use sparq_engine::serialize::graph_to_nquads;
 
 use crate::epoch::{Epoch, PodEpochs, PodId};
 use crate::ring::Generation;
@@ -131,14 +132,85 @@ pub(crate) fn total_quads(graph: &Graph) -> u64 {
 /// `pub(crate)` so the delta-stream companion (`backup_delta`) digests its insert / delete
 /// bodies with the SAME function — one integrity scheme across the whole backup family.
 pub(crate) fn body_digest(bytes: &[u8]) -> u64 {
-    const OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
+    extend_digest(EMPTY_DIGEST, bytes)
+}
+
+/// [`body_digest`] of no bytes.
+const EMPTY_DIGEST: u64 = 0xcbf2_9ce4_8422_2325;
+
+/// The digest of a body that goes on with `bytes` after a part with the digest `h`.
+fn extend_digest(mut h: u64, bytes: &[u8]) -> u64 {
     const PRIME: u64 = 0x0000_0100_0000_01b3;
-    let mut h = OFFSET;
     for &b in bytes {
         h ^= u64::from(b);
         h = h.wrapping_mul(PRIME);
     }
     h
+}
+
+/// How much text [`write_body`] collects before it writes.
+const PIECE: usize = if cfg!(test) { 200 } else { 64 << 10 };
+
+/// The largest body that [`export`] holds in memory.
+const HELD_BODY: usize = if cfg!(test) { 1 << 10 } else { 16 << 20 };
+
+/// What the header says about the body, and the body itself up to [`HELD_BODY`] bytes.
+struct Body {
+    len: u64,
+    digest: u64,
+    text: Option<Vec<u8>>,
+}
+
+impl Write for Body {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        self.len += bytes.len() as u64;
+        self.digest = extend_digest(self.digest, bytes);
+        match &mut self.text {
+            Some(text) if text.len() + bytes.len() <= HELD_BODY => text.extend_from_slice(bytes),
+            text => *text = None,
+        }
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+/// Writes the dataset as N-Quads, a piece at a time: the default graph, then the named graphs.
+/// The same graph gives the same bytes each time.
+fn write_body<W: Write>(graph: &Graph, mut out: W) -> io::Result<()> {
+    let mut text = String::new();
+    write_quads(graph, "", &mut text, &mut out)?;
+    for (name, graph) in graph.named() {
+        write_quads(graph.try_graph()?, &format!("{name} "), &mut text, &mut out)?;
+    }
+    out.write_all(text.as_bytes())
+}
+
+/// Adds the quads of one graph to `text`, which goes to `out` whenever it is long enough.
+fn write_quads<W: Write>(graph: &Graph, name: &str, text: &mut String, out: &mut W) -> io::Result<()> {
+    let invalid = || io::Error::new(io::ErrorKind::InvalidData, "the store holds an invalid triple");
+    let dict = graph.dict();
+    // Neighbouring triples share their subject.
+    let mut subject = None;
+    for [s, p, o] in graph.iter_ids() {
+        if subject.as_ref().is_none_or(|(id, _)| *id != s) {
+            subject = Some((s, dict.term(s)));
+        }
+        // A line with other terms could be written, but not restored.
+        let (Some((_, s @ (Term::NamedNode(_) | Term::BlankNode(_)))), p @ Term::NamedNode(_)) =
+            (&subject, dict.term(p))
+        else {
+            return Err(invalid());
+        };
+        let _ = writeln!(text, "{s} {p} {} {name}.", dict.term(o));
+        if text.len() >= PIECE {
+            out.write_all(text.as_bytes())?;
+            text.clear();
+        }
+    }
+    Ok(())
 }
 
 /// Exports the pinned `generation` to `out` as a single self-describing backup artifact
@@ -149,20 +221,22 @@ pub(crate) fn body_digest(bytes: &[u8]) -> u64 {
 ///
 /// The body is the full dataset (default + named graphs) as N-Quads; the header records the
 /// generation/writer-seq, the per-pod epoch vectors, the triple count and the body digest.
+///
+/// The header comes first and holds the length and digest of the body, so the dataset is
+/// serialised twice, unless its text is short enough to be kept (16 MiB).
 pub fn export<W: Write>(generation: &Generation<Graph>, out: &mut W) -> Result<(), BackupError> {
     let graph = generation.snapshot();
     graph.open_all_named()?;
-    let body = graph_to_nquads(graph);
-    let body_bytes = body.as_bytes();
-    let digest = body_digest(body_bytes);
+    let mut body = Body { len: 0, digest: EMPTY_DIGEST, text: Some(Vec::new()) };
+    write_body(graph, &mut body)?;
 
     // Header: one `key value` line per field, terminated by a blank line, then the body.
     // Line-oriented + textual so it is trivially inspectable and version-stable.
     writeln!(out, "{} {}", MAGIC, FORMAT_VERSION)?;
     writeln!(out, "generation {}", generation.number())?;
     writeln!(out, "triples {}", total_quads(graph))?;
-    writeln!(out, "body-bytes {}", body_bytes.len())?;
-    writeln!(out, "body-fnv1a64 {:016x}", digest)?;
+    writeln!(out, "body-bytes {}", body.len)?;
+    writeln!(out, "body-fnv1a64 {:016x}", body.digest)?;
     // Epoch vector: one `epoch <count>` count line, then `epoch-entry <epoch> <pod-iri>` per
     // touched pod. The pod IRI is last so it is read verbatim to end-of-line (graph IRIs are
     // whitespace-free, so the leading-space split is unambiguous).
@@ -172,7 +246,10 @@ pub fn export<W: Write>(generation: &Generation<Graph>, out: &mut W) -> Result<(
         writeln!(out, "epoch-entry {} {}", epoch, pod.as_str())?;
     }
     writeln!(out)?; // blank line: end of header
-    out.write_all(body_bytes)?;
+    match body.text {
+        Some(text) => out.write_all(&text)?,
+        None => write_body(graph, &mut *out)?,
+    }
     out.flush()?;
     Ok(())
 }
@@ -346,6 +423,7 @@ pub(crate) fn parse_u64(val: &str, field: &str) -> Result<u64, BackupError> {
 mod tests {
     use super::*;
     use crate::ring::GenerationRing;
+    use sparq_engine::serialize::graph_to_nquads;
 
     fn graph_with(nq: &str) -> Graph {
         Graph::load_dataset(nq, "nquads").expect("seed parses")
@@ -485,6 +563,77 @@ mod tests {
         buf.truncate(buf.len() - 5); // chop the tail of the body
         let err = expect_err(import(&buf[..]));
         assert!(matches!(err, BackupError::Corrupt(_)), "{:?}", err);
+    }
+
+    /// A graph whose N-Quads take `bytes`, spread over the default graph and named graphs.
+    fn graph_of(bytes: usize) -> Graph {
+        let mut text = String::new();
+        for i in 0.. {
+            let graph = ["", "<http://ex/g1> ", "<http://ex/g2> "][i % 3];
+            let line = |padding: &str| format!("<http://ex/{i}> <http://ex/p> \"{padding}\" {graph}.\n");
+            let left = bytes - text.len();
+            if left < 2 * line("").len() + 40 {
+                text += &line(&"x".repeat(left - line("").len()));
+                break;
+            }
+            text += &line("");
+        }
+        assert_eq!(text.len(), bytes);
+        graph_with(&text)
+    }
+
+    #[test]
+    fn a_long_body_is_written_like_a_short_one_but_not_held() {
+        for (bytes, held) in [(200, true), (HELD_BODY, true), (HELD_BODY + 1, false), (200_000, false)] {
+            let graph = graph_of(bytes);
+            let text = graph_to_nquads(&graph);
+            let mut body = Body { len: 0, digest: EMPTY_DIGEST, text: Some(Vec::new()) };
+            write_body(&graph, &mut body).unwrap();
+            assert_eq!((body.len, body.digest), (bytes as u64, body_digest(text.as_bytes())));
+            assert_eq!(body.text.is_some(), held, "{bytes} bytes");
+
+            let ring: GenerationRing<Graph> = GenerationRing::new(graph);
+            let mut artifact = Vec::new();
+            export(&ring.current(), &mut artifact).unwrap();
+            assert!(artifact.ends_with(format!("\n\n{text}").as_bytes()));
+            let (restored, meta) = import(&artifact[..]).unwrap();
+            assert_eq!(meta.triples, total_quads(ring.current().snapshot()));
+            assert_eq!(graph_to_nquads(&restored).len(), bytes);
+        }
+    }
+
+    #[test]
+    fn the_text_is_written_in_pieces_of_many_lines() {
+        struct Pieces(Vec<usize>);
+        impl Write for Pieces {
+            fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+                self.0.push(bytes.len());
+                Ok(bytes.len())
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+        let mut pieces = Pieces(Vec::new());
+        write_body(&graph_of(5_000), &mut pieces).unwrap();
+        let (_, full) = pieces.0.split_last().unwrap();
+        assert!(full.len() > 10);
+        assert!(full.iter().all(|len| (PIECE..2 * PIECE).contains(len)), "{full:?}");
+    }
+
+    #[test]
+    fn a_triple_that_could_not_be_restored_fails_the_export() {
+        let iri = || Term::NamedNode(oxrdf::NamedNode::new_unchecked("http://ex/a"));
+        let literal = || Term::Literal(oxrdf::Literal::new_simple_literal("a"));
+        for triple in [[literal(), iri(), iri()], [iri(), literal(), iri()]] {
+            let mut graph = Graph::new();
+            graph.apply_delta(&[triple], &[]).unwrap();
+            let ring: GenerationRing<Graph> = GenerationRing::new(graph);
+            let mut artifact = Vec::new();
+            let err = export(&ring.current(), &mut artifact).unwrap_err().to_string();
+            assert_eq!(err, "backup I/O error: the store holds an invalid triple");
+            assert!(artifact.is_empty());
+        }
     }
 
     /// Published test vectors of FNV-1a (64 bits): an artifact is read by other builds.
