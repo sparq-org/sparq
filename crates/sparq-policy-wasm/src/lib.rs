@@ -86,9 +86,9 @@ impl Policy {
         self.preview.policy().iri.clone()
     }
 
-    /// The party collections that a rule names, as its assignee or as a recipient. `evaluate`
-    /// reads a membership that the request does not state as "not a member", so a caller has to
-    /// state those of the party.
+    /// The party collections that a rule names, as its assignee or as a recipient: those the
+    /// document declares, and the groups of ODRL itself. A request states all that its party is
+    /// in, or that there are none.
     #[wasm_bindgen(getter, js_name = partyCollections)]
     pub fn party_collections(&self) -> Vec<String> {
         let policy = self.preview.policy();
@@ -280,6 +280,13 @@ impl Request {
         self.update(|r| r.with_party_membership(party, collection));
     }
 
+    /// States that the party is in no party collection. Unless a request states this or a
+    /// membership, `evaluate` takes membership in the policy's collections as unknown.
+    #[wasm_bindgen(js_name = noPartyMembership)]
+    pub fn no_party_membership(&mut self) {
+        self.update(|r| r.with_party_memberships::<String, String, _>([]));
+    }
+
     /// States that `asset` is a member of the asset collection `collection`.
     #[wasm_bindgen(js_name = assetMembership)]
     pub fn asset_membership(&mut self, asset: &str, collection: &str) {
@@ -452,6 +459,14 @@ mod tests {
         assert!(doc(staff).party_collections().is_empty());
         let assigned = doc(&format!("{staff} <urn:no> odrl:assignee <urn:staff> ."));
         assert_eq!(assigned.party_collections(), ["urn:staff"]);
+
+        let mut request = read("urn:set");
+        request.by("urn:alice");
+        assert!(!assigned.evaluate(&request).allow);
+        request.no_party_membership();
+        assert!(assigned.evaluate(&request).allow);
+        request.party_membership("urn:alice", "urn:staff");
+        assert!(!assigned.evaluate(&request).allow);
     }
 
     #[test]

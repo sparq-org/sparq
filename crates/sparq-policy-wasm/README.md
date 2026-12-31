@@ -43,15 +43,16 @@ const { allow, matchedRules, unmetConstraints } = policy.evaluate(request);
   policy. `format` is `"turtle"`, `"ntriples"`, `"nquads"` or `"trig"`.
 - **`new Request(action)`** takes full IRIs, and so do its setters: `on(target)`, `by(party)`,
   `with(leftOperand, kind, value)`, `discharge(dutyAction)`, `partyMembership(party, collection)`,
-  `assetMembership(asset, collection)` and `subsumption(narrower, broader)` for purposes and
-  regions. `kind` is `"iri"`, `"string"`, `"number"` or `"dateTime"`. IRIs and strings compare by
+  `noPartyMembership()`, `assetMembership(asset, collection)` and `subsumption(narrower, broader)`
+  for purposes and regions. `kind` is `"iri"`, `"string"`, `"number"` or `"dateTime"`. IRIs and strings compare by
   their text; the other two only match a right operand of their own kind.
 - **`policy.evaluate(request)`** gives a `Decision` with `allow`, `matchedRules` and
   `unmetConstraints`. It adds the asset memberships that the document states.
 - **`policy.audit(request)`** gives JSON: whether a prohibition applies, and per rule the state of
   its purpose, recipient, time and region constraints and of its duties.
-- **`policy.partyCollections`** lists the party collections that a rule names. `evaluate` reads a
-  membership that the request does not state as "not a member", so state those of the party.
+- **`policy.partyCollections`** lists the party collections that a rule names. State every one that
+  the party is in, or `noPartyMembership()`. If a request does neither, membership is unknown:
+  a prohibition on the collection applies, and a permission for it does not.
   **`policy.patternAssets`** is true if a rule is about part of a graph, which `evaluate` ignores
   in its answer about the whole graph. `openOdrlPolicy` checks both.
 - **`policy.iri`** is the subject IRI if known. Parse `policy.rules()` and

@@ -211,8 +211,9 @@ export class OdrlPolicy {
   /** The permissions, then the prohibitions. */
   readonly rules: readonly OdrlRule[];
   /**
-   * The IRIs the document says are party collections and that a rule names. A collection that
-   * the document does not declare with `a odrl:PartyCollection` reads as a single party.
+   * The party collections that a rule names: those the document declares, and the groups of
+   * ODRL itself, such as `odrl:AllConnections`. A collection that the document does not declare
+   * with `a odrl:PartyCollection` reads as a single party.
    */
   readonly partyCollections: readonly string[];
 
@@ -316,7 +317,9 @@ export class OdrlPolicy {
             'request needs partyMemberships, [] if there are none',
         );
       }
-      for (const [m, c] of pairs(r.partyMemberships, 'partyMemberships', iri)) request.partyMembership(m, c);
+      const parties = pairs(r.partyMemberships, 'partyMemberships', iri);
+      if (r.partyMemberships !== undefined && parties.length === 0) request.noPartyMembership();
+      for (const [m, c] of parties) request.partyMembership(m, c);
       for (const [m, c] of pairs(r.assetMemberships, 'assetMemberships', iri)) request.assetMembership(m, c);
       for (const [n, b] of pairs(r.taxonomy, 'taxonomy', text)) request.subsumption(n, b);
       for (const duty of list(r.dischargedDuties, 'dischargedDuties')) request.discharge(iri(duty, 'a discharged duty'));

@@ -50,14 +50,15 @@ twice. Were `read` accepted for `odrl:read`, a prohibition on reading would not 
 ## What is left out
 
 Each constraint is true, false or unknown. A left operand you leave out is unknown, which never
-allows: a prohibition applies and a permission does not. For memberships it is different, since
-the evaluator reads an absent pair as "not a member":
+allows: a prohibition applies and a permission does not. Memberships are lists, and what a list
+leaves out counts as not true:
 
 - If a rule names a party collection (`policy.partyCollections` lists them), a request with a
   party or recipient needs `partyMemberships`, or `evaluate` and `audit` throw. Look up the
   memberships and pass all of them, `[]` if there are none.
 - The document has to declare a collection, with `a odrl:PartyCollection`, for that check to
-  know it. Without the declaration, its IRI reads as a single party.
+  know it. Without the declaration, its IRI reads as a single party. The groups of ODRL itself,
+  such as `odrl:AllConnections`, need none.
 - An absent `taxonomy` pair or asset membership counts as not true, without a warning. Pass
   what applies to the purpose, region and asset of the request.
 
