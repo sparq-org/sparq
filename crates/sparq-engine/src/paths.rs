@@ -97,7 +97,11 @@ pub fn enumerate_paths(graph: &Graph, spec: &PathSpec) -> Result<Vec<PathSolutio
     }
 
     let starts = endpoint_ids(graph, spec.start.as_ref(), adjacency.keys().copied())?;
-    let ends = endpoint_ids(graph, spec.end.as_ref(), sinks.iter().copied())?;
+    let mut ends = endpoint_ids(graph, spec.end.as_ref(), sinks.iter().copied())?;
+    ends.retain(|end| sinks.contains(end));
+    if ends.is_empty() {
+        return Ok(Vec::new());
+    }
     let mut paths = Vec::new();
     for start in starts {
         let targets = if !spec.cyclic {

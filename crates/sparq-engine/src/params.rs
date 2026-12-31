@@ -321,9 +321,11 @@ impl<'a> Subst<'a> {
             Expression::UnaryPlus(i) | Expression::UnaryMinus(i) | Expression::Not(i) => {
                 self.expr(i)
             }
-            // BOUND(?p) over a *bound* variable is always true; rewriting it would
-            // silently change semantics, and BOUND's argument is a result variable
-            // by construction. Leave it untouched (never a free placeholder).
+            // The value is there, but the column is not.
+            Expression::Bound(v) if self.matches(v) => {
+                self.hit = true;
+                *e = Expression::Literal(true.into());
+            }
             Expression::Bound(_) => {}
             Expression::If(a, b, c) => {
                 self.expr(a);
@@ -968,6 +970,15 @@ mod tests {
                 Some(value::iri("http://ex/bob").unwrap())
             ]]
         );
+        // The filter runs below the column of `?s`.
+        for (filter, rows) in [("BOUND(?s)", 1), ("!BOUND(?s)", 0), ("BOUND(?n)", 1)] {
+            let query = format!("SELECT ?s ?n WHERE {{ ?s <http://ex/name> ?n FILTER({filter}) }}");
+            assert_eq!(
+                query_prepared(&g(), &bind(&query)).unwrap().rows.len(),
+                rows,
+                "{filter}"
+            );
+        }
         let described = bind("DESCRIBE ?s WHERE { ?s <http://ex/name> ?n }");
         assert_eq!(crate::describe_prepared(&g(), &described).unwrap().len(), 2);
     }

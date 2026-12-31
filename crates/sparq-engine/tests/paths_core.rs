@@ -325,3 +325,19 @@ fn a_shortest_search_visits_each_node_once() {
             .is_empty()
     );
 }
+
+/// Between 20 nodes that are all connected there are far too many paths to look at each.
+#[test]
+fn an_end_that_no_edge_reaches_ends_the_search_at_once() {
+    let names: Vec<_> = (0..20).map(|n| n.to_string()).collect();
+    let pairs = names
+        .iter()
+        .flat_map(|a| names.iter().map(move |b| (&a[..], &b[..])));
+    let mut edges: Vec<_> = pairs.filter(|(a, b)| a != b).collect();
+    edges.push(("source", "0"));
+    let g = graph(&edges);
+    for end in ["missing", "source"] {
+        let paths = enumerate_paths(&g, &spec(PathMode::All, "1", Some(end), Some(19))).unwrap();
+        assert!(paths.is_empty(), "{end}");
+    }
+}
