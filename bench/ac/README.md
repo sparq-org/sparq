@@ -16,18 +16,20 @@ gitignored.
 ## Run
 
 ```sh
-# per-commit smoke tier (fixed seed; the CI lane) — builds the driver, runs the lanes:
+# Fixed-seed smoke run with both the oracle and live drivers
 bench/ac/run.sh --smoke
 
-# a larger deterministic tier (nightly / EC2):
+# Larger deterministic run
 bench/ac/run.sh --sf 10
 ```
 
-The runner streams a per-suite TSV table (`suite<TAB>lane<TAB>model<TAB>status<TAB>detail`)
+The oracle driver streams a per-suite TSV table (`suite<TAB>lane<TAB>model<TAB>status<TAB>detail`)
 plus a pass/fail/skip summary, and is **fail-closed**: any W1/W2/W3 mismatch against the
 by-construction oracle makes the driver exit non-zero, and `run.sh` propagates that exit.
 It is also registered as the `ac-oracle` suite (`bench/benchmarks.d/ac-oracle.toml`) and runs under
-`scripts/bench/run-all-benchmarks.sh --only ac-oracle`.
+`scripts/bench/run-all-benchmarks.sh --only ac-oracle`. The driver defaults to `--sf 1`.
+`ACBENCH_SMOKE=1` selects smoke mode when no driver arguments are given.
+`scripts/ci-bench.sh` does not run this suite.
 
 ## Lanes
 
