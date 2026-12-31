@@ -89,7 +89,9 @@ The native client executes those plans.
   Credentials go only to URLs under their base URL. A redirect out of it is an error, and a
   request that starts outside every storage stays without credentials. `default_graph` sends
   `default-graph-uri`: a Solid server keeps each document in its own graph, so patterns
-  outside `GRAPH` need `UNION_DEFAULT_GRAPH`. `Storage::sign_with` takes a function of the
+  outside `GRAPH` need `UNION_DEFAULT_GRAPH`. With it, a pattern inside `GRAPH` finds nothing,
+  because the request then names no graphs for it. Use `http.without_default_graphs()` for such
+  queries. `Storage::sign_with` takes a function of the
   method and the URL instead of a token, for tokens that expire and for DPoP proofs. The
   module doesn't log in and doesn't answer a server's DPoP nonce. Without credentials a pod
   answers from its public data, so a forgotten `Storage` gives fewer results, not an error.
