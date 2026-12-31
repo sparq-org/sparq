@@ -72,7 +72,9 @@ nest.
 the focus; any other name resolves against a caller-supplied `Scope`, sq-u5rxj) —
 plus a custom `sh:SPARQLFunction` IRI applied to a `sh:list` of arguments
 (dispatched through the SPARQL engine with the ordered `sh:parameter` variables
-pre-bound). An unregistered function IRI is dropped (lenient), inferring nothing. Queries in node
+pre-bound). An unregistered function IRI is dropped (lenient), inferring nothing. So is an
+expression that names two functions (only `limit` and `offset` go together), gives a parameter
+two values, or has a `limit`, `offset` or `desc` of the wrong type. Queries in node
 expressions follow the pre-binding rules too: one that binds `$this`, a scope variable or a
 parameter itself is an error of `eval_node_expression_result`.
 

@@ -5,6 +5,7 @@ use crate::model::{
     sh, Component, ComponentDef, ComponentMeta, PreparedComponentValidator, Shape, ShapesModel,
     SparqlConstraint, Target,
 };
+use crate::node_expr::Computed;
 use crate::path::{Path, PathIds};
 use crate::report::{SeverityPolicy, ShapeDiagnostic, ValidationResult};
 use crate::sparql::{PreparedSparql, PreparedValidator, SparqlBatch};
@@ -143,9 +144,8 @@ pub(crate) fn validate_graph(
         if !v.has_shape_conditions(sid) {
             v.prime_sparql_batch(sid, &foci);
             // Batch SPARQL value expressions over the same unconditional focus set.
-            if let Some(idx) = shape.value_expr {
-                let data = v.data.graph();
-                let map = shapes.select_exprs[idx].eval_batch(data, &foci);
+            if let Some(Computed::Query(query)) = shape.value_expr.map(|i| &shapes.computed[i]) {
+                let map = query.eval_batch(v.data.graph(), &foci);
                 v.node_expr_cache = Some((sid, map));
             }
         }
@@ -857,9 +857,8 @@ impl<'a> Validator<'a> {
                     continue;
                 }
                 Target::Sparql(idx) => {
-                    let expression = &self.shapes.select_exprs[*idx];
                     let shape = &self.shapes.shapes[sid].node;
-                    out.extend(expression.eval(self.data.graph(), shape));
+                    out.extend(self.computed(*idx, shape));
                     continue;
                 }
             };
@@ -877,19 +876,9 @@ impl<'a> Validator<'a> {
     /// definition ("all nodes from the data graph that conform to the given
     /// shape"); a node that appears only as a predicate is not a focus candidate.
     fn target_where_nodes(&mut self, inner: usize) -> Vec<Term> {
-        let mut candidates: Vec<Term> = Vec::new();
-        let mut seen: rustc_hash::FxHashSet<Term> = rustc_hash::FxHashSet::default();
-        for [s, _, o] in self.data.triples(None, None, None) {
-            for n in [s, o] {
-                if seen.insert(n.clone()) {
-                    candidates.push(n);
-                }
-            }
-        }
-        candidates
-            .into_iter()
-            .filter(|n| self.conforms(n, inner) == Conformance::Conforms)
-            .collect()
+        let mut nodes = self.data.nodes();
+        nodes.retain(|n| self.conforms(n, inner) == Conformance::Conforms);
+        nodes
     }
 
     /// (sq-rnkdh) SHACL 1.2 `sh:shape` data-graph targets: for every
@@ -1533,7 +1522,7 @@ impl<'a> Validator<'a> {
             }
         };
         if let Some(idx) = shape.deactivated_expr {
-            let deactivated = shapes.select_exprs[idx].eval(self.data.graph(), focus);
+            let deactivated = self.computed(idx, focus);
             if matches!(deactivated.as_slice(), [Term::Literal(l)]
                 if l.datatype().as_str() == "http://www.w3.org/2001/XMLSchema#boolean" && matches!(l.value(), "true" | "1"))
             {
@@ -1558,21 +1547,25 @@ impl<'a> Validator<'a> {
                 let cached = self.node_expr_cache.as_ref().and_then(|(csid, map)| {
                     (*csid == sid).then(|| map.get(focus).cloned()).flatten()
                 });
-                terms
-                    .extend(cached.unwrap_or_else(|| {
-                        shapes.select_exprs[idx].eval(self.data.graph(), focus)
-                    }));
+                terms.extend(cached.unwrap_or_else(|| self.computed(idx, focus)));
             }
             terms.extend(shape.value_constant.iter().cloned());
             if terms.is_empty() {
                 terms.extend(shape.default_constant.iter().cloned());
                 if let Some(idx) = shape.default_expr {
-                    terms.extend(shapes.select_exprs[idx].eval(self.data.graph(), focus));
+                    terms.extend(self.computed(idx, focus));
                 }
             }
             values = ValueNodes::Terms(crate::view::dedup(terms));
         }
         Some((fid, values))
+    }
+
+    /// The output nodes of the expression at index `idx` of the model. The expression can
+    /// check other shapes, so it runs outside the frame of its caller.
+    #[inline(never)]
+    fn computed(&self, idx: usize, focus: &Term) -> Vec<Term> {
+        self.shapes.computed[idx].eval(&self.data, self.shapes, focus, self.severity)
     }
 
     /// Evaluates the component at index `i` of shape `sid`.
@@ -1618,7 +1611,23 @@ impl<'a> Validator<'a> {
             Component::Expression(_) | Component::NodeByExpression(_) => {
                 self.eval_expression(sid, focus, values.materialize(&self.data), comp, out);
             }
-            _ => self.eval_component(sid, Focus::Known(focus, fid), i, values, comp, out),
+            _ => {
+                let first = out.len();
+                self.eval_component(sid, Focus::Known(focus, fid), i, values, comp, out);
+                // The results of a query are not built by `result()`.
+                let query = matches!(comp, Component::Sparql(_) | Component::CustomSparql { .. });
+                if let (true, Some(meta)) = (query, &self.active_meta) {
+                    for result in &mut out[first..] {
+                        if let Some(severity) = &meta.severity {
+                            result.severity.clone_from(severity);
+                        }
+                        if !meta.messages.is_empty() {
+                            self.limits.count(&*meta.messages, 0);
+                            result.messages = meta.messages.to_vec();
+                        }
+                    }
+                }
+            }
         }
         self.active_meta = None;
         // A nested check such as sh:not can discard its results on return.
@@ -1649,7 +1658,7 @@ impl<'a> Validator<'a> {
                 if meta.messages.is_empty() {
                     shape.messages.clone()
                 } else {
-                    meta.messages.clone()
+                    meta.messages.to_vec()
                 },
             ),
             None => (shape.severity.clone(), shape.messages.clone()),
@@ -4289,9 +4298,14 @@ mod tests {
                  ex:Item sh:property [ sh:path ex:name ] {extra} ."
             ));
             let model = ShapesModel::parse(&shapes);
-            let before = crate::view::ID_LOOKUPS.with(Cell::get);
+            let count = || crate::view::ID_LOOKUPS.with(Cell::get);
+            let before = count();
+            // Every validation looks up the paths of all shapes once.
+            drop(Validator::new(&data, &model, SeverityPolicy::Shacl12));
+            let paths = count() - before;
+            let before = count();
             let report = crate::validate_with_model(&data, &model);
-            let lookups = crate::view::ID_LOOKUPS.with(Cell::get) - before;
+            let lookups = count() - before - paths;
             assert_eq!(report.results.len(), 1);
             assert_eq!(
                 report.results[0].path,

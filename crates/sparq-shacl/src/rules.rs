@@ -729,7 +729,7 @@ pub(crate) fn focus_nodes(
             // node expression SELECTs the focus nodes, with the shape as `$this`.
             Target::Sparql(idx) => {
                 let shape = &model.shapes[sid].node;
-                out.extend(model.select_exprs[*idx].eval(view.graph(), shape));
+                out.extend(model.computed[*idx].eval(view, model, shape, severity));
             }
             // (sq-rnkdh) SHACL 1.2 `sh:targetWhere`: every data-graph node
             // conforming to the inline shape. Conformance is checked through the
