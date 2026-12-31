@@ -1027,6 +1027,17 @@ SPARQL Update `USING` identity behavior.
   `REGEX()`/`REPLACE()` memoise the compiled `(pattern, flags)` per thread (capped at 64 entries),
   so a constant-pattern FILTER compiles once instead of per row; an invalid pattern/flag is still a
   per-row type error — the failure outcome is memoised, the semantics are unchanged.
+- **`REGEX` and `REPLACE` take XPath's regular expressions**, rewritten for the `regex` crate by
+  `sparq_substrate::xpath_regex`. `[a-z-[aeiou]]` takes the vowels away, `\s` is one of four
+  characters (no no-break space), the flag `x` removes white space outside `[…]` and `#` starts no
+  comment. In a replacement, `$1` to `$N` are groups, `$0` is the match, and `\$` and `\\` are the
+  two characters. Any other `$` or `\` is an error, also `${1}`. The rest differs from XPath:
+  - `\w` includes `_`, and no symbols such as `+`. `REPLACE` accepts a pattern that matches the
+    empty string. Both are as in Oxigraph.
+  - Extra syntax of the `regex` crate works where XPath has none, such as `\b`, `\x41` and `(?i)`.
+  - Back-references (`\1`) and blocks (`\p{IsGreek}`) are errors.
+  - Inside `[…]`, the flag `i` also applies to `\p{Lu}`. With the flag `m`, `^` also matches after
+    a line feed at the end of the text.
 - **`update` vs `update_in_place` vs `update_in_place_atomic`** — `update` returns a fresh `Graph`
   (input borrowed, untouched, atomic by construction); `update_in_place(&mut g, …)` mutates via the
   delta overlay (call `Graph::compact` periodically) but is NON-atomic on error; `update_in_place_atomic`
