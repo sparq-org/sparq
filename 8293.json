@@ -1,0 +1,14 @@
+{
+ "pr": 8293,
+ "sha": "38790726e111fd6c95c2aaaa8d1482f989e2a403",
+ "title": "feat(zk): show claims from a credential so that two visits can't be connected",
+ "message": "",
+ "thread": "cmsg_01SxfworQBfyevnJT75QXMSGHcYeSCgkLUr9C293LwnSnD",
+ "joined": "2026-12-31T03:12:37.394534+00:00",
+ "hold_from": "2026-12-31T03:12:37.394534+00:00",
+ "reruns": 0,
+ "built_with": "",
+ "fixes_main": "",
+ "note": "",
+ "side_check_ok": ""
+}
