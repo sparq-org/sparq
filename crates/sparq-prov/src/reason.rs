@@ -15,8 +15,8 @@
 //! *finer-grained* derivation record than a single CONSTRUCT-style PROV activity:
 //! it names the rule that fired and the exact premises for **each** inferred fact.
 //!
-//! This module is the bridge. `prov_from_proof` walks one proof tree and emits,
-//! for the proof's structure:
+//! This module is the bridge. `prov_from_proof` walks one proof tree, and
+//! `prov_from_proofs` several, and they emit for the structure of the proofs:
 //!
 //! * one [`prov:Entity`] per distinct fact (the node's conclusion), with a stable
 //!   content-addressed IRI so the same fact names the same entity across proofs;
@@ -37,10 +37,17 @@
 //! A proof's `conclusion` strings are self-contained N-Triples-style term strings
 //! (no engine ids leak — see the `sparq-reason::explain` module docs), so the same
 //! fact stringifies identically everywhere. Hashing that string into the entity IRI
-//! makes the lineage **stitchable**: emit PROV for two overlapping proofs and the
-//! shared sub-facts coincide, so `wasDerivedFrom` chains join up into one DAG
-//! instead of two disconnected trees. Activities are addressed by `(rule,
-//! conclusion)` for the same reason (one activity per distinct rule firing).
+//! makes the lineage **stitchable**: in the PROV of two overlapping proofs the shared
+//! facts have the same IRIs. Activities are addressed by the rule, its premises and its
+//! conclusion for the same reason (one activity per distinct rule application).
+//!
+//! # Several proofs
+//!
+//! A fact can have more than one derivation, and two proofs can hold different ones. Put
+//! side by side, their lineage can go round in a circle: in one proof `a` comes from `b`,
+//! in the other `b` from `a`. PROV doesn't allow that, because what a fact is derived from
+//! has to be there first. `prov_from_proofs` takes several proofs and gives each fact one
+//! derivation, the first one it meets, so that the lineage of all of them is one DAG.
 //!
 //! [`prov:Entity`]: https://www.w3.org/TR/prov-o/#Entity
 //! [`prov:Activity`]: https://www.w3.org/TR/prov-o/#Activity
@@ -50,6 +57,7 @@
 //! [`prov:generatedAtTime`]: https://www.w3.org/TR/prov-o/#generatedAtTime
 //! [`rdfs:label`]: http://www.w3.org/2000/01/rdf-schema#label
 
+use std::collections::HashSet;
 use std::time::SystemTime;
 
 use oxrdf::vocab::rdf;
@@ -123,6 +131,19 @@ impl ProvProofConfig {
 /// order follows the proof's premises-before-conclusion order, and all IRIs are
 /// content-addressed.
 pub fn prov_from_proof(proof: &ProofTree, config: &ProvProofConfig) -> Vec<Triple> {
+    prov_from_proofs([proof], config)
+}
+
+/// Emit the W3C PROV-O lineage of several proofs over the same data as one graph.
+///
+/// Each fact has at most one derivation in it: the one of the first proof that holds the
+/// fact. What only the other derivations rest on is left out. So the lineage has no
+/// circles, which the lineage of each proof by itself, put together, can have (see the
+/// module docs). No triple is listed twice.
+pub fn prov_from_proofs<'a>(
+    proofs: impl IntoIterator<Item = &'a ProofTree>,
+    config: &ProvProofConfig,
+) -> Vec<Triple> {
     let now = config.clock.map(|c| datetime_literal(c()));
     let mut out: Vec<Triple> = Vec::new();
     let mut push = |s: NamedOrBlankNode, p: NamedNode, o: Term| {
@@ -133,90 +154,112 @@ pub fn prov_from_proof(proof: &ProofTree, config: &ProvProofConfig) -> Vec<Tripl
         });
     };
 
-    // First pass: a stable entity IRI per node, content-addressed by the fact's lossless
-    // identity key (`ProofNode::key`), never by its display strings: two different N3
-    // facts can render alike (GH #6701 review round 6).
-    let entity_iris: Vec<NamedNode> = proof
-        .nodes()
-        .iter()
-        .map(|n| fact_entity(&config.namespace, &n.key))
-        .collect();
+    let mut recorded: HashSet<&[String; 3]> = HashSet::new();
+    for proof in proofs {
+        let nodes = proof.nodes();
+        // The nodes that the last one, the explained fact, rests on, up to facts that an
+        // earlier proof has explained.
+        let mut wanted = vec![false; nodes.len()];
+        if let Some(root) = wanted.last_mut() {
+            *root = true;
+        }
+        for (i, node) in nodes.iter().enumerate().rev() {
+            wanted[i] = wanted[i] && !recorded.contains(&node.key);
+            if wanted[i] {
+                for &premise in &node.premises {
+                    wanted[premise as usize] = true;
+                }
+            }
+        }
 
-    for (i, node) in proof.nodes().iter().enumerate() {
-        let entity = NamedOrBlankNode::NamedNode(entity_iris[i].clone());
+        // A stable entity IRI per node, content-addressed by the fact's lossless
+        // identity key (`ProofNode::key`), never by its display strings: two different N3
+        // facts can render alike (GH #6701 review round 6).
+        let entity_iris: Vec<NamedNode> = nodes
+            .iter()
+            .map(|n| fact_entity(&config.namespace, &n.key))
+            .collect();
 
-        // Every node is a prov:Entity (the fact it concludes).
-        push(
-            entity.clone(),
-            NamedNode::from(rdf::TYPE),
-            Term::NamedNode(prov("Entity")),
-        );
+        for (i, node) in nodes.iter().enumerate() {
+            if !wanted[i] || !recorded.insert(&node.key) {
+                continue;
+            }
+            let entity = NamedOrBlankNode::NamedNode(entity_iris[i].clone());
 
-        // A leaf (asserted base fact / axiom tautology) is the boundary of the
-        // lineage: it has no generating activity. Axioms keep a label so the
-        // tautology is still traceable.
-        let is_asserted = node.rule == ASSERTED;
-        let is_axiom = node.rule.starts_with(AXIOM_PREFIX);
-        if is_asserted || is_axiom {
-            if is_axiom {
+            // Every node is a prov:Entity (the fact it concludes).
+            push(
+                entity.clone(),
+                NamedNode::from(rdf::TYPE),
+                Term::NamedNode(prov("Entity")),
+            );
+
+            // A leaf (asserted base fact / axiom tautology) is the boundary of the
+            // lineage: it has no generating activity. Axioms keep a label so the
+            // tautology is still traceable.
+            let is_asserted = node.rule == ASSERTED;
+            let is_axiom = node.rule.starts_with(AXIOM_PREFIX);
+            if is_asserted || is_axiom {
+                if is_axiom {
+                    push(
+                        entity.clone(),
+                        NamedNode::new_unchecked(RDFS_LABEL),
+                        Term::Literal(Literal::new_simple_literal(&node.rule)),
+                    );
+                }
+                continue;
+            }
+
+            // An internal node: the rule fired to GENERATE this fact from its premises.
+            let premises = node.premises.iter().map(|&p| &nodes[p as usize].key);
+            let activity_iri = rule_activity(&config.namespace, &node.rule, premises, &node.key);
+            let activity = NamedOrBlankNode::NamedNode(activity_iri.clone());
+            push(
+                activity.clone(),
+                NamedNode::from(rdf::TYPE),
+                Term::NamedNode(prov("Activity")),
+            );
+            // The rule id (cax-sco / rdfs9 / n3-rule-i / …) as an rdfs:label.
+            push(
+                activity.clone(),
+                NamedNode::new_unchecked(RDFS_LABEL),
+                Term::Literal(Literal::new_simple_literal(&node.rule)),
+            );
+            if let Some(agent) = &config.agent {
                 push(
-                    entity.clone(),
-                    NamedNode::new_unchecked(RDFS_LABEL),
-                    Term::Literal(Literal::new_simple_literal(&node.rule)),
+                    activity.clone(),
+                    prov("wasAssociatedWith"),
+                    Term::NamedNode(agent.clone()),
                 );
             }
-            continue;
-        }
-
-        // An internal node: the rule fired to GENERATE this fact from its premises.
-        let activity_iri = rule_activity(&config.namespace, &node.rule, &node.key);
-        let activity = NamedOrBlankNode::NamedNode(activity_iri.clone());
-        push(
-            activity.clone(),
-            NamedNode::from(rdf::TYPE),
-            Term::NamedNode(prov("Activity")),
-        );
-        // The rule id (cax-sco / rdfs9 / n3-rule-i / …) as an rdfs:label.
-        push(
-            activity.clone(),
-            NamedNode::new_unchecked(RDFS_LABEL),
-            Term::Literal(Literal::new_simple_literal(&node.rule)),
-        );
-        if let Some(agent) = &config.agent {
-            push(
-                activity.clone(),
-                prov("wasAssociatedWith"),
-                Term::NamedNode(agent.clone()),
-            );
-        }
-        // Generation: the derived fact was generated by this rule application.
-        push(
-            entity.clone(),
-            prov("wasGeneratedBy"),
-            Term::NamedNode(activity_iri.clone()),
-        );
-        // PROV-O gives the generation time to the entity. On the activity it would make
-        // that activity an entity too, and nothing may be both.
-        if let Some(ref lit) = now {
+            // Generation: the derived fact was generated by this rule application.
             push(
                 entity.clone(),
-                prov("generatedAtTime"),
-                Term::Literal(lit.clone()),
+                prov("wasGeneratedBy"),
+                Term::NamedNode(activity_iri.clone()),
             );
-        }
-        // Lineage to each premise: the activity used it, the fact derives from it.
-        for &p in &node.premises {
-            let prem = &entity_iris[p as usize];
-            push(
-                activity.clone(),
-                prov("used"),
-                Term::NamedNode(prem.clone()),
-            );
-            push(
-                entity.clone(),
-                prov("wasDerivedFrom"),
-                Term::NamedNode(prem.clone()),
-            );
+            // PROV-O gives the generation time to the entity. On the activity it would make
+            // that activity an entity too, and nothing may be both.
+            if let Some(ref lit) = now {
+                push(
+                    entity.clone(),
+                    prov("generatedAtTime"),
+                    Term::Literal(lit.clone()),
+                );
+            }
+            // Lineage to each premise: the activity used it, the fact derives from it.
+            for &p in &node.premises {
+                let prem = &entity_iris[p as usize];
+                push(
+                    activity.clone(),
+                    prov("used"),
+                    Term::NamedNode(prem.clone()),
+                );
+                push(
+                    entity.clone(),
+                    prov("wasDerivedFrom"),
+                    Term::NamedNode(prem.clone()),
+                );
+            }
         }
     }
     out
@@ -244,11 +287,16 @@ fn fact_entity(ns: &str, conclusion: &[String; 3]) -> NamedNode {
     NamedNode::new_unchecked(format!("{ns}fact:{h:016x}"))
 }
 
-/// Mint a stable `…rule:<hash>` activity IRI for one rule firing — addressed by
-/// `(rule, conclusion)` so one activity exists per distinct rule application.
-fn rule_activity(ns: &str, rule: &str, conclusion: &[String; 3]) -> NamedNode {
+/// Mint a stable `…rule:<hash>` activity IRI for one rule firing — addressed by the rule,
+/// its premises and its conclusion, so one activity exists per distinct rule application.
+fn rule_activity<'a>(
+    ns: &str,
+    rule: &str,
+    premises: impl Iterator<Item = &'a [String; 3]>,
+    conclusion: &'a [String; 3],
+) -> NamedNode {
     let mut h = fnv1a(rule.as_bytes());
-    for part in conclusion {
+    for part in premises.chain([conclusion]).flatten() {
         h = mix(h, fnv1a(part.as_bytes()));
     }
     NamedNode::new_unchecked(format!("{ns}rule:{h:016x}"))

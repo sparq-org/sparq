@@ -77,8 +77,8 @@ let nt      = d.prov_ntriples();    // …or canonical N-Triples
   `rdfs9` / `prp-trp` / `n3-rule-i` / …), with `wasGeneratedBy` / `used` /
   `wasDerivedFrom` edges. Inference *is* derivation, and the proof tree is a
   *finer-grained* provenance than a single CONSTRUCT activity (it names the rule
-  and exact premises for each fact). Entity/activity IRIs are content-addressed,
-  so lineage from overlapping proofs **stitches** into one DAG. Non-default
+  and exact premises for each fact). IRIs are content-addressed, and `prov_from_proofs`
+  joins several proofs into one DAG with one derivation for each fact. Non-default
   feature: the `sparq-reason` dep is pulled only when you ask for `reason`.
 - **Missing-answer explanation** (`why-not` feature) — `explain_missing` takes a whole
   SPARQL query and any part of an expected answer, and says why the query does not
@@ -106,7 +106,7 @@ let nt      = d.prov_ntriples();    // …or canonical N-Triples
 The CONSTRUCT path is the cleanest, best-tested derivation in the engine and the
 natural first PROV-O target; reasoner materialization reuses the existing proof
 trees; UPDATE lineage reads the engine's resolved effect log so capture is exact
-even for non-deterministic update text. sq-m3i0, sq-xwdd
+even for non-deterministic update text, and lists only what an operation really changed. sq-m3i0, sq-xwdd
 
 ## 📚 Learn more
 

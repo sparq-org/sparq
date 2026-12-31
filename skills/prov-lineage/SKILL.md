@@ -131,6 +131,13 @@ let lineage  = d.prov_graph();  // its PROV-O record (Vec<Triple>)
 let turtle   = d.prov_turtle(); // prefix-compacted Turtle for that same graph
 ```
 
+Only real changes are listed. An operation inserts a triple if the triple was not in that
+graph before, and deletes one if it was there before and is gone after. So `INSERT DATA` of a
+triple that is there already generates nothing, and `DELETE DATA` of an absent one
+invalidates nothing. The operations of one request run one after the other, and each is
+compared with the graph that the one before left. A triple that two graphs get is listed
+twice.
+
 A trailing prologue keeps the single operation's label. For example,
 `INSERT DATA { <urn:s> <urn:p> 1 } ; PREFIX x: <urn:x:>` has label `INSERT DATA`.
 The label follows the parsed operations. Comments do not affect it.
@@ -210,6 +217,16 @@ let ntriples = prov_ntriples(&proof, &ProvProofConfig::default());   // String
 With the default clock-free configuration, both the triples and their
 content-addressed IRIs are deterministic. <!-- sq-8jn86 -->
 
+For more than one fact of the same data, use `prov_from_proofs` instead of joining the
+output of several calls. A fact can have several derivations, and two proofs can hold
+different ones, so that joined lineage can go round in a circle, which PROV doesn't allow.
+`prov_from_proofs` gives each fact one derivation, the first one it meets:
+
+```rust
+let proofs: Vec<_> = facts.iter().filter_map(|&fact| g.why(&dict, fact)).collect();
+let lineage = prov_from_proofs(&proofs, &ProvProofConfig::default()); // Vec<Triple>
+```
+
 Emitted shape — for each proof node (fact) `F` and the rule firing `R` that
 generated a non-leaf `F` from premises `Pᵢ`:
 
@@ -227,9 +244,9 @@ R  prov:wasAssociatedWith <agent> .          # iff ProvProofConfig.agent is set
 Asserted leaves and `axiom-*` tautologies are entities with **no** generating
 activity — they are the boundary the derivation rests on. Entity/activity IRIs
 are content-addressed (`urn:sparq:prov:fact:…` / `:rule:…`) from each proof
-node's lossless identity key (`ProofNode::key`, not its display strings), so
-lineage from overlapping proofs **stitches** into one DAG (the same shared fact
-names the same entity) and two different facts never share an entity.
+node's lossless identity key (`ProofNode::key`, not its display strings), so the
+same fact names the same entity in every proof. An activity's IRI comes from the rule, its
+premises and its conclusion: the same rule with other premises is another activity.
 
 **N3 identity migration (GH #6701 follow-up).** For N3 proofs the key is a structural
 encoding of every term field (`n3::serialize::statement_keys`), the same from
@@ -281,7 +298,7 @@ IRI as proof of a fact's content; bind content with a real commitment if you nee
 | Derivation path | Status |
 |---|---|
 | `CONSTRUCT` / `DESCRIBE` | ✅ covered (`derive_construct`) |
-| Reasoner materialization (RDFS / OWL-RL / N3) | ✅ covered (`reason` feature → `prov_from_proof` / `prov_ntriples`) |
+| Reasoner materialization (RDFS / OWL-RL / N3) | ✅ covered (`reason` feature → `prov_from_proof` / `prov_from_proofs` / `prov_ntriples`) |
 | SPARQL UPDATE data ops (`INSERT … WHERE`, `INSERT DATA`, `DELETE …`, `LOAD`) | ✅ covered (`derive_update`) — inserts ⇒ generated/derived, deletes ⇒ `wasInvalidatedBy` |
 | SPARQL UPDATE structural ops (`CLEAR` / `DROP` / `CREATE`) | ⛔ no per-triple entity (deliberate boundary — recorded only as the activity kind) |
 

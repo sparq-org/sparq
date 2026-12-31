@@ -574,7 +574,7 @@ fn single_asserted_leaf_proof_is_minimal() {
 ///     fnv1a("<http://ex/Animal>"))`
 /// - `fact:66d50ccbf2ab0b2b` = same over `<http://ex/Dog>` leaf
 /// - `fact:93b6c887c862aec9` = same over `<http://ex/Dog subClassOf http://ex/Animal>` leaf
-/// - `rule:7b2aac0f7dbc51bf` = `fnv1a("rdfs9")` mixed with the conclusion triple
+/// - `rule:18d4636f30694115` = `fnv1a("rdfs9")` mixed with the two premises and the conclusion
 ///
 /// sq-qcnn.20
 #[test]
@@ -616,7 +616,7 @@ fn exact_content_addressed_iris_for_dog_setup_proof() {
         .map(|t| t.subject.to_string())
         .collect();
     assert!(
-        rule_subjects.contains("<urn:sparq:prov:rule:7b2aac0f7dbc51bf>"),
+        rule_subjects.contains("<urn:sparq:prov:rule:18d4636f30694115>"),
         "rule activity IRI for rdfs9 mismatch; got {:?}",
         rule_subjects
     );
@@ -625,7 +625,7 @@ fn exact_content_addressed_iris_for_dog_setup_proof() {
     assert!(prov.iter().any(|t| {
         t.subject.to_string() == "<urn:sparq:prov:fact:c1136432c1d6c06d>"
             && t.predicate.as_str() == format!("{PROV}wasGeneratedBy")
-            && t.object.to_string() == "<urn:sparq:prov:rule:7b2aac0f7dbc51bf>"
+            && t.object.to_string() == "<urn:sparq:prov:rule:18d4636f30694115>"
     }));
 }
 

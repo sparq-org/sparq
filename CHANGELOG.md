@@ -24,6 +24,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   with cycles it could return the proof of another fact. A proof also holds each fact only
   once, leaves out steps that nothing rests on, and shows an asserted fact as asserted, not as
   derived. (#2874)
+- **Lineage of updates:** `derive_update` in `sparq-prov` lists only what an update really
+  changes. `INSERT DATA` of a triple that was there already counted as inserted, and
+  `DELETE DATA` of an absent one as deleted. (#2874)
+- **Lineage of inferred facts:** the new function `prov_from_proofs` in `sparq-prov` (feature
+  `reason`) joins several proofs into one record in which each fact has one derivation. The
+  records of single proofs, put together, could say that two facts come from each other. The
+  IRI of a rule application now also depends on its premises, so it differs from the one in
+  older records; the IRIs of facts stay the same. (#2874)
 
 ## [0.2.0] - 2026-12-30
 

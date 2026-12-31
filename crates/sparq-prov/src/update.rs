@@ -410,7 +410,10 @@ fn quads(effects: &[UpdateEffect]) -> impl Iterator<Item = (&Option<Term>, &[Ter
             } => (slot, &inserts[..], &deletes[..]),
             _ => (&None, &[][..], &[][..]),
         };
-        inserts.iter().chain(deletes).map(move |terms| (name, terms))
+        inserts
+            .iter()
+            .chain(deletes)
+            .map(move |terms| (name, terms))
     })
 }
 
@@ -422,7 +425,11 @@ fn quads_in_text(operation: &GraphUpdateOperation) -> Vec<Quad> {
             GraphName::DefaultGraph => None,
             GraphName::NamedNode(name) => Some(Term::from(name.clone())),
         };
-        let terms = [triple.subject.into(), triple.predicate.into(), triple.object];
+        let terms = [
+            triple.subject.into(),
+            triple.predicate.into(),
+            triple.object,
+        ];
         (name, terms)
     };
     match operation {
@@ -1110,7 +1117,10 @@ mod tests {
         }];
         let (inserted, deleted) = partition_effects(effects);
         let in_default = |o: &str| (None, t(o));
-        assert_eq!(inserted, [in_default("http://ex/a"), in_default("http://ex/b")]);
+        assert_eq!(
+            inserted,
+            [in_default("http://ex/a"), in_default("http://ex/b")]
+        );
         assert_eq!(deleted, [in_default("http://ex/c")]);
     }
 
