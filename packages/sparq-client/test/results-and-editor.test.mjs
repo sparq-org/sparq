@@ -73,9 +73,11 @@ test("a term that no grammar accepts does not stop a TSV file or break its lines
   assert.deepEqual(lines, ["?x", "<http://e/a\\u0020b\\u000A>", "_:node_ID_1", '"\uD800"', ""]);
 });
 
-test("a long number without an exponent is written at once", { timeout: 10_000 }, () => {
-  const digits = "1".repeat(200_000);
+test("a long number without an exponent is written at once", () => {
+  const digits = "1".repeat(100_000);
+  const started = performance.now();
   assert.equal(resultsToTsv(column(typed(digits, "double"))), `?x\n"${digits}"^^<${XSD}double>\n`);
+  assert.ok(performance.now() - started < 2_000);
 });
 
 test("a CSV file marks blank nodes, and keeps a row without values", () => {
