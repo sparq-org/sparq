@@ -1,15 +1,14 @@
 {
  "pr": 8107,
- "sha": "e843cc75d2898870abcc809a16d7084a57bebfad",
+ "sha": "b9181dc0a80c6cf2b2adb1450759ef6aa1caf3dc",
  "title": "fix(shacl): check dates, times and numbers against their exact XSD forms",
  "message": "",
  "thread": "cmsg_01SxfworQBfyevnJT75QXMSGDWXy84nzXfA8ZxeTGZSmG8",
  "joined": "2026-12-30T23:43:54.844009+00:00",
- "hold_from": "2026-12-30T23:43:54.844009+00:00",
+ "hold_from": "2026-12-31T01:48:24.157175+00:00",
  "reruns": 0,
  "built_with": "",
  "fixes_main": "",
- "note": "NOT MERGED #8107: main is broken, waiting for main is not broken: the tests of version 0.2.0 run on this commit, wait for its tag",
- "side_check_ok": "",
- "state": "waiting"
+ "note": "",
+ "side_check_ok": ""
 }
