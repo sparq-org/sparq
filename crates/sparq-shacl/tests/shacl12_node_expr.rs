@@ -469,15 +469,12 @@ fn numeric_order_refines_float_ties_and_keeps_large_lexicals_exact() {
 }
 
 #[test]
-fn sum_preserves_exact_digits_and_distinguishes_capacity_from_failure() {
+fn sum_preserves_exact_digits_and_fails_beyond_its_capacity() {
     assert_eq!(
         eval("[shnex:sum (9007199254740992 1)]").unwrap(),
         ints(&[9007199254740993])
     );
-    assert_eq!(
-        eval("[shnex:sum (340282366920938463463374607431768211456000 1)]").unwrap(),
-        vec![]
-    );
+    assert!(eval("[shnex:sum (340282366920938463463374607431768211456000 1)]").is_err());
     assert!(eval("[shnex:sum [shnex:instancesOf 42]]").is_err());
 }
 
@@ -853,4 +850,277 @@ fn a_host_limit_survives_nested_calls_and_ends_with_the_review() {
     let error = with_query_budget(cancelled, |_| panic!("cancelled before review")).unwrap_err();
     assert_eq!(error, "query budget exceeded (cancelled)");
     assert_eq!(read().unwrap().len(), 3);
+}
+
+/// `shnex:if` compares its condition with `true` as a term.
+#[test]
+fn only_the_term_true_selects_then() {
+    for (condition, expected) in [
+        ("true", 1),
+        ("\"true\"^^xsd:boolean", 1),
+        ("\"1\"^^xsd:boolean", 2),
+        ("\" true \"^^xsd:boolean", 2),
+        ("false", 2),
+        ("\"true\"", 2),
+        ("(true true)", 2),
+        ("[]", 2),
+    ] {
+        let expr = format!("[shnex:if {condition}; shnex:then 1; shnex:else 2]");
+        assert_eq!(eval(&expr).unwrap(), ints(&[expected]), "{condition}");
+    }
+}
+
+#[test]
+fn the_sum_of_anything_but_numbers_is_a_failure() {
+    for member in ["\"a\"", "\"1\"", "ex:a", "true", "\"x\"^^xsd:integer"] {
+        for list in [format!("(1 {member})"), format!("({member} 1)")] {
+            assert!(eval(&format!("[shnex:sum {list}]")).is_err(), "{list}");
+        }
+    }
+    assert_eq!(eval("[shnex:sum []]").unwrap(), ints(&[0]));
+}
+
+/// Literals are nodes of a graph too, for `shnex:nodesMatching` as for `sh:targetWhere`.
+#[test]
+fn matching_nodes_can_be_literals() {
+    let data = graph("ex:a ex:p 7, 12, ex:b . ex:b ex:q 12 .");
+    let shape = "[sh:minInclusive 10]";
+    let shapes = graph(&format!(
+        "ex:Decl ex:expr [shnex:nodesMatching {shape}] .
+         ex:S a sh:NodeShape; sh:targetWhere {shape}; sh:nodeKind sh:IRI ."
+    ));
+    assert_eq!(run(&data, &shapes, &Scope::default()).unwrap(), ints(&[12]));
+    let results = sparq_shacl::validate(&data, &shapes).results;
+    let focus: Vec<_> = results.into_iter().map(|r| r.focus_node).collect();
+    assert_eq!(focus, ints(&[12]));
+}
+
+/// An argument with an error is an error of `sparql:bound`, and one without a node is unbound.
+#[test]
+fn bound_tells_an_error_from_an_unbound_argument() {
+    let no = vec![Literal::from(false).into()];
+    assert_eq!(eval("[sparql:bound ([])]").unwrap(), no);
+    assert!(eval("[sparql:bound ((1 2))]").is_err());
+    assert!(eval("[sparql:bound ([shnex:instancesOf 42])]").is_err());
+}
+
+#[test]
+fn parameters_of_the_wrong_type_are_refused() {
+    let nodes = "shnex:nodes (3 5 1)";
+    let order = "shnex:orderBy [shnex:var \"focusNode\"]";
+    for (expr, expected) in [
+        ("shnex:limit 2".to_string(), vec![3, 5]),
+        (
+            "shnex:limit \"2\"^^xsd:nonNegativeInteger".into(),
+            vec![3, 5],
+        ),
+        ("shnex:limit 0".into(), vec![]),
+        ("shnex:limit 99999999999999999999999".into(), vec![3, 5, 1]),
+        ("shnex:offset 1".into(), vec![5, 1]),
+        ("shnex:offset 1; shnex:limit 1".into(), vec![5]),
+        (order.into(), vec![1, 3, 5]),
+        (format!("{order}; shnex:desc false"), vec![1, 3, 5]),
+        (format!("{order}; shnex:desc true"), vec![5, 3, 1]),
+    ] {
+        let expr = format!("[{nodes}; {expr}]");
+        assert_eq!(eval(&expr).unwrap(), ints(&expected), "{expr}");
+    }
+    for value in ["-1", "\"2\"", "2.0", "ex:Two", "[]", "\"x\"^^xsd:integer"] {
+        for parameter in ["shnex:limit", "shnex:offset"] {
+            let expr = format!("[{nodes}; {parameter} {value}]");
+            assert!(eval(&expr).is_err(), "{expr}");
+        }
+    }
+    for value in ["1", "\"true\"", "\"yes\"^^xsd:boolean", "ex:Yes"] {
+        let expr = format!("[{nodes}; {order}; shnex:desc {value}]");
+        assert!(eval(&expr).is_err(), "{expr}");
+    }
+}
+
+/// Which of two functions or values is meant is not left to the order of the statements.
+#[test]
+fn an_expression_has_one_function_and_one_value_for_each_parameter() {
+    let order = "shnex:orderBy [shnex:var \"focusNode\"]";
+    for expr in [
+        format!("shnex:nodes (3 5 1); {order}; shnex:limit 1"),
+        format!("shnex:nodes (3 5 1); {order}; shnex:limit 1; shnex:offset 1"),
+        "shnex:count (1); shnex:sum (1)".into(),
+        "shnex:count (1); sh:sum (1)".into(),
+        "shnex:count (1), (2)".into(),
+        "shnex:count (1); sh:count (2)".into(),
+        "shnex:nodes (1), (2); shnex:limit 1".into(),
+        "shnex:if true; shnex:then 1, 2".into(),
+        "shnex:pathValues ex:p; shnex:var \"focusNode\"".into(),
+    ] {
+        assert!(eval(&format!("[{expr}]")).is_err(), "{expr}");
+    }
+    // Other statements about the expression don't change what it means.
+    let commented = "[shnex:count (4 5); rdfs:comment \"two\", \"deux\"]";
+    assert_eq!(eval(commented).unwrap(), ints(&[2]));
+}
+
+#[test]
+fn sparql_operators_compute_what_their_name_says() {
+    for (expr, expected) in [
+        ("plus (7 2)", "9"),
+        ("subtract (7 2)", "5"),
+        ("multiply (7 2)", "14"),
+        ("divide (7 2)", "3.5"),
+        ("unary-plus (7)", "7"),
+        ("unary-minus (7)", "-7"),
+        ("logical-not (true)", "false"),
+        ("logical-not (false)", "true"),
+        ("equals (7 7.0)", "true"),
+        ("equals (7 2)", "false"),
+        ("not-equals (7 7.0)", "false"),
+        ("not-equals (7 2)", "true"),
+        ("less-than (2 7)", "true"),
+        ("less-than (7 7)", "false"),
+        ("less-than-or-equal (7 7)", "true"),
+        ("less-than-or-equal (7 2)", "false"),
+        ("greater-than (7 2)", "true"),
+        ("greater-than (7 7)", "false"),
+        ("greater-than-or-equal (7 7)", "true"),
+        ("greater-than-or-equal (2 7)", "false"),
+    ] {
+        let result = eval(&format!("[sparql:{expr}]")).unwrap();
+        let [Term::Literal(value)] = result.as_slice() else {
+            panic!("{expr}: {result:?}");
+        };
+        assert_eq!(value.value(), expected, "{expr}");
+    }
+    for expr in [
+        "subtract (7)",
+        "less-than (1 2 3)",
+        "unary-minus (7 2)",
+        "logical-not ()",
+    ] {
+        assert!(eval(&format!("[sparql:{expr}]")).is_err(), "{expr}");
+    }
+}
+
+#[test]
+fn functions_refuse_an_argument_with_several_nodes() {
+    for expr in ["[sparql:plus ((1 2) 4)]", "[sparql:abs ((1 2))]"] {
+        assert!(eval(expr).is_err(), "{expr}");
+    }
+    let with_functions = |expr: &str| {
+        let shapes = graph(&format!("{FUNCTIONS} ex:Decl ex:expr {expr} ."));
+        run(&graph(""), &shapes, &Scope::default())
+    };
+    assert!(with_functions("[ex:echo ((1 2))]").is_err());
+    assert_eq!(with_functions("[ex:echo ([])]").unwrap(), vec![]);
+    assert_eq!(with_functions("[ex:echo (7)]").unwrap(), ints(&[7]));
+}
+
+#[test]
+fn conforms_to_shape_takes_one_node_and_one_shape() {
+    let result = |arguments: &str| {
+        let shapes = graph(&format!(
+            "ex:Small a sh:NodeShape; sh:maxInclusive 5 .
+             ex:Decl ex:expr [shnex:conformsToShape ({arguments})] ."
+        ));
+        run(&graph(""), &shapes, &Scope::default())
+    };
+    assert_eq!(
+        result("1 ex:Small").unwrap(),
+        vec![Literal::from(true).into()]
+    );
+    assert_eq!(
+        result("9 ex:Small").unwrap(),
+        vec![Literal::from(false).into()]
+    );
+    assert_eq!(result("[] ex:Small").unwrap(), vec![]);
+    for arguments in [
+        "(1 2) ex:Small",
+        "1 (ex:Small ex:Small)",
+        "1 2",
+        "1 ex:Unknown",
+    ] {
+        assert!(result(arguments).is_err(), "{arguments}");
+    }
+}
+
+/// Only its key parameter makes an expression a call of a function.
+#[test]
+fn a_named_parameter_function_needs_its_key() {
+    let function = "ex:scale a sh:NamedParameterExpressionFunction;
+        sh:parameter [sh:path ex:value; sh:keyParameter true], [sh:path ex:by; sh:optional true];
+        sh:bodyExpression [sparql:multiply ([shnex:arg ex:value]
+            [sparql:coalesce ([shnex:arg ex:by] 10)])] .";
+    let result = |expr: &str| {
+        let shapes = graph(&format!("{function} ex:Decl ex:expr {expr} ."));
+        run(&graph(""), &shapes, &Scope::default())
+    };
+    assert_eq!(result("[ex:value 4; ex:by 3]").unwrap(), ints(&[12]));
+    assert_eq!(result("[ex:value 4]").unwrap(), ints(&[40]));
+    assert!(result("[ex:by 3]").is_err());
+    assert!(result("[ex:other 3]").is_err());
+}
+
+/// `shnex:nodesMatching` looks at the subjects and the objects of the data graph.
+#[test]
+fn matching_nodes_come_from_subjects_and_objects() {
+    let data = graph("ex:a ex:p ex:b . ex:b ex:p 7 . ex:c ex:p 'text' .");
+    let matching = |shape: &str| {
+        let shapes = graph(&format!("ex:Decl ex:expr [shnex:nodesMatching {shape}] ."));
+        let mut nodes = run(&data, &shapes, &Scope::default()).unwrap();
+        nodes.sort_by_key(ToString::to_string);
+        nodes
+    };
+    let all = vec![iri("a"), iri("b"), iri("c")];
+    assert_eq!(matching("[a sh:NodeShape; sh:nodeKind sh:IRI]"), all);
+    let leaf = "[a sh:NodeShape; sh:nodeKind sh:IRI; sh:property [sh:path ex:p; sh:maxCount 0]]";
+    assert_eq!(matching(leaf), vec![]);
+    let data = graph("ex:a ex:p ex:b .");
+    let shapes = graph(&format!("ex:Decl ex:expr [shnex:nodesMatching {leaf}] ."));
+    assert_eq!(
+        run(&data, &shapes, &Scope::default()).unwrap(),
+        vec![iri("b")]
+    );
+}
+
+/// A SPARQL function call has to give every argument that its declaration demands.
+#[test]
+fn sparql_calls_check_the_number_of_arguments() {
+    let values = |parameters: &str, call: &str| {
+        let shapes = graph(&format!(
+            r#"ex:f a sh:ListParameterExpressionFunction; sh:bodyExpression 42; sh:parameter {parameters} .
+            ex:S sh:targetNode ex:focus; sh:sparql [sh:select """SELECT $this ?value WHERE {{
+                BIND(<urn:ex:f>({call}) AS ?value) FILTER(BOUND(?value)) }}"""] ."#
+        ));
+        let report = sparq_shacl::validate(&graph("ex:focus ex:p 1 ."), &shapes);
+        let results = report.results.into_iter();
+        results.filter_map(|r| r.value).collect::<Vec<_>>()
+    };
+    let first = "[sh:path shnex:arg0]";
+    let both = "[sh:path shnex:arg0], [sh:path shnex:arg1]";
+    let optional = "[sh:path shnex:arg0], [sh:path shnex:arg1; sh:optional true]";
+    assert_eq!(values(first, "1"), ints(&[42]));
+    assert_eq!(values(first, ""), vec![]);
+    assert_eq!(values(both, "1, 2"), ints(&[42]));
+    assert_eq!(values(both, "1"), vec![]);
+    assert_eq!(values(optional, "1"), ints(&[42]));
+    assert_eq!(values(optional, "1, 2"), ints(&[42]));
+    assert_eq!(values(optional, ""), vec![]);
+}
+
+/// Validation binds blank nodes through a function of its own. A query can't use it.
+#[test]
+fn queries_cannot_make_up_blank_nodes_of_the_data() {
+    let data = graph("ex:focus ex:p _:b . _:b ex:secret 1 .");
+    let Term::BlankNode(blank) = &GraphView::new(&data).objects(&iri("focus"), "urn:ex:p")[0]
+    else {
+        panic!("a blank node");
+    };
+    for key in ["", "xyzzy", "token"] {
+        let shapes = graph(&format!(
+            r#"ex:S sh:targetNode ex:focus; sh:sparql [sh:select """SELECT $this ?value WHERE {{
+                BIND(<urn:sparq:shacl:prebound-blank>('{}', '{key}') AS ?value)
+                FILTER(BOUND(?value)) }}"""] ."#,
+            blank.as_str()
+        ));
+        let report = sparq_shacl::validate(&data, &shapes);
+        assert!(report.results.is_empty(), "{key}: {:?}", report.results);
+    }
 }

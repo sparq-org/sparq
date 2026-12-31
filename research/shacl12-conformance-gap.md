@@ -138,11 +138,12 @@ requirements inherited from included sets.
 SPARQL rule templates bind required/optional parameters through the shared
 algebraic pre-binding machinery. SPARQL rules and templates expose the asserted
 triples in `GRAPH <urn:graph:base>`. Triple-rule operands default to the focus
-node. The supported strict expression subset propagates failures, including
-path-focus cardinality failures. Custom expression functions called from rule
-queries reuse the shared evaluator. Conditions include shape-class superclasses.
+node. They and the derived values use the shared node-expression evaluator, and
+its failures are failures of the rule set, including path-focus cardinality
+failures and a use of the focus node in a global rule. Custom expression
+functions called from rule queries reuse the same evaluator. Conditions include shape-class superclasses.
 Expected derived values are frozen at layer entry and removed unless a rule
-also infers them. Temporary triples and their annotations are removed after
+also infers them, together with their annotations. Temporary triples and their annotations are removed after
 all layers. Declared rule entailments run before validation; strict validation
 returns rule failures through its existing failure channel.
 

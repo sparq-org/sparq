@@ -90,5 +90,5 @@ fn run_entry(entry: &Entry) -> Result<Outcome, String> {
             Outcome::Fail(support::NOT_REJECTED.into())
         });
     }
-    compare_report(entry, &validate(data, shapes), false)
+    compare_report(entry, &validate(data, shapes))
 }

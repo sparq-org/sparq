@@ -301,6 +301,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   is recorded as ill-formed, and the report then never conforms (`POST /shacl/validate` answers 413, the MCP tool with an error). Long messages, paths and values in results count against a byte limit. `POST /shacl/validate` runs
   under the time, row and byte limits of a query.
 
+- **sparq-shacl:** three kinds of shapes are no longer skipped without a word: a shape whose
+  only target is `sh:targetWhere`, a shape without a type that `sh:shape` names in the data,
+  and a shape that is a class through a subclass of `rdfs:Class` or `sh:NodeShape` in the
+  shapes graph, such as `owl:Class`. Strict validation also checks named shapes that nothing
+  refers to, and refuses a blank node that is both a shape and a class.
+
+- **sparq-shacl:** a constraint component whose query doesn't parse, or that has none, no longer
+  goes missing without a word: strict validation refuses the shapes graph, and `validate` has a
+  diagnostic. The same now holds for the other rules that SHACL 1.2 has for queries: one plain
+  string for each, `?this` in the projection, `?PATH` as a predicate only, one variable in a node
+  expression, and one namespace for each prefix. A component is used when any of its validators
+  can run, not only when the first one can. A component whose query can't take the path of a
+  property shape skips that shape. Before, it asked about every predicate.
+
 - **sparq-engine:** a deadline or a cancelled query also stops `DISTINCT`, property path and
   counting scans that read many rows and find few values. The limits also apply while a chain of
   property paths is joined through a node with very many edges.
@@ -350,9 +364,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   agree or a projected variable to equal a constant. Branch filters and VALUES see
   the restored bindings. SELECT counts each projected tuple once. Inverse and range
   rewrites preserve the RDF subject restriction on literals.
+- **sparq-shacl:** node expressions follow the text of SHACL 1.2 in more cases. `shnex:sum` of
+  anything but numbers is an error, as in SPARQL, and no longer the sum of the rest.
+  `shnex:nodesMatching` finds literals too. `shnex:if` takes only the term `true` for true. An
+  expression with two functions, such as `shnex:orderBy` with `shnex:limit`, or with a `limit`,
+  `offset` or `desc` of the wrong type is refused; before, a part of it was ignored.
+- **sparq-shacl:** SHACL 1.2 rules (`rules12`, `sh:entailment`) take every node expression in
+  `sh:subject`, `sh:predicate` and `sh:object` and in the derived values that a rule expects.
+  Before, rules with one of most kinds, such as `shnex:sum` or a filter shape, were refused. In a
+  rule without a shape, an expression that needs a focus node is a failure, as the draft says. A
+  shape that `sh:deactivated [ … ]` switches off for a node gives that node no rules and no
+  derived values. Annotations of derived triples are dropped with them. A template can be a
+  subclass of `sh:SPARQLRule`.
 - **sparq-server, sparq-cli:** XML and TSV results keep the base direction of a literal
   (`its:dir` and `@en--rtl`). They dropped it.
 
+- **sparq-shacl:** `sh:datatype` checks dates, times and numbers against the exact XSD forms.
+  Integers of more than 38 digits are valid now. A time without seconds (`12:30`), a year
+  with a needless leading zero, and a date or time with spaces around it are invalid now.
 - **sparq-solid** keeps the full readable union as the default graph when a query
   opts in alongside other dataset clauses. `FROM NAMED` limits only `GRAPH`
   patterns. Even `GRAPH <g> { }` requires read access to `g` with the opt-in.
@@ -367,10 +396,26 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   Compaction no longer drops a direction that a `@language` container cannot hold, or
   writes a relative IRI that resolves to another IRI. `rdfDirection` no longer converts a
   literal that a value object cannot hold in full.
+- **sparq-shacl:** node expressions in `sh:targetNode`, `sh:values`, `sh:defaultValue` and
+  `sh:deactivated` are no longer ignored without a word when they are not SPARQL-based. With
+  the feature `shacl-af` each kind works, such as `sh:targetNode [ shnex:instancesOf ex:C ]`.
+  Without it they are reported as ill-formed. With the feature, shapes inside an expression
+  also apply their own `sh:expression`, `sh:nodeByExpression` and
+  `sh:qualifiedValueShapesDisjoint`. A blank node in `sh:targetNode` that is no node
+  expression is reported and no longer a target itself.
+- **sparq-shacl:** `sh:deactivated` of a single constraint, on the node of an `sh:sparql`
+  constraint or in an annotation such as `sh:minCount 1 {| sh:deactivated [ … ] |}`, can be a
+  node expression, as SHACL 1.2 defines. It is computed for each focus node. Before, the
+  expression was ignored without a word and the constraint always applied. A value that is
+  neither one boolean literal nor a node expression is reported as ill-formed.
 - **sparq-reason:** `MaterializedN3Graph` agreed with a fresh run only for some insert
   orders when a premise joined on the subject of a `log:uri` over a literal that is not a
   plain `xsd:string`, or read a variable written inside a triple term in a builtin
   operand. (#2895)
+- **sparq-shacl:** when the expression of `sh:nodeByExpression` gives a node that is not the IRI
+  of a shape in the shapes graph, that is a failure now, as SHACL 1.2 asks. Before, the node was
+  skipped, so a misspelled shape accepted everything. Results of `sh:nodeByExpression` name the
+  computed shape as their `sh:sourceConstraint`, and those of `sh:expression` the expression.
 - **sparq-jsonld:** compaction and framing keep JSON literals as they are, also
   arrays, `null` and those that contain framing keywords, and no longer put another
   value under a `@json` or `@list` term that would read it differently. A term named
@@ -388,13 +433,27 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   as nodes. The compacted
   `@context` declares only the prefixes that a JSON-LD processor resolves as written.
 
+- **sparq-shacl:** a call of a custom SPARQL function in a node expression works when its node
+  has other statements too, such as an `rdfs:comment`. Before, the order of the statements
+  decided whether the call was read or refused as unsupported.
+
 - **sparq-server:** with the `brtpf` feature, a binding can hold a literal that contains
   spaces, and the page links of a `GET /tpf` response keep its `values` parameter. Before,
   the first was refused and every page after the first was unrestricted.
 
+- **sparq-shacl:** a SHACL-AF rule that can't be read no longer goes missing without a word.
+  `Inference::failures` lists it, and `validate_with_domain` has a diagnostic: for example a rule
+  whose `sh:construct` doesn't parse, or whose `sh:object` is an unknown function. A rule with two
+  queries is ill-formed; before, one of them ran.
+
 - **sparq-fedclient:** a brTPF binding restricts the position its variable has in the
   pattern, whatever the variable is called, and `BrTpfSource::solutions` returns each match
   once. `encode_bindings_text` takes the pattern as its first argument.
+
+- **sparq-shacl:** an annotation on one constraint, such as
+  `sh:minCount 1 {| sh:severity sh:Info |}`, now works for every kind of constraint. Before,
+  counts, lengths, ranges, patterns, lists, comparisons, `sh:closed`, queries and custom
+  components ignored its severity, its messages and `sh:deactivated true`.
 
 ### Merged changes
 

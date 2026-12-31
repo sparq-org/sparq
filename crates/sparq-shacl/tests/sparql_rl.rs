@@ -355,3 +355,245 @@ fn a_long_declaration_is_not_read_for_every_part() {
         assert_eq!(rule(100), Ok(()));
     }
 }
+
+#[track_caller]
+fn accepts(source: &str) {
+    let source = format!("PREFIX : <http://example/> {source}");
+    parse(&source, BASE).unwrap_or_else(|e| panic!("{source}: {e}"));
+}
+#[track_caller]
+fn refuses(source: &str) {
+    let source = format!("PREFIX : <http://example/> {source}");
+    let error = parse(&source, BASE).expect_err(&source);
+    assert_eq!(error.kind, ErrorKind::Syntax, "{source}");
+}
+
+/// Lists, property lists and reified triples can stand without a predicate.
+#[test]
+fn only_a_subject_that_says_something_needs_no_predicate() {
+    for subject in ["[ :p 1 ]", "(1 2)", "<<:a :p :b>>", "<<:a :p :b ~:r>>"] {
+        for rest in [".", ":q 1 .", ". :a :p 1 ."] {
+            accepts(&format!("DATA {{ {subject} {rest} }}"));
+            accepts(&format!(
+                "RULE {{ {subject} {rest} }} WHERE {{ {subject} {rest} }}"
+            ));
+        }
+    }
+    for subject in ["[]", "()", ":a", "_:b", "<<(:a :p :b)>>"] {
+        refuses(&format!("DATA {{ {subject} . }}"));
+        refuses(&format!("RULE {{ {subject} . }} WHERE {{}}"));
+        refuses(&format!("RULE {{}} WHERE {{ {subject} . }}"));
+        accepts(&format!("RULE {{}} WHERE {{ {subject} :p 1 }}"));
+    }
+}
+
+#[test]
+fn a_pattern_starts_with_any_term_and_a_list_of_predicates_can_end_early() {
+    for subject in [
+        ":a",
+        "_:b",
+        "?s",
+        "1",
+        "'a'",
+        "'''a'''",
+        "true",
+        "false",
+        "()",
+        "(1)",
+        "[]",
+        "[ :p 1 ]",
+        "<<:a :p 1>>",
+        "<<(:a :p 1)>>",
+    ] {
+        accepts(&format!("RULE {{}} WHERE {{ {subject} ^:p ?x }}"));
+        accepts(&format!("RULE {{}} WHERE {{ ?x :p 1 . {subject} ^:p ?x }}"));
+    }
+    for end in [
+        "",
+        ";",
+        ";;",
+        "; .",
+        "; :q 2",
+        ";; a :c ;",
+        ", 2",
+        ", 2 ; .",
+    ] {
+        accepts(&format!("DATA {{ :a :p 1 {end} }}"));
+        accepts(&format!(
+            "RULE {{ :a :p 1 {end} }} WHERE {{ :a :p 1 {end} }}"
+        ));
+    }
+}
+
+#[test]
+fn reifiers_and_annotations_follow_an_object() {
+    for reifier in [
+        "~",
+        "~ :r",
+        "~ _:r",
+        "~ []",
+        "~ :r {| :q 1 |}",
+        "{| :q 1 |}",
+        "~ ~ :r",
+    ] {
+        accepts(&format!("DATA {{ :a :p 1 {reifier} . :b :p 1 }}"));
+        accepts(&format!("DATA {{ :a :p 1 {reifier}, 2 ; :q 3 }}"));
+        accepts(&format!(
+            "RULE {{ :a :p 1 {reifier} }} WHERE {{ :a :p 1 {reifier} ; :q 3 }}"
+        ));
+    }
+    accepts("RULE { ?a :p 1 ~ ?r ; :q 1 } WHERE { ?a :p 1 ~ ?r ; :q 1 }");
+    refuses("DATA { :a :p 1 ~ ?r }");
+    refuses("DATA { :a :p 1 ~ 1 }");
+    for reifier in ["", "~", "~ :r", "~ _:r", "~ []"] {
+        accepts(&format!("DATA {{ <<:a :p 1 {reifier}>> :q 1 }}"));
+        accepts(&format!("RULE {{}} WHERE {{ <<:a :p 1 {reifier}>> :q 1 }}"));
+    }
+    accepts("RULE { <<:a :p 1 ~ ?r>> :q 1 } WHERE { <<:a :p 1 ~ ?r>> :q 1 }");
+    refuses("DATA { <<:a :p 1 ~ ?r>> :q 1 }");
+    refuses("DATA { <<:a :p 1 ~ 'r'>> :q 1 }");
+}
+
+#[test]
+fn a_triple_term_takes_no_paths_lists_or_reified_triples() {
+    for inner in [
+        ":a :p ()",
+        ":a :p (1)",
+        ":a :p [ :q 1 ]",
+        "() :p 1",
+        "(1) :p 1",
+        "[ :q 1 ] :p 1",
+        ":a :p <<:a :p 1>>",
+        "<<:a :p 1>> :p 1",
+        ":a :p/:q 1",
+        ":a ^:p 1",
+        ":a (:p) 1",
+    ] {
+        refuses(&format!("DATA {{ :s :o <<({inner})>> }}"));
+        refuses(&format!("RULE {{}} WHERE {{ :s :o <<({inner})>> }}"));
+    }
+    for inner in [
+        "[] :p []",
+        ":a a '''b'''",
+        ":a :p <<(:a :p 1)>>",
+        ":a :p true",
+    ] {
+        accepts(&format!("DATA {{ :s :o <<({inner})>> }}"));
+        accepts(&format!("RULE {{}} WHERE {{ :s :o <<({inner})>> }}"));
+    }
+    accepts("DATA { << <<:a :p 1>> :q <<:b :p 1>> >> :r 1 }");
+    accepts("RULE {} WHERE { :s :o <<(?a ?b ?c)>> }");
+    refuses("DATA { :s :o <<(:a ?b 1)>> }");
+    refuses("RULE {} WHERE { << :a :p/:q 1 >> :r 1 }");
+}
+
+#[test]
+fn expressions_follow_the_operators_of_sparql() {
+    for expression in [
+        "?a || ?b",
+        "?a || ?b && ?c || ?d",
+        "+?a",
+        "-?a",
+        "!?a",
+        "- ?a",
+        "!(?a || ?b)",
+        "?a + -?b",
+        "?a - !?b",
+        "?a * -?b",
+        "?a +1*2",
+        "?a -1 +2",
+        "?a IN ()",
+        "?a NOT IN (1)",
+        "(?a IN (1)) IN (2)",
+        "?a + 1 IN (1) || ?b",
+        "<<(:a :p 'x')>>",
+        "<<(:a :p '''x''')>>",
+        "<<(:a :p true)>>",
+        "<<(:a :p false)>>",
+        "<<(:a :p 1)>>",
+        "<<(?a ?b ?c)>>",
+        "<<(:a :p 'x'@en)>>",
+        "<<(:a a <<(:a :p :b)>>)>>",
+        ":f(1, 2)",
+        ":f",
+    ] {
+        accepts(&format!("RULE {{}} WHERE {{ SET(?v := {expression}) }}"));
+    }
+    for expression in [
+        "?a ||",
+        "|| ?a",
+        "?a ?b",
+        "?a 1",
+        "?a + + + ?b",
+        "!+?a",
+        "+-?a",
+        "?a IN (1) IN (2)",
+        "?a IN (1) = ?b",
+        "?a = 1 IN (1)",
+        "?a NOT (1)",
+        "<<(:a :p _:b)>>",
+        "<<(:a :p 1>>",
+        "(1, 2)",
+    ] {
+        refuses(&format!("RULE {{}} WHERE {{ SET(?v := {expression}) }}"));
+    }
+}
+
+#[test]
+fn a_builtin_function_takes_as_many_arguments_as_sparql_says() {
+    for (names, least, most) in [
+        ("NOW UUID STRUUID", 0, 0),
+        ("BNODE", 0, 1),
+        (
+            "STR LANG LANGDIR DATATYPE IRI URI ABS CEIL FLOOR ROUND STRLEN UCASE LCASE \
+             ENCODE_FOR_URI YEAR MONTH DAY HOURS MINUTES SECONDS TIMEZONE TZ isIRI isURI isBLANK \
+             isLITERAL isNUMERIC hasLANG hasLANGDIR isTRIPLE SUBJECT PREDICATE OBJECT",
+            1,
+            1,
+        ),
+        (
+            "LANGMATCHES CONTAINS STRSTARTS STRENDS STRBEFORE STRAFTER STRLANG STRDT sameTerm",
+            2,
+            2,
+        ),
+        ("SUBSTR REGEX", 2, 3),
+        ("IF STRLANGDIR TRIPLE", 3, 3),
+        ("REPLACE", 3, 4),
+        ("CONCAT", 0, 5),
+    ] {
+        for name in names.split_whitespace() {
+            for count in 0..=5 {
+                let call = format!("{name}({})", vec!["?a"; count].join(", "));
+                let rule = format!("RULE {{}} WHERE {{ SET(?v := {call}) }}");
+                if (least..=most).contains(&count) {
+                    accepts(&rule);
+                } else {
+                    refuses(&rule);
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn an_error_names_its_line_and_column() {
+    let error = parse("RULE {}\n  WHERE { ?s ?p }", BASE).unwrap_err();
+    let text = error.to_string();
+    assert!(text.starts_with("2:17: "), "{text}");
+    assert!(text.ends_with(&error.message), "{text}");
+    // The position of a wrong escape is that of its backslash.
+    let source = "DATA { <urn:a> <urn:p> 'abc\\uD800' }";
+    let error = parse(source, BASE).unwrap_err();
+    assert_eq!(error.offset, source.find('\\').unwrap());
+}
+
+/// What a declaration costs grows with its length, not with a multiple of it.
+#[test]
+fn many_long_prefix_names_can_be_declared() {
+    let name = "x".repeat(100);
+    let declarations: String = (0..1_200)
+        .map(|i| format!("PREFIX {name}{i}: <v{i}/>\n"))
+        .collect();
+    let document = parse(&declarations, BASE).unwrap();
+    assert_eq!(document.statements.len(), 1_200);
+}

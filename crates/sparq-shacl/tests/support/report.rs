@@ -11,13 +11,7 @@ use oxrdf::Term;
 use sparq_shacl::view::GraphView;
 use sparq_shacl::{Path, ValidationReport, ValidationResult};
 
-/// `compare_source_constraint` is each suite's choice, because only `sh:sparql`
-/// results carry an `sh:sourceConstraint`.
-pub fn compare_report(
-    entry: &Entry,
-    report: &ValidationReport,
-    compare_source_constraint: bool,
-) -> Result<Outcome, String> {
+pub fn compare_report(entry: &Entry, report: &ValidationReport) -> Result<Outcome, String> {
     let view = entry.view;
     let node = entry.object(MF, "result")?;
     let conforms = matches!(
@@ -35,7 +29,7 @@ pub fn compare_report(
     let expected: Vec<Expected> = view
         .objects(&node, &format!("{SH}result"))
         .iter()
-        .map(|r| Expected::parse(view, r, compare_source_constraint))
+        .map(|r| Expected::parse(view, r))
         .collect::<Result<_, _>>()?;
     if expected.len() != report.results.len() {
         return Ok(Outcome::Fail(format!(
@@ -81,7 +75,7 @@ struct Expected {
 }
 
 impl Expected {
-    fn parse(view: &GraphView, node: &Term, source_constraint: bool) -> Result<Self, String> {
+    fn parse(view: &GraphView, node: &Term) -> Result<Self, String> {
         let object = |local: &str| view.object(node, &format!("{SH}{local}"));
         let named = |local: &str| match object(local) {
             Some(Term::NamedNode(n)) => Some(n.into_string()),
@@ -96,7 +90,7 @@ impl Expected {
             severity: named("resultSeverity"),
             component: named("sourceConstraintComponent"),
             source_shape: object("sourceShape"),
-            source_constraint: object("sourceConstraint").filter(|_| source_constraint),
+            source_constraint: object("sourceConstraint"),
             messages: view.objects(node, &format!("{SH}resultMessage")),
         })
     }
