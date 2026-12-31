@@ -5,7 +5,7 @@
  "message": "`backup::export` built every triple of the dataset as terms, then the whole\ntext, and only then wrote it. It now writes the text piece by piece. The header\ncomes first and holds the length and digest of the body, so a long body is\nserialised twice, and a short one is kept. The artifact stays the same.\n\nA triple that could not be restored, such as one with a literal as predicate,\nis an error now. Before, the export panicked.\n\nThe features `backup` and `change-stream` no longer need the serialisers of\nsparq-engine; only the tests do.\n\nClaude-Session: https://claude.ai/code/session_016VTbNjpTEp5vdu5uJQgNWK\n\n",
  "thread": "cmsg_01SxfworQBfyevnJT75QXMSGCthMumYdoaqjAXxKFCvoeV",
  "joined": "2026-12-31T01:37:13.051439+00:00",
- "hold_from": "2026-12-31T02:21:06.222890+00:00",
+ "hold_from": "2026-12-31T10:32:41.755329+00:00",
  "reruns": 0,
  "built_with": "",
  "fixes_main": "",

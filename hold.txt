@@ -1,1 +1,0 @@
-release: v0.2.0 can't be built for Windows, main waits for the 0.2.1 version commit (private-fix thread)

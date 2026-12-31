@@ -5,7 +5,7 @@
  "message": "`sparq-server` forks the dataset for every commit. `Graph::fork` shares the\nindexes and the dictionary of each graph, but it made a new `Graph` for every\nnamed graph and a new list and name index around them. A fork of a dataset in\nmemory now shares the list. The first change on one side copies the list, and\na graph is forked when it is first written to.\n\n`Graph::compact` leaves a graph in memory without pending changes as it is, and\n`Graph::changes_since` passes over the graphs that both states share. The named\ngraphs of a store on disk are forked as before, because each has its own log.\n\nClaude-Session: https://claude.ai/code/session_016VTbNjpTEp5vdu5uJQgNWK\n",
  "thread": "cmsg_01SxfworQBfyevnJT75QXMSGCthMumYdoaqjAXxKFCvoeV",
  "joined": "2026-12-31T02:44:56.285205+00:00",
- "hold_from": "2026-12-31T02:44:56.285205+00:00",
+ "hold_from": "2026-12-31T10:32:41.755329+00:00",
  "reruns": 0,
  "built_with": "",
  "fixes_main": "",
