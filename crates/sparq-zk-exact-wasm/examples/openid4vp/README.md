@@ -15,13 +15,15 @@ wasm-bindgen --target nodejs --out-dir "$SPARQ_PQ_CROSS/pkg" \
   "${CARGO_TARGET_DIR:-target}/wasm32-unknown-unknown/release/sparq_zk_exact_wasm.wasm"
 cargo run --locked --release -p sparq-zk-exact-wasm --example cross -- write "$SPARQ_PQ_CROSS"
 node "$demo/local.mjs" "$SPARQ_PQ_CROSS"
+node "$demo/local.mjs" "$SPARQ_PQ_CROSS" bound-select
 node --test "$demo/profile.test.mjs" "$demo/local.test.mjs"
 ```
 
-The example prints the synthetic query and consent preview, then the accepted
-answer and count of consumed challenges. It waits for the wallet's scheduled
+Each invocation prints the synthetic query and consent preview, then the accepted
+result and count of consumed challenges. It waits for the wallet's scheduled
 release second. A slow machine can miss the slot. The transport tests alone
-run with `node --test "$demo/profile.test.mjs"` without building Rust.
+run with `node "$demo/local.mjs" "$SPARQ_PQ_CROSS" bound-select
+node --test "$demo/profile.test.mjs"` without building Rust.
 
 ## What crosses the socket
 
@@ -29,9 +31,20 @@ The [profile](../../../../site/specs/zksparql-answers-oid4vp.typ) defines
 the DCQL mapping. GET /request is a local handoff of form-encoded authorization
 parameters. Both roles know the local-shop client ID and ephemeral loopback
 callback in advance. The holder restores challenge from nonce and domain from
-client_id before HolderRequest.read. The wallet imports the first synthetic
-licence from the [cross example](../cross.rs) and previews the ASK answer.
-The demo consents only to a true answer. POST /answer uses direct_post with
+client_id before HolderRequest.read. The wallet imports a synthetic
+licence from the [cross example](../cross.rs) and previews the query, issuer
+and result before the scripted consent decision.
+
+- The default ASK uses the first fixture and consents only to a true answer.
+- The bound-select command uses the second fixture. The verifier retains its
+  validity and holder checks and computes the accepted status digest from the
+  fixture. The wallet supplies the synthetic holder seed and local revocation
+  snapshot through the existing wallet APIs. No status URL is fetched.
+  The demo consents to a holder-bound SELECT result. The two UNION branches
+  intentionally disclose the synthetic birth date and amount. The test compares
+  both typed RDF terms with the fixture and the entire result with the preview.
+
+POST /answer uses direct_post with
 state and a single object in vp_token.answer. Only the verifier sees the
 session and only its original VerifierRequest can credit that session.
 
@@ -41,8 +54,8 @@ the stored request's presentation budget to canonical bytes independently of
 the form limit. The wrapper accepts only the field shapes and JSON serialization
 emitted here. It handles neither arbitrary OpenID clients nor general JSON-LD.
 
-The HTTP test covers one unbound ASK. The transport tests also cover the
-holderBinding flag. The in-memory acceptance store lasts one run and the
+The HTTP tests cover unbound ASK and holder-bound SELECT. Both use one
+credential and one DCQL query. The in-memory acceptance store lasts one run and the
 shared process trusts local traffic. These assumptions exclude deployment,
 durable replay handling and external wallets. See the [wallet documentation](../../README.md)
 for the method's limitations and application responsibilities.

@@ -1,4 +1,4 @@
-// One synthetic ASK exchange. The wallet and verifier share a process so
+// One synthetic exchange. The wallet and verifier share a process so
 // the example can register a random loopback port without discovery.
 import { createServer } from 'node:http';
 import { once } from 'node:events';
@@ -26,9 +26,17 @@ function present(api, input, fields, uri, consent) {
   try {
     if (JSON.parse(holder.explain()).firstFailure !== null) throw Error('request does not fit');
     const index = wallet.importCredential(input.credential, input.registration);
-    const at = now() + 15;
+    if (input.seed) wallet.addHolderSecret(new Uint8Array(input.seed));
+    if (input.status) {
+      const { url, purposes, list, bits } = input.status;
+      wallet.addStatusSnapshot(url, purposes, new Uint8Array(list), bits);
+    }
+    const at = now() + 20;
     const bytes = holder.present(domain, wallet, new Uint32Array([index]), 4, at, clock,
-      answer => consent({ query: qr.query, issuers: qr.trustedIssuers, ...JSON.parse(answer) }));
+      answer => consent({
+        query: qr.query, issuers: qr.trustedIssuers,
+        holderBinding: Object.hasOwn(qr, 'holderBinding'), ...JSON.parse(answer),
+      }));
     return directPost(bytes, fields.get('state'));
   } finally {
     wallet.free();
@@ -50,12 +58,21 @@ async function form(req, limit) {
   return new URLSearchParams(Buffer.concat(chunks).toString());
 }
 
-export async function exchange(dir, consent) {
+export async function exchange(dir, consent, flow = 'ask') {
   const module = pathToFileURL(resolve(dir, 'pkg/sparq_zk_exact_wasm.js'));
   const { default: api } = await import(module.href);
-  // Only the unbound synthetic ASK case produced by the sibling cross example.
-  const [input] = JSON.parse(await readFile(join(dir, 'cases.json'), 'utf8'));
+  if (!['ask', 'bound-select'].includes(flow)) throw Error('expected ask or bound-select');
+  const cases = JSON.parse(await readFile(join(dir, 'cases.json'), 'utf8'));
+  const input = cases[flow === 'ask' ? 0 : 1];
   const template = { ...input.template, domain, from: now() - 1, until: now() + 600 };
+  if (flow === 'bound-select') {
+    const { url, purposes, list, bits } = input.status;
+    template.checks.status.accepted = [
+      api.statusSnapshotDigest(url, purposes, new Uint8Array(list), bits),
+    ];
+    template.query = 'SELECT ?v WHERE { { ?s <https://schema.org/birthDate> ?v } UNION { ?s <urn:payments:amount> ?v } }';
+    template.maxResults = 2;
+  }
   const state = randomBytes(32).toString('base64url');
   const session = randomBytes(32);
   const verifier = api.VerifierRequest.create(JSON.stringify(template), session);
@@ -104,7 +121,8 @@ export async function exchange(dir, consent) {
     if (!response.ok) throw Error('answer refused');
     await response.json();
     if (accepted.session !== 'u' + session.toString('base64url')) throw Error('wrong session');
-    return { answer: accepted.answer, acceptedChallenges: seen.size };
+    const result = flow === 'ask' ? { answer: accepted.answer } : { select: accepted.select };
+    return { ...result, acceptedChallenges: seen.size };
   } finally {
     server.close();
     server.closeAllConnections();
@@ -113,8 +131,10 @@ export async function exchange(dir, consent) {
 }
 
 if (import.meta.main) {
-  console.log(await exchange(process.argv[2], ({ query, issuers, answer }) => {
-    console.log({ query, issuers: issuers.map(entry => entry.issuer), answer });
-    return answer === true;
-  }));
+  const flow = process.argv[3] ?? 'ask';
+  console.dir(await exchange(process.argv[2], ({ query, issuers, answer, select, holderBinding }) => {
+    console.dir({ query, issuers: issuers.map(entry => entry.issuer), holderBinding,
+      result: select ?? answer }, { depth: null });
+    return flow === 'ask' ? answer === true : holderBinding && Boolean(select);
+  }, flow), { depth: null });
 }
