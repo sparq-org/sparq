@@ -7,17 +7,17 @@
     "bb": "5.0.0-nightly.20260324"
   },
   "measured_source": {
-    "source_commit": "5f6a88338472095ce90d94ceb42df6122cf55192",
-    "source_tree": "b1601aa909456197fcbc7b551bd95dfe52b19248",
-    "observed_at_utc": "2026-12-31T00:18:18Z",
+    "source_commit": "83c0e9298e508902ac6280d4f51df2e42f884b34",
+    "source_tree": "1ea53bd4c54e2a544a33361ae6186011f03892a4",
+    "observed_at_utc": "2026-12-31T00:34:31Z",
     "platform": "Linux x86_64",
     "canonical": false,
     "tool_executable_sha256": {
       "nargo": "0852cd5631ac5ca25f744f25c931e3cff16351d9bcdbfb03cebb48a4494a0fe3",
       "bb": "d7621dfb151f55c23fb04bf274f366a6a1e0516b85a3cf0ae9165a9952509793"
     },
-    "job_sha256": "c0a0eb3feebc36c22e66a9fd190d6642ddba3fc7ca4add2fc609d7507c1213c1",
-    "independent_handoff_sha256": "9b9e30ec7c8327d9562fad0e38b8c8534e8fc92de1011ec6c959bd97e852d780"
+    "job_sha256": "9632255f24b2aa3123a296b0d6c7b9c7fdb983dfe535b8c9b042138be27c4b1e",
+    "independent_handoff_sha256": "ff910e414d014179edf4d7625875d9f453f0e14f0acaa61400479ab28007ee4c"
   },
   "measurement_method": "At measured_source, two independent runs from clean git archives of source_commit compiled every listed member with the pinned nargo, hashed the ACIR bytecode, ABI and artifact, measured `bb gates -s ultra_honk` and, for the v1 members, regenerated the noir-recursive verification key (bench/zk-compose/scripts/remeasure_result_evidence.py). The two runs agreed on every circuit size, ACIR, ABI, key and gate log hash; every v1 ACIR, ABI and key equalled its baseline record. The compiled artifact embeds its checkout path, so artifact_sha256 is kept as recorded. The two-run agreement was checked outside the repository and cannot be reproduced from it alone: job_sha256 and independent_handoff_sha256 identify the job manifest and the second run's output, which are retained outside the repository, and that output includes path-dependent artifact hashes, so a rerun will not reproduce its digest.",
   "scope": "Static circuit size, ACIR and ABI identities for the two version-4 members only. Not a runtime, proving-time, soundness or external-audit claim; no saving over earlier result versions is claimed.",
@@ -70,6 +70,7 @@
     "zk/compose/filter_value_dl_decimal/src/main.nr": "ce81674a9169172948df4d9625fe861eaf89439cecc213ae31ea100df914a7b2",
     "zk/compose/filter_value_dl_f64/src/main.nr": "de5500e62c6fb3c0cbcc2548e2f761d9ff90549abd4d97310b55c92cc854d194",
     "zk/compose/filter_value_dl_int/src/main.nr": "903c8898a341200ee94f7097191e7d0bbc93bd33ec2adc53a44ffeb545562762",
+    "zk/compose/hidden_issuer_d10/src/main.nr": "30dcb4fe796feca49ef73b4a4145e2118af5e80e9ba150c69d2f6c7470528b2e",
     "zk/compose/hidden_issuer_d4/src/main.nr": "aaf7ff3ff2e5b20053e53c8f3902e32aa1233deb4613f559ab06cce3f36cd726",
     "zk/compose/holder_pok/src/main.nr": "292eed5de39f6db1b0493e7f09d05c86001bffa5f618f0f59b8f027b95eb65bf",
     "zk/compose/holder_set_d4/src/main.nr": "07387ec071019ca12d2e8555b87a1dd2cab05770976039fdc90e6d39d992fe65",
