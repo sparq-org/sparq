@@ -6,6 +6,7 @@ use sparq_reason::n3::{reason_n3_terms, Term};
 const PREFIXES: &str = "@prefix : <http://ex/> .\n\
     @prefix xsd: <http://www.w3.org/2001/XMLSchema#> .\n\
     @prefix math: <http://www.w3.org/2000/10/swap/math#> .\n\
+    @prefix string: <http://www.w3.org/2000/10/swap/string#> .\n\
     @prefix time: <http://www.w3.org/2000/10/swap/time#> .\n";
 
 /// What each call binds `?x` to, as `"text"^^datatype`; `-` where it binds nothing.
@@ -113,6 +114,13 @@ fn a_power_without_a_finite_value_is_not_written_as_a_decimal() {
         ("(0 2) math:exponentiation", "\"0\"^^integer"),
         ("(2 -1) math:exponentiation", "\"0.5\"^^decimal"),
         ("1000 math:sinh", "\"INF\"^^double"),
+        // An integer that is too large for exact arithmetic is no double.
+        ("(0 -1000000000000000000000000000000000000000) math:exponentiation", "-"),
+        ("(1000000000000000000000000000000000000000 0) math:quotient", "-"),
+        ("(10.5 1000000000000000000000000000000000000000) math:exponentiation", "-"),
+        ("(1000000000000000000000000000000000000000 0e0) math:quotient", "\"INF\"^^double"),
+        ("(\"1\"^^xsd:double 0) math:quotient", "\"INF\"^^double"),
+        ("(\"0\"^^xsd:float 0) math:quotient", "\"NaN\"^^double"),
     ]);
 }
 
@@ -169,7 +177,44 @@ fn a_double_is_rounded_from_its_own_value() {
         ("-2.6e0 math:rounded", "\"-3.0e0\"^^double"),
         ("4503599627370497e0 math:rounded", "\"4.503599627370497e15\"^^double"),
         ("\"-INF\"^^xsd:double math:rounded", "\"-INF\"^^double"),
+        // The nearest double is 0.5.
+        ("\"0.49999999999999999\"^^xsd:double math:rounded", "\"1.0e0\"^^double"),
     ]);
+}
+
+/// The datatype says that a literal is a double or a float, also when its text looks like a
+/// decimal or an integer. A float has its own value, which a double can hold.
+#[test]
+fn the_datatype_makes_a_double() {
+    check(&[
+        ("(\"0.1\"^^xsd:double \"0.2\"^^xsd:double) math:sum", "\"3.0000000000000004e-1\"^^double"),
+        ("(\"0.1\"^^xsd:double 0.2) math:sum", "\"3.0000000000000004e-1\"^^double"),
+        ("(\"3\"^^xsd:double 1) math:sum", "\"4.0e0\"^^double"),
+        ("(\"3\"^^xsd:double 1) math:max", "\"3.0e0\"^^double"),
+        ("(\" 2 \"^^xsd:float 3) math:product", "\"6.0e0\"^^double"),
+        ("\"0.1\"^^xsd:float math:absoluteValue", "\"1.0000000149011612e-1\"^^double"),
+        // The nearest float is 0.5, the nearest double is not.
+        ("\"0.49999999\"^^xsd:float math:rounded", "\"1.0e0\"^^double"),
+        ("\"0.49999999\"^^xsd:double math:rounded", "\"0.0e0\"^^double"),
+        // `math:remainder` is for integers.
+        ("(\"7\"^^xsd:double 2) math:remainder", "-"),
+        // A string has no such datatype, and a text keeps the digits that were written.
+        ("(\"0.1\" \"0.2\") math:sum", "\"0.3\"^^decimal"),
+        ("(\"0.1\"^^xsd:float \"/\" \"3.0\"^^xsd:double) string:concatenation", "\"0.1/3\"^^string"),
+        // Past the range of exact arithmetic, a double loses nothing.
+        ("\"1000000000000000000000000000000000000000\"^^xsd:double math:negation", "\"-1.0e39\"^^double"),
+    ]);
+    let backward = |object: &str| {
+        let doc = format!("{PREFIXES}{{ ?x math:negation {object} }} => {{ :c :is ?x }} .\n");
+        let derived = reason_n3_terms(&doc, None).expect("the call is read").derived;
+        derived.iter().map(|t| format!("{:?}", t[2])).collect::<Vec<_>>()
+    };
+    for object in ["2.5e0", "\"2.5\"^^xsd:double", "\"INF\"^^xsd:double"] {
+        let forward = answers(&[format!("{object} math:negation")]);
+        let text = forward[0].split('"').nth(1).unwrap();
+        let wanted = Term::Lit(text.into(), "http://www.w3.org/2001/XMLSchema#double".into(), None);
+        assert_eq!(backward(object), [format!("{wanted:?}")], "{object}");
+    }
 }
 
 /// A date may have a time zone. It is not part of the day, and `time:timeZone` reads it as
@@ -203,6 +248,14 @@ fn the_parts_of_a_date_with_a_time_zone() {
     check(&[
         ("\"-0044-03-15Z\"^^xsd:date time:year", "\"-44\"^^integer"),
         ("\"-0044-03-15+01:00\"^^xsd:date time:day", "\"15\"^^integer"),
+        // Neither letters nor an offset that no place has make a time zone.
+        ("\"2024-08-31+ab:cd\" time:timeZone", "-"),
+        ("\"2024-08-31-05:3x\" time:timeZone", "-"),
+        ("\"2024-08-31+14:01\" time:timeZone", "-"),
+        ("\"2024-08-31+20:00\" time:timeZone", "-"),
+        ("\"2024-08-31+05:60\" time:timeZone", "-"),
+        ("\"2024-08-31-13:59\" time:timeZone", "\"-13:59\"^^string"),
+        ("\"2024-08-31T23:07:09+ab:cd\" time:second", "-"),
         ("\"2024-08\" time:month", "\"8\"^^integer"),
         ("\"2024-08\" time:day", "-"),
         ("\"2024-08-31+05:30\"^^xsd:date time:inSeconds", "\"1725042600\"^^integer"),
