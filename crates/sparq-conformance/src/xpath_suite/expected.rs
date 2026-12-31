@@ -45,7 +45,8 @@ pub(super) fn read(element: &Element, variables: &Variables) -> Result<Expected,
             exact: element.attribute("normalize-space") != Some("true"),
         },
         "assert-eq" => {
-            Expected::Equal(query(&element.text, variables, false, Constructors::Literals)?.text)
+            let query = query(&element.text, variables, false, Constructors::Literals)?;
+            Expected::Equal(query.written(0..0).value)
         }
         "assert-type" => match element.text.trim().strip_prefix("xs:") {
             Some(datatype) if datatype != "untypedAtomic" => Expected::Type(datatype.to_owned()),
