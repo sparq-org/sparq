@@ -1,0 +1,14 @@
+{
+ "pr": 8385,
+ "sha": "e1c6e27a1c982da6b07126b5c63d01c03e73c469",
+ "title": "fix(engine): notice when a SERVICE endpoint cuts its answer off",
+ "message": "",
+ "thread": "cmsg_01SxfworQBfyevnJT75QXMSG8CkAPdXEJ9xkkGbFNHLbAq",
+ "joined": "2026-12-31T04:55:35.728195+00:00",
+ "hold_from": "2026-12-31T04:55:35.728195+00:00",
+ "reruns": 0,
+ "built_with": "",
+ "fixes_main": "",
+ "note": "",
+ "side_check_ok": ""
+}
