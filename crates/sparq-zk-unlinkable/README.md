@@ -13,15 +13,16 @@ makes the inputs for one that hides all of them together,
 `unlinkable_claims_n16_c4_i4_d10_a4`, and has the checks of a verifier in the right order
 (`admit`). One signature of the issuer serves for every visit.
 
+## 🚀 Quickstart
+
 ```rust
 let made = inputs(&credential, &holder, &policy, &request)?;   // the holder, then `nargo` and `bb`
 admit(&policy, &request, nullifier, &challenges, &visits, |public| /* `bb verify` */)?;
 ```
 
-The documentation of the crate has a complete example, and says what a verifier can still
-learn. `crates/sparq-zk-compose/tests/unlinkable_claims.rs` makes real proofs.
+## ✨ Features
 
-## Somebody else shows the claims
+### Somebody else shows the claims
 
 The module `delegated` is for a program that acts for the holder. The holder signs which key
 may show the credential, to which verifier, until when, and which predicates:
@@ -36,7 +37,20 @@ program. The circuit is `unlinkable_delegated_n16_c4_i4_d10_a4`. A credential ha
 period, however many delegates it has, and the issuer and the delegates can recognise its
 number.
 
+### Limits
+
 Room: 16 facts in a credential, 4 claims, 16 issuers, 16 status lists with 1,024 places each.
 
 The circuit is a prototype. It is **not externally audited** (sq-qhy4), and nothing in this
 repository accepts its proofs by itself.
+
+## 📚 Learn more
+
+- The documentation of the crate has a complete example, and says what a verifier can still
+  learn.
+- `crates/sparq-zk-compose/tests/unlinkable_claims.rs` makes real proofs.
+- [How the circuits are put together](../../research/zk-inference-and-credentials.md), §5 and §6.
+
+## License
+
+MIT OR Apache-2.0, like the workspace.
