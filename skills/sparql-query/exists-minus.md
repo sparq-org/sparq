@@ -78,7 +78,7 @@ The [draft of 22 December 2026](https://www.w3.org/TR/2026/WD-sparql12-query-202
 `EXISTS` in another way: every group inside starts with the tested solution, and the rest of
 the group is joined with it. `VERSION "1.2"` (or `"1.2-basic"`) at the start of the query selects
 this rule, and so does `QueryBudget.exists_semantics: Some(ExistsSemantics::Draft20261222)`.
-An option that contradicts the announcement is an error. UPDATE has only the rule of 2013.
+An option that contradicts the announcement is an error. Queries and updates follow it alike.
 
 ```sparql
 VERSION "1.2"
