@@ -25,6 +25,10 @@ impl Transport for Endpoints {
 
 /// The sorted solutions of `SELECT * { body }`, and the requests.
 fn run(body: &str) -> (Result<Vec<String>, String>, Requests) {
+    run_after("", body)
+}
+
+fn run_after(version: &str, body: &str) -> (Result<Vec<String>, String>, Requests) {
     let load = |data: &str| {
         Graph::load_str(&format!("PREFIX : <http://e/> {data}"), "turtle").unwrap()
     };
@@ -33,7 +37,7 @@ fn run(body: &str) -> (Result<Vec<String>, String>, Requests) {
     let two = load(":a :name 'other' . :b :name 'B9' .");
     let _guard = service_transport::install(Box::new(Endpoints(one, two, requests.clone())));
     let local = load(":a :at <http://one/> . :b :at <http://two/> . :c :at 'nowhere' . :d :at <http://down/> .");
-    let result = crate::query(&local, &format!("PREFIX : <http://e/> SELECT * {{ {body} }}"));
+    let result = crate::query(&local, &format!("{version} PREFIX : <http://e/> SELECT * {{ {body} }}"));
     let result = result.map(|result| {
         let line = |row: &Vec<Option<Term>>| {
             let cell = |(v, t): (&Variable, &Option<Term>)| Some(format!("{}={}", v.as_str(), t.as_ref()?));
@@ -108,4 +112,29 @@ fn a_blank_node_matches_nothing_at_an_endpoint() {
     let ask = |inner: &str| run(&format!("BIND(BNODE() AS ?s) LATERAL {{ SERVICE <http://one/> {{ {inner} }} }}")).0;
     assert_eq!(ask("SELECT ?s ?n { ?s :name ?n } LIMIT 5").unwrap().len(), 0);
     assert_eq!(ask("SELECT ?s ?n { ?t :name ?n FILTER(isBlank(?s)) } LIMIT 5").unwrap().len(), 5);
+    // It is the same one in all places.
+    for (condition, found) in [
+        ("sameTerm(?s, ?s)", 6),
+        ("?s = ?s", 6),
+        ("?s = ?copy && !sameTerm(?s, ?other)", 6),
+        ("?s != ?copy || ?s = ?other || ?s = :a", 0),
+        ("?s IN (:a, ?copy)", 6),
+        ("?s NOT IN (:a, ?other)", 6),
+    ] {
+        let service = format!("SERVICE <http://one/> {{ SELECT ?s ?copy ?other ?n {{ ?t :name ?n FILTER({condition}) }} LIMIT 9 }}");
+        let q = format!("BIND(BNODE() AS ?s) BIND(?s AS ?copy) BIND(BNODE() AS ?other) LATERAL {{ {service} }}");
+        assert_eq!(run(&q).0.unwrap().len(), found, "{condition}");
+    }
+}
+
+/// By `VERSION "1.2"`, an answer has to agree with the solution that EXISTS tests, also if the
+/// request has values for other variables only.
+#[test]
+fn an_answer_agrees_with_the_tested_solution() {
+    let ask = |inner: &str| run_after("VERSION '1.2'", &format!("VALUES ?s {{ :a :b }} FILTER EXISTS {{ {inner} }}")).0.unwrap();
+    let service = "VALUES ?n { 'B1' } SERVICE <http://one/> { ?s :name ?n }";
+    assert_eq!(ask(service), ["s=<b>"]);
+    assert_eq!(ask(&format!("{service} MINUS {{ VALUES ?n {{ 'other' }} }}")), ["s=<b>"]);
+    assert_eq!(ask(&format!("{service} MINUS {{ VALUES ?s {{ :b }} }}")), [""; 0]);
+    assert_eq!(ask(&format!("VALUES ?x {{ 1 }} OPTIONAL {{ {service} }} FILTER(!BOUND(?n))")), ["s=<a>"]);
 }
