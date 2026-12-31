@@ -1,15 +1,14 @@
 {
  "pr": 8224,
- "sha": "f564e8e06a1159f9fd8535082c5919d930a013a3",
+ "sha": "16388295ca5085d0e6c3aa7ec496896e03d9bcae",
  "title": "feat(sparq-vectors): one ranking for vector search over many collections",
  "message": "",
  "thread": "cmsg_01SxfworQBfyevnJT75QXMSGXmLu8YNWAJzbD4GYDE3kNV",
  "joined": "2026-12-31T02:18:10.087500+00:00",
- "hold_from": "2026-12-31T02:21:06.222890+00:00",
+ "hold_from": "2026-12-31T02:36:21.057898+00:00",
  "reruns": 0,
  "built_with": "",
  "fixes_main": "",
- "note": "waiting for ci-fast to finish",
- "side_check_ok": "",
- "state": "waiting"
+ "note": "",
+ "side_check_ok": ""
 }
