@@ -20,7 +20,7 @@
 //!   already-loaded graph.
 //! * Full-text search (`sparq_text`): `Graph.text_search` returns BM25-ranked
 //!   literal hits and `Graph.query_text` runs SELECTs with the `text:` magic
-//!   predicates. The [`TextIndex`] lifecycle lives HERE (the follow-up tracked
+//!   predicates. The [`DatasetIndex`] lifecycle lives HERE (the follow-up tracked
 //!   in beads — `bd list -l area:sparq-py`): built lazily on first use and cached on the graph, and
 //!   invalidated by every mutating swap (`update` / `reason` /
 //!   `reason_n3_with`) — those paths rebuild the graph (dictionary ids may
@@ -55,7 +55,7 @@ use pyo3::prelude::*;
 use pyo3::types::{PyDict, PyList, PyString};
 use sparq_core::dict::{Dict, Id};
 use sparq_core::Graph as CoreGraph;
-use sparq_text::TextIndex;
+use sparq_text::DatasetIndex;
 use spargebra::Query;
 
 #[cfg(feature = "arrow")]
@@ -312,13 +312,13 @@ fn select_result(py: Python<'_>, res: &sparq_engine::QueryResult) -> PyResult<Qu
 #[pyclass(module = "sparq")]
 struct Graph {
     inner: CoreGraph,
-    /// Lazily built BM25 full-text index over the default graph's string
-    /// literals (`sparq_text::TextIndex`), cached for `text_search` /
+    /// Lazily built BM25 full-text indexes over the string literals of each
+    /// graph (`sparq_text::DatasetIndex`), cached for `text_search` /
     /// `query_text`. INVARIANT: any method that swaps `inner` for a rebuilt
     /// graph (`update`, `reason`, `reason_n3_with`) resets this to `None` —
     /// a rebuild may re-encode the dictionary, and the index's document ids
     /// are dictionary term ids.
-    text: Option<TextIndex>,
+    text: Option<DatasetIndex>,
 }
 
 impl Graph {
@@ -327,7 +327,7 @@ impl Graph {
     fn ensure_text_index(&mut self, py: Python<'_>) {
         if self.text.is_none() {
             let inner = &self.inner;
-            self.text = Some(py.detach(|| TextIndex::build(inner)));
+            self.text = Some(py.detach(|| DatasetIndex::build(inner)));
         }
     }
 
@@ -667,8 +667,7 @@ impl Graph {
     /// hits. Scores are comparable within one query only.
     ///
     /// Indexed text: plain/`xsd:string` and language-tagged literals of the
-    /// DEFAULT graph (named graphs keep their own dictionaries and are not
-    /// indexed). The index is built lazily on first use, cached, and
+    /// DEFAULT graph (`query_text` also searches in named graphs). The index is built lazily on first use, cached, and
     /// invalidated by `update` / `reason` / `reason_n3_with` (those rebuild
     /// the graph, so the next text call rebuilds the index).
     #[pyo3(signature = (query, any=false, limit=None))]
@@ -680,10 +679,19 @@ impl Graph {
         limit: Option<usize>,
     ) -> Vec<(Term, f64)> {
         self.ensure_text_index(py);
-        let index = self.text.as_ref().expect("ensure_text_index just built it");
+        let index = self
+            .text
+            .as_ref()
+            .expect("ensure_text_index just built it")
+            .default_graph();
         let inner = &self.inner;
-        let mut hits =
-            py.detach(|| if any { index.search_any(query) } else { index.search(query) });
+        let mut hits = py.detach(|| {
+            if any {
+                index.search_any(query)
+            } else {
+                index.search(query)
+            }
+        });
         if let Some(n) = limit {
             hits.truncate(n);
         }
@@ -703,14 +711,19 @@ impl Graph {
     /// * `?lit text:matches "query"` — `?lit` ranges over indexed literals
     ///   containing EVERY query token (`*`-suffix = prefix match);
     /// * `?lit text:matchesAny "query"` — at least one token;
+    /// * `?lit text:phrase "query"` and `?lit text:near "query"` (with
+    ///   `?lit text:slop N`) — the tokens in this order;
     /// * `?lit text:score ?s` — binds the BM25 score (`xsd:double`; sort with
     ///   `ORDER BY DESC(?s)` — the hit table carries no order through joins).
+    ///
+    /// Inside `GRAPH` they search in that graph, and with `FROM` in the graphs
+    /// it names.
     ///
     /// The magic patterns are rewritten into inline `VALUES` over the index's
     /// hits and the query runs on the standard engine, so `?lit` joins to
     /// triples like any other variable. A query without `text:` patterns
     /// behaves exactly like `Graph.query`. Uses the same lazily built, cached
-    /// index as `text_search` (see there for lifecycle and what is indexed).
+    /// index as `text_search` (see there for its lifecycle).
     fn query_text(&mut self, py: Python<'_>, sparql: &str) -> PyResult<QueryResult> {
         self.ensure_text_index(py);
         let index = self.text.as_ref().expect("ensure_text_index just built it");
@@ -723,12 +736,16 @@ impl Graph {
 
     /// Eagerly (re)build the full-text index now (it is otherwise built lazily
     /// by the first `text_search` / `query_text`), returning the number of
-    /// indexed literals — useful to pay the build cost at load time instead of
+    /// indexed literals of the default graph — useful to pay the build cost at load time instead of
     /// on the first query.
     fn build_text_index(&mut self, py: Python<'_>) -> usize {
         self.text = None;
         self.ensure_text_index(py);
-        self.text.as_ref().expect("ensure_text_index just built it").len()
+        self.text
+            .as_ref()
+            .expect("ensure_text_index just built it")
+            .default_graph()
+            .len()
     }
 
     /// Drop the cached full-text index, freeing its memory. Purely a resource

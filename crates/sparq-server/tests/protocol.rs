@@ -1110,6 +1110,29 @@ async fn default_graph_uri_rescopes_active_dataset() {
     assert!(!body.contains("in_default"), "store default graph must drop out: {body}");
 }
 
+/// The plan is that of the query over the dataset of the request, as if the query named it.
+#[tokio::test]
+async fn explain_applies_the_dataset_of_the_request() {
+    let base = spawn_dataset().await;
+    let plan = |query: &'static str, graph: Option<&'static str>| {
+        let base = &base;
+        async move {
+            let request = client()
+                .get(format!("{base}/sparql"))
+                .query(&[("query", query)]);
+            let request = request.query(&[("explain", "plan")]);
+            let request = request.query(&graph.map(|graph| [("default-graph-uri", graph)]));
+            let response = request.send().await.unwrap();
+            assert_eq!(response.status(), 200);
+            response.text().await.unwrap()
+        }
+    };
+    let named = plan("ASK FROM <http://ex/none> { ?s <http://ex/p> ?o }", None).await;
+    let query = "ASK { ?s <http://ex/p> ?o }";
+    assert_ne!(plan(query, None).await, named);
+    assert_eq!(plan(query, Some("http://ex/none")).await, named);
+}
+
 /// Two `default-graph-uri` values merge into the active default graph (g1 ∪ g2 = 2 triples).
 #[tokio::test]
 async fn multiple_default_graph_uri_merge() {

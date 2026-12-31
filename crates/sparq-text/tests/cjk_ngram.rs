@@ -218,3 +218,14 @@ fn ngram_index_drives_text_matches_rewrite() {
     .unwrap();
     assert_eq!(r.rows.len(), 1, "only the co-occurring-bigram doc matches");
 }
+
+/// A space in a query separates two terms, and a mark in a text ends a run. Neither may
+/// create a pair of characters that is not there.
+#[test]
+fn ngram_pairs_do_not_reach_over_a_gap() {
+    let g = graph_of(&["\"東京と大阪\"", "\"東京。大阪\"", "\"京大\"", "\"東京\""]);
+    let index = TextIndex::build_with_positions_analyzer(&g, Analyzer::CjkNgram);
+    let both = values(&g, &index.search("東京 大阪"));
+    assert_eq!(both, ["東京。大阪", "東京と大阪"]);
+    assert_eq!(values(&g, &index.search("京大")), ["京大"]);
+}

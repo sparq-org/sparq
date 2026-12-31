@@ -71,6 +71,11 @@ pub mod status_contract;
 #[cfg(feature = "complete")]
 mod complete;
 
+/// Full-text search in queries (the `text:` predicates). Compiled only behind the `text` feature
+/// and on only when [`ServerConfig::text_search`] is also set.
+#[cfg(feature = "text")]
+mod text;
+
 /// (sq-0bxp) OPT-IN per-query access audit log (CDMC CD-2 / ISO 27001 A.8.15 /
 /// EU CRA logging). Compiled only behind the `audit-log` feature, and emitted only when
 /// [`ServerConfig::audit_log`] (`--audit-log` / `SPARQ_AUDIT_LOG=1`) is also set. Emits a

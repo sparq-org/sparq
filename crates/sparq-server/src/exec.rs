@@ -174,6 +174,18 @@ pub(crate) struct PreparedRequest<'a> {
     original: Option<&'a str>,
 }
 
+impl<'a> PreparedRequest<'a> {
+    /// The same request for another query, made from this one.
+    #[cfg(feature = "text")]
+    pub(crate) fn with_query(self, query: Query) -> Self {
+        Self {
+            query: self.query.with_query(query),
+            original: None,
+            ..self
+        }
+    }
+}
+
 impl PreparedRequest<'_> {
     pub(crate) fn runnable(&self) -> String {
         #[cfg(all(test, feature = "server"))]

@@ -312,6 +312,11 @@ pub(crate) async fn invoke_endpoint(
     let is_graph_form = bound.is_graph_form();
     let rendered = bound.render();
     let pin = state.current();
+    #[cfg(feature = "text")]
+    let rendered = match crate::text::search_text(&state, rendered, &pin).await {
+        Ok(rendered) => rendered,
+        Err(error) => return error.response(state.config()),
+    };
     let config = state.config().clone();
     let budget = make_budget(&config, true);
     let task = tokio::task::spawn_blocking(move || {
