@@ -351,6 +351,14 @@ fn all_documents_are_read_once_and_before_the_first_operation() {
         // A LOAD without SILENT fails also after one with it.
         assert!(load(&policy, &format!("LOAD SILENT <{url}> ; LOAD <{url}>")).is_err());
     }
+    // A fragment is not part of the request (RFC 9110 §7.1).
+    let once = Server::of("text/turtle", TTL);
+    let (one, other) = (once.url("/d#a"), once.url("/d#b"));
+    let sparql = format!("LOAD <{one}> INTO GRAPH <{one}> ; LOAD <{other}> INTO GRAPH <{other}>");
+    let documents = once.only().max_bytes(TTL.len() as u64).read_documents(&sparql, &QueryBudget::default());
+    let empty = Graph::load_str("", "turtle").unwrap();
+    let graph = with_loaded_documents(&documents.unwrap().unwrap(), || update(&empty, &sparql)).unwrap();
+    assert_eq!((once.requests(), graph.named().len()), (1, 2));
     // An update without a document to read.
     assert!(policy
         .read_documents(
@@ -367,6 +375,25 @@ fn all_documents_are_read_once_and_before_the_first_operation() {
         .read_documents("LOAD nonsense", &QueryBudget::default())
         .unwrap()
         .is_none());
+}
+
+#[test]
+fn an_answer_that_is_not_the_document_is_an_error() {
+    let server = Server::new(|path| {
+        response(&path[1..].replace('-', " "), "Content-Type: text/turtle\r\n", "<a> <b> 1 .")
+    });
+    let read = |status: &str| {
+        let sparql = format!("LOAD <{}>", server.url(&format!("/{status}")));
+        server.only().read_documents(&sparql, &QueryBudget::default())
+    };
+    // A copy that a proxy changed is still a document.
+    for status in ["200-OK", "203-Non-Authoritative"] {
+        assert!(read(status).is_ok(), "{status}");
+    }
+    for status in ["202-Accepted", "206-Partial", "300-Choices", "304-Unmodified"] {
+        let error = read(status).unwrap_err().to_string();
+        assert!(error.contains(&status[..3]), "{status}: {error}");
+    }
 }
 
 #[test]

@@ -108,10 +108,10 @@ impl LoadHttp {
             if !is_http(source) {
                 continue;
             }
-            let document = documents.entry(source.to_owned()).or_insert_with(|| {
+            let address = address(source);
+            let document = documents.entry(address.to_owned()).or_insert_with(|| {
                 let client =
                     client.get_or_insert_with(|| DocumentClient::new(self.strict, &self.hosts));
-                let (address, _) = source.split_once('#').unwrap_or((source, ""));
                 let time = end.saturating_duration_since(Instant::now());
                 if time.is_zero() {
                     return Err(DocumentError::TimedOut(format!(
@@ -206,7 +206,7 @@ pub(crate) fn prepare(update: &Update) -> Result<Option<Guard>, String> {
 /// The triples of a document that `LOAD` names, in the order of the document.
 pub(crate) fn triples(source: &str) -> Result<Vec<[Term; 3]>, String> {
     SOURCE.with_borrow(|installed| match installed {
-        Some(Source::Documents(LoadedDocuments(documents))) => match documents.get(source) {
+        Some(Source::Documents(LoadedDocuments(documents))) => match documents.get(address(source)) {
             Some(Ok((dict, rows))) => {
                 Ok(rows.iter().map(|row| row.map(|id| dict.term(id))).collect())
             }
@@ -223,6 +223,11 @@ pub(crate) fn triples(source: &str) -> Result<Vec<[Term; 3]>, String> {
 pub(crate) fn is_http(source: &str) -> bool {
     let scheme = source.split_once("://").map_or("", |(scheme, _)| scheme);
     scheme.eq_ignore_ascii_case("http") || scheme.eq_ignore_ascii_case("https")
+}
+
+/// What is asked for: a fragment is a part of the document (RFC 9110 §7.1).
+fn address(source: &str) -> &str {
+    source.split_once('#').map_or(source, |(address, _)| address)
 }
 
 /// The URI of an IRI (RFC 3987 §3.1): other characters than ASCII as escaped UTF-8.
