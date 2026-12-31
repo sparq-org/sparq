@@ -253,13 +253,17 @@ fn order(on: Line<f64>, a: &Place, b: &Place) -> Ordering {
             if (p - q).abs() > 1.01 * (error(*a0, *b1) + error(*b0, *a1)) {
                 return p.total_cmp(&q);
             }
-            let mut difference = Sum(Vec::new());
-            let (start, end) = (on.start, on.end);
-            difference.add_product(1.0, &Sum::area(*l, start), &Sum::area(*m, end));
-            difference.add_product(-1.0, &Sum::area(*m, start), &Sum::area(*l, end));
-            difference.sign().total_cmp(&0.0)
+            order_of_crossings(on, *l, *m)
         }
     }
+}
+
+/// [`order`] of the places where `l` and `m` cross `on`, without rounding.
+fn order_of_crossings(on: Line<f64>, l: Line<f64>, m: Line<f64>) -> Ordering {
+    let mut difference = Sum(Vec::new());
+    difference.add_product(1.0, &Sum::area(l, on.start), &Sum::area(m, on.end));
+    difference.add_product(-1.0, &Sum::area(m, on.start), &Sum::area(l, on.end));
+    difference.sign().total_cmp(&0.0)
 }
 
 /// A segment of an operand, and the polygon that it bounds, with whether the inside is on
@@ -645,4 +649,126 @@ fn exact(a: &Geometry<f64>, b: &Geometry<f64>) -> Result<Option<IntersectionMatr
     Ok(Some(
         IntersectionMatrix::from_str(&text).expect("nine valid cells"),
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use geo_types::Point;
+
+    /// Pseudo-random whole numbers below `2^bits`, with a sign.
+    fn numbers(bits: u32) -> impl FnMut() -> i64 {
+        let mut state = 2874_u64;
+        move || {
+            state = state
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1);
+            (state as i64) >> (63 - bits)
+        }
+    }
+
+    fn total(sum: &Sum) -> i128 {
+        assert!(sum.0.windows(2).all(|p| p[0].abs() < p[1].abs()));
+        sum.0.iter().map(|part| *part as i128).sum()
+    }
+
+    /// Twice the area, with a sign.
+    fn whole_area([a, b, c]: [[i64; 2]; 3]) -> i128 {
+        let by = |p: i64, q: i64| i128::from(p) - i128::from(q);
+        by(a[0], c[0]) * by(b[1], c[1]) - by(a[1], c[1]) * by(b[0], c[0])
+    }
+
+    fn coord([x, y]: [i64; 2]) -> Coord<f64> {
+        Coord {
+            x: x as f64,
+            y: y as f64,
+        }
+    }
+
+    #[test]
+    fn areas_are_exact() {
+        let mut number = numbers(53);
+        for i in 0..2000 {
+            let [a, b, mut c] = [(); 3].map(|()| [number(), number()]);
+            if i % 2 == 0 {
+                // Almost on the line, so that the rounded area has no right digit.
+                let half = |k: usize| a[k] + (b[k] - a[k]) / 2;
+                c = [half(0), half(1)];
+            }
+            let (line, point) = (Line::new(coord(a), coord(b)), coord(c));
+            let area = whole_area([a, b, c]);
+            assert_eq!(total(&Sum::area(line, point)), area.abs());
+            let (rounded, error) = rounded_area(line, point);
+            assert!((rounded - area.abs() as f64).abs() <= error);
+            assert!(error < 1e18, "{error}"); // The products are below 2^108.
+        }
+    }
+
+    #[test]
+    fn products_are_exact() {
+        let mut number = numbers(30);
+        for _ in 0..2000 {
+            let sums = [(); 4].map(|()| {
+                let (a, b) = (number(), number());
+                let sum = Sum::of(a as f64 * 2f64.powi(30), b as f64);
+                (sum, i128::from(a) * (1 << 30) + i128::from(b))
+            });
+            let [(a, p), (b, q), (c, r), (d, s)] = sums;
+            let mut sum = Sum(Vec::new());
+            sum.add_product(1.0, &a, &b);
+            sum.add_product(-1.0, &c, &d);
+            assert_eq!(total(&sum), p * q - r * s);
+            assert_eq!(sum.sign() as i128, (p * q - r * s).signum());
+            // Equal parts cancel out.
+            sum.add_product(-1.0, &a, &b);
+            sum.add_product(1.0, &d, &c);
+            assert_eq!(sum.sign(), 0.0);
+        }
+    }
+
+    /// Two lines that cross a third at almost the same place, in both orders.
+    #[test]
+    fn crossings_have_an_exact_order() {
+        let mut number = numbers(52);
+        let mut unit = || number() as f64 / 2f64.powi(52);
+        let mut orders = HashMap::new();
+        for _ in 0..5000 {
+            let on = Line::new((-1.0 - unit().abs(), unit()), (1.0 + unit().abs(), unit()));
+            let l = Line::new((unit() * 0.5, 2.0), (unit() * 0.5, -2.0));
+            let near = |c: Coord<f64>, by: f64| Coord {
+                x: c.x + by * 1e-16,
+                ..c
+            };
+            let m = Line::new(near(l.start, unit()), near(l.end, unit()));
+            let of = |l: Line<f64>| {
+                Place::Crossing(l, [rounded_area(l, on.start), rounded_area(l, on.end)])
+            };
+            let expected = order_of_crossings(on, l, m);
+            assert_eq!(order(on, &of(l), &of(m)), expected);
+            assert_eq!(order(on, &of(m), &of(l)), expected.reverse());
+            *orders.entry(expected).or_insert(0) += 1;
+        }
+        assert!(orders[&Ordering::Less] > 100 && orders[&Ordering::Greater] > 100);
+    }
+
+    #[test]
+    fn extreme_coordinates_have_no_exact_matrix() {
+        let line = |v: f64| Geometry::from(Line::new((0.0, 0.0), (1.0, v)));
+        for v in [1e-50, 1e50] {
+            assert!(exact(&line(v), &line(1.0)).unwrap().is_some());
+        }
+        for v in [1e-51, 1e51, f64::INFINITY, f64::NAN] {
+            assert!(exact(&line(v), &line(1.0)).unwrap().is_none());
+            assert!(exact(&Point::new(v, 0.0).into(), &line(1.0))
+                .unwrap()
+                .is_none());
+        }
+    }
+
+    #[test]
+    fn both_zeros_are_one_number() {
+        let line = |x: f64| Geometry::from(Line::new((x, 0.0), (1.0, 1.0)));
+        let matrix = exact(&line(0.0), &line(-0.0)).unwrap().unwrap();
+        assert!(matrix.is_equal_topo());
+    }
 }
