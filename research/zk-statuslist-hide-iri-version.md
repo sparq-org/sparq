@@ -183,9 +183,7 @@ target circuit, never carry a per-call figure across circuits.
 **Is the compare worth 2795 gates?** It is defence-in-depth: §6b's freshness
 CURATION already excludes stale/future versions from the accepted set, so relation
 (c) is not the only freshness check (see §6b). It was kept because the curation is
-a host-side policy discipline while (c) is a circuit-enforced invariant, and 4308
-gates is still far below `hidden_issuer_d4` (24452) — there is no scalar mul on
-this path. A future member that drops (c) to save the table is a legitimate
+a host-side policy discipline while (c) is a circuit-enforced invariant. A future member that drops (c) to save the table is a legitimate
 trade-off but would rest the whole freshness guarantee on curation alone.
 
 Gate-counting mechanism (unchanged): `nargo compile --package <member>`,

@@ -46,6 +46,10 @@ pub mod filter_value;
 pub mod filter_value_bool;
 pub mod revoke;
 pub mod issuer;
+// The curve arithmetic and the signature check of `issuer` with fewer gates, for the programs
+// whose compiled form is not pinned. NOT externally audited (sq-qhy4).
+pub mod curve;
+pub mod signature;
 // [OPUS-4.8] sq-xqfg (HolderPoP T5): in-circuit holder Proof-of-Possession (B2).
 pub mod holder;
 // Post-quantum issuer signature: LMS-shaped (LM-OTS w=4 + Merkle tree) over

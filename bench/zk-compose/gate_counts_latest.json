@@ -65,22 +65,22 @@
       "circuit_size": 3033
     },
     "hidden_issuer_d10": {
-      "circuit_size": 24922
+      "circuit_size": 4248
     },
     "hidden_issuer_d4": {
-      "circuit_size": 24452
+      "circuit_size": 3778
     },
     "holder_pok": {
-      "circuit_size": 10334
+      "circuit_size": 1669
     },
     "holder_set_d4": {
-      "circuit_size": 10650
+      "circuit_size": 1985
     },
     "holder_set_once_d10": {
-      "circuit_size": 11197
+      "circuit_size": 2532
     },
     "holder_set_once_d4": {
-      "circuit_size": 10727
+      "circuit_size": 2062
     },
     "join_eq_na16_nb16": {
       "circuit_size": 7025
@@ -290,10 +290,10 @@
       "circuit_size": 25095
     },
     "unlinkable_claims_n16_c4_i4_d10_a4": {
-      "circuit_size": 35045
+      "circuit_size": 12510
     },
     "unlinkable_delegated_n16_c4_i4_d10_a4": {
-      "circuit_size": 55413
+      "circuit_size": 16216
     }
   }
 }

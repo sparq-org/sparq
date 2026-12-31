@@ -467,7 +467,7 @@ Holder proof of possession.
 
 | member | parameters | `circuit_size` |
 | --- | --- | --- |
-| `holder_pok` | — | 10,334 |
+| `holder_pok` | — | 1,669 |
 
 ### `holder_set`
 
@@ -475,7 +475,7 @@ Holder membership in a registry set of depth d.
 
 | member | parameters | `circuit_size` |
 | --- | --- | --- |
-| `holder_set_d4` | d=4 | 10,650 |
+| `holder_set_d4` | d=4 | 1,985 |
 
 ### `holder_set_once`
 
@@ -483,14 +483,14 @@ Holder membership in a registry set of depth d, with a number that the holder ca
 
 | member | parameters | `circuit_size` |
 | --- | --- | --- |
-| `holder_set_once_d4` | d=4 | 10,727 |
-| `holder_set_once_d10` | d=10 | 11,197 |
+| `holder_set_once_d4` | d=4 | 2,062 |
+| `holder_set_once_d10` | d=10 | 2,532 |
 
 Scaling — pairs differing in exactly one parameter:
 
 | parameter | from | to | held fixed | Δ gates | ratio |
 | --- | --- | --- | --- | --- | --- |
-| `d` | 4 (10,727) | 10 (11,197) | — | +470 | 1.0438 |
+| `d` | 4 (2,062) | 10 (2,532) | — | +470 | 1.2279 |
 
 ### `unlinkable_claims`
 
@@ -498,7 +498,7 @@ c claims from a hidden credential of n facts: issuer, holder, revocation and one
 
 | member | parameters | `circuit_size` |
 | --- | --- | --- |
-| `unlinkable_claims_n16_c4_i4_d10_a4` | n=16, c=4, i=4, d=10, a=4 | 35,045 |
+| `unlinkable_claims_n16_c4_i4_d10_a4` | n=16, c=4, i=4, d=10, a=4 | 12,510 |
 
 ### `unlinkable_delegated`
 
@@ -506,7 +506,7 @@ The same claims, shown by a hidden delegate under the terms that the hidden hold
 
 | member | parameters | `circuit_size` |
 | --- | --- | --- |
-| `unlinkable_delegated_n16_c4_i4_d10_a4` | n=16, c=4, i=4, d=10, a=4 | 55,413 |
+| `unlinkable_delegated_n16_c4_i4_d10_a4` | n=16, c=4, i=4, d=10, a=4 | 16,216 |
 
 ### `revoke_unset`
 
@@ -530,14 +530,14 @@ Issuer attestation against a hidden issuer drawn from a depth-d trusted set.
 
 | member | parameters | `circuit_size` |
 | --- | --- | --- |
-| `hidden_issuer_d4` | d=4 | 24,452 |
-| `hidden_issuer_d10` | d=10 | 24,922 |
+| `hidden_issuer_d4` | d=4 | 3,778 |
+| `hidden_issuer_d10` | d=10 | 4,248 |
 
 Scaling — pairs differing in exactly one parameter:
 
 | parameter | from | to | held fixed | Δ gates | ratio |
 | --- | --- | --- | --- | --- | --- |
-| `d` | 4 (24,452) | 10 (24,922) | — | +470 | 1.0192 |
+| `d` | 4 (3,778) | 10 (4,248) | — | +470 | 1.1244 |
 
 ## String lane vs value lane
 

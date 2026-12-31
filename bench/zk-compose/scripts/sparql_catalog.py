@@ -590,8 +590,7 @@ CATALOG: list[dict] = [
         "sparql": "ASK { ?cred :issuer ?iss FILTER(?iss IN (:tierA, :tierB)) }",
         "zk_members": ["hidden_issuer_d4"],
         "status": STATUS_COVERED,
-        "reduction_target": "scalar-mul projective coords (research/zk-age-gatecount-reduction.md §3.3; bead sq-hb75)",
-        "note": "Hidden-issuer Schnorr verification; the scalar-mul is the dominant cost (reduction target).",
+        "note": "Hidden-issuer Schnorr verification and the place of the issuer in the verifier's set.",
     },
     {
         "id": "Q26_holder_possession_hidden",

@@ -260,27 +260,27 @@
       "proves": "There exists an issuer pk that (1) is a member of the committed trusted key-set (public Poseidon2 Merkle root) and (2) produced a valid Schnorr signature over the public commitment message m — revealing NEITHER pk, the signature, NOR which authority vouched. Depth-4 = up to 16 issuers.",
       "primitive": "signature-verification + set-membership (in-circuit Schnorr-over-Baby-JubJub + hidden-key Merkle membership)",
       "exercised_live": false,
-      "gate_count": 24452,
+      "gate_count": 3778,
       "prove_ms_t1": null,
       "prove_ms_tN": null,
-      "source": "sq-z9l, with the sq-ru0yx M-1 challenge-reduction no-wrap bound and the sq-l15mi prime-order-subgroup guards on pk and R. FOUR ~251-bit twisted-Edwards scalar muls dominate — s*G and e*pk for the verification equation, plus the two [L]*P torsion-key checks (explicit Field constraints; embedded_curve_* is Grumpkin/wrong curve). ADDITIVE only — clear-key attestation still mandatory."
+      "source": "sq-z9l, with the sq-ru0yx M-1 challenge-reduction no-wrap bound and the sq-l15mi prime-order-subgroup guard on pk. One joint multiplication s*G - e*pk dominates: both numbers share their doublings (explicit Field constraints; embedded_curve_* is Grumpkin/wrong curve). The torsion-key check asks for an eighth of the key. ADDITIVE only — clear-key attestation still mandatory."
     },
     {
       "member": "holder_pok",
       "proves": "I know a holder secret hsk and point hpk = hsk*G on Baby-JubJub with Poseidon2([ZKSIG_HK,hpk.x,hpk.y]) == the issuer-attested holder_pk_digest — disclosing neither hsk nor hpk (only the digest is public).",
       "primitive": "proof-of-possession / proof-of-knowledge (Baby-JubJub key-pair PoK, hidden-key tier)",
       "exercised_live": false,
-      "gate_count": 10334,
+      "gate_count": 1669,
       "prove_ms_t1": null,
       "prove_ms_tN": null,
-      "source": "sq-xqfg. One ~251-bit scalar-mul. holder_pok publishes the issuer-attested holder_pk_digest (clear-digest tier); the hidden-holder tier (does not disclose the digest) is the separate holder_set_d4 circuit below. The manifest verify seam for the hidden-key tier is DEFERRED; the LANDED holder binding wired into verify_manifest is the clear-key B1 tier that discloses hpk."
+      "source": "sq-xqfg. One multiplication of the generator, from a table of constants. holder_pok publishes the issuer-attested holder_pk_digest (clear-digest tier); the hidden-holder tier (does not disclose the digest) is the separate holder_set_d4 circuit below. The manifest verify seam for the hidden-key tier is DEFERRED; the LANDED holder binding wired into verify_manifest is the clear-key B1 tier that discloses hpk."
     },
     {
       "member": "holder_set_d4",
       "proves": "I am SOME holder in the committed holder set (public holder_set_root): I know a holder secret hsk with hpk = hsk*G on Baby-JubJub (on-curve, non-identity, hsk < L) whose holder-key digest is a member of the set, at a HIDDEN index along a HIDDEN authentication path — disclosing NEITHER the holder key NOR WHICH holder it is. Depth-4 = up to 16 holders. holder_pk_digest is NOT public here (the hidden-holder upgrade over holder_pok).",
       "primitive": "hidden-holder set-membership proof-of-knowledge (Baby-JubJub key-pair PoK + hidden-key Poseidon2 Merkle membership, hidden-holder tier B2)",
       "exercised_live": false,
-      "gate_count": 10650,
+      "gate_count": 1985,
       "prove_ms_t1": null,
       "prove_ms_tN": null,
       "source": "sq-3c00. holder_pok's scalar-mul/on-curve/<L checks (steps 1-4) plus a depth-4 set-membership Merkle fold replacing the clear-digest binding. ADDITIVE only; the verifier binds only holder_set_root."

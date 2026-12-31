@@ -255,11 +255,29 @@ Two curve-preserving / curve-changing levers:
   Grumpkin black-box would verify a signature on the *wrong curve*, a silent
   soundness break. So (b) is a host **signature-scheme change** in
   `crates/sparq-zk/src/sig.rs`, audit-gated.
+- **(c) Fewer point operations, in the same affine coordinates — DONE** (2026-12-31,
+  `curve.nr` and `signature.nr`, used by every member with a signature or a key except the
+  pinned `result_*` programs). Lever (a) made each operation dearer to save divisions that
+  cost nothing here. This one keeps the cheap division and leaves out operations:
+  - `s·G` and `e·pk` share their doublings and take three bits of both numbers at a time
+    from a table of 64 sums. A table read costs far less than the additions it replaces.
+  - The two prime-order guards multiplied a point by `L`. A point has a prime order exactly
+    if it is eight times a point of the curve, so the prover brings that point and the
+    circuit doubles it three times. `R` needs no guard: it equals `s·G − e·pk`, and both
+    parts have a prime order.
+  - `hsk·G` needs no doublings at all, because every multiple comes from a fixed table.
+  - Ranges are checked in digits of up to six bits. The first check of more than 14 bits
+    brings a table of its own, which costs more than a whole key-pair check does now.
 
-Neither is the ~4k FILTER lever, but both are recorded because the user's question
-("comparable ops at ~4k") generalises to the issuer/holder members. Lever (a) is the
-highest-value curve-preserving optimisation and does not change any soundness
-constraint; (b) is the larger, audit-gated scheme change.
+  Together that is about a sixth of the gates for each of these members. The counts are in
+  `crates/sparq-zk-compose/tests/gate_count_snapshot.json`. The statement, the inputs and
+  the signatures are the same; the verification keys are not. The numbers in the tables of
+  this record are from before.
+
+Neither (a) nor (b) is the ~4k FILTER lever, but both are recorded because the user's question
+("comparable ops at ~4k") generalises to the issuer/holder members. (c) answers it: a
+hidden-issuer signature check now costs about as much as a FILTER in the value lane. (b) stays
+the audit-gated scheme change.
 
 ### 3.4 Must-keep soundness constraint set, and exactly how each survives §3.1
 

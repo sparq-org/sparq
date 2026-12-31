@@ -1644,7 +1644,7 @@ fn holder_pok_rejects_the_point_of_order_two() {
 /// A second secret for the same key: the secret plus the order of the group.
 global HSK_PLUS_ORDER: Field = HSK + RW_L_MINUS_1 + 1;
 
-#[test(should_fail_with = "call to assert_max_bit_size")]
+#[test(should_fail_with = "number out of range")]
 fn holder_pok_rejects_a_secret_beyond_the_group_order() {
     holder_pok(HDIG, HSK_PLUS_ORDER, holder_hpk());
 }
@@ -1674,7 +1674,7 @@ fn hidden_holder_set_rejects_the_point_of_order_two() {
     holder_set_with(HSK, Point { x: 0, y: -1 });
 }
 
-#[test(should_fail_with = "call to assert_max_bit_size")]
+#[test(should_fail_with = "number out of range")]
 fn hidden_holder_set_rejects_a_secret_beyond_the_group_order() {
     holder_set_with(HSK_PLUS_ORDER, holder_hpk());
 }
@@ -1826,7 +1826,7 @@ fn holder_set_once_rejects_the_number_of_another_holder() {
 
 // A second secret for the same key would give the holder a second number. The scalar
 // multiplication can't tell the two apart, so the bound of the secret has to.
-#[test(should_fail_with = "call to assert_max_bit_size")]
+#[test(should_fail_with = "number out of range")]
 fn holder_set_once_rejects_a_second_secret_for_the_same_key() {
     let second = nullifier_of(HSK_PLUS_ORDER, NF_EPOCH);
     assert(second != NF);

@@ -223,11 +223,9 @@ pub fn revoke_unset_check_committed<let D: u32>(
 /// - `+~150` -- two `h4` permutations (the ref open + the accepted-set leaf).
 /// - `+~463` -- the `A = 4` accepted-set fold (`A` `h2` + a `to_le_bits`).
 ///
-/// There is still NO scalar mul on this path, so the member stays far below the
-/// Schnorr family (`hidden_issuer_d4` = 24452). Relation (c) is defence-in-depth
-/// on top of the host-side freshness CURATION of the accepted set, so a future
-/// member could drop it to reclaim the table -- at the cost of resting freshness
-/// on curation alone. Re-measure with `bb gates`, never estimate.
+/// Relation (c) is defence-in-depth on top of the host-side freshness CURATION of
+/// the accepted set, so a future member could drop it to reclaim the table -- at
+/// the cost of resting freshness on curation alone. Re-measure with `bb gates`, never estimate.
 pub fn revoke_hidden_ref_check<let D: u32, let A: u32>(
     // -- public --
     ref_commitment: Field,

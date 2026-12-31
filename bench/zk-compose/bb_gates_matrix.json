@@ -425,7 +425,7 @@
       }
     },
     "hidden_issuer_d10": {
-      "circuit_size": 24922,
+      "circuit_size": 4248,
       "lane": "string",
       "configs": {
         "string-canonical": {
@@ -444,7 +444,7 @@
       }
     },
     "hidden_issuer_d4": {
-      "circuit_size": 24452,
+      "circuit_size": 3778,
       "lane": "string",
       "configs": {
         "string-canonical": {
@@ -463,7 +463,7 @@
       }
     },
     "holder_pok": {
-      "circuit_size": 10334,
+      "circuit_size": 1669,
       "lane": "string",
       "configs": {
         "string-canonical": {
@@ -482,7 +482,7 @@
       }
     },
     "holder_set_d4": {
-      "circuit_size": 10650,
+      "circuit_size": 1985,
       "lane": "string",
       "configs": {
         "string-canonical": {
@@ -501,7 +501,7 @@
       }
     },
     "holder_set_once_d10": {
-      "circuit_size": 11197,
+      "circuit_size": 2532,
       "lane": "string",
       "configs": {
         "string-canonical": {
@@ -520,7 +520,7 @@
       }
     },
     "holder_set_once_d4": {
-      "circuit_size": 10727,
+      "circuit_size": 2062,
       "lane": "string",
       "configs": {
         "string-canonical": {
@@ -1959,7 +1959,7 @@
       }
     },
     "unlinkable_claims_n16_c4_i4_d10_a4": {
-      "circuit_size": 35045,
+      "circuit_size": 12510,
       "lane": "string",
       "configs": {
         "string-canonical": {
@@ -1978,7 +1978,7 @@
       }
     },
     "unlinkable_delegated_n16_c4_i4_d10_a4": {
-      "circuit_size": 55413,
+      "circuit_size": 16216,
       "lane": "string",
       "configs": {
         "string-canonical": {

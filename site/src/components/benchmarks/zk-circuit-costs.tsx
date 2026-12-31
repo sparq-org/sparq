@@ -154,13 +154,14 @@ export function ZkCircuitCostBreakdown() {
           </li>
           {ZK_ISSUER_MEMBER && (
             <li>
-              <strong className="text-foreground">In-circuit signature verification is expensive</strong>{" "}
+              <strong className="text-foreground">A signature costs less than most filters</strong>{" "}
               — <code className="font-mono">{ZK_ISSUER_MEMBER.member}</code> at{" "}
               <span className="tabular">{ZK_ISSUER_MEMBER.gate_count.toLocaleString()}</span>{" "}
-              gates (four ~251-bit twisted-Edwards scalar muls dominate — <code className="font-mono">s*G</code>{" "}
-              and <code className="font-mono">e*pk</code> for the Schnorr equation, plus the two{" "}
-              <code className="font-mono">[L]*P</code> prime-order-subgroup checks the sq-l15mi
-              torsion-key soundness fix added; the heaviest non-scan operator in this table).
+              gates, the place of the issuer in the verifier&rsquo;s set included. Both
+              multiplications of the Schnorr equation,{" "}
+              <code className="font-mono">s*G</code> and{" "}
+              <code className="font-mono">e*pk</code>, share their doublings, and the prover
+              shows that the key has a prime order by naming an eighth of it.
             </li>
           )}
           {flatFilter != null && (

@@ -26,8 +26,7 @@
       "Q06_filter_double_gt",
       "Q12_join_shared_var_hidden",
       "Q13_path_sequence",
-      "Q14_path_inverse",
-      "Q25_issuer_attestation_hidden"
+      "Q14_path_inverse"
     ]
   },
   "queries": {
@@ -431,14 +430,13 @@
       "zk_members": [
         "hidden_issuer_d4"
       ],
-      "circuit_size": 24452,
+      "circuit_size": 3778,
       "status": "covered",
-      "flag": "HIGH_GATE_lattice",
+      "flag": null,
       "circuit_size_per_member": {
-        "hidden_issuer_d4": 24452
+        "hidden_issuer_d4": 3778
       },
-      "reduction_target": "scalar-mul projective coords (research/zk-age-gatecount-reduction.md \u00a73.3; bead sq-hb75)",
-      "note": "Hidden-issuer Schnorr verification; the scalar-mul is the dominant cost (reduction target)."
+      "note": "Hidden-issuer Schnorr verification and the place of the issuer in the verifier's set."
     },
     "Q26_holder_possession_hidden": {
       "feature": "Holder possession (hidden binding)",
@@ -447,16 +445,16 @@
         "holder_pok",
         "holder_set_d4"
       ],
-      "circuit_size": 10650,
+      "circuit_size": 1985,
       "status": "covered",
       "flag": null,
       "circuit_size_per_member": {
-        "holder_pok": 10334,
-        "holder_set_d4": 10650
+        "holder_pok": 1669,
+        "holder_set_d4": 1985
       },
       "circuit_size_range": [
-        10334,
-        10650
+        1669,
+        1985
       ],
       "note": "Holder proof-of-possession (holder_pok) and set-membership variant (holder_set_d4)."
     }

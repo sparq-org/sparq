@@ -32,7 +32,8 @@
 //! - An end before `until`, unless the issuer revokes the credential.
 
 use crate::holder::{holder_key_digest, holder_pok};
-use crate::issuer::{Point, schnorr_verify};
+use crate::issuer::Point;
+use crate::signature::verify;
 use crate::unlinkable::{credential_with_claims, Graph, Issuer, Policy, Status};
 use poseidon::poseidon2::Poseidon2;
 
@@ -113,7 +114,7 @@ pub fn delegated_claims<let N: u32, let C: u32, let I: u32, let D: u32, let A: u
 
     // The holder allows the delegate to do this.
     let delegate_digest = holder_key_digest(dpk);
-    schnorr_verify(
+    verify(
         delegation.holder,
         delegation.r,
         delegation.s,
