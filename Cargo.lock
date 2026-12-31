@@ -6225,6 +6225,7 @@ dependencies = [
  "oxrdf 0.3.3",
  "sparq-fedplan",
  "sparq-mpc",
+ "sparq-policy",
 ]
 
 [[package]]

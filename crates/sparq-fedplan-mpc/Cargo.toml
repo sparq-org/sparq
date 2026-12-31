@@ -32,9 +32,11 @@ publish = false
 # does NOT pull in `sparq-fedplan` or `sparq-mpc`. Enabling it turns on the `fedplan`
 # feature of `sparq-fedplan` (the planner surface this seam consumes) too.
 default = []
+odrl-disclosure = ["fedplan-mpc", "dep:sparq-policy"]
 fedplan-mpc = ["dep:sparq-fedplan", "dep:sparq-mpc", "sparq-fedplan/fedplan"]
 
 [dependencies]
+sparq-policy = { path = "../sparq-policy", optional = true }
 # Both upstreams are OPTIONAL and only pulled in under the `fedplan-mpc` feature — keeping
 # the default build empty and the two upstream crates decoupled from each other. Referenced
 # by `path` like every other sibling sparq crate.

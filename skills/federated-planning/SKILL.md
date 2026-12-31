@@ -501,3 +501,17 @@ toward faster sources, but hard failover needs the live multi-source execution l
 crate does not own) are out of scope. Filed as roadmap beads under epic **sq-3183**.
 
 sq-a35t / sq-vf7q / sq-7s4z / sq-b51o / sq-7byx — flag for Fable re-review.
+
+## Opt-in ODRL disclosure planning
+
+Enable `sparq-fedplan-mpc/odrl-disclosure` and call `disclosure::split` with the
+selection, original privacy descriptors, validated policies keyed by source,
+authenticated requester IRI and operators. Only explicitly public predicates
+with a matching `urn:sparq:odrl:disclose` permission naming that target and
+assignee qualify at each contributing source. Strict routing includes global
+IRIs. Supply the full source set when selection is empty. This unaudited
+research preview grants no execution rights and replaces no ratification check.
+
+For the signed threshold run, have every holder and verifier call
+`disclosure::accept` with its own policies before sharing. A different required
+route stops the fixed run. The existing plan digest does not bind local policy.
