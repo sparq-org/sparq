@@ -1,0 +1,14 @@
+{
+ "pr": 8316,
+ "sha": "1a08a6a1eb4e82673425b8c2ab3e1892b30c093a",
+ "title": "fix(jsonld): bundle the published contexts instead of shortened ones",
+ "message": "",
+ "thread": "cmsg_01SxfworQBfyevnJT75QXMSG3rdtuAK47n6BjZdeiKgfBc",
+ "joined": "2026-12-31T03:42:35.755116+00:00",
+ "hold_from": "2026-12-31T03:42:35.755116+00:00",
+ "reruns": 0,
+ "built_with": "",
+ "fixes_main": "",
+ "note": "",
+ "side_check_ok": ""
+}
