@@ -85,7 +85,8 @@ in-circuit RNE parser for the *comparison* path (design §10 Q3) — but it is *
 recorded blocker for the circuit work. The honest statement is: the circuit beads are gated
 on the registry (now landed) for their dispatch input, and on the external audit (sq-qhy4)
 for any soundness reliance; #637 is an adjacent, possibly-superseded building block, not a
-hard prerequisite.
+hard prerequisite. (The parser has since been built: `double_literal.nr`,
+[`zk-field-native-encoding.md`](zk-field-native-encoding.md) §14.2.)
 
 ## 2. The threat model these properties are stated against
 

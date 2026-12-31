@@ -40,6 +40,7 @@ live tests/capture_car_hire.rs::native_filter_proof_captures_into_manifest
 live tests/differential_fuzz.rs::differential_fuzz_full_prove
 live tests/differential_fuzz.rs::differential_fuzz_witness_path
 live tests/differential_fuzz.rs::sq_wto_three_digit_operand_proves_not_silently_unprovable
+live tests/double_literal.rs::filters_on_doubles_in_any_spelling_have_proofs
 live tests/dual_leaf_boolean_lane.rs::in_circuit_boolean_lane_accepts_honest_and_rejects_lies
 live tests/dual_leaf_boolean_lane.rs::in_circuit_opaque_datatype_leaf_is_rejected
 live tests/dual_leaf_boolean_lane.rs::in_circuit_string_lane_boolean_leaf_is_rejected

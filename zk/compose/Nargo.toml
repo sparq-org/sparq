@@ -101,6 +101,7 @@ members = [
     "filter_f64_d2",
     "filter_f64_d3",
     "filter_f64_d4",
+    "filter_double_n24",
     "revoke_unset_d10",
     # [OPUS-5] sq-kndw (deferred remainder of sq-6qe): the FULLY-HIDDEN revocation
     # member -- hides the status-list IRI + version on top of the index/bit that

@@ -414,6 +414,9 @@ Notes:
   is **manifest-composable** (`filter_f64_d{D}`), binding the operand via the same
   canonical decimal-digit token as `filter_int`; read `gate_counts_latest.json`
   for the current per-`D` figures.
+- `filter_double_n24` reads an `xsd:double` in any spelling of up to 24 characters and
+  hides its length. It hashes with field constraints in place of the blake3 blackbox, so
+  it doesn't pay for the lookup tables of the blackbox. No manifest carries it yet.
 
 ### Prove / verify wall-clock (small e2e)
 

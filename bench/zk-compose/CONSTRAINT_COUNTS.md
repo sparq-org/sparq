@@ -303,6 +303,14 @@ Scaling — pairs differing in exactly one parameter:
 | `d` | 4 (5,497) | 8 (6,180) | k=1, n=16 | +683 | 1.1242 |
 | `k` | 1 (5,497) | 2 (8,322) | d=4, n=16 | +2,825 | 1.5139 |
 
+### `filter_double`
+
+xsd:double FILTER, string lane: any spelling of up to n characters, opened from its term encoding and rounded to the nearest double (n = characters; the proof hides the length).
+
+| member | parameters | `circuit_size` |
+| --- | --- | --- |
+| `filter_double_n24` | n=24 | 14,661 |
+
 ### `filter_int`
 
 xsd:integer FILTER, string lane: operand bound via the canonical decimal-digit token under a blake3 blackbox (d = digit count).
@@ -555,4 +563,4 @@ bench/zk-compose/scripts/constraint_pack.py --write
 bench/zk-compose/scripts/constraint_pack.py --check
 ```
 
-Coverage: 94 of 94 snapshot members across 29 families, 93 single-parameter scaling pairs, 3 invariance facts. The generator **fails** on a snapshot member it cannot classify, so a new circuit family cannot silently drop out of this evaluation.
+Coverage: 95 of 95 snapshot members across 30 families, 93 single-parameter scaling pairs, 3 invariance facts. The generator **fails** on a snapshot member it cannot classify, so a new circuit family cannot silently drop out of this evaluation.

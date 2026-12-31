@@ -26,6 +26,11 @@ pub mod filter_int;
 // Variable-length BLAKE3 opening of integer literals for the result profiles.
 pub mod blake3_literal;
 pub mod filter_float;
+// Hidden `xsd:double` literals in every spelling: the text hash, and the nearest double.
+// Research-grade, NOT externally audited (sq-qhy4).
+pub mod double_literal;
+pub mod double_powers;
+pub mod double_vectors;
 // [OPUS-4.8] sq-1q9h: signed xsd:integer + xsd:decimal FILTER coverage.
 pub mod filter_signed;
 // [OPUS-4.8] sq-xojl: DUAL-LEAF value-lane FILTER (VALUE_HOOK + lexical leaf;

@@ -47,6 +47,7 @@
     "filter_f64_d2": 17416,
     "filter_f64_d3": 17416,
     "filter_f64_d4": 17416,
+    "filter_double_n24": 14661,
     "filter_signed_int_d2": 17416,
     "filter_signed_int_d4": 17416,
     "filter_decimal_i3_f2": 17416,

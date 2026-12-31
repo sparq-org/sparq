@@ -12,9 +12,9 @@ global IV: [u32; 8] = [
     0x6A09E667, 0xBB67AE85, 0x3C6EF372, 0xA54FF53A, 0x510E527F, 0x9B05688C, 0x1F83D9AB, 0x5BE0CD19,
 ];
 global PERMUTATION: [u32; 16] = [2, 6, 3, 10, 7, 0, 4, 13, 1, 11, 12, 5, 9, 14, 15, 8];
-global CHUNK_START: Field = 1;
-global CHUNK_END: Field = 2;
-global ROOT: Field = 8;
+pub(crate) global CHUNK_START: Field = 1;
+pub(crate) global CHUNK_END: Field = 2;
+pub(crate) global ROOT: Field = 8;
 
 unconstrained fn split(x: u32, r: u32) -> (Field, Field) {
     ((x & ((1 << r) - 1)) as Field, ((x >> r) | (x << (32 - r))) as Field)
@@ -131,7 +131,7 @@ unconstrained fn to_bytes(x: u32) -> [u8; 4] {
 }
 
 /// A field element below 2^32 by construction, as a u32.
-fn word(x: Field) -> u32 {
+pub(crate) fn word(x: Field) -> u32 {
     // Safety: the result is a range-checked u32, and equal to x.
     let w = unsafe { to_u32(x) };
     check_word(x, w)
@@ -200,11 +200,26 @@ pub fn integer_literal_hs(magnitude: u64, negative: bool) -> Field {
         len1 += sel[k] * ((k + 47) as Field);
     }
     let flags1 = CHUNK_START + CHUNK_END + ROOT - two * (CHUNK_END + ROOT);
+    hash_blocks(first, second, two, flags1, len1, sel[18] + sel[19] * 2)
+}
+
+/// big-endian(blake3(token)[1..32]) for a token of one or two blocks, padded with zeros.
+/// `two` is 1 if it takes the second one, `flags1` are the flags of the first, which is then not
+/// the last one, and the lengths are the bytes in each block. (Moving more lines of
+/// `integer_literal_hs` into this function changes the compiled programs, which are pinned.)
+pub(crate) fn hash_blocks(
+    first: [u32; 16],
+    second: [u32; 16],
+    two: Field,
+    flags1: Field,
+    len1: Field,
+    len2: Field,
+) -> Field {
     let out1 = compress(IV, first, word(len1), word(flags1));
     let out2 = compress(
         out1,
         second,
-        word(sel[18] + sel[19] * 2),
+        word(len2),
         word(CHUNK_END + ROOT),
     );
     let mut hs: Field = 0;

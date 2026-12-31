@@ -43,6 +43,7 @@
         "scan",
         "join_eq",
         "path_reach",
+        "filter_double",
         "filter_int",
         "filter_signed_int",
         "filter_decimal",
@@ -50,7 +51,7 @@
         "filter_f64_raw",
         "filter_value_dl"
       ],
-      "members": 35
+      "members": 36
     },
     "inference": {
       "families": [
@@ -2542,6 +2543,26 @@
       "scaling": [],
       "invariances": []
     },
+    "filter_double": {
+      "layer": "query",
+      "role": "xsd:double FILTER, string lane: any spelling of up to n characters, opened from its term encoding and rounded to the nearest double (n = characters; the proof hides the length).",
+      "parameters": [
+        "n"
+      ],
+      "members": [
+        {
+          "member": "filter_double_n24",
+          "params": {
+            "n": 24
+          },
+          "circuit_size": 14661
+        }
+      ],
+      "min_circuit_size": 14661,
+      "max_circuit_size": 14661,
+      "scaling": [],
+      "invariances": []
+    },
     "filter_int": {
       "layer": "query",
       "role": "xsd:integer FILTER, string lane: operand bound via the canonical decimal-digit token under a blake3 blackbox (d = digit count).",
@@ -3177,9 +3198,9 @@
     ]
   },
   "summary": {
-    "families": 29,
-    "members": 94,
-    "snapshot_members": 94,
+    "families": 30,
+    "members": 95,
+    "snapshot_members": 95,
     "scaling_pairs": 93,
     "invariance_facts": 3
   }

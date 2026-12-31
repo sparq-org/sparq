@@ -283,6 +283,15 @@ FAMILIES: list[dict] = [
         "how many different numbers they use. Each number is hashed once.",
     },
     {
+        "key": "filter_double",
+        "pattern": r"filter_double_n(?P<n>\d+)",
+        "params": ["n"],
+        "layer": "query",
+        "role": "xsd:double FILTER, string lane: any spelling of up to n characters, opened "
+        "from its term encoding and rounded to the nearest double (n = characters; the proof "
+        "hides the length).",
+    },
+    {
         "key": "filter_int",
         "pattern": r"filter_int_d(?P<d>\d+)",
         "params": ["d"],

@@ -13,6 +13,9 @@
     "filter_decimal_i3_f2": {
       "circuit_size": 17416
     },
+    "filter_double_n24": {
+      "circuit_size": 14661
+    },
     "filter_f64": {
       "circuit_size": 3634
     },
