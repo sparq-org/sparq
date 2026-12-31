@@ -59,7 +59,7 @@ function toTerm(element: Element): SparqlJsonTerm {
       } as SparqlJsonTerm;
     case 'triple': {
       const part = (position: string): SparqlJsonTerm => toTerm(child(element, position)!.children[0]!);
-      return { type: 'triple', value: { subject: part('subject'), predicate: part('predicate'), object: part('object') } } as unknown as SparqlJsonTerm;
+      return { type: 'triple', value: { subject: part('subject'), predicate: part('predicate'), object: part('object') } };
     }
     default:
       throw new Error(`Unknown element <${name}> in SPARQL results`);

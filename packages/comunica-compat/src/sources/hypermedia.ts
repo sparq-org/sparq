@@ -1,7 +1,7 @@
 /** What a document says about itself: links to more pages, a search form, or a SPARQL endpoint. */
 import type * as RDF from '@rdfjs/types';
 import type { SparqStore } from '@sparq-org/sparq';
-import { selectRows } from '../rows.js';
+import { selectRows, type JsonRow } from '../rows.js';
 import { writeIri } from '../terms.js';
 
 const HYDRA = 'http://www.w3.org/ns/hydra/core#';
@@ -50,13 +50,17 @@ interface Statement {
   graph: string;
 }
 
+const text = (term: JsonRow[string] | undefined): string => (typeof term?.value === 'string' ? term.value : '');
+
 function readStatements(store: SparqStore): Statement[] {
   const pattern = '?s ?p ?o';
   const query = `SELECT * WHERE { VALUES ?p { ${PREDICATES.map(writeIri).join(' ')} } { ${pattern} } UNION { GRAPH ?g { ${pattern} } } }`;
   const result: Statement[] = [];
   for (const rows of selectRows(store, query)) {
     for (const { s, p, o, g } of rows) {
-      result.push({ subject: s!.value, blank: s!.type === 'bnode', predicate: p!.value, object: o!.value, graph: g?.value ?? '' });
+      // Links and counts are never triple terms.
+      if (o!.type === 'triple') continue;
+      result.push({ subject: text(s), blank: s!.type === 'bnode', predicate: text(p), object: text(o), graph: text(g) });
     }
   }
   return result;
