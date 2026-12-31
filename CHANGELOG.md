@@ -36,6 +36,28 @@ is not on npm or PyPI. 0.2.1 is the first complete release with the changes list
   `sparq-server --access-audit-graphs` (feature `access-audit`) writes them to the
   access-audit sink for each query on `/sparql` (#3376).
 
+- **sparq-fedclient:** `Federation::query_partial` goes on without the sources that fail or
+  miss a deadline, and reports what came from each. It gives no answer where missing data
+  could make a solution wrong, such as a count. Pattern probes now run at the same time, so
+  `Fetcher` implementations must be `Sync` (#2948).
+
+- **sparq-pod-mirror:** new internal crate. `Mirror` copies what one reader may read in many
+  Solid pods and answers SPARQL from the copy, with the resources behind each solution. It
+  asks the pods for these again first, and drops what the reader may not read any more.
+  `Mirror::search` does the same for a search by words, ranked over all pods together, and
+  `Mirror::nearest` for a search by meaning with an embedder of the caller's choice. The
+  new function `cite` of `sparq-fedclient` finds the named graphs behind each solution, and
+  `SignedHttp::without_default_graphs` lets queries with `GRAPH` work on such pods (#2948).
+
+- **sparq-pod-chat:** new internal crate. `Conversation` answers questions in everyday words
+  from a `Mirror`, each statement with its sources. One language model plans without seeing
+  text from the pods, another writes from numbered evidence (#2948).
+
+- **sparq-pod-mirror:** with `Mirror::with_schema`, queries find what follows from statements
+  about classes and properties, such as "each student is a person". A statement counts only
+  from where its term is defined, or from the reader. `Schema::rewrite` does the same for
+  queries to remote sources (#2948).
+
 ### Merged changes
 
 - fix(lws): compile on Windows
@@ -142,24 +164,6 @@ Only container images were published. Use 0.2.1.
   are given by URL, from a caller's `DocumentLoader`.
 - **sparq-jsonld:** `JsonLdError::limit_message` names the processor limit that a document
   passed.
-- **sparq-pod-mirror:** new internal crate. `Mirror` copies what one reader may read in many
-  Solid pods and answers SPARQL from the copy, with the resources behind each solution. It
-  asks the pods for these again first, and drops what the reader may not read any more.
-  `Mirror::search` does the same for a search by words, ranked over all pods together, and
-  `Mirror::nearest` for a search by meaning with an embedder of the caller's choice. The
-  new function `cite` of `sparq-fedclient` finds the named graphs behind each solution, and
-  `SignedHttp::without_default_graphs` lets queries with `GRAPH` work on such pods (#2948).
-- **sparq-pod-chat:** new internal crate. `Conversation` answers questions in everyday words
-  from a `Mirror`, each statement with its sources. One language model plans without seeing
-  text from the pods, another writes from numbered evidence (#2948).
-- **sparq-pod-mirror:** with `Mirror::with_schema`, queries find what follows from statements
-  about classes and properties, such as "each student is a person". A statement counts only
-  from where its term is defined, or from the reader. `Schema::rewrite` does the same for
-  queries to remote sources (#2948).
-- **sparq-fedclient:** `Federation::query_partial` goes on without the sources that fail or
-  miss a deadline, and reports what came from each. It gives no answer where missing data
-  could make a solution wrong, such as a count. Pattern probes now run at the same time, so
-  `Fetcher` implementations must be `Sync` (#2948).
 - **sparq-fedclient:** `SignedHttp` queries and discovers private sources, such as Solid
   pods. Each `Storage` has its own token or signing function, which is sent only to URLs
   under its base URL, and can name the default graph of its queries (#2948).
