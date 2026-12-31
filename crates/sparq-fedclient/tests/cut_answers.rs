@@ -3,7 +3,7 @@
 
 use sparq_fedclient::discovery::{Fetcher, HttpFetcher};
 use sparq_fedclient::{EgressGuard, Endpoint, FedError, FederatedSource, SignedHttp, SubQuery};
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::net::TcpListener;
 
 const BODY: &str = r#"{"head":{"vars":["s"]},"results":{"bindings":[]}}"#;
@@ -15,8 +15,16 @@ fn server(head: &'static str) -> String {
     std::thread::spawn(move || {
         for stream in listener.incoming() {
             let mut stream = stream.unwrap();
-            let mut lines = BufReader::new(stream.try_clone().unwrap()).lines();
-            while lines.next().is_some_and(|line| !line.unwrap().is_empty()) {}
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            let (mut line, mut length) = (String::new(), 0);
+            while reader.read_line(&mut line).unwrap() > 2 {
+                if let Some(n) = line.to_lowercase().strip_prefix("content-length:") {
+                    length = n.trim().parse().unwrap();
+                }
+                line.clear();
+            }
+            // What is not read resets the connection, and the answer can be lost.
+            reader.read_exact(&mut vec![0; length]).unwrap();
             let length = BODY.len();
             let _ = write!(
                 stream,
