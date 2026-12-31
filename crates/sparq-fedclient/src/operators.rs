@@ -56,7 +56,7 @@ use crate::stream::{Solution, SolutionSink, SolutionStream};
 use sparq_fedplan::{StreamJoin, StreamJoinOptions, Tuple, Var as FpVar};
 use std::str::FromStr;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::mpsc::{sync_channel, Receiver};
+use std::sync::mpsc::sync_channel;
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 
@@ -1016,7 +1016,7 @@ fn pump(
 /// without an async runtime. It buffers a single look-ahead item pulled with `try_recv` (the
 /// `ready()` probe) and a `done` flag once the channel closes. sq-vtba.
 struct ChannelPeek {
-    rx: Receiver<crate::stream::StreamItem>,
+    stream: SolutionStream,
     look: Option<crate::stream::StreamItem>,
     done: bool,
 }
@@ -1036,7 +1036,7 @@ impl ChannelPeek {
         if self.done {
             return false;
         }
-        match self.rx.try_recv() {
+        match self.stream.rx.try_recv() {
             Ok(item) => {
                 self.look = Some(item);
                 true
@@ -1058,7 +1058,7 @@ impl ChannelPeek {
         if self.done {
             return None;
         }
-        match self.rx.recv() {
+        match self.stream.rx.recv() {
             Ok(item) => Some(item),
             Err(_) => {
                 self.done = true;
@@ -1069,10 +1069,10 @@ impl ChannelPeek {
 }
 
 impl ChannelPeek {
-    /// Wrap a [`SolutionStream`]'s receiver for readiness-multiplexed pulling.
+    /// Wrap a [`SolutionStream`] for readiness-multiplexed pulling.
     fn over(stream: SolutionStream) -> ChannelPeek {
         ChannelPeek {
-            rx: stream.into_rx(),
+            stream,
             look: None,
             done: false,
         }

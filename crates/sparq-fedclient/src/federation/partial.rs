@@ -42,8 +42,8 @@ impl PartialAnswer {
 pub enum Outcome {
     /// All that it was asked for.
     Answered,
-    /// Nothing from it was needed. Its statistics exclude it, or the other sources left nothing
-    /// to ask.
+    /// Nothing from it was needed. Its statistics exclude it, the other sources left nothing to
+    /// ask, or they gave enough solutions for a LIMIT.
     NotNeeded,
     /// This request failed. The source was asked for nothing after that.
     Failed(FedError),
@@ -100,6 +100,7 @@ impl Federation<'_> {
             .collect();
         let federation = Federation {
             members: &members,
+            named: self.named,
             prober: self
                 .prober
                 .map(|(_, config)| (&watched as &dyn Fetcher, config)),
@@ -215,9 +216,10 @@ fn grows(sparql: &str) -> bool {
         Ok(
             Query::Select { pattern, .. }
             | Query::Construct { pattern, .. }
-            | Query::Ask { pattern, .. },
+            | Query::Ask { pattern, .. }
+            | Query::Describe { pattern, .. },
         ) => open(&pattern).is_some(),
-        _ => false,
+        Err(_) => false,
     }
 }
 
@@ -226,7 +228,8 @@ fn grows(sparql: &str) -> bool {
 fn open(g: &G) -> Option<Vars> {
     let vars = |g: &G| scope(g).into_iter().collect::<Vars>();
     Some(match g {
-        G::Bgp { .. } | G::Path { .. } | G::Values { .. } => Vars::new(),
+        // The answer to a SERVICE comes from one source, whole or not at all.
+        G::Bgp { .. } | G::Path { .. } | G::Values { .. } | G::Service { .. } => Vars::new(),
         G::Union { left, right } => &open(left)? | &open(right)?,
         G::Join { left, right } | G::LeftJoin { left, right, .. } => {
             let (in_left, in_right) = (open(left)?, open(right)?);
@@ -258,7 +261,7 @@ fn open(g: &G) -> Option<Vars> {
         | G::Distinct { inner }
         | G::Reduced { inner }
         | G::Graph { inner, .. } => open(inner)?,
-        G::Group { .. } | G::Minus { .. } | G::Lateral { .. } | G::Service { .. } => return None,
+        G::Group { .. } | G::Minus { .. } | G::Lateral { .. } => return None,
     })
 }
 
@@ -372,7 +375,8 @@ mod tests {
             ("{ SELECT ?a { ?a :p ?b } ORDER BY ?b }", ""),
             ("VALUES ?a { :a UNDEF } ?a :p ?b", ""),
             ("GRAPH ?g { ?a :p ?b OPTIONAL { ?a :q ?c } }", "c"),
-            ("?a :p ?b SERVICE :s { ?a :q ?c }", "-"),
+            ("?a :p ?b SERVICE :s { ?a :q ?c MINUS { ?c :r ?a } }", ""),
+            ("?a :p ?b OPTIONAL { SERVICE :s { ?a :q ?c } }", "c"),
         ] {
             assert_eq!(open_in(pattern), want, "{pattern}");
         }

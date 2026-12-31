@@ -74,6 +74,7 @@
 
 use crate::planner::{is_varname, pattern_vars, render_pattern_clause, render_term, RenderError};
 use crate::source::{BindJoin, Capability, FilterClass, Interface, SubQuery};
+use spargebra::term::NamedNodePattern;
 use sparq_fedplan::{Bgp, PatternSources, Term, TriplePattern};
 
 // ─── Bind-join block size policy (mirrors sparq-engine service.rs, `pub(crate)` there) ──
@@ -512,6 +513,48 @@ pub fn push_group(
     order_keys: &[OrderKey],
     limit: Option<u64>,
 ) -> Option<PushedGroup> {
+    let scope = Scope::default();
+    push_group_in(&scope, group, bgp, cap, output_vars, filters, order_keys, limit)
+}
+
+/// Which graphs of a source the patterns of a group read.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct Scope {
+    /// The `GRAPH` around the patterns. Its variable is one of the group.
+    pub graph: Option<NamedNodePattern>,
+    /// The FROM and FROM NAMED clauses, each with a space at the end.
+    pub from: String,
+}
+
+impl Scope {
+    /// The variable in `GRAPH ?variable`.
+    pub fn var(&self) -> Option<&str> {
+        match &self.graph {
+            Some(NamedNodePattern::Variable(v)) => Some(v.as_str()),
+            _ => None,
+        }
+    }
+
+    /// `vars` with the variable of the graph.
+    pub fn and(&self, mut vars: Vec<String>) -> Vec<String> {
+        let new = self.var().filter(|v| !vars.iter().any(|w| w == v));
+        vars.extend(new.map(str::to_owned));
+        vars
+    }
+}
+
+/// [`push_group`] for patterns that read these graphs. A fragment server has none.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn push_group_in(
+    scope: &Scope,
+    group: &ExclusiveGroup,
+    bgp: &Bgp,
+    cap: &Capability,
+    output_vars: &[String],
+    filters: &[Filter],
+    order_keys: &[OrderKey],
+    limit: Option<u64>,
+) -> Option<PushedGroup> {
     if group.patterns.is_empty() {
         return None;
     }
@@ -521,7 +564,7 @@ pub fn push_group(
         pats.push(bgp.patterns.get(pi)?);
     }
 
-    let gvars = group_vars(group, bgp);
+    let gvars = scope.and(group_vars(group, bgp));
 
     // Fragment sources answer ONE pattern; do not collapse a multi-pattern group, and push
     // no filter/order/limit (a fragment server evaluates none of them).
@@ -589,12 +632,16 @@ pub fn push_group(
     };
 
     // --- FILTER clause(s) for the pushed conjuncts.
-    let mut where_clause = body;
+    let mut where_clause = match &scope.graph {
+        Some(name) => format!("GRAPH {name} {{ {body} }}"),
+        None => body,
+    };
     for &i in &pushed_filters {
         where_clause.push_str(&format!(" FILTER({})", filters[i].expr));
     }
 
-    let mut sparql = format!("SELECT {} WHERE {{ {} }}", proj_clause, where_clause);
+    let from = &scope.from;
+    let mut sparql = format!("SELECT {proj_clause} {from}WHERE {{ {where_clause} }}");
 
     // --- ORDER BY / LIMIT only when the capability covers them (never for a fragment source).
     if !fragment && cap.order_limit {

@@ -312,8 +312,9 @@ impl Capability {
     /// The conservative capability assumed for an endpoint that **answers an `ASK` but
     /// publishes no Service Description** — the FedX-style fallback (§4.1). It claims full
     /// SPARQL 1.1 with VALUES bind-join (every SPARQL endpoint supports `VALUES`) and the
-    /// SPARQL-Results-JSON result format (the protocol's mandatory format), but advertises
-    /// **no** aggregates / property-paths / ORDER+LIMIT *push* claims beyond core evaluation —
+    /// SPARQL-Results-JSON result format (the protocol's mandatory format). ORDER BY and LIMIT
+    /// are pushed too, because SPARQL 1.0 has them already. It advertises **no** aggregates /
+    /// property-paths *push* claims beyond core evaluation —
     /// recall-safe: if a push turns out unsupported the planner keeps that operator local, it
     /// never produces a wrong answer. No statistics are invented (the caller pairs this with
     /// `None` for the [`SourceDescriptor`]).
@@ -328,7 +329,7 @@ impl Capability {
             bind_join: BindJoin::Values,
             aggregates: false,
             property_paths: false,
-            order_limit: false,
+            order_limit: true,
             update: false,
             federated_query: false,
             // sq-yyy3: an ASK-only endpoint published no SD, so it makes no lineage
@@ -513,12 +514,13 @@ pub fn parse_service_description(nt: &str) -> Result<Option<Capability>, String>
         pushable_filters,
         bind_join: BindJoin::Values,
         // SD does not enumerate per-feature push-ability beyond the feature IRIs above; the
-        // recall-safe default is "do not claim a push the SD did not promise". Aggregates /
-        // property-paths / ORDER+LIMIT are core SPARQL 1.1 a full endpoint evaluates, so a
-        // SPARQL11 service is allowed to take them; anything weaker keeps them local.
+        // recall-safe default is "do not claim a push the SD did not promise". Aggregates and
+        // property-paths are core SPARQL 1.1 a full endpoint evaluates, so a SPARQL11 service is
+        // allowed to take them; anything weaker keeps them local. SPARQL 1.0 has ORDER BY and
+        // LIMIT already, so every endpoint takes those.
         aggregates: version == Some(SparqlVersion::Sparql11),
         property_paths: version == Some(SparqlVersion::Sparql11),
-        order_limit: version == Some(SparqlVersion::Sparql11),
+        order_limit: true,
         update,
         federated_query,
         provenance_lineage,
@@ -1327,8 +1329,8 @@ _:c1 <http://rdfs.org/ns/void#entities> "100"^^<http://www.w3.org/2001/XMLSchema
         let nt = "<http://h/s> <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <http://www.w3.org/ns/sparql-service-description#Service> .\n<http://h/s> <http://www.w3.org/ns/sparql-service-description#supportedLanguage> <http://www.w3.org/ns/sparql-service-description#SPARQL10Query> .\n";
         let cap = parse_service_description(nt).unwrap().unwrap();
         assert_eq!(cap.sparql_version, Some(SparqlVersion::Sparql10));
-        // SPARQL 1.0 ⇒ no aggregate/path/order-limit push (those are 1.1).
-        assert!(!cap.aggregates && !cap.property_paths && !cap.order_limit);
+        // SPARQL 1.0 ⇒ no aggregate/path push (those are 1.1), but it has ORDER BY and LIMIT.
+        assert!(!cap.aggregates && !cap.property_paths && cap.order_limit);
         // FILTER still evaluates (1.0 has FILTER), and VALUES bind-join still applies.
         assert_eq!(cap.pushable_filters, FilterClass::Full);
     }

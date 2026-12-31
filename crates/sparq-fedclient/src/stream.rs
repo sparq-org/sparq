@@ -39,6 +39,7 @@
 use crate::source::FedError;
 use oxrdf::Term;
 use std::sync::mpsc::{sync_channel, Receiver, SyncSender};
+use std::sync::{Arc, Weak};
 
 /// One federated solution: a column header (`vars`, variable names without the leading
 /// `?`) and one cell per column, `Some(term)` bound or `None` unbound. The same shape as
@@ -81,6 +82,7 @@ pub type StreamItem = Result<Solution, FedError>;
 #[derive(Clone)]
 pub struct SolutionSink {
     tx: SyncSender<StreamItem>,
+    reader: Weak<()>,
 }
 
 impl SolutionSink {
@@ -89,6 +91,11 @@ impl SolutionSink {
     /// when the bounded channel is full: that block IS the backpressure that bounds memory.
     pub fn emit(&self, sol: Solution) -> bool {
         self.tx.send(Ok(sol)).is_ok()
+    }
+
+    /// Whether somebody still reads the stream. If not, there is no need to send a request.
+    pub(crate) fn is_read(&self) -> bool {
+        self.reader.strong_count() > 0
     }
 
     /// Push a producer-side error. Same backpressure + closed-consumer semantics as
@@ -109,7 +116,9 @@ impl SolutionSink {
 /// blocking source — e.g. a local engine eval — that has nothing to stream incrementally).
 /// sq-vtba.
 pub struct SolutionStream {
-    rx: Receiver<StreamItem>,
+    pub(crate) rx: Receiver<StreamItem>,
+    /// Tells the sinks that somebody still reads.
+    _reader: Arc<()>,
 }
 
 impl SolutionStream {
@@ -120,7 +129,16 @@ impl SolutionStream {
     /// sq-vtba.
     pub fn bounded(capacity: usize) -> (SolutionSink, SolutionStream) {
         let (tx, rx) = sync_channel(capacity.max(1));
-        (SolutionSink { tx }, SolutionStream { rx })
+        let reader = Arc::new(());
+        let sink = SolutionSink {
+            tx,
+            reader: Arc::downgrade(&reader),
+        };
+        let stream = SolutionStream {
+            rx,
+            _reader: reader,
+        };
+        (sink, stream)
     }
 
     /// A stream that yields an already-materialised set of `rows` under header `vars`, then
@@ -130,27 +148,18 @@ impl SolutionStream {
     /// before the first pull. sq-vtba.
     pub fn from_rows(vars: Vec<String>, rows: Vec<Vec<Option<Term>>>) -> SolutionStream {
         // A buffered channel sized to hold every row (no producer thread to block on it).
-        let (tx, rx) = sync_channel(rows.len().max(1));
+        let (sink, stream) = SolutionStream::bounded(rows.len());
         for cells in rows {
-            // The receiver is still alive here (we hold `rx`), so every send succeeds.
-            let _ = tx.send(Ok(Solution::new(vars.clone(), cells)));
+            // The receiver is still alive here (we hold `stream`), so every send succeeds.
+            sink.emit(Solution::new(vars.clone(), cells));
         }
-        SolutionStream { rx }
-    }
-
-    /// Unwrap into the underlying bounded receiver. Used by the Phase-5 streaming-join feeder
-    /// in [`crate::operators`], which multiplexes two streams by readiness (`try_recv` /
-    /// `recv`) without an async runtime. `pub(crate)` — the channel is an implementation
-    /// detail of the boundary, not public surface. sq-vtba.
-    pub(crate) fn into_rx(self) -> Receiver<StreamItem> {
-        self.rx
+        stream
     }
 
     /// An empty stream (no solutions). sq-vtba.
     pub fn empty() -> SolutionStream {
-        let (_tx, rx) = sync_channel::<StreamItem>(1);
-        // `_tx` drops here → the channel is closed → the receiver yields nothing.
-        SolutionStream { rx }
+        // The sink drops here → the channel is closed → the receiver yields nothing.
+        SolutionStream::bounded(1).1
     }
 
     /// Pull every remaining item into a `Vec`, **blocking** until the producers finish. The

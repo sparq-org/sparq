@@ -1,5 +1,6 @@
 //! What the federation needs to know about a graph pattern without evaluating it.
 
+use super::graphs::{needs, spread};
 use oxrdf::{BlankNode, Variable};
 use spargebra::algebra::{
     AggregateExpression, Expression as E, Function, GraphPattern as G, OrderExpression,
@@ -96,7 +97,7 @@ pub(super) fn reads(e: &E) -> Vars {
 }
 
 /// Whether two evaluations of `e` give the same value, at every source.
-fn repeatable(e: &E) -> bool {
+pub(super) fn repeatable(e: &E) -> bool {
     use Function as F;
     let volatile = matches!(
         e,
@@ -118,15 +119,15 @@ pub(super) fn walk<'a>(g: &'a G, f: &mut impl FnMut(&'a G)) {
     }
 }
 
-/// Whether `g` means the same at every endpoint: SPARQL 1.1 without GRAPH, SERVICE and
-/// functions that give another value each time.
+/// Whether `g` means the same at every endpoint: SPARQL 1.1 without SERVICE and functions that
+/// give another value each time. A GRAPH must need a triple, because which graphs exist depends
+/// on the source.
 pub(super) fn portable(g: &G) -> bool {
     let mut ok = true;
     walk(g, &mut |g| {
-        ok &= !matches!(
-            g,
-            G::Graph { .. } | G::Service { .. } | G::Lateral { .. }
-        ) && expressions(g).into_iter().all(repeatable)
+        ok &= !matches!(g, G::Service { .. } | G::Lateral { .. })
+            && !matches!(g, G::Graph { inner, .. } if needs(inner).is_none())
+            && expressions(g).into_iter().all(repeatable)
             && !matches!(g, G::Group { aggregates, .. } if aggregates.iter().any(|(_, a)| {
                 matches!(a, AggregateExpression::FunctionCall {
                     name: spargebra::algebra::AggregateFunction::Custom(_), ..
@@ -149,6 +150,9 @@ pub(super) fn scope(g: &G) -> Vec<Variable> {
 
 /// `SELECT` all variables of `g`.
 pub(super) fn all_of(g: G) -> G {
+    if matches!(g, G::Project { .. }) {
+        return g;
+    }
     let variables = scope(&g);
     G::Project {
         inner: Box::new(g),
@@ -250,8 +254,16 @@ pub(super) fn certain(g: &G, nodes: bool) -> Vars {
             kept.cloned().collect()
         }
         G::Service { silent: true, .. } => Vars::new(),
-        G::Graph { inner, .. }
-        | G::Service { inner, .. }
+        // The nodes of another graph need not be nodes of this one.
+        G::Graph { .. } | G::Service { .. } if nodes => Vars::new(),
+        G::Graph { name, inner } => {
+            let mut vars = of(inner);
+            if let NamedNodePattern::Variable(v) = name {
+                vars.insert(v.clone());
+            }
+            vars
+        }
+        G::Service { inner, .. }
         | G::Filter { inner, .. }
         | G::Extend { inner, .. }
         | G::OrderBy { inner, .. }
@@ -305,6 +317,9 @@ pub(super) fn anchored(g: &G, bound: &Vars) -> bool {
             anchored(left, bound) && anchored(right, &with(left)) && inside(left)
         }
         G::Minus { left, right } => anchored(left, bound) && anchored(right, &with(left)),
+        G::Graph { inner, .. } => anchored(inner, &Vars::new()),
+        // One source has all of it.
+        G::Service { .. } => true,
         G::Slice { inner, .. } | G::Group { inner, .. } => {
             anchored(inner, &Vars::new()) && inside(inner)
         }
@@ -423,6 +438,22 @@ pub(super) fn set_time(g: &mut G, now: &oxrdf::Literal) {
     });
 }
 
+/// Move each `GRAPH ?variable` to the triple patterns in it, where that means the same.
+pub(super) fn spread_graphs(g: &mut G) {
+    let mut pattern = |g: &mut G| {
+        if let G::Graph {
+            name: NamedNodePattern::Variable(v),
+            inner,
+        } = g
+        {
+            if let Some(new) = spread(v, inner) {
+                *g = new;
+            }
+        }
+    };
+    edit(g, &mut pattern, &mut |_| {});
+}
+
 /// Turn the blank nodes of paths, and those that several patterns share, into variables: the
 /// parser writes the middle of a path such as `:p/:q*` as a blank node. The patterns are
 /// evaluated separately, and only a variable can join them. COUNT(DISTINCT *) keeps ignoring
@@ -506,6 +537,24 @@ fn blank(t: &TermPattern) -> Option<&BlankNode> {
         TermPattern::BlankNode(b) => Some(b),
         _ => None,
     }
+}
+
+/// The modifier or operator `outer` around another pattern.
+pub(super) fn with_inner(outer: &G, new: G) -> G {
+    let mut out = outer.clone();
+    if let G::Slice { inner, .. }
+    | G::Graph { inner, .. }
+    | G::Filter { inner, .. }
+    | G::Extend { inner, .. }
+    | G::OrderBy { inner, .. }
+    | G::Project { inner, .. }
+    | G::Distinct { inner }
+    | G::Reduced { inner }
+    | G::Group { inner, .. } = &mut out
+    {
+        **inner = new;
+    }
+    out
 }
 
 /// The predicates in a path, and a variable if it excludes predicates.
