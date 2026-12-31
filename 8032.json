@@ -1,15 +1,14 @@
 {
  "pr": 8032,
- "sha": "a32868d92606b40f2b03a3e783449fbb47a367c6",
+ "sha": "8fccdfb1fa7826617028885af646a09e8ecdeee4",
  "title": "feat(rag): facts with their sources for a question, within a token budget",
  "message": "",
  "thread": "cmsg_01SxfworQBfyevnJT75QXMSG8NvQaoVBi7pt9vVBok1HbC",
  "joined": "2026-12-30T05:10:44.266869+00:00",
- "hold_from": "2026-12-31T02:21:06.222890+00:00",
+ "hold_from": "2026-12-31T03:07:14.231507+00:00",
  "reruns": 0,
  "built_with": "",
  "fixes_main": "",
- "note": "conflicts with main, resolve it and get the new head reviewed",
- "side_check_ok": "",
- "state": "stuck"
+ "note": "",
+ "side_check_ok": ""
 }
