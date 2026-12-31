@@ -133,7 +133,10 @@ iri-resolution = ["dep:oxiri", "dep:spargebra"]
 # construction rather than a hand-rolled re-derivation. `oxiri` is already in-tree transitively via
 # oxttl, so naming it here adds no new compiled crate. The default / wasm build never references
 # any of this — sparq-core stays lean. See the `ttl` module.
-native-ttl = ["dep:oxiri"]
+native-ttl = ["ttl-reader"]
+# The module `ttl` alone, for a caller that reads Turtle into a `Dict` with choices of its own
+# (`ttl::parse_with`). The loaders of `Graph` stay as they are.
+ttl-reader = ["dep:oxiri"]
 
 [dependencies]
 oxrdf.workspace = true

@@ -663,6 +663,11 @@ jobs:
         run: cargo build -p sparq-policy-wasm --target wasm32-unknown-unknown
       - name: clippy (wasm32 target, sparq-policy-wasm, deny warnings)
         run: cargo clippy -p sparq-policy-wasm --target wasm32-unknown-unknown --all-targets -- -D warnings
+      # The Turtle reader behind packages/rdflib-compat. One feature state.
+      - name: Build sparq-syntax-wasm for the browser target
+        run: cargo build -p sparq-syntax-wasm --target wasm32-unknown-unknown
+      - name: clippy (wasm32 target, sparq-syntax-wasm, deny warnings)
+        run: cargo clippy -p sparq-syntax-wasm --target wasm32-unknown-unknown --all-targets -- -D warnings
       - name: Guard the wasm dependency graph (no native-only deps)
         # sq-9qz6: enforce the "flate2/zstd/rayon/sparq-parse must never
         # enter the wasm graph" invariant (was comment-only) — fails if a native-only

@@ -1,9 +1,10 @@
 //! (sq-jocpn) A native, hand-rolled byte-level **Turtle** tokenizer/parser that interns
-//! each S/P/O directly into the [`Dict`], modelled on the N-Triples parser in [`crate::nt`]. It is
+//! each S/P/O directly into the [`Dict`], modelled on the N-Triples parser in `crate::nt`. It is
 //! the structural fix for the single-thread Turtle parse gap (sq-wrn61 profiled ~53% of the parse
 //! in oxttl's tokenizer/state-machine + prefixed-name expansion), which the pre-sizing hint could
 //! not touch. OPT-IN behind the `native-ttl` cargo feature (OFF by default): the incumbent oxttl
-//! path stays shipped until this drop-in is A/B-validated byte-identical.
+//! path stays shipped until this drop-in is A/B-validated byte-identical. The feature `ttl-reader`
+//! brings this module alone: [`parse`], and [`parse_with`] for readers with choices of their own.
 //!
 //! # The load-bearing correctness claim
 //!
@@ -26,7 +27,7 @@
 //! - **Literal lexical forms are preserved verbatim** (oxttl keeps `1.0e0`, `-0`, `.5`, `007`
 //!   unchanged and only assigns the datatype from the token shape — confirmed against oxttl); string
 //!   escapes are decoded exactly as N-Triples/Turtle ECHAR + UCHAR.
-//! - **Language tags are ASCII-lowercased** (matching [`crate::nt`] and oxttl/oxrdf).
+//! - **Language tags are ASCII-lowercased** (matching `crate::nt` and oxttl/oxrdf).
 //! - **`a`** in predicate position expands to `rdf:type`; numeric/boolean shortcuts type to
 //!   xsd:integer / xsd:decimal / xsd:double / xsd:boolean by token shape.
 //!
@@ -34,7 +35,7 @@
 //! silent accept of invalid Turtle, never a silent divergence) — the same fail-closed posture the
 //! `native_ttl_matches_oxttl` differential and the W3C TurtleTests ratchet pin.
 
-#![cfg(feature = "native-ttl")]
+#![cfg(feature = "ttl-reader")]
 
 use crate::dict::{Dict, Id};
 use oxiri::Iri;
@@ -70,34 +71,137 @@ pub fn parse(bytes: &[u8], base: Option<&str>, dict: &mut Dict) -> Result<Vec<[I
         Some(b) => Some(Iri::parse(b.to_string()).map_err(|e| format!("Turtle: invalid base IRI: {}", e))?),
         None => None,
     };
-    let mut p = Parser::new(bytes, base, dict);
+    parse_with(bytes, &mut Standard { base }, dict)
+}
+
+/// [`parse`], with the choices that the grammar leaves to a reader made by `host`. On an error,
+/// what `host` was told before the error stands.
+pub fn parse_with<H: Host>(bytes: &[u8], host: &mut H, dict: &mut Dict) -> Result<Vec<[Id; 3]>, String> {
+    let mut p = Parser::new(bytes, host, dict);
     p.document()?;
     Ok(p.out)
 }
 
-struct Parser<'a, 'd> {
+/// What a caller of [`parse_with`] decides about a document while it is read.
+///
+/// The grammar is the same for every host. A host answers what the grammar doesn't settle for it:
+/// how references are resolved, how the shorthand forms are kept, and which of the things that
+/// triples don't record (prefixes, lists as such, the place of an anonymous node) it wants to hear
+/// of. The defaults are the answers of [`parse`].
+pub trait Host {
+    /// Read the RDF 1.2 forms: triple terms, reifiers, annotations and text direction. Without
+    /// them the grammar is that of Turtle 1.1, and each of them is an error.
+    const RDF_12: bool = true;
+    /// Read all objects of `s p a, b` before the triples about them are made. The triples inside
+    /// `b` then stand before `s p a`, and not after it. The set of triples is the same.
+    const OBJECTS_FIRST: bool = false;
+    /// The host keeps lists itself ([`Host::list`]), so no triple with `rdf:first` or `rdf:rest`
+    /// is made for `( … )`.
+    const LISTS: bool = false;
+
+    /// The absolute IRI for the reference `raw`, or what is wrong with it.
+    fn resolve(&self, raw: &str) -> Result<String, String>;
+
+    /// Read the references after this point against `raw`, which itself may be relative.
+    fn set_base(&mut self, raw: &str) -> Result<(), String>;
+
+    /// The document declares `name` (without its colon) for `iri`.
+    fn prefix(&mut self, _name: &str, _iri: &str) {}
+
+    /// The namespace of a prefix that the document doesn't declare.
+    fn undeclared_prefix(&self, _name: &str) -> Option<&str> {
+        None
+    }
+
+    /// The term for a number written without quotes.
+    fn number(&mut self, written: &str, datatype: &str, dict: &mut Dict) -> Id {
+        dict.intern_lit(written, datatype, None)
+    }
+
+    /// The lexical form to keep for `true` and `false` written without quotes.
+    fn boolean(&self, value: bool) -> &'static str {
+        if value { "true" } else { "false" }
+    }
+
+    /// The form to keep for a language tag.
+    fn language<'t>(&self, written: &'t str) -> Cow<'t, str> {
+        if written.bytes().any(|c| c.is_ascii_uppercase()) {
+            Cow::Owned(written.to_ascii_lowercase())
+        } else {
+            Cow::Borrowed(written)
+        }
+    }
+
+    /// The node for the list `( … )` of `items`. Asked only of a host with [`Host::LISTS`].
+    fn list(&mut self, _items: &[Id], _dict: &mut Dict) -> Id {
+        unreachable!("a host with LISTS has its own `list`")
+    }
+
+    /// The node for a `[` at byte `at`, if the host names it itself. Two nodes of one document
+    /// need two names.
+    fn anonymous(&mut self, _at: usize, _dict: &mut Dict) -> Option<Id> {
+        None
+    }
+}
+
+/// The host of [`parse`]: RFC 3987 resolution, and every written form kept.
+struct Standard {
+    base: Option<Iri<String>>,
+}
+
+impl Host for Standard {
+    fn resolve(&self, raw: &str) -> Result<String, String> {
+        match &self.base {
+            Some(base) => base
+                .resolve(raw)
+                .map(|r| r.into_inner())
+                .map_err(|e| format!("cannot resolve IRI <{}>: {}", raw, e)),
+            // No base: the IRI must already be absolute (validate through oxiri, exactly what
+            // oxttl requires — a relative reference with no base is a parse error).
+            None => Iri::parse(raw.to_string())
+                .map(|i| i.into_inner())
+                .map_err(|e| format!("relative IRI <{}> with no base: {}", raw, e)),
+        }
+    }
+
+    fn set_base(&mut self, raw: &str) -> Result<(), String> {
+        // A relative BASE resolves against the current base (Turtle allows this). With no current
+        // base, BASE must be absolute.
+        let resolved = match &self.base {
+            Some(b) => b.resolve(raw),
+            None => Iri::parse(raw.to_string()),
+        };
+        self.base = Some(resolved.map_err(|e| format!("invalid base IRI: {}", e))?);
+        Ok(())
+    }
+}
+
+struct Parser<'a, 'd, H> {
     b: &'a [u8],
     i: usize,
-    base: Option<Iri<String>>,
+    host: &'d mut H,
     prefixes: HashMap<&'a str, String>,
     // Reused only until the next prefixed name. The dictionary copies new terms.
     expanded: String,
     dict: &'d mut Dict,
     out: Vec<[Id; 3]>,
     bnode_counter: u64,
+    // The members of the lists, and the objects, that are still being read.
+    pending: Vec<Id>,
 }
 
-impl<'a, 'd> Parser<'a, 'd> {
-    fn new(b: &'a [u8], base: Option<Iri<String>>, dict: &'d mut Dict) -> Self {
+impl<'a, 'd, H: Host> Parser<'a, 'd, H> {
+    fn new(b: &'a [u8], host: &'d mut H, dict: &'d mut Dict) -> Self {
         Self {
             b,
             i: 0,
-            base,
+            host,
             prefixes: HashMap::new(),
             expanded: String::new(),
             dict,
             out: Vec::with_capacity(b.len() / 40 + 1),
             bnode_counter: 0,
+            pending: Vec::new(),
         }
     }
 
@@ -184,6 +288,7 @@ impl<'a, 'd> Parser<'a, 'd> {
             let ns = self.pname_ns()?;
             self.skip_ws();
             let iri = self.iriref_resolved()?;
+            self.host.prefix(ns, &iri);
             self.prefixes.insert(ns, iri);
             self.skip_ws();
             self.expect_dot()
@@ -203,6 +308,7 @@ impl<'a, 'd> Parser<'a, 'd> {
         let ns = self.pname_ns()?;
         self.skip_ws();
         let iri = self.iriref_resolved()?;
+        self.host.prefix(ns, &iri);
         self.prefixes.insert(ns, iri);
         Ok(())
     }
@@ -214,15 +320,7 @@ impl<'a, 'd> Parser<'a, 'd> {
     }
 
     fn set_base(&mut self, raw: &str) -> Result<(), String> {
-        // A relative BASE resolves against the current base (Turtle allows this). With no current
-        // base, BASE must be absolute.
-        let resolved = match &self.base {
-            Some(b) => b.resolve(raw).map_err(|e| self.errmsg(&format!("invalid base IRI: {}", e)))?,
-            None => Iri::parse(raw.to_string())
-                .map_err(|e| self.errmsg(&format!("invalid base IRI: {}", e)))?,
-        };
-        self.base = Some(resolved);
-        Ok(())
+        self.host.set_base(raw).map_err(|e| self.errmsg(&e))
     }
 
     fn errmsg(&self, msg: &str) -> String {
@@ -286,6 +384,9 @@ impl<'a, 'd> Parser<'a, 'd> {
     /// `objectList ::= object annotation? ( ',' object annotation? )*` (RDF 1.2: an object may carry
     /// a trailing reifier `~ id?` and/or an annotation block `{| … |}`).
     fn object_list(&mut self, subject: Id, verb: Id, depth: usize) -> Result<(), String> {
+        if H::OBJECTS_FIRST {
+            return self.objects_first(subject, verb, depth);
+        }
         loop {
             self.skip_ws();
             let object = self.object(depth)?;
@@ -301,6 +402,25 @@ impl<'a, 'd> Parser<'a, 'd> {
         }
     }
 
+    /// [`Self::object_list`] for [`Host::OBJECTS_FIRST`]. An annotation belongs to one triple, so
+    /// it needs that triple first: these hosts read Turtle 1.1.
+    fn objects_first(&mut self, subject: Id, verb: Id, depth: usize) -> Result<(), String> {
+        const { assert!(!(H::OBJECTS_FIRST && H::RDF_12)) }
+        let start = self.pending.len();
+        loop {
+            self.skip_ws();
+            let object = self.object(depth)?;
+            self.pending.push(object);
+            self.skip_ws();
+            if self.peek() != Some(b',') {
+                break;
+            }
+            self.i += 1;
+        }
+        self.out.extend(self.pending.drain(start..).map(|object| [subject, verb, object]));
+        Ok(())
+    }
+
     /// (sq-jocpn) Parse zero or more RDF 1.2 annotations attached to the just-emitted
     /// statement `(s, p, o)`: a reifier `~` (optionally `~ reifierId`) and/or an annotation block
     /// `{| predicateObjectList |}`. Each mints (or reuses) a reifier `R`, emits
@@ -309,6 +429,9 @@ impl<'a, 'd> Parser<'a, 'd> {
     /// both add exactly the `rdf:reifies` triple + any block triples, with a FRESH reifier blank when
     /// no id is written. Multiple annotations may chain (`~ r1 {| … |}`), sharing one reifier.
     fn annotation(&mut self, s: Id, p: Id, o: Id, depth: usize) -> Result<(), String> {
+        if !H::RDF_12 {
+            return Ok(());
+        }
         loop {
             self.skip_ws();
             match self.peek() {
@@ -378,7 +501,7 @@ impl<'a, 'd> Parser<'a, 'd> {
     }
 
     /// Emit `reifier rdf:reifies <<( s p o )>>` — the triple term is interned structurally, exactly
-    /// as [`crate::nt`]'s triple-term path and oxttl's reification desugaring do.
+    /// as `crate::nt`'s triple-term path and oxttl's reification desugaring do.
     fn emit_reifies(&mut self, reifier: Id, s: Id, p: Id, o: Id) {
         let reifies = self.dict.intern_iri(RDF_REIFIES);
         let tt = self.dict.intern_triple_ids([s, p, o]);
@@ -400,13 +523,13 @@ impl<'a, 'd> Parser<'a, 'd> {
     /// Does the cursor sit on `<<(` (an RDF 1.2 triple term)?
     #[inline]
     fn at_triple_term(&self) -> bool {
-        self.peek() == Some(b'<') && self.b.get(self.i + 1) == Some(&b'<') && self.b.get(self.i + 2) == Some(&b'(')
+        H::RDF_12 && self.peek() == Some(b'<') && self.b.get(self.i + 1) == Some(&b'<') && self.b.get(self.i + 2) == Some(&b'(')
     }
 
     /// Does the cursor sit on `<<` NOT followed by `(` (an RDF 1.2 reifier term)?
     #[inline]
     fn at_reifier(&self) -> bool {
-        self.peek() == Some(b'<') && self.b.get(self.i + 1) == Some(&b'<') && self.b.get(self.i + 2) != Some(&b'(')
+        H::RDF_12 && self.peek() == Some(b'<') && self.b.get(self.i + 1) == Some(&b'<') && self.b.get(self.i + 2) != Some(&b'(')
     }
 
     /// `subject ::= iri | BlankNode | collection | reifiedTriple` (RDF 1.2 adds `<< … >>`).
@@ -487,7 +610,7 @@ impl<'a, 'd> Parser<'a, 'd> {
     }
 
     /// `tripleTerm ::= '<<(' subject predicate object ')>>'` — RDF 1.2, object-only. Interned
-    /// STRUCTURALLY via `intern_triple_ids`, exactly as [`crate::nt`]'s triple-term path.
+    /// STRUCTURALLY via `intern_triple_ids`, exactly as `crate::nt`'s triple-term path.
     fn triple_term(&mut self, depth: usize) -> Result<Id, String> {
         if depth >= MAX_NEST_DEPTH {
             return Err(self.err("triple-term nesting too deep"));
@@ -526,23 +649,7 @@ impl<'a, 'd> Parser<'a, 'd> {
     /// Read an `IRIREF` `<…>`, resolve it against the base, and return the absolute IRI string.
     fn iriref_resolved(&mut self) -> Result<String, String> {
         let raw = self.iriref_raw()?;
-        self.resolve(&raw)
-    }
-
-    fn resolve(&self, raw: &str) -> Result<String, String> {
-        match &self.base {
-            Some(base) => base
-                .resolve(raw)
-                .map(|r| r.into_inner())
-                .map_err(|e| self.errmsg(&format!("cannot resolve IRI <{}>: {}", raw, e))),
-            None => {
-                // No base: the IRI must already be absolute (validate through oxiri, exactly what
-                // oxttl requires — a relative reference with no base is a parse error).
-                Iri::parse(raw.to_string())
-                    .map(|i| i.into_inner())
-                    .map_err(|e| self.errmsg(&format!("relative IRI <{}> with no base: {}", raw, e)))
-            }
-        }
+        self.host.resolve(&raw).map_err(|e| self.errmsg(&e))
     }
 
     /// Read the raw (escape-decoded, unresolved) content of an `IRIREF` `<…>`, advancing past `>`.
@@ -660,7 +767,7 @@ impl<'a, 'd> Parser<'a, 'd> {
     fn expand_prefixed_name(&mut self) -> Result<(), String> {
         let ns = self.pname_ns()?;
         self.expanded.clear();
-        let namespace = self.prefixes.get(ns);
+        let namespace = self.prefixes.get(ns).map(String::as_str).or_else(|| self.host.undeclared_prefix(ns));
         let declared = namespace.is_some();
         if let Some(iri) = namespace {
             self.expanded.push_str(iri);
@@ -802,10 +909,13 @@ impl<'a, 'd> Parser<'a, 'd> {
         if depth >= MAX_NEST_DEPTH {
             return Err(self.err("blank node / collection nesting too deep"));
         }
-        // consume '['
-        self.i += 1;
+        let at = self.i;
+        self.i += 1; // '['
         self.skip_ws();
-        let node = self.fresh_blank();
+        let node = match self.host.anonymous(at, self.dict) {
+            Some(node) => node,
+            None => self.fresh_blank(),
+        };
         if self.peek() == Some(b']') {
             self.i += 1;
             return Ok((node, false)); // bare `[]` anonymous node
@@ -824,6 +934,9 @@ impl<'a, 'd> Parser<'a, 'd> {
     fn collection(&mut self, depth: usize) -> Result<Id, String> {
         if depth >= MAX_NEST_DEPTH {
             return Err(self.err("blank node / collection nesting too deep"));
+        }
+        if H::LISTS {
+            return self.kept_list(depth);
         }
         self.i += 1; // '('
         self.skip_ws();
@@ -852,6 +965,23 @@ impl<'a, 'd> Parser<'a, 'd> {
         }
     }
 
+    /// [`Self::collection`] for a host with [`Host::LISTS`].
+    fn kept_list(&mut self, depth: usize) -> Result<Id, String> {
+        self.i += 1; // '('
+        let start = self.pending.len();
+        loop {
+            self.skip_ws();
+            if self.peek() == Some(b')') {
+                self.i += 1;
+                let node = self.host.list(&self.pending[start..], self.dict);
+                self.pending.truncate(start);
+                return Ok(node);
+            }
+            let item = self.object(depth + 1)?;
+            self.pending.push(item);
+        }
+    }
+
     // ---- literals ---------------------------------------------------------
 
     fn at_boolean(&self) -> bool {
@@ -870,15 +1000,15 @@ impl<'a, 'd> Parser<'a, 'd> {
         // to a prefixed name (already routed away by `at_boolean`, which is case-insensitive to
         // avoid misparsing — but the value must be exactly `true`/`false`).
         let rest = &self.b[self.i..];
-        let (lex, len) = if rest.starts_with(b"true") {
-            ("true", 4)
+        let (value, len) = if rest.starts_with(b"true") {
+            (true, 4)
         } else if rest.starts_with(b"false") {
-            ("false", 5)
+            (false, 5)
         } else {
             return Err(self.err("invalid boolean literal (must be lowercase true/false)"));
         };
         self.i += len;
-        Ok(self.dict.intern_lit(lex, XSD_BOOLEAN, None))
+        Ok(self.dict.intern_lit(self.host.boolean(value), XSD_BOOLEAN, None))
     }
 
     /// A numeric literal — INTEGER / DECIMAL / DOUBLE. The lexical form is preserved verbatim and
@@ -944,7 +1074,7 @@ impl<'a, 'd> Parser<'a, 'd> {
             return Err(self.err("invalid decimal literal"));
         }
         let _ = n;
-        Ok(self.dict.intern_lit(lex, dt, None))
+        Ok(self.host.number(lex, dt, self.dict))
     }
 
     fn consume_digits(&mut self) -> usize {
@@ -977,8 +1107,11 @@ impl<'a, 'd> Parser<'a, 'd> {
             Some(b'@') => {
                 self.i += 1;
                 let tag = self.langtag()?;
-                let (dt, lang) = normalize_lang(&tag);
-                Ok(self.dict.intern_lit(&value, dt, Some(&lang)))
+                let dt = if tag.contains("--") { RDF_DIR_LANG_STRING } else { RDF_LANG_STRING };
+                if !H::RDF_12 && dt == RDF_DIR_LANG_STRING {
+                    return Err(self.err("text direction is not Turtle 1.1"));
+                }
+                Ok(self.dict.intern_lit(&value, dt, Some(&self.host.language(&tag))))
             }
             _ => Ok(self.dict.intern_lit(&value, XSD_STRING, None)),
         }
@@ -1117,18 +1250,6 @@ impl<'a, 'd> Parser<'a, 'd> {
 }
 
 // ---- free helpers ---------------------------------------------------------
-
-/// Normalise a raw language tag: ASCII-lowercase, and pick the RDF datatype (`rdf:langString`, or
-/// `rdf:dirLangString` when a `--dir` suffix is present) — identical to [`crate::nt`]/oxttl.
-fn normalize_lang(raw: &str) -> (&'static str, Cow<'_, str>) {
-    let dt = if raw.contains("--") { RDF_DIR_LANG_STRING } else { RDF_LANG_STRING };
-    let lang = if raw.bytes().any(|c| c.is_ascii_uppercase()) {
-        Cow::Owned(raw.to_ascii_lowercase())
-    } else {
-        Cow::Borrowed(raw)
-    };
-    (dt, lang)
-}
 
 #[inline]
 fn is_pn_chars_base(c: u8) -> bool {

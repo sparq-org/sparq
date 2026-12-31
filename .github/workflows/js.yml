@@ -247,6 +247,37 @@ jobs:
       - name: Report wasm size
         run: ls -l wasm/sparq_wasm_bg.wasm wasm-node/sparq_wasm_bg.wasm wasm-dl/sparq_dl_wasm_bg.wasm
 
+  rdflib-compat:
+    name: package with the API of rdflib.js
+    if: github.event_name != 'pull_request'
+    runs-on: ubuntu-latest
+    concurrency:
+      group: ${{ github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && 'post-merge-lane-8' || format('{0}-rdflib-compat', github.run_id) }}
+      queue: max
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24
+          cache: npm
+      - uses: ./.github/actions/wasm-bundle
+        with:
+          bundle: syntax
+      - name: Install the package's dependencies
+        run: npm ci --ignore-scripts --workspace packages/rdflib-compat
+      - name: Build and check the types
+        working-directory: packages/rdflib-compat
+        run: npm run typecheck && npm run build:js
+      - name: Compare with rdflib.js on random input
+        working-directory: packages/rdflib-compat
+        run: npm test
+      # The suite comes from the repository of rdflib.js at a pinned commit.
+      - name: The test suite of rdflib.js
+        working-directory: packages/rdflib-compat
+        run: npm run test:upstream
   zk-result:
     name: successful-result Node package
     runs-on: ubuntu-latest

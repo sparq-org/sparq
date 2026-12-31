@@ -5,9 +5,10 @@
 //! be byte-identical; only anonymous blank-node labels may differ, so the comparison is
 //! blank-node-isomorphic (the same relation `turtle_suite.rs` and the parallel differential use).
 
-use super::parse;
-use crate::dict::Dict;
+use super::{parse, parse_with, Host};
+use crate::dict::{Dict, Id};
 use oxrdf::Term;
+use std::borrow::Cow;
 use std::collections::HashMap;
 
 /// Render a `[Id;3]` from our dict into three `Display` strings (IRIs `<…>`, blanks `_:…`,
@@ -262,7 +263,8 @@ fn prefixed_names_borrow_labels_and_reuse_expansion_across_terms_and_datatypes()
         );
         assert_same(&src);
         let mut dict = Dict::new();
-        let mut parser = super::Parser::new(src.as_bytes(), None, &mut dict);
+        let mut host = super::Standard { base: None };
+        let mut parser = super::Parser::new(src.as_bytes(), &mut host, &mut dict);
         parser.expanded.reserve(src.len());
         let buffer = parser.expanded.as_ptr();
         parser.document().unwrap();
@@ -411,4 +413,133 @@ fn fresh_anon_labels_unique_across_parses() {
     let l2 = d2.term(ids2[0][2]).to_string();
     assert!(l1.starts_with("_:"), "anon object is a blank node: {l1}");
     assert_ne!(l1, l2, "two independent parses must mint DISTINCT anon labels");
+}
+
+// ---- a host of its own (`parse_with`) ----
+
+/// Answers everything differently from [`super::parse`], and writes down what it is told.
+#[derive(Default)]
+struct Other {
+    base: String,
+    prefixes: Vec<(String, String)>,
+    lists: Vec<Vec<Id>>,
+    anonymous: Vec<usize>,
+}
+
+impl Host for Other {
+    const RDF_12: bool = false;
+    const OBJECTS_FIRST: bool = true;
+    const LISTS: bool = true;
+
+    fn resolve(&self, raw: &str) -> Result<String, String> {
+        if raw == "no" { Err("no such place".into()) } else { Ok(format!("{}{raw}", self.base)) }
+    }
+    fn set_base(&mut self, raw: &str) -> Result<(), String> {
+        self.base = self.resolve(raw)?;
+        Ok(())
+    }
+    fn prefix(&mut self, name: &str, iri: &str) {
+        self.prefixes.push((name.into(), iri.into()));
+    }
+    fn undeclared_prefix(&self, name: &str) -> Option<&str> {
+        name.is_empty().then_some("own:")
+    }
+    fn number(&mut self, written: &str, datatype: &str, dict: &mut Dict) -> Id {
+        let kind = datatype.rsplit('#').next().unwrap();
+        dict.intern_lit(&format!("{kind} {written}"), "d:number", None)
+    }
+    fn boolean(&self, value: bool) -> &'static str {
+        if value { "yes" } else { "no" }
+    }
+    fn language<'t>(&self, written: &'t str) -> Cow<'t, str> {
+        Cow::Borrowed(written)
+    }
+    fn list(&mut self, items: &[Id], dict: &mut Dict) -> Id {
+        self.lists.push(items.to_vec());
+        dict.intern_blank(&format!("list{}", self.lists.len()))
+    }
+    fn anonymous(&mut self, at: usize, dict: &mut Dict) -> Option<Id> {
+        self.anonymous.push(at);
+        Some(dict.intern_blank(&format!("at{at}")))
+    }
+}
+
+/// The triples of `src` read for `host`, each on one line, and what is in its lists.
+fn read_for<H: Host>(host: &mut H, src: &str) -> Result<(Vec<String>, Dict), String> {
+    let mut d = Dict::new();
+    let ids = parse_with(src.as_bytes(), host, &mut d)?;
+    Ok((ids.iter().map(|t| t.map(|id| d.term(id).to_string()).join(" ")).collect(), d))
+}
+
+#[test]
+fn a_host_decides_about_references_and_prefixes() {
+    let mut host = Other { base: "a:".into(), ..Other::default() };
+    let src = "@prefix x: <x/> . @base <b/> . PREFIX y: <y/> <s> x:p y:o, :z .";
+    let (triples, _) = read_for(&mut host, src).unwrap();
+    assert_eq!(triples, ["<a:b/s> <a:x/p> <a:b/y/o>", "<a:b/s> <a:x/p> <own:z>"]);
+    assert_eq!(host.prefixes, [("x".into(), "a:x/".into()), ("y".into(), "a:b/y/".into())]);
+
+    for (src, message) in [
+        ("<s> <p> <no> .", "no such place"),
+        ("BASE <no>", "no such place"),
+        ("<s> <p> other:z .", "has not been declared"),
+    ] {
+        let error = read_for(&mut Other::default(), src).err().unwrap();
+        assert!(error.contains(message) && error.contains("at byte"), "{src}: {error}");
+    }
+}
+
+#[test]
+fn a_host_decides_about_the_short_forms() {
+    let mut host = Other::default();
+    let (triples, _) = read_for(&mut host, "<s> <p> 01, -1.50, 1E3, true, false, \"a\"@EN-gb .").unwrap();
+    let objects: Vec<&str> = triples.iter().map(|t| t.strip_prefix("<s> <p> ").unwrap()).collect();
+    let boolean = "^^<http://www.w3.org/2001/XMLSchema#boolean>";
+    assert_eq!(
+        objects,
+        [
+            "\"integer 01\"^^<d:number>",
+            "\"decimal -1.50\"^^<d:number>",
+            "\"double 1E3\"^^<d:number>",
+            &format!("\"yes\"{boolean}"),
+            &format!("\"no\"{boolean}"),
+            "\"a\"@EN-gb",
+        ]
+    );
+}
+
+#[test]
+fn a_host_keeps_lists_and_names_anonymous_nodes() {
+    let mut host = Other::default();
+    let src = "(<a> (<b>) ()) <p> [] , [ <q> (<c>) ] .";
+    let (triples, d) = read_for(&mut host, src).unwrap();
+    let at = |nth: usize| src.match_indices('[').nth(nth).unwrap().0;
+    // All objects come before the triples about them, so the one inside `[ … ]` is first.
+    assert_eq!(
+        triples,
+        [
+            format!("_:at{} <q> _:list4", at(1)),
+            format!("_:list3 <p> _:at{}", at(0)),
+            format!("_:list3 <p> _:at{}", at(1)),
+        ]
+    );
+    assert_eq!(host.anonymous, [at(0), at(1)]);
+    let lists: Vec<Vec<String>> =
+        host.lists.iter().map(|items| items.iter().map(|&id| d.term(id).to_string()).collect()).collect();
+    assert_eq!(lists, [vec!["<b>"], vec![], vec!["<a>", "_:list1", "_:list2"], vec!["<c>"]]);
+}
+
+#[test]
+fn a_host_without_rdf_12_reads_turtle_1_1_only() {
+    for src in [
+        "<s> <p> <<( <a> <b> <c> )>> .",
+        "<< <a> <b> <c> >> <p> <o> .",
+        "<s> <p> << <a> <b> <c> >> .",
+        "<s> <p> <o> ~ <r> .",
+        "<s> <p> <o> {| <a> <b> |} .",
+        "<s> <p> \"a\"@en--ltr .",
+    ] {
+        assert!(read_for(&mut Other::default(), src).is_err(), "{src}");
+        assert!(parse(src.as_bytes(), Some("http://e.org/"), &mut Dict::new()).is_ok(), "{src}");
+    }
 }

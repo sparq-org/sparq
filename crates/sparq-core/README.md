@@ -67,6 +67,8 @@ Ownership checks are advisory; concurrently creating nested stores or racing fil
   resolution delegates to the same `oxiri` automaton oxttl uses, so resolved terms match, and the
   full W3C rdf-turtle suite passes an *identical* pass/fail set (a differential + conformance
   ratchet pin this). Only anonymous blank-node labels differ, as they do between two oxttl runs.
+  The feature `ttl-reader` brings the parser alone, as `sparq_core::ttl`: `parse_with` reads a
+  document for a `Host` that resolves references, names nodes and keeps lists in its own way.
 - **Triple-pattern scans** — query any pattern, including on reopened `compact-index` stores. `graph.store().has_perm(perm)` checks whether an order is available without reading rows. `scan_perm` and `scan_perm_batches` return `None` for unavailable orders or invalid prefixes. `graph.store().is_compressed()` reports whether any base index uses block compression. `graph.store().scan_batches` lends nonempty batches in index order. A miss produces no callbacks. Callers can stop before the next compressed block, even when deletions leave a partial batch. Native `Graph::scan_string_objects` can skip raw predicate blocks using lexical bounds learned on a complete scan. One scan per store can build bounds at a time. If the builder is busy or the index is full, scans of new predicates read every block. See the [scan contract](../../skills/data-formats/SKILL.md#plain-string-object-scans).
 - **Incremental updates** — start from `Graph::new()` / `Graph::default()` (an empty graph) and
   `insert_triple(s, p, o)` / `remove_triple(s, p, o)` a single triple from `oxrdf` terms, or apply

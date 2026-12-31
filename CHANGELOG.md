@@ -140,6 +140,12 @@ Only container images were published. Use 0.2.1.
   the terms of every quad, and `RdfSink::stopped` ends a conversion early. A
   conversion applies a context that many nodes share only once.
 
+- **sparq-core:** the opt-in feature `ttl-reader` makes the native Turtle parser available
+  as `sparq_core::ttl`. `parse_with` reads a document for a `Host`, which resolves the
+  references, names the nodes and keeps numbers and lists in its own way. `packages/rdflib-compat`
+  uses it: a package in this repository, not published yet, that has the API of rdflib.js
+  and passes the test suite of rdflib.js (#1576).
+
 - **Python:** the `%%sparq` notebook magic queries a graph in the notebook or a SPARQL
   endpoint, and `Term.n3()` returns a term in N-Triples syntax.
 

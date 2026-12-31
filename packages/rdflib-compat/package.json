@@ -1,0 +1,58 @@
+{
+  "name": "@sparq-org/rdflib-compat",
+  "version": "0.1.0",
+  "private": true,
+  "description": "The API of rdflib.js with sparq underneath: Turtle and N-Triples are read by sparq's parser in WebAssembly, and the store and its queries do less work for the same answers.",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/sparq-org/sparq.git",
+    "directory": "packages/rdflib-compat"
+  },
+  "homepage": "https://github.com/sparq-org/sparq/tree/main/packages/rdflib-compat#readme",
+  "bugs": {
+    "url": "https://github.com/sparq-org/sparq/issues"
+  },
+  "main": "lib/index.js",
+  "module": "esm/index.js",
+  "types": "lib/index.d.ts",
+  "imports": {
+    "#engine": {
+      "node": "./lib/engine-node.js",
+      "default": "./esm/engine-web.js"
+    }
+  },
+  "files": [
+    "lib",
+    "esm",
+    "dist",
+    "!dist/meta.json",
+    "wasm",
+    "README.md",
+    "LICENSE-rdflib"
+  ],
+  "engines": {
+    "node": ">=18"
+  },
+  "scripts": {
+    "build:wasm": "wasm-pack build ../../crates/sparq-syntax-wasm --target web --profile release-wasm --out-dir pkg-rdflib-compat --config profile.release-wasm.strip=false && node scripts/copy-wasm.mjs",
+    "build:js": "node scripts/build.mjs",
+    "build": "npm run build:wasm && npm run build:js",
+    "typecheck": "node scripts/build.mjs --check",
+    "test": "node --test test/*.test.mjs",
+    "test:upstream": "node scripts/upstream.mjs"
+  },
+  "dependencies": {
+    "@rdfjs/types": "^2.0.1",
+    "@xmldom/xmldom": "^0.9.10",
+    "cross-fetch": "^4.1.0",
+    "jsonld": "^9.0.0",
+    "n3": "^2.0.3",
+    "solid-namespace": "^0.5.4"
+  },
+  "devDependencies": {
+    "esbuild": "^0.28.2",
+    "rdflib": "2.4.2",
+    "typescript": "^6.0.3"
+  }
+}

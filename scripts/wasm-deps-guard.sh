@@ -22,6 +22,7 @@
 #   - sparq-shacl-wasm  (the tier-b "W-shacl" SHACL validation bundle — sq-lfmf)
 #   - sparq-dl-wasm     (the OWL 2 DL reasoner bundle behind the npm `checkOwlDl` — #7031)
 #   - sparq-policy-wasm (the ODRL evaluator bundle behind the site's usage-control demo)
+#   - sparq-syntax-wasm (the Turtle reader behind packages/rdflib-compat)
 # Opt-in features (sparq-wasm's `shacl`, sparq-reason-wasm's `explain`,
 # sparq-shacl-wasm's `shacl-af`) are NOT scanned here: they are off by default so the
 # default bundles stay lean, and the wasm32 build + clippy in CI prove the feature-on
@@ -52,6 +53,7 @@ BUNDLES=(
   sparq-reason-wasm
   sparq-rsp-wasm
   sparq-shacl-wasm
+  sparq-syntax-wasm
   sparq-text-wasm
   sparq-vectors-wasm
 )
