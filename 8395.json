@@ -1,15 +1,14 @@
 {
  "pr": 8395,
- "sha": "1ac9406300bdca4e202b46919d874ea36ef9be5c",
+ "sha": "a67efffcdc08565c067e353fe11dae2228bdf18f",
  "title": "fix(fedplan): use the fixed values of a query in the estimates of joins",
  "message": "",
  "thread": "cmsg_01SxfworQBfyevnJT75QXMSG3rdtuAK47n6BjZdeiKgfBc",
  "joined": "2026-12-31T05:05:47.096560+00:00",
- "hold_from": "2026-12-31T05:05:47.096560+00:00",
+ "hold_from": "2026-12-31T05:09:56.452760+00:00",
  "reruns": 0,
  "built_with": "",
  "fixes_main": "",
- "note": "conflicts with main, resolve it and get the new head reviewed",
- "side_check_ok": "",
- "state": "stuck"
+ "note": "",
+ "side_check_ok": ""
 }
