@@ -3,7 +3,9 @@
 <!-- [FABLE-5] sq-hmd7l.17 — competitor half of the wasm-compare suite,
      layered on the sq-3ul2n.1 browser harness in ./browser/. -->
 
-Two stages, one entry point:
+Build the web bundle first with `npm ci --ignore-scripts` at the repo root,
+then `npm run build:wasm` in `js/`. For `--browser`, run `npm ci` and
+`npx playwright install chromium` in `browser/`. From `bench/wasm-compare/`:
 
 ```sh
 bash run.sh --bundle-only    # (a) DETERMINISTIC bundle bytes: sparq vs oxigraph npm
@@ -13,11 +15,10 @@ bash run.sh --quick          # smoke tier for the latency stage
 ```
 
 **(a) Bundle bytes — the deterministic, canonical-capable metric** (`bundle.mjs`).
-Compares the shipped `@sparq-org/sparq` web bundle (`js/ build:wasm` output;
-not yet on npm, so the pin is the repo commit + recorded wasm-pack version)
-against `npm pack oxigraph@<pin>` — an immutable, integrity-checked registry
-artifact. Raw `.wasm`/glue byte counts are exactly reproducible on any box
-(no quiet-box requirement); gzip-9 wire bytes are emitted as informative only.
+Compares the shipped `@sparq-org/sparq` web bundle against
+`npm pack oxigraph@<pin>`. It records the tarball SHA-256 at gather time.
+A missing local bundle or failed pack stops the run before latency testing.
+Raw `.wasm`/glue byte counts need no quiet box. Gzip-9 sizes are informative.
 Caveat: shipped-artifact vs shipped-artifact — each engine's default published
 feature set, not an equalized feature matrix. The pre-bindgen sparq artifact
 is separately ratcheted by `scripts/ci-bench.sh` `wasm_bundle_bytes`

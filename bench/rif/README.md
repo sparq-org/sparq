@@ -35,7 +35,7 @@ build carries zero RIF code).
   (`scripts/fetch-inference-suites.sh`; gitignored) and prints a **per-dialect**
   breakdown (`TOTAL rif-core pass N fail N skip N of N`), the named skip taxonomy
   (the denominator's honesty) and an itemised fail listing — failures are listed,
-  never rounded up. Absent archive ⇒ graceful skip, exit 0. Output is teed to the
+  and cause exit 1. Skips alone pass. Absent archive ⇒ graceful skip, exit 0. Output is teed to the
   gitignored `results.tsv`.
 
 ## Oracle

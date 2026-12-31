@@ -35,7 +35,8 @@ allows; these remain under-share advisories.
 cd bench/ac && bash run.sh --smoke
 ```
 
-Or invoke directly: `cargo run -- --smoke` (from `bench/ac/live/`).
+From `bench/ac/live/`, run `cargo run -- --smoke --threads 4` to select the W4
+reader count directly. The wrapper runs the oracle first and accepts only shared options.
 
 ## License
 

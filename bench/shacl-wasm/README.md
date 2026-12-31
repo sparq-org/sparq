@@ -12,12 +12,12 @@ Compares **`sparq-shacl-wasm`** (the wasm-pack'd `Validator`,
 natural runtime for sparq's browser SHACL story.
 
 ```sh
-bash run.sh --smoke        # acceptance: exit 0 iff the agreement gate is green
+bash run.sh --smoke        # one iteration with agreement checks
 bash run.sh                # best-of-$ITERS (default 3) + results/ envelope
 bash run.sh --bundle-only  # ONLY the minified-bundle byte column
 ```
 
-## Workloads — the SAME (data × shapes) pairs as `bench/shacl`
+## Workloads — `bench/shacl` shapes on a smaller data graph
 
 The **committed** shape workloads are reused verbatim (zero overlap — this
 suite adds no shapes): [`bench/shacl/shapes/*.ttl`](../shacl/shapes) +
@@ -72,9 +72,10 @@ number available was the peer's *unpacked npm footprint* — not a wire size.
 (minify + tree-shake, `platform=browser`, ESM) bundle of the peer stack,
 compared on **gzip-9 wire bytes** against the wasm artifact. It runs as
 `run.sh` stage 2b and is folded into the envelope at
-`bundle_bytes.peer_minified_bundle`; a missing esbuild / peer install leaves
-that sub-column **ABSENT with the reason recorded**, never a fabricated 0, and
-never fails the run.
+`bundle_bytes.peer_minified_bundle`. The driver tries to install missing
+dependencies with npm. Install failure is fatal. Set `ALLOW_MISSING_PEER=1`
+to allow sparq-only checks without installing missing packages. Stage 2b
+itself can fail without stopping validation. `NO_BUNDLE=1` skips it.
 
 Two peer variants, because only one is comparable:
 
@@ -107,11 +108,10 @@ metric; `gzip9_bytes` is Node zlib and therefore zlib-version-dependent.
 
 ## Outputs
 
-One `bench/canonical-competitor-results`-shaped JSON envelope per run in the
-git-ignored `results/` (stdout carries the gated
-`<workload>\t<engine>\t<violations>\t<e2e_best_us>` rows). Peer npm packages
-are **gather-only** (`/tmp/shacl-wasm-deps` scratch by default — never
-committed; the exact pinned version is recorded in the envelope at gather
-time, per `bench/competitors.json`).
+In `OUT_DIR` (default `results/`), stage 2b writes
+`shacl-wasm-bundle-<UTC>.json`. Unless `--bundle-only` is set, validation
+writes `shacl-wasm-vendored-<UTC>.json` and prints gated
+`<workload>\t<engine>\t<violations>\t<e2e_best_us>` rows.
+Peer packages are installed under `/tmp/shacl-wasm-deps` by default.
 
 First-read gap record: [`research/gap-shacl-wasm-2026-07.md`](../../research/gap-shacl-wasm-2026-07.md).
