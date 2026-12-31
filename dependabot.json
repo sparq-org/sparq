@@ -9,7 +9,7 @@
    "message": "This updates quick-xml.\n",
    "note": "ci-fast ended as failure",
    "reason": "",
-   "rules": "d259eeceed25f03b127ff40688cf64f563df113553f962faf216f8ad6f9d4a36",
+   "rules": "b7ba30b841b8dfccbfe33a718e33c7e1c180f5bb5342e6cd3f3c606e6af2f772",
    "sha": "d8ff265817f22ae2d5e2eae1788446df61c1761c"
   },
   "7798": {
@@ -21,7 +21,7 @@
    "message": "This updates itertools.\n",
    "note": "ci-fast ended as failure",
    "reason": "",
-   "rules": "d259eeceed25f03b127ff40688cf64f563df113553f962faf216f8ad6f9d4a36",
+   "rules": "b7ba30b841b8dfccbfe33a718e33c7e1c180f5bb5342e6cd3f3c606e6af2f772",
    "sha": "6d2c4b66c2a3f14073371fb32064d0f552dfc562"
   },
   "7799": {
@@ -29,7 +29,7 @@
    "message": "This updates axum-server.\n",
    "note": "it could not be read: cannot verify the docs-quality job",
    "reason": "",
-   "rules": "d259eeceed25f03b127ff40688cf64f563df113553f962faf216f8ad6f9d4a36",
+   "rules": "b7ba30b841b8dfccbfe33a718e33c7e1c180f5bb5342e6cd3f3c606e6af2f772",
    "sha": "8b889fc6d9054654581f467916ce254c02322d0a"
   },
   "7800": {
@@ -37,27 +37,27 @@
    "message": "",
    "note": "held for geo (an earlier update changed GeoSPARQL answers)",
    "reason": "held for geo (an earlier update changed GeoSPARQL answers)",
-   "rules": "d259eeceed25f03b127ff40688cf64f563df113553f962faf216f8ad6f9d4a36",
+   "rules": "b7ba30b841b8dfccbfe33a718e33c7e1c180f5bb5342e6cd3f3c606e6af2f772",
    "sha": "81b7daefd084544f6196fc975a47ef3d0d36aad3"
   },
   "8062": {
    "cargo": true,
    "failed": {
-    "at": "2026-12-31T18:31:17.180511+00:00",
+    "at": "2026-12-31T18:52:38.071243+00:00",
     "note": "docs-quality ended as failure, it needs an audit record in supply-chain/, which a thread has to add"
    },
    "message": "This updates smallvec.\n",
    "note": "docs-quality ended as failure, it needs an audit record in supply-chain/, which a thread has to add",
    "reason": "",
-   "rules": "d259eeceed25f03b127ff40688cf64f563df113553f962faf216f8ad6f9d4a36",
-   "sha": "69b3e8914914cdda6511e012f55453fc503bcc1d"
+   "rules": "b7ba30b841b8dfccbfe33a718e33c7e1c180f5bb5342e6cd3f3c606e6af2f772",
+   "sha": "cc91abc0fbc008311a1bd960d69d2c951b0c78bc"
   },
   "8063": {
    "cargo": false,
    "message": "",
    "note": "held for .github/actions/zk-exact-setup/ (a job of the release train uses this action); held for bench.yml#bench (a job that publishes, signs or can change something uses this pin)",
    "reason": "held for .github/actions/zk-exact-setup/ (a job of the release train uses this action); held for bench.yml#bench (a job that publishes, signs or can change something uses this pin)",
-   "rules": "d259eeceed25f03b127ff40688cf64f563df113553f962faf216f8ad6f9d4a36",
+   "rules": "b7ba30b841b8dfccbfe33a718e33c7e1c180f5bb5342e6cd3f3c606e6af2f772",
    "sha": "00f74bb62490ee129c33554cf9175d3d3c6f3c58"
   },
   "8072": {
@@ -65,16 +65,8 @@
    "message": "This updates js-yaml.\n",
    "note": "",
    "reason": "",
-   "rules": "d259eeceed25f03b127ff40688cf64f563df113553f962faf216f8ad6f9d4a36",
+   "rules": "b7ba30b841b8dfccbfe33a718e33c7e1c180f5bb5342e6cd3f3c606e6af2f772",
    "sha": "e07b37eb2fcd5c7436167c447ca03a254ea0111f"
-  },
-  "8262": {
-   "cargo": false,
-   "message": "This updates ws.\n",
-   "note": "",
-   "reason": "",
-   "rules": "d259eeceed25f03b127ff40688cf64f563df113553f962faf216f8ad6f9d4a36",
-   "sha": "9f1b02af731fa659bea26ae2c7b0b6728e42d2bf"
   }
  },
  "left": {}
