@@ -1,15 +1,14 @@
 {
  "pr": 8154,
- "sha": "a86a608b37873f328c516b3e83fe1d24bfcc2ebd",
+ "sha": "9248593c85c51eb8797398b55be972b876b9e848",
  "title": "feat(engine): LOAD over HTTP from allowed hosts, off by default",
  "message": "",
  "thread": "cmsg_01SxfworQBfyevnJT75QXMSGYKgvZMFGGRm4EsQyYrRpTu",
  "joined": "2026-12-31T00:35:43.709774+00:00",
- "hold_from": "2026-12-31T14:06:20.424447+00:00",
+ "hold_from": "2026-12-31T23:39:09.005247+00:00",
  "reruns": 0,
  "built_with": "",
  "fixes_main": "",
- "note": "head moved, get the new head reviewed and add it again",
- "side_check_ok": "",
- "state": "stuck"
+ "note": "",
+ "side_check_ok": ""
 }
