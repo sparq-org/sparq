@@ -602,3 +602,58 @@ fn a_frame_is_one_map() {
     let two = run_opts(input, "[{},{}]", &JsonLdOptions::default(), &FrameOptions::default());
     assert_eq!(two.map_err(|e| e.code()), Err(JsonLdErrorCode::InvalidFrame));
 }
+
+#[test]
+fn an_empty_default_adds_no_node() {
+    let input = r#"{"@id":"http://ex/a","http://ex/q":1}"#;
+    for container in ["@set", "@language", "@index", "@id", "@type"] {
+        let frame = format!(
+            r#"{{"@context":{{"p":{{"@id":"http://ex/p","@container":"{container}"}}}},"http://ex/q":{{}},"p":[{{"@default":[]}}]}}"#
+        );
+        let framed = run(input, &frame);
+        let p = framed.get("p").or_else(|| framed.get("http://ex/p"));
+        assert_eq!(p, Some(&Json::Arr(vec![])), "{container}: {}", text(&framed));
+    }
+    let framed = run(input, r#"{"http://ex/q":{},"http://ex/p":{"@default":[]}}"#);
+    assert_eq!(framed.get("http://ex/p"), Some(&Json::Arr(vec![])));
+}
+
+#[test]
+fn a_wildcard_type_may_stand_in_an_array() {
+    let input = r#"[{"@id":"http://ex/a","@type":"http://ex/T","http://ex/p":1},{"@id":"http://ex/b","http://ex/p":1}]"#;
+    let ids = |frame: &str| {
+        let framed = run(input, frame);
+        let nodes = match framed.get("@graph") {
+            Some(Json::Arr(nodes)) => nodes.as_slice(),
+            _ => std::slice::from_ref(&framed),
+        };
+        nodes.iter().filter_map(|n| n.get("@id")?.as_str()?.chars().last()).collect::<String>()
+    };
+    assert_eq!(ids(r#"{"@type":{}}"#), "a");
+    assert_eq!(ids(r#"{"@type":[{}]}"#), "a");
+    assert_eq!(ids(r#"{"@type":["http://ex/T",{}]}"#), "a");
+    assert_eq!(ids(r#"{"@type":[]}"#), "b");
+    assert_eq!(ids("{}"), "ab");
+}
+
+/// A frame in an array, and a node in an array of it, can name a context as well.
+#[test]
+fn a_frame_that_loads_a_context_is_read_again() {
+    use sparq_jsonld::{DocumentLoader, RemoteDocument};
+    struct Vocabulary(&'static str);
+    impl DocumentLoader for Vocabulary {
+        fn load_document(&self, url: &str) -> Result<RemoteDocument, JsonLdError> {
+            Ok(RemoteDocument::new(format!(r#"{{"@context":{{"@vocab":"{}"}}}}"#, self.0), url))
+        }
+    }
+    let input = parse(r#"{"@id":"http://ex/a","http://ex/two/p":{"@id":"http://ex/b","http://ex/two/q":2}}"#);
+    for frame_doc in [r#"[{"@context":"http://ex/context","p":{}}]"#, r#"{"http://ex/two/p":[{"@context":"http://ex/context","q":{}}]}"#] {
+        let read = |vocabulary| {
+            let result = frame(&input, &parse(frame_doc), &JsonLdOptions::default(), &FrameOptions::default(), &Vocabulary(vocabulary));
+            result.map(|framed| text(&framed)).map_err(|e| e.code())
+        };
+        let first = read("http://ex/two/");
+        assert_ne!(first, read("http://ex/none/"), "{frame_doc}");
+        assert_eq!(first, read("http://ex/two/"), "{frame_doc}");
+    }
+}

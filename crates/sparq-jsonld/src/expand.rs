@@ -1314,9 +1314,7 @@ fn cleanup(
         // array under frameExpansion; recognise both shapes.
         let is_json = match obj_get(&members, "@type") {
             Some(Json::Str(s)) => s == "@json",
-            Some(Json::Arr(a)) if frame_expansion => {
-                matches!(a.as_slice(), [Json::Str(s)] if s == "@json")
-            }
+            Some(Json::Arr(a)) => matches!(a.as_slice(), [Json::Str(s)] if s == "@json"),
             _ => false,
         };
         let v = obj_get(&members, "@value").unwrap();

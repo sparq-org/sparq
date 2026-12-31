@@ -314,7 +314,6 @@ fn frame_maps(
     // Normalise the expanded frame to a one-object array (an empty frame `{}` expands to
     // `[]`; re-materialise the match-everything object).
     let frame_arr = match expanded_frame {
-        Json::Arr(items) if items.is_empty() => Cow::Owned(Json::Arr(vec![Json::obj()])),
         Json::Arr(_) => Cow::Borrowed(expanded_frame),
         other => Cow::Owned(Json::Arr(vec![other.clone()])),
     };
@@ -803,7 +802,6 @@ fn relabel_node(node: &mut Json, issuer: &mut BlankNodeIssuer) {
                 }
             }
             "@graph" => items.iter_mut().for_each(|n| relabel_node(n, issuer)),
-            k if k.starts_with('@') => {}
             _ => items.iter_mut().for_each(|v| relabel_value(v, issuer)),
         }
     }
@@ -860,7 +858,6 @@ fn merge_nodes(nodes: &[&Json]) -> Json {
             let at = positions.find(into, prop);
             if prop.starts_with('@') && prop != "@type" {
                 match at {
-                    _ if prop == "@id" => {}
                     Some(at) => into[at].1 = value.clone(),
                     None => into.push((prop.clone(), value.clone())),
                 }
@@ -1254,11 +1251,12 @@ fn frame_flag_bool(frame_obj: &Json, key: &str, default: bool) -> bool {
         return default;
     };
     match flag_scalar(v) {
-        Some(Json::Raw(r)) if r == "true" => true,
-        Some(Json::Raw(r)) if r == "false" => false,
         // The suite also spells flags as strings ("@omitDefault": "true").
-        Some(Json::Str(s)) if s == "true" => true,
-        Some(Json::Str(s)) if s == "false" => false,
+        Some(Json::Raw(flag) | Json::Str(flag)) => match flag.as_str() {
+            "true" => true,
+            "false" => false,
+            _ => default,
+        },
         _ => default,
     }
 }
@@ -1766,23 +1764,16 @@ fn cleanup_preserve(j: Json, compact_arrays: bool) -> Json {
             }
             Json::Arr(cleaned)
         }
-        Json::Obj(members) => {
-            // An object carrying @preserve is replaced by its preserved value.
-            if let Some(pos) = members.iter().position(|(k, _)| k == "@preserve") {
-                let preserved = members[pos].1.clone();
-                let unwrapped = match preserved {
-                    Json::Arr(items) if items.len() == 1 && compact_arrays => {
-                        items.into_iter().next().unwrap()
-                    }
+        Json::Obj(mut members) => {
+            // Compaction keeps @preserve only around "@null" and around arrays that hold it or
+            // are empty.
+            if let Some(at) = members.iter().position(|(k, _)| k == "@preserve") {
+                return match members.swap_remove(at).1 {
                     Json::Arr(mut items) => {
                         items.retain(|item| item.as_str() != Some("@null"));
                         Json::Arr(items)
                     }
-                    other => other,
-                };
-                return match unwrapped {
-                    Json::Str(s) if s == "@null" => Json::null(),
-                    other => cleanup_preserve(other, compact_arrays),
+                    _ => Json::null(),
                 };
             }
             Json::Obj(
@@ -1896,9 +1887,6 @@ fn is_empty_obj(v: &Json) -> bool {
 /// `@id`), else `None`. In an expanded document every node under a property is a
 /// reference into the node map, so this is the "recurse into subject" discriminator.
 fn subject_reference_id(v: &Json) -> Option<&str> {
-    if v.is_value_object() || v.is_list_object() {
-        return None;
-    }
     v.get("@id").and_then(Json::as_str)
 }
 
@@ -1959,6 +1947,27 @@ mod tests {
                 check(&format!("{step}, round {round}"), takes, &budget);
             }
         }
+    }
+
+    /// Framing goes through every member of a node and of a frame, also where the output gets
+    /// nothing from it.
+    #[test]
+    fn members_are_charged_for_the_time_they_take() {
+        let options = JsonLdOptions::default();
+        let charged = |node: &str, frame: &str| {
+            let maps = build_graph_maps(parse(&format!(r#"[{{"@id":"u:a","u:x":[{{"@value":1}}]{node}}}]"#)), false).unwrap();
+            let mut state = FState::new(&options, "@merged", 1 << 20);
+            let mut out = Out::array(&mut state.budget).unwrap();
+            let before = state.budget.left();
+            let frame = parse(&format!(r#"[{{"@id":["u:a"],"@explicit":[{{"@value":true}}],"@omitDefault":[{{"@value":true}}]{frame}}}]"#));
+            match_frame(&maps, &mut state, &["u:a".to_string()], &frame, &mut out, None, false).unwrap();
+            assert_eq!(out.into_json(), parse(r#"[{"@id":"u:a"}]"#));
+            before - state.budget.left()
+        };
+        let members = |value: &str| (0..100).map(|i| format!(r#","u:{i}":{value}"#)).collect::<String>();
+        let few = charged("", "");
+        assert_eq!(charged(&members(r#"[{"@value":2}]"#), "") - few, 800);
+        assert_eq!(charged("", &members(r#"[{"@omitDefault":[{"@value":true}]}]"#)) - few, 800);
     }
 
     #[test]
@@ -2086,6 +2095,10 @@ mod tests {
     fn validate_frame_rejects_bnode_patterns() {
         assert!(validate_frame(&parse(r#"{"@id": ["http://ex/a", {}]}"#)).is_ok());
         assert!(validate_frame(&parse(r#"{"@type": ["http://ex/T"]}"#)).is_ok());
+        for pattern in [r#"{"@id": [{"x": 1}]}"#, r#"{"@type": [{"x": 1}]}"#, r#"{"@id": [{"@default": 1}]}"#] {
+            assert!(validate_frame(&parse(pattern)).is_err(), "{pattern}");
+        }
+        assert!(validate_frame(&parse(r#"{"@type": [{"@default": "http://ex/T"}]}"#)).is_ok());
         let e = validate_frame(&parse(r#"{"@id": ["_:b0"]}"#)).unwrap_err();
         assert_eq!(e.code(), E::InvalidFrame);
         let e = validate_frame(&parse(r#"{"@type": ["_:T"]}"#)).unwrap_err();

@@ -487,13 +487,9 @@ pub(crate) fn expand_iri_in_context(
     // step 3: if the local context defines `value` and it is not yet built, build it.
     ensure_defined(active, value, local, env)?;
     // step 6.3: for a compact IRI, ensure its prefix term is built too.
-    if let Some(colon) = value.find(':') {
-        if colon > 0 {
-            let prefix = &value[..colon];
-            let suffix = &value[colon + 1..];
-            if prefix != "_" && !suffix.starts_with("//") {
-                ensure_defined(active, prefix, local, env)?;
-            }
+    if let Some((prefix, suffix)) = value.split_once(':') {
+        if !matches!(prefix, "" | "_") && !suffix.starts_with("//") {
+            ensure_defined(active, prefix, local, env)?;
         }
     }
     Ok(active.expand_iri(value, document_relative, vocab))
@@ -507,7 +503,7 @@ fn ensure_defined(
     local: &mut LocalContext,
     env: &mut Env,
 ) -> Result<(), JsonLdError> {
-    if let Some(index) = local.find(term).filter(|&index| !local.is_defined(index)) {
+    if let Some(index) = local.find(term) {
         create_term_definition(active, local, index, false, env)?;
     }
     Ok(())
@@ -724,10 +720,9 @@ pub(crate) fn relativize_iri(base: &str, iri: &str) -> Option<String> {
         // fragment reference would wrongly inherit the base's query).
     }
 
-    // Base "directory": path up to and including the last '/'.
-    // e.g. "/a/b" → "/a/"   "/a/" → "/a/"   "/" → "/"
-    let base_dir_end = b.path.rfind('/').map(|i| i + 1).unwrap_or(0);
-    let base_dir = &b.path[..base_dir_end];
+    // Base "directory": path up to the last '/'.
+    // e.g. "/a/b" → "/a"   "/a/" → "/a"   "/" → ""
+    let base_dir = b.path.rsplit_once('/').map_or("", |(dir, _)| dir);
     let base_segs: Vec<&str> = base_dir.split('/').filter(|s| !s.is_empty()).collect();
 
     // IRI directory and filename:
@@ -786,11 +781,21 @@ mod tests {
     use super::*;
 
     #[test]
+    fn dots_at_the_end_of_a_path_without_a_slash_are_removed() {
+        for (path, rest) in [(".", ""), ("..", ""), ("./a", "a"), ("../a", "a"), ("/a/.", "/a/"), ("/a/..", "/"), ("...", "...")] {
+            assert_eq!(remove_dot_segments(path), rest, "{path}");
+        }
+    }
+
+    #[test]
     fn scheme_and_absolute_iri_predicates() {
         assert!(is_valid_scheme("http"));
         assert!(is_valid_scheme("urn"));
         assert!(!is_valid_scheme("1http")); // must start with ALPHA
         assert!(!is_valid_scheme(""));
+        for scheme in ["a+b", "a-b", "a.b", "a1"] {
+            assert!(is_valid_scheme(scheme), "{scheme}");
+        }
         assert!(is_absolute_iri("http://example.org/a"));
         assert!(is_absolute_iri("mailto:a@example.org"));
         assert!(!is_absolute_iri("example.org/a"));
@@ -871,6 +876,7 @@ mod tests {
         assert!(!is_absolute_iri("http://[::1"));
         assert!(!is_absolute_iri("http://]/"));
         assert!(!is_absolute_iri("http://a[b]c/"));
+        assert!(!is_absolute_iri("http://a[b@c/"));
         // port = *DIGIT
         assert!(!is_absolute_iri("http://example.com:bad-port"));
         assert!(!is_absolute_iri("http://example.com:80a/"));
@@ -883,6 +889,7 @@ mod tests {
         assert!(!is_absolute_iri("http://[1:2:3:4:5:6:7]/"));
         assert!(!is_absolute_iri("http://[1::2::3]/"));
         assert!(!is_absolute_iri("http://[::ffff:999.1.1.1]/"));
+        assert!(!is_absolute_iri("http://[::ffff:1.2.3]/"));
         assert!(!is_absolute_iri("http://[gggg::1]/"));
         assert!(!is_absolute_iri("http://[v.a]/")); // IPvFuture needs 1*HEXDIG
         assert!(!is_absolute_iri("http://[vF.]/")); // ...and a non-empty tail
@@ -899,6 +906,7 @@ mod tests {
         assert!(is_absolute_iri("http://[2001:db8::1]:8080/p"));
         assert!(is_absolute_iri("http://[1:2:3:4:5:6:7:8]/"));
         assert!(is_absolute_iri("http://[::ffff:192.168.0.1]/"));
+        assert!(is_absolute_iri("http://[1:2:3:4:5:6:192.168.0.1]/"));
         assert!(is_absolute_iri("http://[v7.host:name]/"));
         // IPv4 and reg-name hosts, with and without userinfo / port.
         assert!(is_absolute_iri("http://192.168.0.1:80/p"));

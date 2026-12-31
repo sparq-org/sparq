@@ -1124,3 +1124,23 @@ fn a_reverse_term_can_have_a_scoped_context() {
         )
     );
 }
+
+#[test]
+fn a_value_has_at_most_one_datatype() {
+    let read = |types: &str| {
+        let input = format!(r#"{{"urn:p":{{"@value":"v","@type":{types}}}}}"#);
+        expand(&json(&input), &JsonLdOptions::default(), &NoopLoader).map_err(|e| e.code())
+    };
+    assert_eq!(read(r#"["urn:a"]"#), read(r#""urn:a""#));
+    assert!(read(r#""urn:a""#).is_ok());
+    assert_eq!(read(r#"["urn:a","urn:b"]"#), Err(JsonLdErrorCode::InvalidTypedValue));
+}
+
+/// Such a term is no compact IRI, so it need not expand to what it is defined as.
+#[test]
+fn a_term_may_start_with_a_colon() {
+    assert_expands(
+        r#"{"@context":{"@vocab":"urn:v#",":a":"urn:a",":b":{"@type":"@id"}},":a":1,":b":"urn:c"}"#,
+        r#"[{"urn:a":[{"@value":1}],"urn:v#:b":[{"@id":"urn:c"}]}]"#,
+    );
+}

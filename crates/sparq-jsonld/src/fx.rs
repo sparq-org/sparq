@@ -19,8 +19,12 @@ fn key() -> [u64; 2] {
     static KEY: OnceLock<[u64; 2]> = OnceLock::new();
     *KEY.get_or_init(|| {
         let r = RandomState::new();
-        [r.hash_one(0u64) | 1, r.hash_one(1u64) | 1]
+        [odd(r.hash_one(0u64)), odd(r.hash_one(1u64))]
     })
+}
+
+fn odd(n: u64) -> u64 {
+    n | 1
 }
 
 #[inline]
@@ -106,6 +110,13 @@ pub(crate) type FxSet<K> = std::collections::BTreeSet<K>;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// An even multiplier would lose the top bit of what it multiplies.
+    #[test]
+    fn keys_are_odd() {
+        assert_eq!([odd(6), odd(7)], [7, 7]);
+        assert!(key().iter().all(|k| k % 2 == 1 && *k > 1));
+    }
 
     /// FxHash (`(rotl5(h) ^ w) * K` per block), seeded with `seed`.
     fn fxhash(seed: u64, bytes: &[u8]) -> u64 {

@@ -570,6 +570,26 @@ fn remote_context_loads_through_an_explicit_loader() {
 }
 
 #[test]
+fn a_context_that_loads_itself_is_an_error_except_to_define_a_term() {
+    let read = |context: &str| {
+        let document = format!(r#"{{"@context": {context}}}"#);
+        let loader = MapLoader([("http://c.example/a".to_string(), document)].into());
+        let context = Json::Str("http://c.example/a".into());
+        ActiveContext::new(None)
+            .process(&context, None, &loader, &JsonLdOptions::default())
+            .map(|active| active.term_definition("p").is_some())
+            .map_err(|error| error.code())
+    };
+    for context in [r#""http://c.example/a""#, r#"[{"p": "ex:p"}, "a"]"#, r#"["a", "a"]"#] {
+        assert_eq!(read(context), Err(JsonLdErrorCode::ContextOverflow), "{context}");
+    }
+    for scoped in [r#""http://c.example/a""#, r#"[{"q": "ex:q"}, "a"]"#] {
+        let context = format!(r#"{{"p": {{"@id": "ex:p", "@context": {scoped}}}}}"#);
+        assert_eq!(read(&context), Ok(true), "{context}");
+    }
+}
+
+#[test]
 fn import_merges_a_remote_context_under_the_local_one() {
     let mut m = BTreeMap::new();
     m.insert(

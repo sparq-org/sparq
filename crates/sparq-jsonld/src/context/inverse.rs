@@ -640,7 +640,7 @@ pub(crate) fn try_compact_iri(
         // steps 2.10-2.11 (JSON-LD 1.1): an un-indexed value may still live in an
         // @index container; a lone-@value map may still live in a @language container.
         let current = mode != ProcessingMode::JsonLd10;
-        if current && (!is_map || !has_index) {
+        if current && !has_index {
             containers.push("@index");
             containers.push("@index@set");
         }

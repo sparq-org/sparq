@@ -748,7 +748,7 @@ mod tests {
         // Definitions of one context share their base URL.
         let mut table = TermTable::default();
         let (one, two): (Arc<str>, Arc<str>) = (text(1_000).into(), text(20_000).into());
-        for (term, url) in [("a", &one), ("b", &one), ("c", &two), ("d", &two)] {
+        for (term, url) in [("a", &one), ("b", &one), ("c", &one), ("d", &two)] {
             let definition = TermDefinition { base_url: Some(url.clone()), ..Default::default() };
             table.insert(term, definition).expect("no limit");
         }

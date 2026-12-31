@@ -898,10 +898,7 @@ fn compact_element(
             }
             // step 12.4: @preserve (framing) — compact the payload, keep the keyword.
             "@preserve" => {
-                let compacted = compact_element(cur, active_property, expanded_value, read, env)?;
-                if !matches!(expanded_value, Json::Arr(a) if a.is_empty()) {
-                    result.set("@preserve", compacted);
-                }
+                result.set("@preserve", compact_element(cur, active_property, expanded_value, read, env)?);
                 continue;
             }
             // step 12.5: an @index re-expressed by the active property's @index

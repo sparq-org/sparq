@@ -529,6 +529,7 @@ mod tests {
             // Nothing is left of these.
             r#""@id":"u:only""#,
             r#""@value":"free","@type":"u:D""#,
+            r#""@graph":[{"@value":"free","@type":"u:D"},{"@type":"u:D","@value":"free"},{"a":1}],"@index":"i""#,
             r#""a":null,"@id":"u:b","b":{"@value":null},"c":[],"d":{"@set":[]},"e":{"@language":"en"}"#,
         ];
         let options = JsonLdOptions { base: Some("u:base/".into()), ..Default::default() };
