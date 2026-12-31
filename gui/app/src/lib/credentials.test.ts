@@ -275,3 +275,47 @@ test("a cut within one credential leaves every id visible without incomplete cla
   assert.deepEqual(result.rows.map((r) => r.id), ["urn:a", "urn:b"]);
   assert.ok(result.rows.every((r) => !r.detailsRead));
 });
+
+test("a validity boundary between clock ticks does not take effect early", () => {
+  const now = Date.UTC(2026, 0, 1);
+  const start = readDate("validFrom", "2026-01-01T00:00:00.0001Z");
+  const end = readDate("validUntil", "2026-01-01T01:00:00.0002+01:00");
+  assert.equal(period([start], now), "Not yet in its validity period");
+  assert.equal(period([end], now), "In its validity period");
+  assert.equal(period([end], now + 1), "Validity period over");
+  assert.equal(period([start, end], now), "Not yet in its validity period");
+  assert.equal(period([{ ...end, field: "validFrom" }, { ...start, field: "validUntil" }], now),
+    "Dates contradict each other");
+});
+
+const uri = (value: string) => ({ type: "uri" as const, value });
+const literal = (value: string) => ({ type: "literal" as const, value });
+const c = uri("urn:c");
+const rdfType = uri("http://www.w3.org/1999/02/22-rdf-syntax-ns#type");
+
+async function readRows(direct: SparqlBinding[], related: SparqlBinding[]) {
+  const pages = [[{ c }], direct, related];
+  return readCredentials({ epoch: 1, select: async () => pages.shift()! }, new AbortController().signal);
+}
+
+test("a literal spelling a class IRI does not make that class a parent", async () => {
+  const a = uri("https://example.org/Badge");
+  const b = uri("https://example.org/Ticket");
+  const result = await readRows([{ s: c, p: rdfType, o: a }, { s: c, p: rdfType, o: b }], [
+    { s: b, p: uri("http://www.w3.org/2000/01/rdf-schema#subClassOf"), o: literal(a.value) },
+  ]);
+  assert.equal(result.rows[0].name, "Badge");
+});
+
+test("a truncated list of related details keeps the credential and flags the missing details", async () => {
+  const proof = { type: "bnode" as const, value: "proof" };
+  const result = await readRows([{ s: c, p: uri("https://w3id.org/security#proof"), o: proof }],
+    Array.from({ length: 10001 }, (_, i) => ({
+      s: proof, p: uri("https://w3id.org/security#cryptosuite"), o: literal(String(i)),
+    })));
+  assert.equal(result.rows[0].proof, true);
+  assert.equal(result.rows[0].detailsRead, true);
+  assert.equal(result.rows[0].kinds.length, 10000);
+  assert.equal(result.partial, true);
+  assert.equal(result.truncated, false);
+});

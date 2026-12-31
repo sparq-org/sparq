@@ -586,6 +586,7 @@ version = "0.2.1"
 name = "sparq-nlq"
 version = "0.2.1"
 dependencies = [
+ "aho-corasick",
  "oxrdf",
  "serde",
  "serde_json",

@@ -76,7 +76,9 @@ export async function runImportBatch<T>(
   importOne: (item: T, mode: ImportMode) => Promise<BatchImportResult>,
   onStatus?: (key: string, status: BatchItemStatus, statuses: Record<string, BatchItemStatus>) => void,
 ): Promise<{ statuses: Record<string, BatchItemStatus>; summary: BatchSummary }> {
-  const statuses: Record<string, BatchItemStatus> = {};
+  const statuses: Record<string, BatchItemStatus> = Object.create(null);
+  // Separate files can share a row key.
+  let okCount = 0;
   let replaced = false;
   let totalAdded = 0;
 
@@ -88,6 +90,7 @@ export async function runImportBatch<T>(
       const result = await importOne(item, fileMode);
       statuses[key] = { kind: "ok", added: result.added };
       totalAdded += result.added;
+      okCount++;
       // Only a SUCCESSFUL replace consumes the replace; everything after is `add`.
       if (fileMode === "replace") replaced = true;
     } catch (err) {
@@ -101,14 +104,11 @@ export async function runImportBatch<T>(
     onStatus?.(key, statuses[key], statuses);
   }
 
-  const okCount = Object.values(statuses).filter((s) => s.kind === "ok").length;
-  const errCount = Object.values(statuses).filter((s) => s.kind === "error").length;
-
   return {
     statuses,
     summary: {
       okCount,
-      errCount,
+      errCount: items.length - okCount,
       totalAdded,
       replaceRequested: selected === "replace",
       replaceApplied: replaced,
