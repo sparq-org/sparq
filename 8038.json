@@ -1,15 +1,14 @@
 {
  "pr": 8038,
- "sha": "e833e18a7d9c35c469dcdb207af22458b3d9eb6b",
+ "sha": "d79b3d59534ade09046f6c5f69b3362a48c1170c",
  "title": "perf(reason): match the joins of an N3 premise in a better order",
  "message": "",
  "thread": "cmsg_01SxfworQBfyevnJT75QXMSG1eH9hu65K2E2Lm3Wht84tR",
  "joined": "2026-12-30T06:45:37.567151+00:00",
- "hold_from": "2026-12-31T14:06:20.424447+00:00",
+ "hold_from": "2026-12-31T18:45:59.765876+00:00",
  "reruns": 0,
  "built_with": "",
  "fixes_main": "",
- "note": "head moved, get the new head reviewed and add it again",
- "side_check_ok": "",
- "state": "stuck"
+ "note": "",
+ "side_check_ok": ""
 }
