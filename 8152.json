@@ -1,15 +1,14 @@
 {
  "pr": 8152,
- "sha": "3b46c41c423f1a1e0a51e94781340d5d893646ae",
+ "sha": "4e46ef66538bc0a29773265324254ac246702781",
  "title": "fix(arrow): import every result that was exported, and no broken triple term",
  "message": "",
  "thread": "cmsg_01SxfworQBfyevnJT75QXMSGB137HxFwUprtqttjJHRQ6W",
  "joined": "2026-12-31T00:29:39.627525+00:00",
- "hold_from": "2026-12-31T02:21:06.222890+00:00",
+ "hold_from": "2026-12-31T05:06:49.969635+00:00",
  "reruns": 0,
  "built_with": "",
  "fixes_main": "",
- "note": "NOT MERGED #8152: main is broken, waiting for release: v0.2.0 can't be built for Windows, main waits for the 0.2.1 version commit (private-fix thread)",
- "side_check_ok": "",
- "state": "waiting"
+ "note": "",
+ "side_check_ok": ""
 }
