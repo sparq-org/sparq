@@ -25,6 +25,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   control characters come back from such a file as they were, and never make two different
   join keys equal.
 
+### Changed
+
+- **Large updates in place are much faster.** A big `LOAD`, `INSERT` or `DELETE` now takes time in
+  proportion to its size, and no longer to the square of it. In a store in memory that holds also
+  for many named graphs in one update. A store in a directory still looks at all its graphs when it
+  creates one (#8165).
+
 ## [0.2.1] - 2026-12-31
 
 0.2.0 was tagged, but its release build stopped, because the native Solid server did not
