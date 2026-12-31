@@ -1,15 +1,14 @@
 {
  "pr": 8054,
- "sha": "d3ebbcc9c5b1b0cd6cb47e38e5702f3952e838f0",
+ "sha": "13b067da9e683b902db7334997a60f6595b1adcf",
  "title": "test(bench): compare the browser engines on SP2Bench and WatDiv",
  "message": "",
  "thread": "cmsg_01SxfworQBfyevnJT75QXMSG8NvQaoVBi7pt9vVBok1HbC",
  "joined": "2026-12-30T17:33:23.416592+00:00",
- "hold_from": "2026-12-31T02:21:06.222890+00:00",
+ "hold_from": "2026-12-31T04:48:51.124409+00:00",
  "reruns": 0,
  "built_with": "",
  "fixes_main": "",
- "note": "waits for #8021, which is before it: they conflict",
- "side_check_ok": "",
- "state": "waiting"
+ "note": "",
+ "side_check_ok": ""
 }
