@@ -18,12 +18,12 @@ export default function SparqlSurfacePage() {
     <SurfaceContent
       icon={FileCode2}
       title="SPARQL 1.1 / 1.2"
-      statement="The full query language — SELECT, ASK, CONSTRUCT, UPDATE — over the sparq engine."
+      statement="SELECT, ASK, CONSTRUCT, DESCRIBE and SPARQL Update over the sparq engine."
       tier="live"
       intro={
         <p>
-          sparq evaluates SPARQL 1.1/1.2 over an in-memory graph with a
-          worst-case-optimal join engine; the same engine compiled to wasm ships as{" "}
+          sparq supports SPARQL 1.1 and selected 1.2 features over an in-memory graph.
+          The engine can use worst-case-optimal joins for cyclic patterns. Its wasm build ships as{" "}
           <code className="font-mono text-foreground">@sparq-org/sparq</code>, so you can
           run real queries in your tab with no server round-trip.
         </p>
@@ -39,7 +39,7 @@ export default function SparqlSurfacePage() {
         },
         {
           title: "Property paths",
-          body: "Sequence, alternative, inverse, and the transitive *, +, ? operators.",
+          body: "Sequence, alternative, inverse, zero or more (*), one or more (+), and optional (?) steps.",
         },
         {
           title: "RDF 1.2 triple terms",
@@ -50,15 +50,15 @@ export default function SparqlSurfacePage() {
           body: "COUNT / SUM / AVG / MIN / MAX / GROUP_CONCAT, GROUP BY / HAVING, nested SELECT, plus EXPLAIN / EXPLAIN ANALYZE.",
         },
       ]}
-      runsNote="Live in your browser tab — the lean wasm bundle carries the parser, triplestore and SPARQL engine, so queries run against the sample graph with no network round-trip."
+      runsNote="Open the workbench to run local queries in your tab. The wasm bundle includes the parser, triplestore and SPARQL engine."
       reproduce="cargo test -p sparq-engine"
       caveat={
         <p>
-          REGEX / REPLACE are compiled out of the lean wasm bundle to keep it small
-          (available in the native build). The query-budget deadline (wall-clock
-          timeout) is native-only — the wasm bundle enforces a row cap instead — and{" "}
-          <code className="font-mono">EXPLAIN ANALYZE</code> reports exact per-operator
-          row counts but zero wall-times under wasm32 (no monotonic clock).
+          The npm wasm build includes REGEX and REPLACE. The lean build omits them.
+          Wall-clock query deadlines are native-only. The wasm binding offers an
+          optional row cap for ASK via <code className="font-mono">askWithMaxRows</code>.
+          For SELECT and ASK, <code className="font-mono">EXPLAIN ANALYZE</code>{" "}
+          reports row counts with zero wall times on wasm32.
         </p>
       }
       readmeHref="https://github.com/sparq-org/sparq/tree/main/crates/sparq-engine"

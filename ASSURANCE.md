@@ -8,7 +8,10 @@ sparq makes strong claims (W3C conformance, memory safety, honest documentation)
 the walkthrough for **verifying those claims yourself without reading the codebase**: the
 5-minute health check first, then one short section per assurance layer — what it checks, where
 to watch it run, what green means, and what it does **not** mean. Every claim links the artifact
-that enforces it. Related front doors: [`SECURITY.md`](SECURITY.md) (threat model + disclosure)
+that enforces it. For one package instead of the whole project, the website page
+"Why each package is correct" (`/assurance/packages`) has a short argument for
+each and says what it does not show
+([source](site/src/data/package-assurance.ts)). Related front doors: [`SECURITY.md`](SECURITY.md) (threat model + disclosure)
 and [`CONTRIBUTING.md`](CONTRIBUTING.md) (the contributor-facing gate).
 
 ## The 5-minute version
@@ -106,13 +109,14 @@ same circuits: [`zk/xpath/differential`](zk/xpath/differential) generates a Noir
 expected values are read back from **sparq's own Rust SPARQL/XSD evaluator** (bar a labelled
 handful — see *Limits*), over a
 unicode-aware corpus covering precisely the edges qt3 lacks (non-exact `op:numeric-divide`,
-`fn:substring` with `start < 1`, mixed int/float comparisons outside the i8 range, NUL-padded and
-multibyte strings, pre-1970 `xs:dateTime`) — the cases beads `sq-3x7dl.4`–`.7` fixed.
+`fn:substring` with `start < 1`, mixed numeric comparisons with large integers, NaN and signed
+zeros, NUL-padded and multibyte strings, pre-1970 `xs:dateTime`, `fn:min`/`fn:max` over nothing,
+ratios of durations) — the cases beads `sq-3x7dl.4`–`.9` fixed.
 
 - **See it run:** [`shacl-diff-fuzz.yml`](.github/workflows/shacl-diff-fuzz.yml) (daily, after a change);
   [`xpath-differential.yml`](.github/workflows/xpath-differential.yml) (the M1 oracle, plus a
-  fault-injection self-test that fails the lane if a deliberately corrupted expected value still
-  passes `nargo test`); the `nargo` unit-test lane now lives in the
+  self-test that fails the lane if any test function passes with a corrupted expected value, or
+  was decided by the compiler without a circuit); the `nargo` unit-test lane now lives in the
   [`sparq-org/noir_XPath`](https://github.com/sparq-org/noir_XPath)
   face repo's CI (`scripts/run_real_tests.sh`), which dynamically detects the generated real test
   packages under its `test_packages/` and fails closed if it finds none. (Until sq-5reoy this ran
@@ -124,11 +128,12 @@ multibyte strings, pre-1970 `xs:dateTime`) — the cases beads `sq-3x7dl.4`–`.
 - **Limits:** the sparq lane is daily (see qualifier above); oracle scope is bounded by what
   the reference engines implement. The M1 xpath oracle is **verification, not proof**: its TCB is
   the (itself unaudited) sparq Rust XSD evaluator, the sampled corpus, and the trusted
-  Noir→ACIR→Barretenberg lowering — `nargo test` exercises witness generation only. The
-  `xs:double` answers are cross-checked against native `f64` and the `fn:substring` answers
-  against an F&O window reference, and a disagreement aborts generation; the other answers
-  (string length, string predicates, mixed-comparison results, casts, dateTime) rest on sparq-engine
-  alone. The two engine bugs the cross-checks found (`SUBSTR` with `start < 1`, the sign of a
+  Noir→ACIR→Barretenberg lowering — `nargo test` solves the ACIR for the given inputs and makes
+  no proof. The floating point answers, mixed comparisons and casts are cross-checked against native Rust
+  and the `fn:substring` answers against an F&O window reference, and a disagreement aborts
+  generation; the other answers (string length, string predicates, dateTime, minimum and
+  maximum) rest on sparq-engine alone, and the ratio of two durations is asked as a division of
+  their lengths. The two engine bugs the cross-checks found (`SUBSTR` with `start < 1`, the sign of a
   zero `ROUND`) were fixed in sparq-engine. Unit tests
   pin that no assertion is ever emitted commented out and that those edges reach the circuit
   live with their F&O values.

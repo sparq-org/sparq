@@ -12,7 +12,8 @@
 > holder-declared or verifier-agreed; no source authentication, status `NotRequested`, bearer
 > holder); every other entry is false. See the
 > [vcq exact adapter reference](../../skills/zk-query-proofs/references/vcq-exact-adapter.md).
-> Its only consumer is the detached `zk/sparql-evaluator/host` crate: the OFF-by-default `vcq`
+> Consumers include `sparq-zk-query` and the detached `zk/sparql-evaluator/host` crate.
+> In the host, the OFF-by-default `vcq`
 > feature supplies the proof backend and cryptography, and the OFF-by-default
 > `vcq-authenticated` feature adds a V5 issuer-authenticated RDF adapter (a scoped native gate
 > and one audited genuine receipt for its `select-bag-verifier-agreed` case only; the other five
@@ -60,8 +61,8 @@ for (obligation, enforcer) in admission.obligations() {
   admission; it runs no enforcer and is not an unforgeable security token. `VerifiedClaim`
   rejects evidence that omits an owed obligation and reports un-owed ones as `NotEstablished`.
   `PreparedWitness` has no `Clone` or serialization and hides its witness in `Debug`.
-- **Typed failures.** `ProtocolError { class, phase, code }`; only `ProtocolError::capacity`
-  reports `capacity`, and it names the exceeded bound.
+- **Typed failures.** Read a `ProtocolError` with `class()`, `phase()` and `code()`.
+  Only `ProtocolError::capacity` reports `capacity`, naming the exceeded bound.
 - **Stored request subset (§5.1).** `StoredRequest` holds the exact query text, the original
   nonzero `Challenge32`, audience, a `not_before < not_after` window, the declared `QueryForm`,
   an optional `BaseIri` and a DESCRIBE policy. These are shape checks only: the query is not

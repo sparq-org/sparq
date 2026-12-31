@@ -1049,15 +1049,12 @@ function CircuitFamilyPanel() {
             </thead>
             <tbody>
               {CIRCUIT_FAMILY.map((c) => {
-                // Gate count is sourced live from the deterministic snapshot JSON, not
-                // re-typed here — the row's own `gates` is a build-time consistency check.
-                const snapshot = ZK_MEMBERS.find((m) => m.member === c.name);
-                const gates = snapshot ? snapshot.gate_count : c.gates;
+                const gates = ZK_MEMBERS.find((m) => m.member === c.name)?.gate_count;
                 return (
                   <tr key={c.name} className="border-t align-top">
                     <td className="px-4 py-2.5 font-mono text-[12.5px]">{c.name}</td>
                     <td className="px-4 py-2.5 text-muted-foreground">{c.role}</td>
-                    <td className="tabular px-4 py-2.5">{gates.toLocaleString()}</td>
+                    <td className="tabular px-4 py-2.5">{gates?.toLocaleString() ?? "—"}</td>
                     <td className="px-4 py-2.5">
                       {c.live ? (
                         <Badge variant="success">live</Badge>

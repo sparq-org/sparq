@@ -146,3 +146,33 @@ test("diffAddedTriples – empty snapshot yields an empty delta", () => {
   assert.equal(keys.size, 0);
   assert.equal(malformed, 0);
 });
+
+test("triple objects keep their nested terms, escapes and direction", () => {
+  const term = '<<( _:b <urn:q> <<( <urn:x> <urn:p> "a )>> b"@en--rtl )>> )>>';
+  assert.deepEqual(parseNQuadsLine(`<urn:s> <urn:p> ${term} <urn:g> .`), ["<urn:s>", "<urn:p>", term]);
+  assert.equal(parseNQuadsLine("<urn:s> <urn:p> <<( <urn:x> _:bad <urn:y> )>> ."), null);
+});
+
+test("a statement can end next to a dotted blank label or a comment", () => {
+  assert.deepEqual(parseNQuadsLine("_:a <urn:p> _:b.1."), ["_:a", "<urn:p>", "_:b.1"]);
+  assert.deepEqual(parseNQuadsLine('_:a <urn:p> "#" _:g.# note'), ["_:a", "<urn:p>", '"#"']);
+  assert.deepEqual(parseNQuadsLine('_:a <urn:p> "x" . # note'), ["_:a", "<urn:p>", '"x"']);
+});
+
+test("malformed language tags and directions are counted as unreadable", () => {
+  for (const tag of ["123", "en-", "en--sideways", "en--ltr--rtl"]) {
+    assert.equal(parseNQuadsLine(`<urn:s> <urn:p> "x"@${tag} .`), null, tag);
+  }
+});
+
+test("carriage returns also separate snapshot statements", () => {
+  assert.equal(diffAddedTriples(new Set(), BASE.replace("\n", "\r")).added.length, 2);
+});
+
+test("bad escapes and raw spaces inside IRIs are unreadable", () => {
+  for (const term of ["<urn:a b>", "<urn:a\\x20>", '"bad\\q"', '"x"^^<urn:a b>']) {
+    assert.equal(parseNQuadsLine("_:a <urn:p> " + term + " ."), null, term);
+  }
+  const escaped = '"a\\u0062"^^<urn:\\u0061>';
+  assert.deepEqual(parseNQuadsLine("_:a <urn:p> " + escaped + " ."), ["_:a", "<urn:p>", escaped]);
+});

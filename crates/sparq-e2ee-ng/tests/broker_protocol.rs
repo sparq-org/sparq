@@ -303,6 +303,9 @@ fn requests_round_trip_and_match_their_vectors() {
         let frame = req.encode(9);
         assert_eq!(peek_request_id(&frame), Some(9));
         assert_eq!(Request::decode(&frame, limits()).unwrap(), (9, req.clone()));
+        let shown = format!("{req:?}");
+        let name = shown.split(|c: char| !c.is_ascii_alphanumeric()).next();
+        assert_eq!(name, Some(req.name()));
         check_vector(&format!("{req:?}"), &frame, want);
     }
 }
@@ -472,7 +475,10 @@ fn a_bit_vector_has_one_encoding() {
     assert!(exist(9, &[0xff, 2]).is_err(), "unused bit set");
     assert!(exist(9, &[0xff]).is_err(), "too short");
     assert!(exist(8, &[0xff, 0]).is_err(), "too long");
-    assert!(exist(1025, &[0; 129]).is_err(), "over the id limit");
+    let most = limits().max_array_len;
+    let all_absent = |n: usize| exist(n as u64, &vec![0; n.div_ceil(8)]);
+    assert!(all_absent(most).is_ok());
+    assert!(all_absent(most + 1).is_err(), "over the id limit");
 }
 
 proptest! {
@@ -513,6 +519,8 @@ fn opaque_blocks_have_one_encoding_and_a_plausible_shape() {
     let b = OpaqueBlock::from_bytes(&good, limits()).unwrap();
     assert_eq!((b.id(), b.commit_id()), (env.block_id, env.commit_id()));
     assert_eq!(b.envelope().unwrap(), env);
+    let shown = format!("OpaqueBlock({:?}, {} bytes)", b.id(), good.len());
+    assert_eq!(format!("{b:?}"), shown);
 
     // The envelope decoder skips an extension field; a second encoding of the
     // same envelope would give one commit two ids.
@@ -530,6 +538,10 @@ fn opaque_blocks_have_one_encoding_and_a_plausible_shape() {
     };
     reject(&|e| e.ciphertext.truncate(271));
     reject(&|e| e.pad_class += 1);
+    reject(&|e| {
+        e.pad_class += 1;
+        e.ciphertext.push(0);
+    });
     reject(&|e| e.chunk_index = 1);
     reject(&|e| e.suite = "other".into());
 }
@@ -583,6 +595,11 @@ fn a_grant_proves_nothing_without_its_key() {
         not_after: 1,
     };
     assert!(sign(publisher(), inverted).is_err());
+    let one_second = Validity {
+        not_before: 1,
+        not_after: 1,
+    };
+    sign(publisher(), one_second).unwrap();
 }
 
 #[test]
@@ -605,6 +622,7 @@ fn announcements_and_advances_are_bound_to_every_field() {
     let a = advance();
     let key = admin().public().to_bytes();
     a.verify(&key).unwrap();
+    assert_eq!(EpochAdvance::decode(&a.encode(), limits()).unwrap(), a);
     assert!(a.verify(&publisher().public().to_bytes()).is_err());
     let changes: [&dyn Fn(&mut EpochAdvance); 6] = [
         &|a| a.old_topic = TopicId([0; 32]),
@@ -647,6 +665,21 @@ fn a_signature_over_the_bare_fields_does_not_verify() {
 fn contradictory_limits_are_refused() {
     let ok = WireLimits::default();
     ok.validate().unwrap();
+    let extreme = WireLimits {
+        max_message_bytes: u32::MAX.into(),
+        max_block_bytes: 1024,
+        max_ids_per_request: 1,
+        max_open_topics: 1,
+        max_requests_per_window: 1,
+        max_bytes_per_window: 1,
+        rate_window_secs: 1,
+    };
+    extreme.validate().unwrap();
+    let mut smallest = extreme;
+    smallest.max_message_bytes = smallest.max_blockless_bytes() + 1024;
+    smallest.validate().unwrap();
+    smallest.max_message_bytes -= 1;
+    assert!(smallest.validate().is_err());
     let changes: [&dyn Fn(&mut WireLimits); 8] = [
         &|l| l.max_message_bytes = l.max_block_bytes,
         &|l| l.max_message_bytes = 1 << 32,
@@ -677,13 +710,19 @@ fn the_default_limits_fit_the_largest_padding_class() {
 // ---- client session --------------------------------------------------------
 
 fn negotiated() -> BrokerClient {
+    negotiated_with(WireLimits::default())
+}
+
+fn negotiated_with(wire: WireLimits) -> BrokerClient {
     let mut c = BrokerClient::new(8 << 20);
     let (id, frame) = c.hello();
     assert_eq!(
         Request::decode(&frame, limits()).unwrap(),
         (id, Request::hello())
     );
-    c.receive(&ack(WireLimits::default()).encode(id)).unwrap();
+    assert_eq!(c.session(), None);
+    c.receive(&ack(wire).encode(id)).unwrap();
+    assert_eq!(c.session().map(|terms| terms.limits), Some(wire));
     c
 }
 
@@ -731,6 +770,24 @@ fn the_client_negotiates_first_and_refuses_larger_frames_than_it_wants() {
 }
 
 #[test]
+fn the_client_reads_no_frame_beyond_the_agreed_size() {
+    let mut c = BrokerClient::new(8 << 20);
+    for (max, session) in [
+        (MAX_HANDSHAKE_BYTES, false),
+        (WireLimits::default().max_message_bytes, true),
+    ] {
+        if session {
+            c = negotiated();
+        }
+        for (len, too_large) in [(max, false), (max + 1, true), (max + 2, true)] {
+            let refused = c.receive(&vec![0; len as usize]).unwrap_err();
+            let expected = Error::LimitExceeded("frame too large");
+            assert_eq!(refused == expected, too_large, "{len}: {refused}");
+        }
+    }
+}
+
+#[test]
 fn the_client_proves_its_key_against_the_challenge() {
     let mut c = negotiated();
     let (_, frame) = c.open_with_grant(grant(), &publisher()).unwrap();
@@ -754,16 +811,46 @@ fn the_client_keeps_requests_within_the_broker_limits() {
     assert!(c
         .request(&Request::BlocksGet { topic: TOPIC, ids })
         .is_err());
-    let mut big = envelope(1);
-    big.pad_class = 4 << 20;
-    big.ciphertext = vec![0; (4 << 20) + 16];
-    let big = OpaqueBlock::from_envelope(&big).unwrap();
+    let sized = |n, pad_class: usize| {
+        let mut e = envelope(n);
+        e.pad_class = pad_class as u64;
+        e.ciphertext = vec![0; pad_class + 16];
+        OpaqueBlock::from_envelope(&e).unwrap()
+    };
+    let big = sized(1, 4 << 20);
     let put = |n| Request::BlocksPut {
         topic: TOPIC,
         blocks: vec![big.clone(); n],
     };
     assert!(c.request(&put(1)).is_ok());
     assert!(c.request(&put(2)).is_err());
+
+    // Exactly at three limits at once, then over one of them.
+    let blocks: Vec<_> = (1..=8).map(|n| sized(n, 4 << 10)).collect();
+    let largest = blocks.iter().map(|b| b.bytes().len()).max().unwrap() as u64;
+    let put = Request::BlocksPut {
+        topic: TOPIC,
+        blocks,
+    };
+    let exact = WireLimits {
+        max_message_bytes: put.encode(2).len() as u64,
+        max_block_bytes: largest,
+        max_ids_per_request: 8,
+        ..WireLimits::default()
+    };
+    type Change = fn(&mut WireLimits);
+    let changes: [(bool, Change); 4] = [
+        (true, |_| ()),
+        (false, |l| l.max_message_bytes -= 1),
+        (false, |l| l.max_block_bytes -= 1),
+        (false, |l| l.max_ids_per_request -= 1),
+    ];
+    for (fits, change) in changes {
+        let mut wire = exact;
+        change(&mut wire);
+        let sent = negotiated_with(wire).request(&put);
+        assert_eq!(sent.is_ok(), fits, "{wire:?}");
+    }
 }
 
 #[test]
@@ -829,6 +916,26 @@ fn the_client_checks_commit_hashes_counts_and_signatures() {
         answer(c, get(), commits(block(2))).is_err(),
         "another root block"
     );
+    let without = |missing, deferred| Response::Commits {
+        found: vec![],
+        missing,
+        deferred,
+    };
+    answer(c, get(), without(vec![want], vec![])).unwrap();
+    assert!(
+        answer(c, get(), without(vec![], vec![want])).is_err(),
+        "no progress"
+    );
+    let two = Request::CommitGet {
+        topic: TOPIC,
+        commits: vec![want, block(2).commit_id()],
+    };
+    let one_now = Response::Commits {
+        found: vec![block(1)],
+        missing: vec![],
+        deferred: vec![block(2).commit_id()],
+    };
+    answer(c, two, one_now).unwrap();
 
     let put = || Request::BlocksPut {
         topic: TOPIC,
@@ -856,6 +963,10 @@ fn the_client_checks_commit_hashes_counts_and_signatures() {
         topic: TOPIC,
         ids: vec![BlockId([0; 32])],
     };
+    for present in [false, true] {
+        let present = vec![present];
+        answer(c, exist(), Response::Exist { present }).unwrap();
+    }
     assert!(answer(
         c,
         exist(),
@@ -929,6 +1040,55 @@ impl std::io::Write for Trickle {
 }
 
 #[test]
+fn a_frame_is_sent_with_its_length() {
+    let mut link = StreamTransport::new(std::io::Cursor::new(Vec::new()), 10);
+    link.send(b"abc").unwrap();
+    link.send(b"").unwrap();
+    let sent = link.get_ref().get_ref();
+    assert_eq!(sent, &[0, 0, 0, 3, b'a', b'b', b'c', 0, 0, 0, 0]);
+}
+
+/// A stream whose reads end as listed.
+struct Reads(std::collections::VecDeque<std::io::Result<Vec<u8>>>);
+
+impl std::io::Read for Reads {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let bytes = self.0.pop_front().unwrap()?;
+        buf[..bytes.len()].copy_from_slice(&bytes);
+        Ok(bytes.len())
+    }
+}
+impl std::io::Write for Reads {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        Ok(buf.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+#[test]
+fn a_read_that_only_took_too_long_is_no_broken_connection() {
+    use std::io::ErrorKind::*;
+    let reads = [
+        Ok(vec![0, 0, 0, 3, b'a']),
+        Err(Interrupted.into()),
+        Ok(vec![b'b']),
+        Err(WouldBlock.into()),
+        Err(TimedOut.into()),
+        Ok(vec![b'c']),
+        Err(ConnectionReset.into()),
+        Ok(vec![]),
+    ];
+    let mut link = StreamTransport::new(Reads(reads.into()), 10);
+    assert_eq!(link.recv().unwrap(), None, "would block");
+    assert_eq!(link.recv().unwrap(), None, "timed out");
+    assert_eq!(link.recv().unwrap().unwrap(), b"abc");
+    assert_eq!(link.recv().unwrap_err().kind(), ConnectionReset);
+    assert_eq!(link.recv().unwrap_err().kind(), UnexpectedEof);
+}
+
+#[test]
 fn a_slow_frame_does_not_hold_recv_beyond_its_limit() {
     let bytes = vec![0, 0, 0, 3, b'a', b'b', b'c'];
     let link = || StreamTransport::new(Trickle(std::io::Cursor::new(bytes.clone())), 10);
@@ -940,6 +1100,44 @@ fn a_slow_frame_does_not_hold_recv_beyond_its_limit() {
     assert_eq!(link.recv().unwrap().unwrap(), b"abc", "nothing was lost");
 }
 
+/// Whoever connects can send a first message, so it has to be a short one.
+#[test]
+fn a_first_message_has_short_lists_and_names() {
+    let decodes = |versions: usize, name: usize| {
+        let hello = Request::Hello {
+            versions: vec![PROTOCOL_V0; versions],
+            suites: vec!["x".repeat(name)],
+            header_modes: vec![HEADER_MODE_OPAQUE.to_owned()],
+        };
+        let read = Request::decode(&hello.encode(1), WireLimits::handshake_parser_limits());
+        assert!(read.is_err() || read == Ok((1, hello)));
+        read.is_ok()
+    };
+    assert!(decodes(16, 256));
+    assert!(!decodes(17, 256) && !decodes(16, 257));
+}
+
+#[test]
+fn several_requests_can_wait_for_their_answers() {
+    let mut c = negotiated();
+    let (status, _) = c.request(&Request::RepoPinStatus { topic: TOPIC }).unwrap();
+    let (close, _) = c.request(&Request::TopicUnsub { topic: TOPIC }).unwrap();
+    let pinned = Response::PinStatus {
+        pinned: true,
+        blocks: 1,
+        bytes: 1,
+    };
+    for (request_id, response) in [(close, Response::Ok), (status, pinned)] {
+        assert_eq!(
+            c.receive(&response.encode(request_id)).unwrap(),
+            Incoming::Reply {
+                request_id,
+                response
+            }
+        );
+    }
+}
+
 #[test]
 fn unrequested_and_repeated_frames() {
     let mut c = negotiated();
@@ -948,7 +1146,15 @@ fn unrequested_and_repeated_frames() {
         cursor: cursor(1),
     }
     .encode(0);
-    assert_eq!(c.receive(&push).unwrap(), Incoming::Stale, "topic not open");
+    let (topic, transition_commit) = (TOPIC, CommitId([6; 32]));
+    let retired = Response::TopicRetired {
+        topic,
+        transition_commit,
+    }
+    .encode(0);
+    for frame in [&push, &retired] {
+        assert_eq!(c.receive(frame).unwrap(), Incoming::Stale, "topic not open");
+    }
     let open = Request::OpenRepo {
         topic: TOPIC,
         epoch: Epoch(4),
@@ -962,6 +1168,16 @@ fn unrequested_and_repeated_frames() {
         "repeated"
     );
     assert!(matches!(c.receive(&push).unwrap(), Incoming::Event { .. }));
+    assert_eq!(
+        c.receive(&retired).unwrap(),
+        Incoming::TopicRetired {
+            topic,
+            transition_commit
+        }
+    );
+    c.request(&Request::TopicUnsub { topic: TOPIC }).unwrap();
+    assert_eq!(c.receive(&push).unwrap(), Incoming::Stale, "topic closed");
+    c.request(&open).unwrap();
     let mut forged = event(1);
     forged.commit = CommitId([0; 32]);
     let push = Response::Event {
@@ -1005,6 +1221,7 @@ fn frames_split_anywhere_are_put_together() {
         let mut got = Vec::new();
         for part in stream.chunks(step) {
             buf.extend(part);
+            assert!(!buf.is_empty());
             while let Some(f) = buf.next_frame(5).unwrap() {
                 got.push(f);
             }
@@ -1079,15 +1296,26 @@ fn an_upload_has_a_largest_size() {
     let mut upload = bundle([], Some(event(1)));
     let largest = OpaqueBlock::from_envelope(&envelope).unwrap();
     upload.blocks.push(largest);
-    let mut size = 0;
     while let Ok(bytes) = upload.encode() {
         assert_eq!(Bundle::decode(&bytes).unwrap(), upload);
-        size = bytes.len();
         upload.blocks.push(block(1));
     }
     assert!(upload.blocks.len() > 3);
-    let one_more = block(1).bytes().len() + 3;
-    assert!((Bundle::MAX_BYTES - one_more..=Bundle::MAX_BYTES).contains(&size));
+    // To the octet: a larger number of chunks takes up to eight more.
+    upload.blocks.pop();
+    let counted = |chunk_count| {
+        let small = BlockEnvelope {
+            chunk_count,
+            ..self::envelope(1)
+        };
+        OpaqueBlock::from_envelope(&small).unwrap()
+    };
+    upload.blocks[1] = counted(1 << 32);
+    let bytes = upload.encode().unwrap();
+    assert_eq!(bytes.len(), Bundle::MAX_BYTES);
+    assert_eq!(Bundle::decode(&bytes).unwrap(), upload);
+    upload.blocks[2] = counted(24);
+    assert!(matches!(upload.encode(), Err(Error::LimitExceeded(_))));
 
     let many = |count: usize| bundle(std::iter::repeat_n(1, count), None);
     let full = many(Bundle::MAX_BLOCKS);
@@ -1098,11 +1326,11 @@ fn an_upload_has_a_largest_size() {
     let bytes = enc_map(vec![(1, enc_uint(0)), (2, enc_array(&blocks))]);
     assert!(Bundle::decode(&bytes).is_err());
 
-    let long = vec![0; Bundle::MAX_BYTES + 1];
-    assert_eq!(
-        Bundle::decode(&long),
-        Err(Error::LimitExceeded("bundle too large"))
-    );
+    let too_large = Err(Error::LimitExceeded("bundle too large"));
+    let mut long = vec![0; Bundle::MAX_BYTES + 1];
+    assert_eq!(Bundle::decode(&long), too_large);
+    long.pop();
+    assert_ne!(Bundle::decode(&long), too_large, "just not a bundle");
 }
 
 #[test]

@@ -1,12 +1,16 @@
 # ADR — Horizontal scaling of sparq across AWS nodes
 
-**Status: PROPOSED — awaiting user sign-off.** Date: 2026-06-12.
+**Status: PROPOSED for `sparq-server`, not decided and not built.** Date: 2026-06-12. Some parts
+exist without the cluster: `sparq-server` has backups of a generation and a change log, and
+`sparq-core` has replicas that follow a writer (feature `log-shipping`), which only the Solid server
+uses.
+
 Builds on `research/concurrent-serving.md` (single-node serving design: generation ring,
 single sequenced writer + group commit, tiered scheduler, response cache keyed on
 (canonical-query hash, visibility-scope hash, per-pod epoch vector), library-first
 `sparq-serve` crate), `research/ci-ec2-design.md` (cost-capped EC2 CI), and — read-only —
 `prod-solid-server` ADRs 0003 (QLever update contract) and 0012 (app-tier horizontal
-scaling). **Design only; no implementation in this wave.**
+scaling).
 
 > **Later record for the Solid/LWS server:** [`shared-durable-index.md`](./shared-durable-index.md)
 > (sq-54zxy / #3212) covers N instances over the embedded LWS index. It keeps this ADR's single

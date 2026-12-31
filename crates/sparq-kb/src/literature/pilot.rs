@@ -1223,7 +1223,7 @@ pub fn select_uniform_sample(findings: &[FindingRef], target: usize, seed: u64) 
 
 /// Emit the run's own PROV-O record (the retrieval `prov:Activity` — the estate pattern):
 /// the pilot run as an Activity that `prov:used` the source endpoint (never any key) and
-/// was associated with the machine agent, stamped `prov:generatedAtTime`.
+/// was associated with the machine agent, stamped `prov:endedAtTime`.
 pub fn emit_run_provenance(
     run_id: &str,
     seed_id: &str,
@@ -1246,7 +1246,7 @@ pub fn emit_run_provenance(
          rdfs:label \"literature pilot run {run_label} (dry_run={dry})\"@en ;\n  \
          prov:used <{endpoint}> ;\n  \
          prov:wasAssociatedWith <{agent}> ;\n  \
-         prov:generatedAtTime \"{ts}\"^^xsd:dateTime ;\n  \
+         prov:endedAtTime \"{ts}\"^^xsd:dateTime ;\n  \
          rdfs:comment \"seed={seed}; source={source}; {notice}\"@en .",
         agent = MACHINE_AGENT_IRI,
         run = run_id,
@@ -1898,7 +1898,7 @@ mod tests {
         // The run provenance is PROV-O stamped.
         let prov = std::fs::read_to_string(staging.join("run-provenance.ttl")).unwrap();
         assert!(prov.contains("a prov:Activity"));
-        assert!(prov.contains("prov:generatedAtTime"));
+        assert!(prov.contains("prov:endedAtTime"));
         assert!(prov.contains("prov:wasAssociatedWith"));
 
         // Verdict closes the run; the sidecar then carries all three stages.
