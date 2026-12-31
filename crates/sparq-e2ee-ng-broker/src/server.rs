@@ -439,6 +439,31 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_read_waits_only_if_it_may() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (mut stream, _) = listener.accept().unwrap();
+        let mut read = |read, timeout| {
+            stream.set_read_timeout(Some(timeout)).unwrap();
+            let start = Instant::now();
+            let got = read_once(&mut stream, &mut [0; 8], read).unwrap();
+            (got, start.elapsed())
+        };
+        let (short, long) = (Duration::from_millis(100), Duration::from_secs(20));
+        for may_not_wait in [MayRead::No, MayRead::Ready] {
+            let (got, took) = read(may_not_wait, long);
+            assert!(got.is_none() && took < long / 2, "{may_not_wait:?}");
+        }
+        let (got, took) = read(MayRead::Wait, short);
+        assert!(got.is_none() && took >= short / 2, "{took:?}");
+        client.write_all(b"abc").unwrap();
+        assert_eq!(read(MayRead::No, long).0, None);
+        assert_eq!(read(MayRead::Wait, long).0, Some(3));
+        drop(client);
+        assert_eq!(read(MayRead::Wait, long).0, Some(0));
+    }
+
+    #[test]
     fn room_is_shared_waited_for_and_given_back() {
         let unsent = Unsent {
             free: Mutex::new(10),

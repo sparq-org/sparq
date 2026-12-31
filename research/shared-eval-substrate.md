@@ -8,9 +8,11 @@ code in this PR — this is an investigation + plan the maintainer reviews befor
 > changes no engine/reasoner code. It proposes *how* to extract a shared eval substrate and
 > *how to prove* the extraction is perf-neutral, then decomposes the work into beads.
 
-**Status:** DESIGN / design-for-review. **Epic:** sq-qonbz (shared substrate), under umbrella
-sq-6tykl. **Gates:** the reasoner refactor (sq-pbz04) depends on the substrate *design* landing
-here; federation (sq-my8wd), RSP (sq-2n1q3) and geo (sq-lk3aw) parallelise independently.
+**Status:** built as proposed (option C).
+[`crates/sparq-substrate`](../crates/sparq-substrate/README.md) holds the rows, the numbers, the
+join kernels and the term order. The engine and the reasoners use it, and
+`scripts/check-no-dyn-dispatch.py` keeps trait objects out of it. This record keeps the reasons; §0
+to §2 describe the code before the move.
 
 **Recommendation in one line:** extract the engine's id-level join / numeric / term-compare
 hot loops into a **new leaf crate `sparq-substrate`** that depends only on `sparq-core`, is

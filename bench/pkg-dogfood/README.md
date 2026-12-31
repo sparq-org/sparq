@@ -24,6 +24,8 @@ Protocol + kill-criteria: `research/dogfooding-sparq-knowledge-graph.md` §5.
 - **`tasks/tasks.jsonl`** — frozen, **stratified** task set (point-lookup /
   multi-hop / synthesis / negative) answerable BOTH ways, each with a gold key.
 - **`corpus-manifest.json`** — sha256 of the pinned corpus; the driver aborts on drift.
+  This checkout differs from the manifest, including `AGENTS.md`. The proxy run
+  requires the original corpus.
 - **`run.py`** — counterbalanced A/B driver. Arm A = realistic source read
   (AGENTS.md section / `bd show`, NOT the whole corpus) + a naive whole-doc variant;
   Arm B = `pkg-query`, **charged all its costs** (schema card + executed SPARQL +
@@ -70,7 +72,7 @@ never carried by one that does not.
   constants rather than a second threshold family), the seeded stale-fact-trap
   substrate, and the three blockers that keep the verdict from being final.
 - **`prov_ab.py`** — emits one §5.6 verdict object **per capability** plus an
-  adopt/drop/blocked roll-up. Tokens come from `tokens_real.py` (the `[ABM … arm=P0..P3]`
+  roll-up of adopted, dropped, inconclusive and blocked capabilities. Tokens come from `tokens_real.py` (the `[ABM … arm=P0..P3]`
   tags), prices and the gold-key grader from `analyze3.py`, and the bar + statistics are
   **imported** from `stats.py`.
 - **`test_prov_ab.py`** — the analyzer's self-test over a synthetic in-process fixture
@@ -82,21 +84,17 @@ never carried by one that does not.
 python3 bench/pkg-dogfood/test_prov_ab.py   # self-test the Phase-7 analyzer
 ```
 
-**Not yet runnable, by three declared blockers** (each enforced in code, so it cannot rot
-into a stale caveat): the canonical A/B host is `needs-maintainer-steer`; the Fable re-run
-(#1111) has not happened; and `pkg-query`'s `NlToolResult` envelope does not yet surface
-citations or qualification, so arms P1/P2 would be placebos today. Until those clear the
-analyzer reports `honest=false` and names which condition failed.
+The analyzer checks run metadata, paired tasks, stale-fact traps and evidence that each
+capability was active. A measured arm that fails these checks is inconclusive. Blocked
+arms are listed separately. The overall `honest` flag covers only measured arms.
 
 ## Honesty (load-bearing)
 
-- **Fidelity caveat.** This measures the **read-payload** effective tokens via a
+- **Fidelity caveat.** The original proxy measures the **read-payload** effective tokens via a
   documented char/token PROXY — it is **not** the full §5 multi-session Claude Code
   A/B with `count_tokens` (the exact Claude tokenizer; `tiktoken` is wrong for
   Claude) over per-session transcripts. Neither an API key nor isolated sessions
-  are available where this was written. The proxy captures the dominant delta
-  driver and is conservative against the PKG; the full-session A/B is the follow-up
-  (`bd` bead). See `PREREG.md` "measurement-fidelity caveat".
+  are available where this was written. For the transcript comparison see `RESULTS.md`. See `PREREG.md` "measurement-fidelity caveat".
 - **All numbers are runtime-only / NON-CANONICAL** (work-box + proxy). `run.sh`
   prints them; nothing is frozen into committed markdown (`check-no-perf-numbers.py`).
   `results.json` / `grades.json` / `verdict.json` are git-ignored — regenerate them.

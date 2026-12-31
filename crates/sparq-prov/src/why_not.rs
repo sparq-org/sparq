@@ -526,6 +526,60 @@ mod tests {
         );
     }
 
+    /// The report states the whole target once per entry, sorted by variable name, so two
+    /// reports about the same answer carry the same literal.
+    #[test]
+    fn why_not_report_states_the_target_binding_in_variable_order() {
+        let algebra = GraphPattern::Bgp {
+            patterns: vec![
+                pattern(variable_term("x"), "p", variable_term("y")),
+                pattern(variable_term("x"), "q", variable_term("n")),
+            ],
+        };
+        let target = HashMap::from([
+            (variable("y"), Term::NamedNode(iri("b"))),
+            (variable("n"), Term::Literal(Literal::from(3))),
+            (variable("x"), Term::NamedNode(iri("a"))),
+        ]);
+        let missing = why_not(&Graph::default(), &algebra, &target).unwrap();
+
+        let objects = |triples: &[Triple], predicate: &str| -> Vec<String> {
+            triples
+                .iter()
+                .filter(|triple| triple.predicate.as_str() == predicate)
+                .map(|triple| match &triple.object {
+                    Term::Literal(literal) => literal.value().to_owned(),
+                    other => panic!("{predicate} takes a literal, got {other}"),
+                })
+                .collect()
+        };
+        let report = why_not_report_graph(&target, &missing).unwrap();
+        let binding = "?n=\"3\"^^<http://www.w3.org/2001/XMLSchema#integer>; \
+                       ?x=<http://example.com/a>; ?y=<http://example.com/b>";
+        assert_eq!(objects(&report, TARGET_BINDING), [binding, binding]);
+        assert_eq!(objects(&report, POSITION), ["0", "1"]);
+
+        let single = HashMap::from([(variable("x"), Term::NamedNode(iri("a")))]);
+        assert_eq!(canonical_target(&single), "?x=<http://example.com/a>");
+        assert_eq!(canonical_target(&HashMap::new()), "");
+    }
+
+    #[test]
+    fn errors_name_what_is_wrong_with_the_target() {
+        let subject = Term::Literal(Literal::new_simple_literal("not a subject"));
+        let predicate = Term::BlankNode(oxrdf::BlankNode::new_unchecked("b0"));
+        for (error, names) in [
+            (WhyNotError::UnsupportedAlgebra, "one basic graph pattern"),
+            (WhyNotError::MissingBinding(variable("name")), "?name"),
+            (WhyNotError::InvalidSubject(subject), "\"not a subject\""),
+            (WhyNotError::InvalidPredicate(predicate), "_:b0"),
+            (WhyNotError::TargetMismatch, "does not reproduce"),
+        ] {
+            let message = error.to_string();
+            assert!(message.contains(names), "{error:?}: {message}");
+        }
+    }
+
     #[test]
     fn unsupported_algebra_fails_closed() {
         let algebra = GraphPattern::Union {

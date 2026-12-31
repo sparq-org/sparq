@@ -47,6 +47,11 @@ fn nothing_works_before_negotiation() {
         decode(&turn.reply),
         (5, Response::Error(ErrorCode::NotNegotiated))
     );
+    // Nor is a longer list than a Hello can have read.
+    let ids: Vec<BlockId> = (0..17).map(|n| BlockId([n; 32])).collect();
+    let turn = b.receive(c, START, &r.get(&ids).encode(6));
+    let refused = Response::Error(ErrorCode::LimitExceeded);
+    assert_eq!((decode(&turn.reply), turn.close), ((6, refused), false));
 
     let offer = |versions: &[u64], suite: &str, mode: &str| Request::Hello {
         versions: versions.to_vec(),
@@ -256,6 +261,31 @@ fn a_captured_opening_does_not_work_on_another_connection() {
     };
     p.ok(open.clone());
     assert_eq!(w.peer().call(open), Err(ErrorCode::BadSignature));
+}
+
+/// Also if the same admin signed it.
+#[test]
+fn a_grant_is_for_one_topic_and_one_epoch() {
+    let w = world();
+    let r = Repo::new();
+    let other_topic = Repo {
+        admin: SecretSigningKey::from_seed(r.admin.to_seed()),
+        publisher: SecretSigningKey::from_seed(r.publisher.to_seed()),
+        ..Repo::new()
+    };
+    assert_eq!(other_topic.epoch, r.epoch);
+    w.publisher(&other_topic);
+    let mut p = w.peer();
+    let challenge = p.client.session().unwrap().challenge;
+    let mut open = |topic, epoch, grant| {
+        let auth = Some(OpenAuth::sign(grant, &r.publisher, &challenge).unwrap());
+        p.call(Request::OpenRepo { topic, epoch, auth })
+    };
+    let refused = Err(ErrorCode::NotAdmitted);
+    assert_eq!(open(other_topic.topic, r.epoch, r.grant()), refused);
+    assert_eq!(open(r.topic, r.epoch, other_topic.grant()), refused);
+    assert_eq!(open(r.topic, r.epoch.next(), r.grant()), refused);
+    assert_eq!(open(r.topic, r.epoch, r.grant()), Ok(Response::Ok));
 }
 
 #[test]
@@ -479,6 +509,44 @@ fn answers_stay_within_the_message_limit_and_say_what_they_left_out() {
     let second = p.page(&r, Some(first.cursor));
     assert_eq!(second.events.len() + second.block_ids.len(), 32);
     assert!(!second.more);
+}
+
+/// Two blocks that just fit into one answer beside the names of others, and two that just
+/// do not.
+#[test]
+fn an_answer_is_as_full_as_it_can_be() {
+    let r = Repo::new();
+    let blocks = [1, 2].map(|n| r.block(&[n; 60_000]));
+    let size: u64 = blocks.iter().map(|b| b.bytes().len() as u64).sum();
+    let found_in = |max_message_bytes, unknown: u8| {
+        let mut cfg = BrokerConfig::default();
+        cfg.limits.max_ids_per_request = 100;
+        cfg.limits.max_block_bytes = size / 2;
+        cfg.limits.max_message_bytes = max_message_bytes;
+        let mut p = World::new(cfg.clone()).publisher(&r);
+        for block in &blocks {
+            p.call(r.put(std::slice::from_ref(block))).unwrap();
+        }
+        let mut ids: Vec<BlockId> = blocks.iter().map(OpaqueBlock::id).collect();
+        ids.extend((0..unknown).map(|n| BlockId([n; 32])));
+        let (_, frame) = p.client.request(&r.get(&ids)).unwrap();
+        p.link.send(&frame).unwrap();
+        let answer = p.link.recv().unwrap().unwrap();
+        assert!(answer.len() as u64 <= max_message_bytes);
+        let limits = cfg.limits.parser_limits();
+        match Response::decode(&answer, limits).unwrap().1 {
+            Response::Blocks { found, .. } => found.len(),
+            other => panic!("{other:?}"),
+        }
+    };
+    for unknown in [0, 98] {
+        // 34 octets for each name, and at most 74 for what is around them.
+        let beside = (2 + u64::from(unknown)) * 34 + 74;
+        assert_eq!(found_in(size + beside, unknown), 2);
+        for less in (0..beside).step_by(7) {
+            found_in(size + less, unknown);
+        }
+    }
 }
 
 // ---- quotas and rates ------------------------------------------------------
@@ -816,7 +884,40 @@ fn an_advance_needs_a_current_epoch_and_a_fresh_or_matching_topic() {
 
     // A member of the new epoch may be quicker than the advance.
     w.publisher(&next);
+    let other_epoch = sign(r.epoch, (next.topic, next.epoch.next()));
+    assert_eq!(send(&mut p, &other_epoch), Err(ErrorCode::Conflict));
     assert_eq!(send(&mut p, &advance), Ok(Response::Ok));
+}
+
+/// It would retire the old topic and leave its members without a new one.
+#[test]
+fn an_advance_needs_room_for_a_topic() {
+    for (max_topics, room) in [(1, false), (2, true)] {
+        let w = World::new(BrokerConfig {
+            max_topics,
+            ..BrokerConfig::default()
+        });
+        let r = Repo::new();
+        let mut p = w.publisher(&r);
+        let (_, advance) = r.next_epoch(false);
+        let answer = p.call(Request::EpochAdvance(advance));
+        assert_eq!(answer.is_ok(), room, "{answer:?}");
+        let upload = p.call(r.put(&[r.block(b"a")]));
+        assert_eq!(upload.is_ok(), !room, "{upload:?}");
+    }
+}
+
+#[test]
+fn an_advance_does_not_lead_to_a_retired_topic() {
+    let w = world();
+    let r = Repo::new();
+    let mut p = w.publisher(&r);
+    let (next, advance) = r.next_epoch(false);
+    w.publisher(&next);
+    let (_, later) = next.next_epoch(false);
+    p.ok(Request::EpochAdvance(later));
+    let refused = p.call(Request::EpochAdvance(advance));
+    assert_eq!(refused, Err(ErrorCode::Conflict));
 }
 
 #[test]
@@ -933,6 +1034,50 @@ fn unpinned_blocks_expire_after_their_last_upload() {
 
     // The same grant brings the topic back, and an old subscription follows.
     w.publisher(&r).publish(&r, &a);
+}
+
+/// What the broker says about itself counts what is there, and names nothing.
+#[test]
+fn blocks_that_expired_leave_room_for_others() {
+    let r = Repo::new();
+    let one = r.block(b"a").bytes().len() as u64;
+    let w = World::new(BrokerConfig {
+        max_total_bytes: one,
+        ..BrokerConfig::default()
+    });
+    let said = |stored| {
+        format!(
+            "Broker {{ connections: 0, topics: {stored}, bytes: {}, durable: false, .. }}",
+            stored * one
+        )
+    };
+    for _ in 0..3 {
+        let topic = Repo::new();
+        w.publisher(&topic).publish(&topic, &topic.block(b"a"));
+        assert_eq!(format!("{:?}", w.broker.lock().unwrap()), said(1));
+        w.wait(BrokerConfig::default().unpinned_ttl_secs);
+        w.broker.lock().unwrap().collect_garbage(w.now()).unwrap();
+        assert_eq!(format!("{:?}", w.broker.lock().unwrap()), said(0));
+    }
+}
+
+/// Also if there is nothing else to collect, however many there are.
+#[test]
+fn topics_without_blocks_expire() {
+    for n in 0..4 {
+        let w = world();
+        let topics: Vec<Repo> = (0..n).map(|_| Repo::new()).collect();
+        for r in &topics {
+            w.publisher(r);
+            assert!(w.peer().call(r.open()).is_ok());
+        }
+        w.wait(BrokerConfig::default().unpinned_ttl_secs);
+        let report = w.broker.lock().unwrap().collect_garbage(w.now()).unwrap();
+        assert_eq!((report.blocks, report.bytes), (0, 0));
+        for r in &topics {
+            assert_eq!(w.peer().call(r.open()), Err(ErrorCode::NotFound));
+        }
+    }
 }
 
 #[test]
