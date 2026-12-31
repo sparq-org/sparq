@@ -98,6 +98,13 @@ is not on npm or PyPI. 0.2.1 is the first complete release with the changes list
   `sparq-server --access-audit-graphs` (feature `access-audit`) writes them to the
   access-audit sink for each query on `/sparql` (#3376).
 
+### Fixed
+
+- Live query results of `sparq-server` keep the base direction of a value (`its:dir`), and a
+  change of the direction alone is reported. A live query that fails gives the status and the
+  message of `/sparql`, also for a memory limit and for a refused `SERVICE`. Live queries no
+  longer miss updates after a restore while other clients were writing. (#2874)
+
 ### Merged changes
 
 - fix(lws): compile on Windows
@@ -502,6 +509,9 @@ Only container images were published. Use 0.2.1.
   date and time. 30 February was read as 2 March, and `24:30:00` as half past midnight.
   A SAML assertion with a character reference that XML doesn't allow, such as `&#+65;` or `&#0;`,
   is refused.
+
+- **sparq-lws-core:** with the embedded index, the server looks up the record and the access rules of
+  a resource directly instead of through SPARQL queries. Reads, writes and pod queries take less time.
 
 - **sparq-solid:** a very long list of triple patterns in a pod query is answered instead of
   overflowing the stack.
