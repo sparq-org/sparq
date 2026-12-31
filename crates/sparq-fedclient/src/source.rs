@@ -99,7 +99,7 @@
 //! Flagged for Fable re-review when available.
 
 #[cfg(not(target_arch = "wasm32"))]
-use crate::ureq_egress::{Client, GuardedHttp};
+use crate::ureq_egress::{check_limit, Client, GuardedHttp};
 use crate::Relation;
 use sparq_engine::brtpf::Position;
 use std::collections::HashSet;
@@ -120,6 +120,8 @@ pub enum FedError {
     /// The underlying transport (`fetch`) returned an error (DNS, connect, non-2xx,
     /// malformed body) — the engine's `Transport`-error string, forwarded verbatim.
     Transport(String),
+    /// The endpoint returned only the first solutions, because it limits their number.
+    Cut(String),
     /// A capability/interface answered through a different entry point (a fragment source's
     /// `execute` points the caller at its typed `solutions` method; `Local` execute is wired
     /// in the planner/operators phases).
@@ -135,6 +137,7 @@ impl std::fmt::Display for FedError {
             FedError::BadEndpoint(m) => write!(f, "federated source: bad endpoint: {m}"),
             FedError::EgressRefused(m) => write!(f, "federated source: egress refused: {m}"),
             FedError::Transport(m) => write!(f, "federated source: transport error: {m}"),
+            FedError::Cut(m) => write!(f, "federated source: solutions are missing: {m}"),
             FedError::Unsupported(m) => write!(f, "federated source: unsupported: {m}"),
             FedError::BlankNode => f.write_str(
                 "federated source: two answers would have to be joined on a blank node",
@@ -316,6 +319,12 @@ impl Capability {
 pub trait Transport: Send + Sync {
     /// Send `query` to `endpoint`; return the raw response body or an error string.
     fn fetch(&self, endpoint: &str, query: &str) -> Result<String, String>;
+
+    /// The same, with [`FedError::Cut`] if the endpoint says that it left out solutions. The
+    /// client then asks for them in smaller parts.
+    fn try_fetch(&self, endpoint: &str, query: &str) -> Result<String, FedError> {
+        self.fetch(endpoint, query).map_err(FedError::Transport)
+    }
 }
 
 // ─── SSRF egress guard (default-deny; the engine's `is_forbidden_ip`) ───────
@@ -595,6 +604,13 @@ impl HttpTransport {
 #[cfg(not(target_arch = "wasm32"))]
 impl Transport for HttpTransport {
     fn fetch(&self, endpoint: &str, query: &str) -> Result<String, String> {
+        self.try_fetch(endpoint, query).map_err(|e| match e {
+            FedError::Transport(e) => e,
+            e => e.to_string(),
+        })
+    }
+
+    fn try_fetch(&self, endpoint: &str, query: &str) -> Result<String, FedError> {
         // SPARQL Protocol §2.1.2: query via POST with `application/x-www-form-urlencoded`
         // `query=` — the broadly-supported method, not subject to URL-length limits. Same
         // shape as `sparq-engine`'s SERVICE transport so a sub-query travels identically.
@@ -604,7 +620,8 @@ impl Transport for HttpTransport {
             .post(endpoint)
             .header("Accept", "application/sparql-results+json")
             .send_form([("query", query)]);
-        self.http.read_body(response, endpoint, false)
+        check_limit(&response, endpoint, query)?;
+        self.http.read_body(response, endpoint, false).map_err(FedError::Transport)
     }
 }
 
@@ -765,9 +782,7 @@ impl FederatedSource for Endpoint {
         // Forward the (already capability-narrowed, in later phases) SPARQL to the
         // transport seam, exactly like the engine's SERVICE `fetch`. Phase 2 returns the
         // raw SRJ body; the SRJ→solution parse + streaming is Phase 5.
-        self.transport
-            .fetch(&self.endpoint, &sub.sparql)
-            .map_err(FedError::Transport)
+        self.transport.try_fetch(&self.endpoint, &sub.sparql)
     }
 }
 

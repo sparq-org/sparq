@@ -601,7 +601,9 @@ impl Sources {
                 let place = String::new();
                 let source = [(*source, from, can)];
                 let (rows, sub) = (f64::INFINITY, sub.clone());
-                ask_each(None, &source, None, &self.scope(), sub, place, rows, false, options)
+                let scope = self.scope();
+                // A blank node must have one name in all of it.
+                ask_each(None, &source, None, &scope, sub, place, rows, false, true, options)
             };
             let answers: Vec<Answers> = some.iter().map(ask).collect();
             for answer in answers {
@@ -983,6 +985,7 @@ impl Work for Live {
             ask.place,
             ask.size,
             ask.apart,
+            false,
             run.options,
         );
         collect(answers)

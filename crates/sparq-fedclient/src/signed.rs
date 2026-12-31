@@ -40,7 +40,7 @@
 
 use crate::discovery::Fetcher;
 use crate::source::{EgressGuard, Endpoint, Transport};
-use crate::ureq_egress::{Client, GuardedHttp};
+use crate::ureq_egress::{check_limit, Client, GuardedHttp};
 use sparq_core::percent;
 use std::fmt;
 use std::sync::Arc;
@@ -295,6 +295,9 @@ impl SignedHttp {
                 .build();
             let response = agent.run(request);
             let Some((status, location)) = response.as_ref().ok().and_then(redirect) else {
+                if let Some(query) = query {
+                    check_limit(&response, url, query).map_err(|e| e.to_string())?;
+                }
                 return self.http.read_body(response, url, false);
             };
             let next = oxiri::Iri::parse(uri.to_string())

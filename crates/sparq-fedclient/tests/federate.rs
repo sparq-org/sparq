@@ -25,6 +25,8 @@ struct Endpoints {
     graphs: Arc<BTreeMap<String, Graph>>,
     sent: Arc<Mutex<Vec<String>>>,
     rows: Arc<AtomicUsize>,
+    /// How many solutions each returns at most.
+    limit: usize,
 }
 
 impl Endpoints {
@@ -43,6 +45,16 @@ impl Transport for Endpoints {
         self.rows.fetch_add(rows, Ordering::Relaxed);
         Ok(body)
     }
+
+    fn try_fetch(&self, endpoint: &str, query: &str) -> Result<String, FedError> {
+        let body = self.fetch(endpoint, query).map_err(FedError::Transport)?;
+        let limit = query.rsplit_once("LIMIT ").and_then(|(_, n)| n.trim().parse().ok());
+        let all = parse_srj(&body).map_or(0, |answer| answer.rows.len()) < self.limit;
+        if all || limit.is_some_and(|n: usize| n <= self.limit) {
+            return Ok(body);
+        }
+        Err(FedError::Cut(format!("{endpoint} returns {} solutions", self.limit)))
+    }
 }
 
 impl Fetcher for Endpoints {
@@ -54,6 +66,15 @@ impl Fetcher for Endpoints {
 
 /// One endpoint for each part of the data, with or without statistics.
 fn federation(parts: &[BTreeSet<String>], described: bool) -> (Endpoints, Vec<Member>) {
+    limited(parts, described, usize::MAX)
+}
+
+/// The same, but each returns only so many solutions, and says so.
+fn limited(
+    parts: &[BTreeSet<String>],
+    described: bool,
+    limit: usize,
+) -> (Endpoints, Vec<Member>) {
     let url = |i: usize| format!("http://m{i}.example/sparql");
     let graphs = parts
         .iter()
@@ -64,6 +85,7 @@ fn federation(parts: &[BTreeSet<String>], described: bool) -> (Endpoints, Vec<Me
         graphs: Arc::new(graphs),
         sent: Arc::default(),
         rows: Arc::default(),
+        limit,
     };
     let guard = (0..parts.len()).fold(EgressGuard::deny_private(), |guard, i| {
         guard.allow_host(format!("m{i}.example"))
@@ -616,7 +638,7 @@ fn random_queries_with_triple_terms() {
 fn compare_random_queries(graphs: bool, terms: bool) {
     let mut counts: BTreeMap<&str, usize> = BTreeMap::new();
     let mut count = |what, n: usize| *counts.entry(what).or_default() += n;
-    let (mut unexplained, mut all) = (0, 0);
+    let (mut unexplained, mut all, mut too_many) = (0, 0, 0);
     for seed in 1..=500 {
         let mut rng = Rng(seed);
         let (mut parts, mut merged) = data(&mut rng, graphs, terms);
@@ -627,9 +649,11 @@ fn compare_random_queries(graphs: bool, terms: bool) {
             graphs,
             terms,
         };
-        for kind in ["plain", "described", "simple", "fragments"] {
+        for kind in ["plain", "described", "limited", "simple", "fragments"] {
             let query = queries.query();
-            let (endpoints, mut members) = federation(&parts, ["described", "simple"].contains(&kind));
+            let limit = if kind == "limited" { 4 + queries.rng.below(8) } else { usize::MAX };
+            let described = ["described", "simple"].contains(&kind);
+            let (endpoints, mut members) = limited(&parts, described, limit);
             if kind == "simple" {
                 members.iter_mut().for_each(|m| m.capability = less(&mut queries.rng));
             }
@@ -645,6 +669,10 @@ fn compare_random_queries(graphs: bool, terms: bool) {
                 assert!(what.contains("fragment server"), "{seed} {query}: {what}");
                 continue;
             }
+            if let (Err(QueryError::Source(FedError::Cut(_))), "limited") = (&got, kind) {
+                too_many += 1;
+                continue;
+            }
             let got = got.unwrap_or_else(|e| panic!("{seed} {query}: {e}"));
             let context = format!("{seed} {kind}");
             with_local_services(&services(&parts), || {
@@ -658,10 +686,17 @@ fn compare_random_queries(graphs: bool, terms: bool) {
                     understood(&member.unwrap().capability, q);
                 }
             }
+            let with = |text: &str| sent.iter().filter(|q| q.contains(text)).count();
+            if kind == "limited" {
+                if !graphs {
+                    count("answers in parts", usize::from(with("MD5(") > 0));
+                }
+                // Nobody knows before which answers have parts.
+                continue;
+            }
             let requests = explained(&query, &members, &endpoints, &context);
             unexplained += sent.iter().filter(|q| !requests.contains(&shape(q))).count();
             all += sent.len();
-            let with = |text: &str| sent.iter().filter(|q| q.contains(text)).count();
             count("bind blocks", with("{ VALUES"));
             count("several patterns", with(" . "));
             count("whole query", usize::from(sent.len() == 1));
@@ -682,6 +717,7 @@ fn compare_random_queries(graphs: bool, terms: bool) {
     }
     // Each way to evaluate a query is tested often.
     assert!(counts.values().all(|n| *n > 15), "{counts:?}");
+    assert!(too_many < 50, "{too_many} answers can't be divided");
     // Where a path starts can depend on the data.
     assert!(unexplained * 200 < all, "{unexplained} of {all} requests are not explained");
 }
@@ -689,6 +725,64 @@ fn compare_random_queries(graphs: bool, terms: bool) {
 fn parts<const N: usize>(parts: [&[&str]; N]) -> Vec<BTreeSet<String>> {
     let owned = |part: &&[&str]| part.iter().map(|t| t.to_string()).collect();
     parts.iter().map(owned).collect()
+}
+
+/// An endpoint that returns only its first solutions is asked for the others in parts.
+#[test]
+fn answers_come_in_parts() {
+    let integer = "http://www.w3.org/2001/XMLSchema#integer";
+    let age = |i: usize| format!("<urn:s{i}> <urn:age> \"{}\"^^<{integer}>", i % 90);
+    let likes = |i: usize| format!("<urn:s{}> <urn:likes> <urn:s{i}>", i / 2);
+    let data = [
+        (0..300).map(age).chain((0..600).map(likes)).collect(),
+        (0..300).step_by(10).map(|i| format!("<urn:s{i}> <urn:name> \"{i}\"")).collect(),
+    ];
+    let merged = graph(&data.iter().flatten().cloned().collect());
+    let ask = |query: &str, limit: usize| {
+        let (endpoints, members) = limited(&data, true, limit);
+        let got = Federation::new(&members).query(query);
+        let sent = endpoints.sent.lock().unwrap().clone();
+        (got, sent)
+    };
+    for (query, limit, requests, parts) in [
+        ("SELECT * { ?s <urn:age> ?o }", 301, 1, 0),
+        // The answer could have more than this.
+        ("SELECT * { ?s <urn:age> ?o }", 300, 17, 16),
+        // Each of the 16 parts is divided again.
+        ("SELECT * { ?s <urn:age> ?o }", 8, 17 + 256, 16 + 256),
+        ("SELECT (COUNT(*) AS ?n) (SUM(?o) AS ?sum) { ?s <urn:age> ?o }", 50, 1, 0),
+        ("SELECT * { ?s <urn:age> ?o } ORDER BY ?o ?s LIMIT 50", 50, 1, 0),
+        ("SELECT * { ?s <urn:name> ?n ; <urn:age> ?o }", 31, 2, 0),
+        // The 30 people with a name like 60. Then the request is for 15 of them, twice.
+        ("SELECT * { ?s <urn:name> ?n ; <urn:likes> ?o }", 31, 4, 0),
+    ] {
+        let (got, sent) = ask(query, limit);
+        let hashed = sent.iter().filter(|q| q.contains("MD5(")).count();
+        assert_same(query, &merged, &solutions(got));
+        assert_eq!((sent.len(), hashed), (requests, parts), "{query}: {sent:#?}");
+    }
+    for (query, limit) in [
+        // More than 256 parts would be needed.
+        ("SELECT * { ?s <urn:age> ?o }", 1),
+        // A part of the first 50 is not a part of all.
+        ("SELECT * { ?s <urn:age> ?o } ORDER BY ?o ?s LIMIT 50", 49),
+    ] {
+        let (got, _) = ask(query, limit);
+        let Err(QueryError::Source(FedError::Cut(why))) = got else {
+            panic!("{query}: {got:?}");
+        };
+        assert_eq!(why, format!("http://m0.example/sparql returns {limit} solutions"));
+    }
+    // A request for a smaller part is no failure of the source. One that can't be answered is.
+    let query = "SELECT * { ?s <urn:age> ?o }";
+    let (_, members) = limited(&data, true, 300);
+    let found = partial(query, &members, None);
+    assert_eq!(found.outcomes, [Outcome::Answered, Outcome::NotNeeded]);
+    let Some(Answer::Solutions(all)) = found.answer else { panic!("no answer") };
+    assert_same(query, &merged, &all);
+    let (_, members) = limited(&data, true, 1);
+    let found = partial(query, &members, None);
+    assert!(matches!(found.outcomes[0], Outcome::Failed(FedError::Cut(_))), "{:?}", found.outcomes);
 }
 
 /// One query of each kind. Two people are at one endpoint each and one at both.
@@ -1243,9 +1337,10 @@ fn compare_blank_nodes(graphs: bool, terms: bool) {
             graphs,
             terms,
         };
-        for kind in ["plain", "described", "simple", "fragments"] {
+        for kind in ["plain", "described", "limited", "simple", "fragments"] {
             let query = queries.query();
-            let (endpoints, mut members) = federation(&parts, kind != "plain");
+            let limit = if kind == "limited" { 4 + queries.rng.below(8) } else { usize::MAX };
+            let (endpoints, mut members) = limited(&parts, kind != "plain", limit);
             if kind == "simple" {
                 members.iter_mut().for_each(|m| m.capability = less(&mut queries.rng));
             }
@@ -1265,6 +1360,8 @@ fn compare_blank_nodes(graphs: bool, terms: bool) {
                 continue;
             }
             let got = match got {
+                // All triples with blank nodes must come in one answer.
+                Err(QueryError::Source(FedError::Cut(_))) if kind == "limited" => continue,
                 Err(QueryError::Unsupported(what)) if kind == "fragments" => {
                     assert!(what.contains("fragment server"), "{seed} {query}: {what}");
                     continue;
@@ -1279,6 +1376,10 @@ fn compare_blank_nodes(graphs: bool, terms: bool) {
             count("answers with blank nodes", usize::from(some));
             let sent = endpoints.sent.lock().unwrap();
             assert!(!sent.iter().any(|q| q.contains("RAND")), "{seed} {query}: {sent:#?}");
+            let parts = kind == "limited" && sent.iter().any(|q| q.contains("MD5("));
+            if !terms {
+                count("answers in parts", usize::from(parts));
+            }
             let compared = sent.iter().any(|q| q.contains("isBLANK("));
             count("blank nodes of two answers", usize::from(compared));
             let all = sent.iter().any(|q| q.contains("(isBLANK(?s) || isBLANK(?o))"));
@@ -1709,6 +1810,7 @@ fn partial(query: &str, members: &[Member], deadline: Option<Duration>) -> Parti
         graphs: Arc::default(),
         sent: Arc::default(),
         rows: Arc::default(),
+        limit: usize::MAX,
     };
     Federation::new(members)
         .probing(&unused, PatternProbeConfig::default())

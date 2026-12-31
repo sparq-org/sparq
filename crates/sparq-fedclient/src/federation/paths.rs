@@ -4,7 +4,8 @@
 //! the known start outwards, and follows it here.
 
 use super::algebra::{all_of, anchored, nullable, predicates, scope, step, Vars};
-use super::{Keys, QueryError, Run, Work};
+use super::blanks::{one_graph, Conflict};
+use super::{origins, Keys, QueryError, Run, Work};
 use crate::operators::has_blank;
 use crate::Relation;
 use oxrdf::{NamedNode, Term, Variable};
@@ -283,6 +284,9 @@ impl<W: Work> Run<'_, W> {
             };
             self.solve(&all_of(any), Some(&keys))?
         };
+        // A blank node with two names would be two nodes here.
+        let ends = ["s", "o"].map(Variable::new_unchecked);
+        one_graph(&origins(&triples), &ends).map_err(|Conflict| QueryError::BlankNode)?;
         edges.add_all(&triples, predicate.as_ref());
         Ok(edges)
     }

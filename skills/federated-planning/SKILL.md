@@ -198,6 +198,10 @@ over your own `Transport`.
   from each source in one answer. Endpoints without FILTER can't do that. With them, and where
   a fragment server would have to join, the query ends with `QueryError::BlankNode`, never with
   a wrong answer.
+- **Limits of an endpoint:** Virtuoso returns only the first 10,000 solutions, or as many as its
+  administrator allows, and says so in a header. Then the client asks for fewer keys at once, or
+  divides the solutions into up to 256 parts by their hash. If that isn't enough, the query ends
+  with `FedError::Cut`. An answer that is marked as cut off by a timeout is an error, too.
 - **Failures:** if a source fails, so does the query. `query_partial` goes on without it.
 
 ### See the steps before running a query

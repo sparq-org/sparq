@@ -85,6 +85,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **sparq-fedclient:** with `Federation::probing`, probes also find out which endpoints have
   triples for a pattern in a GRAPH, or in a query with FROM. Before, each endpoint was asked
   for all of them.
+- **sparq-fedclient:** if an endpoint returns only its first solutions and says so, as Virtuoso
+  does at 10,000, `Federation::query` and `Select::stream` ask for the others in smaller parts.
+  If that fails, and for answers cut off by a timeout, the result is an error. Before, the
+  missing solutions went unnoticed (#8321).
 - **sparq-cli:** `federate --source <url> --source <url> <sparql>` (feature `federate`, off by
   default) answers a query over several SPARQL endpoints. `--explain` prints the requests, and
   `--partial` goes on without the sources that fail.

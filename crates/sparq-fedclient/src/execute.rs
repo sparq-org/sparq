@@ -5,6 +5,9 @@
 //! [`plan_bgp`](sparq_fedplan::plan_bgp) chooses. Where the planner picks a bind join, the
 //! solutions found so far go to the sources as `VALUES` blocks. All other joins run in a
 //! [`StreamingJoin`].
+//!
+//! Some endpoints return only their first solutions, and say so. Then they are asked again for
+//! smaller parts of the answer.
 
 use crate::operators::{
     bgp_vars, fetch_leaf_relation, has_blank, natural_join, rel_row_project, separate_blanks,
@@ -13,12 +16,13 @@ use crate::planner::pattern_vars;
 use crate::pushdown::{bind_block_size, render_values_block, Nested};
 use crate::select::{all_true, Request, Select};
 use crate::{
-    group_vars, parse_srj, Capability, FedError, FederatedSource, Interface, InterpError, Relation,
-    ScatterPool, Solution, SolutionSink, SolutionStream, SourceResolver, StreamOptions,
-    StreamingJoin, SubQuery,
+    group_vars, parse_srj, Capability, FedError, FederatedSource, FilterClass, Interface,
+    InterpError, Relation, ScatterPool, Solution, SolutionSink, SolutionStream, SourceResolver,
+    StreamOptions, StreamingJoin, SubQuery,
 };
-use oxrdf::Term as RdfTerm;
-use spargebra::algebra::{Expression, Function};
+use oxrdf::{Literal, Term as RdfTerm, Variable};
+use spargebra::algebra::{Expression, Function, GraphPattern as G};
+use spargebra::{Query, SparqlParser};
 use sparq_fedplan::{
     plan_bgp, JoinAlgo, JoinNode, PatternSources, PlanOptions, SourceDescriptor, Term,
     TriplePattern,
@@ -138,6 +142,7 @@ impl Select {
                 joined: asked_too
                     .flat_map(|i| self.scope.and(pattern_vars(&self.bgp.patterns[i])))
                     .collect(),
+                whole: cap.pushable_filters != FilterClass::Full,
                 block: if fragment { 0 } else { bind_block_size(cap) },
                 ask: if fragment {
                     Ask::Fragment(first.clone())
@@ -262,7 +267,7 @@ impl Kept {
 /// `seed` as in [`Select::stream_from`]. A solution that several sources give counts once. A
 /// `VALUES` block with keys goes into each `place` of the query. The blank nodes of the source
 /// `own` keep their names, and `scope` says where to put what turns up. With `apart`, two sources
-/// never have the same solution.
+/// never have the same solution. With `whole`, all solutions of a source must come in one answer.
 #[cfg(feature = "federate")]
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn ask_each(
@@ -274,6 +279,7 @@ pub(crate) fn ask_each(
     place: String,
     rows: f64,
     apart: bool,
+    whole: bool,
     opts: &StreamOptions,
 ) -> Answers {
     let arm = |&(index, source, cap): &(usize, &Source, &Capability)| Arm {
@@ -288,6 +294,7 @@ pub(crate) fn ask_each(
         plain: None,
         source: Arc::clone(source),
         joined: Vec::new(),
+        whole: whole || cap.pushable_filters != FilterClass::Full,
         block: bind_block_size(cap),
         ask: Ask::Sparql(sub.clone(), Some(place.clone())),
     };
@@ -398,6 +405,8 @@ struct Arm {
     /// The variables of the patterns that this source gets in other requests.
     joined: Vec<String>,
     ask: Ask,
+    /// Whether the solutions can't be asked for in parts, except by keys.
+    whole: bool,
     /// The largest `VALUES` block for this source. Zero means that it takes none.
     block: usize,
 }
@@ -409,28 +418,97 @@ enum Ask {
     Fragment(TriplePattern),
 }
 
+/// How often an answer is divided by a further digit, if a source doesn't return all of it.
+const DIGITS: usize = 2;
+
 impl Arm {
-    fn fetch(&self, values: &str, vars: &[String]) -> Result<Relation, FedError> {
+    /// Ask for the solutions with these keys, or for all if there are none, and pass them on
+    /// until `send` returns false. The result is what `send` returned last.
+    ///
+    /// If the source limits the number of solutions, it is asked for one half of the keys and
+    /// then for the other.
+    fn fetch(
+        &self,
+        key: &[String],
+        keys: &[Vec<Term>],
+        vars: &[String],
+        send: &mut dyn FnMut(Relation) -> bool,
+    ) -> Result<bool, FedError> {
+        // Without a block the source returns more than needed, never less.
+        let values = (!keys.is_empty()).then(|| render_values_block(key, keys).ok()).flatten();
         // Only variables come before the first brace.
-        let with_values = |text: &str| match values {
-            "" => text.to_owned(),
-            values => text.replacen('{', &format!("{{ {values}"), 1),
+        let with_values = |text: &str| match &values {
+            None => text.to_owned(),
+            Some(values) => text.replacen('{', &format!("{{ {values}"), 1),
         };
         let text = match &self.ask {
             Ask::Fragment(tp) => format!("{tp:?}"),
             Ask::Sparql(sub, None) => with_values(&sub.sparql),
             Ask::Sparql(sub, Some(place)) if place.is_empty() => sub.sparql.clone(),
-            Ask::Sparql(sub, Some(place)) => sub.sparql.replace(place, values),
+            Ask::Sparql(sub, Some(place)) => {
+                sub.sparql.replace(place, values.as_deref().unwrap_or_default())
+            }
         };
+        let plain = self.plain.as_deref().map(with_values);
+        match self.answer(&text, plain.as_deref(), vars) {
+            Err(FedError::Cut(_)) if values.is_some() && keys.len() > 1 => {
+                let (some, others) = keys.split_at(keys.len() / 2);
+                Ok(self.fetch(key, some, vars, send)? && self.fetch(key, others, vars, send)?)
+            }
+            Err(FedError::Cut(e)) => self.divide(&text, "", e, vars, send),
+            answer => Ok(send(answer?)),
+        }
+    }
+
+    /// Ask for the solutions of this request in 16 parts, each with another next digit in the
+    /// hash of the solution after `start`. `cut` says why.
+    fn divide(
+        &self,
+        text: &str,
+        start: &str,
+        cut: String,
+        vars: &[String],
+        send: &mut dyn FnMut(Relation) -> bool,
+    ) -> Result<bool, FedError> {
+        for digit in "0123456789abcdef".chars() {
+            let start = format!("{start}{digit}");
+            let part = match &self.ask {
+                Ask::Sparql(sub, _) if !self.whole && start.len() <= DIGITS => {
+                    part(text, &sub.project, &start)
+                }
+                _ => None,
+            };
+            let Some(part) = part else {
+                // This is a failure of the source, like any other.
+                let failed = self.source.request(Box::new(|| Err(FedError::Cut(cut))))?;
+                return Ok(send(failed));
+            };
+            let more = match self.answer(&part, None, vars) {
+                Err(FedError::Cut(cut)) => self.divide(text, &start, cut, vars, send)?,
+                answer => send(answer?),
+            };
+            if !more {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
+    /// The solutions of one request, which are also those of `plain` without blank nodes.
+    fn answer(
+        &self,
+        text: &str,
+        plain: Option<&str>,
+        vars: &[String],
+    ) -> Result<Relation, FedError> {
         let store = self.kept.as_ref().filter(|_| !self.own);
         let kept = |text: &str| store?.get(self.index, text);
-        let at_hand = self.plain.as_deref().and_then(|plain| kept(&with_values(plain)));
-        let mut answer = match at_hand.or_else(|| kept(&text)) {
+        let mut answer = match plain.and_then(kept).or_else(|| kept(text)) {
             Some(answer) => answer,
             None => {
-                let answer = self.ask(&text)?;
+                let answer = self.ask(text)?;
                 if let Some(store) = store {
-                    store.put(self.index, &text, &answer);
+                    store.put(self.index, text, &answer);
                 }
                 answer
             }
@@ -475,21 +553,56 @@ impl Arm {
     /// Send a request with this text.
     fn ask(&self, text: &str) -> Result<Relation, FedError> {
         let source = Arc::clone(&self.source);
-        self.source.request(match &self.ask {
-            Ask::Fragment(tp) => {
-                let tp = tp.clone();
-                Box::new(move || fetch_leaf_relation(source.as_ref(), &tp).map_err(failure))
+        let Ask::Sparql(sub, _) = &self.ask else {
+            let Ask::Fragment(tp) = &self.ask else { unreachable!() };
+            let tp = tp.clone();
+            let read = move || fetch_leaf_relation(source.as_ref(), &tp).map_err(failure);
+            return self.source.request(Box::new(read));
+        };
+        let (sparql, project) = (text.to_owned(), sub.project.clone());
+        let sub = SubQuery { sparql, project };
+        // The source hasn't failed yet if it only wants smaller requests.
+        let (sender, cut) = std::sync::mpsc::channel();
+        let answer = self.source.request(Box::new(move || match source.execute(&sub) {
+            Err(FedError::Cut(e)) => {
+                // Nobody listens any more after a deadline.
+                let _ = sender.send(e);
+                Ok(Relation::default())
             }
-            Ask::Sparql(sub, _) => {
-                let (sparql, project) = (text.to_owned(), sub.project.clone());
-                let sub = SubQuery { sparql, project };
-                Box::new(move || {
-                    let body = source.execute(&sub)?;
-                    parse_srj(&body).map_err(|e| failure(InterpError::BadSrj(e)))
-                })
-            }
-        })
+            body => parse_srj(&body?).map_err(|e| failure(InterpError::BadSrj(e))),
+        }))?;
+        match cut.try_recv() {
+            Ok(e) => Err(FedError::Cut(e)),
+            Err(_) => Ok(answer),
+        }
     }
+}
+
+/// The part of the solutions of `query` whose hash starts with these digits. Equal solutions are
+/// in the same part, whatever order the source has them in.
+fn part(query: &str, vars: &[String], digits: &str) -> Option<String> {
+    let Ok(Query::Select { dataset, pattern, base_iri }) = SparqlParser::new().parse_query(query)
+    else {
+        return None;
+    };
+    if vars.is_empty() || matches!(pattern, G::Slice { .. }) {
+        return None;
+    }
+    let text = |s: &str| Expression::Literal(Literal::new_simple_literal(s));
+    let vars: Vec<_> = vars.iter().map(Variable::new_unchecked).collect();
+    // A blank node has no text, and a variable can be without a value.
+    let value = |v: &Variable| {
+        let name = Expression::FunctionCall(Function::Str, vec![v.clone().into()]);
+        Expression::Coalesce(vec![name, text("")])
+    };
+    let all = Expression::FunctionCall(Function::Concat, vars.iter().map(value).collect());
+    let hash = Expression::FunctionCall(Function::Md5, vec![all]);
+    let expr = Expression::FunctionCall(Function::StrStarts, vec![hash, text(digits)]);
+    let pattern = G::Project {
+        inner: Box::new(G::Filter { expr, inner: Box::new(pattern) }),
+        variables: vars,
+    };
+    Some(Query::Select { dataset, pattern, base_iri }.to_string())
 }
 
 fn failure(e: InterpError) -> FedError {
@@ -528,20 +641,12 @@ fn scan(leaf: Leaf, pool: &ScatterPool, opts: &StreamOptions) -> SolutionStream 
             if !sink.is_read() {
                 return;
             }
-            match arm.fetch("", &vars) {
-                Ok(answer) => {
-                    for row in answer.rows {
-                        if !merged.first(&row) {
-                            continue;
-                        }
-                        if !sink.emit(Solution::new(vars.clone(), row)) {
-                            return;
-                        }
-                    }
-                }
-                Err(e) => {
-                    sink.emit_err(e);
-                }
+            let mut rows = |answer: Relation| {
+                let mut rows = answer.rows.into_iter().filter(|row| merged.first(row));
+                rows.all(|row| sink.emit(Solution::new(vars.clone(), row)))
+            };
+            if let Err(e) = arm.fetch(&[], &[], &vars, &mut rows) {
+                sink.emit_err(e);
             }
         });
     }
@@ -573,17 +678,16 @@ fn bind_join(
         // The source in this process is asked once for everything.
         let mut local: HashMap<Vec<Option<RdfTerm>>, Vec<Vec<Option<RdfTerm>>>> = HashMap::new();
         if let Some(own) = own {
-            match own.fetch("", &leaf.vars) {
-                Ok(answer) => {
-                    for row in answer.rows {
-                        let k = rel_row_project(&answer.vars, &row, &key);
-                        local.entry(k).or_default().push(row);
-                    }
+            let mut keep = |answer: Relation| {
+                for row in answer.rows {
+                    let k = rel_row_project(&answer.vars, &row, &key);
+                    local.entry(k).or_default().push(row);
                 }
-                Err(e) => {
-                    sink.emit_err(e);
-                    return;
-                }
+                true
+            };
+            if let Err(e) = own.fetch(&[], &[], &leaf.vars, &mut keep) {
+                sink.emit_err(e);
+                return;
             }
         }
         // Its own pool: these jobs wait for the reader of `out`, which may itself be a bind join.
@@ -603,15 +707,10 @@ fn bind_join(
             // A blank node only has a name in this process.
             let named = |k: &&Vec<Option<RdfTerm>>| !k.iter().flatten().any(has_blank);
             let keys: Vec<_> = keys.iter().filter(named).collect();
-            let (arms, block) = if keys.is_empty() {
-                (0, String::new())
-            } else {
-                // Without a block the source returns more than needed, never less.
-                let keys: Option<Vec<Vec<Term>>> = keys.into_iter().map(|k| values(k)).collect();
-                let block = keys.and_then(|keys| render_values_block(&key, &keys).ok());
-                (leaf.arms.len(), block.unwrap_or_default())
-            };
-            let shared = Arc::new((left, block, merged));
+            let arms = if keys.is_empty() { 0 } else { leaf.arms.len() };
+            // If one can't be written, the sources are asked for everything.
+            let keys: Option<Vec<Vec<Term>>> = keys.into_iter().map(|k| values(k)).collect();
+            let shared = Arc::new((left, key.clone(), keys.unwrap_or_default(), merged));
             let send = |sink: &SolutionSink, left: &Relation, answer: &Relation| {
                 let Relation { vars, rows } = natural_join(left, answer);
                 let mut rows = rows.into_iter();
@@ -633,17 +732,16 @@ fn bind_join(
                     if stop.load(Ordering::Relaxed) || !sink.is_read() {
                         return;
                     }
-                    let (left, block, merged) = &*shared;
-                    let read = match leaf.arms[arm].fetch(block, &leaf.vars) {
-                        Ok(mut answer) => {
-                            answer.rows.retain(|row| merged.first(row));
-                            send(&sink, left, &answer)
-                        }
-                        Err(e) => {
-                            sink.emit_err(e);
-                            false
-                        }
+                    let (left, key, keys, merged) = &*shared;
+                    let mut join = |mut answer: Relation| {
+                        answer.rows.retain(|row| merged.first(row));
+                        send(&sink, left, &answer)
                     };
+                    let read = leaf.arms[arm].fetch(key, keys, &leaf.vars, &mut join);
+                    let read = read.unwrap_or_else(|e| {
+                        sink.emit_err(e);
+                        false
+                    });
                     if !read {
                         stop.store(true, Ordering::Relaxed);
                     }
