@@ -387,6 +387,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   pattern, whatever the variable is called, and `BrTpfSource::solutions` returns each match
   once. `encode_bindings_text` takes the pattern as its first argument.
 
+- **sparq-shacl:** an annotation on one constraint, such as
+  `sh:minCount 1 {| sh:severity sh:Info |}`, now works for every kind of constraint. Before,
+  counts, lengths, ranges, patterns, lists, comparisons, `sh:closed`, queries and custom
+  components ignored its severity, its messages and `sh:deactivated true`.
+
 ### Merged changes
 
 - **BREAKING** feat(jsonld): read JSON\-LD in the Solid server and credential code with sparq\-jsonld \(\#7889\) (#7889)
