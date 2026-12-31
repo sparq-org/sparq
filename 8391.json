@@ -1,15 +1,14 @@
 {
  "pr": 8391,
- "sha": "85f81430d9814365700e477b8fc21c02c24f6635",
+ "sha": "b51e62da43e9900342986635c0e862dc14f1c065",
  "title": "fix(shaclc): indent nested shapes, escape control characters in long strings",
  "message": "",
  "thread": "cmsg_01SxfworQBfyevnJT75QXMSGB137HxFwUprtqttjJHRQ6W",
  "joined": "2026-12-31T05:02:47.972904+00:00",
- "hold_from": "2026-12-31T14:06:20.424447+00:00",
+ "hold_from": "2026-12-31T22:48:23.158852+00:00",
  "reruns": 0,
  "built_with": "",
  "fixes_main": "",
- "note": "conflicts with main, resolve it and get the new head reviewed",
- "side_check_ok": "",
- "state": "stuck"
+ "note": "",
+ "side_check_ok": ""
 }
