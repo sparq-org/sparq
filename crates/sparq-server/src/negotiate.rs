@@ -4,8 +4,8 @@
 //! the four W3C result serialisations for SELECT (JSON/XML/CSV/TSV) and the boolean
 //! serialisations for ASK (JSON/XML). The parsing is a pragmatic q-value-aware scan: it
 //! collects acceptable media ranges with their q-values and picks the highest-q supported
-//! format, defaulting to JSON (the engine's native, fastest path) when nothing matches or
-//! the header is absent.
+//! format. An absent or empty header selects JSON. With no acceptable match,
+//! [`negotiate`] falls back to JSON and [`negotiate_or_406`] returns an error.
 
 /// The negotiated SELECT/ASK result format.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -49,11 +49,7 @@ pub enum GraphFormat {
     /// `application/rdf+xml` — RDF/XML. sq-rt6v.
     RdfXml,
     /// `application/ld+json` — JSON-LD 1.1: flattened, or the form the `profile` names.
-    /// sq-oy1f.1. OPT-IN: only a participant in negotiation when the server is
-    /// built with the `jsonld` feature (which links the engine's `serialize-rdf` writer);
-    /// without it the variant does not exist, so `application/ld+json` is unrecognised and
-    /// negotiation never selects it (it falls through to the default, exactly like any other
-    /// unsupported media type).
+    /// Available with `jsonld`, enabled by default.
     #[cfg(feature = "jsonld")]
     JsonLd,
 }
@@ -75,9 +71,8 @@ impl GraphFormat {
     }
 }
 
-/// Negotiates the CONSTRUCT/DESCRIBE + GSP-read graph serialisation from an `Accept` header:
-/// `text/turtle`, `application/n-triples` and — sq-rt6v — `application/rdf+xml`
-/// (q-value aware), default N-Triples.
+/// Chooses N-Triples, Turtle, RDF/XML or, with `jsonld`, JSON-LD by `Accept` weight.
+/// Falls back to N-Triples if no format matches.
 pub fn negotiate_graph(accept: Option<&str>) -> GraphFormat {
     negotiate_graph_or_406(accept).unwrap_or(GraphFormat::NTriples)
 }
@@ -85,10 +80,11 @@ pub fn negotiate_graph(accept: Option<&str>) -> GraphFormat {
 /// Negotiates the CONSTRUCT/DESCRIBE + GSP-read graph serialisation with Oxigraph-parity
 /// strictness (sq-406acc) — the RDF-graph analogue of [`negotiate_or_406`].
 ///
-/// Returns `Ok(format)` when a supported RDF media type (or a wildcard) is named, or when the
-/// `Accept` header is ABSENT / empty (the permitted N-Triples default); returns
-/// `Err(`[`NotAcceptable`]`)` when the header is PRESENT and non-empty but names no supported
-/// RDF media type and no wildcard, which the HTTP layer maps to `406 Not Acceptable`.
+/// An absent or empty header defaults to N-Triples, as does the `*/*` range.
+///
+/// # Errors
+/// Returns [`NotAcceptable`] for a nonempty header with no supported positive-weight
+/// range. The only supported wildcard is `*/*`.
 pub fn negotiate_graph_or_406(accept: Option<&str>) -> Result<GraphFormat, NotAcceptable> {
     choose_format(accept, GraphFormat::NTriples, |media| match media {
         "application/n-triples" => Some((GraphFormat::NTriples, 2)),
@@ -103,12 +99,8 @@ pub fn negotiate_graph_or_406(accept: Option<&str>) -> Result<GraphFormat, NotAc
     })
 }
 
-/// A present-but-unsatisfiable `Accept` header — the HTTP layer maps this to `406 Not
-/// Acceptable`. sq-406acc: returned only by the `*_or_406` negotiators when an
-/// `Accept` header is PRESENT and non-empty yet names no supported media range and no wildcard.
-/// An absent / empty / `*/*` `Accept` is NEVER a `NotAcceptable` (the W3C SPARQL Protocol
-/// permits a default representation when `Accept` is absent), so the existing default-to-JSON /
-/// default-to-N-Triples behaviour is preserved in those cases.
+/// A nonempty `Accept` header with no supported range of positive weight.
+/// The HTTP layer maps this to `406 Not Acceptable`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct NotAcceptable;
 
@@ -123,14 +115,11 @@ pub fn negotiate(accept: Option<&str>) -> Format {
 
 /// Negotiates the SELECT/ASK result format with Oxigraph-parity strictness (sq-406acc).
 ///
-/// Returns:
-/// * `Ok(format)` — a usable format was selected: either an explicitly-named supported type,
-///   the wildcard `*/*` (or any matchable range), OR the JSON default when the `Accept` header
-///   is ABSENT / empty (the W3C SPARQL Protocol permits a default representation when `Accept`
-///   is absent — so an absent header is never a 406).
-/// * `Err(`[`NotAcceptable`]`)` — the `Accept` header is PRESENT and non-empty but names NO
-///   supported solution media type and NO wildcard, so the server cannot honour it. The HTTP
-///   layer turns this into a `406 Not Acceptable`, matching Oxigraph (w3c/sparql-protocol#40).
+/// An absent or empty header defaults to JSON, as does the `*/*` range.
+///
+/// # Errors
+/// Returns [`NotAcceptable`] if a nonempty header has no supported positive-weight
+/// range. The only supported wildcard is `*/*`.
 ///
 /// The selection logic (q-values, specificity, `q=0` rejection) is identical to [`negotiate`];
 /// the only difference is that a present-but-unsatisfiable header is reported as an error

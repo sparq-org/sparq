@@ -53,9 +53,8 @@ pub type AggFn = Arc<dyn Fn(&[Option<Term>]) -> Result<Option<Term>, String> + S
 
 /// A map from aggregate-function IRIs to [`AggFn`]s, consulted by the evaluator
 /// for `AggregateFunction::Custom` IRIs in a `GROUP BY`. Installed per query by
-/// [`query_with_aggregates`] / [`with_aggregates`]; the registry-free entry
-/// points never consult it, so an undeclared custom aggregate stays a parse
-/// error there (the parser does not know the IRI is an aggregate).
+/// [`query_with_aggregates`] / [`with_aggregates`]. Only the former also declares
+/// aggregate IRIs to the parser.
 ///
 /// Cloning is cheap (the aggregates are `Arc`-shared), so a long-lived registry
 /// can be built once and reused across queries and threads.
@@ -74,12 +73,8 @@ impl CustomAggregateRegistry {
     /// projection over a `GROUP BY` — and what the parser is told to treat as an
     /// aggregate rather than a scalar function.
     ///
-    /// (sq-fldo) `DISTINCT` is honoured by the ENGINE, not the
-    /// closure: `<iri>(DISTINCT ?x)` de-duplicates the materialised member
-    /// multiset (by `Option<Term>` equality, so two unbound members collapse to
-    /// one) before `f` is called, matching the built-in `COUNT(DISTINCT ?x)` /
-    /// `SUM(DISTINCT ?x)` semantics. `f` therefore always folds an already-
-    /// de-duplicated slice and never has to implement DISTINCT itself.
+    /// With `DISTINCT`, the engine keeps the first occurrence of each `Option<Term>`
+    /// including at most one unbound member. Otherwise repeated values are preserved.
     pub fn register(
         &mut self,
         iri: impl Into<String>,

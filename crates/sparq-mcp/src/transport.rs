@@ -1,12 +1,7 @@
 //! The stdio transport — the standard MCP transport.
 //!
-//! (sq-0z43i, gh #909) MCP's stdio transport is line-delimited JSON-RPC:
-//! the client writes one JSON object per line to the server's stdin and reads one
-//! JSON object per line from its stdout. This module is a thin blocking loop over
-//! [`McpServer::handle_message`] — it owns no protocol logic, so the dispatch core is
-//! tested directly without spawning a process. Gated behind the `stdio` feature (it
-//! is the only part of the crate that touches I/O); it uses only `std::io`, so it
-//! pulls no dependency.
+//! Each line carries a JSON-RPC object or batch array. The blocking loop calls
+//! [`McpServer::handle_message`] and requires the `stdio` feature.
 
 use std::io::{self, BufRead, Write};
 
@@ -18,14 +13,16 @@ use crate::server::McpServer;
 /// dispatches each through `server`, and writes each response as a single line to
 /// `writer` (flushing after every response so the client sees it promptly).
 ///
-/// Returns when `reader` reaches EOF (the client closed the connection) or on the
-/// first write/read I/O error. Blank lines are skipped; a line that is not valid
-/// JSON-RPC produces an error response (per JSON-RPC), it does not stop the loop.
+/// Returns `Ok(())` at EOF. Skips blank lines and replies to malformed JSON-RPC
+/// without stopping.
+///
+/// # Errors
+///
+/// Returns an error on I/O failure or invalid UTF-8 in a line within the byte cap.
 ///
 /// A line longer than the server's
 /// [`max_request_bytes`](crate::ServerConfig::max_request_bytes) is answered with an
-/// `INVALID_REQUEST` error (id `null`) and skipped; its bytes are consumed as they
-/// arrive and never accumulated, so memory stays bounded by the cap. (gh #6051)
+/// `INVALID_REQUEST` error (id `null`) and skipped. The cap excludes the final `\n`.
 pub fn serve<R: BufRead, W: Write>(
     server: &mut McpServer,
     mut reader: R,

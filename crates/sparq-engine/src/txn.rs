@@ -1,5 +1,4 @@
-//! [OPUS-4.8] (sq-it1x) MVCC / ACID multi-statement transaction isolation — OPT-IN
-//! (`txn` feature), built on the engine's existing copy-on-write delta-overlay substrate.
+//! Multi-statement snapshot isolation with the opt-in `txn` feature.
 //!
 //! # Model
 //!
@@ -11,39 +10,35 @@
 //!   [`Graph`] published behind a lock, tagged with a monotonically increasing `u64`
 //!   commit version.
 //! * A **read transaction** ([`ReadTxn`], from [`TransactionManager::begin_read`]) holds a
-//!   cheap point-in-time [`GraphSnapshot`] of the generation that was committed when it
-//!   began. It reads a consistent state and is *immune to any later commit* — that is the
-//!   isolation guarantee. Snapshots are `O(pending delta)` (the immutable indexes / frozen
-//!   dictionary are `Arc`-shared by [`Graph::fork`]), never `O(triples)`.
+//!   point-in-time [`GraphSnapshot`] of the generation committed when it began.
+//!   Later commits leave it unchanged. [`Graph::fork`] shares indexes and frozen
+//!   dictionaries but copies a flat dictionary and its caches.
 //! * A **write transaction** ([`WriteTxn`], from [`TransactionManager::begin_write`]) forks
 //!   the committed generation into a *private working copy*, captures the base version, and
 //!   applies SPARQL `UPDATE` statements to that fork — so it has read-your-own-writes while
 //!   staying invisible to everyone else. [`WriteTxn::commit`] then, under the manager lock,
 //!   checks the **first-committer-wins** rule: if any *other* writer has committed since this
 //!   txn began *and its write set overlaps this txn's write set*, the commit is rejected with
-//!   [`CommitError::Conflict`] and the whole body is discarded (atomic rollback). Otherwise the
-//!   working copy becomes the new committed generation and the version advances.
+//!   [`CommitError::Conflict`]. Disjoint writes are replayed on the latest generation
+//!   if needed. Empty write sets leave the version unchanged.
 //!
-//! # ACID
+//! # Transaction guarantees
 //!
 //! * **Atomicity** — a `WriteTxn` body is applied to a private fork and only swapped into the
 //!   committed slot on success; on conflict (or `rollback`/drop) nothing is published.
 //! * **Consistency** — every transaction reads one committed snapshot; a writer evaluates its
 //!   `WHERE` clauses against (and only against) its own fork of that snapshot.
-//! * **Isolation** — snapshot isolation: readers never block writers or vice versa, and a
-//!   reader's view never changes underneath it.
-//! * **Durability** — inherited from the underlying [`Graph`]: a directory-backed graph
-//!   committed into the manager carries its WAL, so the published generation's deltas are
-//!   fsync'd by [`Graph::apply_delta`] as the working copy is built. (The in-memory manager is
-//!   non-durable by construction — like the rest of the in-memory engine.)
+//! * **Isolation** — beginning a transaction and publishing a commit take the manager lock.
+//!   An existing reader keeps its snapshot without holding that lock.
+//! * **Durability** — commits are in memory. [`Graph::fork`] drops the write-ahead log
+//!   even when the original graph is directory-backed.
 //!
 //! # When SI is enough
 //!
 //! For a *single-writer* store (one in-flight `WriteTxn` at a time — the common SPARQL-endpoint
-//! shape) snapshot isolation **is** serializability, so the conflict check never fires and the
-//! cost is one fork + one swap per commit. The OCC check exists to keep *concurrent* writers
-//! safe: it rejects the classic lost-update / write-write race rather than silently dropping one
-//! writer's effect. SI's residual anomaly (write skew) requires two concurrent read-*write*
+//! shape) the conflict check never fires. A writer forks the graph on entry and stages
+//! each request on a further fork. Concurrent writers with overlapping write sets
+//! conflict at commit. Write skew requires two concurrent read-write
 //! transactions whose write sets are disjoint but whose invariants overlap; this module does not
 //! add the full SSI apparatus (it is dead weight for the single-writer case the design targets).
 
@@ -197,8 +192,8 @@ struct State {
 
 /// An MVCC transaction manager over a single logical [`Graph`].
 ///
-/// Cheap to share across threads (`Arc<Mutex<…>>` internally); clone the [`Arc`] you wrap it in,
-/// or pass `&TransactionManager`. See the [module docs](self) for the isolation model.
+/// Share the manager through an [`Arc`] or pass `&TransactionManager`.
+/// A mutex protects the committed generation and conflict history.
 pub struct TransactionManager {
     state: Mutex<State>,
 }
@@ -207,9 +202,8 @@ impl TransactionManager {
     /// Creates a manager whose initial committed generation is `graph` (committed version 0).
     ///
     /// The graph is taken by value and becomes the immutable base of generation 0; readers and
-    /// writers fork/snapshot it copy-on-write. For DURABILITY, pass a directory-backed graph
-    /// (opened from disk, under sparq-core's `mmap` feature) — its WAL travels with the published
-    /// generations. Such a graph opens its named graphs on first access, and a transaction begins
+    /// writers fork it on demand. Commits do not persist to the original directory.
+    /// A directory-backed graph opens named graphs on first access. A transaction begins
     /// on a snapshot of all of them, so beginning one panics if a named graph cannot be opened:
     /// call [`Graph::open_all_named`] first to get that as an error.
     pub fn new(graph: Graph) -> TransactionManager {
@@ -233,12 +227,18 @@ impl TransactionManager {
     /// A read-only, point-in-time snapshot of the *current* committed generation — the same
     /// state a [`begin_read`](Self::begin_read) transaction would see, without the version
     /// bookkeeping. Immutable and immune to later commits.
+    ///
+    /// # Panics
+    /// Panics if a named graph cannot be opened.
     pub fn snapshot(&self) -> GraphSnapshot {
         self.lock().graph.snapshot()
     }
 
     /// Begins a snapshot-isolation **read** transaction over the current committed generation.
     /// Its view is fixed at begin time and unaffected by any later commit.
+    ///
+    /// # Panics
+    /// Panics if a named graph cannot be opened.
     pub fn begin_read(&self) -> ReadTxn {
         let st = self.lock();
         ReadTxn { snapshot: st.graph.snapshot(), version: st.version }
@@ -247,6 +247,9 @@ impl TransactionManager {
     /// Begins a **write** transaction: forks the current committed generation into a private
     /// working copy and records the base version. Apply statements with [`WriteTxn::update`],
     /// then [`WriteTxn::commit`] (first-committer-wins) or [`WriteTxn::rollback`] (discard).
+    ///
+    /// # Panics
+    /// Panics if a named graph cannot be opened.
     pub fn begin_write(&self) -> WriteTxn<'_> {
         let mut st = self.lock();
         let base_version = st.version;
@@ -265,9 +268,8 @@ impl TransactionManager {
 
     /// Consumes the manager, returning the current committed generation as an owned [`Graph`].
     ///
-    /// Any outstanding [`ReadTxn`]/[`WriteTxn`] borrow `&self`, so they must have ended (or never
-    /// existed) for this to be callable. If another `Arc` clone of the committed generation is
-    /// still alive (e.g. a leaked snapshot), the graph is cloned out via a fork.
+    /// An outstanding [`WriteTxn`] borrows the manager. A [`ReadTxn`] owns its snapshot
+    /// and can outlive the manager.
     pub fn into_inner(self) -> Graph {
         let state = self.state.into_inner().unwrap_or_else(|e| e.into_inner());
         Arc::try_unwrap(state.graph).unwrap_or_else(|arc| arc.fork())
@@ -352,9 +354,8 @@ impl WriteTxn<'_> {
     /// failing operation leaves the working copy unchanged), recording the *resolved* write set
     /// for commit-time conflict detection.
     ///
-    /// The whole request body is applied through the engine's request-atomic in-place path, so a
-    /// later operation that fails rolls THIS statement back without affecting earlier committed
-    /// statements in the same transaction.
+    /// Each request runs on a separate fork. A failed request leaves earlier successful
+    /// requests in the same transaction intact.
     pub fn update(&mut self, sparql: &str) -> Result<(), String> {
         self.update_with_budget(sparql, &QueryBudget::unlimited())
     }
@@ -376,12 +377,12 @@ impl WriteTxn<'_> {
         Ok(())
     }
 
-    /// Commits the transaction (first-committer-wins). Returns the new committed version on
-    /// success, or [`CommitError::Conflict`] if a concurrent writer committed an overlapping
-    /// write set since this transaction began (in which case the whole body is discarded).
+    /// Returns the committed version. An empty write set publishes nothing and leaves
+    /// it unchanged. A request containing only `CREATE GRAPH` has an empty write set.
     ///
-    /// An *empty* write set (no data-touching statement) always commits and never conflicts; if
-    /// nothing was published the version is unchanged.
+    /// # Errors
+    /// Returns [`CommitError::Conflict`] for an overlapping concurrent write or if replay
+    /// on the latest generation fails. Both discard the transaction.
     pub fn commit(mut self) -> Result<u64, CommitError> {
         let working = self.working.take().expect("write txn already finished");
         self.finished = true;
@@ -463,10 +464,8 @@ impl Drop for WriteTxn<'_> {
 /// Why a [`WriteTxn::commit`] failed.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CommitError {
-    /// A concurrent writer committed an overlapping write set since this transaction began
-    /// (first-committer-wins). The transaction's body has been fully discarded; the caller may
-    /// retry against the new committed state. `base` is the version this txn forked from;
-    /// `current` is the committed version it lost the race to.
+    /// A concurrent commit overlapped this write set or replay on the new generation
+    /// failed. `base` is the original version and `current` is the version at commit time.
     Conflict { base: u64, current: u64 },
 }
 
@@ -486,9 +485,7 @@ impl std::error::Error for CommitError {}
 /// Why [`execute_txn_with_retry`] gave up without committing.
 #[derive(Debug)]
 pub enum RetryError {
-    /// The closure's SPARQL update failed (parse error or a failing operation). This is
-    /// never retried — retry only applies to a commit-time [`CommitError::Conflict`], not
-    /// to a broken update, which would fail identically on every attempt.
+    /// The closure returned an error. The attempt is rolled back without retrying.
     Update(String),
     /// Every attempt hit [`CommitError::Conflict`]; `last` is the most recent one.
     Exhausted { attempts: u32, last: CommitError },
@@ -518,8 +515,8 @@ impl std::error::Error for RetryError {}
 ///
 /// `backoff(attempt)` is called before every retry (`attempt` is the 1-indexed number of
 /// the attempt about to run, so it is never called before the first) and its return value
-/// is passed to `std::thread::sleep`. Pass [`decorrelated_jitter_backoff`] for production
-/// use, or `|_| std::time::Duration::ZERO` in tests.
+/// is passed to `std::thread::sleep`. Pass the closure returned by
+/// [`decorrelated_jitter_backoff`] or use `|_| std::time::Duration::ZERO` in tests.
 ///
 /// Per the job-queue coordination guidance this helper exists for (claim-style updates
 /// against a single-sequenced-writer store): prefer claiming **one row per transaction**
@@ -528,7 +525,7 @@ impl std::error::Error for RetryError {}
 /// across callers further reduces repeat collisions on the same hot row.
 ///
 /// # Panics
-/// Panics if `max_attempts` is 0 (there must be at least one attempt).
+/// Panics if `max_attempts` is zero or a named graph cannot be opened.
 pub fn execute_txn_with_retry<F>(
     manager: &TransactionManager,
     max_attempts: u32,

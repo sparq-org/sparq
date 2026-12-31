@@ -1,11 +1,7 @@
 //! The minimal, dependency-free JSON value model (`Json` AST).
 //!
-//! (sq-oy1f.23) Moved **verbatim** out of `sparq-engine`'s JSON-LD writer
-//! (`serialize/compact.rs`) so the whole document-level JSON-LD 1.1 pipeline can share one
-//! JSON value type without pulling in `serde_json`. The move is behaviour-neutral: the
-//! engine re-exports this type at its old path (`sparq_engine::serialize::compact::Json`,
-//! aliased `JsonLdValue`), so its writer and every downstream consumer keep compiling and
-//! emitting byte-identical output.
+//! With `serialize-rdf`, the engine re-exports this type as
+//! `sparq_engine::serialize::JsonLdValue`.
 //!
 //! Object members preserve **insertion order** (the writer is order-deterministic), so an
 //! object is a `Vec<(String, Json)>` rather than a hash map.
@@ -19,7 +15,7 @@ use std::fmt::Write as _;
 pub enum Json {
     /// A JSON string.
     Str(String),
-    /// A pre-rendered JSON scalar token (`true`, `false`, a number). Stored verbatim so
+    /// A pre-rendered JSON scalar token (`null`, `true`, `false`, a number). Stored verbatim so
     /// the writer's lossless native-coercion text is preserved byte-for-byte.
     Raw(String),
     /// A JSON array.
@@ -184,7 +180,7 @@ impl Json {
         matches!(self, Json::Obj(_))
     }
 
-    /// Serialises this value as canonical minified JSON into `out`.
+    /// Appends minified JSON to `out`, preserving object order and raw scalar text.
     pub fn write(&self, out: &mut String) {
         match self {
             Json::Str(s) => write_string(s, out),

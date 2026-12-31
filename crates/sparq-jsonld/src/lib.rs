@@ -8,11 +8,9 @@
 //! This is the document-level W3C JSON-LD 1.1 program (design record
 //! `research/jsonld-1.1-design.md`). The surface that ships today is:
 //!
-//! - [`json`] — the minimal, dependency-free `Json` AST (moved verbatim out of
-//!   `sparq-engine`'s JSON-LD writer; public API preserved via a re-export shim there),
-//!   plus a small `Json::parse` used to read remote contexts.
-//! - [`error`] — the full JSON-LD 1.1 error-code registry ([`JsonLdErrorCode`]) plus the
-//!   fallible [`JsonLdError`] type every algorithm returns.
+//! - [`json`] — the `Json` tree and parser. With `serialize-rdf`, `sparq-engine`
+//!   re-exports the tree as `serialize::JsonLdValue`.
+//! - [`error`] — JSON-LD error codes and the [`JsonLdError`] returned by fallible operations.
 //! - [`options`] — [`JsonLdOptions`], the processing options honoured across the pipeline.
 //! - [`loader`] — the [`DocumentLoader`] trait, **deny-by-default** via [`NoopLoader`]
 //!   (no ambient network — a remote fetch raises `loading document failed`), plus the
@@ -44,9 +42,8 @@
 //!   including frame matching, value patterns, embedding, defaults, named graphs, and
 //!   framing-specific validation. Its pinned W3C framing lane passes all 92 cases.
 //!
-//! (`sq-ci15w`) Only [`api`] remains a documented facade stub. [`to_rdf::to_rdf`] converts JSON-LD to RDF. The
-//! implemented pipeline is `todo!()`-free; remote input uses the supplied loader,
-//! and HTML/XHTML extraction is behind the default-off `html` feature.
+//! [`api`] lists the document operations, including [`to_rdf::to_rdf`]. Remote input
+//! uses the supplied loader. HTML/XHTML extraction requires the opt-in `html` feature.
 
 // Real, shipped surfaces.
 pub mod context;

@@ -4,9 +4,8 @@
 //! Storing all six orderings (SPO SOP PSO POS OSP OPS) means every triple
 //! pattern is answered by a single contiguous range (binary search on the
 //! bound prefix), and the scan output is sorted by the remaining positions —
-//! which is exactly what merge joins need. M1 holds each permutation as a
-//! sorted `Vec<[Id; 3]>`; later milestones replace these with block-compressed,
-//! optionally memory-mapped columns.
+//! which is exactly what merge joins need. `compact-index` builds only SPO, POS and OSP.
+//! Permutations can be raw or block-compressed, in memory or mapped with `mmap`.
 
 use crate::dict::Id;
 #[cfg(feature = "parallel")]

@@ -40,6 +40,10 @@ impl std::fmt::Debug for JsonLdDocuments {
 
 impl JsonLdDocuments {
     /// Adds the JSON document `text` under `iri`.
+    ///
+    /// # Errors
+    /// Rejects invalid IRIs or JSON before insertion. A duplicate IRI returns an error
+    /// after replacing the previous document.
     pub fn add(&mut self, iri: &str, text: String) -> Result<(), String> {
         oxrdf::NamedNode::new(iri).map_err(|e| format!("'{iri}' is not an absolute IRI: {e}"))?;
         JsonLdValue::parse(&text).map_err(|e| format!("{iri}: {e}"))?;
@@ -168,8 +172,11 @@ enum Document {
 
 impl JsonLdOutput {
     /// The form that `accept` and the request's `Link` headers ask for, given that negotiation
-    /// chose `application/ld+json`. `None` is the default document. The error of a missing,
-    /// ambiguous or unknown context or frame carries the specification's code.
+    /// chose `application/ld+json`. `None` selects the default document.
+    ///
+    /// # Errors
+    /// Rejects ambiguous links and missing, unknown or invalid frame documents.
+    /// A compacted profile's context link is resolved during checking or writing.
     ///
     /// Call [`check`](Self::check) before running the query.
     pub fn negotiate(

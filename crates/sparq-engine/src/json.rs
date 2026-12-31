@@ -78,7 +78,10 @@ pub(crate) fn inline_int_json(s: &mut String, mut v: u32) {
     s.push_str("\",\"datatype\":\"http://www.w3.org/2001/XMLSchema#integer\"}");
 }
 
-/// Serialises a query result to a SPARQL 1.1 JSON results string.
+/// Serialises the result as a SELECT table, even for an ASK result.
+///
+/// # Panics
+/// Panics if a row has a bound cell beyond the end of `r.vars`.
 pub fn to_sparql_json(r: &QueryResult) -> String {
     to_sparql_json_rows(&r.vars, &r.rows)
 }
@@ -90,6 +93,9 @@ pub fn to_sparql_json(r: &QueryResult) -> String {
 /// page a big result into independently-parseable batches (the wasm `SolutionCursor`)
 /// without ever holding the whole result as one JSON string. `to_sparql_json` is the
 /// `rows == r.rows` special case.
+///
+/// # Panics
+/// Panics if a row has a bound cell beyond the end of `vars`.
 pub fn to_sparql_json_rows(vars: &[Variable], rows: &[Vec<Option<Term>>]) -> String {
     let mut s = String::with_capacity(64 + rows.len() * 32);
     s.push_str("{\"head\":{\"vars\":[");

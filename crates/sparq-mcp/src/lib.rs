@@ -12,9 +12,8 @@
 //! - [`jsonrpc`] — the minimal JSON-RPC 2.0 framing the MCP wire format uses.
 //! - [`tools`] — the advertised tool specs (`name` / `description` / `inputSchema`).
 //! - [`resources`] — the MCP **resources** surface (`resources/list` / `resources/read`):
-//!   the served dataset as a VoID descriptor, the default graph, and one resource per
-//!   named graph, each as N-Triples through the same budgeted engine path the
-//!   `construct` tool uses. Read-only; adds no crate to the build. sq-sjey1
+//!   the VoID descriptor, the default graph and each graph with a non-reserved IRI.
+//!   Graph dumps use the `construct` tool's query budget.
 //! - [`prompts`] — the MCP **prompts** surface (`prompts/list` / `prompts/get`): a static
 //!   catalog of canned query prompts (`explore-dataset`, `count-by-class`,
 //!   `class-overview`, `predicate-usage`) over the tools that already exist. An IRI

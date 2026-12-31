@@ -193,9 +193,7 @@ impl RdfQuad {
 ///
 /// `useNativeTypes` and `useRdfType` are §8.1-only options the JSON-LD API attaches
 /// to `fromRdf` invocations; the pipeline-wide options ([`JsonLdOptions`]) do not
-/// carry them, so this dedicated struct models the §8.1 option set (the
-/// [`FromRdfOptions::from_jsonld`] bridge lifts the shared fields — options
-/// *forwarding* across the whole pipeline is bead `sq-oy1f.30`).
+/// carry them. [`FromRdfOptions::from_jsonld`] copies the shared fields.
 #[derive(Clone, Debug, PartialEq)]
 #[non_exhaustive]
 pub struct FromRdfOptions {
@@ -237,8 +235,8 @@ impl Default for FromRdfOptions {
 }
 
 impl FromRdfOptions {
-    /// Lift the shared pipeline options ([`JsonLdOptions`]) into a §8.1 option set;
-    /// the two §8.1-only flags start at their spec defaults (`false`).
+    /// Copies the processing mode, RDF direction and ordering. The remaining flags
+    /// start at `false`.
     pub fn from_jsonld(options: &JsonLdOptions) -> Self {
         FromRdfOptions {
             processing_mode: options.processing_mode,
@@ -375,9 +373,10 @@ impl<V> StrMap<V> for FxMap<String, V> {
 /// §8.1, *Deserialize RDF as JSON-LD*). Returns the expanded document as a
 /// [`Json::Arr`] of node objects (named graphs nest under `@graph`).
 ///
-/// Errors: `invalid JSON literal` (a malformed `rdf:JSON` literal, 1.1 mode only)
-/// and `invalid language-tagged string` (a malformed `rdf:language` value on a
-/// compound literal in `rdfDirection: compound-literal` mode).
+/// # Errors
+/// Rejects malformed `rdf:JSON` literals in 1.1 mode and invalid `rdf:language`
+/// values in compound literals. Cancellation through [`crate::stop_when`] returns
+/// `context overflow`.
 pub fn from_rdf(dataset: &[RdfQuad], options: &FromRdfOptions) -> Result<Json, JsonLdError> {
     // ── Phase 1 (spec steps 1–4): group by graph → subject into node maps, convert
     // objects to value objects, and record rdf:nil usages + referenced-once state. ──

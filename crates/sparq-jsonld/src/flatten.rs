@@ -1,8 +1,7 @@
 //! Flattening Algorithm (JSON-LD 1.1 API §7.1).
 //!
-//! (sq-oy1f.26) Flattening turns a JSON-LD document into a single, deterministic
-//! flat form: one `@graph` array of node objects, each node object labelled and appearing
-//! exactly once, with every value re-parented under its subject (no node nested inside
+//! Flattening produces an array of node objects. Each subject appears once per graph,
+//! with named graphs nested under `@graph` and values grouped by subject (no node nested inside
 //! another node's property — nested nodes become references). It is the normal form the
 //! W3C `flatten` conformance category checks.
 //!
@@ -30,8 +29,8 @@ use crate::options::JsonLdOptions;
 ///
 /// Remote `@context` / `@import` references reachable during the initial expansion are
 /// dereferenced only through `loader` (deny-by-default via
-/// [`NoopLoader`](crate::loader::NoopLoader)). Returns the first spec
-/// [`JsonLdError`] raised by expansion on invalid input.
+/// [`NoopLoader`](crate::loader::NoopLoader)). Returns expansion errors and rejects
+/// conflicting `@index` values for a node in the same graph.
 ///
 /// This is the un-compacted form. The compacted `flatten(input, context)` shape
 /// (`{ "@context": …, "@graph": [ … ] }`) is produced by composing the document-level
@@ -47,8 +46,9 @@ pub fn flatten(
     Ok(flatten_node_map(crate::node_map::try_generate_node_map(&expanded)?))
 }
 
-/// Flatten and optionally compact against `context`, retaining the API's graph envelope.
-/// Property arrays still follow `compact_arrays`; a null context returns expanded output.
+/// Flatten and optionally compact against `context`. Compaction wraps nonempty results
+/// in a graph envelope and respects `compact_arrays`. An absent or null context
+/// returns the expanded array.
 pub fn flatten_with_context(
     input: &Json,
     context: Option<&Json>,
@@ -82,10 +82,9 @@ pub fn flatten_with_context(
 }
 
 /// **Flattening** over an already-expanded document (§7.1 steps 2–5). Splits out so callers
-/// that already hold the expanded form (the conformance lane, `from_rdf`) skip re-expansion.
-/// Returns the flattened expanded array.
-///
-/// (sq-oy1f.26)
+/// that already hold the expanded form can skip re-expansion.
+/// Returns the flattened expanded array. For conflicting `@index` values the first
+/// wins. Use [`flatten()`](fn@flatten) to reject conflicts.
 pub fn flatten_expanded(expanded: &Json) -> Json {
     // §7.1 step 1–2: build the node map from the expanded input.
     flatten_node_map(generate_node_map(expanded))

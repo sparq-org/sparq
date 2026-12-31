@@ -337,8 +337,8 @@ pub struct ServerConfig {
     /// the default [`query_timeout`](Self::query_timeout); an operator behind a flaky network widens
     /// it, a hostile-input operator tightens it.
     pub body_read_timeout: Option<Duration>,
-    /// Maximum SELECT result rows. Exceeding it is an honest 413 refusal (the engine
-    /// aborts evaluation via the row budget), never a silent truncation.
+    /// Additional row budget for SELECT, CONSTRUCT, DESCRIBE and EXPLAIN ANALYZE.
+    /// It can reject intermediate results as well as final output. Default `None`.
     pub max_results: Option<usize>,
     /// (sq-ebii) **Memory cap (coarse).** Upper bound on the row count of any
     /// *materialised intermediate or final* result the engine builds for ONE query, on
@@ -1189,7 +1189,7 @@ impl ServerConfig {
     /// deadline in seconds; `0` disables, default 15),
     /// `SPARQ_BODY_READ_TIMEOUT` (sq-lodb: the slow-body request-body read/idle
     /// deadline in seconds; `0` disables, default 30), `SPARQ_MAX_RESULTS`,
-    /// `SPARQ_MAX_QUERY_ROWS` (sq-ebii: the coarse memory cap; `0` disables) and
+    /// `SPARQ_MAX_QUERY_ROWS` and `SPARQ_MAX_QUERY_BYTES` (`0` disables each cap),
     /// `SPARQ_MAX_DECOMPRESS_RATIO` (sq-ebii: the zip-bomb guard; `0` refuses gzip
     /// bodies) environment variables — plus, with the `time-travel` feature,
     /// `SPARQ_TIME_TRAVEL_GENERATIONS` and `SPARQ_TIME_TRAVEL_MAX_AGE` (seconds;
@@ -1198,12 +1198,8 @@ impl ServerConfig {
     /// sq-4w18). CLI flags override / widen these in `main` (the allowlist is
     /// additive: `--service-allow` / `--service-allow-file` UNION with the env baseline).
     ///
-    /// sq-4w18: returns `Err` (rather than panicking) on a malformed
-    /// `SPARQ_SERVICE_ALLOW` entry. `from_env` is public config API an embedder may
-    /// call, and a panic in a config constructor is a hostile surprise; a `Result`
-    /// (the crate's `Result<_, String>` error style, e.g. `from_sources` / nlq's
-    /// `from_env`) lets the caller surface a clean user-facing message. The valid
-    /// path is byte-for-byte unchanged.
+    /// # Errors
+    /// Returns `Err` for a malformed `SPARQ_SERVICE_ALLOW` or `SPARQ_CORS_ALLOW_ORIGIN` entry.
     pub fn from_env() -> Result<Self, String> {
         let mut cfg = Self::default();
         if let Some(secs) = env_parse::<u64>("SPARQ_QUERY_TIMEOUT") {
@@ -3098,16 +3094,15 @@ impl AppState {
         Self::with_config(graph, ServerConfig::default())
     }
 
-    /// Builds the state, panicking on a durable-persistence open error. Back-compat for the
-    /// in-memory callers (which never set [`ServerConfig::persist_dir`], so it never fails);
-    /// the binary and the persistence tests use [`try_with_config`](Self::try_with_config),
-    /// which surfaces the open error cleanly.
+    /// Builds the state using [`try_with_config`](Self::try_with_config).
+    ///
+    /// # Panics
+    /// Panics on any startup error, including errors in optional services.
     pub fn with_config(graph: Graph, config: ServerConfig) -> Self {
         Self::try_with_config(graph, config).expect("AppState::with_config: durable open failed")
     }
 
-    /// (sq-7cxr, gh-44) Builds the state, returning the durable-persistence open
-    /// error (rather than panicking) so the binary can print a clean message and exit non-zero.
+    /// Builds the state with the configured persistence and optional services.
     ///
     /// PERSISTENCE (`config.persist_dir == Some(dir)`): the on-disk index at `dir` is the
     /// durable source of truth. If `dir` already holds a store, it is OPENED — replaying its
@@ -3117,8 +3112,12 @@ impl AppState {
     /// the `graph` seed is SAVED there and then re-opened so it carries a WAL. The ring is then
     /// seeded from the durable graph's snapshot, and the writer's applier mirrors every
     /// committed batch back to the durable graph (WAL-durable before publish — see
-    /// `ServerApplier::seal`). With `persist_dir == None` this is exactly the historical
-    /// in-memory path (the ring is seeded from `graph`; no durable mirror; never errors).
+    /// `ServerApplier::seal`). Without `persist_dir`, `graph` seeds the ring directly.
+    ///
+    /// # Errors
+    /// Returns an error if the store cannot be opened or created, SHACL guard shapes
+    /// are missing or rejected, or the configured change log, audit sink or templates
+    /// cannot be loaded.
     pub fn try_with_config(graph: Graph, config: ServerConfig) -> Result<Self, String> {
         #[cfg(feature = "shacl")]
         if config.shacl_guard {
@@ -3972,7 +3971,8 @@ impl AppState {
     }
 }
 
-/// Builds the application router for the SPARQL Protocol + GSP-read endpoints, hardened
+/// Builds the application router for SPARQL, Graph Store reads and writes, subscriptions,
+/// admin and monitoring endpoints, and enabled extensions. The router is hardened
 /// with the state's [`ServerConfig`] guards (see [`harden`]).
 pub fn router(state: AppState) -> Router {
     let config = state.config.clone();

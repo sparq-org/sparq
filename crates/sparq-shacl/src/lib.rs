@@ -126,13 +126,12 @@ pub fn validate_with_model(data: &Graph, model: &ShapesModel) -> ValidationRepor
     validate_with_policy(data, model, report::SeverityPolicy::Shacl12)
 }
 
-/// Validates only the given focus `nodes`, as [`validate_with_model`] would:
-/// against every shape whose targets select them. `extra` adds
-/// `(index into [`ShapesModel::shapes`], node)` pairs to check whatever that
-/// shape's own targets are, for a caller that applies a shape by choice.
+/// Checks `nodes` against targeting shapes and shapes linked by `sh:shape`.
+/// Each pair in `extra` adds a shape index and node regardless of targets or
+/// membership in `nodes`. Repeated pairs are checked once.
 ///
-/// This is the cheap form for re-checking one edited resource: constraints run
-/// for these nodes only, though each shape's targets are still enumerated.
+/// # Panics
+/// Panics when evaluating an `extra` index outside [`ShapesModel::shapes`].
 pub fn validate_focus_nodes(
     data: &Graph,
     model: &ShapesModel,
@@ -330,13 +329,11 @@ impl std::fmt::Display for ShaclFailure {
 
 impl std::error::Error for ShaclFailure {}
 
-/// (sq-0mjfd) STRICT validation (W3C SHACL §3.4 failure outcome): like
-/// [`validate`], but returns `Err(ShaclFailure)` when the shapes graph declares
-/// something a conformant processor rejects — a SHACL-SPARQL pre-binding
-/// violation, or (sq-11a) an ill-formed shapes-graph construct
-/// ([`ShapesModel::ill_formed`]). The lenient [`validate`] instead skips such a
-/// construct (its lenient ill-formed-shape policy), so use this when the
-/// distinction matters (e.g. the W3C `mf:result sht:Failure` entries).
+/// Strict validation of `data` against `shapes`. Ordinary violations produce a report.
+///
+/// # Errors
+/// Returns [`ShaclFailure`] for pre-binding violations, ill-formed constructs
+/// or processing failures reported as `sh:failure` during validation.
 pub fn validate_strict(data: &Graph, shapes: &Graph) -> Result<ValidationReport, ShaclFailure> {
     let model = ShapesModel::parse(shapes);
     validate_strict_with_model(data, &model)
@@ -358,11 +355,11 @@ pub fn validate_strict_shacl10(
     validate_strict_with_policy(data, &model, report::SeverityPolicy::Shacl10)
 }
 
-/// (sq-0mjfd) [`validate_strict`] against an already-parsed model: an
-/// `Err` if the model recorded any pre-binding failure
-/// ([`ShapesModel::pre_binding_failures`]) or (sq-11a) any ill-formed
-/// shapes-graph construct ([`ShapesModel::ill_formed`]), else the lenient
-/// validation report.
+/// [`validate_strict`] against an already-parsed model.
+///
+/// # Errors
+/// Rejects recorded pre-binding failures and ill-formed constructs before validation.
+/// Also rejects `sh:failure` diagnostics raised during validation.
 pub fn validate_strict_with_model(
     data: &Graph,
     model: &ShapesModel,

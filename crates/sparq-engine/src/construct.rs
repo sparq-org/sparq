@@ -91,8 +91,8 @@ pub fn construct_prepared_with_budget_detailed(
     }
 }
 
-/// Executes a DESCRIBE query, returning the union of the concise bounded
-/// descriptions (see module docs) of every described resource.
+/// Executes a DESCRIBE query in the active default graph. Returns each outgoing
+/// triple once, following blank-node objects recursively.
 pub fn describe(graph: &Graph, sparql: &str) -> Result<Vec<Triple>, String> {
     describe_with_budget(graph, sparql, &QueryBudget::unlimited())
 }
@@ -152,7 +152,7 @@ pub fn describe_prepared_with_budget_detailed(
 /// Executes a CONSTRUCT *or* DESCRIBE query and returns the resulting RDF graph as a
 /// deduplicated triple list — the form-agnostic producer behind the graph-valued query
 /// forms. CONSTRUCT instantiates its template per WHERE solution; DESCRIBE returns each
-/// described resource's concise bounded description (see module docs). A SELECT/ASK query
+/// described resource's concise bounded description (see [`describe`]). A SELECT/ASK query
 /// is rejected. Callers wanting a serialised string use [`construct_ntriples`].
 pub fn construct_or_describe(graph: &Graph, sparql: &str) -> Result<Vec<Triple>, String> {
     construct_or_describe_with_budget(graph, sparql, &QueryBudget::unlimited())

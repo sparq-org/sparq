@@ -42,12 +42,12 @@
 //! Node expressions use the shared SHACL 1.2 evaluator, including SPARQL
 //! functions and custom named/list-parameter functions.
 //!
-//! Both rule types honour:
+//! All three rule types honour the following properties.
 //!   * **`sh:condition`** (§4.1) — a rule only fires for focus nodes that conform
 //!     to *every* condition shape (evaluated through the existing constraint
 //!     validator: a focus node conforms iff it produces no validation results).
-//!   * **`sh:order`** (§4.1) — rules run in ascending numeric order (default `0`);
-//!     a rule sees the triples inferred by every *earlier* order group.
+//!   * **`sh:order`** (§4.1) — rules run in ascending numeric order (default `0`).
+//!     Each pass reads one snapshot. New triples are visible on the next pass.
 //!   * **`sh:deactivated`** — deactivated rules are ignored.
 //!
 //! ## Execution model & fixpoint
@@ -307,14 +307,13 @@ fn collect_rule_prefixes(g: &GraphView, node: &Term) -> std::sync::Arc<str> {
 /// number of fixpoint iterations actually performed (for diagnostics/tests).
 #[derive(Debug, Clone, Default)]
 pub struct Inference {
-    /// The inferred triples, in stable first-seen order (deduplicated).
+    /// Distinct inferred triples. SHACL-AF keeps first-seen order and may rederive
+    /// asserted triples. SHACL 1.2 returns only new triples, sorted by their string form.
     pub triples: Vec<Triple>,
-    /// Fixpoint iterations performed (1 = the schedule reached a fixpoint after a
-    /// single pass; higher = later passes inferred more before settling).
+    /// Passes performed, including the settling pass. An empty schedule runs none.
     pub iterations: usize,
-    /// True iff the inferred set may be incomplete: the [`MAX_ITERATIONS`] cap was hit
-    /// before a fixpoint (an ill-behaved, non-terminating rule set), or a limit left out
-    /// a part of the shapes graph ([`ShapesModel::is_incomplete`]).
+    /// True when SHACL-AF reaches [`MAX_ITERATIONS`] without settling or a limit
+    /// omitted part of the shapes graph. Check `failures` separately.
     pub capped: bool,
     /// The SPARQL rules that did not run because their query breaks the SHACL-SPARQL
     /// pre-binding rules. The inferred set lacks what they would add.
@@ -420,8 +419,8 @@ fn run_rules(
     }
 }
 
-/// Convenience: the data graph **expanded** with every inferred triple — a fresh
-/// `Graph` of `data ∪ apply_rules(data, shapes)` (the input is not mutated).
+/// Returns a fresh default graph containing the input default graph and inferred
+/// triples. Use [`expand_dataset`] to retain named graphs and inference diagnostics.
 pub fn expand(data: &Graph, shapes: &Graph) -> Graph {
     let inf = apply_rules(data, shapes);
     expand_graph(data, &inf.triples)
@@ -478,12 +477,18 @@ pub struct DatasetExpansion {
 /// (gh-6614) [`apply_rules`] over an explicit [`GraphScope`] of a dataset (a
 /// `Graph` with named graphs). `GraphScope::Default` is equivalent to
 /// [`apply_rules`]. The input is never mutated.
+///
+/// # Panics
+/// Panics if a selected named graph cannot be opened.
 pub fn apply_rules_in_scope(data: &Graph, shapes: &Graph, scope: &GraphScope) -> Inference {
     let model = ShapesModel::parse(shapes);
     apply_rules_in_scope_with_model(data, shapes, &model, scope)
 }
 
-/// (gh-6614) [`apply_rules_in_scope`] against an already-parsed shapes model.
+/// [`apply_rules_in_scope`] against an already-parsed shapes model.
+///
+/// # Panics
+/// Panics if a selected named graph cannot be opened.
 pub fn apply_rules_in_scope_with_model(
     data: &Graph,
     shapes: &Graph,
@@ -505,6 +510,9 @@ pub fn apply_rules_in_scope_with_model(
 /// into `destination` (deduplicated against what that graph already asserts; an
 /// identical triple asserted in another graph is left alone). The input is not
 /// mutated, and the fixpoint diagnostics are returned rather than hidden.
+///
+/// # Panics
+/// Panics if a named graph cannot be opened.
 pub fn expand_dataset(
     data: &Graph,
     shapes: &Graph,

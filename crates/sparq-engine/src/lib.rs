@@ -391,9 +391,9 @@ pub struct QueryBudget {
     ///
     /// Computed strings are bounded even when this is `None`: one string to 64 MiB, a computed
     /// regular expression to 16 KiB, and the strings held at once to 1 GiB (the first 128 bytes
-    /// of each are not counted; repeated constants of a CONSTRUCT template are). A function
-    /// that would cross a bound fails the query with the same `max-bytes` error before it
-    /// allocates the string. Setting `max_bytes` replaces both defaults, up or down.
+    /// of each are not counted, but repeated constants of a CONSTRUCT template are).
+    /// `max_bytes` replaces both string limits. Above 1 GiB it also raises the regular
+    /// expression limit proportionally. Exceeding a limit gives a `max-bytes` error.
     pub max_bytes: Option<usize>,
     /// Inclusive year range for temporal evaluation and construction.
     /// With `None`, canonical date comparisons also support years beyond the
@@ -437,7 +437,7 @@ impl QueryBudget {
         false
     }
 
-    /// The do-nothing budget every non-budgeted entry point uses.
+    /// The default budget. The built-in limits on computed strings still apply.
     pub fn unlimited() -> Self {
         Self::default()
     }
@@ -468,9 +468,8 @@ pub type ExtFn = std::sync::Arc<dyn Fn(&[Term]) -> Result<Term, String> + Send +
 /// A map from function IRIs to [`ExtFn`]s, consulted by the evaluator for
 /// `Function::Custom` IRIs that are not XSD constructor casts (SPARQL 17.6,
 /// extensible value testing). Installed per query by [`query_with_functions`] /
-/// [`with_functions`]; the registry-free entry points never consult it, so they
-/// keep their exact pre-registry behaviour (an unknown custom IRI is a hard
-/// "unsupported SPARQL function" error) and hot-path cost.
+/// [`with_functions`]. Other entry points see the registry inside that scope.
+/// Without a registered implementation, an unknown custom IRI causes a query error.
 ///
 /// Cloning is cheap (the functions are `Arc`-shared), so a long-lived registry can
 /// be built once and reused across queries and threads.
@@ -565,12 +564,22 @@ pub use service_local::{
 /// unwind, so a panicking inner scope never leaves the outer scope's handlers
 /// unregistered.
 ///
-/// ```ignore
+/// ```
+/// use oxrdf::{Literal, Term, Variable};
+/// use sparq_core::Graph;
+/// use sparq_engine::{query, with_local_services, LocalServiceRegistry, LocalServiceRows};
+///
 /// let mut reg = LocalServiceRegistry::new();
 /// reg.register("urn:sparq:local:evens", |_req| {
-///     Ok(LocalServiceRows::new(vec![Variable::new("n")?], rows))
+///     let n = Variable::new("n").map_err(|e| e.to_string())?;
+///     let two = Term::Literal(Literal::from(2));
+///     Ok(LocalServiceRows::new(vec![n], vec![vec![Some(two)]]))
 /// });
-/// with_local_services(&reg, || query(&graph, "SELECT * WHERE { SERVICE <urn:sparq:local:evens> { ?n } }"))
+/// let graph = Graph::load_str("", "turtle")?;
+/// let q = "SELECT * WHERE { SERVICE <urn:sparq:local:evens> { ?n a <urn:Even> } }";
+/// let result = with_local_services(&reg, || query(&graph, q))?;
+/// assert_eq!(result.len(), 1);
+/// # Ok::<(), String>(())
 /// ```
 #[cfg(feature = "service-local")]
 pub fn with_local_services<T>(reg: &LocalServiceRegistry, f: impl FnOnce() -> T) -> T {
@@ -915,10 +924,7 @@ pub struct DatasetView<'g> {
     pub default: DefaultGraphMode,
 }
 
-/// The default graph a [`DatasetView`] exposes. Phase 1 ships these two modes;
-/// a union-of-visible-graphs default is phase 2 (it cannot be zero-copy while
-/// each named sub-`Graph` owns a private dictionary) and the variant will be
-/// added when it is implemented.
+/// The default graph a [`DatasetView`] exposes. Defaults to the store's default graph.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum DefaultGraphMode {
     /// The store's own default graph (today's behaviour).
@@ -1411,12 +1417,13 @@ pub fn set_worker_stack_size(bytes: usize) -> bool {
     }
 }
 
-/// Executes a SPARQL query string against a graph, materialising the solutions.
+/// Materialises SELECT solutions or an ASK answer. ASK has no variables and returns
+/// one empty row for true or no rows for false. Other query forms return an error.
 pub fn query(graph: &Graph, sparql: &str) -> Result<QueryResult, String> {
     query_with_budget(graph, sparql, &QueryBudget::unlimited())
 }
 
-/// [`query`] under a cooperative [`QueryBudget`] (deadline / max result rows).
+/// [`query`] under a cooperative [`QueryBudget`].
 pub fn query_with_budget(graph: &Graph, sparql: &str, budget: &QueryBudget) -> Result<QueryResult, String> {
     query_prepared_with_budget(graph, &PreparedQuery::parse(sparql)?, budget)
 }
@@ -1426,7 +1433,7 @@ pub fn query_prepared(graph: &Graph, prepared: &PreparedQuery) -> Result<QueryRe
     query_prepared_with_budget(graph, prepared, &QueryBudget::unlimited())
 }
 
-/// [`query_prepared`] under a cooperative [`QueryBudget`] (deadline / max result rows).
+/// [`query_prepared`] under a cooperative [`QueryBudget`].
 pub fn query_prepared_with_budget(
     graph: &Graph,
     prepared: &PreparedQuery,
@@ -1513,7 +1520,7 @@ pub fn ask(graph: &Graph, sparql: &str) -> Result<bool, String> {
     ask_with_budget(graph, sparql, &QueryBudget::unlimited())
 }
 
-/// [`ask`] under a cooperative [`QueryBudget`] (deadline / max result rows).
+/// [`ask`] under a cooperative [`QueryBudget`].
 pub fn ask_with_budget(graph: &Graph, sparql: &str, budget: &QueryBudget) -> Result<bool, String> {
     ask_prepared_with_budget(graph, &PreparedQuery::parse(sparql)?, budget)
 }
@@ -1523,7 +1530,7 @@ pub fn ask_prepared(graph: &Graph, prepared: &PreparedQuery) -> Result<bool, Str
     ask_prepared_with_budget(graph, prepared, &QueryBudget::unlimited())
 }
 
-/// [`ask_prepared`] under a cooperative [`QueryBudget`] (deadline / max result rows).
+/// [`ask_prepared`] under a cooperative [`QueryBudget`].
 pub fn ask_prepared_with_budget(graph: &Graph, prepared: &PreparedQuery, budget: &QueryBudget) -> Result<bool, String> {
     let semantics = prepared.resolve_ebv_semantics(budget.ebv_semantics)?;
     let q = prepared.query_for_budget(budget);
@@ -1540,7 +1547,7 @@ pub fn ask_prepared_with_budget(graph: &Graph, prepared: &PreparedQuery, budget:
     })
 }
 
-/// Executes a SELECT and serialises it directly to a SPARQL 1.1 JSON results string,
+/// Serialises SELECT solutions or an ASK boolean directly to SPARQL results JSON,
 /// skipping the intermediate `QueryResult` and its per-cell `oxrdf::Term` allocation
 /// (the dictionary case is formatted straight from the stored prefix/suffix). This is
 /// the fast path for the actual end-use — returning results to the CLI / browser.
@@ -1548,7 +1555,7 @@ pub fn query_json(graph: &Graph, sparql: &str) -> Result<String, String> {
     query_json_with_budget(graph, sparql, &QueryBudget::unlimited())
 }
 
-/// [`query_json`] under a cooperative [`QueryBudget`] (deadline / max result rows).
+/// [`query_json`] under a cooperative [`QueryBudget`].
 pub fn query_json_with_budget(graph: &Graph, sparql: &str, budget: &QueryBudget) -> Result<String, String> {
     query_json_prepared_with_budget(graph, &PreparedQuery::parse(sparql)?, budget)
 }
@@ -1680,7 +1687,7 @@ pub fn count(graph: &Graph, sparql: &str) -> Result<usize, String> {
     count_with_budget(graph, sparql, &QueryBudget::unlimited())
 }
 
-/// [`count`] under a cooperative [`QueryBudget`] (the server's budgeted ASK path).
+/// [`count`] under a cooperative [`QueryBudget`].
 pub fn count_with_budget(graph: &Graph, sparql: &str, budget: &QueryBudget) -> Result<usize, String> {
     count_prepared_with_budget(graph, &PreparedQuery::parse(sparql)?, budget)
 }

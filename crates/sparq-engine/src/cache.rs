@@ -18,7 +18,8 @@
 //!    staleness on its own. The caller therefore supplies a monotonically-increasing
 //!    **version token** ([`u64`]) that it bumps on every mutation
 //!    (`apply_delta` / `update` / reload). A cached entry is keyed by
-//!    query, version, EBV semantics, canonical answer rules and capacity limits.
+//!    query, version, EBV semantics, canonical answer rules, temporal year range
+//!    and strict numeric capacity. Hits bypass row, byte, deadline and cancellation checks.
 //!    Once the version advances, every prior entry is
 //!    unreachable (and reclaimed lazily). This is the standard "the writer owns the
 //!    epoch" contract — the same discipline the snapshot-generation machinery in
@@ -168,7 +169,7 @@ struct Inner {
 pub struct CacheStats {
     /// Number of [`get_or_eval`](ResultCache::get_or_eval) calls served from a stored entry.
     pub hits: u64,
-    /// Number of calls that had to evaluate (a miss or a non-cacheable query).
+    /// Number of successful evaluations on a miss or when caching was bypassed.
     pub misses: u64,
     /// Number of entries currently resident.
     pub entries: usize,

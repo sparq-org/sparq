@@ -25,7 +25,8 @@ macro_rules! xsd {
 /// Expand a JSON-LD document (or a URL string loaded through `loader`) and
 /// convert it to an RDF dataset under the default [limits](ToRdfLimits).
 /// Honors `expand_context`, `rdf_direction` and `produce_generalized_rdf`.
-/// The returned dataset uses the crate-local RDF model.
+/// Returns distinct quads in first-emission order, with blank nodes relabelled
+/// in document order. Sink callbacks can receive the same quad more than once.
 pub fn to_rdf(
     input: &Json,
     options: &JsonLdOptions,
@@ -117,8 +118,8 @@ pub fn to_rdf_sink<S: RdfSink>(
 
 /// Like [`to_rdf_sink`] for the text of a JSON-LD document. The items of a top-level array, or
 /// of the `@graph` array in an object that has just a `@context` before it, are parsed, expanded
-/// and converted one at a time, so only the largest one is held as a tree. In a text that is not
-/// valid JSON, those before the mistake are converted too, before the call fails.
+/// and converted one at a time. A top-level JSON string yields no quads, even if it
+/// contains an absolute IRI. On error, discard any quads already delivered.
 pub fn to_rdf_sink_str<S: RdfSink>(
     text: &str,
     options: &JsonLdOptions,

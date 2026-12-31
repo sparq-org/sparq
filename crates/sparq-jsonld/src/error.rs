@@ -1,9 +1,8 @@
 //! The W3C JSON-LD 1.1 error-code registry.
 //!
-//! (sq-oy1f.23) Every native pipeline algorithm is fallible and returns
-//! [`JsonLdError`], which carries a [`JsonLdErrorCode`] whose string form is the **exact**
-//! spec code (e.g. `"invalid @context"`, `"keyword redefinition"`, `"loading document
-//! failed"`). Modelling the codes as a closed enum is what makes the W3C
+//! Fallible document operations return [`JsonLdError`], which carries a
+//! [`JsonLdErrorCode`]. The error displays the spec code, such as `invalid context entry`,
+//! followed by any detail. Modelling the codes as a closed enum is what makes the W3C
 //! `NegativeEvaluationTest`s assertable: the conformance harness compares the raised code
 //! against the manifest's `expectErrorCode`, so a *wrong* code is a failure, not a pass
 //! (honesty over score — design record §4).

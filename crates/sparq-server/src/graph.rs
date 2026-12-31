@@ -2,8 +2,7 @@
 //! surfaces: CONSTRUCT / DESCRIBE results and the Graph Store HTTP Protocol read/write side.
 //!
 //! Where [`crate::results`] serialises *SPARQL solution sets* (the SELECT/ASK result
-//! formats), this module serialises an *RDF graph* — a list of [`oxrdf::Triple`] — to the
-//! three RDF concrete syntaxes the server offers for a graph result:
+//! formats), this module serialises a list of [`oxrdf::Triple`] in the following formats.
 //!
 //! * **N-Triples** (`application/n-triples`) — the canonical line form; a syntactic subset
 //!   of Turtle, so it also satisfies a `text/turtle` request when no compaction is wanted.
@@ -15,19 +14,20 @@
 //! * **RDF/XML** (`application/rdf+xml`) — the last result-format gap; built on `oxrdfxml`'s
 //!   `RdfXmlSerializer`. The same crate's `RdfXmlParser` powers the *request-body* reader so a
 //!   GSP `PUT`/`POST` may carry an `application/rdf+xml` body.
+//! * **JSON-LD** (`application/ld+json`) requires the default `jsonld` feature.
+//!   Its writer buffers the document before writing to the sink.
 //!
-//! These are deliberately pure (no async, no HTTP types), like [`crate::results`], so they
-//! are unit-testable and the `server` feature is not required to use them.
+//! The other three formats are available without the `server` feature.
 //!
 //! ## Buffered vs streaming (sq-0kq6k)
 //!
-//! Each syntax has TWO entry points and exactly ONE implementation:
+//! For N-Triples, Turtle and RDF/XML, each syntax has two entry points.
 //!
 //! * `write_*_to(&[Triple], &mut impl io::Write)` — the primitive. It hands the underlying
 //!   `oxttl` / `oxrdfxml` serialiser (or the N-Triples line loop) the caller's sink directly,
 //!   so the rendered document is never materialised as one `String`. This is what the HTTP
 //!   CONSTRUCT / DESCRIBE path feeds a chunk sink to emit a chunked-transfer response body.
-//! * `triples_to_*(&[Triple]) -> String` — the buffered convenience, implemented BY calling
+//! * `triples_to_*(&[Triple]) -> Result<String, String>` is implemented by calling
 //!   the `write_*_to` primitive over an in-memory `Vec<u8>`. Byte-identity between the two is
 //!   therefore structural (one writer, one code path), not a property a test has to police.
 
@@ -162,10 +162,8 @@ pub fn triples_to_rdfxml(triples: &[Triple]) -> Result<String, String> {
 /// (`application/ld+json`) in the engine's *flattened* document form: a
 /// `{"@graph": [ … node objects … ]}` envelope with subjects merged into one node object
 /// each and a stable node ordering. We pick the flattened form (over expanded or compacted)
-/// as the negotiated default because it is the safest interop target — node-merged, no
-/// `@context` to negotiate against, and round-trips losslessly back to the same RDF graph
-/// (the JSON-LD `toRdf` of a `fromRdf`-flattened document reconstructs the source triples,
-/// asserted by the server-level round-trip test).
+/// as the negotiated default because it needs no `@context`. RDF 1.2 triple terms
+/// are written as N-Triples text in `@id`. They do not round-trip through JSON-LD 1.1.
 ///
 /// The result graph for a CONSTRUCT / DESCRIBE / GSP read is a flat list of default-graph
 /// triples (no named graphs — GSP scopes one graph per request, named by the URL), so we
@@ -173,9 +171,7 @@ pub fn triples_to_rdfxml(triples: &[Triple]) -> Result<String, String> {
 /// argument is only consulted by the compacted form, which we do not use here, so the
 /// engine's `default_prefixes` are inert.
 ///
-/// OPT-IN: only compiled when the server's `jsonld` feature is on (it links the engine's
-/// `serialize-rdf` JSON-LD writer); without the feature this function does not exist and the
-/// `GraphFormat::JsonLd` variant it serves is never constructed.
+/// Requires the `jsonld` feature, enabled by default.
 #[cfg(feature = "jsonld")]
 pub fn triples_to_jsonld(triples: &[Triple]) -> String {
     use sparq_engine::serialize::{default_prefixes, write_jsonld, JsonLdForm, NamedGraph};

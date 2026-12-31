@@ -2,9 +2,8 @@
 #![forbid(unsafe_code)] // sq-emay: crate has zero `unsafe`
 
 pub mod exec;
-/// sq-rt6v: RDF *graph* serialisation (N-Triples / prefix-compacting Turtle /
-/// RDF/XML) + RDF/XML body parsing for the CONSTRUCT/DESCRIBE + Graph Store read/write
-/// surface. Pure (no async), like [`results`].
+/// Serialises CONSTRUCT, DESCRIBE and Graph Store results as N-Triples, Turtle,
+/// RDF/XML or, with `jsonld`, JSON-LD. Also parses RDF/XML request bodies.
 pub mod graph;
 pub mod negotiate;
 /// JSON-LD document forms by `Accept` profile, with contexts and frames the operator supplies.

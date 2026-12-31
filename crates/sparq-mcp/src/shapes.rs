@@ -162,6 +162,7 @@ fn datatype_facets(profile: Option<&PredicateProfile>) -> Value {
 ///       "coverage": 1.0,
 ///       "subjects": 42,
 ///       "triples": 42,
+///       "samples": [],
 ///       "min_count": 1,
 ///       "max_count": 1,
 ///       "object_kinds": { "iri": 0, "literal": 42, "blank": 0, "triple_term": 0 },

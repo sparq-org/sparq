@@ -112,6 +112,9 @@ fn no_escape(_: u8) -> Option<&'static str> {
 // ---------------------------------------------------------------------------
 
 /// Serialises a SELECT result to the SPARQL Query Results XML Format.
+///
+/// # Panics
+/// Panics if a bound cell has no corresponding variable.
 pub fn select_to_xml(r: &QueryResult) -> String {
     render(128 + r.rows.len() * 48, |v| write_select_xml(r, v))
 }
@@ -121,6 +124,9 @@ pub fn select_to_xml(r: &QueryResult) -> String {
 /// Markup and term text are written straight to `w` (no per-row or per-term buffer), so a
 /// caller that hands `w`'s bytes on as they arrive (the HTTP server's streamed body) never
 /// holds the document, a row, or one large literal in memory.
+///
+/// # Panics
+/// Panics if a bound cell has no corresponding variable.
 pub fn write_select_xml<W: Write + ?Sized>(r: &QueryResult, w: &mut W) -> Res {
     w.write_all(b"<?xml version=\"1.0\"?>\n<sparql xmlns=\"http://www.w3.org/2005/sparql-results#\">\n  <head>\n")?;
     for v in &r.vars {
