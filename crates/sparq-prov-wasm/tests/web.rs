@@ -1,7 +1,7 @@
 #![cfg(target_arch = "wasm32")]
 
 use serde_json::Value;
-use sparq_prov_wasm::derive;
+use sparq_prov_wasm::{derive, explain_missing};
 use wasm_bindgen_test::*;
 
 const DATA: &str = "<urn:s> <urn:p> <urn:o> .";
@@ -50,4 +50,15 @@ fn bad_input_does_not_break_the_next_call() {
     assert!(derive(DATA, "turtle", &"(".repeat(70000), "{}").is_err());
     assert!(derive(DATA, "turtle", QUERY, &"[".repeat(5000)).is_err());
     assert!(derive(DATA, "turtle", QUERY, "{}").is_ok());
+}
+
+#[wasm_bindgen_test]
+fn a_missing_answer_has_a_reason() {
+    let ask = |o: &str| {
+        explain_missing(DATA, "ntriples", "SELECT * { ?s ?p ?o }", o)
+            .ok()
+            .unwrap()
+    };
+    assert_eq!(ask(r#"{"o": "<urn:o>"}"#), None);
+    assert!(ask(r#"{"o": "<urn:x>"}"#).unwrap().contains("<urn:x>"));
 }

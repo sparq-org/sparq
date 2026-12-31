@@ -40,15 +40,17 @@
 //! `wasGeneratedBy`/`used`/`wasDerivedFrom` edges. Inference *is* derivation, and
 //! the proof tree is a finer-grained provenance (it names the rule and exact
 //! premises for each fact) than a single CONSTRUCT-style activity.
-//! `prov_ntriples` renders that lineage as N-Triples in one call. See the
+//! `prov_from_proofs` does the same for several proofs, with one derivation for each fact.
+//! `prov_ntriples` renders the lineage of one proof as N-Triples in one call. See the
 //! `reason` module. <!-- sq-8jn86 -->
 //!
 //! **Missing-answer explanation** is available under the non-default `why-not`
-//! feature. The `why_not` function accepts one basic graph pattern and a fully
+//! feature. `explain_missing` says why a whole SPARQL query does not return an
+//! answer. The `why_not` function accepts one basic graph pattern and a fully
 //! ground target binding, then reports exactly the substituted triples absent
 //! from the graph. `why_not_report_ntriples` and `why_not_report_turtle` render
-//! that result as deterministic, PROV-flavoured RDF 1.2. More general SPARQL
-//! algebra is rejected as unsupported. <!-- sq-lsp7k -->
+//! that result as deterministic, PROV-flavoured RDF 1.2. They reject more general
+//! SPARQL algebra as unsupported. <!-- sq-lsp7k -->
 //!
 //! **Out of scope for per-triple lineage** (a deliberate honesty boundary, not a TODO):
 //! the structural UPDATE operations `CLEAR` / `DROP` / `CREATE` change a graph's
@@ -81,11 +83,21 @@ pub use update::{derive_update, derive_update_with_budget, UpdateDerivation};
 #[cfg(feature = "reason")]
 pub mod reason;
 #[cfg(feature = "reason")]
-pub use reason::{prov_from_proof, prov_ntriples, ProvProofConfig};
+pub use reason::{prov_from_proof, prov_from_proofs, prov_ntriples, ProvProofConfig};
 // sq-lsp7k.17: exact missing-conjunct explanation, opt-in so the
 // default public API remains unchanged.
 #[cfg(feature = "why-not")]
+mod answer;
+#[cfg(feature = "why-not")]
+mod explain_missing;
+#[cfg(feature = "why-not")]
 mod why_not;
+#[cfg(feature = "why-not")]
+pub use answer::parse_answer;
+#[cfg(feature = "why-not")]
+pub use explain_missing::{
+    explain_missing, explain_missing_with, Condition, ExplainError, Position, Reason,
+};
 #[cfg(feature = "why-not")]
 pub use why_not::{
     why_not, why_not_report_ntriples, why_not_report_turtle, MissingPattern, WhyNotError,

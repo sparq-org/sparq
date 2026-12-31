@@ -10,7 +10,7 @@ publish = false
 crate-type = ["cdylib", "rlib"]
 
 [dependencies]
-sparq-prov = { path = "../sparq-prov" }
+sparq-prov = { path = "../sparq-prov", features = ["why-not"] }
 sparq-engine = { path = "../sparq-engine", default-features = false, features = ["regex", "digest", "wasm-volatile-builtins"] }
 sparq-core = { path = "../sparq-core", default-features = false, features = ["untrusted-rdf"] }
 oxrdf.workspace = true

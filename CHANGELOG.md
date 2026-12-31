@@ -7,6 +7,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- **Proofs of inferred facts:** `why` of `MaterializedGraph` and `MaterializedOwlGraph` in
+  `sparq-reason` (feature `explain`) always ends with the fact that was asked for. In schemas
+  with cycles it could return the proof of another fact. A proof also holds each fact only
+  once, leaves out steps that nothing rests on, and shows an asserted fact as asserted, not as
+  derived. (#2874)
+- **Lineage of updates:** `derive_update` in `sparq-prov` lists only what an update really
+  changes. `INSERT DATA` of a triple that was there already counted as inserted, and
+  `DELETE DATA` of an absent one as deleted. (#2874)
+- **Lineage of inferred facts:** the new function `prov_from_proofs` in `sparq-prov` (feature
+  `reason`) joins several proofs into one record in which each fact has one derivation. The
+  records of single proofs, put together, could say that two facts come from each other. The
+  IRI of a rule application now also depends on its premises, so it differs from the one in
+  older records; the IRIs of facts stay the same. (#2874)
+
 ## [0.2.1] - 2026-12-31
 
 0.2.0 was tagged, but its release build stopped, because the native Solid server did not
@@ -133,6 +149,13 @@ Only container images were published. Use 0.2.1.
 
 - **Python:** the `%%sparq` notebook magic queries a graph in the notebook or a SPARQL
   endpoint, and `Term.n3()` returns a term in N-Triples syntax.
+
+- **sparq-prov:** `explain_missing` (feature `why-not`) says why a query does not return an
+  expected answer, or nothing at all: the pattern without a match, with a match in another
+  graph or a close one, the `FILTER` that rejects it, each branch of a `UNION`, an `OPTIONAL`,
+  `MINUS`, an aggregate with another value, `LIMIT` and more. `parse_answer` reads the expected
+  values from text. The workbench shows the same under **Lineage → Missing answer**, and
+  `sparq-cli why-not` (feature `why-not`, workspace builds) prints it.
 
 ### Changed
 
@@ -429,6 +452,10 @@ Only container images were published. Use 0.2.1.
 - **sparq-fedclient:** a brTPF binding restricts the position its variable has in the
   pattern, whatever the variable is called, and `BrTpfSource::solutions` returns each match
   once. `encode_bindings_text` takes the pattern as its first argument.
+
+- **sparq-prov:** with a clock, `prov_from_proof` puts `prov:generatedAtTime` on each fact that a
+  rule generated. Before, it stood on the rule's activity, which made that activity a
+  `prov:Entity` as well, and PROV allows nothing to be both.
 
 ### Merged changes
 

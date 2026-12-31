@@ -92,10 +92,10 @@ cargo run --release -p sparq-cli --features ql -- query data.ttl turtle --reason
   `rr:sqlVersion`, `rr:inverseExpression` fail loudly — sparq materializes, it does not virtualize).
 - **`terse <query | ->`** *(opt-in `terse` feature; sq-vczh2)* — transpile a terse query
   (the `K:<name>` keyword layer over canonical SPARQL) into the **canonical SPARQL** it expands to,
-  printing the verifiable JSON `{ canonical_sparql, keywords, resolutions, warnings, legendVersion }`
-  (the same contract the server's `POST /terse/transpile` returns). It never executes the query —
-  pipe `canonical_sparql` into `query`. Loud-fails (exit 2) on an unknown keyword or a `V(...)`
-  construct rather than guessing. Lean build — depends only on `spargebra`. `--features terse`. (`terse` and `el` reach unpublished crates, so the crates.io package omits both; build from git.)
+  printing the same JSON as the server's `POST /terse/transpile`. It never executes the query. An
+  unknown keyword or `V(...)` exits 2. (`terse` and `el` reach unpublished crates, so the crates.io package omits both; build from git.)
+- **`why-not <file> <format> <sparql> ['?var=term' …]`** *(opt-in `why-not`, workspace builds)* says which
+  part of the query keeps out an answer with these values, or every answer if you give none.
 - **Engine features the default CLI build lights** — the CLI's `sparq-engine` dependency enables
   `dp-planner` (DPccp cost-optimal join ordering, sq-7d3dj.30.5) and `algebra-rewrite` (the
   result-equivalent pre-execution rewrite of #1735 — `FILTER(?v = <iri>)` constant folding +

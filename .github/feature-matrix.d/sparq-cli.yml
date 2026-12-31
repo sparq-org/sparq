@@ -157,3 +157,9 @@
   crate: "sparq-cli"
   features: "reason-profile"
   test: true
+
+# The `why-not` subcommand: tests/why_not_cli.rs compiles only with the feature.
+- name: "sparq-cli (why-not)"
+  crate: "sparq-cli"
+  features: "why-not"
+  test: true

@@ -17,8 +17,10 @@
 //! This is the same opt-in, lean-core shape as the CONSTRUCT path (`derive_construct`):
 //! nothing in sparq's default build depends on it, and capture is exact — we read the
 //! engine's **resolved** [`sparq_engine::UpdateEffect`] log (the concrete per-graph
-//! triple delta the update actually committed), so the lineage reflects what happened,
-//! not a re-evaluation of the (possibly non-deterministic) update text.
+//! triples that the update asked for) and compare it with each graph as it was before the
+//! operation, so the lineage reflects what happened, not a re-evaluation of the (possibly
+//! non-deterministic) update text. A triple that was already there is not inserted, and one
+//! that was not there is not deleted.
 //!
 //! # What is and is NOT covered
 //!
@@ -38,10 +40,13 @@
 //! [`prov:wasDerivedFrom`]: https://www.w3.org/TR/prov-o/#wasDerivedFrom
 //! [`prov:wasInvalidatedBy`]: https://www.w3.org/TR/prov-o/#wasInvalidatedBy
 
+use std::collections::HashSet;
 use std::time::SystemTime;
 
 use oxrdf::vocab::rdf;
 use oxrdf::{Literal, NamedNode, NamedOrBlankNode, Term, Triple};
+use spargebra::term::GraphName;
+use spargebra::{GraphUpdateOperation, Update};
 use sparq_core::Graph;
 use sparq_engine::{QueryBudget, UpdateEffect};
 
@@ -74,11 +79,17 @@ pub struct UpdateDerivation {
 
 impl UpdateDerivation {
     /// The triples the update **inserted** — the newly *generated* (derived) data.
+    ///
+    /// An operation inserts a triple if it is in a graph after the operation and was not in
+    /// that graph before. A triple that two graphs get is listed twice.
     pub fn inserted(&self) -> &[Triple] {
         &self.inserted
     }
 
     /// The triples the update **deleted** — the *retracted* (invalidated) data.
+    ///
+    /// An operation deletes a triple if it was in a graph before the operation and is not in
+    /// that graph after. Those that `CLEAR` or `DROP` remove are not listed.
     pub fn deleted(&self) -> &[Triple] {
         &self.deleted
     }
@@ -264,7 +275,8 @@ pub fn derive_update(
 }
 
 /// [`derive_update`] under a cooperative [`QueryBudget`] (bounds a `… WHERE` whose
-/// pattern blows up, exactly as a budgeted `SELECT` is bounded).
+/// pattern blows up, exactly as a budgeted `SELECT` is bounded). The limits hold for all
+/// operations of the update together.
 pub fn derive_update_with_budget(
     graph: &mut Graph,
     sparql: &str,
@@ -273,12 +285,9 @@ pub fn derive_update_with_budget(
 ) -> Result<UpdateDerivation, String> {
     let started = (config.clock)();
     let update = sparq_engine::parse_update_rec2013(sparql)?;
-    let effects =
-        sparq_engine::update_in_place_algebra_capturing(graph, &update, None, None, budget)?;
-    let ended = (config.clock)();
-
     let kind = kind_label(&update.operations);
-    let (inserted, deleted) = partition_effects(&effects);
+    let (inserted, deleted) = apply(graph, update, budget)?;
+    let ended = (config.clock)();
 
     let activity = config
         .activity
@@ -301,19 +310,197 @@ pub fn derive_update_with_budget(
     })
 }
 
-/// Split the resolved effect log into the inserted (derived) and deleted (retracted)
-/// triples, preserving capture order. Structural effects (CLEAR/DROP/CREATE) carry no
-/// resolved triples, so they contribute nothing here (see the module docs).
-fn partition_effects(effects: &[UpdateEffect]) -> (Vec<Triple>, Vec<Triple>) {
-    let mut inserted = Vec::new();
-    let mut deleted = Vec::new();
+/// The name of a graph, `None` for the default graph, and a triple in it.
+type Quad = (Option<Term>, [Term; 3]);
+
+/// Applies the operations one after the other. Returns the triples that they inserted and
+/// deleted.
+fn apply(
+    graph: &mut Graph,
+    update: Update,
+    budget: &QueryBudget,
+) -> Result<(Vec<Triple>, Vec<Triple>), String> {
+    let bases: Vec<_> = (0..update.operations.len())
+        .map(|index| update.base_of(index).cloned())
+        .collect();
+    let (mut inserted, mut deleted) = (Vec::new(), Vec::new());
+    let mut budget = budget.clone();
+    for (operation, base_iri) in update.operations.into_iter().zip(bases) {
+        let update = Update {
+            base_iri,
+            operations: vec![operation],
+            operation_bases: Vec::new(),
+        };
+        let (effects, before) = apply_one(graph, &update, &budget)?;
+        if let [GraphUpdateOperation::DeleteInsert { .. }] = update.operations[..] {
+            // The limit is one for all operations, but the engine sees only one at a time.
+            budget.max_bytes = budget
+                .max_bytes
+                .map(|max| max.saturating_sub(bytes(&effects)));
+        }
+        let (inserts, deletes) = partition_effects(effects);
+        let after: HashSet<&Quad> = inserts.iter().collect();
+        let mut seen = HashSet::new();
+        for quad in &inserts {
+            if !before.contains(quad) && seen.insert(quad) {
+                inserted.extend(terms_to_triple(&quad.1));
+            }
+        }
+        for quad in &deletes {
+            if before.contains(quad) && !after.contains(quad) && seen.insert(quad) {
+                deleted.extend(terms_to_triple(&quad.1));
+            }
+        }
+    }
+    Ok((inserted, deleted))
+}
+
+/// Applies an update of one operation. Returns its effects and those of their triples that
+/// were in the dataset before.
+fn apply_one(
+    graph: &mut Graph,
+    update: &Update,
+    budget: &QueryBudget,
+) -> Result<(Vec<UpdateEffect>, HashSet<Quad>), String> {
+    if let Some(effects) = sparq_engine::where_update_effects(graph, update, None, budget)? {
+        let before = present(graph, quads(&effects))?;
+        sparq_engine::apply_effects(graph, &effects)?;
+        return Ok((effects, before));
+    }
+    // Only the document tells which triples a LOAD inserts, so this needs the old graphs.
+    let old = match update.operations[..] {
+        [GraphUpdateOperation::Load {
+            ref destination, ..
+        }] => Some(only(graph, destination).map_err(|error| error.to_string())?),
+        _ => None,
+    };
+    let listed = quads_in_text(&update.operations[0]);
+    let mut before = present(graph, listed.iter().map(|(name, terms)| (name, terms)))?;
+    let effects =
+        sparq_engine::update_in_place_algebra_capturing(graph, update, None, None, budget)?;
+    if let Some(old) = old {
+        before = present(&old, quads(&effects))?;
+    }
+    Ok((effects, before))
+}
+
+/// The default graph and at most one named graph of a dataset. No other graph is opened, so a
+/// damaged one does no harm.
+fn only(graph: &Graph, name: &GraphName) -> std::io::Result<Graph> {
+    let GraphName::NamedNode(name) = name else {
+        return Ok(graph.fork_scoped(&[]));
+    };
+    let name = Term::from(name.clone());
+    graph.try_named_graph(&name)?;
+    Ok(graph.fork_scoped(&[name]))
+}
+
+/// What the engine counts for the triples of a `DELETE` or `INSERT` with a `WHERE`.
+fn bytes(effects: &[UpdateEffect]) -> usize {
+    fn term_bytes(term: &Term) -> usize {
+        let text = match term {
+            Term::NamedNode(node) => node.as_str().len(),
+            Term::BlankNode(node) => node.as_str().len(),
+            Term::Literal(literal) => {
+                literal.value().len()
+                    + literal.datatype().as_str().len()
+                    + literal.language().map_or(0, str::len)
+            }
+            Term::Triple(_) => term.to_string().len(),
+        };
+        size_of::<Term>() + text
+    }
+    quads(effects)
+        .flat_map(|(name, terms)| name.iter().chain(terms))
+        .map(term_bytes)
+        .sum()
+}
+
+/// Those of `quads` that are in the dataset.
+fn present<'a>(
+    graph: &Graph,
+    quads: impl Iterator<Item = (&'a Option<Term>, &'a [Term; 3])>,
+) -> Result<HashSet<Quad>, String> {
+    let mut present = HashSet::new();
+    for (name, terms) in quads {
+        let graph = match name {
+            None => Some(graph),
+            Some(name) => graph
+                .try_named_graph(name)
+                .map_err(|error| error.to_string())?,
+        };
+        let there = graph.is_some_and(|graph| {
+            let ids = terms.each_ref().map(|term| graph.id_of(term));
+            matches!(ids, [Some(s), Some(p), Some(o)] if graph.store().contains([s, p, o]))
+        });
+        if there {
+            present.insert((name.clone(), terms.clone()));
+        }
+    }
+    Ok(present)
+}
+
+fn quads(effects: &[UpdateEffect]) -> impl Iterator<Item = (&Option<Term>, &[Term; 3])> {
+    effects.iter().flat_map(|effect| {
+        let (name, inserts, deletes) = match effect {
+            UpdateEffect::Delta {
+                slot,
+                inserts,
+                deletes,
+            } => (slot, &inserts[..], &deletes[..]),
+            _ => (&None, &[][..], &[][..]),
+        };
+        inserts
+            .iter()
+            .chain(deletes)
+            .map(move |terms| (name, terms))
+    })
+}
+
+/// The triples of an `INSERT DATA` or `DELETE DATA`. The engine gives the blank nodes of an
+/// `INSERT DATA` new names, so whether a triple with the old name is there makes no difference.
+fn quads_in_text(operation: &GraphUpdateOperation) -> Vec<Quad> {
+    let quad = |name: &GraphName, triple: Triple| {
+        let name = match name {
+            GraphName::DefaultGraph => None,
+            GraphName::NamedNode(name) => Some(Term::from(name.clone())),
+        };
+        let terms = [
+            triple.subject.into(),
+            triple.predicate.into(),
+            triple.object,
+        ];
+        (name, terms)
+    };
+    match operation {
+        GraphUpdateOperation::InsertData { data } => data
+            .iter()
+            .cloned()
+            .map(|q| quad(&q.graph_name, Triple::new(q.subject, q.predicate, q.object)))
+            .collect(),
+        GraphUpdateOperation::DeleteData { data } => data
+            .iter()
+            .cloned()
+            .map(|q| quad(&q.graph_name, Triple::new(q.subject, q.predicate, q.object)))
+            .collect(),
+        _ => Vec::new(),
+    }
+}
+
+/// Splits the resolved effect log into the triples to insert and those to delete, in the order
+/// of the log. Structural effects (CLEAR/DROP/CREATE) carry no resolved triples, so they
+/// contribute nothing here (see the module docs).
+fn partition_effects(effects: Vec<UpdateEffect>) -> (Vec<Quad>, Vec<Quad>) {
+    let (mut inserted, mut deleted) = (Vec::new(), Vec::new());
     for effect in effects {
         if let UpdateEffect::Delta {
-            inserts, deletes, ..
+            slot,
+            inserts,
+            deletes,
         } = effect
         {
-            inserted.extend(inserts.iter().filter_map(terms_to_triple));
-            deleted.extend(deletes.iter().filter_map(terms_to_triple));
+            inserted.extend(inserts.into_iter().map(|terms| (slot.clone(), terms)));
+            deleted.extend(deletes.into_iter().map(|terms| (slot.clone(), terms)));
         }
     }
     (inserted, deleted)
@@ -786,38 +973,32 @@ mod tests {
         assert!(ended >= started);
     }
 
-    /// `INSERT DATA` whose triple is *already present* records the operand batch as the
-    /// generated entity: the engine's `Delta` effect for a ground DATA op carries the
-    /// declared operand triples (it does not store-diff against pre-existing data), so the
-    /// lineage attributes the asserted-into-existence triple to the activity. This is the
-    /// correct reading for `INSERT DATA` — the operation *asserts* that data regardless of
-    /// prior presence. The kind label distinguishes it as INSERT DATA.
+    /// PROV: a generated entity "did not exist before generation". So an `INSERT DATA` of a
+    /// triple that is already there generates nothing, but is still an activity.
     #[test]
-    fn insert_data_records_operand_batch_as_generation() {
+    fn insert_data_of_a_present_triple_generates_nothing() {
         let mut graph = g();
         let d = derive_update(
             &mut graph,
-            // ex:alice ex:age 30 is already asserted in DATA — INSERT DATA re-asserts it.
+            // ex:alice ex:age 30 is already in DATA.
             "PREFIX ex: <http://ex/> INSERT DATA { ex:alice ex:age 30 }",
             cfg(),
         )
         .unwrap();
-        assert_eq!(d.inserted().len(), 1, "the operand triple is the generated data");
+        assert!(d.inserted().is_empty());
         assert!(d.deleted().is_empty());
         let ls = lines(&d);
-        assert!(ls.iter().any(|l| l.contains("#wasGeneratedBy>")));
+        assert!(!ls.iter().any(|l| l.contains("#wasGeneratedBy>")));
         assert!(ls.contains(&format!(
             "<{}> <http://www.w3.org/2000/01/rdf-schema#label> \"INSERT DATA\" .",
             d.activity().as_str()
         )));
     }
 
-    /// `DELETE DATA` of a triple records the operand batch as a retraction (an
-    /// invalidation entity) regardless of whether the triple was present — the operation
-    /// *declares* that data removed, and the resolved effect log carries the operand. The
-    /// kind is classified as DELETE DATA.
+    /// Only what existed can be invalidated. So a `DELETE DATA` of a triple that is not there
+    /// invalidates nothing, but is still an activity.
     #[test]
-    fn delete_data_records_operand_batch_as_invalidation() {
+    fn delete_data_of_an_absent_triple_invalidates_nothing() {
         let mut graph = g();
         let d = derive_update(
             &mut graph,
@@ -825,15 +1006,10 @@ mod tests {
             cfg(),
         )
         .unwrap();
-        assert_eq!(d.deleted().len(), 1, "the operand triple is the retracted data");
+        assert!(d.deleted().is_empty());
         assert!(d.inserted().is_empty());
         let ls = lines(&d);
-        // One invalidation entity for the declared retraction; never generated/derived.
-        assert_eq!(
-            ls.iter().filter(|l| l.contains("#wasInvalidatedBy>")).count(),
-            1
-        );
-        assert!(ls.iter().all(|l| !l.contains("#wasGeneratedBy>")));
+        assert!(!ls.iter().any(|l| l.contains("#wasInvalidatedBy>")));
         assert!(ls.contains(&format!(
             "<{}> <http://www.w3.org/2000/01/rdf-schema#label> \"DELETE DATA\" .",
             d.activity().as_str()
@@ -979,12 +1155,13 @@ mod tests {
             inserts: vec![t("http://ex/a"), t("http://ex/b")],
             deletes: vec![t("http://ex/c")],
         }];
-        let (inserted, deleted) = partition_effects(&effects);
-        assert_eq!(inserted.len(), 2, "two resolved inserts, order preserved");
-        assert_eq!(deleted.len(), 1, "one resolved delete");
-        assert_eq!(inserted[0].object, term("http://ex/a"));
-        assert_eq!(inserted[1].object, term("http://ex/b"));
-        assert_eq!(deleted[0].object, term("http://ex/c"));
+        let (inserted, deleted) = partition_effects(effects);
+        let in_default = |o: &str| (None, t(o));
+        assert_eq!(
+            inserted,
+            [in_default("http://ex/a"), in_default("http://ex/b")]
+        );
+        assert_eq!(deleted, [in_default("http://ex/c")]);
     }
 
     /// `UpdateDerivation::prov_graph()` for an INSERT…WHERE update (inserts non-empty,

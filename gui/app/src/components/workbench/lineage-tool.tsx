@@ -7,6 +7,7 @@ import { Copy, Download, Play, Plus } from "lucide-react";
 
 import { Button } from "@/components/ui/button";
 import { message } from "@/components/workbench/dataset-tool";
+import { MissingAnswer } from "@/components/workbench/missing-answer";
 import { WorkbenchSparqlEditor } from "@/components/workbench/sparql-editor";
 import { TermTable } from "@/components/workbench/term-table";
 import { basePath } from "@/lib/base-path";
@@ -197,6 +198,7 @@ function LineageEditor() {
           <RecordView key={result.activity} result={result} />
         </>
       )}
+      <MissingAnswer />
     </div>
   );
 }

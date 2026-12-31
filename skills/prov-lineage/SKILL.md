@@ -1,6 +1,6 @@
 ---
 name: prov-lineage
-description: "Capture W3C PROV-O data lineage for DERIVED RDF, or explain a missing BGP target binding: record CONSTRUCT/DESCRIBE, SPARQL UPDATE, and reasoner-materialization lineage; under the opt-in `why-not` feature, report exactly which grounded BGP triple patterns are absent. Off by default; does not touch sparq-core/sparq-engine's lean build."
+description: "Capture W3C PROV-O data lineage for DERIVED RDF, or explain why a query lacks an expected answer: record CONSTRUCT/DESCRIBE, SPARQL UPDATE, and reasoner-materialization lineage; under the opt-in `why-not` feature, name the pattern, `FILTER`, `OPTIONAL` or other part of a query that keeps an answer out. Off by default; does not touch sparq-core/sparq-engine's lean build."
 ---
 
 # sparq-prov — W3C PROV-O lineage for derived data
@@ -29,6 +29,12 @@ N-Triples terms, `activity` and `entity` IRIs, and `turtle` and `nquads` for the
 named graph IRIs to describe the actual inputs. These declarations do not trace each
 triple to an input. Only **Add to workspace** writes the result into the entity's
 named graph and the PROV-O record into the default graph.
+
+**Missing answer**, below it in the same tool, takes a query and values of an answer that you
+expect, such as `?name = "Alice"`, and shows the reason why the query lacks it. Without values
+it says why the query returns nothing. The module's
+`explainMissing(data, "nquads", query, JSON.stringify({ name: '"Alice"' }))` returns that text,
+or `undefined` if the answer is there. See [the Rust function](#missing-answer-explanation-why-not-feature).
 
 ## Add the dependency
 
@@ -125,6 +131,13 @@ let lineage  = d.prov_graph();  // its PROV-O record (Vec<Triple>)
 let turtle   = d.prov_turtle(); // prefix-compacted Turtle for that same graph
 ```
 
+Only real changes are listed. An operation inserts a triple if the triple was not in that
+graph before, and deletes one if it was there before and is gone after. So `INSERT DATA` of a
+triple that is there already generates nothing, and `DELETE DATA` of an absent one
+invalidates nothing. The operations of one request run one after the other, and each is
+compared with the graph that the one before left. A triple that two graphs get is listed
+twice.
+
 A trailing prologue keeps the single operation's label. For example,
 `INSERT DATA { <urn:s> <urn:p> 1 } ; PREFIX x: <urn:x:>` has label `INSERT DATA`.
 The label follows the parsed operations. Comments do not affect it.
@@ -204,6 +217,16 @@ let ntriples = prov_ntriples(&proof, &ProvProofConfig::default());   // String
 With the default clock-free configuration, both the triples and their
 content-addressed IRIs are deterministic. <!-- sq-8jn86 -->
 
+For more than one fact of the same data, use `prov_from_proofs` instead of joining the
+output of several calls. A fact can have several derivations, and two proofs can hold
+different ones, so that joined lineage can go round in a circle, which PROV doesn't allow.
+`prov_from_proofs` gives each fact one derivation, the first one it meets:
+
+```rust
+let proofs: Vec<_> = facts.iter().filter_map(|&fact| g.why(&dict, fact)).collect();
+let lineage = prov_from_proofs(&proofs, &ProvProofConfig::default()); // Vec<Triple>
+```
+
 Emitted shape — for each proof node (fact) `F` and the rule firing `R` that
 generated a non-leaf `F` from premises `Pᵢ`:
 
@@ -214,16 +237,16 @@ R  rdfs:label          "cax-sco" .          # rdfs9 / prp-trp / n3-rule-0 / …
 F  prov:wasGeneratedBy R .
 R  prov:used           Pᵢ .                  # one per premise
 F  prov:wasDerivedFrom Pᵢ .
-R  prov:generatedAtTime "…Z"^^xsd:dateTime . # iff ProvProofConfig.clock is set
+F  prov:generatedAtTime "…Z"^^xsd:dateTime . # iff ProvProofConfig.clock is set
 R  prov:wasAssociatedWith <agent> .          # iff ProvProofConfig.agent is set
 ```
 
 Asserted leaves and `axiom-*` tautologies are entities with **no** generating
 activity — they are the boundary the derivation rests on. Entity/activity IRIs
 are content-addressed (`urn:sparq:prov:fact:…` / `:rule:…`) from each proof
-node's lossless identity key (`ProofNode::key`, not its display strings), so
-lineage from overlapping proofs **stitches** into one DAG (the same shared fact
-names the same entity) and two different facts never share an entity.
+node's lossless identity key (`ProofNode::key`, not its display strings), so the
+same fact names the same entity in every proof. An activity's IRI comes from the rule, its
+premises and its conclusion: the same rule with other premises is another activity.
 
 **N3 identity migration (GH #6701 follow-up).** For N3 proofs the key is a structural
 encoding of every term field (`n3::serialize::statement_keys`), the same from
@@ -275,7 +298,7 @@ IRI as proof of a fact's content; bind content with a real commitment if you nee
 | Derivation path | Status |
 |---|---|
 | `CONSTRUCT` / `DESCRIBE` | ✅ covered (`derive_construct`) |
-| Reasoner materialization (RDFS / OWL-RL / N3) | ✅ covered (`reason` feature → `prov_from_proof` / `prov_ntriples`) |
+| Reasoner materialization (RDFS / OWL-RL / N3) | ✅ covered (`reason` feature → `prov_from_proof` / `prov_from_proofs` / `prov_ntriples`) |
 | SPARQL UPDATE data ops (`INSERT … WHERE`, `INSERT DATA`, `DELETE …`, `LOAD`) | ✅ covered (`derive_update`) — inserts ⇒ generated/derived, deletes ⇒ `wasInvalidatedBy` |
 | SPARQL UPDATE structural ops (`CLEAR` / `DROP` / `CREATE`) | ⛔ no per-triple entity (deliberate boundary — recorded only as the activity kind) |
 
@@ -287,7 +310,57 @@ a proof tree — derivation provenance at the rule/premise level).
 
 <!-- sq-lsp7k.17 -->
 
-The non-default `why-not` feature handles one bounded case: a fully-ground target
+The non-default `why-not` feature answers "why is this not in the result?".
+
+`explain_missing(&Graph, &str, &HashMap<Variable, Term>)` takes a whole query and any part
+of an expected answer. It returns `None` if the answer is there, else a `Reason`. An empty
+map asks why the query returns nothing at all.
+
+```rust
+use std::collections::HashMap;
+use oxrdf::{Literal, Variable};
+use sparq_prov::{explain_missing, Reason};
+
+let graph = sparq_core::Graph::load_str(
+    "PREFIX : <http://example.org/>
+     :alice :name \"Alice\" ; :age 17 . :bob :name \"Bob\" ; :age 40 .",
+    "turtle",
+)?;
+let query = "PREFIX : <http://example.org/>
+    SELECT ?name WHERE { ?person :name ?name ; :age ?age FILTER(?age >= 18) }";
+let alice = HashMap::from([(Variable::new("name")?, Literal::from("Alice").into())]);
+let reason = explain_missing(&graph, query, &alice)?.unwrap();
+assert!(matches!(reason, Reason::Rejected { .. }));
+assert_eq!(
+    reason.to_string(),
+    "FILTER (?age >= 18) rejects every solution that reaches it, for example ?age = 17",
+);
+# Ok::<(), Box<dyn std::error::Error>>(())
+```
+
+| `Reason` | Meaning |
+|---|---|
+| `NoMatch` | nothing matches a triple pattern or path; `unused` names terms that no triple has there (a misspelt predicate), `instead` a match in another graph (data in a named graph, but no `GRAPH` in the query) or else the closest one |
+| `NoneTogether` | each pattern has matches, but they do not fit together; `lacks` is the one match that a solution of the others lacks |
+| `Every`, `EveryBranch` | several reasons that are each enough; one reason for each branch of a `UNION` |
+| `Optional` | the part before `OPTIONAL` is fine, and why the `OPTIONAL` does not add the values |
+| `Rejected` | the conditions of a `FILTER` or `HAVING` to blame, and a rejected solution |
+| `OtherValue` | `BIND`, `SELECT (… AS ?x)` or an aggregate gives another value |
+| `Unbound`, `NotListed`, `Removed`, `CutOff`, `NoGraph` | no value for a variable; not in `VALUES`; `MINUS`; `LIMIT` or `OFFSET`; no such named graph |
+| `NoSolution` | a part that is not taken apart further, such as `LATERAL` |
+
+- Each statement comes from a query to the engine, several for each part of your query, so
+  an explanation takes longer than the query itself. Use `explain_missing_with` to set a
+  `QueryBudget`, and to pass extension functions: the ones installed with
+  `sparq_engine::with_functions` are not seen.
+- `parse_answer(query, [("name", "\"Alice\""), ("person", ":alice")])` reads the values from
+  text, with the prefixes of the query. `_:b0` is the blank node of the graph with that label.
+- On the command line: `sparq-cli why-not data.ttl turtle "$query" '?name="Alice"'` (build
+  `sparq-cli` with `--features why-not`).
+- A query with `SERVICE` is refused with `ExplainError::Service`.
+- Values are compared as terms: `1` and `1.0` are different.
+
+For the absent triples as RDF, `why_not` handles one bounded case: a fully-ground target
 binding that did not appear in the answers to a single basic graph pattern (BGP).
 `why_not(&Graph, &GraphPattern, &HashMap<Variable, Term>)` substitutes the target
 through each BGP triple pattern and returns a `Vec<MissingPattern>` containing
@@ -303,7 +376,7 @@ oxrdf = { version = "0.3", features = ["rdf-12"] }
 spargebra = { path = "vendor/spargebra", package = "sparq-spargebra", features = ["sparql-12", "sep-0006"] }
 ```
 
-The accepted algebra node is exactly `GraphPattern::Bgp`. `OPTIONAL`, `UNION`,
+The algebra node that `why_not` accepts is exactly `GraphPattern::Bgp`. `OPTIONAL`, `UNION`,
 `FILTER`, property paths, named graphs, and every other algebra variant return
 `WhyNotError::UnsupportedAlgebra`. A target missing a referenced variable, a
 literal bound in subject position, or a non-IRI predicate binding also returns
