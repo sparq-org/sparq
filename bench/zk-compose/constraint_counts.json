@@ -2863,11 +2863,11 @@
         {
           "member": "filter_f64",
           "params": {},
-          "circuit_size": 3634
+          "circuit_size": 202
         }
       ],
-      "min_circuit_size": 3634,
-      "max_circuit_size": 3634,
+      "min_circuit_size": 202,
+      "max_circuit_size": 202,
       "scaling": [],
       "invariances": []
     },
@@ -2883,39 +2883,39 @@
           "params": {
             "datatype": "bool"
           },
-          "circuit_size": 3032
+          "circuit_size": 232
         },
         {
           "member": "filter_value_dl_datetime",
           "params": {
             "datatype": "datetime"
           },
-          "circuit_size": 3070
+          "circuit_size": 315
         },
         {
           "member": "filter_value_dl_decimal",
           "params": {
             "datatype": "decimal"
           },
-          "circuit_size": 3070
+          "circuit_size": 315
         },
         {
           "member": "filter_value_dl_f64",
           "params": {
             "datatype": "f64"
           },
-          "circuit_size": 4502
+          "circuit_size": 363
         },
         {
           "member": "filter_value_dl_int",
           "params": {
             "datatype": "int"
           },
-          "circuit_size": 3033
+          "circuit_size": 305
         }
       ],
-      "min_circuit_size": 3032,
-      "max_circuit_size": 4502,
+      "min_circuit_size": 232,
+      "max_circuit_size": 363,
       "scaling": [],
       "invariances": []
     },
@@ -3015,11 +3015,11 @@
             "d": 10,
             "a": 4
           },
-          "circuit_size": 12511
+          "circuit_size": 9329
         }
       ],
-      "min_circuit_size": 12511,
-      "max_circuit_size": 12511,
+      "min_circuit_size": 9329,
+      "max_circuit_size": 9329,
       "scaling": [],
       "invariances": []
     },
@@ -3043,11 +3043,11 @@
             "d": 10,
             "a": 4
           },
-          "circuit_size": 16218
+          "circuit_size": 13083
         }
       ],
-      "min_circuit_size": 16218,
-      "max_circuit_size": 16218,
+      "min_circuit_size": 13083,
+      "max_circuit_size": 13083,
       "scaling": [],
       "invariances": []
     },
@@ -3085,11 +3085,11 @@
             "d": 10,
             "a": 4
           },
-          "circuit_size": 4308
+          "circuit_size": 1597
         }
       ],
-      "min_circuit_size": 4308,
-      "max_circuit_size": 4308,
+      "min_circuit_size": 1597,
+      "max_circuit_size": 1597,
       "scaling": [],
       "invariances": []
     },
@@ -3139,24 +3139,24 @@
       "string_lane_member": "filter_int_d2",
       "string_lane_circuit_size": 6052,
       "value_lane_member": "filter_value_dl_int",
-      "value_lane_circuit_size": 3033,
-      "gate_reduction_x": 1.9954,
+      "value_lane_circuit_size": 305,
+      "gate_reduction_x": 19.8426,
       "caveat": "The value lane requires a commitment method that committed a value handle (dual-leaf), whose host-leaf encoding is NOT yet implemented and which carries the INV-VL / CR-G8 downgrade. This is a circuit-size comparison of two designs, not a claim that the value lane is available end-to-end today."
     },
     "double": {
       "string_lane_member": "filter_f64_d2",
       "string_lane_circuit_size": 6859,
       "value_lane_member": "filter_value_dl_f64",
-      "value_lane_circuit_size": 4502,
-      "gate_reduction_x": 1.5235,
+      "value_lane_circuit_size": 363,
+      "gate_reduction_x": 18.8953,
       "caveat": "The value lane requires a commitment method that committed a value handle (dual-leaf), whose host-leaf encoding is NOT yet implemented and which carries the INV-VL / CR-G8 downgrade. This is a circuit-size comparison of two designs, not a claim that the value lane is available end-to-end today."
     },
     "decimal": {
       "string_lane_member": "filter_decimal_i3_f2",
       "string_lane_circuit_size": 6397,
       "value_lane_member": "filter_value_dl_decimal",
-      "value_lane_circuit_size": 3070,
-      "gate_reduction_x": 2.0837,
+      "value_lane_circuit_size": 315,
+      "gate_reduction_x": 20.3079,
       "caveat": "The value lane requires a commitment method that committed a value handle (dual-leaf), whose host-leaf encoding is NOT yet implemented and which carries the INV-VL / CR-G8 downgrade. This is a circuit-size comparison of two designs, not a claim that the value lane is available end-to-end today."
     }
   },

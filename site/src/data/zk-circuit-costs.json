@@ -90,7 +90,7 @@
       "proves": "Raw IEEE-754 double comparison building block (free a_bits, NON-composable; no committed-token binding).",
       "primitive": "range/comparison over IEEE-754 doubles (raw bits, building block only)",
       "exercised_live": false,
-      "gate_count": 3634,
+      "gate_count": 202,
       "prove_ms_t1": null,
       "prove_ms_tN": null,
       "source": "family_cost_curve.json prove ~0.777s (fastest, non-canonical), measured before the comparison circuit grew with the sq-25mgo fix. No string hashing."

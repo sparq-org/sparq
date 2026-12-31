@@ -53,6 +53,7 @@
 //! permutations plus the `D`-bit decomposition. Tiny next to the scan family.
 
 use crate::hashes::{h2, h3, h4};
+use crate::order::{assert_64_bits, compare, OP_GE};
 
 // [OPUS-4.8] sq-ayv: domain tag for the hiding index commitment, IDENTICAL to the
 // Rust `sparq_zk::sig::status_index_commitment` tag ("ZKSIG_IC" = 0x5a4b_5349_475f_4943).
@@ -180,9 +181,8 @@ pub fn revoke_unset_check_committed<let D: u32>(
 ///   `issuer::key_set_membership`, generalised from a 2-input to a 4-input leaf.
 /// - **(c) freshness**: `version >= min_version` for the PUBLIC `min_version`
 ///   epoch floor. `version` has NO witness freedom (it is bound through both (a)
-///   and (b)), so an old version cannot be passed off as fresh. Kept a typed
-///   `u64` compare -- the cheap primitive (`noir-optimisation`); do NOT cast to
-///   `Field` for the comparison.
+///   and (b)), so an old version cannot be passed off as fresh. Both have at
+///   most 64 bits, which `order::assert_64_bits` checks.
 /// - **(d) bit-unset inclusion**: the existing
 ///   [`revoke_unset_check_committed`] body, folding against the PRIVATE
 ///   `status_list_root` from (b) instead of a public root, and cross-binding
@@ -208,33 +208,19 @@ pub fn revoke_unset_check_committed<let D: u32>(
 /// discloses neither the IRI nor the version -- but it IS a stable per-credential
 /// handle, which is why per-presentation re-blinding is mandatory (sec 4).
 ///
-/// # Cost -- MEASURED, and the dominant term is NOT what it looks like
-/// `revoke_hidden_ref_d10_a4` measures **4308** `circuit_size`
-/// (`bb gates -s ultra_honk`, pinned toolchain) against `revoke_unset_d10`'s 899.
-/// Attributed by probe circuits, NOT inferred:
-///
-/// - `+2785` -- the FIRST integer-typed input. This is lookup/range-TABLE SETUP,
-///   not the comparison: an UNUSED `u64` input measures the same delta. It is the
-///   dominant term by far, and it contradicts the design record's original prior
-///   that the freshness compare would be "essentially free".
-/// - `+~10`  -- the `version >= min_version` compare itself (matching the
-///   `noir-optimisation` ~13 gates/call figure -- the per-call number was right;
-///   the one-time table cost was the unaccounted part).
-/// - `+~150` -- two `h4` permutations (the ref open + the accepted-set leaf).
-/// - `+~463` -- the `A = 4` accepted-set fold (`A` `h2` + a `to_le_bits`).
-///
-/// Relation (c) is defence-in-depth on top of the host-side freshness CURATION of
-/// the accepted set, so a future member could drop it to reclaim the table -- at
-/// the cost of resting freshness on curation alone. Re-measure with `bb gates`, never estimate.
+/// # Cost
+/// An input of a type such as `u64` costs a table of about 2,800 gates, whatever is done with
+/// it, and that was most of this circuit. So the versions are field elements here, and
+/// `order.nr` checks and compares them for a few dozen gates.
 pub fn revoke_hidden_ref_check<let D: u32, let A: u32>(
     // -- public --
     ref_commitment: Field,
     index_commitment: Field,
     accepted_set_root: Field,
-    min_version: u64,
+    min_version: Field,
     // -- private --
     list_id: Field,
-    version: u64,
+    version: Field,
     ref_blinding: Field,
     status_list_root: Field,
     set_index: Field,
@@ -244,27 +230,20 @@ pub fn revoke_hidden_ref_check<let D: u32, let A: u32>(
     blinding: Field,
     siblings: [Field; D],
 ) {
-    // The version enters both hashes as its canonical field embedding, matching
-    // the host's `Fr::from(version: u64)`. The COMPARISON below stays on the u64.
-    let version_f = version as Field;
-
     // (a) REF OPEN -- the private (list, version, ref_blinding) opens the public,
     //     issuer-signed reference commitment.
-    let recomputed_ref = h4(
-        SIG_DOMAIN_STATUS_REF_COMMITMENT,
-        list_id,
-        version_f,
-        ref_blinding,
-    );
+    let recomputed_ref = h4(SIG_DOMAIN_STATUS_REF_COMMITMENT, list_id, version, ref_blinding);
     assert(
         recomputed_ref == ref_commitment,
         "reference commitment does not open to the proven (list, version)",
     );
 
     // (c) FRESHNESS -- the hidden version is at or above the relying party's
-    //     public epoch floor. A typed u64 `>=` (plookup-backed range check).
+    //     public epoch floor. Both have at most 64 bits.
+    assert_64_bits(version);
+    assert_64_bits(min_version);
     assert(
-        version >= min_version,
+        compare(OP_GE, version, min_version),
         "status-list version is older than the policy floor",
     );
 
@@ -273,12 +252,7 @@ pub fn revoke_hidden_ref_check<let D: u32, let A: u32>(
     //     PRIVATELY BINDS `status_list_root` for step (d): the root is not a free
     //     witness, it is the one the relying party itself published for this
     //     hidden (list, version).
-    let accepted_leaf = h4(
-        SIG_DOMAIN_ACCEPTED_STATUS_LEAF,
-        list_id,
-        version_f,
-        status_list_root,
-    );
+    let accepted_leaf = h4(SIG_DOMAIN_ACCEPTED_STATUS_LEAF, list_id, version, status_list_root);
     // Directions come from `set_index` itself (never a separate witness), so the
     // path is by construction the path of the claimed slot AND `set_index < 2^A`.
     let set_dirs: [bool; A] = set_index.to_le_bits();

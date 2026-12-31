@@ -15,6 +15,7 @@ use crate::derivation::{
     RULE_RDFS9, row_present_in, rule_shape_ok,
 };
 use crate::filter_float::{filter_f64_check, filter_f64_composable_check};
+use crate::order;
 use crate::filter_int::{filter_int_check, filter_int_check_blackbox, OP_EQ, OP_GE, OP_GT, OP_LE, OP_LT, OP_NE};
 use crate::filter_signed::{filter_decimal_check, filter_signed_int_check, signed_int_encoding};
 use crate::n3::{
@@ -495,36 +496,36 @@ fn filter_int_rejects_unknown_op() {
 // filter_f64 -- IEEE semantics via sparq_ieee754.
 // ---------------------------------------------------------------------------
 
-global F64_ONE_POINT_FIVE: u64 = 0x3FF8000000000000;
-global F64_TWO_POINT_FIVE: u64 = 0x4004000000000000;
-global F64_NAN: u64 = 0x7FF8000000000000;
-global F64_POS_ZERO: u64 = 0x0000000000000000;
-global F64_NEG_ZERO: u64 = 0x8000000000000000;
+global F64_ONE_POINT_FIVE: Field = 0x3FF8000000000000;
+global F64_TWO_POINT_FIVE: Field = 0x4004000000000000;
+global F64_NAN: Field = 0x7FF8000000000000;
+global F64_POS_ZERO: Field = 0x0000000000000000;
+global F64_NEG_ZERO: Field = 0x8000000000000000;
 
 #[test]
 fn filter_f64_ordered_comparisons() {
-    filter_f64_check(F64_ONE_POINT_FIVE, F64_TWO_POINT_FIVE, OP_LT, true);
-    filter_f64_check(F64_ONE_POINT_FIVE, F64_TWO_POINT_FIVE, OP_GE, false);
-    filter_f64_check(F64_TWO_POINT_FIVE, F64_ONE_POINT_FIVE, OP_GT, true);
-    filter_f64_check(F64_ONE_POINT_FIVE, F64_ONE_POINT_FIVE, OP_LE, true);
-    filter_f64_check(F64_ONE_POINT_FIVE, F64_ONE_POINT_FIVE, OP_EQ, true);
+    filter_f64_check(F64_ONE_POINT_FIVE, F64_TWO_POINT_FIVE, order::OP_LT, true);
+    filter_f64_check(F64_ONE_POINT_FIVE, F64_TWO_POINT_FIVE, order::OP_GE, false);
+    filter_f64_check(F64_TWO_POINT_FIVE, F64_ONE_POINT_FIVE, order::OP_GT, true);
+    filter_f64_check(F64_ONE_POINT_FIVE, F64_ONE_POINT_FIVE, order::OP_LE, true);
+    filter_f64_check(F64_ONE_POINT_FIVE, F64_ONE_POINT_FIVE, order::OP_EQ, true);
 }
 
 #[test]
 fn filter_f64_ieee_edge_cases() {
     // NaN is unordered against everything, including itself; ne(NaN) = true.
-    filter_f64_check(F64_NAN, F64_ONE_POINT_FIVE, OP_LT, false);
-    filter_f64_check(F64_NAN, F64_ONE_POINT_FIVE, OP_GE, false);
-    filter_f64_check(F64_NAN, F64_NAN, OP_EQ, false);
-    filter_f64_check(F64_NAN, F64_NAN, OP_NE, true);
+    filter_f64_check(F64_NAN, F64_ONE_POINT_FIVE, order::OP_LT, false);
+    filter_f64_check(F64_NAN, F64_ONE_POINT_FIVE, order::OP_GE, false);
+    filter_f64_check(F64_NAN, F64_NAN, order::OP_EQ, false);
+    filter_f64_check(F64_NAN, F64_NAN, order::OP_NE, true);
     // -0 == +0 despite distinct bit patterns.
-    filter_f64_check(F64_NEG_ZERO, F64_POS_ZERO, OP_EQ, true);
-    filter_f64_check(F64_NEG_ZERO, F64_POS_ZERO, OP_LT, false);
+    filter_f64_check(F64_NEG_ZERO, F64_POS_ZERO, order::OP_EQ, true);
+    filter_f64_check(F64_NEG_ZERO, F64_POS_ZERO, order::OP_LT, false);
 }
 
 #[test(should_fail_with = "float filter verdict mismatch")]
 fn filter_f64_rejects_lying_verdict() {
-    filter_f64_check(F64_TWO_POINT_FIVE, F64_ONE_POINT_FIVE, OP_LT, true);
+    filter_f64_check(F64_TWO_POINT_FIVE, F64_ONE_POINT_FIVE, order::OP_LT, true);
 }
 
 #[test(should_fail_with = "unknown comparison operator")]
@@ -572,15 +573,15 @@ fn filter_f64_bound_to_its_literal_every_verdict() {
         double_verdicts("25".as_bytes(), F64_25, EQUAL);
         double_verdicts("25".as_bytes(), F64_24, ABOVE);
         // Nothing is ordered against NaN.
-        double_verdicts("25".as_bytes(), F64_NAN, [false, false, false, false, false, true]);
-        double_verdicts("0".as_bytes(), F64_NEG_ZERO, EQUAL);
+        double_verdicts("25".as_bytes(), F64_NAN as u64, [false, false, false, false, false, true]);
+        double_verdicts("0".as_bytes(), F64_NEG_ZERO as u64, EQUAL);
         // The longest number, which is still exact.
         double_verdicts("999999999999999".as_bytes(), F64_999999999999999, EQUAL);
     }
 }
 
 fn double_with_digits(digits: [u8; 2], op: u32, expected: bool) {
-    filter_f64_composable_check::<2>(enc_double_literal(digits), op, F64_POS_ZERO, expected, digits);
+    filter_f64_composable_check::<2>(enc_double_literal(digits), op, F64_POS_ZERO as u64, expected, digits);
 }
 
 #[test(should_fail_with = "not a decimal digit")]
@@ -1140,9 +1141,9 @@ global REV_LIST: Field = 0x1157;
 global REV_REF_BLINDING: Field = 0xb2;
 
 fn revoke_hidden_ref(
-    signed_version: u64,
-    version: u64,
-    min_version: u64,
+    signed_version: Field,
+    version: Field,
+    min_version: Field,
     status_list_root: Field,
     siblings: [Field; 2],
 ) {
@@ -1157,7 +1158,7 @@ fn revoke_hidden_ref(
         h4(
             SIG_DOMAIN_STATUS_REF_COMMITMENT,
             REV_LIST,
-            signed_version as Field,
+            signed_version,
             REV_REF_BLINDING,
         ),
         h3(SIG_DOMAIN_STATUS_IDX_COMMIT, 0, 0xb1),
@@ -1186,6 +1187,18 @@ fn revoke_hidden_ref_accepts_a_listed_version_from_the_floor_on() {
 #[test(should_fail_with = "status-list version is older than the policy floor")]
 fn revoke_hidden_ref_rejects_an_old_version() {
     revoke_hidden_ref(7, 7, 8, h2(h2(0, 1), h2(0, 0)), [1, h2(0, 0)]);
+}
+
+#[test(should_fail_with = "call to assert_max_bit_size")]
+fn revoke_hidden_ref_rejects_a_version_of_65_bits() {
+    let version = 0x10000000000000000;
+    revoke_hidden_ref(version, version, 7, h2(h2(0, 1), h2(0, 0)), [1, h2(0, 0)]);
+}
+
+// Every version would be newer than this one.
+#[test(should_fail_with = "number out of range, or digits of another number")]
+fn revoke_hidden_ref_rejects_a_negative_floor() {
+    revoke_hidden_ref(7, 7, -1, h2(h2(0, 1), h2(0, 0)), [1, h2(0, 0)]);
 }
 
 // FORGE: another version than the one that the issuer signed.

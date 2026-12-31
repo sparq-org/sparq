@@ -130,10 +130,10 @@ What drives the count of the operators this record covers:
 | `join_eq_na*_nb*` | Recomputing both commitments, so `na16_nb64` and `na64_nb16` are equal. A row of the join is found among the leaves by its hash |
 | `filter_int_d*`, `filter_f64_d*`, `filter_signed_int_d*`, `filter_decimal_i3_f2` | The BLAKE3 hash of the canonical token, which fits one 64-byte block. A digit or a sign adds a few gates |
 | `filter_f64` (raw) | No string hash and no binding to a committed term. A building block, not composable |
-| `filter_value_dl_*` | Two Poseidon2 permutations instead of the token hash. The price is trust: the issuer must commit to a value that matches the literal's text |
+| `filter_value_dl_*` | Two Poseidon2 permutations instead of the token hash, and one range check for the comparison. The smallest members with `filter_f64`, which binds nothing. The price is trust: the issuer must commit to a value that matches the literal's text |
 | `holder_pok`, `holder_set_d*` | One multiplication of the base point, from constant tables without a doubling; the set members add a Merkle fold |
 | `path_reach_d*_k*_n*` | One commitment recomputation for each committed graph, plus one hash for each step, which is looked for among the leaves |
-| `revoke_unset_d10` | A depth-10 Merkle path only. The smallest member |
+| `revoke_unset_d10` | A depth-10 Merkle path only |
 
 The `result_v*` members prove a whole query result in one circuit and are the largest in
 the snapshot. This record does not analyze them.

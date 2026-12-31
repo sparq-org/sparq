@@ -1417,7 +1417,28 @@ isolated per-call numbers. Always measure the actual generated
 circuit. The plookup-table-fragmentation guidance is in §16.1 rule
 4.
 
-### 16.3 Reproduction recipe
+### 16.3 A small circuit does better without any table
+
+In a circuit of a few hundred or thousand gates the setup is the largest part, and it can be
+avoided altogether. The members of `zk/compose` do that with three modules of
+`compose_core`, each a page long and tested against dishonest hints:
+
+- **No integer types at the border.** An input of type `u32` or `u64` is range-checked, so it
+  brings the table in even if nothing uses it. Declare it as `Field`, which leaves the public
+  inputs as they are, and check it yourself. `bool` and widths up to 14 bits cost about a gate
+  for each check and no table.
+- **Ranges as digits** (`digits.nr`): hint the digits of six bits, check each one and their
+  sum. A 64-bit check then costs a few dozen gates.
+- **Comparisons as one range check** (`order.nr`): hint whether `a < b`, and check that
+  `b - a - 1` or `a - b` is small. One of the two always is not. Numbers with a sign and IEEE
+  doubles work the same way, once their order is that of field elements.
+- **Counts as flags** (`graph.nr`): one bit for each place of a list, never rising, with the
+  count as their sum. That replaces `i < count` for each place.
+
+Once a circuit has the table for another reason, for example the 32-bit words of a hash, typed
+comparisons are the cheaper choice again (§16.1 rule 5).
+
+### 16.4 Reproduction recipe
 
 To re-measure per-call costs (slope) on a different toolchain:
 

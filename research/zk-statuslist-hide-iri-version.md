@@ -146,6 +146,12 @@ important operational requirement of the design.
 > **[OPUS-5] sq-kndw: the priors below were WRONG and are superseded by the
 > measurement.** Kept visible because the way they were wrong is the useful part.
 
+> **Update, 2026-12-31.** The table is gone, so the numbers below are history. The versions are
+> field elements in the circuit now, and `compose_core/src/order.nr` checks that they have at
+> most 64 bits and compares them. The statement and the public inputs are the same. The
+> current count is in
+> [`gate_count_snapshot.json`](../crates/sparq-zk-compose/tests/gate_count_snapshot.json).
+
 **Measured**: `revoke_hidden_ref_d10_a4` = **4308** `circuit_size`, against
 `revoke_unset_d10` = 899 — i.e. `+3409`, ~4.8x the base circuit, not the "one
 permutation + one fold + an essentially-free compare" the priors predicted. Taken
@@ -262,7 +268,7 @@ Every item of the original deferred list landed. Mapping, for review:
 1. **Noir member** — `zk/compose/compose_core/src/revoke.nr::revoke_hidden_ref_check<D, A>`
    (relations (a)-(d) of §3, with `ref_commitment` public per the §3 correction)
    plus the compiled bin `zk/compose/revoke_hidden_ref_d10_a4`. Baselined at 4308
-   (§5). `hashes.nr` gained `h4` for the 4-input leaves. The host<->circuit
+   (§5, before the update there). `hashes.nr` gained `h4` for the 4-input leaves. The host<->circuit
    agreement is pinned EMPIRICALLY by a real `bb prove`/`verify` round trip
    (`full_manifest_fully_hidden_revocation`), which is also the anchor for the
    public-input byte layout the verifier reconstructs by hand.

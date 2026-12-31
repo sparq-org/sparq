@@ -69,6 +69,8 @@ pub mod v2_dual_leaf_relations;
 // paths `p+`/`p*` under the bounded existence-only statement of
 // research/zksparql-fragment-extension.md sec 4 (depth D a compile-time constant
 // per member, disclosed by the VK identity; mechanism (a) on #1591).
+// The comparisons of a FILTER on numbers and doubles, without a lookup table.
+pub mod order;
 pub mod path;
 // Conclusions from hidden facts, for the RDFS rules, `owl:sameAs` and N3 rules. Each has
 // compiled members, but no manifest carries their proofs and `verify_manifest` does not

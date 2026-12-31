@@ -32,8 +32,8 @@
 //!   parent can hold a credential about a child. A claim can say who it is about.
 //! - One use per key and not per credential, as in `nullifier.nr`.
 
-use crate::derivation::row_present_in;
-use crate::hashes::{commit_fold, h3, h4};
+use crate::graph::{commitment, holds, places_in_use};
+use crate::hashes::{h3, h4};
 use crate::holder::{holder_key_digest, holder_pok};
 use crate::issuer::{hidden_issuer_attestation, Point};
 use crate::nullifier::nullifier_of;
@@ -51,7 +51,7 @@ pub global SIG_DOMAIN_STATUS_REF_FULL_COMMIT: Field = 0x5a4b5349475f4643;
 /// The graph of the credential, as in `scan.nr`.
 pub struct Graph<let N: u32> {
     pub triples: [[Field; 3]; N],
-    pub count: u32,
+    pub count: Field,
     pub salt: Field,
     /// What the claims are about.
     pub subject: Field,
@@ -72,7 +72,7 @@ pub struct Issuer<let I: u32> {
 /// verifier accepts. See `revoke_hidden_ref_check`.
 pub struct Status<let D: u32, let A: u32> {
     pub list_id: Field,
-    pub version: u64,
+    pub version: Field,
     pub ref_blinding: Field,
     pub root: Field,
     pub set_index: Field,
@@ -87,7 +87,7 @@ pub struct Status<let D: u32, let A: u32> {
 pub struct Policy {
     pub key_set_root: Field,
     pub accepted_set_root: Field,
-    pub min_version: u64,
+    pub min_version: Field,
 }
 
 /// See the documentation of the module. `claims` are pairs of a predicate and an object. A
@@ -125,19 +125,7 @@ pub(crate) fn credential_with_claims<let N: u32, let C: u32, let I: u32, let D: 
     status: Status<D, A>,
 ) -> Field {
     // The graph says each claim about `subject`.
-    assert(graph.count <= N, "graph size exceeds circuit bucket");
-    for claim in claims {
-        assert(
-            row_present_in(
-                graph.triples,
-                graph.count,
-                [graph.subject, claim[0], claim[1]],
-            ),
-            "claim is not in the graph",
-        );
-    }
-
-    // The issuer signed this graph, for this key, with this place on a status list.
+    let used = places_in_use::<N>(graph.count);
     let mut leaves: [Field; N] = [0; N];
     for i in 0..N {
         leaves[i] = h3(
@@ -146,11 +134,17 @@ pub(crate) fn credential_with_claims<let N: u32, let C: u32, let I: u32, let D: 
             graph.triples[i][2],
         );
     }
-    let commitment = commit_fold(leaves, graph.count);
+    for claim in claims {
+        let leaf = h3(graph.subject, claim[0], claim[1]);
+        assert(holds(leaves, used, leaf), "claim is not in the graph");
+    }
+
+    // The issuer signed this graph, for this key, with this place on a status list.
+    let commitment = commitment(leaves, used, graph.count);
     let ref_commitment = h4(
         SIG_DOMAIN_STATUS_REF_COMMITMENT,
         status.list_id,
-        status.version as Field,
+        status.version,
         status.ref_blinding,
     );
     let index_commitment = h3(SIG_DOMAIN_STATUS_IDX_COMMIT, status.index, status.blinding);
@@ -316,7 +310,7 @@ fn a_claim_behind_the_graph_is_refused() {
     c.check();
 }
 
-#[test(should_fail_with = "graph size exceeds circuit bucket")]
+#[test(should_fail_with = "count exceeds circuit bucket")]
 fn a_larger_graph_than_the_circuit_is_refused() {
     let mut c = case();
     c.graph.count = 17;

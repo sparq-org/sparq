@@ -384,7 +384,7 @@ The non-composable xsd:double building block: a bare IEEE-754 comparison with no
 
 | member | parameters | `circuit_size` |
 | --- | --- | --- |
-| `filter_f64` | — | 3,634 |
+| `filter_f64` | — | 202 |
 
 ### `filter_value_dl`
 
@@ -392,11 +392,11 @@ VALUE lane: FILTER against the committed value handle of the dual-leaf commitmen
 
 | member | parameters | `circuit_size` |
 | --- | --- | --- |
-| `filter_value_dl_bool` | datatype=bool | 3,032 |
-| `filter_value_dl_datetime` | datatype=datetime | 3,070 |
-| `filter_value_dl_decimal` | datatype=decimal | 3,070 |
-| `filter_value_dl_f64` | datatype=f64 | 4,502 |
-| `filter_value_dl_int` | datatype=int | 3,033 |
+| `filter_value_dl_bool` | datatype=bool | 232 |
+| `filter_value_dl_datetime` | datatype=datetime | 315 |
+| `filter_value_dl_decimal` | datatype=decimal | 315 |
+| `filter_value_dl_f64` | datatype=f64 | 363 |
+| `filter_value_dl_int` | datatype=int | 305 |
 
 ## Inference circuits (conclusions from hidden facts; not part of a query proof yet)
 
@@ -486,7 +486,7 @@ c claims from a hidden credential of n facts: issuer, holder, revocation and one
 
 | member | parameters | `circuit_size` |
 | --- | --- | --- |
-| `unlinkable_claims_n16_c4_i4_d10_a4` | n=16, c=4, i=4, d=10, a=4 | 12,511 |
+| `unlinkable_claims_n16_c4_i4_d10_a4` | n=16, c=4, i=4, d=10, a=4 | 9,329 |
 
 ### `unlinkable_delegated`
 
@@ -494,7 +494,7 @@ The same claims, shown by a hidden delegate under the terms that the hidden hold
 
 | member | parameters | `circuit_size` |
 | --- | --- | --- |
-| `unlinkable_delegated_n16_c4_i4_d10_a4` | n=16, c=4, i=4, d=10, a=4 | 16,218 |
+| `unlinkable_delegated_n16_c4_i4_d10_a4` | n=16, c=4, i=4, d=10, a=4 | 13,083 |
 
 ### `revoke_unset`
 
@@ -510,7 +510,7 @@ Revocation non-membership with a hidden status-list reference (depth d, a author
 
 | member | parameters | `circuit_size` |
 | --- | --- | --- |
-| `revoke_hidden_ref_d10_a4` | d=10, a=4 | 4,308 |
+| `revoke_hidden_ref_d10_a4` | d=10, a=4 | 1,597 |
 
 ### `hidden_issuer`
 
@@ -533,9 +533,9 @@ The value lane binds the FILTER operand through the committed value handle of th
 
 | datatype | string lane | gates | value lane | gates | reduction |
 | --- | --- | --- | --- | --- | --- |
-| integer | `filter_int_d2` | 6,052 | `filter_value_dl_int` | 3,033 | 1.9954× |
-| double | `filter_f64_d2` | 6,859 | `filter_value_dl_f64` | 4,502 | 1.5235× |
-| decimal | `filter_decimal_i3_f2` | 6,397 | `filter_value_dl_decimal` | 3,070 | 2.0837× |
+| integer | `filter_int_d2` | 6,052 | `filter_value_dl_int` | 305 | 19.8426× |
+| double | `filter_f64_d2` | 6,859 | `filter_value_dl_f64` | 363 | 18.8953× |
+| decimal | `filter_decimal_i3_f2` | 6,397 | `filter_value_dl_decimal` | 315 | 20.3079× |
 
 > The value lane needs credentials that commit a value handle: the `dual-leaf-v2` method, behind the `dual-leaf` feature, which is off by default. This compares circuit sizes. It says nothing about the cost or the availability of a whole proof.
 

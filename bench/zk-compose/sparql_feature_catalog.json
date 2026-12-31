@@ -96,7 +96,7 @@
         6099
       ],
       "value_lane_member": "filter_value_dl_int",
-      "value_lane_circuit_size": 3033,
+      "value_lane_circuit_size": 305,
       "reduction_target": "value-hook (research/zk-field-native-encoding.md \u00a72.6)",
       "note": "The complex numeric FILTER family. Gate-identical across d (the blake3 token fits one 64-byte block for d<=19). The value hook has LANDED for this lane: `filter_value_dl_int` is the MEASURED dual-leaf sibling (see value_lane_circuit_size, joined \u2014 not a projection). It is legal ONLY against a commitment method that committed a value handle (`dual-leaf` / the `value-only` research dial, crates/sparq-zk-compose/src/dispatch.rs), so the blake3 digit-byte members remain the cost under `string-canonical`. The value lane carries the accepted INV-VL trusted-issuer-honesty downgrade (#769 / CR-G8, sq-qhy4)."
     },
@@ -135,7 +135,7 @@
         "filter_decimal_i3_f2": 6397
       },
       "value_lane_member": "filter_value_dl_decimal",
-      "value_lane_circuit_size": 3070,
+      "value_lane_circuit_size": 315,
       "reduction_target": "value-hook (research/zk-field-native-encoding.md \u00a72.6)",
       "note": "Scaled-decimal lane (i integer digits, f fractional digits). The value hook has LANDED for this lane: `filter_value_dl_decimal` is the MEASURED dual-leaf sibling (joined, not projected), legal only under a value-committing method \u2014 same dispatch rule and same INV-VL downgrade as Q03."
     },
@@ -162,9 +162,9 @@
         6907
       ],
       "floor_member": "filter_f64",
-      "floor_circuit_size": 3634,
+      "floor_circuit_size": 202,
       "value_lane_member": "filter_value_dl_f64",
-      "value_lane_circuit_size": 4502,
+      "value_lane_circuit_size": 363,
       "reduction_target": "value-hook (research/zk-field-native-encoding.md \u00a72.6)",
       "note": "Manifest-composable double FILTER, blake3-bound like filter_int; the raw-compare floor `filter_f64` shows the achievable lower bound. The value hook has LANDED for this lane: `filter_value_dl_f64` is the MEASURED dual-leaf sibling (joined, not projected) \u2014 it sits above the raw-compare floor because it still binds the operand through the dual-leaf Poseidon2 components. Same dispatch rule and INV-VL downgrade as Q03."
     },
@@ -175,16 +175,16 @@
         "filter_value_dl_int",
         "filter_value_dl_bool"
       ],
-      "circuit_size": 3033,
+      "circuit_size": 305,
       "status": "covered",
       "flag": null,
       "circuit_size_per_member": {
-        "filter_value_dl_int": 3033,
-        "filter_value_dl_bool": 3032
+        "filter_value_dl_int": 305,
+        "filter_value_dl_bool": 232
       },
       "circuit_size_range": [
-        3032,
-        3033
+        232,
+        305
       ],
       "note": "Boolean value lane (sq-5xdlk, #3973), now with TWO members, one per dual-leaf version. Under dual-leaf v1 the lane REUSES `filter_value_dl_int` with a PUBLIC boolean `datatype_const` = BLAKE3 key derivation over the xsd:boolean IRI, and the value hooks {0 = false, 1 = true} inside that member's u64 comparison domain, so XSD's false<true order (and the degenerate LT/LE/GT/GE verdicts) falls out of the integer comparison unchanged. Under dual-leaf v2 it targets the DEDICATED `filter_value_dl_bool`, whose public layout is the integer member's but whose relation additionally constrains BOTH the witnessed handle and the public bound to {0, 1} \u2014 so a handle of 2, which the integer member's u64 range decomposition admits, is refused by the relation and not only by the host encoder. Lane separation is the public datatype_const: a leaf recomputed under another lane's constant fails the member's leaf binding \u2014 a property under Poseidon2 collision resistance (the constants themselves are separated by BLAKE3), NOT an audited soundness claim. Opt-in (`dual-leaf`) and only against a value-committing method; the blake3 digit-byte lane has no boolean member. Both encoders are fail-closed on non-canonical lexicals (\"1\"/\"0\" are rejected). Inherits the value lane's INV-VL downgrade (#769 / CR-G8); NOT externally audited (sq-qhy4)."
     },

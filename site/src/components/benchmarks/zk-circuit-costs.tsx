@@ -179,7 +179,7 @@ export function ZkCircuitCostBreakdown() {
             <strong className="text-foreground">Cheapest</strong> —{" "}
             <code className="font-mono">{ZK_CHEAPEST.member}</code> at{" "}
             <span className="tabular">{ZK_CHEAPEST.gate_count.toLocaleString()}</span> gates
-            (a depth-10 Merkle bit-unset).
+            ({ZK_CHEAPEST.primitive}).
           </li>
         </ul>
       </div>

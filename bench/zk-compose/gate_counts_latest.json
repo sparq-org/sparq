@@ -17,7 +17,7 @@
       "circuit_size": 14661
     },
     "filter_f64": {
-      "circuit_size": 3634
+      "circuit_size": 202
     },
     "filter_f64_d1": {
       "circuit_size": 6844
@@ -50,19 +50,19 @@
       "circuit_size": 6373
     },
     "filter_value_dl_bool": {
-      "circuit_size": 3032
+      "circuit_size": 232
     },
     "filter_value_dl_datetime": {
-      "circuit_size": 3070
+      "circuit_size": 315
     },
     "filter_value_dl_decimal": {
-      "circuit_size": 3070
+      "circuit_size": 315
     },
     "filter_value_dl_f64": {
-      "circuit_size": 4502
+      "circuit_size": 363
     },
     "filter_value_dl_int": {
-      "circuit_size": 3033
+      "circuit_size": 305
     },
     "hidden_issuer_d10": {
       "circuit_size": 4249
@@ -251,7 +251,7 @@
       "circuit_size": 136021
     },
     "revoke_hidden_ref_d10_a4": {
-      "circuit_size": 4308
+      "circuit_size": 1597
     },
     "revoke_unset_d10": {
       "circuit_size": 899
@@ -290,10 +290,10 @@
       "circuit_size": 24215
     },
     "unlinkable_claims_n16_c4_i4_d10_a4": {
-      "circuit_size": 12511
+      "circuit_size": 9329
     },
     "unlinkable_delegated_n16_c4_i4_d10_a4": {
-      "circuit_size": 16218
+      "circuit_size": 13083
     }
   }
 }

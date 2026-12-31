@@ -12,6 +12,7 @@
 //! noir-circuit-patterns "Standard library traits").
 
 use crate::filter_int::{OP_EQ, OP_GE, OP_GT, OP_LE, OP_LT, OP_NE};
+use crate::order::{compare_doubles, read_double};
 use crate::short_literal::number_encoding;
 use sparq_ieee754::f64;
 
@@ -124,10 +125,7 @@ pub fn filter_f64_composable_check<let D: u32>(
 
 /// Compare two f64 bit patterns under the public operator selector and
 /// assert the public verdict.
-pub fn filter_f64_check(a_bits: u64, b_bits: u64, op: u32, expected: bool) {
-    assert(op <= OP_NE, "unknown comparison operator");
-    let a = f64::new(a_bits);
-    let b = f64::new(b_bits);
-    let result = f64_verdict(a, b, op);
-    assert_eq(result, expected, "float filter verdict mismatch");
+pub fn filter_f64_check(a_bits: Field, b_bits: Field, op: Field, expected: bool) {
+    let result = compare_doubles(op, read_double(a_bits), read_double(b_bits));
+    assert(result == expected, "float filter verdict mismatch");
 }
