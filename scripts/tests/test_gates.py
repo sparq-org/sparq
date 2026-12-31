@@ -1033,6 +1033,75 @@ class RatchetGateTest(unittest.TestCase):
 # --------------------------------------------------------------------------- #
 # comp_store_bytes_per_triple ratchet enforcement (sq-7d3dj.32.2.5)
 # --------------------------------------------------------------------------- #
+class PerfInputsTest(unittest.TestCase):
+    name = "parse_ns_per_byte"
+
+    def test_bad_readings_do_not_pass_or_set_floors(self):
+        row = {"name": "wasm_bundle_bytes", "value": 10}
+        cfg = {"metrics": {row["name"]: {"floor": 11}}}
+        for rows in ([dict(row, value=v)] for v in (True, -1, "10", None, float("nan"),
+                                                    float("inf"), 0)):
+            self.check_invalid(cfg, rows)
+        self.check_invalid(cfg, [dict(row, value=25), row])
+        self.check_invalid({"metrics": {row["name"]: {"floor": float("nan")}}}, [row])
+        self.check_invalid({"metrics": {row["name"]: {"floor": 1, "threshold": float("inf")}}}, [row])
+
+    def check_invalid(self, cfg, rows):
+        with ratchet.fixtures(cfg, rows) as (base, cur):
+            original = Path(base).read_bytes()
+            for flags in ([], ["--update-baseline"]):
+                with self.subTest(cfg=cfg, rows=rows, flags=flags):
+                    code, _ = ratchet.capture(perf_gate.main, ["gate", *flags, cur, base])
+                    self.assertEqual(code, 1)
+                    self.assertEqual(Path(base).read_bytes(), original)
+
+    def test_empty_gate(self):
+        with ratchet.fixtures({"metrics": {}}, []) as (base, cur):
+            self.assertEqual(ratchet.capture(perf_gate.main, ["gate", cur, base])[0], 1)
+
+    def test_bad_retry_does_not_clear_warning(self):
+        row = {"name": self.name, "value": 1, "unit": "ns/byte"}
+        for rows in ([row, row], [dict(row, unit="ms")], [dict(row, name=[])],
+                     *[[dict(row, value=v)] for v in (True, -2, 0, 10**400, float("nan"))]):
+            with self.subTest(rows=rows):
+                self.assertEqual(perf_gate._parse_remeasure_stdout(json.dumps(rows), {self.name}), {})
+
+    def test_recent_window_by_date(self):
+        with tempfile.TemporaryDirectory() as d:
+            history = Path(d) / "runs.js"
+            points = [{"date": n, "benches": [{"name": self.name, "value": n}]}
+                      for n in (3, 2, 1)]
+            history.write_text(json.dumps({"entries": {"sparq engine": points}}))
+            self.assertEqual(perf_gate.load_series_metric(history, self.name, 2), [2, 3])
+            points[0]["benches"] *= 2
+            history.write_text(json.dumps({"entries": {"sparq engine": points}}))
+            with self.assertRaises(ValueError):
+                perf_gate.load_series_metric(history, self.name, 2)
+
+    def test_recent_data_without_positional_baseline(self):
+        cfg = {"metrics": {self.name: {"floor": 10, "mode": "noise"}}}
+        with ratchet.fixtures(cfg, [{"name": self.name, "value": 1}]) as (base, cur), \
+                patch.object(perf_gate, "DEFAULT_BASELINE", base), chdir(Path(base).parent), \
+                patch.dict(os.environ, PERF_GATE_ALLOW=""):
+            history = Path("previous runs.js")
+            points = [{"date": n, "benches": [{"name": self.name, "value": n}]}
+                      for n in range(7, 0, -1)]
+            history.write_text(json.dumps({"entries": {"sparq engine": points}}))
+            code, _ = ratchet.capture(perf_gate.main,
+                                      ["gate", "--update-baseline", cur, "--recent-data", str(history)])
+            self.assertEqual(code, 0)
+            self.assertEqual(ratchet.load(base)["metrics"][self.name]["floor"], 4.5)
+            self.assertFalse(Path("--recent-data").exists())
+
+    def test_bad_recent_data_cannot_lower_floor(self):
+        cfg = {"metrics": {self.name: {"floor": 10, "mode": "noise"}}}
+        with ratchet.fixtures(cfg, [{"name": self.name, "value": 1}]) as (base, cur):
+            code, _ = ratchet.capture(perf_gate.main, ["gate", "--update-baseline", cur, base,
+                                                      "--recent", self.name + "=-2,-1,1"])
+            self.assertEqual(code, 1)
+            self.assertEqual(ratchet.load(base), cfg)
+
+
 class CompStoreRatchetTest(unittest.TestCase):
     """Mutation tests for the comp_store_bytes_per_triple ratchet.
 
