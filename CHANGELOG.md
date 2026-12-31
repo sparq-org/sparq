@@ -9,6 +9,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **sparq-wasm, @sparq-org/sparq:** when a document uses a prefix that it does not declare,
+  the error of `Store.parseShaclCompact` gives the line and column of that name, not of
+  what follows it.
+
 - HDT files (`sparq-hdt`): `header()` failed for the whole header as soon as one text in it
   contained a quotation mark, a backslash or a line break; it now reads them. `save` wrote
   the classes of the dataset and the formats of its parts as text, so that a search for
