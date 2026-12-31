@@ -1,0 +1,14 @@
+{
+ "pr": 8279,
+ "sha": "2394ba6f8638c96ffa622da3c345f63442d203c2",
+ "title": "fix(geo): measure exact distances to long edges, and find them with the index",
+ "message": "",
+ "thread": "cmsg_01SxfworQBfyevnJT75QXMSG8NvQaoVBi7pt9vVBok1HbC",
+ "joined": "2026-12-31T02:59:05.153992+00:00",
+ "hold_from": "2026-12-31T02:59:05.153992+00:00",
+ "reruns": 0,
+ "built_with": "",
+ "fixes_main": "",
+ "note": "",
+ "side_check_ok": ""
+}
