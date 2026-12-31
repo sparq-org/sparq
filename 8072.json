@@ -9,9 +9,10 @@
  "reruns": 0,
  "built_with": "",
  "fixes_main": "",
- "note": "",
+ "note": "waits for #7970, which a thread queued: they conflict",
  "side_check_ok": "",
  "dependabot": {
   "cargo": false
- }
+ },
+ "state": "waiting"
 }
