@@ -4,9 +4,16 @@ import assert from "node:assert/strict";
 // envelope from service.rs, never wallet state, timing or decoded proof bytes.
 // Whole-field variation is a regression check, not evidence of unlinkability.
 export function checkRepeatedAsk(presentations: readonly string[], domain: string, answer: boolean) {
-  assert.ok(presentations.length >= 2);
+  checkAskSequence(presentations.map(json => ({ json, domain, answer })));
+}
+
+// Keep one comparison set across domain changes and return visits.
+export function checkAskSequence(
+  sessions: readonly { json: string; domain: string; answer: boolean }[],
+) {
+  assert.ok(sessions.length >= 2);
   const seen = new Map<string, Set<string>>();
-  for (const json of presentations) {
+  for (const { json, domain, answer } of sessions) {
     const { requestDigest, inputCommitment, proof, ...open } = JSON.parse(json);
     const { challenge, proofValue, ...metadata } = proof;
     // Account for every public field, including intentionally shared values.

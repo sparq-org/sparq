@@ -1,4 +1,7 @@
 import assert from "node:assert/strict";
+import { mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { test } from "node:test";
 import { thresholdBudget } from "./zk-wallet-policy.js";
 
@@ -41,4 +44,28 @@ test("every split of a small calendar agrees with enumerating the possible days"
       assert.deepEqual(budget.snapshot(), { first: expected[0], last: expected.at(-1), minimum: 5 });
     }
   }
+});
+
+test("a second wallet session resumes both bounds and the minimum from serialized state", () => {
+  // Only the serialized snapshot crosses the session boundary.
+  const path = join(mkdtempSync(join(tmpdir(), "wallet-budget-")), "days.json");
+  function firstSession() {
+    const days = thresholdBudget(1, 31, 7);
+    assert.ok(days.atMost(21)(yes));
+    assert.ok(days.atMost(7)(no));
+    writeFileSync(path, JSON.stringify(days.snapshot()), { mode: 0o600 });
+  }
+
+  firstSession();
+  const stored = readFileSync(path, "utf8");
+  const { first, last, minimum } = JSON.parse(stored);
+  const resumed = thresholdBudget(first, last, minimum);
+  assert.deepEqual(resumed.snapshot(), { first: 8, last: 21, minimum: 7 });
+  assert.ok(resumed.atMost(21)(yes));
+  // This split would be allowed with a fresh month. Only four days remain
+  // above 17 after accounting for the first session.
+  assert.equal(resumed.atMost(17)(no), false);
+  assert.equal(JSON.stringify(resumed.snapshot()), stored);
+  assert.ok(resumed.atMost(14)(no));
+  assert.deepEqual(resumed.snapshot(), { first: 15, last: 21, minimum: 7 });
 });
