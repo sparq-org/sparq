@@ -2,7 +2,7 @@
 //! `research/search-across-solid-pods.md`.
 
 use sparq_fedclient::{
-    parse_srj, solutions_equal, Answer, BindJoin, Capability, Federation, Member,
+    parse_srj, solutions_equal, Answer, BindJoin, Capability, Federation, Member, Outcome,
     PatternProbeConfig, QueryError, Relation, SignedHttp, Transport,
 };
 use sparq_pod_testbed::{person, Fault, Testbed, World};
@@ -11,14 +11,9 @@ use std::time::Duration;
 
 const STRANGER: &str = "https://people.example/stranger#me";
 
-fn ask(
-    pods: &Testbed,
-    http: &SignedHttp,
-    bind_join: BindJoin,
-    query: &str,
-) -> Result<Relation, QueryError> {
+fn members(pods: &Testbed, http: &SignedHttp, bind_join: BindJoin) -> Vec<Member> {
     let endpoints = pods.endpoints().into_iter();
-    let members: Vec<_> = endpoints
+    endpoints
         .map(|url| Member {
             source: Arc::new(http.endpoint(url.as_str())),
             url,
@@ -28,12 +23,25 @@ fn ask(
             },
             descriptor: None,
         })
-        .collect();
-    let federation = Federation::new(&members).probing(http, PatternProbeConfig::default());
-    match federation.query(query)? {
-        Answer::Solutions(solutions) => Ok(solutions),
+        .collect()
+}
+
+fn solutions(answer: Answer) -> Relation {
+    match answer {
+        Answer::Solutions(solutions) => solutions,
         answer => panic!("no solutions: {answer:?}"),
     }
+}
+
+fn ask(
+    pods: &Testbed,
+    http: &SignedHttp,
+    bind_join: BindJoin,
+    query: &str,
+) -> Result<Relation, QueryError> {
+    let members = members(pods, http, bind_join);
+    let federation = Federation::new(&members).probing(http, PatternProbeConfig::default());
+    federation.query(query).map(solutions)
 }
 
 fn assert_same(context: &str, got: &Relation, want: &Relation) {
@@ -127,8 +135,7 @@ fn unreadable_documents_change_no_byte_of_an_answer() {
     assert!(seen.contains("/new-"), "the documents are there");
 }
 
-/// Property C, as far as there is no coverage report: a pod that doesn't answer makes an
-/// error that names it, never a shorter answer.
+/// Property C: a pod that doesn't answer makes an error that names it, never a shorter answer.
 #[test]
 fn a_pod_that_fails_is_an_error() {
     let pods = Testbed::start(World::generate(3, 12));
@@ -153,6 +160,68 @@ fn a_pod_that_fails_is_an_error() {
         pods.set_fault(pod, None);
     }
     ask().unwrap();
+}
+
+/// Property C with [`Federation::query_partial`]: the report names every pod that failed, and
+/// the answer has nothing that the full one lacks.
+#[test]
+fn every_pod_that_fails_is_in_the_report() {
+    let pods = Testbed::start(World::generate(3, 30));
+    let http = pods.client(&person(0));
+    let view = pods.world().view(&person(0));
+    let members = members(&pods, &http, BindJoin::Values);
+    let config = PatternProbeConfig {
+        max_probes: 1000,
+        ..PatternProbeConfig::default()
+    };
+    let federation = Federation::new(&members).probing(&http, config);
+    let faults = [
+        Fault::Status(401),
+        Fault::Status(403),
+        Fault::Status(503),
+        Fault::CutOff,
+    ];
+    for (i, fault) in faults.into_iter().enumerate() {
+        pods.set_fault(20 + i, Some(fault));
+    }
+    let (mut refused, mut shorter) = (Vec::new(), Vec::new());
+    for question in pods.world().questions() {
+        let context = question.name;
+        let got = federation.query_partial(&question.sparql, None).unwrap();
+        for (pod, outcome) in got.outcomes.iter().enumerate() {
+            let failed = matches!(outcome, Outcome::Failed(_));
+            assert_eq!(failed, (20..24).contains(&pod), "{context}, pod {pod}");
+        }
+        let Some(answer) = got.answer else {
+            refused.push(context);
+            continue;
+        };
+        let want = sparq_engine::query_json(&view, &question.sparql).unwrap();
+        let (got, want) = (solutions(answer), parse_srj(&want).unwrap());
+        assert_eq!(got.vars, want.vars, "{context}");
+        for row in &got.rows {
+            // An optional part can be at a pod that failed.
+            let has = |full: &Vec<_>| row.iter().zip(full).all(|(a, b)| a.is_none() || a == b);
+            assert!(want.rows.iter().any(has), "{context}: {row:?}");
+        }
+        if got.rows.len() < want.rows.len() {
+            assert!(!got.rows.is_empty(), "{context}");
+            shorter.push(context);
+        }
+    }
+    assert_eq!(refused, ["count over all pods", "who has not"]);
+    assert_eq!(shorter, ["pods that disagree", "words"]);
+
+    // A pod that hangs leaves time for the others.
+    pods.set_fault(19, Some(Fault::Late(Duration::from_secs(60))));
+    let profile = &pods.world().questions()[0];
+    let time = Duration::from_secs(10);
+    let got = federation
+        .query_partial(&profile.sparql, Some(time))
+        .unwrap();
+    let late = |outcome: &Outcome| *outcome == Outcome::Late;
+    assert_eq!(got.outcomes.iter().position(late), Some(19));
+    assert_eq!(got.outcomes.iter().rposition(late), Some(19));
 }
 
 /// Property D: a bind join sends values of one pod to the others. Without bind joins a pod

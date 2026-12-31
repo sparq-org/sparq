@@ -5,14 +5,17 @@
 use sparq_core::Graph;
 use sparq_fedclient::discovery::{Fetcher, HttpFetcher};
 use sparq_fedclient::{
-    parse_srj, solutions_equal, Answer, Capability, EgressGuard, Endpoint, Federation, FilterClass,
-    Member, PatternProbeConfig, QueryError, Relation, Transport, DEFAULT_BIND_BLOCK,
+    parse_srj, solutions_equal, Answer, Capability, EgressGuard, Endpoint, FedError,
+    FederatedSource, Federation, FilterClass, FragBinding, FragPattern, FragmentPage,
+    FragmentTransport, Member, Outcome, PartialAnswer, PatternProbeConfig, QueryError, Relation,
+    SourceType, SubQuery, TpfSource, Transport, DEFAULT_BIND_BLOCK,
 };
 use sparq_fedplan::{PredPartition, SourceDescriptor, SourceId};
 use sparq_server::{router, serve, AppState, ServerConfig};
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 /// Endpoints in this process, by host name. Each answers from its own graph.
 #[derive(Clone)]
@@ -33,7 +36,8 @@ impl Transport for Endpoints {
     fn fetch(&self, endpoint: &str, query: &str) -> Result<String, String> {
         self.sent.lock().unwrap().push(query.to_owned());
         let body = self.ask(endpoint, query)?;
-        let rows = parse_srj(&body).unwrap().rows.len();
+        // The answer to an ASK has no rows.
+        let rows = parse_srj(&body).map_or(0, |answer| answer.rows.len());
         self.rows.fetch_add(rows, Ordering::Relaxed);
         Ok(body)
     }
@@ -772,4 +776,223 @@ fn servers_equal_the_merged_data() {
             assert_same(query, &merged, &solutions(answer(query, &members, &http)));
         }
     }
+}
+
+/// A source that does `fault` with every request after the first `good` ones.
+struct Faulty {
+    source: Arc<dyn FederatedSource + Send + Sync>,
+    good: usize,
+    fault: fn(String) -> Result<String, FedError>,
+    asked: AtomicUsize,
+}
+
+impl FederatedSource for Faulty {
+    fn source_type(&self) -> SourceType<'_> {
+        self.source.source_type()
+    }
+
+    fn discover(&self) -> Result<(Capability, Option<SourceDescriptor>), FedError> {
+        self.source.discover()
+    }
+
+    fn execute(&self, sub: &SubQuery) -> Result<String, FedError> {
+        let good = self.asked.fetch_add(1, Ordering::Relaxed) < self.good;
+        let body = self.source.execute(sub)?;
+        if good {
+            Ok(body)
+        } else {
+            (self.fault)(body)
+        }
+    }
+}
+
+/// Lets `member` fail after `good` requests.
+fn break_after(
+    member: &mut Member,
+    good: usize,
+    fault: fn(String) -> Result<String, FedError>,
+) -> Arc<Faulty> {
+    let faulty = Arc::new(Faulty {
+        source: Arc::clone(&member.source),
+        good,
+        fault,
+        asked: AtomicUsize::new(0),
+    });
+    member.source = Arc::clone(&faulty) as _;
+    faulty
+}
+
+fn down(_: String) -> Result<String, FedError> {
+    Err(FedError::Transport("down".into()))
+}
+
+fn partial(query: &str, members: &[Member], deadline: Option<Duration>) -> PartialAnswer {
+    let unused = Endpoints {
+        graphs: Arc::default(),
+        sent: Arc::default(),
+        rows: Arc::default(),
+    };
+    Federation::new(members)
+        .probing(&unused, PatternProbeConfig::default())
+        .query_partial(query, deadline)
+        .unwrap_or_else(|e| panic!("{query}: {e}"))
+}
+
+/// Whether `right` has each part of `answer`, perhaps with more values in a solution.
+fn covers(right: &Answer, answer: &Answer) -> bool {
+    if let (Answer::Solutions(right), Answer::Solutions(answer)) = (right, answer) {
+        let known: BTreeSet<String> = right.rows.iter().map(|row| format!("{row:?}")).collect();
+        return right.vars == answer.vars
+            && answer.rows.iter().all(|row| {
+                let extends = |more: &Vec<Option<oxrdf::Term>>| {
+                    row.iter().zip(more).all(|(cell, more)| cell.is_none() || cell == more)
+                };
+                known.contains(&format!("{row:?}")) || right.rows.iter().any(extends)
+            });
+    }
+    let right = lines(right);
+    lines(answer).iter().all(|line| right.contains(line))
+}
+
+#[test]
+fn random_queries_without_all_sources_give_nothing_wrong() {
+    let mut counts: BTreeMap<&str, usize> = BTreeMap::new();
+    let mut count = |what, yes: bool| *counts.entry(what).or_default() += usize::from(yes);
+    for seed in 1..=2500 {
+        let mut rng = Rng(seed);
+        let (parts, merged) = data(&mut rng);
+        let mut queries = Queries { rng, fresh: 0 };
+        for described in [false, true] {
+            let query = queries.query();
+            let (_, mut members) = federation(&parts, described);
+            let sources: Vec<Arc<Faulty>> = members
+                .iter_mut()
+                .map(|member| {
+                    let good = [0, 1, 2, usize::MAX, usize::MAX][queries.rng.below(5)];
+                    break_after(member, good, down)
+                })
+                .collect();
+            let context = format!("{seed} {described} {query}");
+            let got = partial(&query, &members, None);
+            for (source, outcome) in sources.iter().zip(&got.outcomes) {
+                let want = match source.asked.load(Ordering::Relaxed) {
+                    0 => Outcome::NotAsked,
+                    n if n <= source.good => Outcome::Answered,
+                    _ => Outcome::Failed(FedError::Transport("down".into())),
+                };
+                assert_eq!(*outcome, want, "{context}");
+            }
+            let complete = got.is_complete();
+            let want = expected(&merged, &query);
+            count("complete", complete);
+            count("no answer", got.answer.is_none());
+            if let Some(got) = got.answer {
+                assert!(covers(&want, &got), "{context}: {got:?}");
+                let (got, want) = (lines(&got), lines(&want));
+                assert!(!complete || got == want, "{context}");
+                count("shorter answer", !complete && !got.is_empty() && got.len() < want.len());
+                count("same answer", !complete && !got.is_empty() && got == want);
+            } else {
+                assert!(!complete, "{context}");
+            }
+        }
+    }
+    assert!(counts.values().all(|n| *n > 50), "{counts:?}");
+}
+
+#[test]
+fn a_report_names_each_missing_source() {
+    let data = parts([
+        &["<urn:s> <urn:p> <urn:o>"],
+        &["<urn:t> <urn:p> <urn:o>", "<urn:s> <urn:q> <urn:x>"],
+        &["<urn:s> <urn:r> <urn:x>"],
+    ]);
+    let cut = |mut body: String| {
+        body.truncate(body.len() / 2);
+        Ok(body)
+    };
+    for (fault, reason) in [(down as fn(_) -> _, "down"), (cut, "JSON")] {
+        for (query, want) in [
+            ("SELECT ?s { ?s <urn:p> ?o }", Some("s <urn:s>")),
+            ("SELECT ?s ?x { ?s <urn:p> ?o OPTIONAL { ?s <urn:q> ?x } }", Some("s <urn:s>")),
+            ("ASK { ?s <urn:p> ?o }", Some("true")),
+            ("ASK { ?s <urn:q> ?o }", None),
+            ("SELECT (COUNT(*) AS ?n) { ?s <urn:p> ?o }", None),
+            ("SELECT * { ?s <urn:p> ?o FILTER NOT EXISTS { ?s <urn:q> ?x } }", None),
+        ] {
+            let (_, mut members) = federation(&data, true);
+            let source = break_after(&mut members[1], 0, fault);
+            let got = partial(query, &members, None);
+            assert!(!got.is_complete(), "{query}");
+            let answer = got.answer.map(|answer| lines(&answer).join(" "));
+            assert_eq!(answer.as_deref(), want, "{query}");
+            let [first, Outcome::Failed(error), Outcome::NotAsked] = &got.outcomes[..] else {
+                panic!("{query}: {:?}", got.outcomes);
+            };
+            assert_eq!(*first == Outcome::Answered, query.contains("<urn:p>"), "{query}");
+            assert!(error.to_string().contains(reason), "{query}: {error}");
+            assert_eq!(source.asked.load(Ordering::Relaxed), 1, "{query}: asked again");
+        }
+    }
+    // Without a fault it is the answer of `query`.
+    let (endpoints, members) = federation(&data, true);
+    let query = "SELECT (COUNT(*) AS ?n) { ?s <urn:p> ?o }";
+    let got = partial(query, &members, Some(Duration::MAX));
+    assert!(got.is_complete());
+    let want = answer(query, &members, &endpoints).unwrap();
+    assert_eq!(lines(&got.answer.unwrap()), lines(&want));
+}
+
+#[test]
+fn no_source_can_exceed_the_deadline() {
+    let data = parts([&["<urn:s> <urn:p> <urn:o>"], &["<urn:t> <urn:p> <urn:o>"]]);
+    let query = "SELECT ?s { ?s <urn:p> ?o }";
+    for described in [false, true] {
+        let (_, mut members) = federation(&data, described);
+        break_after(&mut members[1], 0, |_| {
+            std::thread::sleep(Duration::from_secs(60));
+            down(String::new())
+        });
+        let start = Instant::now();
+        let got = partial(query, &members, Some(Duration::from_millis(500)));
+        assert!(start.elapsed() < Duration::from_secs(20));
+        assert_eq!(got.outcomes[1], Outcome::Late);
+        // The probe of the first source came in time, the request behind it perhaps not.
+        if described {
+            assert_eq!(got.outcomes[0], Outcome::Answered);
+            assert_eq!(lines(&got.answer.unwrap()), ["s <urn:s>"]);
+        }
+
+        let (endpoints, members) = federation(&data, described);
+        let got = partial(query, &members, Some(Duration::ZERO));
+        assert_eq!(got.outcomes, [Outcome::Late, Outcome::Late]);
+        assert!(lines(&got.answer.unwrap()).is_empty());
+        assert!(endpoints.sent.lock().unwrap().is_empty());
+    }
+}
+
+struct NoFragments;
+
+impl FragmentTransport for NoFragments {
+    fn fetch_fragment(
+        &self,
+        _url: &str,
+        _pattern: &FragPattern,
+        _bindings: &[FragBinding],
+        _page: Option<&str>,
+    ) -> Result<FragmentPage, String> {
+        Err("down".into())
+    }
+}
+
+#[test]
+fn a_missing_fragment_server_is_in_the_report() {
+    let data = parts([&["<urn:s> <urn:p> <urn:o>"], &[]]);
+    let (_, mut members) = federation(&data, false);
+    members[1].source = Arc::new(TpfSource::new("http://m1.example/", Box::new(NoFragments)));
+    members[1].capability = Capability::tpf();
+    let got = partial("SELECT ?s { ?s <urn:p> ?o }", &members, None);
+    assert_eq!(lines(&got.answer.unwrap()), ["s <urn:s>"]);
+    assert_eq!(got.outcomes[0], Outcome::Answered);
+    assert!(matches!(&got.outcomes[1], Outcome::Failed(e) if e.to_string().contains("down")));
 }

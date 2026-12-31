@@ -36,7 +36,10 @@
 
 mod algebra;
 mod blanks;
+mod partial;
 mod paths;
+
+pub use partial::{Outcome, PartialAnswer};
 
 use crate::discovery::{discover, Fetcher};
 use crate::execute::{ask_one, Answers, Source};
@@ -311,7 +314,8 @@ impl Sources {
             .collect();
         let config = PatternProbeConfig::default();
         let (fetcher, config) = federation.prober.unwrap_or((&NoProbes, config));
-        let mut session = PatternProbeSession::new(fetcher, config);
+        let session = PatternProbeSession::new(fetcher, config);
+        let mut session = session.with_workers(federation.options.workers);
         let bgp = Bgp::new(patterns.values().map(|t| normal(plan_terms(t))).collect());
         let found = select_sources_with_pattern_probes(&bgp, &probed, &mut session);
         let unknown = |m: &Member| SourceDescriptor::builder(SourceId::new(&m.url)).build();

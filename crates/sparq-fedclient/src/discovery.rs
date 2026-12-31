@@ -69,6 +69,10 @@ use crate::source::pct_encode;
 #[cfg(not(target_arch = "wasm32"))]
 use crate::ureq_egress::{Client, GuardedHttp};
 use sparq_fedplan::{SourceDescriptor, SourceId};
+#[cfg(feature = "pattern_probe")]
+use std::collections::hash_map::Entry;
+#[cfg(feature = "pattern_probe")]
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 // ─── Vocabulary IRIs (must match sparq-server/src/descriptors.rs exactly) ────────────
 
@@ -535,7 +539,7 @@ fn iri_eq(t: &oxrdf::Term, iri: &str) -> bool {
 /// `accept` is the desired `Accept` header (discovery asks for `application/n-triples` so the
 /// served descriptor comes back in the exact syntax the parsers consume). The implementation
 /// returns the body on a 2xx, or an `Err` describing the failure (4xx/5xx/transport/SSRF).
-pub trait Fetcher {
+pub trait Fetcher: Sync {
     /// GET `url` with the given `Accept`, returning the response body or an error string.
     fn get(&self, url: &str, accept: &str) -> Result<String, String>;
 }
@@ -601,13 +605,15 @@ pub struct PatternProbeStats {
 /// Bounded, per-query pattern probe cache over the existing SSRF-policy-controlled [`Fetcher`].
 ///
 /// Construct one session per federated query and pass it to
-/// `crate::planner::select_sources_with_pattern_probes`. Failures are cached as `Unknown`, so a
+/// `crate::planner::select_sources_with_pattern_probes`, which sends several probes at once
+/// ([`with_workers`](Self::with_workers)). Failures are cached as `Unknown`, so a
 /// repeated pattern (or a bind-join with many bindings) never reissues the probe.
 /// sq-fx5id.
 #[cfg(feature = "pattern_probe")]
 pub struct PatternProbeSession<'a> {
     fetcher: &'a dyn Fetcher,
     config: PatternProbeConfig,
+    workers: usize,
     cache: rustc_hash::FxHashMap<String, PatternProbeOutcome>,
     stats: PatternProbeStats,
 }
@@ -624,9 +630,16 @@ impl<'a> PatternProbeSession<'a> {
         Self {
             fetcher,
             config,
+            workers: 4,
             cache: rustc_hash::FxHashMap::default(),
             stats: PatternProbeStats::default(),
         }
+    }
+
+    /// Set how many probes can run at the same time. The default is 4.
+    pub fn with_workers(mut self, workers: usize) -> Self {
+        self.workers = workers;
+        self
     }
 
     /// The normalized configuration used by this session.
@@ -649,67 +662,121 @@ impl<'a> PatternProbeSession<'a> {
         endpoint: &str,
         pattern: &sparq_fedplan::TriplePattern,
     ) -> PatternProbeOutcome {
-        // A pattern that cannot be written as SPARQL is never probed; the source is kept.
-        let Ok(clause) = crate::planner::render_pattern_clause(pattern) else {
-            return PatternProbeOutcome::Unknown;
-        };
-        let key = format!("{}\0{}", endpoint, clause);
-        if let Some(outcome) = self.cache.get(&key).copied() {
-            self.stats.cache_hits += 1;
-            return outcome;
-        }
-
-        let ask = format!("ASK {{ {clause} }}");
-        let outcome = match self.fetch_query(endpoint, &ask, "application/sparql-results+json") {
-            Ok(body) => match parse_ask_boolean(&body) {
-                Ok(false) => PatternProbeOutcome::Empty,
-                Ok(true) => self.observe_cardinality(endpoint, &clause),
-                Err(_) => PatternProbeOutcome::Unknown,
-            },
-            Err(()) => PatternProbeOutcome::Unknown,
-        };
-        self.cache.insert(key, outcome);
-        outcome
+        self.probe_all(&[(endpoint, pattern)])[0]
     }
 
-    fn observe_cardinality(&mut self, endpoint: &str, clause: &str) -> PatternProbeOutcome {
-        let query = format!(
-            "SELECT * WHERE {{ {clause} }} LIMIT {}",
-            self.config.cardinality_cap
-        );
-        let Ok(body) = self.fetch_query(endpoint, &query, "application/sparql-results+json") else {
-            return PatternProbeOutcome::Unknown;
+    /// [`probe`](Self::probe) for each pair. The pairs share the request budget in their order,
+    /// first for the ASKs of all, then for the SELECTs.
+    pub(crate) fn probe_all(
+        &mut self,
+        pairs: &[(&str, &sparq_fedplan::TriplePattern)],
+    ) -> Vec<PatternProbeOutcome> {
+        let clause = |(endpoint, pattern): &(_, &_)| {
+            // A pattern that cannot be written as SPARQL is never probed; the source is kept.
+            Some((*endpoint, crate::planner::render_pattern_clause(pattern).ok()?))
         };
-        let Ok(json) = serde_json::from_str::<serde_json::Value>(&body) else {
-            return PatternProbeOutcome::Unknown;
-        };
-        let Some(bindings) = json
-            .get("results")
-            .and_then(|results| results.get("bindings"))
-            .and_then(serde_json::Value::as_array)
-        else {
-            return PatternProbeOutcome::Unknown;
-        };
-        if bindings.is_empty() {
-            // ASK true + zero SELECT rows is internally inconsistent. Fail open.
-            return PatternProbeOutcome::Unknown;
-        }
-        PatternProbeOutcome::Cardinality {
-            observed: bindings.len(),
-            capped: bindings.len() >= self.config.cardinality_cap,
-        }
+        self.probe_clauses(&pairs.iter().map(clause).collect::<Vec<_>>())
     }
 
-    fn fetch_query(&mut self, endpoint: &str, query: &str, accept: &str) -> Result<String, ()> {
-        if self.stats.requests_issued >= self.config.max_probes {
-            self.stats.budget_exhausted = true;
-            return Err(());
+    /// The same for endpoints with the text of a group graph pattern.
+    fn probe_clauses(&mut self, probes: &[Option<(&str, String)>]) -> Vec<PatternProbeOutcome> {
+        let key = |(endpoint, clause): &(&str, String)| format!("{endpoint}\0{clause}");
+        let mut new = Vec::new();
+        for probe in probes.iter().flatten() {
+            match self.cache.entry(key(probe)) {
+                Entry::Occupied(_) => self.stats.cache_hits += 1,
+                Entry::Vacant(entry) => {
+                    entry.insert(PatternProbeOutcome::Unknown);
+                    new.push(probe);
+                }
+            }
         }
-        self.stats.requests_issued += 1;
-        self.fetcher
-            .get(&probe_url(endpoint, query), accept)
-            .map_err(|_| ())
+        let asked = self.fetch_queries(&new, |clause| format!("ASK {{ {clause} }}"));
+        let mut live = Vec::new();
+        for (probe, body) in new.into_iter().zip(asked) {
+            match body.map(|body| parse_ask_boolean(&body)) {
+                Some(Ok(true)) => live.push(probe),
+                Some(Ok(false)) => {
+                    self.cache.insert(key(probe), PatternProbeOutcome::Empty);
+                }
+                Some(Err(_)) | None => {}
+            }
+        }
+        let cap = self.config.cardinality_cap;
+        let observed = self.fetch_queries(&live, |clause| {
+            format!("SELECT * WHERE {{ {clause} }} LIMIT {cap}")
+        });
+        for (probe, body) in live.into_iter().zip(observed) {
+            // ASK true and no SELECT rows is internally inconsistent. Fail open.
+            if let Some(observed) = body.and_then(|body| count_rows(&body)).filter(|n| *n > 0) {
+                let capped = observed >= cap;
+                let found = PatternProbeOutcome::Cardinality { observed, capped };
+                self.cache.insert(key(probe), found);
+            }
+        }
+        let outcome = |probe: &_| self.cache.get(&key(probe)).copied();
+        probes
+            .iter()
+            .map(|probe| probe.as_ref().and_then(outcome).unwrap_or(PatternProbeOutcome::Unknown))
+            .collect()
     }
+
+    /// The body for each query that succeeds. The budget counts the others too.
+    fn fetch_queries(
+        &mut self,
+        probes: &[&(&str, String)],
+        query: impl Fn(&str) -> String + Sync,
+    ) -> Vec<Option<String>> {
+        let budget = self.config.max_probes.saturating_sub(self.stats.requests_issued);
+        let paid = probes.len().min(budget);
+        self.stats.requests_issued += paid;
+        self.stats.budget_exhausted |= paid < probes.len();
+        let fetcher = self.fetcher;
+        let mut bodies = at_once(&probes[..paid], self.workers, |(endpoint, clause)| {
+            let url = probe_url(endpoint, &query(clause));
+            fetcher.get(&url, "application/sparql-results+json").ok()
+        });
+        bodies.resize(probes.len(), None);
+        bodies
+    }
+}
+
+/// The number of solutions in a SPARQL JSON result.
+#[cfg(feature = "pattern_probe")]
+fn count_rows(body: &str) -> Option<usize> {
+    let json: serde_json::Value = serde_json::from_str(body).ok()?;
+    Some(json.get("results")?.get("bindings")?.as_array()?.len())
+}
+
+/// `f` of each item, for up to `workers` items at the same time.
+#[cfg(feature = "pattern_probe")]
+fn at_once<T: Sync, R: Send>(
+    items: &[T],
+    workers: usize,
+    f: impl Fn(&T) -> R + Sync,
+) -> Vec<R> {
+    let workers = workers.min(items.len());
+    if workers <= 1 {
+        return items.iter().map(f).collect();
+    }
+    let next = AtomicUsize::new(0);
+    let work = || {
+        let mut results = Vec::new();
+        loop {
+            let i = next.fetch_add(1, Ordering::Relaxed);
+            let Some(item) = items.get(i) else {
+                return results;
+            };
+            results.push((i, f(item)));
+        }
+    };
+    let mut results: Vec<(usize, R)> = std::thread::scope(|scope| {
+        let threads: Vec<_> = (0..workers).map(|_| scope.spawn(work)).collect();
+        let results = threads.into_iter().map(|thread| thread.join());
+        results.flat_map(|r| r.unwrap_or_else(|panic| std::panic::resume_unwind(panic))).collect()
+    });
+    results.sort_by_key(|(i, _)| *i);
+    results.into_iter().map(|(_, result)| result).collect()
 }
 
 /// The GET form of `query` against `endpoint`. The endpoint's own query parameters are kept,

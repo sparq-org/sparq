@@ -47,6 +47,12 @@ The native client executes those plans.
     have length zero at any node needs all triples with blank nodes, which is a third run.
   - `tests/federate.rs` compares all this with the engine over the merged data, for random
     queries and random partitions of the data. The example `federate` prints an answer as JSON.
+  - `Federation::query_partial` runs the same way over wrapped sources. The wrapper keeps the
+    first failure of its source and gives an empty answer from then on. All requests pass
+    through `FederatedSource::request`, also those to fragment servers. Missing triples can only
+    remove solutions of a query without negation, aggregates or a sorted LIMIT, or leave a
+    variable of an OPTIONAL empty. The code checks the query for that before it returns an
+    answer with gaps.
 - **Private sources** (`signed`): `SignedHttp` is a `Transport` and a `Fetcher` that signs in,
   for example to Solid pods. Give it one `Storage` for each base URL with credentials:
 

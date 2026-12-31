@@ -137,8 +137,9 @@ let selection = select_sources_with_pattern_probes(
 );
 ```
 
-The request budget is per query and counts every ASK/SELECT HTTP request; repeated
-source-pattern pairs are cached. Served VoID cardinalities issue no probe. Recall safety is
+Up to four probes run at the same time; `PatternProbeSession::with_workers` changes that. The
+request budget is per query and counts every ASK/SELECT HTTP request, first the ASKs of all
+pairs, then the SELECTs. Repeated source-pattern pairs are cached. Served VoID cardinalities issue no probe. Recall safety is
 load-bearing: only an exact ASK `false` removes a source. Timeout, HTTP/parse error,
 inconsistent responses, or budget exhaustion retain it with the uniform fallback. A successful
 capped SELECT row count replaces that fallback and can change ranking/join order, never the
@@ -182,7 +183,41 @@ over your own `Transport`.
   all matching triples with blank nodes from each source in one answer. Fragment servers and
   endpoints without FILTER can't do that. The query then ends with `QueryError::BlankNode`,
   never with a wrong answer.
-- **Failures:** if a source fails, so does the query. There are no partial answers.
+- **Failures:** if a source fails, so does the query. `query_partial` goes on without it.
+
+### Go on without the sources that fail
+
+`query_partial(sparql, deadline)` counts a source that fails or comes too late as empty from
+then on, and reports what came from each member:
+
+```rust
+use sparq_fedclient::Outcome;
+use std::time::Duration;
+
+let found = federation.query_partial(sparql, Some(Duration::from_secs(5)))?;
+for (member, outcome) in members.iter().zip(&found.outcomes) {
+    match outcome {
+        Outcome::Failed(error) => println!("{} failed: {error}", member.url),
+        Outcome::Late => println!("{} did not answer in time", member.url),
+        _ => {}
+    }
+}
+match found.answer {
+    Some(answer) if found.is_complete() => show(answer),
+    Some(answer) => show_as_incomplete(answer),
+    None => println!("Too much is missing for an answer"),
+}
+```
+
+- Each solution in `answer` also holds with the missing data. More solutions can be missing. A
+  variable of an OPTIONAL can lack a value that a missing source has.
+- `answer` is `None` if data is missing and could make a solution wrong: aggregates, MINUS,
+  NOT EXISTS, ORDER BY with LIMIT, an expression over a variable of an OPTIONAL, and an ASK
+  that found nothing.
+- One request takes at most half of the time that is left, so that a source that hangs leaves
+  time for the others. `StreamOptions::workers` limits how many requests run at once.
+- A source that refuses the reader's token is `Failed`. A Solid pod that got no token answers
+  from its public data, so it is `Answered`.
 
 ## Plan the join (bind vs hash)
 

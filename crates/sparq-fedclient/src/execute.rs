@@ -284,8 +284,12 @@ enum Ask {
 
 impl Arm {
     fn fetch(&self, values: &str, vars: &[String]) -> Result<Relation, FedError> {
-        let answer = match &self.ask {
-            Ask::Fragment(tp) => fetch_leaf_relation(self.source.as_ref(), tp),
+        let source = Arc::clone(&self.source);
+        let mut answer = self.source.request(match &self.ask {
+            Ask::Fragment(tp) => {
+                let tp = tp.clone();
+                Box::new(move || fetch_leaf_relation(source.as_ref(), &tp).map_err(failure))
+            }
             Ask::Sparql(sub, place) => {
                 let sparql = match place.as_deref() {
                     // Only variables come before the first brace.
@@ -294,15 +298,12 @@ impl Arm {
                     Some(place) => sub.sparql.replace(place, values),
                 };
                 let project = sub.project.clone();
-                self.source
-                    .execute(&SubQuery { sparql, project })
-                    .map_err(InterpError::Source)
-                    .and_then(|body| parse_srj(&body).map_err(InterpError::BadSrj))
+                let sub = SubQuery { sparql, project };
+                Box::new(move || {
+                    let body = source.execute(&sub)?;
+                    parse_srj(&body).map_err(|e| failure(InterpError::BadSrj(e)))
+                })
             }
-        };
-        let mut answer = answer.map_err(|e| match e {
-            InterpError::Source(e) => e,
-            e => FedError::Transport(e.to_string()),
         })?;
         if self.named {
             let blank = |term: &RdfTerm| matches!(term, RdfTerm::BlankNode(_));
@@ -317,6 +318,13 @@ impl Arm {
             vars: vars.to_vec(),
             rows,
         })
+    }
+}
+
+fn failure(e: InterpError) -> FedError {
+    match e {
+        InterpError::Source(e) => e,
+        e => FedError::Transport(e.to_string()),
     }
 }
 

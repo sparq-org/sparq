@@ -100,6 +100,7 @@
 
 #[cfg(not(target_arch = "wasm32"))]
 use crate::ureq_egress::{Client, GuardedHttp};
+use crate::Relation;
 use sparq_engine::brtpf::Position;
 use std::collections::HashSet;
 use std::net::IpAddr;
@@ -623,7 +624,16 @@ pub trait FederatedSource {
     /// forwards `sub.sparql` to the transport, and returns the raw SRJ body. The SRJ→
     /// solution parse and the streaming boundary are Phase 5. sq-rsxf.
     fn execute(&self, sub: &SubQuery) -> Result<String, FedError>;
+
+    /// Call `read`, which sends one request to this source and reads the answer. A wrapper
+    /// around a source can decide here what a failure means.
+    fn request(&self, read: Read) -> Result<Relation, FedError> {
+        read()
+    }
 }
+
+/// Sends one request and reads the solutions.
+pub type Read = Box<dyn FnOnce() -> Result<Relation, FedError> + Send>;
 
 // ─── SourceType — the enum of adapters ──────────────────────────────────────────────
 

@@ -3,7 +3,8 @@
 
 A streaming federation **client** for SPARQL endpoints, brTPF, TPF and the local engine.
 `Federation` (feature `federate`) answers a whole SELECT, ASK or CONSTRUCT over several
-endpoints as if their data were one graph. The [`federate`](examples/federate.rs) example runs
+endpoints as if their data were one graph. `Federation::query_partial` goes on without the
+sources that fail and reports them. The [`federate`](examples/federate.rs) example runs
 one query on the command line.
 
 Below it, `select::Select` plans one basic graph pattern with FILTER, ORDER BY and LIMIT for
