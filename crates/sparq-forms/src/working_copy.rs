@@ -9,6 +9,9 @@
 //! <g#removed-0> a wc:Removal ; rdf:reifies <<( ex:alice ex:name "Alice" )>> .
 //! ```
 //!
+//! When the name of the graph has a fragment already, the changes are
+//! `<g-added-0>` and so on: an IRI has only one fragment.
+//!
 //! A triple term does not assert its triple, so no query sees a drafted value as
 //! a fact, not even one over the union of all graphs. What such a query does see
 //! is these bookkeeping triples.
@@ -39,12 +42,18 @@ pub(crate) fn record(graph: &NamedNode, focus: &Term, changes: &Changes) -> Vec<
         Triple::new(graph.clone(), rdf_type.clone(), term("WorkingCopy")),
         Triple::new(graph.clone(), term("focus"), focus.clone()),
     ];
+    let separator = if graph.as_str().contains('#') {
+        '-'
+    } else {
+        '#'
+    };
     for (class, prefix, triples) in [
         ("Addition", "added", &changes.added),
         ("Removal", "removed", &changes.removed),
     ] {
         for (i, triple) in triples.iter().enumerate() {
-            let change = NamedNode::new_unchecked(format!("{}#{prefix}-{i}", graph.as_str()));
+            let change = format!("{}{separator}{prefix}-{i}", graph.as_str());
+            let change = NamedNode::new_unchecked(change);
             out.push(Triple::new(change.clone(), rdf_type.clone(), term(class)));
             out.push(Triple::new(
                 change,

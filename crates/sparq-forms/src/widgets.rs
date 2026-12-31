@@ -9,23 +9,23 @@
 //!
 //! # The documented scoring table
 //!
-//! Scores marked *(sparq)* are documented sparq extensions: DASH leaves those
-//! widgets manual-only (`null`), but a **headless** deriver must auto-select
+//! Scores marked *(sparq)* are documented sparq extensions: DASH leaves most of
+//! those widgets manual-only (`null`), but a **headless** deriver must auto-select
 //! deterministically, so the strong shape signals (`sh:class`, `sh:node`,
-//! `dash:rootClass`) promote their natural widget. An explicit `dash:editor` /
-//! `dash:viewer` statement always overrides the whole table.
+//! `dash:rootClass`) promote their natural widget, and `sh:in` goes before `sh:class`.
+//! An explicit `dash:editor` / `dash:viewer` statement always overrides the whole table.
 //!
 //! | Editor | Score |
 //! |---|---|
-//! | `dash:TextFieldEditor` | 10 — literal value (or permitted datatype) that is neither `rdf:langString` nor `xsd:boolean`; 2 *(sparq)* — empty untyped field with no IRI/enum/nested signal (generic fallback) |
-//! | `dash:TextFieldWithLangEditor` | 11 — `rdf:langString` value, or both `rdf:langString` and `xsd:string` permitted; 5 — `rdf:langString` permitted and not `dash:singleLine false` |
+//! | `dash:TextFieldEditor` | 10 — literal value (or permitted datatype) that is neither `rdf:langString` nor `xsd:boolean`; 2 *(sparq)* — empty field that permits only dates or times with a picker, or an empty untyped field with no IRI/enum/nested signal (generic fallback) |
+//! | `dash:TextFieldWithLangEditor` | 11 — `rdf:langString` value, or both `rdf:langString` and `xsd:string` permitted for an empty field or an `xsd:string` value; 5 — `rdf:langString` permitted and not `dash:singleLine false` |
 //! | `dash:TextAreaEditor` | 0 — `dash:singleLine true`; 20 — `xsd:string` (value or permitted) with `dash:singleLine false`; 5 — `xsd:string` value; 2 — `xsd:string` permitted; manual — custom datatype |
 //! | `dash:TextAreaWithLangEditor` | 0 — `dash:singleLine true`; 15 — `rdf:langString` value with `dash:singleLine false`; 5 — `rdf:langString` value or permitted |
 //! | `dash:BooleanSelectEditor` | 10 — `xsd:boolean` value or `sh:datatype xsd:boolean`; manual — literal-shaped field without a datatype |
 //! | `dash:DatePickerEditor` | 10 — `xsd:date` value; 5 — `sh:datatype xsd:date` |
 //! | `dash:DateTimePickerEditor` | 10 — `xsd:dateTime` value; 5 — `sh:datatype xsd:dateTime` |
-//! | `dash:EnumSelectEditor` | 10 — `sh:in` present |
-//! | `dash:AutoCompleteEditor` | 1 — IRI value, or empty field shaped IRI (`sh:class` / `sh:nodeKind sh:IRI`) |
+//! | `dash:EnumSelectEditor` | 12 *(sparq)* — `sh:in` present (DASH: 10, which ties with the pickers) |
+//! | `dash:AutoCompleteEditor` | 1 — IRI value, or empty field shaped IRI (`sh:class`, or an `sh:nodeKind` that allows IRIs and no literals) |
 //! | `dash:InstancesSelectEditor` | 12 *(sparq)* — `sh:class` present (DASH: manual) |
 //! | `dash:URIEditor` | 10 — IRI value or empty field, with `sh:nodeKind sh:IRI` and no `sh:class`; manual — other IRI values |
 //! | `dash:RichTextEditor` | 10 — `rdf:HTML` value or `sh:datatype rdf:HTML` |
@@ -263,9 +263,17 @@ fn permits_lang(ctx: &WidgetContext) -> bool {
     ctx.constraints.datatype.iter().any(|d| is_lang(d))
 }
 
-/// The field is shaped as an IRI field: `sh:class`, or `sh:nodeKind sh:IRI`.
+/// `sh:nodeKind` rules literals out.
+fn no_literal(ctx: &WidgetContext) -> bool {
+    let kinds = &ctx.constraints.node_kind;
+    !kinds.is_empty() && !kinds.iter().any(|kind| kind.ends_with("Literal"))
+}
+
+/// The field is shaped as an IRI field: `sh:class`, or an `sh:nodeKind` that allows
+/// IRIs and no literals.
 fn iri_shaped(ctx: &WidgetContext) -> bool {
-    !ctx.constraints.class.is_empty() || ctx.constraints.node_kind.iter().any(|k| k == SH_IRI)
+    !ctx.constraints.class.is_empty()
+        || (no_literal(ctx) && ctx.constraints.node_kind.iter().any(|k| k.contains("IRI")))
 }
 
 /// `dash:singleLine` (also set by the SHACL 1.2 `sh:singleLine` component).
@@ -287,13 +295,16 @@ fn text_field(ctx: &WidgetContext) -> Suitability {
             _ => Suitability::Unsuitable,
         };
     }
-    if ctx
+    let mut typed = ctx
         .constraints
         .datatype
         .iter()
-        .any(|d| !is_lang(d) && d != XSD_BOOLEAN && d != RDF_HTML)
-    {
-        return Suitability::Score(10);
+        .filter(|d| !is_lang(d) && *d != XSD_BOOLEAN && *d != RDF_HTML)
+        .peekable();
+    if typed.peek().is_some() {
+        // The pickers score 5 for an empty field, so text must not hide them.
+        let only_dates = typed.all(|d| d == XSD_DATE || d == XSD_DATETIME);
+        return Suitability::Score(if only_dates { 2 } else { 10 });
     }
     // (sparq) generic fallback for an empty, wholly unconstrained literal-ish
     // field: nothing signals IRI/enum/nested, so a plain text field applies.
@@ -301,7 +312,7 @@ fn text_field(ctx: &WidgetContext) -> Suitability {
         && !iri_shaped(ctx)
         && ctx.constraints.in_values.is_empty()
         && ctx.constraints.node_shape.is_none()
-        && !ctx.constraints.node_kind.iter().any(|k| k.ends_with("BlankNode"))
+        && !no_literal(ctx)
     {
         return Suitability::Score(2);
     }
@@ -309,8 +320,10 @@ fn text_field(ctx: &WidgetContext) -> Suitability {
 }
 
 fn text_field_with_lang(ctx: &WidgetContext) -> Suitability {
-    if value_datatype(ctx).as_deref().is_some_and(is_lang)
-        || (ctx.value.is_none() && permits_lang(ctx) && permits(ctx, XSD_STRING))
+    let datatype = value_datatype(ctx);
+    let plain = ctx.value.is_none() || datatype.as_deref() == Some(XSD_STRING);
+    if datatype.as_deref().is_some_and(is_lang)
+        || (plain && permits_lang(ctx) && permits(ctx, XSD_STRING))
     {
         return Suitability::Score(11);
     }
@@ -373,7 +386,7 @@ fn boolean_select(ctx: &WidgetContext) -> Suitability {
     if permits(ctx, XSD_BOOLEAN) {
         return Suitability::Score(10);
     }
-    if ctx.constraints.datatype.is_empty() && !iri_shaped(ctx) {
+    if ctx.constraints.datatype.is_empty() && !iri_shaped(ctx) && !no_literal(ctx) {
         return Suitability::Manual; // literal-shaped without a datatype
     }
     Suitability::Unsuitable
@@ -398,8 +411,10 @@ fn date_like(ctx: &WidgetContext, dt: &str) -> Suitability {
 }
 
 fn enum_select(ctx: &WidgetContext) -> Suitability {
+    // (sparq) 10 in DASH. The list is closed, so it goes before a widget that also
+    // accepts other values of the datatype or the class.
     if !ctx.constraints.in_values.is_empty() {
-        return Suitability::Score(10);
+        return Suitability::Score(12);
     }
     Suitability::Unsuitable
 }
@@ -618,6 +633,16 @@ mod tests {
         let mut dt = c();
         dt.datatype = vec!["http://www.w3.org/2001/XMLSchema#integer".into()];
         assert_eq!(score(&r, true, "TextFieldEditor", None, &dt), Suitability::Score(10));
+        dt.datatype = vec![XSD_DATE.into(), XSD_DATETIME.into()];
+        assert_eq!(
+            score(&r, true, "TextFieldEditor", None, &dt),
+            Suitability::Score(2)
+        );
+        dt.datatype.push(XSD_STRING.into());
+        assert_eq!(
+            score(&r, true, "TextFieldEditor", None, &dt),
+            Suitability::Score(10)
+        );
         // (sparq) generic fallback: empty, wholly unconstrained field.
         assert_eq!(score(&r, true, "TextFieldEditor", None, &c()), Suitability::Score(2));
         let mut cls = c();
@@ -717,8 +742,15 @@ mod tests {
         let r = WidgetRegistry::dash();
         let mut e = c();
         e.in_values = vec![crate::description::TermRef::from_term(&lit("a"))];
-        assert_eq!(score(&r, true, "EnumSelectEditor", None, &e), Suitability::Score(10));
-        assert_eq!(score(&r, true, "EnumSelectEditor", Some(&lit("a")), &c()), Suitability::Unsuitable);
+        // (sparq) 12 — DASH gives 10.
+        assert_eq!(
+            score(&r, true, "EnumSelectEditor", None, &e),
+            Suitability::Score(12)
+        );
+        assert_eq!(
+            score(&r, true, "EnumSelectEditor", Some(&lit("a")), &c()),
+            Suitability::Unsuitable
+        );
     }
 
     #[test]
@@ -826,8 +858,7 @@ mod tests {
     #[test]
     fn resolve_editor_picks_best_and_lists_alternatives() {
         let r = WidgetRegistry::dash();
-        // sh:in on a literal: EnumSelect(10) beats TextField(10)? both 10 —
-        // ties break lexicographically: EnumSelectEditor < TextFieldEditor.
+        // sh:in on a literal: EnumSelect(12) beats TextField(10).
         let e = Constraints {
             in_values: vec![crate::description::TermRef::from_term(&lit("a"))],
             ..Constraints::default()
@@ -839,7 +870,7 @@ mod tests {
         };
         let res = r.resolve_editor(&ctx);
         assert_eq!(res.selected.as_deref(), Some(&*format!("{DASH}EnumSelectEditor")));
-        assert_eq!(res.score, Some(10));
+        assert_eq!(res.score, Some(12));
         // TextField(10) is the first runner-up; TextArea(5) follows.
         assert_eq!(res.alternatives[0], format!("{DASH}TextFieldEditor"));
         assert!(res.alternatives.contains(&format!("{DASH}TextAreaEditor")));

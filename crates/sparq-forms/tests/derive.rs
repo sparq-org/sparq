@@ -13,6 +13,7 @@ use sparq_shacl::ShapesModel;
 const PREFIXES: &str = r#"
   @prefix sh: <http://www.w3.org/ns/shacl#> .
   @prefix xsd: <http://www.w3.org/2001/XMLSchema#> .
+  @prefix rdf: <http://www.w3.org/1999/02/22-rdf-syntax-ns#> .
   @prefix rdfs: <http://www.w3.org/2000/01/rdf-schema#> .
   @prefix dash: <http://datashapes.org/dash#> .
   @prefix ex: <http://example.org/> .
@@ -394,4 +395,120 @@ fn deriving_a_form_stops_when_the_enclosing_budget_runs_out() {
     assert!(result.is_err());
     assert!(forms[0].validation.is_empty() && !forms[0].groups.is_empty());
     assert!(forms[1].validation.len() == 1 && forms[1].groups.is_empty());
+}
+
+/// The form of `ex:x` for one property shape on `ex:p`.
+fn one_field(constraints: &str, data: &str) -> sparq_forms::FormField {
+    let shapes = g(&format!(
+        "ex:S a sh:NodeShape ; sh:targetNode ex:x ; sh:property [ sh:path ex:p ; {constraints} ] ."
+    ));
+    let form = derive_form(&g(data), &shapes, &iri("x"), &FormOptions::default());
+    form.groups[0].fields[0].clone()
+}
+
+fn editor(field: &sparq_forms::FormField) -> &str {
+    let editor = field.widget.editor.as_deref().unwrap_or_default();
+    editor.strip_prefix(DASH).unwrap_or(editor)
+}
+
+#[test]
+fn an_empty_date_field_gets_the_picker_a_filled_one_has() {
+    for (datatype, value, picker) in [
+        ("xsd:date", "2026-01-02", "DatePickerEditor"),
+        (
+            "xsd:dateTime",
+            "2026-01-02T03:04:05",
+            "DateTimePickerEditor",
+        ),
+    ] {
+        let filled = format!("ex:x ex:p \"{value}\"^^{datatype} .");
+        for data in ["", &filled] {
+            let field = one_field(&format!("sh:datatype {datatype}"), data);
+            assert_eq!(editor(&field), picker, "{datatype} with {data:?}");
+            let text = format!("{DASH}TextFieldEditor");
+            assert!(field.widget.editor_alternatives.contains(&text));
+        }
+    }
+    // Text is allowed as well, so a picker would shut it out.
+    let either = "sh:or ( [ sh:datatype xsd:date ] [ sh:datatype xsd:string ] )";
+    assert_eq!(editor(&one_field(either, "")), "TextFieldEditor");
+    let either = "sh:datatype ( xsd:date xsd:string )";
+    assert_eq!(editor(&one_field(either, "")), "TextFieldEditor");
+}
+
+#[test]
+fn a_closed_list_of_values_is_chosen_from() {
+    for (constraints, value) in [
+        ("sh:class ex:Country ; sh:in ( ex:fr ex:de )", "ex:fr"),
+        ("sh:nodeKind sh:IRI ; sh:in ( ex:fr ex:de )", "ex:fr"),
+        (
+            "sh:datatype xsd:date ; sh:in ( \"2026-01-01\"^^xsd:date \"2026-07-01\"^^xsd:date )",
+            "\"2026-01-01\"^^xsd:date",
+        ),
+        ("sh:datatype xsd:boolean ; sh:in ( true )", "true"),
+        ("sh:in ( \"yes\"@en \"oui\"@fr )", "\"yes\"@en"),
+    ] {
+        for data in [String::new(), format!("ex:x ex:p {value} .")] {
+            let field = one_field(constraints, &data);
+            assert_eq!(editor(&field), "EnumSelectEditor", "{constraints} {data}");
+        }
+    }
+}
+
+#[test]
+fn plain_text_can_get_a_language_where_both_are_allowed() {
+    let both = "sh:datatype ( xsd:string rdf:langString )";
+    for data in ["", "ex:x ex:p \"hello\" .", "ex:x ex:p \"hello\"@en ."] {
+        assert_eq!(
+            editor(&one_field(both, data)),
+            "TextFieldWithLangEditor",
+            "{data}"
+        );
+    }
+    assert_eq!(
+        editor(&one_field(
+            "sh:datatype xsd:string",
+            "ex:x ex:p \"hello\" ."
+        )),
+        "TextFieldEditor"
+    );
+}
+
+#[test]
+fn a_field_that_takes_no_literal_gets_no_text_editor() {
+    for (kinds, expected) in [
+        ("sh:BlankNodeOrIRI", "AutoCompleteEditor"),
+        ("( sh:BlankNode sh:IRI )", "URIEditor"),
+        ("sh:BlankNode", ""),
+    ] {
+        let field = one_field(&format!("sh:nodeKind {kinds}"), "");
+        assert_eq!(editor(&field), expected, "{kinds}");
+        for literal in ["TextFieldEditor", "BooleanSelectEditor"] {
+            let literal = format!("{DASH}{literal}");
+            assert!(
+                !field.widget.editor_alternatives.contains(&literal),
+                "{kinds}"
+            );
+        }
+    }
+    for kinds in ["sh:IRIOrLiteral", "sh:BlankNodeOrLiteral", "sh:Literal"] {
+        let field = one_field(&format!("sh:nodeKind {kinds}"), "");
+        assert_eq!(editor(&field), "TextFieldEditor", "{kinds}");
+    }
+}
+
+#[test]
+fn an_iri_without_a_local_name_is_its_own_label() {
+    let data = g("ex:x <http://example.org/vocab/name/> 1 ; <http://example.org/age#> 2 .");
+    let form = derive_form(&data, &g(""), &iri("x"), &FormOptions::default());
+    let labels: Vec<&str> = form
+        .groups
+        .iter()
+        .flat_map(|group| &group.fields)
+        .map(|field| field.label.as_str())
+        .collect();
+    assert_eq!(
+        labels,
+        ["http://example.org/age#", "http://example.org/vocab/name/"]
+    );
 }
