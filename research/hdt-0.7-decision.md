@@ -127,11 +127,10 @@ its own. There is no perf *case* for the upgrade.
 
 What it still **borrows** from the `hdt` crate is the **low-level byte readers/writers** of
 the container sections (`FourSectDict::read`, `DictSectPFC::compress`, `Sequence::read`,
-`Bitmap::read`, `TriplesBitmap::from_triples`, the `*::write` methods, `ControlInfo`,
-`Header`, the `containers::rdf` term types). These are stable, well-tested, on-disk-quirk-
-exact (the 3-vbyte PFC preamble, the deliberate vbyte off-by-one, CRC8/CRC32 layout). The
-`sophia` feature is only pulled on the **opt-in `write`** path (`hdt/sophia`); the read path
-is already sophia-free.
+`Bitmap::read`, the `*::write` methods, `ControlInfo`, `Header`, the `containers::rdf`
+term types). These are stable, well-tested, on-disk-quirk-
+exact (the 3-vbyte PFC preamble, the deliberate vbyte off-by-one, CRC8/CRC32 layout). Neither
+reading nor writing needs a feature of the crate.
 
 ### 2b. What a full roll-our-own (drop the `hdt` dep entirely) would buy
 

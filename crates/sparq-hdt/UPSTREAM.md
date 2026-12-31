@@ -28,22 +28,18 @@ its own in-memory dict + triples with no N-Triples text round-trip.
 **Why it is obviated.** On current `hdt` master the section builders sparq needs
 are already `pub` and **not** gated behind `sophia`:
 
-- `DictSectPFC::compress(&BTreeSet<&str>, block_size) -> DictSectPFC` — gate-free.
-- `TriplesBitmap::from_triples(&[TripleId]) -> TriplesBitmap` — gate-free.
+- `DictSectPFC::compress_iter(terms, num_terms, block_size) -> DictSectPFC` — gate-free.
+- `Sequence::new_from_u32(&[u32]) -> Sequence` — gate-free.
 
 Upstream also split the N-Triples ingest path (`lasso` / `oxttl`) out into its own
 `nt` feature, so the `sophia` term adapter is no longer dragged in just to reach
-the builders. (Note: there is **no** `Hdt::from_triples` constructor on the `Hdt`
-struct itself — the in-memory build is done at the section level via the two
-builders above, which is what sparq does.)
+the builders.
 
-sparq already builds + writes a spec-conformant archive directly from these:
-`sparq-hdt/src/encode.rs` calls `DictSectPFC::compress` per FourSectDict section and
-`TriplesBitmap::from_triples` for the SPO bitmaps, with **no** N-Triples text
-round-trip (the `save` path — `crates/sparq-hdt/src/write.rs` — and the
-`encode.rs`/`decode.rs` round-trip oracle confirm this). So no upstream change is
-required for the write path; this item is closed (tracked under landed bead
-`sq-ashy`).
+`sparq-hdt/src/encode.rs` builds the dictionary sections and the two sequences with them, and
+writes the two bitmaps itself: `TriplesBitmap::from_triples` also builds the wavelet matrix
+and the object index, which a file does not contain, and 0.8.0 no longer has it. So no
+upstream change is required for the write path; this item is closed (tracked under landed
+bead `sq-ashy`).
 
 > **Dependency status ([GPT-5] sq-2l1).** sparq now uses `hdt` 0.7 and enables its
 > narrower `nt` feature for N-Triples fixture generation. The upstream `sophia`
@@ -97,8 +93,7 @@ maintainer review — so it is not merged. Tracking bead: `sq-fkj`.
 > sparq's direct decoder (below) is the default load path.
 >
 > **Checked again for `hdt` 0.8.0 (2026-12-31, issue #3516).** It has no decode-only entry
-> point. It also removes the public `TriplesBitmap::from_triples` that `encode.rs` uses, and
-> needs a newer Rust than this workspace, so sparq stays on 0.7.
+> point, and needs a newer Rust than this workspace, so sparq stays on 0.7.
 
 **What it adds.** `Hdt::read` eagerly calls `TriplesBitmap::new`, which builds —
 purely to serve triple-pattern / object / predicate QUERIES — a wavelet matrix
@@ -137,7 +132,7 @@ point instead.
 
 **Finding (sq-qalqs, verified against `hdt` 0.4.0).** The HDT spec — and the
 hdt-cpp / hdt-java reference implementations, and sparq's own `save` encoder
-(`encode.rs::hdt_term_string`) — store a literal's lexical form **RAW** in the
+(`encode.rs::push_hdt_term`) — store a literal's lexical form **RAW** in the
 dictionary (the sections are length-delimited, so no escaping is needed). Upstream
 `FourSectDict::read_nt` (0.4, `sophia` feature) instead stores the sophia/rio
 **N-Triples-escaped term rendering** (`q.object.to_string()` after only stripping

@@ -223,6 +223,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   dictionary once instead of twice. The ids stay the same. `StageTimings`, which only
   benchmarks use, no longer has `dict_merge`. (#3517)
 
+- **sparq-hdt:** `save` (feature `write`) is many times faster. It no longer searches the
+  finished dictionary for every triple, nor builds an index that the file does not contain.
+  The same graph now always gives the same bytes; two properties used to change places at
+  random. The feature adds no dependency any more.
+
 ### Deprecated
 
 - **sparq-shacl:** `parse_scs` and `parse_scs_to_graph` (`scs::parse`,
