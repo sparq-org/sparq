@@ -212,8 +212,14 @@ pub(super) mod tests {
             "{ ?x :size ?v . ( ?v 0 ) math:product ?w . ?y :size ?w . ?z :kind ?k } => { ?k :is ?w }",
             // The new facts of a later round start the rows.
             "{ ?x :kind ?k } => { ?x :sort ?k } . { ?x :sort ?k . ?y :sort ?k } => { ?k a :Used }",
+            "{ ?x :kind ?k } => { ?x :sort ?k } .
+                { ?x :sort ?k . ?y :sort ?k . ?y :rare ?r } => { ?k :with ?r }",
+            // A join that needs one match is not worth another order.
+            "{ ?x :kind ?k . ?y :kind ?k . ?z :rare ?r . ?z :size ?v } => { ?k :with ?v }",
             // The joins change places.
             "{ ?x :size ?v . ?y :all ?o . ?z :all ?o . ?x :rare ?r . ?x :next ?y } => { ?x :ok ?r }",
+            "{ ?x :all ?o . ?y :all ?o . ?x :next ?y . ?x :kind ?k . ?k log:notEqualTo :k0 .
+                ?z :kind ?k . ?z :size ?v } => { ?k :with ?v }",
         ] {
             let (all, now) = tried(&format!("{}{rule} .", data(n)));
             assert!(all > n * n / 8 && now < 20 * n, "{rule}: {all} {now}");
@@ -223,13 +229,22 @@ pub(super) mod tests {
     #[test]
     fn other_rows_stay() {
         let n = 40;
+        // The facts of a closure inside a rule are the parts of a formula. Its joins change
+        // places too.
+        let inside = format!(
+            "{{ {{ {} {{ ?x :all ?o . ?y :all ?o . ?x :next ?y . ?x :kind ?k . ?z :kind ?k .
+                ?k log:notEqualTo :k0 . ?w :kind ?k }} => {{ ?k a :Used }} }}
+                log:conclusion ?c }} => {{ :all :have ?c }} .",
+            data(n)
+        );
+        let (all, now) = tried(&inside);
+        assert!(all == now && all > 0, "{all} {now}");
         for rule in [
             // Everything is read.
             "{ ?x :kind ?k . ?y :kind ?k } => { ?x :same ?y }",
             "{ ?x :kind ?k . ?y :kind ?k . ?x log:notEqualTo ?y } => { ?x :same ?y }",
             // The list has one item for each row.
             "{ ( ?k { ?x :kind ?k . ?y :kind ?k } ?l ) log:collectAllIn ?s } => { :all :are ?l }",
-            // The facts of a closure inside a rule are the parts of a formula.
             "{ { :a :p 1 . :b :p 1 . :c :p 1 . { ?x :p ?k . ?y :p ?k } => { ?k a :Used } }
                 log:conclusion ?c } => { :all :have ?c }",
             // The scoped formula could name any variable.
@@ -294,6 +309,7 @@ pub(super) mod tests {
             // Rows with other variables.
             row(&[("v", "1"), ("k", "a"), ("y", "2")]),
             row(&[("v", "2"), ("k", "a"), ("y", "2")]),
+            row(&[("v", "2"), ("k", "a"), ("y", "1"), ("z", "2")]),
         ];
         let left = |merge: &dyn Fn(&mut Vec<Binding>)| {
             let mut rows = rows.to_vec();
@@ -307,15 +323,27 @@ pub(super) mod tests {
                 "k=a y=2 z=1",
                 "k=b y=2 z=2",
                 "k=a v=1 y=2",
-                "k=a v=2 y=2"
+                "k=a v=2 y=2",
+                "k=a v=2 y=1 z=2"
             ]
         );
         assert_eq!(
             left(&|rows| unread.merge(rows, 0, 1, &run)),
-            ["z=2", "z=1", "v=1", "v=2"]
+            ["z=2", "z=1", "v=1", "v=2", "v=2 z=2"]
         );
         // Atoms before it still read `?y` and `?k`.
-        assert_eq!(left(&|rows| unread.merge_started(rows, 1, &run)).len(), 6);
+        assert_eq!(
+            left(&|rows| unread.merge_started(rows, 1, &run)),
+            left(&|_| {})
+        );
+        let late = Truncation::top_level_with(ClosureLimits {
+            deadline: Some(std::time::Instant::now()),
+            ..Default::default()
+        });
+        for _ in 0..1000 {
+            left(&|rows| unread.merge(rows, 0, 0, &late));
+        }
+        assert!(late.refusal().is_some_and(|e| e.contains("deadline")));
     }
 
     fn show(row: &Binding) -> String {
@@ -360,9 +388,14 @@ pub(super) mod tests {
                 "{ :a :b ?v }",
             ];
             let values = &values[..if self.below(2) == 0 { 7 } else { 10 }];
+            // With many nodes a wrong fact is seldom one that is there anyway.
+            let nodes = &[":a", ":b", ":c", ":d", ":e", ":f", ":g", ":h", ":i", ":j"];
+            let nodes = &nodes[..if self.below(2) == 0 { 4 } else { 10 }];
             for _ in 0..30 {
-                let s = self.pick(&[":a", ":b", ":c", ":d"]);
-                writeln!(src, "{s} :p{} {} .", self.below(3), self.pick(values)).expect("written");
+                let of = [nodes, values][self.below(2)];
+                let (s, o) = (self.pick(nodes), self.pick(of));
+                let p = self.pick(&[":p0", ":p1", ":p2", ":later"]);
+                writeln!(src, "{s} {p} {o} .").expect("written");
             }
             src
         }
@@ -399,6 +432,8 @@ pub(super) mod tests {
                 };
                 writeln!(src, "{{ {} }} => {{ {head} }} .", atoms.join(" . ")).expect("written");
             }
+            // Many new facts in the second round.
+            src += "{ ?a :later ?b } => { ?a :p1 ?b } .\n";
             if self.below(6) == 0 {
                 src += "{ ?a :p3 ?b } <= { ?b :p1 ?a } .\n";
             }

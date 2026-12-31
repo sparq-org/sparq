@@ -219,7 +219,8 @@ pub(super) mod tests {
             let values = &values[..if self.below(2) == 0 { 7 } else { 10 }];
             for _ in 0..30 {
                 let s = self.pick(&[":a", ":b", ":c", ":d"]);
-                writeln!(src, "{s} :p{} {} .", self.below(3), self.pick(values)).expect("written");
+                let p = self.pick(&[":p0", ":p1", ":p2", ":later"]);
+                writeln!(src, "{s} {p} {} .", self.pick(values)).expect("written");
             }
             let vars = ["?x", "?y", "?z", "?w"];
             for _ in 0..1 + self.below(3) {
@@ -255,6 +256,8 @@ pub(super) mod tests {
                 };
                 writeln!(src, "{{ {} }} => {{ {head} }} .", atoms.join(" . ")).expect("written");
             }
+            // Many new facts in the second round.
+            src += "{ ?a :later ?b } => { ?a :p1 ?b } .\n";
             if self.below(4) == 0 {
                 src += "{ ?a :p3 ?b } <= { ?b :p1 ?a } .\n";
             }
