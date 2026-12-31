@@ -12,8 +12,11 @@ Do NOT remove the auth.existingSecret wiring — without it writes (and optional
 reads) are unauthenticated.
 {{- else if eq .Values.server "lws" }}
 NOTE: lws (sparq-lws-core) values are active. This server is fail-closed by
-default (anonymous mutation rejected, DPoP required). The image is available once
-sq-lmz40 ships.
+default (anonymous mutation rejected, DPoP required).
+{{- if not .Values.persistence.enabled }}
+Its pods are in memory and are lost when the pod restarts: set persistence.enabled=true
+to keep them.
+{{- end }}
 Health (liveness):  http(s)://<HOST>/livez
 Health (readiness): http(s)://<HOST>/readyz
 {{- end }}
@@ -24,5 +27,5 @@ Ingress URL:  https://{{ .Values.ingress.host }}
 TLS:          enabled (cert from Secret {{ .Values.ingress.tls.secretName }})
 {{- else }}
 Ingress:      disabled. Access via port-forward:
-              kubectl port-forward svc/{{ include "sparq.fullname" . }} {{ include "sparq.servicePort" . }}:{{ include "sparq.servicePort" . }}
+              kubectl port-forward -n {{ .Release.Namespace }} svc/{{ include "sparq.serviceName" . }} {{ include "sparq.servicePort" . }}:{{ include "sparq.servicePort" . }}
 {{- end }}

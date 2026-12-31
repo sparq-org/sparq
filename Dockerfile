@@ -69,6 +69,8 @@ RUN cargo install --locked cargo-auditable
 # drop-in for `cargo build` that embeds the dependency manifest (GX-7).
 RUN cargo auditable build --release --locked -p sparq-server ${CARGO_FLAGS}
 
+RUN mkdir /data
+
 # -------- runtime --------
 # [OPUS-4.8] SHA-pinned (Scorecard PinnedDependencies). Tag kept on its own comment line
 # above the FROM (an inline trailing `# tag` breaks FROM's arg parser — see builder above).
@@ -95,7 +97,8 @@ LABEL org.opencontainers.image.title="sparq-server" \
 
 COPY --from=builder /build/target/release/sparq-server /usr/local/bin/sparq-server
 
-# Conventional mount point for read-only datasets.
+# Give the nonroot user ownership of new data volumes.
+COPY --from=builder --chown=65532:65532 /data /data
 VOLUME ["/data"]
 EXPOSE 3030
 

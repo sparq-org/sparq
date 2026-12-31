@@ -35,8 +35,9 @@ The epic asks for turnkey deploys of **two deployable servers**:
   in-tree comments (root `Dockerfile` header, `scripts/docker-smoke.sh`) still say
   `ghcr.io/sparq-org/sparq-server` from before the org move — templates MUST use the
   `sparq-org` ref (parameterised; see §1). Flagged as an open question for the maintainer.
-- ⏳ **LWS image is NOT yet published.** `sq-lmz40` (child of `sq-fqrv4`) is OPEN and already
-  carries a detailed, correct spec: new `crates/sparq-lws-core/Dockerfile`, port **3000**
+- ✅ **The LWS image is published since release 0.1.2.** When this record was written it was
+  not: `sq-lmz40` (child of `sq-fqrv4`) was open and already
+  carried a detailed, correct spec: new `crates/sparq-lws-core/Dockerfile`, port **3000**
   via `SOLID_SERVER_BIND=0.0.0.0:3000`, non-root, `/livez`+`/readyz`, anonymous mutation
   rejected, its own `.github/workflows/lws-container.yml`, multi-arch GHCR manifest with
   SBOM/provenance. This design **adopts that contract verbatim** as the LWS image contract
@@ -99,7 +100,7 @@ bidirectional WebID↔issuer check — all **default-on** (`main.rs` config bloc
 | TLS env | `SOLID_SERVER_TLS_CERT` + `SOLID_SERVER_TLS_KEY` (PEM paths; both-set ⇒ TLS, else plain TCP) | `tls.rs`, `main.rs` |
 | Secure defaults | anonymous mutation rejected; HTTPS-only WebIDs; DPoP required; `SOLID_SERVER_BIDIRECTIONAL=strict` | `main.rs` (all default-on) |
 | Dev-only escape hatches (NEVER in a prod template) | `SOLID_SERVER_ALLOW_LOOPBACK`, `SOLID_SERVER_SEED_CONFORMANCE`, `SOLID_SERVER_SEED_BENCH`, `SOLID_SERVER_ALLOW_SEED_NONMEMORY` | `main.rs` (documented dev/IT-only) |
-| Scale-out seam | `SOLID_SERVER_REPLAY_REDIS_URL` (+ `redis-replay` feature) for a shared DPoP-jti replay store across replicas | `main.rs` |
+| Shared replay check | `SOLID_SERVER_REPLAY_REDIS_URL` for one DPoP-jti replay store across a writer and its read replicas (§1.3) | `main.rs` |
 
 > **Note the health-path asymmetry.** sparq-server = `/health`; LWS = `/livez` + `/readyz`.
 > Templates MUST make the health path a **per-server parameter**, not a constant. This is
@@ -114,9 +115,11 @@ zero-input the way sparq-server can: the minimum viable LWS deploy still needs t
 to name a trusted IdP. Templates surface this as a required parameter with a documented
 default IdP guidance note (e.g. a public Solid OIDC provider), and the `/readyz` gate is
 the seam that keeps a mis-configured instance from serving traffic behind a load balancer.
-The `redis-replay` scale-out is the only path to >1 replica with correct replay protection
-(single-instance in-memory replay set otherwise) — Helm/ECS multi-replica values MUST wire
-Redis or pin `replicas: 1`.
+**Corrected in December 2026:** this record first took `redis-replay` for enough to run more than
+one replica. It is not. Redis shares only the check for replayed proofs, and every instance has its
+own pods. All templates pin one instance. More reads need the
+[read replicas](../skills/solid-lws-server/references/read-replicas.md), one writer with followers,
+for which no template exists yet.
 
 ## 2. Secure defaults — copy-into-each-template rules (the hard part)
 
@@ -234,8 +237,8 @@ user deploys one or the other with the same template family.
   App-level auth is the token (R1); optionally note Cloud Run's own IAM `--no-allow-
   unauthenticated` as a stronger front door for internal use.
 - **Health:** Cloud Run startup + liveness HTTP probes → `/health` / `/readyz`; set
-  `min-instances` ≥ 1 to avoid cold-start on the health path (R7). LWS multi-instance needs
-  Redis replay (§1.3) or `max-instances: 1`.
+  `min-instances` ≥ 1 to avoid cold-start on the health path (R7). LWS has
+  `max-instances: 1` (§1.3).
 - **User sets:** `server` selector, image ref/tag, region, min/max instances, token,
   LWS issuer/base-URL.
 
@@ -260,8 +263,8 @@ user deploys one or the other with the same template family.
   alongside for the no-Helm path.
 - **Auth/secrets/TLS:** token referenced from a k8s `Secret` (values via `--set` /
   `--set-file` / external-secrets, never inlined in `values.yaml`, R4); a minimal
-  `ServiceAccount` (R5); TLS at the Ingress via cert-manager (R3). LWS multi-replica ⇒
-  `values.redis.url` wired to a shared replay store or `replicas: 1` enforced (§1.3).
+  `ServiceAccount` (R5); TLS at the Ingress via cert-manager (R3). LWS has
+  `replicas: 1` enforced (§1.3).
 - **Health:** container `livenessProbe`/`readinessProbe` → `/health` (sparq-server) or
   `/livez`+`/readyz` (LWS), defaulted by the `server` selector (R7).
 - **User sets:** `server`, image/tag, `replicaCount`, `ingress.host`, `ingress.tls`,

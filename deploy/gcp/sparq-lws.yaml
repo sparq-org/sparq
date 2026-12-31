@@ -1,8 +1,7 @@
 # [SONNET-4.6] sq-agolp — GCP Cloud Run service spec: sparq-lws-core (Solid/LWS server).
 #
-# STATUS: Activates once sq-lmz40 ships (the ghcr.io/sparq-org/sparq-lws-core image is not
-# yet published). The spec is structurally complete and schema-valid. Deploy once sq-lmz40
-# lands and the image is available at ghcr.io/sparq-org/sparq-lws-core.
+# DURABILITY LIMIT: Cloud Run has no persistent volume that the server can use, so it keeps its
+# pods in memory and loses them when the instance is replaced. See deploy/gcp/README.md.
 #
 # SECURE-DEFAULTS NOTICE (R2/R9):
 # The sparq-server image is open-by-default at the image layer. This spec does not deploy that
@@ -17,7 +16,7 @@
 #
 # PREREQUISITES:
 #   1. Enable Cloud Run + Secret Manager APIs:
-#        gcloud services enable run.googleapis.com secretmanager.googleapis.com
+#        gcloud services enable run.googleapis.com iam.googleapis.com secretmanager.googleapis.com
 #
 #   2. Set your public HTTPS base URL and trusted OIDC issuer before deploying:
 #      These are required parameters — LWS cannot self-issue tokens and needs an
@@ -27,7 +26,7 @@
 #        gcloud iam service-accounts create sparq-lws-sa \
 #          --display-name="sparq-lws Cloud Run runtime SA"
 #
-#      If storing any secrets in Secret Manager for LWS (e.g. Redis URL):
+#      If storing any secrets in Secret Manager for LWS:
 #        gcloud secrets add-iam-policy-binding <secret-name> \
 #          --member="serviceAccount:sparq-lws-sa@PROJECT_ID.iam.gserviceaccount.com" \
 #          --role="roles/secretmanager.secretAccessor"
@@ -43,13 +42,12 @@
 #     deterministic HTTPS URL is used as SOLID_SERVER_BASE_URL. [GPT-5.6]
 #   - Public invocation is explicit because LWS performs its own OIDC/DPoP authorization.
 #     [GPT-5.6]
-#   - max-instances: 1 default. Multi-instance requires Redis DPoP replay store
-#     (SOLID_SERVER_REPLAY_REDIS_URL + redis-replay feature, §1.3 of the design record).
-#     Do NOT increase max-instances without wiring Redis first.
+#   - max-instances: 1. Do NOT increase it: every instance has its own pods. A shared Redis
+#     (SOLID_SERVER_REPLAY_REDIS_URL) shares only the check for replayed DPoP proofs.
 #   - Dedicated service account sparq-lws-sa with minimal permissions only (R5).
 #   - Health: /livez (liveness) + /readyz (readiness) — asymmetric from sparq-server (R7).
 #   - No Secret Manager reference by default (LWS has no equivalent of SPARQ_AUTH_TOKEN;
-#     its auth is the OIDC issuer contract). Add a secretKeyRef for Redis URL if scaling.
+#     its auth is the OIDC issuer contract).
 
 apiVersion: serving.knative.dev/v1
 kind: Service
@@ -63,7 +61,7 @@ metadata:
     # [GPT-5.6] Public invocation is intentional; LWS OIDC/DPoP is the front door.
     run.googleapis.com/invoker-iam-disabled: "true"
     run.googleapis.com/description: >
-      sparq Solid/LWS server (sq-agolp, activates once sq-lmz40 ships). Fail-closed by
+      sparq Solid/LWS server (sq-agolp). Fail-closed by
       design: anonymous mutation rejected, DPoP required, HTTPS-only WebIDs. R2 enforced
       at the image layer. Do not set dev-only escape hatches in production.
 spec:
@@ -72,13 +70,10 @@ spec:
       annotations:
         # Min 1 instance: keeps the Solid server warm; avoids cold-start on /readyz.
         autoscaling.knative.dev/minScale: "1"
-        # Max 1 instance: DPoP replay protection requires single-instance or Redis.
-        # Increase ONLY after wiring SOLID_SERVER_REPLAY_REDIS_URL (§1.3).
+        # Max 1 instance: every instance has its own pods. Do not increase it.
         autoscaling.knative.dev/maxScale: "1"
         # [GPT-5.6] Cloud Run custom probes require instance-based CPU allocation.
         run.googleapis.com/cpu-throttling: "false"
-        # [GPT-5.6] If Redis replay is enabled, uncomment this exact secret alias mapping.
-        # run.googleapis.com/secrets: sparq-lws-redis-url:projects/PROJECT_ID/secrets/sparq-lws-redis-url
     spec:
       # Dedicated least-privilege service account (R5).
       # Replace PROJECT_ID with your GCP project ID.
@@ -89,7 +84,6 @@ spec:
 
       containers:
         - name: sparq-lws
-          # Image: activates once sq-lmz40 ships.
           # Replace :latest with a specific release tag in production.
           image: ghcr.io/sparq-org/sparq-lws-core:latest
 
@@ -117,14 +111,6 @@ spec:
             # Optional: override the audience claim (defaults to SOLID_SERVER_BASE_URL).
             # - name: SOLID_SERVER_AUDIENCE
             #   value: "https://your-lws-domain.example.com"
-
-            # Optional: Redis URL for DPoP replay store across multiple instances.
-            # Required if max-instances > 1. Use Secret Manager secretKeyRef for the URL.
-            # - name: SOLID_SERVER_REPLAY_REDIS_URL
-            #   valueFrom:
-            #     secretKeyRef:
-            #       name: sparq-lws-redis-url
-            #       key: "1"
 
             # NEVER set in production (dev-only escape hatches — R2):
             # SOLID_SERVER_ALLOW_LOOPBACK, SOLID_SERVER_SEED_CONFORMANCE,

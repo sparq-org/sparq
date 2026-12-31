@@ -8,8 +8,8 @@
 apiVersion: networking.k8s.io/v1
 kind: Ingress
 metadata:
-  name: {{ include "sparq.fullname" . }}
-  namespace: {{ .Release.Namespace }}
+  name: {{ include "sparq.fullname" . | quote }}
+  namespace: {{ .Release.Namespace | quote }}
   labels:
     {{- include "sparq.labels" . | nindent 4 }}
   annotations:
@@ -33,7 +33,7 @@ spec:
             pathType: {{ .Values.ingress.pathType | quote }}
             backend:
               service:
-                name: {{ include "sparq.fullname" . }}
+                name: {{ include "sparq.serviceName" . | quote }}
                 port:
                   number: {{ include "sparq.servicePort" . }}
 {{- end }}

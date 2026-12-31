@@ -81,14 +81,20 @@ plan_vm_project() {
 }
 
 plan_key_project() {
-  local at="--keyring sparq-lws --location $REGION" versions version
+  local at="--keyring sparq-lws --location $REGION" versions version state
   require_kek
   # Grants first, so no image can use the key while the rest goes. They would
   # otherwise survive on the key and apply again after another setup.
   echo '{"bindings":[]}' >"$WORK/no-grants.json"
   add key kms keys set-iam-policy kek "$WORK/no-grants.json" "$at"
   if ours bucket; then add key storage rm --recursive "gs://$BUCKET"; fi
-  if ours pool && [[ $(pool_state) != DELETED ]]; then add key iam workload-identity-pools delete sparq-lws --location global; fi
+  if ours pool; then
+    if ! state=$(pool_state); then
+      FAILED=1
+    elif [[ $state != DELETED ]]; then
+      add key iam workload-identity-pools delete sparq-lws --location global
+    fi
+  fi
   # shellcheck disable=SC2086 # $at is several words
   if versions=$(key kms keys versions list --key kek $at \
     --filter 'state:(ENABLED DISABLED)' --format 'value(name.basename())'); then

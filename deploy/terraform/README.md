@@ -12,13 +12,16 @@ template layer via `auth_token` (R1). **Do not remove the token wiring.**
 separate replicas would accept writes into divergent datasets. These Terraform
 templates therefore enforce exactly one `sparq-server` instance on every cloud.
 Raise that limit only after wiring a shared persistent backing store, which
-these templates do not provision.
+these templates do not provision. Replacing a process loses its in-memory data.
+For the Solid server ECS stops the old task first, so an update causes a short downtime.
 
 ## Quick start
 
+Run `terraform init` in `deploy/terraform` and choose one command below.
+Use separate state for each target.
+
 ```sh
 # AWS — ECS Fargate + ALB + Secrets Manager
-terraform init
 terraform apply \
   -var target=aws \
   -var aws_region=us-east-1 \
@@ -104,9 +107,10 @@ ACM cert ARN for AWS HTTPS, replica counts, etc.).
 ## LWS notes
 
 LWS requires an external OIDC provider — it cannot self-issue. Set
-`solid_server_base_url` and `solid_server_trusted_issuer`. For multi-replica
-LWS deployments a shared Redis replay store is needed. This root module does not
-wire Redis, so it forces exactly one LWS replica/instance on every provider.
+`solid_server_base_url` and `solid_server_trusted_issuer`. The module mounts no
+persistent volume, so the server keeps its pods in memory, and every instance
+would have pods of its own. It therefore forces exactly one LWS replica/instance
+on every provider. A shared Redis replay store would not change that.
 
 ## AWS networking
 
@@ -127,9 +131,8 @@ sending credentials.
 
 The `.github/workflows/deploy-terraform-lint.yml` workflow runs
 `terraform init -backend=false && terraform validate && terraform fmt -check`
-per submodule, plus a secret-literal grep (R4 hygiene), on every PR touching
-`deploy/terraform/**`. No cloud credentials required. This workflow is
-non-gating (jobs are marked advisory, per design record §4).
+for the root and each submodule, plus a secret-literal check. It runs after a merge
+that changes `deploy/terraform/**`, or when it is started by hand. No cloud credentials are required.
 
 `terraform plan` requires provider credentials and is not run in CI.
 `terraform apply` requires credentials and is run locally or from a secure

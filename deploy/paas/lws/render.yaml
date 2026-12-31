@@ -1,9 +1,8 @@
 # [SONNET-4.6] sq-dwame — Render Blueprint for sparq-lws-core (Solid/LWS server).
 # [GPT-5.6] Post-hoc hardening: explicit public bind and single-instance pin.
 #
-# DEPENDENCY NOTE: the sparq-lws-core image is built by bead sq-lmz40 and will be
-# published to ghcr.io/sparq-org/sparq-lws-core. This config references the canonical
-# image ref; the image activates once sq-lmz40 ships.
+# DURABILITY LIMIT: without a disk the server keeps its pods in memory and loses them on a
+# restart. See deploy/paas/README.md.
 #
 # SECURE-DEFAULTS NOTICE (R9):
 # The sparq-lws-core image is fail-closed by design — anonymous mutation is rejected,
@@ -13,9 +12,8 @@
 # Auto-HTTPS (R3): Render provides automatic TLS on *.onrender.com and custom domains.
 # SOLID_SERVER_BASE_URL MUST match your actual public HTTPS URL.
 #
-# Multi-instance note: set numInstances > 1 only when SOLID_SERVER_REPLAY_REDIS_URL is
-# configured (redis-replay feature required for correct DPoP jti replay protection across
-# replicas). Default is single-instance.
+# Keep one instance: every instance has its own pods. A shared Redis shares only the check for
+# replayed DPoP proofs.
 
 services:
   - type: web
@@ -30,7 +28,7 @@ services:
     healthCheckPath: /readyz
 
     plan: starter
-    # Single-instance invariant: the default DPoP replay store is in-memory.
+    # Single-instance invariant: every instance has its own pods.
     numInstances: 1
 
     envVars:
@@ -51,10 +49,6 @@ services:
 
       # Optional — defaults to SOLID_SERVER_BASE_URL if unset:
       # - key: SOLID_SERVER_AUDIENCE
-      #   sync: false
-
-      # Optional scale-out (set to a Redis connection URL for >1 replica):
-      # - key: SOLID_SERVER_REPLAY_REDIS_URL
       #   sync: false
 
       # DEV-ONLY escape hatches — NEVER set these in production (R2):

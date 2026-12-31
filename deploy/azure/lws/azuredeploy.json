@@ -5,7 +5,7 @@
     "_generator": {
       "name": "bicep",
       "version": "0.45.15.27210",
-      "templateHash": "16013827280920148135"
+      "templateHash": "15067971315087616797"
     },
     "gpt56Review": "[GPT-5.6] Corrected by the stronger-tier IaC security review.",
     "securityNotice": "The sibling sparq-server image is open-by-default; its Azure template gates it with a Key Vault token. Do not remove the token wiring."
@@ -36,7 +36,7 @@
       "type": "string",
       "defaultValue": "ghcr.io/sparq-org/sparq-lws-core:latest",
       "metadata": {
-        "description": "Full image reference. Activates once sq-lmz40 ships."
+        "description": "Full image reference. Pin a release tag in production."
       }
     },
     "solidBaseUrl": {

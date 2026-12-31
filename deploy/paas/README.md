@@ -27,12 +27,11 @@ the checked-in configs; use the explicit path when you want to install secrets b
 - **Health:** `sparq-server` uses port 3030 and `/health`. LWS uses port 3000,
   `/livez` for liveness, and `/readyz` for readiness.
 - **One instance only:** `sparq-server` owns an uncoordinated in-memory dataset, so writable
-  replicas silently diverge. LWS has an in-memory DPoP replay store unless a shared Redis replay
-  backend is wired. Every flow below pins one instance.
+  replicas silently diverge. The same holds for LWS: every instance has its own pods. Every flow
+  below pins one instance.
 
 The configs consume the canonical images `ghcr.io/sparq-org/sparq-server:latest` and
-`ghcr.io/sparq-org/sparq-lws-core:latest`. A deployment cannot succeed until its selected tag is
-published. The LWS image remains dependent on `sq-lmz40`.
+`ghcr.io/sparq-org/sparq-lws-core:latest`.
 
 ## sparq-server
 
@@ -111,9 +110,12 @@ The LWS server requires `SOLID_SERVER_BASE_URL` (the public HTTPS origin) and
 `SOLID_SERVER_TRUSTED_ISSUER` (an external OIDC issuer). It rejects anonymous mutation by
 default. Do not set its loopback or seed escape hatches in production.
 
-LWS uses an in-memory DPoP `jti` replay store by default. Keep one instance unless the image was
-built with `redis-replay` and every instance uses the same secret
-`SOLID_SERVER_REPLAY_REDIS_URL`.
+**The configs keep the pods in memory**, so a restart or a new deployment empties the server. For
+lasting data, attach one volume, mount it at `/data` and set `SOLID_SERVER_DATA_DIR=/data`.
+
+Keep one instance: every instance has its own pods, and a volume belongs to one. A shared Redis
+(`SOLID_SERVER_REPLAY_REDIS_URL`) does not change that. It only shares the check for replayed DPoP
+proofs. To serve more reads, add [read replicas](../../skills/solid-lws-server/references/read-replicas.md).
 
 ### Fly.io
 
@@ -121,8 +123,8 @@ built with `redis-replay` and every instance uses the same secret
 
 Fly's launch flow does not prompt for the required LWS settings. After launch, set
 `SOLID_SERVER_BASE_URL` and `SOLID_SERVER_TRUSTED_ISSUER` with `fly secrets set`, then run
-`fly scale count 1`; until both settings exist, LWS cannot boot. The controlled/secure CLI path
-below installs them before first deploy.
+`fly scale count 1`. The binary has localhost and example issuer defaults, so a
+successful health check alone cannot confirm these settings.
 
 Choose a globally unique app name first so the configured base URL exactly matches Fly's public
 HTTPS hostname.

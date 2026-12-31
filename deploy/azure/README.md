@@ -12,7 +12,7 @@ Two templates:
 | Template | Image | Port | Health path | Status |
 |---|---|---|---|---|
 | `sparq-server/` | `ghcr.io/sparq-org/sparq-server` | 3030 | `GET /health` | Available |
-| `lws/` | `ghcr.io/sparq-org/sparq-lws-core` | 3000 | `GET /livez` + `GET /readyz` | Activates once sq-lmz40 ships |
+| `lws/` | `ghcr.io/sparq-org/sparq-lws-core` | 3000 | `GET /livez` + `GET /readyz` | Ready for evaluation: pods are kept in memory |
 
 ---
 
@@ -130,24 +130,27 @@ Test with the auth token:
 
 ```bash
 curl -H "Authorization: Bearer <your-token>" \
-  "https://<fqdn>/sparql?query=SELECT+*+WHERE+{+?s+?p+?o+}+LIMIT+1"
+  --get --data-urlencode 'query=SELECT * WHERE { ?s ?p ?o } LIMIT 1' \
+  "https://<fqdn>/sparql"
 ```
 
 ---
 
 ## sparq-lws-core — Deploy to Azure
 
-**Status: activates once sq-lmz40 ships.** The image `ghcr.io/sparq-org/sparq-lws-core`
-is not yet published. The template is structurally complete and valid but the image will not
-resolve until sq-lmz40 merges.
+**Durability limit:** the template mounts no persistent volume, so the server keeps its pods in
+memory. When the replica is replaced, or scaled to zero, they are gone. For lasting data, run the
+image where it can have a
+[block volume of its own](../../skills/solid-lws-server/SKILL.md#running-durably-in-a-container).
+Azure Files is not one.
 
 Before production, apply the [network lockdown](../lws-network-lockdown.md): operator routes off the public
 listener, storage reachable only by the server's identity, and audit logging on.
 
-> **Note on replicas:** sparq-lws-core uses an in-memory DPoP-jti replay store. The canonical
-> image contract does not promise the opt-in `redis-replay` build feature, so this template
-> hard-pins `maxReplicas: 1`. A separately built Redis-enabled image and reviewed template
-> are required before horizontal scaling.
+> **Note on replicas:** the template hard-pins `maxReplicas: 1`, because every replica has its own
+> pods: two behind one address would answer from different data. A shared Redis
+> (`SOLID_SERVER_REPLAY_REDIS_URL`) does not change that. It only shares the check for replayed
+> DPoP proofs. To serve more reads, add [read replicas](../../skills/solid-lws-server/references/read-replicas.md).
 
 ### Deploy-to-Azure button
 
@@ -172,7 +175,7 @@ az deployment group create \
 
 ## Customer-managed blob encryption keys (Azure Key Vault)
 
-Build the LWS image with `--features crypt-azure-kv` and set
+The published image has this provider. Set
 `SOLID_SERVER_CRYPT_PROVIDER=azure-kv` plus `SOLID_SERVER_CRYPT_AZURE_KEY_URL` to the
 versionless key URL (`https://<vault>/keys/<name>`). The server calls `wrapKey`/`unwrapKey`
 with a managed identity; `SOLID_SERVER_CRYPT_AZURE_WRAP_ALG` chooses `RSA-OAEP-256`

@@ -25,7 +25,7 @@
 #   3. Launch the stack:
 #        aws cloudformation create-stack \
 #          --stack-name sparq-server \
-#          --template-body file://sparq-server.yaml \
+#          --template-body file://deploy/aws/sparq-server.yaml \
 #          --capabilities CAPABILITY_IAM \
 #          --parameters \
 #            ParameterKey=AuthTokenSecretArn,ParameterValue=arn:aws:secretsmanager:... \

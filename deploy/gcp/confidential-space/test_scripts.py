@@ -395,6 +395,14 @@ class Scripts(unittest.TestCase):
                     if refused not in (" list ", *lookups):
                         self.assertEqual(self.teardown_changes(half, calls), deletions)
 
+    def test_teardown_skips_pool_when_state_lookup_fails(self):
+        failed = ["value(state)", 1, "", "pool lookup failed"]
+        code, output, calls = self.run_script("teardown.sh", "key", rules=[failed, *self.LISTED])
+        self.assertEqual(code, 1, output)
+        self.assertIn("pool lookup failed", output)
+        self.assertFalse(any("pools delete" in c for c in calls))
+        self.assertTrue(any("versions destroy" in c for c in calls))
+
     def test_teardown_stops_at_a_project_it_cannot_see(self):
         missing = ["projects describe", 1, "", "project not found"]
         for half in ("vms", "vm", "key"):
