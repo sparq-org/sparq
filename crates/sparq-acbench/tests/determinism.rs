@@ -14,10 +14,12 @@
 //! pointing to the responsible bead.
 
 use sparq_acbench::{
-    AcModel, AccessMode, AudienceMix, Audience, Condition,
-    Decision, Effect, ExpectedDecision, GenParams, IntentRow, Request, Scope,
-    compile_wac, compile_acp, compile_odrl, oracle_wac, oracle_acp, oracle_odrl,
+    compile_acp, compile_odrl, compile_wac, oracle_acp, oracle_odrl, oracle_wac, AcModel,
+    AccessMode, Audience, AudienceMix, Condition, Decision, Effect, ExpectedDecision, GenParams,
+    GroupMemberships, IntentRow, Request, Scope,
 };
+
+const NO_GROUPS: GroupMemberships = GroupMemberships::new();
 
 // ── GenParams validation ─────────────────────────────────────────────────────────────
 
@@ -164,7 +166,7 @@ fn compile_wac_condition_is_unsupported() {
 #[test]
 fn compile_acp_allow_agent_produces_triples() {
     let row = simple_allow_row();
-    let compiled = compile_acp(&row, &[]);
+    let compiled = compile_acp(&row, &NO_GROUPS);
     assert_eq!(compiled.model, AcModel::Acp);
     assert!(!compiled.nquads.is_empty(), "ACP compiler must produce triples for a simple allow");
 }
@@ -175,7 +177,7 @@ fn compile_acp_deny_produces_triples() {
         effect: Effect::Deny,
         ..simple_allow_row()
     };
-    let compiled = compile_acp(&row, &[]);
+    let compiled = compile_acp(&row, &NO_GROUPS);
     assert_eq!(compiled.model, AcModel::Acp);
     assert!(!compiled.nquads.is_empty(), "ACP deny should produce triples (acp:deny)");
 }
@@ -187,7 +189,7 @@ fn compile_acp_condition_is_unsupported() {
         condition: Condition::Purpose("https://example.org/purpose/audit".to_string()),
         ..simple_allow_row()
     };
-    let compiled = compile_acp(&row, &[]);
+    let compiled = compile_acp(&row, &NO_GROUPS);
     assert_eq!(compiled.expressibility, Expressibility::Unsupported);
 }
 
@@ -234,7 +236,7 @@ fn oracle_fail_closed_empty_intents_wac() {
         mode: AccessMode::read_only(),
     };
     assert_eq!(
-        oracle_wac(&request, &[]),
+        oracle_wac(&request, &[], &NO_GROUPS),
         Decision::Deny,
         "WAC oracle must deny with empty intent table (fail-closed)"
     );
@@ -249,7 +251,7 @@ fn oracle_fail_closed_empty_intents_acp() {
         mode: AccessMode::read_only(),
     };
     assert_eq!(
-        oracle_acp(&request, &[]),
+        oracle_acp(&request, &[], &NO_GROUPS),
         Decision::Deny,
         "ACP oracle must deny with empty intent table (fail-closed)"
     );
@@ -264,7 +266,7 @@ fn oracle_fail_closed_empty_intents_odrl() {
         mode: AccessMode::read_only(),
     };
     assert_eq!(
-        oracle_odrl(&request, &[]),
+        oracle_odrl(&request, &[], &NO_GROUPS),
         Decision::Deny,
         "ODRL oracle must deny with empty intent table (fail-closed)"
     );
@@ -282,7 +284,7 @@ fn oracle_wac_allows_matching_agent_intent() {
         mode: AccessMode::read_only(),
     };
     assert_eq!(
-        oracle_wac(&request, &[row]),
+        oracle_wac(&request, &[row], &NO_GROUPS),
         Decision::Allow,
         "WAC oracle must allow when a matching Allow intent exists"
     );
@@ -298,7 +300,7 @@ fn oracle_acp_allows_matching_agent_intent() {
         mode: AccessMode::read_only(),
     };
     assert_eq!(
-        oracle_acp(&request, &[row]),
+        oracle_acp(&request, &[row], &NO_GROUPS),
         Decision::Allow,
         "ACP oracle must allow when a matching Allow intent exists"
     );
@@ -314,7 +316,7 @@ fn oracle_odrl_allows_matching_agent_intent() {
         mode: AccessMode::read_only(),
     };
     assert_eq!(
-        oracle_odrl(&request, &[row]),
+        oracle_odrl(&request, &[row], &NO_GROUPS),
         Decision::Allow,
         "ODRL oracle must allow when a matching Permission intent exists"
     );
@@ -341,7 +343,7 @@ fn oracle_anti_vacuity_deny_intent_returns_deny_wac() {
         mode: AccessMode::read_only(),
     };
     assert_eq!(
-        oracle_wac(&request, &[row]),
+        oracle_wac(&request, &[row], &NO_GROUPS),
         Decision::Deny,
         "WAC oracle: Deny intent must not produce Allow (anti-vacuity)"
     );
@@ -362,7 +364,7 @@ fn oracle_anti_vacuity_deny_overrides_allow_acp() {
         mode: AccessMode::read_only(),
     };
     assert_eq!(
-        oracle_acp(&request, &[allow_row, deny_row]),
+        oracle_acp(&request, &[allow_row, deny_row], &NO_GROUPS),
         Decision::Deny,
         "ACP oracle: Deny must override Allow (deny-wins, anti-vacuity)"
     );
@@ -382,7 +384,7 @@ fn oracle_anti_vacuity_prohibition_without_permission_is_deny_odrl() {
         mode: AccessMode::read_only(),
     };
     assert_eq!(
-        oracle_odrl(&request, &[row]),
+        oracle_odrl(&request, &[row], &NO_GROUPS),
         Decision::Deny,
         "ODRL oracle: Prohibition without Permission must deny (anti-vacuity)"
     );
@@ -403,7 +405,7 @@ fn oracle_wac_deny_on_wrong_resource() {
         mode: AccessMode::read_only(),
     };
     assert_eq!(
-        oracle_wac(&request, &[row]),
+        oracle_wac(&request, &[row], &NO_GROUPS),
         Decision::Deny,
         "WAC oracle must not match wrong resource"
     );
@@ -455,7 +457,7 @@ fn oracle_wac_subtree_matches_child_resources() {
         mode: AccessMode::read_only(),
     };
     assert_eq!(
-        oracle_wac(&request, &[row]),
+        oracle_wac(&request, &[row], &NO_GROUPS),
         Decision::Allow,
         "WAC subtree scope must match child resources"
     );

@@ -256,7 +256,7 @@ without changing the store. <!-- sq-1rg2q.3 -->
 ```rust
 use oxrdf::{Literal, NamedNode, Term};
 use sparq_wrapper::proposed::cardinality::{live_mapped, required};
-use sparq_wrapper::Store;
+use sparq_wrapper::{Node, Store};
 
 let mut store = Store::new();
 let alice = NamedNode::new("http://example.org/alice")?;
@@ -278,7 +278,7 @@ assert_eq!(display_name, "Alice");
         &mut store,
         alice.clone(),
         tag,
-        |node| node.as_str().map(str::to_owned),
+        |node: Node<'_>| node.as_str().map(str::to_owned),
         |value: &String| Ok::<Term, std::convert::Infallible>(
             Literal::new_simple_literal(value).into(),
         ),

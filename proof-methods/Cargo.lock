@@ -2709,7 +2709,7 @@ dependencies = [
 
 [[package]]
 name = "sparq-canon"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "base16ct",
  "digest 0.10.7",
@@ -2726,7 +2726,7 @@ dependencies = [
 
 [[package]]
 name = "sparq-core"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "hashbrown 0.17.1",
  "memchr",
@@ -2741,7 +2741,7 @@ dependencies = [
 
 [[package]]
 name = "sparq-engine"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "md-5",
  "oxiri",
@@ -2760,14 +2760,14 @@ dependencies = [
 
 [[package]]
 name = "sparq-jsonld"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "oxrdf 0.3.3",
 ]
 
 [[package]]
 name = "sparq-merkle-suite"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "ark-ff",
  "ed25519-dalek",
@@ -2786,7 +2786,7 @@ dependencies = [
 
 [[package]]
 name = "sparq-mpc"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "chacha20 0.10.2",
  "ed25519-dalek",
@@ -2860,7 +2860,7 @@ dependencies = [
 
 [[package]]
 name = "sparq-query-protocol"
-version = "0.2.0"
+version = "0.2.1"
 
 [[package]]
 name = "sparq-spargebra"
@@ -2876,7 +2876,7 @@ dependencies = [
 
 [[package]]
 name = "sparq-substrate"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "hashbrown 0.17.1",
  "oxrdf 0.3.3",
@@ -2887,7 +2887,7 @@ dependencies = [
 
 [[package]]
 name = "sparq-vc"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "base64 0.22.1",
  "bs58",
@@ -3006,7 +3006,7 @@ dependencies = [
 
 [[package]]
 name = "sparq-whir"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "ark-bn254",
  "ark-ff",
@@ -3023,7 +3023,7 @@ dependencies = [
 
 [[package]]
 name = "sparq-zk"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "ark-bn254",
  "ark-ec",
@@ -3031,6 +3031,7 @@ dependencies = [
  "ark-ff",
  "ark-serialize",
  "ark-std",
+ "base64 0.22.1",
  "blake3",
  "bs58",
  "ed25519-dalek",
@@ -3094,7 +3095,7 @@ dependencies = [
 
 [[package]]
 name = "sparq-zk-compose"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "blake3",
  "libc",
@@ -3107,7 +3108,7 @@ dependencies = [
 
 [[package]]
 name = "sparq-zk-exact"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "ark-bn254",
  "ark-ec",
@@ -3140,7 +3141,7 @@ dependencies = [
 
 [[package]]
 name = "sparq-zk-query"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "base64 0.22.1",
  "blake3",
@@ -3165,7 +3166,7 @@ dependencies = [
 
 [[package]]
 name = "sparq-zkrdf"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "bls12_381",
  "bls12_381_plus",

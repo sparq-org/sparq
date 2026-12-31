@@ -9,8 +9,9 @@ Use `sparq-shaclc` as a separate opt-in parser/writer crate. Its crate-root API
 emits `oxrdf::Triple` values; add `sparq-shacl` only when the resulting shapes
 must be validated against data.
 
-This is the parser the products use. `Store.parseShaclCompact` of the browser build
-calls `parse_strict` (see the `javascript-wasm` skill). The hand-written parser
+With the `scs` feature on `sparq-wasm`, the raw wasm instance method
+`store.parseShaclCompact(text, base?)` calls `parse_strict` and returns Turtle
+(see the `javascript-wasm` skill). The hand-written parser
 behind the `scs` feature of `sparq-shacl` (`parse_scs`, `parse_scs_to_graph`) is
 deprecated and stays for one more release. To move from it, call `parse_strict` and
 pass the triples to `sparq_shacl::graph_from_triples`, as below. For documents that
@@ -27,7 +28,7 @@ both parsers read, these things differ:
 
 ## Parse shapes
 
-`Cargo.toml`:
+In a sibling crate under `crates/`, use these dependencies in `Cargo.toml`.
 
 ```toml
 [dependencies]
@@ -94,7 +95,7 @@ any other datatype. The language is specified in
 
 `ShaclcError` exposes 1-based `line` and byte-counted `column`, an optional
 stable `code` such as `UNDECLARED_PREFIX`, and a human-readable `message`.
-An invalid `base` argument gives `INVALID_CODEPOINT` at line and column zero.
+An excluded character in `base` gives `INVALID_CODEPOINT` at line and column zero.
 Both profiles accept valid documents with up to 64 brackets open at once
 (`sparq_shaclc::MAX_NESTING`). Count each `{`, `(`, `[` or `<<(` token once.
 Deeper input can fail with code `MAXDEPTH`.
@@ -117,7 +118,7 @@ let compact = write(
 
 Writing is all-or-nothing. `ShaclcWriteError::residual` contains the triples
 the writer could not write. If `missing_ontology` is true, the whole graph lacks
-the required ontology subject (an IRI without a fragment). Otherwise, the
+an IRI without a fragment typed `owl:Ontology`. Otherwise, the
 message counts even triples too deeply nested to copy. Retry without the
 residual only if a document IRI remains.
 

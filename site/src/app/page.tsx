@@ -35,8 +35,9 @@ const REPO_URL = "https://github.com/sparq-org/sparq";
 // legend can never drift from the badges the rest of the site renders.
 const TIER_LEGEND: { tier: Tier; note: string }[] = [
   { tier: "live", note: "the real Rust engine, compiled to wasm, in your browser tab" },
+  { tier: "live-new-wasm", note: "a separate wasm bundle loaded for the demo" },
   { tier: "live-bbjs", note: "in-tab proving via the 3rd-party bb.js UltraHonk prover" },
-  { tier: "live-sim", note: "a faithful in-tab JS simulation of a native protocol" },
+  { tier: "live-sim", note: "an in-tab JS illustration of a native protocol" },
   { tier: "hosted", note: "a small hosted sparq-server where a wasm rebuild is uneconomic" },
   // [GPT-5.6] sq-vw3ax.15 — the dot used by built opt-in crates has an explicit legend.
   { tier: "native", note: "a built, opt-in Rust crate with code and docs linked from this site" },
@@ -59,7 +60,7 @@ export default function HomePage() {
           title="Three end-to-end privacy demonstrations, each runnable"
           note={
             <>
-              From a live in-tab proof to a faithful protocol simulation — pick one,
+              From a live in-tab proof to a protocol simulation — pick one,
               or{" "}
               {/* [OPUS-4.8] sq-ymr2e.4 — persistent underline so the inline link is distinguishable
                   without relying on colour (WCAG 2.1 §1.4.1 / axe `link-in-text-block`). */}
@@ -134,27 +135,22 @@ export default function HomePage() {
             <p>
               sparq is a state-of-the-art Rust RDF triplestore and SPARQL 1.1/1.2
               engine, with a browser WASM port. This site demonstrates its feature
-              surfaces with <strong>real engine output</strong>, never mocks — and
-              is honest about the seam: every surface declares exactly how it runs.
+              surfaces with <strong>real engine output</strong> and labels
+              simulations and walkthroughs separately.
             </p>
             <p>
-              Only the core parser, triplestore, SPARQL engine and the four text
-              formats are in the shipped lean wasm bundle today. &ldquo;Live
-              everywhere&rdquo; is a three-tier strategy — the lean bundle, optional
-              wasm bundles lazy-loaded per surface, and a small hosted server /
-              3rd-party prover where a wasm rebuild is uneconomic — plus an in-tab
-              simulation for MPC. Every remaining surface degrades to a guided
-              walkthrough with real, captured I/O.
+              The lean wasm build parses four RDF text formats. The site bundle
+              also includes JSON-LD and SHACL. Some demos load separate wasm
+              bundles on demand or use a third-party prover. Native entries link
+              to Rust crates, and walkthroughs replay captured output.
             </p>
             <p>
-              The ZK verifier is research-grade (v1): sound as landed under its
-              stated threat model, but <strong>not externally audited</strong> and
-              pending re-review — indicative engineering, not an audited
-              cryptographic guarantee. The MPC surface is a faithful in-tab
-              simulation of the protocol the native{" "}
-              <code className="font-mono">sparq-mpc</code> crate runs, not the
-              hardened crate executing in your browser, and not a proof of
-              correctness (that layer is a stub today).
+              The research-grade v1 ZK verifier is <strong>not externally audited</strong>.
+              External cryptographer sign-off is pending. The MPC demo illustrates
+              the threshold calculation with additive shares in JavaScript. The
+              native <code className="font-mono">sparq-mpc</code> example uses
+              Shamir sharing under an honest-majority, semi-honest model.
+              The collaborative proof of correctness is still a stub.
             </p>
             <p className="flex flex-wrap gap-4">
               <a

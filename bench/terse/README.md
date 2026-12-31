@@ -18,8 +18,8 @@ bench/terse/run.sh --transcripts <dir>   # full-session fidelity, if a tagged fa
 Needs only `cargo` + stdlib `python3`. It builds `sparq-cli` + the `terse-expand` /
 `legend-card` examples, generates the real per-arm context cards, grades every arm's
 reference query through the real transpiler + engine, accounts the effective tokens,
-and writes `verdict.json`. **Every number it prints is runtime-only / NON-CANONICAL**
-(work-box; never frozen into committed markdown — `scripts/check-no-perf-numbers.py`).
+and writes `verdict.json`. Proxy results can only yield a conditional recommendation.
+Full adoption requires transcript data.
 
 ## ✨ What is committed (vs regenerated)
 

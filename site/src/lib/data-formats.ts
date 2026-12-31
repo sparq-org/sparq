@@ -206,7 +206,7 @@ export async function gunzipToString(
   const ds = new DecompressionStream("gzip");
   const stream = new Blob([bytes]).stream().pipeThrough(ds);
   const out = await collect(stream as ReadableStream<Uint8Array>);
-  return new TextDecoder().decode(out);
+  return new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(out);
 }
 
 /** Formats a byte count compactly (B / KB) for the compression-ratio readout. */

@@ -86,12 +86,9 @@ test.describe("a11y · home", () => {
 });
 
 // ── /download — the conversion surface, both release fixture states (§2.3 / §3.1). ZERO tier. ───
-// The releases API is fixture-routed by the hermetic layer; blocking the coi-serviceworker seals
-// its fetch-reissue bypass so the fixture deterministically drives the render (download-page.spec
-// pattern). Wasm-free — these run on every lane.
+// The releases API is fixture-routed by the hermetic layer, so the fixture drives the render.
+// Wasm-free — these run on every lane.
 test.describe("a11y · /download", () => {
-  test.use({ serviceWorkers: "block" });
-
   test("release-ready state — WCAG 2.1 AA", async ({ page }) => {
     // Default github fixture = "release" (200): the buttons become live direct-download links.
     await page.goto("download/", { waitUntil: "domcontentloaded" });
