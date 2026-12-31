@@ -37,8 +37,10 @@
 //! (`geo:dimension` is left unbound), exactly as the empty set has none.
 
 use crate::literal::GeoGeometry;
-use geo::HasDimensions;
-use geo_types::{Coord, Geometry, LineString};
+use geo::{line_intersection::line_intersection, HasDimensions, LineIntersection};
+use geo_types::{Coord, Geometry, Line, LineString};
+use rstar::{RTree, RTreeObject, AABB};
+use std::collections::HashSet;
 
 /// The materialised values of the GeoSPARQL geometry-metadata properties for one
 /// geometry (`geo:dimension`/`coordinateDimension`/`spatialDimension`/`isEmpty`/
@@ -166,9 +168,10 @@ pub fn sf_geometry_type(g: &Geometry<f64>) -> Option<&'static str> {
 ///   points are equal;
 /// * a **curve** (Line / LineString) is simple iff it does not pass through the
 ///   same point twice — with the exception that a *closed* curve (first vertex
-///   = last vertex) is simple if that is its ONLY repeat; a **MultiCurve** is
-///   simple iff every member is simple and members meet only at points that are
-///   on the boundary of both;
+///   = last vertex) is simple if that is its ONLY repeat, and a vertex written
+///   several times in a row counts once; a **MultiCurve** is simple iff every
+///   member is simple and members meet only at points that are on the boundary
+///   of both, which a closed member does not have;
 /// * **surfaces** (Polygon / MultiPolygon / Rect / Triangle) are simple by
 ///   definition in the SF model (self-intersection of a surface is a *validity*
 ///   concern, exposed separately) — reported `true` here;
@@ -178,13 +181,14 @@ pub fn is_simple(g: &Geometry<f64>) -> bool {
     match g {
         Geometry::Point(_) => true,
         Geometry::MultiPoint(mp) => {
-            // No two points coincide.
-            let coords: Vec<Coord<f64>> = mp.0.iter().map(|p| p.0).collect();
-            !has_duplicate_coord(&coords)
+            // No two points coincide. Adding zero makes one of both zeros.
+            let mut places = HashSet::new();
+            mp.iter()
+                .all(|p| places.insert([p.x() + 0.0, p.y() + 0.0].map(f64::to_bits)))
         }
-        Geometry::Line(l) => l.start != l.end,
-        Geometry::LineString(ls) => linestring_is_simple(ls),
-        Geometry::MultiLineString(mls) => mls.0.iter().all(linestring_is_simple),
+        Geometry::Line(_) => true,
+        Geometry::LineString(line) => curves_are_simple(std::slice::from_ref(line)),
+        Geometry::MultiLineString(lines) => curves_are_simple(&lines.0),
         Geometry::Polygon(_)
         | Geometry::MultiPolygon(_)
         | Geometry::Rect(_)
@@ -193,75 +197,71 @@ pub fn is_simple(g: &Geometry<f64>) -> bool {
     }
 }
 
-/// Whether two coordinates coincide (within a tiny epsilon, matching the rest of
-/// the crate's robust coordinate comparison).
-fn coord_eq(a: Coord<f64>, b: Coord<f64>) -> bool {
-    const EPS: f64 = 1e-12;
-    (a.x - b.x).abs() <= EPS && (a.y - b.y).abs() <= EPS
+/// A segment of a curve, which knows its place in it.
+struct Segment {
+    line: Line<f64>,
+    curve: usize,
+    index: usize,
+    is_last: bool,
+    is_closed: bool,
 }
 
-/// Whether `coords` contains two coincident coordinates.
-fn has_duplicate_coord(coords: &[Coord<f64>]) -> bool {
-    for (i, a) in coords.iter().enumerate() {
-        for b in &coords[i + 1..] {
-            if coord_eq(*a, *b) {
-                return true;
-            }
-        }
+impl RTreeObject for Segment {
+    type Envelope = AABB<[f64; 2]>;
+    fn envelope(&self) -> Self::Envelope {
+        AABB::from_corners(self.line.start.into(), self.line.end.into())
     }
-    false
 }
 
-/// A single curve is simple iff it does not pass through any point more than
-/// once — except that a CLOSED curve (first vertex = last vertex) may repeat
-/// that one shared endpoint. Implemented by checking every distinct pair of
-/// segments for an intersection that is not a permitted shared endpoint of
-/// adjacent segments / the ring closure.
-fn linestring_is_simple(ls: &LineString<f64>) -> bool {
-    use geo::line_intersection::line_intersection;
-    use geo_types::Line;
-
-    let pts = &ls.0;
-    // Degenerate / trivial curves: fewer than two distinct points is simple.
-    if pts.len() < 2 {
-        return true;
-    }
-    let closed = pts.len() >= 2 && coord_eq(pts[0], *pts.last().unwrap());
-
-    // A repeated VERTEX (other than the permitted closing one) is a self-touch.
-    let interior_end = if closed { pts.len() - 1 } else { pts.len() };
-    if has_duplicate_coord(&pts[..interior_end]) {
-        return false;
+impl Segment {
+    /// Is `p` an end of the whole curve? A closed curve has none.
+    fn ends_at(&self, p: Coord<f64>) -> bool {
+        !self.is_closed
+            && ((self.index == 0 && p == self.line.start) || (self.is_last && p == self.line.end))
     }
 
-    let segs: Vec<Line<f64>> = ls.lines().filter(|s| s.start != s.end).collect();
-    let n = segs.len();
-    for i in 0..n {
-        for j in (i + 1)..n {
-            let adjacent = j == i + 1;
-            // For a closed ring, the first and last segments share the closure
-            // vertex and are allowed to meet there.
-            let ring_ends = closed && i == 0 && j == n - 1;
-            match line_intersection(segs[i], segs[j]) {
-                None => {}
-                Some(geo::LineIntersection::Collinear { .. }) => return false,
-                Some(geo::LineIntersection::SinglePoint { intersection, .. }) => {
-                    // A single shared point is permitted ONLY at the joint of two
-                    // consecutive segments, or at the closure of a ring.
-                    let permitted = (adjacent
-                        && coord_eq(intersection, segs[i].end)
-                        && coord_eq(intersection, segs[j].start))
-                        || (ring_ends
-                            && coord_eq(intersection, segs[0].start)
-                            && coord_eq(intersection, segs[n - 1].end));
-                    if !permitted {
-                        return false;
-                    }
+    /// Can simple curves have these two segments, `self` before `other`?
+    fn fits(&self, other: &Segment) -> bool {
+        match line_intersection(self.line, other.line) {
+            None => true,
+            Some(LineIntersection::Collinear { .. }) => false,
+            Some(LineIntersection::SinglePoint {
+                intersection: p, ..
+            }) => {
+                if self.curve != other.curve {
+                    return self.ends_at(p) && other.ends_at(p);
                 }
+                (other.index == self.index + 1 && p == other.line.start)
+                    || (self.is_closed && self.index == 0 && other.is_last && p == self.line.start)
             }
         }
     }
-    true
+}
+
+/// Does no curve meet itself, and does each meet another one only at an end of both? The
+/// search ends at the first pair of segments that says no.
+fn curves_are_simple(curves: &[LineString<f64>]) -> bool {
+    let mut segments = Vec::new();
+    for (curve, line) in curves.iter().enumerate() {
+        let mut coords = line.0.clone();
+        coords.dedup();
+        let is_closed = coords.first() == coords.last();
+        let last = coords.len().saturating_sub(2);
+        segments.extend(coords.windows(2).enumerate().map(|(index, ends)| Segment {
+            line: Line::new(ends[0], ends[1]),
+            curve,
+            index,
+            is_last: index == last,
+            is_closed,
+        }));
+    }
+    let place = |s: &Segment| (s.curve, s.index);
+    let tree = RTree::bulk_load(segments);
+    let simple = tree.iter().all(|a| {
+        tree.locate_in_envelope_intersecting(a.envelope())
+            .all(|b| place(b) <= place(a) || a.fits(b))
+    });
+    simple
 }
 
 /// Every metadata property at the LEXICAL level: a `geo:wktLiteral` /

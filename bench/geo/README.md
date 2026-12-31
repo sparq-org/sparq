@@ -88,34 +88,48 @@ degree space; an external endpoint must use the same metric (and `geof:distance`
 **count** to agree, and the **count** must agree before any timing is meaningful. PostGIS geodesic vs
 projected distance is a different operation — it is a sub-component lower bound, not a SPARQL peer.
 
-## Geographica real-world family (opt-in) <!-- [FABLE-5] sq-hmd7l.29 -->
+## Geographica real-world family (opt-in)
 
-`scripts/bench/geo-same-box.sh` grows a SECOND workload family under `GEO_GEOGRAPHICA=1`: the
-**LGD/GeoNames slices of Geographica** (Garbis/Kyzirakos/Koubarakis, ISWC 2013 — the
-reviewer-recognised real-world GeoSPARQL suite).
+`GEO_GEOGRAPHICA=1` adds a second workload family to `scripts/bench/geo-same-box.sh`: the
+**real-world part of Geographica** (Garbis, Kyzirakos, Koubarakis, ISWC 2013).
 
-- **Data** — `geographica.sh`: fetches the upstream tarballs (gather-only, `/tmp/geographica`),
-  verifies **pinned sha256s** (upstream AND the merged corpus — a mismatch fails, never silently
-  benchmarks different data), and **normalises** the Strabon-era `EPSG/4326` lon-lat anchor to bare
-  CRS84 so both engines interpret every literal identically (jena would axis-swap it per the EPSG
-  registry; sparq treats the non-OGC-form IRI as an opaque CRS — divergent either way).
-- **Queries** — `queries-geographica/*.rq`: pinned **COUNT-wrapped** translations of the upstream
-  micro non-topological (`q04`/`q05` buffer), spatial-selection (`q07`–`q17`) and spatial-join
-  (`q19`) queries; each file header records the exact translation deltas. `q15` gets a `.jena.rq`
-  rendering (`spatialF:nearby`) because standard `geof:distance`+`uom:metre` is non-executable on
-  jena 5.4.0 (`research/gap-geo-2026-07.md` §6d). Non-topological queries count `COUNT(?ret)` over a
-  `BIND`, so only rows where the function **evaluated** count — a real function-evaluation oracle.
-- **Oracle** — Both engines agreed on all counts in
-  `queries-geographica/expected-geographica.tsv`. For the q19 count the
-  comparator needs a longer `GG_TIMEOUT_S` than the default. The comparison withholds
-  a sparq timing on a pin mismatch and a comparator timing on a live disagreement.
-- **sparq runner** — `bench_geo query <corpus.nt> <query.rq> [iters]` loads the
-  unchanged corpus and builds a `GeoIndex` for the two layer predicates before
-  timing SPARQL evaluation. It emits `name\tcount\tus` using the COUNT scalar.
-- **q19 join** — The runner installs the index and the `geof:` registry. The
-  engine probes the R-tree for intersecting boxes and rechecks the candidate
-  pairs with `geof:sfIntersects`. The synthetic join gate runs independently
-  of the optional Geographica download.
+- **Data**: `geographica.sh` fetches the six upstream files (GeoNames, LinkedGeoData, the Greek
+  Administrative Geography, DBpedia, hotspots and CORINE land use) into `/tmp/geographica`, checks
+  the **pinned sha256** of each file and of the merged corpus, and **normalises** the `EPSG/4326`
+  anchor, whose coordinates are really lon/lat, to plain CRS84. Both engines then read every
+  literal the same way (Jena would swap the axes, sparq would see an unknown CRS).
+- **Queries**: `queries-geographica/*.rq`, with the upstream name in each header.
+  - Changed in all of them: the `GRAPH` wrapper is gone, because both engines load one merged
+    graph and each file has its own predicates, and the query **counts** its results. A query
+    that computes a geometry or a number counts `COUNT(?ret)` over a `BIND`, so only rows in
+    which the function gave a value count.
+  - Two queries also have a `.jena.rq` form for Jena 5.4.0: `q15` (`spatialF:nearby`), because
+    `geof:distance` with `uom:metre` doesn't run there (`research/gap-geo-2026-07.md` §6d), and
+    `q18` (`geof:relate`), because its `geof:sfEquals` never holds between two points.
+
+| Queries | Upstream workload |
+|---|---|
+| `q01`–`q06` | micro, functions that aren't topological |
+| `q07`–`q17` | micro, selections with a given geometry |
+| `q18`–`q27` | micro, joins of two layers |
+| `q28`, `q29` | micro, aggregations (`geof:aggBoundingBox` and `geof:aggUnion` of GeoSPARQL 1.1) |
+| `stat0`–`stat2` | scenario "compute statistics" |
+| `rapid0`–`rapid5` | scenario "rapid mapping" |
+
+- **Left out**: three scenarios that a count can't check: map search (the published list has a
+  placeholder instead of the name to search), geocoding (it uses no geometry function) and
+  reverse geocoding (`LIMIT 1`).
+- **Oracle**: `queries-geographica/expected-geographica.tsv`. sparq, Jena and GEOS gave the same
+  counts, except that Jena can't answer `q06`, `q28` and `q29`. The header of the file names the
+  queries that can need a longer `GG_TIMEOUT_S` for Jena. The comparison
+  withholds a sparq timing if the count differs from the pinned one, and a Jena timing if the two
+  live counts differ.
+- **sparq runner**: `bench_geo query <corpus.nt> <query.rq> [iters]` loads the unchanged corpus
+  and builds a `GeoIndex` for the layer predicates before it times the query. It emits
+  `name\tcount\tus` with the count from the query. `q28` and `q29` need a runner that was built
+  with `--features geof_aggregates`, as `geo-same-box.sh` builds it.
+- **Joins**: the engine probes the R-tree for boxes that intersect and checks each candidate pair
+  with the filter of the query. The synthetic join gate runs without the Geographica download.
 
 ## GeoSPARQL Compliance Benchmark family (opt-in) <!-- [SONNET-4.6] sq-ql2iy -->
 

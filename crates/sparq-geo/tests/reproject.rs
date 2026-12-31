@@ -2,7 +2,9 @@
 //! -> CRS84, verified against published reference coordinates.
 #![cfg(feature = "reproject")]
 
-use sparq_geo::reproject::{epsg_code, proj4_definition, to_crs84, to_crs84_lex};
+use sparq_geo::reproject::{
+    epsg_code, proj4_definition, to_crs84, to_crs84_for_drawing, to_crs84_lex,
+};
 use sparq_geo::{geof, parse_wkt_literal, Crs, GeoError, Unit};
 
 const BNG: &str = "http://www.opengis.net/def/crs/EPSG/0/27700";
@@ -472,4 +474,113 @@ fn nad27_stays_an_explicit_unsupported_error() {
     assert!(proj4_definition(4267).is_none());
     let g = parse_wkt_literal(&format!("<{EPSG}/4267> POINT(34.3 -83.4)")).unwrap();
     assert!(matches!(to_crs84(&g), Err(GeoError::Unsupported(m)) if m.contains("EPSG:4267")));
+}
+
+/// A point with the coordinates as they are written, on a map, or `None` for an error.
+fn on_a_map(epsg: u32, x: f64, y: f64) -> Option<(f64, f64)> {
+    let g = parse_wkt_literal(&format!("<{EPSG}/{epsg}> POINT({x} {y})")).unwrap();
+    match to_crs84_for_drawing(&g).ok()?.geometry {
+        geo_types::Geometry::Point(p) => Some(p.x_y()),
+        other => panic!("{other:?}"),
+    }
+}
+
+#[test]
+fn a_map_refuses_degrees_out_of_range() {
+    // Latitude first: 4326 has no transform, 4258 and 4269 have one.
+    for epsg in [4326, 4258, 4269] {
+        for (lat, lon) in [(90.0, 45.0), (-90.0, -45.0), (12.0, 180.0), (-12.0, -180.0)] {
+            let (x, y) = on_a_map(epsg, lat, lon).unwrap();
+            // A pole keeps its longitude, which the edges of a plot need.
+            assert!(
+                (x.abs() - lon.abs()).abs() < 1e-9,
+                "{epsg}: {lat} {lon} gave {x} {y}"
+            );
+            assert!((y - lat).abs() < 1e-9, "{epsg}: {lat} {lon} gave {x} {y}");
+        }
+        for (lat, lon) in [
+            (91.0, 0.0),
+            (-91.0, 0.0),
+            (0.0, 181.0),
+            (0.0, -181.0),
+            (100.0, 200.0),
+        ] {
+            assert_eq!(on_a_map(epsg, lat, lon), None, "{epsg}: {lat} {lon}");
+        }
+    }
+}
+
+#[test]
+fn a_map_takes_web_mercator_up_to_its_edge() {
+    const HALF_WORLD: f64 = 20_037_508.342_789_244;
+    for (sign_x, sign_y) in [(1.0, 1.0), (-1.0, 1.0), (1.0, -1.0), (-1.0, -1.0)] {
+        // Extents are often rounded to centimetres.
+        for by in [-0.004, 0.0, 0.004] {
+            let edge = HALF_WORLD + by;
+            let (x, y) = on_a_map(3857, sign_x * edge, sign_y * edge).unwrap();
+            assert!((x - sign_x * 180.0).abs() < 1e-6, "{x}");
+            assert!((y - sign_y * 85.051_128_78).abs() < 1e-6, "{y}");
+        }
+        let beyond = HALF_WORLD + 0.02;
+        assert_eq!(on_a_map(3857, sign_x * beyond, 0.0), None);
+        assert_eq!(on_a_map(3857, 0.0, sign_y * beyond), None);
+    }
+}
+
+#[test]
+fn a_map_needs_a_projected_point_that_can_go_back() {
+    // The way back from degrees gives the same metres, so this is a place.
+    let (x, y) = on_a_map(27700, 651_409.903, 313_177.270).unwrap();
+    assert!(
+        (x - 1.716052).abs() < 1e-4 && (y - 52.657979).abs() < 1e-4,
+        "{x} {y}"
+    );
+    // This is far outside the zone, where the formulas give a wrong place, but no error.
+    let far = parse_wkt_literal(&format!("<{EPSG}/32632> POINT(-16000000 -30000000)")).unwrap();
+    assert!(to_crs84(&far).is_ok());
+    assert!(to_crs84_for_drawing(&far).is_err());
+}
+
+#[test]
+fn definitions_are_those_of_the_documentation() {
+    let parts = |epsg: u32, expected: &[&str]| {
+        let definition = proj4_definition(epsg).unwrap();
+        let found: Vec<_> = definition.split_whitespace().collect();
+        assert_eq!(found, expected, "{epsg}");
+    };
+    let null_shift = "+towgs84=0,0,0,0,0,0,0";
+    parts(
+        2154,
+        &[
+            "+proj=lcc",
+            "+lat_0=46.5",
+            "+lon_0=3",
+            "+lat_1=49",
+            "+lat_2=44",
+            "+x_0=700000",
+            "+y_0=6600000",
+            "+ellps=GRS80",
+            null_shift,
+            "+units=m",
+            "+no_defs",
+        ],
+    );
+    for epsg in [25832, 25833] {
+        let zone = format!("+zone={}", epsg - 25800);
+        let rest = ["+ellps=GRS80", null_shift, "+units=m", "+no_defs"];
+        parts(epsg, &[&["+proj=utm", &zone][..], &rest].concat());
+    }
+}
+
+#[cfg(feature = "epsg_full")]
+#[test]
+fn a_map_shifts_degrees_of_an_older_survey() {
+    // OSGB36 in degrees: Greenwich is about 100 metres further west than in WGS84.
+    let (x, y) = on_a_map(4277, 51.5, 0.0).unwrap();
+    assert!((-0.0017..-0.0015).contains(&x), "{x}");
+    let plain = parse_wkt_literal(&format!("<{EPSG}/4277> POINT(51.5 0)")).unwrap();
+    assert_eq!(
+        to_crs84(&plain).unwrap().to_wkt_literal(),
+        format!("POINT({x} {y})")
+    );
 }

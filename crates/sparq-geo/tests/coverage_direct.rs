@@ -115,10 +115,8 @@ fn euclidean_distance_all_first_arg_types() {
     assert!((d_gc - 1.0).abs() < 1e-6, "GeometryCollection distance was {}", d_gc);
 }
 
-// ---- geof.rs: distance_meters empty-geometry error path -----------------------
+// ---- geof.rs: the distance to an empty geometry -------------------------------
 
-/// distance_meters with a non-point empty geometry and a non-empty partner hits
-/// the bounding-rect None branch and returns GeoError::Unsupported.
 #[test]
 fn distance_meters_empty_geometry_error() {
     let empty_mls = Geometry::MultiLineString(MultiLineString(vec![])); //
@@ -135,18 +133,14 @@ fn distance_meters_empty_geometry_error() {
     );
 }
 
-// ---- geof.rs: point_to_geometry_meters Indeterminate --------------------------
-
-/// An empty GeometryCollection returns Closest::Indeterminate from haversine_closest_point,
-/// causing point_to_geometry_meters to return GeoError::Unsupported.
 #[test]
-fn point_to_geometry_meters_indeterminate_for_empty_gc() {
+fn point_to_geometry_meters_empty_geometry_error() {
     let empty_gc = Geometry::GeometryCollection(GeometryCollection(vec![])); //
     let p = Point::new(0.0, 0.0);
     let result = geof::point_to_geometry_meters(p, &empty_gc);
     assert!(
-        matches!(result, Err(GeoError::Unsupported(ref m)) if m.contains("indeterminate")),
-        "expected Indeterminate error, got {:?}",
+        matches!(result, Err(GeoError::Unsupported(ref m)) if m.contains("empty")),
+        "expected Unsupported(empty geometry), got {:?}",
         result
     );
 }

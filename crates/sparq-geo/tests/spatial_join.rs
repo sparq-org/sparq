@@ -293,7 +293,7 @@ fn registered_mandatory_edges_only() {
         &lines,
         &Observed::on(&lines),
         &select("geof:distance(?a,?b,uom:metre) <= 1"),
-        false,
+        true,
     );
 }
 
@@ -589,6 +589,153 @@ fn more_components_filters_and_limits() {
             assert!(!index.batches().is_empty());
         }
     });
+}
+
+#[test]
+fn other_geof_calls_keep_the_join() {
+    let g = layers(
+        &[
+            ("POINT(0 0)", true),
+            ("POINT(1 1)", true),
+            ("POINT(8 8)", true),
+        ],
+        &[
+            ("LINESTRING(0 0,1 1)", true),
+            ("POINT(8 8)", true),
+            ("POINT(8 8)", false),
+        ],
+    );
+    let index = Observed::on(&g);
+    const BOX: &str = "\"POLYGON((-1 -1,2 -1,2 2,-1 2,-1 -1))\"^^geo:wktLiteral";
+    for (other, matches) in [
+        (format!("geof:sfIntersects(?a, {BOX})"), 2),
+        (format!("geof:sfWithin(?b, {BOX})"), 2),
+        (format!("geof:sfDisjoint(?a, {BOX})"), 2),
+        (format!("geof:distance({BOX}, ?a, uom:metre) < 1"), 2),
+        ("!geof:sfEquals(?a, ?b)".to_owned(), 2),
+        (
+            "geof:maxX(geof:envelope(?a)) < 0.5 || ?l = <urn:left2>".to_owned(),
+            3,
+        ),
+        // A row on which the other call fails is no match, in either order.
+        ("geof:sfDisjoint(?l, ?b)".to_owned(), 0),
+    ] {
+        for filter in [
+            format!("{INTERSECTS} && ({other})"),
+            format!("({other}) && {INTERSECTS}"),
+        ] {
+            let rows = compare(&g, &index, &select(&filter), true);
+            assert_eq!(rows.values().sum::<usize>(), matches, "{filter}");
+        }
+    }
+    // A call without a registration aborts the query, even if no boxes overlap.
+    let apart = layers(&[("POINT(0 0)", true)], &[("POINT(8 8)", true)]);
+    let index = Observed::on(&apart);
+    let q = select(&format!("geof:missing(?a, ?b) && {INTERSECTS}"));
+    with_functions(&geof_registry(), || {
+        let expected = bag(query(&apart, &q)).unwrap_err();
+        assert_eq!(
+            with_spatial_index(index.clone(), || bag(query(&apart, &q))),
+            Err(expected)
+        );
+        assert!(index.batches().is_empty());
+    });
+}
+
+#[test]
+fn a_bind_in_the_group_keeps_the_join() {
+    let g = layers(
+        &[
+            ("POINT(0 0)", true),
+            ("POINT(1 1)", true),
+            ("POINT(8 8)", true),
+        ],
+        &[
+            ("LINESTRING(0 0,1 1)", true),
+            ("POINT(8 8)", true),
+            ("POINT(8 8)", false),
+        ],
+    );
+    let index = Observed::on(&g);
+    let bind = |body: &str| format!("{PREFIX} SELECT * WHERE {{ {PATTERNS} {body} }}");
+    for (body, matches, fires) in [
+        (
+            format!("FILTER({INTERSECTS}) BIND(geof:envelope(?b) AS ?x)"),
+            4,
+            true,
+        ),
+        // A BIND that fails leaves its variable unbound and keeps the row.
+        (
+            format!("FILTER({INTERSECTS}) BIND(geof:envelope(?l) AS ?x)"),
+            4,
+            true,
+        ),
+        (
+            format!("BIND(STR(?a) AS ?x) BIND(STRLEN(?x) AS ?y) FILTER({INTERSECTS})"),
+            4,
+            true,
+        ),
+        // Filters on the new variable stay above it.
+        (
+            format!("FILTER({INTERSECTS}) BIND(geof:envelope(?a) AS ?x) FILTER(geof:maxX(?x) < 2)"),
+            2,
+            true,
+        ),
+        (
+            format!("FILTER({INTERSECTS} && ?y = 10) BIND(STR(?a) AS ?x) BIND(STRLEN(?x) AS ?y)"),
+            4,
+            true,
+        ),
+        (
+            format!("FILTER({INTERSECTS}) FILTER(!BOUND(?x)) BIND(geof:envelope(?l) AS ?x)"),
+            4,
+            true,
+        ),
+        // An edge on the new variable is no edge between the patterns.
+        (
+            "BIND(?a AS ?x) FILTER(geof:sfIntersects(?x, ?b))".to_owned(),
+            4,
+            false,
+        ),
+        // How often these run can be seen, or decides whether the query fails.
+        (
+            format!("FILTER({INTERSECTS}) BIND(EXISTS {{ ?l <urn:left> ?a }} AS ?x)"),
+            4,
+            false,
+        ),
+        (
+            format!("FILTER({INTERSECTS}) BIND(1 AS ?x) FILTER(EXISTS {{ ?l <urn:left> ?a }})"),
+            4,
+            false,
+        ),
+    ] {
+        let rows = compare(&g, &index, &bind(&body), fires);
+        assert_eq!(rows.values().sum::<usize>(), matches, "{body}");
+        let plan = with_functions(&geof_registry(), || {
+            with_spatial_index(index.clone(), || sparq_engine::explain(&g, &bind(&body))).unwrap()
+        });
+        index.batches();
+        assert_eq!(plan.contains("component spatial join"), fires, "{plan}");
+        let line = |text: &str| plan.lines().position(|l| l.contains(text));
+        assert!(
+            !fires || line("BIND") < line("component spatial join"),
+            "{plan}"
+        );
+    }
+    // A call without a registration aborts the query, even if no boxes overlap.
+    let apart = layers(&[("POINT(0 0)", true)], &[("POINT(8 8)", true)]);
+    let index = Observed::on(&apart);
+    for body in [
+        format!("FILTER({INTERSECTS}) BIND(geof:missing(?a) AS ?x)"),
+        format!("BIND(1 AS ?x) FILTER(geof:missing(?x)) FILTER({INTERSECTS})"),
+    ] {
+        with_functions(&geof_registry(), || {
+            let expected = bag(query(&apart, &bind(&body))).unwrap_err();
+            let actual = with_spatial_index(index.clone(), || bag(query(&apart, &bind(&body))));
+            assert_eq!(actual, Err(expected), "{body}");
+            assert!(index.batches().is_empty(), "{body}");
+        });
+    }
 }
 
 #[cfg(feature = "geosparql_rewrite")]
@@ -1071,11 +1218,16 @@ fn inclusive_boundaries_and_spherical_windows() {
         // Near the antipode the haversine can round below the latitude gap.
         ("POINT(0 90)", "POINT(0 -89.999)"),
         ("POINT(0 1)", "MULTIPOINT((0 1),(2 2))"),
+        // The nearest places are outside of both boxes in degrees.
+        ("LINESTRING(0 50,40 50)", "LINESTRING(20 54,20 60)"),
+        ("LINESTRING(0 50,40 50)", "LINESTRING(20 50.1,20 60)"),
+        ("LINESTRING(170 0,-170 0)", "LINESTRING(175 2,176 4)"),
+        ("LINESTRING(10 80,-170 70)", "LINESTRING(100 89,120 85)"),
     ] {
         for reverse in [true, false] {
             let l = [(a, true), ("POINT(11 47)", true)];
             let r = [(b, true), ("POINT(92 37)", true)];
-            // Force each direction of probing for a point vs an extended shape.
+            // Force each direction of probing.
             let g = if reverse {
                 layers(&l, &r[..1])
             } else {
@@ -1138,7 +1290,7 @@ fn randomized_bags_and_errors() {
     let foreign = Observed::on(&other);
     let reg = geof_registry();
     for trial in 0..TERMS.len() {
-        // A point layer for distance. Topology also sees mixed vs mixed.
+        // Two mixed layers, or one with points only.
         let points = trial % 3 != 2;
         let mut left = vec![(TERMS[trial % 9], true)];
         let mut right = vec![(TERMS[(trial + 1) % 9], true), (TERMS[trial], true)];
@@ -1203,10 +1355,7 @@ fn randomized_bags_and_errors() {
             let result = compare_all(&reg);
             assert!(result.is_ok(), "{q}: {result:?}");
             assert!(old.batches().is_empty() && foreign.batches().is_empty());
-            let served = !fresh.batches().is_empty();
-            if points || !filter.contains("distance") {
-                assert!(served, "{q}");
-            }
+            assert!(!fresh.batches().is_empty(), "{q}");
             if i % 12 == 0 {
                 assert!(compare_all(&FunctionRegistry::new()).is_err());
                 assert!(fresh.batches().is_empty());

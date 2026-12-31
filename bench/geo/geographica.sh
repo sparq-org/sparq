@@ -1,53 +1,46 @@
 #!/usr/bin/env bash
-# [FABLE-5] sq-hmd7l.29 — Geographica real-world subset: fetch + pin + normalise
-# recipe for the LGD/GeoNames slices of the Geographica benchmark (Garbis,
-# Kyzirakos, Koubarakis — ISWC 2013; the reviewer-recognised real-world
-# GeoSPARQL suite). Mirrors bench/geo/gen.sh's contract: emit ONE path on
-# stdout — the merged, normalised N-Triples corpus under the cache dir.
+# Fetch, check, normalise and merge the real-world part of the Geographica
+# benchmark (Garbis, Kyzirakos, Koubarakis, ISWC 2013). Like bench/geo/gen.sh it
+# prints one path on stdout: the merged N-Triples corpus in the cache directory.
 #
-#   bench/geo/geographica.sh          # -> /tmp/geographica/lgd-geonames.nt
+#   bench/geo/geographica.sh          # -> /tmp/geographica/geographica.nt
 #
-# GATHER-ONLY (/tmp): the upstream tarballs and the derived corpus are NEVER
-# committed (engines/datasets stay out of git per AGENTS.md); the recipe is the
-# durable, pinned artifact. Everything is verified before use:
+# The upstream tarballs and the merged corpus are never committed. Both are
+# pinned by sha256. If one differs, the script fails, so that nobody measures
+# other data without noticing.
 #
-#   * upstream tarballs are PINNED by sha256 (a hash mismatch = upstream
-#     changed the data -> hard FAIL, never silently benchmark different data);
-#   * the merged corpus is PINNED by sha256 too (triple-check: the whole
-#     fetch->normalise->merge pipeline is deterministic).
-#
-# NORMALISATION (documented, deterministic): every wktLiteral in the upstream
-# slices carries the anchor `<http://www.opengis.net/def/crs/EPSG/4326> ` with
-# coordinates written LON/LAT — a Strabon-era artifact (spec-correct EPSG:4326
-# is LAT/LON, and the OGC form of the IRI has a `/0/` version segment). Left
-# as-is, jena-geosparql would axis-swap the literals per the EPSG registry
-# (geometries land in the Indian Ocean) while sparq-geo classifies the
-# non-OGC-form IRI as an opaque `Crs::Other` (CRS-mismatch vs the queries'
-# bare-CRS84 constants). The recipe strips the anchor, making every literal
-# bare CRS84 (long/lat as written) — the semantics Geographica/Strabon
-# intended — so BOTH engines interpret the coordinates identically and the
-# result-set-size cross-check is meaningful. Query geometry constants
-# (bench/geo/queries-geographica/*.rq) are bare CRS84 upstream already.
+# NORMALISATION: every wktLiteral in the upstream files begins with the anchor
+# `<http://www.opengis.net/def/crs/EPSG/4326> `, but its coordinates are written
+# lon/lat. EPSG:4326 is lat/lon, and the OGC form of the IRI has a `/0/` version
+# segment. Left as they are, jena-geosparql would swap the axes, and sparq-geo
+# would read the IRI as an unknown `Crs::Other` that doesn't match the constants
+# of the queries. The script strips the anchor. Every literal is then plain CRS84
+# (lon/lat as written), which is what Geographica means, and both engines see the
+# same coordinates. The constants in bench/geo/queries-geographica/*.rq are plain
+# CRS84 upstream already.
 #
 # TUNABLES (env):
 #   GEOGRAPHICA_CACHE_DIR   cache dir                 (default /tmp/geographica)
 #   GEO_FETCH_GEOGRAPHICA   0 = never download (absent tarball -> fail; default 1)
 #
-# SCRATCH: rm -rf /tmp/geographica  (regenerable; ~160 MB extracted)
+# SCRATCH: rm -rf /tmp/geographica  (regenerable; about 850 MB)
 set -euo pipefail
 
 BASE_URL="https://geographica2.di.uoa.gr/datasets"
-# Pinned upstream tarballs (Last-Modified 2022-06-28 on geographica2.di.uoa.gr).
-GEONAMES_SHA256="73c589112d876259f7dffa5d4a0764ff99df1f9aac23ba85a96b5cf16336aee2"
-LGD_SHA256="c13e0594707d28fa2d0c9da9819991ed71dd4700f9e7049126278d2d0fb1aefd"
-# The merged normalised corpus (geonames.nt then linkedgeodata.nt, anchors
-# stripped): 563 885 triples / 34 087 wktLiterals (21 990 POINT + 12 097
-# LINESTRING + …).
-MERGED_SHA256_EXPECTED="48810b8d2be084c9757157d4e444b1b77da3a79a27f6ee9d9d38f747c0cdd6d7"
+# <name> <sha256 of name.tar.xz>, in the order in which they are merged.
+SLICES="\
+geonames 73c589112d876259f7dffa5d4a0764ff99df1f9aac23ba85a96b5cf16336aee2
+linkedgeodata c13e0594707d28fa2d0c9da9819991ed71dd4700f9e7049126278d2d0fb1aefd
+gag f3340ee5391052cb2fa6ec6993c06c2dc7fb796ff7b782ad24cb6beb2b8933f4
+dbpedia 170e591aeec13fdde69ce98831d2159ec60becac901d1fae0ccd82363766a845
+hotspots 38e2895e116882f323f480ddbec89e7bbe599195b592111fdce104302ebd676f
+corine c21f0e5cdbfa51e9e31a33ae90cf0cf2558b94e9d8c540a48285c3f97507fd46"
+# The merged corpus: 2 065 155 triples with 123 842 wktLiterals.
+MERGED_SHA256_EXPECTED="011001784c6037380324811ab6b4d59326a43b356b5bdecd2283c6bee20164da"
 
 CACHE="${GEOGRAPHICA_CACHE_DIR:-/tmp/geographica}"
 FETCH="${GEO_FETCH_GEOGRAPHICA:-1}"
-OUT="$CACHE/lgd-geonames.nt"
+OUT="$CACHE/geographica.nt"
 mkdir -p "$CACHE"
 
 log() { printf '[geographica] %s\n' "$*" >&2; }
@@ -85,19 +78,16 @@ fetch_verify() { # <name.tar.xz> <sha256>
   fi
 }
 
-fetch_verify geonames.tar.xz "$GEONAMES_SHA256"
-fetch_verify linkedgeodata.tar.xz "$LGD_SHA256"
+while read -r name sha; do
+  fetch_verify "$name.tar.xz" "$sha"
+done <<< "$SLICES"
 
 log "extracting + normalising (strip the EPSG/4326 lon-lat anchor -> bare CRS84)"
-for name in geonames linkedgeodata; do
-  if [ ! -s "$CACHE/$name.nt" ]; then
-    tar -xJf "$CACHE/$name.tar.xz" -C "$CACHE" "$name.nt"
-  fi
-done
-# Merge order is PINNED (geonames then linkedgeodata); the anchor substitution
-# is anchored to the literal-opening quote so nothing else can match.
-sed 's|"<http://www.opengis.net/def/crs/EPSG/4326> |"|g' \
-  "$CACHE/geonames.nt" "$CACHE/linkedgeodata.nt" > "$OUT.tmp"
+# The anchor is matched with the quote that opens the literal, so that nothing
+# else can match.
+while read -r name _; do
+  tar -xJOf "$CACHE/$name.tar.xz" "$name.nt"
+done <<< "$SLICES" | sed 's|"<http://www.opengis.net/def/crs/EPSG/4326> |"|g' > "$OUT.tmp"
 
 got="$(sha256sum "$OUT.tmp" | cut -d' ' -f1)"
 if [ "$got" != "$MERGED_SHA256_EXPECTED" ]; then

@@ -22,13 +22,12 @@
 //!
 //! - [`within_distance`](GeoIndex::within_distance) — converts the metre
 //!   radius into one or two pole-safe long/lat windows (a ball CROSSING THE
-//!   ANTIMERIDIAN is split into two windows, one per side of ±180°), walks
+//!   ANTIMERIDIAN gets a second window on its other side), walks
 //!   `locate_in_envelope_intersecting` per window, refines with the true
 //!   great-circle distance ([`geof::point_to_geometry_meters`]).
 //! - [`nearest`](GeoIndex::nearest) — expanding-radius search over
-//!   `within_distance` (radius ×4 per round, seeded from the tree's own
-//!   extent), exact under the same great-circle metric (and antimeridian-safe
-//!   through `within_distance`).
+//!   `within_distance` (×4 per round), exact under the same great-circle metric (and
+//!   antimeridian-safe through `within_distance`).
 //! - [`intersects`](GeoIndex::intersects) — window query on the argument's
 //!   AABB refined with `geo::Intersects` (degree space). The argument's OWN
 //!   coordinates are taken as written: a geometry whose WKT runs past ±180°
@@ -44,16 +43,14 @@
 //! O(n log n) rebuild. Deltas apply to the DEFAULT graph (sparq's
 //! `Graph::apply_delta` semantics); named-graph entries are untouched.
 
-#[cfg(feature = "topology_index")]
-use crate::crossings::{check_prepared, check_relation_of};
 use crate::literal::GeoGeometry;
-use crate::{geof, vocab};
-use geo::{BoundingRect, CoordsIter, Intersects};
 #[cfg(feature = "topology_index")]
-use geo::{PreparedGeometry, Relate};
+use crate::relation::{matrix, Prepared};
+use crate::{geof, sphere, vocab};
+use geo::{BoundingRect, Intersects};
 use geo_types::Point;
 use oxrdf::{NamedNode, Term};
-use rstar::{Envelope, PointDistance, RTree, RTreeObject, SelectionFunction, AABB};
+use rstar::{Envelope, RTree, RTreeObject, SelectionFunction, AABB};
 use rustc_hash::{FxHashMap, FxHashSet};
 use sparq_core::dict::Id;
 use sparq_core::Graph;
@@ -100,12 +97,6 @@ impl RTreeObject for TreeItem {
     }
 }
 
-impl PointDistance for TreeItem {
-    fn distance_2(&self, point: &[f64; 2]) -> f64 {
-        self.env.distance_2(point)
-    }
-}
-
 /// Selects exactly the leaf with the given slot (descending only through
 /// parents that can contain its envelope) — the removal cursor for
 /// incremental maintenance.
@@ -123,10 +114,8 @@ impl SelectionFunction<TreeItem> for SelectSlot {
     }
 }
 
-/// Both the tree and the direct pass use this test. A distance join
-/// has at least one point operand. The other geometry's
-/// great-circle segments can leave their planar box, even across the date
-/// line. A parent box bounds the span of every segment below it.
+/// Both the tree and the direct pass use this test. The boxes hold the great-circle
+/// segments too, and the box of a parent holds those of its children.
 #[cfg(feature = "engine")]
 struct JoinWindow {
     probe: AABB<[f64; 2]>,
@@ -139,43 +128,17 @@ impl JoinWindow {
         let Some(meters) = self.meters else {
             return self.probe.intersects(target);
         };
-        let span = |env: &AABB<[f64; 2]>| {
-            let [x, y] = env.lower();
-            let [u, v] = env.upper();
-            if x < -180.0 || u > 180.0 || y < -90.0 || v > 90.0 {
-                return f64::INFINITY;
-            }
-            ((u - x) + (v - y)) * METERS_PER_DEGREE
-        };
-        let [x, y] = self.probe.lower();
-        let intersects = |center, radius| {
-            GeoIndex::ball_windows(center, radius)
-                .iter()
-                .any(|w| w.intersects(target))
-        };
-        let extent = span(&self.probe) + span(target);
-        let center = Point::new(x, y);
-        if extent == 0.0 {
-            // Near the antipode, turning a rounded haversine distance back
-            // into a latitude bound can exclude the point that produced it.
-            use geo::{Distance, Haversine};
-            let [u, v] = target.lower();
-            let distance = Haversine.distance(center, Point::new(u, v));
-            return !distance.is_finite() || distance <= meters;
+        let ([x, y], [u, v]) = (self.probe.lower(), self.probe.upper());
+        let corner = Point::new(x, y);
+        if (x, y) == (u, v) && target.lower() == target.upper() {
+            return sphere::between(corner, Point::from(target.lower())) <= meters;
         }
-
-        // In radians, a box span s bounds both travel from its corner to
-        // any vertex and the turn of the local coordinate frame. For an
-        // interior projection, the two endpoint bearing tests bound the
-        // along-track component of the point's unit vector by s. The
-        // cross-track component is at most the angular radius r. Thus its
-        // angle to the start or its antipode is at most pi/2 * (s+r).
-        // Add s to reach the box corner. Endpoints and planar containment
-        // need only s+r. Keep out-of-domain coordinates unconditionally.
-        let reach = 3.0 * extent + 2.0 * meters;
-        reach >= HALF_EARTH_METERS
-            || intersects(center, reach)
-            || intersects(Point::new(x - x.signum() * 180.0, -y), reach)
+        // From the corner it is at most this far to any place in the box of the probe, and
+        // from there to the target at most `meters`.
+        let across = ((u - x) + (v - y)) * METERS_PER_DEGREE;
+        GeoIndex::ball_windows(corner, across + meters)
+            .iter()
+            .any(|w| w.intersects(target))
     }
 
     // Count branches and rejected leaves too. Counting yielded hits alone
@@ -247,6 +210,19 @@ pub struct GeoIndex {
     literal_id_refs: FxHashMap<Id, u32>,
 }
 
+/// The geometry of an object of a serialization triple, or `None` if the index can't hold it:
+/// no geometry literal, no valid one, an empty one, or one whose coordinates are not degrees.
+/// `geof:` functions can still use the last two.
+fn geometry_of(object: &Term) -> Option<GeoGeometry> {
+    let Term::Literal(literal) = object else {
+        return None;
+    };
+    let geometry =
+        crate::parse_geometry_literal(literal.value(), literal.datatype().as_str()).ok()?;
+    (geometry.crs.is_geographic() && geometry.geometry.bounding_rect().is_some())
+        .then_some(geometry)
+}
+
 /// Extract one graph's entries and count the skipped objects.
 fn extract_graph(
     graph: &Graph,
@@ -278,29 +254,12 @@ fn extract_graph(
         let scan = graph.store().scan(&pattern);
         for row in scan.rows.iter() {
             let [s, _, o] = scan.to_spo(row);
-            // Only geometry-typed literals (geo:wktLiteral / geo:gmlLiteral);
-            // everything else is skipped.
-            let lit = match graph.dict().term(o) {
-                Term::Literal(l) if crate::is_geometry_datatype(l.datatype().as_str()) => l,
-                _ => {
-                    skipped += 1;
-                    continue;
-                }
-            };
-            let geometry = match crate::parse_geometry_literal(lit.value(), lit.datatype().as_str())
-            {
-                // The index computes great-circle metres: non-geographic
-                // CRSs have no defined conversion, so they are skipped
-                // (still usable via the geof:: functions directly). EMPTY
-                // geometries have no bounding box (no location) — skipped.
-                Ok(g) if g.crs.is_geographic() && g.geometry.bounding_rect().is_some() => g,
-                _ => {
-                    skipped += 1;
-                    continue;
-                }
+            let literal = graph.dict().term(o);
+            let Some(geometry) = geometry_of(&literal) else {
+                skipped += 1;
+                continue;
             };
             let node = graph.dict().term(s);
-            let literal = Term::Literal(lit.clone());
             // Keep the ID from the same dictionary that supplies the scan.
             let literal_id = o;
             match owners.get(&s) {
@@ -330,15 +289,12 @@ fn extract_graph(
     (entries, skipped)
 }
 
-/// The degree-space AABB of a (non-empty) geometry.
+/// The degree-space AABB of a (non-empty) geometry. It also holds the great-circle arcs
+/// between the vertices, from which distances in metres are measured, and every ring, so
+/// it can be larger than `BoundingRect`.
 fn geometry_env(g: &GeoGeometry) -> AABB<[f64; 2]> {
-    // Distance visits every ring. A syntactically valid polygon can have
-    // an inner ring outside the exterior used by BoundingRect.
-    let mut env = AABB::new_empty();
-    for c in g.geometry.coords_iter() {
-        env.merge(&AABB::from_point([c.x, c.y]));
-    }
-    env
+    sphere::bounds(&g.geometry)
+        .map_or_else(AABB::new_empty, |(low, high)| AABB::from_corners(low, high))
 }
 
 impl GeoIndex {
@@ -475,20 +431,17 @@ impl GeoIndex {
             self.dict_len = graph.dict().len();
         }
         // 1. The geometry nodes whose extracted state may have changed.
-        let mut nodes: Vec<Term> = Vec::new();
-        let mut push_unique = |t: &Term| {
-            if !nodes.contains(t) {
-                nodes.push(t.clone());
-            }
-        };
+        let mut nodes: FxHashSet<&Term> = FxHashSet::default();
         for [s, p, o] in inserts.iter().chain(deletes) {
             match p {
-                Term::NamedNode(p) if self.predicates.contains(p) => push_unique(s),
+                Term::NamedNode(p) if self.predicates.contains(p) => {
+                    nodes.insert(s);
+                }
                 Term::NamedNode(p)
                     if p.as_str() == vocab::HAS_GEOMETRY
                         || p.as_str() == vocab::HAS_DEFAULT_GEOMETRY =>
                 {
-                    push_unique(o)
+                    nodes.insert(o);
                 }
                 _ => {}
             }
@@ -527,19 +480,16 @@ impl GeoIndex {
 
         // 3. Re-extract the affected nodes from the graph's current state.
         let predicates = self.predicates.clone();
-        for node in &nodes {
+        for node in nodes {
             // The node's owning features, post-delta.
-            let mut owners: Vec<Term> = Vec::new();
+            let mut owners: FxHashSet<Term> = FxHashSet::default();
             for pred in [vocab::HAS_GEOMETRY, vocab::HAS_DEFAULT_GEOMETRY] {
                 let pred = NamedNode::new_unchecked(pred);
                 if let Some(pattern) = graph.pattern(None, Some(&pred), Some(node)) {
                     let scan = graph.store().scan(&pattern);
                     for row in scan.rows.iter() {
                         let [s, _, _] = scan.to_spo(row);
-                        let feature = graph.dict().term(s);
-                        if !owners.contains(&feature) {
-                            owners.push(feature);
-                        }
+                        owners.insert(graph.dict().term(s));
                     }
                 }
             }
@@ -551,27 +501,11 @@ impl GeoIndex {
                 let scan = graph.store().scan(&pattern);
                 for row in scan.rows.iter() {
                     let [_, _, o] = scan.to_spo(row);
-                    let lit = match graph.dict().term(o) {
-                        Term::Literal(l) if crate::is_geometry_datatype(l.datatype().as_str()) => l,
-                        _ => {
-                            self.skipped += 1;
-                            continue;
-                        }
+                    let literal = graph.dict().term(o);
+                    let Some(geometry) = geometry_of(&literal) else {
+                        self.skipped += 1;
+                        continue;
                     };
-                    let geometry =
-                        match crate::parse_geometry_literal(lit.value(), lit.datatype().as_str()) {
-                            Ok(g)
-                                if g.crs.is_geographic()
-                                    && g.geometry.bounding_rect().is_some() =>
-                            {
-                                g
-                            }
-                            _ => {
-                                self.skipped += 1;
-                                continue;
-                            }
-                        };
-                    let literal = Term::Literal(lit.clone());
                     // Post-delta OBJECT id in the (same) graph's dict.
                     let literal_id = o;
                     if owners.is_empty() {
@@ -624,43 +558,34 @@ impl GeoIndex {
 
     /// The pole-safe long/lat window(s) guaranteed to contain the great-circle
     /// ball of `meters` around `center`. A ball crossing the ANTIMERIDIAN
-    /// yields two windows (one per side of ±180°); otherwise one.
+    /// yields a second window on its other side.
     fn ball_windows(center: Point<f64>, meters: f64) -> Vec<AABB<[f64; 2]>> {
+        if center.y().abs() > 90.0 {
+            // The same place has another name inside the range.
+            return vec![AABB::from_corners([-180.0, -90.0], [180.0, 90.0])];
+        }
+        // A distance is rounded, near the opposite side of the Earth to about 0.2 m. The
+        // point from which it was computed has to be inside.
+        let meters = meters + 1.0;
         let dlat = meters / METERS_PER_DEGREE;
         let lat_min = (center.y() - dlat).max(-90.0);
         let lat_max = (center.y() + dlat).min(90.0);
         // Longitude degrees shrink with cos(lat): size the window for the
-        // WORST latitude it spans so the window is a superset of the ball.
+        // WORST latitude it spans so the window is a superset of the ball. At a pole the
+        // cosine is close to zero, and the window holds every longitude.
         let max_abs_lat = lat_min.abs().max(lat_max.abs()).to_radians();
-        if lat_min <= -90.0 + 1e-12
-            || lat_max >= 90.0 - 1e-12
-            || max_abs_lat.cos() * METERS_PER_DEGREE * 180.0 <= meters
-        {
-            // The ball encloses a pole (or the whole longitude band): every
-            // longitude is inside.
-            return vec![AABB::from_corners([-180.0, lat_min], [180.0, lat_max])];
-        }
-        // Normalise the center into [-180, 180] so the wrap arithmetic below
-        // is exact for callers passing e.g. 181°.
-        let cx = (center.x() + 180.0).rem_euclid(360.0) - 180.0;
         let dlon = meters / (METERS_PER_DEGREE * max_abs_lat.cos());
-        let (lon_min, lon_max) = (cx - dlon, cx + dlon);
-        if lon_min < -180.0 {
-            // Crosses the antimeridian westward: [-180, lon_max] + the wrapped
-            // remainder on the +180 side.
-            vec![
-                AABB::from_corners([-180.0, lat_min], [lon_max, lat_max]),
-                AABB::from_corners([lon_min + 360.0, lat_min], [180.0, lat_max]),
-            ]
-        } else if lon_max > 180.0 {
-            // Crosses eastward: [lon_min, 180] + the wrapped remainder.
-            vec![
-                AABB::from_corners([lon_min, lat_min], [180.0, lat_max]),
-                AABB::from_corners([-180.0, lat_min], [lon_max - 360.0, lat_max]),
-            ]
-        } else {
-            vec![AABB::from_corners([lon_min, lat_min], [lon_max, lat_max])]
+        // Normalise the center into [-180, 180) for callers passing e.g. 181 degrees.
+        let x = (center.x() + 180.0).rem_euclid(360.0) - 180.0;
+        let window = |x: f64| AABB::from_corners([x - dlon, lat_min], [x + dlon, lat_max]);
+        let mut windows = vec![window(x)];
+        if x - dlon < -180.0 {
+            windows.push(window(x + 360.0));
         }
+        if x + dlon > 180.0 {
+            windows.push(window(x - 360.0));
+        }
+        windows
     }
 
     /// All entities whose geometry lies within `meters` great-circle metres of
@@ -723,29 +648,15 @@ impl GeoIndex {
     /// expanding-radius search (×4 per round) that stops once `k` results fit
     /// inside the current radius or the radius covers the whole Earth.
     pub fn nearest(&self, center: Point<f64>, k: usize) -> Vec<(&Term, f64)> {
-        if k == 0 || self.tree.size() == 0 {
-            return Vec::new();
-        }
-        // Seed the radius from the data extent: a k/n area share of the
-        // bounding box diagonal (clamped) keeps the first window useful for
-        // both dense city-scale and sparse global data.
-        let root = self.tree.root().envelope();
-        let diag_deg = {
-            let lo = root.lower();
-            let hi = root.upper();
-            ((hi[0] - lo[0]).powi(2) + (hi[1] - lo[1]).powi(2)).sqrt()
-        };
-        let share = (k as f64 / self.tree.size().max(1) as f64).sqrt();
-        let mut radius = (diag_deg * share * METERS_PER_DEGREE).clamp(1.0, HALF_EARTH_METERS);
+        let mut radius = 1.0;
         loop {
             let hits = self.within_distance(center, radius, Some(k));
-            // Complete when k results fit strictly inside the radius (the
-            // (k+1)-th nearest cannot be closer than the window bound), or
-            // nothing can be further away.
+            // Complete when k results fit inside the radius, as everything else is
+            // further away, or when nothing can be further away.
             if hits.len() == k || radius >= HALF_EARTH_METERS {
                 return hits;
             }
-            radius = (radius * 4.0).min(HALF_EARTH_METERS);
+            radius *= 4.0;
         }
     }
 
@@ -919,20 +830,19 @@ impl GeoIndex {
         // candidate still contributes its own geometry graph, but never rebuilds
         // the region's topology graph.
         // A relation that is an error is not `within`.
-        let Ok(operand) = check_prepared(&region.geometry) else {
+        let Ok(prepared) = Prepared::new(&region.geometry) else {
             return Vec::new();
         };
-        let prepared_region = PreparedGeometry::from(region.geometry.clone());
+        let region = (&region.geometry, Some(&prepared));
         let window = AABB::from_corners([rect.min().x, rect.min().y], [rect.max().x, rect.max().y]);
         let out = self
             .tree
             .locate_in_envelope_intersecting(window)
             .filter_map(|item| {
                 let entry = self.slots[item.idx as usize].as_ref().expect("live slot");
-                let geometry = &entry.geometry.geometry;
-                (check_relation_of((geometry, None), (&region.geometry, Some(&operand))).is_ok()
-                    && geometry.relate(&prepared_region).is_within())
-                .then(|| entry.literal.clone())
+                matrix((&entry.geometry.geometry, None), region)
+                    .is_ok_and(|m| m.is_within())
+                    .then(|| entry.literal.clone())
             })
             .collect();
         dedupe(out)

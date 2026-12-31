@@ -256,6 +256,17 @@ fn envelope_boundary_convex_hull() {
     // Boundary of a point: empty.
     assert!(lex::boundary("POINT(1 2)").unwrap().contains("EMPTY"));
 
+    // Without a surface the hull is a segment or a point.
+    for (points, expected) in [
+        ("MULTIPOINT((1 1),(3 3),(2 2))", "LINESTRING(1 1,3 3)"),
+        ("POLYGON((1 1,3 3,2 2,1 1))", "LINESTRING(1 1,3 3)"),
+        ("MULTIPOINT((3 4),(3 4))", "POINT(3 4)"),
+        ("POINT(3 4)", "POINT(3 4)"),
+    ] {
+        let hull = lex::convex_hull(points).unwrap();
+        assert_geo_eq(&hull, expected);
+        assert_eq!(hull.split('(').next(), expected.split('(').next(), "{points}");
+    }
     // Convex hull of a concave polygon: the dent disappears.
     let hull = lex::convex_hull("POLYGON((0 0, 4 0, 4 4, 2 1, 0 4, 0 0))").unwrap();
     let hull = parse_wkt_literal(&hull).unwrap();
@@ -492,11 +503,19 @@ fn valid_overlays(a: &str, b: &str) -> Vec<(String, geo_types::MultiPolygon<f64>
         .into_iter()
         .map(|operation| {
             let result = operation(a, b).unwrap();
-            let polygons = match parse_wkt_literal(&result).unwrap().geometry {
-                Geometry::Polygon(polygon) => MultiPolygon(vec![polygon]),
-                Geometry::MultiPolygon(polygons) => polygons,
-                _ => panic!("expected polygons, got {result}"),
+            // An intersection also has the edges and corners where `a` and `b` only touch.
+            let parts = match parse_wkt_literal(&result).unwrap().geometry {
+                Geometry::GeometryCollection(parts) => parts.0,
+                part => vec![part],
             };
+            let mut polygons = MultiPolygon(vec![]);
+            for part in parts {
+                match part {
+                    Geometry::Polygon(polygon) => polygons.0.push(polygon),
+                    Geometry::MultiPolygon(more) => polygons.0.extend(more),
+                    _ => {}
+                }
+            }
             if let Err(error) = polygons.check_validation() {
                 panic!("{error}: {a} {b} {result}");
             }
@@ -697,7 +716,8 @@ fn polygons_near_a_collapsed_intersection() -> (sparq_geo::GeoGeometry, sparq_ge
 fn polygon_intersection_recovers_an_empty_surface() {
     let (a, b) = polygons_near_a_collapsed_intersection();
     let result = geof::intersection(&a, &b).unwrap();
-    assert_eq!(result.to_wkt_literal(), "MULTIPOLYGON EMPTY");
+    // A corner of `a` is on an edge of `b`.
+    assert_eq!(result.to_wkt_literal(), "MULTIPOINT((-1 -1.1))");
 }
 
 #[test]
