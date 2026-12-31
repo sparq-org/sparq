@@ -27,7 +27,7 @@
 <https://sparq.dev/ns/pkg/agent#literature-extractor/activity/1> a prov:Activity ;
   prov:used <https://doi.org/10.5555/example.rdf-parallel-parse> ;
   prov:wasAssociatedWith <https://sparq.dev/ns/pkg/agent#literature-extractor> ;
-  prov:generatedAtTime "-4656-05-28T09:28:20.459270Z"^^xsd:dateTime .
+  prov:endedAtTime "-4656-05-28T09:28:20.459270Z"^^xsd:dateTime .
 
 <https://doi.org/10.5555/example.zk-sparql-soundness> a pkg:Source ;
   dcterms:title "Soundness of Zero-Knowledge Proofs over SPARQL Basic Graph Patterns" ;
@@ -46,7 +46,7 @@
 <https://sparq.dev/ns/pkg/agent#literature-extractor/activity/2> a prov:Activity ;
   prov:used <https://doi.org/10.5555/example.zk-sparql-soundness> ;
   prov:wasAssociatedWith <https://sparq.dev/ns/pkg/agent#literature-extractor> ;
-  prov:generatedAtTime "-4656-05-28T09:28:20.459270Z"^^xsd:dateTime .
+  prov:endedAtTime "-4656-05-28T09:28:20.459270Z"^^xsd:dateTime .
 
 <https://sparq.dev/ns/pkg/agent#literature-extractor/finding/3> a pkg:Finding ;
   rdfs:label "yes (machine-extracted)"@en ;
@@ -61,7 +61,7 @@
 <https://sparq.dev/ns/pkg/agent#literature-extractor/activity/3> a prov:Activity ;
   prov:used <https://doi.org/10.5555/example.zk-sparql-soundness> ;
   prov:wasAssociatedWith <https://sparq.dev/ns/pkg/agent#literature-extractor> ;
-  prov:generatedAtTime "-4656-05-28T09:28:20.459270Z"^^xsd:dateTime .
+  prov:endedAtTime "-4656-05-28T09:28:20.459270Z"^^xsd:dateTime .
 
 <https://doi.org/10.5555/example.semi-honest-mpc-join> a pkg:Source ;
   dcterms:title "Semi-Honest Multi-Party Computation for Federated Joins" ;
@@ -80,5 +80,5 @@
 <https://sparq.dev/ns/pkg/agent#literature-extractor/activity/4> a prov:Activity ;
   prov:used <https://doi.org/10.5555/example.semi-honest-mpc-join> ;
   prov:wasAssociatedWith <https://sparq.dev/ns/pkg/agent#literature-extractor> ;
-  prov:generatedAtTime "-4656-05-28T09:28:20.459270Z"^^xsd:dateTime .
+  prov:endedAtTime "-4656-05-28T09:28:20.459270Z"^^xsd:dateTime .
 

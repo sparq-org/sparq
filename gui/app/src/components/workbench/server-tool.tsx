@@ -18,13 +18,13 @@ import { Server, Loader2, RefreshCw, Unplug, Play } from "lucide-react";
 
 import { Button } from "@/components/ui/button";
 import { Badge } from "@/components/ui/badge";
+import { SelectTable } from "@/components/workbench/query-workbench";
 import { cn } from "@/lib/utils";
 import {
   connectionSafetyWarnings,
   hasBlockingWarning,
   runEndpointQuery,
   fetchServerHealth,
-  extractTable,
   EndpointError,
   type EndpointConfig,
   type SafetyWarning,
@@ -338,37 +338,9 @@ function QueryResult({ state }: { state: QueryState }) {
     );
   }
 
-  // SELECT — bindings table.
-  const table = extractTable(result.results);
-
-  if (table.vars.length === 0) {
-    return <p className="p-3 text-sm text-muted-foreground">(empty result set)</p>;
-  }
-
   return (
-    <div className="overflow-auto">
-      <table data-server-result-table="" className="w-full text-left text-xs">
-        <thead className="border-b bg-card">
-          <tr>
-            {table.vars.map((v) => (
-              <th key={v} className="px-3 py-1.5 font-medium text-muted-foreground">
-                ?{v}
-              </th>
-            ))}
-          </tr>
-        </thead>
-        <tbody>
-          {table.rows.map((row, ri) => (
-            <tr key={ri} className="border-b hover:bg-sidebar-accent/20">
-              {row.map((cell, ci) => (
-                <td key={ci} className="px-3 py-1 font-mono">
-                  {cell}
-                </td>
-              ))}
-            </tr>
-          ))}
-        </tbody>
-      </table>
+    <div data-server-result-table="" className="h-full">
+      <SelectTable results={result.results} />
     </div>
   );
 }
@@ -390,12 +362,20 @@ export function ServerTool() {
   const warnings = connectionSafetyWarnings({ url, token });
   const blocked = hasBlockingWarning(warnings);
 
+  // The number of the connection. An answer that arrives after a disconnect belongs to an older
+  // one, perhaps to another server, and is dropped.
+  const connection = React.useRef(0);
+
   const startHealthFetch = React.useCallback((cfg: EndpointConfig) => {
+    const current = connection.current;
+    const show = (state: HealthState) => {
+      if (connection.current === current) setHealth(state);
+    };
     setHealth({ kind: "loading" });
     void fetchServerHealth(cfg).then(
-      (h) => setHealth({ kind: "loaded", health: h }),
+      (h) => show({ kind: "loaded", health: h }),
       (err) =>
-        setHealth({
+        show({
           kind: "error",
           message: err instanceof Error ? err.message : String(err),
         }),
@@ -411,6 +391,7 @@ export function ServerTool() {
   }, [url, token, startHealthFetch]);
 
   const onDisconnect = React.useCallback(() => {
+    connection.current += 1;
     setConnected(false);
     setConfig(null);
     setHealth({ kind: "idle" });
@@ -425,9 +406,13 @@ export function ServerTool() {
 
   const onRunQuery = React.useCallback(() => {
     if (!config) return;
+    const current = connection.current;
+    const show = (state: QueryState) => {
+      if (connection.current === current) setQueryState(state);
+    };
     setQueryState({ kind: "running" });
     void runEndpointQuery(config, sparql).then(
-      (result) => setQueryState({ kind: "result", result }),
+      (result) => show({ kind: "result", result }),
       (err) => {
         const message =
           err instanceof EndpointError
@@ -435,7 +420,7 @@ export function ServerTool() {
             : err instanceof Error
               ? err.message
               : String(err);
-        setQueryState({ kind: "error", message });
+        show({ kind: "error", message });
       },
     );
   }, [config, sparql]);

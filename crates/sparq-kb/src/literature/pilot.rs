@@ -184,7 +184,7 @@ impl CapLedger {
 
     /// Charge `n` ingested records; fail-stop if the run's record cap would be exceeded.
     pub fn try_charge_records(&mut self, n: usize) -> Result<(), String> {
-        if self.records + n > self.caps.max_records {
+        if self.records.checked_add(n).is_none_or(|total| total > self.caps.max_records) {
             return Err(format!(
                 "cap fail-stop: {} records would exceed the per-run record cap of {} ({} already charged)",
                 n, self.caps.max_records, self.records
@@ -221,7 +221,9 @@ impl CapLedger {
                 prompt_len, self.caps.max_prompt_bytes_per_invocation
             ));
         }
-        if self.prompt_bytes + prompt_len > self.caps.max_prompt_bytes_total {
+        if self.prompt_bytes.checked_add(prompt_len)
+            .is_none_or(|total| total > self.caps.max_prompt_bytes_total)
+        {
             return Err(format!(
                 "cap fail-stop: total prompt bytes would exceed the run cost ceiling of {} bytes",
                 self.caps.max_prompt_bytes_total
@@ -241,6 +243,14 @@ pub struct DailyLedger {
     path: PathBuf,
 }
 
+fn read_if_present(path: &Path) -> Result<Option<String>, String> {
+    match std::fs::read_to_string(path) {
+        Ok(raw) => Ok(Some(raw)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(format!("{}: {}", path.display(), e)),
+    }
+}
+
 impl DailyLedger {
     /// A ledger persisted at `path` (created on first charge).
     pub fn new(path: PathBuf) -> Self {
@@ -248,17 +258,17 @@ impl DailyLedger {
     }
 
     fn read(&self, today: &str) -> Result<usize, String> {
-        let raw = match std::fs::read_to_string(&self.path) {
-            Ok(r) => r,
-            Err(_) => return Ok(0), // absent file = nothing used
+        let Some(raw) = read_if_present(&self.path)? else {
+            return Ok(0);
         };
         let v: Value = serde_json::from_str(&raw)
             .map_err(|e| format!("daily ledger {} is corrupt: {}", self.path.display(), e))?;
-        if v.get("date").and_then(Value::as_str) == Some(today) {
-            Ok(v.get("api_requests").and_then(Value::as_u64).unwrap_or(0) as usize)
-        } else {
-            Ok(0) // a different (older) date resets the day budget
-        }
+        let date = v.get("date").and_then(Value::as_str).ok_or("daily ledger: missing date")?;
+        let used = v.get("api_requests")
+            .and_then(Value::as_u64)
+            .and_then(|n| usize::try_from(n).ok())
+            .ok_or("daily ledger: invalid request count")?;
+        Ok(if date == today { used } else { 0 })
     }
 
     /// Requests already used today.
@@ -271,7 +281,7 @@ impl DailyLedger {
     /// used-today total.
     pub fn charge(&self, today: &str, n: usize, cap: usize) -> Result<usize, String> {
         let used = self.read(today)?;
-        if used + n > cap {
+        if used.checked_add(n).is_none_or(|total| total > cap) {
             return Err(format!(
                 "cap fail-stop: {} requests would exceed the daily API-request cap of {} ({} already used on {})",
                 n, cap, used, today
@@ -368,7 +378,7 @@ impl SidecarFile {
 
     /// Read + verify the chain (empty file/absent file = empty chain).
     pub fn chain(&self) -> Result<Vec<Value>, String> {
-        let raw = std::fs::read_to_string(&self.path).unwrap_or_default();
+        let raw = read_if_present(&self.path)?.unwrap_or_default();
         verify_chain(&raw)
     }
 
@@ -380,7 +390,7 @@ impl SidecarFile {
             .and_then(Value::as_str)
             .ok_or_else(|| "sidecar append: record has no `stage` field".to_string())?
             .to_string();
-        let raw = std::fs::read_to_string(&self.path).unwrap_or_default();
+        let raw = read_if_present(&self.path)?.unwrap_or_default();
         let existing = verify_chain(&raw)?;
         enforce_stage_order(&existing, &stage, &record)?;
 
@@ -399,6 +409,9 @@ impl SidecarFile {
             std::fs::create_dir_all(parent).map_err(|e| format!("sidecar dir: {}", e))?;
         }
         let mut out = raw;
+        if !out.is_empty() && !out.ends_with('\n') {
+            out.push('\n');
+        }
         out.push_str(&record.to_string());
         out.push('\n');
         std::fs::write(&self.path, out).map_err(|e| format!("sidecar write: {}", e))
@@ -593,6 +606,9 @@ impl PilotRun {
     /// the sidecar FIRST, then return the run handle. Fails if the sidecar already has
     /// records (one sidecar per run) or cannot be written.
     pub fn preregister(cfg: PilotConfig, sidecar_path: PathBuf) -> Result<Self, String> {
+        if !(0.0..=1.0).contains(&cfg.bar.min_precision) {
+            return Err("minimum precision must be between zero and one".into());
+        }
         let sidecar = SidecarFile::new(sidecar_path);
         let caps = &cfg.caps;
         sidecar.append(json!({
@@ -663,11 +679,17 @@ impl PilotRun {
                 ledger.remaining_invocations()
             ));
         }
+        let mut budget = ledger.clone();
+        let mut sizes = Vec::with_capacity(batches_needed);
+        for chunk in stubs.chunks(batch_size) {
+            let size = build_batch_prompt(chunk).len();
+            budget.try_charge_invocation(size)?;
+            sizes.push(size);
+        }
         let mut all = Vec::new();
         let mut invocations = 0usize;
-        for chunk in stubs.chunks(batch_size) {
-            let prompt = build_batch_prompt(chunk);
-            ledger.try_charge_invocation(prompt.len())?;
+        for (chunk, size) in stubs.chunks(batch_size).zip(sizes) {
+            ledger.try_charge_invocation(size)?;
             invocations += 1;
             all.extend(extractor.extract(chunk)?);
         }
@@ -888,6 +910,9 @@ pub fn record_audit_at(
     audited_precision: f64,
     auditor: &str,
 ) -> Result<bool, String> {
+    if !(0.0..=1.0).contains(&audited_precision) {
+        return Err("audit precision must be between zero and one".into());
+    }
     let chain = sidecar.chain()?;
     let prereg = chain
         .iter()
@@ -1223,7 +1248,7 @@ pub fn select_uniform_sample(findings: &[FindingRef], target: usize, seed: u64) 
 
 /// Emit the run's own PROV-O record (the retrieval `prov:Activity` — the estate pattern):
 /// the pilot run as an Activity that `prov:used` the source endpoint (never any key) and
-/// was associated with the machine agent, stamped `prov:generatedAtTime`.
+/// was associated with the machine agent, stamped `prov:endedAtTime`.
 pub fn emit_run_provenance(
     run_id: &str,
     seed_id: &str,
@@ -1246,7 +1271,7 @@ pub fn emit_run_provenance(
          rdfs:label \"literature pilot run {run_label} (dry_run={dry})\"@en ;\n  \
          prov:used <{endpoint}> ;\n  \
          prov:wasAssociatedWith <{agent}> ;\n  \
-         prov:generatedAtTime \"{ts}\"^^xsd:dateTime ;\n  \
+         prov:endedAtTime \"{ts}\"^^xsd:dateTime ;\n  \
          rdfs:comment \"seed={seed}; source={source}; {notice}\"@en .",
         agent = MACHINE_AGENT_IRI,
         run = run_id,
@@ -1425,12 +1450,6 @@ pub fn normalise_openalex_records(page_json: &str) -> Result<Vec<Value>, String>
         .get("results")
         .and_then(Value::as_array)
         .ok_or_else(|| "OpenAlex JSON: missing `results` array".to_string())?;
-    let loc_license = |rec: &Value, key: &str| {
-        rec.get(key)
-            .and_then(|l| l.get("license"))
-            .and_then(Value::as_str)
-            .map(str::to_string)
-    };
     let mut out = Vec::new();
     for rec in results {
         let title = rec
@@ -1448,13 +1467,7 @@ pub fn normalise_openalex_records(page_json: &str) -> Result<Vec<Value>, String>
                     .and_then(reconstruct_inverted_abstract)
             })
             .unwrap_or_default();
-        let license = loc_license(rec, "primary_location")
-            .or_else(|| loc_license(rec, "best_oa_location"))
-            .or_else(|| {
-                rec.get("license")
-                    .and_then(Value::as_str)
-                    .map(str::to_string)
-            });
+        let license = super::connector::openalex_license(rec);
         out.push(json!({
             "doi": rec.get("doi").cloned().unwrap_or(Value::Null),
             "title": title,
@@ -1898,7 +1911,7 @@ mod tests {
         // The run provenance is PROV-O stamped.
         let prov = std::fs::read_to_string(staging.join("run-provenance.ttl")).unwrap();
         assert!(prov.contains("a prov:Activity"));
-        assert!(prov.contains("prov:generatedAtTime"));
+        assert!(prov.contains("prov:endedAtTime"));
         assert!(prov.contains("prov:wasAssociatedWith"));
 
         // Verdict closes the run; the sidecar then carries all three stages.
