@@ -96,6 +96,13 @@
   features: "service,service-local,algebra-rewrite"
   test: true
 
+# Dates, times and durations as operands of `+`, `-`, `*` and `/`. The scalar program
+# evaluates these operators in a place of its own, so it is on too.
+- name: "sparq-engine (date-arithmetic)"
+  crate: "sparq-engine"
+  features: "date-arithmetic,scalar-program"
+  test: true
+
 # sq-vya1: SPARQL window functions + the custom-aggregate registry.
 # The `window` module, the `AggregateFunction::Custom` eval arm and their 8 in-src
 # tests (`window::tests::*` + `aggregate::tests::custom_*`/`unregistered_*`) are all

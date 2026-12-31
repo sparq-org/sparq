@@ -559,6 +559,25 @@ This follows SPARQL's declared integer argument signature; the linked XPath
 SPARQL signature interpretation rather than a claim about all XPath calls.
 Its integer arguments clip
 its original one-based interval, so `SUBSTR("abcd", -1, 3)` yields `"a"`.
+
+**Dates, times and durations** are operands of `+`, `-`, `*` and `/` with the cargo feature
+`date-arithmetic`. It is off in the library, and on in `sparq-cli`, `sparq-server` and the
+Python package. SPARQL 1.1 leaves room for such operators (§17.3.1), so another engine may
+report an error. The rules are those of XPath:
+
+| Expression | Result |
+| --- | --- |
+| `"2024-01-31"^^xsd:date + "P1M"^^xsd:yearMonthDuration` | `2024-02-29`, the last day of the shorter month |
+| `?end - ?start`, both `xsd:dateTime`, `xsd:date` or `xsd:time` | an `xsd:dayTimeDuration` such as `P1DT2H` |
+| `"PT2H"^^xsd:dayTimeDuration * 1.5`, also `/ 1.5` | `PT3H` |
+| `"P1D"^^xsd:dayTimeDuration / "PT1H"^^xsd:dayTimeDuration` | `24.0`, an `xsd:decimal` |
+
+A point of time keeps its time zone. `?end - ?start` is an error if only one of them has a time
+zone. An `xsd:duration` can be added to a point of time or to another duration, which XPath does
+not allow, but not multiplied. `P1M` minus `P1D` is an error, because a duration has one sign.
+`SUM` and `AVG` take numbers only. `canonical_answers` keeps all of this an error, and so do
+proofs, which follow SPARQL 1.1.
+
 Date accessors require typed dateTime operands, and calendar/timezone validation
 is shared with stored comparison caches. Valid `24:00:00` exposes next-day
 components and hour zero. Ill-typed or malformed Unicode literals
