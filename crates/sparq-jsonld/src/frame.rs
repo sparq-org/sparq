@@ -1884,6 +1884,10 @@ fn is_empty_obj(v: &Json) -> bool {
 /// `@id`), else `None`. In an expanded document every node under a property is a
 /// reference into the node map, so this is the "recurse into subject" discriminator.
 fn subject_reference_id(v: &Json) -> Option<&str> {
+    // (Expansion of an id map adds an @id to a value or a list too.)
+    if v.is_value_object() || v.is_list_object() {
+        return None;
+    }
     v.get("@id").and_then(Json::as_str)
 }
 

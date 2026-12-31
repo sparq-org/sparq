@@ -618,6 +618,18 @@ fn an_empty_default_adds_no_node() {
     assert_eq!(framed.get("http://ex/p"), Some(&Json::Arr(vec![])));
 }
 
+/// Expansion gives every entry of an id map an `@id`, also a value or a list.
+#[test]
+fn a_value_in_an_id_map_is_no_node() {
+    for value in [r#""x""#, r#"{"@list":[1,2]}"#] {
+        let input = format!(
+            r#"{{"@context":{{"e":{{"@id":"http://ex/p","@container":"@id"}}}},"@id":"http://ex/a","e":{{"http://ex/k":{value}}}}}"#
+        );
+        let expected = format!(r#"{{"@id":"http://ex/a","http://ex/p":{value}}}"#);
+        assert_eq!(run(&input, r#"{"@id":"http://ex/a"}"#), parse(&expected));
+    }
+}
+
 #[test]
 fn a_wildcard_type_may_stand_in_an_array() {
     let input = r#"[{"@id":"http://ex/a","@type":"http://ex/T","http://ex/p":1},{"@id":"http://ex/b","http://ex/p":1}]"#;
