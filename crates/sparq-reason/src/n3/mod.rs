@@ -110,6 +110,7 @@ mod equal_variables;
 mod join_order;
 mod model;
 mod new_facts;
+mod unread;
 pub mod parser;
 // [OPUS-5] sq-xqchl.2 (GH #3143) — the crate's single N3 writer (terms, statements, and
 // whole rules). Rule serialization is what lets a caller emit EYE's "closure PLUS rules"
@@ -5312,6 +5313,10 @@ struct Premise<'a> {
     runs: OnceCell<Vec<usize>>,
     /// The variables that a join can take from another one ([`equal_variables`]).
     equal: OnceCell<Vec<equal_variables::EqualVariable>>,
+    /// The variables that the conclusion reads, or `None` when the caller reads all.
+    conclusion: Option<&'a [String]>,
+    /// The variables that are not read again ([`unread`]).
+    unread: OnceCell<Option<unread::Unread>>,
     /// For a rule with premise universals (GH #6882).
     quantified: Option<Quantified<'a>>,
 }
@@ -5340,6 +5345,8 @@ impl<'a> Premise<'a> {
             probes: Vec::new(),
             runs: OnceCell::new(),
             equal: OnceCell::new(),
+            conclusion: None,
+            unread: OnceCell::new(),
             quantified: None,
         }
     }
@@ -5374,8 +5381,20 @@ impl<'a> Premise<'a> {
         });
         Self {
             quantified,
+            conclusion: read,
             ..Self::new(atoms)
         }
+    }
+
+    /// `None` when all rows are to be kept as they are.
+    fn unread(&self, bw: &BwCtx) -> Option<&unread::Unread> {
+        #[cfg(test)]
+        if unread::tests::KEEP_ALL.get() {
+            return None;
+        }
+        let conclusion = self.conclusion.filter(|_| self.quantified.is_none())?;
+        let unread = || unread::Unread::of(self.atoms, conclusion, bw);
+        self.unread.get_or_init(unread).as_ref()
     }
 
     /// Bind in `rows` the variables that an equality gives to the run of joins at atom `at`.
@@ -5520,6 +5539,11 @@ fn match_premise_admitted(
             return Vec::new();
         }
         plan.prune(&mut seeds, k, None, Some(k));
+        if depth == bounded::backward_depth() && !bw.work.is_nested() {
+            if let Some(unread) = plan.unread(bw) {
+                unread.merge_started(&mut seeds, k);
+            }
+        }
         if seeds.is_empty() {
             return Vec::new();
         }
@@ -6029,6 +6053,9 @@ fn match_premise_admitted(
                     if bindings.is_empty() {
                         break;
                     }
+                    if let Some(unread) = plan.unread(bw).filter(|_| !counted && end < premise.len()) {
+                        unread.merge(&mut bindings, ai, end - 1);
+                    }
                     matched_to = end;
                     continue;
                 }
@@ -6039,6 +6066,10 @@ fn match_premise_admitted(
             if plan.probes.len() <= ai {
                 plan.probes.resize_with(ai + 1, AtomProbes::default);
             }
+            if !counted {
+                plan.unread(bw);
+            }
+            let unread = plan.unread.get().and_then(Option::as_ref).filter(|_| !counted);
             let AtomProbes { constants, fixed } = &mut plan.probes[ai];
             for b in &bindings {
                 let run = &bw.truncated;
@@ -6080,6 +6111,8 @@ fn match_premise_admitted(
                         });
                     }
                 };
+                let once = unread.is_some_and(|unread| unread.once(ai, pat, b));
+                let (rows, mut found) = (next.len(), false);
                 if !facts.visit_candidates(&s_a, p_a, &o_a, prepare, |fact| {
                     // Trying a fact copies the binding.
                     let units = 1 + b.len() / 4;
@@ -6088,8 +6121,13 @@ fn match_premise_admitted(
                     }
                     #[cfg(test)]
                     tests::JOIN_CANDIDATES.with(|count| count.set(count.get() + 1));
-                    join_fact(ai, pat, &keys, fact, b, bw, &mut next)
-                }) {
+                    if !join_fact(ai, pat, &keys, fact, b, bw, &mut next) {
+                        return false;
+                    }
+                    found = once && next.len() > rows;
+                    !found
+                }) && !found
+                {
                     return Vec::new();
                 }
                 if !bw.rules.is_empty() {
@@ -6115,6 +6153,11 @@ fn match_premise_admitted(
         plan.prune(&mut bindings, ai, Some(ai), skip);
         if bindings.is_empty() {
             break;
+        }
+        if !counted && ai + 1 < premise.len() {
+            if let Some(unread) = plan.unread(bw) {
+                unread.merge(&mut bindings, ai, ai);
+            }
         }
     }
     bindings

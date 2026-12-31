@@ -19,6 +19,7 @@
 //! that `log:collectAllIn` binds, for one).
 
 use super::equal_variables::{self, EqualVariable};
+use super::unread::Unread;
 use super::{
     atom_keys, is_atomic, is_join_atom, quantified_implication, relation, unbindable_var, unify,
     AtomProbes, Binding, BoundTerm, BwCtx, FactIndex, PredicateFacts, Premise, SharedFact,
@@ -140,6 +141,7 @@ struct Joins<'a, 'r> {
     start: &'a [Binding],
     probes: &'a [AtomProbes],
     equal: &'a [EqualVariable],
+    unread: Option<&'a Unread>,
     facts: &'a FactIndex,
     bw: &'a BwCtx<'r>,
     /// The first atom of the run. The atom `at` has place `at - first + 1` in a row.
@@ -190,6 +192,12 @@ impl Joins<'_, '_> {
                 .any(|b| known(b, &atom[0]) && known(b, &atom[2]))
     }
 
+    /// Whether one match of atom `at` is enough for `row`.
+    fn once(&self, at: usize, row: &Binding) -> bool {
+        let atom = &self.premise[at];
+        self.unread.is_some_and(|unread| unread.once(at, atom, row))
+    }
+
     /// The facts that atom `at` tries for `rows`. `None` when there are `below` or more, or
     /// when finding out takes an index over more than `indexed` facts that is not built yet.
     fn cost(&self, at: usize, rows: &[Binding], below: usize, indexed: usize) -> Option<usize> {
@@ -215,13 +223,14 @@ impl Joins<'_, '_> {
             };
             let ((s, s_known), (o, o_known)) = (end(0)?, end(2)?);
             let places = |postings: Option<&[usize]>| postings.map(<[usize]>::len);
-            cost += match (s_known, o_known) {
+            let facts = match (s_known, o_known) {
                 (true, true) if self.settled(at) => 1,
                 (true, true) => places(searched(pred, &s, &o, indexed))?,
                 (true, false) => places(pred.subjects.places_within(&pred.rows, &s, indexed))?,
                 (false, true) => places(pred.objects.places_within(&pred.rows, &o, indexed))?,
                 (false, false) => pred.rows.len(),
             };
+            cost += if self.once(at, b) { facts.min(1) } else { facts };
             if cost >= below {
                 return None;
             }
@@ -252,6 +261,8 @@ impl Joins<'_, '_> {
             let (Some(s), Some(o)) = (operand(0), operand(2)) else {
                 continue;
             };
+            let once = self.once(at, b);
+            let mut found = false;
             let mut visit = |place: usize, fact: &SharedFact| {
                 let units = 1 + b.len() / 4;
                 if !(if self.counted {
@@ -264,13 +275,14 @@ impl Joins<'_, '_> {
                 #[cfg(test)]
                 super::tests::JOIN_CANDIDATES.with(|count| count.set(count.get() + 1));
                 if let Some(row) = unify(pat, &keys, fact, b, run) {
+                    found = once;
                     next.made += 1;
                     next.bindings.push(row);
                     next.places.extend_from_slice(places);
                     let slot = next.places.len() - next.width + 1 + at - self.first;
                     next.places[slot] = place;
                 }
-                self.rows_left.is_none_or(|left| next.made <= left)
+                !found && self.rows_left.is_none_or(|left| next.made <= left)
             };
             let known = s.term().is_ground() && o.term().is_ground();
             let all = if known && !self.settled(at) {
@@ -283,7 +295,7 @@ impl Joins<'_, '_> {
             } else {
                 self.facts.visit_places(&s, &pat[1], &o, |_, _| {}, visit)
             };
-            if !all {
+            if !all && !found {
                 return if run.refusal().is_some() {
                     Err(Refused)
                 } else {
@@ -422,6 +434,7 @@ pub(super) fn rest_of_run(
         settled: OnceCell::new(),
         probes: &plan.probes,
         equal: plan.equal.get().filter(|_| !counted).map_or(&[], |equal| equal),
+        unread: plan.unread(bw).filter(|_| !counted),
         facts,
         bw,
         first: at,
