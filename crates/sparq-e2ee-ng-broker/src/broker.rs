@@ -667,8 +667,9 @@ impl Broker {
         }
         let mut changes = Vec::new();
         match self.state.topics.get(&a.new_topic) {
-            // A member of the new epoch may have opened its topic already.
-            Some(t) if t.admin == old.admin && t.epoch == a.new_epoch && t.retired.is_none() => {}
+            // A member of the new epoch may have opened its topic already, and another device
+            // of the admin may have ended that epoch, too.
+            Some(t) if t.admin == old.admin && t.epoch == a.new_epoch => {}
             Some(_) => return Err(ErrorCode::Conflict),
             None if self.state.topics.len() >= self.cfg.max_topics => {
                 return Err(ErrorCode::QuotaExceeded)
@@ -681,15 +682,21 @@ impl Broker {
             }),
         }
         if old.pinned {
-            changes.push(Mutation::Pin {
-                topic: a.new_topic,
-                pinned: true,
-            });
-            if a.release_old {
+            // The pin goes on to the last epoch, as if they had ended in order.
+            let mut ended = Some(&a);
+            while let Some(step) = ended {
                 changes.push(Mutation::Pin {
-                    topic: a.old_topic,
-                    pinned: false,
+                    topic: step.new_topic,
+                    pinned: true,
                 });
+                if step.release_old {
+                    changes.push(Mutation::Pin {
+                        topic: step.old_topic,
+                        pinned: false,
+                    });
+                }
+                let next = self.state.topics.get(&step.new_topic);
+                ended = next.and_then(|t| t.retired.as_ref());
             }
         }
         changes.push(Mutation::Retire(a));
