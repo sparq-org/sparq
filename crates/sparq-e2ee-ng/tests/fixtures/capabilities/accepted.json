@@ -1,0 +1,118 @@
+{
+  "id": "capabilities/accepted",
+  "requirements": ["BR-3", "BR-4", "BR-5"],
+  "why": "Capabilities that Bob may use, and what they let Bob do. Each read secret is for the epoch of the capability alone, also where the grant may be used until epoch 5.",
+  "branches": ["a", "b", "c"],
+  "cases": {
+    "to read": {
+      "epoch": 1,
+      "branches": ["a"],
+      "authority": ["read"],
+      "validity": [10, 20],
+      "accepted": {"epoch": 1, "branches": ["a"], "reads": ["a"]}
+    },
+    "to read and publish": {
+      "epoch": 1,
+      "branches": ["a"],
+      "authority": ["read", "publish"],
+      "validity": [10, 20],
+      "publisher": "bob",
+      "accepted": {
+        "epoch": 1,
+        "branches": ["a"],
+        "reads": ["a"],
+        "publishesAs": "bob"
+      }
+    },
+    "to publish": {
+      "epoch": 1,
+      "branches": ["a"],
+      "authority": ["publish"],
+      "validity": [10, 20],
+      "publisher": "bob",
+      "accepted": {"epoch": 1, "branches": ["a"], "publishesAs": "bob"}
+    },
+    "to administer": {
+      "epoch": 1,
+      "branches": ["a"],
+      "authority": ["admin"],
+      "validity": [10, 20],
+      "accepted": {"epoch": 1, "branches": ["a"], "administers": true}
+    },
+    "to read and administer": {
+      "epoch": 1,
+      "branches": ["a"],
+      "authority": ["read", "admin"],
+      "validity": [10, 20],
+      "accepted": {
+        "epoch": 1,
+        "branches": ["a"],
+        "reads": ["a"],
+        "administers": true
+      }
+    },
+    "for three branches": {
+      "epoch": 1,
+      "branches": ["a", "b", "c"],
+      "authority": ["read", "publish"],
+      "validity": [10, 20],
+      "publisher": "bob",
+      "accepted": {
+        "epoch": 1,
+        "branches": ["a", "b", "c"],
+        "reads": ["a", "b", "c"],
+        "publishesAs": "bob"
+      }
+    },
+    "for the last branch": {
+      "epoch": 1,
+      "branches": ["c"],
+      "authority": ["read"],
+      "validity": [10, 20],
+      "accepted": {
+        "epoch": 1,
+        "branches": ["c"],
+        "reads": ["c"]
+      }
+    },
+    "until a later epoch": {
+      "epoch": 1,
+      "branches": ["a"],
+      "authority": ["read"],
+      "validity": [10, 20],
+      "lastEpoch": 5,
+      "accepted": {
+        "epoch": 1,
+        "branches": ["a"],
+        "reads": ["a"]
+      }
+    },
+    "for one second": {
+      "epoch": 1,
+      "branches": ["a"],
+      "authority": ["read"],
+      "validity": [10, 10],
+      "accepted": {"epoch": 1, "branches": ["a"], "reads": ["a"]}
+    },
+    "with relays": {
+      "epoch": 1,
+      "branches": ["a"],
+      "authority": ["read"],
+      "validity": [10, 20],
+      "relays": ["wss://relay.example/", "https://pod.example/relay/"],
+      "accepted": {"epoch": 1, "branches": ["a"], "reads": ["a"]}
+    },
+    "with an unknown negative key": {
+      "epoch": 1,
+      "branches": ["a"],
+      "authority": ["read"],
+      "validity": [10, 20],
+      "ignored": "a nested value",
+      "accepted": {
+        "epoch": 1,
+        "branches": ["a"],
+        "reads": ["a"]
+      }
+    }
+  }
+}

@@ -387,7 +387,7 @@ fn nesting_ends_with_an_error() {
             Ok(RemoteDocument::new(context, url))
         }
     }
-    const NESTED: usize = 127;
+    const NESTED: usize = 128;
     let run = || {
         let nested = |n: usize| format!("{}1{}", r#"{"urn:p":"#.repeat(n), "}".repeat(n));
         assert_eq!(load(&nested(NESTED)).len(), NESTED);
