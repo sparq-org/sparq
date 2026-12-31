@@ -720,6 +720,25 @@ fn bench_emits_one_tsv_line_per_query_including_construct() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+#[test]
+fn bench_applies_each_run_of_an_update_to_the_loaded_data() {
+    let dir = scratch("bench-update");
+    let data = write(&dir, "data.nq", "<http://ex/a> <http://ex/p> <http://ex/b> .\n<http://ex/a> <http://ex/p> <http://ex/b> <http://ex/g> .\n");
+    let qd = dir.join("q");
+    std::fs::create_dir_all(&qd).unwrap();
+    write(&qd, "a_move.ru", "PREFIX ex: <http://ex/> INSERT { GRAPH ex:h { ?s ex:q ?o , ?s } } WHERE { GRAPH ex:g { ?s ex:p ?o } }");
+    write(&qd, "b_bad.ru", "INSERT");
+    write(&qd, "c_clear.ru", "CLEAR ALL");
+    write(&qd, "d_query.rq", "SELECT * WHERE { GRAPH ?g { ?s ?p ?o } }");
+
+    let (code, stdout, stderr) = run3(&["bench", s(&data), "nquads", s(&qd), "3"]);
+    assert_eq!(code, 0, "stderr: {stderr}");
+    let rows: Vec<Vec<&str>> = stdout.lines().map(|l| l.split('\t').take(2).collect()).collect();
+    // The rows of an update are the triples of all graphs. The files after it see none of it.
+    assert_eq!(rows, [["a_move", "4"], ["b_bad", "ERROR"], ["c_clear", "0"], ["d_query", "1"]]);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// (sq-d7d) `bench --json <path>` writes a machine-readable results document
 /// ALONGSIDE the unchanged STDOUT TSV. Asserts: (a) STDOUT is still exactly one TSV line per
 /// query (JSON is additive, not a replacement); (b) the file is genuinely VALID, parseable JSON

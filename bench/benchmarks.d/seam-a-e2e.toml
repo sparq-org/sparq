@@ -6,6 +6,7 @@
 # sq-pntvh bead comment — no numbers committed to the repo (non-canonical wall-clock).
 [[benchmark]]
 id          = "seam-a-e2e"
+crates      = ["sparq-engine"]
 name        = "Seam-A end-to-end A/B: feature-ON vs feature-OFF for join->FILTER + GROUP-BY shapes"
 category    = "query"
 measures    = "feature-ON vs feature-OFF min-of-iters wall-clock (metric_us) for two eligible shapes: (1) join->residual-FILTER on an inline-integer column — the exec.rs columnar_filter seam (Phase 5, Seam A) targets this shape; (2) join->GROUP-BY reducer — Phase 4 columnar aggregate NOT yet wired, expected equal timing across feature states (Phase-4 honest baseline). WIN criterion: seam_a_filter_on_us < seam_a_filter_off_us"

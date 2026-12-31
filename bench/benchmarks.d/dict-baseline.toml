@@ -3,6 +3,7 @@
 # GATES the term-index-compression plan (research/term-index-compression.md §2-§3). The
 # B/term + composition figures are DETERMINISTIC (load-robust); throughput is quiet-box.
 id          = "dict-baseline"
+crates      = ["sparq-core"]
 name        = "Term-index (dictionary) BASELINE harness"
 category    = "ingest"
 measures    = "dict bytes/term vs naive whole-string; per-class composition (IRI/literal/lang/blank/triple); A1 prefix/suffix split + distinct namespaces; A3 datatype-IRI + lang bytes; dict-build throughput (triples/s, terms/s, MB/s, median of 3)"

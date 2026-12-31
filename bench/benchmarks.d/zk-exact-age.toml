@@ -1,5 +1,6 @@
 [[benchmark]]
 id = "zk-exact-age"
+crates = ["sparq-zk-exact"]
 name = "Exact age answer routing"
 category = "zk"
 measures = "column issuance, verifier setup, holder key validation, proof and verification through both carriers"

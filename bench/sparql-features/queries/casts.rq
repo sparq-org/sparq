@@ -1,0 +1,4 @@
+# XSD casts
+PREFIX ex: <http://ex/>
+PREFIX xsd: <http://www.w3.org/2001/XMLSchema#>
+SELECT ?s ?v WHERE { ?s ex:city ex:c5 ; ex:age ?a BIND(xsd:double(STR(?a)) + xsd:decimal(?a) + xsd:integer(xsd:boolean(?a)) AS ?v) }

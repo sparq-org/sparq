@@ -2,6 +2,7 @@
 # (extensional + entailed tiers; exercises sparq-cli reason owl end-to-end).
 [[benchmark]]
 id          = "lubm"
+crates      = ["sparq-engine", "sparq-core", "sparq-reason"]
 name        = "LUBM (Lehigh University Benchmark) — extensional + entailed (OWL-RL) tiers"
 category    = "query"
 measures    = "per-query min-of-iters count-mode latency (us) for the 14 canonical LUBM queries split by reasoning regime: extensional (Q1/Q2/Q3/Q14 on the raw ABox) + entailed (Q4-Q13 on the OWL-RL closure). Each entailed query returns 0 on raw data and its correct count only after `sparq-cli reason owl` — so the suite gates the REASONER end-to-end. run.sh carries a HARD expected-rows correctness diff on BOTH tiers' solution counts"

@@ -1,0 +1,2 @@
+[crate_exemptions]
+sparq-wac-oracle = "Test vectors for access decisions; solid-wac-bench times the decisions"

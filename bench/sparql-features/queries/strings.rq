@@ -1,0 +1,7 @@
+# The string functions
+PREFIX ex: <http://ex/>
+SELECT ?s ?v WHERE {
+  ?s ex:city ex:c5 ; ex:name ?n
+  BIND(CONCAT(UCASE(?n), LCASE("X"), SUBSTR(?n, 2, 3), STRBEFORE(?n, "m"), STRAFTER(?n, "m"), ENCODE_FOR_URI("a b"), REPLACE(?n, "na", "b")) AS ?v)
+  FILTER(STRSTARTS(?n, "name") && STRENDS(?n, "5") && CONTAINS(?n, "am") && REGEX(?n, "^name[0-9]+$") && STRLEN(?v) > 1)
+}

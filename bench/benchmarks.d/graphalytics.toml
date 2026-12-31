@@ -1,6 +1,7 @@
 # sq-hmd7l.13 — LDBC Graphalytics comparison
 [[benchmark]]
 id          = "graphalytics"
+crates      = ["sparq-algos"]
 name        = "LDBC Graphalytics validation-gated comparison (sparq-algos vs igraph / NetworKit)"
 category    = "scaling"
 measures    = "per-algorithm VALIDATION-OUTPUT agreement against a Graphalytics reference, asserted BEFORE any timing is reported (PR: relative epsilon; WCC/CDLP: equivalence of partitioning — the official rule), then per-algorithm wall time for the sparq / igraph / NetworKit legs; the sparq leg additionally splits materialize / load / project (store -> adjacency view, NO export) from export_edgelist (what handing the same graph to an embedded library would cost), so the differentiator and its cost are always reported together"

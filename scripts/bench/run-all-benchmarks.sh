@@ -201,6 +201,7 @@ suite_cmd() {
     reason-ql) echo 'cargo run -p sparq-reason-ql --example ql_rewrite_bench --release --features experimental' ;;
     sparq-bench-compare) echo 'cargo run -p sparq-bench --release -- --scale 50000 --iters 4' ;;
     operator-coverage) echo '"$GEN" dump 2000 "$SCRATCH/op.nt" && for m in count materialize json; do "$CLI" bench "$SCRATCH/op.nt" ntriples bench/operators/queries 3 "$m"; done' ;;
+    sparql-features) echo '"$GEN" dump-quads 2000 "$SCRATCH/features.nq" && for d in queries updates; do "$CLI" bench "$SCRATCH/features.nq" nquads "bench/sparql-features/$d" 3; done' ;;
     sp2b) echo 'CORPUS=$(bench/sp2b/gen.sh 250000) && "$CLI" bench "$CORPUS" turtle bench/sp2b/queries 3 count' ;;
     dbpsb) echo 'CUT=$(bench/dbpsb/fetch.sh 750000) && "$CLI" bench "$CUT" ntriples bench/dbpsb/queries 3 count' ;;
     watdiv) echo 'bench/watdiv/run.sh 1' ;;

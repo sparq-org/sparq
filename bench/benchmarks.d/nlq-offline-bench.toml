@@ -5,6 +5,7 @@
 # extract→spargebra-validate→budgeted-execute loop — not an Anthropic round-trip.
 [[benchmark]]
 id          = "nlq-offline-bench"
+crates      = ["sparq-nlq"]
 name        = "sparq-nlq offline NL→SPARQL loop (ground + prompt + ask)"
 category    = "query"
 measures    = "grounding (Introspection scan + token-budgeted summary render via Nlq::new), prompt_for construction (us), and one full ask loop (extract SPARQL → spargebra validate → budgeted execute) using a deterministic fixed-completion stub LLM; best-of-K"

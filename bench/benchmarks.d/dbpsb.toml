@@ -2,6 +2,7 @@
 # fetch-and-cache (no generator), per-commit subset + heavy tier.
 [[benchmark]]
 id          = "dbpsb"
+crates      = ["sparq-engine", "sparq-core"]
 name        = "DBPSB/FEASIBLE (DBpedia SPARQL Benchmark) — real DBpedia"
 category    = "query"
 measures    = "per-query min-of-iters latency (us) across count/materialize/json for 13 curated FEASIBLE/DBPSB queries over a pinned DBpedia slice: BGP / star / chain joins, OPTIONAL, UNION, FILTER (regex on IRI / inequality), DISTINCT, ORDER BY + LIMIT, aggregates (COUNT/GROUP BY/HAVING), subquery, negation-by-OPTIONAL+!bound. Carries a HARD expected-rows correctness diff on the fixed cut"

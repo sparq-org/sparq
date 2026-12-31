@@ -3,6 +3,7 @@
 # and bounded-RAM external-build peak RSS. Canonical runs: dedicated quiet EC2 (sq-7d3dj.32.2.3).
 [[benchmark]]
 id          = "bytes-per-triple"
+crates      = ["sparq-core"]
 name        = "Bytes-per-triple footprint (in-RAM raw vs compressed, on-disk, external-build)"
 category    = "compression"
 measures    = "heap B/triple (store / dict / caches / rss / hwm) for raw and SPARQ_STORE_PROFILE=compressed in-RAM modes; on-disk index file bytes per distinct triple raw + compressed (save); bounded-RAM external-build peak RSS B/triple; all at scale (1M/10M/50M triples via WatDiv SF)"

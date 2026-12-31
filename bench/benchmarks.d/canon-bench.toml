@@ -1,6 +1,7 @@
 # sq-hmd7l.16 — RDFC-1.0 canonicalization comparison
 [[benchmark]]
 id          = "canon-bench"
+crates      = ["sparq-canon"]
 name        = "RDFC-1.0 canonicalization (vs rdf-canonize JS / rdf-canon Rust)"
 category    = "conformance"
 measures    = "byte-identical canonical N-Quads parity on the non-pathological W3C eval fixtures (HARD gate, before any timing) + poison-graph DoS-resistance outcomes (ok/guard/capped/wrong/accepted) under a hard per-graph wall-clock cap + advisory min-of-iters sane-set timing (process wall + engine-reported in-process canon_us)"
@@ -11,4 +12,4 @@ quiet_box_sensitive = true  # timing arms are wall-clock; the parity + DoS-outco
 pinning     = "vendored suite snapshot (PROVENANCE.md) + CANON_CAP_S (default 10s) + engine versions recorded per run (rdf-canonize npm version; rdf-canon crate version — default = sparq's own pin, making that column a bridge-overhead measure, see bench/canon/README.md honesty notes; rdf-canonize parity posture maxWorkFactor=3, poison rows record @default AND @wfN)"
 records_to  = "stdout (PHASE A/B/C lines) + optional CANON_JSON_OUT envelope, suggest bench/competitor-results/canon-<UTC>.json (git-ignored)"
 featured    = false  # comparative gather panel; conformance itself is CI-gated by the sparq-canon crate suite
-status      = "active"  # sq-hmd7l.16
+status      = "ok"  # sq-hmd7l.16

@@ -1,0 +1,29 @@
+[[benchmark]]
+id          = "proof-methods-issuance"
+crates      = ["sparq-merkle-suite", "sparq-vc", "sparq-zkrdf"]
+name        = "One licence, one question: every way to sign and to prove"
+category    = "zk"
+measures    = "prove and verify wall-ms for each way to sign and each proof method that can use it; every accepted pair must give the same answer"
+invoke      = "bash proof-methods/bench-issuance.sh > issuance.jsonl   # the two circuit pairs need nargo and bb; without them the others run and the command ends with an error"
+source      = "proof-methods/bench-issuance.sh; proof-methods/answers/examples/measure_issuance"
+dataset     = "the driving licence of the routing fixture, built in the example"
+quiet_box_sensitive = true
+pinning     = "proof-methods/Cargo.lock; the fixture's keys"
+records_to  = "proof-methods/answers/README.md says what a result may claim; no numbers in the repository"
+featured    = false
+status      = "ok"
+
+[[benchmark]]
+id          = "proof-methods-methods"
+crates      = ["sparq-vc", "sparq-zkrdf"]
+name        = "Queries Q1 to Q5: full disclosure, selective disclosure, disclosed re-evaluation and zkRDF"
+category    = "zk"
+measures    = "prove and verify wall-ms and the bytes of the proof per method, query and number of credentials (1 and 4)"
+invoke      = "proof-methods/bench-methods.sh [reps] > methods.jsonl"
+source      = "proof-methods/bench-methods.sh; proof-methods/{answers,disclosed}"
+dataset     = "generated credentials, the same for every method"
+quiet_box_sensitive = true
+pinning     = "proof-methods/Cargo.lock; seeds in the drivers"
+records_to  = "no numbers in the repository"
+featured    = false
+status      = "ok"

@@ -1,0 +1,3 @@
+# FILTER NOT EXISTS
+PREFIX ex: <http://ex/>
+SELECT ?s WHERE { ?s ex:city ex:c5 . FILTER NOT EXISTS { ?s ex:age 65 } }

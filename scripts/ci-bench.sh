@@ -40,6 +40,8 @@ if [ -f "$OUT" ]; then rm -f -- "$OUT"; fi
 Q=bench/qlever-synthetic/queries
 # Operator latency and allocation measurements use the same query files.
 OPQ=bench/operators/queries
+# The constructs that no operator query uses: named graphs, functions, triple terms, updates.
+FEATURES=bench/sparql-features
 # SP2Bench (well-known suite) — per-commit subset + fixed-corpus generator.
 # Trend-only latency like the operator suite, PLUS a hard expected-rows correctness diff.
 # Registry: bench/benchmarks.d/sp2b.toml; details: bench/sp2b/README.md. (sq-0jp)
@@ -340,7 +342,7 @@ build_for_timing() {
 
 # Cargo checks freshness even if the release artifacts came from a cache.
 case "$SUITE" in
-  ""|synthetic|op|load|parse|rdfs|sp2b|dbpsb|watdiv|bsbm|lubm|deeptax|sameas)
+  ""|synthetic|op|sparql|load|parse|rdfs|sp2b|dbpsb|watdiv|bsbm|lubm|deeptax|sameas)
     build_for_timing --locked --release -q -p sparq-cli -p sparq-bench ;;
   shacl|geo|text|vectors|rsp|hdt|zk|zk-trace) ;;
   *) echo "ci-bench: unknown suite '$SUITE'" >&2; exit 2 ;;
@@ -442,6 +444,24 @@ if selected op && [ -d "$OPQ" ]; then
       [ -n "${us:-}" ] && add "op_${name}_${mode}_us" us "$us"
     done < "$TMP/op"
   done
+fi
+
+# One query or update per construct that no operator query uses, on a fixed graph with 2,000 people.
+# Emits `sparql_<query>_us`. A wrong number of rows, or of triples after an update, fails the run.
+if selected sparql && [ -d "$FEATURES" ]; then
+  "$GEN" dump-quads 2000 "$TMP/features.nq" >/dev/null
+  for kind in queries updates; do
+    timing_bench "$TMP/features.nq" nquads "$FEATURES/$kind" 3 materialize 2>/dev/null
+  done > "$TMP/features"
+  cut -f1,2 "$TMP/features" | sort > "$TMP/features.got"
+  grep -v '^#' "$FEATURES/expected-rows.tsv" | sort > "$TMP/features.expected"
+  if ! diff "$TMP/features.expected" "$TMP/features.got" >&2; then
+    echo "ERROR: sparql-features: rows differ from $FEATURES/expected-rows.tsv" >&2
+    exit 1
+  fi
+  while IFS=$'\t' read -r name _ us; do
+    add "sparql_${name}_us" us "$us"
+  done < "$TMP/features"
 fi
 
 # SP2Bench per-commit subset (sq-0jp). Builds+caches the real Freiburg sp2b_gen

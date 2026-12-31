@@ -115,29 +115,25 @@ class G1Test(unittest.TestCase):
                 manifest.write_text('[package]\nname = "actual-name"\npublish = []')
                 self.assertTrue(g1.crate_is_stub("sparq-foo", []))
 
-    def test_stub_crate_needs_only_readme(self):
-        # publish = false → bench + SKILL are waived; README still required.
-        added = ["crates/sparq-foo/Cargo.toml", "crates/sparq-foo/README.md"]
-        changed, added_paths = g1.parse_status_lines(_statused(added))
-        violations = g1.evaluate(
-            changed,
-            added_paths,
-            stub_overrides={"sparq-foo": True},
-            bench_overrides={"sparq-foo": False},
-        )
-        self.assertEqual(violations, [])
-
-    def test_stub_crate_missing_readme_still_fails(self):
-        changed, added = g1.parse_status_lines(
-            _statused(["crates/sparq-foo/Cargo.toml"])
-        )
-        violations = g1.evaluate(
-            changed, added, stub_overrides={"sparq-foo": True}
-        )
-        self.assertEqual(len(violations), 1)
-        _, missing = violations[0]
-        self.assertEqual(len(missing), 1)
-        self.assertIn("README", missing[0])
+    def test_stub_crate_needs_a_readme_and_a_registry_entry_but_no_skill(self):
+        readme = "crates/sparq-foo/README.md"
+        for added, registered, wanted in (
+            ([readme], True, []),
+            ([readme], False, ["benchmark"]),
+            ([], True, ["README"]),
+        ):
+            changed, added_paths = g1.parse_status_lines(
+                _statused(["crates/sparq-foo/Cargo.toml", *added]))
+            violations = g1.evaluate(
+                changed,
+                added_paths,
+                stub_overrides={"sparq-foo": True},
+                bench_overrides={"sparq-foo": registered},
+            )
+            missing = [reason for _, reasons in violations for reason in reasons]
+            self.assertEqual(len(missing), len(wanted))
+            for word, reason in zip(wanted, missing):
+                self.assertIn(word, reason)
 
     def test_no_new_crate_passes(self):
         changed, added = g1.parse_status_lines(

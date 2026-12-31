@@ -1,5 +1,6 @@
 [[benchmark]]
 id          = "builtins"
+crates      = ["sparq-engine"]
 name        = "Scalar builtin-cost micro-benchmark"
 category    = "query"
 measures    = "materialized result rows, minimum microseconds, and derived rows/s for constant-pattern REGEX/REPLACE, RAND projection, and query-constant NOW probes; cardinality and timing fields are fail-closed"

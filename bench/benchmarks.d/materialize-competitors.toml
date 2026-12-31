@@ -2,6 +2,7 @@
 # sq-hmd7l.30/.31 — VLog + Nemo columns wired with VALIDATED OWL-RL/RDFS encodings.
 [[benchmark]]
 id          = "materialize-competitors"
+crates      = ["sparq-reason"]
 name        = "Materialization same-box comparison — sparq OWL-RL/RDFS closure vs Jena / VLog / Nemo on LUBM"
 category    = "inference"
 measures    = "OWL-RL/RDFS closure materialization wall time + closure triple count on LUBM(1) ABox+TBox vs Apache Jena (OWL-subset/RDFS), VLog, and Nemo. The VLog + Nemo columns run VALIDATED Datalog encodings that reproduce sparq's closure SET-FOR-SET (owl=150589, rdfs=126732 @ LUBM(1)); closure-triple-count oracle is asserted before any timing"

@@ -1,0 +1,2 @@
+[crate_exemptions]
+sparq-control-name = "Compares the end of a resource name with a fixed list"

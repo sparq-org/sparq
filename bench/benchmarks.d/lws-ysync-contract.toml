@@ -1,5 +1,6 @@
 [[benchmark]]
 id = "lws-ysync-contract"
+crates = ["sparq-lws-ysync", "sparq-lws-core"]
 name = "Yjs relay protocol contract"
 category = "conformance"
 measures = "protocol convergence and persistence correctness"

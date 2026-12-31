@@ -1,6 +1,7 @@
 # sq-0jp — SP2Bench (well-known suite) at CI scale; per-commit subset + heavy tier.
 [[benchmark]]
 id          = "sp2b"
+crates      = ["sparq-engine", "sparq-core"]
 name        = "SP2Bench (SPARQL Performance Benchmark) — DBLP-in-RDF"
 category    = "query"
 measures    = "per-query min-of-iters latency (us) across count/materialize/json for the 17 canonical SP2Bench queries (Q1-Q12 with Q3/Q5/Q12 a/b/c variants); long path joins, OPTIONAL-heavy left-joins, UNION, FILTER, negation via OPTIONAL+!bound, DISTINCT, ORDER BY, LIMIT/OFFSET, ASK. Per-commit subset (14) also carries a HARD expected-rows correctness diff on the fixed corpus"

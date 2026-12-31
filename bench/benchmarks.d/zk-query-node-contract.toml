@@ -1,5 +1,6 @@
 [[benchmark]]
 id = "zk-query-node-contract"
+crates = ["sparq-zk-query-wasm"]
 name = "Authenticated query Node contract — registry stub"
 category = "zk"
 measures = "Research grade, not externally audited: proof acceptance, deterministic issuance and refusal controls"

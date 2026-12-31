@@ -6,6 +6,7 @@
 # change; the existing HDT roundtrip differential stays green.
 [[benchmark]]
 id          = "hdt-stage-split"
+crates      = ["sparq-hdt"]
 name        = "HDT direct-decode 3-way stage split + NT-vs-HDT A/B"
 category    = "ingest"
 measures    = "wall s + Mtriples/s: DIRECT decode split into (a) dict decode / (b) triple+id scan / (c) Graph::build, the existing direct-vs-upstream-wavelet A/B + per-path peak RSS, and an NT-vs-HDT A/B (HDT direct vs load_reader_parallel on the same triples); median of 3"

@@ -1,6 +1,7 @@
 # sq-13i family — BSBM (Berlin SPARQL Benchmark) Explore mix at CI scale; e-commerce graph.
 [[benchmark]]
 id          = "bsbm"
+crates      = ["sparq-engine", "sparq-core"]
 name        = "BSBM (Berlin SPARQL Benchmark) — Explore mix, e-commerce graph"
 category    = "query"
 measures    = "per-query min-of-iters result-size + latency (us) across count/materialize/json for the 11 per-commit Explore queries (the official mix: 1-5, 7-12): navigational lookups, DISTINCT + ORDER BY + LIMIT/OFFSET, UNION, OPTIONAL-heavy left joins, negation-by-OPTIONAL+!bound, numeric-range + langMatches FILTERs, a self-join similarity query, a DESCRIBE (query09), a CONSTRUCT (query12). Carries a HARD expected-rows correctness diff (MATERIALIZE mode — graph-valued forms report produced-triple counts)"

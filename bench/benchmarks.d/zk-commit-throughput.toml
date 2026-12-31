@@ -6,6 +6,7 @@
 # match `source = … crates/<crate>/`); without it sparq-zk false-flagged bench-missing.
 [[benchmark]]
 id          = "zk-commit-throughput"
+crates      = ["sparq-zk"]
 name        = "sparq-zk commitment-pipeline criterion bench"
 category    = "zk"
 measures    = "triples/s + mean time: RDFC10 canon (iri/bnode x 64/256/1024), end-to-end commit, leaves+fold, Poseidon2 permutation + hash40"

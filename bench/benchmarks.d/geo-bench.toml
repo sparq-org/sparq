@@ -1,5 +1,6 @@
 [[benchmark]]
 id          = "geo-bench"
+crates      = ["sparq-geo"]
 name        = "GeoSPARQL — fixed ~100k CRS84 point corpus x within/nearest/geof: workloads"
 category    = "query"
 measures    = "per-workload query time (us) over a FIXED ~100k-point CRS84 corpus: within10km/within50km (geof:within great-circle), nearest_k10/nearest_k100 (nearest-k), geof_within (geof:sfWithin filter path), geo_compliance_pass (OGC topology fixtures). run.sh carries a HARD self-asserting gate on each workload's result-set SIZE / compliance pass COUNT vs expected.tsv (COUNTS-NOT-COORDINATES: float geometry is not bit-stable, so only sizes + pass/fail are gated; exit 1 on drift). The compliance ratchet is the HARD-gated DEFICIT geo_compliance_deficit (= 25 - passing, mode:auto in bench/perf-baseline.json, only-tightens). Timing is ADVISORY (trend-only)"

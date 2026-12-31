@@ -1,0 +1,3 @@
+# A join between a named graph and the default graph
+PREFIX ex: <http://ex/>
+SELECT ?name ?age WHERE { GRAPH ex:g3 { ex:n13 ex:follows ?o } ?o ex:name ?name ; ex:age ?age }

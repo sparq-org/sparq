@@ -1,0 +1,14 @@
+[[benchmark]]
+id          = "sparq-lws-blob-fs"
+crates      = ["sparq-lws-blob-fs"]
+name        = "LWS blob files: write, read, list and delete"
+category    = "storage"
+measures    = "min-of-3 microseconds per blob of 4 KiB; put and delete sync the disk; what is read must equal what was written"
+invoke      = "cargo run -p sparq-lws-blob-fs --release --example bench_blob_fs -- <new directory> 256"
+source      = "crates/sparq-lws-blob-fs/examples/bench_blob_fs.rs"
+dataset     = "constant bytes, generated in-process; args = <new directory> [blobs=256]"
+quiet_box_sensitive = true
+pinning     = "pin the number of blobs and the disk under the directory"
+records_to  = "stdout (metric_us lines); not a committed regression number"
+featured    = false
+status      = "ok"

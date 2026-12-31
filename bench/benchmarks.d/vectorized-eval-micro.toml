@@ -1,6 +1,7 @@
 # sq-pntvh.1 (epic sq-pntvh) — M4 Phase 1 vectorized FILTER/aggregate baseline.
 [[benchmark]]
 id          = "vectorized-eval-micro"
+crates      = ["sparq-engine"]
 name        = "Vectorized (M4) FILTER + aggregate micro-baseline over a synthetic column"
 category    = "query"
 measures    = "min-of-iters microseconds (metric_us lines) for the row-per-element FILTER vs the columnar select_numeric kernel (+ gather), and the row SUM/COUNT/MIN/MAX reductions, over an n-row integer column — the PERF BASELINE later M4 phases (decode primitive, columnar residual-FILTER/reducer-aggregate seams) measure their speedup against"

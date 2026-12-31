@@ -5895,6 +5895,7 @@ dependencies = [
  "sparq-core",
  "sparq-difftest",
  "sparq-engine",
+ "sparq-spargebra",
 ]
 
 [[package]]

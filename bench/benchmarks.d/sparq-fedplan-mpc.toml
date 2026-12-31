@@ -1,0 +1,2 @@
+[crate_exemptions]
+sparq-fedplan-mpc = "Chooses a route before a query starts; mpc-bench-matrix times the protocols it chooses from"

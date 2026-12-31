@@ -1,0 +1,2 @@
+[crate_exemptions]
+sparq-http3 = "Carries requests to a server over QUIC; needs a load generator that speaks HTTP/3, which the repository doesn't have"

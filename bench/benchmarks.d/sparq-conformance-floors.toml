@@ -1,0 +1,2 @@
+[crate_exemptions]
+sparq-conformance-floors = "Constants for the conformance tests; nothing runs"

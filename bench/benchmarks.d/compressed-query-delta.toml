@@ -2,6 +2,7 @@
 # raw vs SPARQ_STORE_PROFILE=compressed on WatDiv, with correctness cross-check.
 [[benchmark]]
 id          = "compressed-query-delta"
+crates      = ["sparq-engine", "sparq-core"]
 name        = "Compressed-store per-query latency delta (raw vs SPARQ_STORE_PROFILE=compressed)"
 category    = "compression"
 measures    = "per-query min-of-N latency (us) in raw mode and compressed mode on the WatDiv Basic-Testing suite (16 queries); solution-count agreement in BOTH modes vs bench/watdiv/expected-rows.tsv (correctness gate); raw_us + comp_us per query in the JSON envelope"

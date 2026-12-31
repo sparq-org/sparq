@@ -8,6 +8,7 @@
 
 [[benchmark]]
 id          = "competitor-gather"
+crates      = ["sparq-bench"]
 name        = "Versioned competitor comparison (Oxigraph / QLever / eye)"
 category    = "query"
 measures    = "per-competitor results + recorded version + host env block; oxigraph: sparq-bench compare latency/correctness; eye: N3-closure wall seconds; qlever: cold compare.py ms — pass selected by --pass (compute, the default, or endtoend). NO numbers are committed by the script."

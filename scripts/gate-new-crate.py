@@ -23,13 +23,11 @@
 #       public when its Cargo manifest permits publication. A public crate
 #       must have at least one skills/<surface>/SKILL.md touched in the same PR
 #       (the AGENTS.md public-API → SKILL.md rule applied to a brand-new surface).
-#       A `publish = false` stub is internal-only and exempt from (c) — and, via
-#       the same marker, exempt from (a) as well.
 #
 # ESCAPE HATCH (design §2.1): `publish = false` in the new crate's Cargo.toml
-# marks it an intentional stub — exempt from the bench (a) and SKILL (c)
-# requirements. The README (b) is still required (a stub still needs a one-line
-# "what/why" README).
+# marks it an intentional stub — exempt from the SKILL (c) requirement. The README
+# (b) is still required (a stub still needs a one-line "what/why" README), and so is
+# (a): a reason such as "Test support" is one line.
 #
 # DIFF SOURCE: the PR's changed-file list. In CI this is
 #   git diff --name-only origin/<base>...HEAD          (changed files)
@@ -201,17 +199,17 @@ def evaluate(
                 f"a README at {readme} (added in the same PR)"
             )
 
+        # (a) registered benchmark.
+        has_bench = bench_overrides.get(crate)
+        if has_bench is None:
+            has_bench = crate_has_registered_bench(crate)
+        if not has_bench:
+            missing.append(
+                "a registered benchmark in bench/benchmarks.d/ "
+                "(name the package in `crates` or document it in [crate_exemptions])"
+            )
+
         if not is_stub:
-            # (a) registered benchmark.
-            has_bench = bench_overrides.get(crate)
-            if has_bench is None:
-                has_bench = crate_has_registered_bench(crate)
-            if not has_bench:
-                missing.append(
-                    "a registered benchmark in bench/benchmarks.d/ "
-                    "(name the package in `crates` or document it in [crate_exemptions]) "
-                    "— or mark the crate `publish = false` if it is an intentional stub"
-                )
             # (c) SKILL.md — required because the crate is a public surface.
             if not any(
                 p.startswith("skills/") and p.endswith("SKILL.md") for p in changed
@@ -274,7 +272,7 @@ def main(argv: list[str] | None = None) -> int:
         "\nA new crate must ship its maintenance artifacts in the SAME PR "
         "(research/maintenance-flow-on-automation-design.md §2.1, gate G1). "
         "Stub crates may set `publish = false` in Cargo.toml to opt out of the "
-        "bench + SKILL requirements (README still required)."
+        "SKILL requirement (README and a benchmarks.d entry still required)."
     )
 
     if args.advisory or args.dry_run:

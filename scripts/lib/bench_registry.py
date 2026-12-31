@@ -7,6 +7,7 @@ Nothing else in the repository parses these files, and no assembled copy is comm
     python3 scripts/lib/bench_registry.py list           every suite, by category
     python3 scripts/lib/bench_registry.py invoke ID      the command of one suite
     python3 scripts/lib/bench_registry.py competitors    the comparison data as one JSON file
+    python3 scripts/lib/bench_registry.py coverage       every crate and what measures it
 """
 
 from __future__ import annotations
@@ -17,6 +18,7 @@ import json
 import subprocess
 import sys
 import tarfile
+from collections.abc import Iterable
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -197,6 +199,15 @@ def package_info(manifest: Path, root: Path) -> tuple[str, bool]:
     return package["name"], publish is not False and publish != []
 
 
+def workspace_packages(root: Path = ROOT) -> set[str]:
+    """The names of all workspace crates."""
+    workspace = _toml((root / "Cargo.toml").read_text(encoding="utf-8"))["workspace"]
+    paths = {p for pattern in workspace["members"] for p in root.glob(pattern)}
+    for pattern in workspace.get("exclude", []):
+        paths.difference_update(root.glob(pattern))
+    return {package_info(p / "Cargo.toml", root)[0] for p in paths}
+
+
 def registered_crates(registry: dict, members: set[str] | None = None) -> tuple[set[str], list[str]]:
     """Return the packages with a live benchmark or a one-line exemption."""
     covered = set()
@@ -224,6 +235,17 @@ def registered_crates(registry: dict, members: set[str] | None = None) -> tuple[
     return covered, errors
 
 
+def coverage_table(registry: dict, members: Iterable[str]) -> str:
+    """A Markdown table: each crate with its live suites, or the reason why it has none."""
+    rows = ["| crate | measured by |", "|---|---|"]
+    for name in sorted(members):
+        live = [f"`{suite['id']}`" for suite in registry["benchmark"]
+                if suite.get("status") == "ok" and name in suite.get("crates", [])]
+        reason = registry["crate_exemptions"].get(name, "**nothing, and no reason**")
+        rows.append(f"| `{name}` | {', '.join(live) or reason} |")
+    return "\n".join(rows)
+
+
 # --------------------------------------------------------------------------- #
 # Command line
 # --------------------------------------------------------------------------- #
@@ -233,15 +255,20 @@ def main(argv: list[str] | None = None) -> int:
     sub.add_parser("list", help="every suite: category, id, status and name")
     sub.add_parser("invoke", help="the command of one suite").add_argument("id")
     sub.add_parser("competitors", help="the dashboard's comparison data as one JSON file")
+    sub.add_parser("coverage", help="every crate and what measures it, as a Markdown table")
     args = ap.parse_args(argv)
     try:
         if args.command == "competitors":
             print(json.dumps(load_competitors(), indent=2))
             return 0
-        suites = load_registry()["benchmark"]
+        registry = load_registry()
     except RegistryError as exc:
         print(exc, file=sys.stderr)
         return 1
+    if args.command == "coverage":
+        print(coverage_table(registry, workspace_packages()))
+        return 0
+    suites = registry["benchmark"]
     if args.command == "list":
         rows = [[suite.get(f, "") for f in ("category", "id", "status", "name")] for suite in suites]
         for category, sid, status, name in sorted(rows):

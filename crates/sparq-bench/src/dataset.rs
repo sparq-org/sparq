@@ -7,6 +7,17 @@
 /// N-Triples robustly), for the larger-scale QLever comparison. Avoids holding
 /// the whole (multi-hundred-MB) document in memory.
 pub fn write_nt(n: u32, path: &str) -> std::io::Result<usize> {
+    write(n, path, false)
+}
+
+/// The dataset of `bench/sparql-features`, as N-Quads. The default graph is [`write_nt`]'s plus a
+/// date and two labels with language tags per person. Each person's `ex:follows` edges are also in
+/// one of ten named graphs, with a triple term (RDF 1.2) about each edge.
+pub fn write_nq(n: u32, path: &str) -> std::io::Result<usize> {
+    write(n, path, true)
+}
+
+fn write(n: u32, path: &str, features: bool) -> std::io::Result<usize> {
     use std::io::Write;
     let n = n.max(1);
     let follows_per = 4u32;
@@ -28,11 +39,32 @@ pub fn write_nt(n: u32, path: &str) -> std::io::Result<usize> {
         )?;
         writeln!(w, "<http://ex/n{i}> <http://ex/city> <http://ex/c{}> .", i % n_cities)?;
         triples += 4;
+        if features {
+            writeln!(
+                w,
+                "<http://ex/n{i}> <http://ex/joined> \"20{:02}-{:02}-{:02}T{:02}:30:15Z\"^^<http://www.w3.org/2001/XMLSchema#dateTime> .",
+                i % 25,
+                1 + i % 12,
+                1 + i % 28,
+                i % 24
+            )?;
+            writeln!(w, "<http://ex/n{i}> <http://ex/label> \"Person {i}\"@en .")?;
+            writeln!(w, "<http://ex/n{i}> <http://ex/label> \"Personne {i}\"@fr .")?;
+            triples += 3;
+        }
         for _ in 0..follows_per {
-            writeln!(w, "<http://ex/n{i}> <http://ex/follows> <http://ex/n{}> .", rng() % n)?;
+            let edge = format!("<http://ex/n{i}> <http://ex/follows> <http://ex/n{}>", rng() % n);
+            writeln!(w, "{edge} .")?;
             triples += 1;
+            if features {
+                let graph = i % 10;
+                writeln!(w, "{edge} <http://ex/g{graph}> .")?;
+                writeln!(w, "<http://ex/n{i}> <http://ex/claims> <<( {edge} )>> <http://ex/g{graph}> .")?;
+                triples += 2;
+            }
         }
     }
+    w.flush()?;
     Ok(triples)
 }
 

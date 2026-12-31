@@ -1,0 +1,6 @@
+# Triple terms, matched and built
+PREFIX ex: <http://ex/>
+SELECT ?s ?o WHERE {
+  GRAPH ex:g3 { ?s ex:claims <<( ?s ex:follows ?o )>> ; ex:claims ?t }
+  FILTER(isTRIPLE(?t) && SUBJECT(?t) = ?s && PREDICATE(?t) = ex:follows && OBJECT(?t) = ?o && ?t = TRIPLE(?s, ex:follows, ?o))
+}
