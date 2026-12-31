@@ -4,7 +4,7 @@
 //! `spargebra` algebra, applied once by [`crate::PreparedQuery::parse`] (and the
 //! EXPLAIN parse sites) BEFORE evaluation. It is the fix for the SP2Bench
 //! complex-shape latency deficit (design record:
-//! `research/sp2bench-complex-shape-deficit.md` §2.1 / §2.5 / §4). Three rewrites:
+//! `research/sp2bench-complex-shape-deficit.md` §2.1 / §2.5 / §4). Four rewrites:
 //!
 //! **(a) Equality substitution** — `FILTER(?v = <iri>)` (also `<iri> = ?v` and
 //! `sameTerm(?v, <iri>)`) whose `?v` occurs in the group's triple patterns folds
@@ -31,6 +31,8 @@
 //!
 //! **(c) Unused parts**: what nothing reads is left out: see `unused`.
 //!
+//! **(d) OPTIONAL with a condition that needs it** becomes a join: see `inner_joins`.
+//!
 //! **Conservatism is load-bearing.** Any shape that does not *exactly* meet a
 //! rewrite's conditions is returned VERBATIM — the un-rewritten algebra is the
 //! current behaviour, so declining is always safe. The pass never crosses an
@@ -44,6 +46,7 @@ use spargebra::term::{NamedNodePattern, TermPattern, TriplePattern};
 use spargebra::Query;
 use std::borrow::Cow;
 
+mod inner_joins;
 #[cfg(test)]
 mod test_queries;
 mod unused;
@@ -144,7 +147,8 @@ fn rewrite_pair(
     ))
 }
 
-/// Bottom-up transform. `Some` propagates every local or descendant rewrite;
+/// Bottom-up transform, except that a condition turns the `OPTIONAL`s below it into joins
+/// first. `Some` propagates every local or descendant rewrite;
 /// `None` borrows the original subtree. A FILTER consumes an already rewritten
 /// child directly, without cloning it or materializing a throwaway expression.
 /// EXISTS sub-patterns remain untouched, matching the pass's scope boundary.
@@ -160,18 +164,30 @@ fn rewrite_pattern(p: &GraphPattern) -> Option<GraphPattern> {
             left,
             right,
             expression,
-        } => rewrite_pair(left, right).map(|(left, right)| G::LeftJoin {
-            left,
-            right,
-            expression: expression.clone(),
-        }),
+        } => {
+            let joined = expression
+                .as_ref()
+                .and_then(|e| inner_joins::below(e, Some(left), right));
+            let new = rewrite_pair(left, joined.as_ref().unwrap_or(right));
+            let (left, right) = match (new, joined) {
+                (Some(new), _) => new,
+                (None, Some(joined)) => (left.clone(), Box::new(joined)),
+                (None, None) => return None,
+            };
+            Some(G::LeftJoin {
+                left,
+                right,
+                expression: expression.clone(),
+            })
+        }
         G::Lateral { left, right } => {
             rewrite_pair(left, right).map(|(left, right)| G::Lateral { left, right })
         }
-        G::Filter { expr, inner } => rewrite_filter(
-            expr,
-            rewrite_pattern(inner).map_or(Cow::Borrowed(inner.as_ref()), Cow::Owned),
-        ),
+        G::Filter { expr, inner } => {
+            let joined = inner_joins::below(expr, None, inner);
+            let inner = joined.map_or(Cow::Borrowed(inner.as_ref()), Cow::Owned);
+            rewrite_filter(expr, rewrite_pattern(&inner).map_or(inner, Cow::Owned))
+        }
         G::Union { left, right } => {
             rewrite_pair(left, right).map(|(left, right)| G::Union { left, right })
         }

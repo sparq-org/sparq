@@ -107,7 +107,7 @@ impl Text {
             } else {
                 self.triple()
             };
-            text += &match self.r.below(12) {
+            text += &match self.r.below(14) {
                 0 | 1 => self.triple(),
                 2..=4 => format!(" OPTIONAL {{ {inner} }}"),
                 5 => format!(" OPTIONAL {{ {inner} FILTER({}) }}", self.condition(0)),
@@ -131,7 +131,15 @@ impl Text {
                     " VALUES ({} {}) {{ (:n1 UNDEF) (:n2 3) (UNDEF :n1) }}",
                     "?a", "?c"
                 ),
-                _ => format!(" LATERAL {{ {} }}", self.select(depth.saturating_sub(1))),
+                11 => format!(" LATERAL {{ {} }}", self.select(depth.saturating_sub(1))),
+                12 => {
+                    let graph = self.r.one(&["?a", "?e", ":g1"]);
+                    format!(" GRAPH {graph} {{ {inner} }}")
+                }
+                _ => {
+                    let condition = self.condition(depth);
+                    format!(" OPTIONAL {{ {inner} }} FILTER({condition})")
+                }
             };
         }
         text
@@ -187,7 +195,12 @@ impl Text {
             return format!("SELECT {aggregates} {{ {body} }}");
         }
         let vars = vars(self);
-        format!("SELECT {vars} {aggregates} {{ {body} }} GROUP BY {vars}")
+        let having = if self.r.below(3) == 0 {
+            format!("HAVING({})", self.condition(0))
+        } else {
+            String::new()
+        };
+        format!("SELECT {vars} {aggregates} {{ {body} }} GROUP BY {vars} {having}")
     }
     fn query(&mut self) -> String {
         self.new = 0;
@@ -249,19 +262,23 @@ fn random_queries_keep_their_answers() {
     for run in 0..runs {
         if run % 100 == 0 {
             let mut data = String::from("@prefix : <http://ex/> .\n");
-            for _ in 0..14 {
+            for i in 0..24 {
                 let object = if text.r.below(4) == 0 {
                     text.r.below(4).to_string()
                 } else {
                     format!(":n{}", text.r.below(5))
                 };
+                // Some triples are in named graphs too.
+                let graph = [":g1", ":g2", ":n1"].get(i / 3);
+                let (open, close) = graph.map_or(("", ""), |_| ("{", "}"));
                 data += &format!(
-                    ":n{} {} {object} .\n",
+                    "{} {open} :n{} {} {object} . {close}\n",
+                    graph.unwrap_or(&""),
                     text.r.below(5),
                     text.r.one(&[":p", ":q", ":r"])
                 );
             }
-            graph = Graph::load_str(&data, "turtle").unwrap();
+            graph = Graph::load_dataset(&data, "trig").unwrap();
         }
         let q = text.query();
         let raw = SparqlParser::new()

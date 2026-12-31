@@ -514,13 +514,13 @@ fn repeats(e: &Expression) -> bool {
 
 /// Whether evaluating an expression calls code that the engine doesn't know, or could fail
 /// for the whole query.
-fn calls_out(e: &Expression) -> bool {
+pub(super) fn calls_out(e: &Expression) -> bool {
     !all_expr(e, &mut CallsNothing { volatile: true })
 }
 
-struct CallsNothing {
+pub(super) struct CallsNothing {
     /// Functions with a new value for each call are fine.
-    volatile: bool,
+    pub(super) volatile: bool,
 }
 
 impl Visitor for CallsNothing {
@@ -570,7 +570,7 @@ impl Visitor for NoMultiplicity {
 }
 
 /// Calls the function for each mention of a variable, also within `EXISTS`.
-struct Each<F>(F);
+pub(super) struct Each<F>(pub(super) F);
 
 impl<F: FnMut(&Variable)> Visitor for Each<F> {
     fn pattern(&mut self, p: &GraphPattern) -> bool {
@@ -586,7 +586,7 @@ impl<F: FnMut(&Variable)> Visitor for Each<F> {
 }
 
 /// The variables that an operator itself mentions, without those of its operands.
-fn variables(p: &GraphPattern, visit: &mut impl FnMut(&Variable)) {
+pub(super) fn variables(p: &GraphPattern, visit: &mut impl FnMut(&Variable)) {
     use GraphPattern as G;
     match p {
         G::Bgp { .. } | G::Path { .. } | G::Values { .. } => p.on_in_scope_variable(visit),
