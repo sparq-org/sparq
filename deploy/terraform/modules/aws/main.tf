@@ -518,7 +518,10 @@ resource "aws_ecs_service" "sparq" {
   desired_count   = var.desired_count
   launch_type     = "FARGATE"
 
-  health_check_grace_period_seconds = 60
+  # Two Solid servers would answer with different pods, so the old task stops first.
+  deployment_minimum_healthy_percent = var.server == "lws" ? 0 : 100
+  deployment_maximum_percent         = var.server == "lws" ? 100 : 200
+  health_check_grace_period_seconds  = 60
 
   network_configuration {
     subnets         = local.task_subnet_ids
@@ -539,6 +542,7 @@ resource "aws_ecs_service" "sparq" {
     aws_lb_listener.https,
     aws_lb_listener.http_redirect,
     aws_iam_role_policy.execution,
+    aws_secretsmanager_secret_version.auth_token,
   ]
 
   tags = {
@@ -548,8 +552,8 @@ resource "aws_ecs_service" "sparq" {
 
   lifecycle {
     precondition {
-      condition     = var.server != "lws" || var.desired_count == 1
-      error_message = "lws must use desired_count=1: every instance has its own pods."
+      condition     = var.desired_count == 1
+      error_message = "desired_count must be 1: every task has its own data."
     }
   }
 }

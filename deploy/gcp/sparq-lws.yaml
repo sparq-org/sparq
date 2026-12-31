@@ -16,7 +16,7 @@
 #
 # PREREQUISITES:
 #   1. Enable Cloud Run + Secret Manager APIs:
-#        gcloud services enable run.googleapis.com secretmanager.googleapis.com
+#        gcloud services enable run.googleapis.com iam.googleapis.com secretmanager.googleapis.com
 #
 #   2. Set your public HTTPS base URL and trusted OIDC issuer before deploying:
 #      These are required parameters — LWS cannot self-issue tokens and needs an

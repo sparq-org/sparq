@@ -27,5 +27,5 @@ Ingress URL:  https://{{ .Values.ingress.host }}
 TLS:          enabled (cert from Secret {{ .Values.ingress.tls.secretName }})
 {{- else }}
 Ingress:      disabled. Access via port-forward:
-              kubectl port-forward svc/{{ include "sparq.fullname" . }} {{ include "sparq.servicePort" . }}:{{ include "sparq.servicePort" . }}
+              kubectl port-forward -n {{ .Release.Namespace }} svc/{{ include "sparq.serviceName" . }} {{ include "sparq.servicePort" . }}:{{ include "sparq.servicePort" . }}
 {{- end }}

@@ -130,7 +130,8 @@ Test with the auth token:
 
 ```bash
 curl -H "Authorization: Bearer <your-token>" \
-  "https://<fqdn>/sparql?query=SELECT+*+WHERE+{+?s+?p+?o+}+LIMIT+1"
+  --get --data-urlencode 'query=SELECT * WHERE { ?s ?p ?o } LIMIT 1' \
+  "https://<fqdn>/sparql"
 ```
 
 ---

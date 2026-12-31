@@ -296,6 +296,10 @@ jobs:
           # needs: tools compliance/slsa/**
           python3 scripts/tests/test_release_slsa_l3_provenance.py
 
+          # The deployment templates and their guides, against the image and the servers.
+          # needs: tools deploy/** Dockerfile
+          python3 scripts/tests/test_deploy_templates.py
+
           # needs: tools deploy/demo/**
           bash deploy/demo/check.sh
           bash deploy/demo/check-self-test.sh

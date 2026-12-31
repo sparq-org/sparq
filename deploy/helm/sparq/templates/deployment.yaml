@@ -10,13 +10,13 @@
 apiVersion: apps/v1
 kind: Deployment
 metadata:
-  name: {{ include "sparq.fullname" . }}
-  namespace: {{ .Release.Namespace }}
+  name: {{ include "sparq.fullname" . | quote }}
+  namespace: {{ .Release.Namespace | quote }}
   labels:
     {{- include "sparq.labels" . | nindent 4 }}
 spec:
   replicas: {{ .Values.replicaCount }}
-  {{- if and (eq .Values.server "lws") .Values.persistence.enabled }}
+  {{- if .Values.persistence.enabled }}
   # Stop the previous process before opening the single-instance data directory.
   strategy:
     type: Recreate
@@ -114,15 +114,15 @@ spec:
             - name: SPARQ_CORS_ALLOW_ORIGIN
               value: {{ .Values.sparqServer.corsAllowOrigin | quote }}
             {{- end }}
-            {{- if .Values.sparqServer.maxBodyBytes }}
+            {{- if and (ne .Values.sparqServer.maxBodyBytes nil) (ne (toString .Values.sparqServer.maxBodyBytes) "") }}
             - name: SPARQ_MAX_BODY_BYTES
               value: {{ .Values.sparqServer.maxBodyBytes | quote }}
             {{- end }}
-            {{- if .Values.sparqServer.maxConcurrent }}
+            {{- if and (ne .Values.sparqServer.maxConcurrent nil) (ne (toString .Values.sparqServer.maxConcurrent) "") }}
             - name: SPARQ_MAX_CONCURRENT
               value: {{ .Values.sparqServer.maxConcurrent | quote }}
             {{- end }}
-            {{- if .Values.sparqServer.queryTimeout }}
+            {{- if and (ne .Values.sparqServer.queryTimeout nil) (ne (toString .Values.sparqServer.queryTimeout) "") }}
             - name: SPARQ_QUERY_TIMEOUT
               value: {{ .Values.sparqServer.queryTimeout | quote }}
             {{- end }}

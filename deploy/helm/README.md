@@ -41,7 +41,9 @@ helm install sparq ./deploy/helm/sparq \
   --set auth.existingSecret=sparq-auth-token
 
 # 3. Port-forward and query
-kubectl port-forward -n sparq svc/sparq 3030:3030 # [GPT-5.6] release name is the Service name
+kubectl port-forward -n sparq svc/sparq 3030:3030
+
+# Leave the forward running. Run the query in a second terminal.
 curl -H "Authorization: Bearer <your-token>" \
      -H "Content-Type: application/sparql-query" \
      --data "SELECT * WHERE { ?s ?p ?o } LIMIT 10" \
@@ -107,6 +109,20 @@ to share across replicas. With `server=lws` and `persistence.enabled=true`, the
 chart sets `SOLID_SERVER_DATA_DIR=/data` and uses `Recreate` to stop the previous
 pod before opening the same data directory. Persistence remains disabled by default.
 
+With `server=sparq-server` and `persistence.enabled=true` the chart uses `Recreate`
+too, because the volume and the store on it belong to one pod. Expect a short
+downtime during an upgrade. The volume alone only holds files that you load at the
+start. To keep SPARQL updates across restarts, add these values. The store needs a
+folder of its own on the volume, because the server puts its lock beside it and
+renames it when it compacts:
+
+```yaml
+persistence:
+  enabled: true
+sparqServer:
+  extraArgs: ["--persist", "/data/store"]
+```
+
 Reuse the top-level `persistence` values for either server; there is no separate
 `lws.persistence` block. Add these values to the LWS configuration above to
 persist the embedded index, filesystem blobs, and format marker together:
@@ -134,7 +150,8 @@ whole volume, including `index/`, `blobs/`, and `format.json` (backup procedure:
 ## CI validation
 
 `helm lint`, adversarial `helm template` cases, and strict `kubeconform` validation
-are run in `.github/workflows/deploy-lint.yml` on every change to `deploy/helm/**`.
+run in `.github/workflows/deploy-lint.yml` after a merge that changes `deploy/helm/**`,
+or when it is started by hand.
 The schema checks the selector, HTTPS URLs, TLS settings, Secret refs,
 Service exposure, and single-replica LWS storage settings before Kubernetes sees a
 manifest. The workflow is separate from the native Rust engine gate (`ci-fast`).

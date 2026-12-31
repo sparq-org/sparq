@@ -19,8 +19,7 @@ kubeVersion: ">=1.20.0-0"
 # Chart version (semver). Bump when the chart itself changes.
 version: 0.1.0
 
-# appVersion is the DEFAULT image tag. Override with --set image.tag=vX.Y.Z.
-# Kept as a string ("latest") because numeric semver would strip the "v" prefix.
+# appVersion is the DEFAULT image tag. Override with --set-string image.tag=X.Y.Z.
 appVersion: "latest"
 
 keywords:

@@ -123,8 +123,8 @@ proofs. To serve more reads, add [read replicas](../../skills/solid-lws-server/r
 
 Fly's launch flow does not prompt for the required LWS settings. After launch, set
 `SOLID_SERVER_BASE_URL` and `SOLID_SERVER_TRUSTED_ISSUER` with `fly secrets set`, then run
-`fly scale count 1`; until both settings exist, LWS cannot boot. The controlled/secure CLI path
-below installs them before first deploy.
+`fly scale count 1`. The binary has localhost and example issuer defaults, so a
+successful health check alone cannot confirm these settings.
 
 Choose a globally unique app name first so the configured base URL exactly matches Fly's public
 HTTPS hostname.

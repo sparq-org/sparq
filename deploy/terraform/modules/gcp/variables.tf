@@ -1,7 +1,7 @@
 # sparq Terraform — GCP submodule variables (sq-sos84) [SONNET]
 
 variable "name" {
-  description = "Base name for all resources (max 28 chars for service account)"
+  description = "Base name for all resources (first 27 characters form the service account prefix)"
   type        = string
   default     = "sparq"
 }

@@ -9,7 +9,7 @@
 #
 # PREREQUISITES:
 #   1. Enable Cloud Run + Secret Manager APIs:
-#        gcloud services enable run.googleapis.com secretmanager.googleapis.com
+#        gcloud services enable run.googleapis.com iam.googleapis.com secretmanager.googleapis.com
 #
 #   2. Create the auth token secret (version 1 is pinned below):
 #        # [GPT-5.6] Strip openssl's newline so the stored token matches HTTP headers.

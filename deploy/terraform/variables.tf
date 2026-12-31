@@ -47,13 +47,13 @@ variable "auth_token" {
 # ---------------------------------------------------------------------------
 
 variable "image_override" {
-  description = "Override the image registry path (default: ghcr.io/sparq-org/<server>). Use for private registry or fork."
+  description = "Override the image repository, without the tag (default: ghcr.io/sparq-org/<server>). Use for a private registry or a fork."
   type        = string
   default     = ""
 }
 
 variable "image_tag" {
-  description = "Image tag to deploy (e.g. 'latest', 'v0.8.0')"
+  description = "Image tag to deploy (e.g. 'latest', '0.8.0')"
   type        = string
   default     = "latest"
 

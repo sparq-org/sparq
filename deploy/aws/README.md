@@ -6,7 +6,9 @@
 CloudFormation templates for running sparq on AWS **ECS Fargate** with an
 **Application Load Balancer** and **HTTPS via ACM**.
 
-Two templates:
+Two templates. Run the commands from the repository root. Both servers keep their data in
+memory here, so an update of the stack empties them. For the Solid server ECS stops the old task
+first, so that two tasks never answer with different pods: expect a short downtime.
 
 | Template | Image | Port | Health path | Status |
 |---|---|---|---|---|
@@ -81,11 +83,11 @@ does not claim a working public Launch Stack button.
 ```bash
 aws cloudformation create-stack \
   --stack-name sparq-server \
-  --template-body file://sparq-server.yaml \
+  --template-body file://deploy/aws/sparq-server.yaml \
   --capabilities CAPABILITY_IAM \
   --parameters \
-    ParameterKey=AuthTokenSecretArn,ParameterValue=arn:aws:secretsmanager:<REGION>:<ACCOUNT>:secret:/sparq/server/auth-token-XXXXXX \
-    ParameterKey=AcmCertificateArn,ParameterValue=arn:aws:acm:<REGION>:<ACCOUNT>:certificate/<UUID>
+    ParameterKey=AuthTokenSecretArn,ParameterValue='arn:aws:secretsmanager:<REGION>:<ACCOUNT>:secret:/sparq/server/auth-token-XXXXXX' \
+    ParameterKey=AcmCertificateArn,ParameterValue='arn:aws:acm:<REGION>:<ACCOUNT>:certificate/<UUID>'
 ```
 
 ### Post-deploy
@@ -96,14 +98,14 @@ aws cloudformation create-stack \
 
    ```bash
    TOKEN=$(aws secretsmanager get-secret-value --secret-id /sparq/server/auth-token --query SecretString --output text)
-   curl -H "Authorization: Bearer $TOKEN" https://<your-domain>/sparql \
+   curl -H "Authorization: Bearer $TOKEN" "https://<your-domain>/sparql" \
      --data-urlencode 'query=SELECT * WHERE { ?s ?p ?o } LIMIT 1'
    ```
 
 3. Confirm an unauthenticated write is rejected:
 
    ```bash
-   curl -X POST https://<your-domain>/sparql \
+   curl -X POST "https://<your-domain>/sparql" \
      -H 'Content-Type: application/x-www-form-urlencoded' \
      --data-urlencode 'update=INSERT DATA { <urn:x> <urn:y> <urn:z> }' \
      -w "%{http_code}"
@@ -152,12 +154,12 @@ aws secretsmanager create-secret \
 ```bash
 aws cloudformation create-stack \
   --stack-name sparq-lws \
-  --template-body file://sparq-lws.yaml \
+  --template-body file://deploy/aws/sparq-lws.yaml \
   --capabilities CAPABILITY_IAM \
   --parameters \
-    ParameterKey=AcmCertificateArn,ParameterValue=arn:aws:acm:<REGION>:<ACCOUNT>:certificate/<UUID> \
+    ParameterKey=AcmCertificateArn,ParameterValue='arn:aws:acm:<REGION>:<ACCOUNT>:certificate/<UUID>' \
     ParameterKey=SolidBaseUrl,ParameterValue=https://solid.example.com \
-    ParameterKey=SolidTrustedIssuerSecretArn,ParameterValue=arn:aws:secretsmanager:<REGION>:<ACCOUNT>:secret:/sparq/lws/trusted-issuer-XXXXXX
+    ParameterKey=SolidTrustedIssuerSecretArn,ParameterValue='arn:aws:secretsmanager:<REGION>:<ACCOUNT>:secret:/sparq/lws/trusted-issuer-XXXXXX'
 ```
 
 ### Single-replica constraint

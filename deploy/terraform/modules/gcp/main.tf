@@ -50,7 +50,7 @@ resource "google_project_service" "iam" {
 # ---------------------------------------------------------------------------
 
 resource "google_service_account" "sparq" {
-  account_id   = "${substr(var.name, 0, 28)}-sa"
+  account_id   = "${substr(var.name, 0, 27)}-sa"
   display_name = "sparq ${var.server} runtime service account"
   # [GPT-5.6] LWS has no token secret, so do not claim or grant secret access.
   description = var.server == "sparq-server" ? (
@@ -224,6 +224,7 @@ resource "google_cloud_run_v2_service" "sparq" {
 
   depends_on = [
     google_project_service.run,
+    google_secret_manager_secret_version.auth_token,
     google_secret_manager_secret_iam_member.sparq_sa_accessor,
   ]
 

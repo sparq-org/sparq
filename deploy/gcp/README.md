@@ -71,7 +71,7 @@ put an authenticating proxy in front of it rather than removing application auth
 1. Enable the required APIs:
 
    ```bash
-   gcloud services enable run.googleapis.com secretmanager.googleapis.com
+   gcloud services enable run.googleapis.com iam.googleapis.com secretmanager.googleapis.com
    ```
 
    Set deployment variables (the deployer principal may instead be a service account):
@@ -159,7 +159,7 @@ SERVICE_URL="$(gcloud run services describe sparq-server \
 curl "${SERVICE_URL}/health"
 
 # Authenticated SPARQL query:
-curl -H "Authorization: Bearer $(gcloud secrets versions access latest \
+curl -H "Authorization: Bearer $(gcloud secrets versions access 1 \
        --secret=sparq-auth-token --project="${PROJECT_ID}")" \
      -H "Accept: application/sparql-results+json" \
      --data-urlencode "query=SELECT * WHERE { ?s ?p ?o } LIMIT 1" \
@@ -209,7 +209,7 @@ DEPLOYER_MEMBER="user:$(gcloud config get-value account)"
 
 case "${TRUSTED_ISSUER}" in https://*) ;; *) echo "TRUSTED_ISSUER must use HTTPS" >&2; exit 1;; esac
 
-gcloud services enable run.googleapis.com --project="${PROJECT_ID}"
+gcloud services enable run.googleapis.com iam.googleapis.com --project="${PROJECT_ID}"
 gcloud iam service-accounts create sparq-lws-sa \
   --display-name="sparq-lws Cloud Run runtime SA" \
   --project="${PROJECT_ID}"
@@ -222,11 +222,16 @@ gcloud iam service-accounts add-iam-policy-binding \
 
 RENDERED="$(mktemp)"
 trap 'rm -f "${RENDERED}"' EXIT
-sed -e "s/PROJECT_ID/${PROJECT_ID}/g" \
-    -e "s/PROJECT_NUMBER/${PROJECT_NUMBER}/g" \
-    -e "s/REGION/${REGION}/g" \
-    -e "s|TRUSTED_ISSUER_URL|${TRUSTED_ISSUER}|g" \
-    deploy/gcp/sparq-lws.yaml >"${RENDERED}"
+python3 - "$PROJECT_ID" "$PROJECT_NUMBER" "$REGION" "$TRUSTED_ISSUER" >"$RENDERED" <<'PY'
+import json
+from pathlib import Path
+import sys
+
+project, number, region, issuer = sys.argv[1:]
+text = Path("deploy/gcp/sparq-lws.yaml").read_text()
+text = text.replace("PROJECT_ID", project).replace("PROJECT_NUMBER", number).replace("REGION", region)
+print(text.replace('"TRUSTED_ISSUER_URL"', json.dumps(issuer)))
+PY
 gcloud run services replace "${RENDERED}" \
   --region="${REGION}" \
   --project="${PROJECT_ID}"

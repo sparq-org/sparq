@@ -28,6 +28,15 @@ If release name contains chart name it will be used as a full name.
 {{- end }}
 {{- end }}
 
+{{/* Service names must start with a letter and cannot contain dots. */}}
+{{- define "sparq.serviceName" -}}
+{{- $name := include "sparq.fullname" . | replace "." "-" -}}
+{{- if regexMatch "^[0-9]" $name -}}
+{{- $name = printf "s-%s" $name -}}
+{{- end -}}
+{{- $name | trunc 63 | trimAll "-" -}}
+{{- end }}
+
 {{/*
 Create chart label value (chart name + version, sanitised).
 */}}
@@ -51,8 +60,8 @@ app.kubernetes.io/managed-by: {{ .Release.Service }}
 Selector labels (must be stable across upgrades; do NOT include chart version).
 */}}
 {{- define "sparq.selectorLabels" -}}
-app.kubernetes.io/name: {{ include "sparq.name" . }}
-app.kubernetes.io/instance: {{ .Release.Name }}
+app.kubernetes.io/name: {{ include "sparq.name" . | quote }}
+app.kubernetes.io/instance: {{ .Release.Name | quote }}
 {{- end }}
 
 {{/*
