@@ -107,6 +107,16 @@ fn follows_the_definition_in_rare_cases() {
     assert_eq!(all(&format!("VALUES ?x {{ :a :d }} LATERAL {{ {inner} {minus} }}")), ["f=1 g=2 x=:d"]);
     let nothing = "OPTIONAL { ?s :none ?o }";
     assert_eq!(all(&format!("VALUES ?x {{ :a }} LATERAL {{ {nothing} MINUS {{ {nothing} }} }}")), [] as [&str; 0]);
+    // So it is another solution than one without `?x`, until both meet the left side.
+    let either = "{ {} UNION { VALUES ?y { 2 } } }";
+    assert_eq!(all(&format!("VALUES ?x {{ 1 }} LATERAL {{ SELECT DISTINCT ?x {either} }}")), ["x=1", "x=1"]);
+    let count = format!("SELECT ?x (COUNT(*) AS ?n) {either} GROUP BY ?x");
+    assert_eq!(all(&format!("VALUES ?x {{ 1 }} LATERAL {{ {count} }}")), ["n=1 x=1", "n=1 x=1"]);
+    // A blank node in a pattern is not a variable that MINUS could find on both sides.
+    for left in ["[] :r :y", "_:b :r :y . _:b :p 4"] {
+        let found = all(&format!("{left} LATERAL {{ BIND(1 AS ?f) MINUS {{ BIND(2 AS ?g) }} }}"));
+        assert_eq!(found.first().map(String::as_str), Some("f=1"), "{left}");
+    }
     // A path of length zero starts at a node of the graph, as it does without LATERAL.
     let path = "{ VALUES ?x { :nowhere :b } }";
     assert_eq!(all(&format!("{path} LATERAL {{ ?x :r? ?o }}")), ["o=:b x=:b", "o=:y x=:b"]);

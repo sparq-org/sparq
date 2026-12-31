@@ -108,4 +108,17 @@ fn a_blank_node_matches_nothing_at_an_endpoint() {
     let ask = |inner: &str| run(&format!("BIND(BNODE() AS ?s) LATERAL {{ SERVICE <http://one/> {{ {inner} }} }}")).0;
     assert_eq!(ask("SELECT ?s ?n { ?s :name ?n } LIMIT 5").unwrap().len(), 0);
     assert_eq!(ask("SELECT ?s ?n { ?t :name ?n FILTER(isBlank(?s)) } LIMIT 5").unwrap().len(), 5);
+    // It is the same one in all places.
+    for (condition, found) in [
+        ("sameTerm(?s, ?s)", 6),
+        ("?s = ?s", 6),
+        ("?s = ?copy && !sameTerm(?s, ?other)", 6),
+        ("?s != ?copy || ?s = ?other || ?s = :a", 0),
+        ("?s IN (:a, ?copy)", 6),
+        ("?s NOT IN (:a, ?other)", 6),
+    ] {
+        let service = format!("SERVICE <http://one/> {{ SELECT ?s ?copy ?other ?n {{ ?t :name ?n FILTER({condition}) }} LIMIT 9 }}");
+        let q = format!("BIND(BNODE() AS ?s) BIND(?s AS ?copy) BIND(BNODE() AS ?other) LATERAL {{ {service} }}");
+        assert_eq!(run(&q).0.unwrap().len(), found, "{condition}");
+    }
 }

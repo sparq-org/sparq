@@ -62,12 +62,14 @@ fn uses(p: &GraphPattern, v: &Variable, empty: bool) -> bool {
                     expr_has_var(e, v)
                 })
         }
-        G::Distinct { inner } | G::Reduced { inner } | G::Slice { inner, .. } => has(inner),
+        G::Reduced { inner } | G::Slice { inner, .. } => has(inner),
+        // Whether a row of an empty pattern has `v` decides which rows are the same here.
+        G::Distinct { inner } => uses(inner, v, true),
         G::Project { inner, variables } => variables.contains(v) && has(inner),
         G::Group { inner, variables, aggregates } => {
             aggregates.iter().any(|(output, _)| output == v)
                 || variables.contains(v)
-                    && (has(inner)
+                    && (uses(inner, v, true)
                         || aggregates.iter().any(|(_, a)| {
                             matches!(a, AggregateExpression::FunctionCall { expr, .. } if expr_has_var(expr, v))
                         }))
@@ -295,10 +297,12 @@ fn each(
             vars.push(v);
         }
     }
-    // An outer capture comes first: a row with another value disappears later anyway.
-    let inputs: Vec<usize> = (0..l.vars.len())
-        .filter(|&c| !local.correlation.contains_key(&l.vars[c]) && uses(right, &l.vars[c], false))
-        .collect();
+    // An outer capture comes first: a row with another value disappears later anyway. The
+    // column of a blank node in a pattern is no part of the solution.
+    let input = |v: &Variable| {
+        !is_witness_variable(v) && !local.correlation.contains_key(v) && uses(right, v, false)
+    };
+    let inputs: Vec<usize> = (0..l.vars.len()).filter(|&c| input(&l.vars[c])).collect();
     let key = |row: &Row| -> Row { inputs.iter().map(|&c| row[c]).collect() };
 
     let share = all_pattern(right, &mut Repeatable { service: true });
@@ -909,6 +913,16 @@ mod remote {
         }
     }
 
+    /// Do two expressions read the same captured blank node, or triple term with one? The
+    /// endpoint can't tell, because [`constant`] writes a new blank node for each.
+    fn same_blank(x: &Expression, y: &Expression, captures: &Captures) -> bool {
+        let captured = |e: &Expression| match e {
+            Expression::Variable(v) => value(captures, v),
+            _ => None,
+        };
+        captured(x).is_some_and(|x| GroundTerm::try_from(x.clone()).is_err() && captured(y) == Some(x))
+    }
+
     fn expression(e: &Expression, captures: &Captures) -> Expression {
         use Expression as E;
         if !captures.iter().any(|(v, _)| expr_has_var(e, v)) {
@@ -922,6 +936,8 @@ mod remote {
             E::NamedNode(_) | E::Literal(_) | E::Bound(_) => e.clone(),
             E::Or(x, y) => E::Or(b(x), b(y)),
             E::And(x, y) => E::And(b(x), b(y)),
+            E::Equal(x, y) | E::SameTerm(x, y) if same_blank(x, y, captures) => Literal::from(true).into(),
+            E::In(x, list) if list.iter().any(|y| same_blank(x, y, captures)) => Literal::from(true).into(),
             E::Equal(x, y) => E::Equal(b(x), b(y)),
             E::SameTerm(x, y) => E::SameTerm(b(x), b(y)),
             E::Greater(x, y) => E::Greater(b(x), b(y)),
