@@ -421,9 +421,11 @@ pub(super) fn restore(
         ));
     }
     let t = trash_entry(graph, member)?.ok_or(SparqError::NotFound)?;
-    let own_rules = acl_of(target);
-    if t.fields.rules.is_some() && exists(&own_rules)? {
-        return Err(SparqError::Backend("Conflict: restore rules".into()));
+    let own_rules = t.fields.rules_of(target);
+    if let Some(own_rules) = &own_rules {
+        if exists(own_rules)? {
+            return Err(SparqError::Backend("Conflict: restore rules".into()));
+        }
     }
     let create = sparql::update_create_child_meta(parent, target, &t.meta, &next_nonce(), None)?;
     let mut updates = vec![
@@ -431,7 +433,9 @@ pub(super) fn restore(
         copy_body(member, target)?,
         sparql::update_delete_resource(member)?,
     ];
-    updates.extend(move_rules(graph, &acl_of(member), None, &own_rules)?);
+    if let Some(own_rules) = own_rules {
+        updates.extend(move_rules(graph, &acl_of(member), None, &own_rules)?);
+    }
     commit_rekey(graph, member, target, updates, "restore_from_trash")
 }
 

@@ -1070,7 +1070,8 @@ SPARQL Update `USING` identity behavior.
   `…SERVICE_EGRESS_REFUSED_MARKER` / `…allowlist_entry_permits` paths below are unchanged and remain
   the supported surface. The XML results reader matches elements by namespace as well as name: an
   element in another namespace (or with an undeclared prefix) is ignored, and a response with no
-  `xmlns` at all is still read as results XML.
+  `xmlns` at all is still read as results XML. A response that ends early or
+  holds no `<results>` (an HTML page) is an error, not a shorter or empty answer.
   When enabled, outbound `SERVICE` fetches go through a **default-deny SSRF egress filter**:
   an endpoint that resolves to a loopback / RFC1918 / link-local (incl. the `169.254.169.254`
   cloud-metadata IP) / unique-local / unspecified address is refused (checked on the *resolved* IP,
