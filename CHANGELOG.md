@@ -190,6 +190,13 @@ Only container images were published. Use 0.2.1.
   matching circuit crates. Some of the versions used before are yanked from crates.io. The guest images
   have new identities, the backend identifiers of the zkVM methods name 3.2.0, and `r0vm` 3.2.0 is
   required. Receipts made with an earlier version no longer verify and have to be made again.
+- **sparq-lws-core (`blob-object`):** a writer on an object backend stores the key list of
+  each online snapshot in the blob store, as `pins/<timestamp>`, before it publishes the
+  snapshot, and pins every list found there at each start. So a writer with another data
+  directory keeps the bytes that older snapshots need. It does not start when it cannot read
+  a list. To expire a snapshot there, move its directory away as before **and** run the new
+  `sparq-lws-core forget-snapshot <timestamp>` on the stopped server. New:
+  `EmbeddedSparqClient::share_snapshot_pins`.
 - **Solid server and credentials:** `sparq-lws-core`, the `vc-api` feature of `sparq-vc` and the
   `vc-bridge` feature of `sparq-zk` convert JSON-LD to RDF with `sparq-jsonld`, like every `Graph`
   loader, instead of `oxjsonld`. Documents give the same RDF as before, except where that parser

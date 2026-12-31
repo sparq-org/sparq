@@ -34,7 +34,8 @@
 //! Native storage selects filesystem bytes by default in a data directory, or the optional
 //! object backend through `SOLID_SERVER_BLOB_URL`; see `storage_runtime`.
 //! Set `SOLID_SERVER_SNAPSHOT_TOKEN` to enable `POST /admin/snapshot`.
-//! With the server stopped, run `sparq-lws-core restore-snapshot <timestamp>`.
+//! With the server stopped, run `sparq-lws-core restore-snapshot <timestamp>`. On the object
+//! backend, `sparq-lws-core forget-snapshot <timestamp>` expires a snapshot moved away.
 //!
 //! ## Still seamed (not in this slice)
 //! - WAC authorization (gated on sparq#992 — the LDP layer is fail-closed: mutations need an
@@ -326,11 +327,18 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                 eprintln!("Restored snapshot {id}");
                 return Ok(());
             }
+            #[cfg(feature = "blob-object")]
+            if command == "forget-snapshot" {
+                let id = id.to_str().ok_or("expected a decimal snapshot timestamp")?;
+                StorageConfig::from_env()?.forget_snapshot(id).await?;
+                eprintln!("Forgot snapshot {id}. The next start no longer keeps its bytes.");
+                return Ok(());
+            }
         }
         #[cfg(feature = "log-shipping")]
-        return Err("usage: sparq-lws-core [restore-snapshot <timestamp> | bootstrap-replica <image-directory>]".into());
+        return Err("usage: sparq-lws-core [restore-snapshot <timestamp> | forget-snapshot <timestamp> | bootstrap-replica <image-directory>]".into());
         #[cfg(not(feature = "log-shipping"))]
-        return Err("usage: sparq-lws-core [restore-snapshot <timestamp>] (requires embedded-sparq)".into());
+        return Err("usage: sparq-lws-core [restore-snapshot <timestamp> | forget-snapshot <timestamp> (requires blob-object)] (requires embedded-sparq)".into());
     }
 
     let base_url =
