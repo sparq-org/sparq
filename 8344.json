@@ -1,11 +1,11 @@
 {
  "pr": 8344,
- "sha": "cd741198df591cdcf6684b5c8a9404db58bd17dc",
+ "sha": "88f06da8da20e4996857c2ec27a1ab8ce1fb220e",
  "title": "feat(pods): find what follows from the meaning of classes and properties",
  "message": "",
  "thread": "cmsg_01SxfworQBfyevnJT75QXMSGXmLu8YNWAJzbD4GYDE3kNV",
  "joined": "2026-12-31T04:13:41.316088+00:00",
- "hold_from": "2026-12-31T04:13:41.316088+00:00",
+ "hold_from": "2026-12-31T05:39:24.856302+00:00",
  "reruns": 0,
  "built_with": "",
  "fixes_main": "",
