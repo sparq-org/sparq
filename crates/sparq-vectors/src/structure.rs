@@ -248,6 +248,7 @@ impl TypeConstraints {
 
     /// Replace the domains and ranges of the predicates that `wanted` accepts by those in `other`,
     /// which was mined from `other_graph`. The ids that `wanted` gets are those of `other_graph`.
+    #[cfg(feature = "kge")]
     pub(crate) fn take_signatures(
         &mut self,
         graph: &Graph,
