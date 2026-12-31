@@ -161,8 +161,10 @@ class Batches:
                 print(f"Batch {b['slot']} started from one that did not merge, so its pull requests "
                       "are tested again.")
                 broken |= mine
-            elif state == "failed":
-                self.split(b, why, entries)
+            elif state in ("failed", "lost"):
+                # Smaller batches would not start either.
+                size = 1 if state == "lost" else max(1, len(b["members"]) // 2)
+                self.split(b, why, size, entries)
                 broken |= mine
             elif state == "running" or mine & waiting or not self.land(b, changes, entries, broken):
                 live.append(b)
@@ -173,11 +175,10 @@ class Batches:
         state, why = verdict(checks(self.gh, b["head"]))
         age = self.queue.at - dt.datetime.fromisoformat(b["at"])
         if state == "missing":
-            return ("failed", f"{why} did not start") if age > STARTS else ("running", "")
+            return ("lost", f"{why} did not start") if age > STARTS else ("running", "")
         return state, why
 
-    def split(self, b: dict, why: str, entries: dict) -> None:
-        size = max(1, len(b["members"]) // 2)
+    def split(self, b: dict, why: str, size: int, entries: dict) -> None:
         numbers = " ".join(f"#{m['pr']}" for m in b["members"])
         print(f"The batch {numbers} failed: {why}. {self.link(b)}")
         for m in b["members"]:

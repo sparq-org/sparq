@@ -3101,14 +3101,15 @@ class Together(unittest.TestCase):
         for hours in (0, 4):
             with self.subTest(hours=hours):
                 self.setUp()
-                for n in range(1, 4):
+                for n in range(1, 6):
                     self.pr(n, f"crates/a/{n}.rs")
                 self.drain()
                 if not hours:
                     self.gh.runs_of.clear()
-                    self.assertEqual((self.drain(), self.batches()), ([], [[2, 3]]))
+                    self.assertEqual((self.drain(), self.batches()), ([], [[2, 3, 4, 5]]))
                 self.drain(20 + 60 * hours)
-                self.assertEqual(len(self.gh.reruns) + len(self.gh.pushes), 2)
+                # If GitHub starts nothing for a batch, half of it would not start either.
+                self.assertEqual((self.gh.reruns, len(self.gh.pushes)), ([], 2) if hours else ([2], 1))
 
     def test_the_rest_of_a_batch_waits_for_the_next_drain(self):
         for n in range(1, 5):
