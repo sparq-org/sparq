@@ -219,3 +219,29 @@ fn ill_formed_rules_are_refused() {
     assert_eq!(query("http://example.org/"), Ok(values(&["1"], &[])));
     assert!(query("http://example.com/").is_err());
 }
+
+/// `true` is the term `"true"^^xsd:boolean`, so `"1"^^xsd:boolean` neither turns a rule off nor
+/// makes it run once.
+#[test]
+fn only_true_itself_sets_a_flag_of_a_rule() {
+    let rule = |flag: &str| {
+        let rule = "ex:R a sh:TripleRule ; sh:subject ex:a ; sh:predicate ex:r ;
+            sh:object [ shnex:pathValues [ sh:zeroOrOnePath ex:r ] ; shnex:focusNode ex:a ]";
+        let shapes = format!("{rule} ; {flag} .");
+        infer(DATA, &shapes).unwrap().len()
+    };
+    let one = "\"1\"^^<http://www.w3.org/2001/XMLSchema#boolean>";
+    assert_eq!(rule("sh:deactivated true"), 0);
+    assert_eq!(rule(&format!("sh:deactivated {one}")), 1);
+    let chain = |flag: &str| {
+        let shapes = format!(
+            "ex:R a sh:SPARQLRule ; {flag} ; sh:construct \"\"\"
+                CONSTRUCT {{ <http://example.org/a> <http://example.org/r> ?next }} WHERE {{
+                    {{ SELECT (COUNT(?o) + 1 AS ?next) {{ <http://example.org/a> <http://example.org/r> ?o }} }}
+                    FILTER (?next < 4) }}\"\"\" ."
+        );
+        infer(DATA, &shapes).unwrap().len()
+    };
+    assert_eq!(chain("sh:runOnce true"), 1);
+    assert_eq!(chain(&format!("sh:runOnce {one}")), 3);
+}

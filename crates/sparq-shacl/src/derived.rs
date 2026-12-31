@@ -1,6 +1,7 @@
 //! The values that `sh:values` and `sh:defaultValue` add to a property. A property shape adds
 //! them for each of its focus nodes, whether or not a triple has them. The inference rules and
 //! `shnex:pathValues` read them here.
+use crate::functions::{capture_failures, check_failures, FAILED};
 use crate::model::{sh, Component, ShapesModel, Target};
 use crate::report::SeverityPolicy;
 use crate::view::GraphView;
@@ -96,13 +97,42 @@ impl Derivations {
     }
 }
 
+/// The focus nodes of a shape.
+#[derive(Default)]
+pub(crate) struct Foci {
+    nodes: FxHashSet<Term>,
+    /// The nodes where an expression that decides this failed.
+    failed: FxHashSet<Term>,
+    /// Whether an expression that computes nodes failed, so that some can be missing.
+    incomplete: bool,
+}
+
+impl Foci {
+    /// All of them.
+    pub(crate) fn all(&self) -> Result<impl Iterator<Item = &Term>, String> {
+        if self.incomplete || !self.failed.is_subset(&self.nodes) {
+            return Err(FAILED.into());
+        }
+        Ok(self.nodes.iter())
+    }
+
+    /// Whether `node` is one of them. A failure for another node doesn't matter.
+    fn contains(&self, node: &Term) -> Result<bool, String> {
+        let found = self.nodes.contains(node);
+        if !found && (self.incomplete || self.failed.contains(node)) {
+            return Err(FAILED.into());
+        }
+        Ok(found)
+    }
+}
+
 /// What a validation has derived so far. Its graphs don't change, so their addresses are the key.
 #[derive(Default)]
 pub(crate) struct Memo(Mutex<FxHashMap<[usize; 2], Found>>);
 
 #[derive(Default)]
 struct Found {
-    foci: FxHashMap<usize, Arc<FxHashSet<Term>>>,
+    foci: FxHashMap<usize, Arc<Foci>>,
     /// The values of a path, by the first property shape that derives some and the start.
     values: FxHashMap<(usize, Term), Vec<Term>>,
 }
@@ -156,7 +186,7 @@ impl Derived<'_> {
             return Ok(values);
         }
         let values = once(Question::Values(key.0, key.1.clone()), || {
-            crate::functions::check_failures(|| {
+            check_failures(|| {
                 let mut of_start = Vec::new();
                 for &sid in shapes {
                     if self.is_focus(sid, start)? {
@@ -237,50 +267,66 @@ impl Derived<'_> {
         // Most property shapes belong to a node shape with a class. To look at `node` alone is
         // then enough. Other shapes need all focus nodes.
         let mut all_needed = false;
-        let mut seen = FxHashSet::default();
-        let mut todo = vec![sid];
-        while let Some(id) = todo.pop() {
-            if !seen.insert(id) || !self.is_active(id, node) {
-                continue;
-            }
-            let shape = &self.model.shapes[id];
-            if shape.node.is_named_node() && self.view.contains(node, &sh("shape"), &shape.node) {
-                return Ok(true);
-            }
-            for target in &shape.targets {
-                let found = match target {
-                    Target::Node(n) => n == node,
-                    Target::Class(c) | Target::ImplicitClass(c) => {
-                        self.view.is_instance_of(node, c)
-                    }
-                    Target::SubjectsOf(p) => self.view.object(node, p).is_some(),
-                    Target::ObjectsOf(p) => !self.view.subjects(p, node).is_empty(),
-                    Target::Sparql(_) | Target::Where(_) => {
-                        all_needed = true;
-                        false
-                    }
-                };
-                if found {
-                    return Ok(true);
-                }
+        let mut targeted = Vec::new();
+        let mut children: FxHashMap<usize, Vec<Link>> = FxHashMap::default();
+        let mut above = vec![sid];
+        children.insert(sid, Vec::new());
+        while let Some(id) = above.pop() {
+            match self.is_target(id, node) {
+                Some(true) => targeted.push(id),
+                Some(false) => {}
+                None => all_needed = true,
             }
             for &link in &self.model.derivations.links[id] {
                 let of_focus = self.model.shapes[link.parent].path.is_none();
                 if link.nodes == Nodes::Focus || link.nodes == Nodes::Values && of_focus {
-                    if self.is_used(link, node) {
-                        todo.push(link.parent);
-                    }
+                    let links = children.entry(link.parent).or_insert_with(|| {
+                        above.push(link.parent);
+                        Vec::new()
+                    });
+                    links.push(link);
                 } else {
                     all_needed = true;
                 }
             }
         }
-        Ok(all_needed && self.foci(sid)?.contains(node))
+        let targeted = targeted.into_iter().map(|id| (id, node.clone(), false));
+        let mut found = Foci::default();
+        self.follow(sid, &children, targeted.collect(), &mut found)?;
+        if all_needed && !found.nodes.contains(node) {
+            return self.foci(sid)?.contains(node);
+        }
+        found.contains(node)
+    }
+
+    /// Whether `node` is a target of the shape. `None` if that takes all of its targets.
+    fn is_target(&self, sid: usize, node: &Term) -> Option<bool> {
+        let shape = &self.model.shapes[sid];
+        if shape.node.is_named_node() && self.view.contains(node, &sh("shape"), &shape.node) {
+            return Some(true);
+        }
+        let mut all_needed = false;
+        for target in &shape.targets {
+            let found = match target {
+                Target::Node(n) => n == node,
+                Target::Class(c) | Target::ImplicitClass(c) => self.view.is_instance_of(node, c),
+                Target::SubjectsOf(p) => self.view.object(node, p).is_some(),
+                Target::ObjectsOf(p) => !self.view.subjects(p, node).is_empty(),
+                Target::Sparql(_) | Target::Where(_) => {
+                    all_needed = true;
+                    false
+                }
+            };
+            if found {
+                return Some(true);
+            }
+        }
+        (!all_needed).then_some(false)
     }
 
     /// The focus nodes of the shape `sid`: its targets, and the nodes that other shapes check
     /// against it, starting from their own focus nodes.
-    pub(crate) fn foci(&self, sid: usize) -> Result<Arc<FxHashSet<Term>>, String> {
+    pub(crate) fn foci(&self, sid: usize) -> Result<Arc<Foci>, String> {
         if let Some(foci) = self.memo(|found| found.foci.get(&sid).cloned()) {
             return Ok(foci);
         }
@@ -289,7 +335,7 @@ impl Derived<'_> {
         Ok(foci)
     }
 
-    fn find_foci(&self, sid: usize) -> Result<FxHashSet<Term>, String> {
+    fn find_foci(&self, sid: usize) -> Result<Foci, String> {
         // The links between the shapes that lead to this one, by the parent.
         let mut children: FxHashMap<usize, Vec<Link>> = FxHashMap::default();
         let mut shapes = vec![sid];
@@ -303,42 +349,76 @@ impl Derived<'_> {
                 links.push(link);
             }
         }
-        let limits = crate::functions::limits();
-        let mut foci = FxHashSet::default();
-        let mut seen = FxHashSet::default();
+        let mut foci = Foci::default();
         let mut todo = Vec::new();
         for &id in children.keys() {
-            todo.extend(self.target_nodes(id).into_iter().map(|node| (id, node)));
+            let (nodes, failures) = capture_failures(|| self.target_nodes(id));
+            foci.incomplete |= !failures.is_empty();
+            todo.extend(nodes.into_iter().map(|node| (id, node, false)));
         }
-        while let Some((id, node)) = todo.pop() {
+        self.follow(sid, &children, todo, &mut foci)?;
+        Ok(foci)
+    }
+
+    /// Adds the focus nodes of the shape `sid` that `todo` leads to: focus nodes of `sid` and
+    /// of the shapes above it, and whether an expression has failed on the way there.
+    /// `children` are the links between these shapes, by the parent. An expression that
+    /// deactivates a shape or a constraint is evaluated for a focus node only.
+    fn follow(
+        &self,
+        sid: usize,
+        children: &FxHashMap<usize, Vec<Link>>,
+        mut todo: Vec<(usize, Term, bool)>,
+        foci: &mut Foci,
+    ) -> Result<(), String> {
+        let limits = crate::functions::limits();
+        let mut seen = FxHashSet::default();
+        while let Some((id, node, failed)) = todo.pop() {
             if limits.stopped(seen.len()) {
                 return Err("Rule evaluation stopped".into());
             }
-            if !seen.insert((id, node.clone())) || !self.is_active(id, &node) {
+            if !seen.insert((id, node.clone(), failed)) {
+                continue;
+            }
+            let (active, failures) = capture_failures(|| self.is_active(id, &node));
+            let failed = failed || !failures.is_empty();
+            if !active && failures.is_empty() {
                 continue;
             }
             if id == sid {
-                foci.insert(node.clone());
+                let found = if failed {
+                    &mut foci.failed
+                } else {
+                    &mut foci.nodes
+                };
+                found.insert(node.clone());
             }
             let mut values = None;
             for &link in &children[&id] {
-                if !self.is_used(link, &node) {
+                let (used, failures) = capture_failures(|| self.is_used(link, &node));
+                let failed = failed || !failures.is_empty();
+                if !used && failures.is_empty() {
                     continue;
                 }
                 if link.nodes == Nodes::Focus {
-                    todo.push((link.child, node.clone()));
+                    todo.push((link.child, node.clone(), failed));
                     continue;
                 }
-                let values = values.get_or_insert_with(|| self.value_nodes(id, &node));
+                let values = values.get_or_insert_with(|| {
+                    let (values, failures) = capture_failures(|| self.value_nodes(id, &node));
+                    foci.incomplete |= !failures.is_empty();
+                    values
+                });
                 if link.nodes == Nodes::Members {
                     let members = values.iter().flat_map(|list| self.view.list(list));
-                    todo.extend(members.map(|member| (link.child, member)));
+                    todo.extend(members.map(|member| (link.child, member, failed)));
                 } else {
-                    todo.extend(values.iter().map(|value| (link.child, value.clone())));
+                    let values = values.iter().cloned();
+                    todo.extend(values.map(|value| (link.child, value, failed)));
                 }
             }
         }
-        Ok(foci)
+        Ok(())
     }
 
     fn value_nodes(&self, sid: usize, focus: &Term) -> Vec<Term> {

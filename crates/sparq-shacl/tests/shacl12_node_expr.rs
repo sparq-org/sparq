@@ -921,6 +921,11 @@ fn parameters_of_the_wrong_type_are_refused() {
         (order.into(), vec![1, 3, 5]),
         (format!("{order}; shnex:desc false"), vec![1, 3, 5]),
         (format!("{order}; shnex:desc true"), vec![5, 3, 1]),
+        // Another term than `true`.
+        (
+            format!("{order}; shnex:desc \"1\"^^xsd:boolean"),
+            vec![1, 3, 5],
+        ),
     ] {
         let expr = format!("[{nodes}; {expr}]");
         assert_eq!(eval(&expr).unwrap(), ints(&expected), "{expr}");

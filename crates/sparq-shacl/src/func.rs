@@ -7,7 +7,6 @@ use crate::model::{sh, ShapesModel};
 use crate::parameters::local_name;
 use crate::report::SeverityPolicy;
 use crate::view::{dedup, GraphView};
-use oxrdf::vocab::xsd;
 use oxrdf::{Literal, NamedNode, Term};
 use sparq_substrate::numeric::{ArithOp, Dec, Num};
 
@@ -421,16 +420,9 @@ fn inline_or_named_shape(model: &ShapesModel, shape_term: &Term) -> Option<usize
     model.by_node(shape_term)
 }
 
-/// The value of an `xsd:boolean` literal.
+/// Whether an `xsd:boolean` literal is `true`.
 fn parse_bool(term: &Term) -> Option<bool> {
-    match term {
-        Term::Literal(l) if l.datatype() == xsd::BOOLEAN => match l.value().trim() {
-            "true" | "1" => Some(true),
-            "false" | "0" => Some(false),
-            _ => None,
-        },
-        _ => None,
-    }
+    crate::parameters::is_boolean(term).then(|| crate::parameters::is_true(term))
 }
 
 /// The value of an integer literal that is not negative.

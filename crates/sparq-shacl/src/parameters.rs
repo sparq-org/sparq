@@ -55,6 +55,12 @@ pub(crate) fn is_boolean(o: &Term) -> bool {
         && matches!(l.value(), "true" | "false" | "1" | "0"))
 }
 
+/// Whether `o` is what the SHACL documents call `true`: the term `"true"^^xsd:boolean`.
+/// `"1"^^xsd:boolean` is another term.
+pub(crate) fn is_true(o: &Term) -> bool {
+    is_boolean(o) && matches!(o, Term::Literal(l) if l.value() == "true")
+}
+
 /// True when any `sh:optional` value reads as true.
 pub(crate) fn is_optional(g: &GraphView, declaration: &Term) -> bool {
     g.objects(declaration, &sh("optional"))

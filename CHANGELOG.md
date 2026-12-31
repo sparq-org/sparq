@@ -446,6 +446,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   derived value can use another, such as a price class that depends on a computed area. Before,
   it gave only the triples of the data. `sh:expectedPredicate` of a rule now finds the focus
   nodes that a shape reaches through `sh:node`, `sh:and` and the like too, not only `sh:property`.
+  An expression that can't be evaluated for one node leaves the path values of the others alone.
+- **sparq-shacl:** an expression for `sh:deactivated` that gives `"1"^^xsd:boolean` no longer
+  deactivates its shape or constraint: SHACL asks for `true`, which is `"true"^^xsd:boolean`. The
+  same holds for `sh:deactivated` and `sh:runOnce` of a rule, `shnex:desc` and `sh:keyParameter`.
 - **sparq-jsonld:** compaction and framing keep JSON literals as they are, also
   arrays, `null` and those that contain framing keywords, and no longer put another
   value under a `@json` or `@list` term that would read it differently. A term named

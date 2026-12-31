@@ -321,6 +321,77 @@ fn a_failed_expression_is_a_failure() {
     assert_eq!(p(&data, &shapes, "d").unwrap(), ["5"]);
 }
 
+/// What fails for one node says nothing about the others. For a node with two ways to the
+/// shape, one of them is enough.
+#[test]
+fn a_failure_for_another_node_does_not_matter() {
+    // This has one value for `ex:a`, and it fails for `ex:d` with its two.
+    let data = "ex:a ex:off false . ex:d ex:off false , true .";
+    let data = graph(&format!("{DATA} {data}"));
+    let off = "sh:deactivated [ sparql:logical-and ( [ shnex:pathValues ex:off ] true ) ]";
+    let bad = "[ sparql:plus ( 1 ex:x ) ]";
+    let result = |shapes: &str, node: &str| {
+        let shapes = graph(&format!(
+            "{shapes} {VALUE} ex:E ex:is [ shnex:pathValues ex:p ] ."
+        ));
+        p(&data, &shapes, node).map_or("fails".into(), |nodes| nodes.join(" "))
+    };
+    let class = "sh:targetClass ex:T";
+    let query = "sh:targetNode [ sh:select 'SELECT ?x { ?x a <urn:ex:T> }' ]";
+    for (shapes, a, b, d) in [
+        // A shape is only deactivated for its focus nodes. For `ex:b` this would fail.
+        (format!("ex:P {off} ; {class} ."), "1", "", "fails"),
+        (format!("ex:P {off} ; {query} ."), "1", "", "fails"),
+        (
+            format!("ex:P {off} . ex:S {class} ; sh:property ex:P ."),
+            "1",
+            "",
+            "fails",
+        ),
+        (
+            format!("ex:S {off} ; {query} ; sh:property ex:P ."),
+            "1",
+            "",
+            "fails",
+        ),
+        (
+            format!("ex:S {class} ; sh:property ex:P {{| {off} |}} ."),
+            "1",
+            "",
+            "fails",
+        ),
+        (
+            format!("ex:S {off} ; {query} ; sh:property ex:P . ex:P sh:targetNode ex:d ."),
+            "1",
+            "",
+            "1 5",
+        ),
+        // The start of a path is one of the values of another.
+        (
+            format!("ex:S {off} ; {class} ; sh:property [ sh:path ex:link ; sh:node ex:P ] ."),
+            "",
+            "1",
+            "5",
+        ),
+        // Values that can't be computed could be any node, but not one that is found anyway.
+        (
+            format!("ex:P sh:targetNode {bad} , ex:a ."),
+            "1",
+            "fails",
+            "fails",
+        ),
+        (
+            format!("ex:S {class} ; sh:property [ sh:path ex:x ; sh:values {bad} ; sh:node ex:P ] . ex:P {query} ."),
+            "1",
+            "fails",
+            "1 5",
+        ),
+    ] {
+        let found = ["a", "b", "d"].map(|node| result(&shapes, node));
+        assert_eq!(found, [a, b, d], "{shapes}");
+    }
+}
+
 #[test]
 fn a_constraint_and_a_rule_read_derived_values() {
     let data = graph("ex:big a ex:Box ; ex:w 9 ; ex:h 9 . ex:small a ex:Box ; ex:w 2 ; ex:h 3 .");

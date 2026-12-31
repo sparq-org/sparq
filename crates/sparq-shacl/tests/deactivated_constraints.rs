@@ -95,6 +95,24 @@ fn a_constant_decides_for_all_focus_nodes() {
     }
 }
 
+/// The text calls `"true"^^xsd:boolean` `true`, and `"1"^^xsd:boolean` is another term. It is so
+/// for a constant and for the output of an expression.
+#[test]
+fn only_true_itself_deactivates() {
+    let one = r#""1"^^xsd:boolean"#;
+    for value in [
+        one.to_owned(),
+        format!("[ shnex:if true ; shnex:then {one} ]"),
+    ] {
+        for shapes in forms(&value) {
+            assert_eq!(checked(&shapes).0, ["both", "off", "on"], "{shapes}");
+        }
+        let shape =
+            format!("ex:S {TARGETS} ; sh:path ex:p ; sh:maxCount 0 ; sh:deactivated {value} .");
+        assert_eq!(checked(&shape).0, ["both", "off", "on"], "{shape}");
+    }
+}
+
 /// Only one annotation of a statement can have `sh:deactivated`. With more, one `true` is
 /// enough, and that is on record.
 #[test]

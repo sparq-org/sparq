@@ -294,9 +294,7 @@ pub(crate) fn conditions_met(
 
 /// Whether `output`, the nodes of a `sh:deactivated` expression, is `true` alone.
 pub(crate) fn is_deactivating(output: &[Term]) -> bool {
-    matches!(output, [Term::Literal(l)]
-        if l.datatype().as_str() == "http://www.w3.org/2001/XMLSchema#boolean"
-            && matches!(l.value(), "true" | "1"))
+    matches!(output, [node] if crate::parameters::is_true(node))
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]

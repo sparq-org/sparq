@@ -164,12 +164,15 @@ pub(crate) fn capture_failures<T>(f: impl FnOnce() -> T) -> (T, Vec<Term>) {
     (result, failures)
 }
 
+/// Why a computation fails that needs one of the recorded failures.
+pub(crate) const FAILED: &str = "Shape validation failed";
+
 pub(crate) fn check_failures<T>(f: impl FnOnce() -> T) -> Result<T, String> {
     let (result, failures) = capture_failures(f);
     if failures.is_empty() {
         Ok(result)
     } else {
-        Err("Shape validation failed".into())
+        Err(FAILED.into())
     }
 }
 

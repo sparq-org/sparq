@@ -7,7 +7,7 @@
 use crate::derived::Derived;
 use crate::model::{sh, ComponentDef, ShapesModel};
 use crate::node_expr::{parse_node_expr, NodeExpr};
-use crate::parameters::local_name;
+use crate::parameters::{is_optional, is_true, local_name};
 use crate::report::SeverityPolicy;
 use crate::rules::{expand_graph, Inference, MAX_ITERATIONS};
 use crate::view::GraphView;
@@ -28,8 +28,8 @@ fn iri(s: &str) -> Term {
 fn typed(g: &GraphView, n: &Term, local: &str) -> bool {
     g.is_instance_of(n, &iri(&sh(local)))
 }
-fn boolean(g: &GraphView, n: &Term, local: &str) -> bool {
-    matches!(g.object(n, &sh(local)), Some(Term::Literal(l)) if l.datatype().as_str() == "http://www.w3.org/2001/XMLSchema#boolean" && matches!(l.value(), "true" | "1"))
+fn is_set(g: &GraphView, n: &Term, local: &str) -> bool {
+    g.object(n, &sh(local)).as_ref().is_some_and(is_true)
 }
 fn number(g: &GraphView, n: &Term, local: &str) -> Result<String, String> {
     match g.object(n, &sh(local)) {
@@ -162,7 +162,7 @@ fn parse(shapes: &Graph, model: &mut ShapesModel, nodes: Vec<Term>) -> Result<Ve
         if g.objects(&node, &sh("deactivated")).len() > 1 {
             return Err(format!("Multiple sh:deactivated values on {node}"));
         }
-        if boolean(&g, &node, "deactivated") {
+        if is_set(&g, &node, "deactivated") {
             continue;
         }
         for local in [
@@ -218,7 +218,7 @@ fn parse(shapes: &Graph, model: &mut ShapesModel, nodes: Vec<Term>) -> Result<Ve
         rules.push(Rule {
             layer: number(&g, &node, "layer")?,
             order: number(&g, &node, "order")?,
-            once: boolean(&g, &node, "runOnce"),
+            once: is_set(&g, &node, "runOnce"),
             expected: g.objects(&node, &sh("expectedPredicate")),
             node,
             owners,
@@ -272,7 +272,7 @@ fn sparql_kind(
             names.push(name.clone());
             let values = g.objects(node, path.as_str());
             if values.is_empty() {
-                if !boolean(g, &p, "optional") {
+                if !is_optional(g, &p) {
                     return Err(format!("Missing parameter {path} on {node}"));
                 }
                 continue;
@@ -568,7 +568,7 @@ fn derive(data: &Graph, model: &ShapesModel, rules: &[Rule]) -> Result<Vec<Tripl
         };
         let shapes = model.derivations.by_predicate.get(path.as_str());
         for &sid in shapes.into_iter().flatten() {
-            for focus in derived.foci(sid)?.iter() {
+            for focus in derived.foci(sid)?.all()? {
                 if limits.stopped(out.len()) {
                     return Err("Rule evaluation stopped".into());
                 }

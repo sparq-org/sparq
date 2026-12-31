@@ -246,7 +246,7 @@ pub(super) fn conforms(
     severity: SeverityPolicy,
 ) -> Result<bool, String> {
     if model.has_unreliable_shapes() {
-        return Err("Shape validation failed".into());
+        return Err(crate::functions::FAILED.into());
     }
     crate::functions::check_failures(|| {
         crate::eval::conforms_node(graph, model, shape, node, severity)
