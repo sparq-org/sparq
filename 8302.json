@@ -1,0 +1,14 @@
+{
+ "pr": 8302,
+ "sha": "47b45400fd9df27caa06cc39d05495394159ab70",
+ "title": "ci(merge): test up to ten queued pull requests together",
+ "message": "",
+ "thread": "cmsg_01SxfworQBfyevnJT75QXMSGFcdXWassgvMbi3iYi4z9Ni",
+ "joined": "2026-12-31T03:30:32.331096+00:00",
+ "hold_from": "2026-12-31T03:30:32.331096+00:00",
+ "reruns": 0,
+ "built_with": "",
+ "fixes_main": "",
+ "note": "",
+ "side_check_ok": ""
+}
