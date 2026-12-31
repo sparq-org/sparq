@@ -9,9 +9,9 @@
  "reruns": 2,
  "built_with": "",
  "fixes_main": "",
- "note": "waits for #7962, which is before it: both change crates/sparq-reason/",
+ "note": "NOT MERGED #8003: could not verify the PR: Command '['gh', 'api', 'repos/sparq-org/sparq/pulls/8003/ccr/review_threads?per_page=100&page=1']' returned non-zero exit status 1. gh: Not Found (HTTP 404)",
  "side_check_ok": "",
- "state": "waiting",
+ "state": "stuck",
  "requested": [
   52655931790,
   2
