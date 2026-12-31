@@ -1,15 +1,14 @@
 {
  "pr": 8303,
- "sha": "44a04546ddb3798a05a3da993e7f51a606f8b2cd",
+ "sha": "9fe97ef9cce7f5307253b2745706bed7a75a13b3",
  "title": "feat(server): full-text search in queries",
  "message": "",
  "thread": "cmsg_01SxfworQBfyevnJT75QXMSGNDRnoou2gtdF51g3ZaPv6U",
  "joined": "2026-12-31T03:30:46.480306+00:00",
- "hold_from": "2026-12-31T03:30:46.480306+00:00",
+ "hold_from": "2026-12-31T05:08:38.742646+00:00",
  "reruns": 0,
  "built_with": "",
  "fixes_main": "",
- "note": "waiting for ci-fast to finish",
- "side_check_ok": "",
- "state": "waiting"
+ "note": "",
+ "side_check_ok": ""
 }
