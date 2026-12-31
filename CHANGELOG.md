@@ -338,6 +338,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **sparq-zk-answers:** a sorted range opening that fixes or bounds the object now returns `Rejection::IndexedRangeObjectKeys`
   before compilation, because its circuit can be too large to prove reliably (#7995).
 
+- **sparq-reason (feature `d-entail`):** `materialize_d` gives a literal its type also when it
+  stands only inside a triple term, as RDF 1.2 Semantics asks, and `rdf:dirLangString` is
+  always a recognized datatype. The conformance runner now judges entailment with triple
+  terms, `rdf:JSON` values, base directions and the bounds of the XSD integer types, and
+  all W3C tests for RDF 1.2 Semantics pass (#4722).
 - **sparq-reason (N3):** `log:notEqualTo` no longer holds between a universal variable of
   the document and a term that one of its values equals. A rule filtered by it could
   conclude a universal statement that also covered the excluded value. Such a filter is

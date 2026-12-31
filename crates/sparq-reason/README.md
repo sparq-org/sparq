@@ -43,7 +43,7 @@ let g = Graph::from_parts(dict, triples);
   recognized 30-XSD-datatype map (string/normalizedString/token + the
   language/Name/NCName/NMTOKEN pattern-restricted types, boolean, 13 integer types, decimal,
   double, float, date/dateTime/dateTimeStamp, anyURI, hexBinary/base64Binary; plus always-on
-  `rdf:langString`) with **correct typed value-space equality** (`"1"^^xsd:integer` =
+  `rdf:langString` and `rdf:dirLangString`) with **correct typed value-space equality** (`"1"^^xsd:integer` =
   `"1.0"^^xsd:decimal`, never f64). Fail-closed: unmapped datatypes/facet-invalid literals
   rejected; `xsd:time`, durations, XML datatypes deferred.
 - **Notation3** — `{ … } => { … }` rules with EYE-validated builtins and shared exact

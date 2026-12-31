@@ -16,6 +16,7 @@
 //! scoreboard: pass / fail / documented divergence / out-of-scope-with-reason).
 
 pub mod entail;
+mod json_value;
 // The optional Direct arm checks both profile tag directions on the full
 // OWL 2 model and uses DirectChecker for consistency and entailment.
 // tests/dl_suite.rs gates these lanes separately from the inference binary.

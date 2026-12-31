@@ -17,7 +17,7 @@ use std::path::PathBuf;
 // Measured passing counts; XML floors apply with the shipping parser enabled.
 const RDF12_XML_FLOOR: usize = 29;
 const RDF11_XML_FLOOR: usize = 164;
-const RDF12_SEMANTICS_FLOOR: usize = 14;
+const RDF12_SEMANTICS_FLOOR: usize = 29;
 const RDF11_TURTLE_FLOOR: usize = 313;
 const RDF11_SEMANTICS_FLOOR: usize = 48;
 const N3_REASONER_FLOOR: usize = 83;
