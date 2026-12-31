@@ -990,6 +990,8 @@ mod tests {
 
     fn check(inbox: &Inbox) {
         assert_eq!(inbox.bytes, inbox.recount());
+        // One commit may be larger, or it would never get through.
+        assert!(inbox.bytes <= inbox.max_bytes || inbox.ready.len() == 1);
         assert!(inbox.bytes <= inbox.max_bytes.max(inbox.ready_cost));
         assert_eq!(inbox.order.len() + inbox.locked.len(), inbox.wanted.len());
         for (turn, id) in &inbox.order {
@@ -1138,6 +1140,120 @@ mod tests {
             assert_eq!(inbox.bytes, size_of(&commit.blocks[0]));
             check(&inbox);
         }
+    }
+
+    /// Beside the blocks, each link is kept in the block that was read and in the list of
+    /// what is missing or found.
+    #[test]
+    fn links_count_as_much_as_they_take() {
+        use std::mem::size_of;
+        const LINKS: usize = 300;
+        let operation = seal(ObjectKind::Operation, &[7; LINKS], 1);
+        let commit = seal(ObjectKind::Commit, &record(&operation, 0), 4096);
+        let mut inbox = inbox(1 << 30);
+        inbox.want(commit.commit_id().unwrap());
+        let (last, others) = operation.blocks.split_last().unwrap();
+        let beside = |inbox: &Inbox| {
+            let blocks = inbox.blocks.values().map(|b| b.envelope.ciphertext.len());
+            inbox.bytes - blocks.sum::<usize>()
+        };
+        for block in commit.blocks.iter().chain(&others[..1]) {
+            inbox.add_block(&block.encode()).unwrap();
+        }
+        let link = size_of::<(crate::object::ChildLink, u64)>();
+        let root = &inbox.blocks[&others[0].digest()];
+        assert!(root.cost - root.envelope.ciphertext.len() >= LINKS * link);
+        assert!(beside(&inbox) >= 2 * LINKS * link, "missing");
+        for block in &others[1..] {
+            inbox.add_block(&block.encode()).unwrap();
+        }
+        let found = link + size_of::<Digest>() + size_of::<Block>();
+        assert!(beside(&inbox) >= LINKS * found, "found");
+        // Nor is it far more, or little would fit.
+        assert!(beside(&inbox) <= 2000 * LINKS);
+        inbox.add_block(&last.encode()).unwrap();
+        assert_eq!(inbox.take_ready().len(), 1);
+    }
+
+    /// Too low an estimate fetches what has to be dropped again, and too high a one waits
+    /// for no reason.
+    #[test]
+    fn what_is_left_of_an_object_is_at_least_its_plaintext_and_its_blocks() {
+        let cases = [
+            (10_000, 4000, vec![10_000, 6000, 2000]),
+            (3, 1, [3, 2, 1].map(|n| n * SMALLEST_BLOCK).to_vec()),
+        ];
+        for (len, chunk_size, expected) in cases {
+            let operation = seal(ObjectKind::Operation, &vec![7; len], chunk_size);
+            let commit = seal(ObjectKind::Commit, &record(&operation, 0), 4096);
+            let mut inbox = inbox(1 << 30);
+            inbox.want(commit.commit_id().unwrap());
+            for block in encoded(&commit.blocks) {
+                inbox.add_block(&block).unwrap();
+            }
+            let left = |inbox: &Inbox| inbox.operations.values().next().unwrap().object.left();
+            assert_eq!(
+                left(&inbox),
+                2 * SMALLEST_BLOCK,
+                "the root and what it names"
+            );
+            for (block, expected) in operation.blocks.iter().zip(expected) {
+                inbox.add_block(&block.encode()).unwrap();
+                assert_eq!(left(&inbox), expected);
+            }
+            // What a block took is not much more, if it is one of the smallest.
+            let took = inbox.blocks[&operation.blocks[1].digest()].cost;
+            let about = SMALLEST_BLOCK..SMALLEST_BLOCK + 100;
+            assert!(chunk_size > 1 || about.contains(&took), "{took}");
+        }
+    }
+
+    /// Five commits, each with four leaves of 4 KiB of which the last did not arrive, and
+    /// before them some of which nothing did.
+    fn incomplete(max_bytes: usize, empty: u8) -> (Inbox, Vec<CommitId>) {
+        let mut inbox = inbox(max_bytes);
+        (0..empty).for_each(|n| inbox.want(CommitId([n; 32])));
+        let commits = (0..5).map(|n| {
+            let operation = seal(ObjectKind::Operation, &[n; 16_000], 4096 - 4);
+            let commit = seal(ObjectKind::Commit, &record(&operation, 0), 4096);
+            let id = commit.commit_id().unwrap();
+            inbox.want(id);
+            let (_, first) = operation.blocks.split_last().unwrap();
+            for block in encoded(commit.blocks.iter().chain(first)) {
+                inbox.add_block(&block).unwrap();
+            }
+            id
+        });
+        let commits = commits.collect();
+        (inbox, commits)
+    }
+
+    /// What is asked for next is as much as fitted when there was too much.
+    #[test]
+    fn an_inbox_remembers_how_many_commits_fitted() {
+        for empty in [0, 2] {
+            let (inbox, commits) = incomplete(170_000, empty);
+            // Three of them stay below three quarters of the limit.
+            let kept = |id| !inbox.wanted[id].object.found().is_empty();
+            assert_eq!(
+                commits.iter().map(kept).collect::<Vec<_>>(),
+                [true, true, true, false, false]
+            );
+            assert_eq!(inbox.fitting, 3 + usize::from(empty));
+        }
+    }
+
+    /// Half of the limit is for the commits that are asked for: for what is here of them and
+    /// for what is still to come.
+    #[test]
+    fn an_inbox_asks_for_what_is_likely_to_fit() {
+        let (inbox, commits) = incomplete(200_000, 0);
+        assert_eq!((inbox.fitting, commits.len()), (usize::MAX, 5));
+        assert_eq!(inbox.first(), commits[..2]);
+        // Nothing is known of these. A commit and its operation have two blocks each,
+        // so four take too much.
+        let (inbox, _) = incomplete(2 * 13 * SMALLEST_BLOCK, 5);
+        assert_eq!(inbox.first().len(), 3);
     }
 
     /// What was read of a commit counts, too, not only its blocks.
