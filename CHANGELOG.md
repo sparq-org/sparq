@@ -30,6 +30,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `GeoIndex::build_with_predicates` lets layers keep their own serialization
   predicates. Existing providers can decline the new operation by default (#2756).
 
+- **`LOAD <http://…>`** and `https://` in updates, for builds with the feature `load-http` of
+  `sparq-engine` or `sparq-server`, which is off by default. Only hosts that the caller names can
+  be reached (`with_load_http` in Rust, `--load-allow` for the server), with the address checks of
+  `SERVICE`. The size of the documents and the time are limited (#8083).
+
 - **OWL 2 QL query rewriting** is available in workspace builds of `sparq-cli` with
   `--features ql`. Use `query <file> <format> --reason ql '<sparql>'` for conjunctive
   SELECT and ASK queries, including unions. The CLI checks consistency and runs the
