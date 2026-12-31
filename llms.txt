@@ -33,5 +33,5 @@ This file is an orientation hint for LLMs and coding agents — not a registry. 
 
 ## Optional
 
-- [research/ARCHITECTURE.md](research/ARCHITECTURE.md): design blueprint.
+- [research/ARCHITECTURE.md](research/ARCHITECTURE.md): how the store and the query engine work.
 - [.claude-plugin/](.claude-plugin/): Claude Code plugin packaging of the skills (`/plugin marketplace add sparq-org/sparq` then `/plugin install sparq@sparq-tools`).

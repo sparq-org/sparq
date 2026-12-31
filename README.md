@@ -225,7 +225,7 @@ See [`AGENTS.md`](AGENTS.md) for the full crate map and what each one does.
   the router pointing at the per-surface usage skill (Rust, CLI, HTTP, Python, JS/WASM, plus
   reasoning, SHACL, full-text, vector, GeoSPARQL, RSP-QL, ZK query proofs). In Claude Code:
   `/plugin marketplace add sparq-org/sparq` then `/plugin install sparq@sparq-tools`.
-- **Design** — [`research/ARCHITECTURE.md`](research/ARCHITECTURE.md) (blueprint),
+- **Design** — [`research/ARCHITECTURE.md`](research/ARCHITECTURE.md) (how the code works),
   [`research/roadmap.md`](research/roadmap.md) and its
   [completion audit](research/roadmap-completion-audit.md). The `research/` tree holds the design
   notes and measured verdicts for the engine internals.
