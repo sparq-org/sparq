@@ -217,11 +217,11 @@ mod gated {
         ),
         (
             "New-Feature-SelfRestriction-002",
-            "PERMANENT — conclusion types individual Peter into an owl:hasSelf restriction (the \
-             CONVERSE of CR-Self-1: a raw self-loop forces ∃r.Self class membership); the realiser \
-             handles the forward direction (hasSelf restriction → self-loop, sq-pbz04.2.6) but not \
-             the reverse nominal readoff that adds a ClassAssertion for the anonymous hasSelf class \
-             (documented sq-pbz04.2.6 follow-up)",
+            "PERMANENT — conclusion types individual Peter into an ANONYMOUS owl:hasSelf \
+             restriction. The classifier derives it: CRs3 reads the self-loop `Peter likes Peter` \
+             off as ∃likes.Self ∈ S({Peter}). But the realiser's rdf:type rows name classes only, \
+             so no output triple matches the blank node of the conclusion (an output-vocabulary \
+             gap, as in the cases with other anonymous classes)",
         ),
         (
             "WebOnt-equivalentProperty-001",
