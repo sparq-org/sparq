@@ -144,6 +144,7 @@ export function RspPlayground() {
       const closed = parseClosedWindows(handle.push(r.s, r.p, r.o, r.ts));
       setWindows((prev) => [...prev, ...closed]);
       setLateDropped(handle.lateDropped());
+      setFlushed(false); // The reading may have opened a window.
       setCursor((c) => c + 1);
       setError(null);
     } catch (e) {
@@ -191,7 +192,6 @@ export function RspPlayground() {
     }
   }, [handle, flushed]);
 
-  const tumbling = step >= range;
   const remaining = example.readings.length - cursor;
   const done = cursor >= example.readings.length;
 
@@ -245,7 +245,13 @@ export function RspPlayground() {
           <WindowSlider
             id="rsp-step"
             label="STEP"
-            help={tumbling ? "≥ RANGE ⇒ tumbling" : "< RANGE ⇒ sliding"}
+            help={
+              step === range
+                ? "= RANGE ⇒ tumbling"
+                : step < range
+                  ? "< RANGE ⇒ sliding"
+                  : "> RANGE ⇒ gaps between windows"
+            }
             value={step}
             min={5}
             max={120}

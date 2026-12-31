@@ -72,6 +72,26 @@ test("reportSummary reflects conformance and violation count", () => {
   );
 });
 
+test("reportSummary counts results of another severity apart", () => {
+  const report = (...severities) => ({
+    conforms: false,
+    results: severities.map((severity) => ({ severity })),
+  });
+  const SH = "http://www.w3.org/ns/shacl#";
+  assert.equal(
+    reportSummary(report(`${SH}Info`, `${SH}Violation`, `${SH}Warning`, `${SH}Violation`)),
+    "Does not conform — 4 results (2 violations, 1 warning, 1 info).",
+  );
+  assert.equal(
+    reportSummary(report(`${SH}Warning`)),
+    "Does not conform — 1 result (1 warning).",
+  );
+  assert.equal(
+    reportSummary(report(`${SH}Violation`, "http://ex/Critical")),
+    "Does not conform — 2 results (1 violation, 1 other).",
+  );
+});
+
 test("reportToTurtle emits a conforming sh:ValidationReport with no results", () => {
   const ttl = reportToTurtle(CONFORMS);
   assert.match(ttl, /a sh:ValidationReport/);
@@ -169,4 +189,14 @@ test("reportToTurtle: an IRI that cannot be written as-is is refused", () => {
       /N-Triples IRI cannot hold/,
     );
   }
+});
+
+test("an empty result message survives alongside a result with no message", () => {
+  const result = DATATYPE_VIOLATION.results[0];
+  const ttl = reportToTurtle({ conforms: false, results: [
+    { ...result, message: "" }, { ...result, message: null, path: null, value: null },
+  ] });
+  assert.match(ttl, /sh:resultMessage ""\n  \] ;\n  sh:result \[/);
+  assert.equal(ttl.match(/sh:resultMessage/g).length, 1);
+  assert.match(ttl, /sh:sourceShape _:b0\n  \] \.\n$/);
 });

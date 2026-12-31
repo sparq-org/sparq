@@ -53,3 +53,26 @@ export function readRows(scope: Locator): Promise<string[][]> {
 export async function expectRows(scope: Locator, expected: string[][]): Promise<void> {
   await expect.poll(() => readRows(scope)).toEqual(expected);
 }
+
+/**
+ * Hold back the engine of every page opened from now on, and return the function that lets it load.
+ * What a demo was asked in between is answered late. Needs `serviceWorkers: "block"`.
+ */
+export async function holdEngine(page: Page): Promise<() => void> {
+  let release!: () => void;
+  const released = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  await page.route("**/*.wasm", async (route) => {
+    await released;
+    await route.fallback();
+  });
+  return release;
+}
+
+/** Wait until the page has drawn what the work before this call changed. */
+export async function settled(page: Page): Promise<void> {
+  await page.evaluate(
+    () => new Promise((done) => requestAnimationFrame(() => requestAnimationFrame(done))),
+  );
+}

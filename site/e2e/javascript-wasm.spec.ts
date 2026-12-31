@@ -72,3 +72,26 @@ test("applyDelta() adds and removes exactly the quads it is given", async ({ pag
   await button(page, "Reset to seed").click();
   await expect(size(24)).toBeVisible();
 });
+
+test("a term that match() cannot read leaves no older answer beside the message", async ({
+  page,
+}) => {
+  await button(page, "all triples").click();
+  await button(page, "match()").click();
+  await expect(page.getByText("countQuads() = 24", { exact: true })).toBeVisible();
+  await expect(page.getByText("Showing the first 20 of 24 quads.")).toBeVisible();
+
+  await page.getByLabel("subject", { exact: true }).fill("not a term");
+  await button(page, "match()").click();
+  await expect(page.locator("pre").filter({ hasText: /term/i })).toBeVisible();
+  await expect(page.getByText(/^countQuads\(\) = /)).toHaveCount(0);
+  await expect(page.getByRole("table")).toHaveCount(0);
+});
+
+test("match() with a blank node that the store does not hold finds nothing", async ({ page }) => {
+  await button(page, "all triples").click();
+  await page.getByLabel("object", { exact: true }).fill("_:nobody");
+  await button(page, "match()").click();
+  await expect(page.getByText("countQuads() = 0", { exact: true })).toBeVisible();
+  await expect(page.getByText("No quads match this pattern.")).toBeVisible();
+});

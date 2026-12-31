@@ -97,8 +97,8 @@ fn parse_r2s(r2s: &str) -> Result<R2S, String> {
 }
 
 /// Reconstructs a `[Term; 3]` from three **Turtle**-syntax term strings by reusing
-/// `sparq-engine`'s exhaustively-tested Turtle parser: the three terms are assembled into one
-/// statement, parsed, and decoded back to terms. This bundle therefore owns NO term-parsing
+/// `sparq-engine`'s exhaustively-tested Turtle parser: each argument occupies its own
+/// statement in the same document. This bundle therefore owns NO term-parsing
 /// code of its own — the JS side hands the same lexical syntax the rest of sparq round-trips.
 ///
 /// Turtle (a superset of N-Triples) is chosen over N-Triples deliberately: it accepts the
@@ -108,20 +108,16 @@ fn parse_r2s(r2s: &str) -> Result<R2S, String> {
 /// streams sensor readings. (Turtle `@prefix`/`a` shorthands also work, but the JS side
 /// supplies absolute terms.)
 fn parse_triple(s: &str, p: &str, o: &str) -> Result<[Term; 3], String> {
-    // Assemble exactly one Turtle statement. A blank node / IRI / literal subject & object
-    // and an IRI predicate are all valid here; the parser rejects anything else.
-    let line = format!("{s} {p} {o} .\n");
-    let (dict, triples) = Graph::parse_to_triples(&line, "turtle")
+    // Give each term its own position. A comment cannot hide the next argument.
+    // One document keeps prefix declarations and blank node labels in scope.
+    let data = format!("{s}\n<urn:p> 0 .\n<urn:s> {p}\n0 .\n<urn:s> <urn:p> {o}\n.\n");
+    let (dict, triples) = Graph::parse_to_triples(&data, "turtle")
         .map_err(|e| format!("could not parse triple as Turtle ({s} {p} {o}): {e}"))?;
     match triples.as_slice() {
-        [[sid, pid, oid]] => Ok([dict.term(*sid), dict.term(*pid), dict.term(*oid)]),
-        // parse_to_triples succeeds only on a well-formed document; a single statement
-        // yields exactly one triple. Anything else (multiple statements smuggled in, or a
-        // predicate-object list) is a misuse of the per-element push API.
-        other => Err(format!(
-            "expected exactly one triple per push, got {} (do not pass multiple statements or predicate-object lists)",
-            other.len()
-        )),
+        [[sid, _, _], [_, pid, _], [_, _, oid]] => {
+            Ok([dict.term(*sid), dict.term(*pid), dict.term(*oid)])
+        }
+        _ => Err("expected exactly one Turtle term per argument".into()),
     }
 }
 
@@ -134,7 +130,12 @@ fn window_result_json(out: &mut String, w: &WindowResult) {
     out.push_str("{\"start\":");
     out.push_str(&w.start.to_string());
     out.push_str(",\"end\":");
-    out.push_str(&w.end.to_string());
+    // The start cannot exceed the latest timestamp. Adding the range can.
+    if w.end > 9_007_199_254_740_991 {
+        sparq_core::json::push_string(out, &w.end.to_string());
+    } else {
+        out.push_str(&w.end.to_string());
+    }
     out.push_str(",\"results\":");
     out.push_str(&sparq_engine::json::to_sparql_json_rows(&w.vars, &w.rows));
     out.push('}');
@@ -215,6 +216,7 @@ impl Rsp {
     /// Turtle-syntax strings: `<iri>`, the numeric shorthand `10` / `10.5`, `"str"`,
     /// `"hi"@en`, `"v"^^<…#decimal>`, `_:b`. Returns the windows this push CLOSED — a JSON
     /// ARRAY of `{"start","end","results"}` objects, oldest first, possibly empty (`[]`).
+    /// An `end` beyond the safe integer range is a decimal string.
     ///
     /// `ts` is a plain JS `Number` (sq-734a) — a whole logical timestamp in
     /// `[0, 2^53-1]` (see `u64_arg`); a fractional / negative / too-large `ts` is a clean
@@ -278,6 +280,22 @@ mod tests {
         assert_eq!(parse_r2s("ISTREAM").unwrap(), R2S::IStream);
         assert_eq!(parse_r2s("d").unwrap(), R2S::DStream);
         assert!(parse_r2s("nope").is_err());
+    }
+
+    #[test]
+    fn turtle_arguments_stay_separate() {
+        assert!(parse_triple(SENSOR, "<urn:p> 1 . #", "2").is_err());
+        assert!(parse_triple(SENSOR, "", "<urn:p> 2").is_err());
+        let [s, _, o] = parse_triple("_:a", READING, r#""a # b"@en"#).unwrap();
+        assert_eq!(s.to_string(), "_:a");
+        let [s, p, same] = parse_triple("@prefix ex: <urn:> . _:a", "ex:p", "_:a").unwrap();
+        assert_eq!(s, same);
+        assert_eq!(p.to_string(), "<urn:p>");
+        assert_eq!(o.to_string(), r#""a # b"@en"#);
+        // The same terms as the helper statements.
+        let [s, p, o] = parse_triple("<urn:s>", "<urn:p>", "0").unwrap();
+        assert_eq!((s.to_string(), p.to_string()), ("<urn:s>".into(), "<urn:p>".into()));
+        assert!(o.to_string().starts_with("\"0\""));
     }
 
     /// A single Turtle statement round-trips to a `[Term; 3]` whose object is the reading

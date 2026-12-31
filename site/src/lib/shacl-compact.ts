@@ -53,6 +53,8 @@ export type ScsTerm =
       value: string;
       datatype?: string;
       language?: string;
+      /** RDF 1.2 base direction, `ltr` or `rtl`. */
+      direction?: string;
     };
 
 /** A flat triple of the shapes graph. */
@@ -94,7 +96,7 @@ const WELL_KNOWN_PREFIXES: ScsPrefix[] = [
 
 function termKey(t: ScsTerm): string {
   if (t.termType === "Literal") {
-    return `L:${t.value} ${t.datatype ?? ""} ${t.language ?? ""}`;
+    return `L:${t.value} ${t.datatype ?? ""} ${t.language ?? ""} ${t.direction ?? ""}`;
   }
   return `${t.termType === "BlankNode" ? "B" : "N"}:${t.value}`;
 }
@@ -127,19 +129,20 @@ class Graph {
     return this.objects(subject, predicateIri)[0];
   }
 
-  /** Reads an RDF list (`rdf:first`/`rdf:rest`) into a term array; [] if not a list. */
-  list(head: ScsTerm): ScsTerm[] {
+  /** Only a complete list ending in rdf:nil has a value. */
+  list(head: ScsTerm): ScsTerm[] | undefined {
     const out: ScsTerm[] = [];
-    let node: ScsTerm | undefined = head;
     const seen = new Set<string>();
-    while (node && !(node.termType === "NamedNode" && node.value === RDF_NIL)) {
+    let node = head;
+    while (node.termType !== "NamedNode" || node.value !== RDF_NIL) {
       const key = termKey(node);
-      if (seen.has(key)) break; // cycle guard
+      if (seen.has(key)) return undefined;
       seen.add(key);
-      const first = this.one(node, RDF_FIRST);
-      if (!first) break;
-      out.push(first);
-      node = this.one(node, RDF_REST);
+      const first = this.objects(node, RDF_FIRST);
+      const rest = this.objects(node, RDF_REST);
+      if (first.length !== 1 || rest.length !== 1) return undefined;
+      out.push(first[0]);
+      node = rest[0];
     }
     return out;
   }
@@ -212,8 +215,9 @@ const SCS_ECHAR: Record<string, string> = {
   "\\": "\\\\",
 };
 
-// A quoted string literal, optionally with a language tag checked against LANGTAG.
-function quoted(value: string, language?: string): string {
+// A quoted string literal, optionally with a language tag checked against LANGTAG and a base
+// direction (`"…"@ar--rtl`, the LANG_DIR of the SHACL 1.2 compact syntax).
+function quoted(value: string, language?: string, direction?: string): string {
   if (hasLoneSurrogate(value)) {
     throw new Error(`shapesToCompact: literal ${JSON.stringify(value)} contains a lone surrogate`);
   }
@@ -222,7 +226,11 @@ function quoted(value: string, language?: string): string {
   if (!isLangTag(language)) {
     throw new Error(`shapesToCompact: language tag ${JSON.stringify(language)} is not a LANGTAG`);
   }
-  return `${lexical}@${language}`;
+  if (!direction) return `${lexical}@${language}`;
+  if (direction !== "ltr" && direction !== "rtl") {
+    throw new Error(`shapesToCompact: ${JSON.stringify(direction)} is not a base direction`);
+  }
+  return `${lexical}@${language}--${direction}`;
 }
 
 function blankNode(label: string): string {
@@ -236,7 +244,7 @@ function termToScs(t: ScsTerm, p: Prefixer): string {
   if (t.termType === "NamedNode") return p.iri(t.value);
   if (t.termType === "BlankNode") return blankNode(t.value);
   // Literal
-  if (t.language) return quoted(t.value, t.language);
+  if (t.language) return quoted(t.value, t.language, t.direction);
   const dt = t.datatype;
   if (!dt || dt === `${XSD}string`) {
     return quoted(t.value);
@@ -260,39 +268,48 @@ function termToScs(t: ScsTerm, p: Prefixer): string {
 
 // Returns the compact path string, or undefined if the path uses a construct the
 // compact grammar cannot express.
-function pathToScs(node: ScsTerm, g: Graph, p: Prefixer): string | undefined {
+function pathToScs(
+  node: ScsTerm,
+  g: Graph,
+  p: Prefixer,
+  ancestors = new Set<string>(),
+): string | undefined {
   if (node.termType === "NamedNode") return p.iri(node.value);
+  if (node.termType !== "BlankNode" || ancestors.has(node.value)) return undefined;
+  const branch = new Set(ancestors).add(node.value);
+  const render = (part: ScsTerm) => pathToScs(part, g, p, branch);
   // Blank-node path: inspect its single structural predicate.
   const inverse = g.one(node, `${SH}inversePath`);
   if (inverse) {
-    const inner = pathToScs(inverse, g, p);
+    const inner = render(inverse);
     return inner === undefined ? undefined : `^${atomize(inner)}`;
   }
   const alt = g.one(node, `${SH}alternativePath`);
   if (alt) {
-    const members = g.list(alt).map((m) => pathToScs(m, g, p));
+    const members = g.list(alt)?.map(render);
+    if (!members || members.length < 2) return undefined;
     if (members.some((m) => m === undefined)) return undefined;
     return members.map((m) => atomize(m as string)).join(" | ");
   }
   const zeroOrMore = g.one(node, `${SH}zeroOrMorePath`);
   if (zeroOrMore) {
-    const inner = pathToScs(zeroOrMore, g, p);
+    const inner = render(zeroOrMore);
     return inner === undefined ? undefined : `${atomize(inner)}*`;
   }
   const oneOrMore = g.one(node, `${SH}oneOrMorePath`);
   if (oneOrMore) {
-    const inner = pathToScs(oneOrMore, g, p);
+    const inner = render(oneOrMore);
     return inner === undefined ? undefined : `${atomize(inner)}+`;
   }
   const zeroOrOne = g.one(node, `${SH}zeroOrOnePath`);
   if (zeroOrOne) {
-    const inner = pathToScs(zeroOrOne, g, p);
+    const inner = render(zeroOrOne);
     return inner === undefined ? undefined : `${atomize(inner)}?`;
   }
   // Otherwise the blank node is the head of an RDF list = a sequence path.
   const seq = g.list(node);
-  if (seq.length > 0) {
-    const members = seq.map((m) => pathToScs(m, g, p));
+  if (seq && seq.length >= 2) {
+    const members = seq.map(render);
     if (members.some((m) => m === undefined)) return undefined;
     return members.map((m) => atomize(m as string)).join(" / ");
   }
@@ -340,16 +357,18 @@ const NODE_KIND_LOCAL: Record<string, string> = {
   [`${SH}BlankNode`]: "BlankNode",
   [`${SH}IRI`]: "IRI",
   [`${SH}Literal`]: "Literal",
+  [`${SH}TripleTerm`]: "TripleTerm",
   [`${SH}BlankNodeOrIRI`]: "BlankNodeOrIRI",
   [`${SH}BlankNodeOrLiteral`]: "BlankNodeOrLiteral",
   [`${SH}IRIOrLiteral`]: "IRIOrLiteral",
 };
 
-function valueOrArray(terms: ScsTerm[], g: Graph, p: Prefixer): string {
-  // an `in` / `languageIn` value is the head of an RDF list -> `[ a b c ]`.
-  const members = g.list(terms[0]).map((m) => termToScs(m, p));
-  return `[ ${members.join(" ")} ]`;
-}
+const NODE_PARAMS = new Set(["targetClass", "targetNode", "targetObjectsOf", "targetSubjectsOf", "property"]);
+const PROPERTY_PARAMS = new Set(["path", "minCount", "maxCount"]);
+const SHARED_PARAMS = new Set([
+  "nodeKind", "closed", "ignoredProperties",
+  ...VALUE_PARAMS.map(({ keyword }) => keyword),
+]);
 
 // Emit the constraint lines of a shape (each terminated with " ."). On a property
 // shape body these are reduced to inline params by stripping the trailing " .".
@@ -362,10 +381,22 @@ function shapeConstraints(
 ): string[] {
   const lines: string[] = [];
 
-  // node kind
-  const nk = g.one(shape, `${SH}nodeKind`);
-  if (nk && nk.termType === "NamedNode" && NODE_KIND_LOCAL[nk.value]) {
-    lines.push(`${NODE_KIND_LOCAL[nk.value]} .`);
+  const property = isPropertyShape(shape, g);
+  for (const nk of g.objects(shape, `${SH}nodeKind`)) {
+    if (nk.termType !== "NamedNode" || !Object.hasOwn(NODE_KIND_LOCAL, nk.value)) {
+      unsupported.push(`${shapeLabel}: unknown sh:nodeKind omitted.`);
+    } else {
+      lines.push(property ? `${NODE_KIND_LOCAL[nk.value]} .` : `nodeKind=${p.iri(nk.value)} .`);
+    }
+  }
+
+  function renderList(head: ScsTerm, keyword: string): string | undefined {
+    const members = g.list(head);
+    if (!members) {
+      unsupported.push(`${shapeLabel}: invalid sh:${keyword} list omitted.`);
+      return undefined;
+    }
+    return `${keyword}=[ ${members.map((m) => termToScs(m, p)).join(" ")} ]`;
   }
 
   // closed shapes: `closed=true` with optional ignoredProperties.
@@ -374,39 +405,26 @@ function shapeConstraints(
     let line = `closed=${termToScs(closed, p)}`;
     const ignored = g.one(shape, `${SH}ignoredProperties`);
     if (ignored) {
-      const props = g.list(ignored).map((m) => termToScs(m, p));
-      line += ` ignoredProperties=[ ${props.join(" ")} ]`;
+      const props = renderList(ignored, "ignoredProperties");
+      if (props) line += ` ${props}`;
     }
     lines.push(`${line} .`);
   }
 
   // value/string/range/in/hasValue/class/datatype params -> `param=value .`
   for (const { iri, keyword, list } of VALUE_PARAMS) {
-    const objs = g.objects(shape, iri);
-    if (objs.length === 0) continue;
-    if (list) {
-      lines.push(`${keyword}=${valueOrArray(objs, g, p)} .`);
-    } else {
-      for (const o of objs) {
-        lines.push(`${keyword}=${termToScs(o, p)} .`);
-      }
+    for (const o of g.objects(shape, iri)) {
+      const value = list ? renderList(o, keyword) : `${keyword}=${termToScs(o, p)}`;
+      if (value) lines.push(`${value} .`);
     }
   }
 
-  // Logical / shape-reference constraints the grammar cannot express compactly.
-  for (const unsup of [
-    `${SH}and`,
-    `${SH}or`,
-    `${SH}xone`,
-    `${SH}not`,
-    `${SH}node`,
-    `${SH}qualifiedValueShape`,
-  ]) {
-    if (g.objects(shape, unsup).length > 0) {
-      const local = unsup.slice(SH.length);
-      unsupported.push(
-        `${shapeLabel}: sh:${local} has no SHACL Compact Syntax form — omitted.`,
-      );
+  const params = property ? PROPERTY_PARAMS : NODE_PARAMS;
+  for (const { predicate } of g.out(shape)) {
+    if (!predicate.value.startsWith(SH)) continue;
+    const local = predicate.value.slice(SH.length);
+    if (!SHARED_PARAMS.has(local) && !params.has(local)) {
+      unsupported.push(`${shapeLabel}: sh:${local} omitted from compact syntax.`);
     }
   }
 
@@ -428,9 +446,8 @@ function serializeProperty(
   unsupported: string[],
   shapeLabel: string,
 ): string | undefined {
-  const pathTerm = g.one(prop, `${SH}path`);
-  if (!pathTerm) return undefined;
-  const path = pathToScs(pathTerm, g, p);
+  const paths = g.objects(prop, `${SH}path`);
+  const path = paths.length === 1 ? pathToScs(paths[0], g, p) : undefined;
   if (path === undefined) {
     unsupported.push(
       `${shapeLabel}: a property path is not expressible in compact syntax — omitted.`,
@@ -441,11 +458,16 @@ function serializeProperty(
   const parts: string[] = [path];
 
   // count: `[min..max]` (only when at least one is set).
-  const minTerm = g.one(prop, `${SH}minCount`);
-  const maxTerm = g.one(prop, `${SH}maxCount`);
+  const [minTerm, extraMin] = g.objects(prop, `${SH}minCount`);
+  const [maxTerm, extraMax] = g.objects(prop, `${SH}maxCount`);
+  if (extraMin || extraMax) {
+    unsupported.push(`${shapeLabel}: multiple sh:minCount or sh:maxCount values — property omitted.`);
+    return undefined;
+  }
   // The count range takes an INTEGER token (`[+-]?[0-9]+`) whose value is non-negative.
   const isCount = (t: ScsTerm): boolean =>
-    t.termType === "Literal" && /^(?:\+?\d+|-0+)$/.test(t.value);
+    t.termType === "Literal" && t.datatype === `${XSD}integer` &&
+    !t.language && /^(?:\+?\d+|-0+)$/.test(t.value);
   if ([minTerm, maxTerm].some((t) => t && !isCount(t))) {
     unsupported.push(
       `${shapeLabel}: a sh:minCount/sh:maxCount that is not a non-negative integer — property omitted.`,
@@ -532,8 +554,10 @@ export function shapesToCompact(
 
   // collect the distinct subjects in document order.
   const subjectKeys = new Set<string>();
+  const attached = new Set<string>();
   const subjects: ScsTerm[] = [];
   for (const t of triples) {
+    if (t.predicate.value === `${SH}property`) attached.add(termKey(t.object));
     const k = termKey(t.subject);
     if (!subjectKeys.has(k)) {
       subjectKeys.add(k);
@@ -543,21 +567,22 @@ export function shapesToCompact(
 
   const shapeBlocks: string[] = [];
   for (const s of subjects) {
-    if (s.termType !== "NamedNode") continue; // only named shapes at top level
-    if (isPropertyShape(s, g)) continue; // a bare property shape is not a node-shape block
-
-    const types = g.objects(s, RDF_TYPE).map((t) => t.value);
-    const isNodeShape = types.includes(`${SH}NodeShape`);
-    const hasShapeStuff =
-      g.objects(s, `${SH}targetClass`).length > 0 ||
-      g.objects(s, `${SH}targetNode`).length > 0 ||
-      g.objects(s, `${SH}targetObjectsOf`).length > 0 ||
-      g.objects(s, `${SH}targetSubjectsOf`).length > 0 ||
-      g.objects(s, `${SH}property`).length > 0 ||
-      g.objects(s, `${SH}closed`).length > 0 ||
-      g.objects(s, `${SH}nodeKind`).length > 0;
-
-    if (!isNodeShape && !hasShapeStuff) continue;
+    const types = g.objects(s, RDF_TYPE).filter((t) => t.termType === "NamedNode").map((t) => t.value);
+    if (isPropertyShape(s, g) || types.includes(`${SH}PropertyShape`)) {
+      if (!attached.has(termKey(s))) unsupported.push(`Standalone property shape ${s.value} omitted.`);
+      continue;
+    }
+    const isShape = types.includes(`${SH}NodeShape`) || g.out(s).some(({ predicate }) => {
+      if (!predicate.value.startsWith(SH)) return false;
+      const local = predicate.value.slice(SH.length);
+      return NODE_PARAMS.has(local) || SHARED_PARAMS.has(local) ||
+        ["and", "or", "xone", "not", "node", "sparql"].includes(local);
+    });
+    if (!isShape) continue;
+    if (s.termType !== "NamedNode") {
+      unsupported.push(`Blank node shape ${s.value} omitted.`);
+      continue;
+    }
     shapeBlocks.push(serializeNodeShape(s, g, p, unsupported));
   }
 

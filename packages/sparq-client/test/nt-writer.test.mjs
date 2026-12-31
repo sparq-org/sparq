@@ -236,8 +236,35 @@ test("matchQuads returns whole quads, constants included", () => {
       },
     ],
   );
-  // In SPARQL a blank node matches any node, so the row cannot claim the one asked for.
-  assert.deepEqual(matchQuads(rows({ p: uri("http://ex/p") }), "_:b0"), [{ p: uri("http://ex/p") }]);
+});
+
+test("a blank node in matchQuads and countQuads is the one with that label", () => {
+  const uri = (value) => ({ type: "uri", value });
+  const bnode = (value) => ({ type: "bnode", value });
+  const quads = [
+    { s: bnode("a"), p: uri("http://ex/p"), o: bnode("b") },
+    { s: bnode("b"), p: uri("http://ex/p"), o: { type: "literal", value: "a" } },
+    { s: bnode("a"), p: uri("http://ex/p"), o: bnode("a"), g: bnode("g") },
+    { s: uri("a"), p: uri("http://ex/p"), o: bnode("a") },
+  ];
+  const asked = [];
+  const store = {
+    query: (q) => {
+      asked.push(q);
+      return JSON.stringify({ results: { bindings: quads } });
+    },
+    count: () => assert.fail("the engine cannot count the matches of one blank node"),
+  };
+  assert.deepEqual(matchQuads(store, "_:a"), [quads[0], quads[2]]);
+  assert.deepEqual(matchQuads(store, " _:a ", null, "_:b"), [quads[0]]);
+  assert.deepEqual(matchQuads(store, null, "_:a"), []);
+  assert.deepEqual(matchQuads(store, null, null, null, "_:g"), [quads[2]]);
+  assert.equal(countQuads(store, null, null, "_:a"), 2);
+  assert.equal(countQuads(store, "_:nobody"), 0);
+  // In SPARQL a label matches any node, and no two patterns may share one.
+  for (const query of asked) assert.doesNotMatch(query, /_:/);
+  assert.equal(asked[0], "SELECT * WHERE { { ?s ?p ?o } UNION { GRAPH ?g { ?s ?p ?o } } }");
+  assert.equal(asked[3], "SELECT * WHERE { GRAPH ?g { ?s ?p ?o } }");
 });
 
 // The shared writer's own output (control characters written as \uXXXX, quotes, backslashes,
@@ -276,11 +303,9 @@ test("every literal termToNTriples writes round-trips through matchQuads", () =>
   // An escape that decodes to a quote or newline stays inside the literal.
   matchQuads(store, null, null, '"x\\u0022 } UNION { ?s ?p ?o \\u000A"');
   assert.match(query, /\?s \?p "x\\" \} UNION \{ \?s \?p \?o \\n" \}/);
-  // IRIs and blank nodes round-trip too; an IRI escape that decodes to '>' is rejected.
-  for (const t of [{ type: "uri", value: "http://ex/é" }, { type: "bnode", value: "a.b" }]) {
-    matchQuads(store, termToNTriples(t), null, null);
-    assert.ok(query.includes(`{ ${termToNTriples(t)} ?p ?o }`));
-  }
+  // IRIs round-trip too; an IRI escape that decodes to '>' is rejected.
+  matchQuads(store, "<http://ex/é>", null, null);
+  assert.ok(query.includes("{ <http://ex/é> ?p ?o }"));
   assert.equal(
     (matchQuads(store, "<http://ex/\\u00E9>", null, null), query.includes("<http://ex/é>")),
     true,

@@ -326,6 +326,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - **Desktop app:** the preview of the Policy tool refuses `SERVICE`, so a pasted query cannot send data to another server.
 
+- **sparq-reason:** OWL 2 RL in WebAssembly no longer stops with "unreachable" for an ontology with
+  a list, such as `owl:intersectionOf`, or another rule that needs more than one round. A leftover
+  time measurement asked for a clock that WebAssembly does not have.
 - **sparq-policy:** a request that says nothing about party collections leaves membership in a collection the policy declares
   undecided: a prohibition on that collection applies, and a permission for it does not. `Request::with_party_memberships` with
   no pairs says that the requester is in none. A node of class `odrl:Duty` linked as a rule is refused.
@@ -350,6 +353,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   agree or a projected variable to equal a constant. Branch filters and VALUES see
   the restored bindings. SELECT counts each projected tuple once. Inverse and range
   rewrites preserve the RDF subject restriction on literals.
+- **App and website:** "why?" explains an inferred triple about `[ … ]` or a list, and says so when OWL 2 RL keeps no
+  derivations for an ontology. The demos of the website show the answer of `ASK` in full-text search, keep a base
+  direction such as `@ar--rtl`, count warnings of a SHACL report apart from violations, and no longer show an answer
+  that belongs to the example chosen before.
 - **sparq-server, sparq-cli:** XML and TSV results keep the base direction of a literal
   (`its:dir` and `@en--rtl`). They dropped it.
 

@@ -340,6 +340,7 @@ function MatchPanel({ store, subscribe, ready }: PanelProps) {
       const count = countQuads(store_, arg(s), arg(p), arg(o));
       setResult({ rows, count });
     } catch (e) {
+      setResult(null); // It answered another pattern.
       setError(e instanceof Error ? e.message : String(e));
     }
   }, [store, s, p, o]);
@@ -433,6 +434,9 @@ function TermInput({
   );
 }
 
+/** How many quads a lookup shows. */
+const SHOWN_QUADS = 20;
+
 function QuadTable({ rows }: { rows: SparqlResults["results"]["bindings"] }) {
   if (rows.length === 0) {
     return (
@@ -456,7 +460,7 @@ function QuadTable({ rows }: { rows: SparqlResults["results"]["bindings"] }) {
           </tr>
         </thead>
         <tbody>
-          {rows.slice(0, 20).map((r, i) => (
+          {rows.slice(0, SHOWN_QUADS).map((r, i) => (
             <tr key={i} className="border-t">
               {(["s", "p", "o"] as const).map((k) => (
                 <td
@@ -478,6 +482,11 @@ function QuadTable({ rows }: { rows: SparqlResults["results"]["bindings"] }) {
           ))}
         </tbody>
       </table>
+      {rows.length > SHOWN_QUADS && (
+        <p className="border-t px-3 py-2 text-xs text-muted-foreground">
+          Showing the first {SHOWN_QUADS} of {rows.length} quads.
+        </p>
+      )}
     </div>
   );
 }

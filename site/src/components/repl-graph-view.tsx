@@ -66,7 +66,7 @@ export function ResultGraphView({ results }: { results: SparqlResults }) {
   const cy = VIEW_H / 2;
 
   // Which kinds actually appear — the legend shows only those.
-  const presentKinds = (["uri", "literal", "bnode"] as NodeKind[]).filter((k) =>
+  const presentKinds = (Object.keys(KIND_LABEL) as NodeKind[]).filter((k) =>
     nodes.some((n) => n.kind === k),
   );
 

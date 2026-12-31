@@ -26,6 +26,7 @@ use sparq_core::Graph;
 use sparq_reason::{materialize, Profile};
 use wasm_bindgen::prelude::*;
 
+mod document;
 #[cfg(feature = "explain")]
 mod explain;
 
@@ -96,7 +97,9 @@ fn n3_query_ntriples(data: &str, query: &str) -> Result<String, String> {
 /// Every method is a stateless one-shot — it parses the supplied document, runs the closure,
 /// and returns a string — so the JS side never holds a long-lived reasoner handle. The
 /// document syntaxes are those [`sparq_core::Graph::load_str`] accepts (`"turtle"` |
-/// `"ntriples"` | `"nquads"` | `"trig"`; named graphs are folded into the default graph).
+/// `"ntriples"` | `"nquads"` | `"trig"`; named graphs are folded into the default graph). A
+/// blank node keeps its label, and one without a label (`[ … ]`, a list) is `_:anon1`,
+/// `_:anon2`, … in document order, so each method names it alike.
 #[wasm_bindgen]
 pub struct Reasoner;
 
@@ -110,7 +113,7 @@ impl Reasoner {
     pub fn materialize(data: &str, format: &str, profile: &str) -> Result<String, JsError> {
         let profile = parse_profile(profile)?;
         let (mut dict, mut triples) =
-            Graph::parse_to_triples(data, format).map_err(|e| JsError::new(&e))?;
+            document::parse(data, format).map_err(|e| JsError::new(&e))?;
         materialize(profile, &mut dict, &mut triples);
         let graph = Graph::from_parts(dict, triples);
         graph_to_ntriples(&graph)
@@ -123,7 +126,7 @@ impl Reasoner {
     pub fn entailed(data: &str, format: &str, profile: &str) -> Result<String, JsError> {
         let profile = parse_profile(profile)?;
         let (mut dict, mut triples) =
-            Graph::parse_to_triples(data, format).map_err(|e| JsError::new(&e))?;
+            document::parse(data, format).map_err(|e| JsError::new(&e))?;
         // Snapshot the asserted base (as a set) before materializing so we can diff it out.
         let base: std::collections::HashSet<[sparq_core::dict::Id; 3]> =
             triples.iter().copied().collect();
@@ -142,7 +145,7 @@ impl Reasoner {
     pub fn materialize_stats(data: &str, format: &str, profile: &str) -> Result<String, JsError> {
         let profile_enum = parse_profile(profile)?;
         let (mut dict, mut triples) =
-            Graph::parse_to_triples(data, format).map_err(|e| JsError::new(&e))?;
+            document::parse(data, format).map_err(|e| JsError::new(&e))?;
         // Deduplicate the asserted base the same way materialization does (set semantics),
         // so `baseTriples` is the distinct-triple count, comparable to the closure count.
         let base: std::collections::HashSet<[sparq_core::dict::Id; 3]> =
