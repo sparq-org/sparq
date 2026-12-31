@@ -38,6 +38,7 @@ mod hasse;
 #[cfg(feature = "incremental")]
 mod incremental;
 mod normal;
+mod property;
 #[cfg(feature = "rbox")]
 mod rbox;
 
@@ -71,13 +72,15 @@ const RDFS_SUB_PROPERTY_OF: &str = "http://www.w3.org/2000/01/rdf-schema#subProp
 /// object-valued `owl:hasValue` — the `{a}` / `∃r.{a}` concepts, completion rule **CR6**) **and
 /// self-restrictions** (sq-pbz04.2.6: `owl:hasSelf "true"^^xsd:boolean` — the `∃r.Self` local
 /// reflexivity concept, completion rules **CR-Self**); with
-/// the `rbox` feature it adds the RBox role automaton (`rdfs:subPropertyOf` role inclusions,
+/// the `rbox` feature it adds the RBox role automaton (`rdfs:subPropertyOf` and
+/// `owl:equivalentProperty` role inclusions,
 /// `owl:propertyChainAxiom` chains, `owl:TransitiveProperty` — completion rules CR10/CR11);
 /// completeness there additionally assumes a REGULAR told RBox — a non-regular one (forbidden
 /// by the OWL 2 global restrictions) is flagged via the `rbox_non_regular` field, not silently
 /// classified as if complete.
-/// Axioms using constructs outside the active fragment are NOT applied and their class-axiom
-/// occurrences are counted in [`Report::skipped_axioms`] (honest incompleteness rather than a
+/// In every feature state it also applies `rdfs:domain`, `rdfs:range`, `owl:ReflexiveProperty` and
+/// `owl:AllDisjointClasses`.
+/// Axioms using constructs outside the active fragment are NOT applied and are counted in [`Report::skipped_axioms`] (honest incompleteness rather than a
 /// silent wrong answer). Two kinds of skip are distinguished by the EL theory:
 /// - **Outside EL entirely** — `owl:unionOf`, `owl:complementOf`, `owl:allValuesFrom`, cardinality,
 ///   and a MULTI-individual `owl:oneOf` (the profile's `ObjectOneOf` admits exactly one individual;
@@ -106,9 +109,9 @@ const RDFS_SUB_PROPERTY_OF: &str = "http://www.w3.org/2000/01/rdf-schema#subProp
 /// verdict (the `realize`/`realize_graph` names are code spans, not intra-doc links, so this
 /// always-compiled note stays clean under the no-`--all-features` rustdoc check).
 ///
-/// Without `rbox`, RBox axioms (`rdfs:subPropertyOf` / property chains / transitivity) are also
-/// left unapplied (roles are compared for equality only) — but those are gated capability, not the
-/// deferred CR7–CR9 fragment.
+/// Without `rbox`, RBox axioms (`rdfs:subPropertyOf` / `owl:equivalentProperty` / property chains /
+/// transitivity) are also left unapplied (roles are compared for equality only) — but those are
+/// gated capability, not the deferred CR7–CR9 fragment.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Report {
     /// Distinct named classes (and ⊤/⊥ if they occur) seen by the extractor.
@@ -124,8 +127,16 @@ pub struct Report {
     /// skipped. A non-zero count is the honest signal that the input used a construct this
     /// classifier does not reason over, so the emitted lattice may be incomplete for those
     /// axioms. An axiom over a malformed RDF list (not exactly one `rdf:first` and `rdf:rest` per
-    /// cell up to `rdf:nil`) is ignored and counted too, including, under `rbox`, an
-    /// `owl:propertyChainAxiom`.
+    /// cell up to `rdf:nil`) is ignored and counted too, including an `owl:propertyChainAxiom`.
+    ///
+    /// Property axioms that are not applied count as well: a functional, inverse functional,
+    /// symmetric, asymmetric, irreflexive, inverse or disjoint property, a data range, a domain or
+    /// range outside the fragment, and without `rbox` the property hierarchy and chains. With
+    /// `rbox`, a property chain counts if its last property lacks a range of the property it
+    /// implies (OWL 2 EL forbids that), because the range is then not applied to the composed
+    /// links. All of these count only if they mention a property that a class expression uses, that
+    /// is reflexive, or that another property axiom leads to from there; in the hierarchy of the
+    /// named classes no other property matters. The `abox` realiser counts them all.
     pub skipped_axioms: usize,
     /// New `rdfs:subClassOf` triples emitted by [`classify_graph`].
     pub emitted_subsumptions: usize,

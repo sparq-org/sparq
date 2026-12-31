@@ -158,8 +158,8 @@ pub fn live_set<'s, B, T, Decode, Encode>(
 /// The decoder maps streamed nodes to application values; the encoder maps an
 /// application value back to its RDF object term. Encoding completes before
 /// any store call, so a failed conversion never reaches the backend.
-/// `insert` and `remove` check presence, then write: the pair is not atomic
-/// against other writers to the same backend.
+/// `insert` and `remove` pass on what the backend's write reports, so `true`
+/// means that this write made the change, also with other writers to the store.
 pub struct AsyncLiveSet<'s, B, T, Decode, Encode> {
     store: &'s AsyncStore<B>,
     focus: Term,

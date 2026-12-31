@@ -5,7 +5,7 @@
 > `controls.md`. Each entry is a repo-relative path with what it proves. Verified against the
 > codebase at the head of `cert-cdmc`. NON-CANONICAL timing — no measured numbers here.
 
-## E1 — Cataloguing surface (Component 2.1, maturity 4)
+## E1 — Cataloguing surface (Component 2.1, maturity 3)
 
 > **Posture (material):** the catalogue is **opt-in / default-OFF** — `descriptors.rs` is compiled
 > only behind the `federation-descriptors` cargo feature (declared at
@@ -109,7 +109,8 @@
 - `crates/sparq-hdt/` + the `fused-decompress-parse` ingest path — HDT archives + compressed RDF.
 - **Lineage gap (6.2):** provenance is only *partial* — named-graph quad model
   (`crates/sparq-engine/src/dataset.rs`) + per-mutation WAL + `sparq-reason`
-  `explain.rs`/`incremental_explain.rs` (inferred-triple derivations). No end-to-end W3C-PROV
+  `explain.rs`/`incremental_explain.rs` (inferred-triple derivations) + `crates/sparq-prov` (W3C
+  PROV-O for CONSTRUCT/DESCRIBE, SPARQL UPDATE and reasoner results). No end-to-end
   ingest-event → graph → result capture. Tracked as CD-1 (P0).
 
 ## Verification notes

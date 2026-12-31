@@ -2,13 +2,17 @@
 
 <!-- [OPUS-4.8] research design record for sq-bxse0 (epic sq-2489d, issue #1110) -->
 
-> **Status:** design-for-review (research record, no implementation). Synthesises three
-> investigation streams into one design + iteration roadmap.
-> **Author:** SPARQ agent 🤖 (Opus 4.8). **Bead:** sq-bxse0. **Epic:** sq-2489d.
-> **Direction:** part of the **[revisit-with-fable] neurosymbolic-KB** umbrella
-> ([issue #1111](https://github.com/sparq-org/sparq/issues/1111)) — every adopt/abandon
-> verdict below is **model-dependent** and should be re-iterated when a stronger model
-> (Fable) is available. Verdicts here are honest-best-effort on Opus 4.8, not final.
+> **Status:** phases 1 to 5 of §5 are built: citations and hedged answers in `sparq-nlq` (`cite.rs`,
+> `qualify.rs`), the DQV and CiTO terms and the literature pipeline in
+> [`sparq-kb`](../crates/sparq-kb/README.md), and the weights by provenance in `sparq-vectors`
+> (`provenance.rs`). Phase 6 has the capped pilot loop (`literature/pilot.rs`); the plan to publish
+> dumps automatically was stopped (`research/research-kb-program.md`). Phase 7 has its method
+> written down in advance (`bench/pkg-dogfood/PREREG-PROVENANCE.md`), and no result yet. Joins three
+> investigations into one design. **Author:** SPARQ agent 🤖 (Opus 4.8). **Bead:** sq-bxse0.
+> **Epic:** sq-2489d. **Direction:** part of the **[revisit-with-fable] neurosymbolic-KB** umbrella
+> ([issue #1111](https://github.com/sparq-org/sparq/issues/1111)) — every adopt/abandon verdict
+> below is **model-dependent** and should be re-iterated when a stronger model (Fable) is available.
+> Verdicts here are honest-best-effort on Opus 4.8, not final.
 >
 > **Update (2026-07-29 — issue #3246, bead sq-dbesf; see #1139):** §4.2's access table and
 > the two `[needs-access]` lists were written when **OpenAlex** served an anonymous

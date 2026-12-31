@@ -53,6 +53,7 @@ design record names — generated in-process (no external dump needed):
   local suffix — where A1 has the most to gain.
 
 ```sh
+cd bench/dict
 cargo build --release
 ./target/release/dict-baseline gen 200000 data       # -> data/wikidata.nt, data/uniprot.nt
 ```

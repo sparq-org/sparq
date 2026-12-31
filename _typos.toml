@@ -32,6 +32,8 @@ extend-exclude = [
   # commit SHAs like "ba9c281") + skill front-matter — projected source data, not
   # hand-written prose, so it is excluded like other generated artifacts.
   "crates/sparq-kb/ingest/pkg-instances.ttl",
+  # The JSON-LD contexts of other organisations, byte for byte as they are published.
+  "crates/sparq-jsonld-registry/contexts/*.jsonld",
   # [SONNET-4.6] sq-3x7dl.14.2: the GENERATED xpath differential oracle. Its corpus is
   # deliberate non-prose — string FRAGMENTS ("hel", "llo", "ell", "zzz") and multibyte /
   # ligature codepoints chosen to exercise UTF-8 edges — emitted by
@@ -93,6 +95,7 @@ hax = "hax"              # [FABLE] Cryspen's `hax` Rust→F*/Coq verification to
 nce = "nce"              # format-string named arg holding the write-marker NONCE (store/sparql.rs)
 bacl = "bacl"            # test-fixture blob key ("blob acl") in ldp/handler.rs unit tests
 onn = "onn"              # deliberate near-miss garbage value in the tls.rs affirmative-env-parse test vector
+customEngingeOptions = "customEngingeOptions"  # an option of the npm package `rdf-test-suite`, spelled this way there
 
 [default.extend-words]
 COSE = "COSE"            # CBOR Object Signing and Encryption (RFC 9052), e.g. the Nitro attestation document's COSE_Sign1 envelope

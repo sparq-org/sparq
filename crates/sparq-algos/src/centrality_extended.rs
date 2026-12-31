@@ -11,12 +11,82 @@ use std::collections::VecDeque;
 
 use crate::graph::NodeGraph;
 
+/// The number of shortest paths between two nodes: `mantissa * STEP^exponent`.
+///
+/// The count multiplies with every layer of alternative routes, so a graph of a few thousand
+/// nodes can have more shortest paths than an `f64` can express. An infinite count would turn
+/// the shares below into `NaN`; the separate exponent keeps them finite. The mantissa is
+/// below `STEP`, and at least 1 once the exponent is above 0.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct PathCount {
+    mantissa: f64,
+    exponent: u32,
+}
+
+/// `2^512`, a power of two so that scaling by it never rounds.
+const STEP: f64 = f64::from_bits((1023 + 512) << 52);
+
+impl PathCount {
+    const ZERO: PathCount = PathCount {
+        mantissa: 0.0,
+        exponent: 0,
+    };
+    const ONE: PathCount = PathCount {
+        mantissa: 1.0,
+        exponent: 0,
+    };
+
+    #[inline]
+    fn add(&mut self, other: PathCount) {
+        if self.exponent != other.exponent {
+            *self = self.sum_across_exponents(other);
+        } else {
+            self.mantissa += other.mantissa;
+        }
+        if self.mantissa >= STEP {
+            self.mantissa /= STEP;
+            self.exponent += 1;
+        }
+    }
+
+    #[cold]
+    fn sum_across_exponents(self, other: PathCount) -> PathCount {
+        let (large, small) = if self.exponent < other.exponent {
+            (other, self)
+        } else {
+            (self, other)
+        };
+        PathCount {
+            mantissa: large.mantissa + scale_down(small.mantissa, large.exponent - small.exponent),
+            exponent: large.exponent,
+        }
+    }
+
+    /// `self / whole` for a non-zero `whole` that includes `self`, so the result is at most 1.
+    #[inline]
+    fn share_of(self, whole: PathCount) -> f64 {
+        let share = self.mantissa / whole.mantissa;
+        if self.exponent == whole.exponent {
+            share
+        } else {
+            scale_down(share, whole.exponent - self.exponent)
+        }
+    }
+}
+
+/// `value / STEP^steps`. The largest value is below `STEP`, so four steps always reach zero.
+#[cold]
+fn scale_down(value: f64, steps: u32) -> f64 {
+    (0..steps.min(4)).fold(value, |value, _| value / STEP)
+}
+
 /// Exact, unnormalised betweenness centrality of every node.
 ///
 /// A node receives its share of each shortest path between an **unordered** pair of
 /// distinct endpoints. For example, the middle of a three-node path scores `1.0` and
 /// both endpoints score `0.0`. The implementation is unweighted Brandes over the weak
-/// (undirected) topology and runs in `O(V * (V + E))` time.
+/// (undirected) topology and runs in `O(V * (V + E))` time. Scores stay finite however many
+/// shortest paths there are.
 ///
 /// The returned vector is indexed by the graph's dense node index. Empty and
 /// single-node graphs return an all-zero vector of the corresponding length.
@@ -28,11 +98,11 @@ pub fn betweenness_centrality(g: &NodeGraph) -> Vec<f64> {
     for source in 0..n {
         let mut stack = Vec::with_capacity(n);
         let mut predecessors = vec![Vec::<usize>::new(); n];
-        let mut path_count = vec![0.0; n];
+        let mut path_count = vec![PathCount::ZERO; n];
         let mut distance = vec![usize::MAX; n];
         let mut queue = VecDeque::with_capacity(n);
 
-        path_count[source] = 1.0;
+        path_count[source] = PathCount::ONE;
         distance[source] = 0;
         queue.push_back(source);
 
@@ -45,7 +115,8 @@ pub fn betweenness_centrality(g: &NodeGraph) -> Vec<f64> {
                     queue.push_back(neighbor);
                 }
                 if distance[neighbor] == next_distance {
-                    path_count[neighbor] += path_count[node];
+                    let paths = path_count[node];
+                    path_count[neighbor].add(paths);
                     predecessors[neighbor].push(node);
                 }
             }
@@ -55,7 +126,7 @@ pub fn betweenness_centrality(g: &NodeGraph) -> Vec<f64> {
         while let Some(node) = stack.pop() {
             for &predecessor in &predecessors[node] {
                 dependency[predecessor] +=
-                    (path_count[predecessor] / path_count[node]) * (1.0 + dependency[node]);
+                    path_count[predecessor].share_of(path_count[node]) * (1.0 + dependency[node]);
             }
             if node != source {
                 centrality[node] += dependency[node];
@@ -228,7 +299,7 @@ fn undirected_adjacency(g: &NodeGraph) -> Vec<Vec<usize>> {
 
 #[cfg(test)]
 mod tests {
-    use super::core_number;
+    use super::{core_number, scale_down, PathCount, STEP};
     use crate::NodeGraph;
     use sparq_core::Graph;
 
@@ -279,5 +350,41 @@ mod tests {
         assert_eq!(cores, vec![3, 3, 3, 3, 1]);
         assert!(cores[4] < cores[0]);
         assert_eq!(cores.iter().copied().max(), Some(3));
+    }
+
+    #[test]
+    fn path_counts_carry_into_the_exponent_and_keep_their_shares() {
+        let half = PathCount {
+            mantissa: STEP / 2.0,
+            exponent: 3,
+        };
+        let mut sum = half;
+        sum.add(half);
+        assert_eq!(
+            sum,
+            PathCount {
+                mantissa: 1.0,
+                exponent: 4
+            }
+        );
+        assert_eq!(half.share_of(sum), 0.5);
+
+        // The smaller exponent counts at its own scale, whichever side it is on.
+        let small = PathCount {
+            mantissa: STEP / 4.0,
+            exponent: 3,
+        };
+        let mut left = sum;
+        left.add(small);
+        let mut right = small;
+        right.add(sum);
+        assert_eq!(left, right);
+        assert_eq!(left.mantissa, 1.25);
+        assert_eq!(small.share_of(left), 0.2);
+
+        // Too small to matter, but never NaN.
+        assert_eq!(PathCount::ONE.share_of(sum), 0.0);
+        assert_eq!(scale_down(STEP / 2.0, 1), 0.5);
+        assert_eq!(scale_down(STEP / 2.0, 2), 0.5 / STEP);
     }
 }

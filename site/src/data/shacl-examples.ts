@@ -28,7 +28,7 @@ ex:PersonShape a sh:NodeShape ;
     sh:path ex:age ;
     sh:datatype xsd:integer ;
     sh:minCount 1 ;
-    sh:message "ex:age must be exactly one xsd:integer" ;
+    sh:message "ex:age is required and each value must be an xsd:integer" ;
   ] ;
   sh:property [
     sh:path ex:name ;
@@ -81,7 +81,7 @@ ex:bob a ex:Person ;
     shapes: PERSON_SHAPE,
   },
   {
-    // [OPUS-4.8] sq-pyn7 (#796) — the SCS *input* example: the same Person shape authored in
+    // [OPUS-4.8] sq-pyn7 (#796) — the SCS *input* example: a Person shape authored in
     // the terser SHACL Compact Syntax. The playground parses it to a Turtle shapes graph via
     // the wasm `Store.parseShaclCompact` binding before validating, so `ex:age "thirty"` (a
     // string) still fails the xsd:integer datatype constraint. `shapeClass` makes the shape
@@ -89,7 +89,7 @@ ex:bob a ex:Person ;
     id: "compact-input",
     label: "Compact-syntax shapes (SCS input)",
     description:
-      "The Person shape written in SHACL Compact Syntax, parsed to a shapes graph via Store.parseShaclCompact before validating. ex:carol's string age violates xsd:integer — the same report as the equivalent Turtle shapes.",
+      "A Person shape with exactly one name and age, written in SHACL Compact Syntax, parsed to a shapes graph via Store.parseShaclCompact before validating. ex:carol's string age violates xsd:integer — the same report as the equivalent Turtle shapes.",
     conforms: false,
     shapesMode: "compact",
     data: `@prefix ex: <http://example.org/> .
