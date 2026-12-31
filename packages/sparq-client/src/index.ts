@@ -74,7 +74,7 @@ export type WasmSolutionCursor = GeneratedSolutionCursor;
  * `explain` / `explainAnalyze` / `count` / `ask` / `queryCursor` / `applyDelta` / `size`,
  * plus the broader generated set (`askWithMaxRows`, `heapBytes`, `loadCompressed`,
  * `queryChunks`, `queryQuadsChunks`, `update`) and the SHACL `validate(data, shapes, format)`
- * binding the site's `--features shacl,jsonld` bundle emits.
+ * binding in the site's full bundle.
  */
 export type WasmStore = GeneratedStore;
 
@@ -350,12 +350,9 @@ const manifestCache = new Map<string, WasmManifest | null>();
 /**
  * [SONNET-4.6] sq-b66fc — resolve a wasm asset URL through the content-hash manifest.
  *
- * Loads `${basePath}/wasm/wasm-manifest.json` once per basePath and caches the result.
- * If the manifest has an entry for `logicalName`, returns the full content-addressed URL;
- * otherwise falls back to the unhashed URL (dev mode / Tauri / absent manifest).
- *
- * In a non-browser environment (SSR / Node), fetch may be unavailable — falls back
- * directly to the unhashed URL without attempting a network call.
+ * Fetches `${basePath}/wasm/wasm-manifest.json` when `fetch` is available,
+ * including in Node. Caches the result or a failed lookup by base path.
+ * Falls back to the unhashed URL for missing entries or an unavailable manifest.
  *
  * @param logicalName  The bare filename (or `"subdir/filename"` for tier-b bundles),
  *                     e.g. `"sparq_wasm.js"` or `"reason/sparq_reason_wasm.js"`.
@@ -429,18 +426,9 @@ let modulePromise: Promise<WasmModule> | null = null;
 let modulePromiseBase: string | null = null;
 
 /**
- * Loads + initialises the wasm engine once; subsequent calls reuse it.
- *
- * The fetch + compile + instantiate is the expensive cold start. {@link prewarmSparq}
- * kicks this off eagerly on route mount so the first query pays no cold start. The glue is
- * imported with `webpackIgnore` so it never enters a bundler's graph — it is fetched as a
- * plain ESM module at runtime, and the wasm URL is passed explicitly (the glue's own
- * `new URL('./sparq_wasm_bg.wasm', import.meta.url)` resolution is bypassed). If the
- * resolved base path changes between calls (e.g. site vs GUI), the module is re-loaded.
- *
- * [SONNET-4.6] sq-b66fc — glue and wasm paths are now resolved through the content-hash
- * manifest via {@link resolveWasmAsset} so redeployments to GitHub Pages get fresh
- * content-addressed URLs, eliminating stale-glue / new-wasm mismatches.
+ * Resolves to the initialised Store constructor. Calls for the current base path
+ * share a promise. A different base path starts a new load. Failures allow retry.
+ * Both runtime URLs are resolved through {@link resolveWasmAsset}.
  */
 export async function loadSparq(opts: LoadSparqOptions = {}): Promise<WasmStoreCtor> {
   const base = opts.basePath ?? defaultBasePath();
@@ -465,51 +453,23 @@ export async function loadSparq(opts: LoadSparqOptions = {}): Promise<WasmStoreC
 }
 
 /**
- * Eagerly pre-warm the wasm engine (fetch + compile + instantiate) without blocking
- * render. Safe to call on route mount and to call repeatedly — it shares the single
- * {@link loadSparq} promise, so the cold start happens at most once. Returns a promise that
- * resolves when the engine is ready (or rejects on a load failure, which resets the cache
- * so a later call can retry).
- *
- * Note this kicks the fetch off IMMEDIATELY (synchronously from the call site). For the
- * "load async AFTER the page paints" posture the maintainer asked for (#935 / #981 — keep
- * the ~300 kB wasm off the critical path so the page is interactive FIRST), prefer
- * {@link prewarmSparqWhenIdle}, which defers the fetch to the next browser-idle slot.
+ * Starts {@link loadSparq} immediately and returns its promise. Use
+ * {@link prewarmSparqWhenIdle} to defer the load.
  */
 export function prewarmSparq(opts: LoadSparqOptions = {}): Promise<unknown> {
   return loadSparq(opts);
 }
 
-/** The handle {@link prewarmSparqWhenIdle} returns so a caller can cancel a not-yet-fired
- * idle prewarm (e.g. a React effect cleanup on unmount). Calling it before the idle slot
- * fires prevents the wasm fetch from being kicked off; calling it after is a no-op. */
+/** Cancels a pending prewarm or suppresses callbacks for a load already in progress. */
 export interface IdlePrewarmHandle {
-  /** Cancel the pending idle prewarm if it has not fired yet. */
+  /** Unschedule the prewarm and suppress pending callbacks. */
   cancel(): void;
 }
 
 /**
- * [OPUS-4.8] sq-4296 (#935 / #981) — pre-warm the wasm engine LAZILY, on the next
- * browser-idle slot, so the ~300 kB engine wasm never competes with the initial page paint.
- *
- * This is the "load async after the page loads" mechanism: instead of firing the wasm fetch
- * synchronously while a wasm-using component mounts (which the maintainer flagged as blocking
- * page load), it schedules the fetch via `requestIdleCallback` — so the browser finishes
- * layout / paint / first-input readiness FIRST, then fetches + instantiates the wasm in the
- * background. The page is interactive before the wasm finishes loading; the (memoised)
- * {@link loadSparq} promise is reused, so any later on-demand `await loadSparq()` (e.g. the
- * first "Run query") simply joins the in-flight or already-resolved load — never a second
- * cold start, never a call into an uninitialised wasm.
- *
- * `requestIdleCallback` is feature-detected: where it is unavailable (Safari < 16.4, the SSR
- * pass, the static-export prerender) it falls back to a short `setTimeout(…, 1)`, which still
- * yields to the paint before fetching. The optional `timeout` (default 2000 ms) caps how long
- * the idle wait may stretch under sustained main-thread work, so the engine still warms on a
- * busy page. Returns an {@link IdlePrewarmHandle} whose `cancel()` unschedules a not-yet-fired
- * prewarm — pass it to a React effect cleanup so an unmount before the idle slot does no work.
- *
- * `onReady` / `onError` are optional readiness callbacks the (memoised) load resolves into, so
- * a component can flip its engine pill to "ready" / "error" without re-importing `loadSparq`.
+ * Schedules {@link loadSparq} with `requestIdleCallback` (default timeout 2000 ms)
+ * or a 1 ms timer where unavailable. Calls `onReady` or `onError` unless cancelled.
+ * Cancelling after loading starts leaves the shared load running.
  */
 export function prewarmSparqWhenIdle(
   opts: LoadSparqOptions & {
@@ -718,13 +678,11 @@ function matchSelect(
 }
 
 /**
- * RDF/JS `match()`-style quad lookup over a wasm {@link WasmStore}, the same generated-SELECT
- * strategy `@sparq-org/sparq`'s `SparqStore.match` uses: each of subject/predicate/object/graph
- * is either a wildcard (a fresh `?s`/`?p`/`?o`/`?g` variable) or an inlined constant
- * N-Triples term. The graph wildcard spans the default graph AND every named graph. Returns
- * the matching quads as SPARQL-JSON bindings of `s`, `p`, `o` and, in a named graph, `g`,
- * constants included. Throws if a constant is not exactly one
- * N-Triples IRI, blank-node or literal token (triple terms are not accepted).
+ * Looks up quads with a generated SELECT. Null, omitted and blank strings
+ * are wildcards. An unspecified graph spans the default and named graphs.
+ * Supply constants as single N-Triples tokens. Triple terms are rejected.
+ * Returned bindings include IRI and literal constants. A blank-node label in
+ * a triple pattern acts as a SPARQL variable and is omitted from the row.
  */
 export function matchQuads(
   store: WasmStore,
@@ -748,7 +706,7 @@ export function matchQuads(
 /**
  * `match(…).length` without materialising the matched terms, via the engine's index-level
  * {@link WasmStore.count} (the count of a generated SELECT over the same pattern
- * {@link matchQuads} builds). This is `countQuads()` in `@sparq-org/sparq`.
+ * {@link matchQuads} builds). Blank-node labels follow SPARQL pattern semantics.
  */
 export function countQuads(
   store: WasmStore,
@@ -771,12 +729,9 @@ export interface CursorBatch {
 }
 
 /**
- * Stream a SELECT query's rows one BATCH at a time through the wasm `queryCursor` cursor
- * (mirrors `@sparq-org/sparq`'s `queryBindingsStream`): pull a batch of up to `batchSize`
- * self-contained SPARQL-JSON rows, hand it to `onBatch`, drop it, pull the next — so the
- * consumer never holds more than one batch. Returns the cursor's introspection (`vars`,
- * `rowCount`, `batchSize`) once drained. The wasm cursor is always freed, even if `onBatch`
- * throws. An empty result yields exactly one empty batch.
+ * Calls `onBatch` synchronously for each batch of SELECT rows. A batch size of
+ * zero becomes one. An empty result yields one empty batch. Returns `vars`,
+ * `rowCount` and the effective `batchSize`. Frees the cursor even if the callback throws.
  */
 export function streamQueryRows(
   store: WasmStore,
@@ -812,7 +767,8 @@ export function streamQueryRows(
 
 /**
  * Validate an RDF **data** document against a SHACL **shapes** document, entirely in-tab via
- * the shacl-enabled wasm bundle. Both arguments use the syntaxes the loader accepts. A clear
+ * the SHACL-enabled wasm bundle. Use the same syntax for both documents (default Turtle).
+ * The helper also loads an empty string in that syntax to create the receiver. A clear
  * error is thrown if the loaded bundle was built without the `shacl` feature (no `validate`
  * binding), so a caller can distinguish "no SHACL in this bundle" from a parse error. The
  * optional `loadOpts` is forwarded to {@link loadSparq} so a GUI host can pass its own
@@ -1184,7 +1140,7 @@ export {
   sniffDatasetCodec,
 } from "./decompress.js";
 
-/** Renders a term for display, with a compact datatype/lang suffix. */
+/** Renders a term for display, or an empty string for an unbound variable. Literal text is unescaped. */
 export function formatTerm(t: SparqlTerm | undefined): string {
   if (!t) return "";
   if (t.type === "uri") return `<${t.value}>`;

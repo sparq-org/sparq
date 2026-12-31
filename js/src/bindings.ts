@@ -1,6 +1,6 @@
 /**
- * An immutable RDF/JS `Bindings` implementation (the Map-like solution row of
- * the RDF/JS Query specification), backed by a `Map` keyed on variable name.
+ * RDF/JS `Bindings` keyed by variable name without `?`. Updates return a new
+ * binding. Treat the entry pairs returned by iteration as read-only.
  */
 import type * as RDF from '@rdfjs/types';
 import { Variable } from './terms.js';
@@ -108,6 +108,7 @@ export class Bindings implements RDF.Bindings {
     return map;
   }
 
+  /** Returns a new binding, or `undefined` if a shared variable has different values. */
   merge(other: RDF.Bindings): Bindings | undefined {
     const next = new Bindings(this.entriesMap.values());
     for (const [variable, term] of other) {
@@ -118,6 +119,7 @@ export class Bindings implements RDF.Bindings {
     return next;
   }
 
+  /** Calls `merger` only for shared variables with different values. */
   mergeWith(
     merger: (self: RDF.Term, other: RDF.Term, key: RDF.Variable) => RDF.Term,
     other: RDF.Bindings,

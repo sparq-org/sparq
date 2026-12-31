@@ -27,12 +27,12 @@ tracks the lean Cargo build separately.
 - Streaming ingest: `fromStream(response.body, format)` parses Turtle, TriG,
   N-Triples or N-Quads as the bytes arrive, without holding the document.
 - Framed JSON-LD output: `serializeFramed(frame)`.
-- RDF/JS Query streaming: `await queryBindings()` returns a Query-spec
+- RDF/JS Query streaming: `await store.queryBindings(sparql)` returns a Query-spec
   `ResultStream<Bindings>` with `data` / `end` / `error` events and pull
   backpressure (`read()`, plus `pause()` / `resume()`). The lower-level
-  `queryBindingsStream()` generator and `queryJsonChunks()` expose the same
-  ~64 KiB cursor path directly — no giant JSON blob or result array.
-- Compressed ingest: `fromCompressed()` decodes `.nt.zst` (including
+  `queryBindingsStream(sparql)` and `queryJsonChunks(sparql)` expose the same
+  cursor as bindings or raw JSON chunks.
+- Compressed ingest: `SparqStore.fromCompressed(bytes, 'ntriples')` decodes `.nt.zst` (including
   multi-frame zstd from sparq's `CompressedSink`) via pure-JS `fzstd`, and
   `.gz` via the platform.
 - Dictionary-fetch protocol client (`SparqDictionaryClient`): zstd
@@ -113,7 +113,7 @@ requirement — a bare `0.15.0` means the `^0.15.0` range.) After install, verif
 the engine actually landed:
 
 ```sh
-node -e "import('@sparq-org/sparq').then(m=>m.SparqStore.fromString('<a> <b> <c> .','ntriples')).then(s=>{s.free?.();console.log('ok')})"
+node -e "import('@sparq-org/sparq').then(m=>m.SparqStore.fromString('<urn:a> <urn:b> <urn:c> .','ntriples')).then(s=>{s.free?.();console.log('ok')})"
 ```
 
 `npm run check:package` verifies the install hook and packed files. It also
@@ -128,18 +128,22 @@ Use `Store.loadDatasetWithContexts(text, [[url, documentText], …])` to keep
 named graphs or `Store.loadJsonLdWithContexts(text, contexts)` to fold them
 into the default graph. Both resolve context URLs only from the supplied pairs
 and throw an error naming any missing URL.
-For a smaller browser build, `npm run build:wasm:lean` omits these optional
-features. Calling `SparqStore.validate` then throws a clear error.
+The lean build (`npm run build:wasm:lean`) is for raw wasm use. It omits
+SHACL, JSON-LD, `StoreLoader` and `canonicalizeNQuads`. The wrapper imports
+the latter two by name, so rebuild with `npm run build:wasm` before using it.
 
 ### CommonJS (`require`) consumers
 
 The main entry (`@sparq-org/sparq`) is ESM-only: it is built from the `--target web`
 wasm-pack output, whose glue is a real ESM module. From CommonJS, reach it with a
-dynamic import — supported in CJS since Node 12.17, and the way to get the full
+dynamic import on Node 18+ to get the full
 RDF/JS wrapper (`SparqStore`, `Dataset`, `DataFactory`, …):
 
 ```js
-const { SparqStore } = await import('@sparq-org/sparq');   // inside an async function
+async function emptyStore() {
+  const { SparqStore } = await import('@sparq-org/sparq');
+  return SparqStore.empty();
+}
 ```
 
 `npm run build` **also** produces a `--target nodejs` build of the same engine,
@@ -171,7 +175,7 @@ const store = await SparqStore.fromString(`
   @prefix ex: <http://ex/> .
   ex:alice ex:name "Alice" ; ex:knows ex:bob .
   ex:bob   ex:name "Bob"@en .
-`, 'turtle'); // or 'ntriples' | 'nquads' | 'trig'
+`, 'turtle'); // or 'ntriples' | 'nquads' | 'trig' | 'jsonld'
 
 // SELECT → RDF/JS ResultStream<Bindings>
 const bindings = await store.queryBindings(
@@ -180,8 +184,10 @@ const bindings = await store.queryBindings(
 bindings.on('data', (row) => {
   console.log(row.get('s').value, '→', row.get('name').value);
 });
-bindings.on('end', () => console.log('done'));
-bindings.on('error', console.error);
+await new Promise((resolve, reject) => {
+  bindings.on('end', resolve);
+  bindings.on('error', reject);
+});
 
 // Synchronous materialisation remains available through query():
 const rows = store.query('SELECT ?s WHERE { ?s ?p ?o }'); // Bindings[]
@@ -226,35 +232,36 @@ for await (const row of store.queryBindingsStream('SELECT ?s ?o WHERE { ?s ?p ?o
 // Incremental, O(batch) quad-level updates (no index rebuild):
 store.addQuads([DF.quad(DF.namedNode('http://ex/d'), DF.namedNode('http://ex/p'), DF.literal('o'))]);
 store.removeQuads(store.match(null, DF.namedNode('http://ex/p')));
-store.applyDelta(insertQuads, deleteQuads); // deletes applied first, then inserts
+store.applyDelta(fromQuads.match(), []); // inserts first in the call, deletes applied first
 
 // Named graphs: load as a DATASET (N-Quads / TriG / fromQuads keep their graphs)
+const nquads = '<urn:s> <urn:p> "example" <urn:g> .';
 const ds = await SparqStore.fromString(nquads, 'nquads', { dataset: true });
 const namedRows = ds.query('SELECT ?g ?s WHERE { GRAPH ?g { ?s ?p ?o } }');
 ds.update('INSERT DATA { GRAPH <http://ex/g> { <http://ex/s> <http://ex/p> "o" } }');
 ds.match(null, null, null, DF.namedNode('http://ex/g')); // graph-aware lookup
 
-// Compressed ingest: .nt.zst (multi-frame OK) / .ttl.gz, codec sniffed by magic
-const fromZst = await SparqStore.fromCompressed(zstBytes, 'ntriples');
+// Streaming ingest from UTF-8 chunks
+const dataTurtle = '<urn:s> <urn:p> "example" .';
+const bytes = new TextEncoder().encode(dataTurtle);
+const streamed = await SparqStore.fromStream([bytes], 'turtle');
 
-// Streaming ingest: parse a fetch body as it arrives
-const response = await fetch('https://example.org/data.ttl');
-const streamed = await SparqStore.fromStream(response.body, 'turtle', { baseIri: response.url });
-
-// Memory-constrained devices: block-compressed index
-const compact = await SparqStore.fromString(bigTurtle, 'turtle', { compressed: true });
+// Block-compressed index
+const compact = await SparqStore.fromString(dataTurtle, 'turtle', { compressed: true });
 compact.heapBytes(); // rough wasm-side footprint
 
-// SHACL validation (data graph vs shapes graph) → a typed ValidationReport.
-// Stateless one-shot: does NOT consult the store's own triples (a drop-in for
-// rdf-validate-shacl). conforms counts every result; filter by severity for a gate.
+// SHACL checks the two arguments independently of the store's contents.
+const shapesTurtle = `
+  @prefix sh: <http://www.w3.org/ns/shacl#> .
+  <urn:shape> a sh:NodeShape ; sh:targetNode <urn:s> ; sh:nodeKind sh:IRI .
+`;
 const report = store.validate(dataTurtle, shapesTurtle, 'turtle'); // format defaults to 'turtle'
 report.conforms;                                                    // boolean
 for (const r of report.results) {
   console.log(r.focusNode, r.path, r.severity, r.message);          // per-violation fields
 }
 
-store.free(); // release wasm memory (also `using store = …` via Symbol.dispose)
+for (const handle of [compact, streamed, ds, fromQuads, store]) handle.free();
 ```
 
 ### `Dataset` — the full RDF/JS `Dataset` algebra, importable from a `<script type="module">`
@@ -274,20 +281,18 @@ The binary set ops are **library-agnostic**: `union(other)`,
 accept either another sparq `Dataset` **or any foreign RDF/JS dataset/store**
 (e.g. an [`N3.Store`](https://github.com/rdfjs/N3.js) or
 [`@rdfjs/dataset`](https://github.com/rdfjs/dataset)) — detected through the
-`[Symbol.iterator]` every RDF/JS dataset exposes, with a fast native path when
-the operand is our own:
+`[Symbol.iterator]` every RDF/JS dataset exposes.
 
 ```js
 import { Dataset } from '@sparq-org/sparq';
-import { Store as N3Store } from 'n3';
+import N3 from 'n3';
 
 const a = await Dataset.fromString('<http://ex/a> <http://ex/p> <http://ex/b> .', 'ntriples');
-const n3 = new N3Store(/* … RDF/JS quads from N3 … */);
-a.union(n3);         // works across libraries (foreign operand)
-a.intersection(n3);  // ditto
-a.difference(n3);
-a.contains(n3);
-a.equals(n3);
+const n3 = new N3.Store(a.toArray());
+const combined = a.union(n3);
+console.log(combined.size); // 1
+combined.free();
+a.free();
 ```
 
 > `toCanonical` returns the **RDFC-1.0** (RDF Dataset Canonicalization) canonical
@@ -300,22 +305,16 @@ a.equals(n3);
 > triple terms are outside the W3C RDFC-1.0 data model and `toCanonical` throws on
 > them.)
 
-Because the instance methods are
-synchronous, you obtain an instance through an **async factory** —
-`Dataset.create()` / `Dataset.fromString()` / `Dataset.fromQuads()` — each of
-which `await`s the wasm engine first. That is the lazy-load point: the
-~MB `.wasm` is fetched on the first `await Dataset.…`, never on import, and the
-cold start is paid at most once per page.
+The async factories `Dataset.create()`, `Dataset.fromString()` and
+`Dataset.fromQuads()` initialise wasm on first use. After `await init()`,
+`datasetFactory.dataset(quads?)` is synchronous. `dataset.import(stream)`
+returns a promise. Free each new dataset, including the result of `match()`.
 
-This is what makes the GitHub-issue ESM snippet (#981) work — you can import the
-name directly in a browser `<script type="module">` from any ESM CDN, and the
-engine streams in only when you first build a dataset:
+In a browser, serve the package with its sibling `dist/` and `wasm/` directories.
 
 ```html
 <script type="module">
-  // From an ESM CDN (or a bundler import) — the ~MB wasm is lazily fetched by
-  // the first `Dataset.fromString(...)`, not by the import below.
-  import { Dataset, DataFactory as DF } from "https://esm.sh/@sparq-org/sparq";
+  import { Dataset, DataFactory as DF } from "/sparq/dist/index.js";
 
   const ds = await Dataset.fromString(
     "<http://ex/a> <http://ex/name> \"Alice\" .",
@@ -324,7 +323,7 @@ engine streams in only when you first build a dataset:
   console.log(ds.size); // 1
 
   ds.add(DF.quad(DF.namedNode("http://ex/b"), DF.namedNode("http://ex/name"), DF.literal("Bob")));
-  for (const q of ds.match(null, DF.namedNode("http://ex/name"), null)) {
+  for (const q of ds.store.matchStream(null, DF.namedNode("http://ex/name"), null)) {
     console.log(q.subject.value, q.object.value);
   }
 
@@ -335,7 +334,7 @@ engine streams in only when you first build a dataset:
 ```
 
 If you only need the low-level engine handle, the wasm-pack `--target web` glue
-is itself a real ESM module — `import init, { Store } from ".../wasm/sparq_wasm.js";
+is itself a real ESM module — `import init, { Store } from "/sparq/wasm/sparq_wasm.js";
 await init();` — but `Dataset` (and `SparqStore`) is the ergonomic, memoised-init
 entry to prefer in an app.
 
@@ -344,13 +343,14 @@ entry to prefer in an app.
 ```js
 import { checkOwlDl } from '@sparq-org/sparq';
 
-const r = await checkOwlDl(tboxTurtle, aboxTurtle, {
+const tboxTurtle = '<urn:C> a <http://www.w3.org/2002/07/owl#Class> .';
+const r = await checkOwlDl(tboxTurtle, '<urn:x> a <urn:C> .', {
   inferred: 'direct',
   datatypeMap: 'extended',
   justifications: true,
 });
 r.consistent;          // true | false | 'unknown'
-r.reason;              // null, or { kind: 'OutOfFragment' | 'NotInDl' | 'ResourceBudget' | …, triples: [...] }
+r.reason;              // null or a reason object with kind-specific fields
 r.profile.dl;          // OWL 2 DL profile: true | false | 'unknown', with violations[] + unchecked[]
 r.unsatisfiable;       // named classes, sorted
 r.inferredSubClassOf;  // [[sub, super], …] entailed but not asserted, sorted
@@ -376,7 +376,7 @@ Answers are three-valued and never guessed. The decided fragment is SROIQ(D)
 without the top and bottom properties (property chains, nominals, inverses, qualified cardinality up to a fixed bound,
 the role characteristics, data properties over the OWL 2 datatype map and the ABox
 included, and keys over named individuals); **keys on a transitive or chained (non-simple) property, the top and bottom properties, datatypes outside
-the OWL 2 map and object/data property punning currently answer
+the selected map and object/data property punning currently answer
 `consistent: 'unknown'` with reason `OutOfFragment`** and the offending input triples (as
 N-Triples lines). A graph
 the OWL 2 RDF mapping cannot read also resolves `'unknown'` (reason `Malformed`,
@@ -402,7 +402,9 @@ const client = new SparqDictionaryClient({
 const { body, dictionary } = await client.fetch('https://host/sparql?query=…');
 ```
 
-Held dictionaries are advertised via `Sparq-Dictionary`; the response echoes
+Supply a decoder that accepts body and dictionary bytes and returns bytes or a
+promise of bytes. Only then does the client advertise held dictionaries via
+`Sparq-Dictionary`. The response echoes
 the one used and `Sparq-Dictionary-Current` triggers a background, content-
 verified warm-up from `GET /dictionary/{dict-id}` for the *next* request.
 

@@ -16,7 +16,7 @@ export { dataFactory, parseNTriples, writeQuads } from './rdf.js';
 
 // ---- eye-js-compatible types (mirrors eye-js lib/transformers.ts) ----
 
-/** The `output` mode for an implicit (query-less) reasoning call. */
+/** Defaults to `derivations`. An explicit query or a plus-rules mode rejects when `output` is set. */
 export type ICoreQueryOptions = {
   output?: 'derivations' | 'deductive_closure' | 'deductive_closure_plus_rules'
     | 'grounded_deductive_closure_plus_rules' | 'none';

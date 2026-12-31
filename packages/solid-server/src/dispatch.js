@@ -77,7 +77,7 @@ function authRequestView(method, url, rawHeaders) {
  *
  * The dispatcher owns the whole host contract:
  * - the {@link MAX_BODY_BYTES} request-body ceiling → the 413 response shape;
- * - trap recycle ([SONNET-4.6] sq-250si): a `WebAssembly.RuntimeError` frees the poisoned
+ * - trap recovery when a `WebAssembly.RuntimeError` frees the poisoned
  *   instance, constructs a fresh pod via `makePod()`, and answers 503 — a later request is
  *   never served by a poisoned instance. If the replacement `makePod()` throws, the dispatcher
  *   fails closed: the poisoned instance is discarded anyway, later dispatches retry the
@@ -88,8 +88,7 @@ function authRequestView(method, url, rawHeaders) {
  *   retired instance is freed only after its last in-flight request has returned;
  * - copying + freeing the wasm `LwsResponse` before it is handed back;
  * - any other pod/authenticator failure → the 500 response shape.
- * A malformed dispatch call (odd `rawHeaders`, a non-buffer body) throws instead — that is a
- * caller contract violation, not a request outcome.
+ * An odd header count, an unsupported body type or a call after `free()` rejects the promise.
  *
  * @param {() => { handleRequest: Function, free?: Function }} makePod - Factory that constructs a
  *   fresh pod. Called once up front and again after each wasm trap.

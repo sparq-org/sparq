@@ -176,12 +176,9 @@ function parseRowBatch(buf: string, start: number, end: number): JsonRow[] | und
 }
 
 /**
- * Incremental parser for a *chunked* SPARQL 1.1 JSON results document (the
- * engine's chunk sequence concatenates to one valid document): feed chunks
- * with `push()`, get back the solution rows completed by each chunk. Holds at
- * most one chunk plus a partial row in memory — never the whole document.
- * Parse whole-row chunks in one batch. For arbitrary splits a string-aware
- * scanner emits the completed rows and keeps the unfinished one.
+ * Reads the engine's compact SPARQL JSON chunks. SELECT requires the exact
+ * `"bindings":[` marker. Until then the parser buffers the header or detects an
+ * ASK boolean. Each push returns complete rows and retains any unfinished row.
  */
 export class SparqlJsonRowsParser {
   #buf = '';
@@ -358,7 +355,8 @@ function noLoneSurrogate(value: string, what: string): string {
 }
 
 /**
- * Serialises a term to its N-Triples (and SPARQL constant) form. IRIs are percent-encoded
+ * Returns an empty string for DefaultGraph. Variables throw.
+ * Serialises IRIs, blank nodes and literals as N-Triples tokens. IRIs are percent-encoded
  * (see {@link escapeIri}) and literal values escaped; a blank-node label that is not a
  * `BLANK_NODE_LABEL`, a language tag that is not a `LANGTAG`, a direction other than
  * `ltr`/`rtl`, or a lone surrogate throws an `Error` instead.

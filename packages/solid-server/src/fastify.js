@@ -33,10 +33,12 @@ function groupResponseHeaders(flat) {
  *
  * ```js
  * import { solidPod } from '@sparq-org/solid-server/fastify';
- * await fastify.register(solidPod, { baseUrl, ownerWebid, oidc });
+ * import Fastify from 'fastify';
+ * const fastify = Fastify();
+ * await fastify.register(solidPod, { baseUrl: 'http://127.0.0.1:3000' });
  * ```
  *
- * Everything is mechanical over `createSolidPod().dispatch()`:
+ * The plugin awaits `createSolidPod()` and forwards requests to `pod.dispatch()`.
  * - all content-type parsers are replaced with a single `'*'` buffer parser so JSON-LD/N3/
  *   Turtle bytes reach wasm unparsed, capped at the host's 2 MiB ceiling;
  * - `FST_ERR_CTP_BODY_TOO_LARGE` is mapped to the host's plain-text 413 shape;

@@ -4,7 +4,7 @@
  * OWN wasm bundle (`wasm-dl/`, built from `crates/sparq-dl-wasm`).
  *
  * The bundle is loaded LAZILY: nothing here imports it statically, so a page that imports
- * `@sparq-org/sparq` but never calls {@link checkOwlDl} never fetches it. The first call
+ * `@sparq-org/sparq` loads it only for a DL check or {@link openOwlDlSession}. The first call
  * imports `../wasm-dl/sparq_dl_wasm.js` dynamically and initialises it (in Node from the bytes
  * on disk, elsewhere by `fetch` relative to the module); the load is memoised and a failed
  * initialisation is retried on the next call (a browser keeps a failed glue-module fetch cached).

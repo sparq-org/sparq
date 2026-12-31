@@ -5,6 +5,7 @@ export type ReleasedRow = Record<string, ReleasedTerm>;
 /** Research-grade key. The caller must protect and store the secret; the package never persists it. */
 export interface Issuer { secretKeyHex: string; publicKey: string; seedHex?: never }
 export interface TestIssuer { seedHex: string; publicKey: string; secretKeyHex?: never }
+/** Version and index must be nonnegative safe integers. */
 export interface StatusRef { status_list: string; version: number; index: number }
 export interface Credential {
   graphNQuads: string; salt: string; issuer: string; signature: string; statusRef: StatusRef;
@@ -56,8 +57,10 @@ export interface VerificationReport {
 }
 export type VerificationResult = { verified: true; released: ReleasedRow[]; report: VerificationReport; reason?: never } |
   { verified: false; released: ReleasedRow[]; reason: string; report?: never };
+/** Resolves with the presentation and its released rows. Invalid policy versions reject. */
 export function prove(input: { query: string; credentials: Credential[]; policy: Policy; nonce: string }):
   Promise<{ presentation: Presentation; result: ReleasedRow[] }>;
+/** Checks the proof before consuming the nonce. Refusals resolve with a reason and no rows. */
 export function verify(input: {
   expectedQuery: string; presentation: Presentation; policy: Policy; nonce: string; seenNonces: SeenNonces;
 }): Promise<VerificationResult>;

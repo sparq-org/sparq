@@ -156,18 +156,17 @@ const DEAD_HANDLE: SubscriptionHandle = { close: () => {} };
  * - per subscription: `onOpen` when its `subscribe` frame is actually sent; then `onEvent`
  *   with the `subscribed` ack, the sequence-0 snapshot `notification`, and each subsequent
  *   diff. A server refusal or terminating error arrives as `onEvent({kind:"error"})`
- *   followed by `onClose()` — the same order the SSE transport reports, so the same
- *   handler code drives both transports.
+ *   followed by `onClose()`. SSE registration failures call `onClose(error)` directly.
  * - per socket: `onOpen` on handshake completion; `onClose(error?)` when the socket ends.
  *   A browser deliberately hides WHY a WS handshake failed (no status is exposed on
  *   `onerror`/`onclose`), so an abnormal close carries an honest LIST of the possible
  *   causes (401 token refusal / unreachable server / mixed content) rather than a guessed
  *   single one.
  *
- * Closing a per-subscription handle sends `{"unsubscribe":{"id"}}` once the id is known
+ * Closing a per-subscription handle sends `{"unsubscribe":{"id":1}}` once the id is known
  * (releasing the server-side slot) and swallows the matching `unsubscribed` ack; closing
- * the socket ends everything. The caller runs the SAME `connectionSafetyWarnings`
- * classifier before connecting — this transport adds no bypass of it.
+ * the socket ends everything. Pass `options.webSocketImpl` to override the global
+ * constructor. The caller can check `connectionSafetyWarnings` before connecting.
  */
 export function openSubscriptionSocket(
   config: EndpointConfig,

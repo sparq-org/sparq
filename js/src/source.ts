@@ -42,7 +42,8 @@ type MatchTerm = RDF.Term | null | undefined;
 export interface SparqSourceOptions {
   /**
    * Quads applied per delta while consuming an incoming stream ({@link SparqSource.import} /
-   * {@link SparqSource.remove}). Defaults to 1024.
+   * {@link SparqSource.remove}). Defaults to 1024. Invalid values throw `RangeError` synchronously.
+   * Use a non-negative safe integer.
    *
    * - `n > 0` — apply every `n` buffered quads (plus the remainder on `end`), so at most `n`
    *   quads are held on the JS side no matter how long the stream is. Quads applied before a

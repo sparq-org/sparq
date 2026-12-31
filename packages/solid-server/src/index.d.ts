@@ -5,7 +5,9 @@ import type { IncomingMessage, Server, ServerResponse } from 'node:http';
 import type { ChildProcess } from 'node:child_process';
 
 export interface SolidServerOptions {
+  /** Loopback port, 0 through 65535. Defaults to 3000. */
   port?: number;
+  /** HTTP(S) origin. Defaults to http://127.0.0.1:<port>. Required for port 0. */
   baseUrl?: string;
   ownerWebid?: string;
   /** Verify Solid-OIDC credentials in Node; failed or absent credentials remain anonymous. */
@@ -32,7 +34,7 @@ export interface NativeSolidServer {
   closeAsync(signal?: 'SIGINT' | 'SIGTERM'): Promise<void>;
 }
 
-/** Start a loopback-only local-development server, with ephemeral storage by default. */
+/** Start a loopback server. Native modes reject `ownerWebid` and `oidc`. Wasm rejects `signal`. */
 export function startSolidServer(options: SolidServerOptions & ({ protocol: 'lws' } | { native: true })): Promise<NativeSolidServer>;
 export function startSolidServer(options?: SolidServerOptions & { protocol?: 'solid'; native?: false }): Promise<SolidHttpServer>;
 export function startSolidServer(options: SolidServerOptions): Promise<SolidHttpServer | NativeSolidServer>;
@@ -68,7 +70,7 @@ export interface SolidPod {
   ownerWebid: string;
   /** Dispatch one request to the pod; owns body ceiling, trap recycle, and response copy. */
   dispatch(request: DispatchRequest): Promise<DispatchResult>;
-  /** Release the wasm instance; dispatch() afterwards throws. */
+  /** Retire the pod. Later dispatch calls return rejected promises. */
   free(): void;
 }
 

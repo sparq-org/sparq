@@ -7,8 +7,8 @@ unless the verifier supplies an agreed dataset commitment. This does not establi
 that every credential available elsewhere was presented. Repeated questions can
 reveal more through their answers. Queries, capacities and released results are public.
 
-Use `verify` on the full RDF result. For eligible catalogue plans it
-recomputes projected bindings, checks unsliced order on disclosed keys
+Pass the stored request, presentation and nonce store to `verify`.
+For eligible catalogue plans it recomputes projected bindings, checks unsliced order on disclosed keys
 and checks terminal DISTINCT or REDUCED uniqueness before accepting a proof.
 The `released-bindings` example combines these checks. Its constant filter
 is folded at plan time. Issue a fresh request for the updated catalogue key.
@@ -16,13 +16,32 @@ Hidden inputs, removed rows and sliced results still require circuit checks.
 
 ## API
 
+Use ESM on Node 24 or later. This single-process example uses a catalogued
+ASK query that supports the optional wasm prover.
+
 ```js
+import { randomBytes } from 'node:crypto';
 import { issuerKeygen, issue, request, prove, verify } from '@sparq-org/zk-query';
 const issuer = issuerKeygen();
+const graphNQuads = `<urn:vc> <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <https://www.w3.org/2018/credentials#VerifiableCredential> .
+<urn:vc> <https://www.w3.org/2018/credentials#credentialSubject> <urn:subject> .
+<urn:vc> <https://www.w3.org/2018/credentials#issuer> <urn:issuer> .
+`;
+const status = { proofConfigNQuads: `_:proof <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <https://w3id.org/security#DataIntegrityProof> .
+_:proof <https://w3id.org/security#cryptosuite> "schnorr-poseidon2-merkle-2026"^^<https://w3id.org/security#cryptosuiteString> .
+_:proof <https://w3id.org/security#proofPurpose> <https://w3id.org/security#assertionMethod> .
+_:proof <https://w3id.org/security#verificationMethod> <urn:method> .
+` };
 const credential = issue({ issuer, graphNQuads, status });
-const stored = request({ query, policy, nonce });
-const { presentation, result } = await prove({ request: stored, credentials });
-const checked = await verify({ request: stored, presentation, seenNonces });
+const policy = {
+  bounds: { credentials: 1, quadsPerCredential: 3, rowsPerTable: 1 },
+  trustedIssuers: [issuer.publicKey],
+  trustMembers: [{ issuer: 'urn:issuer', verificationMethod: 'urn:method', publicKey: issuer.publicKey }],
+  audience: 'urn:sparq:test:verifier',
+};
+const stored = request({ query: 'ASK {}', policy, nonce: randomBytes(32).toString('hex') });
+const { presentation } = await prove({ request: stored, credentials: [credential], backend: 'wasm' });
+const checked = await verify({ request: stored, presentation, seenNonces: new Set() });
 if (!checked.verified) throw new Error(checked.reason);
 ```
 
@@ -34,7 +53,7 @@ with the package version that issued them, or issue fresh requests after upgradi
 A holder using the refreshed catalogue refuses a request with an older plan hash with
 `stored request reconstruction differs`.
 
-`policy` requires `bounds`, `trustedIssuers` and `audience`. Bounds contain
+`policy` requires `bounds`, `trustedIssuers`, `trustMembers` and `audience`. Bounds contain
 `credentials`, `quadsPerCredential` and `rowsPerTable`; trusted issuers are suite
 public keys. `credentialQuadBounds` optionally refines ordered credential slots.
 `trustMembers` supplies the verifier's complete authorization entries as
@@ -80,7 +99,7 @@ opening in the same slot and to the verifier's issuer root.
 Hidden presentations carry `signatureMode: 1`. Credential openings, presentation
 salts and query traces are private in both modes.
 
-Nonce and test seeds are full hexadecimal byte strings. Returned nonce strings
+The nonce and test seeds each encode 32 bytes in hex, optionally prefixed with `0x`. Returned nonce strings
 are canonical lowercase hexadecimal. Production `secretKeyHex` is opaque random
 secret material for the suite's key derivation. `issuerKeygen()` takes no seed.
 `testIssuerKeygen(seedHex)` returns a deterministic test issuer;
@@ -89,16 +108,9 @@ issuance entry point and refuses production issuer objects. Ordinary `issue`
 draws a fresh platform-CSPRNG salt and refuses an issuance seed.
 
 Issuance requires `status`, `{ proofConfigNQuads }`: the complete Data Integrity
-proof configuration. It has exactly these statements about one blank node, with an
-optional `<http://purl.org/dc/terms/created>` statement whose `xsd:dateTime` literal
-has a time zone:
-
-```turtle
-_:proof <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <https://w3id.org/security#DataIntegrityProof> .
-_:proof <https://w3id.org/security#cryptosuite> "schnorr-poseidon2-merkle-2026"^^<https://w3id.org/security#cryptosuiteString> .
-_:proof <https://w3id.org/security#proofPurpose> <https://w3id.org/security#assertionMethod> .
-_:proof <https://w3id.org/security#verificationMethod> <https://issuer.example/#key> .
-```
+proof configuration. Use the four statements shown above
+on one blank node. You can add a `<http://purl.org/dc/terms/created>` statement
+with a zoned `xsd:dateTime` literal.
 
 For indexed issuance, use the same statements with the typed cryptosuite name
 `schnorr-poseidon2-merkle-pos-2026`. Both suites require the complete configuration
@@ -174,11 +186,8 @@ catalogued combinations prove.
   `dcterms:created` in the proof configuration to be a zoned `xsd:dateTime`
   (`indexed creation time`).
 
-```js
-const holder = holderKeygen();            // holder keeps secretKeyHex
-const snapshot = statusSnapshot(list);    // verifier checks the list, keeps snapshot.digest
-const { presentation } = await prove({ request: stored, credentials, holder, statusLists: [list] });
-```
+For holder binding, pass the key named by the credential. For status checks,
+pass the lists corresponding to the verifier's accepted snapshots.
 
 A set status bit, a list whose snapshot the request does not accept, a missing
 list and a missing or unrequested holder key refuse before proving. A credential
@@ -193,8 +202,8 @@ An interpreter capacity failure rejects `prove` with `capacity refusal`.
 Supply `onCapacityDiagnostic` to receive the reason locally. The callback can
 be async and may finish after `prove` rejects. Callback exceptions and promise
 rejections are discarded. Keep its output on the holder's machine.
-`verify` returns `{ verified, released, reason?, report }`. Refusals contain no
-report. Successful reports contain `rule` with the exact query and plan hash,
+`verify` resolves to `{ verified: false, released: [], reason }` on refusal or
+`{ verified: true, released, report }` on success. Successful reports contain `rule` with the exact query and plan hash,
 `issuers` with the whole trusted public-key set relied on for membership
 authorization (this differs from `@sparq-org/zk-result`, whose `issuers` lists the
 slots the proof used, so do not read the two fields the same way),
@@ -219,7 +228,7 @@ Missing stores fail closed.
 
 For a verifier-agreed `inputCommitment`, the holder passes the existing commitment's
 salt as `backend: { type: 'native', presentationSaltHex }` (or the corresponding
-WebAssembly option). The salt is a full hexadecimal byte string, goes only into
+WebAssembly option). The salt encodes 32 bytes in hex, goes only into
 private witness inputs, and is checked against the stored commitment in Rust.
 Omitting this prover option draws a fresh random presentation salt.
 

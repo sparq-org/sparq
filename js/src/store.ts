@@ -128,12 +128,11 @@ export type ByteChunks =
 
 export interface SparqStoreOptions {
   /**
-   * Store the index block-compressed (~half the index memory at a bounded
-   * per-scan decode cost) — the right default when RAM, not CPU, binds.
+   * Use block compression for the index. Defaults to `false`.
    */
   compressed?: boolean;
   /**
-   * Preserve named graphs from N-Quads / TriG (or `fromQuads`) as separate
+   * Preserve named graphs on load (default `false` for `SparqStore`) as separate
    * graphs instead of folding them into the default graph — enables
    * `GRAPH <iri> { … }` / `GRAPH ?g { … }`, `FROM (NAMED)` and updates with
    * `GRAPH` blocks, and makes `match()` graph-aware. Not combinable with
@@ -270,7 +269,7 @@ export class SparqStore implements RDF.StringSparqlQueryable<RDF.BindingsResultS
   }
 
   /**
-   * [SONNET-4.6] sq-3ul2n.5: parses UTF-8 RDF bytes without first building a JS string.
+   * Requires `bytes-ingest`. Parses UTF-8 RDF bytes without first building a JS string.
    * This is the cheap ingest path for fetch/File sources:
    * `SparqStore.fromBytes(new Uint8Array(await response.arrayBuffer()), format)`.
    * `options.baseIri` is supported; dataset/compressed storage modes still require their
@@ -299,12 +298,12 @@ export class SparqStore implements RDF.StringSparqlQueryable<RDF.BindingsResultS
   /**
    * Parses an RDF document from byte chunks as they arrive, so that the document is never
    * held whole: `SparqStore.fromStream(response.body, 'turtle', { baseIri: response.url })`.
-   * A chunk may end anywhere, also inside a UTF-8 character. The result is the store
-   * {@link fromString} builds from the whole text; a leading byte order mark is skipped.
+   * Requires `stream-ingest` and `Uint8Array` chunks. A chunk may end inside a UTF-8
+   * character. The loader skips a leading byte order mark.
    *
-   * `format` is `'turtle'`, `'trig'`, `'ntriples'` or `'nquads'`; JSON-LD cannot be
-   * streamed. `options.dataset` and `options.baseIri` can be combined here. A syntax error,
-   * invalid UTF-8 or a failing source rejects the promise and cancels a `ReadableStream`.
+   * `format` defaults to `'turtle'`. TriG, N-Triples and N-Quads also work.
+   * JSON-LD cannot be streamed. `dataset` and `baseIri` can be combined here.
+   * Parse and source errors reject the promise. Early exit cancels an open reader.
    */
   static async fromStream(
     source: ByteChunks,
@@ -656,22 +655,11 @@ export class SparqStore implements RDF.StringSparqlQueryable<RDF.BindingsResultS
    * [OPUS-4.8] sq-pxls (#162): validates an RDF **data graph** against a SHACL
    * **shapes graph**, returning a typed SHACL {@link ValidationReport}.
    *
-   * Both arguments are RDF documents in the same `format` {@link fromString}
-   * accepts (`"turtle"` (default) | `"ntriples"` | `"nquads"` | `"trig"`);
-   * they are parsed identically (named graphs folded into the default graph).
-   * This is a **stateless one-shot** — it does NOT consult the receiver's
-   * stored triples — so it is the ergonomic drop-in for `rdf-validate-shacl`'s
-   * `validate(dataDataset, { shapes })`, running through `sparq-shacl`'s SHACL
-   * Core + SHACL-SPARQL (`sh:sparql`, §5.2) engine inside wasm. The JSON the
-   * binding returns is parsed into the typed report here, so the caller never
-   * touches the raw string.
+   * Pass data and shapes as strings in the same format (Turtle by default).
+   * The published bundle also accepts N-Triples, N-Quads, TriG and JSON-LD.
+   * Named graphs are folded into the default graph. This call ignores stored triples.
    *
-   * `report.conforms` counts EVERY result regardless of severity (the W3C-suite
-   * notion); filter `report.results` by `severity` for a violations-only gate.
-   * Throws only if a graph fails to parse; malformed shapes are skipped by the
-   * engine, never surfaced. Validation is in-process and best for small
-   * documents (~10–100 triples); validate large graphs server-side via the
-   * `sparq-server` HTTP `validate` path instead (the other half of #162).
+   * `report.conforms` is false for any result, including warnings. Parse errors throw.
    *
    * Requires a `shacl`-enabled wasm bundle (the published `@sparq-org/sparq` ships
    * one); a `shacl`-less custom build throws a clear error here rather than a
@@ -813,8 +801,8 @@ export class SparqStore implements RDF.StringSparqlQueryable<RDF.BindingsResultS
   /**
    * Rebuilds the store in place without the space that deleted triples still take: `update`
    * and `applyDelta` mask deleted triples and never remove a term. Queries keep their
-   * solutions, though rows without an `ORDER BY` may come in another order. The freed space is reused by later writes and {@link heapBytes} falls, but
-   * WebAssembly memory never shrinks, so the tab keeps the pages it has already grown to.
+   * solutions, though rows without an `ORDER BY` may change order. Later writes can
+   * reuse the space. WebAssembly memory never shrinks. Requires the `compact` feature.
    * Costs O(store): call it after a batch of deletes, not after each write.
    */
   compact(): void {

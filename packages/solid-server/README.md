@@ -43,7 +43,7 @@ const server = await startSolidServer({
 // Later: await server.closeAsync();
 ```
 
-Options may also come from `SPARQ_SOLID_PORT` (or `PORT`),
+The CLI takes defaults from `SPARQ_SOLID_PORT` (or `PORT`),
 `SPARQ_SOLID_BASE_URL`, and `SPARQ_SOLID_OWNER_WEBID`.
 
 ## Native Solid and LWS modes
@@ -69,18 +69,20 @@ files. A missing platform package produces an error naming that package.
 Installed package versions must match the host. The CLI forwards SIGINT/SIGTERM,
 bounds shutdown, and exits with the native process.
 
-The platform packages are not yet published to npm, so an npm install runs the
-WebAssembly mode only. Until they are, run `sparq-lws-core` directly (a source
-build or the `ghcr.io/sparq-org/sparq-lws-core` image) for the native server.
+The source manifest has no platform pins. The native commands above require a
+matching platform package. Without one, use the WebAssembly
+mode or run `sparq-lws-core` directly.
 
 Native mode binds loopback and maps `--port` to `SOLID_SERVER_BIND`, and
 `--base-url` to `SOLID_SERVER_BASE_URL`, with memory as the native default.
 Users can pass the binary's documented `SOLID_SERVER_*` and `PSS_SPARQ_*`
 settings through the environment.
 
-The Node API mirrors the CLI:
+With the platform package installed, use the same options from Node.
 
 ```js
+import { startSolidServer } from '@sparq-org/solid-server';
+
 const nativeServer = await startSolidServer({
   protocol: 'lws', // or protocol: 'solid', native: true
   port: 3000,
@@ -113,7 +115,7 @@ including its actual ephemeral port and transport scheme.
   used in DPoP proofs; the verifier dereferences the WebID and issuer JWKS.
 - TLS, persistent storage, notifications, PoP, and native networking remain
   outside the wasm module.
-- [GPT-5.6] The shipped full build includes query-only GET/POST `/sparql` for
+- The shipped full build includes query-only GET/POST `/sparql` for
   SELECT, ASK, and CONSTRUCT. Its dataset contains one named graph per resource
   the authenticated WebID may read; the default graph is empty. SPARQL Update
   is not exposed.
@@ -124,20 +126,21 @@ including its actual ephemeral port and transport scheme.
 
 `startSolidServer({ port, baseUrl, ownerWebid, oidc })` resolves to a Node
 `http.Server` after it is listening. The package adds
-`server.closeAsync(): Promise<void>` for clean shutdown. One server instance
-reuses one wasm pod, so writes remain visible until shutdown. `ownerWebid`
-provisions the root WAC policy; in OIDC mode it is not an authentication claim.
+`server.closeAsync(): Promise<void>` for clean shutdown. The port defaults to 3000. `baseUrl` defaults to
+`http://127.0.0.1:<port>`. Supply an HTTP(S) origin when using port 0.
+`ownerWebid` defaults to `https://example.invalid/profile/card#me` and provisions
+the root WAC policy. A wasm trap returns 503 and discards the pod's data.
 
 ### Bring your own transport
 
-`createSolidPod({ baseUrl, ownerWebid, oidc })` resolves to the same pod behind a
+`createSolidPod({ baseUrl, ownerWebid, oidc })` requires `baseUrl` and creates a new pod behind a
 transport-agnostic dispatcher, with no listener attached. `dispatch({ method, url,
 rawHeaders, body })` resolves to `{ status, headers, body }` and owns the whole host
 contract — the 2 MiB body ceiling (413), wasm-trap recycle (503, never a poisoned
 instance), response copy + free, and repeated headers preserved flat in both
 directions. Call `pod.free()` when done.
 
-For apps already on [Fastify](https://fastify.dev/) (an optional peer dependency),
+For apps using [Fastify](https://fastify.dev/) (optional peer `^5.12.10`),
 register the first-party plugin — it mounts the pod as a catch-all route, keeps
 body bytes unparsed for wasm, and maps the body-limit error to the host 413 shape:
 
@@ -146,7 +149,7 @@ import Fastify from 'fastify';
 import { solidPod } from '@sparq-org/solid-server/fastify';
 
 const fastify = Fastify();
-await fastify.register(solidPod, { baseUrl, ownerWebid });
+await fastify.register(solidPod, { baseUrl: 'http://127.0.0.1:3000' });
 ```
 
 Do not add `@fastify/cors` in front of the pod: the wasm router owns CORS. The
