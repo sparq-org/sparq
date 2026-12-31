@@ -1178,16 +1178,17 @@ fn densify_segments(segs: &[Node]) -> Result<Vec<Coord<f64>>, GeoError> {
     Ok(out)
 }
 
+/// Is this the same vertex? The computed end of an arc is seldom exactly the written start of
+/// the next segment, and both together would give the curve a tiny spike.
+fn same_vertex(a: Coord<f64>, b: Coord<f64>) -> bool {
+    (a.x - b.x).abs() <= 1e-9 && (a.y - b.y).abs() <= 1e-9
+}
+
 /// Appends `next` onto `out`, dropping a leading point that coincides with the
 /// current tail (segments share their boundary vertex).
 fn append_joined(out: &mut Vec<Coord<f64>>, next: Vec<Coord<f64>>) {
-    let mut iter = next.into_iter();
-    if let (Some(&last), Some(first)) = (out.last(), iter.clone().next()) {
-        if (last.x - first.x).abs() < f64::EPSILON && (last.y - first.y).abs() < f64::EPSILON {
-            iter.next(); // skip the duplicate join point
-        }
-    }
-    out.extend(iter);
+    let shared = matches!((out.last(), next.first()), (Some(&a), Some(&b)) if same_vertex(a, b));
+    out.extend(next.into_iter().skip(usize::from(shared)));
 }
 
 /// Densifies a `gml:Arc` / `gml:ArcString`: a poly-arc through control points,
@@ -1213,66 +1214,53 @@ fn densify_arc_string(pts: &[Coord<f64>]) -> Result<Vec<Coord<f64>>, GeoError> {
     Ok(out)
 }
 
-/// The polyline through three points `(a, b, c)` along the circular arc that
-/// passes through all three, sampled at most [`ARC_STEP_DEG`] degrees apart. If
-/// the three points are collinear (no finite circumcentre) the arc degenerates to
-/// the two chords `a-b-c`.
+/// The polyline from `a` to `c` along the circular arc through `b`, sampled at most
+/// [`ARC_STEP_DEG`] degrees apart. If the three points are collinear, the arc is the two
+/// chords `a-b-c`.
 fn densify_three_point_arc(a: Coord<f64>, b: Coord<f64>, c: Coord<f64>) -> Vec<Coord<f64>> {
-    // Circumcentre of triangle abc (intersection of perpendicular bisectors).
-    // d = 2 * (ax(by-cy) + bx(cy-ay) + cx(ay-by)); collinear when d ~ 0.
-    let d = 2.0 * (a.x * (b.y - c.y) + b.x * (c.y - a.y) + c.x * (a.y - b.y));
-    if d.abs() < 1e-12 {
-        return vec![a, b, c]; // collinear: just the chords
-    }
-    let a2 = a.x * a.x + a.y * a.y;
-    let b2 = b.x * b.x + b.y * b.y;
-    let c2 = c.x * c.x + c.y * c.y;
-    let ux = (a2 * (b.y - c.y) + b2 * (c.y - a.y) + c2 * (a.y - b.y)) / d;
-    let uy = (a2 * (c.x - b.x) + b2 * (a.x - c.x) + c2 * (b.x - a.x)) / d;
-    let center = Coord { x: ux, y: uy };
-    let r = ((a.x - ux).powi(2) + (a.y - uy).powi(2)).sqrt();
-
+    // Seen from `a`, so that large ordinates lose no precision.
+    let (ab, ac) = (b - a, c - a);
+    let (ab2, ac2) = (ab.x * ab.x + ab.y * ab.y, ac.x * ac.x + ac.y * ac.y);
+    // Twice the area of the triangle, positive if the arc runs counter-clockwise.
+    let cross = ab.x * ac.y - ab.y * ac.x;
+    let center = Coord {
+        x: (ac.y * ab2 - ab.y * ac2) / (2.0 * cross),
+        y: (ab.x * ac2 - ac.x * ab2) / (2.0 * cross),
+    };
+    let r = center.x.hypot(center.y);
     let ang = |p: Coord<f64>| (p.y - center.y).atan2(p.x - center.x);
-    let a_ang = ang(a);
-    let b_ang = ang(b);
-    let c_ang = ang(c);
-
-    // Direction: does going a->b->c sweep counter-clockwise (positive cross)?
-    let cross = (b.x - a.x) * (c.y - a.y) - (b.y - a.y) * (c.x - a.x);
-    let ccw = cross > 0.0;
-
-    // Total sweep a->c in the chosen direction, validated to pass through b.
-    let sweep = directed_sweep(a_ang, c_ang, ccw);
-    let to_b = directed_sweep(a_ang, b_ang, ccw);
-    // If b is not between a and c in this direction, the geometry is ill-posed;
-    // fall back to the chords rather than producing a wrong-way arc.
-    if to_b > sweep + 1e-9 {
+    let start = ang(Coord::zero());
+    let sweep_to = |p: Coord<f64>| {
+        let sweep = if cross > 0.0 {
+            ang(p) - start
+        } else {
+            start - ang(p)
+        };
+        sweep.rem_euclid(std::f64::consts::TAU)
+    };
+    let sweep = sweep_to(ac);
+    // Rounding can place `b` outside of the arc if `a` and `c` nearly coincide. The chords
+    // also keep an ordinate that is not finite, for the check of the whole geometry.
+    if !r.is_finite() || cross.abs() <= 1e-12 * ab2.max(ac2) || sweep_to(ab) > sweep {
         return vec![a, b, c];
     }
 
-    let step = ARC_STEP_DEG.to_radians();
-    let n = (sweep / step).ceil().max(1.0) as usize;
-    let mut out = Vec::with_capacity(n + 1);
-    for k in 0..=n {
+    let n = (sweep / ARC_STEP_DEG.to_radians()).ceil() as usize;
+    // The arc has its two ends exactly as they are written.
+    let mut out = vec![a];
+    for k in 1..n {
         let t = sweep * (k as f64) / (n as f64);
-        let theta = if ccw { a_ang + t } else { a_ang - t };
-        out.push(Coord { x: center.x + r * theta.cos(), y: center.y + r * theta.sin() });
+        let theta = if cross > 0.0 { start + t } else { start - t };
+        out.push(
+            a + center
+                + Coord {
+                    x: r * theta.cos(),
+                    y: r * theta.sin(),
+                },
+        );
     }
+    out.push(c);
     out
-}
-
-/// The positive sweep angle (in `[0, 2π)`) from `from` to `to` going CCW, or its
-/// complement going CW.
-fn directed_sweep(from: f64, to: f64, ccw: bool) -> f64 {
-    let two_pi = std::f64::consts::TAU;
-    let mut delta = if ccw { to - from } else { from - to };
-    while delta < 0.0 {
-        delta += two_pi;
-    }
-    while delta >= two_pi {
-        delta -= two_pi;
-    }
-    delta
 }
 
 /// Densifies a `gml:CircularArcByCenterPoint` / `gml:ArcByCenterPoint`: a centre
@@ -1392,10 +1380,11 @@ fn build_surface_ring(wrap: &Node) -> Result<LineString<f64>, GeoError> {
             ));
         }
         // Close the ring if the densified arcs did not return exactly to start.
-        if let (Some(&first), Some(&last)) = (coords.first(), coords.last()) {
-            if (first.x - last.x).abs() > 1e-9 || (first.y - last.y).abs() > 1e-9 {
-                coords.push(first);
-            }
+        let (first, last) = (coords[0], coords.len() - 1);
+        if same_vertex(first, coords[last]) {
+            coords[last] = first;
+        } else {
+            coords.push(first);
         }
         return Ok(LineString::new(coords));
     }

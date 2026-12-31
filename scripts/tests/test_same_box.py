@@ -255,7 +255,7 @@ def run_case(box, name, *, queries=None, fault="", send=None, args=(), iters="2"
                    ORE_CORPUS_DIR="ore", REASON_EL_ONTOLOGIES="go", REASON_QL_SUITES="npd",
                    JENA_HOME=box / "jena", FUSEKI_DIR=box / "jena", FUSEKI_FETCH="0",
                    FUSEKI_GEO_JAR=box / "jena/fuseki-server.jar", GEO_FETCH_JENA="0",
-                   FUSEKI_STOP_S="1", GEO_SMOKE="1", GEO_GEOGRAPHICA="1", GG_WORKLOADS="sample",
+                   FUSEKI_STOP_S="1", GEO_SMOKE="1", GEO_GEOGRAPHICA="1",
                    HDT_ARCHIVE="test.hdt", HDT_ITERS="1", SHACL_UNIVS="1", SHACL_ITERS="1",
                    LUBM_UNIVS="2", MAT_ITERS="1", CLI=box / "bin/sparq-cli",
                    FTS_N="7", FTS_ITERS="1", JENA_TEXT_PORT=free_port(), SPARQ_PORT=free_port(),
@@ -481,6 +481,16 @@ class Runners(unittest.TestCase):
             row = geo["count_crosscheck"][f"nearest_k{k}"]
             self.assertTrue(row["entity_ids_agree"])
             self.assertEqual(set(row["jena_entity_ids"]), {f"<urn:{i}>" for i in range(k)})
+
+    def test_every_geographica_query_has_a_pinned_count(self):
+        # The comparison takes its list of queries from the counts.
+        queries = ROOT / "bench/geo/queries-geographica"
+        pinned = [line.split("\t")[0] for line in
+                  (queries / "expected-geographica.tsv").read_text().splitlines() if line[0] != "#"]
+        names = {path.name.removesuffix(".rq") for path in queries.glob("*.rq")}
+        jena = {name for name in names if name.endswith(".jena")}
+        self.assertEqual(sorted(pinned), sorted(names - jena))
+        self.assertLessEqual({name.removesuffix(".jena") for name in jena}, set(pinned))
 
     def test_geo_checks_spatial_readiness_separately(self):
         doc = self.envelope("geo", ONLY="sparq jena-geosparql", fault="index",

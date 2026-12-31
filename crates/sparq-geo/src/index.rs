@@ -44,13 +44,11 @@
 //! O(n log n) rebuild. Deltas apply to the DEFAULT graph (sparq's
 //! `Graph::apply_delta` semantics); named-graph entries are untouched.
 
-#[cfg(feature = "topology_index")]
-use crate::crossings::{check_prepared, check_relation_of};
 use crate::literal::GeoGeometry;
-use crate::{geof, vocab};
-use geo::{BoundingRect, CoordsIter, Intersects};
 #[cfg(feature = "topology_index")]
-use geo::{PreparedGeometry, Relate};
+use crate::relation::{matrix, Prepared};
+use crate::{geof, sphere, vocab};
+use geo::{BoundingRect, Intersects};
 use geo_types::Point;
 use oxrdf::{NamedNode, Term};
 use rstar::{Envelope, PointDistance, RTree, RTreeObject, SelectionFunction, AABB};
@@ -123,10 +121,8 @@ impl SelectionFunction<TreeItem> for SelectSlot {
     }
 }
 
-/// Both the tree and the direct pass use this test. A distance join
-/// has at least one point operand. The other geometry's
-/// great-circle segments can leave their planar box, even across the date
-/// line. A parent box bounds the span of every segment below it.
+/// Both the tree and the direct pass use this test. The boxes hold the great-circle
+/// segments too, and the box of a parent holds those of its children.
 #[cfg(feature = "engine")]
 struct JoinWindow {
     probe: AABB<[f64; 2]>,
@@ -139,43 +135,17 @@ impl JoinWindow {
         let Some(meters) = self.meters else {
             return self.probe.intersects(target);
         };
-        let span = |env: &AABB<[f64; 2]>| {
-            let [x, y] = env.lower();
-            let [u, v] = env.upper();
-            if x < -180.0 || u > 180.0 || y < -90.0 || v > 90.0 {
-                return f64::INFINITY;
-            }
-            ((u - x) + (v - y)) * METERS_PER_DEGREE
-        };
-        let [x, y] = self.probe.lower();
-        let intersects = |center, radius| {
-            GeoIndex::ball_windows(center, radius)
-                .iter()
-                .any(|w| w.intersects(target))
-        };
-        let extent = span(&self.probe) + span(target);
-        let center = Point::new(x, y);
-        if extent == 0.0 {
-            // Near the antipode, turning a rounded haversine distance back
-            // into a latitude bound can exclude the point that produced it.
-            use geo::{Distance, Haversine};
-            let [u, v] = target.lower();
-            let distance = Haversine.distance(center, Point::new(u, v));
-            return !distance.is_finite() || distance <= meters;
+        let ([x, y], [u, v]) = (self.probe.lower(), self.probe.upper());
+        let corner = Point::new(x, y);
+        if (x, y) == (u, v) && target.lower() == target.upper() {
+            return sphere::between(corner, Point::from(target.lower())) <= meters;
         }
-
-        // In radians, a box span s bounds both travel from its corner to
-        // any vertex and the turn of the local coordinate frame. For an
-        // interior projection, the two endpoint bearing tests bound the
-        // along-track component of the point's unit vector by s. The
-        // cross-track component is at most the angular radius r. Thus its
-        // angle to the start or its antipode is at most pi/2 * (s+r).
-        // Add s to reach the box corner. Endpoints and planar containment
-        // need only s+r. Keep out-of-domain coordinates unconditionally.
-        let reach = 3.0 * extent + 2.0 * meters;
-        reach >= HALF_EARTH_METERS
-            || intersects(center, reach)
-            || intersects(Point::new(x - x.signum() * 180.0, -y), reach)
+        // From the corner it is at most this far to any place in the box of the probe, and
+        // from there to the target at most `meters`.
+        let across = ((u - x) + (v - y)) * METERS_PER_DEGREE;
+        GeoIndex::ball_windows(corner, across + meters)
+            .iter()
+            .any(|w| w.intersects(target))
     }
 
     // Count branches and rejected leaves too. Counting yielded hits alone
@@ -330,15 +300,12 @@ fn extract_graph(
     (entries, skipped)
 }
 
-/// The degree-space AABB of a (non-empty) geometry.
+/// The degree-space AABB of a (non-empty) geometry. It also holds the great-circle arcs
+/// between the vertices, from which distances in metres are measured, and every ring, so
+/// it can be larger than `BoundingRect`.
 fn geometry_env(g: &GeoGeometry) -> AABB<[f64; 2]> {
-    // Distance visits every ring. A syntactically valid polygon can have
-    // an inner ring outside the exterior used by BoundingRect.
-    let mut env = AABB::new_empty();
-    for c in g.geometry.coords_iter() {
-        env.merge(&AABB::from_point([c.x, c.y]));
-    }
-    env
+    sphere::bounds(&g.geometry)
+        .map_or_else(AABB::new_empty, |(low, high)| AABB::from_corners(low, high))
 }
 
 impl GeoIndex {
@@ -626,6 +593,13 @@ impl GeoIndex {
     /// ball of `meters` around `center`. A ball crossing the ANTIMERIDIAN
     /// yields two windows (one per side of ±180°); otherwise one.
     fn ball_windows(center: Point<f64>, meters: f64) -> Vec<AABB<[f64; 2]>> {
+        if center.y().abs() > 90.0 {
+            // The same place has another name inside the range.
+            return vec![AABB::from_corners([-180.0, -90.0], [180.0, 90.0])];
+        }
+        // A distance is rounded, near the opposite side of the Earth to about 0.2 m. The
+        // point from which it was computed has to be inside.
+        let meters = meters + 1.0;
         let dlat = meters / METERS_PER_DEGREE;
         let lat_min = (center.y() - dlat).max(-90.0);
         let lat_max = (center.y() + dlat).min(90.0);
@@ -919,20 +893,19 @@ impl GeoIndex {
         // candidate still contributes its own geometry graph, but never rebuilds
         // the region's topology graph.
         // A relation that is an error is not `within`.
-        let Ok(operand) = check_prepared(&region.geometry) else {
+        let Ok(prepared) = Prepared::new(&region.geometry) else {
             return Vec::new();
         };
-        let prepared_region = PreparedGeometry::from(region.geometry.clone());
+        let region = (&region.geometry, Some(&prepared));
         let window = AABB::from_corners([rect.min().x, rect.min().y], [rect.max().x, rect.max().y]);
         let out = self
             .tree
             .locate_in_envelope_intersecting(window)
             .filter_map(|item| {
                 let entry = self.slots[item.idx as usize].as_ref().expect("live slot");
-                let geometry = &entry.geometry.geometry;
-                (check_relation_of((geometry, None), (&region.geometry, Some(&operand))).is_ok()
-                    && geometry.relate(&prepared_region).is_within())
-                .then(|| entry.literal.clone())
+                matrix((&entry.geometry.geometry, None), region)
+                    .is_ok_and(|m| m.is_within())
+                    .then(|| entry.literal.clone())
             })
             .collect();
         dedupe(out)

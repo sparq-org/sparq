@@ -1,6 +1,5 @@
 //! sq-lk3aw.3: Differential tests for `geof::distance_meters` with extended
-//! (non-point) geometries, verifying the vertex-HaversineClosestPoint approach against
-//! two complementary oracles:
+//! (non-point) geometries, against two complementary oracles:
 //!
 //! 1. **Equirectangular regression test** — two parallel vertical linestrings spanning
 //!    10°N–50°N, where the equirectangular approximation (single mean-latitude cos factor)
@@ -48,7 +47,7 @@ fn geodesic_m(lon1: f64, lat1: f64, lon2: f64, lat2: f64) -> f64 {
 ///
 /// The OLD equirectangular approach used the mean of the two bounding-box centres
 /// (both at 30°N), giving cos(30°) ≈ 0.866 instead of cos(50°) ≈ 0.643 — an
-/// overestimate of ~35 %. The new vertex-HaversineClosestPoint approach correctly
+/// overestimate of ~35 %. The exact calculation
 /// finds the northernmost vertex pair and returns a result within 0.5 % of the
 /// haversine oracle.
 #[test]
@@ -65,12 +64,12 @@ fn extended_distance_resolves_equirectangular_distortion() {
     // — the minimum for this symmetric configuration.
     let oracle = haversine_m(0.0, 50.0, 5.0, 50.0);
 
-    // Vertex-HaversineClosestPoint must match the haversine oracle to within 0.5 %
+    // The distance must match the haversine oracle to within 0.5 %
     // (spherical-sphere vs spherical is exact here; only FP rounding applies).
     let rel_err = (computed - oracle).abs() / oracle;
     assert!(
         rel_err < 0.005,
-        "vertex-haversine result {:.0} m vs oracle {:.0} m: {:.3} % error (expected < 0.5 %)",
+        "result {:.0} m vs oracle {:.0} m: {:.3} % error (expected < 0.5 %)",
         computed,
         oracle,
         rel_err * 100.0,

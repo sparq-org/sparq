@@ -7,6 +7,27 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- **sparq-geo:** `geof:intersection` includes the edges and corners where the operands only
+  touch. Two parcels with a common border gave `MULTIPOLYGON EMPTY`, and now give the border.
+  The parts of a `GEOMETRYCOLLECTION` count in all four set operations, where they counted as
+  nothing. Lines clipped at a polygon keep their decimal ordinates. A point where two parts
+  of a `MULTILINESTRING` or a `MULTIPOLYGON` meet counts as part of it. `geof:convexHull`
+  returns a `POINT` or a `LINESTRING` instead of an invalid polygon (#2874).
+- **sparq-geo:** the relations are right for lines that cross each other or themselves, and
+  for a `GEOMETRYCOLLECTION`. `geof:sfWithin` said that a road was not within its own road
+  network if another road crossed it without a common vertex. `geof:sfIntersects` said that
+  a point on the common border of two parts of a collection was outside (#2874).
+- **sparq-geo:** `geof:distance` in metres is exact on the sphere for long edges. The distance
+  between a point and a line or an area could be wrong by thousands of kilometres, or have no
+  value, and two lines that cross on the sphere, for example at the antimeridian, had a
+  distance. The spatial index finds places near the middle of a long edge, and those exactly
+  as far away as the radius, so a query has the same answers with and without it. It also
+  serves distance joins in which neither side consists of points (#2874).
+- **sparq-geo:** an arc in GML ends exactly at its written points. A curve did not touch its
+  own end, and joined segments got a tiny spike there (#2874).
+
 ### Changed
 
 - **Native Solid server:** a running server now folds the logs of its index one graph at a
@@ -43,6 +64,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   unindexed values.
   `GeoIndex::build_with_predicates` lets layers keep their own serialization
   predicates. Existing providers can decline the new operation by default (#2756).
+- **sparq-geo:** the opt-in feature `geof_aggregates` adds the GeoSPARQL 1.1 aggregates
+  `geof:aggBoundingBox`, `geof:aggConvexHull` and `geof:aggUnion` for a `GROUP BY`, with
+  `geof_aggregate_registry()` (#3066).
 
 - **OWL 2 QL query rewriting** is available in workspace builds of `sparq-cli` with
   `--features ql`. Use `query <file> <format> --reason ql '<sparql>'` for conjunctive
@@ -98,6 +122,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- **Indexed GeoSPARQL joins** also run when the filters call other registered `geof:`
+  functions, for example to keep one side within a fixed region, and when the group has a
+  `BIND`, for example for the intersection of the pair. Both used to switch the spatial
+  index off, and the query built the whole cross product (#3066).
 - **sparq-engine, sparq-server, sparq-mcp:** the triples of a `CONSTRUCT` or `DESCRIBE`
   now count against the row and byte limits. `--max-results`, `--max-query-rows` and
   `--max-query-bytes` can therefore refuse a graph result that passed before.

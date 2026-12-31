@@ -1,0 +1,20 @@
+# Geographica rapid mapping scenario, "QUERY 5 - Get_road_segments_affected_by_fire"
+# (macro_rapidmapping.lst, geographica2.di.uoa.gr).
+# Changed from upstream (bench/geo/README.md): no GRAPH wrapper, a count instead of the rows.
+PREFIX geof: <http://www.opengis.net/def/function/geosparql/>
+PREFIX geo: <http://www.opengis.net/ont/geosparql#>
+PREFIX lgdo: <http://linkedgeodata.org/ontology/>
+PREFIX noa: <http://teleios.di.uoa.gr/ontologies/noaOntology.owl#>
+PREFIX rdf: <http://www.w3.org/1999/02/22-rdf-syntax-ns#>
+SELECT (COUNT(?diff) AS ?n) WHERE {
+  ?h rdf:type noa:Hotspot ;
+     noa:hasGeometry ?hGeo ;
+     noa:hasAcquisitionTime ?hAcqTime .
+  ?hGeo noa:asWKT ?hWKT .
+  ?r rdf:type lgdo:HighwayThing ;
+     lgdo:hasGeometry ?rGeo .
+  ?rGeo lgdo:asWKT ?rWKT .
+  FILTER(geof:sfIntersects(?rWKT, ?hWKT))
+  FILTER(geof:sfIntersects(?rWKT, "POLYGON((20.7858013633644 36.9947301001973,20.6070018260972 40.8452031365591,26.111857027467 40.875795540161,26.0004221014641 37.02141161985,20.7858013633644 36.9947301001973))"^^geo:wktLiteral))
+  BIND(geof:difference(?rWKT, ?hWKT) AS ?diff)
+}

@@ -1,0 +1,9 @@
+# Geographica micro joins, "QUERY 18 - Equals_GeoNames_DBPedia" (micro_joins.lst,
+# geographica2.di.uoa.gr).
+# Changed from upstream (bench/geo/README.md): no GRAPH wrapper, a count instead of the rows.
+PREFIX geof: <http://www.opengis.net/def/function/geosparql/>
+SELECT (COUNT(*) AS ?n) WHERE {
+  ?s1 <http://www.geonames.org/ontology#asWKT> ?o1 .
+  ?s2 <http://dbpedia.org/property/asWKT> ?o2 .
+  FILTER(geof:sfEquals(?o1, ?o2))
+}
