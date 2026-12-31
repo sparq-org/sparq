@@ -9,7 +9,7 @@
  "reruns": 0,
  "built_with": "",
  "fixes_main": "",
- "note": "waits for #8049, which is before it: both change crates/sparq-shacl/",
+ "note": "waits for #8148, which is before it: both change crates/sparq-shacl/",
  "side_check_ok": "",
  "state": "waiting"
 }
