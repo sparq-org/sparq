@@ -1,0 +1,14 @@
+{
+ "pr": 8389,
+ "sha": "8dbdbee2bd80942b9140e68b13c648f0e4def1c1",
+ "title": "perf(server): leave a large --persist store in its files",
+ "message": "After about 16,000 changes a server with `--persist` folded them, with the\nwhole store, into indexes in memory. So a store of any size had to fit into\nmemory once it took updates.\n\nNow a store of `--persist-in-files-bytes` (4 GiB) or more stays in its files.\nOnly the new changes are held in memory. The compaction in the background\nputs them into the files, now also when there are about a million of them.\nSmaller stores are served as before, because commits and queries are a little\nfaster in memory.\n\nClaude-Session: https://claude.ai/code/session_016VTbNjpTEp5vdu5uJQgNWK\n",
+ "thread": "cmsg_01SxfworQBfyevnJT75QXMSGCthMumYdoaqjAXxKFCvoeV",
+ "joined": "2026-12-31T05:00:48.289619+00:00",
+ "hold_from": "2026-12-31T05:00:48.289619+00:00",
+ "reruns": 0,
+ "built_with": "",
+ "fixes_main": "",
+ "note": "",
+ "side_check_ok": ""
+}
