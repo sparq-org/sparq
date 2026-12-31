@@ -194,3 +194,19 @@ fn why_n3_proof_tree() {
         .expect("whyN3 must not error on an absent triple");
     assert_eq!(absent, "null", "absent triple => null");
 }
+
+/// The OWL 2 RL closure of an ontology with an RDF list. wasm32 has no clock, so a call of
+/// `Instant::now()` on the way there ends the reasoner.
+#[wasm_bindgen_test]
+fn owl_rl_intersection() {
+    let data = r#"@prefix owl: <http://www.w3.org/2002/07/owl#> .
+        @prefix ex: <http://ex/> .
+        ex:Mother owl:intersectionOf ( ex:Woman ex:Parent ) .
+        ex:ada a ex:Woman, ex:Parent ."#;
+    let nt = Reasoner::entailed(data, "turtle", "owl-rl").expect("OWL 2 RL closure");
+    let ty = "<http://www.w3.org/1999/02/22-rdf-syntax-ns#type>";
+    assert!(
+        nt.contains(&format!("<http://ex/ada> {ty} <http://ex/Mother> .")),
+        "{nt}"
+    );
+}
