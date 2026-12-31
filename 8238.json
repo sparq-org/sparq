@@ -1,0 +1,14 @@
+{
+ "pr": 8238,
+ "sha": "d77cf7b3f6cd774bdc104d5f4f8d8a5a9471c0f8",
+ "title": "test(core): notice planted faults in the dictionary and the small codecs",
+ "message": "",
+ "thread": "cmsg_01SxfworQBfyevnJT75QXMSG4qjSbLPtj38wduQjo8Kw4q",
+ "joined": "2026-12-31T02:31:20.364372+00:00",
+ "hold_from": "2026-12-31T02:31:20.364372+00:00",
+ "reruns": 0,
+ "built_with": "",
+ "fixes_main": "",
+ "note": "",
+ "side_check_ok": ""
+}
