@@ -7265,6 +7265,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "sparq-wrapper-shacl"
+version = "0.2.0"
+dependencies = [
+ "oxrdf 0.3.3",
+ "sparq-core",
+ "sparq-shacl",
+ "sparq-wrapper",
+]
+
+[[package]]
 name = "sparq-zk"
 version = "0.2.0"
 dependencies = [

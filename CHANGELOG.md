@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- **Rust types from SHACL shapes.** The new crate `sparq-wrapper-shacl` and its command
+  `sparq-wrapper-gen` write a struct for each node shape. It loads a node, checks the
+  shape's constraints, and saves changes only if the node still conforms. A constraint that
+  a type can't check is an error, or is left out and named with `--allow-unchecked`. The
+  structs use the new feature `shape-models` of `sparq-wrapper`.
+
 ### Changed
 
 - **Native Solid server:** a running server now folds the logs of its index one graph at a

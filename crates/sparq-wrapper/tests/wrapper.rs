@@ -271,3 +271,18 @@ fn proposed_singular_accessors_report_mutation_witnessed_cardinality() {
     assert_eq!(error.expected, Cardinality::AtMostOne);
     assert_eq!(error.found, 2);
 }
+
+/// Generated types and the proposals add nothing to what every user of the crate builds.
+#[test]
+fn the_crate_depends_on_sparq_core_and_oxrdf_only() {
+    let manifest = include_str!("../Cargo.toml");
+    let (_, dependencies) = manifest.split_once("[dependencies]\n").unwrap();
+    let section = dependencies.split("\n[").next().unwrap();
+    let names: Vec<_> = section
+        .lines()
+        .filter(|line| !line.trim().is_empty() && !line.starts_with('#'))
+        .map(|line| line.split(['.', ' ', '=']).next().unwrap())
+        .collect();
+    assert_eq!(names, ["sparq-core", "oxrdf"]);
+    assert!(!dependencies.contains("dependencies]"), "{dependencies}");
+}

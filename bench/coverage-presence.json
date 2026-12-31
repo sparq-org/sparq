@@ -374,6 +374,10 @@
       "had_integration_dir": true,
       "min_tests": 94
     },
+    "sparq-wrapper-shacl": {
+      "had_integration_dir": true,
+      "min_tests": 37
+    },
     "sparq-zk": {
       "had_integration_dir": true,
       "min_tests": 79

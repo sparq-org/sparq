@@ -284,6 +284,7 @@ PER_COMMIT_CRATES=(
   sparq-vectors-wasm
   sparq-wac-oracle
   sparq-wrapper
+  sparq-wrapper-shacl
   sparq-zk-acir
   sparq-zk-query
   sparq-zk-query-wasm
@@ -366,6 +367,7 @@ SHARD_GROUPS=(
     sparq-sim
     sparq-text
     sparq-wrapper
+    sparq-wrapper-shacl
     sparq-zkrdf
   "
   # shard 2

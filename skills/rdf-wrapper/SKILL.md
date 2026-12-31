@@ -1,6 +1,6 @@
 ---
 name: rdf-wrapper
-description: "Traverse sparq RDF graphs as native Rust objects with the opt-in sparq-wrapper crate: bind a focus Term to an owned or borrowed Store, follow outgoing/incoming NamedNode predicates with iterators, unwrap values, convert typed literals to str/i64/bool, mutate owned stores, and optionally use the unlanded distinct-result, typed-cardinality, literal-codec, typed-focus, effective-change observation, async store/node/event, and graph-scope (plus projected event) proposals. Use when Rust code should work with focus objects instead of raw triples or dictionary IDs; SHACL-to-Rust code generation is a later surface."
+description: "Traverse sparq RDF graphs as native Rust objects with the opt-in sparq-wrapper crate: bind a focus Term to an owned or borrowed Store, follow outgoing/incoming NamedNode predicates with iterators, unwrap values, convert typed literals to str/i64/bool, mutate owned stores, and optionally use the unlanded distinct-result, typed-cardinality, literal-codec, typed-focus, effective-change observation, async store/node/event, and graph-scope (plus projected event) proposals. Use when Rust code should work with focus objects instead of raw triples or dictionary IDs, or with Rust structs generated from SHACL shapes (sparq-wrapper-shacl, sparq-wrapper-gen) that load, check and save nodes."
 ---
 
 # Use sparq-wrapper
@@ -452,5 +452,64 @@ Only outgoing predicates in the default graph are followed, matching `Node::out`
 A focus absent from the graph projects to a node object with no predicates, and
 a literal focus projects to its value object, so the call is total for any term.
 
-SHACL-to-Rust struct generation is not part of M1. Reuse `sparq-shacl`'s
-`ShapesModel` for that work; do not invent a second SHACL parser.
+## Rust types from SHACL shapes
+
+`sparq-wrapper-gen`, the command of the crate `sparq-wrapper-shacl`, writes a Rust module
+with a struct for each node shape. The module needs `sparq-wrapper` with the feature
+`shape-models`, and no shapes graph at run time.
+
+```sh
+cargo install --git https://github.com/sparq-org/sparq sparq-wrapper-shacl
+sparq-wrapper-gen shapes.ttl more-shapes.ttl --output src/people.rs
+```
+
+Several files are one shapes graph. The file changes only if all shapes can become types.
+`sparq_wrapper_shacl::generate(&graph, Options::default())` returns the same text, for a
+build script. Don't edit the module: change the shapes and generate it again.
+
+Every struct implements `sparq_wrapper::model::Model`:
+
+| Call | What it does |
+| --- | --- |
+| `Person::load(&node)?` | Checks the node and reads it. `LoadError` names the node, the predicate and the `Problem`. |
+| `Person::load_all(dataset)?` | Loads every instance of the target classes and of their subclasses. |
+| `person.save(&mut store)?` | Writes the struct and its nested structs in one step, to an owned store. |
+| `person.friend[0].load(dataset)?` | Follows a `Ref<Person>`. `Ref::to(&person)` and `Ref::new(iri)` make one. |
+| `Person::SHAPE` | The constraints as a constant table. |
+
+`save` replaces the values of the properties that the shape describes and leaves the other
+statements of the node alone. An unchanged value keeps its spelling, such as `"042"` for 42.
+A node that isn't an instance of the target classes becomes one. If the node doesn't conform
+afterwards, or two nested structs give one node different values, `save` returns `SaveError`
+and the graph is as it was. A nested node that nothing refers to any more is not deleted.
+
+What a constraint becomes:
+
+| Shape | Rust |
+| --- | --- |
+| `sh:minCount 1 ; sh:maxCount 1` | `T` |
+| `sh:maxCount 1` | `Option<T>` |
+| no `sh:maxCount`, or a greater one | `Vec<T>`, in no fixed order |
+| `sh:maxCount 0` | no field; a value is an error |
+| `sh:datatype` with an integer datatype | `i8` to `i64`, `u8` to `u64`; `i128` for `xsd:integer` and the others without bounds |
+| `sh:datatype` `xsd:float`, `xsd:double`, `xsd:boolean`, `xsd:string`, `rdf:langString` | `f32`, `f64`, `bool`, `String`, `LangString` |
+| another datatype, or several | `Literal` |
+| `sh:nodeKind` | `NamedNode`, `BlankNode`, `NamedOrBlankNode`, `Literal` or `Term` |
+| `sh:class ex:C` | `Ref<S>`, where `S` is the struct whose target class is `ex:C`, or else an empty type that names the class |
+| `sh:node`, `sh:and`, nested `sh:property` on a property | a nested struct |
+| `sh:node`, `sh:and` on a node shape | its constraints, in the same struct |
+| `sh:in`, `sh:hasValue`, `sh:closed`, `sh:defaultValue` | checked, or applied, by `load` and `save` |
+
+A struct takes its name from `sh:codeIdentifier` (a draft of SHACL 1.2) or from the local
+name of the shape without `Shape`, a field from `sh:codeIdentifier` or the predicate.
+
+These are errors, and nothing is written:
+
+- a constraint that a type can't check, such as `sh:pattern`, `sh:or`, `sh:not`, SPARQL
+  constraints, and paths other than a predicate. `--allow-unchecked`
+  (`Options { allow_unchecked: true }`) leaves it out and names it in the documentation of the
+  type, so validate such data with `sparq-shacl` too;
+- constraints that no value or node can satisfy together, such as `sh:minCount 2` with
+  `sh:maxCount 1`;
+- a shape that contains itself through `sh:node`. Refer to the node with `sh:class` instead;
+- two types or two fields with one name. Give one of them a `sh:codeIdentifier`.
