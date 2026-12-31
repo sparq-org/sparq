@@ -143,6 +143,9 @@ Only container images were published. Use 0.2.1.
 
 ### Changed
 
+- **Large updates in place are much faster.** A big `LOAD`, `INSERT` or `DELETE` now takes time in
+  proportion to its size, also when it writes many graphs, and no longer to the square of it
+  (#8165).
 - **sparq-engine, sparq-server, sparq-mcp:** the triples of a `CONSTRUCT` or `DESCRIBE`
   now count against the row and byte limits. `--max-results`, `--max-query-rows` and
   `--max-query-bytes` can therefore refuse a graph result that passed before.
