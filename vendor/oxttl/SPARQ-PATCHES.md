@@ -1,13 +1,13 @@
 # sparq patches on top of oxttl 0.2.3
 
-`src` and `README.md` are those of the `oxttl-0.2.3` crate from crates.io, with the five
+`src` and `README.md` are those of the `oxttl-0.2.3` crate from crates.io, with the eight
 changes below. The root `[patch.crates-io]` table routes every use of `oxttl` 0.2 here, and
 `fuzz` and `gui/src-tauri` have the same line because they are workspaces of their own. The
 published crate has no licence text, so `LICENSE-MIT` and `LICENSE-APACHE` are copied from the
 upstream repository at the commit of the release. `Cargo.toml` leaves out the lint settings.
 
-Changes 1, 2, 4 and 5 accept valid documents that 0.2.3 refuses. Change 3 corrects the triples
-of a valid document. `crates/sparq-conformance/tests/rdf12_turtle_forms.rs` covers all of them.
+Change 3 corrects the triples of a valid document. All others accept valid documents that 0.2.3
+refuses. `crates/sparq-conformance/tests/rdf12_turtle_forms.rs` covers all of them.
 
 A sparq crate from crates.io depends on the published `oxttl` and doesn't have the changes.
 
@@ -37,8 +37,24 @@ after its last escape was lost, so `<a> <b> ex:c\~d.` was refused if nothing fol
 
 `src/lexer.rs`, `recognize_blank_node_label`, taken from oxttl 0.2.6. `_:a..b` is one label.
 
+## 6. End a graph in TriG with a reified triple
+
+`src/terse.rs`, `TriGState::MaybePredicateObjectList`. The last triple of a graph needs no dot, and
+`triples` can be a reified triple alone, so `{ << <a> <b> <c> >> }` is valid. 0.2.3 took the `}`
+for a predicate.
+
+## 7. Read `VERSION` in N-Triples and N-Quads
+
+`src/line_formats.rs`, `NQuadsState::ExpectVersion`. `versionDirective ::= 'VERSION'
+STRING_LITERAL_QUOTE` stands on a line of its own. As in Turtle, any string is accepted.
+
+## 8. Read an empty string at the end of a document
+
+`src/lexer.rs`, `starts_long_string`. After `""` the lexer waited for a third quotation mark and
+failed at the end of the input. Only `VERSION ""` can end a Turtle or TriG document like this.
+
 ## Upstream
 
-Not yet offered upstream; `docs/upstream-proposals.md` § E has the drafts. oxttl 0.2.6 has
-change 5 and none of the others. Remove this directory and the three `[patch.crates-io]` lines
+Not yet offered upstream; `docs/upstream-proposals.md` § E has the drafts, except for change 8.
+oxttl 0.2.6 has change 5 and none of the others. Remove this directory and the three `[patch.crates-io]` lines
 once a release has all of them.

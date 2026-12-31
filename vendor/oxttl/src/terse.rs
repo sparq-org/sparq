@@ -477,7 +477,8 @@ impl RuleRecognizer for TriGRecognizer {
                 // [17] 	predicateObjectList 	::= 	verb objectList (';' (verb objectList)?)*
                 #[cfg(feature = "rdf-12")]
                 TriGState::MaybePredicateObjectList => {
-                    if token != N3Token::Punctuation(".") {
+                    // In TriG the last triple of a graph needs no dot.
+                    if !matches!(token, N3Token::Punctuation("." | "}")) {
                         self.stack.push(TriGState::PredicateObjectList);
                     }
                     self.recognize_next(TokenOrLineJump::Token(token), context, results, errors)

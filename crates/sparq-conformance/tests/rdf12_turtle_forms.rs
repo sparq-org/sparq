@@ -1,7 +1,8 @@
-//! RDF 1.2 Turtle and TriG that the W3C tests don't cover: an anonymous blank node as the
-//! reifier (`~ []`), long strings as the object of a triple term or a reified triple, more than
-//! one annotation block after a reifier, and some names with dots. Every loader has to read them,
-//! and refuse what only looks similar.
+//! RDF 1.2 that the W3C tests don't cover: an anonymous blank node as the reifier (`~ []`), long
+//! strings as the object of a triple term or a reified triple, more than one annotation block
+//! after a reifier, some names with dots, a reified triple at the end of a graph in TriG, and
+//! `VERSION` in N-Triples and N-Quads. Every loader has to read them, and refuse what only looks
+//! similar.
 
 use oxrdf::dataset::CanonicalizationAlgorithm;
 use oxrdf::{Dataset, GraphName, NamedNode};
@@ -245,5 +246,89 @@ fn large_documents_keep_every_statement() {
     for (loader, load) in TRIG {
         let actual = load(&in_graph(&doc)).unwrap().len();
         assert_eq!(actual, 4 * STATEMENTS, "{loader}, in a graph");
+    }
+}
+
+/// `triplesBlock ::= triples ('.' triplesBlock?)?`, and `triples` can be a reified triple alone.
+#[test]
+fn a_reified_triple_needs_no_dot_at_the_end_of_a_graph() {
+    for (doc, triples) in [
+        ("<< <e:s> <e:p> <e:o> >>", "_:r REIFIES <<( <e:s> <e:p> <e:o> )>> ."),
+        ("<< <e:s> <e:p> 'a' ~ <e:r> >>", "<e:r> REIFIES <<( <e:s> <e:p> \"a\" )>> ."),
+        (
+            "<e:s> <e:p> <e:o> . << << <e:s> <e:p> <e:o> ~ <e:r> >> <e:p> 1 >>",
+            "<e:s> <e:p> <e:o> . <e:r> REIFIES <<( <e:s> <e:p> <e:o> )>> . \
+             _:r REIFIES <<( <e:r> <e:p> \"1\"^^<http://www.w3.org/2001/XMLSchema#integer> )>> .",
+        ),
+    ] {
+        let named = expected(triples, NamedNode::new_unchecked("e:g").into());
+        let default = expected(triples, GraphName::DefaultGraph);
+        for (loader, load) in TRIG {
+            check(loader, doc, load(&in_graph(doc)), &named);
+            check(loader, doc, load(&format!("GRAPH {}", in_graph(doc))), &named);
+            check(loader, doc, load(&format!("{{{doc}}}")), &default);
+            // Outside of a graph the dot is still needed.
+            for text in [doc.to_owned(), format!("{doc} }}"), format!("{doc} <e:g> {{ }}")] {
+                assert!(load(&text).is_err(), "{loader} reads {text}");
+            }
+        }
+        let from_reader = quads(Graph::load_reader(in_graph(doc).as_bytes(), "trig"));
+        check("TriG from a reader", doc, from_reader, &default);
+        check("INSERT DATA", doc, insert(&format!("GRAPH {}", in_graph(doc))), &named);
+    }
+    for (loader, load) in TURTLE {
+        assert!(load("<< <e:s> <e:p> <e:o> >>").is_err(), "{loader}");
+    }
+}
+
+/// The ways into sparq for N-Triples and N-Quads. `crates/sparq-core/tests/version_lines.rs` has
+/// those that write to disk.
+const LINES: &[(&str, Load)] = &[
+    ("N-Triples", |d| quads(Graph::load_str(d, "ntriples"))),
+    ("N-Triples from a reader", |d| quads(Graph::load_reader(d.as_bytes(), "ntriples"))),
+    ("N-Triples in parallel", |d| quads(Graph::load_reader_parallel(d.as_bytes(), "ntriples"))),
+    ("N-Triples, compressed", |d| quads(Graph::load_str_compressed(d, "ntriples"))),
+    ("N-Quads", |d| quads(Graph::load_str(d, "nquads"))),
+    ("N-Quads as a dataset", |d| quads(Graph::load_dataset(d, "nquads"))),
+    ("N-Quads from a reader", |d| quads(Graph::load_reader(d.as_bytes(), "nquads"))),
+    ("a change in N-Quads", |d| {
+        let mut graph = Graph::load_str("", "nquads")?;
+        graph.apply_delta_nquads(d, "")?;
+        quads(Ok(graph))
+    }),
+];
+
+/// `versionDirective ::= 'VERSION' STRING_LITERAL_QUOTE`, on a line of its own.
+#[test]
+fn every_loader_reads_the_version_of_line_formats() {
+    let one = "<e:s> <e:p> <e:o> .";
+    let triple = expected(one, GraphName::DefaultGraph);
+    for doc in [
+        format!("VERSION \"1.2\"\n{one}\n"),
+        format!("{one}\nVERSION \"1.2\"\n"),
+        format!("{one}\nVERSION \"1.2\""),
+        format!("# a comment\n\tVERSION\t\"1.2-basic\" # another\r\n\r\nVERSION \"\"\n{one}"),
+    ] {
+        for (loader, load) in LINES {
+            check(loader, &doc, load(&doc), &triple);
+        }
+    }
+    for doc in [
+        format!("VERSION \"1.2\" {one}\n"),
+        format!("{one} VERSION \"1.2\"\n"),
+        format!("version \"1.2\"\n{one}\n"),
+        format!("VERSION '1.2'\n{one}\n"),
+        format!("VERSION 1.2\n{one}\n"),
+        format!("VERSION <e:v>\n{one}\n"),
+        format!("VERSION \"1.2\" .\n{one}\n"),
+        format!("VERSION\n\"1.2\"\n{one}\n"),
+        format!("{one}\nVERSION"),
+        "<e:s> <e:p> <<( VERSION \"1.2\" <e:s> <e:p> <e:o> )>> .".to_owned(),
+        "<e:s> <e:p> <<( VERSION \"1.2\"\n<e:s> <e:p> <e:o> )>> .".to_owned(),
+    ] {
+        for (loader, load) in LINES {
+            let result = load(&doc);
+            assert!(result.is_err(), "{loader} reads {doc:?}: {result:?}");
+        }
     }
 }

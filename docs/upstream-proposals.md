@@ -30,7 +30,7 @@ divergences by `sparq-conformance`). This file holds ready-to-submit PR
 descriptions for oxigraph/oxigraph and issue drafts for w3c/rdf-tests; § D
 tracks the maintainer-namespace (`jeswr/*`) SHACL-CS submissions, which are
 already filed and awaiting maintainer review; **§ E (added 2026-07-28, bead
-sq-tonhr.12) holds four unfiled `oxttl` RDF 1.2 Turtle parser issues** — unlike
+sq-tonhr.12) holds six unfiled `oxttl` RDF 1.2 parser issues** — unlike
 § A they are in no release, up to 0.2.6. sparq repairs them in its own copy,
 `vendor/oxttl/SPARQ-PATCHES.md`. Every item in § A and § B was
 verified against w3c/rdf-tests @ `f25dbc092c654d792974848e81bb519d7328f0e8`;
@@ -435,15 +435,16 @@ sparq's own coverage.
 
 ---
 
-## E. oxigraph/oxigraph issues (`oxttl`, RDF 1.2 Turtle parser) — epic sq-tonhr, bead sq-tonhr.12
+## E. oxigraph/oxigraph issues (`oxttl`, RDF 1.2 parsers) — epic sq-tonhr, bead sq-tonhr.12
 
 **Not filed; ready to submit.** Issues 1 and 2 were found by the interim Shuttle generate-mode
 harvest (`scripts/shuttle-generate-harvest.mjs`) and are recorded, with the method and its limits,
 in [`research/shuttle-generate-mode-harvest-2026-07.md`](../research/shuttle-generate-mode-harvest-2026-07.md).
-Issues 3 and 4 were found while writing `crates/sparq-conformance/tests/rdf12_turtle_forms.rs`.
+Issues 3 and 4 were found while writing `crates/sparq-conformance/tests/rdf12_turtle_forms.rs`,
+and 5 and 6 by comparing the parser with random texts made from the grammars.
 Each was checked against the grammar and the text of
 [RDF 1.2 Turtle](https://www.w3.org/TR/rdf12-turtle/), and confirmed in `oxttl`'s source rather than
-inferred from behaviour. All four reproduce on 0.2.3, the version that sparq uses, and are still in
+inferred from behaviour. All six reproduce on 0.2.3, the version that sparq uses, and are still in
 the source of 0.2.6, the newest release on 2026-12-30. sparq repairs them in its own copy; the
 changes are in [`vendor/oxttl/SPARQ-PATCHES.md`](../vendor/oxttl/SPARQ-PATCHES.md), and each is a few
 lines that can be sent as a pull request.
@@ -542,3 +543,44 @@ lines that can be sent as a pull request.
 > the last escape to the buffer; the branch for `is_ending` doesn't.
 >
 > Fix shape: do the same in both branches.
+
+### Issue 5 — TriG 1.2: a reified triple at the end of a graph needs a dot
+
+**Title**: <code>oxttl: { &lt;&lt; … &gt;&gt; } is rejected in TriG</code>
+
+**Body**:
+
+> `triplesBlock ::= triples ('.' triplesBlock?)?` and
+> `triples ::= … | reifiedTriple predicateObjectList?`, so the last reified triple of a graph
+> needs neither a predicate nor a dot:
+>
+> ```trig
+> PREFIX ex: <http://example.org/>
+> ex:g { << ex:s ex:p ex:o >> }     # "} is not a valid predicate"
+> ```
+>
+> Controls that parse today: `ex:g { << ex:s ex:p ex:o >> . }` and `ex:g { [ ex:p ex:o ] }`.
+>
+> `TriGState::MaybePredicateObjectList` looks only for `.` before it expects a predicate.
+>
+> Fix shape: look for `.` or `}`, as `SubjectBlankNodePropertyListAfter` does.
+
+### Issue 6 — N-Triples 1.2 and N-Quads 1.2: `VERSION` is rejected
+
+**Title**: oxttl: read `VERSION "1.2"` in N-Triples and N-Quads
+
+**Body**:
+
+> The Turtle and TriG parsers read the version of RDF 1.2, the N-Triples and N-Quads parsers
+> don't: `statement ::= directive | triple` with
+> `versionDirective ::= 'VERSION' versionSpecifier`.
+>
+> ```ntriples
+> VERSION "1.2"
+> <http://example.org/s> <http://example.org/p> <http://example.org/o> .
+> ```
+>
+> gives "The subject of a triple must be an IRI or a blank node".
+>
+> Fix shape: in `NQuadsState::ExpectSubject`, outside of a triple term, take the keyword
+> `VERSION` and expect a string and the end of the line.

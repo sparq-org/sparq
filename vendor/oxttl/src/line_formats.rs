@@ -23,6 +23,8 @@ pub struct NQuadsRecognizerContext {
 
 enum NQuadsState {
     ExpectSubject,
+    #[cfg(feature = "rdf-12")]
+    ExpectVersion,
     ExpectPredicate,
     ExpectedObject,
     ExpectPossibleGraphOrEndOfQuotedTriple,
@@ -86,6 +88,12 @@ impl RuleRecognizer for NQuadsRecognizer {
                         self.stack.push(NQuadsState::ExpectPredicate);
                         self
                     }
+                    // versionDirective ::= 'VERSION' STRING_LITERAL_QUOTE
+                    #[cfg(feature = "rdf-12")]
+                    N3Token::PlainKeyword("VERSION") if self.stack.is_empty() => {
+                        self.stack.push(NQuadsState::ExpectVersion);
+                        self
+                    }
                     _ => self.error(
                         context,
                         results,
@@ -93,6 +101,21 @@ impl RuleRecognizer for NQuadsRecognizer {
                         TokenOrLineJump::Token(token),
                         "The subject of a triple must be an IRI or a blank node",
                     ),
+                }
+            }
+            #[cfg(feature = "rdf-12")]
+            NQuadsState::ExpectVersion => {
+                if let TokenOrLineJump::Token(N3Token::String(_)) = token {
+                    self.stack.push(NQuadsState::ExpectLineJump);
+                    self
+                } else {
+                    self.error(
+                        context,
+                        results,
+                        errors,
+                        token,
+                        "The VERSION keyword should be followed by a string like \"1.2\"",
+                    )
                 }
             }
             NQuadsState::ExpectPredicate => {

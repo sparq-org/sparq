@@ -233,6 +233,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   specification says; before, it was attached to the reifier of the first block. Blank node
   labels may contain several dots in a row, and an escaped name may end the document (#4722).
 
+- **N-Triples, N-Quads and TriG:** every loader reads the line `VERSION "1.2"` of RDF 1.2 in
+  N-Triples and N-Quads. Before, loading from a reader, folded N-Quads, N-Quads to disk and
+  changes in N-Quads refused it. A reified triple may end a graph in TriG without a dot:
+  `{ << :s :p :o >> }`.
+
 - **sparq-engine:** row, byte and time limits now stop a join inside one group of equal
   keys. Before, a limit was checked only after the whole group had been expanded, so a
   short query over one very common value could use far more memory than its limit allows.

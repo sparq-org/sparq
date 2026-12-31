@@ -953,7 +953,6 @@ mod tests {
             "<http://ex/%zz> <urn:p> <urn:o> <urn:g1> .",
             "<urn:s> <urn:p> <http://[::1]x/> <http://ex/%zz> .",
             "<urn:s> <http://ex/%zz> _:b _:g .",
-            "VERSION \"1.2\"",
         ];
         // Under Miri, `bulk_term_sizes_and_depth_refusals_match_streaming` covers the parallel side.
         let sizes: &[usize] = if cfg!(miri) { &[4] } else { &[4, 3200] };
@@ -1032,11 +1031,11 @@ mod tests {
             "<urn:s> <urn:p> <urn:o> .",
             "<urn:s> <urn:p> <urn:o> <urn:g> . # comment",
             "_:b<urn:p>_:b.",
+            "VERSION \"1.2\"",
+            "\tVERSION \"1.2\" # comment",
             // Accepted by the ordinary grammar only.
             "<http://ex/%zz> <urn:p> <urn:o> .",
             "<urn:s> <urn:p> <<( <urn:a> <urn:b> <http://ex/%zz> )>> .",
-            "VERSION \"1.2\"",
-            "\tVERSION \"1.2\" # comment",
             // The streaming parser ends these labels early and reports the shorter term.
             "<urn:s> <urn:p> _:a..b .",
             "<urn:s> <urn:p> <urn:o> _:a..b.",
@@ -1117,7 +1116,8 @@ mod tests {
     #[test]
     fn errors_after_a_retried_line_keep_their_position() {
         for newline in ["\n", "\r\n", "\r"] {
-            let [retried, streamed] = ["VERSION \"1.2\"", "#ERSION \"1.2\""].map(|line| {
+            let [retried, streamed] = ["%zz", "%20"].map(|escape| {
+                let line = format!("<http://ex/{escape}> <urn:p> <urn:o> .");
                 let source = format!("{line}{newline}{line}{newline}<urn:s> <urn:p> !");
                 Graph::load_metered(&source, "ntriples", &mut Ledger::new(Limits::default()))
                     .err()

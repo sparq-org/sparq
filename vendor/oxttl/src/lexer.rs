@@ -120,8 +120,7 @@ impl TokenRecognizer for N3Lexer {
             },
             b'"' => {
                 if self.mode != N3LexerMode::NTriples
-                    && *data.get(1)? == b'"'
-                    && *data.get(2)? == b'"'
+                    && Self::starts_long_string(data, b'"', is_ending)?
                 {
                     self.recognize_long_string(data, b'"')
                 } else {
@@ -129,7 +128,7 @@ impl TokenRecognizer for N3Lexer {
                 }
             }
             b'\'' if self.mode != N3LexerMode::NTriples => {
-                if *data.get(1)? == b'\'' && *data.get(2)? == b'\'' {
+                if Self::starts_long_string(data, b'\'', is_ending)? {
                     self.recognize_long_string(data, b'\'')
                 } else {
                     self.recognize_string(data, b'\'')
@@ -716,6 +715,17 @@ impl N3Lexer {
                 }
                 _ => unreachable!(),
             }
+        }
+    }
+
+    // An empty string can be the last token of a document: `VERSION ""`.
+    fn starts_long_string(data: &[u8], delimiter: u8, is_ending: bool) -> Option<bool> {
+        if *data.get(1)? != delimiter {
+            return Some(false);
+        }
+        match data.get(2) {
+            Some(c) => Some(*c == delimiter),
+            None => is_ending.then_some(false),
         }
     }
 
