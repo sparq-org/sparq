@@ -5,19 +5,19 @@
  "message": "",
  "thread": "cmsg_01SxfworQBfyevnJT75QXMSG8NvQaoVBi7pt9vVBok1HbC",
  "joined": "2026-12-29T23:35:16.640601+00:00",
- "hold_from": "2026-12-31T18:31:17.180511+00:00",
- "reruns": 1,
+ "hold_from": "2026-12-31T18:52:38.071243+00:00",
+ "reruns": 2,
  "built_with": "",
  "fixes_main": "",
- "note": "main changed .github/workflows/docs-quality.yml .github/workflows/nightly-alerts.yml ci/post-merge.toml crates/sparq-core/ crates/sparq-kb/ crates/sparq-lws-core/ crates/sparq-nlq/ crates/sparq-serve/ crates/sparq-server/ crates/sparq-trust/ crates/sparq-vectors/ scripts/tests/test_pr_trigger_policy.py since the green run, so ci-fast and docs-quality were started again.",
+ "note": "main changed .github/workflows/docs-quality.yml scripts/tests/test_pr_trigger_policy.py since the green run, so ci-fast and docs-quality were started again.",
  "side_check_ok": "",
  "state": "waiting",
  "requested": [
   52802536569,
-  1
+  2
  ],
  "requested_docs": [
   52802536451,
-  2
+  3
  ]
 }
