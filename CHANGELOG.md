@@ -13,6 +13,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   rule generated. Before, it stood on the rule's activity, which made that activity a
   `prov:Entity` as well, and PROV allows nothing to be both.
 
+- **sparq-fedplan:** two `StreamJoin`s that run at the same time no longer use the same
+  temporary files, so none reads or deletes rows of the other. Values with line breaks or
+  control characters come back from such a file as they were, and never make two different
+  join keys equal.
+
 ## [0.2.1] - 2026-12-31
 
 0.2.0 was tagged, but its release build stopped, because the native Solid server did not
