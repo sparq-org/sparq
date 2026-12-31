@@ -103,5 +103,8 @@ pub mod differential;
 // phochste/notation3tests, fetched at run time) — binary `sparq-notation3tests`,
 // advisory lane `.github/workflows/notation3tests.yml`.
 pub mod notation3tests;
+// The W3C test suite for XPath and XQuery, as a test of the engine's functions,
+// operators and casts. Gating runner: `tests/xpath_suite.rs`.
+pub mod xpath_suite;
 
 mod syntax_suite;

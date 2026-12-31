@@ -184,6 +184,11 @@ const CRATE_LOCAL_FLOORS: &[(&str, &str, &str)] = &[
         "tests/rdf_line_syntax_ratchet.rs",
         "TRIG_SYNTAX_FLOOR",
     ),
+    (
+        "XPath functions, operators and casts (W3C QT3, translated)",
+        "tests/xpath_suite.rs",
+        "XPATH_FLOOR",
+    ),
     // sq-e5atd (epic sq-pbz04) — the W3C SPARQL 1.1 D-entailment ratchet.
     // `pub const D_ENTAIL_FLOOR` lives in this crate's `tests/d_entail_suite.rs`
     // (behind the opt-in `d-entail` feature, inside the `gated` module — the guard
