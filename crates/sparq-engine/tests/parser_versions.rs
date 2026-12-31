@@ -1,8 +1,7 @@
-//! Stable-parser contract for `parse_versioned_query`/`_update`.
+//! The labels that `parse_versioned_query`/`_update` return.
 //!
-//! Only APIs present in the published `spargebra` 0.4.6 appear here, so the
-//! same file also compiles against upstream. Set
-//! `SPARQ_EXPECT_STANDARD_UNICODE_ESCAPING` to `0` or `1` to require a Unicode
+//! Run it plainly and with `--features spargebra/standard-unicode-escaping` to cover both
+//! escaping modes. Set `SPARQ_EXPECT_STANDARD_UNICODE_ESCAPING` to `0` or `1` to require a Unicode
 //! escaping mode. Keep it free of crate-feature `cfg`s.
 
 #[path = "parser_versions/cases.rs"]
@@ -39,7 +38,7 @@ fn assert_outcome(
             assert_eq!(versions, expected, "{} ({mode})", case.name);
         }
         (Expect::Syntax, Err(error)) => {
-            assert!(error.is_syntax() && !error.is_prologue(), "{} ({mode}): {error}", case.name);
+            assert!(error.is_syntax(), "{} ({mode}): {error}", case.name);
             // The diagnostic is the parser's own text, unchanged.
             assert_eq!(Err(error.to_string()), direct, "{} ({mode})", case.name);
         }
@@ -139,7 +138,7 @@ fn syntax_errors_keep_the_parser_diagnostic_at_every_entry_point() {
     for text in ["SELECT", "VERSION '1.2", "ASK {} VERSION '1.2'", "VERSION '1\\q' ASK {}"] {
         let error = parse_versioned_query(SparqlParser::new(), text).unwrap_err();
         let direct = SparqlParser::new().parse_query(text).unwrap_err().to_string();
-        assert!(error.is_syntax() && !error.is_prologue(), "{text:?}");
+        assert!(error.is_syntax(), "{text:?}");
         assert_eq!(error.to_string(), direct, "{text:?}");
         assert_eq!(PreparedQuery::parse(text).unwrap_err(), direct, "{text:?}");
     }
@@ -171,13 +170,13 @@ fn label_checks_stay_after_syntax_and_before_evaluation() {
         prepared.resolve_ebv_semantics(Some(EbvSemantics::Rec2013)).unwrap_err(),
         "SPARQL VERSION contradicts explicit EBV semantics"
     );
-    // UPDATE keeps its REC 2013-only refusal, including a prologue-only update.
+    // This function is for callers that know SPARQL 1.1 only.
     assert!(parse_update_rec2013("VERSION '1.1' INSERT DATA {}").is_ok());
     assert!(parse_update_rec2013("VERSION '1.1'").is_ok());
     for text in ["VERSION '1.2' INSERT DATA {}", "VERSION '1.1' VERSION 'bogus'"] {
         assert_eq!(
             parse_update_rec2013(text).unwrap_err(),
-            "UPDATE supports only REC 2013 EBV semantics (VERSION 1.1)",
+            "this update is evaluated by the rules of SPARQL 1.1 only (VERSION 1.1)",
             "{text:?}"
         );
     }

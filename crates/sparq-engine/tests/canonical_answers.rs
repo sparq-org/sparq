@@ -300,6 +300,10 @@ fn recursive_triple_comparisons_and_unrecognized_datatypes() {
             None
         ]]
     );
+    // An ill-formed literal has no value, so it isn't known to differ from a number.
+    let query = r#"SELECT ("x"^^xsd:dateTime = 1 AS ?time) ("x"^^xsd:date = 1 AS ?day)
+        ("2020-01-02"^^xsd:date = 1 AS ?known) {}"#;
+    assert_eq!(run(&graph, query, &canonical()), [vec![None, None, boolean(false)]]);
 }
 
 #[test]

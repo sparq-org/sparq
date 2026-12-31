@@ -123,6 +123,12 @@ async fn allowlisted_origin_is_reflected_on_actual_request() {
         .filter_map(|v| v.to_str().ok())
         .any(|v| v.eq_ignore_ascii_case("origin"));
     assert!(vary, "Vary: Origin must be present");
+    let readable = resp.headers()["access-control-expose-headers"]
+        .to_str()
+        .unwrap();
+    assert!(
+        readable.contains("Sparq-Generation") && resp.headers().contains_key("sparq-generation")
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -155,6 +161,9 @@ async fn no_origin_header_means_no_cors_header() {
         .unwrap();
     assert_eq!(resp.status(), 200);
     assert!(resp.headers().get(ACAO).is_none());
+    // A cache must not hand this answer to the allowed page.
+    let vary = resp.headers().get_all("vary");
+    assert!(vary.iter().any(|v| v == "Origin"));
 }
 
 // ---------------------------------------------------------------------------
@@ -180,8 +189,18 @@ async fn preflight_answered_for_allowlisted_origin() {
         .unwrap()
         .to_str()
         .unwrap();
-    assert!(methods.contains("POST"), "preflight advertises POST: {methods}");
-    assert!(methods.contains("GET"), "preflight advertises GET: {methods}");
+    assert!(
+        methods.contains("POST"),
+        "preflight advertises POST: {methods}"
+    );
+    assert!(
+        methods.contains("GET"),
+        "preflight advertises GET: {methods}"
+    );
+    assert!(
+        methods.contains("PATCH"),
+        "preflight advertises PATCH: {methods}"
+    );
     // The requested headers are echoed.
     let allow_headers = resp
         .headers()

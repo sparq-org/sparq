@@ -122,9 +122,16 @@ fn compare_using(
     p: &Relation,
     budget: &sparq_engine::QueryBudget,
 ) {
-    let query = labelled(&r.query);
+    // The method has the rules of SPARQL 1.2, except for a MINUS inside EXISTS: there it
+    // follows the text of 2013. A VERSION label would select the rule of 1.2 for it too.
+    let budget = &sparq_engine::QueryBudget {
+        ebv_semantics: Some(sparq_engine::EbvSemantics::Draft20260912),
+        exists_semantics: Some(sparq_engine::ExistsSemantics::Rec2013),
+        ..budget.clone()
+    };
+    let query = &r.query;
     if let Some(g) = &p.statement.release.graph {
-        let plain = sparq_engine::construct(graph, &query).unwrap();
+        let plain = sparq_engine::construct_with_budget(graph, query, budget).unwrap();
         let expected = sparq_canon::canonicalize_nquads(
             &plain.iter().map(|t| format!("{t} .\n")).collect::<String>(),
         )
@@ -133,7 +140,7 @@ fn compare_using(
         assert_eq!(Construct::read(&g.json()).unwrap(), *g);
         assert_eq!(Construct::from_nquads(&expected).unwrap(), *g);
     } else if let Some(s) = &p.statement.release.select {
-        let plain = sparq_engine::query_with_budget(graph, &query, budget).unwrap();
+        let plain = sparq_engine::query_with_budget(graph, query, budget).unwrap();
         assert_eq!(
             s.variables,
             plain.vars.iter().map(|v| v.as_str()).collect::<Vec<_>>()
@@ -166,7 +173,7 @@ fn compare_using(
     } else {
         assert_eq!(
             p.statement.answer,
-            sparq_engine::ask_with_budget(graph, &query, budget).unwrap(),
+            sparq_engine::ask_with_budget(graph, query, budget).unwrap(),
             "{}",
             r.query
         );

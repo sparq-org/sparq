@@ -282,11 +282,11 @@ pub fn explain_plan_analyze_with_budget(graph: &Graph, sparql: &str, budget: &Qu
         return Err("EXPLAIN ANALYZE supports SELECT and ASK queries only (use explain_plan for CONSTRUCT/DESCRIBE)".into());
     }
 
-    let semantics = prepared.resolve_ebv_semantics(budget.ebv_semantics)?;
+    let dialect = prepared.resolve_dialect(budget)?;
     // Execute under the budget with the operator trace installed (exactly as the
     // text `explain_analyze` does), then reconstruct the typed tree from the trace.
     let repeatable = exec::budget::repeatable(budget, q);
-    exec::budget::with_query_budget(budget, semantics, repeatable, || {
+    exec::budget::with_dialect(budget, dialect, repeatable, || {
         let _tguard = exec::trace::install();
         match &q {
             Query::Select { pattern, .. } => {

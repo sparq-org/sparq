@@ -35,6 +35,25 @@ fn a_prefix_stays_in_force_for_later_operations() {
     );
 }
 
+#[cfg(feature = "sparql-12")]
+#[test]
+fn a_version_may_stand_in_every_prologue() {
+    for (update, labels) in [
+        ("CLEAR ALL ; VERSION '1.2' CLEAR ALL", &["1.2"][..]),
+        ("VERSION '1.1' CLEAR ALL ; PREFIX a: <http://a/> VERSION \"1.2\" CLEAR GRAPH a:g", &["1.1", "1.2"]),
+        ("CLEAR ALL ; # VERSION 'x'\nVERSION '1.2' BASE <http://a/>", &["1.2"]),
+        ("CLEAR GRAPH <http://a/;VERSION'x'> ; CLEAR ALL ;", &[]),
+        ("VERSION '1.2'", &["1.2"]),
+    ] {
+        let (parsed, versions) = SparqlParser::new().parse_update_with_versions(update).unwrap();
+        assert_eq!(versions, labels, "{update}");
+        assert_eq!(parsed.operations, algebra(update), "{update}");
+    }
+    for update in ["CLEAR ALL VERSION '1.2'", "CLEAR ALL ; VERSION 1.2 CLEAR ALL"] {
+        assert!(SparqlParser::new().parse_update(update).is_err(), "{update}");
+    }
+}
+
 #[test]
 fn a_request_may_end_in_a_prologue() {
     let expected = algebra("CLEAR ALL");
@@ -113,7 +132,6 @@ fn malformed_sequences_are_still_errors() {
         "CLEAR ALL ; PREFIX a: <http://a/> ; CLEAR ALL",
         "CLEAR ALL ; PREFIX a: CLEAR ALL",
         "INSERT DATA { b:s b:p 1 } ; PREFIX b: <http://b/> CLEAR ALL",
-        "CLEAR ALL ; VERSION \"1.2\" CLEAR ALL",
     ] {
         SparqlParser::new().parse_update(update).unwrap_err();
     }

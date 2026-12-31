@@ -135,9 +135,9 @@ fn rewrite_pattern(p: &GraphPattern) -> Option<GraphPattern> {
             right,
             expression: expression.clone(),
         }),
-        G::Lateral { left, right } => {
-            rewrite_pair(left, right).map(|(left, right)| G::Lateral { left, right })
-        }
+        // The right side also reads the bindings of the left, which these rules don't know:
+        // `FILTER(!BOUND(?x))` in it is not an anti-join if the left can bind `?x`.
+        G::Lateral { left, right } => r(left).map(|left| G::Lateral { left, right: right.clone() }),
         G::Filter { expr, inner } => rewrite_filter(
             expr,
             rewrite_pattern(inner).map_or(Cow::Borrowed(inner.as_ref()), Cow::Owned),
@@ -1376,8 +1376,11 @@ mod tests {
                         expression: Some(expression.clone()),
                     },
                 ));
-                let (left, right) = pair();
-                patterns.push(("lateral", G::Lateral { left, right }));
+                // The next test has the other order, which is not rewritten.
+                if !reverse {
+                    let (left, right) = pair();
+                    patterns.push(("lateral", G::Lateral { left, right }));
+                }
                 let (left, right) = pair();
                 patterns.push(("union", G::Union { left, right }));
                 let (left, right) = pair();
@@ -1430,6 +1433,8 @@ mod tests {
             "?s ex:p ?v OPTIONAL { ?z ?v ?w } FILTER(?v = ex:a)",
             "?s ex:p ?v OPTIONAL { ex:other ex:q ?bag } FILTER(!bound(?bag))",
             "?s ex:p ?v FILTER EXISTS { ?x ?p ?o FILTER(?p = ex:a) }",
+            // The left side can bind `?bag`, and then no solution passes.
+            "?s ex:p ?bag LATERAL { ?s ex:q ?v OPTIONAL { ?v ex:q ?bag } FILTER(!bound(?bag)) }",
         ] {
             let raw = parse(&format!(
                 "{PFX} CONSTRUCT {{ ?s ex:copy ?v }} WHERE {{ {body} }}"

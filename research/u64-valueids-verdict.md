@@ -214,8 +214,8 @@ machine, same fixture: `bench/u64-valueids/gen.py` 1M subjects / 5M triples;
    `partial_cmp`, so cached comparisons are **bit-identical** to the dict
    round-trip path (sub-second precision, equal instants across offsets, the
    ±14h mixed-timezone indeterminate window, dateTime/date family
-   disjointness). `xsd:time` is deliberately NOT cached (the engine compares it
-   lexically as OtherXsd; a timeline cache would change semantics). Backings
+   disjointness). `xsd:time` is deliberately NOT cached (the engine reads it, durations
+   and Gregorian values as `sparq_core::temporal::OtherTime` for each comparison). Backings
    mirror `numerics_of`: dense owned, mmap'd (`temporals.bin`, persisted by
    save/save_compressed/build_external, recomputed when absent), and sparse —
    with the dense form converted to sparse at build when temporals are < 1/4

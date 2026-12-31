@@ -68,7 +68,7 @@ pub fn construct_prepared_with_budget_detailed(
     prepared: &PreparedQuery,
     budget: &QueryBudget,
 ) -> Result<Vec<Triple>, QueryFailure> {
-    let semantics = prepared.resolve_ebv_semantics(budget.ebv_semantics).map_err(QueryFailure::Evaluation)?;
+    let dialect = prepared.resolve_dialect(budget).map_err(QueryFailure::Evaluation)?;
     let q = prepared.query_for_budget(budget);
     let active = crate::active_dataset(graph, q).map_err(QueryFailure::Evaluation)?;
     let graph = active.as_deref().unwrap_or(graph);
@@ -77,7 +77,7 @@ pub fn construct_prepared_with_budget_detailed(
     match q {
         Query::Construct { template, pattern, .. } => {
             let repeatable = budget::repeatable(budget, q);
-            budget::with_query_budget(budget, semantics, repeatable, || {
+            budget::with_dialect(budget, dialect, repeatable, || {
                 let _query_base = crate::exec::set_query_base(q.base_iri().map(|b| b.as_str()));
                 let result = (|| {
                     let solutions = crate::exec::eval_select(graph, pattern)?;
@@ -127,7 +127,7 @@ pub fn describe_prepared_with_budget_detailed(
     prepared: &PreparedQuery,
     budget: &QueryBudget,
 ) -> Result<Vec<Triple>, QueryFailure> {
-    let semantics = prepared.resolve_ebv_semantics(budget.ebv_semantics).map_err(QueryFailure::Evaluation)?;
+    let dialect = prepared.resolve_dialect(budget).map_err(QueryFailure::Evaluation)?;
     let q = prepared.query_for_budget(budget);
     let active = crate::active_dataset(graph, q).map_err(QueryFailure::Evaluation)?;
     let graph = active.as_deref().unwrap_or(graph);
@@ -136,7 +136,7 @@ pub fn describe_prepared_with_budget_detailed(
     match q {
         Query::Describe { pattern, .. } => {
             let repeatable = budget::repeatable(budget, q);
-            budget::with_query_budget(budget, semantics, repeatable, || {
+            budget::with_dialect(budget, dialect, repeatable, || {
                 let _query_base = crate::exec::set_query_base(q.base_iri().map(|b| b.as_str()));
                 let result = (|| {
                     let solutions = crate::exec::eval_select(graph, pattern)?;

@@ -51,7 +51,11 @@ pub mod http;
 #[cfg(feature = "jsonld")]
 pub use jsonld::JsonLdDocuments;
 #[cfg(feature = "server")]
+mod multipart;
+#[cfg(feature = "server")]
 mod small_query;
+#[cfg(feature = "server")]
+mod version;
 
 #[cfg(feature = "server")]
 mod graph_reads;
@@ -124,6 +128,10 @@ pub mod streams;
 
 #[cfg(feature = "n3-patch")]
 mod n3_patch;
+
+/// Reads the documents of `LOAD <http://…>` before the writer applies the update.
+#[cfg(feature = "load-http")]
+mod load_http;
 
 /// (sq-snopa.6, issue #992 FR-4) OPT-IN Solid **WAC/ACP HTTP authorization** surface —
 /// the `POST /authz/decide`, `POST /authz/wac-allow` and `POST /authz/query` endpoints, a THIN

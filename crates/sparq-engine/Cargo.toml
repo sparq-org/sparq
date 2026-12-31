@@ -34,9 +34,11 @@ rustdoc-args = ["--cfg", "docsrs"]
 # bundle, which has no way to ask for them.
 # `spatial-join` joins two groups of geometries through an installed `SpatialProvider`;
 # default-on for native, off for the browser bundle, which has no provider. `sparq-geo` turns it on.
-default = ["parallel", "regex", "digest", "canonical-answers", "spatial-join"]
+# `lateral` evaluates `LATERAL { … }` (SEP-0006), which the parser accepts in every build.
+default = ["parallel", "regex", "digest", "canonical-answers", "spatial-join", "lateral"]
 canonical-answers = []
 spatial-join = []
+lateral = []
 parallel = ["dep:rayon", "sparq-core/parallel"]
 regex = ["dep:regex"]
 digest = ["dep:md-5", "dep:sha1", "dep:sha2"]
@@ -106,6 +108,11 @@ read-trace = []
 # `sparq_engine_service::service::*` (src/exec.rs), keeping the one allowlisted per-SERVICE-call
 # `Box<dyn Transport>` install point — never a per-row crossing (#1303 / RFC §D4).
 service = ["dep:sparq-engine-service", "sparq-engine-service/service"]
+# `LOAD <http://…>` in updates, native only. OPT-IN, and even then `with_load_http` has to name
+# the hosts that it may reach. It takes the HTTP client and the address checks of `service` from
+# the same crate, but doesn't turn `SERVICE` on. `untrusted-rdf` bounds the memory that a document
+# takes to parse. RDF/XML and JSON-LD need the features `rdfxml` and `jsonld` of `sparq-core`.
+load-http = ["dep:sparq-engine-service", "sparq-engine-service/service", "sparq-core/untrusted-rdf"]
 # [OPUS-5] (sq-lsp7k.2.2) LOCAL rows-returning SERVICE handlers — the table-function seam.
 # Adds the `service_local` module (`LocalServiceRegistry` + `with_local_services`) and
 # teaches the executor to answer `SERVICE <iri> { … }` from an in-process handler when the

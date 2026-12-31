@@ -145,6 +145,9 @@ regex = ["sparq-engine/regex"]
 # hash builtins are compiled OUT by default. Turn this on to forward to `sparq-engine/digest`.
 # OFF by default; the lean bundle is unchanged.
 digest = ["sparq-engine/digest"]
+# OPT-IN `LATERAL { … }` (SEP-0006). As with `regex`, `sparq-engine` has it on by default, but
+# this crate does not take the engine's defaults. OFF by default; the lean bundle is unchanged.
+lateral = ["sparq-engine/lateral"]
 # OPT-IN `NOW()` / `RAND()` / `UUID()` / `STRUUID()` in the browser. wasm32 has no std clock
 # or OS RNG, so the engine reads the clock from js-sys `Date` and entropy from getrandom's
 # `wasm_js` backend (crypto.getRandomValues) — both already in this crate's wasm graph. OFF by
