@@ -18,8 +18,8 @@ export interface Table {
 }
 
 export interface Engine {
-  /** Throws if the document isn't strict Turtle. */
-  turtleForRdflib (text: string, document: string): Table
+  /** `undefined` if the document isn't strict Turtle. */
+  turtleForRdflib (text: string, document: string): Table | undefined
 }
 
 let engine: Engine | null = null

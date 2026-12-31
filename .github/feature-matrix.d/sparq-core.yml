@@ -42,13 +42,6 @@
   features: "jsonld"
   test: true
 
-# #3547: exercise the native Turtle parser's inline differential,
-# malformed-input parity, and loader tests on every feature-matrix run.
-- name: "sparq-core (native-ttl)"
-  crate: "sparq-core"
-  features: "native-ttl"
-  test: true
-
 # #3547: exercise the opt-in RFC-3987 IRI validation path. These
 # tests live in inline cfg(test) modules, so the structural C1 guard cannot infer
 # their need for a dedicated feature executor.

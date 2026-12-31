@@ -9,21 +9,22 @@ use sparq_core::dict::{Dict, Id};
 use sparq_core::ttl::{parse_with, Host};
 use std::borrow::Cow;
 
-/// Read `text`, whose address is `document`.
-pub fn turtle(text: &str, document: &str) -> Result<Table, String> {
+/// Read `text`, whose address is `document`. `None` leaves it to rdflib.js's own parser.
+pub fn turtle(text: &str, document: &str) -> Option<Table> {
     let mut reader = Reader {
         text,
         base: document.to_string(),
-        own: format!("{document}#"),
         prefixes: Vec::new(),
         lists: Vec::new(),
         scanned: 0,
         lines: 0,
         units: 0,
     };
-    let mut dict = Dict::new();
-    let statements = parse_with(text.as_bytes(), &mut reader, &mut dict)?;
-    Ok(Table::new(
+    // What the prefix `:` stands for until the document says otherwise.
+    let own = format!("{document}#");
+    let (mut dict, mut statements) = (Dict::new(), Vec::new());
+    parse_with(text, &[("", &own)], &mut reader, &mut dict, &mut statements)?;
+    Some(Table::new(
         &dict,
         &statements,
         &reader.lists,
@@ -34,8 +35,6 @@ pub fn turtle(text: &str, document: &str) -> Result<Table, String> {
 struct Reader<'a> {
     text: &'a str,
     base: String,
-    /// What the prefix `:` stands for until the document says otherwise.
-    own: String,
     prefixes: Vec<(String, String)>,
     lists: Vec<List>,
     /// How much of the text [`Self::place`] has gone through, and the newlines and UTF-16 units
@@ -50,27 +49,32 @@ impl Host for Reader<'_> {
     const OBJECTS_FIRST: bool = true;
     const LISTS: bool = true;
 
-    fn resolve(&self, raw: &str) -> Result<String, String> {
-        let iri = join(raw, &self.base)?;
-        // rdflib.js has no term for anything else, and says so itself.
-        if iri.contains(':') {
-            Ok(iri)
-        } else {
-            Err(format!("<{iri}> is not absolute"))
+    fn resolve<'t>(&self, reference: Cow<'t, str>) -> Option<Cow<'t, str>> {
+        // The characters that the grammar forbids between `<` and `>`.
+        let forbidden = |c| {
+            matches!(
+                c,
+                '\0'..=' ' | '<' | '>' | '"' | '{' | '}' | '|' | '^' | '`' | '\\'
+            )
+        };
+        if reference.contains(forbidden) {
+            return None;
         }
+        if reference.contains(':') && !reference.starts_with('#') {
+            return Some(reference);
+        }
+        // rdflib.js has no term for an IRI without a colon, and says so itself.
+        let iri = join(&reference, &self.base)?;
+        iri.contains(':').then_some(Cow::Owned(iri))
     }
 
-    fn set_base(&mut self, raw: &str) -> Result<(), String> {
-        self.base = self.resolve(raw)?;
-        Ok(())
+    fn set_base(&mut self, iri: String) -> Option<()> {
+        self.base = iri;
+        Some(())
     }
 
     fn prefix(&mut self, name: &str, iri: &str) {
         self.prefixes.push((name.to_string(), iri.to_string()));
-    }
-
-    fn undeclared_prefix(&self, name: &str) -> Option<&str> {
-        name.is_empty().then_some(&self.own)
     }
 
     fn number(&mut self, written: &str, datatype: &str, dict: &mut Dict) -> Id {
@@ -90,8 +94,8 @@ impl Host for Reader<'_> {
         }
     }
 
-    fn language<'t>(&self, written: &'t str) -> Cow<'t, str> {
-        Cow::Borrowed(written)
+    fn language<'t>(&self, tag: &'t str) -> Cow<'t, str> {
+        Cow::Borrowed(tag)
     }
 
     fn list(&mut self, items: &[Id], dict: &mut Dict) -> Id {
@@ -101,9 +105,9 @@ impl Host for Reader<'_> {
         node
     }
 
-    fn anonymous(&mut self, at: usize, dict: &mut Dict) -> Option<Id> {
+    fn anonymous(&mut self, at: usize, dict: &mut Dict) -> Id {
         let (line, unit) = self.place(at);
-        Some(dict.intern_blank(&format!("_g_L{line}C{}", unit + 1)))
+        dict.intern_blank(&format!("_g_L{line}C{}", unit + 1))
     }
 }
 
@@ -119,26 +123,24 @@ impl Reader<'_> {
 }
 
 /// `Uri.join` of rdflib.js, which its parser and its other modules use for every reference.
-fn join(given: &str, base: &str) -> Result<String, String> {
+fn join(given: &str, base: &str) -> Option<String> {
     let base = match base.find('#') {
         Some(at) if at > 0 => &base[..at],
         _ => base,
     };
     if given.is_empty() {
-        return Ok(base.to_string());
+        return Some(base.to_string());
     }
     if given.starts_with('#') {
-        return Ok(format!("{base}{given}"));
+        return Some(format!("{base}{given}"));
     }
     if given.contains(':') || base.is_empty() {
-        return Ok(given.to_string());
+        return Some(given.to_string());
     }
-    let colon = base
-        .find(':')
-        .ok_or_else(|| format!("<{base}> is not absolute"))?;
+    let colon = base.find(':')?;
     let scheme = &base[..=colon];
     if given.starts_with("//") {
-        return Ok(format!("{scheme}{given}"));
+        return Some(format!("{scheme}{given}"));
     }
     // The path starts at the first slash after the scheme, and after the host where there is one.
     let after = if base[colon + 1..].starts_with("//") {
@@ -147,14 +149,14 @@ fn join(given: &str, base: &str) -> Result<String, String> {
         colon + 1
     };
     let Some(root) = base[after..].find('/').map(|at| at + after) else {
-        return Ok(if base.len() > after {
+        return Some(if base.len() > after {
             format!("{base}/{given}")
         } else {
             format!("{scheme}{given}")
         });
     };
     if given.starts_with('/') {
-        return Ok(format!("{}{given}", &base[..root]));
+        return Some(format!("{}{given}", &base[..root]));
     }
     let folder = base[root..].rfind('/').map_or(root, |at| root + at + 1);
     let mut path = format!("{}{given}", &base[root..folder]);
@@ -166,7 +168,7 @@ fn join(given: &str, base: &str) -> Result<String, String> {
     if path.ends_with("/.") {
         path.pop();
     }
-    Ok(format!("{}{path}", &base[..root]))
+    Some(format!("{}{path}", &base[..root]))
 }
 
 /// The integer or decimal `written` as rdflib.js keeps it: `'' + parseInt(…)`, `'' + parseFloat(…)`.

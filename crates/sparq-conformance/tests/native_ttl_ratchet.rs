@@ -1,7 +1,7 @@
-//! (sq-jocpn) Prove the native Turtle parser produces the SAME W3C rdf-turtle pass/fail
-//! set as oxttl. Run this test with AND without `--features native-ttl-suite`; the printed
-//! per-test outcome line set must be IDENTICAL across the two runs (the conformance-set-identical
-//! invariant). When the W3C data is not fetched (`tests/w3c/rdf-tests`), the test self-skips.
+//! (sq-jocpn) The W3C rdf-turtle suite through the loader, whose own Turtle parser hands what it
+//! can't read to oxttl. Every test must pass, and the printed outcomes can be compared between two
+//! revisions. The differential in `sparq-core`'s `ttl` module compares the two parsers directly.
+//! When the W3C data is not fetched (`tests/w3c/rdf-tests`), the test self-skips.
 
 use sparq_conformance::inference::report::{Outcome, TestResult};
 use sparq_conformance::turtle_suite;
@@ -50,12 +50,7 @@ fn native_ttl_turtle_suite_matches_reference_set() {
     }
     lines.sort();
 
-    let feature = if cfg!(feature = "native-ttl-suite") {
-        "native-ttl"
-    } else {
-        "oxttl"
-    };
-    println!("=== rdf-turtle outcome set ({feature}) ===");
+    println!("=== rdf-turtle outcome set ===");
     println!(
         "TOTAL run={} pass={} fail={} oos={}",
         out.len(),
@@ -67,11 +62,7 @@ fn native_ttl_turtle_suite_matches_reference_set() {
         println!("{l}");
     }
 
-    // Hard floor guards against a silent regression: the native parser must not FAIL any test that
-    // is a PositiveSyntax/Eval acceptance the reference passes. The set-identity is verified by
-    // diffing the printed lines across the ON/OFF runs (see the module doc); here we pin that the
-    // suite actually ran a non-trivial number of tests and reports zero unexpected failures beyond
-    // the reference baseline, which the OFF run establishes.
+    // The suite must have run, and nothing in it may fail.
     assert!(
         out.len() > 100,
         "the rdf-turtle suite should have many tests, got {}",
@@ -79,6 +70,6 @@ fn native_ttl_turtle_suite_matches_reference_set() {
     );
     assert_eq!(
         fail, 0,
-        "native/oxttl Turtle parse produced {fail} unexpected conformance failures"
+        "{fail} rdf-turtle tests failed"
     );
 }

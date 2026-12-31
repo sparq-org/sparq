@@ -84,10 +84,6 @@ mod named_slot_tests;
 pub mod net;
 mod nt;
 pub mod percent;
-// sq-jocpn: the opt-in native byte-level Turtle parser. OFF by default (it names
-// `oxiri` as a dep for byte-identical base resolution) so the lean default / wasm build never
-// links it and the incumbent oxttl Turtle path stays shipped until this drop-in is A/B-validated.
-// `ttl-reader` makes the parser available, `native-ttl` also makes the loaders of `Graph` use it.
 #[cfg(feature = "ttl-reader")]
 pub mod ttl;
 // sq-yj76l (gh #1121): the opt-in `SharedGraph` server-sharing handle. OFF by
@@ -1174,6 +1170,13 @@ impl Graph {
             }
             "trig" | "application/trig" => {
                 nesting::check(bytes)?;
+                #[cfg(feature = "native-ttl")]
+                {
+                    if ttl::parse_trig_folded(bytes, None, &mut dict, &mut triples).is_some() {
+                        return Ok((dict, triples));
+                    }
+                    (dict, triples) = Default::default();
+                }
                 for q in TriGParser::new().for_slice(bytes) {
                     let q = q.map_err(|e| e.to_string())?;
                     push_triple!(&q.subject, &q.predicate, &q.object);
@@ -1208,22 +1211,11 @@ impl Graph {
                 // parallel with a serial fallback on any mis-split — see parse_turtle_parallel.
                 #[cfg(feature = "parallel")]
                 {
-                    return parse_turtle_parallel(input);
+                    return parse_turtle_parallel(input, None);
                 }
-                // (sq-jocpn) The non-parallel build (e.g. wasm) also routes through the
-                // native parser under `native-ttl` — a whole-document parse with no base.
-                #[cfg(all(not(feature = "parallel"), feature = "native-ttl"))]
+                #[cfg(not(feature = "parallel"))]
                 {
-                    let ids = ttl::parse(bytes, None, &mut dict)?;
-                    triples.extend_from_slice(&ids);
-                }
-                #[cfg(all(not(feature = "parallel"), not(feature = "native-ttl")))]
-                {
-                    nesting::check(bytes)?;
-                    for t in TurtleParser::new().for_slice(bytes) {
-                        let t = t.map_err(|e| e.to_string())?;
-                        push_triple!(&t.subject, &t.predicate, &t.object);
-                    }
+                    triples = parse_turtle(bytes, None, &mut dict)?;
                 }
             }
             _ => return Err(unknown_format_err(format)),
@@ -1268,9 +1260,7 @@ impl Graph {
 
     /// [`parse_to_triples`](Self::parse_to_triples) with a base IRI for resolving the
     /// document's relative IRIs (Turtle / TriG; the line-based formats have no
-    /// relative IRIs and ignore `base`). Parses serially — base-IRI documents are
-    /// typically small (shapes graphs, manifests), so the parallel chunked path is
-    /// not worth its base-rewriting complexity here.
+    /// relative IRIs and ignore `base`).
     pub fn parse_to_triples_with_base(
         text: &str,
         format: &str,
@@ -1296,6 +1286,13 @@ impl Graph {
             }
             "trig" | "application/trig" => {
                 nesting::check(bytes)?;
+                #[cfg(feature = "native-ttl")]
+                {
+                    if ttl::parse_trig_folded(bytes, Some(base), &mut dict, &mut triples).is_some() {
+                        return Ok((dict, triples));
+                    }
+                    (dict, triples) = Default::default();
+                }
                 let parser = TriGParser::new()
                     .with_base_iri(base)
                     .map_err(|e| format!("invalid base IRI {base:?}: {e}"))?;
@@ -1324,27 +1321,13 @@ impl Graph {
             // (sq-m2pc) Turtle is gated on its explicit alias set, mirroring
             // `parse_to_triples`; an unknown `format` errors instead of parsing as Turtle.
             _ if is_turtle_format(format) => {
-                // (sq-jocpn) Under `native-ttl`, the WITH-BASE serial Turtle path — the
-                // one the W3C TurtleTests conformance ratchet drives (`turtle_suite.rs` calls
-                // `parse_to_triples_with_base`) — runs through the native parser too, so the ratchet
-                // pins the native parser's accept/reject + resolved-term set against oxttl's on the
-                // whole W3C suite. Base resolution is delegated to the same `oxiri` automaton oxttl
-                // uses, so resolved IRIs are byte-identical.
-                #[cfg(feature = "native-ttl")]
+                #[cfg(feature = "parallel")]
                 {
-                    let ids = ttl::parse(bytes, Some(base), &mut dict)?;
-                    triples.extend_from_slice(&ids);
+                    return parse_turtle_parallel(bytes, Some(base));
                 }
-                #[cfg(not(feature = "native-ttl"))]
+                #[cfg(not(feature = "parallel"))]
                 {
-                    nesting::check(bytes)?;
-                    let parser = TurtleParser::new()
-                        .with_base_iri(base)
-                        .map_err(|e| format!("invalid base IRI {base:?}: {e}"))?;
-                    for t in parser.for_slice(bytes) {
-                        let t = t.map_err(|e| e.to_string())?;
-                        push_triple!(&t.subject, &t.predicate, &t.object);
-                    }
+                    triples = parse_turtle(bytes, Some(base), &mut dict)?;
                 }
             }
             _ => return Err(unknown_format_err(format)),
@@ -1364,7 +1347,7 @@ impl Graph {
         // OPT-IN behind the `jsonld` feature (keeps the lean bundle free of a JSON-LD processor).
         #[cfg(feature = "jsonld")]
         if is_jsonld_format(format) {
-            return Self::load_dataset_serial(text, format);
+            return Self::load_dataset_serial(text, format, None);
         }
         // (sq-01yr) The N-Quads/TriG dataset aliases — including `nq`/
         // `application/n-quads` (mirroring sq-m2pc) — take the dataset path so their named
@@ -1393,12 +1376,12 @@ impl Graph {
             if matches!(format, "nquads" | "n-quads" | "nq" | "application/n-quads") {
                 Self::load_nquads_parallel(text.as_bytes())
             } else {
-                Self::load_trig_parallel(text.as_bytes())
+                Self::load_trig_parallel(text, None)
             }
         }
         #[cfg(not(feature = "parallel"))]
         {
-            Self::load_dataset_serial(text, format)
+            Self::load_dataset_serial(text, format, None)
         }
     }
 
@@ -1407,21 +1390,28 @@ impl Graph {
     /// [`load_str_with_base`](Self::load_str_with_base), preserving named graphs instead of
     /// folding them. The entry point for base-relative dataset documents addressed by their
     /// location (e.g. the W3C rdf-trig conformance suite, whose expectation files bake in the
-    /// suite's canonical base). Parses serially — base-IRI documents are typically small
-    /// (manifests, test actions), so the parallel chunked path is not worth base-rewriting
-    /// complexity here (mirroring `parse_to_triples_with_base`). The line-based N-Quads format
-    /// has no relative IRIs, so `base` has no effect on it; non-dataset formats defer to
-    /// `load_str_with_base` (named-graph-free).
+    /// suite's canonical base). The line-based N-Quads format has no relative IRIs, so `base` has
+    /// no effect on it; non-dataset formats defer to `load_str_with_base` (named-graph-free).
     pub fn load_dataset_with_base(text: &str, format: &str, base: &str) -> Result<Graph, String> {
         if !is_dataset_format(format) {
             #[cfg(feature = "jsonld")]
             if is_jsonld_format(format) {
-                return Self::load_dataset_serial_base(text, format, Some(base));
+                return Self::load_dataset_serial(text, format, Some(base));
             }
             return Self::load_str_with_base(text, format, base);
         }
+        if !is_trig_format(format) {
+            return Self::load_dataset(text, format);
+        }
         expansion::check(text.as_bytes(), format, Some(base))?;
-        Self::load_dataset_serial_base(text, format, Some(base))
+        #[cfg(feature = "parallel")]
+        {
+            Self::load_trig_parallel(text, Some(base))
+        }
+        #[cfg(not(feature = "parallel"))]
+        {
+            Self::load_dataset_serial(text, format, Some(base))
+        }
     }
 
     /// (sq-25r3) Serial dataset loader (the correctness reference + the non-`parallel`
@@ -1429,16 +1419,19 @@ impl Graph {
     /// graph, with the default graph as the main graph. Named graphs are emitted in
     /// FIRST-OCCURRENCE document order (deterministic — the old `HashMap` iteration order was not),
     /// so the parallel path can be a byte-identical drop-in.
-    fn load_dataset_serial(text: &str, format: &str) -> Result<Graph, String> {
-        Self::load_dataset_serial_base(text, format, None)
-    }
-
-    /// (sq-tonhr.2) [`load_dataset_serial`] with an optional base IRI — the shared
-    /// body behind the no-base serial loader and [`load_dataset_with_base`].
-    fn load_dataset_serial_base(text: &str, format: &str, base: Option<&str>) -> Result<Graph, String> {
+    /// Relative IRIs are resolved against `base`.
+    fn load_dataset_serial(text: &str, format: &str, base: Option<&str>) -> Result<Graph, String> {
         use oxrdf::GraphName;
         use std::collections::HashMap;
         let bytes = text.as_bytes();
+        #[cfg(feature = "native-ttl")]
+        if is_trig_format(format) {
+            nesting::check(bytes)?;
+            if let Some(graphs) = ttl::parse_trig(bytes, base) {
+                let build = |(key, dict, ids)| (key, Self::build(dict, ids));
+                return Ok(Self::from_graphs(graphs.into_iter().map(build)));
+            }
+        }
         // `groups` is in first-occurrence order of graph keys; `index` maps a key to its slot so
         // repeated references to the same graph append to one bucket without re-ordering.
         let mut groups: Vec<(Option<Term>, Vec<[Term; 3]>)> = Vec::new();
@@ -1544,7 +1537,7 @@ impl Graph {
             .par_iter()
             .map(|&(start, end)| nt::parse_quads_chunk(&bytes[start..end]))
             .collect::<Result<Vec<_>, String>>()?;
-        Ok(Self::from_nquads_chunks(chunks))
+        Ok(Self::from_quad_chunks(chunks))
     }
 
     #[cfg(feature = "parallel")]
@@ -1570,7 +1563,8 @@ impl Graph {
     }
 
     #[cfg(feature = "parallel")]
-    fn from_nquads_chunks(per_chunk: impl IntoIterator<Item = nt::QuadBuckets>) -> Graph {
+    fn from_quad_chunks(per_chunk: impl IntoIterator<Item = nt::QuadBuckets>) -> Graph {
+        use rayon::prelude::*;
         use std::collections::HashMap;
         // Regroup the per-chunk buckets BY GRAPH, in first-occurrence document order (chunks are in
         // document order, and within a chunk buckets are already first-occurrence). For each graph
@@ -1587,12 +1581,32 @@ impl Graph {
                 per_graph[slot].1.push((dict, triples));
             }
         }
-        // Merge each graph's partials into one (Dict, triples) and build its sub-graph.
+        // Small graphs are merged and built one per thread. A large one uses all threads itself,
+        // and no two of them need their working memory at the same time.
+        let rows = |partials: &ChunkPartials| partials.iter().map(|(_, ids)| ids.len()).sum::<usize>();
+        let build = |partials: ChunkPartials| {
+            let (dict, ids) = if rows(&partials) < SHARDED_ROWS {
+                merge_in_order(partials)
+            } else {
+                merge_partials(partials)
+            };
+            Self::build(dict, ids)
+        };
+        let built: Vec<Option<Graph>> = per_graph
+            .par_iter_mut()
+            .map(|(_, partials)| (rows(partials) < SMALL_GRAPH).then(|| build(std::mem::take(partials))))
+            .collect();
+        Self::from_graphs(per_graph.into_iter().zip(built).map(|((key, partials), sub)| {
+            (key, sub.unwrap_or_else(|| build(partials)))
+        }))
+    }
+
+    /// The dataset of these graphs. The one without a name is the default graph.
+    #[cfg(feature = "native-ttl")]
+    fn from_graphs(graphs: impl IntoIterator<Item = (Option<nt::GraphKey>, Graph)>) -> Graph {
         let mut main: Option<Graph> = None;
         let mut named: Vec<(Term, Graph)> = Vec::new();
-        for (key, partials) in per_graph {
-            let (dict, ids) = merge_partials(partials);
-            let sub = Self::build(dict, ids);
+        for (key, sub) in graphs {
             match key {
                 None => main = Some(sub),
                 Some(k) => named.push((k.to_term(), sub)),
@@ -1612,37 +1626,30 @@ impl Graph {
     /// ([`load_dataset_serial`]) when the document is not safely splittable OR any chunk fails to
     /// re-parse, so the result always equals the serial parse (up to anonymous blank-node ids).
     #[cfg(feature = "parallel")]
-    fn load_trig_parallel(bytes: &[u8]) -> Result<Graph, String> {
-        // Below ~1 statement/thread or on a single thread, chunking is pure overhead — parse
+    fn load_trig_parallel(text: &str, base: Option<&str>) -> Result<Graph, String> {
+        // On a single thread or for a small document, chunking is pure overhead — parse
         // serially. Otherwise aim for ~4 chunks/thread (the Turtle policy), capped by document size.
         let threads = rayon::current_num_threads().max(1);
-        if threads == 1 {
-            return Self::load_dataset_serial(std::str::from_utf8(bytes).map_err(|e| e.to_string())?, "trig");
+        if threads == 1 || text.len() < CHUNK {
+            return Self::load_dataset_serial(text, "trig", base);
         }
-        let target = (threads * 4).min(bytes.len() / 8192 + 1).max(1);
-        Self::load_trig_chunked(bytes, target)
+        let target = (threads * 4).min(text.len() / CHUNK + 1);
+        Self::load_trig_chunked(text, base, target)
     }
 
     /// [`load_trig_parallel`] with an explicit chunk-count `target` — separated so the differential
     /// tests can force small documents to fan out across many chunks (and so the splitter's
     /// per-graph routing + `label { … }` re-wrapping is exercised across genuine chunk boundaries).
     #[cfg(feature = "parallel")]
-    fn load_trig_chunked(bytes: &[u8], target: usize) -> Result<Graph, String> {
+    fn load_trig_chunked(text: &str, base: Option<&str>, target: usize) -> Result<Graph, String> {
         use rayon::prelude::*;
-        use std::collections::HashMap;
-        let serial = || {
-            Self::load_dataset_serial(
-                std::str::from_utf8(bytes).map_err(|e| e.to_string())?,
-                "trig",
-            )
-        };
-        let chunks = match trig_chunks(bytes, target) {
+        let serial = || Self::load_dataset_serial(text, "trig", base);
+        let chunks = match trig_chunks(text.as_bytes(), base, target) {
             Some(c) if c.len() > 1 => c,
             // Not safely splittable (or only one chunk): the serial path is the reference anyway.
             _ => return serial(),
         };
-        type ChunkBuckets = Vec<(Option<nt::GraphKey>, Dict, Vec<[Id; 3]>)>;
-        let per_chunk: Result<Vec<ChunkBuckets>, String> =
+        let per_chunk: Result<Vec<nt::QuadBuckets>, String> =
             chunks.par_iter().map(|chunk| parse_trig_chunk(chunk)).collect();
         let per_chunk = match per_chunk {
             Ok(p) => p,
@@ -1650,34 +1657,7 @@ impl Graph {
             // the safety net that makes any clean-but-wrong split observationally impossible.
             Err(_) => return serial(),
         };
-        // Regroup per-chunk buckets BY GRAPH in first-occurrence document order (chunks are in
-        // document order; within a chunk buckets are already first-occurrence) — the exact input
-        // shape the per-graph merge consumes. Identical to the N-Quads loader's regroup.
-        let mut index: HashMap<Option<nt::GraphKey>, usize> = HashMap::new();
-        let mut per_graph: Vec<(Option<nt::GraphKey>, ChunkPartials)> = Vec::new();
-        for chunk in per_chunk {
-            for (key, dict, triples) in chunk {
-                let slot = *index.entry(key.clone()).or_insert_with(|| {
-                    per_graph.push((key.clone(), Vec::new()));
-                    per_graph.len() - 1
-                });
-                per_graph[slot].1.push((dict, triples));
-            }
-        }
-        let mut main: Option<Graph> = None;
-        let mut named: Vec<(Term, Graph)> = Vec::new();
-        for (key, partials) in per_graph {
-            let (dict, ids) = merge_partials(partials);
-            let sub = Self::build(dict, ids);
-            match key {
-                None => main = Some(sub),
-                Some(k) => named.push((k.to_term(), sub)),
-            }
-        }
-        let mut g = main.unwrap_or_else(|| Self::build(Dict::new(), Vec::new()));
-        g.named = wrap_named(named);
-        g.named_changed();
-        Ok(g)
+        Ok(Self::from_quad_chunks(per_chunk))
     }
 
     /// Builds a graph from an already-interned dictionary + triple set (e.g. after opt-in
@@ -10281,6 +10261,14 @@ fn parse_ntriples_parallel(input: impl AsRef<[u8]>) -> Result<(Dict, Vec<[Id; 3]
     Ok(merge_partials(partials))
 }
 
+/// Graphs with fewer rows than this are built side by side.
+#[cfg(feature = "parallel")]
+const SMALL_GRAPH: usize = 50_000;
+
+/// From this many rows on, the parts of a graph are merged on all threads.
+#[cfg(feature = "parallel")]
+const SHARDED_ROWS: usize = 8192;
+
 /// (sq-25r3) Consolidates a set of per-chunk partial dicts + local-id triples into one
 /// global `Dict` + remapped triples — the merge stage shared by the in-memory N-Triples loader
 /// ([`parse_ntriples_parallel`]) and the per-graph N-Quads loader ([`Graph::load_nquads_parallel`],
@@ -10288,7 +10276,6 @@ fn parse_ntriples_parallel(input: impl AsRef<[u8]>) -> Result<(Dict, Vec<[Id; 3]
 /// breaks the measured serial-`merge_remap` ceiling); serial `merge_remap` on one thread.
 #[cfg(feature = "parallel")]
 fn merge_partials(partials: ChunkPartials) -> (Dict, Vec<[Id; 3]>) {
-    let total: usize = partials.iter().map(|(_, t)| t.len()).sum();
     // (sq-87bq) RDF 1.2 triple terms are now consolidated by the SHARDED merge
     // too: `ShardedDict::intern_partials` interns them structurally into a dedicated triple
     // shard (a serial second pass keyed on their components' already-routed temp ids — see
@@ -10300,21 +10287,12 @@ fn merge_partials(partials: ChunkPartials) -> (Dict, Vec<[Id; 3]>) {
     // One rayon thread: the sharded merge would only add routing/consolidation overhead —
     // keep the proven serial merge (also the byte-reference the differential tests pin).
     if rayon::current_num_threads() <= 1 {
-        let cap = partials.iter().map(|(d, _)| d.len()).max().unwrap_or(0);
-        let mut global = Dict::with_capacity(cap);
-        let mut all = Vec::with_capacity(total);
-        for (pd, ptriples) in partials {
-            let remap = global.merge_remap(&pd);
-            // Dictionary ids are 1-based and below INLINE_BASE; inline-integer ids carry
-            // their value and pass through unchanged. Prefetches the gather (remap_extend).
-            remap_extend(&mut all, ptriples, &remap);
-        }
-        return (global, all);
+        return merge_in_order(partials);
     }
     // ≥2 threads: SHARDED parallel dict consolidation (the measured serial `merge_remap`
     // ceiling — load plateaued at ~1.8× on 4 identical cores — was exactly this stage).
     let mut sd = dict::ShardedDict::new(default_shards());
-    let mut all: Vec<[Id; 3]> = Vec::with_capacity(total);
+    let mut all: Vec<[Id; 3]> = Vec::with_capacity(partials.iter().map(|(_, t)| t.len()).sum());
     // (sq-87bq) `sharded_extend` (well-formed input, incl. RDF 1.2 triple terms)
     // only `Err`s on a MALFORMED triple term — a component id out of the partial's range or
     // referencing an unpopulated slot. `parse_block` produces well-formed partials (children
@@ -10323,6 +10301,21 @@ fn merge_partials(partials: ChunkPartials) -> (Dict, Vec<[Id; 3]>) {
     sharded_extend(&mut sd, partials, &mut all)
         .expect("sharded merge: well-formed partials must not error");
     finish_sharded(sd, all)
+}
+
+/// [`merge_partials`] on one thread. For a few rows the shards alone cost more than this.
+#[cfg(feature = "parallel")]
+fn merge_in_order(partials: ChunkPartials) -> (Dict, Vec<[Id; 3]>) {
+    let cap = partials.iter().map(|(d, _)| d.len()).max().unwrap_or(0);
+    let mut global = Dict::with_capacity(cap);
+    let mut all = Vec::with_capacity(partials.iter().map(|(_, t)| t.len()).sum());
+    for (pd, ptriples) in partials {
+        let remap = global.merge_remap(&pd);
+        // Dictionary ids are 1-based and below INLINE_BASE; inline-integer ids carry
+        // their value and pass through unchanged. Prefetches the gather (remap_extend).
+        remap_extend(&mut all, ptriples, &remap);
+    }
+    (global, all)
 }
 
 /// The shard count for the parallel in-memory/streaming dict consolidation (2 shards per
@@ -10468,7 +10461,6 @@ fn finish_sharded(sd: dict::ShardedDict, mut all: Vec<[Id; 3]>) -> (Dict, Vec<[I
 /// to immediately re-borrow `.as_str()` and dispatch right back to `intern_iri`/`intern_blank`.
 /// Here we dispatch on the borrowed component directly: the only allocation left is the one
 /// `intern_*` makes on a genuinely new term (copy into `Box<str>`), which is unavoidable.
-#[cfg(feature = "parallel")]
 #[inline]
 fn intern_subject_ref(dict: &mut Dict, s: &oxrdf::NamedOrBlankNode) -> Id {
     match s {
@@ -10482,7 +10474,6 @@ fn intern_subject_ref(dict: &mut Dict, s: &oxrdf::NamedOrBlankNode) -> Id {
 /// dispatch straight to the component interners with `&str` views; a nested triple term recurses
 /// (its s/p/o are interned first, then the triple is stored by component ids, matching
 /// `Dict::intern(&Term::Triple(_))`). No owned `Term` is built for the common non-triple-term case.
-#[cfg(feature = "parallel")]
 #[inline]
 fn intern_object_ref(dict: &mut Dict, o: &Term) -> Id {
     match o {
@@ -10497,49 +10488,41 @@ fn intern_object_ref(dict: &mut Dict, o: &Term) -> Id {
     }
 }
 
-/// Serial Turtle parse of `bytes` into `dict` — the fallback and the per-chunk worker.
-///
-/// (T1) Interns each S/P/O directly from oxttl's already-parsed BORROWED term views
-/// (`intern_subject_ref` / `intern_iri` / `intern_object_ref`) instead of first materializing an
-/// owned `oxrdf::Term` per component and re-borrowing it in `dict.intern`. oxttl still does all
-/// tokenization, grammar and prefixed-name expansion — this only removes the per-triple `Term`
-/// heap churn between oxttl's output and the dict.
-#[cfg(feature = "parallel")]
-fn parse_turtle_chunk(bytes: &[u8], dict: &mut Dict) -> Result<Vec<[Id; 3]>, String> {
-    // (sq-jocpn) When the opt-in `native-ttl` feature is on, parse this chunk with the
-    // native byte-level Turtle parser instead of oxttl. It is a byte-identical drop-in (same
-    // resolved terms — IRI resolution is delegated to the same `oxiri` automaton oxttl uses — same
-    // triple set, same accept/reject), pinned by the `native_ttl_matches_oxttl` differential and
-    // the W3C TurtleTests ratchet. Anonymous blank-node LABELS differ (as they already do between
-    // two oxttl runs), which the blank-node-isomorphic differential/merge accommodates. No base:
-    // the parallel loader only routes here for base-less documents (the with-base entry point is
-    // its own serial path below), and each chunk carries its own directive snapshot.
+/// Parses a Turtle document, or a chunk of one, on this thread. `dict` must be new.
+fn parse_turtle(bytes: &[u8], base: Option<&str>, dict: &mut Dict) -> Result<Vec<[Id; 3]>, String> {
+    nesting::check(bytes)?;
+    let mut rows = Vec::with_capacity(estimate_turtle_triples(bytes.len()));
     #[cfg(feature = "native-ttl")]
     {
-        ttl::parse(bytes, None, dict)
-    }
-    // (sq-wrn61) Pre-size the output triple Vec to a capacity HINT derived
-    // from the input size, so the append loop does not repeatedly `grow_amortized`
-    // (each growth is a realloc + memcpy of the whole Vec). Profiling the single-thread
-    // incumbent path with `perf` (60 MB / 2.56 M-triple corpus, work box, NON-CANONICAL)
-    // attributes ~53% to oxttl (tokenizer + prefixed-name expansion), ~30% to the dict
-    // intern (`find_iri` hashbrown lookup + key memcmp), and the rest to allocation churn,
-    // of which the un-pre-sized triple Vec's realloc/memcpy is a measurable slice. This is
-    // a PURE capacity hint: it never bounds the parsed count — the Vec still grows if the
-    // estimate is low — so the parse result is byte-for-byte identical.
-    #[cfg(not(feature = "native-ttl"))]
-    {
-        nesting::check(bytes)?;
-        let mut triples = Vec::with_capacity(estimate_turtle_triples(bytes.len()));
-        for t in TurtleParser::new().for_slice(bytes) {
-            let t = t.map_err(|e| e.to_string())?;
-            let s = intern_subject_ref(dict, &t.subject);
-            let p = dict.intern_iri(t.predicate.as_str());
-            let o = intern_object_ref(dict, &t.object);
-            triples.push([s, p, o]);
+        if ttl::parse(bytes, base, dict, &mut rows).is_some() {
+            return Ok(rows);
         }
-        Ok(triples)
+        rows.clear();
+        *dict = Dict::new();
     }
+    parse_turtle_with_oxttl(bytes, base, dict, &mut rows)?;
+    Ok(rows)
+}
+
+/// Interns the terms straight from what `oxttl` returns, without an owned `Term` for each of them.
+fn parse_turtle_with_oxttl(
+    bytes: &[u8],
+    base: Option<&str>,
+    dict: &mut Dict,
+    rows: &mut Vec<[Id; 3]>,
+) -> Result<(), String> {
+    let mut parser = TurtleParser::new();
+    if let Some(base) = base {
+        parser = parser.with_base_iri(base).map_err(|e| format!("invalid base IRI {base:?}: {e}"))?;
+    }
+    for triple in parser.for_slice(bytes) {
+        let triple = triple.map_err(|e| e.to_string())?;
+        let subject = intern_subject_ref(dict, &triple.subject);
+        let predicate = dict.intern_iri(triple.predicate.as_str());
+        let object = intern_object_ref(dict, &triple.object);
+        rows.push([subject, predicate, object]);
+    }
+    Ok(())
 }
 
 /// (sq-wrn61) Estimate the triple count of a Turtle document from its byte
@@ -10553,7 +10536,6 @@ fn parse_turtle_chunk(bytes: &[u8], dict: &mut Dict) -> Result<Vec<[Id; 3]>, Str
 /// conservative (large) divisor UNDER-estimates on compact input — still removing most of
 /// the early doublings — while never grossly over-allocating on verbose input. The `+ 1`
 /// keeps the hint non-zero for a pathologically small chunk.
-#[cfg(feature = "parallel")]
 #[inline]
 fn estimate_turtle_triples(byte_len: usize) -> usize {
     // Conservative: assume ~40 bytes per triple. On the compact bench corpus (~23 B/triple)
@@ -10581,16 +10563,30 @@ fn skip_ws_comments(bytes: &[u8], mut i: usize) -> usize {
     }
 }
 
-/// Is the token at `k` a SPARQL-style `PREFIX`/`BASE` directive (keyword + whitespace)?
+/// The parsers end a comment and a line at a CR too, but the scans here only at LF.
+#[cfg(feature = "parallel")]
+fn has_bare_cr(bytes: &[u8], range: std::ops::Range<usize>) -> bool {
+    let start = range.start;
+    memchr::memchr_iter(b'\r', &bytes[range]).any(|i| bytes.get(start + i + 1) != Some(&b'\n'))
+}
+
+/// Is the token at `k` a SPARQL-style `PREFIX`, `BASE` or `VERSION` directive (keyword +
+/// whitespace, a comment, the IRI of `BASE` or the string of `VERSION`)?
 #[cfg(feature = "parallel")]
 fn is_sparql_directive_start(bytes: &[u8], k: usize) -> bool {
-    let m = |kw: &[u8]| {
+    let m = |kw: &[u8], argument: &[u8]| {
         bytes.len() > k + kw.len()
             && bytes[k..k + kw.len()].eq_ignore_ascii_case(kw)
-            && matches!(bytes.get(k + kw.len()), Some(b' ' | b'\t' | b'\n' | b'\r'))
+            && match bytes[k + kw.len()] {
+                b' ' | b'\t' | b'\n' | b'\r' | b'#' => true,
+                next => argument.contains(&next),
+            }
     };
-    m(b"prefix") || m(b"base")
+    m(b"prefix", b"") || m(b"base", b"<") || m(VERSION, b"\"'")
 }
+
+#[cfg(feature = "parallel")]
+const VERSION: &[u8] = b"version";
 
 /// (T3) Delimit a SPARQL-style `PREFIX`/`BASE` directive starting at `start` (which
 /// [`is_sparql_directive_start`] has already confirmed). Unlike a statement or an `@`-directive,
@@ -10609,25 +10605,53 @@ fn is_sparql_directive_start(bytes: &[u8], k: usize) -> bool {
 ///
 /// The scan skips inter-token whitespace and `#`-comments but otherwise only has to locate the
 /// IRIREF: anything between the keyword and the `<` that is NOT whitespace/comment/`PNAME_NS`
-/// makes the directive malformed, so we bail to serial rather than guess.
+/// makes the directive malformed, so we bail to serial rather than guess. A `VERSION` directive
+/// is not delimited but bails too: read as a statement it would hide the directives after it.
 #[cfg(feature = "parallel")]
 fn next_sparql_directive_end(bytes: &[u8], start: usize) -> Option<usize> {
-    let n = bytes.len();
+    let version = bytes.get(start..start + VERSION.len());
+    if version.is_some_and(|keyword| keyword.eq_ignore_ascii_case(VERSION)) {
+        return None;
+    }
     // Past the keyword: `PREFIX` is 6 bytes, `BASE` is 4. `is_sparql_directive_start` guarantees
-    // one of them matches at `start` followed by whitespace.
+    // one of them matches at `start`.
     let kw_len = if bytes[start..].len() >= 6 && bytes[start..start + 6].eq_ignore_ascii_case(b"prefix") {
         6
     } else {
         4 // base
     };
+    directive_iri_end(bytes, start + kw_len)
+}
+
+/// Delimit an `@prefix` or `@base` directive at its own `.`. A statement may follow on the same
+/// line. It must stay out of the snapshot that is replayed into every later chunk.
+#[cfg(feature = "parallel")]
+fn next_at_directive_end(bytes: &[u8], start: usize) -> Option<usize> {
+    let iri_end = directive_iri_end(bytes, start + 1)?;
+    let dot = skip_ws_comments(bytes, iri_end);
+    (bytes.get(dot) == Some(&b'.')).then_some(dot + 1)
+}
+
+/// The offset just past the IRIREF of a directive, searched from `from` inside the directive.
+#[cfg(feature = "parallel")]
+fn directive_iri_end(bytes: &[u8], from: usize) -> Option<usize> {
+    let n = bytes.len();
     // Skip whitespace/comments up to the IRIREF (for PREFIX the PNAME_NS sits in between; we
     // don't need to validate it — the only `<` before the directive's own IRIREF is that IRIREF,
     // and oxttl validates the PNAME_NS when it re-parses the snapshot).
-    let mut i = skip_ws_comments(bytes, start + kw_len);
+    let mut i = skip_ws_comments(bytes, from);
     // Find the IRIREF's opening `<`, allowing only a PNAME_NS token (PREFIX form) before it. If
     // we hit a statement-relevant byte (`.`, a quote, EOF) before `<`, the directive is malformed.
+    // Only a prefix may have dots, all of them before other characters of its name.
     while i < n && bytes[i] != b'<' {
         match bytes[i] {
+            b'.' if matches!(
+                bytes.get(i + 1),
+                Some(b'-' | b'.' | b'_' | b'0'..=b'9' | b'A'..=b'Z' | b'a'..=b'z' | 0x80..)
+            ) =>
+            {
+                i += 1
+            }
             b'.' | b'"' | b'\'' | b';' | b',' | b'[' | b']' | b'(' | b')' | b'@' => return None,
             b'#' => i = skip_ws_comments(bytes, i),
             _ => i += 1,
@@ -10648,6 +10672,10 @@ fn next_sparql_directive_end(bytes: &[u8], start: usize) -> Option<usize> {
 /// skipping over IRIs `<...>`, string literals (all four quote forms, with `\` escapes), and
 /// `#` comments. Returns the offset just past the `.`, or `None` if EOF is reached first
 /// (malformed/incomplete → caller falls back to the serial parser).
+///
+/// A statement may directly follow the `.` too. Such statements stay together, which is only
+/// wrong for a directive, as later chunks would miss it. No token holds `.@`, so that ends the
+/// statement. `.` and a SPARQL-style keyword may be part of a name → `None`.
 ///
 /// Blank-node syntax (`[...]` property lists, `(...)` collections, `_:` labels) needs no
 /// special handling here: in VALID Turtle a `.` followed by whitespace/EOF/`#` cannot occur
@@ -10738,7 +10766,8 @@ fn next_terminator(bytes: &[u8], start: usize) -> Option<usize> {
             }
             b'.' => {
                 match bytes.get(i + 1) {
-                    None | Some(b' ' | b'\t' | b'\n' | b'\r' | b'#') => return Some(i + 1),
+                    None | Some(b' ' | b'\t' | b'\n' | b'\r' | b'#' | b'@') => return Some(i + 1),
+                    _ if is_sparql_directive_start(bytes, i + 1) => return None,
                     _ => i += 1,
                 }
             }
@@ -10761,6 +10790,70 @@ fn next_terminator(bytes: &[u8], start: usize) -> Option<usize> {
 }
 
 #[cfg(feature = "parallel")]
+fn has_triple_term(bytes: &[u8]) -> bool {
+    memchr::memmem::find(bytes, b"<<").is_some()
+}
+
+/// Whether `unit` is one statement for a scan that also knows `<<` and braces. A `>` in a
+/// string of a triple term looks like the end of an IRI to [`next_terminator`], which then takes
+/// the text after that string for another string. A brace that is not part of `{| |}` opens or
+/// closes a TriG block, and the last statement of a block may lack its dot.
+#[cfg(feature = "parallel")]
+fn is_one_statement(unit: &[u8]) -> bool {
+    statement_break(unit) == Some(unit.len())
+}
+
+/// The first dot with something after it that ends a statement, or the first brace that is not part
+/// of `{| |}`. The length if there is neither, and `None` if a string, an IRI or a comment is open.
+#[cfg(feature = "parallel")]
+fn statement_break(unit: &[u8]) -> Option<usize> {
+    let find = |from: usize, needle: &[u8]| {
+        let at = memchr::memmem::find(unit.get(from..)?, needle)?;
+        Some(from + at + needle.len())
+    };
+    let mut i = 0;
+    while i < unit.len() {
+        let rest = &unit[i..];
+        let next = match rest[0] {
+            b'\\' => Some(i + 2),
+            b'#' => find(i, b"\n"),
+            b'<' if rest.starts_with(b"<<") => Some(i + 2),
+            b'<' => find(i, b">"),
+            quote @ (b'"' | b'\'') => {
+                let long = [quote; 3];
+                let end = if rest.starts_with(&long) {
+                    &long[..]
+                } else {
+                    &long[..1]
+                };
+                let mut at = i + end.len();
+                loop {
+                    match unit.get(at) {
+                        None => break None,
+                        Some(b'\\') => at += 2,
+                        Some(_) if unit[at..].starts_with(end) => break Some(at + end.len()),
+                        Some(_) => at += 1,
+                    }
+                }
+            }
+            b'{' if rest.starts_with(b"{|") => Some(i + 2),
+            b'|' if rest.starts_with(b"|}") => Some(i + 2),
+            b'{' | b'}' => return Some(i),
+            b'.' if matches!(
+                rest.get(1),
+                Some(b' ' | b'\t' | b'\n' | b'\r' | b'#' | b'@')
+            ) || is_sparql_directive_start(unit, i + 1) =>
+            {
+                return Some(i);
+            }
+            _ => Some(i + 1),
+        };
+        i = next?;
+    }
+    (i == unit.len()).then_some(i)
+}
+
+#[cfg(feature = "parallel")]
 enum TurtleUnit {
     Directive(std::ops::Range<usize>),
     Statement(std::ops::Range<usize>),
@@ -10777,8 +10870,10 @@ struct TurtleBlock {
 fn turtle_unit_end(bytes: &[u8], start: usize) -> Option<(usize, bool)> {
     if is_sparql_directive_start(bytes, start) {
         Some((next_sparql_directive_end(bytes, start)?, true))
+    } else if bytes[start] == b'@' {
+        Some((next_at_directive_end(bytes, start)?, true))
     } else {
-        Some((next_terminator(bytes, start)?, bytes[start] == b'@'))
+        Some((next_terminator(bytes, start)?, false))
     }
 }
 
@@ -10786,6 +10881,10 @@ fn turtle_unit_end(bytes: &[u8], start: usize) -> Option<(usize, bool)> {
 /// Offsets stay relative to the document so a parse chunk can span blocks.
 #[cfg(feature = "parallel")]
 fn scan_turtle_block(bytes: &[u8], start: usize) -> Option<TurtleBlock> {
+    if has_bare_cr(bytes, start..bytes.len()) {
+        return None;
+    }
+    let triple_terms = has_triple_term(&bytes[start..]);
     // Use line count only as a capacity hint. Cap it for whitespace-heavy
     // input and allow the vector to grow for multiple statements per line.
     let lines = memchr::memchr_iter(b'\n', &bytes[start..]).count();
@@ -10798,6 +10897,11 @@ fn scan_turtle_block(bytes: &[u8], start: usize) -> Option<TurtleBlock> {
         let (end, directive) = turtle_unit_end(bytes, j)?;
         if directive {
             block.units.push(TurtleUnit::Directive(j..end));
+        } else if triple_terms
+            && has_triple_term(&bytes[j..end])
+            && !is_one_statement(&bytes[j..end])
+        {
+            return None;
         } else {
             block.units.push(TurtleUnit::Statement(j..end));
             block.statements += 1;
@@ -10807,7 +10911,7 @@ fn scan_turtle_block(bytes: &[u8], start: usize) -> Option<TurtleBlock> {
     Some(block)
 }
 
-#[cfg(all(test, feature = "parallel", not(feature = "native-ttl")))]
+#[cfg(all(test, feature = "parallel"))]
 thread_local! {
     static TURTLE_SCANS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
@@ -10815,7 +10919,7 @@ thread_local! {
 #[cfg(feature = "parallel")]
 fn turtle_blocks(bytes: &[u8], target: usize) -> Option<Vec<TurtleBlock>> {
     use rayon::prelude::*;
-    #[cfg(all(test, not(feature = "native-ttl")))]
+    #[cfg(test)]
     TURTLE_SCANS.set(TURTLE_SCANS.get() + 1);
 
     // A newline is only a candidate cut. Each non-final block includes
@@ -10840,7 +10944,7 @@ fn turtle_blocks(bytes: &[u8], target: usize) -> Option<Vec<TurtleBlock>> {
     Some(vec![scan_turtle_block(bytes, 0)?])
 }
 
-#[cfg(all(feature = "parallel", not(feature = "native-ttl")))]
+#[cfg(feature = "parallel")]
 mod turtle_lines;
 
 // All partial dictionaries live through routing. Size them from the body
@@ -10867,7 +10971,6 @@ impl TurtleChunks<'_> {
     fn parse(&self, index: usize) -> Result<(Dict, Vec<[Id; 3]>), String> {
         let (end, body) = self.bodies[index];
         let directives = &self.directives[..end];
-        #[cfg(not(feature = "native-ttl"))]
         if let Some(partial) = turtle_lines::parse(directives, body, None) {
             return Ok(partial);
         }
@@ -10893,13 +10996,23 @@ fn turtle_chunk_input<'a>(directives: &[u8], body: &'a [u8]) -> std::borrow::Cow
 #[cfg(feature = "parallel")]
 fn parse_turtle_body(directives: &[u8], body: &[u8]) -> Result<(Dict, Vec<[Id; 3]>), String> {
     let mut dict = Dict::with_capacity(turtle_chunk_capacity(body));
-    parse_turtle_chunk(&turtle_chunk_input(directives, body), &mut dict).map(|rows| (dict, rows))
+    parse_turtle(&turtle_chunk_input(directives, body), None, &mut dict).map(|rows| (dict, rows))
 }
 
 /// Keep group boundaries independent of the scans used to count statements.
 #[cfg(feature = "parallel")]
 fn turtle_group_size(statements: usize, target: usize) -> Option<usize> {
     (statements >= 2).then(|| (statements / target.max(1)).max(1))
+}
+
+/// The base of a document as the first directive of its chunks. `None` if it is not an IRI, which the
+/// serial parser reports.
+#[cfg(feature = "parallel")]
+fn base_directive(base: Option<&str>) -> Option<Vec<u8>> {
+    match base {
+        None => Some(Vec::new()),
+        Some(base) => oxiri::Iri::parse(base).is_ok().then(|| format!("BASE <{base}>\n").into_bytes()),
+    }
 }
 
 /// The most directive text that the chunks of a document may repeat, all together. A document that
@@ -10924,14 +11037,15 @@ fn replay_limit(bytes: &[u8]) -> usize {
 /// same for every chunk. Previously ANY directive interspersed among the triples — and ANY
 /// SPARQL-style `PREFIX`/`BASE` anywhere — dropped the WHOLE file to serial; that 0× cliff is gone
 /// for both forms:
-/// - Turtle `@prefix`/`@base`: `.`-terminated, delimited by [`next_terminator`].
+/// - Turtle `@prefix`/`@base`: `.`-terminated, delimited by [`next_at_directive_end`].
 /// - SPARQL-style `PREFIX`/`BASE`: NO `.` terminator, delimited at its IRIREF by
 ///   [`next_sparql_directive_end`]. (An invalid trailing `.` is left in the stream so the per-chunk
 ///   oxttl parse still rejects it — see that fn.)
 ///
 /// Still bails (→ serial): anything the scanner cannot cleanly delimit (a truncated/malformed
-/// directive or statement, which the serial oxttl parser then rejects), and a document whose
-/// directives, replayed for every chunk, would come to more text than the document.
+/// directive or statement, which the serial oxttl parser then rejects), a `VERSION`
+/// directive, a directive that no statement follows, as no chunk would check it, and a document
+/// whose directives, replayed for every chunk, would come to more text than the document.
 ///
 /// BLANK NODES do not force a serial fallback. (They used to bail this function out — and 42
 /// `_:` labels among the 1.5 M statements of the real Wikidata slice silently forfeited the
@@ -10956,13 +11070,13 @@ fn replay_limit(bytes: &[u8]) -> usize {
 /// The parallel result therefore equals the serial parse up to anonymous blank-node ids,
 /// which differ run-to-run even between two serial parses.
 #[cfg(feature = "parallel")]
-fn turtle_chunks(bytes: &[u8], target: usize) -> Option<TurtleChunks<'_>> {
+fn turtle_chunks<'a>(bytes: &'a [u8], base: Option<&str>, target: usize) -> Option<TurtleChunks<'a>> {
     let blocks = turtle_blocks(bytes, target)?;
     let statements: usize = blocks.iter().map(|b| b.statements).sum();
     let per = turtle_group_size(statements, target)?;
 
     // Replay directives in document order, including redefinitions and relative bases.
-    let mut directives = Vec::new();
+    let mut directives = base_directive(base)?;
     let mut bodies = Vec::new();
     let mut replayed = 0;
     let mut units = blocks.into_iter().flat_map(|b| b.units).peekable();
@@ -10980,6 +11094,14 @@ fn turtle_chunks(bytes: &[u8], target: usize) -> Option<TurtleChunks<'_>> {
                     span.end = next.end;
                     units.next();
                 }
+                // At the end of its input the parser drops part of an escaped name that touches
+                // the dot. Keep the line end or the byte after the dot, but not a directive.
+                let rest = &bytes[span.end..];
+                span.end += match rest.first() {
+                    Some(b'@') => return None,
+                    Some(b'\r') => 2, // Always before an LF here.
+                    next => usize::from(next.is_some()),
+                };
                 replayed += directives.len();
                 if replayed > replay_limit(bytes) {
                     return None;
@@ -10988,8 +11110,18 @@ fn turtle_chunks(bytes: &[u8], target: usize) -> Option<TurtleChunks<'_>> {
             }
         }
     }
-    Some(TurtleChunks { directives, bodies })
+    // No chunk would check a directive after the last statement.
+    let (checked, _) = bodies.last()?;
+    (*checked == directives.len()).then_some(TurtleChunks { directives, bodies })
 }
+
+/// The least size of the Turtle and TriG chunks that a load aims at, in bytes.
+#[cfg(feature = "parallel")]
+const CHUNK: usize = 8192;
+
+/// Turtle of less than this many bytes is read before other threads could help.
+#[cfg(feature = "parallel")]
+const SERIAL_TURTLE: usize = 8 * CHUNK;
 
 /// Parse Turtle in parallel by statement-boundary chunking (see [`turtle_chunks`]). If the input
 /// is not safely splittable, OR any chunk fails to parse (an over-eager split), it falls back to
@@ -10997,10 +11129,13 @@ fn turtle_chunks(bytes: &[u8], target: usize) -> Option<TurtleChunks<'_>> {
 /// blank-node ids (which differ run-to-run even between two serial parses; labeled blank nodes
 /// and all ground terms are byte-identical).
 #[cfg(feature = "parallel")]
-fn parse_turtle_parallel(input: impl AsRef<[u8]>) -> Result<(Dict, Vec<[Id; 3]>), String> {
+fn parse_turtle_parallel(
+    input: impl AsRef<[u8]>,
+    base: Option<&str>,
+) -> Result<(Dict, Vec<[Id; 3]>), String> {
     let bytes = input.as_ref();
     let threads = rayon::current_num_threads().max(1);
-    if threads == 1 {
+    if threads == 1 || bytes.len() < SERIAL_TURTLE {
         // No parallelism available: chunking is pure overhead (measured ~16% at 1T on the
         // wikidata slice — 1.300 s chunked vs 1.12 s serial) — parse directly.
         // (sq-wrn61) Pre-size the dict table so the intern loop skips the early
@@ -11010,20 +11145,19 @@ fn parse_turtle_parallel(input: impl AsRef<[u8]>) -> Result<(Dict, Vec<[Id; 3]>)
         // little, never wrong). Chunked callers merge into a ShardedDict, so this only
         // applies to the serial branch.
         let mut dict = Dict::with_capacity(estimate_turtle_triples(bytes.len()) / 2);
-        return parse_turtle_chunk(bytes, &mut dict).map(|t| (dict, t));
+        return parse_turtle(bytes, base, &mut dict).map(|t| (dict, t));
     }
-    let target = (threads * 4).min(bytes.len() / 8192 + 1).max(1);
-    parse_turtle_chunked(input, target)
+    let target = (threads * 4).min(bytes.len() / CHUNK + 1);
+    parse_turtle_chunked(input, base, target)
 }
 
 #[cfg(feature = "parallel")]
-fn turtle_partials(bytes: &[u8], target: usize) -> Option<ChunkPartials> {
+fn turtle_partials(bytes: &[u8], base: Option<&str>, target: usize) -> Option<ChunkPartials> {
     use rayon::prelude::*;
-    #[cfg(not(feature = "native-ttl"))]
-    if let Some(partials) = turtle_lines::parse_document(bytes, target) {
+    if let Some(partials) = turtle_lines::parse_document(bytes, base, target) {
         return Some(partials);
     }
-    let chunks = turtle_chunks(bytes, target)?;
+    let chunks = turtle_chunks(bytes, base, target)?;
     if chunks.len() < 2 {
         return None;
     }
@@ -11039,19 +11173,20 @@ fn turtle_partials(bytes: &[u8], target: usize) -> Option<ChunkPartials> {
 #[cfg(feature = "parallel")]
 fn parse_turtle_chunked(
     input: impl AsRef<[u8]>,
+    base: Option<&str>,
     target: usize,
 ) -> Result<(Dict, Vec<[Id; 3]>), String> {
     let bytes = input.as_ref();
-    let Some(partials) = turtle_partials(bytes, target) else {
+    let Some(partials) = turtle_partials(bytes, base, target) else {
         let mut dict = Dict::new();
-        return parse_turtle_chunk(bytes, &mut dict).map(|t| (dict, t));
+        return parse_turtle(bytes, base, &mut dict).map(|t| (dict, t));
     };
     drop(input);
     // (sq-eq26, T4) Consolidate the per-chunk partial dicts through the SHARED
     // `merge_partials`: serial `merge_remap` on one thread (proven byte-reference the
     // differential oracles pin), but on ≥2 threads the SHARDED `ShardedDict` merge the
     // N-Triples loaders already use — the parallel dict consolidation that breaks the
-    // serial-`merge_remap` ceiling. Turtle's per-chunk parser ([`parse_turtle_chunk`])
+    // serial-`merge_remap` ceiling. Turtle's per-chunk parser ([`parse_turtle`])
     // resets prefix/base/blank-node scope at each chunk boundary and emits FULLY-RESOLVED
     // terms + per-chunk-unique blank-node labels into each partial `Dict` (turtle_chunks
     // only splits where directive snapshots are shared and blank labels can't collide), so
@@ -11064,45 +11199,49 @@ fn parse_turtle_chunked(
     Ok(merge_partials(partials))
 }
 
-/// (sq-ev37) Delimit a TriG graph LABEL token starting at `start` — the `labelOrSubject`
-/// that precedes a `{ … }` block (`label { … }` or `GRAPH label { … }`). A label is one of an
-/// `IRIREF` (`<…>`), a `BLANK_NODE_LABEL` (`_:name`), or a `PrefixedName` (`pfx:local` / `:local`).
-/// Returns the offset just past the token, or `None` (→ caller falls back to serial) when the token
-/// is anything we do not delimit cleanly (an anonymous `[]` graph label, a collection, EOF, …).
+/// (sq-ev37) Delimit a TriG graph LABEL starting at `start` — the `labelOrSubject`
+/// that precedes a `{ … }` block (`label { … }` or `GRAPH label { … }`). A label is exactly one
+/// `IRIREF` (`<…>`), `BLANK_NODE_LABEL` (`_:name`) or `PrefixedName` (`pfx:local` / `:local`).
+/// Returns the offset just past the token, or `None` when anything else is there (an anonymous
+/// `[]` graph label, a collection, several tokens without whitespace, EOF, …).
 ///
-/// The returned span is REPLAYED VERBATIM as the chunk's graph header, so its exact bytes — and in
-/// particular a blank-node label `_:g` — are preserved; the per-graph dataset merge then unifies
-/// that label across chunks exactly as the serial parse / the N-Quads fast path do (sq-25r3). We
-/// only need a span here: oxttl re-validates the token when it re-parses the chunk.
+/// The returned span is REPLAYED VERBATIM as the graph header of every chunk of the block. So a
+/// second token would be repeated: a whole statement, a directive, or an anonymous node that
+/// becomes another graph in each chunk. The bytes of a blank-node label `_:g` are preserved; the
+/// per-graph dataset merge then unifies that label across chunks exactly as the serial parse / the
+/// N-Quads fast path do (sq-25r3). oxttl validates the token when it re-parses the chunk.
 #[cfg(feature = "parallel")]
 fn scan_graph_label(bytes: &[u8], start: usize) -> Option<usize> {
-    let n = bytes.len();
-    if start >= n {
-        return None;
+    let rest = bytes.get(start..)?;
+    if rest.first() == Some(&b'<') {
+        let end = memchr::memchr(b'>', rest)?;
+        let whole = |&b: &u8| b > b' ' && !matches!(b, b'<' | b'"' | b'{' | b'}');
+        return rest[1..end].iter().all(whole).then_some(start + end + 1);
     }
-    match bytes[start] {
-        // IRIREF: `<` … `>` (no unescaped `>` inside; oxttl re-validates the snapshot).
-        b'<' => memchr::memchr(b'>', &bytes[start + 1..]).map(|off| start + 1 + off + 1),
-        // BLANK_NODE_LABEL `_:name` or a PrefixedName `pfx:local` / `:local`: a run of name
-        // characters terminated by whitespace, a comment, or the opening `{`. PN_CHARS / `.` / `:`
-        // are all consumed; the `{` (or ws/comment) that follows ends the token. (oxttl validates
-        // the precise PN grammar on re-parse — a malformed label makes that chunk fail → serial.)
-        b'_' | b':' | b'A'..=b'Z' | b'a'..=b'z' | 0x80..=0xff => {
-            let mut i = start;
-            while i < n
-                && !matches!(bytes[i], b' ' | b'\t' | b'\n' | b'\r' | b'#' | b'{' | b'}')
-            {
-                i += 1;
+    let blank = rest.starts_with(b"_:");
+    let mut colons = 0;
+    let mut i = 0;
+    while let Some(&b) = rest.get(i) {
+        i += match b {
+            b' ' | b'\t' | b'\n' | b'\r' | b'#' | b'{' => break,
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'_' | b'-' | b'.' | b'%' | 0x80.. => 1,
+            b':' => {
+                colons += 1;
+                1
             }
-            // A label must be non-empty; the caller checks that a `{` follows (after ws/comments).
-            (i > start).then_some(i)
-        }
-        _ => None,
+            // An escaped character of a local name.
+            b'\\' if colons > 0 && !blank => 2,
+            _ => return None,
+        };
     }
+    let start_of_name = matches!(rest.first(), Some(b':' | b'A'..=b'Z' | b'a'..=b'z' | 0x80..));
+    let one_token = if blank { colons == 1 } else { start_of_name && colons > 0 };
+    // A dot at the end would be a token of its own.
+    (one_token && rest.get(i).is_some() && rest[i - 1] != b'.').then_some(start + i)
 }
 
 /// (sq-ev37) A scanned TriG top-level unit: one statement's byte span `[start, end)`,
-/// the graph it belongs to (`None` = default graph; `Some((s, e))` = the verbatim label byte-span),
+/// the block it stands in (`None` = no block; `Some((s, e))` = the verbatim label byte-span),
 /// and how many directive spans precede it (its chunk's preamble = `dirs[..dirs_before]`).
 #[cfg(feature = "parallel")]
 struct TrigStmt {
@@ -11113,7 +11252,7 @@ struct TrigStmt {
 }
 
 /// (sq-ev37) Split a TriG dataset into independently-parseable chunks for the
-/// chunk-parallel in-memory loader, or `None` to fall back to the serial oxttl path. This is the
+/// chunk-parallel in-memory loader, or `None` to fall back to the serial path. This is the
 /// TriG twin of [`turtle_chunks`]: it reuses the SAME statement-terminator scanning
 /// ([`next_terminator`]) and directive-snapshot machinery (Turtle `@prefix`/`@base` and SPARQL
 /// `PREFIX`/`BASE` spans, replayed verbatim into each chunk), and adds the TriG-specific structure:
@@ -11121,13 +11260,13 @@ struct TrigStmt {
 /// 1. **Graph routing context per statement.** A top-level unit is a directive, a DEFAULT-graph
 ///    triple (`subj … .`), or a graph BLOCK — `{ … }` (default graph), `label { … }`, or
 ///    `GRAPH label { … }`. While inside a block every statement is routed to that block's graph;
-///    the closing `}` returns to the top level. Each statement records its graph as the verbatim
-///    label byte-span (or `None`).
+///    the closing `}` returns to the top level. Each statement records its block as the verbatim
+///    label byte-span, or `None` at the top level.
 /// 2. **Block-open/close + headers as units.** The `label {` / `GRAPH label {` header and the
-///    closing `}` are consumed as structural tokens (not statements). A chunk that carries a run of
-///    statements from graph `G` is re-wrapped as `label { … }` (the verbatim label), so oxttl
-///    re-parses it back into `G`. This lets a single large block split across many chunks while
-///    each chunk stays a self-contained, re-parseable TriG fragment.
+///    closing `}` are consumed as structural tokens (not statements). Each run of statements from
+///    graph `G` in a chunk is re-wrapped as `label { … }` (the verbatim label), so the parser puts
+///    it back into `G`. This lets a single large block split across many chunks, and a chunk hold
+///    many small blocks, while it stays a self-contained, re-parseable TriG fragment.
 ///
 /// Then [`parse_trig_chunk`] parses each chunk into per-graph buckets and the loader merges them
 /// with the SAME per-graph [`merge_partials`] the N-Quads fast path uses — so blank-node + prefix
@@ -11144,25 +11283,63 @@ struct TrigStmt {
 /// Two-level only: TriG graph blocks do not nest, so the scanner needs no stack — just a current
 /// graph context (`None` at the top level, `Some(label)` inside one block).
 #[cfg(feature = "parallel")]
-fn trig_chunks(bytes: &[u8], target: usize) -> Option<Vec<Vec<u8>>> {
+fn trig_chunks(bytes: &[u8], base: Option<&str>, target: usize) -> Option<Vec<Vec<u8>>> {
+    if has_bare_cr(bytes, 0..bytes.len()) {
+        return None;
+    }
     let n = bytes.len();
+    let triple_terms = has_triple_term(bytes);
+    // The end of the statement at `start` outside of the blocks.
+    let statement_end = |start: usize| {
+        let end = next_terminator(bytes, start)?;
+        let unit = &bytes[start..end];
+        let suspect =
+            memchr::memchr2(b'{', b'}', unit).is_some() || (triple_terms && has_triple_term(unit));
+        (!suspect || is_one_statement(unit)).then_some(end)
+    };
+    // The end of the statement at `start` inside a block, whose last statement needs no dot.
+    let mut brace = None;
+    let mut end_in_block = |start: usize| {
+        // The scan stops at the next closing brace, so that it does not run on into other blocks.
+        if brace.is_none_or(|at| at < start) {
+            brace = Some(memchr::memchr(b'}', &bytes[start..]).map_or(n, |at| start + at));
+        }
+        if let Some(end) = next_terminator(&bytes[..brace?], start) {
+            if !(triple_terms && has_triple_term(&bytes[start..end])) {
+                return Some(end);
+            }
+        }
+        let end = start + statement_break(&bytes[start..])?;
+        match bytes.get(end)? {
+            b'.' => Some(end + 1),
+            b'}' => Some(end),
+            _ => None,
+        }
+    };
     let mut dirs: Vec<(usize, usize)> = Vec::new();
     let mut stmts: Vec<TrigStmt> = Vec::new();
-    // `None` at depth 0 (top level); `Some(label_span)` inside a block (label_span `None` ⇒ the
-    // anonymous `{ … }` default-graph block).
-    let mut cur_graph: Option<Option<(usize, usize)>> = None;
+    // `None` at depth 0 (top level), the span of the label inside a block.
+    let mut cur_graph: Option<(usize, usize)> = None;
     let mut j = skip_ws_comments(bytes, 0);
     while j < n {
         match cur_graph {
             // ── Inside a block: statements terminated by `.`, or the closing `}`. ──────────────
             Some(label) => {
                 if bytes[j] == b'}' {
+                    // No chunk would check the label of an empty block.
+                    if label.0 < label.1 && stmts.last().is_none_or(|stmt| stmt.graph != Some(label)) {
+                        return None;
+                    }
                     cur_graph = None;
                     j = skip_ws_comments(bytes, j + 1);
                     continue;
                 }
-                let end = next_terminator(bytes, j)?;
-                stmts.push(TrigStmt { start: j, end, graph: label, dirs_before: dirs.len() });
+                // Only valid at the top level, where a chunk of a default-graph block puts it.
+                if bytes[j] == b'@' || is_sparql_directive_start(bytes, j) {
+                    return None;
+                }
+                let end = end_in_block(j)?;
+                stmts.push(TrigStmt { start: j, end, graph: Some(label), dirs_before: dirs.len() });
                 j = skip_ws_comments(bytes, end);
             }
             // ── Top level: directive, graph block, or a default-graph triple. ─────────────────
@@ -11176,28 +11353,28 @@ fn trig_chunks(bytes: &[u8], target: usize) -> Option<Vec<Vec<u8>>> {
                 match bytes[j] {
                     // `@prefix` / `@base`: a `.`-terminated directive span.
                     b'@' => {
-                        let end = next_terminator(bytes, j)?;
+                        let end = next_at_directive_end(bytes, j)?;
                         dirs.push((j, end));
                         j = skip_ws_comments(bytes, end);
                     }
-                    // Anonymous default-graph block `{ … }`.
+                    // Anonymous default-graph block `{ … }`, whose label is empty.
                     b'{' => {
-                        cur_graph = Some(None);
+                        cur_graph = Some((j, j));
                         j = skip_ws_comments(bytes, j + 1);
                     }
                     // A stray `}` at top level is malformed → serial.
                     b'}' => return None,
-                    // `GRAPH label { … }` (case-insensitive keyword + ws). A subject that merely
+                    // `GRAPH label { … }` (case-insensitive keyword). A subject that merely
                     // starts with `g`/`G` (e.g. `graph:x` / `<…graph> …`) does NOT match because
-                    // `matches_kw_ws` requires whitespace/comment immediately after `graph`.
-                    _ if matches_kw_ws(bytes, j, b"graph") => {
+                    // `is_graph_keyword` requires what ends a keyword immediately after `graph`.
+                    _ if is_graph_keyword(bytes, j) => {
                         let after_kw = skip_ws_comments(bytes, j + 5);
                         let label_end = scan_graph_label(bytes, after_kw)?;
                         let at_brace = skip_ws_comments(bytes, label_end);
                         if bytes.get(at_brace) != Some(&b'{') {
                             return None; // `GRAPH` not followed by `label {` — malformed.
                         }
-                        cur_graph = Some(Some((after_kw, label_end)));
+                        cur_graph = Some((after_kw, label_end));
                         j = skip_ws_comments(bytes, at_brace + 1);
                     }
                     // `triplesOrGraph`: a leading SIMPLE label token. If the next significant byte
@@ -11208,12 +11385,12 @@ fn trig_chunks(bytes: &[u8], target: usize) -> Option<Vec<Vec<u8>>> {
                         if let Some(label_end) = scan_graph_label(bytes, j) {
                             let at = skip_ws_comments(bytes, label_end);
                             if bytes.get(at) == Some(&b'{') {
-                                cur_graph = Some(Some((j, label_end)));
+                                cur_graph = Some((j, label_end));
                                 j = skip_ws_comments(bytes, at + 1);
                                 continue;
                             }
                         }
-                        let end = next_terminator(bytes, j)?;
+                        let end = statement_end(j)?;
                         stmts.push(TrigStmt { start: j, end, graph: None, dirs_before: dirs.len() });
                         j = skip_ws_comments(bytes, end);
                     }
@@ -11223,7 +11400,7 @@ fn trig_chunks(bytes: &[u8], target: usize) -> Option<Vec<Vec<u8>>> {
                     // can never legally follow such a subject — if one did, the chunk would fail to
                     // re-parse and the loader would fall back to serial.)
                     _ => {
-                        let end = next_terminator(bytes, j)?;
+                        let end = statement_end(j)?;
                         stmts.push(TrigStmt { start: j, end, graph: None, dirs_before: dirs.len() });
                         j = skip_ws_comments(bytes, end);
                     }
@@ -11235,14 +11412,16 @@ fn trig_chunks(bytes: &[u8], target: usize) -> Option<Vec<Vec<u8>>> {
     if cur_graph.is_some() {
         return None;
     }
-    if stmts.len() < 2 {
+    // No chunk would check a directive after the last statement.
+    if stmts.len() < 2 || stmts[stmts.len() - 1].dirs_before != dirs.len() {
         return None;
     }
 
     // Directive snapshot: the verbatim, in-order bytes of `dirs[..dirs_before]`, joined by `\n` —
     // the exact replay [`turtle_chunks`] uses (correct for redefinitions and relative `@base`).
+    let base = base_directive(base)?;
     let snapshot = |dirs_before: usize| -> Vec<u8> {
-        let mut pre = Vec::new();
+        let mut pre = base.clone();
         for &(s, e) in &dirs[..dirs_before] {
             pre.extend_from_slice(&bytes[s..e]);
             pre.push(b'\n');
@@ -11250,60 +11429,61 @@ fn trig_chunks(bytes: &[u8], target: usize) -> Option<Vec<Vec<u8>>> {
         pre
     };
 
-    // Partition statements into ~target contiguous groups. A group must share BOTH the directive
-    // snapshot AND the graph context (so the chunk's preamble and `label { … }` wrapper are well
-    // defined) — split a group at any change of either.
+    // Partition statements into ~target contiguous groups with the same directives. Each run of
+    // statements from one graph gets its own block again.
     let per = (stmts.len() / target.max(1)).max(1);
     let mut chunks: Vec<Vec<u8>> = Vec::new();
     let mut replayed = 0;
-    let mut idx = 0;
-    while idx < stmts.len() {
-        let dirs_before = stmts[idx].dirs_before;
-        let graph = stmts[idx].graph;
-        let group_start = stmts[idx].start;
-        let mut end_i = (idx + per).min(stmts.len());
-        for (k, stmt) in stmts.iter().enumerate().take(end_i).skip(idx + 1) {
-            if stmt.dirs_before != dirs_before || stmt.graph != graph {
-                end_i = k;
-                break;
-            }
-        }
-        let body_end = stmts[end_i - 1].end;
-        let mut chunk = snapshot(dirs_before);
+    let mut rest = &stmts[..];
+    while let Some(first) = rest.first() {
+        let group = &rest[..per.min(rest.len())];
+        let same = group.iter().take_while(|stmt| stmt.dirs_before == first.dirs_before);
+        let (group, after) = rest.split_at(same.count());
+        rest = after;
+        let mut chunk = snapshot(first.dirs_before);
         replayed += chunk.len();
         if replayed > replay_limit(bytes) {
             return None;
         }
-        match graph {
-            // Default-graph statements: emit them bare (a valid TriG document body).
-            None => chunk.extend_from_slice(&bytes[group_start..body_end]),
-            // Block statements: re-wrap in `label { … }` so oxttl re-parses them back into the
-            // right graph. The label bytes are replayed VERBATIM (blank-node labels and prefixed
-            // names included), so graph identity is preserved across chunks.
-            Some((ls, le)) => {
-                chunk.extend_from_slice(&bytes[ls..le]);
-                chunk.extend_from_slice(b" {\n");
-                chunk.extend_from_slice(&bytes[group_start..body_end]);
-                chunk.extend_from_slice(b"\n}\n");
+        for run in group.chunk_by(|a, b| a.graph == b.graph) {
+            let body_end = run[run.len() - 1].end;
+            let body = &bytes[run[0].start..body_end];
+            match run[0].graph {
+                // Default-graph statements: emit them bare (a valid TriG document body).
+                None => {
+                    chunk.extend_from_slice(body);
+                    // At the end of its input the parser drops part of an escaped name that touches
+                    // the dot. The serial parse does so at the end of the document only.
+                    if body_end < n {
+                        chunk.push(b'\n');
+                    }
+                }
+                // Block statements: re-wrap in `label { … }` so the parser puts them back into the
+                // right graph. The label bytes are replayed VERBATIM (blank-node labels and prefixed
+                // names included), so graph identity is preserved across chunks.
+                Some((ls, le)) => {
+                    chunk.extend_from_slice(&bytes[ls..le]);
+                    chunk.extend_from_slice(b" {\n");
+                    chunk.extend_from_slice(body);
+                    chunk.extend_from_slice(b"\n}\n");
+                }
             }
         }
         chunks.push(chunk);
-        idx = end_i;
     }
     Some(chunks)
 }
 
-/// (sq-ev37) Is the case-insensitive keyword `kw` at `k`, followed by whitespace or a
-/// comment (so `GRAPH ` matches but a `graph:` prefixed name or a `<…graph>` IRI does not)?
+/// (sq-ev37) Is the case-insensitive keyword `GRAPH` at `k`, followed by whitespace, a comment or
+/// an IRI (so `GRAPH ` matches but a `graph:` prefixed name does not)?
 #[cfg(feature = "parallel")]
-fn matches_kw_ws(bytes: &[u8], k: usize, kw: &[u8]) -> bool {
-    bytes.len() > k + kw.len()
-        && bytes[k..k + kw.len()].eq_ignore_ascii_case(kw)
-        && matches!(bytes.get(k + kw.len()), Some(b' ' | b'\t' | b'\n' | b'\r' | b'#'))
+fn is_graph_keyword(bytes: &[u8], k: usize) -> bool {
+    bytes.get(k..k + 5).is_some_and(|kw| kw.eq_ignore_ascii_case(b"graph"))
+        && matches!(bytes.get(k + 5), Some(b' ' | b'\t' | b'\n' | b'\r' | b'#' | b'<'))
 }
 
 /// (sq-ev37) Parse one self-contained TriG chunk into per-graph buckets — the per-chunk
-/// worker for [`Graph::load_trig_chunked`], the oxttl analogue of [`nt::parse_quads_chunk`]. Routes
+/// worker for [`Graph::load_trig_chunked`], the analogue of [`nt::parse_quads_chunk`]. Routes
 /// each quad's triple to a bucket keyed by its graph name (`None` = default graph), interning S/P/O
 /// into that bucket's OWN partial dict (the graph NAME is the routing key, never interned), in
 /// first-occurrence order within the chunk — exactly the input shape the per-graph
@@ -11311,12 +11491,15 @@ fn matches_kw_ws(bytes: &[u8], k: usize, kw: &[u8]) -> bool {
 /// the loader can redo the document serially.
 #[cfg(feature = "parallel")]
 #[allow(clippy::type_complexity)]
-fn parse_trig_chunk(bytes: &[u8]) -> Result<Vec<(Option<nt::GraphKey>, Dict, Vec<[Id; 3]>)>, String> {
+fn parse_trig_chunk(bytes: &[u8]) -> Result<nt::QuadBuckets, String> {
     use oxrdf::GraphName;
     use std::collections::HashMap;
-    let mut buckets: Vec<(Option<nt::GraphKey>, Dict, Vec<[Id; 3]>)> = Vec::new();
-    let mut index: HashMap<Option<nt::GraphKey>, usize> = HashMap::new();
     nesting::check(bytes)?;
+    if let Some(graphs) = ttl::parse_trig(bytes, None) {
+        return Ok(graphs);
+    }
+    let mut buckets = nt::QuadBuckets::new();
+    let mut index: HashMap<Option<nt::GraphKey>, usize> = HashMap::new();
     for q in TriGParser::new().for_slice(bytes) {
         let q = q.map_err(|e| e.to_string())?;
         let key = match q.graph_name {
@@ -12547,9 +12730,9 @@ mod tests {
 
     #[cfg(feature = "parallel")]
     fn assert_turtle_matches_serial(bytes: &[u8], target: usize) {
-        let (dict, triples) = parse_turtle_chunked(bytes, target).unwrap();
+        let (dict, triples) = parse_turtle_chunked(bytes, None, target).unwrap();
         let mut serial = Dict::new();
-        let reference = parse_turtle_chunk(bytes, &mut serial).unwrap();
+        let reference = parse_turtle(bytes, None, &mut serial).unwrap();
         assert_eq!(
             canon_bnodes(&dict, &triples),
             canon_bnodes(&serial, &reference)
@@ -12584,7 +12767,7 @@ mod tests {
         let targets: &[usize] = if cfg!(miri) { &[2, 8] } else { &[2, 3, 4, 8] };
         for &target in targets {
             assert!(turtle_blocks(bytes, target).unwrap().len() > 1);
-            let chunks = turtle_chunks(bytes, target).unwrap();
+            let chunks = turtle_chunks(bytes, None, target).unwrap();
             assert_eq!(chunks.directives.len(), header.len() + change.len());
             let mut actual = (0..chunks.len()).map(|i| chunks.input(i));
             let per = rows.len() / target;
@@ -12593,7 +12776,9 @@ mod tests {
                 (format!("{header}{change}"), &rows[3..]),
             ] {
                 for part in group.chunks(per) {
-                    let expected = format!("{prefix}{}", part.join(&gap));
+                    // Each part keeps the byte after its last dot.
+                    let end = if part.last() == rows.last() { "" } else { " " };
+                    let expected = format!("{prefix}{}{end}", part.join(&gap));
                     assert_eq!(actual.next().unwrap().as_ref(), expected.as_bytes());
                 }
             }
@@ -12650,7 +12835,7 @@ mod tests {
             let cut = newline_chunk_bounds(bytes, 2)[0].1;
             assert!(scan_turtle_block(&bytes[..cut], 0).is_none());
             assert_eq!(turtle_blocks(bytes, 2).unwrap().len(), 1);
-            let chunks = turtle_chunks(bytes, 2).unwrap();
+            let chunks = turtle_chunks(bytes, None, 2).unwrap();
             assert!(chunks.len() > 1);
             if !before.starts_with("PREFIX") {
                 assert!(matches!(chunks.input(0), std::borrow::Cow::Borrowed(_)));
@@ -12668,8 +12853,8 @@ mod tests {
         );
         let bytes = doc.as_bytes();
         assert!(turtle_blocks(bytes, 2).unwrap().len() > 1);
-        let expected = parse_turtle_chunk(bytes, &mut Dict::new()).unwrap_err();
-        assert_eq!(parse_turtle_chunked(bytes, 2).err(), Some(expected));
+        let expected = parse_turtle(bytes, None, &mut Dict::new()).unwrap_err();
+        assert_eq!(parse_turtle_chunked(bytes, None, 2).err(), Some(expected));
     }
 
     #[cfg(feature = "parallel")]
@@ -12695,10 +12880,10 @@ mod tests {
             ));
         }
         assert!(cfg!(miri) || ttl.len() > 8192);
-        assert!(turtle_chunks(ttl.as_bytes(), 32).is_some(), "blank-node-free doc should fan out");
-        let (pd, pt) = parse_turtle_parallel(ttl.as_bytes()).unwrap();
+        assert!(turtle_chunks(ttl.as_bytes(), None, 32).is_some(), "blank-node-free doc should fan out");
+        let (pd, pt) = parse_turtle_chunked(ttl.as_bytes(), None, 32).unwrap();
         let mut sd = Dict::new();
-        let st = parse_turtle_chunk(ttl.as_bytes(), &mut sd).unwrap();
+        let st = parse_turtle(ttl.as_bytes(), None, &mut sd).unwrap();
         assert_eq!(decoded(&pd, &pt), decoded(&sd, &st), "parallel split must equal serial");
         assert!(pt.len() >= 3 * miri_n(500));
 
@@ -12709,7 +12894,7 @@ mod tests {
             "@prefix : <http://ex/> .\n{}",
             ":a :p [ :q :r ] .\n:x :y ( :i1 :i2 ) .\n_:b :z :w .\n".repeat(miri_n(300))
         );
-        assert!(turtle_chunks(bn.as_bytes(), 32).is_some(), "blank nodes must no longer bail to serial");
+        assert!(turtle_chunks(bn.as_bytes(), None, 32).is_some(), "blank nodes must no longer bail to serial");
     }
 
     /// (sq-98w7z.1) Regression: the parallel Turtle terminator scan must be LINEAR in
@@ -12737,9 +12922,9 @@ mod tests {
         let rows = 20_000usize;
         let ttl: String =
             (0..rows).map(|i| format!("<http://ex/s{}> <http://ex/p> <http://ex/o> .\n", i)).collect();
-        assert!(turtle_chunks(ttl.as_bytes(), 32).is_some(), "quote-free body should fan out");
+        assert!(turtle_chunks(ttl.as_bytes(), None, 32).is_some(), "quote-free body should fan out");
         let t = std::time::Instant::now();
-        let (_d, triples) = parse_turtle_parallel(ttl.as_bytes()).unwrap();
+        let (_d, triples) = parse_turtle_chunked(ttl.as_bytes(), None, 32).unwrap();
         let elapsed = t.elapsed();
         assert_eq!(triples.len(), rows, "every quote-free statement must parse");
         assert!(
@@ -12797,7 +12982,7 @@ mod tests {
 
         // Pre-sized incumbent path.
         let mut dict = Dict::new();
-        let presized = parse_turtle_chunk(bytes, &mut dict).unwrap();
+        let presized = parse_turtle(bytes, None, &mut dict).unwrap();
 
         // Independent reference: oxttl directly, no capacity hint, interned the same way.
         let mut ref_dict = Dict::new();
@@ -12840,14 +13025,14 @@ mod tests {
     #[test]
     fn parallel_turtle_quoted_triples_match_serial() {
         let differential = |ttl: &str, target: usize, want_fanout: bool| {
-            let chunks = turtle_chunks(ttl.as_bytes(), target);
+            let chunks = turtle_chunks(ttl.as_bytes(), None, target);
             if want_fanout {
                 let c = chunks.expect("quoted-triple doc must fan out, not bail to serial");
                 assert!(c.len() > 1, "doc must split into multiple chunks (boundaries between triple-term statements)");
             }
-            let (pd, pt) = parse_turtle_chunked(ttl.as_bytes(), target).unwrap();
+            let (pd, pt) = parse_turtle_chunked(ttl.as_bytes(), None, target).unwrap();
             let mut sd = Dict::new();
-            let st = parse_turtle_chunk(ttl.as_bytes(), &mut sd).unwrap();
+            let st = parse_turtle(ttl.as_bytes(), None, &mut sd).unwrap();
             assert_eq!(
                 canon_bnodes(&pd, &pt),
                 canon_bnodes(&sd, &st),
@@ -13020,11 +13205,11 @@ mod tests {
     #[test]
     fn parallel_turtle_bnodes_match_serial() {
         let differential = |ttl: &str, target: usize| {
-            let chunks = turtle_chunks(ttl.as_bytes(), target).expect("doc must fan out");
+            let chunks = turtle_chunks(ttl.as_bytes(), None, target).expect("doc must fan out");
             assert!(chunks.len() > 1, "doc must split into multiple chunks");
-            let (pd, pt) = parse_turtle_chunked(ttl.as_bytes(), target).unwrap();
+            let (pd, pt) = parse_turtle_chunked(ttl.as_bytes(), None, target).unwrap();
             let mut sd = Dict::new();
-            let st = parse_turtle_chunk(ttl.as_bytes(), &mut sd).unwrap();
+            let st = parse_turtle(ttl.as_bytes(), None, &mut sd).unwrap();
             assert_eq!(
                 canon_bnodes(&pd, &pt),
                 canon_bnodes(&sd, &st),
@@ -13119,7 +13304,7 @@ mod tests {
         assert!(cfg!(miri) || ttl.len() > 8192);
 
         let target = 32;
-        let chunks = turtle_chunks(ttl.as_bytes(), target).expect("doc must fan out");
+        let chunks = turtle_chunks(ttl.as_bytes(), None, target).expect("doc must fan out");
         assert!(
             chunks.len() > 1,
             "doc must split into multiple chunks to exercise the merge"
@@ -13136,12 +13321,12 @@ mod tests {
                 rayon::current_num_threads() > 1,
                 "pool must expose the sharded path"
             );
-            parse_turtle_chunked(ttl.as_bytes(), target).unwrap()
+            parse_turtle_chunked(ttl.as_bytes(), None, target).unwrap()
         });
 
         // Serial reference: the single-chunk parser, no sharding.
         let mut sd = Dict::new();
-        let st = parse_turtle_chunk(ttl.as_bytes(), &mut sd).unwrap();
+        let st = parse_turtle(ttl.as_bytes(), None, &mut sd).unwrap();
 
         assert_eq!(
             canon_bnodes(&pd, &pt),
@@ -13156,21 +13341,28 @@ mod tests {
     #[cfg(feature = "parallel")]
     #[test]
     fn alternating_directives_are_not_repeated_for_every_statement() {
-        let document = |n: usize| -> String {
-            (0..n).map(|i| format!("@prefix p{i}: <u:x> .\n<u:s> p{i}: {i} .\n")).collect()
-        };
-        assert!(turtle_chunks(document(20).as_bytes(), 4).is_some());
-        assert!(trig_chunks(document(20).as_bytes(), 4).is_some());
+        let directives: [fn(usize) -> String; 3] = [
+            |i| format!("@prefix p{i}: <u:x> .\n<u:s> p{i}: {i} .\n"),
+            |i| format!("BASE<u:{i}/>PREFIX#\np{i}: <u:x>\n<u:s> p{i}: {i} .\n"),
+            |i| format!("<u:s> <u:x> {i} . @prefix p{i}: <u:x>.@base <u:{i}/> ."),
+        ];
         // Under Miri, still past the replay limit and long enough for a second chunk.
         let n = if cfg!(miri) { 250 } else { 20_000 };
-        let large = document(n);
-        assert!(large.len() > 8192);
-        assert!(turtle_chunks(large.as_bytes(), 4).is_none());
-        assert!(trig_chunks(large.as_bytes(), 4).is_none());
-        on_two_threads(|| {
-            assert_eq!(Graph::load_str(&large, "turtle").unwrap().len(), n);
-            assert_eq!(Graph::load_dataset(&large, "trig").unwrap().len(), n);
-        });
+        for directive in directives {
+            let document = |n: usize| -> String {
+                (0..n).map(directive).chain(["<u:s> <u:x> 0 .\n".to_owned()]).collect()
+            };
+            assert!(turtle_chunks(document(20).as_bytes(), None, 4).is_some());
+            assert!(trig_chunks(document(20).as_bytes(), None, 4).is_some());
+            let large = document(n);
+            assert!(large.len() > 8192);
+            assert!(turtle_chunks(large.as_bytes(), None, 4).is_none());
+            assert!(trig_chunks(large.as_bytes(), None, 4).is_none());
+            on_two_threads(|| {
+                assert_eq!(Graph::load_str(&large, "turtle").unwrap().len(), n);
+                assert_eq!(Graph::load_dataset(&large, "trig").unwrap().len(), n);
+            });
+        }
     }
 
     /// Regression for review 1398: a PN_LOCAL_ESC `\#` in a prefixed-name local
@@ -13194,11 +13386,11 @@ mod tests {
         }
         assert!(cfg!(miri) || clean.len() > 8192);
         // The escaped-`#` doc must still split (no spurious comment-eating of terminators)…
-        assert!(turtle_chunks(clean.as_bytes(), 32).is_some(), "escaped # must not break the split");
+        assert!(turtle_chunks(clean.as_bytes(), None, 32).is_some(), "escaped # must not break the split");
         // …and parse identically to the serial parser.
-        let (pd, pt) = parse_turtle_chunked(clean.as_bytes(), 32).unwrap();
+        let (pd, pt) = parse_turtle_chunked(clean.as_bytes(), None, 32).unwrap();
         let mut sd = Dict::new();
-        let st = parse_turtle_chunk(clean.as_bytes(), &mut sd).unwrap();
+        let st = parse_turtle(clean.as_bytes(), None, &mut sd).unwrap();
         assert_eq!(canon_bnodes(&pd, &pt), canon_bnodes(&sd, &st), "escaped-# chunked parse must equal serial");
         assert_eq!(pt.len(), miri_n(400));
 
@@ -13221,12 +13413,12 @@ mod tests {
         for i in 2 * miri_n(150)..3 * miri_n(150) {
             interspersed.push_str(&format!("<sub{i}> ex:p <rel{i}> .\n"));
         }
-        let chunks = turtle_chunks(interspersed.as_bytes(), 32)
+        let chunks = turtle_chunks(interspersed.as_bytes(), None, 32)
             .expect("T3: interspersed @base no longer forces serial");
         assert!(chunks.len() > 1, "must fan out across the interspersed @base");
-        let (pd, pt) = parse_turtle_chunked(interspersed.as_bytes(), 32).unwrap();
+        let (pd, pt) = parse_turtle_chunked(interspersed.as_bytes(), None, 32).unwrap();
         let mut sd = Dict::new();
-        let st = parse_turtle_chunk(interspersed.as_bytes(), &mut sd).unwrap();
+        let st = parse_turtle(interspersed.as_bytes(), None, &mut sd).unwrap();
         assert_eq!(
             canon_bnodes(&pd, &pt),
             canon_bnodes(&sd, &st),
@@ -13243,14 +13435,14 @@ mod tests {
     #[test]
     fn parallel_turtle_interspersed_directives_match_serial() {
         let differential = |ttl: &str, target: usize, expect_fanout: bool| {
-            let chunks = turtle_chunks(ttl.as_bytes(), target);
+            let chunks = turtle_chunks(ttl.as_bytes(), None, target);
             if expect_fanout {
                 let c = chunks.expect("T3: interspersed @-directives must fan out, not bail");
                 assert!(c.len() > 1, "must split into multiple chunks");
             }
-            let (pd, pt) = parse_turtle_chunked(ttl.as_bytes(), target).unwrap();
+            let (pd, pt) = parse_turtle_chunked(ttl.as_bytes(), None, target).unwrap();
             let mut sd = Dict::new();
-            let st = parse_turtle_chunk(ttl.as_bytes(), &mut sd).unwrap();
+            let st = parse_turtle(ttl.as_bytes(), None, &mut sd).unwrap();
             assert_eq!(
                 canon_bnodes(&pd, &pt),
                 canon_bnodes(&sd, &st),
@@ -13377,7 +13569,7 @@ mod tests {
             let bounds = newline_chunk_bounds(nq.as_bytes(), target);
             assert!(bounds.len() > 1, "doc must split into multiple ranges (len {})", nq.len());
             let par = Graph::load_nquads_chunked(nq.as_bytes(), target).unwrap();
-            let ser = Graph::load_dataset_serial(nq, "nquads").unwrap();
+            let ser = Graph::load_dataset_serial(nq, "nquads", None).unwrap();
             // Same default-graph length + same named-graph names IN ORDER (the deterministic
             // first-occurrence order both paths now use).
             assert_eq!(par.len(), ser.len(), "default-graph triple count differs");
@@ -13501,11 +13693,11 @@ mod tests {
     #[test]
     fn parallel_trig_matches_serial() {
         let differential = |trig: &str, target: usize| {
-            let chunks = trig_chunks(trig.as_bytes(), target)
+            let chunks = trig_chunks(trig.as_bytes(), None, target)
                 .unwrap_or_else(|| panic!("doc must be splittable (len {})", trig.len()));
             assert!(chunks.len() > 1, "doc must split into multiple chunks (len {})", trig.len());
-            let par = Graph::load_trig_chunked(trig.as_bytes(), target).unwrap();
-            let ser = Graph::load_dataset_serial(trig, "trig").unwrap();
+            let par = Graph::load_trig_chunked(trig, None, target).unwrap();
+            let ser = Graph::load_dataset_serial(trig, "trig", None).unwrap();
             assert_eq!(par.len(), ser.len(), "default-graph triple count differs");
             let par_names: Vec<String> = par.named.iter().map(|(n, _)| n.to_string()).collect();
             let ser_names: Vec<String> = ser.named.iter().map(|(n, _)| n.to_string()).collect();
@@ -13675,12 +13867,12 @@ mod tests {
 
         // Accepted dataset aliases still load through the serial reference.
         for fmt in ["nquads", "n-quads", "nq", "application/n-quads"] {
-            let g = Graph::load_dataset_serial(nq, fmt)
+            let g = Graph::load_dataset_serial(nq, fmt, None)
                 .unwrap_or_else(|e| panic!("alias {fmt:?} must parse as N-Quads, got {e}"));
             assert_eq!(g.named.len() + g.len(), 1, "alias {fmt:?}");
         }
         for fmt in ["trig", "application/trig"] {
-            let g = Graph::load_dataset_serial(trig, fmt)
+            let g = Graph::load_dataset_serial(trig, fmt, None)
                 .unwrap_or_else(|e| panic!("alias {fmt:?} must parse as TriG, got {e}"));
             assert_eq!(g.len(), 1, "alias {fmt:?}");
         }
@@ -13694,7 +13886,7 @@ mod tests {
         // the OPT-IN `rdfxml` feature is built, so the blanket `load_dataset(...).is_err()`
         // assertion no longer holds for it. Handled in the dedicated block after this loop.
         for bogus in ["bogusfmt", "trg", "TriG", ""] {
-            let e = match Graph::load_dataset_serial(trig, bogus) {
+            let e = match Graph::load_dataset_serial(trig, bogus, None) {
                 Err(e) => e,
                 Ok(_) => panic!("unknown format {bogus:?} must error, not fall back to TriG"),
             };
@@ -13712,7 +13904,7 @@ mod tests {
         // built, because RDF/XML carries no named graphs and never reaches a quad-bearing parser.
         for off in ["rdfxml", "rdf-xml", "application/rdf+xml"] {
             assert!(
-                Graph::load_dataset_serial(trig, off).is_err(),
+                Graph::load_dataset_serial(trig, off, None).is_err(),
                 "RDF/XML {off:?} is not a dataset serial format — must error"
             );
         }
@@ -13735,9 +13927,9 @@ mod tests {
         }
         trig.push_str("GRAPH :g1 { _:shared :c :d . }\n");
         assert!(trig.len() > 8192, "one chunk would skip the parallel loader");
-        assert!(trig_chunks(trig.as_bytes(), 2).is_some_and(|chunks| chunks.len() > 1));
+        assert!(trig_chunks(trig.as_bytes(), None, 2).is_some_and(|chunks| chunks.len() > 1));
         let pub_g = on_two_threads(|| Graph::load_dataset(&trig, "trig")).unwrap();
-        let ser = Graph::load_dataset_serial(&trig, "trig").unwrap();
+        let ser = Graph::load_dataset_serial(&trig, "trig", None).unwrap();
         assert_eq!(pub_g.len(), ser.len());
         assert_eq!(pub_g.named.len(), ser.named.len(), "named graph count");
         assert_eq!(canon_dataset(&pub_g), canon_dataset(&ser), "public load_dataset must equal serial");
@@ -13799,10 +13991,65 @@ mod tests {
             "@prefix : <http://ex/> .\n:a :p :b .\nGRAPH :g { :x undef:y :z . }\n:c :d :e .\n",
         ];
         for src in cases {
-            let serial_err = Graph::load_dataset_serial(src, "trig").is_err();
+            let serial_err = Graph::load_dataset_serial(src, "trig", None).is_err();
             let public_err = Graph::load_dataset(src, "trig").is_err();
             assert_eq!(public_err, serial_err, "rejection parity differs for {src:?}");
             assert!(serial_err, "case was expected to be invalid TriG: {src:?}");
+        }
+    }
+
+    /// Small graphs are built side by side and large ones after each other. Each must end up under
+    /// its name and at its place.
+    #[cfg(feature = "parallel")]
+    #[test]
+    fn small_and_large_graphs_keep_their_names_and_order() {
+        let graphs = |sizes: &[usize]| {
+            let mut quads = String::new();
+            // In turns, so that every part of the document has rows of most graphs.
+            for row in 0..*sizes.iter().max().unwrap() {
+                for (graph, _) in sizes.iter().enumerate().filter(|(_, &size)| row < size) {
+                    let name = match graph {
+                        2 => String::new(),
+                        _ if graph % 2 == 0 => format!(" _:g{graph}"),
+                        _ => format!(" <http://g/{graph}>"),
+                    };
+                    quads.push_str(&format!("<http://s/{row}> <http://p/{graph}> _:o{}{name} .\n", row / 2));
+                }
+            }
+            quads
+        };
+        let (large, medium) = if cfg!(miri) { (40, 20) } else { (SMALL_GRAPH, SHARDED_ROWS) };
+        let pool = rayon::ThreadPoolBuilder::new().num_threads(4).build().unwrap();
+        let mut sizes = vec![3; 40];
+        for large_ones in [vec![], vec![(0, large)], vec![(2, large - 1), (7, large + 1), (20, medium - 1), (39, medium)]] {
+            for (graph, size) in large_ones {
+                sizes[graph] = size;
+            }
+            let quads = graphs(&sizes);
+            let loaded = pool.install(|| Graph::load_nquads_chunked(quads.as_bytes(), 8)).unwrap();
+            let serial = Graph::load_dataset_serial(&quads, "nquads", None).unwrap();
+            let names = |graph: &Graph| -> Vec<_> { graph.named.iter().map(|(name, _)| name.clone()).collect() };
+            assert_eq!(names(&loaded), names(&serial));
+            assert_eq!(names(&loaded).len(), sizes.len() - 1);
+            assert_eq!(canon_dataset(&loaded), canon_dataset(&serial));
+        }
+    }
+
+    /// The terms of a small graph are numbered as in the document, and not shard by shard: with a
+    /// table for each shard, a small graph took far longer than its rows.
+    #[cfg(feature = "parallel")]
+    #[test]
+    fn small_graphs_are_merged_on_one_thread() {
+        let quads: String = (0..60)
+            .map(|i| format!("<http://s/{i}> <http://p/{i}> <http://o/{i}> <http://g/{}> .\n", i / 20))
+            .collect();
+        let pool = rayon::ThreadPoolBuilder::new().num_threads(4).build().unwrap();
+        let loaded = pool.install(|| Graph::load_nquads_chunked(quads.as_bytes(), 8)).unwrap();
+        assert_eq!(loaded.named.len(), 3);
+        for (n, (_, graph)) in loaded.named.iter().enumerate() {
+            let subjects: Vec<_> = (1..=60).step_by(3).map(|id| graph.dict.term(id).to_string()).collect();
+            let expected: Vec<_> = (20 * n..20 * n + 20).map(|i| format!("<http://s/{i}>")).collect();
+            assert_eq!(subjects, expected);
         }
     }
 
@@ -13820,7 +14067,7 @@ mod tests {
         }
         nq.push_str("_:shared <http://ex/c> <http://ex/d> <http://ex/g1> .\n");
         let pub_g = Graph::load_dataset(&nq, "nquads").unwrap();
-        let ser = Graph::load_dataset_serial(&nq, "nquads").unwrap();
+        let ser = Graph::load_dataset_serial(&nq, "nquads", None).unwrap();
         assert_eq!(pub_g.len(), ser.len());
         assert_eq!(pub_g.named.len(), ser.named.len(), "named graph count");
         assert_eq!(canon_dataset(&pub_g), canon_dataset(&ser), "public load_dataset must equal serial");
@@ -13885,14 +14132,14 @@ mod tests {
             // Reference: the serial oxttl parser rejects it.
             let mut sd = Dict::new();
             assert!(
-                parse_turtle_chunk(src.as_bytes(), &mut sd).is_err(),
+                parse_turtle(src.as_bytes(), None, &mut sd).is_err(),
                 "case {k} should be invalid Turtle (serial oxttl)"
             );
             // The parallel path must reject it too (fan-out + chunk-fail-serial-redo, or a direct
             // bail then serial), at several fan-out targets.
             for target in [1usize, 2, 8, 32] {
                 assert!(
-                    parse_turtle_chunked(src.as_bytes(), target).is_err(),
+                    parse_turtle_chunked(src.as_bytes(), None, target).is_err(),
                     "case {k} target {target}: parallel path must reject malformed Turtle"
                 );
             }
@@ -13902,7 +14149,7 @@ mod tests {
     /// (B4 — sparq-turtle-path REJECTION ORACLE) The public `Graph::parse_to_triples`
     /// `"turtle"` path MUST reject malformed Turtle, and reject EXACTLY what the oxttl serial
     /// parser rejects (oxttl is the differential reference). This is the load-bearing gate for the
-    /// T1 borrowed-slice interner spike: T1 changes how `parse_turtle_chunk` interns oxttl's
+    /// T1 borrowed-slice interner spike: T1 changes how `parse_turtle_with_oxttl` interns oxttl's
     /// already-parsed terms, so it cannot itself accept invalid syntax — but the chunked-vs-serial
     /// byte-identity oracle (`parallel_turtle_bnodes_match_serial`) only proves chunked ≡ serial,
     /// NOT that either rejects what the spec/oxttl rejects. An over-eager accept would be a silent
@@ -13997,6 +14244,521 @@ mod tests {
                 Graph::parse_to_triples(src, "turtle").is_ok(),
                 "sparq turtle path must ACCEPT well-formed Turtle: {src:?}"
             );
+        }
+    }
+
+    /// Chunks must give the graphs or the error of the serial parse, also with a base for the
+    /// document. Returns whether the scanner accepted the document.
+    #[cfg(feature = "parallel")]
+    fn chunks_match_serial(text: &str, trig: bool, target: usize) -> bool {
+        chunks_match_serial_with(text, Some("http://base/a/b?c"), trig, target);
+        chunks_match_serial_with(text, None, trig, target)
+    }
+
+    #[cfg(feature = "parallel")]
+    fn chunks_match_serial_with(text: &str, base: Option<&str>, trig: bool, target: usize) -> bool {
+        // Each parse names anonymous nodes anew. A node too many still adds a triple.
+        let label = |term: Term| match term {
+            Term::BlankNode(node) if !matches!(node.as_str(), "a" | "b" | "g") => "[]".to_owned(),
+            term => term.to_string(),
+        };
+        let decode = |graph: &Graph| {
+            let terms = graph
+                .iter_ids()
+                .map(|row| row.map(|id| label(graph.dict.term(id))));
+            let mut rows: Vec<_> = terms.collect();
+            rows.sort();
+            rows
+        };
+        if trig {
+            let load = |graph: Result<Graph, String>| {
+                graph.map(|graph| {
+                    let named = graph.named.iter();
+                    let named: Vec<_> = named.map(|(n, g)| (label(n.clone()), decode(g))).collect();
+                    (decode(&graph), named)
+                })
+            };
+            let actual = load(Graph::load_trig_chunked(text, base, target));
+            let expected = load(Graph::load_dataset_serial(text, "trig", base));
+            assert_eq!(actual, expected, "{base:?} {target} {text}");
+            return trig_chunks(text.as_bytes(), base, target).is_some_and(|chunks| chunks.len() > 1);
+        }
+        let mut dict = Dict::new();
+        let serial = parse_turtle(text.as_bytes(), base, &mut dict).map(|rows| (dict, rows));
+        let load =
+            |parsed: Result<_, String>| parsed.map(|(d, rows)| decode(&Graph::build(d, rows)));
+        let actual = load(parse_turtle_chunked(text.as_bytes(), base, target));
+        assert_eq!(actual, load(serial), "{base:?} {target} {text}");
+        turtle_chunks(text.as_bytes(), base, target).is_some_and(|chunks| chunks.len() > 1)
+    }
+
+    #[cfg(feature = "parallel")]
+    const SCOPE_HEADER: &str = "@prefix : <http://a/> .\n@prefix x: <http://x/> .\n";
+
+    /// The base of the document holds in every chunk until a directive changes it. The loaders that
+    /// take one split large documents too.
+    #[cfg(feature = "parallel")]
+    #[test]
+    fn chunks_start_with_the_base_of_the_document() {
+        // Written into a directive, this would be two of them.
+        let two = "http://a/> PREFIX y: <http://y/";
+        let base = Some("http://base/a/b?c");
+        let row = |i: usize| format!("<s{i}> <../p> <#o{i}>, <?q>, <> .\n");
+        let rows: String = (0..20).map(row).collect();
+        let changes = ["", "@base <x/> .\n", "BASE<../y/>\n", "PREFIX : <n#>\n:s a :c .\n", "BASE <http://other/>\n"];
+        for change in changes {
+            for again in changes {
+                let turtle = format!("{rows}{change}{rows}{again}{rows}");
+                let trig = format!("{rows}{change}<g> {{ {rows} }}\n{again}GRAPH <g> {{ {rows} }}");
+                for target in [2, 7, 64] {
+                    assert!(chunks_match_serial_with(&turtle, base, false, target), "{turtle}");
+                    assert!(chunks_match_serial_with(&trig, base, true, target), "{trig}");
+                }
+                // No chunk is left to the serial parse.
+                let chunks = turtle_chunks(turtle.as_bytes(), base, 7).unwrap();
+                assert!((0..chunks.len()).all(|i| chunks.parse(i).is_ok()), "{turtle}");
+                let chunks = trig_chunks(trig.as_bytes(), base, 7).unwrap();
+                assert!(chunks.iter().all(|chunk| parse_trig_chunk(chunk).is_ok()), "{trig}");
+            }
+        }
+        assert!(turtle_lines::parse_document(rows.as_bytes(), base, 4).is_some());
+
+        let pool = rayon::ThreadPoolBuilder::new().num_threads(4).build().unwrap();
+        let large: String = (0..2_000).map(row).collect();
+        assert!(large.len() > SERIAL_TURTLE);
+        let quads = "<http://a/s> <http://a/p> \"o\" <http://a/g> .\n".repeat(2_000);
+        for (text, format, base, error) in [
+            (large.clone(), "turtle", "http://base/", None),
+            (large.clone(), "trig", "http://base/", None),
+            (quads, "nq", "no base", None),
+            (large.clone(), "turtle", "no base", Some("invalid base IRI \"no base\": ")),
+            (large.clone(), "trig", "no base", Some("invalid base IRI \"no base\": ")),
+            (large.clone(), "turtle", two, Some("invalid base IRI ")),
+            (large.clone(), "trig", two, Some("invalid base IRI ")),
+            // Not at the line of a chunk.
+            (format!("{large}<s> p:q 1 ."), "turtle", "http://base/", Some("line 2001 ")),
+            (format!("{large}<s> p:q 1 ."), "trig", "http://base/", Some("line 2001 ")),
+        ] {
+            let loaded = pool.install(|| Graph::load_dataset_with_base(&text, format, base));
+            match (loaded, error) {
+                (Ok(graph), None) => {
+                    let format = if format == "turtle" { "trig" } else { format };
+                    let serial = Graph::load_dataset_serial(&text, format, Some(base));
+                    assert_eq!(canon_dataset(&graph), canon_dataset(&serial.unwrap()));
+                }
+                (Err(actual), Some(expected)) => assert!(actual.contains(expected), "{actual}"),
+                (loaded, _) => panic!("{format} {base} {:?}", loaded.map(|graph| graph.len())),
+            }
+        }
+    }
+
+    /// Each of these changed the graph, or was accepted, when only the chunks saw it.
+    #[cfg(feature = "parallel")]
+    #[test]
+    fn chunks_have_the_scope_and_the_errors_of_the_document() {
+        let rows = ":s x:p :o .\n".repeat(40);
+        // (in the middle, at the end, whether the scanner still splits the document)
+        let turtle = [
+            // A statement after a directive on its line.
+            ("@prefix y: <http://y/> .[] :p 1 .\n", "", true),
+            ("@base <http://y/> . [] :p 1 .\n", "", true),
+            ("@prefix y.z: <http://y/> .[] :p 1 .\n", "", true),
+            // A comment that ends at a CR.
+            ("# note\r@prefix : <http://b/> .\n", "", false),
+            (":s :p # note\r:o .@prefix : <http://b/> .\n", "", false),
+            ("# note\r\n", "\r\n", true),
+            // A string that looks open after a triple term, up to the quote in the comment.
+            (
+                ":s :p <<( :a :b \"x>y\" )>> .\n@prefix : <http://b/> .\n# \"\n",
+                "",
+                false,
+            ),
+            (
+                ":s :p <<( :a :b \"x>y\" )>> .PREFIX : <http://b/>\n# \"\n",
+                "",
+                false,
+            ),
+            (":s :p <<( :a :b \"x\" )>> .\n", "", true),
+            // A directive after the version of the document.
+            ("VERSION \"1.2\"\nPREFIX : <http://b/>\n", "", false),
+            ("version# note\n'1.2' @prefix : <http://b/> .\n", "", false),
+            ("Version\"1.2\"PREFIX : <http://b/> :s :p :o .\n", "", false),
+            (":s :p :o .VERSION '1.2' PREFIX : <http://b/>\n", "", false),
+            (
+                ":s :p <<( :a :b \"x>y\" )>> .VERSION\"1.2\"PREFIX : <http://b/>\n# \"\n",
+                "",
+                false,
+            ),
+            // The keyword in names, strings and comments.
+            (":s :VERSION x:version . # VERSION \"1.2\"\n", "", true),
+            (":version :p \"\"\"\nVERSION \"1.2\"\n\"\"\" .\n", "", true),
+            ("@prefix version: <http://v/> .\nversion:s :p :o .\n", "", true),
+            // Forms that only the fast parser reads.
+            (
+                ":s :p :o ~ [ ], <<( :a :b \"\"\"x\n. :y\"\"\" )>> .\n",
+                "",
+                true,
+            ),
+            // Directives that no statement follows.
+            ("", "@prefix nonsense .", false),
+            ("", "@unknown .", false),
+            ("", "BASE<a b>", false),
+            ("", ":s :p :o .@prefix nonsense .", false),
+            ("", "PREFIX y: <http://y/>", false),
+        ];
+        for (middle, end, split) in turtle {
+            let text = format!("{SCOPE_HEADER}{rows}{middle}{rows}{end}");
+            for target in [2, 8] {
+                assert_eq!(chunks_match_serial(&text, false, target), split, "{text}");
+                assert_eq!(chunks_match_serial(&text, true, target), split, "{text}");
+            }
+        }
+        let trig = [
+            // The last statement of a block needs no dot.
+            (":g { :s :p :o }\n", "", true),
+            (":g { :s :p :o . :s :p :o2 }\n@prefix : <http://b/> .\n", "", true),
+            ("{ :s :p :o }\n", "", true),
+            (":g{:s :p 1.}:h{:s :p 1.:s :p 2}{:s :p 1}\n", ":g { :s :p 1 }", true),
+            (":g { :s :p <http://a/{}>, \"}\", '''{'}''' # }\n}\n", "", true),
+            (":g { :s :p <<( :a :b \"x>y\" )>> } # \"\n", "", true),
+            (":g { :s :p :o ~ :r {| :q 1 |} } { << :s :p :o >> :q 1 }\n", "", true),
+            (":g { :s :p :o ~ [ ], <<( :a :b \"\"\"}\"\"\" )>> }\n", "", true),
+            // An open block, or a brace that belongs nowhere.
+            ("", ":g { :s :p :o", false),
+            ("", ":g { :s :p :o . ", false),
+            (":g { :s :p { :o } }\n", "", false),
+            (":g { :s :p :o } }\n", "", false),
+            (":g { :s :p \"} }\n", "", false),
+            (":g { :s :p \"}\", <http://a/{}> . # }\n}\n", "", true),
+            (":g { :s :p :o {| :q \"|}\" |} . }\n", "", true),
+            // Only the top level may have directives.
+            (
+                "{ :s :p :o . @prefix : <http://b/> . :s :p :o . }\n",
+                "",
+                false,
+            ),
+            (
+                "{ :s :p :o . PREFIX : <http://b/> :s :p :o . }\n",
+                "",
+                false,
+            ),
+            ("{ VERSION \"1.2\" :s :p :o . }\n", "", false),
+            ("{ :s :p :o .VERSION '1.2' }\n", "", false),
+            // A label is one token.
+            ("GRAPH[] { :a :b :c . :a :b :d . }\n", "", false),
+            ("GRAPH [] { :a :b :c . :a :b :d . }\n", "", false),
+            (
+                ":s<http://x/p>[].<http://x/g> { :a :b :c . :a :b :d . }\n",
+                "",
+                false,
+            ),
+            ("GRAPH BASE<http://x/> { :a :b :c . :a :b :d . }\n", "", false),
+            (
+                ":s<http://x/p>1.BASE<http://b/><http://x/g> { <a> :b :c . }\n<a> :b :d .\n",
+                "",
+                false,
+            ),
+            ("_:b:p+1.:g { :a :b :c . :a :b :d . }\n", "", false),
+            ("_:b:p { :a :b :c . }\n", "", false),
+            ("GRAPH { :a :b :c . }\n", "", false),
+            ("GRAPH<http://x/g>{ :a :b :c . :a :b :d . }\n", "", true),
+            ("graph# note\n_:g{ :a :b :c . :a :b :d . }\n", "", true),
+            ("GRAPH x:g.1-a:b%20\\,c# note\n{ :a :b :c . :a :b :d . }\n", "", true),
+            ("graph:g { :a :b :c . }\n", "", true),
+            // The label of an empty block.
+            ("undeclared:g { }\n", "", false),
+            ("{ }\n", "", true),
+        ];
+        for (middle, end, split) in trig {
+            let text = format!("{SCOPE_HEADER}{rows}{middle}:h {{ {rows} }}{end}");
+            for target in [2, 8] {
+                assert_eq!(chunks_match_serial(&text, true, target), split, "{text}");
+            }
+        }
+        // A cut in one of these comments would turn the rest of it into a statement.
+        let comments = ":s :p <<( :a :b \"x>y\" )>> . # \" a. :s :p :comment .\n".repeat(40);
+        for (text, split) in [
+            (format!("{comments}{rows}"), false),
+            (format!(":g {{ {comments} }}"), true),
+        ] {
+            let text = format!("{SCOPE_HEADER}{text}");
+            assert_eq!(chunks_match_serial(&text, true, 1000), split);
+        }
+    }
+
+    /// The fast parser stops in the middle of these documents. What it read until there must not
+    /// be loaded twice.
+    #[test]
+    fn a_document_that_the_fast_parser_leaves_is_read_from_its_start() {
+        let text = "@prefix : <http://a/> .\n:s :p :o .\n_:a..b :p 1 .\n";
+        assert!(Graph::parse_to_triples(text, "turtle").is_err());
+        let text = "@prefix : <http://a/> .\n:s :p :o .\nGRAPH[]{ :s :p 1 }\n";
+        for loaded in [
+            Graph::parse_to_triples(text, "trig"),
+            Graph::parse_to_triples_with_base(text, "trig", "http://b/"),
+        ] {
+            let (dict, triples) = loaded.unwrap();
+            assert_eq!((dict.len(), triples.len()), (3, 2));
+        }
+        let dataset = Graph::load_dataset(text, "trig").unwrap();
+        assert_eq!((dataset.len(), dataset.named.len(), dataset.named[0].1.len()), (1, 1, 1));
+    }
+
+    /// The parser drops part of such a name at the end of its input only.
+    #[cfg(feature = "parallel")]
+    #[test]
+    fn an_escaped_name_before_the_last_dot_of_a_chunk_is_whole() {
+        for header in [SCOPE_HEADER, "PREFIX : <http://a/>"] {
+            for sep in ["\n", "\r\n", " ", "\t", "# note\n", "\n# note\n"] {
+                for tail in ["", sep] {
+                    let rows: Vec<_> = (0..40).map(|i| format!(":s{i} :p :a\\.b{i}.")).collect();
+                    let text = format!("{header}{}{tail}", rows.join(sep));
+                    let block = format!("{header}:g {{ {} }}", rows.join(sep) + "\n");
+                    for target in [2, 8, 64] {
+                        assert!(chunks_match_serial(&text, false, target));
+                        assert!(chunks_match_serial(&text, true, target));
+                        assert!(chunks_match_serial(&block, true, target));
+                    }
+                }
+            }
+        }
+        // Without directives the chunks borrow the text.
+        for line_end in ["\n", "\r\n"] {
+            let text = format!("<urn:s> <urn:p> \"o\".{line_end}").repeat(40);
+            let chunks = turtle_chunks(text.as_bytes(), None, 8).unwrap();
+            for i in 0..chunks.len() {
+                assert!(matches!(chunks.input(i), std::borrow::Cow::Borrowed(_)));
+                assert!(chunks.input(i).ends_with(line_end.as_bytes()));
+            }
+        }
+    }
+
+    #[cfg(feature = "parallel")]
+    #[test]
+    fn random_documents_match_serial_in_chunks() {
+        // Rows that keep the scope, then rows that change it, end early or are invalid.
+        let rows = [
+            ":s :p :o .",
+            "_:a x:p _:b .",
+            ":s x:p \"a . # } \\\" b\"@en .",
+            ":s x:p :a\\.b.",
+            "[] :p ( 1 2.5 :o ), 'x' .",
+            ":s :p \"\"\"a\n@prefix : <http://c/> . \"\" } \"\"\" .",
+            ":s :p <<( :a :b \"y\" )>> .",
+            ":s :p :o {| :q \"z\" |} .",
+            ":s :VERSION x:version . # VERSION \"1.2\"",
+            "<relative> :p <http://a/{> .",
+            "# note",
+            ":s :p :o .:t :p :o .",
+            "@prefix : <http://b/> .",
+            "PREFIX x: <http://y/>",
+            "@base <http://base/> .",
+            "BASE<next/>",
+            "@prefix x: <http://z/> .[] :p x:o .",
+            ":s :p :o .@prefix : <http://c/> .",
+            ":s :p :a\\.b.@base <http://c/> .",
+            ":s :p 1.PREFIX : <http://d/>",
+            ":s :p :lib.base .",
+            "# note\r@prefix : <http://d/> .",
+            ":s :p # note\r:o .",
+            ":s :p <<( :a :b \"x>y\" )>> .",
+            "# \" odd",
+            "VERSION \"1.2\"",
+            "version '1.2' PREFIX : <http://b/> :s :p :o .",
+            ":s :p :o .Version\"1.2\"@prefix x: <http://y/> .",
+            "vErSiOn# note\n'1.2'BASE<http://b/>",
+            ":s :p 42.VERSION'1.2'PREFIX x:<http://y/>",
+            ":s :p <<( :s x:p <<( :a :b :o )>> )>> .",
+            "BASE<http://b/>PREFIX x:<http://y/>",
+            "@prefix x:<http://y/>.@base<http://b/>.",
+            ":déjà x:p \"猫\" .",
+            "@prefix nonsense .",
+            "BASE<a b>",
+            ":s :p .",
+            ":s :p :o }",
+            "undeclared:s :p :o .",
+        ];
+        // Labels of one token, then others.
+        let blocks = [
+            "{",
+            ":g {",
+            "GRAPH <g> {",
+            "_:g{",
+            "GRAPH x:g {",
+            "GRAPH<g>{",
+            ":g\\,1.a {",
+            "[] {",
+            "GRAPH[] {",
+            ":s<http://x/p>[].<http://x/g> {",
+            "GRAPH BASE<http://x/> {",
+            ":s<http://x/p>1.BASE<http://b/><g> {",
+            "_:b:p+1.:g {",
+        ];
+        let mut state = 0x5eed_u32;
+        let mut random = |below: usize| {
+            state = state.wrapping_mul(1664525).wrapping_add(1013904223);
+            (state >> 8) as usize % below
+        };
+        let mut split = [0, 0];
+        for round in 0..6000 {
+            let trig = round % 2 == 1;
+            let kinds = [12, 20, rows.len()][round % 3];
+            let labels = [7, blocks.len()][round / 2 % 2];
+            let mut text = SCOPE_HEADER.to_owned();
+            let mut open = false;
+            for _ in 0..2 + random(24) {
+                if trig && random(6) == 0 {
+                    // Sometimes the last statement of a block has no dot.
+                    if open && random(4) == 0 {
+                        text += rows[random(kinds)].trim_end_matches([' ', '.']);
+                    }
+                    text += if open {
+                        "} "
+                    } else {
+                        blocks[random(labels)]
+                    };
+                    open = !open;
+                }
+                text += rows[if random(4) == 0 {
+                    random(kinds)
+                } else {
+                    random(4)
+                }];
+                text += ["\n", "\n", "\n", "\r\n", " \n", "\n\n"][random(6)];
+            }
+            if open {
+                text += "}";
+            }
+            if random(3) == 0 {
+                text.truncate(text.trim_end().len());
+            }
+            // Damage a token or a separator, also inside the directive snapshot.
+            for _ in 0..[0, 0, 1, 2][random(4)] {
+                let mut at = random(text.len());
+                while !text.is_char_boundary(at) {
+                    at -= 1;
+                }
+                let chars = b".:#@{}<>\\\"'()[]\r\n\t |1Vxp";
+                let ch = char::from(chars[random(chars.len())]);
+                match random(3) {
+                    0 => text.insert(at, ch),
+                    1 => {
+                        text.remove(at);
+                    }
+                    _ => {
+                        text.remove(at);
+                        text.insert(at, ch);
+                    }
+                }
+            }
+            let target = [2, 5, 64][random(3)];
+            split[usize::from(trig)] += usize::from(chunks_match_serial(&text, trig, target));
+        }
+        assert!(split.iter().all(|&count| count > 500), "{split:?}");
+    }
+
+    #[cfg(feature = "parallel")]
+    #[test]
+    fn sparql_directives_start_with_a_keyword_and_its_separator() {
+        for (text, directive) in [
+            ("PREFIX :<a>", true),
+            ("prefix#\n:<a>", true),
+            ("BASE<a>", true),
+            ("VERSION '1'", true),
+            ("version#", true),
+            ("Version\"1\"", true),
+            ("version'1'", true),
+            // No prefix name, so this is an error for the parser.
+            ("PREFIX<a>", false),
+            ("base:s :p :o .", false),
+            ("BASE", false),
+            ("base\"a\"", false),
+            ("version:s :p :o .", false),
+            ("VERSION", false),
+            ("VERSION<a>", false),
+        ] {
+            assert_eq!(
+                is_sparql_directive_start(text.as_bytes(), 0),
+                directive,
+                "{text}"
+            );
+        }
+    }
+
+    #[cfg(feature = "parallel")]
+    #[test]
+    fn a_version_is_not_delimited() {
+        for text in ["VERSION \"1.2\" .", "version<a>", "Version <a> :s :p :o ."] {
+            assert_eq!(next_sparql_directive_end(text.as_bytes(), 0), None, "{text}");
+        }
+        // Both scanners must see the directive after a dot, even without a space.
+        for keyword in ["vERsIon'1.2'", "VERSION\"1.2\"", "Version# note\n'1.2'"] {
+            let change = format!("{keyword} PREFIX : <http://b/> :s :p :o .");
+            assert!(turtle_unit_end(change.as_bytes(), 0).is_none());
+            let joined = format!(":s :p :o .{change}");
+            assert!(next_terminator(joined.as_bytes(), 0).is_none());
+            assert!(!is_one_statement(joined.as_bytes()));
+            let block = format!("{SCOPE_HEADER}:x :p :o . {{ {change} }}");
+            assert!(trig_chunks(block.as_bytes(), None, 2).is_none());
+        }
+        assert_eq!(next_sparql_directive_end(b"BASE<version>", 0), Some(13));
+    }
+
+    #[cfg(feature = "parallel")]
+    #[test]
+    fn a_graph_label_is_one_token() {
+        for label in [
+            "<http://a/b.c>", "<>", "_:g", "_:g.1", ":", ":g", "x:g", "x.y:g.h:i", "x:a%20b", "x:\\,\\#a", "é:g",
+        ] {
+            for next in [" {", "{", "\n{", "# note\n{"] {
+                let text = format!("{label}{next}");
+                assert_eq!(scan_graph_label(text.as_bytes(), 0), Some(label.len()), "{text}");
+            }
+        }
+        for text in [
+            "", "<a", "<a b>{", "<<a>{", "<a{b>{", "<a\"b>{", "g{", "graph {", "_:g:h{", "_g{", ":g.{", ":g", ":g\\",
+            ":g\\,", "x\\,:g{", "_:g\\,{", "[]{", "1:g{", ":g+1{", ":s<p>[].<g>{", ":s\"o\"{", ":g,{", ":g;{",
+            ":g(){", ":g@en{", ":g}",
+        ] {
+            assert_eq!(scan_graph_label(text.as_bytes(), 0), None, "{text}");
+        }
+    }
+
+    /// Later chunks must see a directive that has no whitespace before or in it.
+    #[cfg(feature = "parallel")]
+    #[test]
+    fn directives_without_whitespace_reach_later_chunks() {
+        let rows = ":s x:p <o> .\n".repeat(40);
+        for change in [
+            "BASE<http://b/>",
+            "base# note\n<http://b/>",
+            "PREFIX# note\n: <http://b/>",
+            "@prefix:<http://b/>.@base<http://c/>.",
+            ":s x:p :o .@prefix : <http://b/> .",
+            ":s x:p <o>.@base <http://b/> .",
+            ":s x:p 1.PREFIX : <http://b/>",
+            ":s x:p \"o\"@en.Prefix : <http://b/>",
+            ":s x:p \"o\".BASE<http://b/>",
+            ":s x:p <o>.base <http://b/> :s x:p :o.",
+            // Not a directive.
+            ":s x:p :o.base .",
+            ":s x:p 1.5, 1.e3, :o.PREFIX.a .:s x:p :o .",
+        ] {
+            let header = "@prefix : <http://a/> .\n@prefix x: <http://x/> .\n@base <http://z/> .\n";
+            let text = format!("{header}{rows}{change}\n{rows}");
+            let mut dict = Dict::new();
+            let expected = parse_turtle(text.as_bytes(), None, &mut dict).unwrap();
+            let decode = |dict: &Dict, rows: &[[Id; 3]]| {
+                let terms = rows.iter().map(|row| row.map(|id| dict.term(id)));
+                terms.collect::<Vec<_>>()
+            };
+            for target in [2, 8] {
+                let (actual, rows) = parse_turtle_chunked(text.as_bytes(), None, target).unwrap();
+                assert_eq!(decode(&actual, &rows), decode(&dict, &expected), "{change:?}");
+                let trig = Graph::load_trig_chunked(&text, None, target).unwrap();
+                let serial = Graph::load_dataset_serial(&text, "trig", None).unwrap();
+                assert_eq!(canon_dataset(&trig), canon_dataset(&serial), "{change:?}");
+            }
         }
     }
 

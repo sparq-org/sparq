@@ -24,8 +24,8 @@ rustdoc-args = ["--cfg", "docsrs"]
 # off (e.g. for wasm, which has no threads by default) for a smaller, simpler build.
 default = ["parallel"]
 # `memchr` rides `parallel`: it is only used by the parallel Turtle terminator pre-scan
-# (T2), so the wasm build (which disables `parallel`) never links it.
-parallel = ["dep:rayon", "dep:memchr"]
+# (T2) and by `native-ttl`.
+parallel = ["dep:rayon", "dep:memchr", "native-ttl"]
 # Build only THREE permutation indexes (SPO, POS, OSP) instead of six. Every triple
 # pattern is still answered by one of them, but some merge joins fall back to hashing.
 # ~halves index memory (36 vs 72 B/triple) — for the memory-constrained browser target.
@@ -123,20 +123,14 @@ shared = []
 iri-fast = ["dep:oxiri"]
 # Shared SPARQL IRI()/URI() resolution, independent of the RDF parser features.
 iri-resolution = ["dep:oxiri", "dep:spargebra"]
-# sq-jocpn: a native, hand-rolled byte-level Turtle tokenizer/parser (`ttl` module)
-# that interns S/P/O directly into the `Dict`, replacing the oxttl per-chunk worker on the
-# serial Turtle path. OFF by default so the incumbent oxttl path stays the shipped behaviour and
-# the native parser can be A/B'd first; it must be a byte-identical drop-in (same triples, same
-# term canonicalisation, same accept/reject on the W3C TurtleTests) before any thought of
-# defaulting it on. Pulls `oxiri` for RFC-3987 base resolution + IRI validation IDENTICAL to
-# oxttl's (oxttl resolves through the same `oxiri` automaton) — so IRI resolution is byte-exact by
-# construction rather than a hand-rolled re-derivation. `oxiri` is already in-tree transitively via
-# oxttl, so naming it here adds no new compiled crate. The default / wasm build never references
-# any of this — sparq-core stays lean. See the `ttl` module.
+# The fast parser of Turtle and TriG in the `ttl` module. `parallel` turns it on, so native builds
+# have it. A document that it declines, such as one with a syntax error, goes to `oxttl` as before.
+# Browser builds leave it out, because it makes them larger. `oxiri` and `memchr` are there anyway,
+# through `oxttl`.
 native-ttl = ["ttl-reader"]
-# The module `ttl` alone, for a caller that reads Turtle into a `Dict` with choices of its own
-# (`ttl::parse_with`). The loaders of `Graph` stay as they are.
-ttl-reader = ["dep:oxiri"]
+# The same parser as the public module `ttl`, for a caller that reads Turtle into a `Dict` in its own
+# way (`ttl::parse_with`). It changes nothing in how a `Graph` loads.
+ttl-reader = ["dep:oxiri", "dep:memchr"]
 
 [dependencies]
 oxrdf.workspace = true

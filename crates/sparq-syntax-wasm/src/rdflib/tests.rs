@@ -32,7 +32,7 @@ fn show(table: &Table, term: u32) -> String {
 }
 
 fn statements(text: &str) -> Vec<String> {
-    let table = turtle(text, DOCUMENT).unwrap_or_else(|e| panic!("{e} in {text}"));
+    let table = turtle(text, DOCUMENT).unwrap_or_else(|| panic!("{text}"));
     let rows = table.statements();
     rows.chunks(3)
         .map(|row| {
@@ -200,10 +200,15 @@ fn what_is_not_strict_turtle_is_left_to_the_other_parser() {
         "<#a> <#b> \"x\"@en--ltr .",
         "<#a> <#b> <#c>",
         "@base <relative",
+        "<#a> <#b> <#c d> .",
+        r"<#a> <#b> <#c\u0020d> .",
+        "<#a> <#b> <#c{}> .",
+        "<#a> <#b> \"x\"^^<<#c>> .",
+        "VERSION \"1.2\"",
     ] {
-        assert!(turtle(text, DOCUMENT).is_err(), "{text}");
+        assert!(turtle(text, DOCUMENT).is_none(), "{text}");
     }
-    assert!(turtle("<a> <b> <c> .", "relative").is_err());
+    assert!(turtle("<a> <b> <c> .", "relative").is_none());
 }
 
 #[test]
@@ -228,5 +233,5 @@ fn references_are_joined_as_rdflib_joins_them() {
         "https://pod.example/a"
     );
     assert_eq!(join("a", "urn:x").unwrap(), "urn:x/a");
-    assert!(join("a", "nothing").is_err());
+    assert!(join("a", "nothing").is_none());
 }

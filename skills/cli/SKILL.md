@@ -25,6 +25,16 @@ cargo run --release -p sparq-cli -- \
 
 `format` is one of `turtle | ntriples | nquads | trig` (aliases: `n-triples`, `n-quads`, `application/trig`). `nquads`/`trig` are loaded as a dataset so `GRAPH {}` works. gzip, bzip2 and zstd inputs are detected by content, whatever the file is called, and streamed; a pipe (`/dev/stdin`) works too. An empty or cut-off file named `.gz`, `.bz2`, `.zst` or `.zstd` is an error, not an empty graph (`ingest` only reports where the stream ended, and exits 0); plain content under such a name loads with a warning on stderr. `reason`, `classify` and `query --reason` read uncompressed text only.
 
+On Unix with `mmap` and `parallel`, `query` tries chunks for regular uncompressed
+`ntriples` or `n-triples` files of at least 8 MiB with several Rayon threads. If the
+attempt declines, the streaming reader reports any error. One thread, compressed files,
+pipes and `/dev/stdin` use the reader directly. Redirected input starts at the current offset.
+Plain Turtle files of the same size can load in chunks on one thread.
+After any directives, each statement must fit on a line and the first must finish within
+the first 2 MiB. If the loader cannot verify the cuts or scope, it buffers the whole file.
+A line can fill an entire chunk or file. Two batches of partial dictionaries and rows can
+coexist with the graph. If the row reservation fails, the vector grows as needed.
+
 ## Key APIs (subcommands)
 
 All invoked as `sparq-cli <subcommand> <args...>`:

@@ -172,18 +172,10 @@ canon = ["dep:sparq-canon", "dep:getrandom02"]
 policy = ["dep:sparq-policy"]
 # Store.deriveForm uses the host JSON reader on wasm and serde_json natively.
 forms = ["dep:sparq-forms", "dep:serde_json", "dep:js-sys"]
-# sq-3ul2n.11 (#2752): route the wasm SERIAL Turtle path through sparq-core's
-# native byte-level Turtle parser (`native-ttl`, sq-jocpn) — the structural fix for the
-# sq-wrn61 single-thread Turtle gap. wasm has no threads, so the chunk-parallel Turtle
-# path that wins natively never runs here and the incumbent oxttl serial parser is the
-# whole load path — exactly the near-parity-vs-oxigraph-wasm Turtle axis the
-# cross-library compare flagged (research/gap-wasm-2026-07.md; ADVISORY until quiet-box
-# confirmed). The native parser is a validated byte-identical drop-in (native-vs-oxttl
-# differential + the W3C TurtleTests conformance ratchet: identical accept/reject +
-# resolved-term set; only anonymous blank-node labels differ). Pulls NO new external
-# crate (`oxiri` is already in-tree transitively via oxttl). OFF by default so the lean
-# `wasm_bundle_bytes` baseline is byte-identical; the published bundle (js `build:wasm`)
-# turns it on.
+# Read Turtle and TriG with the fast parser of `sparq-core`. It hands what it can't read to `oxttl`,
+# so the documents that load, their triples and the error messages stay the same, except for two
+# valid forms that `oxttl` refuses. OFF by default, because it makes the bundle larger. The
+# published bundle (js `build:wasm`) turns it on.
 native-ttl = ["sparq-core/native-ttl"]
 # sq-ixc3.19: expose the engine's STRUCTURED query plan (sparq-engine's
 # `explain_json::PlanNode` — the sq-u4lgr/#902 typed EXPLAIN tree) as the

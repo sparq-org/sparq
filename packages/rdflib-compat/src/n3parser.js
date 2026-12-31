@@ -25,12 +25,8 @@ SinkParser.prototype.loadBuf = function (buf) {
   const engine = isFresh(this) && typeof buf === 'string' ? current() : null
   // A character cut in half can't be handed over.
   if (engine && !/\p{Surrogate}/u.test(buf)) {
-    let table
-    try {
-      table = engine.turtleForRdflib(buf, this._thisDoc)
-    } catch {
-      // Not strict Turtle. If it isn't Notation3 either, the parser below says where.
-    }
+    // Without a table it isn't strict Turtle. If it isn't Notation3 either, the parser below says where.
+    const table = engine.turtleForRdflib(buf, this._thisDoc)
     if (table) {
       try {
         // Without collections, a list is written out while the statements around it are read.

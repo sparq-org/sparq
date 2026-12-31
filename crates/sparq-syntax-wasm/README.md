@@ -24,7 +24,7 @@ const table = turtleForRdflib('<#a> <#b> 1, (2 3) .', 'https://example.org/doc')
 ## ✨ Features
 
 - **One result for a whole document.** `turtleForRdflib(text, document)` reads strict Turtle 1.1, and
-  so N-Triples, the way rdflib.js does, and throws if the text is anything else. The result is a
+  so N-Triples, the way rdflib.js does, and returns nothing for any other text. The result is a
   `Table`: every term once, and the statements as numbers into it, in typed arrays and one string. A
   call across the border for each statement would cost more than reading it. `src/table.rs`
   describes the layout, and `readTable` in `packages/rdflib-compat/src/n3parser.js` shows how to

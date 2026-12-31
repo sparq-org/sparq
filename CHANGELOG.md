@@ -166,6 +166,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - **sparq-cli, sparq-server:** default builds read RDF/XML files. The streaming and external
   loaders of `sparq-core` read it too, where they took such a file for N-Triples.
+- **sparq-core and everything that loads Turtle:** the `native-ttl` parser is now part of the
+  `parallel` feature, so all default builds load Turtle several times faster on one thread. It
+  leaves a document that it does not read exactly as `oxttl` would to `oxttl`, which also reports
+  the errors (#2765). It reads two forms of RDF 1.2 that `oxttl` refuses: the reifier `~ []`, and a
+  long string as the object of a triple term or a reified triple.
+- **sparq-core:** `load_str_with_base`, `parse_to_triples_with_base` and `load_dataset_with_base` load
+  large Turtle, TriG and N-Quads documents on all threads, as the loaders without a base do (#3075).
+- **sparq-core and everything that loads TriG:** the `native-ttl` parser reads TriG too, and TriG with
+  many small graphs, or whose graphs end without a dot, is now loaded on all threads.
 - **sparq-cli:** `--shapes` reads files named `.rdf` and `.owl` as RDF/XML.
 - **sparq-cli:** `dump` exits 2 for an unknown option, and for one without an
   effect on the chosen format. It ignored them.
@@ -200,6 +209,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   anything is written, when the default graph is in memory over directory-backed named
   graphs, or when the request drops a graph name the dataset stores more than once.
 
+- **sparq-core:** N-Quads and TriG with many small named graphs load much faster on
+  several threads. Each graph was merged through tables of its own for every thread.
 - **sparq-core / sparq-engine:** while a committed journal frame is not fully applied,
   `Graph::check_writable`, `commit_txn_ops` and the update entry points return an error
   until the store is reopened, which recovers the frame. A caller that commits a frame
@@ -305,6 +316,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - **sparq-solid:** a very long list of triple patterns in a pod query is answered instead of
   overflowing the stack.
+
+- **@sparq-org/sparq:** the Turtle parser of the browser package accepts exactly what the other
+  builds accept. It took some documents that are not valid Turtle, and a comment that ended with a
+  carriage return hid the statement after it.
 
 - **sparq-solid (`trust-graph`):** a credential admitted for one resource grants access to that
   resource only, from its issue time on.

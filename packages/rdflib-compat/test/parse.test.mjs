@@ -25,7 +25,7 @@ function counting (run) {
   engine.use({
     turtleForRdflib (...args) {
       const table = wasm.turtleForRdflib(...args)
-      count++
+      if (table) count++
       return table
     }
   })

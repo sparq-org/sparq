@@ -344,22 +344,30 @@ Enable `overlay-deleted-projections` on `sparq-core` to cache on first use.
 pub fn load_str(text: &str, format: &str) -> Result<Graph, String>
 pub fn load_str_with_base(text: &str, format: &str, base: &str) -> Result<Graph, String>
 
-// With mmap, read a whole UTF-8 file. Same format aliases and folding of named
+// With mmap, load a UTF-8 file. Same format aliases and folding of named
 // graphs as load_str. Invalid UTF-8 and RDF return std::io::ErrorKind::InvalidData.
-// On Unix with parallel enabled, large regular files can be read in parallel.
+// On Unix with mmap and parallel, regular files of at least 8 MiB can load in chunks.
+// N-Triples works on any number of threads. Turtle requires one thread and
+// one statement per line after any leading directives. The first Turtle statement must end
+// within the first 2 MiB. Other layouts, VERSION directives and invalid input
+// fall back to buffering the whole file. Each line is held in full, so a
+// file without newlines is one chunk. Two batches of partial dictionaries and rows can
+// coexist with the growing graph. If the row reservation fails, the vector grows as needed.
 pub fn load_file(path: impl AsRef<std::path::Path>, format: &str) -> std::io::Result<Graph>
 
-// Dataset load (N-Quads / TriG) preserving NAMED GRAPHS as separate sub-graphs
-// (so `GRAPH ?g {…}` works). Other formats defer to load_str. In-memory only.
-// N-Quads is parallel-chunked (per-graph routing + sharded-dict merge) when the
-// `parallel` feature is on (default native); TriG uses the serial path. Named
-// graphs come out in first-occurrence document order (deterministic).
+// Try only the chunks, leaving the cursor unchanged. None means an ineligible file,
+// a nonzero offset, invalid input, a read error or a change in length, mtime or ctime.
+// On None, load_reader_parallel can stream N-Triples and report any error.
+pub fn load_file_in_chunks(file: &std::fs::File, format: &str) -> Option<Graph>
+
+// Dataset load preserves named graphs in first-occurrence order. With parallel,
+// N-Quads and eligible TriG documents can split into chunks. Turtle and TriG with
+// VERSION directives and TriG with compound graph labels use the serial parser.
 pub fn load_dataset(text: &str, format: &str) -> Result<Graph, String>
 
 // sq-tonhr.2 — load_dataset with a base IRI for the document's relative
 // IRIs (the DATASET companion to load_str_with_base): named graphs preserved,
-// SERIAL parse (base-relative docs are small — manifests, W3C test actions; the
-// rdf-trig conformance lane drives this). N-Quads has no relative IRIs (base
+// parsed in chunks like load_dataset. N-Quads has no relative IRIs (base
 // ignored); non-dataset formats defer to load_str_with_base.
 pub fn load_dataset_with_base(text: &str, format: &str, base: &str) -> Result<Graph, String>
 
@@ -393,31 +401,23 @@ pub fn load_reader_parallel<R: std::io::Read + Send>(reader: R, format: &str) ->
 // deterministic generator, so a malformed IRI can never be wrong-accepted into the store.
 // The `oxiri` dep is already in-tree (via oxttl), so the feature adds zero new compilation.
 
-// sq-jocpn — the OPT-IN `native-ttl` feature on `sparq-core` (OFF by default) swaps the
-// oxttl Turtle path for a hand-rolled byte-level tokenizer/parser (`sparq_core`'s `ttl` module) that
-// interns S/P/O directly into the Dict — the Turtle analogue of the byte-level N-Triples parser. It
-// handles the FULL Turtle grammar (prefixes/@base, collections `()`, blank-node property lists `[]`,
-// predicate-object lists `; ,`, `a`, numeric/boolean/triple-quoted literals, escapes) PLUS the RDF
-// 1.2 surface the workspace oxttl enables (reifiers `<< … >>`, triple terms `<<( … )>>`, `~` and
-// `{| … |}` annotations, all desugared to `rdf:reifies`). It is a BYTE-IDENTICAL drop-in: IRI base
-// resolution delegates to the same `oxiri` automaton oxttl uses, so resolved terms match exactly,
-// and it passes an IDENTICAL pass/fail set on the whole W3C rdf-turtle suite. Correctness is pinned
-// by (a) a native-vs-oxttl DIFFERENTIAL over many constructs + malformed-input parity (both must
-// Err), and (b) the conformance ratchet run with `--features sparq-core/native-ttl`
-// (`sparq-conformance`'s `native-ttl-suite`). Only anonymous blank-node labels differ (as between
-// two oxttl runs), so comparisons are blank-node-isomorphic. It is opt-in so it can be A/B'd against
-// oxttl before any thought of defaulting on; on a quiet box the native single-thread parse is
-// meaningfully faster (it removes oxttl's tokenizer/state-machine, ~53% of the incumbent parse per
-// the sq-wrn61 profile). Reproduce: `cargo test -p sparq-core --features native-ttl`.
+// Turtle and TriG are read by the parser of `sparq_core`'s `ttl` module, which interns each term
+// straight from the document. It hands every document that it can't read to `oxttl`, such as one with a
+// syntax error. So the documents that load, their triples and the error messages are those of
+// `oxttl`, except that it reads the reifier `~ []` and long strings in triple terms and reified
+// triples, which are valid and which `oxttl` refuses. Anonymous blank nodes get random labels, as
+// from `oxttl`. The `parallel` feature turns the parser on. A build without it, such as one for the
+// browser, uses only `oxttl` unless it has the `native-ttl` feature. The published browser package
+// has it.
 //
-// The feature `ttl-reader` (part of `native-ttl`) makes the parser available as `sparq_core::ttl`
-// and leaves the loaders of `Graph` alone. `parse_with` asks a `Host` for what the grammar doesn't
-// settle: `resolve`/`set_base`, `prefix` and `undeclared_prefix`, `number`, `boolean`, `language`,
-// `list` (with `LISTS = true` no rdf:first/rdf:rest triples are made) and `anonymous` (the name of
-// a `[]` at a byte offset). `OBJECTS_FIRST` reads all objects before the triples about them,
-// `RDF_12 = false` accepts Turtle 1.1 only. `crates/sparq-syntax-wasm/src/rdflib.rs` is an example.
-pub fn ttl::parse(bytes: &[u8], base: Option<&str>, dict: &mut Dict) -> Result<Vec<[Id; 3]>, String>
-pub fn ttl::parse_with<H: ttl::Host>(bytes: &[u8], host: &mut H, dict: &mut Dict) -> Result<Vec<[Id; 3]>, String>
+// The feature `ttl-reader` makes the parser available as `sparq_core::ttl` and changes nothing in how
+// a `Graph` loads. `parse_with` asks a `Host` for what the grammar doesn't settle: `resolve`,
+// `set_base`, `allows` and `is_open` (which names with a prefix to check), `prefix`, `number`, `boolean`, `language`, `list` (with
+// `LISTS = true` there are no rdf:first/rdf:rest triples) and `anonymous` (the node for a `[` at a
+// byte). `OBJECTS_FIRST` reads all objects before the triples about them, `RDF_12 = false` accepts
+// Turtle 1.1 only. `None` declines the document: it is invalid, or has one of the rare forms that
+// `oxttl` reads. `crates/sparq-syntax-wasm/src/rdflib.rs` is an example.
+pub fn ttl::parse_with<'a, H: ttl::Host>(document: &'a str, prefixes: &[(&'a str, &str)], host: &mut H, dict: &mut Dict, rows: &mut Vec<[Id; 3]>) -> Option<()>
 
 // Parse WITHOUT building indexes — the seam reasoning/transform hooks use.
 pub fn parse_to_triples(text: &str, format: &str) -> Result<(Dict, Vec<[Id; 3]>), String>
@@ -560,7 +560,9 @@ pub fn split_extension(path: &str) -> (&str, Option<Codec>)               // "a.
 
 // READ: the codec is detected by content. `open` also takes `zstd --long` frames, and reports
 // an empty or cut-off file as truncated when its name says it is compressed.
+// `from_open_file` reads an open file, such as standard input, from its position.
 pub fn open(path: impl AsRef<Path>) -> io::Result<Reader<File>>
+pub fn from_open_file(file: File) -> io::Result<Reader<File>>
 impl<R: Read> Reader<R> { pub fn new(inner: R) -> io::Result<Self>; pub fn codec(&self) -> Option<Codec> }
 
 // WRITE: `None` passes bytes through. `finish` writes the trailer.
