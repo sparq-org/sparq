@@ -447,6 +447,11 @@ Only container images were published. Use 0.2.1.
 
 - **sparq-lws-core (`odrl-authz`):** an attached policy that prohibits reading a document also closes its old versions and its
   trashed copy.
+- **sparq-lws-crypt:** the AWS provider asks the address in
+  `AWS_CONTAINER_CREDENTIALS_RELATIVE_URI` if a full address is set too, as AWS's own tools do. The
+  Azure provider asks again, instead of failing, while the instance metadata service is updated.
+  AWS credentials that end on a day that doesn't exist, such as 30 February, are used once and not
+  kept.
 
 - **sparq-zk-answers:** a sorted range opening that fixes or bounds the object now returns `Rejection::IndexedRangeObjectKeys`
   before compilation, because its circuit can be too large to prove reliably (#7995).

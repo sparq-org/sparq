@@ -350,6 +350,8 @@ async fn a_dropped_provider_stops_renewing_and_holds_nothing() {
         .await
         .unwrap();
     assert!(service.holds(1));
+    let shown = format!("{provider:?}");
+    assert_eq!(shown, "AttestedKeyProvider([REDACTED])");
     drop(provider);
     sleep(LIFETIME * 2).await;
     assert_eq!(service.attempts(), 1);
@@ -365,4 +367,50 @@ fn evidence_is_redacted_and_every_request_has_its_own_nonce() {
     let second = EvidenceRequest::new().unwrap();
     assert_ne!(first.nonce, second.nonce);
     assert_eq!((first.public_key, first.audience), (None, None));
+}
+
+/// Servers that were started together, or refused together, don't come back together.
+#[tokio::test(start_paused = true)]
+async fn renewals_and_retries_are_spread() {
+    let spread = |share: &dyn Fn() -> f64, from: f64, to: f64| {
+        let shares: Vec<f64> = (0..200).map(|_| share()).collect();
+        let slack = (to - from) / 100.0;
+        for share in &shares {
+            assert!((from - slack..=to + slack).contains(share), "{share}");
+        }
+        let edge = (to - from) / 5.0;
+        assert!(shares.iter().any(|share| *share < from + edge));
+        assert!(shares.iter().any(|share| *share > to - edge));
+    };
+    let mut renewals = Vec::new();
+    let release = release(&Arc::new(Service::default()));
+    for _ in 0..200 {
+        let started = Instant::now();
+        let (_, renew_at) = establish(&release, &AttestedOptions::default())
+            .await
+            .unwrap();
+        renewals.push((renew_at - started).as_secs_f64() / LIFETIME.as_secs_f64());
+    }
+    let renewals = std::cell::RefCell::new(renewals.into_iter());
+    spread(&|| renewals.borrow_mut().next().unwrap(), 0.75, 0.85);
+    for (error, failures, longest) in [
+        (Error::AttestationUnavailable, 1, FIRST_RETRY),
+        (Error::AttestationUnavailable, 4, FIRST_RETRY * 8),
+        (Error::AttestationUnavailable, 100, LONGEST_RETRY),
+        (Error::ReleaseDenied, 1, LONGEST_RETRY),
+    ] {
+        let share = || retry_delay(error, failures).as_secs_f64() / longest.as_secs_f64();
+        spread(&share, 0.5, 1.0);
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_very_short_grant_is_renewed_once_a_second() {
+    let service = Arc::new(Service::default());
+    let mut release = release(&service);
+    release.lifetime = Duration::from_millis(20);
+    let _provider = AttestedKeyProvider::connect(release).await.unwrap();
+    sleep(FIRST_RETRY * 10 + FIRST_RETRY / 2).await;
+    // The connection, the renewal right after it, and one in each second.
+    assert_eq!(service.attempts(), 12);
 }

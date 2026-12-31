@@ -101,7 +101,7 @@ async fn redirects_are_returned_and_never_followed() {
 
 #[tokio::test]
 async fn response_bodies_are_capped() {
-    for (length, accepted) in [(MAX_RESPONSE_BYTES, true), (MAX_RESPONSE_BYTES + 1, false)] {
+    for (length, accepted) in [(65_536, true), (65_537, false)] {
         // No content-length: the limit has to hold for a body of unknown size.
         let (origin, _) = serve(move |_| {
             let mut response = b"HTTP/1.1 200 OK\r\nconnection: close\r\n\r\n".to_vec();
@@ -230,4 +230,14 @@ fn request_diagnostics_show_only_the_method_and_origin() {
     for hidden in ["credentials", "secret", "plaintext"] {
         assert!(!rendered.contains(hidden), "{}", rendered);
     }
+}
+
+#[test]
+fn response_diagnostics_show_only_the_status() {
+    let response = HttpResponse {
+        status: 403,
+        body: Zeroizing::new(b"secret".to_vec()),
+    };
+    assert_eq!(format!("{response:?}"), "HttpResponse { status: 403, .. }");
+    assert_eq!(format!("{:?}", transport()), "ReqwestTransport");
 }
