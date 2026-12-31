@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- **sparq-prov:** with a clock, `prov_from_proof` puts `prov:generatedAtTime` on each fact that a
+  rule generated. Before, it stood on the rule's activity, which made that activity a
+  `prov:Entity` as well, and PROV allows nothing to be both.
+
 ## [0.2.1] - 2026-12-31
 
 0.2.0 was tagged, but its release build stopped, because the native Solid server did not
