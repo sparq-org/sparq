@@ -92,6 +92,7 @@ async fn step(c: &EmbeddedSparqClient, rng: &mut Rng, i: usize) {
                 trashed_at: std::time::UNIX_EPOCH,
                 deleted_by: None,
                 deleter_could_read: true,
+                rules: None,
             };
             drop(c.move_to_trash(doc, Some(ROOT), &trash, fields).await);
         }

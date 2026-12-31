@@ -51,8 +51,12 @@ pub mod http;
 #[cfg(feature = "jsonld")]
 pub use jsonld::JsonLdDocuments;
 #[cfg(feature = "server")]
+mod partial;
+#[cfg(feature = "server")]
 mod small_query;
 
+#[cfg(feature = "server")]
+mod graph_reads;
 #[cfg(feature = "server")]
 mod slow_query;
 

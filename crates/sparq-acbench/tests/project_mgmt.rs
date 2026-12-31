@@ -17,6 +17,7 @@ use sparq_acbench::project_mgmt::ChurnStep;
 fn project_mgmt_types_accessible() {
     let step = ChurnStep {
         description: "scaffold compile check".to_string(),
+        writes: vec![],
         delta_add: vec![],
         delta_remove: vec![],
         expected_deltas: vec![],
@@ -60,8 +61,8 @@ fn generate_u2_all_except_expressibility() {
 
 /// All-except intents carry expressibility-matrix entries for WAC, ACP, and ODRL.
 ///
-/// WAC entry must be Expansion or Unsupported (never Native — WAC has no deny).
-/// ACP entry must be Native (acp:deny is native for all-except).
+/// WAC entry must be Unsupported (WAC has no deny).
+/// ACP entry must be Native (`acp:noneOf` leaves the excluded agents out).
 /// ODRL entry must be Native (Prohibition is native for all-except).
 #[test]
 fn all_except_intents_have_per_model_expressibility_entries() {
@@ -104,18 +105,18 @@ fn all_except_intents_have_per_model_expressibility_entries() {
             "AllExcept intent {ae_idx} must have an ODRL expressibility entry"
         );
 
-        // WAC: AllExcept → no deny → must be Expansion or Unsupported, never Native.
-        let wac_expr = &wac_entry.unwrap().1.expressibility;
-        assert!(
-            matches!(wac_expr, Expressibility::Expansion(_) | Expressibility::Unsupported),
-            "WAC AllExcept expressibility must be Expansion or Unsupported, got {wac_expr:?}"
+        // WAC has no deny, so nothing is compiled for it.
+        assert_eq!(
+            wac_entry.unwrap().1.expressibility,
+            Expressibility::Unsupported
         );
+        assert!(ds.wac_policy[ae_idx].nquads.is_empty());
 
-        // ACP: acp:deny handles AllExcept natively.
+        // ACP: `acp:noneOf` leaves the excluded agents out.
         assert_eq!(
             acp_entry.unwrap().1.expressibility,
             Expressibility::Native,
-            "ACP AllExcept expressibility must be Native (acp:deny)"
+            "ACP AllExcept expressibility must be Native (acp:noneOf)"
         );
 
         // ODRL: Prohibition handles AllExcept natively.
@@ -435,9 +436,9 @@ fn expected_decisions_consistent_with_oracle() {
 
     for ed in &ds.expected_decisions {
         let oracle_decision = match ed.model {
-            AcModel::Wac => oracle_wac(&ed.request, &ds.intents),
-            AcModel::Acp => oracle_acp(&ed.request, &ds.intents),
-            AcModel::Odrl => oracle_odrl(&ed.request, &ds.intents),
+            AcModel::Wac => oracle_wac(&ed.request, &ds.intents, &ds.group_memberships),
+            AcModel::Acp => oracle_acp(&ed.request, &ds.intents, &ds.group_memberships),
+            AcModel::Odrl => oracle_odrl(&ed.request, &ds.intents, &ds.group_memberships),
         };
         assert_eq!(
             oracle_decision, ed.decision,

@@ -100,8 +100,8 @@ const ok   = Validator.conforms(dataTurtle, shapesTurtle, "turtle", /* violation
 
 - **Status** — this crate delivers the wasm portability, the `Validator` entry
   points, the `shacl-af` opt-in, and a headless `wasm-pack test --node` smoke suite.
-  The npm wrapper packaging and Pages deploy wiring are tracked separately (the
-  `/surface/shacl` page bead sq-egy6 and the Pages workflow).
+  It is not on npm. `@sparq-org/sparq` and the site's `/surface/shacl` page run the same
+  validator from the `shacl` feature of [`sparq-wasm`](../sparq-wasm/README.md).
 - **Contribute** — [`AGENTS.md`](../../AGENTS.md).
 
 ## License

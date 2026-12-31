@@ -1,6 +1,4 @@
 #!/usr/bin/env python3
-# [OPUS-4.8] written while Fable 5 unavailable — re-review when Fable returns.
-#
 # sq-1s2.1.2: Comprehensive SPARQL ZK gate-cost benchmark CATALOG generator.
 #
 # Builds bench/zk-compose/sparql_feature_catalog.json — a coverage map AND an
@@ -55,9 +53,11 @@
 # input, never a claim of unbounded closure.
 #
 # It does NOT require live `bb`/`nargo`: every number comes off the committed
-# snapshot, so the harness is deterministic and non-flaky (CI-safe). To refresh
-# the underlying gate counts, re-run bench/zk-compose/scripts/gate_counts.sh and
-# re-baseline the snapshot; this generator then re-joins the new numbers.
+# snapshot, so the harness is deterministic and non-flaky (CI-safe).
+#
+# bench/zk-compose/scripts/gate_files.py calls this module and writes the file and the
+# website's copy, with every other file that is built from the snapshot. Use that one
+# after a change.
 #
 # NOTHING here is a soundness or privacy guarantee: the ZK estate is internally
 # re-audited but NOT externally audited (sq-qhy4), the composition verifier is
@@ -66,8 +66,7 @@
 # "a circuit member exists and dispatch binds it", never "proved secure".
 #
 # Usage:
-#   bench/zk-compose/scripts/sparql_catalog.py \
-#       > bench/zk-compose/sparql_feature_catalog.json
+#   bench/zk-compose/scripts/sparql_catalog.py            # to stdout
 #   bench/zk-compose/scripts/sparql_catalog.py --check
 #
 # `--check` re-generates in memory and fails (exit 1) unless the committed JSON is
@@ -319,9 +318,10 @@ CATALOG: list[dict] = [
             "hookable domain is strict XSD-canonical `Z`-timezoned lexicals ONLY, so a bare "
             "(un-timezoned) or non-`Z`-offset operand is REJECTED fail-closed rather than "
             "compared — the §13.2 indeterminacy rule, matching the engine's own residual partial "
-            "order (sq-2k5py); (3) the composition path is the value lane's usual audit-gated "
-            "one (host commit-pipeline integration sq-j506, verify_manifest dispatch design bead "
-            "6). Timezone normalisation and the indeterminate-comparison case, previously "
+            "order (sq-2k5py); (3) a proof needs the opt-in `dual-leaf` method. The V2 commitment "
+            "and its dispatch exist, and `live_v2_datetime_filter_verifies_end_to_end` covers "
+            "them, but no general builder fills in the component witnesses of the V2 scan and "
+            "join, and those two are compiled for one size each. Timezone normalisation and the indeterminate-comparison case, previously "
             "'unspecified for the ZK lane', are now PINNED by §13.2/§13.4 — the two documented "
             "widenings (offset normalisation; bare lexicals as a disjoint sub-lane) are recorded "
             "in §13.6 and deliberately NOT in this slice. Splitting this row so the landed "
@@ -733,7 +733,7 @@ def build_catalog(snapshot: dict) -> dict:
 
     return {
         "_comment": (
-            "[OPUS-4.8] sq-1s2.1.2 comprehensive SPARQL ZK gate-cost catalog. A "
+            "sq-1s2.1.2 comprehensive SPARQL ZK gate-cost catalog. A "
             "COVERAGE MAP (which circuit member each SPARQL 1.1 feature compiles to, "
             "or null for a gap) AND an OPTIMISATION-TARGET LIST (per-member bb-gates "
             "circuit_size, with the blake3-bound filter_* family flagged HIGH_GATE_* "
@@ -746,7 +746,7 @@ def build_catalog(snapshot: dict) -> dict:
             "verifier-side or accepted-under-a-BOUNDED-statement = partial, "
             "rejected-fail-closed = gap — NOT whether a "
             "desugared form merely compiles (sq-3kd2g.11 fixes the §1 Q13/Q14 drift). "
-            "Regenerate with bench/zk-compose/scripts/sparql_catalog.py (--check "
+            "Regenerate with bench/zk-compose/scripts/gate_files.py (--check "
             "asserts the committed copy is byte-identical); gated by "
             "crates/sparq-zk-compose/tests/sparql_catalog.rs. Design: "
             "research/zk-field-native-encoding.md §6 (PR #765) + "
@@ -893,7 +893,7 @@ def check() -> int:
     if got != want:
         errors.append(
             f"{CATALOG_JSON} is NOT what the generator produces — regenerate with:\n"
-            "  bench/zk-compose/scripts/sparql_catalog.py > bench/zk-compose/sparql_feature_catalog.json"
+            "  python3 bench/zk-compose/scripts/gate_files.py"
         )
     # Check the COMMITTED bytes, not just the freshly-built ones: that is what the
     # Rust guard and the site consume.

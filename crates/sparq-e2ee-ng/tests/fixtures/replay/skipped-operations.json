@@ -1,0 +1,56 @@
+{
+  "id": "replay/skipped-operations",
+  "requirements": ["ED-2", "ED-3", "ED-5"],
+  "why": "Four commits by Alice count, but what they name cannot be used: text is not an envelope, late is one for epoch 7, elsewhere one for another dataset, and odd is an object that was sealed as a snapshot, so that its blocks do not open as an operation. They are skipped and reported. a2 builds on all of them and has its effect.",
+  "epochs": {"e0": {"epoch": 0, "publishers": ["alice"]}},
+  "commits": {
+    "text": {"by": "alice", "in": "e0", "parents": [], "clock": 1, "operation": "INSERT DATA { <http://e/s1> <http://e/p> 1 }"},
+    "late": {
+      "by": "alice", "in": "e0", "parents": [], "clock": 1,
+      "deltas": [{
+        "epoch": "7",
+        "origin": "Yg", "sequence": "1", "basis": {"clock": {}, "cloud": []},
+        "adds": [{"quad": "<http://e/s2> <http://e/p> \"1\" .", "dot": ["Yg", "1"]}],
+        "removes": []
+      }]
+    },
+    "elsewhere": {
+      "by": "alice", "in": "e0", "parents": [], "clock": 1,
+      "deltas": [{
+        "dataset": "https://ex.test/datasets/team",
+        "origin": "Yw", "sequence": "1", "basis": {"clock": {}, "cloud": []},
+        "adds": [{"quad": "<http://e/s3> <http://e/p> \"1\" .", "dot": ["Yw", "1"]}],
+        "removes": []
+      }]
+    },
+    "odd": {
+      "by": "alice", "in": "e0", "parents": [], "clock": 1, "operationSealedAs": "snapshot",
+      "deltas": [{
+        "origin": "ZA", "sequence": "1", "basis": {"clock": {}, "cloud": []},
+        "adds": [{"quad": "<http://e/s4> <http://e/p> \"1\" .", "dot": ["ZA", "1"]}],
+        "removes": []
+      }]
+    },
+    "a2": {
+      "by": "alice", "in": "e0", "parents": ["text", "late", "elsewhere", "odd"], "clock": 2,
+      "deltas": [{
+        "origin": "YQ", "sequence": "1", "basis": {"clock": {}, "cloud": []},
+        "adds": [{"quad": "<http://e/s5> <http://e/p> \"1\" .", "dot": ["YQ", "1"]}],
+        "removes": []
+      }]
+    }
+  },
+  "steps": [
+    {
+      "everyOrder": {
+        "access": ["e0"],
+        "of": ["text", "late", "elsewhere", "odd", "a2"],
+        "counts": ["text", "late", "elsewhere", "odd", "a2"],
+        "skipped": ["text", "late", "elsewhere", "odd"],
+        "epoch": 0,
+        "frontier": ["a2"],
+        "store": {"<http://e/s5> <http://e/p> \"1\" .": [["YQ", "1"]]}
+      }
+    }
+  ]
+}

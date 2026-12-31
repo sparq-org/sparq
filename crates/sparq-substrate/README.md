@@ -60,7 +60,7 @@ Validation scans lexicals on decode. Cached values avoid per-row parsing. [Numer
   core numeric cache, sq-9781x). `Num::f32`/`Dec::f32` are the `xs:float` promotion — ONE
   correctly-rounded conversion, never f64-then-narrow (#3796). `Num::cmp_relational` is the
   XPath relational compare (`<`/`>`; NaN → `None`), vs `cmp_total` (`ORDER BY`). sq-v5evr
-- **`join`** — the four id-tuple join kernels over `&[Row]` slices: `merge_join` (sorted, checks completed groups by default and retains only complete groups if `Budget::poll_within_group` enables extra cancellation checks),
+- **`join`** — the four id-tuple join kernels over `&[Row]` slices: `merge_join` (sorted, checks completed groups by default, retains only complete groups if `Budget::poll_within_group` enables extra cancellation checks, and asks `Budget::refuses` before it expands a large group of known size),
   `build_table` / `build_partitioned` / `probe_emit` / `probe_gather_indices` / `hash_probe_serial`
   (hash, `JoinTable` type alias backed by `hashbrown::HashMap<Key, Posting, FxBuildHasher>`,
   single-hash probe + batch-reserve), `bind_combine` (indexed groups) / `bind_combine_rows`
@@ -110,7 +110,7 @@ the engine's FILTER / BIND / ORDER BY and join hot loops identical to pre-move c
 
 - `research/shared-eval-substrate.md` — the design record: what is shareable vs
   engine-private, the options considered, and the layered perf-neutrality proof.
-- `research/mechanized-proof-program.md` — the `compare` Kani harnesses' proof program (B-1).
+- `research/mechanized-proof-program.md` — the proof program of the `compare` (B-1) and merge-join (B-3) Kani harnesses.
 - `crates/sparq-core` — the storage substrate this crate's `Id` / dictionary types come from.
 - `crates/sparq-engine` — the consumer that keeps its planner private and calls the shared
   numeric + join kernels through a thin `Bindings`-side adapter.

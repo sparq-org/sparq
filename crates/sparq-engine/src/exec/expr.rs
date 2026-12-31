@@ -525,6 +525,7 @@ fn apply_filter_scalar_block(
     // Pre-resolve Variable → column index once before the row loop. sq-7d3dj.4.
     #[cfg_attr(not(feature = "id-filter-fastpath"), allow(unused_mut))]
     let mut compiled = compile_expr(expr, b, local);
+    let cost = budget::rows_for_expressions([expr]);
     // (sq-7d3dj.30.11) Rewrite eligible `=` nodes into the id-level fast path using the
     // non-literal columns the FILTER dispatch computed for THIS operator (empty for every other
     // caller → no-op). Done ONCE, before the row loop; rayon workers see the rewritten program.
@@ -554,6 +555,7 @@ fn apply_filter_scalar_block(
             .par_iter()
             .enumerate()
             .map_init(|| state.enter(), |_, (i, row)| {
+                budget::check_rows(cost)?;
                 let _row = RowIndex::enter(i);
                 Ok(effective_boolean(&eval_scalar(graph, local, b, row, &compiled)?, local.ebv_semantics))
             })
@@ -562,6 +564,7 @@ fn apply_filter_scalar_block(
     } else {
         let mut keep = Vec::with_capacity(b.rows.len());
         for (i, row) in b.rows.iter().enumerate() {
+            budget::check_rows(cost)?;
             let _row = RowIndex::enter(i);
             keep.push(effective_boolean(&eval_scalar(graph, local, b, row, &compiled)?, local.ebv_semantics));
         }
@@ -571,6 +574,7 @@ fn apply_filter_scalar_block(
     let keep: Vec<bool> = {
         let mut keep = Vec::with_capacity(b.rows.len());
         for (i, row) in b.rows.iter().enumerate() {
+            budget::check_rows(cost)?;
             let _row = RowIndex::enter(i);
             keep.push(effective_boolean(&eval_scalar(graph, local, b, row, &compiled)?, local.ebv_semantics));
         }

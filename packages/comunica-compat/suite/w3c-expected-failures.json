@@ -1,0 +1,25 @@
+{
+  "skipped": {
+    "entailment": "The engine only answers from the triples that are there. Comunica does the same.",
+    "protocol": "Tests of an HTTP server, which this package doesn't have.",
+    "http-rdf-update": "Tests of an HTTP server, which this package doesn't have.",
+    "service-description": "Tests of an HTTP server, which this package doesn't have."
+  },
+  "failures": [
+    {
+      "reason": "The parser drops GRAPH around a group without patterns, so the query no longer asks which graphs there are. Comunica uses the same parser and fails these too.",
+      "tests": [
+        "http://www.w3.org/2001/sw/DataAccess/tests/data-r2/graph/manifest#graph-empty",
+        "http://www.w3.org/2001/sw/DataAccess/tests/data-r2/graph/manifest#graph-not-exist",
+        "http://www.w3.org/2009/sparql/docs/tests/data-sparql11/aggregates/manifest#agg-empty-group-count-graph",
+        "http://www.w3.org/2009/sparql/docs/tests/data-sparql11/bindings/manifest#graph"
+      ]
+    },
+    {
+      "reason": "Finding F17 of the engine (crates/sparq-conformance/FINDINGS.md): it takes the boolean value of an ill-formed boolean and of a string with a language as SPARQL 1.1 says, and SPARQL 1.2 changed that.",
+      "tests": [
+        "https://w3c.github.io/rdf-tests/sparql/sparql12/expression/manifest#not-not"
+      ]
+    }
+  ]
+}

@@ -3,14 +3,14 @@
 //
 // Content grounded in the real estate:
 //   crates/sparq-kb              — ontology + SHACL + ingest + sparq-pkg-nl
-//   .github/workflows/pkg-ingest.yml — per-merge CI ingest
+//   .github/workflows/pkg-ingest.yml — post-merge CI ingest
 //   bench/pkg-dogfood/RESULTS.md — the sanctioned measured numbers
 //   research/dogfooding-sparq-knowledge-graph.md — design record
 //   research/research-kb-program.md             — literature pipeline design
 //
 // Honest treatment: the ~30× cost ratio is cited from the one measured run
 // (N=30, directional, non-canonical work-box). Machine-tier limits, uncalibrated
-// confidence, and the not-yet-run live pilot are all stated up front.
+// confidence, and the dry-run pilot are all stated up front.
 
 import type { Metadata } from "next";
 import Link from "next/link";
@@ -89,14 +89,13 @@ export default function DogfoodingPage() {
       <section className="measure space-y-3 text-sm text-muted-foreground">
         <p>
           sparq&rsquo;s own working knowledge &mdash; research findings, task backlog,
-          skill surfaces, and literature &mdash; lives as an RDF graph queried by sparq
-          itself. Every committed fact carries a{" "}
+          skill surfaces, and literature references &mdash; lives as an RDF graph queried by sparq
+          itself. The SHACL gate requires each finding to cite a source via{" "}
           <code className="rounded bg-muted px-1 py-0.5 font-mono text-xs text-foreground">
             prov:wasDerivedFrom
           </code>{" "}
-          lineage and passes a SHACL gate before it enters the store. A cheap Haiku
-          sub-agent answers project-knowledge questions via SPARQL so the expensive
-          orchestrator only reads the answer, not the corpus.
+          before the graph passes validation. A sub-agent answers project-knowledge
+          questions via SPARQL so the orchestrator only needs to read the answer.
         </p>
         <p>
           This page explains the loop concretely: what goes in, how it is stored, how it
@@ -120,10 +119,10 @@ export default function DogfoodingPage() {
           <code className="rounded bg-muted px-1 py-0.5 font-mono text-xs text-foreground">
             crates/sparq-kb
           </code>{" "}
-          follows a reuse-first design: almost no net-new terms are minted. Standard
-          vocabularies cover each concern.
+          combines standard vocabularies with project-specific terms for findings,
+          tasks, crates and conformance suites.
         </p>
-        <div className="grid gap-3 sm:grid-cols-2">
+        <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
           {[
             {
               vocab: "PROV-O",
@@ -131,7 +130,7 @@ export default function DogfoodingPage() {
             },
             {
               vocab: "SKOS",
-              role: "concepts, algorithms, and techniques with typed relations (extends / usesMethodIn / supersedes)",
+              role: "concepts and concept schemes for techniques and task statuses",
             },
             {
               vocab: "DCAT + FaBiO + DC",
@@ -147,7 +146,7 @@ export default function DogfoodingPage() {
             },
             {
               vocab: "schema.org",
-              role: "fills remaining gaps; the top-level type for agent knowledge-management",
+              role: "tasks are actions and crates are software source code",
             },
           ].map(({ vocab, role }) => (
             <div
@@ -167,7 +166,7 @@ export default function DogfoodingPage() {
           ))}
         </div>
         <p className="text-xs text-muted-foreground">
-          Only four terms are genuinely net-new:{" "}
+          Project-specific terms include{" "}
           <code className="font-mono">pkg:exploredStatus</code>,{" "}
           <code className="font-mono">pkg:followUpPriority</code>,{" "}
           <code className="font-mono">pkg:confidence</code>, and{" "}
@@ -194,7 +193,7 @@ export default function DogfoodingPage() {
           <BookOpen className="size-4 text-primary" aria-hidden />
           <h2 className="text-lg font-semibold">What gets captured</h2>
         </div>
-        <div className="grid gap-4 sm:grid-cols-3">
+        <div className="grid grid-cols-1 gap-4 sm:grid-cols-3">
           <Card>
             <CardHeader className="pb-2">
               <CardTitle className="text-base">Tasks &amp; backlog</CardTitle>
@@ -211,13 +210,12 @@ export default function DogfoodingPage() {
               <CardTitle className="text-base">Skills &amp; techniques</CardTitle>
             </CardHeader>
             <CardContent className="text-sm text-muted-foreground">
-              Each{" "}
+              The ingest script reads selected{" "}
               <code className="font-mono text-xs text-foreground">skills/*/SKILL.md</code>{" "}
-              YAML front-matter is deterministically parsed into{" "}
+              files and converts their YAML front matter into{" "}
               <code className="font-mono text-xs text-foreground">pkg:Source</code> +{" "}
               <code className="font-mono text-xs text-foreground">pkg:Technique</code>{" "}
-              triples, capturing name, description, and the CiTO relations to related
-              techniques.
+              triples, linking each source to its technique via dcterms:subject.
             </CardContent>
           </Card>
           <Card>
@@ -225,7 +223,7 @@ export default function DogfoodingPage() {
               <CardTitle className="text-base">Research findings</CardTitle>
             </CardHeader>
             <CardContent className="text-sm text-muted-foreground">
-              Hand-authored findings from design records are kept in{" "}
+              Hand-authored findings from AGENTS.md are kept in{" "}
               <code className="font-mono text-xs text-foreground">
                 agents-findings.yaml.ld
               </code>
@@ -234,8 +232,8 @@ export default function DogfoodingPage() {
               , a{" "}
               <code className="font-mono text-xs text-foreground">pkg:confidence</code>{" "}
               score, and a{" "}
-              <code className="font-mono text-xs text-foreground">secx:assurance</code>{" "}
-              level from the zkp-sparql vocabulary.
+              <code className="font-mono text-xs text-foreground">pkg:assurance</code>{" "}
+              value such as secx:Claimed.
             </CardContent>
           </Card>
         </div>
@@ -276,11 +274,10 @@ export default function DogfoodingPage() {
                 href={`${REPO}/blob/main/crates/sparq-kb/shapes/pkg.shapes.ttl`}
                 label="SHACL shapes"
               />{" "}
-              gate runs against the output. Any conformance failure quarantines the
-              offending edges to a sidecar{" "}
+              gate fails the run on violations. Before validation, the ingest script
+              writes stale dependencies to a sidecar{" "}
               <code className="font-mono text-xs text-foreground">.stale-edges.tsv</code>{" "}
-              &mdash; they are reported, never silently dropped, and never admitted to the
-              store.
+              and excludes them from the generated graph.
             </span>
           </li>
           <li className="flex gap-3">
@@ -288,17 +285,16 @@ export default function DogfoodingPage() {
               3
             </span>
             <span>
-              <strong className="text-foreground">Per-merge CI trigger.</strong>{" "}
+              <strong className="text-foreground">Post-merge CI trigger.</strong>{" "}
               The{" "}
               <Artifact
                 href={`${REPO}/blob/main/.github/workflows/pkg-ingest.yml`}
                 label="pkg-ingest.yml"
               />{" "}
-              workflow runs on every push to{" "}
-              <code className="font-mono text-xs text-foreground">main</code> that touches
-              the ingest scripts, ontology, shapes, or a file that the ingest reads. The ingested Turtle
-              and any quarantine sidecar are uploaded as workflow artifacts so every run is
-              auditable.
+              workflow runs on demand or after relevant changes to{" "}
+              <code className="font-mono text-xs text-foreground">main</code>.
+              One run can cover several merges. CI uploads the sidecar even on failure
+              and the ingested Turtle on success.
             </span>
           </li>
         </ol>
@@ -310,13 +306,13 @@ export default function DogfoodingPage() {
           <Search className="size-4 text-primary" aria-hidden />
           <h2 className="text-lg font-semibold">How it is queried</h2>
         </div>
-        <div className="grid gap-4 sm:grid-cols-2">
+        <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
           <div className="space-y-2 rounded-xl border bg-card p-4 text-sm">
             <p className="font-semibold text-foreground">sparq-pkg-nl (the NL tool)</p>
             <p className="text-muted-foreground">
-              A Haiku sub-agent does the full natural-language &rarr; SPARQL &rarr; run
+              A sub-agent does the full natural-language &rarr; SPARQL &rarr; run
               &rarr; NL-answer round-trip. The orchestrator emits a plain-English question
-              and reads back the answer plus the executed SPARQL and provenance IRI — the
+              and reads back the answer plus the executed SPARQL and resolved IRIs — the
               verbose middle runs on the cheap model. The result is computed by the engine,
               not generated by the LLM.
             </p>
@@ -327,12 +323,12 @@ export default function DogfoodingPage() {
             </p>
           </div>
           <div className="space-y-2 rounded-xl border bg-card p-4 text-sm">
-            <p className="font-semibold text-foreground">pkg_query binary</p>
+            <p className="font-semibold text-foreground">pkg-query binary</p>
             <p className="text-muted-foreground">
               The{" "}
-              <code className="font-mono text-xs text-foreground">pkg_query</code> CLI
-              loads the PKG Turtle, introspects the schema, and runs a SPARQL SELECT. It
-              is also used in the A/B benchmark harness to measure the cost of having the
+              <code className="font-mono text-xs text-foreground">pkg-query</code> CLI
+              requires the query feature. It loads the PKG Turtle and runs a canned
+              query or a raw SELECT or ASK. It is also used in the A/B benchmark harness to measure the cost of having the
               orchestrator run queries itself, versus delegating to the cheap-model NL
               tool.
             </p>
@@ -372,7 +368,7 @@ export default function DogfoodingPage() {
                   </tr>
                   <tr className="border-b">
                     <td className="py-1.5 pr-4 font-mono">B — Opus pkg-query</td>
-                    <td className="py-1.5 pr-4">Opus runs pkg_query</td>
+                    <td className="py-1.5 pr-4">Opus runs pkg-query</td>
                     <td className="py-1.5 pr-4">~16×</td>
                     <td className="py-1.5">1.00</td>
                   </tr>
@@ -421,27 +417,28 @@ export default function DogfoodingPage() {
           Beyond the hand-authored tier, a machine-extraction pipeline (behind the
           optional{" "}
           <code className="font-mono text-xs text-foreground">literature</code> cargo
-          feature) ingests external papers. Each step is fail-closed.
+          feature) processes paper metadata and abstracts. The pilot requires
+          the <code className="font-mono text-xs text-foreground">literature-live</code> feature.
         </p>
         <ol className="space-y-2 text-sm text-muted-foreground">
-          <li className="flex gap-2.5">
-            <span className="font-semibold text-foreground">CORE connector.</span>{" "}
-            Fetches papers via the CORE v3 API, capturing DOI, title, abstract, and
-            license. Unknown license is treated as non-redistributable.
+          <li>
+            <span className="font-semibold text-foreground">Paper sources.</span>{" "}
+            The pilot defaults to OpenAlex. CORE v3 records supply DOI, title,
+            abstract and any available license. Unknown license is treated as non-redistributable.
           </li>
-          <li className="flex gap-2.5">
+          <li>
             <span className="font-semibold text-foreground">Capped extractor.</span>{" "}
-            A Haiku sub-agent extracts findings from each abstract. Machine-tier caps are
-            enforced at the extractor boundary: confidence ≤ 0.7, assurance never{" "}
-            <code className="font-mono text-xs text-foreground">secx:Proven</code>.
+            The pilot uses a configured extractor or recorded responses.
+            The writer caps confidence at 0.7 and sets assurance to{" "}
+            <code className="font-mono text-xs text-foreground">secx:Conjectured</code>.
           </li>
-          <li className="flex gap-2.5">
+          <li>
             <span className="font-semibold text-foreground">Grounding gate.</span>{" "}
-            Every extracted claim must be entailed by a span in the abstract, and cited
-            DOIs must resolve within the batch. Un-groundable findings go to quarantine,
-            never the store.
+            The justification must occur in the abstract after case and whitespace
+            normalization. Cited DOIs must occur in the batch. Findings that fail
+            either check go to quarantine.
           </li>
-          <li className="flex gap-2.5">
+          <li>
             <span className="font-semibold text-foreground">Tiered emission.</span>{" "}
             Findings are stamped with{" "}
             <code className="font-mono text-xs text-foreground">prov:wasDerivedFrom</code>
@@ -458,13 +455,12 @@ export default function DogfoodingPage() {
           </li>
         </ol>
         <p className="text-sm text-muted-foreground">
-          A private dump repo (
+          A manual export workflow can push to the private dump repo (
           <code className="font-mono text-xs text-foreground">
             sparq-org/research-kb
           </code>
-          ) holds per-merge, per-tier Turtle exports plus a manifest and a
-          dump-provenance record. Flipping the repo public is a maintainer decision, gated
-          on mechanically-verified license-tier enforcement.
+          ) after checking for restricted content. It exports Turtle, a manifest
+          and a dump-provenance record.
         </p>
       </section>
 
@@ -478,8 +474,8 @@ export default function DogfoodingPage() {
             <strong className="text-foreground">Machine tier is capped, not trusted.</strong>{" "}
             Confidence is bounded at ≤ 0.7 and assurance is never{" "}
             <code className="font-mono text-xs">secx:Proven</code> for machine-extracted
-            findings. The SHACL shapes enforce this; a finding that violates the cap is
-            quarantined, never admitted.
+            findings. The writer clamps higher scores. With the validate feature,
+            the pilot also checks the cap using SHACL.
           </li>
           <li>
             <strong className="text-foreground">
@@ -492,11 +488,9 @@ export default function DogfoodingPage() {
             an open research question.
           </li>
           <li>
-            <strong className="text-foreground">The live pilot has not yet run.</strong>{" "}
-            The literature pipeline is implemented and the CORE API key is provisioned, but
-            the first end-to-end pilot (connector &rarr; extractor &rarr; grounding
-            &rarr; conformance audit) is maintainer-armed and has not been executed. No
-            literature-derived finding has been admitted to the store yet.
+            <strong className="text-foreground">The pilot stages results for review.</strong>{" "}
+            It produces a sample for audit. Even with maintainer approval and
+            a passing audit, the pilot has no live writer to the knowledge base.
           </li>
           <li>
             <strong className="text-foreground">

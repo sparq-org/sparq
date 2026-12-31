@@ -9,6 +9,7 @@ import {
   composeChanges,
   isDirty,
   latestOnly,
+  mirrorEdit,
   needsRederive,
   newFormDraftGraph,
   NO_CHANGES,
@@ -180,9 +181,10 @@ export function useFormDraft(stored: StoredForm | null, deriving: boolean, wasmR
     if (!deriving) recheck();
   }, [stored, deriving]);
 
-  const change = (draft: FormDescription) => {
+  const change = (edited: FormDescription) => {
     if (!session || busy) return;
     setNotice(null);
+    const draft = mirrorEdit(session.draft, edited);
     const next = { ...session, draft, review: null, carry: undefined };
     setSession(next);
     if (session.conflict) return; // checked once the person has chosen which data to build on

@@ -144,18 +144,16 @@ impl FsBlobStore {
 
     /// Read a blob. An absent key returns [`io::ErrorKind::NotFound`].
     pub fn get(&self, key: &str) -> io::Result<Vec<u8>> {
-        fs::read(self.path(key)?)
+        let path = self.path(key)?;
+        blob_metadata(&path)?;
+        fs::read(path)
     }
 
     /// Whether the key names a readable regular file. Invalid keys, non-files
     /// and filesystem errors propagate. The body is never buffered.
     pub fn exists(&self, key: &str) -> io::Result<bool> {
         let path = self.path(key)?;
-        match fs::symlink_metadata(&path) {
-            Ok(meta) if !meta.is_file() => Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "expected a regular file for the blob",
-            )),
+        match blob_metadata(&path) {
             Ok(_) => File::open(path).map(|_| true),
             Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
             Err(e) => Err(e),
@@ -175,7 +173,7 @@ impl FsBlobStore {
     /// Read one blob's modification time, or `None` if absent.
     pub fn stat(&self, key: &str) -> io::Result<Option<BlobEntry>> {
         let path = self.path(key)?;
-        match fs::metadata(path) {
+        match blob_metadata(&path) {
             Ok(meta) => Ok(Some(BlobEntry {
                 key: key.to_string(),
                 last_modified: Some(meta.modified()?),
@@ -267,6 +265,17 @@ impl FsBlobStore {
     }
 }
 
+fn blob_metadata(path: &Path) -> io::Result<fs::Metadata> {
+    let meta = fs::symlink_metadata(path)?;
+    if !meta.is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "expected a regular file for the blob",
+        ));
+    }
+    Ok(meta)
+}
+
 fn parse_key(key: &str) -> io::Result<(&str, bool)> {
     let (bare, pooled) = sparq_lws_blob_key::parse(key).ok_or_else(invalid_key)?;
     Ok((&bare[sparq_lws_blob_key::PREFIX.len()..], pooled))
@@ -298,7 +307,11 @@ fn ensure_dir(path: &Path) -> io::Result<()> {
             ensure_dir(path.parent().ok_or(e)?)?;
             return ensure_dir(path);
         }
-        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
+        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
+            if !fs::metadata(path)?.is_dir() {
+                return Err(io::ErrorKind::NotADirectory.into());
+            }
+        }
         Err(e) => return Err(e),
     }
     // Sync even on AlreadyExists: another writer may have just created the

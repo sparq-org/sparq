@@ -3,6 +3,7 @@ use crate::geom::line_range::LineRange;
 use crate::geom::x_segment::XSegment;
 use crate::segm::segment::Segment;
 use crate::segm::winding::WindingCount;
+use crate::split::limit::{Budget, CROSS_WORK};
 use crate::split::snap_radius::SnapRadius;
 use crate::split::solver::SplitSolver;
 use alloc::vec::Vec;
@@ -29,12 +30,13 @@ impl SplitSolver {
         snap_radius: SnapRadius,
         segments: &mut Vec<Segment<C>>,
         solver: &Solver,
+        budget: &Budget,
     ) -> bool {
         let range: SegRange<i32> = segments.ver_range().into();
         let mut tree: SegExpTree<i32, i32, IdSegment> = if let Some(tree) = SegExpTree::new(range) {
             tree
         } else {
-            return self.list_split(snap_radius, segments, solver);
+            return self.list_split(snap_radius, segments, solver, budget);
         };
 
         let mut reusable_buffer = Vec::new();
@@ -53,7 +55,9 @@ impl SplitSolver {
             for (i, si) in segments.iter().enumerate() {
                 let time = si.x_segment.a.x;
                 let si_range = si.x_segment.y_range().into();
+                let (mut pairs, marks) = (0, self.marks.len());
                 for sj in tree.iter_by_range(si_range, time) {
+                    pairs += 1 + CROSS_WORK;
                     let (this_index, scan_index, this, scan) = if si.x_segment < sj.x_segment {
                         (i, sj.id, &si.x_segment, &sj.x_segment)
                     } else {
@@ -64,6 +68,10 @@ impl SplitSolver {
                         SplitSolver::cross(this_index, scan_index, this, scan, &mut self.marks, radius);
 
                     need_to_fix = is_round || need_to_fix;
+                }
+
+                if !budget.spend(pairs, self.marks.len() - marks) {
+                    return true;
                 }
 
                 tree.insert_by_range(si_range, si.id_segment(i));

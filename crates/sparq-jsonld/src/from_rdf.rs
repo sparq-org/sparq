@@ -387,6 +387,8 @@ pub fn from_rdf(dataset: &[RdfQuad], options: &FromRdfOptions) -> Result<Json, J
     let mut nil_usages: BTreeMap<String, Vec<Usage>> = BTreeMap::new();
     let mut compound_subjects: BTreeMap<String, Vec<String>> = BTreeMap::new();
     for quad in dataset {
+        // Adding a value looks for an equal one, so a quad can cost as much as its node is large.
+        crate::context::budget::poll()?;
         // Non-RDF shapes the term model permits but the data model cannot produce.
         let graph_key: Cow<'_, str> = match &quad.graph {
             None => Cow::Borrowed(DEFAULT_GRAPH),
@@ -589,11 +591,10 @@ pub fn from_rdf(dataset: &[RdfQuad], options: &FromRdfOptions) -> Result<Json, J
     // graph, nesting each named graph under its name node's @graph. Emitted nodes are
     // moved out of the node maps; consumed list cells and compound literals stay put
     // for the slot lookups that render them. ──
-    let slotted = chains
-        .keys()
-        .chain(replacements.keys())
-        .map(|(g, n, _, _)| (g.as_str(), n.as_str()))
-        .collect();
+    let mut slotted = FxSet::default();
+    for (g, n, _, _) in chains.keys().chain(replacements.keys()) {
+        slotted.insert((g.as_str(), n.as_str()));
+    }
     let renderer = Renderer {
         chains: &chains,
         replacements: &replacements,
@@ -704,7 +705,7 @@ fn take_emitted(
             entries.push((id, node));
         }
     }
-    entries.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+    crate::sort::sort_by(&mut entries, |a, b| a.0.cmp(&b.0));
     entries
 }
 

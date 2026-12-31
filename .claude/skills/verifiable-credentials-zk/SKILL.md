@@ -72,6 +72,49 @@ Public inputs (typical):
 Private inputs include the credentials, signatures, witness paths,
 and any randomness.
 
+## Holder binding (`cnf`)
+
+A **bearer** credential is usable by anyone who has a copy. A **key-bound** credential
+names a holder key, and the presenter proves possession of its secret. Two different
+properties are easy to confuse:
+
+- **Fresh possession of a trusted key.** The presenter signs the verifier's challenge
+  with a key on the verifier's list. On its own this lets trusted holder A present
+  trusted holder B's credential, because nothing ties the key to the credential.
+- **Binding for each credential.** The issuer's own signature covers the holder key, as
+  with a `cnf` claim in a JWT. The presented key must be the one in that credential.
+
+You need both checks. Design rules:
+
+- Fold a digest of the holder key into the message the issuer already signs, under its
+  own domain tag. Do not add a second signature that can be detached, and do not reuse
+  the leaf tag of the issuer key set.
+- Take the digest from the issuer's signature on the credential that the proof uses,
+  never from an unsigned field and never from another attestation in the same message.
+- A missing binding is a decision for the relying party's policy, never a silent skip. A
+  binding that is present is always checked, whatever the policy says.
+- Reject the identity key at the one place where a public key becomes a digest.
+- Move existing credentials to key binding by issuing them again. Do not add a fallback
+  that treats an unbound credential as bound.
+- Showing the holder key in the clear makes presentations linkable. Proving possession
+  inside the circuit is a further, opt-in tier. It hides the key only if no other part of
+  the presentation still shows it.
+- A holder can give away the secret key. Binding stops the use of someone else's
+  credential without their key. It does not make a credential non-transferable.
+
+In this repository the issuer side is `sparq_zk::sig::holder_key_digest`,
+`commitment_message_with_holder` and `SecretKey::sign_commitment_with_holder`. The
+presenter signs `holder_pop_message(challenge)`. In `sparq_zk_compose::verifier`,
+`verify_manifest` takes a `HolderBindingPolicy` and runs `bind_holder_pop` (clear key) and
+`bind_holder_pok` (possession proved in the circuit). The default policy
+`allow_bearer()` accepts credentials without a binding; use `require_binding()` to refuse
+them and add `.require_in_circuit_pok()` to demand the second tier. The clear-key check
+still runs with it, so that verifier learns the key either way. The threat model and the
+reasons are in `research/zk-holder-pop-design.md`.
+
+This code is research grade and not externally audited (sq-qhy4). Nothing here is a claim
+that holder binding or holder privacy has been achieved.
+
 ## Replay protection / freshness
 
 The prover injects a **session nonce** committed publicly (e.g. a

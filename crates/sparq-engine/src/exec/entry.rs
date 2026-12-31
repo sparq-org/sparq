@@ -60,6 +60,7 @@ fn materialise_select(
         .collect();
 
     let col_of: Vec<Option<usize>> = out_vars.iter().map(|v| bindings.col(v)).collect();
+    local.strings.check_output(bindings.rows.iter().map(|row| &row[..]), &col_of)?;
     // Materialise each solution row's terms. This reconstructs an `oxrdf::Term` (an
     // IRI/string allocation) per cell and is the dominant cost of returning a large
     // result — but every row is independent, so do it in parallel on native (the wasm
@@ -74,7 +75,27 @@ fn materialise_select(
     #[cfg(feature = "parallel")]
     let rows: Vec<Vec<Option<Term>>> = if bindings.rows.len() >= PAR_THRESHOLD && !budget::evaluation_capacity_active() {
         use rayon::prelude::*;
-        bindings.rows.par_iter().map(materialise).collect()
+        let limits = budget::snapshot();
+        // Once a worker sees that the query must stop, the rest of the rows are empty and the
+        // gate below fails.
+        let stopped = std::sync::OnceLock::new();
+        let rows = bindings
+            .rows
+            .par_iter()
+            .enumerate()
+            .map(|(i, row)| {
+                if i % 1024 == 0 {
+                    if let Err(cause) = limits.worker_check(0) {
+                        let _ = stopped.set(cause);
+                    }
+                }
+                if stopped.get().is_some() { Vec::new() } else { materialise(row) }
+            })
+            .collect();
+        if let Some(cause) = stopped.into_inner() {
+            budget::record_worker_failure(cause);
+        }
+        rows
     } else {
         sequential()
     };
@@ -86,7 +107,7 @@ fn materialise_select(
 
 /// Only the root can prove the BGP has no surrounding slice, filter, VALUES
 /// or expression. Recursive modifier and seeded evaluations keep their plans.
-fn select_bindings(
+pub(super) fn select_bindings(
     graph: &Graph,
     local: &mut LocalVocab,
     pattern: &GraphPattern,
@@ -563,6 +584,21 @@ pub(super) fn write_store_row<const SPARSE: bool>(
     s: &mut String,
     recent: &mut [RecentTerm],
 ) {
+    write_row::<SPARSE>(cols, row, s, recent, |s, id| {
+        write_store_id_json(graph, id, s)
+    });
+}
+
+/// [`write_store_row`] with another writer for the terms. Always inlined: the loop is hot, and a call
+/// per term is measurable.
+#[inline(always)]
+pub(super) fn write_row<const SPARSE: bool>(
+    cols: &[(String, usize)],
+    row: &[Id],
+    s: &mut String,
+    recent: &mut [RecentTerm],
+    term: impl Fn(&mut String, Id),
+) {
     s.push('{');
     let mut first = true;
     for (key, c) in cols {
@@ -572,7 +608,7 @@ pub(super) fn write_store_row<const SPARSE: bool>(
         }
         s.push_str(if SPARSE && first { key.trim_start_matches(',') } else { key });
         first = false;
-        write_recent_term(s, id, recent, |s| write_store_id_json(graph, id, s));
+        write_recent_term(s, id, recent, |s| term(s, id));
     }
     s.push('}');
 }
@@ -586,27 +622,43 @@ pub(super) fn join_chunks(mut chunks: Vec<String>) -> String {
     }
 }
 
-/// Streaming fast path: `SELECT ... WHERE { <one triple pattern> }` (optionally
-/// projected) serialised straight from the index scan to SPARQL-JSON — no `Bindings`,
-/// no per-row `Row`, no `Term`. Returns `None` if the query is not this shape (the
-/// caller falls back to the general evaluator). The vector-at-a-time idea for the most
-/// common (single-pattern) browser query. Output is a chunk sequence (see
-/// [`eval_select_json_chunks`]); concatenated it is the exact JSON document.
-///
-/// (sq-7d3dj.34.2) Emit-based: hands each serialised chunk to `emit` **as it is
-/// produced** instead of collecting a `Vec<String>`, so the server can begin writing the
-/// results header + early solutions to the socket before the whole result is serialised
-/// (TTFB streaming). `emit` returns [`ControlFlow::Break`] when the consumer has gone away
-/// (the HTTP client disconnected); the scan then stops early. Returns `Some(())` when this
-/// shape was handled (fell into the streaming path), `None` when the caller must use the
-/// general evaluator. The concatenation of the chunks handed to `emit` is byte-identical to
-/// the pre-emit `Vec<String>` output.
-pub(super) fn single_pattern_scan_json_emit(
+/// The scan of [`single_pattern_scan_json_emit`].
+pub(super) struct ScanPlan<'p> {
+    pub(super) pattern: [Option<Id>; 3],
+    /// Column and comparison of a FILTER that runs inside the scan.
+    pub(super) filter: Option<(usize, ScanCmp<'p>)>,
+    pub(super) head: String,
+    pub(super) cols: Vec<(String, usize)>,
+    /// A constant of the pattern is not in the store.
+    pub(super) empty: bool,
+}
+
+impl ScanPlan<'_> {
+    pub(super) fn sort_col(&self) -> Option<usize> {
+        self.filter.map(|(c, _)| c)
+    }
+
+    #[inline]
+    pub(super) fn matching(
+        &self,
+        graph: &Graph,
+        scan: &sparq_core::store::Scan,
+        row: &[Id; 3],
+    ) -> Option<[Id; 3]> {
+        let spo = scan.to_spo(row);
+        self.filter
+            .is_none_or(|(pos, cmp)| cmp.test_id(graph, spo[pos]))
+            .then_some(spo)
+    }
+}
+
+/// Runs `f` with the scan that answers `pattern`. `None` if the query is not a single pattern,
+/// optionally projected and filtered.
+pub(super) fn with_scan_plan<T>(
     graph: &Graph,
     pattern: &GraphPattern,
-    flush: Option<usize>,
-    emit: &mut dyn FnMut(String) -> ControlFlow<()>,
-) -> Option<()> {
+    f: impl FnOnce(ScanPlan) -> T,
+) -> Option<T> {
     // zk-trace: this streaming path serialises straight from the scan without
     // materialising Bindings, so it never hits the scan-recording hook. Fall
     // through to the Bindings path (which records) while a recorder is armed —
@@ -631,9 +683,7 @@ pub(super) fn single_pattern_scan_json_emit(
     if !residual.is_empty() {
         return None;
     }
-    let filt: Option<(usize, ScanCmp)> = pat_filters[0];
-
-    let (id_pat, pos_vars, unsat) = prepare_pattern(graph, &patterns[0]).ok()?;
+    let (id_pat, pos_vars, empty) = prepare_pattern(graph, &patterns[0]).ok()?;
     if !distinct_pattern_vars(&pos_vars) {
         return None; // a repeated variable needs the consistency check — use the general path
     }
@@ -641,15 +691,58 @@ pub(super) fn single_pattern_scan_json_emit(
         Some(vs) => vs.iter().filter(|v| !v.as_str().starts_with(BNODE_VAR_PREFIX)).cloned().collect(),
         None => pos_vars.iter().flatten().filter(|v| !v.as_str().starts_with(BNODE_VAR_PREFIX)).cloned().collect(),
     };
-    let (mut head, cols) = json_layout(&out_vars, |v| pos_vars.iter().position(|x| x.as_ref() == Some(v)));
-    if unsat {
-        head.push_str("]}}");
-        let _ = emit(head);
-        return Some(());
+    let (head, cols) = json_layout(&out_vars, |v| {
+        pos_vars.iter().position(|x| x.as_ref() == Some(v))
+    });
+    Some(f(ScanPlan {
+        pattern: id_pat,
+        filter: pat_filters[0],
+        head,
+        cols,
+        empty,
+    }))
+}
+
+/// Streaming fast path: `SELECT ... WHERE { <one triple pattern> }` (optionally
+/// projected) serialised straight from the index scan to SPARQL-JSON — no `Bindings`,
+/// no per-row `Row`, no `Term`. Returns `None` if the query is not this shape (the
+/// caller falls back to the general evaluator). The vector-at-a-time idea for the most
+/// common (single-pattern) browser query. Output is a chunk sequence (see
+/// [`eval_select_json_chunks`]); concatenated it is the exact JSON document.
+///
+/// (sq-7d3dj.34.2) Emit-based: hands each serialised chunk to `emit` **as it is
+/// produced** instead of collecting a `Vec<String>`, so the server can begin writing the
+/// results header + early solutions to the socket before the whole result is serialised
+/// (TTFB streaming). `emit` returns [`ControlFlow::Break`] when the consumer has gone away
+/// (the HTTP client disconnected); the scan then stops early. Returns `Some(())` when this
+/// shape was handled (fell into the streaming path), `None` when the caller must use the
+/// general evaluator. The concatenation of the chunks handed to `emit` is byte-identical to
+/// the pre-emit `Vec<String>` output.
+pub(super) fn single_pattern_scan_json_emit(
+    graph: &Graph,
+    pattern: &GraphPattern,
+    flush: Option<usize>,
+    emit: &mut dyn FnMut(String) -> ControlFlow<()>,
+) -> Option<()> {
+    with_scan_plan(graph, pattern, |plan| {
+        emit_scan_json(graph, plan, flush, emit)
+    })
+}
+
+fn emit_scan_json(
+    graph: &Graph,
+    plan: ScanPlan,
+    flush: Option<usize>,
+    emit: &mut dyn FnMut(String) -> ControlFlow<()>,
+) {
+    let mut s = plan.head.clone();
+    if plan.empty {
+        s.push_str("]}}");
+        let _ = emit(s);
+        return;
     }
 
     let mut recent = [None; RECENT_TERMS];
-    let mut s = head;
     let mut written = 0;
     let mut write_batch = |scan: sparq_core::store::Scan<'_>| {
         #[cfg(test)]
@@ -662,12 +755,8 @@ pub(super) fn single_pattern_scan_json_emit(
         if budget::exhausted(written) {
             return ControlFlow::Break(());
         }
-        let (_, rows) = pruned_scan_rows(&scan, &id_pat, filt);
-        let matching = |row: &[Id; 3]| {
-            let spo = scan.to_spo(row);
-            filt.is_none_or(|(pos, cmp)| cmp.test_id(graph, spo[pos]))
-                .then_some(spo)
-        };
+        let (_, rows) = pruned_scan_rows(&scan, &plan.pattern, plan.filter);
+        let matching = |row: &[Id; 3]| plan.matching(graph, &scan, row);
 
         // Only a buffered, single-string request can afford to collect all the
         // fragments. Streaming must reach the sink without waiting for Rayon.
@@ -679,15 +768,17 @@ pub(super) fn single_pattern_scan_json_emit(
                 let frags: Vec<_> = rows
                     .par_chunks(chunk)
                     .map(|part| {
-                        limits.worker_check(0)?;
                         let mut n = 0;
                         let mut fragment = String::new();
-                        for spo in part.iter().filter_map(matching) {
-                            if n != 0 {
-                                fragment.push(',');
+                        for rows in part.chunks(1024) {
+                            limits.worker_check(0)?;
+                            for spo in rows.iter().filter_map(matching) {
+                                if n != 0 {
+                                    fragment.push(',');
+                                }
+                                write_bound_row(graph, &plan.cols, &spo, &mut fragment, &mut []);
+                                n += 1;
                             }
-                            write_bound_row(graph, &cols, &spo, &mut fragment, &mut []);
-                            n += 1;
                         }
                         Ok((n, fragment))
                     })
@@ -719,7 +810,7 @@ pub(super) fn single_pattern_scan_json_emit(
                 s.push(',');
             }
             written += 1;
-            write_bound_row(graph, &cols, &spo, &mut s, &mut recent);
+            write_bound_row(graph, &plan.cols, &spo, &mut s, &mut recent);
             if flush.is_some_and(|n| s.len() >= n) {
                 if budget::exhausted(written) {
                     return ControlFlow::Break(());
@@ -734,17 +825,18 @@ pub(super) fn single_pattern_scan_json_emit(
         ControlFlow::Continue(())
     };
 
-    let sort_col = filt.map(|(c, _)| c);
     let flow = if flush.is_some() {
-        graph.store().scan_batches(&id_pat, sort_col, write_batch)
+        graph
+            .store()
+            .scan_batches(&plan.pattern, plan.sort_col(), write_batch)
     } else {
-        write_batch(match sort_col {
-            Some(c) => graph.store().scan_sorted(&id_pat, c),
-            None => graph.store().scan(&id_pat),
+        write_batch(match plan.sort_col() {
+            Some(c) => graph.store().scan_sorted(&plan.pattern, c),
+            None => graph.store().scan(&plan.pattern),
         })
     };
     if flow.is_break() {
-        return Some(());
+        return;
     }
     // Never close a document that was cut short by the budget.
     if !budget::exhausted(written) {
@@ -753,7 +845,6 @@ pub(super) fn single_pattern_scan_json_emit(
     if !s.is_empty() {
         let _ = emit(s);
     }
-    Some(())
 }
 
 /// Evaluates a SELECT and serialises it straight to SPARQL-JSON, skipping the
@@ -819,7 +910,7 @@ pub fn eval_select_json_emit(
         return Ok(());
     }
     let mut local = LocalVocab::for_dataset(graph);
-    let mut sink = flush.and_then(|n| Sink::new(pattern, n, emit));
+    let mut sink = flush.and_then(|n| Sink::new(pattern, n, emit, None));
     let bindings = select_bindings(graph, &mut local, pattern, sink.as_mut())?;
     if let Some(sink) = sink.filter(|s| s.started()) {
         return sink.finish();
@@ -828,6 +919,7 @@ pub fn eval_select_json_emit(
 
     let out_vars: Vec<&Variable> = bindings.vars.iter().filter(|v| !v.as_str().starts_with(BNODE_VAR_PREFIX)).collect();
     let col_of: Vec<Option<usize>> = out_vars.iter().map(|v| bindings.col(v)).collect();
+    local.strings.check_output(bindings.rows.iter().map(|row| &row[..]), &col_of)?;
 
     let mut head = String::from("{\"head\":{\"vars\":[");
     for (i, v) in out_vars.iter().enumerate() {
@@ -873,8 +965,8 @@ pub fn eval_select_json_emit(
     #[cfg(feature = "parallel")]
     if bindings.rows.len() >= PAR_THRESHOLD && !budget::evaluation_capacity_active() {
         use rayon::prelude::*;
-        // Limit snapshot the workers re-check at each par-chunk boundary (the installing
-        // thread's sticky flag is out of reach inside rayon).
+        // Limit snapshot the workers re-check as they go (the installing thread's sticky flag is
+        // out of reach inside rayon).
         let limits = budget::snapshot();
         // One string per chunk (≈ per worker), not per row. Chunks stay in order → identical bytes.
         let chunk = bindings.rows.len().div_ceil(rayon::current_num_threads() * 4).max(1);
@@ -882,11 +974,13 @@ pub fn eval_select_json_emit(
             .rows
             .par_chunks(chunk)
             .map(|rows| {
-                limits.worker_check(0)?;
                 let mut f = String::new();
                 // Offsets belong to this fragment and never cross a flush boundary.
                 let mut recent = [None; RECENT_TERMS];
                 for (k, row) in rows.iter().enumerate() {
+                    if k % 1024 == 0 {
+                        limits.worker_check(0)?;
+                    }
                     if k > 0 {
                         f.push(',');
                     }

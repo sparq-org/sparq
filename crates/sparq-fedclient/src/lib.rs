@@ -181,6 +181,11 @@ pub use source::HttpTransport;
 #[cfg(all(feature = "fedclient", not(target_arch = "wasm32")))]
 pub use source::HttpFragmentTransport;
 
+#[cfg(all(feature = "fedclient", not(target_arch = "wasm32")))]
+pub mod signed;
+#[cfg(all(feature = "fedclient", not(target_arch = "wasm32")))]
+pub use signed::{SignedHttp, Storage, UNION_DEFAULT_GRAPH};
+
 /// brTPF binding-block **transport encodings** (bead `sq-6ihg`, follow-up to the server's
 /// `sq-dxhb`): a COMPACT, self-describing BINARY mapping wire ([`wire::encode_bindings`] /
 /// [`wire::decode_bindings`]) alongside the line-oriented TEXT wire the server already parses
@@ -276,6 +281,10 @@ pub mod stream;
 // sq-vtba: re-export the Phase-5 `SolutionStream` boundary surface at the crate root.
 #[cfg(feature = "fedclient")]
 pub use stream::{Solution, SolutionSink, SolutionStream, StreamItem};
+
+/// Send the requests of one [`select::Select`], with bind joins between its request groups.
+#[cfg(feature = "fedclient")]
+pub mod execute;
 
 /// §4.5 — **adaptive re-planning** (Phase 7, bead sq-ij5x, the FINAL phase of epic sq-dnko):
 /// the opt-in ANAPSID feedback loop. As streaming execution proceeds, each completed operator

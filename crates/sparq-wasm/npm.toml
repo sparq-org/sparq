@@ -4,11 +4,16 @@
 # Preserve target_features for wasm-opt, which strips the symbols afterwards.
 strip = false
 
-# Optimise the JSON-LD reader and writer, SHACL and its pattern parser for
-# size. SPARQL execution and the regex matching engine keep their speed settings.
+# Optimise the JSON-LD reader and writer, SHACL, its Compact Syntax parser and
+# its pattern parser, and the graph writers, which run once per export, for size.
+# SPARQL execution and the regex matching engine keep their speed settings.
 [profile.release-wasm.package.sparq-jsonld]
 opt-level = "z"
 [profile.release-wasm.package.sparq-shacl]
+opt-level = "z"
+[profile.release-wasm.package.sparq-shaclc]
+opt-level = "z"
+[profile.release-wasm.package.sparq-engine-serialize]
 opt-level = "z"
 [profile.release-wasm.package.regex-syntax]
 opt-level = "z"

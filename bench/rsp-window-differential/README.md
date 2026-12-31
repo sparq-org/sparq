@@ -23,5 +23,5 @@ different time models as machine-readable envelope metadata.
 
 The committed capture is an oracle fixture, not an RSP4J runtime dependency. The
 existing `bench/rsp` gather harness documents how the pinned RSP4J/YASPER revision is
-built and driven; this directory deliberately keeps the per-commit gate offline and
+built and driven; this directory deliberately keeps the standalone check offline and
 deterministic.

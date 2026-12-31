@@ -163,7 +163,7 @@ fn convert_expanded<S: RdfSink>(
     let mut bytes = limits.max_bytes;
     // Expansion adds array wrappers around properties and an outer array.
     // Bound the resulting tree separately before the recursive walk.
-    limits::check_tree(&expanded, crate::json::MAX_DEPTH, &mut bytes)?;
+    limits::check_tree(&expanded, limits::MAX_EXPANDED_DEPTH, &mut bytes)?;
     Converter::new(options, limits, sink).nodes(expanded, &Graph::Default)
 }
 
@@ -657,7 +657,7 @@ fn canonical_json(value: &Json) -> Result<String, JsonLdError> {
     match value {
         Json::Obj(members) => {
             let mut sorted: Vec<_> = members.iter().collect();
-            sorted.sort_by(|(a, _), (b, _)| a.encode_utf16().cmp(b.encode_utf16()));
+            crate::sort::sort_by(&mut sorted, |(a, _), (b, _)| a.encode_utf16().cmp(b.encode_utf16()));
             out.push('{');
             for (i, (key, value)) in sorted.into_iter().enumerate() {
                 if i != 0 {
