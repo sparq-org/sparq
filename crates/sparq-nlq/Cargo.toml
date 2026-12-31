@@ -56,8 +56,10 @@ query-policy = []
 [dependencies]
 # `version` alongside `path`: cargo uses the path locally and the version on crates.io
 # (required to publish — crates.io strips `path`).
-sparq-core = { path = "../sparq-core", version = "0.2.1" }
-sparq-engine = { path = "../sparq-engine", version = "0.2.1" }
+# Without default features, so that the browser gets no thread pool. Native builds get them
+# back below.
+sparq-core = { path = "../sparq-core", version = "0.2.1", default-features = false }
+sparq-engine = { path = "../sparq-engine", version = "0.2.1", default-features = false }
 sparq-introspect = { path = "../sparq-introspect", version = "0.2.1" }
 # Structural entity/relation linking (T7, GenAI phase 3 — research/genai-nl-to-sparql.md
 # §2.6/§8.3): maps question mentions to concrete IRIs in the store's dictionary, then
@@ -79,6 +81,10 @@ serde_json = "1"
 # The live Anthropic client (non-default `live` feature only). Blocking: the loop is
 # synchronous by design and this crate must not drag an async runtime into the tree.
 reqwest = { version = "0.12", default-features = false, features = ["blocking", "json", "rustls-tls"], optional = true }
+
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+sparq-core = { path = "../sparq-core", version = "0.2.1" }
+sparq-engine = { path = "../sparq-engine", version = "0.2.1" }
 
 [dev-dependencies]
 # sq-lxw27: metric-law coverage for deterministic dictionary ranking.

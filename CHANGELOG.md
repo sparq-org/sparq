@@ -101,6 +101,11 @@ Only container images were published. Use 0.2.1.
 - **sparq-cli:** `dump` (feature `serialize-rdf`) takes `--frame`, `--jsonld-base` and
   `--rdf-direction`. The opt-in feature `remote-contexts` adds
   `--allow-remote-contexts HOSTS`.
+- **sparq-cli:** `ask` (opt-in feature `ask`) answers a question in plain language over a data
+  file or an index directory. A model behind the endpoint in `SPARQ_NLQ_ENDPOINT_URL` writes
+  the SPARQL query, and the answer is printed with it (#2488).
+- **sparq-nlq:** `Nlq::translate` returns the checked query without running it. The error for
+  an endpoint whose reply is not JSON has the HTTP status.
 - **sparq-py:** `expand`, `compact`, `flatten` and `frame`, and `context`, `frame` and
   `options` for `Graph.serialize`.
 - **sparq-wasm, @sparq-org/sparq:** `SparqStore.fromStream` loads a document from the

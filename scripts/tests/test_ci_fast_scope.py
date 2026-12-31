@@ -245,6 +245,7 @@ class Plan(PlannerCase):
             "crates/sparq-fedclient/src/lib.rs",
             "crates/sparq-fedclient-wasm/src/lib.rs",
             "crates/sparq-prov-wasm/src/lib.rs",
+            "crates/sparq-nlq-wasm/src/lib.rs",
             "crates/sparq-hdt/src/lib.rs",
             "crates/sparq-http3/src/lib.rs",
             "crates/sparq-jsonld/src/lib.rs",

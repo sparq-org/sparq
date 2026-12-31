@@ -33,6 +33,7 @@ import {
   ChevronLast,
   ChevronLeft,
   ChevronRight,
+  MessageCircleQuestionMark,
 } from "lucide-react";
 
 import { Button } from "@/components/ui/button";
@@ -97,6 +98,11 @@ const SelectResultGraphView = React.lazy(() =>
   import("@/components/workbench/select-result-graph-view").then((module) => ({
     default: module.SelectResultGraphView,
   })),
+);
+
+// Optional like the graph view: loaded on the first press of Ask.
+const AskBar = React.lazy(() =>
+  import("@/components/workbench/ask-bar").then((module) => ({ default: module.AskBar })),
 );
 
 const VIEWS: { id: ResultView; label: string }[] = [
@@ -724,8 +730,8 @@ export function QueryWorkbench() {
   // [OPUS-4.8] sq-ixc3.10/.12 — the SINGLE run path: plain run, EXPLAIN (plan only), or EXPLAIN
   // ANALYZE (plan + run), each surfaced as a { kind } outcome through the same RunResult pipeline.
   // The Cmd-K spine verbs and the EXPLAIN/ANALYZE toolbar buttons both call this with a mode.
-  const onRun = React.useCallback(
-    async (mode: RunMode = "run") => {
+  const runQuery = React.useCallback(
+    async (query: string, mode: RunMode) => {
       // A run already in flight: ignore (Stop is the way to cancel).
       if (abortRef.current) return;
       recordRecent(query);
@@ -753,8 +759,21 @@ export function QueryWorkbench() {
         setRunning(false);
       }
     },
-    [run, query, view, recordRecent, recordUpdateSnapshot],
+    [run, view, recordRecent, recordUpdateSnapshot],
   );
+  const onRun = React.useCallback(
+    (mode: RunMode = "run") => runQuery(query, mode),
+    [runQuery, query],
+  );
+
+  // `null` until Ask is first opened; after that a closed bar keeps its question.
+  const [askOpen, setAskOpen] = React.useState<boolean | null>(null);
+  const onAskedQuery = (sparql: string, checked: boolean) => {
+    if (query !== handedQuery) recordRecent(query);
+    setHandedQuery(sparql);
+    setQuery(sparql);
+    if (checked) void runQuery(sparql, "run");
+  };
 
   const onStop = React.useCallback(() => {
     abortRef.current?.abort();
@@ -818,6 +837,18 @@ export function QueryWorkbench() {
           void onRun("analyze");
         },
       },
+      {
+        id: "query.ask",
+        group: "Actions",
+        title: "Ask in plain language",
+        blurb: "Let a language model of your choice write the query",
+        keywords: ["ask", "question", "natural language", "llm", "ai", "model"],
+        icon: MessageCircleQuestionMark,
+        run: () => {
+          focusQuery();
+          setAskOpen(true);
+        },
+      },
       ...recentQueries.map((r): PaletteCommand => {
         const preview = previewQuery(r.query);
         return {
@@ -842,7 +873,7 @@ export function QueryWorkbench() {
       {/* Editor pane (the bigger half). */}
       <div className="flex min-h-0 flex-[3] flex-col border-b">
         {/* Action row. */}
-        <div className="flex items-center gap-2 border-b bg-card px-3 py-1.5">
+        <div className="flex flex-wrap items-center gap-2 border-b bg-card px-3 py-1.5">
           <span className="text-xs font-medium text-muted-foreground">SPARQL</span>
           {/* [FABLE-5] sq-ixc3.14 — the HONEST run-location badge: in-tab WASM for a plain
               query; the desktop's native engine (allowlist-gated) when SERVICE is detected;
@@ -854,6 +885,19 @@ export function QueryWorkbench() {
           {/* [FABLE-5] sq-ixc3.14 — the per-workspace federation egress allowlist (fail-closed:
               SERVICE may dial ONLY these endpoints, enforced by the native engine). */}
           <FederationControl className="ml-1" />
+          <button
+            type="button"
+            aria-expanded={askOpen === true}
+            onClick={() => setAskOpen((open) => !open)}
+            title="Ask in plain language, with a language model of your choice"
+            className={cn(
+              "ml-1 flex items-center gap-1.5 rounded-md border px-1.5 py-0.5 text-[11px] font-medium",
+              askOpen ? "bg-primary/10 text-primary" : "bg-background text-muted-foreground hover:bg-accent/40",
+            )}
+          >
+            <MessageCircleQuestionMark className="size-3.5" aria-hidden />
+            Ask
+          </button>
           <div className="ml-auto flex items-center gap-1.5">
             <Button
               size="sm"
@@ -900,6 +944,11 @@ export function QueryWorkbench() {
             <span className="ml-1 text-[11px] text-muted-foreground">⌘↵</span>
           </div>
         </div>
+        {askOpen !== null && (
+          <React.Suspense fallback={null}>
+            <AskBar key={workspace?.id} open={askOpen} onQuery={onAskedQuery} />
+          </React.Suspense>
+        )}
         <WorkbenchSparqlEditor
           id="repl-query"
           value={query}

@@ -22,6 +22,7 @@ import {
   type PreparedRequest,
   EndpointError,
   buildSparqlRequest,
+  noAnswer,
 } from "./endpoint.js";
 
 // ---------------------------------------------------------------------------
@@ -148,9 +149,12 @@ export async function runEndpointExplain(
     try {
       return await fetchImpl(prepared.url, prepared.init);
     } catch (e) {
-      const base = e instanceof Error ? e.message : String(e);
       throw new EndpointError(
-        `Could not reach the endpoint (${base}). This is usually a CORS block, a refused connection, or a mixed-content block (HTTPS page → http endpoint).`,
+        noAnswer(
+          e,
+          (reason) =>
+            `Could not reach the endpoint (${reason}). This is usually a CORS block, a refused connection, or a mixed-content block (HTTPS page → http endpoint).`,
+        ),
         null,
       );
     }

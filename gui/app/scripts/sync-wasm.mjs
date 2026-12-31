@@ -76,6 +76,7 @@ for (const [dir, tool] of [
   ["policy", "Policies"],
   ["prov", "Lineage"],
   ["fedclient", "Federated plan"],
+  ["nlq", "Ask"],
 ]) {
   const pkg = join(here, "..", "..", "..", "crates", `sparq-${dir}-wasm`, "pkg");
   const stem = `sparq_${dir}_wasm`;

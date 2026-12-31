@@ -17,6 +17,7 @@ mod explain;
 mod federation;
 mod forms;
 mod links;
+mod network;
 mod odrl;
 
 use engine::EngineState;
@@ -37,10 +38,18 @@ pub fn run() {
         // unregistered the webview's runtime `fs` lookup fails and the GUI degrades to the
         // browser localStorage backend.
         .plugin(tauri_plugin_fs::init())
+        .plugin(network::stay_in_the_app())
         // The single native store, shared across all command invocations.
         .manage(EngineState::new())
         // The native SERVICE runs in flight, so `cancel_service_query` can find one by id.
         .manage(federation::ServiceRuns::default())
+        // The servers that the user agreed to, and the requests in flight.
+        .manage(network::Consent::default())
+        .manage(network::HttpRuns::default())
+        .setup(|app| {
+            network::load_consent(app.handle());
+            Ok(())
+        })
         .invoke_handler(tauri::generate_handler![
             // [OPUS-4.8] sq-ixc3.13 — the Import drawer's native loader: decode a pasted
             // document (`load_text`) or a disk file (`load_path`, incl. compressed + native-only
@@ -72,6 +81,11 @@ pub fn run() {
             federation::query_service,
             // Only flags a run this process started; an unknown id is harmless.
             federation::cancel_service_query,
+            // Every other request that leaves the machine: the CSP keeps the page from making any
+            // itself. The user agrees to each server once, in a dialog that no script can answer.
+            network::http_request,
+            network::cancel_http_request,
+            network::review_allowed_servers,
             // [FABLE-5] sq-ixc3.19 — the plan explorer's ONE native command (the second
             // reviewed exception, after query_service): structured EXPLAIN / EXPLAIN
             // ANALYZE over a native snapshot of the live workspace store, because only

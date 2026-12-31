@@ -23,7 +23,8 @@
 // dialed). An empty allowlist therefore refuses every SERVICE endpoint: the default is closed.
 // The allowlist is the user's explicit per-workspace configuration (the GUI equivalent of the
 // server operator's `--service-allow`); the webview passes it per-call because the setting
-// lives with the workspace record the frontend owns.
+// lives with the workspace record the frontend owns. A script could pass another list, so the
+// user agrees to each entry once in a dialog of the operating system (network.rs).
 //
 // HONESTY: no performance number is asserted. Remote round-trips are bounded by the transport's
 // own finite default timeout (sparq-engine-service `HttpTransport`), so a slow endpoint errors
@@ -38,6 +39,8 @@
 use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
+
+use crate::network::{system_dialog, Consent};
 
 /// The answer to a native SERVICE run, tagged with the form of the query the ENGINE parsed, so
 /// the webview never has to guess it from the text. Serialises as `{ kind, body }`.
@@ -132,13 +135,22 @@ impl Drop for LiveRun {
 /// [`cancel_service_query`]. The answer has the same shape the in-tab WASM engine produces, so
 /// the existing multi-view result panel renders it unchanged.
 #[tauri::command]
-pub async fn query_service(
+pub async fn query_service<R: tauri::Runtime>(
+    window: tauri::WebviewWindow<R>,
+    consent: tauri::State<'_, Consent>,
     runs: tauri::State<'_, ServiceRuns>,
     run_id: String,
     dataset: String,
     query: String,
     allow: Vec<String>,
 ) -> Result<ServiceAnswer, String> {
+    if cfg!(feature = "federation") {
+        let (consent, entries) = (consent.inner().clone(), allow.clone());
+        let ask = system_dialog(window);
+        tauri::async_runtime::spawn_blocking(move || consent.permit_service(&entries, &*ask))
+            .await
+            .map_err(|e| format!("The question to the user failed: {e}"))??;
+    }
     run_off_thread(&runs, run_id, dataset, query, allow).await
 }
 

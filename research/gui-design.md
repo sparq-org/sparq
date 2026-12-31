@@ -242,7 +242,7 @@ GUI framework decision and several phases have **shipped to `main`**. What exist
 
 What is **still greenfield**: there is no `uniffi` / `cargo-ndk` / `xcframework` in the tree
 (the mobile leg is unstarted). The persistent **workspace model**, the per-workspace
-**inference toggles** and the **Credentials** workspace are available. In-workspace NLQ and the Solid workspace remain proposals.
+**inference toggles**, the **Credentials** workspace and in-workspace NLQ are available. The Solid workspace remains a proposal.
 
 ### The reuse surface that already exists
 
@@ -396,7 +396,7 @@ A workspace is a named, persisted bundle of:
 2. **SPARQL editor state** — the current query text, prefix declarations, and recent-query
    history, restored on reopen.
 3. **An optional natural-language-query (NLQ) configuration** — see "Honesty tier" below;
-   active only when the user supplies a model API key.
+   active only when the user names a model. Not persisted so far: a reload forgets it.
 4. **Inference-mode toggles** — per-workspace on/off switches for RDFS / OWL-RL / N3 closure
    (see below).
 5. **An optional workspace type** selects the opening tool (§2b).
@@ -439,26 +439,29 @@ materialises (or, on toggle-off, drops back to) the base graph; the design must 
 to the user whether a query runs over the base or the materialised graph at that moment. No
 performance claim is made about materialisation cost (this work box is non-canonical).
 
-### In-workspace natural-language query (proposed, `sq-96o1`)
+### In-workspace natural-language query (`sq-96o1`, #2959)
 
-When — and only when — the user supplies their **own model API key**, a workspace can offer
-NL→SPARQL: the user types a question, the engine's introspection grounds a schema summary,
-a model proposes SPARQL, and the engine validates + executes it (with a repair round on a
-parse/exec failure). This is the **native `sparq-nlq` loop** (ground → generate → validate
-→ execute → repair); the GUI is a front door to it with the user's key as the model backend.
+**Ask**, a bar in the Query tool, offers NL→SPARQL when, and only when, the user names a model:
+Anthropic or OpenAI with their **own key**, or any address with OpenAI's chat completions, such
+as Ollama on the same computer. `sparq-nlq-wasm` runs the `sparq-nlq` loop in the tab (summary
+of the data → prompt → checks → at most two repairs). It returns the query and runs nothing.
+The page sends the prompts, so the address and the key never enter the module, and it runs the
+checked query like any other.
 
 **Honesty tier — do NOT overclaim (load-bearing).** On the static site this surface is a
 **captured-output `walkthrough`** with `IS_LIVE_LLM = false`: the *plumbing and executed
 results* are real, but the NL→SPARQL *generation step* is a committed `ReplayLlm` fixture,
-NOT a live model (`site/src/lib/genai.ts` header). In the embedded app the generation step
-becomes **live only because the user brought a model + key** — it is the **model-backed /
-native tier**, contingent on that key and a reachable model host. The GUI must (a) state
-that the key is the user's and never bundle one, (b) keep the standing caveat that
-**NLQ exec-accuracy is not a correctness guarantee** — a query can parse, execute and return
-rows while answering the wrong question (the site's genai page already says this), and
-(c) never silently dress the captured `walkthrough` up as live when no key is present. The
-key is a credential and is handled per §2b (workspace-scoped, OS-keychain, never persisted in
-plaintext workspace metadata).
+NOT a live model (`site/src/lib/genai.ts` header). In the app the generation step is **live
+only because the user brought a model**. The GUI must (a) never bundle a key or a model,
+(b) keep the standing caveat that a query can parse, run and return rows while answering
+another question, and (c) never dress the captured `walkthrough` up as live when no model is
+chosen.
+
+**The key** stays in the memory of the page. It is not in the workspace, the browser's storage
+or a log, so a reload forgets it. An OS keychain on the desktop could keep it longer; that is
+not built. A key is never sent over plain `http://` to another computer, and requests follow no
+redirect. **The data:** the summary holds sample values. The bar says so, names the host and
+shows the exact text before the first request.
 
 ## 2b. Credentials workspace and Solid proposal
 
@@ -544,7 +547,7 @@ SPARQL engine and ~20 showcase surfaces, and the MVP workbench + server-connect 
 | RSP-QL streaming windows | Window config + R/I/DSTREAM tick view | **`live-new-wasm`** — `rsp-playground.tsx`, `sparq-rsp-wasm.ts` |
 | Vector kNN (`vec:nearest`) | Ranked neighbours and SPARQL results | **`live-new-wasm`** — `sparq-vectors-wasm` scans supplied vectors or label hashes. Label hashing compares spelling, not meaning. |
 | GeoSPARQL (`geof:`, topology) | Plain grid and spatial-join results | **`live-new-wasm`** — `sparq-geo-wasm` runs spatial queries and converts WKT and GML for drawing. |
-| GenAI / NLQ (schema-card / VoID → NL→SPARQL) | Schema card + NL prompt → generated SPARQL | **`walkthrough`** — `sparq-nlq` / `sparq-introspect` native, needs a model backend |
+| GenAI / NLQ (schema-card / VoID → NL→SPARQL) | Schema card + NL prompt → generated SPARQL | **`walkthrough`** on the site. In the app **`live-new-wasm`** with the user's own model — `sparq-nlq-wasm` writes the prompts and checks the replies (§2a) |
 | ZK query proofs (BGP+FILTER, attestation, revocation) | Commit → prove → verify, in-tab | **`live-bbjs`** — `zk-car-hire.tsx`, `zk-prover.ts` via `@noir-lang/noir_js` + `@aztec/bb.js` UltraHonk. **Not externally audited** |
 | MPC federation (additive sharing) | Multi-party threshold demo | **`live-sim`** — `mpc-demo.tsx`, `mpc-sim.ts` — a faithful JS illustration, **not** the native `sparq-mpc` protocol, no CSPRNG, **not** live MPC |
 | Access control (Solid WAC/ACP) FROM NAMED restriction | (user, app)-pair → different result sets | **`live`** (engine restriction) — `solid-pairs-demo.tsx`; ACP decision materialized at build time |
@@ -554,9 +557,9 @@ SPARQL engine and ~20 showcase surfaces, and the MVP workbench + server-connect 
 | PROV-O lineage of derived data | CONSTRUCT or DESCRIBE and its record | **`live-new-wasm`** — `sparq-prov-wasm`. Adding to the workspace is explicit |
 
 The honest pattern: everything in the **lean wasm bundle** (core SPARQL, data formats,
-SHACL) is `live`. Everything that is an opt-in **native crate not compiled to wasm**
-(nlq, native MPC) is `walkthrough` / `live-sim` /
-`soon`, because the GitHub Pages host has no backend and those crates aren't in `js/wasm`.
+SHACL) is `live`. Everything that needs a backend or an opt-in **native crate not compiled to
+wasm** (native MPC, a language model) is `walkthrough` / `live-sim` /
+`soon`, because the GitHub Pages host has no backend.
 
 ### MVP — a credible workbench around the live engine (SHIPPED)
 
@@ -623,9 +626,8 @@ a. **Persistent cross-session workspace model + Tauri local persistence (`sq-atb
    import local + URL, saved SPARQL editor state, switch/isolate). §2a.
 b. **Per-workspace inference-mode toggles (`sq-tp1m`)** — RDFS/OWL-RL/N3 on/off wired to the
    embedded engine; `live-new-wasm` tier. Depends on (a).
-c. **In-workspace NLQ gated on a user-supplied API key (`sq-96o1`)** — the native
-   `sparq-nlq` loop fronted by the user's key; model-backed/native tier, NOT a silent
-   live-upgrade of the captured `walkthrough`. Depends on (a).
+c. **In-workspace NLQ with the user's own model (`sq-96o1`)** — shipped as **Ask** in the
+   Query tool (§2a); NOT a silent live-upgrade of the captured `walkthrough`.
 d. **Solid workspace** remains a proposal (§2b).
 e. **Credentials** supports import and query on both hosts (§2b).
 
@@ -686,6 +688,11 @@ workspaces is a reviewable change" caveat is **resolved**: the adoption already 
   optionally the engine's native `save`/`open` for a snapshot cache (not yet wired). The GUI
   Rust crate inherits the workspace's `forbid(unsafe_code)` posture (see the
   `unsafe-rust-attestation` skill) and the clippy-`-D warnings` discipline.
+- **Network (desktop, SHIPPED, #1053)**: of the two options, a list of servers in the page's CSP or
+  requests made in Rust, the app has the second. The CSP then never changes, and the question to
+  the user sits where no script in the page can answer it (`src/network.rs`). What stays open: a
+  webview may look up or connect to the host of a link ahead of a click, which tells that host
+  nothing but its own name.
 - **Mobile** (later track): the same native library cross-compiled via NDK (Android) and an
   xcframework (iOS) — net-new `uniffi` / `cargo-ndk` work that does not exist in the repo
   yet; spike-gated, possibly with a reduced per-target feature set.
@@ -794,8 +801,7 @@ does not re-open it.
   (`sq-8n1c`); the basePath-aware service-worker fallback (`sq-9zjy`).
 - **Proposed (design-for-review — this revision's new surface):** the persistent
   cross-session **workspace model** + Tauri local persistence (`sq-atb0`); per-workspace
-  **inference toggles** (`sq-tp1m`); in-workspace **NLQ** gated on a user-supplied key
-  (`sq-96o1`); **Solid workspace** (`sq-tlo2`); plus the Phase-3 viz/heavy-showcase beads
+  **inference toggles** (`sq-tp1m`); **Solid workspace** (`sq-tlo2`); plus the Phase-3 viz/heavy-showcase beads
   (`sq-lyp8` / `sq-zeai` / `sq-6v53` / `sq-9w4t`) and the still-greenfield **mobile** leg
   (no `uniffi`/`cargo-ndk` yet).
 - **Hard `needs:user` blockers (cannot be designed away):** Apple notarization / Windows
@@ -804,7 +810,7 @@ does not re-open it.
   merge gate; and the highest-uncertainty new piece, the **Solid OIDC/DPoP auth flow** in a
   Tauri webview (spike-gated). Mobile GUI artifacts are net-new — no rows in `release.yml`.
 - **Caveats (honesty tiers preserved):** **in-workspace NLQ is model-backed** — live only
-  when the user supplies their own key and a reachable model; otherwise the captured
+  with the user's own reachable model; the site keeps its captured
   `walkthrough` (`IS_LIVE_LLM = false`, `genai.ts`) — and exec-accuracy is **not** a
   correctness guarantee. **Inference toggles are the native / in-browser-wasm tier**
   (`live-new-wasm`) — real closure, never a mock. The ZK/MPC surfaces (`zk-car-hire.tsx`,
@@ -824,8 +830,8 @@ does not re-open it.
   sparql-editor.tsx,rdf-editor.tsx,solid-pairs-demo.tsx}`,
   `.github/workflows/gui.yml`.
 - GUI impl beads (proposed track): `sq-atb0` (workspace model), `sq-tp1m` (inference
-  toggles), `sq-96o1` (NLQ), `sq-tlo2` (cred/Solid), `sq-3p0z` (VC import, #822);
-  shipped: `sq-2e93` / `sq-jpki` / `sq-n5aw` / `sq-x0kp` / `sq-daru` / `sq-2mke` / `sq-9ij6` /
+  toggles), `sq-tlo2` (cred/Solid), `sq-3p0z` (VC import, #822);
+  shipped: `sq-96o1` (NLQ) / `sq-2e93` / `sq-jpki` / `sq-n5aw` / `sq-x0kp` / `sq-daru` / `sq-2mke` / `sq-9ij6` /
   `sq-he72` / `sq-bu69` / `sq-8n1c` / `sq-9zjy`.
 - Honesty tiers: `site/src/lib/genai.ts` (`IS_LIVE_LLM = false`), `site/src/lib/inference.ts`
   + `reason-wasm.ts`, `site/src/lib/solid-acl.ts`, `crates/sparq-solid/src/rewrite.rs`,

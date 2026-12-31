@@ -282,6 +282,14 @@ export function hasNativeForms(): boolean {
 }
 
 /**
+ * Show the servers that the user has agreed to, in a dialog of the operating system which also
+ * offers to forget them (`review_allowed_servers`, gui/src-tauri/src/network.rs).
+ */
+export async function reviewAllowedServers(): Promise<void> {
+  await tauriInvoke()?.<void>("review_allowed_servers");
+}
+
+/**
  * [OPUS-4.8] sq-cno90 (#820 follow-up) — probe the REAL on-disk byte size of the
  * `$APPLOCALDATA/workspaces` tree through the native `disk_usage` command, or `null` outside the
  * desktop shell (the web target has no native FS — the status bar falls back to the snapshot-bytes

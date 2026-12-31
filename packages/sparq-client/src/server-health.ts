@@ -26,7 +26,7 @@
 // single fetch with `performance.now()` and label it as a measured per-request latency.
 
 import type { EndpointConfig } from "./endpoint.js";
-import { connectionSafetyWarnings, parseEndpointUrl } from "./endpoint.js";
+import { connectionSafetyWarnings, noAnswer, parseEndpointUrl } from "./endpoint.js";
 import { collectByteStream } from "./decompress.js";
 import { parseNTriples, type RdfStatement, type RdfTerm } from "./pretty-turtle.js";
 
@@ -511,12 +511,13 @@ function authHeaders(
 
 /** Map a transport failure (the opaque browser `TypeError`) to an honest error message. */
 function transportError(e: unknown): string {
-  const base = e instanceof Error ? e.message : String(e);
-  return (
-    `Could not reach the server (${base}). This is usually a CORS block (sparq-server emits ` +
-    `no CORS headers by default — opt this origin in with --cors-allow-origin), a refused ` +
-    `connection (is the server running and reachable?), or a mixed-content block (HTTPS page ` +
-    `→ http endpoint).`
+  return noAnswer(
+    e,
+    (reason) =>
+      `Could not reach the server (${reason}). This is usually a CORS block (sparq-server emits ` +
+      `no CORS headers by default — opt this origin in with --cors-allow-origin), a refused ` +
+      `connection (is the server running and reachable?), or a mixed-content block (HTTPS page ` +
+      `→ http endpoint).`,
   );
 }
 

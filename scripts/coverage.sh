@@ -137,6 +137,7 @@ PER_COMMIT_CRATES=(
   sparq-introspect
   sparq-mpc
   sparq-nlq
+  sparq-nlq-wasm
   sparq-parse
   sparq-reason
   sparq-rsp
@@ -359,6 +360,7 @@ SHARD_GROUPS=(
     sparq-mpc-wasm
     sparq-n3-patch
     sparq-nlq
+    sparq-nlq-wasm
     sparq-policy
     sparq-reason-diff
     sparq-reason-dl
