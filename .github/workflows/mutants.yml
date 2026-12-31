@@ -85,14 +85,14 @@ jobs:
     # measured. Sharded, each crate gets its OWN per-crate budget in parallel; a slow crate can
     # no longer starve or truncate the rest.
     # sq-qcnn.28: per-crate timeout via matrix.timeout_minutes (defaults 120min).
-    # Heavy crates (solid, zk-compose, vectors, server) override to 360min via include
-    # entries.
+    # Heavy crates (solid, zk-compose) override to 360min via include entries.
     # sq-has2g: sparq-engine is sub-sharded 24×(--shard k/24) at 360min each — it
     # has the largest generated mutant set in the workspace and a high per-mutant test cost, and
     # the single 360min job it used to be never finished, which is why it is still unseeded. See
     # the sparq-engine SUB-SHARDS include block for the sizing rationale.
     # #5892, #2625: sparq-mpc (--shard k/10), sparq-reason (--shard k/20), sparq-shacl
-    # (--shard k/8) and sparq-server (--shard k/16) are sub-sharded for the same reason.
+    # (--shard k/8), sparq-server and sparq-geo (--shard k/16) and sparq-vectors (--shard k/32)
+    # are sub-sharded for the same reason.
     timeout-minutes: ${{ fromJSON(matrix.timeout_minutes || '120') }}
     continue-on-error: true # advisory while the baseline seeds; remove when promoted to gating
     strategy:
@@ -125,9 +125,8 @@ jobs:
           - sparq-core
           # sparq-engine is NOT listed here — it is sub-sharded into 24 include entries below
           # (--shard 0/24 … 23/24). sq-has2g
-          # sparq-reason (20), sparq-server (16), sparq-mpc (10) and sparq-shacl (8) are NOT listed
-          # here either, for the same reason. #5892 #2625
-          - sparq-geo
+          # sparq-vectors (32), sparq-reason (20), sparq-server (16), sparq-geo (16), sparq-mpc (10)
+          # and sparq-shacl (8) are NOT listed here either, for the same reason. #5892 #2625
           - sparq-text
           - sparq-hdt
           - sparq-rsp
@@ -137,7 +136,6 @@ jobs:
           - sparq-serve
           - sparq-zk
           - sparq-zk-compose
-          - sparq-vectors
           - sparq-fedplan
           - sparq-fedclient
           - sparq-policy
@@ -215,8 +213,6 @@ jobs:
           - crate: sparq-solid
             timeout_minutes: 360
           - crate: sparq-zk-compose
-            timeout_minutes: 360
-          - crate: sparq-vectors
             timeout_minutes: 360
           # sq-qcnn.41: sparq-server QUIRK — measure it FEATURE-ON, so the ceiling
           # it is about to be seeded with is honest. cargo-mutants generates mutants from the
@@ -568,6 +564,253 @@ jobs:
           - crate: sparq-shacl
             shard: "7/8"
             features: shacl-af,sparql-rl,scs,imports,validate-service
+            incremental: "1"
+            timeout_minutes: 360
+          # #2625: sparq-geo and sparq-vectors SUB-SHARDS. Their features gate whole modules, so
+          # without them every mutant there is trivially missed. The sets are all features except
+          # those that others turn on: `epsg_full` turns `reproject` on. The sizing rule is the one
+          # described for sparq-engine below; 16 and 32 are likewise initial values to RE-TUNE.
+          # sparq-vectors has the larger number because a mutant pays for two recall tests over
+          # 50,000 vectors and a training run over eight seeds: lower it when those get cheaper.
+          # SEEDING: pass all shard artifacts of a crate to ONE `scripts/mutants-gate.py --seed`.
+          - crate: sparq-geo
+            shard: "0/16"
+            features: geof_accessors,geof_aggregates,geosparql_rewrite,topology_index,epsg_full
+            incremental: "1"
+            timeout_minutes: 360
+          - crate: sparq-geo
+            shard: "1/16"
+            features: geof_accessors,geof_aggregates,geosparql_rewrite,topology_index,epsg_full
+            incremental: "1"
+            timeout_minutes: 360
+          - crate: sparq-geo
+            shard: "2/16"
+            features: geof_accessors,geof_aggregates,geosparql_rewrite,topology_index,epsg_full
+            incremental: "1"
+            timeout_minutes: 360
+          - crate: sparq-geo
+            shard: "3/16"
+            features: geof_accessors,geof_aggregates,geosparql_rewrite,topology_index,epsg_full
+            incremental: "1"
+            timeout_minutes: 360
+          - crate: sparq-geo
+            shard: "4/16"
+            features: geof_accessors,geof_aggregates,geosparql_rewrite,topology_index,epsg_full
+            incremental: "1"
+            timeout_minutes: 360
+          - crate: sparq-geo
+            shard: "5/16"
+            features: geof_accessors,geof_aggregates,geosparql_rewrite,topology_index,epsg_full
+            incremental: "1"
+            timeout_minutes: 360
+          - crate: sparq-geo
+            shard: "6/16"
+            features: geof_accessors,geof_aggregates,geosparql_rewrite,topology_index,epsg_full
+            incremental: "1"
+            timeout_minutes: 360
+          - crate: sparq-geo
+            shard: "7/16"
+            features: geof_accessors,geof_aggregates,geosparql_rewrite,topology_index,epsg_full
+            incremental: "1"
+            timeout_minutes: 360
+          - crate: sparq-geo
+            shard: "8/16"
+            features: geof_accessors,geof_aggregates,geosparql_rewrite,topology_index,epsg_full
+            incremental: "1"
+            timeout_minutes: 360
+          - crate: sparq-geo
+            shard: "9/16"
+            features: geof_accessors,geof_aggregates,geosparql_rewrite,topology_index,epsg_full
+            incremental: "1"
+            timeout_minutes: 360
+          - crate: sparq-geo
+            shard: "10/16"
+            features: geof_accessors,geof_aggregates,geosparql_rewrite,topology_index,epsg_full
+            incremental: "1"
+            timeout_minutes: 360
+          - crate: sparq-geo
+            shard: "11/16"
+            features: geof_accessors,geof_aggregates,geosparql_rewrite,topology_index,epsg_full
+            incremental: "1"
+            timeout_minutes: 360
+          - crate: sparq-geo
+            shard: "12/16"
+            features: geof_accessors,geof_aggregates,geosparql_rewrite,topology_index,epsg_full
+            incremental: "1"
+            timeout_minutes: 360
+          - crate: sparq-geo
+            shard: "13/16"
+            features: geof_accessors,geof_aggregates,geosparql_rewrite,topology_index,epsg_full
+            incremental: "1"
+            timeout_minutes: 360
+          - crate: sparq-geo
+            shard: "14/16"
+            features: geof_accessors,geof_aggregates,geosparql_rewrite,topology_index,epsg_full
+            incremental: "1"
+            timeout_minutes: 360
+          - crate: sparq-geo
+            shard: "15/16"
+            features: geof_accessors,geof_aggregates,geosparql_rewrite,topology_index,epsg_full
+            incremental: "1"
+            timeout_minutes: 360
+          - crate: sparq-vectors
+            shard: "0/32"
+            features: structure,kge,compose,structure-shacl,neuro-symbolic,filtered-ann,spqv-provenance,metadata-sidecar,authenticated,delta,approx-ann,vec-predicate,provider,embeddings
+            incremental: "1"
+            timeout_minutes: 360
+          - crate: sparq-vectors
+            shard: "1/32"
+            features: structure,kge,compose,structure-shacl,neuro-symbolic,filtered-ann,spqv-provenance,metadata-sidecar,authenticated,delta,approx-ann,vec-predicate,provider,embeddings
+            incremental: "1"
+            timeout_minutes: 360
+          - crate: sparq-vectors
+            shard: "2/32"
+            features: structure,kge,compose,structure-shacl,neuro-symbolic,filtered-ann,spqv-provenance,metadata-sidecar,authenticated,delta,approx-ann,vec-predicate,provider,embeddings
+            incremental: "1"
+            timeout_minutes: 360
+          - crate: sparq-vectors
+            shard: "3/32"
+            features: structure,kge,compose,structure-shacl,neuro-symbolic,filtered-ann,spqv-provenance,metadata-sidecar,authenticated,delta,approx-ann,vec-predicate,provider,embeddings
+            incremental: "1"
+            timeout_minutes: 360
+          - crate: sparq-vectors
+            shard: "4/32"
+            features: structure,kge,compose,structure-shacl,neuro-symbolic,filtered-ann,spqv-provenance,metadata-sidecar,authenticated,delta,approx-ann,vec-predicate,provider,embeddings
+            incremental: "1"
+            timeout_minutes: 360
+          - crate: sparq-vectors
+            shard: "5/32"
+            features: structure,kge,compose,structure-shacl,neuro-symbolic,filtered-ann,spqv-provenance,metadata-sidecar,authenticated,delta,approx-ann,vec-predicate,provider,embeddings
+            incremental: "1"
+            timeout_minutes: 360
+          - crate: sparq-vectors
+            shard: "6/32"
+            features: structure,kge,compose,structure-shacl,neuro-symbolic,filtered-ann,spqv-provenance,metadata-sidecar,authenticated,delta,approx-ann,vec-predicate,provider,embeddings
+            incremental: "1"
+            timeout_minutes: 360
+          - crate: sparq-vectors
+            shard: "7/32"
+            features: structure,kge,compose,structure-shacl,neuro-symbolic,filtered-ann,spqv-provenance,metadata-sidecar,authenticated,delta,approx-ann,vec-predicate,provider,embeddings
+            incremental: "1"
+            timeout_minutes: 360
+          - crate: sparq-vectors
+            shard: "8/32"
+            features: structure,kge,compose,structure-shacl,neuro-symbolic,filtered-ann,spqv-provenance,metadata-sidecar,authenticated,delta,approx-ann,vec-predicate,provider,embeddings
+            incremental: "1"
+            timeout_minutes: 360
+          - crate: sparq-vectors
+            shard: "9/32"
+            features: structure,kge,compose,structure-shacl,neuro-symbolic,filtered-ann,spqv-provenance,metadata-sidecar,authenticated,delta,approx-ann,vec-predicate,provider,embeddings
+            incremental: "1"
+            timeout_minutes: 360
+          - crate: sparq-vectors
+            shard: "10/32"
+            features: structure,kge,compose,structure-shacl,neuro-symbolic,filtered-ann,spqv-provenance,metadata-sidecar,authenticated,delta,approx-ann,vec-predicate,provider,embeddings
+            incremental: "1"
+            timeout_minutes: 360
+          - crate: sparq-vectors
+            shard: "11/32"
+            features: structure,kge,compose,structure-shacl,neuro-symbolic,filtered-ann,spqv-provenance,metadata-sidecar,authenticated,delta,approx-ann,vec-predicate,provider,embeddings
+            incremental: "1"
+            timeout_minutes: 360
+          - crate: sparq-vectors
+            shard: "12/32"
+            features: structure,kge,compose,structure-shacl,neuro-symbolic,filtered-ann,spqv-provenance,metadata-sidecar,authenticated,delta,approx-ann,vec-predicate,provider,embeddings
+            incremental: "1"
+            timeout_minutes: 360
+          - crate: sparq-vectors
+            shard: "13/32"
+            features: structure,kge,compose,structure-shacl,neuro-symbolic,filtered-ann,spqv-provenance,metadata-sidecar,authenticated,delta,approx-ann,vec-predicate,provider,embeddings
+            incremental: "1"
+            timeout_minutes: 360
+          - crate: sparq-vectors
+            shard: "14/32"
+            features: structure,kge,compose,structure-shacl,neuro-symbolic,filtered-ann,spqv-provenance,metadata-sidecar,authenticated,delta,approx-ann,vec-predicate,provider,embeddings
+            incremental: "1"
+            timeout_minutes: 360
+          - crate: sparq-vectors
+            shard: "15/32"
+            features: structure,kge,compose,structure-shacl,neuro-symbolic,filtered-ann,spqv-provenance,metadata-sidecar,authenticated,delta,approx-ann,vec-predicate,provider,embeddings
+            incremental: "1"
+            timeout_minutes: 360
+          - crate: sparq-vectors
+            shard: "16/32"
+            features: structure,kge,compose,structure-shacl,neuro-symbolic,filtered-ann,spqv-provenance,metadata-sidecar,authenticated,delta,approx-ann,vec-predicate,provider,embeddings
+            incremental: "1"
+            timeout_minutes: 360
+          - crate: sparq-vectors
+            shard: "17/32"
+            features: structure,kge,compose,structure-shacl,neuro-symbolic,filtered-ann,spqv-provenance,metadata-sidecar,authenticated,delta,approx-ann,vec-predicate,provider,embeddings
+            incremental: "1"
+            timeout_minutes: 360
+          - crate: sparq-vectors
+            shard: "18/32"
+            features: structure,kge,compose,structure-shacl,neuro-symbolic,filtered-ann,spqv-provenance,metadata-sidecar,authenticated,delta,approx-ann,vec-predicate,provider,embeddings
+            incremental: "1"
+            timeout_minutes: 360
+          - crate: sparq-vectors
+            shard: "19/32"
+            features: structure,kge,compose,structure-shacl,neuro-symbolic,filtered-ann,spqv-provenance,metadata-sidecar,authenticated,delta,approx-ann,vec-predicate,provider,embeddings
+            incremental: "1"
+            timeout_minutes: 360
+          - crate: sparq-vectors
+            shard: "20/32"
+            features: structure,kge,compose,structure-shacl,neuro-symbolic,filtered-ann,spqv-provenance,metadata-sidecar,authenticated,delta,approx-ann,vec-predicate,provider,embeddings
+            incremental: "1"
+            timeout_minutes: 360
+          - crate: sparq-vectors
+            shard: "21/32"
+            features: structure,kge,compose,structure-shacl,neuro-symbolic,filtered-ann,spqv-provenance,metadata-sidecar,authenticated,delta,approx-ann,vec-predicate,provider,embeddings
+            incremental: "1"
+            timeout_minutes: 360
+          - crate: sparq-vectors
+            shard: "22/32"
+            features: structure,kge,compose,structure-shacl,neuro-symbolic,filtered-ann,spqv-provenance,metadata-sidecar,authenticated,delta,approx-ann,vec-predicate,provider,embeddings
+            incremental: "1"
+            timeout_minutes: 360
+          - crate: sparq-vectors
+            shard: "23/32"
+            features: structure,kge,compose,structure-shacl,neuro-symbolic,filtered-ann,spqv-provenance,metadata-sidecar,authenticated,delta,approx-ann,vec-predicate,provider,embeddings
+            incremental: "1"
+            timeout_minutes: 360
+          - crate: sparq-vectors
+            shard: "24/32"
+            features: structure,kge,compose,structure-shacl,neuro-symbolic,filtered-ann,spqv-provenance,metadata-sidecar,authenticated,delta,approx-ann,vec-predicate,provider,embeddings
+            incremental: "1"
+            timeout_minutes: 360
+          - crate: sparq-vectors
+            shard: "25/32"
+            features: structure,kge,compose,structure-shacl,neuro-symbolic,filtered-ann,spqv-provenance,metadata-sidecar,authenticated,delta,approx-ann,vec-predicate,provider,embeddings
+            incremental: "1"
+            timeout_minutes: 360
+          - crate: sparq-vectors
+            shard: "26/32"
+            features: structure,kge,compose,structure-shacl,neuro-symbolic,filtered-ann,spqv-provenance,metadata-sidecar,authenticated,delta,approx-ann,vec-predicate,provider,embeddings
+            incremental: "1"
+            timeout_minutes: 360
+          - crate: sparq-vectors
+            shard: "27/32"
+            features: structure,kge,compose,structure-shacl,neuro-symbolic,filtered-ann,spqv-provenance,metadata-sidecar,authenticated,delta,approx-ann,vec-predicate,provider,embeddings
+            incremental: "1"
+            timeout_minutes: 360
+          - crate: sparq-vectors
+            shard: "28/32"
+            features: structure,kge,compose,structure-shacl,neuro-symbolic,filtered-ann,spqv-provenance,metadata-sidecar,authenticated,delta,approx-ann,vec-predicate,provider,embeddings
+            incremental: "1"
+            timeout_minutes: 360
+          - crate: sparq-vectors
+            shard: "29/32"
+            features: structure,kge,compose,structure-shacl,neuro-symbolic,filtered-ann,spqv-provenance,metadata-sidecar,authenticated,delta,approx-ann,vec-predicate,provider,embeddings
+            incremental: "1"
+            timeout_minutes: 360
+          - crate: sparq-vectors
+            shard: "30/32"
+            features: structure,kge,compose,structure-shacl,neuro-symbolic,filtered-ann,spqv-provenance,metadata-sidecar,authenticated,delta,approx-ann,vec-predicate,provider,embeddings
+            incremental: "1"
+            timeout_minutes: 360
+          - crate: sparq-vectors
+            shard: "31/32"
+            features: structure,kge,compose,structure-shacl,neuro-symbolic,filtered-ann,spqv-provenance,metadata-sidecar,authenticated,delta,approx-ann,vec-predicate,provider,embeddings
             incremental: "1"
             timeout_minutes: 360
           # sq-has2g: sparq-engine SUB-SHARDS — seed the LARGEST crate.
