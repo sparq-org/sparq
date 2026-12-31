@@ -3,7 +3,7 @@
   "7797": {
    "cargo": true,
    "failed": {
-    "at": "2026-12-31T18:31:17.180511+00:00",
+    "at": "2026-12-31T22:24:35.994156+00:00",
     "note": "ci-fast ended as failure"
    },
    "message": "This updates quick-xml.\n",
@@ -15,7 +15,7 @@
   "7798": {
    "cargo": true,
    "failed": {
-    "at": "2026-12-31T18:31:17.180511+00:00",
+    "at": "2026-12-31T22:24:35.994156+00:00",
     "note": "ci-fast ended as failure"
    },
    "message": "This updates itertools.\n",
@@ -43,7 +43,7 @@
   "8062": {
    "cargo": true,
    "failed": {
-    "at": "2026-12-31T18:52:38.071243+00:00",
+    "at": "2026-12-31T22:24:35.994156+00:00",
     "note": "docs-quality ended as failure, it needs an audit record in supply-chain/, which a thread has to add"
    },
    "message": "This updates smallvec.\n",
@@ -58,7 +58,7 @@
    "note": "held for .github/actions/zk-exact-setup/ (a job of the release train uses this action); held for bench.yml#bench (a job that publishes, signs or can change something uses this pin)",
    "reason": "held for .github/actions/zk-exact-setup/ (a job of the release train uses this action); held for bench.yml#bench (a job that publishes, signs or can change something uses this pin)",
    "rules": "b7ba30b841b8dfccbfe33a718e33c7e1c180f5bb5342e6cd3f3c606e6af2f772",
-   "sha": "00f74bb62490ee129c33554cf9175d3d3c6f3c58"
+   "sha": "f0b871d0c70a0a94fe04f1a6cce5d820a66652cd"
   },
   "8072": {
    "cargo": false,
