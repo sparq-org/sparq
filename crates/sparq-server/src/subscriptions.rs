@@ -712,7 +712,8 @@ pub mod sse {
     /// opens — SSE cannot set a status once the stream is flowing — classified to match the
     /// `/sparql` endpoint (`crate::http::engine_error_response`): missing/non-SELECT/malformed
     /// query → **400**; the initial evaluation over the row cap (`--max-results` /
-    /// `--max-query-rows`) → **413**; the initial evaluation timing out, or subscription-slot
+    /// `--max-query-rows`) or `--max-query-bytes` → **413**; a `SERVICE` that the egress allowlist
+    /// refuses → **403**; the initial evaluation timing out, or subscription-slot
     /// exhaustion → **503**; any other engine error → **500**. The status is carried on the
     /// `super::Refusal`. On success the response is `text/event-stream` and the first two
     /// frames are the `subscribed` ack and the full initial result.

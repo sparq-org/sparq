@@ -86,7 +86,8 @@ The subscription is **refused** with an `error` message (and no slot is consumed
 * the server already holds `--max-subscriptions` subscriptions in total (default 256);
 * the initial evaluation fails, for example on a limit such as `--max-results` or
   `--query-timeout`. The message, and on `/subscriptions/sse` the status, are those that
-  `/sparql` gives for the same query.
+  `/sparql` gives for the same query while it has not begun its answer. A streamed answer of
+  `/sparql` that meets a limit later on is a `200` that breaks off.
 
 ### unsubscribe
 
