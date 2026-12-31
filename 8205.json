@@ -1,0 +1,14 @@
+{
+ "pr": 8205,
+ "sha": "0e3f44f6aeb0a3e6478c0a5408f6568f9e7c3dc4",
+ "title": "fix(gui): keep every imported file and judge credentials by their real dates",
+ "message": "",
+ "thread": "cmsg_01SxfworQBfyevnJT75QXMSGXpCq5KKW83HUzEep3BL37S",
+ "joined": "2026-12-31T02:05:07.540633+00:00",
+ "hold_from": "2026-12-31T02:05:07.540633+00:00",
+ "reruns": 0,
+ "built_with": "",
+ "fixes_main": "",
+ "note": "",
+ "side_check_ok": ""
+}
