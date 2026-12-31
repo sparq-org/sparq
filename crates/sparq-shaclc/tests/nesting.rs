@@ -62,6 +62,25 @@ fn nesting_beyond_the_bound_is_an_error_never_a_crash() {
     }
 }
 
+/// The bound is on what is open at once: a long document may open and close each construct
+/// more often.
+#[test]
+fn what_is_closed_again_does_not_count() {
+    let strict = "(<p>|^<q>)/<r>* <C>|!<D>|@<S> hasValue=<<( <a> <b> <c> )>> { in=[1 2] . } . \
+        closed=true|!in=1 . ";
+    let extended = "<p> % <q> 1, [ <r> 2 ; <s> 3 ], (1 (2)) ; <t> 4 % . ";
+    for (profile, line) in [
+        (Profile::Strict, strict.to_owned()),
+        (Profile::Extended, format!("{strict}{extended}")),
+    ] {
+        let doc = |n| format!("shape <x> {{ {} }}", line.repeat(n));
+        let (once, _) = parse(&doc(1), DEFAULT_BASE, profile).expect("one line");
+        let (often, _) = parse(&doc(600), DEFAULT_BASE, profile).expect("600 lines");
+        // The ontology and the shape are stated once.
+        assert_eq!(often.len() - 2, 600 * (once.len() - 2));
+    }
+}
+
 /// Every way in which the description of one blank node can contain that of the
 /// next: `S` and `N` are the two nodes, `A` to `E` helpers.
 const LINKS: [&str; 17] = [

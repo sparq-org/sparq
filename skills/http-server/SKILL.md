@@ -337,7 +337,9 @@ CONSTRUCT/DESCRIBE). <!-- sq-406acc --> An **absent / empty / `*/*` `Accept` get
 that default**; a present `Accept` that names **only unsupported media types without `*/*` is
 `406 Not Acceptable`** (Oxigraph parity, w3c/sparql-protocol#40) — sparq no longer silently
 falls back to JSON in that case (the EXPLAIN `Accept: text/x-sparq-explain` short-circuits this
-and the Graph-Store-Protocol read path keeps its lenient default):
+and the Graph-Store-Protocol read path keeps its lenient default). A type that the header names
+keeps its own weight, also `q=0`; `text/*`, `application/*` and `*/*` speak for the types that it
+does not name:
 
 | Query form | Accept | Content-Type returned |
 | --- | --- | --- |
@@ -410,7 +412,40 @@ A worker that dies mid-result (an engine panic) is treated as a truncation, not 
 the completeness claim is only ever made when the engine itself returned success. **A
 well-formed, correctly-terminated SHORT `200` is a forbidden outcome** — `--max-results` remains
 an honest refusal, never a silent truncation, and hitting it mid-stream drops the closing `]}}`
-rather than emitting a clean short document.
+rather than emitting a clean short document. Only a client that asks for it gets part of an answer:
+
+**Partial answers (`partial=true`).** Add the parameter to a SELECT with JSON results, in the URL
+or the form body (the body wins). If the deadline, `--max-results`, `--max-query-rows` or
+`--max-query-bytes` stops the query after its first rows, the response is a `200` with a complete
+document. Its last member says why it stopped and how to go on:
+
+```sh
+curl -G http://127.0.0.1:3030/sparql --data-urlencode 'query=SELECT ?s ?o WHERE { ?s <http://ex/p> ?o }' \
+     --data-urlencode 'partial=true'
+# {"head":…,"results":{"bindings":[…]},"partial":{"reason":"max-rows","next":"1-…","rows":1000}}
+```
+
+- `reason` is `deadline`, `max-rows` or `max-bytes`, and `rows` counts the rows of this part. A
+  complete answer ends with `"partial":false`.
+- Send the same query with `partial=<next>` for the next part. The parts, joined in order, are the
+  complete answer. `LIMIT` and `OFFSET` apply to all of it together.
+- `next` is `null` if the rest can't follow: the query calls `RAND`, `UUID`, `STRUUID`, `NOW`,
+  `BNODE`, `SERVICE` or an extension function or aggregate, or a `DISTINCT` reached a row or byte
+  cap that also counts the rows it has seen.
+- A token holds for its query, dataset and store version. A malformed token, or one for another
+  query, is a `400`. Once the server no longer retains the version (see generation pins), and after a
+  restart or restore, it is a `410`: start again. A token grants nothing, as each request is
+  authorised on its own.
+- Every part evaluates the query again up to its last join, then passes over the rows that were
+  delivered. A part without rows is not an answer, so a query whose joins alone exceed a limit gets
+  the usual `503` or `413`, and so does a sorted or grouped answer that doesn't fit the caps.
+- `--max-results` is the size of a part. Without `--max-query-rows` it also limits the evaluation,
+  so set a larger `--max-query-rows` for sorted answers that are longer than a part.
+- The query stops shortly before the deadline, so that the document can be closed in time.
+- `X-Sparq-Truncated` still gives the reason: as a trailer, or as a header if the part fits one
+  chunk. `X-Sparq-Complete` is sent only for the last part. A cancelled or failed query, and a client
+  that stops reading, still cut the body off as described above.
+- `ASK`, `CONSTRUCT`, `DESCRIBE`, other result formats and EXPLAIN answer `400`.
 
 <!-- sq-0kq6k -->
 **CONSTRUCT / DESCRIBE bodies stream (TTFB).** The RDF-graph response body is written through a
@@ -519,8 +554,8 @@ curl -G http://127.0.0.1:3030/sparql \
 > - **Send the query** as the raw `application/sparql-query` body (preferred), OR as the
 >   `query=` value of an `application/x-www-form-urlencoded` body. No other Content-Type is
 >   accepted (else **415**); missing Content-Type is **415**.
-> - **Dataset graphs** (`default-graph-uri` / `named-graph-uri` / `union-default-graph`) ride
->   the **URL query string**, never the body — even when the query is the raw body.
+> - **Dataset graphs** (`default-graph-uri` / `named-graph-uri`) ride the **URL query string**.
+>   A form may name more of them in its body, as with POST.
 > - **Query-only:** an `update=` form field is a **400** and an `application/sparql-update`
 >   body is a **415** (it is not a valid operation under QUERY). Use POST for an update.
 > - It enforces the SAME auth / egress gates as GET/POST (a QUERY is a read — gated by
@@ -553,7 +588,9 @@ curl -G http://127.0.0.1:3030/sparql \
 > `Accept: text/csv` falls back to a JSON boolean** (CSV/TSV have no boolean serialisation). Run
 > it with
 > `cargo test -p sparq-conformance --features http-protocol --test http_protocol_suite`; the row
-> is in the central scoreboard (`W3C SPARQL 1.1 Protocol (HTTP)`).
+> is in the central scoreboard (`W3C SPARQL 1.1 Protocol (HTTP)`). The same test target sends the
+> W3C's own protocol and Graph Store manifests, after `scripts/fetch-conformance.sh` (row
+> `W3C SPARQL 1.1 Protocol and Graph Store manifests`).
 
 <!-- sq-1uuxz: comment separates the two adjacent blockquotes (markdownlint MD028). -->
 
@@ -773,7 +810,9 @@ stream with a final `event: error` frame. Both transports share one registry + c
 source, so the per-conn / server-wide subscription caps and the `sparq_active_subscriptions`
 gauge count SSE streams and WS subscriptions together.
 
-**5. Graph Store read + write + operational endpoints.**
+**5. Graph Store read + write + operational endpoints.** `graph` is one absolute IRI, else the
+answer is a `400`. Relative IRIs in the body resolve against the name of the graph, and in a
+query or an update without a `BASE` against the URL of the endpoint (`http://host/sparql`).
 
 For the admin examples, substitute your write token for `<TOKEN>`. Run `sparq-server`
 from your build directory or put it on `PATH`.
@@ -802,9 +841,13 @@ curl -X PUT 'http://127.0.0.1:3030/sparql/graph?graph=http://ex/g' \
 # JSON-LD is a 400 if it takes far more memory or time to expand than its size warrants, or has
 # `@list` or `@set` directly inside a term whose `@container` is `@graph`, or a `@context` that puts a
 # keyword together from parts, such as `"@vocab": "@"`.
-# POST = MERGE (additive); selector-less POST to /sparql/graph creates a fresh server-named graph:
+# POST = MERGE (additive); selector-less POST to /sparql/graph creates a fresh server-named graph
+# and names it in the Location header:
 curl -X POST 'http://127.0.0.1:3030/sparql/graph?graph=http://ex/g' \
      -H 'content-type: application/n-triples' --data '<http://ex/s2> <http://ex/p> <http://ex/o2> .'
+# POST of several files at once (all or nothing; blank nodes stay apart by file):
+curl 'http://127.0.0.1:3030/sparql/graph?graph=http://ex/g' \
+     -F 'a=@one.ttl;type=text/turtle' -F 'b=@two.nt;type=application/n-triples'
 # DELETE = DROP the graph (204; 404 if a named graph is absent; ?default → CLEAR DEFAULT, always 204):
 curl -X DELETE 'http://127.0.0.1:3030/sparql/graph?graph=http://ex/g'
 
@@ -1192,7 +1235,8 @@ advertise itself as a discoverable federation node by serving two read-only RDF 
 
 - `GET /.well-known/void` — a [W3C VoID](https://www.w3.org/TR/void/) dataset description
   (`void:triples` / `void:entities` / `void:classes` / `void:properties` + one
-  `void:classPartition` per class and `void:propertyPartition` per predicate), **plus the
+  `void:classPartition` per class and `void:propertyPartition` per predicate, the latter with
+  exact `void:distinctSubjects` and `void:distinctObjects`), **plus the
   characteristic-set source statistics** (sq-mr32, federation A3/Z2): sparq already mines
   per-entity-type predicate co-occurrence + multiplicity (Neumann & Moerkotte characteristic
   sets), so the served VoID also emits them under a documented sparq extension vocab
@@ -1498,15 +1542,12 @@ is the auditable expansion the agent can inspect, never an opaque oracle.
   `{ "canonical_sparql", "keywords": [{ "keyword", "iri", "legendVersion" }], "resolutions": [],
   "warnings": [], "legendVersion" }`.
 - The whole **contract** is `canonical_sparql` — standard SPARQL the agent then runs through the
-  normal `/sparql` path. The endpoint **never executes** the query and never reads the store.
+  normal `/sparql` path. The endpoint **never executes** the query.
 - **Loud-fail**, never a silent guess: an unknown `K:<name>` keyword, a `PREFIX K:` collision, or
   non-conformant input (the canary) is a `400` carrying the transpiler's own message; a non-`POST`
   method is a `405`.
-- `resolutions` is always `[]` in this server build: `V("phrase")` concept resolution needs a
-  graph-bound resolver + an embedder (the crate's `vectors` feature), a **future** extension, so a
-  `V(...)` construct is a `400` here rather than guessed. **Caveat (`sq-26fdp`):** the lexical
-  linker can loud-fail a phrase that IS a verbatim `skos:prefLabel` when it shares a token with a
-  sibling — a known soundness-conservative behaviour, fix tracked separately.
+- `resolutions` lists the entity of each `V("phrase")`. That needs the feature `terse-vectors`;
+  without it a `V(...)` is a `400`.
 
 ```sh
 cargo run -p sparq-server --features terse -- data.ttl --terse
@@ -1517,6 +1558,35 @@ curl -X POST --data-binary 'SELECT ?s WHERE { ?s K:derivedFrom ?o }' \
 #    "keywords":[{"keyword":"derivedFrom","iri":"http://www.w3.org/ns/prov#wasDerivedFrom",
 #    "legendVersion":"pkg-keywords/v1"}],"resolutions":[],"warnings":[],"legendVersion":"pkg-keywords/v1"}
 ```
+
+**Phrases (feature `terse-vectors`, which includes `terse`).** `V("phrase")` becomes the entity of
+the default graph with that label (`skos:prefLabel`, `schema:name`, `foaf:name`, `dcterms:title`,
+`dc:title` or `rdfs:label`, without regard to case). A part of a label also matches if only one
+entity has it. Two entities that fit equally well are a `400` with `candidates`, so write the IRI
+of the one you mean.
+
+If no label matches, a vector can find the nearest entity. The server has no model: the client
+embeds the phrase, with the model that made the store, and sends the vector in a JSON body.
+
+```sh
+cargo run -p sparq-server --features terse-vectors -- --persist ./db --terse --terse-vectors terms.spqv
+curl -X POST -H 'Content-Type: application/json' http://127.0.0.1:3030/terse/transpile \
+  -d '{"query": "SELECT ?d WHERE { ?d <http://ex/about> V(\"kitten\") }", "vectors": {"kitten": [0.9, 0.2]}}'
+# → "resolutions":[{"phrase":"kitten","iri":"http://ex/cat","score":0.99,"runnerUp":"http://ex/dog",
+#    "runnerUpScore":0.31,"confidence":0.68,"method":"vector"}]
+```
+
+- `--terse-vectors FILE` / `SPARQ_TERSE_VECTORS` opens a `.spqv` store (see the `vector-search`
+  skill). Build it from `Graph::open(<dir>)` and use that directory for `--persist`. Startup
+  requires `--terse`, an existing database and no `--restore`. It cannot verify the term ids.
+- When no label matches, the vector lookup returns `409` if the graph fingerprint differs from
+  the store's, even if the request omitted the vector. The fingerprint covers the dictionary
+  term set and default graph triple count. A write can leave both unchanged, and a new import
+  can assign different ids to the same terms. Rebuild the store and restart the server after
+  writes, imports or restores. A live restore drops the loaded vector store.
+- Otherwise a phrase without a label and without a vector is a `400`, and so is a vector of the wrong
+  length. At most 8 phrases of 256 bytes and 1 MiB of JSON per request.
+- A server with `--solid-authz` refuses phrases (`403`): labels are not filtered per user.
 
 **Double opt-in**, OFF by default: compiled only with the `terse` cargo feature **and** served only
 when `--terse` / `SPARQ_TERSE=1` is also set (mirrors `shacl` / `tpf`). Without the feature, zero
@@ -1887,13 +1957,13 @@ quota:
    repeating external calls.
    A query cannot start over once part of its response has been sent.
 3. **Decompression-ratio cap** (`--max-decompress-ratio`, `SPARQ_MAX_DECOMPRESS_RATIO`,
-   default `20`×, `0`=refuse gzip). When a GSP write body arrives `Content-Encoding: gzip`
+   default `20`×, `0`=refuse gzip). When a request body arrives `Content-Encoding: gzip`
    the server inflates it with a hard ceiling of
    `min(ratio × compressed_len, max_body_bytes)`, checked **during** inflate (bounded
    `Read::take`), and refuses with `413` the moment the decompressed output would cross it —
    so a tiny but pathologically compressible body cannot inflate into an OOM. `0` refuses
    gzip bodies outright (fail-closed). *Bounds:* the bodies **the server itself** inflates
-   (GSP `PUT`/`POST`). An unknown `Content-Encoding` is a `415`. *Caveat:* it does **not**
+   (a query, an update or an RDF document). An unknown `Content-Encoding` is a `415`. *Caveat:* it does **not**
    cover a compressed payload the *engine* fetches behind a SPARQL `LOAD <url>` / `SERVICE`
    — those use their own ingest; `SERVICE` egress is bounded separately by limit 4. The
    compressed bytes pass the `--max-body-bytes` gate first, and the decompressed ceiling is

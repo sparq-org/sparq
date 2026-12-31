@@ -20,10 +20,6 @@
 //! # File ownership
 //! **Only bead `sq-i6du2.4` edits this file.**
 
-use rand::SeedableRng;
-use rand::rngs::SmallRng;
-use rand::Rng;
-
 use crate::oracle::evaluate;
 use crate::{
     compile_acp, compile_odrl, compile_wac, statement, AcModel, AccessMode, Audience,
@@ -220,7 +216,6 @@ fn intents_for_client(
     n_txns_per_account: u32,
     constraint_complexity: &ConstraintComplexity,
     policy_fan_in: u8,
-    rng: &mut SmallRng,
 ) {
     let client_agent = client_agent_uri(client_id);
     let advisor_group = advisory_group_uri(advisor_id);
@@ -335,13 +330,8 @@ fn intents_for_client(
                 effect: Effect::Allow,
                 resource_uri: acct_uri.clone(),
             });
-            // Advance the PRNG so different policy_fan_in values produce divergent streams.
-            let _: u32 = rng.gen();
         }
     }
-
-    // Advance RNG to isolate client streams deterministically.
-    let _: u32 = rng.gen();
 }
 
 /// Generate intents for institution-level advisory documents.
@@ -551,7 +541,7 @@ fn build_queries(
 ///
 /// # Invariants
 /// - **Determinism**: same `params` → same `FinancialDataset` every call.
-///   A [`SmallRng`] seeded from `params.seed` drives all randomised choices;
+///   Nothing here is left to chance, so `params.seed` changes nothing, and
 ///   no wall-clock, OS entropy, or thread-local state is used.
 /// - **Fail-closed oracle**: every `ExpectedDecision` with no matching allow rule
 ///   has `decision = Deny`. Verified by `tests/financial.rs::generate_u3_oracle_fail_closed`.
@@ -572,8 +562,6 @@ fn build_queries(
 #[must_use]
 pub fn generate(params: &GenParams) -> FinancialDataset {
     params.validate().expect("GenParams must be valid (U3 financial generator)");
-
-    let mut rng = SmallRng::seed_from_u64(params.seed);
 
     // Derived counts (all linear in sf).
     let n_clients = params.sf.saturating_add(1);
@@ -636,7 +624,6 @@ pub fn generate(params: &GenParams) -> FinancialDataset {
             n_txns_per_account,
             &params.constraint_complexity,
             params.policies_per_resource,
-            &mut rng,
         );
     }
     for doc_id in 0..n_advisory_docs {

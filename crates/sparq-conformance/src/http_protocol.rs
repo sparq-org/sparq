@@ -179,7 +179,13 @@ pub fn send(addr: SocketAddr, req: &HttpRequest) -> Result<HttpResponse, String>
     let mut raw = Vec::new();
     // Request line + the mandatory Host header (HTTP/1.1).
     raw.extend_from_slice(format!("{} {} HTTP/1.1\r\n", req.method, req.target).as_bytes());
-    raw.extend_from_slice(format!("Host: {addr}\r\n").as_bytes());
+    if !req
+        .headers
+        .iter()
+        .any(|(name, _)| name.eq_ignore_ascii_case("host"))
+    {
+        raw.extend_from_slice(format!("Host: {addr}\r\n").as_bytes());
+    }
     raw.extend_from_slice(b"Connection: close\r\n");
     for (k, v) in &req.headers {
         raw.extend_from_slice(format!("{}: {}\r\n", k, v).as_bytes());
@@ -234,12 +240,43 @@ pub fn parse_response(raw: &[u8]) -> Result<HttpResponse, String> {
         }
     }
 
-    let body = String::from_utf8_lossy(body_bytes).into_owned();
+    let chunked = headers
+        .iter()
+        .any(|(k, v)| k == "transfer-encoding" && v.eq_ignore_ascii_case("chunked"));
+    let body = if chunked {
+        String::from_utf8_lossy(&join_chunks(body_bytes)?).into_owned()
+    } else {
+        String::from_utf8_lossy(body_bytes).into_owned()
+    };
     Ok(HttpResponse {
         status,
         headers,
         body,
     })
+}
+
+/// The content of a `Transfer-Encoding: chunked` body, without the chunk sizes.
+fn join_chunks(mut rest: &[u8]) -> Result<Vec<u8>, String> {
+    let mut content = Vec::new();
+    while !rest.is_empty() {
+        let line = rest
+            .windows(2)
+            .position(|w| w == b"\r\n")
+            .ok_or("a chunk without a size line")?;
+        let size = std::str::from_utf8(&rest[..line])
+            .ok()
+            .and_then(|size| usize::from_str_radix(size.trim(), 16).ok())
+            .ok_or("a chunk size that is not a hexadecimal number")?;
+        if size == 0 {
+            return Ok(content);
+        }
+        let chunk = rest
+            .get(line + 2..line + 2 + size)
+            .ok_or("a chunk shorter than its size")?;
+        content.extend_from_slice(chunk);
+        rest = rest.get(line + 4 + size..).unwrap_or_default();
+    }
+    Err("a chunked body without its last chunk".into())
 }
 
 /// The outcome of one protocol assertion.

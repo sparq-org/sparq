@@ -29,7 +29,7 @@ export function TermTable({
             onClick={() => { if (end < count) setPage(offset / PAGE_SIZE + 1); }}>Next</Button>
         </div>
       )}
-      <div className="max-h-96 overflow-auto">
+      <div className="max-h-96 overflow-auto" tabIndex={0} role="region" aria-label={label}>
         <table className="w-full text-left" aria-label={label}>
           <thead className="sticky top-0 border-b bg-muted">
             <tr>{columns.map((name) => <th scope="col" className="p-2" key={name}>{name}</th>)}</tr>

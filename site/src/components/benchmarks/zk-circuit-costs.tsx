@@ -1,4 +1,4 @@
-// [OPUS-4.8] sq-1s2 — the per-member ZK circuit GATE / TIME cost breakdown on the
+// sq-1s2 — the per-member ZK circuit GATE / TIME cost breakdown on the
 // in-site ZK benchmark page. Consumes the deterministic snapshot
 // (src/data/zk-circuit-costs.json) via the typed accessor — no number is hard-coded
 // here. Matches the benchmark-page UX (rounded ring tables, muted headers, honest
@@ -17,6 +17,7 @@ import {
   ZK_GATE_TOOL,
   ZK_BB_VERSION,
   ZK_NARGO_VERSION,
+  ZK_CIRCUITS_IN_SNAPSHOT,
   ZK_TIMING_CAVEAT,
   ZK_SOUNDNESS_CAVEAT,
   ZK_HEAVIEST,
@@ -85,8 +86,16 @@ export function ZkCircuitCostBreakdown() {
       <header className="space-y-1.5">
         <h2 className="text-lg font-semibold">Circuit gate &amp; proving-time cost</h2>
         <p className="measure text-sm text-muted-foreground">
-          Per-member cost for the sparq ZK circuit family, sorted by gate count. Gate
-          counts are the <strong>deterministic</strong>{" "}
+          Cost of {ZK_MEMBERS_BY_GATES.length} circuits of the sparq ZK circuit family,
+          sorted by gate count. The counts of all {ZK_CIRCUITS_IN_SNAPSHOT} compiled
+          circuits are in{" "}
+          <a
+            className="underline underline-offset-2"
+            href="https://github.com/sparq-org/sparq/blob/main/bench/zk-compose/CONSTRAINT_COUNTS.md"
+          >
+            the constraint count tables
+          </a>
+          . Gate counts are the <strong>deterministic</strong>{" "}
           <code className="font-mono">{ZK_GATE_TOOL}</code> snapshot (bb{" "}
           <code className="font-mono">{ZK_BB_VERSION}</code>, nargo{" "}
           <code className="font-mono">{ZK_NARGO_VERSION}</code>) — the only figures of
@@ -138,7 +147,8 @@ export function ZkCircuitCostBreakdown() {
         <ul className="space-y-1 text-muted-foreground">
           <li>
             <strong className="text-foreground">Scan is the heavy end</strong> —{" "}
-            <code className="font-mono">{ZK_HEAVIEST.member}</code> is heaviest at{" "}
+            <code className="font-mono">{ZK_HEAVIEST.member}</code> is the heaviest in this
+            table at{" "}
             <span className="tabular">{ZK_HEAVIEST.gate_count.toLocaleString()}</span> gates
             (per-graph Poseidon2 commitment recompute + the completeness double-loop).
           </li>
@@ -150,7 +160,7 @@ export function ZkCircuitCostBreakdown() {
               gates (four ~251-bit twisted-Edwards scalar muls dominate — <code className="font-mono">s*G</code>{" "}
               and <code className="font-mono">e*pk</code> for the Schnorr equation, plus the two{" "}
               <code className="font-mono">[L]*P</code> prime-order-subgroup checks the sq-l15mi
-              torsion-key soundness fix added; the heaviest non-scan operator).
+              torsion-key soundness fix added; the heaviest non-scan operator in this table).
             </li>
           )}
           {flatFilter != null && (

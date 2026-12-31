@@ -19,9 +19,9 @@
 //! accepts (`"turtle"` | `"ntriples"` | `"nquads"` | `"trig"`; named graphs are folded
 //! into the default graph, so the index is over every string literal in the document).
 //!
-//! Like the lean bundle it carries no serde: SELECT bindings are serialised through
+//! Like the lean bundle it carries no serde: SELECT and ASK results are serialised through
 //! sparq-engine's canonical SPARQL-1.1-JSON serialiser
-//! ([`to_sparql_json`](sparq_engine::json::to_sparql_json)), and the index summary via a
+//! ([`sparq_engine::query_json_prepared`]), and the index summary via a
 //! hand-built JSON object (the same approach as `sparq-reason-wasm`).
 //!
 //! ```js
@@ -47,7 +47,7 @@ use std::ops::ControlFlow;
 use sparq_core::dict::{split_lang_dir, TermParts};
 use sparq_core::{json::push_string, Graph};
 use sparq_text::{
-    query_text, CompletionConfig, CompletionIndex, CompletionQuery, CompletionScores, TextIndex,
+    prepare_text, CompletionConfig, CompletionIndex, CompletionQuery, CompletionScores, TextIndex,
 };
 use wasm_bindgen::prelude::*;
 
@@ -83,8 +83,8 @@ impl TextSearch {
         // Positions ON so text:phrase / text:near are answerable too; the BM25 path
         // (text:matches / matchesAny / score) is identical either way.
         let index = TextIndex::build_with_positions(&graph);
-        let result = query_text(&graph, sparql, &index).map_err(|e| JsError::new(&e))?;
-        Ok(sparq_engine::json::to_sparql_json(&result))
+        let prepared = prepare_text(&graph, sparql, &index).map_err(|e| JsError::new(&e))?;
+        sparq_engine::query_json_prepared(&graph, &prepared).map_err(|e| JsError::new(&e))
     }
 
     /// Parses the RDF `data` document and reports the footprint of the BM25 index built
@@ -217,8 +217,12 @@ impl TermCompletion {
         let index = CompletionIndex::build_with(&graph, CompletionConfig { label_predicates });
         let mut uses = CompletionScores::default();
         let _ = graph.store().scan_batches(&[None; 3], None, |scan| {
-            for id in scan.rows.iter().flatten() {
-                *uses.entry(*id).or_insert(0.0) += 1.0;
+            for row in scan.rows.iter() {
+                for (i, id) in row.iter().enumerate() {
+                    if !row[..i].contains(id) {
+                        *uses.entry(*id).or_insert(0.0) += 1.0;
+                    }
+                }
             }
             ControlFlow::Continue(())
         });
@@ -229,6 +233,7 @@ impl TermCompletion {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use sparq_text::query_text;
 
     /// One row per entity, the most used first, with text escaped for JSON.
     #[test]

@@ -384,6 +384,7 @@ table names changed (see "Suites on `main` run once for several merges"):
 | `ci.yml` (full workspace build/test, wasm, MSRV, all conformance ratchets, coverage, geiger, container smoke) | daily + `workflow_dispatch` |
 | `mutants.yml` (the cargo-mutants sweep) | at most once in four weeks, after a merge + `workflow_dispatch` |
 | `feature-matrix.yml` (opt-in feature legs) | daily + `workflow_dispatch` |
+| `feature-docs.yml` (the docs of each feature alone) | at most once a week, after a merge + `workflow_dispatch` |
 | `fuzz.yml` (cargo-fuzz + differential smoke), `differential.yml`, `differential-update.yml`, `metamorph.yml` | daily, and once a week without a change, because every run tries new inputs + `workflow_dispatch` |
 | `kani.yml`, `asan.yml`, `miri.yml`, `shacl-diff-fuzz.yml` | daily + `workflow_dispatch` |
 | `formal-verification.yml` (Kani `pr_gate` suites) | daily + `workflow_dispatch` |
@@ -448,7 +449,8 @@ push can replace a waiting push because it covers all changes since each suite l
 ran. Separate groups by event and by `all` or `due` protect the hourly failure check
 and manual requests for every suite. Active runs finish. All groups share a job
 queue so starts cannot overlap. One job checks out `main` once, starts
-the suites that are due, updates issues and retries jobs that got no runner. A failed
+the suites that are due, updates issues, retries jobs that got no runner and starts a late
+release train. A failed
 step leaves the job red and the remaining steps still run.
 
 `scripts/post_merge_batch.py` starts the suites listed in

@@ -46,17 +46,28 @@ export function readDate(field: string, text: string): CredentialDate {
   return date;
 }
 
+type Instant = Pick<CredentialDate, "instant" | "text">;
+
+// Date.parse drops digits after milliseconds. Compare those digits on a tie.
+function before(a: Instant, b: Instant) {
+  if (a.instant !== b.instant) return a.instant < b.instant;
+  const tail = (text: string) => /\.\d{3}(\d+)/.exec(text)?.[1].replace(/0+$/, "") ?? "";
+  return tail(a.text) < tail(b.text);
+}
+
 export function period(dates: CredentialDate[], now: number) {
   if (!dates.length) return STATES[3];
-  let start = -Infinity;
-  let end = Infinity;
-  for (const { field, instant } of dates) {
-    if (!Number.isFinite(instant)) return STATES[4];
-    if (field === "issuanceDate" || field === "validFrom") start = Math.max(start, instant);
-    else end = Math.min(end, instant);
+  let start = { instant: -Infinity, text: "" };
+  let end = { instant: Infinity, text: "" };
+  for (const date of dates) {
+    if (!Number.isFinite(date.instant)) return STATES[4];
+    if (date.field === "issuanceDate" || date.field === "validFrom") {
+      if (before(start, date)) start = date;
+    } else if (before(date, end)) end = date;
   }
-  if (end < start) return STATES[5];
-  return now < start ? STATES[0] : now >= end ? STATES[2] : STATES[1];
+  if (before(end, start)) return STATES[5];
+  const clock = { instant: now, text: "" };
+  return before(clock, start) ? STATES[0] : before(clock, end) ? STATES[1] : STATES[2];
 }
 
 export function credentialQuery(iri: string) {
@@ -105,7 +116,7 @@ function credential(node: SparqlTerm, facts: Facts | undefined, related: Map<str
     t.type === "uri" && t.value !== CREDENTIAL ? [t.value] : []);
   // Prefer a declared subclass over its parent when both types are present.
   const parents = new Set(types.flatMap((type) =>
-    values(related.get(iriToken(type)), RDFS_SUBCLASS_OF).map((t) => t.value)));
+    values(related.get(iriToken(type)), RDFS_SUBCLASS_OF).flatMap((t) => t.type === "uri" ? [t.value] : [])));
   const specific = types.find((type) => !parents.has(type)) ?? types[0];
   const id = node.type === "uri" ? node.value : termToNTriples(node);
   const proofs = values(facts, PROOF);

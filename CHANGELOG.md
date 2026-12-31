@@ -17,11 +17,56 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   Join plans that cannot match blank nodes across answers now return `FedError::BlankNode`
   instead of `FedError::Unsupported` (#7985).
 
+- **sparq-server, sparq-cli:** the feature `terse-vectors` resolves `V("phrase")` in a terse
+  query to the entity with that label. If no label matches, it takes the entity nearest to a
+  vector that the client sends, from the store in `--terse-vectors` (#3231).
+
+- **sparq-lws-crypt:** `StreamSealer` and `StreamOpener` seal and open bytes of any length in
+  constant memory, for objects that are too large for one envelope (format `s1`).
+
 ### Fixed
+
+- **sparq-server:** requests that the SPARQL Protocol and the Graph Store HTTP Protocol describe
+  and the server got wrong. The W3C's protocol tests now run against it. (#2874)
+  - Relative IRIs resolve against the URL of the endpoint in queries and updates, and against the
+    name of the graph in a Graph Store body. The default graph has no name, so there JSON-LD with
+    a relative IRI is a `400`; before, its triples were dropped.
+  - A request with more than one `query` or `update` is a `400`; before, one of them ran.
+  - Dataset parameters in the URL of a form request are no longer dropped, and a `QUERY` form may
+    name graphs in its body.
+  - A query or update may arrive compressed with gzip.
+  - `POST /sparql/graph` accepts `multipart/form-data`, and names a new graph in `Location`.
+  - `graph=` that is empty, relative or given twice is a `400`, not a `500`.
+  - `text/*` and `application/*` in `Accept` are understood.
+  - XML results keep carriage returns, and a `405` says what is wrong.
+  - Over HTTP/2 and HTTP/3, the name of a graph under `/graphs/` keeps the host of the request.
+
+- HDT files (`sparq-hdt`): `header()` failed for the whole header as soon as one text in it
+  contained a quotation mark, a backslash or a line break; it now reads them. `save` wrote
+  the classes of the dataset and the formats of its parts as text, so that a search for
+  `void:Dataset` in the header found nothing; they are IRIs now, as hdt-cpp writes them.
+  `save` also emptied an existing file before it refused a graph that HDT can't hold; the
+  file now stays as it was.
 
 - **sparq-prov:** with a clock, `prov_from_proof` puts `prov:generatedAtTime` on each fact that a
   rule generated. Before, it stood on the rule's activity, which made that activity a
   `prov:Entity` as well, and PROV allows nothing to be both.
+- **Datalog rules** (`sparq-reason`, feature `datalog`): a string or an IRI in a rule now
+  decodes its escapes as Turtle does, so `"a\nb"` or `"say \"hi\""` matches the data. A lone
+  `-` or `+`, a relative IRI, and an `AGGREGATE` output that is also an `ON` variable are now
+  errors. Before, such a rule loaded and matched nothing, or joined on the computed value.
+
+- **sparq-terse:** a `V("phrase")` that is the label of two entities, or a part of two labels,
+  is an error that names both. It used to take one of them.
+
+- **sparq-wasm, @sparq-org/sparq:** when a document uses a prefix that it does not declare,
+  the error of `Store.parseShaclCompact` gives the line and column of that name, not of
+  what follows it.
+
+- **sparq-fedplan:** two `StreamJoin`s that run at the same time no longer use the same
+  temporary files, so none reads or deletes rows of the other. Values with line breaks or
+  control characters come back from such a file as they were, and never make two different
+  join keys equal.
 
 ## [0.2.1] - 2026-12-31
 
@@ -55,10 +100,21 @@ is not on npm or PyPI. 0.2.1 is the first complete release with the changes list
 
 ### Added
 
+- **sparq-server:** `partial=true` on a SELECT with JSON results returns the rows found before a time,
+  row or byte limit in a complete document. Its last member, `partial`, gives the reason and a token
+  for the next part. The parts joined are the complete answer (#2709). In `sparq-engine`,
+  `query_json_part_prepared_with_budget` evaluates one part.
 - **Which graphs a query reads.** `sparq_engine::with_read_trace` (feature `read-trace`)
   reports the graphs that queries read, across worker threads and under a `DatasetView`.
   `sparq-server --access-audit-graphs` (feature `access-audit`) writes them to the
   access-audit sink for each query on `/sparql` (#3376).
+
+### Fixed
+
+- Live query results of `sparq-server` keep the base direction of a value (`its:dir`), and a
+  change of the direction alone is reported. A live query that fails gives the status and the
+  message of `/sparql`, also for a memory limit and for a refused `SERVICE`. Live queries no
+  longer miss updates after a restore while other clients were writing. (#2874)
 
 ### Merged changes
 
@@ -126,8 +182,17 @@ Only container images were published. Use 0.2.1.
 - **sparq-cli:** `dump` (feature `serialize-rdf`) takes `--frame`, `--jsonld-base` and
   `--rdf-direction`. The opt-in feature `remote-contexts` adds
   `--allow-remote-contexts HOSTS`.
+- **sparq-text:** `Collection` indexes documents under keys of the caller's choice and can
+  replace and delete them. Many collections can rank their documents with the scores of one
+  common index: they add up their `WordCounts` first, and `merge_ranked` joins their results
+  (#2948).
 - **sparq-py:** `expand`, `compact`, `flatten` and `frame`, and `context`, `frame` and
   `options` for `Graph.serialize`.
+- **JavaScript:** `packages/comunica-compat`, a package in this repository that is not published
+  yet, has the API of Comunica's `QueryEngine` on top of `@sparq-org/sparq`: queries and updates over
+  any number of RDF/JS stores, documents, SPARQL endpoints and pattern fragments at once. It runs
+  Comunica's own tests and the SPARQL tests of the W3C, with a list of the ones that fail and why
+  (#1576).
 - **sparq-wasm, @sparq-org/sparq:** `SparqStore.fromStream` loads a document from the
   chunks of a stream, `compact()` frees the space of deleted triples and unused terms,
   and `serializeFramed` writes framed JSON-LD.
@@ -146,6 +211,10 @@ Only container images were published. Use 0.2.1.
   variable, `rdf:first` or `rdf:rest`, and backward rules are allowed when they conclude
   none of the premise's predicates. The refusals that remain (builtin operands, quoted
   values, scoped clauses, blank constants) are unchanged. (#6882)
+- **sparq-vectors:** `VectorCollection` holds vectors in memory under keys of the caller's
+  choice, with replacement and deletion. `merge_nearest` joins the results of many collections
+  into the exact ranking over all, and refuses results of another query or another
+  `EmbeddingProvenance` (#2948).
 - **sparq-core:** `Graph::load_jsonld_with_loader` loads JSON-LD whose contexts
   are given by URL, from a caller's `DocumentLoader`.
 - **sparq-jsonld:** `JsonLdError::limit_message` names the processor limit that a document
@@ -168,6 +237,11 @@ Only container images were published. Use 0.2.1.
 
 ### Changed
 
+- **Indexed GeoSPARQL joins** choose between the spatial index and direct checks by
+  the size of the geometries. Up to four rows against a large layer always skipped the
+  index before. Now they use it when the checks would be expensive, for example to find
+  what lies in one detailed region. One row that covers the whole layer no longer
+  switches the index off for the other rows (#7964).
 - **sparq-engine, sparq-server, sparq-mcp:** the triples of a `CONSTRUCT` or `DESCRIBE`
   now count against the row and byte limits. `--max-results`, `--max-query-rows` and
   `--max-query-bytes` can therefore refuse a graph result that passed before.
@@ -285,6 +359,8 @@ Only container images were published. Use 0.2.1.
   anything is written, when the default graph is in memory over directory-backed named
   graphs, or when the request drops a graph name the dataset stores more than once.
 
+- **sparq-core:** N-Quads and TriG with many small named graphs load much faster on
+  several threads. Each graph was merged through tables of its own for every thread.
 - **sparq-core / sparq-engine:** while a committed journal frame is not fully applied,
   `Graph::check_writable`, `commit_txn_ops` and the update entry points return an error
   until the store is reopened, which recovers the frame. A caller that commits a frame
@@ -310,6 +386,12 @@ Only container images were published. Use 0.2.1.
   such as `@e` is an error, where it used to give Turtle that could not be loaded. Error
   messages differ and still name the line. (#3709)
 
+- **sparq-reason-dl, sparq-dl-wasm:** classification of an OWL 2 DL ontology goes on from one
+  growing model instead of starting afresh for every class, and `owl2dl::Budget::default()`
+  allows ten times as many steps. Ontologies such as the OWL guide's wine ontology and DOLCE,
+  which ended in `ResourceBudget`, are classified. An ontology that is still too hard takes
+  longer to say so: pass a smaller `max_steps` (`maxSteps`) to keep the old limit. (#7172)
+
 ### Deprecated
 
 - **sparq-shacl:** `parse_scs` and `parse_scs_to_graph` (`scs::parse`,
@@ -318,9 +400,14 @@ Only container images were published. Use 0.2.1.
 
 ### Fixed
 
+- **sparq-lws-core:** the `embedded-sparq` and `log-shipping` features compile without the
+  default features. They used a dependency that only `sparql-endpoint` turned on.
 - **sparq-engine:** row, byte and time limits now stop a join inside one group of equal
   keys. Before, a limit was checked only after the whole group had been expanded, so a
   short query over one very common value could use far more memory than its limit allows.
+
+- **@sparq-org/sparq:** `SparqlJsonRowsParser` reads SPARQL JSON results with spaces or line
+  breaks before the first row, as many endpoints write them. It found no rows in them. (#1576)
 
 - **sparq-engine:** a deadline or a cancelled query now also stops the loops of `FILTER`,
   `BIND`, `ORDER BY` keys, aggregates, `VALUES`, `MINUS`, `OPTIONAL` conditions, update
@@ -328,6 +415,11 @@ Only container images were published. Use 0.2.1.
 
 - **sparq-geo:** set operations and buffers of polygons whose sides nearly coincide and
   cross each other are an ordinary error instead of running without an end.
+
+- **Workbench:** a triple term in a stream result no longer closes the whole workbench. Shape
+  files keep their own blank nodes, so two files that both use `_:p` are no longer mixed. Two
+  files with the same name are both imported, the message about a faulty N3 rule names its file,
+  and a JSON-LD export says when it cannot keep triple terms.
 
 - **sparq-core, sparq-cli, sparq-wasm:** Turtle, TriG, N-Triples and N-Quads with triple
   terms nested more than 128 deep are an ordinary error from every loader. Before, some
@@ -368,7 +460,15 @@ Only container images were published. Use 0.2.1.
   and byte limits, also when a `FILTER` selects the graphs by a prefix. `SERVICE` answers whose
   variables differ between blocks of bindings are matched by name, and only the variables of the
   pattern are kept.
+- **sparq-engine (`service`):** an XML answer that ends early or holds no `<results>`, such as an
+  HTML page, now fails the `SERVICE` call; it used to count as a shorter or empty answer. So does a
+  variable, binding or literal with an unreadable attribute, which used to be ignored. A
+  self-closing `<result/>` counts as a solution.
 
+- **sparq-lws-core (LWS):** a `Link` header with an `anchor` for another resource gives the resource
+  being written no type and no link, and doesn't make it a container. Types stated in Turtle are read
+  however the client writes `text/turtle`, except types in the LWS namespace, which only the server
+  gives. An `&` in a `Slug` no longer cuts the name off.
 - **sparq-lws-core:** on the Solid surface, `DELETE` removes the access rules of a document or
   container together with it, so they no longer apply to a resource created later at the same
   name. With trash enabled they are kept, inactive, and come back with a restore. Rules left by
@@ -398,6 +498,12 @@ Only container images were published. Use 0.2.1.
   is recorded as ill-formed, and the report then never conforms (`POST /shacl/validate` answers 413, the MCP tool with an error). Long messages, paths and values in results count against a byte limit. `POST /shacl/validate` runs
   under the time, row and byte limits of a query.
 
+- **sparq-shacl:** three kinds of shapes are no longer skipped without a word: a shape whose
+  only target is `sh:targetWhere`, a shape without a type that `sh:shape` names in the data,
+  and a shape that is a class through a subclass of `rdfs:Class` or `sh:NodeShape` in the
+  shapes graph, such as `owl:Class`. Strict validation also checks named shapes that nothing
+  refers to, and refuses a blank node that is both a shape and a class.
+
 - **sparq-engine:** a deadline or a cancelled query also stops `DISTINCT`, property path and
   counting scans that read many rows and find few values. The limits also apply while a chain of
   property paths is joined through a node with very many edges.
@@ -408,6 +514,9 @@ Only container images were published. Use 0.2.1.
   update make count too, and against its row and byte limits. Functions over long strings stop at the
   query's deadline; only one single search inside one string still runs to its end.
 
+- **sparq-lws-core:** a stop signal that arrives as soon as the server is ready lets it finish its
+  requests, like a later one. Before, it could end the process at once.
+
 - **sparq-lws-core:** a query on the Solid surface holds back writes for at most half a second
   by default, as in the LWS mode, and is then answered with `503` and `Retry-After`.
   `SOLID_SERVER_LWS_SPARQL_BARRIER_MS` changes the limit.
@@ -415,6 +524,9 @@ Only container images were published. Use 0.2.1.
   date and time. 30 February was read as 2 March, and `24:30:00` as half past midnight.
   A SAML assertion with a character reference that XML doesn't allow, such as `&#+65;` or `&#0;`,
   is refused.
+
+- **sparq-lws-core:** with the embedded index, the server looks up the record and the access rules of
+  a resource directly instead of through SPARQL queries. Reads, writes and pod queries take less time.
 
 - **sparq-solid:** a very long list of triple patterns in a pod query is answered instead of
   overflowing the stack.
@@ -439,6 +551,11 @@ Only container images were published. Use 0.2.1.
 
 - **sparq-lws-core (`odrl-authz`):** an attached policy that prohibits reading a document also closes its old versions and its
   trashed copy.
+- **sparq-lws-crypt:** the AWS provider asks the address in
+  `AWS_CONTAINER_CREDENTIALS_RELATIVE_URI` if a full address is set too, as AWS's own tools do. The
+  Azure provider asks again, instead of failing, while the instance metadata service is updated.
+  AWS credentials that end on a day that doesn't exist, such as 30 February, are used once and not
+  kept.
 
 - **sparq-zk-answers:** a sorted range opening that fixes or bounds the object now returns `Rejection::IndexedRangeObjectKeys`
   before compilation, because its circuit can be too large to prove reliably (#7995).
@@ -473,6 +590,10 @@ Only container images were published. Use 0.2.1.
 - **sparq-server, sparq-cli:** XML and TSV results keep the base direction of a literal
   (`its:dir` and `@en--rtl`). They dropped it.
 
+- **VoID descriptions** from `sparq-introspect`, `sparq-server` and `sparq-mcp` now say how
+  many distinct objects each property has (`void:distinctObjects`). Without that number the
+  federated planner took a pattern with a fixed object, such as `?s :status "open"`, for as
+  large as the whole property, and often started a query with the wrong pattern. (#2874)
 - **sparq-solid** keeps the full readable union as the default graph when a query
   opts in alongside other dataset clauses. `FROM NAMED` limits only `GRAPH`
   patterns. Even `GRAPH <g> { }` requires read access to `g` with the opt-in.

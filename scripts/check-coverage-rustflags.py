@@ -68,6 +68,7 @@ from __future__ import annotations
 
 import argparse
 import re
+import shlex
 from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
@@ -91,16 +92,22 @@ def _is_ignorable(line: str) -> bool:
 
 
 def _scalar(raw_value: str) -> str:
-    """Normalise a YAML scalar written on one line: strip a wrapping quote pair, else strip
-    a trailing ` #` comment. Our values carry no `#` inside quotes, so this is sufficient."""
+    """Remove a trailing comment outside a quoted value."""
     v = raw_value.strip()
-    if len(v) >= 2 and v[0] in "\"'" and v[-1] == v[0]:
-        return v[1:-1]
-    # Unquoted: a ` #` begins a comment.
-    cut = v.find(" #")
-    if cut != -1:
-        v = v[:cut]
-    return v.strip()
+    quoted = re.fullmatch(r"""('(?:''|[^'])*'|"(?:\\.|[^"\\])*")(?:\s+#.*)?""", v)
+    if quoted:
+        return quoted[1][1:-1]
+    return re.split(r"(?:^|\s+)#", v, maxsplit=1)[0]
+
+
+def _inline_map(value: str) -> dict[str, str]:
+    """Split a flat flow mapping at commas outside quotes."""
+    if not value.lstrip().startswith("{"):
+        return {}
+    fields = shlex.shlex(value.lstrip()[1:], posix=True)
+    fields.whitespace = ",}"
+    fields.whitespace_split = True
+    return {k.strip(): v.strip() for field in fields for k, sep, v in [field.partition(":")] if sep}
 
 
 def split_jobs(text: str) -> list[tuple[str, list[str]]]:
@@ -176,7 +183,8 @@ def job_level_env(body: list[str]) -> dict[str, str]:
         return {}
     env: dict[str, str] = {}
     inside = False
-    for raw in body:
+    child_indent = None
+    for i, raw in enumerate(body):
         if _is_ignorable(raw):
             continue
         ind = _indent(raw)
@@ -185,29 +193,52 @@ def job_level_env(body: list[str]) -> dict[str, str]:
             if ind <= key_indent:
                 inside = False  # dedented out of the env mapping; fall through
             else:
+                if child_indent is None:
+                    child_indent = ind
                 k, sep, v = stripped.partition(":")
-                if sep:
-                    env[k.strip()] = _scalar(v)
+                if sep and ind == child_indent:
+                    value = _scalar(v)
+                    if re.fullmatch(r"[>|][-+]?", value):
+                        parts = []
+                        for line in body[i + 1:]:
+                            if line.strip() and _indent(line) <= ind:
+                                break
+                            parts.append(line.strip())
+                        value = (" " if value.startswith(">") else "\n").join(parts).rstrip()
+                    env[k.strip()] = value
                 continue
         if ind == key_indent and stripped.startswith("env:"):
             inside = True
+            env.update(_inline_map(stripped[4:]))
     return env
 
 
 def uses_llvm_cov(body: list[str]) -> bool:
     """True if this job installs cargo-llvm-cov or invokes `cargo llvm-cov`."""
+    block = ""
+    level = 0
     for raw in body:
         if _is_ignorable(raw):
             continue
         stripped = raw.lstrip(" ")
         if stripped.startswith("- "):
-            stripped = stripped[2:]
-        m = _TOOL_RE.match(stripped)
-        if m and LLVM_COV_TOOL in [t.strip() for t in m.group(1).split(",")]:
+            stripped = stripped[2:].lstrip()
+        ind = len(raw) - len(stripped)
+        if ind <= level:
+            block = ""
+        if stripped.startswith("with:"):
+            block, level = "with", ind
+            tool = _inline_map(stripped[5:]).get("tool", "")
+        elif block == "with" and (m := _TOOL_RE.match(stripped)):
+            tool = _scalar(m[1])
+        else:
+            tool = ""
+        if LLVM_COV_TOOL in [t.strip().split("@", 1)[0] for t in tool.split(",")]:
             return True
-        # A `run:` invoking the subcommand directly (block scalars included: the regex is
-        # applied to every body line, so a `cargo llvm-cov …` inside a `run: |` matches).
-        if _RUN_LLVM_COV_RE.search(raw):
+        if stripped.startswith("run:"):
+            block, level = "run", ind
+            stripped = _scalar(stripped[4:])
+        if block == "run" and _RUN_LLVM_COV_RE.search(stripped.split(" #", 1)[0]):
             return True
     return False
 
@@ -246,10 +277,7 @@ def scan_workflows(root: Path) -> tuple[list[tuple[Path, str]], dict[str, str]]:
     for path in sorted(wf_dir.iterdir()):
         if path.suffix not in (".yml", ".yaml"):
             continue
-        try:
-            text = path.read_text(encoding="utf-8", errors="ignore")
-        except OSError:
-            continue
+        text = path.read_text(encoding="utf-8")
         offences, found = scan_text(text)
         for job_id in offences:
             missing.append((path, job_id))
@@ -429,7 +457,11 @@ def main(argv: list[str] | None = None) -> int:
     if args.self_test:
         return self_test()
 
-    missing, values = scan_workflows(Path(args.root))
+    try:
+        missing, values = scan_workflows(Path(args.root))
+    except (OSError, UnicodeError) as error:
+        print(f"Cannot read workflow or action: {error}")
+        return 1
     distinct = sorted(set(values.values()))
 
     if not missing and len(distinct) <= 1:

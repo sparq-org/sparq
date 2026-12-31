@@ -156,3 +156,50 @@ test("keeps the notation being typed", () => {
   // What is already there is not a completion.
   assert.deepEqual(terms("dc:title|", [title]), []);
 });
+
+test("accepting a completion never consumes the statement dot", () => {
+  assert.equal(contextAt("{ ?s ?p ex:alice.| }"), "word  ");
+  assert.equal(contextAt("{ ?s ?p ex:al|ice. }"), "prefixed ex:alice ex:al");
+  assert.equal(contextAt("{ ?s ?p ex:a.b| }"), "prefixed ex:a.b ex:a.b");
+});
+
+test("prefix suggestions keep the declared case", () => {
+  assert.deepEqual(local("PREFIX Cat: <urn:cat:> SELECT * { ca|"), ["Cat:"]);
+});
+
+test("prefix suggestions ignore examples in comments and strings", () => {
+  const query = '# PREFIX ex: <urn:old:>\nPREFIX ex: <urn:new:> SELECT * { ?s ?p " PREFIX fake: <urn:fake:> " }';
+  assert.equal(writeIri(query, "urn:new:item"), "ex:item");
+  assert.equal(writeIri(query, "urn:fake:item"), "<urn:fake:item>");
+});
+
+test("a long label is shortened only between characters", () => {
+  const context = completionContext("ali", 3)!;
+  const label = "a".repeat(199) + "😀tail";
+  const [item] = termCompletions("ali", context, [{ iri: "urn:a", kind: "label", label, edits: 0 }]);
+  assert.equal(item.detail, "a".repeat(199) + "😀");
+});
+
+test("an interior dot stays in the token on either side of the caret", () => {
+  assert.equal(contextAt("ex:a.|b."), "prefixed ex:a.b ex:a.");
+  assert.equal(contextAt("ex:a|..b."), "prefixed ex:a..b ex:a");
+});
+
+test("escaped punctuation in a local name belongs to the replacement", () => {
+  const { text, caret } = at("ex:a\\#b|c.");
+  const context = completionContext(text, caret);
+  assert.ok(context);
+  assert.equal(datasetPrefix(text, context), "http://example.org/a#b");
+  assert.equal(text.slice(context.start, context.end), "ex:a\\#bc");
+  assert.equal(contextAt("ex:a|\\/b."), "prefixed ex:a\\/b ex:a");
+});
+
+test("completion replaces a whole variable when it contains a supplementary character", () => {
+  assert.equal(contextAt("SELECT ?ab|😀c WHERE"), "variable ?ab😀c ab");
+  assert.equal(contextAt("SELECT ?😀|c WHERE"), "variable ?😀c 😀");
+});
+
+test("an IRI can contain a nonbreaking space on either side of the caret", () => {
+  assert.equal(contextAt("<urn:a\u00a0b|>"), "iri <urn:a\u00a0b> urn:a\u00a0b");
+  assert.equal(contextAt("<urn:a|\u00a0b>"), "iri <urn:a\u00a0b> urn:a");
+});

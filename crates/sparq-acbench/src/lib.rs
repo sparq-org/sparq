@@ -11,7 +11,7 @@
 //!
 //! ## Invariants
 //!
-//! - **Determinism** (tested in `tests/determinism.rs`): identical [`GenParams`]
+//! - **Determinism** (tested in `tests/corpus.rs`): identical [`GenParams`]
 //!   produces byte-identical N-Quads, intent tables, decisions, and W2 expected results
 //!   on every run. No wall-clock, thread ID, OS random, or `HashMap` randomisation may
 //!   enter the output path.
@@ -43,6 +43,7 @@ pub mod financial;
 pub mod consortium;
 pub mod workload;
 pub mod oracle;
+mod rng;
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -58,15 +59,29 @@ pub use oracle::{BENCH_EVAL_INSTANT, BENCH_GRANTED_PURPOSE};
 ///
 /// **Determinism**: same [`GenParams`] → byte-identical output. The seed drives a
 /// `SplitMix64` PRNG (no OS entropy). All knobs have bounded, language-stable types.
+///
+/// Not every use case has a place for every knob. These change its corpus:
+///
+/// | Knob | U1 | U2 | U3 | U4 |
+/// |---|---|---|---|---|
+/// | `seed` | yes | yes | | yes |
+/// | `sf` | yes | yes | yes | yes |
+/// | `container_depth` | yes | | | |
+/// | `acl_coverage` | yes | | | |
+/// | `group_nesting_depth` | yes | | | |
+/// | `members_per_group` | yes | yes | | yes |
+/// | `mix` | yes | yes | | |
+/// | `policies_per_resource` | | yes | yes | |
+/// | `constraint_complexity` | | | yes | |
+/// | `n_agents` | yes | yes | | |
 #[derive(Debug, Clone, PartialEq)]
 pub struct GenParams {
     /// **Models:** "same seed ⇒ byte-identical corpus" guarantee. `SplitMix64`
     /// throughout; identical across runs, platforms, and rustc versions.
     pub seed: u64,
 
-    /// **Models:** real-world dataset size. SF=1 sizes each use case at roughly
-    /// the repo's per-commit tier (~10⁴ resources / ~10⁵ triples, comparable to
-    /// `watdiv` SF=1 / `bsbm` per-commit). SF∈{10, 100} are the EC2/nightly tiers.
+    /// **Models:** real-world dataset size. SF=1 gives each use case a few dozen
+    /// resources, for the tests of every commit. SF∈{10, 100} are the EC2/nightly tiers.
     /// Resource, agent, and policy counts scale linearly; shape knobs do not.
     pub sf: u32,
 
@@ -75,9 +90,9 @@ pub struct GenParams {
     /// Range: 0–6.
     pub container_depth: u8,
 
-    /// **Models:** "most resources inherit" reality. Fraction of resources carrying
-    /// their OWN `.acl`/`.acr` vs inheriting from an ancestor. Drives effective-ACL
-    /// discovery cost. Must be in [0.0, 1.0].
+    /// **Models:** "most resources inherit" reality. Fraction of the private resources
+    /// carrying their OWN `.acl`/`.acr` vs inheriting from an ancestor (a public or shared
+    /// one needs its own). Drives effective-ACL discovery cost. Must be in [0.0, 1.0].
     pub acl_coverage: f32,
 
     /// **Models:** org/team group chain depth. Drives group-closure cost and the
@@ -101,7 +116,8 @@ pub struct GenParams {
     /// window); 2 = purpose or count; 3 = compound `and`-of.
     pub constraint_complexity: ConstraintComplexity,
 
-    /// **Models:** request-population size; how many distinct agents submit requests.
+    /// **Models:** agent-population size: the pool that the group members of U1 come
+    /// from, and the most orgs of U2 whose agents submit requests.
     pub n_agents: u32,
 }
 
@@ -166,7 +182,28 @@ pub struct AudienceMix {
     pub shared: f32,
 }
 
+/// Which audience a resource got from an [`AudienceMix`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum MixedAudience {
+    Public,
+    Private,
+    Shared,
+}
+
 impl AudienceMix {
+    /// The audience of the next resource. What rounding leaves over is private.
+    fn draw(&self, rng: &mut rng::SplitMix64) -> MixedAudience {
+        let roll = rng.fraction();
+        let public = f64::from(self.public);
+        if roll < public {
+            MixedAudience::Public
+        } else if roll < public + f64::from(self.shared) {
+            MixedAudience::Shared
+        } else {
+            MixedAudience::Private
+        }
+    }
+
     /// Check that the fractions sum to 1.0 within tolerance.
     ///
     /// # Errors

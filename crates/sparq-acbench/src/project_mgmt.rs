@@ -24,20 +24,17 @@
 //! **Only bead `sq-i6du2.3` edits this file.**
 //!
 //! # Implementation notes
-//! Counts (orgs, projects-per-org, sites-per-project, docs-per-site) all scale linearly
-//! with `sf`. The PRNG is seeded once from `params.seed` and advanced in a fixed order so
-//! the same [`GenParams`] always produces the same corpus.
+//! The number of orgs scales linearly with `sf`, and each org has the same number of
+//! projects, sites, and documents. The PRNG is seeded once from `params.seed` and advanced
+//! in a fixed order so the same [`GenParams`] always produces the same corpus.
 
-use rand::RngCore;
-use rand::SeedableRng;
-use rand::rngs::SmallRng;
-
+use crate::rng::SplitMix64;
 use crate::workload::AclWrite;
 use crate::{
     compile_acp, compile_odrl, compile_wac, oracle_acp, oracle_odrl, oracle_wac, statement,
     AcModel, AccessMode, Audience, CompiledPolicy, Condition, Effect, ExpectedDecision,
-    ExpressibilityEntry, GenParams, GroupMemberships, IntentRow, QueryClass, QueryFixture,
-    QuerySolution, Request, Scope, LDP_CONTAINS, RDF_TYPE,
+    ExpressibilityEntry, GenParams, GroupMemberships, IntentRow, MixedAudience, QueryClass,
+    QueryFixture, QuerySolution, Request, Scope, LDP_CONTAINS, RDF_TYPE,
 };
 
 /// Output of the U2 commercial-project-management generator.
@@ -139,26 +136,10 @@ fn subcontractor_group_uri(oi: u32, oi2: u32) -> String {
 // ── Scale-factor mapping ─────────────────────────────────────────────────────────────────
 
 fn n_orgs(sf: u32) -> u32 { (2 * sf).max(1) }
-fn projects_per_org(sf: u32) -> u32 { (2 * sf).max(1) }
-fn sites_per_project(sf: u32) -> u32 { (2 * sf).max(1) }
-fn docs_per_site(sf: u32) -> u32 { (5 * sf).max(5) }
+const PROJECTS_PER_ORG: u32 = 2;
+const SITES_PER_PROJECT: u32 = 2;
+const DOCS_PER_SITE: u32 = 5;
 fn members_per_role(params: &GenParams) -> u32 { params.members_per_group.clamp(1, 8) }
-
-// ── PRNG helpers ─────────────────────────────────────────────────────────────────────────
-
-fn rand_bool(rng: &mut SmallRng, probability: f32) -> bool {
-    // u32 in [0, 10^6) divided by 10^6.0 gives a uniform float in [0, 1).
-    // The cast is intentional: 10^6 < 2^23 mantissa bits so values in [0, 10^6) are
-    // represented exactly as f32; the division is an acceptable approximation.
-    #[allow(clippy::cast_precision_loss)]
-    let v = (rng.next_u32() % 1_000_000) as f32 / 1_000_000.0_f32;
-    v < probability
-}
-
-fn next_u32_bounded(rng: &mut SmallRng, bound: u32) -> u32 {
-    if bound == 0 { return 0; }
-    rng.next_u32() % bound
-}
 
 // ── Main generator ───────────────────────────────────────────────────────────────────────
 
@@ -177,16 +158,14 @@ fn next_u32_bounded(rng: &mut SmallRng, bound: u32) -> u32 {
 pub fn generate(params: &GenParams) -> ProjectMgmtDataset {
     params.validate().expect("GenParams must be valid");
 
-    let mut rng = SmallRng::seed_from_u64(params.seed);
+    let mut rng = SplitMix64::new(params.seed);
 
     let mut data_nquads: Vec<String> = Vec::new();
     let mut group_memberships = GroupMemberships::new();
     let mut intents: Vec<IntentRow> = Vec::new();
 
     let no = n_orgs(params.sf);
-    let np = projects_per_org(params.sf);
-    let ns = sites_per_project(params.sf);
-    let nd = docs_per_site(params.sf);
+    let (np, ns, nd) = (PROJECTS_PER_ORG, SITES_PER_PROJECT, DOCS_PER_SITE);
     let nm = members_per_role(params);
 
     // ── 1. Orgs and their role groups ──────────────────────────────────────────────────
@@ -341,24 +320,16 @@ pub fn generate(params: &GenParams) -> ProjectMgmtDataset {
                     data_nquads.push(link(&site, LDP_CONTAINS, &doc));
 
                     // Audience mix for this document (deterministic via PRNG).
-                    let is_public = rand_bool(&mut rng, params.mix.public);
-                    let is_shared = !is_public && rand_bool(&mut rng, params.mix.shared);
-
-                    if is_public {
-                        // Public read: any agent.
-                        intents.push(IntentRow {
-                            audience: Audience::Public,
-                            scope: Scope::Resource,
-                            mode: AccessMode::read_only(),
-                            condition: Condition::None,
-                            effect: Effect::Allow,
-                            resource_uri: doc.clone(),
-                        });
-                    } else if is_shared {
-                        // Shared: member group read on this specific document.
+                    let audience = match params.mix.draw(&mut rng) {
+                        MixedAudience::Public => Some(Audience::Public),
                         // ACP: must expand group to per-member matchers (no group-matcher).
+                        MixedAudience::Shared => Some(Audience::Group(member_group.clone())),
+                        // No additional per-doc intent; project-level subtree covers owner.
+                        MixedAudience::Private => None,
+                    };
+                    if let Some(audience) = audience {
                         intents.push(IntentRow {
-                            audience: Audience::Group(member_group.clone()),
+                            audience,
                             scope: Scope::Resource,
                             mode: AccessMode::read_only(),
                             condition: Condition::None,
@@ -366,11 +337,10 @@ pub fn generate(params: &GenParams) -> ProjectMgmtDataset {
                             resource_uri: doc.clone(),
                         });
                     }
-                    // Private: no additional per-doc intent; project-level subtree covers owner.
 
                     // policies_per_resource: accrete additional read intents (XACBench dimension).
                     for _extra in 1..u32::from(params.policies_per_resource) {
-                        let mi = next_u32_bounded(&mut rng, nm);
+                        let mi = rng.below(nm);
                         intents.push(IntentRow {
                             audience: Audience::Agent(agent_uri(oi, mi)),
                             scope: Scope::Resource,

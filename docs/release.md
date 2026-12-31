@@ -6,8 +6,12 @@
 require a review. People and agents must never approve or merge this PR by hand.
 The maintainer can [hold a release](#controls) by requesting changes.
 
-1. Every hour at minute 43 UTC, [release-train.yml](../.github/workflows/release-train.yml)
-   checks out `main`. If main moves during the decision, the job reloads the
+1. About once an hour, [release-train.yml](../.github/workflows/release-train.yml)
+   checks out `main`. GitHub can start its schedule hours late, so
+   [post-merge.yml](../.github/workflows/post-merge.yml) also starts it after a merge
+   when the last run is 50 minutes old. While a release is on its way nothing else
+   merges, so the train then starts itself again after ten minutes, for up to twelve
+   hours per version PR and per version commit. If main moves during the decision, the job reloads the
    code and tags. After three attempts it reports `WAIT` in the summary.
    If shipped content changed since the last final tag, the App opens or
    updates one PR from `release-plz-main`. Changes can accumulate for up to
@@ -53,6 +57,10 @@ there using the original version and date. The pin must match the verified build
 byte for byte. This preserves unrelated edits, including prose in a file updated by
 the release. A conflict or mismatch makes the PR stale. When the release is due and
 there is no hold, the train refreshes a stale PR immediately.
+
+The first PR for a version opens even if main moved while it was built. Only an open PR
+can carry the label that makes the queue stand back, so a busy main cannot keep a due
+release from starting. The stale PR has to be refreshed before it can land.
 
 Writers recheck main before writing. If it moves during verification, the job
 waits for the next run. The [GitHub merge API](https://docs.github.com/en/rest/pulls/pulls#merge-a-pull-request)
