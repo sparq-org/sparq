@@ -1,0 +1,14 @@
+{
+ "pr": 8307,
+ "sha": "c8211384800ec640b32bec1d7d8b5eaae7f43f21",
+ "title": "feat(sparq-fedclient): probe patterns in named graphs",
+ "message": "",
+ "thread": "cmsg_01SxfworQBfyevnJT75QXMSG8CkAPdXEJ9xkkGbFNHLbAq",
+ "joined": "2026-12-31T03:33:22.814326+00:00",
+ "hold_from": "2026-12-31T03:33:22.814326+00:00",
+ "reruns": 0,
+ "built_with": "",
+ "fixes_main": "",
+ "note": "",
+ "side_check_ok": ""
+}
