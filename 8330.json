@@ -1,0 +1,14 @@
+{
+ "pr": 8330,
+ "sha": "2adb467867cffe88a31af09d151df1aba4fe55fd",
+ "title": "fix(engine): apply the rule for MINUS in every EXISTS group",
+ "message": "",
+ "thread": "cmsg_01SxfworQBfyevnJT75QXMSGYKgvZMFGGRm4EsQyYrRpTu",
+ "joined": "2026-12-31T04:02:08.216222+00:00",
+ "hold_from": "2026-12-31T04:02:08.216222+00:00",
+ "reruns": 0,
+ "built_with": "",
+ "fixes_main": "",
+ "note": "",
+ "side_check_ok": ""
+}
