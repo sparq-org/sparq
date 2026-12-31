@@ -1,0 +1,14 @@
+{
+ "pr": 8358,
+ "sha": "55da3fc88d8b33ee176ff75b63993e3a376018f8",
+ "title": "feat(server): take the version of SPARQL from the request",
+ "message": "",
+ "thread": "cmsg_01SxfworQBfyevnJT75QXMSGYKgvZMFGGRm4EsQyYrRpTu",
+ "joined": "2026-12-31T04:25:02.417607+00:00",
+ "hold_from": "2026-12-31T04:25:02.417607+00:00",
+ "reruns": 0,
+ "built_with": "",
+ "fixes_main": "",
+ "note": "",
+ "side_check_ok": ""
+}
