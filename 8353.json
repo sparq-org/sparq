@@ -1,0 +1,14 @@
+{
+ "pr": 8353,
+ "sha": "05e11d72417c014b7fed7a388300a1ff931f37a8",
+ "title": "perf(sim): find similar names through an index of trigrams",
+ "message": "",
+ "thread": "cmsg_01SxfworQBfyevnJT75QXMSGB137HxFwUprtqttjJHRQ6W",
+ "joined": "2026-12-31T04:20:54.014377+00:00",
+ "hold_from": "2026-12-31T04:20:54.014377+00:00",
+ "reruns": 0,
+ "built_with": "",
+ "fixes_main": "",
+ "note": "",
+ "side_check_ok": ""
+}
