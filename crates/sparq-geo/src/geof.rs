@@ -4,10 +4,7 @@
 //!
 //! - [`distance`] — `geof:distance(geom1, geom2, units)`. Units are selected
 //!   by IRI ([`Unit::from_iri`]). Metric units on geographic-CRS geometries
-//!   use the haversine great-circle distance (exact for point/point and
-//!   point/geometry via the spherical closest point; for two EXTENDED geometries
-//!   uses vertex-`HaversineClosestPoint` iteration — see [`distance_meters`]).
-//!   sq-lk3aw.3
+//!   use the great-circle distance, see [`distance_meters`]. sq-lk3aw.3
 //! - the eight simple-features relations (`geof:sfEquals`, `sfDisjoint`,
 //!   `sfIntersects`, `sfTouches`, `sfCrosses`, `sfWithin`, `sfContains`,
 //!   `sfOverlaps`) — DE-9IM intersection matrices from `crate::relation` — plus
@@ -46,13 +43,12 @@ use crate::crossings::{
     planar_distance, ring_lines, share_near_vertices, sweep, GridRings,
 };
 use crate::literal::{in_range, Crs, GeoGeometry};
-use crate::GeoError;
+use crate::{sphere, GeoError};
 use geo::dimensions::Dimensions;
 use geo::relate::IntersectionMatrix;
 use geo::{
-    Area, BoundingRect, Buffer, Centroid, Closest, Contains, ConvexHull, CoordsIter,
-    Distance, Euclidean, HasDimensions, Haversine, HaversineClosestPoint, Intersects, Length,
-    LineIntersection, MapCoords, Winding,
+    Area, BoundingRect, Buffer, Centroid, ConvexHull, CoordsIter, Distance, Euclidean,
+    HasDimensions, Intersects, Length, LineIntersection, MapCoords, Winding,
 };
 use geo_types::{
     Coord, Geometry, GeometryCollection, LineString, MultiLineString, MultiPoint, MultiPolygon,
@@ -247,119 +243,28 @@ pub fn euclidean_distance(a: &Geometry<f64>, b: &Geometry<f64>) -> f64 {
     }
 }
 
-/// `geo`'s haversine closest point, with the rings of a polygon that has holes taken one
-/// at a time: `geo` panics when the distance to a hole is NaN, which rounding or a
-/// latitude beyond the poles can cause.
-fn haversine_closest(g: &Geometry<f64>, from: &Point<f64>) -> Closest<f64> {
-    fn nearest(parts: impl Iterator<Item = Closest<f64>>, from: &Point<f64>) -> Closest<f64> {
-        let mut best = (Closest::Indeterminate, f64::MAX);
-        for part in parts {
-            let Closest::SinglePoint(p) = part else { return part };
-            let distance = Haversine.distance(p, *from);
-            if distance < best.1 {
-                best = (part, distance);
-            }
-        }
-        best.0
-    }
-    fn polygon(p: &Polygon<f64>, from: &Point<f64>) -> Closest<f64> {
-        if p.interiors().is_empty() {
-            p.haversine_closest_point(from)
-        } else if p.contains(from) {
-            Closest::Intersection(*from)
-        } else {
-            let rings = std::iter::once(p.exterior()).chain(p.interiors());
-            nearest(rings.map(|ring| ring.haversine_closest_point(from)), from)
-        }
-    }
-    match g {
-        Geometry::Polygon(p) => polygon(p, from),
-        Geometry::MultiPolygon(polygons) => {
-            nearest(polygons.iter().map(|p| polygon(p, from)), from)
-        }
-        Geometry::GeometryCollection(parts) => {
-            nearest(parts.iter().map(|part| haversine_closest(part, from)), from)
-        }
-        _ => g.haversine_closest_point(from),
-    }
-}
-
-/// Great-circle metres from a point to the nearest point of a geometry
-/// (haversine on the GRS80 mean sphere; exact for points, spherical
-/// closest-point for extended geometries).
+/// Great-circle metres from a point to the nearest point of a geometry: see
+/// [`distance_meters`].
 pub fn point_to_geometry_meters(p: Point<f64>, g: &Geometry<f64>) -> Result<f64, GeoError> {
-    let g = without_short_paths(g, ShortPaths::ForDistance);
-    match haversine_closest(&g, &p) {
-        Closest::Intersection(_) => Ok(0.0),
-        Closest::SinglePoint(c) => Ok(Haversine.distance(p, c)),
-        Closest::Indeterminate => Err(GeoError::Unsupported(
-            "closest point is indeterminate (degenerate geometry)".to_string(),
-        )),
-    }
+    distance_meters(&p.into(), g)
 }
 
-/// Great-circle metres between two geometries in a GEOGRAPHIC CRS (long/lat
-/// degrees). Exact (haversine) when either side is a point; between two
-/// extended geometries uses **vertex-`HaversineClosestPoint` iteration**
-/// (sq-lk3aw.3): for each vertex of each geometry the haversine distance to
-/// the nearest point on the other geometry is computed, and the minimum taken.
-/// This resolves the prior equirectangular projection distortion for
-/// continent-spanning extended↔extended pairs. Remaining approximation:
-/// interior-of-segment↔interior-of-segment closest pairs (uncommon; bounded
-/// by the vertex arc spacing on each side). Two very detailed geometries that do not
-/// intersect are [`GeoError::Unsupported`].
+/// Great-circle metres between two geometries in a GEOGRAPHIC CRS (long/lat degrees), on
+/// the GRS80 mean sphere. It is 0 if they intersect in degrees, as in the relations.
+/// Otherwise each edge is the arc of a great circle between its ends, the shorter way
+/// round, also across the antimeridian, and the distance is exact apart from rounding.
+/// Two very detailed geometries that do not intersect are [`GeoError::Unsupported`], and
+/// so are empty ones.
 pub fn distance_meters(a: &Geometry<f64>, b: &Geometry<f64>) -> Result<f64, GeoError> {
-    let a = without_short_paths(a, ShortPaths::ForDistance);
-    let b = without_short_paths(b, ShortPaths::ForDistance);
-    let (a, b) = (a.as_ref(), b.as_ref());
-    if check_distance(a, b)? || a.intersects(b) {
-        return Ok(0.0);
-    }
-    match (a, b) {
-        (Geometry::Point(p), _) => point_to_geometry_meters(*p, b),
-        (_, Geometry::Point(p)) => point_to_geometry_meters(*p, a),
-        _ => {
-            // sq-lk3aw.3: vertex-HaversineClosestPoint iteration,
-            // replacing the local equirectangular approximation. For each vertex
-            // of a, find the haversine distance to b via HaversineClosestPoint
-            // (exact point-to-nearest-on-b); likewise for each vertex of b
-            // against a. The minimum is exact when the closest pair involves at
-            // least one vertex; interior-to-interior segment pairs are bounded
-            // by vertex arc spacing (typically small for GeoSPARQL geometries).
-            let mut min_dist = f64::INFINITY;
-            for coord in a.coords_iter() {
-                let p = Point::from(coord);
-                match haversine_closest(b, &p) {
-                    Closest::Intersection(_) => return Ok(0.0),
-                    Closest::SinglePoint(c) => {
-                        let d = Haversine.distance(p, c);
-                        if d < min_dist {
-                            min_dist = d;
-                        }
-                    }
-                    Closest::Indeterminate => {}
-                }
-            }
-            for coord in b.coords_iter() {
-                let p = Point::from(coord);
-                match haversine_closest(a, &p) {
-                    Closest::Intersection(_) => return Ok(0.0),
-                    Closest::SinglePoint(c) => {
-                        let d = Haversine.distance(p, c);
-                        if d < min_dist {
-                            min_dist = d;
-                        }
-                    }
-                    Closest::Indeterminate => {}
-                }
-            }
-            if min_dist.is_infinite() {
-                Err(GeoError::Unsupported("distance between empty geometries".to_string()))
-            } else {
-                Ok(min_dist)
-            }
+    if !matches!((a, b), (Geometry::Point(_), Geometry::Point(_))) {
+        let a = without_short_paths(a, ShortPaths::ForDistance);
+        let b = without_short_paths(b, ShortPaths::ForDistance);
+        if check_distance(&a, &b)? || a.intersects(b.as_ref()) {
+            return Ok(0.0);
         }
     }
+    sphere::distance(a, b)
+        .ok_or_else(|| GeoError::Unsupported("distance to an empty geometry".to_string()))
 }
 
 /// `geof:distance(geom1, geom2, units)`.

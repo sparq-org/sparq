@@ -19,6 +19,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   for a `GEOMETRYCOLLECTION`. `geof:sfWithin` said that a road was not within its own road
   network if another road crossed it without a common vertex. `geof:sfIntersects` said that
   a point on the common border of two parts of a collection was outside (#2874).
+- **sparq-geo:** `geof:distance` in metres is exact on the sphere for long edges. The distance
+  between a point and a line or an area could be wrong by thousands of kilometres, or have no
+  value, and two lines that cross on the sphere, for example at the antimeridian, had a
+  distance. The spatial index finds places near the middle of a long edge, and those exactly
+  as far away as the radius, so a query has the same answers with and without it. It also
+  serves distance joins in which neither side consists of points (#2874).
+- **sparq-geo:** an arc in GML ends exactly at its written points. A curve did not touch its
+  own end, and joined segments got a tiny spike there (#2874).
 
 ## [0.2.0] - 2026-12-30
 

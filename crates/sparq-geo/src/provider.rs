@@ -162,17 +162,6 @@ impl SpatialProvider for GeoIndexProvider {
                 if !radius.is_finite() || radius < 0.0 {
                     return None;
                 }
-                let points = |side: &[Id]| {
-                    side.iter().all(|id| {
-                        matches!(
-                            entry(id).map(|e| &e.geometry.geometry),
-                            Some(Geometry::Point(_))
-                        )
-                    })
-                };
-                if batch.start == 0 && !points(query.probes) && !points(query.targets) {
-                    return None;
-                }
                 // Allow for rounding when converting the bound back to metres.
                 Some(radius * scale + 1e-6)
             }

@@ -56,7 +56,7 @@ const NEAR_PAIR_RELATION_WORK: usize = 5;
 const MAX_LOCATE_WORK: u64 = 10_000_000_000;
 /// The most pairs of vertices, one of each operand, for a distance in metres. The work
 /// is in proportion to these pairs.
-const MAX_METRE_PAIRS: usize = 16_000_000;
+const MAX_METRE_PAIRS: usize = 100_000_000;
 /// The most such pairs for a distance in coordinate units that `geo` computes, and the
 /// most segments that [`nearest`] compares with a vertex above that.
 const MAX_PLANAR_PAIRS: usize = 50_000_000;

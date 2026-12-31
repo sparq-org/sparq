@@ -43,6 +43,7 @@ pub mod reproject;
 // so the rewrite's `sparq_engine` dependency is always satisfied here.
 #[cfg(feature = "geosparql_rewrite")]
 pub mod rewrite;
+mod sphere;
 
 #[cfg(feature = "geof_aggregates")]
 pub use aggregates::geof_aggregate_registry;

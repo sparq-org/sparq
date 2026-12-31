@@ -90,12 +90,10 @@ The `geof::*` / `geof::lex::*` plain-Rust API and the R-tree `GeoIndex`
   Results are byte-identical (differential-tested); parse failures are never cached.
 
 **Distance accuracy.** Metric units measure great-circle distance on the GRS80 mean
-sphere; point↔point and point↔extended geometry are exact haversine (spherical
-closest-point). Extended↔extended geometry uses **vertex-HaversineClosestPoint
-iteration** (sq-lk3aw.3): for each vertex of each geometry the haversine distance to
-the nearest point on the other geometry is computed, resolving the prior equirectangular
-projection distortion. Remaining approximation: interior-of-segment↔interior-of-segment
-pairs (bounded by vertex arc spacing; uncommon for typical GeoSPARQL geometries).
+sphere, exactly apart from rounding. Each edge is the shorter arc of a great circle between
+its ends, also across the antimeridian. The Earth is flatter than a sphere, so the true
+distance can differ by about half a percent. Geometries that intersect in degrees, as the
+relations see them, have distance 0.
 `uom:degree`/`radian` measure coordinate-space distance. `geof:buffer` and the metric
 area/length/perimeter functions use one local equirectangular frame; undefined
 dimensions are errors, and `geof:centroid` preserves the input CRS. `geof:simplify`

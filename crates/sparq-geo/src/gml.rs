@@ -1246,8 +1246,9 @@ fn densify_three_point_arc(a: Coord<f64>, b: Coord<f64>, c: Coord<f64>) -> Vec<C
     let sweep = directed_sweep(a_ang, c_ang, ccw);
     let to_b = directed_sweep(a_ang, b_ang, ccw);
     // If b is not between a and c in this direction, the geometry is ill-posed;
-    // fall back to the chords rather than producing a wrong-way arc.
-    if to_b > sweep + 1e-9 {
+    // fall back to the chords rather than producing a wrong-way arc. They also keep a
+    // coordinate that is not finite, for the check of the whole geometry.
+    if !r.is_finite() || to_b > sweep + 1e-9 {
         return vec![a, b, c];
     }
 

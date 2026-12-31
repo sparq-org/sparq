@@ -712,14 +712,9 @@ fn requirements() -> Vec<Req> {
              envelope, boundary.",
             Coverage::Pass,
             "All nine are implemented (geof.rs / lex::); probed below across \
-             representative operands. DISTANCE-ACCURACY HONESTY (sq-cbe4t): \
-             geof:distance in METRIC units is EXACT haversine for point↔point and \
-             point↔geometry (spherical closest point), but between two EXTENDED \
-             geometries it uses a LOCAL EQUIRECTANGULAR approximation about mean \
-             latitude — accurate at local scale, degrading at continental scale / \
-             near the poles. uom:degree/radian measure euclidean coordinate-space \
-             distance. No exactness is claimed for the extended↔extended path \
-             (see crates/sparq-geo/README.md 'Distance accuracy caveat').",
+             representative operands. geof:distance in metric units is exact on a \
+             sphere, and uom:degree/radian measure euclidean coordinate-space \
+             distance (sq-cbe4t).",
             || {
                 lex::distance("POINT(0 0)", "POINT(0 1)", METRE).is_ok()
                     && lex::buffer("POINT(0 0)", 1.0, METRE).is_ok()
@@ -939,17 +934,11 @@ fn ogc_geosparql_requirements_conformance() {
         "demonstrated {passed} / {} requirements (gaps {gaps}; floor {REQUIREMENTS_FLOOR})",
         reqs.len()
     );
-    // sq-cbe4t — DISTANCE-APPROXIMATION HONESTY NOTE on the scoreboard
-    // output: the R19 geof:distance pass is NOT a claim of metric exactness for
-    // every operand pair. Point↔point / point↔geometry is exact haversine;
-    // extended↔extended is a local equirectangular approximation. State it here so
-    // the scoreboard is never mistaken for an exact-distance certification.
+    // sq-cbe4t: the R19 geof:distance pass says nothing about the ellipsoid.
     println!(
-        "NOTE geof:distance accuracy — exact haversine point↔point / point↔geometry; \
-         LOCAL EQUIRECTANGULAR APPROXIMATION between two extended geometries (accurate \
-         locally, degrading at continental scale / near the poles). uom:degree/radian \
-         measure euclidean coordinate-space distance. See crates/sparq-geo/README.md \
-         'Distance accuracy caveat'."
+        "NOTE geof:distance accuracy: exact on a sphere, about half a percent from the \
+         Earth's ellipsoid. uom:degree/radian measure euclidean coordinate-space distance. \
+         See 'Distance accuracy' in crates/sparq-geo/README.md."
     );
 
     assert!(
@@ -1061,14 +1050,8 @@ fn requirements_floor_is_consistent() {
 /// sq-cbe4t — pins the HONEST distance semantics the scoreboard note
 /// describes, so the documented boundary is enforced, not just asserted in prose:
 ///
-/// * point↔point metric distance is EXACT haversine (matches a hand-computed
-///   great-circle value to sub-metre tolerance);
-/// * point↔geometry is exact (spherical closest point) — a point outside a small
-///   box equals the haversine to its nearest edge point;
-/// * extended↔extended is the LOCAL EQUIRECTANGULAR approximation — finite,
-///   positive, and (for a near-equatorial local pair) within a few percent of the
-///   haversine between the nearest vertices, i.e. an APPROXIMATION, never a faked
-///   exact value;
+/// * metric distance is exact on the sphere, between points, from a point to the edge of
+///   a box, and between two boxes;
 /// * uom:degree measures euclidean coordinate-space distance (a different metric).
 #[test]
 fn distance_accuracy_boundary_is_as_documented() {
@@ -1094,26 +1077,24 @@ fn distance_accuracy_boundary_is_as_documented() {
         METRE,
     )
     .expect("metric point-polygon");
-    // Nearest edge point is (1,0); haversine (0,0)->(1,0) ≈ 1° of longitude at the
-    // equator ≈ the same 1-degree arc. Must be finite and ~111 km.
+    // The nearest point of the edge is (1,0), one degree along the equator.
     assert!(
-        d_pg.is_finite() && (90_000.0..130_000.0).contains(&d_pg),
-        "point↔geometry distance must be exact-ish nearest-edge haversine: {d_pg}"
+        (d_pg - expected_1deg).abs() < 1e-3,
+        "point↔geometry distance: {d_pg}"
     );
 
-    // (3) Extended↔extended: the equirectangular APPROXIMATION. Two small,
-    // near-equatorial boxes ~1° apart: the result is finite, positive, and close
-    // to (but, being an approximation, not bit-identical to) the haversine of the
-    // nearest vertices — exactly the documented behaviour.
+    // (3) Two boxes one degree of longitude apart. They are nearest at their northern
+    // corners, where the meridians are closer together.
     let d_ee = lex::distance(
         "POLYGON((0 0, 1 0, 1 1, 0 1, 0 0))",
         "POLYGON((2 0, 3 0, 3 1, 2 1, 2 0))",
         METRE,
     )
     .expect("metric polygon-polygon");
+    let corners = lex::distance("POINT(1 1)", "POINT(2 1)", METRE).expect("metric point-point");
     assert!(
-        d_ee.is_finite() && d_ee > 0.0 && (90_000.0..130_000.0).contains(&d_ee),
-        "extended↔extended distance is the local equirectangular approximation: {d_ee}"
+        (d_ee - corners).abs() < 1e-3,
+        "distance of two boxes: {d_ee}, not {corners}"
     );
 
     // (4) uom:degree is a DIFFERENT metric (euclidean coordinate space). The two

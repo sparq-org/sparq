@@ -635,7 +635,7 @@ fn distance_work_is_limited() {
     };
     let start = std::time::Instant::now();
     let detailed = line(15_000, 0.0);
-    for (name, n, scale) in [("metre", 4_001, 111_000.0), ("degree", 7_100, 1.0)] {
+    for (name, n, scale) in [("metre", 10_001, 111_000.0), ("degree", 7_100, 1.0)] {
         // Two detailed lines, apart or with overlapping boxes, in both orders.
         for y in [1.0, 0.01] {
             let (a, b) = (line(n, 0.0), line(n, y));

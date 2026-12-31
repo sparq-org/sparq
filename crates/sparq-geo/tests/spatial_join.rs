@@ -293,7 +293,7 @@ fn registered_mandatory_edges_only() {
         &lines,
         &Observed::on(&lines),
         &select("geof:distance(?a,?b,uom:metre) <= 1"),
-        false,
+        true,
     );
 }
 
@@ -1218,11 +1218,16 @@ fn inclusive_boundaries_and_spherical_windows() {
         // Near the antipode the haversine can round below the latitude gap.
         ("POINT(0 90)", "POINT(0 -89.999)"),
         ("POINT(0 1)", "MULTIPOINT((0 1),(2 2))"),
+        // The nearest places are outside of both boxes in degrees.
+        ("LINESTRING(0 50,40 50)", "LINESTRING(20 54,20 60)"),
+        ("LINESTRING(0 50,40 50)", "LINESTRING(20 50.1,20 60)"),
+        ("LINESTRING(170 0,-170 0)", "LINESTRING(175 2,176 4)"),
+        ("LINESTRING(10 80,-170 70)", "LINESTRING(100 89,120 85)"),
     ] {
         for reverse in [true, false] {
             let l = [(a, true), ("POINT(11 47)", true)];
             let r = [(b, true), ("POINT(92 37)", true)];
-            // Force each direction of probing for a point vs an extended shape.
+            // Force each direction of probing.
             let g = if reverse {
                 layers(&l, &r[..1])
             } else {
@@ -1285,7 +1290,7 @@ fn randomized_bags_and_errors() {
     let foreign = Observed::on(&other);
     let reg = geof_registry();
     for trial in 0..TERMS.len() {
-        // A point layer for distance. Topology also sees mixed vs mixed.
+        // Two mixed layers, or one with points only.
         let points = trial % 3 != 2;
         let mut left = vec![(TERMS[trial % 9], true)];
         let mut right = vec![(TERMS[(trial + 1) % 9], true), (TERMS[trial], true)];
@@ -1350,10 +1355,7 @@ fn randomized_bags_and_errors() {
             let result = compare_all(&reg);
             assert!(result.is_ok(), "{q}: {result:?}");
             assert!(old.batches().is_empty() && foreign.batches().is_empty());
-            let served = !fresh.batches().is_empty();
-            if points || !filter.contains("distance") {
-                assert!(served, "{q}");
-            }
+            assert!(!fresh.batches().is_empty(), "{q}");
             if i % 12 == 0 {
                 assert!(compare_all(&FunctionRegistry::new()).is_err());
                 assert!(fresh.batches().is_empty());
