@@ -17,6 +17,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `xsd:dayTimeDuration` and `xsd:yearMonthDuration`. In the library this is the opt-in feature
   `sep-0002`. Before, all of this was an error.
 
+- **sparq-server, sparq-cli:** the feature `terse-vectors` resolves `V("phrase")` in a terse
+  query to the entity with that label. If no label matches, it takes the entity nearest to a
+  vector that the client sends, from the store in `--terse-vectors` (#3231).
+
 ### Fixed
 
 - **sparq-engine:** durations, `xsd:time` and the Gregorian datatypes such as `xsd:gYear` compare by value in filters, joins,
@@ -33,6 +37,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **sparq-prov:** with a clock, `prov_from_proof` puts `prov:generatedAtTime` on each fact that a
   rule generated. Before, it stood on the rule's activity, which made that activity a
   `prov:Entity` as well, and PROV allows nothing to be both.
+- **sparq-terse:** a `V("phrase")` that is the label of two entities, or a part of two labels,
+  is an error that names both. It used to take one of them.
 
 - **sparq-fedplan:** two `StreamJoin`s that run at the same time no longer use the same
   temporary files, so none reads or deletes rows of the other. Values with line breaks or

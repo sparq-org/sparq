@@ -114,7 +114,7 @@ pub fn terse_to_sparql(src: &str) -> Result<Expansion, TerseError> {
 /// `embed` is an optional embedder for the vector FALLBACK: it is called *only* for a phrase
 /// that fails lexical linking **and** only when the fallback can actually run — a vector store
 /// is attached and passes the §6.5 staleness guard — to produce the query vector the vector
-/// search needs. A stale store is [`TerseError::StaleStore`] with no embedder call. Pass a
+/// search needs. A fingerprint mismatch returns [`TerseError::StaleStore`] before embedding. Pass a
 /// closure that returns `None` (or use [`terse_to_sparql`] for canonical-only input) to stay
 /// on the no-model, lexical-only path; the design (§6/§9 Q5) keeps the embedding model the
 /// caller's explicit, opt-in dependency rather than forcing one into this crate.
@@ -458,6 +458,13 @@ pub(crate) fn v_spans(src: &str) -> Vec<VSpan> {
             end,
         })
     })
+}
+
+/// The phrase of every `V("phrase")` in `src`, in source order, to check or embed them before
+/// [`terse_to_sparql_with`].
+#[cfg(feature = "vectors")]
+pub fn phrases(src: &str) -> Vec<String> {
+    v_spans(src).into_iter().map(|span| span.phrase).collect()
 }
 
 /// The shared lexer for `V("phrase")` constructs. Walks `src` char-by-char, tracking
