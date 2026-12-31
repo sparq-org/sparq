@@ -48,6 +48,21 @@ for (const file of ours) cpSync(here(`src/${file}`), join(tree, file))
 change('parse.ts', "from 'n3'", "from './n3-later'")
 // This converted Turtle to JSON-LD, which src/serializer.js writes itself.
 change('serializer-rdflib.js', "import * as ttl2jsonld from '@frogcat/ttl2jsonld'", 'const ttl2jsonld = undefined')
+// src/serializer.js has these, and never calls those of rdflib.
+for (const method of ['rootSubjects', 'statementsToN3', 'statementsToNTriples', 'statementsToJsonld']) leaveOut('serializer-rdflib.js', method)
+// Inside `parseType="Resource"` are properties. Around a node this makes it another graph.
+change('serializer-rdflib.js', `['<' + t + ' rdf:parseType="Resource">',
+                subjectXMLTree(st.object, stats),`, `['<' + t + (stats.subjects[this.toStr(st.object)] ? '' : ' rdf:parseType="Resource"') + '>',
+                subjectXMLTree(st.object, stats),`)
+// The statements of a named graph are read, and then `@graph` was taken for a property, which failed.
+change('jsonldparser.js', `        kb = processResource(kb, graphId, nestedFlatResources[i])
+      }
+`, `        kb = processResource(kb, graphId, nestedFlatResources[i])
+      }
+      continue
+`)
+// A class can be a blank node.
+change('jsonldparser.js', 'object = kb.rdfFactory.namedNode(value)', "object = nodeType(kb, { '@id': value })")
 // Where the modules look for the glue of the engine.
 cpSync(here('wasm'), here('build/wasm'), { recursive: true })
 
@@ -66,6 +81,14 @@ function change (file, from, to) {
   const text = readFileSync(path, 'utf8')
   if (text.split(from).length !== 2) throw new Error(`${file} doesn't have this once: ${from}`)
   writeFileSync(path, text.replace(from, () => to))
+}
+
+/** Leave out a method of a class: all lines up to the first bracket that is as far left as its name. */
+function leaveOut (file, method) {
+  const text = readFileSync(join(tree, file), 'utf8')
+  const found = text.match(new RegExp(`^  ${method} ?\\(\\w*\\) \\{\\n[^]*?\\n  \\}\\n`, 'm'))
+  if (!found) throw new Error(`${file} doesn't have the method ${method}`)
+  change(file, found[0], '')
 }
 
 /** One file for each module. A bundler takes what it needs. */

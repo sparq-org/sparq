@@ -65,9 +65,16 @@ Only where rdflib.js changes the data or can't read valid Turtle:
 | `[]` at the same place of two documents | The same node | Two nodes |
 | A list in a list in N-Triples, reading or writing | Elements can be lost | Kept |
 | Blank nodes in a ring, writing Turtle, RDF/XML or JSON-LD | Left out | Written |
+| A blank node without statements that several statements mention, writing Turtle or JSON-LD | A new node each time | One node |
+| Blank nodes in a list in a list, writing Turtle or JSON-LD | Not connected with their statements | Connected |
+| A blank node in another one, writing RDF/XML | Other statements | Written |
 | A list as a subject, writing Turtle, RDF/XML or JSON-LD | A blank node without the elements | Written |
 | A list in RDF/XML with literals, or with nodes that have no statements | These elements are left out | Written |
+| A list that leads back to itself, writing RDF/XML | An error | Written |
 | The boolean `"true"`, writing Turtle | `false` | `true` |
+| A character such as an emoji, writing N-Triples or N-Quads | Two halves, an error in other programs | The character |
+| A named graph in JSON-LD | An error | Read |
+| A blank node or a literal as `rdf:type` in JSON-LD, reading or writing | An IRI | The blank node or literal |
 
 The names of the blank nodes that stand for `[]` can differ too.
 

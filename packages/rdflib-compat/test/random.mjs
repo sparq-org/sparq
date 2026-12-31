@@ -1,4 +1,5 @@
 // Random documents, stores and queries, the same ones for the same number.
+import { createHash } from 'node:crypto'
 import { createRequire } from 'node:module'
 
 const require = createRequire(import.meta.url)
@@ -124,16 +125,17 @@ export class Terms {
 const XSD = 'http://www.w3.org/2001/XMLSchema#'
 const E = 'http://example.org/'
 export const DOCUMENTS = ['iri ' + E + 'doc1', 'iri ' + E + 'doc2', 'iri ' + E + 'doc3']
-export const SUBJECTS = ['a', 'b', 'c', 'deep/path#d', 'e.f', 'g.', '%41b'].map(x => 'iri ' + E + x)
+export const SUBJECTS = ['a', 'b', 'c', 'deep/path#d', 'e.f', 'g.', '%41b', 'caf\u00e9', 'cafe\u0301', '\u{1F600}'].map(x => 'iri ' + E + x)
   .concat('blank x', 'blank y', 'blank z', 'iri http://other.example/ns#k', 'iri urn:x:1')
 export const LINKS = ['iri ' + E + 'p', 'iri ' + E + 'q', 'iri http://www.w3.org/1999/02/22-rdf-syntax-ns#type',
-  'iri http://xmlns.com/foaf/0.1/knows', 'iri http://unknown.example/words/r']
+  'iri http://xmlns.com/foaf/0.1/knows', 'iri http://unknown.example/words/r',
+  'iri http://www.w3.org/2002/07/owl#sameAs', 'iri http://www.w3.org/2000/10/swap/log#implies']
 export const VALUES = SUBJECTS.concat('text x', 'text ', 'en x', 'en y', 'integer 5', 'integer 07', 'decimal 1.5', 'decimal 2', 'double 1.5',
-  'double 1e3', 'boolean 1', 'boolean 0', 'date 2020-01-01', 'text say "hi" \\ to\nall of the people here', 'text \u00e9\u{1F600}', 'text 5')
+  'double 1e3', 'boolean 1', 'boolean 0', 'date 2020-01-01', 'text say "hi" \\ to\nall of the people here', 'text \u00e9\u{1F600}', 'text 5', 'text \\ud83d\\ude00 \\')
 
 /** A statement as four descriptions of terms. */
 export function statement (random, lists = true) {
-  const list = () => Array.from({ length: random.below(4) }, () => random.of(VALUES))
+  const list = (depth = 0) => Array.from({ length: random.below(4) }, () => depth < 2 && random.chance(8) ? list(depth + 1) : random.of(VALUES))
   return [
     random.of(SUBJECTS), random.of(LINKS),
     lists && random.chance(8) ? list() : random.of(VALUES),
@@ -170,4 +172,44 @@ export function sayStore (kb) {
   const statements = kb.statements.map(say)
   const index = kb.index.map(part => Object.values(part).map(list => list.map(say)))
   return { statements, index, namespaces: { ...kb.namespaces } }
+}
+
+/**
+ * What a store says, in lines that are the same for two stores that differ only in the names of
+ * blank nodes, in the form of lists and numbers, and in needless escapes in IRIs.
+ */
+export function meaning (kb) {
+  const RDF = 'http://www.w3.org/1999/02/22-rdf-syntax-ns#'
+  const statements = []
+  let lists = 0
+  const read = term => {
+    if (term.termType === 'NamedNode') return '<' + decodeURI(term.value)
+    if (term.termType === 'BlankNode') return '_:' + term.value
+    if (term.termType === 'Collection') {
+      return term.elements.reduceRight((rest, element) => {
+        const node = '_:list ' + lists++
+        statements.push([node, '<' + RDF + 'first', read(element)], [node, '<' + RDF + 'rest', rest])
+        return node
+      }, '<' + RDF + 'nil')
+    }
+    const type = term.datatype.value
+    const value = /#(integer|decimal|double)$/.test(type) ? String(Number(term.value)) : type.endsWith('#boolean') ? String(/^(1|true)$/.test(term.value)) : term.value
+    return JSON.stringify(value) + '@' + term.language.toLowerCase() + '^^' + type
+  }
+  for (const { subject, predicate, object } of kb.statements) statements.push([read(subject), read(predicate), read(object)])
+  // Each round, a blank node is described by the statements around it.
+  let names = new Map()
+  const name = (x, self) => x === self ? 'self' : x.startsWith('_:') ? names.get(x) || 'node' : x
+  for (let round = 0; round < 6; round++) {
+    const around = new Map()
+    for (const [s, p, o] of statements) {
+      for (const x of new Set([s, o])) {
+        if (!x.startsWith('_:')) continue
+        if (!around.has(x)) around.set(x, new Set())
+        around.get(x).add([name(s, x), p, name(o, x)].join(' '))
+      }
+    }
+    names = new Map([...around].map(([x, lines]) => [x, createHash('md5').update([...lines].sort().join('\n')).digest('hex')]))
+  }
+  return [...new Set(statements.map(([s, p, o]) => [name(s), p, name(o)].join(' ')))].sort()
 }

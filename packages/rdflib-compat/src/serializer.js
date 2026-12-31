@@ -4,23 +4,17 @@
  * rdflib.js puts the text of both statements together for each comparison while it sorts them,
  * reads each subject back from that text, works out the short form of an IRI each time the IRI
  * occurs, and makes JSON-LD by reading its own Turtle again. The documents are the same,
- * character for character, but for four cases in which rdflib.js writes something else than
- * what is in the store:
- *
- * - Blank nodes that form a ring are written. rdflib.js leaves them out.
- * - Lists are written with their elements. rdflib.js only writes a blank node for a list that is a
- *   subject, and in N-Triples and RDF/XML it leaves out elements of others.
- * - The boolean literal `"true"` is written as `true`. rdflib.js only knows it as `"1"`.
- * - Numbers in JSON-LD keep digits that a JavaScript number can't hold.
+ * character for character, but for the cases in which rdflib.js writes something else than what is
+ * in the store. The README lists them.
  */
 import createSerializer, { Serializer } from './serializer-rdflib'
-import { heavyCompare } from './utils-js'
+import { heavyCompareSPO } from './utils-js'
 
 export { Serializer }
 export default createSerializer
 
 const proto = Serializer.prototype
-const { atomicTermToN3, statementsToN3, statementsToXML, stringToN3, symbolToN3 } = proto
+const { atomicTermToN3, explicitURI, statementsToXML, stringToN3, symbolToN3 } = proto
 
 const RDF = 'http://www.w3.org/1999/02/22-rdf-syntax-ns#'
 const XSD = 'http://www.w3.org/2001/XMLSchema#'
@@ -64,13 +58,179 @@ proto.atomicTermToN3 = function (expr, stats) {
 proto.stringToN3 = function (str, flags) {
   // eslint-disable-next-line no-control-regex
   if (!/[\\"\b\f\r\v\t\n\u0080-\uffff]/.test(str)) return '"' + str + '"'
-  return stringToN3.call(this, str, flags)
+  return wholeCharacters(stringToN3.call(this, str, flags))
+}
+
+proto.explicitURI = function (uri) {
+  return wholeCharacters(explicitURI.call(this, uri))
+}
+
+/** rdflib.js writes an escape for each half of a character such as an emoji, which no other program reads. */
+function wholeCharacters (text) {
+  return text.replace(/\\u(d[89ab]..)\\u(d[c-f]..)/g, (_, ...halves) =>
+    String.fromCharCode(...halves.slice(0, 2).map(code => parseInt(code, 16))))
 }
 
 proto.statementsToN3 = function (sts) {
   sortStatements(sts, this.store)
-  // This sorts them again, which takes little time as they are in order.
-  return remembering(this, () => statementsToN3.call(this, sts))
+  if (this.base && !this.defaultNamespace) this.defaultNamespace = this.base + '#'
+  return remembering(this, () => {
+    const text = turtle(this, sts)
+    let prefixes = ''
+    if (this.flags.indexOf('d') < 0 && this.defaultNamespace) {
+      prefixes += '@prefix : ' + this.explicitURI(this.defaultNamespace) + '.\n'
+    }
+    for (const uri in this.prefixes) {
+      if (!Object.prototype.hasOwnProperty.call(this.prefixes, uri) || !this.namespacesUsed[uri]) continue
+      prefixes += '@prefix ' + this.prefixes[uri] + ': ' + this.explicitURI(uri) + '.\n'
+    }
+    return prefixes + '\n' + text
+  })
+}
+
+const WIDTH = 80
+const INDENT = 4
+/** After one of these a full stop would be read as part of the word. */
+const JOINS_DOT = '0123456789.:'
+
+/** The statements in Turtle or N3, without the prefixes. */
+function turtle (serializer, sts) {
+  const { flags } = serializer
+  const verbs = {}
+  if (flags.indexOf('s') < 0) verbs['http://www.w3.org/2002/07/owl#sameAs'] = '='
+  if (flags.indexOf('t') < 0) verbs[RDF + 'type'] = 'a'
+  if (flags.indexOf('i') < 0) verbs['http://www.w3.org/2000/10/swap/log#implies'] = '=>'
+
+  const trees = statements => {
+    const stats = serializer.rootSubjects(statements)
+    return stats.roots.map(root => root.termType === 'BlankNode' && !stats.incoming[root]
+      ? group(['[', properties(root, stats), ']', '.'])
+      : group([term(root, stats), properties(root, stats), '.']))
+  }
+  const properties = (subject, stats) => {
+    const parts = []
+    let objects = []
+    let last = null
+    for (const { predicate, object: value } of stats.subjects[serializer.toStr(subject)] || []) {
+      const uri = predicate.uri
+      if (uri === last) {
+        objects.push(',')
+      } else {
+        if (last) {
+          parts.push(group(objects), ';')
+          objects = []
+        }
+        parts.push(verbs[uri] || term(predicate, stats))
+      }
+      last = uri
+      objects.push(object(value, stats))
+    }
+    parts.push(group(objects))
+    return group(parts)
+  }
+  const object = (node, stats) => {
+    if (node.termType !== 'BlankNode' || isNamed(node, stats)) return term(node, stats)
+    return stats.subjects[serializer.toStr(node)] ? group(['[', properties(node, stats), ']']) : '[]'
+  }
+  const term = (node, stats) => {
+    switch (node.termType) {
+      case 'Graph':
+        return group(['{', ...trees(node.statements), '}'])
+      case 'Collection':
+        return group(['(', ...node.elements.map(element => group([object(element, stats)])), ')'])
+      default:
+        return serializer.atomicTermToN3(node)
+    }
+  }
+
+  let text = ''
+  for (const tree of trees(sts)) text += fits(tree, -1) ? tree.line + '\n\n' : inLines(tree, -1) + '\n'
+  return text
+}
+
+/** Whether a blank node needs its name, because several statements or lists mention it. */
+function isNamed (node, { rootsHash, incoming }) {
+  return rootsHash[node.toNT()] !== undefined || (incoming[node] && incoming[node].length > 1)
+}
+
+/**
+ * Words, and groups of words, that belong together. `line` is their text in one line, if one can
+ * hold it, and `end` its last character. `words` is how many words there are, and `depth` how many
+ * groups are around the innermost of them.
+ */
+function group (parts) {
+  let line = ''
+  let end = ' '
+  let words = 0
+  let depth = 0
+  for (let i = 0; i < parts.length; i++) {
+    const part = parts[i]
+    let text = part
+    let last
+    if (typeof part === 'string') {
+      last = part[part.length - 1]
+      words++
+    } else {
+      text = part.line
+      last = part.end
+      words += part.words
+      if (part.depth > depth) depth = part.depth
+    }
+    if (text === undefined || line.length + text.length > WIDTH + INDENT) return { parts, line: undefined, end, words, depth, lines: undefined }
+    if (i > 0 && text !== ',' && text !== ';' && (text !== '.' || JOINS_DOT.includes(end))) line += ' '
+    line += text
+    end = last
+  }
+  return { parts, line, end, words, depth: depth + 1, lines: undefined }
+}
+
+/** Whether a group inside one at this level is written in one line. */
+function fits (part, level) {
+  const width = WIDTH - INDENT * level
+  if (part.line === undefined || part.line.length >= width || part.line.includes('"""')) return false
+  // rdflib.js writes the group in several lines first, and leaves it so if they are very long.
+  const most = part.line.length + part.words * (INDENT * (level + part.depth) + 2)
+  return most < 10 * width || inLines(part, level).length + 1 < 10 * width
+}
+
+/** A group inside one at this level in several lines. */
+function inLines (part, level) {
+  if (part.lines === undefined) part.lines = layOut(part.parts, level + 1)
+  return part.lines
+}
+
+/** The parts of a group at this level in lines, without a line break at the end. */
+function layOut (parts, level) {
+  const margin = INDENT * level
+  let text = ''
+  let end = '' // the last character
+  let length = Infinity // of the last line, if there is room for more in it
+  for (const part of parts) {
+    let word = part
+    if (typeof part !== 'string') {
+      if (!fits(part, level)) {
+        const lines = inLines(part, level)
+        text += (text && '\n') + lines
+        end = lines[lines.length - 1]
+        length = Infinity
+        continue
+      }
+      word = part.line
+    }
+    if (text && (word === ',' || word === ';' || word === '.')) {
+      const gap = word === '.' && JOINS_DOT.includes(end) ? ' ' : ''
+      text += gap + word
+      length += gap.length + 1
+    } else if (length < margin + INDENT || (length + word.length + 1 < WIDTH && end !== ';' && end !== '.')) {
+      text += ' ' + word // still in the same line
+      length += word.length + 1
+    } else {
+      text += (text && '\n') + ' '.repeat(margin) + word
+      length = margin + word.length
+    }
+    end = word[word.length - 1]
+  }
+  return text
 }
 
 proto.statementsToXML = function (sts) {
@@ -87,13 +247,24 @@ proto.statementsToXML = function (sts) {
 
 /**
  * The statements with `rdf:first` and `rdf:rest` for the lists that rdflib.js can't write whole in
- * RDF/XML: it has no form for a list as a subject, and leaves out each element that has no
- * statements of its own.
+ * RDF/XML: it has no form for a list as a subject, leaves out each element that has no statements
+ * of its own, and never ends with one that leads back to the list.
  */
 function listsAsStatements (factory, sts) {
   const nodes = new Set()
   if (!sts.some(st => st.subject.termType === 'Collection' || st.object.termType === 'Collection')) return { nodes, statements: sts }
-  const described = new Set(sts.map(st => st.subject.toNT()))
+  const described = new Map() // and what is written inside
+  for (const { subject, object } of sts) {
+    const text = subject.toNT()
+    if (!described.has(text)) described.set(text, [])
+    if (object.termType === 'Collection') described.get(text).push(...object.elements.map(String))
+    else if (object.termType === 'BlankNode') described.get(text).push(object.toNT())
+  }
+  const leadsBack = (list, subject) => {
+    const seen = new Set(list.elements.map(String))
+    for (const text of seen) (described.get(text) || []).forEach(x => seen.add(x))
+    return seen.has(subject.toNT())
+  }
   const [first, rest, nil] = ['first', 'rest', 'nil'].map(name => factory.namedNode(RDF + name))
   const statements = []
   const heads = new Map()
@@ -116,7 +287,8 @@ function listsAsStatements (factory, sts) {
   for (const st of sts) {
     const { subject, predicate, object, graph } = st
     const s = subject.termType === 'Collection' ? head(subject, graph) : subject
-    const o = object.termType === 'Collection' && !object.elements.every(x => /Node$/.test(x.termType) && described.has(x.toNT()))
+    const o = object.termType === 'Collection' && (leadsBack(object, subject) ||
+      !object.elements.every(x => /Node$/.test(x.termType) && described.has(x.toNT())))
       ? head(object, graph)
       : object
     statements.push(s === subject && o === object ? st : factory.quad(s, predicate, o, graph))
@@ -154,31 +326,34 @@ proto.statementsToNTriples = function (sts) {
   })
 }
 
+/** Call `visit` with a term if it is a blank node, or with those in a list. */
+function eachBlankNode (term, visit) {
+  if (term.termType === 'BlankNode') visit(term)
+  else if (term.termType === 'Collection') term.elements.forEach(x => eachBlankNode(x, visit))
+}
+
 proto.rootSubjects = function (sts) {
   const incoming = {}
   const subjects = {}
   const first = new Map()
-  const mention = (x, subject) => {
-    if (x.termType !== 'BlankNode') return // which is all that is asked for
+  const mention = (term, subject) => eachBlankNode(term, x => {
     const node = String(x)
     if (!Object.prototype.hasOwnProperty.call(incoming, node)) incoming[node] = []
     incoming[node].push(subject)
     if (this[ALONE] && this[ALONE].has(node)) incoming[node].push(subject)
-  }
+  })
   let last
   let same
   for (let i = 0; i < sts.length; i++) {
-    const { subject, predicate, object } = sts[i]
-    for (const y of [subject, predicate, object]) {
-      if (y.termType === 'Collection') y.elements.forEach(z => mention(z, subject))
-    }
-    mention(object, subject)
+    const { subject, object } = sts[i]
+    if (object.termType === 'Collection' || object.termType === 'BlankNode') mention(object, subject)
     if (subject !== last) {
       const text = this.toStr(subject)
       same = subjects[text]
       if (!same) {
         same = subjects[text] = []
         first.set(text, subject)
+        if (subject.termType === 'Collection') mention(subject, subject)
       }
       last = subject
     }
@@ -201,21 +376,21 @@ proto.rootSubjects = function (sts) {
     const reached = new Set()
     const reach = start => {
       const open = [start]
-      while (open.length) {
-        for (const { object } of subjects[open.pop()] || []) {
-          for (const y of object.termType === 'Collection' ? object.elements : [object]) {
-            const text = y.termType === 'BlankNode' ? y.toNT() : ''
-            if (!text || rootsHash[text] || reached.has(text)) continue
-            reached.add(text)
-            open.push(text)
-          }
-        }
-      }
+      const look = term => eachBlankNode(term, y => {
+        const text = y.toNT()
+        if (rootsHash[text] || reached.has(text)) return
+        reached.add(text)
+        open.push(text)
+      })
+      if (first.get(start).termType === 'Collection') look(first.get(start))
+      while (open.length) (subjects[open.pop()] || []).forEach(st => look(st.object))
     }
     roots.forEach(y => reach(this.toStr(y)))
     for (const text of inside) {
       if (reached.has(text)) continue
-      root(text, first.get(text))
+      const node = first.get(text)
+      root(text, node)
+      incoming[node].push(node) // Mentioned once, a node is written there in RDF/XML.
       reach(text)
     }
   }
@@ -232,14 +407,15 @@ function jsonld (serializer, sts) {
   const { flags, prefixes } = serializer
   sortStatements(sts, serializer.store)
   if (serializer.base && !serializer.defaultNamespace) serializer.defaultNamespace = serializer.base + '#'
-  const { roots, subjects, rootsHash } = serializer.rootSubjects(sts)
+  const stats = serializer.rootSubjects(sts)
+  const { roots, subjects } = stats
   const withDefault = flags.indexOf('d') < 0 && serializer.defaultNamespace
   const context = {}
 
   const isIri = text => /^[a-z].*?:./.test(text)
   const nameOf = term => {
     const text = serializer.symbolToN3(term)
-    if (text[0] === '<') return text.slice(1, -1)
+    if (text[0] === '<') return text.slice(1, -1).replace(/\\u([0-9a-f]{4})/g, (_, code) => String.fromCharCode(parseInt(code, 16)))
     if (text[0] === ':') return isIri(serializer.defaultNamespace) ? '0' + text : term.value
     return isIri(term.value.slice(0, term.value.length - text.length + text.indexOf(':') + 1)) ? text : term.value
   }
@@ -285,7 +461,7 @@ function jsonld (serializer, sts) {
       case 'Collection':
         return listNodes({ '@list': term.elements.map(object) }, false)
       case 'BlankNode':
-        return rootsHash[term.toNT()] === undefined ? properties(term, {}) : { '@id': term.toNT() }
+        return isNamed(term, stats) ? { '@id': term.toNT() } : properties(term, {})
       case 'NamedNode':
         return { '@id': nameOf(term) }
       default:
@@ -295,9 +471,12 @@ function jsonld (serializer, sts) {
   const properties = (subject, node) => {
     for (const st of subjects[serializer.toStr(subject)] || []) {
       const isType = st.predicate.value === RDF + 'type' && flags.indexOf('t') < 0
-      const key = isType ? '@type' : nameOf(st.predicate)
+      let key = isType ? '@type' : nameOf(st.predicate)
       let value = object(st.object)
-      if (isType && value['@id'] !== undefined) value = value['@id']
+      if (isType) {
+        if (value['@id'] === undefined) key = nameOf(st.predicate)
+        else value = value['@id']
+      }
       if (node[key] === undefined) node[key] = value
       else if (Array.isArray(node[key])) node[key].push(value)
       else node[key] = [node[key], value]
@@ -335,49 +514,69 @@ function ascending (length) {
   return Array.from({ length }, (_, i) => i)
 }
 
+/** The kinds of terms in the order of `heavyCompareSPO`, which has no clear one for other kinds. */
+const KINDS = ['Literal', 'Collection', 'NamedNode', 'BlankNode']
+
 /** Sort statements in place, in the order of `heavyCompareSPO`. */
 function sortStatements (sts, kb) {
-  // IRIs are compared by the rules of a language, which takes long. So each of them is
-  // compared while the list of all IRIs is sorted, and then only its place in that list.
-  const places = new Map()
-  const parts = ['subject', 'predicate', 'object']
-  for (let i = 0; i < sts.length; i++) {
-    for (const part of parts) {
-      const uri = sts[i][part].uri
-      if (uri) places.set(uri, 0)
+  // Comparing two IRIs by the rules of a language takes long, and so does comparing two blank
+  // nodes. So only the list of all terms is sorted, and the statements by the places in it.
+  const terms = [] // one for each kind and text
+  const numbers = KINDS.map(() => new Map())
+  const columns = ['subject', 'predicate', 'object'].map(part => {
+    const column = new Uint32Array(sts.length)
+    let last
+    let number
+    for (let i = 0; i < sts.length; i++) {
+      const term = sts[i][part]
+      if (term !== last) {
+        const known = numbers[KINDS.indexOf(term.termType)]
+        if (!known) return undefined
+        number = known.get(term.value)
+        if (number === undefined) {
+          number = terms.push(term) - 1
+          known.set(term.value, number)
+        }
+        last = term
+      }
+      column[i] = number
     }
-  }
-  const nameOf = uri => TYPE[uri] || uri
-  const uris = Array.from(places.keys()).sort((a, b) => nameOf(a).localeCompare(nameOf(b)))
-  let place = 0
-  uris.forEach((uri, i) => {
-    if (i === 0 || nameOf(uris[i - 1]).localeCompare(nameOf(uri)) !== 0) place++
-    places.set(uri, place)
+    return column
   })
-  const rows = new Uint32Array(sts.length * 3)
-  for (let i = 0; i < sts.length; i++) {
-    for (let j = 0; j < 3; j++) rows[i * 3 + j] = places.get(sts[i][parts[j]].uri) || 0
+  if (columns.includes(undefined) || Object.prototype.hasOwnProperty.call(kb, 'compareTerms')) {
+    sts.sort((x, y) => heavyCompareSPO(x, y, kb, TYPE))
+    return
   }
 
-  const compareBlank = blankNodes(kb)
-  const order = ascending(sts.length).sort((a, b) => {
-    for (let j = 0; j < 3; j++) {
-      const x = rows[a * 3 + j]
-      const y = rows[b * 3 + j]
-      if (x && y) {
-        if (x !== y) return x - y
-        continue
-      }
-      const s = sts[a][parts[j]]
-      const t = sts[b][parts[j]]
-      const result = s.termType === 'BlankNode' && t.termType === 'BlankNode'
-        ? compareBlank(s, t)
-        : heavyCompare(s, t, kb, TYPE)
-      if (result) return result
+  const places = new Uint32Array(terms.length)
+  let place = 0
+  const nameOf = uri => TYPE[uri] || uri
+  const compare = [
+    (x, y) => x.compareTerm(y),
+    (x, y) => x.compareTerm(y),
+    (x, y) => nameOf(x.uri).localeCompare(nameOf(y.uri)),
+    blankNodes(kb)
+  ]
+  numbers.forEach((known, kind) => {
+    let last
+    for (const number of Array.from(known.values()).sort((a, b) => compare[kind](terms[a], terms[b]))) {
+      if (last === undefined || compare[kind](terms[last], terms[number]) !== 0) place++
+      places[number] = place
+      last = number
     }
-    return a - b
   })
-  const sorted = order.map(i => sts[i])
+
+  // Statements that are in order by one part stay so while they are sorted by the one before it.
+  let order = Uint32Array.from(sts.keys())
+  for (const column of columns.reverse()) {
+    const starts = new Uint32Array(place + 2)
+    for (let i = 0; i < column.length; i++) starts[places[column[i]] + 1]++
+    for (let i = 1; i < starts.length; i++) starts[i] += starts[i - 1]
+    const next = new Uint32Array(order.length)
+    for (const i of order) next[starts[places[column[i]]]++] = i
+    order = next
+  }
+  const sorted = Array.from(order, i => sts[i])
   for (let i = 0; i < sorted.length; i++) sts[i] = sorted[i]
 }
 
@@ -396,12 +595,8 @@ function blankNodes (kb) {
     return known
   }
   return (x, y) => {
-    const comparison = Object.prototype.hasOwnProperty.call(kb, 'compareTerms')
-      ? kb.compareTerms(x, y)
-      : x.compareTerm(y)
-    if (comparison === 0) return 0
     const a = signature(x)
     const b = signature(y)
-    return a > b ? 1 : a < b ? -1 : comparison
+    return a > b ? 1 : a < b ? -1 : x.compareTerm(y)
   }
 }
