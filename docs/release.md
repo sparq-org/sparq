@@ -298,9 +298,17 @@ under the dated version heading, appends merged changes with breaking entries
 first and updates compare links. Manual PRs should preserve the same structure.
 The version entries below are historical records.
 
+### v0.2.1
+
+See the [changelog](../CHANGELOG.md) and [changes since v0.2.0](https://github.com/sparq-org/sparq/compare/v0.2.0...v0.2.1).
+It replaces v0.2.0, whose tag stays as it is (§3b).
+
 ### v0.2.0
 
 See the [changelog](../CHANGELOG.md) and [changes since v0.1.10](https://github.com/sparq-org/sparq/compare/v0.1.10...v0.2.0).
+Only its container images were published. The native Solid server did not compile on Windows, so
+there is no GitHub Release and nothing on npm or PyPI. The `release packages compile (Windows)`
+job in `windows-store.yml` now checks this before a tag.
 
 ### v0.1.10
 
