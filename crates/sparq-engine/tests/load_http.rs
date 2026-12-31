@@ -128,27 +128,57 @@ fn reads_every_line_based_and_nested_format() {
     let triple = "<http://e/s> <http://e/p> <http://e/o>";
     for (content_type, path, body) in [
         ("application/n-triples", "/d", format!("{triple} .")),
-        (
-            "application/n-quads",
-            "/d",
-            format!("{triple} <http://e/g> ."),
-        ),
-        (
-            "application/trig",
-            "/d",
-            format!("<http://e/g> {{ {triple} }}"),
-        ),
+        ("application/n-quads", "/d", format!("{triple} .")),
+        ("application/trig", "/d", format!("{{ {triple} }}")),
         ("text/plain", "/d.nt?x", format!("{triple} .")),
         (
             "application/octet-stream",
             "/d.trig",
-            format!("<http://e/g> {{ {triple} }}"),
+            format!("{{ {triple} }}"),
         ),
     ] {
         let server = Server::new(move |_| ok(content_type, &body));
         let found = load(&server.only(), &format!("LOAD <{}>", server.url(path)));
         assert_eq!(found.unwrap(), [triple], "{content_type}");
     }
+}
+
+#[test]
+fn named_graphs_keep_their_names() {
+    let trig = "PREFIX : <#> :s :p <o> . <a> { :s :p <o> }";
+    let quads = "<http://e/s> <http://e/p> <http://e/o> <http://e/g> .";
+    let server = Server::new(move |path| match path {
+        "/d/t" => ok("application/trig", trig),
+        _ => ok("application/n-quads", quads),
+    });
+    let policy = server.only();
+    let (url, host) = (server.url("/d/t"), server.url(""));
+    let triple = format!("<{url}#s> <{url}#p> <{host}/d/o>");
+    let mut expected = [triple.clone(), format!("<{host}/d/a> {triple}")];
+    expected.sort();
+    assert_eq!(load(&policy, &format!("LOAD <{url}>")).unwrap(), expected);
+    let url = server.url("/q");
+    let found = load(&policy, &format!("LOAD <{url}>")).unwrap();
+    assert_eq!(
+        found,
+        ["<http://e/g> <http://e/s> <http://e/p> <http://e/o>"]
+    );
+
+    // INTO GRAPH takes one graph. That is found out before the first operation.
+    let insert = "INSERT DATA { <http://e/s> <http://e/p> 1 }";
+    let into = |load: &str| format!("{insert} ; {load} <{url}> INTO GRAPH <http://e/into>");
+    let mut graph = Graph::new();
+    let update = into("LOAD");
+    let error = with_load_http(policy.clone(), || update_in_place(&mut graph, &update));
+    let error = error.unwrap_err();
+    assert!(error.contains("the document has named graphs"), "{error}");
+    assert_eq!(graph.len(), 0, "the first operation ran");
+    let read = policy.read_documents(&update, &QueryBudget::default());
+    assert!(matches!(read, Err(DocumentError::Failed(_))), "{read:?}");
+    assert_eq!(load(&policy, &into("LOAD SILENT")).unwrap().len(), 1);
+    // One LOAD of the document can fit, and another one not.
+    let both = format!("LOAD <{url}> ; {}", into("LOAD SILENT"));
+    assert_eq!(load(&policy, &both).unwrap().len(), 2);
 }
 
 #[test]

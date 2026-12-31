@@ -1,11 +1,9 @@
 //! `LOAD <http://…>`: which documents it may read, and reading them before the update runs.
 
-use crate::update::parse_update_rec2013;
+use crate::update::{check_destination, parse_update_rec2013};
 use crate::QueryBudget;
-use oxrdf::Term;
 use rustc_hash::FxHashMap;
 use spargebra::{GraphUpdateOperation, Update};
-use sparq_core::dict::{Dict, Id};
 use sparq_core::Graph;
 use sparq_engine_service::document::{Document, DocumentClient};
 use std::cell::RefCell;
@@ -101,7 +99,12 @@ impl LoadHttp {
         let end = Instant::now() + remaining.map_or(self.timeout, |r| r.min(self.timeout));
         let mut left = self.max_bytes;
         for operation in &update.operations {
-            let GraphUpdateOperation::Load { silent, source, .. } = operation else {
+            let GraphUpdateOperation::Load {
+                silent,
+                source,
+                destination,
+            } = operation
+            else {
                 continue;
             };
             let source = source.as_str();
@@ -122,8 +125,9 @@ impl LoadHttp {
                 left -= document.text.len() as u64;
                 parse(address, &document)
             });
-            if let (Err(error), false) = (document, silent) {
-                return Err(error.clone());
+            if !silent {
+                let document = document.as_ref().map_err(Clone::clone)?;
+                check_destination(document, source, destination).map_err(DocumentError::Failed)?;
             }
         }
         Ok((!documents.is_empty()).then(|| LoadedDocuments(Arc::new(documents))))
@@ -132,15 +136,13 @@ impl LoadHttp {
 
 /// The documents of one update, read by [`LoadHttp::read_documents`].
 #[derive(Clone)]
-pub struct LoadedDocuments(Arc<FxHashMap<String, Result<Parsed, DocumentError>>>);
+pub struct LoadedDocuments(Arc<FxHashMap<String, Result<Graph, DocumentError>>>);
 
 impl std::fmt::Debug for LoadedDocuments {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_set().entries(self.0.keys()).finish()
     }
 }
-
-type Parsed = (Dict, Vec<[Id; 3]>);
 
 #[derive(Clone)]
 enum Source {
@@ -203,13 +205,14 @@ pub(crate) fn prepare(update: &Update) -> Result<Option<Guard>, String> {
     }
 }
 
-/// The triples of a document that `LOAD` names, in the order of the document.
-pub(crate) fn triples(source: &str) -> Result<Vec<[Term; 3]>, String> {
+/// Calls `f` with the document that `LOAD` names.
+pub(crate) fn with_document<R>(
+    source: &str,
+    f: impl FnOnce(&Graph) -> Result<R, String>,
+) -> Result<R, String> {
     SOURCE.with_borrow(|installed| match installed {
         Some(Source::Documents(LoadedDocuments(documents))) => match documents.get(source) {
-            Some(Ok((dict, rows))) => {
-                Ok(rows.iter().map(|row| row.map(|id| dict.term(id))).collect())
-            }
+            Some(Ok(document)) => f(document),
             Some(Err(error)) => Err(error.to_string()),
             None => Err(format!(
                 "LOAD <{source}>: this document was not read before the update"
@@ -301,7 +304,7 @@ fn format_of(content_type: Option<&str>, address: &str) -> Option<&'static str> 
     })
 }
 
-fn parse(address: &str, document: &Document) -> Result<Parsed, DocumentError> {
+fn parse(address: &str, document: &Document) -> Result<Graph, DocumentError> {
     // Relative IRIs resolve against the address that sent the document (RFC 3986 §5.1.3).
     let base = document.moved_to.as_deref().unwrap_or(address);
     let failed = |error: String| DocumentError::Failed(format!("LOAD <{address}>: {error}"));
@@ -314,7 +317,7 @@ fn parse(address: &str, document: &Document) -> Result<Parsed, DocumentError> {
     })?;
     sparq_core::untrusted::check_untrusted(document.text.as_bytes(), format, Some(base))
         .map_err(failed)?;
-    Graph::parse_to_triples_with_base(&document.text, format, base).map_err(failed)
+    Graph::load_dataset_with_base(&document.text, format, base).map_err(failed)
 }
 
 #[cfg(test)]
