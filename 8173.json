@@ -1,15 +1,14 @@
 {
  "pr": 8173,
- "sha": "973c308331e90fdc3308509e821f98a14f5979bf",
+ "sha": "13977145c4e070dc6b08497af7f8a92a8896b831",
  "title": "feat(engine): calculate with dates, times and durations",
  "message": "",
  "thread": "cmsg_01SxfworQBfyevnJT75QXMSGUgFCYPSuFPKjt5TC4qePxg",
  "joined": "2026-12-31T01:08:49.529604+00:00",
- "hold_from": "2026-12-31T01:08:49.529604+00:00",
+ "hold_from": "2026-12-31T01:25:01.679122+00:00",
  "reruns": 0,
  "built_with": "",
  "fixes_main": "",
- "note": "waiting for ci-fast to finish",
- "side_check_ok": "",
- "state": "waiting"
+ "note": "",
+ "side_check_ok": ""
 }
