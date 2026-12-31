@@ -61,7 +61,6 @@ updates:
           - "hash2curve"
           - "hashbrown"
           - "hmac"
-          - "i_overlay"
           - "jsonwebtoken"
           - "keccak"
           - "memchr"

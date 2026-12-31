@@ -232,6 +232,10 @@ jobs:
           python3 scripts/release_pr_guard.py --self-test
           python3 scripts/release-interval-guard.py --self-test
 
+          # Every package of a workspace outside the root one has a named supplier in the SBOM.
+          # needs: tools deny.toml proof-methods/** zk/**
+          python3 scripts/tests/test_sbom_supplier.py
+
           # needs: tools Cargo.lock crates/** js/** packages/** vendor/** gui/app/scripts/**
           python3 scripts/tests/test_wasm_bundle.py
           python3 scripts/tests/test_js_wasm_pack_install.py

@@ -332,7 +332,8 @@ async fn a_token_keeps_to_its_store_version() {
     assert_eq!(rest.headers["sparq-generation"], "0");
     assert_eq!([bindings(&first), bindings(&rest.json())].concat(), all);
 
-    for i in 0..8 {
+    // More than the 16 versions that `time-travel` keeps by itself.
+    for i in 0..20 {
         update(
             &app,
             &format!("INSERT DATA {{ <urn:new{i}> <urn:p> <urn:t1> }}"),
