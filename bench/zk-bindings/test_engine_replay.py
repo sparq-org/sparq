@@ -43,6 +43,121 @@ class EngineReplayTests(unittest.TestCase):
             "proof_bridge": {"status": "not-prepared", "backend": None, "authority": None,
                 "public_statement_sha256": None, "private_witness_sha256": None, "reuse_allowed": False}}
 
+    def path_record(self, seed, query, catalog, reference=None):
+        job = dict(self.plan[0], category="path", seed=seed)
+        record = self.record(job)
+        prefix = "PREFIX ex: <http://ex/>\n"
+        record["input"].update(query=prefix + query, oxigraph_query=prefix + (reference or query),
+                               named_graph_catalog=catalog)
+        return job, record
+
+    def test_pre_change_path_records_without_reference(self):
+        # Original v1 queries generated before the paths.rs cases existed.
+        prefix = "PREFIX ex: <http://ex/>\nPREFIX xsd: <http://www.w3.org/2001/XMLSchema#>\n"
+        for seed, query in ((0, "SELECT * WHERE { ?s ex:p+ ?o }"),
+                            (1, "SELECT * WHERE { ?s !(ex:p|ex:age) ?o }")):
+            with self.subTest(seed=seed):
+                job = dict(self.plan[0], category="path", seed=seed)
+                record = self.record(job)
+                record["input"]["query"] = prefix + query
+                self.assertEqual(replay.validate_record(job, record, self.registry), "agreement")
+                record["input"]["named_graph_catalog"] = ["http://ex/routes"]
+                with self.assertRaises(ValueError):
+                    replay.validate_record(job, record, self.registry)
+
+    def test_missing_reference_is_limited_to_original_default_paths(self):
+        prefix = "PREFIX ex: <http://ex/>\nPREFIX xsd: <http://www.w3.org/2001/XMLSchema#>\n"
+        for seed in (0, 1):
+            job = dict(self.plan[0], category="path", seed=seed)
+            record = self.record(job)
+            for query in ("PREFIX ex: <http://ex/>\nSELECT ?s WHERE { ?s ex:p ex:n3 }",
+                          prefix + "SELECT * WHERE { GRAPH ?g { ?s ex:p+ ?o } }",
+                          prefix.replace("xsd:", "other:") + "SELECT * WHERE { ?s ex:p+ ?o }"):
+                record["input"]["query"] = query
+                with self.subTest(seed=seed, query=query), self.assertRaises(ValueError):
+                    replay.validate_record(job, record, self.registry)
+            record["input"].update(query=prefix + "SELECT * WHERE { ?s ex:p+ ?o }", oxigraph_query=None)
+            with self.assertRaises(ValueError):
+                replay.validate_record(job, record, self.registry)
+
+    def test_named_path_queries_and_oxigraph_ground_projection(self):
+        graph = "http://ex/routes"
+        # Seed 9 uses a sequence expanded into two patterns in the reference.
+        query = ("SELECT ?s WHERE { GRAPH <http://ex/routes> { ?s ex:p ?anchor FILTER EXISTS "
+                 "{ ?s (ex:q/((!(ex:q|^ex:p))+)?) ex:n3 } } }")
+        reference = ("SELECT ?s WHERE { GRAPH <http://ex/routes> { ?s ex:p ?anchor FILTER EXISTS "
+                     "{ { ?s ex:q ?mid0 } { ?mid0 ((!(ex:q|^ex:p))+)? ex:n3 } } } }")
+        for case in (
+            self.path_record(9, query, [graph], reference),
+            self.path_record(1, "SELECT ?g ?s WHERE { GRAPH ?g { ?s ex:p ex:n3 } }", [graph]),
+            self.path_record(123, "SELECT ?g (1 AS ?hit) WHERE { GRAPH ?g { ex:n0 ex:p ex:n3 } }",
+                             [graph], "SELECT (<http://ex/routes> AS ?g) (1 AS ?hit) WHERE "
+                             "{ GRAPH <http://ex/routes> { ex:n0 ex:p ex:n3 } }"),
+        ):
+            self.assertEqual(replay.validate_record(*case, self.registry), "agreement")
+
+    def test_path_scope_requires_matching_queries_and_catalog(self):
+        graph = "http://ex/routes"
+        named = "SELECT ?s WHERE { GRAPH <http://ex/routes> { ?s ex:p ex:n3 } }"
+        default = "SELECT ?s WHERE { ?s ex:p ex:n3 }"
+        for catalog in ([], [graph, graph], ["http://ex/other"], graph, None, {}, [1]):
+            with self.subTest(catalog=catalog), self.assertRaises(ValueError):
+                replay.validate_record(*self.path_record(9, named, catalog), self.registry)
+        for native, reference in ((default, default), (default, named), (named, default),
+                                  (named, named.replace("routes", "other")),
+                                  (named, named.replace("<http://ex/routes>", "?g"))):
+            with self.subTest(reference=reference), self.assertRaises(ValueError):
+                replay.validate_record(*self.path_record(9, native, [graph], reference), self.registry)
+        job, record = self.path_record(9, named, [graph])
+        del record["input"]["oxigraph_query"]
+        with self.assertRaises(ValueError):
+            replay.validate_record(job, record, self.registry)
+
+    def test_variable_graph_projection_must_survive_reference_expansion(self):
+        native = "SELECT ?g ?s WHERE { GRAPH ?g { ?s ex:p ex:n3 } }"
+        dropped = "SELECT ?s WHERE { GRAPH <http://ex/routes> { ?s ex:p ex:n3 } }"
+        job, record = self.path_record(1, native, ["http://ex/routes"], dropped)
+        with self.assertRaisesRegex(ValueError, "path scope differs"):
+            replay.validate_record(job, record, self.registry)
+
+    def test_all_can_select_a_named_path(self):
+        # The all-category generator selects a named UNION path at seed 139.
+        query = ("SELECT ?s ?o WHERE { GRAPH <http://ex/routes> { { ?anchor ex:p ?o } UNION "
+                 "{ ?s (^((ex:q/ex:p))|((ex:p)?|(ex:q|!(ex:q|^ex:p)))) ?o } } }")
+        reference = ("SELECT ?s ?o WHERE { GRAPH <http://ex/routes> { { ?anchor ex:p ?o } UNION "
+                     "{ { { ?o ex:q ?mid0 } { ?mid0 ex:p ?s } } UNION { { ?s (ex:p)? ?o } UNION "
+                     "{ { ?s ex:q ?o } UNION { { ?s !ex:q ?o } UNION { ?o !ex:p ?s } } } } } } }")
+        job, record = self.path_record(139, query, ["http://ex/routes"], reference)
+        job["category"] = record["category"] = "all"
+        self.assertEqual(replay.validate_record(job, record, self.registry), "agreement")
+
+    def test_only_generated_path_scope_can_name_the_routes_graph(self):
+        named = "SELECT ?s WHERE { GRAPH <http://ex/routes> { ?s ex:p ex:n3 } }"
+        catalog = ["http://ex/routes"]
+        job, record = self.path_record(9, named, catalog)
+        job["category"] = record["category"] = "bgp"
+        with self.assertRaises(ValueError):
+            replay.validate_record(job, record, self.registry)
+        for query in (named.replace("routes", "other"),
+                      named.replace("?s ex:p ex:n3", "GRAPH ?g { ?s ex:p ex:n3 }"),
+                      named.replace("ex:n3 }", "ex:n3 } UNION { ?s ex:q ex:n3 }")):
+            with self.subTest(query=query), self.assertRaises(ValueError):
+                replay.validate_record(*self.path_record(9, query, catalog), self.registry)
+        for seed in (0, 4695):
+            with self.assertRaises(ValueError):
+                replay.validate_record(*self.path_record(seed, named, catalog), self.registry)
+
+    def test_default_datasets_include_graph_patterns_without_named_data(self):
+        job, record = self.path_record(4, "SELECT ?s WHERE { ?s ex:p ex:n3 }", [])
+        self.assertEqual(replay.validate_record(job, record, self.registry), "agreement")
+        job["category"] = record["category"] = "graph"
+        record["input"]["query"] = record["input"]["oxigraph_query"] = (
+            "PREFIX ex: <http://ex/>\nSELECT * WHERE { GRAPH ?g { ?s ex:age ?a } }")
+        self.assertEqual(replay.validate_record(job, record, self.registry), "agreement")
+        record["input"]["named_graph_catalog"] = ["http://ex/routes"]
+        with self.assertRaises(ValueError):
+            replay.validate_record(job, record, self.registry)
+
     def test_exact_denominator_and_unchanged_generator(self):
         self.assertEqual(len(self.plan), self.matrix["configured_native_cells"])
         self.assertEqual(generator_digest(FUZZ.read_text()), self.matrix["generator_code_sha256"])

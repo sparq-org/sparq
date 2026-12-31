@@ -1,4 +1,4 @@
-// AUTHORED-BY Codex GPT-6
+// AUTHORED-BY Codex
 //! Generate one path expression, then render it in the same surrounding pattern for
 //! each engine. The ordinary SELECT projection keeps intermediate nodes private.
 
