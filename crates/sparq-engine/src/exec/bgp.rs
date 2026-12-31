@@ -35,7 +35,7 @@ pub(super) fn eval_path(
                     .substitute_exists_domains
                     .then(|| local.correlation.get(v))
                     .flatten()
-                    .cloned();
+                    .map(|term| Term::clone(term));
                 match captured {
                     Some(term) => End::Bound(graph.id_of(&term).unwrap_or_else(|| local.intern(term))),
                     None => End::Var(v.clone()),
@@ -94,7 +94,7 @@ pub(super) fn eval_path(
     let pairs: Vec<(Id, Id)> = if same_var {
         match path {
             PropertyPathExpression::ZeroOrMore(_) | PropertyPathExpression::ZeroOrOne(_) => {
-                graph_nodes(active).into_iter().map(|n| (n, n)).collect()
+                graph_nodes(active)?.into_iter().map(|n| (n, n)).collect()
             }
             PropertyPathExpression::OneOrMore(a) => cyclic_nodes(active, a)?
                 .into_iter()
@@ -294,6 +294,7 @@ pub(super) fn check_path_growth(current: usize, added: usize) -> Result<(), Stri
 pub(super) fn join_path_bags(left: Vec<(Id, Id)>, right: Vec<(Id, Id)>) -> Result<Vec<(Id, Id)>, String> {
     let mut by_start: FxHashMap<Id, Vec<Id>> = FxHashMap::default();
     for (mid, end) in right {
+        budget::check_row()?;
         by_start.entry(mid).or_default().push(end);
     }
     let mut pairs = Vec::new();
@@ -317,8 +318,9 @@ pub(super) fn path_pairs(
     ends: PathEnds,
 ) -> Result<FxHashSet<(Id, Id)>, String> {
     use PropertyPathExpression as P;
+    budget::check(0)?;
     Ok(match path {
-        P::NamedNode(p) => predicate_pairs(graph, p, ends),
+        P::NamedNode(p) => predicate_pairs(graph, p, ends)?,
         P::Reverse(a) => path_pairs(graph, a, ends.swapped())?
             .into_iter()
             .map(|(s, o)| (o, s))
@@ -337,6 +339,7 @@ pub(super) fn path_pairs(
                 if mids.len() <= SEQ_MIDPOINT_FANOUT_LIMIT {
                     let mut out = FxHashSet::default();
                     for &m in &mids {
+                        budget::check(out.len())?;
                         for (m2, o) in path_pairs(graph, c, ends.right(Some(m)))? {
                             if m2 == m {
                                 out.insert((s, o));
@@ -347,7 +350,7 @@ pub(super) fn path_pairs(
                 } else {
                     // Fan-out too large for per-midpoint pushes: the far hop gets
                     // only the outer bound endpoint.
-                    join_seq(av, path_pairs(graph, c, ends.right(None))?)
+                    join_seq(av, path_pairs(graph, c, ends.right(None))?)?
                 }
             } else if let Some(o) = ends.o {
                 // Bound object only: mirror image — far hop backwards from `o`,
@@ -361,6 +364,7 @@ pub(super) fn path_pairs(
                 if mids.len() <= SEQ_MIDPOINT_FANOUT_LIMIT {
                     let mut out = FxHashSet::default();
                     for &m in &mids {
+                        budget::check(out.len())?;
                         for (s, m2) in path_pairs(graph, a, ends.left(Some(m)))? {
                             if m2 == m {
                                 out.insert((s, o));
@@ -369,13 +373,13 @@ pub(super) fn path_pairs(
                     }
                     out
                 } else {
-                    join_seq(path_pairs(graph, a, PathEnds::NONE)?, cv)
+                    join_seq(path_pairs(graph, a, PathEnds::NONE)?, cv)?
                 }
             } else {
                 join_seq(
                     path_pairs(graph, a, PathEnds::NONE)?,
                     path_pairs(graph, c, PathEnds::NONE)?,
-                )
+                )?
             }
         }
         // Endpoints push into BOTH branches of an alternative unchanged.
@@ -405,9 +409,9 @@ pub(super) fn path_pairs(
                         .collect()
                 }
             } else {
-                let mut pairs = transitive_closure_pairs(path_pairs(graph, a, PathEnds::NONE)?);
+                let mut pairs = transitive_closure_pairs(path_pairs(graph, a, PathEnds::NONE)?)?;
                 if reflexive {
-                    pairs.extend(graph_nodes(graph).into_iter().map(|n| (n, n)));
+                    pairs.extend(graph_nodes(graph)?.into_iter().map(|n| (n, n)));
                 }
                 pairs
             }
@@ -421,29 +425,41 @@ pub(super) fn path_pairs(
                     pairs.insert((node, node));
                 }
             } else {
-                pairs.extend(graph_nodes(graph).into_iter().map(|n| (n, n)));
+                pairs.extend(graph_nodes(graph)?.into_iter().map(|n| (n, n)));
             }
             pairs
         }
-        P::NegatedPropertySet(props) => negated_property_pairs(graph, props, ends),
+        P::NegatedPropertySet(props) => negated_property_pairs(graph, props, ends)?,
     })
 }
 
-/// Hash join of two path relations on the shared midpoint (`a.end == c.start`).
-pub(super) fn join_seq(av: FxHashSet<(Id, Id)>, cv: FxHashSet<(Id, Id)>) -> FxHashSet<(Id, Id)> {
+/// Hash join of two path relations on the shared midpoint (`a.end == c.start`). The output can
+/// have many times the pairs of its inputs, and one midpoint can hold most of them.
+pub(super) fn join_seq(
+    av: FxHashSet<(Id, Id)>,
+    cv: FxHashSet<(Id, Id)>,
+) -> Result<FxHashSet<(Id, Id)>, String> {
     let mut by_start: FxHashMap<Id, Vec<Id>> = FxHashMap::default();
     for (m, o) in cv {
+        budget::check_row()?;
         by_start.entry(m).or_default().push(o);
     }
     let mut out = FxHashSet::default();
+    let mut unchecked = 0;
     for (s, m) in av {
-        if let Some(os) = by_start.get(&m) {
-            for &o in os {
-                out.insert((s, o));
+        let ends = by_start.get(&m).map_or(&[][..], Vec::as_slice);
+        unchecked += 1;
+        for part in ends.chunks(budget::ROWS_PER_CHECK) {
+            unchecked += part.len();
+            if unchecked >= budget::ROWS_PER_CHECK {
+                unchecked = 0;
+                budget::check(out.len())?;
             }
+            out.extend(part.iter().map(|&o| (s, o)));
         }
     }
-    out
+    budget::check(out.len())?;
+    Ok(out)
 }
 
 /// Traversal direction for [`directed_reach`]: forward follows the sub-path
@@ -511,21 +527,22 @@ pub(super) fn directed_reach(
     };
     let mut seen: FxHashSet<Id> = FxHashSet::default();
     let mut stack: Vec<Id> = Vec::new();
-    step(start, &mut stack)?;
-    let mut pops = 0usize;
-    while let Some(n) = stack.pop() {
-        // Budget granularity: check INSIDE the walk (every 1024 pops), so one
-        // runaway traversal respects the budget promptly.
-        pops += 1;
-        if pops & 0x3FF == 0 {
-            budget::check(seen.len())?;
-        }
-        if seen.insert(n) {
-            if target == Some(n) {
-                break;
+    let mut nexts: Vec<Id> = Vec::new();
+    step(start, &mut nexts)?;
+    loop {
+        // Only new nodes go on the stack, so it never holds more than the graph has.
+        for next in nexts.drain(..) {
+            budget::check_row()?;
+            if seen.insert(next) {
+                if target == Some(next) {
+                    return Ok(seen);
+                }
+                stack.push(next);
             }
-            step(n, &mut stack)?;
         }
+        budget::check(seen.len())?;
+        let Some(n) = stack.pop() else { break };
+        step(n, &mut nexts)?;
     }
     Ok(seen)
 }
@@ -608,52 +625,79 @@ pub(super) fn cyclic_nodes(graph: &Graph, sub: &PropertyPathExpression) -> Resul
     Ok(cyclic)
 }
 
+/// Visit the triples of `pattern` in batches, without holding a merged or decoded
+/// range. A long range polls for interrupts as it goes. It is not generic: a call per batch
+/// costs nothing, and a copy per caller adds up in the browser bundle.
+fn visit_range(
+    graph: &Graph,
+    pattern: &IdPattern,
+    sort_col: Option<usize>,
+    visit: &mut dyn FnMut(&sparq_core::store::Scan<'_>, &[[Id; 3]]),
+) -> Result<(), String> {
+    let mut poll = RangePoll::default();
+    let flow = graph.store().scan_batches(pattern, sort_col, |scan| {
+        for rows in scan.rows.chunks(DISTINCT_POLL_MASK + 1) {
+            if poll.interrupted(rows.len()) {
+                return ControlFlow::Break(());
+            }
+            visit(&scan, rows);
+        }
+        ControlFlow::Continue(())
+    });
+    match flow {
+        // The budget keeps the reason for the interrupt.
+        ControlFlow::Break(()) => budget::check(0),
+        ControlFlow::Continue(()) => Ok(()),
+    }
+}
+
 /// All `(s, o)` for a single predicate IRI (empty if the predicate isn't in the
 /// graph), narrowed by any bound endpoints — `[s?, p, o?]` is always a single
 /// contiguous range in some built permutation.
-pub(super) fn predicate_pairs(graph: &Graph, p: &oxrdf::NamedNode, ends: PathEnds) -> FxHashSet<(Id, Id)> {
-    match graph.id_of(&Term::NamedNode(p.clone())) {
-        None => FxHashSet::default(),
-        Some(pid) => {
-            let pat: IdPattern = [ends.s, Some(pid), ends.o];
-            let scan = graph.store().scan(&pat);
-            scan.rows
-                .iter()
-                .map(|r| {
-                    let t = scan.to_spo(r);
-                    (t[0], t[2])
-                })
-                .collect()
-        }
+pub(super) fn predicate_pairs(
+    graph: &Graph,
+    p: &oxrdf::NamedNode,
+    ends: PathEnds,
+) -> Result<FxHashSet<(Id, Id)>, String> {
+    let mut out = FxHashSet::default();
+    if let Some(pid) = graph.id_of(&Term::NamedNode(p.clone())) {
+        visit_range(graph, &[ends.s, Some(pid), ends.o], None, &mut |scan, rows| {
+            if out.is_empty() {
+                out.reserve(scan.rows.len());
+            }
+            out.extend(rows.iter().map(|r| {
+                let t = scan.to_spo(r);
+                (t[0], t[2])
+            }));
+        })?;
     }
+    Ok(out)
 }
 
 /// `!(...)` — every edge whose predicate is NOT in the excluded set. A bound
 /// endpoint narrows the scan to that one node's triples; the fully-unbound case
-/// walks a P-leading permutation and skips each excluded predicate's contiguous
-/// block wholesale (binary search to the block end — no per-triple set probe
-/// over the excluded mass).
-pub(super) fn negated_property_pairs(graph: &Graph, props: &[oxrdf::NamedNode], ends: PathEnds) -> FxHashSet<(Id, Id)> {
+/// walks a P-leading permutation and skips each excluded predicate's block within
+/// a batch by binary search, with no set probe per excluded triple.
+pub(super) fn negated_property_pairs(
+    graph: &Graph,
+    props: &[oxrdf::NamedNode],
+    ends: PathEnds,
+) -> Result<FxHashSet<(Id, Id)>, String> {
     let excluded: FxHashSet<Id> = props.iter().filter_map(|p| graph.id_of(&Term::NamedNode(p.clone()))).collect();
-    if ends.s.is_some() || ends.o.is_some() {
-        let pat: IdPattern = [ends.s, None, ends.o];
-        let scan = graph.store().scan(&pat);
-        return scan
-            .rows
-            .iter()
-            .filter_map(|r| {
-                let t = scan.to_spo(r);
-                (!excluded.contains(&t[1])).then_some((t[0], t[2]))
-            })
-            .collect();
-    }
-    // Both BUILT index sets contain a P-leading permutation (PSO full / POS
-    // compact), so `scan_sorted` finds one; the fallback filter-scan defends
-    // against a future index set where it doesn't.
-    let scan = graph.store().scan_sorted(&[None, None, None], 1);
-    let rows = &scan.rows[..];
     let mut out = FxHashSet::default();
-    if scan.perm.order()[0] == 1 {
+    // Both BUILT index sets contain a P-leading permutation (PSO full / POS
+    // compact) for the unbound case. Any other order probes each triple.
+    let open = ends.s.is_none() && ends.o.is_none();
+    visit_range(graph, &[ends.s, None, ends.o], open.then_some(1), &mut |scan, rows| {
+        if scan.perm.order()[0] != 1 {
+            for r in rows {
+                let t = scan.to_spo(r);
+                if !excluded.contains(&t[1]) {
+                    out.insert((t[0], t[2]));
+                }
+            }
+            return;
+        }
         let mut i = 0;
         while i < rows.len() {
             let p = rows[i][0];
@@ -666,15 +710,8 @@ pub(super) fn negated_property_pairs(graph: &Graph, props: &[oxrdf::NamedNode], 
             }
             i = j;
         }
-    } else {
-        for r in rows {
-            let t = scan.to_spo(r);
-            if !excluded.contains(&t[1]) {
-                out.insert((t[0], t[2]));
-            }
-        }
-    }
-    out
+    })?;
+    Ok(out)
 }
 
 // Structural nullability is a conservative substitution guard; the
@@ -692,56 +729,58 @@ pub(super) fn path_nullable(path: &PropertyPathExpression) -> bool {
 
 // Dictionary membership also includes predicate-only terms.
 pub(super) fn is_graph_node(graph: &Graph, id: Id) -> bool {
-    !graph.store().scan(&[Some(id), None, None]).rows.is_empty()
-        || !graph.store().scan(&[None, None, Some(id)]).rows.is_empty()
+    [[Some(id), None, None], [None, None, Some(id)]].iter().any(|pattern| {
+        let first = graph.store().scan_batches(pattern, None, |_| ControlFlow::Break(()));
+        first.is_break()
+    })
 }
 
 /// Every id that appears as a subject or object (the domain of zero-length path matches).
-pub(super) fn graph_nodes(graph: &Graph) -> FxHashSet<Id> {
-    let pat: IdPattern = [None, None, None];
-    let scan = graph.store().scan(&pat);
+pub(super) fn graph_nodes(graph: &Graph) -> Result<FxHashSet<Id>, String> {
     let mut s = FxHashSet::default();
-    for r in scan.rows.iter() {
-        let t = scan.to_spo(r);
-        s.insert(t[0]);
-        s.insert(t[2]);
-    }
-    s
+    visit_range(graph, &[None; 3], None, &mut |scan, rows| {
+        for r in rows {
+            let t = scan.to_spo(r);
+            s.insert(t[0]);
+            s.insert(t[2]);
+        }
+    })?;
+    Ok(s)
 }
 
-/// Transitive (NOT reflexive) closure of a pair relation — BFS of reachability from each start.
-pub(super) fn transitive_closure_pairs(pairs: FxHashSet<(Id, Id)>) -> FxHashSet<(Id, Id)> {
+/// Transitive (NOT reflexive) closure of a pair relation — a walk of reachability from each start.
+pub(super) fn transitive_closure_pairs(pairs: FxHashSet<(Id, Id)>) -> Result<FxHashSet<(Id, Id)>, String> {
     let mut adj: FxHashMap<Id, Vec<Id>> = FxHashMap::default();
-    for (s, o) in &pairs {
-        adj.entry(*s).or_default().push(*o);
+    for (s, o) in pairs {
+        budget::check_row()?;
+        adj.entry(s).or_default().push(o);
     }
     let mut out: FxHashSet<(Id, Id)> = FxHashSet::default();
-    let starts: Vec<Id> = adj.keys().copied().collect();
-    let mut pops = 0usize;
-    for start in starts {
-        // Budget check per BFS start node (sticky; the caller's next check
-        // raises the error)…
-        if budget::exhausted(out.len()) {
-            break;
-        }
-        let mut seen: FxHashSet<Id> = FxHashSet::default();
-        let mut stack: Vec<Id> = adj.get(&start).cloned().unwrap_or_default();
-        while let Some(n) = stack.pop() {
-            // …and every 1024 expansions INSIDE the walk, so one runaway start
-            // node cannot overshoot the budget by a whole graph traversal.
-            pops += 1;
-            if pops & 0x3FF == 0 && budget::exhausted(out.len()) {
-                return out;
-            }
-            if seen.insert(n) {
-                out.insert((start, n));
-                if let Some(nexts) = adj.get(&n) {
-                    stack.extend(nexts.iter().copied());
+    let mut seen: FxHashSet<Id> = FxHashSet::default();
+    let mut stack: Vec<Id> = Vec::new();
+    let mut pops = 0;
+    for &start in adj.keys() {
+        budget::check(out.len())?;
+        seen.clear();
+        let mut node = Some(start);
+        while let Some(n) = node {
+            // Only new nodes go on the stack, so it never holds more than the graph has.
+            for &next in adj.get(&n).into_iter().flatten() {
+                budget::check_row()?;
+                if seen.insert(next) {
+                    out.insert((start, next));
+                    stack.push(next);
                 }
+            }
+            node = stack.pop();
+            pops += 1;
+            if pops % budget::ROWS_PER_CHECK == 0 {
+                budget::check(out.len())?;
             }
         }
     }
-    out
+    budget::check(out.len())?;
+    Ok(out)
 }
 
 pub(super) fn eval_bgp(graph: &Graph, patterns: &[TriplePattern]) -> Result<Bindings, String> {

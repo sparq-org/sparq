@@ -48,8 +48,9 @@ pub struct Policy {
     /// Populated by [`crate::parse_policy`] from the policy graph itself: every subject
     /// asserted `a odrl:PartyCollection`, plus every object of an `odrl:partOf` edge the
     /// document states (writing `<alice> odrl:partOf <lab>` identifies `<lab>` as a
-    /// collection whether or not the type triple is also present). Empty for a
-    /// hand-built [`Policy`].
+    /// collection whether or not the type triple is also present). An assignee, or the
+    /// bound of an `odrl:recipient` constraint, in the ODRL namespace, such as
+    /// `odrl:AllConnections`, is one as well. Empty for a hand-built [`Policy`].
     ///
     /// **Why it is separate from membership.** Membership evidence lives on the
     /// [`Request`](crate::Request), is per-request and possibly partial, so "this head

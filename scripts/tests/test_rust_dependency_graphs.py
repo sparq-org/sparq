@@ -41,7 +41,7 @@ class GraphCoverage(unittest.TestCase):
             with self.subTest(missing=str(missing)):
                 lock = self.root / missing.with_name("Cargo.lock")
                 lock.unlink()
-                with patch.object(gate.subprocess, "run", return_value=SimpleNamespace(returncode=0)) as run:
+                with patch.object(gate.subprocess, "run", return_value=SimpleNamespace(returncode=0, stdout="")) as run:
                     self.assertEqual(gate.run_graphs("fetch", self.root), 1)
                     self.assertEqual(run.call_count, len(gate.MANIFESTS) - 1)
                 lock.write_text("version = 4\n")
@@ -56,7 +56,7 @@ class GraphCoverage(unittest.TestCase):
                     self.assertEqual(run.call_count, 7)
 
     def test_all_graph_successes_are_required(self):
-        with patch.object(gate.subprocess, "run", return_value=SimpleNamespace(returncode=0)) as run:
+        with patch.object(gate.subprocess, "run", return_value=SimpleNamespace(returncode=0, stdout="")) as run:
             self.assertEqual(gate.run_graphs("vet", self.root), 0)
             self.assertEqual(run.call_count, 7)
             for call in run.call_args_list:
@@ -272,6 +272,49 @@ class GraphCoverage(unittest.TestCase):
         package("used", 'no-such-crate-here = "1"\n')
         with patch.dict(gate.os.environ, {"CARGO_HOME": str(self.root / "empty")}):
             self.assertEqual(check()[0], 2)
+
+    def test_each_fault_is_named_so_that_the_base_can_be_compared(self):
+        vet = ('Vetting Failed!\n\n2 unvetted dependencies:\n  either:1.16.0 missing ["safe-to-deploy"]\n'
+               '  itertools:0.16.0 missing ["safe-to-deploy"]\n\nrecommended audits for safe-to-deploy:\n'
+               "    cargo vet diff either 1.15.0 1.16.0\n")
+        deny = ("warning[duplicate]: found 2 duplicate entries for crate 'syn'\n  ├ syn v1.0.0\n\n"
+                "error[rejected]: failed to satisfy license requirements\n  ┌─ Cargo.toml:4:12\n"
+                "  ├ GPL-3.0 - GNU General Public License\n  ├ some-crate v1.2.3\n    └── a v0.1.0\n\n"
+                "\x1b[31merror[source-not-allowed]\x1b[0m: detected 'git' source not explicitly allowed\n"
+                "  ├ other v0.1.0\n\nbans ok, licenses FAILED, sources FAILED\n")
+        stale = "error: cannot update the lock file x because --locked was passed to prevent this\n"
+        audits = [f'{crate} has no audit record for ["safe-to-deploy"]' for crate in ("either:1.16.0", "itertools:0.16.0")]
+        rules = ["some-crate v1.2.3: failed to satisfy license requirements (rejected)",
+                 "other v0.1.0: detected 'git' source not explicitly allowed (source-not-allowed)"]
+        for action, output, named in (
+                ("vet", vet, audits), ("deny-integrity", deny, rules), ("fetch", stale, ["its lock is out of date"]),
+                # Without a name for everything there is nothing to compare.
+                ("vet", vet.replace("2 unvetted", "3 unvetted"), []), ("vet", vet + "ERROR x\n", []),
+                ("vet", "Violations Found!\n", []), ("vet", "", []), ("fetch", "error: no network\n", []),
+                ("deny-integrity", deny + "error: failed to fetch\n", []), ("deny-integrity", "", []),
+                ("deny-integrity", deny + "error[banned]: crate is banned\n", []),
+                ("deny-integrity", deny + "2026-01-01 [ERROR] no config\n", [])):
+            def run(args, output=output, **kwargs):
+                self.assertEqual((kwargs["stdout"], kwargs["stderr"]), (subprocess.PIPE, subprocess.STDOUT))
+                failed = args[args.index("--manifest-path") + 1] == "proof-methods/Cargo.toml"
+                return SimpleNamespace(returncode=int(failed), stdout=output if failed else "warning: x\n")
+            out = io.StringIO()
+            with self.subTest(action=action, output=output), \
+                    patch.object(gate.subprocess, "run", side_effect=run), contextlib.redirect_stdout(out):
+                self.assertEqual(gate.run_graphs(action, self.root), 1 if named else 2)
+                self.assertEqual([line for line in out.getvalue().splitlines() if line.startswith("::error")],
+                                 [f"::error file=proof-methods/Cargo.lock::{fault}" for fault in named])
+                self.assertIn(output, out.getvalue())
+
+    def test_a_missing_lock_is_the_same_fault_in_any_folder(self):
+        (self.root / "proof-methods/Cargo.lock").unlink()
+        out = io.StringIO()
+        with patch.object(gate.subprocess, "run", return_value=SimpleNamespace(returncode=0, stdout="")), \
+                contextlib.redirect_stdout(out), contextlib.redirect_stderr(io.StringIO()):
+            self.assertEqual(gate.run_graphs("vet", self.root), 1)
+        [line] = [line for line in out.getvalue().splitlines() if line.startswith("::error")]
+        self.assertIn("proof-methods/Cargo.lock", line)
+        self.assertNotIn(str(self.root), line)
 
     def test_a_lock_that_cargo_refuses_fails_the_run_and_is_named(self):
         for manifest in (*gate.STANDALONE, gate.NATIVE_COMPOSITION):

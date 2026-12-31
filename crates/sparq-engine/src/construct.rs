@@ -22,11 +22,14 @@
 //! solutions (literals cannot be described and are skipped).
 
 use oxrdf::{BlankNode, NamedOrBlankNode, Term, Triple, Variable};
-use rustc_hash::{FxHashMap, FxHashSet};
+use rustc_hash::{FxBuildHasher, FxHashMap, FxHashSet};
 use sparq_core::Graph;
-use spargebra::term::{NamedNodePattern, TermPattern, TriplePattern};
+use std::hash::BuildHasher;
+use spargebra::term::{GraphNamePattern, NamedNodePattern, TermPattern, TriplePattern};
 use spargebra::Query;
 
+use crate::exec::budget;
+use crate::exec::computed_strings::{counted, literal_bytes, Positions, TemplateBytes};
 use crate::{PreparedQuery, QueryBudget, QueryFailure, QueryResult};
 
 /// Executes a CONSTRUCT query, returning the constructed graph as a deduplicated
@@ -35,7 +38,8 @@ pub fn construct(graph: &Graph, sparql: &str) -> Result<Vec<Triple>, String> {
     construct_with_budget(graph, sparql, &QueryBudget::unlimited())
 }
 
-/// [`construct`] under a cooperative [`QueryBudget`] (deadline / max WHERE-solution rows).
+/// [`construct`] under a cooperative [`QueryBudget`]. The row and byte limits hold for the WHERE
+/// solutions and for the constructed triples.
 pub fn construct_with_budget(graph: &Graph, sparql: &str, budget: &QueryBudget) -> Result<Vec<Triple>, String> {
     construct_prepared_with_budget(graph, &PreparedQuery::parse(sparql)?, budget)
 }
@@ -72,15 +76,15 @@ pub fn construct_prepared_with_budget_detailed(
     let _query_base = crate::exec::set_query_base(q.base_iri().map(|b| b.as_str()));
     match q {
         Query::Construct { template, pattern, .. } => {
-            let repeatable = crate::exec::budget::repeatable(budget, q);
-            crate::exec::budget::with_query_budget(budget, semantics, repeatable, || {
+            let repeatable = budget::repeatable(budget, q);
+            budget::with_query_budget(budget, semantics, repeatable, || {
                 let _query_base = crate::exec::set_query_base(q.base_iri().map(|b| b.as_str()));
                 let result = (|| {
                     let solutions = crate::exec::eval_select(graph, pattern)?;
                     instantiate(template, &solutions, graph)
                 })();
                 // Read the owning frame before its guard restores parent state.
-                result.map_err(|message| crate::exec::budget::failure().unwrap_or(QueryFailure::Evaluation(message)))
+                result.map_err(|message| budget::failure().unwrap_or(QueryFailure::Evaluation(message)))
             })
         }
         _ => Err(QueryFailure::Evaluation("construct() requires a CONSTRUCT query".into())),
@@ -93,7 +97,8 @@ pub fn describe(graph: &Graph, sparql: &str) -> Result<Vec<Triple>, String> {
     describe_with_budget(graph, sparql, &QueryBudget::unlimited())
 }
 
-/// [`describe`] under a cooperative [`QueryBudget`] (deadline / max rows).
+/// [`describe`] under a cooperative [`QueryBudget`]. The row and byte limits hold for the WHERE
+/// solutions and for the triples of the description.
 pub fn describe_with_budget(graph: &Graph, sparql: &str, budget: &QueryBudget) -> Result<Vec<Triple>, String> {
     describe_prepared_with_budget(graph, &PreparedQuery::parse(sparql)?, budget)
 }
@@ -130,14 +135,14 @@ pub fn describe_prepared_with_budget_detailed(
     let _query_base = crate::exec::set_query_base(q.base_iri().map(|b| b.as_str()));
     match q {
         Query::Describe { pattern, .. } => {
-            let repeatable = crate::exec::budget::repeatable(budget, q);
-            crate::exec::budget::with_query_budget(budget, semantics, repeatable, || {
+            let repeatable = budget::repeatable(budget, q);
+            budget::with_query_budget(budget, semantics, repeatable, || {
                 let _query_base = crate::exec::set_query_base(q.base_iri().map(|b| b.as_str()));
                 let result = (|| {
                     let solutions = crate::exec::eval_select(graph, pattern)?;
                     cbd(graph, &solutions)
                 })();
-                result.map_err(|message| crate::exec::budget::failure().unwrap_or(QueryFailure::Evaluation(message)))
+                result.map_err(|message| budget::failure().unwrap_or(QueryFailure::Evaluation(message)))
             })
         }
         _ => Err(QueryFailure::Evaluation("describe() requires a DESCRIBE query".into())),
@@ -164,10 +169,13 @@ pub fn construct_or_describe_with_budget(
     // EXPLAIN — EXPLAIN of a CONSTRUCT no longer shows a plan the executor does not run
     // (#4748). The pass only rewrites the WHERE pattern and is bag-equivalent on its
     // solutions (bindings included), so the instantiated template is unchanged.
-    let prepared = PreparedQuery::parse(sparql)?;
+    graph_result(graph, &PreparedQuery::parse(sparql)?, budget)
+}
+
+fn graph_result(graph: &Graph, prepared: &PreparedQuery, budget: &QueryBudget) -> Result<Vec<Triple>, String> {
     match prepared.query() {
-        Query::Construct { .. } => construct_prepared_with_budget(graph, &prepared, budget),
-        Query::Describe { .. } => describe_prepared_with_budget(graph, &prepared, budget),
+        Query::Construct { .. } => construct_prepared_with_budget(graph, prepared, budget),
+        Query::Describe { .. } => describe_prepared_with_budget(graph, prepared, budget),
         _ => Err("construct_or_describe() requires a CONSTRUCT or DESCRIBE query".to_string()),
     }
 }
@@ -183,26 +191,34 @@ pub fn construct_ntriples(graph: &Graph, sparql: &str) -> Result<String, String>
 ///
 /// The budget also bounds the SERIALIZE step (#4344): writing out a large graph is itself
 /// unbounded work, so a deadline or cancellation that falls due during it is reported as
-/// the budget error instead of a complete-but-late body. Row/byte caps were already priced
-/// during evaluation, so the serialize gate checks only the deadline and cancellation.
+/// the budget error instead of a complete-but-late body. The byte limit also holds for the
+/// text on its own.
 pub fn construct_ntriples_with_budget(graph: &Graph, sparql: &str, budget: &QueryBudget) -> Result<String, String> {
-    let triples = construct_or_describe_with_budget(graph, sparql, budget)?;
-    crate::exec::budget::with_budget(budget, || ntriples_budgeted(&triples))
+    construct_ntriples_prepared_with_budget(graph, &PreparedQuery::parse(sparql)?, budget)
 }
 
-/// [`triples_to_ntriples`] under the installed budget: a coarse deadline/cancel re-check
-/// every 1024 triples stops early, and the post-serialization gate turns that (or a trip
-/// after the last re-check) into the budget error, so a late body is never returned.
+/// [`construct_ntriples_with_budget`] over a [`PreparedQuery`] — no per-execution parse.
+pub fn construct_ntriples_prepared_with_budget(
+    graph: &Graph,
+    prepared: &PreparedQuery,
+    budget: &QueryBudget,
+) -> Result<String, String> {
+    let triples = graph_result(graph, prepared, budget)?;
+    budget::with_budget(budget, || ntriples_budgeted(&triples))
+}
+
+/// [`triples_to_ntriples`] under the installed budget, which it checks every few hundred triples
+/// and at the end, so a late body is never returned.
 fn ntriples_budgeted(triples: &[Triple]) -> Result<String, String> {
     use std::fmt::Write;
     let mut out = String::with_capacity(triples.len() * 64);
     for (i, t) in triples.iter().enumerate() {
-        if i & 1023 == 0 && crate::exec::budget::exhausted(0) {
-            break;
-        }
+        budget::check_row()?;
+        let before = out.len();
         let _ = writeln!(out, "{} {} {} .", t.subject, t.predicate, t.object);
+        budget::charge_output(i + 1, || out.len() - before)?;
     }
-    crate::exec::budget::check(0)?;
+    budget::check(0)?;
     Ok(out)
 }
 
@@ -215,6 +231,18 @@ pub fn triples_to_ntriples(triples: &[Triple]) -> String {
         let _ = writeln!(out, "{} {} {} .", t.subject, t.predicate, t.object);
     }
     out
+}
+
+/// Counts the `n`th triple of a graph result against the limits, held `copies` times.
+fn charge_triple(n: usize, t: &Triple, copies: usize) -> Result<(), String> {
+    budget::charge_output(n, || {
+        let subject = match &t.subject {
+            NamedOrBlankNode::NamedNode(s) => s.as_str(),
+            NamedOrBlankNode::BlankNode(s) => s.as_str(),
+        };
+        let fixed = std::mem::size_of::<Triple>() - std::mem::size_of::<Term>();
+        copies * (fixed + subject.len() + t.predicate.as_str().len() + crate::exec::local_term_bytes(&t.object))
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -231,8 +259,15 @@ fn instantiate(template: &[TriplePattern], solutions: &QueryResult, graph: &Grap
     let _ = graph;
     let cols: FxHashMap<&Variable, usize> =
         solutions.vars.iter().enumerate().map(|(i, v)| (v, i)).collect();
+    let copies = template_copies(
+        template.iter().map(|tp| (tp, &GraphNamePattern::DefaultGraph)),
+        solutions.vars.len(),
+        |v| cols.get(v).copied(),
+    );
+    let mut bytes = TemplateBytes::new();
     let mut out: Vec<Triple> = Vec::new();
-    let mut seen: FxHashSet<Triple> = FxHashSet::default();
+    // Finds a repeated triple in `out` itself, without a second copy of the graph.
+    let mut seen = Positions::default();
     #[cfg(feature = "deterministic-blank-nodes")]
     let rows = solutions.rows.iter().enumerate();
     #[cfg(not(feature = "deterministic-blank-nodes"))]
@@ -251,19 +286,101 @@ fn instantiate(template: &[TriplePattern], solutions: &QueryResult, graph: &Grap
             nodes: FxHashMap::default(),
             prefix: format!("{namespace}{_row_index}_"),
         };
-        for tp in template {
+        for (tp, copied) in template.iter().zip(&copies) {
+            budget::check_row()?;
             let Some(t) = template_triple(tp, &get, &mut |label| fresh(label, &mut row_bnodes))
             else {
                 continue;
             };
-            if seen.insert(t.clone()) {
-                #[cfg(feature = "deterministic-blank-nodes")]
-                crate::exec::budget::check(out.len().checked_add(1).ok_or("CONSTRUCT output capacity")?)?;
+            if seen.insert(FxBuildHasher.hash_one(&t), |i| out[i] == t) {
+                charge_triple(out.len() + 1, &t, 1)?;
+                copied.count(row, &mut bytes)?;
                 out.push(t);
             }
         }
     }
     Ok(out)
+}
+
+/// What a template triple copies per solution beyond the solution's own strings: its constants,
+/// and variables that the template uses more than once.
+pub(crate) struct Copies {
+    constants: usize,
+    /// Columns of the solutions.
+    repeated: Vec<usize>,
+}
+
+impl Copies {
+    /// Counts one instance of the template triple, made from `row`.
+    #[inline]
+    pub(crate) fn count(&self, row: &[Option<Term>], bytes: &mut TemplateBytes) -> Result<(), String> {
+        bytes.add(self.constants, self.repeated.iter().filter_map(|&i| row[i].as_ref()))
+    }
+}
+
+/// The [`Copies`] of each triple of a template, given with the graph it goes to. `column` finds
+/// a variable among the `columns` of the solutions.
+pub(crate) fn template_copies<'t>(
+    template: impl Iterator<Item = (&'t TriplePattern, &'t GraphNamePattern)> + Clone,
+    columns: usize,
+    column: impl Fn(&Variable) -> Option<usize>,
+) -> Vec<Copies> {
+    let quad_uses = |(tp, graph): (&TriplePattern, &GraphNamePattern), found: &mut dyn FnMut(&Variable)| {
+        if let GraphNamePattern::Variable(v) = graph {
+            found(v);
+        }
+        count_uses(tp, found);
+    };
+    let mut uses = vec![0; columns];
+    for quad in template.clone() {
+        quad_uses(quad, &mut |v| {
+            if let Some(i) = column(v) {
+                uses[i] += 1;
+            }
+        });
+    }
+    template
+        .map(|quad| {
+            let mut repeated = Vec::new();
+            quad_uses(quad, &mut |v| repeated.extend(column(v).filter(|&i| uses[i] > 1)));
+            let graph = match quad.1 {
+                GraphNamePattern::NamedNode(n) => counted(n.as_str().len()),
+                GraphNamePattern::DefaultGraph | GraphNamePattern::Variable(_) => 0,
+            };
+            Copies { constants: graph + constant_bytes(quad.0), repeated }
+        })
+        .collect()
+}
+
+/// Reports every use of a variable in a template triple.
+fn count_uses(tp: &TriplePattern, found: &mut dyn FnMut(&Variable)) {
+    if let NamedNodePattern::Variable(v) = &tp.predicate {
+        found(v);
+    }
+    for term in [&tp.subject, &tp.object] {
+        match term {
+            TermPattern::Variable(v) => found(v),
+            TermPattern::Triple(nested) => count_uses(nested, found),
+            _ => {}
+        }
+    }
+}
+
+/// The counted bytes of the constants in a template triple.
+fn constant_bytes(tp: &TriplePattern) -> usize {
+    let mut bytes = match &tp.predicate {
+        NamedNodePattern::NamedNode(n) => counted(n.as_str().len()),
+        NamedNodePattern::Variable(_) => 0,
+    };
+    for term in [&tp.subject, &tp.object] {
+        bytes += match term {
+            TermPattern::NamedNode(n) => counted(n.as_str().len()),
+            TermPattern::Literal(l) => counted(literal_bytes(l)),
+            TermPattern::Triple(nested) => constant_bytes(nested),
+            TermPattern::BlankNode(_) | TermPattern::Variable(_) => 0,
+        };
+    }
+    bytes
 }
 
 /// The triple a template denotes for one solution, or `None` when a variable is unbound or
@@ -368,20 +485,26 @@ fn template_namespace(graph: &Graph, solutions: &QueryResult) -> Result<String, 
         let graph = graph?;
         let scan = graph.store().scan(&[None, None, None]);
         for row in scan.rows.iter() {
+            budget::check_row()?;
             let [subject, _, object] = scan.to_spo(row);
             blank_labels(vec![graph.dict().term(subject), graph.dict().term(object)], &mut labels);
         }
     }
     for row in &solutions.rows {
+        budget::check_row()?;
         blank_labels(row.iter().flatten().cloned().collect(), &mut labels);
     }
     // These prefixes are disjoint. N source labels occupy at most N prefixes,
     // so examining N+1 candidates finds an unused namespace without randomness.
-    for index in 0..=labels.len() {
+    'candidates: for index in 0..=labels.len() {
         let prefix = format!("tc{index}_");
-        if labels.iter().all(|label| !label.starts_with(&prefix)) {
-            return Ok(prefix);
+        for label in &labels {
+            budget::check_row()?;
+            if label.starts_with(&prefix) {
+                continue 'candidates;
+            }
         }
+        return Ok(prefix);
     }
     unreachable!("N labels cannot occupy N+1 disjoint namespaces")
 }
@@ -420,6 +543,7 @@ fn cbd(graph: &Graph, solutions: &QueryResult) -> Result<Vec<Triple>, String> {
     let mut queue: Vec<Term> = Vec::new();
     let mut visited: FxHashSet<Term> = FxHashSet::default();
     for row in &solutions.rows {
+        budget::check_row()?;
         for cell in row.iter().flatten() {
             match cell {
                 Term::NamedNode(_) | Term::BlankNode(_)
@@ -437,7 +561,7 @@ fn cbd(graph: &Graph, solutions: &QueryResult) -> Result<Vec<Triple>, String> {
     while i < queue.len() {
         let node = queue[i].clone();
         i += 1;
-        crate::exec::budget::check(out.len())?;
+        budget::check_row()?;
         let Some(id) = graph.id_of(&node) else { continue }; // resource absent from the data
         let subject = match &node {
             Term::NamedNode(n) => NamedOrBlankNode::NamedNode(n.clone()),
@@ -446,6 +570,7 @@ fn cbd(graph: &Graph, solutions: &QueryResult) -> Result<Vec<Triple>, String> {
         };
         let scan = graph.store().scan(&[Some(id), None, None]);
         for r in scan.rows.iter() {
+            budget::check_row()?;
             let [_, p, o] = scan.to_spo(r);
             let predicate = match graph.dict().term(p) {
                 Term::NamedNode(n) => n,
@@ -458,6 +583,8 @@ fn cbd(graph: &Graph, solutions: &QueryResult) -> Result<Vec<Triple>, String> {
             }
             let t = Triple { subject: subject.clone(), predicate, object };
             if seen.insert(t.clone()) {
+                // The set that removes duplicates holds the triple too.
+                charge_triple(out.len() + 1, &t, 2)?;
                 out.push(t);
             }
         }
@@ -494,7 +621,7 @@ mod tests {
         let q = "PREFIX ex: <http://ex/> CONSTRUCT { ?s ex:years ?a } WHERE { ?s ex:age ?a }";
         let triples = construct_or_describe(&g(), q).unwrap();
         let tripped = QueryBudget::cancelled_by(Arc::new(AtomicBool::new(true)));
-        let err = crate::exec::budget::with_budget(&tripped, || ntriples_budgeted(&triples)).unwrap_err();
+        let err = budget::with_budget(&tripped, || ntriples_budgeted(&triples)).unwrap_err();
         assert_eq!(err, "query budget exceeded (cancelled)");
         let ok = QueryBudget::cancelled_by(Arc::new(AtomicBool::new(false)));
         assert_eq!(construct_ntriples_with_budget(&g(), q, &ok).unwrap(), triples_to_ntriples(&triples));
@@ -676,6 +803,65 @@ mod tests {
         )
         .unwrap_err();
         assert!(e.contains("query budget exceeded (max-rows)"), "got: {e}");
+    }
+
+    fn limited(max_rows: Option<usize>, max_bytes: Option<usize>) -> QueryBudget {
+        QueryBudget { max_rows, max_bytes, ..QueryBudget::unlimited() }
+    }
+
+    #[test]
+    fn row_and_byte_limits_count_the_triples_of_a_graph_result() {
+        // Three solutions make six triples, and one resource has three.
+        let construct = "PREFIX ex: <http://ex/> CONSTRUCT { ?s ex:a ?a . ?s ex:b ?a } WHERE { ?s ex:age ?a }";
+        for (query, rows) in [(construct, 6), ("DESCRIBE <http://ex/alice>", 3)] {
+            let run = |rows, bytes| construct_or_describe_with_budget(&g(), query, &limited(rows, bytes));
+            assert_eq!(run(Some(rows), None).unwrap().len(), rows);
+            assert_eq!(run(Some(rows - 1), None).unwrap_err(), "query budget exceeded (max-rows)");
+            assert!(run(None, Some(10_000)).is_ok());
+            // More than the solutions and one triple need.
+            assert_eq!(run(None, Some(600)).unwrap_err(), "query budget exceeded (max-bytes)");
+        }
+    }
+
+    #[test]
+    fn the_byte_limit_holds_for_the_text() {
+        let triples = describe(&g(), "DESCRIBE <http://ex/alice>").unwrap();
+        let text = triples_to_ntriples(&triples);
+        let run = |bytes| budget::with_budget(&limited(None, Some(bytes)), || ntriples_budgeted(&triples));
+        assert_eq!(run(text.len()).unwrap(), text);
+        assert_eq!(run(text.len() - 1).unwrap_err(), "query budget exceeded (max-bytes)");
+    }
+
+    /// Output loops see a cancellation within a few hundred rows. A later row without cells
+    /// panics if a loop reaches it.
+    #[test]
+    fn output_loops_stop_when_cancelled() {
+        let cancelled = QueryBudget::cancelled_by(std::sync::Arc::new(true.into()));
+        let node = |i: usize| Term::NamedNode(oxrdf::NamedNode::new_unchecked(format!("urn:{i}")));
+        let vars = vec![Variable::new("s").unwrap()];
+        let mut rows: Vec<_> = (0..600).map(|i| vec![Some(node(i))]).collect();
+        rows.push(Vec::new());
+        let solutions = QueryResult { vars, rows };
+        let Query::Construct { template, .. } =
+            spargebra::SparqlParser::new().parse_query("CONSTRUCT { ?s <urn:p> ?s } WHERE {}").unwrap()
+        else {
+            unreachable!()
+        };
+        let stopped = Err("query budget exceeded (cancelled)".to_owned());
+        budget::with_budget(&cancelled, || {
+            assert_eq!(instantiate(&template, &solutions, &g()), stopped);
+        });
+
+        let mut nt = String::new();
+        for i in 0..600 {
+            nt += &format!("<urn:s> <urn:p> <urn:{i}> .\n");
+        }
+        let wide = Graph::load_str(&nt, "ntriples").unwrap();
+        let one = QueryResult {
+            vars: solutions.vars.clone(),
+            rows: vec![vec![Some(oxrdf::NamedNode::new_unchecked("urn:s").into())]],
+        };
+        budget::with_budget(&cancelled, || assert_eq!(cbd(&wide, &one), stopped));
     }
 
     #[test]

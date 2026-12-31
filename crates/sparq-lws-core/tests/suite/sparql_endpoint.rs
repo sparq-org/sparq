@@ -1147,10 +1147,16 @@ async fn a_query_overlapped_by_writes_answers_from_one_generation() {
 
 #[tokio::test]
 async fn a_repeatedly_overlapped_query_holds_writes_for_its_barrier_budget_only() {
-    let limits = SparqlLimits {
+    let shorter = SparqlLimits {
         barrier_budget: Some(Duration::from_millis(200)),
         ..Default::default()
     };
+    for limits in [shorter, SparqlLimits::default()] {
+        holds_writes_for_its_barrier_budget_only(limits).await;
+    }
+}
+
+async fn holds_writes_for_its_barrier_budget_only(limits: SparqlLimits) {
     let (harness, holding) = Harness::holding(limits).await;
     let query = harness.spawn_query(GENERATIONS);
     for generation in 1..=2 {
@@ -1174,8 +1180,12 @@ async fn a_repeatedly_overlapped_query_holds_writes_for_its_barrier_budget_only(
 }
 
 #[tokio::test]
-async fn by_default_an_overlapped_query_holds_writes_until_its_view_is_collected() {
-    let (harness, holding) = Harness::holding(SparqlLimits::default()).await;
+async fn without_a_barrier_budget_a_query_holds_writes_until_its_view_is_collected() {
+    let limits = SparqlLimits {
+        barrier_budget: None,
+        ..Default::default()
+    };
+    let (harness, holding) = Harness::holding(limits).await;
     let query = harness.spawn_query(GENERATIONS);
     for generation in 1..=2 {
         holding.read_started().await;
@@ -1183,7 +1193,7 @@ async fn by_default_an_overlapped_query_holds_writes_until_its_view_is_collected
         holding.release.add_permits(1);
     }
     holding.read_started().await;
-    // Past what the LWS mode lets a query hold writes for.
+    // Past the default budget.
     tokio::time::sleep(Duration::from_millis(700)).await;
     holding.release.add_permits(1);
     let rows = json(query.await.unwrap()).await;

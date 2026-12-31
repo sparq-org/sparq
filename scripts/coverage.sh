@@ -239,6 +239,7 @@ PER_COMMIT_CRATES=(
   # is feature-gated have a case arm in measure().
   sparq-acbench
   sparq-arrow
+  sparq-attest
   sparq-conformance-floors
   sparq-control-name
   sparq-crdt
@@ -269,6 +270,7 @@ PER_COMMIT_CRATES=(
   sparq-mcp
   sparq-merkle-suite
   sparq-metamorph
+  sparq-mpc-wasm
   sparq-n3-patch
   sparq-prov-wasm
   sparq-query-protocol
@@ -355,6 +357,7 @@ SHARD_GROUPS=(
     sparq-jsonld-registry
     sparq-metamorph
     sparq-mpc
+    sparq-mpc-wasm
     sparq-n3-patch
     sparq-nlq
     sparq-policy
@@ -397,6 +400,7 @@ SHARD_GROUPS=(
     sparq-algos
     sparq-canon
     sparq-control-name
+    sparq-attest
     sparq-crdt
     sparq-e2ee-ng
     sparq-e2ee-ng-broker

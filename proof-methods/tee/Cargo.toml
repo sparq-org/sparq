@@ -6,6 +6,7 @@ license.workspace = true
 publish.workspace = true
 
 [dependencies]
+sparq-attest = { path = "../../crates/sparq-attest" }
 sparq-proved-evaluator-model = { path = "../../zk/sparql-evaluator/model", features = ["authenticated-rdf"] }
 sparq-vcq-disclosed = { path = "../disclosed" }
 # azure-vbs: the identifiers and binding shared with the enclave.
@@ -13,16 +14,12 @@ sparq-vcq-tee-vbs-request = { path = "vbs/request" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.10"
-ciborium = "0.2.2"
 x509-cert = "0.2.5"
 der = "0.7"
-p384 = { version = "0.14", features = ["ecdsa"] }
-const-oid = { version = "0.9", features = ["db"] }
-# RFC 5280 path validation (path length, critical extensions, validity).
+# The signature algorithms accepted in a signing-key chain.
 rustls-webpki = { version = "0.103.15", default-features = false, features = ["std", "ring"] }
-rustls-pki-types = { version = "1.12", default-features = false, features = ["std"] }
-# gcp-confidential-space: RS256 verification of attestation tokens and the
-# base64url segments of a JWT.
+# azure-vbs: RS256 verification of attestation tokens and the base64url
+# segments of a JWT.
 ring = "0.17.14"
 base64 = "0.22.1"
 # Enclave side: Nitro Secure Module and vsock.
@@ -38,6 +35,8 @@ enclave = ["dep:aws-nitro-enclaves-nsm-api", "dep:vsock", "dep:serde_bytes"]
 host = ["dep:vsock", "sparq-vcq-disclosed/fixtures"]
 
 [dev-dependencies]
+ciborium = "0.2.2"
+const-oid = { version = "0.9", features = ["db"] }
 sparq-vcq-disclosed = { path = "../disclosed", features = ["fixtures"] }
 x509-cert = { version = "0.2.5", features = ["builder", "hazmat"] }
 p384 = { version = "0.14", features = ["ecdsa", "pkcs8"] }

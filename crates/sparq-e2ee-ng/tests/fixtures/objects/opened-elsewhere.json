@@ -1,0 +1,75 @@
+{
+  "id": "objects/opened-elsewhere",
+  "requirements": ["CORE-3", "CORE-6", "BR-2"],
+  "why": "One valid object, and a receiver that expects something else. The block does not say for which repository, branch, epoch or kind it was sealed, so the receiver cannot find out what is wrong, only that it does not open.",
+  "epochs": {
+    "e0": {"epoch": 0, "publishers": ["alice"]},
+    "e1": {"epoch": 1, "publishers": ["alice"]}
+  },
+  "cases": {
+    "as what it is": {
+      "blocks": [
+        {"name": "root", "children": ["a", "b"]},
+        {"name": "a", "text": "a "},
+        {"name": "b", "text": "b "}
+      ],
+      "openedAs": {"kind": "operation"},
+      "expect": "opens",
+      "plaintext": "a b "
+    },
+    "as a snapshot": {
+      "blocks": [
+        {"name": "root", "children": ["a", "b"]},
+        {"name": "a", "text": "a "},
+        {"name": "b", "text": "b "}
+      ],
+      "openedAs": {"kind": "snapshot"},
+      "expect": "invalid"
+    },
+    "as a commit": {
+      "blocks": [
+        {"name": "root", "children": ["a", "b"]},
+        {"name": "a", "text": "a "},
+        {"name": "b", "text": "b "}
+      ],
+      "openedAs": {"kind": "commit"},
+      "expect": "invalid"
+    },
+    "in another repository": {
+      "blocks": [
+        {"name": "root", "children": ["a", "b"]},
+        {"name": "a", "text": "a "},
+        {"name": "b", "text": "b "}
+      ],
+      "openedAs": {"repository": "another"},
+      "expect": "invalid"
+    },
+    "in another branch": {
+      "blocks": [
+        {"name": "root", "children": ["a", "b"]},
+        {"name": "a", "text": "a "},
+        {"name": "b", "text": "b "}
+      ],
+      "openedAs": {"branch": "another"},
+      "expect": "invalid"
+    },
+    "in another epoch": {
+      "blocks": [
+        {"name": "root", "children": ["a", "b"]},
+        {"name": "a", "text": "a "},
+        {"name": "b", "text": "b "}
+      ],
+      "openedAs": {"epoch": "e1"},
+      "expect": "invalid"
+    },
+    "with another read secret": {
+      "blocks": [
+        {"name": "root", "children": ["a", "b"]},
+        {"name": "a", "text": "a "},
+        {"name": "b", "text": "b "}
+      ],
+      "openedAs": {"readSecret": "another"},
+      "expect": "invalid"
+    }
+  }
+}
