@@ -1,15 +1,14 @@
 {
  "pr": 8219,
- "sha": "3e84026c845ddce96f8819643b1e31930655db2e",
+ "sha": "2ed810af7a580c583e1dd00d208de206251126e0",
  "title": "fix(lws): keep the date of a folder when two tasks see the same owed touch",
  "message": "",
  "thread": "cmsg_01SxfworQBfyevnJT75QXMSGNHYNnUxLEctS3Hgm5rL7by",
  "joined": "2026-12-31T02:08:46.473560+00:00",
- "hold_from": "2026-12-31T14:06:20.424447+00:00",
+ "hold_from": "2026-12-31T23:55:11.372355+00:00",
  "reruns": 0,
  "built_with": "",
  "fixes_main": "",
- "note": "head moved, get the new head reviewed and add it again",
- "side_check_ok": "",
- "state": "stuck"
+ "note": "",
+ "side_check_ok": ""
 }
