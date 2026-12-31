@@ -18,6 +18,8 @@
 //!   O(graph). (The very first fork of a freshly loaded flat graph pays a
 //!   one-time O(n) dictionary/cache freeze to mint the shared base; every later
 //!   generation is cheap, and compaction re-freezes, so the cost never recurs.)
+//!   Named graphs that a commit leaves alone are shared with the generation before it, and
+//!   compaction passes over them too.
 //! - [`apply`](ApplyUpdates::apply) is the unchanged T17 delta-overlay path
 //!   (`update_in_place`, measured 17 µs/update §4.3).
 //! - [`seal`](ApplyUpdates::seal) carries the **compaction policy**: published
@@ -219,5 +221,55 @@ impl ApplyUpdates for PreparedGraphApplier {
     /// granularity, which never calls `footprint`).
     fn footprint(&self, _update: &sparq_engine::PreparedUpdate) -> Footprint {
         Footprint::Barrier
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The pending changes of the copy that is published after each of three inserts.
+    fn pending_after_each_insert<A>(mut applier: A, update: impl Fn(&str) -> A::Update) -> Vec<usize>
+    where
+        A: ApplyUpdates<Snapshot = Graph, Working = Graph>,
+    {
+        // With all terms present, one inserted triple is one pending entry.
+        let triples = ["a", "b", "c"].map(|name| format!("<http://ex/{name}> <http://ex/p> <http://ex/o> .\n"));
+        let mut graph = Graph::load_dataset(&triples.concat(), "nquads").expect("load");
+        ["a", "b", "c"]
+            .iter()
+            .map(|name| {
+                let mut working = applier.fork(&graph).expect("fork");
+                let text = format!("INSERT DATA {{ <http://ex/o> <http://ex/p> <http://ex/{name}> }}");
+                applier.apply(&mut working, &update(&text)).expect("apply");
+                graph = applier.seal(working).expect("seal");
+                graph.pending_delta_len()
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_copy_is_folded_as_soon_as_it_reaches_the_threshold() {
+        for (threshold, pending) in [(0, [0, 0, 0]), (1, [0, 0, 0]), (2, [1, 0, 1]), (3, [1, 2, 0])] {
+            let applier = GraphApplier::with_compact_threshold(threshold);
+            assert_eq!(pending_after_each_insert(applier, str::to_string), pending, "{threshold}");
+            #[cfg(feature = "params")]
+            {
+                let parse = |text: &str| sparq_engine::PreparedUpdate::parse(text).expect("parse");
+                let applier = PreparedGraphApplier::with_compact_threshold(threshold);
+                assert_eq!(pending_after_each_insert(applier, parse), pending, "{threshold}");
+            }
+        }
+        assert_eq!(GraphApplier::new().compact_threshold, DEFAULT_COMPACT_THRESHOLD);
+        #[cfg(feature = "params")]
+        assert_eq!(PreparedGraphApplier::new().compact_threshold, DEFAULT_COMPACT_THRESHOLD);
+    }
+
+    /// Without its text, a prepared update may only stand alone in a group.
+    #[cfg(feature = "params")]
+    #[test]
+    fn a_prepared_update_commutes_with_nothing() {
+        let update = sparq_engine::PreparedUpdate::parse("INSERT DATA { <a:a> <a:b> <a:c> }").expect("parse");
+        assert!(PreparedGraphApplier::new().footprint(&update).is_barrier());
     }
 }

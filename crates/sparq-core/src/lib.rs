@@ -9,6 +9,8 @@ mod accept_specificity;
 pub mod baseenc;
 #[cfg(feature = "mmap")]
 mod backing;
+mod changes;
+pub use changes::GraphChanges;
 pub mod civil;
 pub mod compress;
 pub mod dict;
@@ -81,6 +83,7 @@ mod nesting;
 mod named_index_tests;
 #[cfg(test)]
 mod numeric_gate_tests;
+mod named_list;
 mod named_slot;
 pub use named_slot::NamedGraph;
 #[cfg(all(test, feature = "mmap"))]
@@ -191,9 +194,12 @@ pub struct Graph {
     /// graph's are added, replaced and removed with [`add_named`](Self::add_named),
     /// [`set_named`](Self::set_named), [`remove_named`](Self::remove_named) and the like, which
     /// refuse a directory-backed graph on either side.
-    named: Vec<(Term, NamedGraph)>,
+    ///
+    /// A graph in memory shares the list, and the graphs in it, with its forks until one of them
+    /// changes it ([`named_list`]).
+    named: named_list::NamedList,
     /// Exact term identity to Vec positions; independent of the prefix index and durable slots.
-    named_index: named_index::NamedIndex,
+    named_index: std::sync::Arc<named_index::NamedIndex>,
     /// (sq-zz8z, gh-51) Lazily-built sorted permutation of `named` indices, ordered by
     /// the UTF-8 bytes of each graph's IRI string, enabling a binary-search RANGE SCAN for a
     /// prefix-scoped `GRAPH ?g … FILTER(STRSTARTS(STR(?g), prefix))` instead of an O(graphs) full
@@ -202,7 +208,7 @@ pub struct Graph {
     /// IRIs — an in-place `apply_delta` to an EXISTING graph changes neither its name nor the
     /// length), so a stale cache is detected and rebuilt. Interior-mutable so a shared `&Graph`
     /// can populate it; never observable in results (pure acceleration).
-    graph_prefix_index: std::sync::Mutex<Option<(usize, Vec<u32>)>>,
+    graph_prefix_index: std::sync::Mutex<Option<(usize, std::sync::Arc<Vec<u32>>)>>,
     /// Durable backing and write-ahead-log state.
     #[cfg(feature = "mmap")]
     wal: WriteState,
@@ -251,7 +257,7 @@ impl NamedGraph {
     /// [`Graph::named_slot_in`], answered without opening an unopened slot.
     fn slot_in(&self, named_dir: &std::path::Path) -> Option<u32> {
         match self.pending() {
-            Some(slot) => slot_of(&slot.dir, named_dir),
+            Some(slot) => (*slot.named_dir == *named_dir).then_some(slot.slot),
             None => self.named_slot_in(named_dir),
         }
     }
@@ -265,11 +271,12 @@ impl NamedGraph {
 }
 
 /// Named graphs that are already open, as stored in [`Graph::named`].
-fn wrap_named(graphs: impl IntoIterator<Item = (Term, Graph)>) -> Vec<(Term, NamedGraph)> {
-    graphs
-        .into_iter()
-        .map(|(name, g)| (name, NamedGraph::new(g)))
-        .collect()
+fn wrap_named(graphs: impl IntoIterator<Item = (Term, Graph)>) -> named_list::NamedList {
+    let graphs = graphs.into_iter();
+    let mut named = Vec::with_capacity(graphs.size_hint().0);
+    // `collect` would keep the allocation of the source list, whose entries hold whole graphs.
+    named.extend(graphs.map(|(name, g)| (name, NamedGraph::new(g))));
+    named.into()
 }
 
 /// Why a graph refuses every write ([`Graph::check_writable`]).
@@ -1797,7 +1804,7 @@ impl Graph {
                         Self::graph_name_str(&self.named[a as usize].0)
                             .cmp(Self::graph_name_str(&self.named[b as usize].0))
                     });
-                    *guard = Some((n, idx));
+                    *guard = Some((n, idx.into()));
                     &guard.as_ref().unwrap().1
                 }
             };
@@ -1871,6 +1878,39 @@ impl Graph {
         Ok(())
     }
 
+    /// [`open_all_named`](Self::open_all_named) for a caller that has the tree to itself: it
+    /// opens several slots at a time. No slot's lock is taken, so waiting for the Rayon pool is
+    /// safe here (`named_slot`).
+    ///
+    /// # Errors
+    /// As for [`open_all_named`](Self::open_all_named), the first slot in the order of the named
+    /// graphs that cannot be opened. Some slots after it may be open then.
+    #[cfg(feature = "mmap")]
+    fn open_all_named_mut(&mut self) -> std::io::Result<()> {
+        fn open((_, sub): &mut (Term, NamedGraph)) -> Option<std::io::Error> {
+            let opened = sub.try_graph_mut().and_then(Graph::open_all_named_mut);
+            opened.err()
+        }
+        // Forks may share these, and are not to be parted for nothing.
+        if self.named.is_in_memory() {
+            return Ok(());
+        }
+        #[cfg(feature = "parallel")]
+        {
+            // What a test has armed or records is known to its own thread alone.
+            #[cfg(test)]
+            let one_thread = fault::is_armed() || crash::is_recording();
+            #[cfg(not(test))]
+            let one_thread = false;
+            if !one_thread {
+                use rayon::prelude::*;
+                let failure = self.named.par_iter_mut().find_map_first(open);
+                return failure.map_or(Ok(()), Err);
+            }
+        }
+        self.named.iter_mut().find_map(open).map_or(Ok(()), Err)
+    }
+
     /// The first position of the exact name term in [`named`](Self::named), or `None`.
     /// Uses an in-memory hash index. A position can change after removal; it is not a
     /// durable slot id and must not be retained across changes to the named-graph list.
@@ -1937,18 +1977,18 @@ impl Graph {
 
     /// Bulk membership changes rebuild exact positions and invalidate the prefix order.
     fn named_changed(&mut self) {
-        self.named_index = named_index::NamedIndex::from_named(&self.named);
+        self.named_index = named_index::NamedIndex::from_named(&self.named).into();
         *self.graph_prefix_index.lock().unwrap_or_else(|e| e.into_inner()) = None;
     }
 
     fn push_named(&mut self, name: Term, graph: Graph) {
         self.named.push((name, NamedGraph::new(graph)));
-        self.named_index.append(&self.named);
+        std::sync::Arc::make_mut(&mut self.named_index).append(&self.named);
         *self.graph_prefix_index.get_mut().unwrap_or_else(|e| e.into_inner()) = None;
     }
 
     fn remove_named_at(&mut self, i: usize) -> (Term, NamedGraph) {
-        self.named_index.remove(&self.named, i);
+        std::sync::Arc::make_mut(&mut self.named_index).remove(&self.named, i);
         let removed = self.named.remove(i);
         *self.graph_prefix_index.get_mut().unwrap_or_else(|e| e.into_inner()) = None;
         removed
@@ -1981,7 +2021,7 @@ impl Graph {
         for (_, g) in &graphs {
             self.check_named_insertable(g)?;
         }
-        self.named.extend(wrap_named(graphs));
+        self.named.extend(wrap_named(graphs).into_vec());
         self.named_changed();
         Ok(())
     }
@@ -2054,6 +2094,7 @@ impl Graph {
         let taken = std::mem::take(&mut self.named);
         self.named_changed();
         taken
+            .into_vec()
             .into_iter()
             .map(|(name, g)| Ok((name, g.try_into_graph().map_err(|e| e.to_string())?)))
             .collect()
@@ -2108,8 +2149,9 @@ impl Graph {
             }
             last = Some((name, dropped));
             if let Some(slots) = self.named_index.positions(&self.named, name) {
-                let repeated = if dropped { slots.duplicates.clone() } else { Vec::new() };
-                self.named_mut(slots.first)?;
+                let first = slots.first;
+                let repeated: Vec<_> = slots.duplicates().take_while(|_| dropped).collect();
+                self.named_mut(first)?;
                 for i in repeated {
                     self.named_mut(i)?;
                 }
@@ -2346,8 +2388,8 @@ impl Graph {
             exact_temporals: std::sync::OnceLock::new(),
             decimal_needs_exact_comparison: gate_memo(Some(gates), GATE_UNCACHED_EXACT),
             float_literal: gate_memo(Some(gates), GATE_FLOAT),
-            named: Vec::new(),
-            named_index: named_index::NamedIndex::default(),
+            named: Default::default(),
+            named_index: Default::default(),
             graph_prefix_index: std::sync::Mutex::new(None),
             #[cfg(feature = "mmap")]
             wal: WriteState::Ephemeral,
@@ -2613,9 +2655,10 @@ impl Graph {
         let mut out = Vec::new();
         out.try_reserve(manifest.entries.len())
             .map_err(std::io::Error::other)?;
+        let named_dir = std::sync::Arc::from(named_dir);
         for (slot, name) in manifest.entries {
-            let sub_dir = named_dir.join(slot.to_string());
-            out.push((name, NamedGraph::deferred(sub_dir, lock.clone(), writable)));
+            let named_dir = std::sync::Arc::clone(&named_dir);
+            out.push((name, NamedGraph::deferred(named_dir, slot, lock.clone(), writable)));
         }
         Ok((out, manifest.next_slot))
     }
@@ -2637,30 +2680,31 @@ impl Graph {
     /// Rayon pool: its workers may be waiting for that lock ([`CacheBuild::Serial`]).
     #[cfg(feature = "mmap")]
     fn open_deferred_slot(slot: &named_slot::PendingSlot) -> std::io::Result<Graph> {
-        fault_point("open-slot", &slot.dir)?;
-        let source = named_slot_source(&slot.dir)?;
+        let dir = slot.dir();
+        fault_point("open-slot", &dir)?;
+        let source = named_slot_source(&dir)?;
         validate_named_container(&source)?;
         // A frozen store opens a slot without writing to it, its logs replayed in memory, as a
         // frozen store re-opened read-only would be. A poisoned tree still recovers the slot's
         // own logs, as the store's open would have; the slot then refuses writes with the tree.
         let writable = slot.writable && slot.frozen.is_none();
         if !slot.writable {
-            if let Some(why) = needs_writable_open(&slot.dir)? {
+            if let Some(why) = needs_writable_open(&dir)? {
                 return Err(std::io::Error::new(
                     std::io::ErrorKind::InvalidInput,
                     format!(
                         "{} cannot be opened read-only: {why}. Open the store writable once to \
                          recover it",
-                        slot.dir.display()
+                        dir.display()
                     ),
                 ));
             }
         }
-        let mut g = Self::open_dir_unswept(&slot.dir, slot.lock.clone(), writable, Role::Child)?;
+        let mut g = Self::open_dir_unswept(&dir, slot.lock.clone(), writable, Role::Child)?;
         if writable {
-            g.sweep_undeclared_named(&slot.dir)?;
+            g.sweep_undeclared_named(&dir)?;
         } else {
-            g.replay_logs_in_memory(&slot.dir)?;
+            g.replay_logs_in_memory(&dir)?;
         }
         if let Some(tree) = &slot.tree {
             g.tree = std::sync::Arc::clone(tree);
@@ -2898,8 +2942,8 @@ impl Graph {
             exact_temporals: std::sync::OnceLock::new(),
             decimal_needs_exact_comparison: gate_memo(gates, GATE_UNCACHED_EXACT),
             float_literal: gate_memo(gates, GATE_FLOAT),
-            named_index: named_index::NamedIndex::from_named(&named),
-            named,
+            named_index: named_index::NamedIndex::from_named(&named).into(),
+            named: named.into(),
             graph_prefix_index: std::sync::Mutex::new(None),
             wal: WriteState::Ephemeral,
             txn: None,
@@ -4057,7 +4101,9 @@ impl Graph {
     ///
     /// New terms interned in a fork get ids above the shared base's high-water mark
     /// (still below the inline-integer range), so a term in the shared base resolves
-    /// to the SAME id in every generation. Named graphs are forked recursively. The
+    /// to the SAME id in every generation. The named graphs of an in-memory dataset are
+    /// shared until one side changes them: the first change on a side copies the list of
+    /// names, and each changed graph is forked then. Those of a store are forked at once. The
     /// fork carries NO write-ahead log (`apply_delta` on it is overlay-only): the
     /// generation pattern is an in-memory serving construct — durability stays with
     /// whatever owns the base. A fork of a directory-backed graph shares its memory-mapped
@@ -4076,7 +4122,13 @@ impl Graph {
     /// # Errors
     /// The first named graph that cannot be opened ([`open_all_named`](Self::open_all_named)).
     pub fn try_fork(&self) -> std::io::Result<Graph> {
-        Ok(self.fork_over(Self::fork_each(self.named.iter())?))
+        let Some(named) = self.named.share() else {
+            return Ok(self.fork_with(Self::fork_each(self.named.iter())?));
+        };
+        let mut fork = self.fork_over(named, std::sync::Arc::clone(&self.named_index));
+        let order = self.graph_prefix_index.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        fork.graph_prefix_index = std::sync::Mutex::new(order);
+        Ok(fork)
     }
 
     /// Fork the default graph and only the named graphs listed in `names`.
@@ -4094,17 +4146,18 @@ impl Graph {
     pub fn fork_scoped(&self, names: &[Term]) -> Graph {
         let mut selected: Vec<usize> = names.iter()
             .filter_map(|name| self.named_index.positions(&self.named, name))
-            .flat_map(|p| std::iter::once(p.first).chain(p.duplicates.iter().copied()))
+            .flat_map(|p| std::iter::once(p.first).chain(p.duplicates()))
             .collect();
         selected.sort_unstable();
         selected.dedup();
         match Self::fork_each(selected.iter().map(|&i| &self.named[i])) {
-            Ok(named) => self.fork_over(named),
+            Ok(named) => self.fork_with(named),
             Err(e) => named_slot::open_failed(&e),
         }
     }
 
-    /// Forks each of `named`, opening those a store has not opened yet.
+    /// Forks each of `named`, opening those a store has not opened yet. Graphs in memory are
+    /// shared instead.
     fn fork_each<'a>(
         mut named: impl Iterator<Item = &'a (Term, NamedGraph)> + Clone,
     ) -> std::io::Result<Vec<(Term, NamedGraph)>> {
@@ -4120,17 +4173,39 @@ impl Graph {
                 }
                 all_open = true;
             }
-            let g = g.try_graph()?;
+            let fork = if g.is_in_memory() {
+                g.share()
+            } else {
+                NamedGraph::new(g.try_graph()?.try_fork()?)
+            };
             #[cfg(test)]
             scoped_fork_cost::NAMED_FORKS.with(|count| count.set(count.get() + 1));
-            let fork = g.fork_over(Self::fork_each(g.named.iter())?);
-            out.push((name.clone(), NamedGraph::new(fork)));
+            out.push((name.clone(), fork));
         }
         Ok(out)
     }
 
+    /// Whether nothing here belongs to a store: neither this graph nor a named graph in it has a
+    /// log or refuses writes.
+    fn is_in_memory(&self) -> bool {
+        #[cfg(feature = "mmap")]
+        if !matches!(self.wal, WriteState::Ephemeral) || self.detached.is_some() {
+            return false;
+        }
+        self.named.is_in_memory()
+    }
+
+    fn fork_with(&self, named: Vec<(Term, NamedGraph)>) -> Graph {
+        let index = named_index::NamedIndex::from_named(&named);
+        self.fork_over(named.into(), index.into())
+    }
+
     /// The structural fork of this graph's own contents, holding `named` as its named graphs.
-    fn fork_over(&self, named: Vec<(Term, NamedGraph)>) -> Graph {
+    fn fork_over(
+        &self,
+        named: named_list::NamedList,
+        named_index: std::sync::Arc<named_index::NamedIndex>,
+    ) -> Graph {
         Graph {
             dict: self.dict.fork(),
             store: self.store.fork(),
@@ -4144,9 +4219,9 @@ impl Graph {
             float_literal: std::sync::atomic::AtomicU8::new(
                 self.float_literal.load(std::sync::atomic::Ordering::Relaxed),
             ),
-            named_index: named_index::NamedIndex::from_named(&named),
+            named_index,
             named,
-            // A fork is a fresh logical copy; rebuild the prefix index lazily on first use.
+            // Rebuilt lazily on first use, unless the fork has the same list of names.
             graph_prefix_index: std::sync::Mutex::new(None),
             #[cfg(feature = "mmap")]
             wal: WriteState::Ephemeral,
@@ -4203,7 +4278,7 @@ impl Graph {
     pub fn pending_delta_len(&self) -> usize {
         self.store.overlay_len()
             + self.dict.appended_len()
-            + self.named.iter().map(|(_, g)| g.pending_delta_len()).sum::<usize>()
+            + self.named.pending_delta_len()
     }
 
     // ---- Incremental updates (T17): delta-overlay + WAL durability ------------------
@@ -4508,6 +4583,20 @@ impl Graph {
             .try_for_each(Graph::refuse_while_txn_poisoned)
     }
 
+    /// [`refuse_while_txn_poisoned`](Self::refuse_while_txn_poisoned) before a change of the named
+    /// graph at position `i` alone. A committed journal frame writes nothing of the others, so it
+    /// does not ask each of them. Outside of a frame the change first checkpoints the whole tree.
+    fn refuse_named_change(&self, i: usize) -> Result<(), String> {
+        #[cfg(feature = "mmap")]
+        if self.tree.materializing() {
+            self.refuse_if_detached()?;
+            let named = self.named[i].1.opened();
+            return named.map_or(Ok(()), Graph::refuse_while_txn_poisoned);
+        }
+        let _ = i;
+        self.refuse_while_txn_poisoned()
+    }
+
     /// Whether the shared tree or this journal currently refuses durable writes.
     #[cfg(feature = "mmap")]
     fn txn_poisoned(&self) -> bool {
@@ -4642,7 +4731,7 @@ impl Graph {
         let _permit = tree.write_permit();
         match self.named_graph_index(name) {
             Some(i) => {
-                self.refuse_while_txn_poisoned()?;
+                self.refuse_named_change(i)?;
                 self.named_mut(i)?.clear_default_durable()?;
                 Ok(true)
             }
@@ -4671,7 +4760,7 @@ impl Graph {
         let _permit = tree.write_permit();
         // Refused while this graph, or any named graph under it, refuses writes (a frozen named
         // graph would be re-saved from its view) or keeps a failed journal commit for the reopen.
-        self.refuse_while_txn_poisoned()?;
+        self.refuse_named_change(idx)?;
         // Directory-backed parent: durably remove the sub-dir + manifest entry. For an in-memory
         // parent (or a non-mmap build) fall through to the plain in-memory entry removal below.
         #[cfg(feature = "mmap")]
@@ -5125,7 +5214,7 @@ impl Graph {
         self.begin_durable_write()?;
         // A compaction rewrites the whole tree, so every slot is opened (and recovered) first.
         #[cfg(feature = "mmap")]
-        self.open_all_named().map_err(|e| e.to_string())?;
+        self.open_all_named_mut().map_err(|e| e.to_string())?;
         // A directory-backed graph compacts its complete tree in one image swap.
         #[cfg(feature = "mmap")]
         if self.wal.is_durable() {
@@ -5160,14 +5249,18 @@ impl Graph {
         // Fold the structural-fork layers first (ids unchanged throughout): named
         // graphs recursively, then this graph's dictionary extension into a fresh
         // frozen base (so the NEXT fork is O(1) again) and the forked caches flat.
-        // No-ops on a never-forked graph.
+        // No-ops on a never-forked graph. A graph in memory without pending changes has
+        // nothing to fold, and stays shared with the forks that hold it.
         for i in 0..self.named.len() {
+            if self.named[i].1.is_in_memory() && self.named[i].1.pending_delta_len() == 0 {
+                continue;
+            }
             #[cfg(feature = "mmap")]
             self.compact_named_at(i)?;
             #[cfg(not(feature = "mmap"))]
             self.named[i].1.compact()?;
         }
-        if self.dict.is_forked() {
+        if self.dict.is_forked() && self.dict.appended_len() > 0 {
             self.dict = self.dict.compacted();
             let n = self.dict.len();
             let numerics = std::mem::replace(&mut self.numerics, NumData::Sparse(rustc_hash::FxHashMap::default()));
@@ -5606,9 +5699,10 @@ impl Graph {
             why: why.to_owned(),
             frozen: true,
         });
+        let shared: std::sync::Arc<str> = why.into();
         for (_, sub) in &mut self.named {
             match sub.pending_mut() {
-                Some(slot) => slot.frozen = Some(why.to_owned()),
+                Some(slot) => slot.frozen = Some(std::sync::Arc::clone(&shared)),
                 None => sub.detach(why),
             }
         }
@@ -5774,7 +5868,7 @@ impl Graph {
         self.begin_durable_write()?;
         // A vacuum re-interns the whole tree, so every slot is opened (and recovered) first.
         #[cfg(feature = "mmap")]
-        self.open_all_named().map_err(|e| e.to_string())?;
+        self.open_all_named_mut().map_err(|e| e.to_string())?;
         #[cfg(feature = "mmap")]
         self.checkpoint_before_base_rewrite().map_err(|e| e.to_string())?;
         // Re-intern the whole live dataset into a fresh graph with an EMPTY dictionary, so any
@@ -7670,7 +7764,7 @@ struct StagedBase {
 fn verify_new_base(dir: &std::path::Path, role: Role) -> std::io::Result<()> {
     fn open_each_named(mut graph: Graph) -> std::io::Result<()> {
         // One at a time: the whole tree need not fit in memory at once.
-        for (_, sub) in std::mem::take(&mut graph.named) {
+        for (_, sub) in std::mem::take(&mut graph.named).into_vec() {
             open_each_named(sub.try_into_graph()?)?;
         }
         Ok(())
@@ -21945,7 +22039,7 @@ mod scoped_fork_cost {
         assert_eq!(NAMED_FORKS.with(|count| count.replace(0)), 1);
         assert_eq!(scoped.named().len(), 1);
         let full = graph.fork();
-        assert_eq!(NAMED_FORKS.with(|count| count.replace(0)), members);
+        assert_eq!(NAMED_FORKS.with(|count| count.replace(0)), 0, "a full fork shares the list");
         assert_eq!(full.named().len(), members);
     }
 }

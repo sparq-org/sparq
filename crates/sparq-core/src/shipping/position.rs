@@ -136,7 +136,7 @@ impl History {
         let slot = graph
             .named_index
             .positions(&graph.named, &name)
-            .filter(|p| p.duplicates.is_empty())
+            .filter(|p| p.duplicates().next().is_none())
             .ok_or_else(|| invalid("expected one position graph"))?;
         let g = graph.named[slot.first].1.try_graph()?;
         if !g.named.is_empty() || g.len() > MAX_BRANCHES + 1 {

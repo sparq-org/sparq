@@ -472,6 +472,7 @@ fn merge_runs(
     ControlFlow::Continue(())
 }
 
+mod changes;
 #[cfg(not(target_arch = "wasm32"))]
 mod string_blocks;
 #[cfg(not(target_arch = "wasm32"))]
