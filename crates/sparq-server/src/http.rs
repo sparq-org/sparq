@@ -3624,16 +3624,7 @@ impl AppState {
         let result = self.writer().submit(write, touched);
         match result {
             Ok(number) => {
-                // Monotonic max: batch-mates share a generation number and may ack in
-                // any order relative to a later batch's submitters.
-                self.commits.send_if_modified(|g| {
-                    if number > *g {
-                        *g = number;
-                        true
-                    } else {
-                        false
-                    }
-                });
+                self.announce_commit();
                 Ok(number)
             }
             Err(WriteError::Rejected(e)) => Err(e),
@@ -3943,16 +3934,8 @@ impl AppState {
         // Route the crash-safe durable swap through the existing writer thread (sequenced with
         // updates; no concurrent durable mutation possible). It publishes the restored snapshot.
         match self.writer().restore(graph) {
-            Ok(Ok(number)) => {
-                // Re-evaluate active subscriptions against the restored (now-published) generation.
-                self.commits.send_if_modified(|g| {
-                    if number > *g {
-                        *g = number;
-                        true
-                    } else {
-                        false
-                    }
-                });
+            Ok(Ok(_)) => {
+                self.announce_commit();
                 Ok(meta.generation)
             }
             // A durable-swap failure: rolled back (the old store intact, the writer appending to
@@ -3967,6 +3950,16 @@ impl AppState {
                 e
             ))),
         }
+    }
+
+    /// Wakes the subscriptions if they have not seen the current generation. Its number is read
+    /// under the lock of the channel and not taken from the write that was acknowledged: a restore
+    /// can have started a new count below that number in the meantime.
+    fn announce_commit(&self) {
+        self.commits.send_if_modified(|seen| {
+            let current = self.current().number();
+            std::mem::replace(seen, current) != current
+        });
     }
 
     /// A receiver of the committed generation number for a subscription connection (T23).

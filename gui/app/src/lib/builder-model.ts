@@ -145,9 +145,14 @@ function takenNames(model: BuilderModel): Set<string> {
 
 /** A free variable name close to `wish`, which may be any text (a label, an IRI's last part). */
 export function freeName(model: BuilderModel, wish: string): string {
+  return availableName(takenNames(model), wish);
+}
+
+function availableName(taken: Set<string>, wish: string): string {
   const cleaned = [...wish].map((c) => (isNameChar(c) ? c : "_")).join("").replace(/^_+|_+$/g, "");
-  const base = cleaned === "" ? "x" : cleaned[0].toLowerCase() + cleaned.slice(1);
-  const taken = takenNames(model);
+  const first = cleaned === "" ? "x" : String.fromCodePoint(cleaned.codePointAt(0)!);
+  const lower = first.toLowerCase();
+  const base = (isVariableName(lower) ? lower : first) + cleaned.slice(first.length);
   if (!taken.has(base)) return base;
   let n = 2;
   while (taken.has(`${base}${n}`)) n++;
@@ -333,7 +338,9 @@ export function addLink(
     const source = nodeById(model, from);
     const wish = predicate?.kind === "iri" ? nameFromIri(predicate.iri) : "value";
     const spot = at ?? { x: (source?.x ?? 40) + SPACING_X, y: source?.y ?? 40 };
-    const added = addNode(model, { kind: "variable", name: freeName(model, wish) }, spot);
+    const taken = takenNames(model);
+    if (predicate?.kind === "variable") taken.add(predicate.name);
+    const added = addNode(model, { kind: "variable", name: availableName(taken, wish) }, spot);
     next = added.model;
     target = added.id;
   }
