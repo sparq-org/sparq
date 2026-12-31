@@ -138,6 +138,9 @@ pub(crate) struct Truncation {
     regexes: Rc<RefCell<Vec<KnownRegex>>>,
     /// Neither a row limit nor a deadline is set: search work is not counted.
     uncounted: bool,
+    /// Some RIF built-in was called with arguments outside its domain.
+    #[cfg(feature = "rif-builtins")]
+    undefined: Rc<Cell<bool>>,
 }
 
 impl Truncation {
@@ -160,7 +163,23 @@ impl Truncation {
             uncounted: limits.max_join_rows == usize::MAX
                 && limits.max_total_join_rows == usize::MAX
                 && limits.deadline.is_none(),
+            #[cfg(feature = "rif-builtins")]
+            undefined: Rc::default(),
         }
+    }
+
+    /// Note that a RIF built-in was called with arguments outside its domain. RIF leaves the
+    /// result open there, so what depends on it is not refuted.
+    #[cfg(feature = "rif-builtins")]
+    pub(crate) fn note_undefined(&self) {
+        self.undefined.set(true);
+    }
+
+    /// Whether what this run did not find is known not to follow: nothing was cut, and every
+    /// RIF built-in had a result.
+    #[cfg(feature = "rif-core")]
+    pub(crate) fn exhaustive(&self) -> bool {
+        self.cut.get().is_none() && !self.undefined.get()
     }
 
     /// Take `units` of [`SearchWork`] before doing it: `false` once the allowance or the

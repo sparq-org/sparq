@@ -1,184 +1,57 @@
-// sq-pbz04.5.3 — OPT-IN RIF/XML importer: parse the W3C RIF-Core
-// XML presentation syntax into `rif::Document` with Or-split / Exists-flatten
-// desugaring and a fail-closed taxonomy. Requires the `rif-core` feature (wired by
-// the `rif-xml` feature below). When off, zero rif_xml code is compiled.
-//
-// sq-jsgyn: multi-slot Frame desugaring. A <Frame> with N>=2 <slot> children
-// obj[p1->v1, p2->v2, …] desugars into N ground Frame atoms — obj[p1->v1],
-// obj[p2->v2], … — one per slot. In body position these become a conjunction
-// (BodyCond::And); in head position they extend the head-atom list; as a bare
-// fact they produce one Rule::fact per slot. This is the sound RIF-Core lowering:
-// a multi-slot frame is the conjunction of its per-slot single-slot frames
-// (RIF-Core §2.3). Fail-closed: a Frame with ZERO slots is MalformedXml; any
-// slot that is a named-argument uniterm is NamedArgUniterm; only the <object>
-// wrapper is still single-cardinality (duplicate <object> → MalformedXml). The
-// old unique_child("slot", …) check that made duplicate <slot> an error is
-// removed; the per-slot named-arg check replaces the former single-slot guard.
-// sq-jsgyn
-//
-// Opus adversarial-verify fixes applied (sq-pbz04.5.3 post-verify):
-// Fix-1: unconditional alpha-renaming of Exists-declared vars prevents variable
-//        capture in both shadow (Forall ?x … Exists ?x) and sibling (Exists ?y …
-//        Exists ?y) patterns.
-// Fix-2: fail-closed on non-<formula> children in And/Or/head-And + duplicate
-//        single-cardinality wrappers (<if>, <then>) now abort the import.
-// Fix-3: per-type whitespace handling — xsd:string lexical values preserve exact
-//        whitespace; IRI/numeric/boolean types trim (XSD whitespace-collapse facet).
-//        Removes the global trim_text(true) that was corrupting string literals.
-// Fix-4: func:count → Builtin::ListLength added to iri_to_builtin (was wrongly
-//        rejected as UnknownExternal).
-// Fix-5: honesty claims in module docs updated to match final behaviour.
-// Fix-6: <declare> with != 1 <Var> child now returns MalformedXml in BOTH the
-//        Exists arm (parse_condition) and the Forall arm (parse_sentence). The old
-//        filter_map(.first()) silently dropped all but the first Var, leaving the
-//        others unrenamed and causing variable capture (demonstrated: Exists
-//        <declare>?a ?b</declare> conflated universal ?b with existential ?b).
-//        Fail-closed beats guessing; multi-Var-per-declare is not schema-valid
-//        RIF-XML.
-// sq-anuo9: residual silent-drop class (adversarial re-verify of #1461). Single-cardinality
-//        wrappers read via `.children.first()` dropped surplus siblings on non-schema-valid
-//        input — <if> dropping its 2nd conjunct WEAKENS the body -> OVER-derivation (the
-//        soundness-relevant case), and <then>/<formula>/<object>/<instance>/<class>/<sub>/
-//        <sup>/<left>/<right>/<content>/<op>/<sentence> dropped surplus terms/atoms. <declare>
-//        also TOLERATED a stray non-<Var> sibling. Fix: the `only_child` helper enforces
-//        exactly-one-child fail-closed (MalformedXml) on every such wrapper, and <declare>
-//        now requires exactly one child that is a <Var>. Conformant RIF-XML is unaffected by
-//        design.
-// Beads for deferred low-priority items: see bead notes inline.
-
-//! # `rif_xml` — W3C RIF-Core XML importer
+//! Reads RIF-Core documents in their XML syntax (`rif-xml`).
 //!
-//! Parses the **W3C RIF/XML presentation syntax** for the RIF-Core dialect into a
-//! [`crate::rif::Document`] evaluated by [`crate::rif::Document::closure`].
-//!
-//! ## Entry point
+//! [`import`] turns a document into the rules of [`crate::rif::Document`], and
+//! [`import_condition`] reads a condition to ask of it.
 //!
 //! ```rust
 //! # #[cfg(feature = "rif-xml")] {
 //! use sparq_reason::rif_xml::import;
 //! let xml = br#"<Document xmlns="http://www.w3.org/2007/rif#">
-//!   <payload><Group><sentences>
+//!   <payload><Group><sentence>
 //!     <Forall>
 //!       <declare><Var>x</Var></declare>
 //!       <formula><Implies>
 //!         <if><Frame>
 //!           <object><Var>x</Var></object>
-//!           <slot><Const type="http://www.w3.org/2007/rif#iri">http://ex/p</Const>
+//!           <slot ordered="yes"><Const type="http://www.w3.org/2007/rif#iri">http://ex/p</Const>
 //!                 <Const type="http://www.w3.org/2007/rif#iri">http://ex/v</Const></slot>
 //!         </Frame></if>
-//!         <then><Frame>
-//!           <object><Var>x</Var></object>
-//!           <slot><Const type="http://www.w3.org/2007/rif#iri">http://ex/q</Const>
-//!                 <Const type="http://www.w3.org/2007/rif#iri">http://ex/w</Const></slot>
-//!         </Frame></then>
+//!         <then><Atom>
+//!           <op><Const type="http://www.w3.org/2007/rif#iri">http://ex/q</Const></op>
+//!           <args ordered="yes"><Var>x</Var></args>
+//!         </Atom></then>
 //!       </Implies></formula>
 //!     </Forall>
-//!   </sentences></Group></payload>
+//!   </sentence></Group></payload>
 //! </Document>"#;
 //! let doc = import(xml).expect("valid RIF-Core XML");
 //! assert_eq!(doc.rules.len(), 1);
 //! # }
 //! ```
 //!
-//! ## Positional predicate atoms — `Atom(op args…)` sq-n7y15
+//! # What becomes of each form
 //!
-//! RIF-Core's XML presentation syntax uses `<Atom>` for **positional (ordered-argument)
-//! predicate calls** — the dominant form in real W3C RIF Core test files. This importer
-//! supports the two arities that have a sound, semantically-equivalent mapping to the
-//! existing `rif::Atom` variants (scope: rif_xml only; rif.rs is unchanged):
+//! * `Or` in a condition splits the rule into one rule for each alternative.
+//! * `Exists` disappears. Its variables get new names (`__ex0`, `__ex1`, …), so that they
+//!   meet neither the variables of the rule nor those of another `Exists`.
+//! * A `Frame` with several slots is the conjunction of its slots.
+//! * An `Atom` is an [`Atom::Relation`] with any number of arguments.
+//! * An `External` is a function in the place of a term and a predicate in the place of a
+//!   formula. sparq also reads a function there, whose last argument is then its result.
+//! * `<id>` and `<meta>` are checked and dropped, because annotations have no meaning.
 //!
-//! | Arity | XML form | Mapped to | RIF-Core equivalence |
-//! |-------|----------|-----------|----------------------|
-//! | **1** | `<Atom><op>C</op><args>a</args></Atom>` | `Atom::Member { obj: a, class: C }` | Unary predicate = membership `a # C` |
-//! | **2** | `<Atom><op>P</op><args>a b</args></Atom>` | `Atom::Frame { obj: a, pred: P, val: b }` | Binary predicate = frame atom `a[P → b]` |
+//! # What is refused
 //!
-//! **Fail-closed:** arity 0 and arity 3+ positional atoms are **rejected** with
-//! `ImportError::UnrecognizedElement` — there is no semantically equivalent existing
-//! atom form, so importing them silently into a wrong shape would be unsound.
-//! A non-IRI operator is rejected with `ImportError::MalformedXml`.
-//!
-//! ## Sound desugarings applied at import
-//!
-//! 1. **Body `Or` → rule-splitting (Lloyd–Topor):** a disjunctive body
-//!    `Or(C1, C2, …)` is split into one rule per disjunct. Each rule has the same
-//!    head and the same universally-quantified variables; the union of the rule set is
-//!    semantically equivalent to the original disjunctive body under Horn semantics.
-//!    This is the *monotone-Horn-preserving* desugaring; it is the standard encoding
-//!    used to admit `Or` in RIF-Core condition language while the chainer remains Horn.
-//!    Note: the `rif::UNIMPLEMENTED` list has a stale entry
-//!    `"disjunction (Or) in rule bodies"` — Or IS in the RIF-Core condition language;
-//!    the desugaring here resolves it at import time. That entry is owned by sq-pbz04.5.4.
-//!
-//! 2. **Body `Exists` → existential-flatten with capture-avoidance:** existentially-
-//!    quantified variables in a body `Exists(z…, C)` are *unconditionally alpha-renamed*
-//!    to fresh names in the `__ex{N}` reserved namespace before the `Exists` wrapper is
-//!    dropped. Freshness is verified against the complete variable set of the enclosing
-//!    rule (universally-declared vars + all Exists-declared vars + previously generated
-//!    fresh names). Renaming is applied innermost-first (innermost binder wins when the
-//!    same name is redeclared in nested `Exists` nodes). Unconditional renaming (not just
-//!    on collision) uniformly fixes both confirmed capture patterns: quantifier shadowing
-//!    (`Forall ?x … Exists ?x`) and sibling reuse (`Exists ?y … Exists ?y`).
-//!    `Document::validate()` enforces the range-restriction invariant on every imported
-//!    document, so every renamed variable appears in at least one positive body atom.
-//!
-//! 3. **Multi-slot `Frame` → per-slot conjunction (sq-jsgyn):** a `Frame` carrying N
-//!    `<slot>` children `obj[p1->v1 p2->v2 …]` desugars into **N single-slot ground
-//!    `Frame` atoms** — one per `(pi, vi)` pair, each sharing the same `obj`. Under
-//!    RIF-Core §2.3 a multi-slot frame is the conjunction of its per-slot frames, so
-//!    this is the semantically equivalent Horn lowering:
-//!    - **Body position:** desugared to `BodyCond::And([obj[p1->v1], obj[p2->v2], …])`.
-//!    - **Head position (or conjunctive head `<And>`):** each slot adds one `Atom` to
-//!      the rule's head list (`Rule::head`).
-//!    - **Bare fact:** one `Rule::fact(obj[pi->vi])` per slot.
-//!    - **Fail-closed invariants:** zero slots → `MalformedXml`; a named-argument
-//!      `<slot>/<Name>` → `NamedArgUniterm`; duplicate `<object>` still →
-//!      `MalformedXml`. Only `<slot>` may appear multiple times under a `<Frame>`;
-//!      `<object>` remains single-cardinality.
-//!
-//! ## Fail-closed taxonomy
-//!
-//! Every element or construct outside the supported Core subset returns a named error
-//! variant. Every unexpected child element — including non-`<formula>` children inside
-//! `<And>` or `<Or>` conditions or a conjunctive head — returns an error, and a **surplus
-//! child of a single-cardinality wrapper** (`<if>`, `<then>`, `<formula>`, `<object>`,
-//! `<instance>`, `<class>`, `<sub>`, `<sup>`, `<left>`, `<right>`, `<content>`, `<op>`,
-//! `<sentence>`, plus a `<declare>` carrying anything other than exactly one `<Var>`)
-//! returns `MalformedXml` rather than being silently dropped by a `.first()`-style read.
-//! This is a soundness property, not merely a diagnostic: dropping a second `<if>`
-//! conjunct would WEAKEN the rule body → over-derivation (sq-anuo9). Nothing within a
-//! wrapper is silently skipped or dropped, and — the twin class — a **duplicate
-//! single-cardinality wrapper under a parent** (two `<object>` under a `<Frame>`,
-//! `<instance>`/`<class>` under `<Member>`, `<sub>`/`<sup>` under a
-//! `<Subclass>`, `<left>`/`<right>` under an `<Equal>`, `<content>`/`<op>`/`<args>` under
-//! an `<External>` call, the `<formula>` under a `<Forall>`/`<Exists>`, or the `<items>`
-//! under a `<List>` term) is rejected via `unique_child` rather than first-wins-dropped by
-//! `child()` (sq-4l1fj, closing the
-//! residual class sq-anuo9's `only_child` left; the `<if>`/`<then>` subset was already
-//! guarded inline in `parse_implies`).
-//! **Exception:** multiple `<slot>` children under a `<Frame>` are VALID (RIF-Core
-//! multi-slot frames); they desugar to a per-slot conjunction rather than being rejected
-//! (sq-jsgyn). `<object>` remains single-cardinality under `<Frame>`.
-//!
-//! 1. `ImportError::ImportDirective` — any `Import` element (remote imports: fail-closed).
-//! 2. `ImportError::NonCoreElement { element, reason }` — non-Core dialect elements:
-//!    `Naf`, `Assert`, `Retract`, `Modify`, `Neg`, `NAF`, and PRD constructs.
-//! 3. `ImportError::UnknownExternal { iri }` — `External` calls with IRIs not in the
-//!    supported DTB builtin set. Includes deferred DTB builtins:
-//!    `pred:matches` (XSD-regex vs Rust-regex dialect gap), `func:numeric-integer-divide`
-//!    (truncation vs floor division), `func:numeric-mod` (dividend-sign vs divisor-sign),
-//!    guard predicates, list utilities (`func:get`, …), date/time builtins, and
-//!    `func:substring*` / `func:string-join` / `func:compare`.
-//! 4. `ImportError::NamedArgUniterm { name }` — named-argument uniterms (not in Core).
-//! 5. `ImportError::UnrecognizedElement { tag }` — XML elements not in the supported grammar.
-//! 6. `ImportError::MalformedXml(String)` — quick-xml parse errors or malformed structure.
-//! 7. `ImportError::ValidationFailed(RifError)` — documents that parse but fail
-//!    `Document::validate()` (range-restriction / builtin-safety invariant).
+//! Everything else is an [`ImportError`]. Nothing is skipped: a condition that is dropped
+//! would let a rule conclude too much. So an element with a child that it can't have, two
+//! elements where one is allowed, and a variable that nothing declares are all errors. So is
+//! a constant that names a predicate and is an individual as well.
 
-use crate::rif::{Atom, Builtin, Document, RifError, Rule, Term};
+use crate::rif::{relation_iri, Atom, Builtin, Condition, Document, RifError, Rule, Term};
 use quick_xml::events::Event;
 use quick_xml::name::ResolveResult;
 use quick_xml::reader::NsReader;
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashSet};
 
 // ---------------------------------------------------------------------------
 // Error type
@@ -227,6 +100,17 @@ pub enum ImportError {
     NamedArgUniterm {
         /// The named slot name that triggered this error.
         name: String,
+    },
+    /// A variable that no `<Forall>` or `<Exists>` around it declares.
+    UndeclaredVariable {
+        /// The name of the variable.
+        name: String,
+    },
+    /// A constant that is the name of a predicate in one place and an individual in another.
+    /// RIF gives each constant one context, for a document and all its imports together.
+    TwoContexts {
+        /// The constant.
+        constant: Term,
     },
     /// An unrecognized XML element that is not in the supported Core grammar, or an
     /// unexpected child element where only `<formula>` is permitted.
@@ -279,6 +163,12 @@ impl std::fmt::Display for ImportError {
                     name
                 )
             }
+            ImportError::UndeclaredVariable { name } => {
+                write!(f, "RIF/XML: nothing declares the variable ?{}", name)
+            }
+            ImportError::TwoContexts { constant } => {
+                write!(f, "RIF/XML: a predicate and an individual have the same name: {constant:?}")
+            }
             ImportError::UnrecognizedElement { tag } => {
                 write!(
                     f,
@@ -306,7 +196,7 @@ struct XmlNode {
     tag: String,
     /// Accumulated character data content. NOT globally trimmed — whitespace
     /// may be semantically significant (e.g. xsd:string lexical values).
-    /// Callers (primarily `parse_term`) apply per-type trimming.
+    /// [`constant`] trims it where the datatype says so.
     text: String,
     /// Attributes as `(local_key, value)` pairs.
     attrs: Vec<(String, String)>,
@@ -330,58 +220,39 @@ impl XmlNode {
         self.children.iter().filter(move |c| c.tag == tag)
     }
 
-    /// Return the UNIQUE child with the given tag, failing closed if the parent holds
-    /// **more than one**. RIF-XML single-cardinality wrappers appear at most once under
-    /// their parent — `<object>`/`<slot>` under `<Frame>`, `<instance>`/`<class>` under
-    /// `<Member>`, `<sub>`/`<sup>` under `<Subclass>`, `<left>`/`<right>` under `<Equal>`,
-    /// `<content>`/`<op>`/`<args>` under an `<External>` call, and the `<formula>` under a
-    /// `<Forall>`/`<Exists>`.
-    ///
-    /// The old `child()` (find-first) silently DROPPED the second wrapper on non-schema-valid
-    /// input: a dropped `<formula>` under a `<Forall>` loses a whole rule; a dropped `<object>`
-    /// changes the atom; a dropped `<slot>`/`<sup>`/`<right>` loses a conjunct. This is the
-    /// parent-level twin of `only_child` (which guards a wrapper's surplus grandchildren) and
-    /// mirrors the `<if>`/`<then>` duplicate guard already inlined in `parse_implies`; together
-    /// they keep the module's fail-closed "nothing is silently skipped or dropped" contract
-    /// airtight. `Ok(None)` is returned when the wrapper is ABSENT so each caller keeps its own
-    /// "missing" diagnostic. Conformant RIF-XML has at most one of each wrapper, so this rejects
-    /// only malformed input. `ctx` names the parent for the diagnostic. sq-4l1fj
-    fn unique_child(&self, tag: &str, ctx: &str) -> Result<Option<&XmlNode>, ImportError> {
-        // Iterate `self.children` directly (not via `children_named`, whose returned
-        // iterator borrows `tag`) so the returned `&XmlNode` binds to `&self`.
+    /// The child `tag`, of which there may be only one.
+    fn role(&self, tag: &str) -> Result<Option<&XmlNode>, ImportError> {
         let mut matching = self.children.iter().filter(|c| c.tag == tag);
         let first = matching.next();
         if matching.next().is_some() {
-            return Err(ImportError::MalformedXml(format!(
-                "{} has duplicate <{}> elements (expected exactly one)",
-                ctx, tag
-            )));
+            return Err(ImportError::MalformedXml(format!("<{}> has duplicate <{}> elements", self.tag, tag)));
         }
         Ok(first)
     }
 
-    /// Return this node's single element child, failing closed if it has zero **or
-    /// more than one**. RIF-XML single-cardinality wrappers — `<if>`, `<then>`,
-    /// `<formula>`, `<object>`, `<instance>`, `<class>`, `<sub>`, `<sup>`, `<left>`,
-    /// `<right>`, `<content>`, `<op>`, `<sentence>` — admit exactly one child element.
-    ///
-    /// The old `.children.first()` silently DROPPED surplus siblings on non-schema-valid
-    /// input: an `<if>` holding two condition children lost the second conjunct, which
-    /// WEAKENS the rule body → OVER-derivation (unsound); a `<then>`/`<formula>` holding
-    /// two head/term children lost the second → under-derivation. Enforcing exactly-one
-    /// here keeps the module's fail-closed "nothing is silently skipped or dropped"
-    /// contract honest. Conformant RIF-XML always has exactly one child in these
-    /// wrappers, so this rejects only malformed input. `ctx` names the wrapper for the
-    /// diagnostic. sq-anuo9
-    fn only_child(&self, ctx: &str) -> Result<&XmlNode, ImportError> {
+    /// The child `tag`, of which there has to be one.
+    fn required(&self, tag: &str) -> Result<&XmlNode, ImportError> {
+        self.role(tag)?
+            .ok_or_else(|| ImportError::MalformedXml(format!("<{}> is missing <{}>", self.tag, tag)))
+    }
+
+    /// The child of an element that holds exactly one.
+    fn only_child(&self) -> Result<&XmlNode, ImportError> {
         match self.children.as_slice() {
             [one] => Ok(one),
-            [] => Err(ImportError::MalformedXml(format!("{} has no child element", ctx))),
-            _ => Err(ImportError::MalformedXml(format!(
-                "{} must have exactly one child element (single-cardinality wrapper), found {}",
-                ctx,
-                self.children.len()
+            children => Err(ImportError::MalformedXml(format!(
+                "<{}> must have exactly one child element, found {}",
+                self.tag,
+                children.len()
             ))),
+        }
+    }
+
+    /// Refuses a child other than `tags`.
+    fn only_roles(&self, tags: &[&str]) -> Result<(), ImportError> {
+        match self.children.iter().find(|c| !tags.contains(&c.tag.as_str())) {
+            Some(other) => Err(unknown(&other.tag)),
+            None => Ok(()),
         }
     }
 }
@@ -396,8 +267,7 @@ const RIF_NS: &str = "http://www.w3.org/2007/rif#";
 /// Maximum element nesting depth accepted by [`parse_xml_tree`].
 ///
 /// The tree builder itself is iterative, but the interpretation that follows
-/// (`parse_condition` ↔ `parse_formula_child`, `expand_body`, the alpha-renaming
-/// passes, and the recursive `Drop` of the tree / `BodyCond`) recurses once per
+/// ([`Reader`] and the recursive `Drop` of the tree) recurses once per
 /// nesting level, so an adversarial document of deeply nested `<And>`/`<Or>`/
 /// `<Exists>` would overflow the stack and abort the process. Conformant RIF-Core
 /// documents nest a few dozen levels at most; anything deeper is refused
@@ -460,14 +330,34 @@ fn check_rif_namespace(ns: &ResolveResult<'_>, local: &str) -> Result<(), Import
 /// # Whitespace handling
 ///
 /// `trim_text` is NOT enabled globally — whitespace in `<Const>` string literals
-/// is semantically significant. Per-type trimming is applied in `parse_term`
-/// based on the XSD whitespace facet of each datatype.
+/// is semantically significant. [`constant`] trims by the datatype.
 fn parse_xml_tree(xml_bytes: &[u8]) -> Result<XmlNode, ImportError> {
     let mut reader = NsReader::from_reader(xml_bytes);
     // Do NOT set trim_text(true): whitespace in xsd:string Consts is preserved.
-    // parse_term applies per-type trimming (IRI/numeric → trim; string → preserve).
+    // `constant` trims by the datatype.
 
     let mut stack: Vec<XmlNode> = Vec::new();
+    let mut root = None;
+    // Puts a whole element into its parent.
+    let mut place = |stack: &mut Vec<XmlNode>, node: XmlNode| {
+        let node = finished(node)?;
+        match stack.last_mut() {
+            Some(parent) => parent.children.push(node),
+            None if root.is_none() => root = Some(node),
+            None => return Err(ImportError::MalformedXml(format!("<{}> comes after the root element", node.tag))),
+        }
+        Ok(())
+    };
+    // Adds text to the element that is open.
+    let write = |stack: &mut Vec<XmlNode>, text: &str| match stack.last_mut() {
+        Some(top) => {
+            // Preserve text exactly — do NOT trim here.
+            top.text.push_str(text);
+            Ok(())
+        }
+        None if blank(text) => Ok(()),
+        None => Err(ImportError::MalformedXml(format!("the text {text:?} is outside the root element"))),
+    };
 
     loop {
         let (ns, event) = reader
@@ -492,33 +382,16 @@ fn parse_xml_tree(xml_bytes: &[u8]) -> Result<XmlNode, ImportError> {
                 check_rif_namespace(&ns, &local)?;
                 let attrs = read_attrs(&e)?;
                 let node = XmlNode { tag: local, text: String::new(), attrs, children: Vec::new() };
-                if let Some(parent) = stack.last_mut() {
-                    parent.children.push(node);
-                } else {
-                    // Root self-closing element — wrap and return.
-                    return Ok(node);
-                }
+                place(&mut stack, node)?;
             }
             Event::Text(t) => {
-                let s = t.decode().map_err(|e| ImportError::MalformedXml(format!("{}", e)));
-                if let Some(top) = stack.last_mut() {
-                    // Preserve text exactly — do NOT trim here.
-                    // parse_term applies per-type trimming (IRI → trim; xsd:string → preserve).
-                    top.text.push_str(&s?);
-                }
+                let text = t.decode().map_err(|e| ImportError::MalformedXml(format!("{}", e)))?;
+                write(&mut stack, &text)?;
             }
-            Event::CData(t) => {
-                if let Some(top) = stack.last_mut() {
-                    top.text.push_str(&String::from_utf8_lossy(&t));
-                }
-            }
+            Event::CData(t) => write(&mut stack, &String::from_utf8_lossy(&t))?,
             Event::End(_) => {
                 if let Some(node) = stack.pop() {
-                    if stack.is_empty() {
-                        return Ok(node);
-                    }
-                    let parent = stack.last_mut().unwrap();
-                    parent.children.push(node);
+                    place(&mut stack, node)?;
                 }
             }
             // Entity references (&amp;, &lt;, &#x26;, &#38;, etc.) are surfaced as
@@ -529,10 +402,7 @@ fn parse_xml_tree(xml_bytes: &[u8]) -> Result<XmlNode, ImportError> {
             Event::GeneralRef(r) => {
                 let name =
                     r.decode().map_err(|e| ImportError::MalformedXml(format!("{}", e)))?;
-                let resolved = resolve_xml_entity(&name)?;
-                if let Some(top) = stack.last_mut() {
-                    top.text.push_str(&resolved);
-                }
+                write(&mut stack, &resolve_xml_entity(&name)?)?;
             }
             Event::Eof => {
                 break;
@@ -542,7 +412,47 @@ fn parse_xml_tree(xml_bytes: &[u8]) -> Result<XmlNode, ImportError> {
         }
     }
 
-    Err(ImportError::MalformedXml("unexpected end of document".to_string()))
+    root.filter(|_| stack.is_empty())
+        .ok_or_else(|| ImportError::MalformedXml("unexpected end of document".to_string()))
+}
+
+/// Whether `text` is only the white space of XML.
+fn blank(text: &str) -> bool {
+    text.chars().all(|c| matches!(c, ' ' | '\t' | '\r' | '\n'))
+}
+
+/// Checks a whole element: its annotation, and that it has no text beside elements or in a
+/// place where RIF has none.
+fn finished(node: XmlNode) -> Result<XmlNode, ImportError> {
+    let node = without_annotation(node)?;
+    let holds_text = ["Const", "Var", "Name", "location", "profile"].contains(&node.tag.as_str());
+    if !blank(&node.text) && !(holds_text && node.children.is_empty()) {
+        return Err(ImportError::MalformedXml(format!("<{}> can't hold the text {:?}", node.tag, node.text)));
+    }
+    Ok(node)
+}
+
+/// Checks the annotation at the start of an element, `<id>` and `<meta>`, and takes it away.
+/// Only the elements for formulas, terms and documents have one; their names start with a
+/// capital letter.
+fn without_annotation(mut node: XmlNode) -> Result<XmlNode, ImportError> {
+    if !node.tag.starts_with(|c: char| c.is_ascii_uppercase()) {
+        return Ok(node);
+    }
+    if node.children.first().is_some_and(|c| c.tag == "id") {
+        iri_in(&node.children.remove(0))?;
+    }
+    if node.children.first().is_some_and(|c| c.tag == "meta") {
+        let meta = node.children.remove(0);
+        let facts = meta.only_child()?;
+        let frames = |all: &Vec<Atom>| all.iter().all(|a| matches!(a, Atom::Frame { .. }));
+        if !matches!(facts.tag.as_str(), "Frame" | "And")
+            || !Reader::default().condition(facts)?.iter().all(frames)
+        {
+            return Err(ImportError::MalformedXml("<meta> may only hold frames".to_string()));
+        }
+    }
+    Ok(node)
 }
 
 fn local_name_str(bytes: &[u8]) -> String {
@@ -599,10 +509,11 @@ fn read_attrs(e: &quick_xml::events::BytesStart<'_>) -> Result<Vec<(String, Stri
         // RIF/XML attributes (`type`, `ordered`, ...) are unqualified. A prefixed
         // attribute (`x:type`) is in some other namespace and a namespace
         // declaration is not content, so neither may be read by its local name.
-        if a.key.prefix().is_some() || a.key.as_ref() == b"xmlns" {
-            continue;
-        }
-        let key = local_name_str(a.key.local_name().as_ref());
+        let key = match a.key.as_ref() {
+            b"xml:lang" => "xml:lang".to_string(),
+            _ if a.key.prefix().is_some() || a.key.as_ref() == b"xmlns" => continue,
+            _ => local_name_str(a.key.local_name().as_ref()),
+        };
         // Unescape the attribute value so that e.g. `type="http://ex/?a=1&amp;b=2"`
         // produces `"http://ex/?a=1&b=2"` rather than the literal `"&amp;"` text.
         // quick_xml::escape::unescape resolves the five predefined XML entities +
@@ -634,1376 +545,484 @@ const NON_CORE_TAGS: &[(&str, &str)] = &[
     ("Act", "PRD Act block is not in RIF-Core"),
 ];
 
-fn check_non_core(tag: &str) -> Result<(), ImportError> {
-    for &(t, reason) in NON_CORE_TAGS {
-        if tag == t {
-            return Err(ImportError::NonCoreElement {
-                element: tag.to_string(),
-                reason: reason.to_string(),
-            });
+/// The error for an element that can't stand where it does.
+fn unknown(tag: &str) -> ImportError {
+    match NON_CORE_TAGS.iter().find(|(t, _)| *t == tag) {
+        Some((element, reason)) => {
+            ImportError::NonCoreElement { element: element.to_string(), reason: reason.to_string() }
         }
+        None => ImportError::UnrecognizedElement { tag: tag.to_string() },
     }
-    Ok(())
 }
 
 // ---------------------------------------------------------------------------
-// Builtin IRI mapping
+// Terms
 // ---------------------------------------------------------------------------
 
-const FUNC: &str = "http://www.w3.org/2007/rif-builtin-function#";
-const PRED: &str = "http://www.w3.org/2007/rif-builtin-predicate#";
+/// The `type` of a `<Const>` that holds an IRI.
+const RIF_IRI: &str = "http://www.w3.org/2007/rif#iri";
 
-/// Map a DTB builtin IRI to a `Builtin` variant, or return `ImportError::UnknownExternal`.
-fn iri_to_builtin(iri: &str) -> Result<Builtin, ImportError> {
-    // Numeric functions
-    if iri == concat_strs(FUNC, "numeric-add") {
-        return Ok(Builtin::NumericAdd);
-    }
-    if iri == concat_strs(FUNC, "numeric-subtract") {
-        return Ok(Builtin::NumericSubtract);
-    }
-    if iri == concat_strs(FUNC, "numeric-multiply") {
-        return Ok(Builtin::NumericMultiply);
-    }
-    if iri == concat_strs(FUNC, "numeric-divide") {
-        return Ok(Builtin::NumericDivide);
-    }
-    // String functions
-    if iri == concat_strs(FUNC, "upper-case") {
-        return Ok(Builtin::StringUpperCase);
-    }
-    if iri == concat_strs(FUNC, "lower-case") {
-        return Ok(Builtin::StringLowerCase);
-    }
-    if iri == concat_strs(FUNC, "encode-for-uri") {
-        return Ok(Builtin::StringEncodeForUri);
-    }
-    if iri == concat_strs(FUNC, "concat") {
-        return Ok(Builtin::StringConcat);
-    }
-    if iri == concat_strs(FUNC, "string-length") {
-        return Ok(Builtin::StringLength);
-    }
-    // List functions
-    if iri == concat_strs(FUNC, "concatenate") {
-        return Ok(Builtin::ListConcatenate);
-    }
-    // Fix-4: func:count (list-member count) → Builtin::ListLength.
-    // The downstream lowering (list:length) IS implemented; the importer was wrongly
-    // rejecting this IRI as UnknownExternal (Opus adversarial-verify finding).
-    if iri == concat_strs(FUNC, "count") {
-        return Ok(Builtin::ListLength);
-    }
-    // Numeric predicates
-    if iri == concat_strs(PRED, "numeric-equal") {
-        return Ok(Builtin::NumericEqual);
-    }
-    if iri == concat_strs(PRED, "numeric-not-equal") {
-        return Ok(Builtin::NumericNotEqual);
-    }
-    if iri == concat_strs(PRED, "numeric-less-than") {
-        return Ok(Builtin::NumericLessThan);
-    }
-    if iri == concat_strs(PRED, "numeric-greater-than") {
-        return Ok(Builtin::NumericGreaterThan);
-    }
-    if iri == concat_strs(PRED, "numeric-not-less-than") {
-        return Ok(Builtin::NumericNotLessThan);
-    }
-    if iri == concat_strs(PRED, "numeric-not-greater-than") {
-        return Ok(Builtin::NumericNotGreaterThan);
-    }
-    // String predicates
-    if iri == concat_strs(PRED, "contains") {
-        return Ok(Builtin::StringContains);
-    }
-    if iri == concat_strs(PRED, "starts-with") {
-        return Ok(Builtin::StringStartsWith);
-    }
-    if iri == concat_strs(PRED, "ends-with") {
-        return Ok(Builtin::StringEndsWith);
-    }
-    // List predicates
-    if iri == concat_strs(PRED, "list-contains") {
-        return Ok(Builtin::ListContains);
-    }
-    // Deferred / unknown → fail closed
-    Err(ImportError::UnknownExternal { iri: iri.to_string() })
+/// Whether white space around a written form is no part of it: in every datatype of XML
+/// Schema except the two that keep it.
+fn collapses(datatype: &str) -> bool {
+    datatype
+        .strip_prefix("http://www.w3.org/2001/XMLSchema#")
+        .is_some_and(|name| !matches!(name, "string" | "normalizedString"))
 }
 
-/// Const-friendly string concatenation for use in match arms.
-fn concat_strs(a: &str, b: &str) -> String {
-    format!("{}{}", a, b)
+fn constant(node: &XmlNode) -> Result<Term, ImportError> {
+    node.only_roles(&[])?;
+    if node.attr("xml:lang").is_some() {
+        // A string with a language is written `abc@en`, of type `rdf:PlainLiteral`.
+        return Err(ImportError::MalformedXml("<Const> with an xml:lang attribute".to_string()));
+    }
+    let text = &node.text;
+    Ok(match node.attr("type").unwrap_or("") {
+        RIF_IRI => Term::Iri(text.trim().to_string()),
+        // Without a type the constant is a string.
+        "" => Term::string(text),
+        datatype if collapses(datatype) => {
+            Term::Lit { lex: text.trim().to_string(), datatype: datatype.to_string() }
+        }
+        datatype => Term::Lit { lex: text.clone(), datatype: datatype.to_string() },
+    })
+}
+
+fn variable(node: &XmlNode) -> Result<&str, ImportError> {
+    node.only_roles(&[])?;
+    Ok(node.text.trim())
+}
+
+/// The one `<Const>` in `wrapper`, which has to be an IRI.
+fn iri_in(wrapper: &XmlNode) -> Result<String, ImportError> {
+    let inner = wrapper.only_child()?;
+    match (inner.tag.as_str(), constant(inner)) {
+        ("Const", Ok(Term::Iri(iri))) => Ok(iri),
+        _ => Err(ImportError::MalformedXml(format!("<{}> does not hold an IRI", wrapper.tag))),
+    }
 }
 
 // ---------------------------------------------------------------------------
-// XSD whitespace-facet helper
+// Rules
 // ---------------------------------------------------------------------------
 
-/// Returns `true` for XSD types whose whitespace facet is `collapse`
-/// (leading/trailing/internal whitespace is not semantically significant in their
-/// lexical space). For these types, `parse_term` trims the text value.
-///
-/// - `rif:iri` is handled separately upstream (→ `Term::Iri`, always trimmed).
-/// - `xsd:string` and all string-derived types NOT listed here are **not** collapse
-///   types — their lexical whitespace is preserved.
-///
-/// Per XSD Datatype specification (§4.3.6 whitespace): numeric, boolean, date/time,
-/// `anyURI` use collapse; string uses preserve.
-fn is_whitespace_collapse_type(ty: &str) -> bool {
-    let prefix = "http://www.w3.org/2001/XMLSchema#";
-    if !ty.starts_with(prefix) {
-        return false;
-    }
-    let local = &ty[prefix.len()..];
-    matches!(
-        local,
-        "integer"
-            | "decimal"
-            | "float"
-            | "double"
-            | "nonNegativeInteger"
-            | "positiveInteger"
-            | "negativeInteger"
-            | "nonPositiveInteger"
-            | "long"
-            | "int"
-            | "short"
-            | "byte"
-            | "unsignedLong"
-            | "unsignedInt"
-            | "unsignedShort"
-            | "unsignedByte"
-            | "boolean"
-            | "date"
-            | "dateTime"
-            | "time"
-            | "anyURI"
-            | "duration"
-    )
+/// Reads one rule or condition.
+#[derive(Default)]
+struct Reader {
+    /// The quantified variables around the current element, the innermost last, each with
+    /// its name in the rule.
+    scope: Vec<(String, String)>,
+    /// Every name of a variable in the rule.
+    taken: BTreeSet<String>,
+    fresh: u32,
 }
 
-// ---------------------------------------------------------------------------
-// Term parsing
-// ---------------------------------------------------------------------------
-
-/// The `rif:iri` type attribute value in `<Const type="…">`.
-const RIF_IRI_TYPE: &str = "http://www.w3.org/2007/rif#iri";
-
-/// The `rif:local` type attribute value in `<Const type="…">`.
-///
-/// RIF **local constants** are document-scoped: two `rif:local` constants with the
-/// same name in DIFFERENT documents denote DISTINCT individuals (they share no
-/// cross-document identity). This is a semantic property the current importer cannot
-/// faithfully represent — the `Term::Lit` representation makes them structurally
-/// equal across documents, which would cause a `NegativeEntailmentTest` to
-/// incorrectly report the non-conclusion as "entailed" (the `Local_Constant` W3C
-/// test demonstrates this exactly). We therefore reject `rif:local` constants
-/// fail-closed rather than silently mis-importing them. sq-n7y15
-const RIF_LOCAL_TYPE: &str = "http://www.w3.org/2007/rif#local";
-
-/// Parse a `<Const>` or `<Var>` node into a `Term`.
-///
-/// # Whitespace handling (Fix-3)
-///
-/// - `rif:iri` Consts: trim (IRIs never contain meaningful leading/trailing whitespace).
-/// - `xsd:string` Consts (empty `type` attr or explicit `xsd:string`) and all other
-///   non-collapse-type literals: **preserve exact whitespace** (semantically significant
-///   in lexical value space).
-/// - Known XSD collapse types (numeric, boolean, date/time, anyURI): trim.
-/// - `<Var>` text: trim (variable names do not contain meaningful whitespace).
-fn parse_term(node: &XmlNode) -> Result<Term, ImportError> {
-    match node.tag.as_str() {
-        "Const" => {
-            let ty = node.attr("type").unwrap_or("");
-            if ty == RIF_LOCAL_TYPE {
-                // rif:local constants are document-scoped: the same name in two different
-                // documents denotes two DISTINCT individuals. The Term::Lit representation
-                // would make them structurally equal across documents — a soundness hazard
-                // (a NegativeEntailmentTest with a rif:local non-conclusion would
-                // incorrectly report the non-conclusion as entailed). Reject fail-closed.
-                // sq-n7y15
-                return Err(ImportError::UnrecognizedElement {
-                    tag: "Const(rif:local) — local constants are document-scoped; \
-                          cross-document identity cannot be faithfully represented \
-                          (fail-closed, not silently mis-imported)"
-                        .to_string(),
-                });
+impl Reader {
+    fn new(node: &XmlNode) -> Self {
+        fn names(node: &XmlNode, out: &mut BTreeSet<String>) {
+            if node.tag == "Var" {
+                out.insert(node.text.trim().to_string());
             }
-            if ty == RIF_IRI_TYPE {
-                // IRI: XSD whitespace-collapse; trim for safety.
-                Ok(Term::Iri(node.text.trim().to_string()))
-            } else if ty.is_empty() {
-                // No type attribute → plain xsd:string; preserve whitespace exactly.
-                Ok(Term::Lit {
-                    lex: node.text.clone(),
-                    datatype: "http://www.w3.org/2001/XMLSchema#string".to_string(),
-                })
-            } else if is_whitespace_collapse_type(ty) {
-                // Known XSD collapse types: trim.
-                Ok(Term::Lit { lex: node.text.trim().to_string(), datatype: ty.to_string() })
-            } else {
-                // All other types (including explicit xsd:string and unrecognized types):
-                // preserve exact whitespace — the lexical form belongs to the value space
-                // of the declared datatype, which may be whitespace-sensitive.
-                Ok(Term::Lit { lex: node.text.clone(), datatype: ty.to_string() })
-            }
+            node.children.iter().for_each(|c| names(c, out));
         }
-        "Var" => {
-            // Variable names are whitespace-insensitive; trim surrounding whitespace
-            // that may appear from XML indentation.
-            Ok(Term::Var(node.text.trim().to_string()))
-        }
-        "List" => {
-            // <List><items><...term...><...term...></items></List>
-            // Fail-closed on a DUPLICATE <items> wrapper (sq-4l1fj): the same
-            // single-cardinality-wrapper class — first-wins would silently drop a
-            // second <items>, changing the list term.
-            let items_node = node.unique_child("items", "List")?;
-            let items = match items_node {
-                Some(items) => items
-                    .children
-                    .iter()
-                    .map(parse_term)
-                    .collect::<Result<Vec<_>, _>>()?,
-                None => Vec::new(),
-            };
-            Ok(Term::List(items))
-        }
-        other => {
-            check_non_core(other)?;
-            Err(ImportError::UnrecognizedElement { tag: other.to_string() })
-        }
+        let mut reader = Reader::default();
+        names(node, &mut reader.taken);
+        reader
     }
-}
 
-// ---------------------------------------------------------------------------
-// Body condition intermediate representation
-// ---------------------------------------------------------------------------
-
-/// Intermediate representation for a body condition parsed from RIF/XML.
-/// Converted to `Vec<Vec<Atom>>` (list of disjuncts, each a conjunction) by
-/// `expand_body` after `alpha_rename_cond` has processed all `Exists` nodes.
-enum BodyCond {
-    Atom(Atom),
-    And(Vec<BodyCond>),
-    Or(Vec<BodyCond>),
-    /// Exists(declared_var_names, sub_condition).
-    ///
-    /// The declared vars are alpha-renamed to fresh names by `alpha_rename_cond`
-    /// (which simultaneously drops this wrapper). The `expand_body` Exists arm is
-    /// a safe fallback but should not be reached in the normal import path.
-    Exists(Vec<String>, Box<BodyCond>),
-}
-
-/// Expand `BodyCond` into a list of disjuncts (each disjunct is a conjunction of atoms).
-/// Or-split (Lloyd–Topor) and Exists-flatten are applied here.
-///
-/// In the normal import path `alpha_rename_cond` is called before `expand_body`, so
-/// all `Exists` wrappers have already been dropped and their declared vars renamed.
-/// The `Exists` arm below is a safe fallback used by mutation-check tests that call
-/// `expand_body` without prior renaming to demonstrate the variable-capture behaviour
-/// that alpha-renaming fixes.
-fn expand_body(cond: BodyCond) -> Vec<Vec<Atom>> {
-    match cond {
-        BodyCond::Atom(a) => vec![vec![a]],
-        BodyCond::And(conds) => {
-            // Cross-product of all sub-disjuncts.
-            let mut result: Vec<Vec<Atom>> = vec![vec![]];
-            for sub in conds {
-                let sub_disj = expand_body(sub);
-                result = cross_product(result, sub_disj);
-            }
-            result
-        }
-        BodyCond::Or(conds) => {
-            // Union: each disjunct becomes a separate rule body.
-            conds.into_iter().flat_map(expand_body).collect()
-        }
-        BodyCond::Exists(_, sub) => {
-            // Fallback flatten (alpha_rename_cond should have removed this wrapper).
-            expand_body(*sub)
-        }
+    /// The names in the `<declare>` children of a quantifier.
+    fn declared(node: &XmlNode) -> Result<Vec<String>, ImportError> {
+        node.only_roles(&["declare", "formula"])?;
+        node.children_named("declare")
+            .map(|d| match d.children.as_slice() {
+                [var] if var.tag == "Var" => variable(var).map(str::to_string),
+                _ => Err(ImportError::MalformedXml(format!(
+                    "<declare> in <{}> must hold exactly one <Var>, found {} elements",
+                    node.tag,
+                    d.children.len()
+                ))),
+            })
+            .collect()
     }
-}
 
-fn cross_product(a: Vec<Vec<Atom>>, b: Vec<Vec<Atom>>) -> Vec<Vec<Atom>> {
-    let mut result = Vec::with_capacity(a.len() * b.len().max(1));
-    for da in &a {
-        for db in &b {
-            let mut combined = da.clone();
-            combined.extend_from_slice(db);
-            result.push(combined);
-        }
-    }
-    if result.is_empty() {
-        a
-    } else {
-        result
-    }
-}
-
-// ---------------------------------------------------------------------------
-// Alpha-renaming (Fix-1: variable capture)
-// ---------------------------------------------------------------------------
-
-/// Collect all variable names occurring in a `BodyCond` tree (including those
-/// declared in `Exists` nodes) into `out`.
-fn collect_vars_in_cond(cond: &BodyCond, out: &mut BTreeSet<String>) {
-    match cond {
-        BodyCond::Atom(a) => collect_vars_in_atom(a, out),
-        BodyCond::And(subs) | BodyCond::Or(subs) => {
-            for s in subs {
-                collect_vars_in_cond(s, out);
-            }
-        }
-        BodyCond::Exists(declared_vars, sub) => {
-            for v in declared_vars {
-                out.insert(v.clone());
-            }
-            collect_vars_in_cond(sub, out);
-        }
-    }
-}
-
-fn collect_vars_in_atom(a: &Atom, out: &mut BTreeSet<String>) {
-    match a {
-        Atom::Frame { obj, pred, val } => {
-            collect_var_in_term(obj, out);
-            collect_var_in_term(pred, out);
-            collect_var_in_term(val, out);
-        }
-        Atom::Member { obj, class } => {
-            collect_var_in_term(obj, out);
-            collect_var_in_term(class, out);
-        }
-        Atom::Subclass { sub, sup } => {
-            collect_var_in_term(sub, out);
-            collect_var_in_term(sup, out);
-        }
-        Atom::Equal { left, right } => {
-            collect_var_in_term(left, out);
-            collect_var_in_term(right, out);
-        }
-        Atom::Builtin { args, .. } => {
-            for t in args {
-                collect_var_in_term(t, out);
+    fn fresh_name(&mut self) -> String {
+        loop {
+            let name = format!("__ex{}", self.fresh);
+            self.fresh += 1;
+            if self.taken.insert(name.clone()) {
+                return name;
             }
         }
     }
-}
 
-fn collect_var_in_term(t: &Term, out: &mut BTreeSet<String>) {
-    match t {
-        Term::Var(v) => {
-            out.insert(v.clone());
-        }
-        Term::List(items) => {
-            for item in items {
-                collect_var_in_term(item, out);
-            }
-        }
-        _ => {}
-    }
-}
-
-/// Generate a fresh variable name not already in `universe`.
-///
-/// Names are drawn from the reserved `__ex{N}` namespace. The counter is
-/// incremented past any names already in `universe` (so if a user document
-/// improbably uses `__ex0`, we skip to `__ex1`).
-fn fresh_name(counter: &mut u32, universe: &BTreeSet<String>) -> String {
-    loop {
-        let name = format!("__ex{}", counter);
-        *counter += 1;
-        if !universe.contains(&name) {
-            return name;
-        }
-    }
-}
-
-/// Apply a variable substitution to a `Term`.
-fn sub_term(t: Term, map: &HashMap<String, String>) -> Term {
-    match t {
-        Term::Var(v) => {
-            if let Some(fresh) = map.get(&v) {
-                Term::Var(fresh.clone())
-            } else {
-                Term::Var(v)
-            }
-        }
-        Term::List(items) => Term::List(items.into_iter().map(|i| sub_term(i, map)).collect()),
-        other => other,
-    }
-}
-
-/// Apply a variable substitution to an `Atom`.
-fn substitute_in_atom(a: Atom, map: &HashMap<String, String>) -> Atom {
-    match a {
-        Atom::Frame { obj, pred, val } => Atom::Frame {
-            obj: sub_term(obj, map),
-            pred: sub_term(pred, map),
-            val: sub_term(val, map),
-        },
-        Atom::Member { obj, class } => Atom::Member {
-            obj: sub_term(obj, map),
-            class: sub_term(class, map),
-        },
-        Atom::Subclass { sub, sup } => Atom::Subclass {
-            sub: sub_term(sub, map),
-            sup: sub_term(sup, map),
-        },
-        Atom::Equal { left, right } => Atom::Equal {
-            left: sub_term(left, map),
-            right: sub_term(right, map),
-        },
-        Atom::Builtin { op, args } => Atom::Builtin {
-            op,
-            args: args.into_iter().map(|t| sub_term(t, map)).collect(),
-        },
-    }
-}
-
-/// Apply a variable substitution to a `BodyCond` tree.
-fn substitute_in_cond(cond: BodyCond, map: &HashMap<String, String>) -> BodyCond {
-    match cond {
-        BodyCond::Atom(a) => BodyCond::Atom(substitute_in_atom(a, map)),
-        BodyCond::And(subs) => {
-            BodyCond::And(subs.into_iter().map(|s| substitute_in_cond(s, map)).collect())
-        }
-        BodyCond::Or(subs) => {
-            BodyCond::Or(subs.into_iter().map(|s| substitute_in_cond(s, map)).collect())
-        }
-        BodyCond::Exists(vars, sub) => {
-            // Defensive: substitute through any Exists nodes not yet processed.
-            // In the normal alpha_rename_cond path (innermost-first), inner Exists
-            // have already been replaced by their renamed subs — this arm is only
-            // reached in unusual calling sequences.
-            BodyCond::Exists(vars, Box::new(substitute_in_cond(*sub, map)))
-        }
-    }
-}
-
-/// Alpha-rename all `Exists`-declared variables to globally fresh names.
-///
-/// # Scope discipline — innermost binder wins
-///
-/// Processing is innermost-first (DFS pre-order on sub-conditions before the
-/// enclosing `Exists`). By the time an outer `Exists` generates its substitution,
-/// every inner `Exists` has already renamed its own vars to fresh names, so the
-/// outer map finds no occurrences of inner vars — the innermost binder wins.
-///
-/// # Exists wrapper removal
-///
-/// Each `Exists` arm returns the **renamed sub-condition WITHOUT the `Exists`
-/// wrapper** — the renaming simultaneously performs the Exists-flatten step.
-/// After this call the returned `BodyCond` tree contains no `Exists` nodes.
-///
-/// # Arguments
-///
-/// * `counter` — monotonically incremented across all `Exists` nodes in the
-///   rule; ensures global freshness even across sibling `Exists` nodes.
-/// * `universe` — the complete set of already-known names; extended with each
-///   generated fresh name so siblings cannot collide with earlier siblings.
-fn alpha_rename_cond(
-    cond: BodyCond,
-    counter: &mut u32,
-    universe: &mut BTreeSet<String>,
-) -> BodyCond {
-    match cond {
-        BodyCond::Atom(a) => BodyCond::Atom(a),
-        BodyCond::And(subs) => BodyCond::And(
-            subs.into_iter()
-                .map(|s| alpha_rename_cond(s, counter, universe))
-                .collect(),
-        ),
-        BodyCond::Or(subs) => BodyCond::Or(
-            subs.into_iter()
-                .map(|s| alpha_rename_cond(s, counter, universe))
-                .collect(),
-        ),
-        BodyCond::Exists(declared_vars, sub) => {
-            // Step 1: rename any nested Exists first (innermost-first).
-            let renamed_sub = alpha_rename_cond(*sub, counter, universe);
-            // Step 2: build a substitution map — each declared var → a fresh name.
-            let mut map: HashMap<String, String> = HashMap::new();
-            for var in &declared_vars {
-                let fresh = fresh_name(counter, universe);
-                universe.insert(fresh.clone());
-                map.insert(var.clone(), fresh);
-            }
-            // Step 3: apply the substitution to the (already innermost-renamed) sub.
-            // The Exists wrapper is dropped here — this IS the flatten step.
-            substitute_in_cond(renamed_sub, &map)
-        }
-    }
-}
-
-// ---------------------------------------------------------------------------
-// Atom parsing
-// ---------------------------------------------------------------------------
-
-/// Parse an element that should be a positive atom (or atoms — a multi-slot Frame
-/// desugars into N atoms). Returns the desugared list of atoms.
-///
-/// Multi-slot Frame desugaring (sq-jsgyn): a `<Frame>` with N `<slot>` children
-/// `obj[p1->v1 p2->v2 …]` returns N `Atom::Frame` values — one per slot. All
-/// other atom types are always single, so their list is a singleton. See
-/// `parse_frame_atoms` for the per-slot logic and fail-closed invariants.
-fn parse_positive_atoms(node: &XmlNode) -> Result<Vec<Atom>, ImportError> {
-    match node.tag.as_str() {
-        // Multi-slot Frame: returns one Atom per slot (sq-jsgyn).
-        "Frame" => parse_frame_atoms(node),
-        "Member" => Ok(vec![parse_member(node)?]),
-        "Subclass" => Ok(vec![parse_subclass(node)?]),
-        "Equal" => Ok(vec![parse_equal(node)?]),
-        // sq-n7y15 — positional predicate Atom: Atom(op args...) import.
-        "Atom" => Ok(vec![parse_positional_atom(node)?]),
-        other => {
-            check_non_core(other)?;
-            Err(ImportError::UnrecognizedElement { tag: other.to_string() })
-        }
-    }
-}
-
-/// Parse a bare positional `<Atom>` — a RIF-Core n-ary predicate call `P(arg1, arg2, …)`.
-///
-/// ## RIF-Core XML structure
-///
-/// ```xml
-/// <Atom>
-///   <op><Const type="http://www.w3.org/2007/rif#iri">http://ex/P</Const></op>
-///   <args ordered="yes">
-///     <Const type="http://www.w3.org/2007/rif#iri">http://ex/a</Const>
-///     <Var>x</Var>
-///   </args>
-/// </Atom>
-/// ```
-///
-/// ## Soundly supported arities → existing `Atom` variants (scope: rif_xml only)
-///
-/// The RIF-Core internal model (`rif.rs`) has no first-class n-ary predicate variant.
-/// This function maps positional atoms to the semantically equivalent **existing** variants:
-///
-/// | Arity | Positional form | Mapped to | RIF-Core equivalence |
-/// |-------|-----------------|-----------|----------------------|
-/// | **2** | `P(arg1, arg2)` | `Atom::Frame { obj: arg1, pred: P, val: arg2 }` | Binary predicate = frame atom `arg1[P -> arg2]` (RIF-Core §2.3) |
-/// | **1** | `C(arg1)` | `Atom::Member { obj: arg1, class: C }` | Unary predicate = membership `arg1 # C` |
-///
-/// Arities **0** and **3+** are rejected fail-closed: there is no semantically equivalent
-/// existing atom form, so importing them silently into a wrong shape would be unsound.
-/// A non-IRI operator is similarly rejected.
-///
-/// ## Fail-closed invariant
-///
-/// Any positional atom that cannot be soundly mapped to an existing variant is rejected
-/// with a clear `ImportError` — never silently imported with altered semantics.
-/// sq-n7y15
-fn parse_positional_atom(node: &XmlNode) -> Result<Atom, ImportError> {
-    // <op> is a single-cardinality wrapper: fail-closed on duplicates (sq-4l1fj).
-    let op_node = node.unique_child("op", "positional Atom")?.ok_or_else(|| {
-        ImportError::MalformedXml("positional <Atom> missing <op>".to_string())
-    })?;
-    // The <op> child must be exactly one <Const> carrying the predicate IRI.
-    let op_const = op_node.only_child("positional Atom <op>")?;
-    if op_const.tag != "Const" {
-        return Err(ImportError::MalformedXml(format!(
-            "positional Atom <op> child must be <Const>, found <{}>",
-            op_const.tag
-        )));
-    }
-    // The predicate IRI — parsed by parse_term so the type attribute is validated.
-    let pred_term = parse_term(op_const)?;
-    let pred_iri = match &pred_term {
-        Term::Iri(iri) => iri.clone(),
-        _ => {
-            return Err(ImportError::MalformedXml(
-                "positional Atom operator must be an IRI-typed Const (rif:iri); \
-                 non-IRI operators are not supported (fail-closed)"
-                    .to_string(),
-            ));
-        }
-    };
-
-    // <args> is a single-cardinality wrapper: fail-closed on duplicates (sq-4l1fj).
-    let args: Vec<Term> = match node.unique_child("args", "positional Atom")? {
-        Some(args_node) => args_node
-            .children
-            .iter()
-            .map(parse_term)
-            .collect::<Result<Vec<_>, _>>()?,
-        None => Vec::new(),
-    };
-
-    // Named-argument check: the <args> form is positional-only; a named-arg slot would
-    // use a different XML structure (bead-scope does not include named-arg Atoms since
-    // those are rejected at the Frame/<slot>/<Name> level). Guard defensively.
-    if node.child("slot").is_some() {
-        let name = node
-            .child("slot")
-            .and_then(|s| s.child("Name"))
-            .and_then(|n| n.children.first())
-            .map(|n| n.text.clone())
-            .unwrap_or_default();
-        return Err(ImportError::NamedArgUniterm { name });
-    }
-
-    // Map arity → semantically equivalent existing Atom variant.
-    // Fail-closed on unsupported arities — never silently mis-import.
-    match args.as_slice() {
-        // Arity 1: unary predicate C(arg1) ≡ arg1 # C (membership). sq-n7y15
-        [arg1] => Ok(Atom::Member {
-            obj: arg1.clone(),
-            class: Term::Iri(pred_iri),
-        }),
-        // Arity 2: binary predicate P(arg1, arg2) ≡ arg1[P -> arg2] (frame). sq-n7y15
-        [arg1, arg2] => Ok(Atom::Frame {
-            obj: arg1.clone(),
-            pred: Term::Iri(pred_iri),
-            val: arg2.clone(),
-        }),
-        // Arity 0 or 3+: no sound mapping in the existing Core model — reject fail-closed.
-        _ => Err(ImportError::UnrecognizedElement {
-            tag: format!(
-                "Atom (positional, arity {}) — only arity-1 and arity-2 \
-                 positional atoms are supported (arity-1 maps to membership, \
-                 arity-2 maps to frame); arity-{} has no sound mapping in \
-                 the Core model (fail-closed)",
-                args.len(),
-                args.len()
-            ),
-        }),
-    }
-}
-
-/// Parse a `<Frame>` node into one `Atom::Frame` per `<slot>` child, desugaring
-/// a multi-slot frame `obj[p1->v1 p2->v2 …]` into the conjunction of single-slot
-/// frames `[obj[p1->v1], obj[p2->v2], …]`.
-///
-/// # RIF-Core §2.3 semantics
-///
-/// Under RIF-Core, `obj[p1->v1 p2->v2]` is syntactic sugar for the conjunction
-/// `obj[p1->v1] And obj[p2->v2]`. Each per-slot atom is a first-class `Atom::Frame`
-/// in the `rif::Document` model. The desugaring is sound and semantically equivalent
-/// to N single-slot frames.
-///
-/// # Fail-closed invariants (sq-jsgyn)
-///
-/// - **Zero `<slot>` children** → `MalformedXml` (a Frame must carry at least one slot).
-/// - **Duplicate `<object>`** → `MalformedXml` (single-cardinality; sq-4l1fj unchanged).
-/// - **Missing `<object>`** → `MalformedXml`.
-/// - **Named-argument slot** (`<slot><Name>…</Name>…</slot>`) → `NamedArgUniterm`
-///   (checked per slot; one bad slot rejects the whole Frame).
-/// - **`<slot>` with != 2 term children** → `MalformedXml` (checked per slot).
-/// - Multiple `<slot>` children are VALID and desugar to multiple atoms; a Frame
-///   document with only `<object>` and no `<slot>` is malformed — unlike the prior
-///   single-slot-only importer, the `<slot>` multiplicity guard is now `>= 1`.
-///
-/// sq-jsgyn
-fn parse_frame_atoms(node: &XmlNode) -> Result<Vec<Atom>, ImportError> {
-    // <object> is single-cardinality (sq-4l1fj): duplicate <object> → MalformedXml.
-    let obj_node = node.unique_child("object", "Frame")?.ok_or_else(|| ImportError::MalformedXml(
-        "Frame missing <object>".to_string(),
-    ))?;
-    let obj = parse_first_term(obj_node)?;
-
-    // Collect ALL <slot> children — multiple slots are legal (multi-slot frame, sq-jsgyn).
-    let slots: Vec<&XmlNode> = node.children_named("slot").collect();
-
-    // Fail-closed: a <Frame> must carry at least one <slot>.
-    if slots.is_empty() {
-        return Err(ImportError::MalformedXml(
-            "Frame missing <slot> (at least one <slot> is required)".to_string(),
-        ));
-    }
-
-    // Desugar each slot into a single Atom::Frame. Per-slot named-arg guard.
-    let mut atoms = Vec::with_capacity(slots.len());
-    for slot in slots {
-        // Detect named-argument uniterms: a slot child with a <Name> child is a named arg.
-        if slot.child("Name").is_some() {
-            let name = slot
-                .child("Name")
-                .and_then(|n| n.children.first())
-                .map(|n| n.text.clone())
-                .unwrap_or_default();
-            return Err(ImportError::NamedArgUniterm { name });
-        }
-
-        let slot_terms: Vec<Term> =
-            slot.children.iter().map(parse_term).collect::<Result<_, _>>()?;
-        if slot_terms.len() != 2 {
-            return Err(ImportError::MalformedXml(format!(
-                "Frame <slot> must have exactly 2 term children, got {}",
-                slot_terms.len()
-            )));
-        }
-        atoms.push(Atom::Frame {
-            obj: obj.clone(),
-            pred: slot_terms[0].clone(),
-            val: slot_terms[1].clone(),
-        });
-    }
-    Ok(atoms)
-}
-
-fn parse_member(node: &XmlNode) -> Result<Atom, ImportError> {
-    // <Member><instance>TERM</instance><class>TERM</class></Member>
-    // Fail-closed on a DUPLICATE <instance>/<class> wrapper (sq-4l1fj).
-    let inst = node.unique_child("instance", "Member")?.ok_or_else(|| ImportError::MalformedXml(
-        "Member missing <instance>".to_string(),
-    ))?;
-    let cls = node.unique_child("class", "Member")?.ok_or_else(|| ImportError::MalformedXml(
-        "Member missing <class>".to_string(),
-    ))?;
-    Ok(Atom::Member { obj: parse_first_term(inst)?, class: parse_first_term(cls)? })
-}
-
-fn parse_subclass(node: &XmlNode) -> Result<Atom, ImportError> {
-    // <Subclass><sub>TERM</sub><sup>TERM</sup></Subclass>
-    // Fail-closed on a DUPLICATE <sub>/<sup> wrapper (sq-4l1fj).
-    let sub = node.unique_child("sub", "Subclass")?.ok_or_else(|| ImportError::MalformedXml(
-        "Subclass missing <sub>".to_string(),
-    ))?;
-    let sup = node.unique_child("sup", "Subclass")?.ok_or_else(|| ImportError::MalformedXml(
-        "Subclass missing <sup>".to_string(),
-    ))?;
-    Ok(Atom::Subclass { sub: parse_first_term(sub)?, sup: parse_first_term(sup)? })
-}
-
-fn parse_equal(node: &XmlNode) -> Result<Atom, ImportError> {
-    // <Equal><left>TERM</left><right>TERM</right></Equal>
-    // Fail-closed on a DUPLICATE <left>/<right> wrapper (sq-4l1fj).
-    let left = node.unique_child("left", "Equal")?.ok_or_else(|| ImportError::MalformedXml(
-        "Equal missing <left>".to_string(),
-    ))?;
-    let right = node.unique_child("right", "Equal")?.ok_or_else(|| ImportError::MalformedXml(
-        "Equal missing <right>".to_string(),
-    ))?;
-    Ok(Atom::Equal { left: parse_first_term(left)?, right: parse_first_term(right)? })
-}
-
-/// Parse the single term child of a single-cardinality wrapper element (e.g.
-/// `<object>TERM</object>`, `<instance>`, `<class>`, `<sub>`, `<sup>`, `<left>`,
-/// `<right>`). Surplus term siblings are rejected (fail-closed, sq-anuo9) rather
-/// than silently dropped by the old `.children.first()`.
-fn parse_first_term(wrapper: &XmlNode) -> Result<Term, ImportError> {
-    let child = wrapper.only_child(&format!("term wrapper <{}>", wrapper.tag))?;
-    parse_term(child)
-}
-
-/// Parse an `<External>` builtin call. Returns an `Atom::Builtin`.
-fn parse_external(node: &XmlNode) -> Result<Atom, ImportError> {
-    // <External><content><Atom><op><Const type="rif:iri">IRI</Const></op><args>...</args></Atom></content></External>
-    // Fail-closed on a DUPLICATE <content> wrapper (sq-4l1fj).
-    let content = node.unique_child("content", "External")?.ok_or_else(|| ImportError::MalformedXml(
-        "External missing <content>".to_string(),
-    ))?;
-    // The child of <content> should be <Atom> (for predicates) or <Expr> (for functions).
-    // Single-cardinality: surplus siblings are rejected, not dropped (sq-anuo9).
-    let inner = content.only_child("External <content>")?;
-    if inner.tag != "Atom" && inner.tag != "Expr" {
-        check_non_core(&inner.tag)?;
-        return Err(ImportError::UnrecognizedElement { tag: inner.tag.clone() });
-    }
-
-    // Get the operator IRI from <op><Const type="rif:iri">IRI</Const></op>
-    // Fail-closed on a DUPLICATE <op> wrapper (sq-4l1fj).
-    let op_node = inner.unique_child("op", "External Atom/Expr")?.ok_or_else(|| ImportError::MalformedXml(
-        "External Atom/Expr missing <op>".to_string(),
-    ))?;
-    // Single-cardinality: the <op> wrapper holds exactly one <Const> (sq-anuo9).
-    let op_const = op_node.only_child("External <op>")?;
-    let op_iri = if op_const.tag == "Const" {
-        op_const.text.trim().to_string()
-    } else {
-        return Err(ImportError::MalformedXml("External <op> child is not <Const>".to_string()));
-    };
-
-    let builtin = iri_to_builtin(&op_iri)?;
-
-    // Collect args from <args><...term...><...term...></args>
-    // Fail-closed on a DUPLICATE <args> wrapper (sq-4l1fj) — a second <args> would
-    // otherwise be silently dropped, changing the builtin's argument list.
-    let args = match inner.unique_child("args", "External Atom/Expr")? {
-        Some(args_node) => args_node
-            .children
-            .iter()
-            .map(parse_term)
-            .collect::<Result<Vec<_>, _>>()?,
-        None => Vec::new(),
-    };
-
-    Ok(Atom::Builtin { op: builtin, args })
-}
-
-// ---------------------------------------------------------------------------
-// Body condition parsing
-// ---------------------------------------------------------------------------
-
-/// Parse a condition element (what can appear inside `<if>`, `<formula>`,
-/// `<And>`, `<Or>`, `<Exists>`'s body, etc.) into a `BodyCond`.
-///
-/// # Fail-closed children check (Fix-2)
-///
-/// `<And>` and `<Or>` now reject any non-`<formula>` child element with
-/// `ImportError::UnrecognizedElement`, instead of silently dropping them.
-fn parse_condition(node: &XmlNode) -> Result<BodyCond, ImportError> {
-    match node.tag.as_str() {
-        "And" => {
-            // Fail-closed: every child of <And> MUST be <formula>.
-            let mut subs = Vec::new();
-            for c in &node.children {
-                if c.tag != "formula" {
-                    check_non_core(&c.tag)?;
-                    return Err(ImportError::UnrecognizedElement { tag: c.tag.clone() });
+    fn term(&self, node: &XmlNode) -> Result<Term, ImportError> {
+        match node.tag.as_str() {
+            "Const" => constant(node),
+            "Var" => {
+                let name = variable(node)?;
+                match self.scope.iter().rev().find(|(declared, _)| declared == name) {
+                    Some((_, name)) => Ok(Term::Var(name.clone())),
+                    None => Err(ImportError::UndeclaredVariable { name: name.to_string() }),
                 }
-                subs.push(parse_formula_child(c)?);
             }
-            Ok(BodyCond::And(subs))
-        }
-        "Or" => {
-            // Fail-closed: every child of <Or> MUST be <formula>.
-            let mut subs = Vec::new();
-            for c in &node.children {
-                if c.tag != "formula" {
-                    check_non_core(&c.tag)?;
-                    return Err(ImportError::UnrecognizedElement { tag: c.tag.clone() });
-                }
-                subs.push(parse_formula_child(c)?);
+            "List" => {
+                node.only_roles(&["items"])?;
+                node.role("items")?.map_or(Ok(Vec::new()), |items| self.terms(items)).map(Term::List)
             }
-            Ok(BodyCond::Or(subs))
+            "External" => {
+                let (op, args) = self.call(node, &["Expr"])?;
+                Ok(Term::External { op, args })
+            }
+            other => Err(unknown(other)),
         }
-        "Exists" => {
-            // <Exists>
-            //   <declare><Var>z</Var></declare>  (one or more, each with exactly one <Var>)
-            //   <formula>CONDITION</formula>
-            // </Exists>
-            // Collect declared variable names (used by alpha_rename_cond in parse_implies).
-            //
-            // Fix-6 + sq-anuo9: fail-closed on <declare> with != 1 child, or a
-            // single non-<Var> child. The old filter_map(.first()) silently dropped all but
-            // the first <Var> (demonstrated capture: Exists <declare>?a ?b</declare> conflated
-            // universal ?b with existential ?b); the earlier Fix-6 filter-to-<Var> still
-            // TOLERATED a stray non-<Var> sibling (e.g. <declare><Var>a</Var><Const>…</Const>)
-            // by ignoring it. A <declare> admits exactly ONE child and it MUST be a <Var>; any
-            // other shape is not schema-valid RIF-XML, so we reject rather than guess intent.
-            let mut declared_vars: Vec<String> = Vec::new();
-            for d in node.children_named("declare") {
-                match d.children.as_slice() {
-                    [only] if only.tag == "Var" => {
-                        declared_vars.push(only.text.trim().to_string());
+    }
+
+    fn terms(&self, wrapper: &XmlNode) -> Result<Vec<Term>, ImportError> {
+        wrapper.children.iter().map(|c| self.term(c)).collect()
+    }
+
+    /// The term in the role `tag` of `node`.
+    fn term_in(&self, node: &XmlNode, tag: &str) -> Result<Term, ImportError> {
+        self.term(node.required(tag)?.only_child()?)
+    }
+
+    /// The function or predicate of an `<External>` with its arguments.
+    fn call(&self, node: &XmlNode, contents: &[&str]) -> Result<(Builtin, Vec<Term>), ImportError> {
+        node.only_roles(&["content"])?;
+        let inner = node.required("content")?.only_child()?;
+        if !contents.contains(&inner.tag.as_str()) {
+            return Err(unknown(&inner.tag));
+        }
+        let iri = iri_in(inner.required("op")?)?;
+        let op = Builtin::from_iri(&iri).ok_or(ImportError::UnknownExternal { iri })?;
+        Ok((op, self.args(inner)?))
+    }
+
+    /// The arguments of an `<Atom>` or an `<Expr>`.
+    fn args(&self, node: &XmlNode) -> Result<Vec<Term>, ImportError> {
+        no_named_argument(node.children_named("slot"))?;
+        node.only_roles(&["op", "args"])?;
+        node.role("args")?.map_or(Ok(Vec::new()), |args| self.terms(args))
+    }
+
+    /// The atoms of an atomic formula: one, or one for each slot of a frame.
+    fn atoms(&self, node: &XmlNode) -> Result<Vec<Atom>, ImportError> {
+        Ok(vec![match node.tag.as_str() {
+            "Frame" => return self.frame(node),
+            "Atom" => {
+                let args = self.args(node)?;
+                let op = node.required("op")?.only_child()?;
+                match (op.tag.as_str(), constant(op)?) {
+                    ("Const", name) if relation_iri(&name, args.len()).is_some() => {
+                        Atom::Relation { name, args }
                     }
                     _ => {
-                        return Err(ImportError::MalformedXml(format!(
-                            "<declare> must contain exactly one <Var> child, found {} child element(s) (in <Exists>)",
-                            d.children.len()
-                        )));
+                        return Err(ImportError::MalformedXml(
+                            "the <op> of an <Atom> must be a constant of type rif:iri or rif:local"
+                                .to_string(),
+                        ))
                     }
                 }
             }
-            // Fail-closed on a DUPLICATE <formula> wrapper (sq-4l1fj): a dropped second
-            // <formula> under <Exists> silently loses a conjunct of the existential body.
-            let formula = node.unique_child("formula", "Exists")?.ok_or_else(|| ImportError::MalformedXml(
-                "Exists missing <formula>".to_string(),
-            ))?;
-            let sub = parse_formula_child(formula)?;
-            Ok(BodyCond::Exists(declared_vars, Box::new(sub)))
-        }
-        // Multi-slot Frame in body position: desugar to conjunction (sq-jsgyn).
-        // A single-slot frame produces BodyCond::Atom directly (no unnecessary And wrapper).
-        "Frame" => {
-            let atoms = parse_frame_atoms(node)?;
-            if atoms.len() == 1 {
-                Ok(BodyCond::Atom(atoms.into_iter().next().unwrap()))
-            } else {
-                // N-slot frame → And(obj[p1->v1], obj[p2->v2], …).
-                // Under RIF-Core §2.3 a multi-slot frame is the conjunction of per-slot
-                // frames; this is the semantically equivalent Horn-body lowering.
-                // sq-jsgyn
-                Ok(BodyCond::And(atoms.into_iter().map(BodyCond::Atom).collect()))
+            "Member" => {
+                node.only_roles(&["instance", "class"])?;
+                Atom::Member { obj: self.term_in(node, "instance")?, class: self.term_in(node, "class")? }
             }
+            "Subclass" => {
+                node.only_roles(&["sub", "sup"])?;
+                Atom::Subclass { sub: self.term_in(node, "sub")?, sup: self.term_in(node, "sup")? }
+            }
+            "Equal" => {
+                node.only_roles(&["left", "right"])?;
+                Atom::Equal { left: self.term_in(node, "left")?, right: self.term_in(node, "right")? }
+            }
+            other => return Err(unknown(other)),
+        }])
+    }
+
+    /// `o[p1 -> v1 p2 -> v2 …]` is the conjunction of its slots.
+    fn frame(&self, node: &XmlNode) -> Result<Vec<Atom>, ImportError> {
+        no_named_argument(node.children_named("slot"))?;
+        node.only_roles(&["object", "slot"])?;
+        let obj = self.term_in(node, "object")?;
+        let slots: Vec<Atom> = node
+            .children_named("slot")
+            .map(|slot| match self.terms(slot)?.as_slice() {
+                [pred, val] => {
+                    Ok(Atom::Frame { obj: obj.clone(), pred: pred.clone(), val: val.clone() })
+                }
+                terms => Err(ImportError::MalformedXml(format!(
+                    "Frame <slot> must have exactly 2 term children, got {}",
+                    terms.len()
+                ))),
+            })
+            .collect::<Result<_, _>>()?;
+        if slots.is_empty() {
+            return Err(ImportError::MalformedXml("<Frame> is missing <slot>".to_string()));
         }
-        "Member" => Ok(BodyCond::Atom(parse_member(node)?)),
-        "Subclass" => Ok(BodyCond::Atom(parse_subclass(node)?)),
-        "Equal" => Ok(BodyCond::Atom(parse_equal(node)?)),
-        "External" => Ok(BodyCond::Atom(parse_external(node)?)),
-        // sq-n7y15 — positional Atom in body conditions.
-        "Atom" => Ok(BodyCond::Atom(parse_positional_atom(node)?)),
-        other => {
-            check_non_core(other)?;
-            Err(ImportError::UnrecognizedElement { tag: other.to_string() })
+        Ok(slots)
+    }
+
+    /// The conjunctions of which one has to hold. `Or` splits a rule into one for each of
+    /// them, and `Exists` disappears because its variables get names of their own.
+    fn condition(&mut self, node: &XmlNode) -> Result<Vec<Vec<Atom>>, ImportError> {
+        match node.tag.as_str() {
+            "And" => {
+                node.only_roles(&["formula"])?;
+                let mut all = vec![Vec::new()];
+                for formula in &node.children {
+                    let next = self.condition(formula.only_child()?)?;
+                    all = product(&all, &next);
+                }
+                Ok(all)
+            }
+            "Or" => {
+                node.only_roles(&["formula"])?;
+                let mut any = Vec::new();
+                for formula in &node.children {
+                    any.append(&mut self.condition(formula.only_child()?)?);
+                }
+                Ok(any)
+            }
+            "Exists" => {
+                let outside = self.scope.len();
+                for name in Self::declared(node)? {
+                    let fresh = self.fresh_name();
+                    self.scope.push((name, fresh));
+                }
+                let inner = self.condition(node.required("formula")?.only_child()?);
+                self.scope.truncate(outside);
+                inner
+            }
+            "External" => {
+                let (op, args) = self.call(node, &["Atom", "Expr"])?;
+                Ok(vec![vec![Atom::Builtin { op, args }]])
+            }
+            _ => Ok(vec![self.atoms(node)?]),
         }
     }
-}
 
-/// Parse the child of a `<formula>` wrapper (descend into the wrapper's single child).
-/// A `<formula>` holds exactly one condition; a surplus sibling is rejected rather than
-/// silently dropped (sq-anuo9 — a dropped conjunct weakens the body → over-derivation).
-fn parse_formula_child(formula: &XmlNode) -> Result<BodyCond, ImportError> {
-    let child = formula.only_child("<formula>")?;
-    parse_condition(child)
-}
+    fn sentence(&mut self, node: &XmlNode) -> Result<Vec<Rule>, ImportError> {
+        if node.tag != "Forall" {
+            return self.clause(node);
+        }
+        self.scope = Self::declared(node)?.into_iter().map(|name| (name.clone(), name)).collect();
+        self.clause(node.required("formula")?.only_child()?)
+    }
 
-// ---------------------------------------------------------------------------
-// Head parsing
-// ---------------------------------------------------------------------------
-
-/// Parse the head of an `<Implies>` (the `<then>` child). Head may be a single
-/// positive atom (or multi-slot Frame → multiple atoms) or an `<And>` of positive atoms.
-///
-/// # Fail-closed children check (Fix-2)
-///
-/// The `<And>` case now rejects any non-`<formula>` child element.
-///
-/// # Multi-slot Frame in head position (sq-jsgyn)
-///
-/// A `<Frame>` with N slots in head position adds N atoms to the rule head.
-/// This is the sound RIF-Core lowering: a multi-slot frame conclusion is the
-/// conjunction of per-slot atoms (all must be derived for the rule to fire).
-fn parse_head(node: &XmlNode) -> Result<Vec<Atom>, ImportError> {
-    match node.tag.as_str() {
-        "And" => {
-            // Conjunctive head — fail-closed: every child MUST be <formula>.
+    fn clause(&mut self, node: &XmlNode) -> Result<Vec<Rule>, ImportError> {
+        if node.tag != "Implies" {
+            return Ok(self.atoms(node)?.into_iter().map(Rule::fact).collect());
+        }
+        node.only_roles(&["if", "then"])?;
+        let bodies = self.condition(node.required("if")?.only_child()?)?;
+        let then = node.required("then")?.only_child()?;
+        let head = if then.tag == "And" {
+            then.only_roles(&["formula"])?;
             let mut head = Vec::new();
-            for c in &node.children {
-                if c.tag != "formula" {
-                    check_non_core(&c.tag)?;
-                    return Err(ImportError::UnrecognizedElement { tag: c.tag.clone() });
-                }
-                // Single-cardinality: each head-<formula> holds exactly one atom element;
-                // a surplus sibling head atom is rejected, not dropped (sq-anuo9).
-                // A multi-slot Frame in a head-<formula> desugars to multiple atoms. [sq-jsgyn]
-                let child = c.only_child("<formula> in head And")?;
-                head.extend(parse_positive_atoms(child)?);
+            for formula in &then.children {
+                head.append(&mut self.atoms(formula.only_child()?)?);
             }
-            Ok(head)
-        }
-        _ => {
-            // Single positive atom (or multi-slot Frame → multiple atoms). [sq-jsgyn]
-            parse_positive_atoms(node)
-        }
+            head
+        } else {
+            self.atoms(then)?
+        };
+        Ok(bodies.into_iter().map(|body| Rule::implies(head.clone(), body)).collect())
     }
 }
 
-// ---------------------------------------------------------------------------
-// Sentence / rule parsing
-// ---------------------------------------------------------------------------
-
-/// Parse a `<Forall>` or a bare fact sentence into zero-or-more `Rule`s (zero-or-more
-/// because Or-split can produce multiple rules).
-fn parse_sentence(node: &XmlNode) -> Result<Vec<Rule>, ImportError> {
-    match node.tag.as_str() {
-        "Forall" => {
-            // Collect universally declared variable names.
-            // These seed the alpha-rename universe so generated fresh names cannot
-            // collide with universally-declared vars.
-            //
-            // Fix-6 + sq-anuo9: identical guard to the Exists arm — reject a
-            // <declare> whose sole child is not a <Var>, or that has != 1 child, instead of
-            // silently dropping extras or tolerating a stray non-<Var> sibling.
-            let mut forall_vars_vec: Vec<String> = Vec::new();
-            for d in node.children_named("declare") {
-                match d.children.as_slice() {
-                    [only] if only.tag == "Var" => {
-                        forall_vars_vec.push(only.text.trim().to_string());
-                    }
-                    _ => {
-                        return Err(ImportError::MalformedXml(format!(
-                            "<declare> must contain exactly one <Var> child, found {} child element(s) (in <Forall>)",
-                            d.children.len()
-                        )));
-                    }
-                }
-            }
-            let forall_vars: BTreeSet<String> = forall_vars_vec.into_iter().collect();
-
-            // Fail-closed on a DUPLICATE <formula> wrapper (sq-4l1fj): a dropped second
-            // <formula> under <Forall> silently loses a whole rule.
-            let formula = node.unique_child("formula", "Forall")?.ok_or_else(|| ImportError::MalformedXml(
-                "Forall missing <formula>".to_string(),
-            ))?;
-            // Single-cardinality: the Forall <formula> holds exactly one body element
-            // (an <Implies> or a bare atom); a surplus sibling is rejected (sq-anuo9).
-            let body_node = formula.only_child("Forall <formula>")?;
-            match body_node.tag.as_str() {
-                "Implies" => parse_implies(body_node, &forall_vars),
-                other => {
-                    // A bare atom as a Forall formula = universally closed fact.
-                    // Multi-slot Frame desugars to one Rule::fact per slot. [sq-jsgyn]
-                    check_non_core(other)?;
-                    let atoms = parse_positive_atoms(body_node)?;
-                    Ok(atoms.into_iter().map(Rule::fact).collect())
-                }
-            }
+/// Refuses `p(name -> value …)`.
+fn no_named_argument<'a>(mut slots: impl Iterator<Item = &'a XmlNode>) -> Result<(), ImportError> {
+    match slots.find_map(|slot| slot.child("Name")) {
+        Some(name) => {
+            let inner = name.children.first().unwrap_or(name);
+            Err(ImportError::NamedArgUniterm { name: inner.text.trim().to_string() })
         }
-        // Bare fact (no Forall wrapper) — no existentials are possible.
-        // sq-n7y15 — "Atom" added: bare positional predicate fact.
-        // Multi-slot Frame: one Rule::fact per slot. [sq-jsgyn]
-        "Frame" | "Member" | "Subclass" | "Equal" | "Atom" => {
-            let atoms = parse_positive_atoms(node)?;
-            Ok(atoms.into_iter().map(Rule::fact).collect())
-        }
-        other => {
-            check_non_core(other)?;
-            Err(ImportError::UnrecognizedElement { tag: other.to_string() })
-        }
+        None => Ok(()),
     }
 }
 
-fn parse_implies(node: &XmlNode, forall_vars: &BTreeSet<String>) -> Result<Vec<Rule>, ImportError> {
-    // Fail-closed: duplicate single-cardinality wrappers are rejected (Fix-2).
-    // The old `.child("if")` was first-wins; now we check for duplicates explicitly.
-    if node.children_named("if").count() > 1 {
-        return Err(ImportError::MalformedXml(
-            "Implies has duplicate <if> elements (expected exactly one)".to_string(),
-        ));
-    }
-    if node.children_named("then").count() > 1 {
-        return Err(ImportError::MalformedXml(
-            "Implies has duplicate <then> elements (expected exactly one)".to_string(),
-        ));
-    }
-
-    let if_node = node.child("if").ok_or_else(|| ImportError::MalformedXml(
-        "Implies missing <if>".to_string(),
-    ))?;
-    let then_node = node.child("then").ok_or_else(|| ImportError::MalformedXml(
-        "Implies missing <then>".to_string(),
-    ))?;
-
-    // Parse the body condition. Single-cardinality: the <if> holds exactly one condition.
-    // A surplus condition sibling used to be silently dropped by `.children.first()` — for
-    // `<if>` that drops a CONJUNCT, weakening the guard → OVER-derivation (unsound). This is
-    // the soundness-relevant site; reject surplus fail-closed (sq-anuo9).
-    let body_child = if_node.only_child("<if>")?;
-    let body_cond = parse_condition(body_child)?;
-
-    // Alpha-rename all Exists-declared vars to globally fresh names (Fix-1).
-    // Universe: Forall-declared vars + all var names in the body condition tree.
-    // This prevents fresh names from colliding with universals or other body vars.
-    let mut universe: BTreeSet<String> = forall_vars.clone();
-    collect_vars_in_cond(&body_cond, &mut universe);
-    let mut counter = 0u32;
-    let body_cond = alpha_rename_cond(body_cond, &mut counter, &mut universe);
-
-    // Parse the head. Single-cardinality: the <then> holds exactly one head element (a
-    // positive atom or a conjunctive <And>). A surplus head sibling used to be silently
-    // dropped → under-derivation; reject it fail-closed (sq-anuo9).
-    let then_child = then_node.only_child("<then>")?;
-    let head = parse_head(then_child)?;
-
-    // Or-split / Exists-flatten → one rule per body disjunct.
-    let disjuncts = expand_body(body_cond);
-    let rules = disjuncts
-        .into_iter()
-        .map(|body| Rule::implies(head.clone(), body))
-        .collect();
-    Ok(rules)
+/// Each conjunction of `a` with each of `b`.
+fn product(a: &[Vec<Atom>], b: &[Vec<Atom>]) -> Vec<Vec<Atom>> {
+    a.iter().flat_map(|x| b.iter().map(move |y| [x.as_slice(), y].concat())).collect()
 }
 
 // ---------------------------------------------------------------------------
-// Document interpretation
+// Documents
 // ---------------------------------------------------------------------------
 
-// ---------------------------------------------------------------------------
-// Imports-closure consistency check  sq-wbql1
-// ---------------------------------------------------------------------------
-
-/// The W3C RIF-Core profile IRI. An `<Import>` whose `profile` attribute names a
-/// different profile is incompatible with the importing RIF-Core document.
+/// The profile of an imported RIF-Core document.
 const RIF_CORE_PROFILE_IRI: &str = "http://www.w3.org/2007/rif#Core";
 
-/// Known non-Core RIF dialect profile IRIs. An import declaring one of these is
-/// INCOMPATIBLE with a RIF-Core document — rejected with `InconsistentImport`.
-const NON_CORE_PROFILES: &[&str] = &[
-    "http://www.w3.org/2007/rif#BLD",
-    "http://www.w3.org/2007/rif#PRD",
-    "http://www.w3.org/2007/rif#OWL-Direct",
-    "http://www.w3.org/2007/rif#OWL-RDF-Compatibility",
-    "http://www.w3.org/2007/rif#SWC",
-    "http://www.w3.org/2007/rif#FLD",
-];
+/// Loads the document at a location.
+type Load<'a> = &'a dyn Fn(&str) -> Option<Vec<u8>>;
 
-/// Check whether a `profile` IRI is incompatible with RIF-Core. Returns an
-/// `InconsistentImport` error if so; `Ok(())` when the profile is Core or unset.
-///
-/// Per RIF-Core §3 (Imports): a conforming RIF-Core processor MUST reject a
-/// document whose imports closure contains a document with an incompatible profile.
-/// An explicitly non-Core profile IRI is the detectable case.
-fn check_import_profile(
-    location: &str,
-    profile: Option<&str>,
-) -> Result<(), ImportError> {
-    let Some(prof) = profile else { return Ok(()) };
-    let prof = prof.trim();
-    // An explicit non-Core profile is incompatible with a RIF-Core document.
-    if NON_CORE_PROFILES.contains(&prof) {
-        return Err(ImportError::InconsistentImport {
-            location: location.to_string(),
-            reason: format!(
-                "imported profile <{}> is incompatible with RIF-Core (non-Core dialect)",
-                prof
-            ),
-        });
-    }
-    // Any profile OTHER than Core (and other than empty/absent) is also incompatible,
-    // since we cannot verify what constraints it imposes.
-    if !prof.is_empty() && prof != RIF_CORE_PROFILE_IRI {
-        return Err(ImportError::InconsistentImport {
-            location: location.to_string(),
-            reason: format!(
-                "imported profile <{}> is unrecognized — only RIF-Core (<{}>) is \
-                 compatible with this processor",
-                prof, RIF_CORE_PROFILE_IRI
-            ),
-        });
-    }
-    Ok(())
-}
-
-/// Interpret a `<Document>` root node into a `Document`, driving the imports-closure
-/// check via `resolver`.  When `resolver` is `None`, any `<Import>` → `ImportDirective`
-/// (the original fail-closed behaviour).  When `resolver` is `Some(f)`, each `<Import>`
-/// directive is:
-///
-/// 1. Profile-checked: a non-Core `profile` attribute → `InconsistentImport`.
-/// 2. Resolved: `f(location)` is called; if it returns `Some(bytes)` the imported
-///    document is parsed and its rules are merged into the closure for combined
-///    `validate()`.  If `f` returns `None` (the document is not locally available),
-///    the import is still rejected fail-closed with `ImportDirective` — never silently
-///    accepted.
-fn interpret_document<F>(root: &XmlNode, resolver: Option<&F>) -> Result<Document, ImportError>
-where
-    F: Fn(&str) -> Option<Vec<u8>>,
-{
+fn interpret_document(root: &XmlNode, load: Option<Load<'_>>) -> Result<Document, ImportError> {
     if root.tag != "Document" {
-        return Err(ImportError::UnrecognizedElement { tag: root.tag.clone() });
+        return Err(unknown(&root.tag));
     }
-
+    root.only_roles(&["directive", "payload"])?;
     let mut doc = Document::new();
-    // Rules accumulated from resolved imported documents (the imports closure).
-    let mut imported_rules: Vec<crate::rif::Rule> = Vec::new();
-
-    for child in &root.children {
-        match child.tag.as_str() {
-            "directive" => {
-                for item in &child.children {
-                    if item.tag == "Import" {
-                        let location = item
-                            .child("location")
-                            .and_then(|n| n.children.first())
-                            .map(|n| n.text.trim().to_string())
-                            .unwrap_or_default();
-                        // Read the optional profile attribute from the Import node, or
-                        // from a <profile> child element (both forms appear in the W3C
-                        // test suite).
-                        let profile_from_child = item
-                            .child("profile")
-                            .and_then(|n| n.children.first())
-                            .map(|n| n.text.trim().to_string());
-                        let profile = profile_from_child.as_deref();
-
-                        // Step 1: profile consistency check (detectable offline).
-                        check_import_profile(&location, profile)?;
-
-                        // Step 2: try to resolve the imported document.
-                        match resolver {
-                            Some(f) => match f(&location) {
-                                Some(bytes) => {
-                                    // Parse the imported document. Its own imports are
-                                    // not recursively resolved here (bounded single-level
-                                    // closure for the offline check — a full transitive
-                                    // resolver is tracked as sq-wbql1 future work).
-                                    let imp_root = parse_xml_tree(&bytes)?;
-                                    let imp_doc = interpret_document(&imp_root, None::<&fn(&str) -> Option<Vec<u8>>>)?;
-                                    // Accumulate its rules for the combined validate.
-                                    imported_rules.extend(imp_doc.rules);
-                                }
-                                None => {
-                                    // Resolver could not supply the imported document:
-                                    // fail closed — never silently accept an import we
-                                    // cannot examine (only the profile check passed).
-                                    return Err(ImportError::ImportDirective { location });
-                                }
-                            },
-                            None => {
-                                // No resolver: blanket fail-closed (original behaviour).
-                                return Err(ImportError::ImportDirective { location });
-                            }
-                        }
-                        continue;
-                    }
-                    check_non_core(&item.tag)?;
-                    // Other directives (e.g. <Profile>) are unrecognized.
-                    return Err(ImportError::UnrecognizedElement { tag: item.tag.clone() });
-                }
-            }
-            "payload" => {
-                interpret_payload(child, &mut doc)?;
-            }
-            other => {
-                check_non_core(other)?;
-                return Err(ImportError::UnrecognizedElement { tag: other.to_string() });
-            }
+    for payload in root.children_named("payload") {
+        payload.only_roles(&["Group"])?;
+        for group in &payload.children {
+            interpret_group(group, &mut doc)?;
         }
     }
-
-    // If any imports were resolved, validate the combined rule set.
-    if !imported_rules.is_empty() {
-        // Build the combined document: importing document's rules + all imported rules.
-        let mut combined = crate::rif::Document::new();
-        for rule in &doc.rules {
-            combined.push(rule.clone());
+    let mut taken = doc.locals();
+    for directive in root.children_named("directive") {
+        directive.only_roles(&["Import"])?;
+        for import in &directive.children {
+            let mut imported = interpret_import(import, load)?;
+            // Two documents that use one name for a local constant mean two things.
+            imported.rename_locals(&mut taken);
+            doc.rules.append(&mut imported.rules);
         }
-        for rule in imported_rules {
-            combined.push(rule);
-        }
-        combined.validate().map_err(ImportError::ValidationFailed)?;
-        // If combined validation passes, return only the importing document's rules
-        // (the imported rules were merged only for the consistency check, per the
-        // RIF-Core import semantics: the importer's closure is the full derivation
-        // domain, but here we return the successfully-imported document for further
-        // caller use — the caller can re-drive closure over the combined set).
-        return Ok(combined);
     }
-
     Ok(doc)
 }
 
-fn interpret_payload(payload: &XmlNode, doc: &mut Document) -> Result<(), ImportError> {
-    for child in &payload.children {
-        match child.tag.as_str() {
-            "Group" => interpret_group(child, doc)?,
-            other => {
-                check_non_core(other)?;
-                return Err(ImportError::UnrecognizedElement { tag: other.to_string() });
-            }
-        }
+/// The rules of an imported document, which may have no imports of its own.
+fn interpret_import(node: &XmlNode, load: Option<Load<'_>>) -> Result<Document, ImportError> {
+    node.only_roles(&["location", "profile"])?;
+    // The text itself, or a constant.
+    let iri = |wrapper: &XmlNode| match wrapper.children.is_empty() {
+        true => Ok(wrapper.text.trim().to_string()),
+        false => iri_in(wrapper),
+    };
+    let location = iri(node.required("location")?)?;
+    let profile = node.role("profile")?.map(iri).transpose()?;
+    if let Some(profile) = profile.filter(|p| !p.is_empty() && p != RIF_CORE_PROFILE_IRI) {
+        return Err(ImportError::InconsistentImport {
+            location,
+            reason: format!("the profile <{profile}> is not RIF-Core (<{RIF_CORE_PROFILE_IRI}>)"),
+        });
     }
-    Ok(())
+    match load.and_then(|load| load(&location)) {
+        Some(bytes) => interpret_document(&parse_xml_tree(&bytes)?, None),
+        None => Err(ImportError::ImportDirective { location }),
+    }
 }
 
 fn interpret_group(group: &XmlNode, doc: &mut Document) -> Result<(), ImportError> {
+    let sentence = |node: &XmlNode, doc: &mut Document| -> Result<(), ImportError> {
+        if node.tag == "Group" {
+            return interpret_group(node, doc);
+        }
+        doc.rules.append(&mut Reader::new(node).sentence(node)?);
+        Ok(())
+    };
+    group.only_roles(&["sentence", "sentences", "Group"])?;
     for child in &group.children {
         match child.tag.as_str() {
-            "sentences" => {
-                for sentence in &child.children {
-                    let rules = parse_sentence(sentence)?;
-                    for rule in rules {
-                        doc.push(rule);
-                    }
-                }
-            }
-            "sentence" => {
-                // <sentence> is a structural wrapper in some RIF/XML serializations;
-                // descend into its actual sentence child (Fix-2 / Copilot thread #4).
-                // The old code called parse_sentence(child) where child.tag=="sentence",
-                // which always errored with UnrecognizedElement since parse_sentence only
-                // handles Forall/Frame/Member/Subclass/Equal at the top level.
-                // Single-cardinality: the <sentence> wrapper holds exactly one sentence
-                // element; a surplus sibling sentence is rejected, not dropped (sq-anuo9).
-                let actual = child.only_child("<sentence> wrapper")?;
-                let rules = parse_sentence(actual)?;
-                for rule in rules {
-                    doc.push(rule);
-                }
-            }
-            "Group" => {
-                // Nested group.
-                interpret_group(child, doc)?;
-            }
-            other => {
-                check_non_core(other)?;
-                return Err(ImportError::UnrecognizedElement { tag: other.to_string() });
-            }
+            "sentence" => sentence(child.only_child()?, doc)?,
+            // Also seen: all sentences in one element, and a group without `<sentence>`.
+            "sentences" => child.children.iter().try_for_each(|c| sentence(c, doc))?,
+            _ => interpret_group(child, doc)?,
         }
     }
     Ok(())
 }
 
-// ---------------------------------------------------------------------------
-// Public entry point
-// ---------------------------------------------------------------------------
-
-/// Parse a RIF-Core XML document from `xml_bytes` into a [`crate::rif::Document`].
+/// Reads a RIF-Core document and checks it with [`Document::validate`].
 ///
-/// Applies two sound desugarings at import time:
-/// - Body `Or`: split into multiple rules (one rule per disjunct — Lloyd-Topor step,
-///   monotone-Horn-preserving).
-/// - Body `Exists`: existential variables are **unconditionally alpha-renamed** to
-///   fresh names in the `__ex{N}` reserved namespace, then the `Exists` wrapper is
-///   dropped. This prevents variable capture in shadow (`Forall ?x … Exists ?x`) and
-///   sibling (`Exists ?y … Exists ?y`) patterns. See `alpha_rename_cond`
-///   (the crate-internal renaming pass; documented in the module doc).
-///
-/// Everything outside the supported Core subset yields a named `ImportError` variant
-/// (fail-closed, never silent skipping). The returned `Document` has already been
-/// validated via `Document::validate()`.
-///
-/// Any `<Import>` directive → `ImportDirective` fail-closed (blanket refusal when no
-/// resolver is available). To resolve imports and check their consistency, use
-/// [`import_with_closure`].
+/// An `<Import>` is refused with [`ImportError::ImportDirective`]; [`import_with_closure`]
+/// can follow it. The module documentation says what else is refused.
 pub fn import(xml_bytes: &[u8]) -> Result<Document, ImportError> {
-    let root = parse_xml_tree(xml_bytes)?;
-    let doc = interpret_document(&root, None::<&fn(&str) -> Option<Vec<u8>>>)?;
-    doc.validate().map_err(ImportError::ValidationFailed)?;
-    Ok(doc)
+    checked(interpret_document(&parse_xml_tree(xml_bytes)?, None)?)
 }
 
-/// sq-wbql1 — Parse a RIF-Core XML document and compute the
-/// **imports-closure consistency check** using a caller-supplied resolver.
+/// Reads a RIF-Core document together with the documents that it imports.
 ///
-/// Unlike [`import`], this function does NOT blanket-refuse `<Import>` directives.
-/// Instead, for each `<Import>` it:
+/// `resolver` returns the document at a location. The result holds the rules of all of
+/// them. Local constants of different documents stay apart. An import is refused
 ///
-/// 1. **Profile-checks** the `profile` attribute: if it names a non-Core RIF dialect
-///    (BLD, PRD, OWL-Direct, …) the import is rejected with
-///    `ImportError::InconsistentImport` — a GENUINE, NON-VACUOUS detection of the
-///    specific invalidity the W3C RIF ImportRejectionTests target.
-///
-/// 2. **Resolves** the imported document bytes via `resolver(location_iri)`. If the
-///    resolver returns `Some(bytes)`, the imported document is parsed as RIF-Core and
-///    its rules are merged with the importing document's rules; the combined set is then
-///    validated. A validation failure → `ImportError::InconsistentImport` (the imported
-///    rules are inconsistent with the importing document). If the resolver returns
-///    `None` (the document is not locally available), the import is rejected fail-closed
-///    with `ImportError::ImportDirective` — never silently accepted.
-///
-/// ## Fail-closed invariant (sq-wbql1)
-///
-/// An inconsistent/unresolvable/incompatible import is ALWAYS rejected — never silently
-/// accepted. A CONSISTENT import (resolvable, compatible profile, combined rules pass
-/// validation) is accepted and the merged `Document` is returned.
-///
-/// ## Example
+/// * with [`ImportError::InconsistentImport`] when it has a profile other than RIF-Core, and
+/// * with [`ImportError::ImportDirective`] when `resolver` doesn't have the document, or when
+///   an imported document has imports of its own.
 ///
 /// ```rust
 /// # #[cfg(feature = "rif-xml")] {
 /// use sparq_reason::rif_xml::{import_with_closure, ImportError};
 ///
-/// // An importing document with a non-Core profile import.
 /// let importing = br#"<Document xmlns="http://www.w3.org/2007/rif#">
 ///   <directive><Import>
-///     <location><Const type="http://www.w3.org/2007/rif#iri">http://ex/rules</Const></location>
-///     <profile><Const type="http://www.w3.org/2007/rif#iri">http://www.w3.org/2007/rif#BLD</Const></profile>
+///     <location>http://ex/rules</location>
+///     <profile>http://www.w3.org/2007/rif#BLD</profile>
 ///   </Import></directive>
 ///   <payload><Group></Group></payload>
 /// </Document>"#;
-///
-/// // The resolver provides no bytes (location not locally available).
-/// let result = import_with_closure(importing, |_loc| None);
-/// assert!(matches!(result, Err(ImportError::InconsistentImport { .. })),
-///     "a non-Core profile import must be rejected as InconsistentImport");
+/// let result = import_with_closure(importing, |_location| None);
+/// assert!(matches!(result, Err(ImportError::InconsistentImport { .. })));
 /// # }
 /// ```
 pub fn import_with_closure<F>(xml_bytes: &[u8], resolver: F) -> Result<Document, ImportError>
 where
     F: Fn(&str) -> Option<Vec<u8>>,
 {
+    checked(interpret_document(&parse_xml_tree(xml_bytes)?, Some(&resolver))?)
+}
+
+/// Reads a condition, such as the conclusion of a W3C entailment test, to ask it of a
+/// document with [`Document::entails`]. The root is the formula itself, for example an
+/// `<And>`, an `<Exists>` or a `<Frame>`.
+///
+/// ```rust
+/// # #[cfg(feature = "rif-xml")] {
+/// use sparq_reason::rif_xml::{import, import_condition};
+///
+/// let atom = |args: &str| format!(
+///     r#"<Atom><op><Const type="http://www.w3.org/2007/rif#iri">http://ex/p</Const></op>
+///        <args ordered="yes">{args}</args></Atom>"#
+/// );
+/// let ns = r#"xmlns="http://www.w3.org/2007/rif#""#;
+/// let fact = atom("<Const>a</Const><Const>b</Const><Const>c</Const>");
+/// let document = format!(
+///     "<Document {ns}><payload><Group><sentence>{fact}</sentence></Group></payload></Document>"
+/// );
+/// let some = atom("<Const>a</Const><Var>x</Var><Var>y</Var>");
+/// let condition = format!(
+///     "<Exists {ns}><declare><Var>x</Var></declare><declare><Var>y</Var></declare>
+///      <formula>{some}</formula></Exists>"
+/// );
+/// let document = import(document.as_bytes()).unwrap();
+/// let condition = import_condition(condition.as_bytes()).unwrap();
+/// assert_eq!(document.entails(&condition), Ok(Some(true)));
+/// # }
+/// ```
+pub fn import_condition(xml_bytes: &[u8]) -> Result<Condition, ImportError> {
     let root = parse_xml_tree(xml_bytes)?;
-    let doc = interpret_document(&root, Some(&resolver))?;
-    // Final validate (covers the no-import case and the combined-rules path).
+    let any = Reader::new(&root).condition(&root)?;
+    one_context_each(any.iter().flatten())?;
+    Ok(Condition { any })
+}
+
+/// Refuses a constant that names a predicate and is an individual too. The number of arguments
+/// doesn't matter, and a property or a class is an individual.
+fn one_context_each<'a>(atoms: impl Iterator<Item = &'a Atom>) -> Result<(), ImportError> {
+    let (mut predicates, mut individuals) = (Vec::new(), HashSet::new());
+    for atom in atoms {
+        let mut each = |term: &Term| {
+            term.map_leaves(&mut |leaf| {
+                individuals.insert(leaf.clone());
+                leaf.clone()
+            });
+        };
+        if let Atom::Relation { name, args } = atom {
+            predicates.push(name);
+            args.iter().for_each(each);
+        } else {
+            atom.each_term(&mut each);
+        }
+    }
+    match predicates.into_iter().find(|&name| individuals.contains(name)) {
+        Some(constant) => Err(ImportError::TwoContexts { constant: constant.clone() }),
+        None => Ok(()),
+    }
+}
+
+fn checked(doc: Document) -> Result<Document, ImportError> {
+    one_context_each(doc.atoms())?;
     doc.validate().map_err(ImportError::ValidationFailed)?;
     Ok(doc)
 }
@@ -2386,7 +1405,7 @@ mod tests {
                   <formula>
                     <External>
                       <content><Atom>
-                        <op><Const type="http://www.w3.org/2007/rif#iri">http://www.w3.org/2007/rif-builtin-predicate#matches</Const></op>
+                        <op><Const type="http://www.w3.org/2007/rif#iri">http://www.w3.org/2007/rif-builtin-predicate#resembles</Const></op>
                         <args><Var>y</Var><Const type="http://www.w3.org/2001/XMLSchema#string">.*</Const></args>
                       </Atom></content>
                     </External>
@@ -2761,34 +1780,16 @@ mod tests {
         // Body should have 2 atoms (the And inside the Exists was flattened).
         assert_eq!(rule.body.len(), 2, "both atoms from the Exists body are present");
 
-        // The original existential variable name "z" must NOT appear — it was alpha-renamed.
-        let z_var = Term::Var("z".to_string());
-        let has_original_z = rule.body.iter().any(|a| match a {
-            Atom::Frame { obj, pred, val } => obj == &z_var || pred == &z_var || val == &z_var,
-            Atom::Member { obj, class } => obj == &z_var || class == &z_var,
-            Atom::Subclass { sub, sup } => sub == &z_var || sup == &z_var,
-            Atom::Equal { left, right } => left == &z_var || right == &z_var,
-            Atom::Builtin { args, .. } => args.iter().any(|t| t == &z_var),
-        });
-        assert!(
-            !has_original_z,
-            "existential var 'z' must be alpha-renamed (must not appear under original name)"
-        );
-
-        // A fresh var (starting with __ex) must appear in the body atoms instead.
-        let has_fresh = rule.body.iter().any(|a| match a {
-            Atom::Frame { obj, pred, val } => [obj, pred, val]
-                .iter()
-                .any(|t| matches!(t, Term::Var(v) if v.starts_with("__ex"))),
-            Atom::Member { obj, class } => [obj, class]
-                .iter()
-                .any(|t| matches!(t, Term::Var(v) if v.starts_with("__ex"))),
-            Atom::Builtin { args, .. } => args
-                .iter()
-                .any(|t| matches!(t, Term::Var(v) if v.starts_with("__ex"))),
-            _ => false,
-        });
-        assert!(has_fresh, "a fresh alpha-renamed existential var must appear in body");
+        // The variable of the `Exists` has a new name.
+        let mut names = BTreeSet::new();
+        for atom in &rule.body {
+            atom.each_term(&mut |t| {
+                if let Term::Var(v) = t {
+                    names.insert(v.clone());
+                }
+            });
+        }
+        assert!(!names.contains("z") && names.iter().any(|v| v.starts_with("__ex")), "{names:?}");
     }
 
     /// Round-trip: parse minimal XML and verify structural equality with hand-built Document.
@@ -2980,7 +1981,7 @@ mod tests {
     /// A known builtin IRI round-trips correctly.
     #[test]
     fn test_builtin_numeric_add_parses() {
-        let b = iri_to_builtin(
+        let b = Builtin::from_iri(
             "http://www.w3.org/2007/rif-builtin-function#numeric-add",
         )
         .expect("numeric-add must map to Builtin::NumericAdd");
@@ -3085,101 +2086,6 @@ mod tests {
 
         // Document must still validate (range-restriction holds: head ?x bound by body).
         // The import() call itself called validate(); the fact it returned Ok proves this.
-    }
-
-    /// Mutation check: disabling alpha_rename_cond produces duplicate body vars for
-    /// both the shadow and sibling patterns. This proves that alpha-renaming is the
-    /// load-bearing mechanism that fixes capture; tests (a) and (b) would be RED without it.
-    #[test]
-    fn test_capture_mutation_check() {
-        // Helper: collect all Term::Var object-position names from a flat disjunct.
-        fn body_obj_var_names(body: &[Atom]) -> Vec<String> {
-            body.iter().filter_map(|a| {
-                if let Atom::Frame { obj: Term::Var(v), .. } = a { Some(v.clone()) } else { None }
-            }).collect()
-        }
-
-        // --- Shadow pattern WITHOUT alpha_rename_cond ---
-        // Construct: And(Frame{obj:Var("x"),...}, Exists(["x"], Frame{obj:Var("x"),...}))
-        let make_shadow = || BodyCond::And(vec![
-            BodyCond::Atom(Atom::Frame {
-                obj: Term::Var("x".to_string()),
-                pred: Term::Iri("http://ex/p".to_string()),
-                val: Term::Iri("http://ex/v".to_string()),
-            }),
-            BodyCond::Exists(
-                vec!["x".to_string()],
-                Box::new(BodyCond::Atom(Atom::Frame {
-                    obj: Term::Var("x".to_string()),
-                    pred: Term::Iri("http://ex/q".to_string()),
-                    val: Term::Iri("http://ex/v".to_string()),
-                })),
-            ),
-        ]);
-
-        // Without alpha_rename_cond: expand_body drops the Exists wrapper → both atoms
-        // use obj=Var("x") → body_obj_var_names returns ["x", "x"].
-        let raw_disjuncts = expand_body(make_shadow());
-        assert_eq!(raw_disjuncts.len(), 1);
-        let raw_vars = body_obj_var_names(&raw_disjuncts[0]);
-        let raw_distinct: BTreeSet<_> = raw_vars.iter().cloned().collect();
-        // Mutation check (RED without rename): without alpha-rename, duplicate var detected.
-        assert_eq!(raw_distinct.len(), 1,
-            "mutation check: without alpha_rename_cond, shadow produces duplicate 'x' — \
-             capture confirmed (this assertion verifies the mutation FAILS; \
-             disable alpha_rename_cond in parse_implies and tests (a)/(b) go RED)");
-
-        // With alpha_rename_cond: distinct vars.
-        let mut counter = 0u32;
-        let mut universe: BTreeSet<String> = ["x".to_string()].into_iter().collect();
-        let renamed = alpha_rename_cond(make_shadow(), &mut counter, &mut universe);
-        let renamed_disjuncts = expand_body(renamed);
-        assert_eq!(renamed_disjuncts.len(), 1);
-        let renamed_vars = body_obj_var_names(&renamed_disjuncts[0]);
-        let renamed_distinct: BTreeSet<_> = renamed_vars.iter().cloned().collect();
-        assert_eq!(renamed_distinct.len(), 2,
-            "with alpha_rename_cond, shadow body vars are distinct (capture fixed)");
-
-        // --- Sibling pattern WITHOUT alpha_rename_cond ---
-        // Construct: And(Exists(["y"], Frame{val:Var("y")}), Exists(["y"], Frame{val:Var("y")}))
-        fn body_val_var_names(body: &[Atom]) -> Vec<String> {
-            body.iter().filter_map(|a| {
-                if let Atom::Frame { val: Term::Var(v), .. } = a { Some(v.clone()) } else { None }
-            }).collect()
-        }
-        let make_sibling = || BodyCond::And(vec![
-            BodyCond::Exists(
-                vec!["y".to_string()],
-                Box::new(BodyCond::Atom(Atom::Frame {
-                    obj: Term::Iri("http://ex/s".to_string()),
-                    pred: Term::Iri("http://ex/p".to_string()),
-                    val: Term::Var("y".to_string()),
-                })),
-            ),
-            BodyCond::Exists(
-                vec!["y".to_string()],
-                Box::new(BodyCond::Atom(Atom::Frame {
-                    obj: Term::Iri("http://ex/s".to_string()),
-                    pred: Term::Iri("http://ex/q".to_string()),
-                    val: Term::Var("y".to_string()),
-                })),
-            ),
-        ]);
-        let sib_raw_disjuncts = expand_body(make_sibling());
-        let sib_raw_vars = body_val_var_names(&sib_raw_disjuncts[0]);
-        let sib_raw_distinct: BTreeSet<_> = sib_raw_vars.iter().cloned().collect();
-        assert_eq!(sib_raw_distinct.len(), 1,
-            "mutation check: without alpha_rename_cond, sibling produces duplicate 'y'");
-
-        // With alpha_rename_cond → distinct.
-        let mut counter2 = 0u32;
-        let mut universe2: BTreeSet<String> = ["y".to_string()].into_iter().collect();
-        let sib_renamed = alpha_rename_cond(make_sibling(), &mut counter2, &mut universe2);
-        let sib_renamed_disjuncts = expand_body(sib_renamed);
-        let sib_renamed_vars = body_val_var_names(&sib_renamed_disjuncts[0]);
-        let sib_renamed_distinct: BTreeSet<_> = sib_renamed_vars.iter().cloned().collect();
-        assert_eq!(sib_renamed_distinct.len(), 2,
-            "with alpha_rename_cond, sibling body vars are distinct");
     }
 
     // ---- Silent-drop / fail-closed tests (Fix-2) ----------------------------
@@ -3585,7 +2491,7 @@ mod tests {
     /// func:count → Builtin::ListLength (was wrongly rejected as UnknownExternal).
     #[test]
     fn test_list_length_func_count_parses() {
-        let b = iri_to_builtin("http://www.w3.org/2007/rif-builtin-function#count")
+        let b = Builtin::from_iri("http://www.w3.org/2007/rif-builtin-function#count")
             .expect("func:count must map to Builtin::ListLength (Fix-4)");
         assert_eq!(b, Builtin::ListLength);
     }
@@ -4515,196 +3421,6 @@ mod tests {
 
     // ---- Positional Atom tests (sq-n7y15) -----------------------------------
 
-    /// A binary positional Atom in a bare fact imports as `Atom::Frame`.
-    /// `Atom(http://ex/P, http://ex/a, http://ex/b)` ≡ `a[P → b]`.
-    #[test]
-    fn test_positional_atom_binary_fact_imports_as_frame() {
-        let xml = br#"<Document xmlns="http://www.w3.org/2007/rif#">
-  <payload><Group><sentences>
-    <Atom>
-      <op><Const type="http://www.w3.org/2007/rif#iri">http://ex/P</Const></op>
-      <args ordered="yes">
-        <Const type="http://www.w3.org/2007/rif#iri">http://ex/a</Const>
-        <Const type="http://www.w3.org/2007/rif#iri">http://ex/b</Const>
-      </args>
-    </Atom>
-  </sentences></Group></payload>
-</Document>"#;
-        let doc = import(xml).expect("binary positional Atom fact must import");
-        assert_eq!(doc.rules.len(), 1);
-        let rule = &doc.rules[0];
-        assert!(rule.body.is_empty(), "fact has no body");
-        assert_eq!(rule.head.len(), 1);
-        assert_eq!(
-            rule.head[0],
-            Atom::Frame {
-                obj: Term::Iri("http://ex/a".to_string()),
-                pred: Term::Iri("http://ex/P".to_string()),
-                val: Term::Iri("http://ex/b".to_string()),
-            },
-            "binary positional Atom must map to Frame{{obj=a, pred=P, val=b}}"
-        );
-    }
-
-    /// A unary positional Atom in a bare fact imports as `Atom::Member`.
-    /// `Atom(http://ex/C, http://ex/a)` ≡ `a # C`.
-    #[test]
-    fn test_positional_atom_unary_fact_imports_as_member() {
-        let xml = br#"<Document xmlns="http://www.w3.org/2007/rif#">
-  <payload><Group><sentences>
-    <Atom>
-      <op><Const type="http://www.w3.org/2007/rif#iri">http://ex/C</Const></op>
-      <args ordered="yes">
-        <Const type="http://www.w3.org/2007/rif#iri">http://ex/a</Const>
-      </args>
-    </Atom>
-  </sentences></Group></payload>
-</Document>"#;
-        let doc = import(xml).expect("unary positional Atom fact must import");
-        assert_eq!(doc.rules.len(), 1);
-        let rule = &doc.rules[0];
-        assert!(rule.body.is_empty(), "fact has no body");
-        assert_eq!(rule.head.len(), 1);
-        assert_eq!(
-            rule.head[0],
-            Atom::Member {
-                obj: Term::Iri("http://ex/a".to_string()),
-                class: Term::Iri("http://ex/C".to_string()),
-            },
-            "unary positional Atom must map to Member{{obj=a, class=C}}"
-        );
-    }
-
-    /// Positional Atoms in a rule body (body condition position) import correctly.
-    /// A Forall: head :- Atom(P x y) maps to Frame in the body.
-    #[test]
-    fn test_positional_atom_in_rule_body() {
-        let xml = br#"<Document xmlns="http://www.w3.org/2007/rif#">
-  <payload><Group><sentences>
-    <Forall>
-      <declare><Var>x</Var></declare>
-      <declare><Var>y</Var></declare>
-      <formula><Implies>
-        <if>
-          <Atom>
-            <op><Const type="http://www.w3.org/2007/rif#iri">http://ex/R</Const></op>
-            <args ordered="yes"><Var>x</Var><Var>y</Var></args>
-          </Atom>
-        </if>
-        <then>
-          <Frame>
-            <object><Var>x</Var></object>
-            <slot>
-              <Const type="http://www.w3.org/2007/rif#iri">http://ex/relatedTo</Const>
-              <Var>y</Var>
-            </slot>
-          </Frame>
-        </then>
-      </Implies></formula>
-    </Forall>
-  </sentences></Group></payload>
-</Document>"#;
-        let doc = import(xml).expect("positional Atom in body must import");
-        assert_eq!(doc.rules.len(), 1);
-        let rule = &doc.rules[0];
-        assert_eq!(rule.body.len(), 1, "body has one positional Atom");
-        assert_eq!(
-            rule.body[0],
-            Atom::Frame {
-                obj: Term::Var("x".to_string()),
-                pred: Term::Iri("http://ex/R".to_string()),
-                val: Term::Var("y".to_string()),
-            },
-            "binary positional Atom in body must map to Frame"
-        );
-        assert_eq!(rule.head.len(), 1);
-    }
-
-    /// Positional Atom in the HEAD of a rule imports as Frame. sq-n7y15
-    #[test]
-    fn test_positional_atom_in_rule_head() {
-        let xml = br#"<Document xmlns="http://www.w3.org/2007/rif#">
-  <payload><Group><sentences>
-    <Forall>
-      <declare><Var>x</Var></declare>
-      <declare><Var>y</Var></declare>
-      <formula><Implies>
-        <if>
-          <Frame>
-            <object><Var>x</Var></object>
-            <slot>
-              <Const type="http://www.w3.org/2007/rif#iri">http://ex/p</Const>
-              <Var>y</Var>
-            </slot>
-          </Frame>
-        </if>
-        <then>
-          <Atom>
-            <op><Const type="http://www.w3.org/2007/rif#iri">http://ex/Q</Const></op>
-            <args ordered="yes"><Var>x</Var><Var>y</Var></args>
-          </Atom>
-        </then>
-      </Implies></formula>
-    </Forall>
-  </sentences></Group></payload>
-</Document>"#;
-        let doc = import(xml).expect("positional Atom in head must import");
-        assert_eq!(doc.rules.len(), 1);
-        let rule = &doc.rules[0];
-        assert_eq!(rule.head.len(), 1);
-        assert_eq!(
-            rule.head[0],
-            Atom::Frame {
-                obj: Term::Var("x".to_string()),
-                pred: Term::Iri("http://ex/Q".to_string()),
-                val: Term::Var("y".to_string()),
-            },
-            "binary positional Atom in head must map to Frame"
-        );
-    }
-
-    /// Arity-0 positional Atom is rejected fail-closed. sq-n7y15
-    #[test]
-    fn test_positional_atom_arity_0_rejected() {
-        let xml = br#"<Document xmlns="http://www.w3.org/2007/rif#">
-  <payload><Group><sentences>
-    <Atom>
-      <op><Const type="http://www.w3.org/2007/rif#iri">http://ex/P</Const></op>
-      <args ordered="yes"></args>
-    </Atom>
-  </sentences></Group></payload>
-</Document>"#;
-        let err = import(xml).expect_err("arity-0 positional Atom must be rejected fail-closed");
-        assert!(
-            matches!(err, ImportError::UnrecognizedElement { ref tag } if tag.contains("arity 0")),
-            "expected UnrecognizedElement mentioning 'arity 0', got: {}",
-            err
-        );
-    }
-
-    /// Arity-3+ positional Atom is rejected fail-closed. sq-n7y15
-    #[test]
-    fn test_positional_atom_arity_3_rejected() {
-        let xml = br#"<Document xmlns="http://www.w3.org/2007/rif#">
-  <payload><Group><sentences>
-    <Atom>
-      <op><Const type="http://www.w3.org/2007/rif#iri">http://ex/T</Const></op>
-      <args ordered="yes">
-        <Const type="http://www.w3.org/2007/rif#iri">http://ex/a</Const>
-        <Const type="http://www.w3.org/2007/rif#iri">http://ex/b</Const>
-        <Const type="http://www.w3.org/2007/rif#iri">http://ex/c</Const>
-      </args>
-    </Atom>
-  </sentences></Group></payload>
-</Document>"#;
-        let err = import(xml).expect_err("arity-3 positional Atom must be rejected fail-closed");
-        assert!(
-            matches!(err, ImportError::UnrecognizedElement { ref tag } if tag.contains("arity 3")),
-            "expected UnrecognizedElement mentioning 'arity 3', got: {}",
-            err
-        );
-    }
-
     /// Non-IRI operator in a positional Atom is rejected fail-closed. sq-n7y15
     #[test]
     fn test_positional_atom_non_iri_op_rejected() {
@@ -4724,69 +3440,6 @@ mod tests {
             matches!(err, ImportError::MalformedXml(_)),
             "expected MalformedXml for non-IRI Atom operator, got: {}",
             err
-        );
-    }
-
-    /// Mutation check: swapping arg order (arg1 ↔ arg2) in a binary positional Atom
-    /// must change the parsed Frame (obj ≠ val). This proves that arg ORDER is preserved
-    /// and the mapping is not accidentally order-insensitive. sq-n7y15
-    #[test]
-    fn test_positional_atom_arg_order_mutation() {
-        // Normal order: Atom(P, a, b) → Frame{obj=a, pred=P, val=b}
-        let normal_xml = br#"<Document xmlns="http://www.w3.org/2007/rif#">
-  <payload><Group><sentences>
-    <Atom>
-      <op><Const type="http://www.w3.org/2007/rif#iri">http://ex/P</Const></op>
-      <args ordered="yes">
-        <Const type="http://www.w3.org/2007/rif#iri">http://ex/a</Const>
-        <Const type="http://www.w3.org/2007/rif#iri">http://ex/b</Const>
-      </args>
-    </Atom>
-  </sentences></Group></payload>
-</Document>"#;
-        // Swapped order: Atom(P, b, a) → Frame{obj=b, pred=P, val=a}
-        let swapped_xml = br#"<Document xmlns="http://www.w3.org/2007/rif#">
-  <payload><Group><sentences>
-    <Atom>
-      <op><Const type="http://www.w3.org/2007/rif#iri">http://ex/P</Const></op>
-      <args ordered="yes">
-        <Const type="http://www.w3.org/2007/rif#iri">http://ex/b</Const>
-        <Const type="http://www.w3.org/2007/rif#iri">http://ex/a</Const>
-      </args>
-    </Atom>
-  </sentences></Group></payload>
-</Document>"#;
-        let doc_normal = import(normal_xml).expect("normal-order binary Atom must import");
-        let doc_swapped = import(swapped_xml).expect("swapped-order binary Atom must import");
-
-        let atom_normal = &doc_normal.rules[0].head[0];
-        let atom_swapped = &doc_swapped.rules[0].head[0];
-
-        // Mutation check: the two documents must produce DIFFERENT atoms.
-        assert_ne!(
-            atom_normal, atom_swapped,
-            "mutation check FAILED: swapping arg order must produce a different Frame; \
-             arg-order mapping appears order-insensitive (this test must be RED if \
-             arg1/arg2 are reversed in parse_positional_atom)"
-        );
-        // Verify the exact mapping: normal → obj=a, val=b; swapped → obj=b, val=a.
-        assert_eq!(
-            atom_normal,
-            &Atom::Frame {
-                obj: Term::Iri("http://ex/a".to_string()),
-                pred: Term::Iri("http://ex/P".to_string()),
-                val: Term::Iri("http://ex/b".to_string()),
-            },
-            "normal order: first arg is obj, second is val"
-        );
-        assert_eq!(
-            atom_swapped,
-            &Atom::Frame {
-                obj: Term::Iri("http://ex/b".to_string()),
-                pred: Term::Iri("http://ex/P".to_string()),
-                val: Term::Iri("http://ex/a".to_string()),
-            },
-            "swapped order: first arg is obj (b), second is val (a)"
         );
     }
 
@@ -4851,11 +3504,11 @@ mod tests {
         );
     }
 
-    /// Direct unit test of the `unique_child` helper — covers all three branches (zero → `None`,
+    /// Direct unit test of the `role` helper — covers all three branches (zero → `None`,
     /// one → `Some`, more-than-one → `Err`) without routing through `import`, so the new code is
     /// directly (not only integration-) covered.
     #[test]
-    fn test_unique_child_helper_branches() {
+    fn test_role_helper_branches() {
         fn leaf(tag: &str) -> XmlNode {
             XmlNode { tag: tag.to_string(), text: String::new(), attrs: Vec::new(), children: Vec::new() }
         }
@@ -4868,16 +3521,16 @@ mod tests {
         };
         // Exactly one <b> → Ok(Some(<b>)).
         assert!(
-            matches!(parent.unique_child("b", "Parent"), Ok(Some(n)) if n.tag == "b"),
+            matches!(parent.role("b"), Ok(Some(n)) if n.tag == "b"),
             "exactly one <b> must return Ok(Some)"
         );
         // Zero <c> → Ok(None) (caller keeps its own "missing" diagnostic).
         assert!(
-            matches!(parent.unique_child("c", "Parent"), Ok(None)),
+            matches!(parent.role("c"), Ok(None)),
             "absent <c> must return Ok(None), not an error"
         );
         // Two <a> → Err(MalformedXml) naming the tag + "duplicate".
-        match parent.unique_child("a", "Parent") {
+        match parent.role("a") {
             Err(ImportError::MalformedXml(msg)) => {
                 assert!(msg.contains("duplicate"), "message must say 'duplicate': {}", msg);
                 assert!(msg.contains("<a>"), "message must name <a>: {}", msg);

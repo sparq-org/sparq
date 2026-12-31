@@ -425,38 +425,38 @@ fn function_key(
     doc
 }
 
+/// A result joins with a fact that writes the same value in another way, whether the fact is
+/// stated or derived.
 #[test]
-fn derived_keys_can_turn_function_bindings_into_value_checks() {
+fn results_join_with_facts_by_value() {
     let int = Term::int;
     let text = |s: &str| Term::string(s);
-    for (op, args, checks) in [
-        (NumericAdd, vec![int(1), int(2)], true),
-        (NumericSubtract, vec![int(4), int(1)], true),
-        (NumericMultiply, vec![int(3), int(1)], true),
-        (NumericDivide, vec![int(6), int(2)], true),
-        (StringConcat, vec![text("3"), text("")], true),
-        (ListLength, vec![Term::List(vec![int(0); 3])], true),
-        // These functions can read stored lists. Their rules keep premise
-        // order even after the first round, so the pattern checks identity.
-        (StringLength, vec![text("abc")], false),
-        (StringLowerCase, vec![text("3")], false),
-        (StringUpperCase, vec![text("3")], false),
-        (StringEncodeForUri, vec![text("3")], false),
-        (ListConcatenate, vec![Term::List(vec![int(3)])], false),
+    let three = || typed("03", "integer");
+    for (op, args, key) in [
+        (NumericAdd, vec![int(1), int(2)], three()),
+        (NumericSubtract, vec![int(4), int(1)], typed("3.0", "decimal")),
+        (NumericMultiply, vec![int(3), int(1)], typed("+3", "byte")),
+        (NumericDivide, vec![int(6), int(2)], three()),
+        (StringConcat, vec![text("3"), text("")], typed("3", "token")),
+        (ListLength, vec![Term::List(vec![int(0); 3])], three()),
+        (StringLength, vec![text("abc")], three()),
+        (StringLowerCase, vec![text("A")], typed("a", "NCName")),
+        (StringUpperCase, vec![text("a")], typed("A", "Name")),
+        (StringEncodeForUri, vec![text("3")], typed("3", "token")),
+        (ListConcatenate, vec![Term::List(vec![int(3)])], Term::List(vec![three()])),
     ] {
-        let mut key = typed("03", "integer");
-        if op == ListConcatenate {
-            key = Term::List(vec![key]);
-        }
         for subject in [true, false] {
             for derived in [true, false] {
                 let doc = function_key(op, args.clone(), key.clone(), subject, derived);
                 let rows = compare(&doc).unwrap();
                 let hit = rows.iter().any(|[_, p, _]| p.to_string() == "<urn:hit>");
-                assert_eq!(hit, derived && checks, "{op:?} {subject} {derived}");
+                assert!(hit, "{op:?} {subject} {derived}");
             }
         }
     }
+    // Not a value: `1.0E0` is no decimal.
+    let doc = function_key(NumericAdd, vec![int(0), int(1)], typed("1.0E0", "double"), true, false);
+    assert!(!compare(&doc).unwrap().iter().any(|[_, p, _]| p.to_string() == "<urn:hit>"));
 }
 
 #[test]
@@ -554,8 +554,8 @@ fn source_sensitive_names_and_empty_conclusions_keep_their_n3_meaning() {
 
 #[test]
 fn list_arguments_share_the_formula_nesting_limit() {
-    // The enclosing premise consumes one of the parser's 64 levels.
-    for depth in [63, 64] {
+    // The enclosing premise and the list of arguments take two of the parser's 64 levels.
+    for depth in [62, 63] {
         let list = (0..depth).fold(iri("v"), |t, _| Term::List(vec![t]));
         let mut doc = Document::new();
         doc.push(Rule::implies(
@@ -566,7 +566,7 @@ fn list_arguments_share_the_formula_nesting_limit() {
             }],
         ));
         let result = compare(&doc);
-        if depth == 63 {
+        if depth == 62 {
             assert_eq!(result.unwrap().len(), 1);
         } else {
             assert!(result.is_err());

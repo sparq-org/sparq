@@ -891,17 +891,17 @@ pub const SUITES: &[Suite] = &[
     // sq-pbz04.5.5 (epic sq-pbz04.5) — the W3C RIF WG test-suite CONFORMANCE
     // arm, Core subset. The runner is crate-local here (`tests/rif_wg_core_suite.rs`)
     // but behind the OPT-IN `rif-wg-core` feature (forwards to sparq-reason/rif-xml — the
-    // RIF/XML importer + rif-core model — plus sparq-substrate/numeric for the
-    // value-aware conclusion compare) so the default + `--workspace` builds neither link
+    // RIF/XML importer + rif-core model) so the default + `--workspace` builds neither link
     // the importer nor go red — the lean-core posture. DISTINCT from the sparq-EXTENSION
     // `rif_core_suite.rs` expressivity ratchet (below): THIS drives the ACTUAL W3C RIF WG
     // test cases (the pinned Core_v1.22 archive) end-to-end through the real path —
-    // RIF/XML import → validate → closure → conclusion oracle — as a STANDARDS-suite lane
+    // RIF/XML import → validate → `Document::entails` — as a STANDARDS-suite lane
     // (family "W3C RIF") with an HONEST denominator: the printed per-category skip
     // taxonomy IS the denominator's honesty. The FLOOR is the ACTUAL MEASURED pass count
     // at the pinned archive — MEASURED 5 (3 PositiveEntailment + 1 PositiveSyntax +
     // 1 NegativeSyntax) after sq-n7y15 positional-Atom import and sq-jsgyn multi-slot
-    // frame import; arity-3+ atoms, Import-closure and local constants still skip.
+    // frame import. Atoms of any arity and local constants are read since #2899, which the
+    // next measured run counts; the closure of `<Import>` directives still skips.
     // The load-bearing NET vacuity rule (un-importable premise = SKIP, never a vacuous
     // "not entailed") is enforced + tested. RISE-READY: the floor ratchets up as importer
     // Core coverage grows. The SPARQL RIF entailment regime (sparql11/entailment rif01..rif06)
@@ -923,8 +923,8 @@ pub const SUITES: &[Suite] = &[
         ratchet_floor: 5,
         floor_basis: "pass",
         note: "the W3C RIF WG test cases (Core dialect, pinned Core_v1.22 archive) driven \
-               end-to-end through the real RIF/XML import -> validate -> closure -> \
-               conclusion oracle; an HONEST-denominator standards lane (the printed \
+               end-to-end through the real RIF/XML import -> validate -> \
+               Document::entails; an HONEST-denominator standards lane (the printed \
                skip taxonomy is the honesty), NET-vacuity-guarded, floor = the MEASURED \
                pass count (5 at the sq-jsgyn multi-slot-frame importer, rise-ready)",
     },
@@ -1193,15 +1193,17 @@ pub const SUITES: &[Suite] = &[
         // validates + fires, numeric value-unequal is vacuous, non-numeric still fails
         // closed) when the NUMERIC half of the value-space deferral landed on the
         // sq-v5evr comparator.
+        // #2899 — raised to 102: relations of any arity, calls inside terms, entailed
+        // conditions, and equality of constants of every datatype.
         // Mirrors RIF_CORE_FLOOR in rif_core_suite.rs (scoreboard_floors guard checks sync).
-        ratchet_floor: 76,
+        ratchet_floor: 102,
         floor_basis: "expressivity assertions (sparq EXTENSION over the RIF-Core subset, \
                       NOT the normative W3C SPARQL-RIF conformance suite)",
         note: "EXTENSION ratchet — sparq's own faithful expressivity battery over the \
                RIF-CORE (monotone Horn) subset implemented by sparq-reason's rif:: \
-               front-end (frame/membership/subclass/equality, recursion, numeric/string/\
-               list builtins with range-restriction safety, monotonicity, the canonical \
-               rif01 uncle rule); the normative SPARQL-RIF Core Entailment Regime + full \
+               front-end (frame/membership/subclass/relation/equality, recursion, \
+               numeric/string/list builtins with range-restriction safety, monotonicity, \
+               entailed conditions, the canonical rif01 uncle rule); the normative SPARQL-RIF Core Entailment Regime + full \
                RIF-BLD/PRD are documented out-of-scope, asserted genuinely-rejected, \
                never faked as passes",
     },

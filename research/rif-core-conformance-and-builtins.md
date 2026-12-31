@@ -7,6 +7,12 @@
 > workstream into six disjoint child beads the fleet implements. Everything below is
 > **designed-only** unless explicitly marked BUILT.
 
+> **State since #2899.** The importer, the W3C arm and the builtins exist. So do positional
+> atoms of any arity, calls inside terms, `rif:local` constants, conditions in any order and
+> equality by value for every datatype. The conclusion matching of §4 is gone:
+> `rif::Document::entails` decides a conclusion, and `rif_xml::import_condition` reads it.
+> `Import` of RDF graphs and of documents with imports is what RIF-Core still lacks here.
+
 ## 1. Ground truth — what is actually BUILT (verified against `origin/main`)
 
 The epic said "there is no RIF conformance-suite arm today". That is **half right**:
@@ -61,6 +67,12 @@ is exactly the divergence risk seam 2 exists to kill. The lean-core invariant
 (`sparq-core`/`sparq-engine` defaults, wasm byte floor) is untouched.
 
 ## 3. Builtin surface — sound-to-map now vs honestly deferred
+
+> **Superseded for the builtins (#2899).** `sparq_reason::rif_dtb` implements the builtins of
+> RIF-DTB with the semantics of the standard instead of mapping them to `math:`/`string:`/`list:`,
+> so none of the deferrals of §3.2 is left. The mappings of §3.1 are gone too: they converted
+> strings to numbers, which RIF-DTB does not. What a call cannot decide is listed in the
+> documentation of the module. The rest of this section is the record of the first design.
 
 RIF-Core imports its builtins from XPath/XQuery 1.0 F&O via RIF-DTB. The existing 16
 builtins already map (numeric add/sub/mul/div + the five comparisons, string

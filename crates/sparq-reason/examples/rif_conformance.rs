@@ -28,7 +28,7 @@
 //
 // The oracle is a condensed re-statement of the `rif-wg-core` lane's rules
 // (crates/sparq-conformance/tests/rif_wg_core_suite.rs — the authoritative,
-// ratchet-carrying copy): import → validate → closure → conclusion satisfaction, the
+// ratchet-carrying copy): import → validate → `Document::entails` of the conclusion, the
 // NET vacuity rule (an un-importable premise is a SKIP, NEVER a vacuous pass — in
 // either polarity), and the genuine-violation criterion for the reject kinds (a
 // rejection merely because a construct is unsupported never launders into a
@@ -40,8 +40,7 @@ fn main() {
 }
 
 mod runner {
-    use sparq_core::dict::{Dict, Id};
-    use sparq_reason::rif::{Atom, Document, RifError, Term};
+    use sparq_reason::rif::{Document, RifError};
     use sparq_reason::rif_xml::{self, ImportError};
     use std::collections::BTreeMap;
     use std::path::{Path, PathBuf};
@@ -108,6 +107,8 @@ mod runner {
             ImportError::NamedArgUniterm { .. }
             | ImportError::UnrecognizedElement { .. }
             | ImportError::MalformedXml(_)
+            | ImportError::UndeclaredVariable { .. }
+            | ImportError::TwoContexts { .. }
             | ImportError::ValidationFailed(_) => "skip:condition-shape",
         }
     }
@@ -119,11 +120,16 @@ mod runner {
     fn is_genuine_core_violation(re: &RifError) -> bool {
         match re {
             RifError::UnboundHeadVar { .. }
+            | RifError::UnboundBodyVar { .. }
             | RifError::UnboundBuiltinInput { .. }
+            | RifError::PredicateAsTerm { .. }
             | RifError::BadBuiltinArity { .. }
             | RifError::BuiltinInHead { .. }
             | RifError::EqualInConclusion => true,
-            RifError::DistinctGroundEqual { .. } | RifError::Nonmonotonic { .. } => false,
+            RifError::DistinctGroundEqual { .. }
+            | RifError::RelationName { .. }
+            | RifError::ReservedIri { .. }
+            | RifError::Nonmonotonic { .. } => false,
         }
     }
 
@@ -173,218 +179,36 @@ mod runner {
         format!("{}-{}.rif", id, suffix)
     }
 
-    /// Wrap a bare conclusion element (a W3C conclusion file is a bare
-    /// `<Frame>`/`<Atom>`/`<Member>`/`<Subclass>` root, not a `<Document>`) in the
-    /// standard scaffold so the importer parses it as a ground fact.
-    fn wrap_conclusion(src: &str) -> String {
-        let body = if src.trim_start().starts_with("<?xml") {
-            match src.find("?>") {
-                Some(pos) => &src[pos + 2..],
-                None => src,
-            }
-        } else {
-            src
-        };
-        format!(
-            "<Document xmlns=\"http://www.w3.org/2007/rif#\">\
-             <payload><Group><sentence>{}</sentence></Group></payload></Document>",
-            body.trim()
-        )
-    }
-
-    // ------------------------------------------------------- conclusion oracle
-
-    /// Lower a ground existential-free conclusion `Document` to its positive atoms, or
-    /// `None` if it is outside that shape (→ `skip:condition-shape`). Encodability of
-    /// every term is REQUIRED here — the LOAD-BEARING guard against a NET false-pass
-    /// (an un-encodable non-conclusion must not read as "not entailed").
-    fn conclusion_ground_triples(doc: &Document) -> Option<Vec<Atom>> {
-        let mut atoms = Vec::new();
-        for rule in &doc.rules {
-            if !rule.body.is_empty() {
-                return None;
-            }
-            for head in &rule.head {
-                match head {
-                    Atom::Frame { .. } | Atom::Member { .. } | Atom::Subclass { .. } => {
-                        if !atom_is_encodable_ground(head) {
-                            return None;
-                        }
-                        atoms.push(head.clone());
-                    }
-                    Atom::Equal { .. } | Atom::Builtin { .. } => return None,
-                }
-            }
-        }
-        if atoms.is_empty() {
-            None
-        } else {
-            Some(atoms)
-        }
-    }
-
-    fn term_is_encodable(t: &Term) -> bool {
-        matches!(t, Term::Iri(_) | Term::Lit { .. })
-    }
-
-    fn atom_is_encodable_ground(a: &Atom) -> bool {
-        match a {
-            Atom::Frame { obj, pred, val } => {
-                term_is_encodable(obj) && term_is_encodable(pred) && term_is_encodable(val)
-            }
-            Atom::Member { obj, class } => term_is_encodable(obj) && term_is_encodable(class),
-            Atom::Subclass { sub, sup } => term_is_encodable(sub) && term_is_encodable(sup),
-            Atom::Equal { .. } | Atom::Builtin { .. } => false,
-        }
-    }
-
-    const RDF_TYPE: &str = "http://www.w3.org/1999/02/22-rdf-syntax-ns#type";
-    const RDFS_SUBCLASS_OF: &str = "http://www.w3.org/2000/01/rdf-schema#subClassOf";
-
-    fn atom_to_triple_terms(a: &Atom) -> Option<[Term; 3]> {
-        match a {
-            Atom::Frame { obj, pred, val } => Some([obj.clone(), pred.clone(), val.clone()]),
-            Atom::Member { obj, class } => Some([
-                obj.clone(),
-                Term::Iri(RDF_TYPE.to_string()),
-                class.clone(),
-            ]),
-            Atom::Subclass { sub, sup } => Some([
-                sub.clone(),
-                Term::Iri(RDFS_SUBCLASS_OF.to_string()),
-                sup.clone(),
-            ]),
-            _ => None,
-        }
-    }
-
-    fn term_to_id(dict: &mut Dict, t: &Term) -> Option<Id> {
-        use oxrdf::{Literal, NamedNode, Term as OxTerm};
-        match t {
-            Term::Iri(iri) => Some(dict.intern(&OxTerm::NamedNode(NamedNode::new_unchecked(
-                iri.clone(),
-            )))),
-            Term::Lit { lex, datatype } => {
-                let lit = Literal::new_typed_literal(
-                    lex.clone(),
-                    NamedNode::new_unchecked(datatype.clone()),
-                );
-                Some(dict.intern(&OxTerm::Literal(lit)))
-            }
-            Term::Var(_) | Term::List(_) => None,
-        }
-    }
-
-    fn numeric_value(t: &Term) -> Option<sparq_substrate::numeric::Num> {
-        use oxrdf::{Literal, NamedNode};
-        if let Term::Lit { lex, datatype } = t {
-            let lit =
-                Literal::new_typed_literal(lex.clone(), NamedNode::new_unchecked(datatype.clone()));
-            sparq_substrate::numeric::as_numeric(&lit)
-        } else {
-            None
-        }
-    }
-
-    /// Does the closure satisfy a ground conclusion triple? Subject/predicate compare
-    /// by exact dict identity; the object VALUE-AWARE when numeric (restricted to the
-    /// exact-rational tiers via `Num::to_dec()` — float/double keep exact identity, as
-    /// in the `rif-wg-core` lane), else exact identity.
-    fn closure_satisfies(dict: &mut Dict, closure: &[[Id; 3]], triple: &[Term; 3]) -> bool {
-        let sid = match term_to_id(dict, &triple[0]) {
-            Some(i) => i,
-            None => return false,
-        };
-        let pid = match term_to_id(dict, &triple[1]) {
-            Some(i) => i,
-            None => return false,
-        };
-        let want_num = numeric_value(&triple[2]);
-        let oid = term_to_id(dict, &triple[2]);
-        for row in closure {
-            if row[0] != sid || row[1] != pid {
-                continue;
-            }
-            if let Some(oid) = oid {
-                if row[2] == oid {
-                    return true;
-                }
-            }
-            if let Some(want) = want_num {
-                if let (Some(want_dec), oxrdf::Term::Literal(l)) = (want.to_dec(), dict.term(row[2]))
-                {
-                    if let Some(got_dec) =
-                        sparq_substrate::numeric::as_numeric(&l).and_then(|n| n.to_dec())
-                    {
-                        if got_dec.cmp(want_dec) == Some(std::cmp::Ordering::Equal) {
-                            return true;
-                        }
-                    }
-                }
-            }
-        }
-        false
-    }
-
-    fn closure_entails_conclusion(dict: &mut Dict, closure: &[[Id; 3]], atoms: &[Atom]) -> bool {
-        atoms.iter().all(|a| {
-            atom_to_triple_terms(a)
-                .map(|t| closure_satisfies(dict, closure, &t))
-                .unwrap_or(false)
-        })
-    }
-
     // ----------------------------------------------------------- per-test drivers
 
     fn import_or_skip(src: &str) -> Result<Document, &'static str> {
         rif_xml::import(src.as_bytes()).map_err(|e| skip_bucket(&e))
     }
 
-    /// (Positive|Negative)EntailmentTest. The NET vacuity rule lives here: an
-    /// un-importable NET premise is a SKIP, never a vacuous pass.
+    /// (Positive|Negative)EntailmentTest. The NET vacuity rule lives here: a premise that
+    /// cannot be read, or a question whose answer is not known, is a SKIP, never a pass.
     fn run_entailment(kind: TestKind, dir: &Path, id: &str) -> Outcome {
-        let premise_src = match read_rif(dir, &rif_name(id, "premise")) {
-            Some(s) => s,
-            None => return Outcome::Skip("skip:condition-shape"),
+        let positive = kind == TestKind::PositiveEntailment;
+        let asked = if positive { "conclusion" } else { "nonconclusion" };
+        let (Some(premise), Some(condition)) =
+            (read_rif(dir, &rif_name(id, "premise")), read_rif(dir, &rif_name(id, asked)))
+        else {
+            return Outcome::Skip("skip:condition-shape");
         };
-        let doc = match import_or_skip(&premise_src) {
-            Ok(d) => d,
+        let premise = match import_or_skip(&premise) {
+            Ok(premise) => premise,
             Err(bucket) => return Outcome::Skip(bucket),
         };
-        let mut dict = Dict::default();
-        let closure = match doc.closure(&mut dict) {
-            Ok(c) => c,
-            Err(_) => return Outcome::Skip("skip:condition-shape"),
+        let condition = match rif_xml::import_condition(condition.as_bytes()) {
+            Ok(condition) => condition,
+            Err(e) => return Outcome::Skip(skip_bucket(&e)),
         };
-        let concl_suffix = match kind {
-            TestKind::PositiveEntailment => "conclusion",
-            TestKind::NegativeEntailment => "nonconclusion",
-            _ => unreachable!("run_entailment only for entailment kinds"),
-        };
-        let concl_src = match read_rif(dir, &rif_name(id, concl_suffix)) {
-            Some(s) => s,
-            None => return Outcome::Skip("skip:condition-shape"),
-        };
-        let concl_doc = match import_or_skip(&wrap_conclusion(&concl_src)) {
-            Ok(d) => d,
-            Err(_) => return Outcome::Skip("skip:condition-shape"),
-        };
-        let atoms = match conclusion_ground_triples(&concl_doc) {
-            Some(a) => a,
-            None => return Outcome::Skip("skip:condition-shape"),
-        };
-        let entailed = closure_entails_conclusion(&mut dict, &closure, &atoms);
-        match (kind, entailed) {
-            (TestKind::PositiveEntailment, true) | (TestKind::NegativeEntailment, false) => {
-                Outcome::Pass
-            }
-            (TestKind::PositiveEntailment, false) => {
-                Outcome::Fail(format!("{}: conclusion NOT entailed by closure", id))
-            }
-            (TestKind::NegativeEntailment, true) => {
-                Outcome::Fail(format!("{}: non-conclusion WAS entailed by closure", id))
-            }
-            _ => unreachable!(),
+        match premise.entails(&condition) {
+            Ok(Some(entailed)) if entailed == positive => Outcome::Pass,
+            Ok(Some(true)) => Outcome::Fail(format!("{}: the non-conclusion is entailed", id)),
+            Ok(Some(false)) => Outcome::Fail(format!("{}: the conclusion is not entailed", id)),
+            Ok(None) => Outcome::Skip("skip:undecided"),
+            Err(_) => Outcome::Skip("skip:condition-shape"),
         }
     }
 
@@ -415,7 +239,9 @@ mod runner {
             Err(e) => {
                 let genuinely_modelled = match &e {
                     ImportError::ValidationFailed(re) => is_genuine_core_violation(re),
-                    ImportError::InconsistentImport { .. } => true,
+                    ImportError::InconsistentImport { .. }
+                    | ImportError::UndeclaredVariable { .. }
+                    | ImportError::TwoContexts { .. } => true,
                     _ => false,
                 };
                 if genuinely_modelled {

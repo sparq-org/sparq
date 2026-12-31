@@ -7,6 +7,31 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- **All built-ins of RIF-DTB** in `sparq-reason`, for RIF-Core rules and, with the new
+  feature `rif-builtins`, as predicates of N3 rules: numbers, booleans, strings with XPath
+  regular expressions, dates, times and durations, lists, language-tagged text, guards and
+  casts. Arguments are typed, so a string is no longer read as a number in RIF rules, and
+  results join with facts by value.
+- **The other rule forms of RIF-Core** in `sparq-reason`: positional atoms with any number of
+  arguments (`rif::Atom::Relation`), function calls inside terms (`rif::Term::External`),
+  `rif:local` constants, conditions in any order, and equality of constants of every datatype.
+- **`rif::Document::entails`** tells whether a condition follows from a RIF document, does not
+  follow, or is not decided. `rif_xml::import_condition` reads such a condition from RIF/XML.
+
+### Changed
+
+- **BREAKING** `rif::Builtin` is now `rif_dtb::Builtin`: it has a variant for every
+  built-in and is `#[non_exhaustive]`, and `inputs()` replaces `arity()`. The closure of a
+  RIF document writes each literal in one form for its value, a whole decimal as `xsd:integer`.
+- **BREAKING** a positional atom in RIF/XML is an `Atom::Relation`. Before, `p(a)` was read as
+  the membership `a # p` and `p(a b)` as the frame `a[p -> b]`, which RIF keeps apart. In the
+  closure of a RIF document these atoms have a predicate of their own, `rif::relation_iri`.
+- **BREAKING** RIF equality compares values of one datatype family only: `1 = 1.0E0` no longer
+  holds. `rif::RifError` and `rif_xml::ImportError` have new variants, among them for variables
+  that nothing declares or binds, and for a constant that is a predicate and an individual.
+
 ## [0.2.0] - 2026-12-30
 
 ### Added

@@ -5,33 +5,35 @@
 //! [`Document::to_n3_source`] exports the same facts, implications and builtin
 //! calls as N3. Both entry points run the checks in [`Document::validate`].
 //!
+//! [`Document::entails`] asks whether a condition follows from the document.
+//!
 //! # Rule forms
 //!
 //! A rule with an empty body asserts its ground head as facts. Other rules
-//! have a conjunction of positive [`Atom::Frame`], [`Atom::Member`] and
-//! [`Atom::Subclass`] patterns, body equalities and [`Builtin`] calls.
-//! Every variable in the head must be bound. A predicate requires every
-//! argument bound. A function requires its inputs bound and can bind a
-//! fresh output or check an existing value. See [`UNIMPLEMENTED`] for the
-//! boundary of the supported dialect.
+//! have a conjunction of [`Atom::Frame`], [`Atom::Member`], [`Atom::Subclass`]
+//! and [`Atom::Relation`] patterns, equalities and [`Builtin`] calls. A term can
+//! hold the call of a function ([`Term::External`]), in the head too. The
+//! conditions can stand in any order; [`Document::validate`] says which rules
+//! are safe. A rule whose body is a disjunction is one rule for each part.
+//! See [`UNIMPLEMENTED`] for the boundary of the supported dialect.
 //!
 //! # Equality
 //!
 //! A body `Equal` is resolved by substitution before evaluation. It does
-//! not read `owl:sameAs` facts. The following checks repeat until stable.
+//! not read `owl:sameAs` facts.
 //!
 //! * Identical terms contribute no bindings. In particular, `?x = ?x`
 //!   alone cannot bind a head variable.
 //! * `?x = t` substitutes `t` throughout the rule, including its head.
 //!   `?x = ?y` unifies the names, so both positions must match the same term.
-//! * Distinct ground numeric literals are compared by value across XSD
-//!   numeric types, with facet checks and exact comparison of large
-//!   integers and decimals. An unequal pair makes the rule vacuous.
-//!   Even a vacuous rule must pass the range checks.
-//! * An undecidable comparison returns [`RifError::DistinctGroundEqual`].
-//!   This includes distinct nonnumeric terms, invalid numeric forms, NaN
-//!   and a comparison of an out-of-range exact value with a float or double.
-//!   An equality in the head returns [`RifError::EqualInConclusion`].
+//!   Two lists of one length are equal when their items are.
+//! * Constants are equal when they have one value: `1 = 1.0`, but not
+//!   `1 = 1.0E0`, whose datatypes have separate values. Two IRIs are not equal.
+//!   An equality that never holds makes the rule vacuous. Even a vacuous rule
+//!   must be safe.
+//! * A literal without a known value (`"abc"^^xs:integer`, a datatype outside
+//!   RIF) in an equality returns [`RifError::DistinctGroundEqual`]. An equality
+//!   in the head returns [`RifError::EqualInConclusion`].
 //!
 //! # Builtins and lists
 //!
@@ -42,8 +44,9 @@
 //! Documents containing a transitivity rule use the N3 chainer's path
 //! evaluation, which extends paths through generating edges.
 //!
-//! The N3 matcher supplies comparisons, functions, list membership,
-//! unification and term-size checks. Trailing builtins share temporary
+//! [`crate::rif_dtb`] evaluates the builtins on typed values, and the N3 matcher
+//! supplies unification and term-size checks. A literal is lowered to the one term of
+//! its value, so results join with facts by value. Trailing builtins share temporary
 //! results directly. Lists passed between steps have evaluation-local ids.
 //! Stored lists and structural patterns use the term chainer directly,
 //! including shared RDF cells on output. The same path preserves the N3
@@ -56,31 +59,29 @@ use crate::n3::kernel::{
     CTerm, CompiledRule, FactStore, Kernel, PatternStep, RuleCtx, Step, StratumEnd, TermStep,
     TermTable,
 };
-use crate::n3::{self, parser, Term as N3Term};
-use crate::xsd_facets::integer_facet_bounds;
+use crate::n3::{self, parser, NegationCycles, Term as N3Term};
+pub use crate::rif_dtb::{Builtin, Datatype};
+use crate::rif_dtb::LOCAL;
+use percent_encoding::{utf8_percent_encode, NON_ALPHANUMERIC};
 use sparq_core::dict::{Dict, Id};
-// sq-anyad — the SHARED value-space numeric tower: the RIF Equal-atom
-// path decides distinct-ground NUMERIC equality with the substrate's own
-// `as_numeric` classifier (the same one sparq-engine's value path uses) and its
-// relational comparator `Num::cmp_relational` (sq-v5evr, #1646 — already driven by
-// this crate's `compare`, `datalog` and `dtype` paths), so no second numeric
-// comparison core enters the reasoner. The `numeric` slice is a NON-optional dep of
-// this crate (see Cargo.toml), so this pulls in no new dependency and no new feature.
-use sparq_substrate::numeric::{as_numeric, cmp_plain_decimal, Num};
-use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
+
+mod resolve;
+use resolve::{resolve, Resolved};
 
 /// RIF datatype / standard-vocabulary IRIs used when lowering.
 const RDF_TYPE: &str = "http://www.w3.org/1999/02/22-rdf-syntax-ns#type";
 const RDFS_SUBCLASS_OF: &str = "http://www.w3.org/2000/01/rdf-schema#subClassOf";
 const XSD: &str = "http://www.w3.org/2001/XMLSchema#";
-/// The one EXACT non-integer numeric tier — see [`exact_decimal_lexical`].
-const XSD_DECIMAL: &str = "http://www.w3.org/2001/XMLSchema#decimal";
-/// N3 builtin namespaces the RIF builtins lower onto (the chainer recognises these).
-const MATH: &str = "http://www.w3.org/2000/10/swap/math#";
-const STRING: &str = "http://www.w3.org/2000/10/swap/string#";
-const LIST: &str = "http://www.w3.org/2000/10/swap/list#";
+/// The symbol space of constants that only their own document knows.
+const RIF_LOCAL: &str = "http://www.w3.org/2007/rif#local";
+/// The start of the predicates that hold positional atoms. See [`relation_iri`].
+const RELATION: &str = "urn:sparq:rif:relation:";
+/// The subject of an atom without arguments.
+const ATOM: &str = "urn:sparq:rif:atom";
+/// The start of every IRI that this module makes up.
+const RESERVED: &str = "urn:sparq:rif:";
 
 /// RIF features deliberately NOT implemented by this Core front-end — reported as
 /// documented out-of-scope (never faked into a passing test). RIF-Core is the
@@ -95,52 +96,15 @@ pub const UNIMPLEMENTED: &[&str] = &[
     "RIF-PRD actions (Assert/Retract/Modify) + conflict resolution",
     "aggregation (min/max/count/sum over a group)",
     // LARGER-DIALECT logic surface, tracked-not-implemented:
-    "uninterpreted function symbols / nested function terms (RIF-BLD)",
-    "disjunction (Or) in rule bodies",
-    "the RIF/XML presentation-syntax importer (this front-end takes the in-engine model)",
-    // DEFERRED BUILTINS — soundly not mapped, each with its precise reason (§3.2):
-    // sq-pbz04.5.2
-    "func:numeric-integer-divide DEFERRED: F&O op:numeric-integer-divide truncates \
-     toward zero; EYE/N3 math:integerQuotient is floor division. They diverge on any \
-     negative operand (−7 idiv 2 = −3 vs floor(−3.5) = −4). A truncating N3-side \
-     builtin or RIF-side compilation is needed — deferred.",
-    "func:numeric-mod DEFERRED: F&O op:numeric-mod result follows dividend sign; \
-     math:remainder is integer-only with divisor-sign semantics. Mixed-sign operands \
-     diverge — deferred.",
-    "pred:matches DEFERRED: XPath/XSD regex dialect ≠ Rust regex crate dialect \
-     (e.g. XSD character-class subtraction is not supported). A mapping cannot fail \
-     closed on dialect-divergent patterns without a real XSD-regex front-end — deferred.",
-    // sq-pbz04.5.4 / sq-26vwp — Equal-atom handling:
-    // Equal in a rule CONCLUSION is REJECTED (RIF-Core syntactic restriction) via
-    // RifError::EqualInConclusion. Body Equal is resolved at compile time by
-    // substitution/unification (t=t eliminated; ?x=t substituted; ?x=?y unified).
-    // ONLY distinct-GROUND value-equality remains deferred (fail-closed), below.
-    // sq-anyad — the NUMERIC half is now IMPLEMENTED (sq-v5evr landed);
-    // only the non-numeric literal-equality half remains deferred.
-    "pred:boolean-equal / pred:literal-not-identical / equality of distinct value-equal \
-     NON-NUMERIC GROUND constants DEFERRED (fail-closed): needs value-space equality \
-     beyond the numeric tower (booleans, strings, dates) — rejects with \
-     DistinctGroundEqual (sq-anyad). The NUMERIC half IS implemented: distinct ground \
-     numeric literals are decided by the shared substrate comparator Num::cmp_relational \
-     (sq-v5evr, issue #1646), so \"1\"^^xsd:integer = \"1.0\"^^xsd:decimal holds and an \
-     unequal numeric pair makes the rule vacuous; an integer/decimal beyond that tower's \
-     i128 mantissa is decided EXACTLY by cmp_plain_decimal string arithmetic, and only \
-     such an out-of-tower value paired with an xsd:float/xsd:double operand stays \
-     fail-closed. Variable and mixed body Equal (?x=?y, \
-     ?x=t) are handled soundly by compile-time substitution/unification (sq-26vwp); body \
-     t=t works.",
-    "guard predicates (pred:is-literal-integer etc.) DEFERRED: would require inventing \
-     non-EYE N3 builtins, polluting the chainer's EYE-differential story — deferred.",
-    "func:substring / func:substring-before / func:substring-after / func:string-join / \
-     func:compare DEFERRED: no semantically-matching N3 target exists today \
-     (string:scrape is regex capture, not substring) — deferred.",
-    "list utility builtins (func:get/sublist/reverse/index-of/insert-before/remove/\
-     union/distinct-values/except / pred:is-list) DEFERRED: no 1:1 N3 target; \
-     multi-triple lowerings change the producer/consumer shape and its safety analysis \
-     — deferred.",
-    "date/time/duration builtins DEFERRED: no shared temporal tower exists (the \
-     chainer's time: support is partial/EYE-shaped; sparq-substrate has no temporal \
-     module) — deferred wholesale; a temporal seam is its own future design record.",
+    "uninterpreted function symbols (RIF-BLD); the functions of RIF-DTB can stand in terms",
+    "an equality with a literal whose value is not known, because it is ill-typed or its \
+     datatype is outside RIF: refused with DistinctGroundEqual",
+    // Built-ins: all of RIF-DTB is there; what a call cannot decide has no value.
+    "regular expressions with a Unicode block name (\\p{IsGreek}) or a back-reference \
+     (pred:matches, func:replace) — such a call is reported as undecided, never as false",
+    "XML content beyond elements with one attribute (rdf:XMLLiteral with namespaces, \
+     several attributes, comments or processing instructions): whether it is canonical \
+     is not decided",
 ];
 
 /// A RIF-Core term: a constant (IRI or typed literal), a universally-quantified
@@ -161,6 +125,15 @@ pub enum Term {
     Var(String),
     /// A RIF `List(…)` term (first-class, like N3 collections).
     List(Vec<Term>),
+    /// The value of a function, `External(f(args…))`. It may stand wherever a term may,
+    /// also in a conclusion and inside another call. Where the function has no value, the
+    /// rule concludes nothing.
+    External {
+        /// The function. A predicate is refused with [`RifError::PredicateAsTerm`].
+        op: Builtin,
+        /// Its arguments.
+        args: Vec<Term>,
+    },
 }
 
 impl Term {
@@ -174,170 +147,77 @@ impl Term {
         Term::Lit { lex: s.into(), datatype: format!("{}string", XSD) }
     }
 
+    /// A `rif:local` constant: a name that no other document knows. In the closure it is an
+    /// IRI under `urn:sparq:rif:local:`.
+    pub fn local(name: impl Into<String>) -> Term {
+        Term::Lit { lex: name.into(), datatype: RIF_LOCAL.to_string() }
+    }
+
     /// Is this term a variable (`?v`)?
     pub fn is_var(&self) -> bool {
         matches!(self, Term::Var(_))
     }
 
-    /// Collect every variable name occurring in this term (recursing into lists).
+    /// Collect every variable name occurring in this term.
     fn vars_into(&self, out: &mut BTreeSet<String>) {
         match self {
             Term::Var(v) => {
                 out.insert(v.clone());
             }
-            Term::List(items) => {
-                for t in items {
-                    t.vars_into(out);
-                }
+            Term::List(items) | Term::External { args: items, .. } => {
+                items.iter().for_each(|t| t.vars_into(out));
             }
-            _ => {}
+            Term::Iri(_) | Term::Lit { .. } => {}
         }
     }
 
-    /// Lower to the N3 term model.
-    fn to_n3(&self) -> N3Term {
+    /// The term with `f` applied to its variables and constants.
+    pub(crate) fn map_leaves(&self, f: &mut impl FnMut(&Term) -> Term) -> Term {
+        let mut each = |items: &[Term]| items.iter().map(|t| t.map_leaves(f)).collect();
         match self {
-            Term::Iri(i) => N3Term::Iri(i.clone()),
-            Term::Lit { lex, datatype } => N3Term::Lit(lex.clone(), datatype.clone(), None),
-            Term::Var(v) => N3Term::Var(v.clone()),
-            Term::List(items) => N3Term::List(items.iter().map(Term::to_n3).collect()),
+            Term::List(items) => Term::List(each(items)),
+            Term::External { op, args } => Term::External { op: *op, args: each(args) },
+            leaf => f(leaf),
         }
     }
 }
 
-/// A RIF-Core **builtin** call — an externally-defined `func:`/`pred:` term.
+/// Lower a term without calls to the N3 term model. A literal becomes the one term of its
+/// value, so that `"01"^^xs:byte` joins with `1` and with the results of the built-ins.
+fn lower_term(t: &Term) -> N3Term {
+    match t {
+        Term::Iri(i) => N3Term::Iri(i.clone()),
+        Term::Lit { lex, datatype } if datatype == RIF_LOCAL => {
+            N3Term::Iri(format!("{LOCAL}{}", utf8_percent_encode(lex, NON_ALPHANUMERIC)))
+        }
+        Term::Lit { lex, datatype } => {
+            let literal = N3Term::Lit(lex.clone(), datatype.clone(), None);
+            crate::rif_dtb::canonical(&literal).unwrap_or(literal)
+        }
+        Term::Var(v) => N3Term::Var(v.clone()),
+        Term::List(items) => N3Term::List(items.iter().map(lower_term).collect()),
+        Term::External { .. } => unreachable!("resolved rules have no nested calls"),
+    }
+}
+
+/// The predicate that holds the atoms `name(…)` with `arity` arguments in a closure and in
+/// the N3 source, or `None` when `name` is neither an IRI nor a `rif:local` constant.
 ///
-/// RIF-Core imports these from XPath/XQuery 1.0 F&O. This front-end models the
-/// numeric / string / list / datatype subset the expressivity suite exercises;
-/// each lowers to the equivalent N3 builtin the chainer evaluates. A builtin is
-/// either a **predicate** (`pred:…`, a body filter — `is_filter()`) or a
-/// **function** (`func:…`, computes its last argument from the earlier ones).
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum Builtin {
-    // --- numeric predicates (pred:numeric-*) — body filters ---
-    /// `pred:numeric-equal` (a = b).
-    NumericEqual,
-    /// `pred:numeric-less-than` (a < b).
-    NumericLessThan,
-    /// `pred:numeric-greater-than` (a > b).
-    NumericGreaterThan,
-    /// `pred:numeric-greater-than-or-equal` (a >= b).
-    NumericNotLessThan,
-    /// `pred:numeric-less-than-or-equal` (a <= b).
-    NumericNotGreaterThan,
-    // --- numeric functions (func:numeric-*) — compute the result arg ---
-    /// `func:numeric-add` (c = a + b).
-    NumericAdd,
-    /// `func:numeric-subtract` (c = a - b).
-    NumericSubtract,
-    /// `func:numeric-multiply` (c = a * b).
-    NumericMultiply,
-    /// `func:numeric-divide` (c = a / b).
-    NumericDivide,
-    // --- string predicates / functions ---
-    /// `func:contains` (predicate use: a contains b).
-    StringContains,
-    /// `func:starts-with` (predicate use).
-    StringStartsWith,
-    /// `func:ends-with` (predicate use).
-    StringEndsWith,
-    /// `func:concat` (function: c = concat(a, b)).
-    StringConcat,
-    /// `func:string-length` (function: n = length(a)).
-    StringLength,
-    // --- list functions / predicates ---
-    /// `pred:list-contains` (predicate: list contains member).
-    ListContains,
-    /// list length (function: n = length(list)).
-    ListLength,
-    // sq-pbz04.5.2 — 5 soundly-mapped builtins (§3.1 equivalences):
-    /// `pred:numeric-not-equal` (a ≠ b) — N3 target: `math:notEqualTo`.
-    /// §3.1 equivalence: both are numeric value-space inequality over the same
-    /// promotion tower; the chainer's `MathNe` exists and is exercised by the N3
-    /// suites.
-    NumericNotEqual,
-    /// `func:upper-case` (maps string to upper case) — N3 target: `string:upperCase`.
-    /// §3.1 equivalence: XPath `fn:upper-case` uses default Unicode case mapping ≙
-    /// Rust `str::to_uppercase` (same default, no locale/tailored mappings on either
-    /// side).
-    StringUpperCase,
-    /// `func:lower-case` (maps string to lower case) — N3 target: `string:lowerCase`.
-    /// §3.1 equivalence: symmetric to upper-case.
-    StringLowerCase,
-    /// `func:encode-for-uri` (RFC 3986 percent-encoding) — N3 target: `string:encodeForUri`.
-    /// §3.1 equivalence: the chainer's builtin is documented as exactly XPath
-    /// `fn:encode-for-uri` (RFC 3986 unreserved-set, uppercase hex) — definitionally
-    /// the same function.
-    StringEncodeForUri,
-    /// `func:concatenate` (list concatenation) — N3 target: `list:append`.
-    /// §3.1 equivalence: both concatenate a sequence of lists into one list,
-    /// order-preserving; the chainer's `Append` takes `( list… )` which matches
-    /// DTB's variadic signature. Variadic: `arity()` returns the MINIMUM (2 = at
-    /// least one input list + one output); validate uses `>=` for this variant.
-    ListConcatenate,
-}
-
-impl Builtin {
-    /// `true` for the **predicate** builtins (used as a body filter, all args are
-    /// inputs); `false` for the **function** builtins (the LAST argument is the
-    /// computed output, the earlier ones are inputs).
-    pub fn is_filter(self) -> bool {
-        matches!(
-            self,
-            Builtin::NumericEqual
-                | Builtin::NumericLessThan
-                | Builtin::NumericGreaterThan
-                | Builtin::NumericNotLessThan
-                | Builtin::NumericNotGreaterThan
-                | Builtin::NumericNotEqual // sq-pbz04.5.2
-                | Builtin::StringContains
-                | Builtin::StringStartsWith
-                | Builtin::StringEndsWith
-                | Builtin::ListContains
-        )
+/// RIF keeps `p(a b)` apart from the frame `a[p -> b]`, so the predicate is not `name`
+/// itself. The atom is stored as one triple:
+///
+/// | Atom | Triple |
+/// |---|---|
+/// | `p()` | `<urn:sparq:rif:atom> P true` |
+/// | `p(a)` | `a P true` |
+/// | `p(a b)` | `a P b` |
+/// | `p(a b c …)` | `( a b … ) P last` |
+pub fn relation_iri(name: &Term, arity: usize) -> Option<String> {
+    if matches!(name, Term::List(_) | Term::External { .. }) {
+        return None;
     }
-
-    /// Exact argument arity (including the result arg for function builtins).
-    /// For variadic builtins (`is_variadic()` is true) this is the MINIMUM arity;
-    /// validation uses `>=` instead of `==`.
-    fn arity(self) -> usize {
-        match self {
-            // binary predicates
-            Builtin::NumericEqual
-            | Builtin::NumericLessThan
-            | Builtin::NumericGreaterThan
-            | Builtin::NumericNotLessThan
-            | Builtin::NumericNotGreaterThan
-            | Builtin::NumericNotEqual // sq-pbz04.5.2
-            | Builtin::StringContains
-            | Builtin::StringStartsWith
-            | Builtin::StringEndsWith
-            | Builtin::ListContains => 2,
-            // binary-input functions producing one result
-            Builtin::NumericAdd
-            | Builtin::NumericSubtract
-            | Builtin::NumericMultiply
-            | Builtin::NumericDivide
-            | Builtin::StringConcat => 3,
-            // unary-input functions producing one result
-            Builtin::StringLength
-            | Builtin::ListLength
-            | Builtin::StringUpperCase  // sq-pbz04.5.2
-            | Builtin::StringLowerCase
-            | Builtin::StringEncodeForUri => 2,
-            // variadic list concat: MINIMUM arity (1 input + 1 output = 2)
-            // sq-pbz04.5.2
-            Builtin::ListConcatenate => 2,
-        }
-    }
-
-    /// `true` only for the variadic-arity builtins (`func:concatenate`), where
-    /// `arity()` returns the **minimum** accepted argument count and `validate`
-    /// uses a `>=` check. All other builtins have a fixed arity (`==` check).
-    // sq-pbz04.5.2
-    pub fn is_variadic(self) -> bool {
-        matches!(self, Builtin::ListConcatenate)
-    }
+    let N3Term::Iri(name) = lower_term(name) else { return None };
+    Some(format!("{RELATION}{arity}:{name}"))
 }
 
 /// A RIF-Core **condition atom** — what appears as a fact, a body conjunct, or a
@@ -354,23 +234,35 @@ pub enum Atom {
         /// The slot value.
         val: Term,
     },
-    /// **Membership**: `obj # class` (lowers to `obj rdf:type class`).
+    /// **Membership**: `obj # class` (lowers to `obj rdf:type class`). So it is the same as
+    /// the frame `obj[rdf:type -> class]`, which RIF says only of combinations with RDF.
+    /// RIF-Core has it in conditions only; here a conclusion can hold it too.
     Member {
         /// The member.
         obj: Term,
         /// The class.
         class: Term,
     },
-    /// **Subclass**: `sub ## sup` (lowers to `sub rdfs:subClassOf sup`).
+    /// **Subclass**: `sub ## sup` (lowers to `sub rdfs:subClassOf sup`, like the frame).
+    /// An extension: RIF-Core has no such atoms. The members of `sub` do not become
+    /// members of `sup` by it.
     Subclass {
         /// The subclass.
         sub: Term,
         /// The superclass.
         sup: Term,
     },
-    /// **Equality**: `a = b` (body-only). Resolved at compile time by
-    /// substitution/unification (`resolve_body_equalities`) — never lowered to an
-    /// `owl:sameAs` triple. See the module-level Equal-atom semantics. sq-26vwp
+    /// **Relation**: `name(args…)`, RIF's positional atom with any number of arguments.
+    /// Independent of the frame `a[name -> b]`; [`relation_iri`] says how the closure
+    /// holds it.
+    Relation {
+        /// The name, an IRI or a `rif:local` constant.
+        name: Term,
+        /// The arguments.
+        args: Vec<Term>,
+    },
+    /// **Equality**: `a = b` (body-only). Solved by substitution before the rule is
+    /// evaluated, never by reading `owl:sameAs` triples. See the module documentation.
     Equal {
         /// The left term.
         left: Term,
@@ -391,59 +283,72 @@ pub enum Atom {
 impl Atom {
     fn vars(&self) -> BTreeSet<String> {
         let mut out = BTreeSet::new();
-        match self {
-            Atom::Frame { obj, pred, val } => {
-                obj.vars_into(&mut out);
-                pred.vars_into(&mut out);
-                val.vars_into(&mut out);
-            }
-            Atom::Member { obj, class } => {
-                obj.vars_into(&mut out);
-                class.vars_into(&mut out);
-            }
-            Atom::Subclass { sub, sup } => {
-                sub.vars_into(&mut out);
-                sup.vars_into(&mut out);
-            }
-            Atom::Equal { left, right } => {
-                left.vars_into(&mut out);
-                right.vars_into(&mut out);
-            }
-            Atom::Builtin { args, .. } => {
-                for a in args {
-                    a.vars_into(&mut out);
-                }
-            }
-        }
+        self.each_term(&mut |t| t.vars_into(&mut out));
         out
     }
 
-    /// Is this a **positive (non-builtin) atom** — one that binds its variables by
-    /// matching facts? Frame/Member/Subclass/Equal are positive; a builtin is not
-    /// (it filters or computes, it does not generate bindings for arbitrary
-    /// inputs). Used by range-restriction validation.
-    fn is_positive(&self) -> bool {
-        !matches!(self, Atom::Builtin { .. })
+    /// Call `f` on every term, the name of a relation included.
+    pub(crate) fn each_term(&self, f: &mut impl FnMut(&Term)) {
+        match self {
+            Atom::Frame { obj: a, pred: b, val: c } => [a, b, c].into_iter().for_each(f),
+            Atom::Member { obj: a, class: b }
+            | Atom::Subclass { sub: a, sup: b }
+            | Atom::Equal { left: a, right: b } => [a, b].into_iter().for_each(f),
+            Atom::Relation { name, args } => std::iter::once(name).chain(args).for_each(f),
+            Atom::Builtin { args, .. } => args.iter().for_each(f),
+        }
     }
 
-    /// Lower a positive atom to one N3 triple. (Builtins lower separately, since a
-    /// function builtin emits the producer/consumer ordering the chainer needs.)
-    ///
-    /// sq-26vwp — `Equal` returns `None`: body `Equal` atoms are resolved
-    /// away by `resolve_body_equalities` BEFORE lowering (never emitted as an
-    /// `owl:sameAs` triple) and `Equal` in a head is rejected by `validate`, so an
-    /// `Equal` atom must never reach this function. A `None` here therefore fails
-    /// closed at the caller rather than fabricating a `sameAs` triple.
-    fn positive_to_n3(&self) -> Option<[N3Term; 3]> {
+    /// The atom with `f` applied to every term.
+    pub(crate) fn map(&self, f: &mut impl FnMut(&Term) -> Term) -> Atom {
+        let mapped: Result<_, std::convert::Infallible> = self.try_map(&mut |t| Ok(f(t)));
+        match mapped {
+            Ok(atom) => atom,
+            Err(never) => match never {},
+        }
+    }
+
+    fn try_map<E>(&self, f: &mut impl FnMut(&Term) -> Result<Term, E>) -> Result<Atom, E> {
+        Ok(match self {
+            Atom::Frame { obj, pred, val } => Atom::Frame { obj: f(obj)?, pred: f(pred)?, val: f(val)? },
+            Atom::Member { obj, class } => Atom::Member { obj: f(obj)?, class: f(class)? },
+            Atom::Subclass { sub, sup } => Atom::Subclass { sub: f(sub)?, sup: f(sup)? },
+            Atom::Equal { left, right } => Atom::Equal { left: f(left)?, right: f(right)? },
+            Atom::Relation { name, args } => {
+                Atom::Relation { name: f(name)?, args: args.iter().map(f).collect::<Result<_, _>>()? }
+            }
+            Atom::Builtin { op, args } => {
+                Atom::Builtin { op: *op, args: args.iter().map(f).collect::<Result<_, _>>()? }
+            }
+        })
+    }
+
+    /// Lower an atom of a resolved rule to one N3 triple.
+    fn to_n3(&self) -> [N3Term; 3] {
+        let fixed = |i: &str| N3Term::Iri(i.to_string());
+        let holds = || N3Term::Lit("true".into(), parser::XSD_BOOLEAN.into(), None);
+        let list = |items: &[Term]| N3Term::List(items.iter().map(lower_term).collect());
         match self {
-            Atom::Frame { obj, pred, val } => Some([obj.to_n3(), pred.to_n3(), val.to_n3()]),
-            Atom::Member { obj, class } => {
-                Some([obj.to_n3(), N3Term::Iri(RDF_TYPE.to_string()), class.to_n3()])
+            Atom::Frame { obj, pred, val } => [lower_term(obj), lower_term(pred), lower_term(val)],
+            Atom::Member { obj, class } => [lower_term(obj), fixed(RDF_TYPE), lower_term(class)],
+            Atom::Subclass { sub, sup } => [lower_term(sub), fixed(RDFS_SUBCLASS_OF), lower_term(sup)],
+            Atom::Relation { name, args } => {
+                let iri = relation_iri(name, args.len()).expect("checked name");
+                let (subject, object) = match args.as_slice() {
+                    [] => (fixed(ATOM), holds()),
+                    [a] => (lower_term(a), holds()),
+                    [a, b] => (lower_term(a), lower_term(b)),
+                    [first @ .., last] => (list(first), lower_term(last)),
+                };
+                [subject, N3Term::Iri(iri), object]
             }
-            Atom::Subclass { sub, sup } => {
-                Some([sub.to_n3(), N3Term::Iri(RDFS_SUBCLASS_OF.to_string()), sup.to_n3()])
+            // `( arguments ) pred:name true`, or `( arguments ) func:name result`.
+            Atom::Builtin { op, args } if op.is_filter() => [list(args), N3Term::Iri(op.iri()), holds()],
+            Atom::Builtin { op, args } => {
+                let (result, inputs) = args.split_last().expect("checked arity");
+                [list(inputs), N3Term::Iri(op.iri()), lower_term(result)]
             }
-            Atom::Equal { .. } | Atom::Builtin { .. } => None,
+            Atom::Equal { .. } => unreachable!("resolved rules have no equalities"),
         }
     }
 }
@@ -471,10 +376,34 @@ impl Rule {
 }
 
 /// A RIF-Core document: a set of rules (facts are rules with an empty body).
-#[derive(Clone, Default, Debug)]
+#[derive(Clone, Default, PartialEq, Eq, Debug)]
 pub struct Document {
     /// The rules (and facts) of the document.
     pub rules: Vec<Rule>,
+}
+
+/// A condition to ask of a document ([`Document::entails`]): that one of the conjunctions in
+/// `any` holds for some values of its variables. An empty conjunction is true, and without
+/// any conjunction the condition is false.
+#[derive(Clone, Default, PartialEq, Eq, Debug)]
+pub struct Condition {
+    /// The conjunctions, each with variables of its own.
+    pub any: Vec<Vec<Atom>>,
+}
+
+impl Condition {
+    /// Rules that conclude `goal()` where the condition holds, and `goal`, a name that no
+    /// other rule has. The local constants get names that are not `taken`.
+    fn as_rules(&self, taken: &mut BTreeSet<String>) -> (Vec<Rule>, Term) {
+        let rules = self.any.iter().map(|all| Rule::implies(Vec::new(), all.clone())).collect();
+        let mut asked = Document { rules };
+        asked.rename_locals(taken);
+        let goal = Term::local(apart("goal", taken));
+        for rule in &mut asked.rules {
+            rule.head.push(Atom::Relation { name: goal.clone(), args: Vec::new() });
+        }
+        (asked.rules, goal)
+    }
 }
 
 /// Why a RIF-Core document was rejected. RIF-Core requires DATALOG **safety**
@@ -488,9 +417,14 @@ pub enum RifError {
         /// The offending variable name.
         var: String,
     },
-    /// A builtin INPUT variable is not bound by a positive body atom (or by an
-    /// earlier function builtin's output) — its input is not range-restricted, so
-    /// it could not be evaluated.
+    /// A variable in an equality of the body that nothing gives a value, such as both of
+    /// those in `?x = ?y` when they stand nowhere else.
+    UnboundBodyVar {
+        /// The variable name.
+        var: String,
+    },
+    /// An argument of a call that no other condition of the body can bind, in whatever
+    /// order they are evaluated.
     UnboundBuiltinInput {
         /// The offending variable name.
         var: String,
@@ -501,7 +435,7 @@ pub enum RifError {
         op: Builtin,
         /// The supplied argument count.
         got: usize,
-        /// The expected argument count.
+        /// The nearest argument count it takes, counting a function's result.
         want: usize,
     },
     /// A builtin appeared in a rule HEAD (builtins are body-only).
@@ -514,24 +448,29 @@ pub enum RifError {
     /// `validate()` rejects any rule whose head contains an `Equal` atom with this
     /// error. sq-pbz04.5.4
     EqualInConclusion,
-    /// A body `Equal` atom has two **distinct non-variable** terms that **numeric
-    /// value-space equality cannot decide** — e.g. `"true"^^xsd:boolean =
-    /// "1"^^xsd:boolean` (`pred:boolean-equal`), two distinct strings
-    /// (`pred:literal-not-identical`), an IRI or `List` operand, an ill-formed
-    /// numeric lexical (including a derived-integer facet violation such as
-    /// `"-1"^^xsd:positiveInteger`), or a `NaN` operand (a type error, not a verdict).
-    ///
-    /// Two distinct grounds that ARE both well-formed numeric literals no longer
-    /// reach this error: they are decided by the shared substrate comparator
-    /// `Num::cmp_relational` (sq-v5evr, issue #1646) — value-equal eliminates the
-    /// atom, value-unequal makes the rule vacuous. The NON-numeric literal-equality
-    /// half stays fail-closed rather than answering incorrectly.
-    /// sq-pbz04.5.4 / sq-anyad
+    /// A body `Equal` compares two distinct constants of which one is not a valid literal of
+    /// its datatype, such as `"-1"^^xsd:positiveInteger`, or is too large to compare.
     DistinctGroundEqual {
         /// The left-hand term (rendered as a string for display).
         left: String,
         /// The right-hand term (rendered as a string for display).
         right: String,
+    },
+    /// A predicate stands where a term is expected; only functions have a value.
+    PredicateAsTerm {
+        /// The predicate.
+        op: Builtin,
+    },
+    /// The name of a relation is neither an IRI nor a `rif:local` constant.
+    RelationName {
+        /// The name (rendered as a string for display).
+        name: String,
+    },
+    /// The document uses an IRI under `urn:sparq:rif:`, where the closure keeps relations
+    /// and local constants.
+    ReservedIri {
+        /// The IRI.
+        iri: String,
     },
     /// A nonmonotonic / non-Core construct was supplied (defensive — these are not
     /// representable in the [`Atom`] model, so this is reserved for importers and
@@ -554,7 +493,7 @@ impl fmt::Display for RifError {
             RifError::UnboundBuiltinInput { var } => write!(
                 f,
                 "unsafe RIF-Core rule: builtin input ?{} is not range-restricted \
-                 (no positive body atom or earlier function builtin binds it)",
+                 (no other condition of the body can bind it)",
                 var
             ),
             RifError::BadBuiltinArity { op, got, want } => write!(
@@ -573,16 +512,28 @@ impl fmt::Display for RifError {
                 "RIF-Core does not permit Equal (=) in a rule conclusion; use RIF-BLD \
                  for equality-in-head semantics (Core syntactic restriction)"
             ),
-            // sq-pbz04.5.4 / sq-anyad
+            RifError::UnboundBodyVar { var } => {
+                write!(f, "unsafe RIF-Core rule: nothing in the body binds ?{}", var)
+            }
             RifError::DistinctGroundEqual { left, right } => write!(
                 f,
-                "RIF-Core body Equal with distinct ground terms ({} = {}) that NUMERIC \
-                 value-space equality cannot decide (a non-numeric literal, an IRI/List \
-                 operand, an ill-formed numeric lexical, or NaN); the non-numeric \
-                 literal-equality half (pred:boolean-equal / pred:literal-not-identical) \
-                 is deferred — sq-anyad",
+                "RIF-Core equality {} = {} cannot be decided: a literal is not valid for its \
+                 datatype, or is too large",
                 left, right
             ),
+            RifError::PredicateAsTerm { op } => write!(
+                f,
+                "RIF-Core predicate {:?} stands where a term is expected (only functions have a value)",
+                op
+            ),
+            RifError::RelationName { name } => write!(
+                f,
+                "RIF-Core relation name {} is neither an IRI nor a rif:local constant",
+                name
+            ),
+            RifError::ReservedIri { iri } => {
+                write!(f, "<{}> is reserved for the closures of RIF documents", iri)
+            }
             RifError::Nonmonotonic { what } => write!(
                 f,
                 "RIF-Core is monotone: {} is not in the dialect (negation/production \
@@ -610,34 +561,30 @@ impl Document {
     /// **syntactic restrictions** — the load-bearing invariant. Returns `Ok(())` if
     /// every rule is valid, else the first [`RifError`].
     ///
-    /// A rule is safe when, processing the body **left to right**:
-    /// * every builtin's **input** arguments are range-restricted — each input
-    ///   variable is bound by an earlier positive body atom or by an earlier
-    ///   function builtin's output; and
-    /// * every variable in the **head** is bound by some positive body atom or a
-    ///   function builtin output.
+    /// A rule is safe when its body can be put in an order in which
+    /// * every call finds its arguments bound by the conditions before it: all of them,
+    ///   except that `pred:iri-string` needs only one and `pred:list-contains` only the
+    ///   list; and
+    /// * every variable of the rule ends up bound, by an atom that matches facts, by the
+    ///   result of a call, or by an equality with a term whose variables are bound.
+    ///
+    /// The order in which the body is written does not matter. A body that is in such an
+    /// order already is evaluated as written; otherwise the next condition is always the
+    /// first that can be evaluated.
     ///
     /// In addition:
-    /// * Builtins must have correct arity and may not appear in a head.
-    /// * `Equal` atoms may **not** appear in a head (`RifError::EqualInConclusion`
-    ///   — RIF-Core syntactic restriction; see module-level doc comment).
-    /// * Body `Equal` atoms are resolved by compile-time substitution / unification
-    ///   (`resolve_body_equalities`) BEFORE range-restriction, so `?x = t` binds
-    ///   `?x` (substitution) while `?x = ?x` binds nothing (elimination). A body
-    ///   `Equal` reducing to two **distinct non-variable** terms is decided by
-    ///   numeric value-space equality when both are numeric literals (sq-anyad, via
-    ///   the sq-v5evr comparator) and otherwise rejected fail-closed
-    ///   (`RifError::DistinctGroundEqual`). Range-restriction is checked even for a
-    ///   rule whose body is value-space UNSATISFIABLE (`1 = 2`), so an unsafe rule
-    ///   is still reported rather than silently swallowed by the vacuity.
+    /// * Builtins must have correct arity and may not appear in a head as atoms. The value
+    ///   of a function may, as a [`Term::External`].
+    /// * `Equal` atoms may **not** appear in a head (`RifError::EqualInConclusion`).
+    /// * Equalities are solved first. `?x = t` binds `?x`, but `?x = ?x` binds nothing.
+    ///   A rule whose equalities never hold (`1 = 2`) is checked like any other.
     pub fn validate(&self) -> Result<(), RifError> {
         self.checked_rules(drop)
     }
 
     fn checked_rules(&self, mut emit: impl FnMut(Rule)) -> Result<(), RifError> {
+        let relations = self.relations();
         for rule in &self.rules {
-            // Head atoms must be positive and must NOT be Equal.
-            // sq-pbz04.5.4: RIF-Core forbids Equal in conclusions.
             for h in &rule.head {
                 match h {
                     Atom::Builtin { op, .. } => {
@@ -649,75 +596,15 @@ impl Document {
                     _ => {}
                 }
             }
-            // Equal may bind a variable or make the rule vacuous. Check
-            // range restriction even on an unsatisfiable body.
-            let Resolved {
-                rule: resolved,
-                satisfiable,
-            } = resolve_body_equalities(rule)?;
-            // Walk the RESOLVED body left to right, growing the set of bound variables.
-            // A positive atom binds all its variables (matched against facts). A
-            // FUNCTION builtin requires its input args bound and then binds its
-            // output arg; a PREDICATE builtin requires ALL its args bound.
-            let mut bound: BTreeSet<String> = BTreeSet::new();
-            for atom in &resolved.body {
-                match atom {
-                    Atom::Builtin { op, args } => {
-                        // sq-pbz04.5.2 — variadic builtins use >= check.
-                        let arity_ok = if op.is_variadic() {
-                            args.len() >= op.arity()
-                        } else {
-                            args.len() == op.arity()
-                        };
-                        if !arity_ok {
-                            return Err(RifError::BadBuiltinArity {
-                                op: *op,
-                                got: args.len(),
-                                want: op.arity(),
-                            });
-                        }
-                        if op.is_filter() {
-                            // Predicate: every arg is an input — all must be bound.
-                            require_bound(args, &bound)?;
-                        } else {
-                            // Function: all but the last arg are inputs; they must
-                            // be bound. The last arg is the OUTPUT — it may be an
-                            // unbound variable (which this builtin binds) or a
-                            // constant/bound term (then it is a check).
-                            let (inputs, output) = args.split_at(args.len() - 1);
-                            require_bound(inputs, &bound)?;
-                            output[0].vars_into(&mut bound);
-                        }
-                    }
-                    // sq-26vwp — invariant: `resolve_body_equalities` removed
-                    // every body `Equal`. Reaching this arm is an internal resolution bug;
-                    // fail closed rather than silently treating it as a binding-generating
-                    // positive atom (which would resurrect the old owl:sameAs behaviour).
-                    Atom::Equal { .. } => {
-                        return Err(RifError::Nonmonotonic {
-                            what: "internal: unresolved Equal atom reached range-restriction \
-                                   (resolve_body_equalities invariant violated)"
-                                .to_string(),
-                        });
-                    }
-                    positive => {
-                        debug_assert!(positive.is_positive());
-                        bound.append(&mut positive.vars());
-                    }
-                }
+            for atom in rule.head.iter().chain(&rule.body) {
+                check_names(atom)?;
             }
-            // Every head variable must be range-restricted by the resolved body.
-            let mut head_vars = BTreeSet::new();
-            for h in &resolved.head {
-                head_vars.extend(h.vars());
-            }
-            for v in &head_vars {
-                if !bound.contains(v) {
-                    return Err(RifError::UnboundHeadVar { var: v.clone() });
-                }
-            }
+            let Resolved { mut rule, satisfiable } = resolve(rule)?;
             if satisfiable {
-                emit(resolved);
+                if !relations.is_empty() {
+                    rule.body = frames_only(rule.body, &relations);
+                }
+                emit(rule);
             }
         }
         Ok(())
@@ -725,7 +612,8 @@ impl Document {
 
     /// Lower the (validated) document to an N3 source string. Facts become
     /// top-level triples; implications become `{ body } => { head }` N3 rules. The
-    /// builtins lower to their `math:`/`string:`/`list:` N3 equivalents.
+    /// builtins keep their `func:` and `pred:` names, which N3 rules here read as calls
+    /// too (feature `rif-builtins`).
     ///
     /// Returns [`RifError`] if validation fails (so a caller cannot run an unsafe
     /// document by going straight to lowering).
@@ -735,20 +623,18 @@ impl Document {
             if rule.body.is_empty() {
                 // Fact(s): emit each head atom as a ground triple.
                 for h in &rule.head {
-                    let t = h.positive_to_n3().expect("validated head atoms are positive");
-                    out.push_str(&n3_triple(&t));
+                    out.push_str(&n3_triple(&h.to_n3()));
                     out.push_str(" .\n");
                 }
             } else {
                 out.push_str("{ ");
                 for atom in &rule.body {
-                    out.push_str(&n3_triple(&lower_body_atom(atom)));
+                    out.push_str(&n3_triple(&atom.to_n3()));
                     out.push_str(" . ");
                 }
                 out.push_str("} => { ");
                 for h in &rule.head {
-                    let t = h.positive_to_n3().expect("validated head atoms are positive");
-                    out.push_str(&n3_triple(&t));
+                    out.push_str(&n3_triple(&h.to_n3()));
                     out.push_str(" . ");
                 }
                 out.push_str("} .\n");
@@ -759,18 +645,176 @@ impl Document {
 
     /// Return the validated document's monotone closure in `dict`.
     /// Rules lower directly to id-level steps. See the module documentation
-    /// for the treatment of lists in stored triples.
+    /// for the treatment of lists in stored triples, and [`relation_iri`] and
+    /// [`Term::local`] for the names under `urn:sparq:rif:`.
     pub fn closure(&self, dict: &mut Dict) -> Result<Vec<[Id; 3]>, RifError> {
-        let run = Truncation::top_level();
-        let result = match self.lower()? {
-            Lowered::Kernel(parsed) => evaluate(dict, parsed, &run),
-            Lowered::Structural(parsed) => n3::structural_closure(dict, parsed, &run),
-            // own-run: separate-entry (validation permits names that change N3 tokenization)
-            Lowered::Source => crate::reason_n3(dict, &self.to_n3_source()?),
-        };
-        result.map_err(|e| RifError::Nonmonotonic {
+        self.lower()?.evaluate(self, dict, &Truncation::top_level())?.map_err(|e| RifError::Nonmonotonic {
             what: format!("internal lowering error: {e}"),
         })
+    }
+
+    /// Whether `condition` is true in every interpretation that makes this document true.
+    ///
+    /// `None` means that this is not known: the evaluation reached a limit, a comparison or
+    /// a regular expression could not be decided, or a function had no value for some
+    /// arguments, where RIF leaves its value open. It also means that `pred:iri-string` met
+    /// `rdf:first`, `rdf:rest`, `rdf:nil` or the name of an N3 built-in. Otherwise these IRIs
+    /// mean no more than others here, although they have the meaning of N3 in
+    /// [`Document::closure`]. The local constants of the condition are
+    /// not those of this document.
+    ///
+    /// ```
+    /// use sparq_reason::rif::{Atom, Builtin, Condition, Document, Rule, Term};
+    /// let age = |obj: Term, val: Term| {
+    ///     Atom::Relation { name: Term::Iri("http://ex/age".into()), args: vec![obj, val] }
+    /// };
+    /// let mut document = Document::new();
+    /// document.push(Rule::fact(age(Term::Iri("http://ex/ann".into()), Term::int(41))));
+    /// // Exists ?x ?n ( age(?x ?n) and ?n > 40 )
+    /// let n = Term::Var("n".into());
+    /// let older = Atom::Builtin { op: Builtin::NumericGreaterThan, args: vec![n.clone(), Term::int(40)] };
+    /// let condition = Condition { any: vec![vec![older, age(Term::Var("x".into()), n)]] };
+    /// assert_eq!(document.entails(&condition), Ok(Some(true)));
+    /// ```
+    pub fn entails(&self, condition: &Condition) -> Result<Option<bool>, RifError> {
+        let (asked, goal) = condition.as_rules(&mut self.locals());
+        let document = Document { rules: self.rules.iter().cloned().chain(asked).collect() };
+        document.concludes(&goal)
+    }
+
+    /// Whether this document concludes `goal()`.
+    fn concludes(&self, goal: &Term) -> Result<Option<bool>, RifError> {
+        self.validate()?;
+        let run = Truncation::top_level();
+        let Plain { document, names, computed } = self.plain()?;
+        let mut dict = Dict::new();
+        let closure = document.lower()?.evaluate(&document, &mut dict, &run)?;
+        let id = |name: &Term, arity| {
+            let name = relation_iri(name, arity).expect("the name of a relation");
+            dict.lookup(&oxrdf::NamedNode::new_unchecked(name).into())
+        };
+        let (goal, computed) = (id(goal, 0), id(&computed, 1));
+        let taken = |t: &[Id; 3]| {
+            t[1] == computed
+                && matches!(dict.term(t[0]), oxrdf::Term::NamedNode(n) if names.contains(n.as_str()))
+        };
+        Ok(match &closure {
+            Ok(triples) if triples.iter().any(taken) => None,
+            Ok(triples) if triples.iter().any(|t| t[1] == goal) => Some(true),
+            Ok(_) if run.exhaustive() => Some(false),
+            _ => None,
+        })
+    }
+
+    /// This document with new names for the IRIs that N3 rules, which evaluate it, read in
+    /// ways of their own: `rdf:first`, `rdf:rest` and `rdf:nil` are about lists there, and
+    /// predicates such as `math:sum` are calls.
+    fn plain(&self) -> Result<Plain, RifError> {
+        let mut rules = Vec::with_capacity(self.rules.len());
+        for rule in &self.rules {
+            let Resolved { rule, satisfiable } = resolve(rule)?;
+            rules.extend(satisfiable.then_some(rule));
+        }
+        let mut document = Document { rules };
+        let mut names = BTreeSet::from([parser::RDF_FIRST, parser::RDF_REST, parser::RDF_NIL].map(String::from));
+        for atom in document.atoms() {
+            if let Atom::Frame { pred: Term::Iri(p), .. } = atom {
+                if n3::is_computed(p) {
+                    names.insert(p.clone());
+                }
+            }
+        }
+        let mut taken = self.locals();
+        let mut fresh = |name: &str| {
+            let new = apart(name, &taken);
+            taken.insert(new.clone());
+            Term::local(new)
+        };
+        let renamed: BTreeMap<&String, Term> = names.iter().map(|name| (name, fresh(name))).collect();
+        let mut rename = |t: &Term| {
+            t.map_leaves(&mut |leaf| match leaf {
+                Term::Iri(i) => renamed.get(i).unwrap_or(leaf).clone(),
+                other => other.clone(),
+            })
+        };
+        for rule in &mut document.rules {
+            for atom in rule.head.iter_mut().chain(&mut rule.body) {
+                *atom = atom.map(&mut rename);
+            }
+        }
+        // No built-in reads a local constant, but this one makes an IRI from a string.
+        let computed = fresh("computed");
+        let mut found = Vec::new();
+        for rule in &document.rules {
+            for (i, atom) in rule.body.iter().enumerate() {
+                if let Atom::Builtin { op: Builtin::IriString, args } = atom {
+                    let head = Atom::Relation { name: computed.clone(), args: vec![args[0].clone()] };
+                    found.push(Rule::implies(vec![head], rule.body[..=i].to_vec()));
+                }
+            }
+        }
+        document.rules.append(&mut found);
+        Ok(Plain { document, names, computed })
+    }
+
+    /// The predicates that hold the positional atoms of the conclusions.
+    fn relations(&self) -> Vec<Term> {
+        let names = self.rules.iter().flat_map(|rule| &rule.head).filter_map(|atom| match atom {
+            Atom::Relation { name, args } => relation_iri(name, args.len()),
+            _ => None,
+        });
+        names.collect::<BTreeSet<_>>().into_iter().map(Term::Iri).collect()
+    }
+
+    /// The atoms of all conclusions and conditions.
+    pub(crate) fn atoms(&self) -> impl Iterator<Item = &Atom> {
+        self.rules.iter().flat_map(|rule| rule.head.iter().chain(&rule.body))
+    }
+
+    /// The names of the `rif:local` constants.
+    pub(crate) fn locals(&self) -> BTreeSet<String> {
+        let mut names = BTreeSet::new();
+        for atom in self.atoms() {
+            atom.each_term(&mut |t| {
+                t.map_leaves(&mut |leaf| {
+                    if let Term::Lit { lex, datatype } = leaf {
+                        if datatype == RIF_LOCAL {
+                            names.insert(lex.clone());
+                        }
+                    }
+                    leaf.clone()
+                });
+            });
+        }
+        names
+    }
+
+    /// Give the `rif:local` constants names that are not `taken`, and take them.
+    pub(crate) fn rename_locals(&mut self, taken: &mut BTreeSet<String>) {
+        let own = self.locals();
+        if own.is_disjoint(taken) {
+            taken.extend(own);
+            return;
+        }
+        let renamed: BTreeMap<String, String> = own
+            .into_iter()
+            .map(|name| {
+                let new = apart(&name, taken);
+                taken.insert(new.clone());
+                (name, new)
+            })
+            .collect();
+        let mut rename = |t: &Term| {
+            t.map_leaves(&mut |leaf| match leaf {
+                Term::Lit { lex, datatype } if datatype == RIF_LOCAL => Term::local(&renamed[lex]),
+                other => other.clone(),
+            })
+        };
+        for rule in &mut self.rules {
+            for atom in rule.head.iter_mut().chain(&mut rule.body) {
+                *atom = atom.map(&mut rename);
+            }
+        }
     }
 
     fn lower(&self) -> Result<Lowered, RifError> {
@@ -783,11 +827,7 @@ impl Document {
         let mut structural = false;
         let mut lexical = false;
         self.checked_rules(|rule| {
-            let mut conclusion: Vec<_> = rule
-                .head
-                .iter()
-                .map(|h| h.positive_to_n3().expect("validated head"))
-                .collect();
+            let mut conclusion: Vec<_> = rule.head.iter().map(Atom::to_n3).collect();
             let depth = usize::from(!rule.body.is_empty());
             for t in conclusion.iter_mut().flatten() {
                 lexical |= !normalize(t, depth);
@@ -799,7 +839,7 @@ impl Document {
             }
             let mut premise = Vec::new();
             for atom in &rule.body {
-                let mut pat = lower_body_atom(atom);
+                let mut pat = atom.to_n3();
                 for t in &mut pat {
                     lexical |= !normalize(t, 1);
                 }
@@ -834,10 +874,67 @@ impl Document {
     }
 }
 
+/// `body` with a test after each frame whose predicate is a variable: the triples of
+/// positional atoms, whose predicates are the `relations`, are no frames.
+fn frames_only(body: Vec<Atom>, relations: &[Term]) -> Vec<Atom> {
+    let mut out = Vec::with_capacity(body.len());
+    let mut tested = BTreeSet::new();
+    for atom in body {
+        let test = match &atom {
+            Atom::Frame { pred: Term::Var(p), .. } if tested.insert(p.clone()) => Some(Atom::Builtin {
+                op: Builtin::ListIntersect,
+                args: vec![
+                    Term::List(vec![Term::Var(p.clone())]),
+                    Term::List(relations.to_vec()),
+                    Term::List(Vec::new()),
+                ],
+            }),
+            _ => None,
+        };
+        out.push(atom);
+        out.extend(test);
+    }
+    out
+}
+
+/// See [`Document::plain`].
+struct Plain {
+    document: Document,
+    /// The IRIs that the document has other names for. An answer is not known if a built-in
+    /// computes one of them.
+    names: BTreeSet<String>,
+    /// The name of the relation that holds every IRI which is computed from a string.
+    computed: Term,
+}
+
 enum Lowered {
     Kernel(parser::Parsed),
     Structural(parser::Parsed),
     Source,
+}
+
+impl Lowered {
+    /// The closure of `document`, which this is the lowered form of. The inner error is
+    /// that of a limit.
+    fn evaluate(
+        self,
+        document: &Document,
+        dict: &mut Dict,
+        run: &Truncation,
+    ) -> Result<Result<Vec<[Id; 3]>, String>, RifError> {
+        Ok(match self {
+            Lowered::Kernel(parsed) => evaluate(dict, parsed, run),
+            Lowered::Structural(parsed) => n3::structural_closure(dict, parsed, run),
+            // Validation permits names that change N3 tokenization.
+            Lowered::Source => n3::reason_n3_in(dict, &document.to_n3_source()?, NegationCycles::Reject, run),
+        })
+    }
+}
+
+/// `name`, or the first of `name~1`, `name~2` … that is not `taken`.
+fn apart(name: &str, taken: &BTreeSet<String>) -> String {
+    let numbered = (1..).map(|n: u64| format!("{name}~{n}"));
+    std::iter::once(name.to_string()).chain(numbered).find(|n| !taken.contains(n)).expect("endless")
 }
 
 // Validation checks bindings. A name that changes tokenization still needs
@@ -948,355 +1045,30 @@ fn evaluate(
     }
 }
 
-/// Require every variable occurring in `terms` to be present in `bound`.
-fn require_bound(terms: &[Term], bound: &BTreeSet<String>) -> Result<(), RifError> {
-    for t in terms {
-        let mut vs = BTreeSet::new();
-        t.vars_into(&mut vs);
-        for v in vs {
-            if !bound.contains(&v) {
-                return Err(RifError::UnboundBuiltinInput { var: v });
-            }
+/// Refuse names that RIF or this module does not allow.
+fn check_names(atom: &Atom) -> Result<(), RifError> {
+    fn reserved(t: &Term) -> Option<&str> {
+        match t {
+            Term::Iri(i) => i.starts_with(RESERVED).then_some(i),
+            Term::List(items) | Term::External { args: items, .. } => items.iter().find_map(reserved),
+            Term::Lit { .. } | Term::Var(_) => None,
         }
     }
-    Ok(())
-}
-
-/// Lower a body atom (positive OR builtin) to its N3 surface form.
-///
-/// The caller passes atoms of a RESOLVED rule (`resolve_body_equalities`), which
-/// contains NO body `Equal` atoms; a stray `Equal` would make `positive_to_n3`
-/// return `None`, and the `expect` below fails closed rather than emitting an
-/// unsound `owl:sameAs` triple. sq-26vwp
-fn lower_body_atom(atom: &Atom) -> [N3Term; 3] {
+    let mut found = None;
+    atom.each_term(&mut |t| {
+        if found.is_none() {
+            found = reserved(t).map(str::to_string);
+        }
+    });
+    if let Some(iri) = found {
+        return Err(RifError::ReservedIri { iri });
+    }
     match atom {
-        Atom::Builtin { op, args } => lower_builtin(*op, args),
-        other => other.positive_to_n3().expect("resolved positive atom"),
-    }
-}
-
-/// The outcome of resolving a rule's body `Equal` atoms. sq-anyad
-struct Resolved {
-    /// The rule with every body `Equal` removed (eliminated / substituted / unified).
-    rule: Rule,
-    /// `false` when a body `Equal` reduced to two ground NUMERIC literals that are
-    /// value-space UNEQUAL (`1 = 2`): the body can never be satisfied, so the rule
-    /// is vacuous and must not be lowered. `validate` ignores this (it still checks
-    /// range-restriction); `to_n3_source` drops the rule.
-    satisfiable: bool,
-}
-
-/// Resolve every body `Equal` atom of `rule` by **compile-time substitution /
-/// unification**, returning an equivalent rule whose body contains NO `Equal`
-/// atoms. sq-26vwp — this is RIF-Core's ground-identity equality done
-/// at validate/lower time, NOT by matching an `owl:sameAs` triple at runtime.
-///
-/// The rewrites, applied to a **fixpoint** over the body's `Equal` atoms (a
-/// substitution can turn `?x = ?y` into `t = t` or `t1 = t2`):
-/// * `t = t` (identical after substitution) → trivially true, dropped (no binding).
-/// * `?x = t` (one side a variable) → substitute `t` for `?x` throughout head+body
-///   (the variable becomes bound-by-substitution).
-/// * `?x = ?y` (two distinct variables) → unify: rename one to the other everywhere.
-/// * `t1 = t2` (two distinct NON-variable terms) → sq-anyad: decided by
-///   [`ground_value_equal`] when both are numeric literals — value-EQUAL drops the
-///   atom like `t = t`, value-UNEQUAL marks the whole rule unsatisfiable
-///   ([`Resolved::satisfiable`]); anything else is [`RifError::DistinctGroundEqual`]
-///   (the non-numeric literal-equality half stays fail-closed).
-///
-/// An `Equal` equating a variable to a compound `List` term containing that same
-/// variable is rejected (occurs-check) rather than looped.
-fn resolve_body_equalities(rule: &Rule) -> Result<Resolved, RifError> {
-    let mut subst: BTreeMap<String, Term> = BTreeMap::new();
-    let mut satisfiable = true;
-    // Iterate to a fixpoint: applying a new binding can expose a further
-    // ground-identity or distinct-ground equality among the remaining atoms.
-    loop {
-        let mut changed = false;
-        for atom in &rule.body {
-            if let Atom::Equal { left, right } = atom {
-                let l = apply_subst_term(left, &subst);
-                let r = apply_subst_term(right, &subst);
-                if l == r {
-                    // Trivially true (covers ?x=?x, t=t, and already-unified pairs).
-                    continue;
-                }
-                match (&l, &r) {
-                    (Term::Var(v), _) => {
-                        bind_var(&mut subst, v.clone(), r)?;
-                        changed = true;
-                    }
-                    (_, Term::Var(v)) => {
-                        bind_var(&mut subst, v.clone(), l)?;
-                        changed = true;
-                    }
-                    _ => {
-                        // Two distinct NON-variable terms. sq-anyad —
-                        // the NUMERIC half is decided by the shared substrate
-                        // comparator; everything else fails closed (never guess).
-                        match ground_value_equal(&l, &r) {
-                            // Value-space EQUAL across the numeric tiers (e.g.
-                            // 1^^integer = 1.0^^decimal): trivially true, like `t = t`.
-                            Some(true) => continue,
-                            // Value-space UNEQUAL: the body can never be satisfied.
-                            // Keep resolving (later atoms may still substitute) but
-                            // record that the rule is vacuous.
-                            Some(false) => satisfiable = false,
-                            None => {
-                                return Err(RifError::DistinctGroundEqual {
-                                    left: format!("{:?}", l),
-                                    right: format!("{:?}", r),
-                                })
-                            }
-                        }
-                    }
-                }
-            }
+        Atom::Relation { name, args } if relation_iri(name, args.len()).is_none() => {
+            Err(RifError::RelationName { name: format!("{name:?}") })
         }
-        if !changed {
-            break;
-        }
+        _ => Ok(()),
     }
-    // Build the resolved rule: apply the substitution to head + non-Equal body
-    // atoms, DROPPING every body Equal (all now trivially true or substituted).
-    let head = rule.head.iter().map(|a| apply_subst_atom(a, &subst)).collect();
-    let body = rule
-        .body
-        .iter()
-        .filter(|a| !matches!(a, Atom::Equal { .. }))
-        .map(|a| apply_subst_atom(a, &subst))
-        .collect();
-    Ok(Resolved { rule: Rule { head, body }, satisfiable })
-}
-
-/// Whether `lex` lies inside the value space of its DECLARED integer datatype — the
-/// bounds/sign facet check neither `as_numeric` (which classifies every XSD integer
-/// datatype by the same `i64`/`i128` parse) nor [`exact_decimal_lexical`] performs.
-/// Without it, a facet-violating literal such as `"-1"^^xsd:positiveInteger` or
-/// `"128"^^xsd:byte` would be treated as a valid numeric operand and could DECIDE an
-/// `Equal` atom — contradicting the fail-closed contract for an ill-formed literal.
-///
-/// `true` for a datatype with no bounding facet, so the unfaceted `xsd:integer` /
-/// `xsd:decimal` paths are unchanged. The comparison runs through
-/// `sparq_substrate::numeric::cmp_plain_decimal`, so it is exact at ARBITRARY precision:
-/// an out-of-tower lexical is bounds-checked as faithfully as a small one, and a lexical
-/// that is not a plain decimal at all fails closed here too.
-fn integer_facets_ok(datatype: &str, lex: &str) -> bool {
-    let Some((min, max)) = integer_facet_bounds(datatype) else {
-        return true;
-    };
-    if let Some(lo) = min {
-        // `None` (not a plain decimal) fails closed alongside an under-range value.
-        if !matches!(
-            cmp_plain_decimal(lex, &lo.to_string()),
-            Some(Ordering::Equal | Ordering::Greater)
-        ) {
-            return false;
-        }
-    }
-    if let Some(hi) = max {
-        if !matches!(
-            cmp_plain_decimal(lex, &hi.to_string()),
-            Some(Ordering::Equal | Ordering::Less)
-        ) {
-            return false;
-        }
-    }
-    true
-}
-
-/// The typed numeric value of a ground RIF term, or `None` when the term is not a
-/// numeric literal the tower can REPRESENT (an IRI, a `List`, a non-numeric datatype
-/// such as `xsd:boolean`/`xsd:string`, an ill-formed lexical, a lexical outside the
-/// value space of its declared derived integer datatype (see [`integer_facets_ok`]), an
-/// unparseable datatype IRI — **or** a well-formed `xsd:integer`/`xsd:decimal` whose
-/// exact value is outside the tower's `i128` mantissa; [`exact_decimal_lexical`] is the
-/// fallback that keeps those decidable). Delegates to the SHARED substrate classifier
-/// `sparq_substrate::numeric::as_numeric` — the substrate's public literal →
-/// numeric-tower classifier, shared with sparq-engine's value path, so the RIF
-/// front-end can never diverge from it on what *is* a number.
-/// sq-anyad
-fn numeric_value(t: &Term) -> Option<Num> {
-    match t {
-        Term::Lit { lex, datatype } => {
-            if !integer_facets_ok(datatype.as_str(), lex.as_str()) {
-                return None;
-            }
-            let dt = oxrdf::NamedNode::new(datatype.as_str()).ok()?;
-            as_numeric(&oxrdf::Literal::new_typed_literal(lex.as_str(), dt))
-        }
-        _ => None,
-    }
-}
-
-/// The plain-decimal lexical of a ground term in an **EXACT** numeric tier (an XSD
-/// integer datatype or `xsd:decimal`), carrying NO magnitude bound — `None` otherwise.
-///
-/// This is the arbitrary-precision escape hatch for [`ground_value_equal`]: [`Num`] is
-/// exact only within an `i128` mantissa, so a perfectly well-formed
-/// `xsd:integer`/`xsd:decimal` beyond that range is classified out by `as_numeric` and
-/// would otherwise be left undecidable. Keeping the lexical as a STRING lets
-/// `sparq_substrate::numeric::cmp_plain_decimal` compare it exactly by string
-/// arithmetic — no `f64` promotion, so no lossy verdict. An integer lexical must carry
-/// no `.` at all (`"1.5"^^xsd:integer` is ill-formed and stays fail-closed) and must lie
-/// inside the value space of its declared derived integer datatype ([`integer_facets_ok`]
-/// — this fallback must not rescue a facet violation `numeric_value` just refused); the
-/// digit shape itself is validated by `cmp_plain_decimal`.
-fn exact_decimal_lexical(t: &Term) -> Option<&str> {
-    match t {
-        Term::Lit { lex, datatype } if sparq_core::is_integer_datatype(datatype.as_str()) => {
-            if lex.contains('.') || !integer_facets_ok(datatype.as_str(), lex.as_str()) {
-                None
-            } else {
-                Some(lex.as_str())
-            }
-        }
-        Term::Lit { lex, datatype } if datatype.as_str() == XSD_DECIMAL => Some(lex.as_str()),
-        _ => None,
-    }
-}
-
-/// Decide a body `Equal` between two DISTINCT ground terms by **numeric value-space
-/// equality**. sq-anyad — the numeric half of the deferral, unblocked by
-/// the substrate comparator `Num::cmp_relational` (sq-v5evr, issue #1646).
-///
-/// * `Some(true)` / `Some(false)` — the pair was decided. Either both sides are
-///   representable in the shared tower and `Num::cmp_relational` compared them across
-///   the XSD numeric tiers (integer / decimal / float / double), so `"1"^^xsd:integer`
-///   equals `"1.0"^^xsd:decimal` and `"1.0E0"^^xsd:double`; or — when one side is a
-///   well-formed `xsd:integer`/`xsd:decimal` too large for the tower's `i128` mantissa
-///   — both sides are exact-tier lexicals and
-///   `sparq_substrate::numeric::cmp_plain_decimal` compared them EXACTLY by string
-///   arithmetic, at arbitrary precision and with no `f64` promotion.
-/// * `None` — NOT decidable here, so the caller fails closed: a non-numeric literal
-///   on either side (`pred:boolean-equal`, `pred:literal-not-identical` over
-///   strings / booleans / dates — the half of sq-anyad that is still deferred), an
-///   IRI or `List` operand, an ill-formed numeric lexical (including one outside the
-///   value space of its declared derived integer datatype, e.g.
-///   `"-1"^^xsd:positiveInteger` — see [`integer_facets_ok`]), a `NaN` operand
-///   (`cmp_relational` reports NaN as a type error rather than a verdict, and this
-///   front-end refuses rather than choosing an answer for it), or an out-of-tower
-///   exact-tier value paired with an `xsd:float`/`xsd:double` operand (deciding that
-///   would need the exact decimal expansion of the binary float — a wider seam than
-///   this bead, tracked rather than guessed).
-fn ground_value_equal(l: &Term, r: &Term) -> Option<bool> {
-    match (numeric_value(l), numeric_value(r)) {
-        (Some(a), Some(b)) => a.cmp_relational(b).map(|o| o == Ordering::Equal),
-        // At least one side is not tower-representable. It can still be a WELL-FORMED
-        // integer/decimal beyond the `i128` mantissa — decide those exactly rather than
-        // reporting a valid pair as undecidable.
-        _ => {
-            let a = exact_decimal_lexical(l)?;
-            let b = exact_decimal_lexical(r)?;
-            cmp_plain_decimal(a, b).map(|o| o == Ordering::Equal)
-        }
-    }
-}
-
-/// Insert `v -> t` into `subst`, keeping the map idempotent (every existing value
-/// that mentions `v` is rewritten to `t`). `t` must already be resolved w.r.t.
-/// `subst` (the caller applies `apply_subst_term` first). Occurs-check: a variable
-/// equated to a compound term containing itself is rejected. sq-26vwp
-fn bind_var(
-    subst: &mut BTreeMap<String, Term>,
-    v: String,
-    t: Term,
-) -> Result<(), RifError> {
-    if term_contains_var(&t, &v) {
-        return Err(RifError::Nonmonotonic {
-            what: format!("cyclic RIF-Core equality (occurs-check failed): ?{} = {:?}", v, t),
-        });
-    }
-    for val in subst.values_mut() {
-        *val = replace_var_in_term(val, &v, &t);
-    }
-    subst.insert(v, t);
-    Ok(())
-}
-
-/// Apply a (fully resolved, idempotent) substitution to a term — a single lookup
-/// per variable suffices, recursing into `List` terms. sq-26vwp
-fn apply_subst_term(t: &Term, subst: &BTreeMap<String, Term>) -> Term {
-    match t {
-        Term::Var(v) => subst.get(v).cloned().unwrap_or_else(|| t.clone()),
-        Term::List(items) => {
-            Term::List(items.iter().map(|x| apply_subst_term(x, subst)).collect())
-        }
-        other => other.clone(),
-    }
-}
-
-/// Apply a substitution to every term of an atom. sq-26vwp
-fn apply_subst_atom(a: &Atom, subst: &BTreeMap<String, Term>) -> Atom {
-    let s = |t: &Term| apply_subst_term(t, subst);
-    match a {
-        Atom::Frame { obj, pred, val } => {
-            Atom::Frame { obj: s(obj), pred: s(pred), val: s(val) }
-        }
-        Atom::Member { obj, class } => Atom::Member { obj: s(obj), class: s(class) },
-        Atom::Subclass { sub, sup } => Atom::Subclass { sub: s(sub), sup: s(sup) },
-        Atom::Equal { left, right } => Atom::Equal { left: s(left), right: s(right) },
-        Atom::Builtin { op, args } => {
-            Atom::Builtin { op: *op, args: args.iter().map(s).collect() }
-        }
-    }
-}
-
-/// Replace every occurrence of variable `v` in `t` with `replacement` (recursing
-/// into `List` terms). Used to keep the substitution map idempotent. sq-26vwp
-fn replace_var_in_term(t: &Term, v: &str, replacement: &Term) -> Term {
-    match t {
-        Term::Var(name) if name == v => replacement.clone(),
-        Term::List(items) => {
-            Term::List(items.iter().map(|x| replace_var_in_term(x, v, replacement)).collect())
-        }
-        other => other.clone(),
-    }
-}
-
-/// Does variable `v` occur anywhere in `t` (recursing into `List` terms)? The
-/// occurs-check for unification. sq-26vwp
-fn term_contains_var(t: &Term, v: &str) -> bool {
-    match t {
-        Term::Var(name) => name == v,
-        Term::List(items) => items.iter().any(|x| term_contains_var(x, v)),
-        _ => false,
-    }
-}
-
-/// Lower a builtin call to its N3 builtin triple. Predicate builtins become
-/// `arg0 math:lessThan arg1` etc.; function builtins become
-/// `( in0 in1 ) math:sum out`.
-fn lower_builtin(op: Builtin, args: &[Term]) -> [N3Term; 3] {
-    let (ns, name) = match op {
-        Builtin::NumericEqual => (MATH, "equalTo"),
-        Builtin::NumericLessThan => (MATH, "lessThan"),
-        Builtin::NumericGreaterThan => (MATH, "greaterThan"),
-        Builtin::NumericNotLessThan => (MATH, "notLessThan"),
-        Builtin::NumericNotGreaterThan => (MATH, "notGreaterThan"),
-        Builtin::NumericNotEqual => (MATH, "notEqualTo"),
-        Builtin::NumericAdd => (MATH, "sum"),
-        Builtin::NumericSubtract => (MATH, "difference"),
-        Builtin::NumericMultiply => (MATH, "product"),
-        Builtin::NumericDivide => (MATH, "quotient"),
-        Builtin::StringContains => (STRING, "contains"),
-        Builtin::StringStartsWith => (STRING, "startsWith"),
-        Builtin::StringEndsWith => (STRING, "endsWith"),
-        Builtin::StringConcat => (STRING, "concatenation"),
-        Builtin::StringLength => (STRING, "length"),
-        Builtin::StringUpperCase => (STRING, "upperCase"),
-        Builtin::StringLowerCase => (STRING, "lowerCase"),
-        Builtin::StringEncodeForUri => (STRING, "encodeForUri"),
-        Builtin::ListLength => (LIST, "length"),
-        Builtin::ListContains => (LIST, "member"),
-        Builtin::ListConcatenate => (LIST, "append"),
-    };
-    let (object, inputs) = args.split_last().expect("validated arity");
-    let subject = if inputs.len() == 1 && !op.is_variadic() {
-        inputs[0].to_n3()
-    } else {
-        N3Term::List(inputs.iter().map(Term::to_n3).collect())
-    };
-    [subject, N3Term::Iri(format!("{ns}{name}")), object.to_n3()]
 }
 
 /// Render one N3 triple `s p o`.
@@ -1474,18 +1246,15 @@ mod tests {
     fn builtin_arity_and_filter_flags() {
         assert!(Builtin::NumericLessThan.is_filter());
         assert!(!Builtin::NumericAdd.is_filter());
-        assert_eq!(Builtin::NumericAdd.arity(), 3);
-        assert_eq!(Builtin::NumericLessThan.arity(), 2);
-        assert_eq!(Builtin::StringLength.arity(), 2);
+        assert_eq!(Builtin::NumericAdd.inputs(), (2, Some(2)));
+        assert_eq!(Builtin::NumericLessThan.inputs(), (2, Some(2)));
+        assert_eq!(Builtin::StringLength.inputs(), (1, Some(1)));
     }
 
     #[test]
-    fn atom_vars_and_positive() {
+    fn atom_vars() {
         let f = Atom::Frame { obj: var("o"), pred: iri("p"), val: var("v") };
-        assert!(f.is_positive());
         assert_eq!(f.vars(), ["o".to_string(), "v".to_string()].into_iter().collect());
-        let b = Atom::Builtin { op: Builtin::NumericLessThan, args: vec![var("a"), var("b")] };
-        assert!(!b.is_positive());
     }
 
     #[test]
@@ -1803,84 +1572,139 @@ mod tests {
         );
     }
 
-    // ---- sq-anyad — distinct-ground body Equal: the NUMERIC half is
-    // decided by the shared substrate comparator (sq-v5evr / #1646); the non-numeric
-    // literal-equality half (pred:boolean-equal / pred:literal-not-identical) stays
-    // fail-closed. ----
+    // ---- Equality of constants is equality of their values. ----
 
-    /// A `?x # C :- ?x # D , <l> = <r>` document whose body carries one distinct-ground
-    /// `Equal`, plus the fact `<a> # D`. `Term::Lit` operands are built from
-    /// `(lex, datatype-local-name)` pairs.
-    fn distinct_ground_equal_doc(l: (&str, &str), r: (&str, &str)) -> Document {
-        let lit = |(lex, dt): (&str, &str)| Term::Lit {
-            lex: lex.to_string(),
-            datatype: format!("{}{}", XSD, dt),
-        };
+    /// The document `<a> # D` with the rule `?x # C :- ?x # D , l = r`.
+    fn equality(l: Term, r: Term) -> Document {
+        let member = |t: Term, class| Atom::Member { obj: t, class: iri(class) };
         let mut d = Document::new();
-        d.push(Rule::fact(Atom::Member { obj: iri("http://ex/a"), class: iri("http://ex/D") }));
+        d.push(Rule::fact(member(iri("http://ex/a"), "http://ex/D")));
         d.push(Rule::implies(
-            vec![Atom::Member { obj: var("x"), class: iri("http://ex/C") }],
-            vec![
-                Atom::Member { obj: var("x"), class: iri("http://ex/D") },
-                Atom::Equal { left: lit(l), right: lit(r) },
-            ],
+            vec![member(var("x"), "http://ex/C")],
+            vec![member(var("x"), "http://ex/D"), Atom::Equal { left: l, right: r }],
         ));
         d
     }
 
-    /// (3a) Distinct ground NUMERIC constants that are value-space EQUAL (`"1"^^xsd:integer
-    /// = "1.0"^^xsd:decimal`) are now DECIDED — the atom is trivially true and eliminated
-    /// like `t = t`, so the rule fires. Equality is across the XSD numeric tiers
-    /// (integer / decimal / float / double), exactly as `Num::cmp_relational` defines it.
-    #[test]
-    fn body_equal_value_equal_numeric_grounds_are_eliminated_and_the_rule_fires() {
-        for (l, r) in [
-            (("1", "integer"), ("1.0", "decimal")),
-            (("1", "integer"), ("1.0E0", "double")),
-            (("2.50", "decimal"), ("2.5", "float")),
-            (("-0.0", "double"), ("0", "integer")),
-        ] {
-            let d = distinct_ground_equal_doc(l, r);
-            d.validate().unwrap_or_else(|e| {
-                panic!("value-equal numeric grounds {:?} = {:?} must validate: {}", l, r, e)
-            });
-            let mut dict = Dict::new();
-            let closure = d.closure(&mut dict).expect("closure succeeds");
-            assert!(
-                has(&dict, &closure, "http://ex/a", RDF_TYPE, "http://ex/C"),
-                "{:?} = {:?} is value-space TRUE, so the rule must fire",
-                l,
-                r
-            );
+    fn lit((lex, dt): (&str, &str)) -> Term {
+        Term::Lit { lex: lex.to_string(), datatype: format!("{XSD}{dt}") }
+    }
+
+    /// Whether the rule of [`equality`] fires, or `None` when the document is refused because
+    /// the equality can't be decided. A rule whose equality is false is still valid.
+    fn equal(l: Term, r: Term) -> Option<bool> {
+        let d = equality(l, r);
+        let mut dict = Dict::new();
+        match d.validate() {
+            Ok(()) => {
+                let closure = d.closure(&mut dict).expect("closure succeeds");
+                Some(has(&dict, &closure, "http://ex/a", RDF_TYPE, "http://ex/C"))
+            }
+            Err(RifError::DistinctGroundEqual { .. }) => {
+                assert!(d.closure(&mut dict).is_err() && d.to_n3_source().is_err());
+                None
+            }
+            Err(e) => panic!("{e}"),
         }
     }
 
-    /// (3b) Distinct ground NUMERIC constants that are value-space UNEQUAL (`1 = 2`) make
-    /// the body unsatisfiable: the rule is VACUOUS — the document still validates, the
-    /// closure still succeeds, and the head is simply never derived. The control document
-    /// (same rule without the Equal) DOES derive it, so this pins the vacuity rather than
-    /// a broken rule.
+    // One more than `i128::MAX`, and two more.
+    const HUGE: &str = "170141183460469231731687303715884105728";
+    const HUGE_PLUS_ONE: &str = "170141183460469231731687303715884105729";
+
     #[test]
-    fn body_equal_value_unequal_numeric_grounds_make_the_rule_vacuous() {
-        let d = distinct_ground_equal_doc(("1", "integer"), ("2", "integer"));
-        d.validate().expect("an unsatisfiable-but-safe rule is valid");
-        let mut dict = Dict::new();
-        let closure = d.closure(&mut dict).expect("closure succeeds");
-        assert!(
-            !has(&dict, &closure, "http://ex/a", RDF_TYPE, "http://ex/C"),
-            "1 = 2 is value-space FALSE, so the rule must derive NOTHING"
-        );
-        // Control: the identical rule with a value-EQUAL Equal does derive the head.
-        let ctrl = distinct_ground_equal_doc(("1", "integer"), ("1.00", "decimal"));
-        let mut cdict = Dict::new();
-        let cclosure = ctrl.closure(&mut cdict).expect("closure succeeds");
-        assert!(
-            has(&cdict, &cclosure, "http://ex/a", RDF_TYPE, "http://ex/C"),
-            "control: the same rule fires when the ground Equal is value-space TRUE"
-        );
+    fn equal_literals_have_one_value() {
+        for (l, r) in [
+            // The integer types are parts of `xsd:decimal`.
+            (("1", "integer"), ("1.0", "decimal")),
+            (("1", "positiveInteger"), ("1", "integer")),
+            (("0", "nonNegativeInteger"), ("0", "integer")),
+            (("0", "nonPositiveInteger"), ("0", "integer")),
+            (("-1", "negativeInteger"), ("-1", "integer")),
+            (("127", "byte"), ("127", "integer")),
+            (("-128", "byte"), ("-128.0", "decimal")),
+            (("255", "unsignedByte"), ("255", "integer")),
+            (("0", "unsignedLong"), ("-0.0", "decimal")),
+            (("18446744073709551615", "unsignedLong"), ("18446744073709551615", "integer")),
+            (("1.0E0", "double"), ("1", "double")),
+            (("NaN", "double"), ("NaN", "double")),
+            (("true", "boolean"), ("1", "boolean")),
+            (("a", "token"), ("a", "string")),
+            (("2026-07-31T24:00:00", "dateTime"), ("2026-08-01T00:00:00", "dateTime")),
+            (("P1D", "dayTimeDuration"), ("PT24H", "duration")),
+            // Numbers of any size are compared by their digits.
+            ((HUGE, "integer"), (&format!("+{HUGE}"), "integer")),
+            ((HUGE, "integer"), (&format!("000{HUGE}"), "integer")),
+            ((HUGE, "integer"), (&format!("{HUGE}.00"), "decimal")),
+            ((&format!("{HUGE}.5"), "decimal"), (&format!("+{HUGE}.50"), "decimal")),
+        ] {
+            assert_eq!(equal(lit(l), lit(r)), Some(true), "{l:?} = {r:?}");
+        }
     }
 
-    /// (3b') A rule whose body is value-space unsatisfiable is STILL range-restriction
+    #[test]
+    fn a_rule_with_a_false_equality_concludes_nothing() {
+        for (l, r) in [
+            (("1", "integer"), ("2", "integer")),
+            (("1", "integer"), ("1", "string")),
+            // XML Schema keeps exact numbers, floats and doubles apart.
+            (("1", "integer"), ("1.0E0", "double")),
+            (("2.50", "decimal"), ("2.5", "float")),
+            (("1", "float"), ("1", "double")),
+            (("NaN", "double"), ("1", "double")),
+            (("true", "boolean"), ("false", "boolean")),
+            (("a", "string"), ("b", "string")),
+            (("2026-07-31", "date"), ("2026-07-30", "date")),
+            // A `f64` can't tell these apart.
+            ((HUGE, "integer"), (HUGE_PLUS_ONE, "integer")),
+            ((HUGE, "integer"), (&format!("-{HUGE}"), "integer")),
+            ((&format!("{HUGE}.5"), "decimal"), (&format!("{HUGE}.6"), "decimal")),
+        ] {
+            assert_eq!(equal(lit(l), lit(r)), Some(false), "{l:?} = {r:?}");
+        }
+        let (a, b, one) = (iri("http://ex/a"), iri("http://ex/b"), Term::int(1));
+        let list = |items: &[&Term]| Term::List(items.iter().map(|&t| t.clone()).collect());
+        for (l, r) in [
+            (a.clone(), b.clone()),
+            (a.clone(), one.clone()),
+            (a.clone(), Term::local("a")),
+            (Term::local("a"), Term::local("b")),
+            (list(&[&one]), one.clone()),
+            (list(&[&one]), list(&[])),
+            (list(&[&a, &one]), list(&[&b, &one])),
+        ] {
+            assert_eq!(equal(l.clone(), r.clone()), Some(false), "{l:?} = {r:?}");
+        }
+        // Lists are equal item by item.
+        assert_eq!(equal(list(&[&a, &one]), list(&[&a, &lit(("1.0", "decimal"))])), Some(true));
+    }
+
+    #[test]
+    fn an_equality_with_an_invalid_literal_is_refused() {
+        for (l, r) in [
+            (("abc", "integer"), ("1", "integer")),
+            (("1.5", "integer"), ("1", "integer")),
+            ((&format!("{HUGE}.5"), "integer"), ("1", "integer")),
+            // Outside the bounds of the datatype.
+            (("-1", "positiveInteger"), ("-1", "integer")),
+            (("0", "positiveInteger"), ("0", "integer")),
+            (("-1", "nonNegativeInteger"), ("-1", "integer")),
+            (("1", "nonPositiveInteger"), ("1", "integer")),
+            (("0", "negativeInteger"), ("0", "integer")),
+            (("128", "byte"), ("128", "integer")),
+            (("-129", "byte"), ("-129", "integer")),
+            (("32768", "short"), ("32768", "integer")),
+            (("-1", "unsignedLong"), ("-1", "integer")),
+            (("18446744073709551616", "unsignedLong"), ("18446744073709551616", "integer")),
+            (("256", "unsignedByte"), ("256", "integer")),
+            ((HUGE, "unsignedByte"), (HUGE, "integer")),
+        ] {
+            assert_eq!(equal(lit(l), lit(r)), None, "{l:?} = {r:?}");
+            assert_eq!(equal(lit(r), lit(l)), None, "{r:?} = {l:?}");
+        }
+    }
+
+    /// A rule whose body is value-space unsatisfiable is STILL range-restriction
     /// checked — vacuity must not excuse an unsafe rule (`validate` deliberately ignores
     /// the satisfiability flag; only lowering acts on it).
     #[test]
@@ -1900,242 +1724,8 @@ mod tests {
         );
     }
 
-    /// (3c) The still-PENDING half: distinct ground constants that numeric value-space
-    /// equality cannot decide stay fail-closed with `DistinctGroundEqual` —
-    /// `pred:boolean-equal` (booleans), `pred:literal-not-identical` (strings), a
-    /// non-numeric datatype, and an ill-formed numeric lexical. sq-anyad does NOT guess
-    /// an answer for these.
-    #[test]
-    fn body_equal_non_numeric_distinct_grounds_still_fail_closed() {
-        for (l, r) in [
-            // pred:boolean-equal — the boolean value space is NOT the numeric tower.
-            (("true", "boolean"), ("1", "boolean")),
-            (("true", "boolean"), ("false", "boolean")),
-            // pred:literal-not-identical over strings.
-            (("a", "string"), ("b", "string")),
-            // Temporal literals: outside the numeric tower entirely (no shared temporal
-            // value space exists in the substrate — see the UNIMPLEMENTED ledger).
-            (("2026-07-31", "date"), ("2026-07-30", "date")),
-            // Ill-formed numeric lexical: not a well-formed number, so not decidable.
-            (("abc", "integer"), ("1", "integer")),
-            // Ill-formed BEYOND the tower too: a fraction part is invalid for
-            // xsd:integer, so the exact-lexical fallback must not rescue it.
-            (("170141183460469231731687303715884105728.5", "integer"), ("1", "integer")),
-            // Numeric datatype on one side only.
-            (("1", "integer"), ("1", "string")),
-            // Out-of-tower exact value vs a BINARY float tier: deciding this needs the
-            // float's exact decimal expansion, which this front-end does not do — so it
-            // fails closed rather than promoting the huge integer to a lossy f64.
-            (("170141183460469231731687303715884105728", "integer"), ("1.0E0", "double")),
-        ] {
-            let d = distinct_ground_equal_doc(l, r);
-            assert!(
-                matches!(d.validate(), Err(RifError::DistinctGroundEqual { .. })),
-                "{:?} = {:?} is not numerically decidable and must fail closed",
-                l,
-                r
-            );
-            let mut dict = Dict::new();
-            assert!(d.closure(&mut dict).is_err(), "closure must refuse DistinctGroundEqual");
-        }
-    }
-
-    /// (3c'') A lexical outside the VALUE SPACE of its declared derived integer datatype
-    /// is not a well-formed literal of that datatype, however well-formed the digit
-    /// string is — so it must fail closed rather than decide the atom. `as_numeric`
-    /// classifies every XSD integer datatype by the same `i64`/`i128` parse and the
-    /// exact-lexical fallback carries no bound, so this is the facet check both paths
-    /// need (`integer_facets_ok`).
-    #[test]
-    fn body_equal_derived_integer_facet_violations_fail_closed() {
-        // A magnitude past `i128`, so it also exercises the arbitrary-precision path.
-        const HUGE: &str = "170141183460469231731687303715884105728";
-        let huge_unsigned = (HUGE, "unsignedByte");
-        for (l, r) in [
-            // Sign facets on the unbounded derived types.
-            (("-1", "positiveInteger"), ("-1", "integer")),
-            (("0", "positiveInteger"), ("0", "integer")),
-            (("-1", "nonNegativeInteger"), ("-1", "integer")),
-            (("1", "nonPositiveInteger"), ("1", "integer")),
-            (("0", "negativeInteger"), ("0", "integer")),
-            // Fixed-width signed ranges.
-            (("128", "byte"), ("128", "integer")),
-            (("-129", "byte"), ("-129", "integer")),
-            (("32768", "short"), ("32768", "integer")),
-            // Unsigned: negative, and past the width.
-            (("-1", "unsignedLong"), ("-1", "integer")),
-            (("18446744073709551616", "unsignedLong"), ("18446744073709551616", "integer")),
-            (("256", "unsignedByte"), ("256", "integer")),
-            // Out of tower AND out of facet range: the exact-lexical fallback must not
-            // rescue what the tower path refused.
-            (huge_unsigned, (HUGE, "integer")),
-        ] {
-            let d = distinct_ground_equal_doc(l, r);
-            assert!(
-                matches!(d.validate(), Err(RifError::DistinctGroundEqual { .. })),
-                "{:?} violates its datatype's value-space facet and must fail closed",
-                l
-            );
-            let mut dict = Dict::new();
-            assert!(d.closure(&mut dict).is_err(), "closure must refuse a facet violation");
-        }
-    }
-
-    /// (3c''') The controls for the facet check: the INCLUSIVE boundary values of each
-    /// derived integer datatype are valid, so they are still DECIDED against the
-    /// equal-valued `xsd:integer` and the rule fires. Without these the facet check could
-    /// be off by one (or reject everything) and (3c'') would still pass.
-    #[test]
-    fn body_equal_derived_integer_facet_boundaries_are_valid_and_decided() {
-        for (l, r) in [
-            (("1", "positiveInteger"), ("1", "integer")),
-            (("0", "nonNegativeInteger"), ("0", "integer")),
-            (("0", "nonPositiveInteger"), ("0", "integer")),
-            (("-1", "negativeInteger"), ("-1", "integer")),
-            (("127", "byte"), ("127", "integer")),
-            (("-128", "byte"), ("-128.0", "decimal")),
-            (("255", "unsignedByte"), ("255", "integer")),
-            (("0", "unsignedLong"), ("-0.0", "double")),
-            (("18446744073709551615", "unsignedLong"), ("18446744073709551615", "integer")),
-            // `xsd:integer` itself is unfaceted: an arbitrarily large value stays valid.
-            (
-                ("170141183460469231731687303715884105728", "integer"),
-                ("+170141183460469231731687303715884105728", "integer"),
-            ),
-        ] {
-            let d = distinct_ground_equal_doc(l, r);
-            d.validate().unwrap_or_else(|e| {
-                panic!("{:?} is inside its datatype's value space and must validate: {}", l, e)
-            });
-            let mut dict = Dict::new();
-            let closure = d.closure(&mut dict).expect("closure succeeds");
-            assert!(
-                has(&dict, &closure, "http://ex/a", RDF_TYPE, "http://ex/C"),
-                "{:?} = {:?} is a valid value-EQUAL pair, so the rule must fire",
-                l,
-                r
-            );
-        }
-    }
-
-    /// (3c') Well-formed `xsd:integer`/`xsd:decimal` values BEYOND the shared tower's
-    /// `i128` mantissa are still DECIDED — `as_numeric` classifies them out, so the
-    /// exact plain-decimal fallback compares the lexicals by string arithmetic. Two
-    /// lexical forms of the same >i128 value (leading `+`, padding zeros, decimal
-    /// spelling of an integer) are value-EQUAL, so the rule fires.
-    #[test]
-    fn body_equal_out_of_tower_value_equal_numerics_are_decided_and_the_rule_fires() {
-        // i128::MAX + 1 — one past the exact tower, so `as_numeric` returns None.
-        const HUGE: &str = "170141183460469231731687303715884105728";
-        let signed = format!("+{}", HUGE);
-        let padded = format!("000{}", HUGE);
-        let as_decimal = format!("{}.00", HUGE);
-        let frac = format!("{}.5", HUGE);
-        let frac_padded = format!("+{}.50", HUGE);
-        for (l, r) in [
-            // The reviewer's case: the same >i128 integer with and without a `+`.
-            ((HUGE, "integer"), (signed.as_str(), "integer")),
-            // Leading zeros are insignificant in the value space.
-            ((HUGE, "integer"), (padded.as_str(), "integer")),
-            // Cross-tier: the decimal spelling of the same huge integer.
-            ((HUGE, "integer"), (as_decimal.as_str(), "decimal")),
-            // Both sides out of tower, in the decimal tier.
-            ((frac.as_str(), "decimal"), (frac_padded.as_str(), "decimal")),
-        ] {
-            let d = distinct_ground_equal_doc(l, r);
-            d.validate().unwrap_or_else(|e| {
-                panic!("value-equal out-of-tower numerics {:?} = {:?} must validate: {}", l, r, e)
-            });
-            let mut dict = Dict::new();
-            let closure = d.closure(&mut dict).expect("closure succeeds");
-            assert!(
-                has(&dict, &closure, "http://ex/a", RDF_TYPE, "http://ex/C"),
-                "{:?} = {:?} is value-space TRUE beyond i128, so the rule must fire",
-                l,
-                r
-            );
-        }
-    }
-
-    /// (3c'') The mirror: UNEQUAL well-formed values beyond the tower make the rule
-    /// VACUOUS (it validates and derives nothing) rather than failing closed — including
-    /// a pair that differs only past the i128 boundary, which a lossy `f64` fallback
-    /// would wrongly report equal.
-    #[test]
-    fn body_equal_out_of_tower_value_unequal_numerics_make_the_rule_vacuous() {
-        const HUGE: &str = "170141183460469231731687303715884105728";
-        // Differs from HUGE by ONE — far below an f64 ulp at this magnitude, so a lossy
-        // float fallback would wrongly report the pair equal. String arithmetic does not.
-        const HUGE_PLUS_ONE: &str = "170141183460469231731687303715884105729";
-        let negated = format!("-{}", HUGE);
-        let frac5 = format!("{}.5", HUGE);
-        let frac6 = format!("{}.6", HUGE);
-        for (l, r) in [
-            ((HUGE, "integer"), (HUGE_PLUS_ONE, "integer")),
-            ((HUGE, "integer"), (negated.as_str(), "integer")),
-            ((frac5.as_str(), "decimal"), (frac6.as_str(), "decimal")),
-        ] {
-            let d = distinct_ground_equal_doc(l, r);
-            d.validate().unwrap_or_else(|e| {
-                panic!("an unsatisfiable-but-safe out-of-tower rule is valid: {}", e)
-            });
-            let mut dict = Dict::new();
-            let closure = d.closure(&mut dict).expect("closure succeeds");
-            assert!(
-                !has(&dict, &closure, "http://ex/a", RDF_TYPE, "http://ex/C"),
-                "{:?} = {:?} is value-space FALSE beyond i128, so the rule derives NOTHING",
-                l,
-                r
-            );
-        }
-    }
-
-    /// (3d) A `NaN` operand is a comparator TYPE ERROR (`cmp_relational` returns `None`),
-    /// not a verdict — so it fails closed rather than being silently answered `false`.
-    /// Two syntactically IDENTICAL `NaN` terms are still trivially true by RIF-Core
-    /// ground identity (they never reach the value-space path).
-    #[test]
-    fn body_equal_nan_operand_fails_closed_but_identity_still_holds() {
-        let d = distinct_ground_equal_doc(("NaN", "double"), ("1", "double"));
-        assert!(
-            matches!(d.validate(), Err(RifError::DistinctGroundEqual { .. })),
-            "a NaN operand is a type error for cmp_relational -> fail closed"
-        );
-        let identical = distinct_ground_equal_doc(("NaN", "double"), ("NaN", "double"));
-        identical.validate().expect("identical terms are ground-identical (reflexivity)");
-    }
-
-    /// (3e) Non-literal operands (IRIs, `List`s) are never numeric, so they keep the
-    /// pre-existing fail-closed behaviour.
-    #[test]
-    fn body_equal_iri_and_list_grounds_still_fail_closed() {
-        let mut d = Document::new();
-        d.push(Rule::implies(
-            vec![Atom::Member { obj: iri("http://ex/s"), class: iri("http://ex/C") }],
-            vec![Atom::Equal { left: iri("http://ex/a"), right: iri("http://ex/b") }],
-        ));
-        assert!(
-            matches!(d.validate(), Err(RifError::DistinctGroundEqual { .. })),
-            "distinct IRI constants are not numerically decidable"
-        );
-        let mut d2 = Document::new();
-        d2.push(Rule::implies(
-            vec![Atom::Member { obj: iri("http://ex/s"), class: iri("http://ex/C") }],
-            vec![Atom::Equal {
-                left: Term::List(vec![Term::int(1)]),
-                right: Term::int(1),
-            }],
-        ));
-        assert!(
-            matches!(d2.validate(), Err(RifError::DistinctGroundEqual { .. })),
-            "a List operand is not a numeric literal"
-        );
-    }
-
-    /// (3f) The value-space check is re-run on terms CREATED by substitution: `?x = 1 ,
-    /// ?y = "1.0"^^xsd:decimal , ?x = ?y` reduces the last atom to `1 = 1.0`, which is
-    /// value-space TRUE — so the rule fires (the mirror of the `<a> = <b>` fail-closed
-    /// case below).
+    /// The values are compared after the variables have theirs: `?x = 1 ,
+    /// ?y = "1.0"^^xsd:decimal , ?x = ?y` reduces the last atom to `1 = 1.0`.
     #[test]
     fn body_equal_subst_created_numeric_ground_is_decided() {
         let dec = |lex: &str| Term::Lit {
@@ -2361,12 +1951,9 @@ mod tests {
         );
     }
 
-    /// A substitution can CREATE a distinct-ground equality: `?x = <a> , ?y = <b> ,
-    /// ?x = ?y` makes the last atom reduce to `<a> = <b>` -> fail-closed
-    /// `DistinctGroundEqual` (IRIs are not numerically decidable — sq-anyad),
-    /// re-derived after substitution.
+    /// The same with two constants: `?x = <a> , ?y = <b> , ?x = ?y` never holds.
     #[test]
-    fn body_equal_subst_creates_distinct_ground_fail_closed() {
+    fn body_equal_subst_creates_distinct_ground() {
         let mut d = Document::new();
         d.push(Rule::implies(
             vec![Atom::Member { obj: iri("http://ex/s"), class: iri("http://ex/C") }],
@@ -2376,15 +1963,8 @@ mod tests {
                 Atom::Equal { left: var("x"), right: var("y") },
             ],
         ));
-        assert!(
-            matches!(d.validate(), Err(RifError::DistinctGroundEqual { .. })),
-            "substitution-created distinct ground (a=b) must fail closed"
-        );
-        let mut dict = Dict::new();
-        assert!(
-            d.closure(&mut dict).is_err(),
-            "closure refuses a substitution-created distinct-ground equality"
-        );
+        assert_eq!(d.closure(&mut Dict::new()), Ok(Vec::new()));
+        assert_eq!(d.to_n3_source(), Ok(String::new()));
     }
 
     /// Occurs-check: `?x = (?x)` (a variable equal to a list containing itself) is
@@ -2411,26 +1991,19 @@ mod tests {
         assert!(e.to_string().contains("body-only"));
         let e = RifError::UnboundBuiltinInput { var: "n".to_string() };
         assert!(e.to_string().contains("range-restricted"));
-        // sq-pbz04.5.4 — new error variants
         let e = RifError::EqualInConclusion;
         assert!(
             e.to_string().contains("conclusion"),
             "EqualInConclusion display mentions conclusion"
         );
-        // sq-anyad — the message now names the NON-numeric half as the
-        // remaining deferral (the numeric half is implemented).
-        let e = RifError::DistinctGroundEqual {
-            left: "true^^boolean".into(),
-            right: "1^^boolean".into(),
-        };
-        assert!(
-            e.to_string().contains("sq-anyad"),
-            "DistinctGroundEqual display references the deferral bead"
-        );
-        assert!(
-            e.to_string().contains("pred:boolean-equal"),
-            "DistinctGroundEqual display names the still-deferred non-numeric half"
-        );
+        let e = RifError::DistinctGroundEqual { left: "l".into(), right: "r".into() };
+        assert!(e.to_string().contains("l = r cannot be decided"));
+        let e = RifError::PredicateAsTerm { op: Builtin::NumericLessThan };
+        assert!(e.to_string().contains("only functions have a value"));
+        let e = RifError::RelationName { name: "n".into() };
+        assert!(e.to_string().contains("neither an IRI nor a rif:local constant"));
+        let e = RifError::ReservedIri { iri: "urn:sparq:rif:x".into() };
+        assert!(e.to_string().contains("<urn:sparq:rif:x> is reserved"));
     }
 
     #[test]

@@ -5980,7 +5980,6 @@ dependencies = [
  "sparq-reason-ql",
  "sparq-server",
  "sparq-spargebra",
- "sparq-substrate",
  "tokio",
 ]
 

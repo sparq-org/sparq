@@ -797,6 +797,11 @@ impl Compiler {
                 }
                 continue;
             }
+            if super::rif::builtin(p).is_some() {
+                return Err(format!(
+                    "compiled-rules: the RIF built-in {p:?} is not in the compiled subset"
+                ));
+            }
             if super::binder_builtin(p).is_some() {
                 // Resolve log:uri direction after premise ordering.
                 let available = |term: &Term| match term {

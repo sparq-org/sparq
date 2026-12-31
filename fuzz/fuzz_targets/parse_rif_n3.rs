@@ -5,7 +5,8 @@
 //   * `sparq_reason::rif_xml::import(bytes)` — RIF-Core XML presentation syntax parser.
 //     Parses the W3C RIF-Core XML dialect from raw bytes (quick-xml underneath) into a
 //     `rif::Document`, performing Or-split / Exists-flatten desugaring and a fail-closed
-//     taxonomy.  An `ImportError` of any variant is a clean outcome.
+//     taxonomy.  An `ImportError` of any variant is a clean outcome.  The same bytes go
+//     to `import_condition`, which reads a condition.
 //   * `sparq_reason::reason_n3_terms(src, base)` — N3 rules parser + forward-chainer.
 //     Takes a Notation3 text and returns the full N3Closure.  A `String` error from the
 //     parser or chainer is a clean outcome.  The default `ClosureLimits` leave join work
@@ -53,6 +54,7 @@ fuzz_target!(|data: &[u8]| {
         // RIF-XML path: feed raw bytes (XML is byte-level; import() accepts &[u8]).
         // Any ImportError variant is a clean outcome — not a finding.
         let _ = rif_xml::import(body);
+        let _ = rif_xml::import_condition(body);
     } else {
         // N3 text path: convert bytes to UTF-8 lossily, as the N3 parser takes &str.
         let src = String::from_utf8_lossy(body);

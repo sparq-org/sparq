@@ -2434,7 +2434,7 @@ jobs:
         # CONFORMANCE arm, Core subset. SEPARATE from the binary ratchet above and from the
         # sparq-EXTENSION rif-core expressivity lane below: this drives the REAL W3C RIF WG
         # test cases (the pinned Core_v1.22 archive fetched by the fetch step above) end-to-end
-        # through the real RIF/XML import -> validate -> closure -> conclusion oracle, and
+        # through the real RIF/XML import -> validate -> `Document::entails`, and
         # prints a `TOTAL rif-wg-core <pass> <fail> <skip>` line; the floor (RIF_WG_CORE_FLOOR,
         # mirrored in scoreboard::SUITES) is asserted in-runner AND re-grepped here. An
         # HONEST-denominator standards lane — the printed skip taxonomy is the honesty — and

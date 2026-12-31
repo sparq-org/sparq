@@ -1,0 +1,46 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- Written for sparq, not a W3C file. RIF leaves the value of 1 div 0 open, so neither
+     p(a) nor its absence is known. The verdict is skip:undecided, not a pass. -->
+<Document xmlns="http://www.w3.org/2007/rif#">
+  <payload>
+    <Group>
+      <sentences>
+        <Forall>
+          <declare><Var>v</Var></declare>
+          <formula>
+            <Implies>
+              <if>
+                <Equal>
+                  <left>
+                    <Var>v</Var>
+                  </left>
+                  <right>
+                    <External>
+                      <content>
+                        <Expr>
+                          <op><Const type="http://www.w3.org/2007/rif#iri">http://www.w3.org/2007/rif-builtin-function#numeric-divide</Const></op>
+                          <args ordered="yes">
+                            <Const type="http://www.w3.org/2001/XMLSchema#integer">1</Const>
+                            <Const type="http://www.w3.org/2001/XMLSchema#integer">0</Const>
+                          </args>
+                        </Expr>
+                      </content>
+                    </External>
+                  </right>
+                </Equal>
+              </if>
+              <then>
+                <Atom>
+                  <op><Const type="http://www.w3.org/2007/rif#iri">http://example.org/p</Const></op>
+                  <args ordered="yes">
+                    <Const type="http://www.w3.org/2007/rif#iri">http://example.org/a</Const>
+                  </args>
+                </Atom>
+              </then>
+            </Implies>
+          </formula>
+        </Forall>
+      </sentences>
+    </Group>
+  </payload>
+</Document>

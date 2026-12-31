@@ -107,6 +107,7 @@ pub mod compiled;
 pub(crate) mod kernel;
 mod model;
 pub mod parser;
+pub(crate) mod rif;
 // [OPUS-5] sq-xqchl.2 (GH #3143) — the crate's single N3 writer (terms, statements, and
 // whole rules). Rule serialization is what lets a caller emit EYE's "closure PLUS rules"
 // output ([`reason_n3_pass_all`]) even though the chainer itself consumes rules.
@@ -1869,7 +1870,7 @@ pub fn reason_n3_with_limits(
 }
 
 /// [`reason_n3_with_cycles`] recording into the caller's run record `truncated`.
-fn reason_n3_in(
+pub(crate) fn reason_n3_in(
     dict: &mut Dict,
     src: &str,
     cycles: NegationCycles,
@@ -5832,6 +5833,8 @@ fn match_premise_admitted(
                     }
                 }
             });
+        } else if let Some(op) = rif::builtin(&pat[1]) {
+            bindings = rif::evaluate(op, pat, bindings, facts, bw);
         } else if quantified_implication(pat) {
             bindings = join_implications(ai, pat, &bindings, bw);
         } else {
@@ -6011,6 +6014,9 @@ fn order_premise(premise: &[[Term; 3]]) -> Vec<[Term; 3]> {
                     ListGen::Member | ListGen::Iterate => subj_ready,
                     ListGen::In => obj_ready,
                 };
+            }
+            if let Some(op) = rif::builtin(&pat[1]) {
+                return rif::ready(op, &pat[0], |t| vars_of(t).is_subset(&produced));
             }
             // functional / binder / scope op: bidirectional ops accept either
             // side; the rest need the subject.
@@ -8213,8 +8219,17 @@ enum Relation {
     Scope(ScopeOp),
     Collect(CollectOp),
     Virtual(VirtualRel),
+    /// A built-in of RIF-DTB (`rif-builtins`).
+    Rif(rif::Op),
     /// Any other predicate: stored triples only.
     Stored,
+}
+
+/// Whether a premise with the predicate `iri` means something else than the triples that
+/// are stored with it.
+#[cfg(feature = "rif-core")]
+pub(crate) fn is_computed(iri: &str) -> bool {
+    iri == parser::LOG_IMPLIES || !matches!(relation(&Term::Iri(iri.into())), Relation::Stored)
 }
 
 /// Resolve a premise predicate to its registry entry.
@@ -8237,6 +8252,9 @@ fn relation(p: &Term) -> Relation {
     if let Some(op) = builtin(p) {
         return Relation::Builtin(op);
     }
+    if let Some(op) = rif::builtin(p) {
+        return Relation::Rif(op);
+    }
     match p {
         Term::Iri(i) if i == parser::RDF_FIRST => Relation::Virtual(VirtualRel::First),
         Term::Iri(i) if i == parser::RDF_REST => Relation::Virtual(VirtualRel::Rest),
@@ -8255,6 +8273,7 @@ impl Relation {
             Relation::Scope(op) => op.store_read(),
             Relation::Collect(op) => op.store_read(),
             Relation::Virtual(v) => v.store_read(),
+            Relation::Rif(op) => rif::store_read(op),
             Relation::Stored => StoreRead::Joins,
         }
     }
@@ -10232,6 +10251,9 @@ enum Derived {
     Generated(ListGen),
     /// The term `log:uri` binds.
     Uri,
+    /// The arguments or the result of a RIF built-in.
+    #[cfg(feature = "rif-builtins")]
+    Rif(rif::Op),
 }
 
 impl std::fmt::Display for Derived {
@@ -10242,6 +10264,8 @@ impl std::fmt::Display for Derived {
             Derived::Collected => write!(f, "the list log:collectAllIn collects"),
             Derived::Generated(g) => write!(f, "the result of the builtin {g:?}"),
             Derived::Uri => write!(f, "the result of the builtin LogUri"),
+            #[cfg(feature = "rif-builtins")]
+            Derived::Rif(op) => write!(f, "the arguments or the result of the builtin {op:?}"),
         }
     }
 }

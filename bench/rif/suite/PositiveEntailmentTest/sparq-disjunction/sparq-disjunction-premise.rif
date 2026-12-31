@@ -1,0 +1,95 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- Written for sparq, not a W3C file. size(big 7). size(small 1).
+     fits(?x) if size(?x ?n) for a ?n that is over 5, or where ?n + 1 is 2. -->
+<Document xmlns="http://www.w3.org/2007/rif#">
+  <payload>
+    <Group>
+      <sentences>
+        <Atom>
+          <op><Const type="http://www.w3.org/2007/rif#iri">http://example.org/size</Const></op>
+          <args ordered="yes">
+            <Const type="http://www.w3.org/2007/rif#iri">http://example.org/big</Const>
+            <Const type="http://www.w3.org/2001/XMLSchema#integer">7</Const>
+          </args>
+        </Atom>
+        <Atom>
+          <op><Const type="http://www.w3.org/2007/rif#iri">http://example.org/size</Const></op>
+          <args ordered="yes">
+            <Const type="http://www.w3.org/2007/rif#iri">http://example.org/small</Const>
+            <Const type="http://www.w3.org/2001/XMLSchema#integer">1</Const>
+          </args>
+        </Atom>
+        <Forall>
+          <declare><Var>x</Var></declare>
+          <formula>
+            <Implies>
+              <if>
+                <Exists>
+                  <declare><Var>n</Var></declare>
+                  <formula>
+                    <And>
+                      <formula>
+                        <Atom>
+                          <op><Const type="http://www.w3.org/2007/rif#iri">http://example.org/size</Const></op>
+                          <args ordered="yes">
+                            <Var>x</Var>
+                            <Var>n</Var>
+                          </args>
+                        </Atom>
+                      </formula>
+                      <formula>
+                        <Or>
+                          <formula>
+                            <External>
+                              <content>
+                                <Atom>
+                                  <op><Const type="http://www.w3.org/2007/rif#iri">http://www.w3.org/2007/rif-builtin-predicate#numeric-greater-than</Const></op>
+                                  <args ordered="yes">
+                                    <Var>n</Var>
+                                    <Const type="http://www.w3.org/2001/XMLSchema#integer">5</Const>
+                                  </args>
+                                </Atom>
+                              </content>
+                            </External>
+                          </formula>
+                          <formula>
+                            <Equal>
+                              <left>
+                                <External>
+                                  <content>
+                                    <Expr>
+                                      <op><Const type="http://www.w3.org/2007/rif#iri">http://www.w3.org/2007/rif-builtin-function#numeric-add</Const></op>
+                                      <args ordered="yes">
+                                        <Var>n</Var>
+                                        <Const type="http://www.w3.org/2001/XMLSchema#integer">1</Const>
+                                      </args>
+                                    </Expr>
+                                  </content>
+                                </External>
+                              </left>
+                              <right>
+                                <Const type="http://www.w3.org/2001/XMLSchema#integer">2</Const>
+                              </right>
+                            </Equal>
+                          </formula>
+                        </Or>
+                      </formula>
+                    </And>
+                  </formula>
+                </Exists>
+              </if>
+              <then>
+                <Atom>
+                  <op><Const type="http://www.w3.org/2007/rif#iri">http://example.org/fits</Const></op>
+                  <args ordered="yes">
+                    <Var>x</Var>
+                  </args>
+                </Atom>
+              </then>
+            </Implies>
+          </formula>
+        </Forall>
+      </sentences>
+    </Group>
+  </payload>
+</Document>

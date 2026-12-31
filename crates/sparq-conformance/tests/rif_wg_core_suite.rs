@@ -1,6 +1,6 @@
 //! sq-pbz04.5.5 (epic sq-pbz04.5) — the **W3C RIF Working Group test-suite
 //! conformance arm**, Core dialect, driven end-to-end through the REAL path:
-//! RIF/XML `import` → `validate` → `closure` → conclusion oracle. Wired as a
+//! RIF/XML `import` → `validate` → `Document::entails`. Wired as a
 //! crate-local `cargo test` + a pinned pass-count FLOOR that may only RISE
 //! (registered in the central `scoreboard::SUITES` and guarded by
 //! `tests/scoreboard_floors.rs`), mirroring the sibling `d-entail` lane in this crate.
@@ -26,11 +26,11 @@
 //! `NegativeSyntaxTest`, `ImportRejectionTest`. The oracle:
 //!
 //! * **PositiveEntailmentTest** — PASS iff the premise imports+validates+closes AND
-//!   the conclusion is SATISFIED by the closure. An un-importable premise is a
+//!   it entails the conclusion. An un-importable premise is a
 //!   named SKIP, never a fail (the importer's scope gap is not a wrong answer).
 //! * **NegativeEntailmentTest** — the load-bearing rule: PASS **only** when the
 //!   premise imported, validated AND closed successfully AND the (non-)conclusion is
-//!   **not** satisfied. A premise that failed to import (unsupported construct) is a
+//!   **not** entailed. A premise that failed to import (unsupported construct) is a
 //!   **SKIP, NEVER a pass** — otherwise every unsupported feature would launder into
 //!   a vacuous "not entailed". This is the NET vacuity rule; it is enforced here and
 //!   directly TESTED (`net_vacuity_unimportable_premise_is_skip_not_pass`).
@@ -49,18 +49,15 @@
 //! ### Named skip taxonomy (printed per run — incompleteness stays legible)
 //!
 //! `skip:non-core`, `skip:imports`, `skip:unsupported-builtin`,
-//! `skip:condition-shape`. Every import failure maps to exactly one, derived from the
-//! `ImportError` variant, so the denominator's honesty is visible each run.
+//! `skip:condition-shape`, `skip:undecided`. Every import failure maps to exactly one,
+//! derived from the `ImportError` variant, so the denominator's honesty is visible each run.
 //!
-//! ## Conclusion matching (value-aware)
+//! ## Conclusion matching
 //!
-//! Ground conclusions and existential-free conjunctions first. A conclusion is a bare
-//! `<Frame>`/`<Atom>`/`<Member>`/`<Subclass>` (or a conjunction) that lowers to ground
-//! triples; PASS iff every such triple is in the closure. NUMERIC object literals are
-//! compared VALUE-AWARE via `sparq_substrate::numeric::as_numeric` (so an entailed
-//! `"2.0"^^xsd:decimal` is not a false negative against a derived `"2"^^xsd:decimal`);
-//! other typed literals compare lexically+datatype. A conclusion outside this ground,
-//! existential-free shape is `skip:condition-shape` — never a guessed pass.
+//! A conclusion file holds one condition: an atom, or an `<And>`, `<Or>` or `<Exists>`.
+//! `rif::Document::entails` decides it, so literals match by value and variables of the
+//! conclusion by any value. Where it has no answer (`None`), the case is
+//! `skip:undecided` in either polarity, never a guessed pass.
 //!
 //! ## The HONEST current floor
 //!
@@ -88,15 +85,16 @@
 //! sq-n7y15: floor raised 0 → 3. sq-jsgyn: multi-slot frame
 //! import added, leaving the floor RISE-READY pending a re-run against the fetched
 //! archive. #3469: that re-run was performed — floor raised 3 → the
-//! MEASURED 5. Remaining blockers: arity-3+ atoms, Import-closure, local constants. The
+//! MEASURED 5. Since then positional atoms of any arity, local constants, function calls
+//! inside terms and conclusions with `<Or>` or `<Exists>` are read, so the next measured
+//! run raises it. Remaining blocker: the closure of `<Import>` directives. The
 //! honest denominator with a legible skip taxonomy is more informative than an inflated
 //! count from vacuous rejections.
 //!
 //! ## Feature gating (both states) + fixtures
 //!
 //! The whole lane is behind this crate's opt-in `rif-wg-core` feature (forwards to
-//! `sparq-reason/rif-xml`, i.e. the RIF/XML importer + `rif-core` model, plus
-//! `sparq-substrate/numeric` for the value-aware compare). With the feature OFF this
+//! `sparq-reason/rif-xml`, i.e. the RIF/XML importer + `rif-core` model). With the feature OFF this
 //! file compiles to a single self-SKIP `#[test]` — no RIF/XML importer links, the
 //! lean-core posture, so the default + `--workspace` builds are byte-for-byte
 //! unchanged. The `Core_v1.22` archive is FETCHED (not vendored — no redistribution
@@ -120,8 +118,7 @@ fn rif_wg_core_suite_skipped_without_feature() {
 
 #[cfg(feature = "rif-wg-core")]
 mod gated {
-    use sparq_core::dict::{Dict, Id};
-    use sparq_reason::rif::{Atom, Document, Term};
+    use sparq_reason::rif::Document;
     use sparq_reason::rif_xml::{self, ImportError};
     use std::path::PathBuf;
 
@@ -195,7 +192,7 @@ mod gated {
     enum Outcome {
         Pass,
         /// A named skip — the importer under-accepts / under-models this construct, or
-        /// the conclusion is out of the ground existential-free shape. NEVER a pass.
+        /// the answer is not known. NEVER a pass.
         Skip(&'static str),
         /// A genuine wrong answer on the supported subset (reds the lane).
         Fail(String),
@@ -219,15 +216,14 @@ mod gated {
             ImportError::InconsistentImport { .. } => "skip:imports",
             ImportError::NonCoreElement { .. } => "skip:non-core",
             ImportError::UnknownExternal { .. } => "skip:unsupported-builtin",
-            // A named-arg uniterm, an unrecognized element (arity-0/3+ positional `<Atom>`,
-            // rif:local constant, an out-of-subset construct), or a validation failure
+            // A named-arg uniterm, an unrecognized element, or a validation failure
             // that is NOT a modelled Core violation are all "the condition/rule shape is
             // outside what the importer models" — the condition-shape bucket.
-            // Note: multi-slot frames no longer land here (sq-jsgyn):
-            // they now import successfully and desugar to per-slot conjunction.
             ImportError::NamedArgUniterm { .. }
             | ImportError::UnrecognizedElement { .. }
             | ImportError::MalformedXml(_)
+            | ImportError::UndeclaredVariable { .. }
+            | ImportError::TwoContexts { .. }
             | ImportError::ValidationFailed(_) => "skip:condition-shape",
         }
     }
@@ -283,221 +279,9 @@ mod gated {
         Some(resolve_internal_entities(&raw))
     }
 
-    /// Wrap a bare RIF condition/atom element (a W3C conclusion / non-conclusion file is
-    /// a bare `<Frame>`/`<Atom>`/`<Member>`/`<Subclass>` root, NOT a `<Document>`) in a
-    /// synthetic `<Document>` so `rif_xml::import` — whose entry point requires a
-    /// `<Document>` root — can parse it as a single ground FACT. This is a faithful,
-    /// SOUND lowering: a bare conclusion condition is a universally-closed ground fact,
-    /// which is exactly a one-atom, empty-body rule. The wrap only supplies the standard
-    /// `Document/payload/Group/sentence` scaffold RIF/XML requires; it adds no rule
-    /// content. A bare arity-1/arity-2 positional `<Atom>` now DOES import (sq-n7y15);
-    /// a bare arity-0/arity-3+ or `rif:local`-bearing `<Atom>` remains `skip:condition-shape`.
-    ///
-    /// The bare element already carries the RIF default namespace (`xmlns=…rif#`) which
-    /// the wrapping `<Document>` re-declares identically, so the child inherits it (and
-    /// any redundant re-declaration on the child is inert). Only the OUTER XML preamble
-    /// (`<?xml …?>`, already entity-resolved and DOCTYPE-stripped) is dropped; the root
-    /// element and everything under it are preserved verbatim.
-    fn wrap_conclusion(src: &str) -> String {
-        // `read_rif` has already DOCTYPE-stripped; strip a leading `<?xml …?>` prolog too
-        // (only when it IS at the very start — a `?>` mid-document must not be cut). The
-        // remaining root element (a bare `<Frame>`/`<Atom>`/`<Member>`/`<Subclass>`) is
-        // preserved verbatim and re-parented under the standard scaffold as a ground fact.
-        let body = if src.trim_start().starts_with("<?xml") {
-            match src.find("?>") {
-                Some(pos) => &src[pos + 2..],
-                None => src,
-            }
-        } else {
-            src
-        };
-        format!(
-            "<Document xmlns=\"http://www.w3.org/2007/rif#\">\
-             <payload><Group><sentence>{}</sentence></Group></payload></Document>",
-            body.trim()
-        )
-    }
-
     /// The `<id>-<suffix>.rif` file name for a test whose directory is `id`.
     fn rif_name(id: &str, suffix: &str) -> String {
         format!("{}-{}.rif", id, suffix)
-    }
-
-    // -------------------------------------------------------- conclusion oracle
-
-    /// Lower a ground (existential-free) conclusion `Document` to its object triples,
-    /// or `None` if it is outside the ground, existential-free shape (→
-    /// `skip:condition-shape`). A conclusion imports as a `rif::Document` whose rules
-    /// are all facts (empty body) with ground positive atoms.
-    fn conclusion_ground_triples(doc: &Document) -> Option<Vec<Atom>> {
-        let mut atoms = Vec::new();
-        for rule in &doc.rules {
-            // A conclusion is a conjunction of facts: every rule must be a ground fact
-            // (no body, no variables, a positive Frame/Member/Subclass atom).
-            if !rule.body.is_empty() {
-                return None;
-            }
-            for head in &rule.head {
-                match head {
-                    Atom::Frame { .. } | Atom::Member { .. } | Atom::Subclass { .. } => {
-                        // Every term must be an IRI or a typed literal — exactly what the
-                        // triple encoder (`term_to_id`) and the closure satisfier can
-                        // decide. A `Var` (non-ground / existential) OR a `List` term is
-                        // OUT OF SHAPE → skip. This is LOAD-BEARING against a NET
-                        // false-pass: `term_to_id` returns `None` for a `List`, so a
-                        // ground-but-list-bearing non-conclusion would be
-                        // `closure_satisfies == false` by UN-ENCODABILITY (not genuine
-                        // non-entailment) → a vacuous NET "not entailed" Pass. Requiring
-                        // encodable terms here makes the satisfier's verdict a genuine
-                        // entailment decision, never an artefact of what the oracle
-                        // cannot represent. (sq-pbz04.5.5 review Finding 1.)
-                        if !atom_is_encodable_ground(head) {
-                            return None;
-                        }
-                        atoms.push(head.clone());
-                    }
-                    // Equal / Builtin in a conclusion is out of the ground-triple shape.
-                    Atom::Equal { .. } | Atom::Builtin { .. } => return None,
-                }
-            }
-        }
-        if atoms.is_empty() {
-            None
-        } else {
-            Some(atoms)
-        }
-    }
-
-    /// Is `t` an IRI or a typed literal — i.e. a term `term_to_id` can encode to a dict
-    /// `Id` and `closure_satisfies` can decide? A `Var` or a `List` is NOT encodable.
-    fn term_is_encodable(t: &Term) -> bool {
-        matches!(t, Term::Iri(_) | Term::Lit { .. })
-    }
-
-    /// Every term of a positive conclusion atom is an encodable ground term (no `Var`, no
-    /// `List`). This is stronger than "has no variable" — it also excludes `List` terms
-    /// the satisfier cannot represent (see `conclusion_ground_triples`).
-    fn atom_is_encodable_ground(a: &Atom) -> bool {
-        match a {
-            Atom::Frame { obj, pred, val } => {
-                term_is_encodable(obj) && term_is_encodable(pred) && term_is_encodable(val)
-            }
-            Atom::Member { obj, class } => term_is_encodable(obj) && term_is_encodable(class),
-            Atom::Subclass { sub, sup } => term_is_encodable(sub) && term_is_encodable(sup),
-            // Equal / Builtin are rejected upstream; conservatively not encodable here.
-            Atom::Equal { .. } | Atom::Builtin { .. } => false,
-        }
-    }
-
-    const RDF_TYPE: &str = "http://www.w3.org/1999/02/22-rdf-syntax-ns#type";
-    const RDFS_SUBCLASS_OF: &str = "http://www.w3.org/2000/01/rdf-schema#subClassOf";
-
-    /// The three (s, p, o) `Term`s a ground positive conclusion atom lowers to.
-    fn atom_to_triple_terms(a: &Atom) -> Option<[Term; 3]> {
-        match a {
-            Atom::Frame { obj, pred, val } => Some([obj.clone(), pred.clone(), val.clone()]),
-            Atom::Member { obj, class } => {
-                Some([obj.clone(), Term::Iri(RDF_TYPE.to_string()), class.clone()])
-            }
-            Atom::Subclass { sub, sup } => Some([
-                sub.clone(),
-                Term::Iri(RDFS_SUBCLASS_OF.to_string()),
-                sup.clone(),
-            ]),
-            _ => None,
-        }
-    }
-
-    /// Encode a RIF `Term` (constant only — vars are rejected upstream) to a dict `Id`.
-    fn term_to_id(dict: &mut Dict, t: &Term) -> Option<Id> {
-        use oxrdf::{Literal, NamedNode, Term as OxTerm};
-        match t {
-            Term::Iri(iri) => {
-                Some(dict.intern(&OxTerm::NamedNode(NamedNode::new_unchecked(iri.clone()))))
-            }
-            Term::Lit { lex, datatype } => {
-                let lit = Literal::new_typed_literal(
-                    lex.clone(),
-                    NamedNode::new_unchecked(datatype.clone()),
-                );
-                Some(dict.intern(&OxTerm::Literal(lit)))
-            }
-            // Lists / vars are outside the ground-triple conclusion shape.
-            Term::Var(_) | Term::List(_) => None,
-        }
-    }
-
-    /// Is the object literal a numeric that must be compared VALUE-AWARE?
-    fn numeric_value(t: &Term) -> Option<sparq_substrate::numeric::Num> {
-        use oxrdf::{Literal, NamedNode};
-        if let Term::Lit { lex, datatype } = t {
-            let lit =
-                Literal::new_typed_literal(lex.clone(), NamedNode::new_unchecked(datatype.clone()));
-            sparq_substrate::numeric::as_numeric(&lit)
-        } else {
-            None
-        }
-    }
-
-    /// Does the closure SATISFY a ground conclusion triple (s, p, o)? The subject and
-    /// predicate compare by exact dict identity; the OBJECT compares VALUE-AWARE when it
-    /// is numeric (so `"2.0"^^xsd:decimal` ≡ a derived `"2"^^xsd:decimal`), else by
-    /// exact dict identity (lexical + datatype).
-    fn closure_satisfies(dict: &mut Dict, closure: &[[Id; 3]], triple: &[Term; 3]) -> bool {
-        let sid = match term_to_id(dict, &triple[0]) {
-            Some(i) => i,
-            None => return false,
-        };
-        let pid = match term_to_id(dict, &triple[1]) {
-            Some(i) => i,
-            None => return false,
-        };
-        let want_num = numeric_value(&triple[2]);
-        let oid = term_to_id(dict, &triple[2]);
-        for row in closure {
-            if row[0] != sid || row[1] != pid {
-                continue;
-            }
-            // Exact object identity (covers non-numeric typed literals + IRIs).
-            if let Some(oid) = oid {
-                if row[2] == oid {
-                    return true;
-                }
-            }
-            // Value-aware numeric fallback: the closure's object, if numeric, must equal
-            // the conclusion object's numeric value (no lexical false negative). RESTRICTED
-            // to the EXACT-RATIONAL tiers (`xsd:integer` / `xsd:decimal`, incl. the integer
-            // sub-types) via `Num::to_dec()`: there, value-equality across datatypes is
-            // unambiguous (`"2"^^integer` ≡ `"2.0"^^decimal`). A float/double object is NOT
-            // value-matched cross-type — `xsd:float`/`xsd:double` have their own distinct
-            // primitive value spaces, so cross-primitive rational identification could
-            // over-match a conclusion that is not genuinely entailed; those require the
-            // exact-identity match above. (sq-pbz04.5.5 review NIT 4.)
-            if let Some(want) = want_num {
-                if let (Some(want_dec), oxrdf::Term::Literal(l)) =
-                    (want.to_dec(), dict.term(row[2]))
-                {
-                    if let Some(got_dec) =
-                        sparq_substrate::numeric::as_numeric(&l).and_then(|n| n.to_dec())
-                    {
-                        if got_dec.cmp(want_dec) == Some(std::cmp::Ordering::Equal) {
-                            return true;
-                        }
-                    }
-                }
-            }
-        }
-        false
-    }
-
-    /// Does the closure entail EVERY ground triple of a ground existential-free
-    /// conclusion? (`None` conclusion shape is decided by the caller, not here.)
-    fn closure_entails_conclusion(dict: &mut Dict, closure: &[[Id; 3]], atoms: &[Atom]) -> bool {
-        atoms.iter().all(|a| {
-            atom_to_triple_terms(a)
-                .map(|t| closure_satisfies(dict, closure, &t))
-                .unwrap_or(false)
-        })
     }
 
     // ----------------------------------------------------------- per-test drivers
@@ -508,70 +292,32 @@ mod gated {
         rif_xml::import(src.as_bytes()).map_err(|e| skip_bucket(&e))
     }
 
-    /// Drive a (Positive|Negative)EntailmentTest. The NET vacuity rule lives here: an
-    /// un-importable NET premise is a SKIP, never a (vacuous) pass.
+    /// Drive a (Positive|Negative)EntailmentTest. The NET vacuity rule lives here: a
+    /// premise that cannot be read, or a question whose answer is not known, is a SKIP,
+    /// never a (vacuous) pass.
     fn run_entailment(kind: TestKind, dir: &std::path::Path, id: &str) -> Outcome {
-        let premise_src = match read_rif(dir, &rif_name(id, "premise")) {
-            Some(s) => s,
-            None => return Outcome::Skip("skip:condition-shape"),
+        let positive = kind == TestKind::PositiveEntailment;
+        let asked = if positive { "conclusion" } else { "nonconclusion" };
+        let (Some(premise), Some(condition)) =
+            (read_rif(dir, &rif_name(id, "premise")), read_rif(dir, &rif_name(id, asked)))
+        else {
+            return Outcome::Skip("skip:condition-shape");
         };
-        // import → validate (import() validates internally) → closure.
-        let doc = match import_or_skip(&premise_src) {
-            Ok(d) => d,
-            // NET VACUITY: an un-importable premise NEVER passes — in EITHER polarity.
+        let premise = match import_or_skip(&premise) {
+            Ok(premise) => premise,
+            // NET VACUITY: an un-importable premise NEVER passes, in EITHER polarity.
             Err(bucket) => return Outcome::Skip(bucket),
         };
-        let mut dict = Dict::default();
-        let closure = match doc.closure(&mut dict) {
-            Ok(c) => c,
-            // A closure error on a validated premise is a genuine wrong-path signal, but
-            // for an out-of-subset construct that slipped validation it is still a
-            // shape skip, never a pass. Treat as a named skip (fail-closed).
-            Err(_) => return Outcome::Skip("skip:condition-shape"),
+        let condition = match rif_xml::import_condition(condition.as_bytes()) {
+            Ok(condition) => condition,
+            Err(e) => return Outcome::Skip(skip_bucket(&e)),
         };
-
-        let concl_suffix = match kind {
-            TestKind::PositiveEntailment => "conclusion",
-            TestKind::NegativeEntailment => "nonconclusion",
-            _ => unreachable!("run_entailment only for entailment kinds"),
-        };
-        let concl_src = match read_rif(dir, &rif_name(id, concl_suffix)) {
-            Some(s) => s,
-            None => return Outcome::Skip("skip:condition-shape"),
-        };
-        // A W3C conclusion file is a BARE `<Frame>`/`<Atom>`/… root (not a `<Document>`);
-        // wrap it in the standard scaffold so the importer parses it as a ground fact.
-        // If it is STILL un-importable (arity-3+ positional `<Atom>` root, etc.)
-        // the conclusion is outside the ground-triple shape we can decide →
-        // condition-shape skip (never a guessed pass).
-        // Note: single-slot and multi-slot Frame conclusions now import (sq-jsgyn).
-        let concl_doc = match import_or_skip(&wrap_conclusion(&concl_src)) {
-            Ok(d) => d,
-            Err(_) => return Outcome::Skip("skip:condition-shape"),
-        };
-        let atoms = match conclusion_ground_triples(&concl_doc) {
-            Some(a) => a,
-            None => return Outcome::Skip("skip:condition-shape"),
-        };
-        let entailed = closure_entails_conclusion(&mut dict, &closure, &atoms);
-        match kind {
-            TestKind::PositiveEntailment => {
-                if entailed {
-                    Outcome::Pass
-                } else {
-                    Outcome::Fail(format!("{}: conclusion NOT entailed by closure", id))
-                }
-            }
-            TestKind::NegativeEntailment => {
-                // PASS iff the premise imported+validated+closed (it did — we are here)
-                // AND the non-conclusion is NOT satisfied.
-                if entailed {
-                    Outcome::Fail(format!("{}: non-conclusion WAS entailed by closure", id))
-                } else {
-                    Outcome::Pass
-                }
-            }
-            _ => unreachable!(),
+        match premise.entails(&condition) {
+            Ok(Some(entailed)) if entailed == positive => Outcome::Pass,
+            Ok(Some(true)) => Outcome::Fail(format!("{}: the non-conclusion is entailed", id)),
+            Ok(Some(false)) => Outcome::Fail(format!("{}: the conclusion is not entailed", id)),
+            Ok(None) => Outcome::Skip("skip:undecided"),
+            Err(_) => Outcome::Skip("skip:condition-shape"),
         }
     }
 
@@ -597,10 +343,13 @@ mod gated {
     ///
     /// The genuinely-modelled, non-vacuous rejections are:
     /// - A `ValidationFailed` carrying a RIF-Core SAFETY / syntactic violation the
-    ///   checker DETECTS: `UnboundHeadVar`, `UnboundBuiltinInput`, `BadBuiltinArity`,
-    ///   `BuiltinInHead`, `EqualInConclusion` (`is_genuine_core_violation`). A
+    ///   checker DETECTS: `UnboundHeadVar`, `UnboundBodyVar`, `UnboundBuiltinInput`,
+    ///   `BadBuiltinArity`, `BuiltinInHead`, `EqualInConclusion`, `PredicateAsTerm`
+    ///   (`is_genuine_core_violation`). A
     ///   `NegativeSyntaxTest` (e.g. `Core_NonSafeness`) targets exactly a
     ///   range-restriction violation, so detecting it is a genuine pass.
+    /// - An `UndeclaredVariable`: RIF has no formula with a free variable.
+    /// - `TwoContexts`: one constant names a predicate and is an individual.
     /// - sq-wbql1: An `InconsistentImport` — the imports-closure
     ///   consistency check detected the specific invalidity the ImportRejectionTest
     ///   targets (a non-Core profile, or combined rules that fail validation). This is
@@ -610,7 +359,7 @@ mod gated {
     /// Every OTHER rejection is VACUOUS and is a named SKIP, never a pass:
     ///
     /// * `UnrecognizedElement` / `UnknownExternal` / `NamedArgUniterm` — rejected only
-    ///   because the construct (a positional `<Atom>`, an unsupported builtin, …) is
+    ///   because the construct (an unsupported builtin, …) is
     ///   outside the importer's supported subset; it would reject a VALID such document
     ///   too, so the rejection does not demonstrate detecting the targeted violation.
     /// * `ImportDirective` (an `ImportRejectionTest`) — the importer fail-closes on ANY
@@ -620,16 +369,12 @@ mod gated {
     ///   invalid DL/RDF combination, …). Counting it would launder the blanket
     ///   import-refusal into a spurious "correctly rejected" — the exact vacuity the NET
     ///   rule forbids. → `skip:imports`.
-    /// * `ValidationFailed(DistinctGroundEqual | Nonmonotonic)` — these are NOT
-    ///   violation-detections but UNSUPPORTED-CAPABILITY fail-closes: `DistinctGroundEqual`
-    ///   rejects a *VALID* RIF-Core document (a ground body `Equal` like
-    ///   `"true"^^boolean = "1"^^boolean` is legal Core) pending a NON-numeric value-space
-    ///   comparator — the numeric half now resolves via `Num::cmp_relational`
-    ///   (sq-v5evr/#1646, adopted in sq-anyad), so only non-numeric literal equality still
-    ///   reaches this fail-close; `Nonmonotonic` is a defensive internal-invariant guard. Neither
-    ///   demonstrates detecting the targeted violation — treating them as a pass would
-    ///   launder an unsupported-capability rejection, exactly the vacuity this guard
-    ///   forbids (sq-pbz04.5.5 review Finding 2). → the named condition-shape skip.
+    /// * `ValidationFailed(DistinctGroundEqual | RelationName | ReservedIri | Nonmonotonic)`
+    ///   — these are NOT violation-detections but UNSUPPORTED-CAPABILITY fail-closes: they
+    ///   refuse valid RIF-Core documents too (an equality with a literal of an unknown
+    ///   datatype, an IRI that the closure keeps for itself). Counting them would launder
+    ///   an unsupported-capability rejection, exactly the vacuity this guard forbids
+    ///   (sq-pbz04.5.5 review Finding 2). → the named condition-shape skip.
     fn run_negative_syntax(kind: TestKind, dir: &std::path::Path, id: &str) -> Outcome {
         let src = match read_rif(dir, &rif_name(id, "input")) {
             Some(s) => s,
@@ -656,6 +401,7 @@ mod gated {
                     ImportError::ValidationFailed(re) => is_genuine_core_violation(re),
                     // sq-wbql1: InconsistentImport is a genuine detection.
                     ImportError::InconsistentImport { .. } => true,
+                    ImportError::UndeclaredVariable { .. } | ImportError::TwoContexts { .. } => true,
                     _ => false,
                 };
                 let _ = kind; // both reject kinds share the same non-vacuous criterion
@@ -673,7 +419,7 @@ mod gated {
 
     /// Is `re` a RIF-Core violation the checker GENUINELY DETECTS (a safety /
     /// range-restriction / syntactic-restriction violation) — as opposed to an
-    /// UNSUPPORTED-CAPABILITY fail-close (`DistinctGroundEqual`, `Nonmonotonic`) that
+    /// UNSUPPORTED-CAPABILITY fail-close (such as `DistinctGroundEqual`) that
     /// rejects a document the checker simply cannot yet handle? Only the former is a
     /// non-vacuous "correctly rejected" for a NegativeSyntax / ImportRejection test.
     /// EXPLICIT (not a catch-all) so a NEW `RifError` variant cannot silently be treated
@@ -683,13 +429,18 @@ mod gated {
         match re {
             // Genuine detections of a modelled Core violation.
             UnboundHeadVar { .. }
+            | UnboundBodyVar { .. }
             | UnboundBuiltinInput { .. }
+            | PredicateAsTerm { .. }
             | BadBuiltinArity { .. }
             | BuiltinInHead { .. }
             | EqualInConclusion => true,
             // Unsupported-capability fail-closes — NOT a detection of the targeted
             // violation (they reject VALID Core / are defensive guards). Vacuous → skip.
-            DistinctGroundEqual { .. } | Nonmonotonic { .. } => false,
+            DistinctGroundEqual { .. }
+            | RelationName { .. }
+            | ReservedIri { .. }
+            | Nonmonotonic { .. } => false,
         }
     }
 
@@ -933,8 +684,8 @@ mod gated {
 </Document>"#;
         // Conclusion: a BARE `<Frame>` root (the real W3C conclusion-file shape — NOT a
         // `<Document>`), the SAME frame but object "2.0"^^xsd:decimal — a DIFFERENT
-        // lexical form + datatype, value-equal. This exercises `wrap_conclusion` (bare
-        // root → single ground fact). A lexical comparator would false-negative; the
+        // lexical form + datatype, value-equal. This exercises `import_condition` (a
+        // bare root). A lexical comparator would false-negative; the
         // value-aware numeric compare must PASS.
         let conclusion = r#"<Frame xmlns="http://www.w3.org/2007/rif#">
   <object><Const type="http://www.w3.org/2007/rif#iri">http://example.org/a</Const></object>
@@ -1061,62 +812,114 @@ mod gated {
         );
     }
 
-    /// [sq-pbz04.5.5 review Finding 1] A ground NET non-conclusion whose object is a
-    /// `List` term is UN-ENCODABLE by the satisfier (`term_to_id` cannot map a `List`),
-    /// so counting it "not entailed" would be a FALSE (vacuous) pass. The conclusion
-    /// shape filter must reject it → the NET is a SKIP, never a Pass. Drives the REAL
-    /// `run_entailment`: an importable ground-fact premise + a bare-frame non-conclusion
-    /// whose slot value is a `<List>` (a real Core term the importer parses).
+    /// The verdict on a case whose premise holds `sentences` and whose (non-)conclusion is
+    /// `asked`, through the same files as a real case.
+    fn verdict(kind: TestKind, sentences: &str, asked: &str) -> Outcome {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        static CASES: AtomicUsize = AtomicUsize::new(0);
+        let dir = std::env::temp_dir().join(format!(
+            "rif_wg_case_{}_{}",
+            std::process::id(),
+            CASES.fetch_add(1, Ordering::Relaxed)
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let premise = format!(
+            "<Document xmlns=\"http://www.w3.org/2007/rif#\"><payload><Group>{sentences}\
+             </Group></payload></Document>"
+        );
+        let asked = asked.replacen('>', " xmlns=\"http://www.w3.org/2007/rif#\">", 1);
+        std::fs::write(dir.join(rif_name("c", "premise")), premise).unwrap();
+        std::fs::write(dir.join(rif_name("c", "conclusion")), &asked).unwrap();
+        std::fs::write(dir.join(rif_name("c", "nonconclusion")), &asked).unwrap();
+        let outcome = run_entailment(kind, &dir, "c");
+        let _ = std::fs::remove_dir_all(&dir);
+        outcome
+    }
+
+    /// `<Atom>` for `http://example.org/{name}` with string constants as arguments.
+    fn atom(name: &str, args: &[&str]) -> String {
+        let args: String = args.iter().map(|a| format!("<Const>{a}</Const>")).collect();
+        let args =
+            if args.is_empty() { args } else { format!("<args ordered=\"yes\">{args}</args>") };
+        format!(
+            "<Atom><op><Const type=\"http://www.w3.org/2007/rif#iri\">http://example.org/{name}\
+             </Const></op>{args}</Atom>"
+        )
+    }
+
+    /// The lane gives each verdict in both polarities: an atom of any arity that the premise
+    /// states is entailed, one with another name, another argument or another arity is not.
     #[test]
-    fn net_list_object_nonconclusion_is_skip_not_vacuous_pass() {
-        let tmp = std::env::temp_dir().join(format!("rif_wg_list_{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&tmp);
-        std::fs::create_dir_all(&tmp).unwrap();
-        // Importable premise (a single-slot ground frame fact).
-        let premise = r#"<Document xmlns="http://www.w3.org/2007/rif#">
-  <payload><Group>
-    <sentence><Frame>
-      <object><Const type="http://www.w3.org/2007/rif#iri">http://example.org/a</Const></object>
-      <slot><Const type="http://www.w3.org/2007/rif#iri">http://example.org/p</Const><Const type="http://www.w3.org/2007/rif#iri">http://example.org/b</Const></slot>
-    </Frame></sentence>
-  </Group></payload>
-</Document>"#;
-        // A bare-frame non-conclusion whose slot VALUE is a List(1 2) — ground, but the
-        // satisfier cannot encode a List, so it must be SKIP:condition-shape, never Pass.
-        let nonconcl = r#"<Frame xmlns="http://www.w3.org/2007/rif#">
-  <object><Const type="http://www.w3.org/2007/rif#iri">http://example.org/a</Const></object>
-  <slot><Const type="http://www.w3.org/2007/rif#iri">http://example.org/q</Const>
-    <List><items>
-      <Const type="http://www.w3.org/2001/XMLSchema#integer">1</Const>
-      <Const type="http://www.w3.org/2001/XMLSchema#integer">2</Const>
-    </items></List>
-  </slot>
-</Frame>"#;
-        // Confirm the non-conclusion IS importable (a real ground List-bearing frame) —
-        // so the SKIP below is from the ENCODABILITY filter, not an import failure. This
-        // is what makes the regression test non-vacuous: it exercises the exact path a
-        // graduated NET would take.
-        assert!(
-            rif_xml::import(wrap_conclusion(&resolve_internal_entities(nonconcl)).as_bytes())
-                .is_ok(),
-            "the List-bearing non-conclusion must IMPORT (so the skip is from the \
-             encodability filter, not an import error)"
+    fn positional_atoms_of_any_arity_are_decided_in_both_polarities() {
+        use TestKind::{NegativeEntailment, PositiveEntailment};
+        let args = ["a", "b", "c", "d"];
+        for arity in 0..args.len() {
+            let stated = atom("p", &args[..arity]);
+            let premise = format!("<sentence>{stated}</sentence>");
+            assert_eq!(verdict(PositiveEntailment, &premise, &stated), Outcome::Pass, "{arity}");
+            assert!(
+                matches!(verdict(NegativeEntailment, &premise, &stated), Outcome::Fail(_)),
+                "{arity}"
+            );
+            let mut others = vec![atom("q", &args[..arity]), atom("p", &args[..arity + 1])];
+            if arity > 0 {
+                others.push(atom("p", &args[1..=arity]));
+            }
+            for other in others {
+                assert_eq!(verdict(NegativeEntailment, &premise, &other), Outcome::Pass, "{other}");
+                assert!(
+                    matches!(verdict(PositiveEntailment, &premise, &other), Outcome::Fail(_)),
+                    "{other}"
+                );
+            }
+        }
+    }
+
+    /// Conclusions beyond one ground atom: a list, a disjunction, an existential.
+    #[test]
+    fn conclusions_with_lists_and_connectives_are_decided() {
+        use TestKind::{NegativeEntailment, PositiveEntailment};
+        let list = "<List><items ordered=\"yes\"><Const>1</Const><Const>2</Const></items></List>";
+        let holds = |list: &str| atom("p", &["x"]).replace("<Const>x</Const>", list);
+        let premise = format!("<sentence>{}</sentence>", holds(list));
+        let swapped = list.replace("1", "3").replace("2", "1").replace("3", "2");
+        let formula = |f: &str| format!("<formula>{f}</formula>");
+        let either =
+            format!("<Or>{}{}</Or>", formula(&holds(&swapped)), formula(&holds(list)));
+        let both = either.replace("Or>", "And>");
+        let some = format!(
+            "<Exists><declare><Var>v</Var></declare>{}</Exists>",
+            formula(&holds("<Var>v</Var>"))
         );
-        std::fs::write(tmp.join(rif_name("l", "premise")), premise).unwrap();
-        std::fs::write(tmp.join(rif_name("l", "nonconclusion")), nonconcl).unwrap();
-        let outcome = run_entailment(TestKind::NegativeEntailment, &tmp, "l");
-        let _ = std::fs::remove_dir_all(&tmp);
-        assert!(
-            matches!(outcome, Outcome::Skip(_)),
-            "a ground-but-UN-ENCODABLE (List-object) NET non-conclusion MUST be a SKIP \
-             (never a vacuous 'not entailed' pass), got {:?}",
-            outcome
+        for entailed in [&holds(list), &either, &some] {
+            assert_eq!(verdict(PositiveEntailment, &premise, entailed), Outcome::Pass);
+            assert!(matches!(verdict(NegativeEntailment, &premise, entailed), Outcome::Fail(_)));
+        }
+        for not_entailed in [&holds(&swapped), &both] {
+            assert_eq!(verdict(NegativeEntailment, &premise, not_entailed), Outcome::Pass);
+            assert!(matches!(verdict(PositiveEntailment, &premise, not_entailed), Outcome::Fail(_)));
+        }
+    }
+
+    /// RIF leaves the value of `1 div 0` open, so nothing is known about what a rule makes
+    /// of it. Neither polarity may count that as a pass, or as a wrong answer.
+    #[test]
+    fn an_answer_that_is_not_known_is_a_skip_in_both_polarities() {
+        let int = "<Const type=\"http://www.w3.org/2001/XMLSchema#integer\">";
+        let rule = format!(
+            "<sentence><Forall><declare><Var>v</Var></declare><formula><Implies><if><Equal>\
+             <left><Var>v</Var></left><right><External><content><Expr><op><Const \
+             type=\"http://www.w3.org/2007/rif#iri\">\
+             http://www.w3.org/2007/rif-builtin-function#numeric-divide</Const></op>\
+             <args ordered=\"yes\">{int}1</Const>{int}0</Const></args></Expr></content>\
+             </External></right></Equal></if><then>{}</then></Implies></formula></Forall>\
+             </sentence>",
+            atom("p", &["a"])
         );
-        assert_ne!(
-            outcome,
-            Outcome::Pass,
-            "un-encodable NET must NEVER pass vacuously"
-        );
+        for kind in [TestKind::PositiveEntailment, TestKind::NegativeEntailment] {
+            let outcome = verdict(kind, &rule, &atom("p", &["a"]));
+            assert_eq!(outcome, Outcome::Skip("skip:undecided"), "{kind:?}");
+        }
     }
 
     /// [sq-pbz04.5.5 review Finding 2] `is_genuine_core_violation` accepts only the
@@ -1134,7 +937,13 @@ mod gated {
             var: "y".into()
         }));
         assert!(is_genuine_core_violation(&RifError::EqualInConclusion));
+        assert!(is_genuine_core_violation(&RifError::UnboundBodyVar {
+            var: "z".into()
+        }));
         // Unsupported-capability fail-closes → false (must NOT count as a genuine reject).
+        assert!(!is_genuine_core_violation(&RifError::ReservedIri {
+            iri: "urn:sparq:rif:atom".into()
+        }));
         assert!(!is_genuine_core_violation(&RifError::DistinctGroundEqual {
             left: "\"1\"^^xsd:integer".into(),
             right: "\"1.0\"^^xsd:decimal".into(),
@@ -1247,254 +1056,6 @@ mod gated {
         // to use `import_with_closure` with a file-system resolver — tracked as a
         // follow-up in the bead notes (sq-wbql1 re-measure).
         let _ = outcome; // outcome is Skip:imports here — confirmed by inspection
-    }
-
-    // ---- sq-paxr0: positional-Atom conclusion path unit tests ----
-    //
-    // These tests pin the end-to-end positional-Atom conclusion path:
-    //   wrap_conclusion(<Atom …>) → import_or_skip → conclusion_ground_triples → entailment.
-    // Arity-1 → Atom::Member (unary predicate C(a) ≡ a # C), arity-2 → Atom::Frame
-    // (binary predicate P(a, b) ≡ a[P -> b]). Arity-0 / arity-3+ → SKIP (fail-closed).
-    //
-    // The mutation checks confirm the oracle is non-vacuous: a premise that DOESN'T
-    // entail the conclusion must FAIL (not pass silently).
-
-    /// A PositiveEntailmentTest whose conclusion is a bare ARITY-1 positional `<Atom>`
-    /// (a unary predicate C(a) ≡ a # C, which imports as `Atom::Member`). The premise
-    /// contains the corresponding triple. PASS iff the closure satisfies the conclusion.
-    ///
-    /// Exercises: `wrap_conclusion` + `parse_sentence("Atom")` → `parse_positional_atom`
-    /// (arity-1 → `Atom::Member`) → `conclusion_ground_triples(Atom::Member)` → closure
-    /// satisfier.
-    #[test]
-    fn positive_entailment_arity1_positional_atom_conclusion_passes() {
-        let tmp = std::env::temp_dir().join(format!("rif_wg_pe_a1_{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&tmp);
-        std::fs::create_dir_all(&tmp).unwrap();
-        // Premise: a ground frame fact that entails the arity-1 Atom conclusion
-        // C(a) ≡ a rdf:type C via the Atom::Member mapping. The premise uses a
-        // Member atom directly (importable, supported subset).
-        let premise = r#"<Document xmlns="http://www.w3.org/2007/rif#">
-  <payload><Group>
-    <sentence><Member>
-      <instance><Const type="http://www.w3.org/2007/rif#iri">http://example.org/a</Const></instance>
-      <class><Const type="http://www.w3.org/2007/rif#iri">http://example.org/C</Const></class>
-    </Member></sentence>
-  </Group></payload>
-</Document>"#;
-        // Conclusion: a BARE arity-1 positional `<Atom>` root (C(a) — unary predicate).
-        // The real W3C conclusion-file shape is a bare atom root, not a <Document>.
-        // This exercises wrap_conclusion: <Atom> → import as Atom::Member {obj: a, class: C}.
-        let conclusion = r#"<Atom xmlns="http://www.w3.org/2007/rif#">
-  <op><Const type="http://www.w3.org/2007/rif#iri">http://example.org/C</Const></op>
-  <args ordered="yes">
-    <Const type="http://www.w3.org/2007/rif#iri">http://example.org/a</Const>
-  </args>
-</Atom>"#;
-        std::fs::write(tmp.join(rif_name("a1pe", "premise")), premise).unwrap();
-        std::fs::write(tmp.join(rif_name("a1pe", "conclusion")), conclusion).unwrap();
-        let outcome = run_entailment(TestKind::PositiveEntailment, &tmp, "a1pe");
-        let _ = std::fs::remove_dir_all(&tmp);
-        assert_eq!(
-            outcome,
-            Outcome::Pass,
-            "a PositiveEntailmentTest with an arity-1 positional-Atom conclusion \
-             (C(a) ≡ a # C → Atom::Member) must PASS when the premise entails it \
-             (sq-paxr0)"
-        );
-    }
-
-    /// A PositiveEntailmentTest whose conclusion is a bare ARITY-2 positional `<Atom>`
-    /// (a binary predicate P(a, b) ≡ a[P -> b], which imports as `Atom::Frame`). The
-    /// premise contains the corresponding triple. PASS iff the closure satisfies it.
-    ///
-    /// Exercises: `wrap_conclusion` + `parse_sentence("Atom")` → `parse_positional_atom`
-    /// (arity-2 → `Atom::Frame`) → `conclusion_ground_triples(Atom::Frame)` → closure
-    /// satisfier.
-    #[test]
-    fn positive_entailment_arity2_positional_atom_conclusion_passes() {
-        let tmp = std::env::temp_dir().join(format!("rif_wg_pe_a2_{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&tmp);
-        std::fs::create_dir_all(&tmp).unwrap();
-        // Premise: a ground frame fact a[P -> b] (importable, supported subset).
-        // The arity-2 conclusion P(a, b) maps to Atom::Frame {obj: a, pred: P, val: b},
-        // which the satisfier checks against the closure's triples.
-        let premise = r#"<Document xmlns="http://www.w3.org/2007/rif#">
-  <payload><Group>
-    <sentence><Frame>
-      <object><Const type="http://www.w3.org/2007/rif#iri">http://example.org/a</Const></object>
-      <slot>
-        <Const type="http://www.w3.org/2007/rif#iri">http://example.org/P</Const>
-        <Const type="http://www.w3.org/2007/rif#iri">http://example.org/b</Const>
-      </slot>
-    </Frame></sentence>
-  </Group></payload>
-</Document>"#;
-        // Conclusion: a BARE arity-2 positional `<Atom>` root (P(a, b) — binary predicate).
-        // This exercises wrap_conclusion: <Atom> → import as Atom::Frame {obj: a, pred: P, val: b}.
-        let conclusion = r#"<Atom xmlns="http://www.w3.org/2007/rif#">
-  <op><Const type="http://www.w3.org/2007/rif#iri">http://example.org/P</Const></op>
-  <args ordered="yes">
-    <Const type="http://www.w3.org/2007/rif#iri">http://example.org/a</Const>
-    <Const type="http://www.w3.org/2007/rif#iri">http://example.org/b</Const>
-  </args>
-</Atom>"#;
-        std::fs::write(tmp.join(rif_name("a2pe", "premise")), premise).unwrap();
-        std::fs::write(tmp.join(rif_name("a2pe", "conclusion")), conclusion).unwrap();
-        let outcome = run_entailment(TestKind::PositiveEntailment, &tmp, "a2pe");
-        let _ = std::fs::remove_dir_all(&tmp);
-        assert_eq!(
-            outcome,
-            Outcome::Pass,
-            "a PositiveEntailmentTest with an arity-2 positional-Atom conclusion \
-             (P(a,b) ≡ a[P->b] → Atom::Frame) must PASS when the premise entails it \
-             (sq-paxr0)"
-        );
-    }
-
-    /// An arity-0 positional `<Atom>` conclusion (a bare propositional constant with no
-    /// args — no sound mapping in the Core model) must yield a SKIP (fail-closed), never
-    /// a vacuous pass. The run_entailment oracle skips an un-importable conclusion.
-    #[test]
-    fn positional_atom_conclusion_arity0_is_skip_not_pass() {
-        let tmp = std::env::temp_dir().join(format!("rif_wg_a0_{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&tmp);
-        std::fs::create_dir_all(&tmp).unwrap();
-        // An importable premise (ground frame fact).
-        let premise = r#"<Document xmlns="http://www.w3.org/2007/rif#">
-  <payload><Group>
-    <sentence><Frame>
-      <object><Const type="http://www.w3.org/2007/rif#iri">http://example.org/a</Const></object>
-      <slot>
-        <Const type="http://www.w3.org/2007/rif#iri">http://example.org/p</Const>
-        <Const type="http://www.w3.org/2007/rif#iri">http://example.org/b</Const>
-      </slot>
-    </Frame></sentence>
-  </Group></payload>
-</Document>"#;
-        // Arity-0 <Atom>: no <args> child → arity-0. No sound mapping → import error
-        // (fail-closed) → run_entailment skips (condition-shape).
-        let conclusion_arity0 = r#"<Atom xmlns="http://www.w3.org/2007/rif#">
-  <op><Const type="http://www.w3.org/2007/rif#iri">http://example.org/Prop</Const></op>
-</Atom>"#;
-        std::fs::write(tmp.join(rif_name("a0", "premise")), premise).unwrap();
-        std::fs::write(tmp.join(rif_name("a0", "conclusion")), conclusion_arity0).unwrap();
-        let outcome = run_entailment(TestKind::PositiveEntailment, &tmp, "a0");
-        let _ = std::fs::remove_dir_all(&tmp);
-        assert!(
-            matches!(outcome, Outcome::Skip(_)),
-            "an arity-0 positional-Atom conclusion must be a SKIP (fail-closed, no \
-             sound Core mapping), got {:?} (sq-paxr0)",
-            outcome
-        );
-        assert_ne!(
-            outcome,
-            Outcome::Pass,
-            "an arity-0 positional-Atom conclusion must NEVER be a (vacuous) pass (sq-paxr0)"
-        );
-    }
-
-    /// An arity-3 positional `<Atom>` conclusion (ternary predicate — no sound mapping
-    /// in the Core model) must yield a SKIP (fail-closed), never a vacuous pass.
-    #[test]
-    fn positional_atom_conclusion_arity3_is_skip_not_pass() {
-        let tmp = std::env::temp_dir().join(format!("rif_wg_a3_{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&tmp);
-        std::fs::create_dir_all(&tmp).unwrap();
-        // An importable premise (ground frame fact).
-        let premise = r#"<Document xmlns="http://www.w3.org/2007/rif#">
-  <payload><Group>
-    <sentence><Frame>
-      <object><Const type="http://www.w3.org/2007/rif#iri">http://example.org/a</Const></object>
-      <slot>
-        <Const type="http://www.w3.org/2007/rif#iri">http://example.org/p</Const>
-        <Const type="http://www.w3.org/2007/rif#iri">http://example.org/b</Const>
-      </slot>
-    </Frame></sentence>
-  </Group></payload>
-</Document>"#;
-        // Arity-3 <Atom>: three args → no sound mapping → import error (fail-closed)
-        // → run_entailment skips (condition-shape).
-        let conclusion_arity3 = r#"<Atom xmlns="http://www.w3.org/2007/rif#">
-  <op><Const type="http://www.w3.org/2007/rif#iri">http://example.org/Q</Const></op>
-  <args ordered="yes">
-    <Const type="http://www.w3.org/2007/rif#iri">http://example.org/a</Const>
-    <Const type="http://www.w3.org/2007/rif#iri">http://example.org/b</Const>
-    <Const type="http://www.w3.org/2007/rif#iri">http://example.org/c</Const>
-  </args>
-</Atom>"#;
-        std::fs::write(tmp.join(rif_name("a3", "premise")), premise).unwrap();
-        std::fs::write(tmp.join(rif_name("a3", "conclusion")), conclusion_arity3).unwrap();
-        let outcome = run_entailment(TestKind::PositiveEntailment, &tmp, "a3");
-        let _ = std::fs::remove_dir_all(&tmp);
-        assert!(
-            matches!(outcome, Outcome::Skip(_)),
-            "an arity-3 positional-Atom conclusion must be a SKIP (fail-closed, no \
-             sound Core mapping), got {:?} (sq-paxr0)",
-            outcome
-        );
-        assert_ne!(
-            outcome,
-            Outcome::Pass,
-            "an arity-3 positional-Atom conclusion must NEVER be a (vacuous) pass (sq-paxr0)"
-        );
-    }
-
-    /// MUTATION check for the positional-Atom conclusion mapping (sq-paxr0): a
-    /// PositiveEntailmentTest whose premise does NOT contain the conclusion atom
-    /// must FAIL — proving the oracle is non-vacuous (it checks the actual entailment,
-    /// not always passing). Covers both arity-1 and arity-2.
-    #[test]
-    fn positional_atom_conclusion_not_entailed_fails() {
-        let tmp = std::env::temp_dir().join(format!("rif_wg_pe_mut_{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&tmp);
-        std::fs::create_dir_all(&tmp).unwrap();
-        // A premise that does NOT contain the arity-1 conclusion C(a) (it contains D(a)).
-        let premise = r#"<Document xmlns="http://www.w3.org/2007/rif#">
-  <payload><Group>
-    <sentence><Member>
-      <instance><Const type="http://www.w3.org/2007/rif#iri">http://example.org/a</Const></instance>
-      <class><Const type="http://www.w3.org/2007/rif#iri">http://example.org/D</Const></class>
-    </Member></sentence>
-  </Group></payload>
-</Document>"#;
-        // Arity-1 conclusion C(a) — the premise has D(a), NOT C(a), so not entailed → FAIL.
-        let conclusion_a1 = r#"<Atom xmlns="http://www.w3.org/2007/rif#">
-  <op><Const type="http://www.w3.org/2007/rif#iri">http://example.org/C</Const></op>
-  <args ordered="yes">
-    <Const type="http://www.w3.org/2007/rif#iri">http://example.org/a</Const>
-  </args>
-</Atom>"#;
-        std::fs::write(tmp.join(rif_name("mut", "premise")), premise).unwrap();
-        std::fs::write(tmp.join(rif_name("mut", "conclusion")), conclusion_a1).unwrap();
-        let outcome_a1 = run_entailment(TestKind::PositiveEntailment, &tmp, "mut");
-
-        // Same premise, arity-2 conclusion P(a, b) — the premise has no P triple → FAIL.
-        let conclusion_a2 = r#"<Atom xmlns="http://www.w3.org/2007/rif#">
-  <op><Const type="http://www.w3.org/2007/rif#iri">http://example.org/P</Const></op>
-  <args ordered="yes">
-    <Const type="http://www.w3.org/2007/rif#iri">http://example.org/a</Const>
-    <Const type="http://www.w3.org/2007/rif#iri">http://example.org/b</Const>
-  </args>
-</Atom>"#;
-        std::fs::write(tmp.join(rif_name("mut", "conclusion")), conclusion_a2).unwrap();
-        let outcome_a2 = run_entailment(TestKind::PositiveEntailment, &tmp, "mut");
-        let _ = std::fs::remove_dir_all(&tmp);
-
-        // Both must FAIL (the conclusion is NOT entailed) — mutation verification that the
-        // oracle genuinely checks entailment, not just "conclusion imports cleanly".
-        assert!(
-            matches!(outcome_a1, Outcome::Fail(_)),
-            "a PositiveEntailmentTest with an arity-1 Atom conclusion NOT in the premise \
-             must FAIL (non-vacuous mutation check), got {:?} (sq-paxr0)",
-            outcome_a1
-        );
-        assert!(
-            matches!(outcome_a2, Outcome::Fail(_)),
-            "a PositiveEntailmentTest with an arity-2 Atom conclusion NOT in the premise \
-             must FAIL (non-vacuous mutation check), got {:?} (sq-paxr0)",
-            outcome_a2
-        );
     }
 
     /// MUTATION check for the imports-closure consistency check (sq-wbql1): verifying

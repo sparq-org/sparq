@@ -42,8 +42,9 @@ build carries zero RIF code).
 
 A condensed restatement of the `rif-wg-core` lane
 (`crates/sparq-conformance/tests/rif_wg_core_suite.rs` — the authoritative,
-ratchet-carrying copy): import → validate → closure → conclusion satisfaction;
-the NET vacuity rule (an un-importable premise is a SKIP, never a vacuous pass);
+ratchet-carrying copy): import → validate → `Document::entails` of the conclusion;
+the NET vacuity rule (an un-importable premise or an answer that is not known is a
+SKIP, never a vacuous pass);
 and the reject-polarity guard (a rejection merely because a construct is
 unsupported never counts as "correctly rejected"). That test lane owns the Core
 pass-count RATCHET (`RIF_WG_CORE_FLOOR`); this harness owns the pass-RATE
