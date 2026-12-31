@@ -1,0 +1,14 @@
+{
+ "pr": 8311,
+ "sha": "86c6841cb499a2cca54c0cdc2781a0a5157eb3ba",
+ "title": "fix(deploy): correct the templates and their guides",
+ "message": "",
+ "thread": "cmsg_01SxfworQBfyevnJT75QXMSGXpCq5KKW83HUzEep3BL37S",
+ "joined": "2026-12-31T03:36:54.995201+00:00",
+ "hold_from": "2026-12-31T03:36:54.995201+00:00",
+ "reruns": 0,
+ "built_with": "",
+ "fixes_main": "",
+ "note": "",
+ "side_check_ok": ""
+}
