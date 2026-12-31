@@ -71,6 +71,7 @@ fn a_search_finds_what_a_filter_over_the_same_graph_finds() {
         "SELECT * { GRAPH ?g { ?s ?p ?t OPTIONAL { ?s <urn:p> ?u . [?u W] } } }",
         "SELECT * { GRAPH ?g { ?s ?p ?t . [?t V] OPTIONAL { ?s <urn:p> ?u . [?u W] } } }",
         "SELECT * { GRAPH ?g { { [?t W] } UNION { [?t V] } } }",
+        "SELECT * { GRAPH ?g { { ?s <urn:p> ?t . [?t W] } UNION { ?s <urn:q> ?u } } }",
         "SELECT * { GRAPH ?g { ?s ?p ?t MINUS { [?t W] } } }",
         "SELECT * { GRAPH ?g { ?s ?p ?t FILTER NOT EXISTS { ?s <urn:p> ?u . [?u W] } } }",
         "SELECT * { GRAPH ?g { ?s ?p ?t FILTER EXISTS { ?s <urn:p> ?u . [?u W] } } }",
@@ -338,13 +339,52 @@ fn an_index_of_one_graph_does_not_search_others() {
             "{query}: {error}"
         );
     }
-    // Other patterns don't need it.
-    assert_eq!(
-        query_text(&graph, "SELECT * { GRAPH ?g { ?s ?p ?o } }", &index)
-            .unwrap()
-            .len(),
-        1
-    );
+    // Other patterns don't need it, also beside a search.
+    let graph = load("<urn:s> <urn:p> \"ant\" .\n<urn:s> <urn:p> \"ant\" <urn:g1> .\n");
+    let index = TextIndex::build(&graph);
+    for name in ["?g", "<urn:g1>"] {
+        let query = format!(
+            "PREFIX text: <http://sparq.dev/text#> \
+             SELECT * {{ ?t text:matches \"ant\" GRAPH {name} {{ ?s ?p ?t }} }}"
+        );
+        assert_eq!(query_text(&graph, &query, &index).unwrap().len(), 1);
+    }
+}
+
+/// Without a match the result still has a column for each variable.
+#[test]
+fn a_search_without_matches_binds_the_same_variables() {
+    let graph = load("<urn:s> <urn:p> \"ant\" <urn:g1> .\n");
+    let index = DatasetIndex::build(&graph);
+    let variables = |word: &str| {
+        let query = format!(
+            "PREFIX text: <http://sparq.dev/text#> SELECT * {{ GRAPH ?g \
+             {{ ?s ?p ?t . ?t text:matches \"{word}\" ; text:score ?score }} }}"
+        );
+        let result = query_text(&graph, &query, &index).unwrap();
+        let mut names: Vec<String> = result.vars.iter().map(|v| v.as_str().to_owned()).collect();
+        names.sort_unstable();
+        (names, result.len())
+    };
+    let names = ["g", "p", "s", "score", "t"].map(str::to_owned).to_vec();
+    assert_eq!(variables("ant"), (names.clone(), 1));
+    assert_eq!(variables("bee"), (names, 0));
+}
+
+/// `Graph::add_named` allows a second graph of the same name. `GRAPH <name>` finds the first one,
+/// and so does a search.
+#[test]
+fn of_two_graphs_with_one_name_the_first_is_searched() {
+    let mut graph = load("<urn:s> <urn:p> \"ant\" <urn:g1> .\n");
+    let second = load("<urn:s> <urn:p> \"ant bee\" .\n");
+    graph.add_named(name("urn:g1"), second).unwrap();
+    let ant = [format!("{:?}", [Some(Term::from(Literal::from("ant")))])];
+    for graphs in ["?g", "<urn:g1>"] {
+        let query =
+            |word| format!("SELECT ?t {{ GRAPH {graphs} {{ ?t text:matches \"{word}\" }} }}");
+        assert_eq!(search(&graph, &query("ant")), ant);
+        assert!(search(&graph, &query("bee")).is_empty());
+    }
 }
 
 #[test]
@@ -382,6 +422,13 @@ fn the_budget_covers_the_search() {
     let nested = "?t text:matches \"ant\" GRAPH ?h { ?u text:matches \"ant\" }";
     assert_eq!(run(nested, &rows(20 + 20 + 2 * 20)), Ok(()));
     assert_eq!(run(nested, &rows(20 + 20 + 2 * 20 - 1)), error("max-rows"));
+    // What another part of the query holds is not in the copies.
+    let after = format!("{nested} }} GRAPH ?i {{ {nested}");
+    assert_eq!(run(&after, &rows(2 * 80)), Ok(()));
+    assert_eq!(run(&after, &rows(2 * 80 - 1)), error("max-rows"));
+    let size = 10 * 6 + 10 * 7;
+    assert_eq!(run(&after, &bytes(2 * 4 * size)), Ok(()));
+    assert_eq!(run(&after, &bytes(2 * 4 * size - 1)), error("max-bytes"));
 
     let stopped = QueryBudget::cancelled_by(Arc::new(AtomicBool::new(true)));
     assert_eq!(run(ants, &stopped), error("cancelled"));

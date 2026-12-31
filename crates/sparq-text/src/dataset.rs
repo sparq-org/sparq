@@ -27,6 +27,8 @@ use std::sync::Arc;
 /// # Ok::<(), String>(())
 /// ```
 ///
+/// If two graphs have the same name, only the first one is searched, as with `GRAPH <name>`.
+///
 /// A clone shares the indexes. After changes to the graphs [`update`](Self::update) brings one up
 /// to date and leaves the others as they are.
 #[derive(Debug, Clone)]
@@ -84,7 +86,6 @@ impl DatasetIndex {
         let known = std::mem::take(&mut self.named);
         let mut graphs: FxHashMap<&Term, &Graph> = FxHashMap::default();
         for (name, graph) in graph.named() {
-            // If two have the same name, `GRAPH` finds the first one.
             graphs.entry(name).or_insert(graph);
         }
         let update = |(name, graph): (&Term, &Graph)| {

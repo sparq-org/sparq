@@ -192,17 +192,9 @@ impl<'a> Search<'a> {
             }
             parts.push(others);
         }
-        Ok(Some(union(parts).unwrap_or_else(|| {
-            let mut variables = vec![variable.clone()];
-            inner.on_in_scope_variable(|variable| {
-                if !variables.contains(variable) {
-                    variables.push(variable.clone());
-                }
-            });
-            GraphPattern::Values {
-                variables,
-                bindings: Vec::new(),
-            }
+        Ok(Some(union(parts).unwrap_or_else(|| GraphPattern::Values {
+            variables: vec![variable.clone()],
+            bindings: Vec::new(),
         })))
     }
 

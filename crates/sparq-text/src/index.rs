@@ -125,9 +125,7 @@
 use crate::postings::{for_each_common, join, smallest_gap, union, Cursor, Postings, Row};
 use crate::tokenize::{for_each_token, tokenize_query_with, tokenize_with, Analyzer, QueryToken};
 use oxrdf::Term;
-use rustc_hash::FxHashMap;
-#[cfg(feature = "fuzzy")]
-use rustc_hash::FxHashSet;
+use rustc_hash::{FxHashMap, FxHashSet};
 use sparq_core::dict::{Id, TermParts};
 use sparq_core::Graph;
 use std::borrow::Cow;
@@ -662,8 +660,15 @@ impl TextIndex {
             .map(|(_, list)| list)
     }
 
-    /// Ranks the documents in the lists of a query's tokens, best first.
-    fn rank(&self, lists: &[&[Row]], idfs: &[f32], average: f32, all: bool) -> Vec<Hit> {
+    /// Ranks the documents in the lists of a query's tokens, best first. `check` can stop it.
+    fn rank<E>(
+        &self,
+        lists: &[&[Row]],
+        idfs: &[f32],
+        average: f32,
+        all: bool,
+        mut check: impl FnMut() -> Result<(), E>,
+    ) -> Result<Vec<Hit>, E> {
         let score = |idf, tf, id: Id| bm25_score(idf, tf, self.lengths[id as usize], average);
         // Either way a score adds up the terms in the order of the query.
         let mut hits = Vec::new();
@@ -680,6 +685,9 @@ impl TextIndex {
                 .zip(lists.iter().map(|rows| Cursor::new(rows)))
                 .collect();
             while let Some((id, _)) = terms.iter().filter_map(|(_, cursor)| cursor.row()).min() {
+                if hits.len() % CHECK_EVERY == 0 {
+                    check()?;
+                }
                 let mut sum = 0.0;
                 for (idf, cursor) in &mut terms {
                     if let Some((_, tf)) = cursor.row().filter(|row| row.0 == id) {
@@ -690,7 +698,7 @@ impl TextIndex {
                 hits.push(Hit { id, score: sum });
             }
         }
-        best_first(hits)
+        Ok(best_first(hits))
     }
 
     /// Literals containing EVERY query token (`*`-suffixed tokens match as
@@ -847,6 +855,10 @@ impl Corpus {
     }
 }
 
+/// After how many hits of an OR query it is checked whether the search has to stop. With many
+/// words each hit takes long.
+const CHECK_EVERY: usize = 1024;
+
 /// The hits of a search in each of the indexes, which have the same analyzer. They are ranked as
 /// one: how rare a word is, and how long a document usually is, is counted over all of them, so
 /// that the scores can be compared. A literal in several of them counts in each.
@@ -862,12 +874,9 @@ pub(crate) fn search_in<E>(
         return Ok(Vec::new());
     };
     // A duplicated token must not double-score ("fox fox" == "fox").
-    let mut words: Vec<QueryToken> = Vec::new();
-    for word in tokenize_query_with(query, first.analyzer) {
-        if !words.contains(&word) {
-            words.push(word);
-        }
-    }
+    let mut words: Vec<QueryToken> = tokenize_query_with(query, first.analyzer);
+    let mut seen = FxHashSet::default();
+    words.retain(|word| seen.insert(word.clone()));
     let mut lists: Vec<Vec<Cow<[Row]>>> = Vec::with_capacity(indexes.len());
     for index in indexes {
         let mut found = Vec::with_capacity(words.len());
@@ -884,9 +893,9 @@ pub(crate) fn search_in<E>(
         .collect();
     let ranked = indexes.iter().zip(lists).map(|(index, lists)| {
         let lists: Vec<&[Row]> = lists.iter().map(|rows| &**rows).collect();
-        index.rank(&lists, &idfs, corpus.average, all)
+        index.rank(&lists, &idfs, corpus.average, all, || spend(0))
     });
-    Ok(ranked.collect())
+    ranked.collect()
 }
 
 /// Like [`search_in`], for words similar to the only one of the query.
@@ -1044,6 +1053,32 @@ mod tests {
             assert_eq!(index.heap_bytes(), postings + positions + lengths + fuzzy);
         }
         assert_eq!(TextIndex::default().heap_bytes(), 0);
+    }
+
+    /// An OR query over many documents asks now and then whether it has to stop.
+    #[test]
+    fn a_long_search_can_be_stopped() {
+        let texts: String = (0..2 * CHECK_EVERY + 1)
+            .map(|i| format!("<urn:s> <urn:p> \"fox {i}\" .\n"))
+            .collect();
+        let graph = Graph::load_str(&texts, "turtle").unwrap();
+        let index = TextIndex::build(&graph);
+        let search = |stop_at| {
+            let mut asked = 0;
+            let hits = search_in(&[&index], "fox dog", false, |rows| {
+                assert_eq!(rows, 0, "no prefix");
+                asked += 1;
+                if asked == stop_at {
+                    Err(())
+                } else {
+                    Ok(())
+                }
+            });
+            (asked, hits.map(|hits| hits[0].len()))
+        };
+        // Once for each word, then at the first hit, the 1025th and the last one.
+        assert_eq!(search(0), (2 + 3, Ok(2 * CHECK_EVERY + 1)));
+        assert_eq!(search(5), (5, Err(())));
     }
 
     #[test]
