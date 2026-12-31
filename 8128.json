@@ -1,15 +1,14 @@
 {
  "pr": 8128,
- "sha": "b15bf845f2e59e485954f11efce1a3c2e248dd5a",
+ "sha": "e21896b00be0ad5428a3fee7a14cdf14a0a70954",
  "title": "test(pods): 100 generated private Solid pods in one process",
  "message": "",
  "thread": "cmsg_01SxfworQBfyevnJT75QXMSGXmLu8YNWAJzbD4GYDE3kNV",
  "joined": "2026-12-31T00:02:58.854489+00:00",
- "hold_from": "2026-12-31T02:21:06.222890+00:00",
+ "hold_from": "2026-12-31T05:37:41.232458+00:00",
  "reruns": 0,
  "built_with": "",
  "fixes_main": "",
- "note": "waits for #8030, which is before it: they conflict",
- "side_check_ok": "",
- "state": "waiting"
+ "note": "",
+ "side_check_ok": ""
 }
