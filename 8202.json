@@ -1,0 +1,14 @@
+{
+ "pr": 8202,
+ "sha": "1d1ad689c43af528b33cc3bb7bfabcb8905dcac9",
+ "title": "feat(sparq-fedclient): answer patterns with triple terms over several sources",
+ "message": "",
+ "thread": "cmsg_01SxfworQBfyevnJT75QXMSG8CkAPdXEJ9xkkGbFNHLbAq",
+ "joined": "2026-12-31T01:48:24.859582+00:00",
+ "hold_from": "2026-12-31T01:48:24.859582+00:00",
+ "reruns": 0,
+ "built_with": "",
+ "fixes_main": "",
+ "note": "",
+ "side_check_ok": ""
+}
