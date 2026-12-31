@@ -1,0 +1,14 @@
+{
+ "pr": 8419,
+ "sha": "e2b8596601c0629eef8c57442477f403e1064867",
+ "title": "fix(ci): measure sparq-geo and sparq-vectors with their optional features",
+ "message": "",
+ "thread": "cmsg_01SxfworQBfyevnJT75QXMSG4qjSbLPtj38wduQjo8Kw4q",
+ "joined": "2026-12-31T05:37:41.589281+00:00",
+ "hold_from": "2026-12-31T05:37:41.589281+00:00",
+ "reruns": 0,
+ "built_with": "",
+ "fixes_main": "",
+ "note": "",
+ "side_check_ok": ""
+}
