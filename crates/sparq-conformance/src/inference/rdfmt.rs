@@ -35,13 +35,20 @@ pub fn run_suite(rdf_tests_root: &Path, out: &mut Vec<TestResult>) -> Result<(),
 pub fn run_manifest(manifest: &Path, base: &str) -> Result<Vec<(String, TestResult)>, String> {
     let manifest = manifest.canonicalize().map_err(|e| e.to_string())?;
     let root = manifest.parent().ok_or("manifest has no directory")?;
-    let g = MiniGraph::load(&manifest)?;
+    let documents = crate::manifest::documents(&manifest)?;
     let mut out = Vec::new();
     let mut seen = FxHashSet::default();
-    for m in g.subjects_with_type(&format!("{MF}Manifest")) {
-        let entries = g
-            .object(&m, &format!("{MF}entries"))
-            .ok_or("missing mf:entries")?;
+    let mut lists = Vec::new();
+    for (_, g) in &documents {
+        for m in g.subjects_with_type(&format!("{MF}Manifest")) {
+            let heads = g.objects(&m, &format!("{MF}entries"));
+            if heads.is_empty() && g.object(&m, &format!("{MF}include")).is_none() {
+                return Err("missing mf:entries".into());
+            }
+            lists.extend(heads.into_iter().map(|head| (g, head)));
+        }
+    }
+    for (g, entries) in lists {
         for item in g.checked_list(entries)? {
             let node = as_node(&item).ok_or("manifest entry is not a resource")?;
             if !seen.insert(node.clone()) {
@@ -67,7 +74,7 @@ pub fn run_manifest(manifest: &Path, base: &str) -> Result<Vec<(String, TestResu
             let outcome = if positive == negative {
                 Outcome::Fail(format!("unsupported entailment test types {types:?}"))
             } else {
-                run_one(&g, &node, positive, root, base)
+                run_one(g, &node, positive, root, base)
             };
             out.push((
                 crate::rdf::published_iri(id.as_str(), root, base),
