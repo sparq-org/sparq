@@ -1611,6 +1611,11 @@ impl BwCtx<'_> {
         self.undecided.get() != before
     }
 
+    /// Counts a row that was dropped without an answer ([`BwCtx::undecided`]).
+    fn left_undecided(&self) {
+        self.undecided.set(self.undecided.get() + 1);
+    }
+
     /// The statements `parse` makes of the document parsed at run time from `text` (under
     /// `base`), with its blanks standardized apart through the run's table
     /// ([`run_shared::RunShared::parsed_formula`]). `None` when the text does not parse,
@@ -5851,7 +5856,7 @@ fn match_premise_admitted(
                     Verdict::Holds => within_depth(b, bw),
                     Verdict::Fails => false,
                     Verdict::Undecided => {
-                        bw.undecided.set(bw.undecided.get() + 1);
+                        bw.left_undecided();
                         false
                     }
                 }
@@ -8216,7 +8221,8 @@ enum StoreRead {
     /// Walks the `rdf:first`/`rdf:rest` cells of one operand in the store, unless that
     /// operand is written as a `( … )` list term.
     ListCells(Operand),
-    /// Walks the `rdf:first`/`rdf:rest` cells of every member of its subject list.
+    /// Walks the `rdf:first`/`rdf:rest` cells of every member of its subject list, and
+    /// those of an object that is a list.
     MemberListCells,
     /// Matched against stored triples AND against list terms bound at its subject
     /// (virtual `rdf:first`/`rdf:rest`); the list-term matches are in no delta.
@@ -8874,8 +8880,10 @@ fn append_parts(pat: &[Term; 3]) -> Option<&[Term]> {
     }
 }
 
-/// `( … ) list:append whole` with variables in the parts that have no value yet: one row in `rows` for each
-/// way to cut the list `whole` into the parts. `false` when the run was refused.
+/// `( … ) list:append whole` with variables in the parts that have no value yet: one row in
+/// `rows` for each way to cut the list `whole` into the parts. `false` when the run was
+/// refused. A variable without a value in `whole` leaves the row undecided: no list is known
+/// that could be cut.
 ///
 /// The parts together grow with the square of the list. They count as one derived term
 /// ([`bounded::ClosureLimits::max_term_bytes`]), so that a long list is refused before the
@@ -8896,6 +8904,11 @@ fn split_list(
         }
     }
     let run = &bw.truncated;
+    let side = EqualitySide::read(whole, &b);
+    if side.free || side.quoted {
+        bw.left_undecided();
+        return true;
+    }
     let Some(whole) = bounded::substitute(whole, &b, run).and_then(|w| members(w, facts, bw)) else {
         return true;
     };
@@ -8942,8 +8955,16 @@ fn split_list(
                     return false;
                 }
                 let mut nb = b;
-                if known.iter().zip(rest).all(|(item, value)| unify_term(item, value, &mut nb, run)) {
-                    open.push((done + 1, used + known.len(), nb));
+                let odd = known.iter().zip(rest).find(|(item, value)| !unify_term(item, value, &mut nb, run));
+                match odd {
+                    None => open.push((done + 1, used + known.len(), nb)),
+                    // They may be one term for some value of a universal.
+                    Some((item, value)) => {
+                        let item = bounded::substitute(item, &nb, run);
+                        if item.is_none_or(|item| could_be_equal(&item, value, run)) {
+                            bw.left_undecided();
+                        }
+                    }
                 }
             }
         }
@@ -11372,6 +11393,11 @@ fn eval_functional_inner(
             // ( list item ) list:remove ?out — the list without that item, wherever it is.
             [list, item] => {
                 let kept = list_without(list, item, facts, (run, pending))?;
+                // A variable without a value could be the item, or the item a variable.
+                if kept.iter().any(|member| could_be_equal(member, item, run)) {
+                    bw.left_undecided();
+                    return None;
+                }
                 Term::List(kept.into_iter().cloned().collect())
             }
             _ => return None,
@@ -11578,6 +11604,11 @@ fn eval_functional_inner(
     if obj_applied.is_ground() {
         if let (Some(x), Some(y)) = (cmp_num(&obj_applied, true), cmp_num(&result, true)) {
             return (cmp_promoted(x, y) == Some(std::cmp::Ordering::Equal)).then_some(nb);
+        }
+        // The list that comes out may be one that the facts describe.
+        if matches!(f, Func::Append | Func::Remove) && !matches!(obj_applied, Term::List(_)) {
+            let stored = settle(pending, fact_list(&obj_applied, facts, run))?;
+            return (Term::List(stored) == result).then_some(nb);
         }
     }
     if unify_term(obj, &result, &mut nb, &bw.truncated) {
