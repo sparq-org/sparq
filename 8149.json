@@ -1,0 +1,14 @@
+{
+ "pr": 8149,
+ "sha": "5cfaa649e367db60d0612b43ad76a1c949671d10",
+ "title": "fix(algos): keep scores inside the ranges that the documentation promises",
+ "message": "",
+ "thread": "cmsg_01SxfworQBfyevnJT75QXMSGB137HxFwUprtqttjJHRQ6W",
+ "joined": "2026-12-31T00:29:09.442414+00:00",
+ "hold_from": "2026-12-31T00:29:09.442414+00:00",
+ "reruns": 0,
+ "built_with": "",
+ "fixes_main": "",
+ "note": "",
+ "side_check_ok": ""
+}
