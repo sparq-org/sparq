@@ -995,7 +995,7 @@ pub(super) fn relational_value(x: &Value, y: &Value, arith: bool, f: impl Fn(Ord
             return Value::Bool(false);
         }
     }
-    match value_compare_strict(x, y) {
+    match value_compare_strict(x, y).or_else(|| binary_cmp(x, y)) {
         Some(o) => Value::Bool(f(o)),
         None if arith && as_numeric(x).is_some() && as_numeric(y).is_some() => Value::Bool(false),
         None => Value::Error,
@@ -1070,7 +1070,9 @@ pub(super) enum LitKind<'a> {
     Date(Option<ExactTimeline<'a>>),
     /// xsd:time, a duration, or a Gregorian datatype such as xsd:gYear; `None` = ill-formed.
     OtherTime(Option<OtherTime<'a>>),
-    /// Another XSD datatype (hexBinary, anyURI, …): (datatype IRI, lexical).
+    /// xsd:hexBinary or xsd:base64Binary; `None` = ill-formed.
+    Binary(Option<Binary<'a>>),
+    /// Another XSD datatype (anyURI, token, …): (datatype IRI, lexical).
     OtherXsd(&'a str, &'a str),
     /// Language-tagged: (lowercased tag, value).
     Lang(String, &'a str),
@@ -1104,6 +1106,8 @@ pub(super) fn lit_kind(v: &Value) -> LitKind<'_> {
             } else if dt.as_str().starts_with("http://www.w3.org/2001/XMLSchema#") && !budget::canonical_answers() {
                 if OtherTime::covers(dt.as_str()) {
                     LitKind::OtherTime(OtherTime::of_lit(l.value(), dt.as_str()))
+                } else if Binary::covers(dt.as_str()) {
+                    LitKind::Binary(Binary::of_lit(l.value(), dt.as_str()))
                 } else {
                     LitKind::OtherXsd(dt.as_str(), l.value())
                 }
@@ -1195,9 +1199,10 @@ pub(super) fn values_equal(x: &Value, y: &Value) -> Option<bool> {
         // An ill-formed operand (e.g. a timezone-free dateTimeStamp) is not a value: error.
         (DateTime(Some(_)), Date(Some(_))) | (Date(Some(_)), DateTime(Some(_))) => Some(false),
         // Nor is it known different from a language-tagged literal (#3902): still an error.
-        (DateTime(None) | Date(None) | OtherTime(None), _)
-        | (_, DateTime(None) | Date(None) | OtherTime(None)) => None,
+        (DateTime(None) | Date(None) | OtherTime(None) | Binary(None), _)
+        | (_, DateTime(None) | Date(None) | OtherTime(None) | Binary(None)) => None,
         (OtherTime(Some(a)), OtherTime(Some(b))) => a.equals(b),
+        (Binary(Some(a)), Binary(Some(b))) => a.compare(b).map(|o| o == Ordering::Equal),
         // A language-tagged literal equals only a literal with the same (ci) tag.
         (Lang(t1, v1), Lang(t2, v2)) => Some(t1 == t2 && v1 == v2),
         (Lang(..), _) | (_, Lang(..)) => Some(false),
@@ -1225,6 +1230,16 @@ pub(super) fn value_compare_strict(x: &Value, y: &Value) -> Option<Ordering> {
         (OtherTime(Some(a)), OtherTime(Some(b))) => a.compare(b),
         // Same other-XSD datatype: lexical order.
         (OtherXsd(d1, l1), OtherXsd(d2, l2)) if d1 == d2 => Some(l1.cmp(l2)),
+        _ => None,
+    }
+}
+
+/// Binary values by their bytes. ORDER BY keeps the order of their text, which it needs for
+/// the ill-formed ones among them, so [`value_compare_strict`] leaves them out.
+#[cold]
+fn binary_cmp(x: &Value, y: &Value) -> Option<Ordering> {
+    match (lit_kind(x), lit_kind(y)) {
+        (LitKind::Binary(Some(a)), LitKind::Binary(Some(b))) => a.compare(b),
         _ => None,
     }
 }

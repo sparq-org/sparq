@@ -236,7 +236,9 @@ compare by value, outside that cache: `"PT60M"^^xsd:duration = "PT1H"^^xsd:durat
 The order is the partial one of XSD, so `<` between `P1M` and `P30D` is an error, as is
 any comparison of a time with a zone against one without at most 14 hours away. `ORDER BY`,
 `MIN` and `MAX` place such pairs deterministically. Durations of all three datatypes sort
-together. `xsd:hexBinary` and `xsd:base64Binary` still compare by their text.
+together. `=` and `<` compare `xsd:hexBinary` and `xsd:base64Binary` by their bytes
+(`"FF"^^xsd:hexBinary = "ff"^^xsd:hexBinary`); `ORDER BY`, `MIN` and `MAX` sort them by
+their text.
 SECONDS preserves all validated
 fractional digits as an xsd:decimal result; this does not expand finite decimal
 arithmetic. See [exact temporal scope](../zk-query-proofs/references/exact-temporals.md).
