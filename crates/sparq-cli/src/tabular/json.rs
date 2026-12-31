@@ -864,6 +864,13 @@ mod tests {
             ("$.books[::2].title", &["A", "C"]),
             ("$.books[::-1].title", &["C", "B", "A"]),
             ("$.books[2:0:-1].title", &["C", "B"]),
+            ("$.books[-1:-3:-1].title", &["C", "B"]),
+            ("$.books[:1:-1].title", &["C"]),
+            ("$.books[9:0:-1].title", &["C", "B"]),
+            ("$.books[1:-9:-1].title", &["B", "A"]),
+            ("$.books[0::-1].title", &["A"]),
+            ("$.books[-9::-1].title", &[]),
+            ("$.books[ 0 , 1 : 2 ].title", &["A", "B"]),
             ("$.books[-9:9].title", &["A", "B", "C"]),
             ("$.books[::0].title", &[]),
             ("$.books[2,0].title", &["C", "A"]),
@@ -894,6 +901,32 @@ mod tests {
         ] {
             assert_eq!(all(STORE, path), expected, "{path}");
         }
+    }
+
+    #[test]
+    fn escapes_in_quoted_names() {
+        for (path, name) in [
+            (r"$['\b\f\n\r\t']", "\u{8}\u{c}\n\r\t"),
+            (r"$['\/\\']", r"/\"),
+            (r"$['\ud83d\ude00\u00e9']", "\u{1f600}é"),
+        ] {
+            let path = JsonPath::parse(path).unwrap();
+            assert_eq!(path.segments[0].selectors, [Selector::Name(name.into())]);
+        }
+        let exact = JsonPath::parse("$[9007199254740991]").unwrap();
+        assert_eq!(
+            exact.segments[0].selectors,
+            [Selector::Index((1 << 53) - 1)]
+        );
+        assert!(JsonPath::parse("$[9007199254740992]").is_err());
+    }
+
+    #[test]
+    fn a_reference_gives_a_limited_number_of_values() {
+        let list = |n: usize| format!("[{}0]", "0,".repeat(n - 1));
+        assert_eq!(all(&list(MAX_VALUES), "$[*]").len(), MAX_VALUES);
+        let err = read(&list(MAX_VALUES + 1), "$", "$[*]").unwrap_err();
+        assert!(err.contains("more than"), "{err}");
     }
 
     #[test]
@@ -931,6 +964,12 @@ mod tests {
         assert!(rows.next().unwrap().is_ok());
         assert!(rows.next().unwrap().is_err());
         assert!(rows.next().is_none());
+        // The same for one item: it is given although the file breaks off behind it.
+        let mut source = JsonSource::new("t.json", Some("$.a[1]")).unwrap();
+        source.resolve("$.v").unwrap();
+        let mut rows =
+            source.rows_from(std::io::Cursor::new(br#"{"a":[{"v":1},{"v":2},}"#.to_vec()));
+        assert!(rows.next().unwrap().is_ok());
     }
 
     #[test]
@@ -950,6 +989,8 @@ mod tests {
             ("$.a['b]", "does not end"),
             (r"$.a['\x']", "invalid escape"),
             (r"$.a['\u12']", "invalid \\u escape"),
+            (r"$.a['\ud83d\u0041']", "invalid \\u escape"),
+            (r"$.a['\ud83d']['\ude00']", "invalid \\u escape"),
             (r"$.a['\ud800']", "invalid \\u escape"),
             ("$.a[?(@.b == 1)]", "filters are not supported"),
             ("$.a[?@.b]", "filters are not supported"),

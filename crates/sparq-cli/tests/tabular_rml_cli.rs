@@ -467,6 +467,29 @@ fn json_lines_and_row_provenance() {
 }
 
 #[test]
+fn a_file_name_tells_the_format() {
+    for name in ["a.json", "a.geojson", "a.jsonl", "a.NDJSON"] {
+        let tag = format!("format-{name}");
+        let mapping = format!(
+            "<A> rml:logicalSource [ rml:source \"{name}\" ] ; \
+             rml:subjectMap [ rml:template \"http://e/{{id}}\" ; rml:class ex:C ] ."
+        );
+        let type_of_1 = "<e:1> <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <e:C> .";
+        check(&tag, &[(name, "{\"id\":1}\n")], &mapping, &[type_of_1]);
+        // Without a mapping it is not read as CSV.
+        let path = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("tabular-rml-{tag}"));
+        let run = Command::new(env!("CARGO_BIN_EXE_sparq-cli"))
+            .current_dir(path)
+            .args(["tabular", name, "--out", "direct.nq"])
+            .output()
+            .unwrap();
+        let err = String::from_utf8(run.stderr).unwrap();
+        assert!(err.contains("a JSON file needs an RML mapping"), "{err}");
+        assert_eq!(run.status.code(), Some(1));
+    }
+}
+
+#[test]
 fn csv_files_with_declared_nulls() {
     let map = |null: &str| {
         format!(
