@@ -1,0 +1,14 @@
+{
+ "pr": 8145,
+ "sha": "a0900691e58ed7eac4fd147be6e0e26cfa821fa0",
+ "title": "fix(text): search inside EXISTS, and index literals in triple terms",
+ "message": "",
+ "thread": "cmsg_01SxfworQBfyevnJT75QXMSGNDRnoou2gtdF51g3ZaPv6U",
+ "joined": "2026-12-31T00:26:45.743132+00:00",
+ "hold_from": "2026-12-31T00:26:45.743132+00:00",
+ "reruns": 0,
+ "built_with": "",
+ "fixes_main": "",
+ "note": "",
+ "side_check_ok": ""
+}
