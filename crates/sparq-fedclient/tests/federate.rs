@@ -944,6 +944,19 @@ fn a_report_names_each_missing_source() {
 }
 
 #[test]
+fn a_probe_rules_out_a_source() {
+    let data = parts([&["<urn:s> <urn:p> <urn:o>"], &["<urn:s> <urn:q> <urn:o>"]]);
+    let (endpoints, members) = federation(&data, false);
+    let got = partial("SELECT ?s { ?s <urn:p> ?o }", &members, None);
+    assert_eq!(got.outcomes, [Outcome::Answered, Outcome::Answered]);
+    assert_eq!(lines(&got.answer.unwrap()), ["s <urn:s>"]);
+    let sent = endpoints.sent.lock().unwrap();
+    let probes = sent.iter().filter(|q| q.starts_with("ASK")).count();
+    // Only the first source is asked for its number of solutions and for the solutions.
+    assert_eq!((probes, sent.len()), (2, 4), "{sent:#?}");
+}
+
+#[test]
 fn no_source_can_exceed_the_deadline() {
     let data = parts([&["<urn:s> <urn:p> <urn:o>"], &["<urn:t> <urn:p> <urn:o>"]]);
     let query = "SELECT ?s { ?s <urn:p> ?o }";

@@ -324,6 +324,10 @@ mod tests {
             ),
             ("{ ?a :p ?b } UNION { ?c :p ?b } OPTIONAL { ?b :q ?c }", "c"),
             ("{ ?a :p ?b } UNION { ?a :p ?b OPTIONAL { ?b :q ?c } }", "c"),
+            (
+                "{ ?a :p ?b OPTIONAL { ?a :q ?c } } UNION { ?a :r ?b OPTIONAL { ?a :s ?c } }",
+                "c",
+            ),
             // The missing value could differ from that in the other pattern.
             ("?a :p ?b OPTIONAL { ?a :q ?c } ?a :r ?c", "-"),
             ("?a :r ?b { ?a :p ?b OPTIONAL { ?a :q ?c } } ?c :r ?b", "-"),
