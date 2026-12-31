@@ -8,7 +8,7 @@ use std::borrow::Cow;
 use std::cell::RefCell;
 use std::rc::Rc;
 
-use super::Contents;
+use super::{Contents, Script};
 
 #[derive(Clone)]
 pub(super) struct Handle {
@@ -218,22 +218,13 @@ pub(super) fn contents(text: &str) -> Contents {
         };
         let html = &*name.ns == "http://www.w3.org/1999/xhtml";
         let script = html && &*name.local == "script";
-        let id = attr("id");
-        if let Some(id) = &id {
-            doc.ids
-                .push((id.clone(), script.then_some(doc.scripts.len())));
+        if let Some(id) = attr("id") {
+            doc.ids.push((id, script.then_some(doc.scripts.len())));
         }
         if html && &*name.local == "base" && doc.base.is_none() {
             doc.base = attr("href");
         }
         if script {
-            let valid = attr("type").is_some_and(|t| {
-                t.split(';')
-                    .next()
-                    .unwrap_or("")
-                    .trim()
-                    .eq_ignore_ascii_case("application/ld+json")
-            });
             let mut text = String::new();
             let mut descendants: Vec<_> = node
                 .children
@@ -247,7 +238,10 @@ pub(super) fn contents(text: &str) -> Contents {
                 }
                 descendants.extend(nodes[child].children.iter().rev().map(|child| child.index));
             }
-            doc.scripts.push((id, valid, text));
+            doc.scripts.push(Script {
+                media: attr("type"),
+                text,
+            });
         }
     }
     doc

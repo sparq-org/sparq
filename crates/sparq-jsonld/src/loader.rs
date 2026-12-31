@@ -48,13 +48,16 @@ pub(crate) fn load_parsed(
     options: &crate::JsonLdOptions,
     loader: &dyn DocumentLoader,
 ) -> Result<(crate::Json, RemoteDocument), JsonLdError> {
-    parse_document(loader.load_document(url)?, url, options)
+    parse_document(loader.load_document(url)?, url, options, None)
 }
 
+/// Reads what a loader returned for `url`. In an HTML page, `profile` is the one of the script
+/// that is wanted.
 pub(crate) fn parse_document(
     mut remote: RemoteDocument,
     url: &str,
     options: &crate::JsonLdOptions,
+    profile: Option<&str>,
 ) -> Result<(crate::Json, RemoteDocument), JsonLdError> {
     let media = remote
         .content_type
@@ -65,37 +68,35 @@ pub(crate) fn parse_document(
         .unwrap_or("")
         .trim()
         .to_ascii_lowercase();
+    // A reader may skip a byte order mark (RFC 8259, section 8.1), and browsers do.
+    let text = remote.document.strip_prefix('\u{feff}').unwrap_or(&remote.document);
     let parsed = match media.as_str() {
         "text/html" | "application/xhtml+xml" => {
             #[cfg(feature = "html")]
             {
                 let fallback = options.base.as_deref().unwrap_or(&remote.document_url);
+                let page = crate::html::Page {
+                    url,
+                    document_url: fallback,
+                    profile,
+                    all: options.extract_all_scripts,
+                };
                 let (json, base) = if media == "application/xhtml+xml" {
-                    crate::html::extract_xml(
-                        &remote.document,
-                        url,
-                        fallback,
-                        options.extract_all_scripts,
-                    )?
+                    page.extract_xml(text)?
                 } else {
-                    crate::html::extract(
-                        &remote.document,
-                        url,
-                        fallback,
-                        options.extract_all_scripts,
-                    )?
+                    page.extract(text)?
                 };
                 remote.document_url = base;
                 json
             }
             #[cfg(not(feature = "html"))]
             {
-                let _ = (url, options);
+                let _ = (url, options, profile);
                 return Err(JsonLdError::new(JsonLdErrorCode::LoadingDocumentFailed));
             }
         }
         m if m == "application/json" || m.ends_with("+json") => {
-            crate::Json::parse(&remote.document).map_err(|e| {
+            crate::Json::parse(text).map_err(|e| {
                 JsonLdError::with_detail(JsonLdErrorCode::LoadingDocumentFailed, e.to_string())
             })?
         }
@@ -122,11 +123,11 @@ pub trait DocumentLoader {
     /// (or will not) retrieve `url` returns [`JsonLdErrorCode::LoadingDocumentFailed`].
     fn load_document(&self, url: &str) -> Result<RemoteDocument, JsonLdError>;
 
-    /// The context in the document at `url`, or in one to `@import`. A conversion overrides
-    /// this to load each document once.
+    /// The context in the document at `url`. A conversion overrides this to load each document
+    /// once.
     #[doc(hidden)]
-    fn load_context(&self, url: &str, import: bool) -> Result<LoadedContext, JsonLdError> {
-        crate::context::process::load_context(self, url, import)
+    fn load_context(&self, url: &str) -> Result<LoadedContext, JsonLdError> {
+        crate::context::process::load_context(self, url)
     }
 }
 

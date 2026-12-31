@@ -297,13 +297,15 @@ operations that expand their input. Non-IRI string scalars still expand to an em
 selects alternate links, and rejects multiple context link headers with
 `multiple context link headers`. The processor accepts `application/json`, JSON media
 types ending in `+json`, and a missing content type as JSON-LD for compatibility.
-Unsupported types and invalid JSON raise `loading document failed`. Context links apply
-to JSON other than `application/ld+json`; they are ignored for JSON-LD and HTML/XHTML.
+Unsupported types and invalid JSON raise `loading document failed`, or
+`loading remote context failed` in a context, also one to `@import`. `invalid remote context`
+means JSON without a `@context` at the top. Context links apply to JSON other than `application/ld+json`; they are ignored for JSON-LD and HTML/XHTML.
 Relative links and remote contexts resolve against the final document URL, even when
 `options.base` overrides the base used for node identifiers.
 
 With `features = ["html"]`, loaded `text/html` and `application/xhtml+xml` documents
-support script extraction. The default selects the first JSON-LD script;
+support script extraction. The default selects the first JSON-LD script; a context comes from
+the first one with the profile `http://www.w3.org/ns/json-ld#context`, if there is one.
 `extract_all_scripts = true` merges all scripts, flattening their outer arrays.
 A percent-decoded URL fragment selects the matching script `id` regardless of that flag.
 Missing targets, wrong element types, and no script with the default option raise

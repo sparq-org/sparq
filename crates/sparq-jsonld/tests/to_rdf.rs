@@ -942,6 +942,21 @@ fn a_top_level_array_converts_item_by_item() {
 }
 
 #[test]
+fn an_expansion_context_that_does_not_propagate_ends_at_the_outermost_nodes() {
+    let mut options = JsonLdOptions::default();
+    options.expand_context = Some(Json::parse(r#"{"@propagate":false,"p":"urn:p"}"#).unwrap());
+    let limits = ToRdfLimits::default();
+    for (doc, quads) in [
+        // The object around the graph is such a node, so the nodes in the graph keep its context.
+        (r#"{"@context":{"q":"urn:q"},"@graph":[{"p":1,"q":2},{"q":3}]}"#, 2),
+        (r#"[{"p":1,"q":2},{"@context":{"q":"urn:q"},"q":3}]"#, 1),
+    ] {
+        let found = try_record(doc, &options, &NoopLoader, limits).unwrap();
+        assert_eq!(found.len(), quads, "{doc}: {found:?}");
+    }
+}
+
+#[test]
 fn a_graph_after_its_context_converts_item_by_item() {
     let two = r#"[{"@id":"_:a","p":1},{"@id":"_:a","p":{"p":"x"}}]"#;
     for (context, graph, quads) in [

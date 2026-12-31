@@ -700,9 +700,7 @@ impl Parser<'_> {
         if end > self.bytes.len() {
             return Err(self.error("truncated \\u escape"));
         }
-        let hex = std::str::from_utf8(&self.bytes[start..end])
-            .map_err(|_| self.error("invalid \\u escape"))?;
-        let cp = u32::from_str_radix(hex, 16).map_err(|_| self.error("invalid \\u escape"))?;
+        let cp = hex4(&self.bytes[start..end]).ok_or_else(|| self.error("invalid \\u escape"))?;
         self.pos = end;
         Ok(cp)
     }
@@ -768,6 +766,11 @@ impl Parser<'_> {
             }
         }
     }
+}
+
+/// The number that the hex digits of a `\u` escape stand for.
+pub(crate) fn hex4(digits: &[u8]) -> Option<u32> {
+    digits.iter().try_fold(0, |number, &digit| Some(number * 16 + char::from(digit).to_digit(16)?))
 }
 
 /// Up to this many members, a key is looked up by scanning.
@@ -1174,6 +1177,14 @@ mod tests {
         assert!(Json::parse("\"nl\nhere\"").is_err()); // literal newline
         // The escaped forms remain accepted.
         assert_eq!(Json::parse("\"\\t\"").unwrap(), Json::Str("\t".into()));
+    }
+
+    #[test]
+    fn parse_wants_four_hex_digits_in_a_unicode_escape() {
+        assert_eq!(Json::parse(r#""\u00e9""#).unwrap(), Json::Str("é".into()));
+        for text in [r#""\u+0e9""#, r#""\u-0e9""#, r#""\u0e9""#, r#""\ud83d\u+E00""#, r#""\u 0e9""#] {
+            assert!(Json::parse(text).is_err(), "{text}");
+        }
     }
 
     #[test]
