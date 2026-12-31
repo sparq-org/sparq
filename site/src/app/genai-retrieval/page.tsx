@@ -285,7 +285,7 @@ export default function GenaiRetrievalPage() {
           Each capability is in the repo now, gated behind the named opt-in cargo
           feature (all OFF by default), with tests in both feature states.
         </p>
-        <div className="overflow-x-auto rounded-xl border">
+        <div tabIndex={0} className="overflow-x-auto rounded-xl border">
           <table className="w-full border-collapse text-left text-sm">
             <thead>
               <tr className="border-b bg-muted/40 text-xs uppercase tracking-wide text-muted-foreground">
@@ -342,7 +342,7 @@ export default function GenaiRetrievalPage() {
           the repo&rsquo;s task tracker; a row moves to the table above only when
           its implementation lands behind an opt-in feature with tests.
         </p>
-        <div className="overflow-x-auto rounded-xl border">
+        <div tabIndex={0} className="overflow-x-auto rounded-xl border">
           <table className="w-full border-collapse text-left text-sm">
             <thead>
               <tr className="border-b bg-muted/40 text-xs uppercase tracking-wide text-muted-foreground">
