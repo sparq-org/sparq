@@ -297,12 +297,17 @@ fn esc_str_long(s: &str) -> String {
     let mut after_quote = false;
     while let Some(c) = chars.next() {
         // no two bare quotes in a row, and none before the closing ones
-        let escape = c == '\\' || (c == '"' && (after_quote || chars.peek().is_none()));
+        let escape = match c {
+            '"' => after_quote || chars.peek().is_none(),
+            '\n' | '\t' => false,
+            _ => true,
+        };
         if escape {
-            out.push('\\');
+            out.push_str(&esc_str_short(c.encode_utf8(&mut [0; 4])));
+        } else {
+            out.push(c);
         }
         after_quote = c == '"' && !escape;
-        out.push(c);
     }
     out
 }
@@ -3913,6 +3918,8 @@ struct RPrinter<'a> {
     by_subj: HashMap<String, Vec<usize>>,
     b_ref: HashMap<String, usize>,
     open: std::cell::Cell<usize>,
+    /// How many nested bodies surround the lines being printed, for their indentation.
+    bodies: std::cell::Cell<usize>,
     /// longest-IRI-first (stable) prefix list for abbreviation
     prefix_list: Vec<(String, String)>,
 }
@@ -3971,7 +3978,7 @@ impl<'a> RPrinter<'a> {
         if let Some(nb) = rs_num_bool(v, dtv) {
             return Some(nb);
         }
-        let q = if v.contains('\n') || v.contains('\r') {
+        let q = if v.contains('\n') {
             format!("\"\"\"{}\"\"\"", esc_str_long(v))
         } else {
             format!("\"{}\"", esc_str_short(v))
@@ -4173,7 +4180,7 @@ impl<'a> RPrinter<'a> {
             }
             if bn_value(obj).is_some() && self.single_ref(obj) {
                 let mut btxn = txn.clone(); // failed nested bodies must not consume
-                if let Some(body) = self.body_text(obj, &mut btxn, 1) {
+                if let Some(body) = self.body_text(obj, &mut btxn) {
                     *txn = btxn;
                     return Some(body);
                 }
@@ -4349,16 +4356,19 @@ impl<'a> RPrinter<'a> {
     }
 
     /* ---- nested shape bodies: all-or-nothing constraint printing ---- */
-    fn body_text(&self, n: &Term, txn: &mut Txn, depth: usize) -> Option<String> {
+    fn body_text(&self, n: &Term, txn: &mut Txn) -> Option<String> {
         let _open = self.open()?;
-        let pad = "  ".repeat(depth + 1);
-        let lines = self.constraint_lines(n, txn, depth + 1);
+        let depth = self.bodies.get() + 1;
+        self.bodies.set(depth);
+        let lines = self.constraint_lines(n, txn);
+        self.bodies.set(depth - 1);
         if self.on(n).into_iter().any(|i| self.free(i, txn)) {
             return None; // leftovers: the nested body cannot absorb them
         }
         if lines.is_empty() {
             return Some(format!("{K_BODY_OPEN}{K_BODY_CLOSE}"));
         }
+        let pad = "  ".repeat(depth + 1);
         let body: Vec<String> = lines.iter().map(|l| format!("{pad}{l}")).collect();
         Some(format!("{K_BODY_OPEN}\n{}\n{}{K_BODY_CLOSE}", body.join("\n"), "  ".repeat(depth)))
     }
@@ -4367,7 +4377,7 @@ impl<'a> RPrinter<'a> {
     /// Consumes what it can (into txn); inexpressible triples stay free for
     /// the caller (top level: annotation fallback or residual; nested:
     /// refusal).
-    fn constraint_lines(&self, n: &Term, txn: &mut Txn, depth: usize) -> Vec<String> {
+    fn constraint_lines(&self, n: &Term, txn: &mut Txn) -> Vec<String> {
         let mut lines = Vec::new();
         // property shapes
         for i in self.on(n) {
@@ -4381,7 +4391,7 @@ impl<'a> RPrinter<'a> {
             if bn_value(&q.object).is_none() || !self.single_ref(&q.object) {
                 continue;
             }
-            if let Some(t) = self.property_shape_text(&q.object, txn, depth) {
+            if let Some(t) = self.property_shape_text(&q.object, txn) {
                 txn.insert(i);
                 lines.push(format!("{t} {K_DOT}"));
             }
@@ -4403,7 +4413,7 @@ impl<'a> RPrinter<'a> {
         lines
     }
 
-    fn property_shape_text(&self, ps: &Term, txn: &mut Txn, depth: usize) -> Option<String> {
+    fn property_shape_text(&self, ps: &Term, txn: &mut Txn) -> Option<String> {
         let mut sub = txn.clone();
         // path is the gate: no path, no property shape
         let mut path_idx = usize::MAX;
@@ -4481,7 +4491,6 @@ impl<'a> RPrinter<'a> {
                 parts.push(format!("{K_PC_OPEN} {} {K_PC_CLOSE}", groups.join(&format!(" {K_ANN_SEP} "))));
             }
         }
-        let _ = depth;
         *txn = sub;
         Some(parts.join(" "))
     }
@@ -4545,7 +4554,7 @@ pub fn print_with_residual(
     prefix_list.sort_by_key(|e| std::cmp::Reverse(e.1.len())); // stable: ties keep insertion order
 
     let n_all = all.len();
-    let mut p = RPrinter { all, used: vec![false; n_all], by_subj, b_ref, open: Default::default(), prefix_list };
+    let mut p = RPrinter { all, used: vec![false; n_all], by_subj, b_ref, open: Default::default(), bodies: Default::default(), prefix_list };
 
     let mut out: Vec<String> = Vec::new();
 
@@ -4650,7 +4659,7 @@ pub fn print_with_residual(
                 header.push_str(&format!(" {K_ARROW} {}", targets.join(" ")));
             }
         }
-        let lines = p.constraint_lines(&n, &mut txn, 1);
+        let lines = p.constraint_lines(&n, &mut txn);
         // extended: turtle-style annotations absorb whatever is left on n
         if RS_EXT_ANNOTATION && p.on(&n).into_iter().any(|j| p.free(j, &txn)) {
             let mut atxn = txn.clone();
