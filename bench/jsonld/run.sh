@@ -76,16 +76,39 @@ if [ "$seen" != "$exp_rows" ]; then
   echo "[jsonld] ERROR: asserted $seen anchors, expected $exp_rows (an anchor vanished)" >&2; fail=1
 fi
 
-# ---- 5. NEGATIVE self-test: the gate must be able to FAIL --------------------
+# ---- 5. a generated document, judged by the output that its generator wrote ---
+doc="$(python3 "$ROOT/bench/jsonld/corpus.py" generate --nodes 200 --out "$TMP/corpus")"
+big="${doc%.jsonld}"
+"$BIN" expand "$doc" --out "$TMP/big.expanded.json"
+"$BIN" flatten "$doc" --out "$TMP/big.flattened.json"
+"$BIN" tordf "$doc" --out "$TMP/big.nq"
+"$BIN" compact "$doc" "$TMP/corpus/graph-context.jsonld" --out "$TMP/big.compacted.json"
+if ! "$BIN" equal "$TMP/big.expanded.json" "$big.expanded.jsonld" >/dev/null; then
+  echo "[jsonld] ERROR: generated document: expand != the generator's expansion" >&2; fail=1
+fi
+for out in big.flattened.json big.nq big.compacted.json; do
+  if ! "$BIN" dataset-equal "$TMP/$out" "$big.nq" >/dev/null; then
+    echo "[jsonld] ERROR: generated document: $out != the generator's dataset" >&2; fail=1
+  fi
+done
+
+# ---- 6. NEGATIVE self-test: the gate must be able to FAIL --------------------
 if "$BIN" equal "$FIX/expected/wdc-product.expanded.jsonld" "$FIX/expected/people-graph.expanded.jsonld" >/dev/null; then
   echo "[jsonld] ERROR: comparator judged two DIFFERENT documents equal — gate is vacuous" >&2; fail=1
+fi
+# The gate for corpora names the lines that differ. A refused document (null) never agrees.
+printf '%s\n' '[{"@id":"urn:a","urn:p":[{"@value":8.2}]}]' '[{"@id":"urn:b"}]' null >"$TMP/a.ndjson"
+printf '%s\n' '"<urn:a> <urn:p> \"8.199999999999999E0\"^^<http://www.w3.org/2001/XMLSchema#double> ."' \
+  '"<urn:b> <urn:p> <urn:c> ."' null >"$TMP/b.ndjson"
+if [ "$("$BIN" agree datasets "$TMP/a.ndjson" "$TMP/b.ndjson" | tr '\n' ' ')" != "1 2 " ]; then
+  echo "[jsonld] ERROR: the corpus gate must reject lines 1 and 2 and accept line 0" >&2; fail=1
 fi
 
 if [ "$fail" != 0 ]; then
   echo "[jsonld] FAILED: output-equality / anchor drift (see above)" >&2
   exit 1
 fi
-echo "[jsonld] OK: expand deep-equality + flatten/toRdf dataset-equality + compact losslessness green on ${#FIXTURES[@]} fixtures" >&2
+echo "[jsonld] OK: expand deep-equality + flatten/toRdf dataset-equality + compact losslessness green on ${#FIXTURES[@]} fixtures and a generated document" >&2
 
 if [ "$MODE" = "--gather" ]; then
   exec python3 "$ROOT/bench/jsonld/gather.py" "${@:2}"
