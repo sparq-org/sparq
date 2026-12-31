@@ -104,9 +104,9 @@ references inside script data remain literal; XHTML uses XML references and CDAT
 
 ### Opt-in by construction
 
-Consumers control whether they link this crate. The engine uses it behind the
-default-off `serialize-rdf` feature, enabled by the native binaries' default-on
-`jsonld` feature. Enabling those consumer features does not enable `html`. `api` is a stub.
+`sparq-core` always uses this crate for nesting checks. Its `jsonld` feature enables JSON-LD
+loading. The engine's `serialize-rdf` feature enables writing. Both are off by default in the
+libraries and on via `jsonld` in the native binaries. Neither enables `html`. `api` is a stub.
 
 ## 📚 Learn more
 

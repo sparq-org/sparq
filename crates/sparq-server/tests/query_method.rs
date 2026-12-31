@@ -279,12 +279,11 @@ async fn query_method_absent_or_wildcard_accept_defaults_to_json() {
 }
 
 // ---------------------------------------------------------------------------
-// Dataset graph params — from the URL query string (NOT the body)
+// Dataset graph params — from the URL query string
 // ---------------------------------------------------------------------------
 
 /// `default-graph-uri=g1` (URL query string) re-scopes the active default graph to g1, even
-/// when the query is sent as the raw `application/sparql-query` body — the graph params come
-/// from the URL, never the body (Oxigraph's `url_query_parameters`).
+/// when the query is sent as the raw `application/sparql-query` body.
 #[tokio::test]
 async fn query_method_default_graph_uri_from_url() {
     let base = spawn_dataset().await;
