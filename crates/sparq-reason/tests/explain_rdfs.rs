@@ -6,10 +6,10 @@
 
 mod explain_common;
 
-use explain_common::{check_proof, proof_leaves};
+use explain_common::{check_depth_cap, check_proof, proof_leaves};
 use rustc_hash::{FxHashMap, FxHashSet};
 use sparq_core::dict::{Dict, Id};
-use sparq_reason::{materialize_rdfs, MaterializedGraph};
+use sparq_reason::{materialize_rdfs, ExplainOpts, MaterializedGraph};
 
 struct Rng(u64);
 impl Rng {
@@ -201,12 +201,32 @@ fn differential_every_derived_triple_has_a_valid_proof() {
         }
     }
     assert!(checked_derived > 500, "differential sweep too small: {checked_derived}");
+    let cut: usize = g
+        .closure()
+        .into_iter()
+        .map(|t| check_depth_cap(|opts| g.why_with(&dict, t, opts)))
+        .sum();
+    assert!(cut > 300, "the caps cut only {cut} proofs");
     // Determinism: a second run yields byte-identical proofs.
     for t in g.closure().into_iter().take(50) {
         let a = g.why(&dict, t).unwrap().to_json();
         let b = g.why(&dict, t).unwrap().to_json();
         assert_eq!(a, b);
     }
+}
+
+#[test]
+fn a_proof_as_deep_as_the_cap_is_given() {
+    let mut dict = Dict::new();
+    let (ty, sc, ..) = ids(&mut dict);
+    let (k, l, x) = (ex(&mut dict, "K"), ex(&mut dict, "L"), ex(&mut dict, "x"));
+    let g = MaterializedGraph::new(&mut dict, &[[k, sc, l], [x, ty, k]]);
+    let why = |t, max_depth| {
+        g.why_with(&dict, t, ExplainOpts { max_depth, ..Default::default() }).is_some()
+    };
+    assert!(why([x, ty, k], 0), "an asserted triple needs no depth");
+    assert!(!why([x, ty, l], 0));
+    assert!(why([x, ty, l], 1), "one rule over two asserted triples");
 }
 
 #[test]

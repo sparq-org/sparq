@@ -6,10 +6,12 @@
 
 mod explain_common;
 
-use explain_common::{check_proof, proof_leaves};
+use explain_common::{check_depth_cap, check_proof, proof_leaves};
 use rustc_hash::{FxHashMap, FxHashSet};
 use sparq_core::dict::{Dict, Id};
-use sparq_reason::{materialize_owl_rl, MaterializedOwlGraph, OwlMode, ProofTree};
+use sparq_reason::{
+    materialize_owl_rl, ExplainOpts, MaterializedOwlGraph, OwlMode, ProofTree,
+};
 
 struct Rng(u64);
 impl Rng {
@@ -346,6 +348,124 @@ fn differential_counting_fixpoint() {
     for t in g.closure().into_iter().take(40) {
         assert_eq!(g.why(&dict, t).unwrap().to_json(), g.why(&dict, t).unwrap().to_json());
     }
+}
+
+/// Every proof of the closure of `g` stays within the depth it was given.
+fn depth_caps_hold(dict: &Dict, g: &MaterializedOwlGraph) {
+    let cut: usize = g
+        .closure()
+        .into_iter()
+        .map(|t| check_depth_cap(|opts| g.why_with(dict, t, opts)))
+        .sum();
+    assert!(cut > 0, "the caps cut no proof");
+}
+
+#[test]
+fn the_depth_cap_bounds_every_proof() {
+    for with_transitive in [false, true] {
+        let mut rng = Rng(0xDE97_0001);
+        let mut dict = Dict::new();
+        let (_, base, _, _, _) = build(&mut dict, &mut rng, with_transitive);
+        let g = MaterializedOwlGraph::new(&mut dict, &base);
+        depth_caps_hold(&dict, &g);
+    }
+}
+
+#[test]
+fn an_ontology_without_inverse_or_symmetric_properties_explains() {
+    // No property is ever turned around here, so the graph takes its shorter path for
+    // sub-properties, domains and ranges.
+    let mut dict = Dict::new();
+    let v = vocab(&mut dict);
+    let mut e = |l: &str| ex(&mut dict, l);
+    let (p, q, r) = (e("p"), e("q"), e("r"));
+    let (a, b, c) = (e("a"), e("b"), e("c"));
+    let (k, l, m, n) = (e("K"), e("L"), e("M"), e("N"));
+    let g = MaterializedOwlGraph::new(
+        &mut dict,
+        &[
+            [p, v.sp, q],
+            [q, v.sp, r],
+            [q, v.dom, k],
+            [r, v.rng, m],
+            [k, v.sc, l],
+            [m, v.sc, n],
+            [n, v.eqc, l],
+            [a, p, b],
+            [b, q, c],
+            [c, r, a],
+            [a, v.ty, k],
+        ],
+    );
+    assert_eq!(g.mode(), OwlMode::CountingMono);
+    let derived = sweep(&mut dict, &g, "plain");
+    assert!(derived > 20, "plain sweep too small: {derived}");
+    depth_caps_hold(&dict, &g);
+}
+
+#[test]
+fn both_edges_of_a_transitive_step_count_their_depth() {
+    // One edge of `:a :r :b :r :c` is asserted, and the other rests on a `:q` edge: a proof
+    // two levels deep, all on one side of the step.
+    let mut dict = Dict::new();
+    let v = vocab(&mut dict);
+    let mut e = |l: &str| ex(&mut dict, l);
+    let (q, r, a, b, c) = (e("q"), e("r"), e("a"), e("b"), e("c"));
+    for (first, second) in [(q, r), (r, q)] {
+        let g = MaterializedOwlGraph::new(
+            &mut dict,
+            &[[r, v.ty, v.transitive], [q, v.sp, r], [a, first, b], [b, second, c]],
+        );
+        let given = |max_depth| {
+            let opts = ExplainOpts { max_depth, ..Default::default() };
+            g.why_with(&dict, [a, r, c], opts).is_some()
+        };
+        assert_eq!([0, 1, 2, 3].map(given), [false, false, true, true]);
+    }
+}
+
+#[test]
+fn a_class_that_is_also_an_individual_explains() {
+    // `:x a :K` and `:K a :M` with `:K rdfs:subClassOf :M`: the class axiom proves nothing
+    // about the type of `:K` itself.
+    let mut dict = Dict::new();
+    let v = vocab(&mut dict);
+    let mut e = |l: &str| ex(&mut dict, l);
+    let (x, k, l, m, p) = (e("x"), e("K"), e("L"), e("M"), e("p"));
+    for extra in [[p, v.dom, l], [p, v.ty, v.symmetric], [p, v.ty, v.transitive]] {
+        let g = MaterializedOwlGraph::new(
+            &mut dict,
+            &[[x, v.ty, k], [k, v.sc, m], [k, v.ty, l], [l, v.sc, m], [k, p, x], extra],
+        );
+        assert!(g.contains(&[k, v.ty, m]));
+        sweep(&mut dict, &g, "class as individual");
+        depth_caps_hold(&dict, &g);
+    }
+}
+
+#[test]
+fn the_types_of_thing_and_nothing_explain() {
+    let mut dict = Dict::new();
+    let v = vocab(&mut dict);
+    let owl = |dict: &mut Dict, frag: &str| {
+        dict.intern_iri(&format!("http://www.w3.org/2002/07/owl#{frag}"))
+    };
+    let (thing, nothing, class) =
+        (owl(&mut dict, "Thing"), owl(&mut dict, "Nothing"), owl(&mut dict, "Class"));
+    let (x, k, l, m) =
+        (ex(&mut dict, "x"), ex(&mut dict, "K"), ex(&mut dict, "L"), ex(&mut dict, "M"));
+    let g = MaterializedOwlGraph::new(
+        &mut dict,
+        &[[x, v.ty, thing], [nothing, v.sc, k], [class, v.sc, l], [l, v.sc, m]],
+    );
+    for top in [thing, nothing] {
+        let tree = g.why(&dict, [top, v.ty, class]).expect("the axiom explains");
+        assert_eq!(tree.nodes()[tree.root() as usize].rule, "axiom-owl");
+        let tree = g.why(&dict, [top, v.ty, m]).expect("its consequence explains");
+        assert_eq!(tree.nodes()[tree.root() as usize].rule, "cax-sco");
+    }
+    sweep(&mut dict, &g, "Thing and Nothing");
+    depth_caps_hold(&dict, &g);
 }
 
 #[test]

@@ -39,7 +39,7 @@
 //        wrappers read via `.children.first()` dropped surplus siblings on non-schema-valid
 //        input — <if> dropping its 2nd conjunct WEAKENS the body -> OVER-derivation (the
 //        soundness-relevant case), and <then>/<formula>/<object>/<instance>/<class>/<sub>/
-//        <sup>/<left>/<right>/<content>/<op>/<sentence> dropped surplus terms/atoms. <declare>
+//        <super>/<left>/<right>/<content>/<op>/<sentence> dropped surplus terms/atoms. <declare>
 //        also TOLERATED a stray non-<Var> sibling. Fix: the `only_child` helper enforces
 //        exactly-one-child fail-closed (MalformedXml) on every such wrapper, and <declare>
 //        now requires exactly one child that is a <Var>. Conformant RIF-XML is unaffected by
@@ -141,14 +141,14 @@
 //! variant. Every unexpected child element — including non-`<formula>` children inside
 //! `<And>` or `<Or>` conditions or a conjunctive head — returns an error, and a **surplus
 //! child of a single-cardinality wrapper** (`<if>`, `<then>`, `<formula>`, `<object>`,
-//! `<instance>`, `<class>`, `<sub>`, `<sup>`, `<left>`, `<right>`, `<content>`, `<op>`,
+//! `<instance>`, `<class>`, `<sub>`, `<super>`, `<left>`, `<right>`, `<content>`, `<op>`,
 //! `<sentence>`, plus a `<declare>` carrying anything other than exactly one `<Var>`)
 //! returns `MalformedXml` rather than being silently dropped by a `.first()`-style read.
 //! This is a soundness property, not merely a diagnostic: dropping a second `<if>`
 //! conjunct would WEAKEN the rule body → over-derivation (sq-anuo9). Nothing within a
 //! wrapper is silently skipped or dropped, and — the twin class — a **duplicate
 //! single-cardinality wrapper under a parent** (two `<object>` under a `<Frame>`,
-//! `<instance>`/`<class>` under `<Member>`, `<sub>`/`<sup>` under a
+//! `<instance>`/`<class>` under `<Member>`, `<sub>`/`<super>` under a
 //! `<Subclass>`, `<left>`/`<right>` under an `<Equal>`, `<content>`/`<op>`/`<args>` under
 //! an `<External>` call, the `<formula>` under a `<Forall>`/`<Exists>`, or the `<items>`
 //! under a `<List>` term) is rejected via `unique_child` rather than first-wins-dropped by
@@ -333,13 +333,13 @@ impl XmlNode {
     /// Return the UNIQUE child with the given tag, failing closed if the parent holds
     /// **more than one**. RIF-XML single-cardinality wrappers appear at most once under
     /// their parent — `<object>`/`<slot>` under `<Frame>`, `<instance>`/`<class>` under
-    /// `<Member>`, `<sub>`/`<sup>` under `<Subclass>`, `<left>`/`<right>` under `<Equal>`,
+    /// `<Member>`, `<sub>`/`<super>` under `<Subclass>`, `<left>`/`<right>` under `<Equal>`,
     /// `<content>`/`<op>`/`<args>` under an `<External>` call, and the `<formula>` under a
     /// `<Forall>`/`<Exists>`.
     ///
     /// The old `child()` (find-first) silently DROPPED the second wrapper on non-schema-valid
     /// input: a dropped `<formula>` under a `<Forall>` loses a whole rule; a dropped `<object>`
-    /// changes the atom; a dropped `<slot>`/`<sup>`/`<right>` loses a conjunct. This is the
+    /// changes the atom; a dropped `<slot>`/`<super>`/`<right>` loses a conjunct. This is the
     /// parent-level twin of `only_child` (which guards a wrapper's surplus grandchildren) and
     /// mirrors the `<if>`/`<then>` duplicate guard already inlined in `parse_implies`; together
     /// they keep the module's fail-closed "nothing is silently skipped or dropped" contract
@@ -362,7 +362,7 @@ impl XmlNode {
 
     /// Return this node's single element child, failing closed if it has zero **or
     /// more than one**. RIF-XML single-cardinality wrappers — `<if>`, `<then>`,
-    /// `<formula>`, `<object>`, `<instance>`, `<class>`, `<sub>`, `<sup>`, `<left>`,
+    /// `<formula>`, `<object>`, `<instance>`, `<class>`, `<sub>`, `<super>`, `<left>`,
     /// `<right>`, `<content>`, `<op>`, `<sentence>` — admit exactly one child element.
     ///
     /// The old `.children.first()` silently DROPPED surplus siblings on non-schema-valid
@@ -1360,13 +1360,13 @@ fn parse_member(node: &XmlNode) -> Result<Atom, ImportError> {
 }
 
 fn parse_subclass(node: &XmlNode) -> Result<Atom, ImportError> {
-    // <Subclass><sub>TERM</sub><sup>TERM</sup></Subclass>
-    // Fail-closed on a DUPLICATE <sub>/<sup> wrapper (sq-4l1fj).
+    // <Subclass><sub>TERM</sub><super>TERM</super></Subclass>
+    // Fail-closed on a DUPLICATE <sub>/<super> wrapper (sq-4l1fj).
     let sub = node.unique_child("sub", "Subclass")?.ok_or_else(|| ImportError::MalformedXml(
         "Subclass missing <sub>".to_string(),
     ))?;
-    let sup = node.unique_child("sup", "Subclass")?.ok_or_else(|| ImportError::MalformedXml(
-        "Subclass missing <sup>".to_string(),
+    let sup = node.unique_child("super", "Subclass")?.ok_or_else(|| ImportError::MalformedXml(
+        "Subclass missing <super>".to_string(),
     ))?;
     Ok(Atom::Subclass { sub: parse_first_term(sub)?, sup: parse_first_term(sup)? })
 }
@@ -1384,7 +1384,7 @@ fn parse_equal(node: &XmlNode) -> Result<Atom, ImportError> {
 }
 
 /// Parse the single term child of a single-cardinality wrapper element (e.g.
-/// `<object>TERM</object>`, `<instance>`, `<class>`, `<sub>`, `<sup>`, `<left>`,
+/// `<object>TERM</object>`, `<instance>`, `<class>`, `<sub>`, `<super>`, `<left>`,
 /// `<right>`). Surplus term siblings are rejected (fail-closed, sq-anuo9) rather
 /// than silently dropped by the old `.children.first()`.
 fn parse_first_term(wrapper: &XmlNode) -> Result<Term, ImportError> {
@@ -2791,6 +2791,124 @@ mod tests {
         assert!(has_fresh, "a fresh alpha-renamed existential var must appear in body");
     }
 
+    /// The renamed variable of an `Exists` never takes the name of a variable that the rule
+    /// uses elsewhere, wherever in the body that variable stands.
+    #[test]
+    fn a_renamed_variable_captures_no_variable_of_the_body() {
+        let iri = |local: &str| {
+            format!("<Const type=\"http://www.w3.org/2007/rif#iri\">http://ex/{local}</Const>")
+        };
+        let var = |name: &str| format!("<Var>{name}</Var>");
+        let taken = var("__ex0");
+        let list = format!("<List><items>{}{taken}</items></List>", iri("a"));
+        let frame = |s: &str, p: &str, o: &str| {
+            format!("<Frame><object>{s}</object><slot>{p}{o}</slot></Frame>")
+        };
+        let x = var("x");
+        for user in [
+            frame(&taken, &iri("q"), &x),
+            frame(&x, &taken, &iri("b")),
+            frame(&x, &iri("q"), &taken),
+            frame(&x, &iri("q"), &list),
+            format!("<Member><instance>{taken}</instance><class>{}</class></Member>", iri("C")),
+            format!("<Member><instance>{x}</instance><class>{taken}</class></Member>"),
+            format!("<Subclass><sub>{taken}</sub><super>{}</super></Subclass>", iri("C")),
+            format!("<Subclass><sub>{}</sub><super>{taken}</super></Subclass>", iri("C")),
+            format!("<Equal><left>{taken}</left><right>{x}</right></Equal>"),
+            format!("<Equal><left>{x}</left><right>{taken}</right></Equal>"),
+        ] {
+            let xml = format!(
+                "<Document xmlns=\"http://www.w3.org/2007/rif#\"><payload><Group><sentences>\
+                 <Forall><declare>{x}</declare><formula><Implies><if><And>\
+                 <formula><Exists><declare>{z}</declare><formula>{inner}</formula></Exists></formula>\
+                 <formula>{user}</formula></And></if><then>{head}</then></Implies></formula></Forall>\
+                 </sentences></Group></payload></Document>",
+                z = var("z"),
+                inner = frame(&x, &iri("p"), &var("z")),
+                head = frame(&x, &iri("r"), &iri("b")),
+            );
+            let doc = import(xml.as_bytes()).unwrap_or_else(|e| panic!("{user}: {e:?}"));
+            let Atom::Frame { val: Term::Var(renamed), .. } = &doc.rules[0].body[0] else {
+                panic!("{user}: the body starts with the frame of the Exists");
+            };
+            assert!(renamed != "z" && renamed != "__ex0", "{user}: z became {renamed}");
+        }
+    }
+
+    /// The roles of a subclass formula are `<sub>` and `<super>` (RIF-BLD, section 4.1).
+    #[test]
+    fn a_subclass_formula_names_its_superclass() {
+        let xml = |tag: &str| {
+            let class = |local: &str| {
+                format!("<Const type=\"http://www.w3.org/2007/rif#iri\">http://ex/{local}</Const>")
+            };
+            format!(
+                "<Document xmlns=\"http://www.w3.org/2007/rif#\"><payload><Group><sentence>\
+                 <Subclass><sub>{}</sub><{tag}>{}</{tag}></Subclass>\
+                 </sentence></Group></payload></Document>",
+                class("Dog"),
+                class("Animal"),
+            )
+        };
+        let doc = import(xml("super").as_bytes()).expect("a RIF document");
+        let class = |local: &str| Term::Iri(format!("http://ex/{local}"));
+        assert_eq!(doc.rules[0].head, [Atom::Subclass { sub: class("Dog"), sup: class("Animal") }]);
+        let refusal = import(xml("sup").as_bytes()).unwrap_err().to_string();
+        assert!(refusal.contains("Subclass missing <super>"), "{refusal}");
+    }
+
+    /// An attribute in another namespace is not the unqualified RIF attribute of that name.
+    #[test]
+    fn a_prefixed_attribute_is_not_read() {
+        let xml = br#"<Document xmlns="http://www.w3.org/2007/rif#" xmlns:x="http://ex/ns#">
+  <payload><Group><sentences>
+    <Frame>
+      <object><Const x:type="http://ex/other" type="http://www.w3.org/2007/rif#iri">http://ex/s</Const></object>
+      <slot>
+        <Const type="http://www.w3.org/2007/rif#iri">http://ex/p</Const>
+        <Const type="http://www.w3.org/2007/rif#iri">http://ex/o</Const>
+      </slot>
+    </Frame>
+  </sentences></Group></payload>
+</Document>"#;
+        let doc = import(xml).expect("a foreign attribute is ignored");
+        let Atom::Frame { obj, .. } = &doc.rules[0].head[0] else { panic!("a frame") };
+        assert_eq!(obj, &Term::Iri("http://ex/s".to_string()));
+    }
+
+    /// `<External>` takes an `<Atom>` or an `<Expr>`, and names any other element it finds.
+    #[test]
+    fn an_external_holds_an_atom_or_an_expression() {
+        let document = |tag: &str| {
+            format!(
+                "<Document xmlns=\"http://www.w3.org/2007/rif#\"><payload><Group><sentences>\
+                 <Forall><declare><Var>x</Var></declare><formula><Implies><if><And>\
+                 <formula><Member><instance><Var>x</Var></instance>\
+                 <class><Const type=\"http://www.w3.org/2007/rif#iri\">http://ex/C</Const></class>\
+                 </Member></formula><formula><External><content><{tag}>\
+                 <op><Const type=\"http://www.w3.org/2007/rif#iri\">\
+                 http://www.w3.org/2007/rif-builtin-predicate#numeric-less-than</Const></op>\
+                 <args ordered=\"yes\"><Var>x</Var><Const \
+                 type=\"http://www.w3.org/2001/XMLSchema#integer\">3</Const></args>\
+                 </{tag}></content></External></formula></And></if><then>\
+                 <Member><instance><Var>x</Var></instance>\
+                 <class><Const type=\"http://www.w3.org/2007/rif#iri\">http://ex/D</Const></class>\
+                 </Member></then></Implies></formula></Forall></sentences></Group></payload></Document>"
+            )
+        };
+        for tag in ["Atom", "Expr"] {
+            let doc = import(document(tag).as_bytes()).unwrap_or_else(|e| panic!("{tag}: {e:?}"));
+            assert!(
+                matches!(&doc.rules[0].body[1], Atom::Builtin { op: Builtin::NumericLessThan, .. }),
+                "{tag}"
+            );
+        }
+        assert!(matches!(
+            import(document("Frame").as_bytes()),
+            Err(ImportError::UnrecognizedElement { tag }) if tag == "Frame"
+        ));
+    }
+
     /// Round-trip: parse minimal XML and verify structural equality with hand-built Document.
     #[test]
     fn test_round_trip_structural_equality() {
@@ -3406,7 +3524,7 @@ mod tests {
     }
 
     /// A term wrapper `<object>` holding TWO term children → rejected (`parse_first_term`).
-    /// Representative of the `<object>/<instance>/<class>/<sub>/<sup>/<left>/<right>` class.
+    /// Representative of the `<object>/<instance>/<class>/<sub>/<super>/<left>/<right>` class.
     #[test]
     fn test_surplus_object_term_rejected() {
         let xml = br#"<Document xmlns="http://www.w3.org/2007/rif#">
@@ -4289,7 +4407,7 @@ mod tests {
         assert_duplicate_wrapper_rejected(dup_class, "<class>");
     }
 
-    /// Parent `<Subclass>` — a duplicate `<sub>` OR a duplicate `<sup>` is rejected.
+    /// Parent `<Subclass>` — a duplicate `<sub>` OR a duplicate `<super>` is rejected.
     #[test]
     fn test_duplicate_subclass_wrappers_rejected() {
         let dup_sub = br#"<Document xmlns="http://www.w3.org/2007/rif#">
@@ -4297,7 +4415,7 @@ mod tests {
     <Subclass>
       <sub><Const type="http://www.w3.org/2007/rif#iri">http://ex/A</Const></sub>
       <sub><Const type="http://www.w3.org/2007/rif#iri">http://ex/A2</Const></sub>
-      <sup><Const type="http://www.w3.org/2007/rif#iri">http://ex/B</Const></sup>
+      <super><Const type="http://www.w3.org/2007/rif#iri">http://ex/B</Const></super>
     </Subclass>
   </sentences></Group></payload>
 </Document>"#;
@@ -4307,12 +4425,12 @@ mod tests {
   <payload><Group><sentences>
     <Subclass>
       <sub><Const type="http://www.w3.org/2007/rif#iri">http://ex/A</Const></sub>
-      <sup><Const type="http://www.w3.org/2007/rif#iri">http://ex/B</Const></sup>
-      <sup><Const type="http://www.w3.org/2007/rif#iri">http://ex/C</Const></sup>
+      <super><Const type="http://www.w3.org/2007/rif#iri">http://ex/B</Const></super>
+      <super><Const type="http://www.w3.org/2007/rif#iri">http://ex/C</Const></super>
     </Subclass>
   </sentences></Group></payload>
 </Document>"#;
-        assert_duplicate_wrapper_rejected(dup_sup, "<sup>");
+        assert_duplicate_wrapper_rejected(dup_sup, "<super>");
     }
 
     /// Parent `<Equal>` (in a rule body) — a duplicate `<left>` OR `<right>` is rejected. The
