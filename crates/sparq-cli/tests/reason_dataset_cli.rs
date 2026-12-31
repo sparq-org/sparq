@@ -111,9 +111,9 @@ fn an_exported_closure_names_the_graph_of_each_triple() {
                 "d.trig",
                 "trig",
                 "rdfs",
-                "out.nq",
                 "--schema-graph",
                 "default",
+                "out.nq",
             ])
             .output()
             .unwrap();
@@ -297,7 +297,14 @@ fn each_graph_is_classified_by_itself() {
             "emitted_subclassof\t0"
         ]
     );
+    assert!(
+        err.contains("3 -> 4 triples (+1 rdfs:subClassOf, +0 rdfs:subPropertyOf)"),
+        "{err}"
+    );
     assert_eq!(dir.lines("out.nq").len(), 4);
+    std::fs::write(dir.0.join("one.trig"), chain.replace(":g {", "{")).unwrap();
+    let (_, out, err) = dir.run(&["classify", "one.trig", "trig"]);
+    assert!(out.starts_with("triples\t6"), "one graph: {out}{err}");
     let args = [
         "reason",
         "c.trig",
@@ -333,6 +340,14 @@ fn a_document_that_can_hold_graphs_but_has_none_reads_as_before() {
     assert!(dir
         .lines("out.nt")
         .contains(&"<tom> <type> <Animal> .".to_owned()));
+
+    // A triple that is stated twice counts among those read, but it is not a new one.
+    let twice = std::fs::read_to_string(dir.0.join("out.nt")).unwrap();
+    let twice = twice.lines().filter(|l| !l.contains("ex/tom> <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <http://ex/Animal>"));
+    let twice: Vec<_> = twice.flat_map(|l| [l, "\n", l, "\n"]).collect();
+    std::fs::write(dir.0.join("twice.nt"), twice.concat()).unwrap();
+    let (_, _, err) = dir.run(&["reason", "twice.nt", "nt", "rdfs", "out.nt"]);
+    assert!(err.contains("4 -> 3 triples (+1 entailed)"), "{err}");
 }
 
 /// The graphs of a store in a directory change only through its log, so they are left alone.

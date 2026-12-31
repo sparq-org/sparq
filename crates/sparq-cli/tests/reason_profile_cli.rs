@@ -4,6 +4,7 @@
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::time::Instant;
 
 const DATA: &str = "\
 <http://ex/p> <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <http://www.w3.org/2002/07/owl#TransitiveProperty> .
@@ -61,6 +62,7 @@ fn reports_the_costliest_rules_and_keeps_the_closure() {
     assert_eq!(code, Some(0));
     assert!(!stderr.contains("rule costs"), "{stderr}");
     // The flag is accepted anywhere, so it does not shift the output path.
+    let started = Instant::now();
     let (code, stdout, stderr) = run(&["reason", "--profile=1", data, "ntriples", "owl", profiled]);
     assert_eq!(code, Some(0), "{stderr}");
     assert_eq!(stdout, "");
@@ -68,7 +70,11 @@ fn reports_the_costliest_rules_and_keeps_the_closure() {
         std::fs::read(plain).unwrap(),
         std::fs::read(profiled).unwrap()
     );
-    assert!(stderr.contains("  round 1: +"), "{stderr}");
+    let rounds: Vec<_> = stderr.lines().filter_map(|l| l.strip_prefix("  round ")).collect();
+    let words: Vec<_> = rounds[0].split([' ', '(']).collect();
+    assert_eq!(words[..2], ["1:", &format!("+{}", words[4])], "{stderr}");
+    // One line a second at most.
+    assert!(rounds.len() as u64 <= 1 + started.elapsed().as_secs(), "{stderr}");
     let rows = rows(&stderr);
     assert_eq!(rows.len(), 2, "one rule and the remainder: {stderr}");
     // Five nodes have ten ordered pairs, four of them asserted.
