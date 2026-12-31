@@ -1,0 +1,14 @@
+{
+ "pr": 8319,
+ "sha": "57d5cd2a284d7b754a7bb6f64c45f60204e6e411",
+ "title": "feat(reason): read a base direction in N3 literals",
+ "message": "",
+ "thread": "cmsg_01SxfworQBfyevnJT75QXMSGC1w4MnhD8pu33AoSaq7Mke",
+ "joined": "2026-12-31T03:49:18.245088+00:00",
+ "hold_from": "2026-12-31T03:49:18.245088+00:00",
+ "reruns": 0,
+ "built_with": "",
+ "fixes_main": "",
+ "note": "",
+ "side_check_ok": ""
+}
