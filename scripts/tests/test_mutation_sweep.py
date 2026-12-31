@@ -49,7 +49,7 @@ class Sweep(unittest.TestCase):
     def test_no_crate_leaves_the_sweep_unnoticed(self):
         # Adding or removing a leg changes these numbers on purpose.
         shards = [row for row in self.matrix["include"] if "shard" in row]
-        self.assertEqual((len(self.matrix["crate"]), len(shards)), (23, 37))
+        self.assertEqual((len(self.matrix["crate"]), len(shards)), (22, 62))
         members = {tomllib.loads(path.read_text(encoding="utf-8"))["package"]["name"]
                    for path in (ROOT / "crates").glob("*/Cargo.toml")}
         self.assertEqual({*self.matrix["crate"], *(r["crate"] for r in self.matrix["include"])}
@@ -66,19 +66,42 @@ class Sweep(unittest.TestCase):
         # 0, 2 and 3 are results: all caught, some missed, some timed out.
         for code, finished in ((0, True), (2, True), (3, True), (1, False), (4, False),
                                (70, False), (137, False)):
-            with self.subTest(code), tempfile.TemporaryDirectory() as folder:
-                cargo = Path(folder, "cargo")
-                cargo.write_text(f"#!/bin/sh\nexit {code}\n", encoding="utf-8")
-                cargo.chmod(0o755)
-                output = Path(folder, "output")
-                subprocess.run(
-                    ["bash", "-euc", self.sweep["run"]], check=True, cwd=folder,
-                    stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
-                    env={**os.environ, "PATH": f"{folder}:{os.environ['PATH']}", "CRATE": "a",
-                         "FEATURES": "", "SHARD": "", "OPT_LEVEL": "",
-                         "GITHUB_OUTPUT": str(output),
-                         "GITHUB_STEP_SUMMARY": str(Path(folder, "summary"))})
-                self.assertIs("finished=true" in output.read_text(encoding="utf-8"), finished)
+            with self.subTest(code):
+                self.assertIs("finished=true" in self.run_sweep(code)["output"], finished)
+
+    def run_sweep(self, code, **settings):
+        """Run the sweep's script with a `cargo` that notes its call and exits with `code`."""
+        with tempfile.TemporaryDirectory() as folder:
+            cargo = Path(folder, "cargo")
+            cargo.write_text('#!/bin/sh\necho "$CARGO_INCREMENTAL|$CARGO_PROFILE_DEV_OPT_LEVEL|$*"'
+                             f' > "{folder}/call"\nexit {code}\n', encoding="utf-8")
+            cargo.chmod(0o755)
+            for name in ("call", "output"):
+                Path(folder, name).touch()
+            subprocess.run(
+                ["bash", "-euc", self.sweep["run"]], check=True, cwd=folder,
+                stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                env={**os.environ, "PATH": f"{folder}:{os.environ['PATH']}",
+                     "CARGO_INCREMENTAL": "0", "CARGO_PROFILE_DEV_OPT_LEVEL": "",
+                     **dict.fromkeys(self.sweep["env"], ""), "CRATE": "a", **settings,
+                     "GITHUB_OUTPUT": f"{folder}/output",
+                     "GITHUB_STEP_SUMMARY": f"{folder}/summary"})
+            return {name: Path(folder, name).read_text(encoding="utf-8")
+                    for name in ("call", "output")}
+
+    def test_the_settings_of_a_leg_reach_the_build(self):
+        plain = self.run_sweep(0)["call"]
+        self.assertTrue(plain.startswith("0||mutants "), plain)
+        self.assertNotIn("--shard", plain)
+        leg = self.run_sweep(0, SHARD="1/20", FEATURES="b,c", OPT_LEVEL="1", INCREMENTAL="1")
+        self.assertTrue(leg["call"].startswith("1|1|mutants "), leg["call"])
+        self.assertIn("--shard 1/20", leg["call"])
+        self.assertIn("--features b,c", leg["call"])
+        self.assertIn("artifact_suffix=-shard-1-20", leg["output"])
+        # A setting that the step does not pass on would do nothing.
+        for row in self.matrix["include"]:
+            for name in set(row) - {"crate", "timeout_minutes"}:
+                self.assertEqual(self.sweep["env"][name.upper()], "${{ matrix.%s }}" % name)
 
     def test_a_mutant_runs_under_a_memory_limit(self):
         # Without the limit, a mutant that allocates without end takes the runner down and the

@@ -535,6 +535,34 @@ mod tests {
         assert_eq!(compare_ids(&d, u1, u2), Ordering::Less);
     }
 
+    /// The kind of every datatype the ranking knows, and `Other` for a lexical form that is
+    /// not one of its datatype.
+    #[test]
+    fn literal_kind_follows_the_datatype_and_the_lexical_form() {
+        let xsd = |local: &str| format!("http://www.w3.org/2001/XMLSchema#{local}");
+        let mut d = Dict::new();
+        for (lexical, datatype, kind) in [
+            ("2024-03-14T10:00:00", "dateTime", LiteralKind::DateTime),
+            ("2024-03-14T10:00:00Z", "dateTimeStamp", LiteralKind::DateTime),
+            ("2024-03-14", "date", LiteralKind::Date),
+            ("true", "boolean", LiteralKind::Boolean),
+            ("1.5", "decimal", LiteralKind::Numeric),
+            ("text", "string", LiteralKind::String),
+            ("2024", "gYear", LiteralKind::Other),
+            // Not in the lexical space of the datatype.
+            ("yesterday", "dateTime", LiteralKind::Other),
+            ("2024-03-14T10:00:00", "dateTimeStamp", LiteralKind::Other),
+            ("yesterday", "date", LiteralKind::Other),
+            ("perhaps", "boolean", LiteralKind::Other),
+            ("1.5", "integer", LiteralKind::Other),
+        ] {
+            let id = lit(&mut d, lexical, &xsd(datatype));
+            let term = IdTerm::new(&d, id);
+            assert_eq!(term.literal_kind(), kind, "{lexical} as {datatype}");
+            assert_eq!(term.as_f64().is_some(), kind == LiteralKind::Numeric, "{lexical}");
+        }
+    }
+
     #[test]
     fn temporal_fraction_order_preserves_exact_instants() {
         let mut dictionary = Dict::new();
