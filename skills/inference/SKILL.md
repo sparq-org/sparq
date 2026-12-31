@@ -1264,6 +1264,10 @@ let closure: Vec<[Term;3]> = g.closure();
 
 **5. Derivation proof (`explain` feature).** Returns ONE witness derivation of a triple from the asserted base; render as text or JSON.
 
+With `sparq-reason-wasm/explain`, pass one target to `Reasoner.why` or `Reasoner.whyN3`.
+Malformed terms and extra facts raise errors. A missing proof returns JSON `null`.
+`why` resolves the terms after inference. The D profile has no proof trees.
+
 ```rust
 // Cargo.toml:  sparq-reason = { version = "0.1", features = ["explain"] }
 use sparq_reason::MaterializedGraph;

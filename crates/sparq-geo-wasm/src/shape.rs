@@ -1,3 +1,4 @@
+use geo::orient::{Direction, Orient};
 use geo::{CoordsIter, Geometry, LineString, Polygon};
 use serde_json::{json, Value};
 use sparq_geo::{
@@ -86,6 +87,7 @@ fn line(l: &LineString) -> Result<Vec<[f64; 2]>, String> {
 }
 
 fn polygon(p: &Polygon) -> Result<Vec<Vec<[f64; 2]>>, String> {
+    let p = p.orient(Direction::Default);
     std::iter::once(p.exterior())
         .chain(p.interiors())
         .map(|ring| {
@@ -262,6 +264,17 @@ mod tests {
     }
 
     #[test]
+    fn geojson_ring_order() {
+        let value = geojson(
+            "POLYGON((0 0,0 4,4 4,4 0,0 0),(1 1,2 1,2 2,1 1))",
+            WKT_LITERAL,
+        )
+        .unwrap();
+        assert_eq!(value["coordinates"][0][1], json!([4.0, 0.0]));
+        assert_eq!(value["coordinates"][1][1], json!([2.0, 2.0]));
+    }
+
+    #[test]
     fn multiple_members_and_holes() {
         let value = geojson("GEOMETRYCOLLECTION(MULTIPOINT((1 2),(2 3)),MULTILINESTRING((0 1,2 3)),MULTIPOLYGON(((0 0,4 0,4 4,0 4,0 0),(1 1,1 2,2 2,1 1))))", WKT_LITERAL).unwrap();
         let members = &value["geometries"];
@@ -330,6 +343,15 @@ mod tests {
         ] {
             assert!(geojson(valid, GML_LITERAL).is_ok(), "{valid}");
         }
+    }
+
+    #[test]
+    fn literal_byte_limit_is_inclusive() {
+        let mut value = String::from("POINT(2 3)");
+        value.push_str(&" ".repeat(1_048_576 - value.len()));
+        assert!(geojson(&value, WKT_LITERAL).is_ok());
+        value.push(' ');
+        assert!(geojson(&value, WKT_LITERAL).unwrap_err().contains("bytes"));
     }
 
     #[test]
