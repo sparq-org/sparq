@@ -24,6 +24,7 @@ from lib.release_files import git, snapshot
 VERSION = re.compile(r"(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)")
 HEADER = re.compile(r"([A-Za-z][\w-]*)(?:\(([^)]+)\))?(!)?:\s+(.+)")
 NOTHING = 3
+FOLDER = "changelog/"
 
 
 class NoChanges(ValueError):
@@ -177,11 +178,16 @@ def reclaim_late_entries(text, tagged, released):
     dropped = {at for _, _, first, end in late for at in range(first, end)}
     body = "\n".join(line for at, line in enumerate(lines) if at not in dropped).strip("\n")
     body = re.sub(r"\n{3,}", "\n\n", body)
-    text = f"{text[: now[0]]}\n{body}\n\n{text[now[1] :]}"
+    return add_pending(f"{text[: now[0]]}\n{body}\n\n{text[now[1] :]}", moved)
 
+
+def add_pending(text, new):
+    """Put (subheading, entry) pairs under Unreleased."""
+    if not new:
+        return text
     start, stop = section(text, "Unreleased")
     pending = text[start:stop].strip("\n")
-    for heading, entry in moved:
+    for heading, entry in new:
         if heading and heading not in pending.splitlines():
             pending = f"{pending}\n\n{heading}\n\n{entry}".lstrip("\n")
             continue
@@ -191,6 +197,23 @@ def reclaim_late_entries(text, tagged, released):
         rest = f"\n\n{pending[cut:]}" if following else ""
         pending = f"{pending[:cut].rstrip()}\n\n{entry}".lstrip("\n") + rest
     return f"{text[:start]}\n{pending}\n\n{text[stop:]}"
+
+
+def own_files(repo, tag, commit):
+    """The entries of changelog/<topic>.md files that the last version does not have.
+
+    A file stays after its release. That it is in the tag says that it was released, so the
+    version commit changes the same files as ever.
+    """
+    then, now = (
+        set(git(repo, "ls-tree", "-z", "--name-only", rev, FOLDER).split("\0")) for rev in (tag, commit)
+    )
+    new = []
+    for name in sorted(now - then):
+        if name.endswith(".md") and name != FOLDER + "README.md":
+            text = git(repo, "show", f"{commit}:{name}").replace("](../", "](")
+            new += [(heading, entry) for heading, entry, _, _ in entries(text.splitlines()) if entry]
+    return new
 
 
 def changelog(text, previous, version, day, changes, packages=None):
@@ -263,6 +286,8 @@ def prepare(repo: Path, commit="HEAD", version=None, day=None) -> Plan:
         target = next_version(inputs.version, changes, version)
         text = (root / "CHANGELOG.md").read_text()
         text = reclaim_late_entries(text, git(repo, "show", f"{tag}:CHANGELOG.md"), tag[1:])
+        known = {entry for _, entry, _, _ in entries(text.splitlines())}
+        text = add_pending(text, [e for e in own_files(repo, tag, base) if e[1] not in known])
         packages = package_plan(text, tag, target, products, changed)
         edited = files.edits(root, inputs, target, packages)
         edited["CHANGELOG.md"] = changelog(text, tag, target, day, changes, packages).encode()

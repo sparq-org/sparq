@@ -162,6 +162,23 @@ class PrepareTests(Repository):
         self.assertIn("## [0.4.8] - 2020-01-01\n\nHistory.\n\n[Unreleased]", log)
         self.assertEqual(log.count("landed after the tag"), 1)
 
+    def test_entries_in_files_of_their_own_are_released_once(self):
+        self.commit("docs: old entry", **{"changelog/old.md": "### Added\n\n- old\n", "changelog/README.md": "x"})
+        self.git("tag", "-f", "v0.4.8")
+        entry = "### Fixed\n\n- a crash,\n  see [this](../docs/x.md)\n- both\n\n### Added\n\n- a flag\n"
+        text = (self.repo / "CHANGELOG.md").read_text().replace(HAND, HAND + "- both\n\n")
+        self.commit("fix: new (#43)", **{
+            "crates/server/src/lib.rs": "new", "changelog/new.md": entry, "CHANGELOG.md": text,
+            "changelog/README.md": "### Added\n\n- not an entry\n"})
+        code, _, err = self.cli("--date", "2024-02-29")
+        self.assertEqual(code, 0, err)
+        log = (self.repo / "CHANGELOG.md").read_text()
+        self.assertIn("## [0.4.9] - 2024-02-29\n" + HAND.rstrip("\n") + "\n\n- both\n\n- a flag\n\n"
+                      "### Fixed\n\n- a crash,\n  see [this](docs/x.md)\n\n### Merged changes", log)
+        self.assertNotIn("old", log)
+        self.assertNotIn("not an entry", log)
+        self.assertEqual(self.git("status", "--porcelain", "changelog"), "", "the files stay")
+
     def test_private_breaking_and_untagged_version_use_the_workspace_floor(self):
         self.commit("fix(server)!: private implementation", **{"crates/server/src/lib.rs": "changed"})
         plan = prepare.prepare(self.repo)

@@ -336,6 +336,10 @@ jobs:
           # needs: scripts/tests/test_rust_toolchains.py
           python3 scripts/tests/test_rust_toolchains.py
 
+          # The command that merges main into a branch, and the changelog entries in files of their own.
+          # needs: tools changelog/**
+          python3 scripts/tests/test_update_branch.py
+
           # SUITES OF THE CI SCRIPTS, which read only scripts, workflows and their settings.
           # needs: tools
           python3 scripts/tests/test_release_workflows.py

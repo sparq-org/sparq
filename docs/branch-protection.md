@@ -86,6 +86,19 @@ an automatic rerun resets the deadline.
 Failed checks, drafts, moved heads and conflicts with main release their turns.
 Entries expire after 12 hours without a new reviewed head or automatic rerun.
 
+**Conflicts with main.** Run `python3 scripts/merge/update_branch.py <checkout>` from a current
+main. It merges main into the branch of the pull request and commits that if nothing is left to
+decide. It takes away two conflicts that come from the way things merge here:
+
+- The branch was built on another pull request, which has merged since. Its squash is a new commit,
+  so Git would take the same change for two different ones. The command tells Git what the branch
+  has of it.
+- The branch adds an entry to `CHANGELOG.md`, where many others add one at the same place. The entry
+  moves to a file of its own in [`changelog/`](../changelog/README.md).
+
+Other conflicts stay in the files with the usual markers. It never pushes: run the tests of what the
+merge touches first, and push once.
+
 A green check is stale when `main` has since changed one of these:
 
 - A crate that the PR changes too. The queue then repeats `ci-fast` and leaves the

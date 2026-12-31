@@ -520,6 +520,11 @@ safe = true
 pattern = "docs/**"
 safe = true
 
+# One file for each changelog entry. Only the release preparation reads them.
+[[map]]
+pattern = "changelog/**"
+safe = true
+
 # The marketing/explanatory website (Next.js). Owns its own CI lane (pages.yml).
 # EXCEPTIONS (first-match-wins): the site/ paths attributed to crates above are
 # matched before this entry; NO Rust crate reads any other part of site/ (the

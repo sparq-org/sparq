@@ -293,7 +293,11 @@ python3 scripts/release_prepare.py --pin "$out/pin.json"
 
 ## 2. Changelog
 
-Keep hand-written notes under `## [Unreleased]`. Preparation moves them intact
+A pull request puts its entry into a file of its own in
+[`changelog/`](../changelog/README.md). Preparation copies the entries of the files
+that the last tag does not have under `## [Unreleased]`. The files stay, so the
+version commit still changes existing files only. A file can be deleted once a tag has
+it. Notes under `## [Unreleased]` still count too. Preparation moves them all intact
 under the dated version heading, appends merged changes with breaking entries
 first and updates compare links. Manual PRs should preserve the same structure.
 The version entries below are historical records.

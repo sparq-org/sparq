@@ -1130,6 +1130,7 @@ class GitBoundary(Repository):
             "package-lock.json",
             "docs/package.json",
             "CHANGELOG.md",
+            "changelog/topic.md",
             "rust-toolchain.toml",
             "scripts/release_prepare.py",
             "scripts/lib/release_cargo.py",

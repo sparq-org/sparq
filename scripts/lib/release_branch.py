@@ -16,7 +16,7 @@ from datetime import datetime, timezone
 from pathlib import Path, PurePosixPath
 
 from ci_exact_evaluator_paths import relevant_path
-from release_prepare import NoChanges, Plan, git, prepare, semver
+from release_prepare import FOLDER, NoChanges, Plan, git, prepare, semver
 
 from lib.release_files import DELTA, PIN, checked_pin
 
@@ -58,6 +58,7 @@ def refresh_input(path: str) -> bool:
     return (
         (relevant_path(path) and p.suffix.lower() != ".md")
         or path in {"CHANGELOG.md", DELTA, PIN}
+        or path.startswith(FOLDER)
         or p.name in ALLOWED_NAMES
         or p.name.endswith(".lock")
         or p.name in {"npm-shrinkwrap.json", "pnpm-lock.yaml", "release-plz.toml", "Nargo.toml"}

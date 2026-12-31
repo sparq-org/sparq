@@ -61,6 +61,8 @@ REFRESH = "A re-run tests main as it is now"
 # The two checks, and the name of the one job of each.
 FAST, DOCS = "ci-fast", "docs-quality"
 JOBS = {FAST: "ci-fast", DOCS: "docs-quality quick-gates"}
+CONFLICT = ("conflicts with main: run scripts/merge/update_branch.py of main in its checkout, "
+            "resolve what is left and get the new head reviewed")
 # What the script tests read. In docs/ or CHANGELOG.md nearly every pull request would repeat.
 TOOLING = ("scripts/", ".github/", "ci/", ".config/")
 AFTER_MAIN = (" If main caused it and main is fixed, re-run the failed job, "
@@ -937,11 +939,11 @@ class Queue:
             e["note"] = reason
             return "stuck"
         if pull.get("mergeable_state") == "dirty":
-            e["note"] = "conflicts with main, resolve it and get the new head reviewed"
+            e["note"] = CONFLICT
             return "stuck"
         after = facts.after()
         if after is None:
-            e["note"] = "conflicts with main, resolve it and get the new head reviewed"
+            e["note"] = CONFLICT
             return "stuck"
         self.reserve(pr, sha, facts.files())
         self.after[pr] = after
