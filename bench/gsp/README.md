@@ -8,10 +8,11 @@ any non-loopback URL — no bypass flag). Registered as `gsp-bench` in
 [`bench/serve-throughput`](../serve-throughput/) (loopback HTTP regime) +
 [`bench/pss-update-set`](../pss-update-set/) (the LDP-CRUD shapes).
 
-## The invariant: round-trip content agreement BEFORE timing
+## Round-trip content agreement before reporting timings
 
-Per workload and per engine, a HARD correctness gate runs first; a red gate
-skips that engine's timing and fails the run (exit ≠ 0):
+The size sweep checks agreement before measuring. CRUD and PATCH collect
+latencies during replay and report them only after checking final state.
+A failed check withholds that workload's timings and fails the run.
 
 - **size-sweep** — PUT a deterministic, bnode-free, ASCII-only N-Triples payload
   (default 1 KB → 10 MB), GET it back as `application/n-triples`, and require
@@ -70,6 +71,7 @@ see `scripts/fuseki-same-box.sh` / `scripts/oxigraph-serve-same-box.sh` for the
 pinned engine recipes):
 
 ```sh
+mkdir -p bench/competitor-results
 GSP_FUSEKI_URL=http://127.0.0.1:3030/ds \
 GSP_OXIGRAPH_URL=http://127.0.0.1:7878 \
 GSP_CSS_URL=http://127.0.0.1:3000 \
@@ -77,7 +79,12 @@ GSP_JSON_OUT=bench/competitor-results/gsp-$(date -u +%Y%m%dT%H%M%SZ).json \
 bash bench/gsp/run.sh
 ```
 
-Tunables: `SPARQ_SERVER_BIN`, `GSP_PORT` (7033), `GSP_ITERS`, `GSP_SIZES`,
+Set `GSP_JSON_OUT` to save JSON. The full run uses 10 iterations per size,
+200 CRUD operations and 120 patches per dialect. Smoke defaults to 3 iterations,
+24 CRUD operations and 12 patches. `GSP_ITERS` affects only the size sweep.
+
+Tunables include `SPARQ_SERVER_BIN`, `GSP_PORT` (7033),
+`GSP_READY_TIMEOUT` (60 seconds), `GSP_ITERS`, `GSP_SIZES`,
 `GSP_PATCH_OPS`, `GSP_N3_PATCH` (1 = run sparq with the opt-in `text/n3`
 N3-Patch dialect enabled; needs a `--features n3-patch` build — on a stock
 build the env var is ignored and the row honestly reads n/a),

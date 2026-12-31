@@ -32,7 +32,7 @@ use rustc_hash::{FxHashMap, FxHashSet};
 /// A subject/object node reduced to the only two shapes TBox extraction cares about: a named
 /// IRI or a blank node (literals are neither). `from_subject`/`from_object` normalise the two
 /// distinct oxrdf position types (`NamedOrBlankNode` subject, `Term` object) into this.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 enum NodeKind {
     Iri(String),
     Blank(String),
@@ -108,6 +108,18 @@ const OWL_LEGAL_DECL_TYPES: &[&str] = &[
 // Declarations can follow their uses. A logical declaration takes precedence.
 fn property_declarations(triples: &[Triple]) -> (FxHashSet<&str>, FxHashSet<&str>) {
     let mut annotations = FxHashSet::default();
+    // OWL's built-in annotation properties need no declaration.
+    annotations.extend([
+        "http://www.w3.org/2000/01/rdf-schema#label",
+        "http://www.w3.org/2000/01/rdf-schema#comment",
+        "http://www.w3.org/2000/01/rdf-schema#seeAlso",
+        "http://www.w3.org/2000/01/rdf-schema#isDefinedBy",
+        "http://www.w3.org/2002/07/owl#deprecated",
+        "http://www.w3.org/2002/07/owl#versionInfo",
+        "http://www.w3.org/2002/07/owl#priorVersion",
+        "http://www.w3.org/2002/07/owl#backwardCompatibleWith",
+        "http://www.w3.org/2002/07/owl#incompatibleWith",
+    ]);
     let mut logical = FxHashSet::default();
     for t in triples {
         if t.predicate.as_str() != rdf_type_str() {
@@ -524,7 +536,9 @@ impl TBox {
                                 // The type of a class expression. Each axiom that uses the
                                 // expression decides whether it is captured. A named
                                 // restriction is never read, so it stays unrecognised.
-                            } else if !OWL_LEGAL_DECL_TYPES.contains(&local) {
+                            } else if !OWL_LEGAL_DECL_TYPES.contains(&local)
+                                && !matches!(local, "Thing" | "Nothing")
+                            {
                                 // Unknown owl: object in rdf:type: count as unrecognised.
                                 tbox.unrecognised_schema += 1;
                             }
@@ -792,7 +806,7 @@ fn index_restrictions(triples: &[Triple]) -> Restrictions<'_> {
 /// `_:bn owl:complementOf B`, i.e. the anonymous class expression `¬B`, keyed by blank-node id.
 ///
 /// Only nodes that (a) are the object of some `rdfs:subClassOf` triple, (b) carry EXACTLY ONE
-/// `owl:complementOf` triple with a non-literal object, and (c) carry NO restriction predicate
+/// distinct non-literal `owl:complementOf` object, and (c) carry NO restriction predicate
 /// are indexed. Everything else — a NAMED-subject `owl:complementOf` (the biconditional
 /// `A ≡ ¬B`), an orphan complement node asserting no axiom, an ambiguous multi-complement node,
 /// and a malformed complement-and-restriction node — is deliberately left OUT, so its
@@ -822,9 +836,10 @@ fn index_complements(triples: &[Triple]) -> FxHashMap<String, NodeKind> {
             let s = s.as_str().to_string();
             match NodeKind::from_object(&t.object) {
                 Some(n) => {
-                    if candidate.insert(s.clone(), n).is_some() {
-                        // A second owl:complementOf on the same node: ambiguous, not OWL 2 DL.
+                    if candidate.get(&s).is_some_and(|prev| prev != &n) {
                         poisoned.insert(s);
+                    } else {
+                        candidate.insert(s, n);
                     }
                 }
                 // A literal complement filler is not a class expression.

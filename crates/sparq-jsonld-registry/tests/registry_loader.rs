@@ -85,7 +85,7 @@ fn schema_context_expands_fully_offline() {
 
     let expanded = expand(&input, &JsonLdOptions::default(), &RegistryLoader::new()).unwrap();
     let expected = Json::parse(
-        r#"[{"@type":["https://schema.org/Person"],"https://schema.org/name":[{"@value":"Ada"}]}]"#,
+        r#"[{"@type":["http://schema.org/Person"],"http://schema.org/name":[{"@value":"Ada"}]}]"#,
     )
     .unwrap();
     assert_eq!(expanded, expected);

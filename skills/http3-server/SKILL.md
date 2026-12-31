@@ -86,6 +86,9 @@ connections are unaffected. The bridge clones the
 router per connection and request, streams request and response bodies, and inserts the Quinn peer
 address as `axum::extract::ConnectInfo<SocketAddr>`.
 That extension is load-bearing for request policies keyed by the remote socket address.
+The bridge forwards body trailers in both directions. It removes connection-specific
+fields from responses and resets streams with connection-specific request headers.
+The only allowed request `TE` value is `trailers`.
 Protocol failures are isolated to their connection or stream; resolving the shutdown
 future closes the endpoint and waits for its QUIC connections to drain.
 
@@ -123,8 +126,8 @@ When both TLS paths are configured, the binary binds QUIC/UDP to the same resolv
 `[h2, http/1.1]`; a clone used only by Quinn advertises the exact `h3` token. Every
 QUIC request receives peer `ConnectInfo`, so the pre-crypto per-IP rate limiter does
 not fail open to the ordinary auth stack. With no TLS configuration, enabling the
-Cargo feature does not create a QUIC listener. WebSocket notifications continue over
-HTTP/1.1 or HTTP/2 because RFC 9220 extended CONNECT is outside this integration.
+Cargo feature does not create a QUIC listener. Use HTTP/1.1 for WebSocket notifications.
+The receive route uses a GET upgrade. HTTP/3 extended CONNECT is outside this integration.
 
 ## Boundaries
 

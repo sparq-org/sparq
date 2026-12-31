@@ -454,7 +454,7 @@ The value lane binds the FILTER operand through the committed value handle of th
 | double | `filter_f64_d2` | 17,416 | `filter_value_dl_f64` | 4,502 | 3.8685× |
 | decimal | `filter_decimal_i3_f2` | 17,416 | `filter_value_dl_decimal` | 3,070 | 5.6730× |
 
-> The dual-leaf host-leaf encoding is **not yet implemented** and the resolver is not wired into `verify_manifest`. This is a circuit-size comparison of two designs, not a claim that the value lane is usable end to end today.
+> The value lane needs credentials that commit a value handle: the `dual-leaf-v2` method, behind the `dual-leaf` feature, which is off by default. This compares circuit sizes. It says nothing about the cost or the availability of a whole proof.
 
 ## Related work — cited, never re-measured
 
