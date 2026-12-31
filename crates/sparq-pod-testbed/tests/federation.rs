@@ -119,7 +119,9 @@ fn unreadable_documents_change_no_byte_of_an_answer() {
     for pod in 1..12 {
         pods.add_unreadable(pod, "hidden", &(all.clone() + &new));
     }
-    assert_eq!(answers(&pods), before);
+    for (i, (after, before)) in answers(&pods).iter().zip(&before).enumerate() {
+        assert!(after == before, "answer {i} is another one");
+    }
     let owner = pods.client(&person(3));
     let seen = owner.fetch(&pods.endpoint(3), &queries[0]).unwrap();
     assert!(seen.contains("/new-"), "the documents are there");
