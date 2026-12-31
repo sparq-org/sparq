@@ -5,74 +5,16 @@ use std::collections::BTreeSet;
 
 use oxrdf::{BlankNode, Literal, NamedNode, Term, Triple};
 use sparq_zk::commit::commit_triples;
-use sparq_zk::field::Fr;
 use sparq_zk::nullifier::{epoch, nullifier};
 use sparq_zk::sig::{PublicKey, SecretKey};
 use sparq_zk_compose::manifest::StatusListSnapshot;
 use sparq_zk_compose::verifier::{InMemorySeenNonces, SeenNonces, VerifierNonce};
 use sparq_zk_unlinkable::{
-    admit, inputs, public_inputs, Credential, Error, Place, Policy, Refusal, Request, FACTS,
+    admit, inputs, public_inputs, Credential, Error, Policy, Refusal, Request, FACTS,
 };
 
-fn iri(name: &str) -> NamedNode {
-    NamedNode::new_unchecked(format!("https://example.org/{name}"))
-}
-
-fn n(number: u64) -> Fr {
-    Fr::from(number)
-}
-
-fn issuer() -> SecretKey {
-    SecretKey::from_seed(1)
-}
-
-fn holder() -> SecretKey {
-    SecretKey::from_seed(2)
-}
-
-fn list(name: &str, version: u64) -> StatusListSnapshot {
-    let mut bits = vec![0; 128];
-    bits[0] = 0b1000; // place 3 is revoked
-    StatusListSnapshot {
-        status_list: format!("https://example.org/lists/{name}"),
-        version,
-        bits,
-    }
-}
-
-fn place(name: &str, version: u64, index: u64) -> Place {
-    Place {
-        list: list(name, version).status_list,
-        version,
-        index,
-        list_blinding: n(8),
-        index_blinding: n(9),
-    }
-}
-
-/// Two people, so that a claim can be true of one and not of the other.
-fn facts() -> Vec<Triple> {
-    vec![
-        Triple::new(iri("alice"), iri("ageOver"), Literal::from(18)),
-        Triple::new(iri("alice"), iri("livesIn"), iri("Oxford")),
-        Triple::new(iri("bob"), iri("ageOver"), Literal::from(65)),
-        Triple::new(iri("bob"), iri("livesIn"), iri("Leeds")),
-    ]
-}
-
-fn credential_at(place: Place) -> Credential {
-    let graph = commit_triples(&facts(), n(7)).unwrap();
-    Credential::issue(&issuer(), graph, &holder().public_key(), place).unwrap()
-}
-
-fn credential() -> Credential {
-    credential_at(place("a", 3, 5))
-}
-
-fn policy() -> Policy {
-    let issuers = [SecretKey::from_seed(4).public_key(), issuer().public_key()];
-    Policy::new(&issuers, &[list("b", 3), list("a", 3), list("a", 1)], 2).unwrap()
-}
+mod people;
+use people::*;
 
 fn request(claims: Vec<(NamedNode, Term)>) -> Request {
     Request {
@@ -80,10 +22,6 @@ fn request(claims: Vec<(NamedNode, Term)>) -> Request {
         epoch: epoch("https://shop.example", "2027-01-31"),
         claims,
     }
-}
-
-fn adult() -> (NamedNode, Term) {
-    (iri("ageOver"), Literal::from(18).into())
 }
 
 fn error(credential: &Credential, holder: &SecretKey, policy: &Policy) -> Error {
@@ -337,6 +275,11 @@ fn every_refusal_says_why() {
         Error::List,
         Error::Version,
         Error::Revoked,
+        Error::Delegation,
+        Error::AnotherDelegate,
+        Error::AnotherVerifier,
+        Error::Ended,
+        Error::NotAllowed("a name".into()),
     ];
     let refusals = [Refusal::Challenge, Refusal::Proof, Refusal::SecondVisit];
     let texts: BTreeSet<String> = errors.iter().map(ToString::to_string).collect();

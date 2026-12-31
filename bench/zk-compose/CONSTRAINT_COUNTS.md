@@ -500,6 +500,14 @@ c claims from a hidden credential of n facts: issuer, holder, revocation and one
 | --- | --- | --- |
 | `unlinkable_claims_n16_c4_i4_d10_a4` | n=16, c=4, i=4, d=10, a=4 | 35,045 |
 
+### `unlinkable_delegated`
+
+The same claims, shown by a hidden delegate under the terms that the hidden holder signed.
+
+| member | parameters | `circuit_size` |
+| --- | --- | --- |
+| `unlinkable_delegated_n16_c4_i4_d10_a4` | n=16, c=4, i=4, d=10, a=4 | 55,413 |
+
 ### `revoke_unset`
 
 Revocation non-membership against a depth-d status structure.
@@ -571,4 +579,4 @@ bench/zk-compose/scripts/constraint_pack.py --write
 bench/zk-compose/scripts/constraint_pack.py --check
 ```
 
-Coverage: 96 of 96 snapshot members across 31 families, 93 single-parameter scaling pairs, 3 invariance facts. The generator **fails** on a snapshot member it cannot classify, so a new circuit family cannot silently drop out of this evaluation.
+Coverage: 97 of 97 snapshot members across 32 families, 93 single-parameter scaling pairs, 3 invariance facts. The generator **fails** on a snapshot member it cannot classify, so a new circuit family cannot silently drop out of this evaluation.

@@ -3237,7 +3237,7 @@ mod tests {
     /// Every `ZKSIG_*` domain tag in this crate, with the ASCII label its value
     /// spells. `sig_domain_tags_are_pinned_and_pairwise_distinct` checks the
     /// table; a tag added to the crate belongs here too.
-    const ALL_SIG_DOMAIN_TAGS: [(&str, u64, &[u8; 8]); 24] = [
+    const ALL_SIG_DOMAIN_TAGS: [(&str, u64, &[u8; 8]); 27] = [
         ("COMMITMENT", SIG_DOMAIN_COMMITMENT, b"ZKSIG_C1"),
         ("COMMITMENT_SALT", SIG_DOMAIN_COMMITMENT_SALT, b"ZKSIG_C2"),
         ("COMMITMENT_STATUS", SIG_DOMAIN_COMMITMENT_STATUS, b"ZKSIG_C3"),
@@ -3262,6 +3262,9 @@ mod tests {
         ("CHALLENGE", SIG_DOMAIN_CHALLENGE, b"ZKSIG_CH"),
         ("NULLIFIER", crate::nullifier::DOMAIN_NULLIFIER, b"ZKSIG_NF"),
         ("EPOCH", crate::nullifier::DOMAIN_EPOCH, b"ZKSIG_NE"),
+        ("CREDENTIAL", crate::nullifier::DOMAIN_CREDENTIAL, b"ZKSIG_NC"),
+        ("DELEGATION", crate::delegation::DOMAIN_DELEGATION, b"ZKSIG_DG"),
+        ("VERIFIER", crate::delegation::DOMAIN_VERIFIER, b"ZKSIG_VN"),
     ];
 
     /// Every domain tag is pairwise distinct, and each one's exact value is

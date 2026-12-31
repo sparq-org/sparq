@@ -408,7 +408,7 @@
     },
     "sparq-zk-unlinkable": {
       "had_integration_dir": true,
-      "min_tests": 10
+      "min_tests": 19
     },
     "sparq-zkrdf": {
       "had_integration_dir": true,

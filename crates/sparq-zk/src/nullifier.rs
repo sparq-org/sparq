@@ -25,6 +25,7 @@ use crate::sig::{in_circuit_holder_witness, SecretKey};
 
 pub(crate) const DOMAIN_NULLIFIER: u64 = 0x5a4b_5349_475f_4e46; // "ZKSIG_NF"
 pub(crate) const DOMAIN_EPOCH: u64 = 0x5a4b_5349_475f_4e45; // "ZKSIG_NE"
+pub(crate) const DOMAIN_CREDENTIAL: u64 = 0x5a4b_5349_475f_4e43; // "ZKSIG_NC"
 
 /// The public input `epoch`: which verifier, and which period.
 ///
@@ -50,6 +51,16 @@ pub fn nullifier(holder: &SecretKey, epoch: &Fr) -> Option<Fr> {
         secret,
         *epoch,
     ]))
+}
+
+/// The number that a credential has in this epoch, for the circuit `unlinkable_delegated_*`:
+/// `Poseidon2([ZKSIG_NC, credential, epoch])`. `credential` is the message that the issuer
+/// signed.
+///
+/// A delegate doesn't know the secret of the holder, so [`nullifier`] is not for them. The
+/// issuer and everybody else who knows the credential can compute this number.
+pub fn credential_nullifier(credential: &Fr, epoch: &Fr) -> Fr {
+    poseidon2::hash(&[Fr::from(DOMAIN_CREDENTIAL), *credential, *epoch])
 }
 
 #[cfg(test)]
@@ -101,5 +112,23 @@ mod tests {
             field_to_hex(&number),
             "0x0e13756d86ae23e50c11cab5faeaa3a56ac043e8f10af8b2664d962edf6ea24d"
         );
+    }
+    #[test]
+    fn a_credential_has_one_number_per_period() {
+        let day = epoch("https://shop.example", "2027-01-31");
+        let first = credential_nullifier(&Fr::from(5u64), &day);
+        assert_ne!(first, credential_nullifier(&Fr::from(6u64), &day));
+        assert_ne!(
+            first,
+            credential_nullifier(
+                &Fr::from(5u64),
+                &epoch("https://shop.example", "2027-02-01")
+            )
+        );
+        // The number of a holder is made of two fields in the same way, under another tag.
+        let digest = [DOMAIN_NULLIFIER, DOMAIN_CREDENTIAL]
+            .map(|tag| poseidon2::hash(&[Fr::from(tag), Fr::from(5u64), day]));
+        assert_ne!(digest[0], first);
+        assert_eq!(digest[1], first);
     }
 }

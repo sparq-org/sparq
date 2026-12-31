@@ -89,6 +89,11 @@ pub mod nullifier;
 pub mod unlinkable;
 mod unlinkable_example;
 
+// The same, shown by somebody whom the holder has asked to (#2945). Opt-in, research-stage, not
+// externally audited (sq-qhy4).
+pub mod delegated;
+mod delegated_example;
+
 mod tests;
 mod result_tests;
 

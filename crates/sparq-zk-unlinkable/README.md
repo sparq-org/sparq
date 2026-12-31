@@ -21,6 +21,21 @@ admit(&policy, &request, nullifier, &challenges, &visits, |public| /* `bb verify
 The documentation of the crate has a complete example, and says what a verifier can still
 learn. `crates/sparq-zk-compose/tests/unlinkable_claims.rs` makes real proofs.
 
+## Somebody else shows the claims
+
+The module `delegated` is for a program that acts for the holder. The holder signs which key
+may show the credential, to which verifier, until when, and which predicates:
+
+```rust
+let delegation = Delegation::sign(&credential, &holder, &program.public_key(), terms)?; // once
+let made = delegated::inputs(&credential, &delegation, &program, &policy, &request)?;
+```
+
+The verifier learns that some holder allowed this visit, but not which holder or which
+program. The circuit is `unlinkable_delegated_n16_c4_i4_d10_a4`. A credential has one visit per
+period, however many delegates it has, and the issuer and the delegates can recognise its
+number.
+
 Room: 16 facts in a credential, 4 claims, 16 issuers, 16 status lists with 1,024 places each.
 
 The circuit is a prototype. It is **not externally audited** (sq-qhy4), and nothing in this

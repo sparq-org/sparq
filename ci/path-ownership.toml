@@ -243,10 +243,14 @@ crates = ["sparq-zk"]
 pattern = "zk/compose/compose_core/src/hashes.nr"
 crates = ["sparq-zk"]
 
-# The example for the tests of `unlinkable.nr`, compared with a new one by
+# The examples for the tests of `unlinkable.nr` and `delegated.nr`, compared with new ones by
 # crates/sparq-zk-unlinkable/tests/noir_example.rs.
 [[map]]
 pattern = "zk/compose/compose_core/src/unlinkable_example.nr"
+crates = ["sparq-zk-unlinkable"]
+
+[[map]]
+pattern = "zk/compose/compose_core/src/delegated_example.nr"
 crates = ["sparq-zk-unlinkable"]
 
 # The hash-based signature test vectors, read by sparq-zk's

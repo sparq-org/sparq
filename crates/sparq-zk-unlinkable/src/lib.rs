@@ -47,6 +47,9 @@
 //! assert_eq!(visit(&request), Err(Refusal::Challenge));
 //! ```
 //!
+//! With [`delegated`], somebody else can show the claims for the holder, such as a program that
+//! orders something for them. The verifier learns that the holder allowed it, and nothing else.
+//!
 //! # What a verifier can still learn
 //! - The claims. A claim that few holders have gives them away, so ask for little.
 //! - The policy says which issuers and lists it can be. A verifier with a list of one issuer
@@ -71,8 +74,8 @@ use sparq_zk::nullifier::nullifier;
 use sparq_zk::sig::{
     self, commitment_message_with_holder_and_scheme, holder_key_digest, in_circuit_holder_witness,
     in_circuit_witness, scheme_iri_to_field, signature_from_hex, status_index_commitment,
-    status_list_id_to_field, status_ref_commitment, status_ref_fully_committed_digest, PublicKey,
-    SecretKey,
+    status_list_id_to_field, status_ref_commitment, status_ref_fully_committed_digest,
+    InCircuitSchnorrWitness, PublicKey, SecretKey,
 };
 use sparq_zk_compose::issuer::{key_membership_witness_sparse, key_set_root_sparse};
 use sparq_zk_compose::manifest::StatusListSnapshot;
@@ -80,6 +83,8 @@ use sparq_zk_compose::revocation::{
     accepted_set_root, hidden_ref_witness, merkle_root, AcceptedStatusEntry,
 };
 use sparq_zk_compose::verifier::{SeenNonces, VerifierNonce};
+
+pub mod delegated;
 
 /// The package in `zk/compose`.
 pub const PROGRAM: &str = "unlinkable_claims_n16_c4_i4_d10_a4";
@@ -126,6 +131,16 @@ pub enum Error {
     Version,
     /// The credential is revoked.
     Revoked,
+    /// The holder did not sign this delegation of this credential.
+    Delegation,
+    /// The delegation is for another key.
+    AnotherDelegate,
+    /// The delegation is for another verifier.
+    AnotherVerifier,
+    /// The delegation has ended.
+    Ended,
+    /// The delegation does not allow a claim with this predicate.
+    NotAllowed(String),
 }
 
 impl fmt::Display for Error {
@@ -144,6 +159,13 @@ impl fmt::Display for Error {
             Error::List => "the policy does not accept the status list in this version",
             Error::Version => "the status list is older than the policy allows",
             Error::Revoked => "the credential is revoked",
+            Error::Delegation => "the holder did not sign this delegation",
+            Error::AnotherDelegate => "the delegation is for another key",
+            Error::AnotherVerifier => "the delegation is for another verifier",
+            Error::Ended => "the delegation has ended",
+            Error::NotAllowed(claim) => {
+                return write!(f, "the delegation does not allow claims with {claim}")
+            }
         })
     }
 }
@@ -296,26 +318,24 @@ pub struct Request {
     pub claims: Vec<(NamedNode, Term)>,
 }
 
-impl Request {
-    /// The claims as the circuit sees them. The last one fills the rest of the places.
-    fn encoded(&self) -> Result<[[Fr; 2]; CLAIMS], Error> {
-        at_most("claims", self.claims.len(), CLAIMS)?;
-        let mut encoded = Vec::with_capacity(CLAIMS);
-        for (predicate, object) in &self.claims {
-            // The salt is only for blank nodes. A verifier can't know the one of the holder,
-            // so no claim can name a blank node.
-            if matches!(object, Term::BlankNode(_)) {
-                return Err(Error::Term(object.to_string()));
-            }
-            encoded.push([
-                encode(&predicate.clone().into(), &Fr::from(0u64))?,
-                encode(object, &Fr::from(0u64))?,
-            ]);
+/// The claims as the circuits see them. The last one fills the rest of the places.
+fn encoded(claims: &[(NamedNode, Term)]) -> Result<[[Fr; 2]; CLAIMS], Error> {
+    at_most("claims", claims.len(), CLAIMS)?;
+    let mut encoded = Vec::with_capacity(CLAIMS);
+    for (predicate, object) in claims {
+        // The salt is only for blank nodes. A verifier can't know the one of the holder,
+        // so no claim can name a blank node.
+        if matches!(object, Term::BlankNode(_)) {
+            return Err(Error::Term(object.to_string()));
         }
-        let last = *encoded.last().ok_or(Error::NoClaims)?;
-        encoded.resize(CLAIMS, last);
-        Ok(encoded.try_into().expect("resized to this length"))
+        encoded.push([
+            encode(&predicate.clone().into(), &Fr::from(0u64))?,
+            encode(object, &Fr::from(0u64))?,
+        ]);
     }
+    let last = *encoded.last().ok_or(Error::NoClaims)?;
+    encoded.resize(CLAIMS, last);
+    Ok(encoded.try_into().expect("resized to this length"))
 }
 
 /// Everything that `nargo` and `bb` need for one proof of [`PROGRAM`].
@@ -344,48 +364,7 @@ pub fn inputs(
     if holder_key_digest(&holder.public_key()).map_err(|_| Error::HolderKey)? != credential.holder {
         return Err(Error::AnotherHolder);
     }
-
-    let message = credential.message();
-    let signature = signature_from_hex(&credential.signature)
-        .filter(|signature| sig::verify(&credential.issuer, &message, signature))
-        .ok_or(Error::Signature)?;
-    let signature =
-        in_circuit_witness(&credential.issuer, &message, &signature).ok_or(Error::Signature)?;
-    let place_of_issuer = policy
-        .issuers
-        .iter()
-        .position(|key| *key == credential.issuer)
-        .ok_or(Error::Issuer)? as u64;
-    let path_of_issuer =
-        key_membership_witness_sparse(&policy.issuers, ISSUERS_DEPTH, place_of_issuer)
-            .ok_or(Error::Issuer)?;
-
-    let claims = request.encoded()?;
-    let triples = rows(&credential.graph)?;
-    let subject = triples
-        .iter()
-        .map(|triple| triple[0])
-        .find(|&subject| {
-            claims
-                .iter()
-                .all(|&[predicate, object]| triples.contains(&[subject, predicate, object]))
-        })
-        .ok_or(Error::Claims)?;
-
-    let place = &credential.place;
-    if place.version < policy.min_version {
-        return Err(Error::Version);
-    }
-    let list = policy
-        .lists
-        .iter()
-        .find(|list| list.status_list == place.list && list.version == place.version)
-        .ok_or(Error::List)?;
-    let status = hidden_ref_witness(&policy.entries, LISTS_DEPTH, list, LIST_DEPTH, place.index)
-        .ok_or(Error::List)?;
-    if status.merkle.bit != Fr::from(0u64) {
-        return Err(Error::Revoked);
-    }
+    let claims = encoded(&request.claims)?;
 
     let mut toml = Toml::default();
     toml.field("challenge", &request.challenge);
@@ -393,44 +372,8 @@ pub fn inputs(
     toml.field("nullifier", &nullifier);
     toml.rows("claims", &claims);
     toml.field("hsk", &secret.hsk);
-    toml.table("policy");
-    toml.field("key_set_root", &policy.issuers_root);
-    toml.field("accepted_set_root", &policy.lists_root);
-    toml.number("min_version", policy.min_version);
-    toml.table("graph");
-    let count = triples.len();
-    let mut padded = triples;
-    padded.resize(FACTS, [Fr::from(0u64); 3]);
-    toml.rows("triples", &padded);
-    toml.number("count", count as u64);
-    toml.field("salt", &credential.graph.salt);
-    toml.field("subject", &subject);
-    toml.table("hpk");
-    toml.field("x", &secret.hpk_x);
-    toml.field("y", &secret.hpk_y);
-    toml.table("issuer");
-    toml.field("s", &signature.s);
-    toml.field("e", &signature.e);
-    toml.field("e_k", &signature.e_k);
-    toml.number("index", place_of_issuer);
-    toml.fields("siblings", &path_of_issuer);
-    toml.table("issuer.key");
-    toml.field("x", &signature.pk_x);
-    toml.field("y", &signature.pk_y);
-    toml.table("issuer.r");
-    toml.field("x", &signature.r_x);
-    toml.field("y", &signature.r_y);
-    toml.table("status");
-    toml.field("list_id", &status_list_id_to_field(&place.list));
-    toml.number("version", place.version);
-    toml.field("ref_blinding", &place.list_blinding);
-    toml.field("root", &status.status_list_root);
-    toml.number("set_index", status.set_index);
-    toml.fields("set_siblings", &status.set_siblings);
-    toml.number("index", place.index);
-    toml.field("bit", &status.merkle.bit);
-    toml.field("blinding", &place.index_blinding);
-    toml.fields("siblings", &status.merkle.siblings);
+    toml.point("hpk", &secret.hpk_x, &secret.hpk_y);
+    toml.credential(credential, policy, &claims)?;
     Ok(Presentation {
         prover_toml: toml.0,
         nullifier,
@@ -448,7 +391,7 @@ pub fn public_inputs(policy: &Policy, request: &Request, nullifier: Fr) -> Resul
         request.epoch,
         nullifier,
     ];
-    inputs.extend(request.encoded()?.into_iter().flatten());
+    inputs.extend(encoded(&request.claims)?.into_iter().flatten());
     Ok(inputs)
 }
 
@@ -504,10 +447,22 @@ pub fn admit(
     proof_holds: impl FnOnce(&[Fr]) -> bool,
 ) -> Result<(), Refusal> {
     let expected = public_inputs(policy, request, nullifier).map_err(Refusal::Request)?;
-    if !challenges.record_fresh(&VerifierNonce::from_field(request.challenge)) {
+    admit_once(&expected, nullifier, challenges, visits, proof_holds)
+}
+
+/// The rest of the check, for the public inputs that a proof must have. The first one is the
+/// challenge.
+fn admit_once(
+    expected: &[Fr],
+    nullifier: Fr,
+    challenges: &dyn SeenNonces,
+    visits: &dyn SeenNonces,
+    proof_holds: impl FnOnce(&[Fr]) -> bool,
+) -> Result<(), Refusal> {
+    if !challenges.record_fresh(&VerifierNonce::from_field(expected[0])) {
         return Err(Refusal::Challenge);
     }
-    if !proof_holds(&expected) {
+    if !proof_holds(expected) {
         return Err(Refusal::Proof);
     }
     if !visits.record_fresh(&VerifierNonce::from_field(nullifier)) {
@@ -547,6 +502,102 @@ fn rows(graph: &GraphCommitment) -> Result<Vec<[Fr; 3]>, Error> {
 struct Toml(String);
 
 impl Toml {
+    /// The tables for the policy, the graph, the issuer and the place on a status list, which
+    /// both programs have, if the credential is good for this policy and these claims.
+    fn credential(
+        &mut self,
+        credential: &Credential,
+        policy: &Policy,
+        claims: &[[Fr; 2]; CLAIMS],
+    ) -> Result<(), Error> {
+        let message = credential.message();
+        let signature = signature_from_hex(&credential.signature)
+            .filter(|signature| sig::verify(&credential.issuer, &message, signature))
+            .ok_or(Error::Signature)?;
+        let signature =
+            in_circuit_witness(&credential.issuer, &message, &signature).ok_or(Error::Signature)?;
+        let place_of_issuer = policy
+            .issuers
+            .iter()
+            .position(|key| *key == credential.issuer)
+            .ok_or(Error::Issuer)? as u64;
+        let path_of_issuer =
+            key_membership_witness_sparse(&policy.issuers, ISSUERS_DEPTH, place_of_issuer)
+                .ok_or(Error::Issuer)?;
+
+        let triples = rows(&credential.graph)?;
+        let subject = triples
+            .iter()
+            .map(|triple| triple[0])
+            .find(|&subject| {
+                claims
+                    .iter()
+                    .all(|&[predicate, object]| triples.contains(&[subject, predicate, object]))
+            })
+            .ok_or(Error::Claims)?;
+
+        let place = &credential.place;
+        if place.version < policy.min_version {
+            return Err(Error::Version);
+        }
+        let list = policy
+            .lists
+            .iter()
+            .find(|list| list.status_list == place.list && list.version == place.version)
+            .ok_or(Error::List)?;
+        let status =
+            hidden_ref_witness(&policy.entries, LISTS_DEPTH, list, LIST_DEPTH, place.index)
+                .ok_or(Error::List)?;
+        if status.merkle.bit != Fr::from(0u64) {
+            return Err(Error::Revoked);
+        }
+
+        self.table("policy");
+        self.field("key_set_root", &policy.issuers_root);
+        self.field("accepted_set_root", &policy.lists_root);
+        self.number("min_version", policy.min_version);
+        self.table("graph");
+        let count = triples.len();
+        let mut padded = triples;
+        padded.resize(FACTS, [Fr::from(0u64); 3]);
+        self.rows("triples", &padded);
+        self.number("count", count as u64);
+        self.field("salt", &credential.graph.salt);
+        self.field("subject", &subject);
+        self.table("issuer");
+        self.number("index", place_of_issuer);
+        self.fields("siblings", &path_of_issuer);
+        self.signature("issuer", "key", &signature);
+        self.table("status");
+        self.field("list_id", &status_list_id_to_field(&place.list));
+        self.number("version", place.version);
+        self.field("ref_blinding", &place.list_blinding);
+        self.field("root", &status.status_list_root);
+        self.number("set_index", status.set_index);
+        self.fields("set_siblings", &status.set_siblings);
+        self.number("index", place.index);
+        self.field("bit", &status.merkle.bit);
+        self.field("blinding", &place.index_blinding);
+        self.fields("siblings", &status.merkle.siblings);
+        Ok(())
+    }
+
+    /// The end of a table with a signature, and the tables inside it. `key` is the name of the
+    /// one with the key.
+    fn signature(&mut self, table: &str, key: &str, witness: &InCircuitSchnorrWitness) {
+        self.field("s", &witness.s);
+        self.field("e", &witness.e);
+        self.field("e_k", &witness.e_k);
+        self.point(&format!("{table}.{key}"), &witness.pk_x, &witness.pk_y);
+        self.point(&format!("{table}.r"), &witness.r_x, &witness.r_y);
+    }
+
+    fn point(&mut self, table: &str, x: &Fr, y: &Fr) {
+        self.table(table);
+        self.field("x", x);
+        self.field("y", y);
+    }
+
     fn line(&mut self, name: &str, value: &str) {
         self.0.push_str(&format!("{name} = {value}\n"));
     }

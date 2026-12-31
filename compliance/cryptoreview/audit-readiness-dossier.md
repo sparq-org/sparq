@@ -121,7 +121,8 @@ layout the verifier must reconstruct.
 `scan_k{1,2}_n{16,64}_r{4,8}`, `filter_int_d{1..4}`, `filter_signed_int_d{2,4}`,
 `filter_decimal_i3_f2`, `filter_f64`, `filter_f64_d{1..4}`, `join_eq_na{16,64}_nb{16,64}`,
 `holder_pok`, `holder_set_d4`, `holder_set_once_d{4,10}`, `hidden_issuer_d{4,10}`,
-`revoke_unset_d10`, `unlinkable_claims_n16_c4_i4_d10_a4`.
+`revoke_unset_d10`, `unlinkable_claims_n16_c4_i4_d10_a4`,
+`unlinkable_delegated_n16_c4_i4_d10_a4`.
 
 ### 1.4 The composition seam (the auditor's load-bearing focus)
 
@@ -262,6 +263,13 @@ auditor should re-confirm by symbol.
   `sparq_zk_unlinkable::admit` uses up the challenge first and records the number last.
   Compiled as `unlinkable_claims_n16_c4_i4_d10_a4`, **NOT manifest-dispatched,
   NOT-yet-sound**.
+- **D5 — a delegate shows the claims.** `delegated.nr` replaces the proof of the holder's
+  key in D4 by a signature of the holder and a proof of the delegate's key. To check: the
+  signature is over the message of this very credential (`ZKSIG_DG`), and the key that made
+  it is the one in that message; the verifier, the moment and each claim are compared with
+  the terms inside the circuit; the number comes from the credential (`ZKSIG_NC`), so a
+  second delegation gives no second visit. Compiled as
+  `unlinkable_delegated_n16_c4_i4_d10_a4`, **NOT manifest-dispatched, NOT-yet-sound**.
 
 ### Reject list (constraints a mis-implemented reduction would TRADE)
 

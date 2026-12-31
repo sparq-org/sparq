@@ -1,6 +1,6 @@
-//! `zk/compose/compose_core/src/unlinkable_example.nr`: a presentation, with parts of a second
-//! one, for the tests of the circuit. `SPARQ_UNLINKABLE_REGENERATE=1 cargo test -p
-//! sparq-zk-unlinkable --test noir_example` writes it again.
+//! `unlinkable_example.nr` and `delegated_example.nr` in `zk/compose/compose_core/src`:
+//! presentations for the tests of the circuits. `SPARQ_UNLINKABLE_REGENERATE=1 cargo test -p
+//! sparq-zk-unlinkable --test noir_example` writes them again.
 
 use std::collections::BTreeMap;
 use std::fmt::Write;
@@ -12,7 +12,7 @@ use sparq_zk::field::Fr;
 use sparq_zk::nullifier::epoch;
 use sparq_zk::sig::SecretKey;
 use sparq_zk_compose::manifest::StatusListSnapshot;
-use sparq_zk_unlinkable::{inputs, Credential, Place, Policy, Presentation, Request};
+use sparq_zk_unlinkable::{delegated, inputs, Credential, Place, Policy, Presentation, Request};
 
 /// The lines of a `Prover.toml`, by table. The first table has no name.
 type Tables = BTreeMap<String, Vec<(String, String)>>;
@@ -37,7 +37,7 @@ fn value(tables: &Tables, table: &str, of: &str) -> String {
     for (field, value) in &tables[table] {
         writeln!(text, "    {field}: {value},").unwrap();
     }
-    for part in ["key", "r"] {
+    for part in ["key", "holder", "r"] {
         if let Some(fields) = tables.get(&format!("{table}.{part}")) {
             let fields: Vec<String> = fields.iter().map(|(f, v)| format!("{f}: {v}")).collect();
             writeln!(text, "    {part}: Point {{ {} }},", fields.join(", ")).unwrap();
@@ -46,9 +46,19 @@ fn value(tables: &Tables, table: &str, of: &str) -> String {
     text + "}"
 }
 
-/// Two credentials of two issuers for two holders on two lists, and one policy.
-fn example() -> [Presentation; 2] {
-    let iri = |name: &str| NamedNode::new_unchecked(format!("https://example.org/{name}"));
+fn iri(name: &str) -> NamedNode {
+    NamedNode::new_unchecked(format!("https://example.org/{name}"))
+}
+
+fn holder(i: usize) -> SecretKey {
+    SecretKey::from_seed(21 + i as u64)
+}
+
+const SHOP: &str = "https://shop.example";
+const DAY: &str = "2027-01-31";
+
+/// Two credentials of two issuers for two holders on two lists, and one policy and request.
+fn example() -> ([Credential; 2], Policy, Request) {
     let issuers = [SecretKey::from_seed(11), SecretKey::from_seed(12)];
     let lists = ["a", "b"].map(|name| StatusListSnapshot {
         status_list: format!("https://example.org/lists/{name}"),
@@ -59,14 +69,13 @@ fn example() -> [Presentation; 2] {
     let policy = Policy::new(&keys, &lists, 3).unwrap();
     let request = Request {
         challenge: Fr::from(42u64),
-        epoch: epoch("https://shop.example", "2027-01-31"),
+        epoch: epoch(SHOP, DAY),
         claims: vec![
             (iri("ageOver"), Literal::from(18).into()),
             (iri("livesIn"), iri("Oxford").into()),
         ],
     };
-    [0, 1].map(|i| {
-        let holder = SecretKey::from_seed(21 + i as u64);
+    let credentials = [0, 1].map(|i| {
         // Both people are in both graphs, and only the first has both claims.
         let facts = [
             Triple::new(iri("alice"), iri("ageOver"), Literal::from(18)),
@@ -82,14 +91,43 @@ fn example() -> [Presentation; 2] {
             index_blinding: Fr::from(9 + i as u64),
         };
         let graph = commit_triples(&facts, Fr::from(7 + i as u64)).unwrap();
-        let credential =
-            Credential::issue(&issuers[i], graph, &holder.public_key(), place).unwrap();
-        inputs(&credential, &holder, &policy, &request).unwrap()
-    })
+        Credential::issue(&issuers[i], graph, &holder(i).public_key(), place).unwrap()
+    });
+    (credentials, policy, request)
+}
+
+fn presentations() -> [Presentation; 2] {
+    let (credentials, policy, request) = example();
+    [0, 1].map(|i| inputs(&credentials[i], &holder(i), &policy, &request).unwrap())
+}
+
+/// The first credential of the example, shown by a delegate under these terms.
+fn delegated(verifier: Option<&str>, predicates: Option<&[&str]>) -> Tables {
+    let ([credential, _], policy, request) = example();
+    let delegate = SecretKey::from_seed(31);
+    let terms = delegated::Terms {
+        verifier: verifier.map(str::to_owned),
+        until: 1_801_440_000,
+        predicates: predicates.map(|names| names.iter().map(|name| iri(name)).collect()),
+    };
+    let key = delegate.public_key();
+    let delegation = delegated::Delegation::sign(&credential, &holder(0), &key, terms).unwrap();
+    let mut request = delegated::Request {
+        challenge: request.challenge,
+        verifier: SHOP.into(),
+        period: DAY.into(),
+        now: 1_801_353_600,
+        claims: request.claims,
+    };
+    // The inputs for a delegation that allows less are honest for fewer claims.
+    if predicates == Some(&["ageOver"]) {
+        request.claims.truncate(1);
+    }
+    tables(&delegated::inputs(&credential, &delegation, &delegate, &policy, &request).unwrap())
 }
 
 fn noir() -> String {
-    let [first, second] = example().each_ref().map(tables);
+    let [first, second] = presentations().each_ref().map(tables);
     let mut text = String::from(
         "// Generated by crates/sparq-zk-unlinkable/tests/noir_example.rs, do not edit.\n\n\
          use crate::issuer::Point;\n\
@@ -127,17 +165,54 @@ fn noir() -> String {
     text
 }
 
-#[test]
-fn the_example_for_the_circuit_is_current() {
-    let path = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../../zk/compose/compose_core/src/unlinkable_example.nr");
-    let expected = noir();
-    if std::env::var_os("SPARQ_UNLINKABLE_REGENERATE").is_some() {
-        std::fs::write(&path, &expected).unwrap();
-    }
-    let found = std::fs::read_to_string(&path).unwrap();
-    assert!(
-        found == expected,
-        "unlinkable_example.nr is out of date, see the top of this file"
+fn delegated_noir() -> String {
+    let mut text = String::from(
+        "// Generated by crates/sparq-zk-unlinkable/tests/noir_example.rs, do not edit.\n\
+         // The credential and the claims are those of `unlinkable_example.nr`.\n\n\
+         use crate::delegated::Delegation;\n\
+         use crate::issuer::Point;\n",
     );
+    let mut global = |name: &str, kind: &str, value: &str| {
+        write!(text, "\npub global {name}: {kind} = {value};\n").unwrap();
+    };
+    let first = delegated(Some(SHOP), Some(&["ageOver", "livesIn"]));
+    for (field, value) in &first[""] {
+        match field.as_str() {
+            "now" => global("NOW", "u64", value),
+            "verifier" | "nullifier" | "dsk" => global(&field.to_uppercase(), "Field", value),
+            _ => {}
+        }
+    }
+    global("DPK", "Point", &value(&first, "dpk", "Point"));
+    for (name, tables) in [
+        ("DELEGATION", &first),
+        ("FOR_ALL", &delegated(None, None)),
+        ("FOR_AGE", &delegated(Some(SHOP), Some(&["ageOver"]))),
+    ] {
+        global(
+            name,
+            "Delegation",
+            &value(tables, "delegation", "Delegation"),
+        );
+    }
+    text
+}
+
+#[test]
+fn the_examples_for_the_circuits_are_current() {
+    let sources = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../zk/compose/compose_core/src");
+    for (name, expected) in [
+        ("unlinkable_example.nr", noir()),
+        ("delegated_example.nr", delegated_noir()),
+    ] {
+        let path = sources.join(name);
+        if std::env::var_os("SPARQ_UNLINKABLE_REGENERATE").is_some() {
+            std::fs::write(&path, &expected).unwrap();
+        }
+        let found = std::fs::read_to_string(&path).unwrap();
+        assert!(
+            found == expected,
+            "{name} is out of date, see the top of this file"
+        );
+    }
 }

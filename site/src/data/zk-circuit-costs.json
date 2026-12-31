@@ -4,7 +4,7 @@
   "gate_tool": "bb gates -s ultra_honk (circuit_size)",
   "bb_version": "5.0.0-nightly.20260324",
   "nargo_version": "1.0.0-beta.21",
-  "circuits_in_snapshot": 96,
+  "circuits_in_snapshot": 97,
   "timing_caveat": "prove_ms_* are INDICATIVE / NON-CANONICAL native bb prove wall-clock on a shared EC2 box (includes process startup + CRS/SRS load); populated only where measured; null = unmeasured (not fabricated). Verify time, proof bytes and vk bytes are constant across the family and are not per-member fields.",
   "soundness_caveat": "Composition verifier NOT-yet-sound (sq-qhy4/sq-9hrn/sq-1s2). Research-grade, NOT externally audited. MPC layer (separate) is semi-honest. A 'verified' result is not production-trustworthy.",
   "constant_family_costs": {

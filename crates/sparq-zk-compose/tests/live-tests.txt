@@ -154,6 +154,7 @@ live tests/signed_conclusions.rs::a_conclusion_by_signed_rules_is_accepted
 live tests/toolchain_gate.rs::a_tool_on_path_passes_the_gate
 live tests/toolchain_gate.rs::gate_child_probe
 live tests/unlinkable_claims.rs::two_presentations_have_only_the_claims_in_common
+live tests/unlinkable_delegated.rs::a_program_shows_a_claim_for_a_hidden_holder
 structural src/driver.rs::concurrent_verification_workspaces_never_share_artifact_paths
 structural src/driver.rs::content_addressed_compile_cache_never_rewrites_returned_snapshots
 structural src/driver.rs::display_renders_each_variant_distinctly

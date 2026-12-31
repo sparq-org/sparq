@@ -291,6 +291,9 @@
     },
     "unlinkable_claims_n16_c4_i4_d10_a4": {
       "circuit_size": 35045
+    },
+    "unlinkable_delegated_n16_c4_i4_d10_a4": {
+      "circuit_size": 55413
     }
   }
 }

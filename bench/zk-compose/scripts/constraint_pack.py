@@ -371,6 +371,15 @@ FAMILIES: list[dict] = [
         "one use per period in one relation, for 2^i issuers and 2^a lists of 2^d places.",
     },
     {
+        "key": "unlinkable_delegated",
+        "pattern": r"unlinkable_delegated_n(?P<n>\d+)_c(?P<c>\d+)_i(?P<i>\d+)_d(?P<d>\d+)"
+        r"_a(?P<a>\d+)",
+        "params": ["n", "c", "i", "d", "a"],
+        "layer": "credential",
+        "role": "The same claims, shown by a hidden delegate under the terms that the hidden "
+        "holder signed.",
+    },
+    {
         "key": "revoke_unset",
         "pattern": r"revoke_unset_d(?P<d>\d+)",
         "params": ["d"],

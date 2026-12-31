@@ -95,7 +95,7 @@ This is the load-bearing table. Each feature below cites which row it stands on.
 | A2 | Witnessed-rule-shape N3 derivation step (`sq-rsd3v.3`) | **relation + host mirror landed; NOT-yet-sound (`sq-qhy4`), compiled members with gate counts; inputs made from a proof of the reasoner; NOT manifest-dispatched** (§4.4) | `n3.nr`; `n3.rs`; `crates/sparq-zk-inference` |
 | A3 | Single-use nullifier (computed in-circuit) (`sq-rsd3v.1`) | **relation + host mirror landed, NOT-yet-sound (`sq-qhy4`); compiled members with gate counts, NOT manifest-dispatched** (§6.3 Status) | `nullifier.nr`; `sparq-zk` `nullifier.rs` |
 | A7 | Unlinkable presentation: A3, P5, P6, revocation and claims in one relation (`sq-rsd3v.5`) | **relation + host crate landed, NOT-yet-sound (`sq-qhy4`); one compiled member with a gate count, NOT manifest-dispatched** (§6.4) | `unlinkable.nr`; `crates/sparq-zk-unlinkable` |
-| A4 | Delegation chain-carry + per-request key-proof (`sq-rsd3v.4`) | **ZERO substrate today** | — (§5 deliverable) |
+| A4 | Delegation chain-carry + per-request key-proof (`sq-rsd3v.4`) | **one link: relation + host crate landed, NOT-yet-sound (`sq-qhy4`); one compiled member with a gate count, NOT manifest-dispatched; no chain** (§5.4) | `delegated.nr`; `sparq-zk` `delegation.rs`; `crates/sparq-zk-unlinkable` |
 | A5 | `sparq-trust` admission gate (`admit`) (`sq-rsd3v.8`) | **PoC only** (`sq-pfae.10`, PR #966); not the generalised gate | `crates/sparq-trust` (PoC) |
 | A6 | `owl:sameAs` in-circuit canonicalisation + representative-membership (`sq-rsd3v.6`) | **relation + host mirror landed; NOT-yet-sound (`sq-qhy4`); compiled members with gate counts, NOT manifest-dispatched** | `sameas.nr`; `sameas.rs` (§3.5.1) |
 | X1 | Completeness-under-entailment (saturation proof) (`sq-rsd3v.7`) | **UNBUILT anywhere; NOT claimed** | — |
@@ -600,6 +600,34 @@ per-request key-proofing + nullifier from scratch.
   unsized.
 - Which delegator-permissions **snapshot** the attenuation intersects is **not**
   bound.
+
+### 5.4 Status — one link, in the relation that hides everything
+
+`delegated.nr` proves the relation of §6.4 for somebody else than the holder. The holder of
+the credential signs a delegation (`ZKSIG_DG`) over the message that the issuer signed, the
+digest of the delegate's key, and the terms: one verifier or each, the last moment, and up to
+four predicates or all. The program is `unlinkable_delegated_n16_c4_i4_d10_a4` (gate count in
+`bench/zk-compose/CONSTRAINT_COUNTS.md`), and `sparq_zk_unlinkable::delegated` makes the
+inputs and has the verifier's side.
+
+| §5.2 | How |
+|---|---|
+| the invoker is the delegate | `holder_pok` for the key in the delegation, which the holder of this very credential signed |
+| the key is proven | the same proof, bound to `challenge` |
+| no replay | `admit` uses up the challenge, and then the number of the visit |
+
+- **The terms are in the circuit**, although §5.3 left them to the host. The verifier can't
+  check them, because it must not see the delegation: it would be the same in each visit.
+- **The number of the visit comes from the credential** (`ZKSIG_NC` over the issuer's message
+  and `epoch`), not from the holder's secret, which a delegate doesn't have. So all delegates
+  of a credential share one visit per period. The price is that the issuer and each delegate
+  can compute it, and recognise a visit in the records of a verifier. In §6.4 only the holder
+  can.
+- **The verifier sees that a delegation was used**, because it is a program of its own. A
+  verifier that wants to treat all visitors alike takes only this program: a holder can sign a
+  delegation to their own key.
+- Open: a chain of more than one link, and taking a delegation back before it ends without
+  revoking the credential. The clear variant of a chain is `sparq_trust::delegation`.
 
 ---
 

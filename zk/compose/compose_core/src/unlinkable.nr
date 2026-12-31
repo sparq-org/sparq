@@ -103,6 +103,27 @@ pub fn unlinkable_claims<let N: u32, let C: u32, let I: u32, let D: u32, let A: 
     issuer: Issuer<I>,
     status: Status<D, A>,
 ) {
+    let holder_digest = holder_key_digest(hpk);
+    let _ = credential_with_claims(policy, claims, graph, holder_digest, issuer, status);
+
+    // The holder of the key is here, for the first time in this period.
+    holder_pok(holder_digest, hsk, hpk);
+    assert(
+        nullifier_of(hsk, epoch) == nullifier,
+        "nullifier is not that of the holder in this period",
+    );
+}
+
+/// A graph says the claims about one thing, an issuer of the policy signed it for the key with
+/// this digest, and it is not revoked. Gives the message that the issuer signed.
+pub(crate) fn credential_with_claims<let N: u32, let C: u32, let I: u32, let D: u32, let A: u32>(
+    policy: Policy,
+    claims: [[Field; 2]; C],
+    graph: Graph<N>,
+    holder_digest: Field,
+    issuer: Issuer<I>,
+    status: Status<D, A>,
+) -> Field {
     // The graph says each claim about `subject`.
     assert(graph.count <= N, "graph size exceeds circuit bucket");
     for claim in claims {
@@ -138,7 +159,6 @@ pub fn unlinkable_claims<let N: u32, let C: u32, let I: u32, let D: u32, let A: 
         ref_commitment,
         index_commitment,
     );
-    let holder_digest = holder_key_digest(hpk);
     let message = Poseidon2::hash(
         [
             SIG_DOMAIN_COMMITMENT_HOLDER_SCHEME,
@@ -179,13 +199,7 @@ pub fn unlinkable_claims<let N: u32, let C: u32, let I: u32, let D: u32, let A: 
         status.blinding,
         status.siblings,
     );
-
-    // The holder of the key is here, for the first time in this period.
-    holder_pok(holder_digest, hsk, hpk);
-    assert(
-        nullifier_of(hsk, epoch) == nullifier,
-        "nullifier is not that of the holder in this period",
-    );
+    message
 }
 
 // Every input that a dishonest prover controls, and the one constraint that has to refuse it.
