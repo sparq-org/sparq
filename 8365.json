@@ -1,0 +1,14 @@
+{
+ "pr": 8365,
+ "sha": "66fd879d1599d19393272b299470aa060527c799",
+ "title": "fix(engine): base directions, the dot of REGEX, and tests for planted faults (#8365)",
+ "message": "",
+ "thread": "cmsg_01SxfworQBfyevnJT75QXMSGUgFCYPSuFPKjt5TC4qePxg",
+ "joined": "2026-12-31T04:34:46.251954+00:00",
+ "hold_from": "2026-12-31T04:34:46.251954+00:00",
+ "reruns": 0,
+ "built_with": "",
+ "fixes_main": "",
+ "note": "",
+ "side_check_ok": ""
+}
