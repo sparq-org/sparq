@@ -5,11 +5,19 @@
  "message": "",
  "thread": "cmsg_01SxfworQBfyevnJT75QXMSGQgwnDCRQ5XWC68w4ZypPqX",
  "joined": "2026-12-31T00:29:51.009810+00:00",
- "hold_from": "2026-12-31T14:06:20.424447+00:00",
- "reruns": 0,
+ "hold_from": "2026-12-31T18:31:17.180511+00:00",
+ "reruns": 1,
  "built_with": "",
  "fixes_main": "",
- "note": "waits for #8014, which is before it: they conflict",
+ "note": "main changed .github/workflows/ci.yml .github/workflows/js.yml ci/path-ownership.toml scripts/coverage.sh scripts/tests/test_wasm_bundle.py scripts/wasm-deps-guard.sh scripts/wasm_bundle.py since the green run, so ci-fast and docs-quality were started again.",
  "side_check_ok": "",
- "state": "waiting"
+ "state": "waiting",
+ "requested": [
+  52906094057,
+  1
+ ],
+ "requested_docs": [
+  52906094064,
+  1
+ ]
 }
