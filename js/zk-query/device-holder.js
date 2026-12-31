@@ -1,5 +1,5 @@
 // Research grade and not externally audited. Local approval only.
-import { randomBytes, webcrypto } from 'node:crypto';
+import { createHash, randomBytes, webcrypto } from 'node:crypto';
 import { isCryptoKey } from 'node:util/types';
 
 const domain = Buffer.from('sparq/zk-query/device-holder/v1\0');
@@ -19,9 +19,10 @@ export function deviceHolder(publicKey, sign) {
         JSON.parse(json)?.requestDigest !== digest) {
       throw new TypeError('expected presentation for the stored request');
     }
-    // Fixed-width fields precede the exact outgoing bytes. Keep a private copy
+    // Give the device only fixed-width fields. Keep a private copy
     // through the prompt so the verified input is independent of provider buffers.
-    const message = Buffer.concat([domain, randomBytes(32), Buffer.from(digest, 'hex'), Buffer.from(json)]);
+    const bodyHash = createHash('sha256').update(json, 'utf8').digest();
+    const message = Buffer.concat([domain, randomBytes(32), Buffer.from(digest, 'hex'), bodyHash]);
     try {
       const signature = await sign(new Uint8Array(message));
       if (signature instanceof Uint8Array && signature.length === 64 &&

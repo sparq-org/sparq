@@ -478,12 +478,12 @@ has different signed bytes and cannot be passed to this raw signing API.
 
 Call the returned function with the checked request and the presentation
 from `prove`. It signs a versioned local domain, a fresh 32-byte random
-challenge for each prompt, the 32-byte request digest and the exact UTF-8
-presentation JSON. Fixed field widths leave only one variable-length tail.
+challenge for each prompt, the 32-byte request digest and the SHA-256 hash of the exact UTF-8
+presentation JSON. This keeps the result and proof bytes out of device prompts.
 Local verification returns that same JSON string. Send only this string,
 and stop if approval fails. Neither the key nor the signature travels with
 the presentation, since either could allow visits to be linked. The provider
-sees the presentation and can correlate operations. Keep it local and avoid
+sees digests and can correlate operations. Keep it local and avoid
 logging prompts or key metadata. Existing disclosed fields can still link visits.
 
 This step assumes trusted application code. It gives a remote verifier no
