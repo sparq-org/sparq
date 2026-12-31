@@ -87,10 +87,9 @@ pub(super) fn eval_modifiers(
                         return Ok(b);
                     }
                     // Top-k ORDER BY: when the inner pattern (possibly under Project/Reduced)
-                    // contains an OrderBy and the budget k = offset + limit is within the
-                    // threshold, use bounded selection instead of a full stable sort.
+                    // contains an OrderBy, use bounded selection instead of a full stable sort.
                     // Result is byte-identical to the full-sort+slice path. sq-7d3dj.30.2
-                    if cap <= TOP_K_ORDER_BY_THRESHOLD && !budget::canonical_answers() {
+                    if !budget::canonical_answers() {
                         if let Some(mut b) = try_topk_orderby(graph, local, inner, cap)? {
                             slice_bindings(&mut b, *start, *length);
                             return Ok(b);
@@ -194,12 +193,22 @@ pub(super) fn try_topk_orderby(
             // Declines (`Ok(None)`) for any shape/datatype it can't prove safe, in
             // which case the existing materialize-then-select path below runs
             // unchanged.
-            if let Some(b) = try_topk_orderby_indexed(graph, local, ord_inner, expression, row_budget)? {
+            let few = row_budget <= TOP_K_ORDER_BY_THRESHOLD;
+            let indexed = few.then(|| try_topk_orderby_indexed(graph, local, ord_inner, expression, row_budget));
+            if let Some(mut b) = indexed.transpose()?.flatten() {
+                let use_topk = b.rows.len() > row_budget;
+                order_bindings(graph, local, &mut b, expression, if use_topk { Some(row_budget) } else { None })?;
+                return Ok(Some(b));
+            }
+            #[cfg(not(target_arch = "wasm32"))]
+            if let Some(b) = first_rows::try_first(graph, local, ord_inner, expression, row_budget)? {
                 return Ok(Some(b));
             }
             #[cfg(all(feature = "parallel", not(target_arch = "wasm32")))]
-            if let Some(b) = try_string_scan(graph, local, ord_inner, expression, row_budget)? {
-                return Ok(Some(b));
+            if few {
+                if let Some(b) = try_string_scan(graph, local, ord_inner, expression, row_budget)? {
+                    return Ok(Some(b));
+                }
             }
             let mut b = eval_modified(graph, local, ord_inner)?;
             // Use the top-k path only when the budget is strictly less than n;
@@ -214,6 +223,9 @@ pub(super) fn try_topk_orderby(
     }
 }
 
+/// All solutions with one of the first keys of `ORDER BY`, unordered: at least `row_budget`,
+/// if there are so many.
+///
 /// (sq-artifact-keeper-topk) Attempts INDEX-ORDERED top-k evaluation for a
 /// `Slice{OrderBy{BGP}}` shape whose primary sort key is bound by exactly one triple
 /// pattern's OBJECT. `try_topk_orderby`'s existing bounded-heap path still calls
@@ -657,10 +669,7 @@ pub(super) fn try_topk_orderby_indexed(
     if other_pats.iter().any(|op| op.prepared.is_none()) {
         return Ok(None);
     }
-    let mut result = Bindings::unsorted(out_vars, collected);
-    let use_topk = result.rows.len() > row_budget;
-    order_bindings(graph, local, &mut result, expression, if use_topk { Some(row_budget) } else { None })?;
-    Ok(Some(result))
+    Ok(Some(Bindings::unsorted(out_vars, collected)))
 }
 
 

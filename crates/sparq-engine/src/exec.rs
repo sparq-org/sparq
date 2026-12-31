@@ -306,11 +306,9 @@ type Row = SmallVec<[Id; 4]>;
 #[cfg(feature = "parallel")]
 const PAR_THRESHOLD: usize = 50_000;
 
-/// Maximum `offset + limit` (row budget) for the bounded-heap ORDER BY path.
-/// When the requested budget k is at most this threshold AND k < n (total rows),
-/// the `Slice{...OrderBy{...}}` pattern uses a bounded heap for plain strings
-/// or partial selection for general sort keys. The threshold limits the
-/// overhead of maintaining the heap. sq-7d3dj.30.2
+/// Maximum `offset + limit` (row budget) for the ways to answer ORDER BY with
+/// LIMIT that keep a heap of the best rows or walk an index. A larger budget
+/// uses partial selection for all kinds of keys. sq-7d3dj.30.2
 const TOP_K_ORDER_BY_THRESHOLD: usize = 1_024;
 
 /// A join / group key (the ids of the shared or grouping columns). Inlined up to
@@ -703,6 +701,11 @@ mod path_group_tests;
 mod exists_join;
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod exists_join_tests;
+/// ORDER BY with LIMIT before OPTIONAL and BIND.
+#[cfg(not(target_arch = "wasm32"))]
+mod first_rows;
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod first_rows_tests;
 
 #[cfg(feature = "parallel")]
 mod worker;

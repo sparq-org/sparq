@@ -136,7 +136,7 @@ fn eval_conditional_unmatched(
     left_outer_join_impl(graph, local, l, r, Some(condition), usize::MAX, Some(witness))
 }
 
-fn optional_right(
+pub(super) fn optional_right(
     graph: &Graph,
     local: &mut LocalVocab,
     _left: &Bindings,

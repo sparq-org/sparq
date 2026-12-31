@@ -23,7 +23,7 @@
 //! * `mixed_types` — IRI, plain literal, integer, double, unbound in one column
 //! * `offset_beyond_size` — OFFSET larger than the result set (returns empty)
 //! * `k_at_threshold` — k = TOP_K_ORDER_BY_THRESHOLD (boundary)
-//! * `k_over_threshold` — k > TOP_K_ORDER_BY_THRESHOLD (falls back to full sort)
+//! * `k_over_threshold` — k > TOP_K_ORDER_BY_THRESHOLD (selects without a heap)
 //! * `k_equals_n` — k = total row count (degenerate: full sort)
 
 use sparq_core::Graph;
@@ -324,7 +324,7 @@ fn k_at_threshold() {
 
 // ─── k_over_threshold ────────────────────────────────────────────────────────
 
-/// k > TOP_K_ORDER_BY_THRESHOLD: falls back to the full stable sort.
+/// k > TOP_K_ORDER_BY_THRESHOLD: selects the first rows without a heap.
 /// Result must still be byte-identical to the oracle.
 #[test]
 fn k_over_threshold() {

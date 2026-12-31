@@ -847,7 +847,7 @@ pub(super) fn order_bindings(
     if let (Some(k), [(desc, CompiledExpr::Var(Some(col)))]) =
         (row_budget, compiled_order.as_slice())
     {
-        if k < b.rows.len() && !budget::evaluation_capacity_active() {
+        if k < b.rows.len() && k <= TOP_K_ORDER_BY_THRESHOLD && !budget::evaluation_capacity_active() {
             let sorted = if *desc {
                 string_top_k(graph, b, *col, k, std::cmp::Reverse)?
             } else {

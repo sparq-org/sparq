@@ -2,28 +2,28 @@ use super::restrict::{operand, repeatable, ABANDONED, ALWAYS, OPTIMISTIC, SEEDED
 use super::*;
 use std::fmt::Write;
 
-const PREFIX: &str = "PREFIX : <http://ex/> ";
+pub(super) const PREFIX: &str = "PREFIX : <http://ex/> ";
 
 /// A small random number generator for repeatable test data.
-struct Random(u64);
+pub(super) struct Random(u64);
 
 impl Random {
-    fn new(seed: u64) -> Self {
+    pub(super) fn new(seed: u64) -> Self {
         Self(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1)
     }
-    fn below(&mut self, n: usize) -> usize {
+    pub(super) fn below(&mut self, n: usize) -> usize {
         self.0 ^= self.0 << 13;
         self.0 ^= self.0 >> 7;
         self.0 ^= self.0 << 17;
         ((self.0 >> 16) % n as u64) as usize
     }
-    fn pick<'a>(&mut self, of: &[&'a str]) -> &'a str {
+    pub(super) fn pick<'a>(&mut self, of: &[&'a str]) -> &'a str {
         of[self.below(of.len())]
     }
 }
 
 /// Four predicates between a few nodes and values, some of them in named graphs.
-fn dataset(seed: u64) -> Graph {
+pub(super) fn dataset(seed: u64) -> Graph {
     let mut random = Random::new(seed);
     let mut trig = PREFIX.to_owned();
     for _ in 0..80 {
@@ -347,7 +347,7 @@ fn a_trace_has_each_operator_once() {
     }
 }
 
-fn group(random: &mut Random, depth: usize) -> String {
+pub(super) fn group(random: &mut Random, depth: usize) -> String {
     let mut out = String::new();
     for _ in 0..=random.below(3) {
         let (a, b) = (
