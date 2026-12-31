@@ -5943,6 +5943,7 @@ dependencies = [
  "sparq-shacl",
  "sparq-spargebra",
  "sparq-terse",
+ "sparq-text",
  "ureq",
  "zstd",
 ]

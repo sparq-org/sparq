@@ -19,6 +19,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   (`SPARQ_TEXT_SEARCH=1`), the `text:` predicates work on `/sparql`, in subscriptions and in
   templates, in the default graph and in named graphs. The index follows updates. Off by
   default, and refused with `--solid-authz` and `--access-audit-graphs`.
+- **sparq-cli:** the feature `text` brings the same predicates to `query`, `query-mmap` and
+  `tabular --query`. Without it a query that uses them gets a note on stderr.
 
 ### Changed
 
@@ -33,6 +35,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   works when the index directory is a mount point. In Rust, `Graph::compact_named_slot`
   (sparq-core) and `EmbeddedSparqClient::compact_graph` (sparq-lws-core) fold the log of one
   named graph and leave the other graphs alone. (#7189)
+
+### Fixed
+
+- **sparq-server:** `explain` shows the plan over the graphs that `default-graph-uri` and
+  `named-graph-uri` name. Before, it was always the plan over the store's own graphs.
 
 ## [0.2.0] - 2026-12-30
 
