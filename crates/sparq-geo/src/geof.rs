@@ -648,8 +648,8 @@ pub fn convex_hull(g: &GeoGeometry) -> Result<GeoGeometry, GeoError> {
     let hull = points.convex_hull();
     let geometry = match hull.exterior().0[..] {
         [a, b, ..] if a == b => Geometry::Point(Point(a)),
-        // There and back.
-        [a, b, c] if a == c => Geometry::LineString(LineString(vec![a, b])),
+        // There and back, because the ring is closed.
+        [a, b, _] => Geometry::LineString(LineString(vec![a, b])),
         _ => Geometry::Polygon(hull),
     };
     Ok(GeoGeometry {
@@ -748,7 +748,7 @@ fn simplify_path(
         if distance > tolerance {
             spans.push((farthest, last));
             spans.push((first, farthest));
-        } else if inner == 0 || remaining - inner < min_len {
+        } else if remaining - inner < min_len {
             out.extend_from_slice(&coords[first..last]);
         } else {
             remaining -= inner;
@@ -774,20 +774,22 @@ pub fn boundary(g: &GeoGeometry) -> Result<GeoGeometry, GeoError> {
 fn boundary_geometry(g: &Geometry<f64>) -> Result<Geometry<f64>, GeoError> {
     /// Mod-2 endpoint rule over a set of curves.
     fn curve_boundary<'a>(curves: impl Iterator<Item = &'a LineString<f64>>) -> Geometry<f64> {
-        let mut counts: Vec<(Coord<f64>, usize)> = Vec::new();
-        let mut bump = |c: Coord<f64>| match counts.iter_mut().find(|(x, _)| *x == c) {
-            Some((_, n)) => *n += 1,
-            None => counts.push((c, 1)),
-        };
-        for ls in curves {
-            if ls.0.len() < 2 || ls.is_closed() {
-                continue;
+        let mut ends: Vec<(Point<f64>, bool)> = Vec::new();
+        let mut places: HashMap<[u64; 2], usize> = HashMap::new();
+        for c in curves.flat_map(|line| line.0.first().into_iter().chain(line.0.last())) {
+            // Adding zero makes one of both zeros.
+            let place = [c.x + 0.0, c.y + 0.0].map(f64::to_bits);
+            let at = *places.entry(place).or_insert(ends.len());
+            if at == ends.len() {
+                ends.push((Point(*c), false));
             }
-            bump(ls.0[0]);
-            bump(*ls.0.last().unwrap());
+            ends[at].1 ^= true;
         }
-        let pts: Vec<Point<f64>> =
-            counts.into_iter().filter(|(_, n)| n % 2 == 1).map(|(c, _)| Point::from(c)).collect();
+        let pts = ends
+            .into_iter()
+            .filter(|(_, odd)| *odd)
+            .map(|(p, _)| p)
+            .collect();
         Geometry::MultiPoint(MultiPoint(pts))
     }
 
@@ -1063,7 +1065,6 @@ fn collect_points(coords: Vec<Coord<f64>>) -> Geometry<f64> {
 /// MULTILINESTRING.
 fn collect_lines(lines: Vec<LineString<f64>>) -> Geometry<f64> {
     match lines.len() {
-        0 => empty_of_dimension(1),
         1 => Geometry::LineString(lines.into_iter().next().unwrap()),
         _ => Geometry::MultiLineString(MultiLineString(lines)),
     }
@@ -1554,34 +1555,6 @@ fn param_of(seg: Line<f64>, c: Coord<f64>) -> f64 {
     }
 }
 
-/// The coord at parameter t along `seg`.
-fn at_param(seg: Line<f64>, t: f64) -> Coord<f64> {
-    Coord {
-        x: seg.start.x + (seg.end.x - seg.start.x) * t,
-        y: seg.start.y + (seg.end.y - seg.start.y) * t,
-    }
-}
-
-/// Stitch consecutive clip pieces that share an endpoint back into longer
-/// linestrings (so a straight clipped span returns one LINESTRING, not many
-/// two-vertex hops). A simple greedy chain; good enough for the clip output.
-fn merge_pieces(pieces: &mut Vec<LineString<f64>>) {
-    let mut merged: Vec<LineString<f64>> = Vec::new();
-    for piece in pieces.drain(..) {
-        let mut coords = piece.0;
-        if coords.len() < 2 {
-            continue;
-        }
-        match merged.last_mut() {
-            Some(prev) if coord_eq(*prev.0.last().unwrap(), coords[0]) => {
-                prev.0.extend_from_slice(&coords[1..]);
-            }
-            _ => merged.push(LineString(std::mem::take(&mut coords))),
-        }
-    }
-    *pieces = merged;
-}
-
 /// `a − b` for two 1-D operands (line − line): the portions of `a` not
 /// collinearly covered by `b`. Crossing points are measure-zero in a 1-D point
 /// set, so only the COLLINEAR overlaps of `b` are removed (a curve minus a set
@@ -1593,12 +1566,13 @@ fn line_minus_lines(
     b: &[LineString<f64>],
 ) -> Result<Vec<LineString<f64>>, GeoError> {
     let mut lines = segments(a);
+    lines.retain(|segment| segment.start != segment.end);
     let split = lines.len();
     lines.extend(segments(b));
-    // The parameter intervals (segment of `a`, lo, hi), within [0,1], where `b` overlaps.
-    let mut covered: Vec<(usize, f64, f64)> = Vec::new();
+    // Where `b` overlaps a segment of `a`: the parameters and places of both ends.
+    let mut covered: Vec<(usize, [(f64, Coord<f64>); 2])> = Vec::new();
     sweep(&lines, |i, j| {
-        if i >= split || j < split || coord_eq(lines[i].start, lines[i].end) {
+        if i >= split || j < split {
             return false;
         }
         let Some(LineIntersection::Collinear { intersection }) =
@@ -1606,34 +1580,34 @@ fn line_minus_lines(
         else {
             return false;
         };
-        let t0 = param_of(lines[i], intersection.start).clamp(0.0, 1.0);
-        let t1 = param_of(lines[i], intersection.end).clamp(0.0, 1.0);
-        if (t1 - t0).abs() > 1e-12 {
-            covered.push((i, t0.min(t1), t0.max(t1)));
-        }
+        let mut ends = [intersection.start, intersection.end].map(|c| (param_of(lines[i], c), c));
+        ends.sort_unstable_by(|x, y| x.0.total_cmp(&y.0));
+        covered.push((i, ends));
         true
     })?;
-    covered.sort_unstable_by(|x, y| x.0.cmp(&y.0).then(x.1.total_cmp(&y.1)));
+    covered.sort_unstable_by(|(i, [x, _]), (j, [y, _])| i.cmp(j).then(x.0.total_cmp(&y.0)));
     let mut covered = covered.into_iter().peekable();
 
     let mut pieces: Vec<LineString<f64>> = Vec::new();
-    for (i, seg) in lines[..split].iter().enumerate() {
-        if coord_eq(seg.start, seg.end) {
-            continue;
-        }
-        // Emit the GAPS between covered intervals as surviving sub-segments.
-        let mut cursor = 0.0_f64;
-        while let Some((_, lo, hi)) = covered.next_if(|c| c.0 == i) {
-            if lo - cursor > 1e-12 {
-                pieces.push(LineString(vec![at_param(*seg, cursor), at_param(*seg, lo)]));
+    // Adds the part between two places, unless it is only a rounding error long.
+    let mut add = |from: (f64, Coord<f64>), to: (f64, Coord<f64>)| {
+        if to.0 - from.0 > 1e-12 {
+            match pieces.last_mut() {
+                Some(line) if line.0.last() == Some(&from.1) => line.0.push(to.1),
+                _ => pieces.push(LineString(vec![from.1, to.1])),
             }
-            cursor = cursor.max(hi);
         }
-        if 1.0 - cursor > 1e-12 {
-            pieces.push(LineString(vec![at_param(*seg, cursor), at_param(*seg, 1.0)]));
+    };
+    for (i, segment) in lines[..split].iter().enumerate() {
+        let mut from = (0.0, segment.start);
+        while let Some((_, [start, end])) = covered.next_if(|c| c.0 == i) {
+            add(from, start);
+            if end.0 > from.0 {
+                from = end;
+            }
         }
+        add(from, (1.0, segment.end));
     }
-    merge_pieces(&mut pieces);
     Ok(pieces)
 }
 
