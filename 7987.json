@@ -1,15 +1,14 @@
 {
  "pr": 7987,
- "sha": "5e12dae84ee8e44d25f63c6481a0845b507b36ce",
+ "sha": "9e494d399deb87c272ce7cced7830e282b94d0f4",
  "title": "feat(gui): add up numbers across named graphs in the MPC tool",
  "message": "",
  "thread": "cmsg_01SxfworQBfyevnJT75QXMSGQgwnDCRQ5XWC68w4ZypPqX",
  "joined": "2026-12-30T01:02:55.712675+00:00",
- "hold_from": "2026-12-31T02:21:06.222890+00:00",
+ "hold_from": "2026-12-31T03:06:50.078947+00:00",
  "reruns": 0,
  "built_with": "",
  "fixes_main": "",
- "note": "conflicts with main, resolve it and get the new head reviewed",
- "side_check_ok": "",
- "state": "stuck"
+ "note": "",
+ "side_check_ok": ""
 }
