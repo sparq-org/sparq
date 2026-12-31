@@ -41,6 +41,7 @@
 import argparse
 import hashlib
 import json
+import math
 import os
 import subprocess
 import sys
@@ -157,14 +158,14 @@ def ref_rows(win, scenario):
         # distinct, so each contributes exactly one tuple per distinct state of st.
         states = {}
         for (_, g, s, p, o) in win:
-            if p == STATE_P:
+            if g == "<http://ex/meta>" and p == STATE_P:
                 states.setdefault(s, set()).add(o)
-        obs = {(s, o) for (_, g, s, p, o) in win if p == VALUE_P}
+        obs = {(s, o) for (_, g, s, p, o) in win if g == "<http://ex/obs>" and p == VALUE_P}
         return sum(len(states[st]) for (st, _v) in obs if st in states)
     if scenario == "srbench_groupby_state":
         # GROUP BY ?state after the join: distinct joined states
-        meta = {(s, o) for (_, g, s, p, o) in win if p == STATE_P}
-        obs = {s for (_, g, s, p, _) in win if p == VALUE_P}
+        meta = {(s, o) for (_, g, s, p, o) in win if g == "<http://ex/meta>" and p == STATE_P}
+        obs = {s for (_, g, s, p, _) in win if g == "<http://ex/obs>" and p == VALUE_P}
         return len({state for (st, state) in meta if st in obs})
     raise ValueError("unknown scenario %s" % scenario)
 
@@ -316,9 +317,15 @@ def parse_competitor(path):
             elif parts[0] == "meta" and len(parts) == 3:
                 meta[parts[1]] = parts[2]
             elif parts[0] == "timing" and len(parts) == 4:
+                value = float(parts[2])
+                if not math.isfinite(value) or value <= 0:
+                    raise ValueError("%s:%d: invalid timing" % (path, lineno))
                 timing.append({"metric": parts[1], "value": parts[2], "unit": parts[3]})
             elif parts[0].startswith("w") and len(parts) == 2:
-                mapped[int(parts[0][1:])] = int(parts[1])
+                k = int(parts[0][1:])
+                if k < 0 or k in mapped:
+                    raise ValueError("%s:%d: invalid or repeated window" % (path, lineno))
+                mapped[k] = int(parts[1])
             else:
                 raise ValueError("%s:%d: unrecognised line %r" % (path, lineno, line))
     return reports, mapped, meta, timing
@@ -375,7 +382,7 @@ def count_match(oracle, competitor_by_k, declared_exclusions, missing_as_zero):
     extra = {
         "w%d" % k: rows for k, rows in sorted(competitor_by_k.items()) if k >= len(oracle)
     }
-    return windows, excluded, extra, all_matched
+    return windows, excluded, extra, all_matched and bool(windows) and not extra
 
 
 # ------------------------------------------------------------------ commands
@@ -490,6 +497,10 @@ def runner_oracle(path):
 
 
 def cmd_count_match(args):
+    if args.time_scale <= 0:
+        raise ValueError("time scale must be positive")
+    events = parse_replay(args.replay)
+    ref = ref_counts(events, args.scenario)
     sparq_meta, sparq_timing, cross_check = {}, [], None
     if args.oracle_runner:
         oracle, sparq_meta, sparq_timing = runner_oracle(args.oracle_runner)
@@ -497,7 +508,6 @@ def cmd_count_match(args):
         # treatment the committed replays get: the INDEPENDENT count model re-derives
         # every window from the replay file and must agree. A disagreement means the
         # oracle side itself is untrustworthy — the gate refuses before comparing.
-        ref = ref_counts(parse_replay(args.replay), args.scenario)
         cross_check = {
             "model": "independent per-window count model (rsp4j_compare.ref_counts)",
             "oracle_source": "sparq replay-file runner",
@@ -512,7 +522,15 @@ def cmd_count_match(args):
             }
     else:
         oracle = oracle_counts(args.oracle, args.scenario, args.mode)
+        if oracle != ref:
+            cross_check = {"model": "independent per-window count model (rsp4j_compare.ref_counts)",
+                           "oracle_source": args.oracle, "windows": len(ref), "agrees": False}
     reports, mapped, meta, timing = parse_competitor(args.competitor)
+    for metadata in (sparq_meta, meta):
+        for key, expected in (("time_scale", args.time_scale), ("scenario", args.scenario),
+                              ("replay_events", len(events))):
+            if key in metadata and metadata[key] != str(expected):
+                raise ValueError("runner %s does not match the replay settings" % key)
     rng, step = SCENARIOS[args.scenario]
     dupes, leading = [], []
     if reports:
@@ -645,7 +663,7 @@ def cmd_count_match(args):
     n = len(windows)
     if verdict == "ORACLE-CROSS-CHECK-FAILED":
         sys.stderr.write(
-            "[rsp4j-compare] %s: ORACLE-CROSS-CHECK-FAILED — the sparq runner's per-window "
+            "[rsp4j-compare] %s: ORACLE-CROSS-CHECK-FAILED — the oracle's per-window "
             "counts disagree with the independent model over %s; no rows\n"
             % (args.scenario, repo_rel(args.replay))
         )

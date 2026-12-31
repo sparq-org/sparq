@@ -69,6 +69,8 @@ def main():
     ap.add_argument("--out", type=Path, help="measure mode: write the JSON result here")
     ap.add_argument("--timeout", type=float, default=120.0)
     args = ap.parse_args()
+    if args.repeat <= 0 or (args.mode == "measure" and args.batches <= 0):
+        ap.error("repeat and measurement batches must be positive")
 
     queries = load_queries(args.queries_dir)
     conn = http.client.HTTPConnection("127.0.0.1", args.port, timeout=args.timeout)

@@ -76,6 +76,7 @@ NON-canonical; see research/gap-gsp-2026-07.md.
 
 import argparse
 import json
+import re
 import sys
 import time
 import urllib.error
@@ -128,13 +129,24 @@ def gen_ntriples(target_bytes, tag):
     return "".join(lines)
 
 
+# Only the ground IRIs and simple strings used by these workloads.
+_GROUND = re.compile(
+    r'(<[^>]*>)\s*(<[^>]*>)\s*(<[^>]*>|"[^"\\]*"(?:\^\^<http://www\.w3\.org/2001/XMLSchema#string>)?)\s*\.\s*(?:#.*)?'
+)
+
+
 def canon(nt_text):
-    """Canonical triple set of an N-Triples document: stripped, non-empty,
-    non-comment lines. Sufficient for this harness's ASCII/ground payloads."""
+    """Ignore layout and explicit xsd:string on the generated triples."""
     out = set()
     for raw in nt_text.splitlines():
         line = raw.strip()
         if line and not line.startswith("#"):
+            match = _GROUND.fullmatch(line)
+            if match:
+                s, p, o = match.groups()
+                if o.startswith('"'):
+                    o = o.removesuffix("^^<http://www.w3.org/2001/XMLSchema#string>")
+                line = f"{s} {p} {o} ."
             out.add(line)
     return frozenset(out)
 
@@ -244,7 +256,9 @@ class CssEngine(GspEngine):
         # projection is read-modify-PUT. Recorded as one "post" op (the overhead
         # of the extra GET is part of the honest LOOSE architecture difference).
         status, body = self.get(graph_iri)
-        merged = (body.decode() if status == 200 else "") + nt_body
+        if status != 200 and not absent(status, body):
+            return status, body
+        merged = (body.decode() + "\n" if status == 200 else "") + nt_body
         return self.put(graph_iri, merged)
 
 
@@ -292,6 +306,7 @@ def time_sweep(engine, size, iters):
     """PUT/GET/DELETE latency over `iters` fresh graphs at `size` bytes.
     Only called after gate_roundtrip() passed."""
     payload = gen_ntriples(size, f"t{size}")
+    expected = canon(payload)
     lat = {"put": [], "get": [], "delete": []}
     for i in range(iters):
         graph = f"http://gsp.bench/sweep/{size}/{i}"
@@ -301,10 +316,12 @@ def time_sweep(engine, size, iters):
             ("delete", lambda g=graph: engine.delete(g)),
         ):
             t = time.perf_counter()
-            status = fn()[0]
+            status, body = fn()
             lat[op].append((time.perf_counter() - t) * 1000.0)
-            if status >= 400:
+            if not 200 <= status < 300:
                 raise RuntimeError(f"{engine.name}: timed {op} failed HTTP {status}")
+            if op == "get" and (status != 200 or canon(body.decode()) != expected):
+                raise RuntimeError(f"{engine.name}: timed GET content mismatch")
     for v in lat.values():
         v.sort()
     return lat
@@ -584,6 +601,12 @@ def self_test():
     check("canon set equality", canon(a) == canon(a + "\n# comment\n\n"))
     check("canon counts lines", len(canon(a)) == a.count("\n"))
 
+    simple = '<http://s> <http://p> "a  b" .'
+    typed = '<http://s>\t<http://p>  "a  b"^^<http://www.w3.org/2001/XMLSchema#string>.'
+    check("same string and spacing", canon(simple) == canon(typed))
+    check("literal spaces matter", canon(simple) != canon(simple.replace("  ", " ")))
+    check("other datatypes matter", canon(simple) != canon(typed.replace("#string", "#integer")))
+
     # loopback guard: accepts loopback hosts, refuses others
     for ok_url in (
         "http://127.0.0.1:7033",
@@ -713,6 +736,63 @@ def self_test():
     verdict, detail, _ = run_patch(_NoPatchStore(), "n3-patch", 8, 2)
     check("patch probe records honest n/a", verdict == "n/a" and "405" in detail)
 
+    class _IgnoredDelete(_FakeStore):
+        def delete(self, graph_iri):
+            return 204, b""
+
+    ok, _, _ = run_crud(_IgnoredDelete(), 4, 1)
+    check("crud catches ignored delete", not ok)
+
+    class _LateRejection(_FakeStore):
+        def patch(self, *args):
+            if getattr(self, "accepted", False):
+                return 415, b""
+            self.accepted = True
+            return super().patch(*args)
+
+    verdict, _, lat = run_patch(_LateRejection(), "n3-patch", 2, 1)
+    check("later rejection fails", verdict == "fail" and lat is None)
+
+    class _BrokenRead(CssEngine):
+        def get(self, graph_iri):
+            return 500, b""
+
+        def put(self, graph_iri, nt_body):
+            return 204, b""
+
+    check("merge propagates read failure", _BrokenRead("css", "").post("g", a)[0] == 500)
+
+    class _NoNewline(CssEngine):
+        def get(self, graph_iri):
+            return 200, simple.encode()
+
+        def put(self, graph_iri, nt_body):
+            return (204 if len(canon(nt_body)) == 2 else 400), b""
+
+    check("merge separates triples", _NoNewline("css", "").post("g", dels[0])[0] == 204)
+
+    class _Redirect(_FakeStore):
+        def delete(self, graph_iri):
+            return 307, b""
+
+    try:
+        time_sweep(_Redirect(), 16, 1)
+    except RuntimeError:
+        pass
+    else:
+        failures.append("timed DELETE accepted a redirect")
+
+    class _EmptyRead(_FakeStore):
+        def get(self, graph_iri):
+            return 200, b""
+
+    try:
+        time_sweep(_EmptyRead(), 16, 1)
+    except RuntimeError:
+        pass
+    else:
+        failures.append("timed GET lost content")
+
     # URL building: graph IRI is percent-encoded into the query string
     eng = GspEngine("t", "http://127.0.0.1:1/sparql/graph")
     check(
@@ -760,6 +840,9 @@ def main():
     iters = args.iters if args.iters is not None else (3 if args.smoke else 10)
     crud_ops = args.crud_ops if args.crud_ops is not None else (24 if args.smoke else 200)
     patch_ops = args.patch_ops if args.patch_ops is not None else (12 if args.smoke else 120)
+
+    if not sizes or min(*sizes, iters, crud_ops, patch_ops, args.crud_resources, args.patch_resources) < 1:
+        ap.error("sizes, iterations, operations and resource counts must be positive")
 
     engines = []
     if args.sparq:

@@ -63,6 +63,7 @@ import argparse
 import http.client
 import http.server
 import json
+import math
 import os
 import random
 import shutil
@@ -457,6 +458,14 @@ def run_jena(arq: str, query: str, timeout: float, workdir: str) -> tuple[list[d
     return doc["results"]["bindings"], wall_us
 
 
+def checked_time(rows, us, expected):
+    if not rows_agree(rows, expected):
+        raise ValueError("timed result differs from the oracle")
+    if not math.isfinite(us) or us <= 0:
+        raise ValueError("invalid execution time")
+    return us
+
+
 def virtual_cell(run, proxies: dict, relevant: set[str], expected: list[dict], iters: int) -> dict:
     """One engine of the virtual regime. `run()` returns (bindings, us, extra fields). The
     first run is counted and must agree with `expected` before any run is timed."""
@@ -474,7 +483,7 @@ def virtual_cell(run, proxies: dict, relevant: set[str], expected: list[dict], i
         cell["source_selection"] = {"precision": p, "recall": r}
         cell["agrees_with_explicit_oracle"] = rows_agree(bindings, expected)
         if cell["agrees_with_explicit_oracle"] and iters:
-            cell["best_us"] = round(min(run()[1] for _ in range(iters)))
+            cell["best_us"] = round(min(checked_time(*run()[:2], expected) for _ in range(iters)))
     except (RuntimeError, OSError, subprocess.TimeoutExpired, KeyError, ValueError) as e:
         cell["status"] = "error"
         cell["error"] = str(e)[-500:]
@@ -714,18 +723,19 @@ def run_panel(args) -> int:
                     for _ in range(iters):
                         try:
                             if eng == "sparq":
-                                _, w = run_sparq(fed_endpoint, explicit_q, args.query_timeout)
+                                rows, w = run_sparq(fed_endpoint, explicit_q, args.query_timeout)
                             elif eng == "comunica":
-                                _, w, _ = run_comunica(
+                                rows, w, _ = run_comunica(
                                     args.comunica_runner, explicit_q, [], args.query_timeout
                                 )
                             else:
-                                _, w = run_jena(args.jena_arq, explicit_q, args.query_timeout, workdir)
-                        except (RuntimeError, OSError, subprocess.TimeoutExpired) as e:
+                                rows, w = run_jena(args.jena_arq, explicit_q, args.query_timeout, workdir)
+                            walls.append(checked_time(rows, w, oracle[eng]))
+                        except (RuntimeError, OSError, subprocess.TimeoutExpired, KeyError, ValueError) as e:
+                            exit_code = 1
                             qres["explicit"][eng]["timing_error"] = str(e)[-300:]
                             break
-                        walls.append(w)
-                    if walls:
+                    if len(walls) == iters:
                         qres["explicit"][eng]["best_us"] = round(min(walls))
                         qres["explicit"][eng]["iters"] = len(walls)
 
@@ -753,7 +763,7 @@ def run_panel(args) -> int:
                     log(f"{q['id']} [{eng} virtual]: result set differs from the explicit oracle")
                 # The members don't share triples or blank nodes, so both regimes have the
                 # same answer. For sparq a difference is a bug. For Comunica it is reported.
-                if eng == "sparq" and not cell.get("agrees_with_explicit_oracle"):
+                if eng == "sparq" and (cell.get("status") == "error" or not cell.get("agrees_with_explicit_oracle")):
                     exit_code = 1
 
         if not agreed_any:
@@ -877,6 +887,7 @@ def self_test() -> int:
 
     # Source-selection math.
     check("precision/recall", precision_recall({"a", "b"}, {"a"}) == (0.5, 1.0))
+    check("partial recall", precision_recall({"a"}, {"a", "b"}) == (1.0, 0.5))
     check("precision empty contacted", precision_recall(set(), {"a"}) == (None, 0.0))
 
     # Virtual cells: counted first, timed only when the answer agrees.
@@ -905,6 +916,10 @@ def self_test() -> int:
     check("virtual timed", cell.get("best_us") == 5 and cell["note"] == 1)
     cell = virtual_cell(fake_run([row_b]), fakes, {"vendor"}, [row_a], 3)
     check("virtual difference is not timed", not cell["agrees_with_explicit_oracle"] and "best_us" not in cell)
+
+    for us in (0, -1, float("nan"), float("inf")):
+        cell = virtual_cell(lambda: ([row_a], us, {}), fakes, {"vendor"}, [row_a], 1)
+        check("invalid virtual time", cell.get("status") == "error" and "best_us" not in cell)
 
     # Probe query shape.
     check("probe has limit 1", block_probe_query(q1["blocks"][0]).rstrip().endswith("LIMIT 1"))
@@ -946,6 +961,8 @@ def main() -> int:
         return self_test()
     if args.scale is None:
         args.scale = 40 if args.smoke else 500
+    if args.scale < 1 or (not args.smoke and args.iters < 1):
+        ap.error("scale and timed iterations must be positive")
     return run_panel(args)
 
 

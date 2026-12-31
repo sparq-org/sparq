@@ -46,6 +46,11 @@ trap 'rm -rf "$TMP"' EXIT
 # ---- 3. forward the 3-column hook contract on STDOUT (advisory metric passes through) ----
 fail=0
 seen=0
+# A duplicate can hide a missing window in the total.
+if ! awk -F'\t' '$1 ~ /_rows$/ && (NF != 3 || $3 != "rows" || seen[$1]++) {exit 1}' "$TMP/rsp.tsv"; then
+  echo "[rsp] ERROR: malformed or repeated row metric" >&2
+  fail=1
+fi
 while IFS=$'\t' read -r metric value unit; do
   [ -n "$metric" ] || continue
   case "$metric" in
@@ -86,6 +91,10 @@ if [ -x "$REPLAY_BIN" ]; then
     if ! "$REPLAY_BIN" --replay "$ROOT/bench/rsp/replay/$rfile.ts.tsv" --scenario "$scenario" \
          > "$TMP/replay.tsv" 2>"$TMP/replay.err"; then
       echo "[rsp] ERROR: replay_runner failed for $scenario" >&2; cat "$TMP/replay.err" >&2; fail=1; continue
+    fi
+    if ! awk -F'\t' '$1 ~ /^w[0-9]/ && (NF != 2 || seen[$1]++) {exit 1}' "$TMP/replay.tsv"; then
+      echo "[rsp] ERROR: malformed or repeated window for $scenario" >&2
+      fail=1
     fi
     got=0
     while IFS=$'\t' read -r wk rows _; do

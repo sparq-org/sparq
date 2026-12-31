@@ -133,6 +133,13 @@ def compare(raw: dict) -> tuple[dict, bool]:
             }
         )
 
+    manifest = json.loads((Path(__file__).parent / "fixtures/manifest.json").read_text())
+    if raw.get("suite_id") == manifest["suite_id"]:
+        expected = {f["id"]: (f["query"], f["expected_rows"]) for f in manifest["fixtures"]}
+        actual = {f["id"]: (f.get("query_file"), f["expected_rows"]) for f in fixtures}
+        if actual != expected:
+            raise ValueError("driver fixtures differ from the committed manifest")
+
     envelope = {
         "schema_version": 1,
         "suite_id": raw.get("suite_id"),
@@ -197,6 +204,36 @@ def self_test() -> None:
     assert not equal and envelope["overall_verdict"] == "behind", (
         "mutation witness must turn the differential red"
     )
+    mutant["fixtures"].append(dict(mutant["fixtures"][0], id="match", comunica=[{"x": iri_a}]))
+    envelope, equal = compare(mutant)
+    assert not equal and envelope["overall_verdict"] == "behind"
+    assert [row["verdict"] for row in envelope["comparisons"]] == ["behind", "parity"]
+    manifest = json.loads((Path(__file__).parent / "fixtures/manifest.json").read_text())
+    cases = []
+    for fixture in manifest["fixtures"]:
+        rows = [row_a] * fixture["expected_rows"]
+        cases.append(dict(fixture, query_file=fixture["query"], sparq=rows, comunica=rows))
+    panel = dict(mutant, suite_id=manifest["suite_id"], fixtures=cases)
+    assert compare(panel)[1]
+    short = dict(cases[0], sparq=[row_a], comunica=[row_a], expected_rows=1)
+    for incomplete in (cases[:-1], [short, *cases[1:]]):
+        try:
+            compare(dict(panel, fixtures=incomplete))
+        except ValueError:
+            pass
+        else:
+            raise AssertionError("incomplete fixture corpus passed")
+    assert canonical_term(dict(plain, **{"xml:lang": "EN"})) == canonical_term(
+        dict(plain, **{"xml:lang": "en"})
+    )
+    assert canonical_term(dict(plain, datatype="urn:type")) != canonical_term(plain)
+    assert canonical_row({}) != canonical_row({"x": dict(plain, value="")})
+    try:
+        canonical_term({"type": "bnode", "value": "a"})
+    except ValueError:
+        pass
+    else:
+        raise AssertionError("blank nodes are outside this corpus")
 
 
 def print_table(envelope: dict) -> None:

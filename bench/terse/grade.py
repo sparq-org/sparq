@@ -36,14 +36,21 @@ def sh(cmd: list[str]) -> tuple[int, str, str]:
 
 
 def run_query(cli: str, data: str, sparql: str) -> tuple[bool, frozenset]:
-    """Run SPARQL via sparq-cli; return (ok, set-of-result-rows). Rows are the TSV body lines
-    (header dropped), so the answer-SET semantics ignore row order."""
+    """Read SELECT bindings as a set, preserving unbound cells and variable names."""
     code, out, _ = sh([cli, "query", data, "turtle", sparql, "--format", "tsv"])
-    if code != 0:
+    if code != 0 or not out.endswith("\n"):
         return False, frozenset()
-    lines = [ln for ln in out.splitlines()]
-    body = lines[1:] if lines else []  # drop the variable-name header line
-    return True, frozenset(ln for ln in body if ln.strip())
+    header, *body = out[:-1].split("\n")
+    names = header.split("\t")
+    if not all(v.startswith("?") for v in names) or len(set(names)) != len(names):
+        return False, frozenset()
+    rows = set()
+    for line in body:
+        cells = line.split("\t")
+        if len(cells) != len(names):
+            return False, frozenset()
+        rows.add(tuple(sorted(zip(names, cells))))
+    return True, frozenset(rows)
 
 
 def f1(pred: frozenset, gold: frozenset) -> float:
@@ -122,9 +129,11 @@ def load_schema_terms(cli: str, data: str) -> frozenset:
     terms = set()
     for var, pat in (("p", "?x ?p ?o"), ("c", "?x a ?c"), ("sub", "?sub ?p2 ?o2"),
                      ("ob", "?x2 ?p3 ?ob FILTER(isIRI(?ob))")):
-        _, rows = run_query(cli, data, f"SELECT DISTINCT (STR(?{var}) AS ?out) WHERE {{ {pat} }}")
+        ok, rows = run_query(cli, data, f"SELECT DISTINCT (STR(?{var}) AS ?out) WHERE {{ {pat} }}")
+        if not ok:
+            raise RuntimeError(f"schema query failed for {var}")
         for row in rows:
-            terms.add(row.strip().strip('"'))
+            terms.add(dict(row)["?out"].strip('"'))
     return frozenset(terms)
 
 
@@ -157,7 +166,9 @@ def main(argv: list[str]) -> int:
 
     rows = []
     for tid, task in tasks.items():
-        _, gold_rows = run_query(args.cli, args.data, task["gold_sparql"])
+        gold_ok, gold_rows = run_query(args.cli, args.data, task["gold_sparql"])
+        if not gold_ok:
+            raise RuntimeError(f"gold query failed for {tid}")
         concepts = task.get("concepts", {})
         for arm in ("A", "B", "C"):
             ref = refs[tid][arm]
@@ -174,33 +185,27 @@ def main(argv: list[str]) -> int:
                     canonical = exp["canonical_sparql"]
                     resolutions = exp.get("resolutions", [])
                     parses = True
-                    _, ans = run_query(args.cli, args.data, canonical)
+                    ok, ans = run_query(args.cli, args.data, canonical)
                     terse_error = None
                 else:
                     canonical = None
                     resolutions = []
-                    parses = False
+                    parses = ok = False
                     ans = frozenset()
                     terse_error = exp.get("error")
             grd = grounded(canonical, schema_terms) if canonical else False
-            acc = f1(ans, gold_rows)
+            phrase, marker, _ = (terse_error or "").partition(" not bound (")
+            abstained = (arm == "C" and task["stratum"] == "negative" and not concepts
+                         and bool(marker) and phrase.startswith('V("') and phrase in ref)
+            acc = f1(ans, gold_rows) if ok or abstained else 0.0
             # resolution correctness (arm C, when the task declares gold concepts)
             res_correct = None
             if arm == "C" and concepts:
-                if not resolutions:
-                    # the V() loud-failed; correct ONLY if the phrase was deliberately absent
-                    # (a negative-stratum task with no gold concept binding for that phrase).
-                    res_correct = 1.0 if task["stratum"] == "negative" else 0.0
-                else:
-                    hits = 0
-                    for r in resolutions:
-                        gold_iri = concepts.get(r["phrase"])
-                        if gold_iri and r["iri"] == gold_iri:
-                            hits += 1
-                    res_correct = hits / len(concepts) if concepts else None
-            elif arm == "C" and task["stratum"] == "negative":
-                # negative arm-C task whose V() phrase is absent: a loud-fail IS the right answer.
-                res_correct = 1.0 if not parses else (1.0 if acc == 1.0 else 0.0)
+                hits = {r["phrase"] for r in resolutions if concepts.get(r["phrase"]) == r["iri"]}
+                wrong = any(concepts.get(r["phrase"]) != r["iri"] for r in resolutions)
+                res_correct = 0.0 if wrong else len(hits) / len(concepts)
+            elif arm == "C" and task["stratum"] == "negative" and 'V("' in ref:
+                res_correct = float(abstained)
 
             rows.append({
                 "task": tid, "stratum": task["stratum"], "arm": arm,
