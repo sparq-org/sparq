@@ -1,15 +1,14 @@
 {
  "pr": 8332,
- "sha": "6f50c6c71bbfa00774380a4c98c6245eeda5bb84",
+ "sha": "da4100c9aa1aea34d361f880515704b293b8b60a",
  "title": "feat(sparq-fedclient): ask again when an endpoint cuts its answer off",
  "message": "",
  "thread": "cmsg_01SxfworQBfyevnJT75QXMSG8CkAPdXEJ9xkkGbFNHLbAq",
  "joined": "2026-12-31T04:05:31.422875+00:00",
- "hold_from": "2026-12-31T04:05:31.422875+00:00",
+ "hold_from": "2026-12-31T05:04:51.779610+00:00",
  "reruns": 0,
  "built_with": "",
  "fixes_main": "",
- "note": "waiting for ci-fast to finish",
- "side_check_ok": "",
- "state": "waiting"
+ "note": "",
+ "side_check_ok": ""
 }
