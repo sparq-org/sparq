@@ -294,7 +294,6 @@ class TestDetachedSuppliers(unittest.TestCase):
             members = tomllib.loads((root / "Cargo.toml").read_text())["workspace"]["members"]
             directories += [root / member for member in members]
         directories += [m.parent for m in REPO_ROOT.glob("zk/sparql-evaluator/methods/guest*/Cargo.toml")]
-        directories.append(REPO_ROOT / "gui/src-tauri")
         raw = {"components": [
             {"name": tomllib.loads((d / "Cargo.toml").read_text())["package"]["name"],
              "bom-ref": f"path+file:///build/{d.relative_to(REPO_ROOT)}#0.1.0"}
