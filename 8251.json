@@ -1,0 +1,14 @@
+{
+ "pr": 8251,
+ "sha": "7f69d5c96afa95e7ce05e16bd1877bbd8609b899",
+ "title": "fix(js): streams wait for their reader instead of losing the data",
+ "message": "",
+ "thread": "cmsg_01SxfworQBfyevnJT75QXMSGX6rERL2sndo3byws5Axapj",
+ "joined": "2026-12-31T02:38:06.001462+00:00",
+ "hold_from": "2026-12-31T02:38:06.001462+00:00",
+ "reruns": 0,
+ "built_with": "",
+ "fixes_main": "",
+ "note": "",
+ "side_check_ok": ""
+}
