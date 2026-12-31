@@ -6,8 +6,12 @@
 require a review. People and agents must never approve or merge this PR by hand.
 The maintainer can [hold a release](#controls) by requesting changes.
 
-1. Every hour at minute 43 UTC, [release-train.yml](../.github/workflows/release-train.yml)
-   checks out `main`. If main moves during the decision, the job reloads the
+1. About once an hour, [release-train.yml](../.github/workflows/release-train.yml)
+   checks out `main`. GitHub can start its schedule hours late, so
+   [post-merge.yml](../.github/workflows/post-merge.yml) also starts it after a merge
+   when the last run is 50 minutes old. While a release is on its way nothing else
+   merges, so the train then starts itself again after ten minutes, for up to twelve
+   hours per version PR and per version commit. If main moves during the decision, the job reloads the
    code and tags. After three attempts it reports `WAIT` in the summary.
    If shipped content changed since the last final tag, the App opens or
    updates one PR from `release-plz-main`. Changes can accumulate for up to

@@ -448,7 +448,8 @@ push can replace a waiting push because it covers all changes since each suite l
 ran. Separate groups by event and by `all` or `due` protect the hourly failure check
 and manual requests for every suite. Active runs finish. All groups share a job
 queue so starts cannot overlap. One job checks out `main` once, starts
-the suites that are due, updates issues and retries jobs that got no runner. A failed
+the suites that are due, updates issues, retries jobs that got no runner and starts a late
+release train. A failed
 step leaves the job red and the remaining steps still run.
 
 `scripts/post_merge_batch.py` starts the suites listed in

@@ -373,6 +373,7 @@ jobs:
           python3 scripts/coverage-gate.py --self-test
           python3 scripts/tests/test_nightly_alerts.py
           python3 scripts/tests/test_retry_unstarted.py
+          python3 scripts/tests/test_release_clock.py
           python3 scripts/bench-triage.py --self-test
           python3 scripts/bench_hardzone.py --self-test
           python3 scripts/tests/test_bench_hardzone_wiring.py
