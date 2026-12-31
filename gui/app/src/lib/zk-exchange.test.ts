@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import type { WasmModule } from "@sparq/client";
 import { wasm } from "../../test-support/wasm.js";
+import { checkRepeatedAsk } from "../../test-support/public-ask.js";
 import { SAMPLE_FORMAT, SAMPLE_TURTLE } from "../data/sample-graph.js";
 import {
   alterProof, exchange, FACT_LIMIT, FACTS_QUERY, QUESTIONS, readAnswer, selectFacts, WRAPPER,
@@ -115,4 +116,23 @@ test("a proved graph reads as triples", async () => {
   ] } })), { kind: "table", columns: ["Subject", "Predicate", "Object"], rows: [
     ["_:c14n0", "<urn:p>", "<urn:a>"], ["<urn:a>", "<urn:p>", '"x"@en'], ["<urn:a>", "<urn:p>", '"1"^^xsd:integer'],
   ] });
+});
+
+test("fresh GUI exchanges of the same sample ASK respect public field boundaries", async () => {
+  // Reuse one synthetic issuance so a new credential cannot explain fresh fields.
+  let fixture: { documents: string[]; issued: string } | undefined;
+  const sameCredential: ZkModule = {
+    ...api,
+    issueCredentials(schema, method, seed, documents) {
+      fixture ??= { documents, issued: api.issueCredentials(schema, method, seed, documents) };
+      assert.deepEqual(documents, fixture.documents);
+      return fixture.issued;
+    },
+  };
+  const input = { facts: sampleFacts(), question: QUESTIONS[0].sparql };
+  const first = await exchange(sameCredential, input);
+  const second = await exchange(sameCredential, input);
+  checkRepeatedAsk(
+    [first.result.presentation, second.result.presentation], "https://verifier.invalid", true,
+  );
 });
