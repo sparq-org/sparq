@@ -233,6 +233,9 @@ pub enum Component {
     /// (sq-vg3y) `sh:uniqueMembers true` — value nodes must be SHACL
     /// lists whose members are pairwise distinct (`sh:UniqueMembersConstraintComponent`).
     UniqueMembers,
+    /// `sh:uniqueMembers false`: value nodes must be SHACL lists, whose members may
+    /// repeat (`sh:UniqueMembersConstraintComponent`).
+    RepeatedMembers,
     /// (sq-vg3y) `sh:maxListLength` — value nodes must be SHACL lists
     /// with at most N members (`sh:MaxListLengthConstraintComponent`).
     MaxListLength(u64),
@@ -1205,9 +1208,9 @@ impl ShapesModel {
 
     /// The shapes-graph nodes for which `sh:closed sh:ByTypes` allows `property`,
     /// by the `collectProperties` algorithm of SHACL 1.2 §4.8.1 read backwards.
-    /// A node allows the paths of its property shapes and what its superclasses,
-    /// the shapes that target it by class and the shapes it names via
-    /// `sh:node` allow.
+    /// A node allows the paths of its property shapes. A class also allows what its
+    /// superclasses and the shapes that target it do, and a node shape what the
+    /// shapes that it names via `sh:node` do.
     pub(crate) fn by_types_nodes(&self, property: &str) -> Arc<FxHashSet<Term>> {
         if let Some(nodes) = self.by_types_nodes.lock().unwrap().get(property) {
             return nodes.clone();
@@ -1220,12 +1223,19 @@ impl ShapesModel {
             .filter(|shape| g.object(shape, &sh("path")).as_ref() == Some(&path))
             .flat_map(|shape| g.subjects(&sh("property"), shape))
             .collect();
+        let shape_class = iri(&sh("ShapeClass"));
+        let [class, node_shape] = [iri(RDFS_CLASS), iri(&sh("NodeShape"))];
+        let is_a = |node: &Term, kind| {
+            g.is_instance_of(node, kind) || g.is_instance_of(node, &shape_class)
+        };
         let mut nodes = FxHashSet::default();
         while let Some(node) = pending.pop() {
             if nodes.insert(node.clone()) {
-                pending.extend(g.subjects(RDFS_SUBCLASS_OF, &node));
-                pending.extend(g.objects(&node, &sh("targetClass")));
-                pending.extend(g.subjects(&sh("node"), &node));
+                let mut classes = g.subjects(RDFS_SUBCLASS_OF, &node);
+                classes.extend(g.objects(&node, &sh("targetClass")));
+                pending.extend(classes.into_iter().filter(|c| is_a(c, &class)));
+                let shapes = g.subjects(&sh("node"), &node).into_iter();
+                pending.extend(shapes.filter(|s| is_a(s, &node_shape)));
             }
         }
         let nodes = Arc::new(nodes);
@@ -2250,13 +2260,16 @@ impl ShapesModel {
                 }
             }
         }
-        // (sq-vg3y) `sh:uniqueMembers true` (SHACL-1.2): SHACL-list value
-        // nodes must have pairwise-distinct members.
-        if let Some(o) = g
-            .object(node, &sh("uniqueMembers"))
-            .filter(|o| is_true(Some(o)))
-        {
-            c.push(Component::UniqueMembers, &[("uniqueMembers", &o)]);
+        // `sh:uniqueMembers` (SHACL-1.2): value nodes must be SHACL lists, and with
+        // `true` their members must be pairwise distinct.
+        match g.object(node, &sh("uniqueMembers")) {
+            Some(o) if is_true(Some(&o)) => {
+                c.push(Component::UniqueMembers, &[("uniqueMembers", &o)]);
+            }
+            Some(Term::Literal(l)) if l.datatype() == oxrdf::vocab::xsd::BOOLEAN => {
+                c.push(Component::RepeatedMembers, &[("uniqueMembers", &l.into())]);
+            }
+            _ => {}
         }
         // (sq-vg3y) `sh:uniqueValuesFor` (SHACL-1.2): one property IRI or
         // a SHACL list of property IRIs forming a composite uniqueness key.

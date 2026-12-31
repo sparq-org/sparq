@@ -505,12 +505,15 @@ on the same thread to count engine calls. Direct index lookups contribute zero.
 rdf:langString )`, `sh:nodeKind ( sh:BlankNode sh:IRI )` — conform a value node
 when it matches ANY listed datatype / kind (the single-IRI form is the singleton
 case). `sh:closed sh:ByTypes` is the "close by types" mode: the allowed-predicate
-set is recomputed per value node from its `rdf:type`s (transitively through
-`rdfs:subClassOf` / inbound `sh:targetClass` / `sh:node`, SHACL §4.8.1), unlike
-`sh:closed true` which fixes it to the shape's own `sh:property` paths. The four
+set is recomputed per value node from its `rdf:type`s, unlike `sh:closed true` which
+fixes it to the shape's own `sh:property` paths. From a type that the shapes graph
+declares as an `rdfs:Class` it goes on through `rdfs:subClassOf` and inbound
+`sh:targetClass`, and from a declared `sh:NodeShape` through `sh:node` (a
+`sh:ShapeClass` is both, SHACL §4.8.1). The shape's own properties count only if
+the shape is one of these types. The four
 SHACL list constraints validate that each value node is a well-formed SHACL list:
 `sh:memberShape` (every member conforms to a shape), `sh:uniqueMembers true`
-(members pairwise distinct), `sh:min`/`sh:maxListLength` (member-count bounds),
+(members pairwise distinct; with `false` the values still have to be lists), `sh:min`/`sh:maxListLength` (member-count bounds),
 and `sh:uniqueValuesFor` (the listed properties' values are unique across the
 shape's target nodes — one IRI, or a SHACL list for a composite key). A value that
 is not a well-formed SHACL list violates the list constraints; a node with no

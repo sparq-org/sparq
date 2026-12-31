@@ -983,6 +983,67 @@ fn closed_by_types_uses_properties_of_value_node_types() {
     assert!(closed[0].focus_node.to_string().contains("RootInstance"));
 }
 
+/// The properties come from the types of the value node, by `collectProperties` in SHACL 1.2
+/// Core. It visits superclasses and targeting shapes only from a node that the shapes graph
+/// declares as a class, and `sh:node` only from a declared node shape.
+#[test]
+fn closed_by_types_visits_declared_classes_and_shapes() {
+    let by_types = |rest: &str| {
+        let shapes = format!(
+            "ex:S sh:targetNode ex:x ; sh:closed sh:ByTypes ; sh:property [ sh:path ex:own ] .
+             ex:Up sh:property [ sh:path ex:up ] . ex:Of sh:property [ sh:path ex:of ] .
+             ex:C sh:property [ sh:path ex:c ], [ sh:path ( ex:c ex:own ) ] ; {rest} ."
+        );
+        let r = run(
+            "ex:x a ex:C ; ex:own 1 ; ex:c 1 ; ex:up 1 ; ex:of 1 .",
+            &shapes,
+        );
+        assert_eq!(
+            count_component(&r, "ClosedConstraintComponent"),
+            r.results.len()
+        );
+        let path = |x: &sparq_shacl::ValidationResult| match &x.path {
+            Some(sparq_shacl::Path::Predicate(p)) => p.rsplit('/').next().unwrap().to_string(),
+            other => panic!("{other:?}"),
+        };
+        let mut paths: Vec<_> = r.results.iter().map(path).collect();
+        paths.sort();
+        paths.join(" ")
+    };
+    let up = "rdfs:subClassOf ex:Up";
+    let node = "sh:node ex:Up";
+    for (rest, reported) in [
+        // The shape's own properties don't count, and those of the type always do.
+        ("ex:p 1".to_string(), "of own up"),
+        (up.to_string(), "of own up"),
+        (format!("a rdfs:Class ; {up}"), "of own"),
+        (format!("a sh:ShapeClass ; {up}"), "of own"),
+        (format!("a sh:NodeShape ; {up}"), "of own up"),
+        (node.to_string(), "of own up"),
+        (format!("a sh:NodeShape ; {node}"), "of own"),
+        (format!("a sh:ShapeClass ; {node}"), "of own"),
+        (format!("a rdfs:Class ; {node}"), "of own up"),
+        ("ex:p 1 . ex:Of sh:targetClass ex:C".into(), "of own up"),
+        ("a rdfs:Class . ex:Of sh:targetClass ex:C".into(), "own up"),
+        (
+            format!("a ex:Meta ; {up} . ex:Meta rdfs:subClassOf rdfs:Class"),
+            "of own",
+        ),
+        // The superclass in the middle has to be declared too.
+        (
+            format!("a rdfs:Class ; rdfs:subClassOf ex:Mid . ex:Mid {up}"),
+            "of own up",
+        ),
+        (
+            format!("a rdfs:Class ; rdfs:subClassOf ex:Mid, ex:C . ex:Mid a rdfs:Class ; {up}"),
+            "of own",
+        ),
+        ("sh:closed sh:ByTypes . ex:x a ex:Up".into(), "of own up"),
+    ] {
+        assert_eq!(by_types(&rest), reported, "{rest}");
+    }
+}
+
 // ---- sh:memberShape ----
 
 #[test]
@@ -1103,6 +1164,25 @@ fn unique_members_flags_duplicate_and_nonlist() {
     assert!(!r.conforms, "{}", r.to_text());
     // ex:dup (duplicate 1) + ex:notAList (not a list) -> two results; ex:uniq ok.
     assert_eq!(count_component(&r, "UniqueMembersConstraintComponent"), 2);
+}
+
+/// The values are lists with either value of the parameter. With `false` members may repeat.
+#[test]
+fn repeated_members_still_have_to_be_in_a_list() {
+    let data = "ex:x ex:p ( 1 2 ), ( 1 1 ), (), 5, ex:open, ex:two .
+        ex:open rdf:first 1 . ex:two rdf:first 1, 2 ; rdf:rest () .";
+    for (value, violations, details) in
+        [("true", 4, 1), ("false", 3, 0), ("'0'^^xsd:boolean", 3, 0)]
+    {
+        let shape = "ex:S sh:targetNode ex:x ; sh:path ex:p ;";
+        let r = run(data, &format!("{shape} sh:uniqueMembers {value} ."));
+        let found = count_component(&r, "UniqueMembersConstraintComponent");
+        assert_eq!((found, r.results.len()), (violations, violations), "{r:?}");
+        let found: usize = r.results.iter().map(|x| x.details.len()).sum();
+        assert_eq!(found, details, "{value}");
+        let nested = format!("{shape} sh:node [ sh:uniqueMembers {value} ] .");
+        assert_eq!(run(data, &nested).results.len(), violations, "{value}");
+    }
 }
 
 // (sq-f8gu) sh:uniqueMembers emits one sh:detail sub-result per

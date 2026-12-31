@@ -480,6 +480,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   whose `sh:construct` doesn't parse, or whose `sh:object` is an unknown function. A rule with two
   queries is ill-formed; before, one of them ran.
 
+- **sparq-shacl:** `sh:closed sh:ByTypes` takes the allowed properties only from the types of the
+  value node, as SHACL 1.2 says. The shape's own properties no longer count by themselves, and
+  superclasses and `sh:node` only for what the shapes graph declares as a class or a node shape.
+  `sh:uniqueMembers false` still reports values that are not lists.
+
 - **sparq-fedclient:** a brTPF binding restricts the position its variable has in the
   pattern, whatever the variable is called, and `BrTpfSource::solutions` returns each match
   once. `encode_bindings_text` takes the pattern as its first argument.

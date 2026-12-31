@@ -2631,7 +2631,6 @@ impl<'a> Validator<'a> {
                 // A value supplied by sh:values can have outgoing triples
                 // even if the focus itself is absent from the dictionary.
                 let base: FxHashSet<_> = names().into_iter().collect();
-                let shape = &self.shapes.shapes[sid].node;
                 for v in values {
                     let types = if *by_types {
                         self.data.objects(v, crate::view::RDF_TYPE)
@@ -2640,7 +2639,7 @@ impl<'a> Validator<'a> {
                     };
                     let allowed_by_types = |p: &str| {
                         let nodes = self.shapes.by_types_nodes(p);
-                        nodes.contains(shape) || types.iter().any(|ty| nodes.contains(ty))
+                        types.iter().any(|ty| nodes.contains(ty))
                     };
                     for (p, o) in self.data.predicate_objects(v) {
                         if let Term::NamedNode(p) = p {
@@ -2732,13 +2731,16 @@ impl<'a> Validator<'a> {
             // non-list, or a list with duplicate members, is one result on v.
             // (sq-f8gu) A duplicate-bearing list carries one `sh:detail` sub-result
             // per DUPLICATED member (each duplicated value reported once via
-            // `sh:value`); a non-list value carries no details.
-            Component::UniqueMembers => {
+            // `sh:value`); a non-list value carries no details. With `false` the members
+            // may repeat.
+            Component::UniqueMembers | Component::RepeatedMembers => {
+                let unique = matches!(comp, Component::UniqueMembers);
                 for v in values {
                     let members = self.data.list_strict(v);
                     let duplicates: Vec<Term> = match &members {
                         None => Vec::new(),
-                        Some(ms) => duplicate_members(ms),
+                        Some(ms) if unique => duplicate_members(ms),
+                        Some(_) => Vec::new(),
                     };
                     if members.is_none() || !duplicates.is_empty() {
                         let mut r = self.result(
@@ -4175,7 +4177,8 @@ mod tests {
             ("ex:doc ex:editor ex:b .", 1, 1),
         ] {
             let data = ttl(&format!(
-                "ex:doc ex:title 'Report' . ex:a ex:name 'A' . ex:b ex:extra 1 . {links}"
+                "ex:doc ex:title 'Report' . ex:a a ex:Agent ; ex:name 'A' .
+                 ex:b a ex:Agent ; ex:extra 1 . {links}"
             ));
             let run = || crate::validate_with_model(&data, &model);
             let before = CLOSED_BASE_BUILDS.with(Cell::get);
@@ -4241,7 +4244,11 @@ mod tests {
             ("sh:targetSubjectsOf ex:extra", "true", 0),
             ("sh:targetNode ex:root ; sh:path ex:link", "true", 0),
             ("sh:targetSubjectsOf ex:owner", "true", 1),
-            ("sh:targetNode ex:a", "sh:ByTypes", 0),
+            (
+                "sh:targetNode ex:a",
+                "sh:ByTypes ; sh:ignoredProperties (ex:owner)",
+                0,
+            ),
         ] {
             let shapes = ttl(&format!(
                 "ex:S {target} ; sh:closed {mode} ;
@@ -4315,7 +4322,8 @@ mod tests {
                 "@prefix rdfs: <http://www.w3.org/2000/01/rdf-schema#> .
                  ex:S sh:targetSubjectsOf ex:updated ; sh:closed sh:ByTypes ;
                       sh:ignoredProperties (ex:updated) .
-                 ex:A rdfs:subClassOf ex:Item . ex:B rdfs:subClassOf ex:Item .
+                 ex:A a rdfs:Class ; rdfs:subClassOf ex:Item .
+                 ex:B a rdfs:Class ; rdfs:subClassOf ex:Item .
                  ex:Item sh:property [ sh:path ex:name ] {extra} ."
             ));
             let model = ShapesModel::parse(&shapes);
@@ -4355,8 +4363,8 @@ mod tests {
         data.insert_triple(iri("urn:ex:a"), iri("urn:raw p"), iri("urn:o"))
             .unwrap();
         for (target, count) in [
-            ("sh:targetObjectsOf ex:link", 5),
-            ("sh:targetNode ex:f ; sh:path ex:link", 5),
+            ("sh:targetObjectsOf ex:link", 7),
+            ("sh:targetNode ex:f ; sh:path ex:link", 7),
             // An unknown focus can still contribute a value via sh:values.
             ("sh:targetNode ex:missing ; sh:values ex:b", 2),
             ("sh:targetObjectsOf ex:lang ; sh:values ex:b", 2),
@@ -4364,11 +4372,12 @@ mod tests {
             ("sh:targetObjectsOf ex:triple ; sh:values ex:b", 2),
         ] {
             let mut shapes = ttl(&format!(
-                r#"ex:S {target} ; sh:closed sh:ByTypes ; sh:severity sh:Warning ;
+                r#"@prefix rdfs: <http://www.w3.org/2000/01/rdf-schema#> .
+                   ex:S {target} ; sh:closed sh:ByTypes ; sh:severity sh:Warning ;
                         sh:ignoredProperties (ex:skip) ; sh:property [ sh:path ex:own ] .
-                   ex:A <http://www.w3.org/2000/01/rdf-schema#subClassOf> ex:Base .
+                   ex:A a rdfs:Class ; rdfs:subClassOf ex:Base .
                    ex:Base sh:property [ sh:path ex:p ] .
-                   ex:B sh:node ex:Q . ex:Q sh:property [ sh:path ex:q ], ex:Raw ."#
+                   ex:B a sh:NodeShape ; sh:node ex:Q . ex:Q sh:property [ sh:path ex:q ], ex:Raw ."#
             ));
             shapes
                 .insert_triple(
