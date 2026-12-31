@@ -1,15 +1,14 @@
 {
  "pr": 8392,
- "sha": "9a75757242498f40d6429839b6cc1b854ddf0b5a",
+ "sha": "207e47b96cf9eacf56be69380e6b3cc73ba6bf93",
  "title": "perf(text): share the lists of an index with its clones",
  "message": "",
  "thread": "cmsg_01SxfworQBfyevnJT75QXMSGNDRnoou2gtdF51g3ZaPv6U",
  "joined": "2026-12-31T05:03:00.483592+00:00",
- "hold_from": "2026-12-31T05:03:00.483592+00:00",
+ "hold_from": "2026-12-31T05:09:43.816745+00:00",
  "reruns": 0,
  "built_with": "",
  "fixes_main": "",
- "note": "conflicts with main, resolve it and get the new head reviewed",
- "side_check_ok": "",
- "state": "stuck"
+ "note": "",
+ "side_check_ok": ""
 }
