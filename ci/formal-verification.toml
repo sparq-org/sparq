@@ -151,6 +151,18 @@ nightly = true
 pr_gate = true
 
 [[suite]]
+id = "substrate-merge-join-step"
+name = "sparq-substrate (merge join step)"
+crate = "sparq-substrate"
+features = "--features join"
+# The step works on keys alone. The rows (`SmallVec`) are too costly for the solver, so the
+# loop that copies them is a bounded exhaustive test: `merge_join_equals_a_nested_loop`.
+harnesses = ["a_merge_step_misses_no_match"]
+proves = ["crates/sparq-substrate/src/join.rs"]
+nightly = true
+pr_gate = true
+
+[[suite]]
 id = "wac-oracle-escalation-corpus"
 name = "sparq-wac-oracle (.acl escalation corpus domain coverage)"
 crate = "sparq-wac-oracle"

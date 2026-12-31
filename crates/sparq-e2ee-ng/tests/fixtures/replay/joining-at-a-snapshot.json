@@ -1,0 +1,72 @@
+{
+  "id": "replay/joining-at-a-snapshot",
+  "requirements": ["BR-6", "ED-8", "ED-10"],
+  "why": "Carol gets access to e1 only. The snapshot of t1 has what a1, b1 and a2 made of the dataset: s1 is gone, s2 is there with its dot, and the context has all three dots. So a3 finds what it removes. The commits of e0 have an effect in the snapshot already.",
+  "epochs": {
+    "e0": {"epoch": 0, "publishers": ["alice", "bob"]},
+    "e1": {"epoch": 1, "publishers": ["alice"]}
+  },
+  "replicas": {"carol": {"access": ["e1"], "startsAt": "t1"}},
+  "commits": {
+    "a1": {
+      "by": "alice", "in": "e0", "parents": [], "clock": 1,
+      "deltas": [{
+        "origin": "YQ", "sequence": "1", "basis": {"clock": {}, "cloud": []},
+        "adds": [{"quad": "<http://e/s1> <http://e/p> \"1\" .", "dot": ["YQ", "1"]}],
+        "removes": []
+      }]
+    },
+    "b1": {
+      "by": "bob", "in": "e0", "parents": ["a1"], "clock": 2,
+      "deltas": [{
+        "origin": "Yg", "sequence": "1", "basis": {"clock": {"YQ": "1"}, "cloud": []},
+        "adds": [
+          {"quad": "<http://e/s2> <http://e/p> \"1\" .", "dot": ["Yg", "1"]},
+          {"quad": "<http://e/s3> <http://e/p> \"1\" .", "dot": ["Yg", "2"]}
+        ],
+        "removes": []
+      }]
+    },
+    "a2": {
+      "by": "alice", "in": "e0", "parents": ["b1"], "clock": 3,
+      "deltas": [{
+        "origin": "YQ", "sequence": "2", "basis": {"clock": {"YQ": "1", "Yg": "2"}, "cloud": []},
+        "adds": [],
+        "removes": [{"quad": "<http://e/s1> <http://e/p> \"1\" .", "dots": [["YQ", "1"]]}]
+      }]
+    },
+    "t1": {"by": "admin", "closes": "e0", "in": "e1", "parents": ["a2"], "clock": 4, "snapshotOf": ["a1", "b1", "a2"]},
+    "a3": {
+      "by": "alice", "in": "e1", "parents": ["t1"], "clock": 5,
+      "deltas": [{
+        "origin": "YQ", "sequence": "3", "basis": {"clock": {"YQ": "1", "Yg": "2"}, "cloud": []},
+        "adds": [],
+        "removes": [{"quad": "<http://e/s3> <http://e/p> \"1\" .", "dots": [["Yg", "2"]]}]
+      }]
+    }
+  },
+  "steps": [
+    {"receive": {"at": "carol", "commits": ["a3"]}},
+    {"state": {"at": ["carol"], "waiting": ["a3"]}},
+    {"receive": {"at": "carol", "commits": ["t1"]}},
+    {
+      "state": {
+        "at": ["carol"],
+        "counts": ["t1", "a3"],
+        "epoch": 1,
+        "frontier": ["a3"],
+        "store": {"<http://e/s2> <http://e/p> \"1\" .": [["Yg", "1"]]}
+      }
+    },
+    {
+      "everyOrder": {
+        "access": ["e0", "e1"],
+        "of": ["a1", "b1", "a2", "t1", "a3"],
+        "counts": ["a1", "b1", "a2", "t1", "a3"],
+        "epoch": 1,
+        "frontier": ["a3"],
+        "store": {"<http://e/s2> <http://e/p> \"1\" .": [["Yg", "1"]]}
+      }
+    }
+  ]
+}
