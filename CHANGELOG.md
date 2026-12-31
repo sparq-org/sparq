@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- **Proofs of inferred facts:** `why` of `MaterializedGraph` and `MaterializedOwlGraph` in
+  `sparq-reason` (feature `explain`) always ends with the fact that was asked for. In schemas
+  with cycles it could return the proof of another fact. A proof also holds each fact only
+  once, leaves out steps that nothing rests on, and shows an asserted fact as asserted, not as
+  derived. (#2874)
+
 ## [0.2.1] - 2026-12-31
 
 0.2.0 was tagged, but its release build stopped, because the native Solid server did not
@@ -35,6 +43,13 @@ is not on npm or PyPI. 0.2.1 is the first complete release with the changes list
   reports the graphs that queries read, across worker threads and under a `DatasetView`.
   `sparq-server --access-audit-graphs` (feature `access-audit`) writes them to the
   access-audit sink for each query on `/sparql` (#3376).
+
+### Fixed
+
+- **sparq-reason, sparq-reason-wasm, app:** `whyN3`, `why_n3_document`, `MaterializedN3Graph::why`
+  and `n3_proof_tree` explain N3 conclusions that need more than 128 steps. They answered as if
+  the triple did not follow. `ExplainOpts::max_depth` no longer applies to N3 proofs, `max_nodes`
+  does. The app shows a long derivation in parts, one below the other. (#2874)
 
 ### Merged changes
 
@@ -360,6 +375,9 @@ Only container images were published. Use 0.2.1.
 
 - **Desktop app:** the preview of the Policy tool refuses `SERVICE`, so a pasted query cannot send data to another server.
 
+- **sparq-reason:** OWL 2 RL in WebAssembly no longer stops with "unreachable" for an ontology with
+  a list, such as `owl:intersectionOf`, or another rule that needs more than one round. A leftover
+  time measurement asked for a clock that WebAssembly does not have.
 - **sparq-policy:** a request that says nothing about party collections leaves membership in a collection the policy declares
   undecided: a prohibition on that collection applies, and a permission for it does not. `Request::with_party_memberships` with
   no pairs says that the requester is in none. A node of class `odrl:Duty` linked as a rule is refused.
@@ -384,6 +402,10 @@ Only container images were published. Use 0.2.1.
   agree or a projected variable to equal a constant. Branch filters and VALUES see
   the restored bindings. SELECT counts each projected tuple once. Inverse and range
   rewrites preserve the RDF subject restriction on literals.
+- **App and website:** "why?" explains an inferred triple about `[ … ]` or a list, and says so when OWL 2 RL keeps no
+  derivations for an ontology. The demos of the website show the answer of `ASK` in full-text search, keep a base
+  direction such as `@ar--rtl`, count warnings of a SHACL report apart from violations, and no longer show an answer
+  that belongs to the example chosen before.
 - **sparq-server, sparq-cli:** XML and TSV results keep the base direction of a literal
   (`its:dir` and `@en--rtl`). They dropped it.
 

@@ -72,7 +72,8 @@ test("parseProofJson: shape drift throws (never a fabricated proof)", () => {
 
 test("buildProofDisplay: expands from the root; a shared node repeats as a reference", () => {
   const tree = parseProofJson(PROOF)!;
-  const root = buildProofDisplay(tree);
+  const [root, ...others] = buildProofDisplay(tree);
+  assert.deepEqual(others, []);
   assert.equal(root.id, 3);
   assert.equal(root.kind, "rule");
   assert.equal(root.children.length, 2);
@@ -85,6 +86,32 @@ test("buildProofDisplay: expands from the root; a shared node repeats as a refer
   assert.ok(second);
   assert.equal(second.repeat, true);
   assert.equal(second.children.length, 0);
+});
+
+test("buildProofDisplay: a deep proof goes on in further trees, each step expanded once", () => {
+  // Step 2i+1 follows from step 2i-1 and the asserted step 2i.
+  const depth = 20_000;
+  const conclusion: [string, string, string] = ["<http://ex/s>", "<http://ex/p>", "<http://ex/o>"];
+  const nodes = [{ id: 0, conclusion, rule: "asserted", premises: [] as number[] }];
+  for (let i = 1; i <= depth; i++) {
+    const previous = nodes.length - 1;
+    nodes.push({ id: nodes.length, conclusion, rule: "asserted", premises: [] });
+    nodes.push({ id: nodes.length, conclusion, rule: "n3-rule-0", premises: [previous, nodes.length - 1] });
+  }
+  const trees = buildProofDisplay({ root: nodes.length - 1, nodes });
+  assert.equal(trees[0].id, nodes.length - 1);
+
+  const expanded: number[] = [];
+  const referred: number[] = [];
+  const walk = (n: (typeof trees)[number]): number => {
+    (n.repeat ? referred : expanded).push(n.id);
+    return 1 + Math.max(0, ...n.children.map(walk));
+  };
+  assert.equal(Math.max(...trees.map(walk)), 9);
+  assert.equal(new Set(expanded).size, expanded.length);
+  assert.equal(expanded.length, nodes.length);
+  // Every "see step #n" leads to the tree that follows.
+  assert.deepEqual(referred, trees.slice(1).map((t) => t.id));
 });
 
 test("proofSummary counts steps / rule firings / asserted leaves", () => {

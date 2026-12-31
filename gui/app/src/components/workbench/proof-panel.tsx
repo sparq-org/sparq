@@ -12,7 +12,7 @@
 // presented as "the" unique derivation; leaves are labelled `asserted` and internal nodes
 // carry the exact rule id that fired (`rdfs9`, `cax-sco`, `n3-rule-<i>`, …). A shared
 // sub-derivation renders once and later occurrences say "see step #n" — the DAG is shown as
-// a DAG, not silently duplicated. A triple the regime cannot explain (raced store edit,
+// a DAG, not silently duplicated. A long derivation is shown in parts, one below the other. A triple the regime cannot explain (raced store edit,
 // N3 existential blanks) states that plainly instead of fabricating a tree.
 
 import * as React from "react";
@@ -43,6 +43,9 @@ type PanelState =
   | { kind: "proof"; tree: ProofTreeJson; summary: ProofSummary }
   | { kind: "unentailed" }
   | { kind: "error"; message: string };
+
+/** How many parts of a long derivation are shown at first, and with each click for more. */
+const PARTS = 20;
 
 /** One triple caption: abbreviated s · p · o, with the full term strings on the title. */
 function TripleCaption({ triple }: { triple: [string, string, string] }) {
@@ -185,6 +188,7 @@ function ProofPanelContent({ target, onClose }: { target: ExplainTarget; onClose
   const { explainWhy, inferenceMode } = useEngine();
   const [state, setState] = React.useState<PanelState>({ kind: "loading" });
   const [collapsed, setCollapsed] = React.useState<ReadonlySet<string>>(new Set());
+  const [parts, setParts] = React.useState(PARTS);
 
   React.useEffect(() => {
     let stale = false;
@@ -270,10 +274,21 @@ function ProofPanelContent({ target, onClose }: { target: ExplainTarget; onClose
         )}
         {state.kind === "unentailed" && (
           <p className="p-3 text-muted-foreground" data-proof-unentailed>
-            The {inferenceMode.toUpperCase()} regime does not entail this triple over the
-            current store (the store or rules may have changed since the result was produced
-            — or, for N3, its derivation concludes a fresh existential blank node, which
-            cannot be matched across runs). Re-run the query and try again.
+            {inferenceMode === "owl-rl" ? (
+              <>
+                The reasoner has no derivation of this triple. OWL RL keeps none for an ontology
+                with lists, restrictions, keys, property chains or equality, although it entails
+                triples there. Or the store has changed since the result was produced: re-run
+                the query and try again.
+              </>
+            ) : (
+              <>
+                The {inferenceMode.toUpperCase()} regime does not entail this triple over the
+                current store (the store or rules may have changed since the result was produced
+                — or, for N3, its derivation concludes a fresh existential blank node, which
+                cannot be matched across runs). Re-run the query and try again.
+              </>
+            )}
           </p>
         )}
         {state.kind === "proof" && display && (
@@ -284,9 +299,32 @@ function ProofPanelContent({ target, onClose }: { target: ExplainTarget; onClose
               rule that fired. {state.summary.steps} steps · {state.summary.ruleFirings} rule{" "}
               firings · {state.summary.assertedLeaves} asserted facts.
             </p>
-            <ul role="tree" aria-label="Derivation steps" className="py-1" data-proof-tree>
-              <ProofRow node={display} depth={0} collapsed={collapsed} onToggle={toggle} />
+            <ul
+              role="tree"
+              aria-label="Derivation steps"
+              className="py-1 [&>li+li]:mt-1 [&>li+li]:border-t [&>li+li]:pt-1"
+              data-proof-tree
+            >
+              {display.slice(0, parts).map((part) => (
+                <ProofRow
+                  key={part.id}
+                  node={part}
+                  depth={0}
+                  collapsed={collapsed}
+                  onToggle={toggle}
+                />
+              ))}
             </ul>
+            {display.length > parts && (
+              <button
+                type="button"
+                className="mx-3 mb-3 rounded border px-2 py-1 hover:bg-accent/40"
+                onClick={() => setParts((n) => n + PARTS)}
+                data-proof-more
+              >
+                Show more steps
+              </button>
+            )}
           </>
         )}
       </div>

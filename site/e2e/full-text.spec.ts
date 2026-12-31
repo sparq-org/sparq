@@ -1,6 +1,14 @@
 // Full-text search on /capabilities: the bundle must return the matching literals in BM25 order.
 import type { Locator } from "@playwright/test";
-import { expect, openDemo, readRows, requiresBundle, test } from "./support/surface-demo";
+import {
+  expect,
+  holdEngine,
+  openDemo,
+  readRows,
+  requiresBundle,
+  settled,
+  test,
+} from "./support/surface-demo";
 
 requiresBundle("text/sparq_text_wasm_bg.wasm");
 
@@ -79,4 +87,34 @@ test("an edited corpus is indexed again, and a bad query is reported", async ({ 
   await demo.getByRole("button", { name: "Search", exact: true }).click();
   await expect(demo.locator("pre")).toContainText(/pars|expected/i);
   await expect(demo.getByTestId("text-results")).toHaveCount(0);
+});
+
+test("an ASK query shows its answer", async ({ page }) => {
+  const demo = await openDemo(page, "full-text");
+  const ask = async (token: string) => {
+    await demo
+      .locator("#text-query")
+      .fill(`PREFIX text: <http://sparq.dev/text#> ASK { ?o text:matches "${token}" }`);
+    await demo.getByRole("button", { name: "Search", exact: true }).click();
+  };
+  await ask("fox");
+  await expect(demo.getByTestId("text-ask-result")).toHaveText("true");
+  await ask("unicorn");
+  await expect(demo.getByTestId("text-ask-result")).toHaveText("false");
+});
+
+test.describe("while the engine still loads", () => {
+  // The service worker would fetch the engine out of reach of the test.
+  test.use({ serviceWorkers: "block" });
+
+  test("an answer that arrives after another example was chosen is not shown", async ({ page }) => {
+    const release = await holdEngine(page);
+    const demo = await openDemo(page, "full-text");
+    await demo.getByRole("button", { name: "Search", exact: true }).click();
+    await demo.getByRole("button", { name: "matchesAny (OR)", exact: true }).click();
+    release();
+    await expect(demo.getByText("Engine ready")).toBeVisible();
+    await settled(page);
+    await expect(demo.getByTestId("text-index-stats")).toHaveCount(0);
+  });
 });

@@ -693,10 +693,16 @@ function checkMatchTerm(term: string): string {
   }
 }
 
-/** One position of a generated triple pattern: a constant term or a fresh variable. */
+/**
+ * One position of a generated triple pattern: a constant term or a fresh variable. A blank node
+ * becomes a variable, because in SPARQL its label matches any node: {@link matchQuads} then keeps
+ * the rows with the node that was asked for.
+ */
 function patternPosition(term: MatchTerm, variable: string): string {
   const t = term?.trim();
-  return t ? checkMatchTerm(t) : `?${variable}`;
+  if (!t) return `?${variable}`;
+  const checked = checkMatchTerm(t);
+  return checked.startsWith("_:") ? `?${variable}` : checked;
 }
 
 /** The generated SELECT a `match()`/`countQuads()` lookup runs (shared so both agree). */
@@ -710,8 +716,8 @@ function matchSelect(
   const p = patternPosition(predicate, "p");
   const o = patternPosition(object, "o");
   const triple = `${s} ${p} ${o}`;
-  const g = graph?.trim() ? checkMatchTerm(graph.trim()) : undefined;
-  const where = g
+  const g = patternPosition(graph, "g");
+  const where = graph?.trim()
     ? `{ GRAPH ${g} { ${triple} } }`
     : `{ { ${triple} } UNION { GRAPH ?g { ${triple} } } }`;
   return `SELECT * WHERE ${where}`;
@@ -723,7 +729,8 @@ function matchSelect(
  * is either a wildcard (a fresh `?s`/`?p`/`?o`/`?g` variable) or an inlined constant
  * N-Triples term. The graph wildcard spans the default graph AND every named graph. Returns
  * the matching quads as SPARQL-JSON bindings of `s`, `p`, `o` and, in a named graph, `g`,
- * constants included. Throws if a constant is not exactly one
+ * constants included. A blank node is the one with that label in the store's own results.
+ * Throws if a constant is not exactly one
  * N-Triples IRI, blank-node or literal token (triple terms are not accepted).
  */
 export function matchQuads(
@@ -734,21 +741,27 @@ export function matchQuads(
   graph: MatchTerm = null,
 ): SparqlBinding[] {
   const json = store.query(matchSelect(subject, predicate, object, graph));
-  // A constant is not a variable of the query, so the engine does not return it: put it back. A
-  // blank node is left out, because SPARQL matches any node there, not the one named.
+  // A constant is not a variable of the query, so the engine does not return it: put it back.
   const constants: SparqlBinding = {};
+  const blankNodes: [string, string][] = [];
   for (const [name, term] of Object.entries({ s: subject, p: predicate, o: object, g: graph })) {
     const parsed = term?.trim() ? parseMatchTerm(term.trim()) : undefined;
-    if (parsed && parsed.type !== "bnode") constants[name] = parsed;
+    if (parsed?.type === "bnode") blankNodes.push([name, parsed.value]);
+    else if (parsed) constants[name] = parsed;
   }
   const { bindings } = (JSON.parse(json) as SparqlResults).results;
-  return bindings.map((row) => ({ ...constants, ...row }));
+  return bindings
+    .filter((row) =>
+      blankNodes.every(([name, label]) => row[name]?.type === "bnode" && row[name].value === label),
+    )
+    .map((row) => ({ ...constants, ...row }));
 }
 
 /**
  * `match(…).length` without materialising the matched terms, via the engine's index-level
  * {@link WasmStore.count} (the count of a generated SELECT over the same pattern
- * {@link matchQuads} builds). This is `countQuads()` in `@sparq-org/sparq`.
+ * {@link matchQuads} builds). This is `countQuads()` in `@sparq-org/sparq`. With a blank node the
+ * matches have to be read.
  */
 export function countQuads(
   store: WasmStore,
@@ -757,6 +770,9 @@ export function countQuads(
   object: MatchTerm = null,
   graph: MatchTerm = null,
 ): number {
+  if ([subject, predicate, object, graph].some((term) => term?.trim().startsWith("_:"))) {
+    return matchQuads(store, subject, predicate, object, graph).length;
+  }
   return store.count(matchSelect(subject, predicate, object, graph));
 }
 

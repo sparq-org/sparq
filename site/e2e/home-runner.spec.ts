@@ -313,3 +313,45 @@ test("(e) hand off to /app: Open in workbench navigates to the live GUI", async 
   expect(new URL(page.url()).pathname).toContain("/app");
   await expect(page.getByRole("heading", { name: "App", level: 1 })).toBeVisible();
 });
+
+// ── (f) P1 — answers of an unusual size or kind ──────────────────────────────────────────────
+test("(f) a long answer shows its first rows and says how many there are", async ({ page }) => {
+  const hp = new HomeRunnerPage(page);
+  await hp.gotoReady();
+  await hp
+    .queryEditor()
+    .fill("SELECT ?a ?b WHERE { ?a ?p ?o . ?b ?q ?r }");
+  await hp.clickRun();
+  await expect(hp.resultsTable()).toBeVisible();
+  await expect(hp.resultsTable().locator("tbody tr")).toHaveCount(100);
+  const total = (await hp.proofFooter().textContent())!.match(/ · ([\d,]+) results/)![1];
+  await expect(hp.resultsTable().locator("caption")).toHaveText(
+    new RegExp(`^Showing the first 100 of ${Number(total).toLocaleString("en")} rows\\.$`),
+  );
+});
+
+test("(g) an ASK query shows its answer", async ({ page }) => {
+  const hp = new HomeRunnerPage(page);
+  await hp.gotoReady();
+  await hp.queryEditor().fill("ASK { ?s ?p ?o }");
+  await hp.clickRun();
+  await expect(page.locator("[data-hero-ask-result]")).toHaveText("true");
+  await expect(hp.proofFooter()).toContainText("1 result ·");
+});
+
+test("(h) a literal keeps its base direction, and the graph names a triple term", async ({
+  page,
+}) => {
+  const hp = new HomeRunnerPage(page);
+  await hp.gotoReady();
+  await hp.clickDataTab();
+  await hp.dataEditor().fill(`<urn:a> <urn:p> "مرحبا"@ar--rtl .
+<urn:b> <urn:q> <<( <urn:a> <urn:p> <urn:c> )>> .`);
+  await hp.clickQueryTab();
+  await hp.queryEditor().fill("SELECT ?s ?o WHERE { ?s ?p ?o } ORDER BY ?s");
+  await hp.clickRun();
+  await expect(hp.resultsTable().locator("tbody tr").first()).toContainText('"مرحبا"@ar--rtl');
+
+  await page.getByRole("button", { name: "graph", exact: true }).click();
+  await expect(page.locator("[data-hero-graph-view] figcaption")).toContainText("Triple term");
+});

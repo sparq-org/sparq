@@ -86,10 +86,10 @@ async function importPasteReplace(page: Page, turtle: string): Promise<void> {
 }
 
 /** Switch the workspace inference regime via the Inference tool; waits for READY. */
-async function selectRdfsReady(page: Page): Promise<Locator> {
+async function selectReady(page: Page, mode: "rdfs" | "owl-rl"): Promise<Locator> {
   await page.locator('[data-tool="inference"]').click();
   const panel = page.locator('[data-tab="inference"]');
-  const btn = panel.locator('[data-inference-mode="rdfs"]');
+  const btn = panel.locator(`[data-inference-mode="${mode}"]`);
   await expect(btn).toBeVisible();
   await btn.click();
   await expect(btn).toHaveAttribute("aria-pressed", "true");
@@ -114,7 +114,7 @@ test.describe("why-proof-tree", () => {
     page,
   }) => {
     await importPasteReplace(page, CHAIN_TTL);
-    await selectRdfsReady(page);
+    await selectReady(page, "rdfs");
     await runQuery(page, SELECT_ALL, '[data-result-view="table"]');
 
     const table = page.locator('[data-result-view="table"]');
@@ -176,7 +176,7 @@ test.describe("why-proof-tree", () => {
     page,
   }) => {
     await importPasteReplace(page, CHAIN_TTL);
-    const inferencePanel = await selectRdfsReady(page);
+    const inferencePanel = await selectReady(page, "rdfs");
     await runQuery(page, CONSTRUCT_REX, '[data-result-view="graph"]');
 
     // The inferred edges (rex → Mammal, rex → Animal) render dashed with the legend.
@@ -212,7 +212,7 @@ test.describe("why-proof-tree", () => {
   }) => {
     // [GPT-5.6] One multi-step closure drives all three newly-covered surfaces.
     await importPasteReplace(page, CHAIN_TTL);
-    const inferencePanel = await selectRdfsReady(page);
+    const inferencePanel = await selectReady(page, "rdfs");
 
     // Inference tool: browse closure additions only; asserted rex a Dog is absent, while
     // inferred rex a Animal is present and opens a real proof.
@@ -285,5 +285,25 @@ test.describe("why-proof-tree", () => {
     await expect(
       proof.locator('[data-proof-node][data-proof-rule="asserted"]').first(),
     ).toBeVisible({ timeout: 30_000 });
+  });
+
+  test("(d) OWL RL reads a list, and says that it keeps no derivation for it", async ({ page }) => {
+    await importPasteReplace(
+      page,
+      `@prefix owl: <http://www.w3.org/2002/07/owl#> .
+@prefix ex: <http://example.org/> .
+ex:Mother owl:intersectionOf ( ex:Woman ex:Parent ) .
+ex:ada a ex:Woman , ex:Parent .`,
+    );
+    const inferencePanel = await selectReady(page, "owl-rl");
+    const mother = inferencePanel
+      .locator("[data-entailed-fact]")
+      .filter({ hasText: "ada" })
+      .filter({ hasText: "Mother" });
+    await expect(mother).toHaveCount(1);
+    await mother.locator("[data-entailed-fact-explain]").click();
+    await expect(page.locator("[data-proof-unentailed]")).toContainText(
+      "OWL RL keeps none for an ontology with lists",
+    );
   });
 });

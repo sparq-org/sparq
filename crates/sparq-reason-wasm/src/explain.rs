@@ -12,7 +12,6 @@
 //! user click an entailed triple and ask "why?".
 
 use sparq_core::dict::{Dict, Id, NO_ID};
-use sparq_core::Graph;
 use sparq_reason::n3::parser as n3_parser;
 use sparq_reason::{
     why_n3_document, ExplainOpts, MaterializedGraph, MaterializedOwlGraph, ProofTree,
@@ -21,30 +20,22 @@ use wasm_bindgen::prelude::*;
 
 use crate::Reasoner;
 
-/// Resolves the three N-Triples term strings of the queried triple to ids in `dict` (the
-/// closure's dictionary). Returns `None` (so `why` answers `null`) if any term is absent from
-/// the dictionary — i.e. it cannot be in the closure, so there is nothing to explain.
-///
-/// The terms are recovered by parsing the one-line N-Triples document `s p o .` into a
-/// throwaway dictionary (reusing the tested parser rather than a hand-rolled term lexer), then
-/// looking each parsed term UP in the closure dictionary via [`Dict::lookup`].
-fn resolve_triple(dict: &Dict, s: &str, p: &str, o: &str) -> Option<[Id; 3]> {
-    let line = format!("{s} {p} {o} .");
-    let (scratch, parsed) = Graph::parse_to_triples(&line, "ntriples").ok()?;
-    let [si, pi, oi] = *parsed.first()?;
-    // Render each id back to its term against the SCRATCH dict, then look it up in the
-    // closure dict — the two dictionaries assign different ids to the same term, so we must
-    // translate through the term, not the id.
-    let resolve = |scratch_id: Id| -> Option<Id> {
-        let term = scratch.term(scratch_id);
-        let id = dict.lookup(&term);
-        if id == NO_ID {
-            None
-        } else {
-            Some(id)
-        }
-    };
-    Some([resolve(si)?, resolve(pi)?, resolve(oi)?])
+/// Parse one N-Triples target and look up its terms in the closure.
+fn resolve_triple(dict: &Dict, s: &str, p: &str, o: &str) -> Result<Option<[Id; 3]>, String> {
+    use oxrdf::{NamedNode, Term};
+
+    let parse = |text: &str| text.parse::<Term>().map_err(|e| e.to_string());
+    let subject = parse(s)?;
+    if !matches!(subject, Term::NamedNode(_) | Term::BlankNode(_)) {
+        return Err("expected an IRI or blank node subject".into());
+    }
+    let predicate = p.parse::<NamedNode>().map_err(|e| e.to_string())?;
+    // Term also accepts Turtle shorthand for numbers and booleans.
+    if !o.trim_start().starts_with(['<', '_', '"']) || o.contains(['\r', '\n']) {
+        return Err("expected an N-Triples object".into());
+    }
+    let ids = [subject, predicate.into(), parse(o)?].map(|term| dict.lookup(&term));
+    Ok((!ids.contains(&NO_ID)).then_some(ids))
 }
 
 /// Serialises a `why()` result to JSON: the proof tree's house-style JSON, or the JSON literal
@@ -62,28 +53,75 @@ fn proof_to_json(proof: Option<ProofTree>) -> String {
 ///
 /// `n3` is the COMBINED rules + facts document (exactly what `reasonN3` consumes); `s`/`p`/`o`
 /// are N-Triples term strings for the queried triple (N-Triples terms are valid N3, so they are
-/// parsed by the N3 parser as a one-line document — no hand-rolled term lexer). A queried term
+/// parsed by the N3 parser as one document — no hand-rolled term lexer). A queried term
 /// that fails to parse is an error; a triple not in the closure answers the JSON literal `null`.
 fn why_n3_impl(n3: &str, s: &str, p: &str, o: &str) -> Result<String, String> {
-    let line = format!("{s} {p} {o} .");
+    for term in [s, p, o] {
+        if term.lines().all(|line| {
+            let line = line.trim();
+            line.is_empty() || line.starts_with('#')
+        }) {
+            return Err("missing term in the queried triple".into());
+        }
+    }
+    let line = format!("{s}\n{p}\n{o}\n.");
     let parsed = n3_parser::parse(&line)
         .map_err(|e| format!("could not parse the queried triple {line:?}: {e}"))?;
     let Some(fact) = parsed.facts.first() else {
-        // The line parsed but yielded no ground fact (e.g. a rule was supplied) — nothing that
-        // COULD be in the closure, so there is nothing to explain.
+        // A rule alone supplies no fact to explain.
         return Ok("null".to_string());
     };
+    if parsed.facts.len() > 1 || !parsed.rules.is_empty() || !parsed.backward_rules.is_empty() {
+        return Err("expected one fact to explain".into());
+    }
     // A standalone document is evaluated exactly as `reasonN3` evaluates it: a batch run with
     // proof recording (cost paid only when asked), no `MaterializedN3Graph` and no caller
     // namespace. Every blank here is the document's, named as `reasonN3` prints it.
     Ok(proof_to_json(why_n3_document(n3, fact, ExplainOpts::default())?))
 }
 
+fn why_impl(
+    data: &str,
+    format: &str,
+    profile: sparq_reason::Profile,
+    s: &str,
+    p: &str,
+    o: &str,
+) -> Result<String, String> {
+    let (mut dict, base) = crate::document::parse(data, format)?;
+    // Materialization can add vocabulary such as rdf:type to the dictionary.
+    let opts = ExplainOpts::default();
+    let proof = match profile {
+        sparq_reason::Profile::Rdfs => {
+            let g = MaterializedGraph::new(&mut dict, &base);
+            resolve_triple(&dict, s, p, o)?.and_then(|triple| g.why_with(&dict, triple, opts))
+        }
+        sparq_reason::Profile::OwlRl => {
+            let g = MaterializedOwlGraph::new(&mut dict, &base);
+            resolve_triple(&dict, s, p, o)?.and_then(|triple| g.why_with(&dict, triple, opts))
+        }
+        // D-entailment does not record derivations.
+        #[cfg(feature = "d-entail")]
+        sparq_reason::Profile::D => {
+            return Err(String::from(
+                "why() is not available for the \"d\" (D-entailment) profile: D-entailment \
+                 is a value-space datatype materialiser, not a rule-based derivation, so it \
+                 has no proof tree. Use materialize/entailed for the D closure, or why() \
+                 with the \"rdfs\"/\"owl-rl\" profile.",
+            ));
+        }
+    };
+    Ok(proof_to_json(proof))
+}
+
 #[wasm_bindgen]
 impl Reasoner {
     /// sq-6qw3: returns ONE derivation of the triple `(s, p, o)` from the asserted
     /// base of `data` under `profile`, as a proof-tree JSON document — or the JSON literal
-    /// `null` if the triple is not entailed (not in the closure). `s`/`p`/`o` are N-Triples
+    /// `null` if the triple is not entailed (not in the closure). It is also `null` for an
+    /// entailed triple under `"owl-rl"` when `sparq-reason` records no derivations for the
+    /// ontology (`OwlMode::Fallback`: lists, restrictions, keys, property chains, equality).
+    /// `s`/`p`/`o` are N-Triples
     /// term strings (e.g. `"<http://ex/Socrates>"`, `"<http://www.w3.org/1999/02/22-rdf-syntax-ns#type>"`,
     /// `"<http://ex/Mortal>"`), matching the form [`Reasoner::materialize`](crate::Reasoner::materialize)
     /// emits, so a UI can let the user click an entailed triple and ask "why?".
@@ -96,7 +134,7 @@ impl Reasoner {
     /// facts by `key`. `JSON.parse` it on the JS side and render the tree.
     /// Only available when this bundle is built with the `explain` feature.
     ///
-    /// Errors if the document fails to parse or the profile name is unknown.
+    /// Errors on invalid data, an invalid target triple or an unsupported profile.
     pub fn why(
         data: &str,
         format: &str,
@@ -106,46 +144,14 @@ impl Reasoner {
         o: &str,
     ) -> Result<String, JsError> {
         let profile = crate::parse_profile(profile)?;
-        let (mut dict, base) =
-            Graph::parse_to_triples(data, format).map_err(|e| JsError::new(&e))?;
-        // Resolve the queried triple's ids against the closure dictionary. An unknown term
-        // means the triple cannot be in the closure -> `null` (no derivation).
-        let Some(triple) = resolve_triple(&dict, s, p, o) else {
-            return Ok("null".to_string());
-        };
-        let opts = ExplainOpts::default();
-        let proof = match profile {
-            sparq_reason::Profile::Rdfs => {
-                let g = MaterializedGraph::new(&mut dict, &base);
-                g.why_with(&dict, triple, opts)
-            }
-            sparq_reason::Profile::OwlRl => {
-                let g = MaterializedOwlGraph::new(&mut dict, &base);
-                g.why_with(&dict, triple, opts)
-            }
-            // sq-e5atd: D-entailment is a value-space materialiser (the rdfD1
-            // datatype-typing closure with typed literal equality), not a rule-based
-            // forward-chainer that records a premises-before-conclusion derivation DAG, so
-            // there is no `why` proof tree for it. `Profile::D` only exists when the bundle is
-            // built with the `d-entail` feature; gate the arm on the same cfg so the match is
-            // exhaustive in BOTH feature states.
-            #[cfg(feature = "d-entail")]
-            sparq_reason::Profile::D => {
-                return Err(JsError::new(
-                    "why() is not available for the \"d\" (D-entailment) profile: D-entailment \
-                     is a value-space datatype materialiser, not a rule-based derivation, so it \
-                     has no proof tree. Use materialize/entailed for the D closure, or why() \
-                     with the \"rdfs\"/\"owl-rl\" profile.",
-                ));
-            }
-        };
-        Ok(proof_to_json(proof))
+        why_impl(data, format, profile, s, p, o).map_err(|e| JsError::new(&e))
     }
 
     /// sq-ixc3.20: returns ONE derivation of the triple `(s, p, o)` under the N3
     /// RULES + facts document `n3` (the same combined `rules + base facts` document
     /// [`Reasoner::reason_n3`](crate::Reasoner::reason_n3) consumes), as a proof-tree JSON
-    /// document — or the JSON literal `null` if the triple is not in the N3 closure.
+    /// document — or the JSON literal `null` if the triple is not in the N3 closure (or its
+    /// proof has more than 65,536 nodes).
     /// `s`/`p`/`o` are N-Triples term strings, matching the derived-triple lines `reasonN3`
     /// emits, so a UI can let the user click a derived triple and ask "why?".
     ///
@@ -167,6 +173,7 @@ impl Reasoner {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use sparq_core::Graph;
     use sparq_reason::Profile;
 
     const SOCRATES_TTL: &str = r#"@prefix rdfs: <http://www.w3.org/2000/01/rdf-schema#> .
@@ -174,9 +181,54 @@ mod tests {
         ex:Human rdfs:subClassOf ex:Mortal .
         ex:Socrates a ex:Human ."#;
 
-    // As with the lean bundle, the `JsError`-returning wasm wrapper cannot run natively, so
-    // we assert against the resolver + the `MaterializedGraph::why` it delegates to; the
-    // headless `wasm-pack test --node` suite drives the real #[wasm_bindgen] `why`.
+    #[test]
+    fn invalid_targets_are_errors() {
+        let why = |o| {
+            why_impl(
+                "<urn:s> <urn:p> <urn:o> .",
+                "ntriples",
+                Profile::Rdfs,
+                "<urn:s>",
+                "<urn:p>",
+                o,
+            )
+        };
+        assert!(why("bad").is_err());
+        assert!(why("42").is_err());
+        assert!(why("<urn:o> .\n<urn:a> <urn:b> <urn:c>").is_err());
+        assert_eq!(why("<urn:absent>").unwrap(), "null");
+    }
+
+    #[test]
+    fn proof_target_cannot_discard_the_object() {
+        let p = "<urn:p> <urn:o> . #";
+        assert!(resolve_triple(&Dict::default(), "<urn:s>", p, "bad").is_err());
+        assert!(why_n3_impl("", "<urn:s>", p, "bad").is_err());
+    }
+
+    #[test]
+    fn why_n3_requires_each_argument() {
+        for missing in ["", " "] {
+            assert!(why_n3_impl("", "<urn:s>", missing, "<urn:p> <urn:o>").is_err());
+        }
+        assert!(why_n3_impl("", "<urn:s> <urn:p>", "# missing", "<urn:o>").is_err());
+    }
+
+    #[test]
+    fn why_n3_requires_one_fact() {
+        let two = "<http://ex/b> . <urn:x> <urn:p> <urn:o>";
+        assert!(why_n3_impl(REACHES_N3, "<http://ex/a>", "<http://ex/knows>", two).is_err());
+        let mixed = "<urn:o> . { ?s <urn:p> ?o } => { ?s <urn:q> ?o }";
+        assert!(why_n3_impl("", "<urn:s>", "<urn:p>", mixed).is_err());
+    }
+
+    #[cfg(feature = "d-entail")]
+    #[test]
+    fn d_entailment_has_no_proofs_even_for_missing_terms() {
+        let error =
+            why_impl("", "turtle", Profile::D, "<urn:s>", "<urn:p>", "<urn:o>").unwrap_err();
+        assert!(error.contains("D-entailment"), "{error}");
+    }
 
     /// `why` produces a proof tree for an entailed triple, whose root conclusion IS the
     /// queried triple and whose leaves are asserted facts.
@@ -189,6 +241,7 @@ mod tests {
             "<http://www.w3.org/1999/02/22-rdf-syntax-ns#type>",
             "<http://ex/Mortal>",
         )
+        .unwrap()
         .expect("entailed triple's terms must all be in the closure dict");
         let g = MaterializedGraph::new(&mut dict, &base);
         let proof = g
@@ -219,7 +272,8 @@ mod tests {
             "<http://ex/NotInData>",
             "<http://www.w3.org/1999/02/22-rdf-syntax-ns#type>",
             "<http://ex/Mortal>",
-        );
+        )
+        .unwrap();
         assert!(absent.is_none(), "an absent subject term cannot resolve");
         assert_eq!(proof_to_json(None), "null");
     }
@@ -235,6 +289,7 @@ mod tests {
             "<http://www.w3.org/1999/02/22-rdf-syntax-ns#type>",
             "<http://ex/Mortal>",
         )
+        .unwrap()
         .unwrap();
         let g = MaterializedOwlGraph::new(&mut dict, &base);
         let proof = g.why_with(&dict, triple, ExplainOpts::default());

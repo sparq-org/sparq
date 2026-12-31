@@ -2,7 +2,7 @@
 // react-compiler-regressions.spec.ts covers when a selector re-runs an edited query.
 import type { Page } from "@playwright/test";
 import { gotoAppReady } from "./support";
-import { expect, readRows, requiresBundle, test } from "./support/surface-demo";
+import { expect, holdEngine, readRows, requiresBundle, test } from "./support/surface-demo";
 
 requiresBundle("sparq_wasm_bg.wasm");
 
@@ -85,4 +85,43 @@ test("an edited query is restricted too, and a malformed one is reported", async
   await page.getByRole("button", { name: "Reset to demo query" }).click();
   await run(page);
   await expect.poll(() => graphs(page, "B")).toEqual(PROFILE);
+});
+
+test.describe("while the engine still loads", () => {
+  // The service worker would fetch the engine out of reach of the test.
+  test.use({ serviceWorkers: "block" });
+
+  test("a pair chosen while the engine loads gets its own rows", async ({ page }) => {
+    const release = await holdEngine(page);
+    await gotoAppReady(page, "showcase/solid-pairs/");
+    await run(page);
+    await expect(result(page, "A")).toContainText("Running on the wasm engine…");
+    await pick(page, "A", "anonymous-no-grant");
+    release();
+    await expect.poll(() => graphs(page, "A")).toEqual(PROFILE);
+  });
+});
+
+test("rows with other values are not called the same", async ({ page }) => {
+  const editor = page.locator("#solid-pairs-query");
+  await editor.fill("SELECT (COUNT(*) AS ?n) WHERE { GRAPH ?g { ?s ?p ?o } }");
+  await run(page);
+  await expect(result(page, "A")).toContainText("also 1 row, with other values.");
+  await expect(result(page, "B")).toContainText("also 1 row, with other values.");
+
+  await pick(page, "A", "anonymous-no-grant");
+  await expect(result(page, "A")).toContainText("same 1 row.");
+});
+
+test("a query with its own FROM is not run, because it could read more than the pair may", async ({
+  page,
+}) => {
+  await page
+    .locator("#solid-pairs-query")
+    .fill(
+      "SELECT ?o FROM NAMED <https://alice.pod.example/notes/private> WHERE { GRAPH ?g { ?s ?p ?o } }",
+    );
+  await run(page);
+  await expect(result(page, "A")).toContainText("Take the FROM clauses out of the query.");
+  await expect(result(page, "B")).toContainText("Take the FROM clauses out of the query.");
 });

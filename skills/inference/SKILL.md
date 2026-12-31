@@ -1210,7 +1210,11 @@ let closure: Vec<[Term;3]> = g.closure();
 # Ok::<(), String>(())
 ```
 
-**5. Derivation proof (`explain` feature).** Returns ONE witness derivation of a triple from the asserted base; render as text or JSON.
+**5. Derivation proof (`explain` feature).** Returns ONE witness derivation of a triple from the asserted base; render as text or JSON. In the proofs of `MaterializedGraph` and `MaterializedOwlGraph` each fact stands once, every step is needed for the last one (the triple you asked for), and an asserted fact is always a leaf.
+
+With `sparq-reason-wasm/explain`, pass one target to `Reasoner.why` or `Reasoner.whyN3`.
+Malformed terms and extra facts raise errors. A missing proof returns JSON `null`.
+`why` resolves the terms after inference. The D profile has no proof trees.
 
 ```rust
 // Cargo.toml:  sparq-reason = { version = "0.1", features = ["explain"] }
@@ -1388,7 +1392,7 @@ the profile.
   universal scope, dropping triples with an uninstantiated top-level variable.
   Backward rules can match goals through a conclusion binder.
 - **`reason_n3_pass_all` echoes rules, with fixpoint exceptions and a grounding caveat.** `RuleVars::N3` output re-parses to the same rules. Re-running it is a FIXPOINT when no conclusion mints fresh existentials and the output retains no unbound backward variables. A conclusion existential (a blank node) gets a fresh `_:__sk…` label per firing, so such a document grows on every re-run (the same existential caveat EYE carries). An unbound backward name is written under a legal, bijective spelling; reading it back makes it an ordinary source variable. Re-deriving its formula can add another distinct variable and fact on every pass. The bijection preserves sharing within one output document, not generated-name identity across separate runs. `RuleVars::VarIris` (the `--pass-all-ground` form) replaces `?x` with `<http://www.w3.org/2000/10/swap/var#x>` throughout the echoed RULES — at every depth, quoted `{ … }` formulae included, since N3 quantifies `?x` in the outermost formula — but the rule is then made of CONSTANTS, so feeding that document back to the reasoner does **not** re-derive anything. It grounds rules, not data: a document that ASSERTS a formula-valued fact carrying a variable (`:a :p { ?x :q :b }.`) still echoes that `?x` in the closure half, so "no `?` anywhere" holds for rule documents, not for every input. Parity is by construction (closure + rules), not byte-verified against EYE's own writer: sparq emits full `<…>` IRIs with no `@prefix` reconstruction and sorts the closure statements. It is exact or it fails: each `@forAll` universal is declared once, on a document `@forAll` line before the first fact or rule using it (units ordered so plain mentions of the IRI come first), and the whole output is re-parsed and compared, universals by exact name; when a closure fact or rule has no lossless N3 form (a unit mixing a plain mention and the universal, a cycle of such units, a backward-chaining copy of a universal) the call returns `Err` instead of writing different term structure under the document-wide variable bijection.
-- **`why()` is a witness, not a proof set.** It returns the first derivation in deterministic order, or `None` if the triple isn't in the closure or `ExplainOpts` caps (default depth 128, 65 536 nodes) are exceeded — not an enumeration of all derivations.
+- **`why()` is a witness, not a proof set.** It returns the first derivation in deterministic order, or `None` if the triple isn't in the closure or an `ExplainOpts` cap is exceeded (65 536 nodes; for RDFS and OWL RL also a recursion depth of 128, N3 proofs have no maximum depth) — not an enumeration of all derivations.
 - **Deletion semantics:** `delete` removes *base* (asserted) triples; a deleted base triple still derivable from the remainder stays in the closure, and deleting a derived-only fact is a no-op (standard materialized-view semantics).
 
 ## Migrating from eye-js (`@sparq-org/eyereasoner-compat`)

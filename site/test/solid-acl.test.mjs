@@ -1,7 +1,7 @@
 import { after, test } from "node:test";
 import assert from "node:assert/strict";
 import { existsSync, readFileSync } from "node:fs";
-import { rewriteForGraphs } from "../src/lib/solid-acl.ts";
+import { hasDatasetClause, rewriteForGraphs } from "../src/lib/solid-acl.ts";
 
 const graph = "https://alice.pod.example/health/records";
 const group = "WHERE { GRAPH ?g { ?s ?p ?o } }";
@@ -225,5 +225,39 @@ test("Unicode name characters are not SPARQL token separators", () => {
     const prefix = `PREFIX ex: <https://example.org/> ASK FROM NAMED ${name}`;
     const group = "{ GRAPH ?g { ?s ?p ?o } }";
     assert.equal(rewriteForGraphs(prefix + group, [graph]), `${prefix}\nFROM NAMED <${graph}>\n${group}`);
+  }
+});
+
+test("an omitted WHERE places the dataset before the outer pattern", () => {
+  const pattern = "{ GRAPH ?g { ?s ?p ?o } }";
+  for (const head of [
+    "SELECT * ",
+    "SELECT (EXISTS { ?s ?p ?o } AS ?found) FROM <urn:g> ",
+    "DESCRIBE ?s ",
+    "CONSTRUCT { ?s ?p ?o } ",
+  ]) {
+    assert.equal(rewriteForGraphs(head + pattern, [graph]), head + `FROM NAMED <${graph}>\n` + pattern);
+  }
+  assert.equal(rewriteForGraphs("SELECT*{}", []), "SELECT*\nFROM NAMED <urn:sparq:nothing>\n{}");
+});
+
+test("hasDatasetClause finds FROM and FROM NAMED before the pattern, and nowhere else", () => {
+  for (const query of [
+    "SELECT * FROM <urn:g> WHERE { ?s ?p ?o }",
+    "select * from named <urn:g> { ?s ?p ?o }",
+    "ASK FROM<urn:g>{}",
+    "CONSTRUCT { ?s ?p ?o } FROM <urn:g> WHERE { ?s ?p ?o }",
+    "DESCRIBE <urn:s> FROM <urn:g>",
+    "PREFIX from: <urn:from/> SELECT * # comment\nFROM from:g { ?s ?p ?o }",
+  ]) {
+    assert.equal(hasDatasetClause(query), true, query);
+  }
+  for (const query of [
+    "SELECT * WHERE { ?s ?p ?o }",
+    "PREFIX from: <urn:FROM> SELECT ?from ('FROM <urn:g>' AS ?label) # FROM <urn:g>\n{ ?s from:p ?from }",
+    'ASK { ?s ?p "FROM <urn:g>" }',
+    "SELECT nonsense",
+  ]) {
+    assert.equal(hasDatasetClause(query), false, query);
   }
 });

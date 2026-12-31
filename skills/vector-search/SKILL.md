@@ -21,7 +21,8 @@ reads all graphs into one dataset. It keeps one in-memory vector set and runs ex
 cosine scans. `dataset.embedLabels(64)` uses `HashEmbedder`. This compares spelling, not meaning.
 Alternatively, pass the original JSON text to `dataset.loadVectors(json)` so duplicate
 keys can be detected. Use equally long, finite, nonzero vectors keyed by absolute
-IRI, up to 4,194,304 components in total. The return value counts unmatched IRIs in
+IRI, up to 4,194,304 components in total. Components that overflow `f32` are rejected.
+Tiny vectors are rescaled before conversion to `f32`. The return value counts unmatched IRIs in
 `notInData`. The workbench can also read vectors from a predicate.
 
 `dataset.nearest(iri, k)` excludes the seed and returns `{iri, label, score}` objects.

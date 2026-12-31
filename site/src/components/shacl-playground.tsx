@@ -27,6 +27,7 @@ import {
   CardTitle,
 } from "@/components/ui/card";
 import { cn } from "@/lib/utils";
+import { useLatestRun } from "@/lib/use-latest-run";
 import { RdfHighlight } from "@/components/rdf-highlight";
 import {
   prewarmSparqWhenIdle,
@@ -111,6 +112,7 @@ function toScsTerm(t: SparqlTerm): ScsTerm {
     value: t.value,
     datatype: t.datatype,
     language: t["xml:lang"],
+    direction: t["its:dir"],
   };
 }
 
@@ -127,6 +129,7 @@ export function ShaclPlayground() {
   const engine = hydrated && engineState === "cold" ? "warming" : engineState;
   const [activeExample, setActiveExample] = React.useState<string>(DEFAULT.id);
   const [view, setView] = React.useState<View>("results");
+  const startRun = useLatestRun();
 
   // [OPUS-4.8] sq-pyn7 (#796) — resolve the SHAPES textarea to a Turtle shapes graph: in
   // "turtle" mode it is the text unchanged; in "compact" mode it is SCS, parsed to Turtle via
@@ -163,7 +166,10 @@ export function ShaclPlayground() {
   }, []);
 
   const run = React.useCallback(async () => {
+    const isCurrent = startRun();
     setState({ kind: "running" });
+    // The report is not part of the compact view.
+    setView((v) => (v === "compact" ? "results" : v));
     try {
       const t0 = performance.now();
       // [OPUS-4.8] sq-pyn7 (#796) — when the shapes editor is in Compact mode the SCS text is
@@ -174,19 +180,22 @@ export function ShaclPlayground() {
       const report = await sparqShaclValidate(data, shapesTurtle, "turtle");
       const ms = performance.now() - t0;
       setEngine("ready");
+      if (!isCurrent()) return;
       setState({ kind: "report", report, ms });
     } catch (e) {
+      if (!isCurrent()) return;
       const message = e instanceof Error ? e.message : String(e);
       setState({ kind: "error", message });
       toast.error("Validation failed", { description: message });
     }
-  }, [data, resolveShapesTurtle]);
+  }, [data, resolveShapesTurtle, startRun]);
 
   // [OPUS-4.8] sq-pvg2 (#796) — render the SHAPES graph in SHACL Compact Syntax.
   // Parses the shapes Turtle with the same wasm engine, pulls every triple out via
   // `matchQuads`, and serialises with the dependency-free `shapesToCompact`. Switches
   // the report view to the Compact tab so the result is visible immediately.
   const renderCompact = React.useCallback(async () => {
+    const isCurrent = startRun();
     setView("compact");
     setCompact({ kind: "running" });
     try {
@@ -208,13 +217,15 @@ export function ShaclPlayground() {
       // declarations in both modes — the wasm parser emits them for the SCS-derived graph too).
       const { text, unsupported } = shapesToCompact(triples, extractPrefixes(shapesTurtle));
       setEngine("ready");
+      if (!isCurrent()) return;
       setCompact({ kind: "done", text, unsupported });
     } catch (e) {
+      if (!isCurrent()) return;
       const message = e instanceof Error ? e.message : String(e);
       setCompact({ kind: "error", message });
       toast.error("Could not render compact syntax", { description: message });
     }
-  }, [resolveShapesTurtle]);
+  }, [resolveShapesTurtle, startRun]);
 
   const selectExample = React.useCallback((id: string) => {
     const ex = SHACL_EXAMPLES.find((e) => e.id === id);
@@ -225,9 +236,11 @@ export function ShaclPlayground() {
     // "compact"`); switch the shapes-input toggle to match so it parses, not validates raw.
     setShapesMode(ex.shapesMode ?? "turtle");
     setActiveExample(id);
+    startRun(); // An answer that is still on its way belongs to the example before.
     setState({ kind: "idle" });
     setCompact({ kind: "idle" });
-  }, []);
+    setView((v) => (v === "compact" ? "results" : v));
+  }, [startRun]);
 
   const busy = state.kind === "running";
   const compactBusy = compact.kind === "running";

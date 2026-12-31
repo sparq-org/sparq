@@ -134,33 +134,54 @@ export interface ProofDisplayNode {
   kind: ProofRuleKind;
   /** The three N-Triples/N3 term strings of the concluded triple. */
   conclusion: [string, string, string];
-  /** True when this DAG node was already expanded elsewhere in the tree: render as a
+  /** True when this DAG node is expanded elsewhere in the display: render as a
    *  "see step #n" reference and do NOT re-render its children. */
   repeat: boolean;
   children: ProofDisplayNode[];
 }
 
+/** How many steps the display nests before it goes on in a tree of its own. */
+const MAX_NESTING = 8;
+
 /**
- * Expand the flat DAG into a render tree rooted at `tree.root`. A node SHARED by several
- * premises lists is fully expanded on its FIRST (depth-first) visit and becomes a `repeat`
- * reference on every later one — linear in the DAG size by construction.
+ * Expand the flat DAG into render trees, the first rooted at `tree.root`. A node SHARED by
+ * several premises lists is fully expanded once and is a `repeat` reference everywhere else:
+ * linear in the DAG size by construction.
+ *
+ * A proof can be thousands of steps deep (a rule that walks along a chain), more than a
+ * browser can nest or a reader can follow. A step at `maxNesting` that has premises is a
+ * `repeat` reference too, and heads one of the trees that follow.
  */
-export function buildProofDisplay(tree: ProofTreeJson): ProofDisplayNode {
-  const expanded = new Set<number>();
-  const build = (id: number): ProofDisplayNode => {
+export function buildProofDisplay(
+  tree: ProofTreeJson,
+  maxNesting: number = MAX_NESTING,
+): ProofDisplayNode[] {
+  const roots = [tree.root];
+  // Steps that have their place in the display: expanded, or the head of a tree to come.
+  const placed = new Set(roots);
+  const build = (id: number, depth: number): ProofDisplayNode => {
     const n = tree.nodes[id];
-    const repeat = expanded.has(id);
-    if (!repeat) expanded.add(id);
+    let repeat = depth > 0 && placed.has(id);
+    if (!repeat) {
+      placed.add(id);
+      if (depth >= maxNesting && n.premises.length > 0) {
+        roots.push(id);
+        repeat = true;
+      }
+    }
     return {
       id,
       rule: n.rule,
       kind: ruleKind(n.rule),
       conclusion: n.conclusion,
       repeat,
-      children: repeat ? [] : n.premises.map(build),
+      children: repeat ? [] : n.premises.map((p) => build(p, depth + 1)),
     };
   };
-  return build(tree.root);
+  const display: ProofDisplayNode[] = [];
+  // `roots` grows while the trees are built.
+  for (const id of roots) display.push(build(id, 0));
+  return display;
 }
 
 /** The one-line proof summary the panel header shows (all derived, none fabricated). */

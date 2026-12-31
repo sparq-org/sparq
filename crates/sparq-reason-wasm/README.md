@@ -59,7 +59,7 @@ const selected = Reasoner.reasonN3Query(dataN3, queryN3);
   `sparq-reason`'s flat, premises-before-conclusion `ProofTree::to_json` shape
   (leaves are `"asserted"` base facts; internal nodes name the rule that fired —
   `n3-rule-<i>` for N3) — **one** derivation (the first in deterministic search
-  order), or `null` if not entailed. `explain` is OFF
+  order), or `null` if not entailed or if no derivation is kept (`OwlMode::Fallback`). `explain` is OFF
   by default, so the standard bundle carries zero proof-tree code; CI builds and
   tests the bundle in BOTH feature states.
 - **Single-threaded + pure-Rust.** No `rayon` in the bundle. The reasoner's `regex`

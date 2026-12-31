@@ -52,7 +52,8 @@ export function ResultCell({ term }: { term: SparqlTerm | undefined }) {
   if (isNumericLiteral(term)) {
     return <span className="sq-tok-number tabular">{term.value}</span>;
   }
-  const lang = term["xml:lang"];
+  const dir = term["its:dir"];
+  const lang = term["xml:lang"] && `${term["xml:lang"]}${dir ? `--${dir}` : ""}`;
   const dt =
     term.datatype && term.datatype !== `${XSD}string` ? term.datatype : undefined;
   return (

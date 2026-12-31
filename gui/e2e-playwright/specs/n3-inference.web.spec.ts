@@ -391,4 +391,39 @@ test.describe("n3-inference", () => {
     await expect(page.locator("[data-n3-rule-row]")).toHaveCount(1);
     await expect(page.locator("[data-n3-rules]")).toContainText("persist-test");
   });
+
+  test("(e) a conclusion hundreds of rule firings from its data is explained in parts", async ({
+    page,
+  }) => {
+    const steps = 400;
+    const next = Array.from({ length: steps }, (_, i) => `ex:n${i} ex:next ex:n${i + 1} .`);
+    await importPasteReplace(
+      page,
+      ["@prefix ex: <http://example.org/> .", "ex:n0 a ex:Reached .", ...next].join("\n"),
+    );
+    const panel = await selectN3(page);
+    await authorRule(
+      page,
+      "walk",
+      "@prefix ex: <http://example.org/> . { ?a a ex:Reached ; ex:next ?b } => { ?b a ex:Reached } .",
+    );
+    await expect(panel.locator('[data-inference-status="ready"]')).toBeVisible();
+    await page.locator('[data-tool="query"]').click();
+    await fillReactTextarea(
+      page,
+      "#repl-query",
+      `SELECT ?s ?p ?o WHERE { ?s ?p ?o FILTER(?s = <http://example.org/n${steps}>) }`,
+    );
+    await page.getByRole("button", { name: "Run query" }).click();
+    await page.locator("[data-inferred-row] [data-explain-trigger]").click();
+
+    const proof = page.locator("[data-proof-panel]");
+    await expect(proof.locator("[data-proof-note]")).toContainText(`${steps} rule firings`);
+    // Every step is within reach: no deeper than a few levels, the later parts on request.
+    const more = proof.locator("[data-proof-more]");
+    while (await more.isVisible()) await more.click();
+    await expect(proof.locator('[data-proof-node][data-proof-rule="asserted"]')).toHaveCount(steps + 1);
+    await expect(proof.locator("ul ul ul ul ul ul ul ul ul")).not.toHaveCount(0);
+    await expect(proof.locator("ul ul ul ul ul ul ul ul ul ul")).toHaveCount(0);
+  });
 });

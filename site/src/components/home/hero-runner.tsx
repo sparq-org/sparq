@@ -32,6 +32,8 @@ import { RdfEditor } from "@/components/rdf-editor";
 import { ResultCell } from "@/components/repl-result-cells";
 import { isGraphShaped } from "@/lib/result-graph-shape";
 import {
+  askValue,
+  isAskResult,
   loadSparq,
   loadIntoStore,
   datasetSize,
@@ -79,6 +81,9 @@ function firstErrorLine(err: unknown): string {
 
 type RunnerPhase = "idle" | "running" | "done" | "error";
 
+/** The page has room for the first rows only. A longer answer would also slow the tab down. */
+const SHOWN_ROWS = 100;
+
 /** A tiny typed results table: columns from `head.vars`, teal-mono IRIs + right-aligned numerics. */
 function ResultsTable({
   results,
@@ -106,11 +111,27 @@ function ResultsTable({
     return m;
   }, [vars, rows]);
 
+  if (isAskResult(results)) {
+    return (
+      <p
+        className={cn("px-3 py-3 font-mono text-[13px]", dimmed && "opacity-45")}
+        data-hero-ask-result
+      >
+        {String(askValue(results))}
+      </p>
+    );
+  }
+
   return (
     <table
       className={cn("w-full border-collapse text-[13px]", dimmed && "opacity-45")}
       data-hero-results-table
     >
+      {rows.length > SHOWN_ROWS && (
+        <caption className="caption-bottom border-t px-3 py-2 text-left text-xs text-muted-foreground">
+          Showing the first {SHOWN_ROWS} of {rows.length.toLocaleString("en")} rows.
+        </caption>
+      )}
       <thead>
         <tr className="border-b">
           {vars.map((v) => (
@@ -128,7 +149,7 @@ function ResultsTable({
         </tr>
       </thead>
       <tbody>
-        {rows.map((row, i) => (
+        {rows.slice(0, SHOWN_ROWS).map((row, i) => (
           <tr key={i} className="border-b border-border/50 last:border-0">
             {vars.map((v) => (
               <td
@@ -293,7 +314,9 @@ export function HeroQueryRunner() {
   }, []);
 
   const running = phase === "running";
-  const rowCount = results?.results?.bindings?.length ?? 0;
+  // An ASK query has one result, its yes or no.
+  const rowCount =
+    results && isAskResult(results) ? 1 : (results?.results?.bindings?.length ?? 0);
   // The node-link Graph view is offered only when the settled result is genuinely graph-shaped. We
   // run only the CHEAP eligibility predicate here (isGraphShaped) — never the full node/edge
   // derivation — so the majority who never open Graph don't pay for it; deriveGraph + the SVG
