@@ -272,3 +272,29 @@ test('N-Quads arrive in the callback', async () => {
   await assert.rejects(new Promise((resolve, reject) =>
     ours.parse('nonsense', ours.graph(), DOC, 'application/n-quads', error => error ? reject(error) : resolve())))
 })
+
+test('RDF/XML and JSON-LD that rdflib.js reads wrongly', async () => {
+  const lines = (text, type) => new Promise((resolve, reject) => {
+    const kb = ours.graph()
+    ours.parse(text, kb, 'http://e.org/', type, error => error
+      ? reject(error)
+      : resolve(kb.statements.map(({ subject, predicate, object, graph }) => [subject, predicate, object, graph].map(x =>
+        x.termType === 'BlankNode' ? '_' : String(x).replace(/http:\/\/e.org\/|^<http.*#/g, '')).join(' '))))
+  })
+  const xml = properties => lines(`<rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#" xmlns="http://e.org/">
+    <rdf:Description rdf:about="s">${properties}</rdf:Description></rdf:RDF>`, 'application/rdf+xml')
+  assert.deepEqual(await xml('<p rdf:parseType="Resource"> </p>'), ['<s> <p> _ <>'])
+  assert.deepEqual(await xml('<p rdf:parseType="Collection">\n</p>'), ['<s> <p> () <>'])
+  assert.deepEqual(await xml('<p rdf:resource="o"> </p>'), ['<s> <p> <o> <>'])
+  assert.deepEqual(await xml(' '), [])
+  assert.deepEqual(await xml('<p> </p>'), ['<s> <p>   <>'])
+  assert.deepEqual(await xml('<p rdf:parseType="Resource"><q>1</q></p><r>2</r>'), ['<s> <p> _ <>', '_ <q> 1 <>', '<s> <r> 2 <>'])
+  assert.deepEqual(await xml('<p rdf:parseType="Collection"/><r>2</r>'), ['<s> <p> () <>', '<s> <r> 2 <>'])
+  // This is no RDF/XML, and stays as it is.
+  assert.deepEqual(await xml('word'), ['<s> value> word <>'])
+  assert.deepEqual(await xml('<p rdf:resource="o">word</p>'), ['<s> <p> <o> <>', '<o> value> word <>'])
+  const json = document => lines(JSON.stringify(document), 'application/ld+json')
+  assert.deepEqual(await json({ '@id': 'g', '@graph': [{ '@id': 's', 'http://e.org/p': 'a' }], 'http://e.org/q': 'b' }),
+    ['<g> <q> b <>', '<s> <p> a <g>'])
+  assert.deepEqual(await json({ '@id': 's', '@type': '_:c' }), ['<s> type> _ <>'])
+})

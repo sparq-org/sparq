@@ -3,7 +3,8 @@
 The API of [rdflib.js](https://github.com/linkeddata/rdflib.js) with
 [sparq](https://github.com/sparq-org/sparq) underneath. Turtle and N-Triples are read by sparq's own
 parser in WebAssembly, and the store, its queries and its writers do less work for the same answers.
-Everything else is rdflib.js as it is: the fetcher, the updater, RDFa, RDF/XML and Notation3.
+Everything else is rdflib.js as it is: the fetcher, the updater, RDFa and Notation3, and, but for a
+few repairs, the readers of RDF/XML and JSON-LD.
 
 The package isn't published yet. It is built and tested in this repository:
 
@@ -71,6 +72,8 @@ Only where rdflib.js changes the data or can't read valid Turtle:
 | A list as a subject, writing Turtle, RDF/XML or JSON-LD | A blank node without the elements | Written |
 | A list in RDF/XML with literals, or with nodes that have no statements | These elements are left out | Written |
 | A list that leads back to itself, writing RDF/XML | An error | Written |
+| White space in an empty node or list, reading RDF/XML | A value | Nothing |
+| `</a:p><a:q>` after `parseType="Resource"` or a collection, reading RDF/XML | `a:q` is read as a node in `a:p` | The next property |
 | The boolean `"true"`, writing Turtle | `false` | `true` |
 | A character such as an emoji, writing N-Triples or N-Quads | Two halves, an error in other programs | The character |
 | A named graph in JSON-LD | An error | Read |

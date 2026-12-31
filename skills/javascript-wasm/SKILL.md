@@ -555,13 +555,13 @@ where the program imports `rdflib`; module paths (`lib/…`, `esm/…`) and type
 
 - **What sparq does.** Turtle and N-Triples are read by the bundle `crates/sparq-syntax-wasm` (the
   native Turtle reader alone, without the query engine). The store, `query`/`querySync`, SPARQL
-  matching and the writers are rewritten in JavaScript for the same results. Fetching, updating,
-  RDF/XML, RDFa and Notation3 are rdflib.js as it is.
+  matching and the writers are rewritten in JavaScript for the same results. Fetching, updating, RDFa
+  and Notation3 are rdflib.js as it is, and the readers of RDF/XML and JSON-LD only have a few repairs.
 - **The engine loads by itself**: at once in Node.js, when the first store is made in a browser. Until
   it is there, or if the page forbids WebAssembly, rdflib.js's own parser reads the documents.
   `await $rdf.ready()` tells whether it is there.
 - **Results differ only where rdflib.js loses or changes data**, for example `1E3`, booleans in lists or
-  blank nodes in a ring. The README has the whole list.
+  a blank node inside another one in RDF/XML. The README has the whole list.
 - **Tests.** `npm run test:upstream` runs rdflib.js's own suite at a pinned commit, and `npm test`
   compares random documents, stores and queries with rdflib.js.
 

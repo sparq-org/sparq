@@ -174,8 +174,6 @@ test('a random store says the same when it is written and read again', async () 
       if (type === 'application/rdf+xml' && error.message.includes('qname')) continue
       throw error
     }
-    // The reader of rdflib.js takes the space in such an element for a value.
-    if (/parseType="(Resource|Collection)">\s*<\//.test(text)) continue
     const again = ours.graph()
     await new Promise((resolve, reject) => ours.parse(text, again, base, type, error => error ? reject(error) : resolve()))
     assert.deepEqual(meaning(again), meaning(kb), `store ${i} as ${type}\n${text}`)

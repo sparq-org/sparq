@@ -63,6 +63,10 @@ change('jsonldparser.js', `        kb = processResource(kb, graphId, nestedFlatR
 `)
 // A class can be a blank node.
 change('jsonldparser.js', 'object = kb.rdfFactory.namedNode(value)', "object = nodeType(kb, { '@id': value })")
+// White space in a node without properties was read as its `rdf:value`, and in a list as an element.
+change('rdfxmlparser.js', 'dom.childNodes.length !== 1)) {', '(dom.childNodes.length !== 1 || (pframe.nodeType === pframe.NODE && !/\\S/.test(candidate.nodeValue))))) {')
+// Right after such a property, the next one was read as a node inside it.
+change('rdfxmlparser.js', 'this.buildFrame(pframe, dom.childNodes[frame.lastChild - 1])', 'this.buildFrame(pframe.nodeType === pframe.ARC ? frame : pframe, dom.childNodes[frame.lastChild - 1])')
 // Where the modules look for the glue of the engine.
 cpSync(here('wasm'), here('build/wasm'), { recursive: true })
 
