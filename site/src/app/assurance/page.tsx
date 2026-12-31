@@ -226,6 +226,13 @@ export default function AssurancePage() {
           <Artifact href={ASSURANCE_MD} label="ASSURANCE.md" /> section for the full
           detail and the exact artifacts that enforce it.
         </p>
+        <p>
+          Interested in one package only? See{" "}
+          <Link href="/assurance/packages" className="text-primary underline underline-offset-2">
+            why each package is correct
+          </Link>
+          : one short argument for each, and what it doesn&rsquo;t show.
+        </p>
       </section>
 
       {/* ── The 5-minute version ────────────────────────────────── */}
