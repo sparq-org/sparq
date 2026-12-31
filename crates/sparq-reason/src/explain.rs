@@ -213,11 +213,31 @@ impl ProofBuilder {
         Some((self.nodes.len() - 1) as u32)
     }
 
-    /// Finish with `root` as the explained triple. The root must be the LAST node (the
-    /// provers' memoized recursion guarantees it; debug-asserted here).
+    /// Finish with `root` as the explained triple: keeps the nodes that it rests on, which are
+    /// all in front of it. The others come from attempts that led nowhere.
     pub(crate) fn finish(self, root: u32) -> ProofTree {
-        debug_assert_eq!(root as usize, self.nodes.len() - 1, "root must be the last node");
-        ProofTree { nodes: self.nodes }
+        let root = root as usize;
+        let mut kept = vec![false; root + 1];
+        kept[root] = true;
+        for (ix, node) in self.nodes[..=root].iter().enumerate().rev() {
+            if kept[ix] {
+                for &premise in &node.premises {
+                    kept[premise as usize] = true;
+                }
+            }
+        }
+        let mut place = vec![0; root + 1];
+        let mut nodes: Vec<ProofNode> = Vec::new();
+        for (ix, mut node) in self.nodes.into_iter().take(root + 1).enumerate() {
+            if kept[ix] {
+                for premise in &mut node.premises {
+                    *premise = place[*premise as usize];
+                }
+                place[ix] = nodes.len() as u32;
+                nodes.push(node);
+            }
+        }
+        ProofTree { nodes }
     }
 }
 
