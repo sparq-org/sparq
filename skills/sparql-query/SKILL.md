@@ -80,7 +80,7 @@ methods documented in [data formats](../data-formats/named-accessors.md).
 ```toml
 [dependencies]
 sparq-core = "0.1"
-sparq-engine = "0.1"   # default features: parallel, regex, digest, canonical-answers, spatial-join
+sparq-engine = "0.1"   # default features: parallel, regex, digest, canonical-answers, spatial-join, fast-data
 oxrdf = { version = "0.3", features = ["rdf-12"] }   # only if you build Terms yourself
 ```
 
@@ -1764,9 +1764,11 @@ SPARQL Update `USING` identity behavior.
   });
   # Ok::<(), String>(())
   ```
-- **Default cargo features** (`parallel`, `regex`, `digest`, `canonical-answers`, `spatial-join`):
+- **Default cargo features** (`parallel`, `regex`, `digest`, `canonical-answers`, `spatial-join`,
+  `fast-data`):
   `canonical-answers` adds [canonical answers](#canonical-answers); `spatial-join` joins geometries
-  through an installed spatial index; `regex` powers REGEX/REPLACE; `digest`
+  through an installed spatial index; `fast-data` parses large `INSERT DATA` and `DELETE DATA`
+  updates faster, with the same results; `regex` powers REGEX/REPLACE; `digest`
   powers MD5/SHA*; `parallel` enables rayon scan/join/sort/aggregate. The **wasm** crate
   (`sparq-wasm`) disables defaults, so on `wasm32-unknown-unknown` REGEX/hash builtins and
   `QueryBudget::deadline` are absent (`max_rows` still works) unless `sparq-wasm` forwards its

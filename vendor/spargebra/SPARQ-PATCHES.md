@@ -652,3 +652,18 @@ answers.
 to the second group of dots, so `dbr:J._R._R._Tolkien` and `ex:v1.0.2` were errors. It also leaves
 out the letters from U+10000 to U+EFFFF, in every kind of name. `tests/names.rs` tries every short
 text against the grammar, for prefixed names, prefixes, blank node labels and variables.
+
+## 31. A fast reader for the data of an update
+
+`src/data.rs`, feature `fast-data`, and the rules `SimpleQuadData` and `SimpleGroundQuadData` in
+`src/parser.rs`. The grammar tries several forms for each term of `INSERT DATA { … }`. The reader goes
+over the bytes once. It knows IRIs, prefixed names, labelled blank nodes, literals, `;`, `,`, comments
+and `GRAPH`. For everything else, such as `[ … ]`, lists, triple terms, variables and every error, it
+gives up, and the grammar reads the block from its start. So all error messages come from the grammar.
+
+The reader counts what prefixes and `;` or `,` add to the text exactly as the grammar does (§17). When
+it gives up, the count goes back to what it was before the block.
+
+The tests in `src/data.rs` read random updates, and every kind of term in every place, in both ways,
+and compare the results. `SPARQ_RANDOM_UPDATES` and `SPARQ_RANDOM_SEED` choose more and other updates.
+They need the feature: `cargo test --features sparql-12,sep-0006,fast-data`.

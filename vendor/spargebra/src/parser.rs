@@ -30,6 +30,10 @@ use std::hash::{Hash, Hasher};
 use std::mem::take;
 use std::str::FromStr;
 
+#[cfg(feature = "fast-data")]
+#[path = "data.rs"]
+mod data;
+
 /// A SPARQL parser
 ///
 /// ```
@@ -1913,6 +1917,18 @@ impl ParserState {
         }
     }
 
+    /// The IRI that stands as `reference` between angle brackets.
+    fn iri_reference(&mut self, reference: &str) -> Result<Iri<String>, &'static str> {
+        let raw = unescape_iriref(reference)?;
+        // A relative reference reads the whole base, even if dot segments or a path of its
+        // own leave little of it in the result.
+        let read = reference.len().max(self.base_length(&raw));
+        self.charge(read - reference.len())?;
+        let iri = self.parse_iri(raw).ok_or("IRI parsing failed")?;
+        self.charge(iri.as_str().len().saturating_sub(read))?;
+        Ok(iri)
+    }
+
     fn parse_iri(&self, iri: String) -> Option<Iri<String>> {
         if let Some(base_iri) = &self.base_iri {
             crate::resolve_iri_reference(base_iri, &iri)
@@ -2106,6 +2122,23 @@ fn variable() -> Variable {
     let id = NEXT.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1))
         .expect("synthetic variable namespace exhausted");
     Variable::new_unchecked(format!("#sparq-zkvm-var#{id}"))
+}
+
+#[cfg(not(feature = "fast-data"))]
+fn simple_data<Q>(_: &str, _: usize, _: &mut ParserState) -> peg::RuleResult<Vec<Q>> {
+    peg::RuleResult::Failed
+}
+
+#[cfg(feature = "fast-data")]
+fn simple_data<Q: data::DataQuad>(
+    text: &str,
+    start: usize,
+    state: &mut ParserState,
+) -> peg::RuleResult<Vec<Q>> {
+    match data::read(text, start, state) {
+        Some((quads, end)) => peg::RuleResult::Matched(end, quads),
+        None => peg::RuleResult::Failed,
+    }
 }
 
 parser! {
@@ -2501,10 +2534,14 @@ parser! {
 
         rule QuadPattern() -> Vec<QuadPattern> = "{" _ q:Quads() _ "}" { q }
 
-        rule QuadData() -> Vec<Quad> = "{" _ q:Quads() _ "}" {?
+        // The feature `fast-data` reads the usual data blocks without the grammar.
+        rule SimpleQuadData() -> Vec<Quad> = #{|text, start| simple_data(text, start, state) }
+        rule SimpleGroundQuadData() -> Vec<GroundQuad> = #{|text, start| simple_data(text, start, state) }
+
+        rule QuadData() -> Vec<Quad> = SimpleQuadData() / "{" _ q:Quads() _ "}" {?
             q.into_iter().map(Quad::try_from).collect::<Result<Vec<_>, ()>>().map_err(|()| "Variables are not allowed in INSERT DATA")
         }
-        rule GroundQuadData() -> Vec<GroundQuad> = "{" _ q:Quads() _ "}" {?
+        rule GroundQuadData() -> Vec<GroundQuad> = SimpleGroundQuadData() / "{" _ q:Quads() _ "}" {?
             q.into_iter().map(|q| GroundQuad::try_from(Quad::try_from(q)?)).collect::<Result<Vec<_>, ()>>().map_err(|()| "Variables and blank nodes are not allowed in DELETE DATA")
         }
 
@@ -3558,14 +3595,7 @@ parser! {
         } / ANON() { anonymous_blank_node() }
 
         rule IRIREF() -> Iri<String> = "<" i:$((!['>'] [_])*) ">" {?
-            let raw = unescape_iriref(i)?;
-            // A relative reference reads the whole base, even if dot segments or a path of its
-            // own leave little of it in the result.
-            let read = i.len().max(state.base_length(&raw));
-            state.charge(read - i.len())?;
-            let iri = state.parse_iri(raw).ok_or("IRI parsing failed")?;
-            state.charge(iri.as_str().len().saturating_sub(read))?;
-            Ok(iri)
+            state.iri_reference(i)
         }
 
         rule PNAME_NS() -> &'input str = ns:$(PN_PREFIX()?) ":" {

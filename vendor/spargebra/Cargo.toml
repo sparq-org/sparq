@@ -53,6 +53,9 @@ sep-0002-algebra = []
 sep-0006 = []
 sparql-12 = ["oxrdf/rdf-12"]
 standard-unicode-escaping = []
+# Reads the data of `INSERT DATA` and `DELETE DATA` without the grammar where it can
+# (SPARQ-PATCHES.md §31). The results are the same.
+fast-data = []
 # Detached exact-evaluator lowering; not enabled in the lean engine.
 sparq-deterministic-paths = []
 # Entropy-free anonymous query/list/template labels for graph-result guests.

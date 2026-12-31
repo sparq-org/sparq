@@ -34,8 +34,11 @@ rustdoc-args = ["--cfg", "docsrs"]
 # bundle, which has no way to ask for them.
 # `spatial-join` joins two groups of geometries through an installed `SpatialProvider`;
 # default-on for native, off for the browser bundle, which has no provider. `sparq-geo` turns it on.
-default = ["parallel", "regex", "digest", "canonical-answers", "spatial-join"]
+# `fast-data` reads the triples of `INSERT DATA` and `DELETE DATA` with a parser of their own
+# where it can; default-on for native, off for the browser bundle to keep it small.
+default = ["parallel", "regex", "digest", "canonical-answers", "spatial-join", "fast-data"]
 canonical-answers = []
+fast-data = ["spargebra/fast-data"]
 spatial-join = []
 parallel = ["dep:rayon", "sparq-core/parallel"]
 regex = ["dep:regex"]
