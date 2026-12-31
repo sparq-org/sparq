@@ -89,9 +89,9 @@ let json = sparq_engine::query_json(&g, "SELECT (COUNT(*) AS ?n) WHERE { ?s ?p ?
   `QueryResult::solutions()` yields borrowed, zero-copy `QuerySolution` views (one per row) matching
   Oxigraph's `QuerySolution` API — `get` by name / `VariableRef` / position, `iter` over the bound
   `(Variable, Term)` pairs, panicking `Index` — over the engine's columnar `{vars, rows}` table with
-  no second materialisation (eases Rust Oxigraph interop / migration). Off, zero code compiles, the
-  default build is byte-identical, no new deps. See
-  [`skills/sparql-query/SKILL.md`](../../skills/sparql-query/SKILL.md).
+  no second materialisation (eases Rust Oxigraph interop / migration). Off, zero code compiles, no
+  new deps. See [`skills/sparql-query/SKILL.md`](../../skills/sparql-query/SKILL.md).
+- **Read trace** *(opt-in `read-trace` feature, OFF by default)* — `with_read_trace` reports which graphs the queries in a closure read. See the [query guide](../../skills/sparql-query/SKILL.md).
 - **Structured EXPLAIN** *(opt-in `explain-json` feature, OFF by default)* — `explain_plan` /
   `explain_plan_analyze` → a typed `PlanNode` tree (BGP `estimated`, `actual`/`nanos`, per-operator **q-error**) + `to_json()` + a bounded `SlowQueryRing`; off, build byte-identical.
 - **Semi-join reducers + membership-cluster planning** *(opt-in `semijoin-bitmap` / `yannakakis` / `cluster-materialize` features, OFF by default)* — `semijoin-bitmap`
