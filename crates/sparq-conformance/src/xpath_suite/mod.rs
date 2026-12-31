@@ -5,7 +5,9 @@
 //! `xsd:string(1.0E7)` is a cast of XPath. The SPARQL tests of the W3C have a few cases
 //! for each of them, this suite has hundreds. A test is an expression, such as
 //! `xs:date("2008-01-31") lt xs:date("2008-02-01")`, and an assertion about its value.
-//! [`run`] writes the expression in SPARQL, asks the engine, and compares.
+//! [`run`] writes the expression in SPARQL, asks the engine, and compares. It asks with the
+//! literals in the query and with the same terms in the data, and checks that a `FILTER`
+//! with the expression agrees with its value.
 //!
 //! What SPARQL doesn't have is left out: sequences, other functions, XML documents.
 //! [`Outcome::Untranslated`] says why. A test whose answer is an error expects that `?r`
@@ -19,9 +21,10 @@ mod translate;
 mod xml;
 
 use expected::Expected;
-use oxrdf::Term;
+use oxrdf::{Literal, Term};
+use sparq_core::Graph;
 use std::path::Path;
-use translate::{Constructors, Variables};
+use translate::{Constructors, Variables, Written};
 use xml::Element;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -56,12 +59,6 @@ pub fn run(root: &Path) -> Result<Vec<Case>, String> {
 
 /// Runs the tests of one file, a `test-set` element with this text.
 pub fn run_file(file: &str, xml: &str) -> Result<Vec<Case>, String> {
-    let graph = sparq_core::Graph::load_str("", "nt")?;
-    let ask = |query: &str| -> Result<Option<Term>, String> {
-        let query = format!("PREFIX xsd: <http://www.w3.org/2001/XMLSchema#> {query}");
-        let result = sparq_engine::query(&graph, &query).map_err(|e| e.to_string())?;
-        Ok(result.rows.into_iter().next().and_then(|row| row.into_iter().next().flatten()))
-    };
     let set = xml::parse(xml).map_err(|e| format!("{file}: {e}"))?;
     let case = |test: &Element| {
         let xpath = test.named("test").next().map(|t| t.text.trim()).unwrap_or_default();
@@ -70,7 +67,7 @@ pub fn run_file(file: &str, xml: &str) -> Result<Vec<Case>, String> {
             name: test.attribute("name").unwrap_or_default().to_owned(),
             xpath: xpath.to_owned(),
             outcome: match translated(&set, test, xpath) {
-                Ok(translated) => check(&translated, &ask),
+                Ok(translated) => check(&translated),
                 Err(reason) => Outcome::Untranslated(reason),
             },
         }
@@ -79,26 +76,53 @@ pub fn run_file(file: &str, xml: &str) -> Result<Vec<Case>, String> {
 }
 
 struct Translated {
-    /// The test with constructors as casts, and as literals where that differs.
-    queries: Vec<String>,
+    /// The test with constructors as casts, and as literals where that differs. Both with
+    /// the literals in the query, and with some or all in the data.
+    queries: Vec<Written>,
     expected: Expected,
 }
 
-fn check(test: &Translated, ask: &dyn Fn(&str) -> Result<Option<Term>, String>) -> Outcome {
+const XSD: &str = "PREFIX xsd: <http://www.w3.org/2001/XMLSchema#> ";
+
+/// The value of `?r` in the first answer.
+fn ask(graph: &Graph, query: &str) -> Result<Option<Term>, String> {
+    let result = sparq_engine::query(graph, &format!("{XSD}{query}")).map_err(|e| e.to_string())?;
+    Ok(result.rows.into_iter().next().and_then(|row| row.into_iter().next().flatten()))
+}
+
+fn check(test: &Translated) -> Outcome {
     for query in &test.queries {
-        let (right, answer) = match ask(query) {
-            Ok(answer) => {
-                let value = |q: &str| ask(q).ok().flatten();
-                let right = test.expected.accepts(answer.as_ref(), &value);
-                (right, answer.map_or("unbound".into(), |t| t.to_string()))
-            }
-            Err(e) => (false, e),
-        };
-        if !right {
-            return Outcome::Fail { query: query.clone(), answer };
+        if let Err((query, answer)) = check_query(query, &test.expected) {
+            return Outcome::Fail { query, answer };
         }
     }
     Outcome::Pass
+}
+
+/// The query that has another answer than expected, with that answer.
+fn check_query(query: &Written, expected: &Expected) -> Result<(), (String, String)> {
+    let wrong = |text: &str, answer: String| {
+        let data = if query.data.is_empty() { "" } else { "\n    " };
+        (format!("{text}{data}{}", query.data.trim_end()), answer)
+    };
+    let graph = Graph::load_str(&format!("{XSD}{}", query.data), "turtle")
+        .map_err(|e| wrong(&query.value, e))?;
+    let empty = Graph::default();
+    let constant = |q: &str| ask(&empty, q).ok().flatten();
+    let shown = |t: &Option<Term>| t.as_ref().map_or("unbound".into(), Term::to_string);
+    let value = ask(&graph, &query.value).map_err(|e| wrong(&query.value, e))?;
+    if !expected.accepts(value.as_ref(), &constant) {
+        return Err(wrong(&query.value, shown(&value)));
+    }
+    let is = value.and_then(|v| constant(&format!("SELECT (IF({v}, true, false) AS ?r) {{}}")));
+    let is = is.map(|b| b == Literal::from(true).into());
+    for (filter, wanted) in query.filters.iter().flatten().zip([true, false]) {
+        let kept = ask(&graph, filter).map_err(|e| wrong(filter, e))?;
+        if kept.is_some() != (is == Some(wanted)) {
+            return Err(wrong(filter, shown(&kept)));
+        }
+    }
+    Ok(())
 }
 
 fn translated(set: &Element, test: &Element, xpath: &str) -> Result<Translated, String> {
@@ -112,13 +136,19 @@ fn translated(set: &Element, test: &Element, xpath: &str) -> Result<Translated, 
     let variables = variables(set, test);
     let result = test.named("result").next().and_then(|r| r.children.first());
     let expected = expected::read(result.ok_or("no result")?, &variables)?;
-    let mut queries: Vec<String> = Vec::new();
+    let mut queries: Vec<Written> = Vec::new();
     for constructors in [Constructors::Casts, Constructors::Literals] {
         let query = translate::query(xpath, &variables, entities, constructors)?;
         // SPARQL returns a term as it stands, `"abc"^^xsd:date` too.
-        let skip = query.term && expected.allows_nothing();
-        if !skip && !queries.contains(&query.text) {
-            queries.push(query.text);
+        if query.term && expected.allows_nothing() {
+            continue;
+        }
+        // Which literals stand in the data: none, all, the first, all others.
+        for stored in [0..0, 0..usize::MAX, 0..1, 1..usize::MAX] {
+            let written = query.written(stored);
+            if !queries.contains(&written) {
+                queries.push(written);
+            }
         }
     }
     if queries.is_empty() {
