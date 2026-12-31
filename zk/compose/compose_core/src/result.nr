@@ -197,6 +197,18 @@ fn rejects_out_of_range_integer() { small_integer_check(0, 2, 7, 100); }
 #[test(should_fail_with = "operand encoding mismatch")]
 fn rejects_unbound_integer() { small_integer_check(0, 2, 7, 42); }
 
+#[test(should_fail_with = "operand encoding mismatch")]
+fn rejects_an_unbound_digit() { small_integer_check(0, 2, 7, 8); }
+
+#[test(should_fail_with = "operand encoding mismatch")]
+fn rejects_an_unbound_u8_witness() { ResultInteger::check(42 as u8, 0, 2, 7, 8); }
+
+#[test(should_fail_with = "operand encoding mismatch")]
+fn rejects_an_unbound_tiny_u64_witness() { ResultInteger::check(42 as u64, 0, 2, 7, 8); }
+
+#[test(should_fail_with = "operand encoding mismatch")]
+fn rejects_an_unbound_full_u64_witness() { ResultInteger::check(42 as u64, 0, 2, 7, 64); }
+
 fn integer_operand(value: u64) -> Field {
     h2(TYPE_CODE_LITERAL, crate::blake3_literal::integer_literal_hs(value, false))
 }

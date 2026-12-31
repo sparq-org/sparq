@@ -148,6 +148,11 @@ fn signed_witness_opens_at_full_capacity() {
     SignedInteger::from_biased(SIGN_BIT - 1).check(integer_token("-1".as_bytes()), 0, SIGN_BIT, 64);
 }
 
+#[test(should_fail_with = "signed operand encoding mismatch")]
+fn signed_witness_opens_its_own_token_only() {
+    SignedInteger::from_biased(SIGN_BIT).check(integer_token("-1".as_bytes()), 0, SIGN_BIT + 1, 64);
+}
+
 #[test(should_fail_with = "signed integer requires full capacity")]
 fn signed_witness_is_refused_at_tiny_capacity() {
     SignedInteger::from_biased(SIGN_BIT - 1).check(integer_token("-1".as_bytes()), 0, SIGN_BIT, 8);

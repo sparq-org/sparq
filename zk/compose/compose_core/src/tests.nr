@@ -896,6 +896,13 @@ fn filter_decimal_rejects_swapped_fraction() {
     filter_decimal_check::<1, 2>(enc_150, OP_GT, false, 0, true, false, [49], [53, 57]);
 }
 
+// The same with a minus sign, whose token is one byte longer.
+#[test(should_fail_with = "operand encoding mismatch")]
+fn filter_decimal_rejects_swapped_negative_fraction() {
+    let enc = enc_decimal_literal(true, [49], [53, 48]); // "-1.50"
+    filter_decimal_check::<1, 2>(enc, OP_LT, false, 0, true, true, [49], [53, 57]);
+}
+
 #[test(should_fail_with = "negative zero is not canonical")]
 fn filter_decimal_rejects_negative_zero() {
     // "-0.00" has zero magnitude -- not canonical.
@@ -1108,6 +1115,15 @@ fn revoke_committed_wrong_index_commitment_rejected() {
     revoke_unset_check_committed::<2>(root, wrong_commitment, 0, leaf0, blinding, [leaf1, n23]);
 }
 
+// FORGE: the issuer signed index 1, whose bit is set, and the prover says that it is not.
+#[test(should_fail_with = "merkle inclusion does not recompute the committed root")]
+fn revoke_committed_revoked_index_rejected() {
+    let n23 = h2(0, 0);
+    let root = h2(h2(0, 1), n23);
+    let commitment = h3(SIG_DOMAIN_STATUS_IDX_COMMIT, 1, 0xb1);
+    revoke_unset_check_committed::<2>(root, commitment, 1, 0, 0xb1, [0, n23]);
+}
+
 // The fully hidden revocation check. The relying party accepts one status list, `REV_LIST`
 // in version 7, whose bits are those of the tests above. It is leaf 1 of the accepted set.
 // The issuer signed a commitment to `REV_LIST` in version `signed_version`. The prover claims
@@ -1174,6 +1190,12 @@ fn revoke_hidden_ref_rejects_a_version_that_nobody_signed() {
 #[test(should_fail_with = "(list, version, root) is not a member of the accepted set")]
 fn revoke_hidden_ref_rejects_a_list_that_nobody_accepted() {
     revoke_hidden_ref(7, 7, 7, h2(h2(0, 0), h2(0, 0)), [0, h2(0, 0)]);
+}
+
+// FORGE: the accepted list, and a path that is not in it.
+#[test(should_fail_with = "merkle inclusion does not recompute the committed root")]
+fn revoke_hidden_ref_rejects_a_bit_that_the_list_does_not_have() {
+    revoke_hidden_ref(7, 7, 7, h2(h2(0, 1), h2(0, 0)), [0, h2(0, 0)]);
 }
 
 // ---------------------------------------------------------------------------
@@ -1267,6 +1289,22 @@ fn hidden_issuer_out_of_set_key_rejected() {
         OV_S,
         OV_E,
         OV_E_K,
+        IV_IDX,
+        [IV_SIB0, IV_SIB1],
+    );
+}
+
+// REJECT a message that nobody signed, although the key is a member of K.
+#[test(should_fail_with = "challenge reduction not bound to its preimage")]
+fn hidden_issuer_unsigned_message_rejected() {
+    hidden_issuer_attestation::<2>(
+        IV_M + 1,
+        IV_ROOT,
+        in_set_pk(),
+        in_set_r(),
+        IV_S,
+        IV_E,
+        IV_E_K,
         IV_IDX,
         [IV_SIB0, IV_SIB1],
     );
