@@ -1,15 +1,14 @@
 {
  "pr": 8414,
- "sha": "51bb325df1979af6fa6f99842685d29f873fc3a5",
+ "sha": "6d9ac9a41659360ba99b400d5daa99c5b51e70b8",
  "title": "perf(wasm): grow the memory in larger steps",
  "message": "",
  "thread": "cmsg_01SxfworQBfyevnJT75QXMSGQgwnDCRQ5XWC68w4ZypPqX",
  "joined": "2026-12-31T05:29:48.819397+00:00",
- "hold_from": "2026-12-31T14:06:20.424447+00:00",
+ "hold_from": "2026-12-31T15:58:16.450214+00:00",
  "reruns": 0,
  "built_with": "",
  "fixes_main": "",
- "note": "waiting for ci-fast to finish",
- "side_check_ok": "",
- "state": "waiting"
+ "note": "",
+ "side_check_ok": ""
 }
