@@ -8675,7 +8675,10 @@ mod chunk_sink_tests {
     #[test]
     fn a_buffered_graph_stops_with_the_query() {
         let node = |i: usize| oxrdf::NamedNode::new_unchecked(format!("urn:{i}"));
-        let triples: Vec<_> = (0..5_000).map(|i| oxrdf::Triple::new(node(i), node(i), node(i))).collect();
+        // RDF/XML has no way to write `urn:0` as a predicate.
+        let predicate = oxrdf::NamedNode::new_unchecked("urn:p");
+        let triples: Vec<_> =
+            (0..5_000).map(|i| oxrdf::Triple::new(node(i), predicate.clone(), node(i))).collect();
         let cancelled = QueryBudget::cancelled_by(Arc::new(true.into()));
         let late = QueryBudget {
             deadline: std::time::Instant::now().checked_sub(TIMEOUT_GRACE * 2),

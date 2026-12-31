@@ -275,6 +275,8 @@ use sparq_core::Graph;
 //   `parse_to_triples`, or through `load_reader` / `build_external`, which read it whole first;
 //   serial-only (XML is not line-delimited). The `sparq-cli` and `sparq-server` BINARIES enable
 //   it by DEFAULT.
+//   A document that ends too early is an `Err`, never a smaller graph. The first version of
+//   RDF/XML is read too (`about` for `rdf:about`), except `rdf:aboutEach` and `rdf:bagID`.
 //   A document that would expand to far more text than it contains (`<!ENTITY>` definitions, a long
 //   namespace or value used many times) or that nests triple terms more than 128 or elements
 //   more than 2,048 deep, or has more than 1,000 attributes on an element or 1,000 namespace
@@ -388,7 +390,7 @@ pub fn load_reader_parallel<R: std::io::Read + Send>(reader: R, format: &str) ->
 // (full PN_CHARS ranges; a label may abut the next term, `_:s<p>`), string ECHAR/UCHAR and
 // no raw line breaks, LANGTAG (direction ltr/rtl), IRI-only predicates and no literal
 // subjects, one statement per line (no line break inside a statement; only WS and a comment
-// after its `.`), and it accepts RDF 1.2 `VERSION "..."` directives. The
+// after its `.`), and it accepts RDF 1.2 `VERSION "..."` directives, as the serial path does. The
 // OPT-IN `iri-fast` feature on `sparq-core` (OFF by default) turns that validation on for the
 // byte parser — subject, predicate, object, datatype and graph IRIs alike — via a
 // prefix-memoized fast path IN FRONT of `oxiri` — a last-N validated
@@ -1402,6 +1404,6 @@ syntax errors resume streaming at the incomplete statement, preserving the prior
 charges and original diagnostic locations. Bulk refusals restore the checkpoint
 and retain streaming refusal order. The existing store cutoff is
 shared by the path-selection regression. A line that only the ordinary loader's
-grammar accepts (an IRI with a malformed percent escape, a `VERSION` directive) is
+grammar accepts (an IRI with a malformed percent escape) is
 accepted at every input size, for N-Quads datasets and for N-Triples. The source
 limit must be finite when using this path for request ingestion.

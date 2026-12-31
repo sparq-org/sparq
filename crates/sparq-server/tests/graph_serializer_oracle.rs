@@ -12,7 +12,7 @@
 //! literals, blank nodes, escapable lexical forms, IRIs that the writers must compact or
 //! escape — flow through the writers as they would in production.
 
-use oxrdf::Triple;
+use oxrdf::{NamedOrBlankNode, Term, Triple};
 use sparq_core::Graph;
 use sparq_engine::construct_or_describe;
 use sparq_server::graph::{parse_rdfxml, triples_to_ntriples, triples_to_rdfxml, triples_to_turtle};
@@ -136,4 +136,57 @@ fn rdfxml_refuses_a_forbidden_predicate_instead_of_truncating() {
 
     assert_eq!(reparse_turtle(&triples_to_ntriples(&triples).unwrap()).len(), 3);
     assert_eq!(reparse_turtle(&triples_to_turtle(&triples).unwrap()).len(), 3);
+}
+
+/// What RDF/XML needs a detour for. Each graph used to come out as a document that no reader accepts,
+/// or with another text.
+#[test]
+fn rdfxml_writes_types_labels_and_line_breaks_that_xml_restricts() {
+    let read_back = |ttl: &str| {
+        let triples = reparse_turtle(ttl);
+        let xml = triples_to_rdfxml(&triples).unwrap_or_else(|e| panic!("{ttl}: {e}"));
+        parse_rdfxml(xml.as_bytes(), None).unwrap_or_else(|e| panic!("{e}\n{xml}"))
+    };
+    for ttl in [
+        // The end of the IRI is no XML name, so the type can't be an element.
+        "<http://ex/a> a <http://ex/123> ; <http://ex/p> 1 .",
+        "<http://ex/a> a <http://ex/> .",
+        "<http://ex/a> a <http://www.w3.org/2000/xmlns/a> .",
+        // Names that RDF/XML keeps for itself, now or in its first version.
+        "<http://ex/a> a <http://www.w3.org/1999/02/22-rdf-syntax-ns#bagID> .",
+        "<http://ex/a> a <http://www.w3.org/1999/02/22-rdf-syntax-ns#version> .",
+        // A reader turns an unescaped carriage return into a line feed.
+        "<http://ex/a> <http://ex/p> \"a\\r\\n<b>\\r\\t&\\n\", \"\\r\"@en .",
+    ] {
+        assert_eq!(triple_set(&read_back(ttl)), triple_set(&reparse_turtle(ttl)), "{ttl}");
+    }
+    // Labels that are no XML names get other ones. Two nodes never get the same.
+    let labels = ["0", "_0", "__0", "0_", "0__", "0.a", "_", "a"];
+    let ttl: String = labels.iter().map(|l| format!("_:{l} <http://ex/p> \"{l}\", _:{l} .\n")).collect();
+    let triples = read_back(&ttl);
+    assert_eq!(triples.len(), 2 * labels.len());
+    let label_of = |subject: &NamedOrBlankNode| {
+        let values = triples.iter().filter(|t| t.subject == *subject);
+        values.filter_map(|t| if let Term::Literal(l) = &t.object { Some(l.value()) } else { None }).collect::<Vec<_>>()
+    };
+    for t in &triples {
+        assert_eq!(label_of(&t.subject).len(), 1, "{t}");
+        assert!(matches!(&t.object, Term::Literal(_)) || Term::from(t.subject.clone()) == t.object, "{t}");
+    }
+}
+
+/// XML has no way to write some characters, and a predicate has to end in an XML name.
+#[test]
+fn rdfxml_refuses_what_xml_cannot_hold() {
+    for (ttl, reason) in [
+        ("<http://ex/a> <http://ex/p> \"a\\u0001\" .", "U+0001"),
+        ("<http://ex/a> <http://ex/p> \"\\uFFFE\"@en .", "U+FFFE"),
+        ("<http://ex/a> <http://ex/1> 1 .", "http://ex/1"),
+        ("<http://ex/a> <http://xmlns.com/foaf/0.1/> 1 .", "http://xmlns.com/foaf/0.1/"),
+        ("<http://ex/a> <http://www.w3.org/2000/xmlns/a> 1 .", "http://www.w3.org/2000/xmlns/a"),
+        ("<http://ex/a> <http://www.w3.org/1999/02/22-rdf-syntax-ns#aboutEach> 1 .", "reserved"),
+    ] {
+        let error = triples_to_rdfxml(&reparse_turtle(ttl)).expect_err(ttl);
+        assert!(error.contains(reason), "{ttl}: {error}");
+    }
 }
