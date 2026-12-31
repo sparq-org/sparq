@@ -5,19 +5,19 @@
  "message": "",
  "thread": "cmsg_01SxfworQBfyevnJT75QXMSGNHYNnUxLEctS3Hgm5rL7by",
  "joined": "2026-12-30T03:40:04.487475+00:00",
- "hold_from": "2026-12-31T15:48:15.273690+00:00",
- "reruns": 2,
+ "hold_from": "2026-12-31T16:38:46.210786+00:00",
+ "reruns": 3,
  "built_with": "",
  "fixes_main": "",
- "note": "main changed scripts/coverage.sh scripts/tests/feature-matrix-legnames.golden.txt since the green run, so ci-fast and docs-quality were started again.",
+ "note": "main changed scripts/tests/feature-matrix-legnames.golden.txt since the green run, so ci-fast and docs-quality were started again.",
  "side_check_ok": "",
  "state": "waiting",
  "requested": [
   52671787939,
-  2
+  3
  ],
  "requested_docs": [
   52671787959,
-  2
+  3
  ]
 }
