@@ -495,6 +495,10 @@ Only container images were published. Use 0.2.1.
   as nodes. The compacted
   `@context` declares only the prefixes that a JSON-LD processor resolves as written.
 
+- **sparq-shacl:** a call of a custom SPARQL function in a node expression works when its node
+  has other statements too, such as an `rdfs:comment`. Before, the order of the statements
+  decided whether the call was read or refused as unsupported.
+
 - **sparq-server:** with the `brtpf` feature, a binding can hold a literal that contains
   spaces, and the page links of a `GET /tpf` response keep its `values` parameter. Before,
   the first was refused and every page after the first was unrestricted.
