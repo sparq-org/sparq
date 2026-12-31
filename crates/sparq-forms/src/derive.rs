@@ -750,7 +750,7 @@ fn annotate(
                 .filter(|(_, object)| !matches!(object, Term::BlankNode(_)))
                 .map(|(predicate, object)| format!("{predicate} {object}"))
                 .collect();
-            said.sort_unstable();
+            said.sort();
             let name = match reifier {
                 Term::BlankNode(_) => None,
                 named => Some(named.to_string()),
@@ -928,7 +928,7 @@ fn other_fields(
     {
         return Vec::new();
     }
-    predicates.sort_unstable();
+    predicates.sort();
     predicates
         .into_iter()
         .map_while(|p| {

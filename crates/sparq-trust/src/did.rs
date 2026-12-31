@@ -242,21 +242,16 @@ fn encode_varint(mut v: u64) -> Vec<u8> {
 }
 
 /// Decode an unsigned-LEB128 varint from the front of `bytes`; returns `(value, rest)`.
-/// `None` on a truncated or over-long (> 64-bit) varint (fail-closed).
+/// `None` on a truncated varint, on more than 64 bits, and on a longer encoding than
+/// [`encode_varint`] writes, which would give one key many DIDs (fail-closed).
 fn decode_varint(bytes: &[u8]) -> Option<(u64, &[u8])> {
-    let mut value: u64 = 0;
-    let mut shift = 0u32;
-    for (i, &b) in bytes.iter().enumerate() {
-        if shift >= 64 {
-            return None; // over-long
-        }
-        value |= ((b & 0x7f) as u64) << shift;
-        if b & 0x80 == 0 {
-            return Some((value, &bytes[i + 1..]));
-        }
-        shift += 7;
-    }
-    None // truncated
+    let end = bytes.iter().take(10).position(|b| b & 0x80 == 0)?;
+    let (varint, rest) = bytes.split_at(end + 1);
+    let value = varint
+        .iter()
+        .rev()
+        .fold(0, |value, b| value << 7 | u64::from(b & 0x7f));
+    (encode_varint(value) == varint).then_some((value, rest))
 }
 
 /// Lowercase-hex encode, shared with the `expression` module's challenge nonces.
@@ -302,6 +297,10 @@ mod tests {
             assert!(rest.is_empty());
         }
         assert!(decode_varint(&[0x80]).is_none()); // truncated
+        assert!(decode_varint(&[0x81, 0x00]).is_none()); // longer than needed
+        let mut beyond = encode_varint(u64::MAX);
+        *beyond.last_mut().unwrap() = 0x03; // 65 bits
+        assert!(decode_varint(&beyond).is_none());
     }
 
     #[test]

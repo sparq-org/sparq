@@ -43,7 +43,9 @@
 //! # File ownership
 //! **Only bead `sq-i6du2.6` edits this file.**
 
-use crate::{AcModel, Decision, GenParams, IntentRow, QueryClass, Request, oracle};
+use crate::{
+    oracle, AcModel, Decision, GenParams, GroupMemberships, IntentRow, QueryClass, Request,
+};
 
 /// The recorded skip reason for the W4 query sub-lane.
 ///
@@ -129,6 +131,8 @@ pub struct W1DecisionBatch {
     pub model: AcModel,
     /// The by-construction intent table the oracle reads (ground truth).
     pub intents: Vec<IntentRow>,
+    /// Who is in the groups that the intents name.
+    pub groups: GroupMemberships,
 }
 
 impl W1DecisionBatch {
@@ -161,7 +165,7 @@ impl W1DecisionBatch {
 
         let start = std::time::Instant::now();
         for (i, (request, want)) in self.requests.iter().zip(self.expected.iter()).enumerate() {
-            let got = oracle::evaluate(&self.model, request, &self.intents);
+            let got = oracle::evaluate(&self.model, request, &self.intents, &self.groups);
             if got != *want {
                 // Correctness failure: report the mismatch, NEVER a timing number.
                 return RunOutcome::Failed {
@@ -186,13 +190,13 @@ impl W1DecisionBatch {
 ///
 /// The by-construction expected result set is
 /// `candidate_rows ∩ authorized_rows` — the query answer restricted to graphs the oracle
-/// admits for the agent. The lane passes iff the engine-produced `produced_rows` equals
-/// that expected set (as a sorted, de-duplicated multiset of N-Quads strings).
+/// admits for the agent — or for [`QueryClass::Aggregate`] how many rows that is. The lane
+/// passes iff `produced_rows` equals that expected set (sorted and de-duplicated).
 ///
-/// In this oracle crate the "engine-produced" rows are the generator's closed-form
-/// `expected_rows` — so the lane validates the generator's result set against the oracle's
-/// authorized subset. A `sparq-solid`-linked driver (`bench/ac/`) later substitutes the
-/// real `query_as` output for `produced_rows` unchanged.
+/// [`crate::QueryFixture::check`] makes these checks. The `sparq-solid`-linked driver
+/// (`bench/ac/live`) gives it the output of `query_as` as `produced_rows`. The driver without
+/// an engine (`bench/ac`) gives it the rows that the generator promised, and
+/// `tests/queries.rs` compares those with the answers of an independent engine.
 #[derive(Debug, Clone)]
 pub struct W2QueryCheck {
     /// The W2 query class this check exercises.
@@ -203,12 +207,13 @@ pub struct W2QueryCheck {
     pub candidate_rows: Vec<String>,
     /// Rows the requesting agent is authorized to observe, sorted N-Quads.
     pub authorized_rows: Vec<String>,
-    /// The rows actually produced (by the generator here; by `query_as` in the driver).
+    /// The rows actually produced (by `query_as` in the live driver).
     pub produced_rows: Vec<String>,
 }
 
 impl W2QueryCheck {
-    /// The by-construction expected result set: authorized ∩ candidate, sorted+deduped.
+    /// The by-construction expected result set: authorized ∩ candidate, sorted+deduped, or
+    /// the number of these rows if the query counts them.
     #[must_use]
     pub fn expected_rows(&self) -> Vec<String> {
         let authorized: std::collections::BTreeSet<&String> = self.authorized_rows.iter().collect();
@@ -220,6 +225,12 @@ impl W2QueryCheck {
             .collect();
         out.sort();
         out.dedup();
+        if self.class == QueryClass::Aggregate {
+            let count = out.len();
+            out = vec![format!(
+                "\"{count}\"^^<http://www.w3.org/2001/XMLSchema#integer>"
+            )];
+        }
         out
     }
 
@@ -323,6 +334,8 @@ pub struct W3ChurnScript {
     pub probes: Vec<ChurnProbe>,
     /// The model to evaluate against.
     pub model: AcModel,
+    /// Who is in the groups that the intents name.
+    pub groups: GroupMemberships,
 }
 
 impl W3ChurnScript {
@@ -361,7 +374,7 @@ impl W3ChurnScript {
         for step in 0..=self.writes.len() {
             let table = self.table_after(step);
             for probe in self.probes.iter().filter(|p| p.after_step == step) {
-                let got = oracle::evaluate(&self.model, &probe.request, &table);
+                let got = oracle::evaluate(&self.model, &probe.request, &table, &self.groups);
                 if got != probe.expected {
                     return RunOutcome::Failed {
                         mismatch: format!(
@@ -465,6 +478,7 @@ impl W4Config {
             expected: vec![],
             model: self.model.clone(),
             intents: vec![],
+            groups: GroupMemberships::new(),
         };
         self.run(&empty)
     }
@@ -486,6 +500,7 @@ impl W4Config {
 
         // Shared, immutable state: the oracle is a pure read, so an Arc suffices — no lock.
         let intents = Arc::new(batch.intents.clone());
+        let groups = Arc::new(batch.groups.clone());
         let requests = Arc::new(batch.requests.clone());
         let expected = Arc::new(batch.expected.clone());
         let model = Arc::new(batch.model.clone());
@@ -494,6 +509,7 @@ impl W4Config {
         let mut handles = Vec::with_capacity(self.n_threads);
         for _ in 0..self.n_threads {
             let intents = Arc::clone(&intents);
+            let groups = Arc::clone(&groups);
             let requests = Arc::clone(&requests);
             let expected = Arc::clone(&expected);
             let model = Arc::clone(&model);
@@ -502,7 +518,7 @@ impl W4Config {
                 let mut n = 0usize;
                 for _ in 0..batches {
                     for (i, (req, want)) in requests.iter().zip(expected.iter()).enumerate() {
-                        let got = oracle::evaluate(&model, req, &intents);
+                        let got = oracle::evaluate(&model, req, &intents, &groups);
                         if got != *want {
                             return Err(format!(
                                 "W4 concurrent decision mismatch at index {i}: oracle={got:?} \

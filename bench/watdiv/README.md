@@ -24,18 +24,21 @@ bench/watdiv/
 ├── expected-rows.tsv     deterministic per-commit solution counts (correctness diff)
 ├── files/words.txt       vendored ASCII wordlist for STRING literals (hermetic; no apt dep)
 ├── queries/              16 per-commit Basic-Testing queries (non-empty + sub-ms at SF=1)
-└── queries-heavy/        4 queries empty at SF=1 (need scale) → EC2/nightly SF≥10 tier
+└── queries-heavy/        4 queries empty at SF=1 (manual runs at SF≥10)
 ```
 
 ## Generator decision (empirical)
 
 The canonical `dsg-uwaterloo/watdiv` GitHub repo is a **docs-only Jekyll site** — the buildable
 source ships as the **v0.6 tarball** linked from its README. That tarball is small C++ with a
-**plain Makefile (no cmake)** and, measured on this box (g++ 13.3 / Boost 1.83), builds **clean,
-unpatched** (its Makefile already pins `-std=c++0x -w`, and the code uses no bare `<cstdint>`
+**plain Makefile (no cmake)** and, measured on this box (g++ 13.3 / Boost 1.83), builds without
+compiler fixes (its Makefile already pins `-std=c++0x -w`, and the code uses no bare `<cstdint>`
 types, so the classic modern-GCC breakage does not bite). Build + SF=1 generation is ~15 s cold
 and **fully cached** afterward. We therefore use the **real generator on the per-commit path**
 (not a fallback), so the corpus is the genuine WatDiv WSDBM graph.
+
+A cold cache needs curl, sha256sum, GNU tar, sed, Python 3, make, g++ and Boost.
+`BOOST_HOME` defaults to `/usr`.
 
 **Pinned source** (see `gen.sh` header for full detail):
 * `https://dsg.uwaterloo.ca/watdiv/watdiv_v06.tar`
@@ -62,14 +65,11 @@ tarball and are used from there.
 ## Query instantiation
 
 WatDiv templates carry placeholders (`%v0%`, …) that the upstream `-q` tool substitutes with
-random data-drawn entities (non-deterministic, shuffled). Instead of that tool, we **instantiate
-each template once by hand** with a fixed concrete constant drawn from the seed-1 SF=1 corpus, so
-each query is plain runnable SPARQL with a **non-empty, stable** result. Each `.rq` documents the
-placeholder it replaced. Three Star/Snowflake templates (S3, S4, S5) carry an embedded canonical
-constant whose exact combination is empty at SF=1 (e.g. `sorg:publisher`/`sorg:language
-Language0` never co-occur on the same subject in ~100k triples); for those we swap **one arm** for
-a co-occurring predicate to keep the WatDiv **shape** non-empty at the per-commit scale, noting
-the deviation inline — the canonical-constant forms run at the EC2/nightly tier.
+random data-drawn entities (non-deterministic, shuffled). We fix any placeholders by hand using the seed-1 SF=1
+corpus. All queries in `queries/` have non-empty results there. Three Star queries also change
+one arm to keep the shape non-empty. S3 and S5 use `og:title` in place of `sorg:publisher`
+and `sorg:language wsdbm:Language0` respectively. S4 changes the nationality from
+`wsdbm:Country1` to `wsdbm:Country8`. The original forms are absent from `queries-heavy/`.
 
 ## Run it
 
@@ -81,26 +81,26 @@ CORPUS=$(bench/watdiv/gen.sh 1)
 target/release/sparq-cli bench "$CORPUS" ntriples bench/watdiv/queries 3 count   # also materialize|json
 ```
 
-CI wires the per-commit subset through `scripts/ci-bench.sh` (iters=3) as metrics
-`watdiv_sf<SF>_<query>_<mode>_us` — **trend-only** (NOT in the deterministic hard perf-gate,
-`scripts/perf-gate.py`) — plus a hard **expected-rows equality** check (`expected-rows.tsv`) on
-count mode, so a correctness regression fails the build even though the latency is trend-only.
+`scripts/ci-bench.sh` skips WatDiv if `g++` is missing or generation fails. Otherwise it collects
+`watdiv_sf<SF>_<query>_<mode>_us` (iters=3). On main, `scripts/bench_hardzone.py` checks timings
+against history. Both CI and `run.sh` check count-mode rows against the SF=1 `expected-rows.tsv`
+even if you change `WATDIV_SF` in CI or pass a different scale to `run.sh`.
 The stem carries the **scale factor** as an `_sf<SF>` token (`watdiv_sf1_…` per-commit;
-`watdiv_sf1000_…` at the EC2/nightly tier) so the two SF tiers form **distinct**
+`watdiv_sf1000_…` for a full-scale run) so the two SF tiers form **distinct**
 github-action-benchmark series instead of colliding — that is what lets the dashboard's
 engine-vs-scale-factor **scaling chart** (sq-viby) plot the per-commit and full-scale points on
 one axis (`bench/dashboard/dashboard.js` `sizeAxisOf` parses `_sf<digits>`). [OPUS-4.8] (sq-1wrw)
 
-## Tiering — per-commit vs EC2/nightly
+## Tiering — CI and manual runs
 
 | tier | scale | queries | gate |
 |---|---|---|---|
 | **per-commit** | SF=1 (~106k distinct triples, deterministic, hermetic) | the 16 in `queries/` (all non-empty, all sub-ms; slowest ~140 µs) | `watdiv_*_us` trend + HARD row diff |
-| **EC2/nightly** | SF=1000 (~100M+) and the IL-generated stress workload | full 20 (incl. `queries-heavy/`: F1/F4/C1/C2) | per-query timeout + result-size assertion |
+| **Manual** | SF=1000 (~100M+) | full 20 (incl. `queries-heavy/`: F1/F4/C1/C2) | supply separate timeouts and expected counts |
 
 `queries-heavy/` holds the 4 Basic-Testing templates that are **empty at SF=1 because their
 property/join combinations are too rare at ~100k triples** (not because they are slow): **F1**
 (`sorg:trailer` has zero triples at SF=1), **F4** (compound homepage/language snowflake), **C1**
 and **C2** (4-/10-hop complex joins that do not connect at small scale). They are kept as faithful
-WatDiv templates and populate at scale; run them at SF≥10 (`bench/watdiv/gen.sh <SF>`) on the
-`bench-ec2.yml`/nightly tier with per-query timeouts and result-size assertions.
+WatDiv templates for manual runs at SF≥10. Generate the corpus with `bench/watdiv/gen.sh <SF>`
+and pass `bench/watdiv/queries-heavy` to `sparq-cli bench`. The EC2 workflow uses `queries/`.
