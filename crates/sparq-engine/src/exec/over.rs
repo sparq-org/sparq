@@ -4,12 +4,8 @@
 use super::window_sum::WindowSum;
 use super::*;
 use crate::window::{FrameBound, FrameUnit, WindowFrame};
-use crate::window_syntax::{Over, OverFunction, OVER};
+use crate::window_syntax::{is_window, Over, OverFunction};
 use std::ops::Range;
-
-pub(super) fn is_window(name: &NamedNodePattern) -> bool {
-    matches!(name, NamedNodePattern::NamedNode(name) if name.as_str() == OVER)
-}
 
 /// The rows in the order of the window, one partition after the other.
 struct Ordered {

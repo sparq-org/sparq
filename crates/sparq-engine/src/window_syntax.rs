@@ -745,7 +745,12 @@ fn continues_chain(mut below: &GraphPattern) -> bool {
     while let GraphPattern::Extend { inner, .. } = below {
         below = inner;
     }
-    matches!(below, GraphPattern::Service { name: NamedNodePattern::NamedNode(name), .. } if name.as_str() == OVER)
+    matches!(below, GraphPattern::Service { name, .. } if is_window(name))
+}
+
+/// Whether this endpoint stands for a window, whose rows come from the pattern inside.
+pub(crate) fn is_window(name: &NamedNodePattern) -> bool {
+    matches!(name, NamedNodePattern::NamedNode(name) if name.as_str() == OVER)
 }
 
 impl Lift {

@@ -2647,7 +2647,7 @@ pub(super) fn eval_graph_named_pref(
                     dataset.for_named_graphs_with_prefix(pref, |gname, sub| {
                         if failed.is_ok() && view::allows(gname) {
                             failed =
-                                view::open(sub).and_then(|sub| per_graph(graph, local, gname, sub));
+                                view::read(gname, sub).and_then(|sub| per_graph(graph, local, gname, sub));
                         }
                     });
                     failed?;
@@ -2665,7 +2665,7 @@ pub(super) fn eval_graph_named_pref(
                         if !view::allows(gname) {
                             continue; // not visible under the installed dataset view (L1)
                         }
-                        per_graph(graph, local, gname, view::open(sub)?)?;
+                        per_graph(graph, local, gname, view::read(gname, sub)?)?;
                     }
                 }
             }
@@ -2972,7 +2972,7 @@ pub(super) fn eval_pattern_to(
         }
         GraphPattern::Graph { name, inner } => eval_graph_named(graph, local, name, inner),
         #[cfg(feature = "window-functions")]
-        GraphPattern::Service { name, inner, .. } if over::is_window(name) => {
+        GraphPattern::Service { name, inner, .. } if crate::window_syntax::is_window(name) => {
             over::eval_over(graph, local, inner)
         }
         // SPARQL 1.1 federated query. Behind the NON-DEFAULT `service` feature; when
@@ -3481,7 +3481,7 @@ pub(super) fn try_bound_join_service(
         return Ok(None);
     };
     #[cfg(feature = "window-functions")]
-    if over::is_window(name) {
+    if crate::window_syntax::is_window(name) {
         return Ok(None);
     }
     let silent = *silent;
