@@ -22,7 +22,8 @@ Use `sparq-arrow` when a Rust application needs a faithful columnar representati
 - Enable `csv` for `to_csv_bytes`, `from_csv_bytes`, and
   `csv_variables_from_bytes`; it implies `arrow` and adds no further dependencies
   (the RFC 4180 serializer and parser are hand-rolled over `std`).
-- Leave all features disabled to retain only the dependency-free field-name constants.
+- With all features disabled, only the field-name constants are exposed.
+  The crate still depends on `sparq-engine` and `oxrdf`.
 
 All features are default-OFF. The crate is `publish = false` (take it from git, not
 crates.io) and a leaf capability crate, so no Arrow
