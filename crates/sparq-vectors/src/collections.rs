@@ -116,9 +116,9 @@ impl<K: Ord + Clone> VectorCollection<K> {
         if len != dim {
             return Err(format!("a vector with {len} numbers instead of {dim}"));
         }
-        // 1, or 0 if all numbers are too small, or NaN if one is too large or not a number.
+        // About 1, or 0 if all numbers are too small, or NaN if one is too large or not a number.
         let itself = cosine(vector, vector);
-        if itself.is_nan() || itself < 0.5 {
+        if itself.is_nan() || itself == 0.0 {
             return Err("a vector without a direction".into());
         }
         Ok(())

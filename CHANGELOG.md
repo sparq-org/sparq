@@ -96,6 +96,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   variable, `rdf:first` or `rdf:rest`, and backward rules are allowed when they conclude
   none of the premise's predicates. The refusals that remain (builtin operands, quoted
   values, scoped clauses, blank constants) are unchanged. (#6882)
+- **sparq-vectors:** `VectorCollection` holds vectors in memory under keys of the caller's
+  choice, with replacement and deletion. `merge_nearest` joins the results of many collections
+  into the exact ranking over all, and refuses results of another query or another
+  `EmbeddingProvenance` (#2948).
 - **sparq-core:** `Graph::load_jsonld_with_loader` loads JSON-LD whose contexts
   are given by URL, from a caller's `DocumentLoader`.
 - **sparq-jsonld:** `JsonLdError::limit_message` names the processor limit that a document
