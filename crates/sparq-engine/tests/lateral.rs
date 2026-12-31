@@ -129,6 +129,16 @@ fn works_in_and_around_other_operators() {
     assert_eq!(all(&format!("?s :r ?y FILTER EXISTS {{ {{}} {last} FILTER(?o > 4) }}")), ["s=:c y=:y"]);
     assert_eq!(all("VALUES ?x { :x :z } LATERAL { ?s :p ?o FILTER EXISTS { ?s :q ?x FILTER(?o > 2) } }"), ["o=3 s=:a x=:x", "o=5 s=:c x=:z", "o=6 s=:c x=:z"]);
     assert_eq!(all("VALUES ?x { :x } LATERAL { ?s :r ?y FILTER NOT EXISTS { ?s :q ?x } }"), ["s=:b x=:x y=:y", "s=:c x=:x y=:y"]);
+    // A test inside sees the terms of the EXISTS around it and of the left side, also where the
+    // first solution of a part of it belongs to another term.
+    for part in ["?t :r ?u", "?t :r ?u . FILTER(?u = :y)", "{ ?t :r ?u } UNION { ?t :q ?u }", "?t :r ?u . ?s :p+ ?w ."] {
+        let nested = format!("{part} FILTER EXISTS {{ ?s :p ?v }}");
+        for (not, expected) in [("", &["t=:b", "t=:c"][..]), ("NOT ", &["t=:d"])] {
+            let right = format!("?s :p ?o FILTER {not}EXISTS {{ {nested} }}");
+            let q = format!("VALUES ?t {{ :c :b :d }} FILTER EXISTS {{ ?s :q :x LATERAL {{ {right} }} }}");
+            assert_eq!(all(&q), expected, "{q}");
+        }
+    }
 }
 
 #[test]
