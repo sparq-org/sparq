@@ -57,6 +57,8 @@ pub mod loader;
 mod html;
 pub mod options;
 pub mod rdf_text;
+#[doc(hidden)]
+pub mod sort;
 pub mod untrusted;
 
 // Document-level algorithms. Only the high-level `api` facade remains a placeholder.
@@ -73,6 +75,7 @@ pub mod node_map;
 pub mod quads;
 pub mod to_rdf;
 
+pub use context::budget::stop_when;
 pub use context::inverse::{compact_iri, InverseContext};
 pub use context::{ActiveContext, Direction, Override, TermDefinition};
 pub use error::{JsonLdError, JsonLdErrorCode};

@@ -21,29 +21,15 @@ use std::collections::BTreeMap;
 use std::panic::AssertUnwindSafe;
 use std::process::ExitCode;
 
+use sparq_acbench::project_mgmt::ChurnStep;
 use sparq_acbench::workload::{
-    HarnessReport, RunOutcome, W1DecisionBatch, W2QueryCheck, W2QueryLane, W4_QUERY_SKIP_REASON,
+    ChurnProbe, HarnessReport, RunOutcome, W1DecisionBatch, W2QueryLane, W3ChurnScript,
+    W4_QUERY_SKIP_REASON,
 };
 use sparq_acbench::{
-    consortium, financial, oracle_acp, oracle_odrl, oracle_wac, personal, project_mgmt, AcModel,
-    Condition, Decision, ExpectedDecision, GenParams, IntentRow, QueryFixture,
+    consortium, financial, personal, project_mgmt, AcModel, ExpectedDecision, GenParams,
+    GroupMemberships, IntentRow, QueryFixture,
 };
-
-/// Reason recorded for a W1 decision the harness re-checks against the *shared*
-/// by-construction oracle but that a generator's OWN (use-case-specific) oracle computes
-/// differently for an embargoed / temporal ODRL request. This is a DOCUMENTED divergence,
-/// not a harness bug: `crates/sparq-acbench/tests/consortium.rs` explicitly declines to
-/// assert `oracle_odrl` agreement for embargoed (Temporal) ODRL datasets, because the U4
-/// generator's oracle and the shared oracle intentionally differ on the embargo window.
-/// The harness records each such decision as a known divergence (skip) rather than a
-/// spurious FAIL — while a NON-temporal ODRL divergence still hard-fails (catching a real
-/// bug). Reconciling the two ODRL oracles is generator-side follow-up work under epic
-/// sq-i6du2, outside this scripts-only bead (sq-i6du2.7).
-const W1_TEMPORAL_DIVERGENCE_SKIP: &str =
-    "known ODRL temporal/embargo divergence: the generator's use-case oracle and the shared \
-     oracle_odrl intentionally disagree for this embargoed request (documented in \
-     sparq-acbench/tests/consortium.rs); reconciliation is generator-side follow-up (sq-i6du2), \
-     not this scripts-only harness. NON-temporal divergences still fail-closed.";
 
 /// Reason recorded for the W2 live-engine sub-lane (real `query_as` output), which this
 /// scripts-only driver cannot run: it would require linking `sparq-solid` / the engine,
@@ -60,12 +46,13 @@ const W2_LIVE_SKIP: &str =
 /// generator's `todo!()` panic.
 struct UseCaseOutput {
     intents: Vec<IntentRow>,
+    groups: GroupMemberships,
     expected_decisions: Vec<ExpectedDecision>,
     queries: Vec<QueryFixture>,
     /// W3 churn expected-deltas, if the generator emits a churn workload (U2/U4 do; U1
-    /// does not). Each `ExpectedDecision` is the decision the oracle must report at the
-    /// churn checkpoint — the stale-grant detector.
-    churn_deltas: Vec<ExpectedDecision>,
+    /// does not). Each step holds the decisions that the oracle must report after it — the
+    /// stale-grant detector.
+    churn: Vec<ChurnStep>,
 }
 
 /// Run one use-case generator by name at `params`, returning its output or `None` if the
@@ -86,46 +73,40 @@ fn run_generator(name: &str, params: &GenParams) -> Option<UseCaseOutput> {
             let ds = personal::generate(&params);
             UseCaseOutput {
                 intents: ds.intents,
+                groups: ds.group_memberships,
                 expected_decisions: ds.expected_decisions,
                 queries: ds.queries,
-                churn_deltas: vec![], // U1 has no churn workload.
+                churn: vec![], // U1 has no churn workload.
             }
         }
         "project_mgmt" => {
             let ds = project_mgmt::generate(&params);
-            let churn_deltas = ds
-                .churn_steps
-                .iter()
-                .flat_map(|s| s.expected_deltas.iter().cloned())
-                .collect();
             UseCaseOutput {
                 intents: ds.intents,
+                groups: ds.group_memberships,
                 expected_decisions: ds.expected_decisions,
                 queries: ds.queries,
-                churn_deltas,
+                churn: ds.churn_steps,
             }
         }
         "consortium" => {
             let ds = consortium::generate(&params);
-            let churn_deltas = ds
-                .embargo_flips
-                .iter()
-                .flat_map(|s| s.expected_deltas.iter().cloned())
-                .collect();
             UseCaseOutput {
                 intents: ds.intents,
+                groups: ds.group_memberships,
                 expected_decisions: ds.expected_decisions,
                 queries: ds.queries,
-                churn_deltas,
+                churn: ds.embargo_flips,
             }
         }
         "financial" => {
             let ds = financial::generate(&params);
             UseCaseOutput {
                 intents: ds.intents,
+                groups: ds.group_memberships,
                 expected_decisions: ds.expected_decisions,
                 queries: ds.queries,
-                churn_deltas: vec![],
+                churn: vec![],
             }
         }
         other => panic!("unknown use case {other}"),
@@ -138,129 +119,61 @@ fn run_generator(name: &str, params: &GenParams) -> Option<UseCaseOutput> {
 const MODELS: [(AcModel, &str); 3] =
     [(AcModel::Wac, "WAC"), (AcModel::Acp, "ACP"), (AcModel::Odrl, "ODRL")];
 
-/// Re-evaluate an [`ExpectedDecision`] through the by-construction oracle for its model,
-/// over `intents`. Returns the oracle's decision (independent of the pre-computed one).
-fn oracle_for(ed: &ExpectedDecision, intents: &[IntentRow]) -> Decision {
-    match ed.model {
-        AcModel::Wac => oracle_wac(&ed.request, intents),
-        AcModel::Acp => oracle_acp(&ed.request, intents),
-        AcModel::Odrl => oracle_odrl(&ed.request, intents),
-    }
-}
-
-/// `true` iff `condition` is (or contains, via `And`) a `Temporal` window — the ODRL-only
-/// embargo shape whose generator-vs-shared-oracle divergence is documented.
-fn condition_has_temporal(condition: &Condition) -> bool {
-    match condition {
-        Condition::Temporal { .. } => true,
-        Condition::And(a, b) => condition_has_temporal(a) || condition_has_temporal(b),
-        _ => false,
-    }
-}
-
-/// `true` iff any intent for `resource` carries a Temporal (embargo) condition.
-fn resource_is_embargoed(resource: &str, intents: &[IntentRow]) -> bool {
-    intents
-        .iter()
-        .any(|r| r.resource_uri == resource && condition_has_temporal(&r.condition))
-}
-
-/// The W1 lane split: the batch to run against the shared oracle, plus the count of
-/// decisions parked as a documented temporal-embargo divergence.
-struct W1Split {
-    batch: W1DecisionBatch,
-    diverged: usize,
-}
-
 /// Build a W1 decision batch for one `(use case, model)` from the generator's
-/// `expected_decisions` filtered to that model.
-///
-/// For ODRL, a decision whose expected value disagrees with the shared `oracle_odrl`
-/// AND whose resource is embargoed (carries a Temporal condition) is a DOCUMENTED
-/// divergence (see [`W1_TEMPORAL_DIVERGENCE_SKIP`]); it is parked out of the batch and
-/// counted in [`W1Split::diverged`] so it is neither a spurious FAIL nor silently dropped.
-/// Every other decision — including any NON-temporal ODRL disagreement — is checked by the
-/// batch and fails-closed on mismatch.
-fn w1_batch(model: &AcModel, out: &UseCaseOutput) -> W1Split {
-    let mut requests = Vec::new();
-    let mut expected = Vec::new();
-    let mut diverged = 0usize;
-    for ed in out.expected_decisions.iter().filter(|e| &e.model == model) {
-        if *model == AcModel::Odrl
-            && oracle_for(ed, &out.intents) != ed.decision
-            && resource_is_embargoed(&ed.request.resource, &out.intents)
-        {
-            diverged += 1;
-            continue;
-        }
-        requests.push(ed.request.clone());
-        expected.push(ed.decision.clone());
+/// `expected_decisions` filtered to that model. The batch evaluates every one of them again
+/// and fails closed on a mismatch.
+fn w1_batch(model: &AcModel, out: &UseCaseOutput) -> W1DecisionBatch {
+    let decisions = || out.expected_decisions.iter().filter(|e| &e.model == model);
+    W1DecisionBatch {
+        requests: decisions().map(|ed| ed.request.clone()).collect(),
+        expected: decisions().map(|ed| ed.decision.clone()).collect(),
+        model: model.clone(),
+        intents: out.intents.clone(),
+        groups: out.groups.clone(),
     }
-    let batch =
-        W1DecisionBatch { requests, expected, model: model.clone(), intents: out.intents.clone() };
-    W1Split { batch, diverged }
 }
 
-/// Build the W2 oracle sub-lane for one `(use case, model)` from the generator's query
-/// fixtures. In this scripts-only driver the "engine-produced" rows are the generator's
-/// closed-form `expected_rows` (so the lane validates the generator's result set against
-/// the authorized subset); the real `query_as` substitution is sq-kvvcl.
+/// Build the W2 oracle sub-lane for one `(use case, model)`: the rows that the generator
+/// promises for each query must be the ones that the oracle finds among all its solutions.
+/// The live driver compares them with the answers of the engine.
 fn w2_lane(model: &AcModel, out: &UseCaseOutput) -> W2QueryLane {
-    let checks = out
-        .queries
-        .iter()
-        .filter(|q| &q.model == model)
-        .map(|q| {
-            // candidate == authorized == produced == the generator's closed-form
-            // expected rows: the oracle sub-lane asserts the generator's own result set is
-            // internally consistent (authorized ∩ candidate == produced). A future
-            // engine-linked driver (sq-kvvcl) substitutes real query_as rows for
-            // `produced_rows` unchanged.
-            W2QueryCheck {
-                class: q.class.clone(),
-                model: q.model.clone(),
-                candidate_rows: q.expected_rows.clone(),
-                authorized_rows: q.expected_rows.clone(),
-                produced_rows: q.expected_rows.clone(),
-            }
-        })
-        .collect();
-    W2QueryLane { checks }
+    let queries = out.queries.iter().filter(|q| &q.model == model);
+    W2QueryLane {
+        checks: queries
+            .map(|q| q.check(&out.intents, &out.groups, q.expected_rows.clone()))
+            .collect(),
+    }
 }
 
-/// Validate the W3 churn expected-deltas for one `(use case, model)` against the
-/// by-construction oracle over the base intent table. Each churn delta is the decision the
-/// oracle must report at the churn checkpoint; a mismatch is a stale/missing grant. The
-/// generator computes grant-state deltas over a post-write table it does not expose at the
-/// intent level, so this driver runs the deltas that are checkable against the BASE table
-/// (the fail-closed post-revoke / pre-grant state) through a W1 batch — the intent-level
-/// churn REPLAY against the live post-write table is the engine-linked sq-kvvcl driver.
+/// Build the W3 replay for one `(use case, model)`: all writes of the generator's churn steps
+/// in their order, and after each step the decisions that it must lead to. A grant that
+/// outlives its revoke, or one that is missing, fails the lane. The same writes against the
+/// engine are the live driver's part (sq-kvvcl).
 ///
 /// Returns `None` if the generator has no churn workload for this model (→ Skipped).
-fn w3_batch(model: &AcModel, out: &UseCaseOutput) -> Option<W1DecisionBatch> {
-    let deltas: Vec<&ExpectedDecision> =
-        out.churn_deltas.iter().filter(|d| &d.model == model).collect();
-    if deltas.is_empty() {
-        return None;
+fn w3_script(model: &AcModel, out: &UseCaseOutput) -> Option<W3ChurnScript> {
+    let mut writes = Vec::new();
+    let mut probes = Vec::new();
+    for step in &out.churn {
+        writes.extend(step.writes.iter().cloned());
+        probes.extend(
+            step.expected_deltas
+                .iter()
+                .filter(|d| &d.model == model)
+                .map(|d| ChurnProbe {
+                    request: d.request.clone(),
+                    after_step: writes.len(),
+                    expected: d.decision.clone(),
+                }),
+        );
     }
-    // Keep only the churn deltas whose expected decision equals the oracle over the BASE
-    // table — i.e. the fail-closed states (post-revoke / pre-grant Deny, and any grant that
-    // was already present). A delta that only holds over the unexposed post-write table is
-    // deferred to sq-kvvcl (it is validated there and by the crate's own unit tests). This
-    // keeps the W3 lane SOUND: every check it runs is a real oracle re-evaluation, and a
-    // stale grant surviving a revoke would flip the expected `Deny` and fail the lane.
-    let mut requests = Vec::new();
-    let mut expected = Vec::new();
-    for d in deltas {
-        if oracle_for(d, &out.intents) == d.decision {
-            requests.push(d.request.clone());
-            expected.push(d.decision.clone());
-        }
-    }
-    if requests.is_empty() {
-        return None;
-    }
-    Some(W1DecisionBatch { requests, expected, model: model.clone(), intents: out.intents.clone() })
+    (!probes.is_empty()).then(|| W3ChurnScript {
+        initial_intents: out.intents.clone(),
+        writes,
+        probes,
+        model: model.clone(),
+        groups: out.groups.clone(),
+    })
 }
 
 fn main() -> ExitCode {
@@ -319,30 +232,17 @@ fn main() -> ExitCode {
 
         for (model, mlabel) in &MODELS {
             // ── W1: decision micro-benchmark ────────────────────────────────────────────
-            let split = w1_batch(model, &out);
-            let outcome = if split.batch.requests.is_empty() {
+            let batch = w1_batch(model, &out);
+            let outcome = if batch.requests.is_empty() {
                 RunOutcome::Skipped {
                     reason: format!("no W1 decision for {uc}/{mlabel} in generator output"),
                 }
             } else {
-                split.batch.run_oracle()
+                batch.run_oracle()
             };
             emit(uc, "W1", mlabel, &outcome);
             bump(&mut summary, uc, outcome.clone());
             report.record(format!("W1/{uc}/{mlabel}"), outcome);
-            // Record any documented temporal-embargo divergences parked out of the batch, so
-            // they are visible and never counted as a spurious FAIL (see the reason string).
-            if split.diverged > 0 {
-                let div = RunOutcome::Skipped {
-                    reason: format!(
-                        "{} decision(s): {}",
-                        split.diverged, W1_TEMPORAL_DIVERGENCE_SKIP
-                    ),
-                };
-                emit(uc, "W1-embargo-divergence", mlabel, &div);
-                bump(&mut summary, uc, div.clone());
-                report.record(format!("W1-embargo-divergence/{uc}/{mlabel}"), div);
-            }
 
             // ── W2: access-controlled query result-set oracle sub-lane ──────────────────
             let lane = w2_lane(model, &out);
@@ -362,8 +262,8 @@ fn main() -> ExitCode {
             report.record(format!("W2-live/{uc}/{mlabel}"), live);
 
             // ── W3: ACL-write + invalidation churn (fail-closed stale-grant check) ──────
-            let outcome = match w3_batch(model, &out) {
-                Some(b) => b.run_oracle(),
+            let outcome = match w3_script(model, &out) {
+                Some(script) => script.run_oracle(),
                 None => RunOutcome::Skipped {
                     reason: format!("no W3 churn workload for {uc}/{mlabel} in generator output"),
                 },

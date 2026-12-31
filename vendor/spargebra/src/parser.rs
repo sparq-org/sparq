@@ -1,6 +1,7 @@
 #![allow(clippy::ignored_unit_patterns)]
 
 use crate::algebra::*;
+use crate::built_in::BuiltIn;
 use crate::iri_resolution::has_scheme;
 use crate::query::*;
 use crate::term::*;
@@ -27,8 +28,6 @@ use deterministic_collections::HashSet;
 use std::collections::{HashMap, HashSet};
 use std::hash::{Hash, Hasher};
 use std::mem::take;
-#[cfg(feature = "standard-unicode-escaping")]
-use std::str::Chars;
 use std::str::FromStr;
 
 /// A SPARQL parser
@@ -264,9 +263,9 @@ enum SparqlSyntaxErrorKind {
 }
 
 #[cfg(feature = "standard-unicode-escaping")]
-fn unescape_unicode_codepoints(input: &str) -> Cow<'_, str> {
+pub(super) fn unescape_unicode_codepoints(input: &str) -> Cow<'_, str> {
     if needs_unescape_unicode_codepoints(input) {
-        UnescapeUnicodeCharIterator::new(input).collect()
+        UnescapeUnicodeCharIterator { rest: input }.collect()
     } else {
         input.into()
     }
@@ -285,18 +284,7 @@ fn needs_unescape_unicode_codepoints(input: &str) -> bool {
 
 #[cfg(feature = "standard-unicode-escaping")]
 struct UnescapeUnicodeCharIterator<'a> {
-    iter: Chars<'a>,
-    buffer: String,
-}
-
-#[cfg(feature = "standard-unicode-escaping")]
-impl<'a> UnescapeUnicodeCharIterator<'a> {
-    fn new(string: &'a str) -> Self {
-        Self {
-            iter: string.chars(),
-            buffer: String::with_capacity(9),
-        }
-    }
+    rest: &'a str,
 }
 
 #[cfg(feature = "standard-unicode-escaping")]
@@ -304,59 +292,24 @@ impl Iterator for UnescapeUnicodeCharIterator<'_> {
     type Item = char;
 
     fn next(&mut self) -> Option<char> {
-        let c = if self.buffer.is_empty() {
-            self.iter.next()?
-        } else {
-            self.buffer.remove(0)
+        let input = self.rest;
+        let digits = match input.as_bytes() {
+            [b'\\', b'u', ..] => 4,
+            [b'\\', b'U', ..] => 8,
+            _ => 0,
         };
-        match c {
-            '\\' => match self.iter.next() {
-                Some('u') => {
-                    self.buffer.push('u');
-                    for _ in 0..4 {
-                        if let Some(c) = self.iter.next() {
-                            self.buffer.push(c);
-                        } else {
-                            return Some('\\');
-                        }
-                    }
-                    if let Some(c) = u32::from_str_radix(&self.buffer[1..], 16)
-                        .ok()
-                        .and_then(char::from_u32)
-                    {
-                        self.buffer.clear();
-                        Some(c)
-                    } else {
-                        Some('\\')
-                    }
-                }
-                Some('U') => {
-                    self.buffer.push('U');
-                    for _ in 0..8 {
-                        if let Some(c) = self.iter.next() {
-                            self.buffer.push(c);
-                        } else {
-                            return Some('\\');
-                        }
-                    }
-                    if let Some(c) = u32::from_str_radix(&self.buffer[1..], 16)
-                        .ok()
-                        .and_then(char::from_u32)
-                    {
-                        self.buffer.clear();
-                        Some(c)
-                    } else {
-                        Some('\\')
-                    }
-                }
-                Some(c) => {
-                    self.buffer.push(c);
-                    Some('\\')
-                }
-                None => Some('\\'),
-            },
-            _ => Some(c),
+        let escaped = input
+            .get(2..2 + digits)
+            .filter(|hex| !hex.is_empty() && hex.bytes().all(|b| b.is_ascii_hexdigit()))
+            .and_then(|hex| char::from_u32(u32::from_str_radix(hex, 16).ok()?));
+        if escaped.is_some() {
+            self.rest = &input[2 + digits..];
+            return escaped;
         }
+        let mut chars = input.chars();
+        let c = chars.next();
+        self.rest = chars.as_str();
+        c
     }
 }
 
@@ -490,6 +443,8 @@ fn path_length(path: &PropertyPathExpression) -> usize {
 
 /// Levels of `path`, counting each operator and step as one.
 fn path_depth(path: &PropertyPathExpression) -> usize {
+    #[cfg(test)]
+    print_visit();
     1 + match path {
         PropertyPathExpression::NamedNode(_) | PropertyPathExpression::NegatedPropertySet(_) => 0,
         PropertyPathExpression::Reverse(p)
@@ -504,6 +459,16 @@ fn path_depth(path: &PropertyPathExpression) -> usize {
 
 /// Levels of `expression`, through the patterns of any `EXISTS` in it.
 fn expression_depth(expression: &Expression) -> usize {
+    expression_depth_with_groups(expression, &|_, _| {})
+}
+
+fn expression_depth_with_groups(
+    expression: &Expression,
+    group: &impl Fn(&GraphPattern, usize),
+) -> usize {
+    let expression_depth = |expr: &Expression| expression_depth_with_groups(expr, group);
+    #[cfg(test)]
+    print_visit();
     let deepest = |all: &[Expression]| all.iter().map(expression_depth).max().unwrap_or(0);
     1 + match expression {
         Expression::NamedNode(_)
@@ -530,12 +495,24 @@ fn expression_depth(expression: &Expression) -> usize {
         Expression::If(a, b, c) => {
             expression_depth(a).max(expression_depth(b)).max(expression_depth(c))
         }
-        Expression::Exists(pattern) => pattern_depth(pattern),
+        Expression::Exists(pattern) => pattern_depth_with_groups(pattern, group),
     }
 }
 
 /// Levels of `pattern`, through the expressions and paths in it.
 fn pattern_depth(pattern: &GraphPattern) -> usize {
+    pattern_depth_with_groups(pattern, &|_, _| {})
+}
+
+/// The printer also needs the depths below standalone Group nodes.
+pub(super) fn pattern_depth_with_groups(
+    pattern: &GraphPattern,
+    group: &impl Fn(&GraphPattern, usize),
+) -> usize {
+    let pattern_depth = |p: &GraphPattern| pattern_depth_with_groups(p, group);
+    let expression_depth = |expr: &Expression| expression_depth_with_groups(expr, group);
+    #[cfg(test)]
+    print_visit();
     1 + match pattern {
         GraphPattern::Bgp { .. } | GraphPattern::Values { .. } => 0,
         GraphPattern::Path { path, .. } => path_depth(path),
@@ -557,13 +534,17 @@ fn pattern_depth(pattern: &GraphPattern) -> usize {
                 OrderExpression::Asc(e) | OrderExpression::Desc(e) => expression_depth(e),
             })
             .fold(pattern_depth(inner), usize::max),
-        GraphPattern::Group { inner, aggregates, .. } => aggregates
-            .iter()
-            .map(|(_, aggregate)| match aggregate {
-                AggregateExpression::CountSolutions { .. } => 0,
-                AggregateExpression::FunctionCall { expr, .. } => expression_depth(expr),
-            })
-            .fold(pattern_depth(inner), usize::max),
+        GraphPattern::Group { inner, aggregates, .. } => {
+            let depth = pattern_depth(inner);
+            group(inner, depth);
+            aggregates
+                .iter()
+                .map(|(_, aggregate)| match aggregate {
+                    AggregateExpression::CountSolutions { .. } => 0,
+                    AggregateExpression::FunctionCall { expr, .. } => expression_depth(expr),
+                })
+                .fold(depth, usize::max)
+        }
         GraphPattern::Graph { inner, .. }
         | GraphPattern::Project { inner, .. }
         | GraphPattern::Distinct { inner }
@@ -1020,10 +1001,7 @@ fn build_select(
     let mut pv = Vec::new();
     let with_project = match select.variables {
         SelectionVariables::Explicit(sel_items) => {
-            let mut visible = HashSet::new();
-            p.on_in_scope_variable(|v| {
-                visible.insert(v.clone());
-            });
+            let mut visible = projection_scope(&p);
             for sel_item in sel_items {
                 let v = match sel_item {
                     SelectionMember::Variable(v) => {
@@ -1124,7 +1102,17 @@ fn has_duplicates(variables: &[Variable]) -> bool {
     !sorted.is_sorted_by(|a, b| a < b)
 }
 
-fn are_variables_bound(expression: &Expression, variables: &HashSet<Variable>) -> bool {
+pub(super) fn projection_scope(pattern: &GraphPattern) -> HashSet<Variable> {
+    let mut visible = HashSet::new();
+    pattern.on_in_scope_variable(|v| {
+        visible.insert(v.clone());
+    });
+    visible
+}
+
+pub(super) fn are_variables_bound(expression: &Expression, variables: &HashSet<Variable>) -> bool {
+    #[cfg(test)]
+    print_visit();
     match expression {
         Expression::NamedNode(_)
         | Expression::Literal(_)
@@ -1383,7 +1371,7 @@ enum Either<L, R> {
 // query. Several recursion axes can stack additively (e.g. groups containing
 // filters containing bracketed expressions), so the single shared counter below
 // bounds *total* nesting, which is the quantity that actually consumes stack.
-const MAX_RECURSION_DEPTH: usize = 128;
+pub(super) const MAX_RECURSION_DEPTH: usize = 128;
 
 /// The most levels a parsed pattern, expression or path may have (SPARQ-PATCHES.md §17).
 ///
@@ -1396,7 +1384,7 @@ const MAX_TREE_DEPTH: usize = 512;
 const MAX_TREE_DEPTH: usize = 256;
 /// The longest chain of an associative operator (`||`, `&&`, `UNION`, `|`, a join) that is built
 /// to the left. A longer one is built as a balanced tree, so its length is not limited.
-const LONGEST_LEFT_CHAIN: usize = 64;
+pub(super) const LONGEST_LEFT_CHAIN: usize = 64;
 /// The same for joins, by the depth of the chain. It leaves levels for the operators around it.
 const LONGEST_LEFT_JOIN: usize = MAX_TREE_DEPTH / 2;
 
@@ -3393,127 +3381,17 @@ parser! {
             Ok(e)
         }
 
+        // One rule for all functions with ordinary arguments. A rule for each name compiled its
+        // own copy of the argument list, and tried the names one after another.
         rule BuiltInCall() -> Expression =
             a:Aggregate() {? state.new_aggregation(a).map(Into::into) } /
-            i("STR") _ "(" _ e:Argument() _ ")" { Expression::FunctionCall(Function::Str, vec![e]) } /
-            i("LANG") _ "(" _ e:Argument() _ ")" { Expression::FunctionCall(Function::Lang, vec![e]) } /
-            i("LANGMATCHES") _ "(" _ a:Argument() _ "," _ b:Argument() _ ")" { Expression::FunctionCall(Function::LangMatches, vec![a, b]) } /
-            i("LANGDIR") _ "(" _ e:Argument() _ ")" {?
-                #[cfg(feature = "sparql-12")]{Ok(Expression::FunctionCall(Function::LangDir, vec![e]))}
-                #[cfg(not(feature = "sparql-12"))]{Err("The LANGDIR function is only available in SPARQL 1.2")}
-            } /
-            i("DATATYPE") _ "(" _ e:Argument() _ ")" { Expression::FunctionCall(Function::Datatype, vec![e]) } /
             i("BOUND") _ "(" _ v:Var() _ ")" { Expression::Bound(v) } /
-            (i("IRI") / i("URI")) _ "(" _ e:Argument() _ ")" { Expression::FunctionCall(Function::Iri, vec![e]) } /
-            i("BNODE") _ "(" _ e:Argument() _ ")" { Expression::FunctionCall(Function::BNode, vec![e]) } /
-            i("BNODE") NIL() { Expression::FunctionCall(Function::BNode, vec![]) }  /
-            i("RAND") _ NIL() { Expression::FunctionCall(Function::Rand, vec![]) } /
-            i("ABS") _ "(" _ e:Argument() _ ")" { Expression::FunctionCall(Function::Abs, vec![e]) } /
-            i("CEIL") _ "(" _ e:Argument() _ ")" { Expression::FunctionCall(Function::Ceil, vec![e]) } /
-            i("FLOOR") _ "(" _ e:Argument() _ ")" { Expression::FunctionCall(Function::Floor, vec![e]) } /
-            i("ROUND") _ "(" _ e:Argument() _ ")" { Expression::FunctionCall(Function::Round, vec![e]) } /
-            i("CONCAT") e:ExpressionList() { Expression::FunctionCall(Function::Concat, e) } /
-            SubstringExpression() /
-            i("STRLEN") _ "(" _ e:Argument() _ ")" { Expression::FunctionCall(Function::StrLen, vec![e]) } /
-            StrReplaceExpression() /
-            i("UCASE") _ "(" _ e:Argument() _ ")" { Expression::FunctionCall(Function::UCase, vec![e]) } /
-            i("LCASE") _ "(" _ e:Argument() _ ")" { Expression::FunctionCall(Function::LCase, vec![e]) } /
-            i("ENCODE_FOR_URI") _ "(" _ e:Argument() _ ")" { Expression::FunctionCall(Function::EncodeForUri, vec![e]) } /
-            i("CONTAINS") _ "(" _ a:Argument() _ "," _ b:Argument() _ ")" { Expression::FunctionCall(Function::Contains, vec![a, b]) } /
-            i("STRSTARTS") _ "(" _ a:Argument() _ "," _ b:Argument() _ ")" { Expression::FunctionCall(Function::StrStarts, vec![a, b]) } /
-            i("STRENDS") _ "(" _ a:Argument() _ "," _ b:Argument() _ ")" { Expression::FunctionCall(Function::StrEnds, vec![a, b]) } /
-            i("STRBEFORE") _ "(" _ a:Argument() _ "," _ b:Argument() _ ")" { Expression::FunctionCall(Function::StrBefore, vec![a, b]) } /
-            i("STRAFTER") _ "(" _ a:Argument() _ "," _ b:Argument() _ ")" { Expression::FunctionCall(Function::StrAfter, vec![a, b]) } /
-            i("YEAR") _ "(" _ e:Argument() _ ")" { Expression::FunctionCall(Function::Year, vec![e]) } /
-            i("MONTH") _ "(" _ e:Argument() _ ")" { Expression::FunctionCall(Function::Month, vec![e]) } /
-            i("DAY") _ "(" _ e:Argument() _ ")" { Expression::FunctionCall(Function::Day, vec![e]) } /
-            i("HOURS") _ "(" _ e:Argument() _ ")" { Expression::FunctionCall(Function::Hours, vec![e]) } /
-            i("MINUTES") _ "(" _ e:Argument() _ ")" { Expression::FunctionCall(Function::Minutes, vec![e]) } /
-            i("SECONDS") _ "(" _ e:Argument() _ ")" { Expression::FunctionCall(Function::Seconds, vec![e]) } /
-            i("TIMEZONE") _ "(" _ e:Argument() _ ")" { Expression::FunctionCall(Function::Timezone, vec![e]) } /
-            i("TZ") _ "(" _ e:Argument() _ ")" { Expression::FunctionCall(Function::Tz, vec![e]) } /
-            i("NOW") _ NIL() { Expression::FunctionCall(Function::Now, vec![]) } /
-            i("UUID") _ NIL() { Expression::FunctionCall(Function::Uuid, vec![]) }/
-            i("STRUUID") _ NIL() { Expression::FunctionCall(Function::StrUuid, vec![]) } /
-            i("MD5") _ "(" _ e:Argument() _ ")" { Expression::FunctionCall(Function::Md5, vec![e]) } /
-            i("SHA1") _ "(" _ e:Argument() _ ")" { Expression::FunctionCall(Function::Sha1, vec![e]) } /
-            i("SHA256") _ "(" _ e:Argument() _ ")" { Expression::FunctionCall(Function::Sha256, vec![e]) } /
-            i("SHA384") _ "(" _ e:Argument() _ ")" { Expression::FunctionCall(Function::Sha384, vec![e]) } /
-            i("SHA512") _ "(" _ e:Argument() _ ")" { Expression::FunctionCall(Function::Sha512, vec![e]) } /
-            i("COALESCE") e:ExpressionList() { Expression::Coalesce(e) } /
-            i("IF") _ "(" _ a:Argument() _ "," _ b:Argument() _ "," _ c:Argument() _ ")" { Expression::If(Box::new(a), Box::new(b), Box::new(c)) } /
-            i("STRLANG") _ "(" _ a:Argument() _ "," _ b:Argument() _ ")" { Expression::FunctionCall(Function::StrLang, vec![a, b]) }  /
-            i("STRLANGDIR") _ "(" _ a:Argument() _ "," _ b:Argument() _ "," _ c:Argument() _ ")" {?
-                #[cfg(feature = "sparql-12")]{Ok(Expression::FunctionCall(Function::StrLangDir, vec![a, b, c]))}
-                #[cfg(not(feature = "sparql-12"))]{Err("The STRLANGDIR function is only available in SPARQL 1.2")}
-            } /
-            i("STRDT") _ "(" _ a:Argument() _ "," _ b:Argument() _ ")" { Expression::FunctionCall(Function::StrDt, vec![a, b]) } /
-            i("sameTerm") _ "(" _ a:Argument() _ "," _ b:Argument() _ ")" { Expression::SameTerm(Box::new(a), Box::new(b)) } /
-            (i("isIRI") / i("isURI")) _ "(" _ e:Argument() _ ")" { Expression::FunctionCall(Function::IsIri, vec![e]) } /
-            i("isBLANK") _ "(" _ e:Argument() _ ")" { Expression::FunctionCall(Function::IsBlank, vec![e]) } /
-            i("isLITERAL") _ "(" _ e:Argument() _ ")" { Expression::FunctionCall(Function::IsLiteral, vec![e]) } /
-            i("isNUMERIC") _ "(" _ e:Argument() _ ")" { Expression::FunctionCall(Function::IsNumeric, vec![e]) } /
-            i("hasLang") _ "(" _ e:Argument() _ ")" {?
-                #[cfg(feature = "sparql-12")]{Ok(Expression::FunctionCall(Function::HasLang, vec![e]))}
-                #[cfg(not(feature = "sparql-12"))]{Err("The hasLang function is only available in SPARQL 1.2")}
-            } /
-            i("hasLangDir") _ "(" _ e:Argument() _ ")" {?
-                #[cfg(feature = "sparql-12")]{Ok(Expression::FunctionCall(Function::HasLangDir, vec![e]))}
-                #[cfg(not(feature = "sparql-12"))]{Err("The hasLangDir function is only available in SPARQL 1.2")}
-            } /
-            RegexExpression() /
             ExistsFunc() /
             NotExistsFunc() /
-            i("TRIPLE") _ "(" _ s:Argument() _ "," _ p:Argument() "," _ o:Argument() ")" {?
-                #[cfg(feature = "sparql-12")]{Ok(Expression::FunctionCall(Function::Triple, vec![s, p, o]))}
-                #[cfg(not(feature = "sparql-12"))]{Err("The TRIPLE function is only available in SPARQL 1.2")}
-            } /
-            i("SUBJECT") _ "(" _ e:Argument() _ ")" {?
-                #[cfg(feature = "sparql-12")]{Ok(Expression::FunctionCall(Function::Subject, vec![e]))}
-                #[cfg(not(feature = "sparql-12"))]{Err("The SUBJECT function is only available in SPARQL 1.2")}
-            } /
-            i("PREDICATE") _ "(" _ e:Argument() _ ")" {?
-                #[cfg(feature = "sparql-12")]{Ok(Expression::FunctionCall(Function::Predicate, vec![e]))}
-                #[cfg(not(feature = "sparql-12"))]{Err("The PREDICATE function is only available in SPARQL 1.2")}
-            } /
-            i("OBJECT") _ "(" _ e:Argument() _ ")" {?
-                #[cfg(feature = "sparql-12")]{Ok(Expression::FunctionCall(Function::Object, vec![e]))}
-                #[cfg(not(feature = "sparql-12"))]{Err("The OBJECT function is only available in SPARQL 1.2")}
-            } /
-            i("isTriple") _ "(" _ e:Argument() _ ")" {?
-                #[cfg(feature = "sparql-12")]{Ok(Expression::FunctionCall(Function::IsTriple, vec![e]))}
-                #[cfg(not(feature = "sparql-12"))]{Err("The isTriple function is only available in SPARQL 1.2")}
-            } /
-            // [OPUS-4.8] (sq-v411r, SPARQ-PATCH) Zero-argument `MULTIPLICITY()` extension builtin
-            // (the SPARQL 1.2 algebra `multiplicity` device): like `NOW()`/`RAND()` it takes an
-            // empty arg list. To keep the shared `Function` enum byte-compatible with downstream
-            // crates that exhaustively match it (sparopt/spareval), it is represented as a
-            // `Function::Custom` with a reserved `urn:sparq:fn:multiplicity` IRI rather than a new
-            // enum variant; the sparq engine recognises that IRI. NOT a W3C-standard callable
-            // builtin — see `SPARQ-PATCHES.md`.
-            i("MULTIPLICITY") _ NIL() {?
-                #[cfg(feature = "sparql-12")]{Ok(Expression::FunctionCall(Function::Custom(NamedNode::new_unchecked("urn:sparq:fn:multiplicity")), vec![]))}
-                #[cfg(not(feature = "sparql-12"))]{Err("The MULTIPLICITY function is only available in SPARQL 1.2")}
-            } /
-            i("ADJUST") _ "("  _ a:Argument() _ "," _ b:Argument() _ ")" {?
-                #[cfg(feature = "sep-0002")]{Ok(Expression::FunctionCall(Function::Adjust, vec![a, b]))}
-                #[cfg(not(feature = "sep-0002"))]{Err("The ADJUST function is only available in SPARQL-dev SEP 0002")}
-            }
+            f:BuiltIn() _ e:ExpressionList() {? f.call(e) }
 
-        rule RegexExpression() -> Expression =
-            i("REGEX") _ "(" _ a:Argument() _ "," _ b:Argument() _ c:LastArgument()? ")" { Expression::FunctionCall(Function::Regex, [a, b].into_iter().chain(c).collect()) }
-
-        // Read as optional. Trying the longer call first and then the shorter one from its start
-        // would parse nested calls a number of times exponential in their depth.
-        rule LastArgument() -> Expression = "," _ e:Argument() _ { e }
-
-
-        rule SubstringExpression() -> Expression =
-            i("SUBSTR") _ "(" _ a:Argument() _ "," _ b:Argument() _ c:LastArgument()? ")" { Expression::FunctionCall(Function::SubStr, [a, b].into_iter().chain(c).collect()) }
-
-
-        rule StrReplaceExpression() -> Expression =
-            i("REPLACE") _ "(" _ a:Argument() _ "," _ b:Argument() _ "," _ c:Argument() _ d:LastArgument()? ")" { Expression::FunctionCall(Function::Replace, [a, b, c].into_iter().chain(d).collect()) }
+        rule BuiltIn() -> &'static BuiltIn =
+            name:$(['a'..='z' | 'A'..='Z' | '0'..='9' | '_']+) {? BuiltIn::named(name).ok_or("a function") }
 
         rule ExistsFunc() -> Expression = i("EXISTS") _ p:GroupGraphPattern() { Expression::Exists(Box::new(p)) }
 
@@ -3533,7 +3411,8 @@ parser! {
         // once. In `distinct:f(...)` it is the start of a name.
         rule Distinct() -> bool = i("DISTINCT") !RestOfPrefix() { true } / { false }
         rule RestOfPrefix() = (PN_CHARS() / ".")* ":"
-        // Read as optional, as LastArgument is.
+        // Read as optional. Trying the longer call first and then the shorter one from its start
+        // would parse nested calls a number of times exponential in their depth.
         rule Separator() -> String = ";" _ i("SEPARATOR") _ "=" _ s:String() _ { s }
 
         // Whether a name is an aggregate is known before the arguments are read, so that they are

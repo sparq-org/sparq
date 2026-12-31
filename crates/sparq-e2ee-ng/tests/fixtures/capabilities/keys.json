@@ -1,0 +1,115 @@
+{
+  "id": "capabilities/keys",
+  "requirements": ["BR-5"],
+  "why": "Reading, publishing and administration use separate keys. Each case has a signing key without the authority, an authority without the key, or a key that is not the one that the signature covers.",
+  "branches": ["a"],
+  "cases": {
+    "to publish and administer": {
+      "epoch": 1,
+      "branches": ["a"],
+      "authority": ["publish", "admin"],
+      "validity": [10, 20],
+      "publisher": "bob",
+      "accepted": false
+    },
+    "a key for publishing beside one for administration": {
+      "epoch": 1,
+      "branches": ["a"],
+      "authority": ["admin"],
+      "validity": [10, 20],
+      "changedAfterwards": {
+        "11": {
+          "privateKeyOf": "bob"
+        }
+      },
+      "accepted": false
+    },
+    "another key for publishing": {
+      "epoch": 1,
+      "branches": ["a"],
+      "authority": ["read", "publish"],
+      "validity": [10, 20],
+      "publisher": "bob",
+      "changedAfterwards": {
+        "11": {
+          "privateKeyOf": "carol"
+        }
+      },
+      "accepted": false
+    },
+    "the right to publish without the private key": {
+      "epoch": 1,
+      "branches": ["a"],
+      "authority": ["read", "publish"],
+      "validity": [10, 20],
+      "publisher": "bob",
+      "changedAfterwards": {"11": null},
+      "accepted": false
+    },
+    "the right to publish without the public key": {
+      "epoch": 1,
+      "branches": ["a"],
+      "authority": ["read", "publish"],
+      "validity": [10, 20],
+      "publisher": "bob",
+      "fields": {"15": null},
+      "accepted": false
+    },
+    "a private key without the right to publish": {
+      "epoch": 1,
+      "branches": ["a"],
+      "authority": ["read"],
+      "validity": [10, 20],
+      "changedAfterwards": {
+        "11": {
+          "privateKeyOf": "bob"
+        }
+      },
+      "accepted": false
+    },
+    "a public key without the right to publish": {
+      "epoch": 1,
+      "branches": ["a"],
+      "authority": ["read"],
+      "validity": [10, 20],
+      "fields": {
+        "15": {
+          "publicKeyOf": "bob"
+        }
+      },
+      "accepted": false
+    },
+    "another key for administration": {
+      "epoch": 1,
+      "branches": ["a"],
+      "authority": ["admin"],
+      "validity": [10, 20],
+      "changedAfterwards": {
+        "12": {
+          "privateKeyOf": "mallory"
+        }
+      },
+      "accepted": false
+    },
+    "the right to administer without the key": {
+      "epoch": 1,
+      "branches": ["a"],
+      "authority": ["admin"],
+      "validity": [10, 20],
+      "changedAfterwards": {"12": null},
+      "accepted": false
+    },
+    "a key without the right to administer": {
+      "epoch": 1,
+      "branches": ["a"],
+      "authority": ["read"],
+      "validity": [10, 20],
+      "changedAfterwards": {
+        "12": {
+          "privateKeyOf": "admin"
+        }
+      },
+      "accepted": false
+    }
+  }
+}

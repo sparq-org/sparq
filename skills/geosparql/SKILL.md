@@ -35,7 +35,7 @@ or incompatible labels do not silently select REC 2013.
 
 ## Quickstart
 
-`Cargo.toml`:
+These paths assume an application manifest at `crates/my-app/Cargo.toml`.
 ```toml
 [dependencies]
 sparq-geo    = { path = "../sparq-geo" }   # default features include `engine`
@@ -154,7 +154,7 @@ pub fn entries(&self) -> impl Iterator<Item=&Entry>;  // len() / is_empty() / sk
 
 Function IRIs are all under `http://www.opengis.net/def/function/geosparql/`. Result types in SPARQL: `geof:distance` / `metricArea` / `metricLength` / `metricPerimeter` / `maxX` / `minX` / `maxY` / `minY` → `xsd:double`; `isEmpty` and the relation families → `xsd:boolean`; `envelope`/`boundary`/`centroid`/`convexHull`/`simplify`/`buffer`/the four set ops → `geo:wktLiteral`; `getSRID` → `xsd:anyURI`. sq-lc2io
 
-The OPT-IN `geof_accessors` feature (OFF by default; the default `geof_registry()` byte-set is unchanged) adds the GeoSPARQL 1.1 §8.5 non-topological accessor functions — `geof:dimension` / `geof:coordinateDimension` / `geof:spatialDimension` → `xsd:integer`, `geof:isSimple` → `xsd:boolean`, `geof:geometryType` → the OGC Simple-Features geometry-class IRI (`sf:Point` etc.) — each delegating to the pure `sparq_geo::metadata` accessors; undefined cases (an empty geometry's dimensions, an unmapped collection's `sf:` class) return a `GeoError::Unsupported`-mapped per-row expression error rather than a fabricated value. sq-lsp7k
+The OPT-IN `geof_accessors` feature (OFF by default; the default `geof_registry()` byte-set is unchanged) adds the GeoSPARQL 1.1 §8.5 non-topological accessor functions — `geof:dimension` / `geof:coordinateDimension` / `geof:spatialDimension` → `xsd:integer`, `geof:isSimple` → `xsd:boolean`, `geof:geometryType` → an `xsd:anyURI` literal holding the OGC Simple-Features class IRI (e.g. `sf:Point`) — each delegating to the pure `sparq_geo::metadata` accessors; undefined cases (an empty geometry's dimensions, an unmapped collection's `sf:` class) return a `GeoError::Unsupported`-mapped per-row expression error rather than a fabricated value. sq-lsp7k
 
 ## Common recipes
 
@@ -186,8 +186,11 @@ A mandatory common-point relation between disconnected groups can use the
 R-tree in either argument order. The same applies to
 `geof:distance(?a, ?b, uom:metre) <= 100`, strict bounds and reversed
 comparisons with a finite nonnegative radius, a metric unit and one indexed
-side consisting of single points. For a few probe rows against a large
-layer, the engine can skip grouping and check pairs directly. The provider
+side consisting of single points. For one or two probe rows with small
+geometries against a large layer of small geometries, such as points, the
+engine skips the index and checks the pairs directly. It estimates that cost
+from the length of the literals. With detailed geometries on either side it
+uses the index even for a single probe. The provider
 tests stored envelopes directly for small target sets. For larger sets it
 tries the tree first and switches to direct checks when the walk would
 visit more nodes than there are distinct indexed targets.
@@ -217,9 +220,18 @@ let r = sparq_engine::with_functions(&reg, || sparq_engine::query_prepared(&g, &
 ```
 
 **Chain geometry-producing + relation functions in one expression:** `geof:envelope` / `geof:buffer` return a `geo:wktLiteral` that feeds straight back into another `geof:` call:
+Run this query with the registry above or a server built with `geo`.
 ```sparql
-FILTER(geof:sfWithin(?there, geof:buffer(?here, 400, uom:kilometre)))   # 400 km buffer
-FILTER(geof:sfContains(geof:envelope(?poly), ?pt))
+PREFIX geo: <http://www.opengis.net/ont/geosparql#>
+PREFIX geof: <http://www.opengis.net/def/function/geosparql/>
+PREFIX uom: <http://www.opengis.net/def/uom/OGC/1.0/>
+ASK {
+  BIND("POINT(0 0)"^^geo:wktLiteral AS ?here)
+  BIND("POINT(1 1)"^^geo:wktLiteral AS ?there)
+  BIND("POLYGON((0 0,2 0,2 2,0 2,0 0))"^^geo:wktLiteral AS ?poly)
+  FILTER(geof:sfWithin(?there, geof:buffer(?here, 400, uom:kilometre)))
+  FILTER(geof:sfContains(geof:envelope(?poly), ?there))
+}
 ```
 
 **Build an R-tree index and run k-NN / radius / intersection queries:**
@@ -286,7 +298,7 @@ let crs84 = to_crs84_lex(
 - **Metric measurements are LOCAL-PLANAR.** `geof:metricArea`, `metricLength`, and `metricPerimeter` require CRS84/EPSG:4326 and use the same bounding-box-centred equirectangular metre frame as metric `buffer`; distortion grows with geographic extent and towards the poles. `metricArea` accepts polygonal inputs (holes subtracted; degenerate rings return zero), while `metricLength` / `metricPerimeter` accept curves and polygonal boundaries; dimensionally undefined inputs return `GeoError::Unsupported`. This strict unsupported dispatch intentionally follows the crate's honest-error policy, including `metricArea(POINT)`, rather than manufacturing a numeric result. `geof:centroid` returns a point in the input CRS; geographic inputs use that same frame and other CRSs use their coordinate space. sq-lsp7k.18
 - **Simplification uses coordinate-space Douglas–Peucker.** `geof:simplify(g, tolerance)` preserves the input CRS and retains only input vertices. Non-positive tolerances, points, multipoints, and two-vertex lines are unchanged. Line strings and polygon rings use `geo`'s Ramer–Douglas–Peucker implementation; it is not topology-preserving, so a simplified polygon can be invalid. Rectangles, triangles, geometry collections, and non-finite positive tolerances return `GeoError::Unsupported`. sq-lsp7k.23
 - **Set ops cover the point/line/polygon matrix.** Polygon×polygon `intersection`/`union`/`difference`/`symDifference` use `i_overlay` on a lattice sized to the operands. Operand ordinates come back unchanged when they are decimals and the operands span at most about 2 × 10^9 units of their longest decimal expansion, such as 200 degrees at seven decimals; otherwise ordinates are rounded to about 2^-30 of the extent. New crossing vertices are always rounded. Where the operands meet, a vertex within two lattice cells of an edge is taken to lie on it, so a gap or sliver up to about four cells thick can disappear. A cell is about 2^-30 of the extent, or a few units in the last place of the largest ordinate if that is more. The result is not validated: where many edges almost coincide it can, rarely, be invalid. Point and line cases include **1-D set subtraction** (`line−line`, `line−polygon` and their `symDifference`), done via `i_overlay`'s string-line clip plus a linear-referencing collinear-overlap subtraction (point-set semantics: crossing points are measure-zero, so `line−line` drops only collinear overlaps; `line−polygon` keeps the line strictly outside the polygon closure; `polygon−line/point` is unchanged). The only remaining `GeoError::Unsupported` set-op cases are operands the dimension dispatch can't classify (e.g. a heterogeneous `GEOMETRYCOLLECTION`). Full operand matrix in the "Set-operation operand matrix" section below.
-- **Complex input is an ordinary error.** Coordinates must be finite and at most `1e50` in magnitude (those under `1e-50` are read as zero), an arc makes less than two turns, and GML elements nest at most 128 deep. The set operations, the relations, `geof:buffer`, and `geof:simplify` return `GeoError::Unsupported` for geometries whose segments are too many or meet too often; `crates/sparq-geo/src/crossings.rs` has the numbers. So does `geof:distance` in metric units between two geometries that do not intersect if the product of their vertex counts is above 16,000,000, so a point or a small geometry against a very detailed one is fine. In degrees or radians, two very detailed geometries are an error only if the check whether they meet, or the search for their closest parts, takes too long, which separate outlines do not reach. A line clipped to a polygon that it never enters costs the product of their vertex counts, without a limit. `geof:buffer` of a line, or of a collection with one, also rejects a radius below `2^-25` of the extent of the geometry. Parts of an overlay or a buffer that are thinner than about `2^-30` of its extent are not kept reliably, and can give a wrong area. A wide buffer of a detailed outline can also be above the limit; simplify the outline first.
+- **Complex input is an ordinary error.** Coordinates must be finite and at most `1e50` in magnitude (those under `1e-50` are read as zero), an arc makes less than two turns, and GML elements nest at most 128 deep. The set operations, the relations, `geof:buffer`, and `geof:simplify` return `GeoError::Unsupported` for geometries whose segments are too many or meet too often, also once their crossings are rounded to the grid of the overlay; `crates/sparq-geo/src/crossings.rs` has the numbers. So does `geof:distance` in metric units between two geometries that do not intersect if the product of their vertex counts is above 16,000,000, so a point or a small geometry against a very detailed one is fine. In degrees or radians, two very detailed geometries are an error only if the check whether they meet, or the search for their closest parts, takes too long, which separate outlines do not reach. A line clipped to a polygon that it never enters costs the product of their vertex counts, without a limit. `geof:buffer` of a line, or of a collection with one, also rejects a radius below `2^-25` of the extent of the geometry. Parts of an overlay or a buffer that are thinner than about `2^-30` of its extent are not kept reliably, and can give a wrong area. A wide buffer of a detailed outline can also be above the limit; simplify the outline first.
 - **`GeoIndex` only indexes geographic-CRS, non-empty geometries** reached via the configured predicates, by default `geo:asWKT` or `geo:asGML` (default graph + named graphs), with the indexed *entity* resolved through `geo:hasGeometry` / `geo:hasDefaultGeometry` when present (else the serialization subject itself). Other CRSs, empties, non-geometry-typed objects, and unparseable WKT/GML are counted in `index.skipped()` and excluded — check it to detect mis-typed data. `intersects` also requires a geographic-CRS argument.
 - **Spatial FILTER pushdown (`SpatialProvider` seam) is a candidate SUPERSET, never a filter.** Wrap a `GeoIndex` as `GeoIndexProvider::new(index)` and install it with `sparq_engine::with_spatial_index(Arc<dyn SpatialProvider>, || …)` (alongside `with_functions(&geof_registry(), …)`): the engine recognises a pushable FILTER — any `geof:sf*`/`eh*`/`rcc8*` relation except the disjointness tests (`sfDisjoint`, `ehDisjoint`, `rcc8dc`) between a geometry variable and a constant `geo:wktLiteral`, in either operand order, and `geof:distance(?g, pt, unit) OP r` with `OP ∈ {<,<=}` (metric units only; `>`/`>=` is an unbounded exterior and stays post-hoc) — asks the provider for the candidate literals over the geometry variable, restricts rows to them, and still runs the EXACT `geof:` FILTER. Results are byte-identical to running without the index; only fewer geometries are exact-checked. **Answer-safety:** a binding the index has NO opinion on (bound via a non-`geo:asWKT` predicate, a non-geographic CRS, a different graph, …) is NEVER dropped — it is kept for the exact FILTER. The keep decision is made at the ID level: `SpatialProvider::indexed_ids(dict_ptr)` (backed by `GeoIndex::indexed_ids_for`) returns the indexed-literal id-set as an `Arc<FxHashSet<Id>>` ONLY when `dict_ptr` (`std::ptr::from_ref(graph.dict()) as usize`) matches the dict the index was built over — a pure integer-lookup fast path that avoids per-row `Term` materialisation; on any dict mismatch it returns `None` and the engine falls back to the per-row `is_indexed(&Term)` check (always correct). Rebuild or `apply_delta` the inner index on data change and wrap afresh. sq-7jt80
 - **EXACT-candidate pushdown (`spatial-exact-pushdown` engine feature, OFF by default; driven by sparq-geo's `topology_index`) may SKIP the residual `geof:` FILTER — but ONLY for provider-CERTIFIED rows.** For the within-region orientations — `geof:sfWithin(?g, REGION)` and `geof:sfContains(REGION, ?g)`, Simple Features converses — the engine first asks `SpatialProvider::candidates_exact(SpatialExactQuery::WithinRegion)`: a `Some(v)` CERTIFIES `v` is EXACTLY the indexed bindings satisfying the predicate (no false positives/negatives over the indexed universe — a strictly stronger contract than `candidates`' superset). Rows are restricted to `certified ∪ not-indexed`; the residual FILTER is skipped only when EVERY surviving row is certified (then it is provably an identity). **Soundness invariant: a NOT-indexed binding is never certified — if any survives, the residual FILTER still runs (identity on certified rows, sole judge of the rest).** Every other relation and operand order, including the converse `geof:sfWithin(REGION, ?g)` / `geof:sfContains(?g, REGION)`, is never certified and always takes the superset path, as does declining (`None`, the default). Differentials: `sparq-engine/tests/spatial_exact_pushdown.rs` (mock, mutation-checked) + `sparq-geo/tests/exact_pushdown.rs` (end-to-end, zero residual DE-9IM checks on an all-indexed corpus). sq-lk3aw.4
@@ -320,8 +332,9 @@ Line/line and line/polygon **unions** are plain set-unions (not noded/dissolved)
 
 ## Benchmarking the geo surface <!-- sq-hmd7l.29 -->
 
-- **Per-commit HARD gate:** `bench/geo/run.sh` (fixed 100k-point CRS84 corpus; result-set-size +
-  compliance counts asserted vs `bench/geo/expected.tsv` — COUNTS-NOT-COORDINATES).
+- **Local benchmark.** Build with `cargo build -p sparq-geo --example bench_geo`, then run
+  `BENCH_GEO="$PWD/target/debug/examples/bench_geo" bench/geo/run.sh`. It checks result
+  and compliance counts against `bench/geo/expected.tsv` on a fixed CRS84 corpus.
 - **Same-box competitor comparison:** `scripts/bench/geo-same-box.sh` (vs jena-fuseki-geosparql;
   opt-in `GEO_GEOGRAPHICA=1` adds the Geographica real-world LGD/GeoNames family — pinned recipe
   `bench/geo/geographica.sh`, pinned queries `bench/geo/queries-geographica/`). No timing is
@@ -351,7 +364,8 @@ Line/line and line/polygon **unions** are plain set-unions (not noded/dissolved)
   `ogc_compliance_ratchet` remains a separate suite.
 
   `SPARQ_EARL_OUT=/path/outcomes.tsv` writes one query-id and `passed`/`failed`
-  outcome per query. `bash crates/sparq-geo/earl-report.sh [OUT_DIR]` generates
+  outcome per query. Reporting requires the fixtures.
+  `bash crates/sparq-geo/earl-report.sh [OUT_DIR]` generates
   `results.md` (requirement/query pass/fail table) and `sparq-geosparql-earl.ttl`
   via `scripts/earl-report.py`. Its default output is `target/earl/geo`; its
   default suite revision is upstream HEAD, with the same pin/directory overrides.

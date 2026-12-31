@@ -7,10 +7,12 @@
 
 # Vector-at-a-time (M4) execution: operator model, wiring, and coexistence
 
-**Status:** design record, 2026-07-01. Epic **sq-pntvh**. DESIGN + DECOMPOSE only — no
-implementation lands with this document. It turns the "morsel operator model + row/columnar
-coexistence + bit-identical-when-OFF" epic into a reviewed plan plus a dependency-ordered set
-of impl beads.
+**Status:** partly built, behind the feature `vectorized` of `sparq-engine`, which no released
+program turns on. Phases 1 to 4 exist (`chunk.rs`, `chunk_select.rs`, `vec_dispatch.rs`, and the
+FILTER and aggregate seams in `exec/`). The pipeline of operators (phase 6) and the merge join
+inside it (phase 7) do not. This is the design of 1 July 2026, epic **sq-pntvh**. It turns the
+"morsel operator model + row/columnar coexistence + bit-identical-when-OFF" epic into a reviewed
+plan plus a dependency-ordered set of impl beads.
 
 This record builds on the maintainer's own execution-architecture decision in
 [`optimization-techniques.md`](optimization-techniques.md) §2′ (the **BARQ blueprint** —

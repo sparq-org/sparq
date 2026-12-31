@@ -23,7 +23,7 @@ planner's per-predicate stats). Only the opt-in `sparq-nlq` crate depends on it 
 
 ## Quickstart
 
-`crates/sparq-sim/Cargo.toml` (omit `features` for the original one-hop-only build):
+In an application manifest such as `crates/my-app/Cargo.toml` (omit `features` for the original one-hop-only build):
 
 ```toml
 [dependencies]
@@ -32,7 +32,14 @@ sparq-sim  = { path = "../sparq-sim", features = ["multi-hop"] }
 oxrdf = "*"   # for oxrdf::{NamedNode, Term}
 ```
 
-Score similarity and retrieve nearest entities:
+Load a graph containing both entities before scoring them. For example, use
+this Turtle as input to `Graph::load_str` in place of the loading placeholder.
+
+```turtle
+@prefix ex: <http://example.org/> .
+ex:bolt ex:team ex:club .
+ex:blake ex:team ex:club .
+```
 
 ```rust
 use sparq_core::Graph;
@@ -49,7 +56,7 @@ let b = Term::from(NamedNode::new("http://example.org/blake").unwrap());
 let score = sim.similarity(&a, &b);          // weighted Jaccard in [0, 1]
 let top10 = sim.most_similar(&a, 10);        // Vec<(Term, f64)>, best first, self excluded
 
-// Build a signature once and reuse it (probe with an arbitrary signature):
+// Build a signature once and reuse it (with the same graph only):
 let sig = sim.signature(&a).unwrap();        // Option<Signature>
 let by_sig = sim.similar_by_signature(&sig, 10);
 let other_sig = sim.signature(&b).unwrap();
@@ -63,13 +70,16 @@ let _ = (score, top10, by_sig, dice, overlap);
 
 - `Sim::new(&graph)` / `Sim::with_config(&graph, SimConfig)` — cheap to construct
   (resolves excluded predicates, snapshots the triple count; predicate frequencies are
-  the store's already-computed planner stats, O(1) per lookup).
-- `sim.signature(&Term) -> Option<Signature>` — build a signature; `None` for an
-  unknown / signature-less term. `Signature::{len, is_empty, total_weight}`.
+  the store's already-computed planner stats, O(1) per lookup, or are counted once per
+  predicate while the graph has pending updates).
+- `sim.signature(&Term) -> Option<Signature>` — build a signature; `None` for a term that
+  the graph does not have. The signature is empty for a term without triples, or with
+  excluded predicates only. `Signature::{len, is_empty, total_weight}`.
 - `sim.similarity(&a, &b) -> f64` — weighted Jaccard in `[0, 1]`, symmetric.
 - `sim.most_similar(&a, k) -> Vec<(Term, f64)>` — best first, the query term excluded.
 - `sim.similar_by_signature(&sig, k) -> Vec<(Term, f64)>` — same, probing with a
-  pre-built signature (cache signatures across many queries).
+  pre-built signature (cache signatures across many queries). A signature holds the term
+  ids of its graph, so it is only valid for that graph, not for another (named) graph.
 - `weighted_jaccard(&sig_a, &sig_b) -> f64` — free function for callers that cache
   signatures themselves.
 - `dice_coefficient(&sig_a, &sig_b) -> f64` — weighted Sorensen-Dice coefficient;
@@ -110,11 +120,14 @@ let _ = (score, top10, by_sig, dice, overlap);
   a rare predicate counts for more than sharing `rdf:type` with half the graph.
   `false` = plain Jaccard.
 - `exclude_predicates: Vec<NamedNode>` — drop predicates from signatures entirely (e.g.
-  exclude `rdf:type` when evaluating against type ground truth — the leakage rule).
+  exclude `rdf:type` when evaluating against type ground truth — the leakage rule). An
+  excluded predicate is not inferred from its subproperties either; those stay unless they
+  are excluded too.
 - `max_pair_frequency` (default `10_000`) — candidate-generation hub cap: signature
   elements matched by more than this many triples are **skipped during `most_similar`
   candidate generation only** (the lowest-IDF, least-informative hubs). Exact scoring is
-  unaffected. Set to `usize::MAX` for exact-but-slower generation.
+  unaffected. Set to `usize::MAX` for exact-but-slower generation. At a `depth` above 1 it
+  also limits the search beyond hub nodes and the number of candidates that are scored.
 - `profile_fallback` (default `true`) — when neighbor-level candidate generation yields
   fewer than `k` results (entities whose elements all point at degree-1 neighbors),
   fill the remaining slots with `Predicates`-style role matches, ranked below every
@@ -127,13 +140,15 @@ let _ = (score, top10, by_sig, dice, overlap);
 - `tbox_aware` (default `true`, available with the default-off `tbox` Cargo feature) —
   expand `rdf:type` signature elements with the graph's own `rdfs:subClassOf` transitive
   closure, and predicate elements with `rdfs:subPropertyOf` closure. Inferred elements
-  contribute at `0.5×` their IDF weight (direct elements always win). The closure is
-  computed self-containedly from the graph; no extra dependency is added.
+  contribute at `0.5×` the IDF weight of the triple behind them, and an element with several
+  sources keeps the largest weight. The closure is computed self-containedly from the graph;
+  no extra dependency is added.
 - `lexical_fallback` (default `true`, available with the default-off `lexical` Cargo
   feature) — when structural and profile-fallback candidate generation yield fewer than `k`
   results, fill remaining slots with IRI local-name trigram-Jaccard similarity (a sorted
   dictionary index over `TermParts::Iri { suffix }` built at `Sim::with_config` time).
-  Lexical candidates rank below every structurally-scored result.
+  Lexical candidates rank below every structurally-scored result. IRIs that the graph uses
+  only as predicates are never returned.
 
 ## How it works (cost)
 
@@ -142,8 +157,11 @@ let _ = (score, top10, by_sig, dice, overlap);
   breadth-first for each reachable frontier through `SimConfig::depth`.
 - **`most_similar(a, k)`** — candidate generation *through the indexes, not a full
   scan*: each signature element's co-owners are one contiguous index range (POS for
-  outgoing `(p, n)`, SPO for incoming). Candidates accumulate shared-element weight (an
-  intersection upper bound); the top `max(4k, 64)` are re-scored **exactly**.
+  outgoing `(p, n)`, SPO for incoming). Candidates accumulate shared-element weight, which
+  bounds their score from above. They are re-scored **exactly**, strongest bound first, until
+  no other candidate can reach the best `k`, so the result is the exact best `k` among the
+  entities that share an element below the hub cap. At a `depth` above 1, where signatures
+  can hold most of the graph, scoring stops earlier (see `max_pair_frequency`).
 
 ## Hybrid retrieval (structural + text)
 
@@ -201,10 +219,9 @@ returned score equals `Sim::similarity` plus twin-recall and decline witnesses);
 returned weights reconstruct the exact similarity score and a multi-hop min-weight witness);
 previously 2026-07-12 for sq-da2bz.
 Workspace-versioned, opt-in (GenAI phase 1, `research/genai-design.md`), zero `unsafe`
-(`#![forbid(unsafe_code)]`). Measured quality/latency gates (same-class precision@10;
-`Predicates`-mode class-separation AUC; `most_similar(k=10)` latency) are enforced by
-the `olympics_eval` example — run it for the (non-canonical) numbers rather than baking
-them here. The entity/relation-linking hook into `sparq-nlq` is now wired (sq-uw40 / #647):
+(`#![forbid(unsafe_code)]`). The `olympics_eval` example reports precision@10,
+class-separation AUC and retrieval latency. Set `SPARQ_OLYMPICS_NT` to the Olympics
+N-Triples file or place it at `bench/qlever-olympics/olympics.nt`. The entity/relation-linking hook into `sparq-nlq` is now wired (sq-uw40 / #647):
 `crates/sparq-nlq/src/link.rs` depends on this crate (`use sparq_sim::Sim;`) and expands each
 linked entity with its `Sim::most_similar` structural siblings during NL→SPARQL grounding,
 covered by an integration test. Code carries review markers pending re-review.)_

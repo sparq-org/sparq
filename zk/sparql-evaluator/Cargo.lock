@@ -2919,7 +2919,7 @@ dependencies = [
 
 [[package]]
 name = "sparq-canon"
-version = "0.1.10"
+version = "0.2.1"
 dependencies = [
  "base16ct",
  "digest 0.10.7",
@@ -2936,7 +2936,7 @@ dependencies = [
 
 [[package]]
 name = "sparq-core"
-version = "0.1.10"
+version = "0.2.1"
 dependencies = [
  "hashbrown 0.17.1",
  "memchr",
@@ -2945,12 +2945,13 @@ dependencies = [
  "oxttl 0.2.3",
  "rayon",
  "rustc-hash",
+ "sparq-jsonld",
  "sparq-spargebra",
 ]
 
 [[package]]
 name = "sparq-engine"
-version = "0.1.10"
+version = "0.2.1"
 dependencies = [
  "md-5",
  "oxiri",
@@ -2968,7 +2969,7 @@ dependencies = [
 
 [[package]]
 name = "sparq-jsonld"
-version = "0.1.10"
+version = "0.2.1"
 
 [[package]]
 name = "sparq-mpc-input"
@@ -3038,7 +3039,7 @@ dependencies = [
 
 [[package]]
 name = "sparq-query-protocol"
-version = "0.1.10"
+version = "0.2.1"
 
 [[package]]
 name = "sparq-spargebra"
@@ -3054,7 +3055,7 @@ dependencies = [
 
 [[package]]
 name = "sparq-substrate"
-version = "0.1.10"
+version = "0.2.1"
 dependencies = [
  "hashbrown 0.17.1",
  "oxrdf 0.3.3",
@@ -3065,7 +3066,7 @@ dependencies = [
 
 [[package]]
 name = "sparq-vc"
-version = "0.1.10"
+version = "0.2.1"
 dependencies = [
  "base64 0.22.1",
  "bs58",
@@ -3082,7 +3083,7 @@ dependencies = [
 
 [[package]]
 name = "sparq-zkrdf"
-version = "0.1.10"
+version = "0.2.1"
 dependencies = [
  "bls12_381",
  "bls12_381_plus",

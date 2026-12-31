@@ -13,14 +13,14 @@
 #   EYE is the PINNED REFERENCE competitor — required (the run fails early and
 #   loudly without it). cwm and jen3 are OPTIONAL columns: an absent tool prints
 #   'absent' in its column and the run stays green (graceful skip).
-#     CWM=cwm                                   cwm executable (W3C SWAP, Python)
+#     CWM=cwm                                   cwm executable (W3C SWAP, Python 2;
+#                                               bench/inference/get-cwm.sh installs it)
 #     JEN3_JAR=$HOME/.local/opt/jen3/jen3.jar   jen3 jar (william-vw/jen3 — a Java/
 #                                               Apache-Jena fork with N3 support; NOT an npm lib)
 #     JAVA=java                                 JVM used to run the jen3 jar
-#     CWM_HEAVY=1     also run cwm on dt10k/anc500/grid30 (cwm is the honest SLOW
-#                     column — literature places it at minutes on DT-1000 already,
-#                     so the bigger cells are minutes-to-hours: opt-in only)
-#     EYE_DT100K=1 / JEN3_DT100K=1 / CWM_DT100K=1   run dt100k (hours+ — never by default)
+#     CWM_HEAVY=1     also run cwm on anc500/grid30, whose closures grow with the
+#                     square of the input: many minutes each
+#     EYE_DT100K=1 / JEN3_DT100K=1 / CWM_DT100K=1   run dt100k (hours for EYE)
 #
 # CORRECTNESS GATE (self-asserting, before timing) [FABLE-5] (sq-hmd7l.11):
 # mirroring bench/deep-taxonomy/run.sh, every workload's sparq closure count is
@@ -152,14 +152,13 @@ runs_for() { # min-of-3 on the quick cells, single run on the minutes-long ones
 #  * EYE  runs everything but dt100k (≈9 h at its observed ≈N^1.95 DT scaling; EYE_DT100K=1).
 #  * jen3 runs everything but dt100k (unmeasured at that depth; JEN3_DT100K=1) —
 #    its smaller cells were verified tractable on a dev box before defaulting them in.
-#  * cwm  runs only socrates + dt1k (the honest SLOW column — literature places cwm
-#    at minutes on DT-1000 already); CWM_HEAVY=1 adds dt10k/anc500/grid30 and
-#    CWM_DT100K=1 the hours+ dt100k cell.
+#  * cwm  runs socrates, dt1k and dt10k; CWM_HEAVY=1 adds anc500/grid30 and
+#    CWM_DT100K=1 dt100k.
 eye_cell_on()  { [ "$1" != dt100k ] || [ -n "${EYE_DT100K:-}" ]; }
 jen3_cell_on() { [ "$1" != dt100k ] || [ -n "${JEN3_DT100K:-}" ]; }
 cwm_cell_on() {
   case "$1" in
-    socrates|dt1k) return 0;;
+    socrates|dt1k|dt10k) return 0;;
     dt100k) [ -n "${CWM_DT100K:-}" ];;
     *) [ -n "${CWM_HEAVY:-}" ];;
   esac

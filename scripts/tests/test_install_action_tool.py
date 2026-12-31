@@ -41,6 +41,33 @@ class PureLogic(unittest.TestCase):
     """scan_text() fixtures: a SHA-pinned install-action without `with: tool:` is the
     only thing that trips the gate."""
 
+    def test_quoted_pins(self):
+        for quote in ("'", '"'):
+            ref = "taiki-e/install-action@" + "a" * 40
+            self.assertEqual(len(gate.scan_text(f"- uses: {quote}{ref}{quote} # pin")), 1)
+
+    def test_only_sibling_inputs_count(self):
+        step = "- uses: taiki-e/install-action@" + "a" * 40
+        for tail in ("\n  env:\n    with: |\n      tool: fake",
+                     "\n  with:\n    description: |\n      tool: fake"):
+            self.assertEqual(len(gate.scan_text(step + tail)), 1)
+        self.assertEqual(gate.scan_text("- run: |\n    echo example\n    " + step[2:]), [])
+
+    def test_inline_inputs(self):
+        step = "- uses: taiki-e/install-action@" + "a" * 40
+        self.assertEqual(gate.scan_text(step + "\n  with: {tool: 'nextest,typos'}"), [])
+        self.assertEqual(len(gate.scan_text(step + '\n  with: {name: "x, tool: fake"}')), 1)
+
+    def test_long_ref_is_a_tag(self):
+        self.assertEqual(gate.scan_text("- uses: taiki-e/install-action@" + "a" * 41), [])
+
+    def test_unreadable_action_fails(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            action = Path(tmp) / ".github/actions/setup/action.yml"
+            action.parent.mkdir(parents=True)
+            action.symlink_to("absent")
+            self.assertEqual(gate.main(["--root", tmp]), 1)
+
     def test_good_with_tool(self):
         self.assertEqual(gate.scan_text(gate._GOOD), [])
 

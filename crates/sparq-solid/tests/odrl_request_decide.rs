@@ -1618,3 +1618,62 @@ fn a_rejected_acr_of_an_acr_withholds_bridged_grants_on_it() {
         );
     }
 }
+
+/// A prohibition assigned to a group that ODRL defines holds although no request states who
+/// belongs to it: `odrl:All` for everyone, any other for every authenticated agent.
+#[test]
+fn a_prohibition_for_a_group_that_odrl_defines_applies() {
+    for (group, public_reads) in [("All", false), ("AllAuthenticated", true)] {
+        let group = format!("{ODRL}{group}");
+        let prohibition = policy("prohibition", "read", "", Some(&group), Some(N1));
+        let mut s = store();
+        s.attach_odrl_policy(prohibition.expect("policy")).expect("attach");
+        for (agent, n1) in [(Some(ALICE), false), (Some(BOB), false), (None, public_reads)] {
+            assert_eq!(reads(&s, &session(agent, None), N1), n1, "{agent:?} {group}");
+        }
+        assert!(reads(&s, &session(Some(ALICE), None), N2), "another target");
+        // Nobody is known to be a member, so a permission for the group grants nothing.
+        let permission = policy("permission", "read", "", Some(&group), None);
+        let mut s = store();
+        s.attach_odrl_policy(permission.expect("policy")).expect("attach");
+        assert!(!reads(&s, &session(Some(BOB), None), N2), "{group}");
+    }
+}
+
+/// The same holds when a recipient constraint names the group: a prohibition for its members
+/// applies to every agent, and a permission for everyone outside it grants to none.
+#[test]
+fn a_recipient_constraint_naming_a_group_that_odrl_defines_fails_closed() {
+    let recipient = |operator: &str, bound: &str| {
+        format!("odrl:leftOperand odrl:recipient ; odrl:operator odrl:{operator} ; odrl:rightOperand {bound}")
+    };
+    let granted = |constraint: &str| {
+        let permission = policy("permission", "read", constraint, None, None);
+        let mut s = store();
+        s.attach_odrl_policy(permission.expect("policy")).expect("attach");
+        reads(&s, &session(Some(BOB), None), N2)
+    };
+    assert!(granted(&recipient("neq", &format!("<{TEAM}x>"))), "control");
+    for group in ["All", "AllAuthenticated", "Group"] {
+        for (operator, bound) in [
+            ("eq", format!("odrl:{group}")),
+            ("isAnyOf", format!("( <{UNSEEN}> odrl:{group} )")),
+        ] {
+            let constraint = recipient(operator, &bound);
+            let prohibition = policy("prohibition", "read", &constraint, None, Some(N1));
+            let mut s = store();
+            s.attach_odrl_policy(prohibition.expect("policy")).expect("attach");
+            for agent in [ALICE, BOB] {
+                assert!(!reads(&s, &session(Some(agent), None), N1), "{agent} {constraint}");
+            }
+            assert!(reads(&s, &session(Some(ALICE), None), N2), "another target");
+        }
+        for (operator, bound) in [
+            ("neq", format!("odrl:{group}")),
+            ("isNoneOf", format!("( <{UNSEEN}> odrl:{group} )")),
+        ] {
+            let constraint = recipient(operator, &bound);
+            assert!(!granted(&constraint), "{constraint}");
+        }
+    }
+}

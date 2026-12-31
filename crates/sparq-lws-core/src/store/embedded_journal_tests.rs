@@ -1503,6 +1503,7 @@ async fn subtree_move_refuses_to_coalesce_duplicate_version_records() {
             trashed_at: std::time::UNIX_EPOCH,
             deleted_by: None,
             deleter_could_read: false,
+            rules: None,
         },
     )
     .await
@@ -1686,6 +1687,7 @@ async fn history_primitives_recover_whole_transactions() {
                 trashed_at: std::time::UNIX_EPOCH + std::time::Duration::from_secs(456),
                 deleted_by: Some("https://alice.example/#me".into()),
                 deleter_could_read: true,
+                rules: None,
             };
             let version_member = format!("{}retained", version_dir(CHILD));
             if operation != "replace" {
@@ -2048,16 +2050,23 @@ async fn queued_compaction_is_a_barrier_between_write_groups() {
     let mut first = Box::pin(client.put_meta(CHILD, meta("first")));
     let mut second = Box::pin(client.put_meta(CHILD, meta("second")));
     let mut compact = Box::pin(client.compact());
+    let mut third = Box::pin(client.put_meta(CHILD, meta("third")));
+    let mut fold = Box::pin(client.compact_graph(0));
     let mut last = Box::pin(client.put_meta(CHILD, meta("last")));
     queue(first.as_mut()).await;
     queue(second.as_mut()).await;
     queue(compact.as_mut()).await;
+    queue(third.as_mut()).await;
+    queue(fold.as_mut()).await;
     queue(last.as_mut()).await;
     release.send(()).unwrap();
-    let (first, second, compact, last) = tokio::join!(first, second, compact, last);
+    let (first, second, compact) = tokio::join!(first, second, compact);
     first.unwrap();
     second.unwrap();
     compact.unwrap();
+    let (third, fold, last) = tokio::join!(third, fold, last);
+    third.unwrap();
+    assert!(fold.unwrap(), "the fold ran before the write queued ahead of it");
     last.unwrap();
     drop(client);
     assert_eq!(dir.open().get_meta(CHILD).await.unwrap(), meta("last"));
@@ -2278,6 +2287,7 @@ async fn subtree_commit_and_refusal_survive_reopen_with_metadata_and_versions() 
                         trashed_at: std::time::UNIX_EPOCH,
                         deleted_by: None,
                         deleter_could_read: false,
+                        rules: None,
                     },
                 )
                 .await
@@ -2619,6 +2629,7 @@ async fn a_durable_purge_forks_only_its_graphs_and_keeps_referenced_bytes() {
                 trashed_at: std::time::UNIX_EPOCH,
                 deleted_by: None,
                 deleter_could_read: false,
+                rules: None,
             },
         )
         .await
@@ -2762,6 +2773,7 @@ async fn hold_and_purge_propagate_an_unopenable_reference_graph() {
                 trashed_at: std::time::UNIX_EPOCH,
                 deleted_by: None,
                 deleter_could_read: false,
+                rules: None,
             },
         )
         .await
@@ -2976,4 +2988,104 @@ async fn assert_readiness_fails_after(
         // The process is up: it is not for the liveness probe to say it cannot serve.
         assert_eq!(probe(app, "/livez").await, StatusCode::OK);
     }
+}
+
+/// A document and its rules go, move and come back in one journal commit: refused or interrupted,
+/// a reopened index has both in one place or both in the other.
+#[tokio::test]
+async fn rules_commit_with_their_document() {
+    use crate::store::history::{TrashFields, TRASH};
+    let rules = format!("{CHILD}.acl");
+    let member = format!("{TRASH}0123456789abcdef0123456789abcdef");
+    let kept = format!("{member}.acl");
+    for operation in ["delete", "trash", "restore", "purge"] {
+        for failure in [None, Some(false), Some(true)] {
+            let dir = Directory::empty();
+            let c = dir.open();
+            c.put_meta(PARENT, meta("parent")).await.unwrap();
+            c.create_child(PARENT, CHILD, meta("body")).await.unwrap();
+            c.put_meta(&rules, meta("rules")).await.unwrap();
+            let fields = TrashFields {
+                original: CHILD.into(),
+                trashed_at: std::time::UNIX_EPOCH,
+                deleted_by: None,
+                deleter_could_read: true,
+                rules: Some(rules.clone()),
+            };
+            let mut before = vec![CHILD.to_string(), rules.clone()];
+            if matches!(operation, "restore" | "purge") {
+                c.move_to_trash(CHILD, Some(PARENT), &member, fields.clone())
+                    .await
+                    .unwrap();
+                before = vec![member.clone(), kept.clone()];
+            }
+            c.dispatch(move |g| {
+                COMMITS.with(|count| count.set(0));
+                g.apply_failure = failure.map(|applied| sparq_engine::ApplyError {
+                    applied,
+                    message: "injected".into(),
+                });
+                Ok(())
+            })
+            .await
+            .unwrap();
+            let result = match operation {
+                "delete" => c
+                    .delete_with_rules(CHILD, Some(PARENT), &rules)
+                    .await
+                    .map(|r| {
+                        assert_eq!(
+                            r,
+                            (DeleteOutcome::Deleted, vec!["body".into(), "rules".into()])
+                        )
+                    }),
+                "trash" => c.move_to_trash(CHILD, Some(PARENT), &member, fields).await,
+                "restore" => c.restore_from_trash(&member, CHILD, PARENT).await,
+                _ => c.delete_with_rules(&member, None, &kept).await.map(|_| ()),
+            };
+            assert_eq!(result.is_ok(), failure.is_none(), "{operation}: {result:?}");
+            if failure.is_none() {
+                let commits = c.dispatch(|_| Ok(COMMITS.with(|count| count.get())));
+                assert_eq!(commits.await.unwrap(), 1, "{operation}");
+            }
+            drop(c);
+            let c = dir.open();
+            let mut there = Vec::new();
+            for iri in [CHILD, &rules, &member, &kept] {
+                if c.exists(iri).await.unwrap() {
+                    there.push(iri.to_string());
+                }
+            }
+            let after: Vec<String> = match (operation, failure) {
+                (_, Some(_)) => before,
+                ("trash", _) => vec![member.clone(), kept.clone()],
+                ("restore", _) => vec![CHILD.into(), rules.clone()],
+                _ => Vec::new(),
+            };
+            assert_eq!(there, after, "{operation} {failure:?}");
+            let contained = c.list_children(PARENT).await.unwrap() == [CHILD];
+            assert_eq!(
+                contained,
+                there.iter().any(|iri| iri == CHILD),
+                "{operation}"
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn delete_with_rules_changes_nothing_when_absent_or_not_empty() {
+    let dir = Directory::empty();
+    let c = dir.open();
+    let rules = format!("{PARENT}.acl");
+    c.put_meta(&rules, meta("rules")).await.unwrap();
+    let delete = || c.delete_with_rules(PARENT, None, &rules);
+    assert_eq!(delete().await.unwrap(), (DeleteOutcome::NotFound, vec![]));
+    c.put_meta(PARENT, meta("parent")).await.unwrap();
+    c.create_child(PARENT, CHILD, meta("body")).await.unwrap();
+    assert_eq!(delete().await.unwrap(), (DeleteOutcome::NotEmpty, vec![]));
+    assert!(c.exists(&rules).await.unwrap() && c.exists(PARENT).await.unwrap());
+    c.delete_resource(CHILD, Some(PARENT)).await.unwrap();
+    assert_eq!(delete().await.unwrap().0, DeleteOutcome::Deleted);
+    assert!(!c.exists(&rules).await.unwrap() && !c.exists(PARENT).await.unwrap());
 }

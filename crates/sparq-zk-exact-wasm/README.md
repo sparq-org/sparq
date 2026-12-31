@@ -79,10 +79,9 @@ node crates/sparq-zk-exact-wasm/tests/js/browser.mjs DIR # needs Playwright
   verifier instances must share the store, and an entry must outlive its window.
 - **Release time.** Start inside the inclusive request window and choose a later
   second `at` within it. A missed deadline can reveal timing information.
-  `clock.now()` gives whole UTC seconds and `clock.waitUntil(second)`
-  must block until that second. In Node or a cross-origin isolated worker, use
-  `Atomics.wait` on shared memory. Elsewhere, loop. Leave enough time to compile the query
-  and prove. A missed second refuses.
+  `clock.now()` gives whole UTC seconds and `clock.waitUntil(second)` must block until that
+  second. In Node or a cross-origin isolated worker, use `Atomics.wait` on shared memory.
+  Elsewhere, loop. Leave time to compile the query and prove. A missed second refuses.
 - **Consent.** The callback sees the exact answer after proving. It is synchronous, and
   only `true` releases the presentation. Show the request to the person before proving.
 - **Anonymity floor.** `minRegistry` is required, and zero refuses. The count in a root is
@@ -94,18 +93,27 @@ node crates/sparq-zk-exact-wasm/tests/js/browser.mjs DIR # needs Playwright
   `readPinned` handle compact trust lists. Pass raw list bytes to both readers and
   multibase `u` text in `trustList.content`. Use Rust to present against an input
   commitment. JavaScript can verify that presentation.
+- **Signed lists, conditions and pseudonyms.** The template names them in `checks` as
+  `signedStatus`, `conditions` and `pseudonym`. The issuer signs a list in Rust with
+  `Snapshot::sign_registry`, and the holder adds the whole list with `addStatusSnapshot`.
+  By default the holder refuses conditions and pseudonyms. The last argument of `present`
+  allows them: `{ allowConditions: true, chooseUse: (domain, label, uses) => index }`.
+  For pseudonyms the verifier passes `acceptPseudonym(challenge, from, until, pseudonym)`
+  as the last argument of `verify`. It must record both values in one transaction, and only
+  if both are new. `verify` and the consent callback show `conditions` and `pseudonym`.
 
-Work runs on the calling thread and blocks it, so use a worker in a browser. A trap leaves
-the instance unusable. Load a new one. Keep JavaScript copies of seeds and credentials private.
+Work blocks the calling thread, so use a worker in a browser. After a trap, load a new instance.
+Keep JavaScript copies of seeds and credentials private.
 
 ## 📚 Contract
 
 Requests and presentations are the carriers of `sparq-zk-exact`, byte for byte. The module
 [`wire`](src/wire.rs) defines the JSON of templates, issuers, credentials and registrations.
-Native issuers write the last two with `wire::encode_credential` and
-`wire::encode_registration`. See the
-[skill](../../skills/zk-answers/SKILL.md#post-quantum-answers-in-javascript) for the
-template members.
+Rust issuers write the last two with `wire::encode_credential` and `wire::encode_registration`.
+In JavaScript, `JSON.parse(issueCredentials("LICENCE3", method, seed, documents))` signs
+N-Triples documents with a 32-byte secret seed and lists them in one new registry. It returns
+`issuers` and, per document, `credentials[i].credential` and `.registration`. See the
+[skill](../../skills/zk-answers/SKILL.md#post-quantum-answers-in-javascript).
 
 ## License
 

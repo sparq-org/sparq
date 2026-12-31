@@ -15,8 +15,8 @@
 //! callable. There is no authentication: the stdio pipe is the trust boundary, so run
 //! the binary only from a client you trust (see the crate README's trust model).
 
-use sparq_mcp::cli;
-use sparq_mcp::McpServer;
+use sparq_mcp::server::describe_size;
+use sparq_mcp::{cli, McpServer};
 
 fn main() -> std::process::ExitCode {
     match run() {
@@ -39,7 +39,7 @@ fn run() -> Result<(), String> {
     // Startup lines go to stderr — stdout is the JSON-RPC channel and must carry
     // nothing but responses.
     match &options.data_file {
-        Some(path) => eprintln!("loaded {} triples from {}", graph.len(), path.display()),
+        Some(path) => eprintln!("loaded {} from {}", describe_size(&graph), path.display()),
         None => eprintln!("no data file given — serving an empty graph"),
     }
     let allow_update = options.config.allow_update;
