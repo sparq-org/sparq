@@ -102,6 +102,18 @@ jobs:
         run: cargo clippy -p sparq-reason --all-targets -- -D warnings
       - name: clippy (deny warnings, LWS server with the SAML suite)
         run: cargo clippy -p sparq-lws-core --features authn-saml --all-targets -- -D warnings
+      # What build-matrix.yml builds for Windows, which runs only after a tag. Code that
+      # compiles on Linux alone would stop the release there, as it did for 0.2.0 (#7548).
+      # The GNU target needs no Windows host and has the same `cfg(windows)`.
+      - name: The released programs compile for Windows
+        if: '!cancelled()'
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -qy --no-install-recommends \
+            gcc-mingw-w64-x86-64-posix g++-mingw-w64-x86-64-posix
+          rustup target add x86_64-pc-windows-gnu
+          cargo check --locked -p sparq-cli -p sparq-server -p sparq-lws-core \
+            --features sparq-lws-core/authn-saml --target x86_64-pc-windows-gnu
       - name: rustfmt (non-blocking until the workspace reformat lands)
         continue-on-error: true # swallow-ok: the workspace reformat has not landed
         run: |

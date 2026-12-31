@@ -58,10 +58,23 @@ fn rdf_term(term: &Term) -> RdfTerm {
     }
 }
 
+// An empty graph needs a quad during list and compound literal detection.
+// Its temporary subject contains a NUL, which cannot occur in an RDF IRI.
+const EMPTY_GRAPH_MARK: &str = "\0empty-graph";
+
 fn rdf_quads(graphs: &[NamedGraph<'_>]) -> Vec<RdfQuad> {
     let mut quads = Vec::with_capacity(graphs.iter().map(|(_, ts)| ts.len()).sum());
     for (name, triples) in graphs {
         let graph = name.map(rdf_term);
+        if triples.is_empty() && matches!(name, Some(Term::NamedNode(_) | Term::BlankNode(_))) {
+            quads.push(RdfQuad::new(
+                RdfTerm::iri(EMPTY_GRAPH_MARK),
+                RdfTerm::iri(EMPTY_GRAPH_MARK),
+                RdfTerm::literal(""),
+                graph,
+            ));
+            continue;
+        }
         quads.extend(triples.iter().map(|t: &Triple| {
             RdfQuad::new(
                 match &t.subject {
@@ -106,7 +119,14 @@ fn value_objects(v: &mut Json) {
             if members.first().is_some_and(|(k, _)| k == "@value") {
                 return;
             }
-            members.iter_mut().for_each(|(_, m)| value_objects(m));
+            for (key, member) in members {
+                if key == "@graph" {
+                    if let Json::Arr(nodes) = member {
+                        nodes.retain(|n| n.get("@id").and_then(Json::as_str) != Some(EMPTY_GRAPH_MARK));
+                    }
+                }
+                value_objects(member);
+            }
         }
         _ => {}
     }
@@ -127,7 +147,6 @@ fn expanded(graphs: &[NamedGraph<'_>], rdf_direction: RdfDirection) -> Result<Js
     options.keep_typed_list_cells = true;
     let mut doc = from_rdf(&rdf_quads(graphs), &options)?;
     value_objects(&mut doc);
-    add_empty_graphs(&mut doc, graphs);
     Ok(doc)
 }
 
@@ -209,33 +228,6 @@ fn document_or_expanded(graphs: &[NamedGraph<'_>], form: JsonLdDocument<'_>) -> 
     write(form)
         .or_else(|_| write(JsonLdDocument::Expanded))
         .expect("fromRdf without compound literals is total")
-}
-
-/// Adds `{"@id": g, "@graph": []}` for each named graph without triples, which the
-/// quads alone cannot carry, keeping the nodes in fromRdf's `@id` order.
-fn add_empty_graphs(doc: &mut Json, graphs: &[NamedGraph<'_>]) {
-    let Json::Arr(nodes) = doc else { return };
-    for (name, triples) in graphs {
-        let id = match name {
-            Some(Term::NamedNode(n)) if triples.is_empty() => n.as_str().to_string(),
-            Some(Term::BlankNode(b)) if triples.is_empty() => format!("_:{}", b.as_str()),
-            _ => continue,
-        };
-        let pos = nodes.binary_search_by(|n| n.get("@id").and_then(Json::as_str).unwrap_or("").cmp(&id));
-        match pos {
-            Ok(i) => {
-                if nodes[i].get("@graph").is_none() {
-                    nodes[i].set("@graph", Json::Arr(Vec::new()));
-                }
-            }
-            Err(i) => {
-                let mut node = Json::obj();
-                node.set("@id", Json::Str(id));
-                node.set("@graph", Json::Arr(Vec::new()));
-                nodes.insert(i, node);
-            }
-        }
-    }
 }
 
 fn render(doc: &Json) -> String {

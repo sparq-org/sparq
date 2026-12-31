@@ -37,6 +37,12 @@
 //! Classification is TBox-only when the ontology has no nominals, which is exact for a
 //! consistent ontology: for SHIQ(D) the ABox cannot change a subsumption between classes.
 //! With nominals every class test includes the ABox.
+//!
+//! The tests of a classification share one growing model (see the tableau's `ask`), and every
+//! element of every model found is a witness: a class that some element in `A` is not in is
+//! not above `A`. What is left after that is tested, and what is above a class found above `A`
+//! is above `A` too. All tests together have one budget. When the shared model leads to no
+//! answer, that test and those after it start from nothing.
 
 pub use super::clausify::MAX_CARDINALITY;
 use super::clausify::{clausify, Atom, AtomKind, Clauses, Refusal};
@@ -49,7 +55,8 @@ use super::model::{Axiom, ClassExpression, DataRange, Individual, Literal, Ontol
 use super::vocab::{iri_of, OWL};
 use rustc_hash::{FxHashMap, FxHashSet};
 use sparq_core::dict::{Dict, Id};
-use std::cell::{Cell, OnceCell, RefCell};
+use std::cell::{Cell, OnceCell};
+use std::collections::hash_map::Entry;
 
 pub use super::hypertableau::Budget;
 
@@ -341,6 +348,20 @@ impl Reasoner {
         }
     }
 
+    /// The named class an atom stands for.
+    fn class_id(&self, a: Atom) -> Option<Id> {
+        match self.clauses.atoms[a as usize] {
+            AtomKind::Class(id) => Some(id),
+            _ => None,
+        }
+    }
+
+    /// The named classes in a label.
+    fn classes_of(&self, label: &[Atom]) -> Vec<Atom> {
+        let classes = label.iter().copied();
+        classes.filter(|&a| self.class_id(a).is_some()).collect()
+    }
+
     /// How a class IRI enters a test.
     fn concept(&self, class: &str) -> Concept {
         match class.strip_prefix(OWL) {
@@ -356,13 +377,8 @@ impl Reasoner {
     /// Whether some element can be in `class` and outside `outside`, in a model of the
     /// ontology. Without nominals the ABox cannot change that for a consistent ontology, so
     /// the test is TBox-only; with nominals the individuals and their facts come along.
-    fn test(
-        &self,
-        class: Option<u32>,
-        outside: Option<u32>,
-        pool: Pool,
-    ) -> Result<bool, UnknownReason> {
-        let mut t = self.tableau(pool);
+    fn test(&self, class: Option<u32>, outside: Option<u32>) -> Result<bool, UnknownReason> {
+        let mut t = self.tableau(self.budget.max_steps);
         let root = t.add_root();
         if let Some(b) = outside {
             t.forbid(root, b);
@@ -370,17 +386,15 @@ impl Reasoner {
         if let Some(a) = class {
             t.assert_concept(root, a);
         }
-        let r = t.run();
-        settle(pool, &t, &r);
-        r.map_err(|s| self.reason(s))
+        t.run().map_err(|s| self.reason(s))
     }
 
-    /// A tableau with the whole budget, or with what is left of a shared `pool`.
-    fn tableau(&self, pool: Pool) -> Tableau<'_> {
-        let mut budget = self.budget;
-        if let Some(shared) = pool {
-            budget.max_steps = shared.left.get();
-        }
+    /// The graph a test starts with.
+    fn tableau(&self, max_steps: u64) -> Tableau<'_> {
+        let budget = Budget {
+            max_steps,
+            ..self.budget
+        };
         let mut t = Tableau::new(&self.clauses, &self.index, budget);
         if self.eager.get() {
             t.start_eager();
@@ -399,11 +413,10 @@ impl Reasoner {
         if !self.abox_model()? {
             return Some(false);
         }
-        let pool = None;
         let sat = match self.concept(class) {
             Concept::Nothing => false,
-            Concept::Thing | Concept::Fresh => self.test(None, None, pool).ok()?,
-            Concept::Atom(a) => self.test(Some(a), None, pool).ok()?,
+            Concept::Thing | Concept::Fresh => self.test(None, None).ok()?,
+            Concept::Atom(a) => self.test(Some(a), None).ok()?,
         };
         (!sat || self.imports.is_empty()).then_some(sat)
     }
@@ -417,28 +430,22 @@ impl Reasoner {
             return Some(true);
         }
         let below = self
-            .below(self.concept(sub), self.concept(sup), sub == sup, None)
+            .below(self.concept(sub), self.concept(sup), sub == sup)
             .ok()?;
         (below || self.imports.is_empty()).then_some(below)
     }
 
     /// Whether `sub ⊑ sup` holds in a consistent ontology (`same`: the same class).
-    fn below(
-        &self,
-        sub: Concept,
-        sup: Concept,
-        same: bool,
-        pool: Pool,
-    ) -> Result<bool, UnknownReason> {
+    fn below(&self, sub: Concept, sup: Concept, same: bool) -> Result<bool, UnknownReason> {
         Ok(match (sub, sup) {
             _ if same => true,
             (Concept::Nothing, _) | (_, Concept::Thing) => true,
             (sub_c, Concept::Nothing | Concept::Fresh) => match sub_c {
-                Concept::Atom(a) => !self.test(Some(a), None, pool)?,
-                _ => !self.test(None, None, pool)?,
+                Concept::Atom(a) => !self.test(Some(a), None)?,
+                _ => !self.test(None, None)?,
             },
-            (Concept::Atom(a), Concept::Atom(b)) => !self.test(Some(a), Some(b), pool)?,
-            (_, Concept::Atom(b)) => !self.test(None, Some(b), pool)?,
+            (Concept::Atom(a), Concept::Atom(b)) => !self.test(Some(a), Some(b))?,
+            (_, Concept::Atom(b)) => !self.test(None, Some(b))?,
         })
     }
 
@@ -458,86 +465,75 @@ impl Reasoner {
         &self,
         known: &Known,
     ) -> Result<Classification, UnknownReason> {
-        let classes = &self.clauses.classes;
-        let is_class = |a: u32| matches!(self.clauses.atoms[a as usize], AtomKind::Class(_));
         let mut out = Classification::default();
         let mut subs: FxHashSet<(Id, Id)> = FxHashSet::default();
-        // One budget for the whole classification, not one per class.
-        let shared = Shared {
-            left: Cell::new(self.budget.max_steps),
-            seen: RefCell::new(FxHashSet::default()),
+        // Per class classified so far, the classes above it.
+        let mut above: FxHashMap<Atom, Vec<Atom>> = FxHashMap::default();
+        let mut run = Classifying {
+            reasoner: self,
+            left: self.budget.max_steps,
+            graph: Graph::Missing,
+            seen: Seen::default(),
         };
-        let pool = Some(&shared);
-        shared
-            .seen
-            .borrow_mut()
-            .extend(self.witnesses.get().into_iter().flatten().cloned());
-        for &(id, a) in classes {
+        for label in self.witnesses.get().into_iter().flatten() {
+            run.seen.add(self.classes_of(label));
+        }
+        for &(id, a) in &self.clauses.classes {
             if known.unsatisfiable.contains(&id) {
                 out.unsatisfiable.push(id);
                 continue;
             }
+            // The classes above `a`.
+            let mut found: FxHashSet<Atom> = FxHashSet::default();
+            let find = |found: &mut FxHashSet<Atom>, b: Atom| {
+                let higher = above.get(&b).into_iter().flatten().chain([&b]);
+                found.extend(higher.filter(|&&c| c != a));
+            };
             // An element of a model of the ontology (the consistency check's, or a test's) in
             // `a` shows `a` satisfiable, and each class it is not in no subsumer of `a`: only
-            // the classes every such element is in remain candidates.
-            let seen = shared.seen.borrow();
-            let mut found = seen.iter().filter(|l| l.binary_search(&a).is_ok());
-            let candidates: Option<Vec<Atom>> = found.next().map(|first| {
-                let mut c: Vec<Atom> = first
-                    .iter()
-                    .copied()
-                    .filter(|&b| b != a && is_class(b))
-                    .collect();
-                for l in found {
-                    c.retain(|b| l.binary_search(b).is_ok());
-                }
-                c
-            });
-            drop(seen);
-            let label: Vec<(Atom, bool)> = match &candidates {
-                // A test of `a` would cost as much as testing the one candidate left.
-                Some(c) if c.len() <= 1 => c.iter().map(|&b| (b, false)).collect(),
-                _ => {
-                    let mut t = self.tableau(pool);
-                    let root = t.add_root();
-                    t.assert_concept(root, a);
-                    let r = t.run();
-                    settle(pool, &t, &r);
-                    if !r.map_err(|s| self.reason(s))? {
-                        // A witness in `a` would contradict this: the tableau is wrong.
-                        debug_assert!(
-                            candidates.is_none(),
-                            "a witnessed class tested unsatisfiable"
-                        );
-                        out.unsatisfiable.push(id);
-                        continue;
-                    }
-                    // The model's root is a witness too: a class absent from its label is
-                    // not a subsumer; one derived without any choice is.
-                    t.root_label(root)
-                        .into_iter()
-                        .filter(|(b, _)| {
-                            candidates
-                                .as_ref()
-                                .is_none_or(|c| c.binary_search(b).is_ok())
-                        })
-                        .collect()
-                }
-            };
-            for (b, deterministic) in label {
-                if b == a || !is_class(b) {
+            // the classes every such element is in remain candidates. A test of `a` would cost
+            // as much as testing the one candidate left.
+            if run.seen.common(a).is_none_or(|c| c.len() > 1) {
+                let Some(label) = run.test(a, None, &found)? else {
+                    // A witness in `a` would contradict this: the tableau is wrong.
+                    debug_assert!(
+                        run.seen.common(a).is_none(),
+                        "a witnessed class tested unsatisfiable"
+                    );
+                    out.unsatisfiable.push(id);
                     continue;
-                }
-                let AtomKind::Class(bid) = self.clauses.atoms[b as usize] else {
-                    unreachable!("checked")
                 };
-                let entailed = deterministic
-                    || known.subsumptions.contains(&(id, bid))
-                    || self.below(Concept::Atom(a), Concept::Atom(b), false, pool)?;
-                if entailed {
-                    subs.insert((id, bid));
+                // The model's element is a witness too: a class absent from its label is
+                // not a subsumer; one derived without any choice is.
+                for (b, derived) in label {
+                    if derived && self.class_id(b).is_some() {
+                        find(&mut found, b);
+                    }
                 }
             }
+            let mut tested: FxHashSet<Atom> = FxHashSet::default();
+            while let Some(b) = run.seen.common(a).and_then(|c| {
+                let open = |b: &Atom| !found.contains(b) && !tested.contains(b);
+                c.iter().copied().find(open)
+            }) {
+                tested.insert(b);
+                let told = self
+                    .class_id(b)
+                    .is_some_and(|b| known.subsumptions.contains(&(id, b)));
+                if told || run.test(a, Some(b), &found)?.is_none() {
+                    find(&mut found, b);
+                } else {
+                    let common = run.seen.common(a).unwrap_or(&[]);
+                    debug_assert!(!common.contains(&b), "the test found no witness");
+                }
+            }
+            subs.extend(
+                found
+                    .iter()
+                    .filter_map(|&b| self.class_id(b))
+                    .map(|b| (id, b)),
+            );
+            above.insert(a, found.into_iter().collect());
         }
         let unsat: FxHashSet<Id> = out.unsatisfiable.iter().copied().collect();
         out.subsumptions = subs
@@ -584,22 +580,136 @@ fn has_ill_typed_literal(onto: &Ontology, map: DatatypeMap) -> bool {
     found
 }
 
-/// What the tests of a classification share (`None`: each test has the whole budget).
-type Pool<'a> = Option<&'a Shared>;
-
-/// What is left of the budget, and the labels of the model elements found so far.
-struct Shared {
-    left: Cell<u64>,
-    seen: RefCell<FxHashSet<Vec<Atom>>>,
+/// A classification under way: what its tests share.
+struct Classifying<'r> {
+    reasoner: &'r Reasoner,
+    /// What is left of the budget: there is one for the whole classification, not one per
+    /// class.
+    left: u64,
+    /// A model of the ontology, with an element for each class tested so far as long as they
+    /// fit together: the next test goes on from it.
+    graph: Graph<'r>,
+    seen: Seen,
 }
 
-/// Charges the work of `t` to `pool`, and keeps the elements of the model it found.
-fn settle(pool: Pool, t: &Tableau, r: &Result<bool, Stop>) {
-    if let Some(shared) = pool {
-        if matches!(r, Ok(true)) {
-            shared.seen.borrow_mut().extend(t.element_labels());
+/// The graph a classification keeps.
+enum Graph<'r> {
+    /// None yet, or none any more: to be built.
+    Missing,
+    Model(Box<Tableau<'r>>),
+    /// It led to no answer: each test starts from nothing.
+    Unused,
+}
+
+impl<'r> Classifying<'r> {
+    /// Whether some element can be in `class` and outside `outside`. If so, the atoms such an
+    /// element has in a model, and which of them no choice led to. `found` are the classes
+    /// known to be above `class`.
+    fn test(
+        &mut self,
+        class: Atom,
+        outside: Option<Atom>,
+        found: &FxHashSet<Atom>,
+    ) -> Result<Option<Vec<(Atom, bool)>>, UnknownReason> {
+        let r = self.reasoner;
+        if let Some(mut t) = self.model() {
+            // The model should not have the element in a class that is not known to be above
+            // `class`, so that one test refutes as many of them as possible.
+            let open = self.seen.common(class).unwrap_or(&[]).iter().copied();
+            let open = open.filter(|b| !found.contains(b)).collect();
+            // Where there is another attempt, something is left for it.
+            let limit = match r.index.two_attempts() && !t.eager() {
+                true => self.left / 3,
+                false => self.left,
+            };
+            let answer = t.ask(class, outside, open, limit);
+            self.left = self.left.saturating_sub(t.work());
+            match answer {
+                Ok(true) => {
+                    self.witness(&mut t);
+                    let label = t.root_label(t.asked_node());
+                    self.graph = Graph::Model(t);
+                    return Ok(Some(label));
+                }
+                Ok(false) => {
+                    self.graph = Graph::Model(t);
+                    return Ok(None);
+                }
+                Err(_) => self.graph = Graph::Unused,
+            }
         }
-        shared.left.set(shared.left.get().saturating_sub(t.work()));
+        let mut t = r.tableau(self.left);
+        let root = t.add_root();
+        if let Some(b) = outside {
+            t.forbid(root, b);
+        }
+        t.assert_concept(root, class);
+        let answer = t.run();
+        self.left = self.left.saturating_sub(t.work());
+        let sat = answer.map_err(|s| r.reason(s))?;
+        if sat {
+            self.witness(&mut t);
+        }
+        Ok(sat.then(|| t.root_label(root)))
+    }
+
+    /// The graph to go on from, taken out.
+    fn model(&mut self) -> Option<Box<Tableau<'r>>> {
+        match std::mem::replace(&mut self.graph, Graph::Unused) {
+            Graph::Model(t) if t.askable() => return Some(t),
+            Graph::Unused => return None,
+            Graph::Model(_) | Graph::Missing => {}
+        }
+        let mut t = Box::new(self.reasoner.tableau(self.left));
+        if !self.reasoner.clauses.nominals.is_empty() {
+            let model = t.run();
+            self.left = self.left.saturating_sub(t.work());
+            if model != Ok(true) || !t.askable() {
+                return None;
+            }
+            self.witness(&mut t);
+        }
+        Some(t)
+    }
+
+    /// Keeps what the elements of the model in `t` show.
+    fn witness(&mut self, t: &mut Tableau) {
+        for label in t.element_labels() {
+            self.seen.add(self.reasoner.classes_of(&label));
+        }
+    }
+}
+
+/// What the elements of the models found so far show.
+#[derive(Default)]
+struct Seen {
+    /// The classes of each element, sorted.
+    labels: FxHashSet<Vec<Atom>>,
+    /// Per class of an element, the other classes that all elements in it are in, sorted.
+    common: FxHashMap<Atom, Vec<Atom>>,
+}
+
+impl Seen {
+    fn add(&mut self, classes: Vec<Atom>) {
+        if self.labels.contains(&classes) {
+            return;
+        }
+        for &a in &classes {
+            match self.common.entry(a) {
+                Entry::Occupied(mut e) => {
+                    e.get_mut().retain(|b| classes.binary_search(b).is_ok());
+                }
+                Entry::Vacant(e) => {
+                    e.insert(classes.iter().copied().filter(|&b| b != a).collect());
+                }
+            }
+        }
+        self.labels.insert(classes);
+    }
+
+    /// The classes every element in `a` is in too; `None` when no element is in `a`.
+    fn common(&self, a: Atom) -> Option<&[Atom]> {
+        self.common.get(&a).map(Vec::as_slice)
     }
 }
 
@@ -1013,5 +1123,149 @@ mod tests {
                 "max_steps {max_steps}"
             );
         }
+    }
+
+    /// The ontology `body` as the reasoner sees it, and the atom of each class by its name.
+    fn reasoner(body: &str, budget: Budget) -> (Reasoner, FxHashMap<String, Atom>) {
+        let prefixes = "@prefix : <http://ex/> . @prefix owl: <http://www.w3.org/2002/07/owl#> .
+            @prefix rdfs: <http://www.w3.org/2000/01/rdf-schema#> .
+            @prefix xsd: <http://www.w3.org/2001/XMLSchema#> .";
+        let (d, triples) =
+            Graph::parse_to_triples(&format!("{prefixes} {body}"), "turtle").unwrap();
+        let onto = extract(&d, &triples).unwrap();
+        let r = Reasoner::new(&d, &onto, budget).unwrap();
+        let name = |id| d.term(id).to_string().replace("http://ex/", "");
+        let atoms = r.clauses.classes.iter();
+        let atoms = atoms.map(|&(id, a)| (name(id).trim_matches(['<', '>']).to_owned(), a));
+        let atoms = atoms.collect();
+        (r, atoms)
+    }
+
+    /// `o` is in `A` or in `B`, so an element of `X` (which needs `o` outside `A`) and one of
+    /// `Y` (which needs it outside `B`) are never in one model, and nothing is in `Z ⊑ X ⊓ Y`.
+    /// Each question gets the answer it gets alone, whichever were asked before it.
+    #[test]
+    fn elements_that_do_not_fit_together_are_asked_for_one_after_the_other() {
+        let (r, atoms) = reasoner(
+            ":A a owl:Class . :B a owl:Class . :r a owl:ObjectProperty .
+             :X a owl:Class . :Y a owl:Class . :Z a owl:Class .
+             :o a [ owl:unionOf ( :A :B ) ] , owl:NamedIndividual .
+             :X rdfs:subClassOf [ a owl:Restriction ; owl:onProperty :r ; owl:someValuesFrom
+                [ owl:intersectionOf ( [ owl:oneOf ( :o ) ] [ owl:complementOf :A ] ) ] ] .
+             :Y rdfs:subClassOf [ a owl:Restriction ; owl:onProperty :r ; owl:someValuesFrom
+                [ owl:intersectionOf ( [ owl:oneOf ( :o ) ] [ owl:complementOf :B ] ) ] ] .
+             :Z rdfs:subClassOf :X , :Y .",
+            Budget::default(),
+        );
+        let budget = Budget::default().max_steps;
+        for order in ["XYZ", "YXZ", "XZY", "ZXYXZYYX", "AXBYAZBX"] {
+            let mut t = r.tableau(budget);
+            assert_eq!(t.run(), Ok(true));
+            for class in order.chars() {
+                assert!(t.askable());
+                let class = class.to_string();
+                let answer = t.ask(atoms[&class], None, FxHashSet::default(), budget);
+                assert_eq!(answer, Ok(class != "Z"), "{class} in {order}");
+                if answer == Ok(true) {
+                    let label = t.root_label(t.asked_node());
+                    assert!(label.contains(&(atoms[&class], true)), "{class} in {order}");
+                }
+            }
+        }
+    }
+
+    /// `q` is merged into `p` in the first model, so its own label shows nothing until a test
+    /// takes the merge back: only then is there an element of `Q` outside `P`.
+    #[test]
+    fn an_individual_no_longer_merged_is_a_witness() {
+        let (r, _) = reasoner(
+            ":P owl:equivalentClass [ owl:oneOf ( :p ) ] . :Q owl:equivalentClass [ owl:oneOf ( :q ) ] .
+             :S owl:equivalentClass [ owl:oneOf ( :s ) ] .
+             :P a owl:Class . :Q a owl:Class . :S a owl:Class . :r a owl:ObjectProperty .
+             :p a owl:NamedIndividual . :q a owl:NamedIndividual . :s a owl:NamedIndividual .
+             :n a owl:NamedIndividual ; :r :p , :q , :s ; a [ a owl:Restriction ; owl:onProperty :r ;
+                 owl:maxCardinality \"2\"^^xsd:nonNegativeInteger ] .",
+            Budget::default(),
+        );
+        assert_eq!(r.abox_model(), Some(true));
+        let c = r.classify_consistent(&Known::default()).unwrap();
+        assert!(c.unsatisfiable.is_empty());
+        assert!(c.subsumptions.is_empty());
+    }
+
+    /// The plain attempt goes on without end here, and the eager one has a model at once. They
+    /// take turns, so the first does not spend a share of a large budget.
+    #[test]
+    fn an_attempt_without_end_does_not_hold_up_the_other() {
+        let (r, atoms) = reasoner(
+            ":C0 a owl:Class . :C1 a owl:Class . :C2 a owl:Class . :i0 a owl:NamedIndividual .
+             :r0 a owl:ObjectProperty ; rdfs:subPropertyOf :r2 .
+             :r1 a owl:ObjectProperty . :r2 a owl:ObjectProperty .
+             :C0 rdfs:subClassOf [ a owl:Restriction ; owl:onProperty :r2 ; owl:someValuesFrom :C1 ] ,
+                [ a owl:Restriction ; owl:onProperty :r1 ; owl:someValuesFrom :C2 ] .
+             :C1 rdfs:subClassOf [ a owl:Restriction ; owl:onProperty :r0 ; owl:hasValue :i0 ] .
+             :C2 rdfs:subClassOf [ a owl:Restriction ; owl:onProperty :r1 ; owl:someValuesFrom :C0 ] .
+             :i0 a [ a owl:Restriction ; owl:onProperty [ owl:inverseOf :r2 ] ;
+                    owl:maxQualifiedCardinality \"3\"^^xsd:nonNegativeInteger ; owl:onClass [ owl:complementOf :C0 ] ] ,
+                [ a owl:Restriction ; owl:onProperty [ owl:inverseOf :r2 ] ;
+                    owl:maxQualifiedCardinality \"2\"^^xsd:nonNegativeInteger ; owl:onClass :C1 ] .",
+            Budget::default(),
+        );
+        let budget = Budget::default().max_steps;
+        let mut t = r.tableau(budget);
+        let root = t.add_root();
+        t.assert_concept(root, atoms["C0"]);
+        assert_eq!(t.run(), Ok(true));
+        assert!(t.eager(), "the plain attempt had the model");
+        assert!(t.work() < budget / 10, "{}", t.work());
+    }
+
+    /// Whether `a` and `b`, which differ, have the same key value is open, however many steps
+    /// there are: an attempt that ends so is not made again.
+    #[test]
+    fn an_unconfirmed_model_ends_an_attempt_for_good() {
+        let (r, _) = reasoner(
+            ":A a owl:Class ; owl:hasKey ( :d ) ; rdfs:subClassOf
+                [ a owl:Restriction ; owl:onProperty :d ; owl:someValuesFrom xsd:integer ] ,
+                [ a owl:Restriction ; owl:onProperty :r ; owl:hasValue :o ] .
+             :d a owl:DatatypeProperty . :r a owl:ObjectProperty .
+             :a a owl:NamedIndividual , :A . :b a owl:NamedIndividual , :A ; owl:differentFrom :a .
+             :o a owl:NamedIndividual , [ a owl:Restriction ; owl:onProperty [ owl:inverseOf :r ] ;
+                owl:maxCardinality \"2\"^^xsd:nonNegativeInteger ] .",
+            Budget::default(),
+        );
+        assert!(r.index.two_attempts());
+        let budget = Budget::default().max_steps;
+        let mut t = r.tableau(budget);
+        assert_eq!(t.run(), Err(Stop::Unconfirmed));
+        assert!(t.work() < budget / 10, "{}", t.work());
+    }
+
+    /// The tests of a classification go on from one model of the individuals: they take far
+    /// less than one such model each.
+    #[test]
+    fn a_classification_does_not_build_the_individuals_once_per_class() {
+        use std::fmt::Write as _;
+        let mut body = String::from(":r a owl:ObjectProperty . :A a owl:Class . :B a owl:Class .");
+        for i in 0..40 {
+            let _ = write!(
+                body,
+                ":i{i} a owl:NamedIndividual ; :r :i{} ; a [ owl:unionOf ( :A :B ) ] .
+                 :C{i} a owl:Class ; rdfs:subClassOf [ a owl:Restriction ; owl:onProperty :r ;
+                     owl:hasValue :i{i} ] , [ owl:unionOf ( :A :B ) ] .",
+                (i + 1) % 40,
+            );
+        }
+        let (r, _) = reasoner(&body, Budget::default());
+        let mut t = r.tableau(Budget::default().max_steps);
+        assert_eq!(t.run(), Ok(true));
+        let budget = Budget {
+            max_steps: t.work() * 10,
+            ..Budget::default()
+        };
+        let (r, _) = reasoner(&body, budget);
+        assert_eq!(r.abox_model(), Some(true));
+        let c = r.classify_consistent(&Known::default()).unwrap();
+        assert!(c.subsumptions.is_empty());
     }
 }

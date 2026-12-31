@@ -164,6 +164,45 @@ def test_term_kind_roundtrip(pred, expected):
     assert _term_dict(_object_of(g, pred)) == expected
 
 
+def test_literal_escaping_matches_triple_terms():
+    literal = r'"a\tb\bc\fd\u0000e"'
+    graph = sparq.Graph.load(
+        f"<urn:a> <urn:b> {literal} ; <urn:c> <<( <urn:s> <urn:p> {literal} )>> ."
+    )
+    row = graph.query("SELECT ?x ?t { ?s <urn:b> ?x ; <urn:c> ?t }")[0]
+    assert row["x"].n3() == literal
+    assert row["t"].value == f'<urn:s> <urn:p> {row["x"].n3()}'
+
+
+def test_lexical_forms_survive_serialization():
+    values = [
+        ("integer", str(2**100)), ("decimal", "123456789.12345678901234567890"),
+        ("double", "NaN"), ("double", "INF"), ("double", "-INF"),
+        ("dateTime", "2025-01-01T00:00:00"), ("dateTime", "2025-01-01T00:00:00+05:30"),
+        ("boolean", "1"), ("integer", "1"),
+    ]
+    data = "\n".join(f'<urn:s> <urn:p> "{v}"^^<{XSD}{dt}> .' for dt, v in values)
+    graph = sparq.Graph.load(data, format="ntriples")
+    again = sparq.Graph.load(graph.serialize("ntriples"), format="ntriples")
+    terms = {row["x"] for row in again.query("SELECT ?x { ?s ?p ?x }")}
+    assert {(t.datatype, t.value) for t in terms} == {(XSD + dt, v) for dt, v in values}
+
+
+def test_iterator_keeps_materialized_rows_after_update():
+    graph = sparq.Graph.load('<urn:s> <urn:p> "a", "b" .')
+    result = graph.query("SELECT ?x { ?s ?p ?x } ORDER BY ?x")
+    rows = iter(result)
+    assert next(rows)["x"].value == "a"
+    with pytest.raises(ValueError):
+        graph.update("INSERT DATA {")
+    graph.update("CLEAR DEFAULT")
+    assert len(graph) == 0
+    assert next(rows)["x"].value == "b"
+    with pytest.raises(StopIteration):
+        next(rows)
+    assert [row["x"].value for row in result[::-1]] == ["b", "a"]
+
+
 def test_term_kind_blank_node_roundtrip():
     """A blank node surfaces as kind 'bnode' with a non-empty label and no
     language / datatype. (The exact label is engine-assigned, so we only pin its

@@ -116,6 +116,10 @@ datalog = ["sparq-substrate/rows", "sparq-substrate/join"]
 # `MaterializedOwlGraph` routes any base mentioning the reification vocabulary to its
 # documented Fallback mode (incremental == from-scratch parity preserved).
 quoted-triples = []
+# #3041: a second N3 parser, generated from grammar/n3.shuttle by rdf-shuttle and checked
+# in (`n3::generated`). It is compared with the hand-written one on random documents and
+# on the N3 suites; reasoning uses the hand-written one only. No dependencies.
+n3-shuttle = []
 
 [dependencies]
 # `version` alongside `path`: cargo uses the path locally and the version on crates.io

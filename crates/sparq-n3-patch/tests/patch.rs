@@ -588,3 +588,97 @@ fn a_where_may_have_very_many_conditions() {
     let changes = patch.resolve(&Triples::new(&graph), UNLIMITED);
     assert_eq!(changes.unwrap().inserts, triples(":a :b :d."));
 }
+
+#[test]
+fn a_formula_cannot_be_the_patch_resource() {
+    let result = read("{ :a :b :c } a solid:InsertDeletePatch; solid:inserts { :a :b :d }.");
+    assert!(matches!(result, Err(PatchError::Invalid(_))), "{result:?}");
+}
+
+#[test]
+fn unrelated_types_do_not_describe_a_second_patch() {
+    let patch =
+        read(":doc a :Report. <#edit> a solid:InsertDeletePatch; solid:inserts { :a :b :c }.")
+            .unwrap();
+    let changes = patch.resolve(&Triples::new(&[]), UNLIMITED).unwrap();
+    assert_eq!(changes.inserts, triples(":a :b :c."));
+}
+
+#[test]
+fn errors_identify_the_variable_or_missing_delete() {
+    let error = read("_:p a solid:InsertDeletePatch; solid:inserts { :a :b ?age }.").unwrap_err();
+    let message = error.to_string();
+    assert!(message.contains("?age") && message.contains("solid:where"));
+    let missing = conflict("solid:deletes { :a :b :c }", "").to_string();
+    assert!(missing.contains("solid:deletes") && missing.contains("not present"));
+}
+
+#[test]
+fn a_custom_view_checks_the_whole_delete_and_propagates_errors() {
+    let graph = triples(":a :p :x. :b :p :y.");
+    let present = read("_:p a solid:InsertDeletePatch; solid:deletes { :a :p :x }.").unwrap();
+    let absent = read("_:p a solid:InsertDeletePatch; solid:deletes { :a :p :y }.").unwrap();
+
+    assert_eq!(
+        reads(&present, &graph, 1).0.unwrap().deletes,
+        triples(":a :p :x.")
+    );
+    assert_eq!(
+        reads(&absent, &graph, 1).0,
+        Err(ResolveError::Conflict(Conflict::MissingDelete))
+    );
+    assert_eq!(
+        reads(&present, &graph, 0).0,
+        Err(ResolveError::Graph("limit"))
+    );
+}
+
+#[test]
+fn the_copy_limit_counts_the_whole_term_in_both_templates() {
+    let patch = read(
+        "_:p a solid:InsertDeletePatch; solid:where { :a :p ?v };
+         solid:deletes { :a :p ?v }; solid:inserts { :a :q ?v }.",
+    )
+    .unwrap();
+    for (term, bytes) in [
+        // Three five-byte IRIs per copy.
+        ("<<( <urn:s> <urn:p> <urn:o> )>>", 30),
+        // Each copy includes the rdf:langString IRI, the UTF-8 value and the language tag.
+        ("'é'@fr", 114),
+    ] {
+        let graph = triples(&format!(":a :p {term}."));
+        let view = Triples::new(&graph);
+        let copy = |copied_text| {
+            patch.resolve(
+                &view,
+                Limits {
+                    copied_text,
+                    ..UNLIMITED
+                },
+            )
+        };
+        assert!(
+            matches!(copy(bytes - 1), Err(ResolveError::Limit(_))),
+            "{term}"
+        );
+        let changes = copy(bytes).unwrap();
+        assert_eq!(changes.deletes, graph);
+        assert_eq!(changes.inserts, triples(&format!(":a :q {term}.")));
+    }
+}
+
+#[test]
+fn a_bound_condition_can_rule_out_a_join_within_the_step_limit() {
+    let patch = read(
+        "_:p a solid:InsertDeletePatch;
+         solid:where { ?x :id 1; :likes ?y; :status :open };
+         solid:inserts { ?x :chose ?y }.",
+    )
+    .unwrap();
+    let graph = triples(":a :id 1; :likes :b, :c. :b :status :open. :c :status :open.");
+    // After finding :a, the status check rules it out without reading its likes.
+    assert_eq!(
+        patch.resolve(&Triples::new(&graph), steps(3)),
+        Err(ResolveError::Conflict(Conflict::NoSolution))
+    );
+}

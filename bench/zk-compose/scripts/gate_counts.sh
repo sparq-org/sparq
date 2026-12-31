@@ -1,6 +1,4 @@
 #!/usr/bin/env bash
-# [OPUS-4.8] written while Fable 5 unavailable — re-review when Fable returns.
-#
 # Gate counts for the zk/compose circuit family (bb gates is ground truth,
 # noir-optimisation SKILL §). Compiles every member and emits the
 # `circuit_size` ultra_honk gate count in the sparq_ieee754 JSON convention
@@ -21,7 +19,11 @@
 # hidden_issuer_d4, revoke_unset_d10, and the join + scan-lattice members that
 # the snapshot already gates, so re-baselining never regenerated their numbers.)
 #
-# Usage:  bench/zk-compose/scripts/gate_counts.sh > bench/zk-compose/gate_counts_latest.json
+# Usage:  python3 bench/zk-compose/scripts/gate_files.py --measure
+#
+# That runs this script, takes the counts into the snapshot and rebuilds every file that
+# comes from it. This script alone only prints the counts:
+#   bench/zk-compose/scripts/gate_counts.sh > /tmp/gate_counts.json
 set -euo pipefail
 
 COMPOSE_DIR="$(cd "$(dirname "$0")/../../../zk/compose" && pwd)"

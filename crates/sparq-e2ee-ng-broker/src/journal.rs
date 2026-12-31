@@ -240,6 +240,39 @@ pub(crate) mod tests {
         Ok(())
     }
 
+    /// Or a rewrite comes too often, or never.
+    #[test]
+    fn a_journal_knows_its_length() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("j");
+        let on_disk = || fs::metadata(&path).unwrap().len();
+        let mut j = Journal::read(&path, |_| Ok(())).unwrap();
+        j.rewrite([vec![1; 5], vec![2; 700]].into_iter()).unwrap();
+        assert_eq!([j.len, j.compact_len], [on_disk(); 2]);
+        let before = j.len;
+        j.append(&[3; 40]).unwrap();
+        assert_eq!([j.len, j.compact_len], [on_disk(), before]);
+        drop(j);
+        let j = Journal::read(&path, |_| Ok(())).unwrap();
+        assert_eq!((j.len, j.dropped), (0, 0), "not yet rewritten");
+    }
+
+    /// Twice as long as after the last rewrite, and not for less than a mebibyte.
+    #[test]
+    fn a_journal_is_rewritten_once_it_has_grown_enough() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut j = Journal::read(&dir.path().join("j"), |_| Ok(())).unwrap();
+        for compact in [10, 300_000] {
+            j.rewrite([vec![0; compact]].into_iter()).unwrap();
+            let enough = 2 * j.len + (1 << 20);
+            let left = enough - j.len - HEAD_LEN;
+            j.append(&vec![1; left as usize]).unwrap();
+            assert_eq!((j.len, j.needs_rewrite()), (enough, false));
+            j.append(&[]).unwrap();
+            assert!(j.needs_rewrite());
+        }
+    }
+
     /// After the rename, a crash may still bring back the old file.
     #[cfg(unix)]
     #[test]

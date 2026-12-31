@@ -108,6 +108,7 @@ vc-bridge = [
     "dep:sparq-jsonld",
     "sparq-jsonld/oxrdf",
     "dep:bs58",
+    "dep:base64",
 ]
 
 [dependencies]
@@ -201,6 +202,8 @@ sha2 = { version = "0.10", default-features = false, optional = true }
 serde_json = { version = "1", optional = true }
 sparq-jsonld = { path = "../sparq-jsonld", version = "0.2.1", optional = true, default-features = false }
 bs58 = { version = "0.5", default-features = false, features = ["alloc"], optional = true }
+# The `u` (unpadded base64url) multibase `proofValue` of `bbs-2023` and `ecdsa-sd-2023`.
+base64 = { version = "0.22", default-features = false, features = ["alloc"], optional = true }
 
 # [dev-dependencies] removed: the W3C rdf-canon suite (and its serde_json/sha2
 # deps) moved to `sparq-canon` with the canonicalization surface (sq-0qip).

@@ -369,3 +369,86 @@ test("circularLayout: degenerate sizes are safe (single node centred, zero nodes
   assert.deepEqual(circularLayout(1, 620, 380, 96), [{ x: 310, y: 190 }]);
   assert.deepEqual(circularLayout(0, 620, 380, 96), []);
 });
+
+test("an unbound prototype name never invents a node or edge", () => {
+  const s = { type: "uri", value: "http://example.org/a" };
+  const results = { head: { vars: ["s", "constructor", "o"] }, results: { bindings: [{ s }] } };
+  assert.equal(isGraphShaped(results), false);
+  results.results.bindings.push({ s, o: { type: "bnode", value: "b" } });
+  const graph = deriveGraph(results);
+  assert.deepEqual(graph.nodes.map((node) => node.label), ["ex:a", "_:b"]);
+  assert.deepEqual(graph.edges.map((edge) => edge.label), ["o"]);
+});
+
+test("equivalent RDF terms merge across JSON spellings and nested field order", () => {
+  const s = { type: "uri", value: "urn:a" };
+  const p = { type: "uri", value: "urn:p" };
+  const hi = { type: "literal", value: "hi" };
+  const values = [
+    hi, { ...hi, datatype: XSD + "string" },
+    { ...hi, "xml:lang": "EN" }, { ...hi, "xml:lang": "en" },
+    { type: "triple", value: { subject: s, predicate: p, object: hi } },
+    { type: "triple", value: { object: hi, predicate: p, subject: s } },
+  ];
+  const g = deriveGraph({ head: { vars: ["s", "v"] }, results: { bindings: values.map((v) => ({ s, v })) } });
+  assert.deepEqual(g.edges.map((edge) => edge.count), [2, 2, 2]);
+  assert.equal(g.totalNodes, 4);
+});
+
+test("graph labels distinguish a typed value and a directional label", () => {
+  const s = { type: "uri", value: "urn:a" };
+  const g = deriveGraph({ head: { vars: ["s", "v"] }, results: { bindings: [
+    { s, v: { type: "literal", value: "1", datatype: XSD + "int" } },
+    { s, v: { type: "literal", value: "1", "xml:lang": "ar", "its:dir": "rtl" } },
+  ] } });
+  assert.deepEqual(g.nodes.map((node) => node.label), ["urn:a", '"1"^^xsd:int', '"1"@ar--rtl']);
+});
+
+test("graph labels display blank node names and quotes without serialization", () => {
+  const s = { type: "bnode", value: "odd label" };
+  const v = { type: "literal", value: 'say "hi"', "xml:lang": "en" };
+  const graph = deriveGraph({ head: { vars: ["s", "v"] }, results: { bindings: [{ s, v }] } });
+  assert.deepEqual(graph.nodes.map((node) => node.label), ["_:odd label", '"say "hi""@en']);
+});
+
+test("a dropped middle node does not create a shortcut between admitted nodes", () => {
+  const bindings = Array.from({ length: 24 }, (_, i) => ({ s: { type: "uri", value: "urn:" + i } }));
+  const results = { head: { vars: ["s", "via", "o"] }, results: { bindings } };
+  const [a, b] = bindings;
+  bindings.push({ s: a.s, via: { type: "uri", value: "urn:extra" }, o: b.s });
+  assert.equal(isGraphShaped(results), false);
+  bindings.push({ s: b.s, o: a.s });
+  const graph = deriveGraph(results);
+  assert.equal(graph.nodes.length, 24);
+  assert.deepEqual(graph.nodes[0].vars, ["s", "o"]);
+  assert.deepEqual(graph.edges, [{ source: graph.nodes[1].id, target: graph.nodes[0].id, label: "o", count: 1 }]);
+});
+
+test("a triple term and literal alone do not provide a URI or blank node for the graph", () => {
+  const subject = { type: "uri", value: "urn:s" };
+  const predicate = { type: "uri", value: "urn:p" };
+  const object = { type: "literal", value: "x" };
+  const triple = { type: "triple", value: { subject, predicate, object } };
+  const results = { head: { vars: ["triple", "object"] }, results: { bindings: [{ triple, object }] } };
+  assert.equal(isGraphShaped(results), false);
+  assert.equal(deriveGraph(results), null);
+});
+
+test("a resource beyond the node limit cannot turn a literal table into a graph", () => {
+  const bindings = Array.from({ length: 23 }, (_, i) => ({
+    s: { type: "literal", value: "label" }, v: { type: "literal", value: String(i) },
+  }));
+  const results = { head: { vars: ["s", "v"] }, results: { bindings } };
+  bindings.push({ s: { type: "bnode", value: "label" }, v: bindings[1].v });
+  assert.equal(isGraphShaped(results), false);
+  bindings.shift();
+  assert.equal(isGraphShaped(results), true);
+  assert.equal(deriveGraph(results).truncated, false);
+});
+
+test("circular layout proceeds clockwise and respects the smaller axis and margin", () => {
+  const points = circularLayout(4, 100, 200, 10);
+  assert.deepEqual(points.map(({ x, y }) => [Math.round(x), Math.round(y)]),
+    [[50, 60], [90, 100], [50, 140], [10, 100]]);
+  assert.deepEqual(circularLayout(2, 10, 10, 15), [{ x: 5, y: 5 }, { x: 5, y: 5 }]);
+});

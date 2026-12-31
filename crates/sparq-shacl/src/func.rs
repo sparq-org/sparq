@@ -408,7 +408,7 @@ fn inline_or_named_shape(model: &ShapesModel, shape_term: &Term) -> Option<usize
 }
 
 fn bool_op(g: &GraphView, node: &Term, local: &str) -> bool {
-    matches!(op_object(g, node, local), Some(Term::Literal(l)) if parse_bool(l.value()) == Some(true))
+    matches!(op_object(g, node, local), Some(Term::Literal(l)) if is_true_lexical(l.value()))
 }
 
 fn int_op(g: &GraphView, node: &Term, local: &str) -> Option<i64> {
@@ -420,18 +420,15 @@ fn int_op(g: &GraphView, node: &Term, local: &str) -> Option<i64> {
 
 /// Parses a custom `sh:SPARQLFunction` application `[ <funcIRI> ( args… ) ]`.
 fn parse_custom_function(g: &GraphView, model: &ShapesModel, node: &Term) -> Option<Func> {
-    // The function IRI is the lone predicate of the expression node whose object
-    // is a SHACL list (or rdf:nil) of argument expressions.
+    // The object of the function IRI is a SHACL list (or rdf:nil) of argument expressions.
     for (pred, obj) in g.predicate_objects(node) {
         let Term::NamedNode(fn_iri) = &pred else {
             continue;
         };
-        // Skip the SHACL/shnex namespaces — those are operator predicates, not
-        // function IRIs (already handled above; reaching here means unsupported).
-        if fn_iri.as_str().starts_with(SHNEX) || fn_iri.as_str().starts_with(&sh("")) {
+        // The node can have other predicates, such as a comment.
+        let Some((select, params)) = sparql_function_decl(g, fn_iri) else {
             continue;
-        }
-        let (select, params) = sparql_function_decl(g, fn_iri)?;
+        };
         let args = parse_list(g, model, &obj).unwrap_or_default();
         // Argument count must match the declared parameter order.
         if args.len() != params.len() {
@@ -793,15 +790,11 @@ fn is_true_set(set: &[Term]) -> bool {
 
 fn is_true(t: &Term) -> bool {
     matches!(t, Term::Literal(l)
-        if l.datatype().as_str() == format!("{XSD}boolean") && parse_bool(l.value()) == Some(true))
+        if l.datatype().as_str() == format!("{XSD}boolean") && is_true_lexical(l.value()))
 }
 
-fn parse_bool(v: &str) -> Option<bool> {
-    match v.trim() {
-        "true" | "1" => Some(true),
-        "false" | "0" => Some(false),
-        _ => None,
-    }
+fn is_true_lexical(v: &str) -> bool {
+    matches!(v.trim(), "true" | "1")
 }
 
 /// Whether a term is a well-formed XSD numeric, independent of arithmetic capacity.

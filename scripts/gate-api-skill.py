@@ -55,7 +55,7 @@
 # --labels-file; locally/in tests it is injected. (The reactive engine is
 # orthogonal — it runs post-merge and is not a blocker.)
 #
-# DIFF SOURCE: git diff --name-only origin/<base>...HEAD (CI), or a fixture file
+# DIFF SOURCE: git diff --name-status origin/<base>...HEAD (CI), or a fixture file
 # (--changed-files, one path per line, optionally status-prefixed) for tests.
 # To evaluate the `pub` heuristic for a changed crate src file we read the unified
 # diff (git diff origin/<base>...HEAD -- <file>) for NET added/removed `pub `-item
@@ -80,6 +80,7 @@ import os
 import re
 import subprocess
 import sys
+import tomllib
 from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
@@ -130,7 +131,12 @@ def parse_paths(lines: list[str]) -> list[str]:
             continue
         m = _STATUS_RE.match(line)
         if m:
-            paths.append(m.group(2).split("\t")[-1])
+            status = m.group(1)
+            names = m.group(2).split("\t")
+            if status in ("R", "D") and _CRATE_SRC_RE.match(names[0]):
+                paths.append(names[0])
+            if status != "D":
+                paths.append(names[-1])
         else:
             paths.append(line)
     return paths
@@ -152,7 +158,7 @@ def git_changed(base: str) -> list[str]:
     ref = _normalize_base(base)
     try:
         out = subprocess.run(
-            ["git", "diff", "--name-only", f"{ref}...HEAD"],
+            ["git", "diff", "--name-status", "-z", "--no-renames", f"{ref}...HEAD"],
             cwd=REPO_ROOT,
             capture_output=True,
             text=True,
@@ -161,18 +167,27 @@ def git_changed(base: str) -> list[str]:
     except subprocess.CalledProcessError as e:  # pragma: no cover - CI-only
         sys.stderr.write(f"error: git diff failed: {e.stderr}\n")
         sys.exit(2)
-    return parse_paths(out.splitlines())
+    fields = out.split("\0")[:-1]
+    return [path for status, path in zip(fields[::2], fields[1::2], strict=True)
+            if status != "D" or _CRATE_SRC_RE.match(path)]
 
 
-def crate_is_published(crate: str) -> bool:
+def crate_is_published(crate: str, *, committed: bool = False) -> bool:
     """True iff crates/<crate>/Cargo.toml does NOT declare `publish = false`."""
     cargo = REPO_ROOT / "crates" / crate / "Cargo.toml"
-    try:
-        text = cargo.read_text(encoding="utf-8")
-    except OSError:
-        # Unknown crate manifest — treat as published (strict default).
-        return True
-    return re.search(r"^\s*publish\s*=\s*false\b", text, re.MULTILINE) is None
+    if committed:
+        manifest = cargo.relative_to(REPO_ROOT).as_posix()
+        result = subprocess.run(["git", "show", f"HEAD:{manifest}"], cwd=REPO_ROOT,
+                                capture_output=True, text=True)
+        if result.returncode:
+            return True  # A removed or unknown crate defaults to published.
+        text = result.stdout
+    else:
+        try:
+            text = cargo.read_text(encoding="utf-8")
+        except OSError:
+            return True
+    return tomllib.loads(text).get("package", {}).get("publish") is not False
 
 
 # The PUBLIC-ITEM signature pattern + the diff scanner now live in the
@@ -189,19 +204,19 @@ def pub_diff_lines(path: str, base: str) -> tuple[list[str], list[str]]:
     Each returned string is the diff line with its leading +/- marker stripped and
     surrounding whitespace normalised, so an identical signature that is both added
     and removed (a pure relocation) compares equal across the two lists. Reads the
-    per-file unified diff from git; on any error returns ([], []) — conservative,
-    never a CI-only crash."""
+    per-file unified diff from git. An unreadable diff is an input error."""
     ref = _normalize_base(base)
     try:
         out = subprocess.run(
-            ["git", "diff", f"{ref}...HEAD", "--", path],
+            ["git", "--literal-pathspecs", "diff", f"{ref}...HEAD", "--", path],
             cwd=REPO_ROOT,
             capture_output=True,
             text=True,
             check=True,
         ).stdout
-    except subprocess.CalledProcessError:  # pragma: no cover - CI-only
-        return [], []
+    except subprocess.CalledProcessError as error:
+        sys.stderr.write(f"error: git diff failed for {path}: {error.stderr}\n")
+        sys.exit(2)
     return _scan_pub_diff(out.splitlines())
 
 
@@ -223,6 +238,7 @@ def public_surface_changes(
     base: str,
     *,
     pub_overrides: dict[str, bool] | None = None,
+    committed: bool = False,
 ) -> list[str]:
     """Return the changed paths that constitute a public-surface change.
 
@@ -239,7 +255,7 @@ def public_surface_changes(
         if not m:
             continue
         crate = m.group(1)
-        if not crate_is_published(crate):
+        if not crate_is_published(crate, committed=committed):
             continue
         is_pub = pub_overrides.get(p)
         if is_pub is None:
@@ -250,7 +266,7 @@ def public_surface_changes(
 
 
 def skill_touched(changed: list[str]) -> bool:
-    return any(p.startswith(SKILL_PREFIX) and p.endswith(SKILL_SUFFIX) for p in changed)
+    return any(p.startswith(SKILL_PREFIX) and p.endswith("/" + SKILL_SUFFIX) for p in changed)
 
 
 def evaluate(
@@ -259,12 +275,13 @@ def evaluate(
     base: str,
     *,
     pub_overrides: dict[str, bool] | None = None,
+    committed: bool = False,
 ) -> tuple[bool, list[str]]:
     """Return (ok, surface_hits). ok=True means the gate PASSES.
 
     PASS when: no public surface changed; OR a SKILL.md was touched; OR the
     `skill-not-needed` escape-hatch label is present."""
-    hits = public_surface_changes(changed, base, pub_overrides=pub_overrides)
+    hits = public_surface_changes(changed, base, pub_overrides=pub_overrides, committed=committed)
     if not hits:
         return True, []
     if skill_touched(changed):
@@ -308,7 +325,7 @@ def main(argv: list[str] | None = None) -> int:
             if ln.strip()
         ]
 
-    ok, hits = evaluate(changed, labels, args.base)
+    ok, hits = evaluate(changed, labels, args.base, committed=not args.changed_files)
 
     if ok:
         if hits:

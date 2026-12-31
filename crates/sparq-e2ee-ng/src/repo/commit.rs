@@ -690,9 +690,14 @@ mod tests {
         assert!(check_sealed(sealed(512, 1)).is_err());
         // Leaves that just do not fit the class below 1 MiB.
         let chunk = (1 << 18) - 3;
-        let seven = sealed(7 * chunk, chunk);
+        let mut seven = sealed(7 * chunk, chunk);
         assert_eq!(seven.padded_len(), (7 << 20) + 1024);
-        assert!(check_sealed(seven).is_ok());
+        assert!(check_sealed(seven.clone()).is_ok());
         assert!(check_sealed(sealed(8 * chunk, chunk)).is_err());
+        // To the octet, which no padding class gives.
+        seven.blocks[0].pad_class = 1 << 20;
+        assert!(check_sealed(seven.clone()).is_ok());
+        seven.blocks[0].pad_class += 1;
+        assert!(check_sealed(seven).is_err());
     }
 }
