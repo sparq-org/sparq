@@ -785,10 +785,86 @@ mod tests {
     }
 
     #[test]
+    fn a_limit_is_told_from_a_syntax_error() {
+        let imports = check_untrusted_jsonld(br#"{"@context":{"@import":"http://e/"}}"#).unwrap_err();
+        assert!(is_limit(&imports.message));
+        let syntax = check_untrusted_jsonld(br#"{"@context":{]"#).unwrap_err();
+        assert!(!is_limit(&syntax.message));
+        assert_eq!(syntax.position, 13);
+    }
+
+    #[test]
+    fn the_cost_of_a_document_is_its_nesting_and_its_chain() {
+        let document = "\u{feff}{\"@context\":{\"a\":\"b:x\",\"b\":\"c:x\",\"c\":\"http://e/\"},\"a\":[[1]]}";
+        let cost = check_untrusted_jsonld(document.as_bytes()).unwrap();
+        assert_eq!(cost, RecursionCost { nesting: 3, term_chain: 3 });
+        assert_eq!(RecursionCost { nesting: 5, ..cost }.total(), 8);
+    }
+
+    #[test]
+    fn statements_may_have_as_much_text_as_the_limit() {
+        let text = |over: usize| "x".repeat(expansion_limit(9) + STATEMENT + over);
+        let ends = |statement: String| {
+            let mut left = limited(9, [Ok::<_, String>(statement)]);
+            (left.next().unwrap(), left.next())
+        };
+        assert_eq!(ends(text(0)), (Ok(text(0)), None));
+        assert_eq!(ends(text(1)), (Err(EXPANDS_TOO_FAR.to_owned()), None));
+    }
+
+    #[test]
+    fn keys_are_compared_after_every_escape() {
+        for (escape, code) in [
+            (r#"\""#, "0022"),
+            (r"\\", "005c"),
+            (r"\/", "002f"),
+            (r"\b", "0008"),
+            (r"\f", "000C"),
+            (r"\n", "000a"),
+            (r"\r", "000D"),
+            (r"\t", "0009"),
+        ] {
+            let twice = format!(r#"{{"x{escape}y":1,"x\u{code}y":2}}"#);
+            assert_eq!(check_unique_keys(twice.as_bytes()).unwrap_err().message, REPEATED_KEY, "{twice}");
+            let once = format!(r#"{{"x{escape}y":1,"xy":2,"x{escape}":3}}"#);
+            assert_eq!(check_unique_keys(once.as_bytes()), Ok(()), "{once}");
+        }
+    }
+
+    #[test]
+    fn a_path_counts_every_member_of_a_cycle_on_it() {
+        // 0 leads to a cycle of 1 and 2, which leads to 3.
+        let edges = [vec![1], vec![2], vec![1, 3], vec![]];
+        assert_eq!(longest_paths(&edges, &[7, 2, 3, 5], 1), [17, 10, 10, 5]);
+        assert_eq!(longest_paths(&edges, &[7, 2, 3, 5], 2), [22, 15, 15, 5]);
+        // The same with the cycle first.
+        let edges = [vec![1], vec![0, 2], vec![], vec![1]];
+        assert_eq!(longest_paths(&edges, &[2, 3, 5, 7], 1), [10, 10, 5, 17]);
+    }
+
+    #[test]
+    fn a_keyword_is_an_at_sign_and_letters() {
+        for (value, expected) in [
+            ("@id", true),
+            ("@x", true),
+            ("@", false),
+            ("", false),
+            ("id", false),
+            ("i@", false),
+            ("@id1", false),
+            ("@id:x", false),
+            ("@@id", false),
+        ] {
+            assert_eq!(is_keyword(value), expected, "{value}");
+        }
+    }
+
+    #[test]
     fn a_unicode_escape_has_four_hex_digits() {
         assert_eq!(check_unique_keys(br#"{"\u0061":1,"b":2}"#), Ok(()));
         assert!(check_unique_keys(br#"{"\u+061":1,"b":2}"#).is_err());
         assert!(check_untrusted_jsonld(br#"{"@\u+063ontext":{}}"#).is_err());
+        assert_eq!(check_unique_keys(br#"["\q"]"#).unwrap_err().position, 3);
     }
 
     #[test]

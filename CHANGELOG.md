@@ -21,6 +21,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - `expand_context` with `"@propagate": false` no longer hides the document's own `@context` from
     the nodes in its top-level `@graph` in conversions to RDF that read a text directly.
   - An escape such as `\u+041` in a JSON string is an error.
+- **sparq-jsonld:** `from_rdf` with `rdfDirection: compound-literal` takes time in proportion to the number of
+  such literals, not to its square. (#2625)
 
 ## [0.2.0] - 2026-12-30
 

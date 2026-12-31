@@ -280,6 +280,18 @@ mod tests {
     }
 
     #[test]
+    fn fs_loader_names_the_media_type_of_each_kind_of_file() {
+        let media = |name: &str| FsLoader::content_type_for(std::path::Path::new(name));
+        assert_eq!(media("a.b/c.jsonld").as_deref(), Some("application/ld+json"));
+        assert_eq!(media("c.json").as_deref(), Some("application/json"));
+        assert_eq!(media("c.html").as_deref(), Some("text/html"));
+        assert_eq!(media("c.htm").as_deref(), Some("text/html"));
+        for other in ["json", "c.txt", "c.json/d"] {
+            assert_eq!(media(other), None, "{other}");
+        }
+    }
+
+    #[test]
     fn fs_loader_rejects_parent_dir_escape() {
         let dir = std::env::temp_dir();
         let loader = FsLoader::new().map_prefix("https://vocab.example/", &dir);

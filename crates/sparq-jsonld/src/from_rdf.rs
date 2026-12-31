@@ -326,7 +326,9 @@ enum RefState {
 /// `rdf:type`, so a cell that also names a graph or serves as a type would be consumed
 /// and that use lost; the W3C suite has no such case.
 fn mark_shared(referenced_once: &mut FxMap<String, RefState>, id: &str) {
-    if id.starts_with("_:") && !matches!(referenced_once.get(id), Some(RefState::Shared)) {
+    if let Some(state) = referenced_once.get_mut(id) {
+        *state = RefState::Shared;
+    } else if id.starts_with("_:") {
         referenced_once.insert(id.to_string(), RefState::Shared);
     }
 }
@@ -415,10 +417,7 @@ pub fn from_rdf(dataset: &[RdfQuad], options: &FromRdfOptions) -> Result<Json, J
         // its subject as a compound-literal blank node.
         if options.rdf_direction == RdfDirection::CompoundLiteral && predicate_id == RDF_DIRECTION
         {
-            let subs = entry_mut(&mut compound_subjects, &graph_key);
-            if !subs.iter().any(|s| *s == subject_id) {
-                subs.push(subject_id.to_string());
-            }
+            entry_mut(&mut compound_subjects, &graph_key).push(subject_id.to_string());
         }
 
         let graph = entry_mut(&mut graphs, &graph_key);
@@ -830,7 +829,6 @@ fn rdf_to_object(term: &RdfTerm, options: &FromRdfOptions) -> Result<Json, JsonL
     }
     if options.use_native_types {
         match dt {
-            XSD_STRING => {}
             XSD_BOOLEAN => {
                 // The xsd:boolean lexical space is {true, false, 1, 0}; anything
                 // else honestly stays a typed string (fromRdf/0027).
@@ -904,53 +902,11 @@ fn canonical_integer(lexical: &str) -> Option<String> {
 /// Convert a valid, *finite* `xsd:double` lexical form to a JSON number token;
 /// `None` for INF/NaN and for overflowing forms like `0.1e999999999999999`
 /// (fromRdf/0027: those honestly stay typed strings — JSON has no non-finite
-/// numbers), and for anything outside the xsd:double lexical space.
+/// numbers), and for anything outside the xsd:double lexical space, whose finite forms
+/// are what `f64` parses.
 fn native_double(lexical: &str) -> Option<String> {
-    if !valid_xsd_double(lexical) {
-        return None;
-    }
     let f: f64 = lexical.parse().ok()?;
-    if !f.is_finite() {
-        return None;
-    }
-    Some(format!("{}", f))
-}
-
-/// The finite `xsd:double` lexical grammar (sign? (digits ('.' digits*)? | '.'
-/// digits+) exponent?). INF/NaN deliberately excluded (see [`native_double`]).
-fn valid_xsd_double(lexical: &str) -> bool {
-    let s = lexical.as_bytes();
-    let mut i = 0;
-    if matches!(s.first(), Some(b'+') | Some(b'-')) {
-        i += 1;
-    }
-    let int_digits = count_digits(s, i);
-    i += int_digits;
-    let mut frac_digits = 0;
-    if s.get(i) == Some(&b'.') {
-        i += 1;
-        frac_digits = count_digits(s, i);
-        i += frac_digits;
-    }
-    if int_digits == 0 && frac_digits == 0 {
-        return false;
-    }
-    if matches!(s.get(i), Some(b'e') | Some(b'E')) {
-        i += 1;
-        if matches!(s.get(i), Some(b'+') | Some(b'-')) {
-            i += 1;
-        }
-        let exp_digits = count_digits(s, i);
-        if exp_digits == 0 {
-            return false;
-        }
-        i += exp_digits;
-    }
-    i == s.len()
-}
-
-fn count_digits(s: &[u8], from: usize) -> usize {
-    s[from..].iter().take_while(|b| b.is_ascii_digit()).count()
+    f.is_finite().then(|| f.to_string())
 }
 
 /// BCP47 *well-formedness* (the language-tag shape check the spec requires for a

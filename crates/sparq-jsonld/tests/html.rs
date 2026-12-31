@@ -28,6 +28,25 @@ fn extract(text: &str, fragment: &str, all: bool) -> Result<Json, JsonLdError> {
         },
     )
 }
+/// The values of `https://ex/p` in all scripts of a page, in document order.
+fn values(text: &str) -> Vec<String> {
+    let Json::Arr(nodes) = extract(text, "", true).unwrap() else {
+        panic!("array")
+    };
+    let value = |node: &Json| match node.get("https://ex/p") {
+        Some(Json::Arr(values)) => values[0]
+            .get("@value")
+            .and_then(Json::as_str)
+            .map(Into::into),
+        _ => None,
+    };
+    nodes.iter().map(|node| value(node).unwrap()).collect()
+}
+fn xhtml(text: &str, fragment: &str) -> Result<Json, JsonLdError> {
+    let document = Json::Str(format!("https://request.example/doc{fragment}"));
+    let media = "application/xhtml+xml";
+    expand(&document, &JsonLdOptions::default(), &Html { text, media })
+}
 fn node(value: &str) -> Json {
     Json::parse(&format!(r#"[{{"https://ex/p":[{{"@value":{value}}}]}}]"#)).unwrap()
 }
@@ -205,27 +224,11 @@ fn a_context_comes_from_the_script_with_its_profile() {
 #[test]
 fn xhtml_uses_xml_cdata_entities_and_namespaces() {
     let text = r#"<html xmlns="http://www.w3.org/1999/xhtml"><head><script type="application/ld+json"><![CDATA[{"https://ex/p":"<value>"}]]></script></head></html>"#;
-    let output = expand(
-        &Json::Str("https://request.example/doc".into()),
-        &JsonLdOptions::default(),
-        &Html {
-            text,
-            media: "application/xhtml+xml",
-        },
-    )
-    .unwrap();
+    let output = xhtml(text, "").unwrap();
     assert_eq!(output, node(r#""<value>""#));
     let text =
         r#"<html><script type="application/ld+json">{"https://ex/p":"&amp;"}</script></html>"#;
-    let output = expand(
-        &Json::Str("https://request.example/doc".into()),
-        &JsonLdOptions::default(),
-        &Html {
-            text,
-            media: "application/xhtml+xml",
-        },
-    )
-    .unwrap();
+    let output = xhtml(text, "").unwrap();
     assert_eq!(output, node(r#""&""#));
 }
 
@@ -257,14 +260,78 @@ fn foreign_script_elements_are_not_html_script_elements() {
 #[test]
 fn xhtml_fragment_lookup_keeps_foreign_elements_in_document_order() {
     let text = r#"<html xmlns="http://www.w3.org/1999/xhtml"><svg xmlns="http://www.w3.org/2000/svg"><g id="x"/></svg><script id="x" type="application/ld+json">{"https://ex/p":"v"}</script></html>"#;
-    let error = expand(
-        &Json::Str("https://request.example/doc#x".into()),
-        &JsonLdOptions::default(),
-        &Html {
-            text,
-            media: "application/xhtml+xml",
-        },
-    )
-    .unwrap_err();
+    let error = xhtml(text, "#x").unwrap_err();
+    assert_eq!(error.code(), E::LoadingDocumentFailed);
+}
+
+#[test]
+fn scripts_and_ids_are_in_the_order_of_the_parsed_page() {
+    let script = |attributes: &str, value: &str| {
+        format!(
+            r#"<script type="application/ld+json"{attributes}>{{"https://ex/p":"{value}"}}</script>"#
+        )
+    };
+    let (a, b, c) = (script("", "a"), script("", "b"), script("", "c"));
+    for (text, expected) in [
+        // What may not stand in a table is moved in front of it.
+        (
+            format!("<table>{a}<p>{b}</p><td>{c}</table>"),
+            vec!["b", "a", "c"],
+        ),
+        // Wrongly nested elements are moved, not copied.
+        (format!("<b><p>{a}</b>{b}</p>{c}"), vec!["a", "b", "c"]),
+        (format!("<a><div>{a}<a>{b}</div>{c}"), vec!["a", "b", "c"]),
+        // The end of an outer element also ends those of SVG inside it.
+        (format!("<font><svg><g></font>{a}"), vec!["a"]),
+        // Only one kind of annotation in MathML holds HTML.
+        (
+            format!("<math><annotation-xml encoding='text/html'>{a}</annotation-xml></math>{b}"),
+            vec!["a", "b"],
+        ),
+        (
+            format!("<math><annotation-xml encoding='text/xml'>{a}</annotation-xml></math>{b}"),
+            vec!["b"],
+        ),
+        // A frameset takes the place of the body.
+        (
+            format!("<head>{a}</head><p>{b}</p><frameset></frameset>"),
+            vec!["a"],
+        ),
+    ] {
+        assert_eq!(values(&text), expected, "{text}");
+    }
+    let named = script(" id='x'", "a");
+    // An id counts where its element ends up, and a second `html` tag adds what the first one lacks.
+    for text in [
+        format!("<table>{named}<p id='x'></table>"),
+        format!("{named}<html id='x'>"),
+        format!("<html lang='en'>{named}<html id='x'>"),
+    ] {
+        let error = extract(&text, "#x", false).unwrap_err();
+        assert_eq!(error.code(), E::LoadingDocumentFailed, "{text}");
+    }
+    let text = format!("<html id='y'>{named}<html id='x'>");
+    assert_eq!(extract(&text, "#x", false).unwrap(), node(r#""a""#));
+}
+
+#[test]
+fn xhtml_has_the_same_rules_for_bases_fragments_and_nested_elements() {
+    let text = r#"<html xmlns="http://www.w3.org/1999/xhtml" xmlns:x="urn:x"><head>
+        <link href="https://ignored.example/link/"/><x:base href="https://ignored.example/x/"/>
+        <base target="_top"/><base href="../base/"/><base href="https://ignored.example/"/>
+        <x:script type="application/ld+json">not HTML</x:script>
+        <script type="application/ld+json">{"@id":"a","https://ex/p":1}</script> no JSON
+        <script id="b" type="application/ld+json"><i>{"@id":"b",</i>"https://ex/p":2}</script>
+        </head></html>"#;
+    for (fragment, name, value) in [("", "a", 1), ("#b", "b", 2)] {
+        let expected = format!(
+            r#"[{{"@id":"https://final.example/base/{name}","https://ex/p":[{{"@value":{value}}}]}}]"#
+        );
+        assert_eq!(
+            xhtml(text, fragment).unwrap(),
+            Json::parse(&expected).unwrap()
+        );
+    }
+    let error = xhtml(text, "#c").unwrap_err();
     assert_eq!(error.code(), E::LoadingDocumentFailed);
 }
