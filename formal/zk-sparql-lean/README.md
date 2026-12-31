@@ -83,3 +83,20 @@ with `#print axioms` (names prefixed by `Sparql.`).
 | --- | --- |
 | `Network.sound` | `[propext, Quot.sound]` |
 | `match_iff`, `indexed_iff`, `pair_iff`, `graphScan_iff`, `Unary.check_iff`, `Binary.check_iff`, `key_filter_iff`, `absence`, `composition`, `ask_composition`, `optional_filter`, `optional_exists`, `Query.lowering`, `Query.checked_answer` | `[propext, Classical.choice, Quot.sound]` |
+
+### Opt-in source correspondence
+
+After `lake build`, run `python3 correspondence.py` here with Python 3.10+
+and the pinned Lean toolchain. The script inserts selected expressions from
+`zk/noir-query/core/src` into temporary Lean files and checks the proofs
+with warnings treated as errors. This keeps the standard build independent
+of Python and avoids maintaining a second copy of the comparison dispatch.
+
+`Date.lean.in` checks the five numeric opcodes, operand directions and
+inclusive bounds from `expr_compare.nr` against natural order for all pairs
+of 64-bit keys. Assume the same temporal tag and class, valid bound inputs,
+no error or capacity refusal and ordinary unsigned ordering of bounded fields.
+This starts after key construction. It does not verify lexical conversion,
+timezone normalization, class selection, error handling or the Noir compiler.
+The narrow text translator assumes the current source syntax and control
+flow. Review its matches when editing the circuit. Research grade, unaudited.
