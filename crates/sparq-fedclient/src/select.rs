@@ -1,11 +1,11 @@
 //! Lower a single SELECT basic graph pattern to the planner and pushdown models.
 //! No request is issued here: [`Select::stream`] sends the requests.
 
-use crate::planner::render_pattern_clause;
-use crate::pushdown::expression_vars;
+use crate::planner::{pattern_vars, render_pattern_clause};
+use crate::pushdown::{expression_vars, push_group_in, Scope};
 use crate::{
-    exclusive_groups, lower_leaf, push_group, Capability, ExclusiveGroup, Filter, FilterClass,
-    Interface, OrderKey, PushedGroup,
+    exclusive_groups, group_vars, lower_leaf, Capability, ExclusiveGroup, Filter,
+    FilterClass, Interface, OrderKey, PushedGroup,
 };
 use spargebra::algebra::{Expression as E, GraphPattern as G, OrderExpression};
 use spargebra::term::{NamedNodePattern, TermPattern};
@@ -17,6 +17,7 @@ use sparq_fedplan::{
 use std::collections::HashMap;
 
 /// A SELECT with one BGP. FILTER indices in requests refer to `filters` in this order.
+#[derive(Clone)]
 pub struct Select {
     /// The user's projected variables, without the leading question marks.
     pub projection: Vec<String>,
@@ -29,7 +30,11 @@ pub struct Select {
     order: Vec<OrderKey>,
     order_vars: Vec<String>,
     local_order: bool,
-    limit: Option<u64>,
+    pub(crate) limit: Option<u64>,
+    /// Whether only different solutions are of interest, as after a DISTINCT.
+    pub(crate) distinct: bool,
+    /// The graphs that the patterns read.
+    pub(crate) scope: Scope,
 }
 
 /// An exclusive group, a single fragment, or one branch of a multi-source leaf.
@@ -150,6 +155,8 @@ impl Select {
             order_vars,
             local_order,
             limit,
+            distinct: false,
+            scope: Scope::default(),
         })
     }
 
@@ -184,10 +191,20 @@ impl Select {
         selection
     }
 
-    /// Plan the requests for this selection. Only one group covering the full BGP can
-    /// safely take a final LIMIT. Other groups must return the keys needed to join locally.
+    /// Plan the requests for this selection. Only requests for all patterns can safely take a
+    /// final LIMIT. Others must return the keys needed to join locally.
     pub fn requests(
         &self,
+        selection: &[PatternSources],
+        caps: &[Capability],
+    ) -> Result<Vec<Request>, String> {
+        self.requests_beside(None, selection, caps)
+    }
+
+    /// The same if the source `own` has the triples with blank nodes of all others.
+    pub(crate) fn requests_beside(
+        &self,
+        own: Option<usize>,
         selection: &[PatternSources],
         caps: &[Capability],
     ) -> Result<Vec<Request>, String> {
@@ -208,61 +225,177 @@ impl Select {
                         source: group.source,
                         patterns: vec![pattern],
                     };
-                    requests.push(self.push(leaf, cap)?);
+                    requests.push(self.exclusive(leaf, own, cap)?);
                 }
             } else {
-                requests.push(self.push(group, cap)?);
+                requests.push(self.exclusive(group, own, cap)?);
             }
         }
         for ps in selection.iter().filter(|p| p.candidates.len() > 1) {
-            let pattern = self.bgp.patterns.get(ps.pattern).ok_or("Missing pattern")?;
-            let sub = lower_leaf(pattern).map_err(|e| e.to_string())?;
-            for candidate in &ps.candidates {
-                requests.push(Request {
-                    group: ExclusiveGroup {
-                        source: candidate.source,
-                        patterns: vec![ps.pattern],
-                    },
-                    exclusive: false,
-                    pushed: PushedGroup {
-                        sub: sub.clone(),
-                        pushed_filters: vec![],
-                        local_filters: (0..self.filters.len()).collect(),
-                    },
-                });
-            }
+            let own = own.filter(|own| ps.candidates.iter().any(|c| c.source == *own));
+            // All sources have to answer with the same variables.
+            let all = self.share(ps, own, caps, false)?;
+            let same = all.iter().all(|r| r.pushed.sub.project == all[0].pushed.sub.project);
+            requests.extend(if same { all } else { self.share(ps, own, caps, true)? });
         }
         Ok(requests)
     }
 
-    fn push(&self, group: ExclusiveGroup, cap: &Capability) -> Result<Request, String> {
+    fn exclusive(
+        &self,
+        group: ExclusiveGroup,
+        own: Option<usize>,
+        cap: &Capability,
+    ) -> Result<Request, String> {
         let whole = group.patterns.len() == self.bgp.len();
         let modifiers = whole && !self.local_order && cap.order_limit;
+        let output = self.output(&group.patterns, modifiers);
+        self.push(group, own, cap, &output, &self.filters, modifiers)
+    }
+
+    /// The requests for a pattern that several sources can have triples for. Their solutions
+    /// are compared, because a triple of several sources counts once. So they need all
+    /// variables of the pattern, except if only different solutions are of interest.
+    fn share(
+        &self,
+        ps: &PatternSources,
+        own: Option<usize>,
+        caps: &[Capability],
+        all: bool,
+    ) -> Result<Vec<Request>, String> {
+        let pattern = self.bgp.patterns.get(ps.pattern).ok_or("Missing pattern")?;
+        let mut requests = Vec::new();
+        for candidate in &ps.candidates {
+            let group = ExclusiveGroup {
+                source: candidate.source,
+                patterns: vec![ps.pattern],
+            };
+            let cap = &caps[candidate.source];
+            let fragment = matches!(cap.interface, Interface::BrTpf | Interface::Tpf);
+            let vars = self.scope.and(pattern_vars(pattern));
+            let plain = self.scope.graph.is_none() && self.scope.from.is_empty();
+            requests.push(if fragment || vars.is_empty() && plain {
+                let pushed = PushedGroup {
+                    sub: lower_leaf(pattern).map_err(|e| e.to_string())?,
+                    pushed_filters: vec![],
+                    local_filters: (0..self.filters.len()).collect(),
+                };
+                Request {
+                    group,
+                    exclusive: false,
+                    pushed,
+                }
+            } else {
+                let named = own.is_some_and(|own| own != candidate.source);
+                let mut filters = self.filters.clone();
+                let source = candidate.source;
+                filters.extend(named.then(|| not_blank(pattern, &self.scope, source)).flatten());
+                let mut output = self.output(&group.patterns, false);
+                if all || !self.distinct {
+                    output.extend(vars);
+                }
+                // The first solutions of each source, after which the first of all are known.
+                // With DISTINCT, that takes solutions that differ in the projected variables.
+                let shown = |v: &String| self.projection.contains(v);
+                let first = self.bgp.len() == 1
+                    && !self.local_order
+                    && cap.order_limit
+                    && self.limit.is_some()
+                    && (!self.distinct || output.iter().all(shown));
+                let mut request = self.push(group, own, cap, &output, &filters, first)?;
+                request.exclusive = false;
+                let ours = |i: &usize| *i < self.filters.len();
+                request.pushed.pushed_filters.retain(ours);
+                request.pushed.local_filters.retain(ours);
+                request
+            });
+        }
+        Ok(requests)
+    }
+
+    /// The variables that a request for these patterns has to return. A source that also
+    /// applies ORDER BY can keep the variables for it.
+    fn output(&self, patterns: &[usize], ordered: bool) -> Vec<String> {
         let mut output = self.projection.clone();
-        if !modifiers {
+        if !ordered {
             output.extend_from_slice(&self.order_vars);
         }
         for (i, tp) in self.bgp.patterns.iter().enumerate() {
-            if !group.patterns.contains(&i) {
+            if !patterns.contains(&i) {
+                output = self.scope.and(output);
                 output.extend(tp.vars().into_iter().map(|v| v.0.clone()));
             }
         }
-        let pushed = push_group(
+        output
+    }
+
+    fn push(
+        &self,
+        group: ExclusiveGroup,
+        own: Option<usize>,
+        cap: &Capability,
+        output: &[String],
+        filters: &[Filter],
+        modifiers: bool,
+    ) -> Result<Request, String> {
+        let mut scope = self.scope.clone();
+        if own == Some(group.source) {
+            // It has nothing but the triples of these graphs.
+            scope.from.clear();
+        }
+        let mut pushed = push_group_in(
+            &scope,
             &group,
             &self.bgp,
             cap,
-            &output,
-            &self.filters,
+            output,
+            filters,
             if modifiers { &self.order } else { &[] },
             if modifiers { self.limit } else { None },
         )
         .ok_or("Cannot render this group as a SPARQL request")?;
+        let sub = &mut pushed.sub;
+        if self.distinct && sub.project.len() < scope.and(group_vars(&group, &self.bgp)).len() {
+            sub.sparql = sub.sparql.replacen("SELECT", "SELECT DISTINCT", 1);
+        }
         Ok(Request {
             group,
             exclusive: true,
             pushed,
         })
     }
+}
+
+/// These conditions as one, which is not nested deeply even if there are many.
+pub(crate) fn all_true(mut conditions: Vec<E>) -> Option<E> {
+    while conditions.len() > 1 {
+        let mut pairs = Vec::with_capacity(conditions.len().div_ceil(2));
+        let mut rest = conditions.into_iter();
+        while let Some(a) = rest.next() {
+            pairs.push(match rest.next() {
+                Some(b) => E::And(Box::new(a), Box::new(b)),
+                None => a,
+            });
+        }
+        conditions = pairs;
+    }
+    conditions.pop()
+}
+
+/// The filter that leaves out the triples of `source` with a blank node as subject or object, or
+/// as the name of their graph.
+fn not_blank(pattern: &TriplePattern, scope: &Scope, source: usize) -> Option<Filter> {
+    let vars = [&pattern.subject, &pattern.object].into_iter().filter_map(|t| match t {
+        Term::Var(v) => Some(v.0.clone()),
+        _ => None,
+    });
+    let vars: Vec<String> = scope.and(vars.collect());
+    let mut tests: Vec<String> = vars.iter().map(|v| format!("!isBlank(?{v})")).collect();
+    if let (Term::Var(v), true) = (&pattern.object, scope.terms.contains(&source)) {
+        tests.push(format!("!isTriple(?{})", v.0));
+    }
+    let text = tests.join(" && ");
+    (!tests.is_empty()).then(|| Filter::new(vars, text, FilterClass::Full))
 }
 
 /// The patterns and filters collected from the groups of one query.
@@ -688,5 +821,101 @@ mod tests {
             assert!(!r.pushed.sub.sparql.contains("LIMIT"));
             assert!(!r.pushed.sub.sparql.contains("ORDER BY"));
         }
+    }
+
+    /// One pattern that sources 0 and 1 have triples for.
+    fn both(can: [Capability; 2], own: Option<usize>, distinct: bool, query: &str) -> Vec<Request> {
+        let mut q = Select::parse(query).unwrap();
+        q.distinct = distinct;
+        let candidates = [0, 1].map(|source| SourceCandidate {
+            source,
+            estimated_cardinality: 9.0,
+        });
+        let selection = PatternSources {
+            pattern: 0,
+            candidates: candidates.into(),
+        };
+        let requests = q.requests_beside(own, &[selection], &can).unwrap();
+        // The caller applies what one of the two did not.
+        let applied = requests.iter().all(|r| r.pushed.pushed_filters == [0]);
+        assert_eq!(q.residual(&requests).is_none(), applied || q.filters.is_empty());
+        assert!(requests.iter().all(|r| !r.exclusive));
+        requests
+    }
+
+    #[test]
+    fn each_source_of_a_pattern_gets_filters_and_limits() {
+        let query = "SELECT ?o { ?s <urn:p> ?o FILTER(?o > 1) } ORDER BY ?o LIMIT 2";
+        let endpoint = Capability::endpoint;
+        let text = |r: &Request| r.pushed.sub.sparql.clone();
+        let whole = "SELECT ?s ?o WHERE { ?s <urn:p> ?o FILTER((?o > \"1\"^^\
+                     <http://www.w3.org/2001/XMLSchema#integer>)) } ORDER BY ?o LIMIT 2";
+        let requests = both([endpoint(), endpoint()], None, false, query);
+        assert_eq!([text(&requests[0]), text(&requests[1])], [whole, whole]);
+
+        // Only different values of ?o are of interest.
+        for r in both([endpoint(), endpoint()], None, true, query) {
+            assert_eq!(text(&r), whole.replace("?s ?o WHERE", "DISTINCT ?o WHERE"));
+            assert_eq!(r.pushed.sub.project, ["o"]);
+        }
+
+        // The first two solutions with a sort key that is not in the answer could be equal.
+        let query = "SELECT ?s { ?s <urn:p> ?o } ORDER BY ?o LIMIT 2";
+        for r in both([endpoint(), endpoint()], None, true, query) {
+            assert_eq!(text(&r), "SELECT ?s ?o WHERE { ?s <urn:p> ?o }");
+        }
+    }
+
+    #[test]
+    fn a_source_gets_only_what_it_can_evaluate() {
+        let query = "SELECT ?s { ?s <urn:p> ?o FILTER(?o > 1) } LIMIT 2";
+        let plain = "SELECT ?s ?o WHERE { ?s <urn:p> ?o }";
+        let no_filter = Capability {
+            pushable_filters: FilterClass::None,
+            ..Capability::endpoint()
+        };
+        let no_limit = Capability {
+            order_limit: false,
+            ..Capability::endpoint()
+        };
+        for distinct in [false, true] {
+            let requests = both([no_filter.clone(), no_limit.clone()], None, distinct, query);
+            assert_eq!(requests[0].pushed.sub.sparql, plain);
+            let sparql = &requests[1].pushed.sub.sparql;
+            assert!(sparql.contains("FILTER") && !sparql.contains("LIMIT"), "{sparql}");
+            // A fragment server returns whole triples, so the other source has to as well.
+            let requests = both([Capability::tpf(), no_limit.clone()], None, distinct, query);
+            assert_eq!(requests[0].pushed.sub.sparql, plain);
+            assert_eq!(requests[1].pushed.sub.project, ["s", "o"]);
+        }
+        let query = "SELECT ?s { ?s <urn:p> ?o }";
+        for r in both([Capability::tpf(), Capability::endpoint()], None, true, query) {
+            assert_eq!(r.pushed.sub.project, ["s", "o"]);
+        }
+    }
+
+    #[test]
+    fn triples_with_blank_nodes_do_not_use_up_a_limit() {
+        let can = [Capability::endpoint(), Capability::local()];
+        let query = "SELECT * { ?s <urn:p> ?o } LIMIT 2";
+        let requests = both(can.clone(), Some(1), false, query);
+        let sparql = [0, 1].map(|i| requests[i].pushed.sub.sparql.as_str());
+        let named = "FILTER(!isBlank(?s) && !isBlank(?o)) } LIMIT 2";
+        assert!(sparql[0].ends_with(named), "{sparql:?}");
+        // That filter is none of the query.
+        assert!(requests[0].pushed.pushed_filters.is_empty());
+        assert_eq!(sparql[1], "SELECT ?s ?o WHERE { ?s <urn:p> ?o } LIMIT 2");
+        // The source with those triples has none for the pattern.
+        let endpoint = Capability::endpoint;
+        for r in both([endpoint(), endpoint()], Some(2), false, query) {
+            assert_eq!(r.pushed.sub.sparql, sparql[1]);
+        }
+
+        let no_filter = Capability {
+            pushable_filters: FilterClass::None,
+            ..Capability::endpoint()
+        };
+        let requests = both([no_filter, Capability::local()], Some(1), false, query);
+        assert_eq!(requests[0].pushed.sub.sparql, "SELECT ?s ?o WHERE { ?s <urn:p> ?o }");
     }
 }

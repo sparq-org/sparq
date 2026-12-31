@@ -110,27 +110,34 @@ export async function federationJourney(page: Page) {
   await open.click();
   const panel = page.locator('[data-tool-panel="federated-plan"]');
   await expect(panel).toContainText("never executes");
-  const query = panel.getByLabel("Federated SELECT", { exact: true });
+  const query = panel.getByLabel("Federated query", { exact: true });
   const run = panel.locator("[data-fed-plan]");
   await expect(panel.locator("[data-fed-source]")).toHaveCount(3);
   await expect(panel.locator('[data-fed-source="1"]').getByRole("button", { name: "Read descriptors" })).toBeDisabled();
   await run.click();
   const result = panel.locator("[data-fed-result]");
-  const patterns = result.getByRole("table", { name: "Source selection" }).locator("tbody tr");
-  await expect(patterns).toHaveCount(4);
+  await expect(result.getByRole("heading", { level: 3 })).toHaveText([
+    "Step 1 · Sources 1, 2", "Step 2 · At the client", "Step 3 · Source 3", "Step 4 · At the client",
+  ]);
+  const patterns = result.getByRole("table", { name: "Source selection for step 1" }).locator("tbody tr");
+  await expect(patterns).toHaveCount(3);
   await expect(patterns.first().locator("td").last()).toHaveText("2, 3");
   await expect(result.locator('[data-plan-source="federated"]')).toContainText("estimated cost");
-  const endpoint = result.locator('[data-fed-requests="1"]');
+  const endpoint = result.locator('[data-fed-step="1"] [data-fed-request="1"]');
   await expect(endpoint.locator("pre")).toContainText("FILTER");
   await expect(endpoint).toContainText("Pushed filters · 1");
   await expect(endpoint).toContainText("Filters kept local · 2");
   await expect(result.getByText(/One pattern per request/)).toHaveCount(2);
+  await expect(result.locator('[data-fed-step="3"]')).toContainText("values of ?book from the steps before");
+  await expect(result.locator('[data-fed-step="4"] li')).toHaveText([
+    "OPTIONAL · Steps 2, 3", "ORDER BY ASC(?price)", "SELECT ?title ?price ?currency", "LIMIT 20",
+  ]);
   await checkPanel(page, "federated-plan");
 
-  await query.fill("SELECT * { ?s ?p ?o OPTIONAL { ?s ?p ?x } }");
+  await query.fill("INSERT DATA { <urn:s> <urn:p> <urn:o> }");
   await expect(result).toHaveCount(0);
   await run.click();
-  await expect(panel.getByRole("alert")).toContainText(/OPTIONAL/i);
+  await expect(panel.getByRole("alert")).toContainText(/SPARQL Update/);
   await panel.getByRole("button", { name: "Add source" }).click();
   const source = panel.locator('[data-fed-source="4"]');
   await source.getByLabel("Endpoint URL").fill("https://source.example/sparql");
