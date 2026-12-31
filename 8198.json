@@ -1,0 +1,14 @@
+{
+ "pr": 8198,
+ "sha": "eaaeef2308f287f47fb40c0c17af2958236ef2de",
+ "title": "fix(jsonld): read remote contexts and HTML pages as specified",
+ "message": "",
+ "thread": "cmsg_01SxfworQBfyevnJT75QXMSGB137HxFwUprtqttjJHRQ6W",
+ "joined": "2026-12-31T01:39:14.873214+00:00",
+ "hold_from": "2026-12-31T01:39:14.873214+00:00",
+ "reruns": 0,
+ "built_with": "",
+ "fixes_main": "",
+ "note": "",
+ "side_check_ok": ""
+}
