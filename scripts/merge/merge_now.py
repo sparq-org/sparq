@@ -6,6 +6,7 @@ import ast
 import datetime as dt
 import json
 import os
+import re
 import subprocess
 import sys
 from pathlib import Path
@@ -103,11 +104,92 @@ def final_checks(gh: GitHub, pull: dict, fixes: bool, reason: str) -> dict:
     return latest
 
 
-def reviews(gh: GitHub, pr: int) -> None:
-    for thread in gh.pages(f"pulls/{pr}/ccr/review_threads"):
-        states = [thread[k] for k in ("resolved", "isResolved", "is_resolved") if k in thread]
-        if not states or not all(s is True for s in states):
-            raise Refused("unresolved or unreadable review threads, resolve them first")
+THREAD_QUERY = """
+query($owner: String!, $name: String!, $pr: Int!, $after: String) {
+  repository(owner: $owner, name: $name) {
+    nameWithOwner
+    pullRequest(number: $pr) {
+      number headRefOid
+      reviewThreads(first: 100, after: $after) {
+        totalCount nodes { id isResolved } pageInfo { hasNextPage endCursor }
+      }
+    }
+  }
+}
+"""
+
+
+def graphql_reviews(gh: GitHub, pr: int, sha: str) -> None:
+    _, owner, name = REPO.split("/")
+    args = ["gh", "api", "graphql", "-f", f"query={THREAD_QUERY}", "-f", f"owner={owner}",
+            "-f", f"name={name}", "-F", f"pr={pr}"]
+    after = []
+    cursors = set()
+    seen = set()
+    total = None
+    while True:
+        result = subprocess.run(args + after, check=True, capture_output=True,
+                                text=True, timeout=gh.timeout)
+        response = json.loads(result.stdout)
+        if "errors" in response:
+            raise Refused("GraphQL errors reading review threads")
+        repo = response["data"]["repository"]
+        pull = repo["pullRequest"]
+        if (repo["nameWithOwner"] != f"{owner}/{name}" or type(pull["number"]) is not int
+                or pull["number"] != pr or pull["headRefOid"] != sha):
+            raise Refused("review threads do not match the reviewed pull request")
+        page = pull["reviewThreads"]
+        count, nodes = page["totalCount"], page["nodes"]
+        info = page["pageInfo"]
+        more, cursor = info["hasNextPage"], info["endCursor"]
+        if (type(count) is not int or count < 0 or (total is not None and count != total)
+                or not isinstance(nodes, list) or len(nodes) > 100 or type(more) is not bool):
+            raise Refused("invalid review threads page")
+        total = count
+        if nodes:
+            if not isinstance(cursor, str) or not cursor.strip() or cursor in cursors:
+                raise Refused("invalid review threads cursor")
+            cursors.add(cursor)
+        elif total or cursor is not None:
+            raise Refused("unexpected empty review threads page")
+        for thread in nodes:
+            identity = thread["id"]
+            if not isinstance(identity, str) or not identity.strip() or identity in seen:
+                raise Refused("invalid or duplicate review threads")
+            seen.add(identity)
+            if thread["isResolved"] is not True:
+                raise Refused("unresolved or unreadable review threads, resolve them first")
+        if len(seen) > total or more != (len(seen) < total):
+            raise Refused("incomplete or inconsistent review threads")
+        if not more:
+            return
+        after = ["-f", f"after={cursor}"]
+
+
+def reviews(gh: GitHub, pr: int, sha: str) -> None:
+    # Include headers so only the HTTP status can select the fallback.
+    page = 1
+    while True:
+        path = f"{REPO}/pulls/{pr}/ccr/review_threads?per_page=100&page={page}"
+        result = subprocess.run(["gh", "api", path, "--include"], capture_output=True,
+                                text=True, timeout=gh.timeout)
+        headers, separator, body = result.stdout.partition("\n\n")
+        status = re.fullmatch(r"HTTP/\d+(?:\.\d+)? (\d{3})(?: .*)?", headers.partition("\n")[0])
+        if separator and status and status[1] == "404" and result.returncode == 1:
+            return graphql_reviews(gh, pr, sha)
+        result.check_returncode()
+        if not separator or not status or status[1] != "200":
+            raise Refused("unreadable review threads response")
+        threads = json.loads(body)
+        if not isinstance(threads, list) or len(threads) > 100:
+            raise Refused("unreadable listing for review threads")
+        for thread in threads:
+            states = [thread[k] for k in ("resolved", "isResolved", "is_resolved") if k in thread]
+            if not states or not all(s is True for s in states):
+                raise Refused("unresolved or unreadable review threads, resolve them first")
+        if len(threads) < 100:
+            return
+        page += 1
 
 
 def main_status(gh: GitHub, fixes: bool) -> None:
@@ -266,7 +348,7 @@ def authorize(gh: GitHub, pr: int, sha: str, title: str, message: str) -> str:
     main_status(gh, fixes)
     release_version(gh, main)
     release_labels(gh)
-    reviews(gh, pr)
+    reviews(gh, pr, sha)
     check_stale(gh, main, files, run, pull)
 
     # The REST merge pins the head only. The lease keeps every other project out from

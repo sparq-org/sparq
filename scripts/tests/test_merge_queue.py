@@ -774,7 +774,7 @@ FAKE_GH = r"""#!/usr/bin/env python3
 import json, os, sys
 from pathlib import Path
 
-assert sys.argv[1] == "api" and sys.argv[2].startswith("repos/sparq-org/sparq/"), sys.argv
+assert sys.argv[1] == "api" and (sys.argv[2] == "graphql" or sys.argv[2].startswith("repos/sparq-org/sparq/")), sys.argv
 path = sys.argv[2].removeprefix("repos/sparq-org/sparq/")
 key = path.split("?")[0]
 log = Path(os.environ["CALLS"])
@@ -787,6 +787,11 @@ if isinstance(result, dict) and "then" in result:
     result = result["then"][min(previous, len(result["then"]) - 1)]
 if result == "ERROR":
     sys.exit(f"cannot read {path}")
+if "--include" in sys.argv:
+    if isinstance(result, int):
+        print(f"HTTP/2.0 {result} Error\n")
+        sys.exit("gh: request failed (HTTP 404)")
+    print("HTTP/2.0 200 OK\n")
 if result is not None:
     print(json.dumps(result))
 """
@@ -1267,6 +1272,57 @@ class Guard(unittest.TestCase):
         self.job(2)
         self.run_info["run_started_at"] = self.when(-90)
         self.assertIn("invalid time", self.invoke(1))
+
+    def thread_page(self, ids=(), total=0, more=False, cursor=None):
+        page = {"totalCount": total, "nodes": [{"id": i, "isResolved": True} for i in ids],
+                "pageInfo": {"hasNextPage": more, "endCursor": cursor}}
+        pull = {"number": 7, "headRefOid": self.head, "reviewThreads": page}
+        return {"data": {"repository": {"nameWithOwner": "sparq-org/sparq", "pullRequest": pull}}}
+
+    def test_only_ccr_http_404_uses_graphql(self):
+        self.data["graphql"] = self.thread_page()
+        for failure in (401, 403, 500, "ERROR", {"status": 404}, None):
+            with self.subTest(failure=failure):
+                self.data[REVIEWS] = failure
+                self.invoke(1)
+                self.assertFalse(any(r[0] == "graphql" for r in self.requests))
+        self.data[REVIEWS] = 404
+        self.invoke(0, put=True)
+        self.assertEqual(sum(r[0] == "graphql" for r in self.requests), 1)
+
+    def test_graphql_checks_every_page_at_the_reviewed_head(self):
+        self.data[REVIEWS] = 404
+        first = self.thread_page(["a"], 2, True, "next")
+        last = self.thread_page(["b"], 2, False, "end")
+        self.data["graphql"] = {"then": [first, last]}
+        self.invoke(0, put=True)
+        one, two = [r for r in self.requests if r[0] == "graphql"]
+        for field in ("owner=sparq-org", "name=sparq", "pr=7"):
+            self.assertIn(field, one)
+        self.assertEqual(two, one + ["-f", "after=next"])
+        pull = last["data"]["repository"]["pullRequest"]
+        page = pull["reviewThreads"]
+        for obj, change in (
+            (last, {"errors": [{"message": "partial"}]}),
+            (last["data"]["repository"], {"nameWithOwner": "other/repo"}),
+            (pull, {"number": 8}), (pull, {"headRefOid": sha(95)}),
+            (page, {"totalCount": 3}), (page, {"nodes": []}),
+            (page, {"pageInfo": {}}), (page, {"pageInfo": None}),
+            (page["pageInfo"], {"endCursor": "next"}),
+            (page["pageInfo"], {"hasNextPage": 0}),
+            (page["nodes"][0], {"id": "a"}),
+            (page["nodes"][0], {"isResolved": False}),
+            (page["nodes"][0], {"isResolved": 1}),
+        ):
+            with self.subTest(change=change), patch.dict(obj, change):
+                self.invoke(1)
+        for bad in ("ERROR", None, {}, {"data": None}, self.thread_page()):
+            with self.subTest(bad=bad):
+                self.data["graphql"] = {"then": [first, bad]}
+                self.invoke(1)
+        first["data"]["repository"]["pullRequest"]["reviewThreads"]["pageInfo"]["hasNextPage"] = False
+        self.data["graphql"] = first
+        self.assertIn("incomplete", self.invoke(1))
 
     def test_rename_chain_and_late_review_threads_cannot_be_truncated(self):
         self.data[REVIEWS] = [{"resolved": True} for _ in range(100)]
