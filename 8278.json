@@ -1,0 +1,14 @@
+{
+ "pr": 8278,
+ "sha": "9142456778835d59d49a41afe4e1704775e769ad",
+ "title": "fix(bench): refuse broken runs when gathering results of other engines",
+ "message": "",
+ "thread": "cmsg_01SxfworQBfyevnJT75QXMSGXpCq5KKW83HUzEep3BL37S",
+ "joined": "2026-12-31T02:58:33.640590+00:00",
+ "hold_from": "2026-12-31T02:58:33.640590+00:00",
+ "reruns": 0,
+ "built_with": "",
+ "fixes_main": "",
+ "note": "",
+ "side_check_ok": ""
+}
