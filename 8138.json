@@ -1,0 +1,14 @@
+{
+ "pr": 8138,
+ "sha": "6a050dc560fd628f112e6eb5d643ed79575a843c",
+ "title": "docs(research): say in design records which designs are built",
+ "message": "",
+ "thread": "cmsg_01SxfworQBfyevnJT75QXMSGFcdXWassgvMbi3iYi4z9Ni",
+ "joined": "2026-12-31T00:12:58.535986+00:00",
+ "hold_from": "2026-12-31T00:12:58.535986+00:00",
+ "reruns": 0,
+ "built_with": "",
+ "fixes_main": "",
+ "note": "",
+ "side_check_ok": ""
+}
