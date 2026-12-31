@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import importlib.util
 import json
+import re
 import shutil
 import subprocess
 import sys
@@ -242,6 +243,10 @@ class TestDetachedSuppliers(unittest.TestCase):
             ("smallstr", "vendor/smallstr-upstream", "crates.io"),
             ("unrelated", "zk/sparql-evaluator/model", None),
             ("sparq-proved-evaluator-model", "elsewhere/model", None),
+            ("sparq-gui", "gui/src-tauri", "Jesse Wright"),
+            ("sparq_gui_lib", "gui/src-tauri", "Jesse Wright"),
+            ("sparq-gui", "elsewhere/src-tauri", None),
+            ("unrelated", "gui/src-tauri", None),
             # The detached proof-methods workspace: members and binary targets.
             ("sparq-verifiable-aggregate", "proof-methods/aggregate", "Jesse Wright"),
             ("sparq_verifiable_aggregate", "proof-methods/aggregate", "Jesse Wright"),
@@ -337,6 +342,29 @@ class TestDetachedSuppliers(unittest.TestCase):
         for url, supplier in zip(allowed, self._git_suppliers(allowed)):
             self.assertIsNotNone(supplier, f"no supplier for {url}")
             self.assertEqual(supplier["url"], [url])
+
+
+class TestEveryReleasedBinaryHasAnSbom(unittest.TestCase):
+    """The archives of a release hold the binaries that build-matrix.yml builds. The generator
+    needs an SBOM for each, resolved with the same features."""
+
+    FEATURES = r"(?:.*?--features[= ](?P<features>[\w,-]+))?"
+
+    def test_same_binaries_and_features_as_the_release_build(self):
+        workflow = (REPO_ROOT / ".github/workflows/build-matrix.yml").read_text()
+        built = {
+            m["crate"]: m["features"]
+            for m in re.finditer(rf"cargo auditable build .*?-p (?P<crate>[\w-]+){self.FEATURES}", workflow)
+        }
+        script = (REPO_ROOT / "scripts/gen-sbom-vex.sh").read_text().replace("\\\n", " ")
+        [collected] = re.findall(r"^for crate in (.*); do$", script, re.M)
+        listed = dict.fromkeys(collected.split())
+        for m in re.finditer(
+                rf"^retry_cargo_cyclonedx --manifest-path crates/(?P<crate>[\w-]+)/Cargo.toml{self.FEATURES}",
+                script, re.M):
+            listed[m["crate"]] = m["features"]
+        self.assertGreater(len(built), 1, "no build command found")
+        self.assertEqual(listed, built)
 
 
 if __name__ == "__main__":

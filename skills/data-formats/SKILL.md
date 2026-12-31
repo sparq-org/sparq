@@ -121,6 +121,13 @@ to open every slot now, and before `snapshot` or a `TransactionManager`, which r
 and cannot return an error; `graph.try_fork()?` is `fork` with that error. `compact`, `vacuum` and `save` open every slot
 themselves and return the error. A store with no unopened slot removes undeclared slot
 residue as it opens; otherwise `compact` or `vacuum` removes it.
+
+`graph.compact_named_slot(slot)?` folds the log of one named graph into its base and leaves
+the other graphs unopened and unchanged, so its time depends on that graph and not on how
+many there are. `slot` is the number in `named/<slot>`. It returns `false` when no graph has
+this slot or its log is empty. Use it to keep the logs of a serving store small, between
+requests. Only `compact` folds the default graph's log, and it can give a graph another slot.
+
 Exact lookups use an in-memory side index;
 `graph.named_graph_index(&name)` returns the first matching Vec position for
 `apply_delta_to_named`. Positions can change after removal and are not durable slot IDs.
@@ -287,13 +294,13 @@ assert_eq!(g.len(), 1);
 // let g = sparq_hdt::load("dataset.hdt").unwrap();
 ```
 
-Or from the CLI:
+Or from the repository root, using the bundled fixtures:
 
 ```bash
-sparq-cli query data.ttl turtle 'SELECT * WHERE { ?s ?p ?o } LIMIT 5'
 # HDT needs the opt-in `hdt` CLI feature:
 cargo build -p sparq-cli --features hdt
-./target/.../sparq-cli query dataset.hdt hdt 'SELECT (COUNT(*) AS ?n) WHERE { ?s ?p ?o }'
+./target/debug/sparq-cli query bench/arrow-interop/fixture.ttl turtle 'SELECT * WHERE { ?s ?p ?o } LIMIT 5'
+./target/debug/sparq-cli query crates/sparq-hdt/tests/fixtures/snikmeta.hdt hdt 'SELECT (COUNT(*) AS ?n) WHERE { ?s ?p ?o }'
 ```
 
 ## Key APIs
@@ -755,7 +762,7 @@ graph (same used-prefix header, same subject grouping, same ordering): both shar
 and per-subject-block rendering, and graph-sourced triples are subject-contiguous (`iter_ids()` walks
 the SPO permutation), which is the precondition for that equality. The memory / time-to-first-byte
 payoff is a measurable hypothesis on the canonical host, not a baked-in number. Zero new deps (std
-`io::Write` only). Reproduce: `cargo test -p sparq-engine --features streaming-serialization`.
+`io::Write` only). Reproduce: `cargo test -p sparq-engine-serialize --features streaming-serialization`.
 
 **Full W3C JSON-LD 1.1 Compaction (caller `@context`).** `JsonLdForm::Compacted` above is the
 *lighter* prefix-only `@context` (it just abbreviates IRIs to `prefix:local` CURIEs). For the
@@ -832,8 +839,7 @@ already-expanded document) runs the spec algorithm — scoped (property/type) co
 previous-context reversion, `@list`/`@language`/`@index`/`@id`/`@type`/`@graph` container
 reshaping, `@nest`, `@reverse` redistribution, keyword aliasing, Value Compaction, and the
 `compactArrays`/`compactToRelative`/`ordered` options — and the `compact` conformance lane now
-compares against the W3C **expected** documents (the normative oracle; floor re-pinned 186 →
-228, then raised to 243 by sq-gzsky RUNNING the negatives, see `floors::compact`). The
+compares against the W3C **expected** documents (see `floors::compact`). The
 `expand` and `compact` lanes no longer SKIP `NegativeEvaluationTest`s: a negative passes iff
 the algorithm raises EXACTLY the manifest's `expectErrorCode`, so a wrong code is a FAIL and
 error-code completeness is now gated (expand floor 276 → 381). The document-level **Framing
@@ -842,8 +848,7 @@ Algorithm** (sq-oy1f.29) ships on the same substrate, and the engine-serialize c
 `from_rdf ∘ compact_expanded` adapter and `graph_to_jsonld_framed` a
 `from_rdf ∘ frame_match_from_rdf ∘ compact_framed` adapter
 over this pipeline, both under default options and the deny-by-default `NoopLoader`, so a
-remote `@context` IRI is still never fetched (a network-fetching loader is sq-oy1f.32 and is
-not in the tree). The writers stay total: a `@context` or frame the processor rejects yields
+remote `@context` IRI is never fetched by these adapters. The writers stay total: a `@context` or frame the processor rejects yields
 the lossless **expanded** document instead. The `JsonLdForm::{Expanded, Flattened, Compacted}`
 writers (`graph_to_jsonld`, the prefix-only `@context` form) stay a direct emit path: they need no
 context processing, and skipping the node map and `Json` tree keeps server responses cheap. Their
@@ -862,8 +867,9 @@ let doc = graph_to_jsonld_compact(&g, &ctx); // term defs + @vocab + @type:@id c
 // graph_to_jsonld_compact_pretty(&g, &ctx, &JsonLdPrettyOptions::default()).
 ```
 
-Exposed on the wasm `Store` as `serializeCompact(context, pretty, indent?)` and
-`serializeFramed(frame, pretty, indent?, documentLoader?)` (the JSON-LD SKILL note) and on the CLI as the `jsonld-compact[-pretty]` `dump` out-format (sq-oy1f.5).
+Enable `sparq-wasm/serialize-rdf` for the `Store` methods `serializeCompact(context, pretty, indent?)`
+and `serializeFramed(frame, pretty, indent?, documentLoader?)`. The corresponding CLI
+`dump` formats are `jsonld-compact[-pretty]` and `jsonld-framed[-pretty]`.
 
 `graph_to_jsonld_compact` and `graph_to_jsonld_framed` fall back to the expanded document when the
 context or frame is rejected. To get the error, set processor options or load remote contexts, call
@@ -881,19 +887,12 @@ let doc = graph_to_jsonld_document(&g, JsonLdDocument::Framed(&frame), &options,
 let indented = pretty_jsonld(&doc, &Default::default());
 ```
 
-**Document-level JSON-LD 1.1 pipeline — the `sparq-jsonld` crate (epic sq-oy1f, in progress).**
-The RDF-first writers above have a hard conformance ceiling (scoped/typed contexts, `@nest`,
-`@index` maps, negative tests — structures an RDF projection has already erased). The full
-document-level pipeline (Context Processing, Expansion, Flattening, Compaction, Framing,
-from/to-RDF) is being built in the new **opt-in, dependency-free `sparq-jsonld` crate**
-(`crates/sparq-jsonld`, design record `research/jsonld-1.1-design.md`). Phase A (sq-oy1f.23)
-scaffolds it: the writer's `Json` AST moved out of `sparq-engine` into `sparq_jsonld::Json`
-(public API preserved — `sparq_engine::serialize::JsonLdValue` re-exports it, byte-identical
-output), alongside the full `JsonLdErrorCode` registry, `JsonLdOptions`, and a **deny-by-default**
-`DocumentLoader` (the default `NoopLoader` refuses every remote load — no ambient network). The
-crate is `serialize-rdf`-gated on the engine side, so the lean default + wasm builds are unchanged.
-The algorithms land in the follow-on beads (sq-oy1f.24+); until then the writer above is the JSON-LD
-emit path.
+**Document-level JSON-LD 1.1 pipeline — the `sparq-jsonld` crate.**
+For input that has not passed through RDF, use `sparq-jsonld` directly. It implements
+Context Processing, Expansion, Flattening, Compaction, Framing and RDF conversion
+(`crates/sparq-jsonld`, design record `research/jsonld-1.1-design.md`).
+`sparq_engine::serialize::JsonLdValue` re-exports `sparq_jsonld::Json`. The default
+`NoopLoader` refuses remote loads.
 
 **W3C JSON-LD 1.1 Framing (caller frame).** `graph_to_jsonld_framed(&g, &frame)` (or the
 slice-level `write_jsonld_framed(&named_graphs, &frame)`) reshapes the graph into a deterministic
@@ -920,12 +919,8 @@ against the frame together with the default graph (the W3C merged node map), so 
 emitted bare, without a graph wrapper. The framed shape is
 **differential-tested byte-for-byte against the pyld reference processor's `frame`** across the
 flag matrix (sq-oy1f.17), and **ratcheted against the official `w3c/json-ld-framing` suite**
-(sq-oy1f.19; see the conformance bullet below) — each `jld:FrameTest` expanded input is framed and
-compared by RDF-equivalence to the normative expected output, which quantifies the real gap. *Scope:*
-the serialise (fromRdf-then-frame) path — sparq supplies the graph + an inline frame. The W3C suite
-documents the current below-floor divergences honestly (value-pattern matching over `@value`
-alternative arrays, some `@explicit`/`@default` and named-graph `@graph`-frame shapes); `@reverse`
-frames and scoped/typed frame contexts remain follow-up beads (children of sq-oy1f).
+(see the conformance bullet below). The suite compares framed JSON-LD documents
+with the expected documents. The writer starts from RDF and takes an inline frame.
 
 ```rust
 use sparq_engine::serialize::{graph_to_jsonld_framed, parse_context_json};
@@ -936,20 +931,26 @@ let frame = parse_context_json(r#"{
 let doc = graph_to_jsonld_framed(&g, &frame); // selects Person nodes; knows → bare {"@id":…}
 ```
 
-From the CLI (opt-in `serialize-rdf` feature) — re-serialize a loaded document to stdout:
+From the repository root, use `dump` to write to stdout. The default `jsonld` feature
+enables `serialize-rdf`.
 
 ```bash
 cargo build -p sparq-cli --features serialize-rdf
-./target/.../sparq-cli dump data.trig trig nquads
+dir=$(mktemp -d)
+echo '<urn:g> { <urn:s> <urn:p> 1 . }' > "$dir/data.trig"
+./target/debug/sparq-cli dump "$dir/data.trig" trig nquads
 #   out-format: turtle | turtle-pretty | trig | trig-pretty | nquads | ntriples
 #              | jsonld[-expanded|-flattened|-compacted]
 #              | jsonld-pretty[-expanded|-flattened|-compacted]
-#              | jsonld-compact[-pretty]   (FULL W3C Compaction; needs --context <ctx.jsonld>)
+#              | jsonld-compact[-pretty]   (needs --context <ctx.jsonld>)
+#              | jsonld-framed[-pretty]    (needs --frame <frame.jsonld>)
 #   (bare `jsonld` == jsonld-expanded; `turtle-pretty`/`trig-pretty` emit the deterministic,
 #    idiomatic Turtle/TriG from recipe 6 — sorted, blank-line-separated subject blocks;
 #    the `jsonld-pretty*` forms emit indented JSON-LD, bare `jsonld-pretty` == expanded)
 # Full 1.1 Compaction against your own @context (term defs / @vocab / coercion / @reverse):
-./target/.../sparq-cli dump data.ttl turtle jsonld-compact --context ctx.jsonld
+echo '<urn:s> <urn:name> "Alice" .' > "$dir/data.ttl"
+echo '{"@context":{"name":"urn:name"}}' > "$dir/ctx.jsonld"
+./target/debug/sparq-cli dump "$dir/data.ttl" turtle jsonld-compact --context "$dir/ctx.jsonld"
 ```
 
 ## Gotchas / feature flags / prerequisites
@@ -974,7 +975,8 @@ Rules that follow:
   from (compared by file identity, so `dir/`, `x/../dir` or a link to it count) is refused
   with `InvalidInput`: `g` still maps and logs into the files a save would truncate. That
   directory already holds `g`'s state: `g.restore_in_place(other)` replaces it with another
-  image (the supported in-place rewrite), `g.compact()` folds the log into its base, and
+  image (the supported in-place rewrite), `g.compact()` folds the log into its base,
+  `g.compact_named_slot(i)` folds only the log of the named graph in `named/<i>`, and
   `g.is_backed_by(dir)` tells the case apart. A fork of `g` cannot save over `g`'s directory
   either. A save or external build over another store's directory replaces it, write-ahead
   log included; an unreplayed transaction journal there still refuses it.
@@ -1122,21 +1124,19 @@ Rules that follow:
   Never delete a lock file as stale while the directory may be in use. Network file systems
   are not supported.
 
-- **Format strings are matched literally — an unknown format is REJECTED, not
-  guessed.** Accepted aliases:
+- **String and dataset loaders match format strings literally.** Accepted aliases:
   `"turtle"`/`"ttl"`/`"text/turtle"`/`"application/turtle"`,
   `"ntriples"`/`"n-triples"`/`"nt"`/`"application/n-triples"`,
   `"nquads"`/`"n-quads"`/`"nq"`/`"application/n-quads"`, `"trig"`/`"application/trig"`
-  (and the `"jsonld"`/`"json-ld"`/`"application/ld+json"` set when the `jsonld` feature is
-  on). `parse_to_triples` (and the `_with_base` variants), `load_dataset`/`load_dataset_with_base`/`load_dataset_serial`
-  gate on these explicit alias sets: any unknown/typo'd string returns
-  `Err("unknown RDF format \"…\" (known: …)")` naming the bad format — it does **not**
-  silently fall back to Turtle/TriG (the old `_ =>` catch-all was removed in sq-m2pc /
-  sq-01yr; verify: `cargo test -p sparq-core parse_to_triples_rejects_unknown_format
-  load_dataset_rejects_unknown_format`). Pass the exact string.
+  and, with `jsonld`, `"jsonld"`/`"json-ld"`/`"application/ld+json"`. With `rdfxml`,
+  use `"rdfxml"`/`"rdf-xml"`/`"application/rdf+xml"`. `parse_to_triples` and
+  `load_dataset` reject unknown formats. Verify both with
+  `cargo test -p sparq-core --lib rejects_unknown_format`.
+  For `load_reader`, use `turtle` or `ttl` for Turtle and `nquads` or `n-quads`
+  for N-Quads. Unrecognized strings there select the N-Triples parser.
 - **Parallel paths need the `parallel` feature** (on by default natively). The parallel
   fast path applies to N-Triples and Turtle in `load_str`; `load_reader_parallel`'s
-  pipelined parser is **N-Triples only** (other formats silently fall back to serial
+  pipelined parser requires `ntriples` or `n-triples` (other strings fall back to serial
   `load_reader`). With `parallel` off (e.g. the wasm build, `--no-default-features`),
   everything parses serially. The parallel and serial parses are pinned **result-equivalent**
   by a differential test (`crates/sparq-core/tests/parallel_serial_load_differential.rs`,
@@ -1174,15 +1174,18 @@ Rules that follow:
   the byte path used to preserve the written case while every `oxttl` path lowercased it; KamiQuasi
   #1119 / sq-langcase). The RDF 1.2 `--ltr`/`--rtl` direction is unaffected (already lowercase).
 - **`build_external` / `open` / `save` require the `mmap` feature** (native only). The
-  N-Triples external path also honors `SPARQ_SHARDED_DICT` (default on with ≥2 threads)
-  and, with the `dict-spill` feature + `SPARQ_DICT_SPILL` env, bounds peak build RSS by
-  spilling the term dictionary to disk (byte-identical output). The spill path's activation
+  parallel N-Triples builder shards the dictionary by default with ≥2 threads.
+  Set `SPARQ_SHARDED_DICT=0` or `off` to disable sharding. With `dict-spill`,
+  `SPARQ_DICT_SPILL=1` (`on` or `auto`) instead spills the dictionary to disk.
+  Spilling is off by default. The spill path's activation
   + mmap-reload edges are pinned by `crates/sparq-core/tests/dict_spill_activation.rs`
   (sq-bif.13): a tiny `mem_budget` (constant cache eviction across many epochs + many spilled
   sort runs) yields a build byte-identical to a comfortable-budget build, a `disk_floor` above
   free disk aborts cleanly through the spill pipeline's resource gate, and a spill-built store
-  reloads via `Graph::open` (and re-saves raw/compressed) to identical content. External build
-  folds N-Quads/TriG named graphs into the default graph (only `load_dataset` preserves them).
+  reloads via `Graph::open` (and re-saves raw/compressed) to identical content.
+  `build_external` folds named graphs into the default graph. To keep them, use
+  `build_external_quads` with `nquads`, `n-quads`, `trig` or `application/trig`.
+  The CLI's `build` selects it for those formats.
   All store writers emit `predstats.bin` in ascending predicate-ID order, so equal
   statistics serialize identically after reload. Older unordered files remain readable.
 - **HDT is opt-in and native-only.** `sparq-hdt` declares MSRV **1.87** (the wrapped `hdt` crate;
@@ -1200,12 +1203,9 @@ Rules that follow:
   Coding + BitmapTriples, SPO order) as emitted by hdt-cpp / hdt-java. Exotic submission
   layouts are rejected with an error.
 - **Writing HDT is opt-in** (`sparq-hdt`'s `write` feature): `save(&graph, path)` emits the
-  same standard v1.0 layout. The path currently round-trips through a **temporary
-  N-Triples file** via the wrapped crate's builder (`Hdt::read_nt` + `Hdt::write`, behind
-  its `sophia` feature) — correct and interoperable, but it re-serialises + re-parses the
-  whole graph, so it is NOT free. A direct in-memory builder (no text round-trip) is queued
-  upstream (`sparq-hdt/UPSTREAM.md`). HDT carries a single default graph, so `save` ignores
-  named graphs.
+  same standard v1.0 layout directly from the in-memory dictionary and triples.
+  A `.gz`, `.zst` or `.bz2` suffix selects compression. HDT carries only the default
+  graph, so `save` ignores named graphs.
 - **`load_dataset` is in-memory only.** Numeric/temporal filter caches are built on load
   in all in-memory paths; `into_compressed()` / `load_str_compressed()` trade a small
   per-scan decode for ~2.5× more triples per byte of RAM (browser target).
@@ -1292,7 +1292,7 @@ Rules that follow:
   (`sparq_jsonld::from_rdf()` sq-oy1f.28 / `expand()` sq-kk1mq / `flatten()` sq-oy1f.26 /
   `compact::compact()` sq-oy1f.27 / `frame::frame()` sq-oy1f.29). **toRdf** compares the parsed
   dataset against the suite's NORMATIVE expected N-Quads by canonical RDF-dataset equality
-  (a negative case passes when the parse fails); the five native lanes are compared **document-to-document**
+  (a negative case requires the expected error code); the five native lanes are compared **document-to-document**
   against the suite's NORMATIVE expected output via the `json_ld_equal` comparator (key order
   insignificant; array order significant only inside `@list` and a `@json` payload) — these
   are JSON-LD normal forms / a SELECT+RESHAPE (they drop/merge/prune/fill), so the oracle anchors on
@@ -1304,11 +1304,9 @@ Rules that follow:
   self-reparse oracle (which measured RDF losslessness of `graph_to_jsonld_compact`, not the
   Compaction Algorithm) onto the spec algorithm against the expected document, a strictly
   harder oracle, and sq-gzsky then RAN the negatives (a case passes iff `compact()` raises
-  EXACTLY the manifest's `expectErrorCode`). Its 2 remaining below-floor FAILS are itemised,
-  not skipped, in `crates/sparq-conformance/src/floors/compact.rs`: `#te001` expects a
-  JSON-LD 1.0 error code the 1.1 REC removed, and `#te002` (`IRI confused with prefix`) is a
-  real 1.1 gap — `context::inverse::compact_iri` is infallible, so raising it needs a fallible
-  signature threaded through the compaction walk. The **frame** lane (over the separate framing suite) moved to the
+  EXACTLY the manifest's `expectErrorCode`). The legacy `#te001` case expects a
+  JSON-LD 1.0 error removed in 1.1. `#te002` now raises `IRI confused with prefix`.
+  See `crates/sparq-conformance/src/floors/compact.rs`. The **frame** lane (over the separate framing suite) moved to the
   **native `sparq-jsonld` document-level framer** (`sparq_jsonld::frame::frame()`, sq-oy1f.29 —
   frame matching over the expanded document + node map: value patterns over `@value` alternative
   arrays, `@explicit`/`@default` fill, named-graph `@graph` framing, `@list` re-emit, blank-node
@@ -1322,24 +1320,13 @@ Rules that follow:
   (sq-oy1f.41) has landed for these two forms: `graph_to_jsonld_compact` and
   `graph_to_jsonld_framed` are now thin `from_rdf ∘ compact` / `from_rdf ∘ frame` adapters over
   the same `sparq-jsonld` algorithms the lanes measure, so the writer and the conformance lane
-  are no longer separate code. The `@reverse` double-inversion / non-string-language interop
-  gap documented above (the compaction interop caveat) is tracked separately.
-  The **expand** + **flatten** lanes (sq-oy1f) GRADUATED out of the NOT-IMPLEMENTED bucket and
-  BOTH now run the **native `sparq-jsonld` document oracle**: the input is passed to
-  `sparq_jsonld::expand()` / `sparq_jsonld::flatten()` and the result is deep-compared to the
-  normative expected document via `json_ld_equal`. The `flatten` floor was RE-PINNED 50→53
-  (sq-oy1f.26) when it moved off the RDF-writer oracle: on the first cut the native lane
-  measured below the writer oracle purely through inherited native-`expand()` gaps
-  (empty-property retention, a few `invalid typed value` cases), and sq-oy1f.37 fixing those in
-  `expand()` flipped all of them, so the re-pin is a net rise. It is rise-only after the
-  re-pin. Below-floor cases are honest
-  divergences; the SKIP buckets are the documented ones (negatives, JSON-LD-1.0-only, the single
-  post-flatten-compaction case deferred to sq-oy1f.27). Only **html** (script extraction) +
-  **remote-doc** (a `LoadDocumentCallback`)
-  remain NOT-IMPLEMENTED buckets the runner reports separately and never fails on (they grow the
-  ratchet as those land). The lane is the opt-in
-  `jsonld-suite` feature on `sparq-conformance` (forwards to `sparq-core/jsonld` +
-  `sparq-engine/serialize-rdf`); OFF it compiles to a self-skip. Reproduce with
+  are no longer separate code.
+  The **expand** and **flatten** lanes also compare documents with `json_ld_equal`.
+  Flattening runs negative cases and compaction with a supplied context. It skips
+  JSON-LD 1.0-only cases. The **html** and **remote-doc** lanes use fixture-backed
+  responses and enforce both pass floors and failure ceilings.
+  Enable `jsonld-suite` on `sparq-conformance` to run these checks. It enables
+  `sparq-core/jsonld` and `sparq-engine/serialize-rdf`. Reproduce with
   `scripts/fetch-jsonld-tests.sh` + `scripts/fetch-jsonld-framing-tests.sh` then
   `cargo test -p sparq-conformance --features jsonld-suite --test jsonld_suite` (self-skips if
   the gitignored suites are absent). It is registered in the central conformance scoreboard
@@ -1347,9 +1334,13 @@ Rules that follow:
 
 - **JSON-LD comparative benchmarking lives in `bench/jsonld/`** (sq-hmd7l.15): the W3C
   pass-rate table vs jsonld.js / titanium-json-ld's PUBLISHED results (pinned with provenance
-  in `bench/jsonld/conformance-peers.json` — sparq's compact/frame lanes use a round-trip
-  oracle, so those two rows are NOT 1:1 comparable) + an output-equality-gated
-  expand/flatten/compact/toRdf throughput harness (`bench/jsonld/run.sh --smoke|--gather`).
+  in `bench/jsonld/conformance-peers.json`) + an output-equality-gated
+  expand/flatten/compact/toRdf throughput harness. Build with
+  `cargo build -p sparq-conformance --features jsonld-suite --example bench_jsonld`,
+  then run `BENCH_JSONLD="$PWD/target/debug/examples/bench_jsonld" bench/jsonld/run.sh --smoke`
+  for the bundled fixtures. For peer comparisons, replace `--smoke` with
+  `--gather --node-path /path/to/node_modules` pointing to a directory containing
+  `jsonld`. Set `TITANIUM_CP` to the Java classpath to include Titanium.
   The document-level comparator + canonical-dataset helpers the ratchet AND the bench share
   live lib-side in `sparq_conformance::jsonld_bench` (behind `jsonld-suite`); the sparq runner
   is the `bench_jsonld` example on `sparq-conformance`. Gap record:

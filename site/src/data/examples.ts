@@ -38,11 +38,11 @@ export interface ExampleCard {
 // The flagship `blurb` in surfaces.ts is the longer descriptive sentence used elsewhere; the
 // gallery wants the terse outcome, so it lives here, next to the gallery that consumes it.
 const FLAGSHIP_OUTCOME: Record<string, string> = {
-  "zk-car-hire": "Prove you may hire a car with a live zero-knowledge proof (research demo).",
+  "zk-car-hire": "Prove an age of at least 25 in the car-hire research demo.",
   "mpc-100k":
-    "Learn only whether four incomes clear £100k — no salary, not even the total, revealed.",
+    "Simulate a £100k income check with four visible example salaries.",
   "solid-pairs":
-    "One query, one Pod — a different result set per (user, app) pair, enforced live.",
+    "Run one query over a sample Pod with preset graph lists for each user and app.",
 };
 
 const FLAGSHIP_CARDS: ExampleCard[] = FLAGSHIPS.map((f) => ({

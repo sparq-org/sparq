@@ -9,7 +9,7 @@ description: Use when running continuous/standing SPARQL over a live RDF triple 
 
 ## Quickstart
 
-`Cargo.toml`:
+This `Cargo.toml` assumes a sibling checkout named `sparq`.
 
 ```toml
 [dependencies]
@@ -47,7 +47,7 @@ The whole pipeline is a pure function of the pushed `(triple, ts)` sequence: rep
 
 ### In-tab live streaming: the tier-b `sparq-rsp-wasm` ("W-rsp") bundle (sq-nzcb)
 
-Because `sparq-rsp` reads no wall clock and runs no async runtime, it compiles to `wasm32-unknown-unknown` and ships as a **separate, lazy-loaded** wasm bundle (`crates/sparq-rsp-wasm`) — NOT folded into the lean `sparq-wasm` triplestore bundle (the `sparq-reason-wasm` "W-reason" pattern). It exposes a single stateful JS handle, `Rsp`, for the showcase site's `/surface/streaming-rsp` page, where the **browser tab drives the logical clock**:
+Because `sparq-rsp` reads no wall clock and runs no async runtime, it compiles to `wasm32-unknown-unknown` and ships as a **separate, lazy-loaded** wasm bundle (`crates/sparq-rsp-wasm`) — NOT folded into the lean `sparq-wasm` triplestore bundle (the `sparq-reason-wasm` "W-reason" pattern). It exposes a single stateful JS handle, `Rsp`, for the showcase site's `/surface/streaming-rsp` page, where the **browser tab drives the logical clock**. Run `npm run build:rsp-wasm` in `js/` and serve this module alongside the generated files in `crates/sparq-rsp-wasm/pkg/`.
 
 ```js
 import init, { Rsp } from "./sparq_rsp_wasm.js";
@@ -60,7 +60,7 @@ JSON.parse(q.flush()); // end-of-stream; q.lateDropped() = arrivals too late for
 
 Each `push(s, p, o, ts)` / `flush()` returns a JSON array of the windows that just closed: `{"start","end","results"}`, where `results` is a standard self-contained **SPARQL 1.1 JSON** results document (from the engine's serialiser). Triple terms are **Turtle** syntax — the bare-numeric shorthand (`10`, `10.5`) works, alongside `<iri>`, `"str"`, `"str"@en`, `"v"^^<dt>`, `_:b`. The bundle wraps the single-window `ContinuousQuery` SELECT form only; CONSTRUCT/ASK and `ContinuousMultiQuery` stay native for now. Zero `unsafe`, no serde, no regex (it is the leanest of the wasm bundles); the wasm-deps guard keeps the native-only heavy deps out of its graph.
 
-The numeric args `range` / `step` / `maxDelay` / `ts` (and the `lateDropped()` return) are plain JS **`number`s, not `BigInt`s** (sq-734a, issue #832) — pass `60`, not `60n`. Each is a whole logical-time value in `[0, 2^53-1]` (`Number.MAX_SAFE_INTEGER`, the exact-integer range of a `number`); a fractional / negative / out-of-range value is a clean error, not a thrown coercion. They map to the native crate's `u64` ticks (a `u64` wasm-bindgen param would be a `BigInt`, which is why the boundary is `number`).
+The numeric args `range` / `step` / `maxDelay` / `ts` (and the `lateDropped()` return) are plain JS **`number`s, not `BigInt`s** (sq-734a, issue #832) — pass `60`, not `60n`. Range and step must be positive. All arguments are whole numbers in `[0, 2^53-1]` (`Number.MAX_SAFE_INTEGER`, the exact-integer range of a `number`); a fractional / negative / out-of-range value is a clean error, not a thrown coercion. They map to the native crate's `u64` ticks (a `u64` wasm-bindgen param would be a `BigInt`, which is why the boundary is `number`).
 
 ## Key APIs
 
@@ -155,7 +155,7 @@ clock, and reported bounds are inclusive `[first_event_ts, last_event_ts]`.
 **Fold an emitted SELECT window to a scalar:** enable `window-aggregate`, then call
 `window_aggregate(&result, "v", Agg::Sum)`. `Count` includes every emitted row,
 even when `v` is unbound or non-numeric. `Sum`/`Avg`/`Min`/`Median`/`Max` use
-well-formed XSD numeric literal bindings only. `Median` returns the middle numeric
+XSD numeric literals convertible by `numeric_literal_f64`, excluding NaN. `Median` returns the middle numeric
 binding after sorting, or the arithmetic mean of the two middle bindings for an even
 count. An unknown projected variable returns `None`; an empty numeric input returns
 `Some(0.0)` for `Sum` and `None` for `Avg`/`Min`/`Median`/`Max`.
@@ -200,8 +200,9 @@ q.flush(|_| {})?;
 # Ok::<(), String>(())
 ```
 
-With the default-off `window-origin` feature, a time-window declaration may
-append `T0 <duration>` and then `MAXDELAY <duration>` in that fixed order:
+With `window-origin` enabled, replace the first window declaration above with this
+line to set `T0` and `MAXDELAY` in that order. Use timestamps 101 and 102 for
+the two pushes so the reading falls after the new origin.
 
 ```text
 FROM NAMED WINDOW <http://ex/w1> ON <http://ex/temp> RANGE 10 STEP 5 T0 100 MAXDELAY 3
@@ -215,11 +216,11 @@ event-time lateness tolerance. Either clause may be omitted.
 
 ## Gotchas / feature flags / prerequisites
 
-- **No async and no clock.** Timestamps are **application-supplied `u64`s** (logical ticks, epoch millis, sequence numbers — your scale); the engine never reads the wall clock. Time advances only through pushed timestamps. A quiet stream closes nothing until the next push or `flush()`. Default-off features are `session_windows`, `window-aggregate`, and `window-origin`; time/count behaviour and the established textual parser are unchanged without them.
+- **No async and no clock.** Timestamps are **application-supplied `u64`s** (logical ticks, epoch millis, sequence numbers — your scale); the engine never reads the wall clock. On a standalone `WindowedStream`, `advance(ts)` advances time without a triple. Default-off features are `session_windows`, `window-aggregate`, and `window-origin`; time/count behaviour and the established textual parser are unchanged without them.
 - **Window bounds depend on the window type.** Time windows are half-open `[start, end)`: `RANGE 10 STEP 10` gives `[0,10) [10,20) …` (a triple at `ts=10` is in `[10,20)` only). `step < range` ⇒ overlapping (sliding) windows; `step > range` leaves uncovered gaps. Count and session windows report inclusive `[first.ts, last.ts]` content bounds. For sessions, a consecutive gap `< gap` extends the run and a gap `>= gap` splits it.
-- **Watermark + lateness.** A window closes when `max_ts_seen − max_delay` reaches its `end`. `with_max_delay(d)` is the out-of-order tolerance (default 0 = close at first sight of a newer-window triple). An arrival whose *every* covering window has already closed is dropped and counted in `late_dropped()`. `flush()` ignores `max_delay` and closes everything up to the last timestamp seen.
+- **Watermark + lateness.** A time window closes when `max_ts_seen − max_delay` reaches its `end`. Sessions close at `last_event_ts + gap`. Count windows report every `slide` arrivals (default 1). `with_max_delay(d)` is the out-of-order tolerance (default 0 = close at first sight of a newer-window triple). An arrival whose *every* covering window has already closed is dropped and counted in `late_dropped()`. `flush()` closes time windows through the last timestamp and any open session. It does nothing for count windows.
 - **Empty windows are reported** (evaluated + delivered) when the watermark jumps a gap — DSTREAM needs to observe results disappear. Windows wholly closed before the first arrival's watermark are skipped (a stream starting at `ts=10⁹` won't replay a billion empties).
-- **Materialisation is set-semantic:** a window is an RDF *graph*, so the same triple at several timestamps within one window counts once. CONSTRUCT results are triple sets (exact set-diff for I/DSTREAM); SELECT results are multisets diffed by 64-bit `FxHasher` row hashes (a hash collision could theoretically suppress a diff — accepted as vanishingly unlikely).
+- **Materialisation is set-semantic:** a window is an RDF *graph*, so the same triple at several timestamps within one window counts once. CONSTRUCT results are triple sets (exact set-diff for I/DSTREAM); ISTREAM and DSTREAM compare complete SELECT rows as multisets. Each matching row cancels one occurrence.
 - **`register` rejects the wrong query form:** `ContinuousQuery` requires SELECT, `ContinuousConstruct` requires CONSTRUCT, `ContinuousAsk` requires ASK. Errors come back as `Err(String)` at registration. `push`/`flush` errors are engine evaluation errors.
 - **Per-registered-query budgets** (sq-xqu): `.with_budget(QueryBudget)` applies the engine's cooperative limits (`max_rows` / `max_bytes` / `cancel`) to EVERY window (or multi-window tick) evaluation — a best-effort ceiling on one pathological window, NOT a hard resource guarantee. `max_bytes` prices the executor-accounted ESTIMATED working set of that one evaluation, not total process memory nor the memory of the materialised windows themselves. A `deadline` inside the passed budget stays ABSOLUTE; use `.with_window_timeout(Duration)` (native-only, like `QueryBudget::deadline` itself) to install a REFRESHED per-evaluation deadline (= now + timeout at each evaluation start) rather than a strict wall-clock cap on the evaluation's duration. A tripped budget is the evaluation error of the `push`/`flush` that closed the window (`"query budget exceeded (…)"`), so remaining closed windows are dropped like any evaluation error. Enforcement is the engine's coarse cooperative polling: shapes answered straight from the index (e.g. a single-pattern ASK count) or finishing a tiny LIMIT-1 scan before the first poll complete unbounded — they do bounded work by construction.
 - **`with_mode` must precede the first push** (switching mode resets stream state). Default `EvalMode::PersistentDict` wins every measured scenario and bounds dictionary memory to the *live* window vocabulary via refcount-exact compaction. `Rebuild` bounds memory to one window. `Delta` keeps one live graph evolved by per-slide deltas (kept for huge-window / cheap-eval cases; never the benchmark winner); the consecutive-window diff itself runs on the shared eval substrate (`sparq-substrate` `join::delta::DeltaTable`, id-level, monomorphic — the previous window's build table persists across slides so it is never re-hashed). sq-2n1q3.4 `Snapshot` is `Delta` plus a cheap `O(overlay)` **immutable point-in-time** `Graph::snapshot` per closed window — a logically-independent, `Send + Sync` view the engine (or your callback) can retain or publish across windows, where `Delta`'s live `&Graph` borrow cannot. Results are identical across all four modes.

@@ -227,3 +227,16 @@ test("Unicode name characters are not SPARQL token separators", () => {
     assert.equal(rewriteForGraphs(prefix + group, [graph]), `${prefix}\nFROM NAMED <${graph}>\n${group}`);
   }
 });
+
+test("an omitted WHERE places the dataset before the outer pattern", () => {
+  const pattern = "{ GRAPH ?g { ?s ?p ?o } }";
+  for (const head of [
+    "SELECT * ",
+    "SELECT (EXISTS { ?s ?p ?o } AS ?found) FROM <urn:g> ",
+    "DESCRIBE ?s ",
+    "CONSTRUCT { ?s ?p ?o } ",
+  ]) {
+    assert.equal(rewriteForGraphs(head + pattern, [graph]), head + `FROM NAMED <${graph}>\n` + pattern);
+  }
+  assert.equal(rewriteForGraphs("SELECT*{}", []), "SELECT*\nFROM NAMED <urn:sparq:nothing>\n{}");
+});
