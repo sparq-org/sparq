@@ -4,6 +4,8 @@
 //! SPARQL 1.1 §17.4 that are defined by an XPath function. Anything else is an
 //! `Err` that names what is missing.
 
+use std::ops::Range;
+
 /// How `xs:date("2008-01-31")` is written in SPARQL.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum Constructors {
@@ -99,9 +101,14 @@ const AGGREGATES: [(&str, &str); 5] = [
     ("count", "COUNT"),
 ];
 
+/// Stands before and after each literal of an expression, so that [`Query::written`] finds
+/// them. XML has no such character.
+const MARK: char = '\u{1}';
+
 /// One SPARQL expression.
 #[derive(Clone)]
 pub(super) struct One {
+    /// With [`MARK`]s.
     text: String,
     /// The value of a string literal of the XPath expression.
     string: Option<String>,
@@ -116,11 +123,77 @@ pub(super) enum Expr {
     Many(Vec<One>),
 }
 
-/// A query with one answer, in `?r`.
+/// An expression, or an aggregate over some.
 pub(super) struct Query {
-    pub text: String,
+    /// With [`MARK`]s. Only one if there is no aggregate.
+    expressions: Vec<String>,
+    aggregate: Option<&'static str>,
     /// The expression is only a term, which SPARQL returns whether it is valid or not.
     pub term: bool,
+}
+
+/// A query in SPARQL, and its data.
+#[derive(PartialEq)]
+pub(super) struct Written {
+    /// In Turtle.
+    pub data: String,
+    /// Its answer is the value, in `?r`.
+    pub value: String,
+    /// Two queries that have an answer if the value is true, and if it is false. None for an
+    /// aggregate.
+    pub filters: Option<[String; 2]>,
+}
+
+impl Query {
+    /// The query with the literals at these places as objects of its data, and the others in
+    /// its text. The engine reads stored terms in other ways than those of a query, and
+    /// again in another way if it compares one with the other.
+    pub fn written(&self, stored: Range<usize>) -> Written {
+        let mut literals: Vec<&str> = Vec::new();
+        let mut place = 0..;
+        let expressions: Vec<String> = self
+            .expressions
+            .iter()
+            .map(|e| {
+                let parts = e.split(MARK).enumerate().map(|(i, part)| {
+                    // Every second part is a literal.
+                    if i % 2 == 0 || !place.next().is_some_and(|n| stored.contains(&n)) {
+                        return part.to_owned();
+                    }
+                    let known = literals.iter().position(|l| *l == part);
+                    let n = known.unwrap_or_else(|| {
+                        literals.push(part);
+                        literals.len() - 1
+                    });
+                    format!("?l{n}")
+                });
+                parts.collect()
+            })
+            .collect();
+        let data = literals.iter().enumerate();
+        let data = data.map(|(n, literal)| format!("<urn:s> <urn:p{n}> {literal} .\n")).collect();
+        let pattern: String =
+            (0..literals.len()).map(|n| format!("?s <urn:p{n}> ?l{n} . ")).collect();
+        let Some(aggregate) = self.aggregate else {
+            let e = &expressions[0];
+            return Written {
+                data,
+                value: format!("SELECT ({e} AS ?r) {{ {pattern}}}"),
+                filters: Some([
+                    format!("SELECT (true AS ?r) {{ {pattern}FILTER({e}) }}"),
+                    format!("SELECT (true AS ?r) {{ {pattern}FILTER(!{e}) }}"),
+                ]),
+            };
+        };
+        let rows: Vec<String> =
+            expressions.iter().map(|e| format!("{{ {pattern}BIND({e} AS ?x) }}")).collect();
+        let body = if rows.is_empty() { "FILTER(false)".into() } else { rows.join(" UNION ") };
+        Written {
+            data,
+            value: format!("SELECT ({aggregate}(?x) AS ?r) {{ {body} }}"),
+            filters: None,
+        }
+    }
 }
 
 /// External variables and their values.
@@ -244,8 +317,8 @@ fn computed(text: String) -> Expr {
     Expr::One(One { text, string: None, term: false })
 }
 
-fn term(text: String) -> Expr {
-    Expr::One(One { text, string: None, term: true })
+fn term(literal: &str, string: Option<String>) -> Expr {
+    Expr::One(One { text: format!("{MARK}{literal}{MARK}"), string, term: true })
 }
 
 fn one(e: Expr) -> Result<String, String> {
@@ -431,9 +504,9 @@ impl Parser<'_> {
 
     fn primary(&mut self) -> Result<Expr, String> {
         match self.next().ok_or("nothing")? {
-            Token::Integer(n) => Ok(term(n)),
-            Token::Decimal(n) => Ok(term(format!("{}^^xsd:decimal", quoted(&n)))),
-            Token::Double(n) => Ok(term(format!("{}^^xsd:double", quoted(&n)))),
+            Token::Integer(n) => Ok(term(&n, None)),
+            Token::Decimal(n) => Ok(term(&format!("{}^^xsd:decimal", quoted(&n)), None)),
+            Token::Double(n) => Ok(term(&format!("{}^^xsd:double", quoted(&n)), None)),
             Token::Text(s) => {
                 let s = if self.entities && s.contains('&') {
                     quick_xml::escape::unescape(&s)
@@ -442,7 +515,7 @@ impl Parser<'_> {
                 } else {
                     s
                 };
-                Ok(Expr::One(One { text: quoted(&s), string: Some(s), term: true }))
+                Ok(term(&quoted(&s), Some(s)))
             }
             Token::Variable(name) => self
                 .variables
@@ -516,7 +589,7 @@ impl Parser<'_> {
         let cast = CASTS.contains(&datatype);
         if let Expr::One(One { string: Some(s), .. }) = &argument {
             if LITERALS.contains(&datatype) || cast && self.constructors == Constructors::Literals {
-                return Ok(term(format!("{}^^xsd:{datatype}", quoted(s))));
+                return Ok(term(&format!("{}^^xsd:{datatype}", quoted(s)), None));
             }
         }
         cast_to(&format!("xs:{datatype}"), one(argument)?).map(computed)
@@ -580,16 +653,11 @@ pub(super) fn query(
             Expr::One(e) => vec![e],
             Expr::Many(items) => items,
         };
-        let rows: Vec<String> =
-            items.iter().map(|e| format!("{{ BIND({} AS ?x) }}", e.text)).collect();
-        let body = if rows.is_empty() { "FILTER(false)".into() } else { rows.join(" UNION ") };
-        let text = format!("SELECT ({function}(?x) AS ?r) {{ {body} }}");
-        return Ok(Query { text, term: false });
+        let expressions = items.into_iter().map(|e| e.text).collect();
+        return Ok(Query { expressions, aggregate: Some(function), term: false });
     }
     match parse(tokens, variables, entities, constructors)? {
-        Expr::One(e) => {
-            Ok(Query { text: format!("SELECT ({} AS ?r) {{}}", e.text), term: e.term })
-        }
+        Expr::One(e) => Ok(Query { expressions: vec![e.text], aggregate: None, term: e.term }),
         Expr::Many(_) => Err("a sequence".into()),
     }
 }
