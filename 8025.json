@@ -9,7 +9,7 @@
  "reruns": 2,
  "built_with": "",
  "fixes_main": "",
- "note": "main changed .github/workflows/docs-quality.yml ci/path-ownership.toml since the green run, so ci-fast and docs-quality were started again.",
+ "note": "waits for #7973, which is before it: both change crates/sparq-kb/",
  "side_check_ok": "",
  "state": "waiting",
  "requested": [
