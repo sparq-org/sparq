@@ -5,11 +5,19 @@
  "message": "",
  "thread": "cmsg_01SxfworQBfyevnJT75QXMSGHcYeSCgkLUr9C293LwnSnD",
  "joined": "2026-12-30T23:01:22.704373+00:00",
- "hold_from": "2026-12-31T14:06:20.424447+00:00",
- "reruns": 0,
+ "hold_from": "2026-12-31T15:48:15.273690+00:00",
+ "reruns": 1,
  "built_with": "",
  "fixes_main": "",
- "note": "NOT MERGED #8079: main is broken, waiting for release: v0.2.0 can't be built for Windows, main waits for the 0.2.1 version commit (private-fix thread)",
+ "note": "main changed ci/path-ownership.toml since the green run, so ci-fast and docs-quality were started again.",
  "side_check_ok": "",
- "state": "waiting"
+ "state": "waiting",
+ "requested": [
+  52856932344,
+  1
+ ],
+ "requested_docs": [
+  52856932925,
+  1
+ ]
 }
