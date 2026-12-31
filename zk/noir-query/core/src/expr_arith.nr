@@ -111,7 +111,7 @@ pub(crate) fn small_word(value: Field) -> u32 {
     out
 }
 
-comptime fn powers_of_two<let N: u32>(first: u32) -> [Field; N] {
+pub(crate) comptime fn powers_of_two<let N: u32>(first: u32) -> [Field; N] {
     let mut out: [Field; N] = [1; N];
     for _ in 0..first { out[0] = out[0] * 2; }
     for i in 1..N { out[i] = out[i - 1] * 2; }

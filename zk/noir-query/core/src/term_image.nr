@@ -51,8 +51,10 @@ comptime fn power_table<let A: u32, let T: u32>(factor: u64) -> [[Field; T]; A] 
     table
 }
 
+// The compiler shares a hint between two equal checks, unless the hint copies an
+// array that it is given.
 unconstrained fn normalize<let K: u32>(value: [Field; K]) -> [Field; K] {
-    let mut out = value;
+    let mut out = [0; K];
     let mut carry: Field = 0;
     for i in 0..K {
         let sum = value[i] + carry;
@@ -84,7 +86,7 @@ unconstrained fn difference<let K: u32>(a: [Field; K], b: [Field; K]) -> [Field;
 
 // The product and whether it exceeds the capacity.
 unconstrained fn times<let K: u32>(a: [Field; K], factor: Field) -> ([Field; K], bool) {
-    let mut out = a;
+    let mut out = [0; K];
     let mut carry: Field = 0;
     for i in 0..K {
         let sum = a[i] * factor + carry;

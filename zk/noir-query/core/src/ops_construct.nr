@@ -1,5 +1,7 @@
 //! Exact CONSTRUCT on the projected solution bag. Research grade and externally unaudited.
-use crate::table::{Table, TermCell, check_table, equal_row, same_row, same_term, unbound};
+use crate::table::{
+    check_rows, check_table, identity, ordered, packed, Positions, positions, repeats, Table, TermCell, unbound,
+};
 
 // Slots are wired by the plan. Fresh indices start at one and repeat within a solution.
 pub struct Slot {
@@ -35,67 +37,94 @@ fn instantiate<let V: u32>(row: [TermCell; V], r: u32, slot: Slot) -> TermCell {
     cell
 }
 
-struct Identity {
-    active: bool,
-    fresh: bool,
-    cell: TermCell,
-    label: u32,
+// The triple of a solution, and whether it is one.
+fn triple_of<let V: u32>(row: [TermCell; V], r: u32, live: bool, slots: [Slot; 3]) -> ([TermCell; 3], bool) {
+    let mut triple = [unbound(); 3];
+    for p in 0..3 { triple[p] = instantiate(row, r, slots[p]); }
+    let valid = live & triple[0].bound & (triple[0].kind != 3) & (triple[1].kind == 1) & triple[2].bound;
+    (triple, valid)
 }
 
-// The verifier derives the public labels from RDFC-1.0. Prove one bijection
-// between the instantiated blanks and those labels, including across positions.
-// The fresh tag keeps (row, template index) apart from all scoped input blanks.
-fn check_pair(a: Identity, b: Identity) {
-    let identical = (a.fresh == b.fresh) & same_term(a.cell, b.cell);
-    assert(!(a.active & b.active) | (identical == (a.label == b.label)), "CONSTRUCT blank identity");
-}
-
+/// The result holds each triple of the solutions once, in order. Its blank
+/// nodes have the labels that the verifier derives with RDFC-1.0.
 pub fn construct<let R: u32, let V: u32, let T: u32, let N: u32>(
     input: Table<R, V>, template: [[Slot; 3]; T], labels: [[u32; 2]; N], result: Table<N, 3>,
 ) {
     check_table(input);
-    check_table(result);
-    let mut witnessed = [false; N];
-    let mut identities = [[Identity { active: false, fresh: false, cell: unbound(), label: 0 }; 2]; N];
-    for r in 0..R {
-        for t in 0..T {
-            let i = r * T + t;
-            let mut triple = [unbound(); 3];
-            for p in 0..3 { triple[p] = instantiate(input.rows[r], r, template[t][p]); }
-            let valid = (r < input.len) & triple[0].bound & (triple[0].kind != 3)
-                & (triple[1].kind == 1) & triple[2].bound;
-            for b in 0..2 {
-                let p = b * 2;
-                let active = valid & (triple[p].kind == 2);
-                identities[i][b] = Identity { active, fresh: template[t][p].fresh != 0,
-                    cell: triple[p], label: labels[i][b] };
-                if active {
-                    triple[p] = TermCell { bound: true, kind: 2, enc: labels[i][b] as Field,
-                        scope: 0, key_class: 0, key: 0, dt: 0, lang: 0 };
-                }
-            }
-            // A match can cover many pairs, but every active output needs a producer.
-            let mut covered = false;
-            for j in 0..N {
-                let hit = (j < result.len) & equal_row(triple, result.rows[j]);
-                covered = covered | hit;
-                witnessed[j] = witnessed[j] | (valid & hit);
-            }
-            assert(!valid | covered, "CONSTRUCT missing triple");
-        }
-    }
-    for i in 0..N {
-        assert((i >= result.len) | witnessed[i], "CONSTRUCT extra triple");
-        // check_table establishes nondecreasing order.
-        if i > 0 {
-            assert((i >= result.len) | !same_row(result.rows[i-1], result.rows[i]), "CONSTRUCT duplicate triple");
-        }
+    let mut triples = [[unbound(); 3]; N];
+    let mut valid = [0; N];
+    let mut keys = [[[0; 2]; 1]; 2 * N];
+    let mut blanks = [false; 2 * N];
+    let mut names: [u32; 2 * N] = [0; 2 * N];
+    for r in 0..R { for t in 0..T {
+        let i = r * T + t;
+        let (mut triple, holds) = triple_of(input.rows[r], r, r < input.len, template[t]);
         for b in 0..2 {
-            for j in 0..N {
-                for c in 0..2 {
-                    if (j < i) | ((j == i) & (c < b)) { check_pair(identities[i][b], identities[j][c]); }
-                }
+            let p = b * 2;
+            let blank = holds & (triple[p].kind == 2);
+            // A fresh node is another one than any node of the data. Its tag
+            // has the third kind, which no blank node has.
+            let mut key = identity(triple[p]);
+            key[1] += if template[t][p].fresh != 0 { 0x100000000 } else { 0 };
+            keys[2 * i + b] = [key];
+            blanks[2 * i + b] = blank;
+            names[2 * i + b] = labels[i][b];
+            if blank {
+                triple[p] = TermCell { bound: true, kind: 2, enc: labels[i][b] as Field,
+                    scope: 0, key_class: 0, key: 0, dt: 0, lang: 0 };
             }
         }
-    }
+        triples[i] = triple;
+        valid[i] = holds as Field;
+    } }
+    // Two of these nodes have one label exactly if they are one node.
+    crate::classes::assert_labels(keys, blanks, names);
+    // Safety: assert_graph accepts only the places of equal triples.
+    let (at, source) = unsafe { places(triples, valid, result) };
+    assert_graph(triples, valid, result, at, source);
+}
+
+// Every valid triple is at its place in the result, and no other triple has a
+// place. Every row of the result names a triple whose place it is.
+pub(crate) fn assert_graph<let N: u32>(
+    triples: [[TermCell; 3]; N], valid: [Field; N], result: Table<N, 3>, at: [u16; N], source: [u16; N],
+) {
+    // Safety: this only names what is wrong. It proves nothing.
+    let rows = unsafe { distinct_rows(result) };
+    check_rows(result, rows, true);
+    let at: Positions<N, N> = positions(at);
+    let source: Positions<N, N> = positions(source);
+    let mut live = [0; N];
+    for j in 0..N { live[j] = (j < result.len) as Field; }
+    let shown = at.read(live);
+    for i in 0..N { assert(shown[i] == valid[i], "CONSTRUCT missing triple"); }
+    for p in 0..3 { for f in 0..5 {
+        let held = at.read(result.rows.map(|row: [TermCell; 3]| packed(row[p])[f]));
+        for i in 0..N { assert(held[i] == valid[i] * packed(triples[i][p])[f], "CONSTRUCT missing triple"); }
+    } }
+    let mut own = [0; N];
+    for i in 0..N { own[i] = valid[i] * (at.at(i) as Field + 1); }
+    let named = source.read(own);
+    for j in 0..N { assert(named[j] == live[j] * (j as Field + 1), "CONSTRUCT extra triple"); }
+}
+
+unconstrained fn distinct_rows<let N: u32>(result: Table<N, 3>) -> [Field; N] {
+    assert(!repeats(result), "CONSTRUCT duplicate triple");
+    ordered(result)
+}
+
+unconstrained fn places<let N: u32>(
+    triples: [[TermCell; 3]; N], valid: [Field; N], result: Table<N, 3>,
+) -> ([u16; N], [u16; N]) {
+    let mut at = [N as u16; N];
+    let mut source = [N as u16; N];
+    for i in 0..N { if valid[i] == 1 {
+        for j in 0..N {
+            if (j < result.len) & crate::table::equal_row(triples[i], result.rows[j]) {
+                at[i] = j as u16;
+                source[j] = i as u16;
+            }
+        }
+    } }
+    (at, source)
 }

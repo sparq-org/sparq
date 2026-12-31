@@ -96,10 +96,9 @@ pub(crate) fn collect<let D: u32, let R: u32, let V: u32>(
     matched: [bool; D], projected: [[TermCell; V]; D], out: Table<R, V>,
     target: [u32; D], source: [u32; R],
 ) {
-    check_table(out);
-    for r in 1..R {
-        assert((r>=out.len)|!same_row(out.rows[r],out.rows[r-1]),"scan distinct bindings");
-    }
+    // Safety: this only names what is wrong. It proves nothing.
+    let rows = unsafe { distinct_rows(out) };
+    crate::table::check_rows(out, rows, true);
     let matches = matched.map(|m: bool| m as Field);
     let mut live = [0; R];
     for r in 0..R { live[r] = (r < out.len) as Field; }
@@ -130,6 +129,11 @@ pub(crate) fn collect<let D: u32, let R: u32, let V: u32>(
         assert(gap == matches[i] * (i as Field - first[i]), "scan first payload");
         gap.assert_max_bit_size::<14>();
     }
+}
+
+unconstrained fn distinct_rows<let R: u32, let V: u32>(out: Table<R, V>) -> [Field; R] {
+    assert(!crate::table::repeats(out), "scan distinct bindings");
+    crate::table::ordered(out)
 }
 
 unconstrained fn distance(required: bool, a: Field, b: Field) -> Field {
@@ -262,33 +266,49 @@ pub fn select<let R: u32, let V: u32>(
 /// The table is in presented order, so its own order numbers the blank nodes.
 pub fn select_sequence<let R: u32, let V: u32>(input: Table<R, V>, result: Table<R, V>) {
     crate::table::check_storage(input);
-    let mut released = input;
-    let mut labels: u32 = 0;
-    for r in 0..R { for v in 0..V {
-        let original = input.rows[r][v];
-        if (r < input.len) & original.bound & (original.kind == 2) {
-            let mut seen = false;
-            let mut label: Field = 0;
-            for prior_row in 0..r + 1 { for prior_col in 0..V {
-                if ((prior_row < r) | (prior_col < v))
-                    & same_term(original, input.rows[prior_row][prior_col]) {
-                    seen = true;
-                    label = released.rows[prior_row][prior_col].enc;
-                }
-            } }
-            if !seen { labels = labels + 1; label = labels as Field; }
-            released.rows[r][v] = TermCell {
-                bound: true, kind: 2, enc: label, key_class: 0, key: 0, dt: 0, lang: 0, scope: 0,
-            };
-        } else {
-            released.rows[r][v].key_class = 0;
-            released.rows[r][v].key = 0;
-        }
-    } }
+    // Safety: one label fits each blank node.
+    let labels = unsafe { first_labels(input) };
+    assert_first_labels(input, labels);
+    let released = relabel(input, labels);
     assert(released.len == result.len, "operator length");
     for i in 0..R {
         assert(crate::table::equal_row(released.rows[i], result.rows[i]), "canonical permutation");
     }
+}
+
+// The first blank node has label one. Each later one has the label of an
+// earlier one or the next label. Relabelling checks that two nodes have one
+// label exactly if they are equal, so a new node has the next label.
+pub(crate) fn assert_first_labels<let R: u32, let V: u32>(input: Table<R, V>, labels: [[u32; V]; R]) {
+    std::static_assert(R * V < 0x4000, "labels of a sequence");
+    let mut last: Field = 0;
+    for r in 0..R { for v in 0..V {
+        let original = input.rows[r][v];
+        let blank = (r < input.len) & original.bound & (original.kind == 2);
+        let label = labels[r][v] as Field;
+        last += (blank & (label == last + 1)) as Field;
+        assert(!blank | (label != 0), "first blank label");
+        (blank as Field * (last - label)).assert_max_bit_size::<14>();
+    } }
+}
+
+unconstrained fn first_labels<let R: u32, let V: u32>(input: Table<R, V>) -> [[u32; V]; R] {
+    let mut labels = [[0; V]; R];
+    let mut count = 0;
+    for r in 0..R { for v in 0..V {
+        let original = input.rows[r][v];
+        if (r < input.len) & original.bound & (original.kind == 2) {
+            for i in 0..r * V + v {
+                let (row, column) = (i / V, i % V);
+                if (labels[r][v] == 0) & same_term(original, input.rows[row][column]) { labels[r][v] = labels[row][column]; }
+            }
+            if labels[r][v] == 0 {
+                count += 1;
+                labels[r][v] = count;
+            }
+        }
+    } }
+    labels
 }
 
 /// Terminal SELECT only. The verifier checks uniqueness after re-encoding.

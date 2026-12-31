@@ -1,4 +1,4 @@
-use crate::ops_construct::{blank, column, constant, construct};
+use crate::ops_construct::{assert_graph, blank, column, constant, construct};
 use crate::table::{Table, empty, TermCell, unbound};
 
 fn term(kind: u8, enc: Field) -> TermCell {
@@ -34,7 +34,7 @@ fn repeated_output() {
     construct(bag(), [[column(0); 3]], [[0; 2]; 2], result);
 }
 
-#[test(should_fail_with = "CONSTRUCT blank identity")]
+#[test(should_fail_with = "released blank label")]
 fn collapsed_solutions() {
     let mut result = empty::<2, 3>();
     result.len = 1;
@@ -42,7 +42,7 @@ fn collapsed_solutions() {
     construct(bag(), [[blank(1), constant(term(1, 8)), column(0)]], [[1, 0]; 2], result);
 }
 
-#[test(should_fail_with = "CONSTRUCT blank identity")]
+#[test(should_fail_with = "released blank label")]
 fn split_subject_and_object() {
     let mut result = empty::<2, 3>();
     result.len = 1;
@@ -69,4 +69,61 @@ fn order_profile_fresh_per_duplicate() {
         labels[i][0] = i + 1;
     }
     construct(input, [[blank(1), constant(term(1, 8)), column(0)]], labels, result);
+}
+
+// Two solutions have the triples a, b and a again, and one that is no triple.
+fn listed(result: Table<4, 3>, at: [u16; 4], source: [u16; 4]) {
+    let (a, b) = ([term(1, 5), term(1, 8), term(1, 7)], [term(1, 6), term(1, 8), term(1, 7)]);
+    assert_graph([a, b, a, [unbound(); 3]], [1, 1, 1, 0], result, at, source);
+}
+fn both() -> Table<4, 3> {
+    let mut result = empty::<4, 3>();
+    result.len = 2;
+    result.rows[0] = [term(1, 5), term(1, 8), term(1, 7)];
+    result.rows[1] = [term(1, 6), term(1, 8), term(1, 7)];
+    result
+}
+
+#[test]
+fn each_producer_of_a_triple_is_accepted() {
+    listed(both(), [0, 1, 0, 4], [0, 1, 4, 4]);
+    listed(both(), [0, 1, 0, 4], [2, 1, 4, 4]);
+}
+#[test(should_fail_with = "CONSTRUCT missing triple")]
+fn a_triple_has_the_place_of_its_equal() { listed(both(), [1, 1, 0, 4], [2, 1, 4, 4]); }
+#[test(should_fail_with = "CONSTRUCT missing triple")]
+fn a_valid_triple_has_a_place() { listed(both(), [0, 1, 4, 4], [0, 1, 4, 4]); }
+#[test(should_fail_with = "CONSTRUCT missing triple")]
+fn an_invalid_triple_has_no_place() { listed(both(), [0, 1, 0, 0], [0, 1, 4, 4]); }
+#[test(should_fail_with = "CONSTRUCT missing triple")]
+fn no_triple_has_a_place_behind_the_result() { listed(both(), [0, 1, 2, 4], [0, 1, 4, 4]); }
+#[test(should_fail_with = "CONSTRUCT extra triple")]
+fn a_row_names_a_triple_at_its_place() { listed(both(), [0, 1, 0, 4], [0, 0, 4, 4]); }
+#[test(should_fail_with = "CONSTRUCT extra triple")]
+fn a_row_names_a_valid_triple() { listed(both(), [0, 1, 0, 4], [0, 3, 4, 4]); }
+#[test(should_fail_with = "CONSTRUCT extra triple")]
+fn each_row_names_a_triple() { listed(both(), [0, 1, 0, 4], [0, 4, 4, 4]); }
+#[test(should_fail_with = "CONSTRUCT missing triple")]
+fn the_payload_of_a_triple_is_shown() {
+    let mut result = both();
+    result.rows[0][2].dt = 3;
+    listed(result, [0, 1, 0, 4], [0, 1, 4, 4]);
+}
+#[test(should_fail_with = "CONSTRUCT missing triple")]
+fn a_shown_term_has_no_key() {
+    let mut result = both();
+    result.rows[0][2].key_class = 1;
+    listed(result, [0, 1, 0, 4], [0, 1, 4, 4]);
+}
+
+#[test(should_fail_with = "released blank label")]
+fn a_fresh_node_is_no_node_of_the_data() {
+    // The node of the data has the number and the scope of the first fresh one.
+    let mut node = term(2, 1);
+    node.scope = 1;
+    let input = Table { len: 1, rows: [[node], [unbound()]] };
+    let mut result = empty::<2, 3>();
+    result.len = 1;
+    result.rows[0] = [term(2, 1), term(1, 8), term(2, 1)];
+    construct(input, [[blank(1), constant(term(1, 8)), column(0)]], [[1, 1], [0, 0]], result);
 }

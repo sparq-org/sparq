@@ -1,6 +1,9 @@
 //! The supplied positions of table rows: every wrong list is refused, whatever
 //! computed it. Four rows compare all positions, eight rows read a memory.
-use crate::table::{Table, TermCell, assert_canonicalized, assert_selection, assert_sorted_at, assert_subsequence_at, unbound};
+use crate::table::{
+    Table, TermCell, assert_canonicalized, assert_selection, assert_sorted_at, assert_subsequence_at,
+    check_rows, unbound,
+};
 
 fn iri(n: Field) -> TermCell {
     TermCell { bound: true, kind: 1, enc: n, key_class: 0, key: 0, dt: 0, lang: 0, scope: 0 }
@@ -129,4 +132,41 @@ fn subsequence_refuses_a_missing_row() {
 #[test(should_fail_with = "canonical payload")]
 fn subsequence_refuses_another_payload() {
     subsequence::<8, 2>([tagged(1, 7), iri(2), iri(3)], 2, [iri(1), iri(2)], [0, 1]);
+}
+
+fn pairs(rows: [[Field; 2]; 3]) -> Table<4, 2> {
+    let mut out = crate::table::empty::<4, 2>();
+    for i in 0..3 { out.rows[i] = [iri(rows[i][0]), iri(rows[i][1])]; }
+    out.len = 3;
+    out
+}
+
+// Not the names of the rows but the constraints refuse these.
+#[test]
+fn different_rows_are_a_distinct_table() {
+    check_rows(table::<4, 3>([iri(1), iri(2), iri(3)]), [1, 1, 1, 0], true);
+    check_rows(pairs([[1, 5], [1, 6], [2, 5]]), [1, 1, 1, 0], true);
+    check_rows(crate::table::empty::<4, 2>(), [0; 4], true);
+    let mut one = crate::table::empty::<2, 0>();
+    one.len = 1;
+    check_rows(one, [1, 0], true);
+}
+#[test]
+fn equal_rows_are_an_ordered_table() {
+    check_rows(table::<4, 3>([iri(1), iri(2), iri(2)]), [1, 1, 1, 0], false);
+    check_rows(pairs([[1, 5], [1, 5], [2, 5]]), [1, 1, 1, 0], false);
+}
+#[test(should_fail_with="call to assert_max_bit_size")]
+fn equal_rows_are_no_distinct_table() { check_rows(table::<4, 3>([iri(1), iri(2), iri(2)]), [1, 1, 1, 0], true); }
+#[test(should_fail_with="call to assert_max_bit_size")]
+fn equal_rows_of_two_columns_are_no_distinct_table() {
+    check_rows(pairs([[1, 5], [1, 5], [2, 5]]), [1, 1, 1, 0], true);
+}
+#[test(should_fail_with="table order")]
+fn a_distinct_table_has_no_row_that_is_not_live() { check_rows(table::<4, 3>([iri(1), iri(2), iri(2)]), [1, 1, 0, 0], true); }
+#[test(should_fail_with="equal rows")]
+fn two_rows_without_columns_are_equal() {
+    let mut two = crate::table::empty::<2, 0>();
+    two.len = 2;
+    check_rows(two, [1, 1], true);
 }

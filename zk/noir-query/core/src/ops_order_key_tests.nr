@@ -185,6 +185,8 @@ fn strings_without_xml_characters_are_not_valid() {
 #[test(should_fail_with = "noncharacter")]
 fn a_noncharacter_cannot_be_kept_back() { check_noncharacters([239, 191, 190, 0], [false; 4]); }
 #[test(should_fail_with = "noncharacter")]
+fn the_other_noncharacter_cannot_be_kept_back() { check_noncharacters([97, 239, 191, 191], [false; 4]); }
+#[test(should_fail_with = "noncharacter")]
 fn a_character_is_no_noncharacter() { check_noncharacters([239, 191, 189, 0], [true, false, false, false]); }
 #[test(should_fail_with = "noncharacter")]
 fn no_noncharacter_starts_in_the_last_two_bytes() { check_noncharacters([97, 97, 239, 191], [false, false, true, false]); }

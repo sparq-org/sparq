@@ -319,7 +319,13 @@ pub(crate) fn checked_profiled_literal<let L:u32,let D:u32,let G:u32>(cell:TermC
         let ieee = (cell.dt == crate::suite_constants::DT_FLOAT) | (cell.dt == crate::suite_constants::DT_DOUBLE);
         if integer | (cell.dt == DT_DECIMAL) | ieee {
             assert(actual.dt == cell.dt, "datatype specialization differs");
-            let key = crate::term_key::number_key(text, values.number, cell.dt, integer, ieee).1;
+            let key = if (L <= crate::term_image::MAX_DIGITS) & ieee {
+                let (valid, nan, bits, _) = values.image;
+                let wide = crate::expr_arith::widened(bits, cell.dt == crate::suite_constants::DT_FLOAT);
+                crate::term_key::float_key(valid, nan, wide).1
+            } else {
+                crate::term_key::number_key(text, values.number, cell.dt, integer, ieee & (L > crate::term_image::MAX_DIGITS)).1
+            };
             assert(actual.key == key, "key disagrees with lexical form");
         }
     }
@@ -344,6 +350,9 @@ pub(crate) fn checked_profiled_literal<let L:u32,let D:u32,let G:u32>(cell:TermC
 pub(crate) struct Readings<let L:u32> {
     number:crate::term_number::Number<L>,
     calendar:crate::term_calendar::Calendar,
+    // The nearest binary64 number, or the nearest binary32 one for xsd:float.
+    // A text of over MAX_DIGITS characters has none here.
+    image:(bool,bool,u64,u8),
 }
 /// Call it for every row outside the row's condition: later readers of the same
 /// bytes then share the table reads. It accepts any text. `dt` is the datatype
@@ -358,6 +367,10 @@ pub(crate) fn read_values<let L:u32,let D:u32,let G:u32>(raw:BoundedTermOpening<
         out.calendar=scan.calendar(if (profile & READ_DATETIME) == 0 {true}
             else if (profile & READ_DATE) == 0 {false} else {dt==DT_DATE});
     } else if numeric {out.number=crate::term_number::read(text);}
+    if numeric & (L <= crate::term_image::MAX_DIGITS) {
+        out.image=crate::term_float::ranked_parts(
+            crate::term_float::number_parts(text,out.number),dt==crate::suite_constants::DT_FLOAT);
+    }
     out
 }
 /// The complete bounded suite opening is shared with the envelope consumer.

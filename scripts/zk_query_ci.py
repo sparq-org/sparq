@@ -192,7 +192,7 @@ def operator_contract(name: str) -> str:
 NOIR_FILTERS = tuple(operator_contract(f"{op}_") for op in OPERATORS) + (
     "ops_closed_join::rows_join_", "ops_closed_join::values_unbound_", "ops_closed_join::blank_scope_",
     "ops_core_scan_tests::indexed_scan_",
-    "ops_path_tests::",
+    "ops_path_tests::", "ops_core_list_tests::", "ops_key_number_tests::",
     "ops_core_tests::rows_", "ops_core_reads::", "ops_core_suite::table_identity_", "ops_core_tests::identity_",
     "ops_core_tests::expression_temporal_key_",
     "ops_core_tests::expression_same_type_strings_compare_authenticated_identity",

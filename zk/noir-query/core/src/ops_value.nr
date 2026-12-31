@@ -56,7 +56,7 @@ pub fn ebv<let L: u32>(x: Value<L>) -> (Lane<bool>, bool) {
 
 fn clock(c: TermCell) -> bool { (c.dt == DT_DATETIME) | (c.dt == DT_DATETIMESTAMP) }
 
-fn formed(a: Moment) -> bool { a.valid | a.beyond }
+pub(crate) fn formed(a: Moment) -> bool { a.valid | a.beyond }
 
 // What a comparison reads of a term, without its spelling. A term is read once,
 // also if it is compared with many others.
@@ -198,7 +198,7 @@ pub(crate) fn other_value<let L: u32>(cell: TermCell, text: BoundedVec<u8, L>) -
 pub(crate) struct TimeOperand<let L: u32> {
     cell: TermCell,
     text: BoundedVec<u8, L>,
-    at: Moment,
+    pub(crate) at: Moment,
 }
 
 pub(crate) fn read_time<let L: u32, let D: u32, let G: u32>(
@@ -225,38 +225,52 @@ pub(crate) fn time_equality<let L: u32>(x: TimeOperand<L>, y: TimeOperand<L>) ->
     }
 }
 
+/// A public date or dateTime constant. `at` counts milliseconds from the start
+/// of the Unix epoch, and is zero for any other term.
+pub(crate) struct TimeConstant {
+    pub(crate) cell: TermCell,
+    date: bool,
+    pub(crate) timed: bool,
+    pub(crate) at: Field,
+}
+
+/// It accepts any term with a checked key. Call it outside the condition of a
+/// row: all rows then share the result.
+pub(crate) fn time_constant(cell: TermCell) -> TimeConstant {
+    let date = cell.key_class == 8;
+    let timed = date | (cell.key_class == 3) | (cell.key_class == 4);
+    let class = if timed { cell.key_class } else { 0 };
+    let word = crate::ops_core_expr::temporal_payload_for_class(if timed { cell.key } else { 0 }, class);
+    // The key holds a civil day or a millisecond count, biased by 2^63.
+    let count = if timed { word - 0x8000000000000000 } else { 0 };
+    TimeConstant { cell, date, timed, at: count * if date { 86400000 } else { 1 } }
+}
+
 pub(crate) fn time_parameter<let L: u32>(
-    x: TimeOperand<L>, parameter: TermCell, op: u8,
+    x: TimeOperand<L>, y: TimeConstant, op: u8,
 ) -> (Lane<bool>, bool) {
-    let date = parameter.key_class == 8;
-    let datetime = (parameter.key_class == 3) | (parameter.key_class == 4);
+    let parameter = y.cell;
     if parameter.kind != 3 {
         truth(false, (op != EQ) | !parameter.bound)
     } else if (op == EQ) & same_term(x.cell, parameter) { truth(true, false) }
     else if !formed(x.at) { truth(false, true) }
-    else if !date & !datetime {
+    else if !y.timed {
         let valued = crate::ops_core_expr::valued(parameter);
         assert(!valued | !crate::ops_core_expr::keyless_time(parameter), "comparison without a lexical form");
         truth(false, (op != EQ) | !valued)
-    } else if date != (x.cell.dt == DT_DATE) { truth(false, op != EQ) }
+    } else if y.date != (x.cell.dt == DT_DATE) { truth(false, op != EQ) }
     else {
         assert(x.at.valid, "calendar range");
-        let target = crate::ops_core_expr::temporal_payload_for_class(
-            parameter.key, parameter.key_class,
-        ) as u64;
-        let time = (target ^ 0x8000000000000000) as i64;
-        // The public key is a civil day or a signed millisecond count.
-        let days = if date { time } else { 0 };
-        assert((days >= -4000000) & (days <= 4000000));
-        let rem = time % 1000;
-        let before_epoch = rem < 0;
-        let ms = if date { 0 } else { (rem + if before_epoch { 1000 } else { 0 }) as u32 };
-        let whole = if date { days * 86400 }
-            else { time / 1000 - before_epoch as i64 };
-        crate::expr_compare::time_relation(
-            x.at.second, (whole as u64) ^ 0x8000000000000000,
-            (x.at.millis == ms) & x.at.precise, x.at.millis < ms, op,
-        )
+        // Later digits of the seconds move the instant behind its millisecond.
+        let at = (x.at.second as Field - 0x8000000000000000) * 1000 + x.at.millis as Field;
+        let same = at == y.at;
+        // Both are far below 2^91 on either side of zero.
+        let less = if op == EQ { false } else {
+            let shift: Field = 0x80000000000000000000000;
+            crate::term::bounded_lt::<92>(at + shift, y.at + shift)
+        };
+        let equal = same & x.at.precise;
+        truth(relation(equal, less, !equal & !less, op), false)
     }
 }
 
@@ -264,10 +278,9 @@ pub(crate) fn time_parameter<let L: u32>(
 // noncompact class of a valid exact numeral proves it has nonzero digits
 // beyond scale 18 or a magnitude outside the compact range. It cannot be
 // equal to a compact exact number. IEEE promotion can still produce a tie.
-pub(crate) struct DecimalImages<let W: u32> {
-    single: Field,
-    double: Field,
-    exact: [Field; W],
+pub(crate) struct DecimalImages {
+    pub(crate) single: Field,
+    pub(crate) double: Field,
 }
 
 fn lexical<let L: u32, let D: u32, let G: u32>(
@@ -277,23 +290,40 @@ fn lexical<let L: u32, let D: u32, let G: u32>(
     BoundedVec::from_parts_unchecked(raw.lexical, raw.lexical_len)
 }
 
+/// Both images of an exact number, also of one outside the exact tower. `float`
+/// is set for an xsd:float, which has none here. The read checker does the same
+/// conversion for every row, so all of them share it.
 pub(crate) fn decimal_images<let L: u32, let D: u32, let G: u32>(
-    raw: crate::suite_entry::BoundedTermOpening<L, D, G>,
-) -> DecimalImages<2 * (L / 72) + 2> {
-    // Every spelling has both images, also one outside the exact tower.
-    let parts = crate::term_float::parts(lexical(raw));
-    let (_, _, bits, position) = crate::term_float::ranked_parts(parts, false);
+    raw: crate::suite_entry::BoundedTermOpening<L, D, G>, float: bool,
+) -> DecimalImages {
+    let (_, _, bits, position) = crate::term_float::ranked_parts(number_parts(raw), float);
+    let bits = if float { 0 } else { bits };
     let single = crate::expr_arith::widen_float(
         crate::expr_arith::narrow_float(bits, position) as u64,
     );
     DecimalImages {
         single: crate::term_key::float_key(true, false, single).1,
         double: crate::term_key::float_key(true, false, bits).1,
-        exact: crate::ops_position::number(parts, !parts.exponent),
     }
 }
 
-pub(crate) fn decimal_parameter<let W: u32>(x: DecimalImages<W>, other: TermCell) -> (Lane<bool>, bool) {
+/// The digits of an exact number. Two numbers are equal if these are.
+pub(crate) fn decimal_words<let L: u32, let D: u32, let G: u32>(
+    raw: crate::suite_entry::BoundedTermOpening<L, D, G>,
+) -> [Field; 2 * (L / 72) + 2] {
+    let parts = number_parts(raw);
+    crate::ops_position::number(parts, !parts.exponent)
+}
+
+// A column with one of these also has its instant read. One walk serves both.
+fn number_parts<let L: u32, let D: u32, let G: u32>(
+    raw: crate::suite_entry::BoundedTermOpening<L, D, G>,
+) -> crate::term_float::Parts<L> {
+    let text = lexical(raw);
+    crate::term_float::number_parts(text, crate::term_calendar::scan(text).number())
+}
+
+pub(crate) fn decimal_parameter(x: DecimalImages, other: TermCell) -> (Lane<bool>, bool) {
     if !other.bound { truth(false, true) }
     else if other.kind != 3 { truth(false, false) }
     else if other.key_class == 2 {
@@ -302,33 +332,34 @@ pub(crate) fn decimal_parameter<let W: u32>(x: DecimalImages<W>, other: TermCell
     } else { truth(false, !crate::ops_core_expr::valued(other)) }
 }
 
-pub(crate) fn decimal_equality<let W: u32>(a: DecimalImages<W>, b: DecimalImages<W>) -> (Lane<bool>, bool) {
-    truth(a.exact == b.exact, false)
-}
-
 // Public numeric and calendar parameters with a compact key retain
 // their reusable circuit. The read checker authenticates every private
 // spelling. A non-keyable parameter uses the full pair comparison above.
-pub(crate) fn compare_parameter<let L: u32, let D: u32, let G: u32>(
-    cell: TermCell, raw: crate::suite_entry::BoundedTermOpening<L, D, G>,
-    parameter: TermCell, family: u8, op: u8,
+// `rank` and `time` are the decimal_rank and the read_time of the cell, and
+// `constant` is the parameter.
+pub(crate) fn compare_parameter<let L: u32>(
+    cell: TermCell, rank: (Field, bool), time: TimeOperand<L>, constant: TimeConstant, family: u8, op: u8,
 ) -> (Lane<bool>, bool) {
+    let parameter = constant.cell;
     if (op == EQ) & crate::ops_core_expr::keyless_exact(cell) {
         assert(parameter.key_class != 2, "comparison without a lexical form");
         truth(false, !parameter.bound
             | ((parameter.kind == 3) & !crate::ops_core_expr::valued(parameter)))
     } else if (op == EQ) | (family == 2) | (family == 3) {
-        time_parameter(read_time(cell, raw), parameter, op)
-    } else if family == 1 { compare_rank(cell, decimal_rank(raw), parameter, op) }
+        time_parameter(time, constant, op)
+    } else if family == 1 { compare_rank(cell, rank, parameter, op) }
     else { truth(false, true) }
 }
 
 // The position of a decimal among the comparison keys, and its sign, which
 // breaks a tie. Beyond the keys the position is that of the nearest end.
 pub(crate) fn decimal_rank<let L: u32, let D: u32, let G: u32>(
-    raw: crate::suite_entry::BoundedTermOpening<L, D, G>,
+    raw: crate::suite_entry::BoundedTermOpening<L, D, G>, clock: bool,
 ) -> (Field, bool) {
-    let (_, rank, negative) = crate::term_key::decimal_order(lexical(raw), crate::suite_constants::DT_DECIMAL, false);
+    // One walk serves the number and an instant, if the column has it read.
+    let text = lexical(raw);
+    let number = if clock { crate::term_calendar::scan(text).number() } else { crate::term_number::read(text) };
+    let (_, rank, negative) = crate::term_key::decimal_number(number, crate::suite_constants::DT_DECIMAL, false);
     (rank, negative)
 }
 
@@ -356,12 +387,18 @@ fn decimal_images_round_in_both_public_widths() {
     wide.lexical[1] = 46;
     wide.lexical[74] = 49;
     wide.lexical_len = 75;
-    let a = decimal_images(narrow);
-    let b = decimal_images(wide);
+    let a = decimal_images(narrow, false);
+    let b = decimal_images(wide, false);
     let zero = crate::term_key::float_key(true, false, 0).1;
     assert((a.single == zero) & (b.single == zero));
     assert_eq(a.double, crate::term_key::float_key(true, false, 0x316615e91d8f359d).1);
     assert_eq(b.double, crate::term_key::float_key(true, false, 0x30c69d9abe034955).1);
+}
+
+pub(crate) fn compared<let L: u32, let D: u32, let G: u32>(
+    cell: TermCell, raw: crate::suite_entry::BoundedTermOpening<L, D, G>, parameter: TermCell, family: u8, op: u8,
+) -> (Lane<bool>, bool) {
+    compare_parameter(cell, decimal_rank(raw, true), read_time(cell, raw), time_constant(parameter), family, op)
 }
 
 #[test]
@@ -378,9 +415,9 @@ fn ordered_parameters_retain_digits_beyond_the_comparison_key() {
     target.key_class = 1;
     target.key = crate::ops_closed_numeric::PREFIX + crate::ops_closed_numeric::OFFSET;
     let gt = crate::expr_compare::GT;
-    assert(crate::expr_core::filter_accept(compare_parameter(cell, raw, target, 1, gt)));
+    assert(crate::expr_core::filter_accept(compared(cell, raw, target, 1, gt)));
     target.key = target.key + 1;
-    assert(crate::expr_core::filter_accept(compare_parameter(
+    assert(crate::expr_core::filter_accept(compared(
         cell, raw, target, 1, crate::expr_compare::LT,
     )));
     cell.dt = DT_DATETIME;
@@ -394,11 +431,11 @@ fn ordered_parameters_retain_digits_beyond_the_comparison_key() {
     let parts = crate::term_calendar::calendar(public_text, false);
     target.key_class = parts.class;
     target.key = parts.key;
-    assert(crate::expr_core::filter_accept(compare_parameter(cell, earlier, target, 3, gt)));
+    assert(crate::expr_core::filter_accept(compared(cell, earlier, target, 3, gt)));
     cell.dt = DT_DATETIMESTAMP;
     cell.key_class = 0;
-    assert(crate::expr_core::filter_accept(compare_parameter(cell, earlier, target, 3, gt)));
+    assert(crate::expr_core::filter_accept(compared(cell, earlier, target, 3, gt)));
     earlier.lexical_len = 24;
     earlier.lexical[24] = 0;
-    assert(compare_parameter(cell, earlier, target, 3, gt).1);
+    assert(compared(cell, earlier, target, 3, gt).1);
 }

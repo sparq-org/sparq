@@ -205,7 +205,7 @@ pub fn field_lt(a: Field, b: Field) -> bool {
     crate::ascent::assert_order(low, a + b - low, less);
     less
 }
-unconstrained fn less_hint(a: Field, b: Field) -> bool { a.lt(b) }
+pub(crate) unconstrained fn less_hint(a: Field, b: Field) -> bool { a.lt(b) }
 
 /// The order of two values below 2^B, from the sign of their difference.
 /// The caller establishes both bounds.

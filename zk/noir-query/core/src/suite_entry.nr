@@ -226,8 +226,11 @@ pub(crate) fn merge_mixed_rows<let N: u32, let S: u32, let K: u32>(
 /// An absent term has the zero opening.
 pub(crate) fn is_absent<let L: u32, let D: u32, let G: u32>(raw: BoundedTermOpening<L, D, G>) -> bool {
     // Each summand has an integer type, so the sum is zero only if each of them is.
-    raw.bound as Field + raw.kind as Field + raw.lexical_len as Field + raw.datatype_len as Field
-        + raw.language_len as Field + byte_total(raw) == 0
+    let total = raw.bound as Field + raw.kind as Field + raw.lexical_len as Field + raw.datatype_len as Field
+        + raw.language_len as Field + byte_total(raw);
+    // Its condition multiplies the sum once, not each of its bytes.
+    std::as_witness(total);
+    total == 0
 }
 fn assert_raw_padding<let L: u32, let D: u32, let G: u32>(raw: BoundedTermOpening<L,D,G>) {
     assert(byte_total(raw) == 0, "non-zero padding");

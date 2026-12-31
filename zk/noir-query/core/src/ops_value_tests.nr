@@ -11,13 +11,14 @@ use crate::suite_constants::{
 use crate::table::{same_term, TermCell};
 use std::collections::bounded_vec::BoundedVec;
 
-struct Term<let L: u32> {
-    cell: TermCell,
+pub(crate) struct Term<let L: u32> {
+    pub(crate) cell: TermCell,
+    pub(crate) raw: crate::suite_entry::BoundedTermOpening<L, 53, 2>,
     text: BoundedVec<u8, L>,
     opened: crate::ops_lexical::Opened<L, 53, 2>,
     number: crate::ops_number::Parsed<L>,
-    at: crate::ops_calendar::Moment,
-    ill_typed: bool,
+    pub(crate) at: crate::ops_calendar::Moment,
+    pub(crate) ill_typed: bool,
 }
 
 // A name of an XSD datatype, padded with zeros.
@@ -38,9 +39,9 @@ fn named(dt: Field) -> ([u8; 53], u32) {
     else { ("http://www.w3.org/1999/02/22-rdf-syntax-ns#langString".as_bytes(), 53) }
 }
 
-struct Spelling<let L: u32> { lexical: [u8; L], len: u32, dt: Field }
+pub(crate) struct Spelling<let L: u32> { lexical: [u8; L], len: u32, dt: Field }
 
-fn literal<let N: u32, let L: u32>(value: str<N>, dt: Field) -> Spelling<L> {
+pub(crate) fn literal<let N: u32, let L: u32>(value: str<N>, dt: Field) -> Spelling<L> {
     let bytes = value.as_bytes();
     let mut lexical = [0; L];
     for i in 0..N { lexical[i] = bytes[i]; }
@@ -49,7 +50,7 @@ fn literal<let N: u32, let L: u32>(value: str<N>, dt: Field) -> Spelling<L> {
 
 // One copy for all lengths, which keeps the tests quick to compile.
 #[inline_never]
-unconstrained fn term<let L: u32>(value: Spelling<L>) -> Term<L> {
+pub(crate) unconstrained fn term<let L: u32>(value: Spelling<L>) -> Term<L> {
     let Spelling { lexical, len: lexical_len, dt } = value;
     let mut raw = crate::suite_entry::BoundedTermOpening::<L, 53, 2> {
         bound: true, kind: 3, lexical, lexical_len, datatype: [0; 53], datatype_len: 0,
@@ -64,14 +65,14 @@ unconstrained fn term<let L: u32>(value: Spelling<L>) -> Term<L> {
     let cell = crate::ops_core_suite::table_cell(crate::suite_entry::open_bounded_cell(raw, 0));
     let opened = crate::ops_lexical::constant(cell, raw);
     Term {
-        cell, text, opened, number: crate::ops_number::read([opened])[0],
+        cell, raw, text, opened, number: crate::ops_number::read([opened])[0],
         at: moment(text, dt == DT_DATE, dt == DT_DATETIMESTAMP), ill_typed: crate::ops_text::ill_typed(text),
     }
 }
 
 // The comparison of two spellings, byte by byte and digit by digit.
 #[inline_never]
-unconstrained fn spelled<let L: u32, let M: u32>(x: Term<L>, y: Term<M>, op: u8) -> (Lane<bool>, bool) {
+pub(crate) unconstrained fn spelled<let L: u32, let M: u32>(x: Term<L>, y: Term<M>, op: u8) -> (Lane<bool>, bool) {
     let (a, b) = (x.cell, y.cell);
     let relation = crate::expr_compare::relation;
     let floating = |dt: Field| (dt == DT_FLOAT) | (dt == DT_DOUBLE);
@@ -138,7 +139,7 @@ unconstrained fn agree<let L: u32, let M: u32, let A: u32, let B: u32, let W: u3
     }
 }
 
-fn numbers<let L: u32>() -> [Spelling<L>; 26] {
+pub(crate) fn numbers<let L: u32>() -> [Spelling<L>; 26] {
     [
         literal("0", DT_INTEGER), literal("-0", DT_INTEGER), literal("-0.0", DT_DECIMAL),
         literal("1", DT_INTEGER), literal("+01.00", DT_DECIMAL), literal("-1", DT_INTEGER),
@@ -154,7 +155,7 @@ fn numbers<let L: u32>() -> [Spelling<L>; 26] {
     ]
 }
 
-fn others<let L: u32>() -> [Spelling<L>; 25] {
+pub(crate) fn others<let L: u32>() -> [Spelling<L>; 25] {
     [
         literal("true", DT_BOOLEAN), literal("1", DT_BOOLEAN), literal("0", DT_BOOLEAN),
         literal("yes", DT_BOOLEAN), literal("", DT_STRING), literal("a", DT_STRING),

@@ -229,6 +229,47 @@ fn a_sequence_numbers_blank_nodes_in_its_own_order() { sequenced(1, 2); }
 #[test(should_fail_with = "canonical permutation")]
 fn a_sequence_rejects_other_labels() { sequenced(2, 1); }
 
+// The nodes b, a, b and c and one IRI, in this order.
+fn first_labels(labels: [Field; 5]) {
+    let input = Table { rows: [[blank(43), blank(42)], [iri(7), blank(43)], [blank(44), unbound()]], len: 3 };
+    let l = labels.map(|l: Field| l as u32);
+    ops_core::assert_first_labels(input, [[l[0], l[1]], [l[2], l[3]], [l[4], 0]]);
+}
+#[test]
+fn a_sequence_has_labels_of_first_appearance() {
+    first_labels([1, 2, 0, 1, 3]);
+    // The label of a term that is no blank node is not read.
+    first_labels([1, 2, 9, 1, 3]);
+}
+#[test(should_fail_with = "call to assert_max_bit_size")]
+fn a_sequence_leaves_out_no_label() { first_labels([1, 3, 0, 1, 2]); }
+#[test(should_fail_with = "call to assert_max_bit_size")]
+fn a_sequence_starts_with_the_first_label() { first_labels([2, 1, 0, 2, 3]); }
+#[test(should_fail_with = "first blank label")]
+fn a_blank_node_has_a_label() { first_labels([1, 2, 0, 1, 0]); }
+
+fn sequences(rows: [[TermCell; 2]; 8], released: [[TermCell; 2]; 8]) {
+    ops_core::select_sequence(Table { rows, len: 7 }, Table { rows: released, len: 7 });
+}
+fn long_sequence() -> [[TermCell; 2]; 8] {
+    let last = [unbound(); 2];
+    [[blank(5), iri(1)], [blank(4), blank(5)], [iri(2), blank(3)], [blank(3), blank(4)], [blank(9), unbound()],
+        [iri(1), iri(1)], [blank(5), blank(9)], last]
+}
+fn long_answer() -> [[TermCell; 2]; 8] {
+    let last = [unbound(); 2];
+    [[blank(1), iri(1)], [blank(2), blank(1)], [iri(2), blank(3)], [blank(3), blank(2)], [blank(4), unbound()],
+        [iri(1), iri(1)], [blank(1), blank(4)], last]
+}
+#[test]
+fn a_long_sequence_numbers_blank_nodes_in_its_own_order() { sequences(long_sequence(), long_answer()); }
+#[test(should_fail_with = "canonical permutation")]
+fn a_long_sequence_rejects_a_repeated_label() {
+    let mut released = long_answer();
+    released[4][0] = blank(3);
+    sequences(long_sequence(), released);
+}
+
 #[test(should_fail_with = "canonical permutation")]
 fn select_rejects_credential_scoped_result_cells() {
     let mut private = iri(42); private.kind = 2; private.scope = 1;

@@ -13,11 +13,15 @@ pub(crate) fn digit(b: u8) -> bool { ((b as u16 + 208) as u8) < 10 }
 pub(crate) fn class_key(class: u8, payload: Field) -> (u8, Field) {
     (class, class as Field * 0x1000000000000000000000000000000000000000000000000000000000000 + payload)
 }
+global INTEGERS: [Field; 13] = [
+    DT_INTEGER, DT_NONPOSITIVEINTEGER, DT_NEGATIVEINTEGER, DT_LONG, DT_INT, DT_SHORT, DT_BYTE,
+    DT_NONNEGATIVEINTEGER, DT_UNSIGNEDLONG, DT_UNSIGNEDINT, DT_UNSIGNEDSHORT, DT_UNSIGNEDBYTE, DT_POSITIVEINTEGER,
+];
 pub(crate) fn integer_datatype(dt: Field) -> bool {
-    (dt == DT_INTEGER) | (dt == DT_NONPOSITIVEINTEGER) | (dt == DT_NEGATIVEINTEGER)
-        | (dt == DT_LONG) | (dt == DT_INT) | (dt == DT_SHORT) | (dt == DT_BYTE)
-        | (dt == DT_NONNEGATIVEINTEGER) | (dt == DT_UNSIGNEDLONG) | (dt == DT_UNSIGNEDINT)
-        | (dt == DT_UNSIGNEDSHORT) | (dt == DT_UNSIGNEDBYTE) | (dt == DT_POSITIVEINTEGER)
+    // One product of differences is cheaper than a comparison with each name.
+    let mut product: Field = 1;
+    for name in INTEGERS { product *= dt - name; }
+    product == 0
 }
 pub(crate) fn class_matches(class: u8, dt: Field) -> bool {
     if dt == DT_STRING { (class == CLASS_STRING) | (class == CLASS_STRING_PREFIX) }
@@ -189,6 +193,14 @@ pub(crate) fn finish_decimal(
     (key, rank, negative)
 }
 
+#[test]
+fn thirteen_datatypes_are_integers() {
+    for name in INTEGERS { assert(integer_datatype(name)); }
+    for name in [0, 1, DT_DECIMAL, DT_DOUBLE, DT_FLOAT, DT_BOOLEAN, DT_STRING, DT_DATE, DT_DATETIME] {
+        assert(!integer_datatype(name));
+        for integer in INTEGERS { assert(name != integer); }
+    }
+}
 #[test]
 fn decimal_key_preserves_the_rank_at_the_last_scaled_unit() {
     let limit = crate::ops_closed_numeric::OFFSET;

@@ -89,23 +89,34 @@ pub(crate) fn check_storage<let R:u32,let V:u32>(table:Table<R,V>) {
 
 /// The rows of a table are in the order of their terms. Equal rows are neighbours.
 pub fn check_table<let R: u32, let V: u32>(table: Table<R, V>) {
-    check_storage(table);
     // Safety: this only names what is wrong. It proves nothing.
     let live = unsafe { ordered(table) };
+    check_rows(table, live, false);
+}
+
+/// The same with the live rows of `ordered`. With `distinct` no two rows are equal.
+pub(crate) fn check_rows<let R: u32, let V: u32>(table: Table<R, V>, live: [Field; R], distinct: bool) {
+    check_storage(table);
     for i in 0..R { assert(live[i] == (i < table.len) as Field, "table order"); }
     // Rows without columns are equal.
     if V > 0 {
-        crate::ascent::assert_keys_rise(table.rows.map(|row: [TermCell; V]| row.map(identity)), live, [true; V], false);
-    }
+        crate::ascent::assert_keys_rise(table.rows.map(|row: [TermCell; V]| row.map(identity)), live, [true; V], distinct);
+    } else if distinct { assert(table.len <= 1, "equal rows"); }
 }
 
-unconstrained fn ordered<let R: u32, let V: u32>(table: Table<R, V>) -> [Field; R] {
+pub(crate) unconstrained fn ordered<let R: u32, let V: u32>(table: Table<R, V>) -> [Field; R] {
     let mut live = [0; R];
     for i in 0..R { if i < table.len {
         live[i] = 1;
         if (i > 0) & (V > 0) { assert(!row_less(table.rows[i], table.rows[i - 1]), "table order"); }
     } }
     live
+}
+
+pub(crate) unconstrained fn repeats<let R: u32, let V: u32>(table: Table<R, V>) -> bool {
+    let mut found = false;
+    for i in 1..R { if i < table.len { found = found | same_row(table.rows[i], table.rows[i - 1]); } }
+    found
 }
 
 /// A cell in five fields. The types of the small ones bound them, so that

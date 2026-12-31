@@ -7,7 +7,7 @@
 //! the identity needs no read.
 //! Each check returns the table that the evaluator reads. It marks the class of
 //! a literal whose key alone gives the wrong comparison.
-use crate::table::{Table, equal_cell};
+use crate::table::{Table, equal_cell,packed};
 use crate::suite_entry::BoundedTermOpening;
 
 pub fn check<let R:u32,let V:u32,let K:u32,let L:u32,let D:u32,let G:u32>(
@@ -22,14 +22,19 @@ pub fn check<let R:u32,let V:u32,let K:u32,let L:u32,let D:u32,let G:u32>(
 pub fn check_profiled<let R:u32,let V:u32,let K:u32,let L:u32,let P:u32,let D:u32,let G:u32>(
     input:Table<R,V>,raw:[[BoundedTermOpening<L,D,G>;K];R],columns:[u32;K],profiles:[u32;K],parameters:[crate::table::TermCell;P]) -> Table<R,V> {
     assert(input.len<=R,"read table capacity");
-    let mut view=input;
+    // Copy cell by cell. The compiler then sees that the view has the same
+    // values as the input, and all their readers share their work.
+    let mut view:Table<R,V> =crate::table::empty();
+    view.len=input.len;
+    for r in 0..R {for v in 0..V {view.rows[r][v]=input.rows[r][v];}}
     for k in 0..K {
         assert(columns[k]<V,"read column");
         for r in 0..R {
             let cell=input.rows[r][columns[k]];
-            let mut public=false;
             let mut marked=false;
-            for p in 0..P {public=public | equal_cell(cell,parameters[p]);}
+            // Safety: the named parameter is compared. Without one, the cell
+            // needs its opening.
+            let mut public=equals_named(cell,parameters,unsafe {named(cell,parameters)});
             // Matching a parameter with an unavailable key does not
             // supply the spelling that its comparisons read.
             // The key of a string does not show whether the string has a value.
@@ -44,10 +49,24 @@ pub fn check_profiled<let R:u32,let V:u32,let K:u32,let L:u32,let P:u32,let D:u3
             } else {
                 assert(crate::suite_entry::is_absent(raw[r][k]),"unused read opening padding");
             }
-            if marked {view.rows[r][columns[k]]=crate::ops_core_expr::marked(cell);}
+            view.rows[r][columns[k]].key_class=if marked {crate::ops_core_expr::marked(cell).key_class} else {cell.key_class};
         }
     }
     view
+}
+
+fn equals_named<let P:u32>(cell:crate::table::TermCell,parameters:[crate::table::TermCell;P],claim:(bool,u32)) -> bool {
+    let (public,at)=claim;
+    let constants=parameters.map(packed);
+    let held=packed(cell);
+    if public {for f in 0..5 {assert(held[f]==constants[at][f],"named public constant");}}
+    public
+}
+
+unconstrained fn named<let P:u32>(cell:crate::table::TermCell,parameters:[crate::table::TermCell;P]) -> (bool,u32) {
+    let mut out=(false,0);
+    for p in 0..P {if equal_cell(cell,parameters[p]) {out=(true,p);}}
+    out
 }
 
 /// The table with the full cells of Boolean columns that this circuit computed.
@@ -113,6 +132,21 @@ fn reads_public_match_includes_value_metadata() {
     let raw=[[crate::ops_core_profile::empty::<65>()];2];
     let mut parameter=cell(integer(1));parameter.key=parameter.key+1;
     let _=check_profiled(input(),raw,[0],[crate::ops_core_suite::READ_ALL],[parameter,cell(integer(2))]);
+}
+#[test]
+fn a_public_constant_can_have_any_place() {
+    let all=[cell(integer(2)),cell(integer(1)),cell(integer(2))];
+    assert(equals_named(cell(integer(2)),all,(true,0)) & equals_named(cell(integer(2)),all,(true,2)));
+    assert(equals_named(cell(integer(1)),all,(true,1)) & !equals_named(cell(integer(3)),all,(false,0)));
+}
+#[test(should_fail_with="named public constant")]
+fn another_constant_is_not_the_public_one() {
+    let _=equals_named(cell(integer(1)),[cell(integer(2)),cell(integer(1))],(true,0));
+}
+#[test(should_fail_with="named public constant")]
+fn a_constant_with_another_datatype_is_not_the_public_one() {
+    let mut parameter=cell(integer(1));parameter.dt=parameter.dt+1;
+    let _=equals_named(cell(integer(1)),[parameter],(true,0));
 }
 #[test(should_fail_with="key disagrees with lexical form")]
 fn reads_refuse_swapped_lexical() {

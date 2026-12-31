@@ -132,29 +132,31 @@ pub(crate) fn noncharacters<let L: u32>(text: [u8; L]) -> [bool; L] {
     claimed
 }
 
-// Three bytes hold one of two numbers. Each distance is short, so a product of
-// distances is zero only if one of them is.
+// The distance of three bytes from the first of two numbers. It is short, so a
+// product of distances is zero only if one of them is.
 fn distance<let L: u32>(text: [u8; L], i: u32) -> Field {
-    if i + 2 < L {
-        let next = text[i] as Field * 0x10000 + text[i + 1] as Field * 0x100 + text[i + 2] as Field - 0xefbfbe;
-        next * (next - 1)
-    } else { 1 }
+    if i + 2 < L { text[i] as Field * 0x10000 + text[i + 1] as Field * 0x100 + text[i + 2] as Field - 0xefbfbe }
+    else { -1 }
 }
 
-// The distance is zero at each claimed place, and at no other one.
+// The distance is zero or one at each claimed place, and at no other one.
 pub(crate) fn check_noncharacters<let L: u32>(text: [u8; L], claimed: [bool; L]) {
     let mut others: Field = 1;
     for i in 0..L {
-        let gap = distance(text, i);
-        assert(claimed[i] as Field * gap == 0, "noncharacter");
-        others *= gap + claimed[i] as Field;
+        let next = distance(text, i);
+        std::as_witness(next);
+        // One at a noncharacter with a claim, and zero at one without.
+        let factor = next * (next - 1) + claimed[i] as Field;
+        std::as_witness(factor);
+        assert(claimed[i] as Field * factor == claimed[i] as Field, "noncharacter");
+        others *= factor;
     }
     assert(others != 0, "noncharacter");
 }
 
 unconstrained fn noncharacters_of<let L: u32>(text: [u8; L]) -> [bool; L] {
     let mut out = [false; L];
-    for i in 0..L { out[i] = distance(text, i) == 0; }
+    for i in 0..L { out[i] = (distance(text, i) == 0) | (distance(text, i) == 1); }
     out
 }
 

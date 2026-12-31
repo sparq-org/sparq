@@ -3,12 +3,15 @@
 
 use crate::table::{TermCell, Table, unbound};
 use crate::ops_core::Boolean;
-use crate::suite_constants::{DT_STRING, DT_LANGSTRING, DT_DATE, DT_DATETIME, DT_DATETIMESTAMP, DT_INTEGER, DT_DECIMAL, DT_DOUBLE,
-    DT_FLOAT, DT_BOOLEAN, DT_NONPOSITIVEINTEGER, DT_NEGATIVEINTEGER,
-    DT_LONG, DT_INT, DT_SHORT, DT_BYTE, DT_NONNEGATIVEINTEGER, DT_UNSIGNEDLONG,
-    DT_UNSIGNEDINT, DT_UNSIGNEDSHORT, DT_UNSIGNEDBYTE, DT_POSITIVEINTEGER};
+use crate::suite_constants::{
+    DT_STRING, DT_LANGSTRING, DT_DATE, DT_DATETIME, DT_DATETIMESTAMP, DT_INTEGER, DT_DECIMAL,
+    DT_DOUBLE, DT_FLOAT, DT_BOOLEAN,
+};
 use crate::expr_core::{Lane, truth};
 use crate::{expr_core, expr_compare};
+
+// The constants that one IN list can have.
+global LIST: u32 = 16;
 
 pub struct Step {
     pub op: u8,
@@ -30,15 +33,10 @@ fn term(value: TermCell) -> Value {
     Value { term: value, boolean: truth(false, true), is_boolean: false }
 }
 
-fn numeric_or_boolean(dt:Field) -> bool {
-    (dt == DT_INTEGER) | (dt == DT_DECIMAL) | (dt == DT_DOUBLE) | (dt == DT_FLOAT)
-        | (dt == DT_BOOLEAN) | (dt == DT_NONPOSITIVEINTEGER) | (dt == DT_NEGATIVEINTEGER)
-        | (dt == DT_LONG) | (dt == DT_INT) | (dt == DT_SHORT) | (dt == DT_BYTE)
-        | (dt == DT_NONNEGATIVEINTEGER) | (dt == DT_UNSIGNEDLONG) | (dt == DT_UNSIGNEDINT)
-        | (dt == DT_UNSIGNEDSHORT) | (dt == DT_UNSIGNEDBYTE) | (dt == DT_POSITIVEINTEGER)
-}
 pub(crate) fn numeric_class(c: TermCell) -> bool {
-    (c.kind == 3) & numeric_or_boolean(c.dt) & (c.dt != DT_BOOLEAN) & (c.key_class != 0)
+    let numeric = crate::term_key::integer_datatype(c.dt)
+        | (c.dt == DT_DECIMAL) | (c.dt == DT_DOUBLE) | (c.dt == DT_FLOAT);
+    (c.kind == 3) & numeric & (c.key_class != 0)
 }
 
 // A value read adds this to the class of a literal whose key alone gives the
@@ -238,9 +236,9 @@ fn check_steps<let P:u32,let I:u32,let E:u32>(steps:[Step;E],indices:[u32;I]) {
         } else if step.op == 8 {
             assert(step.a < s, "expression topology");
             assert(step.b < I, "IN length parameter");
-            assert((step.parameter as u64 + 16) <= P as u64, "IN term parameters");
+            assert((step.parameter as u64 + LIST as u64) <= P as u64, "IN term parameters");
             let count=indices[step.b];
-            assert(count <= 16, "IN list capacity");
+            assert(count <= LIST, "IN list capacity");
         } else if (step.op != 0) & (step.op != 7) {
             assert((step.a < s) & (step.b < s), "expression topology");
             assert(((step.op >= 2) & (step.op <= 6)) | ((step.op >= 9) & (step.op <= 17)), "expression opcode");
@@ -325,7 +323,6 @@ fn evaluate_rows<let R:u32, let V:u32, let P:u32, let I:u32, let E:u32>(
     let empty = crate::ops_core_profile::empty::<1>();
     opened_rows(
         input, parameters, indices, steps, [[empty]; R], [(0, 0, false); E],
-        [[std::mem::zeroed()]; R],
     )
 }
 
@@ -339,26 +336,78 @@ pub fn evaluate_opened<
     raw: [[crate::suite_entry::BoundedTermOpening<L,D,G>; K]; R],
     reads: [(u8, u32, bool); E],
 ) -> [Boolean; R] {
-    // Only column pairs, lists and OtherLiteral parameters can promote
-    // a keyless decimal to IEEE. Share both images across the program.
-    let mut images = [[std::mem::zeroed(); K]; R];
-    for k in 0..K {
-        let mut promote = false;
-        for s in 0..E {
-            let (family, column, _) = reads[s];
-            promote = promote | ((column == k) & ((family == 1) | (family == 7)));
+    flags(opened_rows(input, parameters, indices, steps, raw, reads))
+}
+
+// What the steps read of an opened column, and its column of the table.
+struct Column {
+    source: u32,
+    // The rank of an exact number, its two images, its digits, and an instant.
+    rank: bool,
+    image: bool,
+    digits: bool,
+    clock: bool,
+}
+
+// The compiler emits a read next to the step that names the column.
+fn columns<let K: u32, let E: u32>(steps: [Step; E], reads: [(u8, u32, bool); E]) -> [Column; K] {
+    let mut out: [Column; K] = std::mem::zeroed();
+    for s in 0..E {
+        let step = steps[s];
+        let (family, column, reverse) = reads[s];
+        if family != 0 {
+            assert(column < K, "read column");
+            if step.op == 0 { out[column].source = step.parameter; }
+            out[column].rank = out[column].rank | (family == 2);
+            // Only column pairs, lists and other literals can promote an
+            // exact number without a key.
+            out[column].image = out[column].image | (family == 1) | (family == 7);
         }
-        if promote {
-            for r in 0..R {
-                // A noncompact numeric read always has a checked opening,
-                // even when the term equals a public request parameter.
-                if (r < input.len) & (raw[r][k].key[0] == 0x7f) {
-                    images[r][k] = crate::ops_value::decimal_images(raw[r][k]);
-                }
+        if (step.op == 2) | (step.op == 6) {
+            let timed = (family == 3) | (family == 4) | ((family != 0) & (step.comparison == 0));
+            if timed {
+                let name = steps[if reverse { step.b } else { step.a }];
+                assert(name.op == 0, "read of a computed term");
+                out[column].source = name.parameter;
+                out[column].clock = true;
+            }
+            let (left, i, _) = reads[step.a];
+            let (right, j, _) = reads[step.b];
+            if (left != 0) & (right != 0) & (steps[step.a].op == 0) & (steps[step.b].op == 0) {
+                out[i].clock = true;
+                out[i].digits = true;
+                out[j].clock = true;
+                out[j].digits = true;
+            }
+        } else if (step.op == 8) & (family != 0) {
+            assert(steps[step.a].op == 0, "read of a computed term");
+            out[column].source = steps[step.a].parameter;
+            out[column].clock = true;
+        }
+    }
+    out
+}
+
+// The public constants that an opened column meets. All rows share them.
+fn constants<let P: u32, let E: u32>(
+    parameters: [TermCell; P], steps: [Step; E], reads: [(u8, u32, bool); E],
+) -> [crate::ops_value::TimeConstant; P] {
+    let mut met = [false; P];
+    for s in 0..E {
+        let step = steps[s];
+        let (family, _, reverse) = reads[s];
+        if family != 0 {
+            if (step.op == 2) | (step.op == 6) {
+                let other = steps[if reverse { step.a } else { step.b }];
+                if other.op == 1 { met[other.parameter] = true; }
+            } else if step.op == 8 {
+                for i in 0..LIST { met[step.parameter + i] = true; }
             }
         }
     }
-    flags(opened_rows(input, parameters, indices, steps, raw, reads, images))
+    let mut out = [crate::ops_value::time_constant(unbound()); P];
+    for p in 0..P { if met[p] { out[p] = crate::ops_value::time_constant(parameters[p]); } }
+    out
 }
 
 fn opened_rows<
@@ -368,21 +417,39 @@ fn opened_rows<
     input: Table<R,V>, parameters: [TermCell;P], indices: [u32;I], steps: [Step;E],
     raw: [[crate::suite_entry::BoundedTermOpening<L,D,G>; K]; R],
     reads: [(u8, u32, bool); E],
-    images: [[crate::ops_value::DecimalImages<2 * (L / 72) + 2>; K]; R],
 ) -> [Value; R] {
     std::static_assert(E > 0, "expression root");
     check_steps::<P,I,E>(steps,indices);
     let mut results = [error(); R];
-    let mut ranked = [false; K];
+    let columns: [Column; K] = columns(steps, reads);
+    let constants = constants(parameters, steps, reads);
+    let mut lists: [crate::ops_core_list::List<LIST>; E] = std::mem::zeroed();
     for s in 0..E {
-        let (family, column, _) = reads[s];
-        for k in 0..K { ranked[k] = ranked[k] | ((column == k) & (family == 2)); }
+        let step = steps[s];
+        if (step.op == 8) & (reads[s].0 != 0) {
+            let mut items = [std::mem::zeroed(); LIST];
+            for i in 0..LIST { items[i] = constants[step.parameter + i]; }
+            lists[s] = crate::ops_core_list::list(items, indices[step.b]);
+        }
     }
     for r in 0..R {
-        // Outside the row's condition, the read checker shares this parse.
+        // Outside the row's condition, the read checker shares each parse.
         let mut ranks = [(0, false); K];
+        let mut images = [std::mem::zeroed(); K];
+        let mut digits = [[0; 2 * (L / 72) + 2]; K];
+        let mut times = [std::mem::zeroed(); K];
         for k in 0..K {
-            if ranked[k] { ranks[k] = crate::ops_value::decimal_rank(raw[r][k]); }
+            let cell = input.rows[r][columns[k].source];
+            if columns[k].rank { ranks[k] = crate::ops_value::decimal_rank(raw[r][k], columns[k].clock); }
+            if columns[k].image {
+                // Only an exact number without a key reads its images, and it
+                // always has an opening. A longer number can have too many digits.
+                if (L <= crate::term_image::MAX_DIGITS) | ((r < input.len) & keyless_exact(cell)) {
+                    images[k] = crate::ops_value::decimal_images(raw[r][k], cell.dt == DT_FLOAT);
+                }
+            }
+            if columns[k].digits { digits[k] = crate::ops_value::decimal_words(raw[r][k]); }
+            if columns[k].clock { times[k] = crate::ops_value::read_time(cell, raw[r][k]); }
         }
         if r < input.len {
         let mut values = [error(); E];
@@ -415,27 +482,23 @@ fn opened_rows<
             } else if step.op == 7 {
                 values[s] = boolean(truth(false, false));
             } else if step.op == 8 {
-                let count = indices[step.b];
                 let needle = values[step.a];
                 let (opened, column, _) = reads[s];
-                let temporal = (opened != 0) & keyless_time(needle.term);
-                let time = if temporal {
-                    assert(column < K);
-                    crate::ops_value::read_time(needle.term, raw[r][column])
-                } else { std::mem::zeroed() };
-                let decimal = (opened != 0) & keyless_exact(needle.term);
-                assert(!decimal | (column < K));
-                let mut result = truth(false, false);
-                for i in 0..16 {
-                    if i < count {
-                        let item = parameters[step.parameter + i];
-                        let equal = if temporal { crate::ops_value::time_parameter(time, item, 0) }
-                            else if decimal { crate::ops_value::decimal_parameter(images[r][column], item) }
-                            else { compare(0, needle, term(item)) };
-                        result = expr_core::logical_or(result, equal);
+                if opened != 0 {
+                    let (found, failed) = crate::ops_core_list::contains(
+                        lists[s], needle.term, images[column], times[column],
+                    );
+                    values[s] = boolean(truth(found, failed));
+                } else {
+                    let mut result = truth(false, false);
+                    for i in 0..LIST {
+                        if i < indices[step.b] {
+                            let item = parameters[step.parameter + i];
+                            result = expr_core::logical_or(result, compare(0, needle, term(item)));
+                        }
                     }
+                    values[s] = boolean(result);
                 }
-                values[s] = boolean(result);
             } else {
                 let a = values[step.a]; let b = values[step.b];
                 if step.op >= 9 {
@@ -458,19 +521,21 @@ fn opened_rows<
                     if columns & (x | y) {
                         assert(i < K);
                         assert(j < K);
-                        let u = crate::ops_value::read_time(a.term, raw[r][i]);
-                        let v = crate::ops_value::read_time(b.term, raw[r][j]);
+                        let u = times[i];
+                        let v = times[j];
                         let equal = if x & y { crate::ops_value::time_equality(u, v) }
-                            else if x { crate::ops_value::time_parameter(u, b.term, 0) }
-                            else { crate::ops_value::time_parameter(v, a.term, 0) };
+                            else {
+                                let other = crate::ops_value::time_constant(if x { b.term } else { a.term });
+                                crate::ops_value::time_parameter(if x { u } else { v }, other, 0)
+                            };
                         values[s] = boolean(equal);
                     } else if columns & (u | v) {
                         assert(i < K);
                         assert(j < K);
                         let equal = if u & v {
-                            crate::ops_value::decimal_equality(images[r][i], images[r][j])
+                            truth(digits[i] == digits[j], false)
                         } else {
-                            let image = if u { images[r][i] } else { images[r][j] };
+                            let image = if u { images[i] } else { images[j] };
                             let other = if u { b.term } else { a.term };
                             crate::ops_value::decimal_parameter(image, other)
                         };
@@ -478,18 +543,18 @@ fn opened_rows<
                     } else if (family == 7) & keyless_exact(cell) & (step.comparison == 0) {
                         assert(column < K);
                         let other = if reverse { a.term } else { b.term };
-                        values[s] = boolean(crate::ops_value::decimal_parameter(images[r][column], other));
+                        values[s] = boolean(crate::ops_value::decimal_parameter(images[column], other));
                     } else if (family != 0) & (temporal | unavailable) {
-                        let parameter = if reverse { a.term } else { b.term };
+                        let at = if reverse { step.a } else { step.b };
+                        let constant = if steps[at].op == 1 { constants[steps[at].parameter] }
+                            else { crate::ops_value::time_constant(values[at].term) };
                         let op = if !reverse | (step.comparison == 0) { step.comparison }
                             else if step.comparison <= 2 { step.comparison + 2 }
                             else { step.comparison - 2 };
                         assert(column < K);
-                        values[s] = boolean(if (family == 2) & (op != 0) {
-                            crate::ops_value::compare_rank(cell, ranks[column], parameter, op)
-                        } else {
-                            crate::ops_value::compare_parameter(cell, raw[r][column], parameter, family - 1, op)
-                        });
+                        values[s] = boolean(crate::ops_value::compare_parameter(
+                            cell, ranks[column], times[column], constant, family - 1, op,
+                        ));
                     } else {
                         values[s] = boolean(compare(step.comparison, a, b));
                     }
@@ -645,7 +710,7 @@ fn opened_decimal_equality_lists_and_columns() {
 
     // This value rounds to one only at binary32 precision.
     raw.lexical = "1.00000001000000000010".as_bytes();
-    let images = crate::ops_value::decimal_images(raw);
+    let images = crate::ops_value::decimal_images(raw, false);
     let (double, double_error) = crate::ops_value::decimal_parameter(images, parameters[1]);
     parameters[1].dt = DT_FLOAT;
     let (single, single_error) = crate::ops_value::decimal_parameter(images, parameters[1]);
