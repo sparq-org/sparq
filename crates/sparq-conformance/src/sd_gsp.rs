@@ -18,7 +18,7 @@
 //!   can PARSE (`sd:inputFormat`) — Turtle / N-Triples / RDF-XML;
 //! * the supported query/update languages (`sd:supportedLanguage` — both the legacy
 //!   `sd:SPARQL11Query`/`Update` and the version-agnostic SPARQL-1.2-SD `sd:SPARQLQuery`/`Update`)
-//!   and SPARQL language VERSIONS (`sd:supportedVersion` — `version-1.0`/`1.1`);
+//!   and SPARQL language VERSIONS (`sd:supportedVersion` — `version-1.0` to `1.2`);
 //! * `sd:BasicFederatedQuery` — advertised IFF the server's `service` feature is compiled in (it
 //!   is here: `federation-descriptors` forwards through `service-loopback` → `sparq-server/service`),
 //!   so the advertisement is genuine, not a fiction.
@@ -217,22 +217,36 @@ fn service_description_assertions(report: &mut SuiteReport, addr: SocketAddr) {
         200,
     );
 
-    // Supported VERSIONS: 1.0 / 1.1. 1.2 is not advertised while the announced 1.2 semantics
-    // are only partly implemented.
+    // Supported VERSIONS. A request that names one gets its rules, which is checked below.
     assert_contains(
         report,
-        "SD advertises sd:supportedVersion 1.0 / 1.1",
+        "SD advertises sd:supportedVersion 1.0 / 1.1 / 1.2-basic / 1.2",
         body,
         &[
             "<http://www.w3.org/ns/sparql#version-1.0>",
             "<http://www.w3.org/ns/sparql#version-1.1>",
+            "<http://www.w3.org/ns/sparql#version-1.2-basic>",
+            "<http://www.w3.org/ns/sparql#version-1.2>",
         ],
     );
-    assert_absent(
+    // CROSS-CHECK: a number equals no string in 1.2, and in 1.1 the comparison is an error.
+    let ask = url_encode("ASK { FILTER(1 != 'a') }");
+    let answers: Vec<_> = ["", "&version=1.1", "&version=1.2-basic", "&version=1.2"]
+        .into_iter()
+        .map(|version| {
+            let request = HttpRequest::new("GET", &format!("/sparql?query={ask}{version}"));
+            send(addr, &request).map(|r| (r.status, r.body.contains("true")))
+        })
+        .collect();
+    let expected = [false, false, true, true].map(|answer| Ok((200, answer)));
+    report_record(
         report,
-        "SD does not advertise sparql:version-1.2",
-        body,
-        "sparql#version-1.2",
+        "advertised sparql:version-1.2 is genuine (`version=1.2` selects its rules)",
+        if answers == expected {
+            Outcome::Pass
+        } else {
+            Outcome::Fail(format!("answers by version: {answers:?}"))
+        },
     );
 
     // RESULT formats it can RETURN — and each is cross-checked against the live server below.
@@ -645,22 +659,6 @@ fn assert_contains(report: &mut SuiteReport, label: &str, body: &str, needles: &
     }
 }
 
-/// Assert the body does NOT contain `needle` (PASS) — else FAIL (an over-advertisement).
-fn assert_absent(report: &mut SuiteReport, label: &str, body: &str, needle: &str) {
-    if body.contains(needle) {
-        report_record(
-            report,
-            label,
-            Outcome::Fail(format!(
-                "Service Description unexpectedly contains {:?}",
-                needle
-            )),
-        );
-    } else {
-        report_record(report, label, Outcome::Pass);
-    }
-}
-
 /// Assert the response to `req` has exactly `status`. A write asked-for-200 accepts any 2xx.
 fn assert_status(
     report: &mut SuiteReport,
@@ -857,15 +855,6 @@ mod tests {
         let mut r = SuiteReport::default();
         assert_contains(&mut r, "has both", "foo bar baz", &["foo", "baz"]);
         assert_contains(&mut r, "missing one", "foo bar", &["foo", "qux"]);
-        assert_eq!(r.pass(), 1);
-        assert_eq!(r.failures().len(), 1);
-    }
-
-    #[test]
-    fn assert_absent_records_pass_and_fail() {
-        let mut r = SuiteReport::default();
-        assert_absent(&mut r, "JSON-LD absent", "Turtle N-Triples", "JSON-LD");
-        assert_absent(&mut r, "leaked", "has JSON-LD here", "JSON-LD");
         assert_eq!(r.pass(), 1);
         assert_eq!(r.failures().len(), 1);
     }

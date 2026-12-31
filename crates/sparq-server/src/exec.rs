@@ -11,8 +11,12 @@
 //!   `sparq_engine::construct` / `sparq_engine::describe`), serialised as
 //!   N-Triples / Turtle per content negotiation.
 
-use spargebra::algebra::{GraphTarget, QueryDataset};
-use spargebra::term::{GraphName, GraphNamePattern, NamedNode};
+#[cfg(feature = "server")]
+use spargebra::algebra::GraphTarget;
+use spargebra::algebra::QueryDataset;
+use spargebra::term::NamedNode;
+#[cfg(feature = "server")]
+use spargebra::term::{GraphName, GraphNamePattern};
 use spargebra::{GraphUpdateOperation, Query, SparqlParser, Update};
 
 /// The classified form of a parsed SPARQL query.
@@ -144,6 +148,8 @@ pub(crate) struct ParsedQuery<'a> {
     pub(crate) text: &'a str,
     base: Option<&'a str>,
     result: Result<(Query, Vec<String>), sparq_engine::VersionedParseError>,
+    /// Does the version come from outside the text?
+    announced: bool,
 }
 
 #[cfg(all(test, feature = "server"))]
@@ -173,7 +179,21 @@ impl<'a> ParsedQuery<'a> {
             text,
             base,
             result: sparq_engine::parse_versioned_query(parser, text),
+            announced: false,
         }
+    }
+
+    /// Puts the version that the request names in the place of the ones in the text, as the
+    /// protocol wants it.
+    #[cfg(feature = "server")]
+    pub(crate) fn announce(mut self, version: Option<&str>) -> Self {
+        if let (Some(version), Ok((_, versions))) = (version, &mut self.result) {
+            if *versions != [version] {
+                *versions = vec![version.to_owned()];
+                self.announced = true;
+            }
+        }
+        self
     }
 
     #[cfg(feature = "server")]
@@ -218,12 +238,10 @@ pub(crate) fn prepare_parsed<'a>(
         Query::Construct { .. } => QueryForm::Construct,
         Query::Describe { .. } => QueryForm::Describe,
     };
-    let original = if over.is_empty() {
-        Some(input.text)
-    } else {
+    if !over.is_empty() {
         set_query_dataset(&mut parsed, over.to_query_dataset()?);
-        None
-    };
+    }
+    let original = (over.is_empty() && !input.announced).then_some(input.text);
     let query = sparq_engine::PreparedQuery::from_query_with_versions(parsed, version)
         .map_err(PrepareError::Malformed)?;
     Ok(PreparedRequest {
@@ -338,12 +356,28 @@ pub fn apply_update_dataset(
     Ok(sparq_engine::versioned_text(&versions, &parsed))
 }
 
+/// `update` with the version that the request names in the place of the ones in the text.
+#[cfg(feature = "server")]
+pub(crate) fn announce_update(update: String, version: &str) -> Result<String, UpdateDatasetError> {
+    let (parsed, versions) = sparq_engine::parse_versioned_update(SparqlParser::new(), &update)
+        .map_err(|e| UpdateDatasetError::Malformed(e.to_string()))?;
+    Ok(if versions.is_empty() {
+        format!("VERSION \"{version}\" {update}")
+    } else if versions == [version] {
+        update
+    } else {
+        sparq_engine::versioned_text(&[version.to_owned()], &parsed)
+    })
+}
+
 /// `update` with the graph `iri` in place of the default graph wherever it writes: in the data and
 /// templates outside `GRAPH`, and for `LOAD`, `CLEAR DEFAULT` and `DROP DEFAULT`. What the `WHERE`
 /// clauses read is left to [`apply_update_dataset`].
+#[cfg(feature = "server")]
 pub(crate) fn default_graph_to(update: &str, iri: &str) -> Result<String, UpdateDatasetError> {
-    let mut parsed: Update = sparq_engine::parse_update_rec2013(update)
-        .map_err(|e| UpdateDatasetError::Malformed(e.to_string()))?;
+    let (mut parsed, versions): (Update, _) =
+        sparq_engine::parse_versioned_update(SparqlParser::new(), update)
+            .map_err(|e| UpdateDatasetError::Malformed(e.to_string()))?;
     let graph = NamedNode::new(iri)
         .map_err(|e| UpdateDatasetError::BadGraphUri(format!("invalid graph IRI '{iri}': {e}")))?;
     let name = |to: &mut GraphName| {
@@ -388,7 +422,7 @@ pub(crate) fn default_graph_to(update: &str, iri: &str) -> Result<String, Update
             _ => {}
         }
     }
-    Ok(parsed.to_string())
+    Ok(sparq_engine::versioned_text(&versions, &parsed))
 }
 
 #[cfg(test)]

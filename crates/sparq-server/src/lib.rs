@@ -54,6 +54,8 @@ pub use jsonld::JsonLdDocuments;
 mod multipart;
 #[cfg(feature = "server")]
 mod small_query;
+#[cfg(feature = "server")]
+mod version;
 
 #[cfg(feature = "server")]
 mod graph_reads;

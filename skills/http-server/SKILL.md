@@ -178,6 +178,28 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 }
 ```
 
+### Announce the version of SPARQL
+
+SPARQL 1.2 answers some requests differently from 1.1: see
+[the rules for conditions and `=`](../sparql-query/ebv-dialects.md) and
+[for `EXISTS`](../sparql-query/exists-minus.md). A request gets the rules of 1.2 when it says so.
+Three places take the version, for queries and for updates:
+
+```sh
+# a parameter in the URL or in the form
+curl -G http://127.0.0.1:3030/sparql --data-urlencode 'query=ASK { FILTER(1 != "a") }' -d version=1.2
+# a parameter of the media type, also for PATCH on a graph
+curl http://127.0.0.1:3030/sparql -H 'Content-Type: application/sparql-query;version=1.2' \
+     --data 'ASK { FILTER(1 != "a") }'
+# VERSION in the text
+curl http://127.0.0.1:3030/sparql -H 'Content-Type: application/sparql-query' \
+     --data 'VERSION "1.2" ASK { FILTER(1 != "a") }'
+```
+
+The first two come before `VERSION` in the text, as the draft of the protocol requires. The
+versions are `1.1` (also without any announcement), `1.2-basic` and `1.2`; the last two select the
+same rules. Another version, or two different ones, is a `400`.
+
 ## Key APIs
 
 Library surface re-exported from `sparq_server` (behind the default `server` feature):
@@ -565,7 +587,7 @@ curl -G http://127.0.0.1:3030/sparql \
 > port, so it does not touch the engine's egress allowlist). It ratchets a MEASURED PASS floor
 > over **(A) the Service Description** (`GET /sparql` with no query): the `sd:Service` advertises
 > exactly the result/input formats (SRJ/SRX/CSV/TSV + Turtle/N-Triples/RDF-XML/JSON-LD), the query/update
-> languages, the SPARQL versions (`sd:supportedVersion` 1.0/1.1) and `sd:BasicFederatedQuery`
+> languages, the SPARQL versions (`sd:supportedVersion` 1.0 to 1.2) and `sd:BasicFederatedQuery`
 > that the server GENUINELY implements — **no over-advertising** (each advertised result format is
 > cross-checked against a real SELECT or CONSTRUCT request) — and **(B) the Graph Store
 > Protocol**: a GET/PUT/POST/DELETE round-trip on a named graph
@@ -1222,13 +1244,11 @@ advertise itself as a discoverable federation node by serving two read-only RDF 
       conformance-verifies, as `sparql:version-*` IRIs (`http://www.w3.org/ns/sparql#`). SPARQL
       1.2 SD moves version negotiation off `sd:Language` onto `sd:supportedVersion`, so a
       1.2-aware federation client can discover triple-term / `dir`-lang support without probing.
-      sparq advertises `version-1.0` and `version-1.1` only. `VERSION "1.2"` (or
-      `1.2-basic`) in a query or an update selects just the pinned draft rules for EBV,
-      `EXISTS` and `=`; unannounced requests use REC 2013. Because
-      `sd:supportedVersion` claims the whole language version, `version-1.2` stays unadvertised
-      until the other semantics follow the announcement (#8252). See the
-      [version-pinned contract](../sparql-query/ebv-dialects.md) and generated
-      conformance report for the exact tested scope;
+      sparq advertises `version-1.0`, `version-1.1`, `version-1.2-basic` and `version-1.2`. A
+      request gets the rules of 1.2 for EBV, `EXISTS` and `=` only if it
+      [announces the version](#announce-the-version-of-sparql), others use REC 2013. See the
+      [version-pinned contract](../sparql-query/ebv-dialects.md) and the generated conformance
+      report for the exact tested scope;
     - `sd:resultFormat` — the four SPARQL-results serialisations (JSON/XML/CSV/TSV) plus the RDF
       graph serialisations the CONSTRUCT/DESCRIBE/GSP-read path emits (Turtle/N-Triples/RDF-XML),
       and `sd:inputFormat` — the RDF serialisations the GSP write path parses (Turtle/N-Triples/

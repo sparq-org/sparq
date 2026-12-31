@@ -61,6 +61,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `1 = "a"` is false and no longer an error, so `FILTER(?x != 1)` and `NOT IN` keep strings, dates
   and booleans. In Rust, `QueryBudget::equality_semantics` selects the rule too. All other requests
   keep the error, as SPARQL 1.1 says (#8252).
+- **`sparq-server` takes the version of SPARQL from the request** and lists SPARQL 1.2 in its
+  service description. The parameter `version=1.2` stands in the URL, in the form or in the media
+  type (`application/sparql-query;version=1.2`) and comes before a `VERSION` in the text. Requests
+  without either keep the rules of SPARQL 1.1 (#8252).
 - **`LOAD <http://…>`** and `https://` in updates, for builds with the feature `load-http` of
   `sparq-engine` or `sparq-server`, which is off by default. Only hosts that the caller names can
   be reached (`with_load_http` in Rust, `--load-allow` for the server), with the address checks of

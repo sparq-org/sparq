@@ -348,8 +348,7 @@ async fn sd_parses_and_carries_mandatory_terms() {
         "the 1.2-SD version-agnostic sd:SPARQLQuery advertised: {langs:?}"
     );
 
-    // The REAL served SD (through `service_capabilities`) carries sd:supportedVersion 1.0 and
-    // 1.1 only: the announced 1.2 semantics are only partly implemented.
+    // The REAL served SD (through `service_capabilities`) carries each sd:supportedVersion.
     let versions = objects_of(&triples, &format!("{SD}supportedVersion"));
     assert_eq!(
         versions
@@ -358,7 +357,9 @@ async fn sd_parses_and_carries_mandatory_terms() {
             .collect::<std::collections::BTreeSet<_>>(),
         [
             "http://www.w3.org/ns/sparql#version-1.0",
-            "http://www.w3.org/ns/sparql#version-1.1"
+            "http://www.w3.org/ns/sparql#version-1.1",
+            "http://www.w3.org/ns/sparql#version-1.2",
+            "http://www.w3.org/ns/sparql#version-1.2-basic"
         ]
         .into_iter()
         .collect(),

@@ -40,12 +40,7 @@ pub(crate) fn parts<'a>(content_type: &str, body: &'a [u8]) -> Result<Vec<Part<'
 }
 
 fn boundary(content_type: &str) -> Option<&str> {
-    content_type
-        .split(';')
-        .filter_map(|parameter| parameter.split_once('='))
-        .find(|(name, _)| name.trim().eq_ignore_ascii_case("boundary"))
-        .map(|(_, value)| value.trim().trim_matches('"'))
-        .filter(|value| !value.is_empty())
+    crate::version::media_type_parameter(content_type, "boundary").filter(|value| !value.is_empty())
 }
 
 fn part_type(head: &[u8]) -> String {

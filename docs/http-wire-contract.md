@@ -88,6 +88,9 @@ IRI in a query or an update without a `BASE` resolves against the URL of the end
 (`http://<Host>/sparql`).
 `QUERY` is query-only by contract: an `application/sparql-update` body → `415`; an `update=`
 form field → `400`.
+The parameter `version` (`1.1`, `1.2-basic` or `1.2`), in the URL, in the form or in the media type
+of a query or an update, selects the rules of that version of SPARQL. It comes before a `VERSION`
+in the text. Another value, or two different ones → `400`.
 
 **Update request forms** (SPARQL 1.1 Protocol §2.2):
 
@@ -213,7 +216,7 @@ on full message text.
 
 | Status | Condition | Class | Stable sentinel |
 | --- | --- | --- | --- |
-| `400` | malformed query / update / RDF body; missing `query=` or more than one operation; a `graph` that is not one absolute IRI; bad `generation` token | permanent | — |
+| `400` | malformed query / update / RDF body; missing `query=` or more than one operation; an unknown `version`, or two different ones; a `graph` that is not one absolute IRI; bad `generation` token | permanent | — |
 | `401` | missing/wrong Bearer token on a gated surface | permanent | — (see §5 headers) |
 | `403` | *(feature: `service`)* non-`SILENT` `SERVICE` to a host the default-deny egress allowlist refuses | permanent (policy refusal) | `egress allowlist` |
 | `403` | *(feature: `load-http`)* `LOAD <http://…>` without `SILENT` from a host that `--load-allow` doesn't name | permanent (policy refusal) | `LOAD refused` |

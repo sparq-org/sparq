@@ -56,7 +56,7 @@ use sparq_serve::{
 };
 
 use crate::exec::{
-    apply_update_dataset, default_graph_to, prepare_parsed, DatasetOverride, ParsedQuery,
+    announce_update, apply_update_dataset, default_graph_to, prepare_parsed, DatasetOverride, ParsedQuery,
     PrepareError, QueryForm, UpdateDatasetError, UsingOverride,
 };
 #[cfg(feature = "http2")]
@@ -6216,6 +6216,10 @@ async fn sparql_endpoint(
             if let Err(resp) = one_operation(raw) {
                 return resp;
             }
+            let version = match url.version("", "") {
+                Ok(version) => version,
+                Err(resp) => return resp,
+            };
             // Query string carries `query=` (+ optional dataset params). Per protocol, a
             // GET without a `query` parameter is a malformed request (400). A GET is always a
             // READ (the protocol has no GET update), so it is gated only under --auth-token-read.
@@ -6266,7 +6270,7 @@ async fn sparql_endpoint(
                     let explain = explain_mode(&url.params, None, &headers);
                     let resp = run_query(
                         &state,
-                        ParsedQuery::parse_at(q, &url.base),
+                        ParsedQuery::parse_at(q, &url.base).announce(version),
                         &headers,
                         method == Method::HEAD,
                         explain,
@@ -6319,6 +6323,8 @@ fn query_method() -> Method {
 /// What the URL of a `/sparql` request says.
 struct RequestUrl {
     params: HashMap<String, String>,
+    /// Each `version` parameter.
+    versions: Vec<String>,
     /// sq-z33x: the §2.1.4 query dataset override and the §2.2 UPDATE dataset override
     /// (`using-*`). A form adds the ones in its body.
     dataset: DatasetOverride,
@@ -6332,10 +6338,19 @@ impl RequestUrl {
     fn new(raw: &str, base: String) -> Self {
         Self {
             params: parse_form(raw),
+            versions: form_values(raw, "version"),
             dataset: query_dataset_override(raw),
             using: update_dataset_override(raw),
             base,
         }
+    }
+
+    /// The version of SPARQL that the request names: here, in its form or in its media type.
+    // clippy: Err is axum's `Response`, as at `resolve_pin`.
+    #[allow(clippy::result_large_err)]
+    fn version(&self, form: &str, content_type: &str) -> Result<Option<&'static str>, Response> {
+        let values = self.versions.iter().cloned().chain(form_values(form, "version"));
+        crate::version::announced(values, content_type).map_err(|message| bad_request(&message))
     }
 }
 
@@ -6355,6 +6370,7 @@ async fn handle_post(
         dataset: url_dataset,
         using: url_using,
         base,
+        ..
     } = url;
     let ct = content_type(headers);
     let body = match decode_request_body(body, headers, state.config()) {
@@ -6369,7 +6385,11 @@ async fn handle_post(
             Ok(s) => s,
             Err(_) => return bad_request("request body is not valid UTF-8"),
         };
-        let query = ParsedQuery::parse_at(s, base);
+        let version = match url.version("", &ct) {
+            Ok(version) => version,
+            Err(resp) => return resp,
+        };
+        let query = ParsedQuery::parse_at(s, base).announce(version);
         let op = if payload_mutates(&query) {
             Operation::Write
         } else {
@@ -6442,6 +6462,11 @@ async fn handle_post(
                 return resp;
             }
         }
+        // A form with the query alone has no other field to look for.
+        let version = match url.version(if single.is_some() { "" } else { s }, "") {
+            Ok(version) => version,
+            Err(resp) => return resp,
+        };
         let fields = single.is_none().then(|| parse_form(s));
         let params = fields.as_ref();
         // sq-b3df9 (w3c/sparql-protocol#40): the HTTP `QUERY` method is query-ONLY, so
@@ -6466,7 +6491,7 @@ async fn handle_post(
         let query_text = single.as_ref().or_else(|| params?.get("query"));
         let query = query_text
             .filter(|_| update.is_none())
-            .map(|text| ParsedQuery::parse_at(text, base));
+            .map(|text| ParsedQuery::parse_at(text, base).announce(version));
         let op = if update.is_some() || query.as_ref().is_some_and(payload_mutates) {
             Operation::Write
         } else {
@@ -6529,7 +6554,8 @@ async fn handle_post(
             let mut over = url_using.clone();
             over.default.extend(form.default);
             over.named.extend(form.named);
-            let resp = match rewrite_update(u, Some(base), &over, state.config().redact_logs) {
+            let redact = state.config().redact_logs;
+            let resp = match rewrite_update(u, Some(base), &over, version, redact) {
                 Ok(rewritten) => run_update(state, rewritten).await,
                 Err(resp) => resp,
             };
@@ -6582,6 +6608,10 @@ async fn handle_post(
         // — under the HTTP `QUERY` method an `application/sparql-update` body is NOT a valid update
         // operation, so it falls through to the 415 branch below (NOT a 400/403); only a `POST`
         // reaches this update path.
+        let version = match url.version("", &ct) {
+            Ok(version) => version,
+            Err(resp) => return resp,
+        };
         // sq-zcby: an UPDATE is always a write — gate it before doing any work.
         // sq-0bxp: audit the update (fingerprint the body if it is valid UTF-8).
         #[cfg(feature = "audit-log")]
@@ -6625,10 +6655,11 @@ async fn handle_post(
             audit_access_finish(state, aa, &resp);
             return resp;
         }
+        let redact = state.config().redact_logs;
         let resp = match std::str::from_utf8(&body) {
             // sq-z33x: §2.2 UPDATE dataset override — for the `application/sparql-update`
             // body the `using-*` params are carried in the URL query string (`url_using`).
-            Ok(u) => match rewrite_update(u, Some(base), url_using, state.config().redact_logs) {
+            Ok(u) => match rewrite_update(u, Some(base), url_using, version, redact) {
                 Ok(rewritten) => run_update(state, rewritten).await,
                 Err(resp) => resp,
             },
@@ -10153,7 +10184,13 @@ async fn gsp_patch(
                     default_graph_to(&update, iri).map_err(|e| update_dataset_error(e, redact))
                 }
             };
-            match rewrite_update(update, base_iri(&graph), &over, redact).and_then(addressed) {
+            let version = match crate::version::announced([], &ct) {
+                Ok(version) => version,
+                Err(message) => return bad_request(&message),
+            };
+            match rewrite_update(update, base_iri(&graph), &over, version, redact)
+                .and_then(addressed)
+            {
                 // Reuse the shared update path: atomic group-commit, 204 on success, the same
                 // budget/timeout/sanitized-rejection discipline as the /sparql update body.
                 Ok(rewritten) => run_update(state, rewritten).await,
@@ -10614,7 +10651,8 @@ fn one_operation(raw: &str) -> Result<(), Response> {
 
 /// sq-z33x: applies the UPDATE dataset override to the update string, mapping a rewrite
 /// failure onto the right HTTP 400. Returns the (possibly rewritten) update on success. A
-/// relative IRI in it resolves against `base`, unless the update has a BASE of its own.
+/// relative IRI in it resolves against `base`, unless the update has a BASE of its own. A
+/// `version` of the request replaces the ones in the update.
 // clippy: Err is axum's `Response` (the idiomatic handler error, as at `resolve_pin`); boxing it
 // would only desync the call sites that already thread `Response` errors.
 #[allow(clippy::result_large_err)]
@@ -10622,16 +10660,22 @@ fn rewrite_update(
     update: &str,
     base: Option<&str>,
     over: &UsingOverride,
+    version: Option<&str>,
     redact: bool,
 ) -> Result<String, Response> {
     let update = match base {
         Some(base) => format!("BASE <{}> {update}", escape_iri(base)),
         None => update.to_string(),
     };
-    if over.is_empty() {
+    if over.is_empty() && version.is_none() {
         return Ok(update);
     }
-    apply_update_dataset(&update, over).map_err(|e| update_dataset_error(e, redact))
+    apply_update_dataset(&update, over)
+        .and_then(|update| match version {
+            Some(version) => announce_update(update, version),
+            None => Ok(update),
+        })
+        .map_err(|e| update_dataset_error(e, redact))
 }
 
 fn update_dataset_error(e: UpdateDatasetError, redact: bool) -> Response {
@@ -12890,7 +12934,7 @@ mod dataset_override_tests {
     fn rewrite_update_passes_through_when_no_override_is_present() {
         let over = update_dataset_override(""); // empty => is_empty() => verbatim
         let update = "INSERT DATA { <http://ex/s> <http://ex/p> <http://ex/o> }";
-        let rewritten = rewrite_update(update, None, &over, true).unwrap();
+        let rewritten = rewrite_update(update, None, &over, None, true).unwrap();
         assert_eq!(rewritten, "INSERT DATA { <http://ex/s> <http://ex/p> <http://ex/o> }");
     }
 
@@ -12900,7 +12944,7 @@ mod dataset_override_tests {
         // USING clause. The wrapper maps the UsingConflict to a 400 with the explanatory message.
         let over = update_dataset_override("using-graph-uri=http://ex/a");
         let update = "DELETE { ?s ?p ?o } USING <http://ex/g> WHERE { ?s ?p ?o }";
-        let resp = rewrite_update(update, None, &over, true).unwrap_err();
+        let resp = rewrite_update(update, None, &over, None, true).unwrap_err();
         assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
     }
 
@@ -12909,7 +12953,7 @@ mod dataset_override_tests {
         // A non-empty override forces a parse; a malformed update is a 400 (the Malformed arm),
         // with the offending detail withheld from the body (sanitized_error).
         let over = update_dataset_override("using-graph-uri=http://ex/a");
-        let resp = rewrite_update("DELETE WHERE {", None, &over, true).unwrap_err();
+        let resp = rewrite_update("DELETE WHERE {", None, &over, None, true).unwrap_err();
         assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
     }
 
@@ -12952,6 +12996,7 @@ mod dataset_override_tests {
             "INSERT DATA { <http://ex/s> <http://ex/p> <http://ex/o> }",
             None,
             &over,
+            None,
             true,
         );
         if let Err(r) = resp {

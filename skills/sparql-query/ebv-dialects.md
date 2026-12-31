@@ -122,6 +122,6 @@ combined source; historical receipts do not attest this change.
 Public Python ASK/SELECT-count, LWS/Solid dataset rewrites, geo/text/vector rewrites,
 and SHACL pre-binding retain query announcements. SHACL retains its existing
 lenient ill-formed-shape policy when labels cannot be resolved. HTTP clients
-must announce `VERSION "1.2"` (or `1.2-basic`) to select the draft rules; unannounced
-queries and updates use REC 2013. Service-description version IRIs describe available query
-syntax, not a full draft-conformance guarantee.
+announce `1.2` or `1.2-basic` with `VERSION` in the text or with
+[the `version` parameter](../http-server/SKILL.md#announce-the-version-of-sparql), which comes
+first; unannounced queries and updates use REC 2013. The service description lists both.
