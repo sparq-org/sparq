@@ -160,8 +160,13 @@ fn other_operands_are_evaluated_on_their_own() {
         for place in PLACES {
             for seed in 0..12 {
                 let q = format!("SELECT * {{ {} }}", place.replace('#', operand));
-                let (_, used) = check(&dataset(seed), &q);
-                assert_eq!(used, 0, "{q}");
+                let g = dataset(seed);
+                check(&g, &q);
+                // Without the rewrite pass, which removes what nothing reads.
+                let parsed = spargebra::SparqlParser::new().parse_query(&format!("{PREFIX}{q}"));
+                SEEDED.set(0);
+                crate::query_prepared(&g, &parsed.unwrap().into()).unwrap();
+                assert_eq!(SEEDED.get(), 0, "{q}");
             }
         }
     }
