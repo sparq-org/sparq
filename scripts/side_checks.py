@@ -44,6 +44,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 from lib.post_merge import glob, pattern_ok  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[1]
+#: The branches of scripts/merge/batch.py.
+BATCHES = "refs/heads/claude/merge-batch-"
 
 #: What decides what runs. A change to any of these runs everything.
 DECIDING = ("scripts/side_checks.py", "scripts/lib/__init__.py", "scripts/lib/post_merge.py",
@@ -141,11 +143,18 @@ def git(*args: str, root: Path = ROOT) -> str:
         raise Unreadable(f"git {args[0]} failed: {getattr(exc, 'stderr', exc)}") from exc
 
 
-def make_plan(root: Path = ROOT) -> Plan:
-    """A pull request is checked out as the merge of its head into its base."""
+def tests_a_merge() -> bool:
+    """Is this a pull request, or a batch of them from the merge queue (scripts/merge/batch.py)?
+    ci-fast.yml runs on both, and both are checked out as a merge into their base."""
     event = os.environ.get("GITHUB_EVENT_NAME", "")
-    if event != "pull_request":
-        return Plan(everything=f"the event is {event or 'not known'}, not a pull request")
+    return event == "pull_request" or (
+        event == "push" and os.environ.get("GITHUB_REF", "").startswith(BATCHES))
+
+
+def make_plan(root: Path = ROOT) -> Plan:
+    if not tests_a_merge():
+        event = os.environ.get("GITHUB_EVENT_NAME") or "not known"
+        return Plan(everything=f"the event is {event}, not a pull request")
     # A repeated run made a new merge with main (scripts/ci-refresh-merge.sh).
     merge = os.environ.get("REFRESHED_MERGE") or os.environ.get("GITHUB_SHA")
     try:
@@ -263,8 +272,7 @@ def run_commands(path: Path) -> int:
     plan = load_plan()
     if plan.everything:
         print(f"Everything runs: {plan.everything}")
-    elsewhere = [c for c in commands
-                 if c.in_ci_fast and os.environ.get("GITHUB_EVENT_NAME") == "pull_request"]
+    elsewhere = [c for c in commands if c.in_ci_fast and tests_a_merge()]
     chosen = [c for c in commands
               if c not in elsewhere and (c.needs is None or plan.reaches(c.needs))]
     failed = []
