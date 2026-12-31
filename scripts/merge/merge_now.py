@@ -12,6 +12,7 @@ from pathlib import Path
 from urllib.parse import quote
 
 import tomllib
+from batch import tested
 from merge_queue import (
     DOCS,
     ERRORS,
@@ -104,10 +105,8 @@ def final_checks(gh: GitHub, pull: dict, fixes: bool, reason: str) -> dict:
 
 
 def reviews(gh: GitHub, pr: int) -> None:
-    for thread in gh.pages(f"pulls/{pr}/ccr/review_threads"):
-        states = [thread[k] for k in ("resolved", "isResolved", "is_resolved") if k in thread]
-        if not states or not all(s is True for s in states):
-            raise Refused("unresolved or unreadable review threads, resolve them first")
+    if gh.unresolved(pr):
+        raise Refused("unresolved or unreadable review threads, resolve them first")
 
 
 def main_status(gh: GitHub, fixes: bool) -> None:
@@ -234,6 +233,8 @@ def changed_since(gh: GitHub, main: str, mine: set[str], run: dict, check: str =
 
 
 def check_stale(gh: GitHub, main: str, files: list[str], run: dict, pull: dict) -> None:
+    if tested(gh, main, pull["number"], pull["head"]["sha"], files, os.environ.get("BATCH", "")):
+        return
     mine = tooling(files)
     changed = changed_since(gh, main, crates(files) | mine, run)
     code = STALE_FILES if changed & mine else STALE

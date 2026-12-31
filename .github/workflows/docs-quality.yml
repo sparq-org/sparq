@@ -26,6 +26,9 @@ on:
     # checks that read them.
     types: [opened, synchronize, reopened]
   merge_group:
+  # Several queued pull requests that are tested together (scripts/merge/batch.py).
+  push:
+    branches: ["claude/merge-batch-*"]
   # Started on main after merges by post-merge.yml (ci/post-merge.toml).
   workflow_dispatch:
 
