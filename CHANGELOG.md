@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- **sparq-prov:** `explain_missing` (feature `why-not`) says why a query does not return an
+  expected answer: the pattern without a match and the closest match, the `FILTER` that
+  rejects it, each branch of a `UNION`, an `OPTIONAL`, `MINUS`, an aggregate with another
+  value, `LIMIT` and more.
+
 ### Fixed
 
 - **sparq-prov:** with a clock, `prov_from_proof` puts `prov:generatedAtTime` on each fact that a

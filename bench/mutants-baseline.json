@@ -93,13 +93,13 @@
       "unviable": 46
     },
     "sparq-prov": {
-      "_note": "Measured with --features reason,why-not. Without them reason.rs and why_not.rs are not compiled, and every fault planted there goes unnoticed.",
-      "caught": 63,
-      "caught_pct": 100.0,
+      "_note": "Measured with --features reason,why-not. Without them reason.rs, why_not.rs and explain_missing.rs are not compiled, and every fault planted there goes unnoticed. The one that is left counts brackets with the signs swapped, which gives the same answer.",
+      "caught": 220,
+      "caught_pct": 99.55,
       "ceiling": 2,
-      "measured_surviving": 0,
+      "measured_surviving": 1,
       "timeout": 0,
-      "unviable": 36
+      "unviable": 69
     },
     "sparq-rsp": {
       "caught": 296,
