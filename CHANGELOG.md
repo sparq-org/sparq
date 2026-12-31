@@ -36,9 +36,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Changed
 
 - **sparq-geo:** `GeoIndex::nearest` is much faster where places lie in clusters.
-
-### Changed
-
 - **Native Solid server:** a running server now folds the logs of its index one graph at a
   time and serves requests in between, instead of rewriting the whole index while every
   request waits. This is on by default when the logs together reach 256 MiB. Set
