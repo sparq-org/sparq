@@ -9,6 +9,7 @@
  "reruns": 0,
  "built_with": "",
  "fixes_main": "",
- "note": "",
- "side_check_ok": ""
+ "note": "waiting for docs-quality to finish",
+ "side_check_ok": "",
+ "state": "waiting"
 }
