@@ -123,6 +123,9 @@ pub enum FedError {
     /// `execute` points the caller at its typed `solutions` method; `Local` execute is wired
     /// in the planner/operators phases).
     Unsupported(String),
+    /// Two answers of one source would have to be compared by their blank nodes, whose names
+    /// mean nothing outside one answer.
+    BlankNode,
 }
 
 impl std::fmt::Display for FedError {
@@ -132,6 +135,9 @@ impl std::fmt::Display for FedError {
             FedError::EgressRefused(m) => write!(f, "federated source: egress refused: {m}"),
             FedError::Transport(m) => write!(f, "federated source: transport error: {m}"),
             FedError::Unsupported(m) => write!(f, "federated source: unsupported: {m}"),
+            FedError::BlankNode => f.write_str(
+                "federated source: two answers would have to be joined on a blank node",
+            ),
         }
     }
 }

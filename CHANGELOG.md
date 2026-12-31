@@ -60,6 +60,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   sends one query for each request group, pushes solutions as `VALUES` blocks where the
   planner picks a bind join, and streams the joined solutions. The `federate` example adds
   discovery, source selection and `sparq-engine` for the rest of the query (#3049).
+- **sparq-fedclient:** `Federation::query` answers a whole SELECT, ASK or CONSTRUCT over
+  several sources as if their data were one graph: OPTIONAL, UNION, MINUS, EXISTS, VALUES,
+  BIND, subqueries, aggregates and property paths (feature `federate`). Joins on blank
+  nodes work, also where several sources have the pattern. A triple that several sources
+  have now counts once, also in `Select::stream` (#8075).
+- **sparq-fedclient:** queries over several sources read less data. Filters, limits, sort
+  orders and DISTINCT go to every source of a pattern and into the parts of the query,
+  and only variables that are needed are asked for. LIMIT now also goes to endpoints that
+  don't describe themselves. A join on known values asks all its sources at the same time,
+  as far as `StreamOptions::workers` allows (#8075).
+- **sparq-fedclient:** `Federation::query` also answers DESCRIBE, `GRAPH`, `FROM` and
+  `FROM NAMED` over several sources, and `SERVICE` for the members of the federation. Graphs
+  with the same name are merged (#8075).
 - **sparq-reason (N3):** a rule premise's own `@forAll` is supported in more places. Its
   atoms can be proved by separately quantified statements, its predicate can be a
   variable, `rdf:first` or `rdf:rest`, and backward rules are allowed when they conclude
@@ -69,6 +82,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   are given by URL, from a caller's `DocumentLoader`.
 - **sparq-jsonld:** `JsonLdError::limit_message` names the processor limit that a document
   passed.
+- **sparq-fedclient:** `SignedHttp` queries and discovers private sources, such as Solid
+  pods. Each `Storage` has its own token or signing function, which is sent only to URLs
+  under its base URL, and can name the default graph of its queries (#2948).
 - **sparq-jsonld:** `to_rdf::to_rdf_sink_str` hands the quads of a document to an
   `RdfSink` from its text, one item at a time of
   a top-level array or of a `@graph` that has only a `@context` before it, and
@@ -378,6 +394,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   pattern, whatever the variable is called, and `BrTpfSource::solutions` returns each match
   once. `encode_bindings_text` takes the pattern as its first argument.
 
+- **sparq-fedclient:** the functions that run a join plan (`materialize_*`, `stream_*` and
+  `execute_adaptive_*`, for one source or several) no longer join blank nodes of different
+  answers because they have the same label. Nodes of different sources never join. A join on
+  a blank node between two answers of one source is refused with `FedError::BlankNode`
+  (#7985).
 ### Merged changes
 
 - **BREAKING** feat(jsonld): read JSON\-LD in the Solid server and credential code with sparq\-jsonld \(\#7889\) (#7889)

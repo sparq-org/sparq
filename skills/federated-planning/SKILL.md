@@ -144,6 +144,50 @@ inconsistent responses, or budget exhaustion retain it with the uniform fallback
 capped SELECT row count replaces that fallback and can change ranking/join order, never the
 answer multiset. sq-fx5id.
 
+## Answer a whole query (`sparq_fedclient::Federation`)
+
+The federation client also runs queries. Its default-OFF `federate` feature (which implies
+`pattern_probe`) answers SELECT, ASK, CONSTRUCT and DESCRIBE over several endpoints as if their
+data were one dataset:
+
+```rust
+use sparq_fedclient::{discovery::HttpFetcher, EgressGuard, Endpoint};
+use sparq_fedclient::{Answer, Federation, Member, PatternProbeConfig};
+use std::sync::Arc;
+
+let http = HttpFetcher::new();
+let mut members = Vec::new();
+for url in ["https://a.example/sparql", "https://b.example/sparql"] {
+    let source = Endpoint::with_guard_native(url, EgressGuard::deny_private());
+    members.push(Member::discover(url, Arc::new(source), &http)?);
+}
+let federation = Federation::new(&members).probing(&http, PatternProbeConfig::default());
+if let Answer::Solutions(solutions) = federation.query("SELECT * { ?s ?p ?o } LIMIT 10")? {
+    println!("{} solutions", solutions.rows.len());
+}
+```
+
+A `Member` can also be built by hand from any `FederatedSource`, for example an `Endpoint`
+over your own `Transport`.
+
+- **Supported:** OPTIONAL, UNION, MINUS, FILTER with EXISTS, VALUES, BIND, subqueries,
+  aggregates, property paths, DISTINCT, ORDER BY, LIMIT, OFFSET, GRAPH, FROM and FROM NAMED.
+- **SERVICE** works for members, by their `url`: only this member answers the patterns in it.
+  Any other address is `QueryError::Unsupported`, also with SILENT, so a query can't send
+  requests to other places.
+- **`QueryError::Unsupported`:** LATERAL, SERVICE in an EXISTS, and triple terms in a pattern.
+- **Named graphs** with the same name at several sources are one graph. Fragment servers have
+  none.
+- **Merge as in RDF:** a triple that several sources have counts once. Two sources never
+  share a blank node.
+- **Blank nodes:** a source names its blank nodes anew in each answer. One node can therefore
+  appear under several names in the result. If a query compares blank nodes of two answers,
+  such as `?p :address ?a . ?a :city ?c` over several sources, it starts again and first reads
+  all matching triples with blank nodes from each source in one answer. Fragment servers and
+  endpoints without FILTER can't do that. The query then ends with `QueryError::BlankNode`,
+  never with a wrong answer.
+- **Failures:** if a source fails, so does the query. There are no partial answers.
+
 ## Plan the join (bind vs hash)
 
 ```rust
@@ -401,7 +445,9 @@ since:
   single-source + blocking (its streaming counterpart is Phase 5 below); a leaf the planner
   retained >1 source for fails closed with `InterpError::MultiSource`. To fan such a leaf out
   as a per-source UNION use `materialize_multi_source` / `stream_multi_source` (bead `sq-7yf0`,
-  below) — the opt-in multi-source entry points that never return `MultiSource`.
+  below) — the opt-in multi-source entry points that never return `MultiSource`. A blank node
+  label means nothing outside its answer. So blank nodes of different sources never join, and
+  two patterns that meet in a blank node of one source are refused with `FedError::Unsupported`.
 - **Phase 4 capability-aware pushdown** (`sq-7byx`) — the `pushdown` module decides the most
   precise sub-query each source is asked. `exclusive_groups(selection, bgp)` derives the FedX
   **exclusive groups** (maximal connected sub-patterns whose only retained source is one
@@ -428,7 +474,8 @@ since:
   **narrows** a source's result, so it is correctness-preserving; the FILTER model is light
   (the parsed-query FILTER algebra wiring is Phase 5).
 - The [execution reference](references/execution.md) covers streaming joins,
-  multi-source fan-out, TPF and brTPF transports, the wire codec and adaptive plans.
+  multi-source fan-out, credentials for private sources (`SignedHttp`), TPF and brTPF
+  transports, the wire codec and adaptive plans.
 
 **Test-quality note — the mutation ratchet is measured features-ON (`sq-3dyje.6`).** The whole
 `sparq-fedclient` surface (and every test file) is `#[cfg(feature = "fedclient")]`-gated, so
