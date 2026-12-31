@@ -1,0 +1,14 @@
+{
+ "pr": 8265,
+ "sha": "2addefefbb13f46600c53fe3fd67e4c02fac1f40",
+ "title": "feat(zk): let a hidden holder be admitted once per period",
+ "message": "",
+ "thread": "cmsg_01SxfworQBfyevnJT75QXMSGHcYeSCgkLUr9C293LwnSnD",
+ "joined": "2026-12-31T02:47:32.978388+00:00",
+ "hold_from": "2026-12-31T02:47:32.978388+00:00",
+ "reruns": 0,
+ "built_with": "",
+ "fixes_main": "",
+ "note": "",
+ "side_check_ok": ""
+}
