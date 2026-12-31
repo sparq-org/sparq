@@ -173,6 +173,17 @@ impl<'a> Value<'a> {
         Value::Tagged(text, if lower { tag } else { tag.to_ascii_lowercase().into() })
     }
 
+    /// Both the lexical form and the RIF constructor allow an empty tag for plain text.
+    pub(super) fn plain_literal(text: &'a str, tag: &'a str) -> Step<Value<'a>> {
+        if tag.is_empty() {
+            return Ok(Value::Text(text.into()));
+        }
+        if Datatype::Language.admits_text(tag) != Some(true) {
+            return Err(Miss::Undefined);
+        }
+        Ok(Value::tagged(text.into(), tag.into()))
+    }
+
     /// The value of a lexical form of `d`.
     fn parse(d: Datatype, s: &'a str) -> Step<Value<'a>> {
         use Datatype as D;
@@ -208,7 +219,7 @@ impl<'a> Value<'a> {
             // `text@tag`, with an empty tag for a plain string.
             D::PlainLiteral => {
                 let (text, tag) = defined(s.rsplit_once('@'))?;
-                Ok(if tag.is_empty() { Value::Text(text.into()) } else { Value::tagged(text.into(), tag.into()) })
+                Value::plain_literal(text, tag)
             }
             D::XmlLiteral => match canonical_xml(s) {
                 Some(true) => Ok(Value::Xml(s.into())),

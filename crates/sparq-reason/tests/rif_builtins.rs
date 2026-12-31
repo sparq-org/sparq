@@ -793,6 +793,12 @@ fn comparisons_of_dates_and_times() {
 #[test]
 fn text_with_a_language() {
     check(&[
+        (r#"( "a@e n"^^rdf:PlainLiteral ) func:lang-from-PlainLiteral"#, "-"),
+        (r#"( "a@en-"^^rdf:PlainLiteral ) func:lang-from-PlainLiteral"#, "-"),
+        (r#"( "a" "en-" ) func:PlainLiteral-from-string-lang"#, "-"),
+        (r#"( "a@b@EN-us"^^rdf:PlainLiteral ) func:lang-from-PlainLiteral"#, r#""en-us""#),
+        (r#"( "a@b" "EN-us" ) func:PlainLiteral-from-string-lang"#, r#""a@b"@en-us"#),
+        (r#"( "a@"^^rdf:PlainLiteral ) func:lang-from-PlainLiteral"#, r#""""#),
         ("( \"a\" \"EN\" ) func:PlainLiteral-from-string-lang", "\"a\"@en"),
         ("( \"a\" \"\" ) func:PlainLiteral-from-string-lang", "\"a\""),
         ("( \"a\" \"e n\" ) func:PlainLiteral-from-string-lang", "-"),

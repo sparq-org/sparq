@@ -609,11 +609,7 @@ fn function(op: Builtin, args: &[Term], host: &impl Host) -> Step<Term> {
         B::PlainLiteralFromStringLang => {
             let (s, tag) = (text(&args[0])?, text(&args[1])?);
             admit(term_bytes(&args[0]).saturating_add(term_bytes(&args[1])))?;
-            if tag.is_empty() {
-                return own(s.to_string());
-            }
-            defined(Value::Text(tag.into()).is_a(Datatype::Language).then_some(()))?;
-            Value::Tagged(s.into(), tag.to_ascii_lowercase().into()).term()
+            Value::plain_literal(s, tag)?.term()
         }
         B::StringFromPlainLiteral | B::LangFromPlainLiteral | B::PlainLiteralLength => {
             let (s, tag) = plain(&args[0])?;
