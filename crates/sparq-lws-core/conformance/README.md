@@ -125,9 +125,8 @@ default-on in this workspace (sq-gg0qq.3).
 `PSS_SPARQ_BACKEND=durable ./crates/sparq-lws-core/conformance/run.sh` selects the
 data-directory contract: the driver creates a fresh temporary directory under `RUNNER_TEMP`
 (falling back to `TMPDIR`, then `/tmp`) and passes `SOLID_SERVER_DATA_DIR` to the binary.
-It leaves the binary's backend selection unset. This leg needs the filesystem blob and
-data-directory startup changes from #7229 and #7232, including their final wiring; keep its
-PR draft until those dependencies merge and both durable suites pass against the updated main.
+It leaves the binary's backend selection unset. `.github/workflows/lws-conformance.yml` runs this
+leg as `lws touchstone durable`, and once more over encrypted blobs.
 Restart checks need Python 3, `curl` and `openssl` alongside each suite's existing prerequisites.
 
 After the first full suite meets the unchanged `baseline.json`, the driver captures the

@@ -59,7 +59,12 @@ export function CapabilityHero() {
               <div key={s.caption}>
                 <dt className="sr-only">{s.caption}</dt>
                 <dd>
-                  <span className="font-mono text-3xl font-semibold tracking-tight tabular">
+                  {/* data-vr-mask: these numbers grow with the site, and the screenshots
+                      (e2e/visual) are about the layout. */}
+                  <span
+                    data-vr-mask
+                    className="font-mono text-3xl font-semibold tracking-tight tabular"
+                  >
                     {s.value}
                     {s.unit && (
                       <span className="ml-1 text-base text-primary">{s.unit}</span>

@@ -36,6 +36,7 @@ import { selectedOptionStore } from "@sparq/client";
 
 import { cn } from "@/lib/utils";
 import { withBasePath } from "@/lib/base-path";
+import { isProverPage, openProverPage } from "@/lib/prover-page";
 import { Badge } from "@/components/ui/badge";
 import { Github } from "@/components/github-icon";
 import {
@@ -129,6 +130,7 @@ const TOP_PAGES: { href: string; title: string; blurb: string; external?: boolea
   // ASSURANCE.md, PR #1562). Cmd-K only (like /papers, /specs, /dogfooding) so the slim
   // top bar stays at 6 destinations; the maintainer asked to surface it, not to grow the bar.
   { href: "/assurance", title: "Assurance", blurb: "How to check that sparq works in 15 minutes — the 5-minute health check, the layer-by-layer proof + testing estate, and what green does not mean." },
+  { href: "/assurance/packages", title: "Why each package is correct", blurb: "One short argument for every package: what checks it, what that doesn't show, and where to look." },
   // (sq-549m0) [FABLE-5] — the honest GenAI-retrieval status ledger: implemented (crate +
   // feature) vs proposed (bead id). Cmd-K only (like /assurance, /dogfooding) — bar stays at 6.
   { href: "/genai-retrieval", title: "GenAI retrieval — implemented vs proposed", blurb: "The honest status ledger for the RDF-native retrieval composition — ANN-in-SPARQL, embedding provenance, NL→SPARQL, citations — implemented vs designed-only." },
@@ -335,6 +337,10 @@ export function CommandPalette({ children }: { children: React.ReactNode }) {
       setOpen(false);
       if (external) {
         window.location.assign(withBasePath(href.endsWith("/") ? href : `${href}/`));
+        return;
+      }
+      if (isProverPage(href)) {
+        void openProverPage();
         return;
       }
       router.push(href);

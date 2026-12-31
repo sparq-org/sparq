@@ -287,8 +287,11 @@ def heading_grep_offences(block: str, job_id: str, heading: str) -> list[str]:
             )
             continue
         m = found[0]
-        pattern = _unescape_grep(m.group("pattern"))
-        if heading not in pattern:
+        pattern = m.group("pattern")
+        expected = heading
+        if kind == "existence":
+            expected = heading.replace("(", r"\(").replace(")", r"\)")
+        if pattern not in ("^" + expected, "^" + expected + "$"):
             offences.append(
                 f"{CI_WORKFLOW} job `{job_id}`: the {kind} grep matches `{pattern}`, "
                 f"which does not name the heading {EMITTER} emits (`{heading}`). The "
@@ -341,10 +344,11 @@ def check(root: Path, bound: list[str] | None = None) -> list[str]:
 
     jobs = _job_blocks(workflow_text)
     suites = binary_suites(scoreboard)
-    if not suites:
+    missing_runners = set(BINARY_RUNNERS) - {s["runner"]["kind"] for s in suites}
+    if missing_runners:
         offences.append(
-            f"{SCOREBOARD_JSON}: no suite with a binary runner "
-            f"({'/'.join(BINARY_RUNNERS)}). This gate would be vacuous — if the "
+            f"{SCOREBOARD_JSON}: missing binary runner(s) "
+            f"({', '.join(sorted(missing_runners))}). This gate would be vacuous — if the "
             "registry's runner kinds were renamed, update BINARY_RUNNERS here."
         )
     inference = next(
@@ -391,7 +395,8 @@ def check(root: Path, bound: list[str] | None = None) -> list[str]:
             )
 
     # C3 — bucket spelling in the emitter, and `grep -A2` parseability of the report.
-    if EMITTER_BUCKETS not in emitter_src:
+    # Suite subtotals use the same buckets before the grand-total heading.
+    if heading and '"**{} ' + EMITTER_BUCKETS not in emitter_src.partition(heading)[2]:
         offences.append(
             f"{EMITTER}: the grand-total line no longer spells "
             f"`{EMITTER_BUCKETS}`. {CI_WORKFLOW} extracts the ratchet number with "
@@ -445,7 +450,11 @@ def check(root: Path, bound: list[str] | None = None) -> list[str]:
         elif bound is not None:
             bound.append(f"ci.yml job `{job_id}` RATCHET={floor} == registry floor")
 
-        advertised = [int(n) for n in JOB_NAME_RATCHET_RE.findall(block)]
+        body = [line for line in block.splitlines()[1:]
+                if line.strip() and not line.lstrip().startswith("#")]
+        indent = min((len(line) - len(line.lstrip()) for line in body), default=0)
+        advertised = [int(m[1]) for line in body if len(line) - len(line.lstrip()) == indent
+                      and (m := JOB_NAME_RATCHET_RE.match(line))]
         if len(advertised) != 1:
             offences.append(
                 f"{CI_WORKFLOW} job `{job_id}`: expected exactly one job-level "
@@ -566,6 +575,7 @@ jobs:
 _FIX_EMITTER = r'''
 pub fn render() -> String {
     let mut md = String::new();
+    let _ = writeln!(md, "**Overall (suite): {} pass / {} fail / {} documented divergence / {} out-of-scope**");
     let _ = writeln!(md, "## Overall (all inference suites)\n");
     let _ = writeln!(
         md,
@@ -628,6 +638,19 @@ _FIXTURE = {
 
 # (case name, path, old, new) — each mutation must make the gate go RED.
 _MUTATIONS = [
+    ("C1 missing inference runner", SCOREBOARD_JSON, "inference-binary", "unknown"),
+    ("C4 missing SPARQL runner", SCOREBOARD_JSON, "sparql-binary", "unknown"),
+    ("C1 bare ERE grouping", CI_WORKFLOW, r"\(all inference suites\)", "(all inference suites)"),
+    ("C1 escaped BRE grouping", CI_WORKFLOW, "-A2 '^## Overall (all inference suites)'",
+     r"-A2 '^## Overall \(all inference suites\)'"),
+    ("C1 wrong prefix", CI_WORKFLOW, "-A2 '^##", "-A2 '^old ##"),
+    ("C3 subtotal masks changed total", EMITTER, '"**{} pass /', '"**{} passes /'),
+    ("C6 wrong documented literal", SCOREBOARD_RS, "RATCHET=7", "RATCHET=8"),
+    ("C7 step name masks missing job name", CI_WORKFLOW,
+     "    name: Inference conformance (ratchet >= 7 pass+divergence)\n"
+     "    runs-on: ubuntu-latest\n    steps:\n      - name: Enforce ratchet",
+     "    runs-on: ubuntu-latest\n    steps:\n      - id: enforce\n"
+     "        name: Inference conformance (ratchet >= 7 pass+divergence)"),
     (
         "C2 committed report heading drifts from the emitter (the live #1425 bug)",
         REPORT,
