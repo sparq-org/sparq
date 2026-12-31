@@ -435,7 +435,7 @@ mod tests {
         #[cfg(feature = "backup")]
         {
             cache.clear();
-            assert!(cache.current.lock().unwrap().is_none());
+            assert!(cache.current.lock().unwrap().is_empty());
         }
     }
 
