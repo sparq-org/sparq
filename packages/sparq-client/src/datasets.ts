@@ -133,6 +133,8 @@ export interface PolicyModule {
 
 export interface ProvModule {
   derive(data: string, format: string, query: string, options: string): string;
+  /** `answer` is JSON: names of variables with their terms as text. Undefined if it is there. */
+  explainMissing(data: string, format: string, query: string, answer: string): string | undefined;
 }
 
 export interface FedClientModule {

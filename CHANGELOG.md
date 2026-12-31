@@ -134,6 +134,13 @@ Only container images were published. Use 0.2.1.
 - **Python:** the `%%sparq` notebook magic queries a graph in the notebook or a SPARQL
   endpoint, and `Term.n3()` returns a term in N-Triples syntax.
 
+- **sparq-prov:** `explain_missing` (feature `why-not`) says why a query does not return an
+  expected answer, or nothing at all: the pattern without a match, with a match in another
+  graph or a close one, the `FILTER` that rejects it, each branch of a `UNION`, an `OPTIONAL`,
+  `MINUS`, an aggregate with another value, `LIMIT` and more. `parse_answer` reads the expected
+  values from text. The workbench shows the same under **Lineage → Missing answer**, and
+  `sparq-cli why-not` (feature `why-not`, workspace builds) prints it.
+
 ### Changed
 
 - **sparq-engine, sparq-server, sparq-mcp:** the triples of a `CONSTRUCT` or `DESCRIBE`
@@ -429,6 +436,10 @@ Only container images were published. Use 0.2.1.
 - **sparq-fedclient:** a brTPF binding restricts the position its variable has in the
   pattern, whatever the variable is called, and `BrTpfSource::solutions` returns each match
   once. `encode_bindings_text` takes the pattern as its first argument.
+
+- **sparq-prov:** with a clock, `prov_from_proof` puts `prov:generatedAtTime` on each fact that a
+  rule generated. Before, it stood on the rule's activity, which made that activity a
+  `prov:Entity` as well, and PROV allows nothing to be both.
 
 ### Merged changes
 

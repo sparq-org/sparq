@@ -80,15 +80,15 @@ let nt      = d.prov_ntriples();    // …or canonical N-Triples
   and exact premises for each fact). Entity/activity IRIs are content-addressed,
   so lineage from overlapping proofs **stitches** into one DAG. Non-default
   feature: the `sparq-reason` dep is pulled only when you ask for `reason`.
-- **Missing-answer explanation** (`why-not` feature) — `why_not` accepts one
-  basic graph pattern (BGP) plus a fully-ground target binding and reports every
-  substituted triple absent from the graph, in BGP order. It returns an empty
-  vector when every conjunct is present. `why_not_report_ntriples` /
-  `why_not_report_turtle` turn that vector into deterministic RDF 1.2: one
-  `prov:Entity` per missing conjunct carrying its exact grounded triple term and
-  an `urn:sparq:prov:absent true` marker. `OPTIONAL`, `UNION`, `FILTER`, property
-  paths, named graphs, and all other algebra fail closed as unsupported.
-  <!-- sq-lsp7k -->
+- **Missing-answer explanation** (`why-not` feature) — `explain_missing` takes a whole
+  SPARQL query and any part of an expected answer, and says why the query does not
+  return it: the pattern without a match and the closest match, the `FILTER` that
+  rejects it, each branch of a `UNION`, an `OPTIONAL`, `MINUS`, an aggregate with
+  another value, `LIMIT` and more. `parse_answer` reads the expected values from text.
+- **Missing triples as RDF** (`why-not` feature) — `why_not` takes one basic graph pattern
+  (BGP) plus a fully-ground target binding and reports each absent triple.
+  `why_not_report_ntriples` / `why_not_report_turtle` turn that into RDF 1.2: a `prov:Entity`
+  per triple with `urn:sparq:prov:absent true`. Other algebra fails closed. <!-- sq-lsp7k -->
 - **Dependency-light** — `xsd:dateTime` is formatted in-crate (no `chrono`/
   `time` dep); the formatter is the inverse of `sparq-core`'s dateTime parser,
   so a recorded timestamp parses back to the same instant (tested).
@@ -101,7 +101,7 @@ let nt      = d.prov_ntriples();    // …or canonical N-Triples
 | Reasoner materialization (RDFS / OWL-RL / N3) | ✅ covered (`reason` feature) — reuses `sparq-reason`'s per-fact `why()` proof trees: a *finer-grained* derivation provenance than PROV-O alone |
 | SPARQL UPDATE data ops (`INSERT … WHERE`, `INSERT DATA`, `DELETE …`, `LOAD`) | ✅ covered here (`derive_update`) — inserts ⇒ generated/derived, deletes ⇒ `wasInvalidatedBy` |
 | SPARQL UPDATE structural ops (`CLEAR` / `DROP` / `CREATE`) | ⛔ no per-triple entity (deliberate boundary — they change graph existence/emptiness, not triples-as-data; recorded only as the activity kind) |
-| Missing target binding for one BGP | ✅ covered under the non-default `why-not` feature; other algebra is unsupported |
+| Missing answer of a query | ✅ covered under the non-default `why-not` feature (`explain_missing`); as RDF only for one BGP (`why_not`) |
 
 The CONSTRUCT path is the cleanest, best-tested derivation in the engine and the
 natural first PROV-O target; reasoner materialization reuses the existing proof

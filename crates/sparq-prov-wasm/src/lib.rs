@@ -1,14 +1,16 @@
-//! CONSTRUCT and DESCRIBE with a PROV-O record, for a local workspace snapshot.
+//! CONSTRUCT and DESCRIBE with a PROV-O record, and the reason why a query lacks an answer,
+//! for a local workspace snapshot.
 #![forbid(unsafe_code)]
 
+use std::collections::BTreeMap;
 use std::time::SystemTime;
 
 use oxrdf::NamedNode;
 use serde::{Deserialize, Serialize};
 use sparq_core::meter::{Ledger, Limits};
 use sparq_core::Graph;
-use sparq_engine::QueryBudget;
-use sparq_prov::{derive_construct_with_budget, ProvConfig};
+use sparq_engine::{FunctionRegistry, QueryBudget};
+use sparq_prov::{derive_construct_with_budget, explain_missing_with, parse_answer, ProvConfig};
 use wasm_bindgen::prelude::*;
 
 const MAX_DATA_BYTES: usize = 8 << 20;
@@ -63,16 +65,7 @@ fn derive_json(
     options: &str,
     clock: fn() -> SystemTime,
 ) -> Result<String, String> {
-    for (name, size, limit) in [
-        ("Dataset", data.len(), MAX_DATA_BYTES),
-        ("Format", format.len(), MAX_FORMAT_BYTES),
-        ("Query", query.len(), MAX_QUERY_BYTES),
-        ("Options", options.len(), MAX_OPTIONS_BYTES),
-    ] {
-        if size > limit {
-            return Err(format!("{name} exceeds {limit} bytes"));
-        }
-    }
+    check_sizes(data, format, query, "Options", options)?;
     let opts: Options =
         serde_json::from_str(options).map_err(|e| format!("Invalid options: {e}"))?;
     if opts.inputs.len() > MAX_INPUTS {
@@ -96,17 +89,8 @@ fn derive_json(
         ..Default::default()
     };
 
-    let mut limits = Limits::default();
-    limits.bytes = MAX_WORK_BYTES;
-    limits.facts = MAX_ROWS;
-    let graph =
-        Graph::load_metered(data, format, &mut Ledger::new(limits)).map_err(|e| e.to_string())?;
-    let budget = QueryBudget {
-        max_rows: Some(MAX_ROWS),
-        max_bytes: Some(MAX_WORK_BYTES),
-        ..Default::default()
-    };
-    let result = derive_construct_with_budget(&graph, query, config, &budget)?;
+    let graph = load(data, format)?;
+    let result = derive_construct_with_budget(&graph, query, config, &budget())?;
     let mut bytes = 0usize;
     let mut triples = Vec::new();
     for t in result.triples() {
@@ -132,6 +116,64 @@ fn derive_json(
         nquads: result.prov_ntriples(),
     })
     .map_err(|e| e.to_string())
+}
+
+/// Says in English why `query` has no answer with the values in `answer`, or returns
+/// `undefined` if it has one.
+///
+/// `answer` is a JSON object from the names of variables to terms as in SPARQL, which may use
+/// the prefixes of the query: `{"name": "\"Alice\"", "person": "ex:alice"}`.
+#[wasm_bindgen(js_name = explainMissing)]
+pub fn explain_missing(
+    data: &str,
+    format: &str,
+    query: &str,
+    answer: &str,
+) -> Result<Option<String>, String> {
+    check_sizes(data, format, query, "Answer", answer)?;
+    let answer: BTreeMap<String, String> =
+        serde_json::from_str(answer).map_err(|e| format!("Invalid answer: {e}"))?;
+    let answer = parse_answer(query, answer.iter().map(|(k, v)| (&**k, &**v)))?;
+    let graph = load(data, format)?;
+    let functions = FunctionRegistry::new();
+    let reason = explain_missing_with(&graph, query, &answer, &budget(), &functions)
+        .map_err(|e| e.to_string())?;
+    Ok(reason.map(|reason| reason.to_string()))
+}
+
+fn check_sizes(
+    data: &str,
+    format: &str,
+    query: &str,
+    name: &str,
+    input: &str,
+) -> Result<(), String> {
+    for (name, size, limit) in [
+        ("Dataset", data.len(), MAX_DATA_BYTES),
+        ("Format", format.len(), MAX_FORMAT_BYTES),
+        ("Query", query.len(), MAX_QUERY_BYTES),
+        (name, input.len(), MAX_OPTIONS_BYTES),
+    ] {
+        if size > limit {
+            return Err(format!("{name} exceeds {limit} bytes"));
+        }
+    }
+    Ok(())
+}
+
+fn load(data: &str, format: &str) -> Result<Graph, String> {
+    let mut limits = Limits::default();
+    limits.bytes = MAX_WORK_BYTES;
+    limits.facts = MAX_ROWS;
+    Graph::load_metered(data, format, &mut Ledger::new(limits)).map_err(|e| e.to_string())
+}
+
+fn budget() -> QueryBudget {
+    QueryBudget {
+        max_rows: Some(MAX_ROWS),
+        max_bytes: Some(MAX_WORK_BYTES),
+        ..Default::default()
+    }
 }
 
 #[cfg(test)]
@@ -227,5 +269,56 @@ mod tests {
         assert!(derive(DATA, &"x".repeat(65), QUERY, "{}")
             .unwrap_err()
             .contains("Format"));
+    }
+
+    #[test]
+    fn a_missing_answer_has_a_reason() {
+        let data = "@prefix ex: <http://e/> . GRAPH ex:g { ex:a ex:age 17 . ex:b ex:age 40 }";
+        let query = "PREFIX ex: <http://e/> \
+             SELECT ?s { GRAPH ?g { ?s ex:age ?age } FILTER(?age >= 18) }";
+        let ask = |answer| explain_missing(data, "trig", query, answer);
+        assert_eq!(ask(r#"{"s": "ex:b"}"#), Ok(None));
+        assert_eq!(ask("{}"), Ok(None));
+        assert_eq!(
+            ask(r#"{"?s": "<http://e/a>"}"#).unwrap().unwrap(),
+            "FILTER (?age >= 18) rejects every solution that reaches it, for example ?age = 17"
+        );
+        for (answer, why) in [
+            (r#"{"s": "a"}"#, "?s = a: not one term"),
+            (r#"{"s t": "1"}"#, "name of a variable"),
+            (r#"{"s": 1}"#, "Invalid answer"),
+            ("[]", "Invalid answer"),
+            (&" ".repeat(65_537), "Answer exceeds"),
+        ] {
+            let error = ask(answer).unwrap_err();
+            assert!(error.contains(why), "{error}");
+        }
+        for (data, format, query, why) in [
+            (" ".repeat(8_388_609), "trig", query, "Dataset"),
+            (data.into(), &*"x".repeat(65), query, "Format"),
+            (data.into(), "trig", &" ".repeat(65_537), "Query"),
+            (data.into(), "trig", "SELECT", "expected"),
+            ("not RDF".into(), "trig", query, ""),
+            (
+                data.into(),
+                "trig",
+                "SELECT * { SERVICE <urn:s> { ?s ?p ?o } }",
+                "SERVICE",
+            ),
+        ] {
+            let error = explain_missing(&data, format, query, "{}").unwrap_err();
+            assert!(error.contains(why), "{error}");
+        }
+    }
+
+    #[test]
+    fn an_explanation_has_limits() {
+        // 400 times 400 pairs, and none of them passes.
+        let data: String = (0..400)
+            .map(|i| format!("<urn:s{i}> <urn:p> {i} .\n"))
+            .collect();
+        let query = "SELECT * { ?a <urn:p> ?x . ?b <urn:p> ?y FILTER(?x + ?y < 0) }";
+        let error = explain_missing(&data, "turtle", query, "{}").unwrap_err();
+        assert!(error.contains("budget"), "{error}");
     }
 }
