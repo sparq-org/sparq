@@ -361,6 +361,10 @@ Only container images were published. Use 0.2.1.
 - **sparq-lws-core:** a query on the Solid surface holds back writes for at most half a second
   by default, as in the LWS mode, and is then answered with `503` and `Retry-After`.
   `SOLID_SERVER_LWS_SPARQL_BARRIER_MS` changes the limit.
+- **Solid sign-in:** the end of validity of a key or a SAML assertion counts only if it is a real
+  date and time. 30 February was read as 2 March, and `24:30:00` as half past midnight.
+  A SAML assertion with a character reference that XML doesn't allow, such as `&#+65;` or `&#0;`,
+  is refused.
 
 - **sparq-solid:** a very long list of triple patterns in a pod query is answered instead of
   overflowing the stack.
