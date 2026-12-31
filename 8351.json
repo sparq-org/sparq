@@ -1,0 +1,14 @@
+{
+ "pr": 8351,
+ "sha": "0dbe1589409e9bb5baf41ed3b52cb021efc56a0d",
+ "title": "fix(conformance): let no broken test, input or report count as a pass",
+ "message": "",
+ "thread": "cmsg_01SxfworQBfyevnJT75QXMSGXpCq5KKW83HUzEep3BL37S",
+ "joined": "2026-12-31T04:20:16.985255+00:00",
+ "hold_from": "2026-12-31T04:20:16.985255+00:00",
+ "reruns": 0,
+ "built_with": "",
+ "fixes_main": "",
+ "note": "",
+ "side_check_ok": ""
+}
