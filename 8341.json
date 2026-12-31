@@ -9,7 +9,7 @@
  "reruns": 0,
  "built_with": "",
  "fixes_main": "",
- "note": "waits for #8205, which is before it: both change gui/app/",
+ "note": "waits for #8213, which is before it: both change gui/app/",
  "side_check_ok": "",
  "state": "waiting"
 }
