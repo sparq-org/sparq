@@ -233,7 +233,7 @@ def changed_since(gh: GitHub, main: str, mine: set[str], run: dict, check: str =
 
 
 def check_stale(gh: GitHub, main: str, files: list[str], run: dict, pull: dict) -> None:
-    if tested(gh, main, pull["number"], pull["head"]["sha"], files):
+    if tested(gh, main, pull["number"], pull["head"]["sha"], files, os.environ.get("BATCH", "")):
         return
     mine = tooling(files)
     changed = changed_since(gh, main, crates(files) | mine, run)

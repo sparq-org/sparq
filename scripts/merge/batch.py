@@ -20,7 +20,6 @@ from __future__ import annotations
 
 import datetime as dt
 import json
-import os
 import re
 import time
 from typing import NamedTuple
@@ -84,10 +83,9 @@ def verdict(found: dict[str, dict | None]) -> tuple[str, str]:
     return "passed", ""
 
 
-def tested(gh, main: str, pr: int, sha: str, files: list[str]) -> bool:
-    """Did the batch that the queue names test this head with what main has now? The answer rests
-    on Git and on the runs, not on what the queue stored."""
-    head = os.environ.get("BATCH", "")
+def tested(gh, main: str, pr: int, sha: str, files: list[str], head: str) -> bool:
+    """Did the batch `head` that the queue names test this pull request with what main has now?
+    The answer rests on Git and on the runs, not on what the queue stored."""
     if not head:
         return False
     if not SHA.fullmatch(head):

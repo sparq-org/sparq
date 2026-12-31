@@ -2873,10 +2873,9 @@ class Team(q.GitHub):
         p, sha = self.pulls[n], e["sha"]
         files = self.touched(sha)
         since = self.output("diff", "--name-only", p["main"], self.main).split()
-        with patch.dict(os.environ, {"BATCH": head}):
-            if (q.crates(files) & q.crates(since)
-                    and not batch.tested(self, self.main, n, sha, files)):
-                return q.STALE, "main changed a crate since the green run. Test with current main."
+        if (q.crates(files) & q.crates(since)
+                and not batch.tested(self, self.main, n, sha, files, head)):
+            return q.STALE, "main changed a crate since the green run. Test with current main."
         self.output("update-ref", "refs/heads/main", self.merge(self.main, sha))
         self.landed.append(n)
         p["pull"].update(state="closed", merged=True, merged_at="now")
@@ -3144,8 +3143,8 @@ class Together(unittest.TestCase):
         shas = {n: self.gh.pulls[n]["pull"]["head"]["sha"] for n in (1, 2, 3)}
 
         def tested(n, main=base, batch_head=head, files=(), sha=""):
-            with patch.dict(os.environ, {"BATCH": batch_head}):
-                return batch.tested(self.gh, main, n, sha or shas[n], [f"crates/a/{n}.rs", *files])
+            return batch.tested(self.gh, main, n, sha or shas[n], [f"crates/a/{n}.rs", *files],
+                                batch_head)
 
         two = self.gh.merge(base, shas[2])
         self.assertTrue(tested(2))
