@@ -58,9 +58,7 @@ export interface ResultGraph {
 /** The human-facing node label for a term (display only; raw value stays on `node.term`). */
 function nodeLabel(t: SparqlTerm): string {
   if (t.type === "uri") return curie(t.value);
-  if (t.type === "bnode") return `_:${t.value}`;
-  if (t.type === "triple") return formatTerm(t);
-  return `"${t.value}"`;
+  return formatTerm(t);
 }
 
 /**
@@ -114,7 +112,7 @@ export function deriveGraph(results: SparqlResults): ResultGraph | null {
   for (const row of rows) {
     const bound: { v: string; id: string | null }[] = [];
     for (const v of vars) {
-      const t = row[v];
+      const t = Object.hasOwn(row, v) ? row[v] : undefined;
       if (t) bound.push({ v, id: register(t, v) });
     }
     for (let i = 0; i + 1 < bound.length; i++) {
@@ -134,7 +132,7 @@ export function deriveGraph(results: SparqlResults): ResultGraph | null {
 
   // The entity-relationship gate: at least one RESOURCE node (uri/bnode). A pure literal→literal
   // result (a label→number aggregate) has none, so it draws no graph — the mini-viz handles it.
-  const hasResource = [...nodes.values()].some((n) => n.kind !== "literal");
+  const hasResource = [...nodes.values()].some((n) => n.kind === "uri" || n.kind === "bnode");
   if (!hasResource) return null;
 
   return {

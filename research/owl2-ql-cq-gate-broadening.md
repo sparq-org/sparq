@@ -5,8 +5,10 @@
      epic; the implementation is carried by the disjoint child beads sq-pbz04.3.1–.5 listed in
      §7. Author: SPARQ agent (Claude Fable). -->
 
-**Bead:** `sq-pbz04.3` · **Crate under design:** `sparq-reason-ql` (+ the `sparq-conformance`
-QL arm) · **Status:** decomposition record — no code changes in this PR.
+**Bead:** `sq-pbz04.3` · **Crate under design:** `sparq-reason-ql` (+ the `sparq-conformance` QL
+arm) · **Status:** built. The shapes of §5 are in `crates/sparq-reason-ql/src`, and the
+[README](../crates/sparq-reason-ql/README.md) says what the crate accepts today. The combined
+approach was not adopted (§10). §1 describes the code of July 2026.
 
 ## 0. Verdict (summary)
 

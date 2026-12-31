@@ -3,7 +3,6 @@ import { checkDataset, liveExamples } from "./support/dataset-demo";
 import { expect, expectRows, requiresBundle, test } from "./support/surface-demo";
 
 requiresBundle("vectors/sparq_vectors_wasm_bg.wasm");
-test.use({ serviceWorkers: "block" });
 
 test("the vector bundle answers the samples, a new vector and a new seed", async ({ page }) => {
   const { demo, table } = await liveExamples(page, "vector", VEC_QUERIES);

@@ -29,6 +29,14 @@
 //!    └─ verify_source_proof_by_token(credential, proof_config, cryptosuite, pk, sig)
 //! ```
 //!
+//! # Derived proofs of the selective-disclosure suites
+//! [`parse_sd_vc_json`] takes the same envelope for `bbs-2023` and `ecdsa-sd-2023`,
+//! whose `proofValue` is unpadded base64url Multibase (`u`). It returns an
+//! [`SdVcEnvelope`], whose [`presentation`](SdVcEnvelope::presentation) goes to
+//! [`ingest_disclosed_vc`](crate::vc_bridge_sd::ingest_disclosed_vc) together with the
+//! host's verifier. This module does not check the derived proof, nor that it is a
+//! derived proof and not the issuer's base proof: that is the verifier's work.
+//!
 //! # No ambient network — the `contexts` allowlist (load-bearing)
 //! Expansion reads remote contexts **exclusively** from the
 //! caller-supplied `contexts` slice, and a referenced `@context` URL that is not in
@@ -54,7 +62,7 @@
 //! - **One `proof`.** A `proof` array (proof sets / chains) is refused; the bridge
 //!   verifies a single Data-Integrity proof.
 //! - `mldsa44-rdfc-2024` requires unpadded base64url Multibase (`u`).
-//!   Ed25519 and ECDSA require base58btc (`z`).
+//!   Ed25519 and ECDSA require base58btc (`z`). [`parse_sd_vc_json`] requires `u`.
 //! - **No `did:` resolution.** As in [`crate::vc_bridge`], the caller supplies the
 //!   *resolved* issuer key bytes. `proof.verificationMethod` is returned verbatim
 //!   in the [`VcEnvelope`] so the caller can check it names the key it resolved —
@@ -66,8 +74,10 @@
 //!   verification; asserts no in-circuit or query-soundness property.
 
 use crate::vc_bridge::{
-    proof_iri, verify_source_proof_by_token, VcBridgeError, VerifiedProofOptions,
+    check_proof_config, proof_iri, verify_source_proof_by_token, VcBridgeError,
+    VerifiedProofOptions,
 };
+use crate::vc_bridge_sd::{SdCryptosuite, SdPresentation};
 use oxrdf::{GraphName, Triple};
 use serde_json::{Map, Value};
 
@@ -130,6 +140,23 @@ pub fn parse_vc_json(
     vc_json: &str,
     contexts: &[(&str, &str)],
 ) -> Result<VcEnvelope, VcBridgeError> {
+    parse_envelope(vc_json, contexts, |cryptosuite, proof_value| {
+        if cryptosuite == sparq_vc::MLDSA44_RDFC_2024 {
+            sparq_vc::decode_mldsa44_proof_value(proof_value)
+                .map_err(|err| VcBridgeError::MalformedVcJson(err.to_string()))
+        } else {
+            decode_multibase_base58btc(proof_value)
+        }
+    })
+}
+
+/// [`parse_vc_json`] with the suite's own `proofValue` decoder, which receives
+/// `proof.cryptosuite` and `proof.proofValue` before anything is expanded.
+fn parse_envelope(
+    vc_json: &str,
+    contexts: &[(&str, &str)],
+    decode: impl FnOnce(&str, &str) -> Result<Vec<u8>, VcBridgeError>,
+) -> Result<VcEnvelope, VcBridgeError> {
     let document: Value = serde_json::from_str(vc_json)
         .map_err(|e| VcBridgeError::MalformedVcJson(format!("not valid JSON: {}", e)))?;
     let mut document = match document {
@@ -175,12 +202,7 @@ pub fn parse_vc_json(
             "`proof.type` must be DataIntegrityProof".into(),
         ));
     }
-    let signature = if cryptosuite == sparq_vc::MLDSA44_RDFC_2024 {
-        sparq_vc::decode_mldsa44_proof_value(proof_value)
-            .map_err(|err| VcBridgeError::MalformedVcJson(err.to_string()))?
-    } else {
-        decode_multibase_base58btc(proof_value)?
-    };
+    let signature = decode(&cryptosuite, proof_value)?;
     proof.remove(PROOF_VALUE_KEY);
 
     required_string(&proof, "proofPurpose")?;
@@ -265,6 +287,90 @@ pub fn verify_vc_json(
     Ok((envelope, options))
 }
 
+/// A derived `bbs-2023` or `ecdsa-sd-2023` credential, decomposed from its JSON-LD
+/// document into the parts of an [`SdPresentation`]. Nothing in it has been verified.
+///
+/// Produced by [`parse_sd_vc_json`].
+#[derive(Debug, Clone)]
+pub struct SdVcEnvelope {
+    /// The suite that `proof.cryptosuite` and the expanded proof configuration name.
+    pub suite: SdCryptosuite,
+    /// The disclosed statements: the document without `proof`, expanded to RDF.
+    pub disclosed_credential: Vec<Triple>,
+    /// The proof without `proofValue`, under the document's `@context`, expanded to
+    /// RDF. Read the proof purpose and the times here after verification.
+    pub proof_config: Vec<Triple>,
+    /// The `sec:verificationMethod` IRI. **The caller must check that it names the key
+    /// it resolved**, as for [`VcEnvelope::verification_method`].
+    pub verification_method: String,
+    /// The decoded `proofValue`, for the host's verifier.
+    pub derived_proof_value: Vec<u8>,
+}
+
+impl SdVcEnvelope {
+    /// The presentation to pass to [`verify_disclosed_proof`] or
+    /// [`ingest_disclosed_vc`], under the issuer key that the caller resolved.
+    ///
+    /// [`verify_disclosed_proof`]: crate::vc_bridge_sd::verify_disclosed_proof
+    /// [`ingest_disclosed_vc`]: crate::vc_bridge_sd::ingest_disclosed_vc
+    pub fn presentation<'a>(&'a self, issuer_pk: &'a [u8]) -> SdPresentation<'a> {
+        SdPresentation {
+            suite: self.suite,
+            disclosed_credential: &self.disclosed_credential,
+            proof_config: &self.proof_config,
+            derived_proof_value: &self.derived_proof_value,
+            issuer_pk,
+        }
+    }
+}
+
+/// Split a derived selective-disclosure credential into an [`SdVcEnvelope`] **without
+/// verifying anything**.
+///
+/// The envelope rules and the `contexts` allowlist are those of [`parse_vc_json`],
+/// with these differences:
+/// - only `bbs-2023` and `ecdsa-sd-2023` are accepted. Any other suite, the `rdfc`
+///   ones included, is [`VcBridgeError::UnsupportedCryptosuite`];
+/// - `proofValue` is unpadded base64url Multibase (`u`), the only encoding that these
+///   suites use;
+/// - the expanded configuration must be one `sec:DataIntegrityProof` node whose
+///   `sec:cryptosuite` is the same suite, so a context can't point the verifier of one
+///   suite at a configuration that names another.
+///
+/// The result claims nothing about the disclosure (sq-qhy4). That a proof is genuine
+/// rests on the [`SelectiveDisclosureVerifier`] that the caller passes on.
+///
+/// [`SelectiveDisclosureVerifier`]: crate::vc_bridge_sd::SelectiveDisclosureVerifier
+pub fn parse_sd_vc_json(
+    vc_json: &str,
+    contexts: &[(&str, &str)],
+) -> Result<SdVcEnvelope, VcBridgeError> {
+    let sd_suite = |token: &str| {
+        SdCryptosuite::from_token(token)
+            .ok_or_else(|| VcBridgeError::UnsupportedCryptosuite(token.to_owned()))
+    };
+    let envelope = parse_envelope(vc_json, contexts, |cryptosuite, proof_value| {
+        sd_suite(cryptosuite)?;
+        decode_multibase_base64url(proof_value)
+    })?;
+    let suite = sd_suite(&envelope.cryptosuite)?;
+    check_proof_config(&envelope.credential, &envelope.proof_config, suite.token()).map_err(
+        |_| {
+            VcBridgeError::MalformedVcJson(format!(
+                "the expanded proof configuration is not one {} proof",
+                suite.token()
+            ))
+        },
+    )?;
+    Ok(SdVcEnvelope {
+        suite,
+        disclosed_credential: envelope.credential,
+        proof_config: envelope.proof_config,
+        verification_method: envelope.verification_method,
+        derived_proof_value: envelope.signature,
+    })
+}
+
 /// Read a required string member of the proof object, fail-closed on absent or
 /// wrong-typed.
 fn required_string<'a>(proof: &'a Map<String, Value>, key: &str) -> Result<&'a str, VcBridgeError> {
@@ -304,6 +410,21 @@ fn decode_multibase_base58btc(proof_value: &str) -> Result<Vec<u8>, VcBridgeErro
     }
     bs58::decode(chars.as_str())
         .into_vec()
+        .map_err(|e| VcBridgeError::MalformedVcJson(format!("`proof.proofValue`: {}", e)))
+}
+
+/// Decode the `u` (unpadded base64url) multibase `proofValue` of the
+/// selective-disclosure suites. As for base58-btc, another prefix is refused.
+fn decode_multibase_base64url(proof_value: &str) -> Result<Vec<u8>, VcBridgeError> {
+    use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
+    let encoded = proof_value.strip_prefix('u').ok_or_else(|| {
+        VcBridgeError::MalformedVcJson(
+            "`proof.proofValue` must use multibase prefix `u` (unpadded base64url) for this suite"
+                .to_string(),
+        )
+    })?;
+    URL_SAFE_NO_PAD
+        .decode(encoded)
         .map_err(|e| VcBridgeError::MalformedVcJson(format!("`proof.proofValue`: {}", e)))
 }
 
@@ -939,6 +1060,133 @@ mod tests {
         assert!(matches!(
             verify_vc_json(&vc, &[], &[0u8; 32]),
             Err(VcBridgeError::UnsupportedCryptosuite(t)) if t == "bbs-2023"
+        ));
+    }
+
+    // --- derived proofs of the selective-disclosure suites -----------------------
+
+    fn multibase_u(bytes: &[u8]) -> String {
+        use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
+        format!("u{}", URL_SAFE_NO_PAD.encode(bytes))
+    }
+
+    /// A host verifier that accepts one exact presentation.
+    struct Expects {
+        suite: SdCryptosuite,
+        nquads: (String, String),
+        proof: Vec<u8>,
+        key: Vec<u8>,
+    }
+
+    impl crate::vc_bridge_sd::SelectiveDisclosureVerifier for Expects {
+        fn id(&self) -> &str {
+            "expects"
+        }
+        fn supports(&self, suite: SdCryptosuite) -> bool {
+            suite == self.suite
+        }
+        fn verify_derived_proof(&self, p: &SdPresentation<'_>) -> Result<(), String> {
+            let same = p.canonical_nquads().unwrap() == self.nquads
+                && p.derived_proof_value == self.proof
+                && p.issuer_pk == self.key;
+            same.then_some(()).ok_or_else(|| "another presentation".to_string())
+        }
+    }
+
+    #[test]
+    fn a_derived_proof_reaches_the_host_verifier() {
+        use crate::vc_bridge_sd::{ingest_disclosed_vc, UnavailableSdVerifier};
+        // Bytes whose base64url uses both characters that differ from base64.
+        let proof = [0xd9, 0x5d, 0x01, 0xfb, 0xff, 0xfe, 0x00];
+        assert!(multibase_u(&proof).contains(['-', '_']));
+        for suite in [SdCryptosuite::Bbs2023, SdCryptosuite::EcdsaSd2023] {
+            let json = vc_json(CONTEXT, suite.token(), &multibase_u(&proof));
+            let env = parse_sd_vc_json(&json, &[]).unwrap();
+            assert_eq!(env.suite, suite);
+            assert_eq!(env.verification_method, "did:example:issuer#key-1");
+
+            // The same document under a whole-credential suite gives the RDF to expect.
+            let plain = parse_vc_json(&vc_json(CONTEXT, "eddsa-rdfc-2022", "z1"), &[]).unwrap();
+            let (config, credential) =
+                crate::vc_bridge::canonical_nquads(&plain.credential, &plain.proof_config).unwrap();
+            let verifier = Expects {
+                suite,
+                nquads: (config.replace("eddsa-rdfc-2022", suite.token()), credential),
+                proof: proof.to_vec(),
+                key: vec![7; 33],
+            };
+            let document = NamedNode::new("urn:vc:example").unwrap();
+            let salt = salt_from_bytes(&[5; 32]);
+            let ingested =
+                ingest_disclosed_vc(document.clone(), &env.presentation(&[7; 33]), &verifier, salt)
+                    .unwrap();
+            assert_eq!(ingested.source_cryptosuite, suite);
+            assert_eq!(ingested.commitment.leaves.len(), env.disclosed_credential.len());
+
+            // The verifier decides: with another key, or with none configured, no commitment.
+            assert!(matches!(
+                ingest_disclosed_vc(document.clone(), &env.presentation(&[8; 33]), &verifier, salt),
+                Err(VcBridgeError::SelectiveDisclosureRejected(_))
+            ));
+            assert!(matches!(
+                ingest_disclosed_vc(
+                    document,
+                    &env.presentation(&[7; 33]),
+                    &UnavailableSdVerifier,
+                    salt
+                ),
+                Err(VcBridgeError::SelectiveDisclosureUnavailable(_))
+            ));
+        }
+    }
+
+    #[test]
+    fn a_derived_proof_value_must_be_unpadded_base64url() {
+        for pv in ["", "_-8", "u!!", "u_-8=", "u+/8", "u_-9", "z_-8", "f00ff"] {
+            let json = vc_json(CONTEXT, "ecdsa-sd-2023", pv);
+            assert!(
+                matches!(
+                    parse_sd_vc_json(&json, &[]),
+                    Err(VcBridgeError::MalformedVcJson(why)) if why.contains("proofValue")
+                ),
+                "{pv:?}"
+            );
+        }
+    }
+
+    /// The two entry points accept disjoint suites, whatever the encoding.
+    #[test]
+    fn whole_credential_suites_do_not_enter_the_disclosure_path() {
+        for suite in ["eddsa-rdfc-2022", "ecdsa-rdfc-2019", "mldsa44-rdfc-2024", "other"] {
+            for value in [multibase_z(&[1; 64]), multibase_u(&[1; 64])] {
+                assert!(matches!(
+                    parse_sd_vc_json(&vc_json(CONTEXT, suite, &value), &[]),
+                    Err(VcBridgeError::UnsupportedCryptosuite(t)) if t == suite
+                ));
+            }
+        }
+        for suite in ["bbs-2023", "ecdsa-sd-2023"] {
+            let json = vc_json(CONTEXT, suite, &multibase_u(&[1; 64]));
+            assert!(matches!(
+                verify_vc_json(&json, &[], &[0; 32]),
+                Err(VcBridgeError::MalformedVcJson(_))
+            ));
+        }
+    }
+
+    /// A context may map the JSON members to other terms. The configuration that the
+    /// verifier receives must still name the suite that the envelope selected.
+    #[test]
+    fn the_expanded_configuration_must_name_the_same_disclosure_suite() {
+        let json = vc_json(CONTEXT, "bbs-2023", &multibase_u(&[1; 64]));
+        assert!(parse_sd_vc_json(&json, &[]).is_ok());
+        let mut vc: Value = serde_json::from_str(&json).unwrap();
+        vc["@context"]["signedSuite"] = vc["@context"]["cryptosuite"].take();
+        vc["@context"]["cryptosuite"] = "urn:other".into();
+        vc["proof"]["signedSuite"] = "ecdsa-sd-2023".into();
+        assert!(matches!(
+            parse_sd_vc_json(&vc.to_string(), &[]),
+            Err(VcBridgeError::MalformedVcJson(why)) if why.contains("bbs-2023")
         ));
     }
 

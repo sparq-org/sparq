@@ -11,7 +11,7 @@ description: Use when you need to drive the sparq RDF/SPARQL engine from the com
 
 ## Quickstart
 
-Run via cargo (the binary is `sparq-cli`; build with `--release` — debug builds are far slower):
+Run `sparq-cli` via cargo from the workspace root. Use your own files below. For a small `data.ttl`, save `<http://ex/alice> <http://ex/age> 30 .`
 
 ```bash
 # Load a Turtle file and run one query — prints the RESULTS (a readable table by default).
@@ -24,6 +24,16 @@ cargo run --release -p sparq-cli -- \
 `query` emits real results by FORM: SELECT → the solution bindings, ASK → a boolean (`true`/`false`), CONSTRUCT/DESCRIBE → the resulting triples as N-Triples. Pick the SELECT/ASK serialisation with `--format <table|tsv|csv|xml|json|ntriples>` (default `table`); add `--count` to restore the old count-only line (`<n> solutions/triples in <ms>ms`). See the `query` entry under Key APIs for the full matrix.
 
 `format` is one of `turtle | ntriples | nquads | trig` (aliases: `n-triples`, `n-quads`, `application/trig`). `nquads`/`trig` are loaded as a dataset so `GRAPH {}` works. gzip, bzip2 and zstd inputs are detected by content, whatever the file is called, and streamed; a pipe (`/dev/stdin`) works too. An empty or cut-off file named `.gz`, `.bz2`, `.zst` or `.zstd` is an error, not an empty graph (`ingest` only reports where the stream ended, and exits 0); plain content under such a name loads with a warning on stderr. `reason`, `classify` and `query --reason` read uncompressed text only.
+
+On Unix with `mmap` and `parallel`, `query` tries chunks for regular uncompressed
+`ntriples` or `n-triples` files of at least 8 MiB with several Rayon threads. If the
+attempt declines, the streaming reader reports any error. One thread, compressed files,
+pipes and `/dev/stdin` use the reader directly. Redirected input starts at the current offset.
+Plain Turtle files of the same size can load in chunks on one thread with `native-ttl` off.
+After any directives, each statement must fit on a line and the first must finish within
+the first 2 MiB. If the loader cannot verify the cuts or scope, it buffers the whole file.
+A line can fill an entire chunk or file. Two batches of partial dictionaries and rows can
+coexist with the graph. If the row reservation fails, the vector grows as needed.
 
 ## Key APIs (subcommands)
 
@@ -39,7 +49,7 @@ All invoked as `sparq-cli <subcommand> <args...>`:
   - *(opt-in `shacl` feature; sq-lsp7k.2.3)* `SERVICE <urn:sparq:shacl:validate> { ?v sh:focusNode ?f … }` returns the SHACL validation results of the loaded default graph as rows. The shapes come from `--shapes <shapes-file>` (format by file extension, else Turtle) or from a named graph of the data with `?v sh:shapesGraph <graph>`. `query-mmap` accepts the same. `--shapes` in a build without the feature is a usage error (exit 2). See the `shacl-validation` skill for the patterns.
 - `diff <file-a> <file-b> [--exact]` *(opt-in `diff` feature; sq-lsp7k.28)* — auto-detect each RDF format from `.nt`, `.ttl`, `.nq`, `.trig`, or `.jsonld` (before an optional compression extension), compare the documents as triple sets, and emit a deterministic N-Triples patch. Lines prefixed by `-` form the first lexicographically sorted block; lines prefixed by `+` form the second. Exit 0 means identical sets and empty stdout; exit 1 means different sets. Named-graph names are discarded, duplicate triples collapse, and blank-node labels compare exactly as loaded. `--exact` is currently a compatibility alias for that same behavior.
 - `reason <data-file> <format> <rdfs|owl|n3|el|datalog:<rules.dlog>> [out.nt] [--profile[=N]]` — materialize the entailed closure; print the `<n> triples after <profile> reasoning` summary — on stdout when it is the only result, on **stderr** when `out.nt` is given (the closure is then the data product, written as N-Triples, and may itself be `/dev/stdout`; #6641). The output path is checked before reasoning starts: a store directory, a path inside one, or a name a store reserves (its lock files, in any letter case) is refused (exit 2). A regular file is written under a fresh sibling name and renamed over the path; a symbolic link is followed to the file it names, which is the one replaced; a device, pipe or descriptor (`/dev/stdout`, `/dev/fd/N`) is written in place. Add `--proof` (N3 only) to print each derivation step. Add `--profile[=N]` (`rdfs` and `owl` only; opt-in `reason-profile` feature) to find the rule that blows up a closure: progress per round and then, for the N rules that derived most (default 10), the derived triples, the conclusions reached and the time, on stderr. The closure is the same but the run is slower. `el` needs the opt-in `el` feature (see `classify` below); `datalog:<rules.dlog>` needs the opt-in `datalog` feature (see the stratified-Datalog example below).
-- `classify <data-file> <format> [out.nt]` *(opt-in `el` feature; sq-2ch27)* — run the **OWL 2 EL** consequence-based classifier (`sparq-reason-el`) and materialize the class-subsumption lattice as `rdfs:subClassOf` triples (plus the role-inclusion closure as `rdfs:subPropertyOf`, since the CLI's `el` feature also turns on the crate's `rbox` role automaton). **Scope: complete for the E1+E2 fragment, not for OWL 2 EL as a whole** — the CLI does not enable the crate's `cdomain` feature, so concrete-domain axioms (see the `skipped_axioms` note below) are deferred. Prints the classification **report** as `name<TAB>value` lines on stdout — `triples`, `named_classes`, `emitted_subclassof`, `emitted_subpropertyof`, `skipped_axioms`, `unsatisfiable_classes`, `thing_unsatisfiable`, `rbox_non_regular` — and with `out.nt` writes the lattice-augmented graph as N-Triples. **Honest incompleteness is reported, never swallowed:** a non-zero `skipped_axioms` means class axioms used a construct this build does not reason over and were **not applied** — either outside EL entirely (union / complement / allValuesFrom / cardinality / multi-individual `oneOf`), **or in OWL 2 EL but deferred here because the CLI omits `cdomain`**: every concrete-domain axiom (faceted `owl:onDatatype`/`owl:withRestrictions`, literal `owl:hasValue`/`owl:oneOf`) is skipped, so a valid EL ontology using datatype restrictions can classify to an **incomplete** hierarchy; `rbox_non_regular` means the told RBox has a property-chain cycle, so derivations stay sound but the completeness argument does not hold. Both also print an explanatory NOTE on stderr.
+- `classify <data-file> <format> [out.nt]` *(opt-in `el` feature; sq-2ch27)* — run the **OWL 2 EL** consequence-based classifier (`sparq-reason-el`) and materialize the class-subsumption lattice as `rdfs:subClassOf` triples (plus the role-inclusion closure as `rdfs:subPropertyOf`, since the CLI's `el` feature also turns on the crate's `rbox` role automaton). **Scope: complete for the E1+E2 fragment, not for OWL 2 EL as a whole** — the CLI does not enable the crate's `cdomain` feature, so concrete-domain axioms (see the `skipped_axioms` note below) are deferred. Prints the classification **report** as `name<TAB>value` lines on stdout — `triples`, `named_classes`, `emitted_subclassof`, `emitted_subpropertyof`, `skipped_axioms`, `unsatisfiable_classes`, `thing_unsatisfiable`, `rbox_non_regular` — and with `out.nt` writes the lattice-augmented graph as N-Triples. **Honest incompleteness is reported, never swallowed:** a non-zero `skipped_axioms` means class axioms used a construct this build does not reason over, or a class uses a property with an axiom that is left out, and they were **not applied** — either outside EL entirely (union / complement / allValuesFrom / cardinality / multi-individual `oneOf` / functional, symmetric, inverse or disjoint object properties), **or in OWL 2 EL but deferred here because the CLI omits `cdomain`**: every concrete-domain axiom (faceted `owl:onDatatype`/`owl:withRestrictions`, literal `owl:hasValue`/`owl:oneOf`) is skipped, so a valid EL ontology using datatype restrictions can classify to an **incomplete** hierarchy; `rbox_non_regular` means the told RBox has a property-chain cycle, so derivations stay sound but the completeness argument does not hold. Both also print an explanatory NOTE on stderr.
 - `build <file[.gz|.bz2|.zst]> <format> <dir> [chunk_millions=16]` — EXTERNAL-MEMORY build: stream the (compressed) document straight to on-disk memory-mapped indexes via disk-backed sort/merge. For datasets whose indexes exceed RAM. `chunk_millions` sets the in-memory run size. Writes RAW perms by default; set `SPARQ_BUILD_COMPRESSED=1` to emit block-compressed (`SPQCPRM1`) perms directly from the merge tail, skipping a later `recompress` (byte-identical to build-then-recompress).
 - `save <data-file> <format> <dir> [compressed] [--format-v2]` — load into RAM then persist the compiled permutation indexes to `<dir>`. Add the literal word `compressed` for block-compressed permutations, and `--format-v2` to write those as `SPQCPRM2` instead of `SPQCPRM1` (see the emit-format note below).
 - `query-mmap <dir> <sparql> [--format <out>] [--count] [--shapes <shapes-file>]` — open a saved/built dir with indexes MEMORY-MAPPED (out-of-core) and run a query, printing its **results**. Output is at **parity with `query`**: SELECT → bindings (default a readable table; `--format <table|tsv|csv|xml|json|ntriples>` selects the serialisation), ASK → a boolean (`--format json|xml` → the W3C boolean documents), CONSTRUCT/DESCRIBE → the resulting triples as N-Triples; `--count` restores the legacy count-only line (`<n> solutions/triples in <ms>ms`). It reads an already indexed graph without `--reason` via an mmap-backed `Graph::open_read_only` instead of an in-RAM load (permutations stay in the OS page cache, not the process heap). Read-only opens share the directory with each other but not with a writer: a directory a running `--persist` server holds is refused (`WouldBlock`), and so is one with updates not yet compacted (run `compact <dir>` first). An unknown `--format` is a usage error (exit 2); a query/runtime error exits 1.
@@ -53,7 +63,7 @@ All invoked as `sparq-cli <subcommand> <args...>`:
   - `--rdf-direction i18n-datatype|compound-literal`: reads that RDF encoding of base direction back into `@direction`, in every JSON-LD form except the prefix-only `jsonld-compacted`. RDF 1.2 directional literals (`"x"@ar--rtl`) always keep their direction.
   - `--allow-remote-contexts <host[:port],...>` (opt-in `remote-contexts` cargo feature): fetches the remote contexts that the `--context` or `--frame` file names, from the listed hosts only. `.example.org` lists every subdomain, but only at public addresses: to reach a private or loopback address, list the host itself. Redirects are checked against the same list. Without the flag a remote context is an error. It does not apply to contexts named by a JSON-LD input file.
 - `ingest <file[.gz|.bz2|.zst]> [parse|intern|full] [max_millions]` — streaming-throughput experiment over N-Triples: `parse` (decompress+parse+count), `intern` (+dictionary), `full` (+build indexes). Reports triples/s and, in full mode, the compiled permutation count.
-- `bench <data-file> <format> <queries-dir> [iters=5] [count|materialize|json]` — load once, run every `*.rq` in the dir (sorted) `iters` times, print TSV `<name>\t<rows>\t<min_micros>`. Mode default `materialize`. `--json <results.json>` (also on `bench-mmap`) additionally writes the per-query `name`/`rows`/`min_micros` results as a JSON document; stdout is unchanged.
+- `bench <data-file> <format> <queries-dir> [iters=5] [count|materialize|json]` — load once, run every `*.rq` in the dir (sorted) `iters` times, print TSV `<name>\t<rows>\t<min_micros>`. Mode default `materialize`. In both benchmarks, `rows` counts bytes for SELECT/ASK in `json` mode and triples for graph queries in any mode. `--json <results.json>` (also on `bench-mmap`) additionally writes the per-query `name`/`rows`/`min_micros` results as a JSON document; stdout is unchanged.
 - `memstat <data-file> <format> [compressed]` *(sq-7d3dj.32)* prints `name<TAB>value` lines. The trailing `compressed` or `SPARQ_STORE_PROFILE=compressed` applies `Graph::into_compressed` once before reporting. Check `mode` for the encoding and `permutations` for the number of index orders compiled into this binary. Both index sets support raw and compressed encoding.
   - `triples` counts only the default graph. Every per-triple field divides by this count, using one when the default graph is empty.
   - `heap_b_per_triple` estimates the default graph's dictionary, permutation indexes and literal caches. The estimate includes the named-graph lookup index but excludes the named graphs' own stores and dictionaries, temporary buffers and allocator overhead. Process RSS includes resident memory for named graphs, so use a single default graph for RSS-to-heap comparisons.
@@ -70,13 +80,15 @@ All invoked as `sparq-cli <subcommand> <args...>`:
   - **Named graphs** (`rr:graphMap`/`rr:graph`; sq-u1z86): a graph map on the subject map scopes that triples map's class + predicate-object triples, one on a predicate-object map scopes its own, and the two sets **union**; an empty set (or the `rr:defaultGraph` constant) is the default graph. A graph map that generates NULL contributes **nothing** to that union rather than erasing it — a sibling graph map, or the other side of the subject/predicate-object union, still scopes the statement; only when every *declared* graph map is NULL is the statement unscoped and dropped (never a silent fallback into the default graph). Using any graph map switches the emitter to **N-Quads** and the load path to `Graph::load_dataset`, so `GRAPH ?g { … }` works. Honest cost: the dataset load is whole-document, so the quad load path buffers the generated N-Quads (`--out` still streams); a graph-map-free mapping keeps the unchanged streaming N-Triples fast path.
   - **Row provenance** (`--row-provenance`, both modes; sq-u1z86): every generated subject also gets `<subject> prov:wasDerivedFrom <base><table>/row/{_row}>` — the same row IRI the direct mapping's default subject template produces, emitted into the row's graph(s). With the default direct-mapping template the subject *is* the row IRI, so the triple is a self-link; it earns its keep under `--template` / R2RML subjects.
   - **Output:** default = load the graph and print the summary line; add `--query <sparql>` (+ `--format`/`--count` as in `query`) to query it in the same shot; or `--out <file.nt|.nq[.gz|.zst|.bz2]>` to stream the triples/quads out **without building a graph**. `--sep <char|tab>` sets the separator. Usage errors exit 2; data/mapping errors exit 1. Fixture suite: `crates/sparq-cli/tests/fixtures/r2rml/` (W3C-R2RML-adapted cases, incl. `join/`); perf smoke: bench id `tabular-import-smoke`.
-- `terse <terse-query | ->` *(opt-in `terse` feature; sq-vczh2)* — transpile a **terse** query (the `K:<name>` keyword layer over canonical SPARQL) into the **canonical, conformant SPARQL** it expands to, printing the verifiable JSON contract `{ "canonical_sparql", "keywords": [{ "keyword", "iri", "legendVersion" }], "resolutions": [], "warnings": [], "legendVersion" }` (the SAME shape the server's `POST /terse/transpile` returns). Pass `-` to read the query from stdin. It does **not** execute the query — pipe `canonical_sparql` into `query`. The `K:<name>` legend maps the hot PKG predicates/classes (e.g. `K:derivedFrom` → `<http://www.w3.org/ns/prov#wasDerivedFrom>`) so an agent need not emit a `PREFIX` line. **Loud-fail**, never a silent guess: an unknown `K:<name>`, a `PREFIX K:` collision, or non-conformant input (the silent-rewrite canary) exits 2 with a message on stderr. `resolutions` is always empty in this build — `V("phrase")` concept resolution needs the crate's `vectors` feature (a graph-bound resolver + embedder), a future extension, so a `V(...)` construct exits 2 rather than guessing (caveat `sq-26fdp`). Off by default; build with `--features terse`.
+- `terse <terse-query | ->` *(opt-in `terse` feature; sq-vczh2)* — transpile a **terse** query (the `K:<name>` keyword layer over canonical SPARQL) into the **canonical, conformant SPARQL** it expands to, printing the verifiable JSON contract `{ "canonical_sparql", "keywords": [{ "keyword", "iri", "legendVersion" }], "resolutions": [], "warnings": [], "legendVersion" }` (the SAME shape the server's `POST /terse/transpile` returns). Pass `-` to read the query from stdin. It does **not** execute the query — pipe `canonical_sparql` into `query`. The `K:<name>` legend maps the hot PKG predicates/classes (e.g. `K:derivedFrom` → `<http://www.w3.org/ns/prov#wasDerivedFrom>`) so an agent need not emit a `PREFIX` line. **Loud-fail**, never a silent guess: an unknown `K:<name>`, a `PREFIX K:` collision, or non-conformant input (the silent-rewrite canary) exits 2 with a message on stderr. Off by default; build with `--features terse`, where a `V(...)` exits 2.
+  - **Phrases** *(feature `terse-vectors`)*: `terse <query> <data-file> <format>` or `terse <query> <index-dir>` replaces each `V("phrase")` with the entity that has this label. With `<index-dir> --vectors <store.spqv> <vectors.json>` a phrase without a matching label becomes the entity nearest to its vector; the JSON file is `{"<phrase>": [<numbers>]}` and the store must have been built from the same index directory. An ambiguous phrase exits 2 and names both entities.
 
 Underlying engine entry points the CLI calls (for reference): `sparq_engine::query(&Graph, &str) -> Result<QueryResult, String>`, `::ask(...) -> Result<bool, String>`, `::count(...) -> Result<usize, String>`, `::query_json(...) -> Result<String, String>`, `::construct_ntriples(...) -> Result<String, String>`, and `PreparedQuery::{parse, is_graph_form}` to classify the form. The SELECT TSV/CSV/XML serialisers are reused from `sparq_server::results::{select_to_tsv, select_to_csv, select_to_xml, ask_to_json, ask_to_xml}` (the pure serialiser library — the CLI depends on `sparq-server` with `default-features = false`, so none of the async HTTP stack is pulled in). Loading goes through `sparq_core::Graph::{load_str, load_dataset, load_reader_parallel, build_external, open, save, save_compressed}`.
 
 ## Common recipes
 
 **Build out-of-core indexes from a compressed dump, then query without loading into RAM:**
+Use a zstd-compressed N-Triples file as `dump.nt.zst`. For plain N-Triples, substitute `data.nt`.
 ```bash
 cargo run --release -p sparq-cli -- build dump.nt.zst ntriples ./idx
 cargo run --release -p sparq-cli -- query-mmap ./idx \
@@ -84,13 +96,14 @@ cargo run --release -p sparq-cli -- query-mmap ./idx \
 ```
 
 **Materialize an RDFS closure and write it out:**
+Use a Turtle ontology as `ontology.ttl`, for example `<urn:B> <http://www.w3.org/2000/01/rdf-schema#subClassOf> <urn:C> .`
 ```bash
 cargo run --release -p sparq-cli -- reason ontology.ttl turtle rdfs closure.nt
 ```
 
 **N3 forward-chaining with a proof trace:**
 ```bash
-cargo run --release -p sparq-cli -- reason rules.n3 turtle n3 --proof
+cargo run --release -p sparq-cli -- reason crates/sparq-reason/tests/eye/socrates.n3 turtle n3 --proof
 ```
 (For `n3` the `<format>` argument is ignored — the file is parsed as Notation3 facts+rules.)
 
@@ -121,7 +134,7 @@ axioms use datatype restrictions classifies to a hierarchy that may be missing s
 
 **Query a graph with an OWL 2 QL ontology**
 
-Build from the workspace. Put the ontology and assertions in the same default graph.
+Build from the workspace. Put the ontology and assertions in the same default graph. Include `<urn:ex:x> <urn:ex:p> <urn:ex:z> .` in `data.ttl` for a match.
 
 ```bash
 cargo run -p sparq-cli --features ql -- query data.ttl turtle --reason ql \
@@ -144,6 +157,14 @@ for the solution count and timing. The rewrite and pruning counts go to stderr.
 - `reason <file> <format> ql` exits 2. QL rewrites queries and has no closure to export.
 
 **Run your own rules — stratified Datalog (requires the `datalog` feature; sq-p4zci):**
+Save the rules as `rules.dlog`. For the counts below, put the following Turtle in `graph.ttl` and convert it to `graph.nt` with `cargo run --release -p sparq-cli -- dump graph.ttl turtle ntriples > graph.nt`.
+
+```turtle
+@prefix ex: <http://ex/> .
+ex:a a ex:Node ; ex:edge ex:b, ex:c, ex:d .
+ex:b a ex:Node ; ex:edge ex:a .
+ex:c a ex:Node . ex:d a ex:Node .
+```
 ```dlog
 # rules.dlog — the design record's headline program (research/stratified-datalog-rules.md §2)
 @prefix ex: <http://ex/> .
@@ -184,6 +205,7 @@ cargo run --release -p sparq-cli -- query data.ttl turtle \
 ```
 
 **Join SHACL validation results with the data (requires the `shacl` feature):**
+Put your SHACL shapes in `shapes.ttl`. Only violations whose focus node has an `<http://ex/team>` triple in `data.ttl` contribute.
 ```bash
 cargo run --release -p sparq-cli --features shacl -- query data.ttl turtle \
   'PREFIX sh: <http://www.w3.org/ns/shacl#>
@@ -198,6 +220,7 @@ cargo run --release -p sparq-cli --features diff -- diff old.ttl new.ttl
 ```
 
 **Benchmark a query suite, JSON-serialization mode, 10 iterations:**
+Put one SPARQL query per `.rq` file in `./queries/`. Use an N-Triples file as `data.nt`.
 ```bash
 cargo run --release -p sparq-cli -- bench data.nt ntriples ./queries 10 json
 ```
@@ -205,7 +228,7 @@ cargo run --release -p sparq-cli -- bench data.nt ntriples ./queries 10 json
 **Load an HDT archive (requires the `hdt` feature):**
 ```bash
 cargo run --release -p sparq-cli --features hdt -- \
-  query graph.hdt hdt 'SELECT ?s ?p ?o WHERE { ?s ?p ?o }'
+  query crates/sparq-hdt/tests/fixtures/snikmeta.hdt hdt 'SELECT ?s ?p ?o WHERE { ?s ?p ?o }'
 # .hdt / .hdt.gz extensions are auto-detected even if you pass a wrong format arg.
 ```
 
@@ -220,11 +243,11 @@ cargo run --release -p sparq-cli --features hdt-write -- \
 
 - **`query` and `query-mmap` print RESULTS** (a table by default for SELECT; a boolean for ASK; N-Triples for CONSTRUCT/DESCRIBE) on stdout — load stats and reasoning/inconsistency reports go to stderr. Use `--format <table|tsv|csv|xml|json|ntriples>` to pick the SELECT/ASK serialisation, or `--count` for the legacy count-only line (`<n> solutions/triples in <ms>ms`). The two are at output parity (they share one emission core; `query-mmap` only differs in opening the indexes memory-mapped instead of loading into RAM). `bench`/`bench-mmap` are unchanged and emit TSV.
 - **No `--help`.** Run a subcommand with too few args to see its one-line usage; an unknown subcommand prints the top-level usage and exits 2. Query errors exit 1.
-- **`--reason <profile>` is a flag on `query`** (scanned anywhere in argv); the standalone `reason` subcommand instead takes the profile as the 3rd positional. Both commands accept `rdfs`, `owl`, `n3` and the opt-in `el` and `datalog:<rules.dlog>`. Only `query` accepts the opt-in `ql`. `datalog:` is the only profile that carries an ARGUMENT (its rules file), split on the FIRST `:`; a bare `datalog` is a usage error (exit 2) naming the syntax, in both feature states.
+- **`--reason <profile>` is a flag on `query`** (after the input format, before or after the query); the standalone `reason` subcommand instead takes the profile as the 3rd positional. Both commands accept `rdfs`, `owl`, `n3` and the opt-in `el` and `datalog:<rules.dlog>`. Only `query` accepts the opt-in `ql`. `datalog:` is the only profile that carries an ARGUMENT (its rules file), split on the FIRST `:`; a bare `datalog` is a usage error (exit 2) naming the syntax, in both feature states.
 - **OWL 2 QL is off by default.** `--features ql` enables `sparq-reason-ql/ql-consistency`, including the experimental rewriter. The workspace-only dependency and feature are removed from the crates.io package.
 - **OWL 2 EL classification is opt-in:** `--features el` adds the `classify` subcommand and the `el` reasoning profile (`--reason el` / `reason <f> <fmt> el`). It pulls the separate `sparq-reason-el` crate **with its `rbox` feature** (E1+E2: CR1–CR6 class saturation + the CR10/CR11 role automaton), and adds no third-party dependency. **The CLI capability is that E1+E2 fragment, not the full OWL 2 EL profile:** `cdomain` (CR7–CR9 concrete domains) is *not* forwarded, so faceted datatype restrictions and literal `owl:hasValue`/`owl:oneOf` — legal EL constructs — are counted in `skipped_axioms` and left unapplied, and the emitted hierarchy can be incomplete on such an ontology (per-run count on stdout + stderr NOTE; a CLI `cdomain` surface is future work). **`el` is NOT a `sparq_reason::Profile`** — EL is a different algorithm in a different crate, so it is intercepted before the RDFS/RL profile parse. Without the feature, `--reason el` is a hard **exit-2** error naming the feature: it deliberately does **not** fall back to `owl`, because RL is sound but *incomplete* for class classification and a silent downgrade would return a quietly wrong hierarchy. Use `el`, not `--reason owl`, whenever you need an EL class hierarchy; see the `inference` skill for the full EL scope, the honest deferrals, and the library API.
 - **Default cargo features:** `mmap` (out-of-core), `mimalloc` (global allocator — `--no-default-features --features mmap` falls back to the system allocator for A/B), `dict-spill`, `rdfxml` (RDF/XML input), and — sq-oy1f.4 (user-prioritised epic sq-oy1f) — `jsonld` (JSON-LD parsing + the `serialize-rdf` writer matrix). `jsonld` being default-on is a deliberate maintainer-directed exception to sparq's opt-in-by-default principle; it stays toggleable (`--no-default-features --features mmap,mimalloc,dict-spill` drops the JSON-LD parser + writers).
-- **RDF/XML input is default-on** (`rdfxml`): `<format>` ∈ `rdfxml` / `rdf-xml` / `application/rdf+xml` for every subcommand that loads a file, `build` included; `diff` infers it from `.rdf` and `.owl`. There is no RDF/XML output. A build without the feature exits 2 on these formats.
+- **RDF/XML input is default-on** (`rdfxml`): `<format>` ∈ `rdfxml` / `rdf-xml` / `application/rdf+xml` for every subcommand that loads a file, `build` included; `diff` infers it from `.rdf` and `.owl`. There is no RDF/XML output. Without the feature, the ordinary loader and `build` reject these formats (exit 2).
 - **Remote JSON-LD contexts are opt-in** (`remote-contexts`): adds an HTTP client for `dump --allow-remote-contexts`. It does not turn on SPARQL `SERVICE`.
 - **Engine features every CLI build lights (dep features, so on even under `--no-default-features`):** the CLI's `sparq-engine` dependency enables `dp-planner` (DPccp cost-optimal join ordering, sq-7d3dj.30.5) and `algebra-rewrite` (the result-equivalent pre-execution rewrite of #1735 — `FILTER(?v = <iri>)` IRI-constant folding + `FILTER(!bound)` anti-join; sq-7d3dj.30.13). The shipped binary and every canonical benchmark therefore run the rewritten, DP-ordered plans; the sparq-engine LIBRARY defaults keep both OFF for lean library consumers.
 - **HDT is opt-in:** `--features hdt` (loader) / `--features hdt-write` (adds the `to-hdt` exporter, implies `hdt`). OFF by default partly because the wrapped `hdt` crate declares MSRV **1.87** and its decode stack is dead weight on the common paths.
@@ -250,7 +273,7 @@ cargo run --release -p sparq-cli --features hdt-write -- \
   memory. Its load peak still includes the raw build. For a peak-bound load,
   use the external `build` with `SPARQ_BUILD_COMPRESSED=1` and `query-mmap`.
   See the [compressed profile](../../research/compressed-memory-profile.md).
-- **External-build env vars (native, `dict-spill` feature):** `SPARQ_DICT_SPILL=1` spills the term dictionary during `build` (N-Triples only) to bound peak RSS; tune with `SPARQ_DICT_SPILL_BUDGET_MB` (default ¼ RAM) and `SPARQ_DICT_SPILL_DISK_FLOOR_MB` (default 1024, aborts before filling disk). Output is byte-identical. `SPARQ_BUILD_COMPRESSED=1` makes `build` emit block-compressed (`SPQCPRM1`) perms in one pass (no later `recompress`; raw is the default, output byte-identical to build-then-recompress). Also `SPARQ_NO_PREFETCH=1` for the `bench-remap` probe.
+- **External-build env vars (native, `dict-spill` feature):** `SPARQ_DICT_SPILL=1` spills the term dictionary during `build` (N-Triples only) to bound peak RSS; tune with `SPARQ_DICT_SPILL_BUDGET_MB` (defaults to ¼ RAM with a 64 MiB floor, or 2 GiB if RAM is unknown) and `SPARQ_DICT_SPILL_DISK_FLOOR_MB` (default 1024, aborts before filling disk). Output is byte-identical. `SPARQ_BUILD_COMPRESSED=1` makes `build` emit block-compressed (`SPQCPRM1`) perms in one pass (no later `recompress`; raw is the default, output byte-identical to build-then-recompress). Also `SPARQ_NO_PREFETCH=1` for the `bench-remap` probe.
 - **Format ↔ ingest path:** N-Triples streams block-by-block (parallel parse, no full decompressed copy in RAM); Turtle/N-Quads/TriG are buffered whole for the parallel statement-splitter. zstd decompresses much faster than bzip2 (see the `fused-decompress-parse` skill for measured numbers) — recompress `.bz2` sources once with `zstd -9 -T0` for big ingests.
 - **Compressed-perm dirs** written by `save ... compressed` / `recompress` are auto-detected by `query-mmap`/`bench-mmap`; `bench-mmap ... decompress` decodes them to RAM first.
 

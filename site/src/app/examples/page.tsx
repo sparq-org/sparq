@@ -1,6 +1,5 @@
 import type { Metadata } from "next";
 import * as React from "react";
-import Link from "next/link";
 import { ArrowRight } from "lucide-react";
 
 // [OPUS-4.8] sq-vw3ax.6 — /examples: the curated "show me it working" gallery.
@@ -23,6 +22,7 @@ import {
   CardHeader,
   CardTitle,
 } from "@/components/ui/card";
+import { Link } from "@/components/link";
 import { Badge } from "@/components/ui/badge";
 import { EXAMPLE_CARDS, type ExampleCard } from "@/data/examples";
 import { withBasePath } from "@/lib/base-path";

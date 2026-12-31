@@ -1,9 +1,9 @@
 # Reasoner / Federation / RSP-Geo Program — structure and decomposition (sq-6tykl) [FABLE-5]
 
-> **Status: DESIGN PROPOSAL — to be ratified.** This is a program-structuring and
-> decomposition record, not a commitment and not an implementation. Authored by
-> Claude Fable 5 as a design/decomposition-only pass; the implementation is fleet
-> work tracked in beads. Parent epic: **sq-6tykl**.
+> **Status: the plan of July 2026, carried out for the most part.** The table in §2 shows that
+> month. Since then OWL 2 Direct Semantics (`sparq-reason-dl`), the RIF conformance runner and the
+> shared comparison of values were built. The [crate map](../AGENTS.md) and the crate READMEs say
+> what exists. Parent epic: **sq-6tykl**.
 >
 > Companion design records this builds on (not repeated here):
 > `research/shared-eval-substrate.md` (extraction Options A–D, C chosen),

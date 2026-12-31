@@ -23,13 +23,19 @@ import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { useEngine } from "@/lib/engine-context";
 import { useWorkspace } from "@/lib/workspace-context";
-import { INFERENCE_MODE_META } from "@/lib/reason-wasm";
+import { diagnoseReasoning, type ReasoningProblem } from "@/lib/reason-diagnosis";
+import { INFERENCE_MODE_META, loadReasoner } from "@/lib/reason-wasm";
 import { toolById, TIER_META } from "@/data/tools";
 import { InferenceControl } from "@/components/workbench/inference-control";
 import { ProofPanel, type ExplainTarget } from "@/components/workbench/proof-panel";
 import { WorkbenchTurtleEditor } from "@/components/workbench/turtle-editor";
-import { Dropzone } from "@/components/workbench/dropzone";
-import type { IngestResult } from "@/lib/file-ingest";
+import { Dropzone, RejectedFiles } from "@/components/workbench/dropzone";
+import {
+  filesFromInput,
+  readFiles,
+  type IngestResult,
+  type RejectedFile,
+} from "@/lib/file-ingest";
 import type { InferredFact } from "@/lib/inferred-facts";
 
 /** One labelled measured count in the stats strip. */
@@ -41,6 +47,8 @@ function Stat({ label, value }: { label: string; value: number }) {
     </div>
   );
 }
+
+type N3Rules = ReturnType<typeof useWorkspace>["rulesDocs"];
 
 // Accepted file extensions for N3 rule documents.
 const N3_ACCEPT = [".n3", ".ttl"];
@@ -58,8 +66,10 @@ function N3RulesPanel() {
   const [authorName, setAuthorName] = React.useState("");
 
   // --- Dropzone upload handler ---
+  const [rejected, setRejected] = React.useState<RejectedFile[]>([]);
   const handleFiles = React.useCallback(
     (result: IngestResult) => {
+      setRejected(result.rejected);
       if (result.accepted.length === 0) return;
       void addRulesDocs(result.accepted.map((f) => ({ name: f.name, text: f.text })));
     },
@@ -67,24 +77,10 @@ function N3RulesPanel() {
   );
 
   // Hidden file input for Playwright setInputFiles() — exercises the same addRulesDocs path.
-  const hiddenInputRef = React.useRef<HTMLInputElement>(null);
-  const handleHiddenInput = React.useCallback(
-    async (e: React.ChangeEvent<HTMLInputElement>) => {
-      const files = Array.from(e.target.files ?? []);
-      if (hiddenInputRef.current) hiddenInputRef.current.value = "";
-      if (files.length === 0) return;
-      const read: Array<{ name: string; text: string }> = [];
-      for (const file of files) {
-        try {
-          read.push({ name: file.name, text: await file.text() });
-        } catch {
-          /* skip unreadable files */
-        }
-      }
-      if (read.length > 0) void addRulesDocs(read);
-    },
-    [addRulesDocs],
-  );
+  const handleHiddenInput = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const picked = filesFromInput(e.currentTarget);
+    if (picked.files.length > 0) handleFiles(await readFiles(picked, { accept: N3_ACCEPT }));
+  };
 
   // --- Add authored rule ---
   const handleAddRule = React.useCallback(() => {
@@ -155,7 +151,6 @@ function N3RulesPanel() {
         {/* Stable hidden input for Playwright setInputFiles() — mirrors data-global-drop-input
             (sq-eydh9): sr-only + a real aria-label, never aria-hidden on a focusable control. */}
         <input
-          ref={hiddenInputRef}
           type="file"
           multiple
           accept={N3_ACCEPT.join(",")}
@@ -165,6 +160,7 @@ function N3RulesPanel() {
           onChange={handleHiddenInput}
         />
       </div>
+      <RejectedFiles files={rejected} />
 
       {/* Scope note */}
       <p className="text-[11px] text-muted-foreground">
@@ -320,9 +316,51 @@ function EntailedFactsBrowser({
   );
 }
 
+/** What went wrong, and what to do about it. */
+function ReasoningFailure({ message, rules }: { message: string; rules: N3Rules | null }) {
+  const [problem, setProblem] = React.useState<ReasoningProblem | null>(null);
+  React.useEffect(() => {
+    let superseded = false;
+    const enabled = rules?.filter((d) => d.enabled !== false) ?? [];
+    void diagnoseReasoning(enabled, loadReasoner).then((found) => {
+      if (!superseded) setProblem(found);
+    });
+    return () => {
+      superseded = true;
+    };
+  }, [message, rules]);
+
+  let cause: React.ReactNode = `Reasoning over the live store failed: ${message}`;
+  if (problem?.kind === "rules") {
+    cause = `The rule document “${problem.name}” cannot be read: ${problem.message}`;
+  } else if (problem?.kind === "bundle") {
+    cause = (
+      <>
+        The reasoning bundle could not be loaded: {message} It is a separate wasm bundle that must
+        be synced into this build. Rebuild it with <CodeText>npm run build:reason-wasm</CodeText> in{" "}
+        <CodeText>js/</CodeText>.
+      </>
+    );
+  }
+  return (
+    <div
+      role="alert"
+      data-reasoning-failure={problem?.kind}
+      className="space-y-1 rounded-md border border-[var(--warning)]/40 bg-[var(--warning)]/5 p-3 text-xs text-muted-foreground"
+    >
+      <p className="[overflow-wrap:anywhere]">{cause}</p>
+      <p>Queries fail while inference is on. Turn inference Off to query the asserted data.</p>
+    </div>
+  );
+}
+
+function CodeText({ children }: { children: string }) {
+  return <code className="rounded bg-muted px-1 py-0.5">{children}</code>;
+}
+
 export function InferenceTool() {
   const { inferenceStatus, status, entailedTripleFacts } = useEngine();
-  const { inference } = useWorkspace();
+  const { inference, rulesDocs } = useWorkspace();
   // [GPT-5.6] The status object is the reactive signal that a new exact closure cache is ready.
   const entailedFacts = React.useMemo(
     () => (inferenceStatus.kind === "ready" ? (entailedTripleFacts() ?? []) : []),
@@ -395,13 +433,10 @@ export function InferenceTool() {
         ) : inferenceStatus.kind === "loading" ? (
           <p className="text-sm text-muted-foreground">Materialising the closure…</p>
         ) : inferenceStatus.kind === "error" ? (
-          <div className="rounded-md border border-[var(--warning)]/40 bg-[var(--warning)]/5 p-3 text-xs text-muted-foreground">
-            The reasoning bundle could not run: {inferenceStatus.message} It is a separate wasm
-            bundle that must be synced into this build — rebuild it with{" "}
-            <code className="rounded bg-muted px-1 py-0.5">npm run build:reason-wasm</code> in{" "}
-            <code className="rounded bg-muted px-1 py-0.5">js/</code>. Until then, queries fail while
-            inference is on — turn inference Off to query the asserted data.
-          </div>
+          <ReasoningFailure
+            message={inferenceStatus.message}
+            rules={inference === "n3" ? rulesDocs : null}
+          />
         ) : status.kind !== "ready" ? (
           <p className="text-sm text-muted-foreground">Waiting for the engine to warm…</p>
         ) : (

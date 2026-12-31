@@ -38,7 +38,7 @@ let d = derive_construct(
 let derived = d.triples();          // the data the operation produced
 let lineage = d.prov_graph();       // its PROV-O record (Vec<Triple>)
 let turtle  = d.prov_turtle();      // …serialised as prefix-compacted Turtle
-let nt      = d.prov_ntriples();    // …or canonical N-Triples
+let nt      = d.prov_ntriples();    // …or N-Triples
 ```
 
 ## ✨ Features
@@ -53,7 +53,7 @@ let nt      = d.prov_ntriples();    // …or canonical N-Triples
   templates keep the `DELETE/INSERT WHERE` label. Graph management and multiple
   operations use `SPARQL UPDATE`. The **inserted**
   triples are *generated* (a `prov:Entity` `wasGeneratedBy` the update,
-  `wasDerivedFrom` the matched inputs); the **deleted** triples are *invalidated*
+  `wasDerivedFrom` the inputs listed in `ProvConfig::used`); the **deleted** triples are *invalidated*
   (`prov:wasInvalidatedBy`) — retraction is not derivation, so deletes are never
   claimed as generated/derived. A pure-delete update generates nothing (no result
   entity). Structural ops (`CLEAR`/`DROP`/`CREATE`) are recorded as an activity kind
@@ -67,8 +67,8 @@ let nt      = d.prov_ntriples();    // …or canonical N-Triples
 - **Opt-in** — pull in this crate explicitly or load the separate
   [`sparq-prov-wasm`](../sparq-prov-wasm/README.md) bundle used by the Lineage tool.
   The lean core and default wasm bundle stay independent of lineage.
-- **Configurable identity** — IRIs default to stable, content-addressed
-  `urn:sparq:prov:` nodes (same derivation ⇒ same IRIs); set `ProvConfig`
+- **Configurable identity** — default `urn:sparq:prov:` activity and result IRIs use
+  the start and end times and a hash of the SPARQL text. Set `ProvConfig`
   `activity`/`entity`/`used`/`agent` to integrate with an external provenance
   store or named-graph scheme. The clock is injectable for deterministic tests.
 - **Reasoner-materialization lineage** (`reason` feature) — `prov_from_proof`
@@ -90,8 +90,8 @@ let nt      = d.prov_ntriples();    // …or canonical N-Triples
   paths, named graphs, and all other algebra fail closed as unsupported.
   <!-- sq-lsp7k -->
 - **Dependency-light** — `xsd:dateTime` is formatted in-crate (no `chrono`/
-  `time` dep); the formatter is the inverse of `sparq-core`'s dateTime parser,
-  so a recorded timestamp parses back to the same instant (tested).
+  `time` dep). Timestamps use whole seconds in UTC. Times before the Unix epoch
+  are recorded as the epoch.
 
 ## Scope — covered vs deferred
 

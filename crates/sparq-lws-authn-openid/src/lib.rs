@@ -1228,6 +1228,100 @@ mod tests {
         }
     }
 
+    /// What an entry was charged goes back to each of its shares when it leaves, at its time. A
+    /// share takes what fills it exactly.
+    #[test]
+    fn an_entry_gives_back_what_it_took() {
+        let replay = DpopReplay::default();
+        let other = ProofOwner {
+            subject: "https://op.example/bob",
+            trusted: true,
+            ..OWNER
+        };
+        let entries = [(&OWNER, "a", 10), (&OWNER, "bb", 20), (&other, "ccc", 30)];
+        for (owner, jti, until) in entries {
+            assert!(replay.first_use(owner, "k", jti, until, 0));
+        }
+        let check = |left: usize| {
+            let r = replay.0.lock().unwrap();
+            let mut used = std::collections::HashMap::new();
+            for (shares, bytes) in r.seen.values() {
+                for share in shares {
+                    *used.entry(share.clone()).or_insert(0) += bytes;
+                }
+            }
+            assert!(r.used == used);
+            assert_eq!((r.seen.len(), r.expiry.len()), (left, left));
+        };
+        check(3);
+        assert!(!replay.first_use(&OWNER, "k", "a", 40, 9));
+        assert!(replay.first_use(&OWNER, "k", "a", 40, 10));
+        check(3);
+        assert!(replay.first_use(&OWNER, "k", "d", 40, 30));
+        check(2);
+        for (spare, taken) in [(0, true), (1, false)] {
+            let replay = DpopReplay::default();
+            let shares = [
+                Share::Pool(true),
+                Share::Identity(other.issuer.into(), other.subject.into()),
+                Share::Key("k".into()),
+            ];
+            let bytes = entry_bytes(&shares, "k", "j");
+            let held = MAX_DPOP_BYTES_TRUSTED - bytes + spare;
+            let pool = shares[0].clone();
+            replay.0.lock().unwrap().used.insert(pool, held);
+            assert_eq!(replay.first_use(&other, "k", "j", 10, 0), taken, "{spare}");
+        }
+    }
+
+    /// The charges themselves: a slot costs its entry, the control byte of a hash table and the
+    /// eighth of the table that stays unused, and an entry costs all the slots it may keep. Each
+    /// is checked from both sides, so a charge that is far too high is noticed as well.
+    #[test]
+    fn an_entry_is_charged_what_it_takes() {
+        fn hashed<T>(slot: usize) {
+            // A table with 8n places holds 7n entries.
+            let (places, slots) = (8 * (std::mem::size_of::<T>() + 1), 7 * slot);
+            assert!(slots >= places && slots <= places + 14, "{slots} {places}");
+        }
+        hashed::<((String, String), (Vec<Share>, usize))>(SEEN_SLOT);
+        hashed::<(Share, usize)>(USED_SLOT);
+        assert_eq!(MAX_DPOP_BYTES_TRUSTED + MAX_DPOP_BYTES_OPEN, MAX_DPOP_BYTES);
+        let slots: usize = [SEEN_SLOT, EXPIRY_SLOT, 4 * USED_SLOT].iter().sum();
+        assert_eq!(entry_bytes(&[], "", ""), 4 * slots + 64);
+        // Every string is held twice, and so is every share.
+        let bare = entry_bytes(&[], "", "");
+        assert_eq!(entry_bytes(&[], "key", "proofs"), bare + 18);
+        let shares = [
+            Share::Pool(true),
+            Share::Issuer("issuer".into()),
+            Share::Identity("issuer".into(), "me".into()),
+            Share::Key("key".into()),
+        ];
+        let held = 4 * std::mem::size_of::<Share>() + 6 + 8 + 3;
+        assert_eq!(entry_bytes(&shares, "", ""), bare + 2 * held);
+    }
+
+    /// A table is rebuilt only when it has more than four slots for each entry and sixteen more.
+    #[test]
+    fn tables_near_their_size_are_left_alone() {
+        for (capacity, kept) in [(28, true), (29, false)] {
+            let mut heap = std::collections::BinaryHeap::with_capacity(capacity);
+            heap.extend([1, 2, 3]);
+            assert_eq!(heap.capacity(), capacity);
+            settle_heap(&mut heap);
+            assert_eq!(heap.capacity() == capacity, kept, "{capacity}");
+        }
+        // Hash tables come in fewer sizes: 28 places hold 28 entries, the next size 56.
+        for (entries, kept) in [(3, true), (2, false)] {
+            let mut table = std::collections::HashMap::with_capacity(28);
+            table.extend((0..entries).map(|i| (i, i)));
+            assert_eq!(table.capacity(), 28);
+            settle(&mut table);
+            assert_eq!(table.capacity() == 28, kept, "{entries}");
+        }
+    }
+
     /// Review finding: a shrink in place may keep a table's allocation, so the bound on what the
     /// replay cache holds rested on the allocator. A settled table is rebuilt at the size of what
     /// it holds; its capacity, whatever it was, comes back within the bound.

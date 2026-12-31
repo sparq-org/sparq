@@ -51,6 +51,10 @@ let src = SourceDescriptor::builder(SourceId::new("https://a.example/sparql"))
 let parsed = SourceDescriptor::from_void_nt(SourceId::new("https://b.example/sparql"), nt)?;
 ```
 
+For `/.well-known/void`, build `sparq-server` with `--features federation-descriptors`
+and start it with `--federation-descriptors` (both off by default). Request
+`Accept: application/n-triples` for `from_void_nt`. The default response is Turtle.
+
 Read the partitions back with `predicate(iri)` / `class(iri)`, or all of them with `predicates()` /
 `classes()`, which iterate in no particular order.
 
@@ -166,8 +170,9 @@ predicate correlation an independence product loses.
 ### Predicate-selectivity-aware non-star cardinality (opt-in, `use_predicate_selectivity`, sq-jsuzr)
 
 By default a connected **non-star** join (e.g. a chain `?s :p ?o . ?o :q ?z`) falls back to a
-coarse independence estimate `out = |L|·|R| / max(|L|, |R|)` that approximates the join-key
-distinct-value count by the larger leaf cardinality. Setting
+coarse independence estimate `out = |L|·|R| / ndv`. Here `L` is the intermediate result,
+`R` the candidate and `ndv` the largest leaf cardinality among all joined patterns
+and the candidate. Each factor has a floor of one. Setting
 `PlanOptions::use_predicate_selectivity = true` instead folds the candidate's *actual*
 per-predicate distinct counts — `distinct_subjects` when the join variable sits in the
 candidate's subject position, `distinct_objects` when in its object position, summed (union)
@@ -188,8 +193,8 @@ claim made here.
 The planner's `JoinAlgo::Streaming` choice corresponds to an execution-side operator:
 `StreamJoin`, an ANAPSID/XJoin-style **symmetric hash join** over two
 incrementally-arriving tuple streams. Feed tuples from either side as federated sub-results
-arrive; each `push` returns the results that arrival newly completes — it never blocks on
-either input finishing.
+arrive. Each call to `push_left` or `push_right` returns the new matches without
+waiting for either input to finish.
 
 ```rust
 use sparq_fedplan::{StreamJoin, StreamJoinOptions, SpillStore, Tuple, Var, blocking_hash_join};
@@ -201,7 +206,7 @@ let out = join.push_right(Tuple::new([(Var::new("s"), "a".into()), (Var::new("n"
 assert_eq!(out.len(), 1); // emitted the moment both sides hold key s=a — non-blocking.
 ```
 
-**Bounded spill.** Memory is capped at `mem_budget_tuples`; when an insert would exceed it,
+**Bounded spill.** After an insert exceeds `mem_budget_tuples` (minimum of one tuple),
 the largest in-memory join-key partition is spilled to a backing run (a temp file under
 `std::env::temp_dir` by default — `std` only, no new dependency; `SpillStore::Memory` is an
 in-process simulation for tests). Spilling only relocates tuples; the probe consults both
@@ -236,7 +241,8 @@ to join (the **suffix**).
   last raw sample.
 - **Trigger** — at each **stage boundary**, `maybe_replan(&stats)` checks whether a
   *not-yet-executed* pattern's observed cardinality `o` diverges from its estimate `e` past
-  `ReplanPolicy::divergence_factor` `k` either way (`o > k·e` or `e > k·o`; default `k = 4`),
+  `ReplanPolicy::divergence_factor` `k` either way (`o > k·e` or `e > k·max(o, 1)`,
+  with `e` and `k` floored at one, default `k = 4`),
   **or** (sq-b51o) a not-yet-executed pattern's slowest source is observed at more than `k×`
   the latency baseline. If so it re-invokes the cost model on the **remaining** patterns with
   the observed cardinalities substituted in (`corrected_selection`) and the join costs
@@ -274,9 +280,8 @@ to join (the **suffix**).
   last sample: `record_source_latency` folds each sample in as `ewma = α·observed + (1−α)·prev`
   (first sample seeds it), with α = `RuntimeStats::latency_alpha`, default
   `DEFAULT_LATENCY_ALPHA = 0.3` — a **hand-picked** factor (latest 30% / history 70%), *not*
-  workload-derived. This is the cleaner anti-thrash than a bare last-sample-plus-clamp: a
-  **single transient spike** does not move the average over the trigger band, but a **sustained**
-  shift converges past it in a few samples. The `latency_floor`/`latency_cap` clamp is kept as a
+  workload-derived. Smoothing dampens brief spikes, though a single large spike
+  can still cross the trigger threshold. The `latency_floor`/`latency_cap` clamp is kept as a
   **final guard**. `RuntimeStats::with_latency_alpha(α)` overrides (α = 1.0 ⇒ un-smoothed
   last-sample behaviour); higher α = faster-tracking/twitchier, lower α = calmer/laggier.
 - **EWMA refinements (sq-3xkz) — per-source α, time-aware decay, eviction — all opt-in,
@@ -288,7 +293,7 @@ to join (the **suffix**).
     ⇒ every source uses the global α ⇒ the prior behaviour reproduced. This ships the MECHANISM
     + a sensible default; choosing a *good* per-source α needs a real federated workload, so that
     **tuning is deferred** — no α value is claimed optimal.
-  - **Time-aware decay.** The plain EWMA equal-weights samples regardless of the gap between
+  - **Time-aware decay.** The plain EWMA uses a fixed α regardless of the gap between
     them; `record_source_latency_after(source, latency, elapsed)` with a half-life set
     (`set_decay_half_life` / `with_decay_half_life`) inflates the effective α toward `1.0` as the
     elapsed gap grows past the half-life (`α_eff = α₀ + (1−α₀)·(1 − 0.5^(Δt/half_life))`), so a
@@ -326,10 +331,10 @@ all-permutations order-independence test.
 `sparq-fedplan` plans over supplied descriptors. Its consumer is a separate opt-in crate,
 **`sparq-fedclient`** (epic **sq-dnko** / sq-3183, architecture `research/federation-client-design.md`):
 the streaming federation **client** that discovers each remote source's capability, lowers
-a query BGP into this crate's `Bgp`, calls `select_sources` + `plan_bgp`, interprets the
-resulting `JoinTree` into physical operators (Bind → VALUES bind-join, Hash/Streaming →
-the `StreamJoin` above, Local → `sparq-engine` eval), and streams results back. It REUSES
-this planner and the engine's `service` SRJ transport + SSRF guard; the dependency arrow
+a query BGP into this crate's `Bgp` and calls `select_sources` + `plan_bgp`.
+`Select::stream` can execute Bind joins with VALUES at eligible endpoints.
+`stream_single_source` and `stream_multi_source` use symmetric hash joins even for
+Bind plans. The client reuses the engine's `service` SRJ transport + SSRF guard. The dependency arrow
 points one-way *into* the engine.
 
 `sparq-fedclient` started as the Phase-0 skeleton (`sq-s1uy`) — the public module layout
@@ -401,7 +406,9 @@ since:
   single-source + blocking (its streaming counterpart is Phase 5 below); a leaf the planner
   retained >1 source for fails closed with `InterpError::MultiSource`. To fan such a leaf out
   as a per-source UNION use `materialize_multi_source` / `stream_multi_source` (bead `sq-7yf0`,
-  below) — the opt-in multi-source entry points that never return `MultiSource`.
+  below) — the opt-in multi-source entry points that never return `MultiSource`. A blank node
+  label means nothing outside its answer. So blank nodes of different sources never join, and
+  two patterns that meet in a blank node of one source are refused with `FedError::Unsupported`.
 - **Phase 4 capability-aware pushdown** (`sq-7byx`) — the `pushdown` module decides the most
   precise sub-query each source is asked. `exclusive_groups(selection, bgp)` derives the FedX
   **exclusive groups** (maximal connected sub-patterns whose only retained source is one
@@ -424,11 +431,11 @@ since:
   a variable cell, a row whose length differs from `vars`, or a bad variable name is a
   `RenderError`; VALUES for endpoints — `DEFAULT_BIND_BLOCK`; `maxMpR` for brTPF; none for
   plain TPF), mirroring the same-named helpers in the `sparq-engine-service` crate's `service`
-  module (the SERVICE transport the engine's `service` feature pulls in). Pushdown only ever
-  **narrows** a source's result, so it is correctness-preserving; the FILTER model is light
-  (the parsed-query FILTER algebra wiring is Phase 5).
+  module (the SERVICE transport the engine's `service` feature pulls in). `Select::parse`
+  extracts filters. Apply any remaining filters returned by `Select::residual`.
 - The [execution reference](references/execution.md) covers streaming joins,
-  multi-source fan-out, TPF and brTPF transports, the wire codec and adaptive plans.
+  multi-source fan-out, credentials for private sources (`SignedHttp`), TPF and brTPF
+  transports, the wire codec and adaptive plans.
 
 **Test-quality note — the mutation ratchet is measured features-ON (`sq-3dyje.6`).** The whole
 `sparq-fedclient` surface (and every test file) is `#[cfg(feature = "fedclient")]`-gated, so
