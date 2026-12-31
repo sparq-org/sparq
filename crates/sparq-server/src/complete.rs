@@ -342,6 +342,26 @@ mod tests {
     }
 
     #[test]
+    fn parameters_are_accepted_up_to_their_limits() {
+        let parse = |name: &str, value: String| {
+            let mut params = HashMap::from([("q".to_owned(), "a".to_owned())]);
+            params.insert(name.to_owned(), value);
+            Request::parse(&params)
+        };
+        let prefix = |bytes| parse("q", "a".repeat(bytes));
+        assert_eq!(prefix(MAX_PREFIX_BYTES).ok().unwrap().prefix.len(), MAX_PREFIX_BYTES);
+        assert_eq!(prefix(MAX_PREFIX_BYTES + 1).err(), Some("completion text too long"));
+        let ranges = |n| parse("lang", " en, ".repeat(n));
+        let accepted = ranges(MAX_LANGUAGE_RANGES).ok().unwrap();
+        assert_eq!(accepted.languages, ["en"; MAX_LANGUAGE_RANGES]);
+        assert_eq!(ranges(MAX_LANGUAGE_RANGES + 1).err(), Some("too many language ranges"));
+        assert_eq!(parse("limit", "1000".into()).ok().unwrap().limit, MAX_LIMIT);
+        let ranked = |value: &str| parse("rank", value.into()).is_ok();
+        assert_eq!(ranked("importance"), cfg!(feature = "complete-rank"));
+        assert!(!ranked("other"));
+    }
+
+    #[test]
     fn requests_for_one_generation_share_a_completion_entry() {
         let ring = || sparq_serve::GenerationRing::new(Graph::load_str("", "turtle").unwrap());
         let (before, restored) = (ring(), ring());
@@ -359,6 +379,11 @@ mod tests {
             &first,
             &cache.get(&restored.current(), None).unwrap()
         ));
+        #[cfg(feature = "backup")]
+        {
+            cache.clear();
+            assert!(cache.current.lock().unwrap().is_none());
+        }
     }
 
     #[test]

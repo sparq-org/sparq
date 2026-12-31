@@ -370,6 +370,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   as nodes. The compacted
   `@context` declares only the prefixes that a JSON-LD processor resolves as written.
 
+- **sparq-server:** an event stream (`GET /subscriptions/sse`) reports an update that commits
+  while the stream opens. It stayed unknown to the client until the next update.
+- **sparq-server:** the server does not start with a `--service-allow` or `--cors-allow-origin` entry
+  whose port is not a number, such as `[::1]:80x`. It ignored such a port, or the whole entry.
 - **sparq-server:** with the `brtpf` feature, a binding can hold a literal that contains
   spaces, and the page links of a `GET /tpf` response keep its `values` parameter. Before,
   the first was refused and every page after the first was unrestricted.

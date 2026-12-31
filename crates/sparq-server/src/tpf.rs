@@ -184,13 +184,11 @@ pub struct Fragment {
 }
 
 impl Fragment {
-    /// `true` when a page after this one exists (there are more matches than
-    /// `(page + 1) * page_size`) — drives the `hydra:next` control.
+    /// `true` when a page after this one exists — drives the `hydra:next` control. Like
+    /// [`Self::last_page`] it goes by the ESTIMATE we advertise as totalItems, so `next` is
+    /// consistent with the count we report, and a final page that is exactly full has no `next`.
     pub fn has_next(&self) -> bool {
-        // A page is non-final iff at least one match lies beyond its window. We key this on the
-        // ESTIMATE (the same number we advertise as totalItems), so `next` is consistent with
-        // the count we report. The final-page-exactly boundary therefore reports no `next`.
-        (self.page + 1) * self.page_size < self.total_estimate
+        self.page < self.last_page()
     }
 
     /// `true` when there is a page before this one (`page > 0`) — drives `hydra:previous`.
@@ -820,6 +818,11 @@ mod tests {
         assert!(TriplePattern::parse(Some(""), Some("  "), None)
             .unwrap()
             .is_all());
+        for bound in 0..3 {
+            let at = |position| (position == bound).then_some("<http://ex/a>");
+            let pattern = TriplePattern::parse(at(0), at(1), at(2)).unwrap();
+            assert!(!pattern.is_all(), "position {bound} is bound");
+        }
     }
 
     #[test]
@@ -841,8 +844,8 @@ mod tests {
 
     #[test]
     fn parse_rejects_non_iri_predicate() {
-        let err = TriplePattern::parse(None, Some("\"not an iri\""), None);
-        assert!(err.is_err(), "a literal predicate must be rejected");
+        let err = TriplePattern::parse(None, Some("\"not an iri\""), None).unwrap_err();
+        assert_eq!(err.to_string(), "predicate must be an IRI, got '\"not an iri\"'");
     }
 
     #[test]
@@ -938,6 +941,12 @@ mod tests {
         assert!(p3.triples.is_empty());
         assert!(!p3.has_next());
         assert!(p3.has_previous());
+
+        // However far beyond.
+        for page in [usize::MAX / 3 + 1, usize::MAX] {
+            let far = evaluate(&g, &p, page, 3);
+            assert!(far.triples.is_empty() && !far.has_next(), "page {page}");
+        }
     }
 
     #[test]
@@ -1060,6 +1069,77 @@ mod tests {
         assert_eq!(evaluate(&g, &none, 0, 3).last_page(), 0);
     }
 
+    /// The whole document of one page, with its blank nodes numbered as they appear.
+    #[test]
+    fn a_fragment_says_exactly_this() {
+        let p = TriplePattern::parse(None, Some("<http://ex/knows>"), None).unwrap();
+        let mut frag = evaluate(&graph(), &p, 1, 1);
+        frag.triples.clear();
+        frag.total_estimate = 3;
+        let document = |frag: &Fragment, url: &str, page_urls: [Option<&str>; 4]| {
+            let [next, previous, first, last] = page_urls;
+            let data = "http://h/tpf";
+            let triples = fragment_triples(frag, url, data, "T{?s}", next, previous, first, last);
+            let mut nodes = Vec::new();
+            let mut lines = Vec::new();
+            for triple in triples {
+                let mut line = triple.to_string();
+                for term in [triple.subject.into(), triple.object] {
+                    if let Term::BlankNode(node) = term {
+                        let known = nodes.iter().position(|n| *n == node);
+                        let i = known.unwrap_or_else(|| {
+                            nodes.push(node.clone());
+                            nodes.len() - 1
+                        });
+                        line = line.replace(&node.to_string(), &format!("_:{i}"));
+                    }
+                }
+                line = line.replace("http://www.w3.org/1999/02/22-rdf-syntax-ns#", "rdf:");
+                line = line.replace("^^<http://www.w3.org/2001/XMLSchema#integer>", "^^int");
+                lines.push(line.replace(HYDRA, "hydra:").replace(VOID, "void:"));
+            }
+            lines
+        };
+        let urls = [Some("http://h/3"), Some("http://h/1"), Some("http://h/0"), Some("http://h/9")];
+        let mut expected = vec![
+            "<http://h/2> <rdf:type> <hydra:Collection>",
+            "<http://h/2> <rdf:type> <hydra:PartialCollectionView>",
+            "<http://h/tpf> <void:subset> <http://h/2>",
+            "<http://h/2> <hydra:totalItems> \"3\"^^int",
+            "<http://h/2> <void:triples> \"3\"^^int",
+            "<http://h/2> <hydra:itemsPerPage> \"1\"^^int",
+            "<http://h/2> <hydra:next> <http://h/3>",
+            "<http://h/2> <hydra:previous> <http://h/1>",
+            "<http://h/2> <hydra:first> <http://h/0>",
+            "<http://h/2> <hydra:last> <http://h/9>",
+            "<http://h/tpf> <hydra:search> _:0",
+            "_:0 <hydra:template> \"T{?s}\"",
+            "_:0 <hydra:mapping> _:1",
+            "_:1 <hydra:variable> \"subject\"",
+            "_:1 <hydra:property> <rdf:subject>",
+            "_:0 <hydra:mapping> _:2",
+            "_:2 <hydra:variable> \"predicate\"",
+            "_:2 <hydra:property> <rdf:predicate>",
+            "_:0 <hydra:mapping> _:3",
+            "_:3 <hydra:variable> \"object\"",
+            "_:3 <hydra:property> <rdf:object>",
+        ];
+        if cfg!(feature = "brtpf") {
+            expected.extend([
+                "_:0 <hydra:mapping> _:4",
+                "_:4 <hydra:variable> \"values\"",
+                "_:4 <hydra:property> <https://sparq.dev/ns/brtpf#values>",
+            ]);
+        }
+        assert_eq!(document(&frag, "http://h/2", urls), expected);
+        // Links that are left out, or are no IRI, are the only thing missing.
+        let some = document(&frag, "http://h/2", [None, Some("no iri"), None, None]);
+        let is_link = |line: &str| (6..10).any(|i| expected[i] == line);
+        assert!(some.iter().eq(expected.iter().filter(|line| !is_link(line))));
+        // Without a name for the page there is nothing to attach controls to.
+        assert!(document(&frag, "no iri", urls).is_empty());
+    }
+
     #[test]
     fn fragment_emits_first_and_last() {
         let p = TriplePattern::parse(None, None, None).unwrap();
@@ -1131,6 +1211,10 @@ mod tests {
         fn parse_bindings_empty_payload_and_blank_lines() {
             assert!(parse_bindings("").unwrap().is_empty());
             assert!(parse_bindings("\n  \n\t\n").unwrap().is_empty());
+            // A pair without a term binds nothing either.
+            let only = parse_bindings("s=\no= p=\ns=<http://ex/a>\n").unwrap();
+            assert_eq!(only.len(), 1);
+            assert!(only[0].subject.is_some() && !only[0].is_empty());
         }
 
         #[test]
@@ -1187,6 +1271,27 @@ mod tests {
             let f = evaluate_brtpf(&g, &p, &bindings, 0, DEFAULT_PAGE_SIZE);
             assert_eq!(f.total_estimate, 1);
             assert_eq!(f.triples[0].object.to_string(), "<http://ex/bob>");
+        }
+
+        /// A binding for a position that the pattern has bound too must name the same term.
+        #[test]
+        fn a_binding_must_agree_with_each_bound_position() {
+            let g = graph();
+            let (alice, knows, bob) = ("<http://ex/alice>", "<http://ex/knows>", "<http://ex/bob>");
+            let p = TriplePattern::parse(Some(alice), Some(knows), Some(bob)).unwrap();
+            for (binding, matches) in [
+                (format!("s={alice}"), 1),
+                (format!("s={bob}"), 0),
+                (format!("p={knows}"), 1),
+                ("p=<http://ex/name>".into(), 0),
+                (format!("o={bob}"), 1),
+                (format!("o={alice}"), 0),
+                (format!("s={alice} p={knows} o={bob}"), 1),
+                (format!("s={alice} p={knows} o={alice}"), 0),
+            ] {
+                let f = evaluate_brtpf(&g, &p, &parse_bindings(&binding).unwrap(), 0, 9);
+                assert_eq!((f.total_estimate, f.triples.len()), (matches, matches), "{binding}");
+            }
         }
 
         #[test]
