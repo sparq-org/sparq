@@ -30,11 +30,9 @@
 //! table ([`crate::oracle`]). It never calls sparq's N3 rule engine, `AclIndex`, or
 //! `sparq-policy` evaluator.
 
-use rand::prelude::SmallRng;
-use rand::{Rng, SeedableRng};
-
 use crate::oracle::evaluate;
 use crate::project_mgmt::ChurnStep;
+use crate::rng::SplitMix64;
 use crate::workload::AclWrite;
 use crate::{
     compile_acp, compile_odrl, compile_wac, statement, AcModel, AccessMode, Audience,
@@ -132,7 +130,7 @@ pub struct ConsortiumDataset {
 ///
 /// # Invariants
 /// - **Determinism**: same `params` → same output on every call, platform, and rustc
-///   version. Only `SmallRng::seed_from_u64(params.seed)` is used for randomness; no
+///   version. Only `SplitMix64::new(params.seed)` is used for randomness; no
 ///   wall-clock, thread ID, or OS entropy enters the output path.
 /// - **Pinned clock**: embargo windows use the pinned epoch constant (`PINNED_EPOCH_SECS`,
 ///   the instant at which the oracle evaluates every condition) as the reference, not `SystemTime::now()`. This guarantees
@@ -156,39 +154,30 @@ pub struct ConsortiumDataset {
 pub fn generate(params: &GenParams) -> ConsortiumDataset {
     params.validate().expect("GenParams must be valid");
 
-    let mut rng = SmallRng::seed_from_u64(params.seed);
+    let mut rng = SplitMix64::new(params.seed);
 
     // ── 1. Derive counts from scale factor ────────────────────────────────────────────
-    let n_institutions = (2 + params.sf as usize).min(16);
-    let datasets_per_institution = (4 * params.sf as usize).max(4);
-    let papers_per_institution = (2 * params.sf as usize).max(2);
-    let n_instruments = (2 + params.sf as usize).max(2);
+    let n_institutions = 2 + params.sf as usize;
+    let datasets_per_institution = 4;
+    let papers_per_institution = 2;
+    let n_instruments = 2 + params.sf as usize;
     let members_per_group = (params.members_per_group as usize).max(2);
-    let n_agents = (params.n_agents as usize).max(4);
 
     let base = "https://consortium.example/";
 
     // ── 2. Build membership rolls (flat groups, one per institution) ───────────────────
     let mut rolls: Vec<MembershipRoll> = Vec::with_capacity(n_institutions);
-    let mut all_agents: Vec<String> = Vec::with_capacity(n_agents);
 
     for inst_idx in 0..n_institutions {
         let group_uri = format!("{base}inst{inst_idx}/members");
         let mut members: Vec<String> = Vec::with_capacity(members_per_group);
         for m_idx in 0..members_per_group {
-            let agent = format!("{base}agents/inst{inst_idx}-m{m_idx}");
-            members.push(agent.clone());
-            if all_agents.len() < n_agents {
-                all_agents.push(agent);
-            }
+            members.push(format!("{base}agents/inst{inst_idx}-m{m_idx}"));
         }
         rolls.push(MembershipRoll { group_uri, members });
     }
-    // Pad all_agents to n_agents with cross-institution agents.
-    while all_agents.len() < n_agents {
-        let idx = all_agents.len();
-        all_agents.push(format!("{base}agents/extra{idx}"));
-    }
+    // Members belong to a group and are logged in, which is all that instruments ask for.
+    let member = rolls[0].members[0].clone();
 
     let group_memberships: GroupMemberships = rolls
         .iter()
@@ -207,11 +196,11 @@ pub fn generate(params: &GenParams) -> ConsortiumDataset {
         for ds_idx in 0..datasets_per_institution {
             let uri = format!("{base}inst{inst_idx}/datasets/ds{ds_idx}");
             // Deterministically decide embargo: ~60% have embargo.
-            let has_embargo = rng.gen_bool(0.6);
+            let has_embargo = rng.chance(0.6);
             let embargo_end_secs = if has_embargo {
                 // Embargo windows: some already expired (before pinned epoch),
                 // some in the future (after). The churn workload flips future ones.
-                let offset_days: i64 = rng.gen_range(-30_i64..180_i64);
+                let offset_days = i64::from(rng.below(210)) - 30;
                 Some(PINNED_EPOCH_SECS + offset_days * DAY_SECS)
             } else {
                 None // No embargo — public data.
@@ -437,20 +426,18 @@ pub fn generate(params: &GenParams) -> ConsortiumDataset {
 
     // For instruments: authenticated agents should be allowed.
     for instr in &instruments {
-        if let Some(agent) = all_agents.first() {
-            let req = Request {
-                agent: agent.clone(),
-                client: None,
-                resource: instr.uri.clone(),
-                mode: AccessMode::read_only(),
-            };
-            for model in [AcModel::Wac, AcModel::Acp, AcModel::Odrl] {
-                expected_decisions.push(ExpectedDecision {
-                    request: req.clone(),
-                    model: model.clone(),
-                    decision: evaluate(&model, &req, &intents, &group_memberships),
-                });
-            }
+        let req = Request {
+            agent: member.clone(),
+            client: None,
+            resource: instr.uri.clone(),
+            mode: AccessMode::read_only(),
+        };
+        for model in [AcModel::Wac, AcModel::Acp, AcModel::Odrl] {
+            expected_decisions.push(ExpectedDecision {
+                request: req.clone(),
+                model: model.clone(),
+                decision: evaluate(&model, &req, &intents, &group_memberships),
+            });
         }
     }
 
@@ -459,7 +446,7 @@ pub fn generate(params: &GenParams) -> ConsortiumDataset {
         &datasets,
         &papers,
         &instruments,
-        &all_agents[0],
+        &member,
         &intents,
         &group_memberships,
     );
