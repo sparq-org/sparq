@@ -138,6 +138,27 @@ fn registry_relation_is_exact() {
     }
 }
 
+// A question about issuers ignores the dates, also the first one there is,
+// which meets the bound that such a question leaves unused.
+#[test]
+fn registry_issuer_questions_ignore_dates() {
+    let dates = ["2009-05-23", "0001-01-01"];
+    let (issuers, wallet) = wallet(columns::SCHEMA, &dates.map(|d| (1, age(1, &[d]))));
+    let verified = crate::admission::VERIFIED;
+    let query = format!(
+        "ASK {{ GRAPH <{}> {{ ?g <{verified}> <urn:authority:1> }} }}",
+        crate::admission::ISSUERS
+    );
+    let r = pq_request(issuers, &query);
+    let plan = r.admit(r.verification_key).unwrap();
+    for c in &wallet {
+        let mut rel = Relation::prepare(&r, &plan, c).unwrap();
+        assert!(rel.statement.answer && satisfied_pq(rel.clone()));
+        rel.statement.answer = false;
+        assert!(!satisfied_pq(rel));
+    }
+}
+
 // Each signed word of a slot is bound, whether or not the query reads it.
 #[test]
 fn registry_words_are_bound() {
@@ -548,9 +569,8 @@ fn registry_slots_hold_other_credentials_and_prove_their_holders() {
         holder_secrets: &keys,
         ..chosen()
     };
-    let select = |pair: [usize; 2]| {
-        Relation::select(&r, &plan, &pair.map(|i| &wallet[i]), &inputs).unwrap()
-    };
+    let select =
+        |pair: [usize; 2]| Relation::select(&r, &plan, &pair.map(|i| &wallet[i]), &inputs).unwrap();
     for (pair, holders) in [([0, 1], 2), ([0, 2], 1)] {
         let rel = select(pair);
         assert!(satisfied_pq(rel.clone()));
@@ -885,6 +905,18 @@ fn registry_proofs_verify_and_bind_everything() {
     let mut extra = yes.clone();
     extra.pseudonym = Some([0; 32]);
     assert!(matches!(verify(&r, &extra), Err(Error::Encoding)));
+    // No table and no graph can stand beside the answer of a plain question.
+    let mut table = yes.clone();
+    table.select = Some(crate::Select {
+        variables: vec!["x".into()],
+        rows: vec![vec![None]],
+    });
+    let mut graph = yes.clone();
+    graph.graph = crate::Construct::from_nquads("<urn:a> <urn:b> <urn:c> .\n").ok();
+    assert!(graph.graph.is_some());
+    for more in [table, graph] {
+        assert_eq!(verify(&r, &more), Err(Error::Encoding));
+    }
     // A verifier that lists only the other issuer rejects; so does one that
     // lists a different root of the same issuer.
     let only_two = keyed(pq_request(vec![issuers[1].clone()], QUERY));

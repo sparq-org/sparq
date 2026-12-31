@@ -252,6 +252,31 @@ mod conditions {
     }
     const DAY: &str = "\"2009-05-23\"^^<http://www.w3.org/2001/XMLSchema#date>";
 
+    // Only a selection of an admitted size reaches the check of its values.
+    #[test]
+    fn a_holder_shows_as_many_credentials_as_the_request_admits() {
+        let facts = ["a", "b", "c", "d"].map(|s| fact(s, "p", "9223372036854775807"));
+        let query = "ASK { { SELECT (SUM(?x) AS ?t) { ?s :p ?x } } FILTER(BOUND(?t)) }";
+        let (mut r, wallet) = numeric(&facts, query);
+        (r.min_credentials, r.max_credentials) = (2, 3);
+        r.checks.conditions = vec![TotalRange];
+        let r = keyed(r);
+        let inputs = Inputs {
+            allow_conditions: true,
+            ..chosen()
+        };
+        let shown = |indices: &[usize]| {
+            let some = Some(indices.to_vec());
+            crate::pq::prove(&r, &r.domain, &wallet, &inputs, |_| some, |_, _| true).err()
+        };
+        for refused in [&[][..], &[0], &[0, 1, 2, 3], &[0, 4]] {
+            assert_eq!(shown(refused), Some(Error::Refused), "{refused:?}");
+        }
+        for admitted in [&[0, 1][..], &[3, 1], &[0, 1, 2]] {
+            assert_eq!(shown(admitted), Some(Error::OutsideConditions(TotalRange)));
+        }
+    }
+
     #[test]
     fn one_credential_joins_its_few_dates() {
         exchanged(

@@ -186,6 +186,16 @@ fn exchange() {
         bad = e.clone();
         bad.proof.push(0);
         assert!(v.verify(req, &bad).is_err());
+        bad = e.clone();
+        bad.select = Some(crate::Select {
+            variables: vec!["x".into()],
+            rows: vec![vec![None]],
+        });
+        assert_eq!(v.verify(req, &bad), Err(Error::Encoding));
+        bad = e.clone();
+        bad.graph = crate::Construct::from_nquads("<urn:a> <urn:b> <urn:c> .\n").ok();
+        assert!(bad.graph.is_some());
+        assert_eq!(v.verify(req, &bad), Err(Error::Encoding));
         let mut wrong = req.clone();
         wrong.issuers[0].key = IssuerKey::Linkable(sign([8; 32]).public_key());
         assert!(matches!(v.verify(&wrong, &e), Err(Error::Credential)));
