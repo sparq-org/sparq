@@ -132,6 +132,10 @@ Only container images were published. Use 0.2.1.
 - **sparq-cli:** `dump` (feature `serialize-rdf`) takes `--frame`, `--jsonld-base` and
   `--rdf-direction`. The opt-in feature `remote-contexts` adds
   `--allow-remote-contexts HOSTS`.
+- **sparq-text:** `Collection` indexes documents under keys of the caller's choice and can
+  replace and delete them. Many collections can rank their documents with the scores of one
+  common index: they add up their `WordCounts` first, and `merge_ranked` joins their results
+  (#2948).
 - **sparq-py:** `expand`, `compact`, `flatten` and `frame`, and `context`, `frame` and
   `options` for `Graph.serialize`.
 - **JavaScript:** `packages/comunica-compat`, a package in this repository that is not published
