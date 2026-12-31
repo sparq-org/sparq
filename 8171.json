@@ -1,15 +1,14 @@
 {
  "pr": 8171,
- "sha": "9b9ce3816e37c2ef1b96525f98af785a3882e856",
+ "sha": "61e75967a326e2cc7ab4761675224734e30eadc4",
  "title": "fix(terse): find K: and V() only where SPARQL has a separate name",
  "message": "",
  "thread": "cmsg_01SxfworQBfyevnJT75QXMSGXpCq5KKW83HUzEep3BL37S",
  "joined": "2026-12-31T01:06:09.158675+00:00",
- "hold_from": "2026-12-31T14:06:20.424447+00:00",
+ "hold_from": "2026-12-31T23:55:25.643937+00:00",
  "reruns": 0,
  "built_with": "",
  "fixes_main": "",
- "note": "head moved, get the new head reviewed and add it again",
- "side_check_ok": "",
- "state": "stuck"
+ "note": "",
+ "side_check_ok": ""
 }
