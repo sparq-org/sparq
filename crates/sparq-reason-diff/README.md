@@ -14,6 +14,10 @@ fails loud unless the case carries an explicit `PERMANENT` disposition whose
 pinned symmetric difference matches exactly (`*.disposition` ledger, per the
 sq-pbz04.1 audit precedent).
 
+Each golden file needs one nonempty `# tool:` header. Each disposition needs
+one declaration, one reason and at least one nonempty difference entry.
+Both files reject blank nodes. Literals and IRIs can contain `_:`.
+
 Everything is behind the `rl-oracle` feature (default build is an empty lib):
 
 ```sh

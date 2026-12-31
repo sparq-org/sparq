@@ -84,6 +84,7 @@ single cold observations (noisy).
 | **Turtle load vs oxigraph-wasm** | **NEAR-PARITY (advisory ×1.08 warm)** — wasm is single-threaded, no chunk-parallel path; the known single-thread Turtle axis (cf. `gap-parse-2026-07.md`, sq-wrn61) | gap bead `sq-3ul2n.11` |
 
 Follow-ups: `sq-hmd7l.39` (canonical quiet-box wave + lean bundle column),
-`sq-3ul2n.11` (wasm Turtle-load profile), `sq-hmd7l.40` (optional SP2B/WatDiv
-browser corpora — the shared-workload choice follows the bead NOTES:
-one harness, exact-formula oracles).
+`sq-3ul2n.11` (wasm Turtle-load profile). The SP2Bench and WatDiv corpora of
+`sq-hmd7l.40` are in: `compare.mjs --corpus sp2b|watdiv` runs them in the same
+harness, with the expected row counts of the native suites. The default
+workload with its exact-formula oracles is unchanged.

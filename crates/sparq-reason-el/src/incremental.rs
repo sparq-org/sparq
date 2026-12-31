@@ -63,7 +63,7 @@ impl EditDisposition {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum FullReason {
     /// (`rbox` only) the edit added or removed a role axiom (`rdfs:subPropertyOf`,
-    /// `owl:propertyChainAxiom` or `owl:TransitiveProperty`) or edited the list of a property
+    /// `owl:equivalentProperty`, `owl:propertyChainAxiom` or `owl:TransitiveProperty`) or edited the list of a property
     /// chain, which changes the automaton every existing link is closed under.
     RoleAxiom,
     /// (`cdomain` only) the graph or the edit carries concrete-domain vocabulary. Those datatype
@@ -284,8 +284,15 @@ impl IncrementalClassifier {
         let self_before = self.ex.names.self_concepts().collect();
         let added = extract::extract_added(dict, &self.triples, new_triples, &mut self.ex.names);
         self.ex.report.skipped_axioms += added.skipped;
+        self.set_skipped_property_axioms(added.skipped_property_axioms);
         self.ex.axioms.extend_from_slice(&added.axioms);
         self.resume(Vec::new(), added.axioms, &self_before, report);
+    }
+
+    /// A class expression that uses one more property can make an axiom about it count.
+    fn set_skipped_property_axioms(&mut self, now: usize) {
+        let before = std::mem::replace(&mut self.ex.skipped_property_axioms, now);
+        self.ex.report.skipped_axioms = self.ex.report.skipped_axioms - before + now;
     }
 
     /// Applies any other edit: re-extracts the class axioms and repairs the saturation for the
@@ -306,7 +313,8 @@ impl IncrementalClassifier {
         let removed = missing_from(&self.ex.axioms, &after.axioms);
         let added = missing_from(&after.axioms, &self.ex.axioms);
         self.ex.axioms = after.axioms;
-        self.ex.report.skipped_axioms = after.skipped;
+        self.ex.report.skipped_axioms = after.skipped + after.skipped_property_axioms;
+        self.ex.skipped_property_axioms = after.skipped_property_axioms;
         self.resume(removed, added, &self_before, report);
         Ok(())
     }

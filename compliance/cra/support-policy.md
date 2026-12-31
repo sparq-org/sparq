@@ -73,8 +73,8 @@ the policy is self-contained:
    VEX, and a **SLSA build-provenance attestation** (`actions/attest-build-provenance`) on the
    archives/SBOM and the container image (`.github/workflows/release.yml`); actions are
    SHA-pinned; `cargo-auditable` embeds the dependency manifest in the binary. Consumers can
-   verify provenance before applying an update. *(Distribution-completeness raises GX-9/GX-10/
-   GX-12 — see [`gap-register.md`](./gap-register.md).)*
+   verify provenance before applying an update. *(Distribution-completeness raise GX-10 — see
+   [`gap-register.md`](./gap-register.md).)*
 3. **Advisory message.** Each fixed vulnerability is published via a **GitHub Security
    Advisory (GHSA)** with description, impact, and remediation (controls.md II.4), recorded in
    `CHANGELOG.md`, and linked from the release notes. This is the "advisory message"

@@ -74,7 +74,8 @@ proof in a nonempty proof set. `previousProof` accepts a string or nonempty
 list of IDs in the set; referenced proofs verify first and may have different
 `did:key` controllers. Unknown, missing, duplicate, self and cyclic references
 are errors. Other cryptosuites are unsupported.
-Dates are validated as timestamp strings and checked for interval ordering;
+Dates may be any `xsd:dateTimeStamp` and are checked for interval ordering;
+a credential with the v1 context needs an `issuanceDate`;
 verification with `checks: ["proof"]` does not apply a current-time validity policy.
 Status and schema properties are checked for data-model shape. Related-resource
 objects are signed as supplied without retrieving their IDs. If an ID names any

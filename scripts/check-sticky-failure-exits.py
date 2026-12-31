@@ -20,8 +20,10 @@ from __future__ import annotations
 
 import argparse
 import ast
+import io
 import sys
 import tempfile
+import tokenize
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -71,6 +73,7 @@ def _handler_nodes(handler: ast.ExceptHandler):
 class FunctionFacts(ast.NodeVisitor):
     def __init__(self) -> None:
         self.records_failure = False
+        self.first_unpack: int | None = None
         self.zero_handlers: list[ast.ExceptHandler] = []
         self.calls: set[str] = set()
 
@@ -84,6 +87,11 @@ class FunctionFacts(ast.NodeVisitor):
         if any(any(word in _name(target).lower() for word in FAILURE_WORDS)
                for target in node.targets):
             self.records_failure = True
+        for target in node.targets:
+            if isinstance(target, (ast.Tuple, ast.List)) and self.first_unpack is None:
+                if any(word in _name(item).lower() for item in ast.walk(target)
+                       if isinstance(getattr(item, "ctx", None), ast.Store) for word in FAILURE_WORDS):
+                    self.first_unpack = node.lineno
         self.generic_visit(node)
 
     def visit_AnnAssign(self, node: ast.AnnAssign) -> None:
@@ -126,7 +134,11 @@ def inspect(path: Path) -> list[str]:
         tree = ast.parse(source, filename=str(path))
     except (OSError, SyntaxError, UnicodeDecodeError) as error:
         return [f"{path}: could not parse ({error})"]
-    lines = source.splitlines()
+    waivers = set()
+    if ALLOW in source:
+        for token in tokenize.generate_tokens(io.StringIO(source).readline):
+            if token.type == tokenize.COMMENT and token.string.partition(ALLOW)[2].strip():
+                waivers.add(token.start[0])
     findings: list[str] = []
     functions: list[tuple[str, FunctionFacts]] = []
     for function in (
@@ -136,6 +148,8 @@ def inspect(path: Path) -> list[str]:
         facts = FunctionFacts()
         for statement in function.body:
             facts.visit(statement)
+            if facts.first_unpack is not None:
+                facts.first_unpack = min(facts.first_unpack, statement.lineno)
         if function.body and isinstance(function.body[-1], ast.Try):
             for handler in function.body[-1].handlers:
                 if handler.body and all(
@@ -146,21 +160,19 @@ def inspect(path: Path) -> list[str]:
     recording_functions = {
         function_name.lower()
         for function_name, facts in functions
-        if facts.records_failure
+        if facts.records_failure or facts.first_unpack is not None
     }
     for function_name, facts in functions:
-        if not (
-            facts.records_failure
-            or facts.calls.intersection(recording_functions)
-        ):
-            continue
+        records = facts.records_failure or facts.calls.intersection(recording_functions)
         seen_handlers: set[int] = set()
         for handler in facts.zero_handlers:
+            # An unpack in a later statement cannot precede this handler.
+            if not records and (facts.first_unpack is None or facts.first_unpack > handler.lineno):
+                continue
             if id(handler) in seen_handlers:
                 continue
             seen_handlers.add(id(handler))
-            line = lines[handler.lineno - 1]
-            if ALLOW not in line:
+            if handler.lineno not in waivers:
                 findings.append(
                     f"{path.relative_to(ROOT) if path.is_relative_to(ROOT) else path}:"
                     f"{handler.lineno}: {function_name} has an exception handler that "
@@ -278,6 +290,26 @@ def self_test() -> None:
             "    except Error:\n"
             "        pass\n",
             1,
+        ),
+        "add_bad.py": (
+            "def sweep(failures):\n    failures.add(1)\n    try: run()\n"
+            "    except Error: raise SystemExit(0)\n", 1,
+        ),
+        "empty_waiver.py": (
+            "def main():\n    failures = collect()\n    try: run()\n"
+            "    except Error:  # sticky-failure-allow:   \n        return 0\n", 1,
+        ),
+        "string_waiver.py": (
+            "def main():\n    failures = collect()\n    try: run()\n"
+            "    except Error: print('sticky-failure-allow: example'); return 0\n", 1,
+        ),
+        "later_unpack.py": (
+            "def validate():\n    try: read()\n    except Error: return None\n"
+            "    name, failed_step = read_step()\n    return name, failed_step\n", 0,
+        ),
+        "unpacked.py": (
+            "def main():\n    failures, warnings = collect()\n    try: run()\n"
+            "    except Error: return 0\n", 1,
         ),
         "parse_error.py": ("def broken(\n", 1),
     }
