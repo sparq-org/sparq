@@ -3,7 +3,7 @@
   "7797": {
    "cargo": true,
    "failed": {
-    "at": "2026-12-30T19:34:46.884354+00:00",
+    "at": "2026-12-31T02:21:13.685477+00:00",
     "note": "ci-fast ended as failure"
    },
    "message": "This updates quick-xml.\n",
@@ -15,7 +15,7 @@
   "7798": {
    "cargo": true,
    "failed": {
-    "at": "2026-12-30T19:34:46.884354+00:00",
+    "at": "2026-12-31T02:21:13.685477+00:00",
     "note": "ci-fast ended as failure"
    },
    "message": "This updates itertools.\n",
@@ -38,12 +38,12 @@
    "note": "held for geo (an earlier update changed GeoSPARQL answers)",
    "reason": "held for geo (an earlier update changed GeoSPARQL answers)",
    "rules": "93cf0be8d9e372eb1d8d1b47608a1998beba7d970ec5700d945184f2f8b62c1d",
-   "sha": "2ce24726c8f17fbca76f37130f1b3a6a6f3f549c"
+   "sha": "f1db947c40a278c08aee32eb336173e3e60bc4ed"
   },
   "8062": {
    "cargo": true,
    "failed": {
-    "at": "2026-12-30T18:56:19.476835+00:00",
+    "at": "2026-12-31T02:21:13.685477+00:00",
     "note": "docs-quality ended as failure, it needs an audit record in supply-chain/, which a thread has to add"
    },
    "message": "This updates smallvec.\n",
@@ -59,6 +59,14 @@
    "reason": "held for .github/actions/zk-exact-setup/ (a job of the release train uses this action); held for bench.yml#bench (a job that publishes, signs or can change something uses this pin)",
    "rules": "93cf0be8d9e372eb1d8d1b47608a1998beba7d970ec5700d945184f2f8b62c1d",
    "sha": "00f74bb62490ee129c33554cf9175d3d3c6f3c58"
+  },
+  "8072": {
+   "cargo": false,
+   "message": "This updates js-yaml.\n",
+   "note": "",
+   "reason": "",
+   "rules": "93cf0be8d9e372eb1d8d1b47608a1998beba7d970ec5700d945184f2f8b62c1d",
+   "sha": "e07b37eb2fcd5c7436167c447ca03a254ea0111f"
   }
  },
  "left": {}
