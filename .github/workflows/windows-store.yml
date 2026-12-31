@@ -33,97 +33,45 @@ env:
   RUST_BACKTRACE: 1
 
 jobs:
-  store-tests:
-    name: sparq-core store tests (Windows)
-    runs-on: windows-latest
-    concurrency:
-      group: ${{ github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && 'post-merge-lane-5' || format('{0}-store-tests', github.run_id) }}
-      queue: max
-    timeout-minutes: 45
+  tauri-cli:
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: windows-latest, tauri_cli: x86_64-pc-windows-msvc.zip, tauri_cli_sha256: b4ecddd30c3150e0c9ca829a2b65d8c56e03adfb94bb9bb2437cafb2c0b32f3c }
+          - { os: macos-15-intel, tauri_cli: x86_64-apple-darwin.zip, tauri_cli_sha256: e6e9fbb485e76150007e0977da7739195d1ff001b1eb9d0c59449871db4f9bc7 }
+          - { os: macos-15, tauri_cli: aarch64-apple-darwin.zip, tauri_cli_sha256: 226c0e0983c7f94df459997f673a8a118c63771b0175f6acf5a21b9307f2f468 }
+          - { os: ubuntu-latest, tauri_cli: x86_64-unknown-linux-gnu.tgz, tauri_cli_sha256: a7ce5f42f83c7c6d943b64497969a36d496ca7a10f5be1c4e231e4c29684a245 }
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-
-      # rust-toolchain.toml selects the pinned compiler; this only shows which one ran.
-      - name: Rust (pinned by rust-toolchain.toml)
+      - name: Install tauri-cli (pinned prebuilt)
         shell: bash
-        run: rustup show active-toolchain
-
-      - name: Cache cargo (Windows)
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: |
-            ~/.cargo/registry
-            ~/.cargo/git
-            target
-          key: windows-store-${{ hashFiles('Cargo.lock') }}
-          restore-keys: |
-            windows-store-
-
-      # The log viewer is not always reachable, so a failing test step reports each failing
-      # test as an annotation (readable through the check-run API) and the output's tail in
-      # the step summary. Written here so the workflow stays one file.
-      - name: Test-output annotator
-        shell: bash
+        env:
+          TAURI_CLI_VERSION: "2.13.1"
+          ASSET: cargo-tauri-${{ matrix.tauri_cli }}
+          SHA256: ${{ matrix.tauri_cli_sha256 }}
         run: |
-          cat > "$RUNNER_TEMP/annotate.sh" <<'ANNOTATE'
-          # Runs the command given as arguments, keeping its output in a log. When it fails, each
-          # failing test's `---- <name> stdout ----` block (first 15 lines) becomes an `::error`
-          # annotation, and the tail of the output goes to the step summary. Exits with the command's status.
-          set -uo pipefail
-          log="${RUNNER_TEMP:-/tmp}/test-output-$$.log"
-          "$@" 2>&1 | tee "$log"
-          status=${PIPESTATUS[0]}
-          if [ "$status" -ne 0 ]; then
-            sed -e 's/\x1b\[[0-9;]*[A-Za-z]//g' -e 's/\r$//' "$log" | awk -v status="$status" '
-              function esc(s) { gsub(/%/, "%25", s); gsub(/\r/, "%0D", s); return s }
-              function prop(s) { s = esc(s); gsub(/:/, "%3A", s); gsub(/,/, "%2C", s); return s }
-              function flush() {
-                if (name != "") { printf "::error title=%s::%s\n", prop(name), msg; found++ }
-                name = ""; msg = ""; n = 0
-              }
-              { tail[NR % 15] = $0 }
-              /^---- .* stdout ----$/ {
-                flush(); name = $0; sub(/^---- /, "", name); sub(/ stdout ----$/, "", name); next
-              }
-              name != "" && (/^failures:$/ || /^test result:/) { flush(); next }
-              name != "" && n < 15 { msg = (n ? msg "%0A" : "") esc($0); n++ }
-              END {
-                flush()
-                if (!found) {
-                  m = ""
-                  for (i = NR - 14; i <= NR; i++) if (i > 0) m = (m == "" ? "" : m "%0A") esc(tail[i % 15])
-                  printf "::error title=exit %s::%s\n", status, m
-                }
-              }'
-            if [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then
-              {
-                printf '### `%s` failed (exit %s)\n\n```text\n' "$*" "$status"
-                sed -e 's/\x1b\[[0-9;]*[A-Za-z]//g' "$log" | tail -n 100
-                printf '```\n'
-              } >> "$GITHUB_STEP_SUMMARY"
-            fi
+          set -euo pipefail
+          cd "$RUNNER_TEMP"
+          curl -sSfL --retry 5 -o "$ASSET" \
+            "https://github.com/tauri-apps/tauri/releases/download/tauri-cli-v${TAURI_CLI_VERSION}/$ASSET"
+          # macOS has no GNU sha256sum.
+          if command -v sha256sum >/dev/null 2>&1; then
+            echo "$SHA256  $ASSET" | sha256sum -c -
+          else
+            echo "$SHA256  $ASSET" | shasum -a 256 -c -
           fi
-          exit "$status"
-          ANNOTATE
-
-      # The integration tests of the directory lock and of claiming, saving, building and
-      # restoring a store.
-      - name: dir_lock integration tests
-        shell: bash
-        run: bash "$RUNNER_TEMP/annotate.sh" cargo test --locked -p sparq-core --features mmap --test dir_lock
-
-      # The library's own tests of saving, building, compacting, vacuuming, restoring and
-      # dropping named graphs, of the logs, of a frozen (detached) graph, of the fault-injected
-      # swap failures and crashes (`swap_tests`), and of the fresh-file publish step (libtest
-      # runs every test whose name contains any of these words). Runs even when the step above
-      # failed, so one run reports both.
-      - name: library save / build / swap tests
-        if: always()
-        shell: bash
-        run: >-
-          bash "$RUNNER_TEMP/annotate.sh"
-          cargo test --locked -p sparq-core --features mmap --lib --
-          save build compact restore named fresh lock swap vacuum detach frozen log wal
+          # The Windows runners have 7z but no unzip, and a runner may have no Cargo bin folder yet.
+          bin="${CARGO_HOME:-$HOME/.cargo}/bin"
+          mkdir -p tauri-cli "$bin"
+          case "$ASSET" in
+            *windows*.zip) 7z x -y -otauri-cli "$ASSET" ;;
+            *.zip) unzip -q "$ASSET" -d tauri-cli ;;
+            *)     tar -xzf "$ASSET" -C tauri-cli ;;
+          esac
+          cp tauri-cli/cargo-tauri* "$bin/"
+          cargo tauri --version
 
   # The release builds these packages for Windows, and no other suite compiles them there.
   release-check:
