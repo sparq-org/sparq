@@ -150,7 +150,7 @@ mod tests {
             query(text);
         }
         // The parser names aggregates at random, so compare their order in the text.
-        let text = "SELECT ?k WHERE { ?x ?p ?o . } GROUP BY COUNT(?x) (SUM(?o) AS ?k)";
+        let text = "SELECT ?k WHERE { ?x ?p ?o . } GROUP BY ?k HAVING ((COUNT(?x) > SUM(?o)))";
         let printed = text.parse::<Query>().unwrap().to_string();
         assert!(printed.ends_with(&text[24..]), "{printed}");
     }

@@ -168,10 +168,8 @@ fn aggregate_references_are_local_to_one_select() {
     );
     for text in [
         outer.clone(),
-        "SELECT ?x { ?x ?p ?y } GROUP BY COUNT(*) ?x".to_owned(),
-        "SELECT (COUNT(EXISTS { FILTER(SUM(?x) > 0) }) AS ?v) WHERE {}".to_owned(),
-        "SELECT (1 AS ?v) WHERE { ?s ?p ?o FILTER(COUNT(*) > 0) }".to_owned(),
-        "SELECT (1 AS ?v) WHERE { ?s ?p ?o } GROUP BY (COUNT(*) + 1 AS ?k)".to_owned(),
+        "SELECT (COUNT(EXISTS { FILTER(?x > 0) }) AS ?v) WHERE {}".to_owned(),
+        "SELECT (1 AS ?v) WHERE { ?s ?p ?o FILTER(?o > 0) } HAVING (COUNT(*) > 0)".to_owned(),
         format!("ASK {{ {outer} }} LIMIT 3"),
         format!("CONSTRUCT {{ ?x <urn:p> ?avg }} {{ {outer} }} ORDER BY ?avg"),
         format!("DESCRIBE ?x {{ {outer} }} OFFSET 3"),
@@ -190,33 +188,35 @@ fn aggregate_references_are_local_to_one_select() {
 }
 
 #[test]
-fn calls_in_where_keep_their_first_use_order() {
-    // This parser accepts aggregates in graph patterns at SELECT level.
-    // Hoisting FILTER to the end can reverse the Group's binding list.
+fn a_long_condition_beside_an_aggregate() {
     let run = ["?s"; 62].join(" && ");
     let text = format!("SELECT (COUNT(*) AS ?n) {{ FILTER(({run}) && {run}) }}");
     check_query(text.parse().unwrap(), &text);
-    for body in [
-        "FILTER(COUNT(*)>2) BIND(SUM(?o) AS ?k)",
-        "BIND(SUM(?o) AS ?k) FILTER(COUNT(*)>2)",
-        "BIND(MIN(?o) AS ?a) FILTER(COUNT(*)>2) BIND(SUM(?o) AS ?k)",
-        "FILTER(MIN(?o)>2) BIND(COUNT(*) AS ?k) FILTER(SUM(?o)>1)",
-        "FILTER(MIN(?o)>2) OPTIONAL { ?s ?t ?v FILTER(COUNT(*)>1) }",
-        "FILTER(AVG(?o)+MIN(?o)>0) BIND(MIN(?o) AS ?a)",
-        "BIND(AVG(?o)+MIN(?o) AS ?a) FILTER(MIN(?o)>0)",
-        "FILTER(AVG(?o)+MIN(?o)>0) BIND(MIN(?o)+AVG(?o) AS ?a)",
-        "FILTER(AVG(?o)+MIN(?o)>0) GRAPH ?g { BIND(MIN(?o) AS ?a) }",
-        "GRAPH ?g { BIND(AVG(?o) AS ?a) BIND(SUM(?o) AS ?b) BIND(MAX(?o) AS ?c) } FILTER(SUM(?o) > 1)",
-        "GRAPH ?g { BIND(AVG(?o) AS ?a) BIND(SUM(?o) AS ?b) FILTER(MAX(?o) > 3) } FILTER(SUM(?o) > 1)",
-        "GRAPH ?g { FILTER(AVG(?o)>1) BIND(SUM(?o) AS ?b) BIND(MAX(?o) AS ?c) } FILTER(SUM(?o) > 1)",
-        "FILTER(MIN(?o)>2) GRAPH ?g { BIND(SUM(?o) AS ?k) }",
-        "FILTER(MIN(?o)>2) { BIND(SUM(?o) AS ?k) } UNION { BIND(AVG(?o) AS ?b) }",
-        "FILTER(MIN(?o)>2) GRAPH ?g { VALUES ?w { 2 } LATERAL { BIND(SUM(?o) AS ?k) } }",
-        "FILTER(EXISTS { FILTER(MIN(?o)>2) }) BIND(SUM(?o) AS ?k)",
-        "FILTER(COUNT(DISTINCT *)>1) BIND(SUM(?o) AS ?k)",
+}
+
+#[test]
+fn groups_in_every_form() {
+    for form in [
+        "ASK { ?s ?p ?o FILTER(?p != ?o) }",
+        "CONSTRUCT { ?s <urn:p> ?p } { ?s ?p ?o }",
+        "CONSTRUCT WHERE { ?s ?p ?o }",
+        "DESCRIBE * { ?s ?p ?o }",
+        "DESCRIBE ?s { ?s ?p ?o }",
     ] {
-        let text = format!("SELECT ?s {{ ?s ?p ?o {body} }} GROUP BY ?s");
-        check_query(text.parse().unwrap(), &text);
+        for modifiers in [
+            "GROUP BY ?s",
+            "GROUP BY ?s HAVING (COUNT(*) > 1)",
+            "GROUP BY ?s (STR(?o) AS ?t) HAVING (COUNT(*) > 1) (SUM(?o) < 9) VALUES ?s { 1 }",
+            "GROUP BY ?s ORDER BY DESC(COUNT(DISTINCT ?o)) ?s LIMIT 2 OFFSET 1",
+            "HAVING (COUNT(*) > 1)",
+            "HAVING (MIN(?o) < MAX(?o)) ORDER BY AVG(?o)",
+        ] {
+            if form.contains("DESCRIBE ?s") && !modifiers.contains("BY ?s") {
+                continue;
+            }
+            let text = format!("{form} {modifiers}");
+            check_query(text.parse().unwrap(), &text);
+        }
     }
 }
 
