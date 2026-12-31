@@ -132,7 +132,7 @@ SELECT ?d { ?s schema:birthDate ?d }
 
 The hashes of four such tables alone exceed the setup limit. Issue with `INDEXED_SCHEMA` (`INDEXED3`) to answer such queries over one to four credentials without a condition. A preview from `Plan::with_schema` measures the setup without the checks of a request, so read the list of a request with status, holder or pseudonym checks from `Error::NeededConditions`.
 
-For the other conditions only evaluated operands of live rows count. A prior filter removes a row from later checks. IF and COALESCE skip unselected branches. A cut checks its input before discarding rows. Numeric cancellation is allowed even if an intermediate sum exceeds the final range. The native engine can promote a partial integer overflow to binary64 and produce a different rounded answer. For instance, the exact sum of `9223372036854775807`, `1` and `-9223372036854775807` is one regardless of input order.
+For the other conditions only evaluated operands of live rows count. A prior filter removes a row from later checks. IF and COALESCE skip unselected branches. A cut checks its input before discarding rows. Numeric cancellation is allowed even if an intermediate sum exceeds the final range. With `canonical_answers` the native engine can promote a partial integer overflow to binary64 and produce a different rounded answer. For instance, the exact sum of `9223372036854775807`, `1` and `-9223372036854775807` is one regardless of input order.
 
 The setup, request digest and statement bind the list. The JSON parameters of the request include `dataConditions` only for a nonempty list. The presentation doesn't repeat it. Inspect `VerifierKey::conditions()`, `Evidence::conditions` and the verified `Acceptance::conditions`. Use `Inputs::allow_conditions` for the exact carrier in addition to any separate linkability opt-in. On the comparison adapter, a nonempty list gives `Disclosure::ResultAndConditions` and the declaration's `dataConditions` parameter holds the JSON array as a string. The wallet opts in with `Wallet::allow_conditions`. Both flags default to false.
 
@@ -204,8 +204,9 @@ The following limits apply to private data.
   and scales for products, divisors and totals without `total-range`. Division by zero
   produces an expression error, as does casting outside signed 64-bit range.
   Overflow in bounded integer addition, subtraction, multiplication, negation
-  and ABS promotes to integral binary64. Larger integer spellings use scale-zero
-  decimals. See [composition limits](exact-order.md#numeric-expressions).
+  and ABS promotes to integral binary64, as in the native engine with
+  `canonical_answers`. Without that setting its integers reach 128 bits.
+  Larger integer spellings use scale-zero decimals. See [composition limits](exact-order.md#numeric-expressions).
   AVG with zero counted operands and empty SUM give integer zero.
   xsd:boolean accepts the full numeric payment range and tests for a nonzero value.
 - Use YEAR, MONTH, DAY, HOURS, MINUTES, SECONDS, TZ and TIMEZONE on positive

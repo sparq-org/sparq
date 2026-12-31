@@ -1343,13 +1343,17 @@ fn public_promotion_widths_and_setup_budget() {
         )
         .unwrap();
         let graph = sparq_core::Graph::load_str(&doc.document, "ntriples").unwrap();
-        let expected = sparq_engine::query(&graph, &sum.query).unwrap();
+        let expected =
+            sparq_engine::query_with_budget(&graph, &sum.query, &canonical()).unwrap();
         assert!(
             matches!(&expected.rows[0][col],Some(Term::Literal(l)) if l.datatype()==oxrdf::vocab::xsd::DOUBLE)
         );
-        assert_eq!(sparq_engine::ask(&graph, &ty.query).unwrap(), n == i64::MIN);
+        assert_eq!(
+            sparq_engine::ask_with_budget(&graph, &ty.query, &canonical()).unwrap(),
+            n == i64::MIN
+        );
         for r in [&sum, &abs, &ty] {
-            let p = check_result(r, &doc);
+            let p = check_expressions(r, &doc);
             constrained(r, &p);
         }
         let r = wide("SELECT ?v { ?s :amount ?v } ORDER BY ABS(?v)");
@@ -1575,10 +1579,12 @@ fn empty_aggregates_retain_the_integer_zero_case() {
         {
             let graph = sparq_core::Graph::load_str(&doc.document, "ntriples").unwrap();
             assert_eq!(
-                sparq_engine::query(&graph, &r.query).unwrap().rows,
+                sparq_engine::query_with_budget(&graph, &r.query, &canonical())
+                    .unwrap()
+                    .rows,
                 [vec![Some(dt.into_owned().into())]]
             );
-            let promoted = check_result(&r, doc);
+            let promoted = check_expressions(&r, doc);
             constrained(&r, &promoted);
             let p = check_result(&safe, doc);
             constrained(&safe, &p);
@@ -1623,11 +1629,11 @@ fn integer_endpoints_and_safe_boolean_cast() {
         assert_eq!(p.statement.answer, truth);
         constrained(&r, &p);
         r.query=format!("{PREFIX}ASK {{ <urn:s> :p+ ?v FILTER(DATATYPE(ABS(<{XSD}integer>(?v))) = <{XSD}integer>) }}");
-        let cast = check_result(&r, &doc);
+        let cast = check_expressions(&r, &doc);
         constrained(&r, &cast);
         let graph = sparq_core::Graph::load_str(&doc.document, "ntriples").unwrap();
         assert_eq!(
-            sparq_engine::ask(&graph, &r.query).unwrap(),
+            sparq_engine::ask_with_budget(&graph, &r.query, &canonical()).unwrap(),
             s != "-9223372036854775808"
         );
     }
