@@ -152,11 +152,16 @@ export function isTripleTerm(t: SparqlTerm): t is SparqlTripleTerm {
 /**
  * A term's plain string value: the lexical form / IRI / blank-node label for an atomic term,
  * or the N-Triples `<<( s p o )>>` form for a triple term (which has no single lexical value).
- * `undefined` for an unbound variable.
+ * `undefined` for an unbound variable. This is for display and never throws: a triple term with
+ * a part that N-Triples cannot write is shown as {@link formatTerm} shows it.
  */
 export function termValue(t: SparqlTerm | undefined): string | undefined {
-  if (!t) return undefined;
-  return t.type === "triple" ? termToNTriples(t) : t.value;
+  if (t?.type !== "triple") return t?.value;
+  try {
+    return termToNTriples(t);
+  } catch {
+    return formatTerm(t);
+  }
 }
 
 const XSD_STRING_IRI = "http://www.w3.org/2001/XMLSchema#string";
@@ -973,7 +978,6 @@ export {
   askValue,
   extractTable,
   csvCell,
-  tsvCell,
   resultsToCsv,
   resultsToTsv,
   formatSparqlJson,

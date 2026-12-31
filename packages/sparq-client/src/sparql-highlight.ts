@@ -15,6 +15,8 @@
 // numbers, comments (`# …`), the `a` keyword, booleans, and punctuation. Unknown text falls
 // through as plain. No performance claim is made here (this repo's work box is non-canonical).
 
+import { isDigit, isNameStart, isWs, scanIri, scanNameLike, scanNumber, scanString } from "./lexer.js";
+
 /** The lexical class of a highlighted SPARQL token. */
 export type SparqlTokenType =
   | "keyword" // SELECT, WHERE, FILTER, PREFIX, …  (and the `a` shorthand, booleans)
@@ -50,7 +52,10 @@ const KEYWORDS = new Set<string>([
   "UUID", "STRUUID", "MD5", "SHA1", "SHA256", "SHA384", "SHA512", "COALESCE",
   "IF", "STRLANG", "STRDT", "SAMETERM", "ISIRI", "ISURI", "ISBLANK",
   "ISLITERAL", "ISNUMERIC", "REGEX", "SUBSTR", "REPLACE", "COUNT", "SUM", "MIN",
-  "MAX", "AVG", "SAMPLE", "GROUP_CONCAT", "SEPARATOR",
+  "MAX", "AVG", "SAMPLE", "GROUP_CONCAT", "SEPARATOR", "UNDEF",
+  // SPARQL 1.2
+  "VERSION", "TRIPLE", "SUBJECT", "PREDICATE", "OBJECT", "ISTRIPLE", "LANGDIR", "HASLANG",
+  "HASLANGDIR", "STRLANGDIR",
   // SPARQL Update
   "LOAD", "CLEAR", "DROP", "CREATE", "ADD", "MOVE", "COPY", "INSERT", "DELETE",
   "DATA", "WITH", "USING", "SILENT", "DEFAULT", "ALL", "INTO", "TO",
@@ -60,12 +65,6 @@ const KEYWORDS = new Set<string>([
 
 const BOOLEANS = new Set<string>(["true", "false"]);
 
-// Character-class helpers (ASCII fast paths; PN_CHARS_BASE/U is approximated for highlighting).
-const isWs = (c: string): boolean => c === " " || c === "\t" || c === "\n" || c === "\r" || c === "\f" || c === "\v";
-const isDigit = (c: string): boolean => c >= "0" && c <= "9";
-const isNameStart = (c: string): boolean =>
-  (c >= "a" && c <= "z") || (c >= "A" && c <= "Z") || c === "_" || c.charCodeAt(0) > 127;
-const isNameChar = (c: string): boolean => isNameStart(c) || isDigit(c) || c === "-" || c === "." || c === "·";
 // A variable name has no `-` or `.`: in `?s ?p ?name.` the dot ends the triple.
 const isVarChar = (c: string): boolean => isNameStart(c) || isDigit(c);
 
@@ -105,19 +104,14 @@ export function tokenizeSparql(input: string): SparqlToken[] {
       continue;
     }
 
-    // IRI ref: `<` … `>` (no whitespace/`<` inside per the grammar; stop forgivingly at EOL).
+    // IRI ref: `<` … `>`. Any other `<` (an operator, or `<<`) is punctuation, below.
     if (c === "<") {
-      let j = i + 1;
-      while (j < n && input[j] !== ">" && input[j] !== "\n" && input[j] !== "<") j++;
-      if (j < n && input[j] === ">") {
-        push(input.slice(i, j + 1), "iri");
-        i = j + 1;
+      const j = scanIri(input, i);
+      if (j > i) {
+        push(input.slice(i, j), "iri");
+        i = j;
         continue;
       }
-      // Not a closed IRI (e.g. a `<` operator) — emit one punctuation char and continue.
-      push(c, "punctuation");
-      i += 1;
-      continue;
     }
 
     // Variable: `?x` or `$x`.
@@ -169,15 +163,6 @@ export function tokenizeSparql(input: string): SparqlToken[] {
       continue;
     }
 
-    // `_:bnode` blank-node label.
-    if (c === "_" && i + 1 < n && input[i + 1] === ":") {
-      let j = i + 2;
-      while (j < n && isNameChar(input[j])) j++;
-      push(input.slice(i, j), "prefixed");
-      i = j;
-      continue;
-    }
-
     // Multi-char punctuation we want as one token: `^^`, `||`, `&&`, `<=`, `>=`, `!=`.
     const two = input.slice(i, i + 2);
     if (two === "^^" || two === "||" || two === "&&" || two === "<=" || two === ">=" || two === "!=") {
@@ -192,89 +177,6 @@ export function tokenizeSparql(input: string): SparqlToken[] {
   }
 
   return tokens;
-}
-
-/** Scan a quoted string starting at `start` (quote char `q`), returning the index PAST the
- * closing quote (or end of input for an unterminated literal). Handles `'''`/`"""` long
- * forms and `\`-escapes. */
-function scanString(input: string, start: number, q: string): number {
-  const n = input.length;
-  const isLong = input[start + 1] === q && input[start + 2] === q;
-  if (isLong) {
-    let j = start + 3;
-    while (j < n) {
-      if (input[j] === "\\") {
-        j += 2;
-        continue;
-      }
-      if (input[j] === q && input[j + 1] === q && input[j + 2] === q) return j + 3;
-      j++;
-    }
-    return n;
-  }
-  let j = start + 1;
-  while (j < n) {
-    if (input[j] === "\\") {
-      j += 2;
-      continue;
-    }
-    if (input[j] === q) return j + 1;
-    if (input[j] === "\n") return j; // single-line string ends at a newline (forgiving)
-    j++;
-  }
-  return n;
-}
-
-/** Scan a numeric literal at `start`; returns the index past it, or `start` if no digit was
- * actually consumed (so a bare `.`/`+`/`-` operator is NOT misread as a number). */
-function scanNumber(input: string, start: number): number {
-  const n = input.length;
-  let j = start;
-  if (input[j] === "+" || input[j] === "-") j++;
-  let sawDigit = false;
-  while (j < n && isDigit(input[j])) {
-    j++;
-    sawDigit = true;
-  }
-  if (j < n && input[j] === ".") {
-    j++;
-    while (j < n && isDigit(input[j])) {
-      j++;
-      sawDigit = true;
-    }
-  }
-  // Exponent.
-  if (sawDigit && j < n && (input[j] === "e" || input[j] === "E")) {
-    let k = j + 1;
-    if (k < n && (input[k] === "+" || input[k] === "-")) k++;
-    if (k < n && isDigit(input[k])) {
-      k++;
-      while (k < n && isDigit(input[k])) k++;
-      j = k;
-    }
-  }
-  return sawDigit ? j : start;
-}
-
-/** Scan a name-like run (keyword / prefixed name / bare prefix / `a` / boolean), including an
- * optional `:` and a local part. Returns the index past it. */
-function scanNameLike(input: string, start: number): number {
-  const n = input.length;
-  let j = start;
-  // Optional leading prefix label (or empty for `:local`).
-  while (j < n && isNameChar(input[j])) j++;
-  // A `:` makes it a prefixed name — consume the colon and the local part.
-  if (j < n && input[j] === ":") {
-    j++;
-    while (j < n && (isNameChar(input[j]) || input[j] === ":" || input[j] === "%")) j++;
-  }
-  // Trim a trailing `.` that is really a statement terminator (not part of a local name end)
-  // — but only when the run is NOT a prefixed name (a dot inside `ex:a.b` is legal). A bare
-  // keyword/`a` followed by `.` must not swallow the dot.
-  if (input.slice(start, j).indexOf(":") === -1) {
-    while (j > start && input[j - 1] === ".") j--;
-  }
-  return Math.max(j, start + 1);
 }
 
 /** Classify a name-like run already extracted by {@link scanNameLike}. */

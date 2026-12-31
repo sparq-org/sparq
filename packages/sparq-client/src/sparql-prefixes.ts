@@ -8,6 +8,7 @@
 // `node:test`. It takes no opinion on UI; a component decides how to surface the suggestion.
 
 import { isWritablePrefixBinding } from "./rdf-syntax.js";
+import { tokenizeSparql } from "./sparql-highlight.js";
 
 /** A well-known prefix → namespace IRI binding. */
 export interface PrefixBinding {
@@ -39,27 +40,35 @@ export const COMMON_PREFIXES: readonly PrefixBinding[] = [
   { prefix: "ex", iri: "http://example.org/" },
 ];
 
-// `PREFIX foo: <iri>` declaration matcher (case-insensitive `PREFIX`, tolerant of the empty
-// prefix `:`). Used to read which prefixes a query already declares. An IRI cannot hold `<`;
-// stopping there keeps the scan linear.
-const DECLARED_RE = /(?:^|\s)PREFIX\s+([A-Za-z][\w.-]*)?:\s*<[^<>]*>/gi;
-
-// As above, but also CAPTURES the namespace IRI between the angle brackets, so a query's full
-// `prefix -> IRI` bindings can be recovered (e.g. to abbreviate result IRIs with the user's own
-// prefixes). Group 1 is the (optional) label, group 2 the IRI.
-const DECLARED_WITH_IRI_RE = /(?:^|\s)PREFIX\s+([A-Za-z][\w.-]*)?:\s*<([^<>]*)>/gi;
-
-// A used prefixed-name's prefix label, e.g. `foaf` in `foaf:name`. Excludes IRIs, variables,
-// and the `_:bnode` form. The label must start a token (preceded by start/whitespace/`{(,;.[`).
-// The part after the label is optional so that every run is read once, prefixed name or not.
-const USED_RE = /(?:^|[\s{(,;.[])([A-Za-z][\w.-]*)(:[A-Za-z_])?/g;
+/**
+ * Which prefixes a query declares and which it uses, read from the highlighter's tokens, so that
+ * comments, strings and IRIs don't count. The empty prefix `:` has the label `""`.
+ */
+function readPrefixes(query: string): { declared: PrefixBinding[]; used: Set<string> } {
+  const declared: PrefixBinding[] = [];
+  const used = new Set<string>();
+  const tokens = tokenizeSparql(query).filter((t) => t.type !== "comment" && t.text.trim() !== "");
+  tokens.forEach((token, i) => {
+    if (token.type !== "prefixed") return;
+    const colon = token.text.indexOf(":");
+    const prefix = token.text.slice(0, colon);
+    // `@prefix` declares a prefix in Turtle, not in SPARQL.
+    if (/^prefix$/i.test(tokens[i - 1]?.text) && tokens[i - 2]?.text !== "@") {
+      const iri = tokens[i + 1];
+      if (colon === token.text.length - 1 && iri?.type === "iri") {
+        declared.push({ prefix, iri: iri.text.slice(1, -1) });
+      }
+    } else if (prefix !== "_") {
+      used.add(prefix);
+    }
+  });
+  return { declared, used };
+}
 
 /** The set of prefix labels a query DECLARES (via `PREFIX foo: <…>`). The empty prefix `:`
  * is represented as the empty string. */
 export function declaredPrefixes(query: string): Set<string> {
-  const out = new Set<string>();
-  for (const m of query.matchAll(DECLARED_RE)) out.add(m[1] ?? "");
-  return out;
+  return new Set(readPrefixes(query).declared.map((b) => b.prefix));
 }
 
 /**
@@ -72,24 +81,18 @@ export function declaredPrefixes(query: string): Set<string> {
  * is skipped, so every returned binding can be written back as a declaration unchanged (#6719).
  */
 export function declaredPrefixBindings(query: string): PrefixBinding[] {
-  const out: PrefixBinding[] = [];
-  const seen = new Set<string>();
-  for (const m of query.matchAll(DECLARED_WITH_IRI_RE)) {
-    const binding = { prefix: m[1] ?? "", iri: m[2] };
-    if (seen.has(binding.prefix) || !isWritablePrefixBinding(binding)) continue;
-    seen.add(binding.prefix);
-    out.push(binding);
+  const out = new Map<string, PrefixBinding>();
+  for (const binding of readPrefixes(query).declared) {
+    if (!out.has(binding.prefix) && isWritablePrefixBinding(binding)) out.set(binding.prefix, binding);
   }
-  return out;
+  return [...out.values()];
 }
 
-/** The set of prefix labels a query USES (a prefixed name `foo:bar`). Best-effort over the
- * highlight grammar, not a full parse; intended for the "you used `foaf:` but didn't declare
- * it" hint. */
+/** The set of prefix labels a query USES (a prefixed name `foo:bar`), wherever it stands: also
+ * in a path (`^foo:bar`, `foo:a/foo:b`) or after `^^`. Best-effort over the highlight grammar,
+ * not a full parse; intended for the "you used `foaf:` but didn't declare it" hint. */
 export function usedPrefixes(query: string): Set<string> {
-  const out = new Set<string>();
-  for (const m of query.matchAll(USED_RE)) if (m[2]) out.add(m[1]);
-  return out;
+  return readPrefixes(query).used;
 }
 
 /**
@@ -99,9 +102,9 @@ export function usedPrefixes(query: string): Set<string> {
  * suggest for it).
  */
 export function missingCommonPrefixes(query: string): PrefixBinding[] {
-  const declared = declaredPrefixes(query);
-  const used = usedPrefixes(query);
-  return COMMON_PREFIXES.filter((b) => used.has(b.prefix) && !declared.has(b.prefix));
+  const { declared, used } = readPrefixes(query);
+  const labels = new Set(declared.map((b) => b.prefix));
+  return COMMON_PREFIXES.filter((b) => used.has(b.prefix) && !labels.has(b.prefix));
 }
 
 /** Render `PREFIX foo: <iri>` lines for the given bindings (one per line, no trailing
