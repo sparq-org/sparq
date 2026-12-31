@@ -15,12 +15,10 @@
 //     is the honest current state, not a target.
 //   * DOCUMENTED DIVERGENCES are reported per-assertion and are NEVER summed into `pass`, so
 //     a documented gap can never inflate the conformance number.
-//   * This page renders a SNAPSHOT of the current main checkout. The AUTHORITATIVE, versioned
+//   * This page renders a committed snapshot. The AUTHORITATIVE, versioned
 //     per-release reports are attached to each GitHub Release (and emitted as a build artifact
 //     by the service-federation-conformance CI job); this snapshot may lag a release.
-//   * The served surface is the sparq-server `/sparql` HTTP endpoint a consumer (e.g. PSS)
-//     talks to; engine-level conformance can diverge from it, which is why it is published
-//     separately.
+//   * The report covers the SPARQL and graph store endpoints. The engine has separate tests.
 
 import data from "./served-conformance.generated.json";
 

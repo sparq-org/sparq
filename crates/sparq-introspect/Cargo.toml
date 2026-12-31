@@ -53,7 +53,7 @@ oxrdf.workspace = true
 rustc-hash.workspace = true
 # The machine-readable surface for LLM grounding (`Introspection::to_json`).
 serde = { version = "1", features = ["derive"] }
-serde_json = "1"
+serde_json = { version = "1", features = ["float_roundtrip"] }
 
 # sq-aq5: wasm-safety. The whole crate is sorted scans over sparq-core's public
 # read API — no threads, no syscalls, no wall clock — so it must compile and RUN on
