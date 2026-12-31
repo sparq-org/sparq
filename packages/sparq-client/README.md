@@ -129,8 +129,11 @@ copy is the **single source of truth**, kept byte-identical to a fresh wasm buil
 `connectionSafetyWarnings` mirrors the real `sparq-server` posture (`crates/sparq-server/README.md`)
 and the browser's transport rules, as classified `SafetyWarning`s (each with a stable `code`):
 
-- `invalid-url` / `mixed-content` (**error**, hard block): not a valid http(s) URL; or an HTTPS
-  page cannot `fetch` a plaintext `http:` endpoint (the browser blocks it before any request).
+- `invalid-url` / `credentials-in-url` / `mixed-content` (**error**, hard block): not a valid
+  http(s) URL; a user name or password in the URL, which browsers refuse; or an HTTPS page and a
+  plaintext `http:` endpoint on another machine, which the browser blocks before any request. For
+  an endpoint on the user's own machine `mixed-content` is only a **warning**: Chrome, Edge and
+  Firefox allow loopback addresses, Safari does not.
 - `token-over-plaintext` / `non-loopback-no-tls` (**warning**): a bearer token — or the query and
   results — sent over plaintext `http:` to a **non-loopback** host travel in cleartext. (A token
   over **loopback** `http:` stays on the machine, so it is only an `info` note.) The server's
