@@ -292,6 +292,26 @@ mod tests {
         assert!(error.contains("max-bytes"), "{error}");
     }
 
+    #[cfg(feature = "regex")]
+    #[test]
+    fn short_regex_blocks_scan_pushdown() {
+        // Keep the dictionary small so the size guard cannot mask the REGEX check.
+        let graph = data();
+        for (body, pushed) in [
+            ("BIND(?n AS ?m) FILTER(?n = 5)", true),
+            ("BIND(REGEX(STR(?s), 'b') AS ?m) FILTER(?n = 5)", false),
+            ("BIND(?n AS ?m) FILTER(?n = 5 && REGEX(STR(?m), '5'))", false),
+        ] {
+            let text = format!("SELECT * {{ ?s <urn:v> ?n {body} }}");
+            let plan = explain(&graph, &text).unwrap();
+            assert_eq!(
+                plan.contains("filter ?n = 5 pushed into scan"),
+                pushed,
+                "{text} {plan}"
+            );
+        }
+    }
+
     #[test]
     fn aborts_are_not_hidden() {
         for body in [
