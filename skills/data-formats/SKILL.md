@@ -528,23 +528,23 @@ pub struct HdtStats {
 // Production callers use the plain loaders above; the decode is byte-for-byte the
 // same (timing only reads Instant::now() at the existing stage boundaries), so
 // decoder behaviour is unchanged.
-//   COARSE three: dict (control/header + 4-section PFC decode+intern+merge), scan
+//   COARSE three: dict (control/header + 4-section PFC decode+intern), scan
 //   (triples-section read + SPO id-translation walk), build (Graph::from_parts).
 //   FINER (sq-7ge0): dict_{shared,subjects,objects,predicates} are the four per-PFC-
-//   section decode walls — in a multi-threaded pool they run CONCURRENTLY so they
-//   OVERLAP and need NOT sum to `dict`; dict_merge is the section-order merge. scan
-//   splits into scan_read (triples bitmaps/sequences) + scan_walk (the SPO walk),
-//   which sum EXACTLY to `scan`.
+//   section decode walls, one after the other; the rest of `dict` is reading and
+//   checking the header and the sections. scan splits into scan_read (triples
+//   bitmaps/sequences) + scan_walk (the SPO walk), which sum EXACTLY to `scan`.
 pub struct StageTimings {
     pub dict: Duration, pub scan: Duration, pub build: Duration,
     pub dict_shared: Duration, pub dict_subjects: Duration, pub dict_objects: Duration,
-    pub dict_predicates: Duration, pub dict_merge: Duration,
+    pub dict_predicates: Duration,
     pub scan_read: Duration, pub scan_walk: Duration,
 }
 pub fn graph_from_reader_timed<R: BufRead>(reader: R, t: &mut StageTimings) -> Result<Graph, Error>
 
 // WRITE (opt-in `write` feature): Graph -> .hdt (honours .gz/.zst/.bz2 by extension)
 // CLI: `sparq-cli to-hdt <file> <in-fmt> <out.hdt[.gz|.zst|.bz2]>` (opt-in `hdt-write` feature)
+// Error::Term for a triple term or a term with U+0000; the file at `path` then stays as it was.
 #[cfg(feature = "write")]
 pub fn save(graph: &Graph, path: impl AsRef<Path>) -> Result<(), Error>
 ```
@@ -1207,12 +1207,10 @@ Rules that follow:
   Coding + BitmapTriples, SPO order) as emitted by hdt-cpp / hdt-java. Exotic submission
   layouts are rejected with an error.
 - **Writing HDT is opt-in** (`sparq-hdt`'s `write` feature): `save(&graph, path)` emits the
-  same standard v1.0 layout. The path currently round-trips through a **temporary
-  N-Triples file** via the wrapped crate's builder (`Hdt::read_nt` + `Hdt::write`, behind
-  its `sophia` feature) — correct and interoperable, but it re-serialises + re-parses the
-  whole graph, so it is NOT free. A direct in-memory builder (no text round-trip) is queued
-  upstream (`sparq-hdt/UPSTREAM.md`). HDT carries a single default graph, so `save` ignores
-  named graphs.
+  same standard v1.0 layout, encoded straight from the graph's dictionary and triple ids.
+  hdt-java and hdt-cpp read these files. Of those saved by sparq 0.2.0 or older hdt-java refuses
+  all and hdt-cpp some: load such a file with sparq and save it again. The same graph always gives the same bytes. HDT
+  carries a single default graph, so `save` ignores named graphs.
 - **`load_dataset` is in-memory only.** Numeric/temporal filter caches are built on load
   in all in-memory paths; `into_compressed()` / `load_str_compressed()` trade a small
   per-scan decode for ~2.5× more triples per byte of RAM (browser target).

@@ -119,18 +119,18 @@ its own. There is no perf *case* for the upgrade.
 
 - the **triples-section scan** (`decode.rs`, levers H1–H2) — reads `bitmap_y/z` +
   `sequence_y/z` directly and walks SPO, skipping `TriplesBitmap::new`;
-- the **PFC dictionary decode** (H3–H4, H6) — block-sequential decode of the four PFC
-  sections, interning from borrowed `&str`, the four sections decoded concurrently on rayon;
+- the **PFC dictionary decode** (H3–H4) — block-sequential decode of the four PFC
+  sections, one after the other, interning from borrowed `&str` straight into the graph's
+  dictionary;
 - the **in-memory encoder** (`encode.rs`, sq-ashy) — builds FourSectDict PFC + BitmapTriples
   directly from sparq's dict+triples, no N-Triples round-trip.
 
 What it still **borrows** from the `hdt` crate is the **low-level byte readers/writers** of
 the container sections (`FourSectDict::read`, `DictSectPFC::compress`, `Sequence::read`,
-`Bitmap::read`, `TriplesBitmap::from_triples`, the `*::write` methods, `ControlInfo`,
-`Header`, the `containers::rdf` term types). These are stable, well-tested, on-disk-quirk-
-exact (the 3-vbyte PFC preamble, the deliberate vbyte off-by-one, CRC8/CRC32 layout). The
-`sophia` feature is only pulled on the **opt-in `write`** path (`hdt/sophia`); the read path
-is already sophia-free.
+`Bitmap::read`, the `*::write` methods, `ControlInfo`, `Header`, the `containers::rdf`
+term types). These are stable, well-tested, on-disk-quirk-
+exact (the 3-vbyte PFC preamble, the deliberate vbyte off-by-one, CRC8/CRC32 layout). Neither
+reading nor writing needs a feature of the crate.
 
 ### 2b. What a full roll-our-own (drop the `hdt` dep entirely) would buy
 

@@ -4,7 +4,7 @@
 //! ## The write path (direct in-memory encode — no N-Triples round-trip)
 //!
 //! [`save`] encodes the HDT sections DIRECTLY from sparq's in-memory dictionary +
-//! triple ids via [`crate::encode::write_hdt`] — the inverse of [`crate::decode`].
+//! triple ids via [`crate::encode::Archive`] — the inverse of [`crate::decode`].
 //! It builds the FourSectionDictionary (Plain Front Coding) and the BitmapTriples
 //! (SPO) from the data sparq already holds and writes them in the exact byte layout
 //! [`hdt::Hdt::write`] produces.
@@ -13,7 +13,7 @@
 //!
 //! The original path (bead sq-2te, the LOW/EASY route) round-tripped through a
 //! TEMPORARY N-Triples file: it rendered the whole graph as N-Triples text on disk,
-//! then re-parsed it through [`hdt::Hdt::read_nt`] (re-interning every term and
+//! then re-parsed it through `hdt::Hdt::read_nt` (re-interning every term and
 //! re-sorting the triples sparq already had) before serialising. That materialised
 //! the whole graph as text and re-did sparq's ingest work; the direct encoder skips
 //! both the temp file and the text parse. The upstream-backed reader
@@ -44,13 +44,16 @@ use std::path::Path;
 /// HDT carries a SINGLE default graph, so only the default graph's triples are
 /// written; any named graphs on `graph` are ignored (HDT has no place for them).
 ///
-/// Requires the `write` feature. Returns [`Error::Term`] for a graph containing an
-/// RDF 1.2 triple term, which standard HDT cannot represent.
+/// Requires the `write` feature. Returns [`Error::Term`] for a graph that standard HDT
+/// cannot represent: one with an RDF 1.2 triple term, or with the character U+0000 in a
+/// term. A file that is already at `path` then stays as it was.
 pub fn save(graph: &Graph, path: impl AsRef<Path>) -> Result<(), Error> {
+    // First of all, so that a graph that is refused does not cost an existing file.
+    let archive = crate::encode::Archive::encode(graph)?;
     let path = path.as_ref();
     let file = std::io::BufWriter::new(std::fs::File::create(path)?);
     let mut w = sparq_codec::Writer::new(file, sparq_codec::Codec::from_path(path))?;
-    crate::encode::write_hdt(graph, &mut w)?;
+    archive.write(&mut w)?;
     w.finish()?.flush()?;
     Ok(())
 }

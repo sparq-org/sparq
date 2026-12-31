@@ -1,0 +1,102 @@
+<http://example.org/book/0> <http://example.org/title> "Book 0"@en .
+<http://example.org/book/0> <http://example.org/pages> "0"^^<http://www.w3.org/2001/XMLSchema#integer> .
+<http://example.org/book/0> <http://example.org/title> "Buch „0“"@de .
+<http://example.org/book/0> <http://example.org/note> "\"0\"\\\n📖" .
+<http://example.org/book/1> <http://example.org/title> "Book 1"@en .
+<http://example.org/book/1> <http://example.org/pages> "7"^^<http://www.w3.org/2001/XMLSchema#integer> .
+<http://example.org/book/2> <http://example.org/title> "Book 2"@en .
+<http://example.org/book/2> <http://example.org/pages> "14"^^<http://www.w3.org/2001/XMLSchema#integer> .
+<http://example.org/book/3> <http://example.org/title> "Book 3"@en .
+<http://example.org/book/3> <http://example.org/pages> "21"^^<http://www.w3.org/2001/XMLSchema#integer> .
+<http://example.org/book/3> <http://example.org/title> "Buch „3“"@de .
+<http://example.org/book/4> <http://example.org/title> "Book 4"@en .
+<http://example.org/book/4> <http://example.org/pages> "28"^^<http://www.w3.org/2001/XMLSchema#integer> .
+<http://example.org/book/5> <http://example.org/title> "Book 5"@en .
+<http://example.org/book/5> <http://example.org/pages> "35"^^<http://www.w3.org/2001/XMLSchema#integer> .
+<http://example.org/book/5> <http://example.org/note> "\"1\"\\\n📖" .
+<http://example.org/book/6> <http://example.org/title> "Book 6"@en .
+<http://example.org/book/6> <http://example.org/pages> "42"^^<http://www.w3.org/2001/XMLSchema#integer> .
+<http://example.org/book/6> <http://example.org/title> "Buch „6“"@de .
+<http://example.org/book/7> <http://example.org/title> "Book 7"@en .
+<http://example.org/book/7> <http://example.org/pages> "49"^^<http://www.w3.org/2001/XMLSchema#integer> .
+<http://example.org/book/8> <http://example.org/title> "Book 8"@en .
+<http://example.org/book/8> <http://example.org/pages> "56"^^<http://www.w3.org/2001/XMLSchema#integer> .
+<http://example.org/book/9> <http://example.org/title> "Book 9"@en .
+<http://example.org/book/9> <http://example.org/pages> "63"^^<http://www.w3.org/2001/XMLSchema#integer> .
+<http://example.org/book/9> <http://example.org/title> "Buch „9“"@de .
+<http://example.org/book/10> <http://example.org/title> "Book 10"@en .
+<http://example.org/book/10> <http://example.org/pages> "70"^^<http://www.w3.org/2001/XMLSchema#integer> .
+<http://example.org/book/10> <http://example.org/note> "\"2\"\\\n📖" .
+<http://example.org/book/11> <http://example.org/title> "Book 11"@en .
+<http://example.org/book/11> <http://example.org/pages> "77"^^<http://www.w3.org/2001/XMLSchema#integer> .
+<http://example.org/book/12> <http://example.org/title> "Book 12"@en .
+<http://example.org/book/12> <http://example.org/pages> "84"^^<http://www.w3.org/2001/XMLSchema#integer> .
+<http://example.org/book/12> <http://example.org/title> "Buch „12“"@de .
+<http://example.org/book/13> <http://example.org/title> "Book 13"@en .
+<http://example.org/book/13> <http://example.org/pages> "1"^^<http://www.w3.org/2001/XMLSchema#integer> .
+<http://example.org/book/14> <http://example.org/title> "Book 14"@en .
+<http://example.org/book/14> <http://example.org/pages> "8"^^<http://www.w3.org/2001/XMLSchema#integer> .
+<http://example.org/book/15> <http://example.org/title> "Book 15"@en .
+<http://example.org/book/15> <http://example.org/pages> "15"^^<http://www.w3.org/2001/XMLSchema#integer> .
+<http://example.org/book/15> <http://example.org/title> "Buch „15“"@de .
+<http://example.org/book/15> <http://example.org/note> "\"3\"\\\n📖" .
+<http://example.org/book/16> <http://example.org/title> "Book 16"@en .
+<http://example.org/book/16> <http://example.org/pages> "22"^^<http://www.w3.org/2001/XMLSchema#integer> .
+<http://example.org/book/17> <http://example.org/title> "Book 17"@en .
+<http://example.org/book/17> <http://example.org/pages> "29"^^<http://www.w3.org/2001/XMLSchema#integer> .
+<http://example.org/book/18> <http://example.org/title> "Book 18"@en .
+<http://example.org/book/18> <http://example.org/pages> "36"^^<http://www.w3.org/2001/XMLSchema#integer> .
+<http://example.org/book/18> <http://example.org/title> "Buch „18“"@de .
+<http://example.org/book/19> <http://example.org/title> "Book 19"@en .
+<http://example.org/book/19> <http://example.org/pages> "43"^^<http://www.w3.org/2001/XMLSchema#integer> .
+<http://example.org/book/20> <http://example.org/title> "Book 20"@en .
+<http://example.org/book/20> <http://example.org/pages> "50"^^<http://www.w3.org/2001/XMLSchema#integer> .
+<http://example.org/book/20> <http://example.org/note> "\"4\"\\\n📖" .
+<http://example.org/book/21> <http://example.org/title> "Book 21"@en .
+<http://example.org/book/21> <http://example.org/pages> "57"^^<http://www.w3.org/2001/XMLSchema#integer> .
+<http://example.org/book/21> <http://example.org/title> "Buch „21“"@de .
+<http://example.org/book/22> <http://example.org/title> "Book 22"@en .
+<http://example.org/book/22> <http://example.org/pages> "64"^^<http://www.w3.org/2001/XMLSchema#integer> .
+<http://example.org/book/23> <http://example.org/title> "Book 23"@en .
+<http://example.org/book/23> <http://example.org/pages> "71"^^<http://www.w3.org/2001/XMLSchema#integer> .
+<http://example.org/book/24> <http://example.org/title> "Book 24"@en .
+<http://example.org/book/24> <http://example.org/pages> "78"^^<http://www.w3.org/2001/XMLSchema#integer> .
+<http://example.org/book/24> <http://example.org/title> "Buch „24“"@de .
+<http://example.org/book/25> <http://example.org/title> "Book 25"@en .
+<http://example.org/book/25> <http://example.org/pages> "85"^^<http://www.w3.org/2001/XMLSchema#integer> .
+<http://example.org/book/25> <http://example.org/note> "\"5\"\\\n📖" .
+<http://example.org/book/26> <http://example.org/title> "Book 26"@en .
+<http://example.org/book/26> <http://example.org/pages> "2"^^<http://www.w3.org/2001/XMLSchema#integer> .
+<http://example.org/book/27> <http://example.org/title> "Book 27"@en .
+<http://example.org/book/27> <http://example.org/pages> "9"^^<http://www.w3.org/2001/XMLSchema#integer> .
+<http://example.org/book/27> <http://example.org/title> "Buch „27“"@de .
+<http://example.org/book/28> <http://example.org/title> "Book 28"@en .
+<http://example.org/book/28> <http://example.org/pages> "16"^^<http://www.w3.org/2001/XMLSchema#integer> .
+<http://example.org/book/29> <http://example.org/title> "Book 29"@en .
+<http://example.org/book/29> <http://example.org/pages> "23"^^<http://www.w3.org/2001/XMLSchema#integer> .
+<http://example.org/book/30> <http://example.org/title> "Book 30"@en .
+<http://example.org/book/30> <http://example.org/pages> "30"^^<http://www.w3.org/2001/XMLSchema#integer> .
+<http://example.org/book/30> <http://example.org/title> "Buch „30“"@de .
+<http://example.org/book/30> <http://example.org/note> "\"6\"\\\n📖" .
+<http://example.org/book/31> <http://example.org/title> "Book 31"@en .
+<http://example.org/book/31> <http://example.org/pages> "37"^^<http://www.w3.org/2001/XMLSchema#integer> .
+<http://example.org/book/32> <http://example.org/title> "Book 32"@en .
+<http://example.org/book/32> <http://example.org/pages> "44"^^<http://www.w3.org/2001/XMLSchema#integer> .
+<http://example.org/book/33> <http://example.org/title> "Book 33"@en .
+<http://example.org/book/33> <http://example.org/pages> "51"^^<http://www.w3.org/2001/XMLSchema#integer> .
+<http://example.org/book/33> <http://example.org/title> "Buch „33“"@de .
+<http://example.org/book/34> <http://example.org/title> "Book 34"@en .
+<http://example.org/book/34> <http://example.org/pages> "58"^^<http://www.w3.org/2001/XMLSchema#integer> .
+<http://example.org/book/35> <http://example.org/title> "Book 35"@en .
+<http://example.org/book/35> <http://example.org/pages> "65"^^<http://www.w3.org/2001/XMLSchema#integer> .
+<http://example.org/book/35> <http://example.org/note> "\"7\"\\\n📖" .
+<http://example.org/book/36> <http://example.org/title> "Book 36"@en .
+<http://example.org/book/36> <http://example.org/pages> "72"^^<http://www.w3.org/2001/XMLSchema#integer> .
+<http://example.org/book/36> <http://example.org/title> "Buch „36“"@de .
+<http://example.org/book/37> <http://example.org/title> "Book 37"@en .
+<http://example.org/book/37> <http://example.org/pages> "79"^^<http://www.w3.org/2001/XMLSchema#integer> .
+<http://example.org/book/38> <http://example.org/title> "Book 38"@en .
+<http://example.org/book/38> <http://example.org/pages> "86"^^<http://www.w3.org/2001/XMLSchema#integer> .
+<http://example.org/book/39> <http://example.org/title> "Book 39"@en .
+<http://example.org/book/39> <http://example.org/pages> "3"^^<http://www.w3.org/2001/XMLSchema#integer> .
+<http://example.org/book/39> <http://example.org/title> "Buch „39“"@de .

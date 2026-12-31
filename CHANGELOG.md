@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- **HDT files that other programs can read.** hdt-java refused every file that
+  `sparq_hdt::save` and `sparq-cli` wrote, and hdt-cpp refused those with an empty section in
+  the dictionary, for example without a term that is both a subject and an object. Two lengths
+  in the file were wrong. Dictionary and triples are now written the way hdt-java writes them.
+  sparq still reads the older files; to use one with another program, load it and save it again.
+
 ## [0.2.1] - 2026-12-31
 
 0.2.0 was tagged, but its release build stopped, because the native Solid server did not
@@ -271,6 +279,15 @@ Only container images were published. Use 0.2.1.
   such as `@e` is an error, where it used to give Turtle that could not be loaded. Error
   messages differ and still name the line. (#3709)
 
+- **sparq-hdt:** loading an HDT file is faster, because each term goes into the graph's
+  dictionary once instead of twice. The ids stay the same. `StageTimings`, which only
+  benchmarks use, no longer has `dict_merge`. (#3517)
+
+- **sparq-hdt:** `save` (feature `write`) is many times faster. It no longer searches the
+  finished dictionary for every triple, nor builds an index that the file does not contain.
+  The same graph now always gives the same bytes; two properties used to change places at
+  random. The feature adds no dependency any more.
+
 ### Deprecated
 
 - **sparq-shacl:** `parse_scs` and `parse_scs_to_graph` (`scs::parse`,
@@ -429,6 +446,13 @@ Only container images were published. Use 0.2.1.
 - **sparq-fedclient:** a brTPF binding restricts the position its variable has in the
   pattern, whatever the variable is called, and `BrTpfSource::solutions` returns each match
   once. `encode_bindings_text` takes the pattern as its first argument.
+
+- HDT files (`sparq-hdt`): `header()` failed for the whole header as soon as one text in it
+  contained a quotation mark, a backslash or a line break; it now reads them. `save` wrote
+  the classes of the dataset and the formats of its parts as text, so that a search for
+  `void:Dataset` in the header found nothing; they are IRIs now, as hdt-cpp writes them.
+  `save` also emptied an existing file before it refused a graph that HDT can't hold; the
+  file now stays as it was.
 
 ### Merged changes
 

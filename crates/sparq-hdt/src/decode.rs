@@ -38,31 +38,24 @@
 //! off-by-one, CRC8/CRC32 layout — is handled identically. CRCs are still
 //! verified.
 //!
-//! ## Dictionary (H3 + H4 + H6)
+//! ## Dictionary (H3 + H4)
 //!
 //! Each PFC section is decoded **block-sequentially into one reusable buffer**
 //! (`decode_section`): front-coding is inherently sequential, so we walk a whole
 //! block once — `O(N)` total — instead of the upstream per-id `extract`, which
 //! re-walks each block from its start (`O(N · block_size)`) and allocates a fresh
 //! `String` per id. Each decoded term is interned into the sparq `Dict` from a
-//! borrowed `&str` view of that buffer (H4), so the only allocation per distinct
-//! term is the dict's own `Box<str>` (unavoidable — that is its storage); the
-//! intermediate owned `String` per id is gone.
+//! borrowed `&str` view of that buffer (H4); the intermediate owned `String` per id
+//! is gone.
 //!
-//! sq-s506 (lever H6): a `FourSectDict` holds four INDEPENDENT PFC blobs
-//! (shared / subjects / objects / predicates). Decoding+interning is purely CPU after
-//! the (sequential) read, and the four sections share no state, so we decode all four
-//! **concurrently on the rayon pool** — each into its OWN partial `Dict` (front-coding
-//! within a section stays sequential; only the four sections run in parallel) — then
-//! merge the partials into the final dict via [`Dict::merge_remap`] in the FIXED
-//! section order (shared, subjects, objects, predicates). Because `merge_remap` walks a
-//! partial's term arena in first-seen (= id) order and re-interns into the target, and
-//! the target is fed the four partials in that exact order, the final dict's term arena
-//! — and therefore every assigned sparq `Id` and every downstream byte — is BIT-FOR-BIT
-//! identical to the old sequential `decode_section`-into-one-dict path. CRITICAL: the
-//! `shared` section feeds BOTH the subject (S) and object (O) id spaces; merging it
-//! FIRST (before subjects/objects) reproduces HDT's mandated id layout (shared ids
-//! first, then section-local ids), so an HDT id resolves to the same sparq `Id` whether
+//! The four sections go one after the other straight into the final `Dict`, in the
+//! order shared, subjects, objects, predicates. Finding out whether a term is new
+//! is most of the work, and it needs that one dictionary. Decoding the sections at
+//! the same time into a dictionary each (lever H6) therefore only added a second
+//! pass over every term, and took longer on several threads than this takes on one.
+//!
+//! The `shared` section feeds BOTH the subject (S) and object (O) id spaces: each of
+//! its terms is interned once, and an HDT id resolves to the same sparq `Id` whether
 //! it is referenced as S or O.
 
 #[cfg(feature = "load-filter")]
@@ -72,7 +65,7 @@ use hdt::containers::{ControlInfo, ControlType, Sequence};
 use hdt::dict_sect_pfc::DictSectPFC;
 use hdt::four_sect_dict::FourSectDict;
 use hdt::header::Header;
-use sparq_core::dict::{is_inline, Dict, Id};
+use sparq_core::dict::{Dict, Id};
 use sparq_core::Graph;
 use std::io::{BufRead, Read};
 
@@ -336,51 +329,37 @@ fn strlen(data: &[u8], offset: usize) -> usize {
     p - offset
 }
 
-/// Decodes EVERY string in a PFC section once, block-sequentially, into a FRESH
-/// partial [`Dict`], returning that partial dict plus a per-HDT-id vector of the
-/// term's PARTIAL-LOCAL sparq [`Id`] in id order (id 1 first). Reuses a single `buf`
+/// The most strings that `sect` can hold, to reserve memory for.
+///
+/// sq-tzwa (OOM-DoS hardening): `sect.num_strings` is a VByte read straight from an
+/// attacker-controlled `.hdt` file and is parsed INDEPENDENTLY of `packed_data`'s length by
+/// upstream `DictSectPFC::read` (num_strings and packed_length are separate VBytes whose CRC8
+/// does not relate them). A hostile section can therefore declare `num_strings = 2^60` with a
+/// tiny `packed_data`, and reserving that many entries would abort the process before the
+/// decode loop ever touches `packed_data`. Every string occupies AT LEAST its 1-byte null
+/// terminator there, so a section holds no more than `packed_data.len()` strings. This caps
+/// only the RESERVATION: the decode loop still honours `num_strings`, and an over-stated count
+/// fails closed when the bytes are exhausted. Mirrors sq-f5jh's bounded-read discipline in
+/// sparq-core (`read_str_bounded` / `load_pred_stats`).
+fn most_strings(sect: &DictSectPFC) -> usize {
+    sect.num_strings.min(sect.packed_data.len())
+}
+
+/// Decodes EVERY string in a PFC section once, block-sequentially, into `dict`, returning
+/// the term's sparq [`Id`] for each HDT id in order (id 1 first). Reuses a single `buf`
 /// across the whole section — the structural win of H3+H4 over the upstream per-id
 /// `extract` (which re-walks each block and allocates a fresh `String` per id).
-///
-/// sq-s506 (H6): decoding into a SELF-CONTAINED partial dict (rather than a
-/// shared `&mut Dict`) is what lets the four sections run concurrently — they touch no
-/// shared state. The caller merges the partials into the final dict in the fixed
-/// section order via [`Dict::merge_remap`] and composes the returned local ids with
-/// that merge's remap, reproducing the sequential id assignment exactly (see the module
-/// docs). The returned local ids may be INLINE ids (e.g. canonical small `xsd:integer`
-/// literals, which are never stored in the partial arena); the caller passes those
-/// through `merge_remap` unchanged.
 ///
 /// PFC layout (per block of `block_size` strings): the first string of the block
 /// is stored whole and null-terminated; each later string is
 /// `vbyte(common_prefix_len) ++ suffix_bytes ++ 0x00`. Block `b` starts at byte
 /// offset `sequence.get(b)`.
-fn decode_section(sect: &DictSectPFC) -> Result<(Dict, Vec<Id>), Error> {
+fn decode_section(dict: &mut Dict, sect: &DictSectPFC) -> Result<Vec<Id>, Error> {
     let data: &[u8] = &sect.packed_data;
     let n = sect.num_strings;
     let block_size = sect.block_size.max(1);
     let mut buf: Vec<u8> = Vec::with_capacity(64);
-    // sq-s506: pre-size the partial dict from the known section term count
-    // (`sect.num_strings`) so its term arena + lookup table are reserved up front instead of
-    // repeatedly growing/rehashing while we intern. Some terms collapse to INLINE ids (never
-    // stored in the arena), so `n` is an UPPER bound — `with_capacity` only reserves, it does
-    // not over-allocate the stored set.
-    //
-    // sq-tzwa (OOM-DoS hardening): `sect.num_strings` is a VByte read straight from
-    // an attacker-controlled `.hdt` file and is parsed INDEPENDENTLY of `packed_data`'s length
-    // by upstream `DictSectPFC::read` (num_strings and packed_length are separate VBytes whose
-    // CRC8 does not relate them). A hostile section can therefore declare `num_strings = 2^60`
-    // with a tiny `packed_data`, turning the unbounded `Dict::with_capacity(n)` /
-    // `Vec::with_capacity(n)` below into a multi-exabyte allocation → an OOM abort (DoS) BEFORE
-    // the decode loop ever touches `packed_data`. Cap the reservation against the bytes that
-    // actually exist: every decoded string occupies AT LEAST its 1-byte null terminator in
-    // `packed_data`, so a section can hold no more than `packed_data.len()` strings. This caps
-    // only the RESERVATION (the loop still honours `n` and a genuinely over-stated count fails
-    // closed when the lone bytes are exhausted). Mirrors sq-f5jh's bounded-read discipline in
-    // sparq-core (`read_str_bounded` / `load_pred_stats`).
-    let cap = n.min(data.len());
-    let mut dict = Dict::with_capacity(cap);
-    let mut out: Vec<Id> = Vec::with_capacity(cap);
+    let mut out: Vec<Id> = Vec::with_capacity(most_strings(sect));
 
     let mut produced = 0usize;
     let num_blocks = n.div_ceil(block_size);
@@ -391,7 +370,7 @@ fn decode_section(sect: &DictSectPFC) -> Result<(Dict, Vec<Id>), Error> {
         buf.clear();
         buf.extend_from_slice(&data[pos..pos + slen]);
         pos += slen + 1; // skip the null terminator
-        out.push(intern_buf(&mut dict, &buf)?);
+        out.push(intern_buf(dict, &buf)?);
         produced += 1;
         if produced == n {
             break;
@@ -405,31 +384,14 @@ fn decode_section(sect: &DictSectPFC) -> Result<(Dict, Vec<Id>), Error> {
             buf.truncate(delta);
             buf.extend_from_slice(&data[pos..pos + slen]);
             pos += slen + 1;
-            out.push(intern_buf(&mut dict, &buf)?);
+            out.push(intern_buf(dict, &buf)?);
         }
         produced += in_block;
         if produced >= n {
             break;
         }
     }
-    Ok((dict, out))
-}
-
-/// Merges a section's partial dict into the final `dict` (in the caller's fixed
-/// section order) and rewrites its per-HDT-id local ids to FINAL sparq ids in place.
-///
-/// sq-s506: `merge_remap` walks `partial`'s term arena in first-seen (= id)
-/// order and re-interns each into `dict`, so calling it on the four partials in section
-/// order reproduces the sequential single-dict interning byte-for-byte. The remap it
-/// returns is indexed by the partial's NON-inline ids; inline local ids (which never
-/// entered the arena) are global and pass through unchanged.
-fn merge_section(dict: &mut Dict, partial: &Dict, local_ids: &mut [Id]) {
-    let remap = dict.merge_remap(partial);
-    for id in local_ids.iter_mut() {
-        if !is_inline(*id) {
-            *id = remap[(*id - 1) as usize];
-        }
-    }
+    Ok(out)
 }
 
 /// Interns one decoded term, given as raw (front-coded-reconstructed) UTF-8 bytes.
@@ -450,153 +412,38 @@ struct DictDecode {
     subj_only: Vec<Id>,
     obj_only: Vec<Id>,
     pred: Vec<Id>,
-}
-
-/// sq-7ge0: a [`decode_section`] that also returns its own wall-clock. Used by
-/// the timed decode path so each PFC section's decode is measured INSIDE its (possibly
-/// rayon) worker; the production path calls plain [`decode_section`] and times nothing.
-fn decode_section_timed(sect: &DictSectPFC) -> Result<(Dict, Vec<Id>, std::time::Duration), Error> {
-    let t = std::time::Instant::now();
-    let (dict, ids) = decode_section(sect)?;
-    Ok((dict, ids, t.elapsed()))
+    /// How long the shared, subject, object and predicate sections took to decode.
+    walls: [std::time::Duration; 4],
 }
 
 /// Decodes a `FourSectDict` into one sparq `Dict` plus per-section id vectors.
 ///
-/// sq-s506 (lever H6): the four INDEPENDENT PFC blobs are decoded
-/// CONCURRENTLY on the rayon pool (or straight-line via the single-thread fast path when the
-/// pool has `<= 1` thread), each into its OWN partial dict (no shared state),
-/// then merged into the final dict in the FIXED section order (shared, subjects, objects,
-/// predicates). `merge_remap` re-interns each partial's terms in arena (= first-seen)
-/// order, so feeding the partials in this order reproduces the old sequential single-dict
-/// interning BIT-FOR-BIT — and, in particular, the `shared` section is merged FIRST so
-/// its terms keep the lowest ids and an HDT id resolves to the same sparq Id whether it
-/// is referenced as a subject or as an object.
-///
-/// sq-7ge0: when `sect_timings` is `Some`, also records each PFC section's
-/// decode wall and the merge wall there (the finer split; measurement-only — `None` runs
-/// the identical decode and times nothing).
-fn decode_dict(
-    dict_hdt: &FourSectDict,
-    mut sect_timings: Option<&mut DictSectionTimings>,
-) -> Result<DictDecode, Error> {
-    let (sh, su, ob, pr) = (
-        &dict_hdt.shared,
-        &dict_hdt.subjects,
-        &dict_hdt.objects,
-        &dict_hdt.predicates,
-    );
-    let want_timings = sect_timings.is_some();
-    // sq-s506: when the rayon pool is effectively single-threaded
-    // (`current_num_threads() <= 1`, e.g. `RAYON_NUM_THREADS=1`) the two nested `join`s buy
-    // no parallelism — only join/closure overhead — so decode the four sections straight-line
-    // instead. The rayon path is kept for genuinely multi-threaded pools. BOTH paths decode
-    // the SAME four sections into their OWN partial dicts and feed them to the identical
-    // section-order merge below, so the id layout is bit-for-bit identical either way (guarded
-    // by the `parallel_matches_sequential_reference` / `shared_section_so_id_layout` tests).
-    // sq-7ge0: each section decode yields its own wall (zeroed when the caller
-    // didn't ask for timings, so production still times nothing). The `decode_section_timed`
-    // closure runs the IDENTICAL decode plus one `Instant::now()` pair; in the rayon path
-    // each runs inside its worker so the four walls correctly OVERLAP.
-    type SectOut = (Dict, Vec<Id>, std::time::Duration);
-    let decode_one = |sect: &DictSectPFC| -> Result<SectOut, Error> {
-        if want_timings {
-            decode_section_timed(sect)
-        } else {
-            let (d, ids) = decode_section(sect)?;
-            Ok((d, ids, std::time::Duration::ZERO))
-        }
+/// The sections go into the dictionary in the FIXED order shared, subjects, objects,
+/// predicates, so the same file always gives the same ids.
+fn decode_dict(dict_hdt: &FourSectDict) -> Result<DictDecode, Error> {
+    let FourSectDict {
+        shared,
+        subjects,
+        predicates,
+        objects,
+    } = dict_hdt;
+    let most = [shared, subjects, objects, predicates].map(most_strings);
+    let mut dict = Dict::with_capacity(most.iter().sum());
+    let mut decode = |sect| {
+        let start = std::time::Instant::now();
+        decode_section(&mut dict, sect).map(|ids| (ids, start.elapsed()))
     };
-    let (
-        shared_partial,
-        mut shared,
-        dur_shared,
-        subj_partial,
-        mut subj_only,
-        dur_subjects,
-        obj_partial,
-        mut obj_only,
-        dur_objects,
-        pred_partial,
-        mut pred,
-        dur_predicates,
-    ) = if rayon::current_num_threads() <= 1 {
-        // Single-threaded fast path: no join overhead, same section order.
-        let (shared_partial, shared, dur_shared) = decode_one(sh)?;
-        let (subj_partial, subj_only, dur_subjects) = decode_one(su)?;
-        let (obj_partial, obj_only, dur_objects) = decode_one(ob)?;
-        let (pred_partial, pred, dur_predicates) = decode_one(pr)?;
-        (
-            shared_partial,
-            shared,
-            dur_shared,
-            subj_partial,
-            subj_only,
-            dur_subjects,
-            obj_partial,
-            obj_only,
-            dur_objects,
-            pred_partial,
-            pred,
-            dur_predicates,
-        )
-    } else {
-        // Two nested `join`s fan the four CPU-bound section decodes across the pool; each
-        // returns its `Result<(Dict, Vec<Id>, Duration), Error>` so any malformed section is
-        // surfaced (handled with `?` below), never swallowed.
-        let ((shared_res, subj_res), (obj_res, pred_res)) = rayon::join(
-            || rayon::join(|| decode_one(sh), || decode_one(su)),
-            || rayon::join(|| decode_one(ob), || decode_one(pr)),
-        );
-        let (shared_partial, shared, dur_shared) = shared_res?;
-        let (subj_partial, subj_only, dur_subjects) = subj_res?;
-        let (obj_partial, obj_only, dur_objects) = obj_res?;
-        let (pred_partial, pred, dur_predicates) = pred_res?;
-        (
-            shared_partial,
-            shared,
-            dur_shared,
-            subj_partial,
-            subj_only,
-            dur_subjects,
-            obj_partial,
-            obj_only,
-            dur_objects,
-            pred_partial,
-            pred,
-            dur_predicates,
-        )
-    };
-    debug_assert_eq!(shared.len(), dict_hdt.shared.num_strings);
-    debug_assert_eq!(subj_only.len(), dict_hdt.subjects.num_strings);
-    debug_assert_eq!(obj_only.len(), dict_hdt.objects.num_strings);
-    debug_assert_eq!(pred.len(), dict_hdt.predicates.num_strings);
-
-    // Merge the partials into the final dict IN SECTION ORDER (shared, subjects, objects,
-    // predicates) — identical to the sequential decode's interning order — and rewrite
-    // each section's local ids to final ids.
-    // sq-7ge0: the merge wall is the remainder of the `dict` stage not spent in
-    // the (possibly concurrent) section decodes; time it only when asked.
-    let t_merge = want_timings.then(std::time::Instant::now);
-    let mut dict = Dict::new();
-    merge_section(&mut dict, &shared_partial, &mut shared);
-    merge_section(&mut dict, &subj_partial, &mut subj_only);
-    merge_section(&mut dict, &obj_partial, &mut obj_only);
-    merge_section(&mut dict, &pred_partial, &mut pred);
-    if let Some(t) = sect_timings.as_mut() {
-        t.shared = dur_shared;
-        t.subjects = dur_subjects;
-        t.objects = dur_objects;
-        t.predicates = dur_predicates;
-        // `t_merge` is `Some` here (set under the same `want_timings`).
-        t.merge = t_merge.map(|m| m.elapsed()).unwrap_or_default();
-    }
+    let (shared, shared_wall) = decode(shared)?;
+    let (subj_only, subjects_wall) = decode(subjects)?;
+    let (obj_only, objects_wall) = decode(objects)?;
+    let (pred, predicates_wall) = decode(predicates)?;
     Ok(DictDecode {
         dict,
         shared,
         subj_only,
         obj_only,
         pred,
+        walls: [shared_wall, subjects_wall, objects_wall, predicates_wall],
     })
 }
 
@@ -616,9 +463,8 @@ fn decode_dict(
 /// sections as one `dict` blob):
 ///
 ///  * the `dict` stage is broken into its four PFC-section decodes (`dict_shared`,
-///    `dict_subjects`, `dict_objects`, `dict_predicates` — each the wall of one
-///    `decode_section`, so in the multi-threaded pool these OVERLAP and need not sum to
-///    `dict`) plus the section-order `merge` (`dict_merge`);
+///    `dict_subjects`, `dict_objects`, `dict_predicates`), which run one after the other;
+///    the rest of `dict` is reading and checking the header and the sections;
 ///  * the `scan` stage is broken into the triples-section bitmap/sequence READ
 ///    (`scan_read`) and the SPO id-translation adjacency WALK (`scan_walk`).
 ///
@@ -627,7 +473,7 @@ fn decode_dict(
 /// `build` stay the coarse totals (back-compat with existing bench rows).
 #[derive(Debug, Clone, Copy, Default)]
 pub struct StageTimings {
-    /// Dictionary decode (control info + header + four-section PFC decode/intern + merge).
+    /// Dictionary decode (control info + header + four-section PFC decode/intern).
     pub dict: std::time::Duration,
     /// Triple/id scan: triples-section read + the SPO id-translation walk.
     pub scan: std::time::Duration,
@@ -636,8 +482,6 @@ pub struct StageTimings {
 
     // --- sq-7ge0 finer split (measurement-only; same decode path) ---
     /// PFC decode+intern wall of the `shared` section (one `decode_section` call).
-    /// In the multi-threaded pool the four section decodes run concurrently, so these
-    /// four per-section walls OVERLAP each other and need not sum to `dict`.
     pub dict_shared: std::time::Duration,
     /// PFC decode+intern wall of the `subjects` (subject-only) section.
     pub dict_subjects: std::time::Duration,
@@ -645,30 +489,12 @@ pub struct StageTimings {
     pub dict_objects: std::time::Duration,
     /// PFC decode+intern wall of the `predicates` section.
     pub dict_predicates: std::time::Duration,
-    /// Section-order merge of the four partial dicts into the final dict + the
-    /// per-section local-id remap (the four `merge_section` calls). This runs single
-    /// threaded after the (possibly concurrent) section decodes join.
-    pub dict_merge: std::time::Duration,
     /// Triples-section READ: triples control info + the two raw bitmaps + the two
     /// CRC-validated sequences (`bitmap_y`/`bitmap_z`/`sequence_y`/`sequence_z`).
     pub scan_read: std::time::Duration,
     /// SPO id-translation adjacency WALK: the sequential loop that maps each HDT
     /// (subject, predicate, object) id triad to sparq ids and pushes the `[Id; 3]`.
     pub scan_walk: std::time::Duration,
-}
-
-/// sq-7ge0: per-PFC-section decode walls + the merge wall, captured by
-/// [`decode_dict`] when (and only when) the caller asks for finer timings. Each section
-/// wall is the elapsed of that section's lone [`decode_section`] call (timed inside the
-/// rayon worker in the parallel path, so the four overlap there); `merge` is the four
-/// [`merge_section`] calls. Folded into [`StageTimings`] by [`decode_reader_with`].
-#[derive(Debug, Clone, Copy, Default)]
-struct DictSectionTimings {
-    shared: std::time::Duration,
-    subjects: std::time::Duration,
-    objects: std::time::Duration,
-    predicates: std::time::Duration,
-    merge: std::time::Duration,
 }
 
 /// Receives translated SPO ids during the one-shot adjacency walk. The generic
@@ -865,33 +691,32 @@ where
 
     // Four-section dictionary: reuse the upstream reader (keeps packed PFC bytes +
     // the offset sequence and validates every section's CRC), then decode + intern
-    // ourselves (the four PFC sections concurrently — see `decode_dict`).
+    // ourselves (see `decode_dict`).
     let dict_hdt: FourSectDict = FourSectDict::read(&mut reader)
         .map_err(hdt::hdt::Error::from)?
         .validate()
         .map_err(hdt::hdt::Error::from)?;
 
     let n_shared = dict_hdt.shared.num_strings;
-    // sq-7ge0: ask `decode_dict_impl` for per-PFC-section walls only when the
-    // caller wants finer timings; production passes `None` straight through (times nothing).
-    let mut sect_timings = timings.is_some().then(DictSectionTimings::default);
     let DictDecode {
         dict,
         shared: shared_ids,
         subj_only: subj_only_ids,
         obj_only: obj_only_ids,
         pred: pred_ids,
-    } = decode_dict(&dict_hdt, sect_timings.as_mut())?;
+        walls,
+    } = decode_dict(&dict_hdt)?;
 
     // Stage (a) dict decode done; stage (b) triple/id scan begins.
     let t_scan = std::time::Instant::now();
-    if let (Some(t), Some(s)) = (timings.as_mut(), sect_timings) {
+    if let Some(t) = timings.as_mut() {
         t.dict = t_scan.duration_since(t_dict);
-        t.dict_shared = s.shared;
-        t.dict_subjects = s.subjects;
-        t.dict_objects = s.objects;
-        t.dict_predicates = s.predicates;
-        t.dict_merge = s.merge;
+        [
+            t.dict_shared,
+            t.dict_subjects,
+            t.dict_objects,
+            t.dict_predicates,
+        ] = walls;
     }
 
     // Map an HDT subject/object id (1-based, shared section first) to its sparq Id.
@@ -986,16 +811,13 @@ where
 
 #[cfg(test)]
 mod tests {
-    //! sq-s506 (H6) decode-equivalence + shared-section id-layout tests.
+    //! Decode-equivalence + shared-section id-layout tests.
     //!
-    //! These guard the one thing the parallel-decode refactor could silently break: the
-    //! HDT id layout. The `shared` section feeds BOTH the S and O id spaces and must keep
-    //! the LOWEST ids; subject-only / object-only terms must get ids OFFSET past the
-    //! shared block. If the parallel merge ever stopped merging `shared` first (or merged
-    //! a section out of order), a SHARED term would resolve to different sparq ids as S vs
-    //! O and every triple would mis-resolve — so we assert that invariant directly, plus a
-    //! full triple-for-triple equivalence against an independent SEQUENTIAL reference
-    //! decode of the same archive.
+    //! The `shared` section feeds BOTH the S and O id spaces and gets the LOWEST ids;
+    //! subject-only / object-only terms get ids OFFSET past the shared block. If a SHARED
+    //! term resolved to different sparq ids as S vs O, every triple with it would be wrong —
+    //! so we assert that invariant directly, plus that every term and triple has the id that
+    //! a reference decode gives it.
     use super::*;
     use std::collections::BTreeSet;
     use std::path::{Path, PathBuf};
@@ -1025,17 +847,15 @@ mod tests {
         }
     }
 
-    /// An INDEPENDENT, deliberately simple SEQUENTIAL reference: decode the four PFC
-    /// sections one-after-another into a SINGLE shared dict (the pre-sq-s506 algorithm),
-    /// reproducing the id layout the format mandates. Cross-checks that the parallel
-    /// `decode_dict` / `graph_from_reader` assigns the identical sparq ids.
+    /// A second way to the same ids: decode a section into a dictionary of its own, then
+    /// merge that into the shared one. Cross-checks the ids that `decode_dict` /
+    /// `graph_from_reader` assign.
     fn seq_ref_section(dict: &mut Dict, sect: &DictSectPFC, out: &mut Vec<Id>) {
-        // Decode the section in isolation, then `merge_remap` it into the shared dict —
-        // strictly serially and one section at a time.
-        let (partial, mut local) = decode_section(sect).expect("reference decode");
+        let mut partial = Dict::new();
+        let mut local = decode_section(&mut partial, sect).expect("reference decode");
         let remap = dict.merge_remap(&partial);
         for id in local.iter_mut() {
-            if !is_inline(*id) {
+            if !sparq_core::dict::is_inline(*id) {
                 *id = remap[(*id - 1) as usize];
             }
         }
@@ -1066,7 +886,7 @@ mod tests {
 
     /// The shared-section S/O offset invariant — the one thing this refactor could break.
     ///
-    /// Decode the dictionary via the (parallel) `decode_dict` and assert, against the
+    /// Decode the dictionary via `decode_dict` and assert, against the
     /// upstream reader as ground truth, that:
     ///  * the SHARED block is laid out FIRST — every shared HDT id `k` maps (via the S id
     ///    space) to the SAME sparq id as it does via the O id space, and that sparq id is
@@ -1087,7 +907,7 @@ mod tests {
             "fixture must exercise an offset section"
         );
 
-        let dd = decode_dict(&dict_hdt, None).expect("parallel dict decode");
+        let dd = decode_dict(&dict_hdt).expect("dict decode");
 
         // The S-view map and the O-view map BOTH start with the shared block.
         let map_s = |id: usize| {
@@ -1159,28 +979,51 @@ mod tests {
         }
     }
 
-    /// Full equivalence: the parallel `graph_from_reader` must produce the identical
-    /// resolved-triple set as the independent sequential reference decode — a single
-    /// shared-section offset bug would change which terms triples resolve to and fail here.
+    /// Full equivalence: `graph_from_reader` must give every term and triple the same ids as
+    /// the reference decode. A wrong shared-section offset or another order of the sections
+    /// would change them and fail here.
     #[test]
-    fn parallel_matches_sequential_reference() {
+    fn graph_from_reader_gives_the_ids_of_the_reference() {
         let Some(bytes) = fixture_bytes() else { return };
 
-        let parallel = graph_from_reader(std::io::Cursor::new(&bytes)).expect("parallel decode");
-        let sequential = seq_ref_graph(&bytes).expect("sequential reference decode");
+        let graph = graph_from_reader(std::io::Cursor::new(&bytes)).expect("decode");
+        let reference = seq_ref_graph(&bytes).expect("reference decode");
 
-        assert_eq!(parallel.len(), sequential.len(), "triple counts must match");
-        assert_eq!(
-            term_triple_set(&parallel),
-            term_triple_set(&sequential),
-            "parallel and sequential decode must resolve to the identical triple set"
-        );
+        let terms = |g: &Graph| -> Vec<String> {
+            let ids = 1..=g.dict().len() as Id;
+            ids.map(|id| g.dict().term(id).to_string()).collect()
+        };
+        assert_eq!(terms(&graph), terms(&reference));
+        assert!(graph.iter_ids().eq(reference.iter_ids()));
+    }
+
+    /// The ids of a small dictionary, written out: the sections follow each other, a term
+    /// that comes up again keeps its id, and small integers need no entry.
+    #[test]
+    fn a_term_keeps_its_id_across_the_sections() {
+        let section = |terms: &[&str]| DictSectPFC::compress(&terms.iter().copied().collect(), 2);
+        let decoded = decode_dict(&FourSectDict {
+            shared: section(&["_:b", "http://example.org/both"]),
+            subjects: section(&["http://example.org/label", "http://example.org/s"]),
+            predicates: section(&["http://example.org/label", "http://example.org/p"]),
+            objects: section(&[
+                "\"7\"^^<http://www.w3.org/2001/XMLSchema#integer>",
+                "\"x\"@EN",
+                "\"x\"@en",
+            ]),
+        })
+        .unwrap();
+        assert_eq!(decoded.shared, [1, 2]);
+        assert_eq!(decoded.subj_only, [3, 4]);
+        assert_eq!(decoded.obj_only, [sparq_core::dict::INLINE_BASE + 7, 5, 5]);
+        assert_eq!(decoded.pred, [3, 6]);
+        assert_eq!(decoded.dict.len(), 6);
     }
 
     /// sq-7ge0: the finer `StageTimings` split is measurement-only and must
     /// (a) leave the decoded graph byte-identical to the untimed path, and (b) be internally
     /// consistent — the two `scan` sub-stages sum EXACTLY to `scan` (consecutive spans of one
-    /// clock), the per-section dict walls + merge are each within the `dict` total, and the
+    /// clock), the per-section dict walls together are within the `dict` total, and the
     /// finer fields populate (non-trivially, for a fixture that exercises every section).
     #[test]
     fn finer_stage_split_is_consistent_and_decode_unchanged() {
@@ -1210,21 +1053,13 @@ mod tests {
             "scan_read + scan_walk must equal the coarse scan total exactly"
         );
 
-        // Each PFC-section decode wall and the merge wall are sub-spans of the `dict` stage,
-        // so none can exceed the coarse `dict` total.
-        for (label, d) in [
-            ("dict_shared", st.dict_shared),
-            ("dict_subjects", st.dict_subjects),
-            ("dict_objects", st.dict_objects),
-            ("dict_predicates", st.dict_predicates),
-            ("dict_merge", st.dict_merge),
-        ] {
-            assert!(
-                d <= st.dict,
-                "{label} ({d:?}) must not exceed the dict total ({:?})",
-                st.dict
-            );
-        }
+        // The PFC sections are decoded one after the other within the `dict` stage.
+        let sections = st.dict_shared + st.dict_subjects + st.dict_objects + st.dict_predicates;
+        assert!(
+            sections <= st.dict,
+            "the sections ({sections:?}) must not take longer than the dict total ({:?})",
+            st.dict
+        );
 
         // The coarse stages span enough work to register on any real clock; assert the
         // timing hooks fired at the stage level. We deliberately do NOT assert magnitudes on
@@ -1248,8 +1083,7 @@ mod tests {
 
     /// Sequential reference decoder: the dict half done serially (shared, subjects,
     /// objects, predicates into one dict), with the production triples walk re-derived
-    /// here so it is a fully independent oracle (it shares no code with the parallel path
-    /// beyond the byte-level section readers).
+    /// here (it shares no code with the production path beyond the section readers).
     fn seq_ref_graph(bytes: &[u8]) -> Result<Graph, Error> {
         let mut r = std::io::Cursor::new(bytes);
         ControlInfo::read(&mut r).map_err(hdt::hdt::Error::from)?;
@@ -1356,6 +1190,123 @@ mod tests {
         assert_eq!((val, span), (300, buf.len() - 2));
     }
 
+    #[test]
+    fn a_vbyte_gives_its_value_and_its_bytes_and_leaves_the_rest() {
+        for n in [0, 1, 127, 128, 300, 16_383, 16_384, 1 << 62, usize::MAX] {
+            let bytes = encode_vbyte_off_by_one(n);
+            let mut stream = bytes.clone();
+            stream.push(0xAA);
+            let mut reader = stream.as_slice();
+            assert_eq!(read_vbyte(&mut reader).unwrap(), (n, bytes));
+            assert_eq!(reader, [0xAA], "{n}");
+        }
+    }
+
+    #[test]
+    fn a_vbyte_that_no_usize_can_hold_is_an_error() {
+        let read = |mut bytes: &[u8]| read_vbyte(&mut bytes);
+        // The most bytes that a number can take, here with zeros at the high end.
+        let longest = usize::BITS as usize / 7 + 1;
+        let mut padded = vec![0; longest];
+        padded[0] = 5;
+        padded[longest - 1] = 0x80;
+        assert_eq!(read(&padded).unwrap(), (5, padded.clone()));
+        // One byte more, and as many bytes with too high a value.
+        padded.insert(1, 0);
+        let too_high = [vec![0x7f; longest - 1], vec![0xff]].concat();
+        for bytes in [padded, too_high] {
+            let error = read(&bytes).unwrap_err().to_string();
+            assert!(error.contains("does not fit into usize"), "{error}");
+        }
+        assert!(read(&[1, 2]).is_err(), "the last byte is missing");
+    }
+
+    #[test]
+    fn strlen_counts_to_the_next_zero_or_to_the_end() {
+        let data = b"ab\0\0cde";
+        let lengths: Vec<usize> = (0..=data.len()).map(|at| strlen(data, at)).collect();
+        assert_eq!(lengths, [2, 1, 0, 0, 3, 2, 1, 0]);
+    }
+
+    /// A bitmap section as the format describes it, for bits given one by one.
+    fn bitmap_section(bits: &[bool]) -> Vec<u8> {
+        let mut section = vec![1];
+        section.extend(encode_vbyte_off_by_one(bits.len()));
+        section.push(crc::Crc::<u8>::new(&crc::CRC_8_SMBUS).checksum(&section));
+        let mut body = vec![0u8; bits.len().div_ceil(8)];
+        for (i, _) in bits.iter().enumerate().filter(|(_, bit)| **bit) {
+            body[i / 8] |= 1 << (i % 8);
+        }
+        section.extend(&body);
+        let checksum = crc::Crc::<u32>::new(&crc::CRC_32_ISCSI).checksum(&body);
+        section.extend(checksum.to_le_bytes());
+        section
+    }
+
+    #[test]
+    fn a_bitmap_of_any_length_gives_every_bit_and_leaves_the_rest() {
+        for length in 0..=200 {
+            // No period that a shift by a byte or a word could hide.
+            let bits: Vec<bool> = (0..length).map(|i: usize| i * i % 11 < 5).collect();
+            let mut stream = bitmap_section(&bits);
+            stream.push(0xAA);
+            let mut reader = stream.as_slice();
+            let bitmap = read_bitmap_words(&mut reader).unwrap();
+            assert_eq!(reader, [0xAA], "{length} bits");
+            let read: Vec<bool> = (0..length).map(|i| bitmap.bit(i)).collect();
+            assert_eq!(read, bits, "{length} bits");
+        }
+    }
+
+    #[test]
+    fn a_damaged_bitmap_is_an_error_that_says_what_is_wrong() {
+        let bits: Vec<bool> = (0..100).map(|i| i % 3 == 0).collect();
+        let section = bitmap_section(&bits);
+        let message = |at: usize| {
+            let mut damaged = section.clone();
+            damaged[at] ^= 2;
+            match read_bitmap_words(&mut damaged.as_slice()) {
+                Ok(_) => panic!("byte {at} was changed and nobody noticed"),
+                Err(error) => error.to_string(),
+            }
+        };
+        // Type, length, CRC8, 8 bytes in a whole word, 5 more, CRC32.
+        assert_eq!(section.len(), 1 + 1 + 1 + 8 + 5 + 4);
+        assert!(message(0).contains("unsupported HDT bitmap type 3"));
+        for at in 1..3 {
+            assert!(message(at).contains("bitmap CRC8"), "byte {at}");
+        }
+        for at in 3..section.len() {
+            assert!(message(at).contains("bitmap CRC32"), "byte {at}");
+        }
+    }
+
+    /// Every size of the last block, for several block sizes, against the terms themselves.
+    #[test]
+    fn a_dictionary_section_gives_its_terms_in_order() {
+        // Prefixes of every length up to more than one vbyte, and terms without one.
+        let mut terms: BTreeSet<String> = (0..12)
+            .map(|i| format!("http://example.org/{}", "deep/".repeat(i * 3)))
+            .collect();
+        terms.extend((0..12).map(|i| format!("\"{i}\"@en")));
+        terms.extend((0..12).map(|i| format!("_:b{i}")));
+        let terms: Vec<&str> = terms.iter().map(String::as_str).collect();
+        for block_size in [1, 2, 3, 8, 16, 64] {
+            for count in 0..=terms.len() {
+                let section =
+                    DictSectPFC::compress(&terms[..count].iter().copied().collect(), block_size);
+                assert_eq!(most_strings(&section), count);
+                let mut dict = Dict::new();
+                let ids = decode_section(&mut dict, &section).unwrap();
+                let decoded: Vec<String> =
+                    ids.iter().map(|&id| dict.term(id).to_string()).collect();
+                let expected: Vec<String> =
+                    terms[..count].iter().map(|t| rendered_term(t)).collect();
+                assert_eq!(decoded, expected, "{count} terms in blocks of {block_size}");
+            }
+        }
+    }
+
     // ───────────────────── sq-tzwa OOM-DoS hardening oracles ─────────────────────
     //
     // CORRUPTION ORACLE for the unbounded pre-allocation guards. Each test crafts a section /
@@ -1407,11 +1358,11 @@ mod tests {
         );
     }
 
-    /// Site 1 (`decode_section`): a `DictSectPFC` whose `num_strings` is enormous but whose
-    /// `packed_data` is a single byte. The old `Dict::with_capacity(num_strings)` /
-    /// `Vec::with_capacity(num_strings)` would attempt a multi-exabyte reservation before the
-    /// decode loop ran; the `n.min(packed_data.len())` cap holds the reservation at 1 and the
-    /// decode fails closed on the empty (null-only) term — never an OOM-abort.
+    /// Site 1 (`decode_dict` and `decode_section`): a `DictSectPFC` whose `num_strings` is
+    /// enormous but whose `packed_data` is a single byte. Reserving `num_strings` entries would
+    /// attempt a multi-exabyte allocation before the decode loop ran; `most_strings` holds the
+    /// reservation at 1 and the decode fails closed on the empty (null-only) term — never an
+    /// OOM-abort.
     #[test]
     fn decode_section_rejects_huge_num_strings_without_oom() {
         // `Sequence` / `DictSectPFC` are imported at module scope (via `super::*`). A single
@@ -1427,8 +1378,16 @@ mod tests {
             sequence,
             packed_data: std::sync::Arc::<[u8]>::from(vec![0u8]),
         };
+        assert_eq!(most_strings(&sect), 1);
+        let empty = || DictSectPFC::compress(&BTreeSet::new(), 8);
+        let dict_hdt = FourSectDict {
+            shared: sect,
+            subjects: empty(),
+            predicates: empty(),
+            objects: empty(),
+        };
         assert!(
-            decode_section(&sect).is_err(),
+            decode_dict(&dict_hdt).is_err(),
             "a dictionary section declaring 2^60 strings with 1 byte of packed data must be a \
              clean Err, never an OOM-abort or a 2^60-capacity reservation"
         );
