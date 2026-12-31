@@ -31,6 +31,7 @@
 
 use std::hint::black_box;
 use xpath::{
+    adjust_date_to_timezone, adjust_datetime_to_timezone, adjust_time_to_timezone,
     cast_double_to_integer, compare_double_float_eq, compare_double_float_ge,
     compare_double_float_gt, compare_double_float_le, compare_double_float_lt,
     compare_double_int_eq, compare_double_int_ge, compare_double_int_gt, compare_double_int_le,
@@ -39,13 +40,28 @@ use xpath::{
     compare_float_int_eq, compare_float_int_ge, compare_float_int_gt, compare_float_int_le,
     compare_float_int_lt, compare_int_double_eq, compare_int_double_ge, compare_int_double_gt,
     compare_int_double_le, compare_int_double_lt, compare_int_float_eq, compare_int_float_ge,
-    compare_int_float_gt, compare_int_float_le, compare_int_float_lt, contains,
-    datetime_from_components, datetime_less_than, day_from_datetime, duration_divide_by_duration,
-    duration_from_microseconds, ends_with, hours_from_datetime, max_int_partial, max_int_seq,
-    min_int_partial, min_int_seq, minutes_from_datetime, month_from_datetime, numeric_divide_int,
-    numeric_divide_int_as_double, round_double, seconds_from_datetime, starts_with,
-    string_length, substring, XsdDouble, XsdFloat, XsdYearMonthDuration, year_from_datetime,
-    ym_duration_divide_by_duration,
+    compare_int_float_gt, compare_int_float_le, compare_int_float_lt, contains, date_add_duration,
+    date_add_ym_duration, date_equal, date_from_components_with_tz, date_ge, date_greater_than,
+    date_le, date_less_than, date_subtract_duration, date_subtract_ym_duration,
+    datetime_add_duration, datetime_add_ym_duration, datetime_difference, datetime_equal,
+    datetime_from_components, datetime_from_components_with_tz, datetime_ge,
+    datetime_greater_than, datetime_le, datetime_less_than, datetime_subtract_duration,
+    datetime_subtract_ym_duration, datetime_timezone_offset, datetime_to_epoch_microseconds,
+    day_from_date, day_from_datetime, duration_add, duration_divide, duration_divide_by_duration,
+    duration_equal, duration_from_microseconds, duration_ge, duration_greater_than, duration_le,
+    duration_less_than, duration_multiply, duration_negate, duration_subtract,
+    duration_to_microseconds, ends_with, gyear_equal, hours_from_datetime, hours_from_time,
+    max_int_partial, max_int_seq, microseconds_from_datetime, microseconds_from_time,
+    min_int_partial, min_int_seq, minutes_from_datetime, minutes_from_time, month_from_date,
+    month_from_datetime, numeric_divide_int, numeric_divide_int_as_double, round_double,
+    seconds_from_datetime, seconds_from_time, starts_with, string_length, substring,
+    subtract_dates, subtract_times, time_add_duration, time_equal, time_from_microseconds_with_tz,
+    time_ge, time_greater_than, time_le, time_less_than, time_subtract_duration,
+    timezone_from_date, timezone_from_datetime, timezone_from_time, XsdDouble, XsdFloat, XsdGYear,
+    XsdYearMonthDuration, year_from_date, year_from_datetime, ym_duration_add, ym_duration_divide,
+    ym_duration_divide_by_duration, ym_duration_equal, ym_duration_ge, ym_duration_greater_than,
+    ym_duration_le, ym_duration_less_than, ym_duration_multiply, ym_duration_negate,
+    ym_duration_subtract,
 };
 
 unconstrained fn witness<T>(value: T) -> T {
@@ -2275,9 +2291,9 @@ fn differential_oracle_max() {
     assert(max_partial5 == 9223372036854775807);
 }
 
-/// The ratio of two durations, which is not cut to an integer (sq-3x7dl.9).
-/// sparq-engine has no arithmetic on durations. Oracle: SPARQL double division of the
-/// two lengths in microseconds, bit-cross-checked against native f64.
+/// The ratio of two durations, which is not cut to an integer (sq-3x7dl.9). SPARQL returns
+/// a decimal, noir_XPath a double. Oracle: SPARQL double division of the two lengths in
+/// microseconds, bit-cross-checked against native f64 and compared with that decimal.
 #[test]
 fn differential_oracle_day_time_duration_ratio() {
     // PT1H / PT40M -> 1.5
@@ -2294,9 +2310,9 @@ fn differential_oracle_day_time_duration_ratio() {
     assert(duration_divide_by_duration(duration_from_microseconds(input(0)), duration_from_microseconds(input(3600000000))).to_bits() == 0x0000000000000000 as u64);
 }
 
-/// The ratio of two durations, which is not cut to an integer (sq-3x7dl.9).
-/// sparq-engine has no arithmetic on durations. Oracle: SPARQL double division of the
-/// two lengths in months, bit-cross-checked against native f64.
+/// The ratio of two durations, which is not cut to an integer (sq-3x7dl.9). SPARQL returns
+/// a decimal, noir_XPath a double. Oracle: SPARQL double division of the two lengths in
+/// months, bit-cross-checked against native f64 and compared with that decimal.
 #[test]
 fn differential_oracle_year_month_duration_ratio() {
     // P3Y / P2Y -> 1.5
@@ -2311,4 +2327,1969 @@ fn differential_oracle_year_month_duration_ratio() {
     assert(ym_duration_divide_by_duration(XsdYearMonthDuration::new(input(0)), XsdYearMonthDuration::new(input(12))).to_bits() == 0x0000000000000000 as u64);
 }
 
-// Coverage: 959 live assertions (0 commented out).
+/// xs:dateTime with a time zone: its parts, order and difference.
+#[test]
+fn differential_oracle_datetime() {
+    let a0 = datetime_from_components_with_tz(input(2024), input(1), input(1), input(1), input(30), input(0), input(0), input(330));
+    let b0 = datetime_from_components_with_tz(input(2023), input(12), input(31), input(15), input(0), input(0), input(0), input(-300));
+    // YEAR("2024-01-01T01:30:00+05:30"^^xsd:dateTime) -> "2024"^^xsd:integer
+    let datetime_0 = year_from_datetime(a0);
+    assert(datetime_0 == 2024);
+    // MONTH("2024-01-01T01:30:00+05:30"^^xsd:dateTime) -> "1"^^xsd:integer
+    let datetime_1 = month_from_datetime(a0);
+    assert(datetime_1 == 1);
+    // DAY("2024-01-01T01:30:00+05:30"^^xsd:dateTime) -> "1"^^xsd:integer
+    let datetime_2 = day_from_datetime(a0);
+    assert(datetime_2 == 1);
+    // HOURS("2024-01-01T01:30:00+05:30"^^xsd:dateTime) -> "1"^^xsd:integer
+    let datetime_3 = hours_from_datetime(a0);
+    assert(datetime_3 == 1);
+    // MINUTES("2024-01-01T01:30:00+05:30"^^xsd:dateTime) -> "30"^^xsd:integer
+    let datetime_4 = minutes_from_datetime(a0);
+    assert(datetime_4 == 30);
+    // SECONDS("2024-01-01T01:30:00+05:30"^^xsd:dateTime) * 1000000 -> "0"^^xsd:decimal
+    let datetime_5 = seconds_from_datetime(a0) as u32 * 1000000 + microseconds_from_datetime(a0);
+    assert(datetime_5 == 0);
+    // TIMEZONE("2024-01-01T01:30:00+05:30"^^xsd:dateTime) -> "PT5H30M"^^xsd:dayTimeDuration
+    let datetime_6 = timezone_from_datetime(a0);
+    assert(duration_to_microseconds(datetime_6) == 19800000000);
+    // "2024-01-01T01:30:00+05:30"^^xsd:dateTime = "2023-12-31T15:00:00-05:00"^^xsd:dateTime -> "true"^^xsd:boolean
+    let datetime_7 = datetime_equal(a0, b0);
+    assert(datetime_7 == true);
+    // "2024-01-01T01:30:00+05:30"^^xsd:dateTime < "2023-12-31T15:00:00-05:00"^^xsd:dateTime -> "false"^^xsd:boolean
+    let datetime_8 = datetime_less_than(a0, b0);
+    assert(datetime_8 == false);
+    // "2024-01-01T01:30:00+05:30"^^xsd:dateTime > "2023-12-31T15:00:00-05:00"^^xsd:dateTime -> "false"^^xsd:boolean
+    let datetime_9 = datetime_greater_than(a0, b0);
+    assert(datetime_9 == false);
+    // "2024-01-01T01:30:00+05:30"^^xsd:dateTime <= "2023-12-31T15:00:00-05:00"^^xsd:dateTime -> "true"^^xsd:boolean
+    let datetime_10 = datetime_le(a0, b0);
+    assert(datetime_10 == true);
+    // "2024-01-01T01:30:00+05:30"^^xsd:dateTime >= "2023-12-31T15:00:00-05:00"^^xsd:dateTime -> "true"^^xsd:boolean
+    let datetime_11 = datetime_ge(a0, b0);
+    assert(datetime_11 == true);
+    // "2024-01-01T01:30:00+05:30"^^xsd:dateTime - "2023-12-31T15:00:00-05:00"^^xsd:dateTime -> "PT0S"^^xsd:dayTimeDuration
+    let datetime_12 = datetime_difference(a0, b0);
+    assert(duration_to_microseconds(datetime_12) == 0);
+    // YEAR("2023-12-31T15:00:00-05:00"^^xsd:dateTime) -> "2023"^^xsd:integer
+    let datetime_13 = year_from_datetime(b0);
+    assert(datetime_13 == 2023);
+    // MONTH("2023-12-31T15:00:00-05:00"^^xsd:dateTime) -> "12"^^xsd:integer
+    let datetime_14 = month_from_datetime(b0);
+    assert(datetime_14 == 12);
+    // DAY("2023-12-31T15:00:00-05:00"^^xsd:dateTime) -> "31"^^xsd:integer
+    let datetime_15 = day_from_datetime(b0);
+    assert(datetime_15 == 31);
+    // HOURS("2023-12-31T15:00:00-05:00"^^xsd:dateTime) -> "15"^^xsd:integer
+    let datetime_16 = hours_from_datetime(b0);
+    assert(datetime_16 == 15);
+    // MINUTES("2023-12-31T15:00:00-05:00"^^xsd:dateTime) -> "0"^^xsd:integer
+    let datetime_17 = minutes_from_datetime(b0);
+    assert(datetime_17 == 0);
+    // SECONDS("2023-12-31T15:00:00-05:00"^^xsd:dateTime) * 1000000 -> "0"^^xsd:decimal
+    let datetime_18 = seconds_from_datetime(b0) as u32 * 1000000 + microseconds_from_datetime(b0);
+    assert(datetime_18 == 0);
+    // TIMEZONE("2023-12-31T15:00:00-05:00"^^xsd:dateTime) -> "-PT5H"^^xsd:dayTimeDuration
+    let datetime_19 = timezone_from_datetime(b0);
+    assert(duration_to_microseconds(datetime_19) == -18000000000);
+    // "2023-12-31T15:00:00-05:00"^^xsd:dateTime = "2024-01-01T01:30:00+05:30"^^xsd:dateTime -> "true"^^xsd:boolean
+    let datetime_20 = datetime_equal(b0, a0);
+    assert(datetime_20 == true);
+    // "2023-12-31T15:00:00-05:00"^^xsd:dateTime < "2024-01-01T01:30:00+05:30"^^xsd:dateTime -> "false"^^xsd:boolean
+    let datetime_21 = datetime_less_than(b0, a0);
+    assert(datetime_21 == false);
+    // "2023-12-31T15:00:00-05:00"^^xsd:dateTime > "2024-01-01T01:30:00+05:30"^^xsd:dateTime -> "false"^^xsd:boolean
+    let datetime_22 = datetime_greater_than(b0, a0);
+    assert(datetime_22 == false);
+    // "2023-12-31T15:00:00-05:00"^^xsd:dateTime <= "2024-01-01T01:30:00+05:30"^^xsd:dateTime -> "true"^^xsd:boolean
+    let datetime_23 = datetime_le(b0, a0);
+    assert(datetime_23 == true);
+    // "2023-12-31T15:00:00-05:00"^^xsd:dateTime >= "2024-01-01T01:30:00+05:30"^^xsd:dateTime -> "true"^^xsd:boolean
+    let datetime_24 = datetime_ge(b0, a0);
+    assert(datetime_24 == true);
+    // "2023-12-31T15:00:00-05:00"^^xsd:dateTime - "2024-01-01T01:30:00+05:30"^^xsd:dateTime -> "PT0S"^^xsd:dayTimeDuration
+    let datetime_25 = datetime_difference(b0, a0);
+    assert(duration_to_microseconds(datetime_25) == 0);
+    let a1 = datetime_from_components_with_tz(input(2024), input(6), input(15), input(9), input(0), input(0), input(0), input(600));
+    let b1 = datetime_from_components_with_tz(input(2024), input(6), input(15), input(0), input(0), input(0), input(1), input(0));
+    // YEAR("2024-06-15T09:00:00+10:00"^^xsd:dateTime) -> "2024"^^xsd:integer
+    let datetime_26 = year_from_datetime(a1);
+    assert(datetime_26 == 2024);
+    // MONTH("2024-06-15T09:00:00+10:00"^^xsd:dateTime) -> "6"^^xsd:integer
+    let datetime_27 = month_from_datetime(a1);
+    assert(datetime_27 == 6);
+    // DAY("2024-06-15T09:00:00+10:00"^^xsd:dateTime) -> "15"^^xsd:integer
+    let datetime_28 = day_from_datetime(a1);
+    assert(datetime_28 == 15);
+    // HOURS("2024-06-15T09:00:00+10:00"^^xsd:dateTime) -> "9"^^xsd:integer
+    let datetime_29 = hours_from_datetime(a1);
+    assert(datetime_29 == 9);
+    // MINUTES("2024-06-15T09:00:00+10:00"^^xsd:dateTime) -> "0"^^xsd:integer
+    let datetime_30 = minutes_from_datetime(a1);
+    assert(datetime_30 == 0);
+    // SECONDS("2024-06-15T09:00:00+10:00"^^xsd:dateTime) * 1000000 -> "0"^^xsd:decimal
+    let datetime_31 = seconds_from_datetime(a1) as u32 * 1000000 + microseconds_from_datetime(a1);
+    assert(datetime_31 == 0);
+    // TIMEZONE("2024-06-15T09:00:00+10:00"^^xsd:dateTime) -> "PT10H"^^xsd:dayTimeDuration
+    let datetime_32 = timezone_from_datetime(a1);
+    assert(duration_to_microseconds(datetime_32) == 36000000000);
+    // "2024-06-15T09:00:00+10:00"^^xsd:dateTime = "2024-06-15T00:00:00.000001Z"^^xsd:dateTime -> "false"^^xsd:boolean
+    let datetime_33 = datetime_equal(a1, b1);
+    assert(datetime_33 == false);
+    // "2024-06-15T09:00:00+10:00"^^xsd:dateTime < "2024-06-15T00:00:00.000001Z"^^xsd:dateTime -> "true"^^xsd:boolean
+    let datetime_34 = datetime_less_than(a1, b1);
+    assert(datetime_34 == true);
+    // "2024-06-15T09:00:00+10:00"^^xsd:dateTime > "2024-06-15T00:00:00.000001Z"^^xsd:dateTime -> "false"^^xsd:boolean
+    let datetime_35 = datetime_greater_than(a1, b1);
+    assert(datetime_35 == false);
+    // "2024-06-15T09:00:00+10:00"^^xsd:dateTime <= "2024-06-15T00:00:00.000001Z"^^xsd:dateTime -> "true"^^xsd:boolean
+    let datetime_36 = datetime_le(a1, b1);
+    assert(datetime_36 == true);
+    // "2024-06-15T09:00:00+10:00"^^xsd:dateTime >= "2024-06-15T00:00:00.000001Z"^^xsd:dateTime -> "false"^^xsd:boolean
+    let datetime_37 = datetime_ge(a1, b1);
+    assert(datetime_37 == false);
+    // "2024-06-15T09:00:00+10:00"^^xsd:dateTime - "2024-06-15T00:00:00.000001Z"^^xsd:dateTime -> "-PT1H0.000001S"^^xsd:dayTimeDuration
+    let datetime_38 = datetime_difference(a1, b1);
+    assert(duration_to_microseconds(datetime_38) == -3600000001);
+    // YEAR("2024-06-15T00:00:00.000001Z"^^xsd:dateTime) -> "2024"^^xsd:integer
+    let datetime_39 = year_from_datetime(b1);
+    assert(datetime_39 == 2024);
+    // MONTH("2024-06-15T00:00:00.000001Z"^^xsd:dateTime) -> "6"^^xsd:integer
+    let datetime_40 = month_from_datetime(b1);
+    assert(datetime_40 == 6);
+    // DAY("2024-06-15T00:00:00.000001Z"^^xsd:dateTime) -> "15"^^xsd:integer
+    let datetime_41 = day_from_datetime(b1);
+    assert(datetime_41 == 15);
+    // HOURS("2024-06-15T00:00:00.000001Z"^^xsd:dateTime) -> "0"^^xsd:integer
+    let datetime_42 = hours_from_datetime(b1);
+    assert(datetime_42 == 0);
+    // MINUTES("2024-06-15T00:00:00.000001Z"^^xsd:dateTime) -> "0"^^xsd:integer
+    let datetime_43 = minutes_from_datetime(b1);
+    assert(datetime_43 == 0);
+    // SECONDS("2024-06-15T00:00:00.000001Z"^^xsd:dateTime) * 1000000 -> "1.0"^^xsd:decimal
+    let datetime_44 = seconds_from_datetime(b1) as u32 * 1000000 + microseconds_from_datetime(b1);
+    assert(datetime_44 == 1);
+    // TIMEZONE("2024-06-15T00:00:00.000001Z"^^xsd:dateTime) -> "PT0S"^^xsd:dayTimeDuration
+    let datetime_45 = timezone_from_datetime(b1);
+    assert(duration_to_microseconds(datetime_45) == 0);
+    // "2024-06-15T00:00:00.000001Z"^^xsd:dateTime = "2024-06-15T09:00:00+10:00"^^xsd:dateTime -> "false"^^xsd:boolean
+    let datetime_46 = datetime_equal(b1, a1);
+    assert(datetime_46 == false);
+    // "2024-06-15T00:00:00.000001Z"^^xsd:dateTime < "2024-06-15T09:00:00+10:00"^^xsd:dateTime -> "false"^^xsd:boolean
+    let datetime_47 = datetime_less_than(b1, a1);
+    assert(datetime_47 == false);
+    // "2024-06-15T00:00:00.000001Z"^^xsd:dateTime > "2024-06-15T09:00:00+10:00"^^xsd:dateTime -> "true"^^xsd:boolean
+    let datetime_48 = datetime_greater_than(b1, a1);
+    assert(datetime_48 == true);
+    // "2024-06-15T00:00:00.000001Z"^^xsd:dateTime <= "2024-06-15T09:00:00+10:00"^^xsd:dateTime -> "false"^^xsd:boolean
+    let datetime_49 = datetime_le(b1, a1);
+    assert(datetime_49 == false);
+    // "2024-06-15T00:00:00.000001Z"^^xsd:dateTime >= "2024-06-15T09:00:00+10:00"^^xsd:dateTime -> "true"^^xsd:boolean
+    let datetime_50 = datetime_ge(b1, a1);
+    assert(datetime_50 == true);
+    // "2024-06-15T00:00:00.000001Z"^^xsd:dateTime - "2024-06-15T09:00:00+10:00"^^xsd:dateTime -> "PT1H0.000001S"^^xsd:dayTimeDuration
+    let datetime_51 = datetime_difference(b1, a1);
+    assert(duration_to_microseconds(datetime_51) == 3600000001);
+    let a2 = datetime_from_components_with_tz(input(1970), input(1), input(1), input(0), input(0), input(0), input(0), input(60));
+    let b2 = datetime_from_components_with_tz(input(1969), input(12), input(31), input(23), input(0), input(0), input(1), input(0));
+    // YEAR("1970-01-01T00:00:00+01:00"^^xsd:dateTime) -> "1970"^^xsd:integer
+    let datetime_52 = year_from_datetime(a2);
+    assert(datetime_52 == 1970);
+    // MONTH("1970-01-01T00:00:00+01:00"^^xsd:dateTime) -> "1"^^xsd:integer
+    let datetime_53 = month_from_datetime(a2);
+    assert(datetime_53 == 1);
+    // DAY("1970-01-01T00:00:00+01:00"^^xsd:dateTime) -> "1"^^xsd:integer
+    let datetime_54 = day_from_datetime(a2);
+    assert(datetime_54 == 1);
+    // HOURS("1970-01-01T00:00:00+01:00"^^xsd:dateTime) -> "0"^^xsd:integer
+    let datetime_55 = hours_from_datetime(a2);
+    assert(datetime_55 == 0);
+    // MINUTES("1970-01-01T00:00:00+01:00"^^xsd:dateTime) -> "0"^^xsd:integer
+    let datetime_56 = minutes_from_datetime(a2);
+    assert(datetime_56 == 0);
+    // SECONDS("1970-01-01T00:00:00+01:00"^^xsd:dateTime) * 1000000 -> "0"^^xsd:decimal
+    let datetime_57 = seconds_from_datetime(a2) as u32 * 1000000 + microseconds_from_datetime(a2);
+    assert(datetime_57 == 0);
+    // TIMEZONE("1970-01-01T00:00:00+01:00"^^xsd:dateTime) -> "PT1H"^^xsd:dayTimeDuration
+    let datetime_58 = timezone_from_datetime(a2);
+    assert(duration_to_microseconds(datetime_58) == 3600000000);
+    // "1970-01-01T00:00:00+01:00"^^xsd:dateTime = "1969-12-31T23:00:00.000001Z"^^xsd:dateTime -> "false"^^xsd:boolean
+    let datetime_59 = datetime_equal(a2, b2);
+    assert(datetime_59 == false);
+    // "1970-01-01T00:00:00+01:00"^^xsd:dateTime < "1969-12-31T23:00:00.000001Z"^^xsd:dateTime -> "true"^^xsd:boolean
+    let datetime_60 = datetime_less_than(a2, b2);
+    assert(datetime_60 == true);
+    // "1970-01-01T00:00:00+01:00"^^xsd:dateTime > "1969-12-31T23:00:00.000001Z"^^xsd:dateTime -> "false"^^xsd:boolean
+    let datetime_61 = datetime_greater_than(a2, b2);
+    assert(datetime_61 == false);
+    // "1970-01-01T00:00:00+01:00"^^xsd:dateTime <= "1969-12-31T23:00:00.000001Z"^^xsd:dateTime -> "true"^^xsd:boolean
+    let datetime_62 = datetime_le(a2, b2);
+    assert(datetime_62 == true);
+    // "1970-01-01T00:00:00+01:00"^^xsd:dateTime >= "1969-12-31T23:00:00.000001Z"^^xsd:dateTime -> "false"^^xsd:boolean
+    let datetime_63 = datetime_ge(a2, b2);
+    assert(datetime_63 == false);
+    // "1970-01-01T00:00:00+01:00"^^xsd:dateTime - "1969-12-31T23:00:00.000001Z"^^xsd:dateTime -> "-PT0.000001S"^^xsd:dayTimeDuration
+    let datetime_64 = datetime_difference(a2, b2);
+    assert(duration_to_microseconds(datetime_64) == -1);
+    // YEAR("1969-12-31T23:00:00.000001Z"^^xsd:dateTime) -> "1969"^^xsd:integer
+    let datetime_65 = year_from_datetime(b2);
+    assert(datetime_65 == 1969);
+    // MONTH("1969-12-31T23:00:00.000001Z"^^xsd:dateTime) -> "12"^^xsd:integer
+    let datetime_66 = month_from_datetime(b2);
+    assert(datetime_66 == 12);
+    // DAY("1969-12-31T23:00:00.000001Z"^^xsd:dateTime) -> "31"^^xsd:integer
+    let datetime_67 = day_from_datetime(b2);
+    assert(datetime_67 == 31);
+    // HOURS("1969-12-31T23:00:00.000001Z"^^xsd:dateTime) -> "23"^^xsd:integer
+    let datetime_68 = hours_from_datetime(b2);
+    assert(datetime_68 == 23);
+    // MINUTES("1969-12-31T23:00:00.000001Z"^^xsd:dateTime) -> "0"^^xsd:integer
+    let datetime_69 = minutes_from_datetime(b2);
+    assert(datetime_69 == 0);
+    // SECONDS("1969-12-31T23:00:00.000001Z"^^xsd:dateTime) * 1000000 -> "1.0"^^xsd:decimal
+    let datetime_70 = seconds_from_datetime(b2) as u32 * 1000000 + microseconds_from_datetime(b2);
+    assert(datetime_70 == 1);
+    // TIMEZONE("1969-12-31T23:00:00.000001Z"^^xsd:dateTime) -> "PT0S"^^xsd:dayTimeDuration
+    let datetime_71 = timezone_from_datetime(b2);
+    assert(duration_to_microseconds(datetime_71) == 0);
+    // "1969-12-31T23:00:00.000001Z"^^xsd:dateTime = "1970-01-01T00:00:00+01:00"^^xsd:dateTime -> "false"^^xsd:boolean
+    let datetime_72 = datetime_equal(b2, a2);
+    assert(datetime_72 == false);
+    // "1969-12-31T23:00:00.000001Z"^^xsd:dateTime < "1970-01-01T00:00:00+01:00"^^xsd:dateTime -> "false"^^xsd:boolean
+    let datetime_73 = datetime_less_than(b2, a2);
+    assert(datetime_73 == false);
+    // "1969-12-31T23:00:00.000001Z"^^xsd:dateTime > "1970-01-01T00:00:00+01:00"^^xsd:dateTime -> "true"^^xsd:boolean
+    let datetime_74 = datetime_greater_than(b2, a2);
+    assert(datetime_74 == true);
+    // "1969-12-31T23:00:00.000001Z"^^xsd:dateTime <= "1970-01-01T00:00:00+01:00"^^xsd:dateTime -> "false"^^xsd:boolean
+    let datetime_75 = datetime_le(b2, a2);
+    assert(datetime_75 == false);
+    // "1969-12-31T23:00:00.000001Z"^^xsd:dateTime >= "1970-01-01T00:00:00+01:00"^^xsd:dateTime -> "true"^^xsd:boolean
+    let datetime_76 = datetime_ge(b2, a2);
+    assert(datetime_76 == true);
+    // "1969-12-31T23:00:00.000001Z"^^xsd:dateTime - "1970-01-01T00:00:00+01:00"^^xsd:dateTime -> "PT0.000001S"^^xsd:dayTimeDuration
+    let datetime_77 = datetime_difference(b2, a2);
+    assert(duration_to_microseconds(datetime_77) == 1);
+    let a3 = datetime_from_components_with_tz(input(2000), input(2), input(29), input(23), input(59), input(59), input(999999), input(840));
+    let b3 = datetime_from_components_with_tz(input(1900), input(3), input(1), input(0), input(0), input(0), input(0), input(-840));
+    // YEAR("2000-02-29T23:59:59.999999+14:00"^^xsd:dateTime) -> "2000"^^xsd:integer
+    let datetime_78 = year_from_datetime(a3);
+    assert(datetime_78 == 2000);
+    // MONTH("2000-02-29T23:59:59.999999+14:00"^^xsd:dateTime) -> "2"^^xsd:integer
+    let datetime_79 = month_from_datetime(a3);
+    assert(datetime_79 == 2);
+    // DAY("2000-02-29T23:59:59.999999+14:00"^^xsd:dateTime) -> "29"^^xsd:integer
+    let datetime_80 = day_from_datetime(a3);
+    assert(datetime_80 == 29);
+    // HOURS("2000-02-29T23:59:59.999999+14:00"^^xsd:dateTime) -> "23"^^xsd:integer
+    let datetime_81 = hours_from_datetime(a3);
+    assert(datetime_81 == 23);
+    // MINUTES("2000-02-29T23:59:59.999999+14:00"^^xsd:dateTime) -> "59"^^xsd:integer
+    let datetime_82 = minutes_from_datetime(a3);
+    assert(datetime_82 == 59);
+    // SECONDS("2000-02-29T23:59:59.999999+14:00"^^xsd:dateTime) * 1000000 -> "59999999.0"^^xsd:decimal
+    let datetime_83 = seconds_from_datetime(a3) as u32 * 1000000 + microseconds_from_datetime(a3);
+    assert(datetime_83 == 59999999);
+    // TIMEZONE("2000-02-29T23:59:59.999999+14:00"^^xsd:dateTime) -> "PT14H"^^xsd:dayTimeDuration
+    let datetime_84 = timezone_from_datetime(a3);
+    assert(duration_to_microseconds(datetime_84) == 50400000000);
+    // "2000-02-29T23:59:59.999999+14:00"^^xsd:dateTime = "1900-03-01T00:00:00-14:00"^^xsd:dateTime -> "false"^^xsd:boolean
+    let datetime_85 = datetime_equal(a3, b3);
+    assert(datetime_85 == false);
+    // "2000-02-29T23:59:59.999999+14:00"^^xsd:dateTime < "1900-03-01T00:00:00-14:00"^^xsd:dateTime -> "false"^^xsd:boolean
+    let datetime_86 = datetime_less_than(a3, b3);
+    assert(datetime_86 == false);
+    // "2000-02-29T23:59:59.999999+14:00"^^xsd:dateTime > "1900-03-01T00:00:00-14:00"^^xsd:dateTime -> "true"^^xsd:boolean
+    let datetime_87 = datetime_greater_than(a3, b3);
+    assert(datetime_87 == true);
+    // "2000-02-29T23:59:59.999999+14:00"^^xsd:dateTime <= "1900-03-01T00:00:00-14:00"^^xsd:dateTime -> "false"^^xsd:boolean
+    let datetime_88 = datetime_le(a3, b3);
+    assert(datetime_88 == false);
+    // "2000-02-29T23:59:59.999999+14:00"^^xsd:dateTime >= "1900-03-01T00:00:00-14:00"^^xsd:dateTime -> "true"^^xsd:boolean
+    let datetime_89 = datetime_ge(a3, b3);
+    assert(datetime_89 == true);
+    // "2000-02-29T23:59:59.999999+14:00"^^xsd:dateTime - "1900-03-01T00:00:00-14:00"^^xsd:dateTime -> "P36523DT19H59M59.999999S"^^xsd:dayTimeDuration
+    let datetime_90 = datetime_difference(a3, b3);
+    assert(duration_to_microseconds(datetime_90) == 3155659199999999);
+    // YEAR("1900-03-01T00:00:00-14:00"^^xsd:dateTime) -> "1900"^^xsd:integer
+    let datetime_91 = year_from_datetime(b3);
+    assert(datetime_91 == 1900);
+    // MONTH("1900-03-01T00:00:00-14:00"^^xsd:dateTime) -> "3"^^xsd:integer
+    let datetime_92 = month_from_datetime(b3);
+    assert(datetime_92 == 3);
+    // DAY("1900-03-01T00:00:00-14:00"^^xsd:dateTime) -> "1"^^xsd:integer
+    let datetime_93 = day_from_datetime(b3);
+    assert(datetime_93 == 1);
+    // HOURS("1900-03-01T00:00:00-14:00"^^xsd:dateTime) -> "0"^^xsd:integer
+    let datetime_94 = hours_from_datetime(b3);
+    assert(datetime_94 == 0);
+    // MINUTES("1900-03-01T00:00:00-14:00"^^xsd:dateTime) -> "0"^^xsd:integer
+    let datetime_95 = minutes_from_datetime(b3);
+    assert(datetime_95 == 0);
+    // SECONDS("1900-03-01T00:00:00-14:00"^^xsd:dateTime) * 1000000 -> "0"^^xsd:decimal
+    let datetime_96 = seconds_from_datetime(b3) as u32 * 1000000 + microseconds_from_datetime(b3);
+    assert(datetime_96 == 0);
+    // TIMEZONE("1900-03-01T00:00:00-14:00"^^xsd:dateTime) -> "-PT14H"^^xsd:dayTimeDuration
+    let datetime_97 = timezone_from_datetime(b3);
+    assert(duration_to_microseconds(datetime_97) == -50400000000);
+    // "1900-03-01T00:00:00-14:00"^^xsd:dateTime = "2000-02-29T23:59:59.999999+14:00"^^xsd:dateTime -> "false"^^xsd:boolean
+    let datetime_98 = datetime_equal(b3, a3);
+    assert(datetime_98 == false);
+    // "1900-03-01T00:00:00-14:00"^^xsd:dateTime < "2000-02-29T23:59:59.999999+14:00"^^xsd:dateTime -> "true"^^xsd:boolean
+    let datetime_99 = datetime_less_than(b3, a3);
+    assert(datetime_99 == true);
+    // "1900-03-01T00:00:00-14:00"^^xsd:dateTime > "2000-02-29T23:59:59.999999+14:00"^^xsd:dateTime -> "false"^^xsd:boolean
+    let datetime_100 = datetime_greater_than(b3, a3);
+    assert(datetime_100 == false);
+    // "1900-03-01T00:00:00-14:00"^^xsd:dateTime <= "2000-02-29T23:59:59.999999+14:00"^^xsd:dateTime -> "true"^^xsd:boolean
+    let datetime_101 = datetime_le(b3, a3);
+    assert(datetime_101 == true);
+    // "1900-03-01T00:00:00-14:00"^^xsd:dateTime >= "2000-02-29T23:59:59.999999+14:00"^^xsd:dateTime -> "false"^^xsd:boolean
+    let datetime_102 = datetime_ge(b3, a3);
+    assert(datetime_102 == false);
+    // "1900-03-01T00:00:00-14:00"^^xsd:dateTime - "2000-02-29T23:59:59.999999+14:00"^^xsd:dateTime -> "-P36523DT19H59M59.999999S"^^xsd:dayTimeDuration
+    let datetime_103 = datetime_difference(b3, a3);
+    assert(duration_to_microseconds(datetime_103) == -3155659199999999);
+    let a4 = datetime_from_components_with_tz(input(1), input(1), input(1), input(0), input(0), input(0), input(0), input(0));
+    let b4 = datetime_from_components_with_tz(input(9999), input(12), input(31), input(23), input(59), input(59), input(0), input(0));
+    // YEAR("0001-01-01T00:00:00Z"^^xsd:dateTime) -> "1"^^xsd:integer
+    let datetime_104 = year_from_datetime(a4);
+    assert(datetime_104 == 1);
+    // MONTH("0001-01-01T00:00:00Z"^^xsd:dateTime) -> "1"^^xsd:integer
+    let datetime_105 = month_from_datetime(a4);
+    assert(datetime_105 == 1);
+    // DAY("0001-01-01T00:00:00Z"^^xsd:dateTime) -> "1"^^xsd:integer
+    let datetime_106 = day_from_datetime(a4);
+    assert(datetime_106 == 1);
+    // HOURS("0001-01-01T00:00:00Z"^^xsd:dateTime) -> "0"^^xsd:integer
+    let datetime_107 = hours_from_datetime(a4);
+    assert(datetime_107 == 0);
+    // MINUTES("0001-01-01T00:00:00Z"^^xsd:dateTime) -> "0"^^xsd:integer
+    let datetime_108 = minutes_from_datetime(a4);
+    assert(datetime_108 == 0);
+    // SECONDS("0001-01-01T00:00:00Z"^^xsd:dateTime) * 1000000 -> "0"^^xsd:decimal
+    let datetime_109 = seconds_from_datetime(a4) as u32 * 1000000 + microseconds_from_datetime(a4);
+    assert(datetime_109 == 0);
+    // TIMEZONE("0001-01-01T00:00:00Z"^^xsd:dateTime) -> "PT0S"^^xsd:dayTimeDuration
+    let datetime_110 = timezone_from_datetime(a4);
+    assert(duration_to_microseconds(datetime_110) == 0);
+    // "0001-01-01T00:00:00Z"^^xsd:dateTime = "9999-12-31T23:59:59Z"^^xsd:dateTime -> "false"^^xsd:boolean
+    let datetime_111 = datetime_equal(a4, b4);
+    assert(datetime_111 == false);
+    // "0001-01-01T00:00:00Z"^^xsd:dateTime < "9999-12-31T23:59:59Z"^^xsd:dateTime -> "true"^^xsd:boolean
+    let datetime_112 = datetime_less_than(a4, b4);
+    assert(datetime_112 == true);
+    // "0001-01-01T00:00:00Z"^^xsd:dateTime > "9999-12-31T23:59:59Z"^^xsd:dateTime -> "false"^^xsd:boolean
+    let datetime_113 = datetime_greater_than(a4, b4);
+    assert(datetime_113 == false);
+    // "0001-01-01T00:00:00Z"^^xsd:dateTime <= "9999-12-31T23:59:59Z"^^xsd:dateTime -> "true"^^xsd:boolean
+    let datetime_114 = datetime_le(a4, b4);
+    assert(datetime_114 == true);
+    // "0001-01-01T00:00:00Z"^^xsd:dateTime >= "9999-12-31T23:59:59Z"^^xsd:dateTime -> "false"^^xsd:boolean
+    let datetime_115 = datetime_ge(a4, b4);
+    assert(datetime_115 == false);
+    // "0001-01-01T00:00:00Z"^^xsd:dateTime - "9999-12-31T23:59:59Z"^^xsd:dateTime -> "-P3652058DT23H59M59S"^^xsd:dayTimeDuration
+    let datetime_116 = datetime_difference(a4, b4);
+    assert(duration_to_microseconds(datetime_116) == -315537897599000000);
+    // YEAR("9999-12-31T23:59:59Z"^^xsd:dateTime) -> "9999"^^xsd:integer
+    let datetime_117 = year_from_datetime(b4);
+    assert(datetime_117 == 9999);
+    // MONTH("9999-12-31T23:59:59Z"^^xsd:dateTime) -> "12"^^xsd:integer
+    let datetime_118 = month_from_datetime(b4);
+    assert(datetime_118 == 12);
+    // DAY("9999-12-31T23:59:59Z"^^xsd:dateTime) -> "31"^^xsd:integer
+    let datetime_119 = day_from_datetime(b4);
+    assert(datetime_119 == 31);
+    // HOURS("9999-12-31T23:59:59Z"^^xsd:dateTime) -> "23"^^xsd:integer
+    let datetime_120 = hours_from_datetime(b4);
+    assert(datetime_120 == 23);
+    // MINUTES("9999-12-31T23:59:59Z"^^xsd:dateTime) -> "59"^^xsd:integer
+    let datetime_121 = minutes_from_datetime(b4);
+    assert(datetime_121 == 59);
+    // SECONDS("9999-12-31T23:59:59Z"^^xsd:dateTime) * 1000000 -> "59000000"^^xsd:decimal
+    let datetime_122 = seconds_from_datetime(b4) as u32 * 1000000 + microseconds_from_datetime(b4);
+    assert(datetime_122 == 59000000);
+    // TIMEZONE("9999-12-31T23:59:59Z"^^xsd:dateTime) -> "PT0S"^^xsd:dayTimeDuration
+    let datetime_123 = timezone_from_datetime(b4);
+    assert(duration_to_microseconds(datetime_123) == 0);
+    // "9999-12-31T23:59:59Z"^^xsd:dateTime = "0001-01-01T00:00:00Z"^^xsd:dateTime -> "false"^^xsd:boolean
+    let datetime_124 = datetime_equal(b4, a4);
+    assert(datetime_124 == false);
+    // "9999-12-31T23:59:59Z"^^xsd:dateTime < "0001-01-01T00:00:00Z"^^xsd:dateTime -> "false"^^xsd:boolean
+    let datetime_125 = datetime_less_than(b4, a4);
+    assert(datetime_125 == false);
+    // "9999-12-31T23:59:59Z"^^xsd:dateTime > "0001-01-01T00:00:00Z"^^xsd:dateTime -> "true"^^xsd:boolean
+    let datetime_126 = datetime_greater_than(b4, a4);
+    assert(datetime_126 == true);
+    // "9999-12-31T23:59:59Z"^^xsd:dateTime <= "0001-01-01T00:00:00Z"^^xsd:dateTime -> "false"^^xsd:boolean
+    let datetime_127 = datetime_le(b4, a4);
+    assert(datetime_127 == false);
+    // "9999-12-31T23:59:59Z"^^xsd:dateTime >= "0001-01-01T00:00:00Z"^^xsd:dateTime -> "true"^^xsd:boolean
+    let datetime_128 = datetime_ge(b4, a4);
+    assert(datetime_128 == true);
+    // "9999-12-31T23:59:59Z"^^xsd:dateTime - "0001-01-01T00:00:00Z"^^xsd:dateTime -> "P3652058DT23H59M59S"^^xsd:dayTimeDuration
+    let datetime_129 = datetime_difference(b4, a4);
+    assert(duration_to_microseconds(datetime_129) == 315537897599000000);
+}
+
+/// xs:date with a time zone: its parts, order and difference.
+#[test]
+fn differential_oracle_date() {
+    let a0 = date_from_components_with_tz(input(2008), input(1), input(20), input(0));
+    let b0 = date_from_components_with_tz(input(2008), input(1), input(20), input(540));
+    // YEAR("2008-01-20Z"^^xsd:date) -> "2008"^^xsd:integer
+    let date_0 = year_from_date(a0);
+    assert(date_0 == 2008);
+    // MONTH("2008-01-20Z"^^xsd:date) -> "1"^^xsd:integer
+    let date_1 = month_from_date(a0);
+    assert(date_1 == 1);
+    // DAY("2008-01-20Z"^^xsd:date) -> "20"^^xsd:integer
+    let date_2 = day_from_date(a0);
+    assert(date_2 == 20);
+    // TIMEZONE("2008-01-20Z"^^xsd:date) -> "PT0S"^^xsd:dayTimeDuration
+    let date_3 = timezone_from_date(a0);
+    assert(duration_to_microseconds(date_3) == 0);
+    // "2008-01-20Z"^^xsd:date = "2008-01-20+09:00"^^xsd:date -> "false"^^xsd:boolean
+    let date_4 = date_equal(a0, b0);
+    assert(date_4 == false);
+    // "2008-01-20Z"^^xsd:date < "2008-01-20+09:00"^^xsd:date -> "false"^^xsd:boolean
+    let date_5 = date_less_than(a0, b0);
+    assert(date_5 == false);
+    // "2008-01-20Z"^^xsd:date > "2008-01-20+09:00"^^xsd:date -> "true"^^xsd:boolean
+    let date_6 = date_greater_than(a0, b0);
+    assert(date_6 == true);
+    // "2008-01-20Z"^^xsd:date <= "2008-01-20+09:00"^^xsd:date -> "false"^^xsd:boolean
+    let date_7 = date_le(a0, b0);
+    assert(date_7 == false);
+    // "2008-01-20Z"^^xsd:date >= "2008-01-20+09:00"^^xsd:date -> "true"^^xsd:boolean
+    let date_8 = date_ge(a0, b0);
+    assert(date_8 == true);
+    // "2008-01-20Z"^^xsd:date - "2008-01-20+09:00"^^xsd:date -> "PT9H"^^xsd:dayTimeDuration
+    let date_9 = subtract_dates(a0, b0);
+    assert(duration_to_microseconds(date_9) == 32400000000);
+    // YEAR("2008-01-20+09:00"^^xsd:date) -> "2008"^^xsd:integer
+    let date_10 = year_from_date(b0);
+    assert(date_10 == 2008);
+    // MONTH("2008-01-20+09:00"^^xsd:date) -> "1"^^xsd:integer
+    let date_11 = month_from_date(b0);
+    assert(date_11 == 1);
+    // DAY("2008-01-20+09:00"^^xsd:date) -> "20"^^xsd:integer
+    let date_12 = day_from_date(b0);
+    assert(date_12 == 20);
+    // TIMEZONE("2008-01-20+09:00"^^xsd:date) -> "PT9H"^^xsd:dayTimeDuration
+    let date_13 = timezone_from_date(b0);
+    assert(duration_to_microseconds(date_13) == 32400000000);
+    // "2008-01-20+09:00"^^xsd:date = "2008-01-20Z"^^xsd:date -> "false"^^xsd:boolean
+    let date_14 = date_equal(b0, a0);
+    assert(date_14 == false);
+    // "2008-01-20+09:00"^^xsd:date < "2008-01-20Z"^^xsd:date -> "true"^^xsd:boolean
+    let date_15 = date_less_than(b0, a0);
+    assert(date_15 == true);
+    // "2008-01-20+09:00"^^xsd:date > "2008-01-20Z"^^xsd:date -> "false"^^xsd:boolean
+    let date_16 = date_greater_than(b0, a0);
+    assert(date_16 == false);
+    // "2008-01-20+09:00"^^xsd:date <= "2008-01-20Z"^^xsd:date -> "true"^^xsd:boolean
+    let date_17 = date_le(b0, a0);
+    assert(date_17 == true);
+    // "2008-01-20+09:00"^^xsd:date >= "2008-01-20Z"^^xsd:date -> "false"^^xsd:boolean
+    let date_18 = date_ge(b0, a0);
+    assert(date_18 == false);
+    // "2008-01-20+09:00"^^xsd:date - "2008-01-20Z"^^xsd:date -> "-PT9H"^^xsd:dayTimeDuration
+    let date_19 = subtract_dates(b0, a0);
+    assert(duration_to_microseconds(date_19) == -32400000000);
+    let a1 = date_from_components_with_tz(input(2024), input(3), input(1), input(720));
+    let b1 = date_from_components_with_tz(input(2024), input(2), input(29), input(-720));
+    // YEAR("2024-03-01+12:00"^^xsd:date) -> "2024"^^xsd:integer
+    let date_20 = year_from_date(a1);
+    assert(date_20 == 2024);
+    // MONTH("2024-03-01+12:00"^^xsd:date) -> "3"^^xsd:integer
+    let date_21 = month_from_date(a1);
+    assert(date_21 == 3);
+    // DAY("2024-03-01+12:00"^^xsd:date) -> "1"^^xsd:integer
+    let date_22 = day_from_date(a1);
+    assert(date_22 == 1);
+    // TIMEZONE("2024-03-01+12:00"^^xsd:date) -> "PT12H"^^xsd:dayTimeDuration
+    let date_23 = timezone_from_date(a1);
+    assert(duration_to_microseconds(date_23) == 43200000000);
+    // "2024-03-01+12:00"^^xsd:date = "2024-02-29-12:00"^^xsd:date -> "true"^^xsd:boolean
+    let date_24 = date_equal(a1, b1);
+    assert(date_24 == true);
+    // "2024-03-01+12:00"^^xsd:date < "2024-02-29-12:00"^^xsd:date -> "false"^^xsd:boolean
+    let date_25 = date_less_than(a1, b1);
+    assert(date_25 == false);
+    // "2024-03-01+12:00"^^xsd:date > "2024-02-29-12:00"^^xsd:date -> "false"^^xsd:boolean
+    let date_26 = date_greater_than(a1, b1);
+    assert(date_26 == false);
+    // "2024-03-01+12:00"^^xsd:date <= "2024-02-29-12:00"^^xsd:date -> "true"^^xsd:boolean
+    let date_27 = date_le(a1, b1);
+    assert(date_27 == true);
+    // "2024-03-01+12:00"^^xsd:date >= "2024-02-29-12:00"^^xsd:date -> "true"^^xsd:boolean
+    let date_28 = date_ge(a1, b1);
+    assert(date_28 == true);
+    // "2024-03-01+12:00"^^xsd:date - "2024-02-29-12:00"^^xsd:date -> "PT0S"^^xsd:dayTimeDuration
+    let date_29 = subtract_dates(a1, b1);
+    assert(duration_to_microseconds(date_29) == 0);
+    // YEAR("2024-02-29-12:00"^^xsd:date) -> "2024"^^xsd:integer
+    let date_30 = year_from_date(b1);
+    assert(date_30 == 2024);
+    // MONTH("2024-02-29-12:00"^^xsd:date) -> "2"^^xsd:integer
+    let date_31 = month_from_date(b1);
+    assert(date_31 == 2);
+    // DAY("2024-02-29-12:00"^^xsd:date) -> "29"^^xsd:integer
+    let date_32 = day_from_date(b1);
+    assert(date_32 == 29);
+    // TIMEZONE("2024-02-29-12:00"^^xsd:date) -> "-PT12H"^^xsd:dayTimeDuration
+    let date_33 = timezone_from_date(b1);
+    assert(duration_to_microseconds(date_33) == -43200000000);
+    // "2024-02-29-12:00"^^xsd:date = "2024-03-01+12:00"^^xsd:date -> "true"^^xsd:boolean
+    let date_34 = date_equal(b1, a1);
+    assert(date_34 == true);
+    // "2024-02-29-12:00"^^xsd:date < "2024-03-01+12:00"^^xsd:date -> "false"^^xsd:boolean
+    let date_35 = date_less_than(b1, a1);
+    assert(date_35 == false);
+    // "2024-02-29-12:00"^^xsd:date > "2024-03-01+12:00"^^xsd:date -> "false"^^xsd:boolean
+    let date_36 = date_greater_than(b1, a1);
+    assert(date_36 == false);
+    // "2024-02-29-12:00"^^xsd:date <= "2024-03-01+12:00"^^xsd:date -> "true"^^xsd:boolean
+    let date_37 = date_le(b1, a1);
+    assert(date_37 == true);
+    // "2024-02-29-12:00"^^xsd:date >= "2024-03-01+12:00"^^xsd:date -> "true"^^xsd:boolean
+    let date_38 = date_ge(b1, a1);
+    assert(date_38 == true);
+    // "2024-02-29-12:00"^^xsd:date - "2024-03-01+12:00"^^xsd:date -> "PT0S"^^xsd:dayTimeDuration
+    let date_39 = subtract_dates(b1, a1);
+    assert(duration_to_microseconds(date_39) == 0);
+    let a2 = date_from_components_with_tz(input(1969), input(12), input(31), input(-330));
+    let b2 = date_from_components_with_tz(input(1970), input(1), input(1), input(0));
+    // YEAR("1969-12-31-05:30"^^xsd:date) -> "1969"^^xsd:integer
+    let date_40 = year_from_date(a2);
+    assert(date_40 == 1969);
+    // MONTH("1969-12-31-05:30"^^xsd:date) -> "12"^^xsd:integer
+    let date_41 = month_from_date(a2);
+    assert(date_41 == 12);
+    // DAY("1969-12-31-05:30"^^xsd:date) -> "31"^^xsd:integer
+    let date_42 = day_from_date(a2);
+    assert(date_42 == 31);
+    // TIMEZONE("1969-12-31-05:30"^^xsd:date) -> "-PT5H30M"^^xsd:dayTimeDuration
+    let date_43 = timezone_from_date(a2);
+    assert(duration_to_microseconds(date_43) == -19800000000);
+    // "1969-12-31-05:30"^^xsd:date = "1970-01-01Z"^^xsd:date -> "false"^^xsd:boolean
+    let date_44 = date_equal(a2, b2);
+    assert(date_44 == false);
+    // "1969-12-31-05:30"^^xsd:date < "1970-01-01Z"^^xsd:date -> "true"^^xsd:boolean
+    let date_45 = date_less_than(a2, b2);
+    assert(date_45 == true);
+    // "1969-12-31-05:30"^^xsd:date > "1970-01-01Z"^^xsd:date -> "false"^^xsd:boolean
+    let date_46 = date_greater_than(a2, b2);
+    assert(date_46 == false);
+    // "1969-12-31-05:30"^^xsd:date <= "1970-01-01Z"^^xsd:date -> "true"^^xsd:boolean
+    let date_47 = date_le(a2, b2);
+    assert(date_47 == true);
+    // "1969-12-31-05:30"^^xsd:date >= "1970-01-01Z"^^xsd:date -> "false"^^xsd:boolean
+    let date_48 = date_ge(a2, b2);
+    assert(date_48 == false);
+    // "1969-12-31-05:30"^^xsd:date - "1970-01-01Z"^^xsd:date -> "-PT18H30M"^^xsd:dayTimeDuration
+    let date_49 = subtract_dates(a2, b2);
+    assert(duration_to_microseconds(date_49) == -66600000000);
+    // YEAR("1970-01-01Z"^^xsd:date) -> "1970"^^xsd:integer
+    let date_50 = year_from_date(b2);
+    assert(date_50 == 1970);
+    // MONTH("1970-01-01Z"^^xsd:date) -> "1"^^xsd:integer
+    let date_51 = month_from_date(b2);
+    assert(date_51 == 1);
+    // DAY("1970-01-01Z"^^xsd:date) -> "1"^^xsd:integer
+    let date_52 = day_from_date(b2);
+    assert(date_52 == 1);
+    // TIMEZONE("1970-01-01Z"^^xsd:date) -> "PT0S"^^xsd:dayTimeDuration
+    let date_53 = timezone_from_date(b2);
+    assert(duration_to_microseconds(date_53) == 0);
+    // "1970-01-01Z"^^xsd:date = "1969-12-31-05:30"^^xsd:date -> "false"^^xsd:boolean
+    let date_54 = date_equal(b2, a2);
+    assert(date_54 == false);
+    // "1970-01-01Z"^^xsd:date < "1969-12-31-05:30"^^xsd:date -> "false"^^xsd:boolean
+    let date_55 = date_less_than(b2, a2);
+    assert(date_55 == false);
+    // "1970-01-01Z"^^xsd:date > "1969-12-31-05:30"^^xsd:date -> "true"^^xsd:boolean
+    let date_56 = date_greater_than(b2, a2);
+    assert(date_56 == true);
+    // "1970-01-01Z"^^xsd:date <= "1969-12-31-05:30"^^xsd:date -> "false"^^xsd:boolean
+    let date_57 = date_le(b2, a2);
+    assert(date_57 == false);
+    // "1970-01-01Z"^^xsd:date >= "1969-12-31-05:30"^^xsd:date -> "true"^^xsd:boolean
+    let date_58 = date_ge(b2, a2);
+    assert(date_58 == true);
+    // "1970-01-01Z"^^xsd:date - "1969-12-31-05:30"^^xsd:date -> "PT18H30M"^^xsd:dayTimeDuration
+    let date_59 = subtract_dates(b2, a2);
+    assert(duration_to_microseconds(date_59) == 66600000000);
+    let a3 = date_from_components_with_tz(input(1600), input(2), input(29), input(840));
+    let b3 = date_from_components_with_tz(input(2100), input(2), input(28), input(-840));
+    // YEAR("1600-02-29+14:00"^^xsd:date) -> "1600"^^xsd:integer
+    let date_60 = year_from_date(a3);
+    assert(date_60 == 1600);
+    // MONTH("1600-02-29+14:00"^^xsd:date) -> "2"^^xsd:integer
+    let date_61 = month_from_date(a3);
+    assert(date_61 == 2);
+    // DAY("1600-02-29+14:00"^^xsd:date) -> "29"^^xsd:integer
+    let date_62 = day_from_date(a3);
+    assert(date_62 == 29);
+    // TIMEZONE("1600-02-29+14:00"^^xsd:date) -> "PT14H"^^xsd:dayTimeDuration
+    let date_63 = timezone_from_date(a3);
+    assert(duration_to_microseconds(date_63) == 50400000000);
+    // "1600-02-29+14:00"^^xsd:date = "2100-02-28-14:00"^^xsd:date -> "false"^^xsd:boolean
+    let date_64 = date_equal(a3, b3);
+    assert(date_64 == false);
+    // "1600-02-29+14:00"^^xsd:date < "2100-02-28-14:00"^^xsd:date -> "true"^^xsd:boolean
+    let date_65 = date_less_than(a3, b3);
+    assert(date_65 == true);
+    // "1600-02-29+14:00"^^xsd:date > "2100-02-28-14:00"^^xsd:date -> "false"^^xsd:boolean
+    let date_66 = date_greater_than(a3, b3);
+    assert(date_66 == false);
+    // "1600-02-29+14:00"^^xsd:date <= "2100-02-28-14:00"^^xsd:date -> "true"^^xsd:boolean
+    let date_67 = date_le(a3, b3);
+    assert(date_67 == true);
+    // "1600-02-29+14:00"^^xsd:date >= "2100-02-28-14:00"^^xsd:date -> "false"^^xsd:boolean
+    let date_68 = date_ge(a3, b3);
+    assert(date_68 == false);
+    // "1600-02-29+14:00"^^xsd:date - "2100-02-28-14:00"^^xsd:date -> "-P182622DT4H"^^xsd:dayTimeDuration
+    let date_69 = subtract_dates(a3, b3);
+    assert(duration_to_microseconds(date_69) == -15778555200000000);
+    // YEAR("2100-02-28-14:00"^^xsd:date) -> "2100"^^xsd:integer
+    let date_70 = year_from_date(b3);
+    assert(date_70 == 2100);
+    // MONTH("2100-02-28-14:00"^^xsd:date) -> "2"^^xsd:integer
+    let date_71 = month_from_date(b3);
+    assert(date_71 == 2);
+    // DAY("2100-02-28-14:00"^^xsd:date) -> "28"^^xsd:integer
+    let date_72 = day_from_date(b3);
+    assert(date_72 == 28);
+    // TIMEZONE("2100-02-28-14:00"^^xsd:date) -> "-PT14H"^^xsd:dayTimeDuration
+    let date_73 = timezone_from_date(b3);
+    assert(duration_to_microseconds(date_73) == -50400000000);
+    // "2100-02-28-14:00"^^xsd:date = "1600-02-29+14:00"^^xsd:date -> "false"^^xsd:boolean
+    let date_74 = date_equal(b3, a3);
+    assert(date_74 == false);
+    // "2100-02-28-14:00"^^xsd:date < "1600-02-29+14:00"^^xsd:date -> "false"^^xsd:boolean
+    let date_75 = date_less_than(b3, a3);
+    assert(date_75 == false);
+    // "2100-02-28-14:00"^^xsd:date > "1600-02-29+14:00"^^xsd:date -> "true"^^xsd:boolean
+    let date_76 = date_greater_than(b3, a3);
+    assert(date_76 == true);
+    // "2100-02-28-14:00"^^xsd:date <= "1600-02-29+14:00"^^xsd:date -> "false"^^xsd:boolean
+    let date_77 = date_le(b3, a3);
+    assert(date_77 == false);
+    // "2100-02-28-14:00"^^xsd:date >= "1600-02-29+14:00"^^xsd:date -> "true"^^xsd:boolean
+    let date_78 = date_ge(b3, a3);
+    assert(date_78 == true);
+    // "2100-02-28-14:00"^^xsd:date - "1600-02-29+14:00"^^xsd:date -> "P182622DT4H"^^xsd:dayTimeDuration
+    let date_79 = subtract_dates(b3, a3);
+    assert(duration_to_microseconds(date_79) == 15778555200000000);
+}
+
+/// xs:time with a time zone: its parts, order and difference.
+#[test]
+fn differential_oracle_time() {
+    let a0 = time_from_microseconds_with_tz(input(28800000000), input(540));
+    let b0 = time_from_microseconds_with_tz(input(61200000000), input(-360));
+    // HOURS("08:00:00+09:00"^^xsd:time) -> "8"^^xsd:integer
+    let time_0 = hours_from_time(a0);
+    assert(time_0 == 8);
+    // MINUTES("08:00:00+09:00"^^xsd:time) -> "0"^^xsd:integer
+    let time_1 = minutes_from_time(a0);
+    assert(time_1 == 0);
+    // SECONDS("08:00:00+09:00"^^xsd:time) * 1000000 -> "0"^^xsd:decimal
+    let time_2 = seconds_from_time(a0) as u32 * 1000000 + microseconds_from_time(a0);
+    assert(time_2 == 0);
+    // TIMEZONE("08:00:00+09:00"^^xsd:time) -> "PT9H"^^xsd:dayTimeDuration
+    let time_3 = timezone_from_time(a0);
+    assert(duration_to_microseconds(time_3) == 32400000000);
+    // "08:00:00+09:00"^^xsd:time = "17:00:00-06:00"^^xsd:time -> "false"^^xsd:boolean
+    let time_4 = time_equal(a0, b0);
+    assert(time_4 == false);
+    // "08:00:00+09:00"^^xsd:time < "17:00:00-06:00"^^xsd:time -> "true"^^xsd:boolean
+    let time_5 = time_less_than(a0, b0);
+    assert(time_5 == true);
+    // "08:00:00+09:00"^^xsd:time > "17:00:00-06:00"^^xsd:time -> "false"^^xsd:boolean
+    let time_6 = time_greater_than(a0, b0);
+    assert(time_6 == false);
+    // "08:00:00+09:00"^^xsd:time <= "17:00:00-06:00"^^xsd:time -> "true"^^xsd:boolean
+    let time_7 = time_le(a0, b0);
+    assert(time_7 == true);
+    // "08:00:00+09:00"^^xsd:time >= "17:00:00-06:00"^^xsd:time -> "false"^^xsd:boolean
+    let time_8 = time_ge(a0, b0);
+    assert(time_8 == false);
+    // "08:00:00+09:00"^^xsd:time - "17:00:00-06:00"^^xsd:time -> "-P1D"^^xsd:dayTimeDuration
+    let time_9 = subtract_times(a0, b0);
+    assert(duration_to_microseconds(time_9) == -86400000000);
+    // HOURS("17:00:00-06:00"^^xsd:time) -> "17"^^xsd:integer
+    let time_10 = hours_from_time(b0);
+    assert(time_10 == 17);
+    // MINUTES("17:00:00-06:00"^^xsd:time) -> "0"^^xsd:integer
+    let time_11 = minutes_from_time(b0);
+    assert(time_11 == 0);
+    // SECONDS("17:00:00-06:00"^^xsd:time) * 1000000 -> "0"^^xsd:decimal
+    let time_12 = seconds_from_time(b0) as u32 * 1000000 + microseconds_from_time(b0);
+    assert(time_12 == 0);
+    // TIMEZONE("17:00:00-06:00"^^xsd:time) -> "-PT6H"^^xsd:dayTimeDuration
+    let time_13 = timezone_from_time(b0);
+    assert(duration_to_microseconds(time_13) == -21600000000);
+    // "17:00:00-06:00"^^xsd:time = "08:00:00+09:00"^^xsd:time -> "false"^^xsd:boolean
+    let time_14 = time_equal(b0, a0);
+    assert(time_14 == false);
+    // "17:00:00-06:00"^^xsd:time < "08:00:00+09:00"^^xsd:time -> "false"^^xsd:boolean
+    let time_15 = time_less_than(b0, a0);
+    assert(time_15 == false);
+    // "17:00:00-06:00"^^xsd:time > "08:00:00+09:00"^^xsd:time -> "true"^^xsd:boolean
+    let time_16 = time_greater_than(b0, a0);
+    assert(time_16 == true);
+    // "17:00:00-06:00"^^xsd:time <= "08:00:00+09:00"^^xsd:time -> "false"^^xsd:boolean
+    let time_17 = time_le(b0, a0);
+    assert(time_17 == false);
+    // "17:00:00-06:00"^^xsd:time >= "08:00:00+09:00"^^xsd:time -> "true"^^xsd:boolean
+    let time_18 = time_ge(b0, a0);
+    assert(time_18 == true);
+    // "17:00:00-06:00"^^xsd:time - "08:00:00+09:00"^^xsd:time -> "P1D"^^xsd:dayTimeDuration
+    let time_19 = subtract_times(b0, a0);
+    assert(duration_to_microseconds(time_19) == 86400000000);
+    let a1 = time_from_microseconds_with_tz(input(45000500000), input(330));
+    let b1 = time_from_microseconds_with_tz(input(25200500000), input(0));
+    // HOURS("12:30:00.5+05:30"^^xsd:time) -> "12"^^xsd:integer
+    let time_20 = hours_from_time(a1);
+    assert(time_20 == 12);
+    // MINUTES("12:30:00.5+05:30"^^xsd:time) -> "30"^^xsd:integer
+    let time_21 = minutes_from_time(a1);
+    assert(time_21 == 30);
+    // SECONDS("12:30:00.5+05:30"^^xsd:time) * 1000000 -> "500000.0"^^xsd:decimal
+    let time_22 = seconds_from_time(a1) as u32 * 1000000 + microseconds_from_time(a1);
+    assert(time_22 == 500000);
+    // TIMEZONE("12:30:00.5+05:30"^^xsd:time) -> "PT5H30M"^^xsd:dayTimeDuration
+    let time_23 = timezone_from_time(a1);
+    assert(duration_to_microseconds(time_23) == 19800000000);
+    // "12:30:00.5+05:30"^^xsd:time = "07:00:00.5Z"^^xsd:time -> "true"^^xsd:boolean
+    let time_24 = time_equal(a1, b1);
+    assert(time_24 == true);
+    // "12:30:00.5+05:30"^^xsd:time < "07:00:00.5Z"^^xsd:time -> "false"^^xsd:boolean
+    let time_25 = time_less_than(a1, b1);
+    assert(time_25 == false);
+    // "12:30:00.5+05:30"^^xsd:time > "07:00:00.5Z"^^xsd:time -> "false"^^xsd:boolean
+    let time_26 = time_greater_than(a1, b1);
+    assert(time_26 == false);
+    // "12:30:00.5+05:30"^^xsd:time <= "07:00:00.5Z"^^xsd:time -> "true"^^xsd:boolean
+    let time_27 = time_le(a1, b1);
+    assert(time_27 == true);
+    // "12:30:00.5+05:30"^^xsd:time >= "07:00:00.5Z"^^xsd:time -> "true"^^xsd:boolean
+    let time_28 = time_ge(a1, b1);
+    assert(time_28 == true);
+    // "12:30:00.5+05:30"^^xsd:time - "07:00:00.5Z"^^xsd:time -> "PT0S"^^xsd:dayTimeDuration
+    let time_29 = subtract_times(a1, b1);
+    assert(duration_to_microseconds(time_29) == 0);
+    // HOURS("07:00:00.5Z"^^xsd:time) -> "7"^^xsd:integer
+    let time_30 = hours_from_time(b1);
+    assert(time_30 == 7);
+    // MINUTES("07:00:00.5Z"^^xsd:time) -> "0"^^xsd:integer
+    let time_31 = minutes_from_time(b1);
+    assert(time_31 == 0);
+    // SECONDS("07:00:00.5Z"^^xsd:time) * 1000000 -> "500000.0"^^xsd:decimal
+    let time_32 = seconds_from_time(b1) as u32 * 1000000 + microseconds_from_time(b1);
+    assert(time_32 == 500000);
+    // TIMEZONE("07:00:00.5Z"^^xsd:time) -> "PT0S"^^xsd:dayTimeDuration
+    let time_33 = timezone_from_time(b1);
+    assert(duration_to_microseconds(time_33) == 0);
+    // "07:00:00.5Z"^^xsd:time = "12:30:00.5+05:30"^^xsd:time -> "true"^^xsd:boolean
+    let time_34 = time_equal(b1, a1);
+    assert(time_34 == true);
+    // "07:00:00.5Z"^^xsd:time < "12:30:00.5+05:30"^^xsd:time -> "false"^^xsd:boolean
+    let time_35 = time_less_than(b1, a1);
+    assert(time_35 == false);
+    // "07:00:00.5Z"^^xsd:time > "12:30:00.5+05:30"^^xsd:time -> "false"^^xsd:boolean
+    let time_36 = time_greater_than(b1, a1);
+    assert(time_36 == false);
+    // "07:00:00.5Z"^^xsd:time <= "12:30:00.5+05:30"^^xsd:time -> "true"^^xsd:boolean
+    let time_37 = time_le(b1, a1);
+    assert(time_37 == true);
+    // "07:00:00.5Z"^^xsd:time >= "12:30:00.5+05:30"^^xsd:time -> "true"^^xsd:boolean
+    let time_38 = time_ge(b1, a1);
+    assert(time_38 == true);
+    // "07:00:00.5Z"^^xsd:time - "12:30:00.5+05:30"^^xsd:time -> "PT0S"^^xsd:dayTimeDuration
+    let time_39 = subtract_times(b1, a1);
+    assert(duration_to_microseconds(time_39) == 0);
+    let a2 = time_from_microseconds_with_tz(input(0), input(840));
+    let b2 = time_from_microseconds_with_tz(input(86399999999), input(-840));
+    // HOURS("00:00:00+14:00"^^xsd:time) -> "0"^^xsd:integer
+    let time_40 = hours_from_time(a2);
+    assert(time_40 == 0);
+    // MINUTES("00:00:00+14:00"^^xsd:time) -> "0"^^xsd:integer
+    let time_41 = minutes_from_time(a2);
+    assert(time_41 == 0);
+    // SECONDS("00:00:00+14:00"^^xsd:time) * 1000000 -> "0"^^xsd:decimal
+    let time_42 = seconds_from_time(a2) as u32 * 1000000 + microseconds_from_time(a2);
+    assert(time_42 == 0);
+    // TIMEZONE("00:00:00+14:00"^^xsd:time) -> "PT14H"^^xsd:dayTimeDuration
+    let time_43 = timezone_from_time(a2);
+    assert(duration_to_microseconds(time_43) == 50400000000);
+    // "00:00:00+14:00"^^xsd:time = "23:59:59.999999-14:00"^^xsd:time -> "false"^^xsd:boolean
+    let time_44 = time_equal(a2, b2);
+    assert(time_44 == false);
+    // "00:00:00+14:00"^^xsd:time < "23:59:59.999999-14:00"^^xsd:time -> "true"^^xsd:boolean
+    let time_45 = time_less_than(a2, b2);
+    assert(time_45 == true);
+    // "00:00:00+14:00"^^xsd:time > "23:59:59.999999-14:00"^^xsd:time -> "false"^^xsd:boolean
+    let time_46 = time_greater_than(a2, b2);
+    assert(time_46 == false);
+    // "00:00:00+14:00"^^xsd:time <= "23:59:59.999999-14:00"^^xsd:time -> "true"^^xsd:boolean
+    let time_47 = time_le(a2, b2);
+    assert(time_47 == true);
+    // "00:00:00+14:00"^^xsd:time >= "23:59:59.999999-14:00"^^xsd:time -> "false"^^xsd:boolean
+    let time_48 = time_ge(a2, b2);
+    assert(time_48 == false);
+    // "00:00:00+14:00"^^xsd:time - "23:59:59.999999-14:00"^^xsd:time -> "-P2DT3H59M59.999999S"^^xsd:dayTimeDuration
+    let time_49 = subtract_times(a2, b2);
+    assert(duration_to_microseconds(time_49) == -187199999999);
+    // HOURS("23:59:59.999999-14:00"^^xsd:time) -> "23"^^xsd:integer
+    let time_50 = hours_from_time(b2);
+    assert(time_50 == 23);
+    // MINUTES("23:59:59.999999-14:00"^^xsd:time) -> "59"^^xsd:integer
+    let time_51 = minutes_from_time(b2);
+    assert(time_51 == 59);
+    // SECONDS("23:59:59.999999-14:00"^^xsd:time) * 1000000 -> "59999999.0"^^xsd:decimal
+    let time_52 = seconds_from_time(b2) as u32 * 1000000 + microseconds_from_time(b2);
+    assert(time_52 == 59999999);
+    // TIMEZONE("23:59:59.999999-14:00"^^xsd:time) -> "-PT14H"^^xsd:dayTimeDuration
+    let time_53 = timezone_from_time(b2);
+    assert(duration_to_microseconds(time_53) == -50400000000);
+    // "23:59:59.999999-14:00"^^xsd:time = "00:00:00+14:00"^^xsd:time -> "false"^^xsd:boolean
+    let time_54 = time_equal(b2, a2);
+    assert(time_54 == false);
+    // "23:59:59.999999-14:00"^^xsd:time < "00:00:00+14:00"^^xsd:time -> "false"^^xsd:boolean
+    let time_55 = time_less_than(b2, a2);
+    assert(time_55 == false);
+    // "23:59:59.999999-14:00"^^xsd:time > "00:00:00+14:00"^^xsd:time -> "true"^^xsd:boolean
+    let time_56 = time_greater_than(b2, a2);
+    assert(time_56 == true);
+    // "23:59:59.999999-14:00"^^xsd:time <= "00:00:00+14:00"^^xsd:time -> "false"^^xsd:boolean
+    let time_57 = time_le(b2, a2);
+    assert(time_57 == false);
+    // "23:59:59.999999-14:00"^^xsd:time >= "00:00:00+14:00"^^xsd:time -> "true"^^xsd:boolean
+    let time_58 = time_ge(b2, a2);
+    assert(time_58 == true);
+    // "23:59:59.999999-14:00"^^xsd:time - "00:00:00+14:00"^^xsd:time -> "P2DT3H59M59.999999S"^^xsd:dayTimeDuration
+    let time_59 = subtract_times(b2, a2);
+    assert(duration_to_microseconds(time_59) == 187199999999);
+    let a3 = time_from_microseconds_with_tz(input(0), input(0));
+    let b3 = time_from_microseconds_with_tz(input(1), input(0));
+    // HOURS("00:00:00Z"^^xsd:time) -> "0"^^xsd:integer
+    let time_60 = hours_from_time(a3);
+    assert(time_60 == 0);
+    // MINUTES("00:00:00Z"^^xsd:time) -> "0"^^xsd:integer
+    let time_61 = minutes_from_time(a3);
+    assert(time_61 == 0);
+    // SECONDS("00:00:00Z"^^xsd:time) * 1000000 -> "0"^^xsd:decimal
+    let time_62 = seconds_from_time(a3) as u32 * 1000000 + microseconds_from_time(a3);
+    assert(time_62 == 0);
+    // TIMEZONE("00:00:00Z"^^xsd:time) -> "PT0S"^^xsd:dayTimeDuration
+    let time_63 = timezone_from_time(a3);
+    assert(duration_to_microseconds(time_63) == 0);
+    // "00:00:00Z"^^xsd:time = "00:00:00.000001Z"^^xsd:time -> "false"^^xsd:boolean
+    let time_64 = time_equal(a3, b3);
+    assert(time_64 == false);
+    // "00:00:00Z"^^xsd:time < "00:00:00.000001Z"^^xsd:time -> "true"^^xsd:boolean
+    let time_65 = time_less_than(a3, b3);
+    assert(time_65 == true);
+    // "00:00:00Z"^^xsd:time > "00:00:00.000001Z"^^xsd:time -> "false"^^xsd:boolean
+    let time_66 = time_greater_than(a3, b3);
+    assert(time_66 == false);
+    // "00:00:00Z"^^xsd:time <= "00:00:00.000001Z"^^xsd:time -> "true"^^xsd:boolean
+    let time_67 = time_le(a3, b3);
+    assert(time_67 == true);
+    // "00:00:00Z"^^xsd:time >= "00:00:00.000001Z"^^xsd:time -> "false"^^xsd:boolean
+    let time_68 = time_ge(a3, b3);
+    assert(time_68 == false);
+    // "00:00:00Z"^^xsd:time - "00:00:00.000001Z"^^xsd:time -> "-PT0.000001S"^^xsd:dayTimeDuration
+    let time_69 = subtract_times(a3, b3);
+    assert(duration_to_microseconds(time_69) == -1);
+    // HOURS("00:00:00.000001Z"^^xsd:time) -> "0"^^xsd:integer
+    let time_70 = hours_from_time(b3);
+    assert(time_70 == 0);
+    // MINUTES("00:00:00.000001Z"^^xsd:time) -> "0"^^xsd:integer
+    let time_71 = minutes_from_time(b3);
+    assert(time_71 == 0);
+    // SECONDS("00:00:00.000001Z"^^xsd:time) * 1000000 -> "1.0"^^xsd:decimal
+    let time_72 = seconds_from_time(b3) as u32 * 1000000 + microseconds_from_time(b3);
+    assert(time_72 == 1);
+    // TIMEZONE("00:00:00.000001Z"^^xsd:time) -> "PT0S"^^xsd:dayTimeDuration
+    let time_73 = timezone_from_time(b3);
+    assert(duration_to_microseconds(time_73) == 0);
+    // "00:00:00.000001Z"^^xsd:time = "00:00:00Z"^^xsd:time -> "false"^^xsd:boolean
+    let time_74 = time_equal(b3, a3);
+    assert(time_74 == false);
+    // "00:00:00.000001Z"^^xsd:time < "00:00:00Z"^^xsd:time -> "false"^^xsd:boolean
+    let time_75 = time_less_than(b3, a3);
+    assert(time_75 == false);
+    // "00:00:00.000001Z"^^xsd:time > "00:00:00Z"^^xsd:time -> "true"^^xsd:boolean
+    let time_76 = time_greater_than(b3, a3);
+    assert(time_76 == true);
+    // "00:00:00.000001Z"^^xsd:time <= "00:00:00Z"^^xsd:time -> "false"^^xsd:boolean
+    let time_77 = time_le(b3, a3);
+    assert(time_77 == false);
+    // "00:00:00.000001Z"^^xsd:time >= "00:00:00Z"^^xsd:time -> "true"^^xsd:boolean
+    let time_78 = time_ge(b3, a3);
+    assert(time_78 == true);
+    // "00:00:00.000001Z"^^xsd:time - "00:00:00Z"^^xsd:time -> "PT0.000001S"^^xsd:dayTimeDuration
+    let time_79 = subtract_times(b3, a3);
+    assert(duration_to_microseconds(time_79) == 1);
+}
+
+/// xs:gYear, both in one time zone.
+#[test]
+fn differential_oracle_gyear() {
+    let a0 = XsdGYear::new_with_tz(input(2024), input(0));
+    let b0 = XsdGYear::new_with_tz(input(2024), input(0));
+    // "2024Z"^^xsd:gYear = "2024Z"^^xsd:gYear -> "true"^^xsd:boolean
+    let gyear_0 = gyear_equal(a0, b0);
+    assert(gyear_0 == true);
+    let a1 = XsdGYear::new_with_tz(input(2024), input(330));
+    let b1 = XsdGYear::new_with_tz(input(2023), input(330));
+    // "2024+05:30"^^xsd:gYear = "2023+05:30"^^xsd:gYear -> "false"^^xsd:boolean
+    let gyear_1 = gyear_equal(a1, b1);
+    assert(gyear_1 == false);
+}
+
+/// xs:dayTimeDuration: order, sum and difference.
+#[test]
+fn differential_oracle_day_time_duration() {
+    let a0 = duration_from_microseconds(input(3600000000));
+    let b0 = duration_from_microseconds(input(-86400000000));
+    // "P0DT1H0M00S"^^xsd:dayTimeDuration = "-P1DT0H0M00S"^^xsd:dayTimeDuration -> "false"^^xsd:boolean
+    let day_time_duration_0 = duration_equal(a0, b0);
+    assert(day_time_duration_0 == false);
+    // "P0DT1H0M00S"^^xsd:dayTimeDuration < "-P1DT0H0M00S"^^xsd:dayTimeDuration -> "false"^^xsd:boolean
+    let day_time_duration_1 = duration_less_than(a0, b0);
+    assert(day_time_duration_1 == false);
+    // "P0DT1H0M00S"^^xsd:dayTimeDuration > "-P1DT0H0M00S"^^xsd:dayTimeDuration -> "true"^^xsd:boolean
+    let day_time_duration_2 = duration_greater_than(a0, b0);
+    assert(day_time_duration_2 == true);
+    // "P0DT1H0M00S"^^xsd:dayTimeDuration <= "-P1DT0H0M00S"^^xsd:dayTimeDuration -> "false"^^xsd:boolean
+    let day_time_duration_3 = duration_le(a0, b0);
+    assert(day_time_duration_3 == false);
+    // "P0DT1H0M00S"^^xsd:dayTimeDuration >= "-P1DT0H0M00S"^^xsd:dayTimeDuration -> "true"^^xsd:boolean
+    let day_time_duration_4 = duration_ge(a0, b0);
+    assert(day_time_duration_4 == true);
+    // "P0DT1H0M00S"^^xsd:dayTimeDuration + "-P1DT0H0M00S"^^xsd:dayTimeDuration -> "-PT23H"^^xsd:dayTimeDuration
+    let day_time_duration_5 = duration_add(a0, b0);
+    assert(duration_to_microseconds(day_time_duration_5) == -82800000000);
+    // "P0DT1H0M00S"^^xsd:dayTimeDuration - "-P1DT0H0M00S"^^xsd:dayTimeDuration -> "P1DT1H"^^xsd:dayTimeDuration
+    let day_time_duration_6 = duration_subtract(a0, b0);
+    assert(duration_to_microseconds(day_time_duration_6) == 90000000000);
+    // "P0DT1H0M00S"^^xsd:dayTimeDuration * -1 -> "-PT1H"^^xsd:dayTimeDuration
+    let day_time_duration_7 = duration_negate(a0);
+    assert(duration_to_microseconds(day_time_duration_7) == -3600000000);
+    // "-P1DT0H0M00S"^^xsd:dayTimeDuration = "P0DT1H0M00S"^^xsd:dayTimeDuration -> "false"^^xsd:boolean
+    let day_time_duration_8 = duration_equal(b0, a0);
+    assert(day_time_duration_8 == false);
+    // "-P1DT0H0M00S"^^xsd:dayTimeDuration < "P0DT1H0M00S"^^xsd:dayTimeDuration -> "true"^^xsd:boolean
+    let day_time_duration_9 = duration_less_than(b0, a0);
+    assert(day_time_duration_9 == true);
+    // "-P1DT0H0M00S"^^xsd:dayTimeDuration > "P0DT1H0M00S"^^xsd:dayTimeDuration -> "false"^^xsd:boolean
+    let day_time_duration_10 = duration_greater_than(b0, a0);
+    assert(day_time_duration_10 == false);
+    // "-P1DT0H0M00S"^^xsd:dayTimeDuration <= "P0DT1H0M00S"^^xsd:dayTimeDuration -> "true"^^xsd:boolean
+    let day_time_duration_11 = duration_le(b0, a0);
+    assert(day_time_duration_11 == true);
+    // "-P1DT0H0M00S"^^xsd:dayTimeDuration >= "P0DT1H0M00S"^^xsd:dayTimeDuration -> "false"^^xsd:boolean
+    let day_time_duration_12 = duration_ge(b0, a0);
+    assert(day_time_duration_12 == false);
+    // "-P1DT0H0M00S"^^xsd:dayTimeDuration + "P0DT1H0M00S"^^xsd:dayTimeDuration -> "-PT23H"^^xsd:dayTimeDuration
+    let day_time_duration_13 = duration_add(b0, a0);
+    assert(duration_to_microseconds(day_time_duration_13) == -82800000000);
+    // "-P1DT0H0M00S"^^xsd:dayTimeDuration - "P0DT1H0M00S"^^xsd:dayTimeDuration -> "-P1DT1H"^^xsd:dayTimeDuration
+    let day_time_duration_14 = duration_subtract(b0, a0);
+    assert(duration_to_microseconds(day_time_duration_14) == -90000000000);
+    // "-P1DT0H0M00S"^^xsd:dayTimeDuration * -1 -> "P1D"^^xsd:dayTimeDuration
+    let day_time_duration_15 = duration_negate(b0);
+    assert(duration_to_microseconds(day_time_duration_15) == 86400000000);
+    let a1 = duration_from_microseconds(input(-1));
+    let b1 = duration_from_microseconds(input(1));
+    // "-P0DT0H0M00.000001S"^^xsd:dayTimeDuration = "P0DT0H0M00.000001S"^^xsd:dayTimeDuration -> "false"^^xsd:boolean
+    let day_time_duration_16 = duration_equal(a1, b1);
+    assert(day_time_duration_16 == false);
+    // "-P0DT0H0M00.000001S"^^xsd:dayTimeDuration < "P0DT0H0M00.000001S"^^xsd:dayTimeDuration -> "true"^^xsd:boolean
+    let day_time_duration_17 = duration_less_than(a1, b1);
+    assert(day_time_duration_17 == true);
+    // "-P0DT0H0M00.000001S"^^xsd:dayTimeDuration > "P0DT0H0M00.000001S"^^xsd:dayTimeDuration -> "false"^^xsd:boolean
+    let day_time_duration_18 = duration_greater_than(a1, b1);
+    assert(day_time_duration_18 == false);
+    // "-P0DT0H0M00.000001S"^^xsd:dayTimeDuration <= "P0DT0H0M00.000001S"^^xsd:dayTimeDuration -> "true"^^xsd:boolean
+    let day_time_duration_19 = duration_le(a1, b1);
+    assert(day_time_duration_19 == true);
+    // "-P0DT0H0M00.000001S"^^xsd:dayTimeDuration >= "P0DT0H0M00.000001S"^^xsd:dayTimeDuration -> "false"^^xsd:boolean
+    let day_time_duration_20 = duration_ge(a1, b1);
+    assert(day_time_duration_20 == false);
+    // "-P0DT0H0M00.000001S"^^xsd:dayTimeDuration + "P0DT0H0M00.000001S"^^xsd:dayTimeDuration -> "PT0S"^^xsd:dayTimeDuration
+    let day_time_duration_21 = duration_add(a1, b1);
+    assert(duration_to_microseconds(day_time_duration_21) == 0);
+    // "-P0DT0H0M00.000001S"^^xsd:dayTimeDuration - "P0DT0H0M00.000001S"^^xsd:dayTimeDuration -> "-PT0.000002S"^^xsd:dayTimeDuration
+    let day_time_duration_22 = duration_subtract(a1, b1);
+    assert(duration_to_microseconds(day_time_duration_22) == -2);
+    // "-P0DT0H0M00.000001S"^^xsd:dayTimeDuration * -1 -> "PT0.000001S"^^xsd:dayTimeDuration
+    let day_time_duration_23 = duration_negate(a1);
+    assert(duration_to_microseconds(day_time_duration_23) == 1);
+    // "P0DT0H0M00.000001S"^^xsd:dayTimeDuration = "-P0DT0H0M00.000001S"^^xsd:dayTimeDuration -> "false"^^xsd:boolean
+    let day_time_duration_24 = duration_equal(b1, a1);
+    assert(day_time_duration_24 == false);
+    // "P0DT0H0M00.000001S"^^xsd:dayTimeDuration < "-P0DT0H0M00.000001S"^^xsd:dayTimeDuration -> "false"^^xsd:boolean
+    let day_time_duration_25 = duration_less_than(b1, a1);
+    assert(day_time_duration_25 == false);
+    // "P0DT0H0M00.000001S"^^xsd:dayTimeDuration > "-P0DT0H0M00.000001S"^^xsd:dayTimeDuration -> "true"^^xsd:boolean
+    let day_time_duration_26 = duration_greater_than(b1, a1);
+    assert(day_time_duration_26 == true);
+    // "P0DT0H0M00.000001S"^^xsd:dayTimeDuration <= "-P0DT0H0M00.000001S"^^xsd:dayTimeDuration -> "false"^^xsd:boolean
+    let day_time_duration_27 = duration_le(b1, a1);
+    assert(day_time_duration_27 == false);
+    // "P0DT0H0M00.000001S"^^xsd:dayTimeDuration >= "-P0DT0H0M00.000001S"^^xsd:dayTimeDuration -> "true"^^xsd:boolean
+    let day_time_duration_28 = duration_ge(b1, a1);
+    assert(day_time_duration_28 == true);
+    // "P0DT0H0M00.000001S"^^xsd:dayTimeDuration + "-P0DT0H0M00.000001S"^^xsd:dayTimeDuration -> "PT0S"^^xsd:dayTimeDuration
+    let day_time_duration_29 = duration_add(b1, a1);
+    assert(duration_to_microseconds(day_time_duration_29) == 0);
+    // "P0DT0H0M00.000001S"^^xsd:dayTimeDuration - "-P0DT0H0M00.000001S"^^xsd:dayTimeDuration -> "PT0.000002S"^^xsd:dayTimeDuration
+    let day_time_duration_30 = duration_subtract(b1, a1);
+    assert(duration_to_microseconds(day_time_duration_30) == 2);
+    // "P0DT0H0M00.000001S"^^xsd:dayTimeDuration * -1 -> "-PT0.000001S"^^xsd:dayTimeDuration
+    let day_time_duration_31 = duration_negate(b1);
+    assert(duration_to_microseconds(day_time_duration_31) == -1);
+    let a2 = duration_from_microseconds(input(0));
+    let b2 = duration_from_microseconds(input(0));
+    // "P0DT0H0M00S"^^xsd:dayTimeDuration = "P0DT0H0M00S"^^xsd:dayTimeDuration -> "true"^^xsd:boolean
+    let day_time_duration_32 = duration_equal(a2, b2);
+    assert(day_time_duration_32 == true);
+    // "P0DT0H0M00S"^^xsd:dayTimeDuration < "P0DT0H0M00S"^^xsd:dayTimeDuration -> "false"^^xsd:boolean
+    let day_time_duration_33 = duration_less_than(a2, b2);
+    assert(day_time_duration_33 == false);
+    // "P0DT0H0M00S"^^xsd:dayTimeDuration > "P0DT0H0M00S"^^xsd:dayTimeDuration -> "false"^^xsd:boolean
+    let day_time_duration_34 = duration_greater_than(a2, b2);
+    assert(day_time_duration_34 == false);
+    // "P0DT0H0M00S"^^xsd:dayTimeDuration <= "P0DT0H0M00S"^^xsd:dayTimeDuration -> "true"^^xsd:boolean
+    let day_time_duration_35 = duration_le(a2, b2);
+    assert(day_time_duration_35 == true);
+    // "P0DT0H0M00S"^^xsd:dayTimeDuration >= "P0DT0H0M00S"^^xsd:dayTimeDuration -> "true"^^xsd:boolean
+    let day_time_duration_36 = duration_ge(a2, b2);
+    assert(day_time_duration_36 == true);
+    // "P0DT0H0M00S"^^xsd:dayTimeDuration + "P0DT0H0M00S"^^xsd:dayTimeDuration -> "PT0S"^^xsd:dayTimeDuration
+    let day_time_duration_37 = duration_add(a2, b2);
+    assert(duration_to_microseconds(day_time_duration_37) == 0);
+    // "P0DT0H0M00S"^^xsd:dayTimeDuration - "P0DT0H0M00S"^^xsd:dayTimeDuration -> "PT0S"^^xsd:dayTimeDuration
+    let day_time_duration_38 = duration_subtract(a2, b2);
+    assert(duration_to_microseconds(day_time_duration_38) == 0);
+    // "P0DT0H0M00S"^^xsd:dayTimeDuration * -1 -> "PT0S"^^xsd:dayTimeDuration
+    let day_time_duration_39 = duration_negate(a2);
+    assert(duration_to_microseconds(day_time_duration_39) == 0);
+    // "P0DT0H0M00S"^^xsd:dayTimeDuration = "P0DT0H0M00S"^^xsd:dayTimeDuration -> "true"^^xsd:boolean
+    let day_time_duration_40 = duration_equal(b2, a2);
+    assert(day_time_duration_40 == true);
+    // "P0DT0H0M00S"^^xsd:dayTimeDuration < "P0DT0H0M00S"^^xsd:dayTimeDuration -> "false"^^xsd:boolean
+    let day_time_duration_41 = duration_less_than(b2, a2);
+    assert(day_time_duration_41 == false);
+    // "P0DT0H0M00S"^^xsd:dayTimeDuration > "P0DT0H0M00S"^^xsd:dayTimeDuration -> "false"^^xsd:boolean
+    let day_time_duration_42 = duration_greater_than(b2, a2);
+    assert(day_time_duration_42 == false);
+    // "P0DT0H0M00S"^^xsd:dayTimeDuration <= "P0DT0H0M00S"^^xsd:dayTimeDuration -> "true"^^xsd:boolean
+    let day_time_duration_43 = duration_le(b2, a2);
+    assert(day_time_duration_43 == true);
+    // "P0DT0H0M00S"^^xsd:dayTimeDuration >= "P0DT0H0M00S"^^xsd:dayTimeDuration -> "true"^^xsd:boolean
+    let day_time_duration_44 = duration_ge(b2, a2);
+    assert(day_time_duration_44 == true);
+    // "P0DT0H0M00S"^^xsd:dayTimeDuration + "P0DT0H0M00S"^^xsd:dayTimeDuration -> "PT0S"^^xsd:dayTimeDuration
+    let day_time_duration_45 = duration_add(b2, a2);
+    assert(duration_to_microseconds(day_time_duration_45) == 0);
+    // "P0DT0H0M00S"^^xsd:dayTimeDuration - "P0DT0H0M00S"^^xsd:dayTimeDuration -> "PT0S"^^xsd:dayTimeDuration
+    let day_time_duration_46 = duration_subtract(b2, a2);
+    assert(duration_to_microseconds(day_time_duration_46) == 0);
+    // "P0DT0H0M00S"^^xsd:dayTimeDuration * -1 -> "PT0S"^^xsd:dayTimeDuration
+    let day_time_duration_47 = duration_negate(b2);
+    assert(duration_to_microseconds(day_time_duration_47) == 0);
+    let a3 = duration_from_microseconds(input(-262800000000));
+    let b3 = duration_from_microseconds(input(-266400000000));
+    // "-P3DT1H0M00S"^^xsd:dayTimeDuration = "-P3DT2H0M00S"^^xsd:dayTimeDuration -> "false"^^xsd:boolean
+    let day_time_duration_48 = duration_equal(a3, b3);
+    assert(day_time_duration_48 == false);
+    // "-P3DT1H0M00S"^^xsd:dayTimeDuration < "-P3DT2H0M00S"^^xsd:dayTimeDuration -> "false"^^xsd:boolean
+    let day_time_duration_49 = duration_less_than(a3, b3);
+    assert(day_time_duration_49 == false);
+    // "-P3DT1H0M00S"^^xsd:dayTimeDuration > "-P3DT2H0M00S"^^xsd:dayTimeDuration -> "true"^^xsd:boolean
+    let day_time_duration_50 = duration_greater_than(a3, b3);
+    assert(day_time_duration_50 == true);
+    // "-P3DT1H0M00S"^^xsd:dayTimeDuration <= "-P3DT2H0M00S"^^xsd:dayTimeDuration -> "false"^^xsd:boolean
+    let day_time_duration_51 = duration_le(a3, b3);
+    assert(day_time_duration_51 == false);
+    // "-P3DT1H0M00S"^^xsd:dayTimeDuration >= "-P3DT2H0M00S"^^xsd:dayTimeDuration -> "true"^^xsd:boolean
+    let day_time_duration_52 = duration_ge(a3, b3);
+    assert(day_time_duration_52 == true);
+    // "-P3DT1H0M00S"^^xsd:dayTimeDuration + "-P3DT2H0M00S"^^xsd:dayTimeDuration -> "-P6DT3H"^^xsd:dayTimeDuration
+    let day_time_duration_53 = duration_add(a3, b3);
+    assert(duration_to_microseconds(day_time_duration_53) == -529200000000);
+    // "-P3DT1H0M00S"^^xsd:dayTimeDuration - "-P3DT2H0M00S"^^xsd:dayTimeDuration -> "PT1H"^^xsd:dayTimeDuration
+    let day_time_duration_54 = duration_subtract(a3, b3);
+    assert(duration_to_microseconds(day_time_duration_54) == 3600000000);
+    // "-P3DT1H0M00S"^^xsd:dayTimeDuration * -1 -> "P3DT1H"^^xsd:dayTimeDuration
+    let day_time_duration_55 = duration_negate(a3);
+    assert(duration_to_microseconds(day_time_duration_55) == 262800000000);
+    // "-P3DT2H0M00S"^^xsd:dayTimeDuration = "-P3DT1H0M00S"^^xsd:dayTimeDuration -> "false"^^xsd:boolean
+    let day_time_duration_56 = duration_equal(b3, a3);
+    assert(day_time_duration_56 == false);
+    // "-P3DT2H0M00S"^^xsd:dayTimeDuration < "-P3DT1H0M00S"^^xsd:dayTimeDuration -> "true"^^xsd:boolean
+    let day_time_duration_57 = duration_less_than(b3, a3);
+    assert(day_time_duration_57 == true);
+    // "-P3DT2H0M00S"^^xsd:dayTimeDuration > "-P3DT1H0M00S"^^xsd:dayTimeDuration -> "false"^^xsd:boolean
+    let day_time_duration_58 = duration_greater_than(b3, a3);
+    assert(day_time_duration_58 == false);
+    // "-P3DT2H0M00S"^^xsd:dayTimeDuration <= "-P3DT1H0M00S"^^xsd:dayTimeDuration -> "true"^^xsd:boolean
+    let day_time_duration_59 = duration_le(b3, a3);
+    assert(day_time_duration_59 == true);
+    // "-P3DT2H0M00S"^^xsd:dayTimeDuration >= "-P3DT1H0M00S"^^xsd:dayTimeDuration -> "false"^^xsd:boolean
+    let day_time_duration_60 = duration_ge(b3, a3);
+    assert(day_time_duration_60 == false);
+    // "-P3DT2H0M00S"^^xsd:dayTimeDuration + "-P3DT1H0M00S"^^xsd:dayTimeDuration -> "-P6DT3H"^^xsd:dayTimeDuration
+    let day_time_duration_61 = duration_add(b3, a3);
+    assert(duration_to_microseconds(day_time_duration_61) == -529200000000);
+    // "-P3DT2H0M00S"^^xsd:dayTimeDuration - "-P3DT1H0M00S"^^xsd:dayTimeDuration -> "-PT1H"^^xsd:dayTimeDuration
+    let day_time_duration_62 = duration_subtract(b3, a3);
+    assert(duration_to_microseconds(day_time_duration_62) == -3600000000);
+    // "-P3DT2H0M00S"^^xsd:dayTimeDuration * -1 -> "P3DT2H"^^xsd:dayTimeDuration
+    let day_time_duration_63 = duration_negate(b3);
+    assert(duration_to_microseconds(day_time_duration_63) == 266400000000);
+    let a4 = duration_from_microseconds(input(8640000000000001));
+    let b4 = duration_from_microseconds(input(8640000000000000));
+    // "P100000DT0H0M00.000001S"^^xsd:dayTimeDuration = "P100000DT0H0M00S"^^xsd:dayTimeDuration -> "false"^^xsd:boolean
+    let day_time_duration_64 = duration_equal(a4, b4);
+    assert(day_time_duration_64 == false);
+    // "P100000DT0H0M00.000001S"^^xsd:dayTimeDuration < "P100000DT0H0M00S"^^xsd:dayTimeDuration -> "false"^^xsd:boolean
+    let day_time_duration_65 = duration_less_than(a4, b4);
+    assert(day_time_duration_65 == false);
+    // "P100000DT0H0M00.000001S"^^xsd:dayTimeDuration > "P100000DT0H0M00S"^^xsd:dayTimeDuration -> "true"^^xsd:boolean
+    let day_time_duration_66 = duration_greater_than(a4, b4);
+    assert(day_time_duration_66 == true);
+    // "P100000DT0H0M00.000001S"^^xsd:dayTimeDuration <= "P100000DT0H0M00S"^^xsd:dayTimeDuration -> "false"^^xsd:boolean
+    let day_time_duration_67 = duration_le(a4, b4);
+    assert(day_time_duration_67 == false);
+    // "P100000DT0H0M00.000001S"^^xsd:dayTimeDuration >= "P100000DT0H0M00S"^^xsd:dayTimeDuration -> "true"^^xsd:boolean
+    let day_time_duration_68 = duration_ge(a4, b4);
+    assert(day_time_duration_68 == true);
+    // "P100000DT0H0M00.000001S"^^xsd:dayTimeDuration + "P100000DT0H0M00S"^^xsd:dayTimeDuration -> "P200000DT0.000001S"^^xsd:dayTimeDuration
+    let day_time_duration_69 = duration_add(a4, b4);
+    assert(duration_to_microseconds(day_time_duration_69) == 17280000000000001);
+    // "P100000DT0H0M00.000001S"^^xsd:dayTimeDuration - "P100000DT0H0M00S"^^xsd:dayTimeDuration -> "PT0.000001S"^^xsd:dayTimeDuration
+    let day_time_duration_70 = duration_subtract(a4, b4);
+    assert(duration_to_microseconds(day_time_duration_70) == 1);
+    // "P100000DT0H0M00.000001S"^^xsd:dayTimeDuration * -1 -> "-P100000DT0.000001S"^^xsd:dayTimeDuration
+    let day_time_duration_71 = duration_negate(a4);
+    assert(duration_to_microseconds(day_time_duration_71) == -8640000000000001);
+    // "P100000DT0H0M00S"^^xsd:dayTimeDuration = "P100000DT0H0M00.000001S"^^xsd:dayTimeDuration -> "false"^^xsd:boolean
+    let day_time_duration_72 = duration_equal(b4, a4);
+    assert(day_time_duration_72 == false);
+    // "P100000DT0H0M00S"^^xsd:dayTimeDuration < "P100000DT0H0M00.000001S"^^xsd:dayTimeDuration -> "true"^^xsd:boolean
+    let day_time_duration_73 = duration_less_than(b4, a4);
+    assert(day_time_duration_73 == true);
+    // "P100000DT0H0M00S"^^xsd:dayTimeDuration > "P100000DT0H0M00.000001S"^^xsd:dayTimeDuration -> "false"^^xsd:boolean
+    let day_time_duration_74 = duration_greater_than(b4, a4);
+    assert(day_time_duration_74 == false);
+    // "P100000DT0H0M00S"^^xsd:dayTimeDuration <= "P100000DT0H0M00.000001S"^^xsd:dayTimeDuration -> "true"^^xsd:boolean
+    let day_time_duration_75 = duration_le(b4, a4);
+    assert(day_time_duration_75 == true);
+    // "P100000DT0H0M00S"^^xsd:dayTimeDuration >= "P100000DT0H0M00.000001S"^^xsd:dayTimeDuration -> "false"^^xsd:boolean
+    let day_time_duration_76 = duration_ge(b4, a4);
+    assert(day_time_duration_76 == false);
+    // "P100000DT0H0M00S"^^xsd:dayTimeDuration + "P100000DT0H0M00.000001S"^^xsd:dayTimeDuration -> "P200000DT0.000001S"^^xsd:dayTimeDuration
+    let day_time_duration_77 = duration_add(b4, a4);
+    assert(duration_to_microseconds(day_time_duration_77) == 17280000000000001);
+    // "P100000DT0H0M00S"^^xsd:dayTimeDuration - "P100000DT0H0M00.000001S"^^xsd:dayTimeDuration -> "-PT0.000001S"^^xsd:dayTimeDuration
+    let day_time_duration_78 = duration_subtract(b4, a4);
+    assert(duration_to_microseconds(day_time_duration_78) == -1);
+    // "P100000DT0H0M00S"^^xsd:dayTimeDuration * -1 -> "-P100000D"^^xsd:dayTimeDuration
+    let day_time_duration_79 = duration_negate(b4);
+    assert(duration_to_microseconds(day_time_duration_79) == -8640000000000000);
+}
+
+/// xs:yearMonthDuration: order, sum and difference.
+#[test]
+fn differential_oracle_year_month_duration() {
+    let a0 = XsdYearMonthDuration::new(input(12));
+    let b0 = XsdYearMonthDuration::new(input(11));
+    // "P1Y0M"^^xsd:yearMonthDuration = "P0Y11M"^^xsd:yearMonthDuration -> "false"^^xsd:boolean
+    let year_month_duration_0 = ym_duration_equal(a0, b0);
+    assert(year_month_duration_0 == false);
+    // "P1Y0M"^^xsd:yearMonthDuration < "P0Y11M"^^xsd:yearMonthDuration -> "false"^^xsd:boolean
+    let year_month_duration_1 = ym_duration_less_than(a0, b0);
+    assert(year_month_duration_1 == false);
+    // "P1Y0M"^^xsd:yearMonthDuration > "P0Y11M"^^xsd:yearMonthDuration -> "true"^^xsd:boolean
+    let year_month_duration_2 = ym_duration_greater_than(a0, b0);
+    assert(year_month_duration_2 == true);
+    // "P1Y0M"^^xsd:yearMonthDuration <= "P0Y11M"^^xsd:yearMonthDuration -> "false"^^xsd:boolean
+    let year_month_duration_3 = ym_duration_le(a0, b0);
+    assert(year_month_duration_3 == false);
+    // "P1Y0M"^^xsd:yearMonthDuration >= "P0Y11M"^^xsd:yearMonthDuration -> "true"^^xsd:boolean
+    let year_month_duration_4 = ym_duration_ge(a0, b0);
+    assert(year_month_duration_4 == true);
+    // "P1Y0M"^^xsd:yearMonthDuration + "P0Y11M"^^xsd:yearMonthDuration -> "P1Y11M"^^xsd:yearMonthDuration
+    let year_month_duration_5 = ym_duration_add(a0, b0);
+    assert(year_month_duration_5.total_months == 23);
+    // "P1Y0M"^^xsd:yearMonthDuration - "P0Y11M"^^xsd:yearMonthDuration -> "P1M"^^xsd:yearMonthDuration
+    let year_month_duration_6 = ym_duration_subtract(a0, b0);
+    assert(year_month_duration_6.total_months == 1);
+    // "P1Y0M"^^xsd:yearMonthDuration * -1 -> "-P1Y"^^xsd:yearMonthDuration
+    let year_month_duration_7 = ym_duration_negate(a0);
+    assert(year_month_duration_7.total_months == -12);
+    // "P0Y11M"^^xsd:yearMonthDuration = "P1Y0M"^^xsd:yearMonthDuration -> "false"^^xsd:boolean
+    let year_month_duration_8 = ym_duration_equal(b0, a0);
+    assert(year_month_duration_8 == false);
+    // "P0Y11M"^^xsd:yearMonthDuration < "P1Y0M"^^xsd:yearMonthDuration -> "true"^^xsd:boolean
+    let year_month_duration_9 = ym_duration_less_than(b0, a0);
+    assert(year_month_duration_9 == true);
+    // "P0Y11M"^^xsd:yearMonthDuration > "P1Y0M"^^xsd:yearMonthDuration -> "false"^^xsd:boolean
+    let year_month_duration_10 = ym_duration_greater_than(b0, a0);
+    assert(year_month_duration_10 == false);
+    // "P0Y11M"^^xsd:yearMonthDuration <= "P1Y0M"^^xsd:yearMonthDuration -> "true"^^xsd:boolean
+    let year_month_duration_11 = ym_duration_le(b0, a0);
+    assert(year_month_duration_11 == true);
+    // "P0Y11M"^^xsd:yearMonthDuration >= "P1Y0M"^^xsd:yearMonthDuration -> "false"^^xsd:boolean
+    let year_month_duration_12 = ym_duration_ge(b0, a0);
+    assert(year_month_duration_12 == false);
+    // "P0Y11M"^^xsd:yearMonthDuration + "P1Y0M"^^xsd:yearMonthDuration -> "P1Y11M"^^xsd:yearMonthDuration
+    let year_month_duration_13 = ym_duration_add(b0, a0);
+    assert(year_month_duration_13.total_months == 23);
+    // "P0Y11M"^^xsd:yearMonthDuration - "P1Y0M"^^xsd:yearMonthDuration -> "-P1M"^^xsd:yearMonthDuration
+    let year_month_duration_14 = ym_duration_subtract(b0, a0);
+    assert(year_month_duration_14.total_months == -1);
+    // "P0Y11M"^^xsd:yearMonthDuration * -1 -> "-P11M"^^xsd:yearMonthDuration
+    let year_month_duration_15 = ym_duration_negate(b0);
+    assert(year_month_duration_15.total_months == -11);
+    let a1 = XsdYearMonthDuration::new(input(-1));
+    let b1 = XsdYearMonthDuration::new(input(1));
+    // "-P0Y1M"^^xsd:yearMonthDuration = "P0Y1M"^^xsd:yearMonthDuration -> "false"^^xsd:boolean
+    let year_month_duration_16 = ym_duration_equal(a1, b1);
+    assert(year_month_duration_16 == false);
+    // "-P0Y1M"^^xsd:yearMonthDuration < "P0Y1M"^^xsd:yearMonthDuration -> "true"^^xsd:boolean
+    let year_month_duration_17 = ym_duration_less_than(a1, b1);
+    assert(year_month_duration_17 == true);
+    // "-P0Y1M"^^xsd:yearMonthDuration > "P0Y1M"^^xsd:yearMonthDuration -> "false"^^xsd:boolean
+    let year_month_duration_18 = ym_duration_greater_than(a1, b1);
+    assert(year_month_duration_18 == false);
+    // "-P0Y1M"^^xsd:yearMonthDuration <= "P0Y1M"^^xsd:yearMonthDuration -> "true"^^xsd:boolean
+    let year_month_duration_19 = ym_duration_le(a1, b1);
+    assert(year_month_duration_19 == true);
+    // "-P0Y1M"^^xsd:yearMonthDuration >= "P0Y1M"^^xsd:yearMonthDuration -> "false"^^xsd:boolean
+    let year_month_duration_20 = ym_duration_ge(a1, b1);
+    assert(year_month_duration_20 == false);
+    // "-P0Y1M"^^xsd:yearMonthDuration + "P0Y1M"^^xsd:yearMonthDuration -> "P0M"^^xsd:yearMonthDuration
+    let year_month_duration_21 = ym_duration_add(a1, b1);
+    assert(year_month_duration_21.total_months == 0);
+    // "-P0Y1M"^^xsd:yearMonthDuration - "P0Y1M"^^xsd:yearMonthDuration -> "-P2M"^^xsd:yearMonthDuration
+    let year_month_duration_22 = ym_duration_subtract(a1, b1);
+    assert(year_month_duration_22.total_months == -2);
+    // "-P0Y1M"^^xsd:yearMonthDuration * -1 -> "P1M"^^xsd:yearMonthDuration
+    let year_month_duration_23 = ym_duration_negate(a1);
+    assert(year_month_duration_23.total_months == 1);
+    // "P0Y1M"^^xsd:yearMonthDuration = "-P0Y1M"^^xsd:yearMonthDuration -> "false"^^xsd:boolean
+    let year_month_duration_24 = ym_duration_equal(b1, a1);
+    assert(year_month_duration_24 == false);
+    // "P0Y1M"^^xsd:yearMonthDuration < "-P0Y1M"^^xsd:yearMonthDuration -> "false"^^xsd:boolean
+    let year_month_duration_25 = ym_duration_less_than(b1, a1);
+    assert(year_month_duration_25 == false);
+    // "P0Y1M"^^xsd:yearMonthDuration > "-P0Y1M"^^xsd:yearMonthDuration -> "true"^^xsd:boolean
+    let year_month_duration_26 = ym_duration_greater_than(b1, a1);
+    assert(year_month_duration_26 == true);
+    // "P0Y1M"^^xsd:yearMonthDuration <= "-P0Y1M"^^xsd:yearMonthDuration -> "false"^^xsd:boolean
+    let year_month_duration_27 = ym_duration_le(b1, a1);
+    assert(year_month_duration_27 == false);
+    // "P0Y1M"^^xsd:yearMonthDuration >= "-P0Y1M"^^xsd:yearMonthDuration -> "true"^^xsd:boolean
+    let year_month_duration_28 = ym_duration_ge(b1, a1);
+    assert(year_month_duration_28 == true);
+    // "P0Y1M"^^xsd:yearMonthDuration + "-P0Y1M"^^xsd:yearMonthDuration -> "P0M"^^xsd:yearMonthDuration
+    let year_month_duration_29 = ym_duration_add(b1, a1);
+    assert(year_month_duration_29.total_months == 0);
+    // "P0Y1M"^^xsd:yearMonthDuration - "-P0Y1M"^^xsd:yearMonthDuration -> "P2M"^^xsd:yearMonthDuration
+    let year_month_duration_30 = ym_duration_subtract(b1, a1);
+    assert(year_month_duration_30.total_months == 2);
+    // "P0Y1M"^^xsd:yearMonthDuration * -1 -> "-P1M"^^xsd:yearMonthDuration
+    let year_month_duration_31 = ym_duration_negate(b1);
+    assert(year_month_duration_31.total_months == -1);
+    let a2 = XsdYearMonthDuration::new(input(0));
+    let b2 = XsdYearMonthDuration::new(input(0));
+    // "P0Y0M"^^xsd:yearMonthDuration = "P0Y0M"^^xsd:yearMonthDuration -> "true"^^xsd:boolean
+    let year_month_duration_32 = ym_duration_equal(a2, b2);
+    assert(year_month_duration_32 == true);
+    // "P0Y0M"^^xsd:yearMonthDuration < "P0Y0M"^^xsd:yearMonthDuration -> "false"^^xsd:boolean
+    let year_month_duration_33 = ym_duration_less_than(a2, b2);
+    assert(year_month_duration_33 == false);
+    // "P0Y0M"^^xsd:yearMonthDuration > "P0Y0M"^^xsd:yearMonthDuration -> "false"^^xsd:boolean
+    let year_month_duration_34 = ym_duration_greater_than(a2, b2);
+    assert(year_month_duration_34 == false);
+    // "P0Y0M"^^xsd:yearMonthDuration <= "P0Y0M"^^xsd:yearMonthDuration -> "true"^^xsd:boolean
+    let year_month_duration_35 = ym_duration_le(a2, b2);
+    assert(year_month_duration_35 == true);
+    // "P0Y0M"^^xsd:yearMonthDuration >= "P0Y0M"^^xsd:yearMonthDuration -> "true"^^xsd:boolean
+    let year_month_duration_36 = ym_duration_ge(a2, b2);
+    assert(year_month_duration_36 == true);
+    // "P0Y0M"^^xsd:yearMonthDuration + "P0Y0M"^^xsd:yearMonthDuration -> "P0M"^^xsd:yearMonthDuration
+    let year_month_duration_37 = ym_duration_add(a2, b2);
+    assert(year_month_duration_37.total_months == 0);
+    // "P0Y0M"^^xsd:yearMonthDuration - "P0Y0M"^^xsd:yearMonthDuration -> "P0M"^^xsd:yearMonthDuration
+    let year_month_duration_38 = ym_duration_subtract(a2, b2);
+    assert(year_month_duration_38.total_months == 0);
+    // "P0Y0M"^^xsd:yearMonthDuration * -1 -> "P0M"^^xsd:yearMonthDuration
+    let year_month_duration_39 = ym_duration_negate(a2);
+    assert(year_month_duration_39.total_months == 0);
+    // "P0Y0M"^^xsd:yearMonthDuration = "P0Y0M"^^xsd:yearMonthDuration -> "true"^^xsd:boolean
+    let year_month_duration_40 = ym_duration_equal(b2, a2);
+    assert(year_month_duration_40 == true);
+    // "P0Y0M"^^xsd:yearMonthDuration < "P0Y0M"^^xsd:yearMonthDuration -> "false"^^xsd:boolean
+    let year_month_duration_41 = ym_duration_less_than(b2, a2);
+    assert(year_month_duration_41 == false);
+    // "P0Y0M"^^xsd:yearMonthDuration > "P0Y0M"^^xsd:yearMonthDuration -> "false"^^xsd:boolean
+    let year_month_duration_42 = ym_duration_greater_than(b2, a2);
+    assert(year_month_duration_42 == false);
+    // "P0Y0M"^^xsd:yearMonthDuration <= "P0Y0M"^^xsd:yearMonthDuration -> "true"^^xsd:boolean
+    let year_month_duration_43 = ym_duration_le(b2, a2);
+    assert(year_month_duration_43 == true);
+    // "P0Y0M"^^xsd:yearMonthDuration >= "P0Y0M"^^xsd:yearMonthDuration -> "true"^^xsd:boolean
+    let year_month_duration_44 = ym_duration_ge(b2, a2);
+    assert(year_month_duration_44 == true);
+    // "P0Y0M"^^xsd:yearMonthDuration + "P0Y0M"^^xsd:yearMonthDuration -> "P0M"^^xsd:yearMonthDuration
+    let year_month_duration_45 = ym_duration_add(b2, a2);
+    assert(year_month_duration_45.total_months == 0);
+    // "P0Y0M"^^xsd:yearMonthDuration - "P0Y0M"^^xsd:yearMonthDuration -> "P0M"^^xsd:yearMonthDuration
+    let year_month_duration_46 = ym_duration_subtract(b2, a2);
+    assert(year_month_duration_46.total_months == 0);
+    // "P0Y0M"^^xsd:yearMonthDuration * -1 -> "P0M"^^xsd:yearMonthDuration
+    let year_month_duration_47 = ym_duration_negate(b2);
+    assert(year_month_duration_47.total_months == 0);
+    let a3 = XsdYearMonthDuration::new(input(-25));
+    let b3 = XsdYearMonthDuration::new(input(-24));
+    // "-P2Y1M"^^xsd:yearMonthDuration = "-P2Y0M"^^xsd:yearMonthDuration -> "false"^^xsd:boolean
+    let year_month_duration_48 = ym_duration_equal(a3, b3);
+    assert(year_month_duration_48 == false);
+    // "-P2Y1M"^^xsd:yearMonthDuration < "-P2Y0M"^^xsd:yearMonthDuration -> "true"^^xsd:boolean
+    let year_month_duration_49 = ym_duration_less_than(a3, b3);
+    assert(year_month_duration_49 == true);
+    // "-P2Y1M"^^xsd:yearMonthDuration > "-P2Y0M"^^xsd:yearMonthDuration -> "false"^^xsd:boolean
+    let year_month_duration_50 = ym_duration_greater_than(a3, b3);
+    assert(year_month_duration_50 == false);
+    // "-P2Y1M"^^xsd:yearMonthDuration <= "-P2Y0M"^^xsd:yearMonthDuration -> "true"^^xsd:boolean
+    let year_month_duration_51 = ym_duration_le(a3, b3);
+    assert(year_month_duration_51 == true);
+    // "-P2Y1M"^^xsd:yearMonthDuration >= "-P2Y0M"^^xsd:yearMonthDuration -> "false"^^xsd:boolean
+    let year_month_duration_52 = ym_duration_ge(a3, b3);
+    assert(year_month_duration_52 == false);
+    // "-P2Y1M"^^xsd:yearMonthDuration + "-P2Y0M"^^xsd:yearMonthDuration -> "-P4Y1M"^^xsd:yearMonthDuration
+    let year_month_duration_53 = ym_duration_add(a3, b3);
+    assert(year_month_duration_53.total_months == -49);
+    // "-P2Y1M"^^xsd:yearMonthDuration - "-P2Y0M"^^xsd:yearMonthDuration -> "-P1M"^^xsd:yearMonthDuration
+    let year_month_duration_54 = ym_duration_subtract(a3, b3);
+    assert(year_month_duration_54.total_months == -1);
+    // "-P2Y1M"^^xsd:yearMonthDuration * -1 -> "P2Y1M"^^xsd:yearMonthDuration
+    let year_month_duration_55 = ym_duration_negate(a3);
+    assert(year_month_duration_55.total_months == 25);
+    // "-P2Y0M"^^xsd:yearMonthDuration = "-P2Y1M"^^xsd:yearMonthDuration -> "false"^^xsd:boolean
+    let year_month_duration_56 = ym_duration_equal(b3, a3);
+    assert(year_month_duration_56 == false);
+    // "-P2Y0M"^^xsd:yearMonthDuration < "-P2Y1M"^^xsd:yearMonthDuration -> "false"^^xsd:boolean
+    let year_month_duration_57 = ym_duration_less_than(b3, a3);
+    assert(year_month_duration_57 == false);
+    // "-P2Y0M"^^xsd:yearMonthDuration > "-P2Y1M"^^xsd:yearMonthDuration -> "true"^^xsd:boolean
+    let year_month_duration_58 = ym_duration_greater_than(b3, a3);
+    assert(year_month_duration_58 == true);
+    // "-P2Y0M"^^xsd:yearMonthDuration <= "-P2Y1M"^^xsd:yearMonthDuration -> "false"^^xsd:boolean
+    let year_month_duration_59 = ym_duration_le(b3, a3);
+    assert(year_month_duration_59 == false);
+    // "-P2Y0M"^^xsd:yearMonthDuration >= "-P2Y1M"^^xsd:yearMonthDuration -> "true"^^xsd:boolean
+    let year_month_duration_60 = ym_duration_ge(b3, a3);
+    assert(year_month_duration_60 == true);
+    // "-P2Y0M"^^xsd:yearMonthDuration + "-P2Y1M"^^xsd:yearMonthDuration -> "-P4Y1M"^^xsd:yearMonthDuration
+    let year_month_duration_61 = ym_duration_add(b3, a3);
+    assert(year_month_duration_61.total_months == -49);
+    // "-P2Y0M"^^xsd:yearMonthDuration - "-P2Y1M"^^xsd:yearMonthDuration -> "P1M"^^xsd:yearMonthDuration
+    let year_month_duration_62 = ym_duration_subtract(b3, a3);
+    assert(year_month_duration_62.total_months == 1);
+    // "-P2Y0M"^^xsd:yearMonthDuration * -1 -> "P2Y"^^xsd:yearMonthDuration
+    let year_month_duration_63 = ym_duration_negate(b3);
+    assert(year_month_duration_63.total_months == 24);
+    let a4 = XsdYearMonthDuration::new(input(120000));
+    let b4 = XsdYearMonthDuration::new(input(-120001));
+    // "P10000Y0M"^^xsd:yearMonthDuration = "-P10000Y1M"^^xsd:yearMonthDuration -> "false"^^xsd:boolean
+    let year_month_duration_64 = ym_duration_equal(a4, b4);
+    assert(year_month_duration_64 == false);
+    // "P10000Y0M"^^xsd:yearMonthDuration < "-P10000Y1M"^^xsd:yearMonthDuration -> "false"^^xsd:boolean
+    let year_month_duration_65 = ym_duration_less_than(a4, b4);
+    assert(year_month_duration_65 == false);
+    // "P10000Y0M"^^xsd:yearMonthDuration > "-P10000Y1M"^^xsd:yearMonthDuration -> "true"^^xsd:boolean
+    let year_month_duration_66 = ym_duration_greater_than(a4, b4);
+    assert(year_month_duration_66 == true);
+    // "P10000Y0M"^^xsd:yearMonthDuration <= "-P10000Y1M"^^xsd:yearMonthDuration -> "false"^^xsd:boolean
+    let year_month_duration_67 = ym_duration_le(a4, b4);
+    assert(year_month_duration_67 == false);
+    // "P10000Y0M"^^xsd:yearMonthDuration >= "-P10000Y1M"^^xsd:yearMonthDuration -> "true"^^xsd:boolean
+    let year_month_duration_68 = ym_duration_ge(a4, b4);
+    assert(year_month_duration_68 == true);
+    // "P10000Y0M"^^xsd:yearMonthDuration + "-P10000Y1M"^^xsd:yearMonthDuration -> "-P1M"^^xsd:yearMonthDuration
+    let year_month_duration_69 = ym_duration_add(a4, b4);
+    assert(year_month_duration_69.total_months == -1);
+    // "P10000Y0M"^^xsd:yearMonthDuration - "-P10000Y1M"^^xsd:yearMonthDuration -> "P20000Y1M"^^xsd:yearMonthDuration
+    let year_month_duration_70 = ym_duration_subtract(a4, b4);
+    assert(year_month_duration_70.total_months == 240001);
+    // "P10000Y0M"^^xsd:yearMonthDuration * -1 -> "-P10000Y"^^xsd:yearMonthDuration
+    let year_month_duration_71 = ym_duration_negate(a4);
+    assert(year_month_duration_71.total_months == -120000);
+    // "-P10000Y1M"^^xsd:yearMonthDuration = "P10000Y0M"^^xsd:yearMonthDuration -> "false"^^xsd:boolean
+    let year_month_duration_72 = ym_duration_equal(b4, a4);
+    assert(year_month_duration_72 == false);
+    // "-P10000Y1M"^^xsd:yearMonthDuration < "P10000Y0M"^^xsd:yearMonthDuration -> "true"^^xsd:boolean
+    let year_month_duration_73 = ym_duration_less_than(b4, a4);
+    assert(year_month_duration_73 == true);
+    // "-P10000Y1M"^^xsd:yearMonthDuration > "P10000Y0M"^^xsd:yearMonthDuration -> "false"^^xsd:boolean
+    let year_month_duration_74 = ym_duration_greater_than(b4, a4);
+    assert(year_month_duration_74 == false);
+    // "-P10000Y1M"^^xsd:yearMonthDuration <= "P10000Y0M"^^xsd:yearMonthDuration -> "true"^^xsd:boolean
+    let year_month_duration_75 = ym_duration_le(b4, a4);
+    assert(year_month_duration_75 == true);
+    // "-P10000Y1M"^^xsd:yearMonthDuration >= "P10000Y0M"^^xsd:yearMonthDuration -> "false"^^xsd:boolean
+    let year_month_duration_76 = ym_duration_ge(b4, a4);
+    assert(year_month_duration_76 == false);
+    // "-P10000Y1M"^^xsd:yearMonthDuration + "P10000Y0M"^^xsd:yearMonthDuration -> "-P1M"^^xsd:yearMonthDuration
+    let year_month_duration_77 = ym_duration_add(b4, a4);
+    assert(year_month_duration_77.total_months == -1);
+    // "-P10000Y1M"^^xsd:yearMonthDuration - "P10000Y0M"^^xsd:yearMonthDuration -> "-P20000Y1M"^^xsd:yearMonthDuration
+    let year_month_duration_78 = ym_duration_subtract(b4, a4);
+    assert(year_month_duration_78.total_months == -240001);
+    // "-P10000Y1M"^^xsd:yearMonthDuration * -1 -> "P10000Y1M"^^xsd:yearMonthDuration
+    let year_month_duration_79 = ym_duration_negate(b4);
+    assert(year_month_duration_79.total_months == 120001);
+}
+
+/// xs:dayTimeDuration times and divided by an integer. The quotients are exact.
+#[test]
+fn differential_oracle_day_time_scaled() {
+    let a0 = duration_from_microseconds(input(3600000000));
+    let b0 = input(-4);
+    // "P0DT1H0M00S"^^xsd:dayTimeDuration * -4 -> "-PT4H"^^xsd:dayTimeDuration
+    let day_time_scaled_0 = duration_multiply(a0, b0);
+    assert(duration_to_microseconds(day_time_scaled_0) == -14400000000);
+    // "P0DT1H0M00S"^^xsd:dayTimeDuration / -4 -> "-PT15M"^^xsd:dayTimeDuration
+    let day_time_scaled_1 = duration_divide(a0, b0);
+    assert(duration_to_microseconds(day_time_scaled_1) == -900000000);
+    let a1 = duration_from_microseconds(input(-86400000000));
+    let b1 = input(-3);
+    // "-P1DT0H0M00S"^^xsd:dayTimeDuration * -3 -> "P3D"^^xsd:dayTimeDuration
+    let day_time_scaled_2 = duration_multiply(a1, b1);
+    assert(duration_to_microseconds(day_time_scaled_2) == 259200000000);
+    // "-P1DT0H0M00S"^^xsd:dayTimeDuration / -3 -> "PT8H"^^xsd:dayTimeDuration
+    let day_time_scaled_3 = duration_divide(a1, b1);
+    assert(duration_to_microseconds(day_time_scaled_3) == 28800000000);
+    let a2 = duration_from_microseconds(input(7));
+    let b2 = input(7);
+    // "P0DT0H0M00.000007S"^^xsd:dayTimeDuration * 7 -> "PT0.000049S"^^xsd:dayTimeDuration
+    let day_time_scaled_4 = duration_multiply(a2, b2);
+    assert(duration_to_microseconds(day_time_scaled_4) == 49);
+    // "P0DT0H0M00.000007S"^^xsd:dayTimeDuration / 7 -> "PT0.000001S"^^xsd:dayTimeDuration
+    let day_time_scaled_5 = duration_divide(a2, b2);
+    assert(duration_to_microseconds(day_time_scaled_5) == 1);
+    let a3 = duration_from_microseconds(input(0));
+    let b3 = input(5);
+    // "P0DT0H0M00S"^^xsd:dayTimeDuration * 5 -> "PT0S"^^xsd:dayTimeDuration
+    let day_time_scaled_6 = duration_multiply(a3, b3);
+    assert(duration_to_microseconds(day_time_scaled_6) == 0);
+    // "P0DT0H0M00S"^^xsd:dayTimeDuration / 5 -> "PT0S"^^xsd:dayTimeDuration
+    let day_time_scaled_7 = duration_divide(a3, b3);
+    assert(duration_to_microseconds(day_time_scaled_7) == 0);
+}
+
+/// xs:yearMonthDuration times and divided by an integer. The quotients are whole months.
+#[test]
+fn differential_oracle_year_month_scaled() {
+    let a0 = XsdYearMonthDuration::new(input(18));
+    let b0 = input(-3);
+    // "P1Y6M"^^xsd:yearMonthDuration * -3 -> "-P4Y6M"^^xsd:yearMonthDuration
+    let year_month_scaled_0 = ym_duration_multiply(a0, b0);
+    assert(year_month_scaled_0.total_months == -54);
+    // "P1Y6M"^^xsd:yearMonthDuration / -3 -> "-P6M"^^xsd:yearMonthDuration
+    let year_month_scaled_1 = ym_duration_divide(a0, b0);
+    assert(year_month_scaled_1.total_months == -6);
+    let a1 = XsdYearMonthDuration::new(input(-14));
+    let b1 = input(7);
+    // "-P1Y2M"^^xsd:yearMonthDuration * 7 -> "-P8Y2M"^^xsd:yearMonthDuration
+    let year_month_scaled_2 = ym_duration_multiply(a1, b1);
+    assert(year_month_scaled_2.total_months == -98);
+    // "-P1Y2M"^^xsd:yearMonthDuration / 7 -> "-P2M"^^xsd:yearMonthDuration
+    let year_month_scaled_3 = ym_duration_divide(a1, b1);
+    assert(year_month_scaled_3.total_months == -2);
+    let a2 = XsdYearMonthDuration::new(input(-1));
+    let b2 = input(-1);
+    // "-P0Y1M"^^xsd:yearMonthDuration * -1 -> "P1M"^^xsd:yearMonthDuration
+    let year_month_scaled_4 = ym_duration_multiply(a2, b2);
+    assert(year_month_scaled_4.total_months == 1);
+    // "-P0Y1M"^^xsd:yearMonthDuration / -1 -> "P1M"^^xsd:yearMonthDuration
+    let year_month_scaled_5 = ym_duration_divide(a2, b2);
+    assert(year_month_scaled_5.total_months == 1);
+    let a3 = XsdYearMonthDuration::new(input(0));
+    let b3 = input(5);
+    // "P0Y0M"^^xsd:yearMonthDuration * 5 -> "P0M"^^xsd:yearMonthDuration
+    let year_month_scaled_6 = ym_duration_multiply(a3, b3);
+    assert(year_month_scaled_6.total_months == 0);
+    // "P0Y0M"^^xsd:yearMonthDuration / 5 -> "P0M"^^xsd:yearMonthDuration
+    let year_month_scaled_7 = ym_duration_divide(a3, b3);
+    assert(year_month_scaled_7.total_months == 0);
+}
+
+/// xs:dateTime in UTC plus and minus an xs:dayTimeDuration.
+#[test]
+fn differential_oracle_datetime_plus_day_time() {
+    let a0 = datetime_from_components_with_tz(input(1970), input(1), input(1), input(0), input(0), input(0), input(0), input(0));
+    let b0 = duration_from_microseconds(input(1));
+    // "1970-01-01T00:00:00Z"^^xsd:dateTime + "P0DT0H0M00.000001S"^^xsd:dayTimeDuration -> "1970-01-01T00:00:00.000001Z"^^xsd:dateTime
+    let datetime_plus_day_time_0 = datetime_add_duration(a0, b0);
+    assert(datetime_to_epoch_microseconds(datetime_plus_day_time_0) as i64 == 1);
+    assert(datetime_timezone_offset(datetime_plus_day_time_0) == 0);
+    // "1970-01-01T00:00:00Z"^^xsd:dateTime - "P0DT0H0M00.000001S"^^xsd:dayTimeDuration -> "1969-12-31T23:59:59.999999Z"^^xsd:dateTime
+    let datetime_plus_day_time_1 = datetime_subtract_duration(a0, b0);
+    assert(datetime_to_epoch_microseconds(datetime_plus_day_time_1) as i64 == -1);
+    assert(datetime_timezone_offset(datetime_plus_day_time_1) == 0);
+    let a1 = datetime_from_components_with_tz(input(2024), input(2), input(28), input(23), input(59), input(59), input(999999), input(0));
+    let b1 = duration_from_microseconds(input(86400000001));
+    // "2024-02-28T23:59:59.999999Z"^^xsd:dateTime + "P1DT0H0M00.000001S"^^xsd:dayTimeDuration -> "2024-03-01T00:00:00Z"^^xsd:dateTime
+    let datetime_plus_day_time_2 = datetime_add_duration(a1, b1);
+    assert(datetime_to_epoch_microseconds(datetime_plus_day_time_2) as i64 == 1709251200000000);
+    assert(datetime_timezone_offset(datetime_plus_day_time_2) == 0);
+    // "2024-02-28T23:59:59.999999Z"^^xsd:dateTime - "P1DT0H0M00.000001S"^^xsd:dayTimeDuration -> "2024-02-27T23:59:59.999998Z"^^xsd:dateTime
+    let datetime_plus_day_time_3 = datetime_subtract_duration(a1, b1);
+    assert(datetime_to_epoch_microseconds(datetime_plus_day_time_3) as i64 == 1709078399999998);
+    assert(datetime_timezone_offset(datetime_plus_day_time_3) == 0);
+    let a2 = datetime_from_components_with_tz(input(1969), input(12), input(31), input(12), input(0), input(0), input(0), input(0));
+    let b2 = duration_from_microseconds(input(-129600000000));
+    // "1969-12-31T12:00:00Z"^^xsd:dateTime + "-P1DT12H0M00S"^^xsd:dayTimeDuration -> "1969-12-30T00:00:00Z"^^xsd:dateTime
+    let datetime_plus_day_time_4 = datetime_add_duration(a2, b2);
+    assert(datetime_to_epoch_microseconds(datetime_plus_day_time_4) as i64 == -172800000000);
+    assert(datetime_timezone_offset(datetime_plus_day_time_4) == 0);
+    // "1969-12-31T12:00:00Z"^^xsd:dateTime - "-P1DT12H0M00S"^^xsd:dayTimeDuration -> "1970-01-02T00:00:00Z"^^xsd:dateTime
+    let datetime_plus_day_time_5 = datetime_subtract_duration(a2, b2);
+    assert(datetime_to_epoch_microseconds(datetime_plus_day_time_5) as i64 == 86400000000);
+    assert(datetime_timezone_offset(datetime_plus_day_time_5) == 0);
+    let a3 = datetime_from_components_with_tz(input(2000), input(1), input(1), input(0), input(0), input(0), input(0), input(0));
+    let b3 = duration_from_microseconds(input(34560000000000000));
+    // "2000-01-01T00:00:00Z"^^xsd:dateTime + "P400000DT0H0M00S"^^xsd:dayTimeDuration -> "3095-03-01T00:00:00Z"^^xsd:dateTime
+    let datetime_plus_day_time_6 = datetime_add_duration(a3, b3);
+    assert(datetime_to_epoch_microseconds(datetime_plus_day_time_6) as i64 == 35506684800000000);
+    assert(datetime_timezone_offset(datetime_plus_day_time_6) == 0);
+    // "2000-01-01T00:00:00Z"^^xsd:dateTime - "P400000DT0H0M00S"^^xsd:dayTimeDuration -> "0904-11-02T00:00:00Z"^^xsd:dateTime
+    let datetime_plus_day_time_7 = datetime_subtract_duration(a3, b3);
+    assert(datetime_to_epoch_microseconds(datetime_plus_day_time_7) as i64 == -33613315200000000);
+    assert(datetime_timezone_offset(datetime_plus_day_time_7) == 0);
+}
+
+/// xs:dateTime plus and minus an xs:yearMonthDuration, on the clock of its time zone.
+#[test]
+fn differential_oracle_datetime_plus_year_month() {
+    let a0 = datetime_from_components_with_tz(input(2024), input(1), input(31), input(1), input(0), input(0), input(0), input(120));
+    let b0 = XsdYearMonthDuration::new(input(1));
+    // "2024-01-31T01:00:00+02:00"^^xsd:dateTime + "P0Y1M"^^xsd:yearMonthDuration -> "2024-02-29T01:00:00+02:00"^^xsd:dateTime
+    let datetime_plus_year_month_0 = datetime_add_ym_duration(a0, b0);
+    assert(datetime_to_epoch_microseconds(datetime_plus_year_month_0) as i64 == 1709161200000000);
+    assert(datetime_timezone_offset(datetime_plus_year_month_0) == 120);
+    // "2024-01-31T01:00:00+02:00"^^xsd:dateTime - "P0Y1M"^^xsd:yearMonthDuration -> "2023-12-31T01:00:00+02:00"^^xsd:dateTime
+    let datetime_plus_year_month_1 = datetime_subtract_ym_duration(a0, b0);
+    assert(datetime_to_epoch_microseconds(datetime_plus_year_month_1) as i64 == 1703977200000000);
+    assert(datetime_timezone_offset(datetime_plus_year_month_1) == 120);
+    let a1 = datetime_from_components_with_tz(input(2023), input(12), input(31), input(23), input(30), input(0), input(250000), input(-60));
+    let b1 = XsdYearMonthDuration::new(input(-22));
+    // "2023-12-31T23:30:00.25-01:00"^^xsd:dateTime + "-P1Y10M"^^xsd:yearMonthDuration -> "2022-02-28T23:30:00.25-01:00"^^xsd:dateTime
+    let datetime_plus_year_month_2 = datetime_add_ym_duration(a1, b1);
+    assert(datetime_to_epoch_microseconds(datetime_plus_year_month_2) as i64 == 1646094600250000);
+    assert(datetime_timezone_offset(datetime_plus_year_month_2) == -60);
+    // "2023-12-31T23:30:00.25-01:00"^^xsd:dateTime - "-P1Y10M"^^xsd:yearMonthDuration -> "2025-10-31T23:30:00.25-01:00"^^xsd:dateTime
+    let datetime_plus_year_month_3 = datetime_subtract_ym_duration(a1, b1);
+    assert(datetime_to_epoch_microseconds(datetime_plus_year_month_3) as i64 == 1761957000250000);
+    assert(datetime_timezone_offset(datetime_plus_year_month_3) == -60);
+    let a2 = datetime_from_components_with_tz(input(2024), input(2), input(29), input(0), input(0), input(0), input(0), input(0));
+    let b2 = XsdYearMonthDuration::new(input(1200));
+    // "2024-02-29T00:00:00Z"^^xsd:dateTime + "P100Y0M"^^xsd:yearMonthDuration -> "2124-02-29T00:00:00Z"^^xsd:dateTime
+    let datetime_plus_year_month_4 = datetime_add_ym_duration(a2, b2);
+    assert(datetime_to_epoch_microseconds(datetime_plus_year_month_4) as i64 == 4864838400000000);
+    assert(datetime_timezone_offset(datetime_plus_year_month_4) == 0);
+    // "2024-02-29T00:00:00Z"^^xsd:dateTime - "P100Y0M"^^xsd:yearMonthDuration -> "1924-02-29T00:00:00Z"^^xsd:dateTime
+    let datetime_plus_year_month_5 = datetime_subtract_ym_duration(a2, b2);
+    assert(datetime_to_epoch_microseconds(datetime_plus_year_month_5) as i64 == -1446595200000000);
+    assert(datetime_timezone_offset(datetime_plus_year_month_5) == 0);
+    let a3 = datetime_from_components_with_tz(input(1970), input(1), input(1), input(0), input(0), input(0), input(0), input(840));
+    let b3 = XsdYearMonthDuration::new(input(1));
+    // "1970-01-01T00:00:00+14:00"^^xsd:dateTime + "P0Y1M"^^xsd:yearMonthDuration -> "1970-02-01T00:00:00+14:00"^^xsd:dateTime
+    let datetime_plus_year_month_6 = datetime_add_ym_duration(a3, b3);
+    assert(datetime_to_epoch_microseconds(datetime_plus_year_month_6) as i64 == 2628000000000);
+    assert(datetime_timezone_offset(datetime_plus_year_month_6) == 840);
+    // "1970-01-01T00:00:00+14:00"^^xsd:dateTime - "P0Y1M"^^xsd:yearMonthDuration -> "1969-12-01T00:00:00+14:00"^^xsd:dateTime
+    let datetime_plus_year_month_7 = datetime_subtract_ym_duration(a3, b3);
+    assert(datetime_to_epoch_microseconds(datetime_plus_year_month_7) as i64 == -2728800000000);
+    assert(datetime_timezone_offset(datetime_plus_year_month_7) == 840);
+    let a4 = datetime_from_components_with_tz(input(1), input(12), input(31), input(0), input(0), input(0), input(0), input(0));
+    let b4 = XsdYearMonthDuration::new(input(11));
+    // "0001-12-31T00:00:00Z"^^xsd:dateTime + "P0Y11M"^^xsd:yearMonthDuration -> "0002-11-30T00:00:00Z"^^xsd:dateTime
+    let datetime_plus_year_month_8 = datetime_add_ym_duration(a4, b4);
+    assert(datetime_to_epoch_microseconds(datetime_plus_year_month_8) as i64 == -62075289600000000);
+    assert(datetime_timezone_offset(datetime_plus_year_month_8) == 0);
+    // "0001-12-31T00:00:00Z"^^xsd:dateTime - "P0Y11M"^^xsd:yearMonthDuration -> "0001-01-31T00:00:00Z"^^xsd:dateTime
+    let datetime_plus_year_month_9 = datetime_subtract_ym_duration(a4, b4);
+    assert(datetime_to_epoch_microseconds(datetime_plus_year_month_9) as i64 == -62133004800000000);
+    assert(datetime_timezone_offset(datetime_plus_year_month_9) == 0);
+}
+
+/// xs:date plus and minus an xs:dayTimeDuration: the day of the sum with its midnight.
+#[test]
+fn differential_oracle_date_plus_day_time() {
+    let a0 = date_from_components_with_tz(input(1970), input(1), input(1), input(0));
+    let b0 = duration_from_microseconds(input(3600000000));
+    // "1970-01-01Z"^^xsd:date + "P0DT1H0M00S"^^xsd:dayTimeDuration -> "1970-01-01Z"^^xsd:date
+    let date_plus_day_time_0 = date_add_duration(a0, b0);
+    assert(year_from_date(date_plus_day_time_0) == 1970);
+    assert(month_from_date(date_plus_day_time_0) == 1);
+    assert(day_from_date(date_plus_day_time_0) == 1);
+    assert(date_plus_day_time_0.tz_offset_minutes == 0);
+    // "1970-01-01Z"^^xsd:date - "P0DT1H0M00S"^^xsd:dayTimeDuration -> "1969-12-31Z"^^xsd:date
+    let date_plus_day_time_1 = date_subtract_duration(a0, b0);
+    assert(year_from_date(date_plus_day_time_1) == 1969);
+    assert(month_from_date(date_plus_day_time_1) == 12);
+    assert(day_from_date(date_plus_day_time_1) == 31);
+    assert(date_plus_day_time_1.tz_offset_minutes == 0);
+    let a1 = date_from_components_with_tz(input(2024), input(3), input(1), input(330));
+    let b1 = duration_from_microseconds(input(86400000000));
+    // "2024-03-01+05:30"^^xsd:date + "P1DT0H0M00S"^^xsd:dayTimeDuration -> "2024-03-02+05:30"^^xsd:date
+    let date_plus_day_time_2 = date_add_duration(a1, b1);
+    assert(year_from_date(date_plus_day_time_2) == 2024);
+    assert(month_from_date(date_plus_day_time_2) == 3);
+    assert(day_from_date(date_plus_day_time_2) == 2);
+    assert(date_plus_day_time_2.tz_offset_minutes == 330);
+    // "2024-03-01+05:30"^^xsd:date - "P1DT0H0M00S"^^xsd:dayTimeDuration -> "2024-02-29+05:30"^^xsd:date
+    let date_plus_day_time_3 = date_subtract_duration(a1, b1);
+    assert(year_from_date(date_plus_day_time_3) == 2024);
+    assert(month_from_date(date_plus_day_time_3) == 2);
+    assert(day_from_date(date_plus_day_time_3) == 29);
+    assert(date_plus_day_time_3.tz_offset_minutes == 330);
+    let a2 = date_from_components_with_tz(input(2024), input(12), input(31), input(-840));
+    let b2 = duration_from_microseconds(input(-86400000001));
+    // "2024-12-31-14:00"^^xsd:date + "-P1DT0H0M00.000001S"^^xsd:dayTimeDuration -> "2024-12-29-14:00"^^xsd:date
+    let date_plus_day_time_4 = date_add_duration(a2, b2);
+    assert(year_from_date(date_plus_day_time_4) == 2024);
+    assert(month_from_date(date_plus_day_time_4) == 12);
+    assert(day_from_date(date_plus_day_time_4) == 29);
+    assert(date_plus_day_time_4.tz_offset_minutes == -840);
+    // "2024-12-31-14:00"^^xsd:date - "-P1DT0H0M00.000001S"^^xsd:dayTimeDuration -> "2025-01-01-14:00"^^xsd:date
+    let date_plus_day_time_5 = date_subtract_duration(a2, b2);
+    assert(year_from_date(date_plus_day_time_5) == 2025);
+    assert(month_from_date(date_plus_day_time_5) == 1);
+    assert(day_from_date(date_plus_day_time_5) == 1);
+    assert(date_plus_day_time_5.tz_offset_minutes == -840);
+    let a3 = date_from_components_with_tz(input(1900), input(2), input(28), input(0));
+    let b3 = duration_from_microseconds(input(169200000000));
+    // "1900-02-28Z"^^xsd:date + "P1DT23H0M00S"^^xsd:dayTimeDuration -> "1900-03-01Z"^^xsd:date
+    let date_plus_day_time_6 = date_add_duration(a3, b3);
+    assert(year_from_date(date_plus_day_time_6) == 1900);
+    assert(month_from_date(date_plus_day_time_6) == 3);
+    assert(day_from_date(date_plus_day_time_6) == 1);
+    assert(date_plus_day_time_6.tz_offset_minutes == 0);
+    // "1900-02-28Z"^^xsd:date - "P1DT23H0M00S"^^xsd:dayTimeDuration -> "1900-02-26Z"^^xsd:date
+    let date_plus_day_time_7 = date_subtract_duration(a3, b3);
+    assert(year_from_date(date_plus_day_time_7) == 1900);
+    assert(month_from_date(date_plus_day_time_7) == 2);
+    assert(day_from_date(date_plus_day_time_7) == 26);
+    assert(date_plus_day_time_7.tz_offset_minutes == 0);
+    let a4 = date_from_components_with_tz(input(2024), input(6), input(15), input(60));
+    let b4 = duration_from_microseconds(input(0));
+    // "2024-06-15+01:00"^^xsd:date + "P0DT0H0M00S"^^xsd:dayTimeDuration -> "2024-06-15+01:00"^^xsd:date
+    let date_plus_day_time_8 = date_add_duration(a4, b4);
+    assert(year_from_date(date_plus_day_time_8) == 2024);
+    assert(month_from_date(date_plus_day_time_8) == 6);
+    assert(day_from_date(date_plus_day_time_8) == 15);
+    assert(date_plus_day_time_8.tz_offset_minutes == 60);
+    // "2024-06-15+01:00"^^xsd:date - "P0DT0H0M00S"^^xsd:dayTimeDuration -> "2024-06-15+01:00"^^xsd:date
+    let date_plus_day_time_9 = date_subtract_duration(a4, b4);
+    assert(year_from_date(date_plus_day_time_9) == 2024);
+    assert(month_from_date(date_plus_day_time_9) == 6);
+    assert(day_from_date(date_plus_day_time_9) == 15);
+    assert(date_plus_day_time_9.tz_offset_minutes == 60);
+}
+
+/// xs:date plus and minus an xs:yearMonthDuration.
+#[test]
+fn differential_oracle_date_plus_year_month() {
+    let a0 = date_from_components_with_tz(input(2024), input(1), input(31), input(120));
+    let b0 = XsdYearMonthDuration::new(input(1));
+    // "2024-01-31+02:00"^^xsd:date + "P0Y1M"^^xsd:yearMonthDuration -> "2024-02-29+02:00"^^xsd:date
+    let date_plus_year_month_0 = date_add_ym_duration(a0, b0);
+    assert(year_from_date(date_plus_year_month_0) == 2024);
+    assert(month_from_date(date_plus_year_month_0) == 2);
+    assert(day_from_date(date_plus_year_month_0) == 29);
+    assert(date_plus_year_month_0.tz_offset_minutes == 120);
+    // "2024-01-31+02:00"^^xsd:date - "P0Y1M"^^xsd:yearMonthDuration -> "2023-12-31+02:00"^^xsd:date
+    let date_plus_year_month_1 = date_subtract_ym_duration(a0, b0);
+    assert(year_from_date(date_plus_year_month_1) == 2023);
+    assert(month_from_date(date_plus_year_month_1) == 12);
+    assert(day_from_date(date_plus_year_month_1) == 31);
+    assert(date_plus_year_month_1.tz_offset_minutes == 120);
+    let a1 = date_from_components_with_tz(input(2023), input(3), input(31), input(0));
+    let b1 = XsdYearMonthDuration::new(input(-1));
+    // "2023-03-31Z"^^xsd:date + "-P0Y1M"^^xsd:yearMonthDuration -> "2023-02-28Z"^^xsd:date
+    let date_plus_year_month_2 = date_add_ym_duration(a1, b1);
+    assert(year_from_date(date_plus_year_month_2) == 2023);
+    assert(month_from_date(date_plus_year_month_2) == 2);
+    assert(day_from_date(date_plus_year_month_2) == 28);
+    assert(date_plus_year_month_2.tz_offset_minutes == 0);
+    // "2023-03-31Z"^^xsd:date - "-P0Y1M"^^xsd:yearMonthDuration -> "2023-04-30Z"^^xsd:date
+    let date_plus_year_month_3 = date_subtract_ym_duration(a1, b1);
+    assert(year_from_date(date_plus_year_month_3) == 2023);
+    assert(month_from_date(date_plus_year_month_3) == 4);
+    assert(day_from_date(date_plus_year_month_3) == 30);
+    assert(date_plus_year_month_3.tz_offset_minutes == 0);
+    let a2 = date_from_components_with_tz(input(2024), input(2), input(29), input(-300));
+    let b2 = XsdYearMonthDuration::new(input(12));
+    // "2024-02-29-05:00"^^xsd:date + "P1Y0M"^^xsd:yearMonthDuration -> "2025-02-28-05:00"^^xsd:date
+    let date_plus_year_month_4 = date_add_ym_duration(a2, b2);
+    assert(year_from_date(date_plus_year_month_4) == 2025);
+    assert(month_from_date(date_plus_year_month_4) == 2);
+    assert(day_from_date(date_plus_year_month_4) == 28);
+    assert(date_plus_year_month_4.tz_offset_minutes == -300);
+    // "2024-02-29-05:00"^^xsd:date - "P1Y0M"^^xsd:yearMonthDuration -> "2023-02-28-05:00"^^xsd:date
+    let date_plus_year_month_5 = date_subtract_ym_duration(a2, b2);
+    assert(year_from_date(date_plus_year_month_5) == 2023);
+    assert(month_from_date(date_plus_year_month_5) == 2);
+    assert(day_from_date(date_plus_year_month_5) == 28);
+    assert(date_plus_year_month_5.tz_offset_minutes == -300);
+    let a3 = date_from_components_with_tz(input(1969), input(12), input(31), input(0));
+    let b3 = XsdYearMonthDuration::new(input(-1));
+    // "1969-12-31Z"^^xsd:date + "-P0Y1M"^^xsd:yearMonthDuration -> "1969-11-30Z"^^xsd:date
+    let date_plus_year_month_6 = date_add_ym_duration(a3, b3);
+    assert(year_from_date(date_plus_year_month_6) == 1969);
+    assert(month_from_date(date_plus_year_month_6) == 11);
+    assert(day_from_date(date_plus_year_month_6) == 30);
+    assert(date_plus_year_month_6.tz_offset_minutes == 0);
+    // "1969-12-31Z"^^xsd:date - "-P0Y1M"^^xsd:yearMonthDuration -> "1970-01-31Z"^^xsd:date
+    let date_plus_year_month_7 = date_subtract_ym_duration(a3, b3);
+    assert(year_from_date(date_plus_year_month_7) == 1970);
+    assert(month_from_date(date_plus_year_month_7) == 1);
+    assert(day_from_date(date_plus_year_month_7) == 31);
+    assert(date_plus_year_month_7.tz_offset_minutes == 0);
+}
+
+/// xs:time plus and minus an xs:dayTimeDuration, which starts again at midnight.
+#[test]
+fn differential_oracle_time_plus_day_time() {
+    let a0 = time_from_microseconds_with_tz(input(86399999999), input(0));
+    let b0 = duration_from_microseconds(input(1));
+    // "23:59:59.999999Z"^^xsd:time + "P0DT0H0M00.000001S"^^xsd:dayTimeDuration -> "00:00:00Z"^^xsd:time
+    let time_plus_day_time_0 = time_add_duration(a0, b0);
+    assert(hours_from_time(time_plus_day_time_0) == 0);
+    assert(minutes_from_time(time_plus_day_time_0) == 0);
+    assert(seconds_from_time(time_plus_day_time_0) as u32 * 1000000 + microseconds_from_time(time_plus_day_time_0) == 0);
+    assert(time_plus_day_time_0.tz_offset_minutes == 0);
+    // "23:59:59.999999Z"^^xsd:time - "P0DT0H0M00.000001S"^^xsd:dayTimeDuration -> "23:59:59.999998Z"^^xsd:time
+    let time_plus_day_time_1 = time_subtract_duration(a0, b0);
+    assert(hours_from_time(time_plus_day_time_1) == 23);
+    assert(minutes_from_time(time_plus_day_time_1) == 59);
+    assert(seconds_from_time(time_plus_day_time_1) as u32 * 1000000 + microseconds_from_time(time_plus_day_time_1) == 59999998);
+    assert(time_plus_day_time_1.tz_offset_minutes == 0);
+    let a1 = time_from_microseconds_with_tz(input(0), input(330));
+    let b1 = duration_from_microseconds(input(-1));
+    // "00:00:00+05:30"^^xsd:time + "-P0DT0H0M00.000001S"^^xsd:dayTimeDuration -> "23:59:59.999999+05:30"^^xsd:time
+    let time_plus_day_time_2 = time_add_duration(a1, b1);
+    assert(hours_from_time(time_plus_day_time_2) == 23);
+    assert(minutes_from_time(time_plus_day_time_2) == 59);
+    assert(seconds_from_time(time_plus_day_time_2) as u32 * 1000000 + microseconds_from_time(time_plus_day_time_2) == 59999999);
+    assert(time_plus_day_time_2.tz_offset_minutes == 330);
+    // "00:00:00+05:30"^^xsd:time - "-P0DT0H0M00.000001S"^^xsd:dayTimeDuration -> "00:00:00.000001+05:30"^^xsd:time
+    let time_plus_day_time_3 = time_subtract_duration(a1, b1);
+    assert(hours_from_time(time_plus_day_time_3) == 0);
+    assert(minutes_from_time(time_plus_day_time_3) == 0);
+    assert(seconds_from_time(time_plus_day_time_3) as u32 * 1000000 + microseconds_from_time(time_plus_day_time_3) == 1);
+    assert(time_plus_day_time_3.tz_offset_minutes == 330);
+    let a2 = time_from_microseconds_with_tz(input(43200000000), input(-300));
+    let b2 = duration_from_microseconds(input(306000000000));
+    // "12:00:00-05:00"^^xsd:time + "P3DT13H0M00S"^^xsd:dayTimeDuration -> "01:00:00-05:00"^^xsd:time
+    let time_plus_day_time_4 = time_add_duration(a2, b2);
+    assert(hours_from_time(time_plus_day_time_4) == 1);
+    assert(minutes_from_time(time_plus_day_time_4) == 0);
+    assert(seconds_from_time(time_plus_day_time_4) as u32 * 1000000 + microseconds_from_time(time_plus_day_time_4) == 0);
+    assert(time_plus_day_time_4.tz_offset_minutes == -300);
+    // "12:00:00-05:00"^^xsd:time - "P3DT13H0M00S"^^xsd:dayTimeDuration -> "23:00:00-05:00"^^xsd:time
+    let time_plus_day_time_5 = time_subtract_duration(a2, b2);
+    assert(hours_from_time(time_plus_day_time_5) == 23);
+    assert(minutes_from_time(time_plus_day_time_5) == 0);
+    assert(seconds_from_time(time_plus_day_time_5) as u32 * 1000000 + microseconds_from_time(time_plus_day_time_5) == 0);
+    assert(time_plus_day_time_5.tz_offset_minutes == -300);
+    let a3 = time_from_microseconds_with_tz(input(23400000000), input(0));
+    let b3 = duration_from_microseconds(input(86400000000));
+    // "06:30:00Z"^^xsd:time + "P1DT0H0M00S"^^xsd:dayTimeDuration -> "06:30:00Z"^^xsd:time
+    let time_plus_day_time_6 = time_add_duration(a3, b3);
+    assert(hours_from_time(time_plus_day_time_6) == 6);
+    assert(minutes_from_time(time_plus_day_time_6) == 30);
+    assert(seconds_from_time(time_plus_day_time_6) as u32 * 1000000 + microseconds_from_time(time_plus_day_time_6) == 0);
+    assert(time_plus_day_time_6.tz_offset_minutes == 0);
+    // "06:30:00Z"^^xsd:time - "P1DT0H0M00S"^^xsd:dayTimeDuration -> "06:30:00Z"^^xsd:time
+    let time_plus_day_time_7 = time_subtract_duration(a3, b3);
+    assert(hours_from_time(time_plus_day_time_7) == 6);
+    assert(minutes_from_time(time_plus_day_time_7) == 30);
+    assert(seconds_from_time(time_plus_day_time_7) as u32 * 1000000 + microseconds_from_time(time_plus_day_time_7) == 0);
+    assert(time_plus_day_time_7.tz_offset_minutes == 0);
+}
+
+/// fn:adjust-dateTime-to-timezone. Oracle: `ADJUST`.
+#[test]
+fn differential_oracle_adjust_datetime() {
+    let a0 = datetime_from_components_with_tz(input(2002), input(3), input(7), input(10), input(0), input(0), input(0), input(-420));
+    let b0 = input(-600);
+    // ADJUST("2002-03-07T10:00:00-07:00"^^xsd:dateTime, "-P0DT10H0M00S"^^xsd:dayTimeDuration) -> "2002-03-07T07:00:00-10:00"^^xsd:dateTime
+    let adjust_datetime_0 = adjust_datetime_to_timezone(a0, b0);
+    assert(datetime_to_epoch_microseconds(adjust_datetime_0) as i64 == 1015520400000000);
+    assert(datetime_timezone_offset(adjust_datetime_0) == -600);
+    let a1 = datetime_from_components_with_tz(input(2024), input(1), input(1), input(0), input(0), input(0), input(0), input(0));
+    let b1 = input(-1);
+    // ADJUST("2024-01-01T00:00:00Z"^^xsd:dateTime, "-P0DT0H1M00S"^^xsd:dayTimeDuration) -> "2023-12-31T23:59:00-00:01"^^xsd:dateTime
+    let adjust_datetime_1 = adjust_datetime_to_timezone(a1, b1);
+    assert(datetime_to_epoch_microseconds(adjust_datetime_1) as i64 == 1704067200000000);
+    assert(datetime_timezone_offset(adjust_datetime_1) == -1);
+    let a2 = datetime_from_components_with_tz(input(1969), input(12), input(31), input(23), input(0), input(0), input(1), input(-840));
+    let b2 = input(840);
+    // ADJUST("1969-12-31T23:00:00.000001-14:00"^^xsd:dateTime, "P0DT14H0M00S"^^xsd:dayTimeDuration) -> "1970-01-02T03:00:00.000001+14:00"^^xsd:dateTime
+    let adjust_datetime_2 = adjust_datetime_to_timezone(a2, b2);
+    assert(datetime_to_epoch_microseconds(adjust_datetime_2) as i64 == 46800000001);
+    assert(datetime_timezone_offset(adjust_datetime_2) == 840);
+    let a3 = datetime_from_components_with_tz(input(2024), input(6), input(15), input(12), input(0), input(0), input(0), input(330));
+    let b3 = input(0);
+    // ADJUST("2024-06-15T12:00:00+05:30"^^xsd:dateTime, "P0DT0H0M00S"^^xsd:dayTimeDuration) -> "2024-06-15T06:30:00Z"^^xsd:dateTime
+    let adjust_datetime_3 = adjust_datetime_to_timezone(a3, b3);
+    assert(datetime_to_epoch_microseconds(adjust_datetime_3) as i64 == 1718433000000000);
+    assert(datetime_timezone_offset(adjust_datetime_3) == 0);
+}
+
+/// fn:adjust-date-to-timezone. Oracle: `ADJUST`.
+#[test]
+fn differential_oracle_adjust_date() {
+    let a0 = date_from_components_with_tz(input(2002), input(3), input(7), input(-420));
+    let b0 = input(-600);
+    // ADJUST("2002-03-07-07:00"^^xsd:date, "-P0DT10H0M00S"^^xsd:dayTimeDuration) -> "2002-03-06-10:00"^^xsd:date
+    let adjust_date_0 = adjust_date_to_timezone(a0, b0);
+    assert(year_from_date(adjust_date_0) == 2002);
+    assert(month_from_date(adjust_date_0) == 3);
+    assert(day_from_date(adjust_date_0) == 6);
+    assert(adjust_date_0.tz_offset_minutes == -600);
+    let a1 = date_from_components_with_tz(input(2024), input(3), input(1), input(0));
+    let b1 = input(-1);
+    // ADJUST("2024-03-01Z"^^xsd:date, "-P0DT0H1M00S"^^xsd:dayTimeDuration) -> "2024-02-29-00:01"^^xsd:date
+    let adjust_date_1 = adjust_date_to_timezone(a1, b1);
+    assert(year_from_date(adjust_date_1) == 2024);
+    assert(month_from_date(adjust_date_1) == 2);
+    assert(day_from_date(adjust_date_1) == 29);
+    assert(adjust_date_1.tz_offset_minutes == -1);
+    let a2 = date_from_components_with_tz(input(2023), input(12), input(31), input(-840));
+    let b2 = input(840);
+    // ADJUST("2023-12-31-14:00"^^xsd:date, "P0DT14H0M00S"^^xsd:dayTimeDuration) -> "2024-01-01+14:00"^^xsd:date
+    let adjust_date_2 = adjust_date_to_timezone(a2, b2);
+    assert(year_from_date(adjust_date_2) == 2024);
+    assert(month_from_date(adjust_date_2) == 1);
+    assert(day_from_date(adjust_date_2) == 1);
+    assert(adjust_date_2.tz_offset_minutes == 840);
+    let a3 = date_from_components_with_tz(input(1970), input(1), input(1), input(840));
+    let b3 = input(-840);
+    // ADJUST("1970-01-01+14:00"^^xsd:date, "-P0DT14H0M00S"^^xsd:dayTimeDuration) -> "1969-12-30-14:00"^^xsd:date
+    let adjust_date_3 = adjust_date_to_timezone(a3, b3);
+    assert(year_from_date(adjust_date_3) == 1969);
+    assert(month_from_date(adjust_date_3) == 12);
+    assert(day_from_date(adjust_date_3) == 30);
+    assert(adjust_date_3.tz_offset_minutes == -840);
+    let a4 = date_from_components_with_tz(input(2024), input(6), input(15), input(330));
+    let b4 = input(330);
+    // ADJUST("2024-06-15+05:30"^^xsd:date, "P0DT5H30M00S"^^xsd:dayTimeDuration) -> "2024-06-15+05:30"^^xsd:date
+    let adjust_date_4 = adjust_date_to_timezone(a4, b4);
+    assert(year_from_date(adjust_date_4) == 2024);
+    assert(month_from_date(adjust_date_4) == 6);
+    assert(day_from_date(adjust_date_4) == 15);
+    assert(adjust_date_4.tz_offset_minutes == 330);
+}
+
+/// fn:adjust-time-to-timezone. Oracle: `ADJUST`.
+#[test]
+fn differential_oracle_adjust_time() {
+    let a0 = time_from_microseconds_with_tz(input(36000000000), input(-300));
+    let b0 = input(-600);
+    // ADJUST("10:00:00-05:00"^^xsd:time, "-P0DT10H0M00S"^^xsd:dayTimeDuration) -> "05:00:00-10:00"^^xsd:time
+    let adjust_time_0 = adjust_time_to_timezone(a0, b0);
+    assert(hours_from_time(adjust_time_0) == 5);
+    assert(minutes_from_time(adjust_time_0) == 0);
+    assert(seconds_from_time(adjust_time_0) as u32 * 1000000 + microseconds_from_time(adjust_time_0) == 0);
+    assert(adjust_time_0.tz_offset_minutes == -600);
+    let a1 = time_from_microseconds_with_tz(input(0), input(0));
+    let b1 = input(-1);
+    // ADJUST("00:00:00Z"^^xsd:time, "-P0DT0H1M00S"^^xsd:dayTimeDuration) -> "23:59:00-00:01"^^xsd:time
+    let adjust_time_1 = adjust_time_to_timezone(a1, b1);
+    assert(hours_from_time(adjust_time_1) == 23);
+    assert(minutes_from_time(adjust_time_1) == 59);
+    assert(seconds_from_time(adjust_time_1) as u32 * 1000000 + microseconds_from_time(adjust_time_1) == 0);
+    assert(adjust_time_1.tz_offset_minutes == -1);
+    let a2 = time_from_microseconds_with_tz(input(45296789000), input(-840));
+    let b2 = input(840);
+    // ADJUST("12:34:56.789-14:00"^^xsd:time, "P0DT14H0M00S"^^xsd:dayTimeDuration) -> "16:34:56.789+14:00"^^xsd:time
+    let adjust_time_2 = adjust_time_to_timezone(a2, b2);
+    assert(hours_from_time(adjust_time_2) == 16);
+    assert(minutes_from_time(adjust_time_2) == 34);
+    assert(seconds_from_time(adjust_time_2) as u32 * 1000000 + microseconds_from_time(adjust_time_2) == 56789000);
+    assert(adjust_time_2.tz_offset_minutes == 840);
+    let a3 = time_from_microseconds_with_tz(input(86399999999), input(840));
+    let b3 = input(-840);
+    // ADJUST("23:59:59.999999+14:00"^^xsd:time, "-P0DT14H0M00S"^^xsd:dayTimeDuration) -> "19:59:59.999999-14:00"^^xsd:time
+    let adjust_time_3 = adjust_time_to_timezone(a3, b3);
+    assert(hours_from_time(adjust_time_3) == 19);
+    assert(minutes_from_time(adjust_time_3) == 59);
+    assert(seconds_from_time(adjust_time_3) as u32 * 1000000 + microseconds_from_time(adjust_time_3) == 59999999);
+    assert(adjust_time_3.tz_offset_minutes == -840);
+}
+
+/// NOT oracle rows: here noir_XPath gives another answer than SPARQL and XPath. If this test
+/// fails, it may have been repaired. Then move the row in the generator (temporal.rs) from
+/// DIFFERENCES to its section.
+#[test]
+fn known_differences() {
+    // The time zone is lost, and with it the hour that the clock shows.
+    // "2024-06-15T08:00:00+05:00"^^xsd:dateTime + "P0DT1H0M00S"^^xsd:dayTimeDuration -> "2024-06-15T09:00:00+05:00"^^xsd:dateTime
+    let c0 = datetime_from_components_with_tz(input(2024), input(6), input(15), input(8), input(0), input(0), input(0), input(300));
+    let d0 = duration_from_microseconds(input(3600000000));
+    let difference_0 = datetime_add_duration(c0, d0);
+    assert(datetime_to_epoch_microseconds(difference_0) as i64 == 1718424000000000);
+    assert(datetime_timezone_offset(difference_0) == 0);
+    // The same for the difference.
+    // "2024-06-15T08:00:00+05:00"^^xsd:dateTime - "P0DT1H0M00S"^^xsd:dayTimeDuration -> "2024-06-15T07:00:00+05:00"^^xsd:dateTime
+    let c1 = datetime_from_components_with_tz(input(2024), input(6), input(15), input(8), input(0), input(0), input(0), input(300));
+    let d1 = duration_from_microseconds(input(3600000000));
+    let difference_1 = datetime_subtract_duration(c1, d1);
+    assert(datetime_to_epoch_microseconds(difference_1) as i64 == 1718416800000000);
+    assert(datetime_timezone_offset(difference_1) == 0);
+    // The days before 0000-03-01 are off by one: this answer is -0292-02-30.
+    // "-0292-03-01Z"^^xsd:date + "P0DT0H0M00S"^^xsd:dayTimeDuration -> "-0292-03-01Z"^^xsd:date
+    let c2 = date_from_components_with_tz(input(-292), input(3), input(1), input(0));
+    let d2 = duration_from_microseconds(input(0));
+    let difference_2 = date_add_duration(c2, d2);
+    assert(year_from_date(difference_2) == -292);
+    assert(month_from_date(difference_2) == 2);
+    assert(day_from_date(difference_2) == 30);
+    assert(difference_2.tz_offset_minutes == 0);
+    // The same for xs:dateTime.
+    // DAY("-0001-06-30T00:00:00Z"^^xsd:dateTime) -> "30"^^xsd:integer
+    let c3 = datetime_from_components_with_tz(input(-1), input(6), input(30), input(0), input(0), input(0), input(0), input(0));
+    let difference_3 = day_from_datetime(c3);
+    assert(difference_3 == 1);
+    // The time zone is passed over. The year starts five hours earlier there.
+    // "2024Z"^^xsd:gYear = "2024+05:00"^^xsd:gYear -> "false"^^xsd:boolean
+    let c4 = XsdGYear::new_with_tz(input(2024), input(0));
+    let d4 = XsdGYear::new_with_tz(input(2024), input(300));
+    let difference_4 = gyear_equal(c4, d4);
+    assert(difference_4 == true);
+    // Half a month is cut off. XPath rounds it up.
+    // "P0Y11M"^^xsd:yearMonthDuration / 2 -> "P6M"^^xsd:yearMonthDuration
+    let c5 = XsdYearMonthDuration::new(input(11));
+    let d5 = input(2);
+    let difference_5 = ym_duration_divide(c5, d5);
+    assert(difference_5.total_months == 5);
+}
+
+// Coverage: 1622 live assertions (0 commented out).

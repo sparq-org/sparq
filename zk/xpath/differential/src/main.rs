@@ -61,6 +61,8 @@
 //! [`check_circuit`] covers what that can't see: a call that the compiler already worked out
 //! fails on a wrong value too, but no circuit was involved.
 
+mod temporal;
+
 use sparq_core::Graph;
 use std::fmt::Write as FmtWrite;
 
@@ -818,6 +820,7 @@ struct Counts {
 
 /// What the generated file imports from `noir_XPath`.
 const IMPORTS: &[&str] = &[
+    "adjust_date_to_timezone, adjust_datetime_to_timezone, adjust_time_to_timezone,",
     "cast_double_to_integer, compare_double_float_eq, compare_double_float_ge,",
     "compare_double_float_gt, compare_double_float_le, compare_double_float_lt,",
     "compare_double_int_eq, compare_double_int_ge, compare_double_int_gt, compare_double_int_le,",
@@ -826,13 +829,28 @@ const IMPORTS: &[&str] = &[
     "compare_float_int_eq, compare_float_int_ge, compare_float_int_gt, compare_float_int_le,",
     "compare_float_int_lt, compare_int_double_eq, compare_int_double_ge, compare_int_double_gt,",
     "compare_int_double_le, compare_int_double_lt, compare_int_float_eq, compare_int_float_ge,",
-    "compare_int_float_gt, compare_int_float_le, compare_int_float_lt, contains,",
-    "datetime_from_components, datetime_less_than, day_from_datetime, duration_divide_by_duration,",
-    "duration_from_microseconds, ends_with, hours_from_datetime, max_int_partial, max_int_seq,",
-    "min_int_partial, min_int_seq, minutes_from_datetime, month_from_datetime, numeric_divide_int,",
-    "numeric_divide_int_as_double, round_double, seconds_from_datetime, starts_with,",
-    "string_length, substring, XsdDouble, XsdFloat, XsdYearMonthDuration, year_from_datetime,",
-    "ym_duration_divide_by_duration,",
+    "compare_int_float_gt, compare_int_float_le, compare_int_float_lt, contains, date_add_duration,",
+    "date_add_ym_duration, date_equal, date_from_components_with_tz, date_ge, date_greater_than,",
+    "date_le, date_less_than, date_subtract_duration, date_subtract_ym_duration,",
+    "datetime_add_duration, datetime_add_ym_duration, datetime_difference, datetime_equal,",
+    "datetime_from_components, datetime_from_components_with_tz, datetime_ge,",
+    "datetime_greater_than, datetime_le, datetime_less_than, datetime_subtract_duration,",
+    "datetime_subtract_ym_duration, datetime_timezone_offset, datetime_to_epoch_microseconds,",
+    "day_from_date, day_from_datetime, duration_add, duration_divide, duration_divide_by_duration,",
+    "duration_equal, duration_from_microseconds, duration_ge, duration_greater_than, duration_le,",
+    "duration_less_than, duration_multiply, duration_negate, duration_subtract,",
+    "duration_to_microseconds, ends_with, gyear_equal, hours_from_datetime, hours_from_time,",
+    "max_int_partial, max_int_seq, microseconds_from_datetime, microseconds_from_time,",
+    "min_int_partial, min_int_seq, minutes_from_datetime, minutes_from_time, month_from_date,",
+    "month_from_datetime, numeric_divide_int, numeric_divide_int_as_double, round_double,",
+    "seconds_from_datetime, seconds_from_time, starts_with, string_length, substring,",
+    "subtract_dates, subtract_times, time_add_duration, time_equal, time_from_microseconds_with_tz,",
+    "time_ge, time_greater_than, time_le, time_less_than, time_subtract_duration,",
+    "timezone_from_date, timezone_from_datetime, timezone_from_time, XsdDouble, XsdFloat, XsdGYear,",
+    "XsdYearMonthDuration, year_from_date, year_from_datetime, ym_duration_add, ym_duration_divide,",
+    "ym_duration_divide_by_duration, ym_duration_equal, ym_duration_ge, ym_duration_greater_than,",
+    "ym_duration_le, ym_duration_less_than, ym_duration_multiply, ym_duration_negate,",
+    "ym_duration_subtract,",
 ];
 
 fn header(out: &mut String, inject_fault: bool) {
@@ -1287,24 +1305,29 @@ fn gen_min_max(out: &mut String, g: &Graph, c: &mut Counts, f: &mut Faults) {
     }
 }
 
-/// The ratio of two durations. SPARQL has no such operator and the engine answers it with
-/// an error, so the oracle divides the two lengths instead.
+/// The ratio of two durations.
 fn gen_duration_ratio(out: &mut String, g: &Graph, c: &mut Counts, f: &mut Faults) {
     let day_time = ("day_time", "duration_divide_by_duration", "duration_from_microseconds");
     let year_month = ("year_month", "ym_duration_divide_by_duration", "XsdYearMonthDuration::new");
-    for ((kind, nfn, new), unit, corpus) in [
-        (day_time, "microseconds", DAY_TIME_RATIO_CORPUS),
-        (year_month, "months", YEAR_MONTH_RATIO_CORPUS),
+    for ((kind, nfn, new), unit, datatype, corpus) in [
+        (day_time, "microseconds", "dayTimeDuration", DAY_TIME_RATIO_CORPUS),
+        (year_month, "months", "yearMonthDuration", YEAR_MONTH_RATIO_CORPUS),
     ] {
         let test_fn = format!("differential_oracle_{kind}_duration_ratio");
-        writeln!(out, "/// The ratio of two durations, which is not cut to an integer (sq-3x7dl.9).").unwrap();
-        writeln!(out, "/// sparq-engine has no arithmetic on durations. Oracle: SPARQL double division of the").unwrap();
-        writeln!(out, "/// two lengths in {unit}, bit-cross-checked against native f64.").unwrap();
+        writeln!(out, "/// The ratio of two durations, which is not cut to an integer (sq-3x7dl.9). SPARQL returns").unwrap();
+        writeln!(out, "/// a decimal, noir_XPath a double. Oracle: SPARQL double division of the two lengths in").unwrap();
+        writeln!(out, "/// {unit}, bit-cross-checked against native f64 and compared with that decimal.").unwrap();
         writeln!(out, "#[test]").unwrap();
         writeln!(out, "fn {test_fn}() {{").unwrap();
         for &(a_lex, a, b_lex, b) in corpus {
             let expr = format!("xsd:double(\"{a}\") / xsd:double(\"{b}\")");
-            let bits = oracle_double_bits(g, &expr, (a as f64) / (b as f64));
+            let ratio = (a as f64) / (b as f64);
+            let bits = oracle_double_bits(g, &expr, ratio);
+            let expr = format!("\"{a_lex}\"^^xsd:{datatype} / \"{b_lex}\"^^xsd:{datatype}");
+            let decimal = oracle_term(g, &expr).unwrap_or_else(|| panic!("oracle `{expr}` errored"));
+            let decimal: f64 = lexical(&decimal, "decimal", &expr).parse().expect("a decimal");
+            // The engine keeps 18 digits after the point.
+            assert!((decimal - ratio).abs() <= ratio.abs() * f64::EPSILON + 1e-18, "`{expr}` is {decimal}, not {ratio}");
             writeln!(out, "    // {a_lex} / {b_lex} -> {:?}", f64::from_bits(bits)).unwrap();
             let call = format!("{nfn}({new}({}), {new}({}))", input(a), input(b));
             let line = format!("    assert({call}.to_bits() == {});", hex64(bits));
@@ -1445,6 +1468,7 @@ fn generate_noir_file(inject_fault: bool) -> Generated {
     gen_datetime(&mut out, &g, &mut counts, &mut faults);
     gen_min_max(&mut out, &g, &mut counts, &mut faults);
     gen_duration_ratio(&mut out, &g, &mut counts, &mut faults);
+    temporal::generate(&mut out, &g, &mut counts, &mut faults);
 
     writeln!(out, "// Coverage: {} live assertions (0 commented out).", counts.assertions).unwrap();
 
@@ -1945,7 +1969,7 @@ mod tests {
         let clean = generate_noir_file(false);
         let faulty = generate_noir_file(true);
         let (a, b) = (live_assertions_by_test(&clean.src), live_assertions_by_test(&faulty.src));
-        assert_eq!(a.len(), 18, "the generated file must still carry 18 test functions");
+        assert_eq!(a.len(), 35, "the generated file must still carry 35 test functions");
         assert_eq!(a.iter().map(|(_, l)| l.len()).sum::<usize>(), clean.assertions);
 
         for ((name, before), (faulty_name, after)) in a.iter().zip(&b) {
@@ -1955,7 +1979,7 @@ mod tests {
             assert_eq!(changed.len(), 1, "wanted one corrupted assertion in {name}: {changed:?}");
             assert!(changed[0].contains(FAULT_MESSAGE));
         }
-        assert_eq!(b.len(), 18);
+        assert_eq!(b.len(), 35);
         assert_eq!(clean.src.matches(FAULT_MESSAGE).count(), 0);
     }
 
@@ -2046,7 +2070,7 @@ mod tests {
         let unknown = run(&|name| {
             (name == names[0]).then(|| event(name, "failed", &failure) + &event("other", "failed", &failure))
         });
-        assert_eq!(unknown, Err("19 tests ran, 18 were generated\n".to_string()));
+        assert_eq!(unknown, Err("36 tests ran, 35 were generated\n".to_string()));
     }
 
     /// A test counts as a circuit only if the compiler left something to check for each of
@@ -2106,17 +2130,5 @@ mod tests {
         // Not the file with the exports, or not in a form this can read.
         assert!(new_substring_exports("").is_err());
         assert!(new_substring_exports(&known.replace("substring_after, ", "")).is_err());
-    }
-
-    /// The duration rows divide two lengths because the engine can't divide two durations.
-    /// The day it can, this test fails: then ask it for the ratio itself.
-    #[test]
-    fn the_engine_has_no_arithmetic_on_durations() {
-        let g = oracle_graph();
-        for (kind, a, b) in [("dayTime", "PT1H", "PT40M"), ("yearMonth", "P3Y", "P2Y")] {
-            let literal = |lex: &str| format!("\"{lex}\"^^xsd:{kind}Duration");
-            assert_eq!(oracle_term(&g, &literal(a)), Some(literal(a).replace("xsd:", &format!("<{XSD}")) + ">"));
-            assert_eq!(oracle_term(&g, &format!("{} / {}", literal(a), literal(b))), None);
-        }
     }
 }

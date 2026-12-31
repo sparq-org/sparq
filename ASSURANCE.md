@@ -108,7 +108,8 @@ handful — see *Limits*), over a
 unicode-aware corpus covering precisely the edges qt3 lacks (non-exact `op:numeric-divide`,
 `fn:substring` with `start < 1`, mixed numeric comparisons with large integers, NaN and signed
 zeros, NUL-padded and multibyte strings, pre-1970 `xs:dateTime`, `fn:min`/`fn:max` over nothing,
-ratios of durations) — the cases beads `sq-3x7dl.4`–`.9` fixed.
+ratios of durations) — the cases beads `sq-3x7dl.4`–`.9` fixed — and dates, times and durations:
+order, arithmetic, parts and time zones.
 
 - **See it run:** [`shacl-diff-fuzz.yml`](.github/workflows/shacl-diff-fuzz.yml) (daily, after a change);
   [`xpath-differential.yml`](.github/workflows/xpath-differential.yml) (the M1 oracle, plus a
@@ -128,9 +129,10 @@ ratios of durations) — the cases beads `sq-3x7dl.4`–`.9` fixed.
   Noir→ACIR→Barretenberg lowering — `nargo test` solves the ACIR for the given inputs and makes
   no proof. The floating point answers, mixed comparisons and casts are cross-checked against native Rust
   and the `fn:substring` answers against an F&O window reference, and a disagreement aborts
-  generation; the other answers (string length, string predicates, dateTime, minimum and
-  maximum) rest on sparq-engine alone, and the ratio of two durations is asked as a division of
-  their lengths. The two engine bugs the cross-checks found (`SUBSTR` with `start < 1`, the sign of a
+  generation; the other answers (string length, string predicates, dates, times, durations,
+  minimum and maximum) rest on sparq-engine alone, and the ratio of two durations is asked as a
+  division of their lengths. Where `noir_XPath` is known to differ on dates and durations, the test
+  function `known_differences` pins its answer of today. The two engine bugs the cross-checks found (`SUBSTR` with `start < 1`, the sign of a
   zero `ROUND`) were fixed in sparq-engine. Unit tests
   pin that no assertion is ever emitted commented out and that those edges reach the circuit
   live with their F&O values.

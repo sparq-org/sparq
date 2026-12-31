@@ -31,6 +31,10 @@ corpus lacks:
 | `xs:integer(xs:double)` | truncation toward zero, negatives, `2^53` |
 | `fn:round` | ties toward `+∞`, negatives |
 | `xs:dateTime` | **pre-1970** (negative epoch) component extraction + epoch-straddling ordering |
+| `xs:dateTime`, `xs:date`, `xs:time` | order, equality, difference and every part, over different time zones; leap days, the end of a year, one microsecond, a day that differs between two zones |
+| dates and times ± durations | leap days, the last day of a month, the end of a year, past midnight; months are counted on the clock of the time zone |
+| `fn:adjust-*-to-timezone` | zones from `-14:00` to `+14:00`, over the end of a day, a month and a year |
+| `xs:dayTimeDuration`, `xs:yearMonthDuration` | order, sum, difference, negation, times and divided by an integer, both signs and zero |
 | `fn:min` / `fn:max` over integers | the **empty** sequence, groups on one side of zero, both ends of `i64`, arrays with values behind the given length |
 | duration ÷ duration | ratios that are **not integers**, negative and zero durations, both subtypes |
 
@@ -42,7 +46,7 @@ doubles as their **regression oracle**.
 No expected value is hand-written; each is read back from a real `BIND(<expr> AS ?out)`, or
 from an aggregate query for `fn:min` and `fn:max`. The floating point and substring answers are
 then cross-checked, and a mismatch **aborts generation**. The other answers (string length,
-string predicates, dateTime, minimum and maximum) rest on sparq-engine alone.
+string predicates, dates, times, durations, minimum and maximum) rest on sparq-engine alone.
 
 - **IEEE** — every `xs:double` and `xs:float` value is recomputed with native Rust and compared
   bit-for-bit, so a lossy serialization can never pin a wrong bit pattern. Every mixed
@@ -74,9 +78,14 @@ F&O on both.
 **Three groups of rows have another reference**, and the generated file says so:
 
 - `numeric_divide_int` (`idiv`), for which SPARQL has no operator: Rust integer division.
-- The ratio of two durations. The engine has no arithmetic on durations, so the oracle divides
-  the two lengths as doubles. `the_engine_has_no_arithmetic_on_durations` fails the day it does.
-- `substring_still_counts_bytes`, a guard and not a comparison; see the scope limit below.
+- The ratio of two durations. SPARQL returns a decimal and `noir_XPath` a double, so the oracle
+  divides the two lengths as doubles. The decimal is compared with that double.
+- `substring_still_counts_bytes` and `known_differences`, which are guards and not comparisons;
+  see the limits below.
+
+Arithmetic on dates, times and durations is
+[SEP-0002](https://github.com/w3c/sparql-dev/blob/main/SEP/SEP-0002/sep-0002.md), so the harness
+builds sparq-engine with its feature `sep-0002`.
 
 ## Self-test: every test function runs a circuit and can fail
 
@@ -147,9 +156,19 @@ the driver script stops at any substring function in the exports of `noir_XPath`
 harness does not know. Then call the new primitive from the multibyte rows and drop the
 conversion.
 
-**Known scope limit — durations are not ordered here.** sparq-engine compares two
-`xs:duration` literals of one datatype by their lexical forms, so its answers are no oracle for
-`duration_less_than` and its siblings.
+**Known differences — dates, times and durations.** In a few places `noir_XPath` v0.3.0 gives
+another answer than SPARQL and XPath. The test function `known_differences` pins its answers of
+today and fails when one changes, so that a repair is noticed. The rows and reasons are in
+`DIFFERENCES` in `src/temporal.rs`:
+
+- `datetime_add_duration` and `datetime_subtract_duration` return the right instant in UTC. The
+  time zone of the dateTime is lost, and with it the hour that `HOURS` reads.
+- The calendar is off by one on many days before `0000-03-01`.
+- `gyear_equal` passes over the time zone.
+- `ym_duration_divide` cuts off half a month, which XPath rounds up.
+
+**Known scope limit — time zones.** Every date and time in the corpus has a time zone.
+`noir_XPath` takes UTC where there is none, and SPARQL has no such default.
 
 **Known scope limit — aggregates.** Of the aggregates only `fn:min` and `fn:max` over
 integers are sampled. The harness carries no evidence about `fn:sum`, nor about `fn:avg`, which
