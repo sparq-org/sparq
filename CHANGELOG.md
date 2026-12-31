@@ -378,6 +378,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   pattern, whatever the variable is called, and `BrTpfSource::solutions` returns each match
   once. `encode_bindings_text` takes the pattern as its first argument.
 
+- **sparq-text:** `text:` predicates work inside `EXISTS` and `NOT EXISTS`. Before, they matched
+  nothing there, so `EXISTS` was always false and `NOT EXISTS` always true. Inside a property path
+  they are now an error. `TextIndex::apply_delta` also indexes a literal that stands inside a
+  triple term, as a fresh build does. With the `highlight` feature, `snippet` keeps a leading
+  word that starts exactly where the context starts, such as the first word of the text.
+  `Analyzer::CjkNgram` makes no character pair over a space or a punctuation mark, so a query
+  for `東京 大阪` finds a text with both names.
+
 ### Merged changes
 
 - **BREAKING** feat(jsonld): read JSON\-LD in the Solid server and credential code with sparq\-jsonld \(\#7889\) (#7889)
