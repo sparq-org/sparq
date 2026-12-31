@@ -210,6 +210,10 @@ Only container images were published. Use 0.2.1.
   default 4) or is truncated with reason `snapshot-pressure`. A client that keeps accepting
   bytes is not cut off by this, however slow.
 
+- **sparq-reason, sparq-reason-wasm:** N3 rules in WebAssembly use the fast paths for transitive
+  properties and joins with IRIs of up to 72 characters, as on other machines. Before, IRIs
+  longer than 36 characters switched them off there.
+
 - **sparq-cli, sparq-server:** default builds read RDF/XML files. The streaming and external
   loaders of `sparq-core` read it too, where they took such a file for N-Triples.
 - **sparq-cli:** `--shapes` reads files named `.rdf` and `.owl` as RDF/XML.
