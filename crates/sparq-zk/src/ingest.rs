@@ -315,7 +315,9 @@ mod tests {
         assert!(matches!(mint.register(s), Err(IngestError::SaltCollision)));
         // A genuinely fresh external salt is accepted.
         let fresh = crate::encode::salt_from_bytes(&[0xABu8; 32]);
+        assert!(mint.contains(&s) && !mint.contains(&fresh));
         assert!(mint.register(fresh).is_ok());
+        assert!(mint.contains(&fresh));
         // ...and re-registering THAT one now also collides.
         assert!(matches!(mint.register(fresh), Err(IngestError::SaltCollision)));
     }
@@ -347,6 +349,7 @@ mod tests {
         let c0 = ds.graphs[0].commitment.commitment;
         let c1 = ds.graphs[1].commitment.commitment;
         assert_ne!(c0, c1, "per-named-graph commitments must be distinct");
+        assert_eq!(ds.commitments(), [c0, c1]);
         // Each commitment covers only its own graph's leaves.
         assert_eq!(ds.graphs[0].commitment.leaves.len(), 2);
         assert_eq!(ds.graphs[1].commitment.leaves.len(), 2);

@@ -995,6 +995,44 @@ mod tests {
         assert!(read_registry(&g).is_empty());
     }
 
+    // An entry is read only if every part is what the registry writes: a value of
+    // another datatype and an unknown status drop it, and a revoked entry stays revoked.
+    #[test]
+    fn an_entry_is_read_as_written_or_not_at_all() {
+        let read = |edit: &dyn Fn(&str, &mut Term)| {
+            let mut e = entry("https://dmv.example/vc/lic-123");
+            e.status = Status::Revoked;
+            let mut dict = Dict::new();
+            let mut ids = Vec::new();
+            for mut t in e.to_triples() {
+                let Term::NamedNode(p) = &t[1] else { unreachable!("a predicate is an IRI") };
+                let p = p.as_str().to_owned();
+                edit(&p, &mut t[2]);
+                ids.push(t.each_ref().map(|x| dict.intern(x)));
+            }
+            let mut g = Graph::load_str("", "turtle").unwrap();
+            let name = Term::NamedNode(NamedNode::new_unchecked(ZK_GRAPH));
+            g.add_named(name, Graph::from_parts(dict, ids)).unwrap();
+            (e, read_registry(&g))
+        };
+        let (e, back) = read(&|_, _| ());
+        assert_eq!(back, [e]);
+        for field in [ZK_COMMITMENT, ZK_RDFC10_SALT] {
+            let (_, back) = read(&|p, o| {
+                if let (true, Term::Literal(l)) = (p == field, &*o) {
+                    *o = Term::Literal(oxrdf::Literal::new_simple_literal(l.value()));
+                }
+            });
+            assert!(back.is_empty(), "{field}");
+        }
+        let (_, back) = read(&|p, o| {
+            if p == ZK_STATUS {
+                *o = Term::NamedNode(NamedNode::new_unchecked("https://sparq.dev/ns/zk#paused"));
+            }
+        });
+        assert!(back.is_empty());
+    }
+
     #[test]
     fn proof_graph_convention() {
         let d = NamedNode::new("https://dmv.example/vc/lic-123").unwrap();

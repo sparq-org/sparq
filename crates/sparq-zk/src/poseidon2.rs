@@ -213,4 +213,30 @@ mod tests {
         assert_ne!(e, Fr::from(0u64), "empty input runs the final permutation, not identity");
         assert_ne!(e, hash(&[Fr::from(0u64)]), "length enters the IV (0 vs 1 element)");
     }
+
+    // Constraint backends rebuild the permutation from `parameters`, so the
+    // definition with plain matrices must give the same result with them.
+    #[test]
+    fn parameters_define_the_permutation() {
+        let (diagonal, rounds) = parameters();
+        let external = [[5, 7, 1, 3], [4, 6, 1, 1], [1, 3, 5, 7], [1, 1, 4, 6]].map(|r| r.map(Fr::from));
+        let apply = |m: &[[Fr; T]; T], s: [Fr; T]| m.map(|row| (0..T).map(|i| row[i] * s[i]).sum::<Fr>());
+        let mut internal = [[Fr::from(1u64); T]; T];
+        for (i, d) in diagonal.iter().enumerate() {
+            internal[i][i] += d;
+        }
+        let power = |x: Fr| x * x * x * x * x;
+        let input = [3u64, 1, 4, 1].map(Fr::from);
+        let mut state = apply(&external, input);
+        for (r, constants) in rounds.iter().enumerate() {
+            let full = !(ROUNDS_F / 2..ROUNDS_F / 2 + ROUNDS_P).contains(&r);
+            for i in 0..T {
+                if full || i == 0 {
+                    state[i] = power(state[i] + constants[i]);
+                }
+            }
+            state = apply(if full { &external } else { &internal }, state);
+        }
+        assert_eq!(state, permutation(&input));
+    }
 }
