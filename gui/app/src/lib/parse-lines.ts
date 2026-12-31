@@ -28,19 +28,22 @@ export async function parseLineDocument(
   report: ReportProgress,
 ): Promise<string> {
   const quads = new Set<string>();
-  try {
-    for (let start = 0; start < text.length; ) {
-      const newline = text.indexOf("\n", start + SLICE_LENGTH);
-      const end = newline === -1 ? text.length : newline + 1;
-      for (const quad of parse(text.slice(start, end)).split("\n")) {
-        if (quad !== "") quads.add(quad);
-      }
-      start = end;
-      report("parse", start, text.length);
-      await yieldToBrowser();
+  const newline = /\r\n?|\n/g;
+  for (let start = 0; start < text.length; ) {
+    newline.lastIndex = start + SLICE_LENGTH;
+    const end = newline.test(text) ? newline.lastIndex : text.length;
+    let slice: string;
+    try {
+      slice = parse(text.slice(start, end));
+    } catch {
+      return parse(text);
     }
-  } catch {
-    return parse(text);
+    for (const quad of slice.split("\n")) {
+      if (quad !== "") quads.add(quad);
+    }
+    start = end;
+    report("parse", start, text.length);
+    await yieldToBrowser();
   }
   return Array.from(quads).join("\n");
 }

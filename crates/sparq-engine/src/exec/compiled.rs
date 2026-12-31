@@ -2386,6 +2386,15 @@ pub(super) fn equal_compiled(
             return Ok(Value::Bool(x == y));
         }
     }
+    // Text and nodes come before dates, which take a lookup for each operand.
+    #[cfg(not(target_arch = "wasm32"))]
+    let (skip_left, numeric) = match borrowed::equal(graph, row, a, c) {
+        Ok(eq) => return Ok(Value::Bool(eq)),
+        Err(borrowed::Declined::NonLiteral) => (false, false),
+        Err(reason) => (reason == borrowed::Declined::LeftRead, true),
+    };
+    #[cfg(target_arch = "wasm32")]
+    let (skip_left, numeric) = (false, false);
     if let (Some(ta), Some(tb)) =
         (eval_compiled_temporal(graph, local, row, a), eval_compiled_temporal(graph, local, row, c))
     {
@@ -2398,14 +2407,6 @@ pub(super) fn equal_compiled(
         });
     }
     #[cfg(not(target_arch = "wasm32"))]
-    let (skip_left, numeric) = match borrowed::equal(graph, row, a, c) {
-        Ok(eq) => return Ok(Value::Bool(eq)),
-        Err(borrowed::Declined::NonLiteral) => (false, false),
-        Err(reason) => (reason == borrowed::Declined::LeftRead, true),
-    };
-    #[cfg(target_arch = "wasm32")]
-    let (skip_left, numeric) = (false, false);
-    #[cfg(not(target_arch = "wasm32"))]
     if numeric {
         if let Some(order) = exact_pair(graph, local, row, a, c) {
             return Ok(Value::Bool(order == Ordering::Equal));
@@ -2417,6 +2418,24 @@ pub(super) fn equal_compiled(
         Some(eq) => Value::Bool(eq),
         None => Value::Error,
     })
+}
+
+/// `sameTerm` of two compiled operands.
+pub(super) fn same_term_compiled(
+    graph: &Graph,
+    local: &LocalVocab,
+    b: &Bindings,
+    row: &[Id],
+    a: &CompiledExpr,
+    c: &CompiledExpr,
+) -> Result<Value, String> {
+    #[cfg(not(target_arch = "wasm32"))]
+    if let Some(same) = borrowed::same_node(graph, row, a, c) {
+        return Ok(Value::Bool(same));
+    }
+    let x = eval_compiled(graph, local, b, row, a)?;
+    let y = while_held(local, &x, || eval_compiled(graph, local, b, row, c))?;
+    Ok(same_term_value(&x, &y))
 }
 
 /// The number that a stored term or a constant stands for, read without building the term.
@@ -2603,11 +2622,7 @@ fn eval_compiled_inner(
         Equal(a, c) => equal_compiled(graph, local, b, row, a, c),
         #[cfg(feature = "id-filter-fastpath")]
         IdEqNonLit(a, c) => Ok(equal_idfast(graph, row, a, c)),
-        SameTerm(a, c) => {
-            let x = eval_compiled(graph, local, b, row, a)?;
-            let y = while_held(local, &x, || eval_compiled(graph, local, b, row, c))?;
-            Ok(same_term_value(&x, &y))
-        }
+        SameTerm(a, c) => same_term_compiled(graph, local, b, row, a, c),
         Greater(a, c) => cmp_compiled(graph, local, b, row, a, c, |o| o == Ordering::Greater),
         GreaterOrEqual(a, c) => cmp_compiled(graph, local, b, row, a, c, |o| o != Ordering::Less),
         Less(a, c) => cmp_compiled(graph, local, b, row, a, c, |o| o == Ordering::Less),

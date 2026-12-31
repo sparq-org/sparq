@@ -78,7 +78,8 @@ pub const PKG_TRUST_GRAPH_FINDINGS: &str = include_str!("../ingest/trust-graph-f
 /// cargo feature so the default build of this crate carries no engine/SHACL code.
 #[cfg(feature = "validate")]
 pub mod validate {
-    use oxrdf::Triple;
+    use oxrdf::{BlankNode, NamedOrBlankNode, Term, Triple};
+    use std::collections::HashMap;
     use sparq_core::Graph;
     use sparq_shacl::{validate, ValidationReport};
 
@@ -101,9 +102,25 @@ pub mod validate {
     pub fn graph_from_turtle_docs(docs: &[&str], base: &str) -> Result<Graph, String> {
         let mut triples = Vec::new();
         for d in docs {
-            triples.extend(parse_turtle(d, base)?);
+            let mut local = HashMap::new();
+            for mut triple in parse_turtle(d, base)? {
+                scope_blanks(&mut triple, &mut local);
+                triples.push(triple);
+            }
         }
         Ok(sparq_shacl::graph_from_triples(triples))
+    }
+
+    // A blank node label identifies the same node only within one document.
+    fn scope_blanks(triple: &mut Triple, local: &mut HashMap<BlankNode, BlankNode>) {
+        if let NamedOrBlankNode::BlankNode(b) = &mut triple.subject {
+            *b = local.entry(b.clone()).or_default().clone();
+        }
+        match &mut triple.object {
+            Term::BlankNode(b) => *b = local.entry(b.clone()).or_default().clone(),
+            Term::Triple(inner) => scope_blanks(inner, local),
+            _ => {}
+        }
     }
 
     /// Load the PKG ontology + a set of instance documents into one data graph and
@@ -120,7 +137,7 @@ pub mod validate {
 
 /// SPARQL-query helpers over the ingested PKG graph — the **introspect → ground →
 /// ask** mechanism of the dogfooding epic (sq-2m6zm.3). OPT-IN behind the default-OFF
-/// `query` cargo feature (pulls in the SPARQL engine); the optional [`close`](query::close)
+/// `query` cargo feature (pulls in the SPARQL engine); the optional `close`
 /// step is gated behind the further default-OFF `close` feature (pulls in
 /// `sparq-reason`). The answers are computed deterministically by the engine, not
 /// generated, so within the store the agent cannot fabricate a fact the data does not

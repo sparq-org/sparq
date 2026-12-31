@@ -11,8 +11,11 @@ export function dashName(iri: string | undefined): string {
   const boundary = Math.max(iri.lastIndexOf("#"), iri.lastIndexOf("/"));
   return boundary >= 0 ? iri.slice(boundary + 1) : iri;
 }
+const DASH = "http://datashapes.org/dash#";
+
 export function editorKind(widgetIri: string | undefined): EditorKind {
-  switch (dashName(widgetIri)) {
+  if (!widgetIri?.startsWith(DASH)) return "text";
+  switch (widgetIri.slice(DASH.length)) {
     case "TextAreaEditor": case "RichTextEditor": return "textarea";
     case "TextFieldWithLangEditor": return "lang-text";
     case "TextAreaWithLangEditor": return "lang-textarea";
@@ -28,7 +31,8 @@ export function editorKind(widgetIri: string | undefined): EditorKind {
   }
 }
 export function viewerKind(widgetIri: string | undefined): ViewerKind {
-  switch (dashName(widgetIri)) {
+  if (!widgetIri?.startsWith(DASH)) return "term";
+  switch (widgetIri.slice(DASH.length)) {
     case "LabelViewer": case "URIViewer": case "LangStringViewer": return "label";
     case "LiteralViewer": return "literal";
     case "HyperlinkViewer": return "hyperlink";
@@ -68,8 +72,9 @@ export function creationKind(field: FormField, editor: EditorKind): "iri" | "bno
 export function emptyTermFor(field: FormField, widgetIri = field.widget.editor): TermRef {
   switch (editorKind(widgetIri)) {
     case "iri-ref": {
+      const kinds = field.constraints.node_kind ?? [];
       const blankOnly = creationKind(field, "iri-ref") === "bnode"
-        && field.constraints.node_kind?.some((kind) => !kind.includes("IRI"));
+        && kinds.length > 0 && !kinds.some((kind) => kind.includes("IRI"));
       return { kind: blankOnly ? "bnode" : "iri", value: "" };
     }
     case "blank-node": case "nested": {

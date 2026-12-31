@@ -283,6 +283,8 @@ export interface ImportRequest {
   text?: string;
   /** For `kind: "url"` — the source URL, recorded so the workspace source is re-fetchable. */
   url?: string;
+  /** The address that `text` came from in the end: the base of its relative IRIs. */
+  base?: string;
 }
 
 /**
@@ -1055,7 +1057,7 @@ export function EngineProvider({ children }: { children: React.ReactNode }) {
       // already on runs this before the mount warm-up seeds the store. That is a WARMING state,
       // not a reasoner failure: show `loading` and let the storeEpoch bump (fired when the store
       // warms) re-run this effect and retry. Reserve `error` for a genuine bundle-load /
-      // materialisation failure, so the toolbar never flashes "reasoner unavailable" over a
+      // materialisation failure, so the toolbar never flashes "reasoning failed" over a
       // reasoner that is in fact fine.
       if (!storeRef.current || !ctorRef.current) {
         return;
@@ -1245,9 +1247,12 @@ export function EngineProvider({ children }: { children: React.ReactNode }) {
         bytes = new Blob([incomingNQuads]).size;
       } else {
         // paste / url — a document body in `req.text`.
-        const text = req.text ?? "";
         report("parse");
         await nextPaint();
+        const given = req.text ?? "";
+        const text = req.base
+          ? (await import("./document-base")).withDocumentBase(given, req.format, req.base)
+          : given;
         const doc: LoadedDocument | null = native
           ? await nativeLoadText(text, req.format, req.preserveGraphs)
           : null;
@@ -1356,9 +1361,9 @@ export function EngineProvider({ children }: { children: React.ReactNode }) {
             outcome: {
               kind: "error",
               message:
-                `Inference is set to ${inferenceMode.toUpperCase()}, but the reasoning bundle ` +
-                `could not run: ${message} Turn inference Off to query the asserted data, or ` +
-                `rebuild the reasoner bundle (js: npm run build:reason-wasm).`,
+                `Inference is set to ${inferenceMode.toUpperCase()}, but reasoning failed: ` +
+                `${message}\nTurn inference Off to query the asserted data. The Inference tool ` +
+                `says more about the problem.`,
             },
             latencyMs: 0,
           };

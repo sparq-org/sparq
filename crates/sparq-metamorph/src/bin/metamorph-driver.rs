@@ -46,7 +46,7 @@ fn main() -> ExitCode {
         Ok(report) if report.all_pass() => ExitCode::SUCCESS,
         Ok(_) => ExitCode::FAILURE,
         Err(e) => {
-            eprintln!("metamorph-driver: io error writing the log: {e}");
+            eprintln!("metamorph-driver: {e}");
             ExitCode::FAILURE
         }
     }

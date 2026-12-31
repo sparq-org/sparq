@@ -23,7 +23,7 @@ import sys
 
 
 def read_uleb128(buf, pos):
-    """Decode an unsigned LEB128 varint at buf[pos:]. Returns (value, new_pos)."""
+    """Decode a u32 LEB128 at buf[pos:]. Returns (value, new_pos)."""
     result = 0
     shift = 0
     while True:
@@ -31,12 +31,12 @@ def read_uleb128(buf, pos):
             raise ValueError("unexpected end of buffer while reading LEB128")
         byte = buf[pos]
         pos += 1
+        if shift == 28 and byte > 0x0F:
+            raise ValueError("LEB128 exceeds u32")
         result |= (byte & 0x7F) << shift
         if (byte & 0x80) == 0:
             break
         shift += 7
-        if shift > 63:
-            raise ValueError("LEB128 varint too long")
     return result, pos
 
 
@@ -61,14 +61,17 @@ def iter_sections(buf):
 
 def find_target_features(buf):
     """Return the target_features section contents (bytes) or None if absent."""
+    contents = None
     for section_id, payload in iter_sections(buf):
         if section_id != 0:  # 0 == custom section
             continue
         name_len, p = read_uleb128(payload, 0)
+        if p + name_len > len(payload):
+            raise ValueError("truncated custom section name")
         name = payload[p:p + name_len]
-        if name == b"target_features":
-            return payload[p + name_len:]
-    return None
+        if name == b"target_features" and contents is None:
+            contents = payload[p + name_len:]
+    return contents
 
 
 def parse_features(contents):
@@ -81,9 +84,13 @@ def parse_features(contents):
         prefix = chr(contents[pos])
         pos += 1
         name_len, pos = read_uleb128(contents, pos)
+        if pos + name_len > len(contents):
+            raise ValueError("truncated feature name")
         name = contents[pos:pos + name_len].decode("utf-8", "replace")
         pos += name_len
         features.append((prefix, name))
+    if pos != len(contents):
+        raise ValueError("trailing bytes after feature list")
     return features
 
 

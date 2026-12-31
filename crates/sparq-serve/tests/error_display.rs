@@ -50,3 +50,32 @@ fn pod_id_as_str_and_display_round_trip() {
     let via_new = PodId::new("http://pod/carol");
     assert_eq!(format!("{via_new}"), via_new.as_str());
 }
+
+#[cfg(feature = "backup")]
+#[test]
+fn backup_errors_say_what_went_wrong() {
+    use sparq_serve::BackupError;
+    let io = BackupError::from(std::io::Error::other("disk"));
+    assert!(matches!(io, BackupError::Io(_)));
+    assert_eq!(io.to_string(), "backup I/O error: disk");
+    assert_eq!(BackupError::Format("magic".into()).to_string(), "backup format error: magic");
+    assert_eq!(BackupError::Corrupt("digest".into()).to_string(), "backup corrupt: digest");
+}
+
+#[cfg(feature = "change-sink")]
+#[test]
+fn sink_errors_say_what_went_wrong() {
+    use sparq_serve::BackupError;
+    use sparq_serve::change_sink::SinkError;
+    let io = SinkError::from(std::io::Error::other("disk"));
+    assert_eq!(io.to_string(), "change-sink I/O error: disk");
+    let log = SinkError::from(BackupError::Corrupt("digest".into()));
+    assert_eq!(log.to_string(), "change-sink log error: backup corrupt: digest");
+    for (error, text) in [
+        (SinkError::Broker("-ERR".into()), "change-sink broker error: -ERR"),
+        (SinkError::Protocol("closed".into()), "change-sink protocol error: closed"),
+        (SinkError::Config("name".into()), "change-sink configuration error: name"),
+    ] {
+        assert_eq!(error.to_string(), text);
+    }
+}

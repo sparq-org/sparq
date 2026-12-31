@@ -54,3 +54,28 @@ async fn known_answer_vectors() {
         );
     }
 }
+
+/// Every error has a text of its own.
+#[test]
+fn errors_say_what_is_wrong() {
+    use std::collections::HashSet;
+    let all = [
+        Error::MalformedInput,
+        Error::UnsupportedVersion,
+        Error::WrongProvider,
+        Error::WrongKek,
+        Error::AuthenticationFailed,
+        Error::ProviderUnavailable,
+        Error::CredentialsUnavailable,
+        Error::AttestationUnavailable,
+        Error::ReleaseDenied,
+        Error::InvalidEndpoint,
+        Error::InsecureKeyFilePermissions,
+        Error::SealLimitReached,
+        Error::InputTooLong,
+    ];
+    let texts: HashSet<String> = all.iter().map(Error::to_string).collect();
+    assert_eq!(texts.len(), all.len());
+    assert!(!texts.contains(""));
+    assert_eq!(Error::ReleaseDenied.to_string(), "key release denied");
+}

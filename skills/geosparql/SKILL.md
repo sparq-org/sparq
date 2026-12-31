@@ -19,7 +19,8 @@ named graphs available through `GRAPH`. Parse `dataset.query(sparql, false)` wit
 `?a geo:sfWithin ?b`. The workbench exposes this as **Compute topology properties**.
 
 `dataset.shape(value, datatype)` reads WKT or GML and returns a GeoJSON geometry
-in longitude and latitude. It uses the curated `reproject` transforms. Empty or
+in longitude and latitude. Exterior rings run counterclockwise and holes run clockwise.
+It uses the curated `reproject` transforms. Empty or
 invalid shapes, ambiguous or unsupported coordinate systems, and literals over
 1 MiB or 10,000 points throw errors. Call `dataset.free()` when finished.
 
@@ -35,7 +36,7 @@ or incompatible labels do not silently select REC 2013.
 
 ## Quickstart
 
-`Cargo.toml`:
+These paths assume an application manifest at `crates/my-app/Cargo.toml`.
 ```toml
 [dependencies]
 sparq-geo    = { path = "../sparq-geo" }   # default features include `engine`
@@ -154,7 +155,7 @@ pub fn entries(&self) -> impl Iterator<Item=&Entry>;  // len() / is_empty() / sk
 
 Function IRIs are all under `http://www.opengis.net/def/function/geosparql/`. Result types in SPARQL: `geof:distance` / `metricArea` / `metricLength` / `metricPerimeter` / `maxX` / `minX` / `maxY` / `minY` → `xsd:double`; `isEmpty` and the relation families → `xsd:boolean`; `envelope`/`boundary`/`centroid`/`convexHull`/`simplify`/`buffer`/the four set ops → `geo:wktLiteral`; `getSRID` → `xsd:anyURI`. sq-lc2io
 
-The OPT-IN `geof_accessors` feature (OFF by default; the default `geof_registry()` byte-set is unchanged) adds the GeoSPARQL 1.1 §8.5 non-topological accessor functions — `geof:dimension` / `geof:coordinateDimension` / `geof:spatialDimension` → `xsd:integer`, `geof:isSimple` → `xsd:boolean`, `geof:geometryType` → the OGC Simple-Features geometry-class IRI (`sf:Point` etc.) — each delegating to the pure `sparq_geo::metadata` accessors; undefined cases (an empty geometry's dimensions, an unmapped collection's `sf:` class) return a `GeoError::Unsupported`-mapped per-row expression error rather than a fabricated value. sq-lsp7k
+The OPT-IN `geof_accessors` feature (OFF by default; the default `geof_registry()` byte-set is unchanged) adds the GeoSPARQL 1.1 §8.5 non-topological accessor functions — `geof:dimension` / `geof:coordinateDimension` / `geof:spatialDimension` → `xsd:integer`, `geof:isSimple` → `xsd:boolean`, `geof:geometryType` → an `xsd:anyURI` literal holding the OGC Simple-Features class IRI (e.g. `sf:Point`) — each delegating to the pure `sparq_geo::metadata` accessors; undefined cases (an empty geometry's dimensions, an unmapped collection's `sf:` class) return a `GeoError::Unsupported`-mapped per-row expression error rather than a fabricated value. sq-lsp7k
 
 ## Common recipes
 
@@ -186,8 +187,11 @@ A mandatory common-point relation between disconnected groups can use the
 R-tree in either argument order. The same applies to
 `geof:distance(?a, ?b, uom:metre) <= 100`, strict bounds and reversed
 comparisons with a finite nonnegative radius, a metric unit and one indexed
-side consisting of single points. For a few probe rows against a large
-layer, the engine can skip grouping and check pairs directly. The provider
+side consisting of single points. For one or two probe rows with small
+geometries against a large layer of small geometries, such as points, the
+engine skips the index and checks the pairs directly. It estimates that cost
+from the length of the literals. With detailed geometries on either side it
+uses the index even for a single probe. The provider
 tests stored envelopes directly for small target sets. For larger sets it
 tries the tree first and switches to direct checks when the walk would
 visit more nodes than there are distinct indexed targets.
@@ -217,9 +221,18 @@ let r = sparq_engine::with_functions(&reg, || sparq_engine::query_prepared(&g, &
 ```
 
 **Chain geometry-producing + relation functions in one expression:** `geof:envelope` / `geof:buffer` return a `geo:wktLiteral` that feeds straight back into another `geof:` call:
+Run this query with the registry above or a server built with `geo`.
 ```sparql
-FILTER(geof:sfWithin(?there, geof:buffer(?here, 400, uom:kilometre)))   # 400 km buffer
-FILTER(geof:sfContains(geof:envelope(?poly), ?pt))
+PREFIX geo: <http://www.opengis.net/ont/geosparql#>
+PREFIX geof: <http://www.opengis.net/def/function/geosparql/>
+PREFIX uom: <http://www.opengis.net/def/uom/OGC/1.0/>
+ASK {
+  BIND("POINT(0 0)"^^geo:wktLiteral AS ?here)
+  BIND("POINT(1 1)"^^geo:wktLiteral AS ?there)
+  BIND("POLYGON((0 0,2 0,2 2,0 2,0 0))"^^geo:wktLiteral AS ?poly)
+  FILTER(geof:sfWithin(?there, geof:buffer(?here, 400, uom:kilometre)))
+  FILTER(geof:sfContains(geof:envelope(?poly), ?there))
+}
 ```
 
 **Build an R-tree index and run k-NN / radius / intersection queries:**
@@ -290,7 +303,7 @@ let crs84 = to_crs84_lex(
 - **`GeoIndex` only indexes geographic-CRS, non-empty geometries** reached via the configured predicates, by default `geo:asWKT` or `geo:asGML` (default graph + named graphs), with the indexed *entity* resolved through `geo:hasGeometry` / `geo:hasDefaultGeometry` when present (else the serialization subject itself). Other CRSs, empties, non-geometry-typed objects, and unparseable WKT/GML are counted in `index.skipped()` and excluded — check it to detect mis-typed data. `intersects` also requires a geographic-CRS argument.
 - **Spatial FILTER pushdown (`SpatialProvider` seam) is a candidate SUPERSET, never a filter.** Wrap a `GeoIndex` as `GeoIndexProvider::new(index)` and install it with `sparq_engine::with_spatial_index(Arc<dyn SpatialProvider>, || …)` (alongside `with_functions(&geof_registry(), …)`): the engine recognises a pushable FILTER — any `geof:sf*`/`eh*`/`rcc8*` relation except the disjointness tests (`sfDisjoint`, `ehDisjoint`, `rcc8dc`) between a geometry variable and a constant `geo:wktLiteral`, in either operand order, and `geof:distance(?g, pt, unit) OP r` with `OP ∈ {<,<=}` (metric units only; `>`/`>=` is an unbounded exterior and stays post-hoc) — asks the provider for the candidate literals over the geometry variable, restricts rows to them, and still runs the EXACT `geof:` FILTER. Results are byte-identical to running without the index; only fewer geometries are exact-checked. **Answer-safety:** a binding the index has NO opinion on (bound via a non-`geo:asWKT` predicate, a non-geographic CRS, a different graph, …) is NEVER dropped — it is kept for the exact FILTER. The keep decision is made at the ID level: `SpatialProvider::indexed_ids(dict_ptr)` (backed by `GeoIndex::indexed_ids_for`) returns the indexed-literal id-set as an `Arc<FxHashSet<Id>>` ONLY when `dict_ptr` (`std::ptr::from_ref(graph.dict()) as usize`) matches the dict the index was built over — a pure integer-lookup fast path that avoids per-row `Term` materialisation; on any dict mismatch it returns `None` and the engine falls back to the per-row `is_indexed(&Term)` check (always correct). Rebuild or `apply_delta` the inner index on data change and wrap afresh. sq-7jt80
 - **EXACT-candidate pushdown (`spatial-exact-pushdown` engine feature, OFF by default; driven by sparq-geo's `topology_index`) may SKIP the residual `geof:` FILTER — but ONLY for provider-CERTIFIED rows.** For the within-region orientations — `geof:sfWithin(?g, REGION)` and `geof:sfContains(REGION, ?g)`, Simple Features converses — the engine first asks `SpatialProvider::candidates_exact(SpatialExactQuery::WithinRegion)`: a `Some(v)` CERTIFIES `v` is EXACTLY the indexed bindings satisfying the predicate (no false positives/negatives over the indexed universe — a strictly stronger contract than `candidates`' superset). Rows are restricted to `certified ∪ not-indexed`; the residual FILTER is skipped only when EVERY surviving row is certified (then it is provably an identity). **Soundness invariant: a NOT-indexed binding is never certified — if any survives, the residual FILTER still runs (identity on certified rows, sole judge of the rest).** Every other relation and operand order, including the converse `geof:sfWithin(REGION, ?g)` / `geof:sfContains(?g, REGION)`, is never certified and always takes the superset path, as does declining (`None`, the default). Differentials: `sparq-engine/tests/spatial_exact_pushdown.rs` (mock, mutation-checked) + `sparq-geo/tests/exact_pushdown.rs` (end-to-end, zero residual DE-9IM checks on an all-indexed corpus). sq-lk3aw.4
-- **`geo:gmlLiteral` rides the SAME pipeline as WKT.** GML literals use the OGC **GML Simple-Features geometry profile** (`parse_gml_literal`): `gml:Point`/`LineString`/`Polygon` (exterior + interior rings)/`MultiPoint`/`MultiCurve`/`MultiSurface`, both GML 3 (`gml:pos`/`posList`/`exterior`) and GML 2 (`gml:coordinates`/`outerBoundaryIs`) spellings, namespace-prefix-agnostic, with `srsName`→CRS (URN/`EPSG:` forms; EPSG:4326 axis swap) matching the WKT path. `GeoGeometry::to_gml_literal` emits the GML 3 forms for the same six geometry classes, including holes and aggregates, with the inverse EPSG:4326 swap. sq-i3wb5. An **empty** lexical form (or a member-less aggregate such as `<gml:MultiPoint/>` / `<gml:MultiGeometry/>`) is the empty geometry (OGC R16), the GML twin of the empty `wktLiteral`. A `geof:` call may mix a GML and a WKT argument. **Beyond GML-SF (parsed additively into the same 2-D model):** `gml:Envelope` (`gml:lowerCorner`/`upperCorner` → the 5-point bbox `Polygon`); arc-segment `gml:Curve`/`gml:Surface` — `gml:LineStringSegment` (linear) plus `gml:Arc`/`gml:ArcString`/`gml:CircularArcByCenterPoint`, **densified** to a polyline at a fixed `5°`-per-chord step (`gml::ARC_STEP_DEG`); this is an APPROXIMATION (no circular-arc type in `geo_types`), so densified topology/length/area are accurate only to that resolution; and `srsDimension="3"` coordinates, whose Z ordinate is parsed then **projected out** (the model is 2-D). **Still deferred (clean `GeoError::Unsupported`):** tessellated `gml:Triangle`/`gml:TIN` patches and non-circular (elliptic/clothoid) arc interpolations.
+- **`geo:gmlLiteral` rides the SAME pipeline as WKT.** GML literals use the OGC **GML Simple-Features geometry profile** (`parse_gml_literal`): `gml:Point`/`LineString`/`Polygon` (exterior + interior rings)/`MultiPoint`/`MultiCurve`/`MultiSurface`, both GML 3 (`gml:pos`/`posList`/`exterior`) and GML 2 (`gml:coordinates`/`outerBoundaryIs`) spellings, namespace-prefix-agnostic, with `srsName`→CRS (URN/`EPSG:` forms; EPSG:4326 axis swap) matching the WKT path. `GeoGeometry::to_gml_literal` emits the GML 3 forms for the same six geometry classes, including holes and aggregates, with the inverse EPSG:4326 swap. sq-i3wb5. An **empty** lexical form (or a member-less aggregate such as `<gml:MultiPoint/>` / `<gml:MultiGeometry/>`) is the empty geometry (OGC R16), the GML twin of the empty `wktLiteral`. A `geof:` call may mix a GML and a WKT argument. **Beyond GML-SF (parsed additively into the same 2-D model):** `gml:Envelope` (`gml:lowerCorner`/`upperCorner` → the 5-point bbox `Polygon`); arc-segment `gml:Curve`/`gml:Surface` — `gml:LineStringSegment` (linear) plus `gml:Arc`/`gml:ArcString`/`gml:CircularArcByCenterPoint`, **densified** to a polyline at a fixed `5°`-per-chord step (`gml::ARC_STEP_DEG`); this is an APPROXIMATION (no circular-arc type in `geo_types`), so densified topology/length/area are accurate only to that resolution; a `gml:Surface` with several `gml:PolygonPatch` elements, which becomes their **union**; and `srsDimension="3"` coordinates, whose Z ordinate is parsed then **projected out** (the model is 2-D). **Still deferred (clean `GeoError::Unsupported`):** tessellated `gml:Triangle`/`gml:TIN` patches and non-circular (elliptic/clothoid) arc interpolations.
 - **No RIF/`geor:` query rewriting, no `.hdt` write-out.** This is the GeoSPARQL *core*; see the crate's open beads (`bd list -l area:sparq-geo`) for the boundary.
 - **Server wiring.** The opt-in `geo` feature (`cargo build -p sparq-server --features geo`) installs `geof_registry()` on every SPARQL endpoint via `with_functions`. The browser bundle works independently of the server.
 - **Reuse the registry:** `geof_registry()` is clone-cheap (`Arc`-shared fns) and `Send + Sync` — build it once (e.g. a `OnceLock`) and share across queries and threads.
@@ -320,8 +333,9 @@ Line/line and line/polygon **unions** are plain set-unions (not noded/dissolved)
 
 ## Benchmarking the geo surface <!-- sq-hmd7l.29 -->
 
-- **Per-commit HARD gate:** `bench/geo/run.sh` (fixed 100k-point CRS84 corpus; result-set-size +
-  compliance counts asserted vs `bench/geo/expected.tsv` — COUNTS-NOT-COORDINATES).
+- **Local benchmark.** Build with `cargo build -p sparq-geo --example bench_geo`, then run
+  `BENCH_GEO="$PWD/target/debug/examples/bench_geo" bench/geo/run.sh`. It checks result
+  and compliance counts against `bench/geo/expected.tsv` on a fixed CRS84 corpus.
 - **Same-box competitor comparison:** `scripts/bench/geo-same-box.sh` (vs jena-fuseki-geosparql;
   opt-in `GEO_GEOGRAPHICA=1` adds the Geographica real-world LGD/GeoNames family — pinned recipe
   `bench/geo/geographica.sh`, pinned queries `bench/geo/queries-geographica/`). No timing is
@@ -351,7 +365,8 @@ Line/line and line/polygon **unions** are plain set-unions (not noded/dissolved)
   `ogc_compliance_ratchet` remains a separate suite.
 
   `SPARQ_EARL_OUT=/path/outcomes.tsv` writes one query-id and `passed`/`failed`
-  outcome per query. `bash crates/sparq-geo/earl-report.sh [OUT_DIR]` generates
+  outcome per query. Reporting requires the fixtures.
+  `bash crates/sparq-geo/earl-report.sh [OUT_DIR]` generates
   `results.md` (requirement/query pass/fail table) and `sparq-geosparql-earl.ttl`
   via `scripts/earl-report.py`. Its default output is `target/earl/geo`; its
   default suite revision is upstream HEAD, with the same pin/directory overrides.
@@ -369,17 +384,20 @@ Line/line and line/polygon **unions** are plain set-unions (not noded/dissolved)
   The benchmark omits some of those bindings. RDFS closure also adds
   geometry-property solutions absent from some expected answers.
 
-  In R19, the hull, intersection, union, difference and symmetric-difference
+  In R19 (the geometry functions), no answer of sparq is wrong in space; the text
+  differs. The hull, intersection, union, difference and symmetric-difference
   answers have the same vertices as sparq's but wind shells clockwise. The
-  distance answers differ in spelling (`0.0`) and value: under the crate's
-  spherical model, the expected distances from C to G and E exceed the distances
-  between known points on those geometries. The buffer queries request ten
-  metres, but the reference buffers extend ten degrees beyond the input bounds.
-  The envelope answers use `BOX`, `ENVELOPE` or malformed polygons. GML
-  answers use the GeoSPARQL ontology's `gml` IRI as their XML namespace.
-  These mismatches do not by themselves establish an incorrect geometry: the
-  benchmark compares serialization, not spatial equivalence. This community
-  corpus is not an official OGC ETS and passing it does not confer certification.
+  envelope answers use `BOX`, `ENVELOPE` or malformed polygons, and one of them
+  is the same shape as sparq's. GML answers use the GeoSPARQL ontology's `gml`
+  IRI as their XML namespace. The distance answers differ in spelling (`0.0`) and
+  value: the expected distances from C to G and E exceed the distances between
+  known points on those geometries, on a sphere and on the WGS 84 ellipsoid. The
+  buffer queries request ten metres, but the reference buffers extend ten degrees
+  beyond the input bounds. The test `geometry_functions_give_the_published_shapes`
+  checks all of this: it compares shapes instead of text, distances against the
+  ellipsoid, and the width of the buffer. A change that only moves an R19 answer
+  closer to the published text is not a correction. This community corpus is not
+  an official OGC ETS and passing it does not confer certification.
 
   The `gsb_compliance` example uses the same `crates/sparq-geo/fetch-geosparql-benchmark.sh`
   recipe; pass `"$GSB/src/main/resources"` when `GSB` holds its returned checkout.

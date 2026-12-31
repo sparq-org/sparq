@@ -19,7 +19,8 @@
 //!
 //! * **Atoms** are triple patterns `[s, p, o]`; `p` may be an IRI, `a` = `rdf:type`,
 //!   or a variable. Subjects/objects are IRIs, literals (bare integers are
-//!   `xsd:integer`; `"…"` with optional `^^dt`), or `?variables`.
+//!   `xsd:integer`; `"…"` with optional `^^dt`), or `?variables`. IRIs are absolute.
+//!   Escapes such as `\n`, `\"` and `\u00e9` stand for the same characters as in Turtle.
 //! * **`NOT atom` / `NOT { atom, atom }`** is negation as failure against the
 //!   completed lower strata. A group succeeds only when its whole conjunction has a
 //!   joint match. Variables not bound by a positive atom are existential wildcards;

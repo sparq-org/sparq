@@ -12,6 +12,16 @@ Disk was checked before and after the run. The workspace had 86 GB available at
 both checks. `/tmp` had 1.0 GB available before and 879 MB after; temporary metric
 extraction used `/tmp`, while the harness used its git-ignored Cargo targets.
 
+> **Addendum (issue #2874).** Since this run the generators and the policy compilers have
+> changed: every intent has a policy of its own, group members and all-except intents are
+> compiled for each model as the oracle reads them, and the requests of the financial and
+> consortium use cases were extended. Each use case has new queries, four for each model,
+> which the live driver runs too. The seed gives other random choices, and a private
+> resource of the personal use case can inherit its policy. A re-run therefore gives other
+> counts and policy sizes. It also has no temporal-oracle skip, no WAC under-share and no
+> ACP group-oracle notice. The tables are left as the record of the 2026-07-19 run and were **not**
+> re-measured.
+
 ## Deterministic results
 
 These counts are fixed by the SF=1, seed-42 generator output and are independent

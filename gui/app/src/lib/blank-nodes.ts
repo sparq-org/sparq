@@ -4,6 +4,8 @@
 
 import type { SparqlBinding, SparqlTerm } from "@sparq/client";
 
+import { keyOfSparqlTerm } from "./inferred-facts.js";
+
 interface Statement {
   p: string;
   o: SparqlTerm;
@@ -18,7 +20,7 @@ export function groupBlankStatements(rows: readonly SparqlBinding[]): BlankState
   const seen = new Set<string>();
   for (const { s, p, o } of rows) {
     if (s?.type !== "bnode" || p?.type !== "uri" || !o) continue;
-    const key = JSON.stringify([s.value, p.value, o]);
+    const key = JSON.stringify([s.value, p.value, keyOfSparqlTerm(o)]);
     if (seen.has(key)) continue;
     seen.add(key);
     const statements = byLabel.get(s.value);

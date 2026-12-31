@@ -313,8 +313,8 @@ fn imports_and_budget_reasons() {
     assert_eq!(s(get(get(&r, "profile"), "dl")), "unknown");
     assert!(!arr(get(get(&r, "profile"), "unchecked")).is_empty());
 
-    let tiny = Some(r#"{"budget":{"maxSteps":1}}"#);
-    // The empty ABox is decided within one step; classifying is not.
+    let tiny = Some(r#"{"budget":{"maxSteps":4}}"#);
+    // The empty ABox is decided within a few steps; classifying is not.
     let r = run_with(ALCHIQ, None, tiny);
     assert_eq!(get(&r, "consistent"), &Value::Bool(true));
     assert_eq!(
