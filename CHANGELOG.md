@@ -13,6 +13,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   query to the entity with that label. If no label matches, it takes the entity nearest to a
   vector that the client sends, from the store in `--terse-vectors` (#3231).
 
+- **sparq-lws-crypt:** `StreamSealer` and `StreamOpener` seal and open bytes of any length in
+  constant memory, for objects that are too large for one envelope (format `s1`).
+
 ### Fixed
 
 - **sparq-server:** requests that the SPARQL Protocol and the Graph Store HTTP Protocol describe
