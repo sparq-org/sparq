@@ -6,6 +6,7 @@ import { parseNTriples, type RdfStatement } from "@sparq/client";
 
 import { placeNodes, type Point } from "./graph-layout.js";
 import { buildGraphModel, countAnnotationFacts, RDF_REIFIES, type GraphModel } from "./graph-model.js";
+import { unescapeNT } from "./inferred-facts.js";
 
 /** Bounds on what is drawn. The view says so when they are reached. */
 export const MAX_LENS_NODES = 150;
@@ -29,19 +30,15 @@ export interface LensGraph {
 
 /** Read a graph answer up to the limit. */
 export function readAnswer(ntriples: string): LensAnswer {
-  let end = 0;
-  let lines = 0;
-  while (lines < MAX_LENS_TRIPLES && end < ntriples.length) {
-    const next = ntriples.indexOf("\n", end);
-    end = next < 0 ? ntriples.length : next + 1;
-    lines += 1;
-  }
+  const lines: string[] = [];
   let unread = 0;
-  for (let at = end; at < ntriples.length; unread += 1) {
-    const next = ntriples.indexOf("\n", at);
-    at = next < 0 ? ntriples.length : next + 1;
+  for (const [line] of ntriples.matchAll(/[^\r\n]+/g)) {
+    const text = line.trimStart();
+    if (!text || text.startsWith("#")) continue;
+    if (lines.length < MAX_LENS_TRIPLES) lines.push(line);
+    else unread++;
   }
-  const { statements, passthrough } = parseNTriples(ntriples.slice(0, end));
+  const { statements, passthrough } = parseNTriples(lines.join("\n"));
   return { statements, unread: unread + passthrough.length };
 }
 
@@ -94,7 +91,7 @@ export function collapseNode(graph: LensGraph, node: string): LensGraph {
   let waiting = graph.expansions.filter((e) => e.node !== node);
   // Only a reifier can be drawn in two ways, so without any one drawing of all the rest will do.
   const describes = [graph.start, ...graph.expansions.map((e) => e.answer)].some((a) =>
-    a.statements.some((st) => st.p.kind === "iri" && st.p.value === RDF_REIFIES),
+    a.statements.some((st) => st.p.kind === "iri" && unescapeNT(st.p.value) === RDF_REIFIES),
   );
   let kept: Expansions = [];
   // The pictures after opening the first 0, 1, 2… nodes of `kept`, in the order of before.
@@ -122,14 +119,11 @@ function plural(n: number, one: string): string {
   return `${n.toLocaleString("en")} ${one}${n === 1 ? "" : "s"}`;
 }
 
-const annotationFacts = (graph: LensGraph) =>
-  new Map(graph.model.edges.map((e) => [e.key, countAnnotationFacts(e.annotations)]));
-
 /** What opening a node did to the picture, in words. */
 export function describeOpening(label: string, before: LensGraph, after: LensGraph): string {
   const nodes = after.model.nodes.filter((n) => !before.positions.has(n.key)).length;
-  const facts = annotationFacts(before);
-  const links = after.model.edges.filter((e) => !facts.has(e.key)).length;
+  const previous = new Map(before.model.edges.map((e) => [e.key, e]));
+  const links = after.model.edges.filter((e) => !previous.has(e.key)).length;
   const hiddenNodes = Math.max(0, after.model.hiddenNodes - before.model.hiddenNodes);
   const hiddenLinks = Math.max(0, after.model.hiddenEdges - before.model.hiddenEdges);
   const more = `${plural(hiddenNodes, "more node")} and ${plural(hiddenLinks, "more link")}`;
@@ -138,7 +132,13 @@ export function describeOpening(label: string, before: LensGraph, after: LensGra
     return hiddenLinks > 0 ? `${added} The drawing is full: ${more} are not drawn.` : added;
   }
   if (hiddenLinks > 0) return `Opened ${label}, but the drawing is full: ${more} are not drawn.`;
-  const annotated = [...annotationFacts(after)].some(([key, n]) => n !== facts.get(key));
+  if (after.model.edges.some((e) => e.asserted && previous.get(e.key)?.asserted === false)) {
+    return `Opened ${label}: previously described links are now stated.`;
+  }
+  const annotated = after.model.edges.some((e) => {
+    const old = previous.get(e.key)?.annotations ?? [];
+    return e.annotations.length !== old.length || countAnnotationFacts(e.annotations) !== countAnnotationFacts(old);
+  });
   if (annotated) return `Opened ${label}: new annotations on links that were there already.`;
   return `Opening ${label} added nothing new.`;
 }
