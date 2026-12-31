@@ -5,11 +5,19 @@
  "message": "",
  "thread": "cmsg_01SxfworQBfyevnJT75QXMSG3gh76gxji4gJ3bzArchZuB",
  "joined": "2026-12-30T02:06:46.961181+00:00",
- "hold_from": "2026-12-31T14:06:20.424447+00:00",
- "reruns": 0,
+ "hold_from": "2026-12-31T15:48:15.273690+00:00",
+ "reruns": 1,
  "built_with": "",
  "fixes_main": "",
- "note": "waiting for ci-fast to finish",
+ "note": "main changed .github/workflows/ci.yml crates/sparq-wasm/ since the green run, so ci-fast and docs-quality were started again.",
  "side_check_ok": "",
- "state": "waiting"
+ "state": "waiting",
+ "requested": [
+  52887053200,
+  1
+ ],
+ "requested_docs": [
+  52887053066,
+  1
+ ]
 }
