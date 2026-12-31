@@ -78,6 +78,36 @@ thread_local! {
     static DEPTH: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
+/// A node expression of a shape.
+#[derive(Debug, Clone)]
+pub(crate) enum Computed {
+    /// A SPARQL-based one, which can run for many focus nodes at once.
+    Query(Box<crate::sparql::PreparedSelectExpr>),
+    #[cfg(feature = "shacl-af")]
+    Expression(NodeExpr),
+}
+
+impl Computed {
+    /// The output nodes for `focus`. An evaluation failure gives none and is recorded.
+    #[cfg_attr(not(feature = "shacl-af"), allow(unused_variables))]
+    pub(crate) fn eval(
+        &self,
+        view: &GraphView,
+        model: &ShapesModel,
+        focus: &Term,
+        severity: SeverityPolicy,
+    ) -> Vec<Term> {
+        let graph = view.graph();
+        match self {
+            Self::Query(query) => query.eval(graph, focus),
+            #[cfg(feature = "shacl-af")]
+            Self::Expression(expr) => {
+                expr.eval(graph, view, model, focus, &Scope::default(), severity)
+            }
+        }
+    }
+}
+
 impl NodeExpr {
     #[cfg(feature = "shacl-af")]
     pub(crate) fn eval(

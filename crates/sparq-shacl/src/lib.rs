@@ -436,7 +436,7 @@ pub fn graph_from_triples<I: IntoIterator<Item = Triple>>(triples: I) -> Graph {
 ///
 /// It delegates to the validator's own focus-node enumeration (`eval`), so it
 /// stays in lock-step with validation — including the SHACL-1.2 data-dependent
-/// targets (`sh:targetWhere`, the SPARQL-valued `sh:targetNode`, and the
+/// targets (`sh:targetWhere`, the computed `sh:targetNode`, and the
 /// `sh:shape` data-graph link) that a pure shapes-graph scan cannot express.
 pub fn count_focus_nodes(data: &Graph, model: &ShapesModel) -> usize {
     let severity = report::SeverityPolicy::Shacl12;

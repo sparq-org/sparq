@@ -129,7 +129,8 @@ fn node_expression_queries_follow_the_pre_binding_rules() {
     }
 }
 
-/// A blank node without a query is still a target, and one with a malformed query is not.
+/// A blank node in place of a target node is a node expression. One that cannot be read selects
+/// nothing and is reported.
 #[test]
 fn a_malformed_target_query_selects_nothing() {
     let shapes = |target: &str| {
@@ -137,13 +138,13 @@ fn a_malformed_target_query_selects_nothing() {
             "ex:S a sh:NodeShape ; sh:nodeKind sh:Literal ; sh:targetNode {target} ."
         ))
     };
-    let malformed = shapes(r#"[ sh:select "SELECT" ]"#);
-    let report = validate(&graph(DATA), &malformed);
-    assert!(report.conforms, "{:?}", report.results);
-    assert_eq!(report.diagnostics.len(), 1);
-    assert!(validate_strict(&graph(DATA), &malformed).is_err());
-    let report = validate(&graph(DATA), &shapes("[ ex:v 1 ]"));
-    assert_eq!(report.results.len(), 1);
+    for malformed in [r#"[ sh:select "SELECT" ]"#, "[ ex:v 1 ]"] {
+        let malformed = shapes(malformed);
+        let report = validate(&graph(DATA), &malformed);
+        assert!(report.conforms, "{:?}", report.results);
+        assert_eq!(report.diagnostics.len(), 1);
+        assert!(validate_strict(&graph(DATA), &malformed).is_err());
+    }
 }
 
 /// A component whose ASK or SELECT validator runs `query`, on `ex:a` with the value 1.

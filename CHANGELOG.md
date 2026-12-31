@@ -360,6 +360,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   Compaction no longer drops a direction that a `@language` container cannot hold, or
   writes a relative IRI that resolves to another IRI. `rdfDirection` no longer converts a
   literal that a value object cannot hold in full.
+- **sparq-shacl:** node expressions in `sh:targetNode`, `sh:values`, `sh:defaultValue` and
+  `sh:deactivated` are no longer ignored without a word when they are not SPARQL-based. With
+  the feature `shacl-af` each kind works, such as `sh:targetNode [ shnex:instancesOf ex:C ]`.
+  Without it they are reported as ill-formed. With the feature, shapes inside an expression
+  also apply their own `sh:expression`, `sh:nodeByExpression` and
+  `sh:qualifiedValueShapesDisjoint`. A blank node in `sh:targetNode` that is no node
+  expression is reported and no longer a target itself.
 - **sparq-reason:** `MaterializedN3Graph` agreed with a fresh run only for some insert
   orders when a premise joined on the subject of a `log:uri` over a literal that is not a
   plain `xsd:string`, or read a variable written inside a triple term in a builtin

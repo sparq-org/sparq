@@ -548,15 +548,19 @@ an `rdfs:subClassOf` of `rdfs:Class`):
   graph: a node with any SHACL parameter is a shape.
 - **`sh:ShapeClass`** — a class that is ALSO a node shape; its instances (via the
   subclass closure) are implicit-class-targeted, no `rdfs:Class`+`sh:NodeShape` pair.
-- **SPARQL-valued targets / value nodes** — `sh:targetNode [ sh:select "…" ]` computes
-  focus nodes from the first result variable, with `$this` = the shape itself (so a query
-  that selects `?this` gives only the shape; use another name). On a property shape `sh:values [ sh:select
-  "…" ]` / `[ sh:sparqlExpr "EXPR" ]` COMPUTES the value nodes (with `$this` = focus
-  node) in addition to the nodes reached by `sh:path`. Constant IRI/literal
-  `sh:values` also supplement the path. `sh:defaultValue` (constant or SPARQL
-  expression) applies only when the union is empty; values are deduplicated.
-  The reported `sh:resultPath` stays the path. SPARQL-valued `sh:deactivated`
-  suppresses validation when its only output is boolean true.
+- **Computed targets / value nodes** — `sh:targetNode`, `sh:values`, `sh:defaultValue` and
+  `sh:deactivated` take a node expression: a constant, `[ sh:select "…" ]` or
+  `[ sh:sparqlExpr "EXPR" ]` in every build, and with the feature `shacl-af` also a list, `[]`
+  and the `shnex:` and `sparql:` functions. Without the feature such an expression is recorded
+  as ill-formed. `sh:targetNode [ shnex:instancesOf ex:C ]` computes the focus nodes, with the
+  shape itself as `$this` (so a query that selects `?this` gives only the shape; use another
+  name). On a property shape
+  `sh:values [ sh:sparqlExpr "EXPR" ]` or `[ shnex:count [ shnex:pathValues ex:p ] ]` computes
+  value nodes (with `$this` = focus node) in addition to the nodes reached by `sh:path`.
+  `sh:defaultValue` applies only when the union is empty; values are deduplicated. The
+  reported `sh:resultPath` stays the path. A computed `sh:deactivated` suppresses validation
+  when its only output is boolean true. An expression that cannot be read is ill-formed, and
+  one that fails is a failure in `diagnostics`; `validate_strict` rejects both.
 - A constraint-level **`sh:severity`** on a `sh:SPARQLConstraint` overrides the shape's
   default severity for the results it produces.
 

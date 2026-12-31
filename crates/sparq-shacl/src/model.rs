@@ -1,6 +1,7 @@
 //! The shapes model: parsing a shapes graph into [`Shape`] structs with their
 //! targets, paths and constraint components.
 
+use crate::node_expr::Computed;
 use crate::parameters::{parse_declaration, ComponentParameter};
 use crate::path::Path;
 use crate::report::SeverityPolicy;
@@ -63,6 +64,17 @@ const BUILT_IN_PARAMETERS: [&str; 47] = [
     "uniqueValuesFor",
     "xone",
 ];
+/// The predicates of a shape whose values [`ShapesModel::complete_shapes`] parses.
+const EXPRESSION_PREDICATES: &[&str] = &[
+    "targetNode",
+    "values",
+    "defaultValue",
+    "deactivated",
+    #[cfg(feature = "shacl-af")]
+    "expression",
+    #[cfg(feature = "shacl-af")]
+    "nodeByExpression",
+];
 const RDFS_CLASS: &str = "http://www.w3.org/2000/01/rdf-schema#Class";
 /// (sq-c1v3e) The datatype the SHACL syntax rules give every
 /// count/length parameter (`sh:minCount`, `sh:maxLength`, …).
@@ -90,10 +102,10 @@ pub enum Target {
     /// focus nodes are every data-graph node that CONFORMS to the inline (object)
     /// shape. The `usize` is the inline shape's id in [`ShapesModel::shapes`].
     Where(usize),
-    /// (sq-rnkdh) SHACL 1.2 SPARQL-valued target
-    /// `sh:targetNode [ sh:select … ]` / `[ sh:sparqlExpr … ]`: the focus nodes are
-    /// the output nodes of the SPARQL node expression (the bindings of its first
-    /// result variable). The index is into the model's `select_exprs` table.
+    /// (sq-rnkdh) SHACL 1.2 computed target, such as
+    /// `sh:targetNode [ sh:select … ]` or `sh:targetNode [ shnex:instancesOf … ]`: the
+    /// focus nodes are the output nodes of the node expression, evaluated with the shape as
+    /// its focus node. The index is into the model's table of expressions.
     Sparql(usize),
 }
 
@@ -564,10 +576,10 @@ pub struct Shape {
     pub(crate) conditions: Vec<usize>,
     /// Child property shapes (sh:property) — also feeds sh:closed.
     pub property_children: Vec<usize>,
-    /// (sq-rnkdh) SHACL 1.2 `sh:values [ sh:select … ]` /
-    /// `[ sh:sparqlExpr … ]`: when present, the value nodes of this (property)
-    /// shape include the SPARQL expression outputs (index into
-    /// [`ShapesModel::select_exprs`]) as well as nodes reached through `sh:path`.
+    /// (sq-rnkdh) SHACL 1.2 `sh:values` with a node expression that is no
+    /// constant: when present, the value nodes of this (property)
+    /// shape include the output nodes of the expression (index into
+    /// [`ShapesModel::computed`]) as well as nodes reached through `sh:path`.
     /// The reported `sh:resultPath` is still the shape's `sh:path`.
     pub(crate) value_expr: Option<usize>,
     pub(crate) value_constant: Option<Term>,
@@ -693,18 +705,20 @@ pub struct ShapesModel {
     property_shapes: rustc_hash::FxHashSet<Term>,
     /// The shapes that are also classes, so that the instances of the class are a target.
     shape_classes: rustc_hash::FxHashSet<Term>,
+    /// How many of the shapes [`Self::complete_shapes`] has completed.
+    completed: usize,
     /// Nodes [`Self::register_expression_shapes`] has already walked.
     expression_nodes: rustc_hash::FxHashSet<Term>,
     /// Shapes that have at least one target — the validation entry points.
     pub targeted: Vec<usize>,
     /// SPARQL-based constraints (`sh:sparql`), referenced by [`Component::Sparql`].
     pub(crate) sparql: Vec<SparqlConstraint>,
-    /// (sq-rnkdh) SHACL 1.2 SPARQL-based node expressions
-    /// (`sh:select` / `sh:sparqlExpr`) used by SPARQL-valued targets
-    /// ([`Target::Sparql`]) and SPARQL-valued value nodes
-    /// ([`Shape::value_expr`]). Off the public surface (the prepared type is
+    /// (sq-rnkdh) SHACL 1.2 node expressions, those that are not SPARQL-based with the feature
+    /// `shacl-af`, that compute targets
+    /// ([`Target::Sparql`]), value nodes ([`Shape::value_expr`], [`Shape::default_expr`])
+    /// or whether a shape is deactivated. Off the public surface (the type is
     /// crate-private), like `sparql` / `path_validators`.
-    pub(crate) select_exprs: Vec<crate::sparql::PreparedSelectExpr>,
+    pub(crate) computed: Vec<Computed>,
     /// SPARQL-based constraint COMPONENTS (`sh:ConstraintComponent`,
     /// SHACL §6) declared in the shapes graph, referenced by
     /// [`Component::CustomSparql`]. The registry is keyed (for activation) on the
@@ -838,7 +852,8 @@ impl ShapesModel {
             expression_nodes: Default::default(),
             targeted: Vec::new(),
             sparql: Vec::new(),
-            select_exprs: Vec::new(),
+            computed: Vec::new(),
+            completed: 0,
             components: Vec::new(),
             parameter_index: FxHashMap::default(),
             path_validators: Vec::new(),
@@ -964,40 +979,10 @@ impl ShapesModel {
 
         // Custom bodies can contain inline shapes even when the call site does not.
         for [_, _, body] in g.triples(None, Some(&sh("bodyExpression")), None) {
-            m.register_node_expr_shapes(shapes_graph, &body);
+            m.register_expression_shapes(shapes_graph, &body);
         }
 
-        // Fix up qualified-value-shape sibling lists: the qualified shapes of the
-        // OTHER property shapes sharing a parent node shape.
-        for parent in 0..m.shapes.len() {
-            let children = m.shapes[parent].property_children.clone();
-            if children.len() < 2 {
-                continue;
-            }
-            let mut quals: Vec<(usize, usize)> = Vec::new(); // (child, its qualified shape)
-            for &c in &children {
-                quals.extend(m.shapes[c].components.iter().filter_map(|comp| match comp {
-                    Component::Qualified { shape, .. } => Some((c, *shape)),
-                    _ => None,
-                }));
-            }
-            let quals: Arc<[(usize, usize)]> = quals.into();
-            for child in children {
-                for comp in &mut m.shapes[child].components {
-                    if let Component::Qualified { siblings, .. } = comp {
-                        *siblings = quals.clone();
-                    }
-                }
-            }
-        }
-
-        // (sq-mk9n, `shacl-af`) Second pass: parse each shape's
-        // `sh:expression` node expression into a component. Done after shape
-        // discovery so a filter expression can reference any declared shape; an
-        // inline anonymous filter shape inside the expression is registered on
-        // demand here so it is parsed and conformance-checkable at eval time.
-        #[cfg(feature = "shacl-af")]
-        m.parse_expression_constraints(shapes_graph);
+        m.complete_shapes(shapes_graph);
 
         // Validation entry points: shapes with targets.
         m.targeted = (0..m.shapes.len())
@@ -1337,79 +1322,131 @@ impl ShapesModel {
         self.conformance_disallows.as_deref()
     }
 
-    /// (sq-mk9n / sq-3w6n, `shacl-af`) Parses the two SHACL-AF
-    /// node-expression constraints — `sh:expression`
-    /// (→ [`Component::Expression`]) and `sh:nodeByExpression`
-    /// (→ [`Component::NodeByExpression`]) — on every shape. Inline filter shapes
-    /// used by the expressions, and the node shapes a `sh:nodeByExpression`
-    /// expression names as a constant, are registered first (so they are
-    /// conformance-checkable), then the expressions are parsed and attached.
-    #[cfg(feature = "shacl-af")]
-    fn parse_expression_constraints(&mut self, shapes_graph: &Graph) {
+    /// Completes the shapes that were read since the last call: what can only be read when
+    /// every shape has its id. A node expression can check any declared shape.
+    fn complete_shapes(&mut self, shapes_graph: &Graph) {
         let g = GraphView::new(shapes_graph);
-        // Collect (shape_id, expression_term, is_node_by_expr) for every shape
-        // carrying sh:expression or sh:nodeByExpression.
-        let mut pending: Vec<(usize, Term, bool)> = Vec::new();
-        for sid in 0..self.shapes.len() {
-            let node = self.shapes[sid].node.clone();
-            for expr in g.objects(&node, &sh("expression")) {
-                pending.push((sid, expr, false));
-            }
-            for expr in g.objects(&node, &sh("nodeByExpression")) {
-                pending.push((sid, expr, true));
-            }
-        }
-        // Register any inline filter shapes the expressions reference (best-effort)
-        // so `sh:filterShape` / function filter shapes resolve at eval time.
-        for (_, expr, is_nbe) in &pending {
-            self.register_expression_shapes(shapes_graph, expr);
-            // A `sh:nodeByExpression` whose expression names a node shape as a
-            // constant IRI must have that shape parsed so conformance can be
-            // checked at eval time (it may not be a target-bearing root).
-            if *is_nbe && matches!(expr, Term::NamedNode(_)) {
-                self.ensure_shape(shapes_graph, expr);
-            }
-        }
-        // Parse each expression and attach the component. (sq-c1v3e) A
-        // structural (blank-node) node expression that does NOT build — an
-        // unsupported operator/function IRI, an ill-formed operand list, a filter
-        // shape absent from the model — was previously dropped SILENTLY; it is now
-        // recorded for the strict channel (fail-closed relative to THIS engine's
-        // node-expression coverage, like the sq-ehq4g SPARQL-parser boundary).
-        // The lenient skip is unchanged.
-        let mut parsed: Vec<(usize, crate::rules::NodeExpr, Term, bool)> = Vec::new();
-        for (sid, expr, is_nbe) in pending {
-            let pred = if is_nbe { "nodeByExpression" } else { "expression" };
-            match crate::rules::parse_node_expr(&g, self, &expr) {
-                Some(ne) => parsed.push((sid, ne, expr, is_nbe)),
-                None => {
-                    let shape_node = self.shapes[sid].node.clone();
-                    self.record_ill_formed(
-                        &shape_node,
-                        pred,
-                        format!(
-                            "the sh:{} node expression is unsupported or ill-formed",
-                            pred
-                        ),
-                    );
+        let first = self.completed;
+        #[cfg(feature = "shacl-af")]
+        let mut expressions = Vec::new();
+        // An expression can hold new shapes, with expressions of their own.
+        while self.completed < self.shapes.len() {
+            let sid = self.completed;
+            self.completed += 1;
+            for predicate in EXPRESSION_PREDICATES {
+                for expr in self.expressions_of(&g, sid, predicate) {
+                    #[cfg(not(feature = "shacl-af"))]
+                    {
+                        let _ = expr;
+                        let why = "is not SPARQL-based and needs the feature shacl-af";
+                        self.record_expression(sid, predicate, why);
+                    }
+                    #[cfg(feature = "shacl-af")]
+                    {
+                        self.register_expression_shapes(shapes_graph, &expr);
+                        // A constant names its node shape, which needs no other mention.
+                        if *predicate == "nodeByExpression" && matches!(expr, Term::NamedNode(_)) {
+                            self.shape_id(&g, &expr);
+                        }
+                        expressions.push((sid, *predicate, expr));
+                    }
                 }
             }
         }
-        for (sid, parsed, expr, is_nbe) in parsed {
+        self.link_siblings(first);
+        #[cfg(feature = "shacl-af")]
+        for (sid, predicate, expr) in expressions {
+            match crate::node_expr::parse_node_expr(&g, self, &expr) {
+                Some(parsed) => self.attach_expression(&g, sid, predicate, &expr, parsed),
+                None => self.record_expression(sid, predicate, "is unsupported or ill-formed"),
+            }
+        }
+    }
+
+    fn record_expression(&mut self, sid: usize, predicate: &str, why: &str) {
+        let node = self.shapes[sid].node.clone();
+        let message = format!("the sh:{predicate} node expression {why}");
+        self.record_ill_formed(&node, predicate, message);
+    }
+
+    /// The values of `predicate` that are parsed as node expressions once all shapes are read.
+    /// [`Self::parse_shape`] reads the constants and the SPARQL-based expressions.
+    fn expressions_of(&self, g: &GraphView, sid: usize, predicate: &str) -> Vec<Term> {
+        let mut values = g.objects(&self.shapes[sid].node, &sh(predicate));
+        match predicate {
+            "expression" | "nodeByExpression" => return values,
+            "targetNode" => {}
+            // At most one value.
+            _ => values.truncate(1),
+        }
+        values.retain(|v| matches!(v, Term::BlankNode(_)) && !is_query_expression(g, v));
+        values
+    }
+
+    #[cfg(feature = "shacl-af")]
+    fn attach_expression(
+        &mut self,
+        g: &GraphView,
+        sid: usize,
+        predicate: &str,
+        expr: &Term,
+        parsed: crate::node_expr::NodeExpr,
+    ) {
+        if matches!(predicate, "expression" | "nodeByExpression") {
             let idx = self.expressions.len();
             self.expressions.push(parsed);
-            let shape = &mut self.shapes[sid];
-            let (component, predicate) = if is_nbe {
-                (Component::NodeByExpression(idx), "nodeByExpression")
-            } else {
-                (Component::Expression(idx), "expression")
+            let component = match predicate {
+                "expression" => Component::Expression(idx),
+                _ => Component::NodeByExpression(idx),
             };
+            let shape = &mut self.shapes[sid];
             shape.components.push(component);
             // The vectors stay parallel to `components`.
-            let meta = ComponentMeta::of_statement(&g, &shape.node, &sh(predicate), &expr);
+            let meta = ComponentMeta::of_statement(g, &shape.node, &sh(predicate), expr);
             shape.component_meta.push(meta);
             shape.qualified_min_meta.push(ComponentMeta::default());
             shape.qualified_max_meta.push(ComponentMeta::default());
+            return;
+        }
+        let idx = self.computed.len();
+        self.computed.push(Computed::Expression(parsed));
+        let shape = &mut self.shapes[sid];
+        match predicate {
+            "targetNode" => shape.targets.push(Target::Sparql(idx)),
+            "values" => shape.value_expr = Some(idx),
+            "defaultValue" => shape.default_expr = Some(idx),
+            _ => shape.deactivated_expr = Some(idx),
+        }
+    }
+
+    /// Gives the qualified value shapes below the shapes from `first` on their siblings: the
+    /// qualified shapes of the other property shapes that share a parent.
+    fn link_siblings(&mut self, first: usize) {
+        for parent in first..self.shapes.len() {
+            let children = self.shapes[parent].property_children.clone();
+            if children.len() < 2 {
+                continue;
+            }
+            let mut quals: Vec<(usize, usize)> = Vec::new(); // (child, its qualified shape)
+            for &c in &children {
+                quals.extend(
+                    self.shapes[c]
+                        .components
+                        .iter()
+                        .filter_map(|comp| match comp {
+                            Component::Qualified { shape, .. } => Some((c, *shape)),
+                            _ => None,
+                        }),
+                );
+            }
+            let quals: Arc<[(usize, usize)]> = quals.into();
+            for child in children {
+                for comp in &mut self.shapes[child].components {
+                    if let Component::Qualified { siblings, .. } = comp {
+                        *siblings = quals.clone();
+                    }
+                }
+            }
         }
     }
 
@@ -1420,6 +1457,7 @@ impl ShapesModel {
     /// `filterShape` over an anonymous `[ … ]` shape resolves at eval time.
     pub(crate) fn register_node_expr_shapes(&mut self, shapes_graph: &Graph, expr: &Term) {
         self.register_expression_shapes(shapes_graph, expr);
+        self.complete_shapes(shapes_graph);
     }
 
     /// Walks an expression term registering inline `sh:filterShape` / function
@@ -1439,7 +1477,7 @@ impl ShapesModel {
             }
             for pred in &predicates {
                 if let Some(shape_term) = g.object(&term, pred) {
-                    self.ensure_shape(shapes_graph, &shape_term);
+                    self.read_shape(shapes_graph, &shape_term);
                 }
             }
             // Nested operand expressions and list members, first one on top.
@@ -1463,7 +1501,15 @@ impl ShapesModel {
     /// carry no `rdf:type`/target, so they are not roots; this lets the function
     /// registry register such a shape and then check conformance against it.
     /// `None` only if `node` is a literal (literals are never shapes).
+    #[cfg(feature = "shacl-af")]
     pub(crate) fn ensure_shape(&mut self, shapes_graph: &Graph, node: &Term) -> Option<usize> {
+        let id = self.read_shape(shapes_graph, node);
+        self.complete_shapes(shapes_graph);
+        id
+    }
+
+    /// As [`Self::ensure_shape`], but leaves the shape to [`Self::complete_shapes`].
+    fn read_shape(&mut self, shapes_graph: &Graph, node: &Term) -> Option<usize> {
         if matches!(node, Term::Literal(_)) {
             return None;
         }
@@ -1861,11 +1907,12 @@ impl ShapesModel {
         for t in g.objects(node, &sh("targetNode")) {
             // (sq-rnkdh) SHACL 1.2: a `sh:targetNode` object that is a
             // SPARQL-based node expression (`[ sh:select … ]` / `[ sh:sparqlExpr … ]`)
-            // COMPUTES the target nodes; any other object is a literal target node.
+            // COMPUTES the target nodes; a constant is a target node itself.
             // A rejected query selects nothing.
+            // [`Self::complete_shapes`] adds the targets of other expressions.
             match self.intern_select_expr(g, &t) {
                 Some(idx) => shape.targets.push(Target::Sparql(idx)),
-                None if is_query_expression(g, &t) => {}
+                None if is_query_expression(g, &t) || matches!(t, Term::BlankNode(_)) => {}
                 None => shape.targets.push(Target::Node(t)),
             }
         }
@@ -1925,13 +1972,13 @@ impl ShapesModel {
         // Values supplement the path; defaults apply only to an empty union.
         if let Some(v) = g.object(node, &sh("values")) {
             shape.value_expr = self.intern_select_expr(g, &v);
-            if matches!(v, Term::NamedNode(_) | Term::Literal(_)) {
+            if !matches!(v, Term::BlankNode(_)) {
                 shape.value_constant = Some(v);
             }
         }
         if let Some(v) = g.object(node, &sh("defaultValue")) {
             shape.default_expr = self.intern_select_expr(g, &v);
-            if matches!(v, Term::NamedNode(_) | Term::Literal(_)) {
+            if !matches!(v, Term::BlankNode(_)) {
                 shape.default_constant = Some(v);
             }
         }
@@ -2262,7 +2309,9 @@ impl ShapesModel {
         ] {
             for o in g.objects(node, &sh(pred)) {
                 if !(matches!(&o, Term::Literal(l) if is_boolean_lexical(l.value()))
-                    || (pred == "deactivated" && shape.deactivated_expr.is_some()))
+                    || (pred == "deactivated"
+                        && (shape.deactivated_expr.is_some()
+                            || matches!(&o, Term::BlankNode(_)) && !is_query_expression(g, &o))))
                 {
                     self.record_ill_formed(
                         node,
@@ -2404,7 +2453,7 @@ impl ShapesModel {
 
     /// (sq-rnkdh) Interns a SHACL 1.2 **SPARQL-based node expression**
     /// (`[ sh:select "…" ]` or `[ sh:sparqlExpr "…" ]`, with optional
-    /// `sh:prefixes`) into [`Self::select_exprs`], returning its index. `None` when
+    /// `sh:prefixes`) into [`Self::computed`], returning its index. `None` when
     /// `node` carries neither (so the caller falls back to the literal/term reading
     /// — e.g. a plain `sh:targetNode` IRI), or when the derived query is ill-formed
     /// (dropped leniently, like an ill-formed `sh:sparql` — (sq-ehq4g)
@@ -2460,8 +2509,8 @@ impl ShapesModel {
             });
             return None;
         }
-        let idx = self.select_exprs.len();
-        self.select_exprs.push(prepared);
+        let idx = self.computed.len();
+        self.computed.push(Computed::Query(Box::new(prepared)));
         Some(idx)
     }
 

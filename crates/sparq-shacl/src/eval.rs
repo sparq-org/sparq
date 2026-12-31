@@ -5,6 +5,7 @@ use crate::model::{
     sh, Component, ComponentDef, ComponentMeta, PreparedComponentValidator, Shape, ShapesModel,
     SparqlConstraint, Target,
 };
+use crate::node_expr::Computed;
 use crate::path::{Path, PathIds};
 use crate::report::{SeverityPolicy, ShapeDiagnostic, ValidationResult};
 use crate::sparql::{PreparedSparql, PreparedValidator, SparqlBatch};
@@ -143,9 +144,8 @@ pub(crate) fn validate_graph(
         if !v.has_shape_conditions(sid) {
             v.prime_sparql_batch(sid, &foci);
             // Batch SPARQL value expressions over the same unconditional focus set.
-            if let Some(idx) = shape.value_expr {
-                let data = v.data.graph();
-                let map = shapes.select_exprs[idx].eval_batch(data, &foci);
+            if let Some(Computed::Query(query)) = shape.value_expr.map(|i| &shapes.computed[i]) {
+                let map = query.eval_batch(v.data.graph(), &foci);
                 v.node_expr_cache = Some((sid, map));
             }
         }
@@ -857,9 +857,8 @@ impl<'a> Validator<'a> {
                     continue;
                 }
                 Target::Sparql(idx) => {
-                    let expression = &self.shapes.select_exprs[*idx];
                     let shape = &self.shapes.shapes[sid].node;
-                    out.extend(expression.eval(self.data.graph(), shape));
+                    out.extend(self.computed(*idx, shape));
                     continue;
                 }
             };
@@ -1523,7 +1522,7 @@ impl<'a> Validator<'a> {
             }
         };
         if let Some(idx) = shape.deactivated_expr {
-            let deactivated = shapes.select_exprs[idx].eval(self.data.graph(), focus);
+            let deactivated = self.computed(idx, focus);
             if matches!(deactivated.as_slice(), [Term::Literal(l)]
                 if l.datatype().as_str() == "http://www.w3.org/2001/XMLSchema#boolean" && matches!(l.value(), "true" | "1"))
             {
@@ -1548,21 +1547,25 @@ impl<'a> Validator<'a> {
                 let cached = self.node_expr_cache.as_ref().and_then(|(csid, map)| {
                     (*csid == sid).then(|| map.get(focus).cloned()).flatten()
                 });
-                terms
-                    .extend(cached.unwrap_or_else(|| {
-                        shapes.select_exprs[idx].eval(self.data.graph(), focus)
-                    }));
+                terms.extend(cached.unwrap_or_else(|| self.computed(idx, focus)));
             }
             terms.extend(shape.value_constant.iter().cloned());
             if terms.is_empty() {
                 terms.extend(shape.default_constant.iter().cloned());
                 if let Some(idx) = shape.default_expr {
-                    terms.extend(shapes.select_exprs[idx].eval(self.data.graph(), focus));
+                    terms.extend(self.computed(idx, focus));
                 }
             }
             values = ValueNodes::Terms(crate::view::dedup(terms));
         }
         Some((fid, values))
+    }
+
+    /// The output nodes of the expression at index `idx` of the model. The expression can
+    /// check other shapes, so it runs outside the frame of its caller.
+    #[inline(never)]
+    fn computed(&self, idx: usize, focus: &Term) -> Vec<Term> {
+        self.shapes.computed[idx].eval(&self.data, self.shapes, focus, self.severity)
     }
 
     /// Evaluates the component at index `i` of shape `sid`.
