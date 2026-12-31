@@ -134,6 +134,15 @@ fn reads_public_match_includes_value_metadata() {
     let _=check_profiled(input(),raw,[0],[crate::ops_core_suite::READ_ALL],[parameter,cell(integer(2))]);
 }
 #[test]
+fn an_absent_opening_has_no_other_field() {
+    let zero=crate::ops_core_profile::empty::<65>();
+    assert(crate::suite_entry::is_absent(zero));
+    let mut all=[zero;9];
+    all[0].bound=true;all[1].kind=1;all[2].lexical[64]=1;all[3].lexical_len=1;all[4].datatype[40]=1;
+    all[5].datatype_len=1;all[6].language[0]=1;all[7].language_len=1;all[8].key[30]=1;
+    for raw in all {assert(!crate::suite_entry::is_absent(raw));}
+}
+#[test]
 fn a_public_constant_can_have_any_place() {
     let all=[cell(integer(2)),cell(integer(1)),cell(integer(2))];
     assert(equals_named(cell(integer(2)),all,(true,0)) & equals_named(cell(integer(2)),all,(true,2)));

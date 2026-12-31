@@ -64,9 +64,8 @@ unconstrained fn keyed_numbers_order_like_their_spellings() {
     agree(edges(), edges());
 }
 
-#[test]
-unconstrained fn date_constants_order_like_their_spellings() {
-    let all: [Spelling<65>; 18] = [
+pub(crate) fn dates() -> [Spelling<65>; 19] {
+    [
         literal("1970-01-01", DT_DATE), literal("1969-12-31", DT_DATE), literal("-0044-03-15", DT_DATE),
         literal("2024-02-29", DT_DATE), literal("2024-03-01", DT_DATE), literal("2024-02-30", DT_DATE),
         literal("2024-02-29+01:00", DT_DATE), literal("250000000-01-01", DT_DATE),
@@ -74,10 +73,16 @@ unconstrained fn date_constants_order_like_their_spellings() {
         literal("1969-12-31T23:59:59.9990001Z", DT_DATETIME), literal("1969-12-31T23:59:59Z", DT_DATETIME),
         literal("1969-12-31T23:59:59.001Z", DT_DATETIME), literal("1970-01-01T00:00:00.0000001Z", DT_DATETIME),
         literal("2024-02-29T00:00:00.5Z", DT_DATETIME), literal("2024-02-29T01:00:00.5+01:00", DT_DATETIMESTAMP),
-        literal("250000000-01-01T00:00:00Z", DT_DATETIME), literal("1", DT_INTEGER),
-    ];
-    let mut terms: [Term<65>; 18] = [term(all[0]); 18];
-    for j in 1..18 { terms[j] = term(all[j]); }
+        literal("250000000-01-01T00:00:00Z", DT_DATETIME), literal("1970-01-01T00:00:00Z", DT_DATETIME),
+        literal("1", DT_INTEGER),
+    ]
+}
+
+#[test]
+unconstrained fn date_constants_order_like_their_spellings() {
+    let all = dates();
+    let mut terms: [Term<65>; 19] = [term(all[0]); 19];
+    for j in 1..19 { terms[j] = term(all[j]); }
     let mut seen = 0;
     for x in terms {
         for y in terms {
@@ -93,7 +98,7 @@ unconstrained fn date_constants_order_like_their_spellings() {
             }
         }
     }
-    assert(seen == 850);
+    assert(seen == 990);
 }
 
 unconstrained fn hinted(edit: fn(&mut (bool, Parts)) -> ()) {

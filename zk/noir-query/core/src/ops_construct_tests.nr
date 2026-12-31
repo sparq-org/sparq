@@ -74,7 +74,8 @@ fn order_profile_fresh_per_duplicate() {
 // Two solutions have the triples a, b and a again, and one that is no triple.
 fn listed(result: Table<4, 3>, at: [u16; 4], source: [u16; 4]) {
     let (a, b) = ([term(1, 5), term(1, 8), term(1, 7)], [term(1, 6), term(1, 8), term(1, 7)]);
-    assert_graph([a, b, a, [unbound(); 3]], [1, 1, 1, 0], result, at, source);
+    let rows = if result.len == 2 { [1, 1, 0, 0] } else { [1, 1, 1, 0] };
+    assert_graph([a, b, a, [unbound(); 3]], [1, 1, 1, 0], result, rows, at, source);
 }
 fn both() -> Table<4, 3> {
     let mut result = empty::<4, 3>();
@@ -114,6 +115,23 @@ fn a_shown_term_has_no_key() {
     let mut result = both();
     result.rows[0][2].key_class = 1;
     listed(result, [0, 1, 0, 4], [0, 1, 4, 4]);
+}
+
+#[test(should_fail_with = "call to assert_max_bit_size")]
+fn a_triple_is_shown_once() {
+    let mut result = both();
+    result.rows[2] = result.rows[1];
+    result.len = 3;
+    listed(result, [0, 1, 0, 4], [0, 1, 1, 4]);
+}
+#[test]
+fn only_real_triples_are_shown() {
+    // A literal subject, a blank predicate and an unbound object are none.
+    let input = Table { len: 1, rows: [[term(3, 5)], [unbound()]] };
+    let slots = [[column(0), constant(term(1, 8)), constant(term(1, 7))], [constant(term(1, 7)), blank(1), column(0)]];
+    construct(input, slots, [[0; 2]; 4], empty::<4, 3>());
+    let nothing = [[constant(term(1, 7)), constant(term(1, 8)), constant(unbound())]];
+    construct(input, nothing, [[0; 2]; 2], empty::<2, 3>());
 }
 
 #[test(should_fail_with = "released blank label")]

@@ -1,6 +1,7 @@
 //! Exact CONSTRUCT on the projected solution bag. Research grade and externally unaudited.
 use crate::table::{
-    check_rows, check_table, identity, ordered, packed, Positions, positions, repeats, Table, TermCell, unbound,
+    check_rows, check_storage, check_table, identity, ordered, packed, Positions, positions, repeats, Table,
+    TermCell, unbound,
 };
 
 // Slots are wired by the plan. Fresh indices start at one and repeat within a solution.
@@ -77,27 +78,29 @@ pub fn construct<let R: u32, let V: u32, let T: u32, let N: u32>(
         triples[i] = triple;
         valid[i] = holds as Field;
     } }
+    check_storage(result);
     // Two of these nodes have one label exactly if they are one node.
     crate::classes::assert_labels(keys, blanks, names);
-    // Safety: assert_graph accepts only the places of equal triples.
-    let (at, source) = unsafe { places(triples, valid, result) };
-    assert_graph(triples, valid, result, at, source);
+    // Safety: assert_graph accepts only the live rows and the places of equal
+    // triples.
+    let (rows, at, source) = unsafe { places(triples, valid, result) };
+    assert_graph(triples, valid, result, rows, at, source);
 }
 
 // Every valid triple is at its place in the result, and no other triple has a
-// place. Every row of the result names a triple whose place it is.
+// place. Every row of the result names a triple whose place it is. The result
+// has checked storage.
 pub(crate) fn assert_graph<let N: u32>(
-    triples: [[TermCell; 3]; N], valid: [Field; N], result: Table<N, 3>, at: [u16; N], source: [u16; N],
+    triples: [[TermCell; 3]; N], valid: [Field; N], result: Table<N, 3>, rows: [Field; N], at: [u16; N],
+    source: [u16; N],
 ) {
-    // Safety: this only names what is wrong. It proves nothing.
-    let rows = unsafe { distinct_rows(result) };
     check_rows(result, rows, true);
     let at: Positions<N, N> = positions(at);
     let source: Positions<N, N> = positions(source);
     let mut live = [0; N];
     for j in 0..N { live[j] = (j < result.len) as Field; }
-    let shown = at.read(live);
-    for i in 0..N { assert(shown[i] == valid[i], "CONSTRUCT missing triple"); }
+    // The rows after the live ones and the place of no row are zero, and a
+    // valid triple is not.
     for p in 0..3 { for f in 0..5 {
         let held = at.read(result.rows.map(|row: [TermCell; 3]| packed(row[p])[f]));
         for i in 0..N { assert(held[i] == valid[i] * packed(triples[i][p])[f], "CONSTRUCT missing triple"); }
@@ -108,14 +111,10 @@ pub(crate) fn assert_graph<let N: u32>(
     for j in 0..N { assert(named[j] == live[j] * (j as Field + 1), "CONSTRUCT extra triple"); }
 }
 
-unconstrained fn distinct_rows<let N: u32>(result: Table<N, 3>) -> [Field; N] {
-    assert(!repeats(result), "CONSTRUCT duplicate triple");
-    ordered(result)
-}
-
 unconstrained fn places<let N: u32>(
     triples: [[TermCell; 3]; N], valid: [Field; N], result: Table<N, 3>,
-) -> ([u16; N], [u16; N]) {
+) -> ([Field; N], [u16; N], [u16; N]) {
+    assert(!repeats(result), "CONSTRUCT duplicate triple");
     let mut at = [N as u16; N];
     let mut source = [N as u16; N];
     for i in 0..N { if valid[i] == 1 {
@@ -126,5 +125,5 @@ unconstrained fn places<let N: u32>(
             }
         }
     } }
-    (at, source)
+    (ordered(result), at, source)
 }

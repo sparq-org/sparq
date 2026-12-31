@@ -96,8 +96,17 @@ pub(crate) fn collect<let D: u32, let R: u32, let V: u32>(
     matched: [bool; D], projected: [[TermCell; V]; D], out: Table<R, V>,
     target: [u32; D], source: [u32; R],
 ) {
+    crate::table::check_storage(out);
     // Safety: this only names what is wrong. It proves nothing.
     let rows = unsafe { distinct_rows(out) };
+    collected(matched, projected, out, rows, target, source);
+}
+
+// `out` has checked storage.
+pub(crate) fn collected<let D: u32, let R: u32, let V: u32>(
+    matched: [bool; D], projected: [[TermCell; V]; D], out: Table<R, V>, rows: [Field; R],
+    target: [u32; D], source: [u32; R],
+) {
     crate::table::check_rows(out, rows, true);
     let matches = matched.map(|m: bool| m as Field);
     let mut live = [0; R];
@@ -265,9 +274,15 @@ pub fn select<let R: u32, let V: u32>(
 /// Preserve the entire proved sequence including order and duplicates.
 /// The table is in presented order, so its own order numbers the blank nodes.
 pub fn select_sequence<let R: u32, let V: u32>(input: Table<R, V>, result: Table<R, V>) {
-    crate::table::check_storage(input);
-    // Safety: one label fits each blank node.
+    // Safety: released_sequence accepts one label for each blank node.
     let labels = unsafe { first_labels(input) };
+    released_sequence(input, labels, result);
+}
+
+pub(crate) fn released_sequence<let R: u32, let V: u32>(
+    input: Table<R, V>, labels: [[u32; V]; R], result: Table<R, V>,
+) {
+    crate::table::check_storage(input);
     assert_first_labels(input, labels);
     let released = relabel(input, labels);
     assert(released.len == result.len, "operator length");

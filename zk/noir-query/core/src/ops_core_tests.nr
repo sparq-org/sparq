@@ -244,6 +244,13 @@ fn a_sequence_has_labels_of_first_appearance() {
 #[test(should_fail_with = "call to assert_max_bit_size")]
 fn a_sequence_leaves_out_no_label() { first_labels([1, 3, 0, 1, 2]); }
 #[test(should_fail_with = "call to assert_max_bit_size")]
+fn a_sequence_gives_no_label_to_another_term() { first_labels([1, 2, 3, 1, 4]); }
+#[test(should_fail_with = "call to assert_max_bit_size")]
+fn a_sequence_has_no_other_order_of_its_labels() {
+    let input = Table { rows: [[blank(43)], [blank(42)], [blank(43)]], len: 3 };
+    ops_core::released_sequence(input, [[2], [1], [2]], Table { rows: [[blank(2)], [blank(1)], [blank(2)]], len: 3 });
+}
+#[test(should_fail_with = "call to assert_max_bit_size")]
 fn a_sequence_starts_with_the_first_label() { first_labels([2, 1, 0, 2, 3]); }
 #[test(should_fail_with = "first blank label")]
 fn a_blank_node_has_a_label() { first_labels([1, 2, 0, 1, 0]); }
@@ -964,6 +971,10 @@ fn rows_scan_authenticates_the_language() {let mut out=rows_literal(10,11);out.l
 fn rows_scan_refuses_duplicate_output_bindings() {
     ops_core::scan([[iri(1),iri(9),iri(10)]],[true],[0,1,1],[unbound(),iri(9),iri(10)],
         Table{rows:[[iri(1)],[iri(1)],[unbound()],[unbound()]],len:2}, [0], [0;4]);
+}
+#[test(should_fail_with="call to assert_max_bit_size")]
+fn rows_scan_refuses_duplicate_output_bindings_without_their_name() {
+    ops_core::collected([true],[[iri(1)]],Table{rows:[[iri(1)],[iri(1)]],len:2},[1,1],[0],[0,0]);
 }
 #[test]
 fn rows_scan_ignores_nonmatching_source_payloads() {

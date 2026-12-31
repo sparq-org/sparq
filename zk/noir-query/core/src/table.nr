@@ -89,14 +89,15 @@ pub(crate) fn check_storage<let R:u32,let V:u32>(table:Table<R,V>) {
 
 /// The rows of a table are in the order of their terms. Equal rows are neighbours.
 pub fn check_table<let R: u32, let V: u32>(table: Table<R, V>) {
+    check_storage(table);
     // Safety: this only names what is wrong. It proves nothing.
     let live = unsafe { ordered(table) };
     check_rows(table, live, false);
 }
 
-/// The same with the live rows of `ordered`. With `distinct` no two rows are equal.
+/// The same for a table with checked storage. `live` comes from `ordered`. With
+/// `distinct` no two rows are equal.
 pub(crate) fn check_rows<let R: u32, let V: u32>(table: Table<R, V>, live: [Field; R], distinct: bool) {
-    check_storage(table);
     for i in 0..R { assert(live[i] == (i < table.len) as Field, "table order"); }
     // Rows without columns are equal.
     if V > 0 {

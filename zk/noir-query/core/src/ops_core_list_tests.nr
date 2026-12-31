@@ -3,7 +3,7 @@
 use crate::expr_compare::EQ;
 use crate::ops_core_expr::marked;
 use crate::ops_core_list::{check, Claim, contains, HIGHEST, List, list, LOWEST, ordered_list};
-use crate::ops_key_number_tests::edges;
+use crate::ops_key_number_tests::{dates, edges};
 use crate::ops_value::{decimal_images, DecimalImages, read_time, time_constant, TimeOperand};
 use crate::ops_value_tests::{literal, numbers, others, spelled, Spelling, term, Term};
 use crate::suite_constants::{
@@ -87,6 +87,9 @@ unconstrained fn a_list_of_numbers_holds_what_equals_one_of_them() { agree(numbe
 unconstrained fn a_list_of_other_literals_holds_what_equals_one_of_them() { agree(others(), others()); }
 
 #[test]
+unconstrained fn a_list_of_dates_holds_what_equals_one_of_them() { agree(dates(), dates()); }
+
+#[test]
 unconstrained fn a_list_tells_numbers_from_other_literals() {
     agree(numbers(), others());
     agree(others(), numbers());
@@ -108,6 +111,7 @@ unconstrained fn an_iri_or_nothing_in_a_list() {
     assert(found(all, other) == (true, false));
     assert(found(all, x) == (true, false));
     assert(found(all, none) == (false, true));
+    assert(found(listed([unbound(), iri], 2), none) == (false, true));
     assert(found(all, needle("2", DT_INTEGER)) == (false, true));
     iri.enc = 8;
     assert(found(all, Needle { cell: iri, images: x.images, time: x.time }) == (false, false));
