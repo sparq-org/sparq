@@ -177,14 +177,19 @@ comment: *"a normal `sparq-mpc` build CANNOT construct a predictable masking RNG
 - `publish = false` in `crates/sparq-zk/Cargo.toml`, `crates/sparq-zk-compose/Cargo.toml`,
   `crates/sparq-mpc/Cargo.toml` (all three verified) ⇒ none is published to
   crates.io/npm/PyPI.
-- `sparq-zk` / `sparq-mpc` are **absent** from `crates/sparq-wasm/Cargo.toml` ⇒ the browser
-  bundle is free of the bespoke-crypto surface. The crates' own headers assert the
+- `sparq-zk` / `sparq-mpc` are **absent** from `crates/sparq-wasm/Cargo.toml` ⇒ the engine's
+  browser bundle is free of the bespoke-crypto surface. The crates' own headers assert the
   `cargo tree -p sparq-wasm` exclusion invariant.
+- **Exception, the workbench:** `gui/app` serves `sparq-zk-exact-wasm` (contains `sparq-zk`)
+  and `sparq-mpc-wasm` (contains `sparq-mpc`) as separate files. `zk-tool.tsx` and
+  `mpc-tool.tsx` fetch them when a person runs that tool. Both show "Research track, not
+  audited", and the MPC tool says that it protects nothing, because all parties run in one tab.
 - The `sparq-engine` `zk` feature (the zk-trace seam) only exists inside `sparq-zk`'s own
   dependency graph (`sparq-zk/Cargo.toml` comment) — default builds do not enable it.
 
-**Why this matters for honesty:** the unsound Tier-B code is not reachable by a downstream
-consumer of the published sparq artifacts. The soundness gap is real, but it is *contained* to
+**Why this matters for honesty:** the unaudited Tier-B code is not reachable by a downstream
+consumer of the published sparq packages. In the workbench it runs only in two tools that are
+labelled as research. The soundness gap is real, but it is *contained* to
 an opt-in research surface — which is the honest framing (a documented research scaffold), not
 a hidden production vulnerability.
 

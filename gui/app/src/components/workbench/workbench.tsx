@@ -298,8 +298,7 @@ function ShellPaletteCommands({
       });
     }
 
-    // Every TOOL as an "open …" command. A `built` tool opens its working tab; a stub still opens
-    // (the panel states its tier + what it will do honestly — no fabricated result).
+    // Every TOOL as an "open …" command.
     for (const tool of TOOLS) {
       cmds.push({
         id: `tool.${tool.id}`,

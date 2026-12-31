@@ -84,24 +84,31 @@ that themselves (a FIPS-validated crypto provider / OpenSSL FIPS module / OS
 module in their deployment environment) — sparq does not provide it and does not
 claim it.
 
-## 4. Containment — why a default consumer never reaches the non-FIPS crypto
+## 4. Containment — where the non-FIPS crypto can run
 
 The bespoke (non-FIPS-approved) crypto is **opt-in research-only** and is *not*
-in the default dependency graph of any published artifact:
+in the default dependency graph of any published crate or npm / PyPI package:
 
 - All three crypto crates declare `publish = false` in their manifests
   (`crates/sparq-zk/Cargo.toml`, `crates/sparq-zk-compose/Cargo.toml`,
   `crates/sparq-mpc/Cargo.toml`) — they are **never** shipped to crates.io / npm /
   PyPI.
-- None is a dependency of `sparq-wasm`, so they **never** enter the browser
-  bundle.
-- `sparq-zk-compose` and `sparq-mpc` are non-default workspace members that
-  nothing else depends on; default builds and the wasm artifact are
+- None is a dependency of `sparq-wasm`, so they **never** enter the engine's
+  browser bundle.
+- `sparq-zk-compose` and `sparq-mpc` are non-default workspace members, and the
+  engine never depends on them. Its default builds and its wasm artifact are
   byte-identical with or without them.
 
-A downstream consumer of the *published* sparq artifacts therefore cannot reach
+**One application does carry them.** The workbench (hosted site and desktop app)
+ships two separate modules: `sparq-zk-exact-wasm`, which contains `sparq-zk`, and
+`sparq-mpc-wasm`, which contains `sparq-mpc`. It loads one when somebody runs the
+**ZK proofs** or **MPC** tool, and never before. Both tools say "Research track, not
+audited". An operator who may not have non-approved cryptography on a machine should
+leave out the desktop app, or delete `wasm/zk-exact` and `wasm/mpc` from a web build.
+
+A downstream consumer of the *published packages* therefore cannot reach
 the non-FIPS-approved primitives unless they deliberately pull the crate by git
-path and opt in. This is a containment fact (cited as evidence in CR-13 of
+path and opt in, and a user of the workbench only by running one of those two tools. This is a containment fact (cited as evidence in CR-13 of
 [`controls.md`](./controls.md)), not a substitute for the negative FIPS claim
 itself.
 

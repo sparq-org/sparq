@@ -15,6 +15,4 @@ import type { ToolOverride } from "@/data/tools";
 export const PLAN_TOOL_OVERRIDE: ToolOverride = {
   blurb: "Inspect query plans, monitor running queries or plan a federation from source descriptors.",
   tier: "live",
-  built: true,
-  group: "working",
 };

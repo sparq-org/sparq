@@ -9,6 +9,8 @@
 
 import { VECTOR_TOOL_OVERRIDE } from "@/components/workbench/vector-tool.meta";
 import { LINEAGE_TOOL_OVERRIDE } from "@/components/workbench/lineage-tool.meta";
+import { ZK_TOOL_OVERRIDE } from "@/components/workbench/zk-tool.meta";
+import { MPC_TOOL_OVERRIDE } from "@/components/workbench/mpc-tool.meta";
 import { GEOSPARQL_TOOL_OVERRIDE } from "@/components/workbench/geosparql-tool.meta";
 import type { LucideIcon } from "lucide-react";
 import {
@@ -40,8 +42,7 @@ import {
  *   live-new-wasm  — a separate bundle loaded on demand
  *   live-native    — LIVE on the desktop app's native engine; honestly unavailable in the
  *                    hosted web build (the capability is not in the wasm bundle)
- *   live-bbjs      — 3rd-party WASM (bb.js UltraHonk proving); NOT externally audited
- *   live-sim       — faithful in-tab JS simulation; NOT the native protocol
+ *   research       — runs for real, but on the research track: NOT externally audited
  *   walkthrough    — captured-I/O replay (native-only / different host)
  *   soon           — not yet built; honest placeholder
  */
@@ -49,17 +50,9 @@ export type Tier =
   | "live"
   | "live-new-wasm"
   | "live-native"
-  | "live-bbjs"
-  | "live-sim"
+  | "research"
   | "walkthrough"
   | "soon";
-
-/**
- * [FABLE-5] sq-5lyme — rail grouping for the later honesty regroup (sq-1odi9): `working` tools
- * have a live panel today; `coming-soon` tools are honest stubs. Data-only for now — nothing
- * renders the group yet.
- */
-export type ToolGroup = "working" | "coming-soon";
 
 export interface ToolDef {
   /** Stable id — the tab key + the Cmd-K (later) index key. */
@@ -70,24 +63,18 @@ export interface ToolDef {
   blurb: string;
   tier: Tier;
   icon: LucideIcon;
-  /** Does a working tab exist yet, or is this an honest stub the later phases fill? */
-  built: boolean;
-  /** Rail group (sq-5lyme): working panel vs coming-soon honest stub. Not yet rendered. */
-  group: ToolGroup;
 }
 
 /**
  * [FABLE-5] sq-5lyme — an optional honesty-metadata override a per-tool PANEL FILE exports
  * (see the tool-panel registry), merged over the base `ToolDef` by `applyToolOverride`. This
- * is the seam that lets a later tool bead flip its tier/copy/group INSIDE its own panel file
+ * is the seam that lets a later tool bead flip its tier or copy INSIDE its own panel file
  * when the working panel lands — never by editing this shared file. OMIT fields you do not
  * override (an explicit `undefined` field would clobber the base value).
  */
 export interface ToolOverride {
   tier?: Tier;
   blurb?: string;
-  built?: boolean;
-  group?: ToolGroup;
 }
 
 /** Merge a panel file's override (if any) over the base tool definition. */
@@ -103,8 +90,6 @@ export const TOOLS: ToolDef[] = [
     blurb: "Run SPARQL 1.1/1.2 over the live store — SELECT/ASK/CONSTRUCT/DESCRIBE/UPDATE.",
     tier: "live",
     icon: Database,
-    built: true,
-    group: "working",
   },
   {
     id: "builder",
@@ -112,8 +97,6 @@ export const TOOLS: ToolDef[] = [
     blurb: "Draw a query pattern and get the SPARQL for it.",
     tier: "soon",
     icon: Workflow,
-    built: false,
-    group: "coming-soon",
   },
   {
     id: "overview",
@@ -122,8 +105,6 @@ export const TOOLS: ToolDef[] = [
       "See what the live store holds: classes by instance count, how classes link, and what each predicate connects.",
     tier: "live",
     icon: Shapes,
-    built: true,
-    group: "working",
   },
   {
     id: "browse",
@@ -132,8 +113,6 @@ export const TOOLS: ToolDef[] = [
       "Search resources, narrow them by class, predicate and value with exact counts, and follow links between them.",
     tier: "live",
     icon: Compass,
-    built: true,
-    group: "working",
   },
   {
     id: "credentials",
@@ -141,8 +120,6 @@ export const TOOLS: ToolDef[] = [
     blurb: "List and query credentials in this workspace.",
     tier: "live",
     icon: IdCard,
-    built: true,
-    group: "working",
   },
   {
     id: "plan",
@@ -155,8 +132,6 @@ export const TOOLS: ToolDef[] = [
       "Explore EXPLAIN / EXPLAIN ANALYZE as an operator tree — est vs actual rows, q-error heat, per-operator time — and monitor/kill in-flight queries.",
     tier: "live",
     icon: Gauge,
-    built: true,
-    group: "working",
   },
   {
     id: "graph-view",
@@ -164,8 +139,6 @@ export const TOOLS: ToolDef[] = [
     blurb: "Node-link visualisation of CONSTRUCT/DESCRIBE results over the live store.",
     tier: "soon",
     icon: GraphIcon,
-    built: false,
-    group: "coming-soon",
   },
   {
     id: "shacl",
@@ -173,8 +146,6 @@ export const TOOLS: ToolDef[] = [
     blurb: "Validate the live store against SHACL shapes; W3C report with sh:detail.",
     tier: "live",
     icon: ShieldCheck,
-    built: true,
-    group: "working",
   },
   {
     id: "forms",
@@ -182,8 +153,6 @@ export const TOOLS: ToolDef[] = [
     blurb: "Edit resources through DASH widgets chosen from SHACL shapes; validates as you type and commits one SPARQL update.",
     tier: "live",
     icon: FilePenLine,
-    built: true,
-    group: "working",
   },
   {
     id: "inference",
@@ -193,8 +162,6 @@ export const TOOLS: ToolDef[] = [
     blurb: "Per-workspace RDFS / OWL 2 RL / N3 entailment — forward-chain the closure so queries match entailed triples.",
     tier: "live-new-wasm",
     icon: Brain,
-    built: true,
-    group: "working",
   },
   {
     id: "full-text",
@@ -202,8 +169,6 @@ export const TOOLS: ToolDef[] = [
     blurb: "BM25 full-text search via magic predicates over the live store.",
     tier: "live-new-wasm",
     icon: Search,
-    built: false,
-    group: "coming-soon",
   },
   {
     id: "vector",
@@ -223,28 +188,18 @@ export const TOOLS: ToolDef[] = [
     blurb: "RSP-QL windowed stream processing with R/I/DSTREAM tick view.",
     tier: "live-new-wasm",
     icon: Radio,
-    built: false,
-    group: "coming-soon",
   },
   {
     id: "zk",
     label: "ZK proofs",
-    blurb:
-      "Commit → prove → verify a query result in-tab (UltraHonk). Research-grade; NOT externally audited.",
-    tier: "live-bbjs",
     icon: Lock,
-    built: false,
-    group: "coming-soon",
+    ...ZK_TOOL_OVERRIDE,
   },
   {
     id: "mpc",
     label: "MPC",
-    blurb:
-      "Multi-party threshold over additive shares. In-tab JS illustration; NOT the native protocol, NOT live MPC.",
-    tier: "live-sim",
     icon: Users,
-    built: false,
-    group: "coming-soon",
+    ...MPC_TOOL_OVERRIDE,
   },
   {
     id: "lineage",
@@ -259,8 +214,6 @@ export const TOOLS: ToolDef[] = [
       "Check conflicts, compare ODRL policies and preview which graphs each requester can read.",
     tier: "live-new-wasm",
     icon: Scale,
-    built: false,
-    group: "coming-soon",
   },
   {
     id: "server",
@@ -269,8 +222,6 @@ export const TOOLS: ToolDef[] = [
       "Connect to a running sparq-server (SPARQL 1.1 Protocol) — endpoint mode, subscriptions, health.",
     tier: "walkthrough",
     icon: Server,
-    built: false,
-    group: "coming-soon",
   },
 ];
 
@@ -279,8 +230,7 @@ export const TIER_META: Record<Tier, { dot: string; label: string }> = {
   live: { dot: "bg-[var(--success)]", label: "Live in-tab" },
   "live-new-wasm": { dot: "bg-[var(--success)]", label: "Live (new wasm)" },
   "live-native": { dot: "bg-primary", label: "Live (desktop native only)" },
-  "live-bbjs": { dot: "bg-primary", label: "Live (bb.js); not audited" },
-  "live-sim": { dot: "bg-[var(--warning)]", label: "In-tab simulation" },
+  research: { dot: "bg-primary", label: "Research track, not audited" },
   walkthrough: { dot: "bg-muted-foreground", label: "Walkthrough (native-only)" },
   soon: { dot: "bg-muted-foreground", label: "Not yet built" },
 };

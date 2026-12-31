@@ -11,7 +11,7 @@
 // INVARIANT: renders REAL query results from the live store (never a canned figure). The
 // MAX_TRIPLES render cap is GraphView's own (and is labelled there — no perf claim here).
 //
-// OVERRIDE: flip tier/built/group via GRAPH_VIEW_TOOL_OVERRIDE — never by editing data/tools.ts.
+// OVERRIDE: flip the tier via GRAPH_VIEW_TOOL_OVERRIDE — never by editing data/tools.ts.
 
 import * as React from "react";
 import { Play, Loader2, Network, Square, Undo2 } from "lucide-react";
