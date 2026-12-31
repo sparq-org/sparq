@@ -959,8 +959,8 @@ fn pre_monotone(dict: &mut Dict, triples: &mut Vec<[Id; 3]>, trace: &mut Trace) 
 /// [`owl_rl_closure`] with scm-eqc2 / scm-eqp2 (mutual subClassOf/subPropertyOf ⊢
 /// equivalence). Those run after it, because an equivalence between classes or properties
 /// that include each other already says nothing new about them. It can say something only
-/// where the ontology is about `owl:equivalentClass` itself, such as a superproperty or a
-/// domain of it; then the closure runs again.
+/// where the ontology describes an equivalence predicate itself. Check both subjects
+/// (e.g. a domain declaration) and objects (e.g. an rdf:first in a property chain).
 fn closure_with_equivalences(
     dict: &mut Dict,
     triples: &mut Vec<[Id; 3]>,
@@ -972,7 +972,9 @@ fn closure_with_equivalences(
         added += equivalences;
         let names = ["equivalentClass", "equivalentProperty"]
             .map(|frag| dict.intern_iri(&format!("{OWL}{frag}")));
-        if equivalences == 0 || !triples.iter().any(|[s, _, _]| names.contains(s)) {
+        if equivalences == 0
+            || !triples.iter().any(|[s, _, o]| names.contains(s) || names.contains(o))
+        {
             return added;
         }
         let more = owl_rl_closure(dict, triples, trace);

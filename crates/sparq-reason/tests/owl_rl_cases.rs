@@ -338,3 +338,22 @@ fn only_different_values_clash() {
         assert!(!clash(a, b), "{a} {b}");
     }
 }
+
+#[test]
+fn chains_consume_inferred_equivalences_on_the_first_pass() {
+    for (sub, equivalent) in [
+        ("subClassOf", "equivalentClass"),
+        ("subPropertyOf", "equivalentProperty"),
+    ] {
+        let (mut dict, mut triples) = parse(&format!(
+            ":A rdfs:{sub} :B . :B rdfs:{sub} :A . :B :p :x .
+             :linked owl:propertyChainAxiom (owl:{equivalent} :p) ."
+        ));
+        materialize_owl_rl(&mut dict, &mut triples);
+        let linked = ["A", "linked", "x"].map(|name| dict.intern_iri(&format!("http://ex/{name}")));
+        assert!(triples.contains(&linked), "missing :A :linked :x via {equivalent}");
+        let first = BTreeSet::from_iter(triples.iter().copied());
+        assert_eq!(materialize_owl_rl(&mut dict, &mut triples), 0);
+        assert_eq!(first, BTreeSet::from_iter(triples), "{equivalent}");
+    }
+}
