@@ -1,0 +1,14 @@
+{
+ "pr": 8287,
+ "sha": "27db7abbf10f1b7f0c94f8c280fcad491d0f310e",
+ "title": "feat(zk): filter on a hidden xsd:double in any spelling",
+ "message": "",
+ "thread": "cmsg_01SxfworQBfyevnJT75QXMSGHcYeSCgkLUr9C293LwnSnD",
+ "joined": "2026-12-31T03:07:22.636104+00:00",
+ "hold_from": "2026-12-31T03:07:22.636104+00:00",
+ "reruns": 0,
+ "built_with": "",
+ "fixes_main": "",
+ "note": "",
+ "side_check_ok": ""
+}
