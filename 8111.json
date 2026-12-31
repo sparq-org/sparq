@@ -1,7 +1,7 @@
 {
  "pr": 8111,
  "sha": "82cd44a56edeb30c4c29e3b91ed6ab672bf8f92a",
- "title": "fix(ci): measure five crates of the mutation run with their optional features",
+ "title": "fix(ci): measure six crates of the mutation run with their optional features",
  "message": "",
  "thread": "cmsg_01SxfworQBfyevnJT75QXMSG4qjSbLPtj38wduQjo8Kw4q",
  "joined": "2026-12-30T23:41:55.046622+00:00",
@@ -9,7 +9,6 @@
  "reruns": 0,
  "built_with": "",
  "fixes_main": "",
- "note": "waiting for ci-fast to finish",
- "side_check_ok": "",
- "state": "waiting"
+ "note": "",
+ "side_check_ok": ""
 }
