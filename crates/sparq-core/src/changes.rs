@@ -68,7 +68,7 @@ impl Graph {
     }
 
     fn has_duplicates(&self, name: &Term) -> bool {
-        self.named_index.positions(&self.named, name).is_some_and(|p| !p.duplicates.is_empty())
+        self.named_index.positions(&self.named, name).is_some_and(|p| p.duplicates().next().is_some())
     }
 
     /// Every graph called `name`: an in-memory dataset may hold several.
@@ -76,9 +76,9 @@ impl Graph {
         let Some(positions) = self.named_index.positions(&self.named, name) else {
             return Ok(Vec::new());
         };
-        std::iter::once(&positions.first)
-            .chain(&positions.duplicates)
-            .map(|&i| self.named[i].1.try_graph())
+        std::iter::once(positions.first)
+            .chain(positions.duplicates())
+            .map(|i| self.named[i].1.try_graph())
             .collect()
     }
 

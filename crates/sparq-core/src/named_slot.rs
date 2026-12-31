@@ -25,8 +25,9 @@ use super::*;
 pub struct NamedGraph(Slot);
 
 // The graph is behind a pointer: a store lists every named graph it holds, and one that nothing
-// reads must not take the space of an open graph. A graph in memory may be shared with the forks
-// of its dataset.
+// reads must not take the space of an open graph. Removing a named graph moves all that come
+// after it in the list, but not their contents: see `a_named_graph_is_small_to_move`. A graph in
+// memory may be shared with the forks of its dataset.
 enum Slot {
     Open(std::sync::Arc<Graph>),
     #[cfg(feature = "mmap")]
@@ -72,6 +73,12 @@ pub(crate) mod slot_visits {
     }
 }
 
+// The named graphs that this thread has looked into, once for each time.
+#[cfg(test)]
+thread_local! {
+    pub(crate) static LOOKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 impl NamedGraph {
     /// A named graph that is already open.
     #[inline]
@@ -108,6 +115,8 @@ impl NamedGraph {
     /// other graphs are unaffected.
     #[inline]
     pub fn try_graph(&self) -> std::io::Result<&Graph> {
+        #[cfg(test)]
+        LOOKS.set(LOOKS.get() + 1);
         match &self.0 {
             Slot::Open(graph) => Ok(graph),
             #[cfg(feature = "mmap")]
@@ -154,6 +163,8 @@ impl NamedGraph {
     /// The graph when its slot is already open, without opening it.
     #[inline]
     pub(crate) fn opened(&self) -> Option<&Graph> {
+        #[cfg(test)]
+        LOOKS.set(LOOKS.get() + 1);
         match &self.0 {
             Slot::Open(graph) => Some(graph),
             #[cfg(feature = "mmap")]

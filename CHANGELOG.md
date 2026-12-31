@@ -228,6 +228,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - **sparq-core:** a journaled commit that creates named graphs is refused before it is
   written when the store has almost no graph slot ids left; `save` renumbers them.
+- **sparq-core:** deleting a named graph from a stored index no longer visits every other
+  named graph, so a delete costs about the same in a small and in a large store. (#7274)
 
 - **sparq-solid:** `PodStore::new` over a directory-backed store that must be reopened
   first keeps that store and refuses every request, instead of serving an in-memory fork.
