@@ -36,13 +36,8 @@ import { Menu } from "lucide-react";
 
 import { cn } from "@/lib/utils";
 import { withBasePath } from "@/lib/base-path";
+import { useWhenIdle } from "@/lib/use-when-idle";
 import { Button } from "@/components/ui/button";
-import {
-  Sheet,
-  SheetContent,
-  SheetTitle,
-  SheetTrigger,
-} from "@/components/ui/sheet";
 import { Logo } from "@/components/logo";
 import { Github } from "@/components/github-icon";
 import { ThemeToggle } from "@/components/theme-toggle";
@@ -146,8 +141,16 @@ function NavLink({
   );
 }
 
+const loadSheet = () => import("@/components/ui/sheet");
+
 export function AppShell({ children }: { children: React.ReactNode }) {
   const [mobileOpen, setMobileOpen] = React.useState(false);
+  const menuButton = React.useRef<HTMLButtonElement>(null);
+  const sheet = useWhenIdle(
+    loadSheet,
+    mobileOpen,
+    React.useCallback(() => setMobileOpen(false), []),
+  );
   // The server snapshot omits the marker. The hydration update exposes it after the
   // passive effects (including the palette's keyboard subscription) have mounted.
   const appReady = useHydrated();
@@ -168,42 +171,53 @@ export function AppShell({ children }: { children: React.ReactNode }) {
         {/* Sticky slim top bar (h-16, backdrop blur) — the ONE navigation. */}
         <header className="sticky top-0 z-30 flex h-16 items-center gap-2 border-b bg-background/90 px-4 backdrop-blur md:px-6">
           {/* Mobile hamburger → left Sheet drawer with the SAME slim links (no full tree). */}
-          <Sheet open={mobileOpen} onOpenChange={setMobileOpen}>
-            <SheetTrigger asChild>
-              <Button
-                variant="ghost"
-                size="icon"
-                className="md:hidden"
-                aria-label="Open navigation"
+          <Button
+            ref={menuButton}
+            variant="ghost"
+            size="icon"
+            className="md:hidden"
+            aria-label="Open navigation"
+            aria-haspopup="dialog"
+            aria-expanded={mobileOpen}
+            onClick={() => setMobileOpen(true)}
+          >
+            <Menu className="size-5" />
+          </Button>
+          {sheet && (
+            <sheet.Sheet open={mobileOpen} onOpenChange={setMobileOpen}>
+              <sheet.SheetContent
+                side="left"
+                className="overflow-y-auto"
+                onCloseAutoFocus={(event) => {
+                  event.preventDefault();
+                  menuButton.current?.focus();
+                }}
               >
-                <Menu className="size-5" />
-              </Button>
-            </SheetTrigger>
-            <SheetContent side="left" className="overflow-y-auto">
-              <SheetTitle className="sr-only">Navigation</SheetTitle>
-              <Link
-                href="/"
-                className="mb-4 flex items-center"
-                aria-label="sparq home"
-                onClick={() => setMobileOpen(false)}
-              >
-                <Logo className="h-7 w-auto" />
-              </Link>
-              <nav className="flex flex-col gap-1" aria-label="Primary">
-                {NAV_ITEMS.map((item) => (
-                  <NavLink
-                    key={item.href}
-                    href={item.href}
-                    active={isActive(item.href)}
-                    external={item.external}
-                    onNavigate={() => setMobileOpen(false)}
-                  >
-                    {item.label}
-                  </NavLink>
-                ))}
-              </nav>
-            </SheetContent>
-          </Sheet>
+                <sheet.SheetTitle className="sr-only">Navigation</sheet.SheetTitle>
+                <Link
+                  href="/"
+                  className="mb-4 flex items-center"
+                  aria-label="sparq home"
+                  onClick={() => setMobileOpen(false)}
+                >
+                  <Logo className="h-7 w-auto" />
+                </Link>
+                <nav className="flex flex-col gap-1" aria-label="Primary">
+                  {NAV_ITEMS.map((item) => (
+                    <NavLink
+                      key={item.href}
+                      href={item.href}
+                      active={isActive(item.href)}
+                      external={item.external}
+                      onNavigate={() => setMobileOpen(false)}
+                    >
+                      {item.label}
+                    </NavLink>
+                  ))}
+                </nav>
+              </sheet.SheetContent>
+            </sheet.Sheet>
+          )}
 
           <Link href="/" className="flex items-center" aria-label="sparq home">
             <Logo className="h-7 w-auto" />

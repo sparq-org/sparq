@@ -9,7 +9,7 @@
 import * as React from "react";
 import { useHydrated } from "@/lib/use-hydrated";
 import { Play, Loader2, Search, CheckCircle2 } from "lucide-react";
-import { toast } from "sonner";
+import { toast } from "@/lib/toast";
 
 import { Button } from "@/components/ui/button";
 import { Badge } from "@/components/ui/badge";

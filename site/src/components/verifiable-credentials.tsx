@@ -33,7 +33,7 @@ import {
   Trash2,
   FilePlus2,
 } from "lucide-react";
-import { toast } from "sonner";
+import { toast } from "@/lib/toast";
 import { onTablistKeyDown, rovingTabIndex } from "@sparq/client";
 
 import { Link } from "@/components/link";

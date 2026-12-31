@@ -17,7 +17,7 @@ import {
   Sparkles,
   HelpCircle,
 } from "lucide-react";
-import { toast } from "sonner";
+import { toast } from "@/lib/toast";
 import { onRadioGroupKeyDown, onTablistKeyDown, rovingTabIndex } from "@sparq/client";
 
 import { Button } from "@/components/ui/button";

@@ -7,6 +7,19 @@ import nextTs from "eslint-config-next/typescript";
 const eslintConfig = defineConfig([
   ...nextVitals,
   ...nextTs,
+  {
+    files: ["src/**"],
+    ignores: ["src/lib/toast.tsx"],
+    rules: {
+      "no-restricted-imports": [
+        "error",
+        {
+          name: "sonner",
+          message: "Use toast from @/lib/toast, so that pages without messages don't load it.",
+        },
+      ],
+    },
+  },
   globalIgnores(["out/**", ".next/**", "public/wasm/**", "next-env.d.ts"]),
 ]);
 

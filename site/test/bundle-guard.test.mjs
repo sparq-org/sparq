@@ -25,6 +25,7 @@ function healthyInputs() {
   const first = ["static/chunks/webpack.js", "static/chunks/main-app.js"];
   const app = {
     pages: {
+      "/layout": [...first, "static/chunks/app/layout.js"],
       "/page": [...first, "static/chunks/app/page.js"],
       "/capabilities/page": [...first, "static/chunks/app/capabilities/page.js"],
       "/surface/data-formats/page": [
@@ -36,6 +37,7 @@ function healthyInputs() {
   const routes = { basePath: "/sparq" };
   const images = { images: { unoptimized: true } };
   const htmlByLabel = {
+    "root layout": '<script src="/sparq/_next/static/chunks/app/layout.js"></script>',
     "/": '<script src="/sparq/_next/static/chunks/webpack.js"></script>',
     "/capabilities": '<script src="/sparq/_next/static/chunks/app/capabilities/page.js"></script>',
     "/surface/data-formats":
@@ -106,6 +108,7 @@ test("CONFIG: adapts to the root-relative (basePath '') build mode", () => {
   const inputs = healthyInputs();
   inputs.routes.basePath = "";
   inputs.htmlByLabel = {
+    "root layout": '<script src="/_next/static/chunks/app/layout.js"></script>',
     "/": '<script src="/_next/static/chunks/webpack.js"></script>',
     "/capabilities": '<script src="/_next/static/chunks/app/capabilities/page.js"></script>',
     "/surface/data-formats":
@@ -131,11 +134,23 @@ test("CONFIG: an image-optimiser reference in exported HTML is flagged", () => {
   assert.ok(errors.some((e) => /image optimiser/.test(e)));
 });
 
-test("GUARDED_ROUTES covers exactly the Home REPL, /capabilities, and the lazy-codec consumer", () => {
+test("GUARDED_ROUTES covers the root layout, Home, /capabilities and the lazy-codec consumer", () => {
   assert.deepEqual(
     GUARDED_ROUTES.map((r) => r.label).sort(),
-    ["/", "/capabilities", "/surface/data-formats"],
+    ["/", "/capabilities", "/surface/data-formats", "root layout"],
   );
+});
+
+test("the dialogs of the site's frame stay out of what every page loads", () => {
+  for (const dialog of ["@/components/command-palette-dialog", "@/components/ui/sheet"]) {
+    const imported = healthyInputs();
+    delete imported.loadable[`src -> ${dialog}`];
+    assert.match(analyzeBundle(imported).errors.join("\n"), /^PRESENCE: [^\n]*$/);
+
+    const leaked = healthyInputs();
+    leaked.app.pages["/layout"].push(leaked.loadable[`src -> ${dialog}`].files[0]);
+    assert.match(analyzeBundle(leaked).errors.join("\n"), /^ISOLATION: root layout [^\n]*$/);
+  }
 });
 
 // [FABLE-5] sq-4ssz1 (#1046) — the lazy-codec rule: the zstd decoder must stay a dynamic
@@ -172,7 +187,7 @@ test("fzstd is pinned as a heavy module (PRESENCE) and flagged if it leaks into 
 
 // Next 16 no longer writes app-build-manifest.json; next.config.ts's EntryFilesPlugin records each
 // client entrypoint's files in .next/sparq-entry-files.json, and the root main files come from
-// build-manifest.json. The root layout is its own entrypoint and stays out, as it did before.
+// build-manifest.json. The root layout is an entrypoint of its own.
 const ROOT_MAIN = ["static/chunks/webpack-w.js", "static/chunks/main-app-m.js"];
 
 test("firstLoadFromEntryFiles is the root main files plus the page entrypoint's JS and CSS", () => {
@@ -186,6 +201,10 @@ test("firstLoadFromEntryFiles is the root main files plus the page entrypoint's 
   };
   assert.deepEqual(firstLoadFromEntryFiles(entryFiles, ROOT_MAIN, "/capabilities/page"), {
     chunks: [...ROOT_MAIN, ...entryFiles["app/capabilities/page"]],
+    error: null,
+  });
+  assert.deepEqual(firstLoadFromEntryFiles(entryFiles, ROOT_MAIN, "/layout"), {
+    chunks: [...ROOT_MAIN, ...entryFiles["app/layout"]],
     error: null,
   });
 });

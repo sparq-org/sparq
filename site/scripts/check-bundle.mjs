@@ -64,10 +64,15 @@ export const HEAVY_MODULE_SUFFIXES = [
   // rarely-used codecs are fetched ONLY when a user actually decodes a file of that
   // type, so it must STAY a lazy split point (never fold into a route-entry bundle).
   "-> fzstd",
+  // The dialogs of the site's frame (command-palette.tsx, app-shell.tsx, through useWhenIdle): on
+  // every page, but nobody needs their code before the page is up.
+  "-> @/components/command-palette-dialog",
+  "-> @/components/ui/sheet",
 ];
 
 /**
- * The guarded surfaces. `manifestKey` is the route's page entry (`/<route>/page`);
+ * The guarded surfaces. `manifestKey` is the route's page entry (`/<route>/page`), or `/layout`
+ * for the root layout, whose files every page loads on top of its own;
  * `html` is the exported document under out/ (trailingSlash:true → <route>/index.html).
  * `/` + `/capabilities` are the original sq-vw3ax.9 "route + prove in under one screen"
  * surfaces, guarded against EVERY heavy module; `/surface/data-formats` joins them
@@ -77,8 +82,15 @@ export const HEAVY_MODULE_SUFFIXES = [
  * reach its first-load payload is the codec decoder itself.
  */
 export const GUARDED_ROUTES = [
+  { manifestKey: "/layout", label: "root layout", html: "index.html" },
   { manifestKey: "/page", label: "/", html: "index.html" },
-  { manifestKey: "/capabilities/page", label: "/capabilities", html: "capabilities/index.html" },
+  {
+    manifestKey: "/capabilities/page",
+    label: "/capabilities",
+    html: "capabilities/index.html",
+    // The gallery shows the same list of surfaces as the command palette, so they share a chunk.
+    heavyModules: HEAVY_MODULE_SUFFIXES.filter((s) => !s.endsWith("/command-palette-dialog")),
+  },
   {
     manifestKey: "/surface/data-formats/page",
     label: "/surface/data-formats",
@@ -121,7 +133,7 @@ export function analyzeBundle({ loadable, app, routes, images, htmlByLabel }) {
         `PRESENCE: "${name}" is no longer a next/dynamic split point (absent from ` +
           `react-loadable-manifest.json). A static import would fold its heavy code into the ` +
           `route-entry bundle — keep it wrapped in next/dynamic (see lazy-demo.tsx / ` +
-          `hero-runner-lazy.tsx).`,
+          `hero-runner-lazy.tsx) or useWhenIdle.`,
       );
       continue;
     }
@@ -232,22 +244,21 @@ export function findSnapshotLeaks(fingerprint, chunks) {
  * main-app and their split chunks, from build-manifest.json `rootMainFiles`) plus the JS and CSS
  * files of the route's page entrypoint (`app/<route>/page`), which next.config.ts's
  * EntryFilesPlugin records in `.next/sparq-entry-files.json`. Together they are what Next ≤15
- * listed under app-build-manifest.json `pages["<route>/page"]`; the root layout is its own
- * entrypoint and stays out, as it did there. Pure (fs-free).
+ * listed under app-build-manifest.json `pages["<route>/page"]`; the root layout is an entrypoint
+ * of its own (`/layout`). Pure (fs-free).
  *
- * A missing page entrypoint, or one that does not emit its own `static/chunks/app/<route>/page`
+ * A missing entrypoint, or one that does not emit its own `static/chunks/app/<route>/page`
  * chunk, is an error: the set would not be the page's first load, and an empty one would let the
  * isolation check pass without checking anything.
  *
  * @param {Record<string, string[]> | null} entryFiles  sparq-entry-files.json
  * @param {string[]} rootMainFiles                      build-manifest.json `rootMainFiles`
- * @param {string} manifestKey                          e.g. "/capabilities/page"
+ * @param {string} manifestKey                          e.g. "/capabilities/page" or "/layout"
  * @returns {{ chunks: string[], error: string | null }}
  */
 export function firstLoadFromEntryFiles(entryFiles, rootMainFiles, manifestKey) {
-  const route = manifestKey.replace(/\/page$/, "");
   const files = entryFiles?.[`app${manifestKey}`] ?? [];
-  const pageChunk = `static/chunks/app${route}/page`;
+  const pageChunk = `static/chunks/app${manifestKey}`;
   if (!files.some((f) => f.startsWith(`${pageChunk}-`) || f === `${pageChunk}.js`)) {
     return {
       chunks: [],

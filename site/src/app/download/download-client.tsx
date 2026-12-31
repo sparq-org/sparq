@@ -32,7 +32,7 @@
 
 import * as React from "react";
 import { useHydrated } from "@/lib/use-hydrated";
-import { toast } from "sonner";
+import { toast } from "@/lib/toast";
 import {
   Apple,
   Bell,
