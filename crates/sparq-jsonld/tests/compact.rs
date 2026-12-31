@@ -869,3 +869,28 @@ fn a_number_or_boolean_keeps_its_direction() {
         }
     }
 }
+
+// ---------------------------------------------------------------------------
+// The top level of the result
+// ---------------------------------------------------------------------------
+
+#[test]
+fn a_document_without_nodes_compacts_to_an_empty_object() {
+    assert_eq!(run_default("[]", "{}"), "{}");
+    let context = r#"{"p":"http://ex/p"}"#;
+    assert_eq!(run_default("[]", context), r#"{"@context":{"p":"http://ex/p"}}"#);
+    // Also under a context that would put a lone node into @graph.
+    let context = r#"{"@propagate":false,"p":"http://ex/p"}"#;
+    let expected = r#"{"@context":{"@propagate":false,"p":"http://ex/p"}}"#;
+    assert_eq!(run_default("[]", context), expected);
+    assert_eq!(run_default(r#"[{}]"#, context), expected);
+}
+
+#[test]
+fn a_lone_node_stays_below_a_context_that_does_not_propagate() {
+    let context = r#"{"@propagate":false,"p":"http://ex/p"}"#;
+    let input = r#"[{"@id":"http://ex/a","http://ex/p":[{"@value":"v"}]}]"#;
+    let got = run_default(input, context);
+    let nodes = r#"[{"@id":"http://ex/a","http://ex/p":"v"}]"#;
+    assert_eq!(got, format!(r#"{{"@context":{context},"@graph":{nodes}}}"#));
+}

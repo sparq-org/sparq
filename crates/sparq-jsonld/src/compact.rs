@@ -2622,4 +2622,51 @@ mod tests {
         });
         assert!(shapes.is_some_and(|n| n <= MEMO_SHAPES), "shapes {shapes:?}");
     }
+
+    /// Only a context that reaches neither a remote context nor an `@import`, at any depth,
+    /// may be kept for other calls, whose loader can answer differently.
+    #[test]
+    fn contexts_that_ask_the_loader_are_not_self_contained() {
+        let answer = |text: &str| self_contained(&Json::parse(text).unwrap());
+        for local in [
+            "null",
+            "{}",
+            r#"{"p":"http://ex/p","@vocab":"http://ex/"}"#,
+            r#"[{},{"p":{"@id":"http://ex/p","@context":[null,{"q":"http://ex/q"}]}}]"#,
+        ] {
+            assert!(answer(local), "{local}");
+        }
+        for remote in [
+            r#""http://ex/c""#,
+            r#"[{},"http://ex/c"]"#,
+            r#"{"@import":"http://ex/c"}"#,
+            r#"{"p":{"@id":"http://ex/p","@context":"http://ex/c"}}"#,
+            r#"{"p":{"@id":"http://ex/p","@context":[{},"http://ex/c"]}}"#,
+            r#"{"p":{"@id":"http://ex/p","@context":{"@import":"http://ex/c"}}}"#,
+            r#"{"p":{"@context":{"q":{"@context":{"r":{"@context":"http://ex/c"}}}}}}"#,
+        ] {
+            assert!(!answer(remote), "{remote}");
+        }
+    }
+
+    /// Nor may one nested too deeply to be checked.
+    #[test]
+    fn contexts_are_checked_down_to_the_depth_limit() {
+        let member = |key: &str, inner| Json::Obj(vec![(key.to_string(), inner)]);
+        let wrappers: [&dyn Fn(Json) -> Json; 3] =
+            [&|c| Json::Arr(vec![c]), &|c| member("p", c), &|c| member("@context", c)];
+        for (kind, wrap) in wrappers.iter().enumerate() {
+            let mut context = Json::obj();
+            for depth in 0..=MAX_DEPTH {
+                assert_eq!(self_contained(&context), depth < MAX_DEPTH, "{kind} at {depth}");
+                context = wrap(context);
+            }
+        }
+        // Arrays as values: the innermost one is at an odd depth.
+        let mut context = member("p", Json::Arr(Vec::new()));
+        for depth in (1..MAX_DEPTH + 2).step_by(2) {
+            assert_eq!(self_contained(&context), depth < MAX_DEPTH, "array at {depth}");
+            context = member("p", Json::Arr(vec![context]));
+        }
+    }
 }

@@ -63,3 +63,40 @@ fn serialized(value: &Json) -> String {
     value.write(&mut s);
     s
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn members_are_found_at_every_length() {
+        let mut members: Vec<(String, ())> = Vec::new();
+        let mut positions = Positions::default();
+        for len in 0..3 * SHORT {
+            assert_eq!(positions.find(&members, &format!("k{len}")), None, "{len}");
+            members.push((format!("k{len}"), ()));
+            for at in 0..=len {
+                assert_eq!(positions.find(&members, &format!("k{at}")), Some(at), "{at} of {len}");
+            }
+        }
+    }
+
+    #[test]
+    fn values_are_new_once_at_every_length() {
+        let mut seen = FxMap::default();
+        let mut lists = [Vec::new(), Vec::new()];
+        for n in 0..3 * SHORT {
+            // The second list has only every other value.
+            for (key, items) in lists.iter_mut().enumerate().filter(|(key, _)| n % (key + 1) == 0) {
+                let value = Json::Str(n.to_string());
+                assert!(is_new(&mut seen, key, items, &value), "{n}");
+                items.push(value);
+            }
+            for (key, items) in lists.iter().enumerate() {
+                assert!(items.iter().all(|value| !is_new(&mut seen, key, items, value)), "{n}");
+            }
+        }
+        // A number is not the string of its digits.
+        assert!(is_new(&mut seen, 0, &lists[0], &Json::Raw("1".to_string())));
+    }
+}

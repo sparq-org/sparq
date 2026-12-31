@@ -14,9 +14,8 @@
 //!
 //! The suite is fetched by `scripts/fetch-jsonld-tests.sh` into the gitignored
 //! `tests/w3c/json-ld-api/`; when it is absent this test SKIPS itself (a fresh
-//! offline checkout stays green). The asserted floor here is a crate-local sanity
-//! floor; the authoritative RATCHET lives in `sparq-conformance`
-//! (`src/floors/flatten.rs`, `FLOOR = 46`).
+//! offline checkout stays green). The authoritative RATCHET lives in
+//! `sparq-conformance` (`src/floors/flatten.rs`).
 
 use sparq_jsonld::{flatten, flatten_expanded, Json, JsonLdOptions, NoopLoader, ProcessingMode};
 use std::path::{Path, PathBuf};
@@ -275,8 +274,8 @@ fn run_flatten_suite(root: &Path) -> (usize, usize, usize, Vec<String>) {
 }
 
 /// The native flatten pipeline matches the W3C `flatten` suite's normative expected
-/// documents on at least the crate-local floor (the authoritative ratchet lives in
-/// `sparq-conformance`). SKIPS when the suite is absent (fresh offline checkout).
+/// documents (the authoritative ratchet lives in `sparq-conformance`). SKIPS when the
+/// suite is absent (fresh offline checkout).
 #[test]
 fn native_flatten_matches_w3c_suite() {
     let root = suite_root();
@@ -292,12 +291,5 @@ fn native_flatten_matches_w3c_suite() {
     for f in &failures {
         println!("  {}", f);
     }
-    // Crate-local sanity floor (the gated ratchet is sparq-conformance FLOOR = 46). The
-    // remaining fails are inherited native-expand gaps (owned by sq-oy1f.37), not flatten
-    // bugs — see crates/sparq-conformance/src/floors/flatten.rs.
-    assert!(
-        pass >= 46,
-        "native flatten pass count {} below the crate-local floor 46",
-        pass
-    );
+    assert!(pass > 0 && failures.is_empty(), "{pass} cases pass, these do not: {failures:#?}");
 }

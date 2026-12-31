@@ -499,4 +499,18 @@ mod tests {
         let g = nm.graph("http://ex/g").expect("named graph");
         assert!(g.get("http://ex/a").is_some());
     }
+
+    /// `try_generate_node_map` gives the same map, unless one node has two indexes.
+    #[test]
+    fn a_node_with_two_indexes_is_an_error() {
+        let doc = |second: &str| {
+            parse(&format!(
+                r#"[{{"@id":"http://ex/a","@index":"i"}},{{"@id":"http://ex/a","@index":"{second}"}}]"#
+            ))
+        };
+        let map = try_generate_node_map(&doc("i")).expect("the index is the same");
+        assert_eq!(map.graph("@default").and_then(|g| g.get("http://ex/a")), Some(&doc("i").items()[0]));
+        let error = try_generate_node_map(&doc("j")).err().expect("two indexes");
+        assert_eq!(error.code(), crate::JsonLdErrorCode::ConflictingIndexes);
+    }
 }

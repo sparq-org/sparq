@@ -203,6 +203,28 @@ fn remote_flattening_uses_the_final_url_for_relative_output() {
     assert_eq!(nodes[0].get("@id").and_then(Json::as_str), Some("child"));
 }
 
+/// The final URL takes no part where the caller gives a base, or wants no relative IRIs.
+#[test]
+fn the_callers_base_comes_before_the_final_url_in_the_output() {
+    let input = Json::Str("https://request.example/doc".into());
+    let context = Json::parse(r#"{"p":"https://vocab.example/name"}"#).unwrap();
+    let mut own_base = JsonLdOptions::default();
+    own_base.base = Some("https://own.example/dir/".into());
+    let mut absolute = JsonLdOptions::default();
+    absolute.compact_to_relative = false;
+    for (options, id) in [(own_base, "child"), (absolute, "https://final.example/child")] {
+        let compacted = sparq_jsonld::compact::compact(&input, &context, &options, &Loader).unwrap();
+        assert_eq!(compacted.get("@id").and_then(Json::as_str), Some(id));
+        let flattened =
+            sparq_jsonld::flatten::flatten_with_context(&input, Some(&context), &options, &Loader)
+                .unwrap();
+        let Some(Json::Arr(nodes)) = flattened.get("@graph") else {
+            panic!("graph array")
+        };
+        assert_eq!(nodes[0].get("@id").and_then(Json::as_str), Some(id));
+    }
+}
+
 #[test]
 fn valid_compact_iri_can_keep_the_original_spelling() {
     let input = Json::parse(r#"{"@id":"urn:x","https://ex/p":"v"}"#).unwrap();
