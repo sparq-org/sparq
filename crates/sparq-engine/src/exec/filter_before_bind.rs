@@ -3,6 +3,31 @@
 
 use super::*;
 
+/// A computed regular expression has a hard size limit even without an
+/// explicit budget. Moving it out of a short-circuit arm can introduce a
+/// failure, or discarding its row first can hide one. Also avoid expanding
+/// text inside a FILTER that could previously have short-circuited.
+fn can_reorder(expr: &Expression, bind: bool) -> bool {
+    struct Safe {
+        bind: bool,
+    }
+    impl crate::algebra_walk::Visitor for Safe {
+        fn expression(&mut self, e: &Expression) -> bool {
+            use spargebra::algebra::Function as F;
+            match e {
+                Expression::Exists(_) => false,
+                Expression::FunctionCall(f, _) => match f {
+                    F::Regex | F::Replace | F::UCase | F::LCase | F::EncodeForUri => false,
+                    F::Concat if !self.bind => false,
+                    _ => can_skip_call(f),
+                },
+                _ => true,
+            }
+        }
+    }
+    crate::algebra_walk::all_expr(expr, &mut Safe { bind })
+}
+
 /// A FILTER accepts a row exactly when every top-level conjunct has true EBV.
 /// False and expression errors both drop the row. Whole-query failures are
 /// different: skipping a BIND or changing short-circuit order could hide one.
@@ -17,7 +42,7 @@ pub(crate) fn filter_before_bind(pattern: &GraphPattern) -> Option<GraphPattern>
         || trace::enabled()
         || !filter_reordering_allowed()
         || budget::working_set_limited()
-        || !can_skip_expression(expr)
+        || !can_reorder(expr, false)
     {
         return None;
     }
@@ -34,7 +59,7 @@ pub(crate) fn filter_before_bind(pattern: &GraphPattern) -> Option<GraphPattern>
         expression,
     } = base
     {
-        if !can_skip_expression(expression) {
+        if !can_reorder(expression, true) {
             return None;
         }
         binds.push((variable, expression));
@@ -152,8 +177,8 @@ mod tests {
         assert_eq!(bind.operator, "Extend (BIND ?m)");
         assert!(bind.children[0].operator.contains("1 filters"));
         let analyzed = crate::explain_plan_analyze(&data(), QUERY).unwrap();
-        assert_eq!(analyzed.children[0].operator, "Filter");
-        assert_eq!(analyzed.children[0].children[0].actual, Some(3));
+        assert_eq!(analyzed.operator, "Filter");
+        assert_eq!(analyzed.children[0].actual, Some(3));
     }
 
     #[test]
@@ -174,6 +199,19 @@ mod tests {
         );
         let plan = explain(&graph, text).unwrap();
         assert!(plan.contains("filter ?n >= 5 pushed into scan"), "{plan}");
+    }
+
+    #[cfg(feature = "regex")]
+    #[test]
+    fn computed_pattern_failure_is_neither_created_nor_hidden() {
+        let long = "x".repeat(computed_strings::MAX_PATTERN_BYTES + 1);
+        let graph = Graph::load_str(&format!(r#"<urn:a> <urn:v> "{long}" ."#), "turtle").unwrap();
+        let short_circuit = "SELECT ?s { ?s <urn:v> ?n BIND(false AS ?m)
+            FILTER(?m && REGEX('x', ?n)) }";
+        assert!(query(&graph, short_circuit).unwrap().rows.is_empty());
+        let hidden = "SELECT ?s { ?s <urn:v> ?n BIND(REGEX('x', ?n) AS ?m) FILTER(false) }";
+        let error = query(&graph, hidden).unwrap_err();
+        assert!(error.contains("max-bytes"), "{error}");
     }
 
     #[test]
