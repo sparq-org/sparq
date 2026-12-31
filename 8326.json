@@ -1,0 +1,14 @@
+{
+ "pr": 8326,
+ "sha": "efadf8a49a4c44e985aab1a0b5d31aeb32250aed",
+ "title": "fix(nlq): repair how answers are read, linked, cited and scored",
+ "message": "",
+ "thread": "cmsg_01SxfworQBfyevnJT75QXMSGXpCq5KKW83HUzEep3BL37S",
+ "joined": "2026-12-31T04:00:47.092612+00:00",
+ "hold_from": "2026-12-31T04:00:47.092612+00:00",
+ "reruns": 0,
+ "built_with": "",
+ "fixes_main": "",
+ "note": "",
+ "side_check_ok": ""
+}
