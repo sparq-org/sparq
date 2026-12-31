@@ -89,6 +89,13 @@ is not on npm or PyPI. 0.2.1 is the first complete release with the changes list
   `sparq-server --access-audit-graphs` (feature `access-audit`) writes them to the
   access-audit sink for each query on `/sparql` (#3376).
 
+### Fixed
+
+- Live query results of `sparq-server` keep the base direction of a value (`its:dir`), and a
+  change of the direction alone is reported. A live query that fails gives the status and the
+  message of `/sparql`, also for a memory limit and for a refused `SERVICE`. Live queries no
+  longer miss updates after a restore while other clients were writing. (#2874)
+
 ### Merged changes
 
 - fix(lws): compile on Windows
