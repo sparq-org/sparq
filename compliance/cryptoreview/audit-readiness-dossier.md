@@ -120,7 +120,8 @@ layout the verifier must reconstruct.
 **Deployed circuit binaries** (size buckets, each with its own `main`):
 `scan_k{1,2}_n{16,64}_r{4,8}`, `filter_int_d{1..4}`, `filter_signed_int_d{2,4}`,
 `filter_decimal_i3_f2`, `filter_f64`, `filter_f64_d{1..4}`, `join_eq_na{16,64}_nb{16,64}`,
-`holder_pok`, `holder_set_d4`, `hidden_issuer_d{4,10}`, `revoke_unset_d10`.
+`holder_pok`, `holder_set_d4`, `holder_set_once_d{4,10}`, `hidden_issuer_d{4,10}`,
+`revoke_unset_d10`.
 
 ### 1.4 The composition seam (the auditor's load-bearing focus)
 
@@ -236,9 +237,9 @@ auditor should re-confirm by symbol.
 
 ### D. Nullifier / uniqueness / replay
 
-> **Naming note for the auditor.** The codebase has **no construction named
-> "nullifier."** The functional analogue is a **single-use verifier-nonce store**;
-> the obligation below is what an auditor would check a nullifier scheme for.
+> **Naming note for the auditor.** What `verify_manifest` enforces is a **single-use
+> verifier-nonce store** (D1). The construction named "nullifier" (D3) is a separate
+> relation that no manifest carries.
 
 - **D1 — single-use nonce, burn-on-present.** The `SeenNonces` / `record_fresh` store
   records the nonce before the crypto gate; a rejection is never a free retry. The
@@ -246,6 +247,13 @@ auditor should re-confirm by symbol.
 - **D2 — holder possession.** clear tier `bind_holder_pop`; in-circuit hidden tier
   `holder.nr` `holder_pok` (on-curve, identity rejection, `hsk < L`, `hpk == hsk*G`,
   digest binding) — **NOT-yet-sound / opt-in** (see §6.2).
+- **D3 — one use per holder and period.** `nullifier.nr` `holder_set_once`: the
+  hidden-holder-set relation, and `nullifier == Poseidon2([ZKSIG_NF, hsk, epoch])` for
+  the same `hsk`. To check: one key has one admissible `hsk` (`hsk < L`), so one number
+  per epoch; the tag is not used by any other hash; the verifier computes `epoch` itself
+  (`sparq_zk::nullifier::epoch`) and records a number only after its proof holds. The
+  number says nothing about a credential. Compiled as `holder_set_once_d{4,10}`,
+  **NOT manifest-dispatched, NOT-yet-sound**.
 
 ### Reject list (constraints a mis-implemented reduction would TRADE)
 

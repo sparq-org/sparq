@@ -61,6 +61,8 @@
     "hidden_issuer_d4": 24452,
     "holder_pok": 10334,
     "holder_set_d4": 10650,
+    "holder_set_once_d10": 11197,
+    "holder_set_once_d4": 10727,
     "join_eq_na16_nb16": 7025,
     "join_eq_na16_nb64": 12885,
     "join_eq_na64_nb16": 12885,

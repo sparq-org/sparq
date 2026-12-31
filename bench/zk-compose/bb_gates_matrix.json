@@ -481,6 +481,44 @@
         }
       }
     },
+    "holder_set_once_d10": {
+      "circuit_size": 11197,
+      "lane": "string",
+      "configs": {
+        "string-canonical": {
+          "legal": true
+        },
+        "dual-leaf": {
+          "legal": true
+        },
+        "dual-leaf-v2": {
+          "legal": true
+        },
+        "value-only": {
+          "legal": false,
+          "reason": "IllegalPair"
+        }
+      }
+    },
+    "holder_set_once_d4": {
+      "circuit_size": 10727,
+      "lane": "string",
+      "configs": {
+        "string-canonical": {
+          "legal": true
+        },
+        "dual-leaf": {
+          "legal": true
+        },
+        "dual-leaf-v2": {
+          "legal": true
+        },
+        "value-only": {
+          "legal": false,
+          "reason": "IllegalPair"
+        }
+      }
+    },
     "join_eq_na16_nb16": {
       "circuit_size": 7025,
       "lane": "string",
@@ -1918,10 +1956,10 @@
     }
   },
   "summary": {
-    "circuits": 91,
+    "circuits": 93,
     "methods": 4,
-    "configs": 364,
-    "legal_configs": 158,
-    "illegal_configs": 206
+    "configs": 372,
+    "legal_configs": 164,
+    "illegal_configs": 208
   }
 }

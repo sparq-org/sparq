@@ -126,6 +126,7 @@ live tests/forge_gates.rs::forge_pubinput_verdict_substitution_rejected
 live tests/forge_gates.rs::forge_scan_duplicate_commitment_circuit_rejected
 live tests/forge_gates.rs::honest_k2_distinct_scan_proves_and_verifies
 live tests/gate_count.rs::gate_count_regression
+live tests/holder_once.rs::a_holder_is_admitted_once_per_period
 live tests/holder_pok_binding.rs::holder_pok_required_but_absent_rejected
 live tests/holder_pok_binding.rs::holder_pok_tampered_proof_rejected
 live tests/holder_pok_binding.rs::holder_pok_valid_binding_verifies_end_to_end

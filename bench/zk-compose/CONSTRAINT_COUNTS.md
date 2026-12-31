@@ -468,6 +468,21 @@ Holder membership in a registry set of depth d.
 | --- | --- | --- |
 | `holder_set_d4` | d=4 | 10,650 |
 
+### `holder_set_once`
+
+Holder membership in a registry set of depth d, with a number that the holder can show once per period.
+
+| member | parameters | `circuit_size` |
+| --- | --- | --- |
+| `holder_set_once_d4` | d=4 | 10,727 |
+| `holder_set_once_d10` | d=10 | 11,197 |
+
+Scaling — pairs differing in exactly one parameter:
+
+| parameter | from | to | held fixed | Δ gates | ratio |
+| --- | --- | --- | --- | --- | --- |
+| `d` | 4 (10,727) | 10 (11,197) | — | +470 | 1.0438 |
+
 ### `revoke_unset`
 
 Revocation non-membership against a depth-d status structure.
@@ -539,4 +554,4 @@ bench/zk-compose/scripts/constraint_pack.py --write
 bench/zk-compose/scripts/constraint_pack.py --check
 ```
 
-Coverage: 91 of 91 snapshot members across 28 families, 92 single-parameter scaling pairs, 3 invariance facts. The generator **fails** on a snapshot member it cannot classify, so a new circuit family cannot silently drop out of this evaluation.
+Coverage: 93 of 93 snapshot members across 29 families, 93 single-parameter scaling pairs, 3 invariance facts. The generator **fails** on a snapshot member it cannot classify, so a new circuit family cannot silently drop out of this evaluation.

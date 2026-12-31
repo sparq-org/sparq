@@ -345,6 +345,14 @@ FAMILIES: list[dict] = [
         "role": "Holder membership in a registry set of depth d.",
     },
     {
+        "key": "holder_set_once",
+        "pattern": r"holder_set_once_d(?P<d>\d+)",
+        "params": ["d"],
+        "layer": "credential",
+        "role": "Holder membership in a registry set of depth d, with a number that the "
+        "holder can show once per period.",
+    },
+    {
         "key": "revoke_unset",
         "pattern": r"revoke_unset_d(?P<d>\d+)",
         "params": ["d"],

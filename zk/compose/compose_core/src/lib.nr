@@ -74,6 +74,10 @@ pub mod sameas;
 // conclusion variable is bound in the premise), without which the private substitution
 // would let a prover derive anything.
 pub mod n3;
+// One use per period (sq-rsd3v.1): the relation of `holder`, and a hash of the holder's
+// secret that a verifier can count. No manifest carries its proofs. NOT externally audited
+// (sq-qhy4).
+pub mod nullifier;
 
 mod tests;
 mod result_tests;

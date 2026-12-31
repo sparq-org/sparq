@@ -1749,6 +1749,64 @@ fn hidden_holder_set_off_curve_key_rejected() {
 }
 
 // ---------------------------------------------------------------------------
+// One use per period (sq-rsd3v.1): the holder of the set above also shows a hash of its
+// secret and an epoch. The epoch and the number are the known answers of the host
+// (`known_answers_for_the_circuit` in `crates/sparq-zk/src/nullifier.rs`), for the holder
+// seed102. Not externally audited (sq-qhy4).
+// ---------------------------------------------------------------------------
+
+use crate::nullifier::{holder_set_once, nullifier_of};
+
+global NF_EPOCH: Field = 0x1ba91f645aeff03888f247259588fc1c9df5f13d3a5c09814b5fca4b714e8d33;
+global NF: Field = 0x0e13756d86ae23e50c11cab5faeaa3a56ac043e8f10af8b2664d962edf6ea24d;
+
+fn once(epoch: Field, nullifier: Field, hsk: Field, hpk: Point) {
+    holder_set_once::<2>(HS_ROOT, epoch, nullifier, hsk, hpk, HS_IDX, [HS_SIB0, HS_SIB1]);
+}
+
+#[test]
+fn holder_set_once_accepts_the_number_of_the_holder() {
+    assert_eq(nullifier_of(HSK, NF_EPOCH), NF);
+    once(NF_EPOCH, NF, HSK, holder_hpk());
+}
+
+#[test(should_fail_with = "nullifier is not that of the holder in this period")]
+fn holder_set_once_rejects_an_invented_number() {
+    once(NF_EPOCH, NF + 1, HSK, holder_hpk());
+}
+
+// The number of another period, or of another holder, is of no use here.
+#[test(should_fail_with = "nullifier is not that of the holder in this period")]
+fn holder_set_once_rejects_the_number_of_another_period() {
+    once(NF_EPOCH + 1, NF, HSK, holder_hpk());
+}
+
+#[test(should_fail_with = "nullifier is not that of the holder in this period")]
+fn holder_set_once_rejects_the_number_of_another_holder() {
+    once(NF_EPOCH, nullifier_of(HSK2, NF_EPOCH), HSK, holder_hpk());
+}
+
+// A second secret for the same key would give the holder a second number. The scalar
+// multiplication can't tell the two apart, so the bound of the secret has to.
+#[test(should_fail_with = "call to assert_max_bit_size")]
+fn holder_set_once_rejects_a_second_secret_for_the_same_key() {
+    let second = nullifier_of(HSK_PLUS_ORDER, NF_EPOCH);
+    assert(second != NF);
+    once(NF_EPOCH, second, HSK_PLUS_ORDER, holder_hpk());
+}
+
+#[test(should_fail_with = "holder key mismatch")]
+fn holder_set_once_rejects_the_secret_of_another_holder() {
+    once(NF_EPOCH, nullifier_of(HSK2, NF_EPOCH), HSK2, holder_hpk());
+}
+
+#[test(should_fail_with = "holder is not a member of the committed holder set")]
+fn holder_set_once_rejects_a_holder_outside_the_set() {
+    let other = Point { x: HPK2_X, y: HPK2_Y };
+    once(NF_EPOCH, nullifier_of(HSK2, NF_EPOCH), HSK2, other);
+}
+
+// ---------------------------------------------------------------------------
 // [OPUS-4.8] sq-bwwl / sq-8mwz: join_eq -- hidden cross-credential JOIN.
 // accept + each adversarial reject + the public-input-hiding pin. Tiny (N_A=4,
 // N_B=4) monomorphisations; the equality structure is what matters.

@@ -65,11 +65,12 @@
       "families": [
         "holder_pok",
         "holder_set",
+        "holder_set_once",
         "revoke_unset",
         "revoke_hidden_ref",
         "hidden_issuer"
       ],
-      "members": 6
+      "members": 8
     }
   },
   "families": {
@@ -2968,6 +2969,46 @@
       "scaling": [],
       "invariances": []
     },
+    "holder_set_once": {
+      "layer": "credential",
+      "role": "Holder membership in a registry set of depth d, with a number that the holder can show once per period.",
+      "parameters": [
+        "d"
+      ],
+      "members": [
+        {
+          "member": "holder_set_once_d4",
+          "params": {
+            "d": 4
+          },
+          "circuit_size": 10727
+        },
+        {
+          "member": "holder_set_once_d10",
+          "params": {
+            "d": 10
+          },
+          "circuit_size": 11197
+        }
+      ],
+      "min_circuit_size": 10727,
+      "max_circuit_size": 11197,
+      "scaling": [
+        {
+          "parameter": "d",
+          "from_member": "holder_set_once_d4",
+          "from_value": 4,
+          "from_circuit_size": 10727,
+          "to_member": "holder_set_once_d10",
+          "to_value": 10,
+          "to_circuit_size": 11197,
+          "delta_gates": 470,
+          "ratio": 1.0438,
+          "held_fixed": {}
+        }
+      ],
+      "invariances": []
+    },
     "revoke_unset": {
       "layer": "credential",
       "role": "Revocation non-membership against a depth-d status structure.",
@@ -3123,10 +3164,10 @@
     ]
   },
   "summary": {
-    "families": 28,
-    "members": 91,
-    "snapshot_members": 91,
-    "scaling_pairs": 92,
+    "families": 29,
+    "members": 93,
+    "snapshot_members": 93,
+    "scaling_pairs": 93,
     "invariance_facts": 3
   }
 }

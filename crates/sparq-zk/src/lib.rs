@@ -94,6 +94,7 @@ pub mod dual_leaf_datetime;
 // obligation as `dual_leaf`, whose V1 surface is unchanged.
 #[cfg(feature = "dual-leaf")]
 pub mod dual_leaf_v2;
+pub mod nullifier;
 pub mod poseidon2;
 mod poseidon2_constants;
 pub mod registry;

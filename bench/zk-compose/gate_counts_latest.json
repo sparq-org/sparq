@@ -73,6 +73,12 @@
     "holder_set_d4": {
       "circuit_size": 10650
     },
+    "holder_set_once_d10": {
+      "circuit_size": 11197
+    },
+    "holder_set_once_d4": {
+      "circuit_size": 10727
+    },
     "join_eq_na16_nb16": {
       "circuit_size": 7025
     },

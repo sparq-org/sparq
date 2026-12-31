@@ -93,7 +93,7 @@ This is the load-bearing table. Each feature below cites which row it stands on.
 | P6 | Hidden-holder PoK (`hpk = hsk·G`, digest match) | **wired, NOT-yet-sound** (`sq-qhy4`) | `holder.nr`; `verifier.rs:3158` |
 | A1 | In-circuit ZK-over-hidden-antecedent derivation (`sq-rsd3v.2`) | **relation landed, NOT-yet-sound (`sq-qhy4`); compiled members with gate counts; no zk-trace mapper, no dispatch** (§3.3 Status) | `derivation.nr` |
 | A2 | Witnessed-rule-shape N3 derivation step (`sq-rsd3v.3`) | **relation + host mirror landed; NOT-yet-sound (`sq-qhy4`), NOT `bb`-measured, NOT manifest-dispatched, no `ProofStep`→slot mapper** (§4.4) | `n3.nr`; `n3.rs` |
-| A3 | Single-use nullifier (computed in-circuit) (`sq-rsd3v.1`) | **ABSENT — new circuit-soundness surface** | — (§6 deliverable) |
+| A3 | Single-use nullifier (computed in-circuit) (`sq-rsd3v.1`) | **relation + host mirror landed, NOT-yet-sound (`sq-qhy4`); compiled members with gate counts, NOT manifest-dispatched** (§6.3 Status) | `nullifier.nr`; `sparq-zk` `nullifier.rs` |
 | A4 | Delegation chain-carry + per-request key-proof (`sq-rsd3v.4`) | **ZERO substrate today** | — (§5 deliverable) |
 | A5 | `sparq-trust` admission gate (`admit`) (`sq-rsd3v.8`) | **PoC only** (`sq-pfae.10`, PR #966); not the generalised gate | `crates/sparq-trust` (PoC) |
 | A6 | `owl:sameAs` in-circuit canonicalisation + representative-membership (`sq-rsd3v.6`) | **relation + host mirror landed; NOT-yet-sound (`sq-qhy4`); compiled members with gate counts, NOT manifest-dispatched** | `sameas.nr`; `sameas.rs` (§3.5.1) |
@@ -598,10 +598,10 @@ code-verified):
 |-------|--------|-------|
 | (i) Hidden-issuer set-membership (`pk_i ∈ K`) | **BUILT, NOT-yet-sound** (`sq-z9l`; `sq-qhy4`) | `issuer.rs` (`key_set_root`, `key_membership_witness`, `hidden_issuer_prover_toml`); `issuer.nr` (Poseidon2-Merkle `key_set_membership`); `verifier.rs:3002` `bind_hidden_issuer_attestations` |
 | (ii) Hidden-holder PoK (proof-of-possession of `hsk`) | **BUILT + WIRED, NOT-yet-sound** (`sq-xqfg`/`sq-i1dt`; `sq-qhy4`) | `holder.nr` (`hpk = hsk·G`, `Poseidon2([ZKSIG_HK,hpk.x,hpk.y]) == holder_pk_digest`); `verifier.rs:3158` `bind_holder_pok` |
-| (iii) Single-use NULLIFIER / double-spend primitive | **ABSENT** (row A3) | — (§6.3 deliverable, `sq-rsd3v.1`) |
+| (iii) Single-use NULLIFIER / double-spend primitive | **BUILT, NOT WIRED, NOT-yet-sound** (row A3; `sq-qhy4`) | `nullifier.nr` (members `holder_set_once_d{4,10}`); `nullifier.rs` of `sparq-zk` (§6.3 Status) |
 
-So two of three are built (both NOT-yet-sound, §1); the genuinely-absent primitive
-is the nullifier. The clear-WebID holder binding of the trust-graph PoC (`admit`,
+So all three are built (all NOT-yet-sound, §1), and no manifest carries the third
+yet. The clear-WebID holder binding of the trust-graph PoC (`admit`,
 `sq-pfae.10`) authenticates the requester WebID **in the clear**, so even with
 (i)+(ii) the verifier learns *which* WebID requests — presentations are trivially
 linkable by requester identity. A ZKAPs-equivalent presentation must **replace
@@ -636,6 +636,26 @@ and is new in-circuit soundness surface**:
   obligation and is **not** what v1 claims.
 - **(d) Double-spend enforcement** is a verifier-side seen-set of `nf` values per
   epoch (host-side bookkeeping), fail-closed on collision.
+
+**Status:** the relation is `holder_set_once` in `nullifier.nr`: `hidden_holder_set`
+plus the equality of (a), so the holder is one of a set and the number is its own. It
+is compiled for sets of up to 16 and up to 1,024 holders (`holder_set_once_d{4,10}`,
+gate counts in `bench/zk-compose/CONSTRAINT_COUNTS.md`).
+
+- The number is unique because the secret is: for one key there is one `hsk < L`, and
+  the relation refuses `hsk + L`, which has the same public key and another hash.
+- `sparq_zk::nullifier::epoch(verifier, period)` hashes the name of the verifier into
+  the epoch. Without it, two verifiers with the same period would get the same number
+  for a holder and could put their lists side by side.
+- The seen-set is the existing `SeenNonces` of `sparq-zk-compose`, with a store of its
+  own. The order differs from audit #4: a nonce is recorded before the cryptographic
+  gate, a number only after the proof holds, because otherwise anyone could use up the
+  visit of a holder whose number they have seen.
+- `crates/sparq-zk-compose/tests/holder_once.rs` runs all of it with real proofs.
+
+Not built: a `CircuitId` and a manifest field (`sq-wvne`), and with them the tie between
+the holder of the set and the holder in the issuer's signature. A caller that needs both
+today has to know that nothing ties them together.
 
 ---
 
@@ -702,8 +722,8 @@ byte-identical to today.
 3. **delegation-binding challenge** (`sq-rsd3v.4`) — §5. The `ZKSIG_DG` variant +
    per-request PoK reuse + chain-carry (host plumbing in `sparq-solid`). Depends
    on the nullifier (4).
-4. **nullifier primitive** (`sq-rsd3v.1`) — §6.3. The one genuinely-new in-circuit
-   gadget. Independent; prerequisite for §5 and §6.
+4. **nullifier primitive** (`sq-rsd3v.1`) — §6.3, landed without manifest dispatch.
+   Independent; prerequisite for §5 and §6.
 5. **unlinkable presentation** (`sq-rsd3v.5`) — §6. Composes (i) hidden-issuer +
    (ii) hidden-holder-PoK + (iii) nullifier. Depends on (4).
 6. **trust-graph integration** (`sq-rsd3v.8`) — §7. Generalise the `sparq-trust`
@@ -725,7 +745,7 @@ dispatch, so nothing composes it yet and no soundness property is claimed — an
   (`sq-qhy4` / `sq-9hrn`; remediation `sq-1s2`); external sign-off pending. **No
   feature here is "proven" or "sound" end-to-end.** (§1)
 - The in-circuit derivation/N3 relations (rows A1, A2) and the nullifier (A3) are
-  **greenfield Noir / new circuit-soundness surface**, not tweaks to a skeleton.
+  **new circuit-soundness surface**, not tweaks to a skeleton.
   A cost figure in this record is a judgement; the measured gate counts of the compiled
   members are in `bench/zk-compose/CONSTRAINT_COUNTS.md`. (§2)
 - **Completeness-under-entailment (X1, `sq-rsd3v.7`) is unbuilt and NOT claimed.**
