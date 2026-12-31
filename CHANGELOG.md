@@ -9,6 +9,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **sparq-server, sparq-cli:** the feature `terse-vectors` resolves `V("phrase")` in a terse
+  query to the entity with that label. If no label matches, it takes the entity nearest to a
+  vector that the client sends, from the store in `--terse-vectors` (#3231).
+
 - **sparq-cli:** `ask` (opt-in feature `ask`) answers a question in plain language over a data
   file or an index directory. A model behind the endpoint in `SPARQ_NLQ_ENDPOINT_URL` writes
   the SPARQL query, and the answer is printed with it (#2488).
@@ -27,6 +31,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **sparq-prov:** with a clock, `prov_from_proof` puts `prov:generatedAtTime` on each fact that a
   rule generated. Before, it stood on the rule's activity, which made that activity a
   `prov:Entity` as well, and PROV allows nothing to be both.
+- **sparq-terse:** a `V("phrase")` that is the label of two entities, or a part of two labels,
+  is an error that names both. It used to take one of them.
 
 - **sparq-fedplan:** two `StreamJoin`s that run at the same time no longer use the same
   temporary files, so none reads or deletes rows of the other. Values with line breaks or
@@ -352,6 +358,8 @@ Only container images were published. Use 0.2.1.
 
 ### Fixed
 
+- **sparq-lws-core:** the `embedded-sparq` and `log-shipping` features compile without the
+  default features. They used a dependency that only `sparql-endpoint` turned on.
 - **sparq-engine:** row, byte and time limits now stop a join inside one group of equal
   keys. Before, a limit was checked only after the whole group had been expanded, so a
   short query over one very common value could use far more memory than its limit allows.

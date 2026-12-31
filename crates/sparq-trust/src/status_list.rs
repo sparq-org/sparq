@@ -121,11 +121,11 @@
 //!   wrong-key, or unresolvable-issuer status-list VC is rejected (treated as
 //!   [`LiveStatus::Unknown`] — deny), **never** trusted. With the `did` feature the
 //!   authority key can be bound from a `did:key`/`did:web` issuer DID
-//!   ([`VerifyingLiveStatusCheck::with_did_issuer`]) instead of a raw key. This is
+//!   (`VerifyingLiveStatusCheck::with_did_issuer`) instead of a raw key. This is
 //!   research-grade and **externally UNAUDITED** (`sq-qhy4`) — a verified issuer
 //!   signature, NOT a privacy/unlinkability guarantee.
 //! - **The justification is an AUDIT record, never an authority.** Like
-//!   [`crate::delegation_prov`], the PROV-O graph is emitted *after* the verdict — feeding
+//!   `crate::delegation_prov`, the PROV-O graph is emitted *after* the verdict — feeding
 //!   it back as input grants nothing (no admission rule trusts a `prov:` triple; the §2.4
 //!   reserved-predicate guard is unchanged).
 //!
@@ -487,7 +487,7 @@ pub trait VerifiedStatusListResolver {
 /// trusted. Set-bit / stale / out-of-range outcomes are unchanged from [`LiveStatusCheck`].
 ///
 /// The trusted key is supplied by the caller. With the `did` feature it can be bound from
-/// a status-authority issuer DID via [`Self::with_did_issuer`] (the same `did:key`/`did:web`
+/// a status-authority issuer DID via `Self::with_did_issuer` (the same `did:key`/`did:web`
 /// binding the admission gate uses). Research-grade, externally **UNAUDITED** (`sq-qhy4`):
 /// a verified issuer signature, NOT a privacy/unlinkability guarantee.
 pub struct VerifyingLiveStatusCheck<R: VerifiedStatusListResolver, D: GzipDecoder> {
@@ -842,7 +842,7 @@ impl StatusDelta {
 // --- minimal PROV-O justification (the "minimal justification" half of sq-pfae.7) --------
 
 /// A minimal PROV-O justification for a status DECISION over a single grant — an **audit
-/// record, never an authority** (same posture as [`crate::delegation_prov`]: emitted AFTER
+/// record, never an authority** (same posture as `crate::delegation_prov`: emitted AFTER
 /// the verdict; feeding it back grants nothing).
 ///
 /// For an allow it records the grant as live; for a deny (the bead's *minimal denial

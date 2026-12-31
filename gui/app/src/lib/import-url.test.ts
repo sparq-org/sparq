@@ -16,6 +16,9 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 
 import { importUrlDocument } from "./import-url.js";
+import { newWorkspace } from "@sparq/client";
+import { importTarget } from "./workspace-sources.js";
+import { formatFromContentType, guessFormat, isCompressed, stripCompression, urlLabel } from "./rdf-format.js";
 import type { FetchedRdfDocument } from "./file-decompress.js";
 import type { ImportRequest, ImportResult, TrackIngest } from "@/lib/engine-context";
 
@@ -172,4 +175,72 @@ test("signed credential media types are refused before format guessing", async (
       fetchDocument: async () => fetched("opaque", "application/" + mime, "3"),
     }), /Signed JWT credentials cannot be imported yet/);
   }
+});
+
+test("a URL uses the decoded path for its extension, never its host", async () => {
+  for (const [target, format] of [
+    ["https://example.org/data%2Enq?download=.nt#part", "nquads"],
+    ["https://data.trig", "turtle"],
+  ]) {
+    const { seen, importRdf } = recordingImporter();
+    await importUrlDocument(target, { mode: "add", preserveGraphs: true }, {
+      trackIngest, importRdf, fetchDocument: async () => fetched("body", null, target),
+    });
+    assert.equal(seen[0].format, format);
+  }
+});
+
+test("URL import reports parse failures after the download", async () => {
+  await assert.rejects(importUrlDocument("https://example.org", { mode: "add", preserveGraphs: true }, {
+    trackIngest,
+    fetchDocument: async () => fetched("broken", null, "graph.nq"),
+    importRdf: async () => { throw new Error("bad quad"); },
+  }), /bad quad/);
+});
+
+test("a shortened label keeps whole characters", () => {
+  const prefix = "x".repeat(38);
+  assert.equal(urlLabel(prefix + "😀abc"), prefix + "😀…");
+});
+
+test("a hash in a disk path is part of its name", () => {
+  assert.ok(isCompressed("/data/#1.nq.gz"));
+  assert.equal(guessFormat("/data/#1.nq.gz"), "nquads");
+});
+
+test("unknown media types fall back to the filename", () => {
+  assert.equal(formatFromContentType("constructor"), undefined);
+  assert.equal(formatFromContentType(" Application/N-Quads ; charset=UTF-8"), "nquads");
+});
+
+test("a relative URL query cannot supply a format", () => {
+  assert.equal(guessFormat("download?file=source.nq"), "turtle");
+  assert.equal(guessFormat("graph.nq.gz?download=1"), "nquads");
+});
+
+test("a late download cannot replace a different workspace", async () => {
+  let open = newWorkspace("first", "");
+  const startedIn = open.id;
+  const { seen, importRdf } = recordingImporter();
+  const pending = importUrlDocument("https://example.org/data.nt", { mode: "replace", preserveGraphs: true }, {
+    trackIngest,
+    fetchDocument: async () => fetched("body", null, "data.nt"),
+    importRdf: async (req) => {
+      importTarget(open, startedIn);
+      return importRdf(req);
+    },
+  });
+  open = newWorkspace("second", "");
+  await assert.rejects(pending, /Another workspace/);
+  assert.equal(seen.length, 0);
+  assert.equal(importTarget(open, open.id), open);
+  // Started before the app had opened a workspace.
+  assert.equal(importTarget(open, undefined), open);
+  assert.equal(importTarget(null, undefined), null);
+});
+
+test("suffixes start at a dot and stripping them keeps a relative name relative", () => {
+  assert.equal(stripCompression("data.nq.gz?download=1"), "data.nq");
+  assert.equal(isCompressed("gz"), false);
+  assert.equal(guessFormat("nt"), "turtle");
 });
