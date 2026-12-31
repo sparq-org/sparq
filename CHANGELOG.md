@@ -342,6 +342,8 @@ Only container images were published. Use 0.2.1.
   anything is written, when the default graph is in memory over directory-backed named
   graphs, or when the request drops a graph name the dataset stores more than once.
 
+- **sparq-core:** N-Quads and TriG with many small named graphs load much faster on
+  several threads. Each graph was merged through tables of its own for every thread.
 - **sparq-core / sparq-engine:** while a committed journal frame is not fully applied,
   `Graph::check_writable`, `commit_txn_ops` and the update entry points return an error
   until the store is reopened, which recovers the frame. A caller that commits a frame
@@ -501,6 +503,9 @@ Only container images were published. Use 0.2.1.
   date and time. 30 February was read as 2 March, and `24:30:00` as half past midnight.
   A SAML assertion with a character reference that XML doesn't allow, such as `&#+65;` or `&#0;`,
   is refused.
+
+- **sparq-lws-core:** with the embedded index, the server looks up the record and the access rules of
+  a resource directly instead of through SPARQL queries. Reads, writes and pod queries take less time.
 
 - **sparq-solid:** a very long list of triple patterns in a pod query is answered instead of
   overflowing the stack.
