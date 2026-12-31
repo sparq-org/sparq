@@ -16,6 +16,7 @@ import time
 import unittest
 from contextlib import redirect_stdout
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from itertools import count
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
@@ -361,7 +362,8 @@ HTTPServer(("127.0.0.1", int(sys.argv[2].split(":")[1])), Handler).serve_forever
                 patch.object(gather, "prepare", return_value=({}, setup)),
                 patch.object(os, "geteuid", return_value=1000),
                 patch.object(gather, "kernel_oom", side_effect=[False, True, False, False, False]),
-                patch.object(gather, "vm_hwm", side_effect=range(1, 7)),
+                # Six server loads. The Oxigraph loader adds a call if it is sampled before it exits.
+                patch.object(gather, "vm_hwm", side_effect=count(1)),
                 redirect_stdout(io.StringIO()),
                 self.assertLogs(level="ERROR"),
             ):
@@ -389,7 +391,7 @@ HTTPServer(("127.0.0.1", int(sys.argv[2].split(":")[1])), Handler).serve_forever
             # A subsequent recipe failure must not prevent a fresh restart budget in the next suite.
             self.assertIn("recipe exited", json.loads((root / "sp2b-oxigraph.json").read_text())["message"])
             following = json.loads((root / "watdiv-sparq.json").read_text())
-            self.assertEqual(following["status"], "ok")
+            self.assertEqual(following["status"], "ok", following.get("message"))
             self.assertTrue(following["checks"]["next"]["validated"])
             report = (root / "summary.md").read_text()
             self.assertIn("| Errors | Timeouts | Crashed | OOM | Skipped after crashes |", report)

@@ -43,7 +43,9 @@
 //! # File ownership
 //! **Only bead `sq-i6du2.6` edits this file.**
 
-use crate::{AcModel, Decision, GenParams, IntentRow, QueryClass, Request, oracle};
+use crate::{
+    oracle, AcModel, Decision, GenParams, GroupMemberships, IntentRow, QueryClass, Request,
+};
 
 /// The recorded skip reason for the W4 query sub-lane.
 ///
@@ -129,6 +131,8 @@ pub struct W1DecisionBatch {
     pub model: AcModel,
     /// The by-construction intent table the oracle reads (ground truth).
     pub intents: Vec<IntentRow>,
+    /// Who is in the groups that the intents name.
+    pub groups: GroupMemberships,
 }
 
 impl W1DecisionBatch {
@@ -161,7 +165,7 @@ impl W1DecisionBatch {
 
         let start = std::time::Instant::now();
         for (i, (request, want)) in self.requests.iter().zip(self.expected.iter()).enumerate() {
-            let got = oracle::evaluate(&self.model, request, &self.intents);
+            let got = oracle::evaluate(&self.model, request, &self.intents, &self.groups);
             if got != *want {
                 // Correctness failure: report the mismatch, NEVER a timing number.
                 return RunOutcome::Failed {
@@ -323,6 +327,8 @@ pub struct W3ChurnScript {
     pub probes: Vec<ChurnProbe>,
     /// The model to evaluate against.
     pub model: AcModel,
+    /// Who is in the groups that the intents name.
+    pub groups: GroupMemberships,
 }
 
 impl W3ChurnScript {
@@ -361,7 +367,7 @@ impl W3ChurnScript {
         for step in 0..=self.writes.len() {
             let table = self.table_after(step);
             for probe in self.probes.iter().filter(|p| p.after_step == step) {
-                let got = oracle::evaluate(&self.model, &probe.request, &table);
+                let got = oracle::evaluate(&self.model, &probe.request, &table, &self.groups);
                 if got != probe.expected {
                     return RunOutcome::Failed {
                         mismatch: format!(
@@ -465,6 +471,7 @@ impl W4Config {
             expected: vec![],
             model: self.model.clone(),
             intents: vec![],
+            groups: GroupMemberships::new(),
         };
         self.run(&empty)
     }
@@ -486,6 +493,7 @@ impl W4Config {
 
         // Shared, immutable state: the oracle is a pure read, so an Arc suffices — no lock.
         let intents = Arc::new(batch.intents.clone());
+        let groups = Arc::new(batch.groups.clone());
         let requests = Arc::new(batch.requests.clone());
         let expected = Arc::new(batch.expected.clone());
         let model = Arc::new(batch.model.clone());
@@ -494,6 +502,7 @@ impl W4Config {
         let mut handles = Vec::with_capacity(self.n_threads);
         for _ in 0..self.n_threads {
             let intents = Arc::clone(&intents);
+            let groups = Arc::clone(&groups);
             let requests = Arc::clone(&requests);
             let expected = Arc::clone(&expected);
             let model = Arc::clone(&model);
@@ -502,7 +511,7 @@ impl W4Config {
                 let mut n = 0usize;
                 for _ in 0..batches {
                     for (i, (req, want)) in requests.iter().zip(expected.iter()).enumerate() {
-                        let got = oracle::evaluate(&model, req, &intents);
+                        let got = oracle::evaluate(&model, req, &intents, &groups);
                         if got != *want {
                             return Err(format!(
                                 "W4 concurrent decision mismatch at index {i}: oracle={got:?} \

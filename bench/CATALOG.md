@@ -231,9 +231,9 @@ Notes on a few that need care:
   `Dict`/`Graph` then queries its **own** indexes, whereas hdt-cpp/java query the compressed
   BitmapTriples **in place**; so a **query-over-HDT head-to-head is NOT like-for-like and is OUT OF
   SCOPE**. The `hdt-cpp` competitor (`bench/competitors.json`) is **decode-only**, gather-only via
-  docker (zero recurring CI cost). The write-side **bytes-on-disk** gate is deferred until the
-  in-memory PFC+BitmapTriples encoder (`sq-ashy`) is the production write path (encode-perf parity
-  is a non-goal today).
+  docker (zero recurring CI cost). No write metric is gated: `save` encodes the
+  archive directly from the in-memory graph (`sq-ashy`), but no **bytes-on-disk** baseline exists yet
+  (encode-perf parity is a non-goal today).
 - **`vector-ann-bench` is the VECTOR / ANN suite** — see
   [`bench/vector/README.md`](./vector/README.md). It exercises `sparq-vectors` (mmap'd `.spqv`
   vector store + HNSW / Vamana / PQ ANN) over a **synthetic** corpus generated **in-process** (no

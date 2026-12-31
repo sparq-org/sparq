@@ -5,9 +5,9 @@
 // glow rendered here as a sibling layer). Data is the real FLAGSHIPS row from data/surfaces.ts
 // (route, blurb, tier all verbatim) — no fabricated copy. Home-scoped presentational only.
 
-import Link from "next/link";
 import { ArrowRight, Star } from "lucide-react";
 
+import { Link } from "@/components/link";
 import { Badge } from "@/components/ui/badge";
 import { Card } from "@/components/ui/card";
 import { TIER_LABEL, TIER_VARIANT, type Surface } from "@/data/surfaces";

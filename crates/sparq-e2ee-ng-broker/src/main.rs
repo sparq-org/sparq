@@ -72,7 +72,7 @@ struct Args {
 
 fn parse_key(s: &str) -> Option<[u8; 32]> {
     let mut key = [0; 32];
-    if s.len() != 64 || !s.is_ascii() {
+    if s.len() != 64 || !s.bytes().all(|b| b.is_ascii_hexdigit()) {
         return None;
     }
     for (i, b) in key.iter_mut().enumerate() {
@@ -212,5 +212,136 @@ fn main() -> ExitCode {
             eprintln!("sparq-e2ee-ng-brokerd: {e}");
             ExitCode::FAILURE
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn parse(argv: &[&str]) -> Result<Option<Args>, String> {
+        parse_args(argv.iter().map(|arg| arg.to_string()))
+    }
+
+    #[test]
+    fn every_argument_sets_what_it_says() {
+        let (one, two) = ("0a".repeat(32), "FF".repeat(32));
+        #[rustfmt::skip]
+        let argv = [
+            "--listen", "[::1]:1", "--journal", "a b", "--admin-key", &one, "--quiet",
+            "--admin-key", &two, "--max-connections", "2", "--max-topics", "3",
+            "--max-topic-bytes", "4", "--max-total-bytes", "5", "--max-message-bytes", "6",
+            "--max-unsent-bytes", "7", "--max-block-bytes", "8", "--max-ids-per-request", "9",
+            "--unpinned-ttl-secs", "10", "--idle-timeout-secs", "11", "--write-timeout-secs", "12",
+        ];
+        let a = parse(&argv).unwrap().unwrap();
+        assert_eq!(
+            (a.listen.as_str(), a.listen_ws, a.quiet),
+            ("[::1]:1", None, true)
+        );
+        assert_eq!(a.journal, Some("a b".into()));
+        let (broker, server) = (a.broker, a.server);
+        assert_eq!(broker.admins, Some([[10; 32], [255; 32]].into()));
+        assert_eq!((broker.max_connections, broker.max_topics), (2, 3));
+        assert_eq!((broker.max_topic_bytes, broker.max_total_bytes), (4, 5));
+        assert_eq!(
+            (broker.limits.max_message_bytes, server.max_unsent_bytes),
+            (6, 7)
+        );
+        assert_eq!(
+            (
+                broker.limits.max_block_bytes,
+                broker.limits.max_ids_per_request
+            ),
+            (8, 9)
+        );
+        assert_eq!(broker.unpinned_ttl_secs, 10);
+        let timeouts = [server.idle_timeout, server.write_timeout];
+        assert_eq!(timeouts, [11, 12].map(Duration::from_secs));
+
+        let a = parse(&[]).unwrap().unwrap();
+        assert_eq!((a.journal, a.quiet, a.broker.admins), (None, false, None));
+        for help in ["-h", "--help"] {
+            assert!(parse(&["--quiet", help]).unwrap().is_none());
+        }
+        // The usage names each of them.
+        for flag in argv.iter().filter(|arg| arg.starts_with("--")) {
+            assert!(USAGE.contains(&format!("\n  {flag} ")), "{flag}");
+        }
+    }
+
+    #[test]
+    fn what_is_wrong_with_an_argument_is_said() {
+        let (short, long) = ("0a".repeat(31), "0a".repeat(33));
+        let (no_digit, signs, not_ascii) = ("0g".repeat(32), "+a".repeat(32), "é".repeat(32));
+        for argv in [
+            ["--max-topics", "-1"],
+            ["--max-topics", "18446744073709551616"],
+            ["--idle-timeout-secs", "1.5"],
+            ["--admin-key", &short],
+            ["--admin-key", &long],
+            ["--admin-key", &no_digit],
+            ["--admin-key", &signs],
+            ["--admin-key", &not_ascii],
+            ["--allow-origin", "https://app.example"],
+            ["--tls", "yes"],
+            ["--quiet", "--listen"],
+        ] {
+            let why = parse(&argv).err().expect(argv[1]);
+            let flag = argv.iter().rfind(|arg| arg.starts_with("--")).unwrap();
+            assert!(why.contains(flag), "{why}");
+        }
+    }
+
+    #[test]
+    fn origins_are_as_browsers_send_them() {
+        for good in [
+            "*",
+            "https://app.example",
+            "http://localhost:3000",
+            "app://[::1]",
+        ] {
+            assert!(is_origin(good), "{good}");
+        }
+        for bad in [
+            "",
+            "app.example",
+            "https://",
+            "https://App.example",
+            "https://app.example/",
+            "https://a b",
+            "https://*.example",
+            "https://a?b",
+            "https://a@b",
+            "https://bücher.example",
+        ] {
+            assert!(!is_origin(bad), "{bad}");
+        }
+    }
+
+    #[test]
+    #[cfg(feature = "websocket")]
+    fn origins_are_for_the_second_address() {
+        let argv = [
+            "--listen-ws",
+            ":1",
+            "--allow-origin",
+            "a://b",
+            "--allow-origin",
+            "*",
+        ];
+        let a = parse(&argv).unwrap().unwrap();
+        assert_eq!(a.listen_ws.as_deref(), Some(":1"));
+        assert_eq!(a.origins, ["a://b", "*"].map(str::to_owned).into());
+        assert!(parse(&["--allow-origin", "https://a/", "--listen-ws", ":1"]).is_err());
+    }
+
+    #[test]
+    #[cfg(not(feature = "websocket"))]
+    fn a_build_without_websocket_says_so() {
+        assert!(parse(&["--listen-ws", ":1"])
+            .err()
+            .unwrap()
+            .contains("feature"));
     }
 }
