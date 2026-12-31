@@ -293,6 +293,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   update make count too, and against its row and byte limits. Functions over long strings stop at the
   query's deadline; only one single search inside one string still runs to its end.
 
+- **sparq-lws-core (LWS):** after a change that could not be put back at once, a container listing no longer stays without
+  `Last-Modified` until the next change to the container.
 - **sparq-lws-core:** a query on the Solid surface holds back writes for at most half a second
   by default, as in the LWS mode, and is then answered with `503` and `Retry-After`.
   `SOLID_SERVER_LWS_SPARQL_BARRIER_MS` changes the limit.
