@@ -1,0 +1,14 @@
+{
+ "pr": 8373,
+ "sha": "5db1149c7455bfa43e50962b214b12bf70bbe0dc",
+ "title": "docs(supply-chain): say which npm lock files the vulnerability check covers",
+ "message": "",
+ "thread": "cmsg_01SxfworQBfyevnJT75QXMSGXpCq5KKW83HUzEep3BL37S",
+ "joined": "2026-12-31T04:42:51.429568+00:00",
+ "hold_from": "2026-12-31T04:42:51.429568+00:00",
+ "reruns": 0,
+ "built_with": "",
+ "fixes_main": "",
+ "note": "",
+ "side_check_ok": ""
+}
