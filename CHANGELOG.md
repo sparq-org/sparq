@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- **`sparq-server --persist` and stores in a directory** no longer slow down with the number of
+  changes since the last compaction. Each new triple moved all pending triples, during updates
+  and again when the store was opened, so that a restart with a long log took very long. Now
+  a batch moves them once, and opening a store applies its log as one batch.
+
 ### Changed
 
 - **Native Solid server:** a running server now folds the logs of its index one graph at a

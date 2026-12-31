@@ -1792,11 +1792,11 @@ impl TripleStore {
     }
 
     /// Applies an update batch as a DELTA-OVERLAY: `deletes` first, then `inserts`
-    /// (SPARQL's DELETE/INSERT order), each O(log n + batch · overlay) — instead of the
-    /// O(n) rebuild. Set semantics: re-inserting a present triple and deleting an absent
-    /// one are no-ops; a delete of a pending insertion simply retracts it. When the
-    /// overlay nets out to nothing it is dropped entirely, so an untouched (or fully
-    /// reverted) store scans with zero overhead.
+    /// (SPARQL's DELETE/INSERT order). A batch costs O(batch · log n), and one move of the
+    /// pending insertions at most, instead of the O(n) rebuild. Set semantics: re-inserting a
+    /// present triple and deleting an absent one are no-ops; a delete of a pending insertion
+    /// simply retracts it. When the overlay nets out to nothing it is dropped entirely, so an
+    /// untouched (or fully reverted) store scans with zero overhead.
     pub fn apply_delta(&mut self, inserts: &[[Id; 3]], deletes: &[[Id; 3]]) {
         if inserts.is_empty() && deletes.is_empty() {
             return;
@@ -1807,25 +1807,24 @@ impl TripleStore {
         // changes require another sort. No overlay read occurs before publication.
         ov.invalidate_added();
         let mut deleted_changed = false;
+        let mut retracted = Vec::new();
         for t in deletes {
-            if let Ok(i) = ov.added.binary_search(t) {
-                ov.added.remove(i); // retract a pending insertion
+            if ov.added.binary_search(t).is_ok() {
+                retracted.push(*t); // a pending insertion
             } else if self.base_contains(*t) {
                 deleted_changed |= ov.deleted.insert(*t);
             }
         }
+        remove_sorted(&mut ov.added, retracted);
+        let mut new = Vec::new();
         for t in inserts {
             if ov.deleted.remove(t) {
-                deleted_changed = true;
-                continue; // re-insert of a deleted base triple: just undelete
-            }
-            if self.base_contains(*t) {
-                continue; // already present in the base
-            }
-            if let Err(i) = ov.added.binary_search(t) {
-                ov.added.insert(i, *t);
+                deleted_changed = true; // re-insert of a deleted base triple: just undelete
+            } else if !self.base_contains(*t) {
+                new.push(*t);
             }
         }
+        insert_sorted(&mut ov.added, new);
         if deleted_changed {
             ov.invalidate_deleted();
             // Linear passes visit buckets, even after a bulk undelete.
@@ -2213,6 +2212,43 @@ fn lower_bound(rows: &[[Id; 3]], key: &[Id; 3]) -> usize {
 fn upper_bound(rows: &[[Id; 3]], key: &[Id; 3]) -> usize {
     rows.partition_point(|row| row <= key)
 }
+
+/// Puts `new` into the sorted, distinct `rows`. Each row is moved once at most.
+fn insert_sorted(rows: &mut Vec<[Id; 3]>, mut new: Vec<[Id; 3]>) {
+    new.sort_unstable();
+    new.dedup();
+    new.retain(|row| rows.binary_search(row).is_err());
+    let mut end = rows.len();
+    rows.resize(end + new.len(), [0; 3]);
+    for (before, row) in new.iter().enumerate().rev() {
+        let at = lower_bound(&rows[..end], row);
+        rows.copy_within(at..end, at + before + 1);
+        rows[at + before] = *row;
+        end = at;
+    }
+}
+
+/// Takes `old`, which are all in the sorted, distinct `rows`, out of them. Each row is moved
+/// once at most.
+fn remove_sorted(rows: &mut Vec<[Id; 3]>, mut old: Vec<[Id; 3]>) {
+    old.sort_unstable();
+    old.dedup();
+    let Some(first) = old.first() else { return };
+    let mut kept = lower_bound(rows, first);
+    let mut from = kept;
+    for row in &old {
+        let at = from + lower_bound(&rows[from..], row);
+        rows.copy_within(from..at, kept);
+        kept += at - from;
+        from = at + 1;
+    }
+    rows.copy_within(from.., kept);
+    rows.truncate(rows.len() - old.len());
+}
+
+#[cfg(test)]
+#[path = "store/overlay_batch_tests.rs"]
+mod overlay_batch_tests;
 
 #[cfg(test)]
 #[path = "store/overlay_deleted_tests.rs"]
