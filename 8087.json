@@ -9,9 +9,9 @@
  "reruns": 1,
  "built_with": "",
  "fixes_main": "",
- "note": "waits for #7973, which is before it: both change crates/sparq-nlq/",
+ "note": "head moved, get the new head reviewed and add it again",
  "side_check_ok": "",
- "state": "waiting",
+ "state": "stuck",
  "requested": [
   52859528778,
   1
