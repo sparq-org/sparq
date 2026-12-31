@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- **Native Solid server:** a running server now folds the logs of its index one graph at a
+  time and serves requests in between, instead of rewriting the whole index while every
+  request waits. This is on by default when the logs together reach 256 MiB. Set
+  `SOLID_SERVER_SPARQ_WAL_COMPACT_BYTES` to another size, or to `0` to turn it off. It also
+  works when the index directory is a mount point. In Rust, `Graph::compact_named_slot`
+  (sparq-core) and `EmbeddedSparqClient::compact_graph` (sparq-lws-core) fold the log of one
+  named graph and leave the other graphs alone. (#7189)
+
 ## [0.2.0] - 2026-12-30
 
 ### Added
