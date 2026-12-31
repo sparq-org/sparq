@@ -1,15 +1,14 @@
 {
  "pr": 8119,
- "sha": "cf77f09164506209a68651dbdc30560c56ffb15a",
+ "sha": "3f55ffda6065c4728c852262df75ff1780f1507c",
  "title": "fix(geo): return all common points of two geometries, and use the parts of collections",
  "message": "",
  "thread": "cmsg_01SxfworQBfyevnJT75QXMSG8NvQaoVBi7pt9vVBok1HbC",
  "joined": "2026-12-30T23:50:58.573588+00:00",
- "hold_from": "2026-12-31T02:21:06.222890+00:00",
+ "hold_from": "2026-12-31T03:07:20.833086+00:00",
  "reruns": 0,
  "built_with": "",
  "fixes_main": "",
- "note": "conflicts with main, resolve it and get the new head reviewed",
- "side_check_ok": "",
- "state": "stuck"
+ "note": "",
+ "side_check_ok": ""
 }
