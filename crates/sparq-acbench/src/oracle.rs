@@ -22,7 +22,7 @@
 //! Both are bead `sq-i6du2.6`'s scope. The three public wrappers in `lib.rs`
 //! (`oracle_wac` / `oracle_acp` / `oracle_odrl`) call the evaluators here.
 
-use crate::{Audience, Condition, Decision, Effect, IntentRow, Request};
+use crate::{Audience, Condition, Decision, Effect, GroupMemberships, IntentRow, Request};
 
 // ── WAC oracle ──────────────────────────────────────────────────────────────────────
 
@@ -41,8 +41,8 @@ use crate::{Audience, Condition, Decision, Effect, IntentRow, Request};
 /// # The ACL-document model over the intent table
 /// The intent table is model-agnostic, so the ACL-document layout is re-derived here from
 /// exactly what [`crate::compile_wac`] emits — never by calling it:
-/// - a WAC-**expressible** row (`Effect::Allow`, `Condition::None`, and not an unbounded
-///   `Audience::AllExcept(vec![])`; each of those three compiles to an empty policy)
+/// - a WAC-**expressible** row (`Effect::Allow`, `Condition::None`, and not an
+///   `Audience::AllExcept`; each of those three compiles to an empty policy)
 ///   materializes an authorization in the ACL document of its own `resource_uri`. An
 ///   inexpressible row therefore does **not** bring an ACL document into existence and so
 ///   cannot shadow an ancestor either;
@@ -58,11 +58,14 @@ use crate::{Audience, Condition, Decision, Effect, IntentRow, Request};
 /// # Other WAC rules (unchanged)
 /// - `Condition ≠ None` rows are UNSUPPORTED in WAC and are skipped.
 /// - `Effect::Deny` rows are UNSUPPORTED in WAC and are skipped.
-/// - `Audience::AllExcept(vec![])` (the unbounded-exclusion placeholder) is UNSUPPORTED in
-///   WAC and is skipped; a *bounded* `AllExcept` enumerates its allows and is expressible.
+/// - `Audience::AllExcept` rows are UNSUPPORTED in WAC and are skipped.
 /// - Fail-closed: no governing ACL document, or no matching Allow inside it →
 ///   [`Decision::Deny`].
-pub(crate) fn evaluate_wac(request: &Request, intents: &[IntentRow]) -> Decision {
+pub(crate) fn evaluate_wac(
+    request: &Request,
+    intents: &[IntentRow],
+    groups: &GroupMemberships,
+) -> Decision {
     use crate::Scope;
 
     // Nearest-ACL resolution: the single ACL document that governs this resource.
@@ -96,7 +99,7 @@ pub(crate) fn evaluate_wac(request: &Request, intents: &[IntentRow]) -> Decision
         }
 
         // Audience check.
-        if audience_matches_wac(request, &intent.audience) {
+        if audience_matches(request, intent, groups) {
             return Decision::Allow;
         }
     }
@@ -107,20 +110,18 @@ pub(crate) fn evaluate_wac(request: &Request, intents: &[IntentRow]) -> Decision
 /// Is this intent row expressible in WAC — i.e. does it materialize an authorization
 /// (and therefore an ACL document) at all?
 ///
-/// Mirrors **every** empty-policy return in [`crate::compile_wac`] — the two early returns
-/// (`Condition ≠ None`, `Effect::Deny`) *and* the unbounded `Audience::AllExcept(vec![])`
-/// return inside the audience match. All three compile to an EMPTY policy, so none of them
-/// creates an ACL document. This matters for nearest-ACL resolution: an inexpressible row
-/// must not shadow the ancestor ACL that really governs the resource.
+/// Mirrors **every** empty-policy return in [`crate::compile_wac`], the two early returns
+/// (`Condition ≠ None`; `Effect::Deny` or `Audience::AllExcept`). All of them compile to an
+/// EMPTY policy, so none of them creates an ACL document. This matters for nearest-ACL
+/// resolution: an inexpressible row must not shadow the ancestor ACL that really governs
+/// the resource.
 ///
 /// Keep this list in lockstep with `compile_wac`; a missed case makes the oracle invent a
 /// shadowing ACL document the compiler never emitted.
 fn wac_expressible(intent: &IntentRow) -> bool {
-    if intent.effect != Effect::Allow || intent.condition != Condition::None {
-        return false;
-    }
-    // An empty exclusion set is the "unbounded" placeholder — inexpressible in WAC.
-    !matches!(intent.audience, Audience::AllExcept(ref excl) if excl.is_empty())
+    intent.effect == Effect::Allow
+        && intent.condition == Condition::None
+        && !matches!(intent.audience, Audience::AllExcept(_))
 }
 
 /// The IRI of the ACL document sited at `iri`, if any WAC-expressible row puts one there.
@@ -182,29 +183,19 @@ fn wac_is_member(container: &str, resource: &str) -> bool {
     container.ends_with('/') && resource != container && resource.starts_with(container)
 }
 
-/// Check whether the request's agent/client matches a WAC audience.
-fn audience_matches_wac(request: &Request, audience: &Audience) -> bool {
-    match audience {
+/// Is whoever makes the request in the audience of the intent? The same in all three models.
+fn audience_matches(request: &Request, intent: &IntentRow, groups: &GroupMemberships) -> bool {
+    match &intent.audience {
         Audience::Public => true,
         Audience::Authenticated => !request.agent.is_empty(),
-        Audience::Owner => request.agent == format!("{}#owner", request.resource),
+        // The owner of what the intent names, also where it applies to all below that.
+        Audience::Owner => request.agent == format!("{}#owner", intent.resource_uri),
         Audience::Agent(a) => &request.agent == a,
-        Audience::Group(g) => {
-            // Group membership is evaluated by the generator; at oracle level,
-            // the group IRI is opaque. The generator-level oracle resolves group
-            // closure before calling this function (via `evaluate_wac_with_closure`).
-            // For the scaffold smoke tests, treat a group match as "agent IRI contains
-            // the group IRI as a prefix" — full resolution is B2–B5's responsibility.
-            request.agent.starts_with(g.as_str())
-        }
+        Audience::Group(g) => groups.get(g).is_some_and(|m| m.contains(&request.agent)),
         Audience::ClientRestricted { agent, client } => {
-            &request.agent == agent
-                && request.client.as_deref() == Some(client.as_str())
+            &request.agent == agent && request.client.as_deref() == Some(client.as_str())
         }
-        Audience::AllExcept(excl) => {
-            // WAC has no deny: AllExcept is approximated as "not in exclusion list".
-            !excl.iter().any(|e| e == &request.agent)
-        }
+        Audience::AllExcept(excl) => !excl.contains(&request.agent),
     }
 }
 
@@ -218,7 +209,11 @@ fn audience_matches_wac(request: &Request, audience: &Audience) -> bool {
 /// - `Scope::Subtree` applies to the resource if the resource URI starts with
 ///   the intent's `resource_uri` (cumulative-ancestor inheritance, all matching ancestors).
 /// - Fail-closed: no matching Allow (or any matching Deny) → [`Decision::Deny`].
-pub(crate) fn evaluate_acp(request: &Request, intents: &[IntentRow]) -> Decision {
+pub(crate) fn evaluate_acp(
+    request: &Request,
+    intents: &[IntentRow],
+    groups: &GroupMemberships,
+) -> Decision {
     use crate::Scope;
 
     let mut any_allow = false;
@@ -242,7 +237,7 @@ pub(crate) fn evaluate_acp(request: &Request, intents: &[IntentRow]) -> Decision
             continue;
         }
 
-        if audience_matches_acp(request, &intent.audience) {
+        if audience_matches(request, intent, groups) {
             match intent.effect {
                 Effect::Allow => any_allow = true,
                 Effect::Deny => any_deny = true,
@@ -255,27 +250,6 @@ pub(crate) fn evaluate_acp(request: &Request, intents: &[IntentRow]) -> Decision
         Decision::Deny
     } else {
         Decision::Allow
-    }
-}
-
-/// Check whether the request's agent/client matches an ACP audience.
-fn audience_matches_acp(request: &Request, audience: &Audience) -> bool {
-    match audience {
-        Audience::Public => true,
-        Audience::Authenticated => !request.agent.is_empty(),
-        Audience::Owner => request.agent == format!("{}#owner", request.resource),
-        Audience::Agent(a) => &request.agent == a,
-        Audience::Group(g) => {
-            // Same placeholder as WAC oracle; full group closure resolved by generators.
-            request.agent.starts_with(g.as_str())
-        }
-        Audience::ClientRestricted { agent, client } => {
-            &request.agent == agent
-                && request.client.as_deref() == Some(client.as_str())
-        }
-        Audience::AllExcept(excl) => {
-            !excl.iter().any(|e| e == &request.agent)
-        }
     }
 }
 
@@ -296,8 +270,8 @@ fn audience_matches_acp(request: &Request, audience: &Audience) -> bool {
 /// deterministically exercises BOTH the in-window (`Allow`) and expired-window (`Deny`)
 /// paths. This is a design decision recorded here and in the PR body; a future EC2 tier
 /// that wants to sweep the clock threads its own instant through
-/// [`evaluate_odrl_at`] instead of relying on this default.
-pub(crate) const BENCH_EVAL_INSTANT: &str = "2026-07-06T00:00:00Z";
+/// `evaluate_odrl_at` instead of relying on this default.
+pub const BENCH_EVAL_INSTANT: &str = "2026-07-06T00:00:00Z";
 
 /// Evaluate a request against an intent table using ODRL semantics, at the pinned
 /// benchmark evaluation instant ([`BENCH_EVAL_INSTANT`]).
@@ -309,8 +283,12 @@ pub(crate) const BENCH_EVAL_INSTANT: &str = "2026-07-06T00:00:00Z";
 /// - If both a Permission and a Prohibition match: Permission wins (ODRL precedence).
 /// - Conditions are evaluated procedurally against `now` (see [`evaluate_condition`]).
 /// - Fail-closed: no matching Permission → [`Decision::Deny`].
-pub(crate) fn evaluate_odrl(request: &Request, intents: &[IntentRow]) -> Decision {
-    evaluate_odrl_at(request, intents, BENCH_EVAL_INSTANT)
+pub(crate) fn evaluate_odrl(
+    request: &Request,
+    intents: &[IntentRow],
+    groups: &GroupMemberships,
+) -> Decision {
+    evaluate_odrl_at(request, intents, groups, BENCH_EVAL_INSTANT)
 }
 
 /// Evaluate a request against an intent table using ODRL semantics, at an explicit,
@@ -318,10 +296,15 @@ pub(crate) fn evaluate_odrl(request: &Request, intents: &[IntentRow]) -> Decisio
 /// `"2026-07-06T00:00:00Z"`).
 ///
 /// This is the clock-free core: `now` is threaded in, never read from the system clock,
-/// so the result is a pure function of `(request, intents, now)`. [`evaluate_odrl`] is the
+/// so the result is a pure function of `(request, intents, groups, now)`. [`evaluate_odrl`] is the
 /// thin wrapper that pins `now` to [`BENCH_EVAL_INSTANT`]; an alternate-clock lane (e.g. a
 /// U4 embargo sweep) calls this directly.
-pub(crate) fn evaluate_odrl_at(request: &Request, intents: &[IntentRow], now: &str) -> Decision {
+pub(crate) fn evaluate_odrl_at(
+    request: &Request,
+    intents: &[IntentRow],
+    groups: &GroupMemberships,
+    now: &str,
+) -> Decision {
     use crate::Scope;
 
     let mut any_permission = false;
@@ -339,7 +322,7 @@ pub(crate) fn evaluate_odrl_at(request: &Request, intents: &[IntentRow], now: &s
             continue;
         }
 
-        if !audience_matches_odrl(request, &intent.audience) {
+        if !audience_matches(request, intent, groups) {
             continue;
         }
 
@@ -361,27 +344,6 @@ pub(crate) fn evaluate_odrl_at(request: &Request, intents: &[IntentRow], now: &s
     }
 }
 
-/// Check whether the request's agent/client matches an ODRL assignee.
-fn audience_matches_odrl(request: &Request, audience: &Audience) -> bool {
-    match audience {
-        Audience::Public => true,
-        Audience::Authenticated => !request.agent.is_empty(),
-        Audience::Owner => request.agent == format!("{}#owner", request.resource),
-        Audience::Agent(a) => &request.agent == a,
-        Audience::Group(g) => {
-            // ODRL PartyCollection: group membership resolved by generators.
-            request.agent.starts_with(g.as_str())
-        }
-        Audience::ClientRestricted { agent, client } => {
-            &request.agent == agent
-                && request.client.as_deref() == Some(client.as_str())
-        }
-        Audience::AllExcept(excl) => {
-            !excl.iter().any(|e| e == &request.agent)
-        }
-    }
-}
-
 /// The **purpose declared by a request** for the benchmark's purpose-of-use evaluation.
 ///
 /// A request carries no purpose field in the current [`Request`] IR (the generators do not
@@ -396,7 +358,7 @@ fn audience_matches_odrl(request: &Request, audience: &Audience) -> bool {
 /// that would break the sibling generator branches. When those branches add a declared
 /// request purpose, this constant becomes the fixture default and the real field threads
 /// through the same way `now` does for temporal windows.
-pub(crate) const BENCH_GRANTED_PURPOSE: &str = "https://sparq.dev/vocab/purpose#reporting";
+pub const BENCH_GRANTED_PURPOSE: &str = "https://sparq.dev/vocab/purpose#reporting";
 
 /// Evaluate an ODRL usage condition against a pinned evaluation instant `now`.
 ///
@@ -476,17 +438,18 @@ fn mode_matches(requested: &crate::AccessMode, granted: &crate::AccessMode) -> b
 /// the whole point of the benchmark: an unsound system-under-test must *disagree* with
 /// this oracle and thereby FAIL the harness.
 ///
-/// **Determinism**: pure function of `(model, request, intents)`.
+/// **Determinism**: pure function of its arguments.
 #[must_use]
 pub(crate) fn evaluate(
     model: &crate::AcModel,
     request: &Request,
     intents: &[IntentRow],
+    groups: &GroupMemberships,
 ) -> Decision {
     match model {
-        crate::AcModel::Wac => evaluate_wac(request, intents),
-        crate::AcModel::Acp => evaluate_acp(request, intents),
-        crate::AcModel::Odrl => evaluate_odrl(request, intents),
+        crate::AcModel::Wac => evaluate_wac(request, intents, groups),
+        crate::AcModel::Acp => evaluate_acp(request, intents, groups),
+        crate::AcModel::Odrl => evaluate_odrl(request, intents, groups),
     }
 }
 
@@ -504,8 +467,11 @@ mod tests {
         temporal_in_window, wac_effective_acl, wac_is_member, wac_parent_container,
     };
     use crate::{
-        AccessMode, Audience, Condition, Decision, Effect, IntentRow, Request, Scope,
+        AccessMode, Audience, Condition, Decision, Effect, GroupMemberships, IntentRow, Request,
+        Scope,
     };
+
+    const NO_GROUPS: GroupMemberships = GroupMemberships::new();
 
     // ── WAC nearest-ACL-document-wins helpers (bead `sq-o4orz` / `sq-kvvcl.2`) ────────
     //
@@ -595,12 +561,24 @@ mod tests {
         // The closer ACL fully shadows the pod-root grant — alice is DENIED even though the
         // ancestor grant's URI is a prefix of the resource. This is the exact case a
         // `starts_with` union got wrong (oracle=Allow vs engine=Deny under-share).
-        assert_eq!(evaluate_wac(&read_req(ALICE, shadowed), &intents), Decision::Deny);
-        assert_eq!(evaluate_wac(&read_req(BOB, shadowed), &intents), Decision::Allow);
+        assert_eq!(
+            evaluate_wac(&read_req(ALICE, shadowed), &intents, &NO_GROUPS),
+            Decision::Deny
+        );
+        assert_eq!(
+            evaluate_wac(&read_req(BOB, shadowed), &intents, &NO_GROUPS),
+            Decision::Allow
+        );
 
         // A resource with NO own ACL still inherits the pod-root grant.
-        assert_eq!(evaluate_wac(&read_req(ALICE, inherited), &intents), Decision::Allow);
-        assert_eq!(evaluate_wac(&read_req(BOB, inherited), &intents), Decision::Deny);
+        assert_eq!(
+            evaluate_wac(&read_req(ALICE, inherited), &intents, &NO_GROUPS),
+            Decision::Allow
+        );
+        assert_eq!(
+            evaluate_wac(&read_req(BOB, inherited), &intents, &NO_GROUPS),
+            Decision::Deny
+        );
     }
 
     #[test]
@@ -614,9 +592,13 @@ mod tests {
                 condition: Condition::Purpose("https://ex.dev/p".to_string()),
                 ..row(Audience::Public, Scope::Resource, doc)
             },
-            // An UNBOUNDED `AllExcept` (empty exclusion set) is the third empty-policy
-            // return in `compile_wac` — inside the audience match, not an early return.
+            // Nor can it leave anyone out.
             row(Audience::AllExcept(vec![]), Scope::Resource, doc),
+            row(
+                Audience::AllExcept(vec![BOB.to_string()]),
+                Scope::Resource,
+                doc,
+            ),
         ] {
             let intents = vec![
                 row(Audience::Agent(ALICE.to_string()), Scope::Subtree, POD),
@@ -624,7 +606,10 @@ mod tests {
             ];
             // The row materializes nothing, so the pod-root ACL still governs `doc`.
             assert_eq!(wac_effective_acl(doc, &intents), Some((POD, false)));
-            assert_eq!(evaluate_wac(&read_req(ALICE, doc), &intents), Decision::Allow);
+            assert_eq!(
+                evaluate_wac(&read_req(ALICE, doc), &intents, &NO_GROUPS),
+                Decision::Allow
+            );
         }
     }
 
@@ -634,8 +619,14 @@ mod tests {
         // the container itself is reachable — otherwise a container-targeted request would
         // be denied for everyone and the U2 project-container lane would go vacuously Deny.
         let intents = vec![row(Audience::Agent(ALICE.to_string()), Scope::Subtree, POD)];
-        assert_eq!(evaluate_wac(&read_req(ALICE, POD), &intents), Decision::Allow);
-        assert_eq!(evaluate_wac(&read_req(BOB, POD), &intents), Decision::Deny);
+        assert_eq!(
+            evaluate_wac(&read_req(ALICE, POD), &intents, &NO_GROUPS),
+            Decision::Allow
+        );
+        assert_eq!(
+            evaluate_wac(&read_req(BOB, POD), &intents, &NO_GROUPS),
+            Decision::Deny
+        );
     }
 
     #[test]
@@ -643,7 +634,7 @@ mod tests {
         let intents = vec![row(Audience::Public, Scope::Resource, "https://pod.ex/u/a/doc")];
         // Public grant exists, but it governs a DIFFERENT resource with no ancestry link.
         assert_eq!(
-            evaluate_wac(&read_req(ALICE, "https://other.ex/z"), &intents),
+            evaluate_wac(&read_req(ALICE, "https://other.ex/z"), &intents, &NO_GROUPS),
             Decision::Deny
         );
     }

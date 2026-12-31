@@ -291,8 +291,10 @@ paths = [
 workflow = "windows-store.yml"
 hours = 3
 paths = [
-  "crates/sparq-core/**",
+  "crates/**",
+  "vendor/**",
   ".github/workflows/windows-store.yml",
+  "Cargo.toml",
   "Cargo.lock",
   "rust-toolchain.toml",
 ]

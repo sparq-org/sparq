@@ -23,7 +23,7 @@ planner's per-predicate stats). Only the opt-in `sparq-nlq` crate depends on it 
 
 ## Quickstart
 
-`crates/sparq-sim/Cargo.toml` (omit `features` for the original one-hop-only build):
+In an application manifest such as `crates/my-app/Cargo.toml` (omit `features` for the original one-hop-only build):
 
 ```toml
 [dependencies]
@@ -32,7 +32,14 @@ sparq-sim  = { path = "../sparq-sim", features = ["multi-hop"] }
 oxrdf = "*"   # for oxrdf::{NamedNode, Term}
 ```
 
-Score similarity and retrieve nearest entities:
+Load a graph containing both entities before scoring them. For example, use
+this Turtle as input to `Graph::load_str` in place of the loading placeholder.
+
+```turtle
+@prefix ex: <http://example.org/> .
+ex:bolt ex:team ex:club .
+ex:blake ex:team ex:club .
+```
 
 ```rust
 use sparq_core::Graph;
@@ -201,10 +208,9 @@ returned score equals `Sim::similarity` plus twin-recall and decline witnesses);
 returned weights reconstruct the exact similarity score and a multi-hop min-weight witness);
 previously 2026-07-12 for sq-da2bz.
 Workspace-versioned, opt-in (GenAI phase 1, `research/genai-design.md`), zero `unsafe`
-(`#![forbid(unsafe_code)]`). Measured quality/latency gates (same-class precision@10;
-`Predicates`-mode class-separation AUC; `most_similar(k=10)` latency) are enforced by
-the `olympics_eval` example — run it for the (non-canonical) numbers rather than baking
-them here. The entity/relation-linking hook into `sparq-nlq` is now wired (sq-uw40 / #647):
+(`#![forbid(unsafe_code)]`). The `olympics_eval` example reports precision@10,
+class-separation AUC and retrieval latency. Set `SPARQ_OLYMPICS_NT` to the Olympics
+N-Triples file or place it at `bench/qlever-olympics/olympics.nt`. The entity/relation-linking hook into `sparq-nlq` is now wired (sq-uw40 / #647):
 `crates/sparq-nlq/src/link.rs` depends on this crate (`use sparq_sim::Sim;`) and expands each
 linked entity with its `Sim::most_similar` structural siblings during NL→SPARQL grounding,
 covered by an integration test. Code carries review markers pending re-review.)_
