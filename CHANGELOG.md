@@ -235,6 +235,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   subtraction (`[A-Z-[OI]]`), `\i` and `\c`, the flag `x`, `\s` and `\p{Lu}` with the flag `i` gave wrong answers or
   errors. So did a replacement such as `$1c`, `\$` or `$12` with fewer groups. `${1}`, `$$` and a single `$` in a
   replacement, and `[` or `&&` with their meaning in Rust inside a class, no longer work.
+- **sparq-engine:** `xsd:string` writes a double or float of a million or more, or below
+  0.000001, as XPath defines it (`1.0E7`, before `10000000`), and `xsd:dateTime` of an
+  `xsd:date` gives its midnight instead of an error.
 
 - **sparq-engine:** row, byte and time limits now stop a join inside one group of equal
   keys. Before, a limit was checked only after the whole group had been expanded, so a
