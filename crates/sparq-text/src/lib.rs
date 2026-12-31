@@ -14,6 +14,7 @@ mod postings;
 pub mod rank;
 #[cfg(feature = "engine")]
 pub mod rewrite;
+mod segments;
 #[cfg(feature = "highlight")]
 pub mod snippet;
 pub mod tokenize;

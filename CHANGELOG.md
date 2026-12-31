@@ -22,6 +22,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   or in a query with `FROM` is an error. Before, it searched the default graph's literals.
   Patterns no longer give literals whose last triple was deleted, and those inside a
   `SERVICE` go to the other endpoint as they are.
+- **sparq-text:** bringing a clone of a `TextIndex` or `DatasetIndex` up to date after new
+  texts no longer copies the whole index, so the first search after a write is much faster.
 - **Native Solid server:** a running server now folds the logs of its index one graph at a
   time and serves requests in between, instead of rewriting the whole index while every
   request waits. This is on by default when the logs together reach 256 MiB. Set

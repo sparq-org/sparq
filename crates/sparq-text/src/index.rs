@@ -22,9 +22,11 @@
 //!
 //! A classic small inverted index, owned in full (no tantivy):
 //!
-//! - `postings: BTreeMap<token, (doc id, term frequency)...>` — posting
+//! - `segments: BTreeMap<token, (doc id, term frequency)...>` — posting
 //!   lists sorted by doc id (AND = sorted-list intersection, OR = a merge); the
 //!   `BTreeMap`'s ordered keys give prefix (`auto*`) expansion as a range scan.
+//!   A new index has one segment. Later documents get segments of their own, which
+//!   are joined as they grow, and every search goes through all of them.
 //! - `lengths: doc id -> token count`, an array over the dictionary's ids, plus the
 //!   total token count — the document lengths BM25 normalises by.
 //!
@@ -64,7 +66,9 @@
 //!
 //! [`apply_delta`](TextIndex::apply_delta) mirrors a [`Graph::apply_delta`]
 //! batch: not-yet-indexed string literals that are an object, or stand inside a
-//! triple term, are tokenized and added (O(batch), independent of index size). Deletions
+//! triple term, are tokenized and added (O(batch), independent of index size). A clone
+//! shares the segments, so an index can grow while clones of it still answer
+//! queries: only the array of lengths is copied for that. Deletions
 //! are deliberately a **no-op**: the dictionary retains terms after triple
 //! deletion (only `Graph::compact` rebuilds it), so a rebuilt index would
 //! contain the same documents — the incremental index stays EXACTLY equal to
@@ -122,16 +126,17 @@
 //! the contract. This marker is part of the index's state, so the incremental
 //! and rebuilt indexes the differential test compares are equal on it too.
 
-use crate::postings::{for_each_common, join, smallest_gap, union, Cursor, Postings, Row};
+use crate::postings::{for_each_common, join, smallest_gap, Cursor, Postings, Row};
+use crate::segments::Segments;
 use crate::tokenize::{for_each_token, tokenize_query_with, tokenize_with, Analyzer, QueryToken};
 use oxrdf::Term;
 use rustc_hash::{FxHashMap, FxHashSet};
 use sparq_core::dict::{Id, TermParts};
 use sparq_core::Graph;
 use std::borrow::Cow;
-use std::collections::BTreeMap;
 use std::convert::Infallible;
-use std::ops::{Bound, Range};
+use std::ops::Range;
+use std::sync::Arc;
 
 /// BM25 term-frequency saturation.
 const K1: f32 = 1.2;
@@ -185,13 +190,15 @@ fn bm25_score(idf: f32, tf: u32, length: u32, average: f32) -> f32 {
 /// — when enabled — positions) — the differential incremental-vs-rebuilt test
 /// is `assert_eq!` over it. Two indexes differing only in whether positions are
 /// recorded are NOT equal.
+///
+/// A clone shares the postings, and both can grow on their own afterwards.
 #[derive(Debug, Default, Clone, PartialEq)]
 pub struct TextIndex {
-    /// token -> posting list, with the token's offsets if `positions` is set.
-    postings: BTreeMap<Box<str>, Postings>,
+    /// token -> posting lists, with the token's offsets if `positions` is set.
+    segments: Segments,
     /// At each doc id the document's length in tokens (every indexed literal, even
     /// empty), [`NO_DOCUMENT`] at every other id. Ends with the last document.
-    lengths: Vec<u32>,
+    lengths: Arc<Vec<u32>>,
     /// Number of documents.
     documents: usize,
     /// Sum of all document lengths (for the BM25 average).
@@ -215,10 +222,6 @@ pub struct TextIndex {
     /// of the index state, so two indexes built with different analyzers are not
     /// equal. sq-m3ln
     analyzer: Analyzer,
-    /// Bounded deletion-neighbour index, absent from feature-OFF builds.
-    /// sq-lsp7k.14
-    #[cfg(feature = "fuzzy")]
-    fuzzy: crate::fuzzy::FuzzyTerms,
 }
 
 /// The lexical value of a string literal (plain `xsd:string` or
@@ -349,8 +352,9 @@ impl TextIndex {
                     .into_par_iter()
                     .map(|part| {
                         let ids = (part * chunk).min(n)..((part + 1) * chunk).min(n);
-                        let part = Part::scan(graph, ids, positions, analyzer);
-                        (part.lengths, split(part.postings, parts))
+                        let mut lists = Lists::new(positions, analyzer);
+                        let lengths = lists.scan(graph, ids);
+                        (lengths, split(lists.of, parts))
                     })
                     .collect::<Vec<_>>()
                 {
@@ -360,14 +364,16 @@ impl TextIndex {
                     }
                 }
                 let mut postings: Vec<_> = groups.into_par_iter().flat_map_iter(join).collect();
+                // The index sorts them too, which is quick if they are sorted.
                 postings.par_sort_unstable_by(|a, b| a.0.cmp(&b.0));
                 return Self::from_parts(lengths, postings, positions, analyzer);
             }
         }
-        let part = Part::scan(graph, 0..n, positions, analyzer);
+        let mut lists = Lists::new(positions, analyzer);
+        let lengths = lists.scan(graph, 0..n);
         Self::from_parts(
-            [part.lengths],
-            join(vec![part.postings.into_iter().collect()]),
+            [lengths],
+            join(vec![lists.of.into_iter().collect()]),
             positions,
             analyzer,
         )
@@ -392,12 +398,9 @@ impl TextIndex {
         let documents = all.iter().filter(|&&length| length != NO_DOCUMENT);
         let (documents, total_tokens) =
             documents.fold((0, 0), |(n, sum), &length| (n + 1, sum + u64::from(length)));
-        let postings: BTreeMap<_, _> = postings.into_iter().collect();
         TextIndex {
-            #[cfg(feature = "fuzzy")]
-            fuzzy: crate::fuzzy::FuzzyTerms::of(postings.keys()),
-            postings,
-            lengths: all,
+            segments: Segments::new(postings),
+            lengths: Arc::new(all),
             documents,
             total_tokens,
             positions,
@@ -423,12 +426,12 @@ impl TextIndex {
 
     /// Number of distinct tokens.
     pub fn token_count(&self) -> usize {
-        self.postings.len()
+        self.segments.token_count()
     }
 
     /// Number of (token, document) posting pairs. sq-ukr2k
     pub fn total_postings(&self) -> usize {
-        self.postings.values().map(|list| list.rows().len()).sum()
+        self.segments.row_count()
     }
 
     /// Returns corpus statistics for exactly one analyzed token.
@@ -443,11 +446,15 @@ impl TextIndex {
         if tokens.next().is_some() {
             return None;
         }
-        let rows = self.postings.get(token.as_str())?.rows();
-        let doc_count = rows.len();
-        Some(TermStats {
+        let lists = self.segments.iter().filter_map(|part| part.list(&token));
+        let (doc_count, total_tf) = lists
+            .flat_map(Postings::rows)
+            .fold((0, 0), |(documents, sum), &(_, tf)| {
+                (documents + 1, sum + tf)
+            });
+        (doc_count > 0).then(|| TermStats {
             doc_count,
-            total_tf: rows.iter().map(|(_, tf)| tf).sum(),
+            total_tf,
             idf: bm25_idf(self.documents, doc_count),
         })
     }
@@ -455,47 +462,34 @@ impl TextIndex {
     /// A rough estimate of the index's heap footprint in bytes (for
     /// benchmarking): posting entries, token keys, the doc-length table, and —
     /// when enabled — the token offsets (one `u32` per token occurrence and one
-    /// per posting).
+    /// per posting). What clones share counts in each of them.
     pub fn heap_bytes(&self) -> usize {
-        let token = std::mem::size_of::<(Box<str>, Postings)>();
-        let postings: usize = (self.postings.iter())
-            .map(|(key, list)| key.len() + token + list.heap_bytes())
-            .sum();
-        let base = postings + self.lengths.capacity() * std::mem::size_of::<u32>();
-        #[cfg(feature = "fuzzy")]
-        {
-            base + self.fuzzy.heap_bytes()
-        }
-        #[cfg(not(feature = "fuzzy"))]
-        {
-            base
-        }
+        self.segments.heap_bytes() + self.lengths.capacity() * std::mem::size_of::<u32>()
     }
 
-    /// Tokenizes `text` and adds it as document `id`. Caller guarantees `id`
-    /// is not already indexed.
-    fn add_doc(&mut self, id: Id, text: &str) {
-        let mut length = 0;
-        for_each_token(text, self.analyzer, |token| {
-            let list = match self.postings.get_mut(token) {
-                Some(list) => list,
-                None => {
-                    #[cfg(feature = "fuzzy")]
-                    self.fuzzy.insert(token);
-                    let new = Postings::new(self.positions);
-                    self.postings.entry(token.into()).or_insert(new)
-                }
-            };
-            list.add(id, length);
-            length += 1;
-        });
-        let slot = id as usize;
-        if self.lengths.len() <= slot {
-            self.lengths.resize(slot + 1, NO_DOCUMENT);
+    /// Indexes these texts, which ascend by their ids and are not here yet, and returns how many
+    /// there are.
+    fn add<'a>(&mut self, texts: impl IntoIterator<Item = (Id, &'a str)>) -> usize {
+        let mut texts = texts.into_iter().peekable();
+        if texts.peek().is_none() {
+            // Then clones go on sharing the lengths.
+            return 0;
         }
-        self.lengths[slot] = length;
-        self.documents += 1;
-        self.total_tokens += u64::from(length);
+        let before = self.documents;
+        let lengths = Arc::make_mut(&mut self.lengths);
+        let mut lists = Lists::new(self.positions, self.analyzer);
+        for (id, text) in texts {
+            let length = lists.add(id, text);
+            let slot = id as usize;
+            if lengths.len() <= slot {
+                lengths.resize(slot + 1, NO_DOCUMENT);
+            }
+            lengths[slot] = length;
+            self.documents += 1;
+            self.total_tokens += u64::from(length);
+        }
+        self.segments.add(lists.of.into_iter().collect());
+        self.documents - before
     }
 
     // ---- Incremental maintenance ---------------------------------------------------
@@ -510,6 +504,7 @@ impl TextIndex {
     /// docs; orphaned literal ids join to zero rows downstream).
     pub fn apply_delta(&mut self, graph: &Graph, inserts: &[[Term; 3]], deletes: &[[Term; 3]]) {
         let _ = deletes; // Documented no-op: rebuild-equality + join semantics.
+        let mut new: Vec<(Id, &str)> = Vec::new();
         for [_, _, o] in inserts {
             // The dictionary also holds the literal inside a triple term, at any depth.
             let mut term = o;
@@ -525,9 +520,12 @@ impl TextIndex {
                 continue;
             };
             if self.length(id).is_none() {
-                self.add_doc(id, lit.value());
+                new.push((id, lit.value()));
             }
         }
+        new.sort_unstable();
+        new.dedup();
+        self.add(new);
         // Advance the generation marker to the post-delta dictionary, exactly as
         // a fresh `build` would — the batch may have interned more terms than it
         // indexed (subject/predicate IRIs, non-text objects), so pin to the
@@ -609,69 +607,31 @@ impl TextIndex {
             now >= self.indexed_dict_len,
             "TextIndex::reconcile cannot repair a shrunken dictionary (the persisted base was recompacted + renumbered); rebuild with TextIndex::build"
         );
-        let mut added = 0;
         // Scan only the appended tail: ids are 1-based and dense, so the new
         // terms are exactly (indexed_dict_len, now].
-        for i in self.indexed_dict_len..now {
-            let id = (i + 1) as Id;
-            if let Some(text) = text_value(&graph.dict().term_parts(id)) {
-                // The build/apply_delta path never indexes a term twice; the
-                // tail is fresh, but guard for robustness against an unexpected
-                // overlap (keeps reconcile idempotent).
-                if self.length(id).is_none() {
-                    self.add_doc(id, text);
-                    added += 1;
-                }
-            }
-        }
+        let new = (self.indexed_dict_len + 1..=now).filter_map(|id| {
+            let id = id as Id;
+            text_value(&graph.dict().term_parts(id)).map(|text| (id, text))
+        });
+        let added = self.add(new);
         self.indexed_dict_len = now;
         added
     }
 
     // ---- Queries --------------------------------------------------------------------
 
-    /// The posting list for one query token.
-    /// A prefix token unions every expansion in the `BTreeMap` range
-    /// (tf summed, df = union size) — one pseudo-term for scoring.
-    fn resolve(&self, t: &QueryToken) -> Cow<'_, [Row]> {
-        let token = t.token.as_str();
-        if !t.prefix {
-            return self
-                .postings
-                .get(token)
-                .map_or(&[][..], Postings::rows)
-                .into();
-        }
-        let lists: Vec<&[Row]> = self.expansions(token).map(Postings::rows).collect();
-        union(&lists, self.lengths.len()).into()
-    }
-
-    /// How many rows [`resolve`](Self::resolve) copies for this token.
-    fn rows_to_unite(&self, t: &QueryToken) -> usize {
-        let expansions = t.prefix.then(|| self.expansions(&t.token));
-        expansions.map_or(0, |lists| lists.map(|list| list.rows().len()).sum())
-    }
-
-    /// The posting lists of the tokens that start with `prefix`.
-    fn expansions<'a>(&'a self, prefix: &'a str) -> impl Iterator<Item = &'a Postings> {
-        let from = (Bound::Included(prefix), Bound::Unbounded);
-        (self.postings.range::<str, _>(from))
-            .take_while(move |(key, _)| key.starts_with(prefix))
-            .map(|(_, list)| list)
-    }
-
-    /// Ranks the documents in the lists of a query's tokens, best first. `check` can stop it.
-    fn rank<E>(
+    /// Scores the documents in the lists of a query's tokens. `check` can stop it.
+    fn score<E>(
         &self,
         lists: &[&[Row]],
         idfs: &[f32],
         average: f32,
         all: bool,
+        hits: &mut Vec<Hit>,
         mut check: impl FnMut() -> Result<(), E>,
-    ) -> Result<Vec<Hit>, E> {
+    ) -> Result<(), E> {
         let score = |idf, tf, id: Id| bm25_score(idf, tf, self.lengths[id as usize], average);
         // Either way a score adds up the terms in the order of the query.
-        let mut hits = Vec::new();
         if all {
             for_each_common(lists, |id, rows| {
                 let mut sum = 0.0;
@@ -685,7 +645,7 @@ impl TextIndex {
                 .zip(lists.iter().map(|rows| Cursor::new(rows)))
                 .collect();
             while let Some((id, _)) = terms.iter().filter_map(|(_, cursor)| cursor.row()).min() {
-                if hits.len() % CHECK_EVERY == 0 {
+                if hits.len().is_multiple_of(CHECK_EVERY) {
                     check()?;
                 }
                 let mut sum = 0.0;
@@ -698,7 +658,7 @@ impl TextIndex {
                 hits.push(Hit { id, score: sum });
             }
         }
-        Ok(best_first(hits))
+        Ok(())
     }
 
     /// Literals containing EVERY query token (`*`-suffixed tokens match as
@@ -767,19 +727,22 @@ impl TextIndex {
     /// fewest other tokens between them.
     fn phrase_gaps(&self, query: &str) -> Vec<(Id, u32)> {
         let tokens = tokenize_with(query, self.analyzer);
-        // A missing token means an unsatisfiable phrase.
-        let lists = tokens.iter().map(|token| self.postings.get(token.as_str()));
-        let Some(lists) = lists.collect::<Option<Vec<&Postings>>>() else {
-            return Vec::new();
-        };
-        let rows: Vec<&[Row]> = lists.iter().map(|list| list.rows()).collect();
-        let mut places: Vec<&[u32]> = Vec::with_capacity(lists.len());
         let mut found = Vec::new();
-        for_each_common(&rows, |id, rows| {
-            places.clear();
-            places.extend(lists.iter().zip(rows).map(|(list, &row)| list.offsets(row)));
-            found.extend(smallest_gap(&mut places).map(|gap| (id, gap)));
-        });
+        for segment in self.segments.iter() {
+            let lists = tokens.iter().map(|token| segment.list(token));
+            // Without one of the tokens no document has the phrase.
+            let Some(lists) = lists.collect::<Option<Vec<&Postings>>>() else {
+                continue;
+            };
+            let rows: Vec<&[Row]> = lists.iter().map(|list| list.rows()).collect();
+            let mut places: Vec<&[u32]> = Vec::with_capacity(lists.len());
+            for_each_common(&rows, |id, rows| {
+                places.clear();
+                places.extend(lists.iter().zip(rows).map(|(list, &row)| list.offsets(row)));
+                found.extend(smallest_gap(&mut places).map(|gap| (id, gap)));
+            });
+        }
+        found.sort_unstable();
         found
     }
 
@@ -877,23 +840,33 @@ pub(crate) fn search_in<E>(
     let mut words: Vec<QueryToken> = tokenize_query_with(query, first.analyzer);
     let mut seen = FxHashSet::default();
     words.retain(|word| seen.insert(word.clone()));
-    let mut lists: Vec<Vec<Cow<[Row]>>> = Vec::with_capacity(indexes.len());
+    // For each index and each of its segments the rows of every word.
+    let mut lists: Vec<Vec<Vec<Cow<[Row]>>>> = Vec::with_capacity(indexes.len());
     for index in indexes {
-        let mut found = Vec::with_capacity(words.len());
-        for word in &words {
-            spend(index.rows_to_unite(word))?;
-            found.push(index.resolve(word));
+        let mut segments = Vec::new();
+        for segment in index.segments.iter() {
+            let mut found = Vec::with_capacity(words.len());
+            for word in &words {
+                spend(segment.rows_to_unite(word))?;
+                found.push(segment.rows(word, index.lengths.len()));
+            }
+            segments.push(found);
         }
-        lists.push(found);
+        lists.push(segments);
     }
     let corpus = Corpus::of(indexes);
     let idfs: Vec<f32> = (0..words.len())
-        .map(|word| lists.iter().map(|found| found[word].len()).sum())
+        .map(|word| lists.iter().flatten().map(|found| found[word].len()).sum())
         .map(|documents| bm25_idf(corpus.documents, documents))
         .collect();
-    let ranked = indexes.iter().zip(lists).map(|(index, lists)| {
-        let lists: Vec<&[Row]> = lists.iter().map(|rows| &**rows).collect();
-        index.rank(&lists, &idfs, corpus.average, all, || spend(0))
+    let ranked = indexes.iter().zip(lists).map(|(index, segments)| {
+        let mut hits = Vec::new();
+        for lists in segments {
+            let lists: Vec<&[Row]> = lists.iter().map(|rows| &**rows).collect();
+            let check = || spend(0);
+            index.score(&lists, &idfs, corpus.average, all, &mut hits, check)?;
+        }
+        Ok(best_first(hits))
     });
     ranked.collect()
 }
@@ -924,29 +897,27 @@ pub(crate) fn fuzzy_in(
     if tokens[0].prefix {
         return Err(FuzzyError::PrefixNotSupported);
     }
-    let similar = |index: &&TextIndex| -> Vec<(Box<str>, u8)> {
-        let candidates = index.fuzzy.candidates(&tokens[0].token, max_distance);
-        let own = |(term, distance): (&str, u8)| (Box::from(term), distance);
-        candidates.into_iter().map(own).collect()
-    };
-    let terms: Vec<Vec<(Box<str>, u8)>> = indexes.iter().map(similar).collect();
+    // For each index the similar tokens of its segments, with their distances and rows.
+    let mut terms: Vec<Vec<(&str, u8, &[Row])>> = Vec::with_capacity(indexes.len());
+    for index in indexes {
+        let segments = index.segments.iter();
+        let similar = segments.flat_map(|part| part.similar(&tokens[0].token, max_distance));
+        terms.push(similar.collect());
+    }
     let mut documents: FxHashMap<&str, usize> = FxHashMap::default();
-    for (index, terms) in indexes.iter().zip(&terms) {
-        for (term, _) in terms {
-            *documents.entry(term).or_default() += index.postings[term].rows().len();
-        }
+    for (term, _, rows) in terms.iter().flatten() {
+        *documents.entry(term).or_default() += rows.len();
     }
     let corpus = Corpus::of(indexes);
     let ranked = indexes.iter().zip(&terms).map(|(index, terms)| {
         let mut hits: Vec<FuzzyHit> = Vec::new();
-        for (term, distance) in terms {
-            let idf = bm25_idf(corpus.documents, documents[&**term]);
-            let rows = index.postings[term].rows();
+        for &(term, distance, rows) in terms {
+            let idf = bm25_idf(corpus.documents, documents[term]);
             hits.extend(rows.iter().map(|&(id, tf)| FuzzyHit {
                 id,
-                distance: *distance,
+                distance,
                 score: bm25_score(idf, tf, index.lengths[id as usize], corpus.average),
-                term: term.clone(),
+                term: term.into(),
             }));
         }
         hits.sort_unstable_by(|a, b| {
@@ -979,35 +950,48 @@ fn best_first(hits: impl IntoIterator<Item = Hit>) -> Vec<Hit> {
     keys.into_iter().map(hit).collect()
 }
 
-/// The posting lists and lengths of a range of the dictionary.
-struct Part {
-    postings: FxHashMap<Box<str>, Postings>,
-    /// The length of each term, [`NO_DOCUMENT`] if it is not a string.
-    lengths: Vec<u32>,
+/// The posting lists of documents that are read one after the other, by ascending id.
+struct Lists {
+    of: FxHashMap<Box<str>, Postings>,
+    positions: bool,
+    analyzer: Analyzer,
 }
 
-impl Part {
-    /// Indexes the strings among the terms in `ids`, counted from 0.
-    fn scan(graph: &Graph, ids: Range<usize>, positions: bool, analyzer: Analyzer) -> Self {
-        let mut postings: FxHashMap<Box<str>, Postings> = FxHashMap::default();
-        let lengths = ids.map(|i| {
-            let id = (i + 1) as Id;
-            let Some(text) = text_value(&graph.dict().term_parts(id)) else {
-                return NO_DOCUMENT;
+impl Lists {
+    fn new(positions: bool, analyzer: Analyzer) -> Self {
+        Self {
+            of: FxHashMap::default(),
+            positions,
+            analyzer,
+        }
+    }
+
+    /// Adds a document and returns its length.
+    fn add(&mut self, id: Id, text: &str) -> u32 {
+        let mut length = 0;
+        for_each_token(text, self.analyzer, |token| {
+            let list = match self.of.get_mut(token) {
+                Some(list) => list,
+                None => {
+                    let new = Postings::new(self.positions);
+                    self.of.entry(token.into()).or_insert(new)
+                }
             };
-            let mut length = 0;
-            for_each_token(text, analyzer, |token| {
-                let list = match postings.get_mut(token) {
-                    Some(list) => list,
-                    None => (postings.entry(token.into())).or_insert(Postings::new(positions)),
-                };
-                list.add(id, length);
-                length += 1;
-            });
-            length
+            list.add(id, length);
+            length += 1;
         });
-        let lengths = lengths.collect();
-        Self { postings, lengths }
+        length
+    }
+
+    /// Adds the strings among the terms in `ids`, counted from 0, and returns the length of each
+    /// term, [`NO_DOCUMENT`] if it is not a string.
+    fn scan(&mut self, graph: &Graph, ids: Range<usize>) -> Vec<u32> {
+        ids.map(|i| {
+            let id = (i + 1) as Id;
+            let text = text_value(&graph.dict().term_parts(id));
+            text.map_or(NO_DOCUMENT, |text| self.add(id, text))
+        })
+        .collect()
     }
 }
 
@@ -1047,7 +1031,7 @@ mod tests {
             let postings = 2 * TOKEN + 3 * 8;
             let lengths = (last as usize + 1) * 4;
             #[cfg(feature = "fuzzy")]
-            let fuzzy = index.fuzzy.heap_bytes();
+            let fuzzy = crate::fuzzy::FuzzyTerms::of(["dog", "fox"]).heap_bytes();
             #[cfg(not(feature = "fuzzy"))]
             let fuzzy = 0;
             assert_eq!(index.heap_bytes(), postings + positions + lengths + fuzzy);
@@ -1082,17 +1066,19 @@ mod tests {
     }
 
     #[test]
-    fn postings_stay_sorted_when_documents_arrive_out_of_order() {
+    fn documents_can_come_before_those_that_are_there() {
         let mut index = TextIndex::default();
-        for id in [5, 2, 9, 3, 1] {
-            index.add_doc(id, "fox");
+        for ids in [&[5, 9][..], &[2, 7], &[3], &[1]] {
+            let texts = ids.iter().map(|&id| (id, "fox"));
+            assert_eq!(index.add(texts), ids.len());
         }
-        assert_eq!(
-            index.postings["fox"].rows(),
-            [(1, 1), (2, 1), (3, 1), (5, 1), (9, 1)]
-        );
-        assert_eq!(index.len(), 5);
-        assert_eq!(index.length(4), None);
+        let mut anew = TextIndex::default();
+        anew.add([1, 2, 3, 5, 7, 9].map(|id| (id, "fox")));
+        assert_eq!(index, anew);
+        assert_eq!((index.len(), index.length(4)), (6, None));
+        let ids: Vec<Id> = index.search("fox").iter().map(|hit| hit.id).collect();
+        assert_eq!(ids, [1, 2, 3, 5, 7, 9]);
+        assert_eq!(index.add([]), 0);
     }
 
     #[test]

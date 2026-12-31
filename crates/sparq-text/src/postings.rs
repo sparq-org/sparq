@@ -40,35 +40,55 @@ impl Postings {
         }
     }
 
-    /// Adds an occurrence of the token, the `offset`-th token of the document `id`. The offsets
-    /// of one document must ascend. Costs time for each later document in the list.
+    /// Adds an occurrence of the token, the `offset`-th token of the document `id`. The documents
+    /// must ascend, and so must the offsets in each of them.
     pub(crate) fn add(&mut self, id: Id, offset: u32) {
-        let earlier = self.rows.iter().rposition(|row| row.0 < id);
-        let at = earlier.map_or(0, |row| row + 1);
-        let new = self.rows.get(at).is_none_or(|row| row.0 != id);
+        let new = self.rows.last().is_none_or(|last| last.0 != id);
         if new {
-            self.rows.insert(at, (id, 0));
+            self.rows.push((id, 0));
         }
-        self.rows[at].1 += 1;
+        let last = self.rows.len() - 1;
+        self.rows[last].1 += 1;
         if let Some(Places { ends, offsets }) = self.places.as_deref_mut() {
+            offsets.push(offset);
+            let end = offsets.len() as u32;
             if new {
-                ends.insert(at, if at == 0 { 0 } else { ends[at - 1] });
+                ends.push(end);
+            } else {
+                ends[last] = end;
             }
-            offsets.insert(ends[at] as usize, offset);
-            ends[at..].iter_mut().for_each(|end| *end += 1);
         }
     }
 
-    /// Adds the list of the same token from later documents.
-    fn append(&mut self, later: Self) {
-        self.rows.extend(later.rows);
-        if let (Some(places), Some(later)) = (&mut self.places, later.places) {
+    /// Adds the list of the same token from other documents. They go last, wherever they belong.
+    fn append(&mut self, other: Self) {
+        self.rows.extend(other.rows);
+        if let (Some(places), Some(other)) = (&mut self.places, other.places) {
             let before = places.offsets.len() as u32;
             places
                 .ends
-                .extend(later.ends.iter().map(|end| before + end));
-            places.offsets.extend(later.offsets);
+                .extend(other.ends.iter().map(|end| before + end));
+            places.offsets.extend(other.offsets);
         }
+    }
+
+    /// Puts the documents in order again.
+    fn sort(&mut self) {
+        if self.rows.is_sorted() {
+            return;
+        }
+        let mut order: Vec<usize> = (0..self.rows.len()).collect();
+        order.sort_by_key(|&at| self.rows[at].0);
+        let offsets = self.places.as_ref().map(|places| places.offsets.len());
+        let mut sorted = Self::with_capacity(self.rows.len(), offsets);
+        for at in order {
+            sorted.rows.push(self.rows[at]);
+            if let Some(places) = &mut sorted.places {
+                places.offsets.extend(self.offsets(at));
+                places.ends.push(places.offsets.len() as u32);
+            }
+        }
+        *self = sorted;
     }
 
     pub(crate) fn rows(&self) -> &[Row] {
@@ -94,8 +114,9 @@ impl Postings {
     }
 }
 
-/// Joins the lists of several parts of the documents, each later than the one before. The
-/// tokens come in no particular order, and the lists take no more memory than they need.
+/// Joins the lists of several parts of the documents, fastest if each part is later than the one
+/// before. The tokens come in no particular order, and the lists take no more memory than they
+/// need.
 pub(crate) fn join(parts: Vec<Vec<(Box<str>, Postings)>>) -> Vec<(Box<str>, Postings)> {
     let mut sizes: FxHashMap<&str, (usize, Option<usize>)> = FxHashMap::default();
     for (token, list) in parts.iter().flatten() {
@@ -111,6 +132,7 @@ pub(crate) fn join(parts: Vec<Vec<(Box<str>, Postings)>>) -> Vec<(Box<str>, Post
     for (token, list) in parts.into_iter().flatten() {
         joined.entry(token).or_default().append(list);
     }
+    joined.values_mut().for_each(Postings::sort);
     joined.into_iter().collect()
 }
 
@@ -270,16 +292,34 @@ mod tests {
     }
 
     #[test]
-    fn documents_can_arrive_in_any_order() {
+    fn parts_can_be_joined_in_any_order() {
         let ascending: [Document; 4] = [(2, &[0, 3]), (5, &[1]), (6, &[2, 4, 9]), (9, &[7])];
-        for order in [[0, 1, 2, 3], [3, 2, 1, 0], [2, 0, 3, 1], [1, 3, 0, 2]] {
+        // The second pair of parts overlaps, so do both in the third.
+        for parts in [
+            [[0, 1], [2, 3]],
+            [[1, 3], [0, 2]],
+            [[0, 3], [1, 2]],
+            [[2, 3], [0, 1]],
+        ] {
             for positions in [false, true] {
-                let list = list(&order.map(|at| ascending[at]), positions);
+                let parts = parts.map(|part| {
+                    let part = list(&part.map(|at| ascending[at]), positions);
+                    vec![("fox".into(), part)]
+                });
+                let joined = join(parts.into());
+                let [(token, joined)] = &joined[..] else {
+                    panic!("one token");
+                };
+                assert_eq!(&**token, "fox");
+                assert_eq!(joined, &list(&ascending, positions));
                 let expected = ascending.map(|(id, offsets)| {
                     let count = offsets.len() as u32;
                     (id, count, if positions { offsets } else { &[] })
                 });
-                assert_eq!(documents(&list), expected, "{order:?} {positions}");
+                assert_eq!(documents(joined), expected, "{positions}");
+                let places = std::mem::size_of::<Places>() + 4 * (4 + 7);
+                let bytes = 8 * 4 + if positions { places } else { 0 };
+                assert_eq!(joined.heap_bytes(), bytes);
             }
         }
     }
