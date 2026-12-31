@@ -16,9 +16,10 @@
 // Nothing here is sent to a server (the engine runs entirely in the tab).
 //
 // WARM-UP (fixes the CTA→skeleton jank). The wasm engine pre-warms on this lazy chunk's
-// hydration (prewarmSparqWhenIdle, an idle-slot fetch), and any pointerdown/focus inside the
-// panel eagerly kicks loadSparq(). Run NEVER blocks on warmth — it awaits the (memoised) load, so
-// a first Run before warm-up finishes simply shows a one-time "Starting engine…" substate.
+// hydration (prewarmSparqWhenIdle, an idle-slot fetch; not for a visitor who saves data), and any
+// pointerdown/focus inside the panel eagerly kicks loadSparq(). Run NEVER blocks on warmth — it
+// awaits the (memoised) load, so a first Run before warm-up finishes simply shows a one-time
+// "Starting engine…" substate.
 
 import * as React from "react";
 import dynamic from "next/dynamic";
@@ -31,6 +32,7 @@ import { SparqlEditor } from "@/components/sparql-editor";
 import { RdfEditor } from "@/components/rdf-editor";
 import { ResultCell } from "@/components/repl-result-cells";
 import { isGraphShaped } from "@/lib/result-graph-shape";
+import { savesData } from "@/lib/saves-data";
 import {
   loadSparq,
   loadIntoStore,
@@ -211,8 +213,10 @@ export function HeroQueryRunner() {
   const [resultView, setResultView] = React.useState<"table" | "graph">("table");
 
   // WARM-UP 1: pre-warm on this lazy chunk's hydration, on the next browser-idle slot so it never
-  // competes with paint. Cancelled on unmount if it has not fired yet.
+  // competes with paint. Cancelled on unmount if it has not fired yet. The engine is large, so for a
+  // visitor who saves data it waits for warm-up 2.
   React.useEffect(() => {
+    if (savesData()) return;
     const handle = prewarmSparqWhenIdle({ onReady: () => setEngineReady(true) });
     return () => handle.cancel();
   }, []);
