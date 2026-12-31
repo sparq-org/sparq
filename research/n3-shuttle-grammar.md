@@ -76,6 +76,9 @@ followed by `"a"`.
   documents with white space between the tokens must read exactly the same. Without it, or with a
   damaged character, no document may have two readings. The nesting limit is the same, on an
   ordinary thread.
+- `crates/sparq-reason/tests/n3_random_documents.rs`: random documents that are written together
+  with the statements they make, for both parsers and the N3 writer. This checks the code that the
+  two parsers share: the base, prefixes, quantifiers and blank node names.
 - `crates/sparq-conformance/tests/n3_shuttle_suite.rs` (inference job): every file of the N3
   suites. The files that only the hand-written parser reads are named there.
 

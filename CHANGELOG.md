@@ -390,6 +390,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   were refused: white space before `@en`, a prefix such as `base:` or `true.z:`, `a[`, the predicates
   `<=p>` and `<=>`, and `PREFIX` and `BASE` inside a formula. The strict Turtle reader had some of
   the same faults. A second datatype on a literal was ignored and is now an error. (#3041)
+- **sparq-reason (N3):** the parser no longer gives a node without a label (`[ ]`, a step of a
+  path, an IRI under `@forSome`) a label that the document uses itself, which made two nodes one.
+  `@forSome` declares another node in each formula, and for each IRI with the same local name. A
+  comment also ends at a lone carriage return; before, the next line was lost. These are errors now: a `[`
+  that is never closed, a line break in a short string, a sign in `\u+123`, `?` without a name and
+  `_a:b`. Only the boolean `true` stands for an empty formula, not the string `"true"`. (#2874)
 - **sparq-reason (OWL 2 RL):** the rules and the consistency check use an RDF list only
   when it is whole, that is, when it ends in `rdf:nil`. A list that broke off gave an
   `owl:intersectionOf` too many instances, and a circular one made an `owl:AllDifferent` or
