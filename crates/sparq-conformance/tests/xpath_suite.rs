@@ -13,7 +13,7 @@ use std::collections::BTreeSet;
 use std::path::Path;
 
 /// Tests that pass. May only rise.
-const XPATH_FLOOR: usize = 6089;
+const XPATH_FLOOR: usize = 6543;
 
 /// The lines `file name` of the list.
 fn differences() -> BTreeSet<&'static str> {

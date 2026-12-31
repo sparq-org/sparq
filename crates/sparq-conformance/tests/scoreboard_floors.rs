@@ -832,8 +832,10 @@ fn scoreboard_renders_all_suites() {
     // sparq EXTENSION (self-authored fixtures pinning the normative RDF 1.2
     // triple-term semantics; NOT folded into the conformance total).
     assert!(md.contains("RDF 1.2 quoted-triple opacity (reasoning)"));
+    // The tests are the W3C's, the translation to SPARQL is ours.
+    assert!(md.contains("XPath functions, operators and casts (W3C QT3, translated)"));
     assert!(
-        md.contains("sparq-extension (11 rows, NOT conformance)"),
-        "eleven extension rows should be tallied separately and pluralised"
+        md.contains("sparq-extension (12 rows, NOT conformance)"),
+        "twelve extension rows should be tallied separately and pluralised"
     );
 }
