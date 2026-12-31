@@ -17,6 +17,7 @@
 //!   that size, eight times a point has no part of order 2, 4 or 8 left, and each point of
 //!   order `L` is eight times its multiple by `1/8 mod L`.
 
+use crate::digits::{assert_below, digits};
 use crate::issuer::{assert_on_curve, BJJ_D, BJJ_GX, BJJ_GY, BJJ_L, Point};
 
 /// Digits of three bits in a scalar. The group order has 251 bits.
@@ -56,8 +57,8 @@ fn check_sum(p: Point, q: Point, r: Point) {
     let c = witness(p.x * q.x);
     let d = witness(p.y * q.y - c);
     let k = witness(BJJ_D * a * b);
-    assert(r.x * k == a + b - r.x, "wrong sum of two points");
-    assert(r.y * k == r.y - d, "wrong sum of two points");
+    assert(r.x * (1 + k) == a + b, "wrong sum of two points");
+    assert(r.y * (1 - k) == d, "wrong sum of two points");
 }
 
 fn double(p: Point) -> Point {
@@ -72,45 +73,6 @@ fn add(p: Point, q: Point) -> Point {
     let r = unsafe { find_sum(p, q) };
     check_sum(p, q, r);
     r
-}
-
-unconstrained fn find_digits<let B: u32, let N: u32>(value: Field) -> [Field; N] {
-    let bits: [bool; 254] = value.to_le_bits();
-    let mut digits = [0; N];
-    for i in 0..N {
-        for k in 0..B {
-            digits[i] += (bits[B * i + k] as Field) * ((1 << k) as Field);
-        }
-    }
-    digits
-}
-
-fn check_digits<let B: u32, let N: u32>(value: Field, digits: [Field; N]) {
-    // The field has more than 2^253 elements, so the sum below stays under it.
-    std::static_assert(B * N <= 253, "too many digits");
-    let mut sum = 0;
-    let mut place = 1;
-    for i in 0..N {
-        digits[i].assert_max_bit_size::<B>();
-        sum += digits[i] * place;
-        place *= (1 << B) as Field;
-    }
-    assert(sum == value, "number out of range, or digits of another number");
-}
-
-/// The digits of `value` with `B` bits each, the lowest first. Refuses `2^(B * N)` and more.
-pub fn digits<let B: u32, let N: u32>(value: Field) -> [Field; N] {
-    // Safety: `check_digits` accepts the right digits only.
-    let digits = unsafe { find_digits::<B, N>(value) };
-    check_digits::<B, N>(value, digits);
-    digits
-}
-
-/// `value < bound`, for both up to `2^252`. A larger value would leave a difference near the
-/// size of the field, which has no 252 bits. The digits have six bits, because checks of up to
-/// 14 bits in one step cost a table of their own.
-pub fn assert_below(value: Field, bound: Field) {
-    let _ = digits::<6, 42>(bound - 1 - value);
 }
 
 unconstrained fn multiple(scalar: Field, p: Point) -> Point {
@@ -165,8 +127,8 @@ fn check_constant_sums<let N: u32>(p: Point, constants: [(Field, Field); N], rs:
     for i in 0..N {
         let (x, y) = constants[i];
         let k = BJJ_D * x * y * xy;
-        assert(rs[i].x * k == p.x * y + p.y * x - rs[i].x, "wrong sum with a constant");
-        assert(rs[i].y * k == rs[i].y - p.y * y + p.x * x, "wrong sum with a constant");
+        assert(rs[i].x * (1 + k) == p.x * y + p.y * x, "wrong sum with a constant");
+        assert(rs[i].y * (1 - k) == p.y * y - p.x * x, "wrong sum with a constant");
     }
 }
 
@@ -356,62 +318,6 @@ fn a_sum_with_a_constant_and_another_y_is_refused() {
     let mut sums = constant_sums();
     sums[0].y += 1;
     check_constant_sums(some_key(), SMALL_MULTIPLES, sums);
-}
-
-#[test]
-fn digits_start_with_the_lowest() {
-    assert(digits::<3, 4>(6 + 8 * 0 + 64 * 2 + 512 * 7) == [6, 0, 2, 7]);
-    assert(digits::<1, 3>(6) == [0, 1, 1]);
-    assert(digits::<6, 2>(4095) == [63, 63]);
-}
-
-// The largest number that the function takes: 2^253 - 1.
-#[test]
-fn digits_can_fill_253_bits() {
-    let all = digits::<11, 23>(0x1fffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff);
-    assert(all == [2047; 23]);
-}
-
-#[test(should_fail_with = "number out of range, or digits of another number")]
-fn a_number_with_too_many_digits_is_refused() {
-    let _ = digits::<6, 2>(4096);
-}
-
-#[test(should_fail_with = "number out of range, or digits of another number")]
-fn digits_of_another_number_are_refused() {
-    check_digits::<3, 2>(9, [2, 1]);
-}
-
-// 1 + 8 * 1 is also 9 + 8 * 0.
-#[test(should_fail_with = "call to assert_max_bit_size")]
-fn a_digit_beyond_its_width_is_refused() {
-    check_digits::<3, 2>(9, [9, 0]);
-}
-
-#[test(should_fail_with = "call to assert_max_bit_size")]
-fn a_high_digit_beyond_its_width_is_refused() {
-    check_digits::<3, 2>(64, [0, 8]);
-}
-
-#[test]
-fn numbers_below_a_bound() {
-    assert_below(BJJ_L - 1, BJJ_L);
-    assert_below(0, BJJ_L);
-    assert_below(0, 1);
-}
-
-#[test(should_fail_with = "number out of range, or digits of another number")]
-fn the_bound_is_not_below_itself() {
-    assert_below(BJJ_L, BJJ_L);
-}
-
-#[test(should_fail_with = "number out of range, or digits of another number")]
-fn the_largest_number_that_can_be_asked_about_is_not_below() {
-    // 2^252 - 1
-    assert_below(
-        0xfffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff,
-        1,
-    );
 }
 
 #[test]

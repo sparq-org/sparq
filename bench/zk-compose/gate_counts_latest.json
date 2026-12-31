@@ -65,10 +65,10 @@
       "circuit_size": 3033
     },
     "hidden_issuer_d10": {
-      "circuit_size": 4248
+      "circuit_size": 4249
     },
     "hidden_issuer_d4": {
-      "circuit_size": 3778
+      "circuit_size": 3779
     },
     "holder_pok": {
       "circuit_size": 1669
@@ -290,10 +290,10 @@
       "circuit_size": 25095
     },
     "unlinkable_claims_n16_c4_i4_d10_a4": {
-      "circuit_size": 12510
+      "circuit_size": 12511
     },
     "unlinkable_delegated_n16_c4_i4_d10_a4": {
-      "circuit_size": 16216
+      "circuit_size": 16218
     }
   }
 }

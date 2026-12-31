@@ -126,12 +126,12 @@ What drives the count of the operators this record covers:
 | Member | What drives the count |
 | --- | --- |
 | `scan_k*_n*_r*` | Commitment recomputation and the completeness double loop. `scan_k2_n64_r8` is the largest V1 scan |
-| `hidden_issuer_d4` | In-circuit signature verification: four scalar multiplications, two of them the prime-order-subgroup guards on `pk` and `R` |
+| `hidden_issuer_d*` | In-circuit signature verification: one run of doublings that `s*G` and `e*pk` share, with a small table for each. The prime order of `pk` is shown by naming an eighth of it, which costs three doublings |
 | `join_eq_na*_nb*` | Recomputing both commitments, so `na16_nb64` and `na64_nb16` are equal |
 | `filter_int_d*`, `filter_f64_d*`, `filter_signed_int_d*`, `filter_decimal_i3_f2` | The BLAKE3 hash of the canonical token, which fits one 64-byte block. All of them tie |
 | `filter_f64` (raw) | No string hash and no binding to a committed term. A building block, not composable |
 | `filter_value_dl_*` | Two Poseidon2 permutations instead of the token hash. The price is trust: the issuer must commit to a value that matches the literal's text |
-| `holder_pok`, `holder_set_d4` | One scalar multiplication; the set member adds a depth-4 Merkle fold |
+| `holder_pok`, `holder_set_d*` | One multiplication of the base point, from constant tables without a doubling; the set members add a Merkle fold |
 | `path_reach_d*_k*_n*` | One commitment recomputation for each committed graph, plus the path steps |
 | `revoke_unset_d10` | A depth-10 Merkle path only. The smallest member |
 
@@ -152,15 +152,17 @@ These are the hotspots among the per-property operators in the table above.
 
 1. **Scan is the heavy end**: the per-graph Poseidon2 commitment recompute plus the
    completeness double-loop dominate.
-2. **In-circuit signature verification is expensive** (`hidden_issuer_d4`):
-   **four** ~251-bit twisted-Edwards scalar muls implemented in explicit Field
-   constraints (the `embedded_curve_*` blackboxes are Grumpkin — the wrong curve) —
-   `s*G` and `e*pk` for the Schnorr verification equation, plus the two `[L]*P`
-   prime-order-subgroup checks on `pk` and `R` that the `sq-l15mi` torsion-key
-   soundness fix (#1962) added to close a no-secret forgery via a cofactor-8 torsion
-   key. The two guards are an *intentional, correctness-motivated* cost, not drift.
-   Only depth-4 / 16-issuer membership is compiled — a larger trusted-issuer set would
-   push it higher still.
+2. **In-circuit signature verification is no longer one of them** (`hidden_issuer_d*`).
+   The curve arithmetic is still written in explicit Field constraints (the
+   `embedded_curve_*` blackboxes are Grumpkin — the wrong curve). It used to take four
+   ~251-bit twisted-Edwards scalar multiplications, one after the other: `s*G` and `e*pk`
+   for the Schnorr verification equation, and `[L]*P` for `pk` and for `R`, which the
+   `sq-l15mi` torsion-key soundness fix (#1962) added to close a no-secret forgery via a
+   cofactor-8 torsion key. `compose_core/src/signature.nr` refuses the same keys and
+   signatures with one run of doublings. The guard on `pk` is a point whose eightfold is
+   `pk`, and `R` needs none of its own, because the equation makes it a sum of two points
+   of prime order. `result_v*` members keep the older form (`issuer.nr::schnorr_verify`),
+   because their programs are pinned byte for byte.
 3. **Filter token-binding**: the BLAKE3 blackbox over the canonical
    `"<digits>"^^xsd:integer` token is the cost driver and fits one 64-byte block — so
    `D` does not move gates (it only leaks `ceil(log10(value))`).

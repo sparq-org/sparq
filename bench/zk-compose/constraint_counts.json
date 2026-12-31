@@ -3065,11 +3065,11 @@
             "d": 10,
             "a": 4
           },
-          "circuit_size": 12510
+          "circuit_size": 12511
         }
       ],
-      "min_circuit_size": 12510,
-      "max_circuit_size": 12510,
+      "min_circuit_size": 12511,
+      "max_circuit_size": 12511,
       "scaling": [],
       "invariances": []
     },
@@ -3093,11 +3093,11 @@
             "d": 10,
             "a": 4
           },
-          "circuit_size": 16216
+          "circuit_size": 16218
         }
       ],
-      "min_circuit_size": 16216,
-      "max_circuit_size": 16216,
+      "min_circuit_size": 16218,
+      "max_circuit_size": 16218,
       "scaling": [],
       "invariances": []
     },
@@ -3155,27 +3155,27 @@
           "params": {
             "d": 4
           },
-          "circuit_size": 3778
+          "circuit_size": 3779
         },
         {
           "member": "hidden_issuer_d10",
           "params": {
             "d": 10
           },
-          "circuit_size": 4248
+          "circuit_size": 4249
         }
       ],
-      "min_circuit_size": 3778,
-      "max_circuit_size": 4248,
+      "min_circuit_size": 3779,
+      "max_circuit_size": 4249,
       "scaling": [
         {
           "parameter": "d",
           "from_member": "hidden_issuer_d4",
           "from_value": 4,
-          "from_circuit_size": 3778,
+          "from_circuit_size": 3779,
           "to_member": "hidden_issuer_d10",
           "to_value": 10,
-          "to_circuit_size": 4248,
+          "to_circuit_size": 4249,
           "delta_gates": 470,
           "ratio": 1.1244,
           "held_fixed": {}

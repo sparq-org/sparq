@@ -498,7 +498,7 @@ c claims from a hidden credential of n facts: issuer, holder, revocation and one
 
 | member | parameters | `circuit_size` |
 | --- | --- | --- |
-| `unlinkable_claims_n16_c4_i4_d10_a4` | n=16, c=4, i=4, d=10, a=4 | 12,510 |
+| `unlinkable_claims_n16_c4_i4_d10_a4` | n=16, c=4, i=4, d=10, a=4 | 12,511 |
 
 ### `unlinkable_delegated`
 
@@ -506,7 +506,7 @@ The same claims, shown by a hidden delegate under the terms that the hidden hold
 
 | member | parameters | `circuit_size` |
 | --- | --- | --- |
-| `unlinkable_delegated_n16_c4_i4_d10_a4` | n=16, c=4, i=4, d=10, a=4 | 16,216 |
+| `unlinkable_delegated_n16_c4_i4_d10_a4` | n=16, c=4, i=4, d=10, a=4 | 16,218 |
 
 ### `revoke_unset`
 
@@ -530,14 +530,14 @@ Issuer attestation against a hidden issuer drawn from a depth-d trusted set.
 
 | member | parameters | `circuit_size` |
 | --- | --- | --- |
-| `hidden_issuer_d4` | d=4 | 3,778 |
-| `hidden_issuer_d10` | d=10 | 4,248 |
+| `hidden_issuer_d4` | d=4 | 3,779 |
+| `hidden_issuer_d10` | d=10 | 4,249 |
 
 Scaling — pairs differing in exactly one parameter:
 
 | parameter | from | to | held fixed | Δ gates | ratio |
 | --- | --- | --- | --- | --- | --- |
-| `d` | 4 (3,778) | 10 (4,248) | — | +470 | 1.1244 |
+| `d` | 4 (3,779) | 10 (4,249) | — | +470 | 1.1244 |
 
 ## String lane vs value lane
 

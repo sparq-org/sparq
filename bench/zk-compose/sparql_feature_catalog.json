@@ -430,11 +430,11 @@
       "zk_members": [
         "hidden_issuer_d4"
       ],
-      "circuit_size": 3778,
+      "circuit_size": 3779,
       "status": "covered",
       "flag": null,
       "circuit_size_per_member": {
-        "hidden_issuer_d4": 3778
+        "hidden_issuer_d4": 3779
       },
       "note": "Hidden-issuer Schnorr verification and the place of the issuer in the verifier's set."
     },

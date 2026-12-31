@@ -6,7 +6,8 @@
 //! order that is not the neutral one. `R` has no check of its own. It equals
 //! `s * G - e * key`, and both parts are points of prime order.
 
-use crate::curve::{assert_below, assert_prime_order, DIGITS, digits, sum_of_multiples};
+use crate::curve::{assert_prime_order, DIGITS, sum_of_multiples};
+use crate::digits::{assert_below, digits};
 use crate::issuer::{
     assert_on_curve, BJJ_L, Point, REDUCTION_K_BITS, REDUCTION_K_MAX, REDUCTION_TOP_BOUND,
     SIG_DOMAIN_COMMITMENT,

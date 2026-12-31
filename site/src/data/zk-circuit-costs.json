@@ -260,7 +260,7 @@
       "proves": "There exists an issuer pk that (1) is a member of the committed trusted key-set (public Poseidon2 Merkle root) and (2) produced a valid Schnorr signature over the public commitment message m — revealing NEITHER pk, the signature, NOR which authority vouched. Depth-4 = up to 16 issuers.",
       "primitive": "signature-verification + set-membership (in-circuit Schnorr-over-Baby-JubJub + hidden-key Merkle membership)",
       "exercised_live": false,
-      "gate_count": 3778,
+      "gate_count": 3779,
       "prove_ms_t1": null,
       "prove_ms_tN": null,
       "source": "sq-z9l, with the sq-ru0yx M-1 challenge-reduction no-wrap bound and the sq-l15mi prime-order-subgroup guard on pk. One joint multiplication s*G - e*pk dominates: both numbers share their doublings (explicit Field constraints; embedded_curve_* is Grumpkin/wrong curve). The torsion-key check asks for an eighth of the key. ADDITIVE only — clear-key attestation still mandatory."

@@ -425,7 +425,7 @@
       }
     },
     "hidden_issuer_d10": {
-      "circuit_size": 4248,
+      "circuit_size": 4249,
       "lane": "string",
       "configs": {
         "string-canonical": {
@@ -444,7 +444,7 @@
       }
     },
     "hidden_issuer_d4": {
-      "circuit_size": 3778,
+      "circuit_size": 3779,
       "lane": "string",
       "configs": {
         "string-canonical": {
@@ -1959,7 +1959,7 @@
       }
     },
     "unlinkable_claims_n16_c4_i4_d10_a4": {
-      "circuit_size": 12510,
+      "circuit_size": 12511,
       "lane": "string",
       "configs": {
         "string-canonical": {
@@ -1978,7 +1978,7 @@
       }
     },
     "unlinkable_delegated_n16_c4_i4_d10_a4": {
-      "circuit_size": 16216,
+      "circuit_size": 16218,
       "lane": "string",
       "configs": {
         "string-canonical": {
