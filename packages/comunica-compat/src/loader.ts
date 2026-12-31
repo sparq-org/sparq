@@ -44,7 +44,10 @@ interface FetchOptions {
   /** Decides about each quad. Gets the quad with blank nodes that say which source they are from. */
   keep?: (quad: RDF.Quad, keys: Record<Position, string>) => boolean;
   constraints?: Constraint[];
+  /** How many different quads are enough. */
   limit?: number | undefined;
+  /** The quads that count for the limit. The same one can come from several graphs or sources. */
+  copied?: Set<string>;
   /** Whether `keep` has to see the quads also if they were loaded before. */
   again?: boolean;
 }
@@ -365,11 +368,12 @@ export class Loader {
     };
 
     const [graphs, target] = this.#graphSlots(pattern.graph);
-    // The same triple can come from several graphs or sources. The engine then counts it once.
-    const distinct = graphs.length === 1 && this.sources.length === 1 && !this.view.unionDefaultGraph;
+    const enough = simple ? limit : undefined;
+    const copied = new Set<string>();
     for (const graph of graphs) {
+      if (enough !== undefined && copied.size >= enough) break;
       any = await this.#fetch(quadPattern(pattern, graph), target, {
-        keep, constraints, limit: simple && distinct ? limit : undefined, again: [...names].some((name) => this.#ahead.get(name)),
+        keep, constraints, limit: enough, copied, again: [...names].some((name) => this.#ahead.get(name)),
       }) || any;
     }
     // Without a match, every variable has no value. That is worth knowing for all of them.
@@ -468,7 +472,7 @@ export class Loader {
   async #fetch(
     slots: QuadPattern,
     target: Target,
-    { keep, constraints = [], limit, again = true }: FetchOptions = {},
+    { keep, constraints = [], limit, copied = new Set(), again = true }: FetchOptions = {},
   ): Promise<boolean> {
     let known = false;
     let smallest: Constraint | undefined;
@@ -487,7 +491,6 @@ export class Loader {
         continue;
       }
       const write = this.blankNodes.writer(source.id);
-      let copied = 0;
       let dropped = false;
       // Quads with the same predicate often come one after the other, and share the term.
       let predicate: RDF.Term | undefined;
@@ -511,13 +514,10 @@ export class Loader {
             dropped = true;
             continue;
           }
-          if (!loaded) {
-            const triple = `${keys.subject} ${keys.predicate} ${keys.object}`;
-            if (target === 'named') this.#named.push(`${triple} ${keys.graph} .`);
-            else this.#triples.push(`${triple} .`);
-          }
-          copied++;
-          if (limit !== undefined && copied >= limit) return true;
+          const triple = `${keys.subject} ${keys.predicate} ${keys.object}`;
+          const line = target === 'named' ? `${triple} ${keys.graph} .` : `${triple} .`;
+          if (!loaded) (target === 'named' ? this.#named : this.#triples).push(line);
+          if (limit !== undefined && copied.add(line).size >= limit) return true;
         }
         return false;
       };
@@ -537,12 +537,8 @@ export class Loader {
         }
         continue;
       }
-      let stopped = false;
-      for await (const quads of source.match(own, limit)) {
-        stopped = copy(quads);
-        if (stopped) break;
-      }
-      if (!stopped && !dropped) this.#complete.add(key);
+      for await (const quads of source.match(own, limit !== undefined)) if (copy(quads)) return known;
+      if (!dropped) this.#complete.add(key);
     }
     return known;
   }

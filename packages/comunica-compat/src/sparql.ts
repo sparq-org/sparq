@@ -87,26 +87,29 @@ export function writeQuery(operation: Operation, baseIRI?: string): string {
     if (used) return `BASE ${writeIri(baseIRI)} ${writeQuery(operation)}`;
   }
   generator ??= new Generator();
-  const input = hasSubquery(operation) ? wrapGraphs(operation) : operation;
   // Without line breaks and indents, so that more queries fit in a URL.
-  return generator.generate(toAst(input as Parameters<typeof toAst>[0]), { [traqulaIndentation]: -1, indentInc: 0 }).trim();
+  return generator.generate(toAst((isAmbiguous(operation) ? wrapGraphs(operation) : operation) as Parameters<typeof toAst>[0]), { [traqulaIndentation]: -1, indentInc: 0 }).trim();
 }
 
-function hasSubquery(operation: Operation): boolean {
+/**
+ * Whether parts of the operation don't say in which graph they are. The algebra has the graph only
+ * at the patterns, and Traqula puts a `GRAPH` around all neighbours that it takes to be in the same
+ * one. A subquery over the default graph can then end up inside, or an empty group next to an
+ * OPTIONAL or MINUS.
+ */
+function isAmbiguous(operation: Operation): boolean {
   let main = operation;
   while (main.type === 'slice' || main.type === 'distinct' || main.type === 'reduced') main = main.input;
   let found = false;
   visit(main, (child) => {
-    found ||= child.type === 'project' && child !== main;
+    found ||= (child.type === 'project' && child !== main) || child.type === 'values' || child.type === 'service'
+      || (child.type === 'bgp' && child.patterns.length === 0);
     return !found;
   });
   return found;
 }
 
-/**
- * Puts each pattern of a named graph in a `GRAPH` of its own. Traqula does that too, and joins
- * neighbours in the same graph, but then a subquery over the default graph can end up inside.
- */
+/** Puts each pattern of a named graph in a `GRAPH` of its own. */
 function wrapGraphs(operation: Operation): Operation {
   const inDefaultGraph = <T extends Operation>(child: T): T => ({ ...child, graph: defaultFactory.defaultGraph() });
   switch (operation.type) {

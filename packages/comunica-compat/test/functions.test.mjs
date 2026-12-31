@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { QueryEngine } from '@sparq-org/comunica-compat';
+import { BindingsFactory, QueryEngine } from '@sparq-org/comunica-compat';
 import { DataFactory } from 'n3';
 import { endpoint, EX, n3Store, queryOf, select, sparqStore, web } from './support.mjs';
 
@@ -85,6 +85,9 @@ test('SERVICE asks another endpoint, for only what can match', async () => {
   const query = (silent) => `SELECT * WHERE { ?s :p ?m SERVICE ${silent} <https://gone.example/sparql> { ?m :q ?o } }`;
   await assert.rejects(select(engine, query(''), gone), /404/);
   assert.deepEqual(await select(engine, query('SILENT'), gone), ['m=:x s=:a']);
+  const initialBindings = new BindingsFactory(DataFactory).fromRecord({ s: namedNode(`${EX}a`) });
+  await assert.rejects(select(engine, query(''), { ...gone, initialBindings }), /404/);
+  assert.deepEqual(await select(engine, query('SILENT'), { ...gone, initialBindings }), ['m=:x s=:a']);
 });
 
 test('a JavaScript function can stand in for a service', async () => {
@@ -106,6 +109,11 @@ test('the data can name the service, if the context allows it', async () => {
   const query = 'SELECT ?s ?o WHERE { ?s :at ?service SERVICE ?service { :x :q ?o } }';
   await assert.rejects(select(engine, query, context), /SERVICE clauses with a variable target are not allowed by default/);
   assert.deepEqual(await select(engine, query, { ...context, serviceAllowVariableTargets: true }), ['s=:a o="1"', 's=:b o="2"']);
+  // It doesn't matter whether the name stands before the SERVICE. Another service can know it, too.
+  const [index, names] = ['https://index.example/sparql', await sparqStore(`:b :at <${two}> .`)];
+  const later = `SELECT ?s ?o WHERE { SERVICE ?service { :x :q ?o } SERVICE <${index}> { ?s :at ?service } }`;
+  const known = web({ [one]: endpoint(await sparqStore(':x :q 1 .')), [two]: endpoint(await sparqStore(':x :q 2 .')), [index]: endpoint(names) });
+  assert.deepEqual(await select(engine, later, { ...context, fetch: known.fetch, serviceAllowVariableTargets: true }), ['s=:b o="2"']);
   await assert.rejects(select(engine, 'SELECT * WHERE { SERVICE ?service { :x :q ?o } }', { ...context, serviceAllowVariableTargets: true }), /unbound variable \?service/);
   // A function can stand in for a service that a variable names.
   const execute = async ({ name }) => (await engine.queryBindings(`SELECT ("${name.value}" AS ?o) {}`, { sources: [n3Store()] }));

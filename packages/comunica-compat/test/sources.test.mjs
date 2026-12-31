@@ -366,3 +366,18 @@ test('reading a format of an optional package says which package', async () => {
   const { fetch } = web({ [DATA]: { body: '<html></html>', type: 'text/html' } });
   await assert.rejects(select(new QueryEngine(), ALL, { sources: [DATA], fetch }), /needs the package rdf-parse, which is not installed/);
 });
+
+test('blank nodes of files in one composite source stay apart', async () => {
+  const { fetch } = web({ 'https://data.example/a.ttl': '_:b :p 1 ; :q _:c .', 'https://data.example/b.ttl': '_:b :p 2 ; :q _:c .' });
+  const context = { sources: [{ type: 'compositefile', value: ['https://data.example/a.ttl', 'https://data.example/b.ttl'] }], fetch };
+  assert.equal((await select(new QueryEngine(), 'SELECT ?o WHERE { ?s :p ?o }', context)).length, 2);
+  assert.deepEqual(await select(new QueryEngine(), 'SELECT ?x ?y WHERE { ?s :p ?x , ?y }', context), ['x="1" y="1"', 'x="2" y="2"']);
+  assert.deepEqual(await select(new QueryEngine(), 'SELECT (COUNT(DISTINCT ?c) AS ?n) WHERE { ?s :q ?c }', context), ['n="2"']);
+});
+
+test('a source can have a context of its own', async () => {
+  const { fetch, requests } = web({ [DATA]: ':a :p 1 .', 'https://other.example/': ':a :p 2 .' });
+  const sources = [{ value: DATA, context: { httpAuth: 'me:secret' } }, 'https://other.example/'];
+  assert.deepEqual(await select(new QueryEngine(), 'SELECT ?o WHERE { ?s :p ?o }', { sources, fetch }), ['o="1"', 'o="2"']);
+  assert.deepEqual(Object.fromEntries(requests.map(({ url, headers }) => [url, headers.get('authorization')])), { [DATA]: `Basic ${btoa('me:secret')}`, 'https://other.example/': null });
+});

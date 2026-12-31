@@ -27,8 +27,12 @@ export interface Source {
   readonly id: string;
   /** What a single lookup costs, in the time that it takes to read one more quad of a scan. */
   readonly lookupCost: number;
-  /** All quads that match, in one or more batches. A source may stop early at `limit`. */
-  match(pattern: QuadPattern, limit?: number): AsyncIterable<Iterable<RDF.Quad>> | Iterable<Iterable<RDF.Quad>>;
+  /**
+   * All quads that match, in one or more batches.
+   *
+   * @param few Whether the reader will probably stop early, so that reading everything at first is a waste.
+   */
+  match(pattern: QuadPattern, few?: boolean): AsyncIterable<Iterable<RDF.Quad>> | Iterable<Iterable<RDF.Quad>>;
   /** How many quads match. `undefined` if the source can't tell without reading them. */
   count(pattern: QuadPattern): number | undefined | Promise<number | undefined>;
   /** Finds quads for many values of one position at once. Only if this beats a call for each value. */

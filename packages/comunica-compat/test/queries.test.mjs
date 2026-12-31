@@ -150,6 +150,21 @@ test('a subquery next to a named graph reads the default graph', async () => {
   }
 });
 
+test('a MINUS or OPTIONAL at the start of a group does not end up inside its own GRAPH', async () => {
+  const trig = ':a :p 1 . :g { :a :q 2 . } :h { :b :q 3 }';
+  for (const source of [n3Store(trig), await sparqStore(trig)]) {
+    const run = (query) => select(engine, query, { sources: [source] });
+    assert.deepEqual(await run('SELECT ?s ?o WHERE { MINUS { GRAPH ?g { ?x :none ?y } } ?s :p ?o }'), ['s=:a o="1"']);
+    assert.deepEqual(await run('SELECT ?g WHERE { OPTIONAL { GRAPH ?g { ?x :none ?y } } }'), ['']);
+    assert.deepEqual(await run('SELECT ?g WHERE { OPTIONAL { GRAPH ?g { ?x :q 2 } } }'), ['g=:g']);
+    assert.deepEqual(await run('SELECT ?g ?v WHERE { VALUES ?v { 1 } OPTIONAL { GRAPH ?g { ?x :q ?v } } }'), ['v="1"']);
+    assert.deepEqual(await run('SELECT ?g ?v WHERE { { BIND(1 AS ?v) } UNION { GRAPH ?g { ?x :q 3 } } }'), ['g=:h', 'v="1"']);
+    assert.deepEqual(await run('SELECT (EXISTS { GRAPH :none { ?x :q ?y } } AS ?found) WHERE {}'), ['found="false"']);
+    // Inside of one GRAPH, the graph is no shared variable for MINUS.
+    assert.deepEqual(await run('SELECT ?s WHERE { GRAPH ?g { ?s :q ?o MINUS { ?x :q ?y } } }'), ['s=:a', 's=:b']);
+  }
+});
+
 test('IRIs that IRI() makes are resolved against the base IRI', async () => {
   const context = { sources: [n3Store()], baseIRI: 'http://base.example/dir/' };
   assert.deepEqual(await select(engine, 'SELECT ?x WHERE { BIND(IRI("page") AS ?x) }', context), ['x=<http://base.example/dir/page>']);
@@ -217,6 +232,7 @@ test('CONSTRUCT leaves out what is not a quad', async () => {
   assert.deepEqual(await quads('CONSTRUCT { ?o :of ?s } WHERE { ?s :p ?o FILTER(!isBlank(?o)) }'), [':b :of :a']);
   assert.deepEqual(await quads('CONSTRUCT { ?s ?o :x } WHERE { ?s :p ?o }'), [':a :b :x']);
   assert.deepEqual(await quads('CONSTRUCT { ?s :q ?none . ?s :r :x } WHERE { ?s :p :b OPTIONAL { ?s :none ?none } }'), [':a :r :x']);
+  assert.deepEqual(await quads('CONSTRUCT { ?s :q <<( ?s :q ?none )>> , <<( ?s :q ?o )>> } WHERE { ?s :p ?o FILTER(?o = :b) OPTIONAL { ?s :none ?none } }'), [':a :q <<:a :q :b>>']);
   assert.equal((await quads('CONSTRUCT { ?s :q :x } WHERE { ?s :p ?o }')).length, 3);
   assert.equal((await quads('CONSTRUCT { ?s :q :x } WHERE { ?s :p ?o }', { distinctConstruct: true })).length, 1);
 });
@@ -247,4 +263,74 @@ test('a store in memory is not read more often than needed', async () => {
   assert.equal(read, 400);
   assert.equal(await run('SELECT * WHERE { :n5 :next ?b . ?b :label ?y }'), 1);
   assert.equal(read, 2);
+  // A filter for one term is as good as the term in the pattern.
+  assert.equal(await run('SELECT * WHERE { ?a :next ?b FILTER(?a = :n5) }'), 1);
+  assert.equal(read, 1);
+  // Nothing can join with an empty pattern.
+  assert.equal(await run('SELECT * WHERE { ?a :next :n0 . ?b :label ?y }'), 0);
+  assert.equal(read, 0);
+});
+
+test('a LIMIT counts different quads, from however many graphs and sources', async () => {
+  const query = 'SELECT * WHERE { ?s :p ?o } LIMIT 2';
+  const twice = n3Store(':a :p 1 . :g { :a :p 1 } :h { :a :p 1 . :b :p 2 }');
+  assert.equal((await select(engine, query, { sources: [twice], unionDefaultGraph: true })).length, 2);
+  assert.equal((await select(engine, `SELECT * FROM :g FROM :h WHERE { ?s :p ?o } LIMIT 2`, { sources: [twice] })).length, 2);
+  assert.equal((await select(engine, 'SELECT * WHERE { GRAPH ?g { ?s :p ?o } } LIMIT 2', { sources: [twice] })).length, 2);
+  assert.equal((await select(engine, query, { sources: [n3Store(':a :p 1 .'), n3Store(':a :p 1 . :b :p 2 .')] })).length, 2);
+
+  // The second source isn't even asked, and an endless one is left.
+  let given = 0;
+  const { Readable } = await import('node:stream');
+  const endless = { match: () => Readable.from((function* match() { for (;;) yield quad(namedNode(`${EX}s${given++}`), namedNode(`${EX}p`), literal('')); })()) };
+  const untouched = { match() { throw new Error('Not needed'); } };
+  assert.equal((await select(engine, query, { sources: [endless, untouched] })).length, 2);
+  const before = given;
+  assert.ok(before < 10_000);
+  await new Promise((resolve) => setTimeout(resolve, 20));
+  assert.equal(given, before);
+});
+
+test('a path of length zero joins each node of the data with itself', async () => {
+  const context = { sources: [n3Store(':x :other :y . :y :p :z .')] };
+  assert.deepEqual(await select(engine, 'SELECT * WHERE { VALUES ?a { :x :y :nowhere } ?a :p* ?b }', context), ['a=:x b=:x', 'a=:y b=:y', 'a=:y b=:z']);
+  assert.deepEqual(await select(engine, 'SELECT * WHERE { VALUES ?b { :x :z :nowhere } ?a :p? ?b }', context), ['a=:x b=:x', 'a=:y b=:z', 'a=:z b=:z']);
+  assert.deepEqual(await select(engine, 'SELECT * WHERE { :nowhere :p* ?b }', context), ['b=:nowhere']);
+});
+
+test('a path finds its nodes also where another pattern has loaded the edges', async () => {
+  const context = { sources: [n3Store(':a :p :b . :b :p :c . :b :name "b" . :c :name "c" . :d :name "d" .')] };
+  assert.deepEqual(await select(engine, 'SELECT ?y ?n WHERE { ?s :p ?o . :a :p+ ?y . ?y :name ?n FILTER(?s = :a || ?s = :c) }', context), ['y=:b n="b"', 'y=:c n="c"']);
+});
+
+test('DISTINCT over one pattern keeps to the graphs of the query', async () => {
+  const store = n3Store(':a :p 1 . :g { :b :p 2 } :h { :c :q 3 }');
+  store.matchDistinctTerms = (positions, pattern) => new Map(store.getQuads(...pattern.map((slot) => slot ?? null)).map((found) => positions.map((name) => found[name]))
+    .map((terms) => [terms.map((term) => term.value).join(' '), terms])).values();
+  assert.deepEqual(await select(engine, 'SELECT DISTINCT ?p FROM :g WHERE { ?s ?p ?o }', { sources: [store] }), ['p=:p']);
+  assert.deepEqual(await select(engine, 'SELECT DISTINCT ?g FROM NAMED :h WHERE { GRAPH ?g { ?s ?p ?o } }', { sources: [store] }), ['g=:h']);
+});
+
+test('one store of the engine runs the query itself', async () => {
+  const store = await sparqStore('_:a :p 1 . _:b :p 2 .');
+  const asked = [];
+  const { queryJsonChunks } = store;
+  store.queryJsonChunks = function spy(query, ...rest) { asked.push(query); return queryJsonChunks.call(this, query, ...rest); };
+  const rows = await (await engine.queryBindings(`${PROLOGUE} SELECT ?s (BNODE() AS ?new) WHERE { ?s :p ?o FILTER(?o > 1) }`, { sources: [store] })).toArray();
+  assert.equal(rows.length, 1);
+  assert.equal(asked.length, 1);
+  assert.match(asked[0], /FILTER/);
+  // A node of the store can be looked up later, one that the query made can't.
+  assert.ok(rows[0].get('s').skolemized);
+  assert.equal(rows[0].get('new').skolemized, undefined);
+});
+
+test('queryOrExplain() does what the context says', async () => {
+  const sources = [n3Store(PEOPLE)];
+  for (const type of ['parsed', 'logical', 'query', 'physical']) {
+    const result = await engine.queryOrExplain('SELECT * WHERE { ?s ?p ?o }', { sources, explain: type });
+    assert.deepEqual([result.explain, result.type], [true, type]);
+  }
+  assert.equal((await engine.queryOrExplain('SELECT * WHERE { ?s ?p ?o }', { sources })).resultType, 'bindings');
+  await assert.rejects(engine.query('SELECT * WHERE { ?s ?p ?o }', { sources, explain: 'parsed' }), /Tried to explain/);
 });

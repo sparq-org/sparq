@@ -47,15 +47,13 @@ export class RdfJsSource implements Source {
     }
   }
 
-  match(pattern: QuadPattern, limit?: number): AsyncIterable<Iterable<RDF.Quad>> | Iterable<Iterable<RDF.Quad>> {
+  match(pattern: QuadPattern, few = false): AsyncIterable<Iterable<RDF.Quad>> | Iterable<Iterable<RDF.Quad>> {
     const { subject, predicate, object, graph } = pattern;
-    /** All quads at once, which is the fastest way to read them all. */
-    const all = (): Iterable<Iterable<RDF.Quad>> | undefined => {
-      const quads = this.#value.getQuads?.(subject ?? null, predicate ?? null, object ?? null, graph ?? null);
-      return Array.isArray(quads) ? [quads] : undefined;
-    };
-    const quads = limit === undefined ? all() : undefined;
-    if (quads) return quads;
+    // Reading an array is faster than reading one by one, and much faster than the events of a stream.
+    if (!few && typeof this.#value.getQuads === 'function') {
+      const quads = this.#value.getQuads(subject ?? null, predicate ?? null, object ?? null, graph ?? null);
+      if (Array.isArray(quads)) return [quads];
+    }
     const result = this.#value.match!(subject, predicate, object, graph);
     if (typeof (result as Iterable<RDF.Quad>)[Symbol.iterator] === 'function') return [result as Iterable<RDF.Quad>];
     return readStream(result as RDF.Stream);
@@ -75,8 +73,13 @@ export class RdfJsSource implements Source {
   }
 }
 
+/** The most quads that a stream may give before the reader has used those before them. */
+const FULL_BATCH = 4096;
+
 /** Reads an RDF/JS stream in batches, and passes its error on. */
 export async function* readStream(stream: RDF.Stream): AsyncIterable<RDF.Quad[]> {
+  // The streams of Node.js have these methods. RDF/JS doesn't ask for them.
+  const { pause, resume, destroy } = stream as { pause?: () => void; resume?: () => void; destroy?: () => void };
   let batch: RDF.Quad[] = [];
   let ended = false;
   let failure: { error: unknown } | undefined;
@@ -96,18 +99,25 @@ export async function* readStream(stream: RDF.Stream): AsyncIterable<RDF.Quad[]>
   stream.on('data', (quad: RDF.Quad) => {
     batch.push(quad);
     if (batch.length === 1) signal();
+    if (batch.length === FULL_BATCH) pause?.call(stream);
   });
-  for (;;) {
-    if (batch.length > 0) {
-      const full = batch;
-      batch = [];
-      yield full;
+  try {
+    for (;;) {
+      if (batch.length > 0) {
+        const full = batch;
+        batch = [];
+        yield full;
+        if (full.length >= FULL_BATCH) resume?.call(stream);
+      }
+      if (failure) throw failure.error;
+      if (ended && batch.length === 0) return;
+      if (batch.length === 0) await new Promise<void>((resolve) => {
+        wake = resolve;
+      });
     }
-    if (failure) throw failure.error;
-    if (ended && batch.length === 0) return;
-    if (batch.length === 0) await new Promise<void>((resolve) => {
-      wake = resolve;
-    });
+  } finally {
+    // The reader has enough, so the stream needn't produce the rest.
+    if (!ended && !failure) destroy?.call(stream);
   }
 }
 
