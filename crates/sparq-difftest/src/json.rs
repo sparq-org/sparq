@@ -113,7 +113,7 @@ pub fn parse_results_value(root: &Value) -> Result<QueryResults, ParseError> {
     Ok(QueryResults::Solutions { vars, solutions })
 }
 
-/// Parse one RDF-term binding cell (`{type, value, datatype?, xml:lang?}`, or a nested `triple`).
+/// Parse one RDF-term binding cell (`{type, value, datatype?, xml:lang?, its:dir?}`, or a nested `triple`).
 pub fn parse_term(cell: &Value) -> Result<Term, ParseError> {
     let ty = cell
         .get("type")
@@ -122,7 +122,9 @@ pub fn parse_term(cell: &Value) -> Result<Term, ParseError> {
     let metadata = |field: &str| cell.get(field).map(|_| str_field(cell, field)).transpose();
     let lang = metadata("xml:lang")?;
     let explicit_dt = metadata("datatype")?;
-    if !matches!(ty, "literal" | "typed-literal") && (lang.is_some() || explicit_dt.is_some()) {
+    let direction = metadata("its:dir")?;
+    let has_metadata = lang.is_some() || explicit_dt.is_some() || direction.is_some();
+    if !matches!(ty, "literal" | "typed-literal") && has_metadata {
         return err("non-literal has literal metadata");
     }
     match ty {
@@ -147,7 +149,12 @@ pub fn parse_term(cell: &Value) -> Result<Term, ParseError> {
                 oxrdf::Literal::new_language_tagged_literal("", tag)
                     .map_err(|e| ParseError(e.to_string()))?;
             }
-            let lang = lang.map(str::to_string);
+            // The base direction of RDF 1.2 follows the tag, as in Turtle: `en--ltr`.
+            let lang = match (lang, direction) {
+                (Some(tag), Some(dir @ ("ltr" | "rtl"))) => Some(format!("{tag}--{dir}")),
+                (_, Some(_)) => return err("its:dir without a language or a known direction"),
+                (tag, None) => tag.map(str::to_string),
+            };
             // `xml:lang` and `datatype` must agree: a language-tagged literal's datatype is
             // `rdf:langString`, and nothing else may carry that datatype. Reject either contradiction
             // rather than silently fabricate/override a term — masking invalid oracle output would let
@@ -225,6 +232,9 @@ mod tests {
             json!({"type":"literal","value":"a","datatype":"bad IRI"}),
             json!({"type":"uri","value":"relative"}),
             json!({"type":"uri","value":"urn:x","xml:lang":"en"}),
+            json!({"type":"uri","value":"urn:x","its:dir":"ltr"}),
+            json!({"type":"literal","value":"a","its:dir":"ltr"}),
+            json!({"type":"literal","value":"a","xml:lang":"en","its:dir":"up"}),
             json!({"type":"bnode","value":""}),
             json!({"type":"bnode","value":"with space"}),
         ] {
@@ -313,6 +323,22 @@ mod tests {
             r#"{"results":{"bindings":[{"x":{"type":"mystery","value":"?"}}]}}"#
         )
         .is_err());
+    }
+
+    #[test]
+    fn a_base_direction_is_part_of_the_language() {
+        for (extra, tag) in [
+            ("", "en"),
+            (r#","its:dir":"ltr""#, "en--ltr"),
+            (r#","its:dir":"rtl""#, "en--rtl"),
+        ] {
+            let cell = format!(r#"{{"type":"literal","value":"a","xml:lang":"en"{extra}}}"#);
+            let cell = serde_json::from_str(&cell).unwrap();
+            let Term::Literal { lang, .. } = parse_term(&cell).unwrap() else {
+                panic!("not a literal");
+            };
+            assert_eq!(lang.as_deref(), Some(tag));
+        }
     }
 
     #[test]

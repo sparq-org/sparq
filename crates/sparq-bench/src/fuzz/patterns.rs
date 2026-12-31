@@ -24,7 +24,7 @@
 use super::{graphs, Rng};
 
 /// Triples of one query. It bounds the size of the largest cross product: a graph has at most
-/// sixteen subjects, and Jena's worker sends at most 16 MiB.
+/// sixteen subjects, and Jena's worker sends at most 64 MiB.
 const TRIPLES: u8 = 5;
 
 /// The kinds of element that a group can have after its first triples.

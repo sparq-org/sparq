@@ -1088,9 +1088,9 @@ class Wiring(unittest.TestCase):
     def test_replay_commands_reproduce_the_shard(self):
         for name, env, replay in (
             ("differential", {"MODE": "SPARQ_FUZZ_MMAP", "CATEGORY": "path"},
-             "SPARQ_FUZZ_MMAP=1 cargo run -p sparq-bench --release -- fuzz 42 1 path"),
+             "SPARQ_FUZZ_MMAP=1 cargo run -p sparq-bench --features value-join --release -- fuzz 42 1 path"),
             ("differential", {"MODE": "", "CATEGORY": "path"},
-             "cargo run -p sparq-bench --release -- fuzz 42 1 path"),
+             "cargo run -p sparq-bench --features value-join --release -- fuzz 42 1 path"),
             ("differential-update", {},
              "cargo run -p sparq-bench --release -- update-fuzz --seed-start 42 --seed-count 1"),
             ("metamorph", {}, "cargo run -p sparq-metamorph --bin metamorph-driver -- 42 1"),
@@ -1162,7 +1162,7 @@ class Wiring(unittest.TestCase):
             self.assertEqual(done.returncode, 0, done.stderr)
             self.assertEqual(done.stdout.count("::error title="), 2)
             for seed, category in ((42, "bgp"), (43, "ask")):
-                self.assertIn(f"Replay: cargo run -p sparq-bench --release -- fuzz "
+                self.assertIn(f"Replay: cargo run -p sparq-bench --features value-join --release -- fuzz "
                               f"{seed} 1 {category} --jena%0A", done.stdout)
 
 
