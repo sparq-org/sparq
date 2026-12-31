@@ -6376,6 +6376,7 @@ dependencies = [
 name = "sparq-jsonld-registry"
 version = "0.2.0"
 dependencies = [
+ "sha2 0.10.9",
  "sparq-jsonld",
 ]
 
