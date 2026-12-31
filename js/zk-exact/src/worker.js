@@ -59,6 +59,8 @@ const operations = {
     const { issuers, credentials } = JSON.parse(api.issueCredentials(schema, method, seed, documents));
     return { issuers: JSON.parse(issuers), credentials };
   },
+  signStatusList: (api, { issuers, seed, asOf, expires, ...status }) =>
+    api.signStatusList(JSON.stringify(issuers), seed, ...list(status), asOf, expires),
   commitment: (api, seed) => api.holderMultikey(seed),
   statusDigest: (api, status) => api.statusSnapshotDigest(...list(status)),
   pinIssuers: (api, { url, issuers }) => api.pinIssuers(url, JSON.stringify(issuers)),

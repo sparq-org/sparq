@@ -94,8 +94,8 @@ node crates/sparq-zk-exact-wasm/tests/js/browser.mjs DIR # needs Playwright
   multibase `u` text in `trustList.content`. Use Rust to present against an input
   commitment. JavaScript can verify that presentation.
 - **Signed lists, conditions and pseudonyms.** The template names them in `checks` as
-  `signedStatus`, `conditions` and `pseudonym`. The issuer signs a list in Rust with
-  `Snapshot::sign_registry`, and the holder adds the whole list with `addStatusSnapshot`.
+  `signedStatus`, `conditions` and `pseudonym`. The issuer signs a list with
+  `signStatusList`, and the holder adds the whole list with `addStatusSnapshot`.
   By default the holder refuses conditions and pseudonyms. The last argument of `present`
   allows them: `{ allowConditions: true, chooseUse: (domain, label, uses) => index }`.
   For pseudonyms the verifier passes `acceptPseudonym(challenge, from, until, pseudonym)`

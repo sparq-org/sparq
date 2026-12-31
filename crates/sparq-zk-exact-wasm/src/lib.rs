@@ -25,7 +25,7 @@ use zeroize::Zeroizing;
 mod issuer;
 pub mod wire;
 
-pub use issuer::issue_credentials;
+pub use issuer::{issue_credentials, sign_status_list};
 
 type Result<T> = std::result::Result<T, Error>;
 type JsResult<T> = std::result::Result<T, JsError>;

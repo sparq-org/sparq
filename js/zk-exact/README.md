@@ -107,10 +107,10 @@ content security policy needs `'wasm-unsafe-eval'` in `script-src` and its own o
 
 The verifier does not learn that the holder left a credential out: the proof covers the credentials
 that the holder chose. JavaScript keeps copies of seeds and credentials in memory. To answer a
-request with an input commitment, or to sign a status list, use
-[Rust](../../crates/sparq-zk-exact/README.md). Requests and answers are the same bytes in both, and
-the [skill](../../skills/zk-answers/SKILL.md#post-quantum-answers-in-javascript) lists the queries
-and formats.
+request with an input commitment, use [Rust](../../crates/sparq-zk-exact/README.md). Requests and
+answers are the same bytes in both, and the
+[skill](../../skills/zk-answers/SKILL.md#post-quantum-answers-in-javascript) lists the queries and
+formats.
 
 ## License
 

@@ -3,7 +3,7 @@ import { parties } from './api.js';
 
 export { ZkExactError } from './engine.js';
 export { openQueryRecord, openReplayStore } from './node-stores.js';
-export const { openVerifier, openHolder, issue } = parties((receive, fail) => {
+export const { openVerifier, openHolder, issue, signStatusList } = parties((receive, fail) => {
   const worker = new Worker(new URL('./node-worker.js', import.meta.url));
   worker.on('message', receive);
   worker.on('error', fail);

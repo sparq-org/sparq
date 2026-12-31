@@ -588,8 +588,10 @@ builds. Build it from source with `npm run build` in `js/zk-exact`.
 - To limit what repeated queries reveal, use `openHolder({ record: await openQueryRecord(name) })`
   and pass `maxQueries`, the most different queries that each credential answers, whoever asks. A
   query counts from before the proof. This rule binds only the holder's own software.
-- `issue({ schema, method, seed, documents })` signs documents. Only `domain`, `query`, `until`,
-  `maxResults` and `issuers` or `trustList` are required in a template.
+- `issue({ schema, method, seed, documents })` signs documents. `signStatusList({ issuers, seed, url,
+  purposes, list, bits, asOf, expires })` returns a summary for `checks.signedStatus`.
+- Only `domain`, `query`, `until`, `maxResults` and `issuers` or `trustList` are required in a
+  template.
 
 The package uses the bindings of the unpublished
 [`sparq-zk-exact-wasm`](../../crates/sparq-zk-exact-wasm/README.md) crate. Call them directly only
@@ -631,6 +633,10 @@ if you need another worker or clock:
   root with the types `cred:VerifiableCredential` and `DrivingLicence`. Parse the result for
   `issuers` and `credentials`. Every call starts a new registry, so sign all documents of a
   registry together. `minRegistry` counts them.
+- `signStatusList(issuers, seed, url, purposes, list, bits, asOf, expires)` returns the text for
+  `signedStatus.lists[].summary`. It takes the issuer's own `issuers` and seed, one purpose and at
+  least 131072 entries. Sign again before `expires`. See
+  [signed status](references/exact-status.md).
 - `Refused` is the holder's only error for a request. Keep verifier diagnostics local.
 
 ### General exact queries

@@ -1,11 +1,11 @@
 //! An issuer for tests, demonstrations and applications that sign their own data.
-use crate::{thrown, wire, JsResult, Result};
+use crate::{second, snapshot, thrown, wire, JsResult, Result};
 use sha2::{Digest as _, Sha256};
 use sparq_merkle_suite::columns::{
     registry::{self, Registry, SigningKey},
     ProofTimes,
 };
-use sparq_zk_exact::{Error, Issuer, IssuerKey};
+use sparq_zk_exact::{Error, Issuer, IssuerKey, Snapshot};
 use wasm_bindgen::prelude::*;
 use zeroize::Zeroizing;
 
@@ -85,6 +85,41 @@ fn issue(schema: &str, method: &str, seed: &[u8], documents: &[String]) -> Resul
     Ok(serde_json::json!({ "issuers": issuers, "credentials": credentials }).to_string())
 }
 
+/// Sign a summary of a decoded status list, which verifiers name in `checks.signedStatus`.
+///
+/// `issuers` holds the one issuer that signs, as [`issue_credentials`] returned it, and `seed` is the
+/// seed of its credentials. The list has one purpose and at least 131072 entries. `as_of` and
+/// `expires` are whole UTC seconds, and the summary no longer counts in the second `expires`.
+#[wasm_bindgen(js_name = signStatusList)]
+#[allow(clippy::too_many_arguments)]
+pub fn sign_status_list(
+    issuers: &str,
+    seed: Vec<u8>,
+    url: &str,
+    purposes: Vec<String>,
+    list: &[u8],
+    bits: u32,
+    #[wasm_bindgen(js_name = asOf)] as_of: f64,
+    expires: f64,
+) -> JsResult<String> {
+    let seed = Zeroizing::new(seed);
+    snapshot(url, &purposes, list, bits)
+        .and_then(|list| sign_list(issuers, &seed, &list, as_of, expires))
+        .map_err(thrown)
+}
+
+fn sign_list(issuers: &str, seed: &[u8], list: &Snapshot, from: f64, until: f64) -> Result<String> {
+    let issuers = wire::decode_issuers(issuers)?;
+    let [issuer] = &issuers[..] else {
+        return Err(Error::Issuer);
+    };
+    let (Some(from), Some(until)) = (second(from), second(until)) else {
+        return Err(Error::Encoding);
+    };
+    let summary = list.sign_registry(issuer, &signing_key(seed)?, from, until)?;
+    String::from_utf8(summary.encode()).map_err(|_| Error::Encoding)
+}
+
 /// A salt is secret and differs between credentials. Whoever knows the seed can sign anything
 /// anyway, so the salt may follow from it.
 fn salt(seed: &[u8], document: &str) -> [u8; 32] {
@@ -99,7 +134,7 @@ fn salt(seed: &[u8], document: &str) -> [u8; 32] {
 mod tests {
     use super::*;
     use serde_json::Value;
-    use sparq_zk_exact::Imported;
+    use sparq_zk_exact::{Imported, SignedSnapshot};
 
     const SEED: [u8; 32] = [5; 32];
 
@@ -185,5 +220,44 @@ mod tests {
         assert_eq!(call(&SEED, &[a.clone(), a.clone()]), Err(Error::Credential));
         let other = document("b", "urn:issuer:2");
         assert_eq!(call(&SEED, &[a, other]), Err(Error::Issuer));
+    }
+    #[test]
+    fn an_issuer_signs_its_status_list() {
+        let issuers = |seed: &[u8], name: &str| {
+            let issued = call(seed, &[document("a", name)]).unwrap();
+            let issued: Value = serde_json::from_str(&issued).unwrap();
+            issued["issuers"].as_str().unwrap().to_owned()
+        };
+        let list = |purposes: &[&str], bits: u32| {
+            let purposes: Vec<_> = purposes.iter().map(|p| p.to_string()).collect();
+            snapshot("https://list.example/1", &purposes, &[0; 1 << 14], bits).unwrap()
+        };
+        let (mine, revoked) = (issuers(&SEED, "urn:issuer"), list(&["revocation"], 1 << 17));
+        let summary = sign_list(&mine, &SEED, &revoked, 5.0, 9.0).unwrap();
+        let read = |issuers: &str| {
+            let issuers = wire::decode_issuers(issuers).unwrap();
+            SignedSnapshot::read(&issuers[0], summary.as_bytes())
+        };
+        let issuer = &wire::decode_issuers(&mine).unwrap()[0];
+        let native = revoked.sign_registry(issuer, &signing_key(&SEED).unwrap(), 5, 9);
+        assert_eq!(read(&mine), native);
+        assert!(read(&issuers(&[6; 32], "urn:issuer")).is_err());
+
+        let refuses = |issuers: &str, seed: &[u8], list: &Snapshot, from, until, error| {
+            assert_eq!(sign_list(issuers, seed, list, from, until), Err(error));
+        };
+        refuses(&mine, &[6; 32], &revoked, 5.0, 9.0, Error::Issuer);
+        refuses(&mine, &SEED[1..], &revoked, 5.0, 9.0, Error::Encoding);
+        refuses(&mine, &SEED, &revoked, 5.5, 9.0, Error::Encoding);
+        refuses(&mine, &SEED, &revoked, 5.0, f64::INFINITY, Error::Encoding);
+        refuses(&mine, &SEED, &revoked, 9.0, 9.0, Error::Credential);
+        let short = list(&["revocation"], (1 << 17) - 1);
+        refuses(&mine, &SEED, &short, 5.0, 9.0, Error::Credential);
+        let both = list(&["revocation", "suspension"], 1 << 17);
+        refuses(&mine, &SEED, &both, 5.0, 9.0, Error::Credential);
+        let one: Vec<Value> = serde_json::from_str(&mine).unwrap();
+        let other: Vec<Value> = serde_json::from_str(&issuers(&SEED, "urn:issuer:2")).unwrap();
+        let two = serde_json::to_string(&[one, other].concat()).unwrap();
+        refuses(&two, &SEED, &revoked, 5.0, 9.0, Error::Issuer);
     }
 }

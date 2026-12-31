@@ -110,16 +110,18 @@ export function parties(spawn) {
       throw error;
     }
   };
+  const once = (op) => async (input) => {
+    const engine = new Engine(spawn);
+    try {
+      return await engine.call(op, input);
+    } finally {
+      engine.close();
+    }
+  };
   return {
     openVerifier: (options) => open(verifier, options),
     openHolder: (options) => open(holder, options),
-    async issue(input) {
-      const engine = new Engine(spawn);
-      try {
-        return await engine.call('issue', input);
-      } finally {
-        engine.close();
-      }
-    },
+    issue: once('issue'),
+    signStatusList: once('signStatusList'),
   };
 }

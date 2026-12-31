@@ -3,7 +3,13 @@ import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { after, before, describe, test } from 'node:test';
-import { issue, openHolder, openReplayStore, openVerifier } from '../src/node.js';
+import {
+  issue,
+  openHolder,
+  openReplayStore,
+  openVerifier,
+  signStatusList,
+} from '../src/node.js';
 import { BIRTH_DATE, IS_ADULT, ORIGIN, STATUS_URL, licence, now, seed } from './licence.js';
 
 const refused = { name: 'ZkExactError', code: 'Refused' };
@@ -14,6 +20,7 @@ const statusList = {
   list: new Uint8Array([0b0100_0000, 0]),
   bits: 9,
 };
+const issuerSeed = seed();
 const directory = mkdtempSync(join(tmpdir(), 'zk-exact-'));
 let store, verifier, holder, issuers, adult, child, bound, revoked;
 
@@ -25,7 +32,7 @@ before(async () => {
   const issued = await issue({
     schema: 'LICENCE3',
     method: 'urn:key:1',
-    seed: seed(),
+    seed: issuerSeed,
     documents: [
       licence('adult', '1990-01-01'),
       licence('child', '2020-01-01'),
@@ -259,6 +266,29 @@ describe('further checks', () => {
         present(request, { ...mine, credentials: [bound], statusLists: [] }),
         refused,
       ),
+    ]);
+    assert.deepEqual(await verifier.verify(request, presentation), { answer: true });
+  });
+
+  test('a verifier can rely on a status list that the issuer signed', async () => {
+    const long = { ...statusList, list: new Uint8Array(1 << 14), bits: 1 << 17 };
+    long.list.set(statusList.list);
+    const signing = { ...long, issuers, seed: issuerSeed, asOf: now(), expires: now() + 700 };
+    const summary = await signStatusList(signing);
+    await assert.rejects(signStatusList({ ...signing, seed: seed() }), { code: 'Issuer' });
+    await assert.rejects(signStatusList({ ...signing, ...statusList }), { code: 'Credential' });
+
+    const checks = { signedStatus: { maxAgeSeconds: 650, lists: [{ issuer: 0, summary }] } };
+    const request = await ask({ checks });
+    const forged = summary.replace(/"asOf":(\d+)/, (_, second) => `"asOf":${second - 1}`);
+    assert.notEqual(forged, summary);
+    checks.signedStatus.lists[0].summary = forged;
+    await assert.rejects(ask({ checks }), { code: 'Issuer' });
+
+    const mine = { statusLists: [long], releaseAt: now() + 12 };
+    const [presentation] = await Promise.all([
+      present(request, { ...mine, credentials: [bound] }),
+      assert.rejects(present(request, { ...mine, credentials: [revoked] }), refused),
     ]);
     assert.deepEqual(await verifier.verify(request, presentation), { answer: true });
   });

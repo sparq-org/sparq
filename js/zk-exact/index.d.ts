@@ -277,3 +277,12 @@ export function issue(input: {
   seed: Uint8Array;
   documents: string[];
 }): Promise<{ issuers: Issuer[]; credentials: Credential[] }>;
+
+/**
+ * Sign a summary of a status list for `checks.signedStatus`. `issuers` and `seed` are those of
+ * `issue`. The list has one purpose and at least 131072 entries. `asOf` is the second for which it
+ * holds, and `expires` the first second in which it no longer counts.
+ */
+export function signStatusList(
+  input: StatusList & { issuers: Issuer[]; seed: Uint8Array; asOf: number; expires: number },
+): Promise<string>;
