@@ -1,15 +1,14 @@
 {
  "pr": 8196,
- "sha": "5b42dbb174b38cbe1007f716b37a858a3e55430d",
+ "sha": "5067a3cc9e21d12f09369037827edd7880291a0d",
  "title": "perf(hdt): give each term its number once when saving a file",
  "message": "",
  "thread": "cmsg_01SxfworQBfyevnJT75QXMSGNDRnoou2gtdF51g3ZaPv6U",
  "joined": "2026-12-31T01:37:46.794990+00:00",
- "hold_from": "2026-12-31T14:06:20.424447+00:00",
+ "hold_from": "2026-12-31T23:46:20.694545+00:00",
  "reruns": 0,
  "built_with": "",
  "fixes_main": "",
- "note": "head moved, get the new head reviewed and add it again",
- "side_check_ok": "",
- "state": "stuck"
+ "note": "",
+ "side_check_ok": ""
 }
