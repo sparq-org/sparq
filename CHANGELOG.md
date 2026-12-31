@@ -326,6 +326,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - **Desktop app:** the preview of the Policy tool refuses `SERVICE`, so a pasted query cannot send data to another server.
 
+- **sparq-reason:** OWL 2 RL in WebAssembly no longer stops with "unreachable" for an ontology with
+  a list, such as `owl:intersectionOf`, or another rule that needs more than one round. A leftover
+  time measurement asked for a clock that WebAssembly does not have.
 - **sparq-policy:** a request that says nothing about party collections leaves membership in a collection the policy declares
   undecided: a prohibition on that collection applies, and a permission for it does not. `Request::with_party_memberships` with
   no pairs says that the requester is in none. A node of class `odrl:Duty` linked as a rule is refused.
