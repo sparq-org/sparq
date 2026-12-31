@@ -350,6 +350,12 @@ algebra-rewrite = []
 # OPT-IN and OFF by default: when off, zero of this code compiles and the
 # conjunctive path is byte-identical. No new dependencies, no `unsafe`.
 value-join = []
+# SEP-0002 of the SPARQL community group: `+`, `-`, `*` and `/` with dates, times and durations,
+# `YEAR` to `TZ` for dates and times, `ADJUST`, and casts to times and durations, all as XPath
+# defines them, and SUM and AVG of durations. SPARQL 1.1 lets an engine add operators (§17.3.1),
+# so this replaces only errors.
+# OFF by default: another engine, or a proof about SPARQL 1.1, still sees the error.
+sep-0002 = ["spargebra/sep-0002"]
 # [GPT-5.6] (sq-lsp7k.3.1) Programmatic full-path enumeration over one predicate.
 # OFF by default and dependency-free; surface parsing is handled by a later bead.
 paths = []
@@ -485,7 +491,8 @@ rayon.workspace = true
 # `algebra-rewrite` pass. `spargebra` is already a normal dependency (above), so this adds
 # ZERO new crate to the lock/graph; it only makes the type visible to the integration-test
 # crate. Normal library code never uses this entry.
-# Exercise a parser-only function (ADJUST) in scalar program fallback tests.
+# Exercise a function that only the parser knows (ADJUST without this crate's `sep-0002`) in
+# scalar program fallback tests.
 spargebra = { workspace = true, features = ["sep-0002"] }
 # The cs-planner q-error gate builds its characteristic-set tables through the
 # dict-id accessor (dev-only; the library never depends on introspection).

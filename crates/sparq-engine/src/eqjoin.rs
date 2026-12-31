@@ -725,6 +725,9 @@ fn literal_key(id: Id, value: &str, datatype: &str, lang: Option<&str>) -> JKey 
     if datatype == xsd::STRING.as_str() {
         return JKey::Term(id);
     }
+    if let Some(time) = OtherTime::of_lit(value, datatype) {
+        return JKey::Temporal(FxBuildHasher.hash_one(time.equality_key()));
+    }
     if datatype == xsd::DECIMAL.as_str() {
         return sparq_core::numeric_literal_f64(value, datatype).map_or(JKey::Hard, numeric_key);
     }

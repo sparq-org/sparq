@@ -11,6 +11,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **sparq-engine, sparq-cli, sparq-server, sparq-py:** dates, times and durations as the SPARQL
+  community group proposes them in SEP-0002. `+`, `-`, `*` and `/` work with them, by the rules
+  of XPath: `?end - ?start` is an `xsd:dayTimeDuration`. `YEAR`, `MONTH`, `DAY`, `TIMEZONE` and
+  `TZ` take an `xsd:date`, and `HOURS`, `MINUTES`, `SECONDS`, `TIMEZONE` and `TZ` an `xsd:time`.
+  `SUM` and `AVG` add up durations. New are `ADJUST`, which changes the time zone, and casts to
+  `xsd:time`, `xsd:duration`, `xsd:dayTimeDuration` and `xsd:yearMonthDuration`. In the library
+  this is the opt-in feature `sep-0002`. Before, all of this was an error.
+
 - **OWL 2 EL, QL and RL membership** on the full structural model in `sparq-reason-dl`.
   `owl2dl::check_profiles` combines the OWL 2 DL report with the profile grammars and
   EL property chain restrictions. It reports violations with source triple indices,
@@ -313,6 +321,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   no pairs says that the requester is in none. A node of class `odrl:Duty` linked as a rule is refused.
 
 - **sparq-engine:** `MIN` and `MAX` over very long values stop at the query's deadline.
+
+- **sparq-engine (`window-functions`):** `SUM` and `AVG` over a window give the same answers as the plain aggregates. They added
+  everything as `xsd:double`, so decimals and integers above 2^53 were not exact, and the string `"5"` counted as a number. A value
+  that is no number now leaves the frame without an answer. A running total no longer adds all earlier rows again for each row.
+
+- **sparq-engine:** durations, `xsd:time` and the Gregorian datatypes such as `xsd:gYear` compare by value in filters, joins,
+  `ORDER BY`, `MIN` and `MAX`. They compared by their text, so `"PT60M"^^xsd:duration` was not equal to `"PT1H"^^xsd:duration`
+  and came after it. Two values without an order, such as `P1M` and `P30D`, are now an error in `<`.
 
 - **sparq-lws-core (`odrl-authz`):** an attached policy that prohibits reading a document also closes its old versions and its
   trashed copy.
