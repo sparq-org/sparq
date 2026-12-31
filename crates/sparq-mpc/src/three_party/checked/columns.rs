@@ -65,17 +65,15 @@ impl Columns {
                     board.tape.read(w.parts[id]),
                     board.tape.read(w.parts[next(id)]),
                 );
-                for (j, total) in sums.iter_mut().enumerate() {
-                    let a = &fact.values.a[j * n..][..n];
-                    let b = &fact.values.b[j * n..][..n];
-                    let value = x
-                        .par_chunks(CHUNK)
-                        .zip(y.par_chunks(CHUNK))
-                        .zip(a.par_chunks(CHUNK).zip(b.par_chunks(CHUNK)))
-                        .map(|((x, y), (a, b))| cross_sum(x, y, a, b))
-                        .reduce(|| 0, add);
-                    *total = add(*total, value);
-                }
+                accumulate(
+                    &mut sums,
+                    x,
+                    y,
+                    &fact.values.a,
+                    &fact.values.b,
+                    n,
+                    party.parallel_columns,
+                );
             }
         }
         Ok((Self { weights }, sums))
@@ -131,5 +129,67 @@ impl Columns {
                 });
             }
         }
+    }
+}
+
+// Each output owns a disjoint column. The same cross products are added
+// modulo P, where addition is associative. Only public dimensions choose
+// the split. The tape, exchanges and subsequent relations stay sequential.
+fn accumulate(
+    sums: &mut [u64],
+    x: &[u64],
+    y: &[u64],
+    left: &[u64],
+    right: &[u64],
+    n: usize,
+    parallel: bool,
+) {
+    if parallel && sums.len() >= rayon::current_num_threads().max(2) {
+        sums.par_iter_mut().enumerate().for_each(|(j, total)| {
+            let range = j * n..(j + 1) * n;
+            *total = add(*total, cross_sum(x, y, &left[range.clone()], &right[range]));
+        });
+    } else {
+        for (j, total) in sums.iter_mut().enumerate() {
+            let a = &left[j * n..][..n];
+            let b = &right[j * n..][..n];
+            let value = x
+                .par_chunks(CHUNK)
+                .zip(y.par_chunks(CHUNK))
+                .zip(a.par_chunks(CHUNK).zip(b.par_chunks(CHUNK)))
+                .map(|((x, y), (a, b))| cross_sum(x, y, a, b))
+                .reduce(|| 0, add);
+            *total = add(*total, value);
+        }
+    }
+}
+
+#[test]
+fn column_schedules_agree_across_chunk_and_worker_boundaries() {
+    use super::super::math::P;
+
+    for workers in [1, 4] {
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(workers)
+            .build()
+            .unwrap();
+        pool.install(|| {
+            for count in [1, 3, 4, 7] {
+                for n in [CHUNK - 1, CHUNK, CHUNK + 1] {
+                    let words = |len: usize, step: u64| {
+                        (0..len)
+                            .map(|i| P - 1 - i as u64 * step)
+                            .collect::<Vec<_>>()
+                    };
+                    let (x, y) = (words(n, 3), words(n, 5));
+                    let (a, b) = (words(n * count, 7), words(n * count, 11));
+                    let mut expected = words(count, 13);
+                    let mut actual = expected.clone();
+                    accumulate(&mut expected, &x, &y, &a, &b, n, false);
+                    accumulate(&mut actual, &x, &y, &a, &b, n, true);
+                    assert_eq!(actual, expected);
+                }
+            }
+        });
     }
 }

@@ -112,6 +112,23 @@ use crate::partial::MpcError;
 /// Runs a plan with every holder and party as a thread of this process. Returns the outcome at each
 /// party.
 pub fn run_in_process(plan: &Plan, holders: &[HolderRows]) -> Result<[Outcome; 3], MpcError> {
+    run_local(plan, holders, false)
+}
+
+/// Like [run_in_process], opting each party into [Party::with_parallel_columns].
+/// Only affects local scheduling for checked plans with reshared column weights.
+pub fn run_in_process_with_parallel_columns(
+    plan: &Plan,
+    holders: &[HolderRows],
+) -> Result<[Outcome; 3], MpcError> {
+    run_local(plan, holders, true)
+}
+
+fn run_local(
+    plan: &Plan,
+    holders: &[HolderRows],
+    parallel_columns: bool,
+) -> Result<[Outcome; 3], MpcError> {
     if holders.len() != plan.holders() {
         return Err(MpcError::Protocol(
             "the plan has another number of holders".into(),
@@ -147,6 +164,9 @@ pub fn run_in_process(plan: &Plan, holders: &[HolderRows]) -> Result<[Outcome; 3
             .map(|(id, ((next, previous), mut links))| {
                 scope.spawn(move || {
                     let mut party = Party::connect(id, next, previous, digest)?;
+                    if parallel_columns {
+                        party = party.with_parallel_columns();
+                    }
                     run(&mut party, plan, &mut links)
                 })
             })

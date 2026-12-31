@@ -704,11 +704,52 @@ fn extended_aggregates_and_presence_match_the_dataset() {
         format!("(0 != COUNT(*) AS ?ok) WHERE {{ {FACT} FILTER EXISTS {{ ?p :stop :yes }} }}"),
         format!("(SUM(?v) AS ?s) WHERE {{ {FACT} FILTER(EXISTS {{ ?p :stop :yes }} = false) }}"),
         format!("(SUM(?v) AS ?s) WHERE {{ {FACT} FILTER(true != NOT EXISTS {{ GRAPH ?b {{ ?p :stop :yes }} }}) }}"),
-        format!("DISTINCT ?g WHERE {{ GRAPH ?a {{ ?p :pay ?v BIND(:g0 AS ?g) }} FILTER EXISTS {{ ?p :stop :yes }} }} GROUP BY ?g HAVING(COUNT(*) != 0)"),
+        "DISTINCT ?g WHERE { GRAPH ?a { ?p :pay ?v BIND(:g0 AS ?g) } FILTER EXISTS { ?p :stop :yes } } GROUP BY ?g HAVING(COUNT(*) != 0)".to_owned(),
     ].iter().enumerate() {
         let text = format!("{PREFIX}SELECT {select}");
         assert!(SumQuery::parse(&text).is_err(), "{text}");
         let query = SumQuery::parse_extended(&text).unwrap();
         compare_query(query, &text, &data(), i as u8).unwrap();
+    }
+}
+
+#[test]
+fn extended_preserves_legacy_plan_bytes() {
+    for body in [
+        format!("{FACT} FILTER EXISTS {{ ?p :stop :yes }}"),
+        format!("{FACT} FILTER NOT EXISTS {{ ?p :stop :yes }}"),
+        format!("{FACT} {REGISTER}"),
+    ] {
+        let text = sum(&body);
+        let legacy = SumQuery::parse(&text).unwrap();
+        let extended = SumQuery::parse_extended(&text).unwrap();
+        let limits = limits(&legacy, 2);
+        let a = legacy.plan(&limits, [77; 32]).unwrap();
+        let b = extended.plan(&limits, [77; 32]).unwrap();
+        for (a, b) in [
+            (a.clone(), b.clone()),
+            (a.with_checks().unwrap(), b.with_checks().unwrap()),
+        ] {
+            assert_eq!(a.to_text(), b.to_text());
+            assert_eq!(a.digest(), b.digest());
+        }
+    }
+}
+
+#[test]
+fn extended_presence_truth_table_matches_the_dataset() {
+    let mut seed = 40;
+    for prefix in ["", "NOT "] {
+        for op in ["=", "!="] {
+            for flag in [true, false] {
+                let test = format!("{prefix}EXISTS {{ ?p :stop :yes }}");
+                for expr in [format!("{test} {op} {flag}"), format!("{flag} {op} {test}")] {
+                    let text = sum(&format!("{FACT} FILTER(?v > 0 && ({expr}))"));
+                    let query = SumQuery::parse_extended(&text).unwrap();
+                    compare_query(query, &text, &data(), seed).unwrap();
+                    seed += 1;
+                }
+            }
+        }
     }
 }
