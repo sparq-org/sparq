@@ -528,7 +528,8 @@ only runs on `main`: dispatch on `main` and let the run wait its turn.
 A pull request therefore no longer shows what only those suites catch: a crate change that
 breaks the receipt verifier, `proof-methods` or a JavaScript package it feeds, the Solid
 conformance scores, and the Windows, mapped and owned storage backings. Dispatch the suite on
-the branch when a change is likely to affect one.
+the branch when a change is likely to affect one. The `lint` job of `ci-main.yml` also compiles the
+released programs for Windows, on Linux, so that a tag is not the first to do it.
 
 **When main is red.** Branch protection requires only `ci-fast`. The full suites run after merging,
 so main can go red after a merge that passed every pre-merge check. The immediate alert and
