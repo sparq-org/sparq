@@ -15,6 +15,13 @@ for (const bound of [false, true]) {
     assert.equal(credential.require_cryptographic_holder_binding, bound);
     assert.equal(credential.format, 'sparql_answer');
     assert.equal(credential.multiple, false);
+    assert.equal(fields.get('response_type'), 'vp_token');
+    assert.equal(fields.get('response_mode'), 'direct_post');
+    assert.equal(fields.get('response_uri'), uri);
+    assert.equal(fields.get('state'), 'session');
+    assert.deepEqual(JSON.parse(fields.get('client_metadata')), {
+      vp_formats_supported: { sparql_answer: { proofMethods: [method] } },
+    });
     assert.equal(fields.get('nonce'), 'uABC');
     assert.equal(fields.get('client_id'), 'shop');
     assert.equal(Object.hasOwn(credential.meta.request, 'challenge'), false);
