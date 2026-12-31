@@ -94,7 +94,7 @@ class DeploymentTests(unittest.TestCase):
                 self.assertIn(f'if and (ne .Values.sparqServer.{field} nil) '
                               f'(ne (toString .Values.sparqServer.{field}) "")', template)
                 self.assertIn(f'name: SPARQ_{env}\n              value: '
-                              f'{{{{ .Values.sparqServer.{field} | quote }}}}', template)
+                              f'{{{{ include "sparq.wholeNumber" .Values.sparqServer.{field} | quote }}}}', template)
 
     def test_yaml_names_are_strings(self):
         for path in (CHART / "templates").iterdir():

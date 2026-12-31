@@ -37,6 +37,11 @@ If release name contains chart name it will be used as a full name.
 {{- $name | trunc 63 | trimAll "-" -}}
 {{- end }}
 
+{{/* Helm reads the numbers of a values file as floats. Print large whole ones without an exponent. */}}
+{{- define "sparq.wholeNumber" -}}
+{{- if and (kindIs "float64" .) (eq (toString (floor .)) (toString .)) }}{{ printf "%.0f" . }}{{ else }}{{ . }}{{ end }}
+{{- end }}
+
 {{/*
 Create chart label value (chart name + version, sanitised).
 */}}

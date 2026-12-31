@@ -116,15 +116,15 @@ spec:
             {{- end }}
             {{- if and (ne .Values.sparqServer.maxBodyBytes nil) (ne (toString .Values.sparqServer.maxBodyBytes) "") }}
             - name: SPARQ_MAX_BODY_BYTES
-              value: {{ .Values.sparqServer.maxBodyBytes | quote }}
+              value: {{ include "sparq.wholeNumber" .Values.sparqServer.maxBodyBytes | quote }}
             {{- end }}
             {{- if and (ne .Values.sparqServer.maxConcurrent nil) (ne (toString .Values.sparqServer.maxConcurrent) "") }}
             - name: SPARQ_MAX_CONCURRENT
-              value: {{ .Values.sparqServer.maxConcurrent | quote }}
+              value: {{ include "sparq.wholeNumber" .Values.sparqServer.maxConcurrent | quote }}
             {{- end }}
             {{- if and (ne .Values.sparqServer.queryTimeout nil) (ne (toString .Values.sparqServer.queryTimeout) "") }}
             - name: SPARQ_QUERY_TIMEOUT
-              value: {{ .Values.sparqServer.queryTimeout | quote }}
+              value: {{ include "sparq.wholeNumber" .Values.sparqServer.queryTimeout | quote }}
             {{- end }}
             {{- if .Values.sparqServer.serviceAllow }}
             - name: SPARQ_SERVICE_ALLOW
