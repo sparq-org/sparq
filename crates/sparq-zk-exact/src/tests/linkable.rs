@@ -423,7 +423,15 @@ fn linkability_and_conditions_require_separate_permissions() {
 
 #[test]
 fn fixed_five_linkable_slots() {
-    let key = SigningKey::ed25519([7; 32]);
+    check_five_slots(SigningKey::ed25519([7; 32]));
+}
+
+#[test]
+fn fixed_five_linkable_slots_ml_dsa44() {
+    check_five_slots(SigningKey::ml_dsa44([7; 32]));
+}
+
+fn check_five_slots(key: SigningKey) {
     let mut r = template(&key);
     r.min_credentials = 5;
     r.max_credentials = 5;
