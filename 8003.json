@@ -5,15 +5,15 @@
  "message": "",
  "thread": "cmsg_01SxfworQBfyevnJT75QXMSG71WpuZrJZ52kpFLFf7DRoX",
  "joined": "2026-12-30T01:36:58.336576+00:00",
- "hold_from": "2026-12-31T14:06:20.424447+00:00",
- "reruns": 2,
+ "hold_from": "2026-12-31T16:38:46.210786+00:00",
+ "reruns": 3,
  "built_with": "",
  "fixes_main": "",
- "note": "NOT MERGED #8003: could not verify the PR: Command '['gh', 'api', 'repos/sparq-org/sparq/pulls/8003/ccr/review_threads?per_page=100&page=1']' returned non-zero exit status 1. gh: Not Found (HTTP 404)",
+ "note": "main changed one of its crates, so ci-fast was started again.",
  "side_check_ok": "",
- "state": "stuck",
+ "state": "waiting",
  "requested": [
   52655931790,
-  2
+  3
  ]
 }
