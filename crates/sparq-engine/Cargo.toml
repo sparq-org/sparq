@@ -352,7 +352,8 @@ algebra-rewrite = []
 value-join = []
 # SEP-0002 of the SPARQL community group: `+`, `-`, `*` and `/` with dates, times and durations,
 # `YEAR` to `TZ` for dates and times, `ADJUST`, and casts to times and durations, all as XPath
-# defines them. SPARQL 1.1 lets an engine add operators (§17.3.1), so this replaces only errors.
+# defines them, and SUM and AVG of durations. SPARQL 1.1 lets an engine add operators (§17.3.1),
+# so this replaces only errors.
 # OFF by default: another engine, or a proof about SPARQL 1.1, still sees the error.
 sep-0002 = ["spargebra/sep-0002"]
 # [GPT-5.6] (sq-lsp7k.3.1) Programmatic full-path enumeration over one predicate.

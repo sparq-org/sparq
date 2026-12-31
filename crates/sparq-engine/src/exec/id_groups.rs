@@ -465,6 +465,21 @@ impl<'a> Terms<'a> {
         })
     }
 
+    /// SUM or AVG of a group whose first member is no number.
+    #[cfg(feature = "sep-0002")]
+    #[cold]
+    fn durations(&self, fold: Fold, members: &[Id], meter: &mut Meter) -> Result<Answer, crate::BudgetExceeded> {
+        let (mut sum, mut count) = (Sum::EMPTY, 0);
+        for &id in members.iter().filter(|&&id| id != NO_ID) {
+            let Some(next) = sum.plus(&self.value(id, meter)?.0, count == 0) else {
+                return Ok(Answer::New(Value::Error));
+            };
+            sum = next;
+            count += 1;
+        }
+        Ok(Answer::New(if fold == Fold::Sum { sum.total() } else { sum.mean(count) }))
+    }
+
     // Keep the borrowed member in the fold so that each step need not copy a whole value.
     #[inline(always)]
     fn member(&self, id: Id) -> Member<'a> {
@@ -671,7 +686,13 @@ impl Work {
                         last = (id, terms.number(id, meter)?);
                     }
                     let next = last.1.and_then(|n| numeric_capacity::binop(sum, n, ArithOp::Add));
-                    let Some(next) = next else { return Ok(Answer::New(Value::Error)) };
+                    let Some(next) = next else {
+                        #[cfg(feature = "sep-0002")]
+                        if count == 0 {
+                            return terms.durations(plan.fold, members, meter);
+                        }
+                        return Ok(Answer::New(Value::Error));
+                    };
                     sum = next;
                     count += 1;
                 }
@@ -764,7 +785,7 @@ pub(super) fn fold_values<'a>(
     let mut seen = WorkSet::new();
     let mut key_bytes = 0usize;
     let mut count = 0;
-    let mut sum = Some(Num::Int(0));
+    let mut sum = Some(Sum::EMPTY);
     let mut best: Option<(Computed, Option<Dec>)> = None;
     let mut text: Option<String> = None;
     // GROUP_CONCAT has no answer once one member has failed or has no string form.
@@ -798,7 +819,7 @@ pub(super) fn fold_values<'a>(
                     let Computed::Value(v) = value else {
                         return None;
                     };
-                    numeric_capacity::binop(sum, as_numeric(&v)?, ArithOp::Add)
+                    sum.plus(&v, count == 1)
                 });
             }
             Fold::Min | Fold::Max => {
@@ -856,10 +877,10 @@ pub(super) fn fold_values<'a>(
     Ok(match plan.fold {
         Fold::Rows => unreachable!("COUNT(*) reads no argument"),
         Fold::Count | Fold::CountDistinct => Answer::New(Value::Num(Num::Int(count.into()))),
-        Fold::Sum => Answer::New(sum.map_or(Value::Error, num_canonical_term)),
+        Fold::Sum => Answer::New(sum.map_or(Value::Error, Sum::total)),
         // AVG looks at COUNT before it looks at the sum, so errors alone still give zero.
         Fold::Avg if count == 0 => average(Num::Int(0), 0),
-        Fold::Avg => sum.map_or(Answer::New(Value::Error), |sum| average(sum, count)),
+        Fold::Avg => Answer::New(sum.map_or(Value::Error, |sum| sum.mean(count.into()))),
         Fold::Min | Fold::Max | Fold::Sample => {
             Answer::New(best.map_or(Value::Unbound, |(v, _)| v.into()))
         }

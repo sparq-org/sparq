@@ -74,7 +74,7 @@ pub(super) fn binop(x: &Value, y: &Value, op: ArithOp) -> Result<Value, String> 
         (Length(l), Length(m), ArithOp::Div) => return Ok(l.ratio(m).map_or(Value::Error, Value::Num)),
         _ => None,
     };
-    Ok(length.and_then(|l| l.literal()).map_or(Value::Error, typed))
+    Ok(length.map_or(Value::Error, |l| l.value()))
 }
 
 pub(super) fn typed((lexical, datatype): Typed) -> Value {
@@ -106,6 +106,14 @@ pub(super) fn operand(v: &Value) -> Option<Operand> {
     };
     let parts = ClockParts::of_lit(l.value(), datatype.as_str())?;
     Some(Operand::Point(clock, decimal(parts.seconds.into(), parts.fraction, false)?, parts.offset))
+}
+
+/// A member of a SUM or AVG that is a duration.
+pub(super) fn duration(v: &Value) -> Option<Length> {
+    match operand(v) {
+        Some(Operand::Length(l)) if !budget::canonical_answers() => Some(l),
+        _ => None,
+    }
 }
 
 /// `whole` and the digits after its decimal point, which count downwards if `negative`.
@@ -189,7 +197,7 @@ impl Length {
         Some(Self { months: self.months.checked_neg()?, seconds, ..self })
     }
 
-    fn plus(self, other: Self) -> Option<Self> {
+    pub(super) fn plus(self, other: Self) -> Option<Self> {
         Some(Self {
             months: self.months.checked_add(other.months)?,
             seconds: self.seconds.checked_add(other.seconds)?,
@@ -218,7 +226,7 @@ impl Length {
         })
     }
 
-    fn over(self, n: Num) -> Option<Self> {
+    pub(super) fn over(self, n: Num) -> Option<Self> {
         self.is_one_number().then_some(())?;
         let Some(divisor) = factor(n)? else {
             return Some(Self { months: 0, seconds: integer(0), ..self });
@@ -251,6 +259,10 @@ impl Length {
         let months = if datatype == xsd::DAY_TIME_DURATION { 0 } else { self.months };
         let seconds = if datatype == xsd::YEAR_MONTH_DURATION { integer(0) } else { self.seconds };
         Self { months, seconds, datatype }.literal()
+    }
+
+    pub(super) fn value(self) -> Value {
+        self.literal().map_or(Value::Error, typed)
     }
 
     /// The canonical form. `None` if the signs differ (`P1M` minus `P1D` is no duration) or the

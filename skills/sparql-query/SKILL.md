@@ -582,8 +582,9 @@ A point of time keeps its time zone. `?end - ?start` is an error if only one of 
 zone. An `xsd:duration` can be added to a point of time or to another duration, which XPath does
 not allow, but not multiplied. `P1M` minus `P1D` is an error, because a duration has one sign.
 `ADJUST` gives its time zone to a value without one, and takes whole minutes up to 14 hours.
-`SUM` and `AVG` take numbers only. `canonical_answers` keeps all of this an error, and so do
-proofs, which follow SPARQL 1.1.
+`SUM` and `AVG` take numbers or durations, but not both in one group: `SUM(?end - ?start)`
+is the total time. Of nothing they are `0`, as without the feature. `canonical_answers` keeps
+all of this an error, and so do proofs, which follow SPARQL 1.1.
 
 Date accessors require typed dateTime operands (or dates and times, as above), and
 calendar/timezone validation is shared with stored comparison caches. Valid `24:00:00`
