@@ -72,6 +72,36 @@ Data conditions, signed status and pseudonyms work as in the hidden method, with
 
 Issue with `columns::registry::issue`, build a `Registry`, sign its root and hand the holder a `Membership`. The holder calls `Imported::import_registry`. Use `StoredRequest::create_pq`, `read_pq`, `present_pq` and `verify_pq`, with `restore_pq` for a verifier that saved its request, or `pq::prove` and `pq::verify` directly. Proofs have one fixed length per shape. They are much larger than Groth16 proofs. Set `max_bytes` to at least `Request::explain().encoded_bytes`; `1 << 20`, the largest presentation, covers every request. Both methods refuse circuits above the same size limit, before expanding any row. Compiled shapes stay in a process-wide cache, keyed by query and parameters and bounded by count and size. A later request of a cached shape is answered faster, so its timing can reveal that the holder handled that query before. Call `pq::forget_keys()` after each request if that matters. Holder and verifier also run on `wasm32-unknown-unknown`, on the calling thread, and derive the same keys as native builds, so proofs cross between them. The host supplies its own `ReleaseClock` and `AcceptOnce`: `UtcClock` needs a system clock and `DirectoryStore` a Unix file system. [`sparq-zk-exact-wasm`](../sparq-zk-exact-wasm/README.md) binds this method to JavaScript, and the private package [`@sparq-org/zk-exact`](../../js/zk-exact/README.md) wraps it for Node and browsers.
 
+### Optional ARM64 library cross-build for Android and iOS
+
+From the workspace root on Linux, use the pinned Rust toolchain with Clang and LLVM 19
+(`clang`, `llvm-ar` and `llvm-readobj` on PATH). This smoke check builds Rust archives
+for both device targets without linking an application.
+
+```sh
+rustup target add aarch64-linux-android aarch64-apple-ios
+CRATE_CC_NO_DEFAULTS=1 TARGET_CC=clang TARGET_AR=llvm-ar \
+  CFLAGS_aarch64_linux_android=--target=aarch64-linux-android21 \
+  CFLAGS_aarch64_apple_ios=--target=arm64-apple-ios13.0 \
+  cargo build --locked --lib -p sparq-zk -p sparq-zk-exact --features blake3/pure \
+    --target aarch64-linux-android --target aarch64-apple-ios --keep-going
+
+for target in aarch64-linux-android aarch64-apple-ios; do
+  echo "$target"
+  llvm-readobj --file-headers "target/$target/debug/libsparq_zk_exact.rlib" |
+    grep -E '^(Format|Arch):' | sort -u
+done
+```
+
+Expect AArch64 ELF for Android and arm64 Mach-O for iOS. Selecting `sparq-zk` alongside
+this crate lets Cargo enable its direct dependency's existing `blake3/pure` feature for
+this invocation. This avoids the NEON C build that needs target headers. Explicit Clang
+targets replace the SDK-dependent defaults for the remaining SHA-2 assembly. Keep those
+flags local to this archive check. They do not establish minimum OS support.
+
+The archives are Rust inputs to a later build. App linking, platform bindings, signing
+and runtime behavior need separate checks with the platform toolchains.
+
 ## Setup and trust model
 
 Upgrade both endpoints to `algebra-bn254-v16`. Regenerate pre-v16 setup, pins and stored requests. Method IDs, signed columns and issuer signatures are unchanged. The statement binds the profile, query, request bounds and full answer. Local validation checks the actual matrices, including the profile coefficient on the answer check.
