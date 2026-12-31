@@ -3,7 +3,7 @@ export class ZkExactError extends Error {
   /**
    * - `Refused`: the holder's only code for a request, whatever the reason.
    * - `Engine`: the proof engine stopped, for example without memory. The next call starts a new one.
-   * - `Busy`: the verifier reached maxPending before sending this call.
+   * - `Busy`: the verifier reached maxPending or the cache is downloading another list.
    * - `Closed`: `close()` was called.
    * - Every other code comes from the engine and is a local diagnosis, such as `Proof`, `Replay`,
    *   `Window` and `Store` of `Verifier.verify`. `message` can say more. Tell the holder only that
@@ -26,6 +26,12 @@ export interface TrustList {
   url: string;
   content: string;
 }
+
+/** One in-memory public issuer list, with a decoded byte budget up to 131072. */
+export function openTrustListCache(options: { maxBytes: number }): {
+  /** Supply a trusted HTTPS URL and multibase u SHA-256 digest of the raw list bytes. */
+  load(url: string, digest: string, signal?: AbortSignal): Promise<TrustList>;
+};
 
 /** The issuers that a request accepts: listed in full or as a pinned list. */
 export type Issuers =

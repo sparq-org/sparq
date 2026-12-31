@@ -24,6 +24,21 @@ try {
   const home = `http://127.0.0.1:${server.address().port}/`;
   await page.goto(home);
 
+  // Intercept the fixture locally. The browser still performs the streaming fetch and digest.
+  let downloads = 0;
+  await page.route('https://list.example/issuers', (route) => {
+    downloads++;
+    return route.fulfill({ body: '[]', headers: { 'Access-Control-Allow-Origin': '*' } });
+  });
+  const lists = await page.evaluate(async () => {
+    const { openTrustListCache } = await import('/src/browser.js');
+    const cache = openTrustListCache({ maxBytes: 2 });
+    const load = () => cache.load('https://list.example/issuers', 'uT1PNoYwrqgwDVLtfmj7L5e0Sq02OEbqHPC8RFhICuUU');
+    return [await load(), await load()];
+  });
+  assert.equal(downloads, 1);
+  assert.deepEqual(lists.map((list) => list.content), ['uW10', 'uW10']);
+
   const first = await page.evaluate(async () => {
     const { issue, openHolder, openQueryRecord, openReplayStore, openVerifier } =
       await import('/src/browser.js');

@@ -65,6 +65,31 @@ const { answer, select } = await verifier.verify(session.request, presentation);
 [`index.d.ts`](index.d.ts) describes every option: pinned issuer lists, holder binding, status
 lists, data conditions and pseudonyms.
 
+### Download public issuer keys once
+
+Use trusted application configuration for **both** the HTTPS URL and digest. Never take them
+from an incoming request. Serve the raw bytes decoded from `verifier.pinIssuers(...).content`
+without reformatting. The pin is the SHA-256 of those bytes in multibase `u` (unpadded base64url
+with a leading `u`). Cross-origin servers must allow the page through CORS.
+
+```js
+import { openTrustListCache } from '@sparq-org/zk-exact';
+
+const cache = openTrustListCache({ maxBytes: 64 * 1024 });
+const trustList = await cache.load(config.url, config.digest, signal);
+const request = await verifier.request({ ...template, trustList });
+```
+
+Use a template without inline issuers. The optional signal is an AbortSignal. Rotate the trusted
+pin when the registry changes. Matching entries have no expiry or automatic freshness check.
+This unaudited helper checks byte integrity only. The existing engine still checks the list.
+
+Each cache keeps one in-memory buffer and allows one download at a time. Another miss rejects
+with `Busy`. A replacement uses a second buffer until the digest matches, so a failed refresh
+keeps the previous entry. Each buffer is bounded by the positive integer `maxBytes` up to the
+engine's 128 KiB ceiling. Fetch chunks, digest work space and returned strings are additional.
+No holder secrets or persistent storage are involved.
+
 ## ✨ Features
 
 - **One worker per party.** Proving does not block the page or the server. `close()` ends the

@@ -581,6 +581,10 @@ builds. Build it from source with `npm run build` in `js/zk-exact`.
   session of the person and send its `carrier`. `verify(request, presentation)` returns `answer`
   and any `select`, `graph`, `conditions` and `pseudonym`, or throws. `openReplayStore(name)` is a
   durable store in SQLite or IndexedDB. Your own store needs one method `accept`.
+- To reuse downloaded public issuer keys, create `openTrustListCache({ maxBytes: 65536 })` once.
+  Pass `await cache.load(url, digest)` as `trustList` instead of inline issuers. Configure the
+  HTTPS URL and multibase `u` SHA-256 pin independently of the request. Rotate the pin for updates.
+  The [cache](../../js/zk-exact/README.md#download-public-issuer-keys-once) retains one list per instance.
 - On a memory-constrained client, `openVerifier({ store, maxPending: 1 })` allows one outstanding
   worker call on that verifier. Excess calls reject locally with `Busy` before posting. Wait for
   capacity before retrying. The optional positive safe integer limits concurrent calls, not bytes.
