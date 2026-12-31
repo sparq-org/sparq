@@ -63,8 +63,9 @@
   "8072": {
    "cargo": false,
    "message": "This updates js-yaml.\n",
-   "note": "",
+   "note": "ci-fast and docs-quality tested a main that is more than a day old, so it was started again",
    "reason": "",
+   "repeated": "2026-12-31T22:57:51.332170+00:00",
    "rules": "b7ba30b841b8dfccbfe33a718e33c7e1c180f5bb5342e6cd3f3c606e6af2f772",
    "sha": "e07b37eb2fcd5c7436167c447ca03a254ea0111f"
   }
