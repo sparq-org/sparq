@@ -1,15 +1,14 @@
 {
  "pr": 8351,
- "sha": "0dbe1589409e9bb5baf41ed3b52cb021efc56a0d",
+ "sha": "3f0640cc2f6337d9a5116208ca558772fb0dbdbe",
  "title": "fix(conformance): let no broken test, input or report count as a pass",
  "message": "",
  "thread": "cmsg_01SxfworQBfyevnJT75QXMSGXpCq5KKW83HUzEep3BL37S",
  "joined": "2026-12-31T04:20:16.985255+00:00",
- "hold_from": "2026-12-31T14:06:20.424447+00:00",
+ "hold_from": "2026-12-31T23:54:37.078751+00:00",
  "reruns": 0,
  "built_with": "",
  "fixes_main": "",
- "note": "head moved, get the new head reviewed and add it again",
- "side_check_ok": "",
- "state": "stuck"
+ "note": "",
+ "side_check_ok": ""
 }
