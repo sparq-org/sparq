@@ -15,7 +15,7 @@
 //!
 //! # Expressibility matrix entries (documented asymmetries per design record §2.2)
 //! - Any intent with `condition ≠ None` → WAC: Unsupported, ACP: Unsupported, ODRL: Native.
-//! - `Audience::Group` without expansion → ACP: Expansion(0), WAC: Native (via agentGroup).
+//! - `Audience::Group` → ACP: Expansion(members), WAC: Native (via agentGroup).
 //!
 //! # File ownership
 //! **Only bead `sq-i6du2.4` edits this file.**
@@ -24,16 +24,19 @@ use rand::SeedableRng;
 use rand::rngs::SmallRng;
 use rand::Rng;
 
+use crate::oracle::evaluate;
 use crate::{
-    AcModel, AccessMode, Audience, CompiledPolicy, Condition, ConstraintComplexity, Decision,
-    Effect, ExpectedDecision, GenParams, IntentRow, QueryClass, QueryFixture, Request, Scope,
-    compile_acp, compile_odrl, compile_wac, oracle_acp, oracle_odrl, oracle_wac,
+    compile_acp, compile_odrl, compile_wac, oracle_odrl, AcModel, AccessMode, Audience,
+    CompiledPolicy, Condition, ConstraintComplexity, Decision, Effect, ExpectedDecision, GenParams,
+    GroupMemberships, IntentRow, QueryClass, QueryFixture, Request, Scope, BENCH_GRANTED_PURPOSE,
 };
 
 /// Output of the U3 financial-services generator.
 ///
 /// All fields are deterministic for a given [`GenParams`] (same seed, same output).
 pub struct FinancialDataset {
+    /// Group IRIs mapped to their agent members.
+    pub group_memberships: GroupMemberships,
     /// N-Quads lines forming the data graph (accounts, transactions, advisory docs).
     pub data_nquads: Vec<String>,
     /// Compiled WAC policy graph.
@@ -55,7 +58,9 @@ pub struct FinancialDataset {
 const BASE: &str = "https://bench.sparq.dev/financial/";
 const PURPOSE_AUDIT: &str = "https://bench.sparq.dev/vocab/purpose/audit";
 const PURPOSE_RISK: &str = "https://bench.sparq.dev/vocab/purpose/risk-assessment";
-const PURPOSE_REPORTING: &str = "https://bench.sparq.dev/vocab/purpose/regulatory-reporting";
+/// The one purpose that the oracle takes a request to have, so that a constraint on the
+/// purpose is met in some intents and not in others.
+const PURPOSE_REPORTING: &str = BENCH_GRANTED_PURPOSE;
 
 // ── Internal helpers ─────────────────────────────────────────────────────────────────
 
@@ -99,7 +104,7 @@ fn advisor_agent_uri(advisor_id: u32) -> String {
     format!("{BASE}agent/advisor/{advisor_id}")
 }
 
-/// Group URI for a client's advisory group.
+/// Group URI for the advisory group of an advisor, who is its member.
 fn advisory_group_uri(advisor_id: u32) -> String {
     format!("{BASE}group/advisory/{advisor_id}")
 }
@@ -174,12 +179,13 @@ fn temporal_window(idx: u32) -> (String, String) {
     )
 }
 
-/// Choose a purpose IRI in a round-robin deterministic manner.
+/// Choose a purpose IRI in a round-robin deterministic manner. The purpose that requests
+/// have comes first, so that also a client with two accounts has an intent that applies.
 fn purpose_for(idx: u32) -> &'static str {
     match idx % 3 {
-        0 => PURPOSE_AUDIT,
-        1 => PURPOSE_RISK,
-        _ => PURPOSE_REPORTING,
+        0 => PURPOSE_REPORTING,
+        1 => PURPOSE_AUDIT,
+        _ => PURPOSE_RISK,
     }
 }
 
@@ -389,114 +395,60 @@ fn intents_for_advisory(
 ///
 /// Requests are constructed deterministically from the corpus structure:
 /// - Per client: client's own agent reading their container (expect Allow — subtree intent).
-/// - Per client: auditor reading first account (Allow/Deny depends on `constraint_complexity`
-///   and oracle condition evaluation).
-/// - Per client (if transactions exist): regulator reading first transaction.
+/// - Per client: the client's advisor reading the container (expect Allow through the group).
+/// - Per client: auditor reading each account, and regulator reading each transaction. At
+///   every level of `constraint_complexity` the conditions of some of them are met and those
+///   of others are not, except for the auditor's windows, which are all over.
 /// - Cross-client: a client's agent reading another client's container (expect Deny).
 /// - Unknown agent: completely unknown agent (expect Deny for all models — fail-closed).
 fn build_expected_decisions(
     intents: &[IntentRow],
+    groups: &GroupMemberships,
     client_ids: &[u32],
-    auditor_id: u32,
-    regulator_id: u32,
+    n_advisors: u32,
+    n_accounts: u32,
+    n_txns_per_account: u32,
+    [auditor, regulator]: [&str; 2],
 ) -> Vec<ExpectedDecision> {
-    let mut decisions = Vec::new();
+    let mut reads: Vec<(String, String)> = Vec::new();
 
     for &client_id in client_ids {
         let agent = client_agent_uri(client_id);
-        let container = client_uri(client_id);
-
-        // Client reads their own container root (subtree intent → Allow for all models).
-        for model in [AcModel::Wac, AcModel::Acp, AcModel::Odrl] {
-            let req = Request {
-                agent: agent.clone(),
-                client: None,
-                resource: container.clone(),
-                mode: AccessMode::read_only(),
-            };
-            let decision = match model {
-                AcModel::Wac => oracle_wac(&req, intents),
-                AcModel::Acp => oracle_acp(&req, intents),
-                AcModel::Odrl => oracle_odrl(&req, intents),
-            };
-            decisions.push(ExpectedDecision { request: req, model, decision });
-        }
-
-        // Auditor reads the first account of each client.
-        let acct0 = account_uri(client_id, 0);
-        let auditor_agent = auditor_agent_uri(auditor_id);
-        for model in [AcModel::Wac, AcModel::Acp, AcModel::Odrl] {
-            let req = Request {
-                agent: auditor_agent.clone(),
-                client: None,
-                resource: acct0.clone(),
-                mode: AccessMode::read_only(),
-            };
-            let decision = match model {
-                AcModel::Wac => oracle_wac(&req, intents),
-                AcModel::Acp => oracle_acp(&req, intents),
-                AcModel::Odrl => oracle_odrl(&req, intents),
-            };
-            decisions.push(ExpectedDecision { request: req, model, decision });
-        }
-
-        // Regulator reads the first transaction of the first account.
-        let txn0 = txn_uri(client_id, 0, 0);
-        let regulator_agent = regulator_agent_uri(regulator_id);
-        for model in [AcModel::Wac, AcModel::Acp, AcModel::Odrl] {
-            let req = Request {
-                agent: regulator_agent.clone(),
-                client: None,
-                resource: txn0.clone(),
-                mode: AccessMode::read_only(),
-            };
-            let decision = match model {
-                AcModel::Wac => oracle_wac(&req, intents),
-                AcModel::Acp => oracle_acp(&req, intents),
-                AcModel::Odrl => oracle_odrl(&req, intents),
-            };
-            decisions.push(ExpectedDecision { request: req, model, decision });
-        }
-
-        // Cross-client: client_id tries to read client_id+1's container → Deny.
-        let next_id = client_id + 1;
-        if client_ids.contains(&next_id) {
-            let cross_resource = client_uri(next_id);
-            for model in [AcModel::Wac, AcModel::Acp, AcModel::Odrl] {
-                let req = Request {
-                    agent: agent.clone(),
-                    client: None,
-                    resource: cross_resource.clone(),
-                    mode: AccessMode::read_only(),
-                };
-                let decision = match model {
-                    AcModel::Wac => oracle_wac(&req, intents),
-                    AcModel::Acp => oracle_acp(&req, intents),
-                    AcModel::Odrl => oracle_odrl(&req, intents),
-                };
-                decisions.push(ExpectedDecision { request: req, model, decision });
+        reads.push((agent.clone(), client_uri(client_id)));
+        reads.push((
+            advisor_agent_uri(client_id % n_advisors),
+            client_uri(client_id),
+        ));
+        for account_id in 0..n_accounts {
+            reads.push((auditor.to_owned(), account_uri(client_id, account_id)));
+            for txn_id in 0..n_txns_per_account {
+                let txn = txn_uri(client_id, account_id, txn_id);
+                reads.push((regulator.to_owned(), txn));
             }
         }
+        if client_ids.contains(&(client_id + 1)) {
+            reads.push((agent, client_uri(client_id + 1)));
+        }
     }
+    reads.push((format!("{BASE}agent/unknown/9999"), account_uri(0, 0)));
 
-    // Unknown agent requests a resource → Deny for all models (fail-closed proof point).
-    let unknown_agent = format!("{BASE}agent/unknown/9999");
-    let first_resource = account_uri(client_ids[0], 0);
-    for model in [AcModel::Wac, AcModel::Acp, AcModel::Odrl] {
-        let req = Request {
-            agent: unknown_agent.clone(),
+    let mut decisions = Vec::new();
+    for (agent, resource) in reads {
+        let request = Request {
+            agent,
             client: None,
-            resource: first_resource.clone(),
+            resource,
             mode: AccessMode::read_only(),
         };
-        let decision = match model {
-            AcModel::Wac => oracle_wac(&req, intents),
-            AcModel::Acp => oracle_acp(&req, intents),
-            AcModel::Odrl => oracle_odrl(&req, intents),
-        };
-        decisions.push(ExpectedDecision { request: req, model, decision });
+        for model in [AcModel::Wac, AcModel::Acp, AcModel::Odrl] {
+            let decision = evaluate(&model, &request, intents, groups);
+            decisions.push(ExpectedDecision {
+                request: request.clone(),
+                model,
+                decision,
+            });
+        }
     }
-
     decisions
 }
 
@@ -517,6 +469,7 @@ fn build_queries(
     intents: &[IntentRow],
     n_accounts: u32,
     n_txns_per_account: u32,
+    groups: &GroupMemberships,
 ) -> Vec<QueryFixture> {
     let mut queries = Vec::new();
     let schema = "https://schema.org/";
@@ -581,7 +534,6 @@ fn build_queries(
             cid1 = client_uri(c1),
         );
         // Expected rows: accounts for each client where the advisor's read request is allowed.
-        // (Group semantics: the oracle uses prefix matching as a placeholder; see oracle.rs.)
         let req_c0 = Request {
             agent: advisor.clone(),
             client: None,
@@ -594,8 +546,8 @@ fn build_queries(
             resource: account_uri(c1, 0),
             mode: AccessMode::read_only(),
         };
-        let dec_c0 = oracle_odrl(&req_c0, intents);
-        let dec_c1 = oracle_odrl(&req_c1, intents);
+        let dec_c0 = oracle_odrl(&req_c0, intents, groups);
+        let dec_c1 = oracle_odrl(&req_c1, intents, groups);
         let mut expected_rows = Vec::new();
         if dec_c0 == Decision::Allow {
             for a in 0..n_accounts {
@@ -692,6 +644,22 @@ pub fn generate(params: &GenParams) -> FinancialDataset {
         emit_advisory_nquads(&mut data_nquads, doc_id);
     }
 
+    // Each advisory group holds the advisor of the same number.
+    let mut group_memberships = GroupMemberships::new();
+    for advisor_id in 0..n_advisors {
+        let (group, advisor) = (
+            advisory_group_uri(advisor_id),
+            advisor_agent_uri(advisor_id),
+        );
+        data_nquads.push(format!(
+            "<{group}> <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <http://www.w3.org/2006/vcard/ns#Group> ."
+        ));
+        data_nquads.push(format!(
+            "<{group}> <http://www.w3.org/2006/vcard/ns#hasMember> <{advisor}> ."
+        ));
+        group_memberships.entry(group).or_default().insert(advisor);
+    }
+
     // ── Intent table ─────────────────────────────────────────────────────────────────
     let mut intents: Vec<IntentRow> = Vec::new();
 
@@ -722,19 +690,37 @@ pub fn generate(params: &GenParams) -> FinancialDataset {
 
     // ── Per-model policy compilation ─────────────────────────────────────────────────
     let wac_policy: Vec<CompiledPolicy> = intents.iter().map(compile_wac).collect();
-    let acp_policy: Vec<CompiledPolicy> =
-        intents.iter().map(|r| compile_acp(r, &[])).collect();
+    let acp_policy: Vec<CompiledPolicy> = intents
+        .iter()
+        .map(|row| compile_acp(row, &group_memberships))
+        .collect();
     let odrl_policy: Vec<CompiledPolicy> = intents.iter().map(compile_odrl).collect();
 
     // ── Expected decisions ───────────────────────────────────────────────────────────
-    let expected_decisions =
-        build_expected_decisions(&intents, &client_ids, auditor_id, regulator_id);
+    let expected_decisions = build_expected_decisions(
+        &intents,
+        &group_memberships,
+        &client_ids,
+        n_advisors,
+        n_accounts_per_client,
+        n_txns_per_account,
+        [
+            &auditor_agent_uri(auditor_id),
+            &regulator_agent_uri(regulator_id),
+        ],
+    );
 
     // ── W2 queries ───────────────────────────────────────────────────────────────────
-    let queries =
-        build_queries(&client_ids, &intents, n_accounts_per_client, n_txns_per_account);
+    let queries = build_queries(
+        &client_ids,
+        &intents,
+        n_accounts_per_client,
+        n_txns_per_account,
+        &group_memberships,
+    );
 
     FinancialDataset {
+        group_memberships,
         data_nquads,
         wac_policy,
         acp_policy,

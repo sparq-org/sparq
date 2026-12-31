@@ -6,11 +6,11 @@ import sys
 import tempfile
 import unittest
 
-import yaml
-
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import _side_checks  # noqa: E402
+from _yaml_seam import yaml_or_local_skip  # noqa: E402
 
+yaml = yaml_or_local_skip()
 CHECK = "scripts/check-pipefail.py"
 TEST = "scripts/tests/test_check_pipefail.py"
 

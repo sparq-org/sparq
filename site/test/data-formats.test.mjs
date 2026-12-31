@@ -90,3 +90,10 @@ test("formatFootprintBytes clamps a bad reading to 0 B (never a fabricated figur
   assert.equal(formatFootprintBytes(Number.NaN), "0 B");
   assert.equal(formatFootprintBytes(Number.POSITIVE_INFINITY), "0 B");
 });
+
+test("gzip preserves a leading byte order mark and rejects malformed UTF-8", async () => {
+  const text = "\uFEFF<urn:a> <urn:p> \"😀\" .";
+  assert.equal(await gunzipToString(await gzipString(text)), text);
+  const { gzipSync } = await import("node:zlib");
+  await assert.rejects(gunzipToString(gzipSync(Uint8Array.of(0xff))), TypeError);
+});

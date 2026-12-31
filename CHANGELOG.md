@@ -7,7 +7,84 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- **sparq-serve:** with the optional `result-cache` feature, two queries that differ only after a
+  `#` inside an IRI, such as `<http://example.org/n#a>` and `<http://example.org/n#b>`, no longer
+  share a cache entry. Before, the second query could get the answer of the first one. The same
+  holds for queries with an apostrophe in an IRI, a `\#` or `\'` in a prefixed name, or a comment
+  that ends with a carriage return.
+
+- **sparq-serve:** with the optional `result-cache` feature, a request that already sees a write no
+  longer waits for the answer of an execution that started before the write; it executes the query
+  itself. When an execution is given up, one waiting request takes over instead of all of them.
+
+- **sparq-serve:** `Writer::restore` moves the epoch of every graph on. Before, answers that the
+  optional `result-cache` feature had stored under the epochs of single graphs still counted as
+  fresh after the whole store was replaced.
+
+## [0.2.1] - 2026-12-31
+
+0.2.0 was tagged, but its release build stopped, because the native Solid server did not
+compile on Windows. Only container images of it were published: it has no GitHub Release and
+is not on npm or PyPI. 0.2.1 is the first complete release with the changes listed under
+0.2.0, including its security fixes. Read that section too before you upgrade from 0.1.10.
+
+### Changed
+
+- **Native Solid server:** a running server now folds the logs of its index one graph at a
+  time and serves requests in between, instead of rewriting the whole index while every
+  request waits. This is on by default when the logs together reach 256 MiB. Set
+  `SOLID_SERVER_SPARQ_WAL_COMPACT_BYTES` to another size, or to `0` to turn it off. It also
+  works when the index directory is a mount point. In Rust, `Graph::compact_named_slot`
+  (sparq-core) and `EmbeddedSparqClient::compact_graph` (sparq-lws-core) fold the log of one
+  named graph and leave the other graphs alone. (#7189)
+
+- **sparq-jsonld:** documents that name the same context by URL share the parsed and processed
+  context, as long as the loader returns the same text. The loader is still asked for each
+  document. Many small documents with a large context, such as the one of schema.org, load
+  much faster. (#7991)
+
+- **sparq-shacl:** `sh:datatype` checks dates, times and numbers against the exact XSD forms.
+  Integers of more than 38 digits are valid now. A time without seconds (`12:30`), a year
+  with a needless leading zero, and a date or time with spaces around it are invalid now.
+
+- **Release cadence guard:** a maintainer-authorized exception for one release lets v0.2.1
+  follow the exact v0.2.0 tag directly, because the v0.2.0 release build failed. All other
+  versions keep the 24-hour minimum.
+
+### Added
+
+- **Which graphs a query reads.** `sparq_engine::with_read_trace` (feature `read-trace`)
+  reports the graphs that queries read, across worker threads and under a `DatasetView`.
+  `sparq-server --access-audit-graphs` (feature `access-audit`) writes them to the
+  access-audit sink for each query on `/sparql` (#3376).
+
+### Merged changes
+
+- fix(lws): compile on Windows
+- fix(shacl): check dates, times and numbers against their exact XSD forms
+- perf(shacl): compare each value with the least limit first (#8031)
+- perf(engine): evaluate EXISTS groups with OPTIONAL, MINUS and subqueries once (#7954)
+- perf(jsonld): reuse contexts given by URL for later documents (#8006)
+- fix(reason): use an OWL list only when it is whole (#7988)
+- feat(gui): find resources by name in forms and the command palette (#7959)
+- feat(lws): fold the index logs one graph at a time while serving \(\#7948\) (#7948)
+- feat(engine,server): record which graphs each query reads (#7945)
+
+### Package plan
+
+- `@sparq-org/eyereasoner-compat` — ship v0.2.1
+- `@sparq-org/solid-server` — ship v0.2.1
+- `@sparq-org/sparq` — ship v0.2.1
+- `ghcr.io/sparq-org/sparq-server` — ship v0.2.1
+- `sparq-rdf` — ship v0.2.1
+
+The CLI and desktop archives follow the tag. See the [release notes](https://github.com/sparq-org/sparq/releases/tag/v0.2.1) for verified registry versions.
+
 ## [0.2.0] - 2026-12-30
+
+Only container images were published. Use 0.2.1.
 
 ### Added
 
@@ -242,6 +319,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   terms nested more than 128 deep are an ordinary error from every loader. Before, some
   loaders overflowed the stack, which ended the process or broke the WebAssembly instance.
 
+- **sparq-spargebra:** `CONCAT`, `COALESCE` and `BNODE` may have a space, a line break or a
+  comment before the bracket, like all other functions. Queries with many function calls
+  parse faster, and the browser packages are smaller.
+
 - **sparq-solid, sparq-mcp:** a long variable name in a query no longer makes the rewritten
   query many times larger.
 
@@ -296,6 +377,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **sparq-lws-core:** a query on the Solid surface holds back writes for at most half a second
   by default, as in the LWS mode, and is then answered with `503` and `Retry-After`.
   `SOLID_SERVER_LWS_SPARQL_BARRIER_MS` changes the limit.
+- **Solid sign-in:** the end of validity of a key or a SAML assertion counts only if it is a real
+  date and time. 30 February was read as 2 March, and `24:30:00` as half past midnight.
+  A SAML assertion with a character reference that XML doesn't allow, such as `&#+65;` or `&#0;`,
+  is refused.
 
 - **sparq-solid:** a very long list of triple patterns in a pod query is answered instead of
   overflowing the stack.
@@ -378,20 +463,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   pattern, whatever the variable is called, and `BrTpfSource::solutions` returns each match
   once. `encode_bindings_text` takes the pattern as its first argument.
 
-- **sparq-serve:** with the optional `result-cache` feature, two queries that differ only after a
-  `#` inside an IRI, such as `<http://example.org/n#a>` and `<http://example.org/n#b>`, no longer
-  share a cache entry. Before, the second query could get the answer of the first one. The same
-  holds for queries with an apostrophe in an IRI, a `\#` or `\'` in a prefixed name, or a comment
-  that ends with a carriage return.
-
-- **sparq-serve:** with the optional `result-cache` feature, a request that already sees a write no
-  longer waits for the answer of an execution that started before the write; it executes the query
-  itself. When an execution is given up, one waiting request takes over instead of all of them.
-
-- **sparq-serve:** `Writer::restore` moves the epoch of every graph on. Before, answers that the
-  optional `result-cache` feature had stored under the epochs of single graphs still counted as
-  fresh after the whole store was replaced.
-
+- **sparq-fedclient:** the functions that run a join plan (`materialize_*`, `stream_*` and
+  `execute_adaptive_*`, for one source or several) no longer join blank nodes of different
+  answers because they have the same label. Nodes of different sources never join. A join on
+  a blank node between two answers of one source is refused with `FedError::Unsupported`
+  (#7985).
 ### Merged changes
 
 - **BREAKING** feat(jsonld): read JSON\-LD in the Solid server and credential code with sparq\-jsonld \(\#7889\) (#7889)
@@ -2833,7 +2909,8 @@ reproduce):
   single-pattern/FILTER comparisons short-circuit via index range-counting and are excluded
   from the claims above.
 
-[Unreleased]: https://github.com/sparq-org/sparq/compare/v0.2.0...HEAD
+[Unreleased]: https://github.com/sparq-org/sparq/compare/v0.2.1...HEAD
+[0.2.1]: https://github.com/sparq-org/sparq/compare/v0.2.0...v0.2.1
 [0.2.0]: https://github.com/sparq-org/sparq/compare/v0.1.10...v0.2.0
 [0.1.10]: https://github.com/sparq-org/sparq/compare/v0.1.9...v0.1.10
 [0.1.9]: https://github.com/sparq-org/sparq/compare/v0.1.8...v0.1.9

@@ -122,7 +122,7 @@ impl Options {
             };
             let boolean = || value.extract::<bool>().map_err(|_| bad("a bool"));
             let string = |expected| value.extract::<String>().map_err(|_| bad(expected));
-            if value.is_none() {
+            if value.is_none() && Self::supported(&key, None) {
                 continue;
             }
             match key.as_str() {
@@ -189,21 +189,31 @@ impl Options {
         Ok(o)
     }
 
-    /// The first given option that has no effect on `Graph.serialize` in `form`.
-    fn unused_by(&self, form: &JsonLdDocument<'_>) -> Option<&str> {
-        let framed = matches!(form, JsonLdDocument::Framed(_));
-        let templated = framed || matches!(form, JsonLdDocument::Compacted(_));
-        let used = |name: &str| match name {
+    /// With no output form, check the name alone.
+    fn supported(name: &str, form: Option<&JsonLdDocument<'_>>) -> bool {
+        match name {
             "rdfDirection" => true,
             "base" | "compactToRelative" | "compactArrays" | "processingMode" | "ordered"
-            | "documentLoader" => templated,
-            "embed" | "explicit" | "omitDefault" | "requireAll" => framed,
+            | "documentLoader" => matches!(
+                form,
+                None | Some(JsonLdDocument::Framed(_) | JsonLdDocument::Compacted(_))
+            ),
+            "embed" | "explicit" | "omitDefault" | "requireAll" => {
+                matches!(form, None | Some(JsonLdDocument::Framed(_)))
+            }
+            "expandContext" | "omitGraph" | "pruneBlankNodeIdentifiers" | "frameDefault" => {
+                form.is_none()
+            }
             _ => false,
-        };
+        }
+    }
+
+    /// The first given option that has no effect on `Graph.serialize` in `form`.
+    fn unused_by(&self, form: &JsonLdDocument<'_>) -> Option<&str> {
         self.given
             .iter()
             .map(String::as_str)
-            .find(|name| !used(name))
+            .find(|name| !Self::supported(name, Some(form)))
     }
 
     /// Runs `op` without the GIL, turning a processor error into a [`JsonLdError`]. An
@@ -351,6 +361,11 @@ pub fn serialize_graph(
     };
     if format.starts_with("json") {
         require_jsonld()?;
+    }
+    // Compaction leaves named graphs closed. Dataset writers need every slot open.
+    if format.starts_with("json") || matches!(format, "trig" | "trig-pretty" | "nquads" | "n-quads")
+    {
+        py.detach(|| g.open_all_named())?;
     }
     let (needs_context, needs_frame) = (
         matches!(
