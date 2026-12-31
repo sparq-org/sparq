@@ -1,15 +1,14 @@
 {
  "pr": 8256,
- "sha": "5af81912d111bae36df43dc0fce40de3531129b2",
+ "sha": "d61547ef08c7852ee67da19b6d7312a6e3d15c13",
  "title": "feat(e2ee-sync): run the client in a browser",
  "message": "",
  "thread": "cmsg_01SxfworQBfyevnJT75QXMSGWKrJjpdwEfL8jZHyRJ3CRG",
  "joined": "2026-12-31T02:41:36.541607+00:00",
- "hold_from": "2026-12-31T05:13:02.334865+00:00",
+ "hold_from": "2026-12-31T05:54:14.742105+00:00",
  "reruns": 0,
  "built_with": "",
  "fixes_main": "",
- "note": "waiting for ci-fast to finish",
- "side_check_ok": "",
- "state": "waiting"
+ "note": "",
+ "side_check_ok": ""
 }
