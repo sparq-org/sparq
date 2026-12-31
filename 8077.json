@@ -5,11 +5,15 @@
  "message": "",
  "thread": "cmsg_01SxfworQBfyevnJT75QXMSGQgwnDCRQ5XWC68w4ZypPqX",
  "joined": "2026-12-30T22:52:33.564109+00:00",
- "hold_from": "2026-12-31T15:58:03.434284+00:00",
- "reruns": 0,
+ "hold_from": "2026-12-31T18:31:17.180511+00:00",
+ "reruns": 1,
  "built_with": "",
  "fixes_main": "",
- "note": "waits for #7975, which is before it: both change gui/app/ gui/e2e-playwright/",
+ "note": "main changed one of its crates, so ci-fast was started again.",
  "side_check_ok": "",
- "state": "waiting"
+ "state": "waiting",
+ "requested": [
+  52995072481,
+  1
+ ]
 }
