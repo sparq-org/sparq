@@ -313,6 +313,9 @@ impl<'a> Search<'a> {
                     let Term::Literal(literal) = graph.dict().term(id) else {
                         unreachable!("text index documents are literals");
                     };
+                    if !in_language(&literal, request.language.as_deref()) {
+                        continue;
+                    }
                     self.hold(1, literal.value().len())?;
                     found.push((literal, score));
                 }
@@ -351,6 +354,17 @@ impl<'a> Search<'a> {
             Err(format!("query budget exceeded ({reason})"))
         })
     }
+}
+
+/// Whether a literal is in a language, such as `en`, or in a part of it, such as `en-GB`.
+fn in_language(literal: &Literal, language: Option<&str>) -> bool {
+    let Some(language) = language else {
+        return true;
+    };
+    literal.language().is_some_and(|tag| {
+        let (start, rest) = tag.split_at_checked(language.len()).unwrap_or_default();
+        start.eq_ignore_ascii_case(language) && (rest.is_empty() || rest.starts_with('-'))
+    })
 }
 
 const ONE_INDEX: &str = "text: this index has only the literals of the default graph; to search \

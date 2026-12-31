@@ -68,20 +68,20 @@ pub mod vocab {
     /// total gap, RELEVANCE-RANKED (tighter clustering scores higher). The gap
     /// budget defaults to `rewrite::DEFAULT_SLOP`; set it
     /// with a `?lit text:slop N` companion (a non-negative integer literal) on
-    /// the same subject variable in the same basic graph pattern. Unlike
+    /// the same subject variable in the same block of triple patterns. Unlike
     /// `text:phrase` (boolean adjacency) it IS scored, so it also takes an
     /// optional `text:score ?s` companion. Requires a positions-enabled index
     /// (`TextIndex::build_with_positions`); `text:near "foo bar"` at slop 0 is
     /// exactly `text:phrase "foo bar"`.
     pub const NEAR: &str = "http://sparq.dev/text#near";
     /// `?lit text:slop N` — sets the proximity gap budget for the `text:near`
-    /// on the same subject variable in the same basic graph pattern (a
+    /// on the same subject variable in the same block of triple patterns (a
     /// non-negative `xsd:integer`). Only meaningful alongside `text:near`.
     pub const SLOP: &str = "http://sparq.dev/text#slop";
     /// `?lit text:score ?s` — binds the relevance score of `?lit`'s match: the
     /// BM25 score for a `text:matches`/`text:matchesAny`, or the proximity score
     /// for a `text:near` (`1/(1+gap)`). Must accompany exactly one such scored
-    /// match on the same subject variable in the same basic graph pattern. NOT
+    /// match on the same subject variable in the same block of triple patterns. NOT
     /// valid for `text:phrase` (boolean adjacency, unscored).
     pub const SCORE: &str = "http://sparq.dev/text#score";
 }

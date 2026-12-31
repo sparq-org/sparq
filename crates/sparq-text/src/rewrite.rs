@@ -34,9 +34,9 @@
 //!   budget defaults to [`DEFAULT_SLOP`] and is set by a `?lit text:slop N`
 //!   companion. Also needs a positions-enabled index.
 //! - `?lit text:score ?s` — companion to exactly one scored match on the same
-//!   `?lit` in the same BGP — `text:matches`/`text:matchesAny` (the BM25 score)
-//!   or `text:near` (the proximity score `1/(1+gap)`) — binds it as an
-//!   `xsd:double`. NOT valid for `text:phrase` (boolean adjacency, unscored).
+//!   `?lit` in the same block of triple patterns, also with property paths between
+//!   the two — `text:matches`/`text:matchesAny` (the BM25 score) or `text:near`
+//!   (the proximity score `1/(1+gap)`) — binds it as an `xsd:double`. NOT valid for `text:phrase` (boolean adjacency, unscored).
 //!
 //! is REMOVED and replaced by an inline [`Values`](GraphPattern::Values)
 //! table of the index's hits — the matching literal terms (and scores),
@@ -46,15 +46,18 @@
 //! seam ([`PreparedQuery::with_query`], retaining VERSION metadata), so the engine —
 //! planner, executor, wasm bundle — is completely unaware of text search.
 //!
+//! A query string with a language tag matches only literals in that language, by the rule of
+//! `LANGMATCHES`: `"fox"@en` also finds texts in `en-GB`. The scores are the same as without it.
+//!
 //! Result ordering: `VALUES` rows carry no order through joins — sort with
 //! `ORDER BY DESC(?s)` over a `text:score` variable.
 //!
 //! Constraints (each a hard query error, not a silent mismatch): the
 //! subject must be a variable; the query string must be a constant literal
 //! (bind-time rewriting has no per-row values); `text:score` needs exactly
-//! one match pattern for its variable; `text:phrase` requires the index to
-//! carry positions ([`TextIndex::build_with_positions`]) and rejects a
-//! `text:score` companion; `text:near` likewise requires positions, takes an
+//! one match pattern for its variable, and another variable for the score;
+//! `text:phrase` requires the index to carry positions
+//! ([`TextIndex::build_with_positions`]) and rejects a `text:score` companion; `text:near` likewise requires positions, takes an
 //! optional `text:slop N` (a non-negative integer; at most one per `?lit`,
 //! valid only beside a `text:near`); a property path can't follow a `text:`
 //! predicate; any other IRI in the `text:` namespace is unknown.
@@ -74,13 +77,13 @@ use crate::dataset::DatasetIndex;
 use crate::index::TextIndex;
 use crate::vocab;
 use oxrdf::{BlankNode, Literal};
-use sparq_core::Graph;
-use sparq_engine::{PreparedQuery, QueryBudget, QueryResult};
 use spargebra::algebra::{
     AggregateExpression, Expression, GraphPattern, OrderExpression, PropertyPathExpression,
 };
 use spargebra::term::{GroundTerm, NamedNodePattern, TermPattern, TriplePattern, Variable};
 use spargebra::Query;
+use sparq_core::Graph;
+use sparq_engine::{PreparedQuery, QueryBudget, QueryResult};
 
 mod graphs;
 
@@ -142,8 +145,9 @@ pub fn prepare_text<'a>(
 }
 
 fn parse(sparql: &str) -> Result<PreparedQuery, String> {
-    let (query, versions) = sparq_engine::parse_versioned_query(spargebra::SparqlParser::new(), sparql)
-        .map_err(|e| e.to_string())?;
+    let (query, versions) =
+        sparq_engine::parse_versioned_query(spargebra::SparqlParser::new(), sparql)
+            .map_err(|e| e.to_string())?;
     PreparedQuery::from_query_with_versions(query, versions)
 }
 
@@ -207,9 +211,15 @@ fn is_magic(pattern: &TriplePattern) -> bool {
         if predicate.as_str().starts_with(vocab::TEXT_NS))
 }
 
+fn is_match(pattern: &TriplePattern) -> bool {
+    matches!(&pattern.predicate, NamedNodePattern::NamedNode(predicate)
+        if is_match_predicate(predicate.as_str()))
+}
+
 /// Calls `visit` with every basic graph pattern and every `GRAPH` in `p`, also inside `EXISTS`,
-/// and refuses paths that follow a magic predicate. It doesn't enter a `GRAPH`, and leaves out
-/// what is in a `SERVICE`, because that is up to the other endpoint.
+/// after [`unite`] has brought together what belongs together, and refuses paths that follow a
+/// magic predicate. It doesn't enter a `GRAPH`, and leaves out what is in a `SERVICE`, because
+/// that is up to the other endpoint.
 fn for_each_part(
     p: &mut GraphPattern,
     visit: &mut impl FnMut(&mut GraphPattern) -> Result<(), String>,
@@ -249,8 +259,21 @@ fn for_each_part(
         };
         match p {
             GraphPattern::Bgp { .. } | GraphPattern::Graph { .. } => visit(p)?,
-            GraphPattern::Join { left, right }
-            | GraphPattern::Union { left, right }
+            GraphPattern::Join { left, right } => {
+                let mut open = vec![&mut **left, &mut **right];
+                let mut joined = Vec::new();
+                while let Some(part) = open.pop() {
+                    match part {
+                        GraphPattern::Join { left, right } => {
+                            open.extend([&mut **left, &mut **right]);
+                        }
+                        part => joined.push(part),
+                    }
+                }
+                unite(&mut joined)?;
+                patterns.extend(joined);
+            }
+            GraphPattern::Union { left, right }
             | GraphPattern::Minus { left, right }
             | GraphPattern::Lateral { left, right } => patterns.extend([&mut **left, &mut **right]),
             GraphPattern::LeftJoin {
@@ -294,6 +317,47 @@ fn for_each_part(
             GraphPattern::Values { .. } | GraphPattern::Service { .. } => {}
         }
     }
+}
+
+/// Moves each `text:score` and the like to the match that it is about, if that is in another of
+/// these parts of a join. A property path between the two ends the first basic graph pattern, so
+/// they can be in two although they are in one block of the query.
+fn unite(joined: &mut [&mut GraphPattern]) -> Result<(), String> {
+    let mut blocks: Vec<&mut Vec<TriplePattern>> = joined
+        .iter_mut()
+        .filter_map(|part| match &mut **part {
+            GraphPattern::Bgp { patterns } => Some(patterns),
+            _ => None,
+        })
+        .collect();
+    let matches = |block: &[TriplePattern], subject: &TermPattern| {
+        block
+            .iter()
+            .any(|one| is_match(one) && one.subject == *subject)
+    };
+    let mut apart: Vec<TriplePattern> = Vec::new();
+    for block in &mut blocks {
+        let all = std::mem::take(*block);
+        let alone =
+            |one: &TriplePattern| is_magic(one) && !is_match(one) && !matches(&all, &one.subject);
+        let (go, stay): (Vec<_>, Vec<_>) = all.iter().cloned().partition(alone);
+        **block = stay;
+        apart.extend(go);
+    }
+    for companion in apart {
+        let mut homes = (0..blocks.len()).filter(|&at| matches(blocks[at], &companion.subject));
+        // Without a match anywhere, `split` refuses it.
+        let home = homes.next().unwrap_or(0);
+        if homes.next().is_some() {
+            return Err(format!(
+                "text: {} on {} is ambiguous ({1} has more than one match pattern that it can \
+                 belong to)",
+                companion.predicate, companion.subject
+            ));
+        }
+        blocks[home].push(companion);
+    }
+    Ok(())
 }
 
 /// Refuses a path that follows a magic predicate, because it would match no triple. A negated
@@ -357,6 +421,8 @@ enum ReqKind {
 struct MatchReq {
     var: Variable,
     query: String,
+    /// The language that a match has to have, if the query string has a language tag.
+    language: Option<String>,
     kind: ReqKind,
     score: Option<Variable>,
 }
@@ -410,6 +476,7 @@ fn split(patterns: Vec<TriplePattern>) -> Result<(Vec<TriplePattern>, Vec<MatchR
                 reqs.push(MatchReq {
                     var,
                     query: q.value().to_string(),
+                    language: q.language().map(str::to_owned),
                     kind,
                     score: None,
                 });
@@ -467,6 +534,11 @@ fn split(patterns: Vec<TriplePattern>) -> Result<(Vec<TriplePattern>, Vec<MatchR
                         tp.object
                     ));
                 };
+                if *score_var == var {
+                    return Err(format!(
+                        "text: text:score on {var} needs another variable for the score"
+                    ));
+                }
                 scores.push((var, score_var.clone()));
             }
             _ => {

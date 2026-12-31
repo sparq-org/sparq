@@ -30,6 +30,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   (sparq-core) and `EmbeddedSparqClient::compact_graph` (sparq-lws-core) fold the log of one
   named graph and leave the other graphs alone. (#7189)
 
+### Fixed
+
+- **sparq-text:** a language tag on the text of a search was ignored. Now `text:matches "fox"@en`
+  finds only literals in English, by the rule of `LANGMATCHES`; without a tag all languages
+  match, as before. `text:score` and `text:slop` also belong to their search when a property
+  path stands between the two, which was an error, and `?t text:score ?t` is an error instead
+  of all matches. (#2874)
+
 ## [0.2.0] - 2026-12-30
 
 ### Added
