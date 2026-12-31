@@ -35,6 +35,7 @@ trap 'rm -rf "$TMP"' EXIT
   export OUT="$TMP/export (draft)"
   mkdir -p "$OUT/dev" "$OUT/guide"
   touch "$OUT/dev/index.html" "$OUT/guide/index.html"
+  # shellcheck disable=SC2317,SC2329  # called by the script under test
   lychee() {
     printf '%s\n' "$@" > "$TMP/args"
   }
