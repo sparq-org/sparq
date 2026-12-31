@@ -110,12 +110,13 @@
       "unviable": 51
     },
     "sparq-serve": {
-      "caught": 108,
-      "caught_pct": 24.7,
-      "ceiling": 377,
-      "measured_surviving": 375,
-      "timeout": 15,
-      "unviable": 61
+      "_note": "Measured with the features backup, change-stream, change-sink, result-cache and params, as in mutants.yml.",
+      "caught": 546,
+      "caught_pct": 98.65,
+      "ceiling": 10,
+      "measured_surviving": 8,
+      "timeout": 39,
+      "unviable": 124
     },
     "sparq-shacl": {
       "_note": "[OPUS-4.8] sq-qcnn.29: 994 surviving mutants on a large crate (1629 viable). 36% catch rate reflects that many SHACL evaluation paths are exercised by W3C conformance tests run via subprocess (sparq-conformance), not in-process assertions inside sparq-shacl itself. Ceiling is the honest measured value; the sq-qcnn coverage-raise program targets adding in-process assertions to reduce survivors.",
