@@ -1,0 +1,14 @@
+{
+ "pr": 8194,
+ "sha": "baddd4b65a867a48568fccb4b6dd2f2a42b2ea26",
+ "title": "fix(acbench): make the generated policies say what the oracle expects",
+ "message": "",
+ "thread": "cmsg_01SxfworQBfyevnJT75QXMSG3rdtuAK47n6BjZdeiKgfBc",
+ "joined": "2026-12-31T01:37:31.386171+00:00",
+ "hold_from": "2026-12-31T01:37:31.386171+00:00",
+ "reruns": 0,
+ "built_with": "",
+ "fixes_main": "",
+ "note": "",
+ "side_check_ok": ""
+}
