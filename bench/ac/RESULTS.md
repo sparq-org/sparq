@@ -15,8 +15,8 @@ extraction used `/tmp`, while the harness used its git-ignored Cargo targets.
 > **Addendum (issue #2874).** Since this run the generators and the policy compilers have
 > changed: every intent has a policy of its own, group members and all-except intents are
 > compiled for each model as the oracle reads them, and the requests of the financial and
-> consortium use cases were extended. A re-run therefore gives other counts and policy
-> sizes. It also has no temporal-oracle skip, no WAC under-share and no ACP group-oracle
+> consortium use cases were extended. Each use case has new queries, four for each model,
+> which the live driver runs too. A re-run therefore gives other counts and policy sizes. It also has no temporal-oracle skip, no WAC under-share and no ACP group-oracle
 > notice. The tables are left as the record of the 2026-07-19 run and were **not**
 > re-measured.
 

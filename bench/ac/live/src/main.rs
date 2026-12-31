@@ -17,6 +17,12 @@
 //     (the store is built so every resource has at least one data triple in its graph).
 //     That fails the WAC and ACP lanes too; for ODRL it is advisory (see below).
 //
+//   W2 queries:
+//     Load the data that the generator made, in which each statement is in the graph of its
+//     subject, and run the generator's own queries through `query_as`: a lookup, a scan, a
+//     join and a count over the graphs of many resources. The rows must be exactly those
+//     that the oracle lets the agent see; for ODRL, missing rows are advisory.
+//
 //   W4 concurrent readers:
 //     Wrap the materialized `PodStore` in `Arc<PodStore>` and spawn N threads that each
 //     run `decide_batch` + `query_as` via the `&self` read-side from PR #1612. Assert that
@@ -42,12 +48,15 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::process::ExitCode;
 use std::sync::Arc;
 
+use sparq_acbench::workload::W2QueryLane;
 use sparq_acbench::{
     consortium, financial, personal, project_mgmt, AcModel, AccessMode, Decision, ExpectedDecision,
-    GenParams, IntentRow,
+    GenParams, IntentRow, QueryClass, QueryFixture,
 };
 use sparq_core::Graph;
-use sparq_solid::{Mode, PodStore, Session};
+use sparq_solid::{
+    default_auth_budget, default_auth_limits, Mode, PodStore, Session, UNION_DEFAULT_GRAPH_IRI,
+};
 
 // ── Models enumeration (module-level to avoid items-after-statements) ─────────────────
 
@@ -228,8 +237,7 @@ fn policy_to_nquads(policies: &[sparq_acbench::CompiledPolicy]) -> Vec<String> {
 
 /// Build per-resource data N-Quads: one sentinel triple per resource in its own named
 /// graph, so `GRAPH <resource>` queries return non-empty for that resource.
-/// This is needed because the generators put all data in a single `<pod/data>` graph;
-/// the W2 live lane needs each resource in its own named graph to test per-graph auth.
+/// The generated data doesn't describe every resource that a request asks for.
 fn resource_data_nquads(intents: &[IntentRow]) -> Vec<String> {
     let mut out: BTreeSet<String> = BTreeSet::new();
     for intent in intents {
@@ -257,14 +265,13 @@ fn group_document_nquads(groups: &BTreeMap<String, BTreeSet<String>>) -> Vec<Str
     out
 }
 
-/// Build the full N-Quads string for a `PodStore`: per-resource data + group documents +
-/// per-model policy.
+/// Build the full N-Quads string for a `PodStore`: data + group documents + per-model policy.
 fn build_store_nquads(
-    intents: &[IntentRow],
+    data_nquads: &[String],
     groups: &BTreeMap<String, BTreeSet<String>>,
     policy: &[sparq_acbench::CompiledPolicy],
 ) -> String {
-    let mut lines = resource_data_nquads(intents);
+    let mut lines = data_nquads.to_vec();
     lines.extend(group_document_nquads(groups));
     lines.extend(policy_to_nquads(policy));
     lines.join("\n")
@@ -272,19 +279,20 @@ fn build_store_nquads(
 
 // ── PodStore builder ──────────────────────────────────────────────────────────────────
 
-/// Load intent-derived data + policy into a `PodStore` and materialize the auth view.
+/// Load data + policy into a `PodStore` and materialize the auth view.
 fn build_store(
     uc: &str,
     model: &AcModel,
-    intents: &[IntentRow],
+    data_nquads: &[String],
     groups: &BTreeMap<String, BTreeSet<String>>,
     policy: &[sparq_acbench::CompiledPolicy],
 ) -> Result<PodStore, String> {
     let ml = model_label(model);
-    let nquads = build_store_nquads(intents, groups, policy);
+    let nquads = build_store_nquads(data_nquads, groups, policy);
     let graph = Graph::load_dataset(&nquads, "nquads")
         .map_err(|e| format!("{uc}/{ml}: PodStore load error: {e}"))?;
     let mut store = PodStore::new(graph);
+    allow_large_policies(&mut store);
     match model {
         AcModel::Wac => store
             .materialize_wac()
@@ -297,6 +305,22 @@ fn build_store(
         }
     };
     Ok(store)
+}
+
+/// Lift the limits that a server has for the policies of one pod: the generated ones pass them
+/// from `--sf 2` on.
+fn allow_large_policies(store: &mut PodStore) {
+    let mut budget = default_auth_budget().without_deadline();
+    budget.max_input_bytes = usize::MAX;
+    budget.max_input_facts = usize::MAX;
+    budget.max_decision_join_rows = usize::MAX;
+    budget.max_decision_facts = usize::MAX;
+    store.set_auth_budget(budget);
+    let mut limits = default_auth_limits();
+    limits.max_facts = usize::MAX;
+    limits.max_join_rows = usize::MAX;
+    limits.max_total_join_rows = usize::MAX;
+    store.set_auth_limits(limits);
 }
 
 // ── ODRL translation layer (issue #4415 blocker 3) ────────────────────────────────────
@@ -862,7 +886,13 @@ fn run_w2_live(
         };
     }
 
-    let store = match build_store(uc, model, intents, group_memberships, policy) {
+    let store = match build_store(
+        uc,
+        model,
+        &resource_data_nquads(intents),
+        group_memberships,
+        policy,
+    ) {
         Ok(s) => s,
         Err(e) => return Outcome::Failed { mismatch: e },
     };
@@ -914,6 +944,150 @@ fn run_w2_live(
     }
 }
 
+// ── W2 queries of the generators ──────────────────────────────────────────────────────
+
+/// Run the generator's own queries, which read the graphs of many resources at once, and
+/// compare the rows with those that the oracle lets the agent of each query see.
+///
+/// **Any difference fails** for WAC and ACP. For ODRL a row too many fails, and so does a lane
+/// without any solution; missing rows are advisory, for the reasons at the top of this file.
+fn run_w2_queries(uc: &str, model: &AcModel, ds: &LiveDataset) -> Outcome {
+    let ml = model_label(model);
+    let queries: Vec<&QueryFixture> = ds.queries.iter().filter(|q| &q.model == model).collect();
+    if queries.is_empty() {
+        return Outcome::Skipped {
+            reason: format!("no queries for {uc}/{ml}"),
+        };
+    }
+
+    let start = std::time::Instant::now();
+    let shared = match model {
+        AcModel::Odrl => None,
+        _ => Some(build_store(
+            uc,
+            model,
+            &ds.data_nquads,
+            &ds.group_memberships,
+            ds.policy_for(model),
+        )),
+    };
+    let mut solutions = 0usize;
+    let mut fewer_rows = 0usize;
+    for query in &queries {
+        let answer = match &shared {
+            Some(store) => store
+                .as_ref()
+                .map_err(Clone::clone)
+                .and_then(|store| answer(store, query)),
+            None => odrl_store_for_query(ds, query).and_then(|store| answer(&store, query)),
+        };
+        let rows = match answer {
+            Ok(rows) => rows,
+            Err(e) => {
+                return Outcome::Failed {
+                    mismatch: format!("W2 queries {uc}/{ml}: {e} in {}", query.sparql),
+                };
+            }
+        };
+        solutions += solutions_in(query, &rows);
+        if *model == AcModel::Odrl && only_lacks_rows(query, &rows) {
+            fewer_rows += 1;
+            continue;
+        }
+        let lane = W2QueryLane {
+            checks: vec![query.check(&ds.intents, &ds.group_memberships, rows)],
+        };
+        if let Some(mismatch) = lane.run_oracle().mismatch() {
+            return Outcome::Failed {
+                mismatch: format!(
+                    "{uc}, agent {:?}: {mismatch} in {}",
+                    query.agent, query.sparql
+                ),
+            };
+        }
+    }
+    if solutions == 0 {
+        return Outcome::Failed {
+            mismatch: format!("W2 queries {uc}/{ml}: VACUOUS — no query has a solution"),
+        };
+    }
+    if fewer_rows > 0 {
+        println!(
+            "# advisory: {uc}/{ml} W2-queries under-share in {fewer_rows}/{} queries (missing \
+             subtree / condition context or a non-lasting grant that the bridge cannot persist)",
+            queries.len()
+        );
+    }
+    Outcome::Passed {
+        decisions: solutions,
+        wall_us_indicative: u64::try_from(start.elapsed().as_micros()).unwrap_or(u64::MAX),
+    }
+}
+
+/// The rows of `query` for its agent, written as in [`QueryFixture::expected_rows`]. The
+/// default graph of the generated queries is the union of what the agent may read.
+fn answer(store: &PodStore, query: &QueryFixture) -> Result<Vec<String>, String> {
+    let session = Session {
+        agent: Some(query.agent.as_str()).filter(|agent| !agent.is_empty()),
+        ..Session::default()
+    };
+    let from = format!(" FROM <{UNION_DEFAULT_GRAPH_IRI}> WHERE ");
+    let sparql = query.sparql.replacen(" WHERE ", &from, 1);
+    let result = store.query_as(&session, Mode::Read, &sparql)?;
+    result
+        .rows
+        .iter()
+        .map(|row| {
+            let values: Option<Vec<String>> = row
+                .iter()
+                .map(|value| value.as_ref().map(ToString::to_string))
+                .collect();
+            Ok(values.ok_or("a variable without a value")?.join(" "))
+        })
+        .collect()
+}
+
+/// A store with the generated data, in which the agent of `query` has asked for every resource
+/// that a solution comes from.
+fn odrl_store_for_query(ds: &LiveDataset, query: &QueryFixture) -> Result<PodStore, String> {
+    let (policies, unparseable) = odrl_policies_for(&ds.odrl_policy);
+    if unparseable > 0 {
+        return Err(format!(
+            "{unparseable} compiled ODRL policy(ies) could not be translated"
+        ));
+    }
+    let graph = Graph::load_dataset(&ds.data_nquads.join("\n"), "nquads")
+        .map_err(|e| format!("ODRL PodStore load error: {e}"))?;
+    let mut store = PodStore::new(graph);
+    let resources: BTreeSet<&String> = query.solutions.iter().flat_map(|s| &s.resources).collect();
+    for resource in resources {
+        let request = sparq_policy::Request::new(format!("{ODRL_NS}read"))
+            .on(resource.clone())
+            .by(query.agent.clone());
+        for policy in &policies {
+            let request = with_group_memberships(request.clone(), policy, &ds.group_memberships);
+            store.materialize_odrl_policy(policy, &request)?;
+        }
+    }
+    Ok(store)
+}
+
+/// How many solutions `rows`, an answer to `query`, stand for: a count says it.
+fn solutions_in(query: &QueryFixture, rows: &[String]) -> usize {
+    if query.class != QueryClass::Aggregate {
+        return rows.len();
+    }
+    let count = rows.first().and_then(|row| row.split('"').nth(1));
+    count.and_then(|count| count.parse().ok()).unwrap_or(0)
+}
+
+/// Whether `rows` lack some that the query should have, and have none that it shouldn't.
+fn only_lacks_rows(query: &QueryFixture, rows: &[String]) -> bool {
+    let expected = &query.expected_rows;
+    solutions_in(query, rows) < solutions_in(query, expected)
+        && (query.class == QueryClass::Aggregate || rows.iter().all(|r| expected.contains(r)))
+}
+
 /// The engine's mode for a request, which asks for one mode in all four generators.
 fn queried_mode(mode: &AccessMode) -> Mode {
     match mode {
@@ -942,7 +1116,13 @@ fn run_w4_concurrent(
     }
     let ml = model_label(model);
 
-    let store = match build_store(uc, model, intents, group_memberships, policy) {
+    let store = match build_store(
+        uc,
+        model,
+        &resource_data_nquads(intents),
+        group_memberships,
+        policy,
+    ) {
         Ok(s) => s,
         Err(e) => return Outcome::Failed { mismatch: e },
     };
@@ -1096,6 +1276,8 @@ fn anti_vacuity_check() -> Result<(), String> {
 // ── Use-case dataset wrappers ─────────────────────────────────────────────────────────
 
 struct LiveDataset {
+    data_nquads: Vec<String>,
+    queries: Vec<QueryFixture>,
     group_memberships: BTreeMap<String, BTreeSet<String>>,
     intents: Vec<IntentRow>,
     wac_policy: Vec<sparq_acbench::CompiledPolicy>,
@@ -1107,6 +1289,8 @@ struct LiveDataset {
 impl LiveDataset {
     fn from_personal(ds: personal::PersonalDataset) -> Self {
         Self {
+            data_nquads: ds.data_nquads,
+            queries: ds.queries,
             group_memberships: ds.group_memberships,
             intents: ds.intents,
             wac_policy: ds.wac_policy,
@@ -1118,6 +1302,8 @@ impl LiveDataset {
 
     fn from_project_mgmt(ds: project_mgmt::ProjectMgmtDataset) -> Self {
         Self {
+            data_nquads: ds.data_nquads,
+            queries: ds.queries,
             group_memberships: ds.group_memberships,
             intents: ds.intents,
             wac_policy: ds.wac_policy,
@@ -1129,6 +1315,8 @@ impl LiveDataset {
 
     fn from_financial(ds: financial::FinancialDataset) -> Self {
         Self {
+            data_nquads: ds.data_nquads,
+            queries: ds.queries,
             group_memberships: ds.group_memberships,
             intents: ds.intents,
             wac_policy: ds.wac_policy,
@@ -1140,6 +1328,8 @@ impl LiveDataset {
 
     fn from_consortium(ds: consortium::ConsortiumDataset) -> Self {
         Self {
+            data_nquads: ds.data_nquads,
+            queries: ds.queries,
             group_memberships: ds.group_memberships,
             intents: ds.intents,
             wac_policy: ds.wac_policy,
@@ -1266,6 +1456,12 @@ fn main() -> ExitCode {
             emit(uc, "W2-live", ml, &w2);
             bump(&mut summary, uc, &w2);
             report.record(format!("W2-live/{uc}/{ml}"), w2);
+
+            // ── W2 queries of the generator ───────────────────────────────────────────
+            let queries = run_w2_queries(uc, model, &ds);
+            emit(uc, "W2-queries", ml, &queries);
+            bump(&mut summary, uc, &queries);
+            report.record(format!("W2-queries/{uc}/{ml}"), queries);
 
             // ── W4 concurrent readers ─────────────────────────────────────────────────
             let w4 = run_w4_concurrent(
