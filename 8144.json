@@ -1,0 +1,14 @@
+{
+ "pr": 8144,
+ "sha": "4299b03c1419dd7562aa3202735290ac3c2f1ee2",
+ "title": "fix(cli): read every format name alike and refuse unknown options",
+ "message": "",
+ "thread": "cmsg_01SxfworQBfyevnJT75QXMSGG78DbmPZBSmit8y7Npk7jP",
+ "joined": "2026-12-31T00:24:58.772719+00:00",
+ "hold_from": "2026-12-31T00:24:58.772719+00:00",
+ "reruns": 0,
+ "built_with": "",
+ "fixes_main": "",
+ "note": "",
+ "side_check_ok": ""
+}
