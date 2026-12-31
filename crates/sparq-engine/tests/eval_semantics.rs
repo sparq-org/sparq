@@ -342,6 +342,45 @@ mod count_distinct {
         ]);
     }
 
+    /// A member that fails counts as in any other aggregate: SUM has no answer then, COUNT leaves
+    /// it out. A member without a value is left out by both.
+    #[test]
+    fn weighted_members_can_fail_or_be_unbound() {
+        let g = group_fixture();
+        let row = |values: &str, member: &str| {
+            let query_text = format!("SELECT (SUM({member}) AS ?s) (COUNT({member}) AS ?n) {{ VALUES ?v {{ {values} }} }}");
+            let rows = query(&g, &query_text).unwrap().rows;
+            rows[0].iter().map(|cell| cell.as_ref().map(|term| term.to_string())).collect::<Vec<_>>()
+        };
+        let weighted = "?v * MULTIPLICITY()";
+        assert_eq!(row("2 2 5", weighted), [Some(int_lit(9)), Some(int_lit(2))]);
+        assert_eq!(row("2 2 'x' 5", weighted), [None, Some(int_lit(2))]);
+        assert_eq!(row("2 2 UNDEF 5", weighted), [None, Some(int_lit(2))]);
+        assert_eq!(row("2 2 UNDEF 5", "IF(MULTIPLICITY() > 0, ?v, 0)"), [Some(int_lit(7)), Some(int_lit(2))]);
+    }
+
+    /// A variable may stand in a triple term within a triple term only.
+    #[test]
+    fn variables_in_nested_triple_terms_match() {
+        let g = Graph::load_str(
+            "PREFIX : <urn:>
+             :r :claim <<( :s :p <<( :a :q 1 )>> )>>, <<( :s :p <<( :b :q 2 )>> )>>, <<( :s :p <<( :b :r 3 )>> )>>, <<( :s :p 4 )>> .",
+            "turtle",
+        ).unwrap();
+        for (pattern, found) in [
+            ("<<( :s :p <<( ?x :q ?y )>> )>>", vec![1, 2]),
+            ("<<( :s :p <<( :b :q ?y )>> )>>", vec![2]),
+            ("<<( :s :p <<( :b ?x ?y )>> )>>", vec![2, 3]),
+            ("<<( :s :p <<( [] :q ?y )>> )>>", vec![1, 2]),
+            ("<<( ?x :p <<( :a :q ?y )>> )>>", vec![1]),
+            ("<<( :s :p <<( :a :r ?y )>> )>>", vec![]),
+        ] {
+            let result = query(&g, &format!("PREFIX : <urn:> SELECT ?y {{ :r :claim {pattern} }} ORDER BY ?y")).unwrap();
+            let rows: Vec<_> = result.rows.iter().map(|row| row[0].as_ref().unwrap().to_string()).collect();
+            assert_eq!(rows, found.into_iter().map(int_lit).collect::<Vec<_>>(), "{pattern}");
+        }
+    }
+
     #[test]
     fn grouped_aggregates_ignore_triple_term_witnesses() {
         let g = Graph::load_str(

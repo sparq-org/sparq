@@ -380,6 +380,22 @@ fn max_keeps_the_float_over_a_smaller_later_double() {
     assert!(m.contains("double"), "MIN must be the smaller double, got {m}");
 }
 
+/// Nor does a comparison with an `xsd:float` round a decimal twice: its nearest double lies in the
+/// middle between two floats.
+#[test]
+fn a_comparison_with_a_float_rounds_once() {
+    let next = "'1.0000001'^^xsd:float";
+    let near = "1.0000000596046447753906250001";
+    let data = format!("@prefix xsd: <{XSD}> . <urn:s> <urn:a> {next} ; <urn:b> {near} .").replace('\'', "\"");
+    let g = Graph::load_str(&data, "ttl").unwrap();
+    for (a, b, equal) in [("?a", "?b", true), ("?a", near, true), (next, "?b", true), (next, near, true), ("?b", "1.0", false)] {
+        for (condition, kept) in [(format!("{a} = {b}"), equal), (format!("{a} != {b}"), !equal), (format!("{b} = {a}"), equal), (format!("{a} > {b}"), !equal)] {
+            let q = format!("PREFIX xsd: <{XSD}> ASK {{ ?s <urn:a> ?a ; <urn:b> ?b FILTER({condition}) }}");
+            assert_eq!(ask(&g, &q), kept, "{condition}");
+        }
+    }
+}
+
 /// A cast to `xsd:float` rounds the source once, writes the shortest digits of that float, and
 /// overflows to the XSD infinities.
 #[test]

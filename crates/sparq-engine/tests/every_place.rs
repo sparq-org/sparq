@@ -12,7 +12,7 @@ use std::fmt::Write;
 
 const PREFIXES: &str = "PREFIX : <http://ex/> PREFIX xsd: <http://www.w3.org/2001/XMLSchema#> ";
 
-const NUMBERS: [&str; 28] = [
+const NUMBERS: [&str; 30] = [
     "0",
     "1",
     "-1",
@@ -41,6 +41,10 @@ const NUMBERS: [&str; 28] = [
     "16777217",
     "\"01\"^^xsd:byte",
     "\"1.5\"^^xsd:integer",
+    // The next float after 1, and a decimal that rounds to it, though the nearest double is the
+    // middle between the two floats and rounds to 1.
+    "\"1.0000001\"^^xsd:float",
+    "1.0000000596046447753906250001",
 ];
 
 const TIMES: [&str; 14] = [

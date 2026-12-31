@@ -484,6 +484,36 @@ fn the_regex_memo_holds_a_bounded_amount() {
     }
 }
 
+/// The memo fills up to its bound exactly. Then the oldest computed patterns go, as many as needed.
+#[cfg(feature = "regex")]
+#[test]
+fn the_regex_memo_drops_the_oldest_patterns_first() {
+    use super::super::regex_cache;
+    const HELD: usize = 64 << 20;
+    const EACH: usize = 1 << 20;
+    // Whether the pattern was still there. If not, it is now.
+    let known = |pattern: &str, flags: &str, written| {
+        let before = regex_cache::compile_count();
+        assert!(regex_cache::get(pattern, flags, written).is_some());
+        regex_cache::compile_count() == before
+    };
+    assert!(!known("written", "", true));
+    let patterns: Vec<String> = (10..50).map(|i| format!("a{i}")).collect();
+    let text = patterns.concat().len();
+    assert!(patterns.iter().all(|p| !known(p, "", false)));
+    assert_eq!(regex_cache::entries(), (41, 40 * EACH + text));
+    let flags = "i".repeat(HELD - 41 * EACH - text - 1);
+    assert!(!known("b", &flags, false));
+    assert_eq!(regex_cache::entries(), (42, HELD));
+    assert!(!known("a50", "", false));
+    assert_eq!(regex_cache::entries(), (42, HELD));
+    assert!(!known("a5123", "", false));
+    assert_eq!(regex_cache::entries(), (41, HELD - EACH - 1));
+    let left = [("written", "", true), ("a13", "", false), ("b", &*flags, false), ("a50", "", false)];
+    assert!(left.iter().all(|(p, f, written)| known(p, f, *written)));
+    assert!(["a10", "a11", "a12"].iter().all(|p| !known(p, "", false)));
+}
+
 /// Each level of nested EXISTS shares the outer terms, and the first copy is counted.
 #[test]
 fn nested_exists_does_not_copy_the_outer_strings_at_each_level() {
@@ -699,6 +729,147 @@ fn each_check_refuses_one_byte_above_its_bound() {
         (before, budget::failure())
     });
     assert_eq!(failed, (None, Some(REFUSED)));
+}
+
+fn text_of(bytes: usize) -> Term {
+    // The datatype counts too.
+    let datatype = oxrdf::vocab::xsd::STRING.as_str().len();
+    Literal::new_simple_literal("x".repeat(bytes - datatype)).into()
+}
+
+#[test]
+fn a_term_counts_all_its_text() {
+    let node = |n: usize| oxrdf::NamedNode::new_unchecked("n".repeat(n));
+    let tagged = Literal::new_language_tagged_literal_unchecked("abcde", "en-gb");
+    let tag = tagged.datatype().as_str().len() + 5;
+    let blank = oxrdf::BlankNode::new_unchecked("b".repeat(11));
+    for (term, bytes) in [
+        (node(7).into(), 7),
+        (blank.clone().into(), 11),
+        (tagged.clone().into(), 5 + tag),
+        (oxrdf::Triple::new(node(3), node(19), tagged).into(), 3 + 19 + 5 + tag),
+        (oxrdf::Triple::new(blank, node(2), node(23)).into(), 11 + 2 + 23),
+    ] {
+        assert_eq!(term_bytes(&term), bytes, "{term}");
+        // The other count, of the heap, leaves out the value itself, and writes a triple term out.
+        #[cfg(not(any(target_arch = "wasm32", feature = "vectorized")))]
+        if !matches!(term, Term::Triple(_)) {
+            assert_eq!(super::super::borrowed::Computed::Value(Value::Term(term)).heap_bytes(), bytes);
+        }
+    }
+    for (bytes, long) in [(SMALL_BYTES, false), (SMALL_BYTES + 1, true)] {
+        assert_eq!(is_long(&text_of(bytes)), long);
+        #[cfg(feature = "parallel")]
+        assert_eq!(counted_alone(bytes), if long { bytes - FREE_BYTES } else { 0 });
+    }
+}
+
+/// What is held reaches the bound exactly, one byte more is refused, and all of it is given back.
+#[test]
+fn what_is_held_is_counted_exactly() {
+    let term = text_of(5000);
+    let bytes = counted(5000);
+    let with_room_for = |held: usize| with_bounds(usize::MAX, held, ComputedStrings::default);
+    for (held, fits) in [(bytes, true), (bytes - 1, false)] {
+        let strings = with_room_for(held);
+        assert_eq!(strings.hold_bytes(bytes).is_ok(), fits);
+        assert_eq!(strings.mark(), bytes);
+        #[cfg(feature = "parallel")]
+        {
+            strings.release(bytes);
+            assert_eq!(strings.mark(), 0);
+            assert_eq!(strings.hold(&term).is_ok(), fits);
+            assert!(strings.hold(&text_of(SMALL_BYTES)).is_ok());
+            assert_eq!(strings.mark(), bytes);
+        }
+        #[cfg(all(feature = "parallel", not(any(target_arch = "wasm32", feature = "vectorized"))))]
+        {
+            strings.release(bytes);
+            assert_eq!(strings.try_hold(&term), fits);
+            assert!(strings.try_hold(&text_of(SMALL_BYTES)));
+            assert_eq!(strings.mark(), bytes);
+        }
+        let mut template = TemplateBytes { max: held + 7, bytes: 0 };
+        assert_eq!(template.add(7, [&term].into_iter()).is_ok(), fits);
+    }
+    // An interned term is stored twice, and each copy in the result counts once.
+    for (held, fits) in [(4 * bytes, true), (4 * bytes - 1, false)] {
+        let mut strings = with_room_for(held);
+        let (short, long) = (LOCAL_BASE + 1, LOCAL_BASE + 2);
+        strings.retain(short, &text_of(FREE_BYTES));
+        strings.retain(long, &term);
+        assert_eq!((strings.long_bytes(short), strings.long_bytes(long)), (0, bytes));
+        assert_eq!(strings.mark(), 2 * bytes);
+        let row = [long, short, long];
+        let output = strings.check_output([&row[..]].into_iter(), &[Some(0), None, Some(1), Some(2)]);
+        assert_eq!(output.is_ok(), fits);
+        let other = with_room_for(held);
+        other.hold_id_of(&strings, long).unwrap();
+        assert_eq!(other.mark(), bytes);
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            strings.forget_from(3);
+            assert_eq!(strings.mark(), 2 * bytes);
+            strings.forget_from(2);
+            assert_eq!((strings.mark(), strings.long_bytes(long)), (0, 0));
+        }
+    }
+}
+
+/// A guard counts long strings at once and short ones in batches, and gives both back.
+#[test]
+fn a_guard_counts_and_gives_back() {
+    let mut strings = with_bounds(usize::MAX, usize::MAX, ComputedStrings::default);
+    let long = LOCAL_BASE;
+    strings.retain(long, &text_of(5000));
+    let before = strings.mark();
+    let guard = strings.scoped();
+    let held = || strings.mark() - before;
+    guard.add_id(long).unwrap();
+    assert_eq!(held(), counted(5000));
+    guard.add(SMALL_BYTES + 1).unwrap();
+    assert_eq!(held(), counted(5000) + SMALL_BYTES + 1);
+    drop(guard);
+    assert_eq!(held(), 0);
+    let guard = strings.scoped();
+    let batch = SMALL_BATCH / SMALL_BYTES;
+    for i in 1..=2 * batch {
+        guard.add(SMALL_BYTES).unwrap();
+        assert_eq!(held(), i / batch * SMALL_BATCH, "{i}");
+    }
+    drop(guard);
+    assert_eq!(held(), 0);
+    let guard = strings.scoped();
+    for (len, count) in [(SMALL_BYTES, 0), (SMALL_BYTES + 1, counted(SMALL_BYTES + 1)), (9000, counted(9000))] {
+        guard.grow_to(len).unwrap();
+        assert_eq!(held(), count, "{len}");
+    }
+}
+
+/// A string keeps a little room to grow, and gives back more than that.
+#[test]
+fn a_finished_string_keeps_little_spare_room() {
+    for (spare, kept) in [(SMALL_BYTES, true), (SMALL_BYTES + 1, false), (100 * SMALL_BYTES, false)] {
+        let mut text = String::with_capacity(5 + spare);
+        text.push_str("abcde");
+        assert_eq!(text.capacity(), 5 + spare);
+        let text = compact(text);
+        assert_eq!(text, "abcde");
+        assert_eq!(text.capacity() == 5 + spare, kept, "{spare}");
+    }
+}
+
+#[cfg(feature = "regex")]
+#[test]
+fn a_replacement_is_cut_between_its_references() {
+    for (text, pieces) in [
+        ("abc${12}$1", &["abc${12}", "$1"][..]),
+        ("$1abc${12}de$$f${3", &["$1abc", "${12}de", "$$f", "${3"]),
+        ("abc", &["abc"]),
+        ("", &[]),
+    ] {
+        assert_eq!(reference_pieces(text).collect::<Vec<_>>(), pieces, "{text}");
+    }
 }
 
 /// A fold stops at the member that crosses the bound, also while its text still grows.
