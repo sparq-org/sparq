@@ -15,7 +15,7 @@ expression infers `(focus, predicate, v)` per evaluated `v`). Rules honour
 Rule conditions and node-expression filters in `apply_rules` use SHACL 1.0
 conformance, where results at any severity prevent a shape from conforming.
 
-`Cargo.toml`: `sparq-shacl = { path = "...", features = ["shacl-af"] }`
+`Cargo.toml`: `sparq-shacl = { path = "../sparq-shacl", features = ["shacl-af"] }`
 
 ```rust
 use sparq_core::Graph;
@@ -61,7 +61,7 @@ constant IRI/literal; a path expression `[ sh:path P ; sh:nodes N? ]` (any SHACL
 property path; the optional `sh:nodes` is itself a node expression giving the start
 nodes, default `sh:this`); a filter-shape expression `[ sh:filterShape S ; sh:nodes
 N ]` (the nodes of `N` conforming to shape `S`); `[ sh:intersection ( … ) ]`; `[
-sh:union ( … ) ]`; a bare `rdf:list` (a SHACL 1.2 list expression — its members in
+sh:union ( … ) ]`; a bare RDF list (a SHACL 1.2 list expression — its members in
 order, preserving duplicates); and the **function-expression form** (sq-mk9n). These
 nest.
 
@@ -70,7 +70,7 @@ nest.
 `if`/`then`/`else`, `exists`, `limit`, `offset`, `instancesOf`, `nodesMatching`,
 `flatMap`, `findFirst`, `matchAll`, `remove`, `orderBy`, `var` (`"focusNode"` ⇒
 the focus; any other name resolves against a caller-supplied `Scope`, sq-u5rxj) —
-plus a custom `sh:SPARQLFunction` IRI applied to a `sh:list` of arguments
+plus a custom `sh:SPARQLFunction` IRI applied to an RDF list of arguments
 (dispatched through the SPARQL engine with the ordered `sh:parameter` variables
 pre-bound). An unregistered function IRI is dropped (lenient), inferring nothing. So is an
 expression that names two functions (only `limit` and `offset` go together), gives a parameter

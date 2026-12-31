@@ -179,6 +179,7 @@ async fn wrap_and_unwrap_round_trip() {
         let context = context("https://pods.example/alice/");
         let (secret, wrapped) = provider.generate_data_key(&context).await.unwrap();
         assert_eq!(wrapped.provider_id, "azure-kv");
+        assert_eq!(provider.id(), "azure-kv");
         assert_eq!(wrapped.kek_id, format!("{}/{}", KEY_URL, VERSION));
         let restored = WrappedKey::from_bytes(&wrapped.to_bytes().unwrap()).unwrap();
         assert_eq!(
@@ -382,6 +383,44 @@ fn scripted(service: Arc<Script>, metadata: Arc<Script>) -> AzureKeyVaultKeyProv
 
 const TOKEN: (u16, &str) = (200, r#"{"access_token":"t","expires_on":"4102444800"}"#);
 
+/// A token is used again while it lasts more than five minutes longer. One whose end
+/// can't be read is asked for again.
+#[tokio::test]
+async fn a_token_is_kept_until_shortly_before_it_expires() {
+    for (answer, fetches) in [
+        (r#"{"access_token":"t","expires_on":"1765843500"}"#, 2),
+        (r#"{"access_token":"t","expires_on":"1765843501"}"#, 1),
+        (r#"{"access_token":"t","expires_on":1765843501}"#, 1),
+        (r#"{"access_token":"t","expires_on":"tomorrow"}"#, 2),
+        (r#"{"access_token":"t"}"#, 2),
+    ] {
+        let identity = Script::new(&[(200, answer)]);
+        let provider = scripted(Script::new(&[(400, "")]), identity.clone());
+        let alice = context("https://pods.example/alice/");
+        let stored = record(WrapAlgorithm::A256Kw, &[0; 72]);
+        for _ in 0..2 {
+            let refused = provider.unwrap(&stored, &alice).await;
+            assert_eq!(refused.unwrap_err(), Error::AuthenticationFailed);
+        }
+        assert_eq!(identity.calls(), fetches, "{answer}");
+    }
+}
+
+/// Without a time fixed by a test, tokens are held against the clock of the system.
+#[test]
+fn the_time_is_the_systems() {
+    let mut provider = scripted(Script::new(&[TOKEN]), Script::new(&[TOKEN]));
+    assert_eq!(provider.now().unwrap(), FIXED_TIME);
+    provider.clock = None;
+    let system = || {
+        let since = SystemTime::now().duration_since(UNIX_EPOCH);
+        since.unwrap().as_secs()
+    };
+    let before = system();
+    let now = provider.now().unwrap();
+    assert!((before..=system()).contains(&now), "{now}");
+}
+
 /// Only an `unwrapkey` 400 says that a block does not authenticate. Throttling and
 /// server errors are tried again; an identity, policy or key answer is not.
 #[tokio::test(start_paused = true)]
@@ -444,6 +483,37 @@ async fn a_lost_connection_to_the_identity_endpoint_is_retried() {
         Error::CredentialsUnavailable
     );
     assert_eq!((service.calls(), metadata.calls()), (0, 4));
+}
+
+/// The instance metadata service answers 404 or 410 while it is updated. From another
+/// identity endpoint they are final.
+#[tokio::test(start_paused = true)]
+async fn an_instance_metadata_service_that_is_updated_is_asked_again() {
+    let alice = context("https://pods.example/alice/");
+    let app_service = AzureIdentitySource::AppService {
+        endpoint: "http://localhost:4141/msi/token".to_owned(),
+        header: "header".to_owned(),
+    };
+    for (source, status, calls) in [
+        (AzureIdentitySource::InstanceMetadata, 404, 2),
+        (AzureIdentitySource::InstanceMetadata, 410, 2),
+        (AzureIdentitySource::InstanceMetadata, 403, 1),
+        (app_service.clone(), 404, 1),
+        (app_service, 410, 1),
+    ] {
+        let metadata = Script::new(&[(status, ""), TOKEN]);
+        let provider = AzureKeyVaultKeyProvider::with_transports(
+            AzureKeyVaultOptions::new(KEY_URL, WrapAlgorithm::A256Kw),
+            source,
+            Box::new(FakeVault::new()),
+            Box::new(metadata.clone()),
+        )
+        .unwrap()
+        .with_fixed_time(FIXED_TIME);
+        let answer = provider.generate_data_key(&alice).await;
+        assert_eq!(answer.is_ok(), calls == 2, "{}", status);
+        assert_eq!(metadata.calls(), calls, "{}", status);
+    }
 }
 
 /// One throttled, failed or lost answer must not fail a key operation, and so a boot.
@@ -537,6 +607,16 @@ async fn a_record_naming_another_key_or_algorithm_is_refused() {
         provider.unwrap(&forged, &context).await.unwrap_err(),
         Error::MalformedInput
     );
+
+    // Neither a block with more after it nor an empty one is sent to the vault.
+    vault.requests.lock().unwrap().clear();
+    let mut longer = wrapped.clone();
+    longer.bytes.push(0);
+    for malformed in [longer, record(WrapAlgorithm::RsaOaep256, &[])] {
+        let refused = provider.unwrap(&malformed, &context).await;
+        assert_eq!(refused.unwrap_err(), Error::MalformedInput);
+    }
+    assert!(vault.requests().is_empty());
 }
 
 #[tokio::test]

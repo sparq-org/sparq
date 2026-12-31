@@ -153,3 +153,49 @@ fn thing_allows_generated_witnesses_but_excludes_literal_objects() {
         &["<urn:ex:b>"],
     );
 }
+
+#[test]
+fn star_without_columns_keeps_witnesses_private_after_serialization() {
+    check(":a :p :b, :c .", "SELECT * { :a :p [] }", &[""]);
+    check(":a a :A .", "SELECT * { :a :p [] }", &[""]);
+    check(":a a :B .", "SELECT * { :a :p [] }", &[]);
+}
+
+#[test]
+fn independent_witnesses_do_not_join_each_other_or_hidden_variables() {
+    let data = ":a :u :b ; :v :c ; :w :d .";
+    check(data, "SELECT ?x { ?x :u [] ; :v [] }", &["<urn:ex:a>"]);
+    check(
+        data,
+        "SELECT ?x { ?x :u ?__ql0 ; :v [] ; :w [] }",
+        &["<urn:ex:a>"],
+    );
+}
+
+#[test]
+fn reduction_can_restore_a_language_tagged_literal() {
+    check(
+        ":a :name 'Alice'@en, 'Alice'@fr .",
+        "SELECT ?name { ?s :name ?name, 'Alice'@en }",
+        &["\"Alice\"@en", "\"Alice\"@fr"],
+    );
+}
+
+#[test]
+fn blank_class_error_identifies_the_blank_node() {
+    let q = SparqlParser::new().parse_query("ASK { ?x a _:c }").unwrap();
+    assert!(rewrite(&q, &[])
+        .unwrap_err()
+        .to_string()
+        .contains("blank node"));
+}
+
+#[test]
+fn a_domain_witness_is_independent_of_an_existing_blank_node() {
+    check(
+        "@prefix rdfs: <http://www.w3.org/2000/01/rdf-schema#> .
+         :r rdfs:domain :D . :a :r :b ; :s :c .",
+        "SELECT ?x { ?x a :D ; :s [] }",
+        &["<urn:ex:a>"],
+    );
+}

@@ -115,7 +115,7 @@ impl ActiveContext {
             .term_definitions
             .iter()
             .collect();
-        terms.sort_by(|(a, _), (b, _)| a.len().cmp(&b.len()).then(a.cmp(b)));
+        crate::sort::sort_by(&mut terms, |(a, _), (b, _)| a.len().cmp(&b.len()).then(a.cmp(b)));
 
         for &(term, term_def) in &terms {
             // §4.3 step 4.1: skip terms with a null IRI mapping.

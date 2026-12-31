@@ -46,9 +46,8 @@ Importing this `test` gives you, with no boilerplate:
    If a state is not observable, add a `data-*`/role hook to the component + a `runner-state.ts`
    map entry — do not poll.
 2. **Hermetic network.** A test that touches the real network is a bug. External APIs are
-   fixture-routed. To also seal the coi-serviceworker bypass (needed for the `/download` github
-   assertions and to OBSERVE every request for the zero-network invariant), add
-   `test.use({ serviceWorkers: "block" })` — the `download-page.spec.ts` pattern.
+   fixture-routed. The service worker of the prover page bypasses the routes; a spec for that page
+   can seal it with `test.use({ serviceWorkers: "block" })`.
 3. **Stable selectors.** `getByRole` / `data-testid` / `data-*` only — never Tailwind classes.
 4. **Pinned renderers.** Browsers are pinned by the Playwright version lock (see the visual bead).
 5. **Anti-flake bar.** Every new spec must pass `npm run test:e2e:stress` (`--repeat-each=5

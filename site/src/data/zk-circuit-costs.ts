@@ -1,4 +1,4 @@
-// [OPUS-4.8] sq-1s2 family — typed accessor over the per-member ZK circuit cost +
+// sq-1s2 family — typed accessor over the per-member ZK circuit cost +
 // semantics snapshot (src/data/zk-circuit-costs.json). The JSON is the SINGLE SOURCE
 // OF TRUTH for every gate count, timing and "what this proves" string the site
 // renders; nothing here hard-codes a number or a semantics claim. Gate counts are the
@@ -21,7 +21,8 @@ export interface ZkCircuitMember {
   primitive: string;
   /** True only for the one statement proven live in-browser today (filter_int_d2). */
   exercised_live: boolean;
-  /** Deterministic `bb gates -s ultra_honk` circuit_size. */
+  /** Deterministic `bb gates -s ultra_honk` circuit_size, written from the snapshot by
+   *  bench/zk-compose/scripts/gate_files.py. */
   gate_count: number;
   /** Indicative single-thread prove ms (non-canonical); null = unmeasured. */
   prove_ms_t1: number | null;
@@ -43,6 +44,8 @@ interface ZkCircuitCostsFile {
   gate_tool: string;
   bb_version: string;
   nargo_version: string;
+  /** How many circuits the snapshot has. This file describes a part of them. */
+  circuits_in_snapshot: number;
   timing_caveat: string;
   soundness_caveat: string;
   constant_family_costs: ConstantFamilyCosts;
@@ -56,6 +59,7 @@ export const ZK_CONSTANT_COSTS: ConstantFamilyCosts = data.constant_family_costs
 export const ZK_GATE_TOOL = data.gate_tool;
 export const ZK_BB_VERSION = data.bb_version;
 export const ZK_NARGO_VERSION = data.nargo_version;
+export const ZK_CIRCUITS_IN_SNAPSHOT = data.circuits_in_snapshot;
 export const ZK_TIMING_CAVEAT = data.timing_caveat;
 export const ZK_SOUNDNESS_CAVEAT = data.soundness_caveat;
 
@@ -87,7 +91,7 @@ export function zkFamilyOf(member: string): ZkFamilyKey {
   return "revoke";
 }
 
-/** Hotspot extremes, derived (not hard-coded) for the cost-breakdown call-outs. */
+/** Hotspot extremes of the members described here, derived (not hard-coded) for the cost-breakdown call-outs. */
 export const ZK_HEAVIEST: ZkCircuitMember = ZK_MEMBERS_BY_GATES[0];
 export const ZK_CHEAPEST: ZkCircuitMember =
   ZK_MEMBERS_BY_GATES[ZK_MEMBERS_BY_GATES.length - 1];

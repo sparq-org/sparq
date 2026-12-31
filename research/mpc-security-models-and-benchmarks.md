@@ -276,6 +276,12 @@ malicious security (guarantee D) on the hidden-join path.
 
 ## 4. Privacy / leakage analysis + the privacy-vs-performance frontier
 
+> **[RECONCILED 2026-12-30]** §4.1 to §4.3 describe the crate of 2026-06-15. Two things that they
+> call missing are built: an output of a fixed or noised size, and match bits that stay
+> secret-shared. `HiddenValueJoin::join`, which opened a bit per pair, was removed. For the state
+> per operator see [`mpc-sparql-capability-matrix.md`](./mpc-sparql-capability-matrix.md). §4.4 is
+> up to date.
+
 ### 4.1 What sparq hides today, and what it leaks
 
 The two cross-holder paths sit at OPPOSITE ends of the frontier:
@@ -349,11 +355,28 @@ Doquet/Adore differential obliviousness). Full obliviousness pads joins to `|L|�
 and only modestly above the true size — Doquet/Adore report up to an order-of-magnitude
 speedup vs full obliviousness. For the four-flatmate aggregate the result is a fixed-size
 boolean so L1 is already closed for THAT query; the moment a query returns a *set* (any
-non-aggregate SELECT projection), result-size leakage is live and unmitigated.
+non-aggregate SELECT projection), the size of the result has to be padded or it leaks.
+
+**[RECONCILED 2026-12-30] Built in `crates/sparq-mpc/src/dp.rs`** (bead `sq-shk5`).
+`HiddenValueJoin::dp_batched_join`, `dp_join_output` and `dp_set_output_to_recipient` release the
+true size plus random padding, and never more than the public bound. Each of `t + 1` compute
+parties draws its own padding, so no group of `t` parties can subtract all of it. `BudgetLedger`
+holds an (ε,δ) account for each relying party, and refuses a release that would exceed it before
+any noise is drawn. Nothing else uses this module yet. `run_federated` does not need it: its join
+is disclosed, and its hidden part discloses one bit.
+
+**What the noise hides, and from whom.** It limits what the compute parties, and anyone else who
+sees only the number of slots, learn about the true size. It does **not** hide the true size from
+the authorised recipient. The recipient opens the slots, drops the dummies and counts the rows, and
+no method can prevent that for an exact result. Compute parties that cooperate with the recipient
+know the true size too.
 
 **Residual-leak honesty (state loudly per the empirical-honesty rule):** DP result-size
-leaks the query exists + an (ε,δ)-noised size; over repeated queries the budget composes
-(must track an ε budget — ShrinkWrap's optimizer). NOT information-theoretic. Differential
+leaks the query exists + an (ε,δ)-noised size. Over repeated queries the budget composes: the
+ledger adds the charges up, or uses the optimal composition theorem for a number of releases that
+is fixed in advance. The guarantee needs a correct `sensitivity`, which the caller states and
+nothing checks, and parties that follow the protocol (honest majority, semi-honest, no external
+review). NOT information-theoretic. Differential
 obliviousness on access patterns (Doquet/Adore) is (ε,δ)-DP, not perfect hiding (designed
 for TEE; the length-DP idea transfers to MPC opened values). Disclosed-key join leaks
 everything disclosed. Per-pair `secure_equal` opening leaks the full match graph (L2).
@@ -621,7 +644,9 @@ composition is the contribution AND the principal research risk.**
    "configurable long-term" deliverable; turns the trust model into a stated requirement a
    backend is matched against, refusing (not downgrading) dishonest-majority-malicious.
 4. **DP result-size + oblivious-shuffle output path for set-returning joins** — the
-   cheapest real privacy win (closes L1/L2 for any non-aggregate SELECT).
+   cheapest real privacy win. **[RECONCILED 2026-12-30]** Built for the hidden join: match bits
+   stay secret-shared (L2), and the noise limits what the compute parties learn about the size
+   (L1). The recipient still learns the true size (§4.4).
 5. **IT-MAC for the degree-`2t` equality open at n=2t+1** — closes the one real
    active-security (and confidentiality, per 2025/1026) hole on the hidden-join path,
    promoting `secure_equal` from SemiHonestOnly to Abort at minimal N.

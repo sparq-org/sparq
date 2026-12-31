@@ -1,6 +1,6 @@
 ---
 name: shacl-validation
-description: "Validate RDF data against SHACL shapes with the sparq engine: SHACL Core constraints (class, datatype incl. the SHACL-1.2 disjunctive list form, cardinality, ranges, paths, logical, node/property, qualified, closed incl. sh:ByTypes, in/hasValue, the SHACL-1.2 list constraints sh:memberShape / sh:uniqueMembers / sh:min+maxListLength / sh:uniqueValuesFor, and the SHACL-1.2 value constraints sh:subsetOf / sh:someValue / sh:singleLine / sh:rootClass with path-valued sh:equals/disjoint/lessThan comparands and severity-threshold sh:conforms), SHACL-SPARQL sh:sparql constraints (§5.2), and custom SPARQL-based constraint components (sh:ConstraintComponent, §6) — then read the conformance/violations validation report as N-Triples, deterministic JSON, W3C report-vocabulary Turtle, or human text. Also runs opt-in SHACL Advanced Features (SHACL-AF) rules — sh:rule (sh:TripleRule + sh:SPARQLRule) — to INFER triples (feature `shacl-af`), and assembles the shapes graph itself — sh:shapesGraph discovery + transitive owl:imports closure via a caller-supplied loader (feature `imports`). Use when an agent needs to check whether a sparq_core::Graph conforms to shapes, run shape validation, produce a SHACL validation report, assemble a shapes graph from sh:shapesGraph/owl:imports references, or apply SHACL rules to infer/expand a graph (or a dataset over explicit named-graph scopes) in Rust."
+description: "Validate RDF data against SHACL shapes with the sparq engine: SHACL Core constraints (class, datatype incl. the SHACL-1.2 disjunctive list form, cardinality, ranges, paths, logical, node/property, qualified, closed incl. sh:ByTypes, in/hasValue, the SHACL-1.2 list constraints sh:memberShape / sh:uniqueMembers / sh:minListLength / sh:maxListLength, sh:uniqueValuesFor, and the SHACL-1.2 value constraints sh:subsetOf / sh:someValue / sh:singleLine / sh:rootClass with path-valued sh:equals/disjoint/lessThan comparands and severity-threshold sh:conforms), SHACL-SPARQL sh:sparql constraints (§5.2), and custom SPARQL-based constraint components (sh:ConstraintComponent, §6) — then read the conformance/violations validation report as N-Triples, deterministic JSON, W3C report-vocabulary Turtle, or human text. Also runs opt-in SHACL Advanced Features (SHACL-AF) rules — sh:rule (sh:TripleRule + sh:SPARQLRule) — to INFER triples (feature `shacl-af`), and assembles the shapes graph itself — sh:shapesGraph discovery + transitive owl:imports closure via a caller-supplied loader (feature `imports`). Use when an agent needs to check whether a sparq_core::Graph conforms to shapes, run shape validation, produce a SHACL validation report, assemble a shapes graph from sh:shapesGraph/owl:imports references, or apply SHACL rules to infer/expand a graph (or a dataset over explicit named-graph scopes) in Rust."
 ---
 
 # sparq-shacl-validation
@@ -27,16 +27,12 @@ failures. `validate_strict_shacl10`, `conforms` and legacy `apply_rules` ignore
 shape-owned conditions during shape evaluation. `apply_rules` still checks
 conditions on rules and uses SHACL 1.0 conformance for node-expression filters.
 
-`sparq-shacl` is an **opt-in** crate: depending on it is what turns on SHACL. It is
-NOT a dependency of any other sparq crate by default, so the core engine and the
-default wasm bundle carry zero SHACL code/cost unless you pull it in. The browser/JS
-consumer opts in through `sparq-wasm`'s non-default `shacl` feature, which exposes
-`validate` as a stateless `Store.validate(data, shapes, format)` wasm binding
-returning a JSON report — a drop-in for `rdf-validate-shacl` (sq-yqi1, #162) — plus
-the store-backed `Store.validateStore(shapes, format)`, which validates the triples
-the store already holds (same report, only the shapes are re-parsed; gh-2520). On that
-wasm32 build the `sparq-engine` dep drops its defaults so rayon never enters the
-bundle; see the `javascript-wasm` skill for the JS API + report shape.
+Neither `sparq-core` nor `sparq-engine` depends on `sparq-shacl`. The lean wasm
+build omits it. The default npm builds enable `sparq-wasm`'s `shacl` feature.
+On a raw wasm `Store` instance, `store.validate(data, shapes, format)` parses both
+documents and returns a JSON string. `store.validateStore(shapes, format)` uses
+the store's default graph and parses only the shapes. See the `javascript-wasm`
+skill for the JS API and report shape.
 
 For the showcase site there is also a **standalone, lazy-loaded** wasm bundle,
 `sparq-shacl-wasm` (the tier-b "W-shacl" artifact, sq-lfmf), kept separate from the lean
@@ -44,8 +40,9 @@ default bundle so SHACL never ships on the landing page. It exposes a stateless
 `Validator` with the FULL report surface — `Validator.validate(data, shapes, format)`
 (JSON report), `validateTurtle` (report-RDF in the `sh:ValidationReport` vocabulary),
 `validateText` (human-readable), and `conforms(..., violationsOnly)` (the W3C
-`sh:conforms` flag, or a violations-only gate). SHACL-AF `sh:rule` validation is behind
-its opt-in `shacl-af` feature; for repeat validation without re-parse (a directional,
+`sh:conforms` flag, or a violations-only gate). The opt-in `shacl-af` feature enables
+declared SHACL 1.2 rule entailment (such as `sh:RulesEntailment`). A bare `sh:rule` does not trigger inference.
+For repeat validation without re-parse (a directional,
 non-canonical measurement found data-graph parsing dominating the one-shot at
 scale-tier corpora — sq-01xlp, `research/shacl-wasm-stateful-2026-07.md`) its opt-in
 `stateful` feature adds a
@@ -58,7 +55,7 @@ the surface's existing query/ill-formed-input error policy.
 
 ## Quickstart
 
-`Cargo.toml`:
+In a sibling crate under `crates/`, use these dependencies in `Cargo.toml`.
 
 ```toml
 [dependencies]
@@ -71,7 +68,7 @@ use sparq_core::Graph;
 
 let data = Graph::load_str(r#"
     @prefix ex: <http://example.org/> .
-    ex:alice a ex:Person ; ex:age "thirty" .   // age is a string, not an integer
+    ex:alice a ex:Person ; ex:age "thirty" .   # age is a string, not an integer
 "#, "turtle").unwrap();
 
 let shapes = Graph::load_str(r#"
@@ -92,11 +89,16 @@ println!("{}", report.to_ntriples());      // same graph, one N-Triples statemen
 println!("{}", report.to_json());          // deterministic machine-readable object
 ```
 
-CLI-style end-to-end run via the bundled example (exits 0 iff the data conforms):
+Run the bundled example from the workspace root. Both commands report one datatype
+violation and exit 1. Replace `"thirty"` with `30` for a conforming graph and exit 0.
 
 ```sh
-cargo run -p sparq-shacl --example validate -- data.ttl shapes.ttl
-cargo run -p sparq-shacl --example validate -- data.ttl shapes.ttl --turtle
+printf '%s\n' '<urn:alice> <urn:age> "thirty" .' > people.ttl
+printf '%s\n' '@prefix sh: <http://www.w3.org/ns/shacl#> .' \
+  '<urn:S> a sh:NodeShape ; sh:targetNode <urn:alice> ;' \
+  '  sh:property [ sh:path <urn:age> ; sh:datatype <http://www.w3.org/2001/XMLSchema#integer> ] .' > shapes.ttl
+cargo run -p sparq-shacl --example validate -- people.ttl shapes.ttl
+cargo run -p sparq-shacl --example validate -- people.ttl shapes.ttl --turtle
 ```
 
 ## SPARQL-RL (opt-in)
@@ -279,7 +281,8 @@ sparq_engine::with_local_services(&services, || sparq_engine::query_with_budget(
 
 - The group is a flat list of patterns about ONE result: `sh:focusNode`, `sh:resultPath`,
   `sh:value`, `sh:resultMessage`, `sh:resultSeverity`, `sh:sourceShape`, `sh:sourceConstraint`,
-  `sh:sourceConstraintComponent`, `rdf:type`. Any other predicate, a second subject, `OPTIONAL`,
+  `sh:sourceConstraintComponent`, `rdf:type`. Add `?v sh:shapesGraph <urn:shapes>` on the same
+  subject to select a named shapes graph. Any other predicate, a second subject, `OPTIONAL`,
   `FILTER` or a path is a query error. Write those around the `SERVICE`.
 - An absent path, value or source constraint leaves its variable UNBOUND and keeps the row. A
   constant, a blank node or a repeated variable is a test that an absent value fails, so
@@ -293,13 +296,14 @@ sparq_engine::with_local_services(&services, || sparq_engine::query_with_budget(
   with the usual `query budget exceeded (…)` error. `max_rows` also caps the results.
 - **The service validates the default graph it was created with.** `FROM`, `GRAPH` and a dataset
   view around it do not restrict it, so give it only data the query's author may read.
-  `sparq-server` does not register it for that reason. `sparq-cli --features shacl` does.
+  `sparq-server` does not register it for that reason. `sparq-cli` does when built with the
+  `shacl` Cargo feature. Pass `--shapes shapes.ttl` unless the query selects a named shapes graph.
 
 <a id="generated-scs-parser"></a>
 **SCS 1.2 + extended parser — the `sparq-shaclc` crate** *(opt-in by
 being a separate crate; epic sq-tonhr)* — rdf-shuttle-generated strict/extended
 parsers from one Shuttle grammar. The browser/JS surface uses the strict one for
-`Store.parseShaclCompact(text, base?)` (SCS text → the shapes graph as a Turtle
+`store.parseShaclCompact(text, base?)` on a raw wasm instance (SCS text → the shapes graph as a Turtle
 string, behind `sparq-wasm`'s non-default `scs` feature; see the `javascript-wasm`
 skill). It replaces the deprecated `scs` feature above and is differential-tested
 against it. The `shacl-compact-syntax` skill documents the crate:
@@ -388,7 +392,7 @@ true. `report.conforms` is then false, even without a result; `conforms_with_dis
 ## Common recipes
 
 **CI gating — fail on violations, allow warnings.** `report.conforms` follows the
-SHACL-1.2 default (also disallows `sh:Warning`/`sh:Info`); use the stricter-threshold
+SHACL-1.2 default (also disallows `sh:Warning`/`sh:Info`); use the violations-only
 toggle so only `sh:Violation` fails the build (or `conforms_with_disallowed` for a
 custom `sh:conformanceDisallows` set):
 
@@ -462,7 +466,7 @@ can test membership with fixed IRIs. The same solution mapping handles
 messages, paths, failures and repeated results, even when the projection
 omits the object. On a node shape with no pending data updates, the validator
 can also probe a single edge for IRI targets read directly from the index
-using `SELECT $this WHERE { FILTER NOT EXISTS { $this <p> ?object } }`. This works
+using `SELECT $this WHERE { FILTER NOT EXISTS { $this <urn:p> ?object } }`. This works
 with either `EXISTS` or `NOT EXISTS` and with the focus at either end of the
 edge. The other endpoint must be a distinct variable. Each matching focus
 produces one result regardless of how many neighbors it has.
@@ -487,10 +491,9 @@ set is recomputed per value node from its `rdf:type`s (transitively through
 `sh:closed true` which fixes it to the shape's own `sh:property` paths. The four
 SHACL list constraints validate that each value node is a well-formed SHACL list:
 `sh:memberShape` (every member conforms to a shape), `sh:uniqueMembers true`
-(members pairwise distinct), `sh:min`/`sh:maxListLength` (member-count bounds),
-and `sh:uniqueValuesFor` (the listed properties' values are unique across the
-shape's target nodes — one IRI, or a SHACL list for a composite key). A value that
-is not a well-formed SHACL list violates the list constraints; a node with no
+(members pairwise distinct), and `sh:minListLength`/`sh:maxListLength` (member-count bounds).
+Separately, `sh:uniqueValuesFor` checks that the listed properties' values are unique
+across the shape's target nodes. Use one IRI or a SHACL list for a composite key. A node with no
 values for any `sh:uniqueValuesFor` property is never reported. Each offending
 value node produces one result without `sh:value`, regardless of how many peers
 share the key. `sh:TripleTerm` is a supported node kind.
@@ -538,11 +541,14 @@ property shape's results directly, with no composite result — only `{| sh:deac
 is observable.
 
 **SHACL-1.2 targets & SPARQL node expressions (always on, no feature flag, sq-rnkdh).**
-Beyond `sh:targetNode`/`Class`/`SubjectsOf`/`ObjectsOf` + implicit class targets:
+Beyond `sh:targetNode`/`Class`/`SubjectsOf`/`ObjectsOf` + implicit class targets (a shape
+that is also a class; for a type such as `owl:Class`, the shapes graph has to say that it is
+an `rdfs:subClassOf` of `rdfs:Class`):
 - **`sh:targetWhere [ <inline shape> ]`** — focus nodes are every data-graph node that
   CONFORMS to the inline (object) shape (conformance is checked through the validator).
 - **`sh:shape`** — a DATA-graph triple `?n sh:shape ?S` makes `?n` a focus node of
-  shape `?S` (the data-driven dual of `sh:targetNode`).
+  shape `?S` (the data-driven dual of `sh:targetNode`). `?S` needs no type in the shapes
+  graph: a node with any SHACL parameter is a shape.
 - **`sh:ShapeClass`** — a class that is ALSO a node shape; its instances (via the
   subclass closure) are implicit-class-targeted, no `rdfs:Class`+`sh:NodeShape` pair.
 - **SPARQL-valued targets / value nodes** — `sh:targetNode [ sh:select "…" ]` computes
