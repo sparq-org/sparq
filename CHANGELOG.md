@@ -9,10 +9,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
-- **`LOAD <http://…>`** and `https://` in updates, for builds with the feature `load-http` of
-  `sparq-engine` or `sparq-server`, which is off by default. Only hosts that the caller names can
-  be reached (`with_load_http` in Rust, `--load-allow` for the server), with the address checks of
-  `SERVICE`. The size of the documents and the time are limited (#8083).
+- **HTTP and HTTPS `LOAD`** in updates is available with the opt-in `load-http` feature of
+  `sparq-engine` and `sparq-server`. The server (`--load-allow`) and Rust's strict policy
+  (`LoadHttp::new(true, hosts)`) allow only listed hosts. In Rust, `LoadHttp::new(false, hosts)`
+  also allows other hosts with public addresses. Both modes use the address checks of
+  `SERVICE` and limit download size and time (#8083).
 
 ## [0.2.1] - 2026-12-31
 

@@ -1034,9 +1034,12 @@ SPARQL Update `USING` identity behavior.
   - The entries and address checks are those of `SERVICE` below, for redirects too, but permission
     for one is none for the other. With `false` instead of `true`, every other host with a public
     address is allowed too.
-  - An update reads all its HTTP documents before its first operation, each one once. If one can't be
-    read, nothing changes, unless the operation is `LOAD SILENT`, which then loads nothing. A `file://`
-    document is read when it is its turn, so an error there leaves what `update_in_place` did before.
+  - When `with_load_http` installs a policy, the engine reads each HTTP document once before
+    the first operation.
+    If a read fails, the update makes no changes unless the failed operation is `LOAD SILENT`,
+    which skips that document. Without a policy or preloaded documents, the engine refuses
+    HTTP `LOAD` when it reaches that operation. In that case, `update_in_place` keeps earlier
+    changes, just as it does when a `file://` read fails.
   - `max_bytes` (64 MiB) and `timeout` (30 seconds, or less with the deadline of the `QueryBudget`)
     hold for all documents of an update together. The loaded triples count for `max_rows` and
     `max_bytes` of the budget.
