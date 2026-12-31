@@ -85,6 +85,27 @@ pub(crate) struct Plan {
     patterns: Patterns,
 }
 
+// Whether the query itself, not a subquery, groups its solutions.
+fn groups_solutions(mut pattern: &Pattern) -> bool {
+    if let Pattern::Slice { inner, .. } = pattern {
+        pattern = inner;
+    }
+    if let Pattern::Project { inner, .. } = pattern {
+        pattern = inner;
+    }
+    if let Pattern::OrderBy { inner, .. } = pattern {
+        pattern = inner;
+    }
+    // A VALUES clause at the end is joined to the groups.
+    if let Pattern::Join { left, .. } = pattern {
+        pattern = left;
+    }
+    if let Pattern::Filter { inner, .. } = pattern {
+        pattern = inner;
+    }
+    matches!(pattern, Pattern::Group { .. })
+}
+
 // Whether a valid ASK query has a solution modifier. The algebra does not
 // tell a HAVING condition from a filter inside the pattern. Another condition
 // at the end of the text stays alone only if the query has no HAVING, and it
@@ -195,6 +216,9 @@ impl Plan {
             } if !v1 && !template.is_empty() => (pattern, Some(template), false),
             _ => return Err(Error::UnsupportedQuery),
         };
+        if (ask || template.is_some()) && groups_solutions(&pattern) {
+            return Err(Error::UnsupportedQuery);
+        }
         check_levels(&pattern)?;
         // Check the legacy contract on the original algebra. Once the
         // modifiers or join structure have been removed it is too late.

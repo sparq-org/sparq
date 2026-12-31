@@ -605,3 +605,65 @@ Unicode preprocessing would read a literal backslash followed by `u` or
 `tests/roundtrip.rs` compares reparsed algebra. The workspace also checks
 seeded inputs, the W3C suites and a `PodStore` rewrite. Fresh aggregate
 names are compared by binding position and use.
+
+## 27. One table for the built-in functions
+
+`src/built_in.rs` lists the functions with ordinary arguments: name, least and
+most arguments, and what the call becomes. One grammar rule reads the name, looks it
+up and reads the arguments. Upstream has an alternative for each function. The
+parser tried them one after another, and each compiled its own copy of the argument
+list, which made the rule the largest function in the browser build. A new function
+is one line in the table.
+
+White space and comments may stand between `CONCAT`, `COALESCE` or `BNODE` and the
+bracket, as the SPARQL grammar allows between any two tokens. `tests/built_in.rs`
+checks every name with every number of arguments.
+
+## 28. A dot between two triples of an update
+
+`src/parser.rs`, rule `Quads`. Two triples outside of a `GRAPH` block could follow each other
+without a dot, so `INSERT DATA { :a :b :c :d :e :f }` was read as two triples, and a reifier with
+a property list, `:a :b :c ~ [ :d :e ]`, as a reifier and a new statement. The rule now has the
+shape of the SPARQL grammar, `TriplesTemplate? (QuadsNotTriples '.'? TriplesTemplate?)*`.
+`tests/update_triples.rs` has the cases.
+
+## 29. Groups in every form of a query, and nowhere else
+
+`src/parser.rs`, function `build_select`. The SPARQL grammar gives `ASK`, `CONSTRUCT` and
+`DESCRIBE` the same solution modifiers as `SELECT`, but upstream treats these forms as `SELECT *`
+and so refused their `GROUP BY` and every aggregate in their `HAVING` and `ORDER BY`. They now have
+a level of aggregates of their own and project the group keys. `SELECT *` with groups stays an error.
+
+An aggregate in `FILTER`, `BIND` or `GROUP BY` is an error now (note 13 of the grammar). Upstream
+accepted it in a query with `SELECT`: the variable that replaced the aggregate was never bound
+there, so `FILTER(COUNT(*) > 1)` silently removed every solution. The message points to `HAVING`.
+The printer in `src/algebra.rs` therefore no longer looks for aggregates inside a pattern, and it
+prints the groups of `ASK`, `CONSTRUCT` and `DESCRIBE *` in place instead of as a subquery.
+
+`SELECT ?x ?x` is accepted and has one column: the specification collects the selected variables in
+a set (section "SELECT Expressions"). `SELECT ?x (1 AS ?x)` stays an error, as that section says.
+
+`tests/grouping.rs` has the cases, and `crates/sparq-engine/tests/groups_in_every_form.rs` the
+answers.
+
+## 30. All names of the grammar
+
+`src/parser.rs`, rules `PN_LOCAL` and `PN_CHARS_BASE`. Upstream reads the part after the prefix up
+to the second group of dots, so `dbr:J._R._R._Tolkien` and `ex:v1.0.2` were errors. It also leaves
+out the letters from U+10000 to U+EFFFF, in every kind of name. `tests/names.rs` tries every short
+text against the grammar, for prefixed names, prefixes, blank node labels and variables.
+
+## 31. A fast reader for the data of an update
+
+`src/data.rs`, feature `fast-data`, and the rules `SimpleQuadData` and `SimpleGroundQuadData` in
+`src/parser.rs`. The grammar tries several forms for each term of `INSERT DATA { … }`. The reader goes
+over the bytes once. It knows IRIs, prefixed names, labelled blank nodes, literals, `;`, `,`, comments
+and `GRAPH`. For everything else, such as `[ … ]`, lists, triple terms, variables and every error, it
+gives up, and the grammar reads the block from its start. So all error messages come from the grammar.
+
+The reader counts what prefixes and `;` or `,` add to the text exactly as the grammar does (§17). When
+it gives up, the count goes back to what it was before the block.
+
+The tests in `src/data.rs` read random updates, and every kind of term in every place, in both ways,
+and compare the results. `SPARQ_RANDOM_UPDATES` and `SPARQ_RANDOM_SEED` choose more and other updates.
+They need the feature: `cargo test --features sparql-12,sep-0006,fast-data`.

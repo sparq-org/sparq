@@ -398,8 +398,9 @@ impl Expression {
 }
 
 // Aggregate calls are replaced with fresh variables by the parser. Expand
-// those variables at their uses, only within the SELECT that binds them.
-type AggregateMap<'a> = BTreeMap<&'a Variable, (usize, &'a AggregateExpression)>;
+// those variables at their uses in SELECT, HAVING and ORDER BY of the query that
+// binds them. Its pattern and the arguments of a call can't refer to them.
+type AggregateMap<'a> = BTreeMap<&'a Variable, &'a AggregateExpression>;
 
 // One cache per formatting operation. The algebra is an immutable tree for
 // its entire lifetime. Addresses identify nodes without hashing their contents
@@ -407,7 +408,6 @@ type AggregateMap<'a> = BTreeMap<&'a Variable, (usize, &'a AggregateExpression)>
 #[derive(Default)]
 struct PrintCache {
     blocks: RefCell<BTreeMap<*const GraphPattern, Option<Block>>>,
-    orders: RefCell<BTreeMap<(*const GraphPattern, bool), CallOrder>>,
     unions: RefCell<BTreeSet<*const GraphPattern>>,
     logical: RefCell<BTreeSet<*const Expression>>,
     paths: RefCell<BTreeSet<*const PropertyPathExpression>>,
@@ -488,7 +488,6 @@ impl PrintCache {
 struct FormatContext<'a> {
     cache: &'a PrintCache,
     calls: Option<&'a AggregateMap<'a>>,
-    end: usize,
     tree_depth: usize,
 }
 
@@ -497,7 +496,6 @@ impl<'a> FormatContext<'a> {
         Self {
             cache,
             calls: None,
-            end: 0,
             tree_depth,
         }
     }
@@ -508,20 +506,15 @@ impl<'a> FormatContext<'a> {
         self.tree_depth >= crate::parser::MAX_RECURSION_DEPTH
     }
 
-    fn position(self, var: &Variable) -> Option<usize> {
-        #[cfg(test)]
-        print_visit();
-        let &(index, _) = self.calls?.get(var)?;
-        (index < self.end).then_some(index)
+    fn without_calls(self) -> Self {
+        Self { calls: None, ..self }
     }
 
-    // An EXISTS inside an argument can refer to a previously read call.
-    // Shrinking the range also terminates on cyclic, caller-built bindings.
     fn get(self, var: &Variable) -> Option<Sparql<'a, AggregateExpression>> {
         #[cfg(test)]
         print_visit();
-        let &(index, call) = self.calls?.get(var)?;
-        (index < self.end).then_some(Sparql(call, Self { end: index, ..self }))
+        let call = self.calls?.get(var)?;
+        Some(Sparql(call, self.without_calls()))
     }
 }
 
@@ -571,7 +564,7 @@ impl<'a> fmt::Display for Sparql<'a, Expression> {
             E::UnaryPlus(e) | E::UnaryMinus(e) | E::Not(e) => {
                 if let E::Not(_) = self.0 {
                     if let E::Exists(p) = e.as_ref() {
-                        return write!(f, "NOT EXISTS {}", SparqlGroup(p, self.1));
+                        return write!(f, "NOT EXISTS {}", SparqlGroup(p, self.1.without_calls()));
                     }
                     if self.1.compact() {
                         match e.as_ref() {
@@ -602,7 +595,7 @@ impl<'a> fmt::Display for Sparql<'a, Expression> {
                 write_arg_list(parameters.iter().map(expr), f)
             }
             E::Bound(v) => write!(f, "BOUND({v})"),
-            E::Exists(p) => write!(f, "EXISTS {}", SparqlGroup(p, self.1)),
+            E::Exists(p) => write!(f, "EXISTS {}", SparqlGroup(p, self.1.without_calls())),
             E::If(a, b, c) => write!(f, "IF({}, {}, {})", expr(a), expr(b), expr(c)),
             E::Coalesce(parameters) => {
                 f.write_str("COALESCE")?;
@@ -1123,11 +1116,7 @@ impl<'a> Sparql<'a, GraphPattern> {
 
     // Reverse GroupGraphPatternSub. A triples block may itself be a Join of
     // paths and BGPs. Keep a block intact, including after a BIND or VALUES.
-    fn items(
-        &self,
-        filter: Option<&'a Expression>,
-        need_order: bool,
-    ) -> (Vec<GroupItem<'a>>, CallOrder) {
+    fn items(&self, filter: Option<&'a Expression>) -> Vec<GroupItem<'a>> {
         use GraphPattern as G;
         use GroupItem as I;
 
@@ -1178,7 +1167,7 @@ impl<'a> Sparql<'a, GraphPattern> {
         // Put them back between adjacent blocks when possible: braces there
         // would split a shared blank node label across different groups.
         let filters = match filter {
-            Some(expr) if separators > 1 || self.1.end > 0 => {
+            Some(expr) if separators > 1 => {
                 chain(expr, &self.1.cache.logical, |e| match e {
                     Expression::And(a, b) => Some((a, b)),
                     _ => None,
@@ -1188,13 +1177,9 @@ impl<'a> Sparql<'a, GraphPattern> {
             None => Vec::new(),
         };
 
-        // Aggregate bindings are ordered by first occurrence in the text.
-        // Merge the two ordered lists, emitting a FILTER introducing a call
-        // before an item that needs the call to have been seen.
-        let mut order = CallOrder::default();
-        if filters.is_empty() && !need_order {
+        if filters.is_empty() {
             items.reverse();
-            return (items, order);
+            return items;
         }
         // Each FILTER that separates two blocks keeps their shared labels in one
         // basic graph pattern. If there are too few, use them only where needed.
@@ -1204,22 +1189,14 @@ impl<'a> Sparql<'a, GraphPattern> {
             vec![true; items.len()]
         };
         let mut ordered = Vec::with_capacity(items.len() + filters.len());
-        let mut conditions = filters
-            .into_iter()
-            .map(I::Filter)
-            .map(|c| (c.calls(self.1), c))
-            .peekable();
+        let mut conditions = filters.into_iter().map(I::Filter);
         for item in items.into_iter().rev() {
             let gap = open.pop().unwrap_or(true);
-            let calls = item.calls(self.1);
-            while let Some((prior, condition)) = conditions.next_if(|(prior, _)| {
-                prior.required < calls.required
-                    || (gap
-                        && matches!(item, I::Triples(_))
-                        && matches!(ordered.last(), Some(I::Triples(_))))
-            }) {
-                order.append(prior);
-                ordered.push(condition);
+            if gap
+                && matches!(item, I::Triples(_))
+                && matches!(ordered.last(), Some(I::Triples(_)))
+            {
+                ordered.extend(conditions.next());
             }
             // Braces around a block would cut off a label that a later block shares.
             if !gap
@@ -1229,19 +1206,15 @@ impl<'a> Sparql<'a, GraphPattern> {
             {
                 ordered.push(I::Break);
             }
-            order.append(calls);
             ordered.push(item);
         }
-        for (prior, condition) in conditions {
-            order.append(prior);
-            ordered.push(condition);
-        }
-        (ordered, order)
+        ordered.extend(conditions);
+        ordered
     }
 
     fn sequence(&self, f: &mut fmt::Formatter<'_>, filter: Option<&'a Expression>) -> fmt::Result {
         let mut previous_block = false;
-        for (i, item) in self.items(filter, false).0.into_iter().enumerate() {
+        for (i, item) in self.items(filter).into_iter().enumerate() {
             if i != 0 {
                 f.write_str(" ")?;
             }
@@ -1249,64 +1222,6 @@ impl<'a> Sparql<'a, GraphPattern> {
             previous_block = matches!(item, GroupItem::Triples(_));
         }
         Ok(())
-    }
-
-    // An enclosing FILTER can need this sequence's aggregate order before
-    // we print it. Compute the order once, even through nested OPTIONAL,
-    // MINUS, GRAPH or EXISTS. A nested filter can cause the same node
-    // to be visited both with and without its enclosing condition.
-    fn sequence_order(&self, filter: Option<&'a Expression>) -> CallOrder {
-        let key = (ptr::from_ref(self.0), filter.is_some());
-        let orders = &self.1.cache.orders;
-        if let Some(order) = orders.borrow().get(&key) {
-            return *order;
-        }
-        let order = self.items(filter, true).1;
-        orders.borrow_mut().insert(key, order);
-        order
-    }
-
-    fn calls(&self) -> CallOrder {
-        use GraphPattern as G;
-        #[cfg(test)]
-        print_visit();
-
-        match self.0 {
-            G::Filter { inner, expr } => Sparql(inner.as_ref(), self.1).sequence_order(Some(expr)),
-            G::Graph { inner, .. } | G::Service { inner, .. } => {
-                Sparql(inner.as_ref(), self.1).calls()
-            }
-            G::Union { left, right } => {
-                let mut order = Sparql(left.as_ref(), self.1).calls();
-                order.append(Sparql(right.as_ref(), self.1).calls());
-                order
-            }
-            G::Join { .. } | G::Extend { .. } | G::Minus { .. } | G::LeftJoin { .. } => {
-                self.sequence_order(None)
-            }
-            #[cfg(feature = "sep-0006")]
-            G::Lateral { .. } => self.sequence_order(None),
-            // Subselects own their aggregates.
-            _ => CallOrder::default(),
-        }
-    }
-}
-
-// Range of aggregate binding positions in a piece of syntax. If A and B
-// are calls 0 and 1, printing A+B needs no earlier calls, whereas B alone
-// needs A to have appeared first.
-#[derive(Clone, Copy, Default)]
-struct CallOrder {
-    required: usize,
-    end: usize,
-}
-
-impl CallOrder {
-    fn append(&mut self, other: Self) {
-        if other.required > self.end {
-            self.required = other.required;
-        }
-        self.end = self.end.max(other.end);
     }
 }
 
@@ -1324,37 +1239,6 @@ enum GroupItem<'a> {
 }
 
 impl GroupItem<'_> {
-    fn calls(&self, bindings: FormatContext<'_>) -> CallOrder {
-        #[cfg(test)]
-        print_visit();
-        if bindings.end == 0 {
-            return CallOrder::default();
-        }
-        match *self {
-            Self::First(p) | Self::Join(p) | Self::Minus(p) => Sparql(p, bindings).calls(),
-            #[cfg(feature = "sep-0006")]
-            Self::Lateral(p) => Sparql(p, bindings).calls(),
-            Self::Bind(_, expr) | Self::Filter(expr) => {
-                let mut order = CallOrder::default();
-                expr.walk(&mut |e| match e {
-                    Expression::Variable(v) => {
-                        if let Some(index) = bindings.position(v) {
-                            order.append(CallOrder {
-                                required: index,
-                                end: index + 1,
-                            });
-                        }
-                    }
-                    Expression::Exists(p) => order.append(Sparql(p.as_ref(), bindings).calls()),
-                    _ => (),
-                });
-                order
-            }
-            Self::Optional(p, condition) => Sparql(p, bindings).sequence_order(condition),
-            Self::Triples(_) | Self::Break => CallOrder::default(),
-        }
-    }
-
     fn write(
         &self,
         f: &mut fmt::Formatter<'_>,
@@ -2092,10 +1976,10 @@ pub(crate) enum SparqlGraphRootPattern<'a> {
     Where(&'a GraphPattern, Option<&'a QueryDataset>),
 }
 
-struct GroupClause<'a> {
+pub(crate) struct GroupClause<'a> {
     inner: &'a GraphPattern,
     variables: &'a [Variable],
-    aggregates: &'a [(Variable, AggregateExpression)],
+    pub(crate) aggregates: &'a [(Variable, AggregateExpression)],
     having: Option<&'a Expression>,
     values: Option<&'a GraphPattern>,
 }
@@ -2104,7 +1988,7 @@ impl<'a> GroupClause<'a> {
     // VALUES is joined *after* HAVING but before the projection expressions.
     // Only take these nodes when a Group really follows. An ordinary FILTER
     // or inline VALUES in the WHERE can keep its original spelling.
-    fn from_pattern(mut pattern: &'a GraphPattern) -> Option<Self> {
+    pub(crate) fn from_pattern(mut pattern: &'a GraphPattern) -> Option<Self> {
         let mut values = None;
         if let GraphPattern::Join { left, right } = pattern {
             if matches!(right.as_ref(), GraphPattern::Values { .. }) {
@@ -2167,10 +2051,6 @@ impl<'a> GroupClause<'a> {
         }
         for condition in order {
             condition.lookup_used_variables(&mut |v| used |= names.contains(v));
-        }
-        if !used {
-            self.inner
-                .lookup_used_variables(&mut |v| used |= names.contains(v));
         }
         used
     }
@@ -2247,12 +2127,11 @@ fn projection_expressions<'a>(
 // walks stop at Project, so an outer SELECT never scans a subquery body.
 // An implicit projection may be elided only if reparsing the star recreates
 // it. Rewriters can put a narrower subselect directly under ASK or CONSTRUCT.
-fn is_star(variables: &[Variable], inner: &GraphPattern) -> bool {
-    let mut scope = Vec::new();
-    inner.on_in_scope_variable(|v| scope.push(v));
-    scope.sort_unstable();
-    scope.dedup();
-    variables.iter().eq(scope)
+fn is_star(variables: &[Variable], mut inner: &GraphPattern) -> bool {
+    if let GraphPattern::OrderBy { inner: ordered, .. } = inner {
+        inner = ordered;
+    }
+    variables.iter().eq(crate::parser::all_variables(inner))
 }
 
 impl fmt::Display for SparqlGraphRootPattern<'_> {
@@ -2304,13 +2183,17 @@ impl SparqlGraphRootPattern<'_> {
             f.write_str("DESCRIBE")?;
         }
         let explicit = !matches!(self, Self::Where(..));
+        // Whether the query projects all variables, also where it groups its solutions.
+        let mut all = false;
         let mut columns = &[][..];
         if let G::Project { inner, variables } = child {
             if explicit {
                 columns = variables;
                 child = inner;
+                all = !select && variables.is_empty() && is_star(variables, inner);
             } else if is_star(variables, inner) {
                 child = inner;
+                all = true;
             } else {
                 // This Project belongs to a subquery. Its ORDER BY no
                 // longer orders the solutions once they leave the subquery.
@@ -2327,25 +2210,17 @@ impl SparqlGraphRootPattern<'_> {
         let mut expressions = Vec::new();
         let mut group = None;
         let mut calls = BTreeMap::new();
-        if explicit && !columns.is_empty() {
+        if all || explicit && !columns.is_empty() {
             expressions = projection_expressions(&mut child, columns, select);
-            group = GroupClause::from_pattern(child).filter(|g| {
-                (select || g.aggregates.is_empty())
-                    && g.can_inline(child, columns, &expressions, order)
-            });
+            group = GroupClause::from_pattern(child)
+                .filter(|g| g.can_inline(child, columns, &expressions, order));
             if let Some(g) = &group {
-                calls.extend(
-                    g.aggregates
-                        .iter()
-                        .enumerate()
-                        .map(|(i, (v, a))| (v, (i, a))),
-                );
+                calls.extend(g.aggregates.iter().map(|(v, a)| (v, a)));
                 child = g.inner;
             }
         }
         let bindings = FormatContext {
             calls: Some(&calls),
-            end: calls.len(),
             ..context
         };
         if explicit && columns.is_empty() {
@@ -2373,14 +2248,12 @@ impl SparqlGraphRootPattern<'_> {
         }
         let keys = group.as_ref().map_or(&[][..], |g| g.variables);
         let expressions = take_extensions(&mut child, keys, |_, _| true);
-        write!(f, " WHERE {}", SparqlGroup(child, bindings))?;
+        write!(f, " WHERE {}", SparqlGroup(child, context))?;
         if !keys.is_empty() {
             f.write_str(" GROUP BY")?;
             for (key, expression) in keys.iter().zip(expressions) {
                 if let Some(expr) = expression {
-                    write!(f, " ({} AS {key})", Sparql(expr, bindings))?;
-                } else if let Some(agg) = bindings.get(key) {
-                    write!(f, " {agg}")?;
+                    write!(f, " ({} AS {key})", Sparql(expr, context))?;
                 } else {
                     write!(f, " {key}")?;
                 }
