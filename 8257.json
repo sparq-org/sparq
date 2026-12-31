@@ -1,0 +1,14 @@
+{
+ "pr": 8257,
+ "sha": "9532416fa13bf5318f69403c5dad517a3398af9a",
+ "title": "fix(lws): read every Accept line in the LWS mode",
+ "message": "",
+ "thread": "cmsg_01SxfworQBfyevnJT75QXMSGNHYNnUxLEctS3Hgm5rL7by",
+ "joined": "2026-12-31T02:41:55.348019+00:00",
+ "hold_from": "2026-12-31T02:41:55.348019+00:00",
+ "reruns": 0,
+ "built_with": "",
+ "fixes_main": "",
+ "note": "",
+ "side_check_ok": ""
+}
