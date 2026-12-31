@@ -400,6 +400,12 @@ Only container images were published. Use 0.2.1.
   is recorded as ill-formed, and the report then never conforms (`POST /shacl/validate` answers 413, the MCP tool with an error). Long messages, paths and values in results count against a byte limit. `POST /shacl/validate` runs
   under the time, row and byte limits of a query.
 
+- **sparq-shacl:** three kinds of shapes are no longer skipped without a word: a shape whose
+  only target is `sh:targetWhere`, a shape without a type that `sh:shape` names in the data,
+  and a shape that is a class through a subclass of `rdfs:Class` or `sh:NodeShape` in the
+  shapes graph, such as `owl:Class`. Strict validation also checks named shapes that nothing
+  refers to, and refuses a blank node that is both a shape and a class.
+
 - **sparq-engine:** a deadline or a cancelled query also stops `DISTINCT`, property path and
   counting scans that read many rows and find few values. The limits also apply while a chain of
   property paths is joined through a node with very many edges.
