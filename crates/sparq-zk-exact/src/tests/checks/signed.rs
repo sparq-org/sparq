@@ -116,6 +116,18 @@ fn signed_authority_freshness_and_policy() {
             "{k}"
         );
     }
+    // Neither an empty range nor a length outside the limits gets as far as
+    // the signature.
+    for (k, value) in [
+        ("asOf", original["expires"].clone()),
+        ("bits", json!(MIN - 1)),
+        ("bits", json!(Snapshot::MAX_BITS + 1)),
+    ] {
+        let mut v = original.clone();
+        v[k] = value;
+        let read = SignedSnapshot::read(&issuer(1), crate::compact_json(&v).as_bytes());
+        assert_eq!(read, Err(Error::Credential), "{k}");
+    }
     let good = signed(2, &[(0, &cert), (0, &other), (0, &suspend), (1, &second)]);
     fields(&good).unwrap();
     for mut bad in [

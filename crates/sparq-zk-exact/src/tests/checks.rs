@@ -786,6 +786,31 @@ fn snapshot_limit_and_separate_signature_roles() {
 }
 
 #[test]
+fn a_snapshot_has_paths_only_for_its_own_clear_entries() {
+    use sparq_merkle_suite::columns::{url_id, Entry};
+    let list = Snapshot::new(URL, &[Purpose::Revocation], &[0b1000_0001, 0], 9).unwrap();
+    let path = |url, purpose, index| {
+        let url = url_id(url).unwrap();
+        list.path(&Entry {
+            url,
+            purpose,
+            index,
+        })
+        .is_some()
+    };
+    for index in 0..12 {
+        let clear = (1..7).contains(&index) || index == 8;
+        assert_eq!(path(URL, Purpose::Revocation, index), clear, "{index}");
+        assert!(!path(URL, Purpose::Suspension, index));
+        assert!(!path(
+            "https://status.example/other",
+            Purpose::Revocation,
+            index
+        ));
+    }
+}
+
+#[test]
 fn one_subject_one_date() {
     let s = snapshot();
     let r = request([1; 32])
