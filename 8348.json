@@ -1,0 +1,14 @@
+{
+ "pr": 8348,
+ "sha": "4f8ceea0834f908db8aa6884568723d54fc21c06",
+ "title": "fix(server): stop at the start on settings that can't be right",
+ "message": "",
+ "thread": "cmsg_01SxfworQBfyevnJT75QXMSGG78DbmPZBSmit8y7Npk7jP",
+ "joined": "2026-12-31T04:17:32.665245+00:00",
+ "hold_from": "2026-12-31T04:17:32.665245+00:00",
+ "reruns": 0,
+ "built_with": "",
+ "fixes_main": "",
+ "note": "",
+ "side_check_ok": ""
+}
