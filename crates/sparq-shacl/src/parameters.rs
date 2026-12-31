@@ -49,6 +49,12 @@ fn is_name_start(c: char) -> bool {
         | '\u{F900}'..='\u{FDCF}' | '\u{FDF0}'..='\u{FFFD}' | '\u{10000}'..='\u{EFFFF}')
 }
 
+/// Whether `o` is a well-formed literal of the type `xsd:boolean`.
+pub(crate) fn is_boolean(o: &Term) -> bool {
+    matches!(o, Term::Literal(l) if l.datatype() == xsd::BOOLEAN
+        && matches!(l.value(), "true" | "false" | "1" | "0"))
+}
+
 /// True when any `sh:optional` value reads as true.
 pub(crate) fn is_optional(g: &GraphView, declaration: &Term) -> bool {
     g.objects(declaration, &sh("optional"))
@@ -111,10 +117,6 @@ pub(crate) fn parse_declaration(
     let mut by_name: FxHashMap<String, usize> = FxHashMap::default();
     for node in g.objects(component, &sh("parameter")) {
         let optional = g.objects(&node, &sh("optional"));
-        let is_boolean = |o: &Term| {
-            matches!(o, Term::Literal(l) if l.datatype() == xsd::BOOLEAN
-                && matches!(l.value(), "true" | "false" | "1" | "0"))
-        };
         if optional.len() > 1 || !optional.iter().all(is_boolean) {
             record(
                 &node,

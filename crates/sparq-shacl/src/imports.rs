@@ -241,3 +241,55 @@ fn renamed(b: &BlankNode, marker: &str, ord: usize) -> BlankNode {
     // (ASCII alphanumerics + underscore), so unchecked construction is safe.
     BlankNode::new_unchecked(format!("{}{}_{}", marker, ord, b.as_str()))
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use oxrdf::NamedNode;
+
+    fn labels(labels: &[&str]) -> FxHashSet<String> {
+        labels.iter().map(|l| l.to_string()).collect()
+    }
+
+    #[test]
+    fn the_marker_is_the_shortest_that_no_label_uses() {
+        for (seed, marker) in [
+            (&[][..], "i"),
+            (&["b0", "i0", "i_b", "ix_b", "i0b", "i0x_b"], "i"),
+            (&["i0_b"], "ii"),
+            (&["i12_b_c"], "ii"),
+            (&["ii0_b"], "i"),
+            (&["i0_b", "ii3_b"], "iii"),
+        ] {
+            assert_eq!(disjoint_marker(&labels(seed)), marker, "{seed:?}");
+        }
+    }
+
+    #[test]
+    fn labels_inside_triple_terms_count_too() {
+        let p = NamedNode::new_unchecked("urn:p");
+        let blank = BlankNode::new_unchecked;
+        let inner = Triple::new(blank("b"), p.clone(), blank("c"));
+        let outer = Triple::new(blank("a"), p.clone(), inner);
+        let mut found = FxHashSet::default();
+        collect_blank_labels(&outer.into(), &mut found);
+        assert_eq!(found, labels(&["a", "b", "c"]));
+        collect_blank_labels(&p.into(), &mut found);
+        collect_blank_labels(&blank("d").into(), &mut found);
+        assert_eq!(found, labels(&["a", "b", "c", "d"]));
+    }
+
+    #[test]
+    fn debug_output_names_the_documents() {
+        let resolution = ShapesGraphResolution {
+            shapes: Graph::new(),
+            resolved: vec!["urn:found".into()],
+            unresolved: vec!["urn:missing".into()],
+        };
+        let text = format!("{resolution:?}");
+        assert!(
+            text.contains("urn:found") && text.contains("urn:missing"),
+            "{text}"
+        );
+    }
+}

@@ -170,6 +170,46 @@ pub(super) fn compare(a: &Term, b: &Term) -> Ordering {
 mod tests {
     use super::*;
 
+    /// Values of one type sort by value, however they are written, also inside a triple term.
+    #[test]
+    fn values_sort_before_their_spelling() {
+        let literal = |value: &str, datatype: &str| -> Term {
+            let xsd = format!("http://www.w3.org/2001/XMLSchema#{datatype}");
+            Literal::new_typed_literal(value, NamedNode::new_unchecked(xsd)).into()
+        };
+        let within = |object: &Term| -> Term {
+            let [s, p] = ["urn:s", "urn:p"].map(NamedNode::new_unchecked);
+            Term::Triple(Box::new(oxrdf::Triple::new(s, p, object.clone())))
+        };
+        for (datatype, less, greater) in [
+            ("boolean", "false", "1"),
+            ("boolean", "0", "true"),
+            ("boolean", "false", "true"),
+            ("integer", "9", "10"),
+            (
+                "dateTime",
+                "2024-03-15T13:00:00+02:00",
+                "2024-03-15T12:00:00Z",
+            ),
+        ] {
+            let (a, b) = (literal(less, datatype), literal(greater, datatype));
+            for (a, b) in [(within(&a), within(&b)), (a, b)] {
+                assert_eq!(compare(&a, &b), Ordering::Less, "{a} / {b}");
+                assert_eq!(compare(&b, &a), Ordering::Greater, "{b} / {a}");
+            }
+        }
+        // Every way to write a boolean sorts among the booleans.
+        for boolean in ["true", "1", "false", "0"] {
+            let (boolean, text) = (literal(boolean, "boolean"), literal("a", "string"));
+            assert_eq!(compare(&boolean, &text), Ordering::Less, "{boolean}");
+        }
+        // Strings that look like booleans are none.
+        let word = literal("false", "string");
+        for digit in ["0", "1"] {
+            assert_eq!(compare(&literal(digit, "string"), &word), Ordering::Less);
+        }
+    }
+
     /// `sh:orderBy` sorts with this comparator, so a cycle could make that sort panic.
     #[test]
     fn compare_is_a_total_order() {

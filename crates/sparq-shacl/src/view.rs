@@ -30,11 +30,19 @@ thread_local! {
 #[derive(Clone, Copy)]
 pub struct GraphView<'g> {
     g: &'g Graph,
+    /// A second graph whose `rdfs:subClassOf` triples count.
+    classes: Option<&'g Graph>,
 }
 
 impl<'g> GraphView<'g> {
     pub fn new(g: &'g Graph) -> Self {
-        GraphView { g }
+        GraphView { g, classes: None }
+    }
+
+    /// Lets the `rdfs:subClassOf` triples of `classes` count too, where this view looks for
+    /// the subclasses or superclasses of a class.
+    pub(crate) fn with_classes_of(self, classes: Option<&'g Graph>) -> Self {
+        GraphView { classes, ..self }
     }
 
     /// The underlying graph — the seam SHACL-SPARQL (`sh:sparql`) uses to run its
@@ -109,6 +117,25 @@ impl<'g> GraphView<'g> {
         scan.rows.iter().map(|row| scan.to_spo(row)[1]).collect()
     }
 
+    /// The subjects with more than one value for `p`.
+    pub(crate) fn subjects_with_several(&self, p: &str) -> Vec<Term> {
+        let Some(p) = self.pred_id(p) else {
+            return Vec::new();
+        };
+        let scan = self.g.store().scan(&[None, Some(p), None]);
+        let mut values: FxHashMap<Id, usize> = FxHashMap::default();
+        let mut several = Vec::new();
+        for row in scan.rows.iter() {
+            let subject = scan.to_spo(row)[0];
+            let count = values.entry(subject).or_default();
+            *count += 1;
+            if *count == 2 {
+                several.push(self.term_of(subject));
+            }
+        }
+        several
+    }
+
     /// Object ids of `(s, p, ?)` — id twin of [`Self::objects`], same row order.
     pub(crate) fn object_ids(&self, s: Id, p: Id) -> impl ExactSizeIterator<Item = Id> + '_ {
         last_column(point_rows(self.g, s, p, true))
@@ -148,6 +175,12 @@ impl<'g> GraphView<'g> {
             .into_iter()
             .map(|[s, _, _]| s)
             .collect()
+    }
+
+    /// The nodes of the graph: every distinct subject and object of a triple.
+    pub(crate) fn nodes(&self) -> Vec<Term> {
+        let triples = self.triples(None, None, None);
+        dedup(triples.into_iter().flat_map(|[s, _, o]| [s, o]))
     }
 
     /// Distinct subjects of any triple with predicate `p`.
@@ -287,7 +320,7 @@ impl<'g> GraphView<'g> {
     }
 
     /// The SHACL instances of `class`: nodes whose `rdf:type` is `class` or any
-    /// `rdfs:subClassOf`-descendant of it (closure computed within this graph).
+    /// `rdfs:subClassOf`-descendant of it.
     pub fn instances_of(&self, class: &Term) -> Vec<Term> {
         let mut out = Vec::new();
         let mut seen: FxHashSet<Term> = FxHashSet::default();
@@ -303,18 +336,15 @@ impl<'g> GraphView<'g> {
 
     /// `class` plus all its `rdfs:subClassOf`-descendants (reflexive-transitive).
     pub fn subclass_closure(&self, class: &Term) -> Vec<Term> {
-        let mut out = vec![class.clone()];
-        let mut seen: rustc_hash::FxHashSet<Term> = std::iter::once(class.clone()).collect();
-        let mut i = 0;
-        while i < out.len() {
-            let c = out[i].clone();
-            for sub in self.subjects(RDFS_SUBCLASS_OF, &c) {
-                if seen.insert(sub.clone()) {
-                    out.push(sub);
-                }
-            }
-            i += 1;
-        }
+        let mut out = Vec::new();
+        self.walk_classes(
+            class,
+            |g, class| g.subjects(RDFS_SUBCLASS_OF, class),
+            |class| {
+                out.push(class.clone());
+                false
+            },
+        );
         out
     }
 
@@ -323,22 +353,43 @@ impl<'g> GraphView<'g> {
         if matches!(node, Term::Literal(_)) {
             return false;
         }
-        for ty in self.objects(node, RDF_TYPE) {
-            if &ty == class {
+        self.objects(node, RDF_TYPE).iter().any(|ty| {
+            let superclasses = |g: &GraphView, class: &Term| g.objects(class, RDFS_SUBCLASS_OF);
+            self.walk_classes(ty, superclasses, |c| c == class)
+        })
+    }
+
+    /// Calls `visit` for `start` and each class that repeated steps of `next` reach from
+    /// it, breadth-first, until `visit` returns `true`. Returns whether it did.
+    fn walk_classes(
+        &self,
+        start: &Term,
+        next: impl Fn(&GraphView, &Term) -> Vec<Term>,
+        mut visit: impl FnMut(&Term) -> bool,
+    ) -> bool {
+        let graphs = [Some(self.g), self.classes].map(|g| g.map(GraphView::new));
+        // A blank node stands for something in its own graph only, so it is kept with the
+        // graph's index. `visit` gets the nodes that this view's own graph can use.
+        let home = |class: &Term, graph| matches!(class, Term::BlankNode(_)).then_some(graph);
+        let mut classes = vec![(start.clone(), home(start, 0))];
+        let mut seen: FxHashSet<_> = classes.iter().cloned().collect();
+        let mut i = 0;
+        while i < classes.len() {
+            let (class, own) = classes[i].clone();
+            i += 1;
+            if own != Some(1) && visit(&class) {
                 return true;
             }
-            // Walk ty's superclasses looking for `class`.
-            let mut stack = vec![ty];
-            let mut seen: FxHashSet<Term> = FxHashSet::default();
-            while let Some(t) = stack.pop() {
-                if !seen.insert(t.clone()) {
+            for (graph, view) in graphs.iter().enumerate() {
+                let Some(view) = view.as_ref().filter(|_| own.is_none_or(|g| g == graph)) else {
                     continue;
-                }
-                for sup in self.objects(&t, RDFS_SUBCLASS_OF) {
-                    if &sup == class {
-                        return true;
+                };
+                for found in next(view, &class) {
+                    let own = home(&found, graph);
+                    let found = (found, own);
+                    if seen.insert(found.clone()) {
+                        classes.push(found);
                     }
-                    stack.push(sup);
                 }
             }
         }
@@ -592,6 +643,10 @@ mod tests {
                     assert_eq!(ranges.neighbors(key, p, forward).len(), count);
                 }
                 assert_eq!(ranges.cursors.capacity(), 0);
+                if !forward {
+                    // The predicate has two rows, which a budget of two still covers.
+                    assert_eq!(ranges.first.as_ref().unwrap().1.is_some(), budget == 2);
+                }
                 // Neither another predicate nor the opposite direction
                 // can use the first range, even for the same lookup key.
                 assert_eq!(ranges.neighbors(key, q, forward).len(), 0);
@@ -626,7 +681,9 @@ mod tests {
             // Exercise hits, misses, long jumps, and rewinds from the end.
             for (batch, enabled) in [(1, false), (32, false), (96, true)] {
                 let mut ranges = PredicateRanges::new(graph, batch);
-                for id in ids.iter().step_by(19).chain(ids.iter().rev()).chain(&ids) {
+                let gaps = (2..12).flat_map(|gap| ids.iter().step_by(gap));
+                let jumps = ids.iter().step_by(19).chain(ids.iter().rev());
+                for id in jumps.chain(&ids).chain(gaps) {
                     for forward in [true, false] {
                         let node = view.term_of(*id);
                         let terms = if forward {
@@ -658,6 +715,38 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// Decoded rows use up the budget of a batch, rows that are read in place don't.
+    #[test]
+    fn decoded_ranges_are_charged_to_the_batch() {
+        let triples: String = (0..320)
+            .map(|i| format!("<urn:n{i}> <urn:p> <urn:hub> .\n"))
+            .collect();
+        let data = Graph::load_str(&triples, "turtle").unwrap();
+        let compressed = data.fork().into_compressed();
+        for (graph, decoded) in [(&data, 0), (&compressed, 320)] {
+            let p = GraphView::new(graph).pred_id("urn:p").unwrap();
+            let hub = GraphView::new(graph).pred_id("urn:hub").unwrap();
+            let mut ranges = PredicateRanges::new(graph, 40);
+            let before = ranges.remaining;
+            assert_eq!(ranges.neighbors(hub, p, false).len(), 320);
+            assert_eq!(before - ranges.remaining, decoded);
+        }
+    }
+
+    #[test]
+    fn point_scans_are_counted_for_outgoing_edges() {
+        let graph = Graph::load_str("<urn:a> <urn:p> <urn:b> .", "turtle").unwrap();
+        let id = |iri: &str| GraphView::new(&graph).pred_id(iri).unwrap();
+        let count = || OUTGOING_POINT_SCANS.with(std::cell::Cell::get);
+        let (a, b, p) = (id("urn:a"), id("urn:b"), id("urn:p"));
+        let before = count();
+        let mut ranges = PredicateRanges::new(&graph, 1);
+        assert_eq!(ranges.neighbors(a, p, true).len(), 1);
+        assert_eq!(count(), before + 1);
+        assert_eq!(ranges.neighbors(b, p, false).len(), 1);
+        assert_eq!(count(), before + 1);
     }
 
     // ---- pattern scans + invalid-IRI guards ----
@@ -965,6 +1054,73 @@ mod tests {
         // The lenient `list` is cycle-SAFE: it terminates, yielding the members
         // seen before re-entry (here the single 'a') rather than looping forever.
         assert_eq!(v.list(&cell), vec![ex("a")]);
+    }
+
+    /// The bounded reading of a list agrees with the two others, and counts its triples.
+    #[test]
+    fn a_bounded_list_is_the_same_list() {
+        let first = |node: &str, o: &str| (ex(node), RDF_FIRST, ex(o));
+        let rest = |node: &str, o: Term| (ex(node), RDF_REST, o);
+        let nil = || iri(RDF_NIL);
+        for (name, triples, head, read) in [
+            ("empty", vec![first("other", "a")], nil(), 0),
+            ("one", vec![first("l", "a"), rest("l", nil())], ex("l"), 2),
+            (
+                "two",
+                vec![
+                    first("l", "a"),
+                    rest("l", ex("m")),
+                    first("m", "b"),
+                    rest("m", nil()),
+                ],
+                ex("l"),
+                4,
+            ),
+            ("literal", vec![first("other", "a")], lit("l"), 0),
+            ("no first", vec![rest("l", nil())], ex("l"), 1),
+            ("no rest", vec![first("l", "a")], ex("l"), 1),
+            (
+                "two firsts",
+                vec![first("l", "a"), first("l", "b"), rest("l", nil())],
+                ex("l"),
+                3,
+            ),
+            (
+                "two rests",
+                vec![first("l", "a"), rest("l", nil()), rest("l", ex("m"))],
+                ex("l"),
+                3,
+            ),
+            (
+                "nil with a first",
+                vec![(nil(), RDF_FIRST, ex("a"))],
+                nil(),
+                1,
+            ),
+            (
+                "nil with a rest",
+                vec![(nil(), RDF_REST, ex("a"))],
+                nil(),
+                1,
+            ),
+            (
+                "cycle",
+                vec![first("l", "a"), rest("l", ex("l"))],
+                ex("l"),
+                4,
+            ),
+        ] {
+            let g = graph(&triples);
+            let v = GraphView::new(&g);
+            let (members, well_formed, counted) = v.list_within(&head, usize::MAX).unwrap();
+            assert_eq!(members, v.list(&head), "{name}");
+            assert_eq!(well_formed, v.list_strict(&head).is_some(), "{name}");
+            assert_eq!(counted, read, "{name}");
+            assert!(v.list_within(&head, read).is_some(), "{name}");
+            if read > 0 {
+                assert!(v.list_within(&head, read - 1).is_none(), "{name}");
+            }
+        }
     }
 
     #[test]

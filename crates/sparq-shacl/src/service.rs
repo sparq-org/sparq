@@ -91,6 +91,7 @@ pub struct ValidateService {
     data: Arc<Graph>,
     shapes: Option<Arc<Graph>>,
     budget: QueryBudget,
+    sub_class_of_in_shapes_graph: bool,
     #[cfg(feature = "shacl-af")]
     domain: crate::FactDomain,
     /// One entry per shapes graph used. `None` stands for `shapes`.
@@ -108,6 +109,7 @@ impl ValidateService {
             data,
             shapes: None,
             budget: QueryBudget::unlimited(),
+            sub_class_of_in_shapes_graph: false,
             #[cfg(feature = "shacl-af")]
             domain: crate::FactDomain::Asserted,
             results: Mutex::default(),
@@ -142,6 +144,13 @@ impl ValidateService {
             cancel: budget.cancel,
             ..QueryBudget::unlimited()
         };
+        self
+    }
+
+    /// As [`ShapesModel::with_sub_class_of_in_shapes_graph`].
+    #[must_use]
+    pub fn with_sub_class_of_in_shapes_graph(mut self, on: bool) -> Self {
+        self.sub_class_of_in_shapes_graph = on;
         self
     }
 
@@ -204,7 +213,8 @@ impl ValidateService {
         };
         let report = crate::with_query_budget(self.budget.clone(), |_| {
             detached(|| {
-                let model = ShapesModel::parse(shapes);
+                let model = ShapesModel::parse(shapes)
+                    .with_sub_class_of_in_shapes_graph(self.sub_class_of_in_shapes_graph);
                 #[cfg(feature = "shacl-af")]
                 if self.domain == crate::FactDomain::AssertedPlusInferred {
                     let inference =
