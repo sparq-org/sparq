@@ -94,10 +94,10 @@ mod ttl;
 // dep — but the surface stays out of the default API).
 #[cfg(feature = "shared")]
 pub mod shared;
-#[cfg(all(test, feature = "mmap"))]
-mod storage_step_tests;
 pub mod store;
 pub mod strdist;
+#[cfg(all(test, feature = "mmap"))]
+mod storage_step_tests;
 pub mod temporal;
 #[cfg(feature = "untrusted-rdf")]
 pub mod untrusted;
