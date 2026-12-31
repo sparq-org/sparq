@@ -42,6 +42,8 @@ tracks the lean Cargo build separately.
   spec-compliant RDF/JS `Term`s (typed against `@rdfjs/types`); an
   **Oxigraph-compatible** accessor (`querySolutions()` → `Map<string, Term>[]`,
   `Bindings.toMap()`) ports Oxigraph result-processing code unchanged.
+- RDF 1.2 triple terms: a `Quad` in the default graph as the object, in quads you
+  add or look up and in query results.
 - The named **`Dataset`** export implements the **full RDF/JS `Dataset`
   interface** (the set algebra `union`/`intersection`/`difference`/… on top of
   `DatasetCore`), with the binary set ops **interoperating with foreign RDF/JS

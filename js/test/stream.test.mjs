@@ -258,10 +258,10 @@ test('solution streams project on demand and respect conversion and stream overr
     Object.defineProperty(Bindings.prototype, 'toMap', descriptor);
   }
 
-  const unsupported = 'SELECT * WHERE { VALUES ?s { <urn:a> <<( <urn:s> <urn:p> <urn:o> )>> } }';
-  const rows = store.querySolutionsStream(unsupported);
+  const withTripleTerm = 'SELECT * WHERE { VALUES ?s { <urn:a> <<( <urn:s> <urn:p> <urn:o> )>> } }';
+  const rows = store.querySolutionsStream(withTripleTerm);
   assert.equal(rows.next().value.get('s').value, 'urn:a');
-  assert.throws(() => rows.next(), /unsupported SPARQL JSON term type: triple/);
+  assert.equal(rows.next().value.get('s').object.value, 'urn:o');
 
   const original = store.queryBindingsStream.bind(store);
   store.queryBindingsStream = function* (q) {
@@ -525,6 +525,16 @@ test('SparqlJsonRowsParser is chunk-boundary-agnostic (split mid-row, mid-head)'
   assert.deepEqual(ask.push('{"head":{},"bool'), []);
   assert.deepEqual(ask.push('ean":true}'), []);
   assert.equal(ask.boolean, true);
+});
+
+test('SparqlJsonRowsParser reads results with whitespace, as other endpoints write them', () => {
+  const doc = JSON.stringify({ head: { vars: ['s'] }, results: { bindings: [{ s: { type: 'uri', value: 'http://ex/a' } }] } }, null, 2)
+    .replace('"bindings": [', '"bindings" :\r\n  [');
+  for (let split = 0; split <= doc.length; split++) {
+    const parser = new SparqlJsonRowsParser();
+    const rows = [...parser.push(doc.slice(0, split)), ...parser.push(doc.slice(split))];
+    assert.deepEqual(rows, [{ s: { type: 'uri', value: 'http://ex/a' } }], `split=${split}`);
+  }
 });
 
 test('SparqlJsonRowsParser decodes complete batches and falls back on split rows', (t) => {

@@ -28,6 +28,8 @@ export {
   detectQueryForm,
   SparqlJsonRowsParser,
   type SparqlJsonTerm,
+  type SparqlJsonAtomicTerm,
+  type SparqlJsonTripleTerm,
   type SparqlJsonResults,
   type QueryForm,
 } from './sparql.js';
