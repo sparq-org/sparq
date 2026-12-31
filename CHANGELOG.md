@@ -56,6 +56,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   for queries. Before, the engine and the server refused such an update. The label may also stand
   before a later operation of the request. In Rust, `update_with_budget` takes the rules without a
   label, and `parse_update` and `QueryBudget::with_versions` serve callers with their own parser.
+  `derive_update` of `sparq-prov` and `prebound_update_changes` of `sparq-shacl` follow it too.
   Rendered templates now keep their `VERSION` (#8252).
 - **`LOAD <http://…>`** and `https://` in updates, for builds with the feature `load-http` of
   `sparq-engine` or `sparq-server`, which is off by default. Only hosts that the caller names can

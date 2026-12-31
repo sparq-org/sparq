@@ -127,7 +127,8 @@ pub fn validate_focus_nodes(data: &Graph, model: &ShapesModel, nodes: &[Term],
 
 // What ONE default-graph DELETE/INSERT … WHERE with pre-bound variables would add and remove,
 // as resolved triples; `data` is not changed. Any other operation, SERVICE, GRAPH or USING is
-// refused, so the text may come from an untrusted shapes graph. `budget` bounds the work.
+// refused, so the text may come from an untrusted shapes graph. `budget` bounds the work, and VERSION
+// in the text selects the rules.
 pub fn prebound_update_changes(data: &Graph, model: &ShapesModel, node: &Term, text: &str,
     bindings: &[(&str, &Term)], budget: &QueryBudget) -> Result<UpdateChanges, String>;
 

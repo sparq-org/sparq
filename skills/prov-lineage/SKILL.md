@@ -102,7 +102,7 @@ A SPARQL UPDATE mutates a store. `derive_update` applies it **in place** and rea
 engine's *resolved* effect log, so the lineage reflects the triples actually committed
 (exact even for non-deterministic update text — `NOW()`/`RAND()`/`UUID()`/fresh
 `BNODE()`). The PROV reading is two-sided: **inserts** are *generated/derived*, **deletes**
-are *invalidated*.
+are *invalidated*. `VERSION "1.2"` selects the rules of SPARQL 1.2, as in every update.
 
 ```rust
 use sparq_core::Graph;
