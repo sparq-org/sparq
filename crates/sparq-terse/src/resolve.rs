@@ -286,11 +286,28 @@ mod ctx {
             store: &VectorStore,
             query_vec: &[f32],
         ) -> Result<Resolution, TerseError> {
-            // Top-2 nearest by cosine; map ids back to IRIs (skip non-NamedNode terms).
-            let hits = sparq_vectors::ann::nearest_exact(store, query_vec, 8);
+            if query_vec.len() != store.dim() {
+                return Err(TerseError::Unresolved {
+                    phrase: phrase.to_string(),
+                    why: format!(
+                        "query dimension {} differs from store dimension {}",
+                        query_vec.len(), store.dim()
+                    ),
+                    candidates: Vec::new(),
+                });
+            }
+            // Any number of literals can rank ahead of the second IRI.
+            let hits = sparq_vectors::ann::nearest_exact(store, query_vec, store.len());
             let mut candidates: Vec<(NamedNode, f32)> = Vec::new();
             for (id, score) in hits {
                 if let Term::NamedNode(n) = self.graph.dict().term(id) {
+                    if !score.is_finite() {
+                        return Err(TerseError::Unresolved {
+                            phrase: phrase.to_string(),
+                            why: "vector similarity is not finite".to_string(),
+                            candidates: Vec::new(),
+                        });
+                    }
                     candidates.push((n, score));
                     if candidates.len() == 2 {
                         break;
@@ -327,6 +344,13 @@ mod ctx {
             phrase: &str,
             mut res: Resolution,
         ) -> Result<Resolution, TerseError> {
+            if self.gate.min_score.is_nan() || self.gate.min_confidence.is_nan() {
+                return Err(TerseError::Unresolved {
+                    phrase: phrase.to_string(),
+                    why: "resolution thresholds cannot be NaN".to_string(),
+                    candidates: candidate_pairs(&res),
+                });
+            }
             let confidence = confidence_of(res.score, res.runner_up_score);
             res.confidence = confidence;
 

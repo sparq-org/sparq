@@ -523,8 +523,10 @@ PR #1074) is a **pre-parse transpiler** layered over this stack: it lets an agen
 conformant SPARQL. It **never** touches the vendored `spargebra` grammar — the engine sees
 standard SPARQL it can inspect ("a convenience that shows its work, not an oracle").
 
-```rust,ignore
-use sparq_terse::{terse_to_sparql, terse_to_sparql_with, ResolveCtx, Method, legend_card};
+Enable the `vectors` feature on `sparq-terse` to run the full example.
+
+```rust
+use sparq_terse::{terse_to_sparql, terse_to_sparql_with, ResolveCtx, Method};
 use sparq_core::Graph;
 
 // Phase 1 (default build, lean: only spargebra). Canonical SPARQL passes through
@@ -542,13 +544,16 @@ let exp = terse_to_sparql("SELECT ?f WHERE { ?f K:type K:Finding ; K:derivedFrom
 assert!(exp.canonical_sparql.contains("<http://www.w3.org/ns/prov#wasDerivedFrom>"));
 
 // Phase 2 (feature = "vectors"). V("phrase") concept resolution, lexical-FIRST.
-let graph = Graph::load_str(turtle, "turtle")?;
+let turtle = r#"<urn:topic> <http://www.w3.org/2000/01/rdf-schema#label> "cardinality estimation" ."#;
+let graph = Graph::load_str(turtle, "turtle").expect("valid example graph");
 let ctx = ResolveCtx::lexical(&graph);                 // no model, no network (the default)
 let exp = terse_to_sparql_with(
     "SELECT ?f WHERE { ?f <http://ex/about> V(\"cardinality estimation\") }",
     &ctx,
     |_phrase| None,                                    // embedder: vector fallback only
 )?;
+assert_eq!(exp.canonical_sparql, "SELECT ?f WHERE { ?f <http://ex/about> <urn:topic> }");
+assert_eq!(exp.resolutions[0].method, Method::Lexical);
 for r in &exp.resolutions {                            // every bind is echoed for the agent
     println!("V(\"{}\") -> <{}>  score {:.3} conf {:.3} via {}",
              r.phrase, r.iri, r.score, r.confidence, r.method.as_str());
@@ -567,6 +572,11 @@ lever-2 anti-pattern); a `K:<name>` clashing with a real `PREFIX K:` is
 `TerseError::KeywordPrefixCollision`. Every expansion is echoed in `Expansion.keywords`.
 The token win is a **caching** property — place `legend_card()` once behind the prompt-cache
 breakpoint, do not re-bill it per turn.
+
+`K:` and `V()` must be standalone tokens. Strings, IRIs and comments pass through unchanged.
+Use SPARQL string escapes in single- or double-quoted phrases. The vector fallback compares
+the two best IRIs even when literals rank higher. A dimension mismatch, an undefined
+similarity or a NaN threshold returns `TerseError::Unresolved`.
 
 The **§6 soundness envelope** is enforced, all opt-in and none silent: always-canonical
 output (the silent-rewrite canary); echo IRI + score + runner-up + confidence + method;

@@ -273,161 +273,94 @@ pub(crate) fn expand_keywords(src: &str) -> Result<(String, Vec<crate::keyword::
     Ok((out, expansions))
 }
 
-/// Returns every `K:<name>` keyword token in `src`, in source order, as [`KSpan`]s — a
-/// standalone `K` (sigil) immediately followed by `:` and a SPARQL local-name, OUTSIDE any
-/// string/IRI/comment. `K:` with no name, or `K` glued to a leading identifier char, is not a
-/// keyword token.
-fn k_spans(src: &str) -> Vec<KSpan> {
+/// Visit whole names outside strings, IRI references and comments. All three
+/// scans need the same boundaries, including escapes inside prefixed names.
+fn words(src: &str) -> impl Iterator<Item = (usize, &str)> {
     let bytes = src.as_bytes();
-    let n = bytes.len();
-    let mut out = Vec::new();
-    let mut i = 0usize;
-    while i < n {
-        let c = bytes[i];
-        match c {
-            b'<' => {
-                let mut j = i + 1;
-                while j < n && bytes[j] != b'>' && bytes[j] != b'\n' {
-                    j += 1;
-                }
-                i = if j < n { j + 1 } else { n };
-            }
-            b'#' => {
-                let mut j = i + 1;
-                while j < n && bytes[j] != b'\n' {
-                    j += 1;
-                }
-                i = j;
-            }
-            b'"' | b'\'' => {
-                i = skip_string(bytes, i);
-            }
-            b'K' => {
-                // Standalone sigil: the preceding char (if any) must not be an identifier
-                // char (so `?xK:type` or `fooK:type` are NOT the keyword token).
-                let prev_ok = !preceded_by_name(bytes, i);
-                if prev_ok && i + 1 < n && bytes[i + 1] == b':' {
-                    if let Some((name, end)) = parse_k_name(bytes, i + 2) {
-                        out.push(KSpan { name, start: i, end });
-                        i = end;
-                        continue;
-                    }
-                }
-                i += 1;
-            }
-            _ => i += 1,
-        }
-    }
-    out
-}
-
-/// At `bytes[start]` being the first char after `K:`, reads a SPARQL-ish local name
-/// (`[A-Za-z0-9_-]+`, must start with a letter/underscore), returning `(name, end)` where
-/// `end` is the byte index just past the name. `None` if there is no valid name.
-fn parse_k_name(bytes: &[u8], start: usize) -> Option<(String, usize)> {
-    let n = bytes.len();
-    if start >= n {
-        return None;
-    }
-    let first = bytes[start];
-    if !(first.is_ascii_alphabetic() || first == b'_') {
-        return None;
-    }
-    let mut j = start + 1;
-    while j < n && (bytes[j].is_ascii_alphanumeric() || bytes[j] == b'_' || bytes[j] == b'-') {
-        j += 1;
-    }
-    let name = std::str::from_utf8(&bytes[start..j]).ok()?.to_string();
-    Some((name, j))
-}
-
-/// `true` if `src` declares a SPARQL/Turtle prefix literally named `K` — `PREFIX K: <...>`
-/// (SPARQL) or `@prefix K: <...>` (Turtle-style, tolerated). Case-insensitive on the
-/// `PREFIX`/`@prefix` keyword; the prefix label `K` is case-sensitive (it must match the `K`
-/// sigil to collide). Scans only outside string/IRI/comment contexts.
-fn declares_prefix_k(src: &str) -> bool {
-    let bytes = src.as_bytes();
-    let n = bytes.len();
-    let mut i = 0usize;
-    while i < n {
-        let c = bytes[i];
-        match c {
-            b'<' => {
-                let mut j = i + 1;
-                while j < n && bytes[j] != b'>' && bytes[j] != b'\n' {
-                    j += 1;
-                }
-                i = if j < n { j + 1 } else { n };
-            }
-            b'#' => {
-                let mut j = i + 1;
-                while j < n && bytes[j] != b'\n' {
-                    j += 1;
-                }
-                i = j;
-            }
-            b'"' | b'\'' => {
-                i = skip_string(bytes, i);
-            }
-            _ => {
-                // At a token boundary, try to match `PREFIX`/`@prefix` then `K` `:`.
-                let boundary = !preceded_by_name(bytes, i);
-                if boundary {
-                    if let Some(after) = match_prefix_kw(bytes, i) {
-                        let k = skip_ws(bytes, after);
-                        // Need `K` then `:` for the label to be the sigil `K`.
-                        if k + 1 < n && bytes[k] == b'K' && bytes[k + 1] == b':' {
-                            return true;
+    let mut i = 0;
+    std::iter::from_fn(move || {
+        while let Some(&b) = bytes.get(i) {
+            let start = i;
+            i += 1;
+            match b {
+                b'<' => {
+                    // A comparison or the opening of a triple term is not an IRI.
+                    if let Some(end) = bytes[i..].iter().position(|b| {
+                        matches!(
+                            b,
+                            0..=b' ' | b'<' | b'>' | b'"' | b'{' | b'}' | b'|' | b'^' | b'`'
+                        )
+                    }) {
+                        if bytes[i + end] == b'>' {
+                            i += end + 1;
                         }
                     }
                 }
-                i += 1;
+                b'#' => i = skip_ws(bytes, start),
+                b'"' | b'\'' => i = skip_string(bytes, start),
+                b'?' | b'$' | b'0'..=b'9' => {
+                    while bytes.get(i).is_some_and(|&c| is_name_char(c)) {
+                        i += 1;
+                    }
+                }
+                _ if is_name_char(b) || b == b':' => {
+                    while let Some(&c) = bytes.get(i) {
+                        if c == b'\\'
+                            && bytes
+                                .get(i + 1)
+                                .is_some_and(|c| b"_~.-!$&'()*+,;=/?#@%".contains(c))
+                        {
+                            i += 2;
+                        } else if is_name_char(c) || matches!(c, b':' | b'.' | b'-' | b'%') {
+                            i += 1;
+                        } else {
+                            break;
+                        }
+                    }
+                    return Some((start, src[start..i].trim_end_matches('.')));
+                }
+                _ => {}
             }
         }
-    }
-    false
+        None
+    })
 }
 
-/// If `bytes[start..]` begins with a `PREFIX` (SPARQL, case-insensitive) or `@prefix`
-/// (Turtle) keyword at a token boundary, returns the index just past the keyword; else `None`.
-fn match_prefix_kw(bytes: &[u8], start: usize) -> Option<usize> {
-    // SPARQL `PREFIX` (case-insensitive).
-    if let Some(end) = match_word_ci(bytes, start, b"PREFIX") {
-        return Some(end);
-    }
-    // Turtle `@prefix` (the `@` then `prefix`, case-insensitive on the word).
-    if bytes.get(start) == Some(&b'@') {
-        if let Some(end) = match_word_ci(bytes, start + 1, b"prefix") {
-            return Some(end);
-        }
-    }
-    None
+// SPARQL delimiters are ASCII. Keep all bytes of a Unicode name together.
+fn is_name_char(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'_' || !b.is_ascii()
 }
 
-/// Case-insensitive match of ASCII `word` at `bytes[start]`, requiring a non-identifier char
-/// (or end) immediately after. Returns the index just past the word on success.
-fn match_word_ci(bytes: &[u8], start: usize, word: &[u8]) -> Option<usize> {
-    let end = start + word.len();
-    if end > bytes.len() {
-        return None;
-    }
-    for (k, w) in word.iter().enumerate() {
-        if !bytes[start + k].eq_ignore_ascii_case(w) {
-            return None;
-        }
-    }
-    // Must be followed by a non-identifier byte (or end of input).
-    if end < bytes.len() && is_name_byte(bytes[end]) {
-        return None;
-    }
-    Some(end)
+fn k_spans(src: &str) -> Vec<KSpan> {
+    words(src)
+        .filter_map(|(start, word)| {
+            let name = word.strip_prefix("K:")?;
+            let first = name.as_bytes().first()?;
+            if !first.is_ascii_alphabetic() && *first != b'_' {
+                return None;
+            }
+            Some(KSpan {
+                name: name.to_string(),
+                start,
+                end: start + word.len(),
+            })
+        })
+        .collect()
+}
+
+/// Comments and whitespace can separate PREFIX from its case-sensitive label.
+fn declares_prefix_k(src: &str) -> bool {
+    words(src).any(|(start, word)| {
+        word.eq_ignore_ascii_case("PREFIX")
+            && src[skip_ws(src.as_bytes(), start + word.len())..].starts_with("K:")
+    })
 }
 
 /// Scans `src` for the first `V("phrase")` (or `V('phrase')`) construct OUTSIDE of any
 /// SPARQL string/IRI literal, returning the inner phrase. Returns `None` if there is no
 /// such construct. This is the feature-independent *detector*: it is deliberately a tiny,
 /// conservative lexical scan (the design forbids touching the vendored grammar), and it
-/// only recognises a single, fixed shape — `V` (case-sensitive) immediately followed by
+/// recognises a case-sensitive `V` followed by
 /// `(` then a quoted string then `)`. Anything else passes through untouched.
 ///
 /// We skip over SPARQL string literals (`'...'`, `"..."`, `'''...'''`, `"""..."""`) and
@@ -460,158 +393,74 @@ pub(crate) fn v_spans(src: &str) -> Vec<VSpan> {
     })
 }
 
-/// The shared lexer for `V("phrase")` constructs. Walks `src` char-by-char, tracking
-/// whether we are inside a string literal or IRI (where a `V(` must be ignored), and for
-/// each top-level `V(` immediately followed by a single quoted string and a `)`, invokes
-/// `f(phrase, start, end)`; non-`None` results are collected in source order.
-fn scan_v_constructs<T>(
-    src: &str,
-    mut f: impl FnMut(&str, usize, usize) -> Option<T>,
-) -> Vec<T> {
+/// Collect complete phrase calls in source order.
+fn scan_v_constructs<T>(src: &str, mut f: impl FnMut(&str, usize, usize) -> Option<T>) -> Vec<T> {
+    words(src)
+        .filter(|&(_, word)| word == "V")
+        .filter_map(|(start, _)| {
+            let (phrase, end) = parse_v_call(src, start)?;
+            f(&phrase, start, end)
+        })
+        .collect()
+}
+
+/// Read a single- or double-quoted phrase with SPARQL string escapes.
+fn parse_v_call(src: &str, start: usize) -> Option<(String, usize)> {
     let bytes = src.as_bytes();
-    let n = bytes.len();
-    let mut out = Vec::new();
-    let mut i = 0usize;
-    while i < n {
-        let c = bytes[i];
-        match c {
-            b'<' => {
-                // Skip an IRI ref <...> (no nested '<', '>' ends it; newline cancels it,
-                // matching SPARQL's IRIREF lexing where these are illegal inside).
-                let mut j = i + 1;
-                while j < n && bytes[j] != b'>' && bytes[j] != b'\n' {
-                    j += 1;
-                }
-                i = if j < n { j + 1 } else { n };
-            }
-            b'#' => {
-                // Line comment to end-of-line.
-                let mut j = i + 1;
-                while j < n && bytes[j] != b'\n' {
-                    j += 1;
-                }
-                i = j;
-            }
-            b'"' | b'\'' => {
-                i = skip_string(bytes, i);
-            }
-            b'V' => {
-                // Must be a standalone `V` token: the preceding char (if any) must not be
-                // part of an identifier (so `?fooV(` or `abcV(` are NOT the construct).
-                let prev_ok = !preceded_by_name(bytes, i);
-                if prev_ok {
-                    if let Some((phrase, end)) = parse_v_call(bytes, i) {
-                        if let Some(t) = f(&phrase, i, end) {
-                            out.push(t);
-                        }
-                        i = end;
-                        continue;
-                    }
-                }
-                i += 1;
-            }
-            _ => i += 1,
-        }
-    }
-    out
-}
-
-/// `true` if `b` can appear inside a SPARQL identifier / prefixed-name local part (so a `V`
-/// glued to one is not a standalone token).
-fn is_ident_char(b: u8) -> bool {
-    b.is_ascii_alphanumeric() || b == b'_' || b == b':' || b == b'?' || b == b'$'
-}
-
-/// `true` if `b` can be part of a SPARQL name: an ASCII identifier byte, or any
-/// non-ASCII byte. Outside strings, IRIs and comments (which the scanners skip),
-/// a non-ASCII character can only be a `PN_CHARS` name character — SPARQL
-/// whitespace and punctuation are all ASCII — so every UTF-8 lead/continuation
-/// byte counts as a name byte. GitHub #4662.
-fn is_name_byte(b: u8) -> bool {
-    is_ident_char(b) || !b.is_ascii()
-}
-
-/// `true` if the token starting at `bytes[i]` is glued to a preceding name, so
-/// it is NOT a standalone `K` / `V` / `PREFIX` token: the previous byte is a
-/// name byte ([`is_name_byte`]), or the previous two bytes are a `PN_LOCAL_ESC`
-/// (`\` + one of `_~.-!$&'()*+,;=/?#@%`), which continues a local name.
-/// GitHub #4662.
-fn preceded_by_name(bytes: &[u8], i: usize) -> bool {
-    if i == 0 {
-        return false;
-    }
-    if is_name_byte(bytes[i - 1]) {
-        return true;
-    }
-    i >= 2 && bytes[i - 2] == b'\\' && b"_~.-!$&'()*+,;=/?#@%".contains(&bytes[i - 1])
-}
-
-/// At `bytes[start] == b'V'`, tries to parse `V("phrase")` / `V('phrase')` allowing
-/// whitespace around the parens and the string. On success returns `(phrase, end)` where
-/// `end` is the byte index just past the closing `)`. The phrase is the *unescaped* string
-/// content (we honour `\"`, `\'`, `\\`, `\n`, `\t`, `\r` — the subset SPARQL strings use).
-fn parse_v_call(bytes: &[u8], start: usize) -> Option<(String, usize)> {
-    let n = bytes.len();
-    let mut i = start + 1; // past 'V'
-    i = skip_ws(bytes, i);
-    if i >= n || bytes[i] != b'(' {
+    let open = skip_ws(bytes, start + 1);
+    if bytes.get(open) != Some(&b'(') {
         return None;
     }
-    i += 1;
-    i = skip_ws(bytes, i);
-    if i >= n || (bytes[i] != b'"' && bytes[i] != b'\'') {
+    let mut chars = src[skip_ws(bytes, open + 1)..].chars();
+    let quote = chars.next()?;
+    if !matches!(quote, '"' | '\'') {
         return None;
     }
-    let quote = bytes[i];
-    i += 1;
     let mut phrase = String::new();
-    while i < n {
-        let b = bytes[i];
-        if b == b'\\' && i + 1 < n {
-            let esc = bytes[i + 1];
-            match esc {
-                b'"' => phrase.push('"'),
-                b'\'' => phrase.push('\''),
-                b'\\' => phrase.push('\\'),
-                b'n' => phrase.push('\n'),
-                b't' => phrase.push('\t'),
-                b'r' => phrase.push('\r'),
-                other => {
-                    phrase.push('\\');
-                    phrase.push(other as char);
+    loop {
+        match chars.next()? {
+            c if c == quote => break,
+            '\r' | '\n' => return None,
+            '\\' => phrase.push(match chars.next()? {
+                c @ ('"' | '\'' | '\\') => c,
+                'b' => '\u{8}',
+                'f' => '\u{c}',
+                'n' => '\n',
+                't' => '\t',
+                'r' => '\r',
+                kind @ ('u' | 'U') => {
+                    let digits = if kind == 'u' { 4 } else { 8 };
+                    let mut code = 0;
+                    for _ in 0..digits {
+                        code = (code << 4) | chars.next()?.to_digit(16)?;
+                    }
+                    char::from_u32(code)?
                 }
-            }
-            i += 2;
-            continue;
+                _ => return None,
+            }),
+            c => phrase.push(c),
         }
-        if b == quote {
-            i += 1;
-            break;
-        }
-        if b == b'\n' {
-            // Unterminated single-line string: not a valid V() call.
-            return None;
-        }
-        // Push the raw byte; for multi-byte UTF-8 we copy the full sequence below.
-        let ch_len = utf8_len(b);
-        if i + ch_len > n {
-            return None;
-        }
-        let s = std::str::from_utf8(&bytes[i..i + ch_len]).ok()?;
-        phrase.push_str(s);
-        i += ch_len;
     }
-    i = skip_ws(bytes, i);
-    if i >= n || bytes[i] != b')' {
+    let close = skip_ws(bytes, src.len() - chars.as_str().len());
+    if bytes.get(close) != Some(&b')') {
         return None;
     }
-    Some((phrase, i + 1))
+    Some((phrase, close + 1))
 }
 
-/// Skips ASCII whitespace, returning the index of the first non-whitespace byte.
+/// SPARQL comments count as whitespace and end at either CR or LF.
 fn skip_ws(bytes: &[u8], mut i: usize) -> usize {
-    while i < bytes.len() && bytes[i].is_ascii_whitespace() {
-        i += 1;
+    while let Some(&b) = bytes.get(i) {
+        match b {
+            b' ' | b'\t' | b'\r' | b'\n' => i += 1,
+            b'#' => {
+                i += bytes[i..]
+                    .iter()
+                    .take_while(|&&c| !matches!(c, b'\r' | b'\n'))
+                    .count();
+            }
+            _ => break,
+        }
     }
     i
 }
@@ -649,19 +498,6 @@ fn skip_string(bytes: &[u8], start: usize) -> usize {
         i += 1;
     }
     n
-}
-
-/// Byte-length of the UTF-8 sequence whose lead byte is `b`.
-fn utf8_len(b: u8) -> usize {
-    if b < 0x80 {
-        1
-    } else if b >> 5 == 0b110 {
-        2
-    } else if b >> 4 == 0b1110 {
-        3
-    } else {
-        4
-    }
 }
 
 #[cfg(test)]
