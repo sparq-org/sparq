@@ -1,0 +1,14 @@
+{
+ "pr": 8322,
+ "sha": "77b6f14cd6265808c4bcdba83acc54e99e39dda3",
+ "title": "fix(wasm): repair faults in the packages for the browser",
+ "message": "",
+ "thread": "cmsg_01SxfworQBfyevnJT75QXMSGXpCq5KKW83HUzEep3BL37S",
+ "joined": "2026-12-31T03:53:45.623397+00:00",
+ "hold_from": "2026-12-31T03:53:45.623397+00:00",
+ "reruns": 0,
+ "built_with": "",
+ "fixes_main": "",
+ "note": "",
+ "side_check_ok": ""
+}
