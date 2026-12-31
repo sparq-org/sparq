@@ -100,9 +100,11 @@ if !review.refusals.is_empty() {
 
 ### Suggestions
 
-Each `ValidationHint` of an edit form carries `suggestions`: `{kind, message,
-changes: {added, removed}, update}`. Accept one by sending its `changes` as
-`FormEdit::patch` with `rederive`, or pass the same triples to `review_changes`.
+An edit form omits `suggestions` from a `ValidationHint` when there are no repairs.
+Each suggestion has `{kind, message, changes: {added, removed}, update?}`.
+The update can be absent when SPARQL cannot select a blank node. Accept a repair
+by sending its `changes` as `FormEdit::patch` with `rederive`, or pass the same
+triples to `review_changes`.
 Commit only the update returned by the review after checking refusals and guard results.
 
 - Built in: `default-value`, `required-value` (`sh:hasValue`), `closest-value`
@@ -118,9 +120,10 @@ Commit only the update returned by the review after checking refusals and guard 
 ### Working copies
 
 `ReviewOptions::working_copy` names a graph (the workbench uses
-`urn:sparq:form-draft:<uuid>`) and adds `review.working_copy = {save, apply,
-discard}`, three updates. `load_working_copy` starts from what it holds. The graph
-stores the *changes* as RDF 1.2 triple terms (`<g#added-0> a wc:Addition ;
+`urn:sparq:form-draft:<uuid>`) and adds `review.working_copy = {save, apply?,
+discard}`. It omits `apply` when `review.update` is absent.
+`load_working_copy` starts from what the graph holds. The graph stores the *changes*
+as RDF 1.2 triple terms (`<g#added-0> a wc:Addition ;
 rdf:reifies <<( s p o )>>`, `wc:` = `urn:sparq:working-copy#`), so a drafted value
 is not asserted in any graph: no query finds it as a fact, not even one over the
 union of all graphs. Such a query does see the bookkeeping triples themselves.
@@ -160,7 +163,7 @@ on first derivation. Keep one `new FormWorkspace(data, format)` per snapshot.
 - Call `free()` when replacing the workspace. Apply the reviewed update through
   the store after checking the epoch, refusals and guard results.
 
-The [npm Store](../javascript-wasm/SKILL.md) exposes stateless `deriveForm`
+The [raw wasm Store](../javascript-wasm/SKILL.md) exposes stateless `store.deriveForm`
 with feature `forms`. Validation and review require the separate workspace.
 
 ## The description
@@ -192,8 +195,8 @@ What the description carries (all serde `Serialize + Deserialize`):
   field the renderer should omit (it still derives, with values and
   constraints), `dash:readOnly true` forces `editable: false` even in edit
   mode, and `sh:defaultValue` is carried verbatim as the seed term a renderer
-  pre-fills when a field has no values. All additive: omitted from the JSON
-  when the property shape does not declare them.
+  pre-fills when a field has no values. JSON always includes `editable`. It omits
+  `hidden` when false and `default_value` when absent.
 - **`composite`** — `dash:composite true`, see above.
 - **`validation`** — with `derive_form_validated(data, shapes, model, focus,
   opts, registry)` or `review`, SHACL results for the focus node and for nested
@@ -229,7 +232,7 @@ What the description carries (all serde `Serialize + Deserialize`):
 - **`label`** (form and value) — from the property with `dash:propertyRole
   dash:LabelRole` in a shape that applies to the node, or else its `rdfs:label`; absent
   when there is neither. The field's own `role` is that IRI.
-- **`instantiable`** — for `sh:class` in edit mode: `{classes: [{class, label?}], cut?}`,
+- **`instantiable`** — for editable fields with `sh:class`: `{classes: [{class, label?}], cut?}`,
   the named classes and their subclasses in the data graph (where validation looks for
   them), without those with `dash:abstract true` in either graph. An empty list means
   that nothing can be created there. `cut` reports a truncated search or more than

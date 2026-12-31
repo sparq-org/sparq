@@ -9,9 +9,10 @@ key (Solid-OIDC).
 
 ```bash
 # On by default in sparq-lws-core (feature `authn-openid`)
-cargo run -p sparq-lws-core
+SOLID_SERVER_PROTOCOL=lws cargo run -p sparq-lws-core
 # Reserve half of the DPoP replay cache for these providers' identities
-SOLID_SERVER_LWS_TRUSTED_OIDC_ISSUERS=https://idp.example/ cargo run -p sparq-lws-core
+SOLID_SERVER_LWS_TRUSTED_OIDC_ISSUERS=https://idp.example/ \
+  SOLID_SERVER_PROTOCOL=lws cargo run -p sparq-lws-core
 cargo test -p sparq-lws-authn-openid
 ```
 
@@ -19,7 +20,7 @@ cargo test -p sparq-lws-authn-openid
 
 - `OpenId::new` and `OpenId::from_env` (reading `SOLID_SERVER_LWS_TRUSTED_OIDC_ISSUERS`).
 - Provider discovery and JWKS fetches through `sparq_lws_authn::fetch`, which refuses
-  private and loopback addresses.
+  private and loopback addresses by default.
 - `check_dpop` and `DpopReplay`: DPoP proof checks and a bounded replay cache shared fairly
   between providers and identities.
 

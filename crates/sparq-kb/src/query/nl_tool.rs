@@ -131,7 +131,7 @@ impl NlToolResult {
 /// natural-language tool call, returning the verifiable [`NlToolResult`] envelope.
 /// Confidence is [`Confidence::Canned`] (the template is curated + verified-expressible).
 ///
-/// `graph` is the loaded PKG ([`super::load_pkg`] or [`super::close::load_pkg_closed`]).
+/// `graph` is the loaded PKG ([`super::load_pkg`] or `super::close::load_pkg_closed`).
 pub fn run_canned(graph: &Graph, name: &str, arg: Option<&str>) -> Result<NlToolResult, String> {
     let q = super::canned::by_name(name)
         .ok_or_else(|| format!("no canned query named `{name}` (try the canned registry)"))?;

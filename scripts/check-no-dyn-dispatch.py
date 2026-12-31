@@ -104,60 +104,39 @@ DYN_PATTERNS = [
 ]
 
 # The explicit per-line opt-out marker for a genuinely-cold path. Must carry a reason.
-ALLOW_RE = re.compile(r"//\s*perf-neutrality-allow:\s*(\S.*)$")
+ALLOW_RE = re.compile(r"//\s*perf-neutrality-allow:\s*(.*)$")
 
 
-def strip_rust_comments(text: str) -> str:
-    """Replace Rust `//` line comments and `/* … */` block comments (incl. doc
-    variants `///`, `//!`, `/** … */`, `/*! … */`) with spaces, preserving line
-    structure (newlines and column count) so reported line numbers stay exact.
+_COMMENT_OR_LITERAL = re.compile(
+    r"""//[^\n]*|/\*|\b[bc]?r(\#*)".*?"\1|"(?:\\.|[^"\\])*"|'(?:\\.|[^\\'\n])'""",
+    re.S,
+)
 
-    String/char literals are NOT specially handled: a `dyn` inside a string literal in
-    these hot-path files would itself be unusual and worth a human glance, and the
-    allowlist marker covers any real false positive. The conservative direction here is
-    to NOT silently drop a candidate match. The comment strip exists solely to avoid
-    flagging the documented invariant prose, which is the only real false-positive
-    source in this file set.
-    """
-    out: list[str] = []
-    i = 0
-    n = len(text)
-    in_line_comment = False
-    in_block_comment = False
-    while i < n:
-        c = text[i]
-        nxt = text[i + 1] if i + 1 < n else ""
-        if in_line_comment:
-            if c == "\n":
-                in_line_comment = False
-                out.append(c)
-            else:
-                out.append(" ")
-            i += 1
+
+def strip_rust_comments(text: str, comments: dict[int, str] | None = None) -> str:
+    """Blank nested comments without changing offsets. Keep literal text for the dyn scan."""
+    out = []
+    pos = 0
+    while match := _COMMENT_OR_LITERAL.search(text, pos):
+        out.append(text[pos:match.start()])
+        pos = match.end()
+        if match[0] == "/*":
+            depth = 1
+            while depth:
+                edge = re.compile(r"/\*|\*/").search(text, pos)
+                if edge is None:
+                    pos = len(text)
+                    break
+                depth += 1 if edge[0] == "/*" else -1
+                pos = edge.end()
+        elif match[0].startswith("//"):
+            if comments is not None and "perf-neutrality-allow" in match[0]:
+                comments[text.count("\n", 0, pos) + 1] = match[0]
+        else:
+            out.append(match[0])
             continue
-        if in_block_comment:
-            if c == "*" and nxt == "/":
-                in_block_comment = False
-                out.append("  ")
-                i += 2
-            else:
-                # Preserve newlines so line numbers don't shift.
-                out.append("\n" if c == "\n" else " ")
-                i += 1
-            continue
-        # Not currently in a comment.
-        if c == "/" and nxt == "/":
-            in_line_comment = True
-            out.append("  ")
-            i += 2
-            continue
-        if c == "/" and nxt == "*":
-            in_block_comment = True
-            out.append("  ")
-            i += 2
-            continue
-        out.append(c)
-        i += 1
+        out.append(re.sub(r"[^\n]", " ", text[match.start():pos]))
+    out.append(text[pos:])
     return "".join(out)
 
 
@@ -181,16 +160,15 @@ def scan_file(path: str) -> tuple[list[tuple[int, str, str]], list[str]]:
         return findings, warnings
 
     raw_lines = raw.splitlines()
-    code = strip_rust_comments(raw)
+    comments: dict[int, str] = {}
+    code = strip_rust_comments(raw, comments)
     code_lines = code.splitlines()
 
     for idx, code_line in enumerate(code_lines):
         lineno = idx + 1
         raw_line = raw_lines[idx] if idx < len(raw_lines) else ""
 
-        # Does the ORIGINAL line carry an opt-out marker? (The marker lives in a
-        # comment, which strip_rust_comments removed, so test the raw line.)
-        allow_m = ALLOW_RE.search(raw_line)
+        allow_m = ALLOW_RE.match(comments.get(lineno, ""))
         has_allow = allow_m is not None
         allow_reason = allow_m.group(1).strip() if allow_m else ""
 

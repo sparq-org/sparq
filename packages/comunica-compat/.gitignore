@@ -1,0 +1,5 @@
+# Built by `npm run build`, never committed.
+dist/
+node_modules/
+# What the test suites fetch and write.
+suite/.cache/

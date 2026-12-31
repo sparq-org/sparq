@@ -34,18 +34,32 @@ pub fn degree_centrality(g: &NodeGraph, dir: Direction) -> Vec<usize> {
         .collect()
 }
 
-/// Degree centrality **normalised** to `[0, 1]` by dividing by the maximum possible
-/// degree `n - 1` (the standard normalisation, so scores are comparable across graphs of
-/// different size). Returns all-zero for a graph with `< 2` nodes.
+/// Degree centrality **normalised** to `[0, 1]`: the share of the possible edges between a
+/// node and the `n - 1` **other** nodes that exist, so scores are comparable across graphs
+/// of different size.
+///
+/// [`Direction::In`] and [`Direction::Out`] divide by `n - 1`, and [`Direction::Total`]
+/// divides by `2(n - 1)`, because every other node can be a neighbour in both directions.
+/// A self-loop connects no other node and does not count here, although
+/// [`degree_centrality`] counts it. Returns all-zero for a graph with `< 2` nodes.
 pub fn degree_centrality_normalized(g: &NodeGraph, dir: Direction) -> Vec<f64> {
     let n = g.len();
     if n < 2 {
         return vec![0.0; n];
     }
-    let denom = (n - 1) as f64;
-    degree_centrality(g, dir)
-        .into_iter()
-        .map(|d| d as f64 / denom)
+    let others = (n - 1) as f64;
+    (0..n)
+        .map(|i| {
+            // Adjacency rows are sorted, so a self-loop is found by binary search.
+            let self_loop = g.out_neighbors(i).binary_search(&(i as u32)).is_ok() as usize;
+            let incoming = (g.in_degree(i) - self_loop) as f64;
+            let outgoing = (g.out_degree(i) - self_loop) as f64;
+            match dir {
+                Direction::In => incoming / others,
+                Direction::Out => outgoing / others,
+                Direction::Total => (incoming + outgoing) / (2.0 * others),
+            }
+        })
         .collect()
 }
 

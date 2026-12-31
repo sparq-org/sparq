@@ -10,9 +10,13 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
+import sys
 import unittest
 
-import yaml
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from _yaml_seam import yaml_or_local_skip  # noqa: E402
+
+yaml = yaml_or_local_skip()
 
 ROOT = Path(__file__).resolve().parents[2]
 GUI = ROOT / ".github/workflows/gui.yml"
