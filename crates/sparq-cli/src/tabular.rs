@@ -1764,7 +1764,11 @@ fn constant_term(t: &oxrdf::Term, pos: Position) -> Result<GenTerm, String> {
             if !matches!(pos, Position::Object | Position::Language) {
                 return Err(format!("constant literal {l} is only valid in object position"));
             }
-            let lang = l.language().map(str::to_owned);
+            // With the base direction of RDF 1.2, as N-Triples writes it: `ar--rtl`.
+            let lang = l.language().map(|tag| match l.direction() {
+                Some(direction) => format!("{tag}--{direction}"),
+                None => tag.to_owned(),
+            });
             let dt = if lang.is_some() || l.datatype().as_str() == XSD_STRING {
                 None
             } else {

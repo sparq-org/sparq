@@ -363,6 +363,39 @@ fn languages_and_datatypes_from_records() {
 }
 
 #[test]
+fn constants_are_written_as_in_the_mapping() {
+    // With the base direction of RDF 1.2, which a language tag from a map can't have.
+    for (tag, constant) in [
+        ("rtl", "\"x\"@ar--rtl"),
+        ("ltr", "\"x\"@en-gb--ltr"),
+        ("language", "\"x\"@en-gb"),
+        ("datatype", "\"x\"^^<http://e/d>"),
+        ("string", "\"x\""),
+    ] {
+        let subject = "rml:subject ex:s ; rml:predicateObjectMap [ rml:predicate ex:p ;";
+        let expected = format!("<e:s> <e:p> {} .", constant.replace("http://e/", "e:"));
+        for (form, object) in [
+            ("map", format!("rml:objectMap [ rml:constant {constant} ]")),
+            ("shortcut", format!("rml:object {constant}")),
+        ] {
+            let mapping = people("$.people[*]", &format!("{subject} {object} ]"));
+            check(
+                &format!("constant-{tag}-{form}"),
+                &[PEOPLE],
+                &mapping,
+                &[&expected],
+            );
+        }
+    }
+    check_error(
+        "language-direction",
+        &[PEOPLE],
+        &object("rml:reference \"$.name\" ; rml:language \"ar--rtl\""),
+        "invalid language tag",
+    );
+}
+
+#[test]
 fn iri_and_uri_term_types() {
     // RMLTC0027a, RMLTC0027b, RMLTC0027c.
     let data = [("people.json", r#"[{"id": "é/1 x", "ok": "http://e/é"}]"#)];

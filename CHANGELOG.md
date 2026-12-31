@@ -166,6 +166,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **sparq-cli:** `tabular` refuses a mapping without any triples map instead of importing nothing.
   A referencing object map without a join condition works if both sides read the same source.
   With a mapping, `--out` writes the statements in the same order on every run.
+- **sparq-cli:** `tabular` keeps the base direction of a constant in a mapping (`"x"@ar--rtl`).
 - **sparq-cli, sparq-server:** default builds read RDF/XML files. The streaming and external
   loaders of `sparq-core` read it too, where they took such a file for N-Triples.
 - **sparq-cli:** `--shapes` reads files named `.rdf` and `.owl` as RDF/XML.
