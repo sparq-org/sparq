@@ -9,41 +9,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
-- **sparq-jsonld:** expansion and flattening no longer copy the whole document, so they are faster
-  on large ones. The time for a document in which one thing holds very many others now grows with
-  its size, not with its square: many named graphs (flattening), many graphs that describe the same
-  node (framing), index, id, type and language maps with many keys (compaction), many values of one
-  property (`from_rdf`) and nodes with many properties. (#2874)
-
-### Fixed
-
-- **sparq-jsonld:** documents that the JSON-LD 1.1 specification reads or writes differently,
-  found by comparing random documents with jsonld.js. (#2874)
-  - A prefix may have a name that is no URI scheme, such as `my_terms:name`. Before, such names
-    were resolved against the base IRI or left out of the RDF.
-  - The definition of a `@reverse` term may have a scoped `@context`, which used to be ignored. An
-    unknown or invalid entry in it is now an error, as in other definitions.
-  - A value object with entries that are not allowed is an error also at the top level and in
-    `@graph`, where it used to be dropped.
-  - `@included` without items stays in the expanded document.
-  - Compaction keeps the `@direction` of numbers and booleans. It fails with
-    `IRI confused with prefix`, instead of losing the value, where a property would be written as an
-    IRI that the context defines as a term with another meaning.
-  - A frame with `@reverse` lists every node that refers to the framed one. Those already embedded
-    elsewhere, and the node itself, were left out, and `@embed` had no effect there.
-- **sparq-jsonld:** the mode `json-ld-1.0` follows the algorithms in every place where they name
-  it. It reads language maps, which it refused, and leaves out `@direction` and `@included`. A JSON
-  literal or a second entry for `@type` is an error there, and compaction puts no value without a
-  language tag or an index into a map.
-- **sparq-jsonld:** a context document that loads itself is an error (`context overflow`), as the
-  specification asks. It was read as an empty context, and the data that used its terms was lost.
-- **sparq-jsonld:** framing with `"@default": []` writes an empty array. It wrote an array with an
-  empty node, which other processors read as a blank node.
+- **Native Solid server:** a running server now folds the logs of its index one graph at a
+  time and serves requests in between, instead of rewriting the whole index while every
+  request waits. This is on by default when the logs together reach 256 MiB. Set
+  `SOLID_SERVER_SPARQ_WAL_COMPACT_BYTES` to another size, or to `0` to turn it off. It also
+  works when the index directory is a mount point. In Rust, `Graph::compact_named_slot`
+  (sparq-core) and `EmbeddedSparqClient::compact_graph` (sparq-lws-core) fold the log of one
+  named graph and leave the other graphs alone. (#7189)
 
 ## [0.2.0] - 2026-12-30
 
 ### Added
 
+- **Which graphs a query reads.** `sparq_engine::with_read_trace` (feature `read-trace`)
+  reports the graphs that queries read, across worker threads and under a `DatasetView`.
+  `sparq-server --access-audit-graphs` (feature `access-audit`) writes them to the
+  access-audit sink for each query on `/sparql` (#3376).
 - **OWL 2 EL, QL and RL membership** on the full structural model in `sparq-reason-dl`.
   `owl2dl::check_profiles` combines the OWL 2 DL report with the profile grammars and
   EL property chain restrictions. It reports violations with source triple indices,
@@ -147,6 +128,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   beginning with `=` pass through the N3 parser. Datalog `NOT` groups stop at
   the first match for each distinct outer key. The public APIs and compiled N3
   limits are unchanged.
+- **sparq-jsonld:** expansion and flattening no longer copy the whole document, so they are faster
+  on large ones. The time for a document in which one thing holds very many others now grows with
+  its size, not with its square: many named graphs (flattening), many graphs that describe the same
+  node (framing), index, id, type and language maps with many keys (compaction), many values of one
+  property (`from_rdf`) and nodes with many properties. (#2874)
+- **sparq-jsonld:** documents that name the same context by URL share the parsed and processed
+  context, as long as the loader returns the same text. The loader is still asked for each
+  document. Many small documents with a large context, such as the one of schema.org, load
+  much faster. (#7991)
 - **zk/sparql-evaluator:** the RISC Zero SDK moves to 3.2.0, with `risc0-build` 3.0.8 and the
   matching circuit crates. Some of the versions used before are yanked from crates.io. The guest images
   have new identities, the backend identifiers of the zkVM methods name 3.2.0, and `r0vm` 3.2.0 is
@@ -398,6 +388,28 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `@index`, `@id` or `@language` container, as the recommendation has it.
   Expansion accepts a scalar under a term whose scoped context redefines a
   protected term.
+- **sparq-jsonld:** documents that the JSON-LD 1.1 specification reads or writes differently,
+  found by comparing random documents with jsonld.js. (#2874)
+  - A prefix may have a name that is no URI scheme, such as `my_terms:name`. Before, such names
+    were resolved against the base IRI or left out of the RDF.
+  - The definition of a `@reverse` term may have a scoped `@context`, which used to be ignored. An
+    unknown or invalid entry in it is now an error, as in other definitions.
+  - A value object with entries that are not allowed is an error also at the top level and in
+    `@graph`, where it used to be dropped.
+  - `@included` without items stays in the expanded document.
+  - Compaction keeps the `@direction` of numbers and booleans. It fails with
+    `IRI confused with prefix`, instead of losing the value, where a property would be written as an
+    IRI that the context defines as a term with another meaning.
+  - A frame with `@reverse` lists every node that refers to the framed one. Those already embedded
+    elsewhere, and the node itself, were left out, and `@embed` had no effect there.
+- **sparq-jsonld:** the mode `json-ld-1.0` follows the algorithms in every place where they name
+  it. It reads language maps, which it refused, and leaves out `@direction` and `@included`. A JSON
+  literal or a second entry for `@type` is an error there, and compaction puts no value without a
+  language tag or an index into a map.
+- **sparq-jsonld:** a context document that loads itself is an error (`context overflow`), as the
+  specification asks. It was read as an empty context, and the data that used its terms was lost.
+- **sparq-jsonld:** framing with `"@default": []` writes an empty array. It wrote an array with an
+  empty node, which other processors read as a blank node.
 - **sparq-engine-serialize:** expanded, flattened and prefix-compacted JSON-LD keep every
   statement. List cells that are used elsewhere, or that also name a graph, are written
   as nodes. The compacted
