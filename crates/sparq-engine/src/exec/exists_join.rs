@@ -207,7 +207,7 @@ impl<'a> Plan<'a> {
                     };
                     let fits = |layer: &&GraphPattern| match layer {
                         GraphPattern::Filter { expr: e, .. } | GraphPattern::Extend { expression: e, .. } => {
-                            inline(e, variable, &value).is_some()
+                            replaced(e, variable, &value).is_some()
                         }
                         _ => false,
                     };
@@ -286,11 +286,36 @@ fn inline(e: &Expression, v: &Variable, value: &Expression) -> Option<Expression
     })
 }
 
+/// The most parts of an expression with values in place of its variables. Each BIND of a chain
+/// can double the one before it.
+const MAX_PARTS: usize = 10_000;
+
+fn replaced(e: &Expression, v: &Variable, value: &Expression) -> Option<Expression> {
+    struct Count<'a>(&'a Variable, usize, usize);
+    impl Visitor for Count<'_> {
+        fn expression(&mut self, e: &Expression) -> bool {
+            self.1 += 1;
+            self.2 += usize::from(matches!(e, Expression::Variable(v) if v == self.0));
+            true
+        }
+    }
+    let count = |e| {
+        let mut count = Count(v, 0, 0);
+        all_expr(e, &mut count);
+        (count.1, count.2)
+    };
+    let (parts, mentions) = count(e);
+    if mentions.saturating_mul(count(value).0).saturating_add(parts) > MAX_PARTS {
+        return None;
+    }
+    inline(e, v, value)
+}
+
 fn inline_all<'a>(e: &'a Expression, values: &[(&Variable, Expression)]) -> Option<Cow<'a, Expression>> {
     let mut e = Cow::Borrowed(e);
     for (v, value) in values {
         if expr_has_var(&e, v) {
-            e = Cow::Owned(inline(&e, v, value)?);
+            e = Cow::Owned(replaced(&e, v, value)?);
         }
     }
     Some(e)
