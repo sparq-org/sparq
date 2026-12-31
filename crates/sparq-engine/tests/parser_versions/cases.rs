@@ -1,7 +1,4 @@
-//! Shared VERSION-prologue corpus for the parser contract tests.
-//!
-//! Included by `parser_versions.rs` (stable upstream parser API) and by
-//! `parser_versions_fork.rs` (the vendored-fork differential). Both targets use every item here.
+//! VERSION-prologue corpus for `parser_versions.rs`.
 
 use spargebra::SparqlParser;
 
@@ -45,8 +42,8 @@ const fn split(name: &'static str, text: &'static str, verbatim: Expect, preproc
 
 /// Whether the linked parser preprocesses Unicode escapes, asked by behavior.
 ///
-/// Deliberately a different probe from the engine's: an escaped line feed ends
-/// the comment early, exposing a stray `}` only in the preprocessing mode.
+/// An escaped line feed ends the comment early, exposing a stray `}` only in the
+/// preprocessing mode.
 pub fn linked_parser_preprocesses() -> bool {
     SparqlParser::new().parse_query("ASK {} #\\u000A}").is_err()
 }
@@ -127,7 +124,7 @@ pub const QUERY_CASES: &[Case] = &[
         Expect::Labels(&["1.2"]),
     ),
     split("escaped-keyword-letter", "\\u0056ERSION '1.2' ASK {}", Expect::Syntax, Expect::Labels(&["1.2"])),
-    split("plus-signed-escape", "\\u+056ERSION '1.2' ASK {}", Expect::Syntax, Expect::Labels(&["1.2"])),
+    same("plus-signed-escape", "\\u+056ERSION '1.2' ASK {}", Expect::Syntax),
     split(
         "escaped-comment-marker",
         "\\u0023 VERSION '1.2'\nVERSION '1.1' ASK {}",
@@ -168,7 +165,12 @@ pub const UPDATE_CASES: &[Case] = &[
         "VERSION '1.1' CLEAR ALL ; # VERSION '1.2'\nPREFIX x: <urn:VERSION:> CLEAR GRAPH x:g",
         Expect::Labels(&["1.1"]),
     ),
-    same("update-no-version-after-separator", "CLEAR ALL ; VERSION '1.2' CLEAR ALL", Expect::Syntax),
+    same("update-label-after-separator", "CLEAR ALL ; VERSION '1.2' CLEAR ALL", Expect::Labels(&["1.2"])),
+    same(
+        "update-labels-in-every-prologue",
+        "VERSION '1.1' CLEAR ALL ; PREFIX x: <urn:x:> VERSION '1.2' CLEAR ALL ; VERSION '1.2-basic'",
+        Expect::Labels(&["1.1", "1.2", "1.2-basic"]),
+    ),
     same("update-declaration-after-operation", "INSERT DATA {} VERSION '1.1'", Expect::Syntax),
     split(
         "update-escaped-line-feed-ends-comment",

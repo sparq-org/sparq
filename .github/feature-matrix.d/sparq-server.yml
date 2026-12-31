@@ -22,7 +22,7 @@
 # opt-in, combined into one compile of the async server.
 - name: "sparq-server (federation-descriptors, service, time-travel, geo, test-seams)"
   crate: "sparq-server"
-  features: "federation-descriptors,service,time-travel,geo,test-seams"
+  features: "federation-descriptors,service,load-http,time-travel,geo,test-seams"
   test: true
 
 # sq-lsp7k.5.2: the default-OFF grouped facet-count endpoint (`POST /facets`).

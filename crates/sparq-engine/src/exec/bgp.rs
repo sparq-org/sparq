@@ -26,8 +26,11 @@ pub(super) fn eval_path(
 ) -> Result<Bindings, String> {
     enum End {
         Var(Variable),
-        Bound(Id),
+        /// Whether it stands for a term of the pattern, in the sense of [`PathEnds`].
+        Bound(Id, bool),
     }
+    // A scope joins a path with the captured terms, so its endpoints stay variables.
+    let captured_is_term = local.scope.is_none();
     let mut resolve = |t: &TermPattern| -> Result<End, String> {
         Ok(match t {
             TermPattern::Variable(v) => {
@@ -37,7 +40,10 @@ pub(super) fn eval_path(
                     .flatten()
                     .map(|term| Term::clone(term));
                 match captured {
-                    Some(term) => End::Bound(graph.id_of(&term).unwrap_or_else(|| local.intern(term))),
+                    Some(term) => {
+                        let id = graph.id_of(&term).unwrap_or_else(|| local.intern(term));
+                        End::Bound(id, captured_is_term)
+                    }
                     None => End::Var(v.clone()),
                 }
             }
@@ -46,7 +52,7 @@ pub(super) fn eval_path(
                 let term = term_pattern_to_term(other)?;
                 // Keep absent constants as ordinary local IDs throughout
                 // the recursive relation, so alternatives retain each identity.
-                End::Bound(graph.id_of(&term).unwrap_or_else(|| local.intern(term)))
+                End::Bound(graph.id_of(&term).unwrap_or_else(|| local.intern(term)), true)
             }
         })
     };
@@ -71,17 +77,12 @@ pub(super) fn eval_path(
             vars.push(v.clone());
         }
     }
-    let s_bound = if let End::Bound(id) = s_end {
-        Some(id)
-    } else {
-        None
+    let bound = |end| match end {
+        End::Bound(id, is_term) => (Some(id), is_term),
+        End::Var(_) => (None, false),
     };
-    let o_bound = if let End::Bound(id) = o_end {
-        Some(id)
-    } else {
-        None
-    };
-    let ends = PathEnds::terms(s_bound, o_bound);
+    let ((s_bound, s_term), (o_bound, o_term)) = (bound(s_end), bound(o_end));
+    let ends = PathEnds { s: s_bound, o: o_bound, s_term, o_term };
     // Use the same recursive rules on an empty active default graph. Its node
     // domain is empty, but concrete endpoints retain their original local IDs.
     let empty_graph;

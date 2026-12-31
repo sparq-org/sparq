@@ -60,12 +60,15 @@ An ordinary DISTINCT subquery can test a hidden outer variable with BOUND
 even if a different captured variable appears in the projection.
 [Correlated EXISTS with MINUS](exists-minus.md) documents how captured bindings
 affect solution domains, including those of eligible `SELECT DISTINCT` projections.
+A query or an update with `VERSION "1.2"` follows [the rule of SPARQL 1.2](exists-minus.md#sparql-12):
+each group inside EXISTS starts with the tested solution.
 
-Query options can pin [EBV rules](ebv-dialects.md) to REC 2013 or the
-12 September 2026 SPARQL 1.2 draft. VERSION announcements are retained and
+There, `1 = "a"` is also false and no error, so `FILTER(?x != 1)` keeps strings.
+Query options can pin [the rules for EBV, EXISTS and equality](ebv-dialects.md) to REC 2013 or the
+SPARQL 1.2 drafts of 12 September and 22 December 2026. VERSION announcements are retained and
 explicit contradictions reject evaluation; this is not full 1.2 conformance.
 With your own `SparqlParser`, keep them via
-`parse_versioned_query`/`parse_versioned_update` (stable upstream parser API).
+`parse_versioned_query`/`parse_versioned_update`.
 
 Read named members through `Graph::named()` (pairs of name and `NamedGraph`, which
 derefs to `Graph` and opens a store slot on first access) or indexed `named_graph(&name)`;
@@ -80,7 +83,7 @@ methods documented in [data formats](../data-formats/named-accessors.md).
 ```toml
 [dependencies]
 sparq-core = "0.1"
-sparq-engine = "0.1"   # default features: parallel, regex, digest, canonical-answers, spatial-join
+sparq-engine = "0.1"   # default features: parallel, regex, digest, canonical-answers, spatial-join, lateral
 oxrdf = { version = "0.3", features = ["rdf-12"] }   # only if you build Terms yourself
 ```
 
@@ -186,7 +189,7 @@ The ordinary text-query entry points take `&Graph` + `&str` and return `Result<_
 - A blank node label belongs to one basic graph pattern. `BIND` and `VALUES` end the
   pattern. A `FILTER` retains it, with a separate pattern inside `EXISTS` or `NOT EXISTS`.
   This also applies to UPDATE, where separate `WHERE` clauses cannot share labels.
-- `pub struct QueryBudget { pub ebv_semantics: Option<EbvSemantics>, pub deadline: Option<Instant> /*native only*/, pub max_rows: Option<usize>, pub max_bytes: Option<usize>, pub temporal_year_range: Option<(i64, i64)>, pub strict_numeric_capacity: bool, pub canonical_answers: bool, pub cancel: Option<Arc<AtomicBool>> }`
+- `pub struct QueryBudget { pub ebv_semantics: Option<EbvSemantics>, pub exists_semantics: Option<ExistsSemantics>, pub equality_semantics: Option<EqualitySemantics>, pub deadline: Option<Instant> /*native only*/, pub max_rows: Option<usize>, pub max_bytes: Option<usize>, pub temporal_year_range: Option<(i64, i64)>, pub strict_numeric_capacity: bool, pub canonical_answers: bool, pub cancel: Option<Arc<AtomicBool>> }`
   — `QueryBudget::unlimited()` is the no-op default. `max_rows` caps the working-set ROW count;
   `max_bytes` (`sq-s5is`) is the byte-accounted companion — it prices row WIDTH
   (`rows × vars × size_of::<Id>()`) plus the bytes of query-computed (BIND/aggregate/CONSTRUCT)
@@ -230,6 +233,15 @@ per-comparison reparsing. Forks start with an empty memo; dictionary appends ext
 initialized entries only for new temporal IDs. Cold mmap lookup still scans temporal
 flags and parses all cached temporal literals; selective cold-read performance remains
 unmeasured. See [cache work and benchmark scope](temporal-cache-work.md).
+
+`xsd:time`, the three duration datatypes and the Gregorian ones (`xsd:gYear`, ...) also
+compare by value, outside that cache: `"PT60M"^^xsd:duration = "PT1H"^^xsd:duration`.
+The order is the partial one of XSD, so `<` between `P1M` and `P30D` is an error, as is
+any comparison of a time with a zone against one without at most 14 hours away. `ORDER BY`,
+`MIN` and `MAX` place such pairs deterministically. Durations of all three datatypes sort
+together. `=` and `<` compare `xsd:hexBinary` and `xsd:base64Binary` by their bytes
+(`"FF"^^xsd:hexBinary = "ff"^^xsd:hexBinary`); `ORDER BY`, `MIN` and `MAX` sort them by
+their text.
 SECONDS preserves all validated
 fractional digits as an xsd:decimal result; this does not expand finite decimal
 arithmetic. See [exact temporal scope](../zk-query-proofs/references/exact-temporals.md).
@@ -322,8 +334,9 @@ Update (data lives in the default + named graphs):
 An operation can end with `;` followed by new `PREFIX` or `BASE` declarations.
 For example, `BASE <http://a/> CLEAR GRAPH <g> ; BASE <b/> CLEAR GRAPH <g>`
 addresses `http://a/g` then `http://a/b/g`. Declarations stay in force until
-replaced. A trailing prologue is valid. A leading `;` or a later `VERSION` is
-a syntax error. In each operation, `IRI("x")` and `URI("x")` use the base in
+replaced. A trailing prologue is valid. A leading `;` is a syntax error. A `VERSION`
+in any prologue holds for the whole request; labels that ask for different rules are
+refused. In each operation, `IRI("x")` and `URI("x")` use the base in
 scope there, including in prepared updates and rendered templates. Absolute
 IRIs keep their dot segments. Use `update.base_of(index)` to inspect the
 parsed base. When editing the algebra, keep `operation_bases` aligned with
@@ -343,12 +356,13 @@ An empty pair of templates prints as `INSERT { }` before `WHERE` or `USING`.
   algebra it checked. `reads: Option<&Arc<FxHashSet<Term>>>` evaluates every WHERE under a read view
   of those graphs (empty default graph). `authorize: Option<&mut WriteAuthorizer>` is called per
   `DELETE`/`INSERT … WHERE` with the graphs its instantiated templates delete from and insert into,
-  before that operation is applied; an `Err` aborts, leaving earlier operations applied.
+  and per `LOAD` with the graphs that the document adds to, before that operation is applied; an
+  `Err` aborts, leaving earlier operations applied.
 - `update_graph_scope(&spargebra::Update) -> Option<Vec<Term>>` — analyze the exact parsed
   request before effect capture. `Some(names)` permits `Graph::fork_scoped(&names)`;
   the default graph is always copied. Concrete template, WHERE, USING/WITH and operation
-  graph names are included across the whole request. Variable graphs, NAMED/ALL targets
-  and SERVICE return `None` and require `Graph::fork()`. So do `BNODE()` and `BNODE(str)`
+  graph names are included across the whole request. Variable graphs, NAMED/ALL targets, `LOAD`
+  without `INTO GRAPH` and SERVICE return `None` and require `Graph::fork()`. So do `BNODE()` and `BNODE(str)`
   anywhere in the request, including nested expressions. They reserve labels against
   the whole destination store even when USING, WITH or a read view narrows WHERE. Use
   `update_in_place_algebra_capturing` on that same algebra, then apply the effects to the
@@ -519,6 +533,30 @@ sparq_engine::query(&g,
 sparq_engine::query(&g,
     "SELECT ?s WHERE { { SELECT ?s WHERE { ?s <http://ex/age> ?a } ORDER BY DESC(?a) LIMIT 1 } }").unwrap();
 ```
+
+<a id="lateral"></a>**The first few for each solution: `LATERAL`** ([SEP-0006](https://github.com/w3c/sparql-dev/blob/main/SEP/SEP-0006/sep-0006.md),
+an extension of SPARQL). `A LATERAL { B }` evaluates `B` for each solution of `A`, whose values `B`
+sees. A sub-`SELECT` alone can't do this, because its `LIMIT` counts over all solutions:
+
+```rust
+sparq_engine::query(&g, "PREFIX ex: <http://ex/>
+    SELECT * WHERE {
+      ?team a ex:Team
+      LATERAL { SELECT ?team ?member ?age { ?member ex:team ?team ; ex:age ?age } ORDER BY DESC(?age) LIMIT 2 }
+    }").unwrap(); // the two oldest members of each team
+```
+
+- A sub-`SELECT` has to return the shared variable (`?team` above). Otherwise the `?team` in it is
+  another variable, as in every sub-`SELECT`. The same holds for `GROUP BY`.
+- `FILTER`, `BIND`, `OPTIONAL` and `MINUS` in `B` see the values of `A`. `BIND … AS` and `VALUES` in
+  `B` can't assign a variable of `A`: that is a syntax error.
+- A `B` that is an ordinary join is planned and evaluated as one. Otherwise each distinct set of
+  values that `B` uses costs one evaluation, which starts from these values. `EXPLAIN` then shows
+  `Lateral`, and `EXPLAIN ANALYZE` the sums over all evaluations.
+- With `SERVICE` in `B` (feature `service`), the endpoint gets the values in the text of the request,
+  and `SERVICE ?endpoint` can take its address from `A`. Unless it is an ordinary join, each distinct
+  set of values is one request. A limit on requests is checked before the first.
+- A query with `LATERAL` has no zero-knowledge trace.
 
 `GROUP_CONCAT` skips unbound members. An expression error or a bound blank node or
 triple term leaves the aggregate unbound, including with `DISTINCT`. IRIs and literals
@@ -1020,8 +1058,35 @@ SPARQL Update `USING` identity behavior.
 - **`update` vs `update_in_place` vs `update_in_place_atomic`** — `update` returns a fresh `Graph`
   (input borrowed, untouched, atomic by construction); `update_in_place(&mut g, …)` mutates via the
   delta overlay (call `Graph::compact` periodically) but is NON-atomic on error; `update_in_place_atomic`
-  forks-and-seals so an in-place mutation is all-or-nothing. `LOAD` only resolves `file://`; set the
-  base dir with `with_load_base(path, || update(...))`.
+  forks-and-seals so an in-place mutation is all-or-nothing.
+- <a id="load"></a>**`LOAD`** reads nothing without permission. For `file://`, set the base directory:
+  `with_load_base(path, || update(...))`. For `http://` and `https://`, build with the feature
+  `load-http` (not in the default set, not on wasm) and name the hosts:
+
+  ```rust,ignore
+  use sparq_engine::{update_in_place, with_load_http, LoadHttp};
+  let policy = LoadHttp::new(true, ["data.example.org".to_string()]); // these hosts, and no others
+  with_load_http(policy, || update_in_place(&mut g, "LOAD <https://data.example.org/people.ttl>"))?;
+  ```
+
+  - A TriG, N-Quads or JSON-LD document can have named graphs. `LOAD <doc>` adds each to the graph of
+    the same name (one that a blank node names gets a new name). `LOAD <doc> INTO GRAPH <g>` is an
+    error for such a document, also if its default graph is empty. A named graph without triples
+    (`<g> {}`) is not noticed: the parsers report triples only.
+  - The entries and address checks are those of `SERVICE` below, for redirects too, but permission
+    for one is none for the other. With `false` instead of `true`, every other host with a public
+    address is allowed too.
+  - An update reads all its HTTP documents before its first operation, each one once. If one can't be
+    read, nothing changes, unless the operation is `LOAD SILENT`, which then loads nothing. A `file://`
+    document is read when it is its turn, so an error there leaves what `update_in_place` did before.
+  - `max_bytes` (64 MiB) and `timeout` (30 seconds, or less with the deadline of the `QueryBudget`)
+    hold for all documents of an update together. The loaded triples count for `max_rows` and
+    `max_bytes` of the budget.
+  - `Content-Type` decides the format, then the extension (for `file://` only the extension), and
+    otherwise it is Turtle. RDF/XML and JSON-LD need the features `rdfxml` and `jsonld` of `sparq-core`.
+  - If updates run one at a time, read before it is their turn: `policy.read_documents(sparql,
+    &budget)?` gives `Some(documents)`, or `None` if the update names none, and
+    `with_loaded_documents(&documents, || update_in_place(...))` fetches nothing.
 - **SPARQL `SERVICE` federation** is the non-default `service` cargo feature (pulls `ureq`; off on
   wasm). Internally the SERVICE client (HTTP transport, SPARQL-Results JSON/XML parse, bound-join
   batching, SSRF egress policy) is housed in the `sparq-engine-service` sub-crate (published only to satisfy `sparq-engine`'s
@@ -1307,7 +1372,7 @@ SPARQL Update `USING` identity behavior.
   generation), so the check is re-run against the LIVE graph every eval — an UPDATE inserting a
   literal object publishes a new snapshot the next query re-checks; the verdict never outlives its
   snapshot (there is no plan/inference cache across snapshots; the result cache is keyed by
-  `(query, version, resolved EBV semantics)`). The same snapshot-aware column set is now also installed at the FUSED
+  `(query, version, resolved EBV and EXISTS semantics)`). The same snapshot-aware column set is now also installed at the FUSED
   conjunctive residual-FILTER sites (`eval_flat_conjunctive`, `eval_bgp_binary_capped`), drain-safe
   via `with_idfast_nonlit_cols` (the set drains on the first consuming `apply_filter`, so a nested
   EXISTS on a different `Bindings` layout sees the empty default). A differential test witnesses the
@@ -1660,7 +1725,7 @@ SPARQL Update `USING` identity behavior.
   The `value-join` test suite compares result bags with these optimizations disabled.
 - **Materialised-view / query-result cache** is the non-default `result-cache` cargo feature (bead
   `sq-a9cn`): `ResultCache::new(capacity)` is a bounded, version-aware LRU that stores a SELECT/ASK
-  `QueryResult` keyed by algebra, graph version, EBV semantics, canonical answer rules
+  `QueryResult` keyed by algebra, graph version, EBV and EXISTS semantics, canonical answer rules
   and numeric and temporal capacity settings. You can
   serve a prepared query through `cache.get_or_eval_prepared(&graph, &query, version, &budget)` (returns an `Arc<QueryResult>`). It re-serves
   the same read query against a slowly-changing graph without re-executing. **Soundness contract**:
@@ -1780,13 +1845,14 @@ SPARQL Update `USING` identity behavior.
   });
   # Ok::<(), String>(())
   ```
-- **Default cargo features** (`parallel`, `regex`, `digest`, `canonical-answers`, `spatial-join`):
+- **Default cargo features** (`parallel`, `regex`, `digest`, `canonical-answers`, `spatial-join`, `lateral`):
   `canonical-answers` adds [canonical answers](#canonical-answers); `spatial-join` joins geometries
   through an installed spatial index; `regex` powers REGEX/REPLACE; `digest`
-  powers MD5/SHA*; `parallel` enables rayon scan/join/sort/aggregate. The **wasm** crate
-  (`sparq-wasm`) disables defaults, so on `wasm32-unknown-unknown` REGEX/hash builtins and
-  `QueryBudget::deadline` are absent (`max_rows` still works) unless `sparq-wasm` forwards its
-  `regex` / `digest` features. NOW()/RAND()/UUID()/STRUUID() need `wasm-volatile-builtins` on
+  powers MD5/SHA*; `lateral` evaluates [`LATERAL`](#lateral); `parallel` enables rayon
+  scan/join/sort/aggregate. The **wasm** crate
+  (`sparq-wasm`) disables defaults, so on `wasm32-unknown-unknown` REGEX/hash builtins, `LATERAL`
+  and `QueryBudget::deadline` are absent (`max_rows` still works) unless `sparq-wasm` forwards its
+  `regex` / `digest` / `lateral` features. NOW()/RAND()/UUID()/STRUUID() need `wasm-volatile-builtins` on
   wasm32. Standalone browser builds can generate blank node identifiers without enabling
   those functions. Native builds always include them.
 - **Composition**: `with_functions` and `with_view` install thread-locally (propagated into rayon

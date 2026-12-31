@@ -28,7 +28,8 @@ pub struct UpdateChanges {
 /// allowlist: exactly one `DELETE`/`INSERT … WHERE` operation that reads and
 /// writes the default graph only. `LOAD`, `CLEAR`, `DROP`, `CREATE`, `SERVICE`,
 /// `GRAPH` and `USING` are refused before anything is evaluated. `budget` bounds
-/// the evaluation. The result holds resolved triples, so a volatile function
+/// the evaluation. A `VERSION` announcement selects its rules, and one that contradicts a
+/// rule set in `budget` is an error. The result holds resolved triples, so a volatile function
 /// such as `RAND()` cannot make a later application differ from this preview.
 ///
 /// Prefixes are the `sh:prefixes` of `node` in the model's shapes graph.
@@ -46,7 +47,7 @@ pub fn prebound_update_changes(
 ) -> Result<UpdateChanges, String> {
     let shapes = GraphView::new(&model.source);
     let prefixes = collect_prefixes_from(&shapes, &shapes.objects(node, &sh("prefixes")));
-    let mut update = sparq_engine::parse_update_rec2013(&format!("{prefixes}\n{text}"))?;
+    let (mut update, budget) = sparq_engine::parse_update(&format!("{prefixes}\n{text}"), budget)?;
     let [GraphUpdateOperation::DeleteInsert {
         delete,
         insert,
@@ -77,9 +78,9 @@ pub fn prebound_update_changes(
         .0
     };
     #[cfg(feature = "query-budget")]
-    let effects = crate::limits::with_budget(budget.clone(), preview)?;
+    let effects = crate::limits::with_budget(budget, preview)?;
     #[cfg(not(feature = "query-budget"))]
-    let effects = preview(budget)?;
+    let effects = preview(&budget)?;
     let effects = effects.ok_or("The update has no resolvable changes")?;
     let mut changes = UpdateChanges::default();
     for effect in effects {
@@ -194,6 +195,31 @@ mod tests {
                 &[("value", &focus)],
             );
             assert!(result.is_err(), "{text} gave {result:?}");
+        }
+    }
+
+    /// The announcement selects the rules, and a budget that asks for others is an error.
+    #[test]
+    fn follows_the_version_of_the_text() {
+        use sparq_engine::EbvSemantics::{Draft20260912, Rec2013};
+        let data = Graph::load_str("<urn:s> <urn:p> 1 .", "turtle").unwrap();
+        let node = iri("urn:gen");
+        // A malformed number is false by the older rules, and an error by the draft.
+        let insert = "INSERT { ?s <urn:q> 1 } WHERE { ?s <urn:p> ?o \
+                      FILTER(!'x'^^<http://www.w3.org/2001/XMLSchema#integer>) }";
+        for (version, ebv_semantics, added) in [
+            ("", None, Some(1)),
+            ("", Some(Draft20260912), Some(0)),
+            ("VERSION '1.1'", Some(Rec2013), Some(1)),
+            ("VERSION '1.1'", Some(Draft20260912), None),
+            ("VERSION '1.2'", None, Some(0)),
+            ("VERSION '1.2'", Some(Rec2013), None),
+        ] {
+            let budget = QueryBudget { ebv_semantics, ..QueryBudget::default() };
+            let text = format!("{version} {insert}");
+            let found = prebound_update_changes(&data, &model(), &node, &text, &[], &budget);
+            let found = found.map(|changes| changes.added.len());
+            assert_eq!(found.clone().ok(), added, "{version} {ebv_semantics:?} {found:?}");
         }
     }
 

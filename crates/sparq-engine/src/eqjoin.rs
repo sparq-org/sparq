@@ -725,6 +725,12 @@ fn literal_key(id: Id, value: &str, datatype: &str, lang: Option<&str>) -> JKey 
     if datatype == xsd::STRING.as_str() {
         return JKey::Term(id);
     }
+    if let Some(time) = OtherTime::of_lit(value, datatype) {
+        return JKey::Temporal(FxBuildHasher.hash_one(time.equality_key()));
+    }
+    if let Some(binary) = Binary::of_lit(value, datatype) {
+        return JKey::Temporal(FxBuildHasher.hash_one(binary.digits().collect::<Vec<_>>()));
+    }
     if datatype == xsd::DECIMAL.as_str() {
         return sparq_core::numeric_literal_f64(value, datatype).map_or(JKey::Hard, numeric_key);
     }
@@ -1922,14 +1928,15 @@ mod tests {
             &format!(r#"{PFX} INSERT DATA {{ ex:s ex:p "hi"@en--ltr, "hi"@en--rtl, "hi"@fr }}"#),
         )
         .unwrap();
+        // The three share a key, and the check of each candidate finds the base direction.
         let rows = assert_on_off_equal(&g, &q);
-        assert_eq!(rows.len(), 3);
+        assert_eq!(rows.len(), 1);
         let oracle = q.replace(r#"?v = "hi"@EN"#, r#"!(?v != "hi"@EN)"#);
         assert_eq!(rows, assert_declines(&g, &oracle));
         // Variable joins share the same language key.
         let join =
             format!("{PFX} SELECT ?v ?w WHERE {{ ?s ex:p ?v . ?t ex:p ?w FILTER(?v = ?w) }}");
-        assert_eq!(assert_on_off_equal(&g, &join).len(), 10);
+        assert_eq!(assert_on_off_equal(&g, &join).len(), 4);
     }
 
     // ---- q05a-shaped acceptance: two stars glued only by FILTER(?n1 = ?n2) ----

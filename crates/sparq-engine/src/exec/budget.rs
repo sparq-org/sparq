@@ -60,9 +60,9 @@ pub(in crate::exec) struct Limits {
     strict_numeric_capacity: bool,
     canonical_answers: bool,
     full_comparison: bool,
-    ebv_semantics: crate::EbvSemantics,
+    dialect: crate::Dialect,
     cancel: Option<CancelPtr>,
-    /// The query can start over with its ordinary plan ([`with_query_budget`]).
+    /// The query can start over with its ordinary plan ([`with_dialect`]).
     restartable: bool,
     /// It evaluated some part with another plan since it (re)started.
     replanned: bool,
@@ -80,7 +80,11 @@ const OFF: Limits = Limits {
     strict_numeric_capacity: false,
     canonical_answers: false,
     full_comparison: false,
-    ebv_semantics: crate::EbvSemantics::Rec2013,
+    dialect: crate::Dialect {
+        ebv: crate::EbvSemantics::Rec2013,
+        exists: crate::ExistsSemantics::Rec2013,
+        equality: crate::EqualitySemantics::Rec2013,
+    },
     cancel: None,
     restartable: false,
     replanned: false,
@@ -180,7 +184,7 @@ impl Drop for Guard<'_> {
     }
 }
 
-fn install(b: &QueryBudget, ebv_semantics: crate::EbvSemantics, restartable: bool) -> Guard<'_> {
+fn install(b: &QueryBudget, dialect: crate::Dialect, restartable: bool) -> Guard<'_> {
     let cancel = b
         .cancel
         .as_ref()
@@ -207,7 +211,7 @@ fn install(b: &QueryBudget, ebv_semantics: crate::EbvSemantics, restartable: boo
             strict_numeric_capacity: b.strict_numeric_capacity,
             canonical_answers: b.wants_canonical_answers(),
             full_comparison: b.strict_numeric_capacity || b.wants_canonical_answers(),
-            ebv_semantics,
+            dialect,
             cancel,
             restartable,
             replanned: false,
@@ -234,9 +238,9 @@ fn install(b: &QueryBudget, ebv_semantics: crate::EbvSemantics, restartable: boo
 /// that is not guaranteed. If one of them exceeds a cap, evaluate the query
 /// once more with the ordinary plan, whose outcome is then final. The time
 /// limit and the cancellation flag span both attempts.
-pub(crate) fn with_query_budget<T>(
+pub(crate) fn with_dialect<T>(
     b: &QueryBudget,
-    semantics: crate::EbvSemantics,
+    dialect: crate::Dialect,
     repeatable: bool,
     mut f: impl FnMut() -> T,
 ) -> T {
@@ -246,7 +250,7 @@ pub(crate) fn with_query_budget<T>(
         && (b.max_rows.is_some() || b.max_bytes.is_some())
         && !ORDINARY_PLANS.with(Cell::get);
     {
-        let _scope = install(b, semantics, restartable);
+        let _scope = install(b, dialect, restartable);
         let result = f();
         if !replanned()
             || !matches!(
@@ -259,16 +263,27 @@ pub(crate) fn with_query_budget<T>(
             return result;
         }
     }
-    retry(b, semantics, f)
+    retry(b, dialect, f)
+}
+
+/// [`with_dialect`] with the older rule for EXISTS.
+#[cfg(test)]
+pub(crate) fn with_query_budget<T>(
+    b: &QueryBudget,
+    ebv: crate::EbvSemantics,
+    repeatable: bool,
+    f: impl FnMut() -> T,
+) -> T {
+    with_dialect(b, crate::Dialect { ebv, ..Default::default() }, repeatable, f)
 }
 
 // Keep the second execution out of the path through a successful query.
 // The first result and its budget frame have both gone out of scope.
 #[cold]
-fn retry<T>(b: &QueryBudget, semantics: crate::EbvSemantics, f: impl FnOnce() -> T) -> T {
+fn retry<T>(b: &QueryBudget, dialect: crate::Dialect, f: impl FnOnce() -> T) -> T {
     #[cfg(test)]
     RESTARTS.with(|n| n.set(n.get() + 1));
-    let _scope = install(b, semantics, false);
+    let _scope = install(b, dialect, false);
     f()
 }
 
@@ -306,8 +321,8 @@ pub(crate) fn canonical_answers() -> bool {
     cfg!(feature = "canonical-answers") && ACTIVE.with(|a| a.get().canonical_answers)
 }
 
-pub(super) fn ebv_semantics() -> crate::EbvSemantics {
-    ACTIVE.with(|a| a.get().ebv_semantics)
+pub(super) fn dialect() -> crate::Dialect {
+    ACTIVE.with(|a| a.get().dialect)
 }
 
 /// Runs a child budget, restoring its parent on return or unwind.
@@ -316,7 +331,7 @@ pub(super) fn ebv_semantics() -> crate::EbvSemantics {
 /// callbacks, keeps each borrowed cancellation owner alive, and restores idle
 /// OFF/None after a top-level call. Aborting panics have no continuation.
 pub(crate) fn with_budget<T>(b: &QueryBudget, f: impl FnOnce() -> T) -> T {
-    let _guard = install(b, b.ebv_semantics.unwrap_or_default(), false);
+    let _guard = install(b, crate::Dialect::of(b), false);
     f()
 }
 
@@ -1128,7 +1143,7 @@ pub(super) fn ordinary_plan_required() -> bool {
 
 /// Must this query keep the plan whose intermediate results its row or byte
 /// cap has always measured? Ask before choosing another plan, and charge the
-/// rows that plan holds. [`with_query_budget`] repeats the query if they
+/// rows that plan holds. [`with_dialect`] repeats the query if they
 /// exceed a cap. Updates and nested evaluations under [`with_budget`] cannot
 /// start over. A path with the same rows at every check needs no permission.
 #[cfg_attr(

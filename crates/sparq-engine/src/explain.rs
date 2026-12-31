@@ -86,7 +86,7 @@ pub fn explain_analyze_with_budget(graph: &Graph, sparql: &str, budget: &QueryBu
         return Err("EXPLAIN ANALYZE supports SELECT and ASK queries only (use EXPLAIN for CONSTRUCT/DESCRIBE)".into());
     }
 
-    let semantics = prepared.resolve_ebv_semantics(budget.ebv_semantics)?;
+    let dialect = prepared.resolve_dialect(budget)?;
     let render = || {
         // The plan of a LIMIT depends on whether ANALYZE runs it in full.
         let _tguard = exec::trace::install();
@@ -100,9 +100,9 @@ pub fn explain_analyze_with_budget(graph: &Graph, sparql: &str, budget: &QueryBu
     };
     // Replay budget-dependent declines without charging planning to execution.
     let repeatable = exec::budget::repeatable(budget, q);
-    let mut plan = Some(exec::budget::with_query_budget(budget, semantics, repeatable, render)?);
+    let mut plan = Some(exec::budget::with_dialect(budget, dialect, repeatable, render)?);
     // Execute under the budget with the operator trace installed.
-    exec::budget::with_query_budget(budget, semantics, repeatable, || {
+    exec::budget::with_dialect(budget, dialect, repeatable, || {
         let mut out = match plan.take() {
             Some(plan) => plan,
             // That plan exceeded a cap. This attempt runs the ordinary one.
@@ -420,6 +420,15 @@ fn render_pattern(graphs: PlanGraphs<'_>, p: &GraphPattern, out: &mut String, d:
                 aggregates.len()
             ));
             render_pattern(graphs, inner, out, d + 1, first)
+        }
+        #[cfg(feature = "lateral")]
+        GraphPattern::Lateral { left, right } => {
+            if let Some(join) = exec::lateral::as_join(left, right) {
+                return render_pattern(graphs, &join, out, d, cap);
+            }
+            line("Lateral (the right side is evaluated for each solution of the left side)".into());
+            render_pattern(graphs, left, out, d + 1, first)?;
+            render_pattern(graphs, right, out, d + 1, second)
         }
         other => {
             line(format!("{other:?}"));

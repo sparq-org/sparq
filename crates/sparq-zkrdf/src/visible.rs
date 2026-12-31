@@ -9,7 +9,7 @@
 //!
 //! The specification reads a time without a timezone as UTC and finds values
 //! of different kinds unequal. The engine raises an error in some of these
-//! cases. An accepted form turns an error into an error or ignores it as the
+//! cases, for values of different kinds only without `VERSION "1.2"`. An accepted form turns an error into an error or ignores it as the
 //! specification does, so this can lose a row but never add one. The checks on
 //! the terms exclude the cases in which the engine has a value and the
 //! specification has an error or another value.
