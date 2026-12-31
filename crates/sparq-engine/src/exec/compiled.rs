@@ -1953,6 +1953,14 @@ pub(super) fn eval_function_inner<E: Fn(usize) -> Result<Value, String>>(
             }
             match regex_cache::get(&pat, &flags, written_pattern) {
                 Some(re) => {
+                    let rep = if flags.contains('q') {
+                        Cow::Owned(rep.replace('$', "$$"))
+                    } else {
+                        match sparq_substrate::xpath_regex::replacement(&rep, re.captures_len() - 1) {
+                            Some(rep) => rep,
+                            None => return Ok(Value::Error),
+                        }
+                    };
                     let replaced = computed_strings::replace_all(&local.strings, &re, &text, &rep)?;
                     lit_with_lang(replaced, lang.as_deref())
                 }
@@ -3280,9 +3288,10 @@ pub(super) fn tz_to_duration(tz: &str) -> Option<String> {
 }
 
 
-/// Build a regex honouring the SPARQL flag string (`i` case-insensitive, `s` dot-all, `m`
-/// multi-line, `x` extended/ignore-whitespace, `q` literal-pattern mode per XPath F&O —
-/// every pattern character is matched literally, combinable with `i`).
+/// Build a regex from an XPath pattern (see [`sparq_substrate::xpath_regex`]), honouring the
+/// SPARQL flag string (`i` case-insensitive, `s` dot-all, `m` multi-line, `x` without the white
+/// space of the pattern, `q` literal-pattern mode per XPath F&O — every pattern character is
+/// matched literally, combinable with `i`).
 /// `size_limit` bounds the compiled program.
 /// Fails on an invalid pattern or an unknown flag (→ type error), and with `true` when only
 /// the size limit was exceeded.
@@ -3293,7 +3302,11 @@ pub(super) fn build_regex(pattern: &str, flags: &str, size_limit: usize) -> Resu
         return Err(false);
     }
     let literal = flags.contains('q');
-    let pattern = if literal { Cow::Owned(regex::escape(pattern)) } else { Cow::Borrowed(pattern) };
+    let pattern = if literal {
+        Cow::Owned(regex::escape(pattern))
+    } else {
+        sparq_substrate::xpath_regex::pattern(pattern, flags).map_err(|_| false)?
+    };
     let mut builder = regex::RegexBuilder::new(&pattern);
     builder
         .size_limit(size_limit)
@@ -3302,7 +3315,6 @@ pub(super) fn build_regex(pattern: &str, flags: &str, size_limit: usize) -> Resu
         // XPath, only `i` keeps its effect alongside `q`).
         .dot_matches_new_line(!literal && flags.contains('s'))
         .multi_line(!literal && flags.contains('m'))
-        .ignore_whitespace(!literal && flags.contains('x'))
         .build()
         .map_err(|e| matches!(e, regex::Error::CompiledTooBig(_)))
 }

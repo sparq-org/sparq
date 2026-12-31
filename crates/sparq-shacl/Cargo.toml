@@ -30,7 +30,7 @@ sparq-core = { path = "../sparq-core", version = "0.2.0", default-features = fal
 # The numeric tower for range constraints and the shared SPARQL total-order algorithm
 # for node expressions. sparq-engine already enables both substrate features, so this
 # adds no package to the dependency graph.
-sparq-substrate = { path = "../sparq-substrate", version = "0.2.0", default-features = false, features = ["numeric", "compare"] }
+sparq-substrate = { path = "../sparq-substrate", version = "0.2.0", default-features = false, features = ["numeric", "compare", "xpath-regex"] }
 oxrdf.workspace = true
 oxttl.workspace = true
 # Algebra-level pre-binding of $this (a VALUES injection on the parsed sh:select) — more

@@ -64,12 +64,14 @@
   EVERY value. To express a "must NOT start with X" check, use a POSITIVE-match
   `sh:sparql` `REGEX(?str, "^\\s*(TODO|...)")` constraint (flag when it matches) instead.
 - **XPath-regex divergences are translated, not passed through (sq-8ro).** `sh:pattern`
-  is matched by the Rust `regex` crate, but the XPath/XSD constructs it lacks are
-  translated first (`eval.rs::compose_pattern`): the `q` flag in `sh:flags` gives XPath
-  F&O literal-pattern mode (only `i` combines with it, matching the engine's SPARQL
-  `REGEX`), and `\i` / `\I` / `\c` / `\C` (XML NameStartChar / NameChar classes and
-  complements) expand to explicit character classes — including inside `[...]`, via
-  nested classes. Look-around remains genuinely unsupported → the sq-lz99x skip path.
+  is matched by the Rust `regex` crate, but translated first by the function that SPARQL's
+  `REGEX` uses (`sparq_substrate::xpath_regex::pattern`): the `q` flag in `sh:flags` gives
+  XPath F&O literal-pattern mode (only `i` combines with it), `\i` / `\I` / `\c` / `\C`
+  (XML NameStartChar / NameChar classes and complements) work, also inside `[...]`,
+  `[a-z-[aeiou]]` takes characters away, `\s` has the four characters of XPath, and the
+  flag `x` removes white space outside `[...]`. The `sparql-query` skill lists what still
+  differs. Look-around remains genuinely unsupported → the sq-lz99x skip path. So do
+  `[a[b]]` and other classes that XPath refuses.
 - **Temporal comparison is exact, and cross-family pairs are INCOMPARABLE (GH #3526).**
   `sh:lessThan`, `sh:lessThanOrEquals` and `sh:min/maxInclusive` / `sh:min/maxExclusive`
   decide `xsd:dateTime` / `xsd:dateTimeStamp` / `xsd:date` / `xsd:time` through the
