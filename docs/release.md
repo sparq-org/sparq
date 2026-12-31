@@ -195,7 +195,7 @@ here for the runbook:
 
 The old 2026-06-14 availability snapshot covered only part of the current workspace and
 must not be used to authorize a publish. [GPT-5.6] The authoritative Rust set is derived
-from the manifests by `scripts/release-interval-guard.py`: **13 crates** (§4 "crates.io
+from the manifests by `scripts/release-interval-guard.py`: **14 crates** (§4 "crates.io
 publish set"), plus the `sparq-spargebra` parser fork. Re-run the registry checks
 immediately before the bootstrap because names can be claimed at any time.
 
@@ -214,7 +214,7 @@ taken name itself.
 
 | Name | Registry | Required preflight |
 |---|---|---|
-| the 13 names printed by `python3 scripts/release-interval-guard.py --dry-run`, plus `sparq-spargebra` | crates.io | 12 checked on 2026-08-31 (in the old 37-name set), `sparq-codec` not yet; re-check all 14 before bootstrap |
+| the 14 names printed by `python3 scripts/release-interval-guard.py --dry-run`, plus `sparq-spargebra` | crates.io | 12 checked on 2026-08-31 (in the old 37-name set), `sparq-codec` not yet, `sparq-shaclc` free on 2026-12-30; re-check all 15 before bootstrap |
 | `@sparq-org/sparq` | npm | 0.1.1 exists without provenance; check new-version availability and Trusted Publisher |
 | `@sparq-org/solid-server` | npm | 0.1.1 exists without provenance; check new-version availability and Trusted Publisher |
 | `@sparq-org/eyereasoner-compat` | npm | already published at 0.1.0; no bootstrap needed |
@@ -298,9 +298,17 @@ under the dated version heading, appends merged changes with breaking entries
 first and updates compare links. Manual PRs should preserve the same structure.
 The version entries below are historical records.
 
+### v0.2.1
+
+See the [changelog](../CHANGELOG.md) and [changes since v0.2.0](https://github.com/sparq-org/sparq/compare/v0.2.0...v0.2.1).
+It replaces v0.2.0, whose tag stays as it is (§3b).
+
 ### v0.2.0
 
 See the [changelog](../CHANGELOG.md) and [changes since v0.1.10](https://github.com/sparq-org/sparq/compare/v0.1.10...v0.2.0).
+Only its container images were published. The native Solid server did not compile on Windows, so
+there is no GitHub Release and nothing on npm or PyPI. The `release packages compile (Windows)`
+job in `windows-store.yml` now checks this before a tag.
 
 ### v0.1.10
 
@@ -413,7 +421,7 @@ Pushing the tag triggers `.github/workflows/release.yml`:
    match. A branch dispatch naming an older tag refuses before any build or publication.
    Then the job runs
    `scripts/release-interval-guard.py --enforce --released-tag vX.Y.Z` before anything is
-   built. Outside the fixed v0.1.3 recovery exception (§8d), if the previous release
+   built. Outside the fixed v0.1.3 and v0.2.1 recovery exceptions (§8d), if the previous release
    was less than 24h ago the job fails and **every** job
    below it is blocked (they all depend on `setup`). See §8d — this is the tag-push half
    of the at-most-one-release-per-day policy. Keep the tag immutable. After the window,
@@ -526,8 +534,11 @@ stanza and the crate is `publish = false`). A **second** workflow fires on a `v*
 (`crates/sparq-lws-core/tests/container-smoke.sh`) and Trivy-scans a native amd64 image, then
 pushes a multi-arch `linux/amd64,linux/arm64` index to
 `ghcr.io/sparq-org/sparq-lws-core:{X.Y.Z, X.Y, latest}` with SBOM and max-mode build
-provenance. It is also `workflow_dispatch`-able, which tags only `:latest` — that is the form
-the demo and the `deploy/` templates reference. Nothing else about the LWS binary is published.
+provenance. To publish `main` between two releases, run
+`gh workflow run lws-container.yml --ref main -f publish=true`. That moves only `:latest`, the
+form the demo and the `deploy/` templates reference. Every other run of the workflow (after a
+merge that changes the image, or by hand without `publish`) builds, starts and scans the image and
+publishes nothing. Nothing else about the LWS binary is published.
 
 Why not a `dist`/`release` archive:
 
@@ -631,10 +642,10 @@ after normal review and preflight. The v0.1.3-only cadence exception does not ap
 
 ### crates.io publish set
 
-**13 crates plus the parser fork publish.** The set is the focused core: `sparq-core`,
+**14 crates plus the parser fork publish.** The set is the focused core: `sparq-core`,
 `sparq-codec`, `sparq-substrate`, `sparq-jsonld`, `sparq-engine-serialize`, `sparq-engine-service`,
-`sparq-engine`, `sparq-reason`, `sparq-shacl`, `sparq-hdt`, `sparq-serve`, `sparq-server`
-and `sparq-cli`. Every other workspace crate is `publish = false`. Adding a crate later is
+`sparq-engine`, `sparq-reason`, `sparq-shacl`, `sparq-shaclc`, `sparq-hdt`, `sparq-serve`,
+`sparq-server` and `sparq-cli`. Every other workspace crate is `publish = false`. Adding a crate later is
 one new name plus one release, so the set grows deliberately rather than by dependency
 drift.
 
@@ -668,11 +679,12 @@ merged and the tag's release workflow is green:
 ```sh
 python3 -m pip install --require-hashes -r .github/requirements/publish-strip.txt
 python3 scripts/publish-strip.py --with-vendored   # strip + make the fork a member
-cargo publish --workspace --dry-run --allow-dirty  # all 14 must package + verify
+cargo publish --workspace --dry-run --allow-dirty  # all 15 must package + verify
 
 cargo publish --allow-dirty -p sparq-spargebra
 cargo publish --allow-dirty -p sparq-codec
 cargo publish --allow-dirty -p sparq-jsonld
+cargo publish --allow-dirty -p sparq-shaclc
 cargo publish --allow-dirty -p sparq-core
 cargo publish --allow-dirty -p sparq-engine-serialize
 cargo publish --allow-dirty -p sparq-engine-service
@@ -691,11 +703,11 @@ git checkout -- .   # never commit the stripped manifests
 - `--allow-dirty` is required because the stripped tree is dirty. The order is the guard's
   derived order; `scripts/tests/test_release_publish_guard.py` checks this list against it.
 - crates.io rate-limits **new** crate names: a short burst, then roughly one new crate every
-  10 minutes ([rate limits](https://crates.io/docs/rate-limits)). Fourteen new names take
-  about an hour and a half. On a 429, wait and re-run the same line; cargo prints the
+  10 minutes ([rate limits](https://crates.io/docs/rate-limits)). Fifteen new names take
+  about an hour and three quarters. On a 429, wait and re-run the same line; cargo prints the
   retry time.
 - Modern cargo waits for index propagation after each publish, so lines run back-to-back.
-- After bootstrap, register the Trusted Publisher on each of the 13 version-group crates
+- After bootstrap, register the Trusted Publisher on each of the 14 version-group crates
   (§8c). `sparq-spargebra` does not need one while it is published by hand.
 - Crates still marked `publish = false` are outside the registry closure. In particular,
   `sparq-py` ships through PyPI and `sparq-wasm` ships through npm.
@@ -865,7 +877,7 @@ for a **pending** publisher) → **Add a new publisher** → *GitHub*:
 
 Because PyPI allows a *pending* publisher, no manual bootstrap upload is required.
 
-### 8c. crates.io (13 crates) — CI side PRE-WIRED, flip follows the bootstrap
+### 8c. crates.io (14 crates) — CI side PRE-WIRED, flip follows the bootstrap
 
 crates.io Trusted Publishing (GA 2025-07, RFC 3691) supplies a short-lived OIDC token via
 `rust-lang/crates-io-auth-action` — no `CARGO_REGISTRY_TOKEN`. The CI side is pre-wired as a
@@ -873,7 +885,7 @@ commented block on `release-plz.yml`'s `release-plz-release` job; `release-plz.t
 `publish = false` until the trust config exists (so a `publish=true` with no credential can't break
 tag-cutting). This is the "config-flip" the design record (§6 item 4) calls "the point of adoption".
 
-**needs:user (crates.io), per the 13 publishable crates (`docs/release.md` §4), leaf-first:**
+**needs:user (crates.io), per the 14 publishable crates (`docs/release.md` §4), leaf-first:**
 1. ONE bootstrap `cargo publish` per crate (crates.io requires each crate to already exist; §4 "Bootstrap").
 2. For **each** crate: crates.io → crate → **Settings → Trusted Publishing → Add** → *GitHub*:
    - Repository owner: **`sparq-org`**, Repository name: **`sparq`**
@@ -957,8 +969,10 @@ you flip.
    crates.io publication)`. It refuses on any indeterminacy — shallow checkout, unreadable
    tag list, unparseable date, unreachable crates.io, a future-dated last release. A
    definitive crates.io 404 is the only accepted "never published" answer. There is no
-   override flag; only the fixed v0.1.3 recovery evidence above can admit a shorter
-   interval. Ordinary publication still requires the full 24 hours.
+   override flag; only the fixed v0.1.3 recovery evidence above, or the fixed v0.2.1
+   evidence (directly after the exact v0.2.0 tag, whose release build failed, with every
+   public crate absent), can admit a shorter interval. Ordinary publication still
+   requires the full 24 hours.
 3. **The same interval, on the tag-push path** (issue #2552). Protection 2 only covers
    releases that go through the Release PR. A `vX.Y.Z` tag push fires
    `release.yml` **directly**. Before this guard, a hand-pushed
@@ -982,7 +996,7 @@ you flip.
    `scripts/tests/test_release_publish_guard.py` pins the step's `run:`, that it carries
    no `if:` and no `continue-on-error`, the `fetch-depth: 0` checkout it depends on, and
    that no job in `release.yml` escapes `setup`.
-4. **Version-group and registry-closure coverage.** The same guard validates all 13 crates,
+4. **Version-group and registry-closure coverage.** The same guard validates all 14 crates,
    refuses a public crate with a non-optional edge to an unpublished workspace member (optional
    and dev edges are stripped by `scripts/publish-strip.py`) or one lacking a registry
    version requirement, and reports any publishable crate absent from the locked
@@ -1000,7 +1014,7 @@ the cadence verdict it *would* return. It only ever runs `git`, never `cargo`.
 
 > **Closure reconciliation:** the publish set was cut from 37 crates to 12 (plus the
 > `sparq-spargebra` fork) before the first crates.io publish (§4 "crates.io publish set").
-> Re-run the guard on the release commit: it must report those 12, and its printed
+> Re-run the guard on the release commit: it must report the crates of §4, and its printed
 > dependency-first order is the exact bootstrap order in §4; any mismatch blocks the
 > crates.io flip.
 

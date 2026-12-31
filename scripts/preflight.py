@@ -235,6 +235,8 @@ class Result:
     findings: list[Finding] = field(default_factory=list)
     ran: list[str] = field(default_factory=list)
     skipped: list[str] = field(default_factory=list)
+    #  Printed, but never part of the verdict.
+    notes: list[str] = field(default_factory=list)
 
     @property
     def ok(self) -> bool:
@@ -831,6 +833,21 @@ def run_delegates(changed: list[str], root: Path, changed_files_path: Path | Non
     return res
 
 
+def research_citation_note(changed: list[str], root: Path) -> list[str]:
+    """Source lines that a changed research record cites and that are gone (#4525).
+
+    A note and not a finding: the line may have been gone for months, and the author of a
+    diff doesn't owe the repair of the whole record.
+    """
+    records = [p for p in changed if re.match(r"research/.*\.md$", p) and (root / p).is_file()]
+    script = "scripts/check-research-citations.py"
+    if not records or not (root / script).is_file():
+        return []
+    out = subprocess.run(["python3", script, *records], cwd=root, capture_output=True, text=True)
+    lines = (out.stdout + out.stderr).strip().splitlines()
+    return lines if len(lines) > 1 else []
+
+
 # ---------------------------------------------------------------------------
 # The obligations no script can decide. Printed, never auto-passed.
 # ---------------------------------------------------------------------------
@@ -892,6 +909,10 @@ def report(res: Result, quiet: bool) -> int:
         print("preflight: ran  " + ", ".join(res.ran))
     if res.skipped and not quiet:
         print("preflight: skip " + "; ".join(res.skipped))
+    if res.notes:
+        print("\nNOTE, not a failure — this diff touches research records that cite source lines "
+              "which no longer exist. Cite the function, type or test by name instead:\n  "
+              + "\n  ".join(res.notes))
     if res.ok:
         print("\npreflight: PASS — every mechanical pre-submit gate is green on this diff.")
     else:
@@ -942,6 +963,7 @@ def main(argv: list[str] | None = None) -> int:
     if args.only != "guard-untested":
         res.findings += check_issue_ref_headings(changed, root)
         res.ran.append("md018-issue-ref")
+        res.notes += research_citation_note(changed, root)
         sub = run_delegates(changed, root, changed_files_path)
         res.findings += sub.findings
         res.ran += sub.ran

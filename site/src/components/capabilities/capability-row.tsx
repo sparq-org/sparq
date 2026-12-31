@@ -22,10 +22,10 @@
 // ZK chunk alone.
 
 import * as React from "react";
-import Link from "next/link";
 import { ArrowRight, ChevronRight, ExternalLink } from "lucide-react";
 
 import { cn } from "@/lib/utils";
+import { Link } from "@/components/link";
 import { Badge } from "@/components/ui/badge";
 import { TIER_LABEL, TIER_VARIANT, type Surface } from "@/data/surfaces";
 import { surfaceBySlug, type CapabilityKind } from "@/data/capabilities";

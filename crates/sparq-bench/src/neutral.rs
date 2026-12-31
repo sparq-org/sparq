@@ -18,14 +18,9 @@
 //! count as equal is settled downstream, by `sparq-difftest`. All adapters apply its
 //! [integer datatype fold](fold_derived_integer) to account for Oxigraph storage.
 //!
-//! # Known blind spot, stated rather than papered over
-//!
-//! The neutral literal model carries lexical + datatype + language tag, and has **no field for the
-//! RDF-1.2 base DIRECTION** (`oxrdf`'s `Literal::direction`). Two literals differing only in their
-//! base direction therefore compare EQUAL through this bridge. The query fuzzer's generator emits
-//! no directional literals, so nothing is being lost silently today — but a generator that grows
-//! them needs the direction added to `sparq-difftest`'s term model first, or that difference will
-//! not be seen.
+//! The neutral literal has no field for the RDF 1.2 base direction. The bridge writes it into the
+//! language as Turtle does (`en--ltr`). No language tag has an empty subtag, so this can't be the
+//! same as a tag without a direction.
 
 use oxrdf::{NamedOrBlankNode, Term, Triple};
 use sparq_difftest::numeric::fold_derived_integer;
@@ -39,7 +34,10 @@ pub fn neutral_term(t: &Term) -> NeutralTerm {
         Term::Literal(l) => NeutralTerm::Literal {
             lexical: l.value().to_string(),
             datatype: fold_derived_integer(l.datatype().as_str()).to_string(),
-            lang: l.language().map(str::to_string),
+            lang: l.language().map(|tag| match l.direction() {
+                Some(direction) => format!("{tag}--{direction}"),
+                None => tag.to_string(),
+            }),
         },
         // RDF-1.2 triple term. The neutral model carries it; `sparq-difftest`'s RDFC-1.0 path
         // fails CLOSED on one (`IsoError::TripleTerm`) rather than approximating it, which the
@@ -79,7 +77,7 @@ pub fn neutral_solution<'a>(bound: impl Iterator<Item = (&'a str, &'a Term)>) ->
 #[cfg(test)]
 mod tests {
     use super::*;
-    use oxrdf::{BlankNode, Literal, NamedNode};
+    use oxrdf::{BaseDirection, BlankNode, Literal, NamedNode};
     use sparq_difftest::canonical_key;
     use sparq_difftest::term::XSD;
 
@@ -120,6 +118,22 @@ mod tests {
         assert_ne!(key("5", "decimal"), key("5", "double"));
         // a numeric-looking STRING is not a number
         assert_ne!(key("5", "integer"), key("5", "string"));
+    }
+
+    /// The base direction is part of the term, and it is not one more subtag of the language.
+    #[test]
+    fn neutral_term_keeps_the_base_direction() {
+        let tagged = Literal::new_language_tagged_literal("a", "en").unwrap();
+        let directed =
+            |way| Literal::new_directional_language_tagged_literal("a", "en", way).unwrap();
+        let keys = [
+            tagged,
+            directed(BaseDirection::Ltr),
+            directed(BaseDirection::Rtl),
+        ]
+        .map(|l| canonical_key(&neutral_term(&Term::Literal(l))));
+        assert!(keys[0] != keys[1] && keys[0] != keys[2] && keys[1] != keys[2]);
+        assert!(Literal::new_language_tagged_literal("a", "en--ltr").is_err());
     }
 
     /// Every term kind crosses structurally, and the kinds stay distinguishable from each other.

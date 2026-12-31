@@ -10,6 +10,7 @@ bash run.sh --bundle-only    # (a) DETERMINISTIC bundle bytes: sparq vs oxigraph
 bash run.sh                  # (a) + (b) Node-runtime latency comparison
 bash run.sh --browser        # (b) also in-browser via headless Chromium
 bash run.sh --quick          # smoke tier for the latency stage
+bash run.sh --corpus sp2b    # (b) on the data and queries of bench/sp2b (or watdiv)
 ```
 
 **(a) Bundle bytes — the deterministic, canonical-capable metric** (`bundle.mjs`).
@@ -38,7 +39,8 @@ Node columns run one library per fresh child process; chromium columns run
 one library per fresh headless browser. **INVARIANT:** no latency row without
 row-count agreement — every query is checked against the deterministic
 expected count before its timing row is emitted, and the orchestrator
-re-checks counts across libraries/runtimes (divergence → exit 1). Missing
+re-checks counts across libraries/runtimes (divergence → exit 1). With
+`--corpus` the counts are those of the suite's own `expected-rows.tsv`. Missing
 competitor packages skip WITH NOTICE (exit 0), never fabricate.
 
 Competitor packages are **gather-only installs** (never committed) — the

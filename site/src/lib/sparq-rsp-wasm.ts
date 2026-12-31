@@ -14,6 +14,7 @@
 // async runtime, so a window only closes when the UI advances `ts` via a push (or a
 // flush). The whole pipeline is a pure, replayable function of the pushed (triple, ts)
 // sequence — see crates/sparq-rsp-wasm/README.md.
+import { initWasm } from "@sparq/client";
 
 /** The R2S relation-to-stream operator names the `Rsp.select` binding accepts. */
 export type R2S = "rstream" | "istream" | "dstream";
@@ -67,9 +68,7 @@ export async function loadRsp(): Promise<RspModule["Rsp"]> {
       const base = basePath();
       const gluePath = `${base}/wasm/rsp/sparq_rsp_wasm.js`;
       const wasmPath = `${base}/wasm/rsp/sparq_rsp_wasm_bg.wasm`;
-      const mod = (await import(/* webpackIgnore: true */ gluePath)) as RspModule;
-      await mod.default({ module_or_path: new URL(wasmPath, window.location.origin) });
-      return mod;
+      return initWasm<RspModule>(gluePath, new URL(wasmPath, window.location.origin));
     })();
     modulePromise.catch(() => {
       modulePromise = null; // allow retry on transient failure

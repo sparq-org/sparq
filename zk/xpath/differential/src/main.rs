@@ -47,18 +47,19 @@
 //! ## Usage
 //!
 //! ```text
-//! sparq-xpath-differential --output PATH                   # generate the oracle Noir test file
-//! sparq-xpath-differential --inject-fault PATH             # every test corrupted, one value each
-//! sparq-xpath-differential --inject-fault-in TEST_FN PATH  # exactly ONE test corrupted
-//! sparq-xpath-differential --list-fault-sites              # the faultable test fns, one per line
+//! sparq-xpath-differential --output PATH           # generate the oracle Noir test file
+//! sparq-xpath-differential --inject-fault PATH     # the same with one wrong value in every test
+//! sparq-xpath-differential --check-fault-run LOG   # judge `nargo test --format json` on that file
+//! sparq-xpath-differential --circuit PATH          # the same tests as one Noir program
+//! sparq-xpath-differential --check-circuit LOG     # judge `nargo info --json` on that program
+//! sparq-xpath-differential --check-exports LIB_NR  # look for a codepoint-positional substring
 //! ```
 //!
-//! Fault injection is the non-vacuity self-test: `nargo test` on a corrupted file MUST
-//! fail. If it passes, the harness is not wired to the circuit and every green run is
-//! meaningless. The driver script proves that **per test function** — it runs one
-//! `--inject-fault-in` variant per name from `--list-fault-sites` and requires each to
-//! fail — because a single all-faults run only ever proves that SOME test failed. See
-//! [`FaultMode`].
+//! Fault injection is the non-vacuity self-test: `nargo test` on the corrupted file must
+//! fail in EVERY test function, each at its corrupted value. If one passes, it is not wired
+//! to the circuit and its green run is meaningless. See [`check_fault_run`].
+//! [`check_circuit`] covers what that can't see: a call that the compiler already worked out
+//! fails on a wrong value too, but no circuit was involved.
 
 use sparq_core::Graph;
 use std::fmt::Write as FmtWrite;
@@ -139,6 +140,32 @@ fn oracle_double_bits(g: &Graph, expr: &str, expect_ieee: f64) -> u64 {
         expect_ieee.to_bits()
     );
     parsed.to_bits()
+}
+
+/// [`oracle_double_bits`] for an `xs:float` answer.
+fn oracle_float_bits(g: &Graph, expr: &str, expect_ieee: f32) -> u32 {
+    let t = oracle_term(g, expr).unwrap_or_else(|| panic!("oracle `{expr}` errored, wanted a float"));
+    let lex = lexical(&t, "float", expr);
+    let parsed: f32 = lex.parse().unwrap_or_else(|e| panic!("oracle `{expr}` lexical {lex:?}: {e}"));
+    assert_eq!(
+        parsed.to_bits(),
+        expect_ieee.to_bits(),
+        "IEEE CROSS-CHECK FAILED for `{expr}`: sparq-engine says {lex:?}, native Rust f32 \
+         says {expect_ieee:?}. Do not pin this case — fix the engine or file a follow-up."
+    );
+    parsed.to_bits()
+}
+
+/// Evaluate `<aggregate>(?x)` over a group of integers. `None` is the unbound answer that
+/// SPARQL gives for the `MIN` and `MAX` of an empty group.
+fn oracle_aggregate(g: &Graph, aggregate: &str, group: &[i64]) -> Option<i64> {
+    let values: Vec<String> = group.iter().map(i64::to_string).collect();
+    let values = values.join(" ");
+    let q = format!("SELECT ({aggregate}(?x) AS ?out) WHERE {{ VALUES ?x {{ {values} }} }}");
+    let r = sparq_engine::query(g, &q).unwrap_or_else(|e| panic!("oracle query failed for `{q}`: {e}"));
+    assert_eq!(r.rows.len(), 1, "an aggregate without GROUP BY has one row: `{q}`");
+    let term = r.rows[0][0].as_ref()?.to_string();
+    Some(lexical(&term, "integer", &q).parse().unwrap_or_else(|e| panic!("oracle `{q}`: {e}")))
 }
 
 // ---------------------------------------------------------------------------
@@ -351,18 +378,232 @@ fn substring_multibyte_corpus() -> Vec<(&'static str, usize, i64, i64)> {
 const DIVIDE_CORPUS: &[(i64, i64)] =
     &[(7, 2), (1, 3), (10, 5), (-7, 2), (7, -2), (-7, -2), (1, 7), (2, 3), (100, 7), (0, 5)];
 
-/// Mixed `xs:integer` ↔ `xs:double` comparison operands. Every integer here is OUTSIDE
-/// `[-128, 127]` — the i8 range the pre-`sq-3x7dl.5` circuit silently truncated to, which
-/// made `256 = 0.0` evaluate TRUE.
-const MIXED_CORPUS: &[(i64, &str)] = &[
-    (256, "0"),                              // the sq-3x7dl.5 witness: i8-wrap made this true
-    (256, "256"),
-    (-129, "-129"),
-    (128, "128"),
-    (384, "128"),                            // 384 wraps to 128 in i8
-    (9007199254740993, "9007199254740992"),  // 2^53 + 1 collapses onto 2^53 under promotion
-    (1000000, "999999.5"),
-    (-1000000, "0"),
+/// One operand of a mixed numeric comparison.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Operand {
+    Int(i64),
+    /// An `xs:float`, by its lexical form.
+    Float(&'static str),
+    /// An `xs:double`, by its lexical form.
+    Double(&'static str),
+    /// A NaN with these bits. XSD has a single NaN, so the oracle is asked about `"NaN"`,
+    /// but a prover picks the bits and may pick any of these.
+    FloatNan(u32),
+    DoubleNan(u64),
+}
+use Operand::{Double, DoubleNan, Float, FloatNan, Int};
+
+impl Operand {
+    /// The type as `noir_XPath` spells it in `compare_<left>_<right>_<op>`.
+    fn kind(self) -> &'static str {
+        match self {
+            Int(_) => "int",
+            Float(_) | FloatNan(_) => "float",
+            Double(_) | DoubleNan(_) => "double",
+        }
+    }
+
+    fn lexical(self) -> String {
+        match self {
+            Int(n) => n.to_string(),
+            Float(lex) | Double(lex) => lex.to_string(),
+            FloatNan(_) | DoubleNan(_) => "NaN".to_string(),
+        }
+    }
+
+    /// The SPARQL expression for the oracle.
+    fn sparql(self) -> String {
+        let ty = if self.kind() == "int" { "integer" } else { self.kind() };
+        format!("xsd:{ty}(\"{}\")", self.lexical())
+    }
+
+    /// The bits the circuit is given, after the oracle confirmed that it reads the same
+    /// value from the lexical form.
+    fn bits(self, g: &Graph) -> u64 {
+        let native: f64 = match self {
+            Int(_) => unreachable!("an integer operand is written as an integer"),
+            FloatNan(bits) => {
+                assert!(f32::from_bits(bits).is_nan(), "0x{bits:08x} is not a NaN");
+                return bits.into();
+            }
+            DoubleNan(bits) => {
+                assert!(f64::from_bits(bits).is_nan(), "0x{bits:016x} is not a NaN");
+                return bits;
+            }
+            Float(lex) => {
+                let native: f32 = lex.parse().unwrap();
+                return oracle_float_bits(g, &self.sparql(), native).into();
+            }
+            Double(lex) => lex.parse().unwrap(),
+        };
+        oracle_double_bits(g, &self.sparql(), native)
+    }
+
+    /// The variable that holds this operand in the generated file.
+    fn noir(self, row: usize) -> String {
+        format!("{}{row}", &self.kind()[..1])
+    }
+
+    /// The line that declares [`Operand::noir`].
+    fn binding(self, g: &Graph, row: usize) -> String {
+        let name = self.noir(row);
+        match self.kind() {
+            "int" => format!("    let {name}: i64 = {};", input(self.lexical())),
+            "float" => {
+                let bits = input(format!("0x{:08x} as u32", self.bits(g)));
+                format!("    let {name} = XsdFloat::from_bits({bits});")
+            }
+            _ => format!("    let {name} = XsdDouble::from_bits({});", input(hex64(self.bits(g)))),
+        }
+    }
+
+    fn as_f32(self) -> f32 {
+        match self {
+            Int(n) => n as f32,
+            Float(lex) => lex.parse().unwrap(),
+            FloatNan(bits) => f32::from_bits(bits),
+            Double(_) | DoubleNan(_) => unreachable!("a double is never narrowed to a float"),
+        }
+    }
+
+    fn as_f64(self) -> f64 {
+        match self {
+            Int(n) => n as f64,
+            Double(lex) => lex.parse().unwrap(),
+            DoubleNan(bits) => f64::from_bits(bits),
+            Float(_) | FloatNan(_) => self.as_f32().into(),
+        }
+    }
+}
+
+/// The order of two operands after promotion to the wider of their types (XPath 3.1
+/// appendix B.1), computed with native Rust arithmetic. `None` means unordered (NaN).
+fn native_order(a: Operand, b: Operand) -> Option<std::cmp::Ordering> {
+    if a.kind() == "double" || b.kind() == "double" {
+        a.as_f64().partial_cmp(&b.as_f64())
+    } else {
+        a.as_f32().partial_cmp(&b.as_f32())
+    }
+}
+
+/// `xs:integer` against `xs:double`.
+const INT_DOUBLE_CORPUS: &[(Operand, Operand)] = &[
+    // Outside [-128, 127]. The circuit once cut integers to 8 bits (sq-3x7dl.5), which
+    // made `256 = 0.0` true.
+    (Int(256), Double("0")),
+    (Int(256), Double("256")),
+    (Int(-129), Double("-129")),
+    (Int(128), Double("128")),
+    (Int(384), Double("128")), // 384 cut to 8 bits is 128
+    (Int(9007199254740993), Double("9007199254740992")), // 2^53 + 1 is rounded to 2^53
+    (Int(1000000), Double("999999.5")),
+    (Int(-1000000), Double("0")),
+    // The ends of the integer range. The largest one is rounded up to 2^63.
+    (Int(i64::MAX), Double("9223372036854775808")),
+    (Int(i64::MIN), Double("-9223372036854775808")),
+    // Both zeros are equal to 0, and to nothing next to it.
+    (Int(0), Double("0")),
+    (Int(0), Double("-0")),
+    (Int(1), Double("-0")),
+    (Int(-1), Double("-0")),
+    (Int(0), Double("5e-324")),
+    (Int(0), Double("-5e-324")),
+    // NaN is unordered, whatever its bits are.
+    (Int(0), Double("NaN")),
+    (Int(256), Double("NaN")),
+    (Int(-1), DoubleNan(0xfff8_0000_0000_0000)),
+    (Int(0), DoubleNan(0x7ff0_0000_0000_0001)),
+    // The infinities.
+    (Int(i64::MAX), Double("INF")),
+    (Int(i64::MIN), Double("-INF")),
+    (Int(0), Double("INF")),
+    (Int(0), Double("-INF")),
+];
+
+/// `xs:integer` against `xs:float`. The integer is promoted to `xs:float`, which is exact
+/// up to 2^24 only.
+const INT_FLOAT_CORPUS: &[(Operand, Operand)] = &[
+    (Int(256), Float("0")),
+    (Int(-129), Float("-129")),
+    (Int(384), Float("128")),
+    (Int(1000000), Float("999999.5")),
+    (Int(16777216), Float("16777216")),
+    (Int(16777217), Float("16777216")), // 2^24 + 1 is a tie and goes to the even 2^24
+    (Int(16777219), Float("16777220")), // 2^24 + 3 is a tie and goes to the even 2^24 + 4
+    (Int(-16777217), Float("-16777216")),
+    // Just above the middle of two floats. Rounding to a double first would lose the last
+    // bit, make it a tie, and end at the lower float.
+    (Int(1152921573326323713), Float("1152921642045800448")),
+    (Int(1152921573326323713), Float("1152921504606846976")),
+    (Int(i64::MAX), Float("9223372036854775808")),
+    (Int(i64::MIN), Float("-9223372036854775808")),
+    (Int(0), Float("0")),
+    (Int(0), Float("-0")),
+    (Int(1), Float("-0")),
+    (Int(0), Float("1e-45")),
+    (Int(0), Float("-1e-45")),
+    (Int(0), Float("NaN")),
+    (Int(16777217), Float("NaN")),
+    (Int(-1), FloatNan(0xffc0_0000)),
+    (Int(0), FloatNan(0x7f80_0001)),
+    (Int(i64::MAX), Float("INF")),
+    (Int(i64::MIN), Float("-INF")),
+];
+
+/// `xs:float` against `xs:double`. The float is promoted, which is always exact.
+const FLOAT_DOUBLE_CORPUS: &[(Operand, Operand)] = &[
+    (Float("0.5"), Double("0.5")),
+    (Float("0.1"), Double("0.1")), // the float nearest to 0.1 is larger than the double
+    (Float("0.1"), Double("0.10000000149011612")),
+    (Float("16777216"), Double("16777217")),
+    // The smallest float above zero is an ordinary double.
+    (Float("1e-45"), Double("1.401298464324817e-45")),
+    (Float("1.1754942e-38"), Double("1.1754942106924411e-38")), // the largest subnormal float
+    (Float("1e-45"), Double("0")),
+    (Float("3.4028235e38"), Double("3.4028234663852886e38")), // the largest float
+    (Float("INF"), Double("1e300")),
+    (Float("0"), Double("-0")),
+    (Float("-0"), Double("0")),
+    (Float("-0"), Double("-5e-324")),
+    (Float("INF"), Double("INF")),
+    (Float("-INF"), Double("-INF")),
+    (Float("-INF"), Double("INF")),
+    (Float("NaN"), Double("NaN")),
+    (Float("NaN"), Double("0")),
+    (Float("0"), Double("NaN")),
+    (FloatNan(0x7f80_0001), Double("INF")),
+    (Float("INF"), DoubleNan(0x7ff0_0000_0000_0001)),
+];
+
+/// Integer groups for `MIN` and `MAX`. The empty one is the `sq-3x7dl.8` edge.
+const MIN_MAX_CORPUS: &[&[i64]] = &[
+    &[],
+    &[5],
+    &[3, -7, 5],
+    // An implementation that starts at 0 instead of the first value is wrong on these.
+    &[7, 8],
+    &[-2, -1],
+    &[0, i64::MIN, i64::MAX],
+];
+
+/// `xs:dayTimeDuration` pairs in microseconds, with their lexical forms.
+const DAY_TIME_RATIO_CORPUS: &[(&str, i64, &str, i64)] = &[
+    // sq-3x7dl.9: the circuit once answered 1 here instead of 1.5.
+    ("PT1H", 3_600_000_000, "PT40M", 2_400_000_000),
+    ("PT1S", 1_000_000, "PT3S", 3_000_000),
+    ("-P1D", -86_400_000_000, "PT7H", 25_200_000_000),
+    ("PT0.000001S", 1, "-P1D", -86_400_000_000),
+    ("PT1H", 3_600_000_000, "PT60M", 3_600_000_000),
+    ("PT0S", 0, "PT1H", 3_600_000_000),
+];
+
+/// `xs:yearMonthDuration` pairs in months, with their lexical forms.
+const YEAR_MONTH_RATIO_CORPUS: &[(&str, i64, &str, i64)] = &[
+    ("P3Y", 36, "P2Y", 24),
+    ("P1Y", 12, "-P5M", -5),
+    ("P1M", 1, "P3M", 3),
+    ("P12M", 12, "P1Y", 12),
+    ("P0M", 0, "P1Y", 12),
 ];
 
 /// `xs:double -> xs:integer` casts (`fn:round` is NOT applied — the cast truncates toward
@@ -416,6 +657,29 @@ fn sparql_str(value: &str) -> String {
     assert!(!value.contains('"') && !value.contains('\\'));
     format!("\"{value}\"")
 }
+
+/// An input of the circuit, see [`INPUT_FN`].
+fn input(literal: impl std::fmt::Display) -> String {
+    format!("input({literal})")
+}
+
+/// Every value that a generated call gets goes through this Noir function.
+///
+/// Called with literals, the compiler works out the whole answer itself and leaves a
+/// circuit without a single constraint: the run would compare the oracle with the
+/// compiler's constant folding. The result of an unconstrained function is a witness, as in
+/// a real proof, and `black_box` keeps the compiler from running that function too.
+const INPUT_FN: &str = "\
+unconstrained fn witness<T>(value: T) -> T {
+    value
+}
+
+/// Hides a value from the compiler, so that the circuit has to work out the answer.
+fn input<T>(value: T) -> T {
+    // Safety: any value is allowed here, just as a prover may pick any input.
+    unsafe { witness(black_box(value)) }
+}
+";
 
 fn hex64(bits: u64) -> String {
     format!("0x{bits:016x} as u64")
@@ -483,40 +747,18 @@ fn asciify_comments(src: &str) -> String {
 // Generation
 // ---------------------------------------------------------------------------
 
+/// The message of a corrupted assertion, so that a failure can be told from any other. The
+/// line numbers in nargo's output can't do that: they are off in a file with multibyte
+/// strings.
+const FAULT_MESSAGE: &str = "wrong on purpose";
+
 /// One line fault injection corrupts, plus its corrupted form and the generated Noir
 /// `#[test]` it lives in.
 struct FaultSite {
-    /// The `fn differential_oracle_*` this site sits inside. One site per test function.
+    /// The generated test function this site sits inside. One site per test function.
     test_fn: String,
     original: String,
     faulty: String,
-}
-
-/// Which of the registered fault sites [`generate_noir_file`] actually corrupts.
-///
-/// The self-test's whole claim is "a deliberately wrong expected value makes `nargo test`
-/// fail, therefore the generated file is really wired to the circuit". Corrupting the
-/// whole file at once cannot establish that per test function: a `nargo test` run reports
-/// ONE exit status for the whole file, and nonzero there says only that SOME test failed,
-/// so nine sections that had drifted into something incapable of failing (a corpus that
-/// emptied, an expected value computed from the very call it asserts) would hide behind
-/// the one section that still works.
-///
-/// [`FaultMode::Only`] is what makes the claim per-function. A variant carrying exactly
-/// one fault is byte-identical to the oracle file everywhere else, and that oracle file
-/// has just been run green — so if the variant's `nargo test` fails, it failed *because
-/// of that one corrupted value*. Running one variant per site is therefore a proof
-/// obligation discharged once per test function.
-#[derive(Clone, Debug, PartialEq)]
-enum FaultMode {
-    /// No corruption: the real oracle file.
-    None,
-    /// One expected value corrupted in EVERY generated test (`--inject-fault`). Useful
-    /// for eyeballing the whole fault set in one file; NOT sufficient on its own as the
-    /// non-vacuity proof, for the reason above.
-    All,
-    /// One expected value corrupted in exactly the named test (`--inject-fault-in`).
-    Only(String),
 }
 
 /// The fault sites available for injection — **one per generated Noir `#[test]`**.
@@ -533,15 +775,16 @@ impl Faults {
         if self.sites.iter().any(|s| s.test_fn == test_fn) {
             return;
         }
+        let assertion = faulty.strip_suffix(");").expect("a fault site is an assertion");
         self.sites.push(FaultSite {
             test_fn: test_fn.to_string(),
             original: original.to_string(),
-            faulty,
+            faulty: format!("{assertion}, \"{FAULT_MESSAGE}\");"),
         });
     }
 }
 
-/// The `fn differential_oracle_*` names actually emitted into `src`, in file order.
+/// The names of the generated test functions in `src`, in file order.
 fn emitted_test_fns(src: &str) -> Vec<String> {
     src.lines()
         .filter_map(|l| l.strip_prefix("fn ")?.strip_suffix("() {"))
@@ -550,8 +793,6 @@ fn emitted_test_fns(src: &str) -> Vec<String> {
 }
 
 /// The LIVE assertion lines of `src`, keyed by the generated `#[test]` they sit in.
-/// Used by the non-vacuity guards, which are the only consumers that need the grouping.
-#[cfg(test)]
 fn live_assertions_by_test(src: &str) -> Vec<(String, Vec<String>)> {
     let mut out: Vec<(String, Vec<String>)> = Vec::new();
     for line in src.lines() {
@@ -575,7 +816,26 @@ struct Counts {
     assertions: usize,
 }
 
-fn header(out: &mut String, mode: &FaultMode) {
+/// What the generated file imports from `noir_XPath`.
+const IMPORTS: &[&str] = &[
+    "cast_double_to_integer, compare_double_float_eq, compare_double_float_ge,",
+    "compare_double_float_gt, compare_double_float_le, compare_double_float_lt,",
+    "compare_double_int_eq, compare_double_int_ge, compare_double_int_gt, compare_double_int_le,",
+    "compare_double_int_lt, compare_float_double_eq, compare_float_double_ge,",
+    "compare_float_double_gt, compare_float_double_le, compare_float_double_lt,",
+    "compare_float_int_eq, compare_float_int_ge, compare_float_int_gt, compare_float_int_le,",
+    "compare_float_int_lt, compare_int_double_eq, compare_int_double_ge, compare_int_double_gt,",
+    "compare_int_double_le, compare_int_double_lt, compare_int_float_eq, compare_int_float_ge,",
+    "compare_int_float_gt, compare_int_float_le, compare_int_float_lt, contains,",
+    "datetime_from_components, datetime_less_than, day_from_datetime, duration_divide_by_duration,",
+    "duration_from_microseconds, ends_with, hours_from_datetime, max_int_partial, max_int_seq,",
+    "min_int_partial, min_int_seq, minutes_from_datetime, month_from_datetime, numeric_divide_int,",
+    "numeric_divide_int_as_double, round_double, seconds_from_datetime, starts_with,",
+    "string_length, substring, XsdDouble, XsdFloat, XsdYearMonthDuration, year_from_datetime,",
+    "ym_duration_divide_by_duration,",
+];
+
+fn header(out: &mut String, inject_fault: bool) {
     writeln!(out, "// [SONNET-4.6] GENERATED by zk/xpath/differential/src/main.rs — DO NOT EDIT BY HAND.").unwrap();
     writeln!(out, "// Regenerate: bash zk/xpath/scripts/run_differential_harness.sh --update-committed").unwrap();
     writeln!(out, "//").unwrap();
@@ -606,35 +866,20 @@ fn header(out: &mut String, mode: &FaultMode) {
     writeln!(out, "// That conversion is HOST-side and needs the string's bytes. The in-circuit primitive").unwrap();
     writeln!(out, "// is still byte-positional; making it codepoint-positional for a PRIVATE string stays").unwrap();
     writeln!(out, "// open as sq-hjvte in the noir_XPath face repo.").unwrap();
-    match mode {
-        FaultMode::None => {}
-        FaultMode::All => {
-            writeln!(out, "//").unwrap();
-            writeln!(out, "// !! INJECT-FAULT BUILD: ONE expected value in EVERY test below has been").unwrap();
-            writeln!(out, "// !! deliberately corrupted. `nargo test` on this file MUST FAIL -- but a").unwrap();
-            writeln!(out, "// !! single failure only proves SOME test can fail, which is why the driver").unwrap();
-            writeln!(out, "// !! script runs one --inject-fault-in variant per test function instead.").unwrap();
-        }
-        FaultMode::Only(name) => {
-            writeln!(out, "//").unwrap();
-            writeln!(out, "// !! INJECT-FAULT VARIANT for `{}`: ONE expected value in that test has", name).unwrap();
-            writeln!(out, "// !! been deliberately corrupted; every other test below is the real oracle,").unwrap();
-            writeln!(out, "// !! which has already run green. `nargo test` on this file MUST FAIL, and it").unwrap();
-            writeln!(out, "// !! can only fail because of that one value.").unwrap();
-        }
+    if inject_fault {
+        writeln!(out, "//").unwrap();
+        writeln!(out, "// !! INJECT-FAULT BUILD: ONE expected value in EVERY test below is deliberately").unwrap();
+        writeln!(out, "// !! wrong. Every test must FAIL, at that value. The rest is the real oracle file.").unwrap();
     }
     writeln!(out).unwrap();
+    writeln!(out, "use std::hint::black_box;").unwrap();
     writeln!(out, "use xpath::{{").unwrap();
-    writeln!(out, "    cast_double_to_integer, compare_double_int_eq, compare_double_int_ge,").unwrap();
-    writeln!(out, "    compare_double_int_gt, compare_double_int_le, compare_double_int_lt,").unwrap();
-    writeln!(out, "    compare_int_double_eq, compare_int_double_ge, compare_int_double_gt,").unwrap();
-    writeln!(out, "    compare_int_double_le, compare_int_double_lt, contains, datetime_from_components,").unwrap();
-    writeln!(out, "    datetime_less_than, day_from_datetime, ends_with, hours_from_datetime,").unwrap();
-    writeln!(out, "    minutes_from_datetime, month_from_datetime, numeric_divide_int,").unwrap();
-    writeln!(out, "    numeric_divide_int_as_double, round_double, seconds_from_datetime, starts_with,").unwrap();
-    writeln!(out, "    string_length, substring, XsdDouble, year_from_datetime,").unwrap();
+    for line in IMPORTS {
+        writeln!(out, "    {line}").unwrap();
+    }
     writeln!(out, "}};").unwrap();
     writeln!(out).unwrap();
+    writeln!(out, "{INPUT_FN}").unwrap();
 }
 
 fn gen_string_length(out: &mut String, g: &Graph, c: &mut Counts, f: &mut Faults) {
@@ -646,7 +891,7 @@ fn gen_string_length(out: &mut String, g: &Graph, c: &mut Counts, f: &mut Faults
         let expr = format!("STRLEN({})", sparql_str(item.value));
         let expected = oracle_int(g, &expr);
         writeln!(out, "    // {expr} -> {expected}").unwrap();
-        writeln!(out, "    let s{i}: str<{}> = {};", item.cap, noir_str(item.value, item.cap)).unwrap();
+        writeln!(out, "    let s{i}: str<{}> = {};", item.cap, input(noir_str(item.value, item.cap))).unwrap();
         let line = format!("    assert(string_length::<{}>(s{i}) == {expected});", item.cap);
         // The first non-zero-length case is the fault target: +1 makes it provably wrong.
         if expected > 0 {
@@ -673,8 +918,8 @@ fn gen_string_predicates(out: &mut String, g: &Graph, c: &mut Counts, f: &mut Fa
             let expr = format!("{builtin}({}, {})", sparql_str(hay.value), sparql_str(needle.value));
             let expected = oracle_bool(g, &expr);
             writeln!(out, "    // {expr} -> {expected}").unwrap();
-            writeln!(out, "    let h{i}: str<{}> = {};", hay.cap, noir_str(hay.value, hay.cap)).unwrap();
-            writeln!(out, "    let n{i}: str<{}> = {};", needle.cap, noir_str(needle.value, needle.cap)).unwrap();
+            writeln!(out, "    let h{i}: str<{}> = {};", hay.cap, input(noir_str(hay.value, hay.cap))).unwrap();
+            writeln!(out, "    let n{i}: str<{}> = {};", needle.cap, input(noir_str(needle.value, needle.cap))).unwrap();
             let line =
                 format!("    assert({nfn}::<{}, {}>(h{i}, n{i}) == {expected});", hay.cap, needle.cap);
             // Flipping the expected boolean is provably wrong whichever way it went.
@@ -754,6 +999,30 @@ fn gen_substring_multibyte(out: &mut String, g: &Graph, c: &mut Counts, f: &mut 
     );
 }
 
+/// The guard on the host-side conversion (#5347): it is only right while `substring` counts
+/// bytes, so this pins that it still does.
+fn gen_substring_unit(out: &mut String, c: &mut Counts, f: &mut Faults) {
+    let test_fn = "substring_still_counts_bytes";
+    let (value, start) = ("naïve", 4);
+    let byte = value.as_bytes()[start - 1];
+    let codepoint = value.chars().nth(start - 1).unwrap();
+    assert_ne!(u32::from(byte), u32::from(codepoint), "this row must tell the two units apart");
+    writeln!(out, "/// NOT an oracle row. The fourth byte of this string is not its fourth codepoint, and").unwrap();
+    writeln!(out, "/// noir_XPath answers with the byte. If this test fails, `substring` counts codepoints:").unwrap();
+    writeln!(out, "/// then pass the positions of differential_oracle_substring_multibyte VERBATIM and drop").unwrap();
+    writeln!(out, "/// the conversion in the generator (codepoint_window_to_byte_window).").unwrap();
+    writeln!(out, "#[test]").unwrap();
+    writeln!(out, "fn {test_fn}() {{").unwrap();
+    writeln!(out, "    let (unit, unit_len) = substring::<6, 6>({}, {}, {});", input(noir_str(value, 6)), input(start), input(1)).unwrap();
+    writeln!(out, "    assert(unit_len == 1);").unwrap();
+    let line = format!("    assert(unit[0] == {byte});");
+    f.offer(test_fn, &line, format!("    assert(unit[0] == {});", u32::from(codepoint)));
+    writeln!(out, "{line}").unwrap();
+    c.assertions += 2;
+    writeln!(out, "}}").unwrap();
+    writeln!(out).unwrap();
+}
+
 /// One generated `fn:substring` test function: which corpus it walks, which position unit
 /// its calls carry, and how its generated bindings are named.
 struct SubstringSection {
@@ -817,10 +1086,12 @@ fn substring_section(
             )
             .unwrap();
         }
-        writeln!(out, "    let {var}ss{i}: str<{cap}> = {};", noir_str(value, cap)).unwrap();
+        writeln!(out, "    let {var}ss{i}: str<{cap}> = {};", input(noir_str(value, cap))).unwrap();
         writeln!(
             out,
-            "    let ({bind}, {var}len{i}) = substring::<{cap}, {cap}>({var}ss{i}, {call_start}, {call_length});"
+            "    let ({bind}, {var}len{i}) = substring::<{cap}, {cap}>({var}ss{i}, {}, {});",
+            input(call_start),
+            input(call_length)
         )
         .unwrap();
         let len_line = format!("    assert({var}len{i} == {});", spec_answer.len());
@@ -858,21 +1129,18 @@ fn gen_divide(out: &mut String, g: &Graph, c: &mut Counts, f: &mut Faults) {
         let expr = format!("xsd:double(\"{a}\") / xsd:double(\"{b}\")");
         let bits = oracle_double_bits(g, &expr, (a as f64) / (b as f64));
         writeln!(out, "    // {expr} -> bits {}", hex64(bits)).unwrap();
-        let line =
-            format!("    assert(numeric_divide_int_as_double({a}, {b}).to_bits() == {});", hex64(bits));
+        let (x, y) = (input(a), input(b));
+        let line = format!("    assert(numeric_divide_int_as_double({x}, {y}).to_bits() == {});", hex64(bits));
         // Flip the low mantissa bit: still a valid double literal, never the right one.
         f.offer(
             "differential_oracle_numeric_divide",
             &line,
-            format!(
-                "    assert(numeric_divide_int_as_double({a}, {b}).to_bits() == {});",
-                hex64(bits ^ 1)
-            ),
+            format!("    assert(numeric_divide_int_as_double({x}, {y}).to_bits() == {});", hex64(bits ^ 1)),
         );
         writeln!(out, "{line}").unwrap();
         c.assertions += 1;
         // idiv MUST stay a distinct, truncating-toward-zero path.
-        writeln!(out, "    assert(numeric_divide_int({a}, {b}) == {});", a / b).unwrap();
+        writeln!(out, "    assert(numeric_divide_int({x}, {y}) == {});", a / b).unwrap();
         c.assertions += 1;
     }
     writeln!(out, "}}").unwrap();
@@ -886,8 +1154,9 @@ fn gen_round(out: &mut String, g: &Graph, c: &mut Counts, f: &mut Faults) {
     writeln!(out, "#[test]").unwrap();
     writeln!(out, "fn differential_oracle_round_double() {{").unwrap();
     for lex in ROUND_CORPUS {
-        let input: f64 = lex.parse().unwrap();
-        let spec = fo_round_double(input);
+        let value: f64 = lex.parse().unwrap();
+        let bits = input(hex64(value.to_bits()));
+        let spec = fo_round_double(value);
         let expr = format!("ROUND(xsd:double(\"{lex}\"))");
         let sparq_bits = {
             let t = oracle_term(g, &expr).unwrap_or_else(|| panic!("oracle `{expr}` errored"));
@@ -904,7 +1173,7 @@ fn gen_round(out: &mut String, g: &Graph, c: &mut Counts, f: &mut Faults) {
         writeln!(out, "    // {expr} -> {spec:?}").unwrap();
         let line = format!(
             "    assert(round_double(XsdDouble::from_bits({})).to_bits() == {});",
-            hex64(input.to_bits()),
+            bits,
             hex64(spec.to_bits())
         );
         f.offer(
@@ -912,7 +1181,7 @@ fn gen_round(out: &mut String, g: &Graph, c: &mut Counts, f: &mut Faults) {
             &line,
             format!(
                 "    assert(round_double(XsdDouble::from_bits({})).to_bits() == {});",
-                hex64(input.to_bits()),
+                bits,
                 hex64(spec.to_bits() ^ 1)
             ),
         );
@@ -922,40 +1191,130 @@ fn gen_round(out: &mut String, g: &Graph, c: &mut Counts, f: &mut Faults) {
     writeln!(out).unwrap();
 }
 
+/// The three mixed comparisons: one generated test function each, in both operand orders.
 fn gen_mixed_compare(out: &mut String, g: &Graph, c: &mut Counts, f: &mut Faults) {
-    writeln!(out, "/// Mixed xs:integer <-> xs:double comparison. Every integer here is OUTSIDE the i8").unwrap();
-    writeln!(out, "/// range the pre-sq-3x7dl.5 circuit truncated to (which made `256 = 0.0` TRUE — a").unwrap();
-    writeln!(out, "/// wrong FILTER verdict an adversarial prover could satisfy). Oracle: SPARQL").unwrap();
-    writeln!(out, "/// relational operators, which promote the integer to double per XPath B.1.").unwrap();
-    writeln!(out, "#[test]").unwrap();
-    writeln!(out, "fn differential_oracle_mixed_compare() {{").unwrap();
-    for (i, &(n, d)) in MIXED_CORPUS.iter().enumerate() {
-        let dbits = {
-            let expr = format!("xsd:double(\"{d}\")");
-            oracle_double_bits(g, &expr, d.parse::<f64>().unwrap())
-        };
-        writeln!(out, "    let d{i} = XsdDouble::from_bits({});", hex64(dbits)).unwrap();
-        // int OP double, then double OP int — both operand orders.
-        for (nfn, op) in [("eq", "="), ("lt", "<"), ("gt", ">"), ("le", "<="), ("ge", ">=")] {
-            let fwd = oracle_bool(g, &format!("xsd:integer(\"{n}\") {op} xsd:double(\"{d}\")"));
-            writeln!(out, "    // {n} {op} {d} -> {fwd}").unwrap();
-            let line = format!("    assert(compare_int_double_{nfn}({n}, d{i}) == {fwd});");
-            f.offer(
-                "differential_oracle_mixed_compare",
-                &line,
-                format!("    assert(compare_int_double_{nfn}({n}, d{i}) == {});", !fwd),
-            );
+    for corpus in [INT_DOUBLE_CORPUS, INT_FLOAT_CORPUS, FLOAT_DOUBLE_CORPUS] {
+        let (left, right) = (corpus[0].0.kind(), corpus[0].1.kind());
+        let test_fn = format!("differential_oracle_compare_{left}_{right}");
+        writeln!(out, "/// Mixed comparison of {left} and {right}: NaN is unordered, both zeros are equal,").unwrap();
+        writeln!(out, "/// and an operand is rounded only when it is promoted to the wider type.").unwrap();
+        writeln!(out, "/// Oracle: the SPARQL relational operators, checked against native Rust arithmetic.").unwrap();
+        writeln!(out, "#[test]").unwrap();
+        writeln!(out, "fn {test_fn}() {{").unwrap();
+        for (row, &(a, b)) in corpus.iter().enumerate() {
+            assert_eq!((a.kind(), b.kind()), (left, right), "row {row} of {test_fn} mixes other types");
+            writeln!(out, "{}\n{}", a.binding(g, row), b.binding(g, row)).unwrap();
+            for (nfn, op) in [("eq", "="), ("lt", "<"), ("gt", ">"), ("le", "<="), ("ge", ">=")] {
+                for (x, y) in [(a, b), (b, a)] {
+                    let expr = format!("{} {op} {}", x.sparql(), y.sparql());
+                    let expected = oracle_bool(g, &expr);
+                    let native = native_order(x, y).is_some_and(|o| match nfn {
+                        "eq" => o.is_eq(),
+                        "lt" => o.is_lt(),
+                        "gt" => o.is_gt(),
+                        "le" => o.is_le(),
+                        _ => o.is_ge(),
+                    });
+                    assert_eq!(
+                        expected, native,
+                        "IEEE CROSS-CHECK FAILED for `{expr}`: sparq-engine says {expected}, native Rust \
+                         says {native}. Do not pin this case — fix the engine or file a follow-up."
+                    );
+                    let call = format!(
+                        "compare_{}_{}_{nfn}({}, {})",
+                        x.kind(),
+                        y.kind(),
+                        x.noir(row),
+                        y.noir(row)
+                    );
+                    writeln!(out, "    // {} {op} {} -> {expected}", x.lexical(), y.lexical()).unwrap();
+                    let line = format!("    assert({call} == {expected});");
+                    f.offer(&test_fn, &line, format!("    assert({call} == {});", !expected));
+                    writeln!(out, "{line}").unwrap();
+                    c.assertions += 1;
+                }
+            }
+        }
+        writeln!(out, "}}").unwrap();
+        writeln!(out).unwrap();
+    }
+}
+
+/// `fn:min` and `fn:max` over integers, whole arrays and arrays with a length.
+fn gen_min_max(out: &mut String, g: &Graph, c: &mut Counts, f: &mut Faults) {
+    // What fills the array behind the group: a value that would win if it were read.
+    for (nfn, aggregate, filler) in [("min", "MIN", i64::MIN), ("max", "MAX", i64::MAX)] {
+        let test_fn = format!("differential_oracle_{nfn}");
+        writeln!(out, "/// fn:{nfn} over integers. noir_XPath returns (value, present), and `present` is false").unwrap();
+        writeln!(out, "/// for an empty sequence (sq-3x7dl.8). Oracle: SPARQL `{aggregate}`, which leaves the").unwrap();
+        writeln!(out, "/// answer unbound for an empty group.").unwrap();
+        writeln!(out, "#[test]").unwrap();
+        writeln!(out, "fn {test_fn}() {{").unwrap();
+        for (row, group) in MIN_MAX_CORPUS.iter().enumerate() {
+            let expected = oracle_aggregate(g, aggregate, group);
+            assert_eq!(expected.is_none(), group.is_empty(), "{aggregate} over {group:?} is {expected:?}");
+            let shown = expected.map_or("unbound".to_string(), |v| v.to_string());
+            writeln!(out, "    // {aggregate} over {group:?} -> {shown}").unwrap();
+            let len = group.len();
+            let mut padded = group.to_vec();
+            padded.resize(len + 2, filler);
+            let calls = [
+                (nfn.to_string(), format!("{nfn}_int_seq::<{len}>({})", input(format!("{group:?}")))),
+                (format!("{nfn}_partial"), format!(
+                        "{nfn}_int_partial::<{}>({}, {})",
+                        len + 2,
+                        input(format!("{padded:?}")),
+                        input(len)
+                    ),
+                ),
+            ];
+            for (var, call) in calls {
+                let value = if expected.is_some() { format!("{var}{row}") } else { format!("_{var}{row}") };
+                writeln!(out, "    let ({value}, {var}_present{row}) = {call};").unwrap();
+                let present = expected.is_some();
+                let line = format!("    assert({var}_present{row} == {present});");
+                f.offer(&test_fn, &line, format!("    assert({var}_present{row} == {});", !present));
+                writeln!(out, "{line}").unwrap();
+                c.assertions += 1;
+                if let Some(expected) = expected {
+                    writeln!(out, "    assert({value} == {expected});").unwrap();
+                    c.assertions += 1;
+                }
+            }
+        }
+        writeln!(out, "}}").unwrap();
+        writeln!(out).unwrap();
+    }
+}
+
+/// The ratio of two durations. SPARQL has no such operator and the engine answers it with
+/// an error, so the oracle divides the two lengths instead.
+fn gen_duration_ratio(out: &mut String, g: &Graph, c: &mut Counts, f: &mut Faults) {
+    let day_time = ("day_time", "duration_divide_by_duration", "duration_from_microseconds");
+    let year_month = ("year_month", "ym_duration_divide_by_duration", "XsdYearMonthDuration::new");
+    for ((kind, nfn, new), unit, corpus) in [
+        (day_time, "microseconds", DAY_TIME_RATIO_CORPUS),
+        (year_month, "months", YEAR_MONTH_RATIO_CORPUS),
+    ] {
+        let test_fn = format!("differential_oracle_{kind}_duration_ratio");
+        writeln!(out, "/// The ratio of two durations, which is not cut to an integer (sq-3x7dl.9).").unwrap();
+        writeln!(out, "/// sparq-engine has no arithmetic on durations. Oracle: SPARQL double division of the").unwrap();
+        writeln!(out, "/// two lengths in {unit}, bit-cross-checked against native f64.").unwrap();
+        writeln!(out, "#[test]").unwrap();
+        writeln!(out, "fn {test_fn}() {{").unwrap();
+        for &(a_lex, a, b_lex, b) in corpus {
+            let expr = format!("xsd:double(\"{a}\") / xsd:double(\"{b}\")");
+            let bits = oracle_double_bits(g, &expr, (a as f64) / (b as f64));
+            writeln!(out, "    // {a_lex} / {b_lex} -> {:?}", f64::from_bits(bits)).unwrap();
+            let call = format!("{nfn}({new}({}), {new}({}))", input(a), input(b));
+            let line = format!("    assert({call}.to_bits() == {});", hex64(bits));
+            f.offer(&test_fn, &line, format!("    assert({call}.to_bits() == {});", hex64(bits ^ 1)));
             writeln!(out, "{line}").unwrap();
             c.assertions += 1;
-
-            let rev = oracle_bool(g, &format!("xsd:double(\"{d}\") {op} xsd:integer(\"{n}\")"));
-            writeln!(out, "    // {d} {op} {n} -> {rev}").unwrap();
-            writeln!(out, "    assert(compare_double_int_{nfn}(d{i}, {n}) == {rev});").unwrap();
-            c.assertions += 1;
         }
+        writeln!(out, "}}").unwrap();
+        writeln!(out).unwrap();
     }
-    writeln!(out, "}}").unwrap();
-    writeln!(out).unwrap();
 }
 
 fn gen_cast(out: &mut String, g: &Graph, c: &mut Counts, f: &mut Faults) {
@@ -965,26 +1324,25 @@ fn gen_cast(out: &mut String, g: &Graph, c: &mut Counts, f: &mut Faults) {
     writeln!(out, "#[test]").unwrap();
     writeln!(out, "fn differential_oracle_double_to_integer_cast() {{").unwrap();
     for lex in CAST_CORPUS {
-        let input: f64 = lex.parse().unwrap();
+        let value: f64 = lex.parse().unwrap();
+        let bits = input(hex64(value.to_bits()));
         let expr = format!("xsd:integer(xsd:double(\"{lex}\"))");
         let expected = oracle_int(g, &expr);
         assert_eq!(
             expected,
-            input.trunc() as i64,
+            value.trunc() as i64,
             "IEEE CROSS-CHECK FAILED for `{expr}`: sparq-engine says {expected}, truncation says {}",
-            input.trunc()
+            value.trunc()
         );
         writeln!(out, "    // {expr} -> {expected}").unwrap();
         let line = format!(
-            "    assert(cast_double_to_integer(XsdDouble::from_bits({})).unwrap() == {expected});",
-            hex64(input.to_bits())
+            "    assert(cast_double_to_integer(XsdDouble::from_bits({bits})).unwrap() == {expected});"
         );
         f.offer(
             "differential_oracle_double_to_integer_cast",
             &line,
             format!(
-                "    assert(cast_double_to_integer(XsdDouble::from_bits({})).unwrap() == {});",
-                hex64(input.to_bits()),
+                "    assert(cast_double_to_integer(XsdDouble::from_bits({bits})).unwrap() == {});",
                 expected + 1
             ),
         );
@@ -1016,7 +1374,14 @@ fn gen_datetime(out: &mut String, g: &Graph, c: &mut Counts, f: &mut Faults) {
         writeln!(out, "    // {dt}").unwrap();
         writeln!(
             out,
-            "    let dt{i} = datetime_from_components({year}, {month}, {day}, {hour}, {minute}, {second}, 0);"
+            "    let dt{i} = datetime_from_components({}, {}, {}, {}, {}, {}, {});",
+            input(year),
+            input(month),
+            input(day),
+            input(hour),
+            input(minute),
+            input(second),
+            input(0)
         )
         .unwrap();
         for (builtin, nfn, declared) in checks {
@@ -1052,92 +1417,149 @@ fn gen_datetime(out: &mut String, g: &Graph, c: &mut Counts, f: &mut Faults) {
     writeln!(out).unwrap();
 }
 
-/// Build the complete Noir test file, corrupting the sites `mode` selects.
-fn generate_noir_file(mode: &FaultMode) -> (String, Counts) {
+/// The generated Noir test file.
+struct Generated {
+    src: String,
+    /// Live assertions in it.
+    assertions: usize,
+}
+
+/// Build the complete Noir test file, with one wrong expected value per test function if
+/// `inject_fault` is set.
+fn generate_noir_file(inject_fault: bool) -> Generated {
     let g = oracle_graph();
-    let mut out = String::with_capacity(64 * 1024);
+    let mut out = String::with_capacity(128 * 1024);
     let mut counts = Counts::default();
     let mut faults = Faults::default();
 
-    header(&mut out, mode);
+    header(&mut out, inject_fault);
     gen_string_length(&mut out, &g, &mut counts, &mut faults);
     gen_string_predicates(&mut out, &g, &mut counts, &mut faults);
     gen_substring(&mut out, &g, &mut counts, &mut faults);
     gen_substring_multibyte(&mut out, &g, &mut counts, &mut faults);
+    gen_substring_unit(&mut out, &mut counts, &mut faults);
     gen_divide(&mut out, &g, &mut counts, &mut faults);
     gen_round(&mut out, &g, &mut counts, &mut faults);
     gen_mixed_compare(&mut out, &g, &mut counts, &mut faults);
     gen_cast(&mut out, &g, &mut counts, &mut faults);
     gen_datetime(&mut out, &g, &mut counts, &mut faults);
+    gen_min_max(&mut out, &g, &mut counts, &mut faults);
+    gen_duration_ratio(&mut out, &g, &mut counts, &mut faults);
 
-    writeln!(
-        out,
-        "// Coverage: {} live assertions (0 commented out).",
-        counts.assertions
-    )
-    .unwrap();
+    writeln!(out, "// Coverage: {} live assertions (0 commented out).", counts.assertions).unwrap();
 
     // noirc rejects non-ASCII inside comments (but not inside string literals), so the
     // comment prose is transliterated before the file is handed to nargo. Runs BEFORE
     // fault injection so the site match below is against the final text.
-    out = asciify_comments(&out);
+    let mut src = asciify_comments(&out);
 
     // EVERY generated `#[test]` must have offered a site, or the self-test would silently
     // stop covering a whole section — exactly the vacuity it exists to rule out.
-    let emitted = emitted_test_fns(&out);
-    for name in &emitted {
-        assert!(
-            faults.sites.iter().any(|s| &s.test_fn == name),
-            "generated test `{name}` offered no fault site: it could never be proved non-vacuous"
-        );
-    }
-    assert_eq!(
-        faults.sites.len(),
-        emitted.len(),
-        "a fault site was registered for a test function that is not in the generated file"
-    );
+    let sites: Vec<&str> = faults.sites.iter().map(|s| s.test_fn.as_str()).collect();
+    assert_eq!(sites, emitted_test_fns(&src), "every generated test needs exactly one fault site");
 
-    let selected: Vec<&FaultSite> = match mode {
-        FaultMode::None => Vec::new(),
-        FaultMode::All => faults.sites.iter().collect(),
-        // An unknown name is a hard error, never an uncorrupted file: the driver script
-        // reads `nargo test` PASSING as "this test function is vacuous", so silently
-        // injecting nothing would report the wrong verdict from the wrong evidence.
-        FaultMode::Only(name) => {
-            let site = faults.sites.iter().find(|s| &s.test_fn == name).unwrap_or_else(|| {
-                let known: Vec<&str> = faults.sites.iter().map(|s| s.test_fn.as_str()).collect();
-                panic!("no fault site for test `{}` — known sites: {}", name, known.join(", "))
-            });
-            vec![site]
+    for site in &faults.sites {
+        let found = src.lines().filter(|l| *l == site.original).count();
+        assert_eq!(found, 1, "the fault site for {} is not a unique line", site.test_fn);
+        if inject_fault {
+            src = src.replacen(&format!("{}\n", site.original), &format!("{}\n", site.faulty), 1);
         }
-    };
-
-    for site in selected {
-        assert_eq!(
-            out.matches(&site.original).count(),
-            1,
-            "fault site for {} is not a unique line; injection would corrupt the wrong row",
-            site.test_fn
-        );
-        out = out.replacen(&site.original, &site.faulty, 1);
-        eprintln!(
-            "inject-fault: corrupted one expected value in {}\n  was: {}\n  now: {}",
-            site.test_fn,
-            site.original.trim(),
-            site.faulty.trim()
-        );
     }
 
-    (out, counts)
+    Generated { src, assertions: counts.assertions }
 }
 
-/// The generated `#[test]`s that carry a fault site, in file order — the list the driver
-/// script loops over. Taking it from the generator (rather than hard-coding it in the
-/// script) means a renamed or dropped section changes the loop instead of quietly
-/// shrinking the set of test functions the self-test proves anything about.
-fn fault_site_names() -> Vec<String> {
-    let (src, _) = generate_noir_file(&FaultMode::None);
-    emitted_test_fns(&src)
+// ---------------------------------------------------------------------------
+// Checks on what nargo and noir_XPath give back
+// ---------------------------------------------------------------------------
+
+/// Judge `nargo test --format json` over the file that `--inject-fault` wrote: EVERY test
+/// function has to fail, and at its corrupted value.
+///
+/// The exit status of that run says only that some test failed, so sections that can no
+/// longer fail would hide behind one that still can. The JSON events name each test and
+/// carry the message of the assertion that failed. A test that fails at its corrupted
+/// value, and passed in the clean run just before, is wired to the circuit.
+fn check_fault_run(log: &str, tests: &[String]) -> Result<(), String> {
+    let mut verdicts: Vec<(String, String, String)> = Vec::new();
+    for line in log.lines().filter(|l| l.starts_with('{')) {
+        let event: serde_json::Value =
+            serde_json::from_str(line).map_err(|e| format!("not a JSON event: {line}: {e}"))?;
+        let text = |key: &str| event[key].as_str().unwrap_or_default().to_string();
+        if text("type") == "test" && text("event") != "started" {
+            verdicts.push((text("name"), text("event"), text("stdout")));
+        }
+    }
+
+    let mut problems = String::new();
+    for test in tests {
+        let found: Vec<_> = verdicts.iter().filter(|(name, ..)| name == test).collect();
+        let problem = match found.as_slice() {
+            [(_, event, stdout)] if event == "failed" && stdout.contains(FAULT_MESSAGE) => continue,
+            [(_, event, stdout)] if event == "failed" => {
+                format!("failed, but not at its corrupted value: {stdout}")
+            }
+            [(_, event, _)] => format!("ended with `{event}` although its expected value is wrong"),
+            other => format!("has {} results, wanted one", other.len()),
+        };
+        writeln!(problems, "{test}: {problem}").unwrap();
+    }
+    if verdicts.len() != tests.len() {
+        writeln!(problems, "{} tests ran, {} were generated", verdicts.len(), tests.len()).unwrap();
+    }
+    if problems.is_empty() { Ok(()) } else { Err(problems) }
+}
+
+/// The generated tests as one Noir program, so that `nargo info` can size them. `#[fold]`
+/// keeps each a circuit of its own.
+fn as_program(src: &str) -> String {
+    let calls: String = emitted_test_fns(src).iter().map(|name| format!("    {name}();\n")).collect();
+    format!("{}\nfn main() {{\n{calls}}}\n", src.replace("#[test]\n", "#[fold]\n"))
+}
+
+/// Judge `nargo info --json` over the program that `--circuit` wrote. An assertion that the
+/// compiler can't decide by itself costs at least one opcode, so a test with fewer opcodes
+/// than assertions is, at least partly, not a comparison with a circuit.
+fn check_circuit(log: &str, tests: &[(String, Vec<String>)]) -> Result<(), String> {
+    let info: serde_json::Value = serde_json::from_str(log).map_err(|e| format!("not JSON: {e}"))?;
+    let functions = info["programs"][0]["functions"].as_array().ok_or("no functions in the output")?;
+    let mut problems = String::new();
+    for (name, assertions) in tests {
+        let opcodes = functions.iter().find(|f| f["name"] == **name).and_then(|f| f["opcodes"].as_u64());
+        if opcodes.is_none_or(|n| n < assertions.len() as u64) {
+            let found = opcodes.map_or("no circuit".to_string(), |n| format!("{n} opcodes"));
+            writeln!(problems, "{name}: {found} for {} assertions", assertions.len()).unwrap();
+        }
+    }
+    if problems.is_empty() { Ok(()) } else { Err(problems) }
+}
+
+/// The substring functions of `noir_XPath` that this harness knows, all positional in
+/// bytes or without positions.
+const KNOWN_SUBSTRING_EXPORTS: &[&str] = &["substring", "substring_after", "substring_before"];
+
+/// Substring functions that `noir_XPath`'s `lib.nr` exports and this harness does not know
+/// (#5347). One that counts codepoints makes [`codepoint_window_to_byte_window`] dead
+/// weight, and the multibyte rows should call it directly. Its name can't be known in
+/// advance, so any new one is reported.
+fn new_substring_exports(lib_nr: &str) -> Result<Vec<String>, String> {
+    let code: String = lib_nr.lines().map(|l| l.split("//").next().unwrap_or_default()).collect::<Vec<_>>().join(" ");
+    let exported: Vec<&str> = code
+        .split(';')
+        .filter_map(|item| item.split_once("pub use "))
+        .flat_map(|(_, list)| list.split(|ch: char| !(ch.is_alphanumeric() || ch == '_')))
+        .filter(|name| name.contains("substring") && !name.starts_with("stub_"))
+        .collect();
+    for known in KNOWN_SUBSTRING_EXPORTS {
+        if !exported.contains(known) {
+            return Err(format!("`{known}` is not exported, so this is not the list of exports"));
+        }
+    }
+    Ok(exported
+        .into_iter()
+        .filter(|name| !KNOWN_SUBSTRING_EXPORTS.contains(name))
+        .map(str::to_string)
+        .collect())
 }
 
 // ---------------------------------------------------------------------------
@@ -1145,63 +1567,52 @@ fn fault_site_names() -> Vec<String> {
 // ---------------------------------------------------------------------------
 
 const USAGE: &str = "usage: sparq-xpath-differential (--output PATH | --inject-fault PATH \
-                     | --inject-fault-in TEST_FN PATH | --list-fault-sites)";
+                     | --check-fault-run LOG | --circuit PATH | --check-circuit LOG \
+                     | --check-exports LIB_NR)";
 
 fn main() {
-    let args: Vec<String> = std::env::args().collect();
-    let mut path: Option<String> = None;
-    let mut mode = FaultMode::None;
-
-    let mut i = 1;
-    while i < args.len() {
-        match args[i].as_str() {
-            "--output" | "-o" => {
-                i += 1;
-                path = Some(args.get(i).expect("--output needs a PATH").clone());
-            }
-            "--inject-fault" => {
-                i += 1;
-                mode = FaultMode::All;
-                path = Some(args.get(i).expect("--inject-fault needs a PATH").clone());
-            }
-            "--inject-fault-in" => {
-                i += 1;
-                let name = args.get(i).expect("--inject-fault-in needs TEST_FN PATH").clone();
-                mode = FaultMode::Only(name);
-                i += 1;
-                path = Some(args.get(i).expect("--inject-fault-in needs TEST_FN PATH").clone());
-            }
-            // The driver script's loop bound: printed to stdout, one name per line, so the
-            // per-test-function self-test covers exactly what the generator emitted.
-            "--list-fault-sites" => {
-                for name in fault_site_names() {
-                    println!("{}", name);
-                }
-                return;
-            }
-            other => {
-                eprintln!("unknown argument: {other}");
-                eprintln!("{}", USAGE);
-                std::process::exit(2);
-            }
-        }
-        i += 1;
-    }
-
-    let path = path.unwrap_or_else(|| {
-        eprintln!("{}", USAGE);
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let [mode, path] = args.as_slice() else {
+        eprintln!("{USAGE}");
         std::process::exit(2);
-    });
+    };
+    let read = || std::fs::read_to_string(path).unwrap_or_else(|e| panic!("read {path}: {e}"));
 
-    let (content, counts) = generate_noir_file(&mode);
-    if let Some(parent) = std::path::Path::new(&path).parent() {
-        std::fs::create_dir_all(parent).expect("create output directory");
-    }
-    std::fs::write(&path, &content).unwrap_or_else(|e| panic!("write {path}: {e}"));
-    eprintln!(
-        "wrote {path}: {} live assertions",
-        counts.assertions
-    );
+    let failure = match mode.as_str() {
+        "--output" | "--inject-fault" | "--circuit" => {
+            let mut generated = generate_noir_file(mode == "--inject-fault");
+            if mode == "--circuit" {
+                generated.src = as_program(&generated.src);
+            }
+            if let Some(parent) = std::path::Path::new(path).parent() {
+                std::fs::create_dir_all(parent).expect("create output directory");
+            }
+            std::fs::write(path, &generated.src).unwrap_or_else(|e| panic!("write {path}: {e}"));
+            eprintln!("wrote {path}: {} live assertions", generated.assertions);
+            return;
+        }
+        "--check-fault-run" => match check_fault_run(&read(), &emitted_test_fns(&generate_noir_file(true).src)) {
+            Ok(()) => return,
+            Err(problems) => format!("the fault run does not prove every test function:\n{problems}"),
+        },
+        "--check-circuit" => match check_circuit(&read(), &live_assertions_by_test(&generate_noir_file(false).src)) {
+            Ok(()) => return,
+            Err(problems) => format!("the compiler decided these tests without a circuit:\n{problems}"),
+        },
+        "--check-exports" => match new_substring_exports(&read()) {
+            Ok(new) if new.is_empty() => return,
+            Ok(new) => format!(
+                "noir_XPath exports new substring functions: {}. If one counts codepoints, call it \
+                 from differential_oracle_substring_multibyte and drop the conversion \
+                 (codepoint_window_to_byte_window). If not, add it to KNOWN_SUBSTRING_EXPORTS.",
+                new.join(", ")
+            ),
+            Err(problem) => format!("can't read the exports in {path}: {problem}"),
+        },
+        other => format!("unknown argument: {other}\n{USAGE}"),
+    };
+    eprintln!("ERROR: {failure}");
+    std::process::exit(1);
 }
 
 // ---------------------------------------------------------------------------
@@ -1375,7 +1786,7 @@ mod tests {
     /// edge it advertises as fixed would go undetected. This test is that guard.
     #[test]
     fn fixed_edges_reach_the_circuit_as_live_assertions() {
-        let (src, _) = generate_noir_file(&FaultMode::None);
+        let src = generate_noir_file(false).src;
 
         // No assertion may be emitted commented out, in any section.
         let smothered: Vec<&str> =
@@ -1407,7 +1818,7 @@ mod tests {
         assert!(ROUND_CORPUS.contains(&"-0.5"), "the round corpus must keep the -0.5 case");
         require(&format!(
             "assert(round_double(XsdDouble::from_bits({})).to_bits() == {});",
-            hex64((-0.5f64).to_bits()),
+            input(hex64((-0.5f64).to_bits())),
             hex64((-0.0f64).to_bits())
         ));
     }
@@ -1468,8 +1879,30 @@ mod tests {
         );
         // A non-exact quotient (sq-3x7dl.4).
         assert!(DIVIDE_CORPUS.iter().any(|&(a, b)| a % b != 0));
-        // Every mixed-comparison integer is out of i8 range (sq-3x7dl.5).
-        assert!(MIXED_CORPUS.iter().all(|&(n, _)| !(-128..=127).contains(&n)));
+        // Mixed comparisons (sq-3x7dl.5): an integer that 8 bits would change, NaN, both
+        // zeros and both infinities, against each type.
+        let mixed = [INT_DOUBLE_CORPUS, INT_FLOAT_CORPUS, FLOAT_DOUBLE_CORPUS];
+        for corpus in mixed {
+            let has = |lex: &str| corpus.iter().any(|&(a, b)| a.lexical() == lex || b.lexical() == lex);
+            for lex in ["NaN", "0", "-0", "INF", "-INF"] {
+                assert!(has(lex), "no {lex} against {}", corpus[0].1.kind());
+            }
+        }
+        for corpus in &mixed[..2] {
+            assert!(corpus.iter().any(|&(a, _)| matches!(a, Int(n) if i64::from(n as i8) != n)));
+        }
+        // An integer that ends at another float if it is rounded to a double first.
+        assert!(INT_FLOAT_CORPUS
+            .iter()
+            .any(|&(a, _)| matches!(a, Int(n) if n as f32 != (n as f64) as f32)));
+        // MIN and MAX (sq-3x7dl.8): the empty group, and groups on one side of zero.
+        assert!(MIN_MAX_CORPUS.iter().any(|group| group.is_empty()));
+        assert!(MIN_MAX_CORPUS.iter().any(|group| group.iter().min() > Some(&0)));
+        assert!(MIN_MAX_CORPUS.iter().any(|group| !group.is_empty() && group.iter().max() < Some(&0)));
+        // Ratios of durations that are not integers (sq-3x7dl.9).
+        for corpus in [DAY_TIME_RATIO_CORPUS, YEAR_MONTH_RATIO_CORPUS] {
+            assert!(corpus.iter().any(|&(_, a, _, b)| a % b != 0));
+        }
         // A pre-1970 dateTime (sq-3x7dl.7).
         assert!(DATETIME_CORPUS.iter().any(|&(_, y, ..)| y < 1970));
     }
@@ -1478,9 +1911,7 @@ mod tests {
     /// golden file's drift guard depends on this.
     #[test]
     fn generation_is_deterministic() {
-        let (a, _) = generate_noir_file(&FaultMode::None);
-        let (b, _) = generate_noir_file(&FaultMode::None);
-        assert_eq!(a, b);
+        assert_eq!(generate_noir_file(false).src, generate_noir_file(false).src);
     }
 
     /// noirc hard-errors on a non-ASCII byte inside a comment, so the generated file's
@@ -1489,19 +1920,15 @@ mod tests {
     /// because a violation only shows up in the (toolchain-gated) `nargo` leg otherwise.
     #[test]
     fn generated_comments_are_ascii_but_literals_keep_their_multibyte() {
-        for mode in [
-            FaultMode::None,
-            FaultMode::All,
-            FaultMode::Only("differential_oracle_substring".to_string()),
-        ] {
-            let (src, _) = generate_noir_file(&mode);
+        for inject_fault in [false, true] {
+            let src = generate_noir_file(inject_fault).src;
             for line in src.lines() {
                 if line.trim_start().starts_with("//") {
                     assert!(line.is_ascii(), "noirc rejects this comment: {}", line);
                 }
             }
             assert!(
-                src.contains("= \"\u{65e5}\u{672c}\u{8a9e}"),
+                src.contains("(\"\u{65e5}\u{672c}\u{8a9e}"),
                 "the multibyte corpus literal was mangled by the comment pass"
             );
         }
@@ -1511,145 +1938,185 @@ mod tests {
         assert_eq!(ascii_comment("// STRLEN(\"\u{e9}\")"), "// STRLEN(\"\\u{e9}\")");
     }
 
-    /// `--inject-fault` must change exactly one LIVE assertion in EVERY generated
-    /// `#[test]`, and never a commented-out one — i.e. every test function has a fault
-    /// site, so [`fault_site_names`] can hand the driver script a variant for each.
-    ///
-    /// This test is about the fault SITES, not about the non-vacuity claim: a corrupted
-    /// assertion is only textual evidence that the line changed, not that the change
-    /// reaches the circuit. The per-function claim is discharged by the script's
-    /// per-variant runs, whose isolation is pinned here by
-    /// [`inject_fault_in_corrupts_only_the_named_test`].
+    /// `--inject-fault` corrupts exactly one live assertion in every generated test and
+    /// changes nothing else, so a failure at that value is about that test.
     #[test]
     fn inject_fault_corrupts_one_live_assertion_in_every_generated_test() {
-        let (clean, counts) = generate_noir_file(&FaultMode::None);
-        let (faulty, _) = generate_noir_file(&FaultMode::All);
-        assert_ne!(clean, faulty);
-        assert!(counts.assertions > 100, "corpus shrank unexpectedly: {}", counts.assertions);
+        let clean = generate_noir_file(false);
+        let faulty = generate_noir_file(true);
+        let (a, b) = (live_assertions_by_test(&clean.src), live_assertions_by_test(&faulty.src));
+        assert_eq!(a.len(), 18, "the generated file must still carry 18 test functions");
+        assert_eq!(a.iter().map(|(_, l)| l.len()).sum::<usize>(), clean.assertions);
 
-        // Compare only LIVE assertions, grouped by test function: the fault-injected
-        // header carries two extra warning lines, so a positional whole-file diff would
-        // report every line.
-        let (a, b) = (live_assertions_by_test(&clean), live_assertions_by_test(&faulty));
-        assert_eq!(a.len(), 11, "the generated file must still carry 11 test functions");
-        assert_eq!(
-            a.iter().map(|(_, l)| l.len()).sum::<usize>(),
-            counts.assertions,
-            "every live assertion must be countable"
-        );
-        assert_eq!(
-            a.iter().map(|(n, _)| n).collect::<Vec<_>>(),
-            b.iter().map(|(n, _)| n).collect::<Vec<_>>(),
-            "fault injection must not add, drop or reorder a test function"
-        );
-
-        for ((name, before), (_, after)) in a.iter().zip(b.iter()) {
-            assert_eq!(
-                before.len(),
-                after.len(),
-                "fault injection must not add or drop an assertion in {name}"
-            );
-            let differing = before.iter().zip(after.iter()).filter(|(x, y)| x != y).count();
-            assert_eq!(differing, 1, "expected exactly one corrupted assertion in {name}");
+        for ((name, before), (faulty_name, after)) in a.iter().zip(&b) {
+            assert_eq!(name, faulty_name);
+            assert_eq!(before.len(), after.len(), "an assertion was added or dropped in {name}");
+            let changed: Vec<_> = after.iter().filter(|line| !before.contains(line)).collect();
+            assert_eq!(changed.len(), 1, "wanted one corrupted assertion in {name}: {changed:?}");
+            assert!(changed[0].contains(FAULT_MESSAGE));
         }
+        assert_eq!(b.len(), 18);
+        assert_eq!(clean.src.matches(FAULT_MESSAGE).count(), 0);
     }
 
-    /// No fault may be hidden in a comment: a corrupted comment cannot fail `nargo test`,
-    /// so the self-test would go green on the fault run and be read as "the harness is
-    /// vacuous" — the wrong verdict, from the wrong evidence.
+    /// A circuit whose inputs are literals has no constraints: the compiler works out the
+    /// answer. So every argument of a call has to come from `input` or from a variable.
     #[test]
-    fn every_fault_site_is_a_live_assertion() {
-        let (faulty, _) = generate_noir_file(&FaultMode::All);
-        let live: Vec<String> =
-            live_assertions_by_test(&faulty).into_iter().flat_map(|(_, l)| l).collect();
-        let (g, mut counts, mut faults) = (oracle_graph(), Counts::default(), Faults::default());
-        let mut sink = String::new();
-        gen_string_length(&mut sink, &g, &mut counts, &mut faults);
-        gen_string_predicates(&mut sink, &g, &mut counts, &mut faults);
-        gen_substring(&mut sink, &g, &mut counts, &mut faults);
-        gen_substring_multibyte(&mut sink, &g, &mut counts, &mut faults);
-        gen_divide(&mut sink, &g, &mut counts, &mut faults);
-        gen_round(&mut sink, &g, &mut counts, &mut faults);
-        gen_mixed_compare(&mut sink, &g, &mut counts, &mut faults);
-        gen_cast(&mut sink, &g, &mut counts, &mut faults);
-        gen_datetime(&mut sink, &g, &mut counts, &mut faults);
-
-        assert_eq!(faults.sites.len(), 11, "one fault site per generated test function");
-        for site in &faults.sites {
-            assert!(
-                site.original.trim_start().starts_with("assert("),
-                "fault site for {} is not an assertion: {}",
-                site.test_fn,
-                site.original
-            );
-            assert!(
-                live.contains(&site.faulty.trim().to_string()),
-                "the corrupted line for {} never reached the generated file",
-                site.test_fn
-            );
+    fn every_value_reaches_the_circuit_as_a_hidden_input() {
+        /// `line` without its `input(...)` groups and its `::<...>` sizes.
+        fn without_inputs(line: &str) -> String {
+            let mut rest = line.to_string();
+            while let Some(start) = rest.find("::<") {
+                let end = start + rest[start..].find('>').unwrap();
+                rest.replace_range(start..=end, "");
+            }
+            while let Some(start) = rest.find("input(") {
+                let (mut depth, mut end) = (0usize, start);
+                for (at, ch) in rest[start..].char_indices() {
+                    depth = match ch {
+                        '(' => depth + 1,
+                        ')' => depth - 1,
+                        _ => depth,
+                    };
+                    if ch == ')' && depth == 0 {
+                        end = start + at;
+                        break;
+                    }
+                }
+                rest.replace_range(start..=end, "_");
+            }
+            rest
         }
+        let literal = |ch: char| ch.is_ascii_digit() || matches!(ch, '-' | '"' | '[');
+
+        let src = generate_noir_file(false).src;
+        let mut calls = 0;
+        for line in src.lines().map(str::trim).filter(|l| l.starts_with("let ") || l.starts_with("assert(")) {
+            let bare = without_inputs(line);
+            // The expected value stands behind the comparison and stays a literal.
+            let call = bare.split(" == ").next().unwrap();
+            let call = call.split_once(" = ").map_or(call, |(_, value)| value);
+            assert!(!call.starts_with(literal), "a literal reaches the circuit: {line}");
+            for before in ["(", ", "] {
+                for (at, _) in call.match_indices(before) {
+                    let argument = &call[at + before.len()..];
+                    assert!(!argument.starts_with(literal), "a literal reaches the circuit: {line}");
+                }
+            }
+            calls += 1;
+        }
+        assert!(calls > 900, "only {calls} lines checked");
     }
 
-    /// `--list-fault-sites` is the driver script's loop bound, so it must name EVERY
-    /// generated `#[test]`. A name missing here is a test function the script would never
-    /// build a variant for — it would run green forever with nothing proving it can go red.
-    #[test]
-    fn fault_site_names_lists_every_generated_test() {
-        let (clean, _) = generate_noir_file(&FaultMode::None);
-        let names = fault_site_names();
-        assert!(!names.is_empty(), "an empty list makes the self-test loop a no-op");
-        assert_eq!(names, emitted_test_fns(&clean), "the loop bound must be the emitted tests");
+    /// What nargo prints for a test that ended with `event`.
+    fn event(name: &str, event: &str, stdout: &str) -> String {
+        let started = serde_json::json!({"type": "test", "event": "started", "name": name});
+        let ended = serde_json::json!({"type": "test", "event": event, "name": name, "stdout": stdout});
+        format!("{started}\n{ended}\n")
     }
 
-    /// `--inject-fault-in NAME` must corrupt exactly one live assertion, inside NAME, and
-    /// leave every other test function byte-identical to the oracle file.
-    ///
-    /// That isolation is what makes the script's per-variant run a proof about NAME: the
-    /// oracle file has just run green, the variant differs from it in one expected value
-    /// inside NAME, so a failing `nargo test` on the variant can only be NAME failing. An
-    /// all-faults run cannot support that step — its nonzero exit says only that SOME test
-    /// failed, which nine vacuous sections would satisfy just as well as ten live ones.
+    /// The fault run counts only if every test failed, and at its corrupted value.
     #[test]
-    fn inject_fault_in_corrupts_only_the_named_test() {
-        let (clean, _) = generate_noir_file(&FaultMode::None);
-        let baseline = live_assertions_by_test(&clean);
-        let names = fault_site_names();
+    fn check_fault_run_wants_every_test_to_fail_at_its_fault() {
+        let names = emitted_test_fns(&generate_noir_file(false).src);
+        let failure = format!("Assertion failed: {FAULT_MESSAGE}");
+        let run = |change: &dyn Fn(&str) -> Option<String>| {
+            let log: String = names
+                .iter()
+                .map(|name| change(name).unwrap_or_else(|| event(name, "failed", &failure)))
+                .collect();
+            check_fault_run(&format!("{{\"type\":\"suite\",\"event\":\"started\"}}\n{log}"), &names)
+        };
+        assert_eq!(run(&|_| None), Ok(()));
 
-        for name in &names {
-            let (variant, _) = generate_noir_file(&FaultMode::Only(name.clone()));
-            let after = live_assertions_by_test(&variant);
-            assert_eq!(
-                baseline.iter().map(|(n, _)| n).collect::<Vec<_>>(),
-                after.iter().map(|(n, _)| n).collect::<Vec<_>>(),
-                "injecting into {} changed the set of test functions",
-                name
-            );
-
-            for ((fn_name, before), (_, now)) in baseline.iter().zip(after.iter()) {
-                assert_eq!(
-                    before.len(),
-                    now.len(),
-                    "injecting into {} added or dropped an assertion in {}",
-                    name,
-                    fn_name
-                );
-                let differing = before.iter().zip(now.iter()).filter(|(x, y)| x != y).count();
-                let expected = usize::from(fn_name == name);
-                assert_eq!(
-                    differing, expected,
-                    "injecting into {} changed {} assertions in {}",
-                    name, differing, fn_name
-                );
+        for victim in &names {
+            for (what, log) in [
+                ("ended with `ok`", event(victim, "ok", "")),
+                ("not at its corrupted value", event(victim, "failed", "Failed constraint")),
+                ("has 0 results", String::new()),
+                ("has 2 results", event(victim, "failed", &failure).repeat(2)),
+            ] {
+                let problems = run(&|name| (name == victim).then(|| log.clone())).unwrap_err();
+                assert!(problems.starts_with(&format!("{victim}: ")), "{problems}");
+                assert!(problems.contains(what), "{problems}");
             }
         }
+        // A compile error leaves no events, and a test this file does not know is no proof.
+        assert!(check_fault_run("error: Aborting due to 1 previous error", &names).is_err());
+        let unknown = run(&|name| {
+            (name == names[0]).then(|| event(name, "failed", &failure) + &event("other", "failed", &failure))
+        });
+        assert_eq!(unknown, Err("19 tests ran, 18 were generated\n".to_string()));
     }
 
-    /// A name the generator does not emit must be a hard error, never a silently clean
-    /// file: the script reads a PASSING `nargo test` on a variant as "that test function
-    /// is vacuous", so an uncorrupted variant would report a false failure of the harness.
+    /// A test counts as a circuit only if the compiler left something to check for each of
+    /// its assertions.
     #[test]
-    #[should_panic(expected = "no fault site for test")]
-    fn inject_fault_in_rejects_an_unknown_test() {
-        generate_noir_file(&FaultMode::Only("differential_oracle_not_a_test".to_string()));
+    fn check_circuit_wants_constraints_in_every_test() {
+        let tests = live_assertions_by_test(&generate_noir_file(false).src);
+        let info = |change: Option<(&str, Option<usize>)>| {
+            let functions: Vec<_> = tests
+                .iter()
+                .filter_map(|(name, assertions)| {
+                    let opcodes = match change {
+                        Some((victim, opcodes)) if victim == name => opcodes?,
+                        _ => assertions.len(),
+                    };
+                    Some(serde_json::json!({"name": name, "opcodes": opcodes}))
+                })
+                .collect();
+            check_circuit(&serde_json::json!({"programs": [{"functions": functions}]}).to_string(), &tests)
+        };
+        assert_eq!(info(None), Ok(()));
+        for (name, assertions) in &tests {
+            for opcodes in [None, Some(0), Some(assertions.len() - 1)] {
+                let problems = info(Some((name, opcodes))).unwrap_err();
+                assert!(problems.starts_with(&format!("{name}: ")), "{problems}");
+                assert_eq!(problems.lines().count(), 1, "{problems}");
+            }
+        }
+        assert!(check_circuit("", &tests).is_err());
+        assert!(check_circuit("{\"programs\":[]}", &tests).is_err());
+    }
+
+    /// The program for `nargo info` calls every test, each as a circuit of its own.
+    #[test]
+    fn the_program_calls_every_generated_test() {
+        let src = generate_noir_file(false).src;
+        let program = as_program(&src);
+        assert!(!program.contains("#[test]"));
+        let names = emitted_test_fns(&src);
+        assert_eq!(program.matches("#[fold]\nfn ").count(), names.len());
+        let main = program.split_once("fn main() {\n").expect("a main function").1;
+        for name in names {
+            assert!(main.contains(&format!("    {name}();\n")), "main does not call {name}");
+        }
+    }
+
+    /// #5347: a substring function that this harness does not know has to be looked at.
+    #[test]
+    fn a_new_substring_function_is_reported() {
+        let known = "// a substring_comment;\npub use string::{\n    starts_with, substring,\n    \
+                     substring_after, substring_before,\n};\npub use stubs::{stub_fnsubstring};\n";
+        assert_eq!(new_substring_exports(known), Ok(vec![]));
+        let new = known.replace("substring,\n", "substring, substring_codepoints, // new\n");
+        assert_eq!(new_substring_exports(&new), Ok(vec!["substring_codepoints".to_string()]));
+        let elsewhere = format!("{known}pub use utf8::codepoint_substring;\n");
+        assert_eq!(new_substring_exports(&elsewhere), Ok(vec!["codepoint_substring".to_string()]));
+        // Not the file with the exports, or not in a form this can read.
+        assert!(new_substring_exports("").is_err());
+        assert!(new_substring_exports(&known.replace("substring_after, ", "")).is_err());
+    }
+
+    /// The duration rows divide two lengths because the engine can't divide two durations.
+    /// The day it can, this test fails: then ask it for the ratio itself.
+    #[test]
+    fn the_engine_has_no_arithmetic_on_durations() {
+        let g = oracle_graph();
+        for (kind, a, b) in [("dayTime", "PT1H", "PT40M"), ("yearMonth", "P3Y", "P2Y")] {
+            let literal = |lex: &str| format!("\"{lex}\"^^xsd:{kind}Duration");
+            assert_eq!(oracle_term(&g, &literal(a)), Some(literal(a).replace("xsd:", &format!("<{XSD}")) + ">"));
+            assert_eq!(oracle_term(&g, &format!("{} / {}", literal(a), literal(b))), None);
+        }
     }
 }

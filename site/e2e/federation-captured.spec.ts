@@ -2,7 +2,6 @@
 import { expect, test } from "./support/fixtures";
 import { checkPhone, openFederation, steps } from "./support/federation";
 
-test.use({ serviceWorkers: "block" });
 
 test("the demo shows the captured output and says so", async ({ page }) => {
   const demo = await openFederation(page, "captured");
