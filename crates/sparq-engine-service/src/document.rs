@@ -20,7 +20,7 @@ pub enum DocumentError {
     TooLarge(String),
     /// The time that the caller allows is over.
     TimedOut(String),
-    /// No answer, an HTTP error, or a document that is not RDF.
+    /// No answer, an HTTP status other than 200 or 203, or a document that is not RDF.
     Failed(String),
 }
 
@@ -131,6 +131,14 @@ impl DocumentClient {
         let request = request.config().timeout_global(Some(timeout)).build();
         let asked = request.uri_ref().map(ToString::to_string);
         let mut response = request.call().map_err(failed)?;
+        // Other answers have a part of the document, or something else (RFC 9110 §15.3). 203 is
+        // for a document that a proxy changed.
+        let status = response.status();
+        if !matches!(status.as_u16(), 200 | 203) {
+            return Err(DocumentError::Failed(format!(
+                "LOAD <{address}>: the answer {status} is not the document"
+            )));
+        }
         let content_type = response.headers().get("content-type");
         let content_type = content_type.and_then(|value| Some(value.to_str().ok()?.to_owned()));
         let moved_to =

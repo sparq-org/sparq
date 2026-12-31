@@ -56,6 +56,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   for queries. Before, the engine and the server refused such an update. The label may also stand
   before a later operation of the request. In Rust, `update_with_budget` takes the rules without a
   label, and `parse_update` and `QueryBudget::with_versions` serve callers with their own parser.
+  `derive_update` of `sparq-prov` and `prebound_update_changes` of `sparq-shacl` follow it too.
   Rendered templates now keep their `VERSION` (#8252).
 - **`=` between values of different kinds is false in SPARQL 1.2.** After `VERSION "1.2"`,
   `1 = "a"` is false and no longer an error, so `FILTER(?x != 1)` and `NOT IN` keep strings, dates
@@ -125,8 +126,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   document that has named graphs is now an error. Before, the triples of all its graphs went to one
   graph (#8158).
 - **Large updates in place are much faster.** A big `LOAD`, `INSERT` or `DELETE` now takes time in
-  proportion to its size, also when it writes many graphs, and no longer to the square of it
-  (#8165).
+  proportion to its size, and no longer to the square of it. In a store in memory that holds also
+  for many named graphs in one update. A store in a directory still looks at all its graphs when it
+  creates one (#8165).
 - **sparq-engine, sparq-server, sparq-mcp:** the triples of a `CONSTRUCT` or `DESCRIBE`
   now count against the row and byte limits. `--max-results`, `--max-query-rows` and
   `--max-query-bytes` can therefore refuse a graph result that passed before.

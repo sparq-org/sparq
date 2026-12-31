@@ -1071,17 +1071,19 @@ SPARQL Update `USING` identity behavior.
 
   - A TriG, N-Quads or JSON-LD document can have named graphs. `LOAD <doc>` adds each to the graph of
     the same name (one that a blank node names gets a new name). `LOAD <doc> INTO GRAPH <g>` is an
-    error for such a document, also if its default graph is empty.
+    error for such a document, also if its default graph is empty. A named graph without triples
+    (`<g> {}`) is not noticed: the parsers report triples only.
   - The entries and address checks are those of `SERVICE` below, for redirects too, but permission
     for one is none for the other. With `false` instead of `true`, every other host with a public
     address is allowed too.
-  - An update reads all its documents before its first operation, each one once. If one can't be read,
-    nothing changes, unless the operation is `LOAD SILENT`, which then loads nothing.
+  - An update reads all its HTTP documents before its first operation, each one once. If one can't be
+    read, nothing changes, unless the operation is `LOAD SILENT`, which then loads nothing. A `file://`
+    document is read when it is its turn, so an error there leaves what `update_in_place` did before.
   - `max_bytes` (64 MiB) and `timeout` (30 seconds, or less with the deadline of the `QueryBudget`)
     hold for all documents of an update together. The loaded triples count for `max_rows` and
     `max_bytes` of the budget.
-  - `Content-Type` decides the format, then the extension, and otherwise it is Turtle. RDF/XML and
-    JSON-LD need the features `rdfxml` and `jsonld` of `sparq-core`.
+  - `Content-Type` decides the format, then the extension (for `file://` only the extension), and
+    otherwise it is Turtle. RDF/XML and JSON-LD need the features `rdfxml` and `jsonld` of `sparq-core`.
   - If updates run one at a time, read before it is their turn: `policy.read_documents(sparql,
     &budget)?` gives `Some(documents)`, or `None` if the update names none, and
     `with_loaded_documents(&documents, || update_in_place(...))` fetches nothing.

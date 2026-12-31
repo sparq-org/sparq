@@ -265,6 +265,9 @@ pub fn derive_update(
 
 /// [`derive_update`] under a cooperative [`QueryBudget`] (bounds a `… WHERE` whose
 /// pattern blows up, exactly as a budgeted `SELECT` is bounded).
+///
+/// A `VERSION` announcement selects the rules of the evaluation. One that contradicts a rule
+/// set in `budget` is an error, and the graph stays as it was.
 pub fn derive_update_with_budget(
     graph: &mut Graph,
     sparql: &str,
@@ -272,9 +275,9 @@ pub fn derive_update_with_budget(
     budget: &QueryBudget,
 ) -> Result<UpdateDerivation, String> {
     let started = (config.clock)();
-    let update = sparq_engine::parse_update_rec2013(sparql)?;
+    let (update, budget) = sparq_engine::parse_update(sparql, budget)?;
     let effects =
-        sparq_engine::update_in_place_algebra_capturing(graph, &update, None, None, budget)?;
+        sparq_engine::update_in_place_algebra_capturing(graph, &update, None, None, &budget)?;
     let ended = (config.clock)();
 
     let kind = kind_label(&update.operations);
@@ -401,6 +404,42 @@ mod tests {
             let parsed = sparq_engine::parse_update_rec2013(&format!("{body}{tail}")).unwrap();
             assert_eq!(kind_label(&parsed.operations), label);
         }
+    }
+
+    /// The announcement selects the rules, and a budget that asks for others is an error
+    /// before anything changes.
+    #[test]
+    fn follows_the_version_of_the_request() {
+        use sparq_engine::EbvSemantics;
+        let run = |text: &str, ebv_semantics| {
+            let mut graph = g();
+            let budget = QueryBudget { ebv_semantics, ..QueryBudget::default() };
+            let result = derive_update_with_budget(&mut graph, text, cfg(), &budget);
+            (result.map(|d| d.inserted().len()), graph.len())
+        };
+        let (older, newer) = (Some(EbvSemantics::Rec2013), Some(EbvSemantics::Draft20260912));
+        // A malformed number is false by the older rules, and an error by the draft.
+        let insert = "INSERT { ?s <urn:p> 1 } WHERE { ?s <http://ex/age> ?a \
+                      FILTER(!'x'^^<http://www.w3.org/2001/XMLSchema#integer>) }";
+        let size = g().len();
+        for (version, budget, inserted) in [
+            ("", None, Some(2)),
+            ("", newer, Some(0)),
+            ("VERSION '1.1'", None, Some(2)),
+            ("VERSION '1.1'", older, Some(2)),
+            ("VERSION '1.1'", newer, None),
+            ("VERSION '1.2'", None, Some(0)),
+            ("VERSION '1.2'", newer, Some(0)),
+            ("VERSION '1.2'", older, None),
+            ("VERSION '9'", None, None),
+        ] {
+            let (found, left) = run(&format!("{version} {insert}"), budget);
+            assert_eq!(found.clone().ok(), inserted, "{version} {budget:?} {found:?}");
+            assert_eq!(left, size + inserted.unwrap_or(0), "{version} {budget:?}");
+        }
+        let (found, left) = run("VERSION '1.1' CLEAR DEFAULT", newer);
+        assert!(found.unwrap_err().contains("VERSION"));
+        assert_eq!(left, size);
     }
 
     #[test]

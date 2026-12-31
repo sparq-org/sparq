@@ -98,6 +98,27 @@ fn named_graphs_keep_their_names() {
     }
 }
 
+/// JSON-LD and RDF/XML need features of `sparq-core`. Without them the error names the format.
+#[test]
+fn the_extension_names_the_format() {
+    let json = r#"{"@id": "http://e/g", "@graph": [{"@id": "http://e/s", "http://e/p": "o"}]}"#;
+    let xml = r#"<rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#" xmlns="http://e/">
+        <rdf:Description rdf:about="http://e/s"><p>o</p></rdf:Description></rdf:RDF>"#;
+    for (extension, format, text, line) in [
+        ("jsonld", "jsonld", json, "<g> <s> <p> \"o\""),
+        ("rdf", "rdfxml", xml, "<s> <p> \"o\""),
+        ("OWL", "rdfxml", xml, "<s> <p> \"o\""),
+    ] {
+        let document = Document::new(extension, text);
+        let loaded = document.load("", &format!("LOAD <file://doc.{extension}>"));
+        match (Graph::load_dataset(text, format), loaded) {
+            (Ok(_), Ok(graph)) => assert!(lines(&graph).contains(&line.to_owned()), "{extension}"),
+            (Err(known), Err(error)) => assert!(error.ends_with(&known), "{error}"),
+            (parsed, loaded) => panic!("{extension}: {:?} {:?}", parsed.err(), loaded.err()),
+        }
+    }
+}
+
 #[test]
 fn blank_nodes_are_new_in_every_load() {
     let document = Document::new("trig", TRIG);

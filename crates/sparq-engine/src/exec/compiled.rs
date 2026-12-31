@@ -443,7 +443,9 @@ pub(super) fn eval_exists_inner(
         ..local.nested()
     };
     for (column, variable) in b.vars.iter().enumerate() {
-        if row[column] == NO_ID || inner_local.correlation.contains_key(variable) {
+        // The column of a blank node in a pattern is no part of the solution.
+        let known = is_witness_variable(variable) || inner_local.correlation.contains_key(variable);
+        if row[column] == NO_ID || known {
             continue;
         }
         // The copy lives as long as the inner vocabulary, which counts it.

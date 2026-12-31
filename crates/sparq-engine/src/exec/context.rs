@@ -122,12 +122,14 @@ pub(super) fn uses(p: &GraphPattern, v: &Variable, empty: bool) -> bool {
                     expr_has_var(e, v)
                 })
         }
-        G::Distinct { inner } | G::Reduced { inner } | G::Slice { inner, .. } => has(inner),
+        G::Reduced { inner } | G::Slice { inner, .. } => has(inner),
+        // Whether a row of an empty pattern has `v` decides which rows are the same here.
+        G::Distinct { inner } => uses(inner, v, true),
         G::Project { inner, variables } => variables.contains(v) && has(inner),
         G::Group { inner, variables, aggregates } => {
             aggregates.iter().any(|(output, _)| output == v)
                 || variables.contains(v)
-                    && (has(inner)
+                    && (uses(inner, v, true)
                         || aggregates.iter().any(|(_, a)| {
                             matches!(a, AggregateExpression::FunctionCall { expr, .. } if expr_has_var(expr, v))
                         }))
@@ -313,23 +315,32 @@ pub(super) fn minus(
     mut l: Bindings,
     right: &GraphPattern,
 ) -> Result<Bindings, String> {
-    let mut r = operand(graph, local, &l, right)?;
     let Some(context) = local.scope.as_deref().and_then(|scope| scope.context) else {
+        let r = operand(graph, local, &l, right)?;
         return Ok(minus_bindings(l, r));
     };
     // Both sides have the variables of the outer solution, except that a sub-SELECT alone
-    // between the braces only has those that it returns.
-    if is_select(right) {
-        let returned = in_scope_vars(right);
-        if !captured(local).take(context).any(|(v, _)| returned.contains(v)) {
-            return Ok(minus_bindings(l, r));
-        }
-    }
-    // A column that no pattern can name stands for them.
+    // between the braces only has those that it returns. A column that no pattern can name
+    // stands for them.
     let common = Variable::new_unchecked(" context");
+    let r = if is_select(right) && uses_capture(local, right) {
+        let r = select(graph, local, right, false)?;
+        budget::check_with_width(r.rows.len(), r.vars.len())?;
+        let mut r = restrict(graph, local, r);
+        let columns: Vec<_> = captured(local).take(context).filter_map(|(v, _)| r.col(v)).collect();
+        r.vars.push(common.clone());
+        for row in &mut r.rows {
+            let returned = columns.iter().any(|&c| row[c] != NO_ID);
+            row.push(if returned { 1 } else { NO_ID });
+        }
+        r
+    } else {
+        let mut r = operand(graph, local, &l, right)?;
+        add_column(&mut r, &common, if is_select(right) { NO_ID } else { 1 });
+        r
+    };
     let width = l.vars.len();
     add_column(&mut l, &common, 1);
-    add_column(&mut r, &common, 1);
     let mut b = minus_bindings(l, r);
     b.vars.truncate(width);
     b.rows.iter_mut().for_each(|row| row.truncate(width));
@@ -348,7 +359,8 @@ pub(super) fn eval(
 ) -> Result<Bindings, String> {
     use GraphPattern as G;
     if !uses_capture(local, p) {
-        return without(local, |local| eval_graph_pattern_inner(graph, local, p, false));
+        let b = without(local, |local| eval_graph_pattern_inner(graph, local, p, false))?;
+        return Ok(restrict(graph, local, b));
     }
     let b = match p {
         G::Bgp { patterns } => bgp(graph, local, patterns)?,
@@ -383,8 +395,9 @@ fn path(
     Ok(b)
 }
 
-/// Drop rows that contradict a capture. Captures of an EXISTS around the LATERAL lose their
-/// column, if they do outside of it.
+/// Drop rows that contradict a capture. One of an EXISTS around the LATERAL can be left to
+/// compare in a part that uses no other, and the first rows of that part need not agree with it.
+/// Such captures lose their column, if they do outside of the LATERAL.
 #[inline(never)]
 fn restrict(graph: &Graph, local: &LocalVocab, mut b: Bindings) -> Bindings {
     let checks: Vec<_> = b
@@ -478,6 +491,7 @@ pub(super) fn join(
     let l = eval_graph_pattern(graph, local, first)?;
     #[cfg(feature = "service")]
     if let Some(r) = try_bound_join_service(graph, local, &l, second)? {
+        let r = restrict(graph, local, r);
         return Ok(join_bindings(l, r));
     }
     let r = operand(graph, local, &l, second)?;
@@ -531,12 +545,13 @@ pub(super) fn operand(
 ) -> Result<Bindings, String> {
     #[cfg(not(target_arch = "wasm32"))]
     if !uses_capture(local, p) {
-        return without(local, |local| {
+        let b = without(local, |local| {
             if local.substitute_exists_domains {
                 return eval_graph_pattern(graph, local, p);
             }
             restrict::eval_restricted(graph, local, p, _other, None)
-        });
+        })?;
+        return Ok(restrict(graph, local, b));
     }
     eval_graph_pattern(graph, local, p)
 }

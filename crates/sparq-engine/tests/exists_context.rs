@@ -92,8 +92,30 @@ fn minus_with_a_sub_select() {
     assert_eq!(test("SELECT DISTINCT ?s { ?s :q ?z } LIMIT 1"), [every.clone(), only_b.clone()]);
     // `?o` has its value in the sub-SELECT, although nothing mentions it there.
     assert_eq!(test("SELECT ?o { ?s :q ?z }"), [every.clone(), only_b.clone()]);
+    assert_eq!(test("SELECT ?o { :a :q ?z }"), [every.clone(), vec![]]);
     assert_eq!(test("SELECT ?z { ?s :q ?z } GROUP BY ?z"), [every.clone(), every]);
     assert_eq!(test("{ SELECT ?z { ?s :q ?z } } ?s :q ?z"), [vec!["o=:c s=:b", "o=:c s=:c"], only_b]);
+    // A sum that fails returns no variable. Then one with a value removes the solution.
+    let sum = |values: &str| format!("SELECT ?k (SUM(?v) AS ?x) {{ VALUES (?k ?v) {{ {values} }} }} GROUP BY ?k");
+    let test = |select: &str| all("VERSION '1.2'", &format!("VALUES ?x {{ 1 2 }} FILTER EXISTS {{ :a :q ?q MINUS {{ {select} }} }}"));
+    assert_eq!(test(&sum("(1 'bad')")), ["x=1", "x=2"]);
+    assert_eq!(test(&sum("(1 'bad') (2 2)")), ["x=1"]);
+    // `?k` is common in both rows, and `?x` in the second one.
+    let test_k = |values: &str| all("VERSION '1.2'", &format!("VALUES ?x {{ 1 2 }} FILTER EXISTS {{ VALUES ?k {{ 1 }} MINUS {{ {} }} }}", sum(values)));
+    assert_eq!(test_k("(1 'bad') (2 2)"), NONE);
+    assert_eq!(test_k("(2 'bad') (1 2)"), ["x=1"]);
+    // A group around the sub-SELECT has the outer value.
+    assert_eq!(test(&format!("{{ {} }} FILTER(true)", sum("(1 'bad')"))), NONE);
+}
+
+/// The blank node of a pattern is no variable, so this solution has none.
+#[test]
+fn a_blank_node_is_not_part_of_the_tested_solution() {
+    let inner = "VALUES ?a { 1 } MINUS { VALUES ?b { 2 } }";
+    let count = |outer: &str| all("VERSION '1.2'", &format!("{outer} FILTER EXISTS {{ {inner} }}")).len();
+    assert_eq!(count("[] :q 5"), 1);
+    assert_eq!(count("[] :p 3 . [] :q 5"), 1);
+    assert_eq!(count("[] :q ?any"), 0);
 }
 
 #[test]
@@ -303,6 +325,11 @@ fn random_queries_match_the_definition() {
                 5 => (
                     format!("{{ {left} }} VALUES ?count {{ 1 2 3 }}"),
                     format!("?s ?any ?z {{ SELECT ?key (COUNT(*) AS ?count) {{ ?s ?key ?z {{ {inner} }} }} GROUP BY ?key ORDER BY ?count ?key LIMIT 1 }}"),
+                ),
+                // One that computes nothing where a value is no number.
+                4 => (
+                    format!("{{ {left} }} VALUES ?sum {{ 1 2 3 }}"),
+                    format!("{{ {inner} }} MINUS {{ SELECT (SUM(?z) AS ?sum) {{ ?s ?key ?z }} GROUP BY ?s ?key }}"),
                 ),
                 _ => (left, inner),
             };
