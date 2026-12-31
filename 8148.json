@@ -1,0 +1,14 @@
+{
+ "pr": 8148,
+ "sha": "2ad59374844958be31c39306e0d98ebc0c6044eb",
+ "title": "fix(shacl): read a function call whose node has other statements",
+ "message": "",
+ "thread": "cmsg_01SxfworQBfyevnJT75QXMSGDWXy84nzXfA8ZxeTGZSmG8",
+ "joined": "2026-12-31T00:44:01.022964+00:00",
+ "hold_from": "2026-12-31T00:44:01.022964+00:00",
+ "reruns": 0,
+ "built_with": "",
+ "fixes_main": "",
+ "note": "",
+ "side_check_ok": ""
+}
