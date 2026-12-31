@@ -1542,6 +1542,25 @@ mod tests {
         );
     }
 
+    /// The first numbers of the reference implementation for the seed 0.
+    #[cfg(feature = "sketch")]
+    #[test]
+    fn splitmix64_is_the_published_generator() {
+        let numbers = [0, 1, 2].map(|i: u64| splitmix64(i.wrapping_mul(0x9E37_79B9_7F4A_7C15)));
+        let published = [0xE220_A839_7B1D_CDAF, 0x6E78_9E6A_A1B9_65F4, 0x06C4_5D18_8009_454F];
+        assert_eq!(numbers, published);
+    }
+
+    #[cfg(feature = "lexical")]
+    #[test]
+    fn trigram_similarity_of_empty_and_short_names() {
+        assert_close(trigram_jaccard("", ""), 1.0);
+        assert_close(trigram_jaccard("", "ab"), 0.0);
+        assert_close(trigram_jaccard("abc", ""), 0.0);
+        assert_close(trigram_jaccard("ab", "abcd"), 0.5); // the common prefix
+        assert_close(trigram_jaccard("abc", "abd"), 0.0);
+    }
+
     #[test]
     fn signature_coefficients_identical_are_one() {
         let sig = explicit_signature(&[((OUT, 10, 100), 1.5), ((IN, 20, 200), 2.5)]);

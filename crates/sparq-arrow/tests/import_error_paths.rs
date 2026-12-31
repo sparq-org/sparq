@@ -91,3 +91,53 @@ fn literal_with_datatype_and_language_is_rejected() {
         "{error}"
     );
 }
+
+/// Only a literal has a datatype, a language or a direction.
+#[test]
+fn literal_metadata_on_another_kind_of_term_is_rejected() {
+    let terms = [
+        ("uri", "http://example.com/a"),
+        ("bnode", "b1"),
+        (
+            "triple",
+            "<<( <http://example.com/s> <http://example.com/p> <http://example.com/o> )>>",
+        ),
+    ];
+    let metadata = [
+        [None, None, None],
+        [Some("http://www.w3.org/2001/XMLSchema#string"), None, None],
+        [None, Some("en"), None],
+        [None, None, Some("ltr")],
+    ];
+    for (kind, value) in terms {
+        for [datatype, language, direction] in metadata {
+            let batch = batch_with_children(vec![
+                string_field(FIELD_KIND, Some(kind)),
+                string_field(FIELD_VALUE, Some(value)),
+                string_field(FIELD_DATATYPE, datatype),
+                string_field(FIELD_LANGUAGE, language),
+                string_field(FIELD_DIRECTION, direction),
+            ]);
+            let result = from_record_batch(&batch);
+            if [datatype, language, direction] == [None; 3] {
+                assert!(result.is_ok(), "{kind}: {result:?}");
+            } else {
+                let error = result.unwrap_err().to_string();
+                assert!(error.contains("must not have datatype"), "{kind}: {error}");
+            }
+        }
+    }
+}
+
+/// The cell holds the IRI itself, not its N-Triples spelling, so `\u0041` is not the letter A.
+#[test]
+fn an_escape_in_an_iri_is_rejected() {
+    let batch = batch_with_children(vec![
+        string_field(FIELD_KIND, Some("uri")),
+        string_field(FIELD_VALUE, Some("http://example.com/\\u0041")),
+        string_field(FIELD_DATATYPE, None),
+        string_field(FIELD_LANGUAGE, None),
+        string_field(FIELD_DIRECTION, None),
+    ]);
+    assert!(from_record_batch(&batch).is_err());
+}

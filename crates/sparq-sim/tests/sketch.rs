@@ -279,3 +279,77 @@ fn dense_classes_retrieve_same_class_first() {
         }
     }
 }
+
+/// Pairs `:a{i}` and `:b{i}` that share 3 of 7 values, and nothing with another pair.
+fn pairs(count: usize) -> Graph {
+    let mut ttl = String::new();
+    for i in 0..count {
+        for value in 0..5 {
+            ttl.push_str(&format!(":a{i} :p :v{i}_{value} . :b{i} :p :v{i}_{} .\n", value + 2));
+        }
+    }
+    graph(&ttl)
+}
+
+/// The estimate is unbiased: over many pairs its mean is the Jaccard similarity, and no single
+/// one is further away than five standard deviations of a sample of 128.
+#[test]
+fn estimates_scatter_around_the_similarity() {
+    const PAIRS: usize = 300;
+    let g = pairs(PAIRS);
+    let sim = unweighted(&g);
+    let idx = sim.sketch_index(SketchConfig::default());
+    let deviation = (3.0 / 7.0 * (4.0 / 7.0) / 128.0_f64).sqrt();
+    let mut sum = 0.0;
+    for i in 0..PAIRS {
+        let estimate = idx.estimate(&iri(&format!("a{i}")), &iri(&format!("b{i}")));
+        assert!((estimate - 3.0 / 7.0).abs() < 5.0 * deviation, "pair {i}: {estimate}");
+        sum += estimate;
+    }
+    let mean = sum / PAIRS as f64;
+    assert!((mean - 3.0 / 7.0).abs() < 5.0 * deviation / (PAIRS as f64).sqrt(), "{mean}");
+}
+
+/// The documented recall: a pair at similarity `s` is found with the probability
+/// `1 - (1 - s^rows)^bands`. More would mean that the bands don't tell entities apart.
+#[test]
+fn recall_follows_the_documented_formula() {
+    const PAIRS: usize = 300;
+    let g = pairs(PAIRS);
+    let sim = unweighted(&g);
+    for (rows, bands) in [(1, 1), (2, 4), (3, 8), (4, 16)] {
+        let config = SketchConfig { num_hashes: rows * bands, bands, ..SketchConfig::default() };
+        let idx = sim.sketch_index(config);
+        let found = (0..PAIRS)
+            .filter(|i| {
+                let similar = idx.most_similar(&iri(&format!("a{i}")), 1);
+                similar.iter().any(|(term, _)| *term == iri(&format!("b{i}")))
+            })
+            .count();
+        let expected = 1.0 - (1.0 - (3.0 / 7.0_f64).powi(rows as i32)).powi(bands as i32);
+        let deviation = (expected * (1.0 - expected) / PAIRS as f64).sqrt();
+        let recall = found as f64 / PAIRS as f64;
+        assert!(
+            (recall - expected).abs() < 5.0 * deviation,
+            "{rows} rows, {bands} bands: {recall} instead of {expected}"
+        );
+    }
+}
+
+/// The entities of a pair have the same neighbors through other predicates, or are at the other
+/// end of the same predicate. They have no element in common, so no component may match.
+#[test]
+fn elements_that_differ_in_one_part_are_told_apart() {
+    const PAIRS: usize = 300;
+    let mut ttl = String::new();
+    for i in 0..PAIRS {
+        ttl.push_str(&format!(":a{i} :p{i} :v{i} . :b{i} :q{i} :v{i} . :v{i} :p{i} :c{i} .\n"));
+    }
+    let g = graph(&ttl);
+    let sim = unweighted(&g);
+    let idx = sim.sketch_index(SketchConfig::default());
+    for i in 0..PAIRS {
+        let [a, b, c] = ["a", "b", "c"].map(|name| iri(&format!("{name}{i}")));
+        assert_eq!((idx.estimate(&a, &b), idx.estimate(&a, &c)), (0.0, 0.0), "pair {i}");
+    }
+}

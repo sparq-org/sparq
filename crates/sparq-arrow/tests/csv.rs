@@ -192,17 +192,27 @@ fn malformed_csv_bytes_are_rejected() {
     );
 }
 
-/// A data row that carries a value while its kind field is empty is a malformed
+/// A data row that carries anything while its kind field is empty is a malformed
 /// unbound cell and must fail closed, not silently decode as unbound or as a term.
+/// The error names the row.
 #[test]
-fn csv_row_with_value_but_empty_kind_fails_closed() {
-    let bytes = b"term.kind,term.value,term.datatype,term.language,term.direction\n\
-                  ,https://example.test/orphan,,,\n";
-    let error = from_csv_bytes(bytes).unwrap_err();
-    assert!(
-        error.to_string().contains("unbound struct slot"),
-        "unexpected error: {error}"
-    );
+fn csv_row_with_data_but_empty_kind_fails_closed() {
+    for cell in [
+        ",https://example.test/orphan,,,",
+        ",,http://www.w3.org/2001/XMLSchema#string,,",
+        ",,,en,",
+        ",,,,ltr",
+    ] {
+        let text = format!(
+            "term.kind,term.value,term.datatype,term.language,term.direction\n,,,,\n,,,,\n{cell}\n"
+        );
+        let error = from_csv_bytes(text.as_bytes()).unwrap_err().to_string();
+        assert!(
+            error.contains("unbound struct slot"),
+            "unexpected error: {error}"
+        );
+        assert!(error.contains("row 2"), "unexpected error: {error}");
+    }
 }
 
 #[test]

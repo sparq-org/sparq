@@ -16,8 +16,8 @@ use arrow_array::{Array, ArrayRef, RecordBatch, StringArray, StructArray};
 use arrow_schema::{DataType, Field, Schema};
 use oxrdf::{BaseDirection, BlankNode, Literal, NamedNode, Term, Triple, Variable};
 use sparq_arrow::{
-    from_record_batch, term_schema, term_struct_type, to_record_batch, FIELD_DATATYPE,
-    FIELD_DIRECTION, FIELD_KIND, FIELD_LANGUAGE, FIELD_VALUE,
+    from_record_batch, term_schema, term_struct_type, to_record_batch, ArrowExportError,
+    FIELD_DATATYPE, FIELD_DIRECTION, FIELD_KIND, FIELD_LANGUAGE, FIELD_VALUE,
 };
 use sparq_core::Graph;
 use sparq_engine::{query, QueryResult};
@@ -200,6 +200,21 @@ fn duplicate_variable_is_an_error() {
         "{}",
         err
     );
+}
+
+/// An export error names the Arrow error behind it, where there is one.
+#[test]
+fn an_export_error_has_the_arrow_error_as_its_source() {
+    use std::error::Error;
+    let inner = || arrow_schema::ArrowError::CsvError("the cause".into());
+    let source = ArrowExportError::from(inner())
+        .source()
+        .unwrap()
+        .to_string();
+    assert_eq!(source, inner().to_string());
+    assert!(ArrowExportError::DuplicateVariable("x".into())
+        .source()
+        .is_none());
 }
 
 /// Mutation witness for the inverse mapping: removing any term-kind arm or
