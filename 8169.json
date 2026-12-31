@@ -1,0 +1,14 @@
+{
+ "pr": 8169,
+ "sha": "3960886d5c0de55a8a22599616828bb2534c05f6",
+ "title": "docs(skills): make the examples about the server and the command line run",
+ "message": "",
+ "thread": "cmsg_01SxfworQBfyevnJT75QXMSGXpCq5KKW83HUzEep3BL37S",
+ "joined": "2026-12-31T01:01:54.935351+00:00",
+ "hold_from": "2026-12-31T01:01:54.935351+00:00",
+ "reruns": 0,
+ "built_with": "",
+ "fixes_main": "",
+ "note": "",
+ "side_check_ok": ""
+}
