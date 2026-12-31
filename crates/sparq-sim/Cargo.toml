@@ -59,12 +59,12 @@ lexical = []
 # (required to publish — crates.io strips `path`).
 # Without default features, so that the browser gets no thread pool. Native builds get them
 # back below.
-sparq-core = { path = "../sparq-core", version = "0.2.0", default-features = false }
+sparq-core = { path = "../sparq-core", version = "0.2.1", default-features = false }
 oxrdf.workspace = true
 rustc-hash.workspace = true
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
-sparq-core = { path = "../sparq-core", version = "0.2.0" }
+sparq-core = { path = "../sparq-core", version = "0.2.1" }
 
 # (sq-cxji) Test-only: PARSE the `examples/olympics_eval.rs` `--json` emit
 # back to assert it is valid, well-shaped JSON. The emit itself stays serde-free
