@@ -257,6 +257,31 @@ test("runEndpointQuery throws a classified EndpointError on a 401", async () => 
   );
 });
 
+test("the desktop app gets no advice about a browser's rules, and its own reason for a failure", async () => {
+  const codes = () =>
+    connectionSafetyWarnings({ url: "http://data.example.org/sparql" }).map((w) => w.code);
+  const reason = "http://data.example.org could not be reached: Connection refused";
+  const failure = async () => {
+    const refused = async () => {
+      throw new TypeError(reason);
+    };
+    const query = runEndpointQuery({ url: "http://data.example.org/sparql" }, "ASK {}", refused);
+    return query.then(assert.fail, (e) => e.message);
+  };
+  const location = { protocol: "https:", origin: "https://sparq.example" };
+  try {
+    globalThis.window = { location };
+    assert.ok(codes().includes("mixed-content") && codes().includes("cors-required"));
+    assert.match(await failure(), /CORS/);
+
+    globalThis.window = { location, __TAURI__: {} };
+    assert.deepEqual(codes(), ["non-loopback-no-tls", "service-allowlist"]);
+    assert.equal(await failure(), reason);
+  } finally {
+    delete globalThis.window;
+  }
+});
+
 test("runEndpointQuery turns a transport failure into an honest CORS/reachability hint", async () => {
   const fetchImpl = async () => {
     throw new TypeError("Failed to fetch");

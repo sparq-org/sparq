@@ -2,6 +2,7 @@ import { readFile } from "node:fs/promises";
 import type { Page } from "@playwright/test";
 import { checkPanel } from "./dataset-tools.ts";
 import { expect, readIpcLog, replaceStore, runInQueryTool } from "./index.ts";
+import { answerRequests } from "./other-servers.ts";
 
 export async function policyChecks(page: Page) {
   await page.locator('[data-tool="odrl"]').click();
@@ -94,16 +95,12 @@ export async function lineageJourney(page: Page, host: "web" | "desktop") {
 }
 
 export async function federationJourney(page: Page) {
-  const requests: string[] = [];
   const description = "<> a <http://www.w3.org/ns/sparql-service-description#Service> .";
   const stats = "<> <http://rdfs.org/ns/void#triples> 10 .";
-  await page.route("https://source.example/**", (route) => {
-    const url = route.request().url();
-    requests.push(url);
-    return route.fulfill({
-      headers: { "access-control-allow-origin": "*" },
-      contentType: "text/turtle", body: url.endsWith("/void") ? stats : description,
-    });
+  const turtle = { "content-type": "text/turtle" };
+  const requests = await answerRequests(page, {
+    "https://source.example/sparql": { headers: turtle, body: description },
+    "https://source.example/.well-known/void": { headers: turtle, body: stats },
   });
   await page.locator('[data-tool="plan"]').click();
   const open = page.getByRole("button", { name: "Federated plan", exact: true });
@@ -139,9 +136,12 @@ export async function federationJourney(page: Page) {
   await page.getByRole("button", { name: "Query plan", exact: true }).click();
   await open.click();
   await expect(source.getByLabel("Service description")).toHaveValue(pasted);
-  expect(requests).toEqual([]);
+  expect(await requests()).toEqual([]);
   await source.getByRole("button", { name: "Read descriptors" }).click();
   await expect(source.getByLabel("VoID")).toHaveValue(stats);
   await expect(source.getByLabel("Service description")).toHaveValue(pasted);
-  expect(requests.sort()).toEqual(["https://source.example/.well-known/void", "https://source.example/sparql"]);
+  expect((await requests()).sort()).toEqual([
+    "https://source.example/.well-known/void",
+    "https://source.example/sparql",
+  ]);
 }

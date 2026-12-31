@@ -21,6 +21,7 @@
 // globals. No performance claim is made here (this repo's work box is non-canonical).
 
 import type { SparqlResults } from "./index.js";
+import { isTauriRuntime } from "./workspace.js";
 
 // ---------------------------------------------------------------------------
 // Content types — exactly what the server's `negotiate.rs` understands.
@@ -98,11 +99,21 @@ export function parseEndpointUrl(url: string): URL | null {
 
 /**
  * The current page origin's protocol, if the client runs in a browser (`"https:"` /
- * `"http:"`), else `undefined` (Node / SSR type-check). Used only to detect the
- * mixed-content block a browser enforces on an HTTPS page fetching an HTTP endpoint.
+ * `"http:"`), else `undefined` (Node / SSR type-check). Also `undefined` in the desktop app,
+ * which makes the requests itself: a browser's rules about other origins do not apply there.
  */
 function pageProtocol(): string | undefined {
-  return typeof window !== "undefined" ? window.location?.protocol : undefined;
+  if (typeof window === "undefined" || isTauriRuntime()) return undefined;
+  return window.location?.protocol;
+}
+
+/**
+ * Why a request got no answer. A browser hides the reason, so `hint` names the usual ones. The
+ * desktop app makes the request itself and already says what went wrong.
+ */
+export function noAnswer(error: unknown, hint: (reason: string) => string): string {
+  const reason = error instanceof Error ? error.message : String(error);
+  return isTauriRuntime() ? reason : hint(reason);
 }
 
 /**
@@ -425,9 +436,12 @@ export async function runEndpointQuery(
   } catch (e) {
     // A browser surfaces a CORS block / network failure as an opaque TypeError; give an
     // honest hint rather than a bare "Failed to fetch".
-    const base = e instanceof Error ? e.message : String(e);
     throw new EndpointError(
-      `Could not reach the endpoint (${base}). This is usually a CORS block (the server emits no CORS headers by default — opt this origin in with --cors-allow-origin), a refused connection (is the server running and bound to a reachable address?), or a mixed-content block (HTTPS page → http endpoint).`,
+      noAnswer(
+        e,
+        (reason) =>
+          `Could not reach the endpoint (${reason}). This is usually a CORS block (the server emits no CORS headers by default — opt this origin in with --cors-allow-origin), a refused connection (is the server running and bound to a reachable address?), or a mixed-content block (HTTPS page → http endpoint).`,
+      ),
       null,
     );
   }

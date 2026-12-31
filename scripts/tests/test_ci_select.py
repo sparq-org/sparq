@@ -1249,7 +1249,7 @@ class RealMetadataShapeTests(unittest.TestCase):
                 self.assertTrue(cs.lane_runs(sel, cs._LANE_SEEDS["wasm"]))
 
     def test_workbench_plans_and_lineage_run_their_wasm_bundles(self):
-        for name in ("fedclient", "prov"):
+        for name in ("fedclient", "prov", "nlq"):
             bundle = f"sparq-{name}-wasm"
             for crate in (f"sparq-{name}", bundle):
                 with self.subTest(crate=crate):

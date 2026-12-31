@@ -17,8 +17,8 @@
 //                      allow[] contains the endpoint's host; else resolves { kind, body } (joined SELECT
 //                      rows, or N-Triples for a CONSTRUCT). An endpoint on slow.example.org does
 //                      not answer until the test calls window.__TAURI_RELEASE_HELD__()
-//   open_project_page → null (handed to the system browser); rejects any address that is not one
-//                      of the project's GitHub pages, like the Rust command
+//   open_link        → null (handed to the system browser); rejects anything but a web address,
+//                      like the Rust command
 //   cancel_service_query → true (the run was in flight); like the real command, it does not make
 //                      the held run answer
 //   odrl_preview     → [FABLE-5] sq-ixc3.15: fail-closed mirror of the Rust command — a policy
@@ -26,6 +26,9 @@
 //                      (policy_ok:false + verbatim-style reason + zero-row panes); a well-formed
 //                      one resolves the sample preview (alice's pane hides the secret graph the
 //                      prohibition flipped, bob's + the ungated pane keep it)
+//   http_request     → the answer that the test put into window.__TAURI_HTTP__ under the request's
+//                      address; for any other, the refusal of a user who does not agree
+//   review_allowed_servers → null (the dialog of the operating system was closed)
 //   (any other cmd)  → throws Error (catches unexpected IPC surface drift)
 
 import { formsMockPrelude } from "./forms-mock.ts";
@@ -99,8 +102,32 @@ export const tauriMockScript: string = `
     };
   }
 
+  // The native requests (gui/src-tauri/src/network.rs). A test adds answers by address:
+  // { status, headers, body } or { error: "why it failed" }.
+  window.__TAURI_HTTP__ = {};
+  function httpAnswer(args) {
+    var answer = window.__TAURI_HTTP__[args.request.url];
+    if (!answer) {
+      return Promise.reject(
+        "You did not allow a connection to " + new URL(args.request.url).origin + "."
+      );
+    }
+    if (answer.error) return Promise.reject(answer.error);
+    setTimeout(function () {
+      args.onBody.onmessage(new TextEncoder().encode(answer.body || "").buffer);
+      args.onBody.onmessage({ done: true });
+    });
+    return Promise.resolve({
+      status: answer.status || 200,
+      statusText: "",
+      headers: Object.entries(answer.headers || {}),
+      url: args.request.url
+    });
+  }
+
   window.__TAURI__ = {
     core: {
+      Channel: function (onmessage) { this.onmessage = onmessage; },
       invoke: function (cmd, args) {
         LOG.push({ cmd: cmd, args: args });
         if (cmd === "disk_usage")        return Promise.resolve(DISK_FIXTURE);
@@ -131,10 +158,13 @@ export const tauriMockScript: string = `
           });
         }
         if (cmd === "cancel_service_query") return Promise.resolve(true);
-        if (cmd === "open_project_page") {
-          return args.url.indexOf("https://github.com/sparq-org/sparq/") === 0
+        if (cmd === "http_request")      return httpAnswer(args);
+        if (cmd === "cancel_http_request") return Promise.resolve(null);
+        if (cmd === "review_allowed_servers") return Promise.resolve(null);
+        if (cmd === "open_link") {
+          return /^https?:/.test(args.url)
             ? Promise.resolve(null)
-            : Promise.reject("The app only opens its own GitHub pages.");
+            : Promise.reject("The app opens only web addresses.");
         }
         if (cmd === "odrl_preview") {
           var policyText = (args && args.policy) || "";

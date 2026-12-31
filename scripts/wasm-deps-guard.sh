@@ -17,6 +17,7 @@
 #   - sparq-fedplan-wasm (the federated query planner bundle behind the site's federation demo)
 #   - sparq-fedclient-wasm (offline federation plans in the workbench)
 #   - sparq-prov-wasm (workspace derivations and PROV-O records)
+#   - sparq-nlq-wasm (questions in plain language in the workbench)
 #   - sparq-geo-wasm (GeoSPARQL and geometry display)
 #   - sparq-vectors-wasm (exact vector search)
 #   - sparq-shacl-wasm  (the tier-b "W-shacl" SHACL validation bundle — sq-lfmf)
@@ -49,6 +50,7 @@ BUNDLES=(
   sparq-geo-wasm
   sparq-policy-wasm
   sparq-prov-wasm
+  sparq-nlq-wasm
   sparq-reason-wasm
   sparq-rsp-wasm
   sparq-shacl-wasm

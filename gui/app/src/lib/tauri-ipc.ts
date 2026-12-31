@@ -282,6 +282,14 @@ export function hasNativeForms(): boolean {
 }
 
 /**
+ * Show the servers that the user has agreed to, in a dialog of the operating system which also
+ * offers to forget them (`review_allowed_servers`, gui/src-tauri/src/network.rs).
+ */
+export async function reviewAllowedServers(): Promise<void> {
+  await tauriInvoke()?.<void>("review_allowed_servers");
+}
+
+/**
  * [OPUS-4.8] sq-cno90 (#820 follow-up) — probe the REAL on-disk byte size of the
  * `$APPLOCALDATA/workspaces` tree through the native `disk_usage` command, or `null` outside the
  * desktop shell (the web target has no native FS — the status bar falls back to the snapshot-bytes
@@ -301,12 +309,12 @@ export async function nativeDiskUsage(): Promise<DiskUsage | null> {
 }
 
 /**
- * Have the desktop shell hand one of the project's GitHub pages to the system browser
- * (`open_project_page`, gui/src-tauri/src/links.rs, which refuses every other address). Rejects
- * when no browser could be started, or outside the desktop shell.
+ * Have the desktop shell hand a web page to the system browser (`open_link`,
+ * gui/src-tauri/src/links.rs, which asks the user about sites other than the project's own).
+ * Rejects when no browser could be started, or outside the desktop shell.
  */
-export async function nativeOpenProjectPage(url: string): Promise<void> {
+export async function nativeOpenLink(url: string): Promise<void> {
   const invoke = tauriInvoke();
   if (!invoke) throw new Error("There is no desktop shell to open a browser.");
-  await invoke<void>("open_project_page", { url });
+  await invoke<void>("open_link", { url });
 }
