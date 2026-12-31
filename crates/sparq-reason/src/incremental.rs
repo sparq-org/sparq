@@ -61,7 +61,7 @@
 
 use crate::owl::{Owl, XSD_HIERARCHY};
 use crate::rdfs::{
-    close_dr, for_each_reachable, prop_orientation_closure, schema_is_meta, sweep,
+    close_domain_range, close_dr, for_each_reachable, prop_orientation_closure, schema_is_meta, sweep,
     transitive_closure, MonoOwl,
 };
 use crate::Vocab;
@@ -864,9 +864,11 @@ impl MaterializedOwlGraph {
 
         // ---- 2. Guards: vocabulary entanglement the counting modes do not model ----
         // (a) reserved predicates participating in the property-orientation graph;
-        // (b) OWL axiom classes reachable in the class graph (typing could *derive* an axiom).
+        // (b) OWL axiom classes in the class graph or as a domain or range (typing could
+        //     *derive* an axiom).
         if !fallback {
-            let reserved: [Id; 9] = [
+            let mut reserved = fallback_preds;
+            reserved.extend([
                 v.ty,
                 v.sub_class,
                 v.sub_prop,
@@ -876,7 +878,7 @@ impl MaterializedOwlGraph {
                 ow.o.equiv_prop,
                 ow.o.inverse_of,
                 ow.different_from,
-            ];
+            ]);
             let in_prop_graph = |id: Id| {
                 sp.contains_key(&id)
                     || sp.values().any(|qs| qs.contains(&id))
@@ -895,6 +897,7 @@ impl MaterializedOwlGraph {
                 sc.contains_key(&id)
                     || sc.values().any(|ds| ds.contains(&id))
                     || equiv_class.iter().any(|&(a, b)| a == id || b == id)
+                    || dom.values().chain(rng.values()).any(|cs| cs.contains(&id))
             };
             if axioms.iter().any(|&id| in_class_graph(id)) {
                 fallback = true;
@@ -952,45 +955,8 @@ impl MaterializedOwlGraph {
         self.mode = if fixpoint_mode { OwlMode::CountingFixpoint } else { OwlMode::CountingMono };
 
         // ---- 5. Domain/range closure ----
-        if fixpoint_mode {
-            // The batch FIXPOINT additionally transposes domain/range through owl:inverseOf
-            // ((p inv q),(p domain c) ⊢ (q range c) and vice versa) — iterate transposition +
-            // re-closure to the (small, TBox-only) fixpoint.
-            let (mut d, mut r) = (dom.clone(), rng.clone());
-            loop {
-                let df = close_dr(&d, &self.sp_closure, &self.sc_closure);
-                let rf = close_dr(&r, &self.sp_closure, &self.sc_closure);
-                let mut changed = false;
-                let add =
-                    |m: &mut FxHashMap<Id, Vec<Id>>, q: Id, cs: &[Id], changed: &mut bool| {
-                        let e = m.entry(q).or_default();
-                        for &c in cs {
-                            if !e.contains(&c) {
-                                e.push(c);
-                                *changed = true;
-                            }
-                        }
-                    };
-                for (&p, qs) in &inverse {
-                    for &q in qs {
-                        if let Some(cs) = df.get(&p) {
-                            add(&mut r, q, cs, &mut changed);
-                        }
-                        if let Some(cs) = rf.get(&p) {
-                            add(&mut d, q, cs, &mut changed);
-                        }
-                    }
-                }
-                if !changed {
-                    self.dom_used = df;
-                    self.rng_used = rf;
-                    break;
-                }
-            }
-        } else {
-            self.dom_used = close_dr(&dom, &self.sp_closure, &self.sc_closure);
-            self.rng_used = close_dr(&rng, &self.sp_closure, &self.sc_closure);
-        }
+        (self.dom_used, self.rng_used) =
+            close_domain_range(&dom, &rng, &self.sp_closure, &self.sc_closure, &inverse);
 
         // ---- 6. Property-orientation closure (mirrors rdfs::build_prop_expand) ----
         self.px_active = fixpoint_mode || !inverse.is_empty() || !symmetric.is_empty();

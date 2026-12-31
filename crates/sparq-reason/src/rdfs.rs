@@ -217,6 +217,45 @@ pub(crate) fn close_dr(
     out
 }
 
+/// The domain and range closures of [`close_dr`], and of `owl:inverseOf` between them:
+/// `(p inverseOf q), (p domain c)` ⊢ `(q range c)`, and the converse. `inverse` has both
+/// directions of each axiom.
+pub(crate) fn close_domain_range(
+    dom: &FxHashMap<Id, Vec<Id>>,
+    rng: &FxHashMap<Id, Vec<Id>>,
+    sp_closure: &FxHashMap<Id, Vec<Id>>,
+    sc_closure: &FxHashMap<Id, Vec<Id>>,
+    inverse: &FxHashMap<Id, Vec<Id>>,
+) -> (FxHashMap<Id, Vec<Id>>, FxHashMap<Id, Vec<Id>>) {
+    let mut dom_full = close_dr(dom, sp_closure, sc_closure);
+    let mut rng_full = close_dr(rng, sp_closure, sc_closure);
+    // The classes that an inverse property adds can be inherited by a sub-property that has
+    // an inverse of its own, so this repeats until nothing is new.
+    loop {
+        let mut changed = false;
+        let mut transpose = |from: &FxHashMap<Id, Vec<Id>>, to: &mut FxHashMap<Id, Vec<Id>>| {
+            for (p, qs) in inverse {
+                for &c in from.get(p).into_iter().flatten() {
+                    for &q in qs {
+                        let classes = to.entry(q).or_default();
+                        if !classes.contains(&c) {
+                            classes.push(c);
+                            changed = true;
+                        }
+                    }
+                }
+            }
+        };
+        transpose(&dom_full, &mut rng_full);
+        transpose(&rng_full, &mut dom_full);
+        if !changed {
+            return (dom_full, rng_full);
+        }
+        dom_full = close_dr(&dom_full, sp_closure, sc_closure);
+        rng_full = close_dr(&rng_full, sp_closure, sc_closure);
+    }
+}
+
 /// The MONOTONE OWL-RL property layer that can be saturated in the single pass: for each
 /// property `p`, the full set of `(r, swapped)` pairs reachable from `p` by composing
 /// `rdfs:subPropertyOf` (rdfs7), `owl:inverseOf` (prp-inv), `owl:SymmetricProperty`
@@ -884,9 +923,9 @@ fn closure_round(
     trace.record(DeltaRule::Rdfs11.name(), 0, 0);
     let sp_closure = transitive_closure(&sp);
     trace.record(DeltaRule::Rdfs5.name(), 0, 0);
-    let dom_full = close_dr(&dom, &sp_closure, &sc_closure);
+    let (dom_full, rng_full) =
+        close_domain_range(&dom, &rng, &sp_closure, &sc_closure, &mono.inverse);
     trace.record(DeltaRule::Rdfs2.name(), 0, 0);
-    let rng_full = close_dr(&rng, &sp_closure, &sc_closure);
     trace.record(DeltaRule::Rdfs3.name(), 0, 0);
 
     // Property-orientation closure for inverseOf/SymmetricProperty (only when needed).

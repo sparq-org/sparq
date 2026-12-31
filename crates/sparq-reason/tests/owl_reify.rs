@@ -247,6 +247,31 @@ fn derived_triples_are_reifiable_and_materialization_is_idempotent() {
     );
 }
 
+/// Both entry points return the number of new triples: the vocabulary's own (`owl:Thing` is a
+/// class, a mirrored `owl:differentFrom`), the rules' and those of the reified triples, here
+/// with a statement type that is derived in turn from a reifier's.
+#[test]
+fn the_number_of_new_triples_is_returned() {
+    let document = r#"@prefix : <http://ex/> .
+        @prefix owl: <http://www.w3.org/2002/07/owl#> .
+        @prefix rdf: <http://www.w3.org/1999/02/22-rdf-syntax-ns#> .
+        @prefix rdfs: <http://www.w3.org/2000/01/rdf-schema#> .
+        :a :p :b ~ :r . :a owl:differentFrom :b . :C rdfs:subClassOf owl:Thing .
+        :p rdfs:subPropertyOf :q . rdf:Statement rdfs:subClassOf :Claim . :Claim rdfs:subClassOf :C .
+    "#;
+    for mode in [None, Some(ReifyMode::Bridge), Some(ReifyMode::DestructureOnly)] {
+        let (mut dict, mut triples) = parse(document);
+        let before = triples.len();
+        let added = match mode {
+            None => materialize_owl_rl(&mut dict, &mut triples),
+            Some(mode) => materialize_owl_rl_reify(&mut dict, &mut triples, mode),
+        };
+        let set: FxHashSet<[Id; 3]> = triples.iter().copied().collect();
+        assert_has(&set, [id(&dict, "r"), id(&dict, "rdf:type"), id(&dict, "Claim")], "r a :Claim");
+        assert_eq!((set.len(), added), (triples.len(), triples.len() - before), "{mode:?}");
+    }
+}
+
 /// The opacity BOUNDARY, pinned precisely: no rule rewrites inside a quotation
 /// (the original triple term keeps its as-written components), but the transparent
 /// bridge composition (reif-dtr, eq-rep on the classic vocabulary, reif-ctr) may

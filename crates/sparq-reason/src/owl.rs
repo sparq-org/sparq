@@ -27,11 +27,27 @@
 //! (reason over canonical representatives, expand at the end) rather than the quadratic eq-rep
 //! substitution. The fixpoint is SEMI-NAIVE: the recursive rules (RDFS transitivity + prp-trp)
 //! derive only from the previous round's new facts against incrementally-maintained indexes.
+//!
+//! `tests/owl_rl_tables.rs` compares the closure with a plain reading of the W3C rule tables
+//! on random documents. It leaves out, on purpose:
+//!
+//! - what is so without any axiom: that a term is the same as itself (eq-ref, but for the terms
+//!   of an equality), that a class or property includes and equals itself (scm-cls, scm-op,
+//!   scm-dp), and what follows from nothing else, such as that two restrictions with the same
+//!   property and the same filler include each other;
+//! - all but one of the `rdf:first` or `rdf:rest` values of a list cell that has several;
+//! - all but one of the meanings of a name of OWL that the ontology declares the same as
+//!   another name of OWL.
+//!
+//! Beyond the tables, `owl:differentFrom` is symmetric and `owl:inverseOf` exchanges the
+//! domain and the range of its two properties.
 
 use crate::trace::{DeltaRule, Trace, EQ, PRP_TRP, SCM_DOM_RNG};
 use crate::{RdfsIndex, Schema, Vocab};
 use rustc_hash::{FxHashMap, FxHashSet};
 use sparq_core::dict::{Dict, Id};
+use sparq_substrate::numeric::cmp_plain_decimal;
+use std::collections::hash_map::Entry;
 
 /// Below this many delta facts / candidates the per-round work runs single-threaded
 /// (rayon fan-out is not worth the overhead). Matches `rdfs::PAR_THRESHOLD`.
@@ -65,6 +81,7 @@ pub(crate) struct Owl {
     pub(crate) max_qual_card: Id,   // owl:maxQualifiedCardinality
     pub(crate) on_class: Id,        // owl:onClass
     pub(crate) one_of: Id,          // owl:oneOf
+    pub(crate) different_from: Id,  // owl:differentFrom
     pub(crate) rdf_first: Id,
     pub(crate) rdf_rest: Id,
     pub(crate) rdf_nil: Id,
@@ -95,10 +112,73 @@ impl Owl {
             max_qual_card: i("maxQualifiedCardinality"),
             on_class: i("onClass"),
             one_of: i("oneOf"),
+            different_from: i("differentFrom"),
             rdf_first: dict.intern_iri(&format!("{RDF}first")),
             rdf_rest: dict.intern_iri(&format!("{RDF}rest")),
             rdf_nil: dict.intern_iri(&format!("{RDF}nil")),
         }
+    }
+
+    /// The predicates of class expressions, keys and property chains.
+    fn class_features(&self) -> [Id; 12] {
+        [
+            self.on_property,
+            self.some_values,
+            self.all_values,
+            self.has_value,
+            self.max_cardinality,
+            self.max_qual_card,
+            self.on_class,
+            self.has_key,
+            self.property_chain,
+            self.intersection,
+            self.union,
+            self.one_of,
+        ]
+    }
+
+    /// The names that stand for these ones among equal terms: `:Everything owl:sameAs
+    /// owl:Thing` makes either the representative of both.
+    fn canonical(&self, uf: &mut UnionFind) -> Owl {
+        let mut c = |id: Id| uf.find(id);
+        Owl {
+            same_as: c(self.same_as),
+            inverse_of: c(self.inverse_of),
+            symmetric: c(self.symmetric),
+            transitive: c(self.transitive),
+            equiv_prop: c(self.equiv_prop),
+            equiv_class: c(self.equiv_class),
+            functional: c(self.functional),
+            inv_functional: c(self.inv_functional),
+            property_chain: c(self.property_chain),
+            on_property: c(self.on_property),
+            some_values: c(self.some_values),
+            all_values: c(self.all_values),
+            has_value: c(self.has_value),
+            intersection: c(self.intersection),
+            union: c(self.union),
+            thing: c(self.thing),
+            has_key: c(self.has_key),
+            max_cardinality: c(self.max_cardinality),
+            max_qual_card: c(self.max_qual_card),
+            on_class: c(self.on_class),
+            one_of: c(self.one_of),
+            different_from: c(self.different_from),
+            rdf_first: c(self.rdf_first),
+            rdf_rest: c(self.rdf_rest),
+            rdf_nil: c(self.rdf_nil),
+        }
+    }
+}
+
+/// [`Owl::canonical`] for the RDFS names.
+fn canonical_vocab(v: &Vocab, uf: &mut UnionFind) -> Vocab {
+    Vocab {
+        ty: uf.find(v.ty),
+        sub_class: uf.find(v.sub_class),
+        sub_prop: uf.find(v.sub_prop),
+        domain: uf.find(v.domain),
+        range: uf.find(v.range),
     }
 }
 
@@ -179,17 +259,25 @@ impl UnionFind {
     }
 }
 
-/// Re-key every triple to its sameAs representative, dropping sameAs triples (the union-find
-/// holds equality). Skips reflexive results.
-fn canonicalize(all: &FxHashSet<[Id; 3]>, uf: &mut UnionFind, same_as: Id) -> FxHashSet<[Id; 3]> {
-    let mut out = FxHashSet::default();
-    for &[s, p, o] in all {
-        if p == same_as {
-            continue;
+/// Re-key every triple, and the names the rules look for, to their `owl:sameAs`
+/// representatives in `uf`, which gets the equalities of `all`. Of a class's `owl:sameAs`
+/// triples one is left, `r owl:sameAs r`, so that a rule about `owl:sameAs` itself still
+/// applies to them.
+fn rewrite_equal(all: &mut FxHashSet<[Id; 3]>, uf: &mut UnionFind, v: &mut Vocab, o: &mut Owl) {
+    loop {
+        for &[s, p, obj] in all.iter() {
+            if p == o.same_as {
+                uf.union(s, obj);
+            }
         }
-        out.insert([uf.find(s), uf.find(p), uf.find(o)]);
+        *all = all.iter().map(|t| t.map(|id| uf.find(id))).collect();
+        *v = canonical_vocab(v, uf);
+        *o = o.canonical(uf);
+        // A property that has become the same as `owl:sameAs` brings equalities of its own.
+        if !all.iter().any(|&[s, p, obj]| p == o.same_as && s != obj) {
+            return;
+        }
     }
-    out
 }
 
 /// (Re)build the transitive/functional/IFP adjacency over `all`: `out` maps p -> (subj -> [obj])
@@ -253,7 +341,7 @@ impl TrpGen {
     }
 }
 
-/// Commit one round's candidates: a derived `sameAs` merges in the union-find (never stored);
+/// Commit one round's candidates: a derived `sameAs` merges in the union-find;
 /// anything else is canonicalized and inserted into `all` (+ the incremental `rdfs_idx` and
 /// `out`/`inc` adjacency), with genuinely-new facts pushed to `new_delta`. Returns whether any
 /// sameAs MERGE happened. This is the serial commit (also the small-round / no-rayon path).
@@ -277,26 +365,23 @@ fn commit_serial(
     let mut merged = false;
     let mut gen_mark = gen_mark;
     for t in cand {
-        if t[1] == same_as {
-            // A derived sameAs (prp-fp/ifp, cls-maxc2/maxqc, …) → merge, don't store.
-            if uf.union(t[0], t[2]) {
-                merged = true;
+        // A derived sameAs (prp-fp/ifp, cls-maxc2/maxqc, …) merges its terms.
+        if t[1] == same_as && uf.union(t[0], t[2]) {
+            merged = true;
+        }
+        let c = t.map(|id| uf.find(id));
+        if all.insert(c) {
+            rdfs_idx.insert(c, v);
+            if need.contains(&c[1]) {
+                out.entry(c[1]).or_default().entry(c[0]).or_default().push(c[2]);
+                inc.entry(c[1]).or_default().entry(c[2]).or_default().push(c[0]);
             }
-        } else {
-            let c = [uf.find(t[0]), uf.find(t[1]), uf.find(t[2])];
-            if all.insert(c) {
-                rdfs_idx.insert(c, v);
-                if need.contains(&c[1]) {
-                    out.entry(c[1]).or_default().entry(c[0]).or_default().push(c[2]);
-                    inc.entry(c[1]).or_default().entry(c[2]).or_default().push(c[0]);
+            if let Some((gen, transitive)) = gen_mark.as_mut() {
+                if transitive.contains(&c[1]) {
+                    gen.mark(c);
                 }
-                if let Some((gen, transitive)) = gen_mark.as_mut() {
-                    if transitive.contains(&c[1]) {
-                        gen.mark(c);
-                    }
-                }
-                new_delta.push(c);
             }
+            new_delta.push(c);
         }
     }
     merged
@@ -384,8 +469,7 @@ fn commit_candidates(
             .par_iter()
             .flat_map_iter(|ch| {
                 ch.iter()
-                    .filter(|t| t[1] != same_as)
-                    .map(|&[s, p, o]| [uf.find_ro(s), uf.find_ro(p), uf.find_ro(o)])
+                    .map(|t| t.map(|id| uf.find_ro(id)))
                     .filter(|c| !all.contains(c))
             })
             .collect();
@@ -438,27 +522,40 @@ fn commit_candidates(
 struct ClassFeatureIdx {
     first: FxHashMap<Id, Id>, // rdf:first / rdf:rest edges (for list decoding)
     rest: FxHashMap<Id, Id>,
-    on_prop: FxHashMap<Id, Id>,    // restriction -> onProperty
-    svf: FxHashMap<Id, Id>,        // restriction -> someValuesFrom class
-    avf: FxHashMap<Id, Id>,        // restriction -> allValuesFrom class
-    hv: FxHashMap<Id, Id>,         // restriction -> hasValue individual
-    on_class: FxHashMap<Id, Id>,   // restriction -> onClass
-    max_card: FxHashMap<Id, i64>,  // restriction -> maxCardinality
-    max_qcard: FxHashMap<Id, i64>, // restriction -> maxQualifiedCardinality
-    key_head: FxHashMap<Id, Id>,   // class -> hasKey list head
-    chain_head: FxHashMap<Id, Id>, // property -> propertyChainAxiom list head
-    inter_head: FxHashMap<Id, Id>, // class -> intersectionOf list head
-    union_head: FxHashMap<Id, Id>, // class -> unionOf list head
-    oneof_head: FxHashMap<Id, Id>, // class -> oneOf list head
+    on_prop: ManyOf,           // restriction -> onProperty
+    svf: ManyOf,               // restriction -> someValuesFrom classes
+    avf: ManyOf,               // restriction -> allValuesFrom classes
+    hv: ManyOf,                // restriction -> hasValue individuals
+    on_class: ManyOf,          // restriction -> onClass
+    max_one: FxHashSet<Id>,    // restrictions with maxCardinality 1
+    max_qual_one: FxHashSet<Id>, // restrictions with maxQualifiedCardinality 1
+    key_head: Vec<(Id, Id)>,   // class, hasKey list head
+    chain_head: Vec<(Id, Id)>, // property, propertyChainAxiom list head
+    inter_head: Vec<(Id, Id)>, // class, intersectionOf list head
+    union_head: Vec<(Id, Id)>, // class, unionOf list head
+    oneof_head: Vec<(Id, Id)>, // class, oneOf list head
     by_pred: FxHashMap<Id, FxHashMap<Id, Vec<Id>>>, // p -> (s -> [o])
     type_subj: FxHashMap<Id, Vec<Id>>, // class -> subjects
     subj_types: FxHashMap<Id, Vec<Id>>, // subject -> classes
     lists_dirty: bool,
-    keys: FxHashMap<Id, Vec<Id>>,  // class -> hasKey property list
-    chains: FxHashMap<Id, Vec<Id>>, // property -> chain property list
-    inters: FxHashMap<Id, Vec<Id>>, // class -> intersection members
-    unions: FxHashMap<Id, Vec<Id>>, // class -> union members
-    oneofs: FxHashMap<Id, Vec<Id>>, // class -> oneOf (enumerated individual) members
+    keys: Vec<(Id, Vec<Id>)>,   // class, hasKey property list
+    chains: Vec<(Id, Vec<Id>)>, // property, chain property list
+    inters: Vec<(Id, Vec<Id>)>, // class, intersection members
+    unions: Vec<(Id, Vec<Id>)>, // class, union members
+    oneofs: Vec<(Id, Vec<Id>)>, // class, oneOf (enumerated individual) members
+}
+
+/// The objects of one predicate, by subject. A class can have several definitions, such as
+/// one `owl:intersectionOf` in each of two ontologies, and the rules hold for each of them.
+type ManyOf = FxHashMap<Id, Vec<Id>>;
+
+/// `restriction`'s values with each of its `owl:onProperty` properties, as (restriction,
+/// property, value).
+fn restrictions<'a>(values: &'a ManyOf, on_prop: &'a ManyOf) -> impl Iterator<Item = [Id; 3]> + 'a {
+    values.iter().flat_map(move |(&r, ys)| {
+        let ps = on_prop.get(&r).into_iter().flatten();
+        ps.flat_map(move |&p| ys.iter().map(move |&y| [r, p, y]))
+    })
 }
 
 impl ClassFeatureIdx {
@@ -468,37 +565,37 @@ impl ClassFeatureIdx {
             self.type_subj.entry(obj).or_default().push(s);
             self.subj_types.entry(s).or_default().push(obj);
         } else if p == o.on_property {
-            self.on_prop.insert(s, obj);
+            self.on_prop.entry(s).or_default().push(obj);
         } else if p == o.some_values {
-            self.svf.insert(s, obj);
+            self.svf.entry(s).or_default().push(obj);
         } else if p == o.all_values {
-            self.avf.insert(s, obj);
+            self.avf.entry(s).or_default().push(obj);
         } else if p == o.has_value {
-            self.hv.insert(s, obj);
+            self.hv.entry(s).or_default().push(obj);
         } else if p == o.max_cardinality {
-            if let Some(n) = lit_int(dict, obj) {
-                self.max_card.insert(s, n);
+            if lit_int(dict, obj) == Some(1) {
+                self.max_one.insert(s);
             }
         } else if p == o.max_qual_card {
-            if let Some(n) = lit_int(dict, obj) {
-                self.max_qcard.insert(s, n);
+            if lit_int(dict, obj) == Some(1) {
+                self.max_qual_one.insert(s);
             }
         } else if p == o.on_class {
-            self.on_class.insert(s, obj);
+            self.on_class.entry(s).or_default().push(obj);
         } else if p == o.has_key {
-            self.key_head.insert(s, obj);
+            self.key_head.push((s, obj));
             self.lists_dirty = true;
         } else if p == o.property_chain {
-            self.chain_head.insert(s, obj);
+            self.chain_head.push((s, obj));
             self.lists_dirty = true;
         } else if p == o.intersection {
-            self.inter_head.insert(s, obj);
+            self.inter_head.push((s, obj));
             self.lists_dirty = true;
         } else if p == o.union {
-            self.union_head.insert(s, obj);
+            self.union_head.push((s, obj));
             self.lists_dirty = true;
         } else if p == o.one_of {
-            self.oneof_head.insert(s, obj);
+            self.oneof_head.push((s, obj));
             self.lists_dirty = true;
         } else if p == o.rdf_first {
             self.first.insert(s, obj);
@@ -526,17 +623,72 @@ impl ClassFeatureIdx {
             (&mut self.oneofs, &self.oneof_head),
         ] {
             dst.clear();
-            for (&s, head) in heads {
+            for &(s, head) in heads {
                 let members = read_list(
-                    *head,
+                    head,
                     o.rdf_nil,
                     |cell| first.get(&cell).copied(),
                     |cell| rest.get(&cell).copied(),
                 );
                 // The empty list states nothing that a rule here can use.
                 if let Some(members) = members.filter(|m| !m.is_empty()) {
-                    dst.insert(s, members);
+                    dst.push((s, members));
                 }
+            }
+        }
+    }
+}
+
+/// Report the pairs of `individuals` that share a value of every property in `key`
+/// (prp-key), or enough of them that the others follow by transitivity.
+fn same_by_key(
+    individuals: &[Id],
+    key: &[Id],
+    by_pred: &FxHashMap<Id, FxHashMap<Id, Vec<Id>>>,
+    mut same: impl FnMut(Id, Id),
+) {
+    /// Combinations of its key values under which one individual is looked up. One with
+    /// more is compared with every other instead.
+    const COMBINED: usize = 64;
+    let Some(adj) = key.iter().map(|p| by_pred.get(p)).collect::<Option<Vec<_>>>() else {
+        return; // nobody has a value of this property
+    };
+    let values = |x: Id| adj.iter().map(|a| a.get(&x)).collect::<Option<Vec<&Vec<Id>>>>();
+    let mut by_combination: FxHashMap<Vec<Id>, Id> = FxHashMap::default();
+    let mut many = Vec::new();
+    for &x in individuals {
+        let Some(vals) = values(x) else { continue };
+        let combinations = vals.iter().try_fold(1_usize, |n, vs| n.checked_mul(vs.len()));
+        if combinations.is_none_or(|n| n > COMBINED) {
+            many.push((x, vals));
+            continue;
+        }
+        let mut combinations = vec![Vec::with_capacity(key.len())];
+        for vs in &vals {
+            if let ([one], [v]) = (&mut combinations[..], &vs[..]) {
+                one.push(*v);
+                continue;
+            }
+            let longer = |c: Vec<Id>| vs.iter().map(move |&v| [&c[..], &[v]].concat());
+            combinations = combinations.into_iter().flat_map(longer).collect();
+        }
+        for c in combinations {
+            match by_combination.entry(c) {
+                Entry::Occupied(e) => same(*e.get(), x),
+                Entry::Vacant(e) => {
+                    e.insert(x);
+                }
+            }
+        }
+    }
+    for (x, vals) in many {
+        let vals: Vec<FxHashSet<Id>> = vals.iter().map(|vs| vs.iter().copied().collect()).collect();
+        for &y in individuals.iter().filter(|&&y| y != x) {
+            let shares = |(a, vs): (&&FxHashMap<Id, Vec<Id>>, &FxHashSet<Id>)| {
+                a.get(&y).is_some_and(|ys| ys.iter().any(|v| vs.contains(v)))
+            };
+            if adj.iter().zip(&vals).all(shares) {
+                same(x, y);
             }
         }
     }
@@ -567,111 +719,33 @@ fn read_list(
     Some(members)
 }
 
-/// Conservative detection of OWL feature predicates/classes that are reachable through
-/// RDFS *before* any feature is asserted directly. The fast paths bypass the OWL fixpoint when no
-/// OWL feature is present, but an OWL feature can be *entailed* by RDFS first:
-///   - rdfs7:  `(:p rdfs:subPropertyOf owl:sameAs), (:a :p :b)` ⊢ `(:a owl:sameAs :b)` — a feature
-///     predicate appears only after RDFS subproperty propagation.
-///   - rdfs9:  `(:C rdfs:subClassOf owl:SymmetricProperty), (:p a :C)` ⊢ `(:p a owl:SymmetricProperty)`
-///     — a feature class appears only after RDFS subclass propagation.
-///
-/// In both cases the single-pass fast path would emit the derived `owl:sameAs`/feature-type triple
-/// as an *ordinary* triple WITHOUT running the equality/property reasoning it implies.
-///
-/// To stay sound we treat a feature as "used" if any feature predicate is a (transitive)
-/// rdfs:subPropertyOf-superproperty of *some* predicate that actually occurs in the data, or any
-/// feature class is a (transitive) rdfs:subClassOf-superclass of *some* type that actually occurs
-/// on a node. This is conservative (it may force the fixpoint when the derivation is vacuous),
-/// which is the safe direction.
-///
-/// Returns `(feature_pred_reachable, feature_type_reachable)`.
-fn rdfs_reachable_features(
-    triples: &[[Id; 3]],
-    v: &Vocab,
-    feature_preds: &FxHashSet<Id>,
-    feature_types: &FxHashSet<Id>,
-) -> (bool, bool) {
-    // Build the subPropertyOf / subClassOf adjacency and collect predicates/types in use.
-    let mut sub_prop: FxHashMap<Id, Vec<Id>> = FxHashMap::default();
-    let mut sub_class: FxHashMap<Id, Vec<Id>> = FxHashMap::default();
-    let mut preds_in_use: FxHashSet<Id> = FxHashSet::default();
-    let mut types_in_use: FxHashSet<Id> = FxHashSet::default();
-    for &[s, p, ob] in triples {
-        if p == v.sub_prop {
-            sub_prop.entry(s).or_default().push(ob);
-        } else if p == v.sub_class {
-            sub_class.entry(s).or_default().push(ob);
-        }
-        // Every predicate is a candidate rdfs7 source; every type-object a candidate rdfs9 source.
-        preds_in_use.insert(p);
-        if p == v.ty {
-            types_in_use.insert(ob);
-        }
+/// The predicates and classes whose axioms need the OWL fixpoint, or, with `monotone`, also
+/// those that the single pass can handle (see [`monotone_only`]).
+fn feature_names(o: &Owl, monotone: bool) -> (FxHashSet<Id>, FxHashSet<Id>) {
+    let mut preds = FxHashSet::from_iter(o.class_features());
+    preds.insert(o.same_as);
+    let mut types = FxHashSet::from_iter([o.transitive, o.functional, o.inv_functional]);
+    if monotone {
+        preds.extend([o.inverse_of, o.equiv_prop, o.equiv_class]);
+        types.insert(o.symmetric);
     }
-    // Does any in-use predicate reach a feature predicate via subPropertyOf+ (at least one hop)?
-    // The non-reflexive `reaches` means a directly-asserted feature predicate (which the direct
-    // scan in the callers already handles) does NOT count here — only a feature predicate that is
-    // a *proper* RDFS superproperty of an in-use predicate triggers the fixpoint fallback.
-    let pred_hit = preds_in_use.iter().any(|&start| reaches(start, &sub_prop, feature_preds));
-    // Same for feature classes reached through subClassOf+.
-    let type_hit = types_in_use.iter().any(|&start| reaches(start, &sub_class, feature_types));
-    (pred_hit, type_hit)
-}
-
-/// Strictly-transitive (≥1 hop) reachability of any node in `targets` from `start` over
-/// `adj`. The start node itself is NOT a hit even if it is a target — a feature reached only by
-/// being directly used is not "RDFS-derived". This is deliberately non-reflexive.
-fn reaches(start: Id, adj: &FxHashMap<Id, Vec<Id>>, targets: &FxHashSet<Id>) -> bool {
-    let mut seen: FxHashSet<Id> = FxHashSet::default();
-    let mut stack = vec![start];
-    seen.insert(start);
-    while let Some(cur) = stack.pop() {
-        if let Some(sups) = adj.get(&cur) {
-            for &nxt in sups {
-                if targets.contains(&nxt) {
-                    return true;
-                }
-                if seen.insert(nxt) {
-                    stack.push(nxt);
-                }
-            }
-        }
-    }
-    false
+    (preds, types)
 }
 
 /// True if the ontology uses any OWL-specific feature (so it needs the OWL fixpoint). When false,
 /// the OWL-RL closure is exactly RDFS + scm-dom/rng, computed by the fast single-pass path.
 fn owl_uses_features(triples: &[[Id; 3]], v: &Vocab, o: &Owl) -> bool {
-    let preds: FxHashSet<Id> = [
-        o.same_as,
-        o.inverse_of,
-        o.equiv_prop,
-        o.equiv_class,
-        o.property_chain,
-        o.on_property,
-        o.some_values,
-        o.all_values,
-        o.has_value,
-        o.intersection,
-        o.union,
-        o.has_key,
-        o.max_cardinality,
-        o.max_qual_card,
-        o.on_class,
-        o.one_of,
-    ]
-    .into_iter()
-    .collect();
-    let types: FxHashSet<Id> = [o.symmetric, o.transitive, o.functional, o.inv_functional].into_iter().collect();
-    if triples.iter().any(|&[_, p, ob]| preds.contains(&p) || (p == v.ty && types.contains(&ob))) {
-        return true;
-    }
-    // Also fall back to the fixpoint when an OWL feature predicate/class is reachable
-    // through RDFS subPropertyOf/subClassOf (rdfs7/rdfs9) — the single-pass path would otherwise
-    // emit the RDFS-derived feature triple without doing the equality/property reasoning. See 1402.
-    let (pred_hit, type_hit) = rdfs_reachable_features(triples, v, &preds, &types);
-    pred_hit || type_hit
+    let (preds, types) = feature_names(o, true);
+    triples.iter().any(|&[_, p, ob]| preds.contains(&p) || (p == v.ty && types.contains(&ob)))
+}
+
+/// Whether `derived`, the triples that a single pass added, states an OWL axiom that the pass
+/// did not know of: `(:p rdfs:subPropertyOf owl:sameAs), (:a :p :b)` gives an equality, and
+/// `(:q rdfs:range owl:TransitiveProperty), (:a :q :p)` a transitive property. What follows
+/// from it is left to the fixpoint.
+fn derives_features(derived: &[[Id; 3]], v: &Vocab, o: &Owl) -> bool {
+    // `pre_monotone` has the mirrors of the asserted `owl:differentFrom` triples only.
+    derived.iter().any(|&[_, p, _]| p == o.different_from) || owl_uses_features(derived, v, o)
 }
 
 /// If the ontology uses ONLY the monotone / non-recursive OWL-RL subset (equivalentClass,
@@ -682,44 +756,7 @@ fn owl_uses_features(triples: &[[Id; 3]], v: &Vocab, o: &Owl) -> bool {
 /// Returns `None` (→ fixpoint) the moment any recursive feature is present.
 fn monotone_only(triples: &[[Id; 3]], v: &Vocab, o: &Owl) -> Option<crate::rdfs::MonoOwl> {
     // Predicates / type-objects whose presence forces the recursive fixpoint.
-    let recursive_preds: FxHashSet<Id> = [
-        o.same_as,
-        o.property_chain,
-        o.on_property,
-        o.some_values,
-        o.all_values,
-        o.has_value,
-        o.intersection,
-        o.union,
-        o.has_key,
-        o.max_cardinality,
-        o.max_qual_card,
-        o.on_class,
-        o.one_of,
-    ]
-    .into_iter()
-    .collect();
-    let recursive_types: FxHashSet<Id> =
-        [o.transitive, o.functional, o.inv_functional].into_iter().collect();
-
-    // An OWL feature can also be introduced by RDFS entailment (rdfs7/rdfs9), e.g.
-    // `(:p rdfs:subPropertyOf owl:sameAs)` (recursive) or `(:C rdfs:subClassOf owl:SymmetricProperty)`
-    // (monotone). The mono descriptor below is built from DIRECTLY-asserted feature axioms only, so
-    // an RDFS-reachable feature — recursive OR monotone — would be silently dropped. Force the full
-    // fixpoint whenever any OWL feature predicate/class is RDFS-reachable. See 1402.
-    let monotone_preds: FxHashSet<Id> =
-        [o.inverse_of, o.equiv_class, o.equiv_prop].into_iter().collect();
-    let monotone_types: FxHashSet<Id> = [o.symmetric].into_iter().collect();
-    let all_feature_preds: FxHashSet<Id> =
-        recursive_preds.union(&monotone_preds).copied().collect();
-    let all_feature_types: FxHashSet<Id> =
-        recursive_types.union(&monotone_types).copied().collect();
-    let (pred_hit, type_hit) =
-        rdfs_reachable_features(triples, v, &all_feature_preds, &all_feature_types);
-    if pred_hit || type_hit {
-        return None;
-    }
-
+    let (recursive_preds, recursive_types) = feature_names(o, false);
     let mut mono = crate::rdfs::MonoOwl::default();
     for &[s, p, ob] in triples {
         if recursive_preds.contains(&p) {
@@ -759,21 +796,16 @@ pub(crate) fn materialize_owl_rl_traced(
     // - pre: `owl:differentFrom` symmetry + the XSD datatype hierarchy (subClassOf
     //   edges for the numeric tower of every datatype IRI that occurs), so the
     //   in-closure rules (rdfs9/11, scm-rng1/scm-dom1) see them;
-    // - post: scm-eqc2 / scm-eqp2 (mutual subClassOf/subPropertyOf ⊢ equivalence) —
-    //   sound to run once per closure pass because equivalence edges over
-    //   already-mutual pairs feed no OWL/RDFS rule anything new (both subsumptions
-    //   already hold). (They CAN feed reif-ctr — a reifier can name an equivalence
-    //   triple — which is why the reify loop below re-runs it after each round.)
+    // - post: scm-eqc2 / scm-eqp2, see `closure_with_equivalences`. (They CAN feed
+    //   reif-ctr — a reifier can name an equivalence triple — which is why the reify
+    //   loop below re-runs them after each round.)
     let pre = pre_monotone(dict, triples, trace);
-    let mut added = owl_rl_closure(dict, triples, trace);
-    added += post_equivalences(dict, triples, trace);
+    let added = pre + closure_with_equivalences(dict, triples, trace);
     // [Kern] Quoted-triple (RDF 1.2 reifier) rules — the full bridge (reif-dtr +
     // reif-ctr); see `reify_fixpoint` below and the `reify` module docs.
     #[cfg(feature = "quoted-triples")]
-    {
-        added += reify_fixpoint(dict, triples, crate::reify::ReifyMode::Bridge, trace);
-    }
-    pre + added
+    let added = added + reify_fixpoint(dict, triples, crate::reify::ReifyMode::Bridge, trace);
+    added
 }
 
 /// sq-afun3 (second increment of kern/quoted-triple-infer): the OWL 2 RL
@@ -796,10 +828,8 @@ pub fn materialize_owl_rl_reify(
 ) -> usize {
     let trace = &mut Trace::off();
     let pre = pre_monotone(dict, triples, trace);
-    let mut added = owl_rl_closure(dict, triples, trace);
-    added += post_equivalences(dict, triples, trace);
-    added += reify_fixpoint(dict, triples, mode, trace);
-    pre + added
+    let added = closure_with_equivalences(dict, triples, trace);
+    pre + added + reify_fixpoint(dict, triples, mode, trace)
 }
 
 /// [Kern] Quoted-triple (RDF 1.2 reifier) rules — see the `reify` module for the
@@ -832,8 +862,7 @@ fn reify_fixpoint(
             if n == 0 {
                 break;
             }
-            added +=
-                n + owl_rl_closure(dict, triples, trace) + post_equivalences(dict, triples, trace);
+            added += n + closure_with_equivalences(dict, triples, trace);
         }
     }
     added
@@ -858,8 +887,7 @@ pub(crate) const XSD_HIERARCHY: &[(&str, &str)] = &[
 ];
 
 /// Pre-closure monotone facts: symmetric `owl:differentFrom` edges (the relation
-/// is symmetric in the OWL semantics; deriving the mirror once up front is
-/// complete because nothing else derives differentFrom), the upward XSD
+/// is symmetric in the OWL semantics; the fixpoint mirrors a derived edge), the upward XSD
 /// datatype-hierarchy chain for every XSD datatype IRI occurring in the data,
 /// and the cls-thing / cls-nothing1 axioms (`owl:Thing/Nothing rdf:type owl:Class`)
 /// for whichever of the two terms actually occurs (the rules are premise-free;
@@ -928,6 +956,33 @@ fn pre_monotone(dict: &mut Dict, triples: &mut Vec<[Id; 3]>, trace: &mut Trace) 
     added
 }
 
+/// [`owl_rl_closure`] with scm-eqc2 / scm-eqp2 (mutual subClassOf/subPropertyOf ⊢
+/// equivalence). Those run after it, because an equivalence between classes or properties
+/// that include each other already says nothing new about them. It can say something only
+/// where the ontology is about `owl:equivalentClass` itself, such as a superproperty or a
+/// domain of it; then the closure runs again.
+fn closure_with_equivalences(
+    dict: &mut Dict,
+    triples: &mut Vec<[Id; 3]>,
+    trace: &mut Trace,
+) -> usize {
+    let mut added = owl_rl_closure(dict, triples, trace);
+    loop {
+        let equivalences = post_equivalences(dict, triples, trace);
+        added += equivalences;
+        let names = ["equivalentClass", "equivalentProperty"]
+            .map(|frag| dict.intern_iri(&format!("{OWL}{frag}")));
+        if equivalences == 0 || !triples.iter().any(|[s, _, _]| names.contains(s)) {
+            return added;
+        }
+        let more = owl_rl_closure(dict, triples, trace);
+        added += more;
+        if more == 0 {
+            return added;
+        }
+    }
+}
+
 /// Post-closure scm-eqc2 / scm-eqp2: mutual `rdfs:subClassOf` ⊢
 /// `owl:equivalentClass` (and the property analogue), both orientations.
 fn post_equivalences(dict: &mut Dict, triples: &mut Vec<[Id; 3]>, trace: &mut Trace) -> usize {
@@ -970,22 +1025,18 @@ fn post_equivalences(dict: &mut Dict, triples: &mut Vec<[Id; 3]>, trace: &mut Tr
 
 /// The OWL 2 RL fixpoint core (see [`materialize_owl_rl`]).
 fn owl_rl_closure(dict: &mut Dict, triples: &mut Vec<[Id; 3]>, trace: &mut Trace) -> usize {
-    let v = Vocab::intern(dict);
-    let o = Owl::intern(dict);
+    let mut v = Vocab::intern(dict);
+    let mut o = Owl::intern(dict);
 
     // Fast path 1: an ontology with NO OWL-specific feature has an OWL-RL closure equal to the
     // RDFS closure plus the scm-dom/rng domain/range closure — so it runs through the single-pass
     // (parallel, no fixpoint) materializer instead of the OWL fixpoint. The common "OWL profile
     // but really just classes/properties/domains" case then reasons ~as fast as RDFS.
-    if !owl_uses_features(triples, &v, &o) {
-        return crate::rdfs::rdfs_closure(
-            dict,
-            triples,
-            true,
-            &crate::rdfs::MonoOwl::default(),
-            trace,
-        );
-    }
+    let mono = if owl_uses_features(triples, &v, &o) {
+        monotone_only(triples, &v, &o)
+    } else {
+        Some(crate::rdfs::MonoOwl::default())
+    };
 
     // Fast path 2: the ontology uses ONLY the MONOTONE / non-recursive OWL-RL subset —
     // equivalentClass, equivalentProperty, inverseOf, SymmetricProperty — and NONE of the
@@ -995,8 +1046,12 @@ fn owl_rl_closure(dict: &mut Dict, triples: &mut Vec<[Id; 3]>, trace: &mut Trace
     // inverse/symmetric are handled by the property-orientation closure (see `PropExpand`).
     // This is byte-identical to the fixpoint on this subset (asserted in tests) and skips the
     // semi-naive loop entirely.
-    if let Some(mono) = monotone_only(triples, &v, &o) {
-        return crate::rdfs::rdfs_closure(dict, triples, true, &mono, trace);
+    let mut single_pass = 0;
+    if let Some(mono) = mono {
+        single_pass = crate::rdfs::rdfs_closure(dict, triples, true, &mono, trace);
+        if !derives_features(&triples[triples.len() - single_pass..], &v, &o) {
+            return single_pass;
+        }
     }
 
     let mut all: FxHashSet<[Id; 3]> = triples.iter().copied().collect();
@@ -1004,12 +1059,7 @@ fn owl_rl_closure(dict: &mut Dict, triples: &mut Vec<[Id; 3]>, trace: &mut Trace
     // owl:sameAs entity rewriting: seed the union-find from explicit sameAs, then reason over
     // canonical representatives (no quadratic eq-rep during the fixpoint).
     let mut uf = UnionFind::default();
-    for &[s, p, obj] in &all {
-        if p == o.same_as {
-            uf.union(s, obj);
-        }
-    }
-    all = canonicalize(&all, &mut uf, o.same_as);
+    rewrite_equal(&mut all, &mut uf, &mut v, &mut o);
 
     // SEMI-NAIVE driver for the RECURSIVE rules (RDFS transitivity rdfs5/9/11 + prp-trp): an
     // incremental index over `all` plus the previous round's newly-derived facts (`delta`).
@@ -1022,27 +1072,13 @@ fn owl_rl_closure(dict: &mut Dict, triples: &mut Vec<[Id; 3]>, trace: &mut Trace
     }
     let mut delta: Vec<[Id; 3]> = all.iter().copied().collect();
 
-    // The restriction / list / cardinality / key rules are defined entirely by TBox structural
-    // predicates that no OWL-RL rule ever derives, so whether the ontology uses any of them is
-    // fixed by the input. Detect it once; if absent we skip building those (expensive,
-    // per-round, O(|all|)) indexes and running those rules entirely.
-    let feature_preds: FxHashSet<Id> = [
-        o.on_property,
-        o.some_values,
-        o.all_values,
-        o.has_value,
-        o.max_cardinality,
-        o.max_qual_card,
-        o.on_class,
-        o.has_key,
-        o.property_chain,
-        o.intersection,
-        o.union,
-        o.one_of,
-    ]
-    .into_iter()
-    .collect();
-    let uses_class_features = all.iter().any(|[_, p, _]| feature_preds.contains(p));
+    // The restriction / list / cardinality / key rules need indexes over all of `all`, so they
+    // run only for an ontology that uses one of their predicates. Such a statement can also be
+    // derived in a later round, by `:p rdfs:subPropertyOf owl:hasValue`.
+    let mut uses_class_features = {
+        let features = o.class_features();
+        all.iter().any(|[_, p, _]| features.contains(p))
+    };
     // Incremental class-feature indexes (populated from `delta` inside the loop when used).
     let mut cf = ClassFeatureIdx::default();
 
@@ -1318,8 +1354,8 @@ fn owl_rl_closure(dict: &mut Dict, triples: &mut Vec<[Id; 3]>, trace: &mut Trace
                 svf,
                 avf,
                 hv,
-                max_card,
-                max_qcard,
+                max_one,
+                max_qual_one,
                 on_class,
                 keys,
                 chains,
@@ -1333,92 +1369,42 @@ fn owl_rl_closure(dict: &mut Dict, triples: &mut Vec<[Id; 3]>, trace: &mut Trace
             } = &cf;
             let has_type = |x: Id, c: Id| subj_types.get(&x).is_some_and(|cs| cs.contains(&c));
 
+            // The pairs of `ys` are the same.
+            let all_same = |ys: &[Id], cand: &mut Vec<[Id; 3]>| {
+                cand.extend(ys.iter().skip(1).map(|&y| [ys[0], o.same_as, y]));
+            };
             // cls-maxc2 — maxCardinality 1: the (≤1) values of `p` on an x∈R are all sameAs.
-            for (&r, &n) in max_card {
-                if n == 1 {
-                    if let (Some(&p), Some(xs)) = (on_prop.get(&r), type_subj.get(&r)) {
-                        if let Some(adj) = by_pred.get(&p) {
-                            for &x in xs {
-                                if let Some(ys) = adj.get(&x) {
-                                    for i in 0..ys.len() {
-                                        for j in (i + 1)..ys.len() {
-                                            cand.push([ys[i], o.same_as, ys[j]]);
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
+            for r in max_one {
+                let Some(xs) = type_subj.get(r) else { continue };
+                for adj in on_prop.get(r).into_iter().flatten().filter_map(|p| by_pred.get(p)) {
+                    xs.iter().filter_map(|x| adj.get(x)).for_each(|ys| all_same(ys, &mut cand));
                 }
             }
             trace.mark("cls-maxc2", cand.len());
             // cls-maxqc3/4 — maxQualifiedCardinality 1 onClass c: the (≤1) c-typed values are sameAs.
-            for (&r, &n) in max_qcard {
-                if n == 1 {
-                    if let (Some(&p), Some(&c), Some(xs)) =
-                        (on_prop.get(&r), on_class.get(&r), type_subj.get(&r))
-                    {
-                        if let Some(adj) = by_pred.get(&p) {
-                            for &x in xs {
-                                if let Some(ys) = adj.get(&x) {
-                                    let q: Vec<Id> = ys
-                                        .iter()
-                                        .copied()
-                                        .filter(|&y| c == o.thing || has_type(y, c))
-                                        .collect();
-                                    for i in 0..q.len() {
-                                        for j in (i + 1)..q.len() {
-                                            cand.push([q[i], o.same_as, q[j]]);
-                                        }
-                                    }
-                                }
-                            }
+            for r in max_qual_one {
+                let (Some(xs), Some(cs)) = (type_subj.get(r), on_class.get(r)) else { continue };
+                for adj in on_prop.get(r).into_iter().flatten().filter_map(|p| by_pred.get(p)) {
+                    for ys in xs.iter().filter_map(|x| adj.get(x)) {
+                        for &c in cs {
+                            let typed = ys.iter().copied().filter(|&y| c == o.thing || has_type(y, c));
+                            all_same(&typed.collect::<Vec<Id>>(), &mut cand);
                         }
                     }
                 }
             }
             trace.mark("cls-maxqc3/4", cand.len());
-            // prp-key — owl:hasKey: individuals of a class agreeing on all key-property values are
-            // the same. (Single-value-per-key common case: group by the key-value tuple.)
-            for (&c, kprops) in keys {
-                if kprops.is_empty() {
-                    continue;
-                }
-                if let Some(individuals) = type_subj.get(&c) {
-                    let mut by_tuple: FxHashMap<Vec<Id>, Id> = FxHashMap::default();
-                    for &x in individuals {
-                        let mut tuple = Vec::with_capacity(kprops.len());
-                        let mut complete = true;
-                        for &kp in kprops {
-                            match by_pred
-                                .get(&kp)
-                                .and_then(|adj| adj.get(&x))
-                                .and_then(|vs| vs.first())
-                            {
-                                Some(&val) => tuple.push(val),
-                                None => {
-                                    complete = false;
-                                    break;
-                                }
-                            }
-                        }
-                        if complete {
-                            if let Some(&y) = by_tuple.get(&tuple) {
-                                cand.push([x, o.same_as, y]);
-                            } else {
-                                by_tuple.insert(tuple, x);
-                            }
-                        }
-                    }
+            // prp-key — owl:hasKey: individuals of a class that share a value of every key
+            // property are the same.
+            for (c, kprops) in keys {
+                if let Some(individuals) = type_subj.get(c) {
+                    same_by_key(individuals, kprops, by_pred, |x, y| cand.push([x, o.same_as, y]));
                 }
             }
             trace.mark("prp-key", cand.len());
 
             // prp-spo2 — property chain: (x p1 y1)…(y_{n-1} pn z) ⊢ (x p z).
-            for (&p, chain) in chains {
-                if chain.is_empty() {
-                    continue;
-                }
+            for &(p, ref chain) in chains {
                 let mut paths: Vec<(Id, Id)> = Vec::new();
                 if let Some(adj) = by_pred.get(&chain[0]) {
                     for (&s, os) in adj {
@@ -1444,52 +1430,41 @@ fn owl_rl_closure(dict: &mut Dict, triples: &mut Vec<[Id; 3]>, trace: &mut Trace
             trace.mark("prp-spo2", cand.len());
 
             // cls-svf1 — someValuesFrom: (x p u),(u type c) ⊢ (x type R)   [c = owl:Thing ⇒ any u]
-            for (&r, &c) in svf {
-                if let Some(&p) = on_prop.get(&r) {
-                    if let Some(adj) = by_pred.get(&p) {
-                        for (&x, us) in adj {
-                            if us.iter().any(|&u| c == o.thing || has_type(u, c)) {
-                                cand.push([x, v.ty, r]);
-                            }
+            for [r, p, c] in restrictions(svf, on_prop) {
+                if let Some(adj) = by_pred.get(&p) {
+                    for (&x, us) in adj {
+                        if us.iter().any(|&u| c == o.thing || has_type(u, c)) {
+                            cand.push([x, v.ty, r]);
                         }
                     }
                 }
             }
             trace.mark("cls-svf1/2", cand.len());
             // cls-avf1 — allValuesFrom: (x type R),(x p u) ⊢ (u type c)
-            for (&r, &c) in avf {
-                if let (Some(&p), Some(xs)) = (on_prop.get(&r), type_subj.get(&r)) {
-                    if let Some(adj) = by_pred.get(&p) {
-                        for &x in xs {
-                            if let Some(us) = adj.get(&x) {
-                                cand.extend(us.iter().map(|&u| [u, v.ty, c]));
-                            }
-                        }
+            for [r, p, c] in restrictions(avf, on_prop) {
+                if let (Some(adj), Some(xs)) = (by_pred.get(&p), type_subj.get(&r)) {
+                    for us in xs.iter().filter_map(|x| adj.get(x)) {
+                        cand.extend(us.iter().map(|&u| [u, v.ty, c]));
                     }
                 }
             }
             trace.mark("cls-avf", cand.len());
             // cls-hv1/hv2 — hasValue: (x type R) ⊢ (x p w) and (x p w) ⊢ (x type R)
-            for (&r, &w) in hv {
-                if let Some(&p) = on_prop.get(&r) {
-                    if let Some(xs) = type_subj.get(&r) {
-                        cand.extend(xs.iter().map(|&x| [x, p, w])); // cls-hv1
-                    }
-                    if let Some(adj) = by_pred.get(&p) {
-                        for (&x, os) in adj {
-                            if os.contains(&w) {
-                                cand.push([x, v.ty, r]); // cls-hv2
-                            }
+            for [r, p, w] in restrictions(hv, on_prop) {
+                if let Some(xs) = type_subj.get(&r) {
+                    cand.extend(xs.iter().map(|&x| [x, p, w])); // cls-hv1
+                }
+                if let Some(adj) = by_pred.get(&p) {
+                    for (&x, os) in adj {
+                        if os.contains(&w) {
+                            cand.push([x, v.ty, r]); // cls-hv2
                         }
                     }
                 }
             }
             trace.mark("cls-hv1/2", cand.len());
             // cls-int1/int2 — intersectionOf: x type all members ⇔ x type c.
-            for (&c, members) in inters {
-                if members.is_empty() {
-                    continue;
-                }
+            for &(c, ref members) in inters {
                 if let Some(xs) = type_subj.get(&c) {
                     for &x in xs {
                         cand.extend(members.iter().map(|&m| [x, v.ty, m])); // int2
@@ -1505,7 +1480,7 @@ fn owl_rl_closure(dict: &mut Dict, triples: &mut Vec<[Id; 3]>, trace: &mut Trace
             }
             trace.mark("cls-int1/2", cand.len());
             // scm-uni — unionOf: x type member ⊢ x type c.
-            for (&c, members) in unions {
+            for &(c, ref members) in unions {
                 for &m in members {
                     if let Some(xs) = type_subj.get(&m) {
                         cand.extend(xs.iter().map(|&x| [x, v.ty, c]));
@@ -1516,17 +1491,17 @@ fn owl_rl_closure(dict: &mut Dict, triples: &mut Vec<[Id; 3]>, trace: &mut Trace
             // scm-int / scm-uni (schema level): intersectionOf c ⊢ c subClassOf each member;
             // unionOf c ⊢ each member subClassOf c. Makes the class hierarchy explicit (queryable),
             // complementing the type-level cls-int2/scm-uni rules above.
-            for (&c, members) in inters {
+            for &(c, ref members) in inters {
                 cand.extend(members.iter().map(|&m| [c, v.sub_class, m]));
             }
-            for (&c, members) in unions {
+            for &(c, ref members) in unions {
                 cand.extend(members.iter().map(|&m| [m, v.sub_class, c]));
             }
             trace.mark("scm-int, scm-uni", cand.len());
             // cls-oo — oneOf: `T(?c, owl:oneOf, ?x), LIST[?x, ?y1…?yn] ⊢ T(?yi, rdf:type, ?c)`
             // (every enumerated individual is an instance of the enumeration class). Linear in
             // the total oneOf list length (the lists are decoded once by `refresh_lists`).
-            for (&c, members) in oneofs {
+            for &(c, ref members) in oneofs {
                 cand.extend(members.iter().map(|&y| [y, v.ty, c]));
             }
             trace.mark("cls-oo", cand.len());
@@ -1547,22 +1522,18 @@ fn owl_rl_closure(dict: &mut Dict, triples: &mut Vec<[Id; 3]>, trace: &mut Trace
             // the fixpoint and feed rdfs9/11 the same way the other scm-* rules do.
             {
                 // p -> (filler -> [restrictions]) for the same-property rules.
-                let group_by_prop = |m: &FxHashMap<Id, Id>| {
+                let group_by_prop = |m: &ManyOf| {
                     let mut g: FxHashMap<Id, FxHashMap<Id, Vec<Id>>> = FxHashMap::default();
-                    for (&r, &y) in m {
-                        if let Some(&p) = on_prop.get(&r) {
-                            g.entry(p).or_default().entry(y).or_default().push(r);
-                        }
+                    for [r, p, y] in restrictions(m, on_prop) {
+                        g.entry(p).or_default().entry(y).or_default().push(r);
                     }
                     g
                 };
                 // filler -> (p -> [restrictions]) for the same-filler rules.
-                let group_by_filler = |m: &FxHashMap<Id, Id>| {
+                let group_by_filler = |m: &ManyOf| {
                     let mut g: FxHashMap<Id, FxHashMap<Id, Vec<Id>>> = FxHashMap::default();
-                    for (&r, &y) in m {
-                        if let Some(&p) = on_prop.get(&r) {
-                            g.entry(y).or_default().entry(p).or_default().push(r);
-                        }
+                    for [r, p, y] in restrictions(m, on_prop) {
+                        g.entry(y).or_default().entry(p).or_default().push(r);
                     }
                     g
                 };
@@ -1710,7 +1681,9 @@ fn owl_rl_closure(dict: &mut Dict, triples: &mut Vec<[Id; 3]>, trace: &mut Trace
             // A merge rewrites representatives across `all`; recanonicalize, rebuild the
             // incremental indexes, and run a full (naive) round next so nothing is missed. Merges
             // are bounded by the individual count, so this fallback cannot loop indefinitely.
-            all = canonicalize(&all, &mut uf, o.same_as);
+            rewrite_equal(&mut all, &mut uf, &mut v, &mut o);
+            let features = o.class_features();
+            uses_class_features = all.iter().any(|[_, p, _]| features.contains(p));
             ax = Axioms::build(&all, &v, &o);
             need =
                 ax.transitive.iter().chain(ax.functional.iter()).chain(ax.inv_functional.iter()).copied().collect();
@@ -1752,7 +1725,11 @@ fn owl_rl_closure(dict: &mut Dict, triples: &mut Vec<[Id; 3]>, trace: &mut Trace
                             || ob == o.functional
                             || ob == o.inv_functional))
             });
-            if axiom_added {
+            let features = o.class_features();
+            let feature_added = !uses_class_features
+                && new_delta.iter().any(|[_, p, _]| features.contains(p));
+            uses_class_features |= feature_added;
+            if axiom_added || feature_added {
                 // Roll the new delta into `all` first (commit already inserted it into `all`),
                 // then rebuild the axiom-derived structures and run a full naive round next.
                 ax = Axioms::build(&all, &v, &o);
@@ -1787,7 +1764,7 @@ fn owl_rl_closure(dict: &mut Dict, triples: &mut Vec<[Id; 3]>, trace: &mut Trace
 
     trace.start();
     // EXPAND the owl:sameAs equivalence classes back into the full closure: every canonical
-    // triple is re-emitted for each member combination, plus the full sameAs relation. (The
+    // triple is re-emitted for each member combination, `r owl:sameAs r` among them. (The
     // memory-efficient canonical form would need a sameAs-aware query engine; we expand so the
     // existing engine answers queries over any member correctly.) When there are NO equivalence
     // classes (no sameAs anywhere — common), `all` already IS the closure: skip the rebuild,
@@ -1798,6 +1775,10 @@ fn owl_rl_closure(dict: &mut Dict, triples: &mut Vec<[Id; 3]>, trace: &mut Trace
     let expanded: Vec<[Id; 3]> = if classes.is_empty() {
         snapshot
     } else {
+        // A literal can be the same as a property, but it is no predicate.
+        let is_literal = |id: &Id| matches!(dict.term(*id), oxrdf::Term::Literal(_));
+        let literals: FxHashSet<Id> =
+            classes.values().flatten().copied().filter(is_literal).collect();
         // Every canonical position in `all` is a representative and equivalence classes are
         // disjoint, so the per-triple expansions never collide — a flat Vec is set-exact (the
         // final sort+dedup below enforces set semantics regardless).
@@ -1815,7 +1796,7 @@ fn owl_rl_closure(dict: &mut Dict, triples: &mut Vec<[Id; 3]>, trace: &mut Trace
                 out.push([s, p, ob]); // common case: no equalities involved
             } else {
                 for &s2 in sm {
-                    for &p2 in pm {
+                    for &p2 in pm.iter().filter(|p| !literals.contains(p)) {
                         for &o2 in om {
                             out.push([s2, p2, o2]);
                         }
@@ -1824,7 +1805,7 @@ fn owl_rl_closure(dict: &mut Dict, triples: &mut Vec<[Id; 3]>, trace: &mut Trace
             }
         };
         #[cfg(feature = "parallel")]
-        let mut expanded: Vec<[Id; 3]> = if snapshot.len() >= PAR_THRESHOLD {
+        let expanded: Vec<[Id; 3]> = if snapshot.len() >= PAR_THRESHOLD {
             use rayon::prelude::*;
             snapshot
                 .par_iter()
@@ -1844,23 +1825,13 @@ fn owl_rl_closure(dict: &mut Dict, triples: &mut Vec<[Id; 3]>, trace: &mut Trace
             acc
         };
         #[cfg(not(feature = "parallel"))]
-        let mut expanded: Vec<[Id; 3]> = {
+        let expanded: Vec<[Id; 3]> = {
             let mut acc = Vec::new();
             for t in &snapshot {
                 expand_one(t, &mut acc);
             }
             acc
         };
-        // Emit the sameAs relation (all ordered pairs within each non-singleton
-        // class, INCLUDING the reflexive pairs — eq-ref restricted to the terms
-        // equality actually touches, which SPARQL-entailment answers need).
-        for mem in classes.values() {
-            for &a in mem {
-                for &b in mem {
-                    expanded.push([a, o.same_as, b]);
-                }
-            }
-        }
         expanded
     };
 
@@ -1913,14 +1884,15 @@ fn owl_rl_closure(dict: &mut Dict, triples: &mut Vec<[Id; 3]>, trace: &mut Trace
     }
     // NOT `triples.len() - before`: duplicate input triples dedup away in the
     // rebuild and the subtraction underflows (see rdfs_closure).
-    added
+    single_pass + added
 }
 
 /// Detect OWL 2 RL inconsistencies (clashes) in a triple set — run it AFTER materialization
 /// so entailed types are present. Returns human-readable clash descriptions (empty = no
 /// detected inconsistency). Covers cax-dw (disjointWith), cax-adc (AllDisjointClasses),
-/// cls-com (complementOf), cls-nothing (owl:Nothing instances), cls-maxc1, eq-diff1/2/3
-/// (sameAs ∩ differentFrom / AllDifferent), prp-asyp / prp-irp (asymmetric & irreflexive
+/// cls-com (complementOf), cls-nothing (owl:Nothing instances), cls-maxc1, cls-maxqc1/2,
+/// eq-diff1/2/3 (sameAs ∩ differentFrom / AllDifferent; every term is the same as itself),
+/// prp-asyp / prp-irp (asymmetric & irreflexive
 /// violations), prp-pdw / prp-adp (disjoint properties), prp-npa1/2 (negative property
 /// assertions), and sameAs forced between distinct literal values (dt-diff ⊢ eq-diff1).
 pub fn inconsistencies(dict: &Dict, triples: &[[Id; 3]]) -> Vec<String> {
@@ -1941,11 +1913,8 @@ pub fn inconsistencies(dict: &Dict, triples: &[[Id; 3]]) -> Vec<String> {
     let mut subj_types: FxHashMap<Id, FxHashSet<Id>> = FxHashMap::default();
     let mut same: FxHashSet<(Id, Id)> = FxHashSet::default();
     let (mut disjoint, mut complement, mut different) = (Vec::new(), Vec::new(), Vec::new());
-    let mut on_prop: FxHashMap<Id, Id> = FxHashMap::default();
     let mut max_card0: FxHashSet<Id> = FxHashSet::default();
     let mut max_qcard0: FxHashSet<Id> = FxHashSet::default();
-    let mut on_class: FxHashMap<Id, Id> = FxHashMap::default();
-    let mut prop_subj: FxHashSet<(Id, Id)> = FxHashSet::default(); // (property, subject-with-a-value)
     for &[s, p, ob] in &all {
         if p == ty {
             subj_types.entry(s).or_default().insert(ob);
@@ -1957,22 +1926,15 @@ pub fn inconsistencies(dict: &Dict, triples: &[[Id; 3]]) -> Vec<String> {
             same.insert((s.min(ob), s.max(ob)));
         } else if p == different_from {
             different.push((s, ob));
-        } else if p == on_property {
-            on_prop.insert(s, ob);
         } else if p == max_cardinality && lit_int(dict, ob) == Some(0) {
             max_card0.insert(s);
         } else if p == max_qual_cardinality && lit_int(dict, ob) == Some(0) {
             max_qcard0.insert(s);
-        } else if p == on_class_p {
-            on_class.insert(s, ob);
         }
-        prop_subj.insert((p, s));
     }
     let mut out = Vec::new();
     let term = |id: Id| dict.term(id).to_string();
 
-    // Extended clash rules need (predicate → pairs), (subject,predicate) → object,
-    // and RDF-list access over the same triple set.
     let asym = look(format!("{OWL}AsymmetricProperty"));
     let irrefl = look(format!("{OWL}IrreflexiveProperty"));
     let pdw = look(format!("{OWL}propertyDisjointWith"));
@@ -1989,17 +1951,29 @@ pub fn inconsistencies(dict: &Dict, triples: &[[Id; 3]]) -> Vec<String> {
     let rdf_rest = look(format!("{RDF}rest"));
     let rdf_nil = look(format!("{RDF}nil"));
     let mut po: FxHashMap<Id, Vec<(Id, Id)>> = FxHashMap::default();
-    let mut first_obj: FxHashMap<(Id, Id), Id> = FxHashMap::default();
     for &[s, p, ob] in &all {
         po.entry(p).or_default().push((s, ob));
-        first_obj.entry((s, p)).or_insert(ob);
     }
-    let list = |head: Id| -> Vec<Id> {
-        let object = |p: Id| {
-            let first_obj = &first_obj;
-            move |cell: Id| first_obj.get(&(cell, p)).copied()
-        };
-        read_list(head, rdf_nil, object(rdf_first), object(rdf_rest)).unwrap_or_default()
+    // The objects by subject, for the predicates that describe an axiom. An axiom can have
+    // several descriptions, and each of them counts.
+    let objects = |p: Id| -> ManyOf {
+        let mut by_subject = ManyOf::default();
+        // An id of 0 is a name that no triple uses.
+        for &(s, ob) in po.get(&p).filter(|_| p != 0).into_iter().flatten() {
+            by_subject.entry(s).or_default().push(ob);
+        }
+        by_subject
+    };
+    fn of(by_subject: &ManyOf, subject: Id) -> &[Id] {
+        by_subject.get(&subject).map_or(&[], Vec::as_slice)
+    }
+    let (firsts, rests) = (objects(rdf_first), objects(rdf_rest));
+    let member_heads = objects(members_p);
+    // The lists of `axiom`'s members.
+    let lists = |heads: &ManyOf, axiom: Id| -> Vec<Vec<Id>> {
+        let object = |cells: &ManyOf, cell: Id| of(cells, cell).first().copied();
+        let read = |&head| read_list(head, rdf_nil, |c| object(&firsts, c), |c| object(&rests, c));
+        of(heads, axiom).iter().filter_map(read).collect()
     };
 
     // prp-asyp: an asymmetric property holding in both directions.
@@ -2041,8 +2015,7 @@ pub fn inconsistencies(dict: &Dict, triples: &[[Id; 3]]) -> Vec<String> {
     if adp != 0 && members_p != 0 {
         for (z, ts) in &subj_types {
             if ts.contains(&adp) {
-                if let Some(&head) = first_obj.get(&(*z, members_p)) {
-                    let ms = list(head);
+                for ms in lists(&member_heads, *z) {
                     for (i, &a) in ms.iter().enumerate() {
                         for &b in &ms[i + 1..] {
                             disjoint_props.push((a, b));
@@ -2068,8 +2041,7 @@ pub fn inconsistencies(dict: &Dict, triples: &[[Id; 3]]) -> Vec<String> {
     if adc != 0 && members_p != 0 {
         for (z, ts) in &subj_types {
             if ts.contains(&adc) {
-                if let Some(&head) = first_obj.get(&(*z, members_p)) {
-                    let cs = list(head);
+                for cs in lists(&member_heads, *z) {
                     for (x, xts) in &subj_types {
                         if cs.iter().filter(|c| xts.contains(c)).count() >= 2 {
                             out.push(format!(
@@ -2084,13 +2056,11 @@ pub fn inconsistencies(dict: &Dict, triples: &[[Id; 3]]) -> Vec<String> {
     }
     // prp-npa1/2: a negative property assertion that nevertheless holds.
     if let Some(srcs) = po.get(&source_individual) {
+        let properties = objects(assertion_property);
+        let targets = [objects(target_individual), objects(target_value)];
         for &(z, x) in srcs {
-            if let Some(&p) = first_obj.get(&(z, assertion_property)) {
-                let targets = [
-                    first_obj.get(&(z, target_individual)).copied(),
-                    first_obj.get(&(z, target_value)).copied(),
-                ];
-                for y in targets.into_iter().flatten() {
+            for &p in of(&properties, z) {
+                for &y in targets.iter().flat_map(|t| of(t, z)) {
                     if all.contains(&[x, p, y]) {
                         out.push(format!(
                             "negative property assertion violated: {} {} {}",
@@ -2103,14 +2073,11 @@ pub fn inconsistencies(dict: &Dict, triples: &[[Id; 3]]) -> Vec<String> {
     }
     // eq-diff2/3: sameAs (or identical) members of an AllDifferent set.
     if all_different != 0 {
+        let distinct_heads = objects(distinct_members);
         for (z, ts) in &subj_types {
             if ts.contains(&all_different) {
-                for mp in [members_p, distinct_members] {
-                    if mp == 0 {
-                        continue;
-                    }
-                    if let Some(&head) = first_obj.get(&(*z, mp)) {
-                        let xs = list(head);
+                for heads in [&member_heads, &distinct_heads] {
+                    for xs in lists(heads, *z) {
                         for (i, &a) in xs.iter().enumerate() {
                             for &b in &xs[i + 1..] {
                                 if a == b || same.contains(&(a.min(b), a.max(b))) {
@@ -2148,9 +2115,9 @@ pub fn inconsistencies(dict: &Dict, triples: &[[Id; 3]]) -> Vec<String> {
             }
         }
     }
-    // eq-diff: x sameAs y but also differentFrom y.
+    // eq-diff1: x sameAs y but also differentFrom y. Every x is the same as itself (eq-ref).
     for (x, y) in &different {
-        if same.contains(&((*x).min(*y), (*x).max(*y))) {
+        if x == y || same.contains(&((*x).min(*y), (*x).max(*y))) {
             out.push(format!(
                 "{} is both sameAs and differentFrom {}",
                 term(*x),
@@ -2166,18 +2133,16 @@ pub fn inconsistencies(dict: &Dict, triples: &[[Id; 3]]) -> Vec<String> {
             }
         }
     }
+    let (on_prop, on_class) = (objects(on_property), objects(on_class_p));
+    let typed = |x: Id, c: Id| subj_types.get(&x).is_some_and(|ts| ts.contains(&c));
     // cls-maxc1: x typed a maxCardinality-0 restriction on p, yet x has a p-value.
     for &r in &max_card0 {
-        if let Some(&p) = on_prop.get(&r) {
-            for (x, ts) in &subj_types {
-                if ts.contains(&r) && prop_subj.contains(&(p, *x)) {
-                    out.push(format!(
-                        "{} has a {} value but is maxCardinality 0 on it",
-                        term(*x),
-                        term(p)
-                    ));
-                }
-            }
+        for &p in of(&on_prop, r) {
+            let pairs = po.get(&p).into_iter().flatten();
+            let subjects: FxHashSet<Id> = pairs.map(|&(x, _)| x).filter(|&x| typed(x, r)).collect();
+            out.extend(subjects.into_iter().map(|x| {
+                format!("{} has a {} value but is maxCardinality 0 on it", term(x), term(p))
+            }));
         }
     }
     // cls-maxqc1/2 (Profiles §4.3 Table 6): u typed a maxQualifiedCardinality-0
@@ -2185,22 +2150,16 @@ pub fn inconsistencies(dict: &Dict, triples: &[[Id; 3]]) -> Vec<String> {
     // (cls-maxqc1) — any p-value at all when c = owl:Thing (cls-maxqc2). Guarded:
     // only the p-edges of the (few) qualified-cardinality-0 restrictions are scanned.
     for &r in &max_qcard0 {
-        if let (Some(&p), Some(&c)) = (on_prop.get(&r), on_class.get(&r)) {
-            if let Some(pairs) = po.get(&p) {
-                for &(u, y) in pairs {
-                    if subj_types.get(&u).is_some_and(|ts| ts.contains(&r))
-                        && (c == thing
-                            || subj_types.get(&y).is_some_and(|ts| ts.contains(&c)))
-                    {
+        for &p in of(&on_prop, r) {
+            for &c in of(&on_class, r) {
+                for &(u, y) in po.get(&p).into_iter().flatten() {
+                    if typed(u, r) && (c == thing || typed(y, c)) {
+                        let of_class =
+                            if c == thing { String::new() } else { format!(" typed {}", term(c)) };
                         out.push(format!(
-                            "{} has a {} value{} but is maxQualifiedCardinality 0 on it",
+                            "{} has a {} value{of_class} but is maxQualifiedCardinality 0 on it",
                             term(u),
-                            term(p),
-                            if c == thing {
-                                String::new()
-                            } else {
-                                format!(" typed {}", term(c))
-                            }
+                            term(p)
                         ));
                     }
                 }
@@ -2225,6 +2184,7 @@ struct Axioms {
 impl Axioms {
     fn build(all: &FxHashSet<[Id; 3]>, v: &Vocab, o: &Owl) -> Axioms {
         let mut ax = Axioms::default();
+        ax.symmetric.insert(o.different_from);
         let bi = |m: &mut FxHashMap<Id, Vec<Id>>, a: Id, b: Id| {
             m.entry(a).or_default().push(b);
             m.entry(b).or_default().push(a);
@@ -2237,14 +2197,15 @@ impl Axioms {
             } else if p == o.equiv_class {
                 bi(&mut ax.equiv_class, s, obj);
             } else if p == v.ty {
-                if obj == o.symmetric {
-                    ax.symmetric.insert(s);
-                } else if obj == o.transitive {
-                    ax.transitive.insert(s);
-                } else if obj == o.functional {
-                    ax.functional.insert(s);
-                } else if obj == o.inv_functional {
-                    ax.inv_functional.insert(s);
+                for (class, properties) in [
+                    (o.symmetric, &mut ax.symmetric),
+                    (o.transitive, &mut ax.transitive),
+                    (o.functional, &mut ax.functional),
+                    (o.inv_functional, &mut ax.inv_functional),
+                ] {
+                    if obj == class {
+                        properties.insert(s);
+                    }
                 }
             }
         }
@@ -2252,37 +2213,44 @@ impl Axioms {
     }
 }
 
-/// Do two literals PROVABLY denote different values? Conservative: only judges
-/// the numeric tower (by value), and same-datatype string-family literals (by
-/// lexical form); everything else is "cannot tell" = false.
+/// Do two literals PROVABLY denote different values? Only judges the datatypes whose value
+/// spaces it knows: numbers, strings and language-tagged strings, no two of which share a
+/// value. Everything else is "cannot tell" = false.
 fn literal_values_differ(a: &oxrdf::Literal, b: &oxrdf::Literal) -> bool {
-    if a == b {
-        return false;
+    #[derive(PartialEq)]
+    enum Space {
+        Number,
+        String,
+        Tagged,
     }
-    const XSD: &str = "http://www.w3.org/2001/XMLSchema#";
-    let numeric = |d: &str| {
-        matches!(
-            d.strip_prefix(XSD),
-            Some(
-                "integer" | "decimal" | "long" | "int" | "short" | "byte"
-                    | "nonNegativeInteger" | "positiveInteger" | "nonPositiveInteger"
-                    | "negativeInteger" | "unsignedLong" | "unsignedInt" | "unsignedShort"
-                    | "unsignedByte"
-            )
-        )
-    };
-    let (da, db) = (a.datatype(), b.datatype());
-    if numeric(da.as_str()) && numeric(db.as_str()) {
-        if let (Ok(x), Ok(y)) = (a.value().parse::<f64>(), b.value().parse::<f64>()) {
-            return x != y;
+    let space = |l: &oxrdf::Literal| {
+        let datatype = l.datatype();
+        if datatype == oxrdf::vocab::rdf::LANG_STRING {
+            return Some(Space::Tagged);
         }
-        return false;
+        match datatype.as_str().strip_prefix("http://www.w3.org/2001/XMLSchema#")? {
+            "string" => Some(Space::String),
+            "integer" | "decimal" | "long" | "int" | "short" | "byte" | "nonNegativeInteger"
+            | "positiveInteger" | "nonPositiveInteger" | "negativeInteger" | "unsignedLong"
+            | "unsignedInt" | "unsignedShort" | "unsignedByte" => {
+                // An ill-typed literal has no value to compare.
+                cmp_plain_decimal(l.value(), l.value()).map(|_| Space::Number)
+            }
+            _ => None,
+        }
+    };
+    match (space(a), space(b)) {
+        (Some(Space::Number), Some(Space::Number)) => {
+            cmp_plain_decimal(a.value(), b.value()).is_some_and(|order| order.is_ne())
+        }
+        (Some(Space::Tagged), Some(Space::Tagged)) => {
+            let tag = |l: &oxrdf::Literal| l.language().map(str::to_ascii_lowercase);
+            a.value() != b.value() || tag(a) != tag(b)
+        }
+        (Some(Space::String), Some(Space::String)) => a.value() != b.value(),
+        (Some(x), Some(y)) => x != y,
+        _ => false,
     }
-    if da == db && a.language() == b.language() {
-        return matches!(da.as_str().strip_prefix(XSD), Some("string"))
-            || da.as_str() == "http://www.w3.org/1999/02/22-rdf-syntax-ns#langString";
-    }
-    false
 }
 
 #[cfg(test)]

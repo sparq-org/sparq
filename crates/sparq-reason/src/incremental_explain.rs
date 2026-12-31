@@ -739,7 +739,7 @@ impl OwlProver<'_> {
                 }
             }
         }
-        if self.g.mode == OwlMode::CountingFixpoint && !ex.inv_adj.is_empty() {
+        if !ex.inv_adj.is_empty() {
             let mut inv_pairs: Vec<(Id, Id)> = ex
                 .inv_adj
                 .iter()
