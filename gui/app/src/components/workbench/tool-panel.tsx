@@ -17,8 +17,9 @@
 
 import dynamic from "next/dynamic";
 import { Loader2 } from "lucide-react";
-import type { ComponentType } from "react";
+import { useState, type ComponentType } from "react";
 import { QueryWorkbench, QUERY_TOOL_OVERRIDE } from "@/components/workbench/query-workbench";
+import { ToolBoundary } from "@/components/workbench/tool-boundary";
 import { GRAPH_VIEW_TOOL_OVERRIDE } from "@/components/workbench/graph-view-tool.meta";
 import { FULL_TEXT_TOOL_OVERRIDE } from "@/components/workbench/full-text-tool.meta";
 import { STREAMING_TOOL_OVERRIDE } from "@/components/workbench/streaming-tool.meta";
@@ -43,8 +44,27 @@ function PanelLoading() {
   );
 }
 
-const lazyPanel = (loader: () => Promise<{ default: ComponentType }>) =>
-  dynamic(loader, { loading: PanelLoading });
+/** `loader`'s panel, downloaded when it is first shown, and once more after each failure. */
+function lazyPanel(loader: () => Promise<{ default: ComponentType }>): ComponentType {
+  // React keeps the outcome of a lazy component for good, also a failed download. So a failure
+  // makes a new one, for the next time that the panel is mounted.
+  let panel: ComponentType;
+  const renew = () => {
+    panel = dynamic(
+      () =>
+        loader().catch((error: unknown) => {
+          renew();
+          throw error;
+        }),
+      { loading: PanelLoading },
+    );
+  };
+  renew();
+  return function LazyPanel() {
+    const [Panel] = useState(() => panel);
+    return <Panel />;
+  };
+}
 
 // Lazily-imported panels — one webpack chunk each. `.then((m) => ({ default: m.X }))` selects
 // the named export; the panel module (and everything only IT imports, e.g. the graph renderer)
@@ -150,6 +170,12 @@ export function resolveTool(id: string): ToolDef | undefined {
 
 export function ToolPanel({ toolId }: { toolId: string }) {
   const entry = TOOL_PANELS[toolId];
-  if (entry) return <entry.Component />;
+  if (entry) {
+    return (
+      <ToolBoundary>
+        <entry.Component />
+      </ToolBoundary>
+    );
+  }
   return <p className="p-8 text-center text-sm text-muted-foreground">Unknown tool: {toolId}</p>;
 }
