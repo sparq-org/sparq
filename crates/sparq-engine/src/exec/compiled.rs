@@ -998,7 +998,7 @@ pub(super) fn relational_value(x: &Value, y: &Value, arith: bool, f: impl Fn(Ord
             return Value::Bool(false);
         }
     }
-    match value_compare_strict(x, y) {
+    match value_compare_strict(x, y).or_else(|| binary_cmp(x, y)) {
         Some(o) => Value::Bool(f(o)),
         None if arith && as_numeric(x).is_some() && as_numeric(y).is_some() => Value::Bool(false),
         None => Value::Error,
@@ -1071,7 +1071,11 @@ pub(super) enum LitKind<'a> {
     DateTime(Option<ExactTimeline<'a>>),
     /// xsd:date on the timeline (midnight); `None` = ill-formed.
     Date(Option<ExactTimeline<'a>>),
-    /// Another XSD datatype (time, duration, gYear, …): (datatype IRI, lexical).
+    /// xsd:time, a duration, or a Gregorian datatype such as xsd:gYear; `None` = ill-formed.
+    OtherTime(Option<OtherTime<'a>>),
+    /// xsd:hexBinary or xsd:base64Binary; `None` = ill-formed.
+    Binary(Option<Binary<'a>>),
+    /// Another XSD datatype (anyURI, token, …): (datatype IRI, lexical).
     OtherXsd(&'a str, &'a str),
     /// Language-tagged: (lowercased tag, value).
     Lang(String, &'a str),
@@ -1103,7 +1107,13 @@ pub(super) fn lit_kind(v: &Value) -> LitKind<'_> {
             } else if dt == xsd::DATE {
                 LitKind::Date(temporal_of_lit(l).map(|value| value.timeline))
             } else if dt.as_str().starts_with("http://www.w3.org/2001/XMLSchema#") && !budget::canonical_answers() {
-                LitKind::OtherXsd(dt.as_str(), l.value())
+                if OtherTime::covers(dt.as_str()) {
+                    LitKind::OtherTime(OtherTime::of_lit(l.value(), dt.as_str()))
+                } else if Binary::covers(dt.as_str()) {
+                    LitKind::Binary(Binary::of_lit(l.value(), dt.as_str()))
+                } else {
+                    LitKind::OtherXsd(dt.as_str(), l.value())
+                }
             } else {
                 LitKind::Unknown
             }
@@ -1192,7 +1202,10 @@ pub(super) fn values_equal(x: &Value, y: &Value) -> Option<bool> {
         // An ill-formed operand (e.g. a timezone-free dateTimeStamp) is not a value: error.
         (DateTime(Some(_)), Date(Some(_))) | (Date(Some(_)), DateTime(Some(_))) => Some(false),
         // Nor is it known different from a language-tagged literal (#3902): still an error.
-        (DateTime(None) | Date(None), _) | (_, DateTime(None) | Date(None)) => None,
+        (DateTime(None) | Date(None) | OtherTime(None) | Binary(None), _)
+        | (_, DateTime(None) | Date(None) | OtherTime(None) | Binary(None)) => None,
+        (OtherTime(Some(a)), OtherTime(Some(b))) => a.equals(b),
+        (Binary(Some(a)), Binary(Some(b))) => a.compare(b).map(|o| o == Ordering::Equal),
         // A language-tagged literal equals only a literal with the same (ci) tag.
         (Lang(t1, v1), Lang(t2, v2)) => Some(t1 == t2 && v1 == v2),
         (Lang(..), _) | (_, Lang(..)) => Some(false),
@@ -1217,8 +1230,19 @@ pub(super) fn value_compare_strict(x: &Value, y: &Value) -> Option<Ordering> {
         (Lang(..), Lang(..)) | (OtherXsd(..), OtherXsd(..)) if budget::canonical_answers() => None,
         // Same language tag: compare values (the suites' lenient extension).
         (Lang(t1, v1), Lang(t2, v2)) if t1 == t2 => Some(v1.cmp(v2)),
-        // Same other-XSD datatype: lexical order (correct for time, gYear, …).
+        (OtherTime(Some(a)), OtherTime(Some(b))) => a.compare(b),
+        // Same other-XSD datatype: lexical order.
         (OtherXsd(d1, l1), OtherXsd(d2, l2)) if d1 == d2 => Some(l1.cmp(l2)),
+        _ => None,
+    }
+}
+
+/// Binary values by their bytes. ORDER BY keeps the order of their text, which it needs for
+/// the ill-formed ones among them, so [`value_compare_strict`] leaves them out.
+#[cold]
+fn binary_cmp(x: &Value, y: &Value) -> Option<Ordering> {
+    match (lit_kind(x), lit_kind(y)) {
+        (LitKind::Binary(Some(a)), LitKind::Binary(Some(b))) => a.compare(b),
         _ => None,
     }
 }
@@ -1291,7 +1315,8 @@ fn check_comparison_capacity(x: &Value, y: &Value) {
 }
 
 /// The TOTAL-order verdict for a same-family temporal pair `value_compare_strict` left
-/// indeterminate (the mixed-timezone ±14h window) — `None` for every other pair, which
+/// indeterminate (the mixed-timezone ±14h window, a month against 30 days) — `None` for
+/// every other pair, which
 /// keeps the caller's own fallback. Reached ONLY from the `CompareTerm` total order, never
 /// from a relational operator. sq-2k5py
 #[cold]
@@ -1299,6 +1324,7 @@ pub(super) fn temporal_total_cmp(x: &Value, y: &Value) -> Option<Ordering> {
     match (lit_kind(x), lit_kind(y)) {
         (LitKind::DateTime(Some(a)), LitKind::DateTime(Some(b)))
         | (LitKind::Date(Some(a)), LitKind::Date(Some(b))) => Some(ExactTimeline::compare_total(a, b)),
+        (LitKind::OtherTime(Some(a)), LitKind::OtherTime(Some(b))) => Some(a.compare_total(b)),
         _ => None,
     }
 }
@@ -1491,6 +1517,7 @@ impl CompareTerm for Value {
             LitKind::Lang(..) => LiteralKind::Lang,
             LitKind::DateTime(Some(_)) => LiteralKind::DateTime,
             LitKind::Date(Some(_)) => LiteralKind::Date,
+            LitKind::OtherTime(Some(_)) => LiteralKind::OtherTime,
             // Ill-formed numerics/booleans/temporals, other-XSD, unknown datatypes (and the
             // unreachable non-literal case — `compare_terms` gates on the class).
             _ => LiteralKind::Other,
@@ -1574,8 +1601,8 @@ impl CompareTerm for Value {
 /// The TOTAL order for ORDER BY (and the MIN/MAX fallback): SPARQL orders
 /// unbound < blank nodes < IRIs < literals (< triple terms), then literals KIND-FIRST —
 /// a fixed `LiteralKind` rank between literal kinds (numeric < boolean < dateTime <
-/// date < string < language-tagged < other), value order only WITHIN a kind (numerics
-/// by exact value with NaN first, dateTimes by timeline, else lexically).
+/// date < string < language-tagged < other times < other), value order only WITHIN a kind (numerics
+/// by exact value with NaN first, dates, times and durations by value, else lexically).
 ///
 /// sq-vezew: the algorithm lives in `sparq_substrate::compare::compare_terms`,
 /// generic over the `CompareTerm` trait the engine implements for `Value` above — a thin
