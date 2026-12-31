@@ -698,6 +698,10 @@ pattern = "scripts/fetch-inference-suites.sh"
 crates = ["sparq-conformance"]
 
 [[map]]
+pattern = "scripts/fetch-xpath-tests.sh"
+crates = ["sparq-conformance"]
+
+[[map]]
 pattern = "scripts/fetch-jsonld-tests.sh"
 crates = ["sparq-conformance", "sparq-jsonld"]
 
