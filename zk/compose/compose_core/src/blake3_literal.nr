@@ -20,10 +20,15 @@ unconstrained fn split(x: u32, r: u32) -> (Field, Field) {
     ((x & ((1 << r) - 1)) as Field, ((x >> r) | (x << (32 - r))) as Field)
 }
 
-/// x >>> R: x = rot * 2^R - lo * (2^32 - 1) with lo < 2^R and rot < 2^32.
+/// x >>> R.
 fn rotr<let R: u32>(x: u32) -> u32 {
-    // Safety: lo and rot are bounded and tied to x below.
+    // Safety: `check_rotation` accepts one pair only.
     let (lo, rot) = unsafe { split(x, R) };
+    check_rotation::<R>(x, lo, rot)
+}
+
+/// x = rot * 2^R - lo * (2^32 - 1) with lo < 2^R and rot < 2^32.
+fn check_rotation<let R: u32>(x: u32, lo: Field, rot: Field) -> u32 {
     lo.assert_max_bit_size::<R>();
     rot.assert_max_bit_size::<32>();
     let p: Field = (1 << R) as Field;
@@ -36,10 +41,15 @@ unconstrained fn carry_split(s: Field) -> (Field, Field) {
     ((v & 0xFFFFFFFF) as Field, (v >> 32) as Field)
 }
 
-/// (sum of at most three 32-bit terms) mod 2^32, with an explicit carry.
+/// (sum of at most three 32-bit terms) mod 2^32.
 fn add(s: Field) -> u32 {
-    // Safety: out and the carry are bounded and tied to s below.
+    // Safety: `check_sum` accepts one pair only.
     let (out, carry) = unsafe { carry_split(s) };
+    check_sum(s, out, carry)
+}
+
+/// s = out + carry * 2^32 with out < 2^32 and carry < 4.
+fn check_sum(s: Field, out: Field, carry: Field) -> u32 {
     out.assert_max_bit_size::<32>();
     carry.assert_max_bit_size::<2>();
     assert_eq(s, out + carry * 4294967296);
@@ -122,8 +132,12 @@ unconstrained fn to_bytes(x: u32) -> [u8; 4] {
 
 /// A field element below 2^32 by construction, as a u32.
 fn word(x: Field) -> u32 {
-    // Safety: the result is a range-checked u32 equal to x.
+    // Safety: the result is a range-checked u32, and equal to x.
     let w = unsafe { to_u32(x) };
+    check_word(x, w)
+}
+
+fn check_word(x: Field, w: u32) -> u32 {
     assert_eq(w as Field, x);
     w
 }
@@ -134,9 +148,11 @@ fn word(x: Field) -> u32 {
 /// nonzero magnitude.
 pub fn integer_literal_hs(magnitude: u64, negative: bool) -> Field {
     let neg = negative as Field;
-    // Safety: digits are bounded to 0..9 and recombine to the magnitude; sel
-    // is boolean, one-hot and consistent with the digits, all checked below.
+    // Safety: the checks of the digits here and `check_length` accept the canonical digits and
+    // their number only.
     let (digits, sel) = unsafe { lexical(magnitude, negative) };
+    // Each digit is in 0..9, and together they are the magnitude. (In a function of its own,
+    // this check changes the compiled programs, which are pinned.)
     let mut sum: Field = 0;
     for i in 0..20 {
         digits[i].assert_max_bit_size::<4>();
@@ -144,37 +160,7 @@ pub fn integer_literal_hs(magnitude: u64, negative: bool) -> Field {
         sum = sum * 10 + digits[i];
     }
     assert_eq(sum, magnitude as Field);
-    let mut one: Field = 0;
-    for k in 0..20 {
-        assert_eq(sel[k] * sel[k], sel[k]);
-        one += sel[k];
-    }
-    assert_eq(one, 1);
-    // Every slot left of the token is zero.
-    for k in 1..20 {
-        let mut at_least: Field = 0;
-        for j in k..20 {
-            at_least += sel[j];
-        }
-        assert_eq(digits[19 - k] * (1 - at_least), 0);
-    }
-    // The token's first slot holds the sign when negative (so its digit is
-    // zero), and a lone sign is not a token.
-    let mut top: Field = 0;
-    let mut next: Field = 0;
-    for k in 0..20 {
-        top += sel[k] * digits[19 - k];
-        if k > 0 {
-            next += sel[k] * digits[20 - k];
-        }
-    }
-    assert_eq(top * neg, 0);
-    assert_eq(sel[0] * neg, 0);
-    // Canonical form: the leading digit is nonzero unless the magnitude has
-    // one digit.
-    let lead = top + neg * next;
-    let one_digit = sel[0] + neg * sel[1];
-    (lead - 1 + one_digit).assert_max_bit_size::<4>();
+    check_length(neg, digits, sel);
 
     let suffix: [u8; 45] = "\"^^<http://www.w3.org/2001/XMLSchema#integer>".as_bytes();
     let mut words: [u32; 32] = [0; 32];
@@ -225,18 +211,60 @@ pub fn integer_literal_hs(magnitude: u64, negative: bool) -> Field {
     for i in 0..8 {
         let o1 = out1[i] as Field;
         let digest = o1 + two * (out2[i] as Field - o1);
-        // Safety: the bytes are range-checked u8s that recombine to the word.
+        // Safety: `check_bytes` accepts the bytes of the word only.
         let b = unsafe { to_bytes(word(digest)) };
-        let mut sum: Field = 0;
+        check_bytes(digest, b);
         for q in 0..4 {
-            sum += (b[q] as Field) * ((1 << (8 * q)) as Field);
             if (i, q) != (0, 0) {
                 hs = hs * 256 + b[q] as Field;
             }
         }
-        assert_eq(sum, digest);
     }
     hs
+}
+
+/// sel[k] = 1 for the token of k + 1 characters, sign included, and the digits in it are the
+/// canonical ones, without a zero in front.
+fn check_length(neg: Field, digits: [Field; 20], sel: [Field; 20]) {
+    let mut one: Field = 0;
+    for k in 0..20 {
+        assert_eq(sel[k] * sel[k], sel[k]);
+        one += sel[k];
+    }
+    assert_eq(one, 1);
+    // Every slot left of the token is zero.
+    for k in 1..20 {
+        let mut at_least: Field = 0;
+        for j in k..20 {
+            at_least += sel[j];
+        }
+        assert_eq(digits[19 - k] * (1 - at_least), 0);
+    }
+    // The token's first slot holds the sign when negative (so its digit is
+    // zero), and a lone sign is not a token.
+    let mut top: Field = 0;
+    let mut next: Field = 0;
+    for k in 0..20 {
+        top += sel[k] * digits[19 - k];
+        if k > 0 {
+            next += sel[k] * digits[20 - k];
+        }
+    }
+    assert_eq(top * neg, 0);
+    assert_eq(sel[0] * neg, 0);
+    // Canonical form: the leading digit is nonzero unless the magnitude has
+    // one digit.
+    let lead = top + neg * next;
+    let one_digit = sel[0] + neg * sel[1];
+    (lead - 1 + one_digit).assert_max_bit_size::<4>();
+}
+
+fn check_bytes(word: Field, bytes: [u8; 4]) {
+    let mut sum: Field = 0;
+    for q in 0..4 {
+        sum += (bytes[q] as Field) * ((1 << (8 * q)) as Field);
+    }
+    assert_eq(sum, word);
 }
 
 fn std_hs<let L: u32>(lexical: [u8; L]) -> Field {
@@ -293,4 +321,113 @@ fn matches_std_blake3_at_every_length_boundary() {
         integer_literal_hs(9223372036854775808, true),
         std_hs("-9223372036854775808".as_bytes()),
     );
+}
+
+// A prover can give any value where the circuit asks for a hint. Each test below gives one that
+// a single check has to refuse: all others hold.
+
+#[test]
+fn honest_hints_are_accepted() {
+    assert_eq(check_rotation::<8>(0x12345678, 0x78, 0x78123456), 0x78123456);
+    assert_eq(check_sum(0x100000005, 5, 1), 5);
+    assert_eq(check_word(7, 7), 7);
+    check_bytes(0x12345678, [0x78, 0x56, 0x34, 0x12]);
+    check_length(0, digits_of(2, 5), length(2));
+    check_length(1, digits_of(2, 5), length(3));
+}
+
+#[test(should_fail)]
+fn rotation_of_another_word_is_refused() {
+    let _ = check_rotation::<8>(0x12345678, 0x78, 0x78123457);
+}
+
+#[test(should_fail)]
+fn rotation_with_too_many_low_bits_is_refused() {
+    // 0 = (2^32 - 1) * 2^8 - 2^8 * (2^32 - 1)
+    let _ = check_rotation::<8>(0, 256, 0xFFFFFFFF);
+}
+
+#[test(should_fail)]
+fn rotation_beyond_32_bits_is_refused() {
+    // A quotient in the field solves the equation for each choice of the low bits.
+    let _ = check_rotation::<8>(1, 0, 1 / 256);
+}
+
+#[test(should_fail)]
+fn another_sum_is_refused() {
+    let _ = check_sum(0x100000005, 6, 1);
+}
+
+#[test(should_fail)]
+fn sum_without_its_carry_is_refused() {
+    let _ = check_sum(0x100000005, 0x100000005, 0);
+}
+
+#[test(should_fail)]
+fn sum_with_a_carry_from_the_field_is_refused() {
+    let _ = check_sum(1, 0, 1 / 4294967296);
+}
+
+#[test(should_fail)]
+fn another_word_is_refused() {
+    let _ = check_word(7, 8);
+}
+
+#[test(should_fail)]
+fn bytes_of_another_word_are_refused() {
+    check_bytes(0x12345678, [0x78, 0x56, 0x34, 0x13]);
+}
+
+/// The selector for a token of this many characters.
+fn length(characters: u32) -> [Field; 20] {
+    let mut sel: [Field; 20] = [0; 20];
+    sel[characters - 1] = 1;
+    sel
+}
+
+fn digits_of(tens: Field, ones: Field) -> [Field; 20] {
+    let mut digits: [Field; 20] = [0; 20];
+    digits[18] = tens;
+    digits[19] = ones;
+    digits
+}
+
+#[test(should_fail)]
+fn a_length_that_is_no_selector_is_refused() {
+    let mut sel = length(1);
+    sel[0] = 2;
+    sel[1] = -1;
+    check_length(0, digits_of(0, 5), sel);
+}
+
+#[test(should_fail)]
+fn two_lengths_are_refused() {
+    let mut sel = length(1);
+    sel[1] = 1;
+    check_length(0, digits_of(2, 5), sel);
+}
+
+#[test(should_fail)]
+fn a_token_without_the_first_digit_is_refused() {
+    check_length(0, digits_of(2, 5), length(1));
+}
+
+#[test(should_fail)]
+fn a_sign_in_the_place_of_a_digit_is_refused() {
+    check_length(1, digits_of(2, 5), length(2));
+}
+
+#[test(should_fail)]
+fn a_sign_without_a_digit_is_refused() {
+    check_length(1, digits_of(0, 0), length(1));
+}
+
+#[test(should_fail)]
+fn a_zero_in_front_is_refused() {
+    check_length(0, digits_of(0, 5), length(2));
+}
+
+#[test(should_fail)]
+fn a_zero_behind_the_sign_is_refused() {
+    check_length(1, digits_of(0, 5), length(3));
 }

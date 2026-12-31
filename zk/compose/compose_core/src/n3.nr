@@ -127,12 +127,12 @@
 //!
 //! # HONEST STATUS (sq-qhy4)
 //! Research-grade, NOT externally audited; it inherits every soundness caveat
-//! of sec 3 (`derivation.nr`). This is the in-circuit RELATION only -- the
-//! off-circuit witness generator (the `sparq-reason` `reason_n3_proof` /
-//! `n3_proof_tree` `ProofStep` -> slot mapper) and the `verify_manifest`
-//! dispatch that would bind such a proof are follow-ups. Real proofs with the
-//! compiled members: `crates/sparq-zk-compose/tests/inference_circuits.rs`.
-//! Nothing here makes the composition verifier sound.
+//! of sec 3 (`derivation.nr`). This is the in-circuit RELATION only. Making
+//! the inputs from a ProofTree of `sparq-reason` is the work of a host crate,
+//! and the `verify_manifest` dispatch that would bind such a proof is a
+//! follow-up. Real proofs with the compiled members:
+//! `crates/sparq-zk-compose/tests/inference_circuits.rs`. Nothing here makes the
+//! composition verifier sound.
 //!
 //! This relation states SOUNDNESS of derivation ("every disclosed derived row
 //! IS entailed by the committed rules"). COMPLETENESS under entailment ("no

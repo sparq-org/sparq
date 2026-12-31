@@ -142,3 +142,13 @@ fn signed_negative_one_is_not_above_zero() {
 fn signed_unknown_operator_rejects() {
     full_i64_check(integer_token("0".as_bytes()), 6, SIGN_BIT, SIGN_BIT);
 }
+
+#[test]
+fn signed_witness_opens_at_full_capacity() {
+    SignedInteger::from_biased(SIGN_BIT - 1).check(integer_token("-1".as_bytes()), 0, SIGN_BIT, 64);
+}
+
+#[test(should_fail_with = "signed integer requires full capacity")]
+fn signed_witness_is_refused_at_tiny_capacity() {
+    SignedInteger::from_biased(SIGN_BIT - 1).check(integer_token("-1".as_bytes()), 0, SIGN_BIT, 8);
+}

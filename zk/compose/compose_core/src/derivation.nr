@@ -72,9 +72,9 @@
 //! Research-grade, NOT externally audited. This is the in-circuit RELATION,
 //! with compiled `derivation_k{K}_n{N}_m{M}` members (gate counts:
 //! `bench/zk-compose/CONSTRAINT_COUNTS.md`; real proofs:
-//! `crates/sparq-zk-compose/tests/inference_circuits.rs`). The off-circuit
-//! witness generator (the `sparq-reason explain` ProofTree -> slot mapper) and
-//! the `verify_manifest` dispatch are follow-ups.
+//! `crates/sparq-zk-compose/tests/inference_circuits.rs`). Making the inputs
+//! from a ProofTree of `sparq-reason explain` is the work of a host crate, and
+//! the `verify_manifest` dispatch is a follow-up.
 //!
 //! One rule application is the case M=3: two leaves and one firing. A separate
 //! circuit for it (`entail.nr`, two rules, with the rule and the source graphs

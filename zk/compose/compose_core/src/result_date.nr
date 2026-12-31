@@ -469,3 +469,54 @@ fn calendar_opening_16() {
     let committed = "\"1998-06-15\"^^<http://www.w3.org/2001/XMLSchema#date>".as_bytes();
     DateLiteral { token, key: 20231231 }.check(encoding(committed), 4, 20231231, 64);
 }
+
+// 29 February 2024 under each operator, with a bound of the day before, the same day and the day after.
+global LEAP_DAY: [u8; 53] = "\"2024-02-29\"^^<http://www.w3.org/2001/XMLSchema#date>".as_bytes();
+
+fn compared(op: u32, bound: u64, bits: u32) {
+    DateLiteral { token: LEAP_DAY, key: 20240229 }.check(encoding(LEAP_DAY), op, bound, bits);
+}
+
+#[test]
+fn every_operator_accepts_what_holds() {
+    for op in [0, 1, 5] { compared(op, 20240301, 64); }
+    for op in [1, 3, 4] { compared(op, 20240229, 64); }
+    for op in [2, 3, 5] { compared(op, 20240228, 64); }
+}
+
+#[test(should_fail_with = "filter verdict mismatch")]
+fn the_same_day_is_not_before() { compared(0, 20240229, 64); }
+
+#[test(should_fail_with = "filter verdict mismatch")]
+fn a_later_day_is_not_before_or_equal() { compared(1, 20240228, 64); }
+
+#[test(should_fail_with = "filter verdict mismatch")]
+fn the_same_day_is_not_after() { compared(2, 20240229, 64); }
+
+#[test(should_fail_with = "filter verdict mismatch")]
+fn an_earlier_day_is_not_after() { compared(2, 20240301, 64); }
+
+#[test(should_fail_with = "filter verdict mismatch")]
+fn an_earlier_day_is_not_after_or_equal() { compared(3, 20240301, 64); }
+
+#[test(should_fail_with = "filter verdict mismatch")]
+fn another_day_is_not_equal() { compared(4, 20240301, 64); }
+
+#[test(should_fail_with = "filter verdict mismatch")]
+fn the_same_day_is_not_different() { compared(5, 20240229, 64); }
+
+#[test(should_fail_with = "unknown comparison operator")]
+fn a_seventh_operator_is_refused() { compared(6, 20240301, 64); }
+
+#[test(should_fail_with = "date key capacity")]
+fn a_smaller_capacity_is_refused() { compared(4, 20240229, 32); }
+
+// '/' is the character before '0'.
+#[test(should_fail_with = "date digit")]
+fn a_character_below_the_digits_is_refused() { let _ = date_key("\"2024-02-2/\"^^<http://www.w3.org/2001/XMLSchema#date>".as_bytes()); }
+
+// The last 31 bytes of the BLAKE3 digest, computed outside of Noir.
+#[test]
+fn the_encoding_is_the_one_of_the_commitment() {
+    assert_eq(encoding(LEAP_DAY), h2(TYPE_CODE_LITERAL, 0xbb2cee200ff1807b1602a6829f4c06ec67b96de7d918e0d3adb70053f7352c));
+}

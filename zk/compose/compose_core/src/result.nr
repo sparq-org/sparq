@@ -196,3 +196,43 @@ fn rejects_out_of_range_integer() { small_integer_check(0, 2, 7, 100); }
 
 #[test(should_fail_with = "operand encoding mismatch")]
 fn rejects_unbound_integer() { small_integer_check(0, 2, 7, 42); }
+
+fn integer_operand(value: u64) -> Field {
+    h2(TYPE_CODE_LITERAL, crate::blake3_literal::integer_literal_hs(value, false))
+}
+
+#[test]
+fn accepts_the_limits_of_both_digit_lengths() {
+    let values = [0, 9, 10, 99];
+    for i in 0..4 {
+        small_integer_check(integer_operand(values[i] as u64), 4, values[i] as u64, values[i]);
+    }
+}
+
+#[test]
+fn accepts_each_witness_at_its_capacity() {
+    let small: u8 = 99;
+    small.check(integer_operand(99), 4, 99, 8);
+    let large: u64 = 99;
+    large.check(integer_operand(99), 4, 99, 8);
+    large.check(integer_operand(99), 4, 99, 64);
+}
+
+#[test(should_fail_with = "u8 requires tiny integer capacity")]
+fn rejects_a_small_witness_at_full_capacity() {
+    let small: u8 = 42;
+    small.check(integer_operand(42), 4, 42, 64);
+}
+
+// 298 is 42 in eight bits.
+#[test(should_fail_with = "integer exceeds successful-result lane")]
+fn rejects_a_large_witness_at_tiny_capacity() {
+    let large: u64 = 298;
+    large.check(integer_operand(42), 4, 42, 8);
+}
+
+#[test(should_fail_with = "u64 requires an admitted integer capacity")]
+fn rejects_an_unknown_capacity() {
+    let large: u64 = 42;
+    large.check(integer_operand(42), 4, 42, 32);
+}

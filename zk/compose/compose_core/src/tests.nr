@@ -14,7 +14,7 @@ use crate::derivation::{
     derivation_check, RULE_LEAF, RULE_RDFS11, RULE_RDFS2, RULE_RDFS3, RULE_RDFS5, RULE_RDFS7,
     RULE_RDFS9, row_present_in, rule_shape_ok,
 };
-use crate::filter_float::filter_f64_check;
+use crate::filter_float::{filter_f64_check, filter_f64_composable_check};
 use crate::filter_int::{filter_int_check, OP_EQ, OP_GE, OP_GT, OP_LE, OP_LT, OP_NE};
 use crate::filter_signed::{filter_decimal_check, filter_signed_int_check, signed_int_encoding};
 use crate::n3::{
@@ -22,10 +22,13 @@ use crate::n3::{
     BUILTIN_NONE, BUILTIN_NOT_GREATER_THAN, BUILTIN_NOT_LESS_THAN, BUILTIN_PRODUCT, BUILTIN_SUM,
     n3_derivation_check, rule_leaf, SLOT_CONST, SLOT_VAR,
 };
-use crate::hashes::{commit_fold, h2, h3, TYPE_CODE_LITERAL};
+use crate::hashes::{commit_fold, h2, h3, h4, TYPE_CODE_LITERAL};
 use crate::join::{JOIN_DOMAIN, join_eq_check, join_value_commitment};
 use crate::path::path_reach_check;
-use crate::revoke::{revoke_unset_check, revoke_unset_check_committed, SIG_DOMAIN_STATUS_IDX_COMMIT};
+use crate::revoke::{
+    revoke_hidden_ref_check, revoke_unset_check, revoke_unset_check_committed,
+    SIG_DOMAIN_ACCEPTED_STATUS_LEAF, SIG_DOMAIN_STATUS_IDX_COMMIT, SIG_DOMAIN_STATUS_REF_COMMITMENT,
+};
 use crate::sameas::{canon_of, sameas_entails_row};
 use crate::scan::{PatternSpec, scan_check};
 
@@ -272,6 +275,83 @@ fn scan_rejects_oversized_row_count() {
     scan_check::<2, 4, 2>(commitments, p_pattern(), rows, 3, ATTR_BOTH, counts, enc);
 }
 
+// One graph with `count` of two facts, and up to two disclosed rows, for the pattern
+// `?s ?p ?o` that every fact matches.
+fn scan_one_graph(enc: [[Field; 3]; 2], count: u32, rows: [[Field; 3]; 2], row_count: u32) {
+    let leaves = enc.map(|t: [Field; 3]| h3(t[0], t[1], t[2]));
+    let everything = PatternSpec { is_const: [false; 3], const_enc: [0; 3] };
+    scan_check::<1, 2, 2>(
+        [commit_fold(leaves, count)], everything, rows, row_count, [true], [count], [enc],
+    );
+}
+
+// Every slot is in use, for facts and for rows.
+#[test]
+fn scan_accepts_a_full_graph() {
+    let enc = [[S1, P, O1], [S2, P, O2]];
+    scan_one_graph(enc, 2, [enc[1], enc[0]], 2);
+}
+
+// The slots behind the facts and behind the rows are no facts and no rows, whatever they
+// hold.
+#[test]
+fn scan_ignores_padding_that_matches() {
+    scan_one_graph([[S1, P, O1], [S2, P, O2]], 1, [[S1, P, O1], [9, 9, 9]], 1);
+}
+
+// FORGE: a fact in the first slot behind the committed ones.
+#[test(should_fail_with = "disclosed row not in any committed graph")]
+fn scan_rejects_a_row_from_padding() {
+    scan_one_graph([[S1, P, O1], [S2, P, O2]], 1, [[S1, P, O1], [S2, P, O2]], 2);
+}
+
+// FORGE: a row that differs from the only fact in one term.
+#[test(should_fail_with = "disclosed row not in any committed graph")]
+fn scan_rejects_a_row_with_another_subject() {
+    scan_one_graph([[S1, P, O1], [0; 3]], 1, [[S1, P, O1], [S2, P, O1]], 2);
+}
+
+#[test(should_fail_with = "disclosed row not in any committed graph")]
+fn scan_rejects_a_row_with_another_predicate() {
+    scan_one_graph([[S1, P, O1], [0; 3]], 1, [[S1, P, O1], [S1, P_OTHER, O1]], 2);
+}
+
+#[test(should_fail_with = "disclosed row not in any committed graph")]
+fn scan_rejects_a_row_with_another_object() {
+    scan_one_graph([[S1, P, O1], [0; 3]], 1, [[S1, P, O1], [S1, P, O2]], 2);
+}
+
+// FORGE: two facts match and differ in one term. The prover discloses one of them.
+#[test(should_fail_with = "matching triple missing from disclosed rows")]
+fn scan_rejects_a_suppressed_subject() {
+    scan_one_graph([[S1, P, O1], [S2, P, O1]], 2, [[S1, P, O1], [0; 3]], 1);
+}
+
+#[test(should_fail_with = "matching triple missing from disclosed rows")]
+fn scan_rejects_a_suppressed_predicate() {
+    scan_one_graph([[S1, P, O1], [S1, P_OTHER, O1]], 2, [[S1, P, O1], [0; 3]], 1);
+}
+
+#[test(should_fail_with = "matching triple missing from disclosed rows")]
+fn scan_rejects_a_suppressed_object() {
+    scan_one_graph([[S1, P, O1], [S1, P, O2]], 2, [[S1, P, O1], [0; 3]], 1);
+}
+
+// FORGE: one graph counted twice.
+#[test(should_fail_with = "per-graph commitments not strictly increasing (duplicate-inclusion / COUNT forgery)")]
+fn scan_rejects_the_same_graph_twice() {
+    let (enc, counts, commitments) = test_graphs();
+    scan_check::<2, 4, 2>(
+        [commitments[1]; 2],
+        p_pattern(),
+        [[S1, P, O1], [0; 3]],
+        1,
+        ATTR_BOTH,
+        [counts[1]; 2],
+        [enc[1]; 2],
+    );
+}
+
 // ---------------------------------------------------------------------------
 // filter_int -- accept + adversarial.
 // ---------------------------------------------------------------------------
@@ -317,6 +397,21 @@ fn filter_int_all_ops_verdicts() {
 }
 
 #[test]
+fn filter_int_verdicts_below_the_bound() {
+    let digits: [u8; 2] = [50, 53]; // "25"
+    let enc = enc_int_literal(digits);
+    filter_int_check::<2>(enc, OP_LT, 26, true, digits);
+    filter_int_check::<2>(enc, OP_LE, 26, true, digits);
+    filter_int_check::<2>(enc, OP_LE, 25, true, digits);
+    filter_int_check::<2>(enc, OP_LT, 25, false, digits);
+    filter_int_check::<2>(enc, OP_GT, 26, false, digits);
+    filter_int_check::<2>(enc, OP_GE, 26, false, digits);
+    filter_int_check::<2>(enc, OP_EQ, 26, false, digits);
+    filter_int_check::<2>(enc, OP_NE, 26, true, digits);
+    filter_int_check::<2>(enc, OP_NE, 25, false, digits);
+}
+
+#[test]
 fn filter_int_single_digit_zero_is_canonical() {
     let digits: [u8; 1] = [48]; // "0"
     let enc = enc_int_literal(digits);
@@ -345,6 +440,33 @@ fn filter_int_rejects_non_digit_bytes() {
     let digits: [u8; 2] = [49, 65]; // "1A"
     let enc = enc_int_literal(digits);
     filter_int_check::<2>(enc, OP_GT, 0, true, digits);
+}
+
+// The byte below "0". Without the lower limit it would fail later, in `digits[i] - 48`.
+#[test(should_fail_with = "not a decimal digit")]
+fn filter_int_rejects_the_byte_before_zero() {
+    let digits: [u8; 2] = [49, 47]; // "1/"
+    let enc = enc_int_literal(digits);
+    filter_int_check::<2>(enc, OP_GT, 0, true, digits);
+}
+
+#[test]
+fn filter_int_holds_the_largest_u64() {
+    let digits = "18446744073709551615".as_bytes();
+    filter_int_check::<20>(
+        enc_int_literal(digits),
+        OP_EQ,
+        18446744073709551615,
+        true,
+        digits,
+    );
+}
+
+// One more than the largest u64 would be zero if the sum wrapped around.
+#[test(should_fail_with = "attempt to add with overflow")]
+fn filter_int_rejects_a_number_beyond_u64() {
+    let digits = "18446744073709551616".as_bytes();
+    filter_int_check::<20>(enc_int_literal(digits), OP_EQ, 0, true, digits);
 }
 
 #[test(should_fail_with = "non-canonical leading zero")]
@@ -395,6 +517,100 @@ fn filter_f64_ieee_edge_cases() {
 #[test(should_fail_with = "float filter verdict mismatch")]
 fn filter_f64_rejects_lying_verdict() {
     filter_f64_check(F64_TWO_POINT_FIVE, F64_ONE_POINT_FIVE, OP_LT, true);
+}
+
+#[test(should_fail_with = "unknown comparison operator")]
+fn filter_f64_rejects_unknown_op() {
+    filter_f64_check(F64_TWO_POINT_FIVE, F64_ONE_POINT_FIVE, 6, true);
+}
+
+/// Test-side replica of the operand binding for a whole-number `xsd:double`.
+fn enc_double_literal<let D: u32>(digits: [u8; D]) -> Field {
+    let suffix: [u8; 43] = "^^<http://www.w3.org/2001/XMLSchema#double>".as_bytes();
+    let mut token: [u8; D + 45] = [0; D + 45];
+    token[0] = 34;
+    for i in 0..D {
+        token[i + 1] = digits[i];
+    }
+    token[D + 1] = 34;
+    for i in 0..43 {
+        token[D + 2 + i] = suffix[i];
+    }
+    let digest: [u8; 32] = std::hash::blake3(token);
+    let mut hs: Field = 0;
+    for i in 1..32 {
+        hs = hs * 256 + (digest[i] as Field);
+    }
+    h2(TYPE_CODE_LITERAL, hs)
+}
+
+global F64_24: u64 = 0x4038000000000000;
+global F64_25: u64 = 0x4039000000000000;
+global F64_25_AND_A_HALF: u64 = 0x4039800000000000;
+global F64_999999999999999: u64 = 0x430C6BF52633FFF8;
+
+unconstrained fn double_verdicts<let D: u32>(digits: [u8; D], bound: u64, verdicts: [bool; 6]) {
+    let enc = enc_double_literal(digits);
+    for op in 0..6 {
+        filter_f64_composable_check::<D>(enc, op, bound, verdicts[op], digits);
+    }
+}
+
+#[test]
+fn filter_f64_bound_to_its_literal_every_verdict() {
+    // Safety: a test, no proof depends on it.
+    unsafe {
+        double_verdicts("25".as_bytes(), F64_25_AND_A_HALF, BELOW);
+        double_verdicts("25".as_bytes(), F64_25, EQUAL);
+        double_verdicts("25".as_bytes(), F64_24, ABOVE);
+        // Nothing is ordered against NaN.
+        double_verdicts("25".as_bytes(), F64_NAN, [false, false, false, false, false, true]);
+        double_verdicts("0".as_bytes(), F64_NEG_ZERO, EQUAL);
+        // The longest number, which is still exact.
+        double_verdicts("999999999999999".as_bytes(), F64_999999999999999, EQUAL);
+    }
+}
+
+fn double_with_digits(digits: [u8; 2], op: u32, expected: bool) {
+    filter_f64_composable_check::<2>(enc_double_literal(digits), op, F64_POS_ZERO, expected, digits);
+}
+
+#[test(should_fail_with = "not a decimal digit")]
+fn filter_f64_rejects_the_byte_before_zero() {
+    double_with_digits("1/".as_bytes(), OP_GT, true);
+}
+
+#[test(should_fail_with = "not a decimal digit")]
+fn filter_f64_rejects_the_byte_after_nine() {
+    double_with_digits("1:".as_bytes(), OP_GT, true);
+}
+
+#[test(should_fail_with = "non-canonical leading zero")]
+fn filter_f64_rejects_leading_zero() {
+    double_with_digits("05".as_bytes(), OP_GT, true);
+}
+
+#[test(should_fail_with = "unknown comparison operator")]
+fn filter_f64_bound_to_its_literal_rejects_unknown_op() {
+    double_with_digits("25".as_bytes(), 6, true);
+}
+
+#[test(should_fail_with = "float filter verdict mismatch")]
+fn filter_f64_bound_to_its_literal_rejects_lying_verdict() {
+    double_with_digits("25".as_bytes(), OP_GT, false);
+}
+
+#[test(should_fail_with = "operand encoding mismatch")]
+fn filter_f64_rejects_the_digits_of_another_number() {
+    let committed = enc_double_literal("24".as_bytes());
+    filter_f64_composable_check::<2>(committed, OP_EQ, F64_25, true, "25".as_bytes());
+}
+
+// The number 25 as an integer is another term than 25 as a double.
+#[test(should_fail_with = "operand encoding mismatch")]
+fn filter_f64_rejects_an_integer_literal() {
+    let committed = enc_int_literal("25".as_bytes());
+    filter_f64_composable_check::<2>(committed, OP_EQ, F64_25, true, "25".as_bytes());
 }
 
 // ---------------------------------------------------------------------------
@@ -512,6 +728,69 @@ fn filter_signed_int_rejects_leading_zero() {
     filter_signed_int_check::<2>(enc, OP_LT, false, 0, true, true, digits);
 }
 
+/// The six verdicts for a value that is below, equal to or above its bound, in the order
+/// of the operator numbers.
+global BELOW: [bool; 6] = [true, true, false, false, false, true];
+global EQUAL: [bool; 6] = [false, true, false, true, true, false];
+global ABOVE: [bool; 6] = [false, false, true, true, false, true];
+
+unconstrained fn signed_int_verdicts<let MD: u32>(
+    neg: bool,
+    digits: [u8; MD],
+    bound_neg: bool,
+    bound: u64,
+    verdicts: [bool; 6],
+) {
+    let enc = enc_signed_int_literal(neg, digits);
+    for op in 0..6 {
+        filter_signed_int_check::<MD>(enc, op, bound_neg, bound, verdicts[op], neg, digits);
+    }
+}
+
+#[test]
+fn filter_signed_int_every_verdict() {
+    // Safety: a test, no proof depends on it.
+    unsafe {
+        let two = "42".as_bytes();
+        signed_int_verdicts(false, two, false, 43, BELOW);
+        signed_int_verdicts(false, two, false, 42, EQUAL);
+        signed_int_verdicts(false, two, false, 41, ABOVE);
+        signed_int_verdicts(true, two, true, 41, BELOW);
+        signed_int_verdicts(true, two, true, 42, EQUAL);
+        signed_int_verdicts(true, two, true, 43, ABOVE);
+        // The same digits with another sign.
+        signed_int_verdicts(true, two, false, 42, BELOW);
+        signed_int_verdicts(false, two, true, 42, ABOVE);
+        // A bound of minus zero is zero.
+        signed_int_verdicts(false, "0".as_bytes(), true, 0, EQUAL);
+        signed_int_verdicts(false, "0".as_bytes(), false, 0, EQUAL);
+        // The smallest and the largest digit, and the longest number.
+        signed_int_verdicts(false, "90".as_bytes(), false, 90, EQUAL);
+        signed_int_verdicts(true, "9999999999999999999".as_bytes(), true, 9999999999999999998, BELOW);
+    }
+}
+
+#[test(should_fail_with = "not a decimal digit")]
+fn filter_signed_int_rejects_the_byte_before_zero() {
+    let digits = "4/".as_bytes();
+    let enc = enc_signed_int_literal(false, digits);
+    filter_signed_int_check::<2>(enc, OP_GT, false, 0, true, false, digits);
+}
+
+#[test(should_fail_with = "not a decimal digit")]
+fn filter_signed_int_rejects_the_byte_after_nine() {
+    let digits = "4:".as_bytes();
+    let enc = enc_signed_int_literal(false, digits);
+    filter_signed_int_check::<2>(enc, OP_GT, false, 0, true, false, digits);
+}
+
+#[test(should_fail_with = "unknown comparison operator")]
+fn filter_signed_int_rejects_unknown_op() {
+    let digits = "42".as_bytes();
+    let enc = enc_signed_int_literal(false, digits);
+    filter_signed_int_check::<2>(enc, 6, false, 1, true, false, digits);
+}
+
 /// Test-side replica of the DECIMAL operand binding (sign + int + '.' + frac).
 fn enc_decimal_literal<let ID: u32, let FD: u32>(
     neg: bool,
@@ -624,6 +903,91 @@ fn filter_decimal_rejects_negative_zero() {
     let frac_d: [u8; 2] = [48, 48]; // "00"
     let enc = enc_decimal_literal(true, int_d, frac_d);
     filter_decimal_check::<1, 2>(enc, OP_EQ, false, 0, true, true, int_d, frac_d);
+}
+
+unconstrained fn decimal_verdicts<let ID: u32, let FD: u32>(
+    neg: bool,
+    int_digits: [u8; ID],
+    frac_digits: [u8; FD],
+    bound_neg: bool,
+    bound_scaled: u64,
+    verdicts: [bool; 6],
+) {
+    let enc = enc_decimal_literal(neg, int_digits, frac_digits);
+    for op in 0..6 {
+        filter_decimal_check::<ID, FD>(
+            enc,
+            op,
+            bound_neg,
+            bound_scaled,
+            verdicts[op],
+            neg,
+            int_digits,
+            frac_digits,
+        );
+    }
+}
+
+#[test]
+fn filter_decimal_every_verdict() {
+    // Safety: a test, no proof depends on it.
+    unsafe {
+        let (int, frac) = ("19".as_bytes(), "90".as_bytes());
+        decimal_verdicts(false, int, frac, false, 1991, BELOW);
+        decimal_verdicts(false, int, frac, false, 1990, EQUAL);
+        decimal_verdicts(false, int, frac, false, 1989, ABOVE);
+        decimal_verdicts(true, int, frac, true, 1989, BELOW);
+        decimal_verdicts(true, int, frac, true, 1990, EQUAL);
+        decimal_verdicts(true, int, frac, true, 1991, ABOVE);
+        decimal_verdicts(true, int, frac, false, 1990, BELOW);
+        decimal_verdicts(false, int, frac, true, 1990, ABOVE);
+        // A bound of minus zero is zero.
+        decimal_verdicts(false, "0".as_bytes(), "00".as_bytes(), true, 0, EQUAL);
+        // The longest number.
+        decimal_verdicts(
+            false,
+            "9999999999".as_bytes(),
+            "999999999".as_bytes(),
+            false,
+            9999999999999999998,
+            ABOVE,
+        );
+    }
+}
+
+fn decimal_with_digits(int_digits: [u8; 2], frac_digits: [u8; 2], op: u32) {
+    let enc = enc_decimal_literal(false, int_digits, frac_digits);
+    filter_decimal_check::<2, 2>(enc, op, false, 1, true, false, int_digits, frac_digits);
+}
+
+#[test(should_fail_with = "not a decimal digit")]
+fn filter_decimal_rejects_the_byte_before_zero_in_the_integer_part() {
+    decimal_with_digits("1/".as_bytes(), "50".as_bytes(), OP_GT);
+}
+
+#[test(should_fail_with = "not a decimal digit")]
+fn filter_decimal_rejects_the_byte_after_nine_in_the_integer_part() {
+    decimal_with_digits("1:".as_bytes(), "50".as_bytes(), OP_GT);
+}
+
+#[test(should_fail_with = "not a decimal digit")]
+fn filter_decimal_rejects_the_byte_before_zero_in_the_fraction() {
+    decimal_with_digits("15".as_bytes(), "5/".as_bytes(), OP_GT);
+}
+
+#[test(should_fail_with = "not a decimal digit")]
+fn filter_decimal_rejects_the_byte_after_nine_in_the_fraction() {
+    decimal_with_digits("15".as_bytes(), "5:".as_bytes(), OP_GT);
+}
+
+#[test(should_fail_with = "non-canonical leading zero")]
+fn filter_decimal_rejects_leading_zero() {
+    decimal_with_digits("05".as_bytes(), "50".as_bytes(), OP_GT);
+}
+
+#[test(should_fail_with = "unknown comparison operator")]
+fn filter_decimal_rejects_unknown_op() {
+    decimal_with_digits("15".as_bytes(), "50".as_bytes(), 6);
 }
 
 // ---------------------------------------------------------------------------
@@ -744,6 +1108,74 @@ fn revoke_committed_wrong_index_commitment_rejected() {
     revoke_unset_check_committed::<2>(root, wrong_commitment, 0, leaf0, blinding, [leaf1, n23]);
 }
 
+// The fully hidden revocation check. The relying party accepts one status list, `REV_LIST`
+// in version 7, whose bits are those of the tests above. It is leaf 1 of the accepted set.
+// The issuer signed a commitment to `REV_LIST` in version `signed_version`. The prover claims
+// index 0 of `status_list_root` in version `version`.
+global REV_LIST: Field = 0x1157;
+global REV_REF_BLINDING: Field = 0xb2;
+
+fn revoke_hidden_ref(
+    signed_version: u64,
+    version: u64,
+    min_version: u64,
+    status_list_root: Field,
+    siblings: [Field; 2],
+) {
+    let accepted = h4(
+        SIG_DOMAIN_ACCEPTED_STATUS_LEAF,
+        REV_LIST,
+        7,
+        h2(h2(0, 1), h2(0, 0)),
+    );
+    let accepted_set_root = h2(h2(11, accepted), 22);
+    revoke_hidden_ref_check::<2, 2>(
+        h4(
+            SIG_DOMAIN_STATUS_REF_COMMITMENT,
+            REV_LIST,
+            signed_version as Field,
+            REV_REF_BLINDING,
+        ),
+        h3(SIG_DOMAIN_STATUS_IDX_COMMIT, 0, 0xb1),
+        accepted_set_root,
+        min_version,
+        REV_LIST,
+        version,
+        REV_REF_BLINDING,
+        status_list_root,
+        1,
+        [11, 22],
+        0,
+        0,
+        0xb1,
+        siblings,
+    );
+}
+
+#[test]
+fn revoke_hidden_ref_accepts_a_listed_version_from_the_floor_on() {
+    let root = h2(h2(0, 1), h2(0, 0));
+    revoke_hidden_ref(7, 7, 7, root, [1, h2(0, 0)]);
+    revoke_hidden_ref(7, 7, 3, root, [1, h2(0, 0)]);
+}
+
+#[test(should_fail_with = "status-list version is older than the policy floor")]
+fn revoke_hidden_ref_rejects_an_old_version() {
+    revoke_hidden_ref(7, 7, 8, h2(h2(0, 1), h2(0, 0)), [1, h2(0, 0)]);
+}
+
+// FORGE: another version than the one that the issuer signed.
+#[test(should_fail_with = "reference commitment does not open to the proven (list, version)")]
+fn revoke_hidden_ref_rejects_a_version_that_nobody_signed() {
+    revoke_hidden_ref(6, 7, 7, h2(h2(0, 1), h2(0, 0)), [1, h2(0, 0)]);
+}
+
+// FORGE: a status list of the prover, in which no bit is set.
+#[test(should_fail_with = "(list, version, root) is not a member of the accepted set")]
+fn revoke_hidden_ref_rejects_a_list_that_nobody_accepted() {
+    revoke_hidden_ref(7, 7, 7, h2(h2(0, 0), h2(0, 0)), [0, h2(0, 0)]);
+}
+
 // ---------------------------------------------------------------------------
 // [OPUS-4.8] sq-z9l: in-circuit Schnorr-over-Baby-JubJub + hidden-key set
 // membership. Vectors generated by `sparq_zk_compose::issuer` from a REAL
@@ -755,8 +1187,8 @@ fn revoke_committed_wrong_index_commitment_rejected() {
 // ---------------------------------------------------------------------------
 
 use crate::issuer::{
-    assert_in_prime_order_subgroup, assert_on_curve, hidden_issuer_attestation, key_set_membership,
-    Point, reduction_range_bind, schnorr_verify,
+    assert_in_prime_order_subgroup, assert_lt_l, assert_on_curve, hidden_issuer_attestation,
+    key_set_membership, Point, reduction_range_bind, schnorr_verify,
 };
 
 // In-set signer (seed102, index 2 in K).
@@ -988,6 +1420,67 @@ fn reduction_no_wrap_rejects_max_e_at_top_quotient() {
     reduction_range_bind(RW_L_MINUS_1, 7);
 }
 
+/// The group order: the smallest number that is no canonical scalar.
+global GROUP_ORDER: Field = RW_L_MINUS_1 + 1;
+
+#[test]
+fn reduction_accepts_the_largest_scalar() {
+    assert_lt_l(RW_L_MINUS_1);
+    assert_lt_l(0);
+}
+
+#[test(should_fail_with = "call to assert_max_bit_size")]
+fn reduction_rejects_the_group_order_as_scalar() {
+    assert_lt_l(GROUP_ORDER);
+}
+
+// Minus one is below the order as a difference, but not as a number.
+#[test(should_fail_with = "call to assert_max_bit_size")]
+fn reduction_rejects_a_negative_scalar() {
+    assert_lt_l(-1);
+}
+
+#[test(should_fail_with = "call to assert_max_bit_size")]
+fn reduction_rejects_an_eighth_quotient() {
+    reduction_range_bind(0, 8);
+}
+
+// The same challenge, not reduced: one order more in `e`, one less in the quotient.
+#[test(should_fail_with = "call to assert_max_bit_size")]
+fn hidden_issuer_unreduced_challenge_rejected() {
+    schnorr_verify(
+        Point { x: OV_PK_X, y: OV_PK_Y },
+        Point { x: OV_R_X, y: OV_R_Y },
+        OV_S,
+        OV_E + GROUP_ORDER,
+        OV_E_K - 1,
+        IV_M,
+    );
+}
+
+// A second signature from the first without the secret key: `s` plus the group order.
+#[test(should_fail_with = "call to assert_max_bit_size")]
+fn hidden_issuer_unreduced_s_rejected() {
+    schnorr_verify(in_set_pk(), in_set_r(), IV_S + GROUP_ORDER, IV_E, IV_E_K, IV_M);
+}
+
+// Minus `s` gives the same point with x negated. Both coordinates count.
+#[test(should_fail_with = "schnorr verification equation failed")]
+fn hidden_issuer_negated_s_rejected() {
+    schnorr_verify(in_set_pk(), in_set_r(), GROUP_ORDER - IV_S, IV_E, IV_E_K, IV_M);
+}
+
+#[test(should_fail_with = "point is not on Baby-JubJub")]
+fn hidden_issuer_off_curve_r_rejected() {
+    schnorr_verify(in_set_pk(), Point { x: 1, y: 1 }, IV_S, IV_E, IV_E_K, IV_M);
+}
+
+// `R` plus the point of order two is `R` with both coordinates negated.
+#[test(should_fail_with = "not in prime-order subgroup")]
+fn hidden_issuer_torsion_in_r_rejected() {
+    schnorr_verify(in_set_pk(), Point { x: -IV_R_X, y: -IV_R_Y }, IV_S, IV_E, IV_E_K, IV_M);
+}
+
 // [OPUS-4.8] sq-ayv: pin the index-commitment cross-vector so the Rust
 // `status_index_commitment` and this in-circuit `h3(DOMAIN, index, blinding)`
 // stay bit-identical (the cross-binding rests on them computing the same value).
@@ -1088,6 +1581,64 @@ fn holder_pok_rejects_off_curve_key() {
     // (1, 1) is not on Baby-JubJub (1 + 1 != 1 + d).
     let off = Point { x: 1, y: 1 };
     holder_pok(holder_digest(off), HSK, off);
+}
+
+// The key with one coordinate negated is a point of the curve too. Both coordinates count.
+#[test(should_fail_with = "holder key mismatch")]
+fn holder_pok_rejects_the_negated_key() {
+    let negated = Point { x: -HPK_X, y: HPK_Y };
+    holder_pok(holder_digest(negated), HSK, negated);
+}
+
+#[test(should_fail_with = "holder key mismatch")]
+fn holder_pok_rejects_the_key_with_y_negated() {
+    let other = Point { x: HPK_X, y: -HPK_Y };
+    holder_pok(holder_digest(other), HSK, other);
+}
+
+// The point of order two lies on the axis of the neutral point. No secret gives it.
+#[test(should_fail_with = "holder key mismatch")]
+fn holder_pok_rejects_the_point_of_order_two() {
+    let torsion = Point { x: 0, y: -1 };
+    holder_pok(holder_digest(torsion), HSK, torsion);
+}
+
+/// A second secret for the same key: the secret plus the order of the group.
+global HSK_PLUS_ORDER: Field = HSK + RW_L_MINUS_1 + 1;
+
+#[test(should_fail_with = "call to assert_max_bit_size")]
+fn holder_pok_rejects_a_secret_beyond_the_group_order() {
+    holder_pok(HDIG, HSK_PLUS_ORDER, holder_hpk());
+}
+
+fn holder_set_with(hsk: Field, hpk: Point) {
+    let root = h2(h2(0, 0), h2(holder_set_leaf(hpk), 0));
+    hidden_holder_set::<2>(root, hsk, hpk, 2, [0, h2(0, 0)]);
+}
+
+#[test]
+fn hidden_holder_set_accepts_a_set_of_one() {
+    holder_set_with(HSK, holder_hpk());
+}
+
+#[test(should_fail_with = "holder key mismatch")]
+fn hidden_holder_set_rejects_the_negated_key() {
+    holder_set_with(HSK, Point { x: -HPK_X, y: HPK_Y });
+}
+
+#[test(should_fail_with = "holder key mismatch")]
+fn hidden_holder_set_rejects_the_key_with_y_negated() {
+    holder_set_with(HSK, Point { x: HPK_X, y: -HPK_Y });
+}
+
+#[test(should_fail_with = "holder key mismatch")]
+fn hidden_holder_set_rejects_the_point_of_order_two() {
+    holder_set_with(HSK, Point { x: 0, y: -1 });
+}
+
+#[test(should_fail_with = "call to assert_max_bit_size")]
+fn hidden_holder_set_rejects_a_secret_beyond_the_group_order() {
+    holder_set_with(HSK_PLUS_ORDER, holder_hpk());
 }
 
 // ---------------------------------------------------------------------------
@@ -1474,6 +2025,128 @@ fn join_eq_mixed_slots_multi_row_accepts() {
     );
 }
 
+// Two graphs with `count` of two facts each, committed as they are. The rows join on their
+// slots `slot_a` and `slot_b`.
+struct JoinCase {
+    enc_a: [[Field; 3]; 2],
+    count_a: u32,
+    enc_b: [[Field; 3]; 2],
+    count_b: u32,
+    slot_a: u32,
+    slot_b: u32,
+    row_a: [Field; 3],
+    row_b: [Field; 3],
+}
+
+impl JoinCase {
+    // { (S1 P JK) . (S2 P JK) } and { (JK P_OTHER O1) . (JK P_OTHER O2) }
+    fn new() -> Self {
+        let enc_a = [[S1, P, JK], [S2, P, JK]];
+        let enc_b = [[JK, P_OTHER, O1], [JK, P_OTHER, O2]];
+        JoinCase {
+            enc_a,
+            count_a: 2,
+            enc_b,
+            count_b: 2,
+            slot_a: 2,
+            slot_b: 0,
+            row_a: enc_a[1],
+            row_b: enc_b[1],
+        }
+    }
+
+    fn check(self) {
+        let commit = |enc: [[Field; 3]; 2], count: u32| {
+            let leaves = enc.map(|t: [Field; 3]| h3(t[0], t[1], t[2]));
+            commit_fold(leaves, if count <= 2 { count } else { 2 })
+        };
+        join_eq_check::<2, 2>(
+            commit(self.enc_a, self.count_a),
+            commit(self.enc_b, self.count_b),
+            join_value_commitment(JK, JB),
+            self.slot_a,
+            self.slot_b,
+            self.enc_a,
+            self.count_a,
+            self.enc_b,
+            self.count_b,
+            self.row_a,
+            self.row_b,
+            JB,
+        );
+    }
+}
+
+#[test]
+fn join_eq_accepts_full_graphs() {
+    JoinCase::new().check();
+}
+
+// FORGE: a row that differs from a fact in one term. The joined value is right.
+#[test(should_fail_with = "join row A not present in committed graph A")]
+fn join_eq_rejects_a_row_with_another_subject() {
+    let mut case = JoinCase::new();
+    case.row_a = [999, P, JK];
+    case.check();
+}
+
+#[test(should_fail_with = "join row A not present in committed graph A")]
+fn join_eq_rejects_a_row_with_another_predicate() {
+    let mut case = JoinCase::new();
+    case.row_a = [S1, 999, JK];
+    case.check();
+}
+
+#[test(should_fail_with = "join row B not present in committed graph B")]
+fn join_eq_rejects_a_row_with_another_object() {
+    let mut case = JoinCase::new();
+    case.row_b = [JK, P_OTHER, 999];
+    case.check();
+}
+
+// FORGE: a fact in the first slot behind the committed ones.
+#[test(should_fail_with = "join row A not present in committed graph A")]
+fn join_eq_rejects_a_row_from_padding() {
+    let mut case = JoinCase::new();
+    case.count_a = 1;
+    case.check();
+}
+
+// FORGE: graph B with a fact that the commitment doesn't have.
+#[test(should_fail_with = "graph-B commitment mismatch")]
+fn join_eq_rejects_a_forged_graph_b() {
+    let row_a = [S1, P, JK];
+    let row_b = [JK, P_OTHER, O2];
+    join_eq_check::<1, 1>(
+        commit_fold([h3(row_a[0], row_a[1], row_a[2])], 1),
+        commit_fold([h3(JK, P_OTHER, O1)], 1),
+        join_value_commitment(JK, JB),
+        2,
+        0,
+        [row_a],
+        1,
+        [row_b],
+        1,
+        row_a,
+        row_b,
+        JB,
+    );
+}
+
+#[test(should_fail_with = "graph-A size exceeds circuit bucket")]
+fn join_eq_rejects_too_many_facts_in_graph_a() {
+    let mut case = JoinCase::new();
+    case.count_a = 3;
+    case.check();
+}
+
+#[test(should_fail_with = "graph-B size exceeds circuit bucket")]
+fn join_eq_rejects_too_many_facts_in_graph_b() {
+    let mut case = JoinCase::new();
+    case.count_b = 3;
+    case.check();
+}
+
 // ---------------------------------------------------------------------------
 // path_reach_check -- accept + adversarial (sq-3kd2g.2 / #1591, record sec 4).
 // Tiny (D=3, K=1, N=8) monomorphisation for the single-graph cases; a (D=2,
@@ -1759,6 +2432,68 @@ fn path_accepts_chain_spanning_two_graphs() {
     };
     path_reach_check::<2, 2, 4>(
         commitments, P, NA, NC, false, 2, ATTR_BOTH, 2, [NB, NC], [1, 1], enc,
+    );
+}
+
+// ---- path: the last slot, and paths of length zero -------------------------
+
+// A graph that fills its bucket: the edge in the last slot counts.
+#[test]
+fn path_accepts_a_full_graph() {
+    let enc: [[[Field; 3]; 4]; 1] = [[[NA, P, NB], [NB, P, NC], [NC, P, ND], [ND, P, NA]]];
+    let commitments = [commit_fold(enc[0].map(|t: [Field; 3]| h3(t[0], t[1], t[2])), 4)];
+    path_reach_check::<2, 1, 4>(
+        commitments, P, NC, NA, false, 2, PATH_ATTR, 2, [ND, NA], [4], enc,
+    );
+}
+
+#[test(should_fail_with = "graph size exceeds circuit bucket")]
+fn path_rejects_more_facts_than_the_bucket_holds() {
+    let (enc, _counts, commitments) = path_graph();
+    path_reach_check::<3, 1, 8>(
+        commitments, P, NA, NB, false, 3, PATH_ATTR, 1, [NB, GARBAGE, GARBAGE], [9], enc,
+    );
+}
+
+/// `term` as the endpoint of a zero-length path over `path_cross_graphs`: NA is only a
+/// subject there and NC only an object, both in graph A. S2 is only in graph B.
+fn zero_length_path(term: Field, attributed_to_a: bool, attributed_to_b: bool) {
+    let (enc, counts, commitments, idx_a) = path_cross_graphs();
+    let mut attribution: [bool; 2] = [attributed_to_b; 2];
+    attribution[idx_a] = attributed_to_a;
+    path_reach_check::<2, 2, 4>(
+        commitments, P, term, term, true, 2, attribution, 0, [GARBAGE; 2], counts, enc,
+    );
+}
+
+#[test]
+fn path_accepts_zero_length_at_a_term_of_one_graph() {
+    zero_length_path(NA, true, false);
+    zero_length_path(NC, true, false);
+    zero_length_path(S2, false, true);
+    zero_length_path(O2, false, true);
+}
+
+#[test(should_fail_with = "attribution does not match the witnessed chain's source graphs")]
+fn path_rejects_zero_length_attributed_to_a_graph_without_the_term() {
+    zero_length_path(NA, true, true);
+}
+
+// The start of a longer path may be a term of a graph that gives no step. That graph
+// is no source of the answer.
+#[test]
+fn path_attributes_steps_not_the_start_of_a_longer_path() {
+    let g1: [[Field; 3]; 4] = [[NA, P, NB], [0; 3], [0; 3], [0; 3]];
+    let g2: [[Field; 3]; 4] = [[NA, P_OTHER, NC], [0; 3], [0; 3], [0; 3]];
+    let root = |g: [[Field; 3]; 4]| commit_fold(g.map(|t: [Field; 3]| h3(t[0], t[1], t[2])), 1);
+    let (c1, c2) = (root(g1), root(g2));
+    let (enc, commitments, attribution) = if c1.lt(c2) {
+        ([g1, g2], [c1, c2], [true, false])
+    } else {
+        ([g2, g1], [c2, c1], [false, true])
+    };
+    path_reach_check::<2, 2, 4>(
+        commitments, P, NA, NB, true, 2, attribution, 1, [NB, GARBAGE], [1, 1], enc,
     );
 }
 
