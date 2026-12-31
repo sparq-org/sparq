@@ -14,6 +14,7 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 
 import { loadTauriFs } from "./tauri-fs.js";
+import { hasNativeFederation, hasNativeLoader, nativeLoadPath, pickRdfFile } from "./tauri-ipc.js";
 
 /** A well-formed fake of the `@tauri-apps/plugin-fs` module surface. */
 function fakeFsModule() {
@@ -73,4 +74,47 @@ test("loadTauriFs ignores a malformed global (writeTextFile not a function) and 
   // The malformed global is rejected, the bare-import fallback rejects under Node → null,
   // so the store factory degrades to the web backend instead of crashing.
   assert.equal(await loadTauriFs(), null);
+});
+
+test("an incomplete filesystem falls back to browser storage", async (t) => {
+  t.after(clearWindow);
+  for (const key of Object.keys(fakeFsModule())) {
+    setWindow({ __TAURI__: { fs: { ...fakeFsModule(), [key]: undefined } } });
+    assert.equal(await loadTauriFs(), null, key);
+  }
+  setWindow({ __TAURI__: { fs: { ...fakeFsModule(), BaseDirectory: {} } } });
+  assert.equal(await loadTauriFs(), null);
+});
+
+test("a shell without an invocation bridge offers no native imports or federation", async (t) => {
+  t.after(clearWindow);
+  setWindow({ __TAURI_INTERNALS__: {} });
+  assert.equal(hasNativeLoader(), false);
+  assert.equal(hasNativeFederation(), false);
+  assert.deepEqual(await pickRdfFile(), []);
+  assert.equal(await nativeLoadPath("data.nq", "nquads", true), null);
+});
+
+test("native file imports carry graph selection and progress back to the caller", async (t) => {
+  t.after(clearWindow);
+  const progress = { phase: "read", done: 10, total: 20 };
+  const document = { nquads: "<urn:s> <urn:p> <urn:o> <urn:g> .", count: 1, format: "nquads" };
+  const core = {
+    Channel: class {
+      constructor(readonly send: (message: unknown) => void) {}
+    },
+    invoke(command: string, args: { path: string; format: string; preserveGraphs: boolean; onProgress: { send: (message: unknown) => void } }) {
+      assert.equal(command, "load_path");
+      assert.equal(args.path, "/data.nq");
+      assert.equal(args.format, "nquads");
+      assert.equal(args.preserveGraphs, true);
+      args.onProgress.send(progress);
+      return Promise.resolve(document);
+    },
+  };
+  setWindow({ __TAURI__: { core } });
+  assert.ok(hasNativeLoader() && hasNativeFederation());
+  const reports: unknown[] = [];
+  assert.deepEqual(await nativeLoadPath("/data.nq", "nquads", true, (p) => reports.push(p)), document);
+  assert.deepEqual(reports, [progress]);
 });

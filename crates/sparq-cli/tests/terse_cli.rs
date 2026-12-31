@@ -34,7 +34,7 @@ fn keyword_expands_to_canonical_sparql() {
     );
     assert!(out.contains("\"keyword\":\"derivedFrom\""), "{out}");
     assert!(out.contains("\"legendVersion\":\"pkg-keywords/v1\""), "{out}");
-    // The lean CLI build has no V() resolution, so resolutions is always empty.
+    // No V() in the query.
     assert!(out.contains("\"resolutions\":[]"), "{out}");
 }
 
@@ -55,10 +55,9 @@ fn unknown_keyword_loud_fails() {
     assert!(err.contains("unknown keyword"), "stderr: {err}");
 }
 
-/// A `V("phrase")` construct loud-fails in the lean (no-`vectors`) CLI build (the V() ambiguity
-/// caveat is tracked by sq-26fdp).
+/// A `V("phrase")` construct loud-fails without data, and without the `terse-vectors` feature.
 #[test]
-fn v_construct_loud_fails_in_lean_build() {
+fn v_construct_without_data_loud_fails() {
     let (code, out, err) = run3(&["terse", "SELECT ?s WHERE { ?s ?p V(\"some concept\") }"]);
     assert_eq!(code, 2, "stdout: {out}");
     assert!(err.contains("vectors"), "stderr: {err}");
@@ -87,4 +86,73 @@ fn reads_query_from_stdin() {
         stdout.contains("<http://www.w3.org/1999/02/22-rdf-syntax-ns#type>"),
         "{stdout}"
     );
+}
+
+/// `V("phrase")` with a data file, an index directory, and the vectors of an index directory.
+#[cfg(feature = "terse-vectors")]
+#[test]
+fn phrases_become_entities_of_the_given_data() {
+    use sparq_core::Graph;
+    use sparq_vectors::store::VectorStore;
+
+    struct Dir(std::path::PathBuf);
+    impl Drop for Dir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+    let dir = Dir(std::env::temp_dir().join(format!("sparq-terse-cli-{}", std::process::id())));
+    std::fs::create_dir_all(&dir.0).unwrap();
+    let path = |name: &str| dir.0.join(name).to_str().unwrap().to_owned();
+    let (file, index) = (path("data.ttl"), path("index"));
+    let (store, vectors) = (path("terms.spqv"), path("vectors.json"));
+
+    let label = "<http://www.w3.org/2000/01/rdf-schema#label>";
+    let data = ["cat", "dog"].map(|name| format!("<http://e/{name}> {label} \"{name}\" .\n"));
+    std::fs::write(&file, data.concat()).unwrap();
+    let parsed = Graph::load_str(&data.concat(), "turtle").unwrap();
+    let graph = Graph::open_or_create(index.as_ref(), &parsed).unwrap();
+    let mut built = VectorStore::create(&store, 2)
+        .unwrap()
+        .with_fingerprint(&graph);
+    for (name, vector) in [("cat", [1.0, 0.1]), ("dog", [0.1, 1.0])] {
+        let iri = oxrdf::NamedNode::new(format!("http://e/{name}")).unwrap();
+        built
+            .put(graph.id_of(&iri.into()).unwrap(), &vector)
+            .unwrap();
+    }
+    built.finalize().unwrap();
+    drop(graph);
+    std::fs::write(&vectors, r#"{"kitten": [0.9, 0.2]}"#).unwrap();
+
+    let ask = |phrase: &str| format!("ASK {{ ?s ?p V(\"{phrase}\") }}");
+    let (cat, kitten) = (ask("Cat"), ask("kitten"));
+    let in_file: &[&str] = &[&file, "turtle"];
+    let in_index: &[&str] = &[&index];
+    let with_vectors: &[&str] = &[&index, "--vectors", &store, &vectors];
+    for (query, data, method) in [
+        (&cat, in_file, "lexical"),
+        (&cat, in_index, "lexical"),
+        (&cat, with_vectors, "lexical"),
+        (&kitten, with_vectors, "vector"),
+    ] {
+        let (code, out, err) = run3(&[&["terse", query], data].concat());
+        assert_eq!(code, 0, "{data:?}: {err}");
+        assert!(out.contains("ASK { ?s ?p <http://e/cat> }"), "{out}");
+        assert!(out.contains(&format!("\"method\":\"{method}\"")), "{out}");
+    }
+    for (data, message) in [
+        (in_file, "no vector store"),
+        (&[&index, "--vectors", &store], "unexpected arguments"),
+        (
+            &[&file, "turtle", "--vectors", &store, &vectors],
+            "index directory",
+        ),
+        (&[&index, "--vectors", &vectors, &vectors], "truncated"),
+        (&[&index, "--vectors", &store, &store], "terms.spqv"),
+    ] {
+        let (code, _, err) = run3(&[&["terse", &kitten], data].concat());
+        assert_eq!(code, 2, "{data:?}: {err}");
+        assert!(err.to_lowercase().contains(message), "{data:?}: {err}");
+    }
 }

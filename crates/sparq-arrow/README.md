@@ -16,8 +16,8 @@ import/export sits behind the `arrow` feature (OFF by default). The `arrow-*` de
 closure NEVER enters `sparq-core` / `sparq-engine` / the wasm bundle; nothing in the
 workspace default build depends on it. Parquet, IPC, and CSV byte serialization are
 additional opt-in layers (`parquet` / `ipc` / `csv`, each implying `arrow`). The default
-build of *this* crate pulls no Arrow container code — only the dependency-free
-field-name constants and the schema docs.
+build of *this* crate exposes the field-name constants without Arrow container code.
+It still depends on `sparq-engine` and `oxrdf`.
 
 ## 🚀 Quickstart
 
