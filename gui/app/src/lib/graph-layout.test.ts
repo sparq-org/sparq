@@ -115,3 +115,8 @@ test("arrow keys go to the nearest point that way, and stay put when there is no
   assert.equal(pointInDirection(points, 0, "ArrowUp"), 0);
   assert.equal(pointInDirection([], 0, "ArrowUp"), -1);
 });
+
+test("a link to a removed node does not put the node back", () => {
+  const places = placeNodes([node("a")], [edge("a", "gone"), edge("absent", "a")]);
+  assert.deepEqual([...places.keys()], ["a"]);
+});
