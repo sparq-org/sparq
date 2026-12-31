@@ -1178,16 +1178,17 @@ fn densify_segments(segs: &[Node]) -> Result<Vec<Coord<f64>>, GeoError> {
     Ok(out)
 }
 
+/// Is this the same vertex? The computed end of an arc is seldom exactly the written start of
+/// the next segment, and both together would give the curve a tiny spike.
+fn same_vertex(a: Coord<f64>, b: Coord<f64>) -> bool {
+    (a.x - b.x).abs() <= 1e-9 && (a.y - b.y).abs() <= 1e-9
+}
+
 /// Appends `next` onto `out`, dropping a leading point that coincides with the
 /// current tail (segments share their boundary vertex).
 fn append_joined(out: &mut Vec<Coord<f64>>, next: Vec<Coord<f64>>) {
-    let mut iter = next.into_iter();
-    if let (Some(&last), Some(first)) = (out.last(), iter.clone().next()) {
-        if (last.x - first.x).abs() < f64::EPSILON && (last.y - first.y).abs() < f64::EPSILON {
-            iter.next(); // skip the duplicate join point
-        }
-    }
-    out.extend(iter);
+    let shared = matches!((out.last(), next.first()), (Some(&a), Some(&b)) if same_vertex(a, b));
+    out.extend(next.into_iter().skip(usize::from(shared)));
 }
 
 /// Densifies a `gml:Arc` / `gml:ArcString`: a poly-arc through control points,
@@ -1252,12 +1253,15 @@ fn densify_three_point_arc(a: Coord<f64>, b: Coord<f64>, c: Coord<f64>) -> Vec<C
 
     let step = ARC_STEP_DEG.to_radians();
     let n = (sweep / step).ceil().max(1.0) as usize;
+    // The arc has its two ends exactly as they are written.
     let mut out = Vec::with_capacity(n + 1);
-    for k in 0..=n {
+    out.push(a);
+    for k in 1..n {
         let t = sweep * (k as f64) / (n as f64);
         let theta = if ccw { a_ang + t } else { a_ang - t };
         out.push(Coord { x: center.x + r * theta.cos(), y: center.y + r * theta.sin() });
     }
+    out.push(c);
     out
 }
 
@@ -1392,10 +1396,11 @@ fn build_surface_ring(wrap: &Node) -> Result<LineString<f64>, GeoError> {
             ));
         }
         // Close the ring if the densified arcs did not return exactly to start.
-        if let (Some(&first), Some(&last)) = (coords.first(), coords.last()) {
-            if (first.x - last.x).abs() > 1e-9 || (first.y - last.y).abs() > 1e-9 {
-                coords.push(first);
-            }
+        let (first, last) = (coords[0], coords.len() - 1);
+        if same_vertex(first, coords[last]) {
+            coords[last] = first;
+        } else {
+            coords.push(first);
         }
         return Ok(LineString::new(coords));
     }
