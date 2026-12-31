@@ -40,7 +40,8 @@ cargo run -p sparq-server -- --format turtle data.ttl
 # no data file => empty default graph (still answers queries, just no rows)
 cargo run -p sparq-server
 # custom bind addr / format (turtle | ntriples | nquads | trig, and jsonld | rdfxml through the
-# default-on features of those names). A NON-loopback bind
+# default-on features of those names; without --format the file's extension decides, .ttl .nt .nq
+# .trig .jsonld .rdf). Port 0 takes a free port, and the start message names it. A NON-loopback bind
 # (e.g. 0.0.0.0) is REFUSED unless --allow-remote / SPARQ_ALLOW_REMOTE=1 (no auth — see below).
 cargo run -p sparq-server -- --addr 0.0.0.0:8080 --allow-remote --format ntriples data.nt
 ```
@@ -262,7 +263,10 @@ Library surface re-exported from `sparq_server` (behind the default `server` fea
   never installs a timer, so hyper's header-read deadline is inert there and a slow-loris client
   holds a connection (and a `concurrency_limit` slot) open indefinitely; and even with that fixed, a
   complete-header client can still dribble the BODY to hold the slot — `body_read_timeout` closes
-  that complementary hole. Pass `None` on either to opt back out of that guard. With the
+  that complementary hole. Pass `None` on either to opt back out of that guard. When `shutdown`
+  resolves it closes the port, ends event streams and returns after the other requests are answered.
+  If a request is answered before its body is read (`429`, `413`), it takes in the rest of an
+  HTTP/1 body for up to 5 seconds, so that the client gets the answer. With the
   default-off `http2` feature this same function uses hyper-util's h1+h2 auto builder (h2c on a
   plain listener) and retains the timer on the builder's HTTP/1 configuration.
 - `async fn serve_tls(listener: tokio::net::TcpListener, app: axum::Router, tls_config:
@@ -969,7 +973,8 @@ and compactions are refused: they rename the directory. `?persist=true` on an **
 `--restore <FILE>` / `SPARQ_RESTORE` seeds the in-memory store before binding (bootstrap for
 horizontal-scaling stage-2 + PITR base); with `--persist DIR` it is **refused unless** you add
 **`--restore-persist`** / `SPARQ_RESTORE_PERSIST=1`, which writes the artifact through to `DIR`
-crash-safely on start. **Honest scope:** **at-rest encryption of the artifact is out of scope** — the
+crash-safely on start. It does so at **every** start and drops the updates made since, so take
+the option out of the unit file after the first one. **Honest scope:** **at-rest encryption of the artifact is out of scope** — the
 integrity digest detects accidental corruption, not tampering, and is not a confidentiality or
 authenticity guarantee; protect the artifact at the storage tier.
 
@@ -1056,7 +1061,8 @@ marker entry (no `data`) — never silently flattened away.
 **`GET /streams` — CDC poll endpoint (`sparq-server` feature `change-stream`, default OFF;
 `sq-2999l`, gh-906).** The HTTP poll surface over that durable log, in the Amazon-Neptune-Streams
 `GetRecords` shape. Configure a log directory (`--change-stream DIR` / `SPARQ_CHANGE_STREAM`,
-`ServerConfig::change_stream_dir`) and the server (1) RECORDS every published group-commit
+`ServerConfig::change_stream_dir`; not inside the `--persist` directory, which a compaction or a
+restore replaces as a whole) and the server (1) RECORDS every published group-commit
 generation as one ordered change record on the writer thread (possibly containing several
 concurrent SPARQL Updates; `sq-kqofk`), and (2) serves `GET /streams` over it (the route
 is `404` unless the directory is set — the same double-opt-in as `/tpf`). Parameters: `iteratorType`
@@ -1617,8 +1623,9 @@ composing free-form UPDATE strings.
   through the SAME sequenced-writer path (`run_update`) as a `/sparql` update** — budgets,
   atomicity, durability and the gated-update posture are identical.
 - `--templates-file PATH` (env `SPARQ_TEMPLATES_FILE`) makes the store durable: loaded
-  fail-closed at startup (a corrupt file is a startup ERROR, never a silently-empty store),
-  rewritten atomically (write-temp + rename) on every successful `PUT`/`DELETE`.
+  fail-closed at startup (a corrupt file or a missing directory is a startup ERROR, never a
+  silently-empty store), rewritten atomically (write-temp + rename) on every successful
+  `PUT`/`DELETE`. It can't be inside the `--persist` directory.
 
 ```sh
 cargo run -p sparq-server --features templates -- data.ttl --templates
@@ -1826,7 +1833,16 @@ curl -si -X POST http://127.0.0.1:3030/authz/decide -H 'Content-Type: applicatio
 ```
 
 **6. Hardening — flags / env / library.** Each flag overrides its `SPARQ_*` env var; the
-env overrides the default.
+env overrides the default. `--flag VALUE` and `--flag=VALUE` mean the same, and `--help` lists the
+flags of the build and `--version` tells its version. The server refuses to start (exit code 1, the reason on stderr) on an unknown
+flag, a second data file, a value that it can't read, in a flag or in a variable, and on
+`--auth-token-read` without `--auth-token`. It warns about a flag that has no effect without
+another one. An empty variable counts as not set. A switch in the environment is on for `1`, `true`, `yes` or `on` and
+off for `0`, `false`, `no` or `off`.
+
+On Ctrl-C or `SIGTERM` the server takes no new connections, ends `/subscriptions/sse` streams and
+answers the requests that are running. After 30 seconds, or on a second signal, it ends without
+waiting for the rest, with exit code 1.
 
 | Flag | Env | Default | Effect |
 | --- | --- | --- | --- |
@@ -2087,7 +2103,8 @@ the ZK/MPC privacy story — purely operator-log hygiene, complementary to error
 A **richer, structured** sibling of the `audit-log` trail above, for compliance audit trails that
 need a TYPED, self-describing access record per ENFORCED decision rather than a flat `tracing`
 line. **Opt-in:** compile with the `access-audit` cargo feature, then configure a sink with
-`--access-audit <file|stderr>` (env `SPARQ_ACCESS_AUDIT`; the literal `stderr` writes to stderr,
+`--access-audit <file|stderr>` (env `SPARQ_ACCESS_AUDIT`; the file can't be inside the `--persist`
+directory; the literal `stderr` writes to stderr,
 any other value is a file path). Off (no feature, or no sink configured), the module + every call
 site are `#[cfg]`-stripped / short-circuited (`Option` check) — a request pays essentially zero.
 
