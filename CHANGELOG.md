@@ -15,6 +15,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **sparq-prov:** with a clock, `prov_from_proof` puts `prov:generatedAtTime` on each fact that a
+  rule generated. Before, it stood on the rule's activity, which made that activity a
+  `prov:Entity` as well, and PROV allows nothing to be both.
 - **sparq-terse:** a `V("phrase")` that is the label of two entities, or a part of two labels,
   is an error that names both. It used to take one of them.
 
@@ -126,6 +129,10 @@ Only container images were published. Use 0.2.1.
 - **sparq-wasm, @sparq-org/sparq:** `SparqStore.fromStream` loads a document from the
   chunks of a stream, `compact()` frees the space of deleted triples and unused terms,
   and `serializeFramed` writes framed JSON-LD.
+- **sparq-zk (opt-in `vc-bridge`):** `vc_bridge_json::parse_sd_vc_json` splits a derived
+  `bbs-2023` or `ecdsa-sd-2023` credential in JSON-LD, with its `u` (base64url)
+  `proofValue`, into the presentation for the host's verifier.
+  `RegistryEntry::from_commitment` records the method of the commitment it is given.
 - **sparq-jsonld:** `to_rdf::to_rdf_sink` hands each quad to a caller's `RdfSink`, and
   `rdf_text::TripleTermNesting` checks a document that arrives in chunks.
 - **sparq-fedclient:** `Select::stream` runs a planned SELECT over several endpoints. It
@@ -141,6 +148,9 @@ Only container images were published. Use 0.2.1.
   are given by URL, from a caller's `DocumentLoader`.
 - **sparq-jsonld:** `JsonLdError::limit_message` names the processor limit that a document
   passed.
+- **sparq-fedclient:** `SignedHttp` queries and discovers private sources, such as Solid
+  pods. Each `Storage` has its own token or signing function, which is sent only to URLs
+  under its base URL, and can name the default graph of its queries (#2948).
 - **sparq-jsonld:** `to_rdf::to_rdf_sink_str` hands the quads of a document to an
   `RdfSink` from its text, one item at a time of
   a top-level array or of a `@graph` that has only a `@context` before it, and
@@ -328,6 +338,20 @@ Only container images were published. Use 0.2.1.
 - **sparq-solid, sparq-mcp:** a long variable name in a query no longer makes the rewritten
   query many times larger.
 
+- **sparq-mcp:** the `shapes` tool counts only the instances of the class it is asked about,
+  and says `max_count: 1` only where no instance has two values. `text_search` leaves out
+  deleted literals, `stats` also counts the named graphs, and `void` refuses a dataset that is
+  not an IRI. An argument that a tool does not have, or of the wrong type or range, is an
+  error instead of being ignored. For this, `shapes::class_shape` takes the graph, and
+  `shapes::Cardinality` is gone. (#2874)
+- **sparq-mcp:** an invalid request is answered under its own id, and a request with the id
+  `null` is no longer taken for a notification. Text that is not JSON has the error code
+  `-32700`, and a response gets no answer. (#2874)
+- **sparq-mcp, feature `solid`:** `resource_put` and `container_create` refuse names with a
+  fragment or with `.` and `..` segments, and names that differ only in the last slash from an
+  existing resource. Blank nodes with the same label in two documents are no longer one node
+  in a query, and a JSON-LD document with named graphs is refused. (#2874)
+
 - **sparq-engine:** a deadline or a cancelled query also stops expressions with very many
   operands, such as `IN` with a long list, patterns that are built for each row, and results
   with thousands of columns.
@@ -357,6 +381,12 @@ Only container images were published. Use 0.2.1.
 - **sparq-jsonld:** a later context can no longer give a protected term another meaning by a
   reverse property, or remove it with an `@id` or `@reverse` that looks like a keyword.
 
+- **sparq-vc (`vc-api`):** the test service signs and verifies credentials with a JSON literal, such
+  as the `jsonSchema` of a `JsonSchemaCredential`. It refused all of them. `validFrom` and
+  `validUntil` accept every `xsd:dateTimeStamp` and are compared with all their fraction digits,
+  and a credential with the v1 context needs an `issuanceDate`.
+- **sparq-vc, sparq-trust:** a `did:key` whose key type is written with more bytes than needed is
+  refused, so that a key has one DID.
 - **sparq-forms, sparq-mcp:** a derived form has a limited number of parts and amount of text, and stops at the
   deadline of the query limits around it. A form that hits a limit says so in its validation.
   `describe_form` and `validate` run under the limits of the server.
@@ -393,6 +423,10 @@ Only container images were published. Use 0.2.1.
 - **sparq-shacl (`sparql-rl`):** a rule set whose long declarations would be read again for very many IRIs or expressions is
   refused with a limit error.
 
+- **sparq-lws-wasm:** a pod that is nearly full can be restored from its snapshot. The snapshot
+  kept the body that a resource was created with beside the current one, and a separate record for
+  each insert, so `SolidServer.withSnapshot` could refuse it with "insufficient storage" and the
+  pod did not start again. Snapshots that an earlier version wrote are restored too.
 - **Desktop app:** the preview of the Policy tool refuses `SERVICE`, so a pasted query cannot send data to another server.
 
 - **sparq-policy:** a request that says nothing about party collections leaves membership in a collection the policy declares
@@ -414,11 +448,26 @@ Only container images were published. Use 0.2.1.
   of it. (#7733)
 - **sparq-core:** saving or building a store over an earlier one removes its write-ahead
   logs, so the next open does not replay old records over the new data.
+- **sparq-vectors:** a filtered `vec:` query could use the filter of an earlier query after an
+  update that replaced triples without changing their number or the terms, and after a switch
+  to another dataset with the same terms. It then missed answers. Each query now derives its
+  filter from its own graph. `DiskAnnIndex::nearest_filtered` could return too few or wrong
+  neighbours when the matches lie away from the query; it now scans the matches in that case.
+  The default `FilterConfig::prefilter_floor` is 4,096 instead of 256. (#3194)
 
 - **sparq-reason-ql** now returns answers that require two projected variables to
   agree or a projected variable to equal a constant. Branch filters and VALUES see
   the restored bindings. SELECT counts each projected tuple once. Inverse and range
   rewrites preserve the RDF subject restriction on literals.
+- **sparq-serve, sparq-server:** the change log (feature `change-stream`) no longer loses the
+  records that follow a failed write, such as one on a full disk, after it was rebased. It also
+  opens again after a crash in the moment when a new segment file was created, and the name of a
+  new segment file now survives a power failure.
+
+- **sparq-serve:** `NatsSink` (feature `change-sink`) stops using a connection after an error.
+  Before, a late answer of the broker could confirm messages that it had never received, and a
+  message that was sent only in part could damage the next one.
+
 - **sparq-server, sparq-cli:** XML and TSV results keep the base direction of a literal
   (`its:dir` and `@en--rtl`). They dropped it.
 
@@ -436,6 +485,11 @@ Only container images were published. Use 0.2.1.
   Compaction no longer drops a direction that a `@language` container cannot hold, or
   writes a relative IRI that resolves to another IRI. `rdfDirection` no longer converts a
   literal that a value object cannot hold in full.
+
+- **sparq-reason (RIF):** decimals that differ only in a digit beyond the precision of a double are
+  compared exactly also where they have no common scale within 128 bits. Before, such a pair counted
+  as equal. The change is in `Num::cmp_relational` of `sparq-substrate`.
+
 - **sparq-reason:** `MaterializedN3Graph` agreed with a fresh run only for some insert
   orders when a premise joined on the subject of a `log:uri` over a literal that is not a
   plain `xsd:string`, or read a variable written inside a triple term in a builtin
@@ -457,6 +511,10 @@ Only container images were published. Use 0.2.1.
   as nodes. The compacted
   `@context` declares only the prefixes that a JSON-LD processor resolves as written.
 
+- **sparq-shacl:** a call of a custom SPARQL function in a node expression works when its node
+  has other statements too, such as an `rdfs:comment`. Before, the order of the statements
+  decided whether the call was read or refused as unsupported.
+
 - **sparq-server:** with the `brtpf` feature, a binding can hold a literal that contains
   spaces, and the page links of a `GET /tpf` response keep its `values` parameter. Before,
   the first was refused and every page after the first was unrestricted.
@@ -464,6 +522,13 @@ Only container images were published. Use 0.2.1.
 - **sparq-fedclient:** a brTPF binding restricts the position its variable has in the
   pattern, whatever the variable is called, and `BrTpfSource::solutions` returns each match
   once. `encode_bindings_text` takes the pattern as its first argument.
+- **sparq-rsp:** the RSP-QL parser changes only the keywords of a query. Variables such as
+  `?window`, names such as `ex:window` and long strings keep their text, comments are left
+  out, and a `<` in a filter no longer hides the clauses after it. Names of windows and streams mean
+  the same as in SPARQL, also with a relative `BASE` or escapes, and prefixes can stand
+  before `REGISTER`. A `RANGE` or `STEP` of 0, or of more seconds than there are
+  timestamps, is an error and no longer a panic. Windows near the largest timestamp no
+  longer overflow.
 
 - **sparq-fedclient:** the functions that run a join plan (`materialize_*`, `stream_*` and
   `execute_adaptive_*`, for one source or several) no longer join blank nodes of different

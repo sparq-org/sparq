@@ -146,7 +146,7 @@ fn generate_u3_advisors_read_through_their_group() {
         .iter()
         .filter(|ed| ed.request.agent == advisor)
         .collect();
-    assert_eq!(decisions.len(), 3);
+    assert_eq!(decisions.len(), 6, "two clients, three models");
     assert!(decisions.iter().all(|ed| ed.decision == Decision::Allow));
 }
 

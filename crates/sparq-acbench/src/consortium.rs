@@ -37,9 +37,9 @@ use crate::oracle::evaluate;
 use crate::project_mgmt::ChurnStep;
 use crate::workload::AclWrite;
 use crate::{
-    compile_acp, compile_odrl, compile_wac, AcModel, AccessMode, Audience, CompiledPolicy,
-    Condition, Decision, Effect, ExpectedDecision, Expressibility, GenParams, GroupMemberships,
-    IntentRow, QueryClass, QueryFixture, Request, Scope,
+    compile_acp, compile_odrl, compile_wac, statement, AcModel, AccessMode, Audience,
+    CompiledPolicy, Condition, Decision, Effect, ExpectedDecision, Expressibility, GenParams,
+    GroupMemberships, IntentRow, QueryClass, QueryFixture, QuerySolution, Request, Scope, RDF_TYPE,
 };
 
 // ── Pinned epoch ─────────────────────────────────────────────────────────────────────
@@ -54,6 +54,13 @@ const PINNED_EPOCH_SECS: i64 = 1_783_296_000; // 2026-07-06T00:00:00Z
 /// One day in seconds (used for embargo-window arithmetic).
 const DAY_SECS: i64 = 86_400;
 
+// ── Vocabulary ────────────────────────────────────────────────────────────────────────
+
+const DCTERMS_TITLE: &str = "http://purl.org/dc/terms/title";
+const SCHEMA_DATASET: &str = "<https://schema.org/Dataset>";
+const SCHEMA_ARTICLE: &str = "<https://schema.org/Article>";
+const SCHEMA_INSTRUMENT: &str = "<https://schema.org/Instrument>";
+
 // ── Internal dataset structures ───────────────────────────────────────────────────────
 
 /// A single research dataset resource in the consortium.
@@ -66,6 +73,13 @@ struct DatasetResource {
     embargo_end_secs: Option<i64>,
     /// The consortium membership group IRI that may read this after embargo.
     group_uri: String,
+}
+
+impl DatasetResource {
+    /// Its title, as a term.
+    fn title(&self) -> String {
+        format!("\"Dataset {}\"", self.uri)
+    }
 }
 
 /// A paper-in-progress resource.
@@ -228,44 +242,41 @@ pub fn generate(params: &GenParams) -> ConsortiumDataset {
 
     // ── 6. Build N-Quads data graph ───────────────────────────────────────────────────
     let mut data_nquads: Vec<String> = Vec::new();
-    let data_graph = "<https://consortium.example/data>";
-    let rdf_type = "<http://www.w3.org/1999/02/22-rdf-syntax-ns#type>";
-    let dcterms_title = "<http://purl.org/dc/terms/title>";
-    let schema_dataset = "<https://schema.org/Dataset>";
-    let schema_article = "<https://schema.org/Article>";
-    let schema_instrument = "<https://schema.org/Instrument>";
-    let vcard_group = "<http://www.w3.org/2006/vcard/ns#Group>";
-    let vcard_has_member = "<http://www.w3.org/2006/vcard/ns#hasMember>";
-    let schema_member_of = "<https://schema.org/memberOf>";
 
-    // Datasets.
     for ds in &datasets {
-        let r = format!("<{}>", ds.uri);
-        data_nquads.push(format!("{r} {rdf_type} {schema_dataset} {data_graph} ."));
-        data_nquads.push(format!("{r} {dcterms_title} \"Dataset {}\" {data_graph} .", ds.uri));
+        data_nquads.push(statement(&ds.uri, RDF_TYPE, SCHEMA_DATASET));
+        data_nquads.push(statement(&ds.uri, DCTERMS_TITLE, &ds.title()));
     }
 
-    // Papers.
     for paper in &papers {
-        let r = format!("<{}>", paper.uri);
-        data_nquads.push(format!("{r} {rdf_type} {schema_article} {data_graph} ."));
-        data_nquads.push(format!("{r} {dcterms_title} \"Paper {}\" {data_graph} .", paper.uri));
+        data_nquads.push(statement(&paper.uri, RDF_TYPE, SCHEMA_ARTICLE));
+        let title = format!("\"Paper {}\"", paper.uri);
+        data_nquads.push(statement(&paper.uri, DCTERMS_TITLE, &title));
     }
 
-    // Instruments.
     for instr in &instruments {
-        let r = format!("<{}>", instr.uri);
-        data_nquads.push(format!("{r} {rdf_type} {schema_instrument} {data_graph} ."));
+        data_nquads.push(statement(&instr.uri, RDF_TYPE, SCHEMA_INSTRUMENT));
     }
 
     // Membership rolls (vcard:Group with hasMember).
     for roll in &rolls {
-        let g = format!("<{}>", roll.group_uri);
-        data_nquads.push(format!("{g} {rdf_type} {vcard_group} {data_graph} ."));
+        let group = &roll.group_uri;
+        data_nquads.push(statement(
+            group,
+            RDF_TYPE,
+            "<http://www.w3.org/2006/vcard/ns#Group>",
+        ));
         for member in &roll.members {
-            let m = format!("<{member}>");
-            data_nquads.push(format!("{g} {vcard_has_member} {m} {data_graph} ."));
-            data_nquads.push(format!("{m} {schema_member_of} {g} {data_graph} ."));
+            data_nquads.push(statement(
+                group,
+                "http://www.w3.org/2006/vcard/ns#hasMember",
+                &format!("<{member}>"),
+            ));
+            data_nquads.push(statement(
+                member,
+                "https://schema.org/memberOf",
+                &format!("<{group}>"),
+            ));
         }
     }
 
@@ -444,139 +455,14 @@ pub fn generate(params: &GenParams) -> ConsortiumDataset {
     }
 
     // ── 10. Build W2 query fixtures ───────────────────────────────────────────────────
-    let mut queries: Vec<QueryFixture> = Vec::new();
-
-    // Q-point: a member reads a specific embargoed dataset via ODRL model.
-    if let (Some(ds), Some(agent)) = (
-        datasets.iter().find(|d| d.embargo_end_secs.is_some()),
-        all_agents.first(),
-    ) {
-        let sparql = format!(
-            "SELECT ?p ?o WHERE {{ GRAPH <{}> {{ <{}> ?p ?o . }} }}",
-            "https://consortium.example/data", ds.uri
-        );
-        let req = Request {
-            agent: agent.clone(),
-            client: None,
-            resource: ds.uri.clone(),
-            mode: AccessMode::read_only(),
-        };
-        let dec_odrl = evaluate(&AcModel::Odrl, &req, &intents, &group_memberships);
-        let expected_rows = if dec_odrl == Decision::Allow {
-            vec![
-                format!(
-                    "<http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <https://schema.org/Dataset>"
-                ),
-                format!("<http://purl.org/dc/terms/title> \"Dataset {}\"", ds.uri),
-            ]
-        } else {
-            vec![]
-        };
-        queries.push(QueryFixture {
-            class: QueryClass::Point,
-            sparql,
-            expected_rows,
-            agent: agent.clone(),
-            model: AcModel::Odrl,
-        });
-    }
-
-    // Q-scan: list all public datasets (WAC model — only public intents expressed).
-    {
-        let public_uris: Vec<String> = datasets
-            .iter()
-            .filter(|d| d.embargo_end_secs.is_none())
-            .map(|d| d.uri.clone())
-            .collect();
-        let sparql = format!(
-            "SELECT ?dataset WHERE {{ GRAPH <{}> {{ ?dataset <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <https://schema.org/Dataset> . }} }}",
-            "https://consortium.example/data"
-        );
-        let expected_rows = public_uris
-            .iter()
-            .map(|u| format!("?dataset=<{u}>"))
-            .collect();
-        queries.push(QueryFixture {
-            class: QueryClass::Scan,
-            sparql,
-            expected_rows,
-            agent: String::new(), // public query
-            model: AcModel::Wac,
-        });
-    }
-
-    // Q-join: join papers with instruments (ACP model — authenticated read for instruments).
-    if let Some(agent) = all_agents.first() {
-        let sparql = format!(
-            "SELECT ?paper ?instr WHERE {{ GRAPH <{}> {{ ?paper <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <https://schema.org/Article> . ?instr <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <https://schema.org/Instrument> . }} }}",
-            "https://consortium.example/data"
-        );
-        let expected_rows: Vec<String> = instruments
-            .iter()
-            .flat_map(|instr| {
-                papers
-                    .iter()
-                    .filter_map(|paper| {
-                        let instr_req = Request {
-                            agent: agent.clone(),
-                            client: None,
-                            resource: instr.uri.clone(),
-                            mode: AccessMode::read_only(),
-                        };
-                        let paper_req = Request {
-                            agent: agent.clone(),
-                            client: None,
-                            resource: paper.uri.clone(),
-                            mode: AccessMode::read_only(),
-                        };
-                        if evaluate(&AcModel::Acp, &instr_req, &intents, &group_memberships)
-                            == Decision::Allow
-                            && evaluate(&AcModel::Acp, &paper_req, &intents, &group_memberships)
-                                == Decision::Allow
-                        {
-                            Some(format!("?paper=<{}> ?instr=<{}>", paper.uri, instr.uri))
-                        } else {
-                            None
-                        }
-                    })
-                    .collect::<Vec<_>>()
-            })
-            .collect();
-        queries.push(QueryFixture {
-            class: QueryClass::Join,
-            sparql,
-            expected_rows,
-            agent: agent.clone(),
-            model: AcModel::Acp,
-        });
-    }
-
-    // Q-agg: count datasets readable by a consortium member (ODRL).
-    if let Some(agent) = all_agents.first() {
-        let sparql = format!(
-            "SELECT (COUNT(?dataset) AS ?cnt) WHERE {{ GRAPH <{}> {{ ?dataset <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <https://schema.org/Dataset> . }} }}",
-            "https://consortium.example/data"
-        );
-        let readable_count: usize = datasets
-            .iter()
-            .filter(|d| {
-                let req = Request {
-                    agent: agent.clone(),
-                    client: None,
-                    resource: d.uri.clone(),
-                    mode: AccessMode::read_only(),
-                };
-                evaluate(&AcModel::Odrl, &req, &intents, &group_memberships) == Decision::Allow
-            })
-            .count();
-        queries.push(QueryFixture {
-            class: QueryClass::Aggregate,
-            sparql,
-            expected_rows: vec![format!("?cnt={readable_count}")],
-            agent: agent.clone(),
-            model: AcModel::Odrl,
-        });
-    }
+    let queries = build_queries(
+        &datasets,
+        &papers,
+        &instruments,
+        &all_agents[0],
+        &intents,
+        &group_memberships,
+    );
 
     // ── 11. Build embargo-flip churn steps (W3) ───────────────────────────────────────
     //
@@ -774,6 +660,89 @@ pub fn generate(params: &GenParams) -> ConsortiumDataset {
 }
 
 // ── Helpers ───────────────────────────────────────────────────────────────────────────
+
+/// Build W2 query fixtures, four queries for each of the three models.
+///
+/// - Q-point: explicit `GRAPH` lookup of an embargoed dataset, by its owner.
+/// - Q-scan: all datasets, by somebody who isn't signed in.
+/// - Q-join: every paper with every instrument, by a member of the consortium.
+/// - Q-agg: COUNT of all datasets, by the member.
+fn build_queries(
+    datasets: &[DatasetResource],
+    papers: &[PaperResource],
+    instruments: &[InstrumentResource],
+    member: &str,
+    intents: &[IntentRow],
+    groups: &GroupMemberships,
+) -> Vec<QueryFixture> {
+    // The first dataset under embargo, or the first one if none is.
+    let known = datasets
+        .iter()
+        .find(|d| d.embargo_end_secs.is_some())
+        .unwrap_or(&datasets[0]);
+    let title = known.title();
+    let point = [(RDF_TYPE, SCHEMA_DATASET), (DCTERMS_TITLE, &title)].map(|(predicate, object)| {
+        QuerySolution::new([&format!("<{predicate}>"), object], [&known.uri])
+    });
+
+    let owner = format!("{}#owner", known.uri);
+
+    let all_datasets: Vec<QuerySolution> = datasets
+        .iter()
+        .map(|d| QuerySolution::new([&format!("<{}>", d.uri)], [&d.uri]))
+        .collect();
+
+    let mut pairs = Vec::new();
+    for paper in papers {
+        for instrument in instruments {
+            pairs.push(QuerySolution::new(
+                [
+                    &format!("<{}>", paper.uri),
+                    &format!("<{}>", instrument.uri),
+                ],
+                [&paper.uri, &instrument.uri],
+            ));
+        }
+    }
+
+    let queries = [
+        (
+            QueryClass::Point,
+            format!(
+                "SELECT ?p ?o WHERE {{ GRAPH <{0}> {{ <{0}> ?p ?o }} }}",
+                known.uri
+            ),
+            owner.as_str(),
+            point.to_vec(),
+        ),
+        (
+            QueryClass::Scan,
+            format!("SELECT ?dataset WHERE {{ ?dataset <{RDF_TYPE}> {SCHEMA_DATASET} }}"),
+            "",
+            all_datasets.clone(),
+        ),
+        (
+            QueryClass::Join,
+            format!(
+                "SELECT ?paper ?instr WHERE {{ \
+                 ?paper <{RDF_TYPE}> {SCHEMA_ARTICLE} . \
+                 ?instr <{RDF_TYPE}> {SCHEMA_INSTRUMENT} }}"
+            ),
+            member,
+            pairs,
+        ),
+        (
+            QueryClass::Aggregate,
+            format!(
+                "SELECT (COUNT(?dataset) AS ?cnt) WHERE {{ \
+                 ?dataset <{RDF_TYPE}> {SCHEMA_DATASET} }}"
+            ),
+            member,
+            all_datasets,
+        ),
+    ];
+    QueryFixture::for_all_models(queries, intents, groups)
+}
 
 /// Convert a pinned-epoch Unix timestamp (seconds) to an ISO 8601 dateTime string.
 ///
