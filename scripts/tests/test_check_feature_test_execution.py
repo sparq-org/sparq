@@ -604,6 +604,50 @@ class TestScriptAndNpmSuites(TreeCase):
                 )
                 self.assertEqual(self.findings() == [], runs)
 
+    def test_npm_files_without_a_test_script(self):
+        self.write("package.json", "{}")
+        self.write("packages/p/package.json", '{"scripts": {"build": "x"}}')
+        for file in ("test/smoke.mjs", "tests/check.cjs", "src/a.test.ts", "b.spec.js",
+                     "src/__tests__/view.tsx"):
+            with self.subTest(file):
+                self.write("packages/p/" + file, "")
+                found = self.findings()
+                self.assertEqual(len(found), 1, found)
+                self.assertIn("packages/p", found[0])
+                self.assertIn(file, found[0])
+                self.assertIn("test:unit", found[0])
+                (self.root / "packages/p" / file).unlink()
+
+    def test_only_the_package_that_owns_a_test_needs_a_script(self):
+        self.write("package.json", "{}")
+        for file in ("node_modules/x.test.js", "fixtures/a.spec.ts", "tests/w3c/s/c.js", "target/b.test.mjs",
+                     "tests/README.md", "src/latest.js", "packages/p/test/check.js"):
+            self.write(file, "")
+        self.write("packages/p/package.json", '{"scripts": {"test": "node --test"}}')
+        self.workflow("npm test -w packages/p")
+        self.assertEqual(self.findings(), [])
+
+    def test_npm_exception_covers_one_file_until_a_script_exists(self):
+        self.write("package.json", "{}")
+        self.write("bench/a.test.mjs", "")
+        self.assertEqual(len(self.findings()), 1)
+        self.allowlist = [{"package": ".", "test": "bench/a.test.mjs", "reason": "Standalone"}]
+        self.assertEqual(self.findings(), [])
+        self.write("bench/b.test.mjs", "")
+        found = self.findings()
+        self.assertEqual(len(found), 1, found)
+        self.assertIn("b.test.mjs", found[0])
+        self.write("package.json", '{"scripts": {"test:unit": "node --test"}}')
+        self.workflow("npm run test:unit")
+        self.assertIn("STALE", self.findings()[0])
+
+    def test_npm_exception_needs_a_reason(self):
+        self.write("package.json", "{}")
+        self.write("a.test.js", "")
+        self.allowlist = [{"package": ".", "test": "a.test.js", "reason": "  "}]
+        with self.assertRaisesRegex(SystemExit, "written reason"):
+            self.findings()
+
 
 # ---------------------------------------------------------------------------
 # The --self-test the nightly matrix job runs

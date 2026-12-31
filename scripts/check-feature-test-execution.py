@@ -25,6 +25,7 @@
 #       (being shellcheck'd, or named in a `paths:` filter or comment, does not count).
 #   (d) every package.json with a `test` / `test:unit` script: a non-advisory workflow
 #       step must run that script in the package, or `node --test` over its files.
+#       Packages with test files and neither script need a reason for each file.
 #
 # CI EXECUTORS (each may cover a gated test)
 #   1. Feature-matrix leg: .github/feature-matrix.d/*.yml, assembled by
@@ -483,8 +484,7 @@ def load_workflow_executors(
 def load_allowlist(allowlist_path: Path) -> list[dict[str, object]]:
     """Load the explicit allowlist.
 
-    Returns an empty list if the file does not exist. Each entry must have
-    ``crate``, ``test`` (its file, relative to the crate), ``features`` and ``reason``.
+    Each test path is relative to its crate or npm package.
     """
     if not allowlist_path.exists():
         return []
@@ -492,7 +492,8 @@ def load_allowlist(allowlist_path: Path) -> list[dict[str, object]]:
         data = json.load(fh)
     entries = data.get("allowlist", [])
     for i, entry in enumerate(entries):
-        for key in ("crate", "test", "features", "reason"):
+        fields = ("package",) if "package" in entry else ("crate", "features")
+        for key in (*fields, "test", "reason"):
             if key not in entry:
                 sys.stderr.write(
                     "error: allowlist entry [{}] is missing required key '{}'\n".format(
@@ -500,6 +501,8 @@ def load_allowlist(allowlist_path: Path) -> list[dict[str, object]]:
                     )
                 )
                 sys.exit(1)
+        if not isinstance(entry["reason"], str) or not entry["reason"].strip():
+            sys.exit(f"error: allowlist entry {i} needs a written reason")
     return entries
 
 
@@ -510,7 +513,7 @@ def _allowlist_covers(
 
     Exact on both, so that an entry cannot excuse a test that someone adds later.
     """
-    return (entry["crate"], entry["test"]) == (crate, test) and features == set(entry["features"])
+    return (entry.get("crate"), entry["test"]) == (crate, test) and features == set(entry["features"])
 
 
 # ---------------------------------------------------------------------------
@@ -726,17 +729,43 @@ def _npm_run(cwd: str, words: list[str]) -> tuple[str, str] | None:
     return package, script or ""
 
 
+# `tests/w3c` holds the downloaded suites, which git ignores.
+_NPM_IGNORED = {"node_modules", "fixtures", "target", ".git", "w3c"}
+_NPM_TEST_SCRIPTS = {"test", "test:unit"}
+
+
+def _npm_test_files(directory: Path) -> list[str]:
+    """Find JS and TS tests up to the next package boundary."""
+    tests = []
+    for base, dirs, files in os.walk(directory):
+        rel = Path(base).relative_to(directory)
+        if rel.parts and "package.json" in files:
+            dirs.clear()
+            continue
+        dirs[:] = [d for d in dirs if d not in _NPM_IGNORED]
+        in_tests = (rel.parts and rel.parts[0] in ("test", "tests")) or "__tests__" in rel.parts
+        for file in files:
+            if not re.search(r"\.[cm]?[jt]sx?$", file) or file.endswith(".d.ts"):
+                continue
+            if in_tests or re.search(r"(?:^|[._-])(?:test|spec)\.[^.]+$|^test[-_]", file):
+                tests.append(str(rel / file))
+    return sorted(tests)
+
+
 def unrun_npm_tests(root: Path, commands: list[tuple[str, str]]) -> list[tuple[str, str]]:
-    """``(package directory, script)`` for each unit-test script no workflow runs."""
+    """Return each missing script run or test file without a script, by package."""
     ran = {_npm_run(cwd, words) for cwd, words in simple_commands(commands)}
     missing: list[tuple[str, str]] = []
     for manifest in sorted(root.rglob("package.json")):
         rel = manifest.parent.relative_to(root)
-        if {"node_modules", "fixtures", "target"} & set(rel.parts):
+        if _NPM_IGNORED.intersection(rel.parts):
             continue
         package = json.loads(manifest.read_text(encoding="utf-8"))
         node = re.compile(r"\bnode\b.*\s--test\s.*\b" + re.escape(str(rel)) + "/")
-        for script in sorted({"test", "test:unit"} & set(package.get("scripts", {}))):
+        scripts = _NPM_TEST_SCRIPTS.intersection(package.get("scripts", {}))
+        if not scripts:
+            missing.extend((str(rel), file) for file in _npm_test_files(manifest.parent))
+        for script in sorted(scripts):
             names = {str(rel), package.get("name")}
             if not any((name, script) in ran for name in names) and not any(
                 cwd == "." and node.search(line) for cwd, line in commands
@@ -867,14 +896,6 @@ def check(
                 )
             )
     findings = ["\n  - ".join(tests) + "\n    " + fix for fix, tests in by_remedy.items()]
-    findings += [
-        "STALE: allowlist entry {}/{} {{{}}} matches no unmapped test\n"
-        "    Fix: delete it from scripts/check-feature-test-execution.allowlist.json".format(
-            entry["crate"], entry["test"], ", ".join(entry["features"])
-        )
-        for i, entry in enumerate(allowlist)
-        if i not in needed
-    ]
     not_run = "NOT RUN: {}: no gating workflow step runs it\n    Fix: add this step to {}:\n      {}"
     findings += [
         not_run.format(
@@ -884,14 +905,30 @@ def check(
         )
         for suite in unrun_suites(root, commands)
     ]
-    findings += [
-        not_run.format(
-            "npm script `{}` of {}".format(script, package),
-            "a job that installs the package, for example in .github/workflows/js.yml",
-            "run: npm run {}\n      working-directory: {}".format(script, package),
-        )
-        for package, script in unrun_npm_tests(root, commands)
-    ]
+    for package, test in unrun_npm_tests(root, commands):
+        if test in _NPM_TEST_SCRIPTS:
+            findings.append(not_run.format(
+                "npm script `{}` of {}".format(test, package),
+                "a job that installs the package, for example in .github/workflows/js.yml",
+                "run: npm run {}\n      working-directory: {}".format(test, package),
+            ))
+            continue
+        entries = [i for i, e in enumerate(allowlist)
+                   if (e.get("package"), e["test"]) == (package, test)]
+        needed.update(entries)
+        if not entries:
+            findings.append(
+                f"NO SCRIPT: npm package {package} has {test} but no test or test:unit script\n"
+                f"    Fix: add a test script to {package}/package.json and run it in CI."
+            )
+    for i, entry in enumerate(allowlist):
+        if i not in needed:
+            owner = entry.get("package", entry.get("crate"))
+            features = " {" + ", ".join(entry["features"]) + "}" if "crate" in entry else ""
+            findings.append(
+                f"STALE: allowlist entry {owner}/{entry['test']}{features} matches no unmapped test\n"
+                "    Fix: delete it from scripts/check-feature-test-execution.allowlist.json"
+            )
     return (len(findings) == 0, findings)
 
 

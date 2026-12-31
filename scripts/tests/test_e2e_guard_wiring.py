@@ -206,6 +206,40 @@ class TestGuardWiring(unittest.TestCase):
 
 
 class TestCheckerSeesEveryJob(unittest.TestCase):
+    def test_inline_grep_gate_needs_a_written_waiver(self) -> None:
+        workflow = "deploy-terraform-lint.yml"
+        name = "secret-literal grep (advisory)"
+        jobs = {k: v for k, v in checker.load_registry(REPO_ROOT).items()
+                if v["workflow"] == workflow}
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            workflows = root / ".github" / "workflows"
+            workflows.mkdir(parents=True)
+            (workflows / workflow).write_bytes((WORKFLOWS / workflow).read_bytes())
+            registry = root / ".github" / "advisory-registry.json"
+            registry.write_text(json.dumps({"jobs": jobs}))
+            self.assertEqual(checker.check_workflows(root), [])
+            for reason in (None, "  ", True):
+                with self.subTest(reason=reason):
+                    if reason is None:
+                        jobs[name].pop("gate_script_waiver", None)
+                    else:
+                        jobs[name]["gate_script_waiver"] = reason
+                    registry.write_text(json.dumps({"jobs": jobs}))
+                    findings = checker.check_workflows(root)
+                    self.assertEqual(len(findings), 1, findings)
+                    self.assertIn(f"C3: {workflow}: advisory job {name!r}", findings[0])
+                    self.assertIn("grep", findings[0])
+
+    def test_grep_assertion_depends_on_the_failure_branch(self) -> None:
+        self.assertTrue(checker._grep_assertion("if grep x file; then exit 1; fi"))
+        self.assertTrue(checker._grep_assertion("if ! grep -q x file; then exit 2; fi"))
+        for run in ("if grep -q x file; then echo found; fi; exit 1",
+                    "echo 'if grep x file; then exit 1; fi'", "grep x log || true"):
+            with self.subTest(run=run):
+                self.assertFalse(checker._grep_assertion(run))
+                self.assertEqual(checker.find_gate_scripts_in_block("  - run: " + run), [])
+
     def test_parse_jobs_agrees_with_a_yaml_parser(self) -> None:
         """`parse_jobs` is regex-based; a spelling it cannot read would hide the job."""
         parsed = {

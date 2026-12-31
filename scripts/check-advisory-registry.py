@@ -21,8 +21,8 @@
 #  C3: no run-step that invokes a GATE-CLASSIFIED command may live inside an
 #      advisory-named job without an explicit `gate_script_waiver` entry in the
 #      registry for that job. #3773: gate classification is now LANGUAGE-AGNOSTIC —
-#      python, shell, node AND npm scripts (resolved through package.json to the
-#      command they actually run). The old rule only matched `scripts/*gate*.py`, so
+#      Python, shell and Node script invocations, npm aliases and inline grep
+#      assertions that exit nonzero. The old rule only matched `scripts/*gate*.py`, so
 #      a gate implemented in shell or npm needed no waiver at all and the registry
 #      could not see it: that is the structural reason the site determinism
 #      grep-gate (`npm run test:e2e:grep-gate` → `bash e2e/support/no-timeout-gate.sh`)
@@ -44,7 +44,8 @@
 #      followed by `|| true`, `|| :`, `|| echo …`, `|| printf …`, `|| sleep …`, `|| exit 0`,
 #      `|| return 0`, or a `|| { … }` / `|| ( … )` group that neither exits non-zero,
 #      sets a variable nor continues a loop (quoted text does not count), unless every command it covers only prints, tests or cleans up (QUIET_COMMANDS);
-#      and `set +e` with no later read of `$?` or `PIPESTATUS`. Command substitutions
+#      and `set +e` with no later read of `$?` or `PIPESTATUS`. A saved status must
+#      be read. Printing it before an unconditional success still loses it. Command substitutions
 #      are not covered: their output, not their status, is what the script goes on to use.
 #      NOT detected: `if ! cmd; then echo …; fi`; a command after `set +e` whose status
 #      is not the one read; `cmd | tee log` in a step without `pipefail`; a command inside
@@ -76,6 +77,7 @@
 # Workflow-level `name:` at indent 0 is NOT checked — only job-level `name:` values.
 #
 # GATE-CLASSIFIED COMMANDS (C3), derived from what the workflows ACTUALLY RUN:
+#   * an inline `if grep …; then … exit 1; fi` assertion;
 #   * a script path in a `run:` step whose FILENAME carries a gate-ish token
 #     (`gate`, `ratchet`, `tripwire`, `guard`) in any of .py/.sh/.bash/.mjs/.js/.ts —
 #     e.g. mutants-gate.py, coverage-gate.py, no-timeout-gate.sh, no-sleep-gate.sh,
@@ -284,6 +286,24 @@ def load_npm_scripts(root: Path) -> dict[str, list[str]]:
     return scripts
 
 
+def _grep_assertion(command: str) -> bool:
+    """Does a simple grep branch explicitly fail the step?"""
+    shell = QUOTED_RE.sub('""', command.replace("\\\n", " "))
+    in_grep = False
+    for part in re.split(r"[;\n]", shell):
+        part = part.strip()
+        if re.match(r"(?:if|else|elif|fi)\b", part):
+            in_grep = bool(re.match(r"if\s+(?:!\s+)?grep\s", part))
+        elif in_grep and re.fullmatch(r"(?:then\s+)?exit\s+[1-9]\d*", part):
+            return True
+    return False
+
+
+def _has_gate_waiver(entry: dict | None) -> bool:
+    reason = (entry or {}).get("gate_script_waiver")
+    return isinstance(reason, str) and bool(reason.strip())
+
+
 def classify_command(command: str, npm_scripts: dict[str, list[str]],
                      _depth: int = 0) -> list[str]:
     """Gate-classified invocations inside ONE command/run-block, any language.
@@ -292,7 +312,7 @@ def classify_command(command: str, npm_scripts: dict[str, list[str]],
     `npm run X` into X's own command(s) so an npm alias cannot hide a gate; the depth
     bound keeps a self-referential script table from looping.
     """
-    hits: list[str] = []
+    hits = ["inline grep assertion"] if _grep_assertion(command) else []
     for script in SCRIPT_PATH_RE.findall(command):
         if _is_gate_ish(Path(script).name):
             hits.append(script)
@@ -336,6 +356,10 @@ GROUP_HANDLES_RE = re.compile(r"\b(?:exit|return)\s+[^0\s;})]|\b(?:false|continu
 QUOTED_RE = re.compile(r"""\$\{\{.*?\}\}|\\.|"(?:\\.|[^"\\])*"|'[^']*'""")
 LONE_VARIABLE_RE = re.compile(r'"\$\{?[\w?]+\}?"')
 SET_PLUS_E_RE = re.compile(r"set (?:-\w+ )*\+(?:\w*e\w*\b|o errexit)")
+SAVED_STATUS_RE = re.compile(
+    r'(?:^|\|\|\s*(?:\{\s*)?)([a-zA-Z_]\w*)="?(?:\$\?|\$\{PIPESTATUS\[\d+\]\})"?$'
+)
+SUCCESS_RE = re.compile(r"(?:(?:exit|return)\s+0|true|:)")
 # Commands whose failure loses nothing but output or cleanup, or is itself the answer.
 QUIET_COMMANDS = frozenset(
     "[ [[ cat command df done echo find grep head kill ls pkill printf read rm sed tail test tr".split()
@@ -398,6 +422,50 @@ def _logical_lines(body: str) -> list[tuple[str, bool]]:
     return logical + ([(command, waived)] if command else [])
 
 
+def _status_text(quoted: re.Match) -> str:
+    """Keep expansions in double quotes without splitting quoted commands."""
+    if quoted[0].startswith('"'):
+        return re.sub(r"\\.|;|\|\|", " ", quoted[0])
+    return '""'
+
+
+def _discarded_statuses(lines: list[tuple[str, bool]]) -> list[str]:
+    """Follow simple status assignments within one step."""
+    statements = [
+        (part.strip(), waived)
+        for line, waived in lines
+        for part in QUOTED_RE.sub(_status_text, line).split(";") if part.strip()
+    ]
+    hits = []
+    for i, (part, waived) in enumerate(statements):
+        saved = SAVED_STATUS_RE.search(part)
+        if not saved or waived:
+            continue
+        source = part[:saved.start()] or (statements[i - 1][0] if i else "")
+        if source and _is_quiet(source):
+            continue
+        name = saved[1]
+        read = re.compile(rf"\$\{{?{name}\b|\(\([^)]*\b{name}\b|\[\[.*\b{name}\b")
+        printed = False
+        for later, _ in statements[i + 1:]:
+            if re.fullmatch(r"(?:exit|return)\s+[1-9]\d*|false", later):
+                break
+            if read.search(later):
+                # A redirect can pass the status to another step.
+                if not re.match(r"(?:echo|printf)\s", later) or ">" in later:
+                    break
+                printed = True
+            elif later.startswith(name + "="):
+                if not printed:
+                    hits.append(part)
+                break
+        else:
+            last, last_waived = statements[-1]
+            if not printed or (SUCCESS_RE.fullmatch(last) and not last_waived):
+                hits.append(part)
+    return hits
+
+
 def find_swallows(block_text: str) -> list[str]:
     """Every construct in a job block that discards a failure and carries no waiver."""
     hits: list[str] = []
@@ -408,9 +476,11 @@ def find_swallows(block_text: str) -> list[str]:
         waived = line.lstrip().startswith("#") and (waived or bool(SWALLOW_OK_RE.search(line)))
     for body in extract_run_commands(block_text, keep_comments=True):
         lines = _logical_lines(body)
+        hits.extend(_discarded_statuses(lines))
         for i, (line, waived) in enumerate(lines):
             blind = SET_PLUS_E_RE.match(line) and not re.search(
-                r"\$\?|PIPESTATUS", "\n".join(later for later, _ in lines[i + 1 :])
+                r"\$\?|PIPESTATUS", QUOTED_RE.sub(_status_text, line) + "\n"
+                + "\n".join(later for later, _ in lines[i + 1 :])
             )
             if (blind or discards_failure(line)) and not waived:
                 hits.append(line)
@@ -500,16 +570,12 @@ def check_workflows(root: Path) -> list[str]:
 
             # C3: no gate-classified command (ANY language) without a waiver.
             gate_scripts = find_gate_scripts_in_block(job["block_text"], npm_scripts)
-            if gate_scripts:
-                has_waiver = bool(
-                    entry.get("gate_script_waiver") if entry is not None else False
+            if gate_scripts and not _has_gate_waiver(entry):
+                offences.append(
+                    f"C3: {path.name}: advisory job {job_name!r} invokes "
+                    f"gate-classified command(s) {gate_scripts} without a "
+                    f"written `gate_script_waiver` in the registry"
                 )
-                if not has_waiver:
-                    offences.append(
-                        f"C3: {path.name}: advisory job {job_name!r} invokes "
-                        f"gate-classified command(s) {gate_scripts} without a "
-                        f"`gate_script_waiver` in the registry"
-                    )
 
     # C4 — every declaration must BIND to a live job identity whose CURRENT name is
     # exactly the key. This is the rename-invariance enforcement (see the header).
@@ -771,15 +837,11 @@ def _run_check(workflow_text: str, registry: dict,
                     f"C2: job {job_name!r} missing fields: {missing}"
                 )
         gate_scripts = find_gate_scripts_in_block(job["block_text"], npm_scripts)
-        if gate_scripts:
-            has_waiver = bool(
-                entry.get("gate_script_waiver") if entry is not None else False
+        if gate_scripts and not _has_gate_waiver(entry):
+            offences.append(
+                f"C3: advisory job {job_name!r} runs gate scripts "
+                f"{gate_scripts} without waiver"
             )
-            if not has_waiver:
-                offences.append(
-                    f"C3: advisory job {job_name!r} runs gate scripts "
-                    f"{gate_scripts} without waiver"
-                )
     return offences
 
 
@@ -961,7 +1023,8 @@ def _swallow_cases() -> int:
          step("# swallow-ok: why", "cargo test || {", "  exit 0", "}"), 0),
         ("block scalar with a comment", "      - run: | # why\n          cargo test || true\n", 1),
         ("block scalar with an indent", "      - run: |2\n          cargo test || true\n", 1),
-        ("|| rc=$? keeps the status", step("cargo test || rc=$?"), 0),
+        ("|| rc=$? alone loses the status", step("cargo test || rc=$?"), 1),
+        ("|| rc=$? keeps the status for exit", step("cargo test || rc=$?", 'exit "$rc"'), 0),
         ("quiet commands", step("grep x log | tail -3 || true", "pkill -9 cbmc || true"), 0),
         ("cleanup and probes",
          step("rm -f x || true", "docker rm -f x || true", "command -v x || echo no"), 0),
@@ -975,7 +1038,28 @@ def _swallow_cases() -> int:
         ("set -u +e", step("set -u +e", "cargo test"), 1),
         ("set +o errexit", step("set +o errexit", "cargo test"), 1),
         ("set +u", step("set +u", "cargo test"), 0),
-        ("set +e, status read", step("set +e", "cargo test", "rc=$?"), 0),
+        ("set +e, status saved but unused", step("set +e", "cargo test", "rc=$?"), 1),
+        ("set +e, status read", step("set +e", "cargo test", "rc=$?", "exit ${rc}"), 0),
+        ("saved then success", step("cmd; rc=$?; echo \"status $rc\"; exit 0"), 1),
+        ("saved then success on separate lines", step("set +e", "cmd", "rc=$?", "exit 0"), 1),
+        ("saved then return", step("cmd || rc=$?; printf '%s' \"$rc\"; return 0"), 1),
+        ("saved then true", step("cmd || status=$?", "echo ${status}", "true"), 1),
+        ("unused before cleanup", step("cmd; result=$?", "set -e", "rm -f log"), 1),
+        ("unused pipeline status", step("cmd | tee log", 'rc="${PIPESTATUS[0]}"', "echo done"), 1),
+        ("literal and longer name", step("cmd; rc=$?", "echo '$rc' $rc2 # $rc"), 1),
+        ("status overwritten", step("cmd || rc=$?", "rc=0", "exit $rc"), 1),
+        ("waived capture", step("# swallow-ok: optional scan", "cmd || rc=$?", "exit 0"), 0),
+        ("inline status checked", step("set +e; cmd; rc=$?; exit \"$rc\""), 0),
+        ("arithmetic check", step("cmd || rc=$?", "if (( rc )); then exit 1; fi", "exit 0"), 0),
+        ("numeric comparison", step("cmd || rc=$?", "[[ rc -eq 0 ]] || exit 1"), 0),
+        ("quiet probe", step("grep -q x log || rc=$?"), 0),
+        ("handler forces failure", step("cmd || { rc=$?; exit 1; }"), 0),
+        ("conditional success", step("cmd; rc=$?", 'if [ "$rc" = 3 ]; then exit 0; fi',
+                                     'exit "$rc"'), 0),
+        ("status passed to another step",
+         step("cmd || code=$?", 'echo "result=$code" >> "$GITHUB_OUTPUT"', "exit 0"), 0),
+        ("literal capture", step("echo 'cmd; rc=$?; exit 0'"), 0),
+        ("success without capture", step("cmd", "exit 0"), 0),
     ]
     results = [(f"C5 {n}", len(find_swallows(text)), want) for n, text, want in cases]
     results += [
@@ -1159,9 +1243,8 @@ def main(argv: list[str] | None = None) -> int:
         "alone does NOT make a job non-gating)."
     )
     print(
-        "  C3: add a gate_script_waiver to its registry entry, or move the "
-        "gate-classified command to a HARD (undeclared) job. Applies to python, shell, "
-        "node AND npm scripts."
+        "  C3: explain the exception in gate_script_waiver or move the script, "
+        "npm alias or inline grep assertion to a hard job."
     )
     print(
         "  C4: the entry's key must equal the CURRENT `name:` of workflow:job_id it "
