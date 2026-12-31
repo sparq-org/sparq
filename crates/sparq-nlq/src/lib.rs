@@ -371,6 +371,26 @@ pub enum TurnOutcome {
     Forbidden(Vec<guard::Forbidden>),
 }
 
+impl TurnOutcome {
+    /// Why the query was refused, in words for the person who asked. `None` for an accepted one.
+    pub fn problem(&self) -> Option<String> {
+        Some(match self {
+            Self::Ok { .. } => return None,
+            Self::NoSparql => "the reply has no SPARQL query".into(),
+            Self::ParseError(e) => format!("not valid SPARQL: {e}"),
+            Self::ExecError(e) => format!("it failed: {e}"),
+            Self::UngroundedTerms(terms) => {
+                let terms: Vec<_> = terms.iter().map(|t| format!("<{}>", t.iri)).collect();
+                format!("the data does not contain {}", terms.join(", "))
+            }
+            Self::Forbidden(found) => {
+                let found: Vec<_> = found.iter().map(guard::Forbidden::message).collect();
+                found.join("; ")
+            }
+        })
+    }
+}
+
 /// One generate→validate(→execute) round, kept verbatim for auditability — the
 /// transcript IS the provenance of the answer.
 #[derive(Debug, Clone)]

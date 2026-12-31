@@ -6703,6 +6703,24 @@ dependencies = [
 ]
 
 [[package]]
+name = "sparq-nlq-wasm"
+version = "0.2.0"
+dependencies = [
+ "getrandom 0.3.4",
+ "js-sys",
+ "oxrdf 0.3.3",
+ "serde",
+ "serde_json",
+ "sparq-core",
+ "sparq-engine",
+ "sparq-nlq",
+ "sparq-spargebra",
+ "wasm-bindgen",
+ "wasm-bindgen-futures",
+ "wasm-bindgen-test",
+]
+
+[[package]]
 name = "sparq-parse"
 version = "0.2.0"
 dependencies = [

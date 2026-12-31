@@ -196,6 +196,7 @@ _FULL_TIER: list[tuple[str, str]] = [
     # -- what decodes bytes nobody in this repo wrote --------------------------
     ("crates/sparq-fedclient-wasm/**", "the workbench parser for endpoint descriptors"),
     ("crates/sparq-prov-wasm/**", "the workbench reader of stored RDF for lineage"),
+    ("crates/sparq-nlq-wasm/**", "what the workbench sends to a model and accepts from it"),
     ("crates/sparq-hdt/**", "a binary archive format decoded from untrusted bytes"),
     ("crates/sparq-codec/**", "compressed RDF files decoded from untrusted bytes"),
     ("crates/sparq-parse/**", "compressed result frames decoded from untrusted bytes"),

@@ -5,6 +5,7 @@ use std::path::Path;
 use std::rc::Rc;
 
 use sparq_nlq::endpoint::{EndpointConfig, EndpointLlm};
+use sparq_nlq::guard::printable;
 use sparq_nlq::{Llm, Nlq, NlqConfig, QueryResult, RecordingLlm, ReplayLlm, Turn, TurnOutcome};
 
 use super::{json_str, OutFormat};
@@ -269,36 +270,8 @@ impl Report {
 }
 
 fn describe(turn: &Turn, run: bool) -> String {
-    printable(&match &turn.outcome {
+    printable(&match turn.outcome {
         TurnOutcome::Ok { rows } if run => format!("accepted, {rows} row(s)"),
-        TurnOutcome::Ok { .. } => "accepted, not run".into(),
-        TurnOutcome::NoSparql => "the reply has no SPARQL query".into(),
-        TurnOutcome::ParseError(e) => format!("not valid SPARQL: {e}"),
-        TurnOutcome::ExecError(e) => format!("it failed: {e}"),
-        TurnOutcome::UngroundedTerms(terms) => {
-            let terms: Vec<_> = terms.iter().map(|t| format!("<{}>", t.iri)).collect();
-            format!("the data does not contain {}", terms.join(", "))
-        }
-        TurnOutcome::Forbidden(found) => {
-            let found: Vec<_> = found.iter().map(|f| f.message()).collect();
-            found.join("; ")
-        }
+        _ => turn.outcome.problem().unwrap_or("accepted, not run".into()),
     })
-}
-
-/// Text from outside for a terminal: a character that could hide or reorder a part of the query
-/// becomes an escape, which SPARQL reads as the same character.
-fn printable(text: &str) -> String {
-    let mut out = String::with_capacity(text.len());
-    for c in text.replace("\r\n", "\n").chars() {
-        match c {
-            '\n' | '\t' => out.push(c),
-            '\u{200E}' | '\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}' => {
-                out.push_str(&format!("\\u{:04X}", c as u32));
-            }
-            c if c.is_control() => out.push_str(&format!("\\u{:04X}", c as u32)),
-            _ => out.push(c),
-        }
-    }
-    out
 }

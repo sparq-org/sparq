@@ -677,6 +677,7 @@ jobs:
         run: |
           npm run build:policy-wasm
           npm run build:prov-wasm
+          npm run build:nlq-wasm
           npm run build:fedclient-wasm
       - name: Build the GUI frontend static export (root-relative; embedded by the shell)
         if: needs.config.outputs.mode == 'full'

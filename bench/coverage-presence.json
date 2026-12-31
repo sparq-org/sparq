@@ -226,6 +226,10 @@
       "had_integration_dir": true,
       "min_tests": 9
     },
+    "sparq-nlq-wasm": {
+      "had_integration_dir": true,
+      "min_tests": 9
+    },
     "sparq-parse": {
       "had_integration_dir": false,
       "min_tests": 13

@@ -473,6 +473,7 @@ jobs:
           npm run build:vectors-wasm
           npm run build:policy-wasm
           npm run build:prov-wasm
+          npm run build:nlq-wasm
           npm run build:fedclient-wasm
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
@@ -488,6 +489,7 @@ jobs:
             crates/sparq-vectors-wasm/pkg
             crates/sparq-policy-wasm/pkg
             crates/sparq-prov-wasm/pkg
+            crates/sparq-nlq-wasm/pkg
             crates/sparq-fedclient-wasm/pkg
 
   # ---- 1d. Tauri desktop GUI bundles (UNSIGNED) ----

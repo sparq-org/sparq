@@ -449,7 +449,7 @@ jobs:
           done
 
   wasm:
-    name: wasm build (sparq-wasm + sparq-reason-wasm + sparq-rsp-wasm + sparq-text-wasm + sparq-fedplan-wasm + sparq-fedclient-wasm + sparq-prov-wasm + sparq-forms-wasm + sparq-geo-wasm + sparq-vectors-wasm + sparq-shacl-wasm + sparq-solid)
+    name: wasm build (sparq-wasm + sparq-reason-wasm + sparq-rsp-wasm + sparq-text-wasm + sparq-fedplan-wasm + sparq-fedclient-wasm + sparq-prov-wasm + sparq-nlq-wasm + sparq-forms-wasm + sparq-geo-wasm + sparq-vectors-wasm + sparq-shacl-wasm + sparq-solid)
     runs-on: ubuntu-latest
     concurrency:
       group: ${{ github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && 'post-merge-lane-9' || format('{0}-wasm', github.run_id) }}
@@ -607,6 +607,10 @@ jobs:
         run: cargo build -p sparq-prov-wasm --target wasm32-unknown-unknown
       - name: clippy (wasm32 target, sparq-prov-wasm, deny warnings)
         run: cargo clippy -p sparq-prov-wasm --target wasm32-unknown-unknown --all-targets -- -D warnings
+      - name: Build sparq-nlq-wasm for the browser target
+        run: cargo build -p sparq-nlq-wasm --target wasm32-unknown-unknown
+      - name: clippy (wasm32 target, sparq-nlq-wasm, deny warnings)
+        run: cargo clippy -p sparq-nlq-wasm --target wasm32-unknown-unknown --all-targets -- -D warnings
       - name: Build sparq-geo-wasm for the browser target
         run: cargo build -p sparq-geo-wasm --target wasm32-unknown-unknown
       - name: clippy (wasm32 target, sparq-geo-wasm, deny warnings)
@@ -779,6 +783,9 @@ jobs:
         run: wasm-pack test --node
       - name: Headless wasm tests (sparq-prov-wasm, wasm-pack test --node)
         working-directory: crates/sparq-prov-wasm
+        run: wasm-pack test --node
+      - name: Headless wasm tests (sparq-nlq-wasm, wasm-pack test --node)
+        working-directory: crates/sparq-nlq-wasm
         run: wasm-pack test --node
       - name: Headless wasm tests (sparq-geo-wasm, wasm-pack test --node)
         working-directory: crates/sparq-geo-wasm
