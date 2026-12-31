@@ -123,8 +123,8 @@ When both TLS paths are configured, the binary binds QUIC/UDP to the same resolv
 `[h2, http/1.1]`; a clone used only by Quinn advertises the exact `h3` token. Every
 QUIC request receives peer `ConnectInfo`, so the pre-crypto per-IP rate limiter does
 not fail open to the ordinary auth stack. With no TLS configuration, enabling the
-Cargo feature does not create a QUIC listener. WebSocket notifications continue over
-HTTP/1.1 or HTTP/2 because RFC 9220 extended CONNECT is outside this integration.
+Cargo feature does not create a QUIC listener. Use HTTP/1.1 for WebSocket notifications.
+The receive route uses a GET upgrade. HTTP/3 extended CONNECT is outside this integration.
 
 ## Boundaries
 
