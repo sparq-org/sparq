@@ -162,6 +162,17 @@ class PrepareTests(Repository):
         self.assertIn("## [0.4.8] - 2020-01-01\n\nHistory.\n\n[Unreleased]", log)
         self.assertEqual(log.count("landed after the tag"), 1)
 
+    def test_an_entry_merged_under_an_older_version_moves_to_the_next(self):
+        log = self.repo / "CHANGELOG.md"
+        text = log.read_text().replace("[Unreleased]: ", "## [0.4.6] - 2024-01-01\n\n### Fixed\n\n- old\n\n[Unreleased]: ", 1)
+        self.commit("docs: an older version", **{"CHANGELOG.md": text})
+        self.git("tag", "-f", "v0.4.8")
+        self.commit("fix: late (#5)", **{"crates/engine/src/lib.rs": "fixed",
+                                         "CHANGELOG.md": text.replace("- old\n", "- old\n- late\n")})
+        self.assertEqual(self.cli("--date", "2024-02-29")[0], 0)
+        pending, released = log.read_text().split("## [0.4.6]")
+        self.assertEqual((pending.count("- late\n"), released.count("- late\n")), (1, 0))
+
     def test_entries_in_files_of_their_own_are_released_once(self):
         self.commit("docs: old entry", **{"changelog/old.md": "### Added\n\n- old\n", "changelog/README.md": "x"})
         self.git("tag", "-f", "v0.4.8")

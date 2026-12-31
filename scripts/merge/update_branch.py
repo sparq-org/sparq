@@ -12,6 +12,9 @@ from the way things merge here, not from the changes, and this command takes the
 - The branch adds an entry to CHANGELOG.md. The entry moves to a file of its own in changelog/,
   where it can't conflict again.
 
+A crate that the branch adds is in the lock files with the version of that day. After a release,
+it gets main's version there, because `cargo --locked` refuses the old one.
+
 If nothing else is left, the merge is committed. Otherwise the usual conflict markers are in the
 files: resolve them, `git add` the files and `git commit`. The command never pushes.
 """
@@ -19,10 +22,12 @@ from __future__ import annotations
 
 import argparse
 import difflib
+import itertools
 import os
 import re
 import subprocess
 import sys
+import tomllib
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
@@ -113,13 +118,14 @@ def unmerged(repo: Checkout) -> list[str]:
 
 def own_entries(repo: Checkout, base: str, head: str, main: str) -> list[tuple[str, str]] | None:
     """The changelog entries that only the branch has. None when it also changed other lines."""
-    old = [entry for _, entry in entry_texts(repo.show(base, LOG))]
+    before = entry_texts(repo.show(base, LOG))
+    old = [entry for _, entry in before]
     ours = entry_texts(repo.show(head, LOG))
     theirs = [entry for _, entry in entry_texts(repo.show(main, LOG))]
     for name in repo.git("ls-tree", "-z", "--name-only", main, FOLDER).split("\0"):
         if name.endswith(".md"):
             theirs += [entry for _, entry in entry_texts(repo.show(main, name))]
-    if [e for e in old if e not in {entry for _, entry in ours}]:
+    if [(heading, entry) for heading, entry in ours if entry in old] != before:
         return None
     new = [(heading, entry) for heading, entry in ours if entry not in old and entry not in theirs]
     landed = [entry for entry in theirs if entry not in old]
@@ -129,13 +135,21 @@ def own_entries(repo: Checkout, base: str, head: str, main: str) -> list[tuple[s
     return new
 
 
-def move_entries(repo: Checkout, main: str, new: list[tuple[str, str]], topic: str) -> str:
-    """Main's changelog, and a file with the entries of this branch. Returns the file."""
+def entry_file(repo: Checkout, base: str, head: str, main: str, topic: str) -> str:
+    """A file that the branch added, or a new one. Entries in a file of main can be released."""
+    stem = FOLDER + re.sub(r"[^a-z0-9]+", "-", topic.lower().removeprefix("claude/")).strip("-")
+    for name in itertools.chain([f"{stem}.md"], (f"{stem}-{n}.md" for n in itertools.count(2))):
+        elsewhere = repo.show(base, name) or repo.show(main, name)
+        if not elsewhere and (repo.show(head, name) or not (repo.dir / name).exists()):
+            return name
+
+
+def move_entries(repo: Checkout, main: str, new: list[tuple[str, str]], name: str) -> None:
+    """Main's changelog, and a file with the entries of this branch."""
     (repo.dir / LOG).write_text(repo.show(main, LOG))
     repo.git("add", "--", LOG)
     if not new:
-        return ""
-    name = f"{FOLDER}{re.sub(r'[^a-z0-9]+', '-', topic.lower().removeprefix('claude/')).strip('-')}.md"
+        return
     path = repo.dir / name
     path.parent.mkdir(exist_ok=True)
     # A link in the changelog starts from the root of the repository.
@@ -144,7 +158,34 @@ def move_entries(repo: Checkout, main: str, new: list[tuple[str, str]], topic: s
     before = path.read_text() + "\n" if path.exists() else ""
     path.write_text(before + "\n\n".join(sections) + "\n")
     repo.git("add", "--", name)
-    return name
+    print(f"The changelog entry is in {name} now.")
+
+
+def raise_versions(repo: Checkout, base: str, main: str) -> None:
+    """Give the crates that only the branch has the workspace's version in the lock files."""
+    def version(text: str) -> str:
+        return tomllib.loads(text).get("workspace", {}).get("package", {}).get("version", "")
+
+    old, new = version(repo.show(base, "Cargo.toml")), version(repo.show(main, "Cargo.toml"))
+    if old == new:
+        return
+    left = unmerged(repo)
+    files = [f for f in repo.git("ls-files", "-z", "--", "*Cargo.toml", "*Cargo.lock").split("\0")
+             if f and f not in left]
+    packages = [tomllib.loads((repo.dir / f).read_text()).get("package", {})
+                for f in files if f.endswith("Cargo.toml")]
+    names = {p["name"] for p in packages if p.get("version") == {"workspace": True}}
+    row = re.compile(rf'(\[\[package\]\]\nname = "([^"]+)"\nversion = "){re.escape(old)}("\n)(?!source = )')
+    for file in (f for f in files if f.endswith("Cargo.lock")):
+        text = (repo.dir / file).read_text()
+        stale = {match[2] for match in row.finditer(text)} & names
+        changed = row.sub(lambda m: f"{m[1]}{new if m[2] in stale else old}{m[3]}", text)
+        for name in stale:
+            changed = changed.replace(f'"{name} {old}"', f'"{name} {new}"')
+        if changed != text:
+            (repo.dir / file).write_text(changed)
+            repo.git("add", "--", file)
+            print(f"{file}: {', '.join(sorted(stale))} from {old} to {new}.")
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -168,8 +209,8 @@ def main(argv: list[str] | None = None) -> int:
         merge(repo, tip, stacked)
         new = own_entries(repo, base, head, tip)
         if new is not None and repo.show(head, LOG) != repo.show(base, LOG):
-            if name := move_entries(repo, tip, new, topic):
-                print(f"The changelog entry is in {name} now.")
+            move_entries(repo, tip, new, entry_file(repo, base, head, tip, topic))
+        raise_versions(repo, base, tip)
         if left := unmerged(repo):
             print("Resolve these, then `git add` them, `git commit` and push once:\n  " + "\n  ".join(left))
             return 1

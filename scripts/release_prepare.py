@@ -142,6 +142,8 @@ def entries(lines):
         if not line.strip():
             after_blank = True
             continue
+        if line.startswith("## "):
+            heading = ""
         if line.startswith("### "):
             heading = line
             found.append((heading, "", at, at + 1))

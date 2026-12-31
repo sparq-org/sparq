@@ -168,6 +168,81 @@ class Update(unittest.TestCase):
                 self.assertIn("  CHANGELOG.md", self.out)
                 self.git("merge", "--abort")
 
+    def test_a_heading_or_an_old_entry_that_the_branch_moved_is_not_lost(self):
+        self.branch("other")
+        self.commit({"b.txt": "other\n"})
+        self.squash(1, "other")
+        for name, old, new in (("heading", "### Added\n", "### Changed\n"),
+                               ("order", "- two\n  on two lines\n", ""),
+                               ("both", "### Added\n\n- one\n", "### Changed\n\n- one\n- new\n")):
+            with self.subTest(name):
+                self.branch(name, "main~1")
+                text = LOG.replace(old, new)
+                if not new:
+                    text = text.replace("- one\n", "- one\n" + old)
+                self.commit({"CHANGELOG.md": text})
+                self.assertEqual(self.update(), 0, self.out)
+                self.assertEqual(self.read("CHANGELOG.md"), text)
+                self.assertFalse((self.repo / "changelog").exists())
+
+    def test_a_first_entry_below_a_new_heading_moves(self):
+        self.branch("topic")
+        self.commit({"CHANGELOG.md": LOG.replace("## [Unreleased]\n", "## [Unreleased]\n\n### Fixed\n\n- new\n")})
+        self.assertEqual(self.update(), 0, self.out)
+        self.assertEqual((self.read("CHANGELOG.md"), self.read("changelog/topic.md")), (LOG, "### Fixed\n\n- new\n"))
+
+    def test_the_file_of_the_entry_is_a_new_one_or_the_branchs_own(self):
+        self.commit({"changelog/topic.md": "### Added\n\n- released\n", "changelog/gone.md": "### Added\n\n- old\n"})
+        self.git("push", "-q", "origin", "main")
+        self.branch("other")
+        self.commit({"changelog/clash.md": "### Security\n\n" + "- the words of main are not like any others\n" * 3})
+        self.git("rm", "-q", "changelog/gone.md")
+        self.commit({})
+        self.squash(1, "other")
+        own = {"topic": {}, "clash": {"changelog/clash.md": "### Fixed\n\n- mine\n"},
+               "gone": {"changelog/gone.md": "### Added\n\n- changed\n"},
+               "own": {"changelog/own.md": "### Fixed\n\n- mine\n"}}
+        for name, files in own.items():
+            with self.subTest(name):
+                self.git("checkout", "-qf", "-b", name, "main~1")
+                self.commit({**files, **self.entry("- new\n")})
+                clash = name in ("clash", "gone")
+                self.assertEqual(self.update(), int(clash), self.out)
+                if name == "own":
+                    self.assertEqual(self.read("changelog/own.md"), "### Fixed\n\n- mine\n\n### Added\n\n- new\n")
+                else:
+                    self.assertEqual(self.read(f"changelog/{name}-2.md"), "### Added\n\n- new\n")
+                    self.assertNotIn("- new", self.read(f"changelog/{name}.md"))
+                self.assertEqual(self.git("diff", "--name-only", "--diff-filter=U"),
+                                 f"changelog/{name}.md" if clash else "")
+                if clash:
+                    self.git("merge", "--abort")
+
+    def test_new_crates_get_the_version_that_main_has_now(self):
+        def package(name, version, more=""):
+            return f'[[package]]\nname = "{name}"\nversion = "{version}"\n{more}\n'
+
+        crate = '[package]\nname = "{}"\nversion.workspace = true\n'
+        lock = "version = 4\n\n" + package("a", "0.2.0")
+        workspace = '[workspace.package]\nversion = "0.2.0"\n'
+        self.commit({"Cargo.toml": workspace, "Cargo.lock": lock, "a/Cargo.toml": crate.format("a")})
+        self.git("push", "-q", "origin", "main")
+        self.branch("topic")
+        registry = package("c", "0.2.0", 'source = "registry"\n')
+        uses = package("d", "0.2.0", 'dependencies = [\n "b 0.2.0",\n "c 0.2.0",\n]\n')
+        self.commit({"Cargo.lock": lock + package("b", "0.2.0") + registry + uses,
+                     "b/Cargo.toml": crate.format("b"),
+                     "d/Cargo.toml": '[package]\nname = "d"\nversion = "0.2.0"\n'})
+        self.branch("release", "main")
+        self.commit({"Cargo.toml": workspace.replace("0.2.0", "0.2.1"), "Cargo.lock": lock.replace("0.2.0", "0.2.1")})
+        self.squash(1, "release")
+        self.git("checkout", "-q", "topic")
+        self.assertEqual(self.update(), 0, self.out)
+        self.assertEqual(self.read("Cargo.lock"),
+                         lock.replace("0.2.0", "0.2.1") + package("b", "0.2.1") + registry
+                         + uses.replace("b 0.2.0", "b 0.2.1"))
+        self.assertIn("Cargo.lock", self.out)
+
     def test_without_a_conflict_the_entry_still_moves_once(self):
         self.branch("topic")
         self.commit(self.entry("- topic\n"))
