@@ -196,9 +196,7 @@ def _parse_data_js(text: str) -> dict:
 
 
 def _suite_series(entries: dict, suite: str) -> list:
-    if suite in entries:
-        return entries[suite] or []
-    return next(iter(entries.values())) if len(entries) == 1 else []
+    return entries.get(suite) or []
 
 
 def baseline_sha(prev_data_js: str, suite: str) -> str:
@@ -317,8 +315,10 @@ def parse_comparison(path: str) -> list[dict]:
         if cur is None or prev is None:
             dropped += 1  # present but bool/NaN/inf/out-of-range — malformed, not "new"
             continue
-        ratio = (_to_ratio_pct(prev, cur) if str(name).endswith("_per_s")
-                 else _to_ratio_pct(cur, prev))
+        if str(name).endswith("_per_s"):
+            ratio = math.inf if prev > 0 and cur == 0 else _to_ratio_pct(prev, cur)
+        else:
+            ratio = _to_ratio_pct(cur, prev)
         if ratio is None:
             continue  # zero previous / overflowing ratio — comparison undefined
         out.append({
@@ -834,10 +834,13 @@ def self_test() -> int:
             {"name": "low", "current": 17496, "previous": 10000},
             {"name": "slow_per_s", "current": 50, "previous": 100},
             {"name": "fast_per_s", "current": 200, "previous": 100},
+            {"name": "rsp_x_triples_per_s", "current": 0, "previous": 100},
+            {"name": "idle_per_s", "current": 0, "previous": 0},
         ]))
         zones = zone_partition(parse_comparison(cmp), 175, 200)
         actual = {k: [r["name"] for r in v] for k, v in zones.items()}
-        assert actual == {"ok": ["low", "fast_per_s"], "soft": ["near"], "hard": ["slow_per_s"]}, actual
+        assert actual == {"ok": ["low", "fast_per_s"], "soft": ["near"],
+                          "hard": ["slow_per_s", "rsp_x_triples_per_s"]}, actual
 
         # flake body is @mention-free + lists the flagged bench.
         fbody = build_flake_body("sparq-geo", part["soft"], 175, 200, "http://run/1")
@@ -884,7 +887,8 @@ def self_test() -> int:
         assert all(r["previous"] is None for r in cmp_noprev)
         # baseline_sha returns the newest published commit id (empty when absent / unparseable).
         assert baseline_sha(str(prev), "sparq engine") == "c2"
-        assert baseline_sha(str(prev), "nonexistent suite") == "c2"  # falls back to only suite
+        assert baseline_sha(str(prev), "nonexistent suite") == ""
+        assert all(r["previous"] is None for r in build_comparison(results, prev, "nonexistent suite"))
         assert baseline_sha(str(Path(tdc) / "absent.js"), "sparq engine") == ""
         point = {"commit": {"id": "old"}, "benches": [{"name": "x", "value": 1, "unit": "s"}]}
         prev.write_text(json.dumps({"entries": {"other": [point], "empty": []}}))

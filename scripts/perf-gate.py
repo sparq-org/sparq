@@ -184,11 +184,16 @@ def _number(value):
 
 def _reading(name, value, unit=None):
     number = _number(value)
-    if number < 0 or (number == 0 and (name.endswith("_bytes") or "_bytes_per_" in name
-                                       or name == "parse_ns_per_byte")):
+    byte_metric = name.endswith("_bytes") or "_bytes_per_" in name
+    if number < 0 or (number == 0 and (byte_metric or name == "parse_ns_per_byte")):
         raise ValueError(f"{name}: invalid measurement {number}")
-    if name == "parse_ns_per_byte" and unit and unit != "ns/byte":
-        raise ValueError(f"{name}: expected ns/byte")
+    if unit is not None:
+        if byte_metric and unit != "bytes":
+            raise ValueError(f"{name}: expected bytes")
+        if (name == "op_allocs_total" or name in bench_series.RETRIEVAL_ALLOCS) and unit != "count":
+            raise ValueError(f"{name}: expected count")
+        if name == "parse_ns_per_byte" and unit != "ns/byte":
+            raise ValueError(f"{name}: expected ns/byte")
     return number
 
 
@@ -855,8 +860,12 @@ def self_test():
         false pass/fail). We temporarily clear PERF_GATE_ALLOW for the duration of the main() call —
         equivalent to an explicit empty allow-list — and restore the original env afterwards, so the
         self-test exercises the gate's intrinsic exit-code contract regardless of the caller's shell."""
-        results = [{"name": n, "unit": "ns/byte" if n == "parse_ns_per_byte" else "x", "value": v}
-                   for n, v in current_metrics.items()]
+        results = []
+        for name, value in current_metrics.items():
+            unit = "count" if "allocs" in name else "bytes"
+            if name == "parse_ns_per_byte":
+                unit = "ns/byte"
+            results.append({"name": name, "unit": unit, "value": value})
         with ratchet.fixtures({"metrics": metrics_cfg}, results) as (base_path, cur_path):
             saved_allow = os.environ.pop("PERF_GATE_ALLOW", None)
             try:

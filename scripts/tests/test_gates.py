@@ -1036,6 +1036,12 @@ class RatchetGateTest(unittest.TestCase):
 class PerfInputsTest(unittest.TestCase):
     name = "parse_ns_per_byte"
 
+    def test_incompatible_units(self):
+        for name, unit in (("wasm_bundle_bytes", "KiB"), ("store_bytes_per_triple", "bits"),
+                           ("op_allocs_total", "bytes"), ("introspect_build_allocs", "bytes")):
+            self.check_invalid({"metrics": {name: {"floor": 3000}}},
+                               [{"name": name, "value": 2000, "unit": unit}])
+
     def test_bad_readings_do_not_pass_or_set_floors(self):
         row = {"name": "wasm_bundle_bytes", "value": 10}
         cfg = {"metrics": {row["name"]: {"floor": 11}}}
