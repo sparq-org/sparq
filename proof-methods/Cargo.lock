@@ -2690,6 +2690,24 @@ dependencies = [
 ]
 
 [[package]]
+name = "sparq-attest"
+version = "0.1.0"
+dependencies = [
+ "base64 0.22.1",
+ "ciborium",
+ "const-oid 0.9.6",
+ "der 0.7.10",
+ "p384",
+ "ring",
+ "rustls-pki-types",
+ "rustls-webpki",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "x509-cert",
+]
+
+[[package]]
 name = "sparq-canon"
 version = "0.2.0"
 dependencies = [
@@ -2784,6 +2802,7 @@ dependencies = [
  "sparq-engine",
  "sparq-spargebra",
  "subtle",
+ "web-time",
  "zeroize",
 ]
 
@@ -2910,13 +2929,13 @@ dependencies = [
  "der 0.7.10",
  "p384",
  "ring",
- "rustls-pki-types",
  "rustls-webpki",
  "serde",
  "serde_bytes",
  "serde_json",
  "sha2 0.10.9",
  "signature 2.2.0",
+ "sparq-attest",
  "sparq-proved-evaluator-model",
  "sparq-vcq-disclosed",
  "sparq-vcq-tee-vbs-request",
@@ -3055,6 +3074,7 @@ dependencies = [
  "sha2 0.10.9",
  "signature 2.2.0",
  "spargebra",
+ "sparq-attest",
  "sparq-canon",
  "sparq-core",
  "sparq-engine",
@@ -3592,6 +3612,16 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "9a929b2c61f11ba3e9bc35b50c1f25cb38e0e892c0c231ae2b8cf78d5dad4437"
 dependencies = [
  "unicode-ident",
+]
+
+[[package]]
+name = "web-time"
+version = "1.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "5a6580f308b1fad9207618087a65c04e7a10bc77e02c8e84e9b00dd4b12fa0bb"
+dependencies = [
+ "js-sys",
+ "wasm-bindgen",
 ]
 
 [[package]]

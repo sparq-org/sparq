@@ -126,8 +126,9 @@ name = "substrate_overhead"
 required-features = ["overhead"]
 
 # sq-sqtk2.4: `compare.rs` hosts `#[cfg(kani)]` bounded-proof harnesses for the
-# term-total-order laws (run: `cargo kani -p sparq-substrate --features compare`). The Kani
-# model checker injects the `kani` cfg; register it so the normal `-D warnings` build does
-# not trip `unexpected_cfgs` (same pattern as sparq-vectors / sparq-core).
+# term-total-order laws (run: `cargo kani -p sparq-substrate --features compare`), and `join.rs`
+# one for the merge join (`--features join`). The Kani model checker injects the `kani` cfg;
+# register it so the normal `-D warnings` build does not trip `unexpected_cfgs` (same pattern
+# as sparq-vectors / sparq-core).
 [lints.rust]
 unexpected_cfgs = { level = "warn", check-cfg = ["cfg(kani)"] }

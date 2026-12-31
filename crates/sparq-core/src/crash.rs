@@ -34,6 +34,25 @@ pub(super) fn synced(path: &Path) {
     });
 }
 
+/// The directory `from` is now `to`: its logs moved with it, what was at `to` before is gone.
+pub(super) fn renamed(from: &Path, to: &Path) {
+    if !to.is_dir() {
+        return;
+    }
+    IMAGES.with(|images| {
+        if let Some(images) = images.borrow_mut().as_mut() {
+            images.stable = std::mem::take(&mut images.stable)
+                .into_iter()
+                .filter(|(path, _)| !path.starts_with(to))
+                .map(|(path, bytes)| match path.strip_prefix(from) {
+                    Ok(rest) => (to.join(rest), bytes),
+                    Err(_) => (path, bytes),
+                })
+                .collect();
+        }
+    });
+}
+
 #[cfg(test)]
 pub(super) fn start(root: &Path) {
     fn visit(root: &Path, images: &mut Images) {

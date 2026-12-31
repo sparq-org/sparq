@@ -29,6 +29,9 @@
 //! cargo run -p sparq-kb --features query --bin pkg-query -- \
 //!     --sparql 'PREFIX pkg: <https://sparq.dev/ns/pkg#> SELECT (COUNT(*) AS ?n) WHERE { ?s a pkg:Task }'
 //!
+//! # CITE — every Finding with its source as a rendered `[source: …]` citation:
+//! cargo run -p sparq-kb --features query --bin pkg-query -- --citations
+//!
 //! # questions about the current tree need its graph, which takes seconds to make:
 //! python3 crates/sparq-kb/ingest/ingest_pkg.py --tree
 //! cargo run -p sparq-kb --features query --bin pkg-query -- \
@@ -48,6 +51,7 @@
 use oxrdf::Term;
 use sparq_core::Graph;
 use sparq_engine::QueryResult;
+use sparq_kb::query::citations::render_citations;
 use sparq_kb::query::{ask_pkg, canned, load_pkg_with_tree, nl_tool, tree};
 use std::path::PathBuf;
 
@@ -59,12 +63,16 @@ USAGE:
   pkg-query --list
   pkg-query --query <name> [--arg <value>] [--tree <path> | --no-tree] [--extra-graph <path>]… [--close rdfs|owl-rl] [--sparql-only] [--json]
   pkg-query --sparql '<SPARQL SELECT/ASK>' [--tree <path> | --no-tree] [--extra-graph <path>]… [--close rdfs|owl-rl] [--json]
+  pkg-query --citations [--tree <path> | --no-tree] [--extra-graph <path>]… [--close rdfs|owl-rl] [--sparql-only]
 
 OPTIONS:
   --list             list the canned introspect/ground queries and exit
   --query <name>     run a canned query by name (see --list)
   --arg <value>      argument for a parameterised canned query ({ARG} substitution)
   --sparql <query>   run a raw SPARQL SELECT/ASK string
+  --citations        run finding-provenance and print each Finding with its source as a
+                     [source: …] citation; the citation metrics go to stderr. Takes no
+                     --query, --sparql, --arg or --json
   --tree <path>      the graph of the current tree: skills, research records, crates and
                      conformance floors (default: target/sparq-kb/tree.ttl). Make it with
                      python3 crates/sparq-kb/ingest/ingest_pkg.py --tree
@@ -107,6 +115,7 @@ fn run(args: &[String]) -> Result<(), String> {
     let mut close: Option<&str> = None;
     let mut sparql_only = false;
     let mut json = false;
+    let mut citations = false;
     let mut extra_paths: Vec<&str> = Vec::new();
     let mut tree_path: Option<&str> = None;
     let mut no_tree = false;
@@ -143,6 +152,7 @@ fn run(args: &[String]) -> Result<(), String> {
             }
             "--sparql-only" => sparql_only = true,
             "--json" => json = true,
+            "--citations" => citations = true,
             other => return Err(format!("unknown argument `{other}`")),
         }
         i += 1;
@@ -152,11 +162,29 @@ fn run(args: &[String]) -> Result<(), String> {
         return Err("pass either --tree or --no-tree, not both".into());
     }
 
+    // --citations is a canned query with its own output. The query takes no argument and the
+    // JSON envelope has no field for a citation, so refuse what would be ignored.
+    if citations {
+        let ignored = [
+            ("--query", query_name.is_some()),
+            ("--sparql", raw_sparql.is_some()),
+            ("--arg", arg.is_some()),
+            ("--json", json),
+        ];
+        if let Some((flag, _)) = ignored.iter().find(|(_, given)| *given) {
+            return Err(format!("--citations cannot be combined with {flag}"));
+        }
+        query_name = Some(canned::FINDING_PROVENANCE.name);
+    }
+
     // Resolve the SPARQL to run.
     let sparql: String = match (query_name, raw_sparql) {
         (Some(_), Some(_)) => return Err("pass either --query or --sparql, not both".into()),
         (None, None) => {
-            return Err("nothing to run — pass --query <name>, --sparql '<…>' or --list".into())
+            return Err(
+                "nothing to run — pass --query <name>, --sparql '<…>', --citations or --list"
+                    .into(),
+            )
         }
         (Some(name), None) => {
             let q = canned::by_name(name)
@@ -233,6 +261,18 @@ fn run(args: &[String]) -> Result<(), String> {
 
     // Default human/table output.
     let result = ask_pkg(&graph, &sparql)?;
+    if citations {
+        let report = render_citations(&graph, &result);
+        print!("{}", report.rendered_text);
+        eprintln!(
+            "\n{} finding(s), {} citation(s), {} fabricated, resolution rate {:.2}.",
+            report.cited_answers.len(),
+            report.metrics.total_citations,
+            report.metrics.fabricated_count,
+            report.metrics.citation_resolution_rate()
+        );
+        return Ok(());
+    }
     print_table(&result);
     eprintln!("\n{} row(s).", result.rows.len());
     Ok(())
