@@ -168,6 +168,20 @@ fn each_solution_has_the_graphs_of_its_triples() {
             "SELECT ?x { GRAPH <urn:d2> { ?x :age ?a } ?y :knows ?x }",
             &["ben: d1 d2 d4"],
         ),
+        // The filter leaves out a graph with another ?y for the same ?x.
+        (
+            "SELECT ?x { ?x :knows ?y FILTER(?y = :ben) }",
+            &["ann: d1 d4"],
+        ),
+        // A GRAPH inside of another one looks into its own graph.
+        (
+            "SELECT ?x { GRAPH <urn:d1> { :ann :knows ?y GRAPH ?g { ?y :knows ?x } } }",
+            &["cat: d1 d2"],
+        ),
+        (
+            "SELECT ?x { GRAPH ?g { ?x :age ?a OPTIONAL { GRAPH ?h { ?x :likes ?y } } } }",
+            &["ben: d2", "cat: d3"],
+        ),
         ("ASK { :ann :knows/:age ?x }", &[": d1 d2 d4"]),
         ("ASK { :ann :age ?x }", &[]),
         ("SELECT ?t { BIND(NOW() AS ?t) ?x :name ?n } LIMIT 0", &[]),
@@ -264,7 +278,7 @@ impl Rng {
                 1 => format!(" FILTER EXISTS {{ {inner} }}"),
                 2 => format!(" FILTER(?a != ?b || EXISTS {{ {inner} }})"),
                 3 => format!(" {{ SELECT DISTINCT ?a ?c {{ {inner} }} }}"),
-                4 => format!(" GRAPH ?g {{ {inner} }}"),
+                4 => format!(" GRAPH {} {{ {inner} }}", self.of(&["?g", "?h"])),
                 _ => format!(" {}", triple(self)),
             };
         }
