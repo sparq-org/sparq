@@ -397,7 +397,7 @@ pub(super) fn subst_nnp(p: &NamedNodePattern, sub: &FxHashMap<Variable, oxrdf::N
 
 /// Restricting a scan or stopping a join can skip calls. Exclude extensions,
 /// volatile functions and builtins that eval_function_inner cannot execute.
-pub(super) fn can_skip_call(f: &spargebra::algebra::Function) -> bool {
+pub(crate) fn can_skip_call(f: &spargebra::algebra::Function) -> bool {
     use spargebra::algebra::Function as F;
     match f {
         F::Regex | F::Replace => cfg!(feature = "regex"),
@@ -413,6 +413,16 @@ pub(super) fn can_skip_call(f: &spargebra::algebra::Function) -> bool {
             | F::IsTriple | F::LangDir | F::HasLang | F::HasLangDir | F::StrLangDir
         ),
     }
+}
+
+/// Whether a call is a cast such as `xsd:integer(?v)`. A value that it cannot convert
+/// is an error of its row, unless a capacity limit observes it.
+#[cfg(feature = "algebra-rewrite")]
+pub(crate) fn is_cast(f: &spargebra::algebra::Function, args: &[Expression]) -> bool {
+    let spargebra::algebra::Function::Custom(name) = f else {
+        return false;
+    };
+    args.len() == 1 && XsdCast::from_iri(name.as_ref()).is_some()
 }
 
 /// EXISTS can re-enter arbitrary graph evaluation, including a failing SERVICE.
