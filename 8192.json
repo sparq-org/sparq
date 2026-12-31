@@ -1,15 +1,14 @@
 {
  "pr": 8192,
- "sha": "4005540cfbe79846d75d85a1f6064619a9088cfd",
+ "sha": "ddf159d6145a11b9ac52fb6c6b72820b48feae43",
  "title": "feat(sparq-fedclient): answer without the sources that fail, and report them",
  "message": "",
  "thread": "cmsg_01SxfworQBfyevnJT75QXMSGXmLu8YNWAJzbD4GYDE3kNV",
  "joined": "2026-12-31T01:36:58.440946+00:00",
- "hold_from": "2026-12-31T02:21:06.222890+00:00",
+ "hold_from": "2026-12-31T05:38:05.968656+00:00",
  "reruns": 0,
  "built_with": "",
  "fixes_main": "",
- "note": "waits for #8030, which is before it: they conflict",
- "side_check_ok": "",
- "state": "waiting"
+ "note": "",
+ "side_check_ok": ""
 }
