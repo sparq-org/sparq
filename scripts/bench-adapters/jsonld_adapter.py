@@ -48,22 +48,22 @@ public final class TitaniumBench {
     static String ctxText;
     static final String BASE = "https://w3id.org/sparq/bench/jsonld/";
 
-    static String runOnce(String op) throws Exception {
+    static Object runOnce(String op) throws Exception {
         // JSON parse inside the loop — the shared task boundary.
         Document doc = JsonDocument.of(new StringReader(text));
         switch (op) {
             case "expand": {
                 JsonStructure out = JsonLd.expand(doc).base(URI.create(BASE)).get();
-                return out.toString();
+                return out;
             }
             case "flatten": {
                 JsonStructure out = JsonLd.flatten(doc).base(URI.create(BASE)).get();
-                return out.toString();
+                return out;
             }
             case "compact": {
                 Document ctx = JsonDocument.of(new StringReader(ctxText));
                 JsonStructure out = JsonLd.compact(doc, ctx).base(URI.create(BASE)).get();
-                return out.toString();
+                return out;
             }
             case "tordf": {
                 RdfDataset ds = JsonLd.toRdf(doc).base(URI.create(BASE)).get();
@@ -84,9 +84,9 @@ public final class TitaniumBench {
         if (argv.length > 5) {
             ctxText = new String(Files.readAllBytes(Paths.get(argv[5])), StandardCharsets.UTF_8);
         }
-        String result = runOnce(op); // correctness output for the equality gate
+        Object result = runOnce(op); // correctness output for the equality gate
         if (!outFile.equals("-")) {
-            Files.write(Paths.get(outFile), result.getBytes(StandardCharsets.UTF_8));
+            Files.write(Paths.get(outFile), result.toString().getBytes(StandardCharsets.UTF_8));
         }
         for (int i = 0; i < warmup; i++) runOnce(op);
         long t0 = System.nanoTime();

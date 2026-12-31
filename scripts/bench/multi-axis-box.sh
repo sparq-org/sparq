@@ -219,11 +219,12 @@ clean_scratch() {  # between-axis disk discipline (gather-only scratch; bench da
 }
 
 emit_envelopes() {  # $1=axis $2=out_dir — compact envelopes to console under the byte cap
-  local axis="$1" out_dir="$2" f compact n=0
+  local axis="$1" out_dir="$2" f compact n=0 invalid=0
   for f in "$out_dir"/*.json; do
     [ -e "$f" ] || continue
     n=$((n + 1))
-    if ! compact=$(jq -c . "$f" 2>/dev/null); then
+    if ! compact=$(jq -cse 'select(length == 1) | .[0] | select(.suite | strings | length > 0)' "$f" 2>/dev/null); then
+      invalid=1
       con "envelope: $f INVALID JSON"; continue
     fi
     con "envelope: $f ($(printf '%s' "$compact" | wc -c)B)"
@@ -237,7 +238,8 @@ emit_envelopes() {  # $1=axis $2=out_dir — compact envelopes to console under 
              || printf '{"truncated":true,"file":"%s"}' "$f")"
     fi
   done
-  [ "$n" -gt 0 ] || con "envelope: none produced under $out_dir"
+  [ "$n" -gt 0 ] || { con "envelope: none produced under $out_dir"; return 1; }
+  [ "$invalid" -eq 0 ]
 }
 
 run_instance() {
@@ -315,9 +317,9 @@ run_instance() {
       timeout "$AXIS_TIMEOUT_S" env CANONICAL="$CANONICAL" TIMEOUT_S="$TIMEOUT_S" OUT_DIR="$out_dir" $extra \
         bash "$harness" > "$out_dir/run.log" 2>&1 || rc=$?
       t1=$(date +%s); wall=$((t1 - t0))
+      if ! emit_envelopes "$axis" "$out_dir" && [ "$rc" -eq 0 ]; then rc=1; fi
       con "status: $([ "$rc" -eq 0 ] && echo ok || echo failed) rc=${rc} wall_s=${wall}"
       [ "$rc" -eq 0 ] || tail -5 "$out_dir/run.log" 2>/dev/null | while IFS= read -r ln; do con "log: $ln"; done
-      emit_envelopes "$axis" "$out_dir"
     fi
     step "[${axis}] done rc=${rc} wall_s=${wall}"
     con "=== END SPARQ_BENCH_RESULT ${axis} ==="

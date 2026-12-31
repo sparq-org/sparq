@@ -38,6 +38,7 @@
 # transparently reconnected (recorded in the --json sidecar as keepalive_reconnects).
 import http.client
 import json
+import re
 import sys
 import time
 import urllib.parse
@@ -54,6 +55,8 @@ def parse_sparql_json(text):
                     else None — the value to cross-check against sparq's count.
     Raises ValueError on a document that is neither a SELECT nor an ASK result."""
     obj = text if isinstance(text, dict) else json.loads(text)
+    if not isinstance(obj, dict) or ("boolean" in obj and "results" in obj):
+        raise ValueError("expected one SPARQL result")
     if "boolean" in obj:
         # Per the SPARQL 1.1 Query Results JSON rec the ASK "boolean"
         # member is a JSON boolean. Reject anything else (e.g. the string "false",
@@ -66,9 +69,15 @@ def parse_sparql_json(text):
             )
         return {"count": 1 if raw else 0, "boolean": raw, "count_value": None}
     results = obj.get("results")
-    if results is None or "bindings" not in results:
+    if not isinstance(results, dict) or not isinstance(results.get("bindings"), list):
         raise ValueError("not a SPARQL SELECT/ASK results document")
     bindings = results["bindings"]
+    for row in bindings:
+        if not isinstance(row, dict) or any(
+            not isinstance(term, dict) or "value" not in term or term["value"] is None
+            for term in row.values()
+        ):
+            raise ValueError("invalid SPARQL binding")
     count_value = None
     if len(bindings) == 1 and len(bindings[0]) == 1:
         only = next(iter(bindings[0].values()))
@@ -83,7 +92,22 @@ def do_query(endpoint, query, accept="application/sparql-results+json", timeout=
         endpoint, data=data, headers={"Accept": accept}
     )
     with urllib.request.urlopen(req, timeout=timeout) as r:
+        if r.status != 200:
+            raise ValueError("HTTP %d" % r.status)
         return r.read().decode("utf-8")
+
+
+def _checked_result(text, previous, query):
+    parsed = parse_sparql_json(text)
+    if previous is not None:
+        if (parsed["count"], parsed["boolean"]) != (previous["count"], previous["boolean"]):
+            raise ValueError("count drifted across iterations")
+        # An ordinary singleton SELECT may return a fresh blank node label.
+        if re.search(r"\bCOUNT\s*\(", query, re.I):
+            a, b = previous["count_value"], parsed["count_value"]
+            if a != b and (a is None or b is None or int(a) != int(b)):
+                raise ValueError("COUNT value drifted across iterations")
+    return parsed
 
 
 def run_http_sparql(endpoint, query, engine="engine", iters=1, timeout=300):
@@ -97,7 +121,7 @@ def run_http_sparql(endpoint, query, engine="engine", iters=1, timeout=300):
         t0 = time.perf_counter()
         body = do_query(endpoint, query, timeout=timeout)
         dt_us = (time.perf_counter() - t0) * 1e6
-        parsed = parse_sparql_json(body)
+        parsed = _checked_result(body, parsed, query)
         if best_us is None or dt_us < best_us:
             best_us = dt_us
     return {
@@ -173,13 +197,14 @@ def profile_http_sparql(
         "Accept": accept,
         "Content-Type": "application/x-www-form-urlencoded",
     }
-    counts = set()
+    connection = (http.client.HTTPSConnection if urllib.parse.urlsplit(endpoint).scheme == "https"
+                  else http.client.HTTPConnection)
     parsed = None
 
     # --- keep-alive: ONE connection reused across iters (reconnect on server close) ---
     ka_best = ka_ttfb = None
     reconnects = 0
-    conn = http.client.HTTPConnection(host, port, timeout=timeout)
+    conn = connection(host, port, timeout=timeout)
     try:
         for _ in range(max(1, iters)):
             try:
@@ -188,11 +213,10 @@ def profile_http_sparql(
                     BrokenPipeError, ConnectionResetError):
                 # server closed the persistent connection: reconnect once for this iter
                 conn.close()
-                conn = http.client.HTTPConnection(host, port, timeout=timeout)
+                conn = connection(host, port, timeout=timeout)
                 reconnects += 1
                 ttfb_us, full_us, text = _profile_once(conn, path, body, headers)
-            parsed = parse_sparql_json(text)
-            counts.add(parsed["count"])
+            parsed = _checked_result(text, parsed, query)
             ka_best = full_us if ka_best is None else min(ka_best, full_us)
             ka_ttfb = ttfb_us if ka_ttfb is None else min(ka_ttfb, ttfb_us)
     finally:
@@ -201,18 +225,15 @@ def profile_http_sparql(
     # --- fresh: a NEW TCP connection per iter (connect cost included) ---
     fr_best = fr_ttfb = None
     for _ in range(max(1, iters)):
-        conn = http.client.HTTPConnection(host, port, timeout=timeout)
+        conn = connection(host, port, timeout=timeout)
         try:
             ttfb_us, full_us, text = _profile_once(conn, path, body, headers)
         finally:
             conn.close()
-        parsed = parse_sparql_json(text)
-        counts.add(parsed["count"])
+        parsed = _checked_result(text, parsed, query)
         fr_best = full_us if fr_best is None else min(fr_best, full_us)
         fr_ttfb = ttfb_us if fr_ttfb is None else min(fr_ttfb, ttfb_us)
 
-    if len(counts) != 1:
-        raise ValueError("count drifted across iterations: %s" % sorted(counts))
     return {
         "engine": engine,
         "count": parsed["count"],

@@ -63,7 +63,8 @@ def count_graph(g):
 
     conforms = None
     # Prefer the sh:conforms on a sh:ValidationReport node; else any sh:conforms.
-    for report in g.subjects(rdf_type, report_t):
+    reports = list(g.subjects(rdf_type, report_t))
+    for report in reports:
         v = g.value(report, p_conforms)
         if v is not None:
             conforms = bool(v.toPython())
@@ -73,6 +74,8 @@ def count_graph(g):
             conforms = bool(v.toPython())
             break
     if conforms is None:
+        if not reports and not violations:
+            raise ValueError("missing SHACL validation report")
         # No explicit sh:conforms triple: derive it the way sparq does
         # (conforms iff there are no results).
         conforms = violations == 0

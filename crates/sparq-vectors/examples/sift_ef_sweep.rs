@@ -170,16 +170,13 @@ fn main() {
         let mut last_labels: Vec<Vec<u32>> = Vec::new();
 
         for rep in 0..n_reps {
-            let t0 = Instant::now();
             let mut rep_labels: Vec<Vec<u32>> = Vec::with_capacity(n_query_raw);
             for q in &query_norm {
+                // The p99 needs the time of each query, not the average of the run.
+                let t0 = Instant::now();
                 let approx = index.nearest(q, k);
+                all_latencies.push(t0.elapsed().as_secs_f64() * 1e6);
                 rep_labels.push(approx.into_iter().map(|(id, _)| id).collect());
-            }
-            let elapsed_us = t0.elapsed().as_secs_f64() * 1e6;
-            let per_query_us = elapsed_us / n_query_raw as f64;
-            for _ in 0..n_query_raw {
-                all_latencies.push(per_query_us);
             }
             if rep == n_reps - 1 {
                 last_labels = rep_labels;

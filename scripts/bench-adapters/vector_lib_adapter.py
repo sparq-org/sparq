@@ -47,6 +47,7 @@
 #   3. load_dataset / run_hnswlib_sweep        — the heavy harness: read the corpus,
 #      build/query the engine over a param sweep, exact-kNN oracle.   [gather-only/heavy]
 import json
+import math
 import os
 import struct
 import sys
@@ -67,6 +68,8 @@ def parse_neighbour_tsv(text):
         if len(parts) != 2:
             raise ValueError("bad neighbour-tsv line: %r" % line)
         qid, ids = parts
+        if qid in out:
+            raise ValueError("duplicate neighbour query: %s" % qid)
         out[qid] = [t for t in ids.split(",") if t != ""]
     return out
 
@@ -85,8 +88,9 @@ def recall_at_k(approx, exact, k):
     for q in qids:
         a = set(approx[q][:k])
         e = set(exact[q][:k])
-        denom = min(k, len(e)) or 1
-        total += len(a & e) / denom
+        if k <= 0 or len(e) != k:
+            raise ValueError("expected k distinct ground-truth neighbours for %s" % q)
+        total += len(a & e) / k
     return total / len(qids), len(qids)
 
 
@@ -158,6 +162,8 @@ def pareto_frontier(points):
     recall — the published-comparable curve (higher-and-to-the-right is better). Ties
     (identical recall AND qps) collapse to one point."""
     uniq = sorted(set((float(r), float(q)) for r, q in points))
+    if any(not math.isfinite(r) or not math.isfinite(q) for r, q in uniq):
+        raise ValueError("non-finite recall or QPS")
     front = []
     for r, q in uniq:
         dominated = any(

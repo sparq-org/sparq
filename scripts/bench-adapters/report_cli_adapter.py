@@ -83,7 +83,7 @@ def run_report_cli(recipe, data_path, shapes_path, engine="engine", iters=1):
     version = _resolve_version(recipe.get("version_cmd"))
 
     best_us = None
-    last_report_text = None
+    counts = None
     with tempfile.TemporaryDirectory(prefix="report-cli-") as td:
         report_path = os.path.join(td, "report.out")
         mapping = {"data": data_path, "shapes": shapes_path, "report": report_path}
@@ -103,8 +103,9 @@ def run_report_cli(recipe, data_path, shapes_path, engine="engine", iters=1):
                 ) from e
             dt_us = (time.perf_counter() - t0) * 1e6
             # pySHACL exits non-zero (1) when the data does NOT conform — that is a
-            # VALID report, not an engine error. So we do not treat a non-zero exit
-            # as failure by itself; we require a parseable report instead.
+            # VALID report. Other failures cannot supply timings.
+            if proc.returncode not in (0, 1):
+                raise RuntimeError("%s exited %d: %s" % (engine, proc.returncode, proc.stderr))
             if report_to == "stdout":
                 last_report_text = proc.stdout
             else:
@@ -115,10 +116,15 @@ def run_report_cli(recipe, data_path, shapes_path, engine="engine", iters=1):
                     )
                 with open(report_path, "r", encoding="utf-8") as fh:
                     last_report_text = fh.read()
+            current = shacl_report_count.count_report(last_report_text, fmt=report_format)
+            if proc.returncode and current["conforms"]:
+                raise RuntimeError("%s failed despite a conforming report" % engine)
+            if counts is not None and counts != current:
+                raise RuntimeError("%s report changed across iterations" % engine)
+            counts = current
             if best_us is None or dt_us < best_us:
                 best_us = dt_us
 
-    counts = shacl_report_count.count_report(last_report_text, fmt=report_format)
     return {
         "engine": engine,
         "version": version,

@@ -182,9 +182,11 @@ mkdir -p bench/competitor-results bench/canonical-competitor-results
 
 # ---- 1. sparq-cli bench (count mode, all queries) ------------------------------------
 step "sparq-cli bench (count, iters=${ITERS})"
+SPARQ_STATUS=ok
 run_step sparq-run ${STEP_SPARQ_RUN_TIMEOUT} -- bash -c \
   "./target/release/sparq-cli bench \"\$CORPUS\" turtle bench/sp2b/queries ${ITERS} count > /tmp/sparq.tsv 2>/tmp/sparq.err" \
-  || step "WARN: sparq run failed (see /tmp/sparq.err)"
+  || { SPARQ_STATUS=failed; step "WARN: sparq run failed (see /tmp/sparq.err)"; }
+[ -s /tmp/sparq.tsv ] || SPARQ_STATUS=failed
 echo "=== sparq.tsv ==="; cat /tmp/sparq.tsv 2>/dev/null || true
 
 # ---- 2. Virtuoso OSS (docker pull, ld_dir bulk load, HTTP query, EXIT-trap teardown) -
@@ -209,8 +211,13 @@ echo "=== virtuoso.tsv ==="; cat /tmp/virtuoso.tsv 2>/dev/null || true
 
 # ---- 3. count cross-check (expected-rows.tsv) ----------------------------------------
 step "count cross-check"
+export SPARQ_STATUS VIRT_STATUS SP2B_TRIPLES="${SP2B_TRIPLES}" ITERS="${ITERS}"
 python3 - <<'PYCHECK'
-import sys
+import os, sys
+
+if os.environ["SP2B_TRIPLES"] != "250000":
+    print("No count oracle at this scale")
+    sys.exit(0)
 
 expected_path = "bench/sp2b/expected-rows.tsv"
 exp = {}
@@ -265,7 +272,7 @@ PYCHECK
 # ---- 4. timing comparison for q08/q12b -----------------------------------------------
 step "q08/q12b timing comparison"
 python3 - <<'PYTIME'
-import sys
+import math, os
 
 def parse_tsv(path):
     rows = {}
@@ -286,17 +293,25 @@ def parse_tsv(path):
 sparq = parse_tsv("/tmp/sparq.tsv")
 virt  = parse_tsv("/tmp/virtuoso.tsv")
 
-print("=== Same-box timing: sparq vs Virtuoso (best_us = min-of-5) ===")
+print(f"=== Same-box timing: sparq vs Virtuoso (best_us = min-of-{os.environ['ITERS']}) ===")
 print(f"{'query':<8} {'sparq_rows':<12} {'sparq_us':<14} {'virt_rows':<12} {'virt_us':<14} {'verdict'}")
 
-expected = {"q08": "358", "q12b": "1"}
+expected = {}
+if os.environ["SP2B_TRIPLES"] == "250000":
+    with open("bench/sp2b/expected-rows.tsv") as f:
+        for line in f:
+            if line.strip() and not line.startswith("#"):
+                q, count = line.split()
+                expected[q] = count
 for q in ["q08", "q12b"]:
     s_rows, s_us = sparq.get(q, ("n/a", "n/a"))
     v_rows, v_us = virt.get(q, ("n/a", "n/a"))
-    exp_rows = expected[q]
+    exp_rows = expected.get(q)
     s_ok = (s_rows == exp_rows)
     v_ok = (v_rows == exp_rows)
-    if not s_ok:
+    if not exp_rows or os.environ["SPARQ_STATUS"] != "ok" or os.environ["VIRT_STATUS"] != "ok":
+        verdict = "NOT-COMPARABLE"
+    elif not s_ok:
         verdict = f"SPARQ-WRONG(got={s_rows},exp={exp_rows})"
     elif not v_ok:
         verdict = f"NOT-COMPARABLE(virt wrong/na/error: got={v_rows})"
@@ -304,9 +319,13 @@ for q in ["q08", "q12b"]:
         try:
             s_f = float(s_us)
             v_f = float(v_us)
+            if not all(math.isfinite(t) and t > 0 for t in (s_f, v_f)):
+                raise ValueError
             ratio = s_f / v_f
             if ratio < 1.0:
                 verdict = f"AHEAD {1/ratio:.1f}x"
+            elif ratio == 1.0:
+                verdict = "TIE"
             else:
                 verdict = f"BEHIND {ratio:.1f}x"
         except (ValueError, ZeroDivisionError):
@@ -333,7 +352,7 @@ cat > "\$ENVELOPE_FILE" <<EOF2
   "gather": "sparql-same-box-comparison-q08-q12b-virtuoso",
   "bead": "sq-7d3dj.30.22",
   "canonical": true,
-  "canonical_note": "CANONICAL: dedicated quiet EC2 c6i.4xlarge (16 vCPU / 32 GiB, x86_64) in ${REGION}. min-of-${ITERS} on loaded stores; count cross-checked vs bench/sp2b/expected-rows.tsv. Virtuoso OSS (Docker) is the only prior CORRECT comparator on q08/q12b (QLever disqualified: wrong count 0 on both). sparq built from ${BRANCH}@\$SHA.",
+  "canonical_note": "CANONICAL: dedicated quiet EC2 c6i.4xlarge (16 vCPU / 32 GiB, x86_64) in ${REGION}. min-of-${ITERS} on loaded stores; count oracle applies only at the pinned scale. Virtuoso OSS (Docker) is the only prior CORRECT comparator on q08/q12b (QLever disqualified: wrong count 0 on both). sparq built from ${BRANCH}@\$SHA.",
   "git_commit": "\$SHA",
   "git_commit_full": "\$SHA_FULL",
   "git_branch": "${BRANCH}",
@@ -354,7 +373,7 @@ cat > "\$ENVELOPE_FILE" <<EOF2
     }
   },
   "statuses": {
-    "sparq": "ok",
+    "sparq": "\$SPARQ_STATUS",
     "virtuoso": "\$VIRT_STATUS"
   },
   "env": {

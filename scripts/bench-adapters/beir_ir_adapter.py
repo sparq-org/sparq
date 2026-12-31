@@ -82,7 +82,10 @@ def parse_run(text):
         if len(parts) != 6:
             raise ValueError("bad run line (want 6 TREC fields): %r" % line)
         qid, _q0, docid, rank, score, _tag = parts
-        scored.setdefault(qid, []).append((float(score), int(rank), docid))
+        score = float(score)
+        if not math.isfinite(score):
+            raise ValueError("non-finite run score: %r" % line)
+        scored.setdefault(qid, []).append((score, int(rank), docid))
     out = {}
     for qid, rows in scored.items():
         # best-first: higher score first; ties broken by smaller rank then docid so the

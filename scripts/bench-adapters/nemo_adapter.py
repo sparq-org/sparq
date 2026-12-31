@@ -42,7 +42,7 @@
 # predicate, including the tiny helper relations (svfR / int{1,2}def / intTail) the
 # owl-rl encoding folds restriction/intersection schema into. The CLOSURE size is the
 # EXPORTED `closed` relation, so the encoding @exports ONLY `closed` and this adapter
-# counts lines across the output dir (which therefore contains only closed.csv).
+# counts records in closed.csv.
 #
 # The .rls files carry @@DATA@@/@@OUT@@ placeholders (so the git-tracked encoding is
 # path-independent); this adapter substitutes the corpus path + an output CSV before
@@ -56,6 +56,7 @@
 #   nemo_adapter.py <data.nt> <profile> <iters> [rules_file]
 #     <profile> in {rdfs, owl}; <rules_file> = a Nemo .rls program (defaults to the
 #     validated bench/reason-encodings/nemo/<profile-or-owl-rl>.rls).
+import csv
 import os
 import re
 import shutil
@@ -131,7 +132,7 @@ def main():
 
         best_wall_us = None
         best_self_us = None
-        count = "ERROR"
+        count = None
         for _ in range(iters):
             outdir = os.path.join(workdir, "results")
             if os.path.isdir(outdir):
@@ -150,21 +151,23 @@ def main():
                 emit("ERROR", "timeout")
                 return
             dt_us = (time.perf_counter() - t0) * 1e6
+            if proc.returncode:
+                emit("ERROR", "exit-{}".format(proc.returncode))
+                return
             best_wall_us = dt_us if best_wall_us is None else min(best_wall_us, dt_us)
             self_us = parse_reasoning_us((proc.stdout or "") + (proc.stderr or ""))
             if self_us is not None:
                 best_self_us = self_us if best_self_us is None else min(best_self_us, self_us)
-            # Closure size = exported `closed` facts. The encoding @exports ONLY closed,
-            # so summing lines across the output dir counts exactly the closure.
-            total = 0
-            for root, _dirs, files in os.walk(outdir):
-                for fn in files:
-                    try:
-                        with open(os.path.join(root, fn), encoding="utf-8", errors="replace") as fh:
-                            total += sum(1 for _ in fh)
-                    except OSError:
-                        pass
-            count = str(total) if total else "ERROR"
+            try:
+                with open(os.path.join(outdir, "closed.csv"), encoding="utf-8", newline="") as fh:
+                    total = sum(1 for row in csv.reader(fh, strict=True) if row)
+            except (OSError, UnicodeError, csv.Error):
+                emit("ERROR", "invalid-export")
+                return
+            if not total or (count is not None and count != total):
+                emit("ERROR", "empty-or-inconsistent-export")
+                return
+            count = total
         if best_self_us is not None:
             emit(count, "{:.1f}".format(best_self_us), "timed=nemo-self-reported-reasoning")
         elif best_wall_us is not None:

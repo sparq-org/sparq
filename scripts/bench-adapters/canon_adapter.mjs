@@ -104,4 +104,3 @@ try {
   exit(2);
 }
 stdout.write(out);
-exit(0);

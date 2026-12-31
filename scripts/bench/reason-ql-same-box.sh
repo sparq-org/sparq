@@ -203,10 +203,29 @@ run_ontop_endtoend() { # $1=owl $2=mapping $3=properties $4=queries-dir $5=out-t
     id="$(basename "$q" .rq)"
     start="$(python3 -c 'import time;print(f"{time.time():.6f}")')"
     if sb_timed "$TIMEOUT_S" "$ONTOP_BIN" query -t "$owl" -m "$mapping" -p "$props" \
-        -q "$q" -o "$GATHER/ontop-ans-$id.csv" >/dev/null 2>"$GATHER/ontop-$id.err"; then
+        -q "$q" -o "$TMP/ontop-ans-$id.csv" >/dev/null 2>"$GATHER/ontop-$id.err"; then
       end="$(python3 -c 'import time;print(f"{time.time():.6f}")')"
       elapsed="$(python3 -c "print(f'{($end-$start)*1000:.3f}')")"
-      rows="$(($(wc -l < "$GATHER/ontop-ans-$id.csv") - 1))"; [ "$rows" -lt 0 ] && rows=0
+      if ! rows="$(python3 - "$TMP/ontop-ans-$id.csv" <<'PYCSV'
+import csv, sys
+
+with open(sys.argv[1], encoding="utf-8", newline="") as fh:
+    records = csv.reader(fh, strict=True)
+    header = next(records, None)
+    if not header:
+        sys.exit("missing Ontop CSV header")
+    count = 0
+    for record in records:
+        # A single unbound variable is an empty CSV record.
+        if len(record) != len(header) and not (len(header) == 1 and not record):
+            sys.exit("incomplete Ontop CSV record")
+        count += 1
+    print(count)
+PYCSV
+      )"; then
+        rows=ERROR
+        elapsed=ERROR
+      fi
       printf '%s\t%s\t%s\n' "$id" "$rows" "$elapsed" >> "$out"
     else
       printf '%s\tERROR\tERROR\n' "$id" >> "$out"
@@ -222,7 +241,7 @@ emit_envelope() { # $1=suite $2=tbox $3=sparq-tsv $4=ontop-tsv-or-empty $5=ontop
   ts="$(python3 -c 'import time;print(time.strftime("%Y%m%dT%H%M%SZ", time.gmtime()))')"
   sha="$( [ -f "$tbox" ] && sha256sum "$tbox" | cut -d' ' -f1 || echo unavailable)"
   out="$OUT_DIR/reason-ql-${suite}-${ts}.json"
-  CANONICAL="$CANONICAL" SUITE="$suite" TBOX_SHA="$sha" GIT_COMMIT="$GIT_COMMIT" ONLY="$ONLY" \
+  SAME_DATA="${7:-0}" CANONICAL="$CANONICAL" SUITE="$suite" TBOX_SHA="$sha" GIT_COMMIT="$GIT_COMMIT" ONLY="$ONLY" \
   TIMEOUT_S="$TIMEOUT_S" OUT="$out" SPARQ_TSV="$sparq_tsv" ONTOP_TSV="$ontop_tsv" \
   ONTOP_NOTE="$ontop_note" ONTOP_VERSION="$ONTOP_VERSION" SOURCE_NOTE="$source_note" \
   python3 - <<'PYEOF'
@@ -236,7 +255,7 @@ def read(path):
         return open(path, encoding="utf-8", errors="replace").read()
     return ""
 
-sparq_raw = read(os.environ["SPARQ_TSV"])
+sparq_raw = read(os.environ["SPARQ_TSV"]) if "sparq" in only else ""
 ontop_raw = read(os.environ["ONTOP_TSV"])
 
 # Per-query cross-engine answer-count oracle (only meaningful when the sparq rows carry an
@@ -246,16 +265,17 @@ for line in sparq_raw.splitlines():
     f = line.split("\t")
     if len(f) >= 12 and f[2] == "ok":
         ucq_sizes[f[1]] = int(f[4])
-        sparq_answers[f[1]] = f[9]
+        if os.environ["SAME_DATA"] == "1" and f[9].isdecimal():
+            sparq_answers[f[1]] = int(f[9])
 ontop_answers = {}
 for line in ontop_raw.splitlines():
     f = line.split("\t")
-    if len(f) == 3:
-        ontop_answers[f[0]] = f[1]
+    if len(f) == 3 and f[1].isdecimal():
+        ontop_answers[f[0]] = int(f[1])
 agreement = {}
 for qid in sorted(set(sparq_answers) & set(ontop_answers)):
     a, b = sparq_answers[qid], ontop_answers[qid]
-    agreement[qid] = "true" if (a == b and a != "ERROR") else "false"
+    agreement[qid] = "true" if a == b else "false"
 
 engines = {}
 if "sparq" in only:
@@ -345,7 +365,7 @@ for SUITE in $REASON_QL_SUITES; do
     NPD_NT="$GATHER/npd.nt"
     sb_cached_nt "$NPD_OWL" "$NPD_NT" "$GATHER/npd.riot.err" || {
       log "riot OWL→NT failed for $NPD_OWL — suite npd SKIPPED"; continue; }
-    NPD_QUERIES="$GATHER/npd-queries"
+    NPD_QUERIES="$TMP/npd-queries"
     mkdir -p "$NPD_QUERIES"
     find "$NPD_DIR" \( -iname '*.rq' -o -iname '*.sparql' \) | sort | while read -r q; do
       cp "$q" "$NPD_QUERIES/$(echo "${q#"$NPD_DIR"/}" | tr '/' '_' | sed 's/\.sparql$/.rq/')"
@@ -364,10 +384,12 @@ for SUITE in $REASON_QL_SUITES; do
         || { log "ontop materialize failed — sparq runs witness-ABox equivalence only"; NPD_ABOX=""; }
     fi
 
+    SAME_DATA=0
     SPARQ_TSV="$GATHER/npd-sparq.tsv"
     if want sparq; then
       log "sparq: NPD rewriter-phase leg (equivalence-before-timing enforced in-process)"
       if [ -n "$NPD_ABOX" ] && [ -f "$NPD_ABOX" ]; then
+        SAME_DATA=1
         "$SPARQ_BIN" npd "$NPD_NT" "$NPD_QUERIES" --abox "$NPD_ABOX" > "$SPARQ_TSV"
       else
         "$SPARQ_BIN" npd "$NPD_NT" "$NPD_QUERIES" > "$SPARQ_TSV"
@@ -388,7 +410,7 @@ for SUITE in $REASON_QL_SUITES; do
       fi
     fi
     emit_envelope npd "$NPD_NT" "$SPARQ_TSV" "$ONTOP_TSV" "$ONTOP_NOTE" \
-      "NPD benchmark ontology+queries from $NPD_REPO_URL (ontology $(basename "$NPD_OWL"))"
+      "NPD benchmark ontology+queries from $NPD_REPO_URL (ontology $(basename "$NPD_OWL"))" "$SAME_DATA"
     ;;
 
   requiem)
@@ -411,7 +433,7 @@ for SUITE in $REASON_QL_SUITES; do
       QSRC="$(grep -rl -- '<-' "$REQ_DIR" 2>/dev/null | grep -i "/${ONT}[._-]" | head -1 || true)"
       [ -z "$QSRC" ] && QSRC="$(find "$REQ_DIR" -iname "$ONT*.txt" | head -1 || true)"
       [ -z "$QSRC" ] && { log "requiem/$ONT: no datalog query file found — skipping"; continue; }
-      QDIR="$GATHER/requiem-$ONT-queries"
+      QDIR="$TMP/requiem-$ONT-queries"
       log "requiem/$ONT: translating $(basename "$QSRC") → SPARQL: $(translate_requiem_queries "$NT" "$QSRC" "$QDIR" "$ONT")"
       [ -n "$(ls -A "$QDIR" 2>/dev/null)" ] || { log "requiem/$ONT: 0 translated queries — skipping"; continue; }
 

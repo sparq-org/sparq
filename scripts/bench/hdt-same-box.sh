@@ -150,9 +150,10 @@ if want hdt-cpp && [ "$HDT_CPP_AVAILABLE" -eq 1 ]; then
       > "$SCALE_TMP/hdt-cpp.out" 2> "$SCALE_TMP/hdt-cpp.err"; then
     HDT_CPP_WALL_S="$(awk -v t0="$T0" -v t1="$(date +%s.%N)" 'BEGIN{printf "%.3f", t1-t0}')"
     # digit-validate every iteration line, then best-of-N (min) → µs.
-    BEST_NS="$(grep -E '^HDT_CPP_ITER_NS [0-9]+$' "$SCALE_TMP/hdt-cpp.out" \
-      | awk '{ if (min == "" || $2 < min) min = $2 } END { print min }')"
-    N_OK="$(grep -cE '^HDT_CPP_ITER_NS [0-9]+$' "$SCALE_TMP/hdt-cpp.out" || true)"
+    read -r N_OK BEST_NS < <(awk '/^HDT_CPP_ITER_NS [1-9][0-9]*$/ {
+      if (!n || $2 < min) min = $2
+      n++
+    } END { print n+0, min }' "$SCALE_TMP/hdt-cpp.out")
     if [ -n "$BEST_NS" ] && [ "$N_OK" -eq "$HDT_ITERS" ]; then
       HDT_CPP_DECODE_US="$(awk -v ns="$BEST_NS" 'BEGIN{printf "%.1f", ns/1000.0}')"
       log "hdt-cpp decode ok: best-of-$HDT_ITERS ${HDT_CPP_DECODE_US}us (container spawn excluded); outer wall ${HDT_CPP_WALL_S}s advisory"
@@ -268,15 +269,12 @@ if hdt_cpp_count not in ("n/a", "ERROR"):
 # considered comparable.
 agreement = {}
 expected = sparq_triples
-all_agree = True
-if expected not in ("n/a", "ERROR"):
+all_agree = False
+if sparq_triples.isdecimal():
     agreement["sparq"] = sparq_triples
-else:
-    all_agree = False
-if hdt_cpp_count not in ("n/a", "ERROR"):
+if hdt_cpp_count.isdecimal():
     agreement["hdt_cpp"] = hdt_cpp_count
-    if hdt_cpp_count != expected:
-        all_agree = False
+    all_agree = hdt_cpp_count == expected
 
 env = {
     "host": platform.node(),

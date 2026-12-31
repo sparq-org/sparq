@@ -316,17 +316,11 @@ else
       step "oxigraph PREBUILT query loop (iters=$ITERS, per-query cap \${STEP_OXI_QUERY_TIMEOUT}s)"
       OXI_BIN="\$OXI_BIN" OXI_STORE="\$OXI_STORE" ITERS="$ITERS" QTO="$STEP_OXI_QUERY_TIMEOUT" QDIR="bench/sp2b/queries" \
         timeout $STEP_OXI_RUN_TIMEOUT python3 - <<'PYOXI' > /tmp/oxi.tsv 2>/tmp/oxi.err || step "WARN: prebuilt oxigraph query loop failed/timed out"
-import os, sys, glob, json, time, subprocess
+import os, sys, glob, time, subprocess
+sys.path.insert(0, "scripts/bench-adapters")
+from http_sparql_adapter import parse_sparql_json
 oxi   = os.environ["OXI_BIN"]; store = os.environ["OXI_STORE"]
 iters = int(os.environ["ITERS"]); qto = float(os.environ["QTO"]); qdir = os.environ["QDIR"]
-def count_json(text):
-    # SELECT -> len(results.bindings); ASK -> 1 if true else 0 (matches the embedded oxi_count:
-    # Boolean -> 1; here we count the boolean's solution as 1 only when true, 0 when false, so
-    # the row count equals the number of solutions, like sparq count mode on these ASK queries).
-    obj = json.loads(text)
-    if "boolean" in obj: return 1 if obj["boolean"] else 0
-    res = obj.get("results", {})
-    return len(res.get("bindings", []))
 for qf in sorted(glob.glob(os.path.join(qdir, "*.rq"))):
     name = os.path.splitext(os.path.basename(qf))[0]
     best = None; rows = "ERROR"
@@ -341,8 +335,11 @@ for qf in sorted(glob.glob(os.path.join(qdir, "*.rq"))):
         if out.returncode != 0:
             rows = "ERROR"; best = None; break
         try:
-            rows = count_json(out.stdout)
-        except Exception:
+            current = parse_sparql_json(out.stdout)["count"]
+            if best is not None and current != rows:
+                raise ValueError("row count changed across iterations")
+            rows = current
+        except ValueError:
             rows = "ERROR"; best = None; break
         us = (time.perf_counter() - t) * 1e6
         best = us if best is None else min(best, us)

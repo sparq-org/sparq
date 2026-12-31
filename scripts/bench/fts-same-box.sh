@@ -115,7 +115,8 @@ if want sparq; then
   fi
   log "sparq: bench_text N=$FTS_N seed=$FTS_SEED iters=$FTS_ITERS"
   if sb_timed "$((TIMEOUT_S * 6))" "$BENCH_TEXT" "$FTS_N" "$FTS_SEED" "$FTS_ITERS" \
-      > "$TMP/sparq.tsv" 2> "$TMP/sparq.err"; then
+      > "$TMP/sparq.tsv" 2> "$TMP/sparq.err" &&
+      grep -Eq $'^(and_terms|or_terms|prefix4|phrase|near_slop2)\t[0-9]+\t[0-9]' "$TMP/sparq.tsv"; then
     SPARQ_STATUS="ok"
   else
     SPARQ_STATUS="failed"
@@ -230,7 +231,8 @@ print(r["count_value"])
     # The driver owns each workload deadline. Keep the process interruptible.
     if sb_timed 0 python3 "$HERE/jena-text-fts-driver.py" "$EP" "$QUERIES_DIR" \
         "$QUERIES_DIR/pairs.tsv" "$FTS_ITERS" "$TIMEOUT_S" \
-        > "$TMP/jena-text.tsv" 2> "$TMP/jena-text.err"; then
+        > "$TMP/jena-text.tsv" 2> "$TMP/jena-text.err" &&
+        grep -Eq $'^(and_terms|or_terms|prefix4|phrase)\t[0-9]+\t[0-9]' "$TMP/jena-text.tsv"; then
       JENA_STATUS="ok"
     else
       JENA_STATUS="failed (see $TMP/jena-text.err)"
@@ -289,7 +291,7 @@ cross = {}
 for w in TRANSLATED:
     s = sparq.get(w, ("n/a", ""))[0]
     j = jena.get(w, ("n/a", ""))[0]
-    numeric = all(v not in ("n/a", "ERROR") for v in (s, j))
+    numeric = s.isdecimal() and j.isdecimal()
     row = {
         "sparq": s,
         "jena_text": j,
@@ -297,7 +299,11 @@ for w in TRANSLATED:
     }
     # INVARIANT: no comparative timing without hit-count agreement. The counts
     # above are recorded AS RETURNED (a mismatch stays in the record).
-    row["comparative_timing_ok"] = row["agree"] is True
+    row["comparative_timing_ok"] = (
+        row["agree"] is True and os.environ["DOC_COUNT_CHECK"].startswith("ok ")
+        and os.environ["PAIRS_CHECK"].startswith("ok ")
+        and os.environ["SPARQ_STATUS"] == os.environ["JENA_STATUS"] == "ok"
+    )
     cross[w] = row
 cross["near_slop2"] = {
     "sparq": sparq.get("near_slop2", ("n/a", ""))[0],

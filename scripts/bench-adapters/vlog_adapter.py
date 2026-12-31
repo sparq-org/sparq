@@ -144,7 +144,7 @@ def main():
 
         best_wall_us = None
         best_self_us = None
-        count = "ERROR"
+        count = None
         for _ in range(iters):
             storedir = os.path.join(workdir, "inf")
             if os.path.isdir(storedir):
@@ -166,17 +166,23 @@ def main():
                 emit("ERROR", "timeout")
                 return
             dt_us = (time.perf_counter() - t0) * 1e6
+            if proc.returncode:
+                emit("ERROR", "exit-{}".format(proc.returncode))
+                return
             best_wall_us = dt_us if best_wall_us is None else min(best_wall_us, dt_us)
             self_us = parse_materialize_us((proc.stderr or "") + (proc.stdout or ""))
             if self_us is not None:
                 best_self_us = self_us if best_self_us is None else min(best_self_us, self_us)
-            # The closure size is the cardinality of the accumulated T relation, i.e.
-            # the line count of the stored T file. (VLog stores one file per IDB pred;
-            # the encodings put the whole materialized graph in T.)
-            tfile = os.path.join(storedir, "T")
-            if os.path.exists(tfile):
-                with open(tfile, encoding="utf-8", errors="replace") as fh:
-                    count = str(sum(1 for _ in fh))
+            try:
+                with open(os.path.join(storedir, "T"), encoding="utf-8") as fh:
+                    total = sum(1 for line in fh if line.strip())
+            except (OSError, UnicodeError):
+                emit("ERROR", "invalid-export")
+                return
+            if not total or (count is not None and count != total):
+                emit("ERROR", "empty-or-inconsistent-export")
+                return
+            count = total
         if best_self_us is not None:
             emit(count, "{:.1f}".format(best_self_us), "timed=vlog-self-reported-materialize")
         elif best_wall_us is not None:

@@ -83,9 +83,11 @@ case "$1" in
       echo test-id
     elif [[ "$*" == *hdt-cpp* ]]; then
       for v in "$@"; do
-        if [[ "$v" == *:/hdt-out ]]; then cp data.nt "${v%:*}/hdt-cpp.nt"; fi
+        if [[ "$v" == *:/hdt-out && $FAULT != missing-output ]]; then cp data.nt "${v%:*}/hdt-cpp.nt"; fi
       done
-      echo 'HDT_CPP_ITER_NS 1000'
+      if [[ $FAULT == timings ]]; then echo 'HDT_CPP_ITER_NS 3000'; fi
+      [[ $FAULT == no-clock ]] || echo 'HDT_CPP_ITER_NS 1000'
+      exit 0
     fi ;;
   inspect)
     if [[ "$*" == *RepoDigests* ]]; then echo test-image
@@ -94,7 +96,9 @@ case "$1" in
   exec)
     [[ "$*" == *"isql 1111 "* ]] || exit 2
     [[ "$FAULT" != never ]] || exit 1
-    echo 7 ;;
+    if [[ $FAULT == empty-store ]]; then printf 'count\nINTEGER\n0\n1 Rows. -- 5 msec.\n'
+    elif [[ $FAULT == loaded-store ]]; then printf '7\n1 Rows. -- 0 msec.\n'
+    else echo 7; fi ;;
   logs) echo 'last container diagnostic' >&2 ;;
   rm|stop)
     [[ $(cat "$BOX/container") == "${!#}" ]] || exit 2
@@ -109,6 +113,9 @@ case "$1" in
   load) exit 0 ;;
   --health-probe) exec curl -sf --max-time 1 "http://$3/" ;;
   -version) echo test-java; exit 0 ;;
+  -jar)
+    if [[ $2 == hermit.jar ]]; then echo "${HERMIT_REPLY:-true}"; exit 0; fi
+    if [[ $2 == openllet.jar ]]; then echo "${OPENLLET_REPLY:-Consistent: Yes}"; exit 0; fi ;;
 esac
 while [[ $# -gt 0 ]]; do
   case "$1" in
@@ -192,10 +199,28 @@ if sys.argv[0].endswith("http_sparql_adapter.py") or (len(sys.argv) > 1 and sys.
     stub(examples / "reason_el_real_bench", "echo 'subsumptions=3 classify_s=0.5'")
     stub(examples / "ore_bench", "echo 'profile=ALCH verdict=consistent'")
     stub(examples / "ql_npd_requiem_bench", "printf 'npd\tq1\tok\t3\t2\t1\t1\t1\t1\t7\t1\t1\n'")
+    put(box / "hermit.jar")
+    put(box / "openllet.jar")
     put(box / "ore/a.owl", "tiny ontology")
     put(box / "gather/go.owl", "tiny ontology")
     put(box / "gather/npd-benchmark/npd.owl", "tiny ontology")
-    put(box / "gather/npd-benchmark/q1.rq", "ASK {}")
+    put(box / "gather/npd-benchmark/q1.rq", "SELECT ?x WHERE {}")
+    put(box / "gather/npd-benchmark/test.obda")
+    put(box / "gather/ontop-ans-q1.csv", "x\nstale\n")
+
+    put(box / "gather/npd-sparq.tsv", "npd\tq1\tok\t3\t2\t1\t1\t1\t1\t7\t1\t1\n")
+    stub(bin_dir / "ontop", r"""
+if [[ $1 == materialize ]]; then exit 1; fi
+case "$FAULT" in
+  unbound) printf 'x\n\n2\n3\n4\n5\n6\n7\n' > "${!#}" ;;
+  fewer) printf 'x\na\n' > "${!#}" ;;
+  no-csv) exit 0 ;;
+  short-csv) printf 'x\n"unfinished\n' > "${!#}" ;;
+  *) printf 'x\n"a,b\nc"\n2\n3\n4\n5\n6\n7\n' > "${!#}" ;;
+esac""")
+    stub(bin_dir / "bad-shacl", r"printf 'shape\tERROR\ttimeout\tna\tna\tna\n'")
+    stub(bin_dir / "empty", "exit 0")
+    stub(box / "py/bin/python", r"printf 'shape\t0\t2\t0\tna\t1\n'")
     stub(box / "scripts/bench/fts-corpus-gen/target/release/fts-corpus-gen",
          'if [[ $1 == queries ]]; then printf "term1\\tterm2\\n"; else cat data.nt; fi')
     put(box / "bench/fts/queries-jena-text/pairs.tsv", "term1\tterm2\n")
@@ -235,7 +260,7 @@ def container_endpoint(box, fault):
             thread.join()
 
 
-def run_case(box, name, *, queries=None, fault="", send=None, args=(), iters="2", **settings):
+def run_case(box, name, *, offline=False, queries=None, fault="", send=None, args=(), iters="2", **settings):
     fixtures(box)
     script = Path("scripts") / ("" if name in HTTP else "bench") / f"{name}-same-box.sh"
     # These two gather caches have fixed absolute paths. Relocate just the caches.
@@ -248,7 +273,33 @@ def run_case(box, name, *, queries=None, fault="", send=None, args=(), iters="2"
         for i, query in enumerate(queries or ["SELECT * WHERE {}", "ASK {} # FALSE"]):
             put(box / f"queries/q{i}.rq", query)
         args = ("data.nt", "nt", "queries", iters, "out/rows.tsv")
-    with container_endpoint(box, fault) as port:
+    if offline:
+        if fault == "pairs":
+            put(box / "bench/fts/queries-jena-text/pairs.tsv", "other\tpair\n")
+        if name == "materialize":
+            put(box / "scripts/bench-adapters/nemo_adapter.py", 'print("nemo\\t3\\t1")')
+        if fault == "gen-failed":
+            stub(box / f"bench/{'lubm' if name == 'materialize' else name}/gen.sh",
+                 "echo data.nt; echo data.nt; exit 1")
+        if fault == "drift":
+            stub(box / "bin/sparq-cli", """
+n=3
+if [[ -f first ]]; then n=4; fi
+: > first
+echo "reasoned [Rdfs]: 2 -> $n triples (+1 entailed) in 0.001s" >&2""")
+        if fault == "match":
+            stub(box / "py/bin/python", r"printf 'shape\t0\t2\t1\tna\t1\n'")
+        if fault == "stale":
+            put(box / "gather/npd-queries/old.rq", "ASK {}")
+        put(box / "scripts/bench-adapters/http_sparql_adapter.py", """
+def do_query(*args): return 7
+def parse_sparql_json(n): return {"count_value": n}
+if __name__ == "__main__": print("virtuoso\t7\t1")
+""")
+        put(box / "scripts/bench/jena-text-fts-driver.py", 'print("and_terms\t7\t1")')
+        settings["JENA_TEXT_ENDPOINT"] = "fixture"
+    get_port = (lambda: "0") if offline else free_port
+    with (contextlib.nullcontext("0") if offline else container_endpoint(box, fault)) as port:
         env = dict(PATH=str(box / "bin"), BOX=box, TMPDIR=box / "tmp", PYTHONPATH=box, LC_ALL="C",
                    STANDIN=Path(__file__).resolve(), CURL=shutil.which("curl"), FAULT=fault,
                    OUT_DIR="out", GATHER=box / "gather", ONLY="sparq", TIMEOUT_S="5",
@@ -258,12 +309,12 @@ def run_case(box, name, *, queries=None, fault="", send=None, args=(), iters="2"
                    FUSEKI_STOP_S="1", GEO_SMOKE="1", GEO_GEOGRAPHICA="1", GG_WORKLOADS="sample",
                    HDT_ARCHIVE="test.hdt", HDT_ITERS="1", SHACL_UNIVS="1", SHACL_ITERS="1",
                    LUBM_UNIVS="2", MAT_ITERS="1", CLI=box / "bin/sparq-cli",
-                   FTS_N="7", FTS_ITERS="1", JENA_TEXT_PORT=free_port(), SPARQ_PORT=free_port(),
-                   FUSEKI_PORT=port if settings.get("FUSEKI_BACKEND") == "docker" else free_port(),
-                   INDEX_FUSEKI_PORT=free_port(), GG_FUSEKI_PORT=free_port(),
+                   FTS_N="7", FTS_ITERS="1", JENA_TEXT_PORT=get_port(), SPARQ_PORT=get_port(),
+                   FUSEKI_PORT=port if settings.get("FUSEKI_BACKEND") == "docker" else get_port(),
+                   INDEX_FUSEKI_PORT=get_port(), GG_FUSEKI_PORT=get_port(),
                    SPARQ_SERVER_BIN=box / "bin/sparq-server", SPARQ_BIN=box / "bin/sparq-server",
-                   OXIGRAPH_BIN=box / "bin/oxigraph", SPARQ_HTTP_PORT=free_port(),
-                   OXIGRAPH_HTTP_PORT=free_port(), OXI_PORT=port, QLEVER_PORT=port,
+                   OXIGRAPH_BIN=box / "bin/oxigraph", SPARQ_HTTP_PORT=get_port(),
+                   OXIGRAPH_HTTP_PORT=get_port(), OXI_PORT=port, QLEVER_PORT=port,
                    VIRTUOSO_HTTP_PORT=port, VIRTUOSO_ISQL_PORT="19111")
         env.update(settings)
         with subprocess.Popen(["bash", script, *args], cwd=box, env=env, start_new_session=True,
@@ -487,6 +538,99 @@ class Runners(unittest.TestCase):
                             FUSEKI_INDEX_READY_S="2", GEO_GEOGRAPHICA="0")
         self.assertIn("within10km_indexed\tERROR\tindex-probe-failed", doc["jena_geosparql_tsv"])
         self.assertIn("within10km\t7\t125", doc["jena_geosparql_tsv"])
+
+    def test_fixture_virtuoso_store_count_ignores_footer(self):
+        self.case("virtuoso", 1, offline=True, fault="empty-store")
+        self.case("virtuoso", offline=True, fault="loaded-store")
+
+    def test_fixture_hdt_needs_output_and_handles_missing_clock(self):
+        for fault in ("missing-output", "no-clock"):
+            with self.subTest(fault=fault):
+                doc = self.envelope("hdt", offline=True, ONLY="sparq hdt-cpp", fault=fault)
+                self.assertEqual(doc["count_agreement"]["all_agree"], fault == "no-clock")
+                self.assertNotIn("hdt_cpp_metrics", doc)
+
+        doc = self.envelope("hdt", offline=True, ONLY="sparq hdt-cpp", fault="timings", HDT_ITERS="2")
+        self.assertEqual(doc["hdt_cpp_metrics"]["decode_us"]["value"], "1.0")
+
+    def test_fixture_fts_requires_workloads_and_matching_corpus(self):
+        doc = self.envelope("fts", offline=True, ONLY="sparq jena-text", FTS_N="8")
+        self.assertFalse(doc["count_crosscheck"]["and_terms"]["comparative_timing_ok"])
+
+        drift = self.envelope("fts", offline=True, ONLY="sparq jena-text", fault="pairs")
+        self.assertFalse(drift["count_crosscheck"]["and_terms"]["comparative_timing_ok"])
+        good = self.envelope("fts", offline=True, ONLY="sparq jena-text")
+        self.assertTrue(good["count_crosscheck"]["and_terms"]["comparative_timing_ok"])
+
+    def test_fixture_fts_empty(self):
+        doc = self.envelope("fts", offline=True, CANONICAL="1", BENCH_TEXT="bin/empty", expected=1)
+        self.assertEqual(doc["statuses"]["sparq"], "failed")
+
+    def test_fixture_shacl_compares_conformance_and_needs_results(self):
+        for binary in ("bin/bad-shacl", "target/release/examples/bench_shacl"):
+            with self.subTest(binary=binary):
+                doc = self.envelope("shacl", offline=True, ONLY="sparq pyshacl", BENCH_SHACL=binary,
+                                    PYSHACL_VENV="py")
+                self.assertFalse(doc["count_crosscheck"]["shape"]["all_agree"])
+                if binary == "bin/bad-shacl":
+                    self.assertEqual(doc["statuses"]["sparq"], "failed")
+
+        doc = self.envelope("shacl", offline=True, ONLY="sparq pyshacl", fault="match", PYSHACL_VENV="py")
+        self.assertTrue(doc["count_crosscheck"]["shape"]["all_agree"])
+
+    def test_fixture_generation_failure(self):
+        for name in ("materialize", "shacl"):
+            with self.subTest(name=name):
+                box, _ = self.case(name, 1, offline=True, fault="gen-failed")
+                self.assertFalse(list((box / "out").iterdir()))
+
+    def test_fixture_materialize(self):
+        doc = self.envelope("materialize", offline=True)
+        self.assertFalse(doc["count_crosscheck"]["owl"]["same_ruleset_agree"])
+
+        doc = self.envelope("materialize", offline=True, ONLY="sparq nemo")
+        self.assertTrue(doc["count_crosscheck"]["owl"]["same_ruleset_agree"])
+
+    def test_fixture_materialize_drift(self):
+        self.case("materialize", 1, offline=True, fault="drift", MAT_ITERS="2")
+
+    def test_fixture_dl_noise(self):
+        doc = self.envelope("reason-dl", offline=True, ONLY="sparq hermit",
+                            HERMIT_JAR="hermit.jar", HERMIT_REPLY="logging=true\nfalse")
+        self.assertEqual(doc["verdict_before_timing"]["verdicts_agree"], "false")
+
+    def test_fixture_dl_checks_each_verdict(self):
+        for reply, expected in (("Consistent: No", "false"), ("no verdict", "true"),
+                                ("Consistent: Yes", "true")):
+            with self.subTest(reply=reply):
+                doc = self.envelope("reason-dl", offline=True, ONLY="sparq hermit openllet", HERMIT_JAR="hermit.jar",
+                                    OPENLLET_JAR="openllet.jar", OPENLLET_REPLY=reply)
+                self.assertEqual(doc["verdict_before_timing"]["verdicts_agree"], expected)
+                for name, engine in doc["engines"].items():
+                    timed = expected == "true" and (name != "openllet" or reply.endswith("Yes"))
+                    self.assertEqual(engine["consistency_s"] is not None, timed)
+
+    def test_fixture_ql_disagreement(self):
+        doc = self.envelope("reason-ql", offline=True, ONLY="sparq ontop", ONTOP_DIR="bin",
+                            NPD_JDBC_PROPERTIES="db", NPD_ABOX_NT="data.nt", fault="fewer")
+        self.assertEqual(doc["equivalence_before_timing"]["cross_engine_counts_agree"], {"q1": "false"})
+
+    def test_fixture_ql_counts_csv_records_only_on_same_data(self):
+        for fault, only, abox in (("stale", "sparq ontop", "data.nt"), ("", "sparq ontop", ""),
+                                  ("unbound", "sparq ontop", "data.nt"),
+                                  ("", "ontop", ""), ("no-csv", "sparq ontop", "data.nt"),
+                                  ("short-csv", "sparq ontop", "data.nt")):
+            with self.subTest(fault=fault, only=only, abox=abox):
+                bad = fault in ("no-csv", "short-csv")
+                doc = self.envelope("reason-ql", offline=True, ONLY=only, ONTOP_DIR="bin", NPD_JDBC_PROPERTIES="db",
+                                    NPD_ABOX_NT=abox, fault=fault)
+                rows = doc["engines"]["ontop"]["raw"].splitlines()
+                self.assertEqual(len(rows), 1)
+                self.assertEqual(rows[0].split("\t")[:2], ["q1", "ERROR" if bad else "7"])
+                self.assertEqual(doc["equivalence_before_timing"]["cross_engine_counts_agree"],
+                                 {"q1": "true"} if abox and not bad else None)
+                if only == "ontop":
+                    self.assertIsNone(doc["ucq_sizes"])
 
     def test_specialized_clients(self):
         fts = self.envelope("fts", ONLY="sparq jena-text")
