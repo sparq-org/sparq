@@ -120,6 +120,12 @@ pub fn validate(data: &Graph, shapes: &Graph) -> ValidationReport;
 // Validate against an ALREADY-parsed shapes model (amortise parsing across many graphs).
 pub fn validate_with_model(data: &Graph, model: &ShapesModel) -> ValidationReport;
 
+// SHACL 1.2's `subClassOfInShapesGraph`, off by default: with `true`, rdfs:subClassOf triples of
+// the SHAPES graph count too for targets, sh:class, sh:rootClass and shnex:instancesOf, wherever
+// this model is used (validation, `apply_rules_with_model`, `sh:entailment`). rdf:type triples,
+// property paths and SPARQL queries still read the data graph only.
+impl ShapesModel { pub fn with_sub_class_of_in_shapes_graph(self, on: bool) -> ShapesModel; }
+
 // Re-check only some focus nodes (e.g. one edited resource). `extra` holds (index into
 // model.shapes, node) pairs to check whatever that shape's targets are.
 pub fn validate_focus_nodes(data: &Graph, model: &ShapesModel, nodes: &[Term],
@@ -139,8 +145,8 @@ pub fn is_well_formed_literal(literal: &Literal) -> bool;
 // pre-binding (MINUS / SERVICE / VALUES mentioning a pre-bound name / AS
 // re-binding one) in an sh:sparql constraint, a component validator or the sh:select /
 // sh:sparqlExpr of sh:targetNode and sh:values, and (sq-11a) an ILL-FORMED shapes-graph construct: an unparsable
-// sh:path (or >1 sh:path values), a non-integer count/length (a NEGATIVE integer is
-// well-formed and stays a silent skip), a literal sh:datatype/sh:class/sh:nodeKind/
+// sh:path (or >1 sh:path values), a non-integer count/length (also a least one
+// beyond u64 or a negative greatest one, which can't be applied; the reverse holds for every node), a literal sh:datatype/sh:class/sh:nodeKind/
 // sh:pattern or a non-IRI list member, a malformed SHACL list (sh:in/and/or/xone/
 // languageIn/ignoredProperties), a literal shape ref (sh:node/not/property/…), a
 // non-boolean sh:closed/uniqueLang/…, a non-literal range comparand, an ill-formed
@@ -153,7 +159,12 @@ pub fn is_well_formed_literal(literal: &Literal) -> bool;
 // sh:sparqlExpr (on sh:sparql constraints AND on the SPARQL-based node expressions
 // of sh:targetNode/sh:values) whose text does not parse as the required query form
 // — FAIL-CLOSED relative to this engine's vendored SPARQL parser: a valid query
-// beyond the parser's coverage is also rejected strictly. (sq-c1v3e) adds: a non-IRI
+// beyond the parser's coverage is also rejected strictly. The other SPARQL rules: a query is ONE
+// xsd:string; a constraint or SELECT-based validator projects ?this and has ?PATH only as the
+// predicate of a triple pattern; a node expression projects one variable; an
+// sh:validator has an ASK query, an sh:nodeValidator / sh:propertyValidator a SELECT query;
+// an sh:declare value has one sh:prefix and one sh:namespace, and a query gets no
+// prefix with two namespaces. (sq-c1v3e) adds: a non-IRI
 // sh:severity (shape-level AND on an sh:SPARQLConstraint node), the count/length
 // DATATYPE check (integer-lexical but non-xsd:integer-typed, e.g. "3"^^xsd:string —
 // bare Turtle 3 types as xsd:integer, so ordinary graphs are unaffected), a
@@ -161,7 +172,18 @@ pub fn is_well_formed_literal(literal: &Literal) -> bool;
 // case), ANY sh:entailment declaration (no entailment regime is supported — the
 // SHACL §3.4 unsupported-regime failure), and (feature `shacl-af`) an
 // sh:expression / sh:nodeByExpression structural node expression that does not
-// build. Broken constraint-component declarations and uses are listed under
+// build. Also a second value where SHACL 1.2 allows one: sh:severity, sh:deactivated,
+// sh:values, sh:defaultValue, sh:in, sh:languageIn, sh:datatype, sh:nodeKind, the counts,
+// lengths, ranges and booleans, and each parameter of sh:pattern, sh:closed,
+// sh:reifierShape and sh:qualifiedValueShape. Then sh:minCount, sh:maxCount, sh:uniqueLang,
+// sh:lessThan(OrEquals) or sh:qualifiedValueShape on a NODE shape, and sh:values,
+// sh:defaultValue or sh:reifierShape with a path that is no IRI. Then values of the wrong type:
+// a flag such as sh:closed that is no xsd:boolean, an sh:pattern, sh:flags or sh:languageIn
+// member that is no xsd:string, sh:flags other than s, m, i, x and q, an sh:message that is
+// no text, a blank node as sh:targetClass, a union such as sh:IRIOrLiteral in a LIST of node
+// kinds; an sh:path on a node with the type sh:NodeShape; and a property shape as sh:node,
+// sh:memberShape or sh:reifierShape. `validate` still applies all of these.
+// Broken constraint-component declarations and uses are listed under
 // "Custom SPARQL-based constraint component" below. Construct-local checks, NOT a full SHACL-of-SHACL pass;
 // ShaclFailure.ill_formed / ShapesModel::ill_formed() carry (node, predicate,
 // message). `validate` instead SKIPS all of the above unchanged (its never-fails
@@ -268,7 +290,8 @@ let mut services = sparq_engine::LocalServiceRegistry::new();
 ValidateService::new(data.clone())         // one per query: it validates once per shapes graph
     .with_shapes(std::sync::Arc::new(shapes)) // or `?v sh:shapesGraph <g>` in the query
     .with_budget(budget.clone())           // the engine does not pass its own budget on
-    .register(&mut services);              // `.with_domain(FactDomain::…)` with `shacl-af`
+    .register(&mut services);              // `.with_domain(FactDomain::…)` with `shacl-af`;
+                                           // `.with_sub_class_of_in_shapes_graph(true)`
 sparq_engine::with_local_services(&services, || sparq_engine::query_with_budget(&data, r#"
     PREFIX sh: <http://www.w3.org/ns/shacl#>
     SELECT ?team (COUNT(?v) AS ?n) WHERE {
@@ -350,7 +373,7 @@ pub focus_node: oxrdf::Term;
 pub path: Option<sparq_shacl::Path>;        // sh:resultPath (property shapes / sh:closed)
 pub value: Option<oxrdf::Term>;             // offending value node
 pub source_shape: oxrdf::Term;
-pub source_constraint: Option<oxrdf::Term>; // sh:sourceConstraint — the sh:SPARQLConstraint node (sh:sparql results only; None for Core + §6 components)
+pub source_constraint: Option<oxrdf::Term>; // sh:sourceConstraint — the sh:SPARQLConstraint node of sh:sparql, the node of sh:expression, the computed shape of sh:nodeByExpression (None for Core + §6 components)
 pub source_component: String;               // constraint-component IRI, e.g. ".../MinCountConstraintComponent"
 pub severity: String;                       // severity IRI (default ".../shacl#Violation")
 pub messages: Vec<oxrdf::Term>;             // sh:message literals
@@ -423,9 +446,9 @@ for r in &report.results {
 runs per focus node with `$this` pre-bound (and `$PATH` on property shapes), and EACH
 returned solution with `failure` other than boolean true is one violation. A true
 `failure` binding makes strict validation return `Err`; lenient validation records
-a diagnostic and omits that row. `?value`→`sh:value` (defaults to the focus node
-when unprojected), `?path`→`sh:resultPath`, `?message`→`sh:resultMessage`; `{?var}` /
-`{$var}` templating in messages. A bound `?message` takes priority over constraint
+a diagnostic and omits that row. `?value`→`sh:value` (unbound or not selected: the focus
+node in a node shape, no `sh:value` in a property shape), `?path`→`sh:resultPath`,
+`?message`→`sh:resultMessage`; `{?var}` / `{$var}` templating in messages. A bound `?message` takes priority over constraint
 or validator messages, then component messages, then shape messages. Language tags
 are retained. `$currentShape` and `$shapesGraph` are pre-bound for `sh:sparql` and for the
 validators of custom components, unless the component has a parameter of that name;
@@ -521,7 +544,10 @@ An RDF-1.2 reified annotation on a single constraint statement —
 `{| sh:severity … |}`) — overrides JUST that constraint occurrence, distinct from the
 shape-level `sh:deactivated`/`sh:message`/`sh:severity` (which apply to the whole shape).
 `{| sh:deactivated true |}` suppresses ONLY that constraint (the shape's other constraints
-still validate); `{| sh:message "…"@en |}` sets `sh:resultMessage` for ONLY that
+still validate). Its value can also be a node expression, such as
+`{| sh:deactivated [ sh:sparqlExpr "…" ] |}`, computed for each focus node: only `true` as the
+single output node suppresses the constraint. The same holds for `sh:deactivated` on the node of
+an `sh:sparql` constraint. `{| sh:message "…"@en |}` sets `sh:resultMessage` for ONLY that
 constraint's results; `{| sh:severity sh:Warning |}` sets `sh:resultSeverity` for ONLY that
 constraint's violations. The `{| … |}` is parsed by oxttl's rdf-12 Turtle support and stored
 as `_:r rdf:reifies <<( ex:S sh:datatype xsd:integer )>> . _:r sh:deactivated|message|severity V`;
@@ -538,22 +564,29 @@ property shape's results directly, with no composite result — only `{| sh:deac
 is observable.
 
 **SHACL-1.2 targets & SPARQL node expressions (always on, no feature flag, sq-rnkdh).**
-Beyond `sh:targetNode`/`Class`/`SubjectsOf`/`ObjectsOf` + implicit class targets:
+Beyond `sh:targetNode`/`Class`/`SubjectsOf`/`ObjectsOf` + implicit class targets (a shape
+that is also a class; for a type such as `owl:Class`, the shapes graph has to say that it is
+an `rdfs:subClassOf` of `rdfs:Class`):
 - **`sh:targetWhere [ <inline shape> ]`** — focus nodes are every data-graph node that
   CONFORMS to the inline (object) shape (conformance is checked through the validator).
 - **`sh:shape`** — a DATA-graph triple `?n sh:shape ?S` makes `?n` a focus node of
-  shape `?S` (the data-driven dual of `sh:targetNode`).
+  shape `?S` (the data-driven dual of `sh:targetNode`). `?S` needs no type in the shapes
+  graph: a node with any SHACL parameter is a shape.
 - **`sh:ShapeClass`** — a class that is ALSO a node shape; its instances (via the
   subclass closure) are implicit-class-targeted, no `rdfs:Class`+`sh:NodeShape` pair.
-- **SPARQL-valued targets / value nodes** — `sh:targetNode [ sh:select "…" ]` computes
-  focus nodes from the first result variable, with `$this` = the shape itself (so a query
-  that selects `?this` gives only the shape; use another name). On a property shape `sh:values [ sh:select
-  "…" ]` / `[ sh:sparqlExpr "EXPR" ]` COMPUTES the value nodes (with `$this` = focus
-  node) in addition to the nodes reached by `sh:path`. Constant IRI/literal
-  `sh:values` also supplement the path. `sh:defaultValue` (constant or SPARQL
-  expression) applies only when the union is empty; values are deduplicated.
-  The reported `sh:resultPath` stays the path. SPARQL-valued `sh:deactivated`
-  suppresses validation when its only output is boolean true.
+- **Computed targets / value nodes** — `sh:targetNode`, `sh:values`, `sh:defaultValue` and
+  `sh:deactivated` take a node expression: a constant, `[ sh:select "…" ]` or
+  `[ sh:sparqlExpr "EXPR" ]` in every build, and with the feature `shacl-af` also a list, `[]`
+  and the `shnex:` and `sparql:` functions. Without the feature such an expression is recorded
+  as ill-formed. `sh:targetNode [ shnex:instancesOf ex:C ]` computes the focus nodes, with the
+  shape itself as `$this` (so a query that selects `?this` gives only the shape; use another
+  name). On a property shape
+  `sh:values [ sh:sparqlExpr "EXPR" ]` or `[ shnex:count [ shnex:pathValues ex:p ] ]` computes
+  value nodes (with `$this` = focus node) in addition to the nodes reached by `sh:path`.
+  `sh:defaultValue` applies only when the union is empty; values are deduplicated. The
+  reported `sh:resultPath` stays the path. A computed `sh:deactivated` suppresses validation
+  when its only output is boolean true. An expression that cannot be read is ill-formed, and
+  one that fails is a failure in `diagnostics`; `validate_strict` rejects both.
 - A constraint-level **`sh:severity`** on a `sh:SPARQLConstraint` overrides the shape's
   default severity for the results it produces.
 
@@ -595,6 +628,11 @@ let shapes = Graph::load_str(r#"
 // source_component is the component IRI; ASK=false → violation. sh:nodeValidator /
 // sh:propertyValidator are preferred over the generic sh:validator by shape kind (§6.2.2).
 ```
+
+A component of which no validator can run (no query, a query that doesn't parse) checks
+nothing. `validate` says so in `report.diagnostics`, with the component as `source_shape`.
+A validator with `sh:prefixes`, on itself or on its component, does not get the
+default prefixes.
 
 On a PROPERTY shape, a validator that references the `$PATH` variable gets it
 pre-bound to the shape's property path (SHACL §6.3). Because `$PATH` is a SPARQL
@@ -687,8 +725,8 @@ and rule sets, including unselected and deactivated nodes and included sets.
   `xsd:decimal`. Adding zero or cancelling opposite-signed operands stays exact when
   the sum fits at the greater operand scale. Floating operands promote as in engine
   arithmetic. Exact addition that exceeds mantissa capacity falls back to double.
-  A valid operand beyond the arithmetic tower yields no sum result. `sum` ignores
-  non-numeric and ill-typed members. Empty input sums to integer zero.
+  Empty input sums to integer zero. As in SPARQL, the sum is an error if a member is no
+  valid number or lies beyond the arithmetic tower.
 
 ## See also
 

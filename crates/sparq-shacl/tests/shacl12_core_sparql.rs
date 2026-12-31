@@ -782,14 +782,14 @@ ex:S sh:targetNode ex:a; sh:path ex:p; sh:expression [shnex:exists [shnex:inters
 
 #[test]
 fn component_messages_preserve_language_and_override_shape_messages() {
-    for (validator, expected) in [
-        ("sh:ask \"ASK { FILTER(false) }\"", "component"),
-        ("sh:select \"SELECT $this ?value WHERE { BIND(9 AS ?value) }\"; sh:message \"validator\"@en", "validator"),
-        ("sh:select \"SELECT $this ?message WHERE { BIND('row'@en AS ?message) }\"; sh:message \"validator\"@en", "row"),
+    for (slot, validator, expected) in [
+        ("sh:validator", "sh:ask \"ASK { FILTER(false) }\"", "component"),
+        ("sh:nodeValidator", "sh:select \"SELECT $this ?value WHERE { BIND(9 AS ?value) }\"; sh:message \"validator\"@en", "validator"),
+        ("sh:nodeValidator", "sh:select \"SELECT $this ?message WHERE { BIND('row'@en AS ?message) }\"; sh:message \"validator\"@en", "row"),
     ] {
         let shapes = graph(&format!(r#"
 ex:C a sh:ConstraintComponent; sh:parameter [sh:path ex:flag];
- sh:message "component"@en; sh:validator [{validator}] .
+ sh:message "component"@en; {slot} [{validator}] .
 ex:S sh:targetNode ex:a; sh:message "shape"; ex:flag true .
 "#));
         let r = validate_strict(&graph(""), &shapes).unwrap();

@@ -40,7 +40,10 @@ columns leave `sparql-rl` disabled; enabling it changes the SPARQL-RL row to
 Core now handles list-valued `sh:rootClass` disjunctively, emits one
 `sh:uniqueValuesFor` result per offending value node without `sh:value`, unions
 path values with computed/constant `sh:values`, and uses `sh:defaultValue` only
-when that union is empty. Both term and dictionary-id node-kind checks support
+when that union is empty. `shnex:pathValues` with an IRI gives the same union for a
+focus node of the property shape (`src/derived.rs`). Not followed on the way to such
+focus nodes are `sh:reifierShape`, `sh:nodeByExpression` and shapes that only an
+expression or `sh:targetWhere` checks. Both term and dictionary-id node-kind checks support
 `sh:TripleTerm`. `sh:reifierShape` emits one result per nonconforming reifier.
 `sh:condition` gates validation of the focus node on node and property shapes.
 It checks shape-class superclasses, applies the validation's severity threshold,
@@ -138,11 +141,12 @@ requirements inherited from included sets.
 SPARQL rule templates bind required/optional parameters through the shared
 algebraic pre-binding machinery. SPARQL rules and templates expose the asserted
 triples in `GRAPH <urn:graph:base>`. Triple-rule operands default to the focus
-node. The supported strict expression subset propagates failures, including
-path-focus cardinality failures. Custom expression functions called from rule
-queries reuse the shared evaluator. Conditions include shape-class superclasses.
+node. They and the derived values use the shared node-expression evaluator, and
+its failures are failures of the rule set, including path-focus cardinality
+failures and a use of the focus node in a global rule. Custom expression
+functions called from rule queries reuse the same evaluator. Conditions include shape-class superclasses.
 Expected derived values are frozen at layer entry and removed unless a rule
-also infers them. Temporary triples and their annotations are removed after
+also infers them, together with their annotations. Temporary triples and their annotations are removed after
 all layers. Declared rule entailments run before validation; strict validation
 returns rule failures through its existing failure channel.
 
