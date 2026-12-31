@@ -471,6 +471,15 @@ mod tests {
         s
     }
 
+    /// Switch for any gain: with the few rows of these fixtures the better order saves less
+    /// than the margin that the default policy asks for.
+    fn any_gain() -> ReplanPolicy {
+        ReplanPolicy {
+            improvement_margin: 0.0,
+            ..ReplanPolicy::default()
+        }
+    }
+
     /// A 3-arm star on ?s served by ONE endpoint: ?s :a ?x . ?s :b ?y . ?s :c ?z. The
     /// descriptor estimates :a=10 (seed), :b=20, :c=1000 ⇒ the STATIC suffix after the :a seed
     /// is [:b, :c]. The canned answers make reality diverge >4×: :b is actually large and :c
@@ -571,7 +580,7 @@ mod tests {
             &ep_ad,
             &tree,
             PlanOptions::default(),
-            ReplanPolicy::default(),
+            any_gain(),
         )
         .unwrap();
 
@@ -926,7 +935,7 @@ mod tests {
             &sel,
             &tree,
             PlanOptions::default(),
-            ReplanPolicy::default(),
+            any_gain(),
         )
         .unwrap();
 

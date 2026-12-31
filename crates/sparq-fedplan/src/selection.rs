@@ -202,7 +202,8 @@ fn can_contribute(tp: &TriplePattern, src: &SourceDescriptor) -> bool {
 /// * Bound predicate, both subject and object unbound: the predicate's `void:triples`.
 /// * Bound predicate + bound subject: `triples / distinctSubjects` (avg multiplicity) —
 ///   the expected fan-out of one subject.
-/// * Bound predicate + bound object: `triples / distinctObjects` when known, else the
+/// * Bound predicate + bound object: the number of instances for `rdf:type` with a class
+///   that the source counts, else `triples / distinctObjects` when known, else the
 ///   conservative `triples` (recall-safe over-estimate — never prunes).
 /// * Bound predicate + both bound: `triples / (distinctSubjects · distinctObjects)`,
 ///   floored at 0 (presence is uncertain; the join planner treats it as a probe).
@@ -216,27 +217,34 @@ fn estimate_cardinality(tp: &TriplePattern, src: &SourceDescriptor) -> f64 {
         // without predicate statistics.
         return src.total_triples.max(1) as f64;
     };
-    let triples = part.triples.max(1) as f64;
-    let s_bound = tp.subject.is_bound();
-    let o_bound = tp.object.is_bound();
-    match (s_bound, o_bound) {
-        (false, false) => triples,
-        (true, false) => {
-            // Expected objects for one subject = avg multiplicity.
-            triples / part.distinct_subjects.max(1) as f64
-        }
-        (false, true) => {
-            if part.distinct_objects > 0 {
-                triples / part.distinct_objects as f64
-            } else {
-                triples // unknown distinct-objects ⇒ conservative.
-            }
-        }
-        (true, true) => {
-            let denom = part.distinct_subjects.max(1) as f64 * part.distinct_objects.max(1) as f64;
-            (triples / denom).max(0.0)
+    let mut rows = part.triples.max(1) as f64;
+    if tp.subject.is_bound() {
+        rows /= part.distinct_subjects.max(1) as f64;
+    }
+    if tp.object.is_bound() {
+        rows *= object_share(tp, src);
+    }
+    rows
+}
+
+/// The part of a property's triples in `src` that has the object of `tp`, or any one object
+/// if that is a variable: at most 1, and 1 if the source doesn't say how many objects the
+/// property has.
+pub(crate) fn object_share(tp: &TriplePattern, src: &SourceDescriptor) -> f64 {
+    let Some(p) = tp.predicate_iri() else {
+        return 1.0;
+    };
+    let Some(part) = src.predicate(p) else {
+        return 1.0;
+    };
+    // Classes differ a lot in size, and a source counts the instances of each.
+    let class = tp.object.as_iri().filter(|_| p == RDF_TYPE);
+    if let Some(class) = class.and_then(|c| src.class(c)) {
+        if class.entities > 0 {
+            return (class.entities as f64 / part.triples.max(1) as f64).min(1.0);
         }
     }
+    1.0 / part.distinct_objects.max(1) as f64
 }
 
 #[cfg(test)]
@@ -451,6 +459,35 @@ mod tests {
         // open predicate ⇒ total triples bound.
         let op = TriplePattern::new(var("s"), var("p"), var("o"));
         assert_eq!(estimate_cardinality(&op, &a), 1000.0);
+    }
+
+    #[test]
+    fn a_class_pattern_has_the_instances_of_that_class() {
+        let typed = |class: &str| TriplePattern::new(var("x"), iri(RDF_TYPE), iri(class));
+        let src = |entities| {
+            SourceDescriptor::builder(SourceId::new("C"))
+                .predicate(pred(RDF_TYPE, 1000, 900, 4))
+                .class(ClassPartition {
+                    class: "http://ex/Shop".into(),
+                    entities,
+                })
+                .build()
+        };
+        let shop = typed("http://ex/Shop");
+        assert_eq!(estimate_cardinality(&shop, &src(30)), 30.0);
+        // Never more than there are triples, and no count is not a count of zero.
+        assert_eq!(estimate_cardinality(&shop, &src(5000)), 1000.0);
+        assert_eq!(estimate_cardinality(&shop, &src(0)), 250.0);
+        // A class counts for `rdf:type` only.
+        let other = TriplePattern::new(var("x"), iri("http://ex/p"), iri("http://ex/Shop"));
+        let with_p = SourceDescriptor::builder(SourceId::new("D"))
+            .predicate(pred("http://ex/p", 100, 100, 10))
+            .class(ClassPartition {
+                class: "http://ex/Shop".into(),
+                entities: 30,
+            })
+            .build();
+        assert_eq!(estimate_cardinality(&other, &with_p), 10.0);
     }
 
     #[test]

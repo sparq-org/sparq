@@ -16,7 +16,7 @@ fn explain_returns_the_native_answer() {
     let got = FederationPlanner::explain(&request).ok().unwrap();
     assert_eq!(got, explain_json(&request).unwrap());
     let got: serde_json::Value = serde_json::from_str(&got).unwrap();
-    assert_eq!(got["plan"]["joinOrder"], serde_json::json!([1, 0, 2]));
+    assert_eq!(got["plan"]["joinOrder"], serde_json::json!([1, 2, 0]));
 }
 
 #[wasm_bindgen_test]

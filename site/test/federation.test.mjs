@@ -79,7 +79,7 @@ test("options match a preset only when all three are equal", () => {
   for (const change of [
     { requestCost: 3 },
     { streamThreshold: 1 },
-    { usePredicateSelectivity: true },
+    { usePredicateSelectivity: false },
   ]) {
     assert.equal(scenarioFor({ ...DEFAULT_OPTIONS, ...change }), undefined);
   }

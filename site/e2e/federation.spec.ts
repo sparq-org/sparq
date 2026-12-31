@@ -80,7 +80,7 @@ test.describe("live planner", () => {
 
     await page.getByRole("button", { name: "Reset" }).press("Enter");
     await expect(state(page)).toBeFocused();
-    await expect(page.locator("[data-fed-total]")).toHaveAttribute("data-fed-total", "16700");
+    await expect(page.locator("[data-fed-total]")).toHaveAttribute("data-fed-total", "30900");
     await expect(page.getByLabel("pubs dcterms:creator triples")).toHaveValue("12000");
   });
 
@@ -115,7 +115,7 @@ test.describe("live planner", () => {
     await expect(plan(page)).toHaveCount(0);
 
     await field.fill("8000");
-    await expect(plan(page)).toHaveAttribute("data-fed-plan", "1,0,2");
+    await expect(plan(page)).toHaveAttribute("data-fed-plan", "1,2,0");
 
     // Refused by the planner itself, not by the page.
     await page
