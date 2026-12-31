@@ -22,7 +22,7 @@ let sim = Sim::with_config(&graph, SimConfig {    // or configure:
 sim.similarity(&a, &b);                  // weighted Jaccard in [0, 1]
 sim.most_similar(&a, 10);                // Vec<(Term, f64)>, best first, self excluded
 let sig = sim.signature(&a).unwrap();    // build once, reuse
-sim.similar_by_signature(&sig, 10);      // probe with an arbitrary signature
+sim.similar_by_signature(&sig, 10);      // probe with a signature of the same graph
 weighted_jaccard(&sig_a, &sig_b);        // for callers that cache signatures
 ```
 
@@ -37,11 +37,11 @@ weighted_jaccard(&sig_a, &sig_b);        // for callers that cache signatures
   the shared (direction, predicate, neighbor, weight) elements behind a score, strongest
   first; the weights sum to the exact weighted-Jaccard numerator.
 - **IDF-weighted Jaccard** — `w(e) = 1 + ln(|G| / freq(pred))`, frequencies from the
-  store's existing planner stats, so sharing a rare predicate counts for more than
-  sharing `rdf:type`.
+  store's existing planner stats (counted instead while updates are pending), so sharing a
+  rare predicate counts for more than sharing `rdf:type`.
 - **Index-driven `most_similar(a, k)`** — candidate generation through contiguous index
-  ranges (**not a full scan**); top `max(4k, 64)` re-scored exactly. Hub elements
-  (`max_pair_frequency`) skipped during generation only; set `usize::MAX` for exact.
+  ranges (**not a full scan**), re-scored exactly until no other can reach the best `k`.
+  Hub elements (`max_pair_frequency`) skipped during generation only; `usize::MAX` = exact.
 - **Opt-in MinHash/LSH sketch index** — the default-off `sketch` feature +
   `Sim::sketch_index(SketchConfig)`: prebuilt sketches + LSH buckets replace per-query
   range scans on dense graphs (§6). Scores stay **exact**; only recall is probabilistic.
@@ -53,8 +53,8 @@ weighted_jaccard(&sig_a, &sig_b);        // for callers that cache signatures
   role-profile matches ranked below exact neighbor matches.
 - **T-box-aware signatures** (`tbox` + `SimConfig::tbox_aware`) — `rdfs:subClassOf` /
   `rdfs:subPropertyOf` closure; inferred elements at `0.5×` IDF weight; no new deps.
-- **Lexical fallback tier** (`lexical` + `SimConfig::lexical_fallback`) — sorted IRI
-  local-name trigram-Jaccard tertiary fallback; ranks below structural; no new deps.
+- **Lexical fallback tier** (`lexical` + `SimConfig::lexical_fallback`) — trigram-Jaccard
+  similarity of IRI local names, from an index of trigrams; ranks below structural; no new deps.
 - **Hybrid search with text vectors** — structural similarity knows how entities are
   *connected*, not what their labels *mean*. The opt-in [`sparq-vectors`](../sparq-vectors)
   crate covers the text side and ships dependency-free fusion helpers (no cross-dependency):

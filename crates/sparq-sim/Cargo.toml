@@ -48,10 +48,10 @@ sketch = []
 # rdfs:subPropertyOf. Inferred elements contribute at 0.5× their IDF weight.
 # No new dependencies; the closure is computed from the graph itself.
 tbox = []
-# sq-181 v1.1: FST-style sorted-dictionary lexical tier — IRI local-name
-# trigram-Jaccard similarity as a tertiary fallback in `most_similar` when structural
-# and profile fallbacks starve. Builds a sorted (local_name → id) index at
-# `Sim::with_config` time. No new external dependencies.
+# sq-181 v1.1: lexical tier — IRI local-name trigram-Jaccard similarity as a tertiary
+# fallback in `most_similar` when structural and profile fallbacks starve. The first
+# query that gets there builds an index from trigram to names. No new external
+# dependencies.
 lexical = []
 
 [dependencies]
