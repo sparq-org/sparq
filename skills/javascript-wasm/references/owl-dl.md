@@ -187,4 +187,5 @@ repeats to an individual whose number restrictions the repetition could break an
 rule does not apply (for example, one axiom holds two at-most restrictions), the answer is
 `reason.kind: 'Unconfirmed'` instead of a verdict. The answer is never a guess: every verdict is either
 decided or `'unknown'` with a reason. Budgets are deterministic work counts (`maxSteps`: rule applications, `maxNodes`: completion-graph
-nodes, at most 2^32 - 1), not time limits; the defaults are those of `sparq_reason_dl::owl2dl::Budget::default()`.
+nodes, at most 2^32 - 1), not time limits; the defaults are those of `sparq_reason_dl::owl2dl::Budget::default()`. An ontology that is
+too hard uses the whole budget, and the call blocks its thread that long: pass a smaller `maxSteps`, or call it in a worker.

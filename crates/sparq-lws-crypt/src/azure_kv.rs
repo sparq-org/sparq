@@ -368,10 +368,14 @@ impl AzureKeyVaultKeyProvider {
         if response.status != 200 {
             let code = json.as_ref().ok().and_then(|json| json.text("error"));
             http::log_refusal(PROVIDER_ID, "token", response.status, code);
-            return Err(Failure::from_status(
-                response.status,
-                Error::CredentialsUnavailable,
-            ));
+            // The instance metadata service answers these two while it is updated.
+            let updating = self.source == AzureIdentitySource::InstanceMetadata
+                && matches!(response.status, 404 | 410);
+            return Err(if updating {
+                Failure::Transient(Error::CredentialsUnavailable)
+            } else {
+                Failure::from_status(response.status, Error::CredentialsUnavailable)
+            });
         }
         let json = json.map_err(|_| Error::CredentialsUnavailable)?;
         let token = json

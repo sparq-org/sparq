@@ -1,15 +1,12 @@
-//! sq-x1ayt — **time-windowed conditional-grant** decision rows: the
+//! sq-x1ayt — decision rows about a permission with a **time window**: the
 //! `Session::now` dimension of the corpus.
 //!
 //! # Why this is a separate corpus
 //!
-//! ACP has no time vocabulary. The only producer of a live-clock validity window in
-//! `sparq-solid` is the ODRL bridge: a faithfully-mappable `odrl:dateTime` constraint is
-//! persisted onto an `auth:ConditionalGrant` as inclusive `auth:notBefore`/`auth:notAfter`
-//! bounds, which the session layer re-checks against `Session::now` **per request**
-//! rather than freezing at materialization time. That bridge is `sparq-solid`'s opt-in
-//! `odrl-bridge` feature, so these rows live behind this crate's matching `odrl-bridge`
-//! feature and the default corpus in the crate root is untouched.
+//! ACP has no time vocabulary. A window comes from an `odrl:dateTime` constraint of an ODRL
+//! policy, which reaches the decisions through the ODRL bridge of `sparq-solid`. That bridge
+//! is its opt-in `odrl-bridge` feature, so these rows live behind this crate's matching
+//! `odrl-bridge` feature and the default corpus in the crate root is untouched.
 //!
 //! # What the rows pin
 //!
@@ -17,9 +14,9 @@
 //! corpus, so a consumer asserts them exactly the same way — only the store construction
 //! differs ([`build_window_store`] runs the ODRL bridge over a materialized ACP pod).
 //!
-//! The bridge no longer stores a time-windowed grant: a stored grant is never
+//! The bridge doesn't store a permission with a window: a stored grant is never
 //! re-checked, so only an unconstrained grant to the named party is stored, and per-request
-//! ODRL decisions are tracked in #6743. These rows pin that intended behaviour change:
+//! ODRL decisions are tracked in #6743. These rows pin that:
 //!
 //! - carol is **denied** at every instant (inside the window, at both bounds, before,
 //!   after, and with no clock), since nothing was stored for her;
@@ -37,15 +34,15 @@ use sparq_core::Graph;
 /// UNWINDOWED grant. The windowed grant is layered on by [`build_window_store`].
 pub const WINDOW_NQUADS: &str = include_str!("../fixtures/window.nq");
 
-/// The embedded ODRL policy (Turtle) whose bridged grant carries the live-clock window.
+/// The embedded ODRL policy (Turtle) whose permission for carol has a time window.
 pub const WINDOW_POLICY_TTL: &str = include_str!("../fixtures/window-policy.ttl");
 
 /// The resource every window row decides on.
 pub const WINDOW_RESOURCE: &str = "https://pod.ex/win8/d0.ttl";
 
-/// The window's inclusive lower bound (`odrl:dateTime gteq` → `auth:notBefore`).
+/// The window's inclusive lower bound (`odrl:dateTime gteq`).
 pub const WINDOW_NOT_BEFORE: &str = "2026-06-01T00:00:00Z";
-/// The window's inclusive upper bound (`odrl:dateTime lteq` → `auth:notAfter`).
+/// The window's inclusive upper bound (`odrl:dateTime lteq`).
 pub const WINDOW_NOT_AFTER: &str = "2026-12-31T00:00:00Z";
 
 const R: Mode = Mode::Read;
@@ -128,10 +125,7 @@ pub static WINDOW_VECTORS: [Vector; 11] = [
         resolved_default(true, RWC),
     )
     .at(INSIDE),
-    // …at the very instant carol's window has lapsed. Today the clock is read at exactly
-    // one site (the conditional grant's head), which alice's plain ACP allow never
-    // reaches, so this row is a REGRESSION guard rather than a live mutation witness: it
-    // pins that expiry stays scoped to the grant carrying it, never global to the store…
+    // …after carol's window has closed: the end of a window must never end other grants…
     v(
         "window-alice-unwindowed-after-close",
         Some(ALICE),
@@ -252,7 +246,7 @@ mod tests {
     #[test]
     fn the_clock_is_the_only_difference_between_the_carol_rows() {
         // The before/inside/after rows must differ ONLY in `now` — otherwise they would
-        // not isolate the live-clock re-check.
+        // not show that the clock changes nothing.
         let carol: Vec<&Vector> = WINDOW_VECTORS
             .iter()
             .filter(|row| row.agent == Some(CAROL))

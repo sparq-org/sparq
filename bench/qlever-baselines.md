@@ -8,14 +8,14 @@ only when the dataset or QLever version changes (note the date + commit if so).
 > **What is canonical here.** The **QLever columns are the pinned reference** — a
 > recorded external baseline, kept verbatim. The **sparq columns in the comparison
 > tables below are point-in-time snapshots** of this machine and *will drift*;
-> regenerate them with the `sparq-cli bench … count` / `bench-mmap` commands shown
-> in each section (see also `bench/benchmarks.d/`, `bench/CATALOG.md`, and the
+> regenerate them with the `sparq-cli bench … count` / `bench-mmap` commands below
+> (see also `bench/benchmarks.d/`, `bench/CATALOG.md`, and the
 > per-commit perf dashboard <https://sparq.jeswr.org/dev/bench>). This is the
 > single source for the QLever comparison; other docs link here rather than restate it.
 
-All times are **min-of-N cold** query-time-ms reported by QLever (`query-time-ms`),
-COUNT(*)-wrapped queries (the `queries-count/` set) — i.e. compute-only, no JSON
-serialisation. Machine load varies ±30%, so treat these as the reference band.
+QLever times are minimum `query-time-ms` values for COUNT(*) wrappers
+(`queries-count/`). The comparison requests a cache clear before each run
+and returns only the count in JSON. Machine load varies ±30%, so treat these as the reference band.
 
 ## 10M synthetic (bench/qlever-synthetic, 1.25M entities × 8)
 
@@ -42,10 +42,19 @@ parser on macOS), then permutations; "Index build completed" ~15 min total.
 
 ## How to compare sparq without re-running QLever
 
-Run sparq alone (background):
-  `target/release/sparq-cli bench bench/qlever-100m/synthetic100m.nt ntriples \
-     bench/qlever-100m/queries <iters> count`
-then read each query's µs from stdout and divide the QLever ms above by it.
+From the repository root, generate the input if needed and run sparq alone.
+
+```sh
+cargo build --release -p sparq-bench -p sparq-cli
+target/release/sparq-bench dump 12500000 bench/qlever-100m/synthetic100m.nt
+target/release/sparq-cli bench bench/qlever-100m/synthetic100m.nt ntriples \
+  bench/qlever-100m/queries 3 count
+```
+
+For 10M use `1250000` and `bench/qlever-synthetic/{synthetic.nt,queries}`.
+For Olympics use `bench/qlever-olympics/{olympics.nt,queries}` after [setup](qlever-olympics/README.md).
+Convert the sparq times from µs to ms before dividing QLever time by sparq time.
+For a saved index use `target/release/sparq-cli bench-mmap <index-dir> bench/qlever-100m/queries 3 count`.
 
 For a machine-readable run, append `--json <path>` (e.g. `… count --json /tmp/run.json`):
 the STDOUT TSV is unchanged and the same measured fields (`name` / `rows` / `min_micros`,
@@ -57,7 +66,7 @@ measured (NON-CANONICAL); never commit them.
 
 Re-ran QLever natively (Homebrew `qlever-server`, SYSTEM=native, cold/cache-cleared) — numbers
 reproduced the stored baselines (q03 73 vs 74, q04 54 vs 56, q10 59 vs 60). sparq via
-`bench ... count` (compute-only), min-of-N. Both compute-only, no serialisation.
+`bench ... count` (compute-only), min-of-N. Neither materialises the full solution set for output.
 
 | query | 10M QLever ms | 10M sparq ms | 100M QLever ms | 100M sparq ms | sparq× (10M/100M) |
 |---|--:|--:|--:|--:|--|
@@ -70,7 +79,7 @@ reproduced the stored baselines (q03 73 vs 74, q04 54 vs 56, q10 59 vs 60). spar
 sparq wins compute 2.3–20× on the join/OPTIONAL queries at BOTH scales; advantage holds/grows
 10M→100M. CAVEATS: (1) sparq loaded 100M fully in RAM (~10.8GB store+dict); QLever queries an
 on-disk compressed index → far smaller RAM, scales to billions where sparq in-memory OOMs (QLever's
-real edge; sparq's mmap out-of-core path is the answer, unvalidated at this scale here). (2) Dataset
+real edge; sparq's mmap out-of-core path is the answer, measured below). (2) Dataset
 is sparq-bench synthetic (uniform) — favours simple joins; the unbiased test is WatDiv/WDBench
 (skewed/real), QLever's tuning target. (3) *single-pattern/FILTER: sparq short-circuits via index
 range-counting, not a fair compute comparison. CONCLUSION: raw join compute is NOT where sparq
@@ -92,10 +101,8 @@ On-disk index 7.9GB (uncompressed perms). Query via `bench-mmap` (mmap, OS-paged
 mmap path MATCHES/BEATS in-memory query time with ~0 committed heap + 0.67s open → vs QLever 100M
 it is 6.5×/2.6×/20× faster on q03/q04/q10 at a comparable (file-backed, reclaimable) memory model.
 CONCLUSION: out-of-core-at-scale is NOT a gap — sparq already has QLever's low-RAM model AND faster
-compute. QLever's only remaining theoretical edges: (a) COMPRESSED on-disk index (smaller disk
-footprint at billions — a disk-space win via PFor/prefix blocks, not query speed), (b) skewed/real
-data tuning (WatDiv/WDBench — the remaining unbiased test). The in-memory engine is SOTA; further
-parallel/SIMD/join micro-opts have low marginal value.
+compute. This comparison used uncompressed permutations. The CLI also supports compressed
+indexes through `save` and `recompress`.
 
 ## sparq vs QLever on REAL data — olympics (DBpedia/Wallscope, 1.78M triples, 2026-06-09)
 
@@ -114,6 +121,4 @@ Unbiased real-world skewed data (athletes/teams/medals/gender). QLever native co
 
 sparq wins EVERY query on REAL skewed data, 1.7–12× → the advantage is not a synthetic artifact.
 COMBINED VERDICT (synthetic 10M+100M, in-mem + mmap, AND real olympics): sparq is
-SOTA-competitive-to-FASTER than QLever on compute across scales/data/memory-models. The ONLY
-untested frontier is billion-scale REAL data (Wikidata/WDBench) — infra-blocked on this 16GB M1
-(disk) — plus compressed-on-disk-index for smaller billion-scale disk footprint (disk, not speed).
+SOTA-competitive-to-FASTER than QLever on compute across scales/data/memory-models. These runs on the 16GB M1 did not cover billion-scale real data or compressed indexes.
