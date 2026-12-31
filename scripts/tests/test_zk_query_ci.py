@@ -7,7 +7,8 @@ import tempfile
 import unittest
 
 ROOT = Path(__file__).resolve().parents[2]
-sys.path.insert(0, str(ROOT / "scripts"))
+sys.path[:0] = [str(ROOT / "scripts"), str(ROOT / "scripts/tests")]
+from _yaml_seam import yaml_or_local_skip  # noqa: E402
 import zk_query_ci as profile
 
 spec = importlib.util.spec_from_file_location("query_gate_checker", ROOT / "scripts/check-zk-toolchain-gate.py")
@@ -231,7 +232,7 @@ class QueryProfiles(unittest.TestCase):
 
     def test_dispatch_condition_and_ledger_steps_cannot_be_weakened(self):
         import copy
-        import yaml
+        yaml = yaml_or_local_skip(whole_file=False)
         document = yaml.safe_load((ROOT / ".github/workflows/zk-toolchain.yml").read_text())
         self.assertFalse(gate.check_query_workflow(ROOT, document))
         for name in ("query-hosted", "query-full"):
@@ -254,6 +255,7 @@ class QueryProfiles(unittest.TestCase):
     def test_hosted_ledger_requires_every_entry_and_completion(self):
         import contextlib
         import io
+        yaml_or_local_skip(whole_file=False)
         sites, failures = gate.inventory(gate.collect(ROOT))
         self.assertFalse(failures)
         keys = sorted(gate.profile_keys(ROOT, sites, "query-hosted"))

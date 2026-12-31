@@ -114,6 +114,7 @@ thread:
 - **#1110** — the provenance-driven GenAI-KB direction (`revisit-with-fable`) is an ongoing
   iteration umbrella with unresolved asks: the load-bearing-vocabulary quartet choice and
   literature-DB API access/keys (an external-credential block, not an autonomous call).
-- **#1156** — the sq-9c5e VC cryptosuite bridge decision is not yet reflected in merged code:
-  PR #1155 is still open and the `vc-bridge` feature is absent from `main`, so this stays with
-  its open PR rather than the ledger.
+- **#1156** — the sq-9c5e VC cryptosuite bridge is merged (PR #1155, the opt-in `vc-bridge` feature
+  of `sparq-zk`), but its two choices still await the maintainer's answer: the bridge works on the
+  credential's RDF graph, and `zk:sourceCryptosuite` is a plain literal. An entry point for JSON
+  documents (`vc_bridge_json`) was added later.

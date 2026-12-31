@@ -3,7 +3,7 @@
 
 #![cfg(feature = "proposed-graph-scope-events")]
 
-use oxrdf::{Literal, NamedNode, Term};
+use oxrdf::{Literal, NamedNode, Term, Triple};
 use sparq_core::Graph;
 use sparq_wrapper::proposed::graph_scope::{GraphScope, Projection};
 use sparq_wrapper::proposed::graph_scope_events::ObservableDataset;
@@ -127,7 +127,7 @@ fn default_graph_membership_and_scope_projection_are_explicit() {
 }
 
 #[test]
-fn absent_graphs_are_not_created_and_literal_subjects_are_rejected() {
+fn absent_graphs_are_not_created_and_only_iris_and_blank_nodes_are_subjects() {
     let mut dataset = ObservableDataset::default();
     let seen = record(&mut dataset, Projection::new([graph_term("g1")]));
     let value = Literal::new_simple_literal("v");
@@ -145,6 +145,19 @@ fn absent_graphs_are_not_created_and_literal_subjects_are_rejected() {
         dataset.insert(Some(&graph_term("g1")), value.clone(), iri("tag"), value),
         Err(ObserveError::LiteralSubject)
     );
+    // #2874: a triple term went into the graph as a subject, and the listeners heard of it.
+    let statement = Term::from(Triple::new(iri("s"), iri("p"), iri("o")));
+    for graph in [None, Some(&graph_term("g1"))] {
+        assert_eq!(
+            dataset.insert(graph, statement.clone(), iri("p"), iri("o")),
+            Err(ObserveError::TripleSubject)
+        );
+        assert_eq!(
+            dataset.remove(graph, statement.clone(), iri("p"), iri("o")),
+            Err(ObserveError::TripleSubject)
+        );
+    }
+    assert!(dataset.graph().is_empty());
     assert!(seen.borrow().is_empty());
     assert!(dataset.into_graph().named().is_empty());
 }

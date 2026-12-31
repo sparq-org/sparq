@@ -48,7 +48,7 @@ export default function ShaclSurfacePage() {
         },
         {
           title: "SHACL Compact Syntax (in + out)",
-          body: "Author shapes in the W3C compact notation (parsed in-tab to a shapes graph) and render any shapes graph back to compact form.",
+          body: "Author shapes in the W3C compact notation (parsed in-tab to a shapes graph) and preview supported shapes in compact form.",
         },
       ]}
       runsNote="Live in your browser tab — the validator is pure Rust over the engine compiled to the SHACL-enabled wasm bundle, so the conformance flag and per-violation report come back with no network round-trip."
@@ -56,12 +56,12 @@ export default function ShaclSurfacePage() {
       caveat={
         <>
           <p>
-            SHACL-SPARQL constraints rely on the engine&rsquo;s REGEX, which the SHACL
-            bundle keeps (the lean SPARQL REPL bundle compiles it out), so{" "}
-            <code className="font-mono">sh:sparql</code> validates in-tab too. The in-tab
-            validator is sized for small documents (~10–100 triples); validate large
-            graphs server-side via the <code className="font-mono">sparq-server</code>{" "}
-            HTTP <code className="font-mono">validate</code> path.
+            The site bundle supports REGEX in SHACL-SPARQL constraints. For larger
+            datasets, build <code className="font-mono">sparq-server</code> with the{" "}
+            <code className="font-mono">shacl</code> feature and start it with{" "}
+            <code className="font-mono">--shacl</code>. Send shapes to{" "}
+            <code className="font-mono">POST /shacl/validate</code> to validate the
+            server&rsquo;s data.
           </p>
           <p>
             <strong className="text-foreground">SHACL Compact Syntax</strong> works both
@@ -69,9 +69,8 @@ export default function ShaclSurfacePage() {
             via the engine&rsquo;s <code className="font-mono">parseShaclCompact</code>{" "}
             binding &mdash; switch the shapes editor to <em>Compact</em> to author shapes
             in the terser notation and validate against them unchanged. The{" "}
-            <em>display</em> direction (shapes &rarr; compact) is best-effort: the notation
-            has no form for logical constraints or shape references, which the view lists
-            explicitly rather than dropping.
+            <em>display</em> direction (shapes &rarr; compact) is best-effort.
+            The preview lists logical constraints and shape references it cannot render.
           </p>
         </>
       }

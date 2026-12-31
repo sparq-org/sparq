@@ -18,8 +18,8 @@ which is itself recorded honestly rather than presented as an independent second
 |---|---|
 | **Memory-safety** | Substantively **PASS** — auditor SIGN-OFF (`FINDINGS: 0`); unsafe register + one-to-one site check + Miri/oracle/fuzz coverage. A *defensible attestation, not a rubber stamp*. |
 | **ASVS L2** | Applicable controls **implemented & verified**; external L2 assessor + pentest is the AUDIT-READY ceiling. The one material engine leak (error-body info-leak) is **fixed (PR #241)**. |
-| **CIS** | **PASS / N/A(operator)** except one P1 (no container-image CVE scan / Dockerfile linter, `sq-toze.31`) + one P3 (`HEALTHCHECK`). |
-| **SBOM** | **Strong** — 22 implemented & verified / 6 audit-ready / 3 gap (all P2 completeness/hygiene); publication/signing half is config-verified, operating-verification pending first `v*` release. |
+| **CIS** | **PASS / N/A(operator)**. The container-image scan and the Dockerfile linter (`sq-toze.31`) and the `HEALTHCHECK` (`sq-toze.36`) are in place; the scan runs nightly and after a merge that changes the Dockerfile, not on pull requests. |
+| **SBOM** | **Strong** — the only open gap is the reproducible build (GS-2 = GX-8, P2); publication/signing half is config-verified, operating-verification pending first `v*` release. |
 | **SSDF** | **High coverage** — 28 implemented & verified / 13 audit-ready / 1 gap (reproducible build). Self-attestation framework; no external SSDF auditor exists by design. |
 | **SLSA** | **Build Level 2** for release archives + ghcr container + dist binaries + the `@sparq-org/sparq` npm package (honestly claimed; npm has native Sigstore provenance via `publish.yml`). **L3 NOT met** (in-band provenance ceiling); crates.io provenance is out-of-band only (no native registry link, external) and the PyPI `sparq-rdf` PEP-740 lane is CI-wired (`publish.yml#pypi-*`, Trusted Publishing + native attestations) but awaits a one-time maintainer PyPI Trusted-Publisher registration to go live (GX-10 partial, P1). |
 | **OpenSSF** | **Strong** — every repo-level Scorecard check assertable from CI is verified; Best-Practices badge **answer-ready but not filed** (`sq-toze.5`). |
@@ -27,7 +27,7 @@ which is itself recorded honestly rather than presented as an independent second
 | **EU CRA** | Substance of the **Annex I vuln-handling process + most secure-by-default** essential requirements met; **CE-marking / DoC / Article-14 reporting** is the manufacturer org act. |
 | **Privacy** (GDPR + 27701 + SOC2-Privacy) | Substantively **AUDIT-READY** — engine supports a compliant deployment; error-hygiene (P-12) **fixed (PR #241)**; certificate + controller duties are operator/external. |
 | **Cryptoreview (ZK/MPC)** | **Readiness doc, NOT a certificate.** ZK verifier originally found **unsound** (`research/zk-soundness-audit.md`); `sq-1s2` landed the verifier binding layer and the **internal** re-audit (`research/zk-verifier-reaudit.md`, `sq-gbp4`) found all findings closed → **"sound as landed for the assumed threat model"** — but **external cryptographer audit STILL REQUIRED** (`sq-qhy4`, P0) before any ZK/MPC security claim; `sparq-mpc` semi-honest-only, **no guarantee**. [OPUS-4.8] |
-| **CDMC** | Engine-strong (two **4s**: security + architecture), honest **3s** (catalogue/classification/lifecycle), deliberate **2s** where the capability is an operator governance decision. |
+| **CDMC** | Engine-strong (two **4s**: security + architecture), honest **3s** (catalogue/classification/lifecycle/access trail), deliberate **2s** where the capability is an operator governance decision. |
 
 ## Genuinely demonstrable from the codebase / CI today
 
@@ -76,10 +76,10 @@ These are re-runnable, file-or-test-cited, and gating in CI — sparq can stand 
   Fix routes full detail to the server-side `tracing` log and returns only a stable generic class
   message; 5 regression no-echo tests added. Refs `sq-cz89` (P1), `sq-j9zs` (ASVS-G3), `sq-zg0u`.
   This closed the single most material open engine gap shared by the Privacy + ASVS slices.
-- **Opt-in-CI coverage gap (`sq-kzfi`)** now being addressed by a **feature-matrix CI lane** — the
-  VoID/Service-Description catalogue surface is behind the default-OFF `federation-descriptors` feature
-  (a stock build 404s and no lane compiles it), which is exactly why CDMC capability 2.1 sits at
-  maturity **3, not 4**. CI-gating the feature earns the 4.
+- **Opt-in-CI coverage (`sq-kzfi`)** — the VoID/Service-Description catalogue surface is behind the
+  default-OFF `federation-descriptors` feature (a stock build answers 404). The feature-matrix lane
+  builds and tests it once a day on main. It does not run before a merge, so CDMC capability 2.1
+  stays at maturity **3, not 4**.
 
 ## Bottom line
 
@@ -88,8 +88,7 @@ evidence-cited and re-runnable. The certification *gaps* are concentrated in (a)
 accredited-body acts (the certificates themselves), (b) the **external cryptographer audit of the
 ZK/MPC estate** — remediated and internally re-audited as "sound as landed" (`sq-gbp4`) but **not
 externally signed off**, the single most important honesty boundary repo-wide — and (c) a handful
-of in-repo completeness items (reproducible build, container CVE scan, published-package provenance,
-the badge filing). **What sparq can honestly claim today:** a memory-safe, supply-chain-attested
+of in-repo completeness items (reproducible build, published-package provenance, the badge filing). **What sparq can honestly claim today:** a memory-safe, supply-chain-attested
 (SLSA L2), SAST/fuzz/Miri-gated Rust data engine with a documented vuln-handling process and a
 sanitized HTTP boundary. **What it cannot:** any ZK/MPC security/privacy guarantee, any
 accredited-body certificate, or SLSA L3 — those need external assessors, and the docs say so plainly.

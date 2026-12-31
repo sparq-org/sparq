@@ -34,20 +34,20 @@ comparator (the strongest honest-competition surface; see Competitors).
 
 `bench/vector/gen.sh [N] [seed]` is a thin **parameter source** (like the FTS suite) — the corpus
 is synthetic and generated **in-process** by `examples/bench_vectors` from a deterministic
-splitmix64 seed, so there is no external generator and nothing to materialise on disk. It echoes
-the two pinned parameters (N then seed).
+splitmix64 seed, with temporary vector stores and a graph file on disk. The script
+echoes the two parameters (N then seed).
 
-- Per-commit tier: `N=50000, seed=0` — the same 50k × 32 set the crate recall gate tests use
+- Default tier: `N=50000, seed=0` — the same 50k × 32 set the crate recall gate tests use
   (sub-second at release opt-level).
 - The HNSW / DiskANN substrate scales with `N`; the PQ workload uses a **fixed 10k clustered set**
   (40 clusters × 250, spread 0.15) — PQ's design regime, matching `tests/quant.rs`.
 - The big published ANN datasets (**SIFT1M / GloVe-100-angular**) drive the **gather-tier**
-  `ann-benchmarks` recall-QPS Pareto harness — too heavy per-commit (tracked as a follow-up bead).
+  `ann-benchmarks` recall-QPS Pareto harness — run separately from CI.
 
-## Deterministic gate (HARD) vs timing (ADVISORY)
+## Recall gates and timing
 
 `run.sh` is the self-asserting entry point (the LUBM pattern). It runs `bench_vectors` on the
-pinned corpus and gates each workload's recall deficit (exit 1 on any drift):
+pinned corpus and gates each workload's recall deficit (exit 1 on a failed check):
 
 - **`diskann_recall_at10` / `pq_recall_at10` — EXACT-gated** vs `expected.tsv`. The Vamana graph
   build (`src/diskann.rs`) and PQ k-means (`src/quant.rs`) are single-threaded with fixed seeds,
@@ -62,14 +62,14 @@ pinned corpus and gates each workload's recall deficit (exit 1 on any drift):
   exactly 50 (exactly recall@10 = 0.95) PASSES — matching the crate's `recall@10 >= 0.95` condition.
 
 The constants in `expected.tsv` were **derived by running `bench_vectors`** on the pinned corpus
-(not guessed). The deterministic deficits (`vectors_*_recall_at10`) also have `mode:"auto"` entries
+(not guessed). Only the DiskANN and PQ deficits also have `mode:"auto"` entries
 in `bench/perf-baseline.json` so a recall regression cross-commit is ratcheted in addition to the
 per-commit `expected.tsv` diff.
 
-**Timing is ADVISORY** (`mode:noise`, trend-only, **never hard-gated** — and this dev box is
-non-canonical): the ci-bench hook harvests one `vectors_<workload>_query_us` per workload plus
-`vectors_build_s` (HNSW index build time) into the dashboard; they are **not** in
-`scripts/perf-gate.py`. The hard gate lives in `run.sh`.
+The main and local runs of `scripts/ci-bench.sh` collect `vectors_<searcher>_query_us` and
+`vectors_build_s` (HNSW build time). The example takes the minimum over `ITERS` runs
+(default 3). Timings have no fixed floor in `scripts/perf-gate.py`. On main,
+`scripts/bench_hardzone.py` compares them with history.
 
 ## Running it
 
@@ -79,10 +79,11 @@ non-canonical): the ci-bench hook harvests one `vectors_<workload>_query_us` per
 cargo build --release -p sparq-vectors --example bench_vectors --features approx-ann
 bench/vector/run.sh                    # self-asserting: exit 1 on any recall regression
 # heavier substrate (advisory timing; HNSW/DiskANN scale with N):
-VEC_N=200000 bench/vector/run.sh
+target/release/examples/bench_vectors 200000 0 3
 ```
 
-`bench_vectors` emits, per workload, the same `name<TAB>count<TAB>us` 3-column contract the
+Changing `VEC_N` or `VEC_SEED` leaves the wrapper's expected deficits fixed. Run the example
+directly for other corpora. `bench_vectors` emits, per workload, the same `name<TAB>count<TAB>us` 3-column contract the
 ci-bench hook consumes (`sparq-vectors` is the *isolated* ANN crate — not a `sparq-cli` dependency
 — so the runner is a crate `--example`, not a CLI subcommand). Proving the gate gates:
 
@@ -95,20 +96,18 @@ ci-bench hook consumes (`sparq-vectors` is the *isolated* ANN crate — not a `s
 The **strongest surface for honest competition** — recall@k vs exact-kNN is a fair, standard,
 deterministic comparator. The competitor harness is **ann-benchmarks-style**, reporting the
 **recall–QPS Pareto at MATCHED recall** (NEVER a single latency number — a faster engine at lower
-recall is not "faster"). Registered in `bench/competitors.json` with the `engines`/`values`
-dashboard seam **empty** in git (AGENTS.md — no hard-coded perf):
+recall is not "faster"). `bench/competitors.json` registers hnswlib and lists FAISS as a reference.
 
 | Engine | Lang | License | Adapter kind | Role |
 |---|---|---|---|---|
-| **hnswlib** | C++/py | Apache-2.0 | `python-lib` (`vector_lib_adapter.py`) | Primary canonical in-RAM HNSW peer. Recall–QPS Pareto. |
-| **FAISS** | C++/py | MIT | `python-lib` | Quantizer/GPU + brute-force ground-truth oracle. |
-| **ScaNN** | C++/py | Apache-2.0 | `python-lib` | The SOTA recall–QPS bar. |
-| **DiskANN reference impl** | C++ | MIT | `python-lib` | Oracle for sparq's Vamana `.spqg`. |
+| **hnswlib** | C++/py | Apache-2.0 | `vector-lib` (`vector_lib_adapter.py`) | Primary canonical in-RAM HNSW peer. Recall–QPS Pareto. |
+| **FAISS** | C++/py | MIT | `reference` | Quantizer/GPU + brute-force ground-truth oracle. |
+| **ScaNN** | C++/py | Apache-2.0 | no adapter | The SOTA recall–QPS bar. |
+| **DiskANN reference impl** | C++ | MIT | no adapter | Oracle for sparq's Vamana `.spqg`. |
 | Qdrant / Milvus / Weaviate | mixed | OSS | (loose) | Full vector DBs — *more* than sparq; **loose-only**, apples-to-oranges in the opposite direction. |
 
-The kernel peers (hnswlib/FAISS/ScaNN/DiskANN-ref) use the `python-lib` adapter
-(`scripts/bench-adapters/vector_lib_adapter.py`) + an **exact-kNN oracle** (numpy), emitting the
-same recall-deficit metric (G4). **No competitor does ANN-inside-SPARQL over dict-encoded entity
+The hnswlib adapter uses the dataset's exact neighbors when available and otherwise
+computes them with NumPy. It emits the same recall-deficit metric (G4). **No competitor does ANN-inside-SPARQL over dict-encoded entity
 ids** — that surface value is **uncontested** (sparq's ANN is keyed by the store's dictionary term
 ids, joinable directly into a SPARQL plan; the kernel libraries are standalone index structures).
 
@@ -125,7 +124,7 @@ mode (`scripts/bench-adapters/vector_lib_adapter.py`). It builds **one** hnswlib
 corpus, **sweeps the `ef` search-effort knob**, and emits **one `(recall_deficit, query_us, qps, ef)`
 point per setting** — the recall–QPS curve. A single (recall, latency) point is meaningless for ANN,
 so the `--json` envelope carries the **Pareto frontier** plus **QPS at matched recall**
-(`matched_recall_qps`) — the only honest cross-engine number (two engines at the *same* recall floor,
+(`qps_at_matched_recall`) — the only honest cross-engine number (two engines at the *same* recall floor,
 never a single latency). The corpora are **not redistributable in-repo** (download/gather step), so
 this is **nightly/EC2, not per-PR CI** (design §3.3(c)).
 
@@ -146,7 +145,8 @@ additional kernel peers on the same recall–QPS axis (run each library's sweep,
 exact-kNN ground truth, compare frontiers at matched recall) — tracked as further gather backends.
 
 The **comprehensive multi-engine Pareto gather** (hnswlib + FAISS IVFFlat + FAISS IVFSQ8 on both
-corpora) runs through `scripts/bench-adapters/gather_ann_pareto.py`:
+corpora) runs through `scripts/bench-adapters/gather_ann_pareto.py`. It reads both datasets
+under `/tmp/ann`, independently of `VECTOR_ROOT`.
 
 ```sh
 # SIFT1M comprehensive gather (L2; hnswlib + FAISS):
