@@ -166,10 +166,10 @@ pub static CORPUS: &[EscalationVector] = &[
 
 // ─── the decode / acl-shape model (mirrors sparq-lws-core's mint-side guard intent) ───
 
-/// Map the compatibility "dot-like" codepoints an NFKC normaliser folds onto ASCII `.`
-/// (full-width full stop, one-dot leader, ideographic/small full stop) to `.`; other
-/// characters pass through. Models the normalisation a hardened mint guard must apply
-/// before its `.acl` check.
+/// Map the "dot-like" codepoints to ASCII `.`: those that NFKC folds onto it (full-width
+/// full stop, one-dot leader, small full stop), and the ideographic full stop, which host
+/// names (UTS 46) treat as one. Other characters pass through. Models the normalisation a
+/// hardened mint guard must apply before its `.acl` check.
 fn map_dotlike(c: char) -> char {
     match c {
         '\u{FF0E}' | '\u{2024}' | '\u{3002}' | '\u{FE52}' => '.',
@@ -401,6 +401,23 @@ mod tests {
                 vector.name
             );
         }
+    }
+
+    #[test]
+    fn a_store_without_decisions_fails_every_entry() {
+        let store = PodStore::new(Graph::load_dataset(WAC_NQUADS, "nquads").unwrap());
+        let failed: Vec<_> = run_corpus(&store).iter().map(|f| f.vector).collect();
+        let names: Vec<_> = CORPUS.iter().map(|v| v.name).collect();
+        assert_eq!(
+            failed, names,
+            "alice holds no Control before the pod is materialized"
+        );
+    }
+
+    #[test]
+    fn the_refused_principals_are_two_agents_and_nobody() {
+        let agents = non_control_principals().map(|session| session.agent);
+        assert_eq!(agents, [Some(BOB), Some(CAROL), None]);
     }
 
     // ─── NON-VACUITY spot-check: flipping the expected verdict makes the harness fail ─
