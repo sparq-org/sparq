@@ -201,7 +201,7 @@ export class StreamSession {
    * running untouched.
    */
   register(config: RspConfig): boolean {
-    if (!this.engine) return false;
+    if (this.disposed || !this.engine) return false;
     let next: WasmRspQuery;
     try {
       next = this.engine.select(
@@ -346,7 +346,17 @@ export class StreamSession {
   }
 
   private enqueueSnapshot(run: FeedRun): void {
-    const snapshot = this.deps.readSnapshot();
+    let snapshot: string | null;
+    try {
+      snapshot = this.deps.readSnapshot();
+    } catch (err) {
+      if (run.keys !== null || run.snapshots.length > 0) {
+        this.publishQueue(run, { queued: this.view.feed.queued + 1 });
+      }
+      this.stopFeed();
+      this.publish({ actionError: `The workspace feed stopped: ${message(err)}` });
+      return;
+    }
     if (snapshot === null) return;
     run.snapshots.push(snapshot);
     this.publishQueue(run);
@@ -389,7 +399,7 @@ export class StreamSession {
         pending: batch.length,
         unreadable: this.view.feed.unreadable + (isBaseline ? 0 : diff.malformed),
       });
-      if (batch.length > 0) await this.pushBatch(run, batch);
+      if (this.run === run && batch.length > 0) await this.pushBatch(run, batch);
     }
     // In the same turn as the last length check, so no snapshot can arrive unnoticed in between.
     run.pumping = false;

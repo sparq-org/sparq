@@ -7,7 +7,28 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- **sparq-server, sparq-cli:** the feature `terse-vectors` resolves `V("phrase")` in a terse
+  query to the entity with that label. If no label matches, it takes the entity nearest to a
+  vector that the client sends, from the store in `--terse-vectors` (#3231).
+
 ### Fixed
+
+- **sparq-server:** requests that the SPARQL Protocol and the Graph Store HTTP Protocol describe
+  and the server got wrong. The W3C's protocol tests now run against it. (#2874)
+  - Relative IRIs resolve against the URL of the endpoint in queries and updates, and against the
+    name of the graph in a Graph Store body. The default graph has no name, so there JSON-LD with
+    a relative IRI is a `400`; before, its triples were dropped.
+  - A request with more than one `query` or `update` is a `400`; before, one of them ran.
+  - Dataset parameters in the URL of a form request are no longer dropped, and a `QUERY` form may
+    name graphs in its body.
+  - A query or update may arrive compressed with gzip.
+  - `POST /sparql/graph` accepts `multipart/form-data`, and names a new graph in `Location`.
+  - `graph=` that is empty, relative or given twice is a `400`, not a `500`.
+  - `text/*` and `application/*` in `Accept` are understood.
+  - XML results keep carriage returns, and a `405` says what is wrong.
+  - Over HTTP/2 and HTTP/3, the name of a graph under `/graphs/` keeps the host of the request.
 
 - **sparq-jsonld:** remote contexts and HTML pages are read as the JSON-LD 1.1 specification says. (#2874)
   - A context in an HTML page comes from the script with the profile
@@ -21,6 +42,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - `expand_context` with `"@propagate": false` no longer hides the document's own `@context` from
     the nodes in its top-level `@graph` in conversions to RDF that read a text directly.
   - An escape such as `\u+041` in a JSON string is an error.
+
 - HDT files (`sparq-hdt`): `header()` failed for the whole header as soon as one text in it
   contained a quotation mark, a backslash or a line break; it now reads them. `save` wrote
   the classes of the dataset and the formats of its parts as text, so that a search for
@@ -31,6 +53,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **sparq-prov:** with a clock, `prov_from_proof` puts `prov:generatedAtTime` on each fact that a
   rule generated. Before, it stood on the rule's activity, which made that activity a
   `prov:Entity` as well, and PROV allows nothing to be both.
+- **sparq-terse:** a `V("phrase")` that is the label of two entities, or a part of two labels,
+  is an error that names both. It used to take one of them.
 
 - **sparq-fedplan:** two `StreamJoin`s that run at the same time no longer use the same
   temporary files, so none reads or deletes rows of the other. Values with line breaks or
@@ -173,6 +197,10 @@ Only container images were published. Use 0.2.1.
   variable, `rdf:first` or `rdf:rest`, and backward rules are allowed when they conclude
   none of the premise's predicates. The refusals that remain (builtin operands, quoted
   values, scoped clauses, blank constants) are unchanged. (#6882)
+- **sparq-vectors:** `VectorCollection` holds vectors in memory under keys of the caller's
+  choice, with replacement and deletion. `merge_nearest` joins the results of many collections
+  into the exact ranking over all, and refuses results of another query or another
+  `EmbeddingProvenance` (#2948).
 - **sparq-core:** `Graph::load_jsonld_with_loader` loads JSON-LD whose contexts
   are given by URL, from a caller's `DocumentLoader`.
 - **sparq-jsonld:** `JsonLdError::limit_message` names the processor limit that a document
@@ -356,6 +384,8 @@ Only container images were published. Use 0.2.1.
 
 ### Fixed
 
+- **sparq-lws-core:** the `embedded-sparq` and `log-shipping` features compile without the
+  default features. They used a dependency that only `sparql-endpoint` turned on.
 - **sparq-engine:** row, byte and time limits now stop a join inside one group of equal
   keys. Before, a limit was checked only after the whole group had been expanded, so a
   short query over one very common value could use far more memory than its limit allows.
@@ -409,6 +439,10 @@ Only container images were published. Use 0.2.1.
   and byte limits, also when a `FILTER` selects the graphs by a prefix. `SERVICE` answers whose
   variables differ between blocks of bindings are matched by name, and only the variables of the
   pattern are kept.
+- **sparq-engine (`service`):** an XML answer that ends early or holds no `<results>`, such as an
+  HTML page, now fails the `SERVICE` call; it used to count as a shorter or empty answer. So does a
+  variable, binding or literal with an unreadable attribute, which used to be ignored. A
+  self-closing `<result/>` counts as a solution.
 
 - **sparq-lws-core:** on the Solid surface, `DELETE` removes the access rules of a document or
   container together with it, so they no longer apply to a resource created later at the same
@@ -454,6 +488,9 @@ Only container images were published. Use 0.2.1.
   nested `REPLACE`, `CONCAT` or `GROUP_CONCAT` could use all memory. The copies that the templates of an
   update make count too, and against its row and byte limits. Functions over long strings stop at the
   query's deadline; only one single search inside one string still runs to its end.
+
+- **sparq-lws-core:** a stop signal that arrives as soon as the server is ready lets it finish its
+  requests, like a later one. Before, it could end the process at once.
 
 - **sparq-lws-core:** a query on the Solid surface holds back writes for at most half a second
   by default, as in the LWS mode, and is then answered with `503` and `Retry-After`.

@@ -74,7 +74,7 @@ export function issueUrl(
   text: string,
   maxLength: number,
 ): { url: string; truncated: boolean } {
-  const version = /^App version: (\S+)/m.exec(text)?.[1];
+  let version = /^App version: (\S+)/m.exec(text)?.[1];
   const build = (body: string) => {
     const params = new URLSearchParams({ template: `${kind}.yml`, surface: "sparq GUI" });
     if (kind === "bug" && version) params.set("version", version);
@@ -82,6 +82,8 @@ export function issueUrl(
     return `${REPOSITORY}/issues/new?${params}`;
   };
 
+  // An edited version can fill the link by itself. Keep it in the body only in that case.
+  if (version && build(TRUNCATION_NOTE).length > maxLength) version = undefined;
   const whole = build(text);
   if (whole.length <= maxLength) return { url: whole, truncated: false };
   // Whole characters only: a split surrogate pair would encode as a replacement character.
