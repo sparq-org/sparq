@@ -48,7 +48,7 @@ curl -G http://127.0.0.1:3030/sparql --data-urlencode 'query=SELECT * WHERE { ?s
   subscription streams). Off by default. See "Security posture".
 - **Hardening flags** — query/UPDATE-WHERE timeouts, body cap, concurrency load-shed, slow-loris
   read timeouts, a pause limit for clients that hold old store generations, row/byte memory caps, gzip zip-bomb ratio cap, and the SERVICE egress allowlist,
-  each with a `SPARQ_*` env override (honest per-cap semantics in the SKILL's "Server hardening").
+  each with a `SPARQ_*` env override (honest per-cap semantics in the SKILL's "Server hardening"). The server refuses to start on an option or a value that it can't read.
 - **Opt-in features** (a build without a feature carries zero code for it) — `time-travel`
   (EXTENDS `?generation=N` retention past the default concurrency window), `geo` (`geof:` functions), `service` (SERVICE federation,
   **default-deny** SSRF guard), `federation-descriptors` (VoID + Service Description discovery),

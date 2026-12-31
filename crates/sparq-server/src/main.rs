@@ -70,8 +70,11 @@
 //! (or sparq-solid). See crates/sparq-server/README.md → "Security posture".
 //!
 //! With no DATA_FILE the server starts with an empty default graph (still answers queries —
-//! they just return no rows). The format defaults to `turtle`; pass `--format ntriples |
-//! nquads | trig | jsonld | rdfxml` to match the file.
+//! they just return no rows). The extension of DATA_FILE decides its format (Turtle if it doesn't
+//! tell); `--format turtle | ntriples | nquads | trig | jsonld | rdfxml` overrides it.
+//!
+//! An option takes its value as `--option VALUE` or `--option=VALUE`. An unknown option, a second
+//! data file and an environment variable that can't be read stop the start.
 //!
 //! Hardening flags (T15 + sq-ebii) — defaults in brackets; each flag overrides the matching
 //! `SPARQ_*` environment variable (see crates/sparq-server/README.md and the four-limit
@@ -216,6 +219,9 @@ use sparq_core::Graph;
 // AuthPosture folds the --auth-token Bearer gate into that bind decision.
 use sparq_server::{bind_posture, router, AppState, AuthPosture, BindPosture, ServerConfig};
 
+mod args;
+use args::Args;
+
 // Same allocator as the CLI (T1.0a, measured ~1.29x on the parallel join): the system allocator's
 // arena locks contend under rayon's per-row allocation, and the server is the long-running,
 // concurrent-query process where that matters most.
@@ -227,13 +233,23 @@ static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
 /// The default of 2 MiB is enough for that limit in a release build; this leaves a margin.
 const THREAD_STACK: usize = 8 << 20;
 
-fn main() -> Result<(), Box<dyn std::error::Error>> {
+fn main() -> std::process::ExitCode {
     sparq_engine::set_worker_stack_size(THREAD_STACK);
-    tokio::runtime::Builder::new_multi_thread()
+    let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .thread_stack_size(THREAD_STACK)
-        .build()?
-        .block_on(run())
+        .build();
+    let result = match runtime {
+        Ok(runtime) => runtime.block_on(run()),
+        Err(e) => Err(e.into()),
+    };
+    match result {
+        Ok(()) => std::process::ExitCode::SUCCESS,
+        Err(e) => {
+            eprintln!("Error: {e}");
+            std::process::ExitCode::FAILURE
+        }
+    }
 }
 
 async fn run() -> Result<(), Box<dyn std::error::Error>> {
@@ -243,7 +259,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     // (unhealthy). It must short-circuit BEFORE any env/config/data-load work — it never binds a
     // listener, it only connects to an already-running server. Scanned directly off argv (not the
     // main flag loop below) so the probe path stays self-contained.
-    if let Some(probe) = parse_health_probe(std::env::args().skip(1))? {
+    if let Some(probe) = parse_health_probe(Args::new(std::env::args_os().skip(1))?)? {
         return match sparq_server::health_probe::run_probe(&probe).await {
             Ok(()) => Ok(()),
             Err(e) => {
@@ -265,23 +281,22 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     let mut tls_cert: Option<PathBuf> = None;
     #[cfg(any(feature = "http2", feature = "http3"))]
     let mut tls_key: Option<PathBuf> = None;
-    let mut format = "turtle".to_string();
+    let mut format: Option<String> = None;
     let mut data_file: Option<String> = None;
-    // Env first, flags override. sq-4w18: a malformed SPARQ_SERVICE_ALLOW
-    // surfaces here as a clean config error (the `?` turns the String into the boxed
-    // error main returns -> a one-line message to stderr + non-zero exit), not a panic.
+    // Env first, flags override.
     let mut config = ServerConfig::from_env()?;
     #[cfg(feature = "explain-json")]
     let (mut slow_query_ms, mut slow_query_ring) = (
-        env_number("SPARQ_SLOW_QUERY_MS").unwrap_or(0),
-        env_number("SPARQ_SLOW_QUERY_RING").unwrap_or(32),
+        sparq_server::http::env_parse("SPARQ_SLOW_QUERY_MS")?.unwrap_or(0),
+        sparq_server::http::env_parse("SPARQ_SLOW_QUERY_RING")?.unwrap_or(32),
     );
     #[cfg(feature = "access-audit")]
-    let mut audit_graphs = std::env::var("SPARQ_ACCESS_AUDIT_GRAPHS").is_ok_and(|v| {
-        matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on")
-    });
+    let mut audit_graphs = sparq_server::http::env_switch("SPARQ_ACCESS_AUDIT_GRAPHS")?
+        .unwrap_or(false);
     #[cfg(feature = "shacl")]
-    let mut shacl_shapes_path = std::env::var_os("SPARQ_SHACL_SHAPES").map(std::path::PathBuf::from);
+    let mut shacl_shapes_path = std::env::var_os("SPARQ_SHACL_SHAPES")
+        .filter(|path| !path.is_empty())
+        .map(std::path::PathBuf::from);
     // sq-4w18: collect SERVICE egress allowlist entries from the CLI; they
     // are UNIONed with the SPARQ_SERVICE_ALLOW env baseline (already in `config`) + an
     // optional --service-allow-file, after the arg loop. An allowlist is additive, so
@@ -299,8 +314,8 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     let mut cors_allow_cli: Vec<String> = Vec::new();
     let mut cors_allow_file: Option<String> = None;
 
-    let mut args = std::env::args().skip(1);
-    while let Some(arg) = args.next() {
+    let mut args = Args::new(std::env::args_os().skip(1))?;
+    while let Some(arg) = args.next_option()? {
         match arg.as_str() {
             "--addr" => addr = args.next().ok_or("--addr requires a value")?,
             #[cfg(feature = "http3")]
@@ -324,7 +339,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                     args.next().ok_or("--tls-key requires a file path")?,
                 ));
             }
-            "--format" => format = args.next().ok_or("--format requires a value")?,
+            "--format" => format = Some(args.next().ok_or("--format requires a value")?),
             "--query-timeout" => {
                 let secs: u64 = parse_flag(&mut args, "--query-timeout")?;
                 config.query_timeout = (secs > 0).then(|| Duration::from_secs(secs));
@@ -587,8 +602,11 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
             "--templates" => config.templates = true,
             #[cfg(feature = "templates")]
             "--templates-file" => {
-                let v: String = parse_flag(&mut args, "--templates-file")?;
-                config.templates_file = (!v.is_empty()).then(|| std::path::PathBuf::from(v));
+                let path = args.next().ok_or("--templates-file requires a file path")?;
+                if path.is_empty() {
+                    return Err("--templates-file must not be empty".into());
+                }
+                config.templates_file = Some(std::path::PathBuf::from(path));
             }
             // sq-snopa.6 (issue #992 FR-4): OPT-IN Solid WAC/ACP HTTP authorization
             // surface — POST /authz/decide, /authz/wac-allow, /authz/query, a thin HTTP shell over
@@ -714,7 +732,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                 };
                 // sq-o5bi / sq-ft7u: surface the OPT-IN restore flags (feature backup).
                 let backup = if cfg!(feature = "backup") {
-                    " [--restore FILE] [--restore-persist]"
+                    " [--restore FILE] [--restore-delta FILE]... [--restore-persist]"
                 } else {
                     ""
                 };
@@ -724,23 +742,43 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                 } else {
                     ""
                 };
+                let audit_log = if cfg!(feature = "audit-log") {
+                    " [--audit-log]"
+                } else {
+                    ""
+                };
+                let federation = if cfg!(feature = "federation-descriptors") {
+                    " [--federation-descriptors]"
+                } else {
+                    ""
+                };
+                let tpf = if cfg!(feature = "tpf") { " [--tpf]" } else { "" };
+                let solid_authz = if cfg!(feature = "solid-authz") {
+                    " [--solid-authz]"
+                } else {
+                    ""
+                };
                 // sq-oprna.3: these flags exist only in an `http3` build.
                 let http3 = if cfg!(feature = "http3") {
                     " [--http3 [--http3-addr HOST:PORT] --tls-cert FILE --tls-key FILE]"
                 } else {
                     ""
                 };
-                eprintln!(
+                println!(
                     "usage: sparq-server [--addr HOST:PORT] [--allow-remote] [--persist DIR] \
                      [--auth-token TOKEN] [--auth-token-read] [--format FMT] \
-                     [--query-timeout SECS] [--update-where-timeout SECS] [--no-adaptive-commit] [--header-read-timeout SECS] \
+                     [--query-timeout SECS] [--update-where-timeout SECS] [--no-adaptive-commit] [--header-read-timeout SECS] [--body-read-timeout SECS] \
                      [--max-body-bytes N] [--max-concurrent N] [--max-stale-streams N] [--stale-stream-timeout SECS] \
                      [--max-results N] [--max-query-rows N] [--max-query-bytes N] [--max-decompress-ratio N] \
                      [--max-subscriptions N] \
-                     [--max-subscriptions-per-conn N]{time_travel}{service}{jsonld}{facets}{complete}{brtpf}{shacl}{n3_patch}{terse}{templates}{backup}{change_stream} \
+                     [--max-subscriptions-per-conn N]{time_travel}{service}{jsonld}{facets}{complete}{federation}{tpf}{brtpf}{shacl}{n3_patch}{terse}{templates}{backup}{change_stream}{solid_authz} \
                      [--cors-allow-origin ORIGIN]... [--cors-allow-origin-file PATH] [--verbose] \
-                     [--log-full-requests]{slow_query}{access_audit}{http3} [DATA_FILE]\n  \
-                     or: sparq-server --health-probe [--health-probe-addr HOST:PORT]\n\n  \
+                     [--log-full-requests]{slow_query}{audit_log}{access_audit}{http3} [DATA_FILE]\n  \
+                     or: sparq-server --health-probe [--health-probe-addr HOST:PORT]\n  \
+                     or: sparq-server --version\n\n  \
+                     An option takes its value as --option VALUE or --option=VALUE. FMT is \
+                     turtle, ntriples, nquads, trig, jsonld or rdfxml; without --format the \
+                     extension of DATA_FILE decides.\n\n  \
                      HEALTH-PROBE: --health-probe (the container HEALTHCHECK) connects to an \
                      already-running server's /health on 127.0.0.1:3030 (override with \
                      --health-probe-addr or SPARQ_HEALTH_PROBE_ADDR) and exits 0 (healthy) / \
@@ -770,7 +808,8 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                      rehydrates the store from a backup artifact on start. Without --persist it is \
                      in-memory only. With --persist DIR, ADD --restore-persist (env \
                      SPARQ_RESTORE_PERSIST=1) to write the restore THROUGH to the durable dir \
-                     crash-safely so it survives a restart; without it the --restore/--persist \
+                     crash-safely so it survives a restart (every start does it again, so take the \
+                     options out after the first one); without it the --restore/--persist \
                      combination is refused. The online route POST /admin/restore mirrors this: \
                      on a --persist server it needs ?persist=true (else 409).\n  \
                      CHANGE-STREAM (the `change-stream` build feature): --change-stream DIR (env \
@@ -797,13 +836,44 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                 );
                 return Ok(());
             }
-            other => data_file = Some(other.to_string()),
+            "-V" | "--version" => {
+                println!("sparq-server {}", env!("CARGO_PKG_VERSION"));
+                return Ok(());
+            }
+            "--health-probe-addr" => return Err("--health-probe-addr needs --health-probe".into()),
+            _ => data_file = Some(args::data_file(arg, data_file.as_deref())?),
         }
     }
 
     #[cfg(feature = "access-audit")]
     if audit_graphs && config.access_audit.is_none() {
         return Err("--access-audit-graphs needs a target: set --access-audit too".into());
+    }
+
+    // Also when nothing is loaded: the format is wrong either way.
+    if let Some(Err(e)) = format.as_deref().map(|format| Graph::load_str("", format)) {
+        if e.starts_with("unknown RDF format") {
+            return Err(format!("--format: {e}").into());
+        }
+    }
+    if config.auth_token_read && config.auth_token.is_none() {
+        return Err("--auth-token-read needs a token: set --auth-token too".into());
+    }
+    #[cfg(feature = "templates")]
+    if config.templates_file.is_some() && !config.templates {
+        eprintln!("warning: --templates-file has no effect without --templates");
+    }
+    #[cfg(feature = "shacl")]
+    if shacl_shapes_path.is_some() && !config.shacl_guard {
+        eprintln!("warning: --shacl-shapes has no effect without --shacl-guard");
+    }
+    #[cfg(feature = "access-audit")]
+    if config.audit_webid_header.is_some() && config.access_audit.is_none() {
+        eprintln!("warning: --audit-webid-header has no effect without --access-audit");
+    }
+    #[cfg(feature = "http3")]
+    if http3_addr.is_some() && !http3 {
+        eprintln!("warning: --http3-addr has no effect without --http3");
     }
 
     // sq-oprna.6: TCP TLS is selected by a complete credential pair. Reject a lone
@@ -894,6 +964,66 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
             .init();
     }
 
+    // sq-zcby: surface the auth posture at startup. A write-only token (no
+    // --auth-token-read) leaves reads OPEN — warn so the operator is not surprised; a fully
+    // gated surface is reported too. No token = silent (the bind posture already warns on a
+    // non-loopback bind without auth).
+    let auth = AuthPosture::from_config(&config);
+    match auth {
+        AuthPosture::None => {}
+        AuthPosture::WriteOnly => eprintln!(
+            "auth: --auth-token set — WRITES require 'Authorization: Bearer <token>'; READS \
+             remain OPEN (add --auth-token-read to gate reads too). The /subscriptions \
+             WebSocket and /subscriptions/sse stream are read surfaces and are NOT gated \
+             without --auth-token-read."
+        ),
+        // sq-cxk5: with --auth-token-read the subscription read surfaces (the
+        // /subscriptions WebSocket and the /subscriptions/sse stream) are gated by the read
+        // token too — no longer an open read bypass.
+        AuthPosture::ReadAndWrite => eprintln!(
+            "auth: --auth-token + --auth-token-read set — the whole surface (reads AND writes), \
+             including the /subscriptions WebSocket and /subscriptions/sse stream, requires the \
+             Bearer token. WS browser clients pass it as a 'Sec-WebSocket-Protocol: bearer.<token>' \
+             subprotocol (no 'Authorization' header on a WS handshake); deliver the token over TLS."
+        ),
+    }
+
+    let addr: SocketAddr = addr
+        .parse()
+        .map_err(|_| format!("--addr: '{addr}' is not an IP address with a port, such as 127.0.0.1:3030"))?;
+    #[cfg(feature = "http3")]
+    let http3_addr = if http3 {
+        Some(match http3_addr {
+            Some(value) => value
+                .parse::<SocketAddr>()
+                .map_err(|e| format!("--http3-addr: invalid HOST:PORT '{value}': {e}"))?,
+            None => addr,
+        })
+    } else {
+        None
+    };
+    // sq-o4qf / sq-zcby: enforce the bind posture BEFORE binding. A non-loopback
+    // address is refused unless explicitly opted into (--allow-remote / SPARQ_ALLOW_REMOTE)
+    // OR the whole surface is authenticated (--auth-token AND --auth-token-read). A
+    // write-token alone still leaves reads open, so it still requires --allow-remote.
+    match bind_posture(&addr, config.allow_remote, auth) {
+        BindPosture::Loopback => {}
+        BindPosture::RemoteAllowed { warning } => eprintln!("{warning}"),
+        BindPosture::RemoteRefused { message } => return Err(message.into()),
+    }
+    // sq-oprna.3: the independently configured UDP listener obeys the same
+    // loopback/auth/--allow-remote exposure policy as the TCP listener.
+    #[cfg(feature = "http3")]
+    if let Some(http3_addr) = http3_addr {
+        match bind_posture(&http3_addr, config.allow_remote, auth) {
+            BindPosture::Loopback => {}
+            BindPosture::RemoteAllowed { warning } => eprintln!("HTTP/3: {warning}"),
+            BindPosture::RemoteRefused { message } => {
+                return Err(format!("HTTP/3: {message}").into());
+            }
+        }
+    }
+
     // sq-7cxr: when --persist points at a directory that ALREADY holds a store,
     // the on-disk index is the source of truth and the DATA_FILE seed is ignored — so don't
     // even read it (loading a large file only to discard it is wasteful and surprising). The
@@ -915,8 +1045,9 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
             Graph::load_str("", "turtle").map_err(|e| format!("init: {e}"))?
         }
         (Some(path), false) => {
+            let format = format.as_deref().unwrap_or_else(|| args::format_of(path));
             eprintln!("loading {path} ({format}) ...");
-            Graph::load_file(path, &format).map_err(|e| format!("failed to load {path}: {e}"))?
+            Graph::load_file(path, format).map_err(|e| format!("failed to load {path}: {e}"))?
         }
         (None, false) => {
             eprintln!("no data file given — starting with an empty default graph");
@@ -965,7 +1096,8 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
             Graph::restore_into_durable(dir, fresh)
                 .map_err(|e| format!("--restore-persist: durable restore into {} failed: {e}", dir.display()))?;
             eprintln!(
-                "restored durable store from artifact taken at generation {} ({} triples) — survives restart",
+                "restored durable store from artifact taken at generation {} ({} triples) — survives restart; \
+                 a start without --restore and --restore-persist keeps what is written from now on",
                 meta.generation, meta.triples
             );
             // `try_with_config` opens the now-restored durable dir; the seed graph is ignored.
@@ -1023,7 +1155,10 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
             graph
         }
     };
-    eprintln!("loaded {} triples", graph.len());
+    // The graph of a durable store is opened later.
+    if !persist_has_store {
+        eprintln!("loaded {} triples", graph.len());
+    }
     eprintln!(
         "guards: query-timeout={} update-where-timeout={} header-read-timeout={} body-read-timeout={} max-body-bytes={} max-concurrent={} max-stale-streams={} stale-stream-timeout={} max-results={} \
          max-query-rows={} max-query-bytes={} max-decompress-ratio={}x max-subscriptions={} \
@@ -1143,64 +1278,6 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         config.time_travel_max_age.map_or("off".into(), |t| format!("{}s", t.as_secs())),
     );
 
-    // sq-zcby: surface the auth posture at startup. A write-only token (no
-    // --auth-token-read) leaves reads OPEN — warn so the operator is not surprised; a fully
-    // gated surface is reported too. No token = silent (the bind posture already warns on a
-    // non-loopback bind without auth).
-    let auth = AuthPosture::from_config(&config);
-    match auth {
-        AuthPosture::None => {}
-        AuthPosture::WriteOnly => eprintln!(
-            "auth: --auth-token set — WRITES require 'Authorization: Bearer <token>'; READS \
-             remain OPEN (add --auth-token-read to gate reads too). The /subscriptions \
-             WebSocket and /subscriptions/sse stream are read surfaces and are NOT gated \
-             without --auth-token-read."
-        ),
-        // sq-cxk5: with --auth-token-read the subscription read surfaces (the
-        // /subscriptions WebSocket and the /subscriptions/sse stream) are gated by the read
-        // token too — no longer an open read bypass.
-        AuthPosture::ReadAndWrite => eprintln!(
-            "auth: --auth-token + --auth-token-read set — the whole surface (reads AND writes), \
-             including the /subscriptions WebSocket and /subscriptions/sse stream, requires the \
-             Bearer token. WS browser clients pass it as a 'Sec-WebSocket-Protocol: bearer.<token>' \
-             subprotocol (no 'Authorization' header on a WS handshake); deliver the token over TLS."
-        ),
-    }
-
-    let addr: SocketAddr = addr.parse()?;
-    #[cfg(feature = "http3")]
-    let http3_addr = if http3 {
-        Some(match http3_addr {
-            Some(value) => value
-                .parse::<SocketAddr>()
-                .map_err(|e| format!("--http3-addr: invalid HOST:PORT '{value}': {e}"))?,
-            None => addr,
-        })
-    } else {
-        None
-    };
-    // sq-o4qf / sq-zcby: enforce the bind posture BEFORE binding. A non-loopback
-    // address is refused unless explicitly opted into (--allow-remote / SPARQ_ALLOW_REMOTE)
-    // OR the whole surface is authenticated (--auth-token AND --auth-token-read). A
-    // write-token alone still leaves reads open, so it still requires --allow-remote.
-    match bind_posture(&addr, config.allow_remote, auth) {
-        BindPosture::Loopback => {}
-        BindPosture::RemoteAllowed { warning } => eprintln!("{warning}"),
-        BindPosture::RemoteRefused { message } => return Err(message.into()),
-    }
-    // sq-oprna.3: the independently configured UDP listener obeys the same
-    // loopback/auth/--allow-remote exposure policy as the TCP listener.
-    #[cfg(feature = "http3")]
-    if let Some(http3_addr) = http3_addr {
-        match bind_posture(&http3_addr, config.allow_remote, auth) {
-            BindPosture::Loopback => {}
-            BindPosture::RemoteAllowed { warning } => eprintln!("HTTP/3: {warning}"),
-            BindPosture::RemoteRefused { message } => {
-                return Err(format!("HTTP/3: {message}").into());
-            }
-        }
-    }
-
     // sq-2gqr / sq-lodb: capture the connection-layer slow-client deadlines BEFORE
     // `config` is moved into `AppState` — `sparq_server::serve` (not `axum::serve`) installs the
     // header-read deadline (slow-loris HEADER guard, sq-2gqr) and the body read/idle deadline
@@ -1230,7 +1307,10 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         _ => unreachable!("the credential-pair invariant was validated above"),
     };
 
-    let listener = tokio::net::TcpListener::bind(addr).await?;
+    let listener = tokio::net::TcpListener::bind(addr)
+        .await
+        .map_err(|e| format!("cannot listen on {addr}: {e}"))?;
+    let addr = listener.local_addr()?;
     #[cfg(not(feature = "http2"))]
     eprintln!("sparq-server listening on http://{addr}  (SPARQL endpoint: /sparql, subscriptions: ws://{addr}/subscriptions)");
     #[cfg(feature = "http2")]
@@ -1459,12 +1539,11 @@ async fn wait_for_shutdown(mut shutdown: tokio::sync::watch::Receiver<bool>) {
 /// Address precedence: `--health-probe-addr HOST:PORT` (highest) > `SPARQ_HEALTH_PROBE_ADDR`
 /// env > the [`health_probe::DEFAULT_PROBE_ADDR`] loopback default. Kept separate from the main
 /// flag loop so the probe path never touches data-loading / bind / config.
-fn parse_health_probe(args: impl Iterator<Item = String>) -> Result<Option<String>, String> {
+fn parse_health_probe(mut args: Args) -> Result<Option<String>, String> {
     use sparq_server::health_probe::DEFAULT_PROBE_ADDR;
     let mut requested = false;
     let mut addr_override: Option<String> = None;
-    let mut args = args;
-    while let Some(arg) = args.next() {
+    while let Some(arg) = args.next_option()? {
         match arg.as_str() {
             "--health-probe" => requested = true,
             "--health-probe-addr" => {
@@ -1476,7 +1555,7 @@ fn parse_health_probe(args: impl Iterator<Item = String>) -> Result<Option<Strin
                 }
                 addr_override = Some(v);
             }
-            _ => {}
+            _ => args.skip_value(),
         }
     }
     if !requested {
@@ -1487,13 +1566,6 @@ fn parse_health_probe(args: impl Iterator<Item = String>) -> Result<Option<Strin
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| DEFAULT_PROBE_ADDR.to_string());
     Ok(Some(addr))
-}
-
-/// The number in the environment variable `name`; an unset or malformed one is ignored, as in
-/// `ServerConfig::from_env`.
-#[cfg(feature = "explain-json")]
-fn env_number<T: std::str::FromStr>(name: &str) -> Option<T> {
-    std::env::var(name).ok()?.trim().parse().ok()
 }
 
 fn parse_flag<T: std::str::FromStr>(

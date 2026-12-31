@@ -29,6 +29,22 @@ is not on npm or PyPI. 0.2.1 is the first complete release with the changes list
   works when the index directory is a mount point. In Rust, `Graph::compact_named_slot`
   (sparq-core) and `EmbeddedSparqClient::compact_graph` (sparq-lws-core) fold the log of one
   named graph and leave the other graphs alone. (#7189)
+- **`sparq-server` checks its settings before it starts.** An unknown option, a second data
+  file, a number or a switch in a `SPARQ_*` variable that it can't read, and
+  `--auth-token-read` without a token now stop the start with a message. Until now they were
+  ignored. If a start is refused after an update, correct the setting or take it out. (#2874)
+
+### Added
+
+- `sparq-server` reads `--option=value`, has `--version`, and takes the format of its data
+  file from the extension when there is no `--format`. `--addr 127.0.0.1:0` works: the start
+  message names the port. (#2874)
+
+### Fixed
+
+- `sparq-server` no longer fails on very large values for a timeout or for the number of
+  requests at once. It refuses a change log, a template file or an audit file inside the
+  `--persist` directory, because a compaction or a restore deleted them there. (#2874)
 
 - **sparq-jsonld:** documents that name the same context by URL share the parsed and processed
   context, as long as the loader returns the same text. The loader is still asked for each
