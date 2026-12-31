@@ -145,6 +145,15 @@ path and aggregate categories therefore gets a
 fits it. The generator estimates the rows of each query and keeps its answer small enough
 for Jena's worker. It leaves out patterns that pair all rows of two groups.
 
+A third of the sequences of `update-fuzz` take the `WHERE` of their updates from the generator
+of [nested patterns](../crates/sparq-bench/src/fuzz/updates.rs), over data in several graphs.
+Their `DELETE` and `INSERT` templates use the variables of the pattern, also ones that a
+solution leaves unbound or binds to a literal where only a node may stand. SPARQL 1.1 Update
+removes the statements of all solutions before it adds any. Oxigraph 0.5 goes through the
+solutions one by one. For an update with both templates, Oxigraph therefore only finds the
+solutions, and the [harness](../crates/sparq-bench/src/update_fuzz/reference.rs) applies the
+templates to them. A test compares it with Oxigraph on updates with one template.
+
 SAMPLE and GROUP_CONCAT only see groups whose members are all equal, or a singleton
 group, or project the length, which is independent of member order.
 DESCRIBE is service-defined. A future difference in description policy would

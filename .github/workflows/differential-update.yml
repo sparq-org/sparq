@@ -128,7 +128,7 @@ jobs:
       # Build once, distinctly, so a compile error is reported separately from a
       # differential mismatch.
       - name: Build the differential fuzzer
-        run: cargo build -p sparq-bench --profile release-fast
+        run: cargo build -p sparq-bench --features value-join --profile release-fast
       - name: Compute the seed window
         id: window
         env:
@@ -185,7 +185,7 @@ jobs:
         run: |
           python3 scripts/ci_report_finding.py --log "$RUNNER_TEMP/update-fuzz-log.txt" \
             --title "UPDATE, sparq vs Oxigraph, shard $SHARD" \
-            --replay "cargo run -p sparq-bench --release -- update-fuzz --seed-start {seed} --seed-count {count}" \
+            --replay "cargo run -p sparq-bench --features value-join --release -- update-fuzz --seed-start {seed} --seed-count {count}" \
             --seed-start "$START" --count "$COUNT"
       - name: Upload the repro artifact (log + parsed seed/sequence)
         if: failure()

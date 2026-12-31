@@ -58,6 +58,13 @@
 //!     templates, and nested one level deep, plus the `<< s p o >>` reifier form
 //!     (which desugars to a fresh blank node + `rdf:reifies`).
 //!
+//! A third of the seeds have a sequence from `fuzz/updates.rs` instead (#8376). It starts with
+//! data in several graphs. The updates after it take their `WHERE` from the generator of nested
+//! patterns that the query comparison uses, and their templates use its variables. Oxigraph
+//! applies one solution after the other, although an update deletes first and inserts then. For
+//! an update with both templates, Oxigraph therefore only finds the solutions, and
+//! `update_fuzz/reference.rs` applies the templates.
+//!
 //! Graph EXISTENCE (an empty named graph created by `CREATE`) is invisible to a
 //! quad-level compare and remains out of scope.
 //!
@@ -155,6 +162,11 @@ use oxigraph::store::Store;
 use oxrdf::vocab::xsd;
 use oxrdf::{Literal, Quad, Term, Triple};
 use sparq_core::Graph;
+
+use crate::fuzz::updates::{self, DeleteInsert};
+
+mod reference;
+
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
@@ -604,6 +616,9 @@ struct Op {
     sparq: String,
     oxi: Option<String>,
     doc: Option<LoadDoc>,
+    /// The parts of an update from `fuzz/updates.rs`. If it deletes and inserts, the reference
+    /// is [`reference::apply`].
+    parts: Option<DeleteInsert>,
 }
 
 impl Op {
@@ -613,6 +628,7 @@ impl Op {
             oxi: Some(text.clone()),
             sparq: text,
             doc: None,
+            parts: None,
         }
     }
 }
@@ -636,6 +652,7 @@ fn gen_load(rng: &mut Rng, st: &mut GenState) -> Op {
             sparq: format!("LOAD SILENT <file://absent.nt>{}", into),
             oxi: None,
             doc: None,
+            parts: None,
         };
     }
     let name = format!("doc{}.nt", rng.below(3));
@@ -661,6 +678,7 @@ fn gen_load(rng: &mut Rng, st: &mut GenState) -> Op {
         sparq: format!("LOAD{} <file://{}>{}", silent, name, into),
         oxi: Some(format!("INSERT DATA {{{} }}", block)),
         doc: Some(LoadDoc { name, content }),
+        parts: None,
     }
 }
 
@@ -1188,7 +1206,16 @@ fn check_seed(
     allow: &UpdateDivergenceAllowlist,
 ) -> Result<SeedOutcome, String> {
     let mut rng = Rng::new(seed);
-    let ops = gen_sequence(&mut rng);
+    let ops = match updates::sequence(seed) {
+        Some(updates) => updates
+            .into_iter()
+            .map(|update| Op {
+                parts: update.parts,
+                ..Op::shared(update.text)
+            })
+            .collect(),
+        None => gen_sequence(&mut rng),
+    };
     let sandbox = if ops.iter().any(|o| o.sparq.starts_with("LOAD")) {
         Some(LoadSandbox::new()?)
     } else {
@@ -1252,11 +1279,12 @@ fn apply_sequence(
             .map_err(|e| fail(i, op, format!("sparq update (rebuild path) error: {}", e)))?;
         sparq_engine::update_in_place(&mut g_inplace, &op.sparq)
             .map_err(|e| fail(i, op, format!("sparq update_in_place error: {}", e)))?;
-        if let Some(oxi) = &op.oxi {
-            store
-                .update(oxi.as_str())
-                .map_err(|e| fail(i, op, format!("oxigraph update error: {}", e)))?;
-        }
+        let reference = match (&op.parts, &op.oxi) {
+            (Some(parts), _) if parts.has_both() => reference::apply(&store, parts),
+            (_, Some(update)) => reference::update(&store, update),
+            (_, None) => Ok(()),
+        };
+        reference.map_err(|e| fail(i, op, format!("oxigraph update error: {}", e)))?;
 
         if inject_divergence_at == Some(i) {
             use oxigraph::model::{GraphName, NamedNode, Quad};

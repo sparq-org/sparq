@@ -73,6 +73,49 @@ pub(super) fn query(rng: &mut Rng, category: &str) -> Option<String> {
     Some(patterns.head(&body, &scope))
 }
 
+/// The `WHERE` of an update over named graphs.
+pub(super) struct Where {
+    pub(super) body: String,
+    /// The variables that a solution can bind.
+    pub(super) vars: Vec<String>,
+    /// `FROM` and `FROM NAMED` clauses, or nothing.
+    pub(super) dataset: String,
+}
+
+pub(super) fn update_where(rng: &mut Rng, triples: u8) -> Where {
+    let mut patterns = Patterns {
+        rng,
+        triples,
+        fresh: 0,
+        graphs: true,
+        in_exists: false,
+        own_only: false,
+        any_graph: false,
+        start: false,
+    };
+    let number = patterns.rng.below(2 * patterns.operators());
+    let first = if number < patterns.operators() {
+        patterns.operator(number)
+    } else {
+        Element::Triples
+    };
+    let (body, scope) = patterns.group(2, Some(first));
+    let mut dataset = patterns.from();
+    if merges(&dataset) && body.contains("COUNT(") {
+        dataset.clear();
+    }
+    Where {
+        body,
+        vars: scope.vars().map(str::to_string).collect(),
+        dataset,
+    }
+}
+
+/// Whether the default graph is made of more than one graph.
+pub(super) fn merges(dataset: &str) -> bool {
+    dataset.matches("FROM ex:").count() > 1
+}
+
 struct Patterns<'a> {
     rng: &'a mut Rng,
     /// Triples that may still be written.
@@ -131,7 +174,7 @@ impl Patterns<'_> {
     fn head(&mut self, body: &str, scope: &Scope) -> String {
         let some = !scope.0.is_empty();
         let mut from = self.from();
-        let merge = from.matches("FROM ex:").count() > 1;
+        let merge = merges(&from);
         if merge && body.contains("COUNT(") {
             from.clear();
         }

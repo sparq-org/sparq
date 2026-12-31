@@ -22,7 +22,8 @@ Wrong sparq answers, unreviewed splits and oracle failures exit nonzero.
 See the [design record](../../research/differential-testing-value-level.md) for nightly coverage and replay.
 
 [`fuzz-replay`](../../bench/zk-bindings/engine-replay.md) retains raw storage observations.
-`update-fuzz` checks UPDATE sequences through both sparq update paths against Oxigraph.
+`update-fuzz` checks UPDATE sequences through both sparq update paths against Oxigraph. A third
+of them have the nested patterns of `fuzz` in their `WHERE`.
 See [AGENTS.md](../../AGENTS.md) for contributor guidance.
 
 ## License

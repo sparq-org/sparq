@@ -15,8 +15,19 @@ pub(super) fn dataset(turtle: String, query: &str, rng: &mut Rng) -> String {
     if !query.contains("GRAPH ") && !query.contains("FROM ") {
         return turtle;
     }
-    let mut graphs = [const { String::new() }; 4];
+    let (prefixes, statements): (Vec<_>, Vec<_>) =
+        turtle.lines().partition(|line| line.starts_with("@prefix"));
     let mut trig = String::new();
+    for line in prefixes {
+        trig.push_str(line);
+        trig.push('\n');
+    }
+    trig + &divide(&statements.join("\n"), rng)
+}
+
+/// Statements outside of `GRAPH` and three `GRAPH` blocks, as in TriG and in `INSERT DATA`.
+pub(super) fn divide(statements: &str, rng: &mut Rng) -> String {
+    let mut graphs = [const { String::new() }; 4];
     // Graph names are nodes of the data as well, so a query can join them.
     let mut links = String::new();
     for _ in 0..6 + rng.below(7) {
@@ -24,12 +35,7 @@ pub(super) fn dataset(turtle: String, query: &str, rng: &mut Rng) -> String {
         let (subject, graph) = (rng.below(4), rng.below(4));
         links.push_str(&format!("ex:{node}{subject} ex:in ex:g{graph} .\n"));
     }
-    for line in turtle.lines().chain(links.lines()) {
-        if line.starts_with("@prefix") {
-            trig.push_str(line);
-            trig.push('\n');
-            continue;
-        }
+    for line in statements.lines().chain(links.lines()) {
         // Most statements are in several graphs, so a merge has duplicates to remove.
         let certain = rng.below(4) as usize;
         for (i, graph) in graphs.iter_mut().enumerate() {
@@ -39,12 +45,11 @@ pub(super) fn dataset(turtle: String, query: &str, rng: &mut Rng) -> String {
             }
         }
     }
-    let [default, named @ ..] = graphs;
-    trig.push_str(&default);
+    let [mut divided, named @ ..] = graphs;
     for (name, statements) in NAMES.iter().zip(named) {
-        trig.push_str(&format!("GRAPH {name} {{\n{statements}}}\n"));
+        divided.push_str(&format!("GRAPH {name} {{\n{statements}}}\n"));
     }
-    trig
+    divided
 }
 
 /// Whether `dataset` divided the document. A line break inside a string is written `\n`.

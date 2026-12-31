@@ -17,6 +17,7 @@ mod review;
 mod run;
 mod summary;
 mod triage;
+pub(crate) mod updates;
 
 use sparq_difftest::answer::{Answer, Table};
 

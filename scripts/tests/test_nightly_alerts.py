@@ -1092,7 +1092,7 @@ class Wiring(unittest.TestCase):
             ("differential", {"MODE": "", "CATEGORY": "path"},
              "cargo run -p sparq-bench --features value-join --release -- fuzz 42 1 path"),
             ("differential-update", {},
-             "cargo run -p sparq-bench --release -- update-fuzz --seed-start 42 --seed-count 1"),
+             "cargo run -p sparq-bench --features value-join --release -- update-fuzz --seed-start 42 --seed-count 1"),
             ("metamorph", {}, "cargo run -p sparq-metamorph --bin metamorph-driver -- 42 1"),
         ):
             [step] = [s for s in WORKFLOWS[f"{name}.yml"]["jobs"][name]["steps"]
