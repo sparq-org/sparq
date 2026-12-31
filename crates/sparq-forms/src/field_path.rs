@@ -129,3 +129,62 @@ impl PathParser<'_> {
         Some(items)
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn predicate(name: &str) -> Path {
+        Path::Predicate(format!("http://example.org/{name}"))
+    }
+
+    /// Each kind of path around `inner`.
+    fn around(inner: &Path) -> Vec<Path> {
+        let boxed = || Box::new(inner.clone());
+        vec![
+            Path::Inverse(boxed()),
+            Path::ZeroOrMore(boxed()),
+            Path::OneOrMore(boxed()),
+            Path::ZeroOrOne(boxed()),
+            Path::Sequence(vec![inner.clone(), predicate("q")]),
+            Path::Alternative(vec![predicate("q"), inner.clone(), predicate("r")]),
+        ]
+    }
+
+    /// Reads `path` back from both of its renderings.
+    fn read(path: &Path) -> [Option<Path>; 2] {
+        let (sparql, turtle) = (path.to_sparql_property_path().unwrap(), path.to_turtle());
+        let mut parsers = [&sparql, &turtle].map(|rest| PathParser { rest, depth: 0 });
+        let read = [parsers[0].sparql(), parsers[1].turtle()];
+        for (parser, read) in parsers.iter().zip(&read) {
+            assert!(read.is_none() || (parser.rest, parser.depth) == ("", 0));
+        }
+        read
+    }
+
+    #[test]
+    fn a_path_is_read_as_it_is_written() {
+        let mut paths = around(&predicate("p"));
+        paths.extend(paths.clone().iter().flat_map(around));
+        paths.push(predicate("p"));
+        for path in &paths {
+            assert_eq!(read(path), [Some(path.clone()), Some(path.clone())]);
+            assert_eq!(parse_field_path(&render_path(path)).as_ref(), Some(path));
+        }
+        // An empty list has no SPARQL form.
+        let empty = Path::Inverse(Box::new(Path::Sequence(Vec::new())));
+        assert_eq!(parse_field_path(&render_path(&empty)), Some(empty));
+    }
+
+    /// Only nesting counts against the limit, not the number of steps.
+    #[test]
+    fn a_long_path_is_read_and_a_deep_one_is_not() {
+        let max = sparq_shacl::path::MAX_DEPTH;
+        let nested =
+            |depth| (0..depth).fold(predicate("p"), |path, _| Path::Inverse(Box::new(path)));
+        let long = Path::Sequence(vec![nested(1); max + 10]);
+        for (path, expected) in [(long, true), (nested(max), true), (nested(max + 1), false)] {
+            assert_eq!(read(&path).map(|read| read.is_some()), [expected; 2]);
+        }
+    }
+}

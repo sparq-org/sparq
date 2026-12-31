@@ -633,6 +633,8 @@ mod tests {
             ("many", "string", "integer", None),
             ("300", "string", "byte", None),
             ("Yes", "string", "boolean", Some("true")),
+            ("no", "string", "boolean", Some("false")),
+            ("FALSE", "string", "boolean", Some("false")),
             ("maybe", "string", "boolean", None),
             (
                 "2026-01-02T03:04:05Z",
@@ -654,6 +656,47 @@ mod tests {
             .unwrap()
             .into();
         assert_eq!(cast_to(tagged, "string"), Some(literal("hi", "string")));
+        let iri: Term = NamedNode::new_unchecked("urn:x").into();
+        assert_eq!(
+            cast_to(iri.clone(), "anyURI"),
+            Some(literal("urn:x", "anyURI"))
+        );
+        assert_eq!(cast_to(iri, "string"), None);
+        for language in ["langString", "dirLangString"] {
+            let datatype = format!("http://www.w3.org/1999/02/22-rdf-syntax-ns#{language}");
+            assert_eq!(cast(&literal("hi", "string"), &datatype), None);
+        }
+    }
+
+    #[test]
+    fn a_value_changes_its_kind_only_to_one_that_is_allowed() {
+        let iri: Term = NamedNode::new_unchecked("urn:x").into();
+        let convert = |value: &Term, kinds: &[&str]| {
+            let kinds: Vec<_> = kinds.iter().map(|kind| sh(kind)).collect();
+            convert_kind(value, &kinds)
+        };
+        for kind in ["IRI", "BlankNodeOrIRI", "IRIOrLiteral"] {
+            assert_eq!(
+                convert(&literal(" urn:x ", "string"), &[kind]),
+                Some(iri.clone()),
+                "{kind}"
+            );
+            assert_eq!(
+                convert(&literal("no iri", "string"), &[kind]),
+                None,
+                "{kind}"
+            );
+            assert_eq!(convert(&iri, &[kind]), None, "{kind}");
+        }
+        assert_eq!(
+            convert(&literal("urn:x", "string"), &["BlankNode", "Literal"]),
+            None
+        );
+        assert_eq!(
+            convert(&iri, &["BlankNode", "Literal"]),
+            Some(literal("urn:x", "anyURI"))
+        );
+        assert_eq!(convert(&iri, &["BlankNode"]), None);
     }
 
     #[test]
@@ -668,6 +711,20 @@ mod tests {
         assert!(closest(&literal("x", "string"), &[]).is_empty());
         assert_eq!(edit_distance(&['a', 'b'], &['b']), 1);
         assert_eq!(edit_distance(&[], &['b']), 1);
+        for (a, b, distance) in [
+            ("kitten", "sitting", 3),
+            ("saturday", "sunday", 3),
+            ("abc", "", 3),
+            ("abc", "xabcy", 2),
+            ("abc", "cab", 2),
+            ("same", "same", 0),
+        ] {
+            let [a, b]: [Vec<char>; 2] = [a, b].map(|text| text.chars().collect());
+            assert_eq!(
+                (edit_distance(&a, &b), edit_distance(&b, &a)),
+                (distance, distance)
+            );
+        }
     }
 
     #[test]

@@ -1014,3 +1014,167 @@ fn only_an_explicit_false_unlocks_a_computed_field() {
     assert!(writable.editable);
     assert_eq!(writable.constraints.single_line, Some(true));
 }
+
+/// Each statement in the data has a reifier that says something, which has one again.
+#[test]
+fn annotations_nest_up_to_the_maximum_depth() {
+    let data = graph(
+        r#"ex:alice a ex:Person ; ex:friend ex:bob .
+        ex:r1 rdf:reifies <<( ex:alice ex:friend ex:bob )>> ; ex:source "1" .
+        ex:r2 rdf:reifies <<( ex:r1 ex:source "1" )>> ; ex:source "2" .
+        ex:r3 rdf:reifies <<( ex:r2 ex:source "2" )>> ; ex:source "3" .
+        ex:r4 rdf:reifies <<( ex:r3 ex:source "3" )>> ; ex:source "4" ."#,
+    );
+    for max_depth in [0, 1, 2, 3] {
+        let options = FormOptions {
+            max_depth,
+            ..options()
+        };
+        let mut form = derive_form(&data, &graph(SHAPES), &node("alice"), &options);
+        let mut depth = 0;
+        let mut found = annotations(&mut form, "Friend");
+        while let Some(mut annotation) = found.pop() {
+            depth += 1;
+            assert_eq!(annotation.focus, iri(&format!("r{depth}")));
+            found = annotations(&mut annotation, "source");
+        }
+        assert_eq!(depth, max_depth);
+    }
+}
+
+/// The place of an annotation shows what it is about, so only that is left out.
+#[test]
+fn an_annotation_shows_all_else_that_it_says_about_statements() {
+    let data = graph(
+        r#"ex:alice a ex:Person ; ex:friend ex:bob .
+        ex:r rdf:reifies <<( ex:alice ex:friend ex:bob )>>, <<( ex:bob ex:friend ex:alice )>> ;
+            ex:cites <<( ex:alice ex:friend ex:bob )>> ."#,
+    );
+    let mut form = form(&data, &graph(SHAPES));
+    let annotation = &annotations(&mut form, "Friend")[0];
+    let shown: Vec<_> = annotation
+        .groups
+        .iter()
+        .flat_map(|group| &group.fields)
+        .map(|field| (field.label.as_str(), field.values.len()))
+        .collect();
+    assert_eq!(shown, [("cites", 1), ("reifies", 1)]);
+}
+
+#[test]
+fn a_new_value_can_have_any_class_of_a_list() {
+    let shapes = graph(
+        r#"ex:S a sh:NodeShape ; sh:targetClass ex:Person ;
+            sh:property [ sh:path ex:pet ; sh:name "Pet" ; sh:class ( ex:Cat ex:Otter ) ] ,
+                [ sh:path ex:both ; sh:name "Both" ; sh:class ( ex:Cat ex:Otter ), ex:Swimmer ] ."#,
+    );
+    let mut derived = form(&graph(HIERARCHY), &shapes);
+    for (label, expected) in [("Pet", &["Cat", "Otter"][..]), ("Both", &["Otter"])] {
+        let offered = field(&mut derived, label).instantiable.clone().unwrap();
+        let offered: Vec<_> = offered.classes.into_iter().map(|c| c.class).collect();
+        assert_eq!(
+            offered,
+            expected.iter().map(|class| iri(class)).collect::<Vec<_>>()
+        );
+    }
+}
+
+/// Without the data graph nobody can tell what else a reifier says.
+#[test]
+fn an_annotation_dropped_inside_a_part_needs_the_data_graph() {
+    let shapes = graph(
+        r#"ex:S a sh:NodeShape ; sh:targetClass ex:Person ;
+            sh:property [ sh:path ex:home ; sh:name "Home" ; sh:node ex:Home ] .
+        ex:Home a sh:NodeShape ; sh:property [ sh:path ex:city ; sh:name "City" ] ."#,
+    );
+    let data = graph(
+        r#"ex:alice a ex:Person ; ex:home ex:h . ex:h ex:city "Oslo" .
+        ex:r rdf:reifies <<( ex:h ex:city "Oslo" )>> ; ex:source "map" ."#,
+    );
+    let before = form(&data, &shapes);
+    assert_eq!(try_sparql_update(&before, &before), Ok(None));
+    let mut after = before.clone();
+    let home = field(&mut after, "Home").values[0].nested.as_deref_mut();
+    let city = &mut field(home.unwrap(), "City").values[0];
+    assert_eq!(city.annotations.len(), 1);
+    city.annotations.clear();
+    let refused = try_sparql_update(&before, &after).unwrap_err();
+    assert_eq!(refused.reason, RefusalReason::Annotation);
+}
+
+#[test]
+fn an_existing_unnamed_part_needs_the_data_graph() {
+    let shapes = graph(
+        r#"ex:S a sh:NodeShape ; sh:targetClass ex:Person ;
+            sh:property [ sh:path ex:home ; sh:name "Home" ; sh:node ex:Home ] .
+        ex:Home a sh:NodeShape ; sh:property [ sh:path ex:geo ; sh:name "Geo" ; sh:node ex:Geo ] .
+        ex:Geo a sh:NodeShape ; sh:property [ sh:path ex:lat ; sh:name "Lat" ] ."#,
+    );
+    let change = |data: &str, unnamed: bool| {
+        let before = form(&graph(data), &shapes);
+        let mut after = before.clone();
+        let home = field(&mut after, "Home").values[0].nested.as_deref_mut();
+        let geo = field(home.unwrap(), "Geo").values[0].nested.as_deref_mut();
+        set(geo.unwrap(), "Lat", &[text("60")]);
+        let result = try_sparql_update(&before, &after);
+        assert_eq!(
+            result.as_ref().err().map(|refusal| refusal.reason),
+            unnamed.then_some(RefusalReason::BlankNode)
+        );
+    };
+    change(
+        "ex:alice a ex:Person ; ex:home ex:h . ex:h ex:geo ex:g . ex:g ex:lat 59 .",
+        false,
+    );
+    change(
+        "ex:alice a ex:Person ; ex:home [ ex:geo ex:g ] . ex:g ex:lat 59 .",
+        false,
+    );
+    change(
+        "ex:alice a ex:Person ; ex:home ex:h . ex:h ex:geo [ ex:lat 59 ] .",
+        true,
+    );
+}
+
+/// Labels of unnamed nodes differ at each load. Results and repairs use those of the form.
+#[test]
+fn results_and_repairs_use_the_labels_that_the_form_shows() {
+    let shapes = graph(
+        r#"ex:S a sh:NodeShape ; sh:targetClass ex:Person ;
+            sh:property [ sh:path ex:home ; sh:name "Home" ; sh:node ex:Home ; sh:maxCount 1 ] .
+        ex:Home a sh:NodeShape ; sh:property [ sh:path ex:geo ; sh:name "Geo" ; sh:nodeKind sh:IRI ] ."#,
+    );
+    let data = graph(r#"ex:alice a ex:Person ; ex:home [ ex:geo [ ex:lat 1 ] ], [ ex:lat 2 ] ."#);
+    let derived = || {
+        derive_form_validated(
+            &data,
+            &shapes,
+            &ShapesModel::parse(&shapes),
+            &node("alice"),
+            &FormOptions::default(),
+            &WidgetRegistry::dash(),
+        )
+    };
+    let mut form = derived();
+    let homes = field(&mut form, "Home").clone();
+    let shown: Vec<_> = homes
+        .values
+        .iter()
+        .map(|value| value.term.clone())
+        .collect();
+    let removed = homes.validation[0].suggestions.iter();
+    let mut removed: Vec<_> = removed
+        .map(|s| s.changes.removed[0].object.clone())
+        .collect();
+    removed.sort();
+    let mut sorted = shown.clone();
+    sorted.sort();
+    assert_eq!(removed, sorted);
+    let mut nested = homes.values.into_iter().filter_map(|value| value.nested);
+    let geo = nested.find_map(|mut home| {
+        let geo = field(&mut home, "Geo").clone();
+        (!geo.values.is_empty()).then_some(geo)
+    });
+    let geo = geo.unwrap();
+    assert_eq!(geo.validation[0].value, Some(geo.values[0].term.clone()));
+}

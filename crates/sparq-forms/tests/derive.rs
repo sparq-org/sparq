@@ -512,3 +512,173 @@ fn an_iri_without_a_local_name_is_its_own_label() {
         ["http://example.org/age#", "http://example.org/vocab/name/"]
     );
 }
+
+#[test]
+fn every_constraint_a_field_can_have_is_described() {
+    let described = |constraints: &str| {
+        let field = one_field(constraints, "ex:x ex:p 1 .");
+        serde_json::to_value(field.constraints).unwrap()
+    };
+    let node = |local: &str| serde_json::json!({"kind": "iri", "value": format!("http://example.org/{local}")});
+    let integer = |value: &str| {
+        let datatype = "http://www.w3.org/2001/XMLSchema#integer";
+        serde_json::json!({"kind": "literal", "value": value, "datatype": datatype})
+    };
+    assert_eq!(
+        described(
+            "sh:minCount 1 ; sh:maxCount 9 ; sh:minLength 2 ; sh:maxLength 8 ;
+             sh:minInclusive 3 ; sh:maxInclusive 7 ; sh:minExclusive 4 ; sh:maxExclusive 6 ;
+             sh:pattern 'a' ; sh:flags 'i' ; sh:languageIn ( 'en' 'nl' ) ; sh:uniqueLang true"
+        ),
+        serde_json::json!({
+            "min_count": 1, "max_count": 9, "min_length": 2, "max_length": 8,
+            "min_inclusive": integer("3"), "max_inclusive": integer("7"),
+            "min_exclusive": integer("4"), "max_exclusive": integer("6"),
+            "pattern": "a", "pattern_flags": "i",
+            "language_in": ["en", "nl"], "unique_lang": true
+        })
+    );
+    assert_eq!(
+        described(
+            "sh:class ( ex:A ex:B ) ; sh:class ex:C ; sh:rootClass ex:R ; sh:singleLine true ;
+             sh:in ( ex:u ex:v ) ; sh:node ex:S ; sh:nodeKind sh:IRI"
+        ),
+        serde_json::json!({
+            "class": [node("A"), node("B"), node("C")], "root_class": node("R"),
+            "single_line": true, "in_values": [node("u"), node("v")], "node_shape": node("S"),
+            "node_kind": ["http://www.w3.org/ns/shacl#IRI"]
+        })
+    );
+    // Unions inside unions are described up to two levels.
+    let deep = "sh:or ( [ sh:minLength 1 ; sh:or ( [ sh:minLength 2 ; sh:or ( [ sh:minLength 3 ] ) ] ) ] )";
+    assert_eq!(
+        described(deep),
+        serde_json::json!({"or": [{"min_length": 1, "or": [{"min_length": 2}]}]})
+    );
+}
+
+#[test]
+fn a_shape_with_several_targets_applies_for_its_strongest_reason() {
+    let data = g("ex:alice a ex:Person ; ex:name 'Alice' .");
+    let reason = |shape: &str| {
+        let shapes = g(&format!("ex:Person a sh:NodeShape ; {shape} ."));
+        let choices =
+            applicable_shapes(&data, &shapes, &ShapesModel::parse(&shapes), &iri("alice"));
+        choices.iter().map(|choice| choice.via).collect::<Vec<_>>()
+    };
+    let class = "a <http://www.w3.org/2000/01/rdf-schema#Class>";
+    // One that does not match does not hide the next one.
+    assert_eq!(
+        reason("sh:targetNode ex:bob ; sh:targetClass ex:Person"),
+        [ShapeVia::TargetClass]
+    );
+    assert_eq!(
+        reason("sh:targetSubjectsOf ex:name"),
+        [ShapeVia::TargetSubjectsOf]
+    );
+    assert_eq!(
+        reason(&format!("sh:targetSubjectsOf ex:name ; {class}")),
+        [ShapeVia::TargetClass]
+    );
+    assert_eq!(
+        reason(&format!(
+            "sh:targetClass ex:Person ; sh:targetSubjectsOf ex:name ; {class}"
+        )),
+        [ShapeVia::TargetClass]
+    );
+}
+
+#[test]
+fn an_explicit_shape_is_listed_once_and_only_if_it_exists() {
+    let shapes = g(PERSON_SHAPES);
+    for (shape, via) in [
+        ("PersonShape", vec![ShapeVia::TargetClass]),
+        ("Missing", vec![ShapeVia::TargetClass]),
+    ] {
+        let opts = FormOptions {
+            shape: Some(iri(shape)),
+            ..FormOptions::default()
+        };
+        let form = derive_form(&g(ALICE), &shapes, &iri("alice"), &opts);
+        let listed: Vec<_> = form.shapes.iter().map(|choice| choice.via).collect();
+        assert_eq!(listed, via, "{shape}");
+        assert_eq!(form.shape.is_some(), shape == "PersonShape");
+    }
+}
+
+#[test]
+fn sub_forms_end_at_the_maximum_depth_and_where_the_data_repeats() {
+    let shapes = g("ex:S a sh:NodeShape ; sh:targetNode ex:n0 ;
+        sh:property [ sh:path ex:next ; sh:node ex:S ] .");
+    let depth = |data: &str, max_depth: usize| {
+        let opts = FormOptions {
+            max_depth,
+            ..FormOptions::default()
+        };
+        let form = derive_form(&g(data), &shapes, &iri("n0"), &opts);
+        let mut depth = 0;
+        let mut part = form.groups[0].fields[0].values[0].nested.clone();
+        while let Some(form) = part {
+            depth += 1;
+            part = form.groups[0].fields[0]
+                .values
+                .first()
+                .and_then(|value| value.nested.clone());
+        }
+        depth
+    };
+    let chain: String = (0..6)
+        .map(|i| format!("ex:n{i} ex:next ex:n{} . ", i + 1))
+        .collect();
+    for max_depth in [0, 1, 3] {
+        assert_eq!(depth(&chain, max_depth), max_depth);
+    }
+    assert_eq!(depth("ex:n0 ex:next ex:n1 . ex:n1 ex:next ex:n0 .", 9), 2);
+    // A literal is no part, whatever the shape says.
+    assert_eq!(depth("ex:n0 ex:next 'text' .", 3), 0);
+}
+
+#[test]
+fn an_inverse_field_is_named_after_its_predicate() {
+    let shapes = g("ex:S a sh:NodeShape ; sh:targetNode ex:x ;
+        sh:property [ sh:path [ sh:inversePath ex:owner ] ] .
+        ex:owner rdfs:label 'Owner' ; rdfs:comment 'Who has it' .");
+    let form = derive_form(
+        &g("ex:y ex:owner ex:x ."),
+        &shapes,
+        &iri("x"),
+        &FormOptions::default(),
+    );
+    let field = &form.groups[0].fields[0];
+    assert_eq!(
+        (field.label.as_str(), field.description.as_deref()),
+        ("Owner", Some("Who has it"))
+    );
+}
+
+/// Labels of unnamed nodes differ at each load, so none of them may reach a form.
+#[test]
+fn a_form_does_not_show_the_labels_of_unnamed_shapes_and_terms() {
+    let shapes = "ex:S a sh:NodeShape ; sh:targetNode ex:x ; sh:property [ sh:path ex:p ;
+        sh:node [ sh:property [ sh:path ex:q ] ] ; sh:class [ a ex:C ] ; sh:in ( [] ) ; sh:rootClass [] ;
+        sh:or ( [ sh:node [ sh:path ex:r ] ] ) ; sh:defaultValue [] ] .";
+    let derive = || {
+        derive_form(
+            &g("ex:x ex:p [ ex:q [] ] ."),
+            &g(shapes),
+            &iri("x"),
+            &FormOptions::default(),
+        )
+    };
+    let form = derive();
+    assert_eq!(form, derive());
+    let constraints = &form.groups[0].fields[0].constraints;
+    let branch = &constraints.or[0].node_shape;
+    let named = [&constraints.node_shape, branch].map(|shape| shape.clone().unwrap().value);
+    assert!(
+        named
+            .iter()
+            .all(|label| label.starts_with('b') && label.len() < 4),
+        "{named:?}"
+    );
+}

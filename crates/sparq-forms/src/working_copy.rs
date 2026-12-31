@@ -101,3 +101,25 @@ pub(crate) fn load(dataset: &Graph, graph: &NamedNode) -> Result<Changes, Refusa
     };
     Ok(Changes::new(read("Addition")?, read("Removal")?))
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A longer list is refused, never read in part: the rest of the draft would get lost.
+    #[test]
+    fn a_working_copy_with_too_many_changes_is_refused() {
+        let draft = NamedNode::new_unchecked("urn:draft");
+        let loaded = |changes: usize| {
+            let mut trig = format!("<urn:draft> {{ <urn:draft> a <{NAMESPACE}WorkingCopy> . ");
+            for i in 0..changes {
+                trig += &format!(
+                    "<urn:draft#{i}> a <{NAMESPACE}Addition> ; <{RDF_REIFIES}> <<( <urn:s> <urn:p> {i} )>> . "
+                );
+            }
+            load(&Graph::load_dataset(&(trig + "}"), "trig").unwrap(), &draft)
+        };
+        assert_eq!(loaded(MAX_CHANGES).unwrap().added.len(), MAX_CHANGES);
+        assert_eq!(loaded(MAX_CHANGES + 1).unwrap_err(), too_large());
+    }
+}

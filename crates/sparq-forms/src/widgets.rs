@@ -939,6 +939,307 @@ mod tests {
         assert_eq!(r.score_viewer("http://example.org/Nope", &ctx), None);
     }
 
+    /// Where a constraint, or the lack of one, changes the answer of an editor.
+    #[test]
+    fn editors_follow_every_constraint_they_look_at() {
+        use Suitability::{Manual, Score, Unsuitable};
+        let registry = WidgetRegistry::dash();
+        let class = || crate::description::TermRef::from_term(&iri("http://x/C"));
+        let datatypes = |list: &[&str]| Constraints {
+            datatype: list.iter().map(|datatype| datatype.to_string()).collect(),
+            ..c()
+        };
+        let kinds = |list: &[&str]| Constraints {
+            node_kind: list
+                .iter()
+                .map(|kind| format!("http://www.w3.org/ns/shacl#{kind}"))
+                .collect(),
+            ..c()
+        };
+        let line = |single: bool, constraints: Constraints| Constraints {
+            single_line: Some(single),
+            ..constraints
+        };
+        let of_class = || Constraints {
+            class: vec![class()],
+            ..c()
+        };
+        let in_list = || Constraints {
+            in_values: vec![class()],
+            ..c()
+        };
+        let part = || Constraints {
+            node_shape: Some(class()),
+            ..c()
+        };
+        let class_and_iri = || Constraints {
+            class: vec![class()],
+            ..kinds(&["IRI"])
+        };
+        let rtl = Term::from(Literal::new_directional_language_tagged_literal_unchecked(
+            "x",
+            "ar",
+            oxrdf::BaseDirection::Rtl,
+        ));
+        let integer = "http://www.w3.org/2001/XMLSchema#integer";
+        let (text, link, number) = (lit("x"), iri("http://x/a"), typed("1", integer));
+        for (row, editor, value, constraints, expected) in [
+            (
+                1,
+                "TextFieldEditor",
+                None,
+                datatypes(&[RDF_LANGSTRING]),
+                Unsuitable,
+            ),
+            (
+                2,
+                "TextFieldEditor",
+                None,
+                datatypes(&[RDF_DIR_LANGSTRING]),
+                Unsuitable,
+            ),
+            (
+                3,
+                "TextFieldEditor",
+                None,
+                datatypes(&[XSD_BOOLEAN]),
+                Unsuitable,
+            ),
+            (
+                4,
+                "TextFieldEditor",
+                None,
+                datatypes(&[RDF_HTML]),
+                Unsuitable,
+            ),
+            (
+                5,
+                "TextFieldEditor",
+                None,
+                datatypes(&[RDF_HTML, XSD_BOOLEAN, integer]),
+                Score(10),
+            ),
+            (6, "TextFieldEditor", None, datatypes(&[XSD_DATE]), Score(2)),
+            (
+                7,
+                "TextFieldEditor",
+                None,
+                datatypes(&[XSD_DATETIME]),
+                Score(2),
+            ),
+            (8, "TextFieldEditor", None, in_list(), Unsuitable),
+            (9, "TextFieldEditor", None, part(), Unsuitable),
+            (
+                10,
+                "TextFieldEditor",
+                None,
+                kinds(&["BlankNode"]),
+                Unsuitable,
+            ),
+            (11, "TextFieldEditor", None, kinds(&["IRI"]), Unsuitable),
+            (
+                12,
+                "TextFieldEditor",
+                None,
+                kinds(&["IRI", "Literal"]),
+                Score(2),
+            ),
+            (13, "TextFieldWithLangEditor", Some(&rtl), c(), Score(11)),
+            (
+                14,
+                "TextFieldWithLangEditor",
+                Some(&text),
+                datatypes(&[RDF_LANGSTRING, XSD_STRING]),
+                Score(11),
+            ),
+            (
+                15,
+                "TextFieldWithLangEditor",
+                Some(&number),
+                datatypes(&[RDF_LANGSTRING, XSD_STRING]),
+                Score(5),
+            ),
+            (
+                16,
+                "TextFieldWithLangEditor",
+                None,
+                datatypes(&[XSD_STRING]),
+                Unsuitable,
+            ),
+            (
+                17,
+                "TextFieldWithLangEditor",
+                None,
+                line(true, datatypes(&[RDF_LANGSTRING])),
+                Score(5),
+            ),
+            (
+                18,
+                "TextFieldWithLangEditor",
+                None,
+                line(true, c()),
+                Unsuitable,
+            ),
+            (
+                19,
+                "TextAreaEditor",
+                Some(&number),
+                datatypes(&[XSD_STRING]),
+                Unsuitable,
+            ),
+            (
+                20,
+                "TextAreaEditor",
+                Some(&number),
+                line(false, datatypes(&[XSD_STRING])),
+                Unsuitable,
+            ),
+            (21, "TextAreaEditor", None, line(false, c()), Unsuitable),
+            (
+                22,
+                "TextAreaEditor",
+                None,
+                datatypes(&[RDF_HTML]),
+                Unsuitable,
+            ),
+            (
+                23,
+                "TextAreaEditor",
+                None,
+                datatypes(&[integer]),
+                Unsuitable,
+            ),
+            (
+                24,
+                "TextAreaWithLangEditor",
+                None,
+                line(false, datatypes(&[RDF_LANGSTRING])),
+                Score(5),
+            ),
+            (
+                25,
+                "TextAreaWithLangEditor",
+                Some(&text),
+                line(false, c()),
+                Unsuitable,
+            ),
+            (
+                26,
+                "BooleanSelectEditor",
+                None,
+                datatypes(&[integer]),
+                Unsuitable,
+            ),
+            (
+                27,
+                "BooleanSelectEditor",
+                None,
+                kinds(&["BlankNode"]),
+                Unsuitable,
+            ),
+            (28, "BooleanSelectEditor", None, kinds(&["Literal"]), Manual),
+            (
+                29,
+                "AutoCompleteEditor",
+                Some(&text),
+                of_class(),
+                Unsuitable,
+            ),
+            (30, "AutoCompleteEditor", None, c(), Unsuitable),
+            (
+                31,
+                "AutoCompleteEditor",
+                None,
+                kinds(&["BlankNodeOrIRI"]),
+                Score(1),
+            ),
+            (
+                32,
+                "AutoCompleteEditor",
+                None,
+                kinds(&["BlankNode"]),
+                Unsuitable,
+            ),
+            (
+                33,
+                "AutoCompleteEditor",
+                None,
+                kinds(&["IRIOrLiteral"]),
+                Unsuitable,
+            ),
+            (34, "URIEditor", Some(&text), kinds(&["IRI"]), Unsuitable),
+            (35, "URIEditor", None, class_and_iri(), Unsuitable),
+            (36, "URIEditor", None, kinds(&["BlankNode"]), Unsuitable),
+            (37, "URIEditor", None, c(), Unsuitable),
+            (
+                38,
+                "RichTextEditor",
+                Some(&text),
+                datatypes(&[RDF_HTML]),
+                Unsuitable,
+            ),
+            (39, "RichTextEditor", None, c(), Unsuitable),
+            (40, "SubClassEditor", None, of_class(), Manual),
+            (41, "SubClassEditor", None, c(), Unsuitable),
+            (42, "DetailsEditor", None, c(), Unsuitable),
+            (
+                43,
+                "DatePickerEditor",
+                None,
+                datatypes(&[XSD_DATETIME]),
+                Unsuitable,
+            ),
+            (
+                44,
+                "DateTimePickerEditor",
+                None,
+                datatypes(&[XSD_DATE]),
+                Unsuitable,
+            ),
+            (45, "AutoCompleteEditor", Some(&link), c(), Score(1)),
+        ] {
+            let found = score(&registry, true, editor, value, &constraints);
+            assert_eq!(found, expected, "row {row}");
+        }
+        for extension in ["png", "jpg", "jpeg", "gif", "svg"] {
+            let image = iri(&format!("http://x/a.{extension}"));
+            assert_eq!(
+                score(&registry, false, "ImageViewer", Some(&image), &c()),
+                Score(50)
+            );
+        }
+        assert_eq!(
+            score(&registry, false, "ImageViewer", Some(&bnode()), &c()),
+            Unsuitable
+        );
+        assert_eq!(
+            score(&registry, false, "LangStringViewer", Some(&rtl), &c()),
+            Score(10)
+        );
+    }
+
+    #[test]
+    fn a_widget_that_scores_nothing_is_not_offered() {
+        let mut registry = WidgetRegistry::dash();
+        registry.register_editor("http://example.org/Zero", |_| Suitability::Score(0));
+        registry.register_editor("http://example.org/One", |_| Suitability::Score(1));
+        let value = bnode();
+        let ctx = WidgetContext {
+            value: Some(&value),
+            constraints: &Constraints::default(),
+        };
+        let found = registry.resolve_editor(&ctx);
+        // On a tie, the smaller IRI.
+        assert_eq!(
+            found.selected.as_deref(),
+            Some(&*format!("{DASH}BlankNodeEditor"))
+        );
+        assert_eq!(
+            found.alternatives,
+            ["http://example.org/One", &*format!("{DASH}DetailsEditor")]
+        );
+    }
+
     #[test]
     fn default_registry_is_dash() {
         let r = WidgetRegistry::default();

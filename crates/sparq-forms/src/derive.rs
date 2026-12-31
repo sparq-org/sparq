@@ -1235,6 +1235,14 @@ mod tests {
         )
     }
 
+    #[test]
+    fn only_one_iri_in_brackets_is_a_bare_predicate() {
+        assert_eq!(bare_predicate("<urn:p>"), Some("urn:p"));
+        for path in ["<>", "<urn:p>/<urn:q>", "^<urn:p>", "(<urn:p>)*", "urn:p"] {
+            assert_eq!(bare_predicate(path), None, "{path}");
+        }
+    }
+
     /// Every kind of text that a form copies from its graphs more than once.
     #[test]
     fn a_form_that_copies_a_long_text_very_often_is_cut_and_says_so() {
@@ -1244,24 +1252,35 @@ mod tests {
             let extra = extra.replace("LONG", &long);
             let shapes = (0..fields).map(|_| format!("ex:S sh:property [ sh:path ex:p{property} ] . "));
             let shapes = shapes.collect::<String>();
-            let data = format!("ex:a a ex:C ; ex:p '{long}' . ");
+            // With a long value only where nothing else is long, each text has to be counted.
+            let value = if property.is_empty() { &long } else { "x" };
+            let data = format!("ex:a a ex:C ; ex:p '{value}' . ");
             derive_a(&data, &format!("ex:S sh:targetNode ex:a . {shapes}{extra}"))
         };
         for (property, extra) in [
             ("", ""),
             (" ; sh:in ex:l", "ex:l rdf:first 'LONG' ; rdf:rest () . "),
+            (
+                " ; sh:languageIn ex:l",
+                "ex:l rdf:first 'LONG' ; rdf:rest () . ",
+            ),
+            (" ; sh:datatype <urn:LONG>", ""),
             (" ; sh:pattern 'LONG'", ""),
             (" ; sh:minInclusive 'LONG'", ""),
             (" ; sh:name 'LONG'", ""),
             (" ; sh:description 'LONG'", ""),
             (" ; sh:defaultValue 'LONG'", ""),
             (" ; sh:class ex:C", "ex:C sh:name 'LONG' . "),
-            (" ; sh:node ex:N", "ex:N sh:name 'LONG' . "),
+            (" ; sh:class <urn:LONG>", ""),
+            (" ; sh:node <urn:LONG>", ""),
         ] {
             let (_, stopped) = fields(property, extra, 5);
             assert_eq!(stopped, None, "{property}");
             let (_, stopped) = fields(property, extra, 80);
-            assert!(stopped.unwrap().contains("text"), "{property}");
+            assert!(
+                stopped.is_some_and(|why| why.contains("text")),
+                "{property}"
+            );
         }
         // Node shapes, groups and other predicates that have the same label.
         let labels = |n: usize, item: &str, data: &str| {
@@ -1287,19 +1306,45 @@ mod tests {
             let shapes = repeat(fields, &|_| "ex:S sh:property [ sh:path ex:p ] . ".into());
             derive_a(&values, &format!("ex:S sh:targetNode ex:a . {shapes}"))
         };
+        let list = |length: usize, item: &str| {
+            repeat(length, &|i| {
+                let rest = if i + 1 == length {
+                    "()".into()
+                } else {
+                    format!("ex:l{}", i + 1)
+                };
+                let item = item.replace("ID", &i.to_string());
+                format!("ex:l{i} rdf:first {item} ; rdf:rest {rest} . ")
+            })
+        };
+        let members = |component: &str, item: &str, fields: usize, length: usize| {
+            let shapes = repeat(fields, &|_| {
+                format!("ex:S sh:property [ sh:path ex:p ; {component} ex:l0 ] . ")
+            });
+            let list = list(length, item);
+            derive_a(
+                "ex:a ex:p 1 .",
+                &format!("ex:S sh:targetNode ex:a . {shapes}{list}"),
+            )
+        };
         let union = |outer: usize, inner: usize| {
             let members = repeat(outer, &|i| format!("ex:b{i} "));
             let branches = repeat(outer, &|i| format!("ex:b{i} sh:or ex:l0 . "));
-            let list = repeat(inner, &|i| {
-                let rest = if i + 1 == inner { "()".into() } else { format!("ex:l{}", i + 1) };
-                format!("ex:l{i} rdf:first ex:c{i} ; rdf:rest {rest} . ")
-            });
+            let list = list(inner, "ex:cID");
             let shape = "ex:S sh:targetNode ex:a ; sh:property [ sh:path ex:p ; sh:or";
             derive_a("ex:a ex:p 1 .", &format!("{shape} ({members}) ] . {branches}{list}"))
         };
         for (form, stopped) in [fields(20, 100), union(20, 100)] {
             assert_eq!(stopped, None);
             assert!(!form.groups.is_empty());
+        }
+        for (component, item) in [("sh:in", "ID"), ("sh:languageIn", "'x-ID'")] {
+            assert_eq!(members(component, item, 20, 100).1, None, "{component}");
+            let (_, stopped) = members(component, item, 300, 500);
+            assert!(
+                stopped.is_some_and(|why| why.contains("parts")),
+                "{component}"
+            );
         }
         for (form, stopped) in [fields(300, 500), union(300, 400)] {
             assert!(stopped.unwrap().contains("parts"));

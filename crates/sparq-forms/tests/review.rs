@@ -63,6 +63,10 @@ fn no_change_and_refusal_are_told_apart() {
     let (data, shapes) = (graph(ALICE), graph(SHAPES));
     let same = edit(&data, &shapes, |_| {});
     assert!(same.update.is_none() && same.refusals.is_empty() && same.changes.is_empty());
+    for values in [&[text("Alice"), text("Al")][..], &[]] {
+        let one_sided = edit(&data, &shapes, |form| set(form, "Name", values));
+        assert!(!one_sided.changes.is_empty());
+    }
 
     let refused = edit(&data, &shapes, |form| {
         set(
@@ -1317,4 +1321,164 @@ fn a_part_still_shown_through_a_longer_path_is_kept() {
         ["<http://example.org/point> is still in use, so its own triples are kept"]
     );
     assert_eq!(after.len(), 5);
+}
+
+// ---- what a removal takes along ------------------------------------------------
+
+/// Removes the values of `label` from the form of ex:alice, and returns the notes. What
+/// is left must be `rest`.
+fn removing(label: &str, data: &str, shapes: &str, rest: &str) -> Vec<String> {
+    let data = graph(data);
+    let result = edit(&data, &graph(shapes), |form| set(form, label, &[]));
+    assert_eq!(result.refusals, []);
+    let after = triples(&apply(&data, &result.update.unwrap()));
+    assert_eq!(after, triples(&graph(rest)));
+    result.notes
+}
+
+const ALICE_ONLY: &str = r#"ex:alice a ex:Person ; ex:name "Alice" ."#;
+
+#[test]
+fn a_plain_link_does_not_take_its_target_along() {
+    let shapes = r#"ex:S a sh:NodeShape ; sh:targetNode ex:alice ;
+        sh:property [ sh:path ex:friend ; sh:name "Friend" ; sh:node ex:F ] .
+        ex:F a sh:NodeShape ; sh:property [ sh:path ex:name ] ."#;
+    let bob = r#"ex:bob ex:name "Bob" ."#;
+    let notes = removing(
+        "Friend",
+        &format!("ex:alice ex:friend ex:bob . {bob}"),
+        shapes,
+        bob,
+    );
+    assert!(notes.is_empty());
+}
+
+/// ex:point is first kept for the plain link of the other address. That goes later, and
+/// ex:point with it, but not the plain resource beside it.
+#[test]
+fn a_part_kept_for_another_removed_part_goes_in_the_end() {
+    let other = r#"ex:oslo ex:name "Oslo" ."#;
+    for (first, second) in [("home", "office"), ("office", "home")] {
+        let data = format!(
+            r#"{ALICE_ONLY} ex:alice ex:address ex:home, ex:office . {other}
+            ex:{first} ex:geo ex:point . ex:{second} ex:near ex:point, ex:oslo .
+            ex:point ex:lat 59 ."#
+        );
+        let rest = format!("{ALICE_ONLY} {other}");
+        assert_eq!(removing("Address", &data, SHAPES, &rest), [""; 0]);
+    }
+}
+
+#[test]
+fn what_still_names_a_part_keeps_it() {
+    let home = r#"ex:home ex:city "Oslo" ."#;
+    let address = format!("{ALICE_ONLY} ex:alice ex:address ex:home . {home}");
+    let kept = |extra: &str| {
+        let data = graph(&format!("{address} {extra}"));
+        let result = edit(&data, &graph(SHAPES), |form| set(form, "Address", &[]));
+        assert_eq!(
+            result.changes.removed.len(),
+            if result.notes.is_empty() { 2 } else { 1 }
+        );
+        !result.notes.is_empty()
+    };
+    assert!(!kept(""));
+    // A statement about something that the part doesn't say.
+    assert!(kept("ex:r rdf:reifies <<( ex:home ex:geo ex:point )>> ."));
+    // Its own graph, but not just any graph.
+    assert!(kept("ex:home { ex:x ex:q 1 . }"));
+    assert!(!kept("ex:g { ex:x ex:q 1 . }"));
+    assert!(!kept("ex:g { ex:x ex:q <<( ex:y ex:q ex:z )>> . }"));
+}
+
+#[test]
+fn a_part_that_the_edit_mentions_elsewhere_is_kept() {
+    let home = r#"ex:home ex:city "Oslo" ."#;
+    let data = graph(&format!(
+        "{ALICE_ONLY} ex:alice ex:address ex:home . {home}"
+    ));
+    for (claim, kept) in [
+        ("<<( <http://example.org/home> <urn:p> <urn:o> )>>", true),
+        ("<<( <urn:s> <http://example.org/home> <urn:o> )>>", true),
+        ("<<( <urn:s> <urn:p> <http://example.org/home> )>>", true),
+        ("<<( <urn:s> <urn:p> <urn:o> )>>", false),
+    ] {
+        let term = TermRef {
+            kind: "triple".into(),
+            ..text(claim)
+        };
+        let result = edit(&data, &graph(SHAPES), |form| {
+            set(form, "Address", &[]);
+            set(form, "Homepage", &[term]);
+        });
+        assert_eq!(result.refusals, []);
+        assert_eq!(result.notes.len(), usize::from(kept), "{claim}");
+        assert_eq!(
+            result.changes.removed.len(),
+            if kept { 1 } else { 2 },
+            "{claim}"
+        );
+    }
+}
+
+/// The shapes that target a part say what its own parts are, also when the field
+/// doesn't name them.
+#[test]
+fn a_shape_that_targets_a_part_says_what_belongs_to_it() {
+    for target in [
+        "sh:targetNode ex:home",
+        "sh:targetClass ex:House",
+        "sh:targetNode ex:other",
+    ] {
+        let shapes = format!(
+            r#"ex:S a sh:NodeShape ; sh:targetNode ex:alice ;
+                sh:property [ sh:path ex:address ; sh:name "Address" ; dash:composite true ] .
+            ex:H a sh:NodeShape ; {target} ;
+                sh:property [ sh:path ex:geo ; dash:composite true ] ."#
+        );
+        let point = "ex:point ex:lat 59 .";
+        let data = format!(
+            "{ALICE_ONLY} ex:alice ex:address ex:home . ex:home a ex:House ; ex:geo ex:point . {point}"
+        );
+        let rest = if target.contains("other") { point } else { "" };
+        let notes = removing("Address", &data, &shapes, &format!("{ALICE_ONLY} {rest}"));
+        assert!(notes.is_empty(), "{target}");
+    }
+}
+
+// ---- unnamed nodes in the update -------------------------------------------------
+
+/// The two addresses differ only in what their points say.
+#[test]
+fn an_unnamed_node_is_found_by_what_its_neighbours_say() {
+    let data = graph(&format!(
+        r#"{ALICE_ONLY} ex:alice ex:address
+            [ ex:city "Oslo" ; ex:geo [ ex:at [ ex:lat 1 ] ] ] ,
+            [ ex:city "Oslo" ; ex:geo [ ex:at [ ex:lat 2 ] ] ] ."#
+    ));
+    let review = edit(&data, &graph(SHAPES), |form| {
+        let home = field(form, "Address").values[0].nested.as_deref_mut();
+        set(home.unwrap(), "City", &[text("Paris")]);
+    });
+    assert_eq!(review.refusals, []);
+    let after = apply(&data, &review.update.unwrap());
+    let cities = rows(&after, "SELECT ?c { ?a <http://example.org/city> ?c }");
+    assert_eq!(cities, ["\"Oslo\"", "\"Paris\""].map(String::from).into());
+    assert_eq!(after.len(), data.len());
+}
+
+#[test]
+fn an_update_selects_a_limited_number_of_unnamed_nodes() {
+    let shapes = graph(SHAPES);
+    let refusals = |n: usize| {
+        let addresses: Vec<_> = (0..n).map(|i| format!("[ ex:city \"{i}\" ]")).collect();
+        let data = graph(&format!(
+            "{ALICE_ONLY} ex:alice ex:address {} .",
+            addresses.join(", ")
+        ));
+        let review = edit(&data, &shapes, |form| set(form, "Address", &[]));
+        assert_eq!(review.update.is_none(), !review.refusals.is_empty());
+        review.refusals.len()
+    };
+    assert_eq!((refusals(16), refusals(17)), (0, 1));
 }

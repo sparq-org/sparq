@@ -168,6 +168,12 @@ fn deserialized_terms_cannot_inject_update_syntax() {
             "<<( <http://a> <http://b> <http://c> )>> . } ; DROP ALL",
             None,
         ),
+        // An IRI has no other escapes than those with a number.
+        term(
+            "triple",
+            r"<<( <http://a> <http://b> <http://c\'d> )>>",
+            None,
+        ),
         term("unknown-kind", "<http://example.org/x>", None),
     ] {
         let update_text = update_with_greeting(bad.clone());
@@ -511,4 +517,94 @@ fn valid_iri_terms_still_render() {
         .find(|field| field.path == "<http://example.org/name>")
         .unwrap();
     assert_eq!(name.values.len(), 1, "existing data must survive");
+}
+
+#[test]
+fn escapes_in_a_triple_term_are_read() {
+    let object = |text: &str| {
+        let text = format!("<<( <http://a> <http://b> {text} )>>");
+        match term("triple", &text, None).to_term() {
+            Ok(Term::Triple(triple)) => Some(triple.object.clone()),
+            _ => None,
+        }
+    };
+    let string = |value: &str| Some(Term::from(Literal::new_simple_literal(value)));
+    assert_eq!(
+        object(r#""\t\b\n\r\f\"\'\\ \u00e9 \U0001F600""#),
+        string("\t\u{8}\n\r\u{c}\"'\\ é 😀")
+    );
+    let iri = |iri: &str| Some(Term::from(NamedNode::new_unchecked(iri)));
+    assert_eq!(object(r"<http://\u00e9/\U0001F600>"), iri("http://é/😀"));
+    // An IRI has no short escapes, and digits must be complete.
+    for bad in [
+        r"<http://a/\tb>",
+        r"<http://a/\u00e>",
+        r#""\u00e""#,
+        r#""\U0001F60""#,
+        r#""\UFFFFFFFF""#,
+    ] {
+        assert_eq!(object(bad), None, "{bad}");
+    }
+}
+
+#[test]
+fn only_a_literal_has_a_language_direction_or_datatype() {
+    let some = || Some("en".to_string());
+    for (language, direction, datatype) in [
+        (some(), None, None),
+        (None, some(), None),
+        (None, None, some()),
+    ] {
+        let term = TermRef {
+            language,
+            direction,
+            datatype,
+            ..term("iri", "http://a", None)
+        };
+        assert!(term.to_term().is_err(), "{term:?}");
+    }
+    assert!(term("iri", "http://a", None).to_term().is_ok());
+    assert!(term("literal", "a", Some("en")).to_term().is_ok());
+}
+
+/// Only labels of blank nodes are renamed, not text that looks like one.
+#[test]
+fn a_text_that_looks_like_a_blank_node_is_kept() {
+    let shapes =
+        graph("ex:S a sh:NodeShape ; sh:targetNode ex:alice ; sh:property [ sh:path ex:p ] .");
+    let data =
+        graph(r#"ex:alice ex:p "_:x" , [] , <<( _:y ex:q _:y )>> , <<( ex:s ex:q "_:y" )>> ."#);
+    let form = derive_form(&data, &shapes, &focus(), &FormOptions::default());
+    let values = &form.groups[0].fields[0].values;
+    let shows = |text: &str| values.iter().any(|value| value.term.value == text);
+    assert!(shows("_:x"), "{values:?}");
+    assert!(
+        shows("<<( <http://example.org/s> <http://example.org/q> \"_:y\" )>>"),
+        "{values:?}"
+    );
+    let names = values.iter().filter(|value| value.term.kind == "bnode");
+    let names: Vec<_> = names.map(|value| value.term.value.clone()).collect();
+    assert!(names.len() == 1 && names[0].starts_with('b'), "{names:?}");
+    // Both places of one node get the same new name.
+    let same = |n: usize| shows(&format!("<<( _:b{n} <http://example.org/q> _:b{n} )>>"));
+    assert!((0..5).any(same), "{values:?}");
+}
+
+#[test]
+fn control_characters_are_written_and_read_back() {
+    let text = " \u{1}\u{1f}\t\u{8}\n\u{b}\u{c}\r\\\"";
+    let written = update_with_greeting(term("literal", text, None));
+    assert!(
+        written.contains(r#"" \u0001\u001F\t\b\n\u000B\f\r\\\"""#),
+        "{written}"
+    );
+    let after = update(&graph(DATA), &written).unwrap();
+    let shapes = graph(SHAPES);
+    let form = derive_form(&after, &shapes, &focus(), &FormOptions::default());
+    let mut values = form
+        .groups
+        .iter()
+        .flat_map(|group| &group.fields)
+        .flat_map(|field| &field.values);
+    assert!(values.any(|value| value.term.value == text));
 }

@@ -165,3 +165,26 @@ fn the_snapshot_and_the_store_review_the_same_annotated_edit() {
             FILTER NOT EXISTS { ex:nora ex:initial ?i }
         }"#).unwrap());
 }
+
+/// A host that keeps its data loaded reviews against that.
+#[test]
+fn a_workspace_reviews_against_its_own_data() {
+    let workspace = sparq_forms::host::Workspace::new(WORKSPACE, "nquads").unwrap();
+    let before = form();
+    let mut edited = before.clone();
+    let city = &mut edited["groups"][0]["fields"][0]["values"][0]["nested"]["groups"][0]["fields"]
+        [0]["values"][0]["term"]["value"];
+    *city = "Bergen".into();
+    let request = json!({
+        "focus": "http://e.org/alice",
+        "shapes": WORKSPACE,
+        "edit": { "before": before, "edited": edited },
+    });
+    let text = workspace.review(&request.to_string()).unwrap();
+    let result: Value = serde_json::from_str(&text).unwrap();
+    assert_eq!(result["changes"]["added"][0]["object"]["value"], "Bergen");
+    assert!(
+        run(request, None).is_err(),
+        "without data there is nothing to review"
+    );
+}
