@@ -412,6 +412,7 @@ println!("{}", cited.footnotes());               // block, incl. any "no source 
 // The cross-cutting primitive is also callable directly:
 //   sparq_nlq::provenance::join(&graph, &answer.result) -> Vec<ProvenanceRecord>
 //   sparq_nlq::provenance::provenance_for(&graph, &subject) -> ProvenanceRecord
+// Sources come from prov:wasDerivedFrom and pkg:discoveredFrom.
 ```
 
 **3c. Qualify / hedge / abstain on an answer (`--features citations`, default off).** The
@@ -527,8 +528,10 @@ PR #1074) is a **pre-parse transpiler** layered over this stack: it lets an agen
 conformant SPARQL. It **never** touches the vendored `spargebra` grammar — the engine sees
 standard SPARQL it can inspect ("a convenience that shows its work, not an oracle").
 
-```rust,ignore
-use sparq_terse::{terse_to_sparql, terse_to_sparql_with, ResolveCtx, Method, legend_card};
+Enable the `vectors` feature on `sparq-terse` to run the full example.
+
+```rust
+use sparq_terse::{terse_to_sparql, terse_to_sparql_with, ResolveCtx, Method};
 use sparq_core::Graph;
 
 // Phase 1 (default build, lean: only spargebra). Canonical SPARQL passes through
@@ -546,13 +549,16 @@ let exp = terse_to_sparql("SELECT ?f WHERE { ?f K:type K:Finding ; K:derivedFrom
 assert!(exp.canonical_sparql.contains("<http://www.w3.org/ns/prov#wasDerivedFrom>"));
 
 // Phase 2 (feature = "vectors"). V("phrase") concept resolution, lexical-FIRST.
-let graph = Graph::load_str(turtle, "turtle")?;
+let turtle = r#"<urn:topic> <http://www.w3.org/2000/01/rdf-schema#label> "cardinality estimation" ."#;
+let graph = Graph::load_str(turtle, "turtle").expect("valid example graph");
 let ctx = ResolveCtx::lexical(&graph);                 // no model, no network (the default)
 let exp = terse_to_sparql_with(
     "SELECT ?f WHERE { ?f <http://ex/about> V(\"cardinality estimation\") }",
     &ctx,
     |_phrase| None,                                    // embedder: vector fallback only
 )?;
+assert_eq!(exp.canonical_sparql, "SELECT ?f WHERE { ?f <http://ex/about> <urn:topic> }");
+assert_eq!(exp.resolutions[0].method, Method::Lexical);
 for r in &exp.resolutions {                            // every bind is echoed for the agent
     println!("V(\"{}\") -> <{}>  score {:.3} conf {:.3} via {}",
              r.phrase, r.iri, r.score, r.confidence, r.method.as_str());
@@ -572,6 +578,11 @@ lever-2 anti-pattern); a `K:<name>` clashing with a real `PREFIX K:` is
 The token win is a **caching** property — place `legend_card()` once behind the prompt-cache
 breakpoint, do not re-bill it per turn.
 
+`K:` and `V()` must be standalone tokens. Strings, IRIs and comments pass through unchanged.
+Use SPARQL string escapes in single- or double-quoted phrases. The vector fallback compares
+the two best IRIs even when literals rank higher. A dimension mismatch, an undefined
+similarity or a NaN threshold returns `TerseError::Unresolved`.
+
 The **§6 soundness envelope** is enforced, all opt-in and none silent: always-canonical
 output (the silent-rewrite canary); echo IRI + score + runner-up + confidence + method;
 **confidence-gated** (below the floor or inside the ambiguity margin `V()` returns
@@ -579,8 +590,14 @@ output (the silent-rewrite canary); echo IRI + score + runner-up + confidence + 
 the uncertain); **lexical-first, vector-fallback** (the `sparq-nlq` lexical linker is
 primary; the staleness-guarded `sparq-vectors` search is the fuzzy fallback); and a
 **mandatory staleness guard** (a store built against a different graph generation is a hard
-`TerseError::StaleStore`). It reuses, not reinvents: `sparq-nlq::link::EntityLinker`
+`TerseError::StaleStore`). It reuses, not reinvents: `sparq-nlq::link::LabelIndex`
 (lexical) + `VectorStore::check_graph` + `ann::nearest_exact` (vector).
+
+Two entities with the same label, or with the same phrase in their labels, are ambiguous: the
+error names both. For many queries over one graph keep a `ResolveIndex` (the labels, the store and
+the result of its check) and make each context with `ResolveCtx::with_index`. `phrases(src)` lists
+the phrases of a query, for example to embed them first. `sparq-server` and `sparq-cli` resolve
+phrases with the feature `terse-vectors` (see the `http-server` and `cli` skills).
 
 **Adoption verdict (MEASURED, non-sycophantic — bead `sq-bzign`, the adoption gate, PR #1174).**
 A pre-registered, falsifiable query-authoring A/B over the real PKG (30 frozen stratified tasks,
@@ -679,8 +696,8 @@ in `bench/compose/RESULTS.md` and `bench/compose/k4/` (work-box, NON-CANONICAL).
 - **`citations` feature (sparq-nlq).** OFF by default — without it the `cite` /
   `provenance` modules and `Answer::citations` are not compiled, and the lean loop carries
   zero provenance machinery. The renderer is read-only and **never invents a citation**:
-  it reads sources from `prov:wasDerivedFrom` and `pkg:discoveredFrom`.
-  It reports unsourced bindings as "no source recorded".
+  it emits only `prov:wasDerivedFrom` sources the graph actually asserts (so resolution
+  rate is 1.0 by construction), and reports un-sourced bindings as "no source recorded".
   It works on any PROV-O-annotated graph; the PKG is the lowest-friction case.
 - **`citations` feature ALSO gates answer-qualification** (`qualify` module,
   `Nlq::ask_qualified`, `NlqConfig::qualify`). Reuses the SAME provenance join — no second

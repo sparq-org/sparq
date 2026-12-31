@@ -69,7 +69,7 @@ impl Llm for AnthropicLlm {
         let status = resp.status();
         let v: serde_json::Value = resp
             .json()
-            .map_err(|e| format!("anthropic response was not JSON ({status}): {e}"))?;
+            .map_err(|e| format!("anthropic response ({status}) was not JSON: {e}"))?;
         if !status.is_success() {
             return Err(format!(
                 "anthropic API error ({status}): {}",
