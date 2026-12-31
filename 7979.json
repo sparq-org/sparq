@@ -9,7 +9,7 @@
  "reruns": 0,
  "built_with": "",
  "fixes_main": "",
- "note": "NOT MERGED #7979: could not verify the PR: Command '['gh', 'api', 'repos/sparq-org/sparq/pulls/7979/ccr/review_threads?per_page=100&page=1']' returned non-zero exit status 1. gh: Not Found (HTTP 404)",
+ "note": "waits for #7963, which is before it: both change crates/sparq-engine/",
  "side_check_ok": "",
- "state": "stuck"
+ "state": "waiting"
 }
