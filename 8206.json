@@ -1,0 +1,14 @@
+{
+ "pr": 8206,
+ "sha": "78a00ad1ee54809d12f0d1c5dca3283501bbadbf",
+ "title": "fix(gui): read and write queries in the builder as SPARQL defines them",
+ "message": "",
+ "thread": "cmsg_01SxfworQBfyevnJT75QXMSGXpCq5KKW83HUzEep3BL37S",
+ "joined": "2026-12-31T02:05:34.454202+00:00",
+ "hold_from": "2026-12-31T02:05:34.454202+00:00",
+ "reruns": 0,
+ "built_with": "",
+ "fixes_main": "",
+ "note": "",
+ "side_check_ok": ""
+}
