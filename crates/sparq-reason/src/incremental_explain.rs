@@ -137,7 +137,16 @@ struct RdfsProver<'a> {
 }
 
 impl RdfsProver<'_> {
+    /// The node of `t`. A proof that has one already, for example because a premise needed `t`
+    /// too, keeps that one, and an asserted fact stays a leaf.
     fn push(&mut self, t: [Id; 3], rule: &str, premises: Vec<u32>) -> Option<u32> {
+        if let Some(&ix) = self.memo.get(&t) {
+            return Some(ix);
+        }
+        let (rule, premises) = match self.g.base.contains(&t) {
+            true => ("asserted", Vec::new()),
+            false => (rule, premises),
+        };
         let ix = self.b.push(id_triple_strings(self.dict, t), rule, premises)?;
         self.memo.insert(t, ix);
         Some(ix)
@@ -507,7 +516,16 @@ struct OwlProver<'a> {
 }
 
 impl OwlProver<'_> {
+    /// The node of `t`. A proof that has one already, for example because a premise needed `t`
+    /// too, keeps that one, and an asserted fact stays a leaf.
     fn push(&mut self, t: [Id; 3], rule: &str, premises: Vec<u32>) -> Option<u32> {
+        if let Some(&ix) = self.memo.get(&t) {
+            return Some(ix);
+        }
+        let (rule, premises) = match self.g.base.contains(&t) {
+            true => ("asserted", Vec::new()),
+            false => (rule, premises),
+        };
         let ix = self.b.push(id_triple_strings(self.dict, t), rule, premises)?;
         self.memo.insert(t, ix);
         Some(ix)
