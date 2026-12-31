@@ -60,14 +60,14 @@ An ordinary DISTINCT subquery can test a hidden outer variable with BOUND
 even if a different captured variable appears in the projection.
 [Correlated EXISTS with MINUS](exists-minus.md) documents how captured bindings
 affect solution domains, including those of eligible `SELECT DISTINCT` projections.
-A query with `VERSION "1.2"` follows [the rule of SPARQL 1.2](exists-minus.md#sparql-12):
+A query or an update with `VERSION "1.2"` follows [the rule of SPARQL 1.2](exists-minus.md#sparql-12):
 each group inside EXISTS starts with the tested solution.
 
 Query options can pin [the rules for EBV and EXISTS](ebv-dialects.md) to REC 2013 or the
 SPARQL 1.2 drafts of 12 September and 22 December 2026. VERSION announcements are retained and
 explicit contradictions reject evaluation; this is not full 1.2 conformance.
 With your own `SparqlParser`, keep them via
-`parse_versioned_query`/`parse_versioned_update` (stable upstream parser API).
+`parse_versioned_query`/`parse_versioned_update`.
 
 Read named members through `Graph::named()` (pairs of name and `NamedGraph`, which
 derefs to `Graph` and opens a store slot on first access) or indexed `named_graph(&name)`;
@@ -324,8 +324,9 @@ Update (data lives in the default + named graphs):
 An operation can end with `;` followed by new `PREFIX` or `BASE` declarations.
 For example, `BASE <http://a/> CLEAR GRAPH <g> ; BASE <b/> CLEAR GRAPH <g>`
 addresses `http://a/g` then `http://a/b/g`. Declarations stay in force until
-replaced. A trailing prologue is valid. A leading `;` or a later `VERSION` is
-a syntax error. In each operation, `IRI("x")` and `URI("x")` use the base in
+replaced. A trailing prologue is valid. A leading `;` is a syntax error. A `VERSION`
+in any prologue holds for the whole request; labels that ask for different rules are
+refused. In each operation, `IRI("x")` and `URI("x")` use the base in
 scope there, including in prepared updates and rendered templates. Absolute
 IRIs keep their dot segments. Use `update.base_of(index)` to inspect the
 parsed base. When editing the algebra, keep `operation_bases` aligned with

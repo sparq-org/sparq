@@ -688,12 +688,15 @@ pub fn run_update_test(entry: &TestEntry) -> Status {
         .parent()
         .map(|p| p.to_path_buf())
         .unwrap_or_else(|| PathBuf::from("."));
+    let budget = suite_budget(&entry.suite);
     let (tx, rx) = mpsc::channel();
     std::thread::spawn(move || {
         let result = (|| {
             let graph = load_dataset_with_graphs(&nquads, &graph_names)?;
             let updated =
-                sparq_engine::with_load_base(load_base, || sparq_engine::update(&graph, &request))?;
+                sparq_engine::with_load_base(load_base, || {
+                    sparq_engine::update_with_budget(&graph, &request, &budget)
+                })?;
             // Dump the resulting dataset: default graph + every named graph.
             let mut rows: Vec<Row> = Vec::new();
             let mut dump = |g: &sparq_core::Graph, name: Option<&Term>| {

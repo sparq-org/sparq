@@ -656,14 +656,44 @@ fn apply_op(ds: &mut Dataset, op: &GraphUpdateOperation) -> Result<(), String> {
 /// preserved). Errors (leaving the input untouched — it is borrowed) on a parse error or a
 /// non-SILENT failing LOAD.
 pub fn update(graph: &Graph, sparql: &str) -> Result<Graph, String> {
-    let upd = parse_update_rec2013(sparql)?;
-    apply_update_rebuild(graph, &upd)
+    update_with_budget(graph, sparql, &crate::QueryBudget::unlimited())
 }
 
-/// Parses an update, rejecting VERSION labels outside the supported REC 2013 contract.
+/// [`update`] under a cooperative [`crate::QueryBudget`], which bounds a
+/// `DELETE`/`INSERT … WHERE` as [`update_in_place_with_budget`] describes.
 ///
-/// Protocol rewrites must use this before discarding parser metadata.
-/// SPARQL 1.2 draft EBV selection is currently supported for queries only.
+/// # Errors
+/// As [`update`], and when a limit is reached or a VERSION announcement contradicts the budget.
+pub fn update_with_budget(
+    graph: &Graph,
+    sparql: &str,
+    budget: &crate::QueryBudget,
+) -> Result<Graph, String> {
+    let (upd, budget) = parse_update(sparql, budget)?;
+    apply_update_rebuild(graph, &upd, &budget)
+}
+
+/// Parses an update, and settles the rules that its VERSION announcements ask for.
+///
+/// The second value is `budget` with those rules, to evaluate the update under: the algebra
+/// itself has no announcements. For a caller that rewrites or checks the algebra before
+/// [`update_in_place_algebra_with_budget`] and its siblings apply it. The functions that take
+/// the text of an update do this themselves.
+///
+/// # Errors
+/// Returns a parse error, or rejects unsupported labels, labels that ask for different rules,
+/// and labels that contradict a rule set in `budget`.
+pub fn parse_update(
+    sparql: &str,
+    budget: &crate::QueryBudget,
+) -> Result<(Update, crate::QueryBudget), String> {
+    let (update, versions) = crate::parse_versioned_update(SparqlParser::new(), sparql)
+        .map_err(|e| e.to_string())?;
+    Ok((update, budget.clone().with_versions(&versions)?))
+}
+
+/// Parses an update for a caller that knows the rules of SPARQL 1.1 only: it rejects every
+/// other VERSION announcement. [`parse_update`] is for a caller that follows the announcement.
 ///
 /// # Errors
 /// Returns a parse error or rejects any announcement other than `1.1`.
@@ -671,7 +701,7 @@ pub fn parse_update_rec2013(sparql: &str) -> Result<Update, String> {
     let (update, versions) = crate::parse_versioned_update(SparqlParser::new(), sparql)
         .map_err(|e| e.to_string())?;
     if versions.iter().any(|version| version != "1.1") {
-        return Err("UPDATE supports only REC 2013 EBV semantics (VERSION 1.1)".into());
+        return Err("this update is evaluated by the rules of SPARQL 1.1 only (VERSION 1.1)".into());
     }
     Ok(update)
 }
@@ -788,16 +818,6 @@ pub fn update_graph_scope(update: &Update) -> Option<Vec<Term>> {
     Some(scope.0)
 }
 
-fn require_update_budget(budget: &crate::QueryBudget) -> Result<(), String> {
-    if budget.ebv_semantics.is_some_and(|rule| rule != crate::EbvSemantics::Rec2013) {
-        return Err("UPDATE supports only REC 2013 EBV semantics".into());
-    }
-    if budget.exists_semantics.is_some_and(|rule| rule != crate::ExistsSemantics::Rec2013) {
-        return Err("UPDATE supports only REC 2013 EXISTS semantics".into());
-    }
-    Ok(())
-}
-
 /// Installs the base of operation `index` where it differs from the one the
 /// whole update shares, which the caller installs once.
 fn operation_base(update: &Update, index: usize) -> Option<crate::exec::QueryBaseGuard> {
@@ -808,10 +828,14 @@ fn operation_base(update: &Update, index: usize) -> Option<crate::exec::QueryBas
 /// rebuild). Shared by [`update`] and, under the `params` feature, the parameterized
 /// prepared-update path so the bound algebra is applied DIRECTLY (no re-serialise /
 /// re-parse — a hostile bound value can never re-enter the parser). (sq-rp3um)
-fn apply_update_rebuild(graph: &Graph, upd: &Update) -> Result<Graph, String> {
+pub(crate) fn apply_update_rebuild(
+    graph: &Graph,
+    upd: &Update,
+    budget: &crate::QueryBudget,
+) -> Result<Graph, String> {
     // A graph that refuses writes (opened read-only) is not updated, not even into a copy.
     graph.check_writable()?;
-    crate::exec::budget::with_dialect(&crate::QueryBudget::unlimited(), crate::Dialect::default(), false, || {
+    crate::exec::budget::with_budget(budget, || {
         #[cfg(all(feature = "load-http", not(target_arch = "wasm32")))]
         let _documents = crate::load_http::prepare(upd)?;
         let mut ds = Dataset::decode(graph)?;
@@ -822,13 +846,6 @@ fn apply_update_rebuild(graph: &Graph, upd: &Update) -> Result<Graph, String> {
         }
         Ok(ds.build())
     })
-}
-
-/// (sq-rp3um) [`update`] over an ALREADY-PARSED bound `Update` — the rebuild
-/// path for a parameterized [`crate::PreparedUpdate`] (`params` feature).
-#[cfg(feature = "params")]
-pub(crate) fn update_prepared_impl(graph: &Graph, upd: &Update) -> Result<Graph, String> {
-    apply_update_rebuild(graph, upd)
 }
 
 /// [`update_in_place_with_budget`] over an ALREADY-PARSED `Update`: applies the algebra in
@@ -849,6 +866,9 @@ pub(crate) fn update_prepared_impl(graph: &Graph, upd: &Update) -> Result<Graph,
 /// It is also called once per `LOAD`, with the graphs that the document adds to: without `INTO
 /// GRAPH`, only the document says which graphs those are.
 /// Operations applied before the failing one stay applied.
+///
+/// `budget` also selects the rules of SPARQL 1.2 for an update that announced them, see
+/// [`parse_update`].
 pub fn update_in_place_algebra_with_budget(
     graph: &mut Graph,
     upd: &Update,
@@ -856,7 +876,6 @@ pub fn update_in_place_algebra_with_budget(
     authorize: Option<&mut WriteAuthorizer<'_>>,
     budget: &crate::QueryBudget,
 ) -> Result<(), String> {
-    require_update_budget(budget)?;
     let _view = reads.map(crate::exec::view::install_reads);
     crate::exec::budget::with_budget(budget, || {
         apply_update_in_place(graph, upd, None, authorize)
@@ -874,7 +893,6 @@ pub fn update_in_place_algebra_capturing(
     authorize: Option<&mut WriteAuthorizer<'_>>,
     budget: &crate::QueryBudget,
 ) -> Result<Vec<UpdateEffect>, String> {
-    require_update_budget(budget)?;
     let _view = reads.map(crate::exec::view::install_reads);
     let mut effects = Vec::new();
     crate::exec::budget::with_budget(budget, || {
@@ -1047,8 +1065,7 @@ pub fn data_update_effects(
     sparql: &str,
     budget: &crate::QueryBudget,
 ) -> Result<Option<Vec<UpdateEffect>>, String> {
-    require_update_budget(budget)?;
-    let upd = parse_update_rec2013(sparql)?;
+    let (upd, _) = parse_update(sparql, budget)?;
     let mut effects = Vec::new();
     let mut sink: EffectSink = Some(&mut effects);
     for op in &upd.operations {
@@ -1103,7 +1120,6 @@ pub fn where_update_effects_over(
     else {
         return Ok(None);
     };
-    require_update_budget(budget)?;
     let _view = reads.map(crate::exec::view::install_reads);
     let (dels, inss) = crate::exec::budget::with_budget(budget, || {
         let base = upd.operation_bases.first().unwrap_or(&upd.base_iri);
@@ -1172,11 +1188,8 @@ fn update_in_place_core(
     budget: &crate::QueryBudget,
     sink: EffectSink,
 ) -> Result<(), String> {
-    require_update_budget(budget)?;
-    crate::exec::budget::with_budget(budget, || {
-        let upd = parse_update_rec2013(sparql)?;
-        apply_update_in_place(graph, &upd, sink, None)
-    })
+    let (upd, budget) = parse_update(sparql, budget)?;
+    crate::exec::budget::with_budget(&budget, || apply_update_in_place(graph, &upd, sink, None))
 }
 
 /// The shared per-operation in-place apply loop over an ALREADY-PARSED `Update`.

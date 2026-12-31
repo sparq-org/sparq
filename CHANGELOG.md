@@ -38,6 +38,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   inside starts with the tested solution, so both sides of a `MINUS` there have its variables. In
   Rust, `QueryBudget::exists_semantics` selects the rule too. All other queries keep the rule of
   2013 (#8181).
+- **`VERSION "1.2"` in SPARQL Update** selects the rules of SPARQL 1.2 for `WHERE`, as it does
+  for queries. Before, the engine and the server refused such an update. The label may also stand
+  before a later operation of the request. In Rust, `update_with_budget` takes the rules without a
+  label, and `parse_update` and `QueryBudget::with_versions` serve callers with their own parser.
+  Rendered templates now keep their `VERSION` (#8252).
 - **`LOAD <http://…>`** and `https://` in updates, for builds with the feature `load-http` of
   `sparq-engine` or `sparq-server`, which is off by default. Only hosts that the caller names can
   be reached (`with_load_http` in Rust, `--load-allow` for the server), with the address checks of

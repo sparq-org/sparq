@@ -23,8 +23,8 @@ curl --compressed -G http://127.0.0.1:3030/sparql \
   --data-urlencode 'query=SELECT * WHERE { ?s ?p ?o }'
 ```
 
-Query VERSION metadata survives protocol dataset overrides and prepared
-execution. The query engine resolves its [scoped rules for EBV and EXISTS](../sparql-query/ebv-dialects.md);
+The `VERSION` announcement of a query or an update survives protocol dataset overrides and
+prepared execution. The query engine resolves its [scoped rules for EBV and EXISTS](../sparql-query/ebv-dialects.md);
 this is not a full SPARQL 1.2 protocol or language conformance claim.
 
 ## Quickstart
@@ -1207,11 +1207,10 @@ advertise itself as a discoverable federation node by serving two read-only RDF 
       1.2 SD moves version negotiation off `sd:Language` onto `sd:supportedVersion`, so a
       1.2-aware federation client can discover triple-term / `dir`-lang support without probing.
       sparq advertises `version-1.0` and `version-1.1` only. `VERSION "1.2"` (or
-      `1.2-basic`) selects just the pinned draft rules for EBV and `EXISTS`; unannounced queries use REC 2013,
-      temporal values keep the REC 2013 lexical space, and UPDATE supports REC 2013 only and
-      rejects non-`1.1` announcements, including through protocol dataset overrides. Because
+      `1.2-basic`) in a query or an update selects just the pinned draft rules for EBV and
+      `EXISTS`; unannounced requests use REC 2013. Because
       `sd:supportedVersion` claims the whole language version, `version-1.2` stays unadvertised
-      until those semantics follow the announcement. See the
+      until the other semantics follow the announcement (#8252). See the
       [version-pinned contract](../sparql-query/ebv-dialects.md) and generated
       conformance report for the exact tested scope;
     - `sd:resultFormat` — the four SPARQL-results serialisations (JSON/XML/CSV/TSV) plus the RDF
@@ -2184,10 +2183,11 @@ identities and resource IRIs by design (see the privacy-boundary note above).
 - **Update operations.** Engine handles `INSERT DATA`, `DELETE DATA`, `CLEAR`/`DROP`/`CREATE`
   (DEFAULT / named / ALL), `LOAD`, and `DELETE/INSERT … WHERE` — over the default graph AND
   named graphs. After an operation's `;`, `PREFIX` and `BASE` can change for later operations.
+  A `VERSION` there or at the start holds for the whole request.
   The `using-graph-uri` and `using-named-graph-uri` parameters preserve each operation's
   resolved IRIs and base for `IRI()` and `URI()`. Empty templates such as `DELETE WHERE {}`
   also accept a dataset override. These parameters apply to `WHERE` clauses, so together with `ADD`, `COPY` or `MOVE` the answer
-  is `400`; the same holds for a graph-store `PATCH` of a named graph. Put `VERSION` only in the initial prologue.
+  is `400`; the same holds for a graph-store `PATCH` of a named graph.
   A failing operation is refused with `400` (a `LOAD` over HTTP also with `403`, `413` or `503`),
   atomically (no partial effect published). `apply_update` **blocks** (group-commit + O(graph) fork) — never call it on the
   async runtime directly; the HTTP handler (and the GSP write verbs) already use

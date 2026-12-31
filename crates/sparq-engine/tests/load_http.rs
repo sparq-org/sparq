@@ -397,6 +397,15 @@ fn all_documents_are_read_once_and_before_the_first_operation() {
         .read_documents("LOAD nonsense", &QueryBudget::default())
         .unwrap()
         .is_none());
+
+    // An update that announces its version is read too, and one that would be refused is not.
+    let before = server.requests();
+    for (label, requests) in [("1.2", 1), ("1.3", 0)] {
+        let sparql = format!("VERSION '{label}' LOAD <{good}>");
+        let documents = policy.read_documents(&sparql, &QueryBudget::default()).unwrap();
+        assert_eq!(documents.is_some(), requests == 1, "{label}");
+        assert_eq!(server.requests() - before, 1, "{label}");
+    }
 }
 
 #[test]

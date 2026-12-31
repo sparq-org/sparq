@@ -1244,6 +1244,43 @@ async fn using_graph_uri_rescopes_update_where() {
     assert!(!body.contains("in_default"), "WHERE must NOT read the store default graph: {body}");
 }
 
+/// An update follows its `VERSION`, also when the override makes the server rewrite it.
+#[tokio::test]
+async fn an_update_follows_its_version_with_and_without_an_override() {
+    let cl = client();
+    for (label, status, triples) in [("1.1", 204, 1), ("1.2", 204, 0), ("1.3", 400, 0)] {
+        for query in ["", "?using-graph-uri=http://ex/g1"] {
+            let base = spawn_dataset().await;
+            // The boolean that is none has the value false in SPARQL 1.1, and none in 1.2.
+            let update = format!(
+                "VERSION \"{label}\" INSERT {{ <http://ex/m> <http://ex/saw> ?v }} WHERE {{ \
+                 ?s <http://ex/p> ?o \
+                 BIND(!!\"z\"^^<http://www.w3.org/2001/XMLSchema#boolean> AS ?v) }}"
+            );
+            let resp = cl
+                .post(format!("{base}/sparql{query}"))
+                .header("content-type", "application/sparql-update")
+                .body(update)
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), status, "{label} {query}");
+            let count = "SELECT (COUNT(*) AS ?n) WHERE { <http://ex/m> <http://ex/saw> ?o }";
+            let body = cl
+                .get(format!("{base}/sparql"))
+                .header("accept", "text/csv")
+                .query(&[("query", count)])
+                .send()
+                .await
+                .unwrap()
+                .text()
+                .await
+                .unwrap();
+            assert_eq!(body.trim_end(), format!("n\r\n{triples}"), "{label} {query}");
+        }
+    }
+}
+
 /// Per §2.2 it is an error to supply `using-graph-uri` alongside an in-update `USING` clause: 400.
 #[tokio::test]
 async fn using_graph_uri_conflict_with_in_update_using_is_400() {

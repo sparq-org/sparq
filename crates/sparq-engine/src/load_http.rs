@@ -1,6 +1,6 @@
 //! `LOAD <http://…>`: which documents it may read, and reading them before the update runs.
 
-use crate::update::{check_destination, parse_update_rec2013};
+use crate::update::{check_destination, parse_update};
 use crate::QueryBudget;
 use rustc_hash::FxHashMap;
 use spargebra::{GraphUpdateOperation, Update};
@@ -78,7 +78,7 @@ impl LoadHttp {
         {
             return Ok(None);
         }
-        let Ok(update) = parse_update_rec2013(sparql) else {
+        let Ok((update, _)) = parse_update(sparql, budget) else {
             return Ok(None);
         };
         self.read(

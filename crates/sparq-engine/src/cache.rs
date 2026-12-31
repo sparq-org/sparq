@@ -280,10 +280,7 @@ impl ResultCache {
         version: u64,
         budget: &QueryBudget,
     ) -> Result<Arc<QueryResult>, String> {
-        let dialect = query.resolve_dialect(budget)?;
-        let mut resolved = budget.clone();
-        resolved.ebv_semantics = Some(dialect.ebv);
-        resolved.exists_semantics = Some(dialect.exists);
+        let resolved = budget.clone().with_versions(query.versions())?;
         self.get_or_eval(graph, query.query_for_budget(&resolved), version, &resolved)
     }
 

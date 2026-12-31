@@ -1,7 +1,7 @@
 # Version-pinned EBV rules
 
 `QueryBudget.ebv_semantics` selects effective boolean value rules only.
-`None` uses a recognized query `VERSION` announcement, otherwise
+`None` uses a recognized `VERSION` announcement of the query or update, otherwise
 `EbvSemantics::Rec2013`. `Some(Rec2013)` explicitly pins the published
 [21 March 2013 Recommendation §17.2.2](https://www.w3.org/TR/2013/REC-sparql11-query-20130321/#ebv).
 `Some(Draft20260912)` selects the EBV change in the
@@ -31,31 +31,46 @@ when an integration first wraps parsed algebra. `PreparedQuery::with_query`
 retains that metadata across a structural rewrite. Bare `From<Query>`/`into_query` carry
 algebra alone; callers must retain announcement metadata separately.
 
+## Updates
+
+Every function that takes the text of an update follows its announcement in the same way:
+in the `WHERE` of each operation, and in the expressions there. A `VERSION` can stand in the
+prologue of any operation and holds for the whole request, so labels that ask for different
+rules are refused before anything changes. `PreparedUpdate` keeps the labels across `bind`.
+
+The algebra of an update has no labels. A caller that checks or rewrites it first calls
+`parse_update`, which returns the algebra with a budget that selects the announced rules:
+
+```rust
+let (update, budget) = sparq_engine::parse_update(text, &budget)?;
+check(&update)?;
+sparq_engine::update_in_place_algebra_with_budget(&mut graph, &update, None, None, &budget)?;
+```
+
+`QueryBudget::with_versions(&labels)` does the second half alone. `versioned_text(&labels,
+&algebra)` writes rewritten algebra as text with its labels. `parse_update_rec2013` is for a
+caller that knows the rules of 2013 only: it rejects every label but `1.1`.
+
+## Your own parser
+
 Integrations that configure their own parser call
 `sparq_engine::parse_versioned_query(parser, text)` (or
 `parse_versioned_update`) and pass the labels to `from_query_with_versions`.
-These use only the stable upstream `spargebra` 0.4.6 API, so they compile
-unchanged for crates.io consumers. The configured parser (base IRI, prefixes,
-custom aggregates) parses the unchanged text and is the syntax authority. Labels
-are then read from the accepted leading prologue only. Comments, IRIs, prefixed
+The configured parser (base IRI, prefixes, custom aggregates) parses the unchanged text and
+returns the labels with the algebra. Comments, IRIs, prefixed
 names and literals never contribute labels. Syntax errors keep the parser's
-text; `VersionedParseError::is_prologue` marks a declaration that could not be
-accounted for, which is refused rather than guessed. Upstream's optional
-`standard-unicode-escaping` feature decodes `\uXXXX` before its grammar, so an
-escaped line feed can end a comment. Any crate in a dependency graph may enable
-that feature, so for such text the helper asks the linked parser for its mode
-and scans the same decoded text.
+text.
+
+## Scope
 
 Every query entry point installs its own selection. The executor copies it
 once into its local vocabulary, inherited by GRAPH/EXISTS and shared read-only
 with Rayon workers. Nested public engine invocations use their own option or
 default and restore the outer query on return/unwind. Per-row EBV does not
-read a global or thread-local selector. UPDATE and the PATHS extension remain
-REC 2013 only: they reject other VERSION labels; budgeted UPDATE also rejects
-an explicit draft option. UPDATE protocol rewrites use
-`parse_update_rec2013` before discarding parser metadata. The parser still
-accepts every label syntactically (`parse_versioned_update` retains them all);
-syntax acceptance does not establish an executable dialect.
+read a global or thread-local selector. The PATHS extension remains
+REC 2013 only and rejects other VERSION labels. So do updates of the Solid and LWS servers,
+of SHACL rules, of `sparq-crdt`, `sparq-forms` and `sparq-prov`. The parser still
+accepts every label syntactically; syntax acceptance does not establish an executable dialect.
 
 Custom-aggregate parsing, inline OVER rewriting and text/structured EXPLAIN
 ANALYZE preserve the same announcements. The opt-in engine result cache includes the resolved rules in
@@ -65,7 +80,7 @@ explicit budget option or REC 2013. Contradictions reject before cache lookup.
 
 The proof evaluator explicitly pins REC 2013 and rejects contradictory query
 announcements. Its existing serialized dialect/request identity stays unchanged.
-The W3C runner selects the pinned drafts for `sparql12` and `sparql12/` query suites and REC
+The W3C runner selects the pinned drafts for `sparql12` and `sparql12/` suites and REC
 2013 for earlier suites; expected results and conformance floors are untouched.
 New native/model and actual-guest definitions require fresh execution under the
 combined source; historical receipts do not attest this change.
@@ -74,5 +89,5 @@ Public Python ASK/SELECT-count, LWS/Solid dataset rewrites, geo/text/vector rewr
 and SHACL pre-binding retain query announcements. SHACL retains its existing
 lenient ill-formed-shape policy when labels cannot be resolved. HTTP clients
 must announce `VERSION "1.2"` (or `1.2-basic`) to select the draft rules; unannounced
-queries use REC 2013. Service-description version IRIs describe available query
-syntax, not a full draft-conformance guarantee or UPDATE dialect selection.
+queries and updates use REC 2013. Service-description version IRIs describe available query
+syntax, not a full draft-conformance guarantee.

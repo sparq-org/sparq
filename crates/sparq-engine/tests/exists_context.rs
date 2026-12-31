@@ -241,12 +241,6 @@ fn the_option_and_the_announcement_select_the_rule() {
         let plan = explain_analyze(&graph, &format!("{version} {prefix} SELECT * {{ {pattern}")).unwrap();
         assert_eq!(plan.contains("rows=0"), !found, "{plan}");
     }
-    // As with the rule for boolean values, an update can't choose.
-    let update = "PREFIX : <http://e/> INSERT DATA { :a :p 7 }";
-    let mut copy = graph.fork();
-    let draft = budget(ExistsSemantics::Draft20261222);
-    assert!(sparq_engine::update_in_place_with_budget(&mut copy, update, &draft).unwrap_err().contains("EXISTS"));
-    sparq_engine::update_in_place_with_budget(&mut copy, update, &budget(ExistsSemantics::Rec2013)).unwrap();
 }
 
 #[cfg(feature = "result-cache")]
