@@ -45,8 +45,7 @@ const NEED_C: [&str; 27] = [
     "NOT EXISTS { ?a :r ?b } && ?c > 1",
 ];
 
-const DO_NOT_NEED_C: [&str; 26] = [
-    "true",
+const DO_NOT_NEED_C: [&str; 25] = [
     "?a > 1",
     "?c > 1 || ?a > 1",
     "?a > 1 || ?c > 1",
@@ -78,8 +77,19 @@ const DO_NOT_NEED_C: [&str; 26] = [
 #[test]
 fn conditions_that_need_a_match() {
     for e in NEED_C {
-        let q = |inner: &str| format!("SELECT * {{ ?a :p ?b {inner} FILTER({e}) }}");
-        becomes(&q("OPTIONAL { ?b :q ?c }"), &q("{ ?b :q ?c }"));
+        // `BOUND` says nothing after the join.
+        let after = match e {
+            "BOUND(?c)" => String::new(),
+            "IF(BOUND(?c), ?a = 1, false && ?c)" => "FILTER(?a = 1)".to_owned(),
+            e => format!(
+                "FILTER({})",
+                e.replace("BOUND(?c) && ", "").replace("BOUND(?c)", "true")
+            ),
+        };
+        becomes(
+            &format!("SELECT * {{ ?a :p ?b OPTIONAL {{ ?b :q ?c }} FILTER({e}) }}"),
+            &format!("SELECT * {{ ?a :p ?b {{ ?b :q ?c }} {after} }}"),
+        );
     }
     for e in DO_NOT_NEED_C {
         stays(&format!(
@@ -219,6 +229,18 @@ fn conditions_refuse_missing_values() {
 }
 
 #[test]
+fn a_bound_variable_in_an_optional() {
+    becomes(
+        "SELECT * { ?d :r ?a OPTIONAL { ?a :p ?b OPTIONAL { ?b :q ?c } FILTER(BOUND(?c) && ?c != ?d) } }",
+        "SELECT * { ?d :r ?a OPTIONAL { ?a :p ?b { ?b :q ?c } FILTER(?c != ?d) } }",
+    );
+    becomes(
+        "SELECT * { ?d :r ?a OPTIONAL { ?a :p ?b OPTIONAL { ?b :q ?c } FILTER(BOUND(?c)) } }",
+        "SELECT * { ?d :r ?a OPTIONAL { ?a :p ?b { ?b :q ?c } } }",
+    );
+}
+
+#[test]
 fn where_the_optional_stands() {
     for (before, after) in [
         ("SELECT * {", "?a :r ?d FILTER(?c > 1) }"),
@@ -281,8 +303,8 @@ fn where_it_must_stay() {
             "} FILTER(?c > 1) }",
         ),
         ("SELECT * { GRAPH ?c {", "} FILTER(?c > 1) }"),
-        ("SELECT * {", "BIND(1 AS ?d) FILTER(?c > 1 || ?d = 1) }"),
-        ("SELECT * { { VALUES ?c { 1 } } {", "} FILTER(?c > 1) }"),
+        ("SELECT * {", "BIND(?b AS ?d) FILTER(?c > 1 || ?d = 1) }"),
+        ("SELECT * { { VALUES ?c { 1 2 } } {", "} FILTER(?c > 1) }"),
         // Another variable of the same name.
         ("SELECT * { { SELECT ?a (1 AS ?x) {", "} } FILTER(?c > 1) }"),
         (

@@ -37,8 +37,13 @@ fn capped(max_bytes: usize) -> QueryBudget {
     QueryBudget { max_bytes: Some(max_bytes), ..QueryBudget::unlimited() }
 }
 
+/// The query without the rewrite pass, which computes constant texts before the run.
+fn as_written(q: &str) -> PreparedQuery {
+    PreparedQuery::from(spargebra::SparqlParser::new().parse_query(q).unwrap())
+}
+
 fn run(g: &Graph, q: &str, budget: &QueryBudget) -> Result<QueryResult, QueryFailure> {
-    query_prepared_with_budget_detailed(g, &PreparedQuery::parse(q).unwrap(), budget)
+    query_prepared_with_budget_detailed(g, &as_written(q), budget)
 }
 
 fn cell(r: &QueryResult) -> String {
@@ -848,7 +853,7 @@ fn many_medium_strings_are_refused_together() {
 
 fn filter_expression(e: &str) -> Expression {
     use spargebra::{algebra::GraphPattern as G, Query::Select};
-    let q = PreparedQuery::parse(&format!("SELECT ?n {{ FILTER({e}) }}")).unwrap();
+    let q = as_written(&format!("SELECT ?n {{ FILTER({e}) }}"));
     let Select { pattern: G::Project { inner, .. }, .. } = q.query() else { panic!("{e}") };
     let G::Filter { expr, .. } = &**inner else { panic!("{e}") };
     expr.clone()

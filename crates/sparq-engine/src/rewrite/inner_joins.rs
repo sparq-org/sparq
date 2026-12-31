@@ -6,8 +6,9 @@
 //! The same holds for the condition of an outer `OPTIONAL` and the ones in its group.
 
 use super::join;
-use super::unused::{calls_out, variables, CallsNothing, Each};
-use crate::algebra_walk::{all_expr, all_pattern};
+use super::constants::truth;
+use super::unused::{calls_out, pattern_calls_out, variables, Each};
+use crate::algebra_walk::all_expr;
 use oxrdf::Variable;
 use rustc_hash::FxHashMap;
 use spargebra::algebra::{Expression, Function, GraphPattern};
@@ -65,8 +66,7 @@ pub(super) fn below(
     let all = ((1u32 << pass.variables.len()) - 1) as Set;
     let new = pass.joined(pattern, all & !elsewhere)?;
     // Fewer solutions mean fewer calls, and a caller can see those.
-    let unseen =
-        !calls_out(condition) && all_pattern(pattern, &mut CallsNothing { volatile: true });
+    let unseen = !calls_out(condition) && !pattern_calls_out(pattern);
     unseen.then_some(new)
 }
 
@@ -311,6 +311,7 @@ fn refuses(e: &Expression, unbound: &[&Variable]) -> bool {
         E::And(a, b) => refuses(a) || refuses(b),
         E::Or(a, b) => refuses(a) && refuses(b),
         E::Bound(v) => unbound.contains(&v),
+        E::Literal(_) => truth(e) == Some(false),
         E::If(a, b, c) => fails(a) || refuses(c) && (refuses(a) || refuses(b)),
         E::Coalesce(list) => list.iter().all(refuses),
         E::In(a, list) => fails(a) || list.iter().all(fails),

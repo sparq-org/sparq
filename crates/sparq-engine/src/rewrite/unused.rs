@@ -449,7 +449,7 @@ impl Pass {
             return false;
         };
         self.looks = looks;
-        if !all_pattern(right, &mut CallsNothing { volatile: true }) || on.is_some_and(calls_out) {
+        if pattern_calls_out(right) || on.is_some_and(calls_out) {
             return false;
         }
         let mut inside = Mentions::default();
@@ -518,9 +518,14 @@ pub(super) fn calls_out(e: &Expression) -> bool {
     !all_expr(e, &mut CallsNothing { volatile: true })
 }
 
-pub(super) struct CallsNothing {
+/// The same for a pattern.
+pub(super) fn pattern_calls_out(p: &GraphPattern) -> bool {
+    !all_pattern(p, &mut CallsNothing { volatile: true })
+}
+
+struct CallsNothing {
     /// Functions with a new value for each call are fine.
-    pub(super) volatile: bool,
+    volatile: bool,
 }
 
 impl Visitor for CallsNothing {

@@ -43,6 +43,79 @@ impl Random {
 
 const POOL: [&str; 6] = ["?a", "?b", "?c", "?d", "?e", "?f"];
 
+const CONSTANTS: [&str; 30] = [
+    "1",
+    "2",
+    "-3",
+    "0",
+    "2.50",
+    "1e0",
+    "true",
+    "false",
+    "\"\"",
+    "\"a\"",
+    "\"Bc\"",
+    "\"1\"",
+    "\" 7 \"",
+    "\"true\"",
+    "\"a\"@en",
+    "\"b\"@en-GB",
+    "\"http://ex/n1\"",
+    "\"01\"^^integer>",
+    "\"x\"^^integer>",
+    "\"-0\"^^double>",
+    "\"NaN\"^^double>",
+    "\"INF\"^^float>",
+    "\"0\"^^boolean>",
+    "\"9223372036854775807\"^^integer>",
+    "\"2020-02-29T10:00:00Z\"^^dateTime>",
+    "\"2020-02-29\"^^date>",
+    "\"P1D\"^^dayTimeDuration>",
+    ":n1",
+    ":n2",
+    "\"c\"^^other>",
+];
+
+const FUNCTIONS: [&str; 19] = [
+    "STR",
+    "LANG",
+    "DATATYPE",
+    "IRI",
+    "ABS",
+    "CEIL",
+    "FLOOR",
+    "ROUND",
+    "STRLEN",
+    "UCASE",
+    "LCASE",
+    "ENCODE_FOR_URI",
+    "YEAR",
+    "MONTH",
+    "DAY",
+    "isIRI",
+    "isBLANK",
+    "isLITERAL",
+    "isNUMERIC",
+];
+
+const FUNCTIONS_OF_TWO: [&str; 11] = [
+    "CONCAT",
+    "LANGMATCHES",
+    "SUBSTR",
+    "CONTAINS",
+    "STRSTARTS",
+    "STRENDS",
+    "STRBEFORE",
+    "STRAFTER",
+    "STRLANG",
+    "STRDT",
+    "sameTerm",
+];
+
+const TYPES: [&str; 8] = [
+    "string", "boolean", "integer", "decimal", "double", "float", "dateTime", "date",
+];
+
 /// Random query text. New variables get numbers, because BIND needs a fresh one.
 struct Text {
     r: Random,
@@ -69,9 +142,70 @@ impl Text {
         };
         format!("{s} {} {o} .", self.r.one(&[":p", ":q", ":r"]))
     }
+    /// An expression without variables. Many are errors.
+    fn constant(&mut self, depth: usize) -> String {
+        const XSD: &str = "http://www.w3.org/2001/XMLSchema#";
+        if depth == 0 {
+            return self.r.one(&CONSTANTS).replace("^^", &format!("^^<{XSD}"));
+        }
+        let (a, b) = (self.constant(depth - 1), self.constant(depth - 1));
+        match self.r.below(9) {
+            0 => format!("({a} {} {b})", self.r.one(&["+", "-", "*", "/"])),
+            1 => format!(
+                "({a} {} {b})",
+                self.r.one(&["=", "!=", "<", "<=", ">", ">=", "&&", "||"])
+            ),
+            2 => format!("{}({a})", self.r.one(&["-", "+", "!", "!!"])),
+            3 => format!("{}({a}, {b})", self.r.one(&FUNCTIONS_OF_TWO)),
+            4 | 5 => format!("{}({a})", self.r.one(&FUNCTIONS)),
+            6 | 7 => format!("<{XSD}{}>({a})", self.r.one(&TYPES)),
+            _ => {
+                let c = self.constant(0);
+                match self.r.below(4) {
+                    0 => format!("IF({a}, {b}, {c})"),
+                    1 => format!("COALESCE({a}, {b}, {c})"),
+                    2 => format!("({a} IN ({b}, {c}))"),
+                    _ => format!("SUBSTR({a}, {b}, {c})"),
+                }
+            }
+        }
+    }
     fn condition(&mut self, depth: usize) -> String {
         let (a, b) = (self.var(), self.var());
-        match self.r.below(15) {
+        match self.r.below(19) {
+            15 => {
+                let c = self.constant(1);
+                format!("({a} {} {c})", self.r.one(&["<", ">=", "=", "!="]))
+            }
+            16 => format!(
+                "{}(STR({a}) {})",
+                self.r.one(&["", "", "", "!"]),
+                self.r.one(&[
+                    "= \"http://ex/n1\"",
+                    "= STR(:n2)",
+                    "IN (\"http://ex/n1\", STR(:n3))",
+                    "= \"1\"",
+                    "!= \"http://ex/n1\"",
+                ])
+            ),
+            17 => {
+                let c = self.condition(depth.saturating_sub(1));
+                match self.r.below(5) {
+                    0 => format!("(({c}) = {})", self.r.one(&["true", "false"])),
+                    1 => format!("(({c}) != {})", self.r.one(&["true", "false"])),
+                    2 => format!("IF({c}, true, false)"),
+                    3 => format!("!!({c})"),
+                    _ => format!("(({c}) = ({a} > 1))"),
+                }
+            }
+            18 => {
+                let (c, d) = (self.condition(0), self.constant(1));
+                match self.r.below(3) {
+                    0 => format!("({c} {} {d})", self.r.one(&["&&", "||"])),
+                    1 => format!("({d} {} {c})", self.r.one(&["&&", "||"])),
+                    _ => format!("IF({d}, {c}, {a})"),
+                }
+            }
             0 => format!("BOUND({a})"),
             1 => format!("!BOUND({a})"),
             2 => format!("{a} != {b}"),
@@ -107,7 +241,15 @@ impl Text {
             } else {
                 self.triple()
             };
-            text += &match self.r.below(14) {
+            text += &match self.r.below(16) {
+                14 => {
+                    let c = self.constant(1);
+                    format!(" BIND({c} AS {})", self.fresh())
+                }
+                15 => {
+                    let c = self.constant(0);
+                    format!(" VALUES {} {{ {c} }}", self.fresh())
+                }
                 0 | 1 => self.triple(),
                 2..=4 => format!(" OPTIONAL {{ {inner} }}"),
                 5 => format!(" OPTIONAL {{ {inner} FILTER({}) }}", self.condition(0)),
@@ -244,8 +386,8 @@ fn answer(graph: &Graph, q: &Query) -> Result<Vec<String>, String> {
     Ok(rows)
 }
 
-#[test]
-fn random_queries_keep_their_answers() {
+/// The number of runs, and what makes the queries.
+fn random() -> (usize, Text) {
     let number = |name, default| {
         std::env::var(name)
             .ok()
@@ -253,10 +395,40 @@ fn random_queries_keep_their_answers() {
             .unwrap_or(default)
     };
     let (runs, seed) = (number("REWRITE_RUNS", 3000), number("REWRITE_SEED", 1));
-    let mut text = Text {
-        r: Random(0x9e37_79b9_7f4a_7c15 ^ (seed as u64).wrapping_mul(0x2545_f491_4f6c_dd1d)),
-        new: 0,
-    };
+    let seed = (seed as u64).wrapping_mul(0x2545_f491_4f6c_dd1d);
+    let r = Random(0x9e37_79b9_7f4a_7c15 ^ seed);
+    (runs, Text { r, new: 0 })
+}
+
+/// The computed value is the same term, also if another function reads it.
+#[test]
+fn random_constants_keep_their_values() {
+    let graph = Graph::default();
+    let (runs, mut text) = random();
+    let (mut with_value, mut total) = (0, 0);
+    for _ in 0..runs * 3 {
+        let depth = 1 + text.r.below(3);
+        let (e, f) = (text.constant(depth), text.r.one(&FUNCTIONS));
+        let q = format!("SELECT * {{ BIND({e} AS ?a) BIND({f}(?a) AS ?b) BIND(?a = 1 AS ?c) }}");
+        let raw = SparqlParser::new()
+            .with_prefix("", "http://ex/")
+            .unwrap()
+            .parse_query(&q);
+        let Ok(raw) = raw else { continue };
+        let expected = answer(&graph, &raw).unwrap();
+        total += 1;
+        with_value += usize::from(!expected[0].starts_with("[None"));
+        let Some(new) = rewrite_query_ref(&raw) else {
+            continue;
+        };
+        assert_eq!(expected, answer(&graph, &new).unwrap(), "{q}\n{new}");
+    }
+    assert!(with_value * 6 > total, "{with_value} of {total}");
+}
+
+#[test]
+fn random_queries_keep_their_answers() {
+    let (runs, mut text) = random();
     let (mut changed, mut with_rows) = (0, 0);
     let mut graph = Graph::default();
     for run in 0..runs {

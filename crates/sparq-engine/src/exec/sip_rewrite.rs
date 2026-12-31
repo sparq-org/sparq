@@ -425,6 +425,45 @@ pub(crate) fn is_cast(f: &spargebra::algebra::Function, args: &[Expression]) -> 
     args.len() == 1 && XsdCast::from_iri(name.as_ref()).is_some()
 }
 
+/// The value of an expression without variables, or `None` if it is an error. With `exact`,
+/// each operator reads the term as it reads the computed value. A cast to `xsd:string` for
+/// example writes a computed double in another way than a stored one.
+#[cfg(feature = "algebra-rewrite")]
+pub(crate) fn constant_value(e: &Expression, exact: Exact) -> Option<Term> {
+    let none = Bindings::unsorted(Vec::new(), Vec::new());
+    // A function can parse another query. The limits of the run around it don't count here.
+    let value = budget::with_budget(&crate::QueryBudget::default(), || {
+        eval_expr(&Graph::default(), &LocalVocab::default(), &none, &[], e).ok()
+    })?;
+    let term = value_as_term(&value)?;
+    if exact == Exact::No {
+        return Some(term);
+    }
+    let Value::Num(n) = value else {
+        return Some(term);
+    };
+    let same = match (n, as_numeric(&Value::Term(term.clone()))?) {
+        (Num::Int(a), Num::Int(b)) => a == b,
+        (Num::Dec(a), Num::Dec(b)) => a == b,
+        (Num::Float(a), Num::Float(b)) => exact == Exact::Number && a.to_bits() == b.to_bits(),
+        (Num::Double(a), Num::Double(b)) => exact == Exact::Number && a.to_bits() == b.to_bits(),
+        _ => false,
+    };
+    same.then_some(term)
+}
+
+/// What reads a computed value.
+#[cfg(feature = "algebra-rewrite")]
+#[derive(Clone, Copy, PartialEq)]
+pub(crate) enum Exact {
+    /// Only its term counts.
+    No,
+    /// A comparison, or an operator on numbers.
+    Number,
+    /// Any function.
+    Yes,
+}
+
 /// EXISTS can re-enter arbitrary graph evaluation, including a failing SERVICE.
 /// Inspect even short-circuit arms, since later solutions can reach them.
 pub(super) fn can_skip_expression(expr: &Expression) -> bool {

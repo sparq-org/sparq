@@ -1904,7 +1904,7 @@ mod tests {
             ttl.push_str(&format!("ex:s ex:p 1.{} .\n", "0".repeat(places)));
         }
         let g = Graph::load_str(&ttl, "turtle").unwrap();
-        let q = format!("{PFX} SELECT ?v WHERE {{ ex:s ex:p ?v FILTER(?v = 1 && BOUND(?v)) }}");
+        let q = format!("{PFX} SELECT ?v WHERE {{ ex:s ex:p ?v FILTER(?v = 1 && ?v < 2) }}");
         assert_eq!(assert_declines(&g, &q).len(), 9);
         let restricted = q.replace("ex:s ex:p ?v", "ex:s ex:p ?v . ex:s ex:q ?v");
         ttl.push_str("ex:s ex:q 1.000 .\n");
@@ -1924,7 +1924,7 @@ mod tests {
         .unwrap();
         let rows = assert_on_off_equal(&g, &q);
         assert_eq!(rows.len(), 3);
-        let oracle = q.replace(r#"?v = "hi"@EN"#, r#"!(?v != "hi"@EN)"#);
+        let oracle = q.replace(r#"?v = "hi"@EN"#, r#"COALESCE(?v = "hi"@EN, false)"#);
         assert_eq!(rows, assert_declines(&g, &oracle));
         // Variable joins share the same language key.
         let join =
@@ -1958,10 +1958,10 @@ mod tests {
                FILTER(?name = ?name2) }}"
         );
         let on = assert_on_off_equal(&g, &q);
-        // Independent oracle: `!(?a != ?b)` has the same three-valued keep-set as
-        // `?a = ?b` (error stays error, both eliminate) but is NOT a top-level
-        // equality conjunct, so it takes the verbatim path.
-        let oracle = assert_declines(&g, &q.replace("FILTER(?name = ?name2)", "FILTER(!(?name != ?name2))"));
+        // Independent oracle: `COALESCE(?a = ?b, false)` keeps the same rows as `?a = ?b`
+        // (an error becomes false, both eliminate) but is NOT a top-level equality
+        // conjunct, so it takes the verbatim path.
+        let oracle = assert_declines(&g, &q.replace("FILTER(?name = ?name2)", "FILTER(COALESCE(?name = ?name2, false))"));
         assert_eq!(on, oracle);
         // Exactly one intersecting author.
         assert_eq!(on.len(), 1);
@@ -2201,7 +2201,7 @@ mod tests {
         let g = load("<http://ex/a> <http://ex/p> \"v\" .\n<http://ex/b> <http://ex/q> \"v\" .\n");
         let q = format!(
             "{PFX} SELECT ?x ?y WHERE {{ <http://ex/a> ex:p ?x . <http://ex/b> ex:q ?y . \
-             FILTER(?x = ?y || false) }}"
+             FILTER(?x = ?y || ?x = 7) }}"
         );
         let out = assert_declines(&g, &q);
         assert_eq!(out.len(), 1, "the disjunction still keeps the row: {:?}", out);

@@ -4,7 +4,7 @@
 //! `spargebra` algebra, applied once by [`crate::PreparedQuery::parse`] (and the
 //! EXPLAIN parse sites) BEFORE evaluation. It is the fix for the SP2Bench
 //! complex-shape latency deficit (design record:
-//! `research/sp2bench-complex-shape-deficit.md` §2.1 / §2.5 / §4). Four rewrites:
+//! `research/sp2bench-complex-shape-deficit.md` §2.1 / §2.5 / §4). Five rewrites:
 //!
 //! **(a) Equality substitution** — `FILTER(?v = <iri>)` (also `<iri> = ?v` and
 //! `sameTerm(?v, <iri>)`) whose `?v` occurs in the group's triple patterns folds
@@ -33,6 +33,8 @@
 //!
 //! **(d) OPTIONAL with a condition that needs it** becomes a join: see `inner_joins`.
 //!
+//! **(e) Constant parts of conditions** are computed once: see `constants`.
+//!
 //! **Conservatism is load-bearing.** Any shape that does not *exactly* meet a
 //! rewrite's conditions is returned VERBATIM — the un-rewritten algebra is the
 //! current behaviour, so declining is always safe. The pass never crosses an
@@ -46,6 +48,7 @@ use spargebra::term::{NamedNodePattern, TermPattern, TriplePattern};
 use spargebra::Query;
 use std::borrow::Cow;
 
+mod constants;
 mod inner_joins;
 #[cfg(test)]
 mod test_queries;
@@ -89,12 +92,17 @@ pub fn rewrite_query_ref(query: &Query) -> Option<Query> {
 }
 
 fn rewrite_patterns(query: &Query) -> Option<Query> {
+    // With its constants in place, a condition says more to the other rewrites.
+    let rewrite = |p: &GraphPattern| match constants::compute(p) {
+        Some(p) => Some(rewrite_pattern(&p).unwrap_or(p)),
+        None => rewrite_pattern(p),
+    };
     match query {
         Query::Select {
             dataset,
             pattern,
             base_iri,
-        } => rewrite_pattern(pattern).map(|pattern| Query::Select {
+        } => rewrite(pattern).map(|pattern| Query::Select {
             dataset: dataset.clone(),
             pattern,
             base_iri: base_iri.clone(),
@@ -103,7 +111,7 @@ fn rewrite_patterns(query: &Query) -> Option<Query> {
             dataset,
             pattern,
             base_iri,
-        } => rewrite_pattern(pattern).map(|pattern| Query::Ask {
+        } => rewrite(pattern).map(|pattern| Query::Ask {
             dataset: dataset.clone(),
             pattern,
             base_iri: base_iri.clone(),
@@ -113,7 +121,7 @@ fn rewrite_patterns(query: &Query) -> Option<Query> {
             dataset,
             pattern,
             base_iri,
-        } => rewrite_pattern(pattern).map(|pattern| Query::Construct {
+        } => rewrite(pattern).map(|pattern| Query::Construct {
             template: template.clone(),
             dataset: dataset.clone(),
             pattern,
@@ -123,7 +131,7 @@ fn rewrite_patterns(query: &Query) -> Option<Query> {
             dataset,
             pattern,
             base_iri,
-        } => rewrite_pattern(pattern).map(|pattern| Query::Describe {
+        } => rewrite(pattern).map(|pattern| Query::Describe {
             dataset: dataset.clone(),
             pattern,
             base_iri: base_iri.clone(),
@@ -147,6 +155,14 @@ fn rewrite_pair(
     ))
 }
 
+/// The condition over patterns that a join has changed, or `None` if it always holds:
+/// `BOUND` of a variable that now has a value everywhere says nothing any more.
+fn condition_over(e: &Expression, below: &[&GraphPattern]) -> Option<Expression> {
+    let mut e = e.clone();
+    constants::Pass::default().condition(&mut e, below);
+    (constants::truth(&e) != Some(true)).then_some(e)
+}
+
 /// Bottom-up transform, except that a condition turns the `OPTIONAL`s below it into joins
 /// first. `Some` propagates every local or descendant rewrite;
 /// `None` borrows the original subtree. A FILTER consumes an already rewritten
@@ -168,6 +184,10 @@ fn rewrite_pattern(p: &GraphPattern) -> Option<GraphPattern> {
             let joined = expression
                 .as_ref()
                 .and_then(|e| inner_joins::below(e, Some(left), right));
+            let expression = match (expression, &joined) {
+                (Some(on), Some(right)) => condition_over(on, &[left, right]),
+                _ => expression.clone(),
+            };
             let new = rewrite_pair(left, joined.as_ref().unwrap_or(right));
             let (left, right) = match (new, joined) {
                 (Some(new), _) => new,
@@ -177,16 +197,23 @@ fn rewrite_pattern(p: &GraphPattern) -> Option<GraphPattern> {
             Some(G::LeftJoin {
                 left,
                 right,
-                expression: expression.clone(),
+                expression,
             })
         }
         G::Lateral { left, right } => {
             rewrite_pair(left, right).map(|(left, right)| G::Lateral { left, right })
         }
         G::Filter { expr, inner } => {
-            let joined = inner_joins::below(expr, None, inner);
-            let inner = joined.map_or(Cow::Borrowed(inner.as_ref()), Cow::Owned);
-            rewrite_filter(expr, rewrite_pattern(&inner).map_or(inner, Cow::Owned))
+            let Some(joined) = inner_joins::below(expr, None, inner) else {
+                let inner = rewrite_pattern(inner).map_or(Cow::Borrowed(&**inner), Cow::Owned);
+                return rewrite_filter(expr, inner);
+            };
+            let expr = condition_over(expr, &[&joined]);
+            let new = rewrite_pattern(&joined).unwrap_or(joined);
+            match expr {
+                Some(expr) => rewrite_filter(&expr, Cow::Owned(new)),
+                None => Some(new),
+            }
         }
         G::Union { left, right } => {
             rewrite_pair(left, right).map(|(left, right)| G::Union { left, right })
