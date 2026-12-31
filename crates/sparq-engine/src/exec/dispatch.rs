@@ -3462,7 +3462,8 @@ pub(super) fn intern_remote_row(graph: &Graph, local: &mut LocalVocab, row: &[Op
 /// * `Ok(Some(service_bindings))` — the bound-join applied: a remote relation
 ///   restricted to `left`'s bound join-key tuples, ready for the caller to join (or
 ///   left-outer-join) with `left` exactly as it would the verbatim relation. The
-///   answer is identical to the unbound-then-local-join path.
+///   answer is identical to the unbound-then-local-join path, except that a blank node
+///   in the answers to two requests counts as two: its name means nothing outside an answer.
 /// * `Ok(None)` — the pushdown does NOT apply (the right side is not a SERVICE, there is
 ///   no shared bound join var, or a join key is unbound or cannot be sent). The caller
 ///   falls back to the verbatim SERVICE path.
@@ -3654,8 +3655,13 @@ pub(super) fn bound_join_to_endpoint(
                 }
                 Some(_) => {}
             },
-            // Too many solutions for the endpoint. It said so ahead of the first one.
-            Err(e) if chunk.len() > 1 && e.contains(sparq_engine_service::service::SERVICE_CUT_MARKER) => {
+            // Too many solutions for the endpoint. It said so ahead of the first one: any other
+            // error can quote the same words from the answer.
+            Err(e)
+                if chunk.len() > 1
+                    && acc_rows.len() == first
+                    && e.contains(sparq_engine_service::service::SERVICE_CUT_MARKER) =>
+            {
                 let (first, second) = chunk.split_at(chunk.len() / 2);
                 blocks.extend([second, first]);
             }

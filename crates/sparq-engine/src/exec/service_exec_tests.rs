@@ -297,7 +297,7 @@ impl Transport for Limited {
 #[test]
 fn a_cut_answer_is_asked_for_in_halves() {
     let mut names = String::from("@prefix ex: <http://ex/> .\n");
-    for (person, count) in [("alice", 3), ("bob", 1), ("carol", 2)] {
+    for (person, count) in [("alice", 1), ("bob", 2), ("carol", 3)] {
         (0..count).for_each(|n| names += &format!("ex:{person} ex:name \"{person} {n}\" .\n"));
     }
     let ask = |most, silent| {
@@ -316,14 +316,15 @@ fn a_cut_answer_is_asked_for_in_halves() {
     let (whole, requests) = ask(100, "");
     let whole = whole.unwrap();
     assert_eq!((whole.len(), requests), (6, 1));
-    // All three, the first person, then the other two.
-    assert_eq!(ask(4, ""), (Ok(whole), 3));
-    let (res, _) = ask(3, "");
+    // All three, the first person, the other two, and each of those.
+    assert_eq!(ask(4, ""), (Ok(whole), 5));
+    let (res, requests) = ask(3, "");
     assert!(res.unwrap_err().contains(sparq_engine_service::service::SERVICE_CUT_MARKER));
-    // Nothing of the halves that came before stays.
-    let (rows, _) = ask(2, "SILENT");
+    assert_eq!(requests, 5);
+    // The last request fails. Nothing of the halves that came before stays.
+    let (rows, requests) = ask(3, "SILENT");
     let rows = rows.unwrap();
-    assert_eq!(rows.len(), 3);
+    assert_eq!((rows.len(), requests), (3, 5));
     assert!(rows.iter().all(|row| row[1].is_none()));
 }
 
@@ -333,6 +334,24 @@ impl Transport for InTurn {
     fn fetch(&self, _e: &str, _q: &str) -> Result<String, String> {
         Ok(self.0.borrow_mut().next().expect("one document for each request"))
     }
+}
+
+/// An answer that is broken after its first solution isn't taken for one that was cut off, whatever
+/// words are in it. The solutions before would come twice.
+#[test]
+fn a_broken_answer_is_not_asked_for_in_halves() {
+    let marker = sparq_engine_service::service::SERVICE_CUT_MARKER;
+    let person = r#""s":{"type":"uri","value":"http://ex/alice"}"#;
+    let broken = format!(
+        r#"{{"head":{{"vars":["s","name"]}},"results":{{"bindings":[
+           {{{person}}},{{{person},"name":{{"type":"{marker}","value":"x"}}}}]}}}}"#
+    );
+    // There is no second document.
+    let _g = service_transport::install(Box::new(InTurn(RefCell::new(vec![broken].into_iter()))));
+    let q = "PREFIX ex: <http://ex/> SELECT ?s ?name WHERE \
+             { ?s a ex:Person . SERVICE <http://r/> { ?s ex:name ?name } }";
+    let error = eval_select(&three_persons(), &pattern(q)).map(|_| ()).unwrap_err();
+    assert!(error.contains(marker), "{error}");
 }
 
 #[test]
