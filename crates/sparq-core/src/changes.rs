@@ -27,7 +27,7 @@ impl Graph {
     ///
     /// Two states with the same base (one is a fork of the other, and neither was compacted
     /// since) are compared by their pending changes alone. Otherwise the triples of both are
-    /// read once, as ids.
+    /// read once, as ids. A named graph that a fork still shares is not read at all.
     ///
     /// # Errors
     /// The first named graph that cannot be opened.
@@ -40,11 +40,17 @@ impl Graph {
             }
         };
         add(None, &[self], &[older]);
+        if self.named.is_shared_with(&older.named) {
+            return Ok(all);
+        }
+        let unique = [self, older].iter().all(|g| !g.named_index.has_duplicates(g.named.len()));
         for (i, (name, graph)) in self.named.iter().enumerate() {
             let same = |other: &&(Term, NamedGraph)| other.0 == *name;
             match older.named.get(i).filter(same) {
-                Some((_, old)) if !self.has_duplicates(name) && !older.has_duplicates(name) => {
-                    add(Some(name), &[graph.try_graph()?], &[old.try_graph()?]);
+                Some((_, old)) if unique || !(self.has_duplicates(name) || older.has_duplicates(name)) => {
+                    if !graph.is_shared_with(old) {
+                        add(Some(name), &[graph.try_graph()?], &[old.try_graph()?]);
+                    }
                 }
                 _ if self.named_graph_index(name) == Some(i) => {
                     add(Some(name), &self.all_named(name)?, &older.all_named(name)?);

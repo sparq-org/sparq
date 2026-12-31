@@ -221,6 +221,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `Graph::check_writable`, `commit_txn_ops` and the update entry points return an error
   until the store is reopened, which recovers the frame. A caller that commits a frame
   itself must call `finish_txn` before the next commit or update.
+- **sparq-core, sparq-server:** a commit to a store with many named graphs no longer copies
+  part of each of them. `Graph::fork` and `Graph::snapshot` of a dataset in memory share its
+  named graphs until one side changes them, and `Graph::compact` leaves a graph in memory
+  without pending changes as it is.
 
 - **sparq-core:** a journaled commit that creates named graphs is refused before it is
   written when the store has almost no graph slot ids left; `save` renumbers them.

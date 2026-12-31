@@ -174,6 +174,37 @@ fn graphs_with_one_name_count_as_one() {
 }
 
 #[test]
+fn graphs_that_a_fork_shares_are_not_compared() {
+    let mut older = load("<urn:s> <urn:p> <urn:o> .");
+    for i in 0..3 {
+        let mut graph = Graph::default();
+        graph.apply_delta(&[triple(i)], &[]).unwrap();
+        graph.compact().unwrap();
+        older.add_named(iri(&format!("g{i}")), graph).unwrap();
+    }
+    let mut newer = older.fork();
+    newer.apply_delta_to_named(1, &[triple(5)], &[]).unwrap();
+    newer.compact().unwrap();
+    // Without a common base, the triples of a graph are read. That is so for one graph here.
+    assert_eq!(full_comparisons(|| drop(newer.changes_since(&older).unwrap())), 1);
+    check(&newer, &older);
+
+    // A second graph with the name of a shared one adds to it.
+    let mut both = older.fork();
+    let mut graph = Graph::default();
+    graph.apply_delta(&[triple(7)], &[]).unwrap();
+    both.add_named(iri("g0"), graph).unwrap();
+    check(&both, &older);
+    assert_eq!(both.changes_since(&older).unwrap().len(), 1);
+
+    // Then a triple that moves from one of the two to the other is no change.
+    let mut moved = both.fork();
+    moved.apply_delta_to_named(3, &[triple(0)], &[]).unwrap();
+    moved.apply_delta_to_named(0, &[], &[triple(0)]).unwrap();
+    assert_eq!(moved.changes_since(&both).unwrap(), []);
+}
+
+#[test]
 fn a_number_without_a_term_stops_nothing() {
     let whole = load("<urn:a> <urn:p> <urn:b> .\n");
     let mut damaged = whole.fork();

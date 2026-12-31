@@ -269,7 +269,8 @@ pub(crate) fn load_dataset(
     graph.named = named
         .into_iter()
         .map(|(name, triples)| (dict.term(name), build(triples).into()))
-        .collect();
+        .collect::<Vec<_>>()
+        .into();
     graph.named_changed();
     Ok(graph)
 }

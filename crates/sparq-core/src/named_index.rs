@@ -11,13 +11,14 @@ type NameHashes = rustc_hash::FxBuildHasher;
 type NameHashes = std::hash::BuildHasherDefault<std::collections::hash_map::DefaultHasher>;
 use std::hash::BuildHasher;
 
+#[derive(Clone)]
 pub(super) struct Positions {
     pub first: usize,
     // Only duplicate names allocate; add_named deliberately permits them.
     pub duplicates: Vec<usize>,
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub(super) struct NamedIndex {
     table: HashTable<Positions>,
     hashes: NameHashes,
@@ -40,6 +41,11 @@ impl NamedIndex {
             COMPARISONS.with(|count| count.set(count.get().wrapping_add(1)));
             named[p.first].0 == *name
         })
+    }
+
+    /// Whether two of the `graphs` indexed graphs have the same name.
+    pub fn has_duplicates(&self, graphs: usize) -> bool {
+        self.table.len() != graphs
     }
 
     pub fn append(&mut self, named: &[(Term, NamedGraph)]) {

@@ -18,6 +18,8 @@
 //!   O(graph). (The very first fork of a freshly loaded flat graph pays a
 //!   one-time O(n) dictionary/cache freeze to mint the shared base; every later
 //!   generation is cheap, and compaction re-freezes, so the cost never recurs.)
+//!   Named graphs that a commit leaves alone are shared with the generation before it, and
+//!   compaction passes over them too.
 //! - [`apply`](ApplyUpdates::apply) is the unchanged T17 delta-overlay path
 //!   (`update_in_place`, measured 17 µs/update §4.3).
 //! - [`seal`](ApplyUpdates::seal) carries the **compaction policy**: published
