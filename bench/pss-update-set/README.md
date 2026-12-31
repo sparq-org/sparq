@@ -28,7 +28,7 @@ The interactive **LDP-CRUD** shapes a Solid pod-server issues — small
 | `put_document`   | `DELETE WHERE { GRAPH <r> {…} } ; INSERT DATA { GRAPH <r> {…} GRAPH <c> {…ldp:contains…} }` | `putDocument` |
 | `set_acl`        | `DELETE {…} INSERT {…} WHERE { OPTIONAL {…} }` (idempotent single-valued pointer) | `setAclPointer` / `putContainer` |
 | `delete_document`| `DROP SILENT GRAPH <r> ; DELETE WHERE { GRAPH <c> {…ldp:contains…} }` | resource DELETE |
-| `provision`      | one multi-op `INSERT DATA` creating a container + child resources + `.acl`s | pod provisioning burst |
+| `provision`      | one `INSERT DATA` creating a container, child resources and ACL pointers | pod provisioning burst |
 
 ## Two ways to run it
 
@@ -40,12 +40,12 @@ and reports sustained writes/s + commit-latency p50/p99/max. Optionally gate aga
 *recorded* QLever p99:
 
 ```sh
-# build JUST this bin (the other bench/serve spikes carry their own API drift):
+# Build the in-process driver from the repository root.
 ( cd bench/serve && cargo build --release --bin pss_update_throughput )
 ./bench/serve/target/release/pss_update_throughput --profile crud --updates 20000 --readers 4
 ./bench/serve/target/release/pss_update_throughput --profile provision --updates 2000 --children 8
-# parity gate against a recorded QLever p99 (ms); exit 1 on regression:
-./bench/serve/target/release/pss_update_throughput --profile crud --qlever-baseline-ms <recorded> --tolerance 1.0
+# Set QLEVER_P99_MS to a recorded QLever p99 in ms. Exit 1 on regression.
+./bench/serve/target/release/pss_update_throughput --profile crud --qlever-baseline-ms "$QLEVER_P99_MS" --tolerance 1.0
 ```
 
 `--readers N` runs concurrent point-query readers; their query count is reported (not
@@ -55,9 +55,10 @@ stress case; PSS's real per-pod set is KBs–MBs, e.g. `--base-triples 50000`).
 
 **Read the p99, not the single-client throughput.** `pss_update_throughput` is a SINGLE
 synchronous client (the interactive PSS shape — each LDP request blocks on its own
-commit), so its `updates/s` is bounded by `1/group-commit-window` (≈ 333/s at the 3 ms
-default) *no matter how fast the writer is* — one client never fills a batch window. The
-**binding interactive metric is p99 commit latency** (must sit inside the LDP request
+commit). A fixed group-commit window would cap throughput at `1/group-commit-window`
+(≈ 333/s at 3 ms). This driver uses adaptive commit by default, so a lone client can
+commit without waiting out that window.
+The **binding interactive metric is p99 commit latency** (must sit inside the LDP request
 budget). The writer's true aggregate ceiling under CONCURRENT clients is
 [`writer_spike`](../serve/README.md#writer_spike) (group-commit throughput at
 `max_batch` 1/16/256), not this binary.
@@ -71,25 +72,27 @@ machine-specific and are deliberately **not** committed anywhere — repo hygien
 hard-coded perf).
 
 ```sh
-# sparq (no auth = writable):
+# Run from the repository root in separate terminals. Use writable test stores.
 cargo run -p sparq-server --release -- --addr 127.0.0.1:7020
 
-# QLever (see ../qlever-olympics/README.md for the venv + qlever CLI; the Qleverfile
-# must enable updates and an ACCESS_TOKEN):
-../../.qlever-venv/bin/qlever start          # serving on :7019
+# Use the Olympics setup with updates enabled. Set ACCESS_TOKEN to the configured value.
+(cd bench/qlever-olympics && ../../.qlever-venv/bin/qlever start)
 
-python3 compare.py 200 --qlever-token <ACCESS_TOKEN>   # 200 interactive updates each
+python3 bench/pss-update-set/compare.py 200 --qlever-token "$ACCESS_TOKEN"
 ```
 
-`compare.py` exits 1 if sparq's p99 regresses past `QLever p99 × --tolerance`
-(default 1.0 = exact parity-or-better).
+The HTTP run covers CRUD only. `--qlever-token` implies the local endpoint on port 7019.
+Use `--qlever` to override it, `--sparq` for the full sparq endpoint, and `--fuseki` or
+`--oxigraph` for additional base URLs. `--json-out` saves the summary before a parity failure.
+The script exits 1 if sparq's p99 exceeds any peer's p99 times `--tolerance` (default 1.0).
+With no peer it skips parity. Differences in named-graph quad counts produce a warning.
 
 ## Why this isn't a horizontal-scale benchmark
 
 gh-52's scope was explicitly locked to **option (a)** — the documented contract +
 this acceptance bar — and **not** a distributed/replicated writer (option (b)), which
 PSS confirmed is over-engineering for the single-instance Phase-2 deployment. The
-single sequenced writer IS the write ceiling by design; this benchmark proves it clears
+single sequenced writer IS the write ceiling by design; this benchmark tests whether it clears
 the QLever-parity bar PSS needs, it does not try to scale past it. The
 horizontal-scaling design (if/when tenancy demands it) lives in
 [`research/adr-horizontal-scaling.md`](../../research/adr-horizontal-scaling.md).

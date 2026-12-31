@@ -10,6 +10,7 @@
 // webpackIgnore dynamic import, so the wasm never enters the page bundle and we pass the
 // wasm bytes' URL explicitly (prefixed with the Pages basePath) rather than let the glue's
 // `new URL('…_bg.wasm', import.meta.url)` resolution run.
+import { initWasm } from "@sparq/client";
 
 /**
  * The JS-facing `TextSearch` surface the W-text bundle exports (mirrors
@@ -58,9 +59,7 @@ export async function loadTextSearch(): Promise<WasmTextSearch> {
       const base = basePath();
       const gluePath = `${base}/wasm/text/sparq_text_wasm.js`;
       const wasmPath = `${base}/wasm/text/sparq_text_wasm_bg.wasm`;
-      const mod = (await import(/* webpackIgnore: true */ gluePath)) as TextModule;
-      await mod.default({ module_or_path: new URL(wasmPath, window.location.origin) });
-      return mod;
+      return initWasm<TextModule>(gluePath, new URL(wasmPath, window.location.origin));
     })();
     modulePromise.catch(() => {
       modulePromise = null; // allow retry on transient failure

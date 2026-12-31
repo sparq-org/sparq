@@ -224,6 +224,80 @@ fn premise_deps<'a>(atoms: &'a [[Term; 3]], neg: bool, out: &mut Vec<Dep<'a>>) {
     }
 }
 
+/// What matching a premise can read from the fact store, in every scope of it and through
+/// every backward rule that may prove one of its atoms. A round in which none of it
+/// changed gives the premise the rows it had the round before.
+pub(super) struct Reads<'a>(FxHashSet<Pred<'a>>);
+
+impl<'a> Reads<'a> {
+    /// `None` when the premise can read any predicate.
+    pub(super) fn of(premise: &'a [[Term; 3]], backward: &'a [Rule]) -> Option<Self> {
+        let mut reads = FxHashSet::default();
+        let mut proved = vec![false; backward.len()];
+        let mut premises = vec![premise];
+        while let Some(atoms) = premises.pop() {
+            if has_supplied_clause(atoms) {
+                return None;
+            }
+            let mut deps = Vec::new();
+            premise_deps(atoms, false, &mut deps);
+            for (p, _) in deps {
+                if p == Pred::Unknown {
+                    return None;
+                }
+                if !reads.insert(p) {
+                    continue;
+                }
+                for (rule, proved) in backward.iter().zip(&mut proved) {
+                    if !*proved && produces(rule).into_iter().any(|c| overlaps(c, p)) {
+                        *proved = true;
+                        premises.push(&rule.premise);
+                    }
+                }
+            }
+        }
+        Some(Reads(reads))
+    }
+}
+
+/// Whether a clause that is matched against the store is given through a variable, so that
+/// its atoms are known only when it is matched. [`premise_deps`] itself reports the clauses
+/// of an aggregation that are.
+fn has_supplied_clause(atoms: &[[Term; 3]]) -> bool {
+    atoms.iter().any(|atom| match relation(&atom[1]) {
+        Relation::Scope(_) if !local_scope(&atom[0]) => match &atom[2] {
+            Term::Formula(clause) => has_supplied_clause(clause),
+            clause => !local_scope(clause),
+        },
+        Relation::Collect(_) if !local_scope(&atom[2]) => match &atom[0] {
+            Term::List(ms) => ms
+                .iter()
+                .any(|m| matches!(m, Term::Formula(clause) if has_supplied_clause(clause))),
+            _ => false,
+        },
+        _ => false,
+    })
+}
+
+/// The predicates of the facts that a round added.
+pub(super) struct Changed<'a>(FxHashSet<Pred<'a>>);
+
+impl<'a> Changed<'a> {
+    pub(super) fn of(facts: impl Iterator<Item = &'a [Term; 3]>) -> Self {
+        Changed(facts.map(atom_pred).collect())
+    }
+
+    /// Whether one of the new facts can match an atom of `reads`, which all name an IRI in
+    /// predicate place and match only that.
+    pub(super) fn touches(&self, reads: &Reads<'_>) -> bool {
+        reads.0.iter().any(|&p| match p {
+            // An atom that reads every class.
+            Pred::Iri(RDF_TYPE) => self.0.iter().any(|&new| overlaps(new, p)),
+            p => self.0.contains(&p),
+        })
+    }
+}
+
 fn produces(rule: &Rule) -> Vec<Pred<'_>> {
     rule.conclusion.iter().map(atom_pred).collect()
 }

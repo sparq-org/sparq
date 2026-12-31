@@ -90,7 +90,7 @@ fn generate_u3_constraint_intents_odrl_only() {
     );
     for row in constrained {
         let wac = compile_wac(row);
-        let acp = compile_acp(row, &[]);
+        let acp = compile_acp(row, &ds.group_memberships);
         assert_eq!(
             wac.expressibility,
             Expressibility::Unsupported,
@@ -107,6 +107,48 @@ fn generate_u3_constraint_intents_odrl_only() {
 }
 
 // ── (3) Non-empty constrained intents at each level ─────────────────────────────────
+
+/// At every level some reads meet the condition of their intent and others don't.
+#[test]
+fn generate_u3_conditions_let_some_reads_pass_and_stop_others() {
+    use sparq_acbench::financial;
+    for complexity in [
+        ConstraintComplexity::Temporal,
+        ConstraintComplexity::PurposeOrCount,
+        ConstraintComplexity::Compound,
+    ] {
+        let mut params = GenParams::smoke();
+        params.constraint_complexity = complexity.clone();
+        let ds = financial::generate(&params);
+        let conditional = |ed: &&sparq_acbench::ExpectedDecision| {
+            ed.model == AcModel::Odrl
+                && (ed.request.agent.contains("/auditor/")
+                    || ed.request.agent.contains("/regulator/"))
+        };
+        let (allowed, denied): (Vec<_>, Vec<_>) = ds
+            .expected_decisions
+            .iter()
+            .filter(conditional)
+            .partition(|ed| ed.decision == Decision::Allow);
+        assert!(!allowed.is_empty() && !denied.is_empty(), "{complexity:?}");
+    }
+}
+
+/// An advisor reads the container of a client as a member of the advisory group, in every
+/// model.
+#[test]
+fn generate_u3_advisors_read_through_their_group() {
+    use sparq_acbench::financial;
+    let ds = financial::generate(&GenParams::smoke());
+    let advisor = "https://bench.sparq.dev/financial/agent/advisor/0";
+    let decisions: Vec<_> = ds
+        .expected_decisions
+        .iter()
+        .filter(|ed| ed.request.agent == advisor)
+        .collect();
+    assert_eq!(decisions.len(), 6, "two clients, three models");
+    assert!(decisions.iter().all(|ed| ed.decision == Decision::Allow));
+}
 
 #[test]
 fn generate_u3_purpose_or_count_constraints_present() {
@@ -154,9 +196,9 @@ fn generate_u3_oracle_consistency() {
     let ds = financial::generate(&params);
     for ed in &ds.expected_decisions {
         let oracle_result = match ed.model {
-            AcModel::Wac => oracle_wac(&ed.request, &ds.intents),
-            AcModel::Acp => oracle_acp(&ed.request, &ds.intents),
-            AcModel::Odrl => oracle_odrl(&ed.request, &ds.intents),
+            AcModel::Wac => oracle_wac(&ed.request, &ds.intents, &ds.group_memberships),
+            AcModel::Acp => oracle_acp(&ed.request, &ds.intents, &ds.group_memberships),
+            AcModel::Odrl => oracle_odrl(&ed.request, &ds.intents, &ds.group_memberships),
         };
         assert_eq!(
             oracle_result,
@@ -178,9 +220,9 @@ fn generate_u3_oracle_consistency_temporal() {
     let ds = financial::generate(&params);
     for ed in &ds.expected_decisions {
         let oracle_result = match ed.model {
-            AcModel::Wac => oracle_wac(&ed.request, &ds.intents),
-            AcModel::Acp => oracle_acp(&ed.request, &ds.intents),
-            AcModel::Odrl => oracle_odrl(&ed.request, &ds.intents),
+            AcModel::Wac => oracle_wac(&ed.request, &ds.intents, &ds.group_memberships),
+            AcModel::Acp => oracle_acp(&ed.request, &ds.intents, &ds.group_memberships),
+            AcModel::Odrl => oracle_odrl(&ed.request, &ds.intents, &ds.group_memberships),
         };
         assert_eq!(
             oracle_result,
