@@ -214,7 +214,10 @@ fn read_cell(
             lexical,
             datatype,
             lang: None,
-        }) if datatype == XSD_INTEGER => match lexical.trim().parse::<i128>() {
+        }) if datatype == XSD_INTEGER => match lexical
+            .trim_matches([' ', '\t', '\r', '\n'])
+            .parse::<i128>()
+        {
             Ok(value) => Ok(Some(value)),
             Err(e) => Err(Verdict::EngineFailure(EngineFailure {
                 engine: engine.name().to_string(),
@@ -297,6 +300,14 @@ pub fn check_tlp_aggregate(
         })
     };
 
+    if matches!(agg, PartitionedAggregate::CountStar) && cells.contains(&None) {
+        return violation("COUNT(*) must be bound");
+    }
+    if !matches!(agg, PartitionedAggregate::SumInteger(_))
+        && cells.iter().flatten().any(|&n| n < 0)
+    {
+        return violation("a count cannot be negative");
+    }
     // Law (1): the error status of the group is an OR over its rows, so it must agree
     // between the base and the partition.
     let some_branch_unbound = branches.iter().any(Option::is_none);

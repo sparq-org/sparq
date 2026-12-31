@@ -136,3 +136,32 @@ test("a value the planner cannot take is reported by field name", () => {
     }
   }
 });
+
+test("planner inputs preserve colons in predicate locals and absolute IRIs", () => {
+  const [source] = SOURCES;
+  const predicates = ["foaf:a:b", "urn:p:q", "https://ex/p"];
+  const edited = {
+    ...source,
+    partitions: predicates.map((predicate) => ({ ...source.partitions[0], predicate })),
+    charSets: [{ subjects: 1, predicates, avgMultiplicity: [0, 0.5, 1] }],
+  };
+  const [request] = planRequest([edited], DEFAULT_OPTIONS).sources;
+  const expected = ["http://xmlns.com/foaf/0.1/a:b", "urn:p:q", "https://ex/p"];
+  assert.deepEqual(request.predicates.map((p) => p.predicate), expected);
+  assert.deepEqual(request.characteristicSets[0].predicates.map((p) => p.predicate), expected);
+});
+
+test("the planner requires whole totals and a multiplicity per declared predicate", () => {
+  const [source] = SOURCES;
+  const patch = (fields) => inputProblem([{ ...source, ...fields }], DEFAULT_OPTIONS);
+  assert.match(patch({ totalTriples: -1 }), /social.*triples/);
+  assert.match(patch({ charSets: [{ ...source.charSets[0], avgMultiplicity: [1] }] }), /foaf:knows/);
+  assert.equal(inputProblem([{ ...source, totalTriples: 0, partitions: [], charSets: [] }],
+    { ...DEFAULT_OPTIONS, requestCost: 0, streamThreshold: 0 }), null);
+});
+
+test("extra multiplicities are reported instead of being silently discarded", () => {
+  const [source] = SOURCES;
+  const set = { ...source.charSets[0], avgMultiplicity: [1, 2, 3] };
+  assert.match(inputProblem([{ ...source, charSets: [set] }], DEFAULT_OPTIONS), /multiplicit/i);
+});

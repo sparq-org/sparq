@@ -88,17 +88,17 @@ export const DEPLOY_OPTIONS: readonly DeployOption[] = [
     mode: "CLI / IaC",
     summary: "ECS Fargate behind an HTTPS Application Load Balancer.",
     security:
-      "The task reads its token from Secrets Manager; ACM terminates TLS and the task port accepts traffic only from the load balancer.",
+      "The HTTPS load balancer uses an ACM certificate. The task uses a Secrets Manager token for writes. Reads are public unless AuthTokenRead=1.",
     docsHref: `${REPO}/tree/main/deploy/aws`,
     buttons: [],
-    commandLabel: "CloudFormation starter",
+    commandLabel: "CloudFormation · set SECRET_ARN and ACM_CERT_ARN first",
     command: [
       "aws cloudformation create-stack \\",
       "  --stack-name sparq-server \\",
       "  --template-body file://deploy/aws/sparq-server.yaml \\",
       "  --capabilities CAPABILITY_IAM \\",
-      "  --parameters ParameterKey=AuthTokenSecretArn,ParameterValue=<SECRET_ARN> \\",
-      "               ParameterKey=AcmCertificateArn,ParameterValue=<ACM_CERT_ARN>",
+      '  --parameters ParameterKey=AuthTokenSecretArn,ParameterValue="${SECRET_ARN:?}" \\',
+      '               ParameterKey=AcmCertificateArn,ParameterValue="${ACM_CERT_ARN:?}"',
     ].join("\n"),
     caveat:
       "CloudFormation Launch Stack requires an S3-hosted template. sparq does not publish one to a project-owned bucket, so this page does not present a non-working launch button.",
@@ -109,7 +109,7 @@ export const DEPLOY_OPTIONS: readonly DeployOption[] = [
     mode: "One-click + CLI",
     summary: "Azure Container Apps with managed HTTPS ingress.",
     security:
-      "The template stores the token in Key Vault, uses a dedicated managed identity, and pins the writable service to one replica.",
+      "The single replica uses a managed identity and a Key Vault token for writes. Reads are public unless authTokenRead=1.",
     docsHref: `${REPO}/tree/main/deploy/azure`,
     buttons: [
       {
@@ -160,7 +160,7 @@ export const DEPLOY_OPTIONS: readonly DeployOption[] = [
     mode: "One-click + CLI",
     summary: "A small managed deployment with automatic HTTPS.",
     security:
-      "The config fails closed until required secrets exist, forces HTTPS, and keeps one Machine for the current process-local stores.",
+      "The SPARQL config requires a token and forces HTTPS. Use the CLI steps to keep one Machine for process-local storage.",
     docsHref: `${REPO}/blob/main/deploy/paas/README.md#flyio`,
     buttons: [
       {
@@ -237,7 +237,7 @@ export const DEPLOY_OPTIONS: readonly DeployOption[] = [
     mode: "CLI / IaC",
     summary: "One module selecting AWS, Azure, or GCP.",
     security:
-      "The module generates a token when omitted, stores it in the selected cloud secret store, and marks supplied token input sensitive.",
+      "For sparq-server the module generates a missing token, stores it in the cloud secret store and marks the token input sensitive.",
     docsHref: `${REPO}/tree/main/deploy/terraform`,
     buttons: [],
     commandLabel: "Terraform starter",
@@ -253,7 +253,7 @@ export const DEPLOY_OPTIONS: readonly DeployOption[] = [
     mode: "CLI / IaC",
     summary: "A secure-default chart plus a plain-manifest quickstart.",
     security:
-      "The chart requires an existing Secret, uses a minimal ServiceAccount, keeps the Service cluster-internal, and requires TLS for its ingress.",
+      "The chart defaults to ClusterIP and requires TLS for ingress. For sparq-server an existing Secret gates writes. Set auth.requireTokenForReads=true to gate reads too.",
     docsHref: `${REPO}/tree/main/deploy/helm`,
     buttons: [],
     commandLabel: "Helm starter",

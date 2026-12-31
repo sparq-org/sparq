@@ -754,6 +754,10 @@ impl Gpu {
         if self.stalled.load(Ordering::Acquire) {
             return Err(GpuError::Stalled);
         }
+        if n == 0 {
+            // Nothing to dispatch, and WebGPU can't bind the empty column.
+            return Ok(vec![0; result_words]);
+        }
         let result_bytes = (result_words * 4) as u64;
         // Freshly created buffers are zero-initialised per the WebGPU spec.
         let result = self.device.create_buffer(&wgpu::BufferDescriptor {
@@ -799,7 +803,7 @@ impl Gpu {
         });
 
         // 2D-tile the workgroup grid: WebGPU caps each dimension at 65535.
-        let n_groups = n.div_ceil(WG).max(1);
+        let n_groups = n.div_ceil(WG);
         let gx = n_groups.min(65535);
         let gy = n_groups.div_ceil(gx);
 

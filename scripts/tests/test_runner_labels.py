@@ -25,9 +25,11 @@ from __future__ import annotations
 import json
 from pathlib import Path
 import re
+import sys
 import unittest
 
-import yaml
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from _yaml_seam import yaml_or_local_skip  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[2]
 WORKFLOWS = ROOT / ".github/workflows"
@@ -53,6 +55,7 @@ LOOKS_LIKE_A_LABEL = re.compile(r"^(?:ubuntu|macos|windows)(?:-[A-Za-z0-9.]+)+$"
 
 
 def workflows() -> dict[str, dict]:
+    yaml = yaml_or_local_skip(whole_file=False)
     return {p.name: yaml.safe_load(p.read_text(encoding="utf-8"))
             for p in sorted(WORKFLOWS.glob("*.yml"))}
 

@@ -109,3 +109,135 @@ test("a full IRI is emitted in <> when no prefix covers it", () => {
   const { text } = shapesToCompact(triples, PREFIXES);
   assert.match(text, /shape <urn:shape:1> -> <urn:class:Foo> \{/);
 });
+
+test("constraints identify implicit shapes and preserve the triple term node kind", () => {
+  const s = iri(EX + "S");
+  const { text, unsupported } = shapesToCompact([
+    t(s, iri(SH + "datatype"), iri(XSD + "integer")),
+    t(iri(EX + "Other"), iri(SH + "property"), bnode("p")),
+    t(bnode("p"), iri(SH + "path"), iri(EX + "claim")),
+    t(bnode("p"), iri(SH + "nodeKind"), iri(SH + "TripleTerm")),
+  ], PREFIXES);
+  assert.match(text, /shape ex:S \{\s+datatype=xsd:integer \./);
+  assert.match(text, /ex:claim TripleTerm \./);
+  assert.deepEqual(unsupported, []);
+});
+
+test("omitted shapes, missing paths and unsupported constraints are reported", () => {
+  const s = iri(EX + "S");
+  for (const [triples, reason] of [
+    [[t(bnode("root"), iri(SH + "targetNode"), iri(EX + "a"))], /blank/i],
+    [[t(s, iri(SH + "path"), iri(EX + "name"))], /property/i],
+    [[t(s, iri(SH + "property"), bnode("missing"))], /path/i],
+    [[t(s, iri(SH + "nodeKind"), iri(EX + "Unknown"))], /nodeKind/],
+    [[t(s, iri(RDF + "type"), iri(SH + "NodeShape")), t(s, iri(SH + "sparql"), bnode("q"))], /sparql/],
+  ]) {
+    assert.match(shapesToCompact(triples, PREFIXES).unsupported.join(" "), reason);
+  }
+});
+
+test("broken lists never become partial constraints or paths", () => {
+  const s = iri(EX + "S"), list = bnode("list");
+  for (const tail of [[], [t(list, iri(RDF + "rest"), list)]]) {
+    const { text, unsupported } = shapesToCompact([
+      t(s, iri(SH + "targetNode"), iri(EX + "a")),
+      t(s, iri(SH + "in"), list),
+      t(list, iri(RDF + "first"), iri(EX + "first")),
+      ...tail,
+    ], PREFIXES);
+    assert.doesNotMatch(text, /in=/);
+    assert.match(unsupported.join(" "), /sh:in/);
+  }
+});
+
+test("recursive paths are reported, while a shared path can be used twice", () => {
+  const s = iri(EX + "S"), p = bnode("p"), path = bnode("path");
+  const triples = [t(s, iri(SH + "property"), p), t(p, iri(SH + "path"), path)];
+  const cyclic = shapesToCompact([...triples, t(path, iri(SH + "inversePath"), path)], PREFIXES);
+  assert.match(cyclic.unsupported.join(" "), /path/);
+  assert.doesNotMatch(cyclic.text, /\^/);
+  const shared = bnode("shared"), tail = bnode("tail");
+  const valid = shapesToCompact([
+    ...triples,
+    t(path, iri(RDF + "first"), shared), t(path, iri(RDF + "rest"), tail),
+    t(tail, iri(RDF + "first"), shared), t(tail, iri(RDF + "rest"), iri(RDF + "nil")),
+    t(shared, iri(SH + "oneOrMorePath"), iri(EX + "parent")),
+  ], PREFIXES);
+  assert.match(valid.text, /\(ex:parent\+\) \/ \(ex:parent\+\)/);
+  assert.deepEqual(valid.unsupported, []);
+});
+
+test("node constraints parse back as constraints on the shape itself", async () => {
+  const { parse } = await import("shaclc-parse");
+  const s = iri(EX + "Shape");
+  const { text } = shapesToCompact([
+    t(s, iri(SH + "nodeKind"), iri(SH + "IRI")),
+    t(s, iri(SH + "targetClass"), iri(EX + "Item")),
+  ], PREFIXES);
+  const quads = parse(text);
+  assert.ok(quads.some((q) => q.subject.value === s.value &&
+    q.predicate.value === SH + "nodeKind" && q.object.value === SH + "IRI"));
+});
+
+test("a valid list retains all members, their order and literal types", () => {
+  const s = iri(EX + "S"), head = bnode("head"), tail = bnode("tail");
+  const { text, unsupported } = shapesToCompact([
+    t(s, iri(SH + "targetClass"), iri(EX + "Item")), t(s, iri(SH + "in"), head),
+    t(head, iri(RDF + "first"), { ...lit("hi"), language: "en-GB" }),
+    t(head, iri(RDF + "rest"), tail),
+    t(tail, iri(RDF + "first"), lit("1.50", XSD + "decimal")),
+    t(tail, iri(RDF + "rest"), iri(RDF + "nil")),
+  ], PREFIXES);
+  assert.ok(text.includes('in=[ "hi"@en-GB 1.50 ]'));
+  assert.deepEqual(unsupported, []);
+});
+
+test("an incomplete path list is never shortened to a direct path", () => {
+  const s = iri(EX + "S"), p = bnode("p"), path = bnode("path");
+  const result = shapesToCompact([
+    t(s, iri(SH + "property"), p), t(p, iri(SH + "path"), path),
+    t(path, iri(RDF + "first"), iri(EX + "name")),
+  ], PREFIXES);
+  assert.match(result.unsupported.join(" "), /path/);
+  assert.doesNotMatch(result.text, /ex:name/);
+});
+
+test("a property cannot silently lose a nested constraint or coerce a count", () => {
+  const s = iri(EX + "S"), p = bnode("p");
+  const base = [t(s, iri(SH + "property"), p), t(p, iri(SH + "path"), iri(EX + "name"))];
+  const nested = shapesToCompact([...base, t(p, iri(SH + "property"), bnode("q"))], PREFIXES);
+  assert.match(nested.unsupported.join(" "), /sh:property/);
+  const count = shapesToCompact([...base, t(p, iri(SH + "minCount"), lit("1", XSD + "string"))], PREFIXES);
+  assert.match(count.unsupported.join(" "), /minCount/);
+  assert.doesNotMatch(count.text, /\[1\.\./);
+});
+
+test("ambiguous paths and counts are not reduced to their first value", () => {
+  const s = iri(EX + "S"), p = bnode("p");
+  const base = [
+    t(s, iri(SH + "property"), p),
+    t(p, iri(SH + "path"), iri(EX + "name")),
+    t(p, iri(SH + "minCount"), lit("1", XSD + "integer")),
+  ];
+  for (const extra of [t(p, iri(SH + "path"), iri(EX + "other")),
+    t(p, iri(SH + "minCount"), lit("2", XSD + "integer"))]) {
+    const { text, unsupported } = shapesToCompact([...base, extra], PREFIXES);
+    assert.doesNotMatch(text, /ex:name/);
+    assert.match(unsupported.join(" "), /path|minCount/);
+  }
+});
+
+test("an unsupported property target is reported and an alternative path stays grouped", () => {
+  const s = iri(EX + "S"), p = bnode("p"), alt = bnode("alt");
+  const head = bnode("a"), tail = bnode("b"), star = bnode("star");
+  const { text, unsupported } = shapesToCompact([
+    t(s, iri(SH + "property"), p), t(p, iri(SH + "path"), star),
+    t(p, iri(SH + "targetNode"), iri(EX + "bob")),
+    t(star, iri(SH + "zeroOrMorePath"), alt),
+    t(alt, iri(SH + "alternativePath"), head),
+    t(head, iri(RDF + "first"), iri(EX + "a")), t(head, iri(RDF + "rest"), tail),
+    t(tail, iri(RDF + "first"), iri(EX + "b")), t(tail, iri(RDF + "rest"), iri(RDF + "nil")),
+  ], PREFIXES);
+  assert.ok(text.includes("(ex:a | ex:b)* ."));
+  assert.match(unsupported.join(" "), /targetNode/);
+});

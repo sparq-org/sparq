@@ -33,7 +33,7 @@ bench/lubm/
 ## The reasoning split (the point of this suite)
 
 Each entailed query returns **0 on the raw data** and its correct count **only after the OWL-RL
-closure is materialized** — that delta is what the suite tests. Measured at the fixed LUBM(1)
+closure is materialized**. The runner checks Q4–Q13 only on the closure. Measured at the fixed LUBM(1)
 `-univ 1 -seed 0` corpus (≈100.5k distinct triples; the OWL-RL closure adds ≈49.7k entailed
 triples):
 
@@ -71,14 +71,15 @@ cargo build --release -p sparq-cli
 bench/lubm/run.sh                 # ensures data, runs both tiers, asserts expected-rows.tsv
 ```
 
-`run.sh`'s exact reasoning invocation (confirmed against `crates/sparq-cli/src/main.rs`):
+The runner uses `CLI` and `ITERS` for both tiers. After generation, run these commands to repeat both tiers.
 
 ```sh
-# materialize the OWL-RL closure of (ABox + Univ-Bench TBox) as N-Triples:
-sparq-cli reason <data+ontology>.nt ntriples owl <closure>.nt
-# then run each tier in count mode:
-sparq-cli bench <raw-abox>.nt  ntriples bench/lubm/queries-extensional 3 count
-sparq-cli bench <closure>.nt   ntriples bench/lubm/queries-entailed    3 count
+CLI=${CLI:-target/release/sparq-cli}
+cache=${LUBM_CACHE:-/tmp/lubm}
+cat "$cache/lubm-univ1-seed0.nt" "$cache/univ-bench.nt" > "$cache/lubm-with-onto.nt"
+"$CLI" reason "$cache/lubm-with-onto.nt" ntriples owl "$cache/lubm-owl-closure.nt"
+"$CLI" bench "$cache/lubm-univ1-seed0.nt" ntriples bench/lubm/queries-extensional "${ITERS:-3}" count
+"$CLI" bench "$cache/lubm-owl-closure.nt" ntriples bench/lubm/queries-entailed "${ITERS:-3}" count
 ```
 
 `run.sh` exits 1 if any query's solution count diverges from `expected-rows.tsv`, so a reasoner
@@ -94,7 +95,7 @@ the mirror is wrapped in an **Apple Safari Webarchive** (a `bplist` container) t
 cannot parse; `gen.sh` byte-extracts the embedded RDF/XML payload (first `<?xml` … `</rdf:RDF>`)
 with a one-line `perl`, and the result is triple-for-triple identical to the canonical copy at
 `http://swat.cse.lehigh.edu/onto/univ-bench.owl` (verified). RDF/XML → N-Triples uses
-`rapper` (raptor2-utils). Hermetic after first run: one shallow pinned `git clone`, then the jar
+`rapper` (raptor2-utils). Hermetic after first run: one `git clone` and a pinned checkout, then the jar
 + corpus + ontology are cached under `$LUBM_CACHE` (default `/tmp/lubm`, ~58 MB), so steady-state
 per-commit runs do no network and no rebuild. The corpus is gitignored & regenerable (see
 `bench/CATALOG.md` disk discipline).
@@ -103,7 +104,7 @@ per-commit runs do no network and no rebuild. The corpus is gitignored & regener
 
 The per-commit path uses **LUBM(1)** (~100k triples; full pipeline incl. OWL-RL closure runs in
 a few seconds, well within CI budget). The **full-scale tier is LUBM(1000)** (~133M triples)
-with the full OWL closure, which belongs to `bench-ec2.yml` / nightly with per-query timeouts and
-result-size assertions — run `bench/lubm/gen.sh 1000 0` there (the same generator, larger
+with the full OWL closure, which requires a separate run. Generate it with
+`bench/lubm/gen.sh 1000 0` (the same generator, larger
 `-univ`; expect a multi-GB N-Triples corpus + a much larger closure, so size the instance disk
 accordingly and clean `$LUBM_CACHE` afterward).

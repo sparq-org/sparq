@@ -1,0 +1,46 @@
+[
+  {
+    "https://www.w3.org/ns/activitystreams#actor": [
+      {
+        "@id": "https://social.example/users/ada"
+      }
+    ],
+    "@id": "https://social.example/activities/1",
+    "https://www.w3.org/ns/activitystreams#object": [
+      {
+        "https://www.w3.org/ns/activitystreams#attributedTo": [
+          {
+            "@id": "https://social.example/users/ada"
+          }
+        ],
+        "https://www.w3.org/ns/activitystreams#content": [
+          {
+            "@value": "Hello"
+          },
+          {
+            "@value": "Hallo",
+            "@language": "de"
+          }
+        ],
+        "@id": "https://social.example/notes/1",
+        "@type": [
+          "https://www.w3.org/ns/activitystreams#Note"
+        ]
+      }
+    ],
+    "https://www.w3.org/ns/activitystreams#published": [
+      {
+        "@type": "http://www.w3.org/2001/XMLSchema#dateTime",
+        "@value": "2026-01-02T03:04:05Z"
+      }
+    ],
+    "https://www.w3.org/ns/activitystreams#to": [
+      {
+        "@id": "https://www.w3.org/ns/activitystreams#Public"
+      }
+    ],
+    "@type": [
+      "https://www.w3.org/ns/activitystreams#Create"
+    ]
+  }
+]

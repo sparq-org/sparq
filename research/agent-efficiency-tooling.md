@@ -3,7 +3,9 @@
 > 🤖 SPARQ agent — design-for-maintainer-review. No implementation here; this is a
 > survey + ranked recommendation + phased plan (each phase a future bead).
 
-Status: **design-only / proposed**. Nothing in this doc is adopted yet.
+Status: **a proposal, with its first step built.**
+[`scripts/agent-telemetry`](../scripts/agent-telemetry/README.md) measures the token cost (phase 1
+of §10). The other phases are proposals.
 
 ## 0. What this is, and a correction to the brief's premise
 
