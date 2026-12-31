@@ -74,18 +74,18 @@ fn selection_join_and_request_equal_the_rust_apis() {
 }
 
 #[test]
-fn service_description_changes_order_and_limit_and_local_filters_keep_join_keys() {
+fn every_endpoint_gets_order_and_limit_and_local_filters_keep_join_keys() {
     let declared = json!([{"url": URL, "interface": "sparql"}]);
     let plain = run(QUERY, declared);
     let q = plain["requests"][0]["query"].as_str().unwrap();
-    assert!(!q.contains("ORDER BY") && !q.contains("LIMIT"));
+    assert!(q.contains("ORDER BY") && q.contains("LIMIT"));
     let old = SD.replace("SPARQL11Query", "SPARQL10Query");
     let result = run(
         QUERY,
         json!([{"url": URL, "interface":"sparql", "serviceDescription":old}]),
     );
     let q = result["requests"][0]["query"].as_str().unwrap();
-    assert!(!q.contains("ORDER BY") && !q.contains("LIMIT"));
+    assert!(q.contains("ORDER BY") && q.contains("LIMIT"));
     let absent = run(
         "SELECT * { ?s <urn:absent> ?o }",
         json!([{

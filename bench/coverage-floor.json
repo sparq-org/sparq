@@ -200,6 +200,12 @@
     "sparq-parse": {
       "floor": 91
     },
+    "sparq-pod-mirror": {
+      "floor": 98
+    },
+    "sparq-pod-testbed": {
+      "floor": 97
+    },
     "sparq-policy": {
       "floor": 90,
       "note": "[OPUS-4.8] sq-bif.7: OPT-IN ODRL usage-control policy. The stateless evaluator (parse/eval/compare/hierarchy) is default-on; measured WITH --features count-enforcement (the stateful odrl:count counter-store modules count/count_file/count_backend + their #![cfg(feature)] integration tests — see scripts/coverage.sh measure() case; a default build compiles that surface out). Measured line% 92.79 (1429/1540); floor = floor(measured) - 2 margin. Conservative work-box seed; CI's --check-robust is the ratchet of record."

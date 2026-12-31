@@ -272,6 +272,8 @@ PER_COMMIT_CRATES=(
   sparq-metamorph
   sparq-mpc-wasm
   sparq-n3-patch
+  sparq-pod-mirror
+  sparq-pod-testbed
   sparq-prov-wasm
   sparq-query-protocol
   sparq-reason-diff
@@ -433,10 +435,13 @@ SHARD_GROUPS=(
     sparq-wac-oracle
     sparq-wasm
   "
-  # shard 4 (#5139): the LWS server crate is as large as a shard by itself. In the nightly
-  # tier this shard also measures sparq-engine (see the COVERAGE_SHARD arm below).
+  # shard 4 (#5139): the LWS server crate is as large as a shard by itself, and the tests of
+  # the pod testbed and the pod mirror run that server. In the nightly tier this shard also measures sparq-engine (see
+  # the COVERAGE_SHARD arm below).
   "
     sparq-lws-core
+    sparq-pod-mirror
+    sparq-pod-testbed
   "
 )
 SHARD_TOTAL=${#SHARD_GROUPS[@]}
@@ -754,9 +759,10 @@ measure() {
     # floor gates. (Mirrors the sparq-core `--features mmap,dict-spill` quirk above.)
     sparq-fedclient)
       # `fedclient` enables the module surface + REUSE seams; `fedclient-adaptive`
-      # turns on the Phase-7 adaptive re-planning module (its tests are gated on it).
-      cargo_args+=(--features fedclient,fedclient-adaptive)
-      features+=("fedclient" "fedclient-adaptive") ;;
+      # turns on the Phase-7 adaptive re-planning module (its tests are gated on it), and
+      # `federate` turns on the answers to whole queries.
+      cargo_args+=(--features fedclient,fedclient-adaptive,federate)
+      features+=("fedclient" "fedclient-adaptive" "federate") ;;
     sparq-fedplan)
       # `fedplan` enables the planner; `adaptive-replan` the live re-planning module.
       cargo_args+=(--features fedplan,adaptive-replan)
