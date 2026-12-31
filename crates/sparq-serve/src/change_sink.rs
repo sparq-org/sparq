@@ -1506,7 +1506,8 @@ mod tests {
     /// protocol violation.
     #[test]
     fn nats_sink_answers_a_server_ping_while_awaiting_pong() {
-        let io = MockIo::new("INFO {}\r\nPING\r\nPONG\r\n");
+        // It may also send new server information, or an acknowledgement nobody asked for.
+        let io = MockIo::new("INFO {}\r\n+OK\r\nPING\r\nINFO {}\r\nPONG\r\n");
         let sink = NatsSink::handshake(io, &NatsOptions::default()).expect("handshake");
         let written = String::from_utf8(sink.stream().writes.clone()).expect("utf8");
         assert!(written.contains("PONG\r\n"), "answered the server ping: {}", written);
