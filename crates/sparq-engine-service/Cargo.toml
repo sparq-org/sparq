@@ -33,12 +33,12 @@ rustdoc-args = ["--cfg", "docsrs"]
 # The whole federated-SERVICE surface is behind `service`, mirroring the gating this code
 # had inside sparq-engine (`#[cfg(feature = "service")] mod service;`). When off (the
 # default), the crate compiles EMPTY and pulls in ZERO dependencies (serde / serde_json /
-# quick-xml / ureq are all optional and only enter via this feature) — the byte-identical
+# quick-xml / spargebra / ureq are all optional and only enter via this feature), the byte-identical
 # feature-off contract. `ureq` (the blocking HTTP client) is ADDITIONALLY `cfg(not(wasm32))`-
 # gated in the target block below, exactly as it was in sparq-engine: SERVICE makes no sense
 # in the browser (no arbitrary cross-origin HTTP, no blocking I/O), so the HTTP stack never
 # enters a wasm bundle even if the feature were forced on for a wasm target.
-service = ["dep:serde", "dep:serde_json", "dep:quick-xml", "dep:ureq"]
+service = ["dep:serde", "dep:serde_json", "dep:quick-xml", "dep:spargebra", "dep:ureq"]
 
 [dependencies]
 # `version` alongside `path`: cargo uses the path locally and the version on crates.io
@@ -65,6 +65,9 @@ quick-xml = { version = "0.41", default-features = false, optional = true }
 # (ureq 3, off the archived rustls-pemfile / RUSTSEC-2025-0134).
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 ureq = { version = "3", default-features = false, features = ["rustls", "platform-verifier"], optional = true }
+# Reads the query again when an endpoint says that it cut its answer off, to see whether the query
+# asks for more solutions than that. The parser of sparq-engine, so nothing new in its tree.
+spargebra = { workspace = true, optional = true }
 
 [dev-dependencies]
 # The SRJ/SRX round-trip and egress tests build/parse Terms with sparq-core's default
