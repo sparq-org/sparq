@@ -59,7 +59,7 @@
 //! - **Benchmarked-only (NOT claimed here):** whether the neural propose step actually raises
 //!   end-task *recall* over a non-vector generator is **empirical and dataset-dependent**
 //!   (GraphRAG/KG-RAG does not uniformly beat vector RAG — design §5 honesty line). The
-//!   on/off-ablation harness ([`crate::eval`], sq-0wo9e.7) is where that is measured; **no
+//!   on/off-ablation harness (`crate::eval`, sq-0wo9e.7) is where that is measured; **no
 //!   accuracy number is asserted in this module or its docs.**
 
 use crate::ann::nearest_exact;

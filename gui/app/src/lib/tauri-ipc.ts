@@ -169,7 +169,7 @@ export async function nativeLoadText(
 
 /** True when the native loader IPC path is available (we are inside a Tauri webview). */
 export function hasNativeLoader(): boolean {
-  return isTauriRuntime();
+  return tauriInvoke() !== null;
 }
 
 /**
@@ -179,7 +179,7 @@ export function hasNativeLoader(): boolean {
  * rebuild-hint error, which surfaces through the result panel like any other run error.
  */
 export function hasNativeFederation(): boolean {
-  return isTauriRuntime();
+  return tauriInvoke() !== null;
 }
 
 /**

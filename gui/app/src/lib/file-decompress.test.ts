@@ -261,3 +261,52 @@ for (const [name, headers, type, total] of [
     ]);
   });
 }
+
+test("a gzip response already decoded by fetch is read once", async () => {
+  for (const encoded of [false, true]) {
+    const response = new Response(encoded ? new Uint8Array(gzipSync(SAMPLE_NT)) : SAMPLE_NT, {
+      headers: { "content-encoding": "gzip" },
+    });
+    const doc = await fetchRdfDocument("https://example.org/data.nt.gz?raw", async () => response);
+    assert.equal(doc.text, SAMPLE_NT);
+    assert.equal(doc.wasDecompressed, encoded);
+    assert.equal(guessFormat(doc.effectiveName), "ntriples");
+  }
+});
+
+test("a corrupt archive and an unsuccessful response both fail the import", async () => {
+  await assert.rejects(fetchRdfDocument("https://example.org/data.nt.gz", async () => new Response("bad")));
+  await assert.rejects(fetchRdfDocument("https://example.org/data.nt", async () =>
+    new Response("bad", { status: 404, statusText: "Not Found" })), /HTTP 404 Not Found/);
+});
+
+test("invalid UTF-8 cannot silently change a literal", async () => {
+  const file = new File(['<urn:s> <urn:p> "', new Uint8Array([0xff]), '" .'], "data.nt");
+  await assert.rejects(maybeDecompressFile(file), /utf-?8/i);
+});
+
+test("a compressed file with a hash keeps its inner filename", async () => {
+  const file = new File([new Uint8Array(gzipSync(SAMPLE_NT))], "part#1.nt.gz");
+  const doc = await maybeDecompressFile(file);
+  assert.equal(doc.effectiveName, "part#1.nt");
+  assert.equal(guessFormat(doc.effectiveName), "ntriples");
+});
+
+test("a redirect to a named dataset supplies the missing extension", async () => {
+  const response = new Response(SAMPLE_NT);
+  Object.defineProperty(response, "url", { value: "https://cdn.example.org/graph.nt" });
+  const doc = await fetchRdfDocument("https://example.org/download", async () => response);
+  assert.equal(guessFormat(doc.effectiveName), "ntriples");
+});
+
+test("a redirect to a download endpoint keeps the original format hint", async () => {
+  const response = new Response(SAMPLE_NT);
+  Object.defineProperty(response, "url", { value: "https://cdn.example.org/123" });
+  const doc = await fetchRdfDocument("https://example.org/data.nt", async () => response);
+  assert.equal(guessFormat(doc.effectiveName), "ntriples");
+});
+
+test("an archive suffix in the host does not compress the body", async () => {
+  const doc = await fetchRdfDocument("https://example.zip", async () => new Response(SAMPLE_NT));
+  assert.equal(doc.text, SAMPLE_NT);
+});

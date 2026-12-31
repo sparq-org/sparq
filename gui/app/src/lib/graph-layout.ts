@@ -95,7 +95,7 @@ export function placeNodes(
 ): Map<string, Point> {
   const neighbours = new Map<string, string[]>(nodes.map((n) => [n.key, []]));
   for (const { from, to } of edges) {
-    if (from === to) continue;
+    if (from === to || !neighbours.has(from) || !neighbours.has(to)) continue;
     neighbours.get(from)?.push(to);
     neighbours.get(to)?.push(from);
   }
