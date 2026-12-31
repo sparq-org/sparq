@@ -1761,7 +1761,7 @@ fn queries_without_all_sources(graphs: bool) {
             let sources: Vec<Arc<Faulty>> = members
                 .iter_mut()
                 .map(|member| {
-                    let good = [0, 1, 2, usize::MAX, usize::MAX][queries.rng.below(5)];
+                    let good = [0, 4, 8, usize::MAX, usize::MAX][queries.rng.below(5)];
                     break_after(member, good, down)
                 })
                 .collect();
@@ -1855,15 +1855,31 @@ fn a_report_names_each_missing_source() {
 
 #[test]
 fn a_probe_rules_out_a_source() {
-    let data = parts([&["<urn:s> <urn:p> <urn:o>"], &["<urn:s> <urn:q> <urn:o>"]]);
-    let (endpoints, members) = federation(&data, false);
-    let got = partial("SELECT ?s { ?s <urn:p> ?o }", &members, None);
-    assert_eq!(got.outcomes, [Outcome::Answered, Outcome::Answered]);
-    assert_eq!(lines(&got.answer.unwrap()), ["s <urn:s>"]);
-    let sent = endpoints.sent.lock().unwrap();
-    let probes = sent.iter().filter(|q| q.contains("\nASK")).count();
-    // Only the first source is asked for its number of solutions and for the solutions.
-    assert_eq!((probes, sent.len()), (2, 4), "{sent:#?}");
+    let data = parts([
+        &["<urn:s> <urn:p> <urn:o>", "<urn:s> <urn:p> <urn:o> <urn:g>"],
+        &["<urn:s> <urn:q> <urn:o>", "<urn:s> <urn:q> <urn:o> <urn:g>"],
+    ]);
+    for (from, pattern) in [
+        ("", "?s <urn:p> ?o"),
+        ("", "GRAPH <urn:g> { ?s <urn:p> ?o }"),
+        ("", "GRAPH ?g { ?s <urn:p> ?o }"),
+        ("FROM <urn:g> ", "?s <urn:p> ?o"),
+        ("FROM NAMED <urn:g> ", "GRAPH ?g { ?s <urn:p> ?o }"),
+    ] {
+        let (endpoints, members) = federation(&data, false);
+        let got = partial(&format!("SELECT ?s {from}{{ {pattern} }}"), &members, None);
+        assert_eq!(got.outcomes, [Outcome::Answered, Outcome::Answered]);
+        assert_eq!(lines(&got.answer.unwrap()), ["s <urn:s>"]);
+        let sent = endpoints.sent.lock().unwrap();
+        let probes = sent.iter().filter(|q| q.contains(&format!("\nASK {from}{{"))).count();
+        // Only the first source is asked for its number of solutions and for the solutions.
+        assert_eq!((probes, sent.len()), (2, 4), "{sent:#?}");
+        drop(sent);
+        // The number is the estimate.
+        let federation = Federation::new(&members).probing(&endpoints, PatternProbeConfig::default());
+        let explanation = federation.explain(&format!("SELECT ?s {from}{{ {pattern} }}")).unwrap();
+        assert_eq!(explanation.steps[0].patterns[0].members, [(0, Some(1.0))]);
+    }
 }
 
 #[test]

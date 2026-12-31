@@ -55,8 +55,10 @@ The native client executes those plans.
     no request for each graph. With a path, an aggregate or a LIMIT inside, the graphs that can
     have solutions are listed first and evaluated one after the other. FROM and FROM NAMED go
     along with each request.
-  - Statistics and probes describe the default graph of a source. For a pattern in a named
-    graph, every source is asked.
+  - Statistics describe the default graph of a source. For a pattern in a GRAPH, or in a query
+    with FROM, each endpoint gets a probe with the same GRAPH and FROM. Without probes, every
+    endpoint is asked. If the address of an endpoint sets `default-graph-uri`, it has no named
+    graphs, as the SPARQL protocol says.
   - DESCRIBE gives the triples in the default graph that have the resource as subject, and
     goes on at blank nodes, like `sparq-engine`.
   - `NOW()` is one time for the whole query. `IRI()` stays here if the source could resolve it

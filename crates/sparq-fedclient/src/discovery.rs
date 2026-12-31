@@ -682,12 +682,17 @@ impl<'a> PatternProbeSession<'a> {
             // A pattern that cannot be written as SPARQL is never probed; the source is kept.
             Some((*endpoint, crate::planner::render_pattern_clause(pattern).ok()?))
         };
-        self.probe_clauses(&pairs.iter().map(clause).collect::<Vec<_>>())
+        self.probe_clauses("", &pairs.iter().map(clause).collect::<Vec<_>>())
     }
 
-    /// The same for endpoints with the text of a group graph pattern.
-    fn probe_clauses(&mut self, probes: &[Option<(&str, String)>]) -> Vec<PatternProbeOutcome> {
-        let key = |(endpoint, clause): &(&str, String)| format!("{endpoint}\0{clause}");
+    /// The same for endpoints with the text of a group graph pattern. `from` has the FROM clauses
+    /// of all, with a space at the end of each.
+    pub(crate) fn probe_clauses(
+        &mut self,
+        from: &str,
+        probes: &[Option<(&str, String)>],
+    ) -> Vec<PatternProbeOutcome> {
+        let key = |(endpoint, clause): &(&str, String)| format!("{endpoint}\0{from}{clause}");
         let mut new = Vec::new();
         for probe in probes.iter().flatten() {
             match self.cache.entry(key(probe)) {
@@ -698,7 +703,7 @@ impl<'a> PatternProbeSession<'a> {
                 }
             }
         }
-        let asked = self.fetch_queries(&new, |clause| format!("ASK {{ {clause} }}"));
+        let asked = self.fetch_queries(&new, |clause| format!("ASK {from}{{ {clause} }}"));
         let mut live = Vec::new();
         for (probe, body) in new.into_iter().zip(asked) {
             match body.map(|body| parse_ask_boolean(&body)) {
@@ -711,7 +716,7 @@ impl<'a> PatternProbeSession<'a> {
         }
         let cap = self.config.cardinality_cap;
         let observed = self.fetch_queries(&live, |clause| {
-            format!("SELECT * WHERE {{ {clause} }} LIMIT {cap}")
+            format!("SELECT * {from}WHERE {{ {clause} }} LIMIT {cap}")
         });
         for (probe, body) in live.into_iter().zip(observed) {
             // ASK true and no SELECT rows is internally inconsistent. Fail open.

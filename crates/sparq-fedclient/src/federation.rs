@@ -68,11 +68,13 @@ pub use partial::{Outcome, PartialAnswer};
 use crate::discovery::{discover, Fetcher};
 use crate::execute::{ask_each, Answers, Kept, Source};
 use crate::operators::has_blank;
+use crate::planner::{render_pattern_clause, render_term};
 use crate::pushdown::{Nested, Scope};
 use crate::select::Select;
 use crate::{
     select_sources_with_pattern_probes, BindJoin, Capability, FedError, FederatedSource,
-    FilterClass, Interface, LocalSource, PatternProbeConfig, PatternProbeSession, ProbeSource,
+    FilterClass, Interface, LocalSource, PatternProbeConfig, PatternProbeOutcome,
+    PatternProbeSession, ProbeSource,
     Relation, SourceType, StreamOptions, SubQuery,
 };
 use algebra::{
@@ -197,7 +199,9 @@ impl<'a> Federation<'a> {
         }
     }
 
-    /// First ask the members without statistics which patterns they have triples for.
+    /// First ask the members without statistics which patterns they have triples for. For patterns
+    /// in a GRAPH, or in a query with FROM, that is each member: statistics are about the default
+    /// graph.
     pub fn probing(mut self, fetcher: &'a dyn Fetcher, config: PatternProbeConfig) -> Self {
         self.prober = Some((fetcher, config));
         self
@@ -358,7 +362,7 @@ impl Sources {
         for part in query {
             quads(part, &None, &mut |place, t| {
                 with_terms.extend(has_term(t).then(|| key(place, &plan_terms(t))));
-                // Statistics and probes are about the default graph of an endpoint.
+                // Statistics are about the default graph of an endpoint.
                 let known = place.is_none() && dataset.is_none();
                 let into = if known { &mut patterns } else { &mut placed };
                 into.insert(key(place, &plan_terms(t)), (place.clone(), t.clone()));
@@ -401,11 +405,26 @@ impl Sources {
             own: None,
         };
         let found = found.into_iter().map(|p| p.candidates);
-        let placed = placed.into_iter().map(|(key, (place, pattern))| {
-            let candidates = sources.all(&place, &plan_terms(&pattern));
-            ((key, (place, pattern)), candidates)
-        });
-        let known = patterns.into_iter().zip(found).chain(placed);
+        let candidates = |(place, t): &(Place, TriplePattern)| sources.all(place, &plan_terms(t));
+        let mut candidates: Vec<_> = placed.values().map(candidates).collect();
+        let mut probes = Vec::new();
+        for ((place, t), candidates) in placed.values().zip(&candidates) {
+            let clause = clause(place, plan_terms(t));
+            let probe = |c: &SourceCandidate| Some((&*members[c.source].url, clause.clone()?));
+            probes.extend(candidates.iter().map(probe));
+        }
+        let mut outcomes = session.probe_clauses(&sources.from(), &probes).into_iter();
+        for candidate in &mut candidates {
+            candidate.retain_mut(|c| match outcomes.next() {
+                Some(PatternProbeOutcome::Empty) => false,
+                Some(PatternProbeOutcome::Cardinality { observed, .. }) => {
+                    c.estimated_cardinality = observed as f64;
+                    true
+                }
+                Some(PatternProbeOutcome::Unknown) | None => true,
+            });
+        }
+        let known = patterns.into_iter().zip(found).chain(placed.into_iter().zip(candidates));
         let known = known.map(|((key, (place, pattern)), mut candidates)| {
             for candidate in &mut candidates {
                 if candidate.estimated_cardinality == sources.fallback {
@@ -675,6 +694,16 @@ fn numbered(
     let (s, p, o) = (number(t.subject), number(t.predicate), number(t.object));
     let place = place.as_ref().map(|name| number(name_term(name)));
     (place, sparq_fedplan::TriplePattern::new(s, p, o))
+}
+
+/// The pattern in its graph as SPARQL, with numbered variables.
+fn clause(place: &Place, t: sparq_fedplan::TriplePattern) -> Option<String> {
+    let (name, t) = numbered(place, t);
+    let pattern = render_pattern_clause(&t).ok()?;
+    match name {
+        Some(name) => Some(format!("GRAPH {} {{ {pattern} }}", render_term(&name).ok()?)),
+        None => Some(pattern),
+    }
 }
 
 fn name_term(name: &NamedNodePattern) -> sparq_fedplan::Term {

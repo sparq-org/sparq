@@ -82,6 +82,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **sparq-fedclient:** `Federation::explain` lists the steps and requests of a query without
   asking a source. **Federated plan** in the workbench uses it, so it now plans every query
   that `Federation::query` answers, not only one basic graph pattern (#8075).
+- **sparq-fedclient:** with `Federation::probing`, probes also find out which endpoints have
+  triples for a pattern in a GRAPH, or in a query with FROM. Before, each endpoint was asked
+  for all of them.
 - **sparq-reason (N3):** a rule premise's own `@forAll` is supported in more places. Its
   atoms can be proved by separately quantified statements, its predicate can be a
   variable, `rdf:first` or `rdf:rest`, and backward rules are allowed when they conclude

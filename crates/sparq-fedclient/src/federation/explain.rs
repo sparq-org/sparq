@@ -7,7 +7,7 @@
 use super::algebra::{certain, children, exists, expressions, joined, operands, scope, walk};
 use super::graphs::quads;
 use super::{
-    one, parse, plan_terms, table_id, Ask, Federation, Keys, QueryError, Run, Work, G,
+    one, parse, plan_terms, table_id, Ask, Federation, Keys, Place, QueryError, Run, Work, G,
 };
 use crate::planner::render_pattern_clause;
 use crate::select::Select;
@@ -248,7 +248,7 @@ impl Work for Notes {
         quads(ask.g, &run.place(), &mut |place, t| {
             let text = clause(place.as_ref(), t.to_string());
             if !patterns.iter().any(|known: &Matches| known.pattern == text) {
-                patterns.push(run.matches(text, &plan_terms(t), &run.sources.at(place, t)));
+                patterns.push(run.matches(text, place, &plan_terms(t), &run.sources.at(place, t)));
             }
         });
         let values = ask.keys.map(|k| k.rows.vars.clone()).unwrap_or_default();
@@ -288,7 +288,7 @@ impl Work for Notes {
         let patterns = select.bgp.patterns.iter().zip(&selection);
         let patterns = patterns.map(|(t, from)| {
             let text = render_pattern_clause(t).unwrap_or_else(|e| e.to_string());
-            run.matches(clause(place, text), t, &from.candidates)
+            run.matches(clause(place, text), &place.cloned(), t, &from.candidates)
         });
         let found = selection.iter().all(|p| !p.candidates.is_empty());
         let all = select.bgp.patterns.iter().flat_map(crate::planner::pattern_vars);
@@ -464,13 +464,23 @@ impl Run<'_, Notes> {
     fn matches(
         &self,
         pattern: String,
+        place: &Place,
         t: &sparq_fedplan::TriplePattern,
         candidates: &[SourceCandidate],
     ) -> Matches {
         let estimate = |c: &SourceCandidate| {
             let about = &self.sources.descriptors[c.source];
             let part = t.predicate_iri().and_then(|p| about.predicate(p));
-            let known = part.map_or(about.total_triples, |part| part.triples) > 0;
+            // The statistics are about the default graph, and need predicates to be used.
+            let described = place.is_none()
+                && self.sources.dataset.is_none()
+                && about.predicates().next().is_some();
+            let known = if described {
+                part.map_or(about.total_triples, |part| part.triples) > 0
+            } else {
+                // Only a probe gives another number.
+                c.estimated_cardinality != self.sources.guess(t)
+            };
             (c.source, known.then_some(c.estimated_cardinality))
         };
         Matches {
