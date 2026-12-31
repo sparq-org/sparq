@@ -1,15 +1,14 @@
 {
  "pr": 8266,
- "sha": "f8d8e13a9d8437ec3c23c6da0b11bbdfeb03c051",
+ "sha": "591df628b29f98f54f0537da2693fa9edbb42f82",
  "title": "fix(client): let the web app connect to a server on the same machine",
  "message": "",
  "thread": "cmsg_01SxfworQBfyevnJT75QXMSGX6rERL2sndo3byws5Axapj",
  "joined": "2026-12-31T02:47:20.840327+00:00",
- "hold_from": "2026-12-31T14:06:20.424447+00:00",
+ "hold_from": "2026-12-31T16:26:23.255647+00:00",
  "reruns": 0,
  "built_with": "",
  "fixes_main": "",
- "note": "head moved, get the new head reviewed and add it again",
- "side_check_ok": "",
- "state": "stuck"
+ "note": "",
+ "side_check_ok": ""
 }
