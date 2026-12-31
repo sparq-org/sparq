@@ -1,0 +1,14 @@
+{
+ "pr": 8328,
+ "sha": "2069b44727a4de73e300cd38116e7b029ca35960",
+ "title": "feat(gui): connect only to servers that the user agreed to",
+ "message": "",
+ "thread": "cmsg_01SxfworQBfyevnJT75QXMSGQgwnDCRQ5XWC68w4ZypPqX",
+ "joined": "2026-12-31T03:59:42.931104+00:00",
+ "hold_from": "2026-12-31T03:59:42.931104+00:00",
+ "reruns": 0,
+ "built_with": "",
+ "fixes_main": "",
+ "note": "",
+ "side_check_ok": ""
+}
