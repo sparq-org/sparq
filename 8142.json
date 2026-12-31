@@ -1,0 +1,14 @@
+{
+ "pr": 8142,
+ "sha": "15f12cef68416b9a9c5113270f0a316926027902",
+ "title": "feat(zk): compile and measure the circuits for RDFS, sameAs and N3 conclusions",
+ "message": "",
+ "thread": "cmsg_01SxfworQBfyevnJT75QXMSGHcYeSCgkLUr9C293LwnSnD",
+ "joined": "2026-12-31T00:20:33.067978+00:00",
+ "hold_from": "2026-12-31T00:20:33.067978+00:00",
+ "reruns": 0,
+ "built_with": "",
+ "fixes_main": "",
+ "note": "",
+ "side_check_ok": ""
+}
