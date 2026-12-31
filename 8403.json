@@ -1,0 +1,14 @@
+{
+ "pr": 8403,
+ "sha": "396e836811c96c2458cdd6ea86b994c4746c8f4c",
+ "title": "fix(mcp): say which tools only read",
+ "message": "",
+ "thread": "cmsg_01SxfworQBfyevnJT75QXMSG3rdtuAK47n6BjZdeiKgfBc",
+ "joined": "2026-12-31T05:17:46.314072+00:00",
+ "hold_from": "2026-12-31T05:17:46.314072+00:00",
+ "reruns": 0,
+ "built_with": "",
+ "fixes_main": "",
+ "note": "",
+ "side_check_ok": ""
+}
