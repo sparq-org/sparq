@@ -538,11 +538,14 @@ property shape's results directly, with no composite result — only `{| sh:deac
 is observable.
 
 **SHACL-1.2 targets & SPARQL node expressions (always on, no feature flag, sq-rnkdh).**
-Beyond `sh:targetNode`/`Class`/`SubjectsOf`/`ObjectsOf` + implicit class targets:
+Beyond `sh:targetNode`/`Class`/`SubjectsOf`/`ObjectsOf` + implicit class targets (a shape
+that is also a class; for a type such as `owl:Class`, the shapes graph has to say that it is
+an `rdfs:subClassOf` of `rdfs:Class`):
 - **`sh:targetWhere [ <inline shape> ]`** — focus nodes are every data-graph node that
   CONFORMS to the inline (object) shape (conformance is checked through the validator).
 - **`sh:shape`** — a DATA-graph triple `?n sh:shape ?S` makes `?n` a focus node of
-  shape `?S` (the data-driven dual of `sh:targetNode`).
+  shape `?S` (the data-driven dual of `sh:targetNode`). `?S` needs no type in the shapes
+  graph: a node with any SHACL parameter is a shape.
 - **`sh:ShapeClass`** — a class that is ALSO a node shape; its instances (via the
   subclass closure) are implicit-class-targeted, no `rdfs:Class`+`sh:NodeShape` pair.
 - **SPARQL-valued targets / value nodes** — `sh:targetNode [ sh:select "…" ]` computes
