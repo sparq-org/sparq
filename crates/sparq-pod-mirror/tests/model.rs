@@ -349,6 +349,29 @@ fn a_refresh_takes_nothing_that_it_did_not_ask_for() {
     assert_eq!(mirror.graph().named().len(), 0);
 }
 
+/// The blank nodes of a resource stay together, also inside triple terms, and apart from those of
+/// others.
+#[test]
+fn blank_nodes_belong_to_one_resource() {
+    let triples: BTreeSet<_> = [
+        "_:a <urn:says> <<( _:a <urn:likes> <<( _:b <urn:has> _:c )>> )>>",
+        "_:b <urn:name> \"b\"",
+        "_:c <urn:name> \"c\"",
+    ]
+    .map(str::to_owned)
+    .into();
+    let name = |i| format!("{}{i}", storage(0));
+    let documents = BTreeMap::from([(name(1), triples.clone()), (name(2), triples)]);
+    let mut mirror = Mirror::with_transport(Arc::new(Memory(Mutex::new(vec![documents]))));
+    mirror.load(&[(&storage(0), "0")]);
+    assert_eq!((mirror.missing(), mirror.graph().len()), (vec![], 6));
+    let query = "SELECT ?a { ?a <urn:says> <<( ?a <urn:likes> <<( ?b <urn:has> ?c )>> )>> . \
+                 ?b <urn:name> ?n . ?c <urn:name> ?m }";
+    let found = mirror.query(query).unwrap().found.unwrap();
+    assert_eq!(found.rows.len(), 2);
+    assert!(found.rows.iter().all(|row| row.sources.len() == 1));
+}
+
 #[test]
 fn a_large_pod_is_left_out() {
     let triples = (0..3).map(|i| format!("<urn:s> <urn:p> \"{i}\"")).collect();
