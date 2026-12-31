@@ -1,0 +1,14 @@
+{
+ "pr": 8289,
+ "sha": "0138771aab7d2412490e2c127a42c1e04659fe04",
+ "title": "feat(sparq-fedclient): list the steps of a federated query, also in the workbench",
+ "message": "",
+ "thread": "cmsg_01SxfworQBfyevnJT75QXMSG8CkAPdXEJ9xkkGbFNHLbAq",
+ "joined": "2026-12-31T03:08:35.039208+00:00",
+ "hold_from": "2026-12-31T03:08:35.039208+00:00",
+ "reruns": 0,
+ "built_with": "",
+ "fixes_main": "",
+ "note": "",
+ "side_check_ok": ""
+}
