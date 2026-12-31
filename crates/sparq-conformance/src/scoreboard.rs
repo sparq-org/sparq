@@ -213,6 +213,9 @@ pub struct Suite {
 ///   method, dataset overrides, SRJ/SRX/CSV/TSV negotiation, 200/400/405/406/415; the
 ///   present-but-unsatisfiable Accept now 406 (Oxigraph parity, sq-406acc); the
 ///   absent/`*/*` Accept JSON default + ASK-in-CSV are documented divergences, NOT summed in).
+/// * SPARQL 1.1 Protocol and Graph Store manifests 42 — `sparq-conformance`
+///   `tests/http_protocol_suite.rs` `PROTOCOL_MANIFEST_FLOOR = 42` (opt-in `http-protocol`
+///   feature; the W3C's own tests; a read of an absent graph is a documented divergence).
 /// * SPARQL 1.1 Service Description + Graph Store Protocol 40 — `sparq-conformance`
 ///   `tests/sd_gsp_suite.rs` `SD_GSP_FLOOR = 40` (sq-1uuxz; opt-in
 ///   `federation-descriptors` feature; the `GET /sparql` (no query) Service-Description
@@ -1031,6 +1034,24 @@ pub const SUITES: &[Suite] = &[
                now returns 406 (Oxigraph parity, sq-406acc); the absent/*/* Accept JSON default + \
                ASK-in-CSV are documented divergences, NOT summed into the floor",
     },
+    // The W3C's own test manifests for the two HTTP protocols, sent to the loopback server as the
+    // manifests write the requests (`src/protocol_manifests.rs`).
+    Suite {
+        label: "W3C SPARQL 1.1 Protocol and Graph Store manifests",
+        family: "W3C SPARQL",
+        runner: Runner::FeatureGatedCrateTest {
+            krate: "sparq-conformance",
+            target: "http_protocol_suite",
+            feature: "http-protocol",
+        },
+        ci_job: "service-federation-conformance",
+        ratchet_floor: 42,
+        floor_basis: "pass",
+        note: "the tests of w3c/rdf-tests sparql11/protocol and graph-store-protocol (indirect \
+               and direct); three Graph Store tests that expect 404 for a read of a graph that \
+               does not exist, where the server answers 200 with no triples, are documented \
+               divergences, NOT summed in",
+    },
     // sq-1uuxz (epic sq-my8wd) — the SPARQL 1.1 SERVICE-DESCRIPTION + GRAPH-STORE
     // PROTOCOL conformance ratchet. Where the sibling http-protocol row above covers the
     // query/update Protocol contract, THIS row covers the two federation-descriptor + write
@@ -1336,8 +1357,9 @@ pub const SUITES: &[Suite] = &[
         // sq-pbz04.2.10 — RAISED 51 → 67: ABox graduation (16 tests pass
         // via realize_graph + augment_equivalent_properties); rbox + cdomain + abox now
         // all on in the el-suite CI lane (full shipped feature set). 67 → 72 with the move
-        // to the W3C-hosted export, which selects more rows (no classifier change).
-        ratchet_floor: 72,
+        // to the W3C-hosted export, which selects more rows (no classifier change). 72 → 74:
+        // owl:equivalentProperty and owl:ReflexiveProperty are applied.
+        ratchet_floor: 74,
         floor_basis: "pass — classifier + ABox realiser compute the expected outcome (sparq \
                       EXTENSION over the EL fragment implemented, NOT a full-OWL-2-EL-conformance \
                       claim)",
@@ -1347,9 +1369,9 @@ pub const SUITES: &[Suite] = &[
                each premise classified through classify_graph (TBox closure) then realize_graph \
                (ABox rows + inconsistency verdict), then consistency / inconsistency / positive- \
                / negative-entailment via the shared bnode-homomorphism check (output-vocabulary \
-               completions: datatypes + equivalentClass + equivalentProperty); the 15 audited \
-               permanent divergences (property-chain ABox / reflexive property / annotation \
-               propagation / equivalentProperty extraction / unionOf / anonymous individuals / \
+               completions: datatypes + equivalentClass + equivalentProperty); the 13 audited \
+               permanent divergences (property assertions from a chain or an equivalent \
+               property / annotation propagation / unionOf / anonymous individuals / \
                bottomDataProperty / \
                FunctionalProperty) are reported separately, never faked as passes",
     },

@@ -11,9 +11,9 @@ graph depends on it. Design authority:
 ## 🚀 Quickstart
 
 ```rust
-use sparq_acbench::{GenParams, oracle_wac, AccessMode, Request, Decision};
+use sparq_acbench::{oracle_wac, AccessMode, Decision, GenParams, GroupMemberships, Request};
 
-// Same seed → byte-identical corpus, forever.
+// Start with a small, seeded configuration.
 let params = GenParams::smoke();
 params.validate().unwrap();
 
@@ -24,13 +24,14 @@ let request = Request {
     resource: "https://alice.example/docs/notes.ttl".to_string(),
     mode: AccessMode::read_only(),
 };
-assert_eq!(oracle_wac(&request, &[]), Decision::Deny);
+assert_eq!(oracle_wac(&request, &[], &GroupMemberships::new()), Decision::Deny);
 ```
 
 ## ✨ Features
 
 - **Seeded determinism**: `SplitMix64` throughout — same `GenParams` → byte-identical
-  N-Quads, intent tables, and expected decisions on every run and platform.
+  N-Quads, intent tables, and expected decisions on every run and platform
+  (`tests/corpus.rs` pins their hashes).
 - **Intent-table IR**: model-agnostic `(audience, scope, mode, condition, effect)` rows
   with three per-model compilers (WAC / ACP / ODRL) and an expressibility matrix.
 - **By-construction oracle**: WAC, ACP, and ODRL evaluators structurally independent of
@@ -38,10 +39,10 @@ assert_eq!(oracle_wac(&request, &[]), Decision::Deny);
 - **Fail-closed harness**: `Decision::Deny` is the default; any mismatch → nonzero exit.
 - **Four use-case generators** (beads `sq-i6du2.2`–`.5`): personal data storage (U1),
   commercial project management (U2), financial services (U3), research consortium (U4).
-- **Exported group closure**: U1, U2, and U4 expose `group_memberships`, a sorted map
-  from group IRIs to resolved agent sets (including nested membership). ODRL consumers
-  map these to compiled collection IRIs and supply explicit request evidence. U3 only
-  names advisory groups; it does not generate membership rolls.
+- **Exported group closure**: every generator exposes `group_memberships`, a sorted map
+  from group IRIs to resolved agent sets (including nested membership). The oracle and the
+  ACP compiler take it as an argument. ODRL consumers map it to compiled collection IRIs
+  and supply explicit request evidence.
 - **Zero dependency on `sparq-core` / `sparq-engine`**: opt-in crate architecture.
 
 ## 📚 Learn more

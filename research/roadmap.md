@@ -1,6 +1,12 @@
 # sparq — consolidated roadmap, dependency graph & parallel-execution plan
 
-Status: the in-memory + out-of-core engine is **SOTA-competitive-to-faster than QLever** on
+> **This is the plan of June 2026, kept as a record.** It is not a list of what comes next, and
+> where it says "currently" it means that month. The
+> [completion audit](roadmap-completion-audit.md) says what became of each thread,
+> [`ARCHITECTURE.md`](ARCHITECTURE.md) describes the code of today, and open work is in the
+> [issues](https://github.com/sparq-org/sparq/issues).
+
+Status in June 2026: the in-memory + out-of-core engine is **SOTA-competitive-to-faster than QLever** on
 compute (synthetic 10M/100M + real olympics; 2.3–20×), hardware-tuned across 4 silicon families.
 16 commits banked. What follows is everything *left* — features, optimisations, and scaling —
 organised into work **threads**, with an explicit map of which threads touch the same code (and

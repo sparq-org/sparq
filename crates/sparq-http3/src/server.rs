@@ -9,7 +9,7 @@ use std::{
 use axum::{
     body::Body,
     extract::ConnectInfo,
-    http::{HeaderName, HeaderValue, Request, Response},
+    http::{HeaderMap, HeaderName, HeaderValue, Request, Response},
     Router,
 };
 use bytes::{Buf, Bytes};
@@ -348,9 +348,35 @@ async fn serve_connection(
     }
 }
 
+// RFC 9114 section 4.2 forbids connection-specific fields in HTTP/3.
+const CONNECTION_FIELDS: [&str; 5] = [
+    "connection",
+    "keep-alive",
+    "proxy-connection",
+    "transfer-encoding",
+    "upgrade",
+];
+
+fn strip_connection_fields(headers: &mut HeaderMap, nominated: &mut Vec<HeaderName>) {
+    nominated.extend(
+        headers
+            .get_all("connection")
+            .iter()
+            .flat_map(|value| value.as_bytes().split(|&b| b == b','))
+            .filter_map(|name| HeaderName::from_bytes(name.trim_ascii()).ok()),
+    );
+    for name in nominated.iter() {
+        headers.remove(name);
+    }
+    for name in CONNECTION_FIELDS {
+        headers.remove(name);
+    }
+    headers.remove("te");
+}
+
 async fn dispatch_request<S>(
     request: Request<()>,
-    stream: RequestStream<S, Bytes>,
+    mut stream: RequestStream<S, Bytes>,
     router: Router,
     peer_addr: SocketAddr,
 ) -> Result<(), h3::error::StreamError>
@@ -359,20 +385,42 @@ where
     S::SendStream: Send,
     S::RecvStream: Send,
 {
+    let headers = request.headers();
+    if CONNECTION_FIELDS
+        .iter()
+        .any(|name| headers.contains_key(*name))
+        || headers.get_all("te").iter().any(|value| {
+            !value
+                .as_bytes()
+                .trim_ascii()
+                .eq_ignore_ascii_case(b"trailers")
+        })
+    {
+        stream.stop_stream(h3::error::Code::H3_MESSAGE_ERROR);
+        return Ok(());
+    }
+
     let (mut send, recv) = stream.split();
-    let body_stream = stream::try_unfold(recv, |mut recv| async move {
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    let body_stream = stream::try_unfold((recv, tx), |(mut recv, tx)| async move {
         match recv.recv_data().await? {
             Some(mut data) => {
                 let remaining = data.remaining();
-                Ok::<_, h3::error::StreamError>(Some((data.copy_to_bytes(remaining), recv)))
+                Ok::<_, h3::error::StreamError>(Some((data.copy_to_bytes(remaining), (recv, tx))))
             }
-            None => Ok::<_, h3::error::StreamError>(None),
+            None => {
+                if let Some(trailers) = recv.recv_trailers().await? {
+                    let _ = tx.send(trailers);
+                }
+                Ok(None)
+            }
         }
     });
 
     let (mut parts, ()) = request.into_parts();
     parts.extensions.insert(ConnectInfo(peer_addr));
-    let request = Request::from_parts(parts, Body::from_stream(body_stream));
+    let body = Body::from_stream(body_stream).with_trailers(async move { rx.await.ok().map(Ok) });
+    let request = Request::from_parts(parts, Body::new(body));
     let response = router
         .oneshot(request)
         .await
@@ -388,7 +436,9 @@ async fn send_response<S>(
 where
     S: h3::quic::SendStream<Bytes>,
 {
-    let (parts, mut body) = response.into_parts();
+    let (mut parts, mut body) = response.into_parts();
+    let mut nominated = Vec::new();
+    strip_connection_fields(&mut parts.headers, &mut nominated);
     stream
         .send_response(Response::from_parts(parts, ()))
         .await?;
@@ -401,13 +451,45 @@ where
         match frame.into_data() {
             Ok(data) => stream.send_data(data).await?,
             Err(frame) => {
-                if let Ok(trailers) = frame.into_trailers() {
+                if let Ok(mut trailers) = frame.into_trailers() {
+                    strip_connection_fields(&mut trailers, &mut nominated);
                     stream.send_trailers(trailers).await?;
-                    return Ok(());
+                    break;
                 }
             }
         }
     }
 
     stream.finish().await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_internal_peers_are_exempt_from_the_per_ip_cap() {
+        let limiter = ConnectionLimiter::new(H3ConnectionLimits {
+            max_connections_per_ip: Some(1),
+            ..H3ConnectionLimits::default()
+        });
+        for (address, exempt) in [
+            ("192.168.1.1", true),
+            ("169.254.1.1", true),
+            ("203.0.113.1", false),
+            ("::1", true),
+            ("::ffff:127.0.0.1", true),
+            ("::ffff:10.0.0.1", true),
+            ("::ffff:169.254.1.1", true),
+            ("::ffff:203.0.113.1", false),
+            ("fd12::1", true),
+            ("febf::1", true),
+            ("fec0::1", false),
+            ("2001:db8::1", false),
+        ] {
+            let ip = address.parse().unwrap();
+            let _first = limiter.try_acquire_ip(ip).unwrap();
+            assert_eq!(limiter.try_acquire_ip(ip).is_some(), exempt, "{address}");
+        }
+    }
 }

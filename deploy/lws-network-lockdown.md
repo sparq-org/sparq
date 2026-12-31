@@ -34,7 +34,7 @@ key. Resource names, metadata and access-control documents are in that index.
 `crates/sparq-lws-core/tests/lockdown.rs` checks the first two against the real executable
 in both protocols, for the operator and probe routes a default build serves and, in a build
 with `crypt`, for the key-maintenance routes over encrypted storage.
-`tests/sparql_endpoint.rs` and `tests/lws_sparql.rs` in the same crate check the third, and
+`tests/suite/sparql_endpoint.rs` and `tests/suite/lws_sparql.rs` in the same crate check the third, and
 `src/store/blob_crypt/tests.rs` checks the last.
 
 ## Keep operator routes off the public listener

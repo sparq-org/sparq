@@ -10,7 +10,7 @@
 //!
 //! # Comparison semantics
 //!
-//! * `SELECT` results: **multiset equality** over value-canonical solution keys
+//! * `SELECT` results: matching variable sets and **multiset equality** over value-canonical solution keys
 //!   ([`sparq_difftest::multiset_equal`]) — order-insensitive, duplicate-preserving.
 //!   Queries with `ORDER BY` are out of scope for [`check_differential`]; the ordered
 //!   mode is [`check_differential_ordered`] (see *ORDER BY differential mode* below).
@@ -76,6 +76,8 @@
 //! `"1"^^xsd:integer` and `"1.0"^^xsd:decimal` are `=`-equal (so they may tie under
 //! `ORDER BY`) yet key apart, splitting a legitimate tie run. Precondition 1 rules that
 //! case out; it is the same restriction, seen from the comparator side.
+
+use std::collections::BTreeSet;
 
 use sparq_difftest::{multiset_equal, order_by_equal, QueryResults};
 
@@ -183,8 +185,16 @@ fn check_differential_with(
     }
 
     let (reference_name, reference) = &results[0];
+    let mut disagreement = None;
     for (name, candidate) in &results[1..] {
         let (agree, detail) = match (reference, candidate) {
+            (
+                QueryResults::Solutions { vars: av, .. },
+                QueryResults::Solutions { vars: bv, .. },
+            ) if av.iter().collect::<BTreeSet<_>>() != bv.iter().collect() => (
+                false,
+                format!("{reference_name} variables={av:?}, {name} variables={bv:?}"),
+            ),
             (
                 QueryResults::Solutions { solutions: a, .. },
                 QueryResults::Solutions { solutions: b, .. },
@@ -214,17 +224,20 @@ fn check_differential_with(
             }
         };
         if !agree {
-            return Verdict::Violation(Violation {
-                oracle,
-                engines: vec![(*reference_name).to_string(), (*name).to_string()],
-                queries: vec![query.to_string()],
-                detail: format!("results disagree: {detail}"),
+            // A later malformed result takes precedence over a disagreement.
+            disagreement.get_or_insert_with(|| {
+                Verdict::Violation(Violation {
+                    oracle,
+                    engines: vec![(*reference_name).to_string(), (*name).to_string()],
+                    queries: vec![query.to_string()],
+                    detail: format!("results disagree: {detail}"),
+                })
             });
         }
     }
-    Verdict::Pass {
+    disagreement.unwrap_or_else(|| Verdict::Pass {
         detail: format!("{} engines agree", results.len()),
-    }
+    })
 }
 
 #[cfg(test)]

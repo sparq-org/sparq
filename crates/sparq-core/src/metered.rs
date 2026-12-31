@@ -692,7 +692,7 @@ fn finish_parallel(
         ));
     }
     drop(index);
-    Ok(Graph::from_nquads_chunks(
+    Ok(Graph::from_quad_chunks(
         chunks.into_iter().map(|(_, chunk)| chunk.buckets),
     ))
 }
@@ -949,12 +949,16 @@ mod tests {
     #[test]
     fn acceptance_matches_the_ordinary_loaders_on_both_sides_of_the_cutoff() {
         let row = |i: usize| format!("<urn:s{i}> <urn:p> <urn:o{}> <urn:g{}> .", i % 7, i % 3);
+        // With `iri-fast` the ordinary loader refuses these IRIs too.
+        #[cfg(not(feature = "iri-fast"))]
         let native_only = [
             "<http://ex/%zz> <urn:p> <urn:o> <urn:g1> .",
             "<urn:s> <urn:p> <http://[::1]x/> <http://ex/%zz> .",
             "<urn:s> <http://ex/%zz> _:b _:g .",
             "VERSION \"1.2\"",
         ];
+        #[cfg(feature = "iri-fast")]
+        let native_only = ["<urn:s> <urn:p> _:a..b <urn:g1> .", "VERSION \"1.2\""];
         // Under Miri, `bulk_term_sizes_and_depth_refusals_match_streaming` covers the parallel side.
         let sizes: &[usize] = if cfg!(miri) { &[4] } else { &[4, 3200] };
         for &n in sizes {
@@ -984,7 +988,10 @@ mod tests {
             let prefix = (0..n).map(|i| row(i) + "\n").collect::<String>();
             for tail in [
                 "<urn:s> <urn:p>\n<http://ex/%zz> <urn:p> <urn:o> .\n",
+                // `iri-fast` refuses the IRI itself.
+                #[cfg(not(feature = "iri-fast"))]
                 "<http://ex/%zz> <urn:p> <urn:o> .\ninvalid\n<urn:s> <urn:p> <urn:o> .\n",
+                "<urn:s> <urn:p> _:a..b .\ninvalid\n<urn:s> <urn:p> <urn:o> .\n",
                 "<http://ex/%zz> <urn:p> <urn:o> . trailing\n",
             ] {
                 let source = format!("{prefix}{tail}");
@@ -1130,15 +1137,22 @@ mod tests {
 
     #[test]
     fn retried_lines_are_charged_before_they_are_retained() {
-        let source = "<urn:s> <urn:p> <urn:o> .\n<http://ex/%zz> <urn:p> <urn:o> .\n";
-        for facts in [1, 2] {
-            let mut ledger = Ledger::new(Limits {
-                facts,
-                ..Limits::default()
-            });
-            let got = Graph::load_metered(source, "ntriples", &mut ledger);
-            assert_eq!(got.is_ok(), facts == 2);
-            assert_eq!(ledger.spent(Dim::Facts), facts);
+        for retried in [
+            // Only the ordinary loader accepts this IRI, and with `iri-fast` it does not either.
+            #[cfg(not(feature = "iri-fast"))]
+            "<http://ex/%zz> <urn:p> <urn:o> .",
+            "<urn:s> <urn:p> _:a..b .",
+        ] {
+            let source = format!("<urn:s> <urn:p> <urn:o> .\n{retried}\n");
+            for facts in [1, 2] {
+                let mut ledger = Ledger::new(Limits {
+                    facts,
+                    ..Limits::default()
+                });
+                let got = Graph::load_metered(&source, "ntriples", &mut ledger);
+                assert_eq!(got.is_ok(), facts == 2, "{retried}");
+                assert_eq!(ledger.spent(Dim::Facts), facts, "{retried}");
+            }
         }
     }
 

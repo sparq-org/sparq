@@ -1231,6 +1231,8 @@ fn parse_srx_events<E: SrxEvents, F: RowSink>(
     let mut triple_stack: Vec<(usize, [Option<Term>; 3])> = Vec::new();
     let mut in_boolean = false;
     let mut boolean: Option<bool> = None;
+    let mut results_seen = false;
+    let mut row_seen = false;
     let mut scopes = SrxScopes::default();
 
     // Route a finished term into the enclosing `<triple>` frame's active slot, or, at top
@@ -1268,13 +1270,14 @@ fn parse_srx_events<E: SrxEvents, F: RowSink>(
                     Event::Start(e) | Event::Empty(e) => e,
                     _ => unreachable!(),
                 };
-                // One pass over the attributes: namespace declarations, and the first
-                // well-formed value of each attribute the results format reads. `name`
-                // and `datatype` are unprefixed (a default namespace never applies to an
-                // attribute), `lang` is `xml:lang`, and `dir` is in the ITS namespace,
-                // resolved once the tag's own declarations are in.
+                // One pass over the attributes: namespace declarations, and the value of
+                // each attribute the results format reads. `name` and `datatype` are
+                // unprefixed (a default namespace never applies to an attribute), `lang` is
+                // `xml:lang`, and `dir` is in the ITS namespace, resolved once the tag's own
+                // declarations are in.
                 scopes.enter();
                 let [mut name_attr, mut lang, mut datatype] = [None, None, None];
+                let mut unreadable_attr = false;
                 let mut dirs = Vec::new();
                 let text = |a: &quick_xml::events::attributes::Attribute<'_>| {
                     std::str::from_utf8(&a.value)
@@ -1282,7 +1285,11 @@ fn parse_srx_events<E: SrxEvents, F: RowSink>(
                         .and_then(|v| quick_xml::escape::unescape(v).ok())
                         .map(std::borrow::Cow::into_owned)
                 };
-                for a in e.attributes().filter_map(|a| a.ok()) {
+                for a in e.attributes() {
+                    let Ok(a) = a else {
+                        unreadable_attr = true;
+                        continue;
+                    };
                     let key = a.key.into_inner();
                     let prefix = match key.strip_prefix(b"xmlns") {
                         Some([]) => Some(&[][..]),
@@ -1307,9 +1314,8 @@ fn parse_srx_events<E: SrxEvents, F: RowSink>(
                             continue;
                         }
                     };
-                    if slot.is_none() {
-                        *slot = text(&a);
-                    }
+                    *slot = text(&a);
+                    unreadable_attr |= slot.is_none();
                 }
                 // Like any prefix, `its` must be declared: an undeclared `its:dir` is
                 // not in the ITS namespace and is ignored.
@@ -1328,6 +1334,10 @@ fn parse_srx_events<E: SrxEvents, F: RowSink>(
                 // local name: it is ignored like any unknown element.
                 let name = e.local_name();
                 let name: &[u8] = if ours { name.as_ref() } else { &[] };
+                // A literal without its datatype would be another term.
+                if unreadable_attr && matches!(name, b"variable" | b"binding" | b"literal") {
+                    return Err("SERVICE: invalid results XML: unreadable attribute".into());
+                }
                 match name {
                     b"variable" => {
                         if let Some(v) = name_attr {
@@ -1336,7 +1346,14 @@ fn parse_srx_events<E: SrxEvents, F: RowSink>(
                             })?);
                         }
                     }
-                    b"result" => cur_row.clear(),
+                    b"results" => results_seen = true,
+                    b"result" => {
+                        row_seen = true;
+                        cur_row.clear();
+                        if is_empty {
+                            on_row(vec![None; vars.len()])?;
+                        }
+                    }
                     b"binding" => {
                         cur_var = name_attr
                             .and_then(|name| vars.iter().position(|v| v.as_str() == name))
@@ -1399,7 +1416,7 @@ fn parse_srx_events<E: SrxEvents, F: RowSink>(
             }
             Event::CData(t) => {
                 if let Some(v) = cur_val.as_mut() {
-                    v.text.push_str(&String::from_utf8_lossy(&t));
+                    v.text.push_str(&t.decode().map_err(|e| e.to_string())?);
                 }
             }
             Event::End(e) => {
@@ -1446,10 +1463,16 @@ fn parse_srx_events<E: SrxEvents, F: RowSink>(
         }
     }
 
+    if scopes.depth > 0 {
+        return Err("SERVICE: invalid results XML: the document ends early".into());
+    }
     if boolean.is_some() {
         return Err(
             "SERVICE: endpoint returned an ASK boolean, expected SELECT bindings".into(),
         );
+    }
+    if !results_seen && !row_seen {
+        return Err("SERVICE: results XML missing <results>".into());
     }
     Ok(vars)
 }
@@ -2840,12 +2863,11 @@ mod tests {
     /// included, and one whose references cannot be replaced is an error from both readers.
     #[test]
     fn srx_namespace_declarations_are_decoded_or_refused() {
-        // `&amp;` decodes to a namespace that is not the results one, so nothing is read.
+        // `&amp;` decodes to a namespace that is not the results one, so it has no `<results>`.
         let foreign = r#"<sparql xmlns="http://ex/a&amp;b"><head><variable name="a"/></head>
             <results><result><binding name="a"><uri>http://ex/a</uri></binding></result>
             </results></sparql>"#;
-        let rel = parse_srx_both(foreign);
-        assert!(rel.vars.is_empty() && rel.rows.is_empty());
+        assert!(srx_error(foreign).contains("results XML missing <results>"));
         let raw = foreign.replace("&amp;", "&");
         let bad = raw.replace("http://ex/a&b", "http://ex/a&bogus;");
         let err = parse_srx(&bad).unwrap_err();
@@ -2853,6 +2875,122 @@ mod tests {
         let err = parse_srx_into_read(std::io::BufReader::new(bad.as_bytes()), &mut |_r| Ok(()))
             .unwrap_err();
         assert!(err.contains("namespace declaration"), "{err}");
+    }
+
+    /// The error of `body`, checking that the in-memory and the streaming reader agree.
+    fn srx_error(body: &str) -> String {
+        let err = parse_srx(body).unwrap_err();
+        let reader = std::io::BufReader::new(body.as_bytes());
+        assert_eq!(
+            parse_srx_into_read(reader, &mut |_r| Ok(())).unwrap_err(),
+            err
+        );
+        err
+    }
+
+    /// A self-closing `<result/>` is a solution without bindings, like `<result></result>`.
+    #[test]
+    fn srx_self_closing_result_is_a_row() {
+        for (head, row) in [("", vec![]), (r#"<variable name="a"/>"#, vec![None])] {
+            let body = format!(
+                r#"<sparql xmlns="{SRX_NS}"><head>{head}</head>
+                  <results><result/><result></result></results></sparql>"#
+            );
+            assert_eq!(parse_srx_both(&body).rows, [row.clone(), row]);
+        }
+    }
+
+    /// A document cut between two tags holds only some of the solutions, so it is an error.
+    #[test]
+    fn srx_document_that_ends_early_is_an_error() {
+        let body = format!(
+            r#"<sparql xmlns="{SRX_NS}"><head><variable name="a"/></head><results>
+              <result><binding name="a"><uri>http://ex/a</uri></binding></result>
+            </results></sparql>"#
+        );
+        assert_eq!(parse_srx_both(&body).rows.len(), 1);
+        for tag in [
+            "<results>",
+            "<binding ",
+            "</binding>",
+            "</result>",
+            "</results>",
+            "</sparql>",
+        ] {
+            let err = srx_error(&body[..body.find(tag).unwrap()]);
+            assert!(
+                err.contains("invalid results XML: the document ends early"),
+                "{tag}: {err}"
+            );
+        }
+    }
+
+    /// An HTML page, or any other XML without a `<results>` element, is not an empty answer.
+    #[test]
+    fn srx_document_without_results_is_an_error() {
+        for body in [
+            "<!DOCTYPE html><html><head><title>x</title></head><body>Login</body></html>",
+            r#"<?xml version="1.0"?>"#,
+            r#"<sparql><head><variable name="a"/></head></sparql>"#,
+            "<sparql><head/><boolean/></sparql>",
+        ] {
+            let err = srx_error(body);
+            assert!(
+                err.contains("results XML missing <results>"),
+                "{body}: {err}"
+            );
+        }
+        // Solutions that stand outside `<results>` still count.
+        assert_eq!(
+            parse_srx_both("<sparql><head/><result></result></sparql>")
+                .rows
+                .len(),
+            1
+        );
+    }
+
+    /// An attribute that cannot be read is an error where its value counts: without its
+    /// datatype a literal would be another term.
+    #[test]
+    fn srx_unreadable_attribute_is_an_error_where_it_counts() {
+        let body = |variable: &str, literal: &str| {
+            format!(
+                r#"<sparql><head><variable {variable}/></head><results ordered=true><result>
+                <binding name="a"><literal {literal}>1</literal></binding></result></results></sparql>"#
+            )
+        };
+        let good = r#"datatype="http://ex/&#x64;t""#;
+        let dt = NamedNode::new("http://ex/dt").unwrap();
+        assert_eq!(
+            parse_srx_both(&body(r#"name="a""#, good)).rows,
+            [[Some(Term::Literal(Literal::new_typed_literal("1", dt)))]]
+        );
+        for (variable, literal) in [
+            (r#"name="a""#, r#"datatype="http://ex/&bogus;""#),
+            (r#"name="a""#, r#"datatype=http://ex/dt"#),
+            (r#"name="a""#, r#"xml:lang="en" xml:lang="fr""#),
+            ("name=a", good),
+        ] {
+            let err = srx_error(&body(variable, literal));
+            assert!(
+                err.contains("unreadable attribute"),
+                "{variable} {literal}: {err}"
+            );
+        }
+    }
+
+    /// Bytes that are not UTF-8 are an error in a CDATA section too.
+    #[test]
+    fn srx_cdata_that_is_not_utf8_is_an_error() {
+        let body =
+            b"<sparql><head><variable name=\"a\"/></head><results><result><binding name=\"a\">\
+            <literal><![CDATA[caf\xE9]]></literal></binding></result></results></sparql>";
+        let mut rows = 0;
+        let read = parse_srx_into_read(&body[..], &mut |_r| {
+            rows += 1;
+            Ok(())
+        });
+        assert!(read.is_err() && rows == 0);
     }
 
     /// The core bead requirement: an endpoint that ignores `Accept` and returns XML must

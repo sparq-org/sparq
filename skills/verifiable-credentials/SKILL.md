@@ -151,8 +151,9 @@ Re-sign proofs that used unescaped U+FFFE or U+FFFF in literal values.
 
 ## Signing a stored graph / store
 
-`sign_graph` / `verify_graph` take a `sparq_core::Graph` directly (materialize a named
-graph or a whole store, then attest it):
+`sign_graph` / `verify_graph` take a `sparq_core::Graph` directly. They cover its default
+graph only: a change in a named graph goes unnoticed, so sign each named graph on its own
+(`g.named_graph(&name)`):
 
 ```rust
 use sparq_core::Graph;

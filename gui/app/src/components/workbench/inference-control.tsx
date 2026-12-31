@@ -7,7 +7,7 @@
 // engine's REAL forward-chaining reasoner (sparq-reason, via the tier-b W-reason wasm bundle) —
 // never a mock. Reasoning is a query-time regime: it never mutates the persisted store, only what
 // queries see (an entailed triple can match). The live status pill shows the measured
-// entailed-triple count, a loading spinner, or an honest "reasoner unavailable" when the bundle
+// entailed-triple count, a loading spinner, or an honest "reasoning failed" when the bundle
 // was not synced into this build.
 
 import * as React from "react";
@@ -68,7 +68,7 @@ export function InferenceStatusPill() {
         title={inferenceStatus.message}
         data-inference-status="error"
       >
-        <AlertTriangle className="size-3" /> reasoner unavailable
+        <AlertTriangle className="size-3" /> reasoning failed
       </span>
     );
   }

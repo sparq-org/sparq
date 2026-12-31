@@ -13,8 +13,8 @@ cargo build --release -p sparq-cli
 bench/builtins/run.sh
 ```
 
-Useful knobs are `ROWS` (generated input rows), `ITERS` (minimum-of repetitions), `CLI` (binary
-path), and `BUILTINS_CACHE` (generated-data directory). For a cheap harness check:
+Useful knobs are `ROWS` (default 100000), `ITERS` (default 5), `CLI` (binary path),
+`QUERY_DIR` (probe directory) and `BUILTINS_CACHE` (generated-data directory). For a cheap harness check:
 
 ```sh
 ROWS=100 ITERS=1 bench/builtins/run.sh
@@ -38,5 +38,5 @@ for the old behavior, so a true `before` run must build the parent of commit `85
 this same script with `CLI` pointing at that binary. The memoization is unconditional.
 
 The table's `rows/s` is derived from the CLI's minimum query time. It is a trend aid, not a
-committed performance claim. Generated corpora and raw results remain under `BUILTINS_CACHE`
-(default `/tmp/sparq-builtin-cost`) and are safe to delete after a run.
+committed performance claim. The corpus stays under `BUILTINS_CACHE` (default `/tmp/sparq-builtin-cost`).
+The runner deletes the raw TSV on exit.

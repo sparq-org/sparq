@@ -47,22 +47,22 @@ impl<'de> Visitor<'de> for Entries {
 }
 
 fn components(raw: &RawValue) -> Result<Vec<f32>, String> {
-    let mut vector: Vec<f32> = serde_json::from_str(raw.get())
+    let mut vector: Vec<f64> = serde_json::from_str(raw.get())
         .map_err(|e| format!("expected an array of finite numbers ({e})"))?;
-    if !vector.iter().all(|x| x.is_finite()) {
+    if !vector.iter().all(|&x| (x as f32).is_finite()) {
         return Err("non-finite component".into());
     }
-    let scale = vector.iter().fold(0.0_f32, |m, x| m.max(x.abs()));
+    let scale = vector.iter().fold(0.0_f64, |m, x| m.max(x.abs()));
     if scale == 0.0 {
         return Err("empty or all-zero vector".into());
     }
-    // Keep squared norms representable in the f32 cosine kernel, preserving direction.
+    // Scale before narrowing so tiny components keep their relative sizes.
     if !(1e-18..=1e15).contains(&scale) {
         for x in &mut vector {
             *x /= scale;
         }
     }
-    Ok(vector)
+    Ok(vector.into_iter().map(|x| x as f32).collect())
 }
 
 pub(super) fn load(graph: &Graph, json: &str) -> Result<(VectorStore, Stats), String> {

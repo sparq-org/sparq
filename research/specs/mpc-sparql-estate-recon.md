@@ -276,8 +276,23 @@ are designed-not-built and must not be stated as implemented:
    but whether a federation MUST refuse to run below a threshold is not pinned as a normative
    MUST.
 
-9. **Leakage-envelope numeric budgets / DP epsilon accounting** exist as a mechanism but the
-   normative leakage vocabulary and epsilon-budget format are deferred (sq-shk5).
+9. **Leakage budgets have no format that parties can exchange.** Two separate mechanisms exist:
+   - The leakage envelope of `sparq-fedplan-mpc` lists operators, disclosed operands and sources.
+     The verifier's budget there is a number of disclosed operands (`ratify_envelope`), not an
+     epsilon.
+   - `crates/sparq-mpc/src/dp.rs` (sq-shk5) does the epsilon accounting. `BudgetLedger` has one
+     account per relying party, with exact fractions for epsilon and delta. Charges add up, or
+     follow the optimal composition theorem if the number of releases is fixed in advance. A
+     release that would exceed the budget is refused before any noise is drawn, and one that fails
+     later stays charged.
+
+   The ledger lives in the memory of one process. It has no serialised form, no signature covers
+   it, and neither the envelope nor the signed run terms contain the parameters of a release
+   (`DpRelease`). So the spec must define a normative leakage vocabulary, the format of an account
+   and of a release, where the ledger is kept between runs, and that the limit of a compute party
+   which serves several relying parties is the sum over their accounts. It must also say what
+   epsilon covers: what the compute parties learn from the released size. The authorised recipient
+   still learns the true count.
 
 10. **coZK witness-validation-before-proving** is only a TEST obligation (`witness_validation_tests.rs`);
     the spec must state validation of the extended witness BEFORE proving as a normative MUST
