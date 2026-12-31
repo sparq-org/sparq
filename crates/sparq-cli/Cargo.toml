@@ -180,7 +180,7 @@ reason-profile = ["sparq-reason/profile"]
 [dependencies]
 # `version` alongside `path` on the sparq-* deps: cargo uses the path locally and the
 # version on crates.io (required to publish — crates.io strips `path`).
-sparq-core = { path = "../sparq-core", version = "0.2.0", features = ["mmap"] }
+sparq-core = { path = "../sparq-core", version = "0.2.1", features = ["mmap"] }
 # sq-7d3dj.30.5: enable the opt-in DPccp join-order planner so the CLI
 # (the canonical bench binary) uses the cost-optimal bushy join tree by default for
 # small BGPs. sparq-engine's default features are unchanged; the feature is ON only for
@@ -193,9 +193,9 @@ sparq-core = { path = "../sparq-core", version = "0.2.0", features = ["mmap"] }
 # witnesses run in the `sparq-engine (algebra-rewrite)` feature-matrix leg, and
 # `tests/cli_contract.rs::algebra_rewrite_*` is the compile-time + behavioral tripwire
 # that this dep line keeps the pass lit.
-sparq-engine = { path = "../sparq-engine", version = "0.2.0", features = ["dp-planner", "algebra-rewrite"] }
+sparq-engine = { path = "../sparq-engine", version = "0.2.1", features = ["dp-planner", "algebra-rewrite"] }
 # `remote-contexts` only. The ureq settings mirror sparq-engine-service's own.
-sparq-engine-service = { path = "../sparq-engine-service", version = "0.2.0", features = ["service"], optional = true }
+sparq-engine-service = { path = "../sparq-engine-service", version = "0.2.1", features = ["service"], optional = true }
 ureq = { version = "3", default-features = false, features = ["rustls", "platform-verifier"], optional = true }
 oxiri = { version = "0.2", optional = true }
 # (sq-l4ki) `query` reuses sparq-server's W3C SELECT result serialisers
@@ -204,7 +204,7 @@ oxiri = { version = "0.2", optional = true }
 # feature so axum/tokio/hyper are NOT pulled into the CLI (verified: `cargo tree -p
 # sparq-cli -e normal | grep -c axum` == 0). JSON / ASK-boolean / CONSTRUCT come straight
 # from sparq-engine (`query_json` / `construct_ntriples`), so the dep is serialiser-only.
-sparq-server = { path = "../sparq-server", version = "0.2.0", default-features = false }
+sparq-server = { path = "../sparq-server", version = "0.2.1", default-features = false }
 # Classify the parsed query form (Select / Ask / Construct / Describe) so
 # `query` can dispatch SELECT→rows, ASK→boolean, CONSTRUCT/DESCRIBE→triples. Mirrors how
 # sparq-server classifies before dispatch; already in the CLI's tree transitively via
@@ -218,33 +218,33 @@ rayon = "1"
 mimalloc = { version = "0.1", optional = true }
 # Opt-in reasoning (RDFS/OWL-RL materialization) — engaged only by `--reason` / the `reason`
 # subcommand; the default query/build path never touches it.
-sparq-reason = { path = "../sparq-reason", version = "0.2.0" }
+sparq-reason = { path = "../sparq-reason", version = "0.2.1" }
 # (sq-2ch27) Behind the opt-in `el` feature only: the OWL 2 EL consequence-based
 # classifier (`sparq_reason_el::classify_graph`) behind `--reason el` / `classify`. OFF by
 # default — a build without the feature links none of it. Adds no third-party dependency
 # (sparq-core + oxrdf + rustc-hash are all already in the CLI's tree).
-sparq-reason-el = { path = "../sparq-reason-el", version = "0.2.0", optional = true }
+sparq-reason-el = { path = "../sparq-reason-el", version = "0.2.1", optional = true }
 # Workspace only. scripts/publish-strip.py removes this unpublished dependency and its feature.
 sparq-reason-ql = { path = "../sparq-reason-ql", optional = true }
 # Opt-in HDT ingestion (the `hdt` feature; see [features] for why it is not default).
-sparq-hdt = { path = "../sparq-hdt", version = "0.2.0", optional = true }
+sparq-hdt = { path = "../sparq-hdt", version = "0.2.1", optional = true }
 # (sq-vczh2) Behind the opt-in `terse` feature only: the verifiable LLM-ergonomic
 # transpiler (`sparq_terse::terse_to_sparql`) for the `terse` subcommand. Pulled WITHOUT its
 # `vectors` feature, so this is the LEAN build (depends only on `spargebra`, already in the CLI's
 # tree). OFF by default — a build without the `terse` feature carries no terse code.
-sparq-terse = { path = "../sparq-terse", version = "0.2.0", optional = true }
+sparq-terse = { path = "../sparq-terse", version = "0.2.1", optional = true }
 # (sq-lsp7k.2.3) Behind the opt-in `shacl` feature only.
-sparq-shacl = { path = "../sparq-shacl", version = "0.2.0", optional = true }
+sparq-shacl = { path = "../sparq-shacl", version = "0.2.1", optional = true }
 oxttl.workspace = true
 oxrdf.workspace = true
 # Streaming gzip, bzip2 and zstd, for every compressed input and output. zstd is the format for
 # bulk loads: recompress a .bz2 source once with `zstd -9 -T0`, so that decompression stops
 # being the ingestion bottleneck.
-sparq-codec = { path = "../sparq-codec", version = "0.2.0" }
-# Behind the opt-in `tabular` feature only: reads JSON files as a stream of events.
-json-event-parser = { version = "0.2", optional = true }
+sparq-codec = { path = "../sparq-codec", version = "0.2.1" }
 # Direct mmap for the compression probe (measure-first sizing of permutation indexes).
 memmap2 = { workspace = true }
+# Behind the opt-in `tabular` feature only: reads JSON files as a stream of events.
+json-event-parser = { version = "0.2", optional = true }
 
 [dev-dependencies]
 # cli_contract.rs generates gzip/zstd/bzip2 copies of the same N-Triples
