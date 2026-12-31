@@ -148,7 +148,8 @@ sparq_introspect::characteristic_set_ids(graph: &Graph) -> Vec<CsIdSet>
 //   CsIdSet { predicates: Box<[Id]>, subjects: u64, predicate_triples: Box<[u64]> }
 
 // One-call faceted browsing counts. Candidate subjects match the optional class
-// and every `(predicate IRI, object N-Triples term)` constraint. Results are ordered
+// and every constraint. Supply a predicate IRI and a single N-Triples object term.
+// A full statement or a trailing comment gives no matches. Results are ordered
 // by count descending then value ascending; `top_k` bounds each distribution.
 sparq_introspect::facets(graph: &Graph, request: &FacetRequest) -> FacetResponse
 // FacetResponse { candidates, types, predicates, values }
@@ -709,10 +710,11 @@ in `bench/compose/RESULTS.md` and `bench/compose/k4/` (work-box, NON-CANONICAL).
   `#[cfg(feature = "live")]` **and** `#[ignore]`'d — it is never in the gate, so the
   scored numbers in CI come only from scripted/recorded completions. Treat them as a
   harness/mechanism check, not a model-quality benchmark.
-- **Summary hints are hints.** In `to_text_summary`, per-class counts/coverage are
-  exact, but the trailing `→ range, e.g. sample` come from the predicate's *global*
-  profile. `schema_summary_for` is struct-level scoping (filters already-mined
-  profiles by IRI) — it does NOT re-scan, so it won't chase a seed entity's instances.
+- **Schema summaries** use global range hints and prefer class-specific examples.
+  Sample labels are distinct after escaping and truncation. Join hints count IRI
+  objects only. Both summaries stop at the first line that does not fit.
+  `schema_summary_for` filters existing profiles by IRI. A seed matching both a
+  class and a predicate counts once and shows both profiles.
 - **Cost.** Introspection is `O(|G| + |dict|)` (sorted scans, no GROUP BY). LLM-excluded
   `ask` latency is the engine's query time — the LLM round trip typically dominates wall clock.
 - **Graph scoping (sq-quuu).** `Introspection::build(&graph)` describes the **store of
