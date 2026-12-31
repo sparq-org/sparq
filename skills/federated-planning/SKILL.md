@@ -147,8 +147,8 @@ answer multiset. sq-fx5id.
 ## Answer a whole query (`sparq_fedclient::Federation`)
 
 The federation client also runs queries. Its default-OFF `federate` feature (which implies
-`pattern_probe`) answers SELECT, ASK and CONSTRUCT over several endpoints as if their data
-were one graph:
+`pattern_probe`) answers SELECT, ASK, CONSTRUCT and DESCRIBE over several endpoints as if their
+data were one dataset:
 
 ```rust
 use sparq_fedclient::{discovery::HttpFetcher, EgressGuard, Endpoint};
@@ -171,9 +171,13 @@ A `Member` can also be built by hand from any `FederatedSource`, for example an 
 over your own `Transport`.
 
 - **Supported:** OPTIONAL, UNION, MINUS, FILTER with EXISTS, VALUES, BIND, subqueries,
-  aggregates, property paths, DISTINCT, ORDER BY, LIMIT and OFFSET.
-- **`QueryError::Unsupported`:** GRAPH, FROM, SERVICE, LATERAL, DESCRIBE, and triple terms in
-  a pattern.
+  aggregates, property paths, DISTINCT, ORDER BY, LIMIT, OFFSET, GRAPH, FROM and FROM NAMED.
+- **SERVICE** works for members, by their `url`: only this member answers the patterns in it.
+  Any other address is `QueryError::Unsupported`, also with SILENT, so a query can't send
+  requests to other places.
+- **`QueryError::Unsupported`:** LATERAL, SERVICE in an EXISTS, and triple terms in a pattern.
+- **Named graphs** with the same name at several sources are one graph. Fragment servers have
+  none.
 - **Merge as in RDF:** a triple that several sources have counts once. Two sources never
   share a blank node.
 - **Blank nodes:** a source names its blank nodes anew in each answer. One node can therefore

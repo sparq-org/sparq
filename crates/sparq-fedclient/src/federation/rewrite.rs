@@ -9,6 +9,7 @@ use spargebra::algebra::{
     AggregateExpression, AggregateFunction as Function, Expression as E, GraphPattern as G,
     OrderExpression,
 };
+use spargebra::term::NamedNodePattern;
 
 /// What the rest of the query needs of the solutions of a part.
 #[derive(Clone)]
@@ -38,11 +39,6 @@ impl Want {
         let mut want = self.and(expressions.iter().flat_map(|e| mentions(e)));
         want.set &= expressions.iter().all(|e| repeatable(e));
         match outer {
-            G::Extend { variable, .. } => {
-                if !expressions.iter().any(|e| mentions(e).contains(variable)) {
-                    want.vars.remove(variable);
-                }
-            }
             G::Project { variables, .. } => want.vars.retain(|v| variables.contains(v)),
             G::Distinct { .. } | G::Reduced { .. } if !self.set => {
                 want = Want::all(outer);
@@ -167,11 +163,21 @@ pub(super) fn filter_inside(expr: &E, mut inner: &G) -> Option<G> {
     (stay.len() < all).then(|| filter(inner, stay))
 }
 
+/// Whether `g` is a basic graph pattern that one request reads in all graphs. With anything else
+/// in the GRAPH, there would be a request for each graph.
+fn in_all_graphs(g: &G) -> bool {
+    let G::Graph { name, inner } = g else {
+        return false;
+    };
+    matches!((name, &**inner), (NamedNodePattern::Variable(_), G::Bgp { .. }))
+}
+
 /// Move the filters around `g` one level into it. Returns the new `g` and the filters that have
 /// to stay outside.
 fn sink(g: &G, filters: Vec<E>) -> (G, Vec<E>) {
     let around = |g: &G, filters| Box::new(filter(g.clone(), filters));
     match g {
+        g if in_all_graphs(g) => (g.clone(), filters),
         G::Join { .. } => {
             let parts = joined(g);
             let mut inside: Vec<Vec<E>> = vec![Vec::new(); parts.len()];
@@ -220,6 +226,7 @@ fn sink(g: &G, filters: Vec<E>) -> (G, Vec<E>) {
             (G::Minus { left, right }, stay)
         }
         G::Extend { inner, .. }
+        | G::Graph { inner, .. }
         | G::Project { inner, .. }
         | G::Distinct { inner }
         | G::Reduced { inner }
@@ -230,6 +237,10 @@ fn sink(g: &G, filters: Vec<E>) -> (G, Vec<E>) {
                 movable(e)
                     && match g {
                         G::Extend { variable, .. } => !vars.contains(variable),
+                        // In the GRAPH, its variable has no value.
+                        G::Graph { name, .. } => {
+                            !vars.iter().any(|v| *name == NamedNodePattern::from(v.clone()))
+                        }
                         G::Project { variables, .. } => {
                             let hidden = scope(inner);
                             vars.iter().all(|v| variables.contains(v) || !hidden.contains(v))
@@ -261,8 +272,14 @@ pub(super) fn sink_right(left: &G, right: &G, e: Option<&E>) -> (G, Option<E>) {
 pub(super) fn limited(g: &G, n: usize) -> G {
     let first = |g: &G| Box::new(first(g, None, n));
     match g {
+        g if in_all_graphs(g) => g.clone(),
         G::Project { inner, .. } => with_inner(g, limited(inner, n)),
-        G::Extend { inner, .. } => with_inner(g, *first(inner)),
+        // Not all solutions agree with the name of their graph.
+        G::Graph {
+            name: NamedNodePattern::Variable(name),
+            inner,
+        } if scope(inner).contains(name) => g.clone(),
+        G::Extend { inner, .. } | G::Graph { inner, .. } => with_inner(g, *first(inner)),
         G::OrderBy { inner, expression } => with_inner(g, sorted(inner, expression, n)),
         G::Union { left, right } => G::Union {
             left: first(left),

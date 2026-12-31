@@ -97,7 +97,7 @@ impl Select {
         if selection.iter().any(|p| p.candidates.is_empty()) {
             return Ok(Answers {
                 solutions: SolutionStream::empty(),
-                vars: bgp_vars(&SourceResolver::new(&self.bgp, &[])),
+                vars: self.scope.and(bgp_vars(&SourceResolver::new(&self.bgp, &[]))),
             });
         }
 
@@ -117,7 +117,7 @@ impl Select {
                 named: false,
                 source: Arc::clone(&sources[index]),
                 joined: asked_too
-                    .flat_map(|i| pattern_vars(&self.bgp.patterns[i]))
+                    .flat_map(|i| self.scope.and(pattern_vars(&self.bgp.patterns[i])))
                     .collect(),
                 block: if fragment { 0 } else { bind_block_size(cap) },
                 ask: if fragment {

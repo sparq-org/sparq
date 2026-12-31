@@ -1,5 +1,5 @@
-//! Run one SELECT without SERVICE over several SPARQL endpoints, and print the answer with
-//! its timings and request counts as one line of JSON. `bench/federation` uses it.
+//! Run one SELECT over several SPARQL endpoints, and print the answer with its timings and
+//! request counts as one line of JSON. `bench/federation` uses it.
 //!
 //! ```text
 //! cargo run --release -p sparq-fedclient --features federate --example federate -- \

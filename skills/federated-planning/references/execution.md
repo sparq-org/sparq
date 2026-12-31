@@ -50,6 +50,15 @@ The native client executes those plans.
     nodes that the step before found.
   - For EXISTS, the triples that its patterns can match are loaded into a local graph, over
     which the engine evaluates it.
+  - `GRAPH` goes to the sources around each basic graph pattern, where that means the same.
+    `GRAPH ?g` with one pattern, or with OPTIONAL and UNION between patterns, therefore needs
+    no request for each graph. With a path, an aggregate or a LIMIT inside, the graphs that can
+    have solutions are listed first and evaluated one after the other. FROM and FROM NAMED go
+    along with each request.
+  - Statistics and probes describe the default graph of a source. For a pattern in a named
+    graph, every source is asked.
+  - DESCRIBE gives the triples in the default graph that have the resource as subject, and
+    goes on at blank nodes, like `sparq-engine`.
   - `NOW()` is one time for the whole query. `IRI()` stays here if the source could resolve it
     against another base.
   - If the query compares blank nodes of two answers, it runs again. Each source first gives

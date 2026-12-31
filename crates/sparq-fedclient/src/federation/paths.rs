@@ -168,8 +168,10 @@ impl Run<'_> {
         if let (End::Var(v), true) = (from, nullable(path)) {
             if keys.is_some_and(|k| !k.nodes.contains(v)) && !matches!(to, End::Term(_)) {
                 let known = edges.nodes();
-                let unknown = starts.iter().filter(|t| !known.contains(t) && !has_blank(t));
-                strangers = self.not_nodes(unknown.cloned().collect())?;
+                let unknown = starts.iter().filter(|t| !known.contains(t)).cloned();
+                let (blank, named) = unknown.partition(has_blank);
+                strangers = self.not_nodes(named)?;
+                strangers.extend(self.blank_strangers(blank)?);
             }
         }
         let mut vars = Vec::new();
@@ -281,7 +283,7 @@ impl Run<'_> {
 
     /// The next step reads triples that match no pattern of the query. If there is a source for
     /// the triples with blank nodes, it must have all of them.
-    fn needs_all(&self) -> Result<(), QueryError> {
+    pub(super) fn needs_all(&self) -> Result<(), QueryError> {
         match &self.sources.own {
             Some(own) if !own.all => Err(QueryError::BlankNode),
             _ => Ok(()),
@@ -432,6 +434,21 @@ impl Run<'_> {
             facts.extend(found.triples());
         }
         Ok(facts)
+    }
+
+    /// Those of the blank nodes that are in no triple of the present graph.
+    fn blank_strangers(&self, mut nodes: Vec<Term>) -> Result<Vec<Term>, QueryError> {
+        // Without named graphs, each blank node is from some triple of the default graph.
+        if nodes.is_empty() || !self.sources.patterns.values().any(|p| p.place.is_some()) {
+            return Ok(vec![]);
+        }
+        self.needs_all()?;
+        let graph = self.graph.clone().map(Term::from);
+        let quads = self.sources.own.iter().flat_map(|own| &own.quads);
+        let here = quads.filter(|(_, name)| *name == graph);
+        let used: HashSet<&Term> = here.flat_map(|([s, _, o], _)| [s, o]).collect();
+        nodes.retain(|node| !used.contains(node));
+        Ok(nodes)
     }
 
     /// Those of `terms` that are in no triple as subject or object.

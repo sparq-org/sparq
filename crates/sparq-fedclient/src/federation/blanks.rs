@@ -132,6 +132,15 @@ impl Blanks<'_> {
     }
 }
 
+/// A conflict if these variables have blank nodes of two answers of one source.
+pub(super) fn one_graph(known: &Origins, vars: &[Variable]) -> Result<(), Conflict> {
+    let all: BTreeSet<_> = vars.iter().filter_map(|v| known.get(v)).flatten().copied().collect();
+    if meet(&all, Some(&all)) {
+        return Err(Conflict);
+    }
+    Ok(())
+}
+
 /// The origins of all variables that `e` reads.
 fn of(e: &E, known: &Origins) -> BTreeSet<(usize, usize)> {
     let vars = reads(e).into_iter();

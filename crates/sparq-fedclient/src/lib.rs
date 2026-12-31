@@ -80,8 +80,8 @@ default-OFF `pattern_probe` feature):
   the planner's per-source EWMA.
 
 * **Whole queries** (the `federation` module, extra default-OFF `federate` feature):
-  `Federation::query` answers a SELECT, ASK or CONSTRUCT over several sources as if their data
-  were one graph. What no source can evaluate, `sparq-engine` evaluates in this process.
+  `Federation::query` answers any SPARQL query over several sources as if their data were one
+  dataset. What no source can evaluate, `sparq-engine` evaluates in this process.
 
 With Phase 7 the **8-phase streaming federation client is feature-complete** (Phases 0–7
 all landed; epic sq-dnko closed). The public surface and the dependency boundary were made

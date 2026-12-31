@@ -70,6 +70,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   and only variables that are needed are asked for. LIMIT now also goes to endpoints that
   don't describe themselves. A join on known values asks all its sources at the same time,
   as far as `StreamOptions::workers` allows (#8075).
+- **sparq-fedclient:** `Federation::query` also answers DESCRIBE, `GRAPH`, `FROM` and
+  `FROM NAMED` over several sources, and `SERVICE` for the members of the federation. Graphs
+  with the same name are merged (#8075).
 - **sparq-reason (N3):** a rule premise's own `@forAll` is supported in more places. Its
   atoms can be proved by separately quantified statements, its predicate can be a
   variable, `rdf:first` or `rdf:rest`, and backward rules are allowed when they conclude
