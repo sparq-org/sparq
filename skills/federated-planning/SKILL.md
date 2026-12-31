@@ -172,11 +172,16 @@ A `Member` can also be built by hand from any `FederatedSource`, for example an 
 over your own `Transport`.
 
 - **Supported:** OPTIONAL, UNION, MINUS, FILTER with EXISTS, VALUES, BIND, subqueries,
-  aggregates, property paths, DISTINCT, ORDER BY, LIMIT, OFFSET, GRAPH, FROM and FROM NAMED.
+  aggregates, property paths, DISTINCT, ORDER BY, LIMIT, OFFSET, GRAPH, FROM, FROM NAMED and
+  triple terms, also written as `<< ?s ?p ?o >>` or `{| ?p ?o |}`.
 - **SERVICE** works for members, by their `url`: only this member answers the patterns in it.
   Any other address is `QueryError::Unsupported`, also with SILENT, so a query can't send
   requests to other places.
-- **`QueryError::Unsupported`:** LATERAL, SERVICE in an EXISTS, and triple terms in a pattern.
+- **`QueryError::Unsupported`:** LATERAL, SERVICE in an EXISTS, and a triple term at the end
+  of a path or in a pattern that a fragment server has.
+- **Triple terms** need SPARQL 1.2 at the source. A source that names only older versions in
+  its service description isn't asked for them (`Capability::triple_terms`). One that names
+  none is asked, and if it refuses such a query, the whole query fails.
 - **Named graphs** with the same name at several sources are one graph. Fragment servers have
   none.
 - **Merge as in RDF:** a triple that several sources have counts once. Two sources never

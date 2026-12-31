@@ -6,9 +6,10 @@ use sparq_core::Graph;
 use sparq_fedclient::discovery::{Fetcher, HttpFetcher};
 use sparq_fedclient::{
     parse_srj, solutions_equal, Answer, BindJoin, Capability, EgressGuard, Endpoint, FedError,
-    FederatedSource, Federation, FilterClass, FragBinding, FragPattern, FragmentPage,
-    FragmentTransport, Member, Outcome, PartialAnswer, PatternProbeConfig, QueryError, Relation,
-    SourceType, SubQuery, TpfSource, Transport, DEFAULT_BIND_BLOCK,
+    FederatedSource, Federation, FilterClass, FragBinding, FragPattern, FragTerm, FragTriple,
+    FragmentPage, FragmentTransport, Member, Outcome, PartialAnswer, PatternProbeConfig,
+    PatternTerm, QueryError, Relation, SourceType, SubQuery, TpfSource, Transport,
+    DEFAULT_BIND_BLOCK,
 };
 use sparq_engine::{with_local_services, LocalServiceRegistry, LocalServiceRows};
 use sparq_fedplan::{PredPartition, SourceDescriptor, SourceId};
@@ -82,6 +83,56 @@ fn federation(parts: &[BTreeSet<String>], described: bool) -> (Endpoints, Vec<Me
         })
         .collect();
     (endpoints, members)
+}
+
+/// A fragment server: it answers one triple pattern, and knows nothing about named graphs.
+struct Fragments(Graph);
+
+impl FragmentTransport for Fragments {
+    fn fetch_fragment(
+        &self,
+        _url: &str,
+        pattern: &FragPattern,
+        _bindings: &[FragBinding],
+        _page: Option<&str>,
+    ) -> Result<FragmentPage, String> {
+        let ends = [&pattern.subject, &pattern.predicate, &pattern.object];
+        let text = |t: &PatternTerm| match t {
+            PatternTerm::Var(v) => format!("?{v}"),
+            PatternTerm::Bound(FragTerm::Iri(iri)) => format!("<{iri}>"),
+            PatternTerm::Bound(FragTerm::Blank(_)) => panic!("a name from another answer"),
+            PatternTerm::Bound(FragTerm::Literal(text)) => text.clone(),
+        };
+        let found = local(&self.0, &format!("SELECT * {{ {} }}", ends.map(text).join(" ")));
+        let term = |row: &[Option<oxrdf::Term>], t: &PatternTerm| match t {
+            PatternTerm::Bound(term) => term.clone(),
+            PatternTerm::Var(v) => {
+                let at = found.vars.iter().position(|w| w == v).unwrap();
+                match row[at].clone().unwrap() {
+                    oxrdf::Term::NamedNode(n) => FragTerm::Iri(n.into_string()),
+                    oxrdf::Term::BlankNode(b) => FragTerm::Blank(b.into_string()),
+                    other => FragTerm::Literal(other.to_string()),
+                }
+            }
+        };
+        let triple = |row: &Vec<_>| {
+            let [s, p, o] = ends.map(|t| term(row, t));
+            FragTriple::new(s, p, o)
+        };
+        Ok(FragmentPage {
+            total_items: found.rows.len() as u64,
+            triples: found.rows.iter().map(triple).collect(),
+            next: None,
+        })
+    }
+}
+
+/// Put a fragment server in the place of this member. Its triples in named graphs are gone.
+fn serve_fragments(member: &mut Member, part: &mut BTreeSet<String>) {
+    part.retain(|t| t.split(' ').count() == 3);
+    let server = Box::new(Fragments(graph(part)));
+    member.source = Arc::new(TpfSource::new(member.url.clone(), server));
+    member.capability = Capability::tpf();
 }
 
 /// The dataset with these triples and quads.
@@ -192,6 +243,8 @@ struct Queries {
     limits: bool,
     /// Whether the query has GRAPH and FROM.
     graphs: bool,
+    /// Whether the query has triple terms.
+    terms: bool,
 }
 
 impl Queries {
@@ -219,9 +272,24 @@ impl Queries {
             };
             let o = match self.rng.below(5) {
                 0 => object(&mut self.rng),
+                1 | 2 if self.terms => {
+                    let (s, o) = (self.end(1, &blank), self.end(1, &blank));
+                    let p = self.rng.pick(&["<urn:p0>", "<urn:p1>", "?c", "?d"]);
+                    match self.rng.below(6) {
+                        // This stands for a node with `rdf:reifies`.
+                        0 => format!("<< {s} {p} {o} >>"),
+                        1 => format!("<<( {s} {p} <<( {o} {p} ?d )>> )>>"),
+                        _ => format!("<<( {s} {p} {o} )>>"),
+                    }
+                }
                 _ => self.end(0, &blank),
             };
-            out += &format!("{s} {p} {o} . ");
+            let note = if self.terms && self.rng.below(12) == 0 {
+                format!("{{| <urn:p1> {} |}} ", self.end(1, &blank))
+            } else {
+                String::new()
+            };
+            out += &format!("{s} {p} {o} {note}. ");
         }
         out
     }
@@ -358,6 +426,10 @@ impl Queries {
             9 => format!("SELECT ?a {{ {body} }} ORDER BY DESC(?a) LIMIT {limit}"),
             10 => format!("SELECT DISTINCT ?b {{ {body} }} ORDER BY ?b LIMIT {limit}"),
             11 => format!("SELECT (STR(?a) AS ?k) {{ {body} }} ORDER BY ?k LIMIT {limit}"),
+            // Which of two triple terms with blank nodes comes first is up to the engine.
+            12 if self.terms && !self.limits => {
+                format!("SELECT ?b (MIN(STR(?a)) AS ?n) {{ {body} }} GROUP BY ?b")
+            }
             12 => format!("SELECT ?b (MIN(?a) AS ?n) (MAX(?c) AS ?m) {{ {body} }} GROUP BY ?b"),
             13 => format!("SELECT ?c {{ {body} }} GROUP BY ?c"),
             14 => format!("SELECT ?a ?d {{ {body} }} LIMIT {limit}"),
@@ -368,11 +440,22 @@ impl Queries {
 }
 
 /// Random triples at one endpoint or more, some in named graphs, and the merged data.
-fn data(rng: &mut Rng, graphs: bool) -> (Vec<BTreeSet<String>>, Graph) {
+fn data(rng: &mut Rng, graphs: bool, terms: bool) -> (Vec<BTreeSet<String>>, Graph) {
     let mut merged = BTreeSet::new();
     let mut parts = vec![BTreeSet::new(); 1 + rng.below(3)];
     for _ in 0..rng.below(50) {
-        let (mut s, p, o) = (subject(rng), rng.below(4), object(rng));
+        let (mut s, p, mut o) = (subject(rng), rng.below(4), object(rng));
+        let mut p_name = format!("<urn:p{p}>");
+        if terms && rng.below(2) == 0 {
+            let inner = format!("<<( {} <urn:p{}> {o} )>>", subject(rng), rng.below(2));
+            o = match rng.below(6) {
+                0 => format!("<<( {} <urn:p{}> {inner} )>>", subject(rng), rng.below(2)),
+                _ => inner,
+            };
+            if rng.below(3) == 0 {
+                p_name = "<http://www.w3.org/1999/02/22-rdf-syntax-ns#reifies>".into();
+            }
+        }
         let mut place = String::new();
         if graphs {
             if rng.below(6) == 0 {
@@ -382,7 +465,7 @@ fn data(rng: &mut Rng, graphs: bool) -> (Vec<BTreeSet<String>>, Graph) {
                 place = format!(" <urn:g{}>", rng.below(3));
             }
         }
-        let triple = format!("{s} <urn:p{p}> {o}{place}");
+        let triple = format!("{s} {p_name} {o}{place}");
         // Two predicates live at one endpoint each, the other two anywhere.
         let n = parts.len();
         let homes = match p {
@@ -410,13 +493,24 @@ fn services(parts: &[BTreeSet<String>]) -> LocalServiceRegistry {
     services
 }
 
+/// Whether the answer says more than that there is nothing.
+fn not_empty(answer: &Answer) -> bool {
+    match answer {
+        Answer::Solutions(solutions) => !solutions.rows.is_empty(),
+        Answer::Boolean(yes) => *yes,
+        Answer::Graph(triples) => !triples.is_empty(),
+    }
+}
+
 /// The answer over the merged data.
 fn expected(merged: &Graph, query: &str) -> Answer {
-    if query.starts_with("ASK") {
+    let form = query.rsplit_once("PREFIX").and_then(|(_, rest)| rest.split_once("> "));
+    let form = form.map_or(query, |(_, form)| form);
+    if form.starts_with("ASK") {
         Answer::Boolean(sparq_engine::ask(merged, query).unwrap())
-    } else if query.starts_with("CONSTRUCT") {
+    } else if form.starts_with("CONSTRUCT") {
         Answer::Graph(sparq_engine::construct(merged, query).unwrap())
-    } else if query.starts_with("DESCRIBE") {
+    } else if form.starts_with("DESCRIBE") {
         Answer::Graph(sparq_engine::describe(merged, query).unwrap())
     } else {
         Answer::Solutions(local(merged, query))
@@ -506,35 +600,52 @@ fn lines(answer: &Answer) -> Vec<String> {
 
 #[test]
 fn random_queries_equal_the_merged_data() {
-    compare_random_queries(false);
+    compare_random_queries(false, false);
 }
 
 #[test]
 fn random_queries_over_named_graphs() {
-    compare_random_queries(true);
+    compare_random_queries(true, false);
 }
 
-fn compare_random_queries(graphs: bool) {
+#[test]
+fn random_queries_with_triple_terms() {
+    compare_random_queries(false, true);
+}
+
+fn compare_random_queries(graphs: bool, terms: bool) {
     let mut counts: BTreeMap<&str, usize> = BTreeMap::new();
     let mut count = |what, n: usize| *counts.entry(what).or_default() += n;
     for seed in 1..=500 {
         let mut rng = Rng(seed);
-        let (parts, merged) = data(&mut rng, graphs);
+        let (mut parts, mut merged) = data(&mut rng, graphs, terms);
         let mut queries = Queries {
             rng,
             fresh: 0,
             limits: true,
             graphs,
+            terms,
         };
-        for (described, simple) in [(false, false), (true, false), (true, true)] {
+        for kind in ["plain", "described", "simple", "fragments"] {
             let query = queries.query();
-            let (endpoints, mut members) = federation(&parts, described);
-            if simple {
+            let (endpoints, mut members) = federation(&parts, ["described", "simple"].contains(&kind));
+            if kind == "simple" {
                 members.iter_mut().for_each(|m| m.capability = less(&mut queries.rng));
             }
+            if kind == "fragments" {
+                if terms || query.contains("SERVICE") {
+                    continue;
+                }
+                serve_fragments(&mut members[0], &mut parts[0]);
+                merged = graph(&parts.iter().flatten().cloned().collect());
+            }
             let got = answer(&query, &members, &endpoints);
+            if let (Err(QueryError::Unsupported(what)), "fragments") = (&got, kind) {
+                assert!(what.contains("fragment server"), "{seed} {query}: {what}");
+                continue;
+            }
             let got = got.unwrap_or_else(|e| panic!("{seed} {query}: {e}"));
-            let context = format!("{seed} {described} {simple}");
+            let context = format!("{seed} {kind}");
             with_local_services(&services(&parts), || {
                 check(&got, &merged, &query, false, &context);
             });
@@ -559,11 +670,10 @@ fn compare_random_queries(graphs: bool) {
                 count("one graph", with("GRAPH <"));
                 count("datasets", with("FROM "));
             }
-            count("not empty", usize::from(match &got {
-                Answer::Solutions(solutions) => !solutions.rows.is_empty(),
-                Answer::Boolean(yes) => *yes,
-                Answer::Graph(triples) => !triples.is_empty(),
-            }));
+            if !terms {
+                count("fragment servers", usize::from(kind == "fragments" && not_empty(&got)));
+            }
+            count("not empty", usize::from(not_empty(&got)));
         }
     }
     // Each way to evaluate a query is tested often.
@@ -702,6 +812,9 @@ fn named_graphs() {
         "SELECT * { GRAPH :g1 { ?s :knows ?o } } ORDER BY DESC(?o) LIMIT 1",
         "SELECT * { VALUES ?g { :g2 :g3 } GRAPH ?g { ?s ?p ?o } }",
         "SELECT * FROM :g1 { ?s :knows ?o }",
+        // Nothing is open in the first pattern.
+        "SELECT * FROM :g1 { :bob :knows :cat . ?s :name ?n }",
+        "SELECT * { GRAPH :g1 { :bob :knows :cat . ?s :name ?n } }",
         "SELECT * FROM :g1 FROM :g2 { ?s :knows ?o . ?s :likes ?x }",
         "SELECT * FROM :g2 FROM NAMED :g1 { ?s :likes ?o GRAPH ?g { ?o :knows ?x } }",
         "SELECT (COUNT(*) AS ?n) FROM NAMED :g1 { ?s ?p ?o }",
@@ -722,21 +835,111 @@ fn named_graphs() {
             let (endpoints, members) = federation(&data, described);
             let got = answer(&query, &members, &endpoints);
             let got = got.unwrap_or_else(|e| panic!("{query}: {e}"));
-            let form = query.trim_start_matches("PREFIX : <urn:> ");
-            let want = with_local_services(&services(&data), || match () {
-                () if form.starts_with("ASK") => {
-                    Answer::Boolean(sparq_engine::ask(&merged, &query).unwrap())
-                }
-                () if form.starts_with("CONSTRUCT") => {
-                    Answer::Graph(sparq_engine::construct(&merged, &query).unwrap())
-                }
-                () if form.starts_with("DESCRIBE") => {
-                    Answer::Graph(sparq_engine::describe(&merged, &query).unwrap())
-                }
-                () => Answer::Solutions(local(&merged, &query)),
-            });
+            let want = with_local_services(&services(&data), || expected(&merged, &query));
             assert!(!lines(&got).is_empty(), "{query}");
             assert_eq!(lines(&got), lines(&want), "{query}");
+        }
+    }
+}
+
+/// Two endpoints have statements about triples.
+#[test]
+fn triple_terms() {
+    let reifies = "<http://www.w3.org/1999/02/22-rdf-syntax-ns#reifies>";
+    let data = parts([
+        &[
+            "<urn:ann> <urn:age> \"30\"",
+            "<urn:r1> REIFIES <<( <urn:ann> <urn:age> \"30\" )>>",
+            "<urn:r1> <urn:source> <urn:x>",
+            "_:r REIFIES <<( <urn:bob> <urn:age> \"40\" )>>",
+            "_:r <urn:source> <urn:y>",
+        ],
+        &[
+            "<urn:bob> <urn:age> \"40\"",
+            "<urn:r1> REIFIES <<( <urn:ann> <urn:age> \"30\" )>>",
+            "<urn:r2> REIFIES <<( <urn:bob> <urn:age> \"40\" )>> <urn:g>",
+            "<urn:r2> <urn:source> <urn:x> <urn:g>",
+            "<urn:bob> <urn:says> <<( _:b <urn:likes> <urn:ann> )>>",
+            "<urn:bob> <urn:source> <<( <urn:ann> <urn:says> <<( _:b <urn:likes> _:b )>> )>>",
+            "_:b <urn:name> \"B\"",
+        ],
+    ]);
+    let full = |part: &BTreeSet<String>| part.iter().map(|t| t.replace("REIFIES", reifies)).collect();
+    let data: Vec<BTreeSet<String>> = data.iter().map(full).collect();
+    let merged = graph(&data.iter().flatten().cloned().collect());
+    for (query, requests) in [
+        ("SELECT * { ?s :age ?a {| :source ?from |} }", 12),
+        ("SELECT * { << ?s :age ?a >> :source ?from }", 8),
+        ("SELECT * { ?r rdf:reifies <<( :ann :age ?a )>> }", 2),
+        ("SELECT ?p { ?r rdf:reifies <<( ?s ?p ?a )>> FILTER(?a = \"30\") }", 2),
+        ("SELECT DISTINCT ?p { ?r rdf:reifies <<( ?s ?p ?a )>> }", 2),
+        ("SELECT * { ?r rdf:reifies ?t FILTER(SUBJECT(?t) = :ann) }", 2),
+        ("SELECT * { GRAPH ?g { ?r rdf:reifies <<( ?s ?p ?a )>> . ?r :source ?from } }", 4),
+        ("SELECT * { ?s :age ?a FILTER NOT EXISTS { << ?s :age ?a >> :source :y } }", 12),
+        ("SELECT (COUNT(*) AS ?n) { _:r rdf:reifies <<( ?s ?p _:a )>> }", 2),
+        // The name of a blank node in a triple term is compared with one outside.
+        ("SELECT * { ?s :says <<( ?b ?p ?o )>> . ?b :name ?n }", 1),
+        ("SELECT * { ?s :source <<( ?x :says <<( ?b ?p ?b )>> )>> . ?s :says <<( ?b ?q ?y )>> }", 5),
+        ("SELECT * { ?s :says|:source ?t . ?b :name ?n FILTER(SUBJECT(?t) = ?b) }", 8),
+        ("CONSTRUCT { ?s :said ?t } { ?s :says|:source ?t }", 2),
+        ("DESCRIBE ?s { ?s :age ?a }", 4),
+    ] {
+        let query = format!(
+            "PREFIX : <urn:> PREFIX rdf: <http://www.w3.org/1999/02/22-rdf-syntax-ns#> {query}"
+        );
+        for described in [false, true] {
+            let (endpoints, members) = federation(&data, described);
+            let got = answer(&query, &members, &endpoints);
+            let got = got.unwrap_or_else(|e| panic!("{query}: {e}"));
+            let want = expected(&merged, &query);
+            assert!(!lines(&got).is_empty(), "{query}");
+            assert_eq!(lines(&got), lines(&want), "{query}");
+            let sent = endpoints.sent.lock().unwrap();
+            assert!(sent.len() <= requests, "{query}: {sent:#?}");
+        }
+    }
+}
+
+/// The source in this process gets all triple terms of the first endpoint, because one has a
+/// blank node, but not those of the second. A triple that both have still counts once.
+#[test]
+fn triple_terms_beside_blank_nodes() {
+    let both = ["<urn:s> <urn:p> <<( <urn:a> <urn:p> <urn:b> )>>", "<urn:s> <urn:q> \"1\""];
+    let data = parts([
+        &[both[0], both[1], "<urn:t> <urn:p> <<( _:b <urn:p> <urn:b> )>>", "_:b <urn:q> \"1\""],
+        &[both[0], both[1], "_:c <urn:p> \"1\"", "_:c <urn:q> \"1\"", "<urn:t> <urn:q> \"1\""],
+    ]);
+    let merged = graph(&data.iter().flatten().cloned().collect());
+    let query = "SELECT ?s ?t { ?s <urn:q> ?x OPTIONAL { ?s <urn:p> ?t } }";
+    let (endpoints, members) = federation(&data, true);
+    let got = answer(query, &members, &endpoints).unwrap();
+    assert_eq!(lines(&got), lines(&expected(&merged, query)));
+    let sent = endpoints.sent.lock().unwrap();
+    let asked = |name: &str| sent.iter().any(|r| r.contains(name) && r.contains("isTRIPLE(?o)"));
+    assert!(asked("m0.") && !asked("m1."), "{sent:#?}");
+}
+
+/// An endpoint without SPARQL 1.2 would refuse a query with a triple term.
+#[test]
+fn triple_terms_beside_sparql_11() {
+    let says = "<urn:r> <urn:says> <<( <urn:s> <urn:p> _:b )>>";
+    let data = parts([
+        &["<urn:s> <urn:p> <urn:o>", "_:c <urn:q> \"1\"", "<urn:r> <urn:says> \"1\""],
+        &[says, "_:b <urn:q> \"1\""],
+    ]);
+    let merged = graph(&data.iter().flatten().cloned().collect());
+    for query in [
+        "SELECT ?r ?p { ?r <urn:says> <<( ?s ?p ?o )>> . ?s ?p ?x }",
+        "SELECT ?r ?q { ?r <urn:says> <<( ?s ?p ?o )>> . ?o ?q '1' }",
+    ] {
+        for asked in [false, true] {
+            let (endpoints, mut members) = federation(&data, false);
+            members[0].capability.triple_terms = asked;
+            let got = answer(query, &members, &endpoints).unwrap();
+            assert_eq!(lines(&got), lines(&expected(&merged, query)), "{query}");
+            let sent = endpoints.sent.lock().unwrap();
+            let new = |r: &&String| r.contains("m0.") && (r.contains("<<(") || r.contains("isTRIPLE"));
+            assert_eq!(sent.iter().any(|r| new(&r)), asked, "{query}: {sent:#?}");
         }
     }
 }
@@ -995,20 +1198,25 @@ fn one_source_answers_whole_parts() {
 /// must be right up to these names, or the query must say that it compares blank nodes.
 #[test]
 fn random_queries_with_blank_nodes() {
-    compare_blank_nodes(false);
+    compare_blank_nodes(false, false);
 }
 
 #[test]
 fn random_queries_with_blank_nodes_in_named_graphs() {
-    compare_blank_nodes(true);
+    compare_blank_nodes(true, false);
 }
 
-fn compare_blank_nodes(graphs: bool) {
+#[test]
+fn random_queries_with_blank_nodes_in_triple_terms() {
+    compare_blank_nodes(true, true);
+}
+
+fn compare_blank_nodes(graphs: bool, terms: bool) {
     let mut counts: BTreeMap<&str, usize> = BTreeMap::new();
     let mut count = |what, n: usize| *counts.entry(what).or_default() += n;
     for seed in 1..=500 {
         let mut rng = Rng(seed);
-        let (mut parts, _) = data(&mut rng, graphs);
+        let (mut parts, _) = data(&mut rng, graphs, terms);
         // Some names become blank nodes, which each endpoint has for itself.
         let blank = 1 + rng.below(4);
         for (i, part) in parts.iter_mut().enumerate() {
@@ -1026,6 +1234,7 @@ fn compare_blank_nodes(graphs: bool) {
             fresh: 0,
             limits: false,
             graphs,
+            terms,
         };
         for described in [false, true] {
             let query = queries.query();
@@ -1150,6 +1359,8 @@ fn unsupported_parts_are_errors() {
              SERVICE <http://m0.example/sparql> { ?s ?p ?o } } }",
             "SERVICE",
         ),
+        ("SELECT * { ?s <urn:p>+ <<( ?a ?b ?c )>> }", "a triple term in a path"),
+        ("SELECT * { ?s ?p ?o LATERAL { ?s ?p ?x } }", "LATERAL"),
     ] {
         match answer(query, &members, &endpoints).unwrap_err() {
             QueryError::Unsupported(what) => assert!(what.contains(reason), "{query}: {what}"),
@@ -1335,12 +1546,13 @@ fn queries_without_all_sources(graphs: bool) {
     let mut count = |what, yes: bool| *counts.entry(what).or_default() += usize::from(yes);
     for seed in 1..=1000 {
         let mut rng = Rng(seed);
-        let (parts, merged) = data(&mut rng, graphs);
+        let (parts, merged) = data(&mut rng, graphs, false);
         let mut queries = Queries {
             rng,
             fresh: 0,
             limits: true,
             graphs,
+            terms: false,
         };
         for described in [false, true] {
             let query = queries.query();

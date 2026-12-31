@@ -73,6 +73,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **sparq-fedclient:** `Federation::query` also answers DESCRIBE, `GRAPH`, `FROM` and
   `FROM NAMED` over several sources, and `SERVICE` for the members of the federation. Graphs
   with the same name are merged (#8075).
+- **sparq-fedclient:** `Federation::query` answers patterns with triple terms. A source
+  whose service description names only versions of SPARQL without them isn't asked
+  (`Capability::triple_terms`, #8075).
 - **sparq-reason (N3):** a rule premise's own `@forAll` is supported in more places. Its
   atoms can be proved by separately quantified statements, its predicate can be a
   variable, `rdf:first` or `rdf:rest`, and backward rules are allowed when they conclude

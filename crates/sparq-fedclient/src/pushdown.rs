@@ -76,6 +76,8 @@ use crate::planner::{is_varname, pattern_vars, render_pattern_clause, render_ter
 use crate::source::{BindJoin, Capability, FilterClass, Interface, SubQuery};
 use spargebra::term::NamedNodePattern;
 use sparq_fedplan::{Bgp, PatternSources, Term, TriplePattern};
+use std::collections::BTreeSet;
+use std::sync::{Arc, Mutex};
 
 // ─── Bind-join block size policy (mirrors sparq-engine service.rs, `pub(crate)` there) ──
 
@@ -524,7 +526,15 @@ pub(crate) struct Scope {
     pub graph: Option<NamedNodePattern>,
     /// The FROM and FROM NAMED clauses, each with a space at the end.
     pub from: String,
+    /// The sources whose triple terms are treated like their blank nodes: the source in this
+    /// process has all triples with one.
+    pub terms: BTreeSet<usize>,
+    /// Gets the sources that send a triple term with a blank node.
+    pub nested: Nested,
 }
+
+/// Sources by their index.
+pub(crate) type Nested = Arc<Mutex<BTreeSet<usize>>>;
 
 impl Scope {
     /// The variable in `GRAPH ?variable`.

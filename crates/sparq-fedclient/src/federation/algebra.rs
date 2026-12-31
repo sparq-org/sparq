@@ -454,18 +454,20 @@ pub(super) fn spread_graphs(g: &mut G) {
     edit(g, &mut pattern, &mut |_| {});
 }
 
-/// Turn the blank nodes of paths, and those that several patterns share, into variables: the
-/// parser writes the middle of a path such as `:p/:q*` as a blank node. The patterns are
-/// evaluated separately, and only a variable can join them. COUNT(DISTINCT *) keeps ignoring
-/// these variables.
+/// Turn the blank nodes of paths, those that several patterns share, and those of patterns with
+/// triple terms into variables: the parser writes the middle of a path such as `:p/:q*` as a
+/// blank node. The patterns are evaluated separately, and only a variable can join them.
+/// COUNT(DISTINCT *) keeps ignoring these variables.
 pub(super) fn name_shared_blanks(g: &mut G) {
     let mut uses: HashMap<BlankNode, usize> = HashMap::new();
     walk(g, &mut |g| match g {
         G::Bgp { patterns } => {
+            let mut blanks: HashSet<&BlankNode> = HashSet::new();
             let ends = patterns.iter().flat_map(|t| [&t.subject, &t.object]);
-            let blanks: HashSet<&BlankNode> = ends.filter_map(blank).collect();
+            ends.for_each(|t| parts(t, &mut |t| blanks.extend(blank(t))));
+            let apart = patterns.iter().any(has_term);
             for b in blanks {
-                *uses.entry(b.clone()).or_default() += 1;
+                *uses.entry(b.clone()).or_default() += if apart { 2 } else { 1 };
             }
         }
         G::Path {
@@ -491,9 +493,7 @@ pub(super) fn name_shared_blanks(g: &mut G) {
         .map(|(i, b)| (b, Variable::new_unchecked(format!("{prefix}{i}"))))
         .collect();
     let rename = |t: &mut TermPattern| {
-        if let Some(v) = blank(t).and_then(|b| names.get(b)) {
-            *t = v.clone().into();
-        }
+        *t = with_parts(t, &|t| Some(names.get(blank(t)?)?.clone().into()));
     };
     let mut pattern = |g: &mut G| match g {
         G::Bgp { patterns } => {
@@ -530,6 +530,94 @@ pub(super) fn name_shared_blanks(g: &mut G) {
         _ => {}
     };
     edit(g, &mut pattern, &mut |_| {});
+}
+
+/// Call `f` with `t` and everything inside a triple term.
+pub(super) fn parts<'a>(t: &'a TermPattern, f: &mut impl FnMut(&'a TermPattern)) {
+    f(t);
+    if let TermPattern::Triple(t) = t {
+        parts(&t.subject, f);
+        parts(&t.object, f);
+    }
+}
+
+/// `t` with the terms that `new` has something else for replaced, also inside a triple term.
+pub(super) fn with_parts(
+    t: &TermPattern,
+    new: &impl Fn(&TermPattern) -> Option<TermPattern>,
+) -> TermPattern {
+    match (new(t), t) {
+        (Some(t), _) => t,
+        (None, TermPattern::Triple(t)) => TermPattern::Triple(Box::new(TriplePattern {
+            subject: with_parts(&t.subject, new),
+            predicate: t.predicate.clone(),
+            object: with_parts(&t.object, new),
+        })),
+        (None, t) => t.clone(),
+    }
+}
+
+/// Whether the pattern has a triple term, which the planner doesn't know.
+pub(super) fn has_term(t: &TriplePattern) -> bool {
+    let triple = |t: &TermPattern| matches!(t, TermPattern::Triple(_));
+    triple(&t.subject) || triple(&t.object)
+}
+
+/// A basic graph pattern with triple terms, also in a `GRAPH ?variable`, as a join: each pattern
+/// with a triple term is a part of its own.
+pub(super) fn split_terms(g: &G) -> Option<G> {
+    match g {
+        G::Bgp { patterns } if patterns.len() > 1 && patterns.iter().any(has_term) => {
+            let (apart, plain): (Vec<_>, Vec<_>) = patterns.iter().cloned().partition(has_term);
+            let plain = (!plain.is_empty()).then_some(plain);
+            let all = plain.into_iter().chain(apart.into_iter().map(|t| vec![t]));
+            all.map(|patterns| G::Bgp { patterns }).reduce(|left, right| G::Join {
+                left: Box::new(left),
+                right: Box::new(right),
+            })
+        }
+        G::Graph {
+            name: name @ NamedNodePattern::Variable(_),
+            inner,
+        } => {
+            let mut out = split_terms(inner)?;
+            edit(
+                &mut out,
+                &mut |g| {
+                    if matches!(g, G::Bgp { .. }) {
+                        *g = G::Graph {
+                            name: name.clone(),
+                            inner: Box::new(std::mem::take(g)),
+                        };
+                    }
+                },
+                &mut |_| {},
+            );
+            Some(out)
+        }
+        _ => None,
+    }
+}
+
+/// The only pattern of `g` if that has a triple term, in a GRAPH if there is one, and with the
+/// filters around it that every source can apply.
+pub(super) fn one_term(g: &G) -> Option<(Option<&NamedNodePattern>, &TriplePattern, bool)> {
+    match g {
+        G::Bgp { patterns } => match &patterns[..] {
+            [t] if has_term(t) => Some((None, t, false)),
+            _ => None,
+        },
+        G::Graph {
+            name: name @ NamedNodePattern::Variable(_),
+            inner,
+        } if matches!(**inner, G::Bgp { .. }) => {
+            one_term(inner).map(|(_, t, filter)| (Some(name), t, filter))
+        }
+        G::Filter { expr, inner } if repeatable(expr) && exists(expr).is_empty() => {
+            one_term(inner).map(|(name, t, _)| (name, t, true))
+        }
+        _ => None,
+    }
 }
 
 fn blank(t: &TermPattern) -> Option<&BlankNode> {

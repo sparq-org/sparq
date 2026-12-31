@@ -10,7 +10,7 @@ use crate::operators::{
     bgp_vars, fetch_leaf_relation, has_blank, natural_join, rel_row_project, separate_blanks,
 };
 use crate::planner::pattern_vars;
-use crate::pushdown::{bind_block_size, render_values_block};
+use crate::pushdown::{bind_block_size, render_values_block, Nested};
 use crate::select::{Request, Select};
 use crate::{
     parse_srj, Capability, FedError, FederatedSource, Interface, InterpError, Relation,
@@ -115,6 +115,8 @@ impl Select {
                 index,
                 own: own == Some(index),
                 named: false,
+                terms: self.scope.terms.contains(&index),
+                nested: Arc::clone(&self.scope.nested),
                 source: Arc::clone(&sources[index]),
                 joined: asked_too
                     .flat_map(|i| self.scope.and(pattern_vars(&self.bgp.patterns[i])))
@@ -164,11 +166,15 @@ impl Select {
 
 /// Ask each of these sources, given with its index, for the solutions of `sub`, joined with
 /// `seed` as in [`Select::stream_from`]. A solution that several sources give counts once. A
-/// `VALUES` block with keys goes into each `place` of the query.
+/// `VALUES` block with keys goes into each `place` of the query. The blank nodes of the source
+/// `own` keep their names, and `nested` is as in [`Scope`].
 #[cfg(feature = "federate")]
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn ask_each(
     seed: Option<Relation>,
     sources: &[(usize, &Source, &Capability)],
+    own: Option<usize>,
+    nested: &Nested,
     sub: SubQuery,
     place: String,
     rows: f64,
@@ -176,8 +182,10 @@ pub(crate) fn ask_each(
 ) -> Answers {
     let arm = |&(index, source, cap): &(usize, &Source, &Capability)| Arm {
         index,
-        own: false,
+        own: own == Some(index),
         named: false,
+        terms: false,
+        nested: Arc::clone(nested),
         source: Arc::clone(source),
         joined: Vec::new(),
         block: bind_block_size(cap),
@@ -272,6 +280,9 @@ struct Arm {
     own: bool,
     /// Whether to leave out triples with blank nodes, because such a source has them.
     named: bool,
+    /// Whether to leave out triples with triple terms then, too.
+    terms: bool,
+    nested: Nested,
     source: Source,
     /// The variables of the patterns that this source gets in other requests.
     joined: Vec<String>,
@@ -313,10 +324,19 @@ impl Arm {
             }
         })?;
         if self.named {
-            let blank = |term: &RdfTerm| matches!(term, RdfTerm::BlankNode(_));
+            let blank = |term: &RdfTerm| match term {
+                RdfTerm::BlankNode(_) => true,
+                RdfTerm::Triple(_) => self.terms,
+                _ => false,
+            };
             answer.rows.retain(|row| !row.iter().flatten().any(blank));
         }
         if !self.own {
+            let mut terms = answer.rows.iter().flatten().flatten();
+            if terms.any(|term| matches!(term, RdfTerm::Triple(_)) && has_blank(term)) {
+                let mut nested = self.nested.lock().unwrap_or_else(PoisonError::into_inner);
+                nested.insert(self.index);
+            }
             separate_blanks(&mut answer, self.index, &self.joined)?;
         }
         let project = |row: &Vec<_>| rel_row_project(&answer.vars, row, vars);
@@ -342,8 +362,8 @@ fn failure(e: InterpError) -> FedError {
 struct Merged(Option<Mutex<HashSet<Vec<Option<RdfTerm>>>>>);
 
 impl Merged {
-    fn new(leaf: &Leaf) -> Self {
-        Merged((leaf.arms.len() > 1).then(Mutex::default))
+    fn new(arms: usize) -> Self {
+        Merged((arms > 1).then(Mutex::default))
     }
 
     fn first(&self, row: &[Option<RdfTerm>]) -> bool {
@@ -357,7 +377,7 @@ impl Merged {
 /// Ask every source of the leaf for all its solutions, one job for each source.
 fn scan(leaf: Leaf, pool: &ScatterPool, opts: &StreamOptions) -> SolutionStream {
     let (sink, stream) = SolutionStream::bounded(opts.channel_cap);
-    let merged = Arc::new(Merged::new(&leaf));
+    let merged = Arc::new(Merged::new(leaf.arms.len()));
     for arm in leaf.arms {
         let (sink, vars, merged) = (sink.clone(), leaf.vars.clone(), Arc::clone(&merged));
         pool.submit(move || {
@@ -399,6 +419,7 @@ fn bind_join(
 ) -> SolutionStream {
     let (sink, out) = SolutionStream::bounded(opts.channel_cap);
     let workers = opts.workers;
+    let all = leaf.arms.len();
     let own = leaf.arms.iter().position(|a| a.own);
     let own = own.map(|i| leaf.arms.remove(i));
     let leaf = Arc::new(leaf);
@@ -424,9 +445,12 @@ fn bind_join(
         // Its own pool: these jobs wait for the reader of `out`, which may itself be a bind join.
         let pool = ScatterPool::new(workers, workers);
         let ask = |rows: Vec<Vec<Option<RdfTerm>>>, keys: HashSet<Vec<Option<RdfTerm>>>| {
+            // Another source can have a triple of this process too, if it has a triple term.
+            let merged = Merged::new(all);
+            let mine = keys.iter().filter_map(|k| local.get(k)).flatten();
             let mine = Relation {
                 vars: leaf.vars.clone(),
-                rows: keys.iter().filter_map(|k| local.get(k)).flatten().cloned().collect(),
+                rows: mine.filter(|row| merged.first(row)).cloned().collect(),
             };
             let left = Relation {
                 vars: left_vars.clone(),
@@ -443,7 +467,7 @@ fn bind_join(
                 let block = keys.and_then(|keys| render_values_block(&key, &keys).ok());
                 (leaf.arms.len(), block.unwrap_or_default())
             };
-            let shared = Arc::new((left, block, Merged::new(&leaf)));
+            let shared = Arc::new((left, block, merged));
             let send = |sink: &SolutionSink, left: &Relation, answer: &Relation| {
                 let Relation { vars, rows } = natural_join(left, answer);
                 let mut rows = rows.into_iter();

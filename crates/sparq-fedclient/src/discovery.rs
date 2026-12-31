@@ -303,6 +303,11 @@ impl From<Capability> for crate::source::Capability {
             order_limit: found.order_limit,
             aggregates: found.aggregates,
             property_paths: found.property_paths,
+            triple_terms: found.sparql_versions.is_empty()
+                || found.sparql_versions.iter().any(|version| {
+                    use SparqlLanguageVersion::{Basic12, V10, V11};
+                    !matches!(version, V10 | V11 | Basic12)
+                }),
             ..crate::source::Capability::endpoint()
         }
     }
@@ -1203,6 +1208,16 @@ _:c1 <http://rdfs.org/ns/void#entities> "100"^^<http://www.w3.org/2001/XMLSchema
             cap.advertises_full_sparql_1_2(),
             "version-1.2 advertised ⇒ full SPARQL 1.2 detectable without probing"
         );
+        let triple_terms = |versions| {
+            let mut cap = cap.clone();
+            cap.sparql_versions = versions;
+            crate::source::Capability::from(cap).triple_terms
+        };
+        use SparqlLanguageVersion::{Basic12, Full12, Other, V10, V11};
+        assert!(!triple_terms(vec![V10, V11, Basic12]));
+        assert!(triple_terms(vec![V11, Full12]));
+        assert!(triple_terms(vec![V11, Other("version-1.3".into())]));
+        assert!(triple_terms(vec![]), "unknown");
         // The legacy `sd:supportedLanguage` parse is unaffected by the new predicate.
         assert_eq!(cap.sparql_version, Some(SparqlVersion::Sparql11));
     }

@@ -287,7 +287,8 @@ impl Select {
             } else {
                 let named = own.is_some_and(|own| own != candidate.source);
                 let mut filters = self.filters.clone();
-                filters.extend(named.then(|| not_blank(pattern, &self.scope)).flatten());
+                let source = candidate.source;
+                filters.extend(named.then(|| not_blank(pattern, &self.scope, source)).flatten());
                 let mut output = self.output(&group.patterns, false);
                 if all || !self.distinct {
                     output.extend(vars);
@@ -364,15 +365,18 @@ impl Select {
     }
 }
 
-/// The filter that leaves out triples with a blank node as subject or object, or as the name of
-/// their graph.
-fn not_blank(pattern: &TriplePattern, scope: &Scope) -> Option<Filter> {
+/// The filter that leaves out the triples of `source` with a blank node as subject or object, or
+/// as the name of their graph.
+fn not_blank(pattern: &TriplePattern, scope: &Scope, source: usize) -> Option<Filter> {
     let vars = [&pattern.subject, &pattern.object].into_iter().filter_map(|t| match t {
         Term::Var(v) => Some(v.0.clone()),
         _ => None,
     });
     let vars: Vec<String> = scope.and(vars.collect());
-    let tests: Vec<String> = vars.iter().map(|v| format!("!isBlank(?{v})")).collect();
+    let mut tests: Vec<String> = vars.iter().map(|v| format!("!isBlank(?{v})")).collect();
+    if let (Term::Var(v), true) = (&pattern.object, scope.terms.contains(&source)) {
+        tests.push(format!("!isTriple(?{})", v.0));
+    }
     let text = tests.join(" && ");
     (!tests.is_empty()).then(|| Filter::new(vars, text, FilterClass::Full))
 }

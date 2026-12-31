@@ -242,6 +242,9 @@ pub struct Capability {
     pub property_paths: bool,
     /// Can `ORDER BY` / `LIMIT` be pushed?
     pub order_limit: bool,
+    /// Can its data have triple terms, and does it understand a query with one? `true` also if
+    /// that is unknown.
+    pub triple_terms: bool,
     /// Advertised result media types (from SD `sd:resultFormat` once discovery lands).
     /// Phase 2 seeds the SRJ default that the transport already negotiates.
     pub result_formats: Vec<String>,
@@ -258,6 +261,7 @@ impl Capability {
             aggregates: true,
             property_paths: true,
             order_limit: true,
+            triple_terms: true,
             result_formats: vec!["application/sparql-results+json".to_string()],
         }
     }
@@ -280,6 +284,7 @@ impl Capability {
             aggregates: false,
             property_paths: false,
             order_limit: false,
+            triple_terms: true,
             result_formats: vec!["application/trig".to_string()],
         }
     }

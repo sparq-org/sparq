@@ -35,6 +35,10 @@
 //! source first gives all its triples with blank nodes that match a pattern of the query, in one
 //! answer. These form one more source in this process.
 //!
+//! A pattern with a triple term (`<<( ?s ?p ?o )>>`, `<< ?s ?p ?o >>` or `{| ?p ?o |}`) goes to
+//! each source that can have one, as a request of its own. A source whose service description
+//! names only versions of SPARQL without triple terms gets no such request.
+//!
 //! The named graphs of all sources are merged by their names. `GRAPH` goes along with the
 //! patterns in it, so one request covers all graphs of a source. Only if the solutions of a
 //! graph depend on more than one pattern, such as a path or an aggregate, the graphs are
@@ -53,6 +57,7 @@ pub use partial::{Outcome, PartialAnswer};
 use crate::discovery::{discover, Fetcher};
 use crate::execute::{ask_each, Answers, Source};
 use crate::operators::has_blank;
+use crate::pushdown::Nested;
 use crate::select::Select;
 use crate::{
     select_sources_with_pattern_probes, BindJoin, Capability, FedError, FederatedSource,
@@ -60,8 +65,9 @@ use crate::{
     Relation, SourceType, StreamOptions, SubQuery,
 };
 use algebra::{
-    all_of, anchored, certain, exists, expressions, name_shared_blanks, portable, predicates,
-    scope, set_time, spread_graphs, walk, with_inner, Vars,
+    all_of, anchored, certain, exists, expressions, has_term, name_shared_blanks, one_term,
+    portable, predicates, scope, set_time, split_terms, spread_graphs, walk, with_inner,
+    with_parts, Vars,
 };
 use blanks::{Blanks, Conflict, Origins};
 use graphs::{lift, needs, quads, uses, Place};
@@ -75,7 +81,7 @@ use sparq_core::Graph;
 use sparq_engine::{with_local_services, LocalServiceRegistry, LocalServiceRows, PreparedQuery};
 use sparq_fedplan::{Bgp, PatternSources, SourceCandidate, SourceDescriptor, SourceId, Var};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
-use std::sync::Arc;
+use std::sync::{Arc, PoisonError};
 
 /// One source, with what is known about it.
 pub struct Member {
@@ -122,8 +128,8 @@ pub enum QueryError {
     /// The query uses this part of SPARQL, which works over a single source only or not at all.
     Unsupported(String),
     /// The query compares blank nodes of two answers of one source, whose names mean nothing
-    /// outside an answer. This happens with fragment servers, with endpoints that evaluate no
-    /// FILTER, and for blank nodes inside triple terms.
+    /// outside an answer. This happens with fragment servers and with endpoints that evaluate no
+    /// FILTER.
     BlankNode,
     /// A source failed.
     Source(FedError),
@@ -234,7 +240,7 @@ impl<'a> Federation<'a> {
         };
         let mut result = answer(&sources);
         // The triples with blank nodes can only be compared if they come in one answer.
-        for all in [false, true] {
+        for all in [false, true, true] {
             if !matches!(result, Err(QueryError::BlankNode)) {
                 break;
             }
@@ -264,6 +270,11 @@ struct Sources {
     /// The patterns of the query by their key, with the sources that can have triples for them.
     patterns: BTreeMap<String, Pattern>,
     fallback: f64,
+    /// The sources that can have a triple term for a pattern of the query, or that gave one with
+    /// a blank node.
+    terms: BTreeSet<usize>,
+    /// The second kind of these, as they are found.
+    nested: Nested,
     /// The graphs in the FROM clauses of the query.
     dataset: Option<QueryDataset>,
     own: Option<Own>,
@@ -275,7 +286,8 @@ struct Pattern {
     candidates: Vec<SourceCandidate>,
 }
 
-/// The last of the sources: the triples with blank nodes of all others, in this process.
+/// The last of the sources: the triples with blank nodes of all others, in this process. It also
+/// has all triples with a triple term of the sources in [`Sources::terms`].
 struct Own {
     /// The answers that they come from, one for each source.
     answers: BTreeSet<(usize, usize)>,
@@ -325,8 +337,10 @@ impl Sources {
     ) -> Sources {
         let mut patterns = BTreeMap::new();
         let mut placed = BTreeMap::new();
+        let mut with_terms = HashSet::new();
         for part in query {
             quads(part, &None, &mut |place, t| {
+                with_terms.extend(has_term(t).then(|| key(place, &plan_terms(t))));
                 // Statistics and probes are about the default graph of an endpoint.
                 let known = place.is_none() && dataset.is_none();
                 let into = if known { &mut patterns } else { &mut placed };
@@ -361,6 +375,8 @@ impl Sources {
                 .collect(),
             patterns: BTreeMap::new(),
             fallback: session.config().fallback_cardinality,
+            terms: BTreeSet::new(),
+            nested: Nested::default(),
             dataset,
             own: None,
         };
@@ -384,6 +400,9 @@ impl Sources {
             (key, found)
         });
         sources.patterns = known.collect();
+        let known = with_terms.iter().filter_map(|key| sources.patterns.get(key));
+        let known = known.flat_map(|p| &p.candidates).map(|c| c.source);
+        sources.terms = known.filter(|i| sources.capabilities[*i].triple_terms).collect();
         sources
     }
 
@@ -430,6 +449,18 @@ impl Sources {
         found
     }
 
+    /// The same for a pattern that can have a triple term.
+    fn at(&self, place: &Place, pattern: &TriplePattern) -> Vec<SourceCandidate> {
+        let mut found = self.of(place, &plan_terms(pattern));
+        if has_term(pattern) {
+            found.retain(|c| match self.own {
+                Some(_) => c.source == self.members(),
+                None => self.capabilities[c.source].triple_terms,
+            });
+        }
+        found
+    }
+
     /// The FROM clauses for a request.
     fn from(&self) -> String {
         let Some(dataset) = &self.dataset else {
@@ -456,9 +487,14 @@ impl Sources {
 
     /// Read the triples with blank nodes that match a pattern of the query, or `all` of them,
     /// and make them a source. All blank nodes of one source come in one answer, so they can be
-    /// compared. Returns whether that is possible.
+    /// compared. Returns whether that is possible and gives more than before.
     fn fetch_blanks(&mut self, all: bool, options: &StreamOptions) -> Result<bool, QueryError> {
         let vars @ [_, p, _, g] = &["s", "p", "o", "g"].map(Variable::new_unchecked);
+        let known = self.terms.len();
+        self.terms.extend(self.nested.lock().unwrap_or_else(PoisonError::into_inner).iter());
+        if self.own.as_ref().is_some_and(|own| own.all) && self.terms.len() == known {
+            return Ok(false);
+        }
         if self.own.take().is_some() {
             self.sources.pop();
             self.capabilities.pop();
@@ -480,7 +516,9 @@ impl Sources {
                 let here = self.patterns.values().filter(here);
                 patterns.extend(here.map(|f| (f.place.clone(), f.pattern.clone())));
             }
-            let parts = patterns.iter().filter_map(|(place, t)| blank_triples(place, t, vars));
+            let terms = self.terms.contains(&source);
+            let parts = patterns.iter();
+            let parts = parts.filter_map(|(place, t)| blank_triples(place, t, vars, terms));
             let Some(union) = parts.reduce(|left, right| G::Union {
                 left: Box::new(left),
                 right: Box::new(right),
@@ -513,7 +551,9 @@ impl Sources {
             let ask = |(source, sub): &(usize, SubQuery)| {
                 let (from, can) = (&self.sources[*source], &self.capabilities[*source]);
                 let place = String::new();
-                ask_each(None, &[(*source, from, can)], sub.clone(), place, f64::INFINITY, options)
+                let source = [(*source, from, can)];
+                let (rows, sub) = (f64::INFINITY, sub.clone());
+                ask_each(None, &source, None, &self.nested, sub, place, rows, options)
             };
             let answers: Vec<Answers> = some.iter().map(ask).collect();
             for answer in answers {
@@ -547,7 +587,7 @@ impl Sources {
 
     /// About how many triples match the pattern.
     fn size(&self, place: &Place, pattern: &TriplePattern) -> f64 {
-        let candidates = self.of(place, &plan_terms(pattern));
+        let candidates = self.at(place, pattern);
         candidates.iter().map(|c| c.estimated_cardinality).sum()
     }
 }
@@ -628,8 +668,13 @@ fn fits(place: &Place, pattern: &sparq_fedplan::TriplePattern, (triple, graph): 
 }
 
 /// The triples with a blank node that match the pattern in this graph, as `?s ?p ?o`, with their
-/// graph as `?g`.
-fn blank_triples(place: &Place, t: &TriplePattern, [s, p, o, g]: &[Variable; 4]) -> Option<G> {
+/// graph as `?g`. With `terms`, also those with a triple term.
+fn blank_triples(
+    place: &Place,
+    t: &TriplePattern,
+    [s, p, o, g]: &[Variable; 4],
+    terms: bool,
+) -> Option<G> {
     let node = |t: &TermPattern| match t {
         TermPattern::NamedNode(n) => Some(E::from(n.clone())),
         TermPattern::Literal(l) => Some(E::from(l.clone())),
@@ -645,10 +690,15 @@ fn blank_triples(place: &Place, t: &TriplePattern, [s, p, o, g]: &[Variable; 4])
         Some(NamedNodePattern::NamedNode(n)) => (Some(E::from(n.clone())), false),
         Some(NamedNodePattern::Variable(_)) => (None, true),
     };
-    let open = [(subject.is_none(), s), (object.is_none(), o), (any, g)];
-    let open = open.into_iter().filter(|(open, _)| *open);
-    let blank = open.map(|(_, v)| E::FunctionCall(Function::IsBlank, vec![v.clone().into()]));
-    let expr = blank.reduce(|a, b| E::Or(Box::new(a), Box::new(b)))?;
+    let tests = [
+        (subject.is_none(), s, Function::IsBlank),
+        (object.is_none(), o, Function::IsBlank),
+        (any, g, Function::IsBlank),
+        (terms && object.is_none(), o, Function::IsTriple),
+    ];
+    let tests = tests.into_iter().filter(|(open, ..)| *open);
+    let tests = tests.map(|(_, v, test)| E::FunctionCall(test, vec![v.clone().into()]));
+    let expr = tests.reduce(|a, b| E::Or(Box::new(a), Box::new(b)))?;
     let pattern = TriplePattern {
         subject: subject.as_ref().map_or_else(|| s.clone().into(), |_| t.subject.clone()),
         predicate: predicate.as_ref().map_or_else(|| p.clone().into(), |_| t.predicate.clone()),
@@ -885,6 +935,11 @@ impl Run<'_> {
                 }
             }
         }
+        let mut nodes = BTreeSet::new();
+        triples.iter().flatten().for_each(|term| blanks::note(term, &mut nodes));
+        let everything = Variable::new_unchecked("o");
+        blanks::one_graph(&HashMap::from([(everything.clone(), nodes)]), &[everything])
+            .map_err(|Conflict| QueryError::BlankNode)?;
         let triple = |[s, p, o]: [Term; 3]| match (s, p) {
             (Term::NamedNode(s), Term::NamedNode(p)) => Some(Triple::new(s, p, o)),
             (Term::BlankNode(s), Term::NamedNode(p)) => Some(Triple::new(s, p, o)),
@@ -948,6 +1003,8 @@ impl Run<'_> {
         let graph = select.scope.graph.take();
         select.scope.graph = graph.or_else(|| self.place());
         select.scope.from = self.sources.from();
+        select.scope.terms = self.sources.terms.clone();
+        select.scope.nested = Arc::clone(&self.sources.nested);
         let keys = keys.filter(|_| !limited);
         self.stream(&part, &select, keys).map(Some)
     }
@@ -962,7 +1019,7 @@ impl Run<'_> {
         }
         let mut sources = BTreeSet::new();
         quads(g, &self.place(), &mut |place, t| {
-            sources.extend(self.sources.of(place, &plan_terms(t)).iter().map(|c| c.source));
+            sources.extend(self.sources.at(place, t).iter().map(|c| c.source));
         });
         let (mut path, mut aggregate, mut order, mut filter) = (false, false, false, false);
         let mut values = false;
@@ -1080,12 +1137,53 @@ impl Run<'_> {
         let answers = ask_each(
             keys.map(|k| k.rows.clone()),
             &sources.collect::<Vec<_>>(),
+            all.own.as_ref().map(|_| all.members()),
+            &all.nested,
             sub,
             block,
             size,
             self.options,
         );
         collect(answers)
+    }
+
+    /// The solutions of `g` if it is one pattern with a triple term, with filters around it.
+    fn term_pattern(
+        &mut self,
+        want: &Want,
+        g: &G,
+        keys: Option<&Keys>,
+    ) -> Result<Option<Relation>, QueryError> {
+        let Some((name, t, filter)) = one_term(g) else {
+            return Ok(None);
+        };
+        let place = name.cloned().or_else(|| self.place());
+        let candidates = self.sources.at(&place, t);
+        let sources: Vec<usize> = candidates.iter().map(|c| c.source).collect();
+        let caps = || sources.iter().map(|i| &self.sources.capabilities[*i]);
+        if caps().any(|c| matches!(c.interface, Interface::BrTpf | Interface::Tpf)) {
+            return Err(QueryError::Unsupported("a triple term, over a fragment server".into()));
+        }
+        if filter && !caps().all(|c| c.pushable_filters == FilterClass::Full) {
+            return Ok(None);
+        }
+        if !unescaped(&g.to_string()) {
+            if filter {
+                return Ok(None);
+            }
+            return Err(QueryError::Unsupported("\\u in a triple term".into()));
+        }
+        // With all variables, a solution stands for one triple of the merged data.
+        let part = if want.set || sources.len() == 1 { want.of(g) } else { g.clone() };
+        if sources.is_empty() {
+            return Ok(Some(Relation {
+                vars: scope(&part).into_iter().map(Variable::into_string).collect(),
+                rows: vec![],
+            }));
+        }
+        let keys = keys.and_then(|k| k.on(&certain(g, false)));
+        let size = candidates.iter().map(|c| c.estimated_cardinality).sum();
+        self.ask(&sources, &part, size, keys.as_ref()).map(Some)
     }
 
     /// Ask every member for `pattern`. A solution that several give counts once.
@@ -1170,15 +1268,22 @@ impl Run<'_> {
         g: &G,
         keys: Option<&Keys>,
     ) -> Result<G, QueryError> {
+        if let Some(parts) = split_terms(g) {
+            return self.replace(want, &parts, keys);
+        }
         if let G::Filter { expr, inner } = g {
-            if let Some(g) = filter_inside(expr, inner) {
+            let parts = split_terms(inner);
+            if let Some(g) = filter_inside(expr, parts.as_ref().unwrap_or(inner)) {
                 return self.replace(want, &g, keys);
             }
+        }
+        if let Some(solutions) = self.term_pattern(want, g, keys)? {
+            return Ok(self.table(solutions));
         }
         Ok(match g {
             G::Values { .. } => g.clone(),
             G::Bgp { patterns } if patterns.is_empty() => g.clone(),
-            G::Bgp { .. } => return Err(QueryError::Unsupported("a triple term".into())),
+            G::Bgp { .. } => return Err(QueryError::Unsupported(g.to_string())),
             G::Path { .. } => {
                 let solutions = self.path(g, keys)?;
                 self.table(solutions)
@@ -1547,10 +1652,6 @@ impl Run<'_> {
         let with = |other: &G| -> Vars { bound.union(&certain(other, true)).cloned().collect() };
         match g {
             G::Bgp { patterns } if !patterns.is_empty() => {
-                let triple = |t: &TermPattern| matches!(t, TermPattern::Triple(_));
-                if patterns.iter().any(|t| triple(&t.subject) || triple(&t.object)) {
-                    return Err(QueryError::Unsupported("a triple term in EXISTS".into()));
-                }
                 let patterns: Vec<TriplePattern> = patterns.iter().map(without_blanks).collect();
                 let bgp = G::Bgp {
                     patterns: patterns.clone(),
@@ -1813,9 +1914,11 @@ fn origins(table: &Relation) -> Origins {
 
 /// The pattern with a variable for each blank node, so that a solution names its triples.
 fn without_blanks(t: &TriplePattern) -> TriplePattern {
-    let term = |t: &TermPattern| match t {
-        TermPattern::BlankNode(b) => hidden(b).into(),
-        t => t.clone(),
+    let term = |t: &TermPattern| {
+        with_parts(t, &|t| match t {
+            TermPattern::BlankNode(b) => Some(hidden(b).into()),
+            _ => None,
+        })
     };
     TriplePattern {
         subject: term(&t.subject),
@@ -1838,7 +1941,15 @@ fn instance(t: &TriplePattern, vars: &[String], row: &[Option<Term>]) -> Option<
         TermPattern::NamedNode(n) => Some(n.clone().into()),
         TermPattern::Literal(l) => Some(l.clone().into()),
         TermPattern::Variable(v) => value(v),
-        TermPattern::BlankNode(_) | TermPattern::Triple(_) => None,
+        TermPattern::BlankNode(_) => None,
+        TermPattern::Triple(t) => {
+            let [subject, predicate, object] = instance(t, vars, row)?;
+            Some(Term::from(Triple {
+                subject: subject.try_into().ok()?,
+                predicate: predicate.try_into().ok()?,
+                object,
+            }))
+        }
     };
     let predicate = match &t.predicate {
         NamedNodePattern::NamedNode(n) => Some(n.clone().into()),
