@@ -17,6 +17,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   (sparq-core) and `EmbeddedSparqClient::compact_graph` (sparq-lws-core) fold the log of one
   named graph and leave the other graphs alone. (#7189)
 
+### Fixed
+
+- **Proofs of inferred facts:** `why` of `MaterializedGraph` and `MaterializedOwlGraph` in
+  `sparq-reason` (feature `explain`) always ends with the fact that was asked for. In schemas
+  with cycles it could return the proof of another fact. A proof also holds each fact only
+  once, leaves out steps that nothing rests on, and shows an asserted fact as asserted, not as
+  derived. (#2874)
+
 ## [0.2.0] - 2026-12-30
 
 ### Added

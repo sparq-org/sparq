@@ -1,7 +1,8 @@
 //! Shared NAIVE proof checker for the `explain` tests: re-validates every step of a
 //! [`ProofTree`] against an independent rule table (premise shapes written straight from
 //! the RDFS / OWL 2 RL spec tables), plus the structural guarantees (flat
-//! premises-before-conclusion order, root last, asserted leaves really asserted).
+//! premises-before-conclusion order, root last, asserted leaves really asserted, each fact
+//! once, no node that nothing rests on, no asserted fact derived).
 //!
 //! Deliberately independent of the prover: it works on the RENDERED term strings only, so
 //! a prover bug cannot leak into the oracle through shared code.
@@ -55,12 +56,39 @@ pub fn check_proof(tree: &ProofTree, asserted: &FxHashSet<[String; 3]>, expect: 
     if let Some(e) = expect {
         assert_eq!(tree.conclusion(), e, "proof concludes the wrong triple");
     }
+    let mut seen = FxHashSet::default();
+    let mut used: FxHashSet<u32> = nodes
+        .iter()
+        .flat_map(|n| n.premises.iter().copied())
+        .collect();
+    used.insert(tree.root());
+    let text = tree.to_text();
     for (i, n) in nodes.iter().enumerate() {
         for &p in &n.premises {
-            assert!((p as usize) < i, "node {i}: premise {p} not before conclusion");
+            assert!(
+                (p as usize) < i,
+                "node {i}: premise {p} not before conclusion"
+            );
         }
-        let prem: Vec<&[String; 3]> =
-            n.premises.iter().map(|&p| &nodes[p as usize].conclusion).collect();
+        assert!(
+            seen.insert(&n.conclusion),
+            "node {i}: its fact is there twice\n{text}"
+        );
+        assert!(
+            used.contains(&(i as u32)),
+            "node {i}: nothing rests on it\n{text}"
+        );
+        if asserted.contains(&n.conclusion) {
+            assert_eq!(
+                n.rule, "asserted",
+                "node {i}: an asserted fact is derived\n{text}"
+            );
+        }
+        let prem: Vec<&[String; 3]> = n
+            .premises
+            .iter()
+            .map(|&p| &nodes[p as usize].conclusion)
+            .collect();
         let c = &n.conclusion;
         let fail = |msg: &str| panic!("node {i} [{}] {c:?} ← {prem:?}: {msg}", n.rule);
         let eq = |a: &str, b: &str, msg: &str| {
