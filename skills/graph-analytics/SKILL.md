@@ -20,14 +20,15 @@ public read API (the borrowing triple-id iterator + dict lookups), holds no grap
 its own, and nothing in the workspace depends on it — the default engine build does not
 even compile it.
 
-These are **topology** algorithms: every triple `(s, p, o)` becomes one directed edge
+These are **topology** algorithms. By default, each triple `(s, p, o)` with an IRI
+or blank node as object becomes one directed edge
 `s → o`, the predicate is **erased**, parallel edges are collapsed, and edges are
 unweighted. To analyse a single relation (e.g. only `foaf:knows`), filter the source graph
 first. There is no SPARQL-level integration — call the Rust API directly.
 
 ## Quickstart
 
-`crates/sparq-algos/Cargo.toml` (optional algorithm groups are explicitly enabled here):
+In an application manifest such as `crates/my-app/Cargo.toml` (optional algorithm groups are explicitly enabled here):
 
 ```toml
 [dependencies]
@@ -36,7 +37,9 @@ sparq-algos = { path = "../sparq-algos", features = ["centrality-extended", "top
 oxrdf = "*"   # for oxrdf::{NamedNode, Term} when resolving node indices back to terms
 ```
 
-Build the view once, then run any algorithm over it:
+Start with a nonempty, acyclic `graph` so the ranking and topological sort both work.
+For example, load `<urn:a> <urn:p> <urn:b> .` with `sparq_core::Graph::load_str` and
+format `"ntriples"`. Build the view once, then run any algorithm over it:
 
 ```rust,ignore
 use sparq_algos::{
@@ -95,7 +98,7 @@ let order = topological_sort(&g)?;                         // canonical DAG orde
 | `degree_centrality_normalized(&g, Direction)` | `Vec<f64>` in `[0,1]` (divided by `n-1`) |
 | `top_k(&scores, k)` | top-`k` `(node_index, score)`, ties → ascending index |
 | `betweenness_centrality(&g)` | exact unnormalised Brandes score over unordered endpoint pairs; requires `centrality-extended` |
-| `closeness_centrality(&g)` | normalised harmonic mean inverse distance; requires `centrality-extended` |
+| `closeness_centrality(&g)` | normalised harmonic closeness (requires `centrality-extended`) |
 | `core_number(&g)` | exact weak-topology k-core number (`Vec<usize>`); requires `centrality-extended` |
 | `weakly_connected_components(&g)` | exact component labels (`Vec<usize>`) |
 | `label_propagation(&g, LabelPropConfig)` | heuristic community labels (`Vec<usize>`) |
@@ -108,7 +111,7 @@ let order = topological_sort(&g)?;                         // canonical DAG orde
 ## Honest scope / caveats
 
 - **Topology only.** Predicates are erased and edges are unweighted; parallel edges
-  collapse to one. For a per-predicate or weighted analysis, pre-filter the source graph.
+  collapse to one. Pre-filter for a single predicate.
 - **Literals are not nodes by default** (`NodeFilter::EntitiesOnly`) — analytics run over
   the *entity* graph. Pass `NodeFilter::All` to include literal objects. Subjects remain
   nodes even when their only objects are excluded literals, so data-only entities are
@@ -124,7 +127,7 @@ let order = topological_sort(&g)?;                         // canonical DAG orde
   directed edge in either direction, like WCC and label propagation. A reciprocal edge is
   still one connection, and a self-loop contributes neither a shortest path nor k-core degree.
   Betweenness is
-  unnormalised and counts unordered endpoint pairs; closeness is the harmonic mean
+  unnormalised and counts unordered endpoint pairs; closeness is the mean inverse distance
   `sum(1/d)/(V-1)`, with unreachable nodes contributing zero.
 - **Extended centrality is exact.** It is not sampled or approximate. Betweenness and
   closeness take `O(V * (V + E))` time, while k-core decomposition takes `O(V + E)`.

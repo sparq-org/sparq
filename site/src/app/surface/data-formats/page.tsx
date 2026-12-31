@@ -52,20 +52,20 @@ export default function DataFormatsSurfacePage() {
           body: "Serialize back out to Turtle / TriG / N-Quads / JSON-LD (engine serialize-rdf feature; N-Triples always on).",
         },
       ]}
-      runsNote="Live in your tab for the four text formats and JSON-LD — the demo runs the same loaders that ship in @sparq-org/sparq; gzip/zip decode with the browser's native DecompressionStream, and a .zst upload fetches a small zstd decoder on demand (a lazy chunk, never in the page's first-load bundle). No server."
-      reproduce="cargo test -p sparq-core"
+      runsNote="Live in your tab for the four text formats and JSON-LD — the demo runs the same loaders that ship in @sparq-org/sparq; gzip and deflated ZIP entries use DecompressionStream. The demo loads a zstd decoder on demand. No server."
+      reproduce="cargo test -p sparq-core --features jsonld"
       caveat={
         <p>
           <strong className="text-foreground">gzip</strong> and{" "}
-          <strong className="text-foreground">zip</strong> decode in the browser natively
-          (via <code className="font-mono">DecompressionStream</code>);{" "}
+          <strong className="text-foreground">zip</strong> decode in the browser.
+          For ZIP, the demo picks the first recognized RDF file or the first file
+          otherwise. It supports stored and deflated entries.{" "}
           <strong className="text-foreground">zstd</strong> decodes through a small
-          decoder that is lazy-loaded only when a{" "}
-          <code className="font-mono">.zst</code> file is actually picked (zstd
-          dictionary frames are not supported).{" "}
-          <strong className="text-foreground">bzip2</strong> ingest, HDT loading, the
-          mmap / external-memory path, and the fully-parallel fast loaders are
-          native-only — in the browser the in-memory streaming loader is used.
+          decoder loaded on demand for zstd data (dictionary frames are not supported).{" "}
+          The web workbench also accepts{" "}
+          <strong className="text-foreground">bzip2</strong> files. This demo
+          decodes uploads into memory before parsing. HDT, mmap and the parallel
+          loaders require a native build.
         </p>
       }
       readmeHref="https://github.com/sparq-org/sparq/tree/main/crates/sparq-core"
