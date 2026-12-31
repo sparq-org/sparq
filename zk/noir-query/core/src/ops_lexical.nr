@@ -92,15 +92,35 @@ pub fn constant<let L: u32, let D: u32, let G: u32>(
     // Use the verifier's public term kind when framing all three strings.
     // The opening checks the kind too, so a match uses precisely the
     // lengths pinned in the query. Keep those constant for later readers.
-    let mut input = raw;
     let same_kind = cell.kind == raw.kind;
-    input.lexical_len = if same_kind { raw.lexical_len } else { 0 };
-    input.datatype_len = if same_kind { raw.datatype_len } else { 0 };
-    input.language_len = if same_kind { raw.language_len } else { 0 };
-    let mut opened = open(Table { rows: [[cell]], len: 1 }, 0, [input])[0];
+    // An empty language stays constant all the same. Without a lane for it,
+    // its identifier is a literal instead of a hash.
+    let read = if raw.language_len == 0 {
+        for byte in raw.language { assert(byte == 0, "byte padding"); }
+        opened_as(cell, pinned(raw, [], same_kind))
+    } else {
+        opened_as(cell, pinned(raw, raw.language, same_kind))
+    };
     assert(cell.bound & raw.bound, "unbound fixed operand");
-    opened.raw = raw;
-    opened
+    Opened { constructed: [], identity_only: read.0, original: read.1, raw, cell: read.2 }
+}
+
+fn pinned<let L: u32, let D: u32, let G: u32, let H: u32>(
+    raw: BoundedTermOpening<L, D, G>, language: [u8; H], same_kind: bool,
+) -> BoundedTermOpening<L, D, H> {
+    BoundedTermOpening {
+        bound: raw.bound, kind: raw.kind,
+        lexical: raw.lexical, lexical_len: if same_kind { raw.lexical_len } else { 0 },
+        datatype: raw.datatype, datatype_len: if same_kind { raw.datatype_len } else { 0 },
+        language, language_len: if same_kind { raw.language_len } else { 0 }, key: raw.key,
+    }
+}
+
+fn opened_as<let L: u32, let D: u32, let G: u32>(
+    cell: TermCell, raw: BoundedTermOpening<L, D, G>,
+) -> (bool, TermCell, TermCell) {
+    let opened = open(Table { rows: [[cell]], len: 1 }, 0, [raw])[0];
+    (opened.identity_only, opened.original, opened.cell)
 }
 
 pub(crate) fn bytes<let N: u32>(s: StringLane<N>) -> BoundedVec<u8, N> {
@@ -283,6 +303,24 @@ fn fixed_operand_checks_the_pinned_spelling() {
     let mut raw = crate::ops_core_reads::integer(1);
     let cell = crate::ops_core_suite::table_cell(open_bounded_cell(raw, 0));
     raw.lexical[0] = 50;
+    let _opened = constant(cell, raw);
+}
+
+#[test]
+fn fixed_operand_without_a_language_keeps_its_cell() {
+    let raw = crate::ops_core_reads::integer(1);
+    let cell = crate::ops_core_suite::table_cell(open_bounded_cell(raw, 0));
+    let opened = constant(cell, raw);
+    assert(equal_cell(opened.cell, cell) & equal_cell(opened.original, cell));
+    assert(!opened.identity_only);
+    assert(cell.lang == crate::suite_constants::LANG_EMPTY);
+}
+
+#[test(should_fail_with = "byte padding")]
+fn fixed_operand_without_a_language_has_no_language_bytes() {
+    let mut raw = crate::ops_core_reads::integer(1);
+    let cell = crate::ops_core_suite::table_cell(open_bounded_cell(raw, 0));
+    raw.language[0] = 101;
     let _opened = constant(cell, raw);
 }
 

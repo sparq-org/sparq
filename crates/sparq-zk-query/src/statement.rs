@@ -814,18 +814,24 @@ mod literal_tests {
             .lines()
             .filter(|line| line.starts_with("global "))
             .collect();
-        assert_eq!(declarations.len(), 3);
+        assert_eq!(declarations.len(), 5);
         assert_eq!(CREDENTIAL_DOMAIN, u64::from_be_bytes(*b"\0NQCELL1"));
         assert_eq!(
             noir_field(source, "global CREDENTIAL_DOMAIN: Field = "),
             Fr::from(CREDENTIAL_DOMAIN)
         );
+        assert_eq!(
+            noir_field(source, "global POSEIDON2_DATASET_DOMAIN: Field = "),
+            Fr::from(crate::credential::POSEIDON2_DATASET_DOMAIN)
+        );
+        let empty = crate::credential::poseidon2_commitment(&[], [0; 32]).unwrap();
         for (name, expected) in [
             ("DATASET_DOMAIN", DATASET_DOMAIN.as_slice()),
             (
                 "SUITE_DATASET_DOMAIN",
                 crate::credential::DATASET_DOMAIN.as_slice(),
             ),
+            ("EMPTY_POSEIDON2", empty.as_slice()),
         ] {
             let declaration = declarations
                 .iter()

@@ -4,7 +4,7 @@
 use std::collections::bounded_vec::BoundedVec;
 use poseidon::poseidon2::Poseidon2;
 use crate::term_bytes::{check_bytes, checked_hash, frame_hash};
-use crate::suite_constants::{DATATYPE_DOMAIN, DT_LANGSTRING, KIND_DEFAULT_GRAPH, KIND_BLANK_NODE, KIND_LITERAL, LANGUAGE_DOMAIN, DEFAULT_GRAPH_ENC, GRAPH_DOMAIN};
+use crate::suite_constants::{DATATYPE_DOMAIN, DT_LANGSTRING, KIND_DEFAULT_GRAPH, KIND_BLANK_NODE, KIND_LITERAL, LANGUAGE_DOMAIN, DEFAULT_GRAPH_ENC, GRAPH_DOMAIN, LANG_EMPTY};
 
 pub struct TermCell {
     // Empty storage is valid internally and deliberately invalid in an ABI.
@@ -93,7 +93,9 @@ pub(crate) fn open_framed_term<let L: u32, let D: u32, let G: u32>(
     // The frame checks the backing storage of all three strings.
     let framed = frame_hash(kind, lexical, datatype, language);
     let (dt, lang) = if private {
-        (checked_hash(DATATYPE_DOMAIN, datatype), checked_hash(LANGUAGE_DOMAIN, language))
+        // Compilers may differ on whether to compute the hash of a constant.
+        let lang = if G == 0 { LANG_EMPTY } else { checked_hash(LANGUAGE_DOMAIN, language) };
+        (checked_hash(DATATYPE_DOMAIN, datatype), lang)
     } else {
         (crate::term_ids::datatype(datatype), crate::term_ids::language(language))
     };
