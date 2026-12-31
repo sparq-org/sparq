@@ -1151,8 +1151,8 @@ resource applies an atomic modify to the addressed graph, with two body dialects
   every `WHERE` reads it, and triples outside a `GRAPH` block, `LOAD`, `CLEAR DEFAULT` and
   `DROP DEFAULT` change it. An operation that names a *different* graph itself
   (`INSERT DATA { GRAPH <other> { … } }`) still changes that one. In the PATCH of a named graph a
-  `WHERE` sees no other graph, and `USING`, `WITH`, `ADD`, `COPY` and `MOVE` are a `400`.
-  Success → `204`.
+  `WHERE` sees no other graph. `USING`, `WITH`, and `ADD`, `COPY` or `MOVE` from one graph to
+  another are a `400`. Success → `204`.
 - **`text/n3` (OPT-IN — the `n3-patch` build feature AND `--n3-patch` / `SPARQ_N3_PATCH=1`):** a
   [Solid N3 Patch](https://solidproject.org/TR/protocol#n3-patch), read by `sparq-n3-patch`, the
   same code the Solid server uses. The body holds exactly one `solid:InsertDeletePatch` with at most
@@ -2200,8 +2200,9 @@ identities and resource IRIs by design (see the privacy-boundary note above).
   named graphs. After an operation's `;`, `PREFIX` and `BASE` can change for later operations.
   The `using-graph-uri` and `using-named-graph-uri` parameters preserve each operation's
   resolved IRIs and base for `IRI()` and `URI()`. Empty templates such as `DELETE WHERE {}`
-  also accept a dataset override. These parameters apply to `WHERE` clauses, so together with `ADD`, `COPY` or `MOVE` the answer
-  is `400`; the same holds for a graph-store `PATCH` of a named graph. Put `VERSION` only in the initial prologue.
+  also accept a dataset override. These parameters apply to `WHERE` clauses, so together with `ADD`, `COPY` or `MOVE` from one
+  graph to another the answer is `400`; the same holds for a graph-store `PATCH` of a named graph.
+  Put `VERSION` only in the initial prologue.
   A failing operation is refused with `400`, atomically (no partial effect
   published). `apply_update` **blocks** (group-commit + O(graph) fork) — never call it on the
   async runtime directly; the HTTP handler (and the GSP write verbs) already use

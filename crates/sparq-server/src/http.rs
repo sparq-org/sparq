@@ -6058,7 +6058,9 @@ fn pinned(state: &AppState, raw: Option<&str>) -> Result<PinnedGen, Response> {
             raw
         ))
     })?;
-    let current = state.current();
+    // One ring for both lookups. With `backup` a restore can put another in its place between them.
+    let ring = state.ring();
+    let current = ring.current();
     if number > current.number() {
         return Err(bad_request(&format!(
             "generation {} has not been published yet (current generation: {})",
@@ -6069,10 +6071,6 @@ fn pinned(state: &AppState, raw: Option<&str>) -> Result<PinnedGen, Response> {
     if number == current.number() {
         return Ok(current);
     }
-    // (sq-o5bi, sq-0g6g) Resolve the ring once via the accessor: DEFAULT this is a
-    // direct field reference (byte-identical to pre-#941); under `backup` it is one clone out of
-    // the swappable serving core. Binding it locally keeps `at` + `oldest_retained` on one ring.
-    let ring = state.ring();
     ring.at(number).ok_or_else(|| {
         // (sq-ci2d6) The 410 + "aged out … oldest retained" prefix is byte-identical
         // in both feature states (the `time-travel` suite is unchanged); only the closing HINT
@@ -9642,7 +9640,9 @@ async fn graph_store(
             }
             Err(resp) => resp,
         },
-        _ if pin.is_some() => pinned_write(),
+        Method::PUT | Method::POST | Method::DELETE | Method::PATCH if pin.is_some() => {
+            pinned_write()
+        }
         Method::PUT => gsp_put(state, graph, headers, &body).await,
         Method::POST => gsp_post(state, graph, headers, &body).await,
         Method::DELETE => gsp_delete(state, graph).await,

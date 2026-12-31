@@ -516,6 +516,7 @@ async fn a_write_with_a_generation_is_refused_in_every_form() {
         server.form("POST", "/sparql", &format!("generation=0&update={update}")),
         server.form("POST", "/sparql?generation=0", &format!("update={update}")),
         server.request(Method::DELETE, "/sparql/graph?default&generation=0"),
+        server.request(Method::PATCH, "/sparql/graph?default&generation=0"),
     ];
     for path in [
         "/sparql/graph?default&generation=0",
@@ -535,6 +536,9 @@ async fn a_write_with_a_generation_is_refused_in_every_form() {
         assert!(error.contains("updates always apply to the current generation"));
     }
     assert_eq!(server.csv(OBJECTS).await, before);
+    // Another method is no write.
+    let options = server.request(Method::OPTIONS, "/sparql/graph?default&generation=0");
+    assert_eq!(refused(options).await.0, StatusCode::METHOD_NOT_ALLOWED);
 }
 
 #[tokio::test]
