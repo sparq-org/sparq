@@ -9500,11 +9500,6 @@ impl CmpNum<'_> {
 /// `[+-]digits[.digits]` numeral as an exact number. An ill-typed lexical form, or a
 /// non-literal, is not numeric (`None`: the builtin does not match).
 ///
-/// The one exception is `xsd:decimal`'s `inf` / `-inf` / `NaN`: not valid decimals, but
-/// the forms `number_term` gives a non-finite f64 fallback result (`(0.5 -1024)
-/// math:exponentiation`), so they read as ±INF / NaN (doubles) and the result still
-/// matches a bound object or a later comparison.
-///
 /// Whitespace: the XSD numeric datatypes have `whiteSpace=collapse`, so leading and
 /// trailing XML whitespace (space, tab, CR, LF) of a TYPED numeric literal is collapsed
 /// before validation (`" 3"^^xsd:integer` is 3; an internal space stays ill-typed). A
@@ -9517,16 +9512,6 @@ fn cmp_num(t: &Term, trim_strings: bool) -> Option<CmpNum<'_>> {
     // XSD whiteSpace=collapse for the numeric datatypes (leading/trailing XML whitespace).
     let collapsed = v.trim_matches([' ', '\t', '\r', '\n']);
     // An integer type (with its facets, e.g. `xsd:positiveInteger`) or `xsd:decimal`.
-    if dt == parser::XSD_DECIMAL {
-        // The non-finite forms `number_term` renders for an overflowing f64 fallback
-        // (`"inf"` / `"-inf"`, Rust's `NaN`), read as ±INF / NaN as `numval` reads them.
-        match collapsed {
-            "inf" => return Some(CmpNum::Double(f64::INFINITY)),
-            "-inf" => return Some(CmpNum::Double(f64::NEG_INFINITY)),
-            "NaN" => return Some(CmpNum::Double(f64::NAN)),
-            _ => {}
-        }
-    }
     if sparq_core::is_integer_datatype(dt) || dt == parser::XSD_DECIMAL {
         // no-match: ill-typed (not of its integer or decimal type)
         return sparq_core::numeric_literal_valid(collapsed, dt)
@@ -9534,18 +9519,14 @@ fn cmp_num(t: &Term, trim_strings: bool) -> Option<CmpNum<'_>> {
     }
     match dt.as_str() {
         parser::XSD_DOUBLE => parse_xsd_f64(collapsed).map(CmpNum::Double), // no-match: ill-typed (not a double)
-        "http://www.w3.org/2001/XMLSchema#float" => parse_xsd_f32(collapsed).map(CmpNum::Float), // no-match: ill-typed (not a float)
+        parser::XSD_FLOAT => parse_xsd_f32(collapsed).map(CmpNum::Float), // no-match: ill-typed (not a float)
         _ => {
             // A string is coerced as written, or trimmed as `numval` trims (bound object).
             let v = if trim_strings { v.trim() } else { v.as_str() };
-            match v {
-                "INF" | "+INF" => Some(CmpNum::Double(f64::INFINITY)),
-                "-INF" => Some(CmpNum::Double(f64::NEG_INFINITY)),
-                "NaN" => Some(CmpNum::Double(f64::NAN)),
-                _ if !v.contains(['e', 'E']) && v.trim() == v && split_decimal(v).is_some() => {
-                    Some(CmpNum::Exact(v))
-                }
-                _ => v.parse::<f64>().ok().map(CmpNum::Double), // no-match: ill-typed (not numeric)
+            if !v.contains(['e', 'E']) && v.trim() == v && split_decimal(v).is_some() {
+                Some(CmpNum::Exact(v))
+            } else {
+                parse_xsd_f64(v).map(CmpNum::Double) // no-match: ill-typed (not numeric)
             }
         }
     }
@@ -9659,29 +9640,42 @@ fn numval_abs(v: NumVal) -> Option<NumVal> {
     }
 }
 
+/// The number that a literal is. An `xsd:double` or `xsd:float` is the IEEE value that its
+/// text names, also when the text has no exponent; every other literal is read by its text
+/// ([`written_number`]).
 fn numval(t: &Term) -> Option<NumVal> {
-    let Term::Lit(v, _, _) = t else { return None };
-    let v = v.trim();
-    match v {
-        "INF" | "+INF" => return Some(NumVal::F64(f64::INFINITY)),
-        "-INF" => return Some(NumVal::F64(f64::NEG_INFINITY)),
-        "NaN" => return Some(NumVal::F64(f64::NAN)),
-        _ => {}
+    let Term::Lit(v, datatype, _) = t else { return None };
+    match datatype.as_str() {
+        // no-match: ill-typed (not a double or a float)
+        parser::XSD_DOUBLE => sparq_core::parse_xsd_f64(v.trim()).map(NumVal::F64),
+        parser::XSD_FLOAT => {
+            let value = sparq_substrate::numeric::parse_xsd_f32(v.trim())?;
+            Some(NumVal::F64(f64::from(value)))
+        }
+        _ => written_number(v),
     }
+}
+
+/// The number that the text `v` writes, whatever the literal's datatype.
+fn written_number(v: &str) -> Option<NumVal> {
+    let v = v.trim();
+    // no-match: ill-typed (not numeric). The XSD spellings only: Rust's own parser also
+    // reads words such as `nan` and `infinity`.
+    let float = || sparq_core::parse_xsd_f64(v).map(NumVal::F64);
     if v.contains(['e', 'E']) {
-        return v.parse::<f64>().ok().map(NumVal::F64); // no-match: ill-typed (not a double lexical form)
+        return float();
     }
     if let Some((int, frac)) = v.split_once('.') {
         // not-a-cut: settled-by-caller (past i128: f64 image; `numval_in` records the cut)
         if let Some(m) = joined_i128(int, frac) {
             return Some(NumVal::Dec(m, frac.len() as u32));
         }
-        return v.parse::<f64>().ok().map(NumVal::F64); // no-match: ill-typed (not a decimal lexical form)
+        return float();
     }
     v.parse::<i128>()
         .ok() // not-a-cut: settled-by-caller (`numval_in` records the cut)
         .map(NumVal::Int)
-        .or_else(|| v.parse::<f64>().ok().map(NumVal::F64)) // no-match: ill-typed (not numeric)
+        .or_else(float)
 }
 
 /// `int` and `frac` read as one `i128` numeral, as `format!("{int}{frac}").parse::<i128>()`
@@ -9715,13 +9709,20 @@ fn digits_i128(bytes: impl Iterator<Item = u8>, neg: bool) -> Option<i128> {
     acc
 }
 
+/// Whether a literal is an `xsd:double` or an `xsd:float` by its datatype.
+fn is_ieee(t: &Term) -> bool {
+    matches!(t, Term::Lit(_, datatype, _) if datatype == parser::XSD_DOUBLE || datatype == parser::XSD_FLOAT)
+}
+
 /// [`numval`] inside a builtin: an integer or decimal numeral whose exact value is past
 /// the `i128` tower is read as its `f64` image, which is a cut (the exact value exists
 /// but cannot be represented).
 fn numval_in(t: &Term, pending: &bounded::Pending) -> Option<NumVal> {
     let v = numval(t)?;
     if let (NumVal::F64(_), Term::Lit(lex, _, _)) = (v, t) {
-        settle(pending, bounded::exact_numeral(lex.trim()));
+        if !is_ieee(t) {
+            settle(pending, bounded::exact_numeral(lex.trim()));
+        }
     }
     Some(v)
 }
@@ -10386,11 +10387,33 @@ impl TextOut for TextBytes {
     }
 }
 
-/// `time:timeZone`'s result: the explicit numeric offset of a dateTime's time part
-/// (`Z` or no offset yields nothing, as in cwm), borrowed from the lexical form.
+/// Splits the lexical form of a date or a dateTime into what comes before its time zone and
+/// the time zone: `Z`, `±hh:mm`, or nothing. The `-` in a date is followed by more than
+/// `hh:mm` or by less, so that the last six characters decide. An offset that XSD doesn't
+/// have, such as `+15:00` or `+ab:cd`, is no time zone.
+fn split_time_zone(s: &str) -> (&str, &str) {
+    let offset = match s.as_bytes().last_chunk::<6>() {
+        Some(&[b'+' | b'-', h1, h2, b':', m1, m2]) => {
+            matches!((h1, h2, m1, m2), (b'0', b'0'..=b'9', b'0'..=b'5', b'0'..=b'9'))
+                || matches!((h1, h2, m1, m2), (b'1', b'0'..=b'3', b'0'..=b'5', b'0'..=b'9'))
+                || [h1, h2, m1, m2] == *b"1400"
+        }
+        _ => false,
+    };
+    let zone = if s.ends_with('Z') {
+        1
+    } else if offset {
+        6
+    } else {
+        0
+    };
+    s.split_at(s.len() - zone)
+}
+
+/// `time:timeZone`'s result: the explicit numeric offset of a date or a dateTime (`Z` or no
+/// offset yields nothing, as in cwm), borrowed from the lexical form.
 fn time_zone_offset(s: &str) -> Option<&str> {
-    let t = s.split('T').nth(1)?;
-    t.find(['+', '-']).map(|i| &t[i..])
+    Some(split_time_zone(s).1).filter(|zone| zone.len() == 6)
 }
 
 /// The size of the term builtin `f` derives from `args`: with `exact`, its
@@ -10517,8 +10540,8 @@ fn output_bytes(
             _ => string_term_bytes(lex0().len()),
         },
         // The time zone offset: at most the input; exactly, the borrowed offset.
-        Func::TimeZone if exact => time_zone_offset(lex0()).map_or(0, |o| string_term_bytes(o.len())),
-        Func::TimeZone => string_term_bytes(lex0().len()),
+        // Six characters at most.
+        Func::TimeZone => time_zone_offset(lex0()).map_or(0, |o| string_term_bytes(o.len())),
         // A number, a count or a date part: sized from its value once computed, before its
         // literal is rendered ([`numeric_result`]).
         Func::Length
@@ -10673,7 +10696,7 @@ fn concat_piece(a: &Term) -> Option<std::borrow::Cow<'_, str>> {
     Some(match a {
         Term::Lit(v, dt, _) => match dt.strip_prefix("http://www.w3.org/2001/XMLSchema#") {
             Some("boolean") => Cow::Borrowed(if v == "0" || v == "false" { "false" } else { "true" }),
-            Some("integer" | "decimal" | "float" | "double") => match numval(a) {
+            Some("integer" | "decimal" | "float" | "double") => match written_number(v) {
                 // A numeral past i128: its canonical value string, exactly.
                 Some(NumVal::F64(_)) if big_numeral_canonical(v).is_some() => {
                     Cow::Owned(big_numeral_canonical(v)?)
@@ -10735,7 +10758,7 @@ fn concat_piece_len(a: &Term) -> Option<usize> {
                     4
                 }
             }
-            Some("integer" | "decimal" | "float" | "double") => match numval(a) {
+            Some("integer" | "decimal" | "float" | "double") => match written_number(v) {
                 Some(NumVal::F64(f)) => big_numeral_canonical_len(v).unwrap_or_else(|| number_lex_len(f)),
                 Some(NumVal::Int(i)) => int_lex_len(i),
                 Some(NumVal::Dec(m, sc)) => {
@@ -10871,7 +10894,11 @@ fn eval_functional_inner(
             if let Some(v) = numval_in(&o_applied, pending) {
                 let negated = rep(pending, numval_negate(v))?;
                 // Sized from the value before it is rendered.
-                let t = numeric_result(&bw.truncated, pending, f, Numeral::Num(negated))?;
+                let negated = match negated {
+                    NumVal::F64(v) => Numeral::Double(v),
+                    exact => Numeral::Num(exact),
+                };
+                let t = numeric_result(&bw.truncated, pending, f, negated)?;
                 let mut nb = b;
                 return unify_term(subj, &t, &mut nb, &bw.truncated).then_some(nb);
             }
@@ -11236,12 +11263,13 @@ fn eval_functional_inner(
                         | Func::Logarithm
                         | Func::Atan2
                 );
-                let any_double = nvals.iter().any(|v| matches!(v, NumVal::F64(_)))
-                    || args.iter().any(|a| {
-                        matches!(a, Term::Lit(_, dt, _)
-                            if dt == "http://www.w3.org/2001/XMLSchema#double"
-                                || dt == "http://www.w3.org/2001/XMLSchema#float")
-                    });
+                let any_double = nvals.iter().any(|v| matches!(v, NumVal::F64(_)));
+                // An integer or decimal past `i128` is read as a double too, but it stays a
+                // number that has no infinite result.
+                let ieee = nvals.iter().zip(&args).any(|(v, a)| {
+                    let exact = matches!(a, Term::Lit(text, ..) if bounded::is_exact_numeral(text.trim()));
+                    matches!(v, NumVal::F64(_)) && (is_ieee(a) || !exact)
+                });
                 let two = |n: &[f64]| if n.len() == 2 { Some((n[0], n[1])) } else { None };
                 let v = match f {
                     Func::Sum => nums.iter().sum(),
@@ -11254,7 +11282,7 @@ fn eval_functional_inner(
                     }
                     Func::Quotient => {
                         let (a, b) = two(&nums)?;
-                        if b == 0.0 && !any_double {
+                        if b == 0.0 && !ieee {
                             return None; // exact-arithmetic division by zero fails
                         }
                         a / b // IEEE for doubles: ±INF / NaN (cwm math/inf.n3 test5)
@@ -11289,7 +11317,12 @@ fn eval_functional_inner(
                     }
                     Func::Negation => -nums[0],
                     Func::AbsoluteValue => nums[0].abs(),
-                    Func::Rounded => (nums[0] + 0.5).floor(), // round-half-UP (suite refs)
+                    Func::Rounded => {
+                        // round-half-UP (suite refs). `(x + 0.5).floor()` would round the sum
+                        // first: 0.49999999999999994 to 1, and odd numbers past 2^52 up.
+                        let down = nums[0].floor();
+                        if nums[0] - down >= 0.5 { down + 1.0 } else { down }
+                    }
                     Func::Floor => nums[0].floor(),
                     Func::Ceiling => nums[0].ceil(),
                     Func::Sin => nums[0].sin(),
@@ -11310,10 +11343,18 @@ fn eval_functional_inner(
                 };
                 if v.is_nan()
                     && !nums.iter().any(|x| x.is_nan() || x.is_infinite())
-                    && !(matches!(f, Func::Quotient) && any_double)
+                    && !(matches!(f, Func::Quotient) && ieee)
                 {
                     return None; // domain error (asin 2, acosh 0.5, …): the premise fails
                     // (NaN/INF inputs — and IEEE 0/0 — PROPAGATE instead, cwm math/inf.n3)
+                }
+                if v.is_infinite() && !trig_family && !ieee {
+                    // No integer or decimal is infinite. 0 has no negative power; any other
+                    // power exists and is too large to be held, which is a cut.
+                    if nums[0] != 0.0 {
+                        rep::<()>(pending, None)?;
+                    }
+                    return None;
                 }
                 let n = if trig_family || any_double { Numeral::Double(v) } else { Numeral::Num(NumVal::F64(v)) };
                 numeric_result(run, pending, f, n)?
@@ -11485,7 +11526,11 @@ fn eval_exact_inner(f: Func, args: &[Term], pending: &bounded::Pending) -> Optio
             if b == 0 {
                 return None;
             }
-            NumVal::Int(rep(pending, a.checked_div_euclid(b))?)
+            // Rounded down, also for a negative divisor: 7 / -2 is -4 and -7 / -2 is 3, so
+            // that it goes with `math:remainder`. `div_euclid` rounds the second to 4.
+            let q = rep(pending, a.checked_div(b))?;
+            let down = a.wrapping_rem(b) != 0 && (a < 0) != (b < 0);
+            NumVal::Int(q - i128::from(down))
         }
         // Tier-preserving unary sign ops (i128 `checked_neg`/`checked_abs`; `i128::MIN`
         // has no i128 negation, which is a cut).
@@ -11550,7 +11595,8 @@ fn eval_exact_inner(f: Func, args: &[Term], pending: &bounded::Pending) -> Optio
 /// Extract a component of an `xsd:dateTime`/`xsd:date` lexical form for `time:` builtins.
 /// Lexical: `[-]YYYY-MM-DD[Thh:mm:ss[.sss]][Z|±hh:mm]`.
 fn datetime_part(s: &str, f: Func, pending: &bounded::Pending) -> Option<i64> {
-    let (date, time) = s.split_once('T').unwrap_or((s, ""));
+    let (body, _) = split_time_zone(s);
+    let (date, time) = body.split_once('T').unwrap_or((body, ""));
     let neg = date.starts_with('-');
     let mut dparts = date.trim_start_matches('-').split('-');
     match f {
@@ -11560,15 +11606,13 @@ fn datetime_part(s: &str, f: Func, pending: &bounded::Pending) -> Option<i64> {
         Func::Month => settle(pending, bounded::digits_i64(dparts.nth(1)?)),
         Func::Day => settle(pending, bounded::digits_i64(dparts.nth(2)?)),
         Func::Hours | Func::Minutes | Func::Seconds => {
-            // strip any timezone (Z, +hh:mm, -hh:mm) — the time itself has no +/-/Z.
-            let t = time.split(['+', '-', 'Z']).next().unwrap_or(time);
             let idx = match f {
                 Func::Hours => 0,
                 Func::Minutes => 1,
                 Func::Seconds => 2,
                 _ => unreachable!(),
             };
-            let part = t.split(':').nth(idx)?;
+            let part = time.split(':').nth(idx)?;
             settle(
                 pending,
                 bounded::digits_i64(part.split('.').next().unwrap_or(part)),
@@ -11603,22 +11647,14 @@ fn epoch_parts<'s>(s: &'s str, pending: &bounded::Pending) -> Option<(i64, i64, 
         let v = settle(pending, bounded::digits_i64(x))?;
         range.contains(&v).then_some(v)
     };
-    // Timezone suffix: `Z`, or `±hh:mm` at the very end (the `-` of a date body is
-    // followed by more than `hh:mm`, so the fixed-width tail is unambiguous).
-    let (body, offset) = if let Some(b) = s.strip_suffix('Z') {
-        (b, 0)
-    } else if s.len() >= 6
-        && s.is_char_boundary(s.len() - 6)
-        && matches!(s.as_bytes()[s.len() - 6], b'+' | b'-')
-        && s.as_bytes()[s.len() - 3] == b':'
-    {
-        let (b, tz) = s.split_at(s.len() - 6);
-        let sign = if tz.starts_with('-') { -1 } else { 1 };
-        let oh = field(&tz[1..3], 0..=14)?;
-        let om = field(&tz[4..6], 0..=59)?;
-        (b, sign * (oh * 3600 + om * 60))
+    let (body, zone) = split_time_zone(s);
+    let offset = if zone.len() == 6 {
+        let sign = if zone.starts_with('-') { -1 } else { 1 };
+        let oh = field(&zone[1..3], 0..=14)?;
+        let om = field(&zone[4..6], 0..=59)?;
+        sign * (oh * 3600 + om * 60)
     } else {
-        (s, 0)
+        0
     };
     let (date, time) = match body.split_once('T') {
         Some((d, t)) => (d, Some(t)),
@@ -11730,8 +11766,8 @@ fn double_term(v: f64) -> Term {
 }
 
 /// Render an `f64` result as an N3 numeric literal (integer when whole, else decimal).
-/// A non-finite value renders as `inf` / `-inf` / `NaN`^^xsd:decimal, which `cmp_num`
-/// reads back as ±INF / NaN.
+/// The value is finite: no integer or decimal is infinite, so that a builtin without
+/// doubles that has no finite result matches nothing.
 fn number_term(v: f64) -> Term {
     if number_is_whole(v) {
         // not-a-cut: exact-cast (whole, below 2^53)
@@ -17105,63 +17141,50 @@ mod tests {
         }
     }
 
-    /// GH #6745 follow-up: a functional `math:` builtin whose f64 fallback overflows renders
-    /// its non-finite result through `number_term` as `"inf"` / `"-inf"`^^xsd:decimal (the
-    /// lexical forms are unchanged). The bound-object check and the `math:` comparisons read
-    /// those exact rendered forms as ±INF / NaN, as the pre-promotion `numval` did, both
-    /// against a ground object and on a variable bound to the result.
+    /// A `math:` builtin over integers and decimals has no infinite result: a value that is
+    /// too large to be held, and a negative power of 0, bind nothing and match nothing, not
+    /// even `INF`. Neither `"inf"` nor `"NaN"` is an `xsd:decimal`.
     #[test]
-    fn math_nonfinite_fallback_results_compare_numerically() {
-        // 0.5^-1024 = 2^1024 overflows; (-0.5)^-1025 = -(2^1025) overflows negative;
-        // 0^-1 is +INF; 10^400 overflows the exact tower (a cut) and then f64; nine
-        // factors of 10^38 overflow the exact product (a cut) and then f64.
+    fn math_without_a_finite_decimal_result_matches_nothing() {
+        // 0.5^-1024 = 2^1024 passes the doubles; 10^400 the exact numbers and then the
+        // doubles; nine factors of 10^38 likewise.
         let big = "100000000000000000000000000000000000000";
-        let product = format!("({})", [big; 9].join(" "));
-        let cases: Vec<(String, bool)> = vec![
-            // A ground object.
-            ("(0.5 -1024) math:exponentiation \"INF\"^^xsd:double".into(), true),
-            ("(0.5 -1024) math:exponentiation \"inf\"^^xsd:decimal".into(), true),
-            ("(0.5 -1024) math:exponentiation \"-INF\"^^xsd:double".into(), false),
-            ("(0.5 -1024) math:exponentiation 1".into(), false),
-            ("(-0.5 -1025) math:exponentiation \"-INF\"^^xsd:double".into(), true),
-            ("(-0.5 -1025) math:exponentiation \"INF\"^^xsd:double".into(), false),
-            ("(10 400) math:exponentiation \"INF\"^^xsd:double".into(), true),
-            ("(0 -1) math:exponentiation \"INF\"^^xsd:double".into(), true),
-            (format!("{product} math:product \"INF\"^^xsd:double"), true),
-            // A variable bound to the result, compared afterwards.
-            ("(0.5 -1024) math:exponentiation ?x . ?x math:greaterThan 1".into(), true),
-            ("(0.5 -1024) math:exponentiation ?x . ?x math:lessThan 1".into(), false),
-            ("(0.5 -1024) math:exponentiation ?x . ?x math:equalTo \"INF\"^^xsd:double".into(), true),
-            ("(0.5 -1024) math:exponentiation ?x . ?x math:notLessThan ?x".into(), true),
-            ("(-0.5 -1025) math:exponentiation ?x . ?x math:lessThan -1".into(), true),
-            ("(-0.5 -1025) math:exponentiation ?x . ?x math:equalTo \"-INF\"^^xsd:double".into(), true),
-            ("(10 400) math:exponentiation ?x . ?x math:greaterThan 1".into(), true),
-            ("(0 -1) math:exponentiation ?x . ?x math:greaterThan 1".into(), true),
-            (format!("{product} math:product ?x . ?x math:greaterThan 1"), true),
-            // INF - INF is NaN (a double, since an INF operand is a double): unordered.
-            ("(0.5 -1024) math:exponentiation ?x . (?x ?x) math:difference ?n . ?n math:notEqualTo ?n".into(), true),
-            ("(0.5 -1024) math:exponentiation ?x . (?x ?x) math:difference ?n . ?n math:equalTo ?n".into(), false),
-            // The exact rendered forms read the same as written literals.
-            ("\"inf\"^^xsd:decimal math:greaterThan 1".into(), true),
-            ("\"-inf\"^^xsd:decimal math:lessThan -1".into(), true),
-            ("\"NaN\"^^xsd:decimal math:notEqualTo 1".into(), true),
-            ("\"NaN\"^^xsd:decimal math:equalTo \"NaN\"^^xsd:decimal".into(), false),
+        let product = format!("({}) math:product", [big; 9].join(" "));
+        let calls = [
+            "(0.5 -1024) math:exponentiation",
+            "(-0.5 -1025) math:exponentiation",
+            "(10 400) math:exponentiation",
+            "(0 -1) math:exponentiation",
+            product.as_str(),
         ];
+        let mut premises: Vec<String> = calls
+            .iter()
+            .flat_map(|call| {
+                ["?x", "\"INF\"^^xsd:double", "\"-INF\"^^xsd:double", "\"inf\"^^xsd:decimal", "1"]
+                    .map(|result| format!("{call} {result}"))
+            })
+            .collect();
+        premises.extend(
+            [
+                "\"inf\"^^xsd:decimal math:greaterThan 1",
+                "\"-inf\"^^xsd:decimal math:lessThan -1",
+                "\"NaN\"^^xsd:decimal math:notEqualTo 1",
+            ]
+            .map(String::from),
+        );
         let mut src = String::from(
             "@prefix : <http://ex/> .\n@prefix math: <http://www.w3.org/2000/10/swap/math#> .\n\
-             @prefix xsd: <http://www.w3.org/2001/XMLSchema#> .\n",
+             @prefix xsd: <http://www.w3.org/2001/XMLSchema#> .\n{ 1 math:lessThan 2 } => { :t :fired :control } .\n",
         );
-        for (i, (premise, _)) in cases.iter().enumerate() {
+        for (i, premise) in premises.iter().enumerate() {
             src += &format!("{{ {premise} }} => {{ :t :fired :c{i} }} .\n");
         }
         let (d, s) = closure(&src);
-        let wrong: Vec<_> = (cases.iter().enumerate())
-            .filter(|(i, (_, fires))| {
-                has(&d, &s, "http://ex/t", "http://ex/fired", &format!("http://ex/c{i}")) != *fires
-            })
-            .map(|(_, (premise, fires))| format!("{premise} (expected {fires})"))
-            .collect();
-        assert!(wrong.is_empty(), "{wrong:#?}");
+        assert!(has(&d, &s, "http://ex/t", "http://ex/fired", "http://ex/control"));
+        for (i, premise) in premises.iter().enumerate() {
+            let fired = has(&d, &s, "http://ex/t", "http://ex/fired", &format!("http://ex/c{i}"));
+            assert!(!fired, "{premise}");
+        }
     }
 
     #[test]
