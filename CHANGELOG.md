@@ -420,6 +420,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   spaces, and the page links of a `GET /tpf` response keep its `values` parameter. Before,
   the first was refused and every page after the first was unrestricted.
 
+- **sparq-shacl:** a SHACL-AF rule that can't be read no longer goes missing without a word.
+  `Inference::failures` lists it, and `validate_with_domain` has a diagnostic: for example a rule
+  whose `sh:construct` doesn't parse, or whose `sh:object` is an unknown function. A rule with two
+  queries is ill-formed; before, one of them ran.
+
 - **sparq-fedclient:** a brTPF binding restricts the position its variable has in the
   pattern, whatever the variable is called, and `BrTpfSource::solutions` returns each match
   once. `encode_bindings_text` takes the pattern as its first argument.

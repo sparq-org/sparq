@@ -38,7 +38,7 @@ let shapes = Graph::load_str(r#"
 // The INFERRED triples only (data is not mutated):
 let inf = sparq_shacl::apply_rules(&data, &shapes);   // -> sparq_shacl::Inference
 //   inf.triples : Vec<oxrdf::Triple>   inf.iterations : usize   inf.capped : bool
-//   inf.failures : Vec<PreBindingFailure>   the SPARQL rules left out, see below
+//   inf.failures : Vec<PreBindingFailure>   the rules left out, see below
 // Or get a fresh graph of data ∪ inferred, ready to query/validate:
 let expanded: Graph = sparq_shacl::expand(&data, &shapes);
 
@@ -53,7 +53,9 @@ let closure = validate_with_domain(&data, &shapes, FactDomain::AssertedPlusInfer
 bound in each part of the pattern, such as nested groups, OPTIONAL filters and sub-SELECTs. If
 the pattern is nothing but a sub-SELECT, that must project `$this` for the template to use it.
 A rule whose query has MINUS or SERVICE, or binds `$this` with VALUES or `AS`, does not run and
-is listed in `inf.failures`. `validate_with_domain` adds these to the report's diagnostics.
+is listed in `inf.failures`. So is a rule whose query is no CONSTRUCT or doesn't parse, one
+without a query or all three operands, and one with an operand that is unsupported or
+ill-formed. `validate_with_domain` adds these to the report's diagnostics.
 
 **Node-expression algebra** (operand of `sh:subject`/`sh:predicate`/`sh:object`,
 the `sh:values` value rule, and `sh:expression`): `sh:this` (focus node); a
