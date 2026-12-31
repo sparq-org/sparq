@@ -56,14 +56,14 @@ leaves out counts as not true:
 - If a rule names a party collection (`policy.partyCollections` lists them), a request with a
   party or recipient needs `partyMemberships`, or `evaluate` and `audit` throw. Look up the
   memberships and pass all of them, `[]` if there are none.
-- The document has to declare a collection, with `a odrl:PartyCollection`, for that check to
-  know it. Without the declaration, its IRI reads as a single party. The groups of ODRL itself,
-  such as `odrl:AllConnections`, need none.
+- That check knows the collections that the document declares with `a odrl:PartyCollection` or
+  gives a member with `odrl:partOf` (unless declared an `odrl:AssetCollection`), and the groups
+  of ODRL itself, such as `odrl:AllConnections`. Any other IRI reads as a single party.
 - An absent `taxonomy` pair or asset membership counts as not true, without a warning. Pass
   what applies to the purpose, region and asset of the request.
 
-A policy with rules about part of a graph (`sparq:PatternAsset`) has no answer for the whole
-graph, so `evaluate` and `audit` throw for it too.
+Rules about part of a graph (`sparq:PatternAsset`) have no answer for the whole graph, so
+`evaluate` and `audit` throw for every document that uses the terms for such a target.
 
 ## Explaining and analysing
 
@@ -79,7 +79,7 @@ graph, so `evaluate` and `audit` throw for it too.
   permission and a prohibition that overlap, `certain` or `possible`. If `admissible` is false,
   the policy declares a conflict strategy that cannot be honoured, and allows nothing.
 - `a.contains(b)` answers whether A allows everything B allows: `contains`, `notContained` or
-  `unknown`.
+  `unknown`. It is `unknown` where the documents state different members of their targets.
 
 ## Scope
 

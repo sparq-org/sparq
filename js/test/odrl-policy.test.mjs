@@ -118,6 +118,10 @@ test('a policy that names a party collection asks for the memberships', async ()
   const disclose = { action: 'odrl:read', context: { 'odrl:recipient': 'urn:bob' } };
   assert.throws(() => recipient.evaluate(disclose), /partyMemberships/);
   assert.equal(recipient.evaluate({ ...disclose, partyMemberships: [['urn:bob', 'urn:staff']] }).allow, false);
+
+  // A member makes a collection without a declaration.
+  const lab = await open('<urn:p> odrl:permission [ odrl:action odrl:read ; odrl:assignee <urn:lab> ] . <urn:eve> odrl:partOf <urn:lab> .');
+  assert.deepEqual(lab.partyCollections, ['urn:lab']);
 });
 
 test('asset memberships come from the document and from the request', async () => {
@@ -210,6 +214,11 @@ test('rules, conflicts, containment and the audit describe the policy', async ()
   assert.deepEqual([broad.contains(empty), empty.contains(broad), broad.contains(refused)], ['contains', 'notContained', 'unknown']);
   assert.equal(empty.evaluate(READ).allow, false);
   assert.equal(empty.iri, null);
+
+  // One document says that urn:x is in the set, the other does not.
+  const set = '<urn:p> odrl:permission [ odrl:action odrl:read ; odrl:target <urn:set> ] . <urn:set> a odrl:AssetCollection .';
+  const [without, withX] = [await open(set), await open(`${set} <urn:x> odrl:partOf <urn:set> .`)];
+  assert.deepEqual([without.contains(withX), without.contains(without), withX.contains(withX)], ['unknown', 'contains', 'contains']);
 });
 
 test('a policy that does not parse or is ambiguous is refused, and a freed one is unusable', async () => {

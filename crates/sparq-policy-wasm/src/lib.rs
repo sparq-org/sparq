@@ -87,8 +87,8 @@ impl Policy {
     }
 
     /// The party collections that a rule names, as its assignee or as a recipient: those the
-    /// document declares, and the groups of ODRL itself. A request states all that its party is
-    /// in, or that there are none.
+    /// document declares or gives a member with `odrl:partOf`, and the groups of ODRL itself. A
+    /// request states all that its party is in, or that there are none.
     #[wasm_bindgen(getter, js_name = partyCollections)]
     pub fn party_collections(&self) -> Vec<String> {
         let policy = self.preview.policy();
@@ -97,8 +97,9 @@ impl Policy {
         collections.filter(named).cloned().collect()
     }
 
-    /// Whether the document has a target that is part of a graph (`sparq:PatternAsset`).
-    /// `evaluate` compares IRIs, so its answer about the whole graph ignores such a target.
+    /// Whether the document uses the terms for a target that is part of a graph
+    /// (`sparq:PatternAsset`). `evaluate` compares IRIs, so its answer about the whole graph
+    /// ignores such a target.
     #[wasm_bindgen(getter, js_name = patternAssets)]
     pub fn pattern_assets(&self) -> bool {
         self.pattern_assets
@@ -148,12 +149,18 @@ impl Policy {
         sparq_policy::conflict_admissibility(self.preview.policy()).err()
     }
 
-    /// Does this policy allow everything the other allows?
+    /// Does this policy allow everything the other allows? The comparison compares IRIs, so the
+    /// answer is unknown where the documents say different things about their targets.
     pub fn contains(&self, other: &Policy) -> String {
+        let same = self.asset_memberships == other.asset_memberships;
+        let parts = self.pattern_assets || other.pattern_assets;
         match sparq_policy::contains(self.preview.policy(), other.preview.policy()) {
-            Containment::Contains => "contains",
-            Containment::NotContained => "notContained",
-            Containment::Unknown => "unknown",
+            Containment::Contains if same && !parts => "contains",
+            // Its counterexample is a request without the memberships that `evaluate` adds.
+            Containment::NotContained if same && self.asset_memberships.is_empty() && !parts => {
+                "notContained"
+            }
+            _ => "unknown",
         }
         .into()
     }
@@ -428,6 +435,35 @@ mod tests {
         assert_eq!(empty.contains(&broad), "notContained");
         assert_eq!(broad.contains(&refused), "unknown");
         assert_eq!(broad.conflict_admissibility(), None);
+    }
+
+    #[test]
+    fn containment_is_unknown_where_the_documents_place_assets() {
+        let policy = |target: &str, more: &str| {
+            let doc = format!(
+                "@prefix odrl: <http://www.w3.org/ns/odrl/2/> .
+                <urn:p> odrl:permission [ odrl:action odrl:read ; odrl:target <{target}> ] . {more}"
+            );
+            parse(&doc, "turtle").unwrap()
+        };
+        let member = "<urn:set> a odrl:AssetCollection . <urn:x> odrl:partOf <urn:set> .";
+        let (set, with_x) = (policy("urn:set", ""), policy("urn:set", member));
+        let read_x = || {
+            let mut request = Request::new("http://www.w3.org/ns/odrl/2/read");
+            request.on("urn:x");
+            request
+        };
+        // Only the second one allows `urn:x`.
+        assert!(!set.evaluate(&read_x()).allow && with_x.evaluate(&read_x()).allow);
+        assert_eq!(set.contains(&with_x), "unknown");
+        assert_eq!(with_x.contains(&policy("urn:x", "")), "unknown");
+        assert_eq!(with_x.contains(&policy("urn:set", member)), "contains");
+        assert_eq!(set.contains(&policy("urn:x", "")), "notContained");
+        let part = |of: &str| {
+            let source = format!("<urn:part> <{PATTERN_PROFILE}sourceGraph> <{of}> .");
+            policy("urn:part", &source)
+        };
+        assert_eq!(part("urn:a").contains(&part("urn:b")), "unknown");
     }
 
     #[test]

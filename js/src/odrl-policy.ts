@@ -211,9 +211,9 @@ export class OdrlPolicy {
   /** The permissions, then the prohibitions. */
   readonly rules: readonly OdrlRule[];
   /**
-   * The party collections that a rule names: those the document declares, and the groups of
-   * ODRL itself, such as `odrl:AllConnections`. A collection that the document does not declare
-   * with `a odrl:PartyCollection` reads as a single party.
+   * The party collections that a rule names: those the document declares with
+   * `a odrl:PartyCollection` or gives a member with `odrl:partOf`, and the groups of ODRL
+   * itself, such as `odrl:AllConnections`. Any other collection reads as a single party.
    */
   readonly partyCollections: readonly string[];
 
@@ -233,8 +233,8 @@ export class OdrlPolicy {
 
   /**
    * Decides `request`. Throws on a malformed request, on one that says nothing about
-   * {@link OdrlRequest.partyMemberships} where that matters, and for a policy with rules about
-   * part of a graph (`sparq:PatternAsset`), which has no answer for the whole graph.
+   * {@link OdrlRequest.partyMemberships} where that matters, and for a document that uses the
+   * terms for part of a graph (`sparq:PatternAsset`), which has no answer for the whole graph.
    */
   evaluate(request: OdrlRequest): OdrlDecision {
     return this.#with(request, (policy, req) => {
@@ -264,7 +264,10 @@ export class OdrlPolicy {
     };
   }
 
-  /** Whether this policy allows every request that `other` allows. */
+  /**
+   * Whether this policy allows every request that `other` allows. Unknown also where the two
+   * documents state different members of their targets, or use the terms for part of a graph.
+   */
   contains(other: OdrlPolicy): 'contains' | 'notContained' | 'unknown' {
     return this.#live().contains(other.#live()) as 'contains' | 'notContained' | 'unknown';
   }
