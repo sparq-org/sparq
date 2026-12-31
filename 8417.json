@@ -1,0 +1,14 @@
+{
+ "pr": 8417,
+ "sha": "423da0800a4407f13c991922c9a1050a70a50b79",
+ "title": "fix(bench): compare the answers of sparq and Oxigraph by value",
+ "message": "",
+ "thread": "cmsg_01SxfworQBfyevnJT75QXMSG3rdtuAK47n6BjZdeiKgfBc",
+ "joined": "2026-12-31T05:38:07.762583+00:00",
+ "hold_from": "2026-12-31T05:38:07.762583+00:00",
+ "reruns": 0,
+ "built_with": "",
+ "fixes_main": "",
+ "note": "",
+ "side_check_ok": ""
+}
