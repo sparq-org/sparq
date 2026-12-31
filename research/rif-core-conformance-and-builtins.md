@@ -7,6 +7,12 @@
 > workstream into six disjoint child beads the fleet implements. Everything below is
 > **designed-only** unless explicitly marked BUILT.
 
+> **State since #2899.** The importer, the W3C arm and the builtins exist. So do positional
+> atoms of any arity, calls inside terms, `rif:local` constants, conditions in any order and
+> equality by value for every datatype. The conclusion matching of §4 is gone:
+> `rif::Document::entails` decides a conclusion, and `rif_xml::import_condition` reads it.
+> `Import` of RDF graphs and of documents with imports is what RIF-Core still lacks here.
+
 ## 1. Ground truth — what is actually BUILT (verified against `origin/main`)
 
 The epic said "there is no RIF conformance-suite arm today". That is **half right**:

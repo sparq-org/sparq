@@ -3,7 +3,7 @@
 use super::strings::{self, Part};
 use super::temporal::{order, Duration, Kind, Moment, Span};
 use super::value::{canonical, same, whole, Value};
-use super::{defined, exact, Builtin, Datatype, Miss, Output, Step};
+use super::{defined, exact, Builtin, Datatype, Miss, Output, Step, LOCAL};
 use crate::n3::bounded::{string_term_bytes, term_bytes, TERM_NODE_BYTES};
 use crate::n3::Term;
 use sparq_substrate::numeric::{Dec, Num};
@@ -256,7 +256,7 @@ fn predicate(op: Builtin, args: &[Term], host: &impl Host) -> Step<bool> {
         Builtin::IsLiteral(d) => Value::read(&args[0])?.is_some_and(|v| v.is_a(d)),
         Builtin::IsLiteralNot(d) => Value::read(&args[0])?.is_some_and(|v| !v.is_a(d)),
         Builtin::IriString => match &args[0] {
-            Term::Iri(iri) => iri == text(&args[1])?,
+            Term::Iri(iri) if !iri.starts_with(LOCAL) => iri == text(&args[1])?,
             _ => return Err(Miss::Undefined),
         },
         Builtin::StringContains => {

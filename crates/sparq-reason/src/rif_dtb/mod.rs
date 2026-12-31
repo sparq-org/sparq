@@ -38,6 +38,9 @@ use crate::n3::Term;
 pub(crate) const FUNC: &str = "http://www.w3.org/2007/rif-builtin-function#";
 /// The namespace of the RIF predicates.
 pub(crate) const PRED: &str = "http://www.w3.org/2007/rif-builtin-predicate#";
+/// The start of the IRIs that stand for the `rif:local` constants of a RIF document. Such a
+/// constant is no IRI there.
+pub(crate) const LOCAL: &str = "urn:sparq:rif:local:";
 const XSD: &str = "http://www.w3.org/2001/XMLSchema#";
 const RDF: &str = "http://www.w3.org/1999/02/22-rdf-syntax-ns#";
 

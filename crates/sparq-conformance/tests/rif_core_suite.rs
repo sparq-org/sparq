@@ -47,8 +47,8 @@
 //! battery below makes — the `RIF-Core expressivity assertions N (floor F)` line
 //! the runner prints. It may only RISE (the standard ratchet rule), and a drop is
 //! a RIF-Core front-end regression. The larger RIF surface (RIF-BLD function
-//! symbols, RIF-PRD actions, disjunction, aggregation, the SPARQL-RIF entailment
-//! regime, the RIF/XML presentation-syntax importer) is documented in
+//! symbols, RIF-PRD actions, aggregation, the SPARQL-RIF entailment regime) is
+//! documented in
 //! `OUT_OF_SCOPE` / `sparq_reason::rif::UNIMPLEMENTED` and asserted
 //! genuinely-rejected/absent — never inflated into a pass.
 //!
@@ -76,7 +76,7 @@ fn rif_core_suite_skipped_without_feature() {
 #[cfg(feature = "rif-core")]
 mod gated {
     use sparq_core::dict::{Dict, Id};
-    use sparq_reason::rif::{Atom, Builtin, Document, RifError, Rule, Term};
+    use sparq_reason::rif::{Atom, Builtin, Condition, Document, RifError, Rule, Term};
 
     /// The RIF-Core expressivity assertion floor (the RATCHET). The ACTUAL measured
     /// count of expressivity assertions the battery makes (printed as `RIF-Core
@@ -106,7 +106,9 @@ mod gated {
     // numerics validate, value-equal numerics FIRE through the closure, value-unequal
     // numerics are vacuous, non-numeric pairs still fail closed) as the NUMERIC half of
     // the value-space deferral landed on the sq-v5evr comparator.
-    pub const RIF_CORE_FLOOR: usize = 76;
+    // #2899 — raised 76 → 102: relations, nested calls, conditions in any order, local
+    // constants, entailed conditions, and equality of constants of every datatype.
+    pub const RIF_CORE_FLOOR: usize = 102;
 
     /// RIF surface DOCUMENTED out-of-scope for this front-end (the honest move: a
     /// floor reflecting reality + a recorded gap, never a faked pass). Mirrors
@@ -116,10 +118,8 @@ mod gated {
         "negation-as-failure (Naf) — RIF-Core is monotone; NAF is excluded by design",
         "RIF-BLD strong negation / uninterpreted function symbols",
         "RIF-PRD production actions (Assert/Retract/Modify) + conflict resolution",
-        "disjunction (Or) in rule bodies",
         "aggregation over a group",
         "the SPARQL RIF Core Entailment Regime (sparql11/entailment rif01..rif06)",
-        "the RIF/XML presentation-syntax importer",
     ];
 
     // ---------------------------------------------------------------- helpers
@@ -201,6 +201,9 @@ mod gated {
         list_builtins(&mut tally);
         new_builtins(&mut tally); // sq-pbz04.5.2
         equal_atom_audit(&mut tally); // sq-pbz04.5.4
+        relations(&mut tally); // #2899
+        calls_in_terms(&mut tally); // #2899
+        entailed_conditions(&mut tally); // #2899
         monotonicity(&mut tally);
         safety_rejections(&mut tally);
         canonical_uncle(&mut tally);
@@ -1290,12 +1293,32 @@ mod gated {
                 "1 = 2 is value-space FALSE, so the rule derives nothing (vacuous)",
             );
         }
-        // (3c) The still-DEFERRED half: a non-numeric literal pair (pred:boolean-equal)
-        // is not decidable by the numeric tower and stays fail-closed.
-        let d3c = ground_equal_doc(lit("true", "boolean"), lit("1", "boolean"));
+        // (3c) Constants of the other datatypes are equal when they have one value (#2899).
+        // Exact numbers and doubles have separate values, and distinct IRIs are not equal.
+        for (l, r, equal) in [
+            (lit("true", "boolean"), lit("1", "boolean"), true),
+            (lit("true", "boolean"), lit("false", "boolean"), false),
+            (lit("2020-01-01T24:00:00Z", "dateTime"), lit("2020-01-02T00:00:00Z", "dateTime"), true),
+            // One instant, but the time zone is part of the value.
+            (lit("2020-01-01T00:00:00Z", "dateTime"), lit("2020-01-01T01:00:00+01:00", "dateTime"), false),
+            (lit("a", "string"), lit("b", "string"), false),
+            (lit("1", "integer"), lit("1.0E0", "double"), false),
+            (iri("a"), iri("b"), false),
+        ] {
+            let d = ground_equal_doc(l.clone(), r.clone());
+            let mut dict = Dict::new();
+            let c = d.closure(&mut dict).expect("closure succeeds");
+            t.eq(
+                has(&dict, &c, &ns("a"), RDF_TYPE, &ns("C")),
+                equal,
+                &format!("the rule with {l:?} = {r:?} fires only if they have one value"),
+            );
+        }
+        // (3d) A literal without a value fails closed.
+        let d3d = ground_equal_doc(lit("maybe", "boolean"), lit("1", "boolean"));
         t.ok(
-            matches!(d3c.validate(), Err(RifError::DistinctGroundEqual { .. })),
-            "non-numeric distinct ground constants fail closed (pred:boolean-equal, sq-anyad)",
+            matches!(d3d.validate(), Err(RifError::DistinctGroundEqual { .. })),
+            "an equality with an ill-typed literal fails closed",
         );
 
         // --- 4. Variable / mixed body Equal via COMPILE-TIME substitution (sq-26vwp) ---
@@ -1517,10 +1540,129 @@ mod gated {
                 },
             ],
         ));
+        let mut dict9 = Dict::new();
+        let c9 = d9.closure(&mut dict9).expect("closure succeeds");
         t.ok(
-            matches!(d9.validate(), Err(RifError::DistinctGroundEqual { .. })),
-            "substitution-created distinct ground (a=b) fails closed (re-checked to fixpoint)",
+            !has(&dict9, &c9, &ns("s"), RDF_TYPE, &ns("C")),
+            "substitution-created a=b is false (re-checked to fixpoint), so nothing follows",
         );
+    }
+
+    /// `name(args…)`.
+    fn relation(name: &str, args: Vec<Term>) -> Atom {
+        Atom::Relation {
+            name: iri(name),
+            args,
+        }
+    }
+    fn holds(d: &Document, all: Vec<Atom>) -> Option<bool> {
+        d.entails(&Condition { any: vec![all] }).expect("a safe condition")
+    }
+
+    /// Positional atoms of any arity, apart from frames and from other arities. #2899
+    fn relations(t: &mut Tally) {
+        let args = [iri("a"), iri("b"), iri("c"), iri("d")];
+        for arity in 0..=args.len() {
+            // q(?0 ?1 …) :- p(?0 ?1 …) over the fact p(a b …).
+            let vars = |n: usize| (0..n).map(|i| var(&i.to_string())).collect::<Vec<_>>();
+            let mut d = Document::new();
+            d.push(Rule::fact(relation("p", args[..arity].to_vec())));
+            d.push(Rule::implies(
+                vec![relation("q", vars(arity))],
+                vec![relation("p", vars(arity))],
+            ));
+            t.eq(
+                holds(&d, vec![relation("q", args[..arity].to_vec())]),
+                Some(true),
+                &format!("a relation with {arity} arguments passes them on"),
+            );
+            t.eq(
+                holds(&d, vec![relation("p", vars(arity + 1))]),
+                Some(false),
+                &format!("p with {arity} arguments says nothing about p with one more"),
+            );
+        }
+        let mut d = Document::new();
+        d.push(Rule::fact(relation("p", vec![iri("a"), iri("b")])));
+        let frame = Atom::Frame {
+            obj: iri("a"),
+            pred: iri("p"),
+            val: iri("b"),
+        };
+        t.eq(holds(&d, vec![frame]), Some(false), "p(a b) is not the frame a[p->b]");
+    }
+
+    /// Functions inside terms, and conditions written before what binds them. #2899
+    fn calls_in_terms(t: &mut Tally) {
+        let plus = |a: Term, b: Term| Term::External {
+            op: Builtin::NumericAdd,
+            args: vec![a, b],
+        };
+        // next(?x (?x+1)) :- ?x+1 < 4 , n(?x)
+        let mut d = Document::new();
+        d.push(Rule::fact(relation("n", vec![Term::int(1)])));
+        d.push(Rule::fact(relation("n", vec![Term::int(3)])));
+        d.push(Rule::implies(
+            vec![relation("next", vec![var("x"), plus(var("x"), Term::int(1))])],
+            vec![
+                Atom::Builtin {
+                    op: Builtin::NumericLessThan,
+                    args: vec![plus(var("x"), Term::int(1)), Term::int(4)],
+                },
+                relation("n", vec![var("x")]),
+            ],
+        ));
+        let next = |a: i64, b: i64| vec![relation("next", vec![Term::int(a), Term::int(b)])];
+        t.eq(holds(&d, next(1, 2)), Some(true), "the value of a call in a conclusion");
+        t.eq(holds(&d, next(3, 4)), Some(false), "a call in an argument of a predicate");
+        let nested = plus(plus(Term::int(1), Term::int(2)), Term::int(3));
+        t.eq(
+            holds(&d, vec![Atom::Equal { left: nested, right: Term::int(6) }]),
+            Some(true),
+            "a call in a call",
+        );
+        // A predicate has no value.
+        let mut d = Document::new();
+        d.push(Rule::fact(relation(
+            "n",
+            vec![Term::External {
+                op: Builtin::NumericLessThan,
+                args: vec![Term::int(1), Term::int(2)],
+            }],
+        )));
+        t.ok(
+            matches!(d.validate(), Err(RifError::PredicateAsTerm { .. })),
+            "a predicate as a term is rejected",
+        );
+    }
+
+    /// What `Document::entails` answers. #2899
+    fn entailed_conditions(t: &mut Tally) {
+        let mut d = Document::new();
+        d.push(Rule::fact(relation("p", vec![iri("a"), Term::int(1)])));
+        d.push(Rule::fact(relation("p", vec![Term::local("b"), Term::int(2)])));
+        let p = |s: Term, o: Term| vec![relation("p", vec![s, o])];
+        t.eq(holds(&d, p(var("x"), Term::int(2))), Some(true), "a variable stands for any value");
+        t.eq(holds(&d, p(iri("a"), Term::int(2))), Some(false), "no fact says so");
+        t.eq(
+            holds(&d, p(Term::local("b"), Term::int(2))),
+            Some(false),
+            "a local constant of the condition is not that of the document",
+        );
+        let any = Condition {
+            any: vec![p(iri("a"), Term::int(2)), p(iri("a"), Term::int(1))],
+        };
+        t.eq(d.entails(&any), Ok(Some(true)), "one part of a disjunction is enough");
+        t.eq(d.entails(&Condition::default()), Ok(Some(false)), "the empty disjunction is false");
+        // RIF leaves the value of 1 div 0 open, so it is not known whether u(a) holds.
+        d.push(Rule::implies(
+            vec![relation("u", vec![iri("a")])],
+            vec![Atom::Builtin {
+                op: Builtin::NumericDivide,
+                args: vec![Term::int(1), Term::int(0), var("v")],
+            }],
+        ));
+        t.eq(holds(&d, vec![relation("u", vec![iri("a")])]), None, "an open value decides nothing");
     }
 
     /// MONOTONICITY — the load-bearing invariant: adding a fact only ADDS

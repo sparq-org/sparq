@@ -1,0 +1,20 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- Written for sparq, not a W3C file. Both fit. -->
+<And xmlns="http://www.w3.org/2007/rif#">
+  <formula>
+    <Atom>
+      <op><Const type="http://www.w3.org/2007/rif#iri">http://example.org/fits</Const></op>
+      <args ordered="yes">
+        <Const type="http://www.w3.org/2007/rif#iri">http://example.org/big</Const>
+      </args>
+    </Atom>
+  </formula>
+  <formula>
+    <Atom>
+      <op><Const type="http://www.w3.org/2007/rif#iri">http://example.org/fits</Const></op>
+      <args ordered="yes">
+        <Const type="http://www.w3.org/2007/rif#iri">http://example.org/small</Const>
+      </args>
+    </Atom>
+  </formula>
+</And>

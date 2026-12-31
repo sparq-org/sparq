@@ -648,7 +648,7 @@
       "floor_basis": "pass",
       "is_extension": false,
       "label": "W3C RIF WG Core test suite",
-      "note": "the W3C RIF WG test cases (Core dialect, pinned Core_v1.22 archive) driven end-to-end through the real RIF/XML import -> validate -> closure -> conclusion oracle; an HONEST-denominator standards lane (the printed skip taxonomy is the honesty), NET-vacuity-guarded, floor = the MEASURED pass count (5 at the sq-jsgyn multi-slot-frame importer, rise-ready)",
+      "note": "the W3C RIF WG test cases (Core dialect, pinned Core_v1.22 archive) driven end-to-end through the real RIF/XML import -> validate -> Document::entails; an HONEST-denominator standards lane (the printed skip taxonomy is the honesty), NET-vacuity-guarded, floor = the MEASURED pass count (5 at the sq-jsgyn multi-slot-frame importer, rise-ready)",
       "ratchet_floor": 5,
       "runner": {
         "crate": "sparq-conformance",
@@ -758,8 +758,8 @@
       "floor_basis": "expressivity assertions (sparq EXTENSION over the RIF-Core subset, NOT the normative W3C SPARQL-RIF conformance suite)",
       "is_extension": true,
       "label": "RIF-Core expressivity (monotone Horn subset)",
-      "note": "EXTENSION ratchet — sparq's own faithful expressivity battery over the RIF-CORE (monotone Horn) subset implemented by sparq-reason's rif:: front-end (frame/membership/subclass/equality, recursion, numeric/string/list builtins with range-restriction safety, monotonicity, the canonical rif01 uncle rule); the normative SPARQL-RIF Core Entailment Regime + full RIF-BLD/PRD are documented out-of-scope, asserted genuinely-rejected, never faked as passes",
-      "ratchet_floor": 76,
+      "note": "EXTENSION ratchet — sparq's own faithful expressivity battery over the RIF-CORE (monotone Horn) subset implemented by sparq-reason's rif:: front-end (frame/membership/subclass/relation/equality, recursion, numeric/string/list builtins with range-restriction safety, monotonicity, entailed conditions, the canonical rif01 uncle rule); the normative SPARQL-RIF Core Entailment Regime + full RIF-BLD/PRD are documented out-of-scope, asserted genuinely-rejected, never faked as passes",
+      "ratchet_floor": 102,
       "runner": {
         "crate": "sparq-conformance",
         "feature": "rif-core",

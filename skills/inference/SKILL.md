@@ -476,7 +476,7 @@ by term value across dictionaries, allowing fresh blank labels for list cells.
 
 ```rust
 # #[cfg(feature = "rif-core")] {
-use sparq_reason::rif::{Atom, Builtin, Document, Rule, Term};
+use sparq_reason::rif::{Atom, Builtin, Condition, Document, Rule, Term};
 use sparq_core::dict::Dict;
 // uncle(?n,?u) :- parent(?n,?p) , brother(?p,?u)   — the canonical RIF Core rule (W3C rif01).
 let mut doc = Document::new();
@@ -489,54 +489,36 @@ doc.push(Rule::implies(
 ));
 let mut dict = Dict::new();
 let _entailed: Vec<[sparq_core::dict::Id;3]> = doc.closure(&mut dict)?;  // monotone forward-chaining closure
+// Does Emeka have an uncle?  Exists ?u ( uncle(Emeka ?u) )
+let uncle = Atom::Frame { obj: Term::Iri("ex:Emeka".into()), pred: Term::Iri("ex:uncle".into()), val: Term::Var("u".into()) };
+assert_eq!(doc.entails(&Condition { any: vec![vec![uncle]] })?, Some(true));
 # }
 # Ok::<(), Box<dyn std::error::Error>>(())
 ```
 
-- **Atoms.** `Frame { obj, pred, val }` (`o[p->v]` → triple), `Member { obj, class }` (`o # c` → `rdf:type`), `Subclass { sub, sup }` (`c1 ## c2` → `rdfs:subClassOf`), `Equal { left, right }` (body-only; see Equal-atom semantics below), and `Builtin { op, args }` (body-only).
-- **Equal-atom semantics (sq-pbz04.5.4 + sq-26vwp — RIF-Core fidelity; body Equal resolved at compile time, NEVER as an `owl:sameAs` triple):**
-  1. **Equal in a rule head is REJECTED** — `validate()` returns `RifError::EqualInConclusion`. This is the RIF-Core syntactic restriction (unlike RIF-BLD, Core does not permit equality in conclusions).
-  2. **`t = t` (identical after substitution) is eliminated** — `Equal { left: Term::Iri("x"), right: Term::Iri("x") }` (or `?n=?n`) is trivially true and dropped. It contributes NO bindings for range-restriction — if a head variable is SOLELY bound by a `?x=?x` atom, `validate()` rejects the rule with `UnboundHeadVar` (unifying a variable with itself binds nothing).
-  3. **`?x = t` (one side a variable) is SUBSTITUTED** — `t` replaces `?x` throughout head+body at validate/lower time, so `?x` becomes **bound-by-substitution** (`?x # C :- ?x = <a>` collapses to the fact `<a> # C`). **`?x = ?y` (two distinct variables) is UNIFIED** — one name is renamed to the other everywhere, so the join requires the SAME node: same-node reflexivity fires *without* any `owl:sameAs` assertion (fixes V2), and an asserted `owl:sameAs` between DISTINCT nodes never over-derives the equality (fixes V1). Substitution runs to a fixpoint, so chained `?x=?y, ?y=t` collapse both to `t`.
-  4. **Distinct GROUND constants — the NUMERIC half is DECIDED (sq-anyad), the rest fail closed.** When BOTH sides are well-formed numeric literals, the atom is decided by the shared substrate comparator `Num::cmp_relational` (sq-v5evr / #1646), across the XSD numeric tiers: value-EQUAL (`"1"^^xsd:integer = "1.0"^^xsd:decimal`) is eliminated like `t = t` so the rule fires, and value-UNEQUAL (`1 = 2`) makes the body unsatisfiable so the rule is **vacuous** — it validates, and derives nothing. The tower is exact only within an `i128` mantissa, so a well-formed `xsd:integer`/`xsd:decimal` beyond that range is classified out of it — such a pair is still DECIDED, not deferred: when both sides are exact-tier lexicals they are compared EXACTLY by `cmp_plain_decimal` string arithmetic (arbitrary precision, no `f64` promotion), so the same >`i128` value written with and without a leading `+` is equal and a pair differing by one below an f64 ulp is unequal. Everything else still returns `RifError::DistinctGroundEqual { left, right }`: the **non-numeric literal-equality half** (`pred:boolean-equal`, `pred:literal-not-identical` over strings/booleans/dates), an IRI or `List` operand (including a distinct ground *created* by substitution, e.g. `?x=<a>, ?y=<b>, ?x=?y`), an ill-formed numeric lexical — including one outside the value space of its declared **derived integer datatype**, so `"-1"^^xsd:positiveInteger` and `"128"^^xsd:byte` are refused rather than decided (the sign/bounds facets are checked at arbitrary precision, ahead of both the tower and the exact-lexical path) — a `NaN` operand (a comparator type error, not a verdict), and an out-of-tower exact-tier value paired with an `xsd:float`/`xsd:double` operand (which would need the float's exact decimal expansion). That half stays deferred — the front-end refuses rather than answering incorrectly. Vacuity never excuses an unsafe rule: range-restriction is checked even for an unsatisfiable body. No body `Equal` atom ever reaches N3 lowering — a stray one fails closed, never emits `owl:sameAs`.
+- **Atoms.** `Frame { obj, pred, val }` (`o[p->v]` → triple), `Member { obj, class }` (`o # c` → `rdf:type`), `Subclass { sub, sup }` (`c1 ## c2` → `rdfs:subClassOf`), `Relation { name, args }` (`p(a b …)` with any number of arguments), and in bodies `Equal { left, right }` and `Builtin { op, args }`.
+- **A relation is not a frame.** RIF keeps `p(a b)` apart from `a[p->b]`, so the closure holds it under the predicate `rif::relation_iri(&name, arity)`, `urn:sparq:rif:relation:2:p` here. The documentation of `relation_iri` has the form for each number of arguments. Documents can't use IRIs under `urn:sparq:rif:` (`RifError::ReservedIri`).
+- **Terms.** `Term::External { op, args }` is the value of a function inside a term, in the head too. `Term::local(name)` is a `rif:local` constant, which no other document or condition knows.
+- **Does a condition follow?** `Document::entails(&Condition)` answers `Some(true)`, `Some(false)`, or `None` when it is not known: a limit was reached, a comparison or regular expression could not be decided, or a function had no value for some arguments, which RIF leaves open. A `Condition` is a disjunction of conjunctions, and its variables stand for any value.
+- **Equality** is solved before evaluation, never read from `owl:sameAs` triples. `?x = t` puts `t` in place of `?x` everywhere, and `?x = ?x` binds nothing. Constants are equal when they have one value: `1 = 1.0` holds, `1 = 1.0E0` doesn't (their datatypes have separate values), and two IRIs are never equal. An equality that never holds leaves a rule without conclusions, but the rule must still be safe. A literal without a known value, such as `"-1"^^xsd:positiveInteger`, is refused with `DistinctGroundEqual`, and an equality in a head with `EqualInConclusion`.
 - **Builtins (`rif::Builtin`, the same type as `rif_dtb::Builtin`).** All functions and predicates of [RIF-DTB](https://www.w3.org/TR/rif-dtb/): numbers, booleans, strings with XPath regular expressions, dates, times and durations, `rdf:PlainLiteral`, lists, `pred:iri-string`, `pred:literal-not-identical`, the guards `IsLiteral(Datatype)` / `IsLiteralNot(Datatype)` and the casts `Cast(Datatype)`. `Builtin::from_iri` and `iri` convert to and from the standard's names, `inputs()` gives the least and the greatest number of inputs, and `is_filter()` distinguishes a predicate (all args inputs) from a function (last arg = computed output). Arguments are typed: a string is not a number. A call outside a builtin's domain (`"a" + 1`, a division by zero, a list position past the end, a missing timezone where one is needed) has no value, so the rule does not fire. A literal is lowered to the one term of its value (`"01"^^xsd:byte` and `1.0` become `1`), so results join with facts by value and the closure holds those terms.
-- **Builtin SAFETY / range-restriction (enforced).** The checks shared by `Document::validate()`, `to_n3_source` and `closure` **reject** an unsafe rule with a `RifError` rather than letting the chainer loop or over-derive: a head variable not bound by a positive body atom (`UnboundHeadVar`), a builtin *input* not range-restricted (`UnboundBuiltinInput`), a builtin in a head (`BuiltinInHead`), wrong arity (`BadBuiltinArity`), Equal in a head (`EqualInConclusion`), or distinct ground constants in a body Equal that numeric value-space equality cannot decide (`DistinctGroundEqual`).
+- **Safety (enforced).** `validate()`, `to_n3_source`, `closure` and `entails` reject an unsafe rule with a `RifError`. The conditions of a body can stand in any order: a call waits until its inputs are bound. Refused are a head variable that nothing binds (`UnboundHeadVar`), a variable that stands in equalities only (`UnboundBodyVar`), an input that nothing binds (`UnboundBuiltinInput`), a builtin as a head atom (`BuiltinInHead`), a predicate as a term (`PredicateAsTerm`) and a wrong number of arguments (`BadBuiltinArity`).
 - **MONOTONE — NAF is EXCLUDED by design.** RIF-Core is monotone Horn; negation-as-failure / RIF-PRD actions / aggregation are **not in the dialect** and are not representable in the `Atom` model. Adding facts only ever *adds* conclusions. Larger-RIF surface (RIF-BLD function symbols, the SPARQL-RIF Core Entailment Regime) is documented out-of-scope in `rif::UNIMPLEMENTED` — tracked, never faked. The expressivity ratchet is `sparq-conformance`'s `rif_core_suite` (opt-in `rif-core` feature; `RIF_CORE_FLOOR`, a sparq-EXTENSION row in the central scoreboard).
-- **RIF/XML importer** (`rif-xml` feature, `rif_xml::import()` / `rif_xml::import_with_closure()`): parses the W3C RIF-Core XML
-  presentation syntax into a `rif::Document`. Applies three sound desugarings at import: body
-  `Or` → rule-splitting (Lloyd-Topor, one rule per disjunct); body `Exists` → existential
-  vars become ordinary body vars (range-restriction validated by `Document::validate`);
-  multi-slot `Frame` → per-slot conjunction (see below, sq-jsgyn). Fail-closed:
-  `Import` directives, non-Core elements, unknown `External` IRIs, named-argument uniterms,
-  and malformed XML each produce a named `ImportError` variant; any element whose resolved
-  namespace is not RIF (#3360; checked per element, so a descendant `xmlns="…"` or a rebound
-  prefix cannot leave RIF, and prefixed attributes are ignored) and element nesting deeper than 256 levels (#3359, stack-overflow guard) are
-  refused as `MalformedXml`. Evaluate the resulting document with `Document::closure`.
-  **Positional predicate atoms** (`<Atom><op>P</op><args>…</args></Atom>`, sq-n7y15): the dominant
-  form in real W3C RIF Core test files. Arity-1 maps to `Atom::Member` (membership `a # C`),
-  arity-2 maps to `Atom::Frame` (frame atom `a[P → b]`). Arity-0 and arity-3+ are rejected
-  fail-closed (`ImportError::UnrecognizedElement`) — no sound mapping exists in the Core model.
-  **Multi-slot Frame desugaring** (`obj[p1->v1 p2->v2 …]`, sq-jsgyn): a `<Frame>` with N `<slot>`
-  children desugars into N `Atom::Frame` atoms — one per `(pi, vi)` pair, sharing the same `obj`.
-  Under RIF-Core §2.3 a multi-slot frame is the conjunction of per-slot frames; in body position
-  this becomes a body `And`, in head position N head atoms are added, and as a bare fact N
-  `Rule::fact` entries are produced. Fail-closed: zero slots → `MalformedXml`; named-arg slot →
-  `NamedArgUniterm`; duplicate `<object>` → `MalformedXml`. `<slot>` is multi-cardinality;
-  `<object>` remains single-cardinality.
-  **Imports-closure consistency check** (`import_with_closure(xml_bytes, resolver)`, sq-wbql1):
-  unlike `import()` which blanket-refuses any `<Import>` directive, `import_with_closure` accepts
-  a caller-supplied `resolver: impl Fn(&str) -> Option<Vec<u8>>` and performs a GENUINE consistency
-  check: (1) profile-checks the `<Import>` `profile` attribute — a non-Core profile IRI (BLD, PRD,
-  OWL-Direct, …) → `ImportError::InconsistentImport` (a NON-VACUOUS detection, distinct from a
-  blanket refusal); (2) if the resolver returns bytes for the import location, the imported document
-  is parsed as RIF-Core and its rules are merged; the combined rule set is then validated — a
-  validation failure → `ImportError::InconsistentImport`; (3) if the resolver returns `None`, the
-  import is still rejected fail-closed with `ImportError::ImportDirective`. The fail-closed
-  invariant: an inconsistent/unresolvable/incompatible import is ALWAYS rejected; a consistent
-  import (resolvable, Core-compatible profile, combined rules pass `validate()`) is accepted and
-  the merged `Document` returned. The W3C RIF ImportRejectionTests target profile-mismatch
-  invalidity; with a file-system resolver wired to the fetched `Core_v1.22` archive, tests using
-  non-Core `profile` attributes graduate from `skip:imports` to `Outcome::Pass`.
+- **RIF/XML importer** (`rif-xml` feature): `rif_xml::import` reads the W3C XML syntax of RIF-Core into a
+  `rif::Document`, and `rif_xml::import_condition` reads one condition, such as the conclusion of a W3C test,
+  into a `rif::Condition`.
+  - A disjunction in a body becomes one rule for each part, a frame with several slots one atom for each,
+    and the variables of an `<Exists>` get names of their own.
+  - Annotations (`<id>`, `<meta>`) are checked and dropped.
+  - Everything else is refused with a named `ImportError`: a variable that nothing declares
+    (`UndeclaredVariable`), a constant that names a predicate and is an individual too (`TwoContexts`),
+    elements outside RIF-Core, unknown `<External>` functions, arguments with names, and elements in another
+    place than the schema allows. Malformed XML, elements in another namespace (#3360) and nesting deeper than
+    256 levels (#3359) are `MalformedXml`.
+  - `import` refuses every `<Import>` directive (`ImportDirective`). `import_with_closure(xml, resolver)` asks
+    `resolver: impl Fn(&str) -> Option<Vec<u8>>` for the document at each location, which has to be RIF-Core
+    without imports of its own, and adds its rules with their local constants renamed apart. A profile other
+    than RIF-Core is an `InconsistentImport`.
 
 ## Stratified Datalog rules (opt-in `datalog` feature, `sparq_reason::datalog`)
 

@@ -56,8 +56,8 @@ let g = Graph::from_parts(dict, triples);
   `reason_n3_pass_all` for closure plus rules. See the [inference guide](../../skills/inference/SKILL.md)
   for containment, proof trees and `ClosureLimits`.
 - **[RIF-Core](https://www.w3.org/TR/rif-core/)** (opt-in `rif-core`) — `rif::Document::closure`
-  validates range restriction and runs Horn rules on the shared id-level rules kernel, with
-  body equality by substitution and numeric value comparison and lists as terms.
+  checks that rules are safe and runs them on the shared id-level rules kernel, with relations of
+  any arity, function calls in terms, equality by value and lists. `entails` answers a condition.
 - **[RIF-DTB](https://www.w3.org/TR/rif-dtb/) builtins** (opt-in `rif-builtins`, part of `rif-core`)
   — its functions, predicates, guards and casts in RIF and as N3 predicates. See `rif_dtb`.
 - **Incremental maintenance** — `MaterializedGraph` (and `MaterializedN3Graph` for stratified
@@ -82,10 +82,9 @@ let g = Graph::from_parts(dict, triples);
   deliberate, non-normative extension; plain `Profile::OwlRl` closures are unchanged.
 - **Proof trees** (`explain` feature) — `why(triple)` returns which rule fired from which
   premises, recursively down to asserted facts (a flat, ZK-witness-friendly shape). **Rule costs** (`profile` feature) — `materialize_profiled` reports the time, conclusions and new facts of each RDFS / OWL-RL rule.
-- **RIF/XML importer** (opt-in `rif-xml`) — parse the W3C RIF-Core XML presentation
-  syntax into a `rif::Document` with Or-split and Exists-flatten desugaring; fail-closed
-  taxonomy rejects `Import` directives, non-Core elements, unknown builtins, non-RIF
-  namespaces, over-deep nesting, and malformed XML with named error variants. See `rif_xml`.
+- **RIF/XML importer** (opt-in `rif-xml`) — read the W3C XML syntax of RIF-Core documents and
+  conditions. What is outside it, such as `Import` directives, elements of other dialects,
+  unknown builtins and undeclared variables, is refused with a named error. See `rif_xml`.
 - **Shared join kernels** (opt-in `substrate-join`) — the RDFS predicate join (rdfs2/3/7)
   and the rdfs9 type join drive the *same* `sparq-substrate::join` hash-join body the SPARQL
   engine drives, supplying the reasoner's own key projection + budget monomorphically.

@@ -1870,7 +1870,7 @@ pub fn reason_n3_with_limits(
 }
 
 /// [`reason_n3_with_cycles`] recording into the caller's run record `truncated`.
-fn reason_n3_in(
+pub(crate) fn reason_n3_in(
     dict: &mut Dict,
     src: &str,
     cycles: NegationCycles,

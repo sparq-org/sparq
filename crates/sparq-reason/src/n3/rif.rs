@@ -71,7 +71,7 @@ mod with {
     use super::*;
     use crate::n3::bounded::{self, settle, Pending};
     use crate::n3::{fact_list_refs, parser, refused_term, rep, unify_term, within_depth, Derived, Operand};
-    use crate::rif_dtb::{call, canonical, same, Host, Miss, Output};
+    use crate::rif_dtb::{call, canonical, same, Host, Miss, Output, LOCAL};
     use std::rc::Rc;
 
     /// The items of a list among the arguments may be cells of the store, and so may the
@@ -149,8 +149,11 @@ mod with {
         }
 
         fn missed(&self, miss: Miss) {
-            if miss == Miss::Unrepresentable {
-                let _: Option<()> = rep(&self.pending, None);
+            match miss {
+                Miss::Unrepresentable => {
+                    let _: Option<()> = rep(&self.pending, None);
+                }
+                Miss::Undefined => self.bw.truncated.note_undefined(),
             }
         }
 
@@ -191,7 +194,7 @@ mod with {
                         extend(item, i, out);
                     }
                 }
-                (Op::IriString, [Term::Iri(iri), text]) => {
+                (Op::IriString, [Term::Iri(iri), text]) if !iri.starts_with(LOCAL) => {
                     if self.admit(bounded::string_term_bytes(iri.len())) {
                         extend(text, &Term::Lit(iri.clone(), XSD_STRING.into(), None), out);
                     }
@@ -200,7 +203,8 @@ mod with {
                     // no-match: ill-typed (what is no string names nothing)
                     if let Ok(Term::Lit(text, dt, None)) = canonical(text) {
                         // no-match: ill-typed (what is no IRI names nothing)
-                        let names = dt == XSD_STRING && oxiri::Iri::parse(text.as_str()).is_ok();
+                        let valid = oxiri::Iri::parse(text.as_str()).is_ok();
+                        let names = dt == XSD_STRING && valid && !text.starts_with(LOCAL);
                         if names && self.admit(bounded::string_term_bytes(text.len())) {
                             extend(iri, &Term::Iri(text), out);
                         }

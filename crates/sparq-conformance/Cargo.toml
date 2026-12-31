@@ -95,7 +95,7 @@ rif-core = ["sparq-reason/rif-core"]
 # Core subset (the crate-local `tests/rif_wg_core_suite.rs` runner). DISTINCT from the
 # self-asserting `rif-core` EXPRESSIVITY ratchet above: this drives the REAL W3C RIF WG
 # test cases (Core dialect) end-to-end through the real path — RIF/XML `import` →
-# `validate` → `closure` → conclusion oracle — and is tallied as a STANDARDS-suite lane
+# `validate` → `entails` — and is tallied as a STANDARDS-suite lane
 # with an HONEST denominator (the printed per-category skip taxonomy IS the denominator's
 # honesty). OPT-IN and OFF by default so the bare `cargo test -p sparq-conformance` and
 # the default `--workspace` shards neither link the RIF/XML importer nor go red on a
@@ -104,11 +104,8 @@ rif-core = ["sparq-reason/rif-core"]
 # single self-SKIP `#[test]`; when ON it reads the fetched W3C fixtures (fetched by
 # scripts/fetch-inference-suites.sh into the gitignored tests/w3c/rif-core/) and SKIPS
 # when they are absent (offline-green). Pure-Rust, no new third-party deps (the DTD
-# internal-subset entity pre-resolution is a std-only string pass in the runner). Also
-# pulls `sparq-substrate/numeric` for the VALUE-AWARE numeric conclusion comparison
-# (an entailed "2.0"^^xsd:decimal must satisfy a "2"^^xsd:decimal conclusion — no
-# lexical-form false negative), gated so the default build never links it.
-rif-wg-core = ["sparq-reason/rif-xml", "dep:sparq-substrate", "sparq-substrate/numeric"]
+# internal-subset entity pre-resolution is a std-only string pass in the runner).
+rif-wg-core = ["sparq-reason/rif-xml"]
 
 # sq-kuvu3 (epic sq-pbz04) — the EXPERIMENTAL OWL 2 QL (DL-Lite_R)
 # query-rewriting arm of the entailment-regime suite (the `inference::sparql_entail`
@@ -286,13 +283,6 @@ sparq-core = { path = "../sparq-core" }
 # Syntax C14N and Eval use the shipping N-Quads writer, including without jsonld-suite.
 sparq-engine = { path = "../sparq-engine", features = ["algebra-rewrite", "serialize-rdf"] }
 sparq-reason = { path = "../sparq-reason" }
-# sq-pbz04.5.5 — the shared numeric value-tower, used ONLY by the `rif-wg-core`
-# arm's conclusion oracle to compare numeric literals VALUE-AWARE (via `numeric::as_numeric`)
-# so an entailed `"2.0"^^xsd:decimal` is not a false negative against a `"2"^^xsd:decimal`
-# conclusion. OFF by default (optional, behind `rif-wg-core`) so the default harness build
-# links zero substrate code — the lean opt-in posture. `default-features = false` +
-# the `numeric` slice only (no rows/join/compare kernels).
-sparq-substrate = { path = "../sparq-substrate", version = "0.2.0", default-features = false, optional = true }
 # sq-kuvu3 — the EXPERIMENTAL OWL 2 QL query-rewriting reasoner, used ONLY
 # by the `ql-experimental` arm to rewrite each QL-tagged entailment test's conjunctive
 # query into a certain-answer UCQ. OFF by default (optional, behind `ql-experimental`)

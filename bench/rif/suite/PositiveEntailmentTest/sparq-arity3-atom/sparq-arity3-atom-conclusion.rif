@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- Written for sparq, not a W3C file. m[q->m] -->
+<Frame xmlns="http://www.w3.org/2007/rif#">
+  <object><Const type="http://www.w3.org/2007/rif#iri">http://example.org/m</Const></object>
+  <slot>
+    <Const type="http://www.w3.org/2007/rif#iri">http://example.org/q</Const>
+    <Const type="http://www.w3.org/2007/rif#iri">http://example.org/m</Const>
+  </slot>
+</Frame>
