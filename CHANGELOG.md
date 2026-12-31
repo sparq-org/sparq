@@ -378,6 +378,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   pattern, whatever the variable is called, and `BrTpfSource::solutions` returns each match
   once. `encode_bindings_text` takes the pattern as its first argument.
 
+- HDT files (`sparq-hdt`): `header()` failed for the whole header as soon as one text in it
+  contained a quotation mark, a backslash or a line break; it now reads them. `save` wrote
+  the classes of the dataset and the formats of its parts as text, so that a search for
+  `void:Dataset` in the header found nothing; they are IRIs now, as hdt-cpp writes them.
+  `save` also emptied an existing file before it refused a graph that HDT can't hold; the
+  file now stays as it was.
+
 ### Merged changes
 
 - **BREAKING** feat(jsonld): read JSON\-LD in the Solid server and credential code with sparq\-jsonld \(\#7889\) (#7889)
