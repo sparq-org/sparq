@@ -8,7 +8,7 @@ fresh `String` per prefixed name (`format!("{start}{local}")` in
 for the verdict, the attribution table, and what sparq should do about it.
 
 Nothing here is production code and **no sparq crate is involved**: the harness
-depends on `oxttl` + `oxrdf` only, and no `oxttl` source is vendored into this
+uses `oxttl` and `oxrdf`, optionally `mimalloc`, and no `oxttl` source is vendored into this
 repository.
 
 ## Layout
@@ -18,13 +18,13 @@ One source file, compiled twice against two different `oxttl` revisions:
 | path | what it links |
 |---|---|
 | `src/main.rs` | the harness — corpus generator, parser driver, digest, timing, allocation counting |
-| `released/Cargo.toml` | `oxttl =0.2.3` from crates.io — the version sparq's workspace pins |
+| `released/Cargo.toml` | `oxttl =0.2.3` from crates.io — the 0.2 release in the workspace lockfile |
 | `upstream/Cargo.toml` | `oxttl` from `oxigraph.git` at a **pinned rev** |
 | `ab.sh` | builds and runs both legs, plus `--attribute <sha>` for a per-commit probe |
 
 Both wrapper packages point their `[[bin]] path` at the same `src/main.rs`, so the
-measured code is byte-identical and the only variable is which `oxttl` the linker
-resolved. Each declares its own `[workspace]` (the `bench/parse` isolation
+measured code is byte-identical and the two legs select different `oxttl` and `oxrdf` revisions.
+Each declares its own `[workspace]` (the `bench/parse` isolation
 pattern), so neither reaches the root workspace, the root `Cargo.lock`, or the
 wasm build.
 
@@ -36,6 +36,7 @@ builds in all — so one command reproduces every row recorded in
 `research/oxttl-prefixed-name-alloc-2026-07.md`.
 
 ```sh
+cd bench/parse/oxttl-prefix-alloc
 # Both legs × all five configurations, generating the corpus on first run.
 ./ab.sh
 
@@ -49,6 +50,8 @@ builds in all — so one command reproduces every row recorded in
 ./ab.sh --self-test
 ```
 
+`--iters` defaults to 5 for timings and attribution. Allocation runs always use 3.
+The driver replaces `.ab-results/` on each A/B run.
 `HARNESS_TOOLCHAIN=<toolchain>` prepends `cargo +<toolchain>`, for a box that
 cannot materialise the repo's pinned toolchain (which this harness does not need).
 
@@ -58,8 +61,8 @@ The sq-wrn61 corpus (`bench/parse/data/wikidata-slice.ttl`) is gitignored and no
 redistributable, so `gen` produces a deterministic stand-in with the same salient
 shape: the `wd:`/`wdt:` prefix set and an object column that is overwhelmingly
 prefixed names rather than IRIREFs — which is what makes a corpus exercise
-`resolve_local_name`, the function under test. Pass `--corpus` to use the real
-slice and label the row accordingly.
+`resolve_local_name`, the function under test. Check that the real slice exists before passing `--corpus`.
+If that path is missing, the script generates the stand-in there.
 
 ## What the numbers mean
 
@@ -70,8 +73,8 @@ slice and label the row accordingly.
   the system allocator (`--features count-alloc`), so they do not move with box
   speed or load: repeated runs of the *same binary* over the same corpus return
   the same counts, which is what makes them the honest metric for an
-  allocation-reduction claim. That is **not** box-independence — the shim counts
-  every allocation the whole binary makes, so a different toolchain, target,
+  allocation-reduction claim. That is **not** box-independence — the shim measures
+  allocations during repeated parses after warmup, so a different toolchain, target,
   dependency resolution (the lockfiles here are deliberately uncommitted) or
   feature set can move them. Quote a count together with the configuration that
   produced it, and re-derive rather than copy it when any of those change. The

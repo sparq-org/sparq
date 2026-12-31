@@ -92,6 +92,7 @@ def test_serialize_options():
     ({"format": "turtle", "context": {}}, "takes no `context`"),
     ({"format": "turtle", "options": {}}, "takes no `options`"),
     ({"format": "jsonld", "options": {"bse": "http://ex/"}}, "unsupported JSON-LD option 'bse'"),
+    ({"format": "jsonld", "options": {"bse": None}}, "unsupported JSON-LD option 'bse'"),
     ({"format": "jsonld", "options": {"base": "http://ex/"}}, "'base' has no effect"),
     ({"format": "jsonld-compact", "context": {}, "options": {"embed": True}}, "'embed' has no effect"),
     ({"format": "jsonld-framed", "frame": {}, "options": {"omitGraph": True}}, "'omitGraph' has no effect"),
@@ -195,3 +196,17 @@ def test_bad_options_and_values():
             sparq.expand({}, options)
     with pytest.raises(ValueError):
         sparq.expand({"http://ex/p": float("nan")})
+
+
+def test_unknown_option_with_none():
+    assert sparq.expand(DOC, {"base": None}) == EXPANDED
+    with pytest.raises(ValueError, match="unsupported JSON-LD option 'bse'"):
+        sparq.expand(DOC, {"bse": None})
+
+
+def test_json_scalar_types():
+    values = [True, 1, False, 0, 2**100 + 1, "😀"]
+    doc, = sparq.expand({"http://ex/p": values})
+    actual = [v["@value"] for v in doc["http://ex/p"]]
+    assert actual == values
+    assert list(map(type, actual)) == list(map(type, values))

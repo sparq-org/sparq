@@ -18,20 +18,16 @@ pub(crate) fn render_n3(
         // The value is the bare `subject predicate object`.
         "triple" => format!("<<( {value} )>>"),
         _ => {
-            let escaped = value
-                .replace('\\', "\\\\")
-                .replace('"', "\\\"")
-                .replace('\n', "\\n")
-                .replace('\r', "\\r");
+            let quoted = oxrdf::LiteralRef::new_simple_literal(value).to_string();
             if let Some(language) = language {
                 match direction {
-                    Some(direction) => format!("\"{escaped}\"@{language}--{direction}"),
-                    None => format!("\"{escaped}\"@{language}"),
+                    Some(direction) => format!("{quoted}@{language}--{direction}"),
+                    None => format!("{quoted}@{language}"),
                 }
             } else {
                 match datatype {
-                    None | Some(XSD_STRING) => format!("\"{escaped}\""),
-                    Some(datatype) => format!("\"{escaped}\"^^<{datatype}>"),
+                    None | Some(XSD_STRING) => quoted,
+                    Some(datatype) => format!("{quoted}^^<{datatype}>"),
                 }
             }
         }

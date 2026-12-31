@@ -16,7 +16,7 @@ import { VerifiableCredentials } from "@/components/verifiable-credentials";
 export const metadata: Metadata = {
   title: "Import & query Verifiable Credentials",
   description:
-    "Drag-drop, paste or fetch a W3C Verifiable Credential and run SPARQL over its claims — the sparq engine compiled to WebAssembly, entirely in your browser tab. Importing and querying is live; cryptographic verification and zero-knowledge proofs are the separate research-grade ZK estate (not externally audited).",
+    "Drag-drop, paste or fetch a W3C Verifiable Credential and run SPARQL over its claims — the sparq engine compiled to WebAssembly, entirely in your browser tab. This demo imports and queries claims without verifying signatures or producing proofs.",
 };
 
 const REPO_URL = "https://github.com/sparq-org/sparq";
@@ -50,7 +50,7 @@ export default function VerifiableCredentialsPage() {
       <p className="measure text-sm text-muted-foreground">
         Drag in a credential (JSON-LD VC, Turtle, N-Quads), or paste / fetch one, and run real
         SPARQL over its claims — joins across multiple credentials included — entirely in your
-        browser, with nothing sent to a server.
+        browser. Fetching a URL contacts the host you specify.
       </p>
 
       {/* The import-vs-verify honesty — behind a closed disclosure. */}
@@ -68,19 +68,20 @@ export default function VerifiableCredentialsPage() {
             them (e.g. &ldquo;is the holder of this licence the same subject as this degree?&rdquo;).
           </p>
           <p>
-            <strong className="text-foreground">In-tab JSON-LD limit.</strong> The lean
-            browser bundle does not fetch a remote{" "}
+            <strong className="text-foreground">In-tab JSON-LD limit.</strong> This
+            importer does not fetch a remote{" "}
             <code className="font-mono">@context</code> — a JSON-LD credential that references the
             W3C VC context only by URL must carry that context inline, be pre-expanded, or be
-            imported as Turtle / N-Quads. The desktop / server engine has no such limit.
+            imported as Turtle / N-Quads. The native graph loader also disables remote loading by default.
           </p>
           <p>
             <strong className="text-foreground">Querying is not verifying.</strong> This surface
             does <strong className="text-foreground">not</strong> check a credential&rsquo;s
             signature, its issuer, or its revocation status, and it produces no zero-knowledge
-            proof. SD-JWT-VC / JWT-VC envelopes are recognised but not decoded (they are not plain
-            RDF). VC <em>verification</em> and zero-knowledge proofs over credentials are the
-            separate sparq ZK estate, which is <strong className="text-foreground">research-grade
+            proof. The importer checks pasted and JSON-LD input for JWT-shaped envelopes
+            (SD-JWT-VC / JWT-VC) without decoding them. The separate{" "}
+            <code className="font-mono">sparq-vc</code> crate supports
+            Data Integrity signature verification. The zero-knowledge proof work is <strong className="text-foreground">research-grade
             and not externally audited</strong> — an external accredited-cryptographer audit is
             required before any ZK security, privacy or attestation claim may be relied upon
             (tracked as <code className="font-mono">sq-qhy4</code>). Treat any future

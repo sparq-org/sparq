@@ -75,7 +75,9 @@ prefix. Errors contain fixed descriptions, without backend diagnostics or URLs.
 
 Keys use `($pool$)?(b1|e1)-[0-9a-f]{32}`. Normal objects are stored as
 `<prefix>/b1-…`; pooled keys as `<prefix>/pool/b1-…`. `e1-` keys identify encrypted envelopes and retain the same pool layout. Every write uses create mode
-and must use a fresh key. Never reuse a key even after deletion. HEAD supplies
+and must use a fresh key. The key lists of [snapshots](native-storage.md#snapshots-on-an-object-backend)
+are stored beside them as `<prefix>/pins/<timestamp>`. Blob listings pass over them. A
+bucket lifecycle rule must not expire them. Never reuse a key even after deletion. HEAD supplies
 existence and metadata; a missing key is absent, while other backend errors
 propagate. Delete is idempotent and unconditional.
 
@@ -116,6 +118,7 @@ not configure the server binary.
 cargo test -p sparq-lws-core \
   --features blob-object,crypt,test-support,sparq-lws-blob-object/aws \
   --test blob_object --test restart_planes minio_ -- --ignored
+cargo test -p sparq-lws-blob-object --features aws minio_ -- --ignored
 ```
 
 The `lws object-store integration` job in `lws-conformance.yml` starts a pinned

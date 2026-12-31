@@ -43,7 +43,7 @@ template-layer authentication contract.
 | Render | Parse both Blueprint YAML files and assert secret inputs/generation, per-server health paths, and one-instance configuration. | Provider credentials are required. Run the common smoke after Blueprint deployment. | `deploy/paas/README.md`; provider CI remains separate from the Rust gate. |
 | Railway | Parse both `railway.toml` files and assert per-server health paths, ports, restart policy, and one-replica configuration. | Provider credentials are required. Run the common smoke after variables are installed and the service deploys. | `deploy/paas/README.md`; provider CI remains separate from the Rust gate. |
 | Shared `sparq-server` image | Build the release Dockerfile, run it, poll `/health`, and issue a SPARQL `ASK`. This is a packaging smoke of the bare image, not the token-gated template posture. | Runs locally in Docker on relevant Rust or Docker changes. | `.github/workflows/ci.yml` → `scripts/docker-smoke.sh`. |
-| Shared Solid/LWS image | Build the release Dockerfile, assert non-root execution, poll `/livez` and `/readyz`, and prove anonymous mutation is rejected. | Runs on release tags before the image is published. | `.github/workflows/lws-container.yml` → `crates/sparq-lws-core/tests/container-smoke.sh`. |
+| Shared Solid/LWS image | Build the release Dockerfile, assert non-root execution, poll `/livez` and `/readyz`, and prove anonymous mutation is rejected. | Runs after merges that change the image, and on release tags before the image is published. | `.github/workflows/lws-container.yml` → `crates/sparq-lws-core/tests/container-smoke.sh`. |
 
 ## Provider workflow checklist
 

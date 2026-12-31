@@ -18,13 +18,15 @@ bash bench/service-fed-loopback/run.sh
 ```
 
 The script reuses `bench/federation/comunica_runner.mjs` and installs Comunica
-into that sibling directory at gather time when needed; `node_modules` remains
-ignored. The Rust driver is a standalone Cargo workspace, so invoking this script
+(`SERVICE_FED_COMUNICA_SPEC`, default `@comunica/query-sparql@^5`) and `n3`
+into that sibling directory at gather time when needed. `node_modules`
+remains ignored. The Rust driver is a standalone Cargo workspace, so invoking this script
 is the opt-in: ordinary workspace builds do not link the server or SERVICE client.
 
 The result is a correctness-only JSON envelope under the ignored
 `bench/competitor-results/` directory. Override the path with
-`SERVICE_FED_ENVELOPE`. It records tool/host provenance and an honest table whose
+`SERVICE_FED_ENVELOPE`. A cardinality mismatch stops the comparison before it writes an
+envelope. For matching counts it records tool/host provenance and an honest table whose
 verdict is `parity` or `behind`; a `behind` row includes the missing/extra
 canonical bindings as its root cause and makes the script exit nonzero. It records
 no performance measurements.

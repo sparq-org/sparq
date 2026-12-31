@@ -973,18 +973,31 @@ fn statements_say_what_is_not_covered() {
             "{filter}"
         );
     }
-    // The printer loses the brackets of the first two, and moves the filters of the others outwards.
-    for body in [
-        "?p <urn:a> ?a ; <urn:b> ?b ; <urn:c> ?c BIND((?a + ?b) * ?c AS ?v)",
-        "?p <urn:pay> ?v ; <urn:b> ?b ; <urn:c> ?c FILTER((?b - ?c) * 2 = 4)",
-        "{ ?p <urn:pay> ?v OPTIONAL { ?p <urn:x> ?z } FILTER(!BOUND(?z)) } ?p <urn:y> ?z",
-        "{ ?p <urn:pay> ?v FILTER(!BOUND(?z)) } OPTIONAL { ?p <urn:x> ?z }",
+    // Brackets and the place of a filter survive in the text that the proof reads.
+    for (body, printed) in [
+        (
+            "?p <urn:a> ?a ; <urn:b> ?b ; <urn:c> ?c BIND((?a + ?b) * ?c AS ?v)",
+            "BIND((?a + ?b) * ?c AS ?v)",
+        ),
+        (
+            "?p <urn:pay> ?v ; <urn:b> ?b ; <urn:c> ?c FILTER((?b - ?c) * 2 = 4)",
+            "FILTER(((?b - ?c) * \"2\"",
+        ),
+        (
+            "{ ?p <urn:pay> ?v OPTIONAL { ?p <urn:x> ?z } FILTER(!BOUND(?z)) } ?p <urn:y> ?z",
+            "FILTER(!BOUND(?z)) } ?p <urn:y> ?z",
+        ),
+        (
+            "{ ?p <urn:pay> ?v FILTER(!BOUND(?z)) } OPTIONAL { ?p <urn:x> ?z }",
+            "FILTER(!BOUND(?z)) } OPTIONAL { ?p <urn:x> ?z",
+        ),
     ] {
-        let query = format!("SELECT (SUM(?v) AS ?t) WHERE {{ {APPLIES} GRAPH ?w {{ {body} }} }}");
-        assert_eq!(
-            refused(&query, limits(4, &[])),
-            "the text of the query has another meaning than the query"
-        );
+        let text = format!("SELECT (SUM(?v) AS ?t) WHERE {{ {APPLIES} GRAPH ?w {{ {body} }} }}");
+        let query = SumQuery::parse(&text).unwrap();
+        let limits = limits(4, &[]);
+        let plan = query.plan(&limits, [42; 32]).unwrap();
+        let text = statement(&query, &limits, &plan, 1).unwrap().query;
+        assert!(text.contains(printed), "{text}");
     }
     let two = format!(
         "SELECT (SUM(?v) AS ?t) WHERE {{ {APPLIES} GRAPH ?n {{ ?p <urn:c> <urn:d> }} {PAY} }}"

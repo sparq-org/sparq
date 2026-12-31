@@ -487,6 +487,7 @@ fn a_literal_takes_one_datatype_or_language() {
     refused(":s :p \"1\"@en^^xsd:integer .");
     refused(":s :p \"1\"^^xsd:integer^^xsd:string .");
     refused(":s :p 1^^xsd:string .");
+    refused("{?x@de_:b :p :o} => {:s :p :o}.");
     // The cast on a variable is old N3; its datatype is not used.
     same(
         false,
