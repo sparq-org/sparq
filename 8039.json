@@ -1,15 +1,14 @@
 {
  "pr": 8039,
- "sha": "c85498853307259435b238087f8277a54628def9",
+ "sha": "b9dd011b73a222d6260bbf4394db8ba2db995bbb",
  "title": "test(bench): no upper ontology helps to predict links in our own graph",
  "message": "",
  "thread": "cmsg_01SxfworQBfyevnJT75QXMSG8NvQaoVBi7pt9vVBok1HbC",
  "joined": "2026-12-30T06:56:59.650840+00:00",
- "hold_from": "2026-12-31T02:21:06.222890+00:00",
+ "hold_from": "2026-12-31T05:23:35.758110+00:00",
  "reruns": 0,
  "built_with": "",
  "fixes_main": "",
- "note": "waits for #7973, which is before it: both change crates/sparq-kb/ crates/sparq-vectors/",
- "side_check_ok": "",
- "state": "waiting"
+ "note": "",
+ "side_check_ok": ""
 }
