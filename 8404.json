@@ -1,15 +1,14 @@
 {
  "pr": 8404,
- "sha": "517d2ef080eddc55fb7ea0aece8f71db95e89567",
+ "sha": "ed7d9332d6af3e4c99d6fae9774c4547fb977b9d",
  "title": "fix(engine): read blank nodes in the answers of Virtuoso servers",
  "message": "",
  "thread": "cmsg_01SxfworQBfyevnJT75QXMSG8CkAPdXEJ9xkkGbFNHLbAq",
  "joined": "2026-12-31T05:17:53.686235+00:00",
- "hold_from": "2026-12-31T05:17:53.686235+00:00",
+ "hold_from": "2026-12-31T05:25:21.976766+00:00",
  "reruns": 0,
  "built_with": "",
  "fixes_main": "",
- "note": "waiting for ci-fast to finish",
- "side_check_ok": "",
- "state": "waiting"
+ "note": "",
+ "side_check_ok": ""
 }
