@@ -94,7 +94,8 @@
   nested shape reached via two parents reports twice (intentional, matches the suite).
 - **Recursion is treated as conforming.** Re-entering the same (focus, shape) pair
   counts as conforming (SHACL leaves recursion undefined); cyclic `sh:node`/`sh:property`
-  terminate without stack overflow.
+  terminate without stack overflow. A custom component on such a shape is checked like a
+  built-in constraint.
 - **`sh:sparql` pre-binding:** `$this` (and `$PATH` on property shapes) is injected via
   an algebra-level VALUES on the parsed query — it lands below solution modifiers (so
   `LIMIT`/`ORDER BY`/`DISTINCT` behave correctly) AND propagates into every scope the

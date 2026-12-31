@@ -285,6 +285,26 @@ impl fmt::Display for GraphUpdateOperation {
                 using,
                 pattern,
             } => {
+                // WITH without USING leaves the named graph set unspecified.
+                // USING <g> would replace it with an explicitly empty set.
+                let with = using
+                    .as_ref()
+                    .and_then(|dataset| match dataset.default.as_slice() {
+                        [g] if dataset.named.is_none()
+                            && delete
+                                .iter()
+                                .all(|q| q.graph_name != GraphNamePattern::DefaultGraph)
+                            && insert
+                                .iter()
+                                .all(|q| q.graph_name != GraphNamePattern::DefaultGraph) =>
+                        {
+                            Some(g)
+                        }
+                        _ => None,
+                    });
+                if let Some(g) = with {
+                    writeln!(f, "WITH {g}")?;
+                }
                 if delete.is_empty() && insert.is_empty() {
                     writeln!(f, "INSERT {{ }}")?;
                 }
@@ -302,7 +322,7 @@ impl fmt::Display for GraphUpdateOperation {
                     }
                     writeln!(f, "}}")?;
                 }
-                if let Some(using) = using {
+                if let Some(using) = using.as_ref().filter(|_| with.is_none()) {
                     for g in &using.default {
                         writeln!(f, "USING {g}")?;
                     }
@@ -312,7 +332,8 @@ impl fmt::Display for GraphUpdateOperation {
                         }
                     }
                 }
-                write!(f, "WHERE {{ {pattern} }}")
+                f.write_str("WHERE ")?;
+                SparqlGroup::write_update(pattern, f)
             }
             Self::Load {
                 silent,
@@ -356,13 +377,14 @@ impl fmt::Display for GraphUpdateOperation {
 
 fn serialize_quads(quads: &[Quad], f: &mut fmt::Formatter<'_>) -> fmt::Result {
     for quad in quads {
+        let object = sparql_term(&quad.object);
         if quad.graph_name == GraphName::DefaultGraph {
-            writeln!(f, "\t{} {} {} .", quad.subject, quad.predicate, quad.object)?;
+            writeln!(f, "\t{} {} {} .", quad.subject, quad.predicate, object)?;
         } else {
             writeln!(
                 f,
                 "\tGRAPH {} {{ {} {} {} }}",
-                quad.graph_name, quad.subject, quad.predicate, quad.object
+                quad.graph_name, quad.subject, quad.predicate, object
             )?;
         }
     }

@@ -48,12 +48,13 @@ use der::{Decode, asn1::UintRef};
 use ring::signature::{RSA_PKCS1_2048_8192_SHA256, RsaPublicKeyComponents};
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
+use sparq_attest::certificate::{key_usage, validate_path};
 use sparq_proved_evaluator_model::authenticated_rdf::{self as auth, Request};
 
 pub use sparq_vcq_tee_vbs_request::{FAMILY_ID, IMAGE_ID, rp_data};
 
 use crate::confidential_space::Jwks;
-use crate::{METHOD_VERSION, Rejected, Statement, TeeProof, statement_digest};
+use crate::{METHOD_VERSION, Rejected, Statement, TeeProof, platform_rejection, statement_digest};
 
 /// The `parameters` platform name.
 pub const PLATFORM: &str = "azure-vbs";
@@ -116,7 +117,7 @@ impl SigningKeys {
         }
         let trusted = serde_json::json!({ "keys": trusted }).to_string();
         Ok(Self {
-            keys: Jwks::from_json(trusted.as_bytes())?,
+            keys: Jwks::from_json(trusted.as_bytes()).map_err(platform_rejection)?,
             valid_until,
         })
     }
@@ -149,7 +150,7 @@ fn check_key_chain(
     if Sha256::digest(root).as_slice() != root_sha256 {
         return Err(Rejected("signing key chains to another root"));
     }
-    crate::nitro::validate_path(
+    validate_path(
         &[
             webpki::ring::RSA_PKCS1_2048_8192_SHA256,
             webpki::ring::RSA_PKCS1_2048_8192_SHA384,
@@ -159,7 +160,8 @@ fn check_key_chain(
         leaf,
         now_s,
         "signing key certificate is outside its validity",
-    )?;
+    )
+    .map_err(platform_rejection)?;
     let parse = |der: &Vec<u8>| {
         x509_cert::Certificate::from_der(der)
             .map_err(|_| Rejected("malformed signing key certificate"))
@@ -176,7 +178,10 @@ fn check_key_chain(
         may_certify(&issuing)?;
         valid_until = valid_until.min(until(&issuing));
     }
-    if !crate::nitro::key_usage(&leaf)?.is_some_and(|usage| usage.digital_signature()) {
+    if !key_usage(&leaf)
+        .map_err(platform_rejection)?
+        .is_some_and(|usage| usage.digital_signature())
+    {
         return Err(Rejected("signing key certificate may not sign tokens"));
     }
     let certified = leaf
@@ -208,7 +213,7 @@ fn check_key_chain(
 }
 
 fn may_certify(issuing: &x509_cert::Certificate) -> Result<(), Rejected> {
-    match crate::nitro::key_usage(issuing)? {
+    match key_usage(issuing).map_err(platform_rejection)? {
         Some(usage) if usage.key_cert_sign() => Ok(()),
         _ => Err(Rejected("signing key issuer may not sign certificates")),
     }
