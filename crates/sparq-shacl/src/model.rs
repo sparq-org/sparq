@@ -399,6 +399,7 @@ impl ComponentMeta {
             meta.deactivated_by.extend(expression);
             deciding += usize::from(g.object(r, &sh("deactivated")).is_some());
             messages.extend(g.objects(r, &sh("message")));
+            check_messages(g, r);
             for value in g.objects(r, &sh("severity")) {
                 if let Term::NamedNode(severity) = value {
                     meta.set_severity(node, severity.as_str());
@@ -804,9 +805,9 @@ pub struct ShapesModel {
     /// [`crate::validate_strict`] reports them as a failure (the W3C test-suite
     /// `sht:Failure` outcome). Empty for a well-formed shapes graph.
     pub(crate) ill_formed: Vec<IllFormedConstruct>,
-    /// How many of `ill_formed` are about the parameters of constraint components, or about
-    /// the number of values of a property.
-    ill_formed_parameters: usize,
+    /// How many of `ill_formed` leave no part of the shapes out: those about the parameters of
+    /// constraint components, and those of [`Self::record_applied`].
+    ill_formed_but_applied: usize,
     /// Whether a path or expression beyond the [`crate::expansion`] limits was left out.
     /// Nothing may then depend on a node conforming.
     pub(crate) incomplete: bool,
@@ -907,7 +908,7 @@ impl ShapesModel {
             pre_binding_failures: Vec::new(),
             conformance_disallows: None,
             ill_formed: Vec::new(),
-            ill_formed_parameters: 0,
+            ill_formed_but_applied: 0,
             incomplete: false,
             further_constraints: 0,
             list_triples: 0,
@@ -935,7 +936,7 @@ impl ShapesModel {
         // recorded as a failure (surfaced by `validate_strict`).
         m.components =
             discover_components(&g, version, &mut m.pre_binding_failures, &mut m.ill_formed);
-        m.ill_formed_parameters = m.ill_formed.len();
+        m.ill_formed_but_applied = m.ill_formed.len();
         for (c, component) in m.components.iter().enumerate() {
             for (p, parameter) in component.parameters.iter().enumerate() {
                 if let Some(predicate) = g.pred_id(&parameter.predicate) {
@@ -1159,7 +1160,7 @@ impl ShapesModel {
                 ),
             });
         }
-        self.ill_formed_parameters += self.ill_formed.len() - already_recorded;
+        self.ill_formed_but_applied += self.ill_formed.len() - already_recorded;
     }
 
     /// The shapes-graph nodes for which `sh:closed sh:ByTypes` allows `property`,
@@ -1226,10 +1227,9 @@ impl ShapesModel {
     }
 
     /// Whether an ill-formed construct or a rejected query makes the verdicts of shapes
-    /// unreliable. Breaches of the parameter rules of constraint components and of the rules
-    /// on the number of values do not count: they are reported, and the rest of the model stands.
+    /// unreliable. What is reported and applied nevertheless does not count.
     pub(crate) fn has_unreliable_shapes(&self) -> bool {
-        self.ill_formed.len() > self.ill_formed_parameters || !self.pre_binding_failures.is_empty()
+        self.ill_formed.len() > self.ill_formed_but_applied || !self.pre_binding_failures.is_empty()
     }
 
     /// (sq-11a) Records one ill-formed construct (see [`Self::ill_formed`]).
@@ -1239,6 +1239,12 @@ impl ShapesModel {
             predicate: sh(pred),
             message,
         });
+    }
+
+    /// The same for a construct that is applied as if it were well-formed.
+    fn record_applied(&mut self, node: &Term, pred: &str, message: String) {
+        self.record_ill_formed(node, pred, message);
+        self.ill_formed_but_applied += 1;
     }
 
     /// (sq-11a) Syntax-rule check for a predicate whose value must be an
@@ -1321,8 +1327,8 @@ impl ShapesModel {
     /// `xsd:integer` and an integer lexical form — `"3"^^xsd:string` is
     /// integer-lexical but ill-formed (bare Turtle `3` types as `xsd:integer`, so
     /// ordinary shapes graphs — including every W3C-suite fixture — are
-    /// unaffected). A well-formed NEGATIVE (or u64-overflowing) integer stays a
-    /// silent skip. Records only; never alters what the caller builds.
+    /// unaffected). An integer that is no `u64` is recorded too where leaving the
+    /// constraint out is wrong. Records only; never alters what the caller builds.
     fn check_integer_literal(&mut self, node: &Term, pred: &str, o: &Term) {
         let well_formed = matches!(o, Term::Literal(l)
             if l.datatype().as_str() == XSD_INTEGER && is_integer_lexical(l.value()));
@@ -1332,6 +1338,18 @@ impl ShapesModel {
                 pred,
                 format!("the value of sh:{} must be an xsd:integer-typed literal", pred),
             );
+        } else if count(o).is_none() {
+            // Without a limit that fits, the constraint is left out. That is right for a
+            // negative least count and a huge greatest one, which hold for every node.
+            let negative = matches!(o, Term::Literal(l) if l.value().starts_with('-'));
+            let greatest = pred.to_ascii_lowercase().contains("max");
+            let message = match (negative, greatest) {
+                (true, true) => "must not be negative",
+                (true, false) if pred == "minListLength" => "must not be negative",
+                (false, false) => "is too large",
+                _ => return,
+            };
+            self.record_ill_formed(node, pred, format!("the value of sh:{pred} {message}"));
         }
     }
 
@@ -1785,10 +1803,13 @@ impl ShapesModel {
                         node,
                         "nodeKind",
                         format!(
-                            "the value of sh:nodeKind must be one of the six sh:* node kinds, got <{}>",
+                            "the value of sh:nodeKind must be one of the seven sh:* node kinds, got <{}>",
                             kind
                         ),
                     );
+                } else if matches!(o, Term::BlankNode(_)) && kind.contains("Or") {
+                    let message = "a list for sh:nodeKind can't have the kinds that are unions";
+                    self.record_applied(node, "nodeKind", message.to_string());
                 }
             }
             if !kinds.is_empty() {
@@ -1806,10 +1827,8 @@ impl ShapesModel {
                 // xsd:integer-typed integer literal; built exactly as before (a
                 // `"3"^^xsd:string` still builds the component leniently).
                 self.check_integer_literal(node, pred, &o);
-                if let Term::Literal(l) = &o {
-                    if let Ok(n) = l.value().parse::<u64>() {
-                        c.push(ctor(n), &[(pred, &o)]);
-                    }
+                if let Some(n) = count(&o) {
+                    c.push(ctor(n), &[(pred, &o)]);
                 }
             }
         }
@@ -1898,6 +1917,9 @@ impl ShapesModel {
                     "languageIn",
                     "every member of the sh:languageIn list must be a string literal".to_string(),
                 );
+            } else if !members.iter().all(is_string) {
+                let message = "every member of the sh:languageIn list must be an xsd:string";
+                self.record_applied(node, "languageIn", message.to_string());
             }
             let tags: Vec<String> = members
                 .into_iter()
@@ -2080,6 +2102,7 @@ impl ShapesModel {
         // object as a shape on demand (it may be an inline anonymous shape with no
         // `rdf:type`/target, so it is not a top-level root) and record its id.
         for t in g.objects(node, &sh("targetWhere")) {
+            self.check_shape_ref(node, "targetWhere", &t);
             let inner = self.shape_id(g, &t);
             shape.targets.push(Target::Where(inner));
         }
@@ -2160,6 +2183,7 @@ impl ShapesModel {
         }
         // Keep the parameter term so list operands and annotations retain identity.
         for o in g.objects(node, &sh("rootClass")) {
+            self.iri_or_iri_list(g, node, "rootClass", &o);
             c.push(Component::RootClass(o.clone()), &[("rootClass", &o)]);
         }
         self.parse_value_sets(g, node, c);
@@ -2181,10 +2205,8 @@ impl ShapesModel {
                 // integer literal (a negative integer is a well-formed silent
                 // skip); built exactly as before.
                 self.check_integer_literal(node, pred, &o);
-                if let Term::Literal(l) = &o {
-                    if let Ok(n) = l.value().parse::<u64>() {
-                        c.push(ctor(n), &[(pred, &o)]);
-                    }
+                if let Some(n) = count(&o) {
+                    c.push(ctor(n), &[(pred, &o)]);
                 }
             }
         }
@@ -2384,12 +2406,7 @@ impl ShapesModel {
         for o in qualified_shapes {
             self.check_shape_ref(node, "qualifiedValueShape", &o);
             let id = self.shape_id(g, &o);
-            let num = |p: &str| -> Option<u64> {
-                match g.object(node, &sh(p)) {
-                    Some(Term::Literal(l)) => l.value().parse().ok(),
-                    _ => None,
-                }
-            };
+            let num = |p: &str| count(&g.object(node, &sh(p))?);
             let others = [
                 "qualifiedMinCount",
                 "qualifiedMaxCount",
@@ -2569,7 +2586,7 @@ impl ShapesModel {
                 occurrence(used.into_iter().filter_map(first).collect());
             }
         }
-        self.ill_formed_parameters += repeated.len();
+        self.ill_formed_but_applied += repeated.len();
         self.ill_formed.extend(repeated);
         self.ill_formed.extend(left_out);
         constraints.finish(g, node, &mut shape);
@@ -2634,6 +2651,7 @@ impl ShapesModel {
             Some(Term::Literal(l)) => Some(l.value().to_string()),
             _ => None,
         };
+        check_messages(g, node);
         let (deactivated, deactivated_by) = deactivation(g, node);
         // (sq-rnkdh) A constraint-level `sh:severity` IRI overrides the
         // shape's default severity for this constraint's results (SHACL 1.2).
@@ -2894,9 +2912,7 @@ impl<'v> std::ops::Deref for NodeView<'v> {
 /// SHACL-list head → its IRI members (non-IRI members dropped). Anything else →
 /// empty (no constraint contributed).
 /// (sq-11a) True iff `s` is a valid `xsd:integer` lexical form (an
-/// optional sign then one or more ASCII digits). Distinguishes a WELL-formed but
-/// out-of-`u64`-range count (a silent skip, e.g. a negative `sh:minCount`) from
-/// an ill-formed one (recorded for the strict failure channel).
+/// optional sign then one or more ASCII digits).
 fn is_integer_lexical(s: &str) -> bool {
     let digits = s.strip_prefix(['+', '-']).unwrap_or(s);
     !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit())
@@ -2909,7 +2925,7 @@ fn deactivation(g: &GraphView, node: &Term) -> (bool, Option<Term>) {
     let is_expression = |v: &Term| matches!(v, Term::BlankNode(_)) || is_query_expression(g, v);
     let well_formed = match values.as_slice() {
         [] => true,
-        [Term::Literal(l)] => is_boolean_lexical(l.value()),
+        [value @ Term::Literal(_)] => crate::parameters::is_boolean(value),
         [value] => is_expression(value),
         _ => false,
     };
@@ -2919,6 +2935,25 @@ fn deactivation(g: &GraphView, node: &Term) -> (bool, Option<Term>) {
     }
     let first = values.into_iter().next();
     (is_true(first.as_ref()), first.filter(is_expression))
+}
+
+/// Notes a value of `sh:message` of `node`, an annotation or a SPARQL-based constraint, that
+/// is no message.
+fn check_messages(g: &GraphView, node: &Term) {
+    if !g.objects(node, &sh("message")).iter().all(is_message) {
+        crate::expansion::note(node, "message", NO_MESSAGE);
+    }
+}
+
+const NO_MESSAGE: &str = "the value of sh:message must be a string, also with a language, or HTML";
+
+fn is_message(o: &Term) -> bool {
+    let html = |l: &Literal| l.datatype() == oxrdf::vocab::rdf::HTML;
+    is_string(o) || matches!(o, Term::Literal(l) if l.language().is_some() || html(l))
+}
+
+fn is_string(o: &Term) -> bool {
+    matches!(o, Term::Literal(l) if l.datatype() == oxrdf::vocab::xsd::STRING)
 }
 
 /// Whether a flag such as `sh:uniqueLang` is set.
@@ -2933,6 +2968,13 @@ fn subject_of(node: &Term) -> Option<oxrdf::NamedOrBlankNode> {
         Term::BlankNode(b) => Some(b.clone().into()),
         _ => None,
     }
+}
+
+/// The number that `o` gives as a limit. None if it is negative or too large for a count.
+fn count(o: &Term) -> Option<u64> {
+    let Term::Literal(l) = o else { return None };
+    let number: i128 = l.value().parse().ok()?;
+    number.try_into().ok()
 }
 
 /// (sq-11a) True iff `s` is a valid `xsd:boolean` lexical form.

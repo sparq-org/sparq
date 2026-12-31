@@ -139,8 +139,8 @@ pub fn is_well_formed_literal(literal: &Literal) -> bool;
 // pre-binding (MINUS / SERVICE / VALUES mentioning a pre-bound name / AS
 // re-binding one) in an sh:sparql constraint, a component validator or the sh:select /
 // sh:sparqlExpr of sh:targetNode and sh:values, and (sq-11a) an ILL-FORMED shapes-graph construct: an unparsable
-// sh:path (or >1 sh:path values), a non-integer count/length (a NEGATIVE integer is
-// well-formed and stays a silent skip), a literal sh:datatype/sh:class/sh:nodeKind/
+// sh:path (or >1 sh:path values), a non-integer count/length (also a least one
+// beyond u64 or a negative greatest one, which can't be applied; the reverse holds for every node), a literal sh:datatype/sh:class/sh:nodeKind/
 // sh:pattern or a non-IRI list member, a malformed SHACL list (sh:in/and/or/xone/
 // languageIn/ignoredProperties), a literal shape ref (sh:node/not/property/…), a
 // non-boolean sh:closed/uniqueLang/…, a non-literal range comparand, an ill-formed
@@ -171,7 +171,12 @@ pub fn is_well_formed_literal(literal: &Literal) -> bool;
 // lengths, ranges and booleans, and each parameter of sh:pattern, sh:closed,
 // sh:reifierShape and sh:qualifiedValueShape. Then sh:minCount, sh:maxCount, sh:uniqueLang,
 // sh:lessThan(OrEquals) or sh:qualifiedValueShape on a NODE shape, and sh:values,
-// sh:defaultValue or sh:reifierShape with a path that is no IRI. `validate` still applies these.
+// sh:defaultValue or sh:reifierShape with a path that is no IRI. Then values of the wrong type:
+// a flag such as sh:closed that is no xsd:boolean, an sh:pattern, sh:flags or sh:languageIn
+// member that is no xsd:string, sh:flags other than s, m, i, x and q, an sh:message that is
+// no text, a blank node as sh:targetClass, a union such as sh:IRIOrLiteral in a LIST of node
+// kinds; an sh:path on a node with the type sh:NodeShape; and a property shape as sh:node,
+// sh:memberShape or sh:reifierShape. `validate` still applies all of these.
 // Broken constraint-component declarations and uses are listed under
 // "Custom SPARQL-based constraint component" below. Construct-local checks, NOT a full SHACL-of-SHACL pass;
 // ShaclFailure.ill_formed / ShapesModel::ill_formed() carry (node, predicate,

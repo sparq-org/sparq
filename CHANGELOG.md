@@ -420,6 +420,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   severities. `validate` applies such shapes as before and names them in the diagnostics.
   `sparq-server` with the SHACL write guard doesn't start with such shapes: put the second
   value on a shape of its own.
+- **sparq-shacl:** `validate_strict` checks the type of more values, as SHACL 1.2 asks. It
+  refuses `sh:closed "true"` and other flags that are no `xsd:boolean`, `sh:pattern`, `sh:flags`
+  and members of `sh:languageIn` that are no `xsd:string`, unknown letters in `sh:flags`,
+  `sh:message` values that are no text, blank nodes as `sh:targetClass`, unions such as
+  `sh:IRIOrLiteral` in a list of node kinds, nodes of the type `sh:NodeShape` with `sh:path`, and
+  property shapes as `sh:node`, `sh:memberShape` or `sh:reifierShape`. `validate` applies these
+  as before and names them in the diagnostics. Both also report a negative `sh:maxCount` or
+  `sh:maxLength` and an `sh:minCount` beyond 64 bits, which were ignored without a word. The
+  SHACL write guard of `sparq-server` doesn't start with any of these.
 - **sparq-shacl:** when the expression of `sh:nodeByExpression` gives a node that is not the IRI
   of a shape in the shapes graph, that is a failure now, as SHACL 1.2 asks. Before, the node was
   skipped, so a misspelled shape accepted everything. Results of `sh:nodeByExpression` name the

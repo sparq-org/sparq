@@ -1,11 +1,13 @@
-//! The syntax rules of SHACL 1.2 that limit how many values of a property a shape has, and
-//! those that keep a property away from some shapes.
+//! The syntax rules of SHACL 1.2 on how many values of a property a shape has, on the type of
+//! the values, and on which shapes can have the property. Validation applies the shapes that
+//! break them all the same.
 
 use oxrdf::Term;
 use rustc_hash::FxHashSet;
 use sparq_core::dict::Id;
 
-use super::{sh, Component, ShapesModel};
+use super::{is_message, is_string, sh, Component, ShapesModel, NO_MESSAGE};
+use crate::parameters::is_boolean;
 use crate::path::Path;
 use crate::view::GraphView;
 
@@ -50,6 +52,17 @@ const QUALIFIED: [&str; 4] = [
     "qualifiedValueShapesDisjoint",
 ];
 
+/// The values of these are of the type `xsd:boolean`.
+const BOOLEANS: [&str; 7] = [
+    "deactivated",
+    "singleLine",
+    "uniqueLang",
+    "uniqueMembers",
+    "closed",
+    "reificationRequired",
+    "qualifiedValueShapesDisjoint",
+];
+
 /// "Node shapes cannot have any value for" these.
 const PROPERTY_SHAPES_ONLY: [&str; 6] = [
     "minCount",
@@ -69,6 +82,8 @@ impl ShapesModel {
         let mut broken = Vec::new();
         self.repeated(g, &mut broken);
         self.misplaced(g, &mut broken);
+        self.mistyped(g, &mut broken);
+        self.wrong_kind_of_shape(g, &mut broken);
         if broken.is_empty() {
             return;
         }
@@ -82,8 +97,7 @@ impl ShapesModel {
             let pathless = PROPERTY_SHAPES_ONLY.contains(&name)
                 && recorded.contains(&(node.clone(), sh("path")));
             if !pathless && recorded.insert((node.clone(), sh(name))) {
-                self.record_ill_formed(&node, name, message);
-                self.ill_formed_parameters += 1;
+                self.record_applied(&node, name, message);
             }
         }
     }
@@ -133,6 +147,75 @@ impl ShapesModel {
             let predicates = g.predicate_ids(&shape.node);
             for (name, _) in names.iter().filter(|(_, id)| predicates.contains(id)) {
                 broken.push(Broken(shape.node.clone(), name, format!("sh:{name} {why}")));
+            }
+        }
+    }
+
+    /// The shapes with a literal of a wrong type, or with another value that is applied though
+    /// it breaks a rule. The parse of the shapes has recorded the values that can't be applied.
+    fn mistyped(&self, g: &GraphView, broken: &mut Vec<Broken>) {
+        let mut check = |name: &'static str, is_wrong: &dyn Fn(&Term) -> bool, message: &str| {
+            for [node, _, value] in g.triples(None, Some(&sh(name)), None) {
+                if is_wrong(&value) && self.by_node.contains_key(&node) {
+                    broken.push(Broken(node, name, message.to_owned()));
+                }
+            }
+        };
+        for name in BOOLEANS {
+            let is_wrong = |o: &Term| matches!(o, Term::Literal(_)) && !is_boolean(o);
+            check(
+                name,
+                &is_wrong,
+                &format!("the value of sh:{name} must be an xsd:boolean"),
+            );
+        }
+        for name in ["pattern", "flags"] {
+            let message = format!("the value of sh:{name} must be an xsd:string");
+            check(name, &|o| !is_string(o), &message);
+        }
+        let unknown = |o: &Term| matches!(o, Term::Literal(l) if l.value().contains(|flag| !"smixq".contains(flag)));
+        check(
+            "flags",
+            &unknown,
+            "sh:flags can have only the flags s, m, i, x and q",
+        );
+        check("message", &|o| !is_message(o), NO_MESSAGE);
+        let is_blank = |o: &Term| matches!(o, Term::BlankNode(_));
+        check(
+            "targetClass",
+            &is_blank,
+            "the value of sh:targetClass must be an IRI",
+        );
+    }
+
+    /// The node shapes with a path, and the shapes that refer to a property shape where only a
+    /// node shape can be.
+    fn wrong_kind_of_shape(&self, g: &GraphView, broken: &mut Vec<Broken>) {
+        let is_property_shape = |shape: usize| self.shapes[shape].path.is_some();
+        for class in ["NodeShape", "ShapeClass"] {
+            for node in g.instances_of(&super::iri(&sh(class))) {
+                if self
+                    .by_node
+                    .get(&node)
+                    .is_some_and(|shape| is_property_shape(*shape))
+                {
+                    let message = "a shape of the type sh:NodeShape cannot have sh:path".to_owned();
+                    broken.push(Broken(node, "path", message));
+                }
+            }
+        }
+        for shape in &self.shapes {
+            for component in &shape.components {
+                let (name, other) = match component {
+                    Component::Node(other) => ("node", other),
+                    Component::MemberShape(other) => ("memberShape", other),
+                    Component::ReifierShape { shape, .. } => ("reifierShape", shape),
+                    _ => continue,
+                };
+                if is_property_shape(*other) {
+                    let message = format!("the value of sh:{name} must be a node shape");
+                    broken.push(Broken(shape.node.clone(), name, message));
+                }
             }
         }
     }
