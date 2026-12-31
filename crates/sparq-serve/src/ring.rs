@@ -36,15 +36,8 @@ pub const DEFAULT_RETAIN: usize = 4;
 /// concurrency bound K so [`GenerationRing::at`] / [`GenerationRing::as_of`] can
 /// serve them as queryable historical snapshots.
 ///
-/// **Memory cost, stated honestly:** with today's [`GraphApplier`](crate::GraphApplier)
-/// every published generation is a FULL `Graph` (the per-batch O(graph) fork shares no
-/// structure), so time-travel retention costs `M × full graph` — at the measured
-/// ~780 MB/1 M-triple graph, `max_generations: 16` can pin ~12 GB of history. Budget
-/// `max_generations` (and/or `max_age`) accordingly. When the recorded structural-fork
-/// follow-up lands (persistent/COW indexes — see the applier module docs), retained
-/// generations become delta chains and this cost collapses; the API here is
-/// deliberately number/timestamp-based so that swap needs **no API change** (an
-/// OSTRICH-style delta-chain archive is the named follow-up, out of scope for Wave A).
+/// [`GraphApplier`](crate::GraphApplier) forks snapshots with shared storage.
+/// Retained generations keep their deltas and any older bases alive across compaction.
 #[derive(Clone, Debug)]
 pub struct TimeTravelConfig {
     /// Keep up to this many generations older than current available for time
@@ -74,9 +67,8 @@ impl Default for TimeTravelConfig {
 /// Configuration for a [`GenerationRing`].
 #[derive(Clone, Debug)]
 pub struct RingConfig {
-    /// Retention bound K: how many generations *older than current* the ring keeps
-    /// its own strong reference to. Beyond K the ring forgets its reference — the
-    /// generation then lives exactly as long as its last reader `Arc`.
+    /// Number of older generations to keep even when the time-travel age limit expires.
+    /// Time travel can extend this window. Readers can pin generations beyond it.
     pub retain: usize,
     /// Opt-in time-travel retention (default `None` — no extended retention, no
     /// behaviour change). See [`TimeTravelConfig`] for the memory-cost contract.
@@ -154,15 +146,14 @@ impl<S> Generation<S> {
     }
 }
 
-/// The generation ring: lock-free `current()`, wait-free-for-readers `publish()`,
+/// The generation ring provides lock-free `current()` and
 /// bounded retention of the ring's own references.
 ///
 /// Concurrency contract:
 /// - [`current`](Self::current) is lock-free (`ArcSwap::load_full`) — the hot
 ///   read path never touches the mutex.
 /// - [`publish`](Self::publish) is intended for the single sequenced writer
-///   (§6.5); it takes the internal mutex, but never blocks on readers — the only
-///   other holders of that mutex are the O(K) introspection accessors.
+///   and shares a mutex with historical lookups and retention statistics.
 /// - Dropping the ring releases its references; pinned generations survive with
 ///   their readers (the ring owns retention, not lifetime).
 pub struct GenerationRing<S> {
@@ -244,8 +235,10 @@ impl<S> GenerationRing<S> {
     ///
     /// Single sequenced writer intended (§6.5); concurrent calls are nevertheless
     /// safe (the mutex serialises them) so misuse degrades to serialisation, not
-    /// corruption. This never waits on readers and never frees anything a reader
-    /// pins: it only drops the *ring's* reference to generations older than K.
+    /// corruption. Publishing never waits for `current()` readers to release their pins.
+    ///
+    /// # Panics
+    /// Panics if the ring mutex is poisoned, for example after a panic in `touched`.
     pub fn publish<I>(&self, snapshot: S, touched: I) -> Arc<Generation<S>>
     where
         I: IntoIterator<Item = PodId>,
@@ -315,6 +308,9 @@ impl<S> GenerationRing<S> {
     /// Takes the writer-side mutex briefly (O(1) — retained numbers are
     /// contiguous); not for the per-request hot path unless time travel was
     /// requested.
+    ///
+    /// # Panics
+    /// Panics if the ring mutex is poisoned.
     pub fn at(&self, number: u64) -> Option<Arc<Generation<S>>> {
         let inner = self.inner.lock().expect("generation ring poisoned");
         let front = inner.retained.front()?.number();
@@ -322,13 +318,13 @@ impl<S> GenerationRing<S> {
         inner.retained.get(usize::try_from(idx).ok()?).cloned()
     }
 
-    /// Resolves "as of `t`" to the generation that was current at `t`: the
-    /// newest retained generation with `published_at <= t`, pinned. `None` when
-    /// that generation is no longer retained (aged out) or `t` predates the
-    /// ring's first retained generation — never silently substitutes a different
-    /// point in time. Timestamps come from the configured clock; with the
+    /// Pins the newest retained generation with `published_at <= t`, or returns
+    /// `None` if no retained generation qualifies. With the
     /// default wall clock, ties/steps resolve toward the newest qualifying
     /// generation (O(retained) scan — robust to non-monotonic clocks).
+    ///
+    /// # Panics
+    /// Panics if the ring mutex is poisoned.
     pub fn as_of(&self, t: SystemTime) -> Option<Arc<Generation<S>>> {
         let inner = self.inner.lock().expect("generation ring poisoned");
         inner
@@ -342,6 +338,9 @@ impl<S> GenerationRing<S> {
     /// How many generations are still alive anywhere — retained by the ring *or*
     /// pinned by readers (includes the current generation). The §6.4 pressure
     /// signal for later waves' stream admission and for metrics.
+    ///
+    /// # Panics
+    /// Panics if the ring mutex is poisoned.
     pub fn live_generations(&self) -> usize {
         let mut inner = self.inner.lock().expect("generation ring poisoned");
         inner.registry.retain(|w| w.strong_count() > 0);
@@ -351,6 +350,9 @@ impl<S> GenerationRing<S> {
     /// The number of the oldest generation the ring itself still holds a strong
     /// reference to. Older generations may still be alive, but only through
     /// readers' own pins.
+    ///
+    /// # Panics
+    /// Panics if the ring mutex is poisoned.
     pub fn oldest_retained(&self) -> u64 {
         let inner = self.inner.lock().expect("generation ring poisoned");
         inner

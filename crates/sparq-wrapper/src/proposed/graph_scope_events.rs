@@ -61,6 +61,10 @@ impl ObservableDataset {
     /// The callback receives the event, the configured projection, and the
     /// committed dataset. Pass `scope.projection().clone()` to follow an
     /// existing [`GraphScope`](super::graph_scope::GraphScope).
+    ///
+    /// # Panics
+    ///
+    /// Panics if the store has exhausted its `u64` subscription counter.
     pub fn subscribe(
         &mut self,
         projection: Projection,

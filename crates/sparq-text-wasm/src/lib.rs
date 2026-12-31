@@ -3,9 +3,8 @@
 //!
 //! This is a SEPARATE, lazy-loaded bundle from the lean `sparq-wasm` triplestore bundle.
 //! It exposes the owned BM25 inverted index + the `text:` magic predicates of
-//! [`sparq_text`] over an RDF document, for in-tab live full-text search on the showcase
-//! site's `/surface/full-text` page (the "quick brown fox" example: keyword →
-//! BM25-ranked literals; `text:matches` / `text:score` SELECT).
+//! [`sparq_text`] over an RDF document. The site's `/capabilities` gallery shows
+//! BM25-ranked literals with `text:matches` and `text:score`.
 //!
 //! It also exposes [`TermCompletion`], which completes IRIs and labels for an editor.
 //!
@@ -66,8 +65,8 @@ impl TextSearch {
     /// `"nquads"` | `"trig"`), builds a positions-enabled BM25 [`TextIndex`] over its
     /// string literals, rewrites the `text:` magic predicates in `sparql` into plain
     /// SPARQL ([`sparq_text::rewrite_query`]), and evaluates it through the standard
-    /// engine — returning a SPARQL 1.1 JSON results document
-    /// (`application/sparql-results+json`).
+    /// engine. SELECT returns SPARQL Results JSON. ASK uses the same bindings format
+    /// with one empty binding for true and none for false. Other query forms throw.
     ///
     /// The `text:` vocabulary ([`sparq_text::vocab`], `http://sparq.dev/text#`):
     /// `?lit text:matches "q"` (AND of tokens, `*`-suffix = prefix),
@@ -90,7 +89,7 @@ impl TextSearch {
     /// Parses the RDF `data` document and reports the footprint of the BM25 index built
     /// over it as a small JSON object
     /// `{"docs":N,"tokens":M,"heapBytes":B,"hasPositions":true}` — the
-    /// indexed-literal count, the distinct-token count, the index's estimated in-memory
+    /// distinct indexed string literal count, the distinct-token count, the index's estimated
     /// size in bytes, and whether positions are recorded. This is the bundle's
     /// index-build-memory surface (the risk the bead flags): the page can show it before
     /// (or instead of) running a query. Errors if the document fails to parse.
@@ -159,8 +158,11 @@ impl TermCompletion {
     /// The best `limit` entities for the text typed so far, as a JSON array of
     /// `{"iri","kind","label"?,"lang"?,"edits"}` with `kind` one of `"iri"`, `"localName"` and
     /// `"label"`, for what matched. `label` is the matching label, or else the entity's
-    /// best one. Each entity appears once. `languages` and `max_edits` are
-    /// [`CompletionQuery`]'s: preferred label languages, and typos to tolerate (0 to 2).
+    /// best one. Each entity appears once. An empty prefix matches everything. A zero
+    /// limit returns `[]`. Results favour fewer edits, more term occurrences, then
+    /// preferred languages. Nonempty `languages` excludes unmatched tagged labels.
+    /// `max_edits` allows up to one typo per three characters after the last `/`, `#`
+    /// or `:`, capped at two.
     pub fn complete(
         &self,
         prefix: &str,

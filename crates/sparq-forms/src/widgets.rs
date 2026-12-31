@@ -41,7 +41,7 @@
 //! | `dash:HyperlinkViewer` | 50 — `xsd:anyURI` literal; manual — `xsd:string` literal |
 //! | `dash:HTMLViewer` | 50 — `rdf:HTML` literal |
 //! | `dash:ValueTableViewer` | manual — always |
-//! | `dash:DetailsViewer` | 15 *(sparq)* — `sh:node` present and value not a literal (DASH: manual); manual — IRIs and blank nodes; 0 — literals |
+//! | `dash:DetailsViewer` | 0 for literals, 15 with `sh:node`, manual for other values |
 //! | `dash:URIViewer` | 1 — IRI value |
 //! | `dash:LangStringViewer` | 10 — `rdf:langString` literal |
 //! | `dash:BlankNodeViewer` | 1 — blank-node value |

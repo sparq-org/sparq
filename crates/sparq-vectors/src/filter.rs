@@ -173,6 +173,10 @@ impl FilterConfig {
 /// An empty mask, or a query with no direction (all-zero), returns no results — the same
 /// degenerate-case contract as [`nearest_exact`](crate::ann::nearest_exact). Ids absent from the
 /// store are silently skipped (a BGP can select an unembedded node).
+///
+/// # Panics
+///
+/// Panics if `query` has the wrong dimension when a vector is scored.
 pub fn nearest_exact_filtered(
     store: &VectorStore,
     query: &[f32],

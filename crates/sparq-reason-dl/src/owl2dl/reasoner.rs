@@ -160,7 +160,8 @@ impl Reasoner {
     /// Prepares `onto` for reasoning, or says why no verdict can be given for it.
     ///
     /// # Errors
-    /// [`UnknownReason::NotInDl`] or [`UnknownReason::OutOfFragment`].
+    /// [`UnknownReason::NotInDl`], [`UnknownReason::OutOfFragment`],
+    /// [`UnknownReason::DatatypeUnknown`] or [`UnknownReason::ResourceBudget`].
     pub fn new(dict: &Dict, onto: &Ontology, budget: Budget) -> Result<Reasoner, UnknownReason> {
         Self::new_with_datatype_map(dict, onto, budget, DatatypeMap::Owl2)
     }
@@ -392,8 +393,8 @@ impl Reasoner {
     }
 
     /// `Some(true)` when the class is satisfiable, `Some(false)` when it is not, `None` when
-    /// it cannot be decided: the budget ran out, consistency is unknown, or an unloaded
-    /// import could make a satisfiable class unsatisfiable. An inconsistent ontology makes
+    /// it cannot be decided. The consistency or class test may be inconclusive, or an
+    /// unloaded import could make a class unsatisfiable. An inconsistent ontology makes
     /// every class unsatisfiable.
     pub fn is_satisfiable(&self, class: &str) -> Option<bool> {
         if !self.abox_model()? {
@@ -409,7 +410,8 @@ impl Reasoner {
     }
 
     /// `Some(true)` when `sub ⊑ sup` is entailed, `Some(false)` when it is not, `None` when
-    /// it cannot be decided (as for [`is_satisfiable`](Self::is_satisfiable)). A class that
+    /// it cannot be decided (as for [`is_satisfiable`](Self::is_satisfiable)). An inconsistent
+    /// ontology entails every subsumption. In a consistent ontology a class that
     /// occurs in no axiom is constrained by nothing: it is below only `owl:Thing`, itself,
     /// and what `owl:Thing` is below.
     pub fn is_subclass_of(&self, sub: &str, sup: &str) -> Option<bool> {

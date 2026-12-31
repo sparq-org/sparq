@@ -227,12 +227,12 @@ impl std::fmt::Display for NegativeInclusion {
 /// The extracted DL-Lite_R TBox: positive inclusions PerfectRef needs, plus an honest tally of
 /// what was outside the QL fragment, what was consistency-relevant, and what was unrecognised.
 ///
-/// INVARIANT (sq-pbz04.3.3): every `rdfs:`/`owl:` predicate triple is classified into one of:
-/// captured (adds to `concept_incl` / `exists_super` / `role_incl`), `skipped` (non-QL axiom),
-/// `consistency_relevant` (negative/disjointness axiom), or a known restriction sub-predicate /
-/// annotation predicate (silently ignored). Anything else increments `unrecognised_schema`.
-/// Callers can therefore trust that `skipped == 0 && unrecognised_schema == 0` (i.e.
-/// `fully_captured()`) is a decisive "nothing was missed" signal.
+/// The extractor records positive inclusions, counts unsupported axioms, and
+/// tracks consistency conditions separately. It ignores known annotations
+/// and uses restriction fields to interpret the axioms that mention them.
+/// Other schema vocabulary contributes to `unrecognised_schema`.
+/// [`TBox::fully_captured`] checks `skipped` and `unrecognised_schema` only.
+/// Negative axioms can still be missing. Check `consistency_uncaptured` separately.
 #[derive(Clone, Debug, Default)]
 pub struct TBox {
     /// `B ⊑ A` with `A` a named class.
@@ -242,16 +242,13 @@ pub struct TBox {
     pub exists_super: Vec<(Basic, Role)>,
     /// Role inclusions `R ⊑ S` (both basic roles; inverses included).
     pub role_incl: Vec<(Role, Role)>,
-    /// Count of axioms that used a construct OUTSIDE DL-Lite_R (and were therefore IGNORED for
-    /// rewriting): qualified existentials, unionOf/intersection on the wrong side, cardinality,
-    /// nominals, datatype constructs, `owl:equivalentClass` / `owl:equivalentProperty` with a
-    /// complex-expression object (not a named class/property), an axiom about every individual
-    /// (`owl:Thing` or a top property on the left), an individual with an anonymous type, … Surfaced so a caller can report
-    /// "n axioms outside the QL fragment were ignored". Never counts annotation triples or
-    /// restriction sub-predicate triples (those are silently ignored as expected). See also
-    /// `consistency_relevant` and `unrecognised_schema`.
+    /// Count of unsupported axioms, including malformed restrictions used in an
+    /// axiom, anonymous types and qualified existentials. A nontrivial inclusion
+    /// with `owl:Thing` or a top property on the left can count here even though
+    /// the inclusion is kept for rewriting asserted facts.
     pub skipped: usize,
-    /// Count of QL-legal NEGATIVE axioms: one per `owl:disjointWith` /
+    /// Count of consistency conditions. Axioms rejected for malformed restrictions
+    /// count toward `skipped` instead. Counts one per `owl:disjointWith` /
     /// `owl:propertyDisjointWith` triple, one per subClassOf-complement axiom
     /// (`A rdfs:subClassOf [ owl:complementOf B ]` — counted at the `rdfs:subClassOf` triple, so
     /// a complement blank node shared by two subClassOf triples counts TWICE and its defining
@@ -265,18 +262,21 @@ pub struct TBox {
     /// INVARIANT (sq-p6yb7): `consistency_relevant == neg_incl.len() + consistency_uncaptured`
     /// — every tallied negative axiom is either structurally captured or counted uncaptured.
     pub consistency_relevant: usize,
-    /// The negative inclusions STRUCTURALLY captured from `owl:disjointWith` (both operands
-    /// resolved to basic concepts), `owl:propertyDisjointWith` (both operands named
-    /// properties), and the subClassOf-complement shape `B1 rdfs:subClassOf [ owl:complementOf
-    /// B2 ]` (both operands resolved to basic concepts). Input to the opt-in `ql-consistency`
-    /// violation queries and to disjointness pruning on a confirmed consistent graph.
+    /// Negative inclusions used for consistency checks. These include disjointness,
+    /// subclasses of complements and implicit emptiness constraints on bottom classes
+    /// and properties. Disjointness with one universal operand becomes self-disjointness
+    /// of the other. Two universal operands increment `consistency_uncaptured`.
+    /// These inclusions feed the opt-in `ql-consistency` violation queries and
+    /// disjointness pruning on a confirmed consistent graph.
     pub neg_incl: Vec<NegativeInclusion>,
     /// Count of consistency-relevant axioms that could NOT be structurally captured into
     /// `neg_incl`: every NAMED-subject `owl:complementOf` triple (an
     /// equivalence-with-complement, strictly stronger than a negative inclusion — see
     /// [`NegativeInclusion`]), every orphan/malformed complement blank node, and any
     /// `owl:disjointWith` / `owl:propertyDisjointWith` / subClassOf-complement whose operand is
-    /// not a resolvable basic concept / named property. Non-zero means a consistency check can
+    /// not a resolvable basic concept / named property. Also counts datatype ranges
+    /// and disjointness between universal operands. Malformed restrictions count
+    /// toward `skipped` instead. A non-zero count means a consistency check can
     /// still soundly report INCONSISTENT (logic is monotonic) but must never report CONSISTENT
     /// (fail-closed). sq-p6yb7
     pub consistency_uncaptured: usize,
@@ -310,8 +310,8 @@ impl TBox {
     /// property counts once in `skipped`. Distinct values for one restriction field
     /// invalidate every axiom using that restriction. Each such axiom counts once in `skipped`.
     ///
-    /// `owl:disjointWith`, `owl:propertyDisjointWith`, and `owl:complementOf` are counted in
-    /// `consistency_relevant` (QL-legal but not used for rewriting — see `TBox::consistency_relevant`).
+    /// Disjointness and complement axioms contribute to `consistency_relevant`
+    /// unless skipped for malformed restrictions. See [`TBox::consistency_relevant`].
     ///
     /// The **subClassOf-complement** shape `B1 rdfs:subClassOf [ owl:complementOf B2 ]` is the
     /// OWL 2 QL `superClassExpression ::= ObjectComplementOf(subClassExpression)` production —
@@ -333,10 +333,10 @@ impl TBox {
     /// `owl:NamedIndividual`, `owl:Ontology`, `rdfs:Class`, `rdf:Property`) are silently ignored
     /// (not schema axioms). sq-pbz04.3.3
     ///
-    /// A QUALIFIED `owl:someValuesFrom` (filler other than `owl:Thing`) on the LEFT is QL-legal
-    /// (`∃R.C ⊑ A` is in QL via `∃R ⊑ A` weakening? — NO: that would be unsound), so it is
-    /// conservatively SKIPPED. Anything else (unionOf, allValuesFrom, cardinality, hasValue,
-    /// oneOf, qualified RHS existentials) is skipped and counted. Any `rdfs:`/`owl:`-vocabulary
+    /// A qualified `owl:someValuesFrom` (filler other than `owl:Thing`) on the left
+    /// is skipped. Dropping the qualifier would change the axiom.
+    /// Other unsupported forms (unionOf, allValuesFrom, cardinality, hasValue,
+    /// oneOf, qualified RHS existentials) are skipped and counted. Any `rdfs:`/`owl:`-vocabulary
     /// predicate not handled above and not a known restriction sub-predicate or annotation goes
     /// to `unrecognised_schema`.
     pub fn extract(triples: &[Triple]) -> TBox {

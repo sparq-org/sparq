@@ -32,13 +32,9 @@
 //!
 //! # Why content-addressed IRIs
 //!
-//! A proof's `conclusion` strings are self-contained N-Triples-style term strings
-//! (no engine ids leak — see the `sparq-reason::explain` module docs), so the same
-//! fact stringifies identically everywhere. Hashing that string into the entity IRI
-//! makes the lineage **stitchable**: emit PROV for two overlapping proofs and the
-//! shared sub-facts coincide, so `wasDerivedFrom` chains join up into one DAG
-//! instead of two disconnected trees. Activities are addressed by `(rule,
-//! conclusion)` for the same reason (one activity per distinct rule firing).
+//! Entity IRIs hash the three parts of `ProofNode::key`. Overlapping proofs
+//! therefore share entities for the same facts. Activity IRIs hash the rule
+//! and the same key. Display strings and premise indices do not enter these hashes.
 //!
 //! [`prov:Entity`]: https://www.w3.org/TR/prov-o/#Entity
 //! [`prov:Activity`]: https://www.w3.org/TR/prov-o/#Activity
@@ -74,7 +70,8 @@ const RDFS_LABEL: &str = "http://www.w3.org/2000/01/rdf-schema#label";
 #[derive(Clone, Debug)]
 pub struct ProvProofConfig {
     /// IRI prefix the per-fact entities and per-rule activities are minted under.
-    /// Defaults to [`SPARQ_PROV_NS`]. Set it to integrate with an external store.
+    /// Defaults to [`SPARQ_PROV_NS`]. Supply a valid absolute IRI prefix.
+    /// The generated IRIs are not validated.
     pub namespace: String,
     /// Optional wall clock: when `Some`, every rule-application activity is
     /// time-stamped with `prov:generatedAtTime` (a single instant — the moment
@@ -117,8 +114,8 @@ impl ProvProofConfig {
 /// rests on; every internal node becomes a rule-application activity.
 ///
 /// Deterministic for a given proof + config (modulo the optional clock): node
-/// order follows the proof's premises-before-conclusion order, and all IRIs are
-/// content-addressed.
+/// order follows the proof's premises-before-conclusion order. Generated fact and
+/// rule IRIs are content-addressed.
 pub fn prov_from_proof(proof: &ProofTree, config: &ProvProofConfig) -> Vec<Triple> {
     let now = config.clock.map(|c| datetime_literal(c()));
     let mut out: Vec<Triple> = Vec::new();

@@ -95,20 +95,19 @@ pub struct Realization {
 }
 
 impl Realization {
-    /// The TBox class-subsumption lattice (unchanged by the ABox layer — nominals project out).
+    /// The class hierarchy after saturating the TBox together with ABox axioms.
     pub fn class_hierarchy(&self) -> &ClassHierarchy {
         &self.hierarchy
     }
 
-    /// Realised `(individual dict id, class dict id)` type assertions — the complete derived
-    /// typing of every asserted individual (including `owl:Thing` when it is interned), sorted +
-    /// deduplicated. EMPTY when the ontology is inconsistent.
+    /// Sorted, distinct `(individual id, class id)` pairs for the nominals in the
+    /// saturation, including `owl:Thing` if interned. Empty on inconsistency.
     pub fn type_assertions(&self) -> &[(Id, Id)] {
         &self.types
     }
 
-    /// Realised `(individual, individual)` `owl:sameAs` pairs derived from nominal equality,
-    /// sorted + deduplicated. EMPTY when the ontology is inconsistent.
+    /// Sorted, distinct `owl:sameAs` pairs from nominal equality and matching keys.
+    /// Empty on inconsistency.
     pub fn same_as(&self) -> &[(Id, Id)] {
         &self.same_as
     }
@@ -139,11 +138,8 @@ impl Realization {
         self.hierarchy.is_inconsistent()
     }
 
-    /// The extraction/classification [`Report`] — `skipped_assertions` is the count of assertions
-    /// DEFERRED (fail-closed): a non-EL class expression, a structural-bnode object, or a
-    /// data-property value with no minted point range (every literal without `cdomain`; a
-    /// non-exact-numeric one with it — see [SONNET-4.6] sq-vkq9u in the module docs).
-    /// `unsatisfiable_classes` is the TBox named-class clash count.
+    /// The extraction and classification report. See [`Report::skipped_assertions`]
+    /// for skipped assertions and [`Report::unsatisfiable_classes`] for class clashes.
     pub fn report(&self) -> Report {
         self.hierarchy.report()
     }
@@ -529,7 +525,7 @@ fn readoff(dict: &Dict, sat: &classify::Saturation, names: &Names) -> (Pairs, Pa
 pub struct AboxReport {
     /// The extraction/classification report (`skipped_assertions`, `unsatisfiable_classes`, …).
     pub report: Report,
-    /// Whole-ontology inconsistency (`{a} ⊑ ⊥` or `⊤ ⊑ ⊥`).
+    /// Whether realization detected an inconsistency. See [`Realization::is_inconsistent`].
     pub inconsistent: bool,
     /// NEW `a rdf:type C` triples appended.
     pub emitted_type_assertions: usize,

@@ -7,17 +7,16 @@
 //! Both sides — sparq-reason's closure and the pinned `owlrl` golden vector — are
 //! rendered to a **sorted canonical N-Triples multiset** (one triple per line, oxrdf
 //! canonical term rendering) and then passed through the SAME [`normalize`] step.
-//! The comparison is the multiset symmetric difference. A case passes iff the
-//! difference is empty, OR the case carries an explicit `PERMANENT` disposition
-//! whose pinned `oracle-only:` / `sparq-only:` line sets equal the observed
+//! The comparison is the multiset symmetric difference. An exact match passes only
+//! without a disposition. Otherwise a `PERMANENT` disposition must pin the
+//! `oracle-only:` and `sparq-only:` lines with multiplicity to match the observed
 //! difference EXACTLY (so a dispositioned case still fails loud the moment the
 //! divergence drifts — grows, shrinks, or vanishes).
 //!
 //! # Normalization (documented, applied to BOTH sides)
 //!
-//! The raw `owlrl` closure carries two classes of case-independent output that
-//! sparq-reason deliberately never materializes (the same "no axiomatic /
-//! reflexive triples" posture its RDFS profile documents):
+//! Normalization filters two kinds of output from both closures, including any
+//! matching triples that sparq materializes.
 //!
 //! 1. **eq-ref reflexivity** — `x owl:sameAs x` for every node in the graph.
 //!    Information-free; dropped from both sides.
@@ -31,7 +30,7 @@
 //! Everything else — including entailments ABOUT user terms via W3C-vocabulary
 //! predicates/objects (e.g. `ex:C rdfs:subClassOf ex:D`) — is compared verbatim.
 //!
-//! # Corpus constraints (enforced fail-loud, not silently worked around)
+//! # Corpus constraints
 //!
 //! * **No blank nodes.** Canonical multiset comparison across two tool stacks has
 //!   no stable bnode labels; [`canonical_lines`] errors on any bnode rather than
@@ -39,9 +38,9 @@
 //! * **No W3C-vocabulary subjects.** Rule 2 above would mask any divergence about
 //!   them, so [`sparq_rl_closure_lines`] errors on a corpus triple whose subject is
 //!   in one of [`W3C_VOCAB_PREFIXES`].
-//! * Literals stay in canonical lexical form (sparq's dictionary inlines small
-//!   integers and re-renders them canonically, so `"01"^^xsd:integer` would
-//!   round-trip as `"1"^^xsd:integer` and produce a spurious diff).
+//! * Use canonical literal spellings for comparison across implementations.
+//!   The harness does not check this. Only canonical nonnegative integers in range
+//!   are inlined by the dictionary.
 
 use sparq_core::dict::{Dict, Id};
 use sparq_core::Graph;
@@ -61,9 +60,10 @@ const SAME_AS: &str = "<http://www.w3.org/2002/07/owl#sameAs>";
 /// Renders interned triples as canonical N-Triples lines (oxrdf term rendering,
 /// `<s> <p> <o> .`), sorted bytewise, duplicates RETAINED (multiset semantics).
 ///
-/// Errors on any blank node — the corpus is bnode-free by design and a bnode here
-/// means the fixture (or the reasoner) broke that contract; there is no stable
-/// cross-tool label alignment to fall back on.
+/// # Errors
+///
+/// Rejects any rendered line containing `_:`. This catches blank nodes and also
+/// rejects that sequence inside IRIs and literals.
 pub fn canonical_lines(dict: &Dict, triples: &[[Id; 3]]) -> Result<Vec<String>, String> {
     let mut lines = Vec::with_capacity(triples.len());
     for &[s, p, o] in triples {
@@ -110,9 +110,7 @@ fn is_reflexive_same_as(line: &str) -> bool {
 /// normalization) canonical closure lines.
 #[derive(Debug)]
 pub struct Golden {
-    /// The `# tool: …` header line — the pinned external-oracle version this vector
-    /// was captured with. REQUIRED: a vector without it is rejected (the pin IS the
-    /// claim).
+    /// The trimmed text after the required `# tool:` prefix.
     pub tool: String,
     /// Raw closure lines, sorted.
     pub lines: Vec<String>,
@@ -171,6 +169,11 @@ pub struct Disposition {
 /// oracle-only: <canonical N-Triples line>
 /// sparq-only: <canonical N-Triples line>
 /// ```
+///
+/// # Errors
+///
+/// Returns an error for unreadable input, unknown lines, a final disposition other than
+/// `PERMANENT`, a missing or empty final reason, or no difference entries.
 pub fn load_disposition(path: &Path) -> Result<Disposition, String> {
     let text = std::fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?;
     let (mut kind, mut reason) = (None, None);
@@ -251,7 +254,8 @@ pub fn diff_multisets(golden: &[String], ours: &[String]) -> (Vec<String>, Vec<S
 
 /// Parses one corpus `.nt` document, materializes sparq-reason's OWL 2 RL closure
 /// via the PUBLIC `materialize` entry point, and returns the normalized canonical
-/// line multiset. Errors if the document breaks a corpus constraint (module docs).
+/// line multiset. Returns an error for invalid input, a W3C vocabulary subject in the
+/// input or a rendered line containing `_:`, as checked by [`canonical_lines`].
 pub fn sparq_rl_closure_lines(nt_text: &str) -> Result<Vec<String>, String> {
     let (mut dict, mut triples) = Graph::parse_to_triples(nt_text, "ntriples")?;
     if let Some(line) = canonical_lines(&dict, &triples)?
@@ -277,7 +281,8 @@ pub struct CaseOutcome {
     pub disposition: Option<Disposition>,
 }
 
-/// Runs one case end to end: sparq closure vs normalized golden, multiset diff.
+/// Runs one case using sorted `golden.lines`. Returns the normalized multiset
+/// difference or a closure error. Call [`judge`] separately to check the disposition.
 pub fn run_case(
     name: &str,
     nt_text: &str,

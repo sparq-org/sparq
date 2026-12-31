@@ -17,13 +17,13 @@ use sparq_shacl::view::GraphView;
 use sparq_shacl::{validate_with_model, ShapesModel, ValidationReport, ValidationResult};
 use std::collections::{HashMap, HashSet};
 
-/// `source_component` of the hint a field gets for a value that is no RDF term.
+/// `source_component` used for a review refusal attached to a matching field.
 pub const INVALID_VALUE: &str = "urn:sparq:forms:InvalidValue";
 
 /// An edit to one form, as a renderer holds it.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct FormEdit {
-    /// The description the person started from. When given, the edit is refused
+    /// The original description. Unless rebasing, the review marks the edit
     /// as [`RefusalReason::Stale`] if the data no longer derives these values.
     #[serde(default)]
     pub before: Option<FormDescription>,
@@ -76,10 +76,9 @@ pub struct Violation {
 
 /// The outcome of guard mode.
 ///
-/// Policy: an edit is blocked by a violation the data did not have before it. A
-/// violation is the same one if its focus node, path, value, shape, constraint
-/// and severity are equal, so a repeated edit of an invalid value counts as new
-/// while an untouched one, on this or another resource, does not. Only results
+/// The guard reports new violations. The caller decides whether to block the update.
+/// It counts matches by focus node, path, value, shape, component, constraint and severity.
+/// An additional occurrence counts as new. Only results
 /// whose severity `sh:conformanceDisallows` names count, or `sh:Violation` when
 /// the shapes graph names none; others are left to the form's own hints.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -92,8 +91,7 @@ pub struct GuardReport {
     pub remaining: usize,
     /// Blocking violations the edit resolves.
     pub resolved: usize,
-    /// Constraints the validator had to skip, which the guard therefore did not
-    /// check.
+    /// Sorted, distinct diagnostic messages from validation after the edit.
     #[serde(skip_serializing_if = "Vec::is_empty", default)]
     pub unchecked: Vec<String>,
 }
@@ -121,8 +119,9 @@ pub struct Review {
     /// The changes no field of `description` carries: the patch to send with the
     /// next edit.
     pub outside: ChangeSet,
-    /// The one SPARQL update that makes exactly `changes`. Absent when there is
-    /// nothing to change or the edit is refused; `refusals` tells which.
+    /// The SPARQL update for `changes`, absent for an empty change set. Check `refusals`
+    /// and `guard` before writing. A working-copy refusal or failed guard can coexist
+    /// with an update.
     #[serde(skip_serializing_if = "Option::is_none", default)]
     pub update: Option<String>,
     /// Why the edit cannot be written. Empty for an edit that can.
@@ -138,7 +137,7 @@ pub struct Review {
     /// Guard-mode outcome, when asked for.
     #[serde(skip_serializing_if = "Option::is_none", default)]
     pub guard: Option<GuardReport>,
-    /// Working-copy updates, when a working copy was named.
+    /// Working-copy updates, when a working copy was named and no refusal occurred.
     #[serde(skip_serializing_if = "Option::is_none", default)]
     pub working_copy: Option<WorkingCopyUpdates>,
 }
@@ -148,12 +147,12 @@ pub struct Review {
 /// an overlay that shares the data graph's storage.
 ///
 /// The form is derived again here, so `edit` cannot make a read-only field
-/// writable, and a data graph that changed since is noticed. Blank-node labels
+/// writable. Stale values are checked against `before` when supplied. Blank-node labels
 /// in `edit` must be those of `data`, as [`BlankNodeLabels::Source`] gives; a
 /// label the data does not have is a new node.
 ///
 /// # Errors
-/// Returns a refusal if the focus differs, the working copy cannot be read or
+/// Returns a refusal if the focus differs, a cascade fails, a working copy is invalid or
 /// the query budget runs out. Other problems appear in [`Review::refusals`]
 /// beside the validated form.
 pub fn review(

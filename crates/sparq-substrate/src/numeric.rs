@@ -34,8 +34,8 @@ use std::cmp::Ordering;
 
 /// An EXACT fixed-point decimal: `mant * 10^-scale`. Used to evaluate `+ - *` on
 /// integer / `xsd:decimal` operands without f64 rounding (`0.1 + 0.2` is exactly `0.3`),
-/// which the f64 arithmetic path gets wrong. Within `i128` range; overflow → `None` →
-/// the caller falls back to f64. Division and `xsd:double`/`float` stay f64.
+/// which the f64 arithmetic path gets wrong. [`Num::binop`] uses [`Dec::checked_div`]
+/// for decimal division and falls back to double on checked arithmetic overflow.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Dec {
     /// The scaled integer mantissa.
@@ -45,7 +45,7 @@ pub struct Dec {
 }
 
 impl Dec {
-    /// Parses an integer / decimal lexical (`[+-]?digits(.digits)?`), `None` otherwise
+    /// Parses a decimal as accepted by [`split_decimal`]. Returns `None` on invalid input
     /// (including `i128` mantissa overflow). Normalises insignificant zeros away (see
     /// [`split_decimal`]); use [`Dec::parse_lexical`] when the written scale must survive.
     #[inline]
@@ -122,8 +122,7 @@ impl Dec {
 
     /// Parses an integer / decimal lexical PRESERVING the written scale ("1.0" keeps
     /// scale 1), unlike [`Dec::parse`] which normalises trailing fraction zeros away.
-    /// The scale is what XSD-canonical serialisation of decimal arithmetic preserves
-    /// (`1.0 + 2` is `"3.0"`), so typed values must carry it.
+    /// Decimal arithmetic preserves scale in results such as `1.0 + 2` → `"3.0"`.
     #[inline]
     pub fn parse_lexical(s: &str) -> Option<Dec> {
         let s = s.trim();
@@ -151,10 +150,14 @@ impl Dec {
         Some(Dec { mant, scale: frac.len() as u32 })
     }
 
-    /// EXACT decimal division. The result's scale is the SMALLEST `s >= 1` at which the
-    /// quotient terminates (`0 / 2 = "0.0"`, `11.1 / 5 = "2.22"`); a non-terminating
-    /// quotient is rounded half-up at scale 18. `None` on overflow (caller falls back
-    /// to double); the caller must reject a zero divisor first (type error).
+    /// Uses the smallest exact scale from 1 through 18, or rounds at scale 18
+    /// with ties away from zero. Returns `None` if checked scaling or conversion
+    /// of the quotient magnitude to `i128` fails.
+    ///
+    /// # Panics
+    ///
+    /// Panics on a zero divisor. With overflow checks, extreme scales can also
+    /// cause a panic in the exponent calculation.
     #[inline]
     pub fn checked_div(self, o: Dec) -> Option<Dec> {
         debug_assert!(o.mant != 0);
@@ -329,8 +332,8 @@ impl Dec {
 
 /// Splits a decimal lexical into (negative, integer-digits, fraction-digits), normalised
 /// (no leading zeros on the integer part, no trailing zeros on the fraction). `None` if
-/// the lexical is not digits with at most one `.`. Shared with the engine's exact
-/// decimal-string comparison and significant-digit count.
+/// the trimmed input, after an optional sign, contains anything except ASCII digits
+/// and at most one decimal point, or has no digits.
 #[inline]
 pub fn split_decimal(s: &str) -> Option<(bool, &str, &str)> {
     let s = s.trim();
@@ -345,7 +348,7 @@ pub fn split_decimal(s: &str) -> Option<(bool, &str, &str)> {
     Some((neg, int.trim_start_matches('0'), frac.trim_end_matches('0')))
 }
 
-/// Exact comparison of two plain decimal lexicals (`[+-]?digits(.digits)?`) of ANY
+/// Exact comparison of two decimal lexicals accepted by [`split_decimal`] of ANY
 /// length — pure string arithmetic, no `f64` and no `i128` bound. `None` if either
 /// lexical is not a well-formed decimal. Signed zeros (`-0`, `-0.0`) compare equal to
 /// zero. This is the string-exact tier [`Num::cmp_total`]'s f64-tie disambiguation
@@ -514,12 +517,9 @@ impl Num {
         }
     }
 
-    /// The TOTAL order over numeric values used by the SPARQL `ORDER BY` extension
-    /// (the `CompareTerm::exact_cmp` hook of `sparq_substrate::compare`) —
-    /// sq-wjl8i. Unlike the relational comparison (XPath `op:numeric-*`, where a
-    /// float/double operand PROMOTES the pair to a possibly-collapsing `f64` and `NaN`
-    /// is incomparable), this is the **exact-rational** order over the values,
-    /// totalised:
+    /// The total order for `ORDER BY` (`CompareTerm::exact_cmp`). It compares
+    /// exact rational values and places `NaN` first. [`Self::cmp_relational`]
+    /// promotes mixed floating pairs to `f32` or `f64` and leaves `NaN` incomparable.
     ///
     /// - `NaN` sorts FIRST (before `-INF`), and `NaN == NaN` — the fixed position that
     ///   makes the order total (the choice XPath 3.1's `fn:sort` makes: "NaN least");
@@ -747,10 +747,10 @@ impl Num {
         }
     }
 
-    /// XSD CANONICAL lexical form of the value: integers as plain digits; decimals
-    /// preserving the arithmetic scale ("3.0" for 1.0+2, "3" for CEIL(2.5)); float /
-    /// double in mantissa-E-exponent form with a mandatory fractional digit ("3.21E4",
-    /// "2.0E-1") and NaN / INF / -INF spelled per XSD.
+    /// Integers use plain digits and decimals preserve their scale. Integral
+    /// floats and doubles with magnitude below `1e15` use plain integer form.
+    /// Other finite floats and doubles use scientific notation. Special values
+    /// use `NaN`, `INF` or `-INF`.
     pub fn lexical(self) -> String {
         match self {
             Num::Int(i) => i.to_string(),
@@ -778,7 +778,7 @@ impl Num {
         }
     }
 
-    /// STRICT XSD-canonical lexical: a FINITE float/double always in mantissa-E-exponent
+    /// As [`Num::lexical`], with finite floats and doubles always in mantissa-E-exponent
     /// form ("3.21E4", "1.0E2"), never plain. The specials keep their XSD spellings
     /// (`INF` / `-INF` / `NaN` — not scientific), delegating to [`Num::lexical`]. The W3C
     /// aggregate expected results use this scientific form for MIN/MAX/SUM, while arithmetic
@@ -891,10 +891,9 @@ impl Num {
     }
 }
 
-/// Free-function alias of [`Num::of_literal`]: the typed numeric value of a literal, or
-/// `None` if it is not a well-formed numeric (an ill-formed numeric operand is a SPARQL
-/// type error; a language-tagged literal is never numeric). This is the substrate's
-/// public literal → numeric-tower classifier the engine and a value-space reasoner share.
+/// Alias of [`Num::of_literal`]. Returns `None` for nonnumeric datatypes, malformed
+/// values, language-tagged literals or integers and decimals beyond the supported
+/// precision.
 #[inline]
 pub fn as_numeric(l: &oxrdf::Literal) -> Option<Num> {
     Num::of_literal(l)
@@ -1010,10 +1009,9 @@ fn integral_lexical(i: i64, negative: bool) -> String {
     }
 }
 
-/// Float/double serialisation: an INTEGRAL value prints as a plain integer ("6",
-/// "1050" — matching the dominant convention across the W3C expected results, which
-/// mix plain and scientific forms); anything else uses the XSD canonical
-/// mantissa-E-exponent form with a mandatory fractional digit ("2.0E-1", "1.5E1").
+/// Integral doubles with magnitude below `1e15` use plain integer form. Other
+/// finite doubles use scientific notation with a fractional digit. Special values
+/// use `NaN`, `INF` or `-INF`.
 pub fn fmt_xsd_double(v: f64) -> String {
     if v.is_nan() {
         return "NaN".to_string();

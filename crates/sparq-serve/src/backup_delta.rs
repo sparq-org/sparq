@@ -18,7 +18,7 @@
 //!
 //! A delta is its OWN artifact kind with its own magic ([`DELTA_MAGIC`]) and version, so it can
 //! never be confused with a base ([`backup`](crate::backup) keeps `SPARQ-BACKUP` v1) and so an
-//! `import_base`/`import_delta` mismatch fails closed at the magic line. The layout mirrors the
+//! `backup::import`/`import_delta` mismatch fails at the magic line. The layout mirrors the
 //! base's line-oriented textual header (trivially inspectable, version-stable), followed by TWO
 //! N-Quads bodies — the quads INSERTED and the quads DELETED between `from` and `to`:
 //!
@@ -58,9 +58,8 @@
 //! [`import_delta`](crate::backup_delta::import_delta) rejects — never partially applies — a delta
 //! whose magic, version, header shape, body lengths or body digests do not check out;
 //! [`replay`](crate::backup_delta::replay) additionally rejects a
-//! gapped/overlapping/out-of-order chain. A corrupt or discontinuous stream yields a
-//! [`BackupError`] and the in-progress graph is discarded, so a PITR that fails leaves a clean
-//! error rather than a silently-wrong store.
+//! gapped/overlapping/out-of-order chain. Replay updates the graph in place.
+//! On error, the caller must discard the partially replayed graph.
 //!
 //! **Out of scope (a separate concern), same as the base:** at-rest encryption + cryptographic
 //! authenticity. The digests are the SAME non-cryptographic FNV-1a checksum the base uses — they
@@ -404,8 +403,8 @@ fn check_line_count(body: &str, count: u64, which: &str) -> Result<(), BackupErr
 /// the previous delta's `to_generation`); a gap, an overlap, or an out-of-order delta is rejected
 /// **fail-closed** ([`BackupError::Corrupt`]) and `graph` is left as it was at the last good step
 /// — the caller discards a partially-replayed graph rather than serving a wrong store. Returns
-/// the [`BackupMeta`] of the recovered point (the last delta's epoch vector + `to_generation`, or
-/// the unchanged `base_meta` for an empty chain).
+/// the [`BackupMeta`] of the recovered point. An empty chain keeps the base generation
+/// and epochs. The triple count is always recomputed from `graph`.
 ///
 /// The chain must be **same-lineage** with the base (see the module boundary): the deltas are the
 /// writer history of that base, replayed onto it.

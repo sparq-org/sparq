@@ -600,15 +600,12 @@ fn decode_dict(
     })
 }
 
-/// (sq-q6a1 / sq-7ge0) Per-stage wall-clock split of the direct decode, for
-/// the `bench/parse` HDT bench. This is MEASUREMENT-ONLY metadata: it is populated solely
-/// by [`graph_from_reader_timed`] (the production [`graph_from_reader`] passes `None` and
-/// times nothing), so it cannot change decoder behaviour. The three COARSE stages mirror
-/// the plan's §4 split:
+/// Wall-clock durations recorded by [`graph_from_reader_timed`].
+/// [`graph_from_reader`] does not store timings. The three main stages are
 ///
 ///  * `dict` — control/header read + four-section PFC dictionary decode+intern.
 ///  * `scan` — triples-section read (bitmaps/sequences) + the SPO id-translation
-///    walk that builds the `Vec<[Id; 3]>` (today fused with `build` in the bench).
+///    walk that builds the `Vec<[Id; 3]>`.
 ///  * `build` — `Graph::from_parts` (sort + permutation-index build).
 ///
 /// sq-7ge0 adds a FINER split so the bench can localise where direct-decode
@@ -802,10 +799,13 @@ impl TripleCollector for FilteredStats {
     }
 }
 
-/// Direct HDT -> sparq [`Graph`] decode (H1–H4 + H6). Reads control info + header +
-/// the four-section PFC dictionary (CRC-validated via the upstream reader), then
-/// decodes the triples section's bitmaps/sequences directly and emits SPO
-/// id-triples — never constructing the upstream wavelet matrix / OP-index.
+/// Decodes an uncompressed HDT stream into a [`Graph`]. Use [`crate::load_reader`]
+/// for automatic decompression. The direct decoder reads the four-section PFC
+/// dictionary and SPO BitmapTriples without building upstream query indexes.
+///
+/// # Errors
+/// Read failures, invalid checksums, unsupported triple formats or orders and
+/// term conversion errors propagate.
 pub fn graph_from_reader<R: BufRead>(reader: R) -> Result<Graph, Error> {
     decode_reader_with(reader, None, |_dict, capacity| {
         AllTriples(Vec::with_capacity(capacity))
@@ -834,10 +834,8 @@ pub(crate) fn stats_from_reader_filtered<R: BufRead>(
     })
 }
 
-/// (sq-q6a1) Identical decode to [`graph_from_reader`], but records the
-/// per-stage wall-clock split into `timings`. The decode path is byte-for-byte the
-/// same (the timing only reads `Instant::now()` at the existing stage boundaries);
-/// this exists for `bench/parse`'s 3-way HDT split and is NOT a production path.
+/// Decodes as [`graph_from_reader`] and records wall-clock durations in `timings`.
+/// On error, timings for completed stages may already have been written.
 pub fn graph_from_reader_timed<R: BufRead>(
     reader: R,
     timings: &mut StageTimings,

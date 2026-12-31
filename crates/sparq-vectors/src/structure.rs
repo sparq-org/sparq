@@ -5,16 +5,10 @@
 //! structure-aware-vectorisation epic. It is **opt-in** (the `structure` cargo feature, off by
 //! default) and changes **nothing** in the default `sparq-vectors` build or the core engine.
 //!
-//! # What this is — and, honestly, what it is NOT
+//! # Preprocessing and training
 //!
-//! `sparq-vectors` is a vector-**search** + **import** surface: embeddings are produced
-//! **out-of-process** (see [`crate::embed`]) and the crate has **no KGE training path** — no
-//! TransE / ComplEx / RotatE, no triple-scoring, no learning loop, no negative-sampling consumer.
-//! P0 of the design ("restrict KGE *corruptions* to type-valid entities") therefore presupposes a
-//! trainer that does not exist in-tree. Rather than build a large new training subsystem blind
-//! (the design review #996 may reshape it), this module ships the two **buildable, additive**
-//! halves of P0 as reusable primitives an out-of-process trainer (or a future in-tree KGE block)
-//! consumes:
+//! The optional `kge` feature provides a DistMult and ComplEx trainer. It uses these
+//! primitives, which are also available to external trainers.
 //!
 //! 1. **closure-before-vectorise** ([`close_for_vectorise`] / [`materialise_closure`]) — run the
 //!    `sparq-reason` closure ([`Profile::Rdfs`] or [`Profile::OwlRl`]) over the graph **before** the
@@ -27,16 +21,13 @@
 //!    `rdfs:domain`/`rdfs:range` **and** observed domain/range histograms) over the **closed**
 //!    graph.
 //!
-//! The KGE trainer that *consumes* these negatives is the deferred remainder (bead noted in the
-//! crate README / SKILL). This module trains nothing and serves no exact answer.
-//!
 //! # The on/off ablation hook (load-bearing, design §6.B)
 //!
 //! Every prior in this epic ships **behind an on/off ablation** and is adopted **only on measured
 //! lift** — no accuracy claim is made in advance. [`SamplingMode`] is that switch:
 //! [`SamplingMode::Unconstrained`] reproduces vanilla uniform corruption; [`SamplingMode::TypeConstrained`]
 //! applies the domain/range restriction. A harness runs the *same* sampler in both modes and
-//! compares Hits@k / MRR downstream. **No benchmark numbers exist; none are claimed here.**
+//! compares Hits@k / MRR downstream.
 
 use rustc_hash::{FxHashMap, FxHashSet};
 use sparq_core::dict::{Id, TermParts};
@@ -428,8 +419,8 @@ impl<'a> NegativeSampler<'a> {
     }
 
     /// Sample up to `n` negatives for the positive triple `(h, r, t)` corrupting `side`, using
-    /// `seed` to drive a deterministic stream. Returns fewer than `n` only when the admissible
-    /// pool is exhausted (e.g. a tightly-typed predicate with few range entities).
+    /// `seed` to drive a deterministic stream. Results are distinct. Sampling stops after
+    /// `max(64, 8 * pool.len())` attempts even if more admissible candidates exist.
     ///
     /// **Sort-preserving corruption:** the candidate pool is chosen by the *sort of the term being
     /// replaced* — a quoted-term slot draws only from the quoted pool, an atomic slot only from

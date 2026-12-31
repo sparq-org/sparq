@@ -7,8 +7,7 @@
 //! deterministic. By expressing extraction as the [`Extractor`] trait we can:
 //!
 //! - run CI entirely on [`RecordedExtractor`] (replays [`super::FIXTURE_EXTRACTIONS`]), and
-//! - drop in a real cheap-model batch extractor later (Phase 6, `needs-access`) behind the
-//!   *same* trait, with no change to the rest of the pipeline.
+//! - run batches with [`super::extract_live::LiveExtractor`] through the same trait.
 
 use serde_json::Value;
 use std::collections::HashMap;
@@ -28,9 +27,8 @@ pub struct CandidateFinding {
     /// Confidence in `[0, 1]` (the extractor's self-reported weight).
     pub confidence: f64,
     /// The epistemic basis the extractor asserted (`Proven` / `Claimed` / `Conjectured`).
-    /// NOTE: the machine tier is *capped* at `Conjectured` by the literature SHACL shapes;
-    /// a candidate that asserts `Proven` will be quarantined at the SHACL gate even if it
-    /// survives grounding. The pipeline ALSO downgrades it defensively (`super::pipeline`).
+    /// The pipeline emits `Conjectured` for every grounded machine finding, even
+    /// when the extractor proposed `Proven`.
     pub assurance: String,
     /// The justification the extractor gave — REQUIRED by the grounding-resolver to be an
     /// entailed (substring, normalised) span of the source abstract (§4.3).
@@ -56,12 +54,9 @@ pub struct BoundaryReject {
 
 /// The extraction step, abstracted so the live (model) and replay (fixture) implementations
 /// are interchangeable. `extract` takes the normalised source stubs and returns the
-/// candidate Findings per source. A live implementation would call a cheap-model batch
-/// API here; [`RecordedExtractor`] replays a committed tape.
+/// candidate Findings per source. [`RecordedExtractor`] replays a committed tape.
 pub trait Extractor {
-    /// Extract candidate Findings for each source stub. Errors are surfaced (never
-    /// swallowed) so the pipeline can quarantine a source whose extraction failed rather
-    /// than silently produce zero findings for it.
+    /// Extract candidates for the batch. An error aborts the pipeline before grounding.
     fn extract(&self, stubs: &[SourceStub]) -> Result<Vec<CandidateFinding>, String>;
 
     /// The candidates this extractor REJECTED at its defensive boundary, accumulated
@@ -76,7 +71,7 @@ pub trait Extractor {
 
 /// The **replay** extractor: returns the candidate Findings recorded in a committed tape,
 /// keyed by source DOI. Makes NO network/model call — it is a pure lookup over the parsed
-/// fixture. This is the only [`Extractor`] shipped in Phase 5.
+/// fixture. Each input stub replays its candidates in tape order. Unknown DOIs add none.
 #[derive(Debug, Clone)]
 pub struct RecordedExtractor {
     by_doi: HashMap<String, Vec<CandidateFinding>>,
@@ -84,7 +79,13 @@ pub struct RecordedExtractor {
 
 impl RecordedExtractor {
     /// Build a replay extractor from a recorded extraction tape (the
-    /// [`super::FIXTURE_EXTRACTIONS`] JSON shape). Pure; no I/O beyond reading the string.
+    /// [`super::FIXTURE_EXTRACTIONS`] JSON shape). For repeated normalised DOIs the last
+    /// entry replaces earlier entries.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for invalid JSON, missing or mistyped required fields, an empty
+    /// source DOI or confidence outside the inclusive range from zero to one.
     pub fn from_tape(json: &str) -> Result<Self, String> {
         let root: Value =
             serde_json::from_str(json).map_err(|e| format!("extraction tape JSON: {}", e))?;

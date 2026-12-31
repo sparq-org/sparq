@@ -49,9 +49,9 @@
 //!   one partition — a per-record key would shard the stream and destroy commit order.
 //! - **Fail-closed on a trimmed offset.** If retention dropped the records a resuming relay
 //!   still needs, [`pump`](BrokerRelay::pump) returns an error rather than silently skipping
-//!   them. Feed [`delivered_through_seq`](BrokerRelay::delivered_through_seq) into
-//!   [`RetentionPolicy::acked_through_seq`](crate::change_stream::RetentionPolicy::acked_through_seq)
-//!   and that cannot happen: retention will not drop a segment the relay has not delivered.
+//!   them. Set `RetentionPolicy::acked_through_seq` to the lowest acknowledged
+//!   offset across consumers. Until all have an offset, defer retention. A value
+//!   of `None` leaves age and size pruning unrestricted.
 //! - **A re-base gap record is delivered, not swallowed.** A
 //!   [`ChangeRecord::rebase`](crate::change_stream::ChangeRecord::rebase) marker is encoded as
 //!   an explicit `"op": "REBASE"` entry with `"rebase": true`, so a downstream consumer sees
@@ -62,7 +62,7 @@
 //!
 //! Payloads are **plaintext JSON** and carry no signature: transport security, authenticity
 //! and at-rest encryption are the deployment's concern, exactly as for
-//! [`backup`](crate::backup) and [`change_stream`](crate::change_stream). In particular
+//! `backup` and [`change_stream`](crate::change_stream). In particular
 //! [`NatsSink`] speaks **plain TCP with no TLS** — it is appropriate for a trusted network or
 //! a sidecar on localhost. A deployment that needs TLS, authentication beyond a NATS token,
 //! or broker-side acknowledgement stronger than a `PING`/`PONG` round-trip should implement
@@ -82,8 +82,7 @@ use crate::change_stream::{earliest_retained_seq, read_from, ChangeOp, ChangeRec
 /// Everything that can go wrong delivering a change record to a broker.
 #[derive(Debug)]
 pub enum SinkError {
-    /// Local I/O failed — reading the change log's segments, or persisting the relay's
-    /// delivered-through watermark.
+    /// I/O failed, for example while connecting to NATS or saving the relay watermark.
     Io(io::Error),
     /// The durable change log could not be read (corruption, or a poll offset that retention
     /// already trimmed away — see [`BrokerRelay::pump`]).
@@ -152,8 +151,8 @@ pub struct BrokerMessage {
     /// order is lost. Sinks whose broker has no such concept ignore it.
     pub key: String,
     /// Broker headers (`content-type` plus the seq/generation/rebase metadata). Brokers
-    /// without header support (core NATS `PUB`) ignore these — the same values are in the
-    /// payload.
+    /// without header support (core NATS `PUB`) ignore these. The JSON payload
+    /// includes the sequence number, generation and rebase flag.
     pub headers: Vec<(String, String)>,
     /// The encoded record body — JSON, UTF-8.
     pub payload: Vec<u8>,
@@ -397,9 +396,9 @@ impl fmt::Debug for NatsOptions {
 /// **Core NATS, not JetStream:** a published message is not persisted by the broker, so
 /// delivery is only as durable as the subscriber that is listening. The durable, replayable
 /// copy is the [`change_stream`](crate::change_stream) log this relay reads from — that is the
-/// source of truth, and a relay can always be re-pointed and replayed from it.
-/// [`BrokerMessage::key`] and [`BrokerMessage::headers`] are ignored (core `PUB` carries
-/// neither; the same values are in the payload).
+/// source of truth for as long as the records are retained. Core `PUB` omits
+/// [`BrokerMessage::key`] and [`BrokerMessage::headers`]. The JSON payload
+/// includes the sequence number, generation and rebase flag.
 pub struct NatsSink<S: Read + Write> {
     io: BufReader<S>,
     /// Messages written but not yet confirmed by a `PING`/`PONG` round-trip.
@@ -691,10 +690,9 @@ impl<S: ChangeSink> BrokerRelay<S> {
         &self.consumer
     }
 
-    /// The highest `seq` this relay has delivered AND flushed (`None` before the first
-    /// delivery). Feed it to
-    /// [`RetentionPolicy::acked_through_seq`](crate::change_stream::RetentionPolicy::acked_through_seq)
-    /// so retention never drops a segment this consumer still needs.
+    /// The last offset saved after a successful flush. `None` means no offset has
+    /// been saved. Defer retention in that case because an unset acknowledgement
+    /// bound permits age and size pruning.
     pub fn delivered_through_seq(&self) -> Option<u64> {
         self.delivered_through
     }

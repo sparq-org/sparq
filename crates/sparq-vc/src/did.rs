@@ -36,9 +36,8 @@
 
 use ed25519_dalek::VerifyingKey;
 
-/// The multicodec code for an Ed25519 public key (unsigned-varint `0xed01`). This is
-/// the **standard** W3C `did:key` Ed25519 prefix — the `z6Mk…` form — i.e. byte
-/// sequence `0xed 0x01` followed by the 32-byte compressed point.
+/// The Ed25519 public key multicodec code `0xed`. Its varint encoding `0xed 0x01`
+/// precedes the 32-byte compressed point in a `did:key` Ed25519 identifier (`z6Mk…`).
 pub const MULTICODEC_ED25519_PUB: u64 = 0xed;
 
 /// A parsed DID: its method (`key` / `web`) and method-specific id, with any
@@ -137,6 +136,7 @@ pub trait MlDsa44Resolver {
 
 /// Self-certifying offline `did:key` resolver. [`DidResolver`] requires Ed25519
 /// and [`MlDsa44Resolver`] requires the FPWD ML-DSA-44 Multikey.
+/// The offline Ed25519 resolver accepts the same key for every proof purpose.
 pub struct DidKeyResolver;
 
 /// Encode the FPWD ML-DSA-44 Multikey (varint 0x1210 followed by the raw key).

@@ -155,8 +155,8 @@ pub enum CommitGranularity {
 /// Configuration for the sequenced [`Writer`].
 #[derive(Clone, Debug)]
 pub struct WriterConfig {
-    /// Group-commit window: the first update to arrive opens the window; every
-    /// update arriving before it elapses joins the same batch → one generation.
+    /// Maximum collection time after the first update in a timed batch.
+    /// [`Self::granularity`] controls how the batch is split for publication.
     pub window: Duration,
     /// The window also closes as soon as this many updates are batched
     /// (back-pressure bound; values below 1 are treated as 1).
@@ -164,28 +164,13 @@ pub struct WriterConfig {
     /// Whether a window commits as one generation or as one generation per
     /// commuting run (module docs).
     pub granularity: CommitGranularity,
-    /// (sq-p7kk5) ADAPTIVE group-commit. When `false` (the default,
-    /// unchanged behaviour) the writer always waits the full [`window`](Self::window)
-    /// after the first update, absorbing any concurrent traffic that arrives within
-    /// it into one generation. That fixed wait is pure latency for a **serial /
-    /// low-concurrency** client (one in-flight update at a time — the interactive
-    /// LDP-CRUD shape): the client is blocked on its own ack, so nothing else can
-    /// arrive to fill the window, and it pays ~`window` per update no matter how fast
-    /// the engine is (the engine's `update_in_place` is ~15 µs; the 3 ms default
-    /// window is ~200× that — the measured update-path gap in sq-p7kk5).
+    /// By default the writer collects updates until the window expires, the batch
+    /// fills, a maintenance or restore command arrives, or the queue disconnects.
     ///
     /// When `true` the writer instead DRAINS whatever is already queued
     /// non-blocking (`try_recv`) after the first update and commits as soon as the
-    /// backlog is empty — **no timed wait**. A serial client commits in
-    /// engine-time (µs), not window-time (ms); a genuinely concurrent stream still
-    /// batches every update that had already piled up between the writer's
-    /// iterations, so group-commit amortisation under real load is preserved. It is
-    /// a strict LATENCY improvement with NO change to the mutation/durability
-    /// contract: application stays strict FIFO, per-update atomicity is unchanged,
-    /// every accepted update is still committed, and each committed generation is
-    /// still the serial order. Two clients whose requests genuinely overlap MAY land
-    /// in separate generations rather than one — that only affects epoch-tick
-    /// granularity (a Wave-B cache-key concern), never correctness or visibility.
+    /// backlog is empty. The same batch and command boundaries apply. Updates
+    /// stay in FIFO order, but readers may see more intermediate generations.
     ///
     /// [`max_batch`](Self::max_batch) still bounds a drained backlog. Off by default
     /// so the documented windowed contract is preserved for callers that rely on it;
@@ -239,8 +224,8 @@ pub trait ApplyUpdates: Send + 'static {
     /// (sq-vpx4) Fallible so an applier with a DURABLE side (e.g. the
     /// server's `--persist` mirror) can refuse a batch whose durable commit failed
     /// WITHOUT tearing down the writer thread. `Err(msg)` means "this batch did not
-    /// durably commit": the writer publishes NOTHING for it and fails every pending
-    /// submitter with [`WriteError::Unavailable`] — the fail-closed contract (never
+    /// durably commit". The writer publishes nothing. Rejected updates keep their
+    /// errors and the rest receive [`WriteError::Unavailable`]. The contract (never
     /// ack/publish a write that didn't durably commit) is preserved, but a transient
     /// I/O error (e.g. a brief `ENOSPC` that later clears) becomes a refused request
     /// the client can retry rather than a process-killing panic. The writer thread
@@ -301,15 +286,14 @@ pub trait ApplyUpdates: Send + 'static {
     }
 }
 
-/// Why a submitted update did not land in a published generation.
+/// Why the writer could not confirm a submission.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum WriteError {
-    /// The update failed to apply and was skipped; the rest of its batch
-    /// proceeded (per-update atomicity — module docs). Carries the application
-    /// error (e.g. the SPARQL parse error).
+    /// The update failed during application or replay, or a failed snapshot fork
+    /// prevented the entire batch from proceeding. Carries the error message.
     Rejected(String),
-    /// The writer has shut down (or its thread panicked); the update was not
-    /// applied.
+    /// The writer stopped before acknowledging the request. A commit hook can
+    /// panic after publication, so the update may already be visible.
     Shutdown,
     /// (sq-vpx4) The update applied cleanly in memory but its batch
     /// could NOT be made durable ([`ApplyUpdates::seal`] returned `Err`, e.g. a
@@ -380,8 +364,8 @@ enum Cmd<U, S> {
 /// (sq-ft7u) The second type parameter `S` is the applier's SNAPSHOT type (e.g. the
 /// server's `Graph`): it is the payload of the out-of-band [`restore`](Self::restore) op, which
 /// installs a freshly-built snapshot as the new served lineage (the durable-restore primitive).
-/// It is inferred from the applier at [`spawn`](Self::spawn), so existing call sites that name
-/// only `Writer<U>` keep compiling via the `S = ()` default (no restore payload).
+/// [`spawn`](Self::spawn) infers `S` from the applier. The shorthand `Writer<U>`
+/// requires an applier with `Snapshot = ()`.
 pub struct Writer<U: Send + 'static, S: Send + Sync + 'static = ()> {
     /// `Some` until drop; dropping the sender is what tells the thread to drain.
     tx: Option<mpsc::Sender<Cmd<U, S>>>,
@@ -391,6 +375,9 @@ pub struct Writer<U: Send + 'static, S: Send + Sync + 'static = ()> {
 impl<U: Send + 'static, S: Send + Sync + 'static> Writer<U, S> {
     /// Spawns the writer thread over `ring`, owning `applier` as its snapshot
     /// production strategy.
+    ///
+    /// # Panics
+    /// Panics if the writer thread cannot be started.
     pub fn spawn<A>(
         ring: Arc<GenerationRing<A::Snapshot>>,
         applier: A,
@@ -441,6 +428,9 @@ impl<U: Send + 'static, S: Send + Sync + 'static> Writer<U, S> {
     ///   honest gap record and re-arms recording from the restored generation.
     /// - The hook runs on the writer thread: a panic in it kills the writer (submitters
     ///   see [`WriteError::Shutdown`]). Return, don't panic, on recoverable errors.
+    ///
+    /// # Panics
+    /// Panics if the writer thread cannot be started.
     pub fn spawn_with_commit_hook<A, H>(
         ring: Arc<GenerationRing<A::Snapshot>>,
         applier: A,
@@ -479,8 +469,8 @@ impl<U: Send + 'static, S: Send + Sync + 'static> Writer<U, S> {
     }
 
     /// Submits an update and **blocks until the generation containing it is
-    /// published**, returning that generation's number (the group-commit ack:
-    /// at most one window + one batch application of latency). `touched` is the
+    /// published**, returning its number after any commit hook runs. Earlier batches
+    /// can delay the acknowledgement. `touched` is the
     /// update's epoch tag — the pods (named graphs) it writes, whose epochs
     /// the publish bumps (commutativity grouping never trusts it; that comes
     /// from [`ApplyUpdates::footprint`]).
@@ -491,8 +481,10 @@ impl<U: Send + 'static, S: Send + Sync + 'static> Writer<U, S> {
     /// moment `submit` returns, and a client that round-trips `n` as a session
     /// token can be routed to any replica that has applied through `n`.
     ///
-    /// `Err(Rejected)` means *this* update failed and was skipped while its
-    /// batch proceeded; `Err(Shutdown)` means it was never applied.
+    /// # Errors
+    /// Returns [`WriteError::Rejected`] on fork or application failure,
+    /// [`WriteError::Unavailable`] on seal failure, or [`WriteError::Shutdown`]
+    /// if the writer stops. In the last case the update may already be published.
     pub fn submit(
         &self,
         update: U,

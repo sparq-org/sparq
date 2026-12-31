@@ -62,7 +62,8 @@ struct LexicalIndex {
 pub struct SimConfig {
     pub mode: SignatureMode,
     /// Weigh each element by its predicate's inverse frequency (`1 + ln(|G|/freq(p))`),
-    /// from the store's existing per-predicate stats. `false` = plain Jaccard.
+    /// from the store’s per-predicate stats. `false` sets the base weight to one.
+    /// Hop and inference discounts still apply when enabled.
     pub idf: bool,
     /// Predicates to EXCLUDE from signatures entirely (e.g. `rdf:type` when evaluating
     /// against type ground truth, or noisy provenance predicates).
@@ -78,8 +79,8 @@ pub struct SimConfig {
     /// `k` results — typical for entities whose signature elements all point at
     /// degree-1 neighbors (every event names exactly one sport) — fill the remaining
     /// slots with [`SignatureMode::Predicates`]-style candidates, ranked below every
-    /// exactly-scored result and scored by the predicate-profile Jaccard. `false`
-    /// restores the strict v1 behaviour (only neighbor-level evidence is returned).
+    /// exactly-scored result and scored by predicate-profile Jaccard. `false` disables
+    /// only this tier. Lexical fallback is controlled separately.
     pub profile_fallback: bool,
     /// T-box-aware signature expansion (default `true`, available with the `tbox`
     /// Cargo feature): expand `rdf:type` elements with inferred superclass entries
@@ -149,7 +150,7 @@ const OUT: u8 = 0;
 const IN: u8 = 1;
 
 /// An entity's structural signature: its sorted, deduplicated `(direction, predicate,
-/// neighbor)` elements (neighbor = [`NO_ID`] in [`SignatureMode::Predicates`]) with one
+/// neighbor)` elements (neighbor omitted in [`SignatureMode::Predicates`]) with one
 /// weight per element. Build via [`Sim::signature`]; compare via [`Sim::similarity`] /
 /// [`Sim::similar_by_signature`].
 #[derive(Clone, Debug)]
@@ -250,9 +251,9 @@ impl<'g> Sim<'g> {
         self.excluded.binary_search(&p).is_ok()
     }
 
-    /// The structural signature of `term`, or `None` if the term is not in the graph's
-    /// dictionary. `O(log n + degree)`: one SPO range scan (outgoing) + one OSP/OPS
-    /// range scan (incoming).
+    /// Returns `None` if [`Graph::id_of`] cannot resolve `term`. A resolved term can
+    /// have an empty signature. At depth one, scans outgoing and incoming triples,
+    /// then sorts and deduplicates the elements.
     pub fn signature(&self, term: &Term) -> Option<Signature> {
         let id = self.graph.id_of(term)?;
         Some(self.signature_of_id(id))
@@ -374,7 +375,8 @@ impl<'g> Sim<'g> {
     }
 
     /// Weighted Jaccard similarity of two terms' structural signatures, in `[0, 1]`:
-    /// `Σ w(e) over A∩B / Σ w(e) over A∪B`. 0 if either term is absent from the graph
+    /// [`weighted_jaccard`] sums minimum weights over maximum weights. Returns 0 if
+    /// either term is absent from the graph
     /// or both signatures are empty; 1 iff the (non-empty) signatures are identical.
     /// Symmetric. Cost: two signature builds + one sorted merge.
     pub fn similarity(&self, a: &Term, b: &Term) -> f64 {
@@ -384,10 +386,11 @@ impl<'g> Sim<'g> {
         weighted_jaccard(&self.signature_of_id(a), &self.signature_of_id(b))
     }
 
-    /// The `k` entities most similar to `a` (excluding `a` itself), best first.
+    /// Up to `k` IRIs or blank nodes, excluding `a`. Returns no hits for an absent
+    /// term, an empty signature or `k == 0`. Each tier sorts by descending score,
+    /// breaking ties by ascending dictionary id.
     ///
-    /// **Candidate generation is index-driven, not a full scan.** For each element of
-    /// `a`'s signature, the entities sharing it form one contiguous index range:
+    /// Primary candidate generation scans index ranges for elements of `a`’s signature.
     /// - outgoing `(p, n)`: subjects of `(?, p, n)` — a POS range scan;
     /// - incoming `(p, n)`: objects of `(n, p, ?)` — an SPO range scan;
     /// - [`SignatureMode::Predicates`]: the distinct subjects (PSO) / objects (POS) of
@@ -412,10 +415,8 @@ impl<'g> Sim<'g> {
     /// **Neighbor-sparse fallback** (on by default, [`SimConfig::profile_fallback`]):
     /// when generation yields fewer than `k` candidates, the remaining slots are
     /// filled with entities sharing a `(direction, predicate)` ROLE with `a`,
-    /// ranked below every exactly-scored result and scored by the predicate-profile
-    /// Jaccard (what [`similarity`](Self::similarity) would return in
-    /// [`SignatureMode::Predicates`]). Fallback scores are comparable among
-    /// themselves, not with the exactly-scored block.
+    /// ranked after primary hits by predicate-profile Jaccard. With `lexical` enabled,
+    /// lexical fallback can fill remaining slots last. Scores are comparable within a tier.
     pub fn most_similar(&self, a: &Term, k: usize) -> Vec<(Term, f64)> {
         let Some(id) = self.graph.id_of(a) else {
             return Vec::new();
@@ -1021,8 +1022,8 @@ pub struct SharedElement {
     /// [`SignatureMode::Predicates`] (a predicate-profile element has no neighbor).
     pub neighbor: Option<Term>,
     /// This element's contribution to the weighted-Jaccard NUMERATOR:
-    /// `min(weight_a, weight_b)` — the two weights only differ under the `multi-hop`
-    /// feature's hop attenuation; at depth 1 both equal the predicate's IDF weight.
+    /// `min(weight_a, weight_b)`. Both hop depth and T-box inference can change
+    /// the weight of a shared element.
     pub weight: f64,
 }
 
@@ -1040,8 +1041,8 @@ impl Sim<'_> {
     ///
     /// Deterministic order, strongest evidence first: weight descending, then
     /// predicate / neighbor / direction id ascending. Empty when either term is absent
-    /// from the graph or the signatures share nothing. Cost: two signature builds +
-    /// one sorted merge (the same shape [`similarity`](Self::similarity) pays).
+    /// from the graph or the signatures share nothing. The method builds two signatures,
+    /// merges them and sorts the shared elements.
     pub fn explain_similarity(&self, a: &Term, b: &Term) -> Vec<SharedElement> {
         let (Some(a), Some(b)) = (self.graph.id_of(a), self.graph.id_of(b)) else {
             return Vec::new();
@@ -1092,14 +1093,13 @@ impl Sim<'_> {
 /// similarity of two entities' signature element *sets* (IDF weights play no part in
 /// the estimate — only in the exact re-scoring). The components split into `bands`
 /// LSH bands of `num_hashes / bands` rows each: two entities become candidates for
-/// each other iff they agree on EVERY row of at least one band, so more bands (fewer
-/// rows per band) trade precision for recall. A fixed `seed` makes index builds fully
-/// deterministic.
+/// each other when at least one band hash matches. Hash collisions can add candidates.
+/// More bands trade precision for recall. A fixed seed makes builds deterministic.
 #[cfg(feature = "sketch")]
 #[derive(Clone, Debug)]
 pub struct SketchConfig {
-    /// MinHash components per sketch (default 128). Estimation error shrinks as
-    /// `O(1/√num_hashes)`; memory is `4 · num_hashes` bytes per indexed entity.
+    /// MinHash components per sketch (default 128, minimum one). Component storage
+    /// uses four bytes per component, excluding the index and buckets.
     pub num_hashes: usize,
     /// LSH bands (default 32 — 4 rows per band at the default `num_hashes`). Clamped
     /// to `1..=num_hashes`; when `bands` does not divide `num_hashes` the trailing
@@ -1164,11 +1164,8 @@ pub struct SketchIndex<'s, 'g> {
 
 #[cfg(feature = "sketch")]
 impl<'g> Sim<'g> {
-    /// Builds a [`SketchIndex`] over every entity of this `Sim`'s graph: one full
-    /// scan to enumerate entities, then per entity one signature build plus
-    /// `num_hashes` hashes per element — `O(Σ degree · num_hashes)` total, paid once
-    /// instead of per query. Entities with an empty signature (e.g. every adjacent
-    /// predicate excluded) are not indexed.
+    /// Builds a [`SketchIndex`] over default-graph subjects and objects that are IRIs or
+    /// blank nodes. It sorts and deduplicates their ids and skips empty signatures.
     pub fn sketch_index(&self, cfg: SketchConfig) -> SketchIndex<'_, 'g> {
         let num_hashes = cfg.num_hashes.max(1);
         let bands = cfg.bands.clamp(1, num_hashes);
@@ -1275,11 +1272,7 @@ impl SketchIndex<'_, '_> {
     ///
     /// **Approximation:** recall is probabilistic — an entity at unweighted Jaccard
     /// `s` from `a` becomes a candidate with probability `1 − (1 − s^rows)^bands`
-    /// (identical-signature twins always collide). Unlike [`Sim::most_similar`]
-    /// there is no shares-a-sub-cap-element recall guarantee, and no profile
-    /// fallback. In exchange, per-query cost is the matched buckets plus the exact
-    /// re-scoring — independent of hub-element frequency, which is the point of the
-    /// escape hatch.
+    /// under the ideal MinHash model. The sketch search has no profile or lexical fallback.
     pub fn most_similar(&self, a: &Term, k: usize) -> Vec<(Term, f64)> {
         let Some(id) = self.sim.graph.id_of(a) else {
             return Vec::new();

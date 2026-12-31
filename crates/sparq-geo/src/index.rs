@@ -40,8 +40,8 @@
 //! batch into the index without a rebuild: the geometry nodes touched by the
 //! batch are re-extracted from the (post-delta) graph, their old entries
 //! removed from the R-tree (`rstar` incremental remove) and the new state
-//! inserted (`rstar` incremental insert) — O(batch × log n) instead of the
-//! O(n log n) rebuild. Deltas apply to the DEFAULT graph (sparq's
+//! inserted (`rstar` incremental insert). Finding old entries scans the slots.
+//! Deltas apply to the DEFAULT graph (sparq's
 //! `Graph::apply_delta` semantics); named-graph entries are untouched.
 
 #[cfg(feature = "topology_index")]
@@ -404,13 +404,14 @@ impl GeoIndex {
         }
     }
 
-    /// All indexed entries (one per entity/geometry pair; extraction order on
-    /// a fresh build, arbitrary after incremental updates).
+    /// All indexed entries in extraction order on a fresh build, arbitrary after
+    /// updates. Each indexed serialization contributes one entry per distinct owner
+    /// or one for the subject itself if unowned.
     pub fn entries(&self) -> impl Iterator<Item = &Entry> {
         self.slots.iter().filter_map(|s| s.as_ref())
     }
 
-    /// Number of indexed entity/geometry pairs.
+    /// Number of live entries, including repeated entity/geometry pairs.
     pub fn len(&self) -> usize {
         self.tree.size()
     }
@@ -419,9 +420,9 @@ impl GeoIndex {
         self.tree.size() == 0
     }
 
-    /// `geo:asWKT` triples that were NOT indexed (cumulative over the build
-    /// and any [`apply_delta`](Self::apply_delta) calls): non-wktLiteral
-    /// objects, unparseable WKT, or non-geographic CRSs.
+    /// Skipped serialization objects, counted at build time and again on each
+    /// re-extraction by [`apply_delta`](Self::apply_delta). This includes unsupported
+    /// datatypes, parse failures, empty geometries and non-geographic CRSs.
     pub fn skipped(&self) -> usize {
         self.skipped
     }
@@ -451,10 +452,10 @@ impl GeoIndex {
 
     /// Mirrors a [`Graph::apply_delta`] batch into the index: call with the
     /// SAME graph (after its `apply_delta`) and the same insert/delete triple
-    /// batches. Every geometry node the batch touches — as a `geo:asWKT`
-    /// subject or a `geo:hasGeometry`/`geo:hasDefaultGeometry` object — is
+    /// batches. Every geometry node the batch touches as a serialization
+    /// subject or a `geo:hasGeometry`/`geo:hasDefaultGeometry` object is
     /// re-extracted from the graph's CURRENT state: its old entries leave the
-    /// R-tree, its new ones enter it (both incremental; O(batch × log n)).
+    /// R-tree and new ones enter it. Finding old entries scans all slots.
     /// Non-geo triples in the batch are ignored, so it is safe (just a no-op)
     /// to forward every update batch. Deltas affect default-graph entries
     /// only, matching `Graph::apply_delta`.
@@ -663,10 +664,11 @@ impl GeoIndex {
         }
     }
 
-    /// All entities whose geometry lies within `meters` great-circle metres of
+    /// One result per matching entry within `meters` great-circle metres of
     /// `center` (a CRS84 long/lat point), nearest first, truncated to `limit`
-    /// (when given). Distance to an extended geometry is to its (spherical)
-    /// closest point. Balls crossing the antimeridian are handled (split into
+    /// (when given). Entities can repeat. Distance to a geometry is to its (spherical)
+    /// closest point. Entries with indeterminate distance are skipped.
+    /// Balls crossing the antimeridian are handled (split into
     /// two windows internally).
     pub fn within_distance(
         &self,
@@ -700,8 +702,9 @@ impl GeoIndex {
         hits
     }
 
-    /// Convenience: [`within_distance`](Self::within_distance) from a wktLiteral
-    /// point lexical form. sq-bif.19
+    /// Like [`within_distance`](Self::within_distance) with a WKT point.
+    /// Parse errors propagate. A non-point gives `GeoError::Unsupported`.
+    /// Supply geographic coordinates as the CRS is not checked here.
     pub fn within_distance_wkt(
         &self,
         center_wkt: &str,
@@ -717,8 +720,8 @@ impl GeoIndex {
         Ok(self.within_distance(center, meters, limit))
     }
 
-    /// The `k` entities nearest to `center` (great-circle metres, nearest
-    /// first). Exact under the same metric as
+    /// Up to `k` nearest entries (great-circle metres, nearest first). Entities may repeat.
+    /// Exact under the same metric as
     /// [`within_distance`](Self::within_distance): an
     /// expanding-radius search (×4 per round) that stops once `k` results fit
     /// inside the current radius or the radius covers the whole Earth.
@@ -749,9 +752,9 @@ impl GeoIndex {
         }
     }
 
-    /// All entities whose geometry intersects `geometry` (simple-features
-    /// `sfIntersects`, evaluated in long/lat degree space). The argument must
-    /// be in a geographic CRS, matching the indexed geometries; its
+    /// One entity per entry intersecting `geometry`, in tree traversal order.
+    /// Entities can repeat. Empty or non-geographic inputs give no matches.
+    /// The test uses `sfIntersects` in long/lat degrees. The argument's
     /// coordinates are taken as written (no antimeridian wrapping — the
     /// refinement itself is planar in degree space). It has no limit on the work, which
     /// can grow with the product of the vertex counts.
@@ -849,9 +852,8 @@ impl GeoIndex {
 
     /// The distinct geometry LITERALS whose geometry lies within `meters` great-circle
     /// metres of `center` — a candidate superset for `geof:distance(?g, center) <(=) r`.
-    /// Reuses the exact metric refinement of [`within_distance`](Self::within_distance),
-    /// so the only false positives are from MULTIPLE literals sharing one entity (the set
-    /// is keyed on the literal, not the entity).
+    /// Uses the same distance test as [`within_distance`](Self::within_distance)
+    /// for each entry, then removes duplicate literals.
     pub fn within_distance_literals(&self, center: Point<f64>, meters: f64) -> Vec<Term> {
         let windows = Self::ball_windows(center, meters);
         let mut seen: FxHashSet<u32> = FxHashSet::default();
@@ -903,7 +905,8 @@ impl GeoIndex {
     /// prepares the constant region once, and applies the DE-9IM relation to
     /// each candidate. Unlike [`bbox_candidate_literals`](Self::bbox_candidate_literals),
     /// the returned set is exact rather than a candidate superset. Empty and
-    /// non-geographic regions return an empty set.
+    /// non-geographic regions return an empty set. A failed preparation also returns
+    /// an empty set. Candidates that exceed the relation work limit are skipped.
     #[cfg(feature = "topology_index")]
     #[cfg_attr(docsrs, doc(cfg(feature = "topology_index")))]
     pub fn within_region_literals(&self, region: &GeoGeometry) -> Vec<Term> {

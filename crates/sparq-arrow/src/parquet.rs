@@ -29,7 +29,8 @@ fn decode_error(error: ArrowLibraryError) -> ArrowError {
 ///
 /// The Parquet file contains the exact Arrow batch produced by [`to_record_batch`]: one
 /// nullable five-field RDF-term struct per variable. No Parquet-specific term encoding
-/// is introduced, so [`from_parquet_bytes`] is a row-for-row inverse.
+/// is introduced. [`from_parquet_bytes`] restores the projected rows. Missing cells
+/// become unbound and extra cells are ignored.
 ///
 /// # Errors
 ///

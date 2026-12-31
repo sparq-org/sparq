@@ -17,7 +17,7 @@
 //!    <inner> }` — so the remote returns only the rows that can survive the local join
 //!    (the brTPF/FedX "bound join", bead sq-sjkj). This is ON by default and
 //!    correctness-preserving; it FALLS BACK to forwarding the bare pattern verbatim
-//!    when it does not apply (variable endpoint, no bound join var, a join key bound to
+//!    when it does not apply (no bound join variable, a join key bound to
 //!    a blank node, …). The block size is the one OPT-IN tuning knob
 //!    ([`with_service_bound_join_block_size`] / `SPARQ_SERVICE_BIND_BLOCK`,
 //!    default `DEFAULT_BIND_BLOCK`). The remote relation that is NOT bound-joined is
@@ -28,9 +28,9 @@
 //!    preferred but XML is accepted as a fallback).
 //! 3. The response is parsed INCREMENTALLY (`parse_results_into`, bead sq-my8wd.4):
 //!    each solution row (`Vec<Option<Term>>`, `None` = unbound) is handed to the
-//!    caller's row sink AS IT IS PARSED — the parser never materialises the whole
-//!    remote relation, and a sink error aborts the parse. The body is content-sniffed:
-//!    a leading `{` is parsed as SPARQL-Results-JSON (`parse_srj_into`); a leading
+//!    caller’s row sink once the header is known. A sink error aborts the parse.
+//!    The body is content-sniffed by its first non-whitespace character.
+//!    A leading `{` is parsed as SPARQL Results JSON (`parse_srj_into`) and a leading
 //!    `<` as SPARQL-Results-XML (`parse_srx_into`). The XML path matters because
 //!    some endpoints ignore `Accept` and always return XML — without it the whole
 //!    SERVICE call would fail (bead sq-ycu).
@@ -44,12 +44,10 @@
 //!
 //! * the raw response BODY is capped at a finite limit (`SERVICE_MAX_BODY_BYTES`, the
 //!   native transport's read limit) — a runaway endpoint cannot stream unbounded bytes;
-//! * parsing is per-row streaming for BOTH result formats: the SRJ parser walks the
-//!   `results.bindings` array one binding object at a time (never building a whole-
-//!   document JSON DOM), and the SRX parser was already event-driven — so the parser's
-//!   own working state is one solution, not the relation;
-//! * the consumer interns rows to id-level `Bindings` on arrival, so the only
-//!   result-sized state is the compact id relation the join itself requires.
+//! * XML parsing is event-driven. JSON parsing processes one binding at a time
+//!   when the header comes first. Otherwise it buffers bindings until the header arrives.
+//! * The consumer interns rows as they arrive. Once the header is known, the
+//!   consumer retains the compact id relation for the join.
 //!
 //! Result-equivalence with the previous collect-everything path (identical rows,
 //! multiplicity AND order, and identical errors on malformed documents) is pinned by
@@ -62,14 +60,14 @@
 //!
 //! ## `SERVICE SILENT`
 //!
-//! Any error (DNS, connection, non-2xx status, malformed body) is swallowed when the
+//! Remote failures (DNS, connection, HTTP error or malformed body) are swallowed when the
 //! pattern is `SILENT`: evaluation yields the join identity (a single empty solution),
 //! so the surrounding query keeps its existing bindings rather than failing. Without
-//! `SILENT`, the error propagates and fails the query.
+//! `SILENT`, the error propagates. The endpoint cap applies even under `SILENT`.
 //!
 //! ## Transport seam (testability)
 //!
-//! The HTTP call sits behind the [`Transport`] trait. Production uses [`HttpTransport`]
+//! The engine reads through [`ReaderTransport`]. Native builds use `HttpTransport`
 //! (ureq, a tiny blocking client — gated off wasm). Tests inject a canned-response or
 //! local-loopback transport, so the SRJ parser and the algebra integration are
 //! exercised without a public network dependency.
@@ -83,17 +81,14 @@
 //! bind-join *per distinct endpoint IRI*, tagging each remote row with its `?ep` so the
 //! surrounding join re-attaches it (see `exec::bound_join_variable_endpoint`). A left
 //! solution whose `?ep` is UNBOUND or not an IRI names no valid endpoint and contributes
-//! no federated answer. A TOP-LEVEL `SERVICE ?ep` with nothing to bind it (no surrounding
-//! relation) has no endpoint to call and is still rejected with a clear error (or, under
-//! `SILENT`, the empty result) — see `exec::eval_service`.
+//! no endpoint to dispatch to. Without a usable endpoint binding the engine returns
+//! an error, or one empty solution under `SILENT`.
 //!
 //! ## Timeout
 //!
-//! The remote round-trip is bounded by the active `QueryBudget`
-//! deadline (bead sq-d4p): [`HttpTransport::with_budget`] caps its socket timeout at the
-//! budget's remaining time (never above the built-in `DEFAULT_SERVICE_TIMEOUT`), so a
-//! query under a tight deadline does not block for the full default on an unresponsive
-//! endpoint. With no deadline installed the built-in default applies.
+//! On native targets `HttpTransport::with_budget` clamps the remaining query time
+//! to a request timeout between 50 milliseconds and 30 seconds. With no deadline
+//! it uses 30 seconds. A request can outlast a shorter query deadline.
 
 use oxrdf::{BlankNode, Literal, NamedNode, NamedOrBlankNode, Term, Triple, Variable};
 
@@ -109,7 +104,7 @@ impl<F: FnMut(Vec<Option<Term>>) -> Result<(), String>> RowSink for F {}
 
 /// Abstracts the HTTP round-trip so tests can inject a fake endpoint. `query` is the
 /// SPARQL query string; the return is the raw response body (expected to be
-/// SPARQL-Results-JSON) or a transport error string.
+/// SPARQL Results JSON or XML) or a transport error string.
 pub trait Transport {
     fn fetch(&self, endpoint: &str, query: &str) -> Result<String, String>;
 }
@@ -120,14 +115,10 @@ pub trait Transport {
 ///
 /// The production `HttpTransport` implements this by handing back the ureq response
 /// body reader directly (with the same `SERVICE_MAX_BODY_BYTES` body cap enforced by
-/// the limit-wrapped reader). Test transports that implement `Transport` get a blanket
-/// impl via `TransportAsReader` so the streaming path is exercised without rewriting
-/// every canned-mock.
+/// the limit-wrapped reader). Wrap a [`Transport`] in [`TransportAsReader`] to read
+/// a buffered response.
 ///
-/// Compared to `Transport`, the contract change is only in what the body-read lifecycle:
-/// * The returned `Read` MUST be fully consumed (or EOF encountered) before the method
-///   is called again; it borrows from the response, so the caller may not hold it
-///   across calls.
+/// * A reader may borrow the transport. The caller can drop it early on error.
 /// * On any I/O error mid-stream the `Read::read` impl returns `Err`. The parser
 ///   treats any mid-stream error as a SERVICE failure (the same as a transport error).
 #[cfg(feature = "service")]
@@ -176,10 +167,8 @@ pub fn eval_remote_into<F: RowSink>(
 }
 
 /// Reader-seam variant of [`eval_remote_into`]: send `query` to `endpoint` via
-/// `transport`, receive the response body as a `Read` stream (NOT buffered into a
-/// `String`), content-sniff + parse it incrementally, and call `on_row` for each
-/// parsed solution. Peak memory stays below the response body size — the body is
-/// never materialised in full. (bead sq-my8wd.5)
+/// `transport`, detect JSON or XML and call `on_row` for each solution. JSON
+/// bindings that precede the header are buffered until the header arrives.
 ///
 /// SILENT handling is the caller's responsibility (it owns the join-identity fallback,
 /// and must discard whatever the sink accumulated when this returns `Err`).
@@ -413,8 +402,8 @@ pub fn with_service_bound_join_block_size<R>(n: usize, f: impl FnOnce() -> R) ->
 /// generic (it names no endpoint) so it is safe to surface to the client.
 pub const SERVICE_REMOTE_CAP_MARKER: &str = "SERVICE remote-request cap exceeded";
 
-/// The per-query SERVICE remote-request cap in force for the current scope, or `None`
-/// when no cap is active (the default). (sq-b93pv)
+/// Maximum distinct endpoints per variable SERVICE evaluation, or `None` if uncapped.
+/// Separate evaluations and multiple binding blocks can issue more requests.
 #[cfg(feature = "service")]
 pub fn remote_request_cap() -> Option<usize> {
     knob::get(&knob::REMOTE_CAP, "SPARQ_SERVICE_REMOTE_CAP")
@@ -463,7 +452,12 @@ pub fn with_service_remote_request_cap<R>(n: usize, f: impl FnOnce() -> R) -> R 
 /// `VALUES ?v { v1 v2 }` form; multi-variable blocks use the parenthesised
 /// `VALUES (?a ?b) { (a1 b1) (a2 b2) }` form. `UNDEF` is never emitted: the caller
 /// only pushes fully-bound tuples (a tuple with an unbound join var falls back to
-/// the verbatim path), so every cell is a concrete term.
+/// the verbatim path), so every cell is a concrete term. Supply one term per variable.
+/// The function preserves tuple order and duplicates. With one variable it uses only
+/// the first term in each tuple. With any other variable count it writes every term.
+///
+/// # Panics
+/// Panics if `vars` has one variable and any tuple is empty.
 #[cfg(feature = "service")]
 pub fn render_values_block(vars: &[Variable], tuples: &[Vec<Term>]) -> String {
     use std::fmt::Write as _;
@@ -1831,7 +1825,7 @@ impl Drop for ServiceScopeGuard {
 
 /// The real network transport: a blocking ureq POST with the SPARQL query
 /// form-encoded in the body and an `Accept` header that prefers SPARQL-Results-JSON but
-/// also accepts SPARQL-Results-XML (the response is content-sniffed by `parse_results`).
+/// also accepts SPARQL Results XML. Both response readers limit the body to 1 GiB.
 ///
 /// Gated to `cfg(not(wasm32))` AND the `service` feature so neither ureq nor any of
 /// its TLS stack ever enters the wasm bundle.
@@ -1856,20 +1850,13 @@ pub(crate) const MIN_SERVICE_TIMEOUT: std::time::Duration = std::time::Duration:
 
 #[cfg(all(feature = "service", not(target_arch = "wasm32")))]
 impl HttpTransport {
-    /// Construct a transport whose per-request timeout is the active query budget's
-    /// remaining time, capped by the built-in `DEFAULT_SERVICE_TIMEOUT`. (sq-d4p)
+    /// Construct a transport with a per-request timeout based on the remaining budget.
     ///
     /// `remaining` is the time left until the `QueryBudget`
     /// deadline (from `exec::budget::remaining_timeout`):
     /// * `None` — no deadline installed → use the built-in default in full.
-    /// * `Some(d)` — bound the remote round-trip by `min(d, default)`, so a query under
-    ///   a tight deadline does not block for the full default on an unresponsive
-    ///   endpoint. (The budget's *local* cooperative check only fires AFTER the blocking
-    ///   HTTP call returns, so without this cap the deadline would not bite the remote
-    ///   call.) A non-zero floor (`MIN_SERVICE_TIMEOUT`) is applied so a nearly- or
-    ///   just-expired deadline still attempts a quick round-trip rather than a
-    ///   guaranteed-instant failure; the local budget check then converts an
-    ///   over-deadline query into the timeout error.
+    /// * `Some(d)` — clamp the timeout to at least 50 milliseconds and at most
+    ///   the default of 30 seconds. The engine checks its deadline after the call.
     pub fn with_budget(remaining: Option<std::time::Duration>) -> Self {
         let timeout = match remaining {
             None => DEFAULT_SERVICE_TIMEOUT,

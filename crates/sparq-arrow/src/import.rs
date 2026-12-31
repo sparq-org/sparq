@@ -7,7 +7,7 @@ use sparq_engine::QueryResult;
 
 use crate::{term_struct_type, RDF_TERM_FIELDS};
 
-/// Failure converting an Arrow [`RecordBatch`] into a [`QueryResult`].
+/// Failure reading a result or its metadata from an Arrow batch, IPC stream, Parquet or CSV.
 ///
 /// The importer rejects any schema or cell that does not follow this crate's RDF-term
 /// struct contract. The error is intentionally opaque apart from its message so future
@@ -77,9 +77,9 @@ pub(crate) fn variables_from_schema(schema: &Schema) -> Result<Vec<Variable>, Ar
 /// into a SPARQL [`QueryResult`].
 ///
 /// Variables are reconstructed from the top-level field names. Rows and variables keep
-/// their batch order, and a null struct slot becomes an unbound result cell. All other
-/// cells must contain exactly the five nullable UTF-8 children documented at the crate
-/// root.
+/// their batch order. An unbound cell requires a null struct with five null children.
+/// A bound cell must have non-null `kind` and `value` fields. Literal metadata must
+/// supply either a datatype or a language tag. Only tagged literals can have a direction.
 ///
 /// # Errors
 ///

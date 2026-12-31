@@ -111,7 +111,8 @@ const RDFS_SUB_PROPERTY_OF: &str = "http://www.w3.org/2000/01/rdf-schema#subProp
 /// deferred CR7–CR9 fragment.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Report {
-    /// Distinct named classes (and ⊤/⊥ if they occur) seen by the extractor.
+    /// Size of the concept index, including ⊤ and ⊥ even for empty input, auxiliary
+    /// concepts and any entries retained across incremental edits.
     pub named_classes: usize,
     /// Class-axioms (`subClassOf`/`equivalentClass`/`disjointWith`) whose class expression
     /// used a construct OUTSIDE the recognised fragment, and were therefore IGNORED. This
@@ -141,17 +142,15 @@ pub struct Report {
     /// without `cdomain`; sq-vkq9u rescues the exact-numeric ones as `{a} ⊑ ∃q.{v}`
     /// when `abox` and `cdomain` are composed, leaving the string / lang-tagged / float-tier /
     /// ill-formed cases deferred) or a `ClassAssertion` whose class expression is outside the EL
-    /// fragment. Set only by [`realize`] / [`realize_graph`]; the TBox `Classifier::classify` /
+    /// fragment. Also counts skipped keys and negative property assertions.
+    /// Set only by [`realize`] / [`realize_graph`]. The TBox `Classifier::classify` /
     /// `classify_graph` leave it `0`. A non-zero count is the honest "n instance facts not
     /// internalized" signal (fail-closed — never a guessed typing).
     #[cfg(feature = "abox")]
     pub skipped_assertions: usize,
-    /// sq-pbz04.2.7 (`rbox`): new `rdfs:subPropertyOf` triples emitted by
-    /// `classify_graph` for the told-inclusion role-lattice closure — the count of NON-REFLEXIVE
-    /// closure pairs that were NOT already present in the graph (i.e. the purely-derived
-    /// transitive-closure edges, excluding told inclusions already in the input). `0` without the
-    /// `rbox` feature; `0` on a second (idempotent) call. Set only by `classify_graph`; the
-    /// typed `Classifier::classify` API leaves it `0`.
+    /// New non-reflexive `rdfs:subPropertyOf` triples emitted by [`classify_graph`]
+    /// or its parallel variants. This field exists only with `rbox`. It stays zero
+    /// when no role triples are emitted.
     #[cfg(feature = "rbox")]
     pub emitted_role_subsumptions: usize,
     /// sq-oj06v (`rbox`): honest RBox-regularity flag — `true` when the TOLD RBox
@@ -193,9 +192,9 @@ pub struct ClassHierarchy {
 }
 
 impl ClassHierarchy {
-    /// All (transitive) named super-classes of `class`, by dict id (empty if `class` is not a
-    /// classified named class or has no proper super-class besides ⊤). Excludes the class
-    /// itself, `owl:Thing`, and `owl:Nothing`.
+    /// Dictionary ids of the transitive named super-classes of `class`, in internal
+    /// concept order. Excludes the class itself, `owl:Thing` and `owl:Nothing`.
+    /// Empty for an unknown class or one with no such super-classes.
     pub fn super_classes(&self, class: Id) -> &[Id] {
         self.subsumers.get(&class).map(Vec::as_slice).unwrap_or(&[])
     }
@@ -209,17 +208,16 @@ impl ClassHierarchy {
 
     /// Dict ids of the named classes found unsatisfiable (`⊑ owl:Nothing`). A non-empty list
     /// means the TBox forces those classes to be empty (an EL+⊥ clash, e.g. via
-    /// `owl:disjointWith`); it does NOT by itself make the whole ontology inconsistent (that
-    /// needs an asserted instance of an unsatisfiable class — ABox reasoning, out of scope).
+    /// `owl:disjointWith`). This alone does not imply inconsistency. See also
+    /// [`Report::thing_unsatisfiable`].
     pub fn unsatisfiable_classes(&self) -> &[Id] {
         &self.unsatisfiable
     }
 
-    /// sq-pbz04.2.5 (`abox`): whether the WHOLE ontology is inconsistent — an asserted
-    /// individual forced into `owl:Nothing` (`{a} ⊑ ⊥`, e.g. two disjoint `ClassAssertion`s) or a
-    /// global `⊤ ⊑ ⊥`. Only ever `true` on a hierarchy produced by [`realize`] / [`realize_graph`]
-    /// (the ABox path); a plain [`Classifier::classify`] result is always `false` (it decides
-    /// named-class satisfiability, not whole-ontology consistency — see [`unsatisfiable_classes`]).
+    /// Whether ABox realization detected an inconsistency. This includes nominal and
+    /// global clashes, violated negative property assertions and conflicting equality
+    /// and inequality. A plain [`Classifier::classify`] result always returns `false`
+    /// here. See also [`unsatisfiable_classes`].
     ///
     /// [`unsatisfiable_classes`]: ClassHierarchy::unsatisfiable_classes
     #[cfg(feature = "abox")]
@@ -294,6 +292,10 @@ impl Classifier {
     /// kernel through the round loop with no spawned worker. Native targets only (do not
     /// enable `par` for wasm, where `std::thread` cannot spawn — the default build stays
     /// single-threaded, which is exactly why `par` is opt-in).
+    ///
+    /// # Panics
+    ///
+    /// Panics if a worker cannot be spawned or a worker panics.
     #[cfg(feature = "par")]
     pub fn classify_par(
         dict: &Dict,
@@ -382,16 +384,16 @@ pub(crate) fn hierarchy_from(
 }
 
 /// Classifies the EL+⊥ TBox in `triples` and MATERIALIZES the complete subsumption lattice
-/// IN PLACE: appends every derived `(C rdfs:subClassOf D)` not already present (interning the
-/// `rdfs:subClassOf` predicate into `dict` if absent), plus `(C rdf:type owl:Nothing)`-style
-/// clashes are surfaced via [`Report::unsatisfiable_classes`] (not emitted as triples — the
-/// caller decides whether to flag them, matching the RL `inconsistencies()` reporting shape).
+/// IN PLACE. It appends missing non-reflexive `rdfs:subClassOf` pairs between named
+/// classes in dictionary ID order. It interns `rdfs:subClassOf` and `owl:Nothing`
+/// if absent. Existing rows, including duplicates, stay in place. Subsumption by
+/// `owl:Nothing` contributes to [`Report::unsatisfiable_classes`] only.
 ///
 /// With the `rbox` feature on, ALSO materializes the NON-REFLEXIVE told-inclusion role-lattice
 /// closure as `rdfs:subPropertyOf` triples: every `(r, s)` pair with `r != s` and `s` in the
-/// reflexive-transitive closure of the told `rdfs:subPropertyOf` / `owl:propertyChainAxiom` /
-/// `owl:TransitiveProperty` role inclusions. This is a READOFF of the already-computed
-/// `RoleBox::super_of` table — no new saturation. The `emitted_role_subsumptions` field of the
+/// transitive closure of `rdfs:subPropertyOf` and single-property chains. Longer chains
+/// and transitivity affect saturation but do not add direct role inclusions. New role
+/// pairs follow the class pairs in ID order. The `emitted_role_subsumptions` field of the
 /// returned `Report` counts the NEW role triples added (told pairs already present are not
 /// re-emitted). Idempotent: a second call adds nothing.
 ///
@@ -413,6 +415,10 @@ pub fn classify_graph(dict: &mut Dict, triples: &mut Vec<[Id; 3]>) -> Report {
 /// are IDENTICAL to [`classify_graph`]'s for every `threads` value: the parallel fixpoint
 /// reaches the same closure (see the E4 design note in `classify.rs`) and the shared
 /// materialization sorts before emitting. Native targets only (see `Classifier::classify_par`).
+///
+/// # Panics
+///
+/// Panics if a worker cannot be spawned or a worker panics.
 #[cfg(feature = "par")]
 pub fn classify_graph_par(
     dict: &mut Dict,
@@ -425,14 +431,17 @@ pub fn classify_graph_par(
 /// sq-q0o82 (E4 follow-up, `par`): [`classify_graph_par`] plus the
 /// [`ParPhaseStats`] attribution of the saturation's PARALLEL compute phase against its
 /// SEQUENTIAL apply phase. The graph mutation, the emitted triples and the [`Report`] are
-/// byte-identical to [`classify_graph_par`] (which is this function discarding the stats) —
-/// the instrumentation only reads two clocks per bulk-synchronous round.
+/// byte-identical to [`classify_graph_par`]. The two phases are timed separately each round.
 ///
 /// This is the measurement seam for the open "should the apply phase be parallelised too?"
 /// question: parallelising `add_link`'s CR4/CR5 (and the `rbox` CR10/CR11) closure would put
 /// the identical-closure invariant at risk, so it is worth doing ONLY where
 /// [`ParPhaseStats::apply_fraction`] on a real ontology says apply dominates. Native targets
 /// only (see [`Classifier::classify_par`]).
+///
+/// # Panics
+///
+/// Panics if a worker cannot be spawned or a worker panics.
 #[cfg(feature = "par")]
 pub fn classify_graph_par_stats(
     dict: &mut Dict,

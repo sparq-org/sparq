@@ -35,24 +35,13 @@
 //! **formally checkable, not just benchmarked**. Its construction is exactly the *restricted*
 //! encoder §3.1 specifies — and explicitly **NOT** a periodic Fourier-feature map:
 //!
-//! 1. **quantile-normalise** the value over the predicate's observed range to `[0, 1]`
-//!    ([`NumericEncoder::fit`] builds the per-predicate empirical CDF from the observed values);
-//! 2. map the normalised scalar through a **strictly-monotone, non-negative thermometer
-//!    (cumulative) code** whose **L2 distance is monotone in value distance over the whole
-//!    observed range** (a closer value is a strictly smaller L2 distance).
+//! 1. Scale the value linearly between the observed minimum and maximum with
+//!    [`NumericEncoder::normalise`].
+//! 2. Encode the result as a sequence of non-decreasing ramps.
 //!
-//! Under (1)+(2): for a fixed query value `q`, a value nearer `q` is closer (smaller L2 distance)
-//! than a value farther from `q` — **globally**, not just for adjacent values. `30` is nearer
-//! `31` than to `70`, across the full range. This is what [`metamorphic_monotone`] checks, and a
-//! periodic Fourier code would (correctly) FAIL it — which is precisely why this is a *separate,
-//! restricted* encoder, never a Fourier family.
-//!
-//! **Why L2, not cosine.** The thermometer/cumulative code's order-preservation is exact under
-//! **L2 distance** (consecutive codes differ in a contiguous coordinate run, so squared distance is
-//! proportional to value distance). Cosine *normalises by norm*, which the monotone code also grows
-//! with the value, so cosine is **not** provably monotone in value distance. The numeric/date
-//! blocks are therefore tagged [`Metric::Euclidean`] and the metric-correctness guard
-//! ([`SchemaHeader::check_euclidean`]) is the honest contract: the lane is L2-searchable.
+//! [`metamorphic_monotone`] checks that L2 distance from a query does not decrease
+//! as values move away on either side separately. It does not compare opposite sides
+//! or test cosine similarity.
 //!
 //! **No accuracy / embedding-quality claim is made here.** Whether the typed encoders raise
 //! downstream link-prediction or retrieval is **empirical and dataset-dependent** (design §6.B,
@@ -165,10 +154,8 @@ pub fn route(datatype: &str) -> Encoder {
     }
 }
 
-/// Parse a numeric literal's lexical form to an `f64` **value** for encoding. Returns `None` for an
-/// ill-formed lexical (the literal then has no numeric value and is skipped by the encoder — it is
-/// never silently coerced to `0.0`). Non-finite results (`NaN`, `±inf`) are rejected: a magnitude
-/// lane has no meaningful order for them.
+/// Trim whitespace and parse as `f64`. Returns `None` on parse failure or a non-finite
+/// result. This does not check the lexical rules of individual XSD datatypes.
 pub fn numeric_value(lexical: &str) -> Option<f64> {
     let v: f64 = lexical.trim().parse().ok()?;
     v.is_finite().then_some(v)
@@ -176,12 +163,9 @@ pub fn numeric_value(lexical: &str) -> Option<f64> {
 
 /// Parse a temporal literal's lexical form to an order-preserving **epoch-seconds** `f64`, reusing
 /// `sparq-core`'s `Timeline` (XPath date/dateTime semantics) where it applies, and handling
-/// `xsd:gYear` (`[-]YYYY`) directly. Returns `None` for an unsupported datatype or an ill-formed
-/// lexical.
-///
-/// The returned scalar is monotone in chronological order, so it feeds the **same**
-/// order-preserving [`NumericEncoder`] as a plain number — a later instant is a larger value
-/// (design §3.2 "date/dateTime → `Timeline` epoch-seconds").
+/// `xsd:gYear` directly. A year maps to January 1 at midnight. Its optional timezone
+/// is validated and ignored. `xsd:dateTimeStamp` requires a timezone. Returns `None`
+/// for unsupported datatypes, invalid input or years outside the supported range.
 pub fn temporal_value(lexical: &str, datatype: &str) -> Option<f64> {
     match datatype {
         dt::DATE_TIME | dt::DATE_TIME_STAMP => {
@@ -239,19 +223,12 @@ fn parse_gyear(lexical: &str) -> Option<i64> {
 ///
 /// Construction (the restricted §3.1 form, fitted **per predicate**):
 ///
-/// 1. [`fit`](Self::fit) sorts the predicate's observed values to build the empirical-CDF
-///    breakpoints (quantile normalisation): `encode(v)` maps `v` to its **rank fraction** in
-///    `[0, 1]` — the fraction of observed values `<= v`, interpolated.
-/// 2. [`encode_into`](Self::encode_into) maps that normalised scalar `u ∈ [0,1]` through a
-///    **strictly-monotone thermometer (cumulative) code** of width `dim`: dimension `i` is a
-///    smooth, monotone-in-`u` cumulative activation. Consecutive codes differ in a contiguous
-///    coordinate run, so the **L2 distance between two codes is monotone in `|u_a − u_b|`** — and
-///    `u` is monotone in `v` — over the whole observed range.
+/// 1. [`Self::fit`] sorts finite observations. [`Self::normalise`] scales by their range.
+/// 2. [`Self::encode_into`] writes a thermometer code of width `dim`. Each coordinate
+///    increases linearly over one interval and is constant outside it.
 ///
-/// The two steps compose to a **globally order-preserving** map under **L2 distance**: for any
-/// fixed query value, a value nearer the query is strictly closer than a value farther from it,
-/// across the full range. [`metamorphic_monotone`] is the gate; the lane is tagged
-/// [`Metric::Euclidean`].
+/// L2 distance from a fixed query is non-decreasing in each direction separately.
+/// Clipping and rounding can give distinct inputs the same code. See [`metamorphic_monotone`].
 #[derive(Clone, Debug)]
 pub struct NumericEncoder {
     /// Sorted, finite observed values — the empirical CDF support. Built by [`fit`](Self::fit).
@@ -261,9 +238,7 @@ pub struct NumericEncoder {
 }
 
 impl NumericEncoder {
-    /// Fit the per-predicate quantile normaliser from the predicate's `observed` numeric values.
-    /// Non-finite values are dropped. `dim` is the thermometer block width (`>= 1`); it must match
-    /// the width reserved for this block in the [`SchemaHeader`].
+    /// Fit the range from finite `observed` values. The block width is `dim.max(1)`.
     ///
     /// An empty `observed` set (a predicate with no parseable numeric value) yields an encoder
     /// whose [`encode_into`](Self::encode_into) maps every value to the block midpoint — a
@@ -280,12 +255,8 @@ impl NumericEncoder {
         self.dim
     }
 
-    /// Quantile-normalise `v` to its rank fraction `u ∈ [0, 1]` in the fitted distribution: the
-    /// fraction of observed values `<= v`, **linearly interpolated** between the bracketing sorted
-    /// values so the map is strictly monotone in `v` across the observed range (ties collapse, but
-    /// distinct values never do). Values below/above the observed range clamp to `0.0` / `1.0`
-    /// (and stay correctly ordered relative to in-range values: anything below the min maps to
-    /// `0.0`, anything above the max to `1.0`).
+    /// Linearly scale `v` between the observed minimum and maximum. Values at or below
+    /// the minimum map to `0.0`. Other values at or above the maximum map to `1.0`.
     ///
     /// With an empty fit, returns `0.5` (the degenerate midpoint).
     pub fn normalise(&self, v: f64) -> f64 {
@@ -309,10 +280,8 @@ impl NumericEncoder {
         (v - lo) / (hi - lo)
     }
 
-    /// Encode `value` into `out` (which must be exactly [`dim`](Self::dim) long). `out` is the
-    /// strictly-monotone **thermometer code** of the normalised scalar: every dimension is a
-    /// smooth cumulative activation, monotone non-decreasing in the value, so the whole block is
-    /// order-preserving under cosine to a fixed query magnitude.
+    /// Encode `value` as a thermometer code in `out`. Each coordinate is non-decreasing
+    /// in the normalized value. Cosine similarity need not preserve value order.
     ///
     /// Returns `Err` if `out.len() != dim` (a layout mismatch is a bug, never silently truncated).
     pub fn encode_into(&self, value: f64, out: &mut [f32]) -> Result<(), String> {
@@ -395,8 +364,7 @@ impl BooleanEncoder {
 
 /// The **date / datetime encoder** (design §3.2): a thin wrapper that maps a temporal literal to
 /// its order-preserving epoch-seconds scalar ([`temporal_value`]) and then reuses the
-/// **order-preserving [`NumericEncoder`]** on the epoch lane — so a later instant is a larger
-/// value and the *same* global-monotonicity guarantee holds for chronological order.
+/// [`NumericEncoder`] on the epoch lane, with the same per-direction L2 ordering.
 ///
 /// Handling `xsd:date` / `xsd:dateTime` / `xsd:dateTimeStamp` (via `sparq-core`'s `Timeline`,
 /// XPath comparison semantics) and `xsd:gYear` (`[-]YYYY` → the year's first-instant epoch). It is
@@ -440,12 +408,10 @@ impl DateEncoder {
 /// applies a Euclidean/cosine distance to a block whose geometry is not Euclidean-compatible.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Metric {
-    /// Euclidean-family (L2 / cosine) — the numeric and date **thermometer** lanes are
-    /// order-preserving under **L2 distance** (a closer value is a smaller L2 distance, the
-    /// provable property below), and the boolean ±1 sign block is correct under L2/cosine. All P1
-    /// blocks are Euclidean-family.
+    /// Euclidean family. Numeric and date blocks use L2 for ordering. The boolean sign
+    /// block supports both L2 and cosine.
     Euclidean,
-    /// A non-Euclidean block (e.g. a future Poincaré-ball taxonomy block, P3). A Euclidean/cosine
+    /// A non-Euclidean block such as a Poincaré-ball taxonomy block. A Euclidean/cosine
     /// distance on such a block is a **detectable error** ([`SchemaHeader::check_euclidean`]), not
     /// silent corruption.
     NonEuclidean,
@@ -504,7 +470,7 @@ impl Block {
         self
     }
 
-    /// The half-open dimension span `[offset, offset + width)`.
+    /// Exclusive end of the block, `offset + width`.
     pub fn end(&self) -> usize {
         self.offset + self.width
     }
@@ -757,19 +723,9 @@ fn metric_of_tag(t: u8) -> Result<Metric, String> {
 
 // ---- provable-quality property checkers (reused by tests, exposed for downstream proofs) -------
 
-/// **Order-preservation metamorphic check** (design §3.1 + §6.A) for an order-preserving encoder
-/// over a sorted-ascending list of distinct `values`. It asserts the encoder's **provable
-/// invariant — global monotonicity of L2 distance in value distance**: for every query value in
-/// the list, the encoded **L2 distance to a value grows monotonically as the value moves away from
-/// the query** (in either direction), over the *whole* observed range — so a closer value is
-/// always nearer than a farther one, not just for adjacent neighbours. Returns `Ok(())` if the
-/// property holds for every query and pair, or `Err` naming the first violation.
-///
-/// This is the design's exact "30 is nearer 31 than to 70, globally" property, stated as the metric
-/// the thermometer/cumulative code is order-preserving under (L2). A periodic Fourier/sine code
-/// FAILS it — its distance to a fixed query is non-monotone in value — which is precisely the
-/// discriminator design §3.1 demands (see the negative test
-/// `periodic_code_fails_metamorphic_monotonicity`).
+/// For each query in ascending `values`, check L2 distances going up and down the list
+/// separately. Returns `Err` on the first decrease greater than `1e-5`. Empty and
+/// single-element inputs pass.
 pub fn metamorphic_monotone(enc: &NumericEncoder, values: &[f64]) -> Result<(), String> {
     if values.len() < 2 {
         return Ok(());

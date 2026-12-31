@@ -610,9 +610,10 @@ async fn did(State(service): State<Arc<Service>>) -> Json<Value> {
 }
 
 /// POST `/credentials/issue` (201), POST `/credentials/verify` (200), and
-/// POST `/presentations/verify` (200), and GET `/did.json`. Rejections return 400
-/// with a readable `message`, `errors`, and
-/// `verified: false`. Request bodies are limited to 256 KiB.
+/// POST `/presentations/verify` (200), and GET `/did.json`. Invalid requests return
+/// 400, unknown routes 404 and unsupported methods 405. Errors include `message`,
+/// `errors` and `verified: false`. Bodies are limited to 256 KiB and JSON values
+/// to depth 64, counting the root as zero.
 pub fn router(service: Service) -> Router {
     Router::new()
         .route("/credentials/issue", post(issue))

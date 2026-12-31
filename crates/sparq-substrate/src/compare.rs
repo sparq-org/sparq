@@ -175,11 +175,9 @@ pub trait CompareTerm: Sized {
     /// tower) — the collapsed f64 tie then stands, for EVERY member of that tie class.
     /// A purely symbolic consumer with no exact numeric tier returns `None`.
     ///
-    /// The engine's relational `=`/`<` keep the XPath PROMOTED semantics (a
-    /// float/double operand promotes the pair to f64, so `2^53+1 = 2^53E0` is true
-    /// there); this total order deliberately REFINES those promoted ties — every strict
-    /// promoted verdict is preserved (rounding is monotonic), only ties are split.
-    /// sq-rikm7 / sq-wjl8i
+    /// `Num::cmp_relational` promotes to `f32` for float
+    /// pairs with integers or decimals and to `f64` for pairs with doubles.
+    /// The total order can distinguish values tied by promotion.
     fn exact_cmp(&self, other: &Self) -> Option<Ordering>;
 
     /// The **strict** value comparison for same-family typed literals the numeric arm
@@ -257,9 +255,8 @@ pub trait CompareTerm: Sized {
 /// the cross-KIND ranking and the NaN / exact-tie refinements are documented
 /// extensions in the region the spec leaves undefined (see [`LiteralKind`]).
 ///
-/// Returns `None` only when (a) a within-class string fallback is needed but a term has
-/// no string form (an unbound/error reaching a literal compare), or (b) a
-/// [`TermClass::Triple`]-classed term yields no [`triple_parts`](CompareTerm::triple_parts).
+/// Returns `None` if a required string or [`triple_parts`](CompareTerm::triple_parts)
+/// is missing, including during recursive comparison.
 /// A `NaN` operand no longer yields `None` (the sq-ma9fb doc-drift, fixed with the
 /// behaviour): callers mapping `None` to `Ordering::Equal` no longer make `NaN` "equal"
 /// to every numeric.

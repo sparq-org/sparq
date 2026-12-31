@@ -88,8 +88,8 @@ const RDF_NS: &str = "http://www.w3.org/1999/02/22-rdf-syntax-ns#";
 
 /// An RDFS-materialized triple set maintained **incrementally** under base inserts/deletes.
 ///
-/// Owns the base (asserted) triples, the derived set with exact derivation counts, and the
-/// closed TBox the counts were computed against. The full closure (base ∪ derived) is exposed
+/// Tracks derivation counts unless inferred triples can feed back into the schema.
+/// In that case it maintains a fixpoint. The full closure (base ∪ derived) is exposed
 /// via [`closure`](Self::closure) / [`contains`](Self::contains) and always equals what
 /// [`crate::materialize_rdfs`] would produce from scratch on the current base.
 pub struct MaterializedGraph {
@@ -127,8 +127,8 @@ pub struct MaterializedGraph {
 
 impl MaterializedGraph {
     /// Build the graph from `base_triples` and fully materialize the RDFS closure (same rule
-    /// set and result as [`crate::materialize_rdfs`]), recording the derivation counts that
-    /// make subsequent [`insert`](Self::insert)/[`delete`](Self::delete) incremental.
+    /// set and result as [`crate::materialize_rdfs`]), keeping the state needed for
+    /// incremental [`insert`](Self::insert) and [`delete`](Self::delete).
     ///
     /// `dict` is only needed to intern the RDFS vocabulary ids once; incremental updates are
     /// dictionary-free (callers intern new terms through their own `Dict` as usual).
@@ -289,12 +289,12 @@ impl MaterializedGraph {
         )
     }
 
-    /// Insert base triples; the closure is updated incrementally (one sweep over the delta).
+    /// Insert base triples and update the closure.
     /// Triples already asserted are ignored (set semantics). Returns the number of triples
     /// actually added to the base.
     ///
-    /// If any *newly added* triple is a TBox triple (`subClassOf` / `subPropertyOf` /
-    /// `domain` / `range`), v1 falls back to full re-materialization (see module docs).
+    /// A new TBox triple (`subClassOf`, `subPropertyOf`, `domain` or `range`) triggers
+    /// a rebuild unless the graph already maintains a fixpoint for schema feedback.
     pub fn insert(&mut self, triples: &[[Id; 3]]) -> usize {
         let mut added: Vec<[Id; 3]> = Vec::with_capacity(triples.len());
         let mut tbox = false;
@@ -327,13 +327,12 @@ impl MaterializedGraph {
         added.len()
     }
 
-    /// Delete base triples; the closure is updated incrementally by *decrementing* the exact
-    /// derivation counts of the delta's consequences — derived facts disappear precisely when
-    /// their last support goes (no overdelete/rederive pass needed; see module docs). Triples
+    /// Delete base triples. The graph decrements derivation counts or, when inferred
+    /// triples can feed back into the schema, deletes and rederives affected facts. Triples
     /// not currently asserted — including derived-only facts — are ignored. Returns the number
     /// of triples actually removed from the base.
     ///
-    /// TBox deletions fall back to full re-materialization (v1), like [`insert`](Self::insert).
+    /// TBox deletions trigger a rebuild unless schema feedback remains active.
     pub fn delete(&mut self, triples: &[[Id; 3]]) -> usize {
         let mut removed: Vec<[Id; 3]> = Vec::with_capacity(triples.len());
         let mut tbox = false;
@@ -470,7 +469,7 @@ impl MaterializedGraph {
         self.base.iter().copied()
     }
 
-    /// How many times a mutation fell back to full re-materialization (TBox changes; v1).
+    /// Number of full rebuilds triggered by mutations, excluding initial materialization.
     pub fn full_rebuilds(&self) -> usize {
         self.rebuilds
     }
@@ -597,9 +596,8 @@ pub enum OwlMode {
 }
 
 /// An OWL-2-RL-materialized triple set maintained **incrementally** under base inserts and
-/// deletes — the OWL sibling of [`MaterializedGraph`]. The closure always equals what
-/// [`crate::materialize_owl_rl`] would produce from scratch on the current base (the
-/// differential property tests assert exactly that after every random edit batch).
+/// deletes — the OWL sibling of [`MaterializedGraph`]. The closure matches a batch run
+/// on the current base with the same reification mode.
 ///
 /// Unlike the RDFS sibling, mutations take `&mut Dict`: the fallback path re-materializes
 /// through the batch engine, which interns vocabulary on the fly.
@@ -1752,8 +1750,8 @@ struct N3Compiled {
 
 /// An N3-rule-materialized fact set maintained **incrementally** under base inserts and
 /// deletes — the N3 sibling of [`MaterializedGraph`] / [`MaterializedOwlGraph`], operating at
-/// the [`Term`](crate::n3::Term) level. The closure always equals a from-scratch
-/// [`crate::reason_n3_terms`] run over the rules document plus the current base.
+/// the [`Term`](crate::n3::Term) level. Near a closure limit an incremental update can
+/// succeed even when a batch run would fail. See [`with_limits`](Self::with_limits).
 ///
 /// A rules document that negates through a dependency cycle is refused by
 /// [`new`](Self::new). When base data makes the batch engine refuse the document later
@@ -2707,7 +2705,8 @@ impl MaterializedN3Graph {
     /// On a rules-document parse failure, unsupported `@forAll` quantifiers in a rule
     /// premise or scoped body pattern, a document the batch engine refuses to stratify,
     /// or a closure past its [`ClosureLimits`](crate::n3::ClosureLimits) (see
-    /// [`with_limits`](Self::with_limits)).
+    /// [`with_limits`](Self::with_limits)). Also rejects base facts whose blank labels
+    /// combine [`N3_GRAPH_BLANK`] with the internal prefix for caller nodes.
     pub fn new(rules_src: &str, base_facts: &[[N3Term; 3]]) -> Result<Self, String> {
         Self::with_limits(rules_src, base_facts, crate::n3::ClosureLimits::default())
     }
@@ -3270,7 +3269,8 @@ impl MaterializedN3Graph {
         }
     }
 
-    /// Insert base facts (set semantics; facts with variables outside formulas are ignored).
+    /// Insert base facts with set semantics. Ignores facts with variables outside formulas
+    /// or blank labels combining [`N3_GRAPH_BLANK`] with the internal caller prefix.
     /// Counting mode updates incrementally; implies-as-data deltas, formula values with
     /// variables, and any mutation in fallback mode re-materialize. Under negation an insert
     /// can also take derived facts out of the closure, and a delete can add some.
@@ -3394,8 +3394,8 @@ impl MaterializedN3Graph {
         self.mode
     }
 
-    /// Set while the batch engine refuses the rules over the current base (a negation
-    /// cycle): the closure is then the base facts alone (fail closed).
+    /// Set when batch evaluation fails, including on a negation cycle or a closure limit.
+    /// The closure then contains only base facts.
     pub fn stratification_warning(&self) -> Option<&str> {
         self.strat_warning.as_deref()
     }
@@ -3403,7 +3403,7 @@ impl MaterializedN3Graph {
     /// Why the graph is (or would be) in fallback mode: the rule-analysis disqualification, the
     /// sticky runtime data disqualification, or the (non-sticky) presence of `log:implies`-family
     /// rules-as-data or formula values with variables in the base, or a counting run cut short
-    /// while the rules negate. `None` ⇔ the counting path is active. See review 1868.
+    /// under negation or by a closure limit. Returns `None` when counting is active.
     pub fn fallback_reason(&self) -> Option<&str> {
         // Include the data-rule cause so the documented `None ⇔ counting` contract
         // holds even when fallback is forced by implies-as-data rather than rule analysis.

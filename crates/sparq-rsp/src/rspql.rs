@@ -151,8 +151,7 @@ pub struct WindowDecl {
 }
 
 /// A parsed RSP-QL query: the registration metadata, the window declarations,
-/// and a standard SPARQL string (with `WINDOW <w>` rewritten to `GRAPH <w>`)
-/// ready for [`PreparedQuery`](sparq_engine::PreparedQuery).
+/// and the rewritten query text for subsequent SPARQL parsing.
 #[derive(Debug, Clone)]
 pub struct RspqlQuery {
     /// The `REGISTER <R2S> <output-stream> AS` output-stream IRI, if present.
@@ -165,15 +164,21 @@ pub struct RspqlQuery {
     pub windows: Vec<WindowDecl>,
     /// The embedded SPARQL query with the RSP-QL extensions removed: the
     /// `REGISTER` header and `FROM NAMED WINDOW` clauses are stripped and every
-    /// `WINDOW <w> { … }` is rewritten to `GRAPH <w> { … }`. Parseable by
-    /// spargebra as-is.
+    /// `WINDOW <w> { … }` is rewritten to `GRAPH <w> { … }`. Registration validates
+    /// the resulting SPARQL.
     pub sparql: String,
 }
 
 impl RspqlQuery {
-    /// Parses an RSP-QL surface-syntax query into its structured form. See the
-    /// [`RspqlQuery`] type docs for the supported grammar and the scoped-out
-    /// constructs. Errors describe the offending construct.
+    /// Parses an optional `REGISTER` header and one or more `FROM NAMED WINDOW`
+    /// declarations. Bare integers are ticks. ISO durations use whole days, hours,
+    /// minutes and seconds and are converted to seconds. `STEP` defaults to `RANGE`.
+    /// `SLIDING` requires `STEP` and `TUMBLING` forbids it. `T0` and `MAXDELAY` require
+    /// `window-origin`. Without it, unbracketed options can remain in the SPARQL text.
+    ///
+    /// # Errors
+    /// Rejects malformed headers, missing or duplicate window declarations, unsupported
+    /// window operators and window variables. Does not validate the embedded SPARQL.
     pub fn parse(text: &str) -> Result<RspqlQuery, String> {
         // Harvest PREFIX/BASE up front so the RSP-QL clauses can use the same
         // compact IRI forms (`ex:w1`, `:w1`) the embedded SPARQL does.

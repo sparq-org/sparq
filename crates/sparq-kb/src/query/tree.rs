@@ -41,7 +41,7 @@ pub fn repository_root(start: &Path) -> PathBuf {
 pub enum TreeGraph {
     /// There is no such file.
     Absent,
-    /// The Turtle, and the inputs that are no longer what they were. None: it is current.
+    /// The Turtle and the changed input paths. An empty list means the graph is current.
     Built {
         /// The document.
         turtle: String,
@@ -83,7 +83,12 @@ impl TreeGraph {
     }
 }
 
-/// Read the graph at `file` and compare its inputs with the files below `root`.
+/// Read the graph at `file` and compare its listed inputs with the files below `root`.
+/// Returns [`TreeGraph::Absent`] if the file is missing.
+///
+/// # Errors
+///
+/// Returns an error for other read failures or if the header lists no inputs.
 pub fn load(root: &Path, file: &Path) -> Result<TreeGraph, String> {
     let turtle = match std::fs::read_to_string(file) {
         Ok(text) => text,
