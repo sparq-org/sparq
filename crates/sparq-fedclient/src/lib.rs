@@ -82,6 +82,7 @@ default-OFF `pattern_probe` feature):
 * **Whole queries** (the `federation` module, extra default-OFF `federate` feature):
   `Federation::query` answers any SPARQL query over several sources as if their data were one
   dataset. What no source can evaluate, `sparq-engine` evaluates in this process.
+  `Federation::explain` lists its steps and requests without sending any.
 
 With Phase 7 the **8-phase streaming federation client is feature-complete** (Phases 0–7
 all landed; epic sq-dnko closed). The public surface and the dependency boundary were made
@@ -245,7 +246,10 @@ pub use planner::{select_sources_with_pattern_probes, ProbeSource};
 #[cfg(feature = "federate")]
 pub mod federation;
 #[cfg(feature = "federate")]
-pub use federation::{Answer, Federation, Member, Outcome, PartialAnswer, QueryError};
+pub use federation::{
+    Action, Answer, Explanation, Federation, Matches, Member, Operation, Outcome, PartialAnswer,
+    QueryError, QuerySize, Step,
+};
 
 /// §4.3 — **capability-aware pushdown**: per leaf / FedX exclusive group, build the
 /// MOST PRECISE sub-query a source can answer (projection + common-variable-checked

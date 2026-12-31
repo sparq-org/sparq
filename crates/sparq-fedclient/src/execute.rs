@@ -11,7 +11,7 @@ use crate::operators::{
 };
 use crate::planner::pattern_vars;
 use crate::pushdown::{bind_block_size, render_values_block, Nested};
-use crate::select::{Request, Select};
+use crate::select::{all_true, Request, Select};
 use crate::{
     group_vars, parse_srj, Capability, FedError, FederatedSource, Interface, InterpError, Relation,
     ScatterPool, Solution, SolutionSink, SolutionStream, SourceResolver, StreamOptions,
@@ -48,10 +48,8 @@ impl Select {
             let mut same = requests.iter().filter(|s| s.group.patterns == r.group.patterns);
             same.all(|s| s.pushed.pushed_filters.contains(&i))
         };
-        (0..self.filters.len())
-            .filter(|i| !requests.iter().any(|r| applied(*i, r)))
-            .map(|i| self.expressions[i].clone())
-            .reduce(|a, b| Expression::And(Box::new(a), Box::new(b)))
+        let left = (0..self.filters.len()).filter(|i| !requests.iter().any(|r| applied(*i, r)));
+        all_true(left.map(|i| self.expressions[i].clone()).collect())
     }
 
     /// Send the requests for this `selection`. Source `i` is described by `descriptors[i]` and

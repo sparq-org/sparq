@@ -4,6 +4,7 @@
 use super::algebra::{
     all_of, certain, exists, expressions, joined, reads, repeatable, scope, walk, with_inner, Vars,
 };
+use crate::select::all_true;
 use oxrdf::Variable;
 use spargebra::algebra::{
     AggregateExpression, AggregateFunction as Function, Expression as E, GraphPattern as G,
@@ -127,8 +128,7 @@ pub(super) fn conjuncts(e: &E) -> Vec<E> {
 
 /// `g` with these filters around it.
 pub(super) fn filter(g: G, filters: Vec<E>) -> G {
-    let all = filters.into_iter().reduce(|a, b| E::And(Box::new(a), Box::new(b)));
-    match all {
+    match all_true(filters) {
         Some(expr) => G::Filter {
             expr,
             inner: Box::new(g),
@@ -264,8 +264,7 @@ pub(super) fn sink_right(left: &G, right: &G, e: Option<&E>) -> (G, Option<E>) {
     let filters = e.map(conjuncts).unwrap_or_default();
     let (inside, stay): (Vec<E>, Vec<E>) =
         filters.into_iter().partition(|e| fits(e, right, [left]));
-    let stay = stay.into_iter().reduce(|a, b| E::And(Box::new(a), Box::new(b)));
-    (filter(right.clone(), inside), stay)
+    (filter(right.clone(), inside), all_true(stay))
 }
 
 /// `g` for a query that reads only its first `n` solutions. Its parts have limits where that

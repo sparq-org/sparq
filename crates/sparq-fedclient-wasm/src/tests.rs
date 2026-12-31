@@ -1,9 +1,6 @@
 use super::*;
-use sparq_fedclient::{
-    discovery::{discover, MapFetcher},
-    exclusive_groups, push_group, Capability, Filter, FilterClass, OrderKey,
-};
-use sparq_fedplan::{select_sources, Bgp, Term, TriplePattern, Var};
+use sparq_fedclient::discovery::{discover, MapFetcher};
+use sparq_fedplan::select_sources;
 
 const SD: &str = r#"<urn:s> <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <http://www.w3.org/ns/sparql-service-description#Service> .
 <urn:s> <http://www.w3.org/ns/sparql-service-description#supportedLanguage> <http://www.w3.org/ns/sparql-service-description#SPARQL11Query> ."#;
@@ -23,85 +20,80 @@ fn run(query: &str, sources: Value) -> Value {
     serde_json::from_str(&plan(&request(query, sources)).unwrap()).unwrap()
 }
 
+/// The steps, the first of which asks sources.
+fn steps(query: &str, sources: Value) -> Vec<Value> {
+    run(query, sources)["steps"].as_array().unwrap().clone()
+}
+
 #[test]
 fn selection_join_and_request_equal_the_rust_apis() {
-    let result = run(
-        QUERY,
-        json!([{
-            "url": URL, "interface": "sparql", "serviceDescription": SD, "void": VOID,
-        }]),
-    );
-    let map = MapFetcher::new()
-        .with(URL, SD)
-        .with("https://example.org/.well-known/void", VOID);
-    let direct = discover(URL, &map).unwrap();
-    let descriptors = [direct.descriptor.unwrap()];
-    let pattern = |pred: &str, obj: &str| {
-        TriplePattern::new(
-            Term::Var(Var::new("s")),
-            Term::Iri(pred.into()),
-            Term::Var(Var::new(obj)),
-        )
+    let other = "https://example.org/other";
+    let sources = json!([
+        {"url": URL, "interface": "sparql", "serviceDescription": SD, "void": VOID},
+        {"url": other, "interface": "sparql", "serviceDescription": SD, "void": VOID.replace('7', "9")},
+    ]);
+    let result = &steps(QUERY, sources)[0];
+    let read = |url: &str, void: String| {
+        let map = MapFetcher::new()
+            .with(url, SD)
+            .with("https://example.org/.well-known/void", void);
+        discover(url, &map).unwrap().descriptor.unwrap()
     };
-    let bgp = Bgp::new(vec![pattern("urn:p", "x"), pattern("urn:q", "y")]);
-    let selection = select_sources(&bgp, &descriptors);
-    let tree = plan_bgp(&bgp, &selection, &descriptors, &PlanOptions::default()).unwrap();
-    let group = &exclusive_groups(&selection, &bgp)[0];
-    let filter = Filter::new(vec!["x".into()], "BOUND(?x)", FilterClass::Full);
-    let direct = push_group(
-        group,
-        &bgp,
-        &Capability::endpoint(),
-        &["s".into()],
-        &[filter],
-        &[OrderKey::desc("s")],
-        Some(5),
-    )
-    .unwrap();
-    assert_eq!(
-        result["selection"][0]["kept"][0]["estimatedRows"],
-        selection[0].total_cardinality()
-    );
+    let descriptors = [read(URL, VOID.into()), read(other, VOID.replace('7', "9"))];
+    let select = Select::parse(QUERY).unwrap();
+    let selection = select_sources(&select.bgp, &descriptors);
+    let options = PlanOptions::default();
+    let tree = plan_bgp(&select.bgp, &selection, &descriptors, &options).unwrap();
+    let kept = &result["selection"][0]["kept"];
+    assert_eq!(kept[0]["estimatedRows"], 7.0);
+    assert_eq!(kept[1]["estimatedRows"], 9.0);
     assert_eq!(result["plan"]["joinOrder"], json!(tree.join_order()));
     assert_eq!(result["plan"]["estimatedCost"], tree.total_cost);
     assert_eq!(
         result["plan"]["root"]["estimatedRows"],
         tree.root.cardinality()
     );
-    assert_eq!(result["requests"][0]["query"], direct.sub.sparql);
-    assert_eq!(result["requests"][0]["pushedFilters"], json!([0]));
-    assert_eq!(result["requests"][0]["localFilters"], json!([]));
+    let capabilities = [Capability::endpoint(), Capability::endpoint()];
+    let requests = select.requests(&selection, &capabilities).unwrap();
+    assert_eq!(result["requests"].as_array().unwrap().len(), requests.len());
+    for (got, want) in result["requests"].as_array().unwrap().iter().zip(&requests) {
+        assert_eq!(got["source"], want.group.source);
+        assert_eq!(got["query"], want.pushed.sub.sparql);
+        assert_eq!(got["pushedFilters"], json!(want.pushed.pushed_filters));
+        assert_eq!(got["localFilters"], json!(want.pushed.local_filters));
+    }
 }
 
 #[test]
-fn every_endpoint_gets_order_and_limit_and_local_filters_keep_join_keys() {
-    let declared = json!([{"url": URL, "interface": "sparql"}]);
-    let plain = run(QUERY, declared);
-    let q = plain["requests"][0]["query"].as_str().unwrap();
-    assert!(q.contains("ORDER BY") && q.contains("LIMIT"));
+fn one_source_gets_everything_and_local_filters_keep_join_keys() {
     let old = SD.replace("SPARQL11Query", "SPARQL10Query");
-    let result = run(
-        QUERY,
-        json!([{"url": URL, "interface":"sparql", "serviceDescription":old}]),
-    );
-    let q = result["requests"][0]["query"].as_str().unwrap();
-    assert!(q.contains("ORDER BY") && q.contains("LIMIT"));
-    let absent = run(
+    for source in [
+        json!({"url": URL, "interface": "sparql"}),
+        json!({"url": URL, "interface": "sparql", "serviceDescription": old}),
+    ] {
+        let all = steps(QUERY, json!([source]));
+        assert_eq!(all.len(), 1);
+        assert_eq!(all[0]["plan"], Value::Null);
+        let q = all[0]["requests"][0]["query"].as_str().unwrap();
+        assert!(q.contains("FILTER") && q.contains("ORDER BY") && q.contains("LIMIT"));
+    }
+    let absent = steps(
         "SELECT * { ?s <urn:absent> ?o }",
         json!([{
             "url": URL, "interface": "sparql", "void": VOID,
         }]),
     );
-    assert_eq!(absent["selection"][0]["kept"], json!([]));
-    assert_eq!(absent["selection"][0]["pruned"], json!([0]));
-    assert_eq!(absent["requests"], json!([]));
-    let result = run(
+    assert_eq!(absent[0]["selection"][0]["kept"], json!([]));
+    assert_eq!(absent[0]["selection"][0]["pruned"], json!([0]));
+    assert_eq!(absent[0]["requests"], json!([]));
+    let all = steps(
         "SELECT ?x WHERE { ?s <urn:p> ?x . ?s <urn:q> ?y FILTER(?x > 1 && ?x < ?y) } LIMIT 4",
         json!([
             {"url": URL, "interface":"sparql", "void":"@prefix v: <http://rdfs.org/ns/void#> . [] v:property <urn:p> .", "serviceDescription":SD},
             {"url":"https://example.org/other", "interface":"tpf", "void":"[] <http://rdfs.org/ns/void#property> <urn:q> ."},
         ]),
     );
+    let result = &all[0];
     assert_eq!(result["selection"][0]["pruned"], json!([1]));
     assert_eq!(result["selection"][1]["pruned"], json!([0]));
     let left = &result["requests"][0];
@@ -111,6 +103,30 @@ fn every_endpoint_gets_order_and_limit_and_local_filters_keep_join_keys() {
     assert!(q.starts_with("SELECT ?s ?x WHERE"));
     assert!(!q.contains("LIMIT"));
     assert_eq!(result["requests"][1]["localFilters"], json!([0, 1]));
+    assert!(all[1]["local"].to_string().contains("LIMIT 4"));
+}
+
+#[test]
+fn later_steps_get_the_values_of_earlier_ones() {
+    let sources = json!([
+        {"url": URL, "interface": "sparql", "serviceDescription": SD, "void": VOID},
+        {"url": "https://example.org/other", "interface": "sparql", "serviceDescription": SD,
+         "void": VOID.replace("urn:q", "urn:r")},
+    ]);
+    let query = "SELECT * { ?s <urn:p> ?x OPTIONAL { ?s <urn:r> ?y } }";
+    let all = steps(query, sources.clone());
+    assert_eq!(all.len(), 3);
+    assert_eq!(all[0]["requests"].as_array().unwrap().len(), 2);
+    assert_eq!(all[1]["values"], json!(["s"]));
+    let requests = all[1]["requests"].as_array().unwrap();
+    assert_eq!(requests.len(), 1);
+    assert_eq!(requests[0]["source"], 1);
+    assert!(requests[0]["query"].as_str().unwrap().contains("VALUES ?s { … }"));
+    let read = json!({"operator": "OPTIONAL", "parts": [{"step": 0}, {"step": 1}]});
+    assert_eq!(all[2]["local"]["parts"], json!([read]));
+    let path = steps("ASK { <urn:a> <urn:p>+ ?x }", sources);
+    assert_eq!(path[0]["repeated"], true);
+    assert!(path[1]["local"]["operator"].as_str().unwrap().starts_with("Follow the path"));
 }
 
 #[test]
@@ -121,7 +137,7 @@ fn fragments_stay_separate_and_missing_statistics_never_prune() {
             json!([{"url":URL, "interface":interface, "maxBindings":12}]),
         );
         assert_eq!(result["sources"][0]["bindBlockSize"], block);
-        let requests = result["requests"].as_array().unwrap();
+        let requests = result["steps"][0]["requests"].as_array().unwrap();
         assert_eq!(requests.len(), 2);
         for (i, request) in requests.iter().enumerate() {
             assert_eq!(request["fragment"], true);
@@ -130,13 +146,13 @@ fn fragments_stay_separate_and_missing_statistics_never_prune() {
             assert_eq!(request["localFilters"], json!([0]));
         }
     }
-    let result = run(
+    let result = &steps(
         "SELECT * WHERE { ?s <urn:p> ?o }",
         json!([
             {"url": URL, "interface":"sparql"},
             {"url":"https://example.org/tpf", "interface":"tpf", "void":"<urn:d> <http://rdfs.org/ns/void#triples> 40 ."},
         ]),
-    );
+    )[0];
     assert_eq!(result["selection"][0]["kept"].as_array().unwrap().len(), 2);
     assert_eq!(result["selection"][0]["pruned"], json!([]));
     assert_eq!(result["requests"][0]["exclusive"], false);
@@ -196,27 +212,38 @@ fn invalid_or_oversized_requests_are_rejected() {
     let wide = format!("SELECT * WHERE {{ {} }}", "?s ?p ?o . ".repeat(33));
     let input = request(&wide, json!([{"url":URL, "interface":"tpf"}]));
     assert!(plan(&input).unwrap_err().contains("32 patterns"));
+    let source = json!([{"url":URL, "interface":"sparql"}]);
+    for (query, problem) in [
+        (format!("ASK {{ FILTER(1{}) }}", " - 1".repeat(200)), "nested"),
+        (format!("ASK {{ {} }}", "OPTIONAL { } ".repeat(200)), "nested"),
+        ("INSERT DATA { <urn:a> <urn:b> <urn:c> }".into(), "SPARQL Update"),
+        ("SELECT * { SERVICE <urn:x> { ?s ?p ?o } }".into(), "no member"),
+        ("SELECT".into(), "Invalid SPARQL"),
+    ] {
+        let error = plan(&request(&query, source.clone())).unwrap_err();
+        assert!(error.contains(problem), "{error}");
+    }
 }
 
 #[test]
 fn class_only_source_is_kept_once() {
-    let result = run(
+    let result = &steps(
         "SELECT * { ?s a <urn:D> }",
         json!([{"url": URL, "interface":"sparql", "void":"[] <http://rdfs.org/ns/void#class> <urn:D> ."}]),
-    );
+    )[0];
     assert_eq!(result["selection"][0]["kept"].as_array().unwrap().len(), 1);
     assert_eq!(result["requests"].as_array().unwrap().len(), 1);
 }
 
 #[test]
 fn missing_statistics_affect_only_dependent_estimates() {
-    let result = run(
+    let result = &steps(
         QUERY,
         json!([
             {"url":URL, "interface":"sparql", "void":"@prefix v: <http://rdfs.org/ns/void#> . [] v:property <urn:p> ; v:triples 1 ."},
             {"url":"https://example.org/tpf", "interface":"tpf", "void":"[] <http://rdfs.org/ns/void#property> <urn:q> ."}
         ]),
-    );
+    )[0];
     let rows = |i: usize| &result["selection"][i]["kept"][0]["estimatedRows"];
     assert_eq!(rows(0), 1.0);
     assert!(rows(1).is_null());
@@ -230,7 +257,7 @@ fn missing_statistics_affect_only_dependent_estimates() {
             *rows(node["pattern"].as_u64().unwrap() as usize)
         );
     }
-    let no_void = run(QUERY, json!([{"url":URL, "interface":"sparql"}]));
+    let no_void = &steps(QUERY, json!([{"url":URL, "interface":"tpf"}]))[0];
     assert!(no_void["selection"][0]["kept"][0]["estimatedRows"].is_null());
     assert!(no_void["plan"]["root"]["estimatedRows"].is_null());
 }

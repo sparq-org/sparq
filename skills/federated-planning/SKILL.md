@@ -197,6 +197,31 @@ over your own `Transport`.
   a wrong answer.
 - **Failures:** if a source fails, so does the query. `query_partial` goes on without it.
 
+### See the steps before running a query
+
+`explain(sparql)` lists the steps in which `query` would answer, without asking a source:
+
+```rust
+use sparq_fedclient::Action;
+
+for step in federation.explain(sparql)?.steps {
+    match step.action {
+        Action::Join { select, selection } => println!("join {} patterns", selection.len()),
+        Action::Ask { members, query } => println!("ask {members:?}: {query}"),
+        Action::Here(operation) => println!("in this process: {operation:?}"),
+        _ => {}
+    }
+}
+```
+
+- `step.patterns` has the members that are asked for each pattern, with estimated rows.
+  `step.values` names the variables whose values come from the steps before.
+- `Select::requests(&selection, &capabilities)` gives the requests of an `Action::Join`.
+- With `probing`, `explain` sends the probes. They decide which members have a pattern.
+- The steps are those for a query that finds something and compares no blank nodes. A run
+  leaves out a step for which no values are left.
+- `<?g>` in a request stands for a value of `?g` that only a run knows.
+
 ### Go on without the sources that fail
 
 `query_partial(sparql, deadline)` counts a source that fails or comes too late as empty from
@@ -568,12 +593,10 @@ Build it with `npm run build:fedclient-wasm` in `js/`. Call
 `JSON.parse(plan(JSON.stringify({ sources, query })))`. Each source supplies `url`,
 `interface` (`sparql`, `brtpf` or `tpf`) and optionally `maxBindings` for brTPF,
 `serviceDescription` and `void` as RDF strings. `discovery::discover` reads a `MapFetcher`.
-`sparq_fedclient::select::Select::parse` accepts SELECT over one BGP with FILTERs,
-ORDER BY and LIMIT. Its `select` retains sources without partitions and `requests`
-uses `push_group` for exclusive groups. The result lists kept and pruned sources,
-estimated joins, requests and filter placement. Missing counts and dependent joins use
-`null` for unknown rows and costs, shown as **No statistics**. TPF and brTPF use one pattern per
-request. Only **Read descriptors** contacts an endpoint. Planning never runs the query.
+The result lists the steps of `Federation::explain`: kept and pruned sources, estimated joins,
+requests and filter placement, and what the client does by itself. Missing counts and dependent
+joins use `null` for unknown rows and costs, shown as **No statistics**. TPF and brTPF use one
+pattern per request. Only **Read descriptors** contacts an endpoint. Planning never runs the query.
 
 ## Deferred (NOT here)
 

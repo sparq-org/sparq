@@ -198,12 +198,12 @@ name those inputs without attributing individual triples. The activity label giv
 query form and its associated plan holds the query text. **Add to workspace** imports the
 derived triples into the graph named by the entity IRI and the record into the default graph.
 
-**Plan explorer → Federated plan** explains one SELECT basic graph pattern with FILTERs,
-ORDER BY and LIMIT. Edit the three-source example or add SPARQL, brTPF and TPF sources.
+**Plan explorer → Federated plan** lists the steps in which the federation client would answer
+a query over several sources. Edit the three-source example or add SPARQL, brTPF and TPF sources.
 Paste service descriptions and VoID as Turtle or N-Triples. **Read descriptors** alone
 fetches those two documents from a URL you enter, without credentials. Planning stays local.
-It shows kept and pruned sources, estimated rows and costs, and the requests and filter
-placement for each source. **No statistics** marks missing counts and any estimates that
+For each step it shows kept and pruned sources, estimated rows and costs, the requests and
+where filters are applied, or what the client does with the results of earlier steps. **No statistics** marks missing counts and any estimates that
 depend on them. It never executes the query.
 
 Build these tools' optional bundles from `js/` before building the GUI.

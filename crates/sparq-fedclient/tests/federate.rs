@@ -5,10 +5,10 @@
 use sparq_core::Graph;
 use sparq_fedclient::discovery::{Fetcher, HttpFetcher};
 use sparq_fedclient::{
-    parse_srj, solutions_equal, Answer, BindJoin, Capability, EgressGuard, Endpoint, FedError,
-    FederatedSource, Federation, FilterClass, FragBinding, FragPattern, FragTerm, FragTriple,
-    FragmentPage, FragmentTransport, Member, Outcome, PartialAnswer, PatternProbeConfig,
-    PatternTerm, QueryError, Relation, SourceType, SubQuery, TpfSource, Transport,
+    parse_srj, solutions_equal, Action, Answer, BindJoin, Capability, EgressGuard, Endpoint, FedError,
+    Explanation, FederatedSource, Federation, FilterClass, FragBinding, FragPattern, FragTerm, FragTriple,
+    FragmentPage, FragmentTransport, Member, Operation, Outcome, PartialAnswer, PatternProbeConfig,
+    PatternTerm, QueryError, QuerySize, Relation, SourceType, Step, SubQuery, TpfSource, Transport,
     DEFAULT_BIND_BLOCK,
 };
 use sparq_engine::{with_local_services, LocalServiceRegistry, LocalServiceRows};
@@ -616,6 +616,7 @@ fn random_queries_with_triple_terms() {
 fn compare_random_queries(graphs: bool, terms: bool) {
     let mut counts: BTreeMap<&str, usize> = BTreeMap::new();
     let mut count = |what, n: usize| *counts.entry(what).or_default() += n;
+    let (mut unexplained, mut all) = (0, 0);
     for seed in 1..=500 {
         let mut rng = Rng(seed);
         let (mut parts, mut merged) = data(&mut rng, graphs, terms);
@@ -657,6 +658,9 @@ fn compare_random_queries(graphs: bool, terms: bool) {
                     understood(&member.unwrap().capability, q);
                 }
             }
+            let requests = explained(&query, &members, &endpoints, &context);
+            unexplained += sent.iter().filter(|q| !requests.contains(&shape(q))).count();
+            all += sent.len();
             let with = |text: &str| sent.iter().filter(|q| q.contains(text)).count();
             count("bind blocks", with("{ VALUES"));
             count("several patterns", with(" . "));
@@ -678,6 +682,8 @@ fn compare_random_queries(graphs: bool, terms: bool) {
     }
     // Each way to evaluate a query is tested often.
     assert!(counts.values().all(|n| *n > 15), "{counts:?}");
+    // Where a path starts can depend on the data.
+    assert!(unexplained * 200 < all, "{unexplained} of {all} requests are not explained");
 }
 
 fn parts<const N: usize>(parts: [&[&str]; N]) -> Vec<BTreeSet<String>> {
@@ -1909,4 +1915,223 @@ fn a_missing_fragment_server_is_in_the_report() {
     assert_eq!(lines(&got.answer.unwrap()), ["s <urn:s>"]);
     assert_eq!(got.outcomes[0], Outcome::Answered);
     assert!(matches!(&got.outcomes[1], Outcome::Failed(e) if e.to_string().contains("down")));
+}
+
+/// The steps as text, with their requests.
+fn story(explanation: &Explanation, members: &[Member]) -> String {
+    fn here(operation: &Operation) -> String {
+        match operation {
+            Operation::Step(i) => (i + 1).to_string(),
+            Operation::Operator(name, parts) => {
+                let parts: Vec<String> = parts.iter().map(here).collect();
+                format!("{name} [{}]", parts.join(", "))
+            }
+        }
+    }
+    let mut text = String::new();
+    for (i, step) in explanation.steps.iter().enumerate() {
+        text += &format!("{}.", i + 1);
+        text += if step.repeated { " again and again" } else { "" };
+        for v in &step.values {
+            text += &format!(" ?{v}");
+        }
+        if let Action::Here(operation) = &step.action {
+            text += &format!(" {}", here(operation));
+        }
+        text += "\n";
+        for (member, request) in requests(step, members) {
+            text += &format!("   m{member} {request}\n");
+        }
+    }
+    text
+}
+
+fn requests(step: &Step, members: &[Member]) -> Vec<(usize, String)> {
+    let caps: Vec<Capability> = members.iter().map(|m| m.capability.clone()).collect();
+    match &step.action {
+        // Without triples for one of the patterns, there is no solution.
+        Action::Join { .. } if step.patterns.iter().any(|p| p.members.is_empty()) => vec![],
+        Action::Join { select, selection } => {
+            let requests = select.requests(selection, &caps).unwrap().into_iter();
+            requests.map(|r| (r.group.source, r.pushed.sub.sparql)).collect()
+        }
+        Action::Ask { members, query } => members.iter().map(|m| (*m, query.clone())).collect(),
+        _ => vec![],
+    }
+}
+
+/// The shapes of all requests in the explanation of the query.
+fn explained(
+    query: &str,
+    members: &[Member],
+    fetcher: &dyn Fetcher,
+    context: &str,
+) -> BTreeSet<String> {
+    let federation = Federation::new(members).probing(fetcher, PatternProbeConfig::default());
+    let explanation = federation.explain(query);
+    let explanation = explanation.unwrap_or_else(|e| panic!("{context} {query}: {e}"));
+    // A step reads the solutions of steps before it, and each is read once.
+    fn read(operation: &Operation, into: &mut Vec<usize>) {
+        match operation {
+            Operation::Step(i) => into.push(*i),
+            Operation::Operator(_, parts) => parts.iter().for_each(|part| read(part, into)),
+        }
+    }
+    let mut seen = BTreeSet::new();
+    for (i, step) in explanation.steps.iter().enumerate() {
+        let mut used = Vec::new();
+        if let Action::Here(operation) = &step.action {
+            read(operation, &mut used);
+        }
+        for p in &step.patterns {
+            let pattern = p.pattern.replace("<?", "<urn:");
+            let size = QuerySize::of(&format!("ASK {{ {pattern} }}"));
+            assert_eq!(size.map(|s| s.patterns), Ok(1), "{context} {}", p.pattern);
+        }
+        let story = || story(&explanation, members);
+        assert!(used.iter().all(|u| *u < i && seen.insert(*u)), "{context} {query}\n{}", story());
+    }
+    let requests = explanation.steps.iter().flat_map(|step| requests(step, members));
+    requests.map(|(i, q)| shape(&format!("# {}\n{q}", members[i].url))).collect()
+}
+
+/// A request without what depends on the data or on chance: the values that it is for, names of
+/// graphs, and names of variables that are not in the query.
+fn shape(request: &str) -> String {
+    let mut text = request.to_owned();
+    for (from, to) in [("VALUES", "}"), ("GRAPH <", ">")] {
+        let mut parts = text.split(from);
+        let mut rest = parts.next().unwrap().to_owned();
+        for part in parts {
+            rest += part.split_once(to).unwrap().1;
+        }
+        text = rest;
+    }
+    let made_up = |word: &&str| {
+        let hex = word.len() > 20 && word.chars().all(|c| c.is_ascii_hexdigit());
+        hex || ["value", "middle"].iter().any(|start| word.starts_with(start))
+    };
+    let words = text.split(|c: char| !c.is_alphanumeric());
+    let names: BTreeSet<String> = words.filter(made_up).map(str::to_owned).collect();
+    for name in names {
+        text = text.replace(&name, "made-up");
+    }
+    text.replace([' ', '.'], "")
+}
+
+/// The explanation of queries over three endpoints, without a request.
+#[test]
+fn an_explanation_has_the_steps_and_requests() {
+    let data = parts([
+        &[
+            "<urn:ann> <urn:knows> <urn:bob>",
+            "<urn:ann> <urn:age> \"30\"",
+            "<urn:ann> <urn:mail> \"a\"",
+        ],
+        &[
+            "<urn:bob> <urn:knows> <urn:cat>",
+            "<urn:bob> <urn:age> \"40\"",
+            "<urn:cat> <urn:likes> <urn:ann>",
+        ],
+    ]);
+    let (endpoints, members) = federation(&data, true);
+    for (query, steps) in [
+        (
+            "SELECT ?o ?m { ?s :knows ?o . ?o :age ?a FILTER(?a > \"35\") OPTIONAL \
+             { ?s :mail ?m } } ORDER BY ?a LIMIT 2",
+            r#"
+1.
+   m0 SELECT ?s ?o WHERE { ?s <urn:knows> ?o }
+   m1 SELECT ?s ?o WHERE { ?s <urn:knows> ?o }
+   m0 SELECT ?o ?a WHERE { ?o <urn:age> ?a FILTER((?a > "35")) }
+   m1 SELECT ?o ?a WHERE { ?o <urn:age> ?a FILTER((?a > "35")) }
+2. ?s
+   m0 SELECT ?s ?m WHERE { VALUES ?s { … } ?s <urn:mail> ?m . }
+3. LIMIT 2 [SELECT ?o ?m [ORDER BY ASC(?a) [OPTIONAL [1, 2]]]]
+"#,
+        ),
+        (
+            "SELECT ?s (COUNT(?o) AS ?n) { ?s :knows ?o MINUS { ?o :likes ?s } } \
+             GROUP BY ?s",
+            r#"
+1.
+   m0 SELECT ?s ?o WHERE { ?s <urn:knows> ?o }
+   m1 SELECT ?s ?o WHERE { ?s <urn:knows> ?o }
+2. ?s ?o
+   m1 SELECT ?o ?s WHERE { VALUES (?s ?o) { … } ?o <urn:likes> ?s . }
+3. SELECT ?s ?n [BIND (?value1 AS ?n) [GROUP BY ?s: (COUNT(?o) AS ?value1) [MINUS [1, 2]]]]
+"#,
+        ),
+        (
+            "SELECT * { :ann (:knows/:likes?)+ ?o }",
+            r#"
+1. again and again ?s
+   m0 SELECT ?s ?o WHERE { ?s <urn:knows> ?o }
+   m1 SELECT ?s ?o WHERE { ?s <urn:knows> ?o }
+2. ?s
+   m1 SELECT ?s ?o WHERE { VALUES ?s { … } ?s <urn:likes> ?o . }
+3. Follow the path <urn:ann> ((<urn:knows> / (<urn:likes>)?))+ ?o . [1, 2]
+"#,
+        ),
+        (
+            "SELECT * { GRAPH ?g { ?s :knows ?o { SELECT (COUNT(*) AS ?n) { ?x \
+             :age ?y } } } }",
+            r#"
+1.
+   m0 SELECT DISTINCT ?graph WHERE { GRAPH ?graph { ?s <urn:knows> ?o } }
+   m1 SELECT DISTINCT ?graph WHERE { GRAPH ?graph { ?s <urn:knows> ?o } }
+2. DISTINCT [SELECT ?graph [1]]
+3.
+   m0 SELECT ?x ?y WHERE { GRAPH <?graph> { ?x <urn:age> ?y } }
+   m1 SELECT ?x ?y WHERE { GRAPH <?graph> { ?x <urn:age> ?y } }
+4. SELECT ?n [BIND (?value1 AS ?n) [All in one group: (COUNT(*) AS ?value1) [3]]]
+5.
+   m0 SELECT ?s ?o WHERE { GRAPH <?graph> { ?s <urn:knows> ?o } }
+   m1 SELECT ?s ?o WHERE { GRAPH <?graph> { ?s <urn:knows> ?o } }
+6. Join [4, 5]
+7. The solutions of each graph ?g [2, 6]
+"#,
+        ),
+        (
+            "SELECT * { ?s :age ?a FILTER NOT EXISTS { ?s :knows/:likes ?o } }",
+            r#"
+1.
+   m0 SELECT ?s ?a WHERE { ?s <urn:age> ?a }
+   m1 SELECT ?s ?a WHERE { ?s <urn:age> ?a }
+2. ?s
+   m1 SELECT ?__middle0 ?o WHERE { ?__middle0 <urn:likes> ?o }
+   m0 SELECT ?s ?__middle0 WHERE { ?s <urn:knows> ?__middle0 }
+   m1 SELECT ?s ?__middle0 WHERE { ?s <urn:knows> ?__middle0 }
+3. SELECT ?a ?s [FILTER (NOT EXISTS { ?s <urn:knows> ?__middle0 .?__middle0 <urn:likes> ?o . }) [1, 2]]
+"#,
+        ),
+        (
+            "SELECT * { ?s :knows ?o . ?o :nothing ?x OPTIONAL { ?s :mail ?m } }",
+            r#"
+1.
+"#,
+        ),
+        (
+            "DESCRIBE :ann ?s { ?s :mail ?m }",
+            r#"
+1.
+   m0 SELECT DISTINCT (<urn:ann> AS ?value1) ?s WHERE { ?s <urn:mail> ?m . }
+2. ?s
+   m0 SELECT ?s ?p ?o WHERE { ?s ?p ?o }
+   m1 SELECT ?s ?p ?o WHERE { ?s ?p ?o }
+3. DESCRIBE: the triples about these nodes [1, 2]
+"#,
+        ),
+    ] {
+        let query = format!("PREFIX : <urn:> {query}");
+        let explanation = Federation::new(&members).explain(&query).unwrap();
+        assert_eq!(story(&explanation, &members).trim(), steps.trim(), "{query}");
+    }
+    let query = "SELECT * { { ?s <urn:mail> ?m } UNION { ?s <urn:no> ?m, \"a\"@en } }";
+    let explanation = Federation::new(&members).explain(query).unwrap();
+    let patterns = explanation.steps[0].patterns.iter();
+    let patterns: Vec<_> = patterns.map(|p| (p.pattern.as_str(), p.members.len())).collect();
+    let expected = [("?s <urn:mail> ?m", 1), ("?s <urn:no> ?m", 0), ("?s <urn:no> \"a\"@en", 0)];
+    assert_eq!(patterns, expected);
+    assert!(endpoints.sent.lock().unwrap().is_empty());
 }

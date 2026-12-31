@@ -50,15 +50,19 @@
 //! graph depend on more than one pattern, such as a path or an aggregate, the graphs are
 //! evaluated one after the other. `SERVICE` works for the members of the federation, by their
 //! address. A query can't send requests anywhere else.
+//!
+//! [`Federation::explain`] lists the steps and requests of a query without asking a source.
 
 mod algebra;
 mod apart;
 mod blanks;
+mod explain;
 mod graphs;
 mod partial;
 mod paths;
 mod rewrite;
 
+pub use explain::{Action, Explanation, Matches, Operation, QuerySize, Step};
 pub use partial::{Outcome, PartialAnswer};
 
 use crate::discovery::{discover, Fetcher};
@@ -207,44 +211,9 @@ impl<'a> Federation<'a> {
 
     /// Answer a query. The answer is complete when this returns.
     pub fn query(&self, sparql: &str) -> Result<Answer, QueryError> {
-        let mut query = SparqlParser::new()
-            .parse_query(sparql)
-            .map_err(|e| QueryError::Syntax(e.to_string()))?;
-        let (Query::Select {
-            pattern, dataset, ..
-        }
-        | Query::Construct {
-            pattern, dataset, ..
-        }
-        | Query::Ask {
-            pattern, dataset, ..
-        }
-        | Query::Describe {
-            pattern, dataset, ..
-        }) = &mut query;
-        name_shared_blanks(pattern);
-        spread_graphs(pattern);
-        set_time(pattern, &now()?);
-        let (pattern, dataset) = (pattern.clone(), dataset.take());
-        let mut read = vec![&pattern];
-        let about = any_triple();
-        if matches!(query, Query::Describe { .. }) {
-            read.push(&about);
-        }
-        let mut sources = Sources::select(self, &read, dataset);
+        let (query, mut sources) = self.prepare(sparql, &now()?)?;
         let answer = |sources: &Sources| {
-            let mut run = Run {
-                sources,
-                options: &self.options,
-                query: &query,
-                tables: HashMap::new(),
-                made: 0,
-                graph: None,
-                facts: HashSet::new(),
-                named: HashSet::new(),
-                looked_up: HashMap::new(),
-                divided: 0,
-            };
+            let mut run = Run::new(sources, &self.options, &query, Live);
             run.answer()
         };
         let mut result = answer(&sources);
@@ -259,6 +228,44 @@ impl<'a> Federation<'a> {
         }
         result
     }
+
+    /// The query as it is evaluated, without its FROM clauses, and where its triples are.
+    fn prepare(&self, sparql: &str, now: &Literal) -> Result<(Query, Sources), QueryError> {
+        let mut query = parse(sparql)?;
+        let (Query::Select {
+            pattern, dataset, ..
+        }
+        | Query::Construct {
+            pattern, dataset, ..
+        }
+        | Query::Ask {
+            pattern, dataset, ..
+        }
+        | Query::Describe {
+            pattern, dataset, ..
+        }) = &mut query;
+        name_shared_blanks(pattern);
+        spread_graphs(pattern);
+        set_time(pattern, now);
+        let (pattern, dataset) = (pattern.clone(), dataset.take());
+        let mut read = vec![&pattern];
+        let about = any_triple();
+        if matches!(query, Query::Describe { .. }) {
+            read.push(&about);
+        }
+        let sources = Sources::select(self, &read, dataset);
+        Ok((query, sources))
+    }
+}
+
+fn parse(sparql: &str) -> Result<Query, QueryError> {
+    SparqlParser::new().parse_query(sparql).map_err(|e| {
+        if !sparql.trim().is_empty() && SparqlParser::new().parse_update(sparql).is_ok() {
+            QueryError::Unsupported("SPARQL Update".into())
+        } else {
+            QueryError::Syntax(e.to_string())
+        }
+    })
 }
 
 /// The current time as an xsd:dateTime.
@@ -370,7 +377,9 @@ impl Sources {
         let config = PatternProbeConfig::default();
         let (fetcher, config) = federation.prober.unwrap_or((&NoProbes, config));
         let session = PatternProbeSession::new(fetcher, config);
-        let mut session = session.with_workers(federation.options.workers);
+        // Without probes there is nothing to wait for.
+        let workers = federation.prober.map_or(1, |_| federation.options.workers);
+        let mut session = session.with_workers(workers);
         let bgp = patterns.values().map(|(_, t)| numbered(&None, plan_terms(t)).1);
         let bgp = Bgp::new(bgp.collect());
         let found = select_sources_with_pattern_probes(&bgp, &probed, &mut session);
@@ -609,6 +618,15 @@ impl Sources {
     fn size(&self, place: &Place, pattern: &TriplePattern) -> f64 {
         let candidates = self.at(place, pattern);
         candidates.iter().map(|c| c.estimated_cardinality).sum()
+    }
+}
+
+/// One solution of `g`, if it has any.
+fn one(g: &G) -> G {
+    G::Slice {
+        inner: Box::new(all_of(g.clone())),
+        start: 0,
+        length: Some(1),
     }
 }
 
@@ -862,8 +880,147 @@ fn table_id(g: &G) -> Option<usize> {
     }
 }
 
+/// Does the work of a [`Run`], or only takes note of it.
+trait Work: Sized {
+    /// Whether there is no data, so that a request which only some values need counts too.
+    const NOTES: bool = false;
+
+    /// Ask each of these sources for the solutions of `query` that agree with `keys`.
+    fn ask(run: &mut Run<'_, Self>, ask: Ask<'_>) -> Result<Relation, QueryError>;
+
+    /// Join the patterns of `select`, with one request or more for each source. If the query
+    /// needs only some of the solutions, `enough` says how many. Of the variables, `shown` are
+    /// needed.
+    fn stream(
+        run: &mut Run<'_, Self>,
+        select: &Select,
+        selection: Vec<PatternSources>,
+        keys: Option<&Keys>,
+        enough: Option<u64>,
+        shown: &[Variable],
+    ) -> Result<Relation, QueryError>;
+
+    /// Evaluate a pattern over tables.
+    fn evaluate(run: &mut Run<'_, Self>, tree: G) -> Result<Relation, QueryError>;
+
+    /// The table `id` has these solutions.
+    fn tabled(&mut self, _id: usize, _rows: &Relation) {}
+
+    /// The table `id` is gone, but not these solutions of it.
+    fn untabled(&mut self, _id: usize, _rows: &Relation) {}
+
+    /// The steps since `_start` read the triples for an EXISTS.
+    fn looked_up(&mut self, _start: usize) {}
+
+    /// These solutions were put together here from those since the step `_start`.
+    fn made(&mut self, _start: usize, _how: &dyn Fn() -> String, rows: Relation) -> Relation {
+        rows
+    }
+
+    /// The number of steps so far.
+    fn steps(&self) -> usize {
+        0
+    }
+}
+
+/// What [`Work::ask`] asks for.
+struct Ask<'a> {
+    sources: &'a [usize],
+    query: SubQuery,
+    /// The solutions that the answer must agree with. In the query, `place` stands for them.
+    keys: Option<&'a Keys>,
+    place: String,
+    /// The pattern that the query is made of.
+    g: &'a G,
+    /// About how many solutions there are.
+    size: f64,
+    /// Whether two sources never have the same solution.
+    apart: bool,
+}
+
+/// Asks the sources, and leaves the rest to the engine.
+struct Live;
+
+impl Work for Live {
+    fn ask(run: &mut Run<'_, Self>, ask: Ask<'_>) -> Result<Relation, QueryError> {
+        let all = &run.sources;
+        let sources = ask.sources.iter().map(|&i| (i, &all.sources[i], &all.capabilities[i]));
+        let answers = ask_each(
+            ask.keys.map(|k| k.rows.clone()),
+            &sources.collect::<Vec<_>>(),
+            all.own.as_ref().map(|_| all.members()),
+            &all.scope(),
+            ask.query,
+            ask.place,
+            ask.size,
+            ask.apart,
+            run.options,
+        );
+        collect(answers)
+    }
+
+    fn stream(
+        run: &mut Run<'_, Self>,
+        select: &Select,
+        selection: Vec<PatternSources>,
+        keys: Option<&Keys>,
+        enough: Option<u64>,
+        shown: &[Variable],
+    ) -> Result<Relation, QueryError> {
+        let all = &run.sources;
+        let answers = select.stream_from(
+            keys.map(|k| k.rows.clone()),
+            all.own.as_ref().map(|_| all.members()),
+            &selection,
+            &all.descriptors,
+            &all.capabilities,
+            &all.sources,
+            run.options,
+        );
+        let mut answers = answers.map_err(QueryError::Unsupported)?;
+        let solutions = match enough {
+            Some(n) => first(&mut answers, n as usize, select)?,
+            None => collect(answers)?,
+        };
+        Ok(project(solutions, shown))
+    }
+
+    fn evaluate(run: &mut Run<'_, Self>, tree: G) -> Result<Relation, QueryError> {
+        let mut used = Vec::new();
+        walk(&tree, &mut |g| used.extend(table_id(g)));
+        let blanks = Blanks {
+            tables: used
+                .iter()
+                .filter_map(|id| Some((*id, &run.tables.get(id)?.origins)))
+                .collect(),
+            patterns: &run.looked_up,
+        };
+        blanks.check(&tree, &Origins::new()).map_err(|Conflict| QueryError::BlankNode)?;
+        let graph = graph_of(&run.facts, &run.named, run.graph.as_ref())?;
+        let pattern = match tree {
+            G::Project { .. } | G::Slice { .. } | G::Distinct { .. } | G::Reduced { .. } => tree,
+            tree => all_of(tree),
+        };
+        let query = PreparedQuery::from(Query::Select {
+            dataset: None,
+            pattern,
+            base_iri: run.query.base_iri().cloned(),
+        });
+        let services = run.services();
+        let answer = with_local_services(&services, || {
+            sparq_engine::query_prepared(&graph, &query)
+        })
+        .map_err(QueryError::Engine)?;
+        run.tables.retain(|id, _| !used.contains(id));
+        Ok(Relation {
+            vars: answer.vars.into_iter().map(Variable::into_string).collect(),
+            rows: answer.rows,
+        })
+    }
+}
+
 /// One evaluation of a query.
-struct Run<'a> {
+struct Run<'a, W> {
     sources: &'a Sources,
     options: &'a StreamOptions,
     query: &'a Query,
@@ -879,19 +1036,15 @@ struct Run<'a> {
     looked_up: HashMap<G, Origins>,
     /// How many times the part that is evaluated at the moment is divided by its blank nodes.
     divided: usize,
+    work: W,
 }
 
-impl Run<'_> {
+impl Run<'_, Live> {
     fn answer(&mut self) -> Result<Answer, QueryError> {
         Ok(match self.query {
             Query::Select { pattern, .. } => Answer::Solutions(self.solve(pattern, None)?),
             Query::Ask { pattern, .. } => {
-                let first = G::Slice {
-                    inner: Box::new(all_of(pattern.clone())),
-                    start: 0,
-                    length: Some(1),
-                };
-                Answer::Boolean(!self.solve(&first, None)?.rows.is_empty())
+                Answer::Boolean(!self.solve(&one(pattern), None)?.rows.is_empty())
             }
             Query::Construct {
                 template, pattern, ..
@@ -915,6 +1068,24 @@ impl Run<'_> {
             }
             Query::Describe { pattern, .. } => Answer::Graph(self.describe(pattern)?),
         })
+    }
+}
+
+impl<'a, W: Work> Run<'a, W> {
+    fn new(sources: &'a Sources, options: &'a StreamOptions, query: &'a Query, work: W) -> Self {
+        Run {
+            sources,
+            options,
+            query,
+            tables: HashMap::new(),
+            made: 0,
+            graph: None,
+            facts: HashSet::new(),
+            named: HashSet::new(),
+            looked_up: HashMap::new(),
+            divided: 0,
+            work,
+        }
     }
 
     /// All triples about the resources in the solutions, and about the blank nodes that these
@@ -1184,20 +1355,16 @@ impl Run<'_> {
             sparql: query.to_string(),
             project: vars.into_iter().map(Variable::into_string).collect(),
         };
-        let all = &self.sources;
-        let sources = sources.iter().map(|&i| (i, &all.sources[i], &all.capabilities[i]));
-        let answers = ask_each(
-            keys.map(|k| k.rows.clone()),
-            &sources.collect::<Vec<_>>(),
-            all.own.as_ref().map(|_| all.members()),
-            &all.scope(),
-            sub,
-            block,
+        let ask = Ask {
+            sources,
+            query: sub,
+            keys,
+            place: block,
+            g,
             size,
             apart,
-            self.options,
-        );
-        collect(answers)
+        };
+        W::ask(self, ask)
     }
 
     /// The solutions of `g` if it is one pattern with a triple term, with filters around it.
@@ -1272,24 +1439,12 @@ impl Run<'_> {
         let own = self.sources.own.as_ref().map(|_| self.sources.members());
         let requests = select.requests_beside(own, &selection, caps);
         let residual = select.residual(&requests.map_err(QueryError::Unsupported)?);
-        let answers = select.stream_from(
-            keys.map(|k| k.rows.clone()),
-            own,
-            &selection,
-            &self.sources.descriptors,
-            caps,
-            &self.sources.sources,
-            self.options,
-        );
-        let mut answers = answers.map_err(QueryError::Unsupported)?;
         let (modifiers, group) = modifiers(g);
         let ordered = modifiers.iter().any(|g| matches!(g, G::OrderBy { .. }));
-        let solutions = match select.limit {
-            Some(n) if !ordered && residual.is_none() => first(&mut answers, n as usize, select)?,
-            _ => collect(answers)?,
-        };
-        // Leave out the variables that stand for blank nodes of the query.
-        let solutions = project(solutions, &scope(group));
+        let enough = select.limit.filter(|_| !ordered && residual.is_none());
+        // This leaves out the variables that stand for blank nodes of the query.
+        let shown = scope(group);
+        let solutions = W::stream(self, select, selection, keys, enough, &shown)?;
         if modifiers.is_empty() && residual.is_none() {
             return Ok(solutions);
         }
@@ -1363,9 +1518,8 @@ impl Run<'_> {
                 let found = Keys::of(self.sources, &solutions, certain(left, true));
                 let (right, expression) = sink_right(left, right, expression.as_ref());
                 let right = self.replace(&want.and(scope(left)), &right, found.as_ref())?;
-                for inner in expression.iter().flat_map(exists) {
-                    self.look_up(inner, found.as_ref(), &Vars::new())?;
-                }
+                let lookups: Vec<&G> = expression.iter().flat_map(exists).collect();
+                self.look_up_all(&lookups, found.as_ref())?;
                 G::LeftJoin {
                     left: Box::new(self.table(solutions)),
                     right: Box::new(right),
@@ -1430,10 +1584,8 @@ impl Run<'_> {
                         }
                     }
                     let found = Keys::of(self.sources, &solutions, certain(inner, true));
-                    for inner in lookups {
-                        if !solutions.rows.is_empty() {
-                            self.look_up(inner, found.as_ref(), &Vars::new())?;
-                        }
+                    if !solutions.rows.is_empty() {
+                        self.look_up_all(&lookups, found.as_ref())?;
                     }
                     self.table(solutions)
                 };
@@ -1595,12 +1747,7 @@ impl Run<'_> {
         if let (Some(dataset), Some(graph)) = (&self.sources.dataset, &self.graph) {
             return Ok(dataset.named.iter().flatten().any(|name| name == graph));
         }
-        let one = G::Slice {
-            inner: Box::new(all_of(any_triple())),
-            start: 0,
-            length: Some(1),
-        };
-        Ok(!self.solve(&one, None)?.rows.is_empty())
+        Ok(!self.solve(&one(&any_triple()), None)?.rows.is_empty())
     }
 
     /// The solutions of `GRAPH ?name { g }`, one graph after the other.
@@ -1616,7 +1763,7 @@ impl Run<'_> {
             vars.push(name.clone());
         }
         let vars: Vec<String> = vars.into_iter().map(Variable::into_string).collect();
-        let mut rows = Vec::new();
+        let (start, mut rows) = (self.work.steps(), Vec::new());
         for graph in self.graphs(name, g, keys)? {
             let (want, keys) = (want.and([name.clone()]), keys.map(Keys::elsewhere));
             let found = self.within(&graph, |run| run.solve_for(&want, g, keys.as_ref()))?;
@@ -1633,7 +1780,8 @@ impl Run<'_> {
                 }
             }
         }
-        Ok(Relation { vars, rows })
+        let how = || format!("The solutions of each graph {name}");
+        Ok(self.work.made(start, &how, Relation { vars, rows }))
     }
 
     /// The names of the graphs that exist and in which `g` can have solutions.
@@ -1805,6 +1953,16 @@ impl Run<'_> {
         Ok(())
     }
 
+    /// The same for each of `lookups`, which are all patterns of EXISTS in one place.
+    fn look_up_all(&mut self, lookups: &[&G], keys: Option<&Keys>) -> Result<(), QueryError> {
+        let start = self.work.steps();
+        for inner in lookups {
+            self.look_up(inner, keys, &Vars::new())?;
+        }
+        self.work.looked_up(start);
+        Ok(())
+    }
+
     fn looked_up_from(&mut self, g: &G, origins: Origins) {
         blanks::merge(self.looked_up.entry(g.clone()).or_default(), origins);
     }
@@ -1813,6 +1971,7 @@ impl Run<'_> {
     fn table(&mut self, rows: Relation) -> G {
         let id = self.made;
         self.made += 1;
+        self.work.tabled(id, &rows);
         let variables = rows.vars.iter().map(Variable::new_unchecked).collect();
         let table = Table {
             origins: origins(&rows),
@@ -1844,39 +2003,11 @@ impl Run<'_> {
 
     /// Evaluate a pattern over tables. This uses the tables up.
     fn run(&mut self, tree: G) -> Result<Relation, QueryError> {
-        if let Some(table) = table_id(&tree).and_then(|id| self.tables.remove(&id)) {
+        if let Some((id, table)) = table_id(&tree).and_then(|id| self.tables.remove_entry(&id)) {
+            self.work.untabled(id, &table.rows);
             return Ok(Arc::try_unwrap(table.rows).unwrap_or_else(|rows| (*rows).clone()));
         }
-        let mut used = Vec::new();
-        walk(&tree, &mut |g| used.extend(table_id(g)));
-        let blanks = Blanks {
-            tables: used
-                .iter()
-                .filter_map(|id| Some((*id, &self.tables.get(id)?.origins)))
-                .collect(),
-            patterns: &self.looked_up,
-        };
-        blanks.check(&tree, &Origins::new()).map_err(|Conflict| QueryError::BlankNode)?;
-        let graph = graph_of(&self.facts, &self.named, self.graph.as_ref())?;
-        let pattern = match tree {
-            G::Project { .. } | G::Slice { .. } | G::Distinct { .. } | G::Reduced { .. } => tree,
-            tree => all_of(tree),
-        };
-        let query = PreparedQuery::from(Query::Select {
-            dataset: None,
-            pattern,
-            base_iri: self.query.base_iri().cloned(),
-        });
-        let services = self.services();
-        let answer = with_local_services(&services, || {
-            sparq_engine::query_prepared(&graph, &query)
-        })
-        .map_err(QueryError::Engine)?;
-        self.tables.retain(|id, _| !used.contains(id));
-        Ok(Relation {
-            vars: answer.vars.into_iter().map(Variable::into_string).collect(),
-            rows: answer.rows,
-        })
+        W::evaluate(self, tree)
     }
 }
 

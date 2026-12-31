@@ -1,5 +1,7 @@
 import { parseEndpointUrl, type FedClientModule, type FetchOutcome, type PlanNode } from "@sparq/client";
 
+import { formatCardinality } from "./plan-view.js";
+
 export interface SourceDraft {
   url: string;
   interface: "sparql" | "brtpf" | "tpf";
@@ -12,9 +14,9 @@ export const EMPTY_SOURCE: SourceDraft = {
   url: "", interface: "sparql", maxBindings: "", serviceDescription: "", void: "",
 };
 
-export const SAMPLE_SELECT = `SELECT ?title ?price ?currency WHERE {
-  ?book <urn:title> ?title ; <urn:year> ?year ;
-        <urn:price> ?price ; <urn:currency> ?currency .
+export const SAMPLE_QUERY = `SELECT ?title ?price ?currency WHERE {
+  ?book <urn:title> ?title ; <urn:year> ?year ; <urn:price> ?price .
+  OPTIONAL { ?book <urn:currency> ?currency }
   FILTER (?year >= 2000 && ?price < 50)
 } ORDER BY ?price LIMIT 20`;
 
@@ -43,20 +45,59 @@ type Join = { estimatedRows: number | null } & (
   | { algorithm: string; estimatedCost: number | null; left: Join; right: Join }
 );
 
-export interface FederatedPlan {
-  sources: { url: string; interface: SourceDraft["interface"]; bindBlockSize: number; hasPartitions: boolean }[];
+/** Work for the client itself: the result of an earlier step, or an operator over such results. */
+export type Local = { step: number } | { operator: string; parts: Local[] };
+
+interface Request {
+  source: number;
+  patterns: number[];
+  exclusive: boolean;
+  fragment: boolean;
+  query: string;
+  pushedFilters: number[];
+  localFilters: number[];
+}
+
+/** A step in which sources are asked. It needs only the solutions with these `values`. */
+export interface AskStep {
+  values: string[];
+  repeated: boolean;
   selection: { text: string; kept: { source: number; estimatedRows: number | null }[]; pruned: number[] }[];
   filters: string[];
-  requests: {
-    source: number;
-    patterns: number[];
-    exclusive: boolean;
-    fragment: boolean;
-    query: string;
-    pushedFilters: number[];
-    localFilters: number[];
-  }[];
-  plan: { root: Join; estimatedCost: number | null; joinOrder: number[] };
+  requests: Request[];
+  /** Null if each source answers the whole step. */
+  plan: { root: Join; estimatedCost: number | null; joinOrder: number[] } | null;
+}
+
+export interface FederatedPlan {
+  sources: { url: string; interface: SourceDraft["interface"]; bindBlockSize: number; hasPartitions: boolean }[];
+  steps: (AskStep | { local: Local })[];
+}
+
+/** One operator with what it works on. Without `inputs`, that is the result of the operator before. */
+export interface Operation { operator: string; inputs: (number | Operation[])[] }
+
+/** The operators in the order in which they run. `inputs` has numbers of steps, from 0. */
+export function operations(local: Local): Operation[] {
+  if ("step" in local) return [{ operator: "", inputs: [local.step] }];
+  const [first, ...others] = local.parts;
+  if (first && !others.length && "operator" in first) {
+    return [...operations(first), { operator: local.operator, inputs: [] }];
+  }
+  const inputs = local.parts.map((part) => "step" in part ? part.step : operations(part));
+  return [{ operator: local.operator, inputs }];
+}
+
+/** Requests that differ only in the source, together. */
+export function requestGroups(requests: Request[]): (Omit<Request, "source"> & { sources: number[] })[] {
+  const groups = new Map<string, Omit<Request, "source"> & { sources: number[] }>();
+  for (const { source, ...request } of requests) {
+    const key = JSON.stringify(request);
+    const group = groups.get(key);
+    if (group) group.sources.push(source);
+    else groups.set(key, { ...request, sources: [source] });
+  }
+  return [...groups.values()];
 }
 
 export function joinTree(node: Join): PlanNode {
@@ -65,7 +106,7 @@ export function joinTree(node: Join): PlanNode {
   if (leaf) {
     operator = `Pattern ${node.pattern + 1}`;
   } else {
-    const cost = node.estimatedCost === null ? "No statistics" : `estimated cost ${node.estimatedCost}`;
+    const cost = node.estimatedCost === null ? "No statistics" : `estimated cost ${formatCardinality(node.estimatedCost)}`;
     operator = `${node.algorithm} join · ${cost}`;
   }
   return {

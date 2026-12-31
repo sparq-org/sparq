@@ -4,7 +4,7 @@
 //! the known start outwards, and follows it here.
 
 use super::algebra::{all_of, anchored, nullable, predicates, scope, step, Vars};
-use super::{Keys, QueryError, Run};
+use super::{Keys, QueryError, Run, Work};
 use crate::operators::has_blank;
 use crate::Relation;
 use oxrdf::{NamedNode, Term, Variable};
@@ -139,7 +139,7 @@ fn known(end: &End, keys: Option<&Keys>) -> Option<HashSet<Term>> {
     }
 }
 
-impl Run<'_> {
+impl<W: Work> Run<'_, W> {
     /// The solutions of a path pattern, at least those that agree with `keys`.
     pub(super) fn path(&mut self, g: &G, keys: Option<&Keys>) -> Result<Relation, QueryError> {
         let G::Path {
@@ -150,6 +150,7 @@ impl Run<'_> {
         else {
             return Err(QueryError::Unsupported(g.to_string()));
         };
+        let start = self.work.steps();
         let (s, o) = (end(subject)?, end(object)?);
         let bound = keys.map(Keys::columns).unwrap_or_default();
         let edges = self.edges(g, keys, &bound)?;
@@ -168,9 +169,13 @@ impl Run<'_> {
         if let (End::Var(v), true) = (from, nullable(path)) {
             if keys.is_some_and(|k| !k.nodes.contains(v)) && !matches!(to, End::Term(_)) {
                 let known = edges.nodes();
-                let unknown = starts.iter().filter(|t| !known.contains(t)).cloned();
+                let unknown = starts.iter().filter(|t| W::NOTES || !known.contains(t)).cloned();
                 let (blank, named) = unknown.partition(has_blank);
-                strangers = self.not_nodes(named)?;
+                strangers = match self.not_nodes(named) {
+                    // Perhaps this is not needed.
+                    Err(QueryError::Unsupported(_)) if W::NOTES => HashSet::new(),
+                    strangers => strangers?,
+                };
                 strangers.extend(self.blank_strangers(blank)?);
             }
         }
@@ -203,7 +208,8 @@ impl Run<'_> {
                 rows.push(row);
             }
         }
-        Ok(Relation { vars, rows })
+        let how = || format!("Follow the path {g}");
+        Ok(self.work.made(start, &how, Relation { vars, rows }))
     }
 
     /// The triples that the path pattern `g` can use, at least from the ends in `keys`. If it

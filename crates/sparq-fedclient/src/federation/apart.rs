@@ -8,7 +8,7 @@
 use super::algebra::{certain, exists, joined, parts, scope, with_inner, Vars};
 use super::graphs::{quads, uses};
 use super::rewrite::{conjuncts, filter, filter_inside, mentions, Want};
-use super::{project, Keys, QueryError, Run};
+use super::{project, Keys, QueryError, Run, Work};
 use crate::operators::has_blank;
 use crate::Relation;
 use oxrdf::{Term, Variable};
@@ -239,7 +239,7 @@ fn stack(tables: Vec<Relation>) -> Relation {
     Relation { vars, rows }
 }
 
-impl Run<'_> {
+impl<W: Work> Run<'_, W> {
     /// The variables that are blank nodes in some of the solutions and join them with `other`,
     /// where the sources of these nodes can have triples for that. To compare the nodes, it
     /// takes [`apart`](Self::apart).

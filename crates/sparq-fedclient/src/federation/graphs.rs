@@ -14,6 +14,7 @@ use spargebra::term::{NamedNodePattern, TriplePattern};
 pub(super) type Place = Option<NamedNodePattern>;
 
 /// Call `f` with each triple pattern in `g`, also those of paths and EXISTS, and with its graph.
+/// They are in the order of the query.
 /// What is in a SERVICE is no pattern for the sources. `place` is the graph around `g`.
 pub(super) fn quads(g: &G, place: &Place, f: &mut impl FnMut(&Place, &TriplePattern)) {
     let mut todo = vec![(g, place.clone())];
@@ -36,9 +37,9 @@ pub(super) fn quads(g: &G, place: &Place, f: &mut impl FnMut(&Place, &TriplePatt
             G::Graph { name, .. } => Some(name.clone()),
             _ => place.clone(),
         };
-        todo.extend(children(g).into_iter().map(|g| (g, inside.clone())));
         let inner = expressions(g).into_iter().flat_map(exists);
-        todo.extend(inner.map(|g| (g, place.clone())));
+        todo.extend(inner.rev().map(|g| (g, place.clone())));
+        todo.extend(children(g).into_iter().rev().map(|g| (g, inside.clone())));
     }
 }
 

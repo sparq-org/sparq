@@ -366,6 +366,22 @@ impl Select {
     }
 }
 
+/// These conditions as one, which is not nested deeply even if there are many.
+pub(crate) fn all_true(mut conditions: Vec<E>) -> Option<E> {
+    while conditions.len() > 1 {
+        let mut pairs = Vec::with_capacity(conditions.len().div_ceil(2));
+        let mut rest = conditions.into_iter();
+        while let Some(a) = rest.next() {
+            pairs.push(match rest.next() {
+                Some(b) => E::And(Box::new(a), Box::new(b)),
+                None => a,
+            });
+        }
+        conditions = pairs;
+    }
+    conditions.pop()
+}
+
 /// The filter that leaves out the triples of `source` with a blank node as subject or object, or
 /// as the name of their graph.
 fn not_blank(pattern: &TriplePattern, scope: &Scope, source: usize) -> Option<Filter> {
