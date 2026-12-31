@@ -1458,7 +1458,8 @@ pub(super) fn try_capped(
             if patterns.is_empty() {
                 return Ok(None); // the unit relation: nothing to cap
             }
-            if patterns.len() == 1 {
+            let (_, triple_terms) = extract_quoted_constraints(&patterns);
+            if patterns.len() == 1 && triple_terms.is_empty() {
                 let (pat_filters, residual) = split_sargable(graph, &patterns, &filters);
                 if residual.is_empty() {
                     // Single pattern, every FILTER pushed into the scan: stop the

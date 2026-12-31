@@ -42,8 +42,9 @@ import { Button } from "@/components/ui/button";
 import { Badge } from "@/components/ui/badge";
 import { cn } from "@/lib/utils";
 import { useEngine } from "@/lib/engine-context";
-import { sparqShaclValidate, type ShaclReport, type ShaclResult } from "@sparq/client";
+import { loadSparq, sparqShaclValidate, type ShaclReport, type ShaclResult } from "@sparq/client";
 import { basePath } from "@/lib/base-path";
+import { joinShapes } from "@/lib/shape-documents";
 import { TIER_META, toolById } from "@/data/tools";
 import { WorkbenchTurtleEditor } from "@/components/workbench/turtle-editor";
 import { ShaclSources, type ShapeSource } from "@/components/workbench/shacl-sources";
@@ -82,6 +83,14 @@ function shortenIri(s: string): string {
 function localName(iri: string): string {
   const hash = iri.lastIndexOf("#");
   return hash >= 0 ? iri.slice(hash + 1) : iri;
+}
+
+/** Only results of severity `sh:Violation` are called violations. */
+function resultCount(results: ShaclResult[]): string {
+  const violations = results.filter((r) => localName(r.severity) === "Violation").length;
+  const count = (n: number, one: string) => `${n.toLocaleString()} ${one}${n === 1 ? "" : "s"}`;
+  if (violations === results.length) return count(violations, "violation");
+  return `${count(results.length, "result")}, ${count(violations, "violation")}`;
 }
 
 type RunState =
@@ -142,11 +151,14 @@ export function ShaclTool() {
     }
     const t0 = performance.now();
     try {
-      // (sq-txrui) — concatenate the inline editor doc + every ENABLED source. Turtle docs
-      // concatenate safely; prefix redeclaration is legal per the Turtle spec.
-      const allShapes = [shapes, ...sources.filter((s) => s.enabled).map((s) => s.text)].join(
-        "\n",
-      );
+      const enabled = sources.filter((s) => s.enabled);
+      const allShapes =
+        enabled.length === 0
+          ? shapes
+          : joinShapes(await loadSparq({ basePath: basePath() }), [
+              { name: "The editor", text: shapes },
+              ...enabled,
+            ]);
       // Validate the LIVE store (serialised to TriG) against the operator's shapes. The shapes
       // are Turtle; the data is TriG — both are accepted by the validate binding, which folds
       // named graphs into the data graph SHACL validates.
@@ -225,8 +237,7 @@ export function ShaclTool() {
             ) : (
               <span className="flex items-center gap-1.5 text-[var(--warning)]">
                 <XCircle className="size-3.5" />
-                {state.report.results.length}{" "}
-                {state.report.results.length === 1 ? "violation" : "violations"}
+                {resultCount(state.report.results)}
               </span>
             )
           ) : (

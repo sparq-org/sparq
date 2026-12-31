@@ -43,7 +43,11 @@ impl SourceStub {
     /// The content-addressed `pkg:Source` IRI for this stub: the DOI, percent-safe, under
     /// the project `doi:` resolver namespace. Same DOI ⇒ same IRI ⇒ one node (§4.2 dedup).
     pub fn source_iri(&self) -> String {
-        format!("https://doi.org/{}", self.doi)
+        use percent_encoding::{utf8_percent_encode, AsciiSet, NON_ALPHANUMERIC};
+        const PATH: &AsciiSet = &NON_ALPHANUMERIC
+            .remove(b'/').remove(b'-').remove(b'.').remove(b'_').remove(b'~')
+            .remove(b':').remove(b';').remove(b'(').remove(b')').remove(b',');
+        format!("https://doi.org/{}", utf8_percent_encode(&self.doi, PATH))
     }
 }
 
@@ -51,14 +55,17 @@ impl SourceStub {
 /// lower-casing the DOI (DOIs are case-insensitive). Returns `None` for an empty/whitespace
 /// DOI — a record with no DOI cannot be content-addressed, so the adapter skips it.
 pub fn normalise_doi(raw: &str) -> Option<String> {
-    let t = raw.trim();
-    let stripped = t
+    let t = raw.trim().to_ascii_lowercase();
+    let decoded;
+    let stripped = if let Some(path) = t
         .strip_prefix("https://doi.org/")
         .or_else(|| t.strip_prefix("http://doi.org/"))
-        .or_else(|| t.strip_prefix("doi:"))
-        .or_else(|| t.strip_prefix("DOI:"))
-        .unwrap_or(t)
-        .trim();
+    {
+        decoded = percent_encoding::percent_decode_str(path).decode_utf8().ok()?;
+        decoded.trim()
+    } else {
+        t.strip_prefix("doi:").unwrap_or(&t).trim()
+    };
     if stripped.is_empty() {
         return None;
     }
@@ -109,6 +116,13 @@ pub fn parse_openalex_batch(json: &str) -> Result<(Vec<SourceStub>, usize), Stri
             license,
         });
     }
+    // The pilot converts CORE records after the CORE parser has already skipped some.
+    if let Some(n) = root.get("core_skipped") {
+        skipped = n.as_u64()
+            .and_then(|n| usize::try_from(n).ok())
+            .and_then(|n| skipped.checked_add(n))
+            .ok_or("connector JSON: invalid CORE skip count")?;
+    }
     Ok((stubs, skipped))
 }
 
@@ -119,18 +133,22 @@ pub fn parse_openalex_batch(json: &str) -> Result<(Vec<SourceStub>, usize), Stri
 /// `best_oa_location.license` and finally a top-level `license`. A blank string is treated
 /// as absent. `None` (the common case) is captured as an UNKNOWN licence and treated as
 /// non-redistributable downstream. sq-tzars.1
-fn openalex_license(rec: &Value) -> Option<String> {
+pub(super) fn openalex_license(rec: &Value) -> Option<String> {
     let from = |key: &str| {
         rec.get(key)
             .and_then(|loc| loc.get("license"))
             .and_then(Value::as_str)
     };
-    from("primary_location")
-        .or_else(|| from("best_oa_location"))
-        .or_else(|| rec.get("license").and_then(Value::as_str))
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_string)
+    [
+        from("primary_location"),
+        from("best_oa_location"),
+        rec.get("license").and_then(Value::as_str),
+    ]
+    .into_iter()
+    .flatten()
+    .map(str::trim)
+    .find(|s| !s.is_empty())
+    .map(str::to_string)
 }
 
 #[cfg(test)]
