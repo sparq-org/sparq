@@ -15,7 +15,7 @@
 
 use super::{certain_vars, join};
 use crate::algebra_walk::{all_expr, all_pattern, Visitor};
-use crate::exec::{can_skip_call, is_cast};
+use crate::exec::{can_skip_call, is_cast, MULTIPLICITY_FN_IRI};
 use oxrdf::Variable;
 use rustc_hash::{FxHashMap, FxHashSet};
 use spargebra::algebra::{
@@ -63,7 +63,9 @@ pub(super) fn leave_out(query: &Query) -> Option<Query> {
     | Query::Ask { pattern, .. }
     | Query::Construct { pattern, .. }
     | Query::Describe { pattern, .. }) = query;
-    if all_pattern(pattern, &mut NoCandidate { projections: 0 }) {
+    if all_pattern(pattern, &mut NoCandidate { projections: 0 })
+        || !all_pattern(pattern, &mut NoMultiplicity)
+    {
         return None;
     }
     let mut mentions = Mentions::default();
@@ -555,6 +557,15 @@ impl Visitor for NoCandidate {
         use GraphPattern as G;
         self.projections += usize::from(matches!(p, G::Project { .. }));
         self.projections < 2 && !matches!(p, G::LeftJoin { .. } | G::Extend { .. })
+    }
+}
+
+/// `MULTIPLICITY()` counts equal solutions, so it reads the columns that nothing mentions.
+struct NoMultiplicity;
+
+impl Visitor for NoMultiplicity {
+    fn expression(&mut self, e: &Expression) -> bool {
+        !matches!(e, Expression::FunctionCall(Function::Custom(f), _) if f.as_str() == MULTIPLICITY_FN_IRI)
     }
 }
 

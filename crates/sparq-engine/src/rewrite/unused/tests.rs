@@ -301,6 +301,15 @@ fn works_together_with_the_other_rewrites() {
     );
 }
 
+/// It counts the solutions that are equal in all columns, also in those that nothing reads.
+#[test]
+fn multiplicity_reads_all_columns() {
+    let q =
+        |e: &str| format!("SELECT ?b ({e} AS ?m) {{ {{ SELECT ?b {{ ?a :p ?b }} }} }} GROUP BY ?b");
+    stays(&q("MAX(MULTIPLICITY())"));
+    assert_ne!(leave_out(&parse(&q("MAX(?b)"))), None);
+}
+
 #[test]
 fn unread_aggregates() {
     becomes(
