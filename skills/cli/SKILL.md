@@ -25,6 +25,16 @@ cargo run --release -p sparq-cli -- \
 
 `format` is one of `turtle | ntriples | nquads | trig` (aliases: `n-triples`, `n-quads`, `application/trig`). `nquads`/`trig` are loaded as a dataset so `GRAPH {}` works. gzip, bzip2 and zstd inputs are detected by content, whatever the file is called, and streamed; a pipe (`/dev/stdin`) works too. An empty or cut-off file named `.gz`, `.bz2`, `.zst` or `.zstd` is an error, not an empty graph (`ingest` only reports where the stream ended, and exits 0); plain content under such a name loads with a warning on stderr. `reason`, `classify` and `query --reason` read uncompressed text only.
 
+On Unix with `mmap` and `parallel`, `query` tries chunks for regular uncompressed
+`ntriples` or `n-triples` files of at least 8 MiB with several Rayon threads. If the
+attempt declines, the streaming reader reports any error. One thread, compressed files,
+pipes and `/dev/stdin` use the reader directly. Redirected input starts at the current offset.
+Plain Turtle files of the same size can load in chunks on one thread with `native-ttl` off.
+After any directives, each statement must fit on a line and the first must finish within
+the first 2 MiB. If the loader cannot verify the cuts or scope, it buffers the whole file.
+A line can fill an entire chunk or file. Two batches of partial dictionaries and rows can
+coexist with the graph. If the row reservation fails, the vector grows as needed.
+
 ## Key APIs (subcommands)
 
 All invoked as `sparq-cli <subcommand> <args...>`:
@@ -251,7 +261,7 @@ cargo run --release -p sparq-cli --features hdt-write -- \
   use the external `build` with `SPARQ_BUILD_COMPRESSED=1` and `query-mmap`.
   See the [compressed profile](../../research/compressed-memory-profile.md).
 - **External-build env vars (native, `dict-spill` feature):** `SPARQ_DICT_SPILL=1` spills the term dictionary during `build` (N-Triples only) to bound peak RSS; tune with `SPARQ_DICT_SPILL_BUDGET_MB` (default ¼ RAM) and `SPARQ_DICT_SPILL_DISK_FLOOR_MB` (default 1024, aborts before filling disk). Output is byte-identical. `SPARQ_BUILD_COMPRESSED=1` makes `build` emit block-compressed (`SPQCPRM1`) perms in one pass (no later `recompress`; raw is the default, output byte-identical to build-then-recompress). Also `SPARQ_NO_PREFETCH=1` for the `bench-remap` probe.
-- **Format ↔ ingest path:** N-Triples streams block-by-block (parallel parse, no full decompressed copy in RAM); Turtle/N-Quads/TriG are buffered whole for the parallel statement-splitter. zstd decompresses much faster than bzip2 (see the `fused-decompress-parse` skill for measured numbers) — recompress `.bz2` sources once with `zstd -9 -T0` for big ingests.
+- **Format ↔ ingest path:** N-Triples streams block-by-block (parallel parse, no full decompressed copy in RAM); Turtle/N-Quads/TriG are buffered whole for the parallel statement-splitter, and RDF/XML for a parallel parse that divides it between the elements of `rdf:RDF`. zstd decompresses much faster than bzip2 (see the `fused-decompress-parse` skill for measured numbers) — recompress `.bz2` sources once with `zstd -9 -T0` for big ingests.
 - **Compressed-perm dirs** written by `save ... compressed` / `recompress` are auto-detected by `query-mmap`/`bench-mmap`; `bench-mmap ... decompress` decodes them to RAM first.
 
 - **Native filesystem roots:** stores use their inside lock and support ordinary

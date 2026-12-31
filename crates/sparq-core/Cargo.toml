@@ -24,7 +24,7 @@ rustdoc-args = ["--cfg", "docsrs"]
 # off (e.g. for wasm, which has no threads by default) for a smaller, simpler build.
 default = ["parallel"]
 # `memchr` rides `parallel`: it is only used by the parallel Turtle terminator pre-scan
-# (T2), so the wasm build (which disables `parallel`) never links it.
+# (T2) and by `rdfxml`, so the wasm build (which has neither) never links it.
 parallel = ["dep:rayon", "dep:memchr"]
 # Build only THREE permutation indexes (SPO, POS, OSP) instead of six. Every triple
 # pattern is still answered by one of them, but some merge joins fall back to hashing.
@@ -94,10 +94,11 @@ jsonld = []
 # (`load_str` / `load_str_with_base` / `parse_to_triples`). OPT-IN and OFF by default,
 # mirroring `jsonld`, so the DEFAULT lean wasm bundle (which the perf-gate tracks via
 # `cargo build -p sparq-wasm`, no features) does NOT link `oxrdfxml` (it pulls `quick-xml`)
-# and stays under the wasm_bundle_bytes floor. RDF/XML is a whole-document XML parse (not
-# line-delimited / chunkable), so it has no parallel/streaming variant to gate further.
+# and stays under the wasm_bundle_bytes floor. The loaders hold the whole document. With
+# `parallel`, they read a large one on several threads (`src/rdfxml.rs`, which checks IRIs with
+# `oxiri`, as `oxrdfxml` does).
 # The dependency is already proven in-tree (sparq-server's GSP + conformance paths use it).
-rdfxml = ["dep:oxrdfxml", "untrusted-rdf"]
+rdfxml = ["dep:oxrdfxml", "dep:oxiri", "dep:memchr", "untrusted-rdf"]
 # The `untrusted` module: bounds on the memory and stack that a document takes to read, run before a
 # parser sees untrusted input. Its own feature so that sparq-server, which calls `oxrdfxml`
 # directly, can use it without turning on the RDF/XML loaders.

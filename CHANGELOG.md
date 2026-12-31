@@ -212,6 +212,8 @@ Only container images were published. Use 0.2.1.
 
 - **sparq-cli, sparq-server:** default builds read RDF/XML files. The streaming and external
   loaders of `sparq-core` read it too, where they took such a file for N-Triples.
+- **sparq-core:** RDF/XML documents load faster, and large ones on several threads. The
+  triples and the errors are the same.
 - **sparq-cli:** `--shapes` reads files named `.rdf` and `.owl` as RDF/XML.
 - **sparq-cli:** `dump` exits 2 for an unknown option, and for one without an
   effect on the chosen format. It ignored them.
@@ -278,6 +280,33 @@ Only container images were published. Use 0.2.1.
   `graph_from_triples`. They stay for one more release. (#3709)
 
 ### Fixed
+
+- **Turtle and TriG:** the loaders read valid RDF 1.2 that they refused: an anonymous blank
+  node as a reifier (`~ []`) and long strings as the object of a triple term or a reified
+  triple. A second annotation block after one reifier gets a blank node of its own, as the
+  specification says; before, it was attached to the reifier of the first block. Blank node
+  labels may contain several dots in a row, and an escaped name may end the document (#4722).
+
+- **N-Triples, N-Quads and TriG:** every loader reads the line `VERSION "1.2"` of RDF 1.2 in
+  N-Triples and N-Quads. Before, loading from a reader, folded N-Quads, N-Quads to disk and
+  changes in N-Quads refused it. A reified triple may end a graph in TriG without a dot:
+  `{ << :s :p :o >> }`.
+
+- **RDF/XML input:** a document that ends too early is an error; before, the triples up to
+  there were loaded. Also errors now: a second root element, and attributes in places where
+  they have no meaning. These triples were lost or wrong before: `rdf:type` alone on an empty
+  property, an unknown `rdf:parseType`, `its:dir` for a text further inside, and texts with
+  the line break `\r\n`. XML literals keep comments and processing instructions. Valid
+  documents with these are no longer refused: comments or CDATA sections in a text, entities
+  in single quotes, a relative `xml:base`, an empty `xml:lang` or `its:dir`, an empty XML
+  literal, and `about`, `ID`, `resource`, `parseType` or `type` without a prefix.
+- **RDF/XML input:** an XML literal declares only the namespaces that it uses, in a fixed
+  order, as Exclusive XML Canonicalization and the W3C tests of 2026 have it. The same XML
+  gives the same literal now, whatever namespaces the document around it declares. A prefix
+  without a declaration inside such a literal is an error.
+- **RDF/XML output:** types whose IRI doesn't end in an XML name, and blank nodes whose label
+  isn't one, are written so that they can be read. A graph with such a predicate, or with a
+  character that XML can't hold, is refused. Before, the document was not valid XML.
 
 - **sparq-engine:** row, byte and time limits now stop a join inside one group of equal
   keys. Before, a limit was checked only after the whole group had been expanded, so a

@@ -152,8 +152,9 @@ pub fn write_rdfxml_to<W: std::io::Write>(triples: &[Triple], w: &mut W) -> std:
 /// `RdfXmlSerializer`, so it is well-formed RDF/XML.
 ///
 /// RDF/XML cannot encode every legal graph: a predicate it reserves (`rdf:about`, `rdf:ID`,
-/// …) or one with no valid XML QName split is refused. That refusal is an `Err`, never a
-/// partial document — the half-written XML is discarded rather than returned unterminated.
+/// …), one with no valid XML QName split, or a literal with a character that XML can't hold is
+/// refused. That refusal is an `Err`, never a partial document — the half-written XML is
+/// discarded rather than returned unterminated.
 pub fn triples_to_rdfxml(triples: &[Triple]) -> Result<String, String> {
     buffer(triples.len() * 64, |w| write_rdfxml_to(triples, w))
 }
