@@ -2429,6 +2429,15 @@ jobs:
           PASS=$(grep -E '^TOTAL d-entail ' d-entail-conformance.out | awk '{print $3}' | head -1)
           echo "D-entailment pass: ${PASS:-unknown} (floor: $FLOOR)"
           [ -n "$PASS" ] && [ "$PASS" -ge "$FLOOR" ] || { echo "::error::D-entailment regressed below the ratchet ($PASS < $FLOOR)"; exit 1; }
+      - name: Compare the two N3 parsers on the N3 suites (n3-shuttle feature ON)
+        # #3041: the parser generated from a grammar must read every file of the fetched
+        # suites like the hand-written one. The test skips itself without the suites, so
+        # its TOTAL line is required here.
+        run: |
+          set -euo pipefail
+          cargo test -p sparq-conformance --features n3-shuttle --test n3_shuttle_suite -- --nocapture \
+            | tee n3-shuttle.out
+          grep -qE '^TOTAL n3-shuttle ' n3-shuttle.out || { echo "::error::the N3 suites were not compared"; exit 1; }
       - name: Run RIF WG Core conformance lane (rif-wg-core feature ON) + enforce floor
         # sq-pbz04.5.5 (epic sq-pbz04.5) — the OPT-IN W3C RIF WG test-suite
         # CONFORMANCE arm, Core subset. SEPARATE from the binary ratchet above and from the

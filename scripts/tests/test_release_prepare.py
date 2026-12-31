@@ -72,6 +72,35 @@ class PolicyTests(unittest.TestCase):
                 prepare.changelog(malformed, "v0.0.1", "0.0.2", date(2020, 3, 1), [])
 
 
+class LateEntryTests(unittest.TestCase):
+    TAGGED = (
+        "## [Unreleased]\n\n## [0.2.0] - 2024-01-01\n\n### Added\n\n- one\n  more\n- two\n\n"
+        "### Changed\n\n- three\n\n## [0.1.0] - 2023-01-01\n\n- zero\n"
+    )
+
+    def late(self, text):
+        return prepare.reclaim_late_entries(text, self.TAGGED, "0.2.0")
+
+    def test_nothing_changes_without_a_late_entry(self):
+        self.assertEqual(self.late(self.TAGGED), self.TAGGED)
+        corrected = self.TAGGED.replace("- two", "- 2")
+        self.assertEqual(self.late(corrected), corrected)
+        self.assertEqual(prepare.reclaim_late_entries(self.TAGGED, self.TAGGED, "0.3.0"), self.TAGGED)
+
+    def test_the_tagged_section_is_restored_and_subheadings_are_kept(self):
+        text = self.TAGGED.replace("- two\n", "- new\n\n  lines\n\n- two\n").replace("- three\n", "- three\n- new\n")
+        text = text.replace("## [Unreleased]\n", "## [Unreleased]\n\n### Added\n\n- own\n\n### Fixed\n\n- bug\n")
+        moved = self.late(text)
+        pending, released = moved.split("## [0.2.0]")
+        self.assertEqual(released.replace("\n\n", "\n"), self.TAGGED.split("## [0.2.0]")[1].replace("\n\n", "\n"))
+        self.assertEqual(
+            pending,
+            "## [Unreleased]\n\n### Added\n\n- own\n\n- new\n\n  lines\n\n### Fixed\n\n- bug\n\n"
+            "### Changed\n\n- new\n\n",
+        )
+        self.assertEqual(self.late(moved), moved)
+
+
 class PrepareTests(Repository):
     def cli(self, *args):
         out, err = io.StringIO(), io.StringIO()
@@ -120,6 +149,18 @@ class PrepareTests(Repository):
             'version = "0.5.0" # preserve this 0.4.8 comment', (self.repo / "Cargo.toml").read_text()
         )
         self.assertIn("unrelated@0.4.8", (self.repo / "README.md").read_text())
+
+    def test_an_entry_merged_under_the_last_version_moves_to_the_next(self):
+        tagged = (self.repo / "CHANGELOG.md").read_text()
+        late = "### Fixed\n\n- **demo:** landed after the tag,\n  on two lines (#43).\n\n"
+        text = tagged.replace("History\n", late + "History.\n")
+        self.commit("fix: late (#43)", **{"crates/server/src/lib.rs": "late", "CHANGELOG.md": text})
+        code, _, err = self.cli("--date", "2024-02-29")
+        self.assertEqual(code, 0, err)
+        log = (self.repo / "CHANGELOG.md").read_text()
+        self.assertIn("## [0.4.9] - 2024-02-29\n" + HAND.rstrip("\n") + "\n\n" + late, log)
+        self.assertIn("## [0.4.8] - 2020-01-01\n\nHistory.\n\n[Unreleased]", log)
+        self.assertEqual(log.count("landed after the tag"), 1)
 
     def test_private_breaking_and_untagged_version_use_the_workspace_floor(self):
         self.commit("fix(server)!: private implementation", **{"crates/server/src/lib.rs": "changed"})

@@ -246,6 +246,11 @@ mod limits {
         assert_eq!(convert(&doc).len(), 64);
         let over = format!(r#"{{"urn:p":{doc}}}"#);
         overflow(limited(&over, ToRdfLimits::default()).unwrap_err(), "depth");
+        // The largest depth that a caller can ask for.
+        let limits = ToRdfLimits { max_depth: 128, ..ToRdfLimits::for_input_len(0) };
+        let nested = |n: usize| format!("{}1{}", r#"{"urn:p":"#.repeat(n), "}".repeat(n));
+        assert_eq!(limited(&nested(128), limits).unwrap(), 128);
+        overflow(limited(&nested(129), limits).unwrap_err(), "depth");
     }
 
     #[test]
@@ -263,7 +268,7 @@ mod limits {
     }
 
     #[test]
-    fn warm_context_respects_the_entry_depth() {
+    fn a_context_does_not_depend_on_the_entry_depth() {
         let mut terms: Vec<_> = (0..89)
             .map(|i| (format!("t{i}"), Json::Str(format!("t{}", i + 1))))
             .collect();
@@ -280,10 +285,11 @@ mod limits {
         let call = |input: &Json| {
             to_rdf_with_limits(input, &JsonLdOptions::default(), &NoopLoader, limits)
         };
-        let cold = call(&nested).unwrap_err();
-        assert_eq!(cold.code(), JsonLdErrorCode::ContextOverflow);
+        // A context may recurse as far in a nested node as in the outermost one, whether an
+        // earlier conversion has kept it or not.
+        assert_eq!(call(&nested).unwrap().len(), 1);
         assert_eq!(call(&doc).unwrap().len(), 1);
-        assert_eq!(call(&nested).unwrap_err(), cold);
+        assert_eq!(call(&nested).unwrap().len(), 1);
     }
 
     #[test]

@@ -324,6 +324,51 @@ fn select_binds_scope_and_custom_argument_indexes() {
     }
 }
 
+/// A query must leave alone every variable that its expression can bind: the scope, the
+/// arguments of a function body, and the parameters of a SPARQL function. That it would
+/// not run, or that the variable has no value here, changes nothing.
+#[test]
+fn a_query_that_breaks_the_pre_binding_rules_is_an_error() {
+    let expression = |query: &str| format!(r#"ex:Decl ex:expr [sh:select "{query}"] ."#);
+    let body = |query: &str| {
+        format!(
+            r#"{FUNCTIONS}
+            ex:f a sh:ListParameterExpressionFunction ; sh:bodyExpression [sh:select "{query}"] .
+            ex:Decl ex:expr [ex:f (7)] ."#
+        )
+    };
+    let function = |argument: &str, query: &str| {
+        format!(
+            r#"ex:f a sh:SPARQLFunction ; sh:parameter [sh:path ex:n] ; sh:select "{query}" .
+            ex:Decl ex:expr [ex:f ({argument})] ."#
+        )
+    };
+    let scope: Scope = [("n".to_string(), Vec::new())].into_iter().collect();
+    let run = |shapes: &str| run(&graph(""), &graph(shapes), &scope);
+    for (query, message) in [
+        ("SELECT ?x { VALUES ?NAME { 1 } BIND (2 AS ?x) }", "VALUES"),
+        ("SELECT ?x { BIND (1 AS ?NAME) BIND (2 AS ?x) }", "BIND"),
+        ("SELECT ?x { BIND (2 AS ?x) MINUS { ?x ex:p 1 } }", "MINUS"),
+    ] {
+        let query = |name: &str| query.replace("NAME", name).replace("ex:p", "<urn:ex:p>");
+        for shapes in [
+            expression(&query("this")),
+            expression(&query("n")),
+            body(&query("arg0")),
+            function("7", &query("n")),
+            function("[sh:path ex:none]", &query("n")),
+        ] {
+            let error = run(&shapes).expect_err(&shapes);
+            assert!(error.contains(message), "{error}: {shapes}");
+        }
+        if message != "MINUS" {
+            // A name that nothing binds.
+            assert_eq!(run(&expression(&query("other"))).unwrap(), ints(&[2]));
+            assert_eq!(run(&body(&query("n"))).unwrap(), ints(&[2]));
+        }
+    }
+}
+
 #[test]
 fn select_preserves_blank_and_triple_term_bindings() {
     let data = graph("_:node ex:p 5 .");
