@@ -14,7 +14,8 @@ use crate::pushdown::{bind_block_size, render_values_block};
 use crate::select::{Request, Select};
 use crate::{
     parse_srj, Capability, FedError, FederatedSource, Interface, InterpError, Relation,
-    ScatterPool, Solution, SolutionStream, SourceResolver, StreamOptions, StreamingJoin, SubQuery,
+    ScatterPool, Solution, SolutionSink, SolutionStream, SourceResolver, StreamOptions,
+    StreamingJoin, SubQuery,
 };
 use oxrdf::Term as RdfTerm;
 use spargebra::algebra::Expression;
@@ -40,10 +41,15 @@ pub struct Answers {
 }
 
 impl Select {
-    /// The filters that none of these requests applies.
+    /// The filters that these requests don't apply. The requests for the same patterns go to
+    /// different sources, so a filter counts only if each of them has it.
     pub fn residual(&self, requests: &[Request]) -> Option<Expression> {
+        let applied = |i: usize, r: &Request| {
+            let mut same = requests.iter().filter(|s| s.group.patterns == r.group.patterns);
+            same.all(|s| s.pushed.pushed_filters.contains(&i))
+        };
         (0..self.filters.len())
-            .filter(|i| !requests.iter().any(|r| r.pushed.pushed_filters.contains(i)))
+            .filter(|i| !requests.iter().any(|r| applied(*i, r)))
             .map(|i| self.expressions[i].clone())
             .reduce(|a, b| Expression::And(Box::new(a), Box::new(b)))
     }
@@ -87,7 +93,7 @@ impl Select {
         if descriptors.len() != sources.len() || caps.len() != sources.len() {
             return Err("Each source needs one descriptor and one capability".into());
         }
-        let requests = self.requests(selection, caps)?;
+        let requests = self.requests_beside(own, selection, caps)?;
         if selection.iter().any(|p| p.candidates.is_empty()) {
             return Ok(Answers {
                 solutions: SolutionStream::empty(),
@@ -156,34 +162,33 @@ impl Select {
     }
 }
 
-/// Ask one source for the solutions of `sub`, joined with `seed` as in
-/// [`Select::stream_from`]. A `VALUES` block with keys goes into each `place` of the query.
+/// Ask each of these sources, given with its index, for the solutions of `sub`, joined with
+/// `seed` as in [`Select::stream_from`]. A solution that several sources give counts once. A
+/// `VALUES` block with keys goes into each `place` of the query.
 #[cfg(feature = "federate")]
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn ask_one(
+pub(crate) fn ask_each(
     seed: Option<Relation>,
-    index: usize,
-    source: &Source,
-    cap: &Capability,
+    sources: &[(usize, &Source, &Capability)],
     sub: SubQuery,
     place: String,
     rows: f64,
     opts: &StreamOptions,
 ) -> Answers {
+    let arm = |&(index, source, cap): &(usize, &Source, &Capability)| Arm {
+        index,
+        own: false,
+        named: false,
+        source: Arc::clone(source),
+        joined: Vec::new(),
+        block: bind_block_size(cap),
+        ask: Ask::Sparql(sub.clone(), Some(place.clone())),
+    };
     let leaf = Leaf {
         patterns: Vec::new(),
         vars: sub.project.clone(),
         rows,
         algo: None,
-        arms: vec![Arm {
-            index,
-            own: false,
-            named: false,
-            source: Arc::clone(source),
-            joined: Vec::new(),
-            block: bind_block_size(cap),
-            ask: Ask::Sparql(sub, Some(place)),
-        }],
+        arms: sources.iter().map(arm).collect(),
     };
     join_leaves(seed, vec![leaf], opts)
 }
@@ -289,8 +294,10 @@ impl Arm {
             Ask::Sparql(sub, place) => {
                 let sparql = match place.as_deref() {
                     // Only variables come before the first brace.
-                    None => sub.sparql.replacen('{', &format!("{{ {values}"), 1),
-                    Some("") => sub.sparql.clone(),
+                    None if !values.is_empty() => {
+                        sub.sparql.replacen('{', &format!("{{ {values}"), 1)
+                    }
+                    None | Some("") => sub.sparql.clone(),
                     Some(place) => sub.sparql.replace(place, values),
                 };
                 let project = sub.project.clone();
@@ -321,7 +328,8 @@ impl Arm {
 }
 
 /// Drops the solutions that another source of the same leaf gave before. Such a leaf is one
-/// pattern with all its variables, so a solution stands for one triple of the merged data.
+/// pattern. With all its variables, a solution stands for one triple of the merged data. It has
+/// fewer variables only if nobody needs to know how often a solution occurs.
 #[derive(Default)]
 struct Merged(Option<Mutex<HashSet<Vec<Option<RdfTerm>>>>>);
 
@@ -344,19 +352,24 @@ fn scan(leaf: Leaf, pool: &ScatterPool, opts: &StreamOptions) -> SolutionStream 
     let merged = Arc::new(Merged::new(&leaf));
     for arm in leaf.arms {
         let (sink, vars, merged) = (sink.clone(), leaf.vars.clone(), Arc::clone(&merged));
-        pool.submit(move || match arm.fetch("", &vars) {
-            Ok(answer) => {
-                for row in answer.rows {
-                    if !merged.first(&row) {
-                        continue;
-                    }
-                    if !sink.emit(Solution::new(vars.clone(), row)) {
-                        return;
+        pool.submit(move || {
+            if !sink.is_read() {
+                return;
+            }
+            match arm.fetch("", &vars) {
+                Ok(answer) => {
+                    for row in answer.rows {
+                        if !merged.first(&row) {
+                            continue;
+                        }
+                        if !sink.emit(Solution::new(vars.clone(), row)) {
+                            return;
+                        }
                     }
                 }
-            }
-            Err(e) => {
-                sink.emit_err(e);
+                Err(e) => {
+                    sink.emit_err(e);
+                }
             }
         });
     }
@@ -381,7 +394,7 @@ fn bind_join(
     let own = leaf.arms.iter().position(|a| a.own);
     let own = own.map(|i| leaf.arms.remove(i));
     let leaf = Arc::new(leaf);
-    // Set when a request fails or nobody reads `out` any more: send no further requests.
+    // Set when a request fails: send no further requests.
     let stop = Arc::new(AtomicBool::new(false));
     thread::spawn(move || {
         // The source in this process is asked once for everything.
@@ -407,41 +420,48 @@ fn bind_join(
                 vars: leaf.vars.clone(),
                 rows: keys.iter().filter_map(|k| local.get(k)).flatten().cloned().collect(),
             };
-            let (sink, leaf, key) = (sink.clone(), Arc::clone(&leaf), key.clone());
-            let stop = Arc::clone(&stop);
             let left = Relation {
                 vars: left_vars.clone(),
                 rows,
             };
-            pool.submit(move || {
-                let send = |answer: &Relation| {
-                    let Relation { vars, rows } = natural_join(&left, answer);
-                    let mut rows = rows.into_iter();
-                    rows.all(|row| sink.emit(Solution::new(vars.clone(), row)))
-                };
-                if !send(&mine) {
-                    stop.store(true, Ordering::Relaxed);
-                }
-                // A blank node only has a name in this process.
-                let named = |k: &&Vec<Option<RdfTerm>>| !k.iter().flatten().any(has_blank);
-                let keys: Vec<_> = keys.iter().filter(named).collect();
-                if keys.is_empty() {
-                    return;
-                }
+            // A blank node only has a name in this process.
+            let named = |k: &&Vec<Option<RdfTerm>>| !k.iter().flatten().any(has_blank);
+            let keys: Vec<_> = keys.iter().filter(named).collect();
+            let (arms, block) = if keys.is_empty() {
+                (0, String::new())
+            } else {
                 // Without a block the source returns more than needed, never less.
                 let keys: Option<Vec<Vec<Term>>> = keys.into_iter().map(|k| values(k)).collect();
-                let values = keys
-                    .and_then(|keys| render_values_block(&key, &keys).ok())
-                    .unwrap_or_default();
-                let merged = Merged::new(&leaf);
-                for arm in &leaf.arms {
-                    if stop.load(Ordering::Relaxed) {
+                let block = keys.and_then(|keys| render_values_block(&key, &keys).ok());
+                (leaf.arms.len(), block.unwrap_or_default())
+            };
+            let shared = Arc::new((left, block, Merged::new(&leaf)));
+            let send = |sink: &SolutionSink, left: &Relation, answer: &Relation| {
+                let Relation { vars, rows } = natural_join(left, answer);
+                let mut rows = rows.into_iter();
+                rows.all(|row| sink.emit(Solution::new(vars.clone(), row)))
+            };
+            // The solutions of this process go out in a job too: the reader may not read yet.
+            if !mine.rows.is_empty() {
+                let (sink, stop, shared) = (sink.clone(), Arc::clone(&stop), Arc::clone(&shared));
+                pool.submit(move || {
+                    if !send(&sink, &shared.0, &mine) {
+                        stop.store(true, Ordering::Relaxed);
+                    }
+                });
+            }
+            for arm in 0..arms {
+                let (sink, stop, shared) = (sink.clone(), Arc::clone(&stop), Arc::clone(&shared));
+                let leaf = Arc::clone(&leaf);
+                pool.submit(move || {
+                    if stop.load(Ordering::Relaxed) || !sink.is_read() {
                         return;
                     }
-                    let read = match arm.fetch(&values, &leaf.vars) {
+                    let (left, block, merged) = &*shared;
+                    let read = match leaf.arms[arm].fetch(block, &leaf.vars) {
                         Ok(mut answer) => {
                             answer.rows.retain(|row| merged.first(row));
-                            send(&answer)
+                            send(&sink, left, &answer)
                         }
                         Err(e) => {
                             sink.emit_err(e);
@@ -451,13 +471,13 @@ fn bind_join(
                     if !read {
                         stop.store(true, Ordering::Relaxed);
                     }
-                }
-            });
+                });
+            }
         };
         let mut rows = Vec::new();
         let mut keys = HashSet::new();
         for item in left {
-            if stop.load(Ordering::Relaxed) {
+            if stop.load(Ordering::Relaxed) || !sink.is_read() {
                 return;
             }
             let solution = match item {

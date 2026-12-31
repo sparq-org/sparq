@@ -25,7 +25,8 @@
 //! graph patterns over several sources are joined by [`Select::stream`]. `sparq-engine`
 //! evaluates everything around them in this process: it reads the solutions of each part as a
 //! table, through a `SERVICE` handler that never leaves the process. The solutions found so far
-//! restrict what the next part asks for.
+//! restrict what the next part asks for. Filters and limits move into the parts, and each part
+//! asks only for the variables that the rest of the query needs.
 //!
 //! The data is merged as RDF defines it: a triple that several sources have counts once, and
 //! two sources never share a blank node. A blank node has a name only inside one answer of a
@@ -37,22 +38,24 @@
 mod algebra;
 mod blanks;
 mod paths;
+mod rewrite;
 
 use crate::discovery::{discover, Fetcher};
-use crate::execute::{ask_one, Answers, Source};
+use crate::execute::{ask_each, Answers, Source};
 use crate::operators::has_blank;
 use crate::select::Select;
 use crate::{
-    select_sources_with_pattern_probes, Capability, FedError, FederatedSource, FilterClass,
-    Interface, LocalSource, PatternProbeConfig, PatternProbeSession, ProbeSource, Relation,
-    SourceType, StreamOptions, SubQuery,
+    select_sources_with_pattern_probes, BindJoin, Capability, FedError, FederatedSource,
+    FilterClass, Interface, LocalSource, PatternProbeConfig, PatternProbeSession, ProbeSource,
+    Relation, SourceType, StreamOptions, SubQuery,
 };
 use algebra::{
     all_of, anchored, certain, exists, expressions, name_shared_blanks, portable, predicates,
-    scope, set_time, walk, Vars,
+    scope, set_time, walk, with_inner, Vars,
 };
 use blanks::{Blanks, Conflict, Origins};
 use oxrdf::{BlankNode, Literal, NamedNode, Term, Triple, Variable};
+use rewrite::{filter_inside, limited, mentions, sink_right, Want};
 use spargebra::algebra::{Expression as E, Function, GraphPattern as G};
 use spargebra::term::{NamedNodePattern, TermPattern, TriplePattern};
 use spargebra::{Query, SparqlParser};
@@ -425,7 +428,7 @@ impl Sources {
             let ask = |(source, sub): &(usize, SubQuery)| {
                 let (from, can) = (&self.sources[*source], &self.capabilities[*source]);
                 let place = String::new();
-                ask_one(None, *source, from, can, sub.clone(), place, f64::INFINITY, options)
+                ask_each(None, &[(*source, from, can)], sub.clone(), place, f64::INFINITY, options)
             };
             let answers: Vec<Answers> = some.iter().map(ask).collect();
             for answer in answers {
@@ -679,26 +682,38 @@ impl Run<'_> {
     /// The solutions of `g`. With `keys`, those that agree with none of them can be missing,
     /// or can come from fewer solutions than they should.
     fn solve(&mut self, g: &G, keys: Option<&Keys>) -> Result<Relation, QueryError> {
-        let keys = keys.and_then(|k| k.on(&scope(g)));
-        if let Some(solutions) = self.ask_directly(g, keys.as_ref())? {
-            return Ok(solutions);
-        }
-        let tree = self.replace_inside(g, keys.as_ref())?;
+        self.solve_for(&Want::all(g), g, keys)
+    }
+
+    /// The same as far as the rest of the query needs it.
+    fn solve_for(
+        &mut self,
+        want: &Want,
+        g: &G,
+        keys: Option<&Keys>,
+    ) -> Result<Relation, QueryError> {
+        let tree = self.replace(want, g, keys)?;
         self.run(tree)
     }
 
     /// `g` with a table for each part that the sources answer.
-    fn replace(&mut self, g: &G, keys: Option<&Keys>) -> Result<G, QueryError> {
+    fn replace(&mut self, want: &Want, g: &G, keys: Option<&Keys>) -> Result<G, QueryError> {
         let keys = keys.and_then(|k| k.on(&scope(g)));
-        match self.ask_directly(g, keys.as_ref())? {
+        let want = want.and(keys.iter().flat_map(Keys::columns));
+        match self.ask_directly(&want, g, keys.as_ref())? {
             Some(solutions) => Ok(self.table(solutions)),
-            None => self.replace_inside(g, keys.as_ref()),
+            None => self.replace_inside(&want, g, keys.as_ref()),
         }
     }
 
     /// Ask for `g` as a whole: at the one source that has all its triples, or as one basic
     /// graph pattern over several sources.
-    fn ask_directly(&mut self, g: &G, keys: Option<&Keys>) -> Result<Option<Relation>, QueryError> {
+    fn ask_directly(
+        &mut self,
+        want: &Want,
+        g: &G,
+        keys: Option<&Keys>,
+    ) -> Result<Option<Relation>, QueryError> {
         // A request can use the keys only for variables that are bound in each solution.
         let every = keys.map_or(0, |k| k.rows.vars.len());
         let keys = keys.and_then(|k| k.on(&certain(g, false)));
@@ -709,15 +724,15 @@ impl Run<'_> {
         }
         // The keys restrict the solutions after a LIMIT, not before it.
         let limited = matches!(g, G::Slice { .. });
+        let part = want.of(g);
         if let Some(source) = self.single_source(g) {
-            let vars = scope(g);
-            return self.ask(source, g, vars, self.size(g), keys).map(Some);
+            return self.ask(&[source], &part, scope(&part), self.size(g), keys).map(Some);
         }
-        let Some(select) = as_select(g) else {
+        let Some(select) = as_select(&part) else {
             return Ok(None);
         };
         let keys = keys.filter(|_| !limited);
-        self.stream(g, &select, keys).map(Some)
+        self.stream(&part, &select, keys).map(Some)
     }
 
     /// The source that has every triple for `g` and can evaluate all of it.
@@ -727,6 +742,7 @@ impl Run<'_> {
         }
         let mut sources = BTreeSet::new();
         let (mut path, mut aggregate, mut order, mut filter) = (false, false, false, false);
+        let mut values = false;
         walk(g, &mut |g| {
             let triples = match g {
                 G::Bgp { patterns } => patterns.clone(),
@@ -740,6 +756,7 @@ impl Run<'_> {
             aggregate |= matches!(g, G::Group { .. });
             order |= matches!(g, G::OrderBy { .. } | G::Slice { .. });
             filter |= !expressions(g).is_empty();
+            values |= matches!(g, G::Values { .. });
         });
         let mut sources = sources.into_iter();
         let (Some(source), None) = (sources.next(), sources.next()) else {
@@ -750,14 +767,16 @@ impl Run<'_> {
             && (can.property_paths || !path)
             && (can.aggregates || !aggregate)
             && (can.order_limit || !order)
-            && (can.pushable_filters == FilterClass::Full || !filter);
+            && (can.pushable_filters == FilterClass::Full || !filter)
+            && (can.bind_join == BindJoin::Values || !values);
         (able && unescaped(&g.to_string())).then_some(source)
     }
 
-    /// Ask one source for the solutions of `g`, of which there are about `size`.
+    /// Ask each of `sources` for the solutions of `g`, of which there are about `size`. A
+    /// solution that several sources give counts once.
     fn ask(
         &mut self,
-        source: usize,
+        sources: &[usize],
         g: &G,
         vars: Vec<Variable>,
         size: f64,
@@ -797,11 +816,11 @@ impl Run<'_> {
             sparql: query.to_string(),
             project: vars.into_iter().map(Variable::into_string).collect(),
         };
-        let answers = ask_one(
+        let all = &self.sources;
+        let sources = sources.iter().map(|&i| (i, &all.sources[i], &all.capabilities[i]));
+        let answers = ask_each(
             keys.map(|k| k.rows.clone()),
-            source,
-            &self.sources.sources[source],
-            &self.sources.capabilities[source],
+            &sources.collect::<Vec<_>>(),
             sub,
             place,
             size,
@@ -810,21 +829,19 @@ impl Run<'_> {
         collect(answers)
     }
 
-    /// Ask every member for `pattern`, and return the answers one by one.
-    fn everywhere(&mut self, pattern: &G, keys: &Keys) -> Result<Vec<Relation>, QueryError> {
-        let mut answers = Vec::new();
-        for source in 0..self.sources.members() {
-            if matches!(
-                self.sources.capabilities[source].interface,
-                Interface::BrTpf | Interface::Tpf
-            ) {
-                return Err(QueryError::Unsupported(
-                    "a path of length zero from given values, over a fragment server".into(),
-                ));
-            }
-            answers.push(self.ask(source, pattern, scope(pattern), f64::INFINITY, Some(keys))?);
+    /// Ask every member for `pattern`. A solution that several give counts once.
+    fn everywhere(&mut self, pattern: &G, keys: &Keys) -> Result<Relation, QueryError> {
+        let sources: Vec<usize> = (0..self.sources.members()).collect();
+        let fragments = |&i: &usize| {
+            let interface = self.sources.capabilities[i].interface;
+            matches!(interface, Interface::BrTpf | Interface::Tpf)
+        };
+        if sources.iter().any(fragments) {
+            return Err(QueryError::Unsupported(
+                "a path of length zero from given values, over a fragment server".into(),
+            ));
         }
-        Ok(answers)
+        self.ask(&sources, pattern, scope(pattern), f64::INFINITY, Some(keys))
     }
 
     /// Answer `g`, which has the solutions of `select`, with one request or more for each source.
@@ -842,26 +859,35 @@ impl Run<'_> {
             })
             .collect();
         let caps = &self.sources.capabilities;
-        let requests = select.requests(&selection, caps).map_err(QueryError::Unsupported)?;
-        let residual = select.residual(&requests);
+        let own = self.sources.own.as_ref().map(|_| self.sources.members());
+        let requests = select.requests_beside(own, &selection, caps);
+        let residual = select.residual(&requests.map_err(QueryError::Unsupported)?);
         let answers = select.stream_from(
             keys.map(|k| k.rows.clone()),
-            self.sources.own.as_ref().map(|_| self.sources.members()),
+            own,
             &selection,
             &self.sources.descriptors,
             caps,
             &self.sources.sources,
             self.options,
         );
-        let solutions = collect(answers.map_err(QueryError::Unsupported)?)?;
+        let mut answers = answers.map_err(QueryError::Unsupported)?;
         let mut modifiers = Vec::new();
         let mut group = g;
-        while let G::Slice { inner, .. } | G::Project { inner, .. } | G::OrderBy { inner, .. } =
-            group
+        while let G::Slice { inner, .. }
+        | G::Project { inner, .. }
+        | G::OrderBy { inner, .. }
+        | G::Distinct { inner }
+        | G::Reduced { inner } = group
         {
             modifiers.push(group);
             group = inner;
         }
+        let ordered = modifiers.iter().any(|g| matches!(g, G::OrderBy { .. }));
+        let solutions = match select.limit {
+            Some(n) if !ordered && residual.is_none() => first(&mut answers, n as usize, select)?,
+            _ => collect(answers)?,
+        };
         // Leave out the variables that stand for blank nodes of the query.
         let solutions = project(solutions, &scope(group));
         if modifiers.is_empty() && residual.is_none() {
@@ -879,7 +905,17 @@ impl Run<'_> {
     }
 
     /// Evaluate the parts of `g` and leave `g` itself to the engine.
-    fn replace_inside(&mut self, g: &G, keys: Option<&Keys>) -> Result<G, QueryError> {
+    fn replace_inside(
+        &mut self,
+        want: &Want,
+        g: &G,
+        keys: Option<&Keys>,
+    ) -> Result<G, QueryError> {
+        if let G::Filter { expr, inner } = g {
+            if let Some(g) = filter_inside(expr, inner) {
+                return self.replace(want, &g, keys);
+            }
+        }
         Ok(match g {
             G::Values { .. } => g.clone(),
             G::Bgp { patterns } if patterns.is_empty() => g.clone(),
@@ -889,47 +925,60 @@ impl Run<'_> {
                 self.table(solutions)
             }
             G::Join { .. } => {
-                let solutions = self.join(g, keys)?;
+                let solutions = self.join(want, g, keys)?;
                 self.table(solutions)
             }
             G::Union { left, right } => G::Union {
-                left: Box::new(self.replace(left, keys)?),
-                right: Box::new(self.replace(right, keys)?),
+                left: Box::new(self.replace(want, left, keys)?),
+                right: Box::new(self.replace(want, right, keys)?),
             },
             G::LeftJoin {
                 left,
                 right,
                 expression,
             } => {
-                let solutions = self.solve(left, keys)?;
+                let mut want = want.and(expression.iter().flat_map(mentions));
+                want.set &= expression.iter().all(algebra::repeatable);
+                let solutions = self.solve_for(&want.and(scope(right)), left, keys)?;
                 if solutions.rows.is_empty() {
                     return Ok(self.table(solutions));
                 }
                 let found = Keys::of(self.sources, &solutions, certain(left, true));
-                let right = Box::new(self.replace(right, found.as_ref())?);
+                let (right, expression) = sink_right(left, right, expression.as_ref());
+                let right = self.replace(&want.and(scope(left)), &right, found.as_ref())?;
                 for inner in expression.iter().flat_map(exists) {
                     self.look_up(inner, found.as_ref(), &Vars::new())?;
                 }
                 G::LeftJoin {
                     left: Box::new(self.table(solutions)),
-                    right,
-                    expression: expression.clone(),
+                    right: Box::new(right),
+                    expression,
                 }
             }
             G::Minus { left, right } => {
-                let solutions = self.solve(left, keys)?;
+                let solutions = self.solve_for(&want.and(scope(right)), left, keys)?;
                 let vars = scope(right);
                 let shared = solutions.vars.iter().any(|v| vars.iter().any(|w| w.as_str() == v));
                 if solutions.rows.is_empty() || !shared {
                     return Ok(self.table(solutions));
                 }
                 let found = Keys::of(self.sources, &solutions, certain(left, true));
-                let right = Box::new(self.replace(right, found.as_ref())?);
+                let shared = Want {
+                    vars: scope(left).into_iter().collect(),
+                    set: true,
+                };
+                let right = Box::new(self.replace(&shared, right, found.as_ref())?);
                 let left = Box::new(self.table(solutions));
                 G::Minus { left, right }
             }
-            G::Slice { inner, .. } => {
-                let inner = self.replace(inner, None)?;
+            G::Slice {
+                inner,
+                start,
+                length,
+            } => {
+                let end = length.map(|n| n.saturating_add(*start));
+                let part = end.map_or_else(|| (**inner).clone(), |end| limited(inner, end));
+                let inner = self.replace(&want.inside(g), &part, None)?;
                 with_inner(g, inner)
             }
             G::Filter { inner, .. }
@@ -939,11 +988,12 @@ impl Run<'_> {
             | G::Distinct { inner }
             | G::Reduced { inner }
             | G::Group { inner, .. } => {
+                let want = want.inside(g);
                 let lookups: Vec<&G> = expressions(g).into_iter().flat_map(exists).collect();
                 let inner = if lookups.is_empty() {
-                    self.replace(inner, keys)?
+                    self.replace(&want, inner, keys)?
                 } else {
-                    let solutions = self.solve(inner, keys)?;
+                    let solutions = self.solve_for(&want, inner, keys)?;
                     let found = Keys::of(self.sources, &solutions, certain(inner, true));
                     for inner in lookups {
                         if !solutions.rows.is_empty() {
@@ -962,7 +1012,7 @@ impl Run<'_> {
 
     /// Join the parts one after the other, the smallest first. Each asks only for what agrees
     /// with the solutions so far.
-    fn join(&mut self, g: &G, keys: Option<&Keys>) -> Result<Relation, QueryError> {
+    fn join(&mut self, want: &Want, g: &G, keys: Option<&Keys>) -> Result<Relation, QueryError> {
         let mut parts = self.parts(g);
         // A variable without a value must not get one from the keys.
         let keys = keys.and_then(|k| k.on(&certain(g, false)));
@@ -974,14 +1024,21 @@ impl Run<'_> {
                     scope(part).iter().any(|v| s.vars.iter().any(|w| w == v.as_str()))
                 })
             };
-            let costs = parts.iter().map(|part| (!connected(part), self.size(part)));
+            let costs = parts.iter().map(|part| {
+                // Without a known end, a path of length zero has a solution for each node.
+                let all = !connected(part) && !anchored(part, &Vars::new());
+                let size = if all { f64::INFINITY } else { self.size(part) };
+                (!connected(part), size)
+            });
             let first = costs
                 .enumerate()
                 .min_by(|(_, a), (_, b)| a.0.cmp(&b.0).then(a.1.total_cmp(&b.1)))
                 .map_or(0, |(i, _)| i);
             let part = parts.remove(first);
             let found = solutions.as_ref().and_then(|s| Keys::of(self.sources, s, nodes.clone()));
-            let next = self.solve(&part, found.as_ref())?;
+            let mut want = want.and(parts.iter().flat_map(scope));
+            let known = solutions.iter().flat_map(|s| s.vars.iter().map(Variable::new_unchecked));
+            let next = self.solve_for(&want.and(known), &part, found.as_ref())?;
             nodes.extend(certain(&part, true));
             let joined = match solutions {
                 None => next,
@@ -990,7 +1047,9 @@ impl Run<'_> {
                         left: Box::new(self.table(solutions)),
                         right: Box::new(self.table(next)),
                     };
-                    self.run(tree)?
+                    // To compare the solutions here could need the names of blank nodes.
+                    want.set = false;
+                    self.run(want.of(&tree))?
                 }
             };
             if joined.rows.is_empty() {
@@ -1209,31 +1268,74 @@ impl Run<'_> {
     }
 }
 
-/// `g` as one basic graph pattern with filters, if it is one.
+/// `g` as one basic graph pattern with filters, if it is one. The solutions before the first of
+/// a LIMIT with OFFSET count too.
 fn as_select(g: &G) -> Option<Select> {
-    let g = match g {
-        G::Project { .. } | G::Slice { .. } => g.clone(),
-        G::Bgp { .. } | G::Join { .. } | G::Filter { .. } => all_of(g.clone()),
+    let (mut rest, mut end) = (g, None);
+    if let G::Slice {
+        inner,
+        start,
+        length,
+    } = g
+    {
+        (rest, end) = (inner, Some(length.as_ref()?.checked_add(*start)?));
+    }
+    let mut distinct = false;
+    while let G::Distinct { inner } | G::Reduced { inner } = rest {
+        (rest, distinct) = (inner, true);
+    }
+    let mut rest = match rest {
+        G::Project { inner, variables } => {
+            let (mut inner, mut variables) = (inner, variables.clone());
+            while let G::Project {
+                inner: next,
+                variables: shown,
+            } = &**inner
+            {
+                variables.retain(|v| shown.contains(v));
+                inner = next;
+            }
+            G::Project {
+                inner: inner.clone(),
+                variables,
+            }
+        }
+        G::Bgp { .. } | G::Join { .. } | G::Filter { .. } => all_of(rest.clone()),
         _ => return None,
     };
-    Select::from_algebra(g).ok()
+    if end.is_some() {
+        rest = G::Slice {
+            inner: Box::new(rest),
+            start: 0,
+            length: end,
+        };
+    }
+    let mut select = Select::from_algebra(rest).ok()?;
+    select.distinct = distinct;
+    Some(select)
 }
 
-/// The modifier or operator `outer` around another pattern.
-fn with_inner(outer: &G, new: G) -> G {
-    let mut out = outer.clone();
-    if let G::Slice { inner, .. }
-    | G::Filter { inner, .. }
-    | G::Extend { inner, .. }
-    | G::OrderBy { inner, .. }
-    | G::Project { inner, .. }
-    | G::Distinct { inner }
-    | G::Reduced { inner }
-    | G::Group { inner, .. } = &mut out
-    {
-        **inner = new;
+/// The first `n` solutions, or the first `n` that differ if only those count. Whoever asks the
+/// sources then stops.
+fn first(answers: &mut Answers, n: usize, select: &Select) -> Result<Relation, QueryError> {
+    let shown = |i: &usize| select.projection.contains(&answers.vars[*i]);
+    let shown: Vec<usize> = (0..answers.vars.len()).filter(shown).collect();
+    let mut seen = HashSet::new();
+    let mut rows = Vec::new();
+    while rows.len() < n {
+        let Some(solution) = answers.solutions.next() else {
+            break;
+        };
+        let row = solution?.cells;
+        let part = || shown.iter().map(|&i| row[i].clone()).collect::<Vec<_>>();
+        if !select.distinct || seen.insert(part()) {
+            rows.push(row);
+        }
     }
-    out
+    Ok(Relation {
+        rows,
+        vars: answers.vars.clone(),
+    })
 }
 
 fn collect(answers: Answers) -> Result<Relation, QueryError> {

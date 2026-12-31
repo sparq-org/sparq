@@ -467,10 +467,8 @@ impl Run<'_> {
             },
             nodes: Vars::new(),
         };
-        for answer in self.everywhere(&used, &keys)? {
-            for term in answer.rows.into_iter().flatten().flatten() {
-                strangers.remove(&term);
-            }
+        for term in self.everywhere(&used, &keys)?.rows.into_iter().flatten().flatten() {
+            strangers.remove(&term);
         }
         Ok(strangers)
     }

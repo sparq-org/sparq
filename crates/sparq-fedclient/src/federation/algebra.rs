@@ -96,7 +96,7 @@ pub(super) fn reads(e: &E) -> Vars {
 }
 
 /// Whether two evaluations of `e` give the same value, at every source.
-fn repeatable(e: &E) -> bool {
+pub(super) fn repeatable(e: &E) -> bool {
     use Function as F;
     let volatile = matches!(
         e,
@@ -149,6 +149,9 @@ pub(super) fn scope(g: &G) -> Vec<Variable> {
 
 /// `SELECT` all variables of `g`.
 pub(super) fn all_of(g: G) -> G {
+    if matches!(g, G::Project { .. }) {
+        return g;
+    }
     let variables = scope(&g);
     G::Project {
         inner: Box::new(g),
@@ -506,6 +509,23 @@ fn blank(t: &TermPattern) -> Option<&BlankNode> {
         TermPattern::BlankNode(b) => Some(b),
         _ => None,
     }
+}
+
+/// The modifier or operator `outer` around another pattern.
+pub(super) fn with_inner(outer: &G, new: G) -> G {
+    let mut out = outer.clone();
+    if let G::Slice { inner, .. }
+    | G::Filter { inner, .. }
+    | G::Extend { inner, .. }
+    | G::OrderBy { inner, .. }
+    | G::Project { inner, .. }
+    | G::Distinct { inner }
+    | G::Reduced { inner }
+    | G::Group { inner, .. } = &mut out
+    {
+        **inner = new;
+    }
+    out
 }
 
 /// The predicates in a path, and a variable if it excludes predicates.

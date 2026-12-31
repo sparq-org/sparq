@@ -18,15 +18,17 @@ The native client executes those plans.
   local eval) — is driven on the real engine path under injected per-leaf delays + a forced spill
   in `tests/streaming_result_equals_phase3.rs`. A bind-classified join runs here as the
   same streaming symmetric hash join (identical result multiset).
-- **Pushed-down execution of a whole SELECT** (`execute`): `Select::stream` sends the
-  requests that `Select::requests` plans, so an exclusive group is one query with its
-  filters. Where `plan_bgp` picks a bind join and every source of the pattern takes `VALUES`,
-  the solutions found so far go to the sources in blocks of `bind_block_size` keys, several
-  requests at a time. `Select::residual` returns the filters that no request applied. The
-  caller applies them, and then ORDER BY, the projection and LIMIT. Joined groups
-  (`{ … } { … }`) count as one pattern as long as each FILTER reads variables of its own
-  group. Every answer gets its own blank node names, and a join on a blank node of two
-  answers is an error. A triple that several sources return counts once.
+- **Pushed-down execution of a whole SELECT** (`execute`): `Select::stream` sends the requests
+  that `Select::requests` plans, so an exclusive group is one query with its filters. If several
+  sources have triples for a pattern, each gets the filters on it, and also ORDER BY and LIMIT
+  if it is the only pattern. Where `plan_bgp` picks a bind join and every source of the pattern
+  takes `VALUES`, the solutions found so far go to the sources in blocks of `bind_block_size`
+  keys. Each block is one request for each source, and `StreamOptions::workers` requests run at
+  the same time. `Select::residual` returns the filters that no request applied. The caller
+  applies them, and then ORDER BY, the projection and LIMIT. Joined groups (`{ … } { … }`) count
+  as one pattern as long as each FILTER reads variables of its own group. Every answer gets its
+  own blank node names, and a join on a blank node of two answers is an error. A triple that
+  several sources return counts once.
 - **Whole queries** (`federation`, feature `federate`): `Federation::query` splits a query into
   parts. A part whose triples all lie at one source goes there as one request, with OPTIONAL,
   paths, aggregates and EXISTS as far as the source supports them. A basic graph pattern over
@@ -35,6 +37,15 @@ The native client executes those plans.
   - The solutions found so far restrict the next part of a join, the right side of OPTIONAL
     and MINUS, and the patterns in EXISTS. Only variables that are bound in every solution,
     and never to a blank node, are used so.
+  - Filters go as deep into the query as they mean the same there, for example into both arms
+    of a UNION or to the left side of an OPTIONAL. So do limits, such as the one of ASK. A
+    LIMIT without ORDER BY sends no further requests once there are enough solutions.
+  - Only variables that the rest of the query needs are asked for. Where duplicates don't
+    matter, as below DISTINCT, `GROUP BY` without aggregates, `MIN`, `MAX` or on the right side
+    of MINUS, the requests say `SELECT DISTINCT`.
+  - ORDER BY with LIMIT takes the first solutions of each source. SPARQL leaves the order of
+    some values open, such as a number and a text. For these, the order of the source decides
+    which solutions are among the first.
   - A path over several sources is followed step by step. Each step asks for the edges of the
     nodes that the step before found.
   - For EXISTS, the triples that its patterns can match are loaded into a local graph, over
