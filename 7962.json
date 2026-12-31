@@ -5,15 +5,15 @@
  "message": "",
  "thread": "cmsg_01SxfworQBfyevnJT75QXMSG71WpuZrJZ52kpFLFf7DRoX",
  "joined": "2026-12-29T22:51:23.091232+00:00",
- "hold_from": "2026-12-31T14:06:20.424447+00:00",
- "reruns": 1,
+ "hold_from": "2026-12-31T15:48:15.273690+00:00",
+ "reruns": 2,
  "built_with": "",
  "fixes_main": "",
- "note": "main changed .github/workflows/ci.yml ci/path-ownership.toml crates/sparq-conformance/ crates/sparq-reason/ scripts/tests/feature-matrix-legnames.golden.txt since the green run, so ci-fast and docs-quality were started again.",
+ "note": "main changed one of its crates, so ci-fast was started again.",
  "side_check_ok": "",
  "requested": [
   52820819232,
-  1
+  2
  ],
  "requested_docs": [
   52820819294,
