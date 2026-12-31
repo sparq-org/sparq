@@ -238,6 +238,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   changes in N-Quads refused it. A reified triple may end a graph in TriG without a dot:
   `{ << :s :p :o >> }`.
 
+- **RDF/XML input:** a document that ends too early is an error; before, the triples up to
+  there were loaded. Also errors now: a second root element, and attributes in places where
+  they have no meaning. These triples were lost or wrong before: `rdf:type` alone on an empty
+  property, an unknown `rdf:parseType`, `its:dir` for a text further inside, and texts with
+  the line break `\r\n`. XML literals keep comments and processing instructions. Valid
+  documents with these are no longer refused: comments or CDATA sections in a text, entities
+  in single quotes, a relative `xml:base`, an empty `xml:lang` or `its:dir`, an empty XML
+  literal, and `about`, `ID`, `resource`, `parseType` or `type` without a prefix.
+- **RDF/XML output:** types whose IRI doesn't end in an XML name, and blank nodes whose label
+  isn't one, are written so that they can be read. A graph with such a predicate, or with a
+  character that XML can't hold, is refused. Before, the document was not valid XML.
+
 - **sparq-engine:** row, byte and time limits now stop a join inside one group of equal
   keys. Before, a limit was checked only after the whole group had been expanded, so a
   short query over one very common value could use far more memory than its limit allows.

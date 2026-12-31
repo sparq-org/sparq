@@ -16,6 +16,7 @@
 //! The check reads the document with the tokenizer `oxrdfxml` itself uses, at the same version, so
 //! the two agree about where tags, text and the DOCTYPE begin and end.
 
+use quick_xml::events::attributes::Attribute;
 use quick_xml::events::{BytesStart, Event};
 use quick_xml::Reader;
 use sparq_jsonld::rdf_text::{expansion_limit, EXPANDS_TOO_FAR, NESTS_TOO_DEEPLY};
@@ -105,7 +106,8 @@ fn added_text(bytes: &[u8], base_length: usize) -> Result<u64, &'static str> {
                 if started && doctype.windows(ENTITY.len()).any(|w| w == ENTITY) {
                     return Ok(u64::MAX);
                 }
-                entities.define(&doctype)
+                entities.define(&doctype);
+                Ok(())
             }
             Ok(Event::Start(tag)) => {
                 started = true;
@@ -152,21 +154,24 @@ impl Entities {
         self.added = self.added.saturating_add(text);
     }
 
-    /// Reads the definitions in a DOCTYPE as `oxrdfxml` does, and charges the text it stores.
-    fn define(&mut self, doctype: &[u8]) -> Result<(), Malformed> {
-        let doctype = std::str::from_utf8(doctype).map_err(|_| Malformed)?;
+    /// Reads at least the definitions in a DOCTYPE that `oxrdfxml` reads, and charges the text it
+    /// stores: once as text and once as the value of an attribute.
+    ///
+    /// The parser skips comments and uses the first definition of a name, the published release of
+    /// it reads definitions in comments and uses the last one. The longest is a bound for both.
+    fn define(&mut self, doctype: &[u8]) {
+        let Ok(doctype) = std::str::from_utf8(doctype) else { return };
         for piece in doctype.split('<').skip(1).filter_map(|p| p.strip_prefix("!ENTITY")) {
-            let (name, value) = definition(piece).ok_or(Malformed)?;
-            let special = value.bytes().filter(|b| b.is_ascii_control() || b"<>&'\"\\".contains(b)).count() as u64;
+            let Some((name, value)) = definition(piece) else { continue };
             // A definition can use the ones before it, itself included when it is a redefinition.
             let length = (value.len() as u64)
-                .saturating_add(special.saturating_mul(LONGEST_ESCAPE - 1))
+                .saturating_add(special(value.as_bytes()).saturating_mul(LONGEST_ESCAPE - 1))
                 .saturating_add(self.growth(value.as_bytes()));
-            self.charge(length);
+            self.charge(length.saturating_mul(2));
             self.longest = self.longest.max(length);
-            self.lengths.insert(name.as_bytes().to_vec(), length);
+            let longest = self.lengths.entry(name.as_bytes().to_vec()).or_default();
+            *longest = length.max(*longest);
         }
-        Ok(())
     }
 
     /// How many bytes expanding the references in `raw` adds.
@@ -212,7 +217,7 @@ impl Entities {
                 growth = growth.max(self.growth(key));
                 names += 1;
             }
-            widest = widest.max(growth);
+            widest = widest.max(if is_base(&attribute) { outer.saturating_add(growth) } else { growth });
         }
         self.charge(names.saturating_mul(TERMS_PER_NAME).saturating_mul(widest));
         read.map(|()| widest)
@@ -259,11 +264,15 @@ impl Gathered {
         for attribute in tag.attributes().with_checks(false).map_while(Result::ok) {
             let key = attribute.key.as_ref();
             let value = (attribute.value.len() as u64).saturating_add(entities.growth(&attribute.value));
+            // A relative `xml:base` can extend the one around it.
+            let value = if is_base(&attribute) { outer.widest.saturating_add(value) } else { value };
             element.widest = element.widest.max(value);
             attributes += 1;
             if key.starts_with(b"xmlns") {
                 element.declared += 1;
-                element.namespaces = element.namespaces.saturating_add(key.len() as u64 + value);
+                // A literal repeats the namespace with quotation marks and so on escaped.
+                let written = value.saturating_add((LONGEST_ESCAPE - 1).saturating_mul(special(&attribute.value)));
+                element.namespaces = element.namespaces.saturating_add(key.len() as u64).saturating_add(written);
                 continue;
             }
             names += 1;
@@ -335,11 +344,24 @@ impl Gathered {
     }
 }
 
+/// Whether an attribute may be `xml:base`, by whatever prefix.
+fn is_base(attribute: &Attribute) -> bool {
+    attribute.key.local_name().as_ref() == b"base"
+}
+
+/// How many characters may be written as an escape later.
+fn special(text: &[u8]) -> u64 {
+    text.iter().filter(|b| b.is_ascii_control() || b"<>&'\"\\".contains(b)).count() as u64
+}
+
 /// The name and value of a definition, read as `oxrdfxml` reads it. `piece` follows `<!ENTITY`.
 fn definition(piece: &str) -> Option<(&str, &str)> {
-    let piece = piece.trim_start().strip_prefix('%').unwrap_or(piece);
+    let piece = piece.trim_start();
+    let piece = piece.strip_prefix('%').unwrap_or(piece);
     let (name, rest) = piece.trim_start().split_once(|c: char| c.is_ascii_whitespace())?;
-    let (value, rest) = rest.trim_start().strip_prefix('"')?.split_once('"')?;
+    let rest = rest.trim_start();
+    let quote = if rest.starts_with('\'') { '\'' } else { '"' };
+    let (value, rest) = rest.strip_prefix(quote)?.split_once(quote)?;
     rest.trim_start().starts_with('>').then_some((name, value))
 }
 
@@ -395,6 +417,25 @@ mod tests {
         assert!(refused(&document(&entities, "", "")));
         // A parameter entity goes into the same table.
         assert!(refused(&document(&entities.replace("<!ENTITY", "<!ENTITY %"), "", "")));
+    }
+
+    #[test]
+    fn every_definition_counts_that_the_parser_may_use() {
+        let use_it = node(&format!("<ex:p>{}</ex:p>", "&a;".repeat(5_000)));
+        let long = long_entity(20_000);
+        let short = "<!ENTITY a \"x\">\n";
+        assert!(!refused(&document(short, "", &use_it)));
+        let single = long.replace('"', "'");
+        for entities in [
+            single.clone(),
+            format!("{short}{long}"),
+            format!("{long}{short}"),
+            format!("<!ENTITY z>{long}"),
+            format!("<!-- <!ENTITY z> -->{single}"),
+            format!("<!-- {long} -->{short}"),
+        ] {
+            assert!(refused(&document(&entities, "", &use_it)), "{entities:.40}");
+        }
     }
 
     #[test]
@@ -545,6 +586,17 @@ mod tests {
             assert_eq!(check_rdfxml(text.as_bytes(), 0), Err(EXPANDS_TOO_FAR), "{:.80}", body);
             assert_eq!(check_rdfxml(text.replace(&long, "x").as_bytes(), 0), Ok(()), "{:.80}", body);
         }
+    }
+
+    #[test]
+    fn a_relative_base_extends_the_one_around_it() {
+        let nested = |depth: usize, step: &str| {
+            let open = format!("<ex:C xml:base=\"{step}/\"><ex:p>").repeat(depth);
+            document(&long_entity(30), " xml:base=\"http://b/\"", &(open + &"</ex:p></ex:C>".repeat(depth)))
+        };
+        assert_eq!(check_rdfxml(nested(200, "sub").as_bytes(), 0), Ok(()));
+        assert_eq!(check_rdfxml(nested(1_000, &"x".repeat(1_000)).as_bytes(), 0), Err(EXPANDS_TOO_FAR));
+        assert!(refused(&nested(1_000, &"&a;".repeat(30))));
     }
 
     #[test]

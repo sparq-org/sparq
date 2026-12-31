@@ -268,6 +268,8 @@ use sparq_core::Graph;
 //   `parse_to_triples`, or through `load_reader` / `build_external`, which read it whole first;
 //   serial-only (XML is not line-delimited). The `sparq-cli` and `sparq-server` BINARIES enable
 //   it by DEFAULT.
+//   A document that ends too early is an `Err`, never a smaller graph. The first version of
+//   RDF/XML is read too (`about` for `rdf:about`), except `rdf:aboutEach` and `rdf:bagID`.
 //   A document that would expand to far more text than it contains (`<!ENTITY>` definitions, a long
 //   namespace or value used many times) or that nests triple terms more than 128 or elements
 //   more than 2,048 deep, or has more than 1,000 attributes on an element or 1,000 namespace

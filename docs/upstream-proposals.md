@@ -32,7 +32,8 @@ tracks the maintainer-namespace (`jeswr/*`) SHACL-CS submissions, which are
 already filed and awaiting maintainer review; **§ E (added 2026-07-28, bead
 sq-tonhr.12) holds six unfiled `oxttl` RDF 1.2 parser issues** — unlike
 § A they are in no release, up to 0.2.6. sparq repairs them in its own copy,
-`vendor/oxttl/SPARQ-PATCHES.md`. Every item in § A and § B was
+`vendor/oxttl/SPARQ-PATCHES.md`. § F holds unfiled faults of `oxrdfxml` (repaired in
+`vendor/oxrdfxml`). Every item in § A and § B was
 verified against w3c/rdf-tests @ `f25dbc092c654d792974848e81bb519d7328f0e8`;
 sparq's full run is 1224 pass + 5 documented divergences / 0 fail / 0 skip over
 the 1229-test scope.
@@ -360,6 +361,7 @@ sparq's own tests for these are in `crates/sparq-conformance/tests/rdf12_turtle_
 | agg-min-02 expected selected term | pinned source and diagnostic guard (runner) | Issue 5 (rdf-tests) — local proposal only |
 | RDF 1.2 Turtle forms without a W3C test | own tests in `sparq-conformance` | Issue 6 (rdf-tests) — local proposal only |
 | four faults of `oxttl` | vendor/oxttl (patches 1 to 4) | § E — unreported |
+| faults of `oxrdfxml` | vendor/oxrdfxml (15 changes) | § F — unreported |
 
 ---
 
@@ -584,3 +586,85 @@ lines that can be sent as a pull request.
 >
 > Fix shape: in `NQuadsState::ExpectSubject`, outside of a triple term, take the keyword
 > `VERSION` and expect a string and the end of the line.
+
+---
+
+## F. oxigraph/oxigraph issues (`oxrdfxml`)
+
+**Not filed; ready to submit.** Found by comparing the parser with a small reader written from the
+text of [RDF 1.2 XML Syntax](https://www.w3.org/TR/rdf12-xml/), on hand-written and random documents,
+and by reading the output of the serializer again. That reader gives the expected result for every
+RDF/XML test of the W3C. The examples were run on 2026-12-31 with 0.2.3, the version that sparq uses,
+and with 0.2.6, the newest release; both give the same results. sparq repairs the faults
+in its own copy, see [`vendor/oxrdfxml/SPARQ-PATCHES.md`](../vendor/oxrdfxml/SPARQ-PATCHES.md); the
+changes can be sent as pull requests, one for each issue.
+
+In the examples, `ex:` and `rdf:` are bound as usual and the property stands inside of
+`<rdf:Description rdf:about="http://example.org/s">`.
+
+### Issue 1 — A cut-off document parses without an error
+
+**Title**: oxrdfxml: a document that ends inside of an element is accepted
+
+**Body**:
+
+> ```xml
+> <rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#" xmlns:ex="http://example.org/">
+>   <ex:C rdf:about="http://example.org/s"/>
+>   <ex:C rdf:about="http://example.org/t">
+> ```
+>
+> gives two triples and no error. An incomplete download loads as a smaller graph. An empty
+> document and one with two root elements are accepted as well.
+>
+> Fix shape: at `Event::Eof`, return an error if `state` holds more than the document itself or no
+> element was read; refuse a start tag in `RdfXmlNextProduction::Rdf` after the first one.
+
+### Issue 2 — Triples that are lost or wrong without an error
+
+**Title**: oxrdfxml: valid property elements that give a wrong triple, no triple or an error
+
+**Body**:
+
+> | property | expected object | today |
+> |---|---|---|
+> | `<ex:p rdf:type="http://example.org/C"/>` | a blank node of that type | `""` |
+> | `<ex:p rdf:parseType="other">a</ex:p>` | an XML literal, as for `Literal` | no triple |
+> | `<ex:p rdf:parseType="Literal">a<!-- b --></ex:p>` | the comment is part of the literal | `a` |
+> | `<ex:p rdf:parseType="Resource" its:dir="rtl" xml:lang="ar"><ex:q>a</ex:q></ex:p>` | `"a"@ar--rtl` | `"a"@ar` |
+>
+> And these are refused: `<ex:p rdf:parseType="Literal"/>` (an empty XML literal), a relative
+> `xml:base`, `xml:lang=""`, `its:dir=""`, and `<ex:p resource="http://example.org/o"/>`, which
+> § 6.1.4 still requires.
+>
+> With two definitions of one entity, the last one counts instead of the first. Definitions in a
+> comment of the DOCTYPE count as well, and `<!ENTITY % a "b">` also defines `&a;`.
+>
+> Fix shape for the first one: `type_attr` is missing in the condition that decides between
+> `emptyPropertyElt` and a property element with content.
+
+### Issue 3 — Attributes that the grammar forbids are ignored
+
+**Title**: oxrdfxml: attributes in the wrong place are dropped without an error
+
+**Body**:
+
+> `<ex:p rdf:about="…"/>`, `<ex:C rdf:resource="…"/>`, `<ex:p rdf:parseType="Resource" ex:q="a"/>` and
+> `<ex:p rdf:parseType="Literal" rdf:resource="…">a</ex:p>` are not in the grammar. The parser reads them
+> and drops the attribute. `rdf:bagID` is one of the withdrawn terms, but it is accepted if its
+> value is a name.
+
+### Issue 4 — The serializer writes documents that can't be read
+
+**Title**: oxrdfxml: RdfXmlSerializer writes invalid XML names, node IDs and characters
+
+**Body**:
+
+> - a type or a predicate like `<http://example.org/1>` becomes the element `<oxprefix: …>`.
+>   A type can be written as an `rdf:type` property. A predicate has no other form, so it should be
+>   an error, as `rdf:about` is.
+> - a blank node `_:0` becomes `rdf:nodeID="0"`, which is not an XML name and which `RdfXmlParser`
+>   refuses. A prefix keeps two labels apart if labels that start with it get it as well.
+> - `"\u0001"` is written as it is, but XML 1.0 can't hold this character, so it should be an error.
+> - `rdf:bagID`, `rdf:aboutEach`, `rdf:aboutEachPrefix`, and `rdf:version`, `rdf:annotation` and
+>   `rdf:annotationNodeID` of RDF 1.2 are missing in the list of reserved terms.
