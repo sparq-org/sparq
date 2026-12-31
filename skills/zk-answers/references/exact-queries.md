@@ -246,3 +246,19 @@ when a filter could narrow the domain. The released answer must fit the
 requested result count, byte limits and blank-label budget. Results are
 never truncated to fit.
 The draft carrier still needs independent review.
+
+### Joining public tables before setup
+
+For two public inline tables in a positive, uncorrelated graph pattern, call
+`Plan::join_public_values("VALUES ?x { 1 2 2 }", "VALUES ?x { 2 3 }")?`.
+Insert the returned clause in place of both tables before constructing the
+request. The example retains two occurrences of 2, so a subsequent GROUP BY
+counts both. Each compatible pair contributes once. Shared bound variables
+must have identical RDF terms and an unbound cell takes the other binding.
+Use absolute IRIs and standalone clauses. The helper caps pair comparisons,
+output rows, bound cells and query bytes. Ordinary admission still applies.
+
+This unaudited preprocessing step uses only caller-supplied public data.
+Review the replacement query and use its own setup and pins. The proof covers
+that query alone. Keep the original tables for independently checking the
+rewrite. Do not use this to substitute private inputs or a correlated pattern.

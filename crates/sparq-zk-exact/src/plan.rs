@@ -27,6 +27,7 @@ mod resources;
 mod sequence;
 use sequence::Demand;
 mod text;
+mod values;
 pub use graph::Construct;
 pub use resources::{Intermediate, ResourceReport, Width, WidthEncoding};
 use spargebra::algebra::{Function, OrderExpression, PropertyPathExpression as Path};
