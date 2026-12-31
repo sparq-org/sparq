@@ -71,7 +71,7 @@ fn add_notes(world: &mut World, notes: usize) {
         for first in (0..notes).step_by(5) {
             let mut triples = String::new();
             for k in first..notes.min(first + 5) {
-                let mut text = if rng.next() % 100 == 0 {
+                let mut text = if rng.next().is_multiple_of(100) {
                     "sourdough"
                 } else {
                     "note"
