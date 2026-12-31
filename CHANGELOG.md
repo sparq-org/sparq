@@ -27,6 +27,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   serves distance joins in which neither side consists of points (#2874).
 - **sparq-geo:** an arc in GML ends exactly at its written points. A curve did not touch its
   own end, and joined segments got a tiny spike there (#2874).
+- **sparq-geo:** `geo:isSimple` is false for a `MULTILINESTRING` whose lines cross or touch
+  each other anywhere but at their ends, and a vertex written twice in a row no longer makes a
+  line count as not simple. Long lines are checked quickly.
+- **sparq-geo:** `geof:difference` and `geof:symDifference` of two lines keep the written
+  coordinates. One end came out as 6.699999999999999 instead of 6.7.
+
+### Changed
+
+- **sparq-geo:** `GeoIndex::nearest` is much faster where places lie in clusters.
 
 ## [0.2.0] - 2026-12-30
 
