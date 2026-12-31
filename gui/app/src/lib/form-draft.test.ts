@@ -122,6 +122,12 @@ test("an edit shows in every field with the same path", () => {
   assert.deepEqual(make(0, type(2, "vier"))[1].includes("vier"), true);
   assert.deepEqual(make(0, (values) => values.slice(2)).slice(0, 2), [["vier"], ["vier"]]);
   assert.deepEqual(make(1, () => []).slice(0, 2), [[], []]);
+
+  // On its way to another text, a new row can hold what an older row has.
+  assert.deepEqual(make(0, () => [{ term: text("a") }, empty]).slice(0, 2), [["a", null], ["a"]]);
+  assert.deepEqual(make(0, type(1, "a")).slice(0, 2), [["a", "a"], ["a", "a"]]);
+  assert.deepEqual(make(0, type(1, "ab")).slice(0, 2), [["a", "ab"], ["a", "ab"]]);
+  assert.deepEqual(make(1, (values) => values.slice(1)).slice(0, 2), [["ab"], ["ab"]]);
 });
 
 test("a mirrored edit keeps what belongs to the other field", () => {
@@ -147,6 +153,20 @@ test("a mirrored edit keeps what belongs to the other field", () => {
   }]));
   assert.deepEqual(first(signed).map((value) => value.annotations?.map(({ focus }) => focus.value)),
     [["urn:r2"], ["urn:r2"], undefined]);
+
+  // An annotation can go while the control of its value is empty.
+  const cleared = mirrorEdit(stored, edit(stored, 0, ([old]) => [withTerm(old, iri(""))]));
+  const unsigned = mirrorEdit(cleared, edit(cleared, 0, ([old]) => [{ ...old, annotations: old.annotations!.slice(1) }]));
+  const refilled = mirrorEdit(unsigned, edit(unsigned, 0, ([old]) => [withTerm(old, iri("urn:new"))]));
+  assert.deepEqual(first(refilled).slice(0, 2).map((value) => [value.term.value, value.annotations?.length]),
+    [["urn:new", 1], ["urn:new", 1]]);
+
+  // A part can be the node that annotates its own value. It stays when the annotation goes.
+  const own = { ...value("City"), annotations: [note("urn:home")] };
+  const twice = form("urn:a", field("<urn:p>", [own]), field("<urn:p>", [own]));
+  const partOnly = mirrorEdit(twice, edit(twice, 0, ([old]) => [{ ...old, annotations: [] }]));
+  assert.deepEqual(first(partOnly).map((value) => [value.nested?.focus.value, value.annotations]),
+    [["urn:home", []], ["urn:home", []]]);
 
   // A created node brings the class that the edited field offers, and no other field may offer it.
   const node = { kind: "bnode", value: "new-1" } as const;

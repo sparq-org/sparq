@@ -180,10 +180,12 @@ function collectEdits(previous: FormDescription, next: FormDescription, edits: R
       const [to] = added;
       if (sameRow(from, to)) {
         const value = termKey(to.term);
-        for (const form of subForms(from)) {
-          const same = subForms(to).find((other) => termKey(other.focus) === termKey(form.focus));
+        if (from.nested && to.nested) collectEdits(from.nested, to.nested, edits);
+        for (const form of from.annotations ?? []) {
+          const annotation = termKey(form.focus);
+          const same = to.annotations?.find((other) => termKey(other.focus) === annotation);
           if (same) collectEdits(form, same, edits);
-          else if (form !== from.nested) edit.dropped.push({ value, annotation: termKey(form.focus) });
+          else edit.dropped.push({ value, annotation });
         }
       } else {
         edit.rows.push({ index: old.values.indexOf(from), from, to });
@@ -213,7 +215,7 @@ function withEdits(form: FormDescription, edits: RowEdit[]): FormDescription {
 
 function withRows(values: FormValue[], edit: RowEdit): FormValue[] {
   const next = values.map((value) => {
-    const dropped = edit.dropped.filter((drop) => !value.placeholder && drop.value === termKey(value.term));
+    const dropped = edit.dropped.filter((drop) => drop.value === termKey(value.term));
     return dropped.length === 0 ? value : {
       ...value,
       annotations: value.annotations?.filter((annotation) =>
@@ -225,10 +227,16 @@ function withRows(values: FormValue[], edit: RowEdit): FormValue[] {
       : next[index] && sameRow(next[index], from) ? index
         : next.findIndex((value) => sameRow(value, from));
     if (at >= 0) next.splice(at, 1, ...(to ? [withTerm(next[at], to.term)] : []));
-    // Only the term: a sub-form or a class belongs to the shape of the edited field.
-    else if (to && !to.placeholder && !next.some((value) => sameRow(value, to))) next.push({ term: to.term });
+    // Only the term: a sub-form or a class belongs to the shape of the edited field. Two rows
+    // of the edited field can hold the same value, and then two do here: the next edit changes
+    // one of them, and the other must stay.
+    else if (to && !to.placeholder && count(next, to) < count(edit.field.values, to)) next.push({ term: to.term });
   }
   return next;
+}
+
+function count(values: FormValue[], row: FormValue): number {
+  return values.filter((value) => sameRow(value, row)).length;
 }
 
 /** The draft without rows that have no value: what the host reviews. */
