@@ -36,6 +36,11 @@ is not on npm or PyPI. 0.2.1 is the first complete release with the changes list
   `sparq-server --access-audit-graphs` (feature `access-audit`) writes them to the
   access-audit sink for each query on `/sparql` (#3376).
 
+- **sparq-fedclient:** `Federation::query_partial` goes on without the sources that fail or
+  miss a deadline, and reports what came from each. It gives no answer where missing data
+  could make a solution wrong, such as a count. Pattern probes now run at the same time, so
+  `Fetcher` implementations must be `Sync` (#2948).
+
 ### Merged changes
 
 - fix(lws): compile on Windows
@@ -134,10 +139,6 @@ Only container images were published. Use 0.2.1.
   are given by URL, from a caller's `DocumentLoader`.
 - **sparq-jsonld:** `JsonLdError::limit_message` names the processor limit that a document
   passed.
-- **sparq-fedclient:** `Federation::query_partial` goes on without the sources that fail or
-  miss a deadline, and reports what came from each. It gives no answer where missing data
-  could make a solution wrong, such as a count. Pattern probes now run at the same time, so
-  `Fetcher` implementations must be `Sync` (#2948).
 - **sparq-fedclient:** `SignedHttp` queries and discovers private sources, such as Solid
   pods. Each `Storage` has its own token or signing function, which is sent only to URLs
   under its base URL, and can name the default graph of its queries (#2948).
