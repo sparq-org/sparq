@@ -8,6 +8,7 @@
 
 // sq-1rg2q.5: effective dataset and live-value change subscriptions.
 
+use crate::check_subject;
 use oxrdf::{NamedNode, Term};
 use sparq_core::Graph;
 use std::fmt;
@@ -52,6 +53,8 @@ pub struct SubscriptionId(u64);
 pub enum ObserveError {
     /// RDF literals cannot occupy the subject position.
     LiteralSubject,
+    /// RDF 1.2 triple terms cannot occupy the subject position.
+    TripleSubject,
     /// A named graph can only be named by an IRI or a blank node.
     InvalidGraphName(Term),
     /// The backing graph rejected the mutation.
@@ -62,6 +65,7 @@ impl fmt::Display for ObserveError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::LiteralSubject => f.write_str("RDF literals cannot be triple subjects"),
+            Self::TripleSubject => f.write_str("RDF triple terms cannot be triple subjects"),
             Self::InvalidGraphName(name) => write!(f, "{name} cannot name a graph"),
             Self::Graph(message) => write!(f, "graph mutation failed: {message}"),
         }
@@ -200,9 +204,11 @@ impl ObservableStore {
         predicate: NamedNode,
         object: Term,
     ) -> Result<bool, ObserveError> {
-        if subject.is_literal() {
-            return Err(ObserveError::LiteralSubject);
-        }
+        check_subject(
+            &subject,
+            ObserveError::LiteralSubject,
+            ObserveError::TripleSubject,
+        )?;
 
         if !kind.is_effective(contains(&self.graph, &subject, &predicate, &object)) {
             return Ok(false);
@@ -373,7 +379,7 @@ pub(crate) fn apply(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use oxrdf::Literal;
+    use oxrdf::{Literal, Triple};
     use std::cell::RefCell;
     use std::rc::Rc;
 
@@ -529,17 +535,35 @@ mod tests {
     }
 
     #[test]
-    fn literal_subject_is_rejected_without_mutation_or_event() {
+    fn literals_and_triple_terms_are_rejected_as_subjects_without_mutation_or_event() {
         let mut store = ObservableStore::new();
         let calls = Rc::new(RefCell::new(0));
         let calls_by_callback = Rc::clone(&calls);
         store.subscribe(move |_, _| *calls_by_callback.borrow_mut() += 1);
 
-        let result = store
-            .node(literal("not a subject"))
-            .insert(iri("predicate"), literal("object"));
+        let statement = Triple::new(iri("s"), iri("p"), iri("o"));
+        for (subject, error, text) in [
+            (
+                literal("not a subject"),
+                ObserveError::LiteralSubject,
+                "RDF literals cannot be triple subjects",
+            ),
+            (
+                statement.into(),
+                ObserveError::TripleSubject,
+                "RDF triple terms cannot be triple subjects",
+            ),
+        ] {
+            assert_eq!(error.to_string(), text);
+            let error = Err(error);
+            let mut node = store.node(subject.clone());
+            assert_eq!(node.insert(iri("p"), literal("o")), error);
+            assert_eq!(node.remove(iri("p"), literal("o")), error);
+            let mut values = store.live_values(subject, iri("p"));
+            assert_eq!(values.insert(literal("o")), error);
+            assert_eq!(values.remove(literal("o")), error);
+        }
 
-        assert_eq!(result, Err(ObserveError::LiteralSubject));
         assert!(store.graph().is_empty());
         assert_eq!(*calls.borrow(), 0);
     }

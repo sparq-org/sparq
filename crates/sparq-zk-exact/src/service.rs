@@ -822,14 +822,14 @@ impl StoredRequest {
     pub fn read_pq(bytes: &[u8], issuers: Vec<Issuer>) -> Result<Self> {
         Self::parse(bytes, issuers, None, [0; 32])
             .and_then(Self::only_pq)
-            .map_err(|_| Error::Refused)
+            .map_err(Error::admission_refusal)
     }
 
     /// Post-quantum counterpart of [`Self::read_pinned`].
     pub fn read_pinned_pq(bytes: &[u8], content: Vec<u8>) -> Result<Self> {
         Self::parse(bytes, vec![], Some(content), [0; 32])
             .and_then(Self::only_pq)
-            .map_err(|_| Error::Refused)
+            .map_err(Error::admission_refusal)
     }
 
     /// Verifier side: restore a request that this verifier created with

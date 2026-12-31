@@ -1916,7 +1916,8 @@ mod tests {
             format!("0x{valid}"),
             format!("g{}", &valid[1..]),
             format!("é{}", &valid[2..]),
-            "AB".repeat(32),
+            // The right key in capitals: only the spelling is wrong.
+            valid.to_uppercase(),
         ] {
             assert!(SecretKey::from_hex(&malformed).is_none());
         }
@@ -3324,5 +3325,86 @@ mod tests {
                 assert_ne!(got[i].1, got[j].1, "{} == {}", got[i].0, got[j].0);
             }
         }
+    }
+
+    // A key plus the point of order two satisfies the equation whenever the
+    // challenge is even, so only the subgroup check refuses it.
+    #[test]
+    fn a_key_outside_the_prime_order_subgroup_is_refused() {
+        let g = EdwardsProjective::generator();
+        let sk = SecretKey::from_seed(11);
+        let two = Affine::<EdwardsConfig>::new_unchecked(Fr::from(0u64), -Fr::from(1u64));
+        assert!(two.is_on_curve());
+        let pk = PublicKey((sk.public_key().0 + two).into_affine());
+        let k = JjScalar::from(12345u64);
+        let r = (g * k).into_affine();
+        let (m, e) = (0u64..)
+            .map(Fr::from)
+            .map(|m| (m, challenge_in(SIG_DOMAIN_COMMITMENT, &r, &pk.0, &m)))
+            .find(|(_, e)| e.into_bigint().is_even())
+            .unwrap();
+        let sig = Signature { r, s: k + e * sk.0 };
+        assert_eq!(g * sig.s, r + pk.0 * e);
+        assert!(!verify(&pk, &m, &sig));
+    }
+
+    // The two column suites have domains of their own. Each accepts its own
+    // signatures only, never one with the identity as `R`, and gives the circuit a
+    // witness of the same signature.
+    #[test]
+    fn column_suites_are_separate_and_their_witness_is_the_signature() {
+        type Sign = fn(&SecretKey, &Fr) -> Signature;
+        type Check = fn(&PublicKey, &Fr, &Signature) -> bool;
+        type Witness = fn(&PublicKey, &Fr, &Signature) -> Option<InCircuitSchnorrWitness>;
+        let suites: [(Sign, Check, Witness, u64); 2] = [
+            (columns::sign, columns::verify, columns::witness, columns::CHALLENGE),
+            (
+                columns_holder::sign,
+                columns_holder::verify,
+                columns_holder::witness,
+                columns_holder::CHALLENGE,
+            ),
+        ];
+        let sk = SecretKey::from_seed(5);
+        let pk = sk.public_key();
+        let m = Fr::from(9u64);
+        for (i, (sign, check, witness, domain)) in suites.into_iter().enumerate() {
+            let sig = sign(&sk, &m);
+            assert!(check(&pk, &m, &sig));
+            assert!(!check(&pk, &(m + Fr::from(1u64)), &sig));
+            assert!(!verify(&pk, &m, &sig));
+            assert!(!suites[1 - i].1(&pk, &m, &sig));
+
+            let r = Affine::<EdwardsConfig>::zero();
+            let e = challenge_in(domain, &r, &pk.0, &m);
+            let without_nonce = Signature { r, s: e * sk.0 };
+            assert!(verify_in(domain, &pk, &m, &without_nonce));
+            assert!(!check(&pk, &m, &without_nonce));
+
+            let w = witness(&pk, &m, &sig).unwrap();
+            assert_eq!((w.r_x, w.r_y), sig.r.xy().unwrap());
+            assert_eq!((w.pk_x, w.pk_y), pk.coords().unwrap());
+            assert_eq!(w.s, jj_scalar_to_base(&sig.s));
+            let challenge = [Fr::from(domain), w.r_x, w.r_y, w.pk_x, w.pk_y, m];
+            assert_eq!(w.e + w.e_k * scalar_order_in_base(), poseidon2::hash(&challenge));
+            assert!(w.e_k.into_bigint() < 8u64.into());
+        }
+    }
+
+    #[test]
+    fn a_holder_proves_its_key_for_one_challenge() {
+        let sk = SecretKey::from_seed(6);
+        let pk = sk.public_key();
+        let challenge = Fr::from(7u64);
+        let m = holder_pop_message(&challenge);
+        assert_eq!(m, poseidon2::hash(&[Fr::from(SIG_DOMAIN_HOLDER_POP), challenge]));
+        let sig = signature_from_hex(&sk.sign_holder_pop(&challenge)).unwrap();
+        assert!(verify(&pk, &m, &sig));
+        assert!(!verify(&pk, &holder_pop_message(&Fr::from(8u64)), &sig));
+
+        let w = in_circuit_holder_witness(&sk).unwrap();
+        assert_eq!(w.hsk, jj_scalar_to_base(&sk.0));
+        assert_eq!((w.hpk_x, w.hpk_y), pk.coords().unwrap());
+        assert_eq!(w.holder_pk_digest, holder_key_digest(&pk).unwrap());
     }
 }
