@@ -140,17 +140,17 @@
       "proves": "Every disclosed row matches the BGP pattern constants AND occurs in an active slot of the committed graph, AND every matching active slot is disclosed (scan completeness). K=1 graph, N=16 slots, R=4 rows.",
       "primitive": "set-membership + completeness (BGP triple-pattern scan over committed graphs; per-graph Poseidon2 commit recompute)",
       "exercised_live": false,
-      "gate_count": 5991,
+      "gate_count": 2302,
       "prove_ms_t1": null,
       "prove_ms_tN": null,
-      "source": "family_cost_curve.json prove ~0.902s (non-canonical). Smallest scan."
+      "source": "sq-pzet. The times in family_cost_curve.json are of the circuit before 2026-12-31. Smallest scan."
     },
     {
       "member": "scan_k1_n16_r8",
       "proves": "Same scan soundness+completeness. K=1, N=16, R=8.",
       "primitive": "set-membership + completeness (BGP triple-pattern scan over committed graphs)",
       "exercised_live": false,
-      "gate_count": 7038,
+      "gate_count": 2663,
       "prove_ms_t1": null,
       "prove_ms_tN": null,
       "source": "sq-pzet, linux x86_64 baseline."
@@ -160,7 +160,7 @@
       "proves": "Same scan soundness+completeness. K=1, N=64, R=4 (~linear in k*n).",
       "primitive": "set-membership + completeness (BGP triple-pattern scan over committed graphs)",
       "exercised_live": false,
-      "gate_count": 14923,
+      "gate_count": 7806,
       "prove_ms_t1": null,
       "prove_ms_tN": null,
       "source": "sq-pzet."
@@ -170,7 +170,7 @@
       "proves": "Same scan soundness+completeness. K=1, N=64, R=8.",
       "primitive": "set-membership + completeness (BGP triple-pattern scan over committed graphs)",
       "exercised_live": false,
-      "gate_count": 18850,
+      "gate_count": 8167,
       "prove_ms_t1": null,
       "prove_ms_tN": null,
       "source": "sq-pzet."
@@ -180,7 +180,7 @@
       "proves": "Same scan soundness+completeness with per-graph attribution and strictly-increasing commitments (anti duplicate-inclusion). K=2 graphs, N=16, R=4.",
       "primitive": "set-membership + completeness (BGP triple-pattern scan over K committed graphs)",
       "exercised_live": false,
-      "gate_count": 9254,
+      "gate_count": 4423,
       "prove_ms_t1": null,
       "prove_ms_tN": null,
       "source": "sq-pzet."
@@ -190,37 +190,37 @@
       "proves": "Same K=2 scan soundness+completeness. N=16, R=8.",
       "primitive": "set-membership + completeness (BGP triple-pattern scan over K committed graphs)",
       "exercised_live": false,
-      "gate_count": 11261,
+      "gate_count": 4784,
       "prove_ms_t1": null,
       "prove_ms_tN": null,
-      "source": "family_cost_curve.json prove ~1.061s (non-canonical)."
+      "source": "sq-pzet. The times in family_cost_curve.json are of the circuit before 2026-12-31."
     },
     {
       "member": "scan_k2_n64_r4",
       "proves": "Same K=2 scan soundness+completeness. N=64, R=4.",
       "primitive": "set-membership + completeness (BGP triple-pattern scan over K committed graphs)",
       "exercised_live": false,
-      "gate_count": 27054,
+      "gate_count": 15431,
       "prove_ms_t1": null,
       "prove_ms_tN": null,
       "source": "sq-pzet."
     },
     {
       "member": "scan_k2_n64_r8",
-      "proves": "Same K=2 scan soundness+completeness. N=64, R=8. The commitment-recompute sweep and the completeness double-loop dominate its cost.",
+      "proves": "Same K=2 scan soundness+completeness. N=64, R=8. Computing both commitments again dominates its cost.",
       "primitive": "set-membership + completeness (BGP triple-pattern scan over K committed graphs)",
       "exercised_live": false,
-      "gate_count": 34821,
+      "gate_count": 15792,
       "prove_ms_t1": null,
       "prove_ms_tN": null,
-      "source": "family_cost_curve.json prove ~1.828s (non-canonical)."
+      "source": "sq-pzet. The times in family_cost_curve.json are of the circuit before 2026-12-31."
     },
     {
       "member": "join_eq_na16_nb16",
       "proves": "Two committed graphs each contain a present row whose values at the query-bound join slots are EQUAL, with a hiding join_commitment binding the shared value — the joined entity NEVER appears in a public input. N_A=16, N_B=16. Smallest join.",
       "primitive": "equality-join (hidden cross-credential JOIN, single-prover; hides the joined term from the verifier)",
       "exercised_live": false,
-      "gate_count": 7025,
+      "gate_count": 3684,
       "prove_ms_t1": null,
       "prove_ms_tN": null,
       "source": "sq-bwwl/sq-r2s8."
@@ -230,7 +230,7 @@
       "proves": "Same hidden equi-join. N_A=16, N_B=64.",
       "primitive": "equality-join (hidden cross-credential JOIN, single-prover)",
       "exercised_live": false,
-      "gate_count": 12885,
+      "gate_count": 8644,
       "prove_ms_t1": null,
       "prove_ms_tN": null,
       "source": "sq-pzet. Same as na64_nb16 by bucket-size symmetry."
@@ -240,7 +240,7 @@
       "proves": "Same hidden equi-join. N_A=64, N_B=16.",
       "primitive": "equality-join (hidden cross-credential JOIN, single-prover)",
       "exercised_live": false,
-      "gate_count": 12885,
+      "gate_count": 8644,
       "prove_ms_t1": null,
       "prove_ms_tN": null,
       "source": "sq-pzet."
@@ -250,7 +250,7 @@
       "proves": "Same hidden equi-join. N_A=64, N_B=64. Largest join (composes a hidden join with an n=64 scan).",
       "primitive": "equality-join (hidden cross-credential JOIN, single-prover)",
       "exercised_live": false,
-      "gate_count": 18681,
+      "gate_count": 13604,
       "prove_ms_t1": null,
       "prove_ms_tN": null,
       "source": "sq-pzet."

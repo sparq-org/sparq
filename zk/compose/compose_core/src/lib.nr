@@ -21,6 +21,7 @@ pub mod hashes;
 // byte-unchanged. Carries the documented INV-VL downgrade; NOT externally
 // audited (sq-qhy4).
 pub mod dual_leaf_v2_leaf;
+pub mod graph;
 pub mod scan;
 pub mod filter_int;
 // Variable-length BLAKE3 opening of integer literals for the result profiles.

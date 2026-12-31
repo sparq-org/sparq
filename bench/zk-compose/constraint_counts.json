@@ -1855,11 +1855,11 @@
             "n": 16,
             "r": 4
           },
-          "circuit_size": 25095
+          "circuit_size": 24215
         }
       ],
-      "min_circuit_size": 25095,
-      "max_circuit_size": 25095,
+      "min_circuit_size": 24215,
+      "max_circuit_size": 24215,
       "scaling": [],
       "invariances": []
     },
@@ -1877,11 +1877,11 @@
             "na": 16,
             "nb": 16
           },
-          "circuit_size": 45233
+          "circuit_size": 44763
         }
       ],
-      "min_circuit_size": 45233,
-      "max_circuit_size": 45233,
+      "min_circuit_size": 44763,
+      "max_circuit_size": 44763,
       "scaling": [],
       "invariances": []
     },
@@ -1901,7 +1901,7 @@
             "n": 16,
             "r": 4
           },
-          "circuit_size": 5991
+          "circuit_size": 2302
         },
         {
           "member": "scan_k1_n16_r8",
@@ -1910,7 +1910,7 @@
             "n": 16,
             "r": 8
           },
-          "circuit_size": 7038
+          "circuit_size": 2663
         },
         {
           "member": "scan_k1_n64_r4",
@@ -1919,7 +1919,7 @@
             "n": 64,
             "r": 4
           },
-          "circuit_size": 14923
+          "circuit_size": 7806
         },
         {
           "member": "scan_k1_n64_r8",
@@ -1928,7 +1928,7 @@
             "n": 64,
             "r": 8
           },
-          "circuit_size": 18850
+          "circuit_size": 8167
         },
         {
           "member": "scan_k2_n16_r4",
@@ -1937,7 +1937,7 @@
             "n": 16,
             "r": 4
           },
-          "circuit_size": 9254
+          "circuit_size": 4423
         },
         {
           "member": "scan_k2_n16_r8",
@@ -1946,7 +1946,7 @@
             "n": 16,
             "r": 8
           },
-          "circuit_size": 11261
+          "circuit_size": 4784
         },
         {
           "member": "scan_k2_n64_r4",
@@ -1955,7 +1955,7 @@
             "n": 64,
             "r": 4
           },
-          "circuit_size": 27054
+          "circuit_size": 15431
         },
         {
           "member": "scan_k2_n64_r8",
@@ -1964,22 +1964,22 @@
             "n": 64,
             "r": 8
           },
-          "circuit_size": 34821
+          "circuit_size": 15792
         }
       ],
-      "min_circuit_size": 5991,
-      "max_circuit_size": 34821,
+      "min_circuit_size": 2302,
+      "max_circuit_size": 15792,
       "scaling": [
         {
           "parameter": "k",
           "from_member": "scan_k1_n16_r4",
           "from_value": 1,
-          "from_circuit_size": 5991,
+          "from_circuit_size": 2302,
           "to_member": "scan_k2_n16_r4",
           "to_value": 2,
-          "to_circuit_size": 9254,
-          "delta_gates": 3263,
-          "ratio": 1.5447,
+          "to_circuit_size": 4423,
+          "delta_gates": 2121,
+          "ratio": 1.9214,
           "held_fixed": {
             "n": 16,
             "r": 4
@@ -1989,12 +1989,12 @@
           "parameter": "k",
           "from_member": "scan_k1_n16_r8",
           "from_value": 1,
-          "from_circuit_size": 7038,
+          "from_circuit_size": 2663,
           "to_member": "scan_k2_n16_r8",
           "to_value": 2,
-          "to_circuit_size": 11261,
-          "delta_gates": 4223,
-          "ratio": 1.6,
+          "to_circuit_size": 4784,
+          "delta_gates": 2121,
+          "ratio": 1.7965,
           "held_fixed": {
             "n": 16,
             "r": 8
@@ -2004,12 +2004,12 @@
           "parameter": "k",
           "from_member": "scan_k1_n64_r4",
           "from_value": 1,
-          "from_circuit_size": 14923,
+          "from_circuit_size": 7806,
           "to_member": "scan_k2_n64_r4",
           "to_value": 2,
-          "to_circuit_size": 27054,
-          "delta_gates": 12131,
-          "ratio": 1.8129,
+          "to_circuit_size": 15431,
+          "delta_gates": 7625,
+          "ratio": 1.9768,
           "held_fixed": {
             "n": 64,
             "r": 4
@@ -2019,12 +2019,12 @@
           "parameter": "k",
           "from_member": "scan_k1_n64_r8",
           "from_value": 1,
-          "from_circuit_size": 18850,
+          "from_circuit_size": 8167,
           "to_member": "scan_k2_n64_r8",
           "to_value": 2,
-          "to_circuit_size": 34821,
-          "delta_gates": 15971,
-          "ratio": 1.8473,
+          "to_circuit_size": 15792,
+          "delta_gates": 7625,
+          "ratio": 1.9336,
           "held_fixed": {
             "n": 64,
             "r": 8
@@ -2034,12 +2034,12 @@
           "parameter": "n",
           "from_member": "scan_k1_n16_r4",
           "from_value": 16,
-          "from_circuit_size": 5991,
+          "from_circuit_size": 2302,
           "to_member": "scan_k1_n64_r4",
           "to_value": 64,
-          "to_circuit_size": 14923,
-          "delta_gates": 8932,
-          "ratio": 2.4909,
+          "to_circuit_size": 7806,
+          "delta_gates": 5504,
+          "ratio": 3.391,
           "held_fixed": {
             "k": 1,
             "r": 4
@@ -2049,12 +2049,12 @@
           "parameter": "n",
           "from_member": "scan_k1_n16_r8",
           "from_value": 16,
-          "from_circuit_size": 7038,
+          "from_circuit_size": 2663,
           "to_member": "scan_k1_n64_r8",
           "to_value": 64,
-          "to_circuit_size": 18850,
-          "delta_gates": 11812,
-          "ratio": 2.6783,
+          "to_circuit_size": 8167,
+          "delta_gates": 5504,
+          "ratio": 3.0668,
           "held_fixed": {
             "k": 1,
             "r": 8
@@ -2064,12 +2064,12 @@
           "parameter": "n",
           "from_member": "scan_k2_n16_r4",
           "from_value": 16,
-          "from_circuit_size": 9254,
+          "from_circuit_size": 4423,
           "to_member": "scan_k2_n64_r4",
           "to_value": 64,
-          "to_circuit_size": 27054,
-          "delta_gates": 17800,
-          "ratio": 2.9235,
+          "to_circuit_size": 15431,
+          "delta_gates": 11008,
+          "ratio": 3.4888,
           "held_fixed": {
             "k": 2,
             "r": 4
@@ -2079,12 +2079,12 @@
           "parameter": "n",
           "from_member": "scan_k2_n16_r8",
           "from_value": 16,
-          "from_circuit_size": 11261,
+          "from_circuit_size": 4784,
           "to_member": "scan_k2_n64_r8",
           "to_value": 64,
-          "to_circuit_size": 34821,
-          "delta_gates": 23560,
-          "ratio": 3.0922,
+          "to_circuit_size": 15792,
+          "delta_gates": 11008,
+          "ratio": 3.301,
           "held_fixed": {
             "k": 2,
             "r": 8
@@ -2094,12 +2094,12 @@
           "parameter": "r",
           "from_member": "scan_k1_n16_r4",
           "from_value": 4,
-          "from_circuit_size": 5991,
+          "from_circuit_size": 2302,
           "to_member": "scan_k1_n16_r8",
           "to_value": 8,
-          "to_circuit_size": 7038,
-          "delta_gates": 1047,
-          "ratio": 1.1748,
+          "to_circuit_size": 2663,
+          "delta_gates": 361,
+          "ratio": 1.1568,
           "held_fixed": {
             "k": 1,
             "n": 16
@@ -2109,12 +2109,12 @@
           "parameter": "r",
           "from_member": "scan_k1_n64_r4",
           "from_value": 4,
-          "from_circuit_size": 14923,
+          "from_circuit_size": 7806,
           "to_member": "scan_k1_n64_r8",
           "to_value": 8,
-          "to_circuit_size": 18850,
-          "delta_gates": 3927,
-          "ratio": 1.2632,
+          "to_circuit_size": 8167,
+          "delta_gates": 361,
+          "ratio": 1.0462,
           "held_fixed": {
             "k": 1,
             "n": 64
@@ -2124,12 +2124,12 @@
           "parameter": "r",
           "from_member": "scan_k2_n16_r4",
           "from_value": 4,
-          "from_circuit_size": 9254,
+          "from_circuit_size": 4423,
           "to_member": "scan_k2_n16_r8",
           "to_value": 8,
-          "to_circuit_size": 11261,
-          "delta_gates": 2007,
-          "ratio": 1.2169,
+          "to_circuit_size": 4784,
+          "delta_gates": 361,
+          "ratio": 1.0816,
           "held_fixed": {
             "k": 2,
             "n": 16
@@ -2139,12 +2139,12 @@
           "parameter": "r",
           "from_member": "scan_k2_n64_r4",
           "from_value": 4,
-          "from_circuit_size": 27054,
+          "from_circuit_size": 15431,
           "to_member": "scan_k2_n64_r8",
           "to_value": 8,
-          "to_circuit_size": 34821,
-          "delta_gates": 7767,
-          "ratio": 1.2871,
+          "to_circuit_size": 15792,
+          "delta_gates": 361,
+          "ratio": 1.0234,
           "held_fixed": {
             "k": 2,
             "n": 64
@@ -2167,7 +2167,7 @@
             "na": 16,
             "nb": 16
           },
-          "circuit_size": 7025
+          "circuit_size": 3684
         },
         {
           "member": "join_eq_na16_nb64",
@@ -2175,7 +2175,7 @@
             "na": 16,
             "nb": 64
           },
-          "circuit_size": 12885
+          "circuit_size": 8644
         },
         {
           "member": "join_eq_na64_nb16",
@@ -2183,7 +2183,7 @@
             "na": 64,
             "nb": 16
           },
-          "circuit_size": 12885
+          "circuit_size": 8644
         },
         {
           "member": "join_eq_na64_nb64",
@@ -2191,22 +2191,22 @@
             "na": 64,
             "nb": 64
           },
-          "circuit_size": 18681
+          "circuit_size": 13604
         }
       ],
-      "min_circuit_size": 7025,
-      "max_circuit_size": 18681,
+      "min_circuit_size": 3684,
+      "max_circuit_size": 13604,
       "scaling": [
         {
           "parameter": "na",
           "from_member": "join_eq_na16_nb16",
           "from_value": 16,
-          "from_circuit_size": 7025,
+          "from_circuit_size": 3684,
           "to_member": "join_eq_na64_nb16",
           "to_value": 64,
-          "to_circuit_size": 12885,
-          "delta_gates": 5860,
-          "ratio": 1.8342,
+          "to_circuit_size": 8644,
+          "delta_gates": 4960,
+          "ratio": 2.3464,
           "held_fixed": {
             "nb": 16
           }
@@ -2215,12 +2215,12 @@
           "parameter": "na",
           "from_member": "join_eq_na16_nb64",
           "from_value": 16,
-          "from_circuit_size": 12885,
+          "from_circuit_size": 8644,
           "to_member": "join_eq_na64_nb64",
           "to_value": 64,
-          "to_circuit_size": 18681,
-          "delta_gates": 5796,
-          "ratio": 1.4498,
+          "to_circuit_size": 13604,
+          "delta_gates": 4960,
+          "ratio": 1.5738,
           "held_fixed": {
             "nb": 64
           }
@@ -2229,12 +2229,12 @@
           "parameter": "nb",
           "from_member": "join_eq_na16_nb16",
           "from_value": 16,
-          "from_circuit_size": 7025,
+          "from_circuit_size": 3684,
           "to_member": "join_eq_na16_nb64",
           "to_value": 64,
-          "to_circuit_size": 12885,
-          "delta_gates": 5860,
-          "ratio": 1.8342,
+          "to_circuit_size": 8644,
+          "delta_gates": 4960,
+          "ratio": 2.3464,
           "held_fixed": {
             "na": 16
           }
@@ -2243,12 +2243,12 @@
           "parameter": "nb",
           "from_member": "join_eq_na64_nb16",
           "from_value": 16,
-          "from_circuit_size": 12885,
+          "from_circuit_size": 8644,
           "to_member": "join_eq_na64_nb64",
           "to_value": 64,
-          "to_circuit_size": 18681,
-          "delta_gates": 5796,
-          "ratio": 1.4498,
+          "to_circuit_size": 13604,
+          "delta_gates": 4960,
+          "ratio": 1.5738,
           "held_fixed": {
             "na": 64
           }
@@ -2272,7 +2272,7 @@
             "k": 1,
             "n": 16
           },
-          "circuit_size": 5156
+          "circuit_size": 2029
         },
         {
           "member": "path_reach_d4_k1_n16",
@@ -2281,7 +2281,7 @@
             "k": 1,
             "n": 16
           },
-          "circuit_size": 5497
+          "circuit_size": 2254
         },
         {
           "member": "path_reach_d4_k2_n16",
@@ -2290,7 +2290,7 @@
             "k": 2,
             "n": 16
           },
-          "circuit_size": 8322
+          "circuit_size": 4385
         },
         {
           "member": "path_reach_d8_k1_n16",
@@ -2299,22 +2299,22 @@
             "k": 1,
             "n": 16
           },
-          "circuit_size": 6180
+          "circuit_size": 2703
         }
       ],
-      "min_circuit_size": 5156,
-      "max_circuit_size": 8322,
+      "min_circuit_size": 2029,
+      "max_circuit_size": 4385,
       "scaling": [
         {
           "parameter": "d",
           "from_member": "path_reach_d2_k1_n16",
           "from_value": 2,
-          "from_circuit_size": 5156,
+          "from_circuit_size": 2029,
           "to_member": "path_reach_d4_k1_n16",
           "to_value": 4,
-          "to_circuit_size": 5497,
-          "delta_gates": 341,
-          "ratio": 1.0661,
+          "to_circuit_size": 2254,
+          "delta_gates": 225,
+          "ratio": 1.1109,
           "held_fixed": {
             "k": 1,
             "n": 16
@@ -2324,12 +2324,12 @@
           "parameter": "d",
           "from_member": "path_reach_d2_k1_n16",
           "from_value": 2,
-          "from_circuit_size": 5156,
+          "from_circuit_size": 2029,
           "to_member": "path_reach_d8_k1_n16",
           "to_value": 8,
-          "to_circuit_size": 6180,
-          "delta_gates": 1024,
-          "ratio": 1.1986,
+          "to_circuit_size": 2703,
+          "delta_gates": 674,
+          "ratio": 1.3322,
           "held_fixed": {
             "k": 1,
             "n": 16
@@ -2339,12 +2339,12 @@
           "parameter": "d",
           "from_member": "path_reach_d4_k1_n16",
           "from_value": 4,
-          "from_circuit_size": 5497,
+          "from_circuit_size": 2254,
           "to_member": "path_reach_d8_k1_n16",
           "to_value": 8,
-          "to_circuit_size": 6180,
-          "delta_gates": 683,
-          "ratio": 1.1242,
+          "to_circuit_size": 2703,
+          "delta_gates": 449,
+          "ratio": 1.1992,
           "held_fixed": {
             "k": 1,
             "n": 16
@@ -2354,12 +2354,12 @@
           "parameter": "k",
           "from_member": "path_reach_d4_k1_n16",
           "from_value": 1,
-          "from_circuit_size": 5497,
+          "from_circuit_size": 2254,
           "to_member": "path_reach_d4_k2_n16",
           "to_value": 2,
-          "to_circuit_size": 8322,
-          "delta_gates": 2825,
-          "ratio": 1.5139,
+          "to_circuit_size": 4385,
+          "delta_gates": 2131,
+          "ratio": 1.9454,
           "held_fixed": {
             "d": 4,
             "n": 16

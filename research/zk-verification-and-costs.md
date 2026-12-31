@@ -125,20 +125,21 @@ What drives the count of the operators this record covers:
 
 | Member | What drives the count |
 | --- | --- |
-| `scan_k*_n*_r*` | Commitment recomputation and the completeness double loop. `scan_k2_n64_r8` is the largest V1 scan |
+| `scan_k*_n*_r*` | Commitment recomputation: one hash for each triple the graph has room for. Completeness is one check for each triple, which names the row that holds it, so rows are cheap. `scan_k2_n64_r8` is the largest V1 scan |
 | `hidden_issuer_d*` | In-circuit signature verification: one run of doublings that `s*G` and `e*pk` share, with a small table for each. The prime order of `pk` is shown by naming an eighth of it, which costs three doublings |
-| `join_eq_na*_nb*` | Recomputing both commitments, so `na16_nb64` and `na64_nb16` are equal |
+| `join_eq_na*_nb*` | Recomputing both commitments, so `na16_nb64` and `na64_nb16` are equal. A row of the join is found among the leaves by its hash |
 | `filter_int_d*`, `filter_f64_d*`, `filter_signed_int_d*`, `filter_decimal_i3_f2` | The BLAKE3 hash of the canonical token, which fits one 64-byte block. All of them tie |
 | `filter_f64` (raw) | No string hash and no binding to a committed term. A building block, not composable |
 | `filter_value_dl_*` | Two Poseidon2 permutations instead of the token hash. The price is trust: the issuer must commit to a value that matches the literal's text |
 | `holder_pok`, `holder_set_d*` | One multiplication of the base point, from constant tables without a doubling; the set members add a Merkle fold |
-| `path_reach_d*_k*_n*` | One commitment recomputation for each committed graph, plus the path steps |
+| `path_reach_d*_k*_n*` | One commitment recomputation for each committed graph, plus one hash for each step, which is looked for among the leaves |
 | `revoke_unset_d10` | A depth-10 Merkle path only. The smallest member |
 
 The `result_v*` members prove a whole query result in one circuit and are the largest in
 the snapshot. This record does not analyze them.
 
-Scaling: scan members scale ~linearly in `k*n`, with `r` adding a row-soundness pass.
+Scaling: scan members scale ~linearly in `k*n`, and `r` hardly matters. Before 2026-12-31
+completeness compared every triple with every row, which made it a product of `k*n` and `r`.
 Every token-bound filter member ties because the cost driver is the single-block BLAKE3
 hash of the canonical N-Triples token, which is identical regardless of the operand's
 sign, fractional part, or digit count. These filters are therefore **flat in `D`** (the
@@ -150,9 +151,9 @@ multiplication, not hashing.
 
 These are the hotspots among the per-property operators in the table above.
 
-1. **Scan is the heavy end**: the per-graph Poseidon2 commitment recompute plus the
-   completeness double-loop dominate.
-2. **In-circuit signature verification is no longer one of them** (`hidden_issuer_d*`).
+1. **Hashing decides**: a scan, a join and a path compute the Poseidon2 commitment of each
+   graph again, and the filters below hash the text of a number with BLAKE3.
+2. **In-circuit signature verification is no longer a hotspot** (`hidden_issuer_d*`).
    The curve arithmetic is still written in explicit Field constraints (the
    `embedded_curve_*` blackboxes are Grumpkin — the wrong curve). It used to take four
    ~251-bit twisted-Edwards scalar multiplications, one after the other: `s*G` and `e*pk`
@@ -169,8 +170,8 @@ These are the hotspots among the per-property operators in the table above.
 
 ### Proving time (indicative, Node / native, non-canonical)
 
-Prove time tracks gate count: scan members slowest, filter members fastest. From the
-full-family cost curve (`bench/zk-compose/family_cost_curve.json`, darwin/aarch64,
+Prove time tracks gate count. These times are older than the smaller scan, join, path and
+signature circuits of 2026-12-31. From the full-family cost curve (`bench/zk-compose/family_cost_curve.json`, darwin/aarch64,
 t8): `scan_k2_n64_r8 ~1.828 s`, `scan_k2_n16_r8 ~1.061 s`,
 `filter_int_d{1,2,4} ~1.05–1.07 s`, `filter_f64 (raw) ~0.777 s` (fastest),
 `scan_k1_n16_r4 ~0.902 s`.

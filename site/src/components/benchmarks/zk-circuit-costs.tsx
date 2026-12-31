@@ -146,11 +146,13 @@ export function ZkCircuitCostBreakdown() {
         <p className="mb-1.5 font-medium">Hotspots</p>
         <ul className="space-y-1 text-muted-foreground">
           <li>
-            <strong className="text-foreground">Scan is the heavy end</strong> —{" "}
+            <strong className="text-foreground">Hashing decides</strong> —{" "}
             <code className="font-mono">{ZK_HEAVIEST.member}</code> is the heaviest in this
             table at{" "}
-            <span className="tabular">{ZK_HEAVIEST.gate_count.toLocaleString()}</span> gates
-            (per-graph Poseidon2 commitment recompute + the completeness double-loop).
+            <span className="tabular">{ZK_HEAVIEST.gate_count.toLocaleString()}</span> gates.
+            The filters hash the text of a number with BLAKE3. A scan, a join and a path
+            compute the commitment of each graph again, with one Poseidon2 hash for each
+            triple that it has room for.
           </li>
           {ZK_ISSUER_MEMBER && (
             <li>

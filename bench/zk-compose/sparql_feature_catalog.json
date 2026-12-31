@@ -18,15 +18,10 @@
     "partial": 6,
     "gaps": 7,
     "high_gate_flagged": [
-      "Q01_bgp_single_pattern",
-      "Q02_bgp_multi_pattern",
       "Q03_filter_integer_ge",
       "Q04_filter_signed_integer_ge",
       "Q05_filter_decimal_le",
-      "Q06_filter_double_gt",
-      "Q12_join_shared_var_hidden",
-      "Q13_path_sequence",
-      "Q14_path_inverse"
+      "Q06_filter_double_gt"
     ]
   },
   "queries": {
@@ -39,18 +34,18 @@
         "scan_k1_n64_r4",
         "scan_k1_n64_r8"
       ],
-      "circuit_size": 18850,
+      "circuit_size": 8167,
       "status": "covered",
-      "flag": "HIGH_GATE_lattice",
+      "flag": null,
       "circuit_size_per_member": {
-        "scan_k1_n16_r4": 5991,
-        "scan_k1_n16_r8": 7038,
-        "scan_k1_n64_r4": 14923,
-        "scan_k1_n64_r8": 18850
+        "scan_k1_n16_r4": 2302,
+        "scan_k1_n16_r8": 2663,
+        "scan_k1_n64_r4": 7806,
+        "scan_k1_n64_r8": 8167
       },
       "circuit_size_range": [
-        5991,
-        18850
+        2302,
+        8167
       ],
       "note": "Maps to the disclosed-row scan family over the (n,r) lattice (k=1, one graph)."
     },
@@ -63,18 +58,18 @@
         "scan_k2_n64_r4",
         "scan_k2_n64_r8"
       ],
-      "circuit_size": 34821,
+      "circuit_size": 15792,
       "status": "covered",
-      "flag": "HIGH_GATE_lattice",
+      "flag": null,
       "circuit_size_per_member": {
-        "scan_k2_n16_r4": 9254,
-        "scan_k2_n16_r8": 11261,
-        "scan_k2_n64_r4": 27054,
-        "scan_k2_n64_r8": 34821
+        "scan_k2_n16_r4": 4423,
+        "scan_k2_n16_r8": 4784,
+        "scan_k2_n64_r4": 15431,
+        "scan_k2_n64_r8": 15792
       },
       "circuit_size_range": [
-        9254,
-        34821
+        4423,
+        15792
       ],
       "note": "Multiple shared-subject patterns map to the k=2 scan lattice (k = committed-graph / pattern width)."
     },
@@ -228,18 +223,18 @@
         "join_eq_na64_nb16",
         "join_eq_na64_nb64"
       ],
-      "circuit_size": 18681,
+      "circuit_size": 13604,
       "status": "covered",
-      "flag": "HIGH_GATE_lattice",
+      "flag": null,
       "circuit_size_per_member": {
-        "join_eq_na16_nb16": 7025,
-        "join_eq_na16_nb64": 12885,
-        "join_eq_na64_nb16": 12885,
-        "join_eq_na64_nb64": 18681
+        "join_eq_na16_nb16": 3684,
+        "join_eq_na16_nb64": 8644,
+        "join_eq_na64_nb16": 8644,
+        "join_eq_na64_nb64": 13604
       },
       "circuit_size_range": [
-        7025,
-        18681
+        3684,
+        13604
       ],
       "note": "Hidden equi-join over the (na,nb) bucket lattice."
     },
@@ -252,18 +247,18 @@
         "scan_k2_n64_r4",
         "scan_k2_n64_r8"
       ],
-      "circuit_size": 34821,
+      "circuit_size": 15792,
       "status": "covered",
-      "flag": "HIGH_GATE_lattice",
+      "flag": null,
       "circuit_size_per_member": {
-        "scan_k2_n16_r4": 9254,
-        "scan_k2_n16_r8": 11261,
-        "scan_k2_n64_r4": 27054,
-        "scan_k2_n64_r8": 34821
+        "scan_k2_n16_r4": 4423,
+        "scan_k2_n16_r8": 4784,
+        "scan_k2_n64_r4": 15431,
+        "scan_k2_n64_r8": 15792
       },
       "circuit_size_range": [
-        9254,
-        34821
+        4423,
+        15792
       ],
       "note": "Path syntax now ACCEPTED by the fragment gate (rewritten to a fresh-intermediate BGP \u2014 the SPARQL 1.1 translation, design \u00a74); the desugared multi-pattern BGP maps to the k=2 scan lattice. (Pre-extension this row was 'covered' only because the desugared form compiled while the path syntax was still rejected \u2014 \u00a71 drift, now resolved.)"
     },
@@ -276,18 +271,18 @@
         "scan_k1_n64_r4",
         "scan_k1_n64_r8"
       ],
-      "circuit_size": 18850,
+      "circuit_size": 8167,
       "status": "covered",
-      "flag": "HIGH_GATE_lattice",
+      "flag": null,
       "circuit_size_per_member": {
-        "scan_k1_n16_r4": 5991,
-        "scan_k1_n16_r8": 7038,
-        "scan_k1_n64_r4": 14923,
-        "scan_k1_n64_r8": 18850
+        "scan_k1_n16_r4": 2302,
+        "scan_k1_n16_r8": 2663,
+        "scan_k1_n64_r4": 7806,
+        "scan_k1_n64_r8": 8167
       },
       "circuit_size_range": [
-        5991,
-        18850
+        2302,
+        8167
       ],
       "note": "Path syntax now ACCEPTED by the fragment gate (endpoint swap, design \u00a74); maps to the k=1 scan family (no extra cost over a forward pattern). (Pre-extension this row was 'covered' only because the desugared form compiled while the path syntax was still rejected \u2014 \u00a71 drift, now resolved.)"
     },
@@ -319,19 +314,19 @@
         "path_reach_d4_k2_n16",
         "path_reach_d8_k1_n16"
       ],
-      "circuit_size": 8322,
+      "circuit_size": 4385,
       "status": "partial (BOUNDED in-circuit statement \u2014 the bound is a PUBLIC input; longer witnesses and completeness are NOT proved)",
       "flag": "BOUNDED_DEPTH_EXISTENCE_ONLY",
       "bounded": true,
       "circuit_size_per_member": {
-        "path_reach_d2_k1_n16": 5156,
-        "path_reach_d4_k1_n16": 5497,
-        "path_reach_d4_k2_n16": 8322,
-        "path_reach_d8_k1_n16": 6180
+        "path_reach_d2_k1_n16": 2029,
+        "path_reach_d4_k1_n16": 2254,
+        "path_reach_d4_k2_n16": 4385,
+        "path_reach_d8_k1_n16": 2703
       },
       "circuit_size_range": [
-        5156,
-        8322
+        2029,
+        4385
       ],
       "reduction_target": "UNBOUNDED closure stays OUT (not circuit-realizable); reaching further is a compile-time lattice extension (larger d / n), and each d is a DISTINCT verification key by design so the bound cannot be silently widened",
       "note": "ACCEPTED by the fragment gate and mapped to the bounded path_reach family (sq-3kd2g.2 #1591 / sq-3kd2g.6; opt-in `extended-fragment`). The member proves EXACTLY: there exists a chain of committed triples (t_1..t_l) with 1<=l<=D, each a member of a committed graph in the disclosed attribution set with predicate p, chained object-to-subject, connecting the endpoints \u2014 where D is a PUBLIC input (`depth_bound`, constant-constrained to the member's compiled d) and unused steps are constrained pass-throughs. EXISTENCE ONLY and MONOTONE: it never asserts that no longer path exists nor that the reachable set is complete, so eval_D is a SUBSET of eval and failing to prove at depth D proves NOTHING. Compiled lattice today: (d,k,n) in {(2,1,16),(4,1,16),(4,2,16),(8,1,16)}, EXACT-match dispatch (no wrong-bucket fallback). Reported as `partial`, not `covered`, because the proved statement is strictly weaker than SPARQL `p+` \u2014 the `bounded` honesty flag marks that explicitly. Padding soundness is forge-tested but NOT externally audited (sq-qhy4)."
@@ -345,19 +340,19 @@
         "path_reach_d4_k2_n16",
         "path_reach_d8_k1_n16"
       ],
-      "circuit_size": 8322,
+      "circuit_size": 4385,
       "status": "partial (BOUNDED in-circuit statement \u2014 the bound is a PUBLIC input; longer witnesses and completeness are NOT proved)",
       "flag": "BOUNDED_DEPTH_EXISTENCE_ONLY",
       "bounded": true,
       "circuit_size_per_member": {
-        "path_reach_d2_k1_n16": 5156,
-        "path_reach_d4_k1_n16": 5497,
-        "path_reach_d4_k2_n16": 8322,
-        "path_reach_d8_k1_n16": 6180
+        "path_reach_d2_k1_n16": 2029,
+        "path_reach_d4_k1_n16": 2254,
+        "path_reach_d4_k2_n16": 4385,
+        "path_reach_d8_k1_n16": 2703
       },
       "circuit_size_range": [
-        5156,
-        8322
+        2029,
+        4385
       ],
       "reduction_target": "as Q17 \u2014 the unbounded closure stays OUT; only the compiled (d,k,n) lattice grows",
       "note": "ACCEPTED by the fragment gate; the SAME path_reach members as Q17 \u2014 the closure is a PUBLIC input (`allow_zero` = true), not a separate member, and the verifier rejects a proof whose allow_zero disagrees with the closure re-derived from the query. Adds the zero-length case (0<=l<=D): it holds when the endpoints are the same term AND that term OCCURS in the committed union, so the circuit requires an occurrence witness rather than bare equality (research/zksparql-fragment-extension.md \u00a74 req 5). Same bounded EXISTENCE-ONLY statement, same public depth bound, same `bounded` honesty flag and same not-externally-audited caveat (sq-qhy4) as Q17."
