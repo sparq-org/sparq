@@ -233,7 +233,7 @@ export default function DeployPage() {
         </div>
 
         <div className="flex flex-wrap items-center gap-4">
-          <Button variant="outline" asChild>
+          <Button variant="outline" asChild wrap>
             <a
               href={DEMO_ENVIRONMENT.manifestsHref}
               target="_blank"
