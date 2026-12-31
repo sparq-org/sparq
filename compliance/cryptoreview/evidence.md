@@ -230,13 +230,23 @@ docs — these crates have no README). `SECURITY.md` was **not** edited (governa
 
 ## CR-16 — Residual privacy gaps tracked
 
-From `research/zk-verifier-reaudit.md` NEW-1/NEW-2, all on the books as beads:
-- `sq-hyhj` — in-circuit salt binding + remaining revocation-disclosure privacy residuals.
-- `sq-93h` — per-graph salt disclosed in the clear on the hidden-only attestation path
-  (cross-presentation linkability assessment).
-- `sq-i1dt` — `bind_holder_pok` hidden-key gate / credential-bound HolderPop (today a trusted
-  holder A could present trusted holder B's credential — narrows "who may present at all," not
-  "whose credential").
+From `research/zk-verifier-reaudit.md` NEW-1/NEW-2, all on the books as beads. Open:
+- `sq-hyhj` — in-circuit salt binding.
+- `sq-6qe` — status-list IRI + version disclosed on the clear-index and committed-index
+  revocation paths. The opt-in fully-hidden path (`sq-kndw`) discloses neither.
+
+Assessed, disclosure accepted:
+- `sq-93h` — per-graph salt disclosed in the clear on the hidden-only attestation path.
+  Verdict NO-BUILD ([record](../../research/zk-hidden-path-salt-disclosure.md)): under the
+  record's issuance assumption the salt links nothing that the clear commitment `C(G)` does
+  not already link, so hiding the salt alone is not the remedy. The salt is still disclosed.
+
+Closed since the re-audit:
+- `sq-z8s7`, `sq-c2ql`, `sq-i1dt`, `sq-42e3` — credential-bound `HolderPop`. The test file
+  `crates/sparq-zk-compose/tests/holder_pop_forge.rs` pins that trusted holder A is refused
+  with trusted holder B's credential (`HolderKeyMismatch`). A credential issued without a
+  holder binding stays a bearer credential under the default policy
+  (`HolderBindingPolicy::require_binding()` refuses it).
 
 These are **privacy/binding** residuals, **not** soundness breaks (a revoked/forged credential
 still fails; an untrusted holder still fails). They are recorded as CR-G6, not as a soundness
