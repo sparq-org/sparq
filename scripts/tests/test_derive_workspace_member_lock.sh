@@ -206,4 +206,31 @@ if (deps.includes("typescript")) fail("a dev-only dep (typescript) leaked into t
 console.log("PASS: runtime (--omit=dev) closure contains the real runtime deps; no dev-link leak");
 NODE
 
+mkdir -p "$TMP/space here/scripts"
+cp "$DERIVE" "$TMP/space here/scripts/"
+cp "$PROJ/package-lock.json" "$TMP/space here/"
+node "$TMP/space here/scripts/derive-workspace-member-lock.mjs" mbr "$TMP/space lock.json"
+cmp "$OUT_LOCK" "$TMP/space lock.json"
+
+# The member needs its own helper. The hoisted codec needs the root version.
+node - "$PROJ/package-lock.json" <<'NODE'
+const fs = require("fs");
+const lock = JSON.parse(fs.readFileSync(process.argv[2]));
+const p = lock.packages;
+p.mbr.dependencies.helper = "^1.0.0";
+p["mbr/node_modules/helper"] = p["node_modules/codec/node_modules/helper"];
+delete p["node_modules/codec/node_modules/helper"];
+p["node_modules/codec"].dependencies.helper = "^2.0.0";
+fs.writeFileSync(process.argv[2], JSON.stringify(lock));
+NODE
+node "$PROJ/scripts/derive-workspace-member-lock.mjs" mbr "$OUT_LOCK"
+node - "$OUT_LOCK" <<'NODE'
+const p = require(process.argv[2]).packages;
+if (p["node_modules/helper"]?.version !== "1.2.0" ||
+    p["node_modules/codec/node_modules/helper"]?.version !== "2.0.0") {
+  console.error("FAIL: the member's helper displaced the codec's helper");
+  process.exit(1);
+}
+NODE
+
 echo "All derive-workspace-member-lock workspace-link self-tests passed."

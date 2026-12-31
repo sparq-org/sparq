@@ -87,6 +87,13 @@ run_case "non-zero mdbook exit propagates through tee" fail STUB_EXIT=1
 # 4. A build that renders nothing must fail (publishing an empty /guide/ is worse than red CI).
 run_case "missing rendered index.html fails" fail STUB_RENDER=0
 
+mkdir -p "$BOOK/book"
+echo stale > "$BOOK/book/index.html"
+if env PATH="$TMP/bin:$PATH" STUB_RENDER=0 bash "$SCRIPT" "$BOOK" >"$TMP/out.log" 2>&1; then
+  echo "  FAIL stale index passed"
+  failures=$((failures + 1))
+fi
+
 # 5. A missing book.toml is a clear error, not a silent success.
 rc=0
 env PATH="${TMP}/bin:${PATH}" bash "$SCRIPT" "${TMP}/not-a-book" >/dev/null 2>&1 || rc=$?
@@ -99,8 +106,8 @@ fi
 
 # 6. No mdbook on PATH → 127 with an actionable message, never a silent pass.
 rc=0
-env PATH="/nonexistent" bash "$SCRIPT" "$BOOK" >/dev/null 2>&1 || rc=$?
-if [ "$rc" -eq 127 ]; then
+env PATH="/nonexistent" "$BASH" "$SCRIPT" "$BOOK" >"${TMP}/absent" 2>&1 || rc=$?
+if [ "$rc" -eq 127 ] && grep -q "'mdbook' not found" "${TMP}/absent"; then
   echo "  [PASS] absent mdbook exits 127"
 else
   echo "  [FAIL] absent mdbook: got rc=${rc}, want 127"

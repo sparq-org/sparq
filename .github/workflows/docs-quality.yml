@@ -409,6 +409,15 @@ jobs:
           shellcheck scripts/tests/test_reason_dl_same_box_keys.sh
           bash scripts/tests/test_reason_dl_same_box_keys.sh
           python3 scripts/tests/test_release_container_multiarch.py
+          python3 scripts/tests/test_bd_session_context.py
+          python3 scripts/tests/test_fedclient_boundary_guard.py
+          python3 scripts/tests/test_introspect_wasm_size.py
+          python3 scripts/tests/test_jscpd_summary.py
+          python3 scripts/tests/test_shuttle_generate_harvest.py
+          python3 scripts/tests/test_sparq_launch.py
+          bash scripts/bead-close-on-merge.sh --dry-run-self-test
+          bash scripts/push-frontier.sh --dry-run-self-test
+          bash scripts/refill-candidates.sh --dry-run-self-test
           python3 scripts/check-sticky-failure-exits.py --self-test
           python3 scripts/check-sticky-failure-exits.py
 

@@ -7,7 +7,7 @@
 // Usage: site-preview-manifest.mjs <out-file> <pr-number> <head-sha> < changed-paths.txt
 //   changed-paths.txt: one repo-relative path per line (the PR's changed files).
 import { readFileSync, writeFileSync } from "node:fs";
-import { basename, dirname, join, resolve } from "node:path";
+import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
 const SITE = resolve(dirname(fileURLToPath(import.meta.url)), "..", "site");
@@ -20,7 +20,8 @@ if (!outFile || !/^\d+$/.test(pr ?? "") || !/^[0-9a-f]{40}$/.test(sha ?? "")) {
 // The registries declare `slug:` before `source:` on single-line string fields (the same
 // shape site/scripts/build-specs.mjs parses), so pair them in declaration order.
 function registry(file) {
-  const src = readFileSync(join(SITE, "src", "data", file), "utf8");
+  const src = readFileSync(join(SITE, "src", "data", file), "utf8")
+    .replace(/"(?:\\.|[^"\\])*"|\/\/[^\n]*|\/\*[\s\S]*?\*\//g, (s) => s.startsWith("/") ? " " : s);
   const field = (name) => [...src.matchAll(new RegExp(`\\b${name}:\\s*"([^"]*)"`, "g"))].map((m) => m[1]);
   const slugs = field("slug");
   const sources = field("source");
@@ -33,8 +34,9 @@ function touched(dir, file) {
   const bySource = registry(file);
   const slugs = new Set();
   for (const p of changed) {
-    if (dirname(p) !== `site/${dir}` || !p.endsWith(".typ")) continue;
-    const slug = bySource.get(basename(p));
+    const prefix = `site/${dir}/`;
+    if (!p.startsWith(prefix) || !p.endsWith(".typ")) continue;
+    const slug = bySource.get(p.slice(prefix.length));
     if (slug) slugs.add(slug);
   }
   return [...slugs].sort();

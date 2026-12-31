@@ -94,7 +94,8 @@ RIF_SHA256="421e80f2e2671e4ee95bf0f9c424d0fd83955f5cecf67fb9104422eeb9f3887a"
 RIF_DEST="$ROOT/tests/w3c/rif-core"
 RIF_STAMP="$RIF_DEST/.Core_v1.22.sha256"
 
-if [ -f "$RIF_STAMP" ] && [ "$(cat "$RIF_STAMP")" = "$RIF_SHA256" ]; then
+if [ -f "$RIF_STAMP" ] && [ "$(cat "$RIF_STAMP")" = "$RIF_SHA256" ] &&
+        compgen -G "$RIF_DEST/Core_v1.22/Approved/*/*/*.rif" >/dev/null; then
     echo "RIF WG Core test cases already present (sha256 ok) — nothing to do."
 else
     mkdir -p "$RIF_DEST"
@@ -122,10 +123,16 @@ else
         exit 1
     fi
     # Extract the Approved/ tree next to the stamp; the runner reads it directly.
-    ( cd "$RIF_DEST" \
-        && rm -rf Core_v1.22 \
-        && unzip -q -o Core_v1.22.zip.tmp \
-        && rm -f Core_v1.22.zip.tmp )
+    rm -f "$RIF_STAMP"
+    stage="$(mktemp -d "$RIF_DEST/extract.XXXXXX")"
+    trap 'rm -rf "$stage"; rm -f "$RIF_DEST/Core_v1.22.zip.tmp"' EXIT
+    ( cd "$stage" && unzip -q -o "$RIF_DEST/Core_v1.22.zip.tmp" )
+    if ! compgen -G "$stage/Core_v1.22/Approved/*/*/*.rif" >/dev/null; then
+        echo "ERROR: missing approved RIF cases in Core_v1.22.zip." >&2
+        exit 1
+    fi
+    rm -rf "$RIF_DEST/Core_v1.22"
+    mv "$stage/Core_v1.22" "$RIF_DEST/"
     echo "$RIF_SHA256" > "$RIF_STAMP"
     echo "RIF WG Core test cases pinned (Core_v1.22, sha256 ok)."
 fi

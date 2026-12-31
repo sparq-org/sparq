@@ -34,6 +34,7 @@
 // the RUNTIME (`--omit=dev`) set when the link is a devDependency of the member.
 import fs from "node:fs";
 import path from "node:path";
+import { fileURLToPath } from "node:url";
 
 const [, , memberDir, outPath] = process.argv;
 if (!memberDir || !outPath) {
@@ -41,7 +42,7 @@ if (!memberDir || !outPath) {
   process.exit(2);
 }
 
-const repoRoot = path.resolve(path.dirname(new URL(import.meta.url).pathname), "..");
+const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const rootLockPath = path.join(repoRoot, "package-lock.json");
 if (!fs.existsSync(rootLockPath)) {
   console.error(`ERROR: root lockfile not found at ${rootLockPath}`);
@@ -82,11 +83,11 @@ const resolveKey = (name) => {
 // reconstruct a LINK TARGET's own (possibly version-conflicting, hence NESTED) closure at the
 // exact keys npm pins it under in the root lock — so the materialized node stays valid and the
 // target's `typescript@5.9.3` does NOT collide with a top-level `typescript@6`.
-const resolveFrom = (fromKey, name) => {
+const resolveFrom = (fromKey, name, packages = root.packages) => {
   let base = fromKey;
   for (;;) {
     const k = `${base ? `${base}/` : ""}node_modules/${name}`;
-    if (root.packages[k]) return { key: k, node: root.packages[k] };
+    if (packages[k]) return { key: k, node: packages[k] };
     if (base === "") break;
     const i = base.lastIndexOf("/node_modules/");
     if (i < 0) {
@@ -182,6 +183,13 @@ while (queue.length) {
     outKey = `${outFrom}${r.key.slice(from.length)}`;
   } else if (r.key.startsWith(`${memberKey}/node_modules/`)) {
     outKey = r.key.slice(memberKey.length + 1);
+  }
+  // A member-local version now occupies the root slot of a hoisted dependency.
+  // Keep the other version under its requesting package.
+  if (!direct && outKey === `node_modules/${name}` &&
+      seenKeys.has(outKey) && out.packages[outKey] !== r.node) {
+    if (resolveFrom(outFrom, name, out.packages)?.node === r.node) continue;
+    outKey = `${outFrom}/node_modules/${name}`;
   }
   if (seenKeys.has(outKey)) continue;
   out.packages[outKey] = r.node;

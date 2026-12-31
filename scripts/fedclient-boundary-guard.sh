@@ -40,7 +40,8 @@ FORBIDDEN_DEPENDENTS=(sparq-core sparq-engine)
 # which does not include sparq-fedclient, so the inverted tree would be empty.
 err_file="$(mktemp)"
 trap 'rm -f "$err_file"' EXIT
-tree="$(cargo tree --workspace -i "$CLIENT" --all-features -e no-dev 2>"$err_file" || true)"
+rc=0
+tree="$(cargo tree --workspace -i "$CLIENT" --all-features -e no-dev 2>"$err_file")" || rc=$?
 stderr="$(cat "$err_file")"
 
 # A `cyclic package dependency` involving a forbidden dependent IS a boundary violation.
@@ -61,9 +62,8 @@ must point ONE WAY into the engine)."
   exit 1
 fi
 
-if [ -z "$tree" ]; then
-  echo "::error::fedclient-boundary-guard: \`cargo tree -i ${CLIENT}\` produced no output \
-and no recognised error — is ${CLIENT} a registered workspace member?"
+if [ "$rc" -ne 0 ] || ! grep -qE "^${CLIENT}( |$)" <<< "$tree"; then
+  echo "::error::fedclient-boundary-guard: cargo tree failed or returned no tree for ${CLIENT} (exit $rc)."
   head -8 <<< "$stderr"
   exit 1
 fi
@@ -73,11 +73,11 @@ for crate in "${FORBIDDEN_DEPENDENTS[@]}"; do
   # Match a tree line whose package name is exactly $crate (followed by a space+version
   # or end-of-line), ignoring the leading tree-drawing glyphs — same matcher style as
   # wasm-deps-guard.sh.
-  if grep -qE "[^[:alnum:]_-]${crate}( v[0-9]| |\$)" <<< "$tree"; then
+  if grep -qE "^[^[:alnum:]_]*${crate}( |\$)" <<< "$tree"; then
     echo "::error::BOUNDARY VIOLATION: '${crate}' depends on '${CLIENT}' — the lean core \
 must NEVER depend on the federation client (the dependency arrow points ONE WAY into the \
 engine)."
-    grep -m3 -E "[^[:alnum:]_-]${crate}( v[0-9]| |\$)" <<< "$tree"
+    grep -m3 -E "^[^[:alnum:]_]*${crate}( |\$)" <<< "$tree"
     fail=1
   fi
 done

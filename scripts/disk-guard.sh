@@ -146,9 +146,16 @@ self_test() {
 main_target_build_busy() {
   local main="${1%/}"
   command -v pgrep >/dev/null 2>&1 || return 0   # cannot tell ⇒ assume busy ⇒ keep
-  # Any cargo/rustc/rustdoc process at all, whose command line references the main path.
-  if pgrep -af 'cargo|rustc|rustdoc' 2>/dev/null | grep -F -- "$main" >/dev/null; then
-    return 0   # busy
+  local builds pid args cwd requested="$main"
+  if ! main="$(cd "$main" 2>/dev/null && pwd -P)"; then return 0; fi
+  if builds="$(pgrep -af 'cargo|rustc|rustdoc' 2>/dev/null)"; then
+    while read -r pid args; do
+      case "$args" in *"$main"*|*"$requested"*) return 0 ;; esac
+      cwd="$(readlink "/proc/$pid/cwd" 2>/dev/null)" || return 0
+      case "$cwd/" in "$main"/*) return 0 ;; esac
+    done <<< "$builds"
+  else
+    [ "$?" -eq 1 ] || return 0   # Only status 1 means no matches.
   fi
   return 1     # idle
 }

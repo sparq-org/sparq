@@ -156,6 +156,19 @@ self_test() {
   got="$(wt_contention_branch 'sq-squash-merged' 0)"
   _check "pushed/squash-merged branch NOT contention" "$got" ""
 
+  # shellcheck disable=SC2317,SC2329  # called through exported functions
+  got="$(
+    bd() {
+      [[ " $* " == *" --limit 0 "* ]] || return 1
+      echo '[{"id":"sq-a","title":"[two words] docs"}]'
+    }
+    gh() { :; }
+    git() { :; }
+    export -f bd gh git
+    bash "${BASH_SOURCE[0]}" | awk '/^    sq-a  P[?]  \[two words\] docs$/ {print $1}'
+  )" || got=failed
+  _check "all ready rows including multiword tags" "$got" "sq-a"
+
   echo
   if [ "$fails" -eq 0 ]; then log "self-test PASSED"; return 0; fi
   die "self-test FAILED ($fails check(s))"
@@ -227,7 +240,7 @@ is_contended() {
 }
 
 # --- 2. read bd ready and group by inferred surface ------------------------------------
-READY_JSON="$(bd ready --json 2>/dev/null)" || die "bd ready --json failed"
+READY_JSON="$(bd ready --json --limit 0 2>/dev/null)" || die "bd ready --json failed"
 
 # Emit "surface<TAB>id<TAB>P<priority><TAB>title" lines via python (robust JSON parse).
 ROWS="$(printf '%s' "$READY_JSON" | python3 -c '
@@ -236,7 +249,7 @@ data=json.load(sys.stdin)
 for it in data:
     print("\t".join([
         it.get("id",""),
-        str(it.get("priority","")),
+        str(it.get("priority", "?")),
         (it.get("title","") or "").replace("\t"," ").replace("\n"," "),
     ]))
 ' 2>/dev/null)" || die "could not parse bd ready --json"
@@ -263,7 +276,7 @@ echo
 
 # List free (uncontended) surfaces first — those are the safest refill targets.
 for pass in free contended; do
-  for surface in $(printf '%s\n' "${!GROUP[@]}" | sort); do
+  while IFS= read -r surface; do
     if is_contended "$surface"; then state="contended"; else state="free"; fi
     [ "$state" = "$pass" ] || continue
     if [ "$state" = "contended" ]; then
@@ -274,7 +287,7 @@ for pass in free contended; do
     fi
     printf '%s' "${GROUP[$surface]}"
     echo
-  done
+  done < <(printf '%s\n' "${!GROUP[@]}" | sort)
 done
 
 echo "NOTE: advisory only. The orchestrator chooses WHICH beads to dispatch (judgment); this"

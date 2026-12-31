@@ -787,9 +787,12 @@ async function main() {
   console.log(JSON.stringify(summary, null, 2));
 
   if (opts.selfTest) {
-    // NON-VACUITY: each seeded mutant MUST be caught. If either reports zero
-    // divergences the comparison path is broken and this exits non-zero.
-    const failures = findings.filter((f) => f.divergences.length === 0).map((f) => f.candidate);
+    // Each seeded fault must be observed on its own corpus.
+    const failures = findings.filter((f) => !f.divergences.some((d) =>
+      f.candidate === 'MUTANT:drop-quad'
+        ? d.corpus === 'positive' && d.kind === 'quad-set'
+        : d.corpus === 'negative' && d.kind === 'candidate-accepts',
+    )).map((f) => f.candidate);
     if (positives.length === 0) {
       console.error('self-test FAILED: derivation produced no oracle-accepted documents');
       process.exit(1);

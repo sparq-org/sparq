@@ -150,6 +150,13 @@ case "$sub" in
     flabels="$(printf '%s' "$line" | cut -f5)"
     fdeps="$(printf '%s' "$line" | cut -f6)"
     if [ "$fstatus" = "SHOWFAIL" ]; then exit 1; fi   # exercise the fail-safe skip path
+    case "$id" in
+      sq-empty) echo '[]'; exit 0 ;;
+      sq-blocked) fstatus=blocked ;;
+      sq-newgate)
+        if [ -e "$FIX.shown" ]; then flabels=needs:user; fi
+        touch "$FIX.shown" ;;
+    esac
     # labels CSV -> JSON array
     labjson="[]"
     if [ -n "$flabels" ]; then
@@ -247,6 +254,19 @@ want_contains "idempotent: 0 close-candidates on re-run" "$out" "CLOSE-CANDIDATE
 want_absent "idempotent: sq-merged1 not re-flagged" "$out" "sq-merged1"
 
 # --------------------------------------------------------------------------- #
+cat >"$BD_FIXTURE" <<'EOF'
+sq-empty	open	bug	no metadata		0
+sq-blocked	open	task	now blocked		0
+sq-newgate	open	task	new label		0
+EOF
+cat >"${BIN}/gh" <<'EOF'
+#!/usr/bin/env bash
+echo "#109 fix sq-empty sq-blocked sq-newgate"
+EOF
+run --apply
+want_contains "empty metadata is skipped" "$out" "sq-empty: meta lookup FAILED"
+if [ -s "$BD_CLOSED_LOG" ]; then note_fail "closed a blocked bead"; else note_pass; fi
+
 # D. FAIL-SAFE: with NO merged signal (gh + git both empty) the script closes NOTHING.
 # --------------------------------------------------------------------------- #
 cat >"${BIN}/gh"  <<'EOF'

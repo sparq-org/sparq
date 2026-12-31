@@ -50,25 +50,28 @@ retry() {
 #   branch HEAD is not PIN. Echos progress; relies on the caller having set
 #   `set -euo pipefail`.
 retry_git_clone_pinned() {
-    local url="$1" dest="$2" pin="$3"
-    if [ -d "$dest/.git" ]; then
-        local have
-        have="$(git -C "$dest" rev-parse HEAD)"
-        if [ "$have" = "$pin" ]; then
-            echo "$(basename "$dest") already at pinned commit $pin — nothing to do."
-            return 0
-        fi
+    local url="$1" dest="$2" pin="$3" cached=1
+    if [ ! -d "$dest/.git" ]; then
+        cached=0
+        mkdir -p "$(dirname "$dest")"
+        echo "Cloning $url (shallow) into $dest…"
+        retry git clone --depth 1 "$url" "$dest"
+    fi
+    local have
+    have="$(git -C "$dest" rev-parse HEAD)"
+    if [ "$have" != "$pin" ]; then
+        cached=0
         echo "$(basename "$dest") present at $have, re-pinning to $pin…"
         retry git -C "$dest" fetch --depth 1 origin "$pin"
         git -C "$dest" checkout --detach "$pin"
-        return 0
+        have="$(git -C "$dest" rev-parse HEAD)"
     fi
-    mkdir -p "$(dirname "$dest")"
-    echo "Cloning $url (shallow) into $dest…"
-    retry git clone --depth 1 "$url" "$dest"
-    if [ "$(git -C "$dest" rev-parse HEAD)" != "$pin" ]; then
-        retry git -C "$dest" fetch --depth 1 origin "$pin"
-        git -C "$dest" checkout --detach "$pin"
+    if [ "$have" != "$pin" ] || ! git -C "$dest" diff --quiet HEAD --; then
+        echo "ERROR: checkout in $dest does not match pinned commit $pin." >&2
+        return 1
+    fi
+    if [ "$cached" -eq 1 ]; then
+        echo "$(basename "$dest") already at pinned commit $pin — nothing to do."
     fi
 }
 
@@ -106,7 +109,11 @@ fetch_pinned_file() {
         echo "$desc already present (sha256 ok) — nothing to do."
         return 0
     fi
-    mkdir -p "$(dirname "$dest")"
+    if [ -d "$dest" ]; then
+        echo "ERROR: expected a file at $dest, found a directory." >&2
+        return 1
+    fi
+    mkdir -p "$(dirname "$dest")" || return 1
     echo "Downloading $desc…"
     if ! curl -sSfL \
             --retry "${FETCH_RETRY_MAX:-5}" --retry-delay "${FETCH_RETRY_DELAY:-5}" \
@@ -125,6 +132,9 @@ fetch_pinned_file() {
         echo "ERROR: $desc checksum mismatch (got $have, want $want)." >&2
         return 1
     fi
-    mv "$dest.tmp" "$dest"
+    if ! mv "$dest.tmp" "$dest"; then
+        rm -f "$dest.tmp"
+        return 1
+    fi
     echo "$desc pinned (sha256 ok)."
 }

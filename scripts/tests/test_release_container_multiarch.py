@@ -297,6 +297,35 @@ def assert_lws_container_contract(workflow_text: str) -> None:
     assert push_with.get("sbom") is True
 
 
+class DockerSmoke(unittest.TestCase):
+    def test_health_and_ask_need_complete_responses(self):
+        import os
+        import subprocess
+        import tempfile
+
+        with tempfile.TemporaryDirectory() as tmp:
+            for name, body in {
+                "docker": 'case "$1" in inspect) echo true ;; logs) echo logs ;; esac',
+                "sleep": "exit 0",
+                "curl": 'case "$2" in */health) echo ok; exit "$HEALTH" ;; *) echo "$ASK" ;; esac',
+            }.items():
+                path = Path(tmp, name)
+                path.write_text("#!/bin/sh\n" + body + "\n")
+                path.chmod(0o755)
+            valid = '{"head": {}, "boolean": true}'
+            for health, ask, ok in [
+                (0, valid, True), (7, valid, False), (0, '{"boolean":', False),
+                (0, '{"head": {}, "boolean": "true"}', False), (0, '{"boolean":true}', False),
+            ]:
+                with self.subTest(health=health, ask=ask):
+                    proc = subprocess.run(["bash", REPO_ROOT / "scripts/docker-smoke.sh", "test"],
+                                          env=dict(os.environ, PATH=tmp + ":" + os.environ["PATH"],
+                                                   HEALTH=str(health), ASK=ask),
+                                          cwd=tmp, text=True, capture_output=True)
+                    self.assertEqual(proc.returncode == 0, ok, proc.stdout)
+                    self.assertIn("logs\n", proc.stdout)
+
+
 class ReleaseContainerMultiarch(unittest.TestCase):
     def test_live_release_workflow_has_multiarch_manifest_and_native_gates(self):
         assert_release_container_contract(WORKFLOW.read_text(encoding="utf-8"))

@@ -100,10 +100,16 @@ def pick_run(n, head_sha, head_ref):
 
 
 def run_artifact(run, n):
-    for art in api(f"repos/{SOURCE_REPO}/actions/runs/{run['id']}/artifacts")["artifacts"]:
-        if art["name"] == f"site-preview-pr-{n}" and not art["expired"]:
-            return art
-    return None
+    page = 1
+    while True:
+        path = f"repos/{SOURCE_REPO}/actions/runs/{run['id']}/artifacts?per_page=100&page={page}"
+        artifacts = api(path)["artifacts"]
+        for art in artifacts:
+            if art["name"] == f"site-preview-pr-{n}" and not art["expired"]:
+                return art
+        if len(artifacts) < 100:
+            return None
+        page += 1
 
 
 def check_archive(zf):

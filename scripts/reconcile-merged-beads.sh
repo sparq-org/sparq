@@ -323,7 +323,7 @@ declare -a CAND_IDS CAND_REFS CAND_TITLES
 declare -a GATED_IDS GATED_REFS GATED_TITLES
 n_cand=0 n_gated=0 n_closed=0 n_skiperr=0
 
-# Lazy, fail-safe per-bead fetch: echoes "<labels-csv>\t<dependent_count>" (labels lowercased,
+# Read status, type, labels and dependent count together (labels lowercased,
 # comma-joined), or the sentinel "__LOOKUP_ERROR__" if bd show fails (caller then SKIPS that
 # bead — never closes on a partial/failed read).
 bead_meta() {
@@ -333,9 +333,12 @@ import json,sys
 try:
     d=json.load(sys.stdin)
     if isinstance(d,list): d=d[0] if d else {}
-    labs=[ (l or "").lower() for l in (d.get("labels") or []) ]
+    if not d or not isinstance(d.get("labels", []), list):
+        raise ValueError("missing metadata or unreadable labels")
+    labs=[l.lower() for l in d.get("labels", [])]
     dc=d.get("dependent_count")
-    print(",".join(labs)+"\t"+(str(dc) if isinstance(dc,int) else ""))
+    print("\x1f".join([d.get("status") or "", d.get("issue_type") or "",
+                     ",".join(labs), str(dc) if isinstance(dc,int) else ""]))
 except Exception:
     print("__LOOKUP_ERROR__")
 ' 2>/dev/null)" || { printf '__LOOKUP_ERROR__'; return 0; }
@@ -357,9 +360,7 @@ if [ -n "$MATCHED" ]; then
       n_skiperr=$((n_skiperr + 1))
       continue
     fi
-    labels="${meta%%$'\t'*}"
-    dependents="${meta#*$'\t'}"
-    [ "$labels" = "$meta" ] && dependents=""   # no tab => unknown dependent_count.
+    IFS=$'\x1f' read -r _ _ labels dependents <<< "$meta"
 
     # GATE (report-only, NEVER auto-close): epics / needs:* / decision beads, AND any bead
     # that is a PARENT (>=1 dependent) — a single merged child PR must not close an umbrella.
@@ -378,20 +379,19 @@ fi
 apply_one() {  # apply_one <id> <ref> ; idempotent + fail-safe
   local id="$1" ref="$2" prn note
   # Idempotency: skip a bead already closed (status changed since we read the list).
-  local status
-  status="$(bd show "$id" --json 2>/dev/null | python3 -c '
-import json,sys
-try:
-    d=json.load(sys.stdin)
-    if isinstance(d,list): d=d[0] if d else {}
-    print(d.get("status") or "")
-except Exception: print("")' 2>/dev/null || true)"
+  local meta status kind labels dependents
+  meta="$(bead_meta "$id")"
+  IFS=$'\x1f' read -r status kind labels dependents <<< "$meta"
+  if is_gated_kind "$kind" "$labels" || is_umbrella_parent "$dependents"; then
+    log "  $id: gated at apply-time — skipping."
+    return 0
+  fi
   if [ "$status" = "closed" ]; then
     log "  $id: already closed — no-op (idempotent)."
     return 0
   fi
-  if [ -z "$status" ]; then
-    log "  $id: status lookup failed at apply-time — skipping (fail-safe)."
+  if [ "$status" != open ] && [ "$status" != in_progress ]; then
+    log "  $id: not confirmed open or in progress at apply-time — skipping."
     return 0
   fi
   # Build the note. Prefer "#N" form ("fix merged via #N") when the match was a PR.

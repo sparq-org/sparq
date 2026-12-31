@@ -27,10 +27,18 @@ fi
 
 # Build the headless test image in release. `--tests` produces the `tests/wasm.rs`
 # binary; release strips dead code so the figure reflects the reachable surface.
-cargo build --release -q -p sparq-introspect --target "$TARGET" --tests
-
-WASM_BIN="$(find "target/$TARGET/release/deps" -name 'wasm-*.wasm' -printf '%s %p\n' 2>/dev/null \
-  | sort -rn | sed -n '1p' | cut -d' ' -f2-)"
+WASM_BIN="$(cargo build --release -q -p sparq-introspect --target "$TARGET" --tests \
+  --message-format=json-render-diagnostics | python3 -c '
+import json, sys
+for line in sys.stdin:
+    message = json.loads(line)
+    target = message.get("target", {})
+    if (message.get("reason") == "compiler-artifact" and
+            target.get("name") == "wasm" and "test" in target.get("kind", [])):
+        for path in message["filenames"]:
+            if path.endswith(".wasm"):
+                print(path)
+')"
 
 if [ -z "$WASM_BIN" ] || [ ! -f "$WASM_BIN" ]; then
   echo "introspect-wasm-size: no .wasm test image found — skipping (informational)."

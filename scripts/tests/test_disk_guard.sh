@@ -132,6 +132,18 @@ check_rc "CRITICAL + apply + opt-in (BUSY): exit 20" 20 "$last_rc"
 if target_present; then note_pass; else note_fail "CRITICAL + apply + opt-in (BUSY): target/ removed mid-build!"; fi
 
 # --------------------------------------------------------------------------- #
+printf '#!/bin/sh\nexit 2\n' >"${BIN}/pgrep"
+mk_target
+run_guard 20 --apply --reclaim-main-target
+check_rc "failed process probe still reports critical" 20 "$last_rc"
+if target_present; then note_pass; else note_fail "failed process probe removed target"; fi
+
+# shellcheck disable=SC2016  # the stand-in expands it
+printf '#!/bin/sh\necho "$PPID cargo build"\n' >"${BIN}/pgrep"
+mk_target
+( cd "$MAIN" && run_guard 20 --apply --reclaim-main-target )
+if target_present; then note_pass; else note_fail "build in main removed target"; fi
+
 # 4. CRITICAL DRY-RUN + opt-in ⇒ PLAN only, KEEP target/, exit 20.
 # --------------------------------------------------------------------------- #
 write_idle_pgrep; write_df_free 5; mk_target

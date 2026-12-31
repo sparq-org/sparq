@@ -80,6 +80,34 @@ class QueryProfiles(unittest.TestCase):
             self.assertIn("--include-ignored", cmd)
             self.assertIn("--test-threads=1", cmd)
 
+    def test_live_inventory_rejects_conflicting_kinds(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / profile.QUERY_PREFIX / "tests/live-tests.txt"
+            path.parent.mkdir(parents=True)
+            path.write_text("".join(f"live {name}\n" for name in profile.HOSTED_TESTS)
+                            + f"structural {profile.HOSTED_TESTS[0]}\n")
+            with self.assertRaisesRegex(ValueError, "duplicate"):
+                profile.live_tests(Path(tmp))
+
+    def test_profile_environment(self):
+        import os
+        from unittest import mock
+
+        for name, mode, seed in [("hosted", "smoke", "0"), ("full", "full", None)]:
+            with self.subTest(profile=name), mock.patch.object(sys, "argv", ["ci", name]), \
+                 mock.patch.dict(os.environ, {"SPARQ_NOIR_QUERY_SEED": "7", "SPARQ_ZK_ALLOW_MISSING_TOOLCHAIN": "0"}), \
+                 mock.patch.object(profile.os, "sched_setaffinity"), \
+                 mock.patch.object(profile, "steps", return_value=[]), \
+                 mock.patch.object(profile, "run_pinned") as run:
+                self.assertEqual(profile.main(), 0)
+                env = run.call_args.args[1]
+                self.assertEqual(env["SPARQ_NOIR_QUERY_PROOF_PROFILE"], mode)
+                self.assertEqual(env.get("SPARQ_NOIR_QUERY_SEED"), seed)
+                self.assertEqual(env["RAYON_NUM_THREADS"], "1")
+                os.environ["SPARQ_ZK_ALLOW_MISSING_TOOLCHAIN"] = "1"
+                with self.assertRaisesRegex(ValueError, "requires live tools"):
+                    profile.main()
+
     def test_single_cpu_tests_each_run_once_and_a_failure_is_raised(self):
         import contextlib
         import io

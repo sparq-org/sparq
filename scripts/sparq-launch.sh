@@ -25,7 +25,7 @@ case "$os/$arch" in
     pick=arm64-linux ;;                        # neoverse/+lse build runs on all armv8.2+
   Linux/x86_64|*/x86_64|*/amd64)
     # Walk down from the richest ISA the CPU actually advertises.
-    flags=" $(grep -m1 '^flags' /proc/cpuinfo 2>/dev/null | cut -d: -f2-) "
+    flags=" $(grep -m1 '^flags' /proc/cpuinfo 2>/dev/null | cut -d: -f2- || true) "
     has() { case "$flags" in *" $1 "*) return 0;; *) return 1;; esac; }
     if has avx512f && has avx512bw && has avx512vl && has avx512dq && has avx512cd; then
       pick=x64-v4                              # x86-64-v4
@@ -42,7 +42,13 @@ esac
 bin="$DIST/sparq-cli-$pick"
 if [ ! -x "$bin" ]; then
   # Fall back down the compatibility ladder if the chosen tier wasn't shipped.
-  for fb in "$pick" x64-v3 x64-v2 x64-baseline arm64-linux arm64-darwin; do
+  fallbacks=()
+  case "$pick" in
+    x64-v4) fallbacks=(x64-v3 x64-v2 x64-baseline) ;;
+    x64-v3) fallbacks=(x64-v2 x64-baseline) ;;
+    x64-v2) fallbacks=(x64-baseline) ;;
+  esac
+  for fb in ${fallbacks[@]+"${fallbacks[@]}"}; do
     [ -x "$DIST/sparq-cli-$fb" ] && { bin="$DIST/sparq-cli-$fb"; pick="$fb"; break; }
   done
 fi
