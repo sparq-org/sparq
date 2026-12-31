@@ -9,7 +9,7 @@
  "reruns": 1,
  "built_with": "",
  "fixes_main": "",
- "note": "main changed .github/workflows/ci.yml crates/sparq-wasm/ since the green run, so ci-fast and docs-quality were started again.",
+ "note": "waits for #7963, which is before it: they conflict",
  "side_check_ok": "",
  "state": "waiting",
  "requested": [
