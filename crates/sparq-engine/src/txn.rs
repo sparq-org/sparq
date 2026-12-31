@@ -108,11 +108,13 @@ impl WriteKey {
 struct WriteSet {
     triples: FxHashSet<(Option<Term>, [Term; 3])>,
     slots: FxHashSet<WriteKey>,
+    /// Whether the transaction created a graph. That is a write, but conflicts with none.
+    created: bool,
 }
 
 impl WriteSet {
     fn is_empty(&self) -> bool {
-        self.triples.is_empty() && self.slots.is_empty()
+        self.triples.is_empty() && self.slots.is_empty() && !self.created
     }
 
     /// Folds one captured update's [`UpdateEffect`]s into the write set.
@@ -128,7 +130,7 @@ impl WriteSet {
                     self.slots.insert(target_key(target));
                 }
                 // CREATE of an empty graph touches no data — it cannot lose-update anyone.
-                UpdateEffect::Create(_) => {}
+                UpdateEffect::Create(_) => self.created = true,
             }
         }
     }

@@ -246,3 +246,28 @@ fn reader_is_isolated_from_concurrent_committers() {
         assert_eq!(count_all(&m.begin_read()), BASE_COUNT + N, "iter {it}: a new read sees every commit");
     }
 }
+
+#[test]
+fn a_transaction_that_only_creates_a_graph_is_published() {
+    let names = |manager: &TransactionManager| {
+        let snapshot = manager.snapshot();
+        let mut names: Vec<_> = snapshot
+            .named()
+            .iter()
+            .map(|(name, _)| name.to_string())
+            .collect();
+        names.sort();
+        names
+    };
+    let manager = TransactionManager::new(Graph::new());
+    let mut first = manager.begin_write();
+    let mut second = manager.begin_write();
+    first.update("CREATE GRAPH <urn:g1>").unwrap();
+    second.update("CREATE GRAPH <urn:g2>").unwrap();
+    assert_eq!(first.commit(), Ok(1));
+    assert_eq!(names(&manager), ["<urn:g1>"]);
+    // The second one starts from the state before the first.
+    assert_eq!(second.commit(), Ok(2));
+    assert_eq!(names(&manager), ["<urn:g1>", "<urn:g2>"]);
+    assert_eq!(manager.begin_write().commit(), Ok(2));
+}

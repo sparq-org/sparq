@@ -12,11 +12,14 @@
 use oxrdf::vocab::xsd;
 use oxrdf::{Literal, NamedNode, Term, Variable};
 use spargebra::algebra::GraphPattern;
-use spargebra::term::NamedNodePattern;
+use spargebra::term::{NamedNodePattern, TermPattern, TriplePattern};
 use spargebra::{Query, SparqlParser};
 use sparq_core::Graph;
 
 use crate::{enumerate_paths, Endpoint, PathMode, PathSpec, QueryResult, Via};
+
+/// The columns after the two endpoints.
+const HOP_COLUMNS: [&str; 4] = ["pathIndex", "hopIndex", "node", "edge"];
 
 #[derive(Debug)]
 struct ParsedPaths {
@@ -44,14 +47,11 @@ pub fn query_paths(graph: &Graph, src: &str) -> Result<QueryResult, String> {
             max_length: parsed.max_length,
         },
     )?;
-    let vars = vec![
-        parsed.start_var,
-        parsed.end_var,
-        Variable::new_unchecked("pathIndex"),
-        Variable::new_unchecked("hopIndex"),
-        Variable::new_unchecked("node"),
-        Variable::new_unchecked("edge"),
-    ];
+    // `CYCLIC START ?s END ?s` names one column.
+    let one_endpoint = parsed.start_var == parsed.end_var;
+    let mut vars = vec![parsed.start_var];
+    vars.extend((!one_endpoint).then_some(parsed.end_var));
+    vars.extend(HOP_COLUMNS.map(Variable::new_unchecked));
     let mut rows = Vec::new();
     for (path_index, path) in solutions.into_iter().enumerate() {
         let start = path
@@ -65,14 +65,15 @@ pub fn query_paths(graph: &Graph, src: &str) -> Result<QueryResult, String> {
             .cloned()
             .expect("enumerated paths are non-empty");
         for (hop_index, edge) in path.edges.into_iter().enumerate() {
-            rows.push(vec![
-                Some(start.clone()),
-                Some(end.clone()),
+            let mut row = vec![Some(start.clone())];
+            row.extend((!one_endpoint).then(|| Some(end.clone())));
+            row.extend([
                 Some(integer(path_index)),
                 Some(integer(hop_index)),
                 Some(path.nodes[hop_index + 1].clone()),
                 Some(edge),
             ]);
+            rows.push(row);
         }
     }
     Ok(QueryResult { vars, rows })
@@ -134,6 +135,21 @@ fn parse_paths(src: &str) -> Result<ParsedPaths, String> {
     let start = parser.optional_endpoint(&prologue, &start_var)?;
     parser.keyword("END")?;
     let end_var = parser.variable()?;
+    if start_var == end_var && !cyclic {
+        return Err(format!(
+            "START and END both use {start_var}, which only CYCLIC paths can"
+        ));
+    }
+    for name in HOP_COLUMNS {
+        if [&start_var, &end_var]
+            .iter()
+            .any(|var| var.as_str() == name)
+        {
+            return Err(format!(
+                "?{name} is a column of every PATHS result; use another variable"
+            ));
+        }
+    }
     let end = parser.optional_endpoint(&prologue, &end_var)?;
     parser.keyword("VIA")?;
     let via_token = parser.next("IRI or graph pattern after VIA")?;
@@ -145,7 +161,9 @@ fn parse_paths(src: &str) -> Result<ParsedPaths, String> {
             "VIA",
         )?)
     } else {
-        Via::Predicate(resolve_iri(&prologue, via_token)?)
+        Via::Predicate(resolve_iri(&prologue, via_token).map_err(|error| {
+            format!("{error}; write a property path as VIA {{ ?from {via_token} ?to }}")
+        })?)
     };
     let max_length = if parser.consume_keyword("MAX") {
         parser.keyword("LENGTH")?;
@@ -244,13 +262,20 @@ fn resolve_iri(prologue: &str, token: &str) -> Result<NamedNode, String> {
         GraphPattern::Project { inner, .. } => *inner,
         other => other,
     };
-    let GraphPattern::Bgp { patterns } = pattern else {
-        unreachable!()
-    };
-    let NamedNodePattern::NamedNode(node) = &patterns[0].predicate else {
-        return Err(format!("expected IRI, found `{token}`"));
-    };
-    Ok(node.clone())
+    // Anything but one IRI gives another pattern, or the same one backwards.
+    if let GraphPattern::Bgp { patterns } = &pattern {
+        if let [TriplePattern {
+            subject: TermPattern::NamedNode(subject),
+            predicate: NamedNodePattern::NamedNode(node),
+            ..
+        }] = &patterns[..]
+        {
+            if subject.as_str() == "urn:sparq:source" {
+                return Ok(node.clone());
+            }
+        }
+    }
+    Err(format!("expected one IRI, found `{token}`"))
 }
 
 fn tokenize(src: &str) -> Result<Vec<String>, String> {

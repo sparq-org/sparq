@@ -227,6 +227,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **sparq-engine (`params`, `templates`):** a bound `SELECT` or `DESCRIBE` variable keeps its
+  column and its value. A blank node can be bound only in a `CONSTRUCT` or `INSERT` template,
+  because in a pattern SPARQL reads it as a variable. Triple terms can be bound in expressions and `DELETE`
+  templates, and placeholders inside a triple term of a `DELETE` template are filled in. JSON
+  numbers beyond the range of `i64` keep their value.
+- **sparq-engine (`paths`):** `SHORTEST` keeps to `MAX LENGTH` and visits each node once for
+  each start. `VIA` with a property path outside braces is an error; before, it gave wrong
+  paths. `START` and `END` with one variable name need `CYCLIC`.
+- **sparq-engine (`txn`):** a transaction that only creates graphs is published on commit.
+
 - **sparq-engine:** row, byte and time limits now stop a join inside one group of equal
   keys. Before, a limit was checked only after the whole group had been expanded, so a
   short query over one very common value could use far more memory than its limit allows.

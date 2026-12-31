@@ -34,10 +34,15 @@
 //!
 //! `bind` is **fail-closed**: it returns `Err` if the named placeholder does not
 //! occur free in the template (a typo'd parameter name is a bug, not a silent
-//! no-op), and it refuses to bind a variable that is *projected*, used as an
+//! no-op), and it refuses to bind a variable that is an
 //! aggregate/`GROUP BY`/`BIND`-target output, or named in a `VALUES` header —
 //! binding such a variable would silently change the result shape rather than
 //! pin a value, so the caller is told to rename the placeholder instead.
+//! A plain `SELECT` or `DESCRIBE` variable can be bound: its column holds the value.
+//!
+//! A blank node in a query pattern is a variable, so a bound one would match every
+//! term. It is refused there and only accepted in a CONSTRUCT or INSERT template,
+//! where it makes a new blank node for each solution.
 //!
 //! When the `params` feature is off, none of this compiles; the default build is
 //! byte-identical and pulls no new dependencies (oxrdf + spargebra are already
@@ -46,11 +51,12 @@
 use crate::{PreparedQuery, PreparedUpdate};
 use oxrdf::{BlankNode, Literal, NamedNode, Term, Variable};
 use spargebra::algebra::{
-    AggregateExpression, Expression, GraphPattern, OrderExpression, PropertyPathExpression,
+    AggregateExpression, Expression, Function, GraphPattern, OrderExpression,
+    PropertyPathExpression,
 };
 use spargebra::term::{
-    GraphNamePattern, GroundQuadPattern, GroundTermPattern, NamedNodePattern, QuadPattern,
-    TermPattern, TriplePattern,
+    GraphNamePattern, GroundQuadPattern, GroundTerm, GroundTermPattern, NamedNodePattern,
+    QuadPattern, TermPattern, TriplePattern,
 };
 use spargebra::{GraphUpdateOperation, Query, Update};
 
@@ -61,15 +67,14 @@ pub enum BindError {
     /// template. A binding that matches nothing is almost always a typo'd
     /// parameter name, so it is rejected rather than silently ignored.
     NoSuchParameter(String),
-    /// The placeholder is a *result* variable — projected by `SELECT`, a
-    /// `GROUP BY` / aggregate / `BIND` output, or a `VALUES` column header.
+    /// The placeholder is a *result* variable — a `GROUP BY` / aggregate / `BIND`
+    /// output, or a `VALUES` column header.
     /// Substituting a constant there would change the result shape rather than
     /// pin a value; rename the placeholder to an internal one instead.
     ResultVariable(String),
-    /// A blank node was bound into a position that forbids one (the predicate
-    /// slot of a triple pattern, a graph name, or a `DELETE`/ground template).
-    /// SPARQL has no blank-node predicates / graph names, and `DELETE` templates
-    /// are ground (blank-node-free), so this is structurally impossible.
+    /// The term can't stand in one of the placeholder's positions: a blank node in a
+    /// pattern, expression or `DELETE` template, or anything but an IRI as a
+    /// predicate or graph name.
     BlankNodeNotAllowed(String),
 }
 
@@ -82,14 +87,14 @@ impl std::fmt::Display for BindError {
             }
             BindError::ResultVariable(n) => write!(
                 f,
-                "cannot bind ?{} — it is a projected/aggregate/BIND/VALUES result variable; \
+                "cannot bind ?{} — it is an aggregate/BIND/VALUES result variable; \
                  rename the placeholder to an internal variable",
                 n
             ),
             BindError::BlankNodeNotAllowed(n) => write!(
                 f,
-                "cannot bind a blank node to ?{} — that position (predicate / graph name / \
-                 ground DELETE template) admits no blank node",
+                "cannot bind this term to ?{}: a predicate or graph name takes only an IRI, and \
+                 only a CONSTRUCT or INSERT template takes a blank node",
                 n
             ),
         }
@@ -98,8 +103,7 @@ impl std::fmt::Display for BindError {
 
 impl std::error::Error for BindError {}
 
-/// The term being bound. Blank nodes are illegal as predicates / graph names /
-/// in ground (DELETE) templates; each slot constructor below enforces that.
+/// The term being bound. Each constructor below checks that its slot takes it.
 struct Bound {
     term: Term,
 }
@@ -119,14 +123,9 @@ impl Bound {
 
     /// A `GroundTermPattern` (ground DELETE template slot). Fails for a blank node.
     fn ground_term_pattern(&self, name: &str) -> Result<GroundTermPattern, BindError> {
-        match &self.term {
-            Term::NamedNode(n) => Ok(GroundTermPattern::NamedNode(n.clone())),
-            Term::Literal(l) => Ok(GroundTermPattern::Literal(l.clone())),
-            Term::BlankNode(_) => Err(BindError::BlankNodeNotAllowed(name.to_string())),
-            // A quoted triple may carry a blank node component, so it is not a
-            // valid *ground* (DELETE) template term — reject it here.
-            Term::Triple(_) => Err(BindError::BlankNodeNotAllowed(name.to_string())),
-        }
+        GroundTerm::try_from(self.term.clone())
+            .map(GroundTermPattern::from)
+            .map_err(|_| BindError::BlankNodeNotAllowed(name.to_string()))
     }
 
     /// A `NamedNodePattern` (predicate / graph-name slot). Fails unless the term
@@ -146,19 +145,27 @@ impl Bound {
         }
     }
 
-    /// An `Expression` leaf (FILTER / BIND operand). A blank node has no
-    /// expression form, so a NamedNode/Literal substitutes and a blank node is
-    /// rejected.
+    /// An `Expression` (FILTER / BIND operand). Fails for a blank node, which has
+    /// no expression form.
     fn expression(&self, name: &str) -> Result<Expression, BindError> {
-        match &self.term {
-            Term::NamedNode(n) => Ok(Expression::NamedNode(n.clone())),
-            Term::Literal(l) => Ok(Expression::Literal(l.clone())),
-            Term::BlankNode(_) => Err(BindError::BlankNodeNotAllowed(name.to_string())),
-            // A quoted triple has no literal `Expression` leaf; reject it in a
-            // FILTER/BIND operand position (it can still be bound in a BGP slot).
-            Term::Triple(_) => Err(BindError::BlankNodeNotAllowed(name.to_string())),
-        }
+        expression(&self.term).ok_or_else(|| BindError::BlankNodeNotAllowed(name.to_string()))
     }
+}
+
+fn expression(term: &Term) -> Option<Expression> {
+    Some(match term {
+        Term::NamedNode(n) => Expression::NamedNode(n.clone()),
+        Term::Literal(l) => Expression::Literal(l.clone()),
+        Term::BlankNode(_) => return None,
+        Term::Triple(t) => Expression::FunctionCall(
+            Function::Triple,
+            vec![
+                expression(&t.subject.clone().into())?,
+                Expression::NamedNode(t.predicate.clone()),
+                expression(&t.object)?,
+            ],
+        ),
+    })
 }
 
 /// Accumulates whether ANY free occurrence was substituted (so an unknown name
@@ -166,6 +173,8 @@ impl Bound {
 struct Subst<'a> {
     name: &'a str,
     bound: &'a Bound,
+    /// In a CONSTRUCT or INSERT template, where a blank node is not a variable.
+    template: bool,
     hit: bool,
     err: Option<BindError>,
 }
@@ -185,7 +194,11 @@ impl<'a> Subst<'a> {
         if let TermPattern::Variable(v) = tp {
             if self.matches(v) {
                 self.hit = true;
-                *tp = self.bound.term_pattern();
+                if self.template || expression(&self.bound.term).is_some() {
+                    *tp = self.bound.term_pattern();
+                } else {
+                    self.fail(BindError::BlankNodeNotAllowed(self.name.to_string()));
+                }
                 return;
             }
         }
@@ -205,6 +218,10 @@ impl<'a> Subst<'a> {
                     Err(e) => self.fail(e),
                 }
             }
+        } else if let GroundTermPattern::Triple(t) = tp {
+            self.ground_term_pattern(&mut t.subject);
+            self.named_node_pattern(&mut t.predicate);
+            self.ground_term_pattern(&mut t.object);
         }
     }
 
@@ -410,6 +427,37 @@ impl<'a> Subst<'a> {
         }
     }
 
+    /// Gives the column of a substituted SELECT or DESCRIBE variable its value.
+    fn project(&mut self, pattern: &mut GraphPattern) {
+        match pattern {
+            GraphPattern::Distinct { inner }
+            | GraphPattern::Reduced { inner }
+            | GraphPattern::Slice { inner, .. } => self.project(inner),
+            GraphPattern::Project { inner, variables } => {
+                let Some(variable) = variables.iter().find(|v| self.matches(v)).cloned() else {
+                    return;
+                };
+                let mut inner = &mut **inner;
+                while let GraphPattern::OrderBy { inner: below, .. } = inner {
+                    inner = below;
+                }
+                match self.bound.expression(self.name) {
+                    Ok(expression) if self.hit => {
+                        let body = std::mem::take(inner);
+                        *inner = GraphPattern::Extend {
+                            inner: Box::new(body),
+                            variable,
+                            expression,
+                        };
+                    }
+                    Ok(_) => {}
+                    Err(e) => self.fail(e),
+                }
+            }
+            _ => {}
+        }
+    }
+
     fn aggregate(&mut self, agg: &mut AggregateExpression) {
         match agg {
             AggregateExpression::CountSolutions { .. } => {}
@@ -425,20 +473,24 @@ fn subst_query(mut query: Query, name: &str, bound: &Bound) -> Result<Query, Bin
     let mut s = Subst {
         name,
         bound,
+        template: false,
         hit: false,
         err: None,
     };
     match &mut query {
-        Query::Select { pattern, .. }
-        | Query::Ask { pattern, .. }
-        | Query::Describe { pattern, .. } => s.pattern(pattern),
+        Query::Ask { pattern, .. } => s.pattern(pattern),
+        Query::Select { pattern, .. } | Query::Describe { pattern, .. } => {
+            s.pattern(pattern);
+            s.project(pattern);
+        }
         Query::Construct {
             template, pattern, ..
         } => {
+            s.pattern(pattern);
+            s.template = true;
             for t in template.iter_mut() {
                 s.triple_pattern(t);
             }
-            s.pattern(pattern);
         }
     }
     if let Some(e) = s.err {
@@ -455,6 +507,7 @@ fn subst_update(mut update: Update, name: &str, bound: &Bound) -> Result<Update,
     let mut s = Subst {
         name,
         bound,
+        template: false,
         hit: false,
         err: None,
     };
@@ -469,9 +522,11 @@ fn subst_update(mut update: Update, name: &str, bound: &Bound) -> Result<Update,
                 for q in delete.iter_mut() {
                     s.ground_quad_pattern(q);
                 }
+                s.template = true;
                 for q in insert.iter_mut() {
                     s.quad_pattern(q);
                 }
+                s.template = false;
                 s.pattern(pattern);
             }
             // InsertData/DeleteData are already-ground constants (no variables);
@@ -891,7 +946,30 @@ mod tests {
             .bind("s", value::iri("http://ex/alice").unwrap())
             .unwrap();
         let r = query_prepared(&g(), &pq).unwrap();
-        assert_eq!(r.len(), 1);
+        let alice = value::iri("http://ex/alice").unwrap();
+        assert_eq!(
+            r.rows,
+            [[Some(alice.clone()), Some(value::string("Alice"))]]
+        );
+
+        let bind = |text: &str| {
+            PreparedQuery::parse(text)
+                .unwrap()
+                .bind("s", alice.clone())
+                .unwrap()
+        };
+        let sorted =
+            bind("SELECT DISTINCT ?s ?o WHERE { ?s ?p ?o } ORDER BY DESC(STR(?o)) LIMIT 1");
+        let r = query_prepared(&g(), &sorted).unwrap();
+        assert_eq!(
+            r.rows,
+            [[
+                Some(alice.clone()),
+                Some(value::iri("http://ex/bob").unwrap())
+            ]]
+        );
+        let described = bind("DESCRIBE ?s WHERE { ?s <http://ex/name> ?n }");
+        assert_eq!(crate::describe_prepared(&g(), &described).unwrap().len(), 2);
     }
 
     // Fail-closed: binding an AGGREGATE output variable is rejected (it is computed).
@@ -929,6 +1007,74 @@ mod tests {
             .bind("prop", value::blank("b0").unwrap())
             .unwrap_err();
         assert!(err.contains("blank node"), "{}", err);
+    }
+
+    // SPARQL reads a blank node in a pattern as a variable, so none can be bound there.
+    #[test]
+    fn blank_node_is_only_bound_in_a_template() {
+        let blank = value::blank("b0").unwrap();
+        for text in [
+            "SELECT ?o WHERE { ?who <http://ex/name> ?o }",
+            "SELECT ?o WHERE { <http://ex/r> <http://ex/of> <<( ?who <http://ex/p> ?o )>> }",
+            "SELECT ?o WHERE { ?s <http://ex/name> ?o FILTER(?s != ?who) }",
+            "CONSTRUCT { ?who <http://ex/p> 1 } WHERE { ?who <http://ex/name> ?o }",
+        ] {
+            let query = PreparedQuery::parse(text).unwrap();
+            assert!(
+                query
+                    .bind("who", blank.clone())
+                    .unwrap_err()
+                    .contains("blank node"),
+                "{text}"
+            );
+        }
+        let made = PreparedQuery::parse("CONSTRUCT { ?who <http://ex/p> 1 } WHERE { }").unwrap();
+        let made = construct_prepared(&g(), &made.bind("who", blank.clone()).unwrap()).unwrap();
+        assert!(made[0].subject.is_blank_node());
+
+        let delete = "DELETE { ?s ?p ?o } WHERE { ?s ?p ?o . ?who ?p ?o }";
+        assert!(PreparedUpdate::parse(delete)
+            .unwrap()
+            .bind("who", blank.clone())
+            .is_err());
+        let insert = PreparedUpdate::parse("INSERT { ?who <http://ex/p> 1 } WHERE { }").unwrap();
+        let after = update_prepared(&g(), &insert.bind("who", blank).unwrap()).unwrap();
+        assert!(ask(&after, "ASK { ?b <http://ex/p> 1 FILTER(isBlank(?b)) }").unwrap());
+    }
+
+    #[test]
+    fn triple_terms_bind_and_hold_placeholders() {
+        let data = "<http://ex/r> <http://ex/of> <<( <http://ex/a> <http://ex/p> 1 )>> .";
+        let g = Graph::load_str(data, "turtle").unwrap();
+        let delete = PreparedUpdate::parse(
+            "DELETE { ?r <http://ex/of> <<( ?who <http://ex/p> ?n )>> }
+             WHERE { ?r <http://ex/of> <<( ?who <http://ex/p> ?n )>> }",
+        )
+        .unwrap();
+        let after = |who| {
+            let bound = delete.bind("who", value::iri(who).unwrap()).unwrap();
+            query(
+                &update_prepared(&g, &bound).unwrap(),
+                "SELECT * { ?s ?p ?o }",
+            )
+            .unwrap()
+            .len()
+        };
+        assert_eq!((after("http://ex/a"), after("http://ex/b")), (0, 1));
+
+        let triple = query(&g, "SELECT ?t { ?r ?p ?t }").unwrap().rows[0][0]
+            .clone()
+            .unwrap();
+        let filter = PreparedQuery::parse("SELECT ?r { ?r ?p ?o FILTER(?o = ?t) }").unwrap();
+        assert_eq!(
+            query_prepared(&g, &filter.bind("t", triple.clone()).unwrap())
+                .unwrap()
+                .len(),
+            1
+        );
+        let delete = PreparedUpdate::parse("DELETE WHERE { ?r ?p ?t }").unwrap();
+        let after = update_prepared(&g, &delete.bind("t", triple).unwrap()).unwrap();
+        assert!(!ask(&after, "ASK { ?s ?p ?o }").unwrap());
     }
 
     // The placeholder may be written with or without a leading ? / $.

@@ -21,3 +21,5 @@ mod window_inline_over;
 mod zk_trace_differential;
 #[path = "differentials/zk_trace_operators.rs"]
 mod zk_trace_operators;
+#[path = "differentials/update_ways.rs"]
+mod update_ways;

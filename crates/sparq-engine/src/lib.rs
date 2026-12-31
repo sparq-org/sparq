@@ -1256,10 +1256,10 @@ impl PreparedQuery {
     /// bind different values for different requests, plan-cache stays effective.
     ///
     /// **Fail-closed.** Returns [`params::BindError`] (as a `String`) if the
-    /// placeholder does not occur free (typo'd name), if it is a projected /
-    /// aggregate / `BIND` / `VALUES` *result* variable (binding it would change the
-    /// result shape — rename the placeholder), or if a blank node is bound into a
-    /// predicate / graph-name slot.
+    /// placeholder does not occur free (typo'd name), if it is an aggregate /
+    /// `BIND` / `VALUES` *result* variable (rename the placeholder), or if a blank
+    /// node is bound anywhere but in a `CONSTRUCT` template. A plain `SELECT` or
+    /// `DESCRIBE` variable can be bound; its column then holds the value.
     ///
     /// Only available with the opt-in `params` feature. See the crate
     /// [`params`] module for the safety argument and convenience value
@@ -1349,8 +1349,8 @@ impl PreparedUpdate {
     /// containing `> } ; DROP ALL ; INSERT { … }` is carried as opaque DATA.
     ///
     /// Returns an `Err` if the placeholder is not free, is a `BIND`/`GROUP`/aggregate
-    /// output of the WHERE clause, or a blank node is bound into a predicate /
-    /// graph-name / ground-`DELETE` slot.
+    /// output of the WHERE clause, or a blank node is bound anywhere but in an
+    /// `INSERT` template.
     pub fn bind(&self, name: &str, value: oxrdf::Term) -> Result<PreparedUpdate, String> {
         params::bind_update(&self.update, name, value).map_err(|e| e.to_string())
     }
