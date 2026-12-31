@@ -45,12 +45,13 @@
       "unviable": 55
     },
     "sparq-geo": {
-      "caught": 499,
-      "caught_pct": 66.23,
-      "ceiling": 261,
-      "measured_surviving": 259,
-      "timeout": 9,
-      "unviable": 468
+      "_note": "Measured with the features geof_accessors, geof_aggregates, geosparql_rewrite, topology_index and epsg_full. Of the 168 left, about 70 only differ where two numbers are exactly equal and both answers are right; the others make something slower, move a limit a little, or skip a shortcut whose answer the general way finds too.",
+      "caught": 2040,
+      "caught_pct": 92.43,
+      "ceiling": 170,
+      "measured_surviving": 168,
+      "timeout": 10,
+      "unviable": 841
     },
     "sparq-hdt": {
       "caught": 179,
