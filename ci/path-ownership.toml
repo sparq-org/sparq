@@ -355,10 +355,32 @@ crates = ["sparq-conformance"]
 pattern = "fuzz/seeds/**"
 crates = ["sparq-conformance", "sparq-canon", "sparq-reason"]
 
+# The captured proofs and keys of the car hire page, which sparq-zk-compose's
+# tests/capture_car_hire.rs checks against the circuits. Matched before the site/** safe
+# entry (first match wins).
+[[map]]
+pattern = "site/public/zk/car-hire-keys.json"
+crates = ["sparq-zk-compose"]
+
+[[map]]
+pattern = "site/public/zk/car-hire-manifest.json"
+crates = ["sparq-zk-compose"]
+
 # The site's age encodings, which sparq-zk-compose's tests/site_age_enc_drift.rs checks
 # against the native encoder. Matched before the site/** safe entry (first match wins).
 [[map]]
 pattern = "site/src/data/zk-age-operand-enc.generated.json"
+crates = ["sparq-zk-compose"]
+
+# The website's copies of the gate counts. sparq-zk-compose's tests/gate_count.rs runs
+# bench/zk-compose/scripts/gate_files.py, which compares them with the snapshot. Matched
+# before the site/** safe entry (first match wins).
+[[map]]
+pattern = "site/src/data/zk-circuit-costs.json"
+crates = ["sparq-zk-compose"]
+
+[[map]]
+pattern = "site/src/data/zk-sparql-catalog.generated.json"
 crates = ["sparq-zk-compose"]
 
 # The recorded CLI sessions the website replays; sparq-cli's tests/site_walkthrough.rs
