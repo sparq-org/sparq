@@ -406,7 +406,8 @@ lights two `sparq-engine` planner opt-ins that the engine LIBRARY leaves off:
 - **`algebra-rewrite`** — the pre-execution algebra rewrite pass: `FILTER(?v = <iri>)`
   IRI-constant substitution plus `FILTER(!bound)` → anti-join, applied before evaluation.
   IRI constants **only** — a literal equality is never rewritten (the `sq-lr2ii` avoidance
-  contract).
+  contract). Conditions also move below an `OPTIONAL`, `UNION`, `MINUS` or `BIND` that does
+  not change their value.
 - **`dp-planner`** — the DPccp join-order planner. A connected BGP of 3 or more patterns
   that fits the connected-subgraph budget is planned as a cost-optimal **bushy** join tree
   instead of by greedy GOO. It is default-on once compiled, so a `tools/call` gets it with

@@ -337,10 +337,16 @@ impl Text {
             return format!("SELECT {aggregates} {{ {body} }}");
         }
         let vars = vars(self);
-        let having = if self.r.below(3) == 0 {
-            format!("HAVING({})", self.condition(0))
-        } else {
-            String::new()
+        let having = match self.r.below(6) {
+            0 | 1 => format!("HAVING({})", self.condition(0)),
+            2 => {
+                let key = vars.split(' ').next().unwrap();
+                format!(
+                    "HAVING({key} = {})",
+                    self.r.one(&[":n1", ":n2", "1", ":none"])
+                )
+            }
+            _ => String::new(),
         };
         format!("SELECT {vars} {aggregates} {{ {body} }} GROUP BY {vars} {having}")
     }

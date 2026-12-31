@@ -4,15 +4,22 @@ use crate::rewrite::test_queries::{parse, text};
 use crate::rewrite::{rewrite_query, rewrite_query_ref};
 use sparq_core::Graph;
 
-/// The first query becomes the second one.
+/// The first query becomes the second one. Other rewrites may change both.
 fn becomes(q: &str, expected: &str) {
     let new = rewrite_query(parse(q));
-    assert_eq!(text(&new), text(&parse(expected)), "{q}");
+    assert_eq!(text(&new), text(&rewrite_query(parse(expected))), "{q}");
     assert_eq!(rewrite_query_ref(&new), None, "a second time: {q}");
 }
 
+fn optionals(q: &spargebra::Query) -> usize {
+    text(q).matches("OPTIONAL").count()
+}
+
+/// The query keeps each `OPTIONAL`.
 fn stays(q: &str) {
-    assert_eq!(rewrite_query_ref(&parse(q)).map(|q| text(&q)), None, "{q}");
+    let q = parse(q);
+    let new = rewrite_query(q.clone());
+    assert_eq!(optionals(&q), optionals(&new), "{new}");
 }
 
 const NEED_C: [&str; 27] = [
@@ -327,14 +334,9 @@ fn where_it_must_stay() {
         // The condition does not decide which solutions of the left side there are.
         ("SELECT * {", "OPTIONAL { ?a :r ?d FILTER(?c > 1) } }"),
     ] {
-        let q = format!("{before} ?a :p ?b OPTIONAL {{ ?b :q ?c }} {after}");
-        let q = parse(&q);
-        let new = text(&rewrite_query_ref(&q).unwrap_or_else(|| q.clone()));
-        assert_eq!(
-            new.matches("OPTIONAL").count(),
-            text(&q).matches("OPTIONAL").count(),
-            "{new}"
-        );
+        stays(&format!(
+            "{before} ?a :p ?b OPTIONAL {{ ?b :q ?c }} {after}"
+        ));
     }
 }
 
@@ -410,7 +412,7 @@ fn long_queries_are_left_alone() {
     let side = "{ ?a :p ?b OPTIONAL { ?b :q ?c } }";
     let sides = vec![side; MAX_OPTIONALS + 1].join(" UNION ");
     let new = rewrite_query(parse(&format!("SELECT * {{ {sides} FILTER(?c > 1) }}")));
-    assert_eq!(text(&new).matches("OPTIONAL").count(), 1);
+    assert_eq!(optionals(&new), 1);
 }
 
 #[test]

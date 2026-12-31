@@ -1543,18 +1543,22 @@ SPARQL Update `USING` identity behavior.
   `sq-7d3dj.30.1`; design record `research/sp2bench-complex-shape-deficit.md` §2.1/§2.5/§4). With it ON,
   `PreparedQuery::parse` (the single seam every string query entry point funnels through) and the two
   EXPLAIN parse sites run the parsed `spargebra` algebra through `sparq_engine::rewrite::rewrite_query`
-  BEFORE evaluation. Two rewrites: **(a) equality substitution** — a `FILTER(?v = <iri>)` (also
+  BEFORE evaluation. Three rewrites: **(a) equality substitution** — a `FILTER(?v = <iri>)` (also
   `<iri> = ?v` / `sameTerm(?v, <iri>)`) whose `?v` occurs in the group's triple patterns folds the IRI
   constant INTO those patterns (turning a post-join FILTER over every enumerated row into a
-  constant-seeded indexed scan; `?v` is re-bound via `Extend` so it stays in scope), and **(b)
+  constant-seeded indexed scan; `?v` is re-bound via `Extend` so it stays in scope), **(b)
   anti-join** — `FILTER(!bound(?v), LeftJoin(A, B))` becomes `Minus(A, B)` when `?v` is certain in `B`,
   absent from `A`, and `A`/`B` share a certain variable (no variable of a `SERVICE` is certain: its
-  solutions may omit a binding). **IRI-only:** rewrite (a) fires ONLY for
+  solutions may omit a binding), and **(c) early filters** — a condition of a group moves below its
+  `OPTIONAL`, `UNION`, `MINUS` or `BIND`, or to a side of its join with a subquery, when that does not
+  change its value, so rows that fail never reach the operator; conditions with `EXISTS`, extension
+  functions, `RAND()` and the like stay in place, and below a `MINUS` or a join only cheap ones move.
+  **IRI-only:** rewrite (a) fires ONLY for
   `NamedNode` constants (`=` on IRIs is term-identity, so the substitution is exact); a **literal**
   equality (`?v = 1`, `?v = "1"^^xsd:decimal`) is NEVER rewritten — this is the deliberate avoidance
   contract for the open value-equality/decimal bug `sq-lr2ii`. Every rewrite is **bag-result-equivalent**
   (`query`/`ask`/`count`/`query_json` return the SAME answers on vs off — proven by
-  `tests/rewrite_pass.rs` plus the W3C conformance ratchet, which CI runs with the feature ON — the
+  `tests/rewrite_pass.rs` and `tests/early_filters.rs` plus the W3C conformance ratchet, which CI runs with the feature ON — the
   `sparq-conformance` harness lights it, and the nightly sparq-vs-oxigraph differential fuzzer covers
   the `FILTER(?v = <iri>)` trigger shape ON too since sq-7d3dj.30.13), and a shape that does
   not exactly meet a rewrite's conditions is left **verbatim** (conservative). `From<Query>` and

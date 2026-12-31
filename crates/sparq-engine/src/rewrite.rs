@@ -4,7 +4,7 @@
 //! `spargebra` algebra, applied once by [`crate::PreparedQuery::parse`] (and the
 //! EXPLAIN parse sites) BEFORE evaluation. It is the fix for the SP2Bench
 //! complex-shape latency deficit (design record:
-//! `research/sp2bench-complex-shape-deficit.md` §2.1 / §2.5 / §4). Five rewrites:
+//! `research/sp2bench-complex-shape-deficit.md` §2.1 / §2.5 / §4). Six rewrites:
 //!
 //! **(a) Equality substitution** — `FILTER(?v = <iri>)` (also `<iri> = ?v` and
 //! `sameTerm(?v, <iri>)`) whose `?v` occurs in the group's triple patterns folds
@@ -35,6 +35,11 @@
 //!
 //! **(e) Constant parts of conditions** are computed once: see `constants`.
 //!
+//! **(f) Early filters**: a condition moves below an operator that does not change its
+//! value: see `early_filters`.
+//!
+//! **(g) Groups with a constant key** are counted without it: see `constant_keys`.
+//!
 //! **Conservatism is load-bearing.** Any shape that does not *exactly* meet a
 //! rewrite's conditions is returned VERBATIM — the un-rewritten algebra is the
 //! current behaviour, so declining is always safe. The pass never crosses an
@@ -48,7 +53,9 @@ use spargebra::term::{NamedNodePattern, TermPattern, TriplePattern};
 use spargebra::Query;
 use std::borrow::Cow;
 
+mod constant_keys;
 mod constants;
+mod early_filters;
 mod inner_joins;
 #[cfg(test)]
 mod test_queries;
@@ -242,7 +249,10 @@ fn rewrite_pattern(p: &GraphPattern) -> Option<GraphPattern> {
             inner,
             variables: variables.clone(),
         }),
-        G::Distinct { inner } => r(inner).map(|inner| G::Distinct { inner }),
+        G::Distinct { inner } => match r(inner) {
+            Some(inner) => Some(constant_keys::distinct(inner)),
+            None => constant_keys::is_constant(inner).then(|| constant_keys::distinct(inner.clone())),
+        },
         G::Reduced { inner } => r(inner).map(|inner| G::Reduced { inner }),
         G::Slice {
             inner,
@@ -257,11 +267,13 @@ fn rewrite_pattern(p: &GraphPattern) -> Option<GraphPattern> {
             inner,
             variables,
             aggregates,
-        } => r(inner).map(|inner| G::Group {
-            inner,
-            variables: variables.clone(),
-            aggregates: aggregates.clone(),
-        }),
+        } => match r(inner) {
+            Some(inner) => Some(constant_keys::group(inner, variables.clone(), aggregates.clone())),
+            None if constant_keys::has_constant_key(inner, variables) => {
+                Some(constant_keys::group(inner.clone(), variables.clone(), aggregates.clone()))
+            }
+            None => None,
+        },
         G::Service {
             name,
             inner,
@@ -274,9 +286,9 @@ fn rewrite_pattern(p: &GraphPattern) -> Option<GraphPattern> {
     }
 }
 
-/// Reports a local or descendant rewrite, checking anti-join eligibility first.
-/// An owned child has already been rebuilt and must be moved through either
-/// pass (or retained under the original FILTER when both passes decline).
+/// Reports a local or descendant rewrite, checking anti-join eligibility first. An owned
+/// child has already been rebuilt and must be moved through any pass (or retained under
+/// the original FILTER when all passes decline).
 fn rewrite_filter(expr: &Expression, inner: Cow<'_, GraphPattern>) -> Option<GraphPattern> {
     if let Some(v) = as_not_bound(expr) {
         if let GraphPattern::LeftJoin {
@@ -296,6 +308,13 @@ fn rewrite_filter(expr: &Expression, inner: Cow<'_, GraphPattern>) -> Option<Gra
     let applied = equality_substitutions(expr, &inner);
     if !applied.is_empty() {
         return Some(equality_substitute(expr, inner, applied));
+    }
+    if let Some((early, late)) = early_filters::split(expr, &inner) {
+        let inner = early_filters::place(&early, inner.into_owned());
+        return match fold_and(late.into_iter().cloned().collect()) {
+            Some(late) => rewrite_filter(&late, Cow::Owned(inner)),
+            None => Some(inner),
+        };
     }
     match inner {
         Cow::Owned(inner) => Some(GraphPattern::Filter {
@@ -396,10 +415,7 @@ fn equality_substitute(
         }
     });
     match fold_and(residual) {
-        Some(residual_expr) => GraphPattern::Filter {
-            expr: residual_expr,
-            inner: Box::new(inner),
-        },
+        Some(residual) => rewrite_filter(&residual, Cow::Owned(inner)).expect("an owned pattern comes back"),
         None => inner,
     }
 }
@@ -884,12 +900,30 @@ mod tests {
     // ---- variable in an opaque OPTIONAL scope → declines ----
     #[test]
     fn opaque_scope_declines() {
-        // ?p occurs in an OPTIONAL (a LeftJoin, opaque) — the whole inner is a
-        // LeftJoin so the spine never reaches a substitutable BGP: not rewritten.
+        // Only some solutions of the subquery count, so no condition may move into it.
+        let raw = parse(&format!(
+            "{PFX} SELECT ?z WHERE {{ {{ SELECT ?z ?p {{ ?z ?p ?w }} LIMIT 5 }} FILTER(?p = ex:target) }}"
+        ));
+        assert_eq!(rewrite_query(raw.clone()), raw, "must decline when ?p spans an opaque scope");
+        // If ?p is certain before the OPTIONAL, the filter moves there. The OPTIONAL itself
+        // stays the same.
         let raw = parse(&format!(
             "{PFX} SELECT ?s WHERE {{ ?s ex:has ?p . OPTIONAL {{ ?z ?p ?w }} FILTER(?p = ex:target) }}"
         ));
-        assert_eq!(rewrite_query(raw.clone()), raw, "must decline when ?p spans an opaque scope");
+        let rewritten = rewrite_query(raw.clone());
+        let optional = |q: &Query| -> (GraphPattern, GraphPattern) {
+            let mut p = pattern_of(q).clone();
+            loop {
+                p = match p {
+                    GraphPattern::Project { inner, .. } | GraphPattern::Filter { inner, .. } => *inner,
+                    GraphPattern::LeftJoin { left, right, .. } => return (*left, *right),
+                    other => panic!("{other}"),
+                }
+            }
+        };
+        let ((_, before), (left, after)) = (optional(&raw), optional(&rewritten));
+        assert_eq!(after, before);
+        assert!(matches!(left, GraphPattern::Extend { .. }), "{left}");
     }
 
     // ---- anti-join rewrite fires ----
@@ -1332,7 +1366,7 @@ mod tests {
         assert_eq!(std::ptr::from_ref(right.as_ref()), right_allocation);
         assert_eq!(rewrite_pattern(filter).as_ref(), Some(&rewritten));
 
-        let expr = Expression::Literal(oxrdf::Literal::from(true));
+        let expr = Expression::FunctionCall(spargebra::algebra::Function::Rand, Vec::new());
         let rewritten = rewrite_filter(&expr, Cow::Owned(rewritten))
             .expect("a descendant rewrite must still be reported");
         let GraphPattern::Filter { inner, .. } = rewritten else {
@@ -1500,7 +1534,7 @@ mod tests {
             "?s ex:p ?v FILTER(?v > 7)",
             "?s ex:p ?v FILTER(?v = 1)",
             "?s ?p ?v FILTER(?p = ex:a && ?p = ex:b)",
-            "?s ex:p ?v OPTIONAL { ex:other ?v ?w } FILTER(?v = ex:a)",
+            "{ SELECT ?v ?w { ?z ?v ?w } LIMIT 5 } FILTER(?v = ex:a)",
             "?s ex:p ?v OPTIONAL { ex:other ex:q ?w } FILTER(!bound(?w))",
             "?s ex:p ?v FILTER EXISTS { ?x ?p ?o FILTER(?p = ex:a) }",
         ] {

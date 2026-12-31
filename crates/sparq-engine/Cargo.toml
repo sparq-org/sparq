@@ -324,6 +324,8 @@ yannakakis = ["semijoin-bitmap"]
 #       avoidance contract (research/sp2bench-complex-shape-deficit.md §4).
 #   (b) ANTI-JOIN — `FILTER(!bound(?v), LeftJoin(A, B))` where `?v` is certain in `B`, absent
 #       from `A`, and `A`/`B` share a certain variable, becomes `Minus(A, B)` (SP2Bench q07).
+#   (c) EARLY FILTERS — a condition moves below an OPTIONAL, UNION, MINUS or BIND of its group
+#       that does not change its value (tests/early_filters.rs).
 # Every rewrite is BAG-result-equivalent (validated by the W3C conformance suite run with the
 # feature ON + tests/rewrite_pass.rs); a shape that does not exactly meet the conditions is
 # left VERBATIM (conservative — unrewritten == current behaviour). OPT-IN and OFF by default:
