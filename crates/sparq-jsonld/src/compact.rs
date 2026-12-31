@@ -2620,7 +2620,7 @@ mod tests {
             let memo = c.memo.borrow();
             memo.get("http://ex/p").map(Vec::len)
         });
-        assert!(shapes.is_some_and(|n| n <= MEMO_SHAPES), "shapes {shapes:?}");
+        assert_eq!(shapes, Some(MEMO_SHAPES));
     }
 
     /// Only a context that reaches neither a remote context nor an `@import`, at any depth,

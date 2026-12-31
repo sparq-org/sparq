@@ -16,6 +16,8 @@
 use sparq_jsonld::compact::{compact, compact_expanded};
 use sparq_jsonld::{Json, JsonLdError, JsonLdErrorCode, JsonLdOptions, NoopLoader};
 
+mod common;
+
 /// Parse, compact, and serialise. The input is a (compact or expanded) JSON-LD
 /// document; `compact()` expands it natively first — so these tests exercise the
 /// REAL pipeline end to end.
@@ -868,6 +870,56 @@ fn a_number_or_boolean_keeps_its_direction() {
             );
         }
     }
+}
+
+#[test]
+fn an_iri_that_is_a_term_which_reads_the_value_differently_is_an_error() {
+    let context = r#"{"http://ex/p":{"@id":"http://ex/p","@container":"@list"}}"#;
+    // Written under the full IRI, the value would come back as a list.
+    let value = r#"[{"http://ex/p":[{"@value":"v"}]}]"#;
+    assert_eq!(run_err(value, context).code(), JsonLdErrorCode::InvalidSetOrListObject);
+    let list = r#"[{"http://ex/p":[{"@list":[{"@value":"v"}]}]}]"#;
+    assert_eq!(run_default(list, context), format!(r#"{{"@context":{context},"http://ex/p":["v"]}}"#));
+}
+
+/// What an IRI compacts to is remembered, for each role and kind of value apart.
+#[test]
+fn one_iri_compacts_differently_in_each_role() {
+    let context = r#"{
+        "@vocab":"http://ex/",
+        "xsd":"http://www.w3.org/2001/XMLSchema#",
+        "p":"http://ex/x",
+        "r":{"@reverse":"http://ex/x"},
+        "n":{"@id":"http://ex/x","@type":"xsd:integer"},
+        "i":{"@id":"http://ex/x","@type":"@id"},
+        "l":{"@id":"http://ex/x","@language":"en"}
+    }"#;
+    let node = |id: &str| {
+        format!(
+            r#"{{"@id":"{id}","@type":["http://ex/x"],
+            "http://ex/x":[
+                {{"@value":"v"}},
+                {{"@value":"5","@type":"http://www.w3.org/2001/XMLSchema#integer"}},
+                {{"@value":"w","@language":"en"}},
+                {{"@id":"http://ex/o"}},
+                {{"http://ex/q":[{{"@value":true}}]}},
+                {{"@value":"u","@language":"de"}},
+                {{"@value":7}}
+            ],
+            "@reverse":{{"http://ex/x":[{{"@id":"http://ex/s"}}]}}}}"#
+        )
+    };
+    let expected = |id: &str| {
+        format!(
+            r#"{{"@id":"{id}","r":{{"@id":"http://ex/s"}},"@type":"i","p":["v",{{"@language":"de","@value":"u"}},7],"n":"5","l":"w","i":["http://ex/o",{{"q":true}}]}}"#
+        )
+    };
+    // The second node finds everything remembered.
+    let input = format!("[{},{}]", node("http://ex/x"), node("http://ex/y"));
+    let got = Json::parse(&run_default(&input, context)).unwrap();
+    let nodes = Json::parse(&format!("[{},{}]", expected("http://ex/x"), expected("http://ex/y"))).unwrap();
+    let graph = got.get("@graph").expect("two nodes");
+    assert!(common::json_ld_equal(graph, &nodes), "{graph:?}");
 }
 
 // ---------------------------------------------------------------------------
