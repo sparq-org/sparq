@@ -1,0 +1,14 @@
+{
+ "pr": 8381,
+ "sha": "145b2bedac6b1a52d3116cdac790b6f9db08566c",
+ "title": "test(lws-ysync): notice changes to admission, presence and the log",
+ "message": "",
+ "thread": "cmsg_01SxfworQBfyevnJT75QXMSGNHYNnUxLEctS3Hgm5rL7by",
+ "joined": "2026-12-31T04:50:55.141275+00:00",
+ "hold_from": "2026-12-31T04:50:55.141275+00:00",
+ "reruns": 0,
+ "built_with": "",
+ "fixes_main": "",
+ "note": "",
+ "side_check_ok": ""
+}
