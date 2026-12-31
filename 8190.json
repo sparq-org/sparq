@@ -1,0 +1,14 @@
+{
+ "pr": 8190,
+ "sha": "3927a07338ed26a2c41d28e1ae868cac9a7ad6cd",
+ "title": "fix(engine): right answers from bound parameters and path listing",
+ "message": "",
+ "thread": "cmsg_01SxfworQBfyevnJT75QXMSGG78DbmPZBSmit8y7Npk7jP",
+ "joined": "2026-12-31T01:35:25.189352+00:00",
+ "hold_from": "2026-12-31T01:35:25.189352+00:00",
+ "reruns": 0,
+ "built_with": "",
+ "fixes_main": "",
+ "note": "",
+ "side_check_ok": ""
+}
