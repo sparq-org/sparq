@@ -359,6 +359,7 @@ pub(crate) fn open(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::artifacts::holds_with;
     use ark_relations::gr1cs::ConstraintSystem;
     use sparq_merkle_suite::columns::{SCHEMA, TEXT_SCHEMA};
 
@@ -508,7 +509,33 @@ mod tests {
                 }
             }
         }
+        // The absence of a credential is not a list of unused slots.
+        assert_ne!(crate::pq::dataset(&[]), registry::node([Fr::from(0); 4]));
         assert!(cs.is_satisfied().unwrap());
+    }
+
+    #[test]
+    fn a_member_is_one_of_four_children_at_each_level() {
+        let last = u32::MAX >> (32 - 2 * registry::DEPTH);
+        for index in [0, 1, 2, 3, 0b00_01_10_11, 0b11_10_01_00, last] {
+            let mut slot = Slot::blank();
+            slot.registry_index = index;
+            slot.registry_path = std::array::from_fn(|level| {
+                std::array::from_fn(|i| Fr::from((100 + 10 * level + i) as u64))
+            });
+            let cs = ConstraintSystem::<Fr>::new_ref();
+            let message = Wire::new_witness(cs.clone(), || Ok(Fr::from(7))).unwrap();
+            let root = member(&cs, &slot, &message).unwrap();
+            let path = registry::Membership {
+                index,
+                siblings: slot.registry_path,
+            };
+            assert_eq!(root.value().unwrap(), path.root(Fr::from(7)));
+            assert!(cs.is_satisfied().unwrap(), "{index}");
+            // Every child stays as it was, so only the membership at the lowest level can fail.
+            let holds = |message: u64| holds_with(cs.clone(), &[Fr::from(message)]);
+            assert!(holds(7) && !holds(8), "{index}");
+        }
     }
 
     #[test]

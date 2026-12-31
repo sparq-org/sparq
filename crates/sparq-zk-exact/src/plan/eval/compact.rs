@@ -382,8 +382,7 @@ mod tests {
             // The liveness bit and the table come first.
             let own = 1 + 6 * honest.len();
             let words = &signed.assignments.witness_assignment[..own];
-            cs.borrow_mut().unwrap().assignments.witness_assignment[..own].copy_from_slice(words);
-            cs.is_satisfied().unwrap()
+            crate::artifacts::holds_with(cs, words)
         };
         assert!(accepted(&honest));
         let mut repeated = honest.clone();

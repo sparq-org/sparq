@@ -531,6 +531,51 @@ fn registry_holder_binding() {
     assert!(satisfied_pq(rel));
 }
 
+// Each used slot holds another credential, and the key of every holder is proved.
+#[test]
+fn registry_slots_hold_other_credentials_and_prove_their_holders() {
+    let doc = |s: &str, seed| {
+        age(1, &["2009-05-23"]) + &pq_binding(seed) + &format!("<urn:{s}> <urn:p> <urn:o> .\n")
+    };
+    let docs = [(1, doc("a", 9)), (1, doc("b", 8)), (1, doc("c", 9))];
+    let (issuers, wallet) = wallet(columns::SCHEMA, &docs);
+    let mut r = pq_request(issuers, QUERY);
+    r.max_credentials = 2;
+    r.checks.holder_binding = Some(vec![]);
+    let plan = r.admit(r.verification_key).unwrap();
+    let keys = [9, 8].map(|seed| registry::HolderSecret::from_seed([seed; 32]));
+    let inputs = Inputs {
+        holder_secrets: &keys,
+        ..chosen()
+    };
+    let select = |pair: [usize; 2]| {
+        Relation::select(&r, &plan, &pair.map(|i| &wallet[i]), &inputs).unwrap()
+    };
+    for (pair, holders) in [([0, 1], 2), ([0, 2], 1)] {
+        let rel = select(pair);
+        assert!(satisfied_pq(rel.clone()));
+        for i in 0..2 {
+            let mut wrong = rel.clone();
+            wrong.slots[i].holder_secret += Fr::from(1);
+            assert_eq!(satisfied_pq(wrong), i >= holders, "{pair:?} {i}");
+        }
+    }
+    // A prover without the native rule can put one credential into both slots.
+    let rel = select([0, 2]);
+    let messages = [0, 2].map(|i| wallet[i].message());
+    let secret = rel.slots[0].holder_secret;
+    let satisfied = |pair: [usize; 2]| {
+        let mut rel = rel.clone();
+        rel.slots = pair.map(|i| rel.slots[i].clone()).to_vec();
+        rel.slots[0].holder_secret = secret;
+        let digest = crate::pq::dataset(&pair.map(|i| messages[i]));
+        rel.statement.pq_commitment = crate::pq::commit(digest, rel.pq_blinder);
+        satisfied_pq(rel)
+    };
+    assert!(satisfied([0, 1]) && satisfied([1, 0]));
+    assert!(!satisfied([0, 0]) && !satisfied([1, 1]));
+}
+
 static PARITY_TEMPLATES: std::sync::Mutex<
     Vec<(
         crate::admission::Shape,

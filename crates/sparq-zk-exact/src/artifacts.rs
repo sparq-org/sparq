@@ -288,6 +288,18 @@ fn extract(cs: ConstraintSystemRef<Fr>) -> Template {
     }
 }
 
+/// Whether the rows of `cs` hold with `words` in place of its first witness values. The system
+/// keeps the value of each linear combination, so `is_satisfied` does not see such a change.
+#[cfg(test)]
+pub(crate) fn holds_with(cs: ConstraintSystemRef<Fr>, words: &[Fr]) -> bool {
+    cs.finalize();
+    let mut z = cs.instance_assignment().expect("assigned");
+    let inputs = z.len();
+    z.extend(cs.witness_assignment().expect("assigned"));
+    z[inputs..][..words.len()].copy_from_slice(words);
+    extract(cs).check(&z).is_ok()
+}
+
 // Only locally compiled matrices and the local reduction determine this template.
 static BASE_TEMPLATE: OnceLock<Arc<Template>> = OnceLock::new();
 
