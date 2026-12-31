@@ -5,7 +5,7 @@
  "message": "New tests for the code that saves, locks and recovers a store, and for the\ndictionary built on disk. They come from planted faults that no test noticed.\n\nAddresses #2625\n\nClaude-Session: https://claude.ai/code/session_016VTbNjpTEp5vdu5uJQgNWK\n",
  "thread": "cmsg_01SxfworQBfyevnJT75QXMSGCthMumYdoaqjAXxKFCvoeV",
  "joined": "2026-12-31T01:21:08.656753+00:00",
- "hold_from": "2026-12-31T10:32:41.755329+00:00",
+ "hold_from": "2026-12-31T14:06:20.424447+00:00",
  "reruns": 0,
  "built_with": "",
  "fixes_main": "",

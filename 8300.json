@@ -5,7 +5,7 @@
  "message": "A fold in memory sorted all triples again for each index order, wrote every\nterm into a new dictionary and hashed it, and counted the statistics of all\npredicates. `sparq-server` folds during a commit, so the commit waited for it.\n\nNow the sorted changes are merged into each order, on several threads. The\ndictionary is copied with its lookup table before the new terms are added,\nand only predicates that changed are counted. When more than half of the\ntriples are new, and for a base opened from disk, the fold sorts as before.\nThe result is the same.\n\nClaude-Session: https://claude.ai/code/session_016VTbNjpTEp5vdu5uJQgNWK\n",
  "thread": "cmsg_01SxfworQBfyevnJT75QXMSGCthMumYdoaqjAXxKFCvoeV",
  "joined": "2026-12-31T03:24:54.213521+00:00",
- "hold_from": "2026-12-31T10:32:41.755329+00:00",
+ "hold_from": "2026-12-31T14:06:20.424447+00:00",
  "reruns": 0,
  "built_with": "",
  "fixes_main": "",
