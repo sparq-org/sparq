@@ -29,6 +29,12 @@
   features: "d-entail"
   test: true
 
+# The functions and predicates of RIF-DTB as N3 predicates, without the RIF rule reader.
+- name: "sparq-reason (rif-builtins)"
+  crate: "sparq-reason"
+  features: "rif-builtins"
+  test: true
+
 - name: "sparq-reason (rif-core)"
   crate: "sparq-reason"
   features: "rif-core"

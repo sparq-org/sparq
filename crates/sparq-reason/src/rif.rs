@@ -42,8 +42,9 @@
 //! Documents containing a transitivity rule use the N3 chainer's path
 //! evaluation, which extends paths through generating edges.
 //!
-//! The N3 matcher supplies comparisons, functions, list membership,
-//! unification and term-size checks. Trailing builtins share temporary
+//! [`crate::rif_dtb`] evaluates the builtins on typed values, and the N3 matcher
+//! supplies unification and term-size checks. A literal is lowered to the one term of
+//! its value, so results join with facts by value. Trailing builtins share temporary
 //! results directly. Lists passed between steps have evaluation-local ids.
 //! Stored lists and structural patterns use the term chainer directly,
 //! including shared RDF cells on output. The same path preserves the N3
@@ -58,6 +59,7 @@ use crate::n3::kernel::{
 };
 use crate::n3::{self, parser, Term as N3Term};
 use crate::xsd_facets::integer_facet_bounds;
+pub use crate::rif_dtb::{Builtin, Datatype};
 use sparq_core::dict::{Dict, Id};
 // sq-anyad — the SHARED value-space numeric tower: the RIF Equal-atom
 // path decides distinct-ground NUMERIC equality with the substrate's own
@@ -77,10 +79,6 @@ const RDFS_SUBCLASS_OF: &str = "http://www.w3.org/2000/01/rdf-schema#subClassOf"
 const XSD: &str = "http://www.w3.org/2001/XMLSchema#";
 /// The one EXACT non-integer numeric tier — see [`exact_decimal_lexical`].
 const XSD_DECIMAL: &str = "http://www.w3.org/2001/XMLSchema#decimal";
-/// N3 builtin namespaces the RIF builtins lower onto (the chainer recognises these).
-const MATH: &str = "http://www.w3.org/2000/10/swap/math#";
-const STRING: &str = "http://www.w3.org/2000/10/swap/string#";
-const LIST: &str = "http://www.w3.org/2000/10/swap/list#";
 
 /// RIF features deliberately NOT implemented by this Core front-end — reported as
 /// documented out-of-scope (never faked into a passing test). RIF-Core is the
@@ -98,18 +96,6 @@ pub const UNIMPLEMENTED: &[&str] = &[
     "uninterpreted function symbols / nested function terms (RIF-BLD)",
     "disjunction (Or) in rule bodies",
     "the RIF/XML presentation-syntax importer (this front-end takes the in-engine model)",
-    // DEFERRED BUILTINS — soundly not mapped, each with its precise reason (§3.2):
-    // sq-pbz04.5.2
-    "func:numeric-integer-divide DEFERRED: F&O op:numeric-integer-divide truncates \
-     toward zero; EYE/N3 math:integerQuotient is floor division. They diverge on any \
-     negative operand (−7 idiv 2 = −3 vs floor(−3.5) = −4). A truncating N3-side \
-     builtin or RIF-side compilation is needed — deferred.",
-    "func:numeric-mod DEFERRED: F&O op:numeric-mod result follows dividend sign; \
-     math:remainder is integer-only with divisor-sign semantics. Mixed-sign operands \
-     diverge — deferred.",
-    "pred:matches DEFERRED: XPath/XSD regex dialect ≠ Rust regex crate dialect \
-     (e.g. XSD character-class subtraction is not supported). A mapping cannot fail \
-     closed on dialect-divergent patterns without a real XSD-regex front-end — deferred.",
     // sq-pbz04.5.4 / sq-26vwp — Equal-atom handling:
     // Equal in a rule CONCLUSION is REJECTED (RIF-Core syntactic restriction) via
     // RifError::EqualInConclusion. Body Equal is resolved at compile time by
@@ -129,18 +115,12 @@ pub const UNIMPLEMENTED: &[&str] = &[
      fail-closed. Variable and mixed body Equal (?x=?y, \
      ?x=t) are handled soundly by compile-time substitution/unification (sq-26vwp); body \
      t=t works.",
-    "guard predicates (pred:is-literal-integer etc.) DEFERRED: would require inventing \
-     non-EYE N3 builtins, polluting the chainer's EYE-differential story — deferred.",
-    "func:substring / func:substring-before / func:substring-after / func:string-join / \
-     func:compare DEFERRED: no semantically-matching N3 target exists today \
-     (string:scrape is regex capture, not substring) — deferred.",
-    "list utility builtins (func:get/sublist/reverse/index-of/insert-before/remove/\
-     union/distinct-values/except / pred:is-list) DEFERRED: no 1:1 N3 target; \
-     multi-triple lowerings change the producer/consumer shape and its safety analysis \
-     — deferred.",
-    "date/time/duration builtins DEFERRED: no shared temporal tower exists (the \
-     chainer's time: support is partial/EYE-shaped; sparq-substrate has no temporal \
-     module) — deferred wholesale; a temporal seam is its own future design record.",
+    // Built-ins: all of RIF-DTB is there; what a call cannot decide has no value.
+    "regular expressions with a Unicode block name (\\p{IsGreek}) or a back-reference \
+     (pred:matches, func:replace) — such a call is reported as undecided, never as false",
+    "XML content beyond elements with one attribute (rdf:XMLLiteral with namespaces, \
+     several attributes, comments or processing instructions): whether it is canonical \
+     is not decided",
 ];
 
 /// A RIF-Core term: a constant (IRI or typed literal), a universally-quantified
@@ -194,149 +174,18 @@ impl Term {
         }
     }
 
-    /// Lower to the N3 term model.
+    /// Lower to the N3 term model. A literal becomes the one term of its value, so that
+    /// `"01"^^xs:byte` joins with `1` and with the results of the built-ins.
     fn to_n3(&self) -> N3Term {
         match self {
             Term::Iri(i) => N3Term::Iri(i.clone()),
-            Term::Lit { lex, datatype } => N3Term::Lit(lex.clone(), datatype.clone(), None),
+            Term::Lit { lex, datatype } => {
+                let literal = N3Term::Lit(lex.clone(), datatype.clone(), None);
+                crate::rif_dtb::canonical(&literal).unwrap_or(literal)
+            }
             Term::Var(v) => N3Term::Var(v.clone()),
             Term::List(items) => N3Term::List(items.iter().map(Term::to_n3).collect()),
         }
-    }
-}
-
-/// A RIF-Core **builtin** call — an externally-defined `func:`/`pred:` term.
-///
-/// RIF-Core imports these from XPath/XQuery 1.0 F&O. This front-end models the
-/// numeric / string / list / datatype subset the expressivity suite exercises;
-/// each lowers to the equivalent N3 builtin the chainer evaluates. A builtin is
-/// either a **predicate** (`pred:…`, a body filter — `is_filter()`) or a
-/// **function** (`func:…`, computes its last argument from the earlier ones).
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum Builtin {
-    // --- numeric predicates (pred:numeric-*) — body filters ---
-    /// `pred:numeric-equal` (a = b).
-    NumericEqual,
-    /// `pred:numeric-less-than` (a < b).
-    NumericLessThan,
-    /// `pred:numeric-greater-than` (a > b).
-    NumericGreaterThan,
-    /// `pred:numeric-greater-than-or-equal` (a >= b).
-    NumericNotLessThan,
-    /// `pred:numeric-less-than-or-equal` (a <= b).
-    NumericNotGreaterThan,
-    // --- numeric functions (func:numeric-*) — compute the result arg ---
-    /// `func:numeric-add` (c = a + b).
-    NumericAdd,
-    /// `func:numeric-subtract` (c = a - b).
-    NumericSubtract,
-    /// `func:numeric-multiply` (c = a * b).
-    NumericMultiply,
-    /// `func:numeric-divide` (c = a / b).
-    NumericDivide,
-    // --- string predicates / functions ---
-    /// `func:contains` (predicate use: a contains b).
-    StringContains,
-    /// `func:starts-with` (predicate use).
-    StringStartsWith,
-    /// `func:ends-with` (predicate use).
-    StringEndsWith,
-    /// `func:concat` (function: c = concat(a, b)).
-    StringConcat,
-    /// `func:string-length` (function: n = length(a)).
-    StringLength,
-    // --- list functions / predicates ---
-    /// `pred:list-contains` (predicate: list contains member).
-    ListContains,
-    /// list length (function: n = length(list)).
-    ListLength,
-    // sq-pbz04.5.2 — 5 soundly-mapped builtins (§3.1 equivalences):
-    /// `pred:numeric-not-equal` (a ≠ b) — N3 target: `math:notEqualTo`.
-    /// §3.1 equivalence: both are numeric value-space inequality over the same
-    /// promotion tower; the chainer's `MathNe` exists and is exercised by the N3
-    /// suites.
-    NumericNotEqual,
-    /// `func:upper-case` (maps string to upper case) — N3 target: `string:upperCase`.
-    /// §3.1 equivalence: XPath `fn:upper-case` uses default Unicode case mapping ≙
-    /// Rust `str::to_uppercase` (same default, no locale/tailored mappings on either
-    /// side).
-    StringUpperCase,
-    /// `func:lower-case` (maps string to lower case) — N3 target: `string:lowerCase`.
-    /// §3.1 equivalence: symmetric to upper-case.
-    StringLowerCase,
-    /// `func:encode-for-uri` (RFC 3986 percent-encoding) — N3 target: `string:encodeForUri`.
-    /// §3.1 equivalence: the chainer's builtin is documented as exactly XPath
-    /// `fn:encode-for-uri` (RFC 3986 unreserved-set, uppercase hex) — definitionally
-    /// the same function.
-    StringEncodeForUri,
-    /// `func:concatenate` (list concatenation) — N3 target: `list:append`.
-    /// §3.1 equivalence: both concatenate a sequence of lists into one list,
-    /// order-preserving; the chainer's `Append` takes `( list… )` which matches
-    /// DTB's variadic signature. Variadic: `arity()` returns the MINIMUM (2 = at
-    /// least one input list + one output); validate uses `>=` for this variant.
-    ListConcatenate,
-}
-
-impl Builtin {
-    /// `true` for the **predicate** builtins (used as a body filter, all args are
-    /// inputs); `false` for the **function** builtins (the LAST argument is the
-    /// computed output, the earlier ones are inputs).
-    pub fn is_filter(self) -> bool {
-        matches!(
-            self,
-            Builtin::NumericEqual
-                | Builtin::NumericLessThan
-                | Builtin::NumericGreaterThan
-                | Builtin::NumericNotLessThan
-                | Builtin::NumericNotGreaterThan
-                | Builtin::NumericNotEqual // sq-pbz04.5.2
-                | Builtin::StringContains
-                | Builtin::StringStartsWith
-                | Builtin::StringEndsWith
-                | Builtin::ListContains
-        )
-    }
-
-    /// Exact argument arity (including the result arg for function builtins).
-    /// For variadic builtins (`is_variadic()` is true) this is the MINIMUM arity;
-    /// validation uses `>=` instead of `==`.
-    fn arity(self) -> usize {
-        match self {
-            // binary predicates
-            Builtin::NumericEqual
-            | Builtin::NumericLessThan
-            | Builtin::NumericGreaterThan
-            | Builtin::NumericNotLessThan
-            | Builtin::NumericNotGreaterThan
-            | Builtin::NumericNotEqual // sq-pbz04.5.2
-            | Builtin::StringContains
-            | Builtin::StringStartsWith
-            | Builtin::StringEndsWith
-            | Builtin::ListContains => 2,
-            // binary-input functions producing one result
-            Builtin::NumericAdd
-            | Builtin::NumericSubtract
-            | Builtin::NumericMultiply
-            | Builtin::NumericDivide
-            | Builtin::StringConcat => 3,
-            // unary-input functions producing one result
-            Builtin::StringLength
-            | Builtin::ListLength
-            | Builtin::StringUpperCase  // sq-pbz04.5.2
-            | Builtin::StringLowerCase
-            | Builtin::StringEncodeForUri => 2,
-            // variadic list concat: MINIMUM arity (1 input + 1 output = 2)
-            // sq-pbz04.5.2
-            Builtin::ListConcatenate => 2,
-        }
-    }
-
-    /// `true` only for the variadic-arity builtins (`func:concatenate`), where
-    /// `arity()` returns the **minimum** accepted argument count and `validate`
-    /// uses a `>=` check. All other builtins have a fixed arity (`==` check).
-    // sq-pbz04.5.2
-    pub fn is_variadic(self) -> bool {
-        matches!(self, Builtin::ListConcatenate)
     }
 }
 
@@ -501,7 +350,7 @@ pub enum RifError {
         op: Builtin,
         /// The supplied argument count.
         got: usize,
-        /// The expected argument count.
+        /// The nearest argument count it takes, counting a function's result.
         want: usize,
     },
     /// A builtin appeared in a rule HEAD (builtins are body-only).
@@ -663,17 +512,15 @@ impl Document {
             for atom in &resolved.body {
                 match atom {
                     Atom::Builtin { op, args } => {
-                        // sq-pbz04.5.2 — variadic builtins use >= check.
-                        let arity_ok = if op.is_variadic() {
-                            args.len() >= op.arity()
-                        } else {
-                            args.len() == op.arity()
-                        };
-                        if !arity_ok {
+                        // A function's last argument is its result.
+                        let result = usize::from(!op.is_filter());
+                        if !args.len().checked_sub(result).is_some_and(|n| op.takes(n)) {
+                            let (min, max) = op.inputs();
+                            let want = max.filter(|&m| args.len() > m + result).unwrap_or(min);
                             return Err(RifError::BadBuiltinArity {
                                 op: *op,
                                 got: args.len(),
-                                want: op.arity(),
+                                want: want + result,
                             });
                         }
                         if op.is_filter() {
@@ -725,7 +572,8 @@ impl Document {
 
     /// Lower the (validated) document to an N3 source string. Facts become
     /// top-level triples; implications become `{ body } => { head }` N3 rules. The
-    /// builtins lower to their `math:`/`string:`/`list:` N3 equivalents.
+    /// builtins keep their `func:` and `pred:` names, which N3 rules here read as calls
+    /// too (feature `rif-builtins`).
     ///
     /// Returns [`RifError`] if validation fails (so a caller cannot run an unsafe
     /// document by going straight to lowering).
@@ -1263,40 +1111,17 @@ fn term_contains_var(t: &Term, v: &str) -> bool {
     }
 }
 
-/// Lower a builtin call to its N3 builtin triple. Predicate builtins become
-/// `arg0 math:lessThan arg1` etc.; function builtins become
-/// `( in0 in1 ) math:sum out`.
+/// Lower a call to the N3 form of the same built-in: `( arguments ) pred:name true` for a
+/// predicate, `( arguments ) func:name result` for a function.
 fn lower_builtin(op: Builtin, args: &[Term]) -> [N3Term; 3] {
-    let (ns, name) = match op {
-        Builtin::NumericEqual => (MATH, "equalTo"),
-        Builtin::NumericLessThan => (MATH, "lessThan"),
-        Builtin::NumericGreaterThan => (MATH, "greaterThan"),
-        Builtin::NumericNotLessThan => (MATH, "notLessThan"),
-        Builtin::NumericNotGreaterThan => (MATH, "notGreaterThan"),
-        Builtin::NumericNotEqual => (MATH, "notEqualTo"),
-        Builtin::NumericAdd => (MATH, "sum"),
-        Builtin::NumericSubtract => (MATH, "difference"),
-        Builtin::NumericMultiply => (MATH, "product"),
-        Builtin::NumericDivide => (MATH, "quotient"),
-        Builtin::StringContains => (STRING, "contains"),
-        Builtin::StringStartsWith => (STRING, "startsWith"),
-        Builtin::StringEndsWith => (STRING, "endsWith"),
-        Builtin::StringConcat => (STRING, "concatenation"),
-        Builtin::StringLength => (STRING, "length"),
-        Builtin::StringUpperCase => (STRING, "upperCase"),
-        Builtin::StringLowerCase => (STRING, "lowerCase"),
-        Builtin::StringEncodeForUri => (STRING, "encodeForUri"),
-        Builtin::ListLength => (LIST, "length"),
-        Builtin::ListContains => (LIST, "member"),
-        Builtin::ListConcatenate => (LIST, "append"),
-    };
-    let (object, inputs) = args.split_last().expect("validated arity");
-    let subject = if inputs.len() == 1 && !op.is_variadic() {
-        inputs[0].to_n3()
+    let (inputs, object) = if op.is_filter() {
+        (args, N3Term::Lit("true".into(), parser::XSD_BOOLEAN.into(), None))
     } else {
-        N3Term::List(inputs.iter().map(Term::to_n3).collect())
+        let (result, inputs) = args.split_last().expect("validated arity");
+        (inputs, result.to_n3())
     };
-    [subject, N3Term::Iri(format!("{ns}{name}")), object.to_n3()]
+    let subject = N3Term::List(inputs.iter().map(Term::to_n3).collect());
+    [subject, N3Term::Iri(op.iri()), object]
 }
 
 /// Render one N3 triple `s p o`.
@@ -1474,9 +1299,9 @@ mod tests {
     fn builtin_arity_and_filter_flags() {
         assert!(Builtin::NumericLessThan.is_filter());
         assert!(!Builtin::NumericAdd.is_filter());
-        assert_eq!(Builtin::NumericAdd.arity(), 3);
-        assert_eq!(Builtin::NumericLessThan.arity(), 2);
-        assert_eq!(Builtin::StringLength.arity(), 2);
+        assert_eq!(Builtin::NumericAdd.inputs(), (2, Some(2)));
+        assert_eq!(Builtin::NumericLessThan.inputs(), (2, Some(2)));
+        assert_eq!(Builtin::StringLength.inputs(), (1, Some(1)));
     }
 
     #[test]

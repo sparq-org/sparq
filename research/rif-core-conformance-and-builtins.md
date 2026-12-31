@@ -63,6 +63,12 @@ is exactly the divergence risk seam 2 exists to kill. The lean-core invariant
 
 ## 3. Builtin surface — sound-to-map now vs honestly deferred
 
+> **Superseded for the builtins (#2899).** `sparq_reason::rif_dtb` implements the builtins of
+> RIF-DTB with the semantics of the standard instead of mapping them to `math:`/`string:`/`list:`,
+> so none of the deferrals of §3.2 is left. The mappings of §3.1 are gone too: they converted
+> strings to numbers, which RIF-DTB does not. What a call cannot decide is listed in the
+> documentation of the module. The rest of this section is the record of the first design.
+
 RIF-Core imports its builtins from XPath/XQuery 1.0 F&O via RIF-DTB. The existing 16
 builtins already map (numeric add/sub/mul/div + the five comparisons, string
 contains/starts-with/ends-with/concat/length, list contains/length). The expansion

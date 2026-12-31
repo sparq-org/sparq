@@ -1528,6 +1528,12 @@ use std::cell::Cell;
 use std::rc::Rc;
 
 const SWAP_NS: &str = "http://www.w3.org/2000/10/swap/";
+
+/// Whether a premise predicate computes, or matches more than the stored triples of `p`.
+fn n3_computes(p: &str) -> bool {
+    p.starts_with(SWAP_NS) || p == N3_RDF_FIRST || p == N3_RDF_REST || crate::n3::rif::named(p).is_some()
+}
+
 const N3_LOG: &str = "http://www.w3.org/2000/10/swap/log#";
 const N3_STR: &str = "http://www.w3.org/2000/10/swap/string#";
 const N3_XSD_STRING: &str = "http://www.w3.org/2001/XMLSchema#string";
@@ -2453,7 +2459,7 @@ fn n3_compile(parsed: &n3p::Parsed) -> Result<N3Compiled, String> {
                     let Some(ip) = n3_pred_iri(&ia[1]) else {
                         return Err(format!("rule {rix}: variable predicate inside notIncludes"));
                     };
-                    if ip.starts_with(SWAP_NS) || ip == N3_RDF_FIRST || ip == N3_RDF_REST {
+                    if n3_computes(ip) {
                         return Err(format!("rule {rix}: builtin inside notIncludes pattern"));
                     }
                     if !n3_simple_term(&ia[0]) || !n3_simple_term(&ia[2]) {
@@ -2464,7 +2470,7 @@ fn n3_compile(parsed: &n3p::Parsed) -> Result<N3Compiled, String> {
                 guards.push(inner.clone());
                 continue;
             }
-            if p.starts_with(SWAP_NS) || p == N3_RDF_FIRST || p == N3_RDF_REST {
+            if n3_computes(p) {
                 return Err(format!("rule {rix}: unsupported builtin predicate {p}"));
             }
             // Plain join atom.
