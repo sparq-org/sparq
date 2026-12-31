@@ -1,0 +1,14 @@
+{
+ "pr": 8135,
+ "sha": "42ff4aa23304380047350ef037041a822b8c22a8",
+ "title": "fix(engine): cast doubles to strings as XPath defines it",
+ "message": "",
+ "thread": "cmsg_01SxfworQBfyevnJT75QXMSGUgFCYPSuFPKjt5TC4qePxg",
+ "joined": "2026-12-31T00:11:27.225481+00:00",
+ "hold_from": "2026-12-31T00:11:27.225481+00:00",
+ "reruns": 0,
+ "built_with": "",
+ "fixes_main": "",
+ "note": "",
+ "side_check_ok": ""
+}
