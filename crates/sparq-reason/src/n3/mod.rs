@@ -55,6 +55,8 @@
 //! failure (this engine's documented idiom). `log:supports` first closes the
 //! scope under its own `=>` rules.
 //!
+//! `{ … } => false` is an inference fuse, as in EYE: the run fails when the premise holds.
+//!
 //! Backward rules (`<=`, log:isImpliedBy) are GOAL-DIRECTED, matching EYE:
 //! they never fire forward; a forward-rule premise atom resolves against
 //! backward conclusions SLD-style (standardized apart, depth-bounded by
@@ -961,6 +963,19 @@ impl FactIndex {
         true
     }
 
+    /// Let a premise atom that names its predicate match `rule`, a statement such as
+    /// `{ … } => false`, as EYE does. It is no fact: a variable predicate doesn't find it,
+    /// and the closure doesn't list it.
+    fn assert_rule(&mut self, rule: [Term; 3]) {
+        if !self.states_rule(&rule) {
+            self.p.entry(rule[1].clone()).or_default().append(SharedFact::new(rule));
+        }
+    }
+
+    fn states_rule(&self, rule: &[Term; 3]) -> bool {
+        self.p.get(&rule[1]).is_some_and(|pred| pred.rows.iter().any(|row| **row == *rule))
+    }
+
     /// Preserve candidate order and stop as soon as the join runs out of work allowance.
     fn visit_candidates<'a>(
         &'a self,
@@ -1841,6 +1856,11 @@ pub struct ProofStep {
 /// Returns an error for unsupported quantifier placements, parse failures,
 /// negation cycles, incomplete negation reads or terms without a dictionary
 /// representation. Use [`reason_n3_terms`] for a closure with universal facts.
+///
+/// A rule `{ … } => false` says what must not hold. When its premise holds in the closure,
+/// the run fails with an error that starts with `n3: inference fuse` and shows the premise
+/// with its values. That goes for every entry point of this module. Such a rule inside a
+/// quoted formula is not read, and neither is one that another rule derives.
 pub fn reason_n3(dict: &mut Dict, src: &str) -> Result<Vec<[Id; 3]>, String> {
     reason_n3_in(dict, src, NegationCycles::Reject, &Truncation::top_level())
 }
@@ -1900,9 +1920,11 @@ fn materialize_parsed<K: KeyMode>(
     truncated: &Truncation,
     mode: StepMode,
 ) -> Result<N3ProofRun, String> {
+    // The borrowing paths take every statement for a fact.
+    let only_facts = !parsed.facts.iter().any(|f| parser::boolean_rule(f).is_some());
     // Borrow only distinct assertions. On a repeat, let the index consume the
     // original sequence and drop duplicates before list expansion and interning.
-    if parsed.rules.is_empty() && parsed.backward_rules.is_empty() {
+    if only_facts && parsed.rules.is_empty() && parsed.backward_rules.is_empty() {
         if let Some((unique, atomic)) = FactSet::unique_assertions(&parsed.facts) {
             // Even an empty document runs one closing round. Check the distinct
             // fact count and deadline before writing anything to the dictionary.
@@ -1911,6 +1933,7 @@ fn materialize_parsed<K: KeyMode>(
         }
     }
     if !K::COLLECT
+        && only_facts
         && mode == StepMode::None
         && !parsed.rules.is_empty()
         && parsed.backward_rules.is_empty()
@@ -2622,6 +2645,9 @@ pub fn reason_n3_pass_all(src: &str, vars: RuleVars) -> Result<String, String> {
     // Clone the rules BEFORE the closure runs: `run_closure` reorders each premise for
     // builtin readiness, and the echo should reflect the document, not that plan.
     let (rules, backward_rules) = (parsed.rules.clone(), parsed.backward_rules.clone());
+    // `{ … } => false` is a statement to the writer, as it is to the parser.
+    let booleans: Vec<[Term; 3]> =
+        parsed.facts.iter().filter(|f| parser::boolean_rule(f).is_some()).cloned().collect();
     let (facts, _steps, _) = run_closure(
         parsed,
         None,
@@ -2635,7 +2661,7 @@ pub fn reason_n3_pass_all(src: &str, vars: RuleVars) -> Result<String, String> {
     // Universals are written as their own IRIs under `@forAll` declarations, so the output
     // re-parses to the very same `__ua.<iri>` terms — the identity a second reasoning pass
     // produces too (GH #5391, GH #6701 review).
-    let facts: Vec<&[Term; 3]> = facts.iter().collect();
+    let facts: Vec<&[Term; 3]> = facts.iter().chain(&booleans).collect();
     let echoed: Vec<(&Rule, RuleKind)> = rules
         .iter()
         .map(|r| (r, RuleKind::Forward))
@@ -3917,6 +3943,15 @@ fn run_closure_in(
     own_universals: &str,
     escape: &Escape,
 ) -> Result<Closure, String> {
+    let mut parsed = parsed;
+    // A document's `{ … } => false` runs with its rules, after them. One that a nested run
+    // closes stays a statement of its formula.
+    let n_rules = parsed.rules.len();
+    let boolean_rules = if own_universals == serialize::UNIVERSAL_VAR {
+        take_boolean_rules(&mut parsed)
+    } else {
+        Vec::new()
+    };
     validate_rule_quantifiers(&parsed)?;
     // [SONNET-4.6] Rule existentials live in a namespace proven fresh against
     // every blank label in the parsed source, preventing a literal `_:__sk…`
@@ -3948,7 +3983,7 @@ fn run_closure_in(
     }
     // Quote before scheduling or renaming the executable rules. A conclusion's
     // binder stays local in the statement even when firing promotes it.
-    let implications = implication_evidence(&rules, &rules);
+    let implications = implication_evidence(&rules[..n_rules], &rules);
     if let Some(suffix) = own_universals.strip_prefix(LIFTED_UNIVERSAL) {
         let asserted = format!("{CLOSURE_CONCLUSION_UNIVERSAL}{suffix}");
         for r in &mut rules {
@@ -3976,6 +4011,7 @@ fn run_closure_in(
     // loop below. Rules on a cycle through negation follow `cycles`.
     let strata = strata::stratify(&rules, &backward_rules, cycles)?;
     let mut facts = FactIndex::from_iter(facts0);
+    boolean_rules.into_iter().for_each(|rule| facts.assert_rule(rule));
     let mut bw = BwCtx::new(&backward_rules, truncated.clone(), visited);
     bw.implications = implications;
     #[cfg(feature = "explain")]
@@ -4047,8 +4083,9 @@ fn run_closure_in(
         .zip(&premise_meta)
         .zip(&concl_meta)
         .map(|((r, us), (_, concl_vars))| {
-            // A recorded proof names the premises, which takes the whole binding.
-            let read = (!record_premises).then_some(&concl_vars[..]);
+            // A recorded proof names the premises, which takes the whole binding, and so does
+            // the error of a rule that concludes nothing.
+            let read = (!record_premises && !r.conclusion.is_empty()).then_some(&concl_vars[..]);
             Premise::of_rule(&r.premise, us.as_deref(), own_universals, read)
         })
         .collect();
@@ -4426,6 +4463,11 @@ fn run_closure_in(
                     }
                     bs
                 };
+                if ri >= n_rules && !bindings.is_empty() {
+                    // A run that was cut may have lost what a negation in the premise reads.
+                    let refused = bw.nested_error.take().or_else(|| truncated.refusal());
+                    return Err(refused.unwrap_or_else(|| inference_fuse(&rule.premise, bindings, truncated)));
+                }
                 let (concl_blanks, concl_vars) = &concl_meta[ri];
                 // The rule's firings, charged before any conclusion is instantiated.
                 if !bw.work.charge(bindings.len().saturating_mul(rule.conclusion.len()), truncated) {
@@ -4612,6 +4654,62 @@ fn run_closure_in(
         steps,
         warning: strata.warning,
     })
+}
+
+/// Takes the rules with a boolean side from the facts of a document. Those that conclude
+/// `false` can stop the run, so they go to its rules, after the others. The rest do
+/// nothing: `{ … } => true` says nothing, and `false => { … }` never applies.
+fn take_boolean_rules(parsed: &mut parser::Parsed) -> Vec<[Term; 3]> {
+    if !parsed.facts.iter().any(|f| parser::boolean_rule(f).is_some()) {
+        return Vec::new();
+    }
+    let is = |t: &Term, value: &str| matches!(t, Term::Lit(v, ..) if v == value);
+    let mut taken = Vec::new();
+    for fact in std::mem::take(&mut parsed.facts) {
+        match parser::boolean_rule(&fact) {
+            None => parsed.facts.push(fact),
+            Some([premise, conclusion]) => {
+                if is(conclusion, "false") && !is(premise, "false") {
+                    parsed.rules.push(parser::refuting_rule(premise));
+                }
+                taken.push(fact);
+            }
+        }
+    }
+    taken
+}
+
+/// The error for a rule `{ premise } => false` that applies with these `bindings`. It shows
+/// the premise with the values of one of them, the same one in every run.
+fn inference_fuse(premise: &[[Term; 3]], bindings: Vec<Binding>, run: &Truncation) -> String {
+    /// Characters of the premise that the message shows.
+    const SHOWN: usize = 2000;
+    let mut vars: Vec<String> = premise.iter().flat_map(variables).collect();
+    vars.sort_unstable();
+    vars.dedup();
+    let first = canonical_new_firings(
+        bindings,
+        &vars,
+        &mut FxHashSet::default(),
+        false,
+        &mut FiringScratch::default(),
+    )
+    .into_iter()
+    .min_by_key(|(rank, _)| *rank);
+    let shown = premise.iter().map(|row| {
+        let value = |t: &Term| {
+            let bound = first.as_ref().and_then(|(_, b)| bounded::substitute_deep(t, b, run));
+            serialize::display_lossy(bound.as_ref().unwrap_or(t))
+        };
+        row.each_ref().map(value).join(" ")
+    });
+    let mut shown = shown.collect::<Vec<_>>().join(" . ");
+    if let Some((at, _)) = shown.char_indices().nth(SHOWN) {
+        shown.truncate(at);
+        shown.push('…');
+    }
+    let shown = if shown.is_empty() { "{}".into() } else { format!("{{ {shown} }}") };
+    format!("n3: inference fuse: a rule concludes false, and its premise holds: {shown}")
 }
 
 /// Whether [`intern_closure`] builds `N3ProofRun::closure_keys` — a TYPE-level choice, so
@@ -8078,6 +8176,10 @@ fn supporting_premises(
             } else {
                 ground_triple(p, b, &bw.truncated, escape)
             }?;
+            #[cfg(feature = "explain")]
+            if bw.record_evidence && !facts.contains(&t) && facts.states_rule(&t) {
+                return Some(Evidence::Rule(t));
+            }
             facts.contains(&t).then_some(Evidence::Fact(t))
         })
         .collect()

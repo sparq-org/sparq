@@ -1377,6 +1377,15 @@ the profile.
   `( :m :b )` always differ. The `math:` and `string:` filters are undecided when an
   operand is such a universal. The same holds for a rule variable that nothing bound,
   except in `log:equalTo` with a value on the other side (next item).
+- **`{ … } => false` is an inference fuse, as in EYE.** When its premise holds in the
+  closure, every entry point fails with an error that starts with `n3: inference fuse` and
+  shows the premise with its values. Otherwise the rule changes nothing. The empty premise
+  always holds. `{ … } => true` and `false => { … }` are accepted and do nothing. None of
+  these is a fact: the closure leaves them out, `?s ?p ?o` doesn't match them, and
+  `?p log:implies false` does. `reason_n3_pass_all` writes them. A `MaterializedN3Graph`
+  uses its fallback for them. `new` fails while one applies, and after an `insert` the
+  graph holds only its base, with the error in `stratification_warning()`. A fuse inside
+  a quoted formula, or one that another rule derives, is not read.
 - **N3 built-ins that bind their inputs.** `log:equalTo` gives the variables of one side
   their values from the other: `( ?x 2 ) log:equalTo ( 1 2 )`. It binds nothing where both
   sides lack a value, or inside a quoted formula. `( ?x ( 2 ) ?y ) list:append ( 1 2 3 )`
