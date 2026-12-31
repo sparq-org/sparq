@@ -1,6 +1,6 @@
 ---
 name: mpc
-description: Run a SPARQL query across multiple mutually-distrusting RDF data holders (federated MPC) — per-holder local sub-evaluation, crypto-free disclosed-key global-IRI joins, and an honest-majority Shamir secret-sharing backend for secure cumulative aggregates + hidden-value (private-key) joins. Use for confidential federated SPARQL / secret-shared aggregates / private set-intersection joins over RDF. EARLY/RESEARCH, native-only; honest-majority with RS-consistency-checked reconstruction (tamper DETECTION + abort, and robust correction where redundancy allows) — semi-honest is the floor when no redundancy exists (e.g. the degree-2t equality open at n=2t+1, detection-only); NOT dishonest-majority / not full malicious security. Collaborative ZK proof of correctness+attestation is a stub.
+description: Run a SPARQL query across multiple mutually-distrusting RDF data holders (federated MPC) — per-holder local sub-evaluation, crypto-free disclosed-key global-IRI joins, and an honest-majority Shamir secret-sharing backend for secure cumulative aggregates + hidden-value (private-key) joins. Use for confidential federated SPARQL / secret-shared aggregates / private set-intersection joins over RDF. EARLY/RESEARCH, native, plus a one-tab browser demo of the three-party engine; honest-majority with RS-consistency-checked reconstruction (tamper DETECTION + abort, and robust correction where redundancy allows) — semi-honest is the floor when no redundancy exists (e.g. the degree-2t equality open at n=2t+1, detection-only); NOT dishonest-majority / not full malicious security. Collaborative ZK proof of correctness+attestation is a stub.
 ---
 
 # sparq-mpc — MPC over federated SPARQL
@@ -15,7 +15,7 @@ description: Run a SPARQL query across multiple mutually-distrusting RDF data ho
      privacy-claims-allow: NEGATIVE caveat block (explicitly "not full malicious security",
      semi-honest floor, ZK proof not implemented) — not an achieved-property claim; sq-qhy4. -->
 <!-- ANCHOR: scaffold-caveat -->
-> **Maturity (read first).** EARLY / RESEARCH, **native-only** (deliberately not in the wasm build). The Shamir layer's reconstruction is **RS-consistency-checked**: it detects (and, with enough redundancy, robustly corrects) actively-tampered shares and reports the exact guarantee via `BackendInfo.malicious_security` — but the degree-`2t` equality open in the hidden-value join is **not** hardened at `n = 2t+1` (see *Gotchas*). The primitives run as an **in-process simulation** (one process plays all parties) for correctness/cost counting, AND over a **REAL multi-process loopback transport** (`transport` module — each party its own process over `127.0.0.1`; all four `QueryClass` cells incl. the multi-round shuffle/sort run on the wire — note the transport shuffle's PERMUTATION IS PUBLIC, see the network-tier bullet) for MEASURED wall-clock + bytes-on-wire. The **collaborative ZK proof** of correctness + issuer-attestation is **not implemented**: those methods return `MpcError::NotYetImplemented` naming their gate. No fake crypto anywhere. See *Gotchas* for the full envelope.
+> **Maturity (read first).** EARLY / RESEARCH, **native** (deliberately not in the `sparq-wasm` build). A separate browser module runs the three-party engine with all programs in one tab, which shows the protocol and protects nothing. The Shamir layer's reconstruction is **RS-consistency-checked**: it detects (and, with enough redundancy, robustly corrects) actively-tampered shares and reports the exact guarantee via `BackendInfo.malicious_security` — but the degree-`2t` equality open in the hidden-value join is **not** hardened at `n = 2t+1` (see *Gotchas*). The primitives run as an **in-process simulation** (one process plays all parties) for correctness/cost counting, AND over a **REAL multi-process loopback transport** (`transport` module — each party its own process over `127.0.0.1`; all four `QueryClass` cells incl. the multi-round shuffle/sort run on the wire — note the transport shuffle's PERMUTATION IS PUBLIC, see the network-tier bullet) for MEASURED wall-clock + bytes-on-wire. The **collaborative ZK proof** of correctness + issuer-attestation is **not implemented**: those methods return `MpcError::NotYetImplemented` naming their gate. No fake crypto anywhere. See *Gotchas* for the full envelope.
 <!-- ANCHOR_END: scaffold-caveat -->
 
 ## Quickstart
@@ -440,6 +440,28 @@ $B sparql-holder 1 plan.txt query.rq limits.txt data1.nq 127.0.0.1:7100 127.0.0.
 
 Each party prints one JSON line with the plan digest, the answer, its time, traffic, rounds and peak memory. `party ID PLAN LISTEN NEXT` takes its own address and that of the next party. The comments at the top of the example describe the limits file and the plan format.
 
+### 5c. Show a run on one thread or in a browser tab (`run_in_turns`, `sparq-mpc-wasm`)
+
+`three_party::run_in_turns(&plan, &holders)?` gives the same answer as `run_in_process`, for the same rounds and traffic, without threads. The parties take turns. Each starts again from the beginning at every turn, with the same seeds and the messages it has so far, so keep the tables small. `Turns::outcomes` has the outcome of each party and `Turns::inputs[h][p]` the messages of holder `h` to party `p`. One program knows every secret, so this protects nothing.
+
+The unpublished crate [`sparq-mpc-wasm`](../../crates/sparq-mpc-wasm/README.md) wraps it for JavaScript, with one N-Quads text per holder.
+
+```js
+const result = JSON.parse(answerInTurns(JSON.stringify({ query, holders: [nquads0, nquads1] })));
+```
+
+Only named graphs count, and two holders cannot have the same graph. The call throws a string if the engine does not support the query or the data. A request may have 16 holders, 8 MiB, and 4096 rows for each table of a holder.
+
+| Field of the result | Meaning |
+|---|---|
+| `answer` | The solutions, in the SPARQL 1.1 Query Results JSON Format |
+| `sameAsPlain` | Whether an ordinary query over all graphs in one place gives the same solutions |
+| `limits` | What everybody knows before the run: `factRows` and `registerRows` per holder, `maxValue` (null for a count) and `groups` |
+| `holders` | The real `factRows` and `registerRows` of each holder. In a real run these numbers stay with the holder |
+| `parties` | For each computing party `rounds`, `sentBytes`, `inputBytes`, `milliseconds` without waiting, and `seen`, the first words of the tables that each holder sent |
+
+The limits are read from the data and rounded up. In a real run the holders agree on them before anyone looks at the data.
+
 ### 6. Reproducible tests/benches (predictable masks — never production)
 ```toml
 [dev-dependencies]            # or [dependencies] only if you understand the risk
@@ -508,7 +530,7 @@ match some_result {
 
 ## Gotchas / feature flags / prerequisites
 
-- **Native-only, not in wasm.** `sparq-mpc` is intentionally absent from `sparq-wasm`'s dependency graph (`cargo tree -p sparq-wasm` must not show it). The browser bundle carries zero MPC/crypto surface.
+- **Not in `sparq-wasm`.** `sparq-mpc` is intentionally absent from `sparq-wasm`'s dependency graph (`cargo tree -p sparq-wasm` must not show it). The browser engine carries zero MPC/crypto surface. The separate `sparq-mpc-wasm` bundle is for demonstrations (recipe 5c).
 - **`insecure-test-rng` feature (OFF by default).** Gates `ShamirBackend::new_seeded` and `rng::InsecureTestRng` (a deterministic SplitMix64). The masks it produces are **predictable** — enabling it in a deployment reintroduces the very confidentiality weakness the CSPRNG default fixes. Use it only for reproducible tests/benchmarks. Default builds physically cannot construct a predictable masking RNG. The isolated glue test `crates/sparq-mpc/tests/oblivious_join_determinism.rs` (whole file `#![cfg(feature = "insecure-test-rng")]`) leans on this: a fixed `(n, seed)` yields a **bit-identical** `Vec<OutputSlot>` (including the oblivious-shuffled order). That reproducibility is a property of the **seeded test RNG only** — the production path draws OS-seeded ChaCha20 and is NOT reproducible, and determinism is **not** a security property. The transport-codec round-trip / malformed-frame tests and the collaborative-proof deferral tests (`tests/transport_codec.rs`, `tests/proof_deferred.rs`) need no RNG and run in **both** feature states.
 - **`secprop-annotations` feature (OFF by default).** Ships `sparq_mpc::secprop` + the per-protocol trust-model annotation graph so an ODRL preference can exclude a protocol through the SHARED reasoner (recipe 6b). Pure `const &str` + Turtle data over the zero-dependency `sparq-secprop-vocab` leaf; the default build is byte-identical with it off. It RECORDS trust-model claims and proves none.
 - **Reconstruction hardening is SURFACED; malicious security is NOT delivered.** Confidentiality holds against `<= t` colluding *honest-but-curious* parties. Against an *actively-deviating* party, `ShamirBackend` reports the precise guarantee via `BackendInfo.malicious_security` (`ShamirBackend::malicious_security()`): the WI-1 RS-checked / Berlekamp–Welch reconstruction **detects** tampered shares and aborts when there is redundancy (`n > t+1`, always true for the honest-majority `t`), and **robustly corrects** up to `max_cheaters = ⌊(n−t−1)/2⌋` cheaters when redundancy allows (`n >= 4`). **Boundaries that are NOT hardened (do not over-trust):** the degree-`2t` equality/mult open in the hidden-value join has *no* RS redundancy at `n = 2t+1` (the common odd-`n` case, e.g. n=3,5,7) — a tampered product share there is undetectable. The `auth_join` twins MAC-check that open, in the trusted-dealer model. Dishonest-majority remains future work behind the same `MpcBackend` trait.

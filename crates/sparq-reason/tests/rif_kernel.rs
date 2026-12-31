@@ -298,8 +298,9 @@ fn operator_prefixes_in_iri_references_match_the_lexer() {
             let mut doc = Document::new();
             doc.push(Rule::fact(frame(s, p, o)));
             let result = compare(&doc);
-            if matches!(name, "=" | "=p") {
-                assert_eq!(result.is_err(), pos == 1, "{name} position {pos}");
+            // `<=p>` and `<-p>` are IRIs in every position, not arrows.
+            if matches!(name, "=" | "=p" | "-" | "-p") {
+                assert_eq!(result.map(|rows| rows.len()), Ok(1), "{name} position {pos}");
             }
         }
     }

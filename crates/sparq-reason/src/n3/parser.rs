@@ -717,6 +717,16 @@ impl<'a> Parser<'a> {
             false
         }
     }
+    /// Is the byte at `at` the dot that ends a statement, and not the start of a number
+    /// such as `.5`, the longer token?
+    fn dot_at(&self, at: usize) -> bool {
+        self.s.get(at) == Some(&b'.') && !self.s.get(at + 1).is_some_and(u8::is_ascii_digit)
+    }
+    fn eat_dot(&mut self) -> bool {
+        let dot = self.dot_at(self.i);
+        self.i += usize::from(dot);
+        dot
+    }
     fn starts_with(&self, kw: &str) -> bool {
         self.s[self.i..].starts_with(kw.as_bytes())
     }
@@ -728,7 +738,7 @@ impl<'a> Parser<'a> {
             return false;
         }
         self.s[self.i..end].eq_ignore_ascii_case(kw.as_bytes())
-            && self.s.get(end).is_none_or(|c| is_ws_byte(*c) || *c == b'<' || *c == b':')
+            && self.word_ends(end)
     }
 
     // ---- top level -----------------------------------------------------------
@@ -808,7 +818,7 @@ impl<'a> Parser<'a> {
                 break;
             }
         }
-        self.eat(b'.');
+        self.eat_dot();
         Ok(())
     }
 
@@ -865,7 +875,7 @@ impl<'a> Parser<'a> {
             }
         }
         self.ws();
-        let dotted = self.eat(b'.');
+        let dotted = self.eat_dot();
         if self.strict && at_form != dotted {
             return Err("'@prefix' needs a final '.'; SPARQL-style PREFIX must not have one".into());
         }
@@ -878,7 +888,7 @@ impl<'a> Parser<'a> {
         // read_iriref already resolves the new base against the current one.
         self.base = self.read_iriref()?;
         self.ws();
-        let dotted = self.eat(b'.');
+        let dotted = self.eat_dot();
         if self.strict && at_form != dotted {
             return Err("'@base' needs a final '.'; SPARQL-style BASE must not have one".into());
         }
@@ -906,7 +916,7 @@ impl<'a> Parser<'a> {
                 break;
             }
         }
-        self.eat(b'.');
+        self.eat_dot();
         if kws.is_empty() {
             // `@keywords .` (no keywords at all) is rejected — the N3 CG
             // suite marks the empty form invalid (cwm_syntax keywords1/2)
@@ -929,14 +939,14 @@ impl<'a> Parser<'a> {
         {
             return Err(format!("invalid Turtle subject {subj:?}"));
         }
-        if matches!(self.peek(), Some(b'.') | Some(b'}') | None)
+        if (self.dot_at(self.i) || matches!(self.peek(), Some(b'}') | None))
             && (if self.strict {
                 bracket_subject
             } else {
                 true // N3: zero-predicate statements are legal
             })
         {
-            if !self.eat(b'.') && self.strict {
+            if !self.eat_dot() && self.strict {
                 return Err("statement must end with '.'".into());
             }
             // a bare subject is kept by no statement
@@ -944,7 +954,7 @@ impl<'a> Parser<'a> {
             return Ok(());
         }
         self.predicate_object_list(subj, out)?;
-        if !self.eat(b'.') && self.strict {
+        if !self.eat_dot() && self.strict {
             return Err("statement must end with '.'".into());
         }
         Ok(())
@@ -978,7 +988,7 @@ impl<'a> Parser<'a> {
             while self.eat(b';') {
                 self.ws(); // `;;` is legal (empty list items)
             }
-            if matches!(self.peek(), Some(b'.') | Some(b']') | Some(b'}') | None) {
+            if self.dot_at(self.i) || matches!(self.peek(), Some(b']') | Some(b'}') | None) {
                 break; // trailing `;`
             }
         }
@@ -995,15 +1005,13 @@ impl<'a> Parser<'a> {
                 self.i += 2;
                 return Ok((self.fixed_iri(LOG_IMPLIES)?, false));
             }
-            if self.starts_with("<=") {
+            if self.starts_with("<=") && !self.iri_ahead() {
                 self.i += 2;
                 // `conclusion <= premise` — log:isImpliedBy; `parse` routes it into
                 // the backward-rule set (goal-directed resolution, see module doc).
                 return Ok((self.fixed_iri(LOG_IMPLIED_BY)?, false));
             }
             // `<- expr` — inverted predicate (N3 2023): `:s <- :p :o` ≡ `:o :p :s`.
-            // Disambiguate from an IRIREF `<-s>`: an IRI closes with '>' before
-            // any whitespace.
             if self.starts_with("<-") && !self.iri_ahead() {
                 self.i += 2;
                 let pred = self.term(_out)?;
@@ -1020,19 +1028,13 @@ impl<'a> Parser<'a> {
             Some(kws) => kws.contains("a"),
             None => true,
         };
-        if a_allowed && self.starts_with("a") {
-            let j = self.i + 1;
-            if j >= self.s.len() || is_ws_byte(self.s[j]) || self.s[j] == b'<' {
-                self.i += 1;
-                return Ok((self.fixed_iri(RDF_TYPE)?, false));
-            }
+        if a_allowed && self.starts_with("a") && self.word_ends(self.i + 1) {
+            self.i += 1;
+            return Ok((self.fixed_iri(RDF_TYPE)?, false));
         }
-        if !self.strict && self.starts_with("@a") {
-            let j = self.i + 2;
-            if j >= self.s.len() || is_ws_byte(self.s[j]) {
-                self.i += 2;
-                return Ok((self.fixed_iri(RDF_TYPE)?, false));
-            }
+        if !self.strict && self.starts_with("@a") && self.word_ends(self.i + 2) {
+            self.i += 2;
+            return Ok((self.fixed_iri(RDF_TYPE)?, false));
         }
         // `is EXPR of` — inverse predicate; `has EXPR` — explicit forward.
         if !self.strict {
@@ -1054,18 +1056,36 @@ impl<'a> Parser<'a> {
         Ok((pred, false))
     }
 
-    /// After `<`, does an IRIREF close (a '>' before any whitespace)?
+    /// Is the `<` at the cursor the start of an IRIREF (`<-s>`, `<=s>`), and not of an
+    /// arrow? An IRIREF is the longer token, so it wins where both can be read.
     fn iri_ahead(&self) -> bool {
         let mut j = self.i + 1;
-        while let Some(&c) = self.s.get(j) {
-            match c {
-                b'>' => return true,
-                b'<' => return false, // a second '<' — not inside any IRIREF
-                c if is_ws_byte(c) => return false,
-                _ => j += 1,
+        loop {
+            j += iriref_span(&self.s[j..]);
+            match self.s.get(j) {
+                Some(b'>') => return true,
+                Some(b'\\') => j += 1,
+                _ => return false,
             }
         }
-        false
+    }
+
+    /// Does the word that ends at `end` stand alone, and not start a longer name?
+    /// `a[` and `true.` hold a word, `ab`, `a:b` and `a.b:c` don't.
+    fn word_ends(&self, end: usize) -> bool {
+        let name = |c: u8| c.is_ascii_alphanumeric() || matches!(c, b'_' | b'-') || c >= 0x80;
+        match self.s.get(end) {
+            None => true,
+            Some(b'.') => {
+                // A prefix may hold dots, but not end with one.
+                let rest = &self.s[end..];
+                match rest.iter().position(|&c| !name(c) && c != b'.') {
+                    Some(n) => rest[n] != b':' || rest[n - 1] == b'.',
+                    None => true,
+                }
+            }
+            Some(&c) => !name(c) && c != b':',
+        }
     }
 
     /// Consume a whole keyword at the cursor, including the explicit `@kw` form.
@@ -1073,11 +1093,7 @@ impl<'a> Parser<'a> {
         let at = self.peek() == Some(b'@');
         let start = self.i + usize::from(at);
         let end = start + kw.len();
-        if self.s[start..].starts_with(kw.as_bytes())
-            && self.s.get(end).is_none_or(|c| {
-                is_ws_byte(*c) || matches!(c, b'.' | b';' | b',' | b')' | b']' | b'}')
-            })
-        {
+        if self.s[start..].starts_with(kw.as_bytes()) && self.word_ends(end) {
             self.i = end;
             true
         } else {
@@ -1131,13 +1147,9 @@ impl<'a> Parser<'a> {
         }
         let mut at = self.i;
         let sub = self.plain_iri(&mut at)?;
-        // In verb position, <= takes priority even if a closing '>' follows.
-        if self.s[at..].starts_with(b"<=") {
-            return None;
-        }
         let pred = self.plain_iri(&mut at)?;
         let obj = self.plain_iri(&mut at)?;
-        if self.s.get(at) != Some(&b'.') {
+        if !self.dot_at(at) {
             return None;
         }
         let row = [sub, pred, obj].map(|(ns, local)| iri_or_nil(expand_name(ns, local)));
@@ -1170,6 +1182,9 @@ impl<'a> Parser<'a> {
                     return None;
                 }
                 let local = colon + 1;
+                if probe.get(local) == Some(&b'-') {
+                    return None;
+                }
                 let end = local
                     + probe[local..].iter().position(|&c| {
                         !c.is_ascii_alphanumeric() && !matches!(c, b'_' | b'-' | b':')
@@ -1207,6 +1222,9 @@ impl<'a> Parser<'a> {
                 Some(b'^') if self.s.get(self.i + 1) == Some(&b'^') => {
                     // a `^^dt` cast on a non-literal term (old euler/N3QL
                     // surface): consume and ignore the datatype.
+                    if matches!(base, Term::Lit(..)) {
+                        return Err(format!("a second datatype at byte {}", self.i));
+                    }
                     self.i += 2;
                     let dt = self.read_iri_or_prefixed()?;
                     self.release(dt.len());
@@ -1268,7 +1286,10 @@ impl<'a> Parser<'a> {
                 }
                 self.i += 1;
                 let v = self.read_name()?;
-                if self.peek() == Some(b'@') {
+                let verb = |kw: &str| {
+                    self.s[self.i + 1..].starts_with(kw.as_bytes()) && self.word_ends(self.i + 1 + kw.len())
+                };
+                if self.peek() == Some(b'@') && !["a", "is", "has", "of", "true", "false"].into_iter().any(verb) {
                     // `?D@de` (euler-era language cast on a variable): ignore.
                     self.i += 1;
                     self.scan_name();
@@ -1420,12 +1441,15 @@ impl<'a> Parser<'a> {
         let start = self.i;
         let mut span = start;
         let mut tok = String::new();
+        // Where the local name starts, once the prefix's ':' is read.
+        let mut local = usize::MAX;
         while self.i < self.s.len() {
             let c = self.s[self.i];
             if is_ws_byte(c)
                 || matches!(c, b';' | b',' | b']' | b'}' | b')' | b'(' | b'[' | b'{' | b'!' | b'^' | b'#')
+                || matches!(c, b'"' | b'\'' | b'<' | b'>' | b'=' | b'@' | b'?' | b'+')
             {
-                break; // '#' starts a comment — never part of an (unescaped) pname
+                break; // the next token, or a comment: never part of an (unescaped) pname
             }
             if c == b'\\' {
                 // PN_LOCAL_ESC: the escaped punctuation char, literally.
@@ -1440,37 +1464,38 @@ impl<'a> Parser<'a> {
                 span = self.i;
                 continue;
             }
-            // A colon cannot be escaped in PN_LOCAL_ESC.
-            let after_colon = self.strict && self.i > start && self.s[self.i - 1] == b':';
+            if c == b':' && local == usize::MAX {
+                self.i += 1;
+                local = self.i;
+                continue;
+            }
             if c == b'.' {
-                // a dot is part of the name only when followed by another
-                // name character (`:a.b` yes; `:a. ` no — statement dot).
-                let cont = self.s.get(self.i + 1).is_some_and(|&n| {
-                    (n as char).is_alphanumeric()
-                        || matches!(n, b'_' | b'-' | b'.' | b'%' | b'\\' | b':')
-                        || n >= 0x80
-                });
+                // Dots are part of the name only between its characters (`:a.b` yes;
+                // `:a. ` and `:.` no — the statement's dot).
+                let dots = self.dots();
+                let cont = self.i != local
+                    && self.s.get(self.i + dots).is_some_and(|&n| {
+                        n.is_ascii_alphanumeric() || matches!(n, b'_' | b'-' | b'%' | b'\\' | b':') || n >= 0x80
+                    });
                 if !cont {
                     break;
                 }
-                if after_colon {
-                    return Err("local name cannot start with '.'".into());
-                }
-                self.i += 1;
+                self.i += dots;
                 continue;
+            }
+            if c == b'-' && self.i == local {
+                break; // a local name can't start with '-', a number can
             }
             if self.strict {
                 // W3C Turtle PN rules on the RAW characters (escapes were
                 // handled above): '%' needs two hex digits; other ASCII
-                // punctuation must be escaped; locals cannot start with '-'.
+                // punctuation must be escaped.
                 if c == b'%' {
                     let ok = self.s.get(self.i + 1).is_some_and(u8::is_ascii_hexdigit)
                         && self.s.get(self.i + 2).is_some_and(u8::is_ascii_hexdigit);
                     if !ok {
                         return Err("bad %-sequence in prefixed name".into());
                     }
-                } else if c == b'-' && after_colon {
-                    return Err("local name cannot start with '-'".into());
                 } else if c.is_ascii()
                     && !c.is_ascii_alphanumeric()
                     && !matches!(c, b'_' | b'-' | b'.' | b':' | b'%')
@@ -1560,19 +1585,27 @@ impl<'a> Parser<'a> {
         self.read_span(start)
     }
 
+    /// How many dots stand at the cursor.
+    fn dots(&self) -> usize {
+        self.s[self.i..].iter().take_while(|&&c| c == b'.').count()
+    }
+
     /// A blank-node label: like a name, but dots are allowed INSIDE
-    /// (`_:b.0` — Turtle BLANK_NODE_LABEL).
+    /// (`_:b.0` — Turtle BLANK_NODE_LABEL), and it does not start with `-`.
     fn read_blank_label(&mut self) -> Result<String, String> {
         let start = self.i;
-        self.scan_name();
-        while self.peek() == Some(b'.') {
-            let cont = self.s.get(self.i + 1).is_some_and(|&n| {
+        if self.peek() != Some(b'-') {
+            self.scan_name();
+        }
+        while self.i > start && self.peek() == Some(b'.') {
+            let dots = self.dots();
+            let cont = self.s.get(self.i + dots).is_some_and(|&n| {
                 n.is_ascii_alphanumeric() || matches!(n, b'_' | b'-') || n >= 0x80
             });
             if !cont {
                 break;
             }
-            self.i += 1;
+            self.i += dots;
             self.scan_name();
         }
         self.read_span(start)
@@ -1633,7 +1666,8 @@ impl<'a> Parser<'a> {
             self.append(&mut val, ch)?;
             self.i += ch_len;
         }
-        // datatype / lang
+        // datatype / lang, which are tokens of their own: white space may stand before them
+        self.ws();
         if self.s[self.i..].starts_with(b"^^") {
             self.i += 2;
             let dt = self.read_iri_or_prefixed()?;
@@ -1747,9 +1781,9 @@ impl<'a> Parser<'a> {
             }
             if self.starts_with("@forAll") || self.starts_with("@forSome") {
                 self.directive_quantifier()?;
-            } else if self.starts_with("@prefix") {
+            } else if self.starts_with("@prefix") || self.starts_with_ci("PREFIX") {
                 self.directive_prefix()?;
-            } else if self.starts_with("@base") {
+            } else if self.starts_with("@base") || self.starts_with_ci("BASE") {
                 self.directive_base()?;
             } else {
                 self.statement(&mut triples)?;
@@ -2309,7 +2343,7 @@ pub(super) mod parse_surface_tests {
                 false,
                 2,
             ),
-            ("<s> <=> <o> .", false, 0),
+            ("<s> <=> <o> .", false, 1),
             ("<s> <- <p> <o> .", false, 0),
             ("<s> <p> <o>!<q> .", false, 0),
             ("<s> <p> <o>, <b> ; <q> <c> .", false, 0),
