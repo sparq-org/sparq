@@ -1,0 +1,14 @@
+{
+ "pr": 8168,
+ "sha": "e442fd7f055a1995925280b8c4ae27d87fea7ce8",
+ "title": "fix(core): read VERSION lines and undotted reified triples everywhere",
+ "message": "",
+ "thread": "cmsg_01SxfworQBfyevnJT75QXMSGC1w4MnhD8pu33AoSaq7Mke",
+ "joined": "2026-12-31T01:01:27.059673+00:00",
+ "hold_from": "2026-12-31T01:01:27.059673+00:00",
+ "reruns": 0,
+ "built_with": "",
+ "fixes_main": "",
+ "note": "",
+ "side_check_ok": ""
+}
