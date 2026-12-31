@@ -7,6 +7,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- **`sparq-server --persist` compacts its store by itself.** Until now only
+  `POST /admin/compact` and `sparq-cli compact` shortened its logs, so that they grew with
+  every update, and with them the time a restart takes. The server now writes a new base in
+  the background when the logs reach 256 MiB and a quarter of the size of the rest, while it
+  goes on to serve queries and take updates. Set `--persist-compact-bytes`
+  (`SPARQ_PERSIST_COMPACT_BYTES`) to another size, or to `0` to turn it off, which is the
+  default on Windows. In Rust,
+  `Graph::begin_compaction`, `Compaction::write` and `Graph::finish_compaction` do the same
+  for any store in a directory, and `StoreSize` says how long its logs are.
+
 ### Fixed
 
 - **`sparq-server --persist` and stores in a directory** no longer slow down with the number of

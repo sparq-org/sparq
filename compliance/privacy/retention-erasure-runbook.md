@@ -216,7 +216,8 @@ prior WAL segments after a later `DELETE` removes it from the live store. Specif
   **next compaction** — so until then, the dropped graph's data can still be on disk in the WAL.
 
 **Consequence:** a complete Art. 17 erasure of the *persisted* store requires the SPARQL
-`DELETE`/`DROP` **AND** a durable-store purge.
+`DELETE`/`DROP` **AND** a durable-store purge. The compaction that the server runs by itself
+(`--persist-compact-bytes`) is not that purge: it leaves deleted values in the dictionary.
 
 **The purge is now a one-step admin operation (bead sq-x32t, [OPUS-4.8]).** After the logical
 `DELETE`/`DROP`, invoke the **WAL compaction / vacuum**:

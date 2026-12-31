@@ -31,6 +31,12 @@ mod fault;
 #[cfg(feature = "mmap")]
 mod checkpoint;
 #[cfg(feature = "mmap")]
+mod background;
+#[cfg(feature = "mmap")]
+pub use background::{Compaction, StoreSize, WrittenCompaction};
+#[cfg(all(test, feature = "mmap"))]
+mod background_tests;
+#[cfg(feature = "mmap")]
 mod child_base;
 #[cfg(feature = "mmap")]
 mod staged_sync;
@@ -2979,11 +2985,9 @@ impl Graph {
         if retained {
             g.tree.retain_journal(g.txn.as_ref().expect("attached journal"));
             g.tree.materializing.store(true, std::sync::atomic::Ordering::Release);
-            for op in txn_ops {
-                if let Err(e) = g.redo_txn_op(op) {
-                    g.poison_txn();
-                    return Err(std::io::Error::other(e));
-                }
+            if let Err(e) = g.redo_txn_ops(txn_ops) {
+                g.poison_txn();
+                return Err(std::io::Error::other(e));
             }
             // A shipping restart needs the original frames until log repair is durable.
             if role == Role::Writer {
@@ -3066,49 +3070,57 @@ impl Graph {
         Ok((dict, store, numerics, temporals))
     }
 
-    /// Replays ordered journal operations through the deferred durable helpers. The
-    /// caller checkpoints all WALs and the named layout before discarding the journal.
+    /// Replays ordered journal operations through the deferred durable helpers, consecutive
+    /// triples of one graph as one batch. The caller checkpoints all WALs and the named layout
+    /// before discarding the journal.
     ///
     /// Replays [`TxnOp::Create`] and [`TxnOp::Drop`] through the idempotent durable helpers.
     #[cfg(feature = "mmap")]
-    fn redo_txn_op(&mut self, op: TxnOp) -> Result<(), String> {
-        let (insert, slot, t) = match op {
-            TxnOp::Insert { slot, triple } => (true, slot, triple),
-            TxnOp::Delete { slot, triple } => (false, slot, triple),
-            TxnOp::Create(name) => {
-                self.ensure_named(&name)?;
-                return Ok(());
-            }
-            TxnOp::Drop(name) => {
-                self.drop_named_durable(&name)?;
-                return Ok(());
-            }
-        };
-        match slot {
-            None => {
-                if insert {
-                    self.apply_delta(&[t], &[])?;
-                } else {
-                    self.apply_delta(&[], &[t])?;
+    fn redo_txn_ops(&mut self, ops: impl IntoIterator<Item = TxnOp>) -> Result<(), String> {
+        let mut ops = ops.into_iter().peekable();
+        while let Some(op) = ops.next() {
+            let (insert, slot, first) = match op {
+                TxnOp::Insert { slot, triple } => (true, slot, triple),
+                TxnOp::Delete { slot, triple } => (false, slot, triple),
+                TxnOp::Create(name) => {
+                    self.ensure_named(&name)?;
+                    continue;
                 }
-            }
-            Some(name) => {
-                // An insert into an absent named graph must materialise the graph (find-or-create);
-                // a delete from an absent one is a no-op (nothing to retract).
-                let idx = match self.named_graph_index(&name) {
-                    None if insert => Some(self.ensure_named(&name)?),
-                    existing => existing,
-                };
-                if let Some(i) = idx {
-                    if insert {
-                        self.named_mut(i)?.apply_delta(&[t], &[])?;
-                    } else {
-                        self.named_mut(i)?.apply_delta(&[], &[t])?;
-                    }
+                TxnOp::Drop(name) => {
+                    self.drop_named_durable(&name)?;
+                    continue;
                 }
+            };
+            let mut batch = vec![first];
+            let same = |op: &TxnOp| match op {
+                TxnOp::Insert { slot: other, .. } => insert && *other == slot,
+                TxnOp::Delete { slot: other, .. } => !insert && *other == slot,
+                _ => false,
+            };
+            while let Some(TxnOp::Insert { triple, .. } | TxnOp::Delete { triple, .. }) = ops.next_if(same) {
+                batch.push(triple);
             }
+            let (inserts, deletes): (&[_], &[_]) = if insert { (&batch, &[]) } else { (&[], &batch) };
+            let Some(name) = slot else {
+                self.apply_delta(inserts, deletes)?;
+                continue;
+            };
+            // An insert into an absent named graph must materialise the graph (find-or-create);
+            // a delete from an absent one is a no-op (nothing to retract).
+            let i = match self.named_graph_index(&name) {
+                None if insert => self.ensure_named(&name)?,
+                None => continue,
+                Some(i) => i,
+            };
+            self.named_mut(i)?.apply_delta(inserts, deletes)?;
         }
         Ok(())
+    }
+
+    /// [`redo_txn_ops`](Self::redo_txn_ops) for one operation.
+    #[cfg(all(feature = "mmap", any(test, feature = "log-shipping")))]
+    fn redo_txn_op(&mut self, op: TxnOp) -> Result<(), String> {
+        self.redo_txn_ops([op])
     }
 
     /// EXTERNAL-MEMORY build: streams an RDF document and writes the on-disk permutation
@@ -5555,16 +5567,23 @@ impl Graph {
         let dir = self.persist_dir().ok_or_else(|| {
             std::io::Error::new(std::io::ErrorKind::InvalidInput, "the graph is not directory-backed")
         })?;
-        let lock = self.lock.clone();
         let staged = {
             let this: &Graph = self;
-            stage_new_base(&dir, lock.as_deref(), |new_dir, role| write_new_base(this, new_dir, role))
+            stage_new_base(&dir, this.lock.as_deref(), |new_dir, role| write_new_base(this, new_dir, role))
         };
         let staged = match staged {
             Ok(staged) => staged,
             // Nothing in the directory changed, and this graph still holds all of it.
             Err(failure) => return Err(failure.error),
         };
+        self.publish_or_freeze(staged)
+    }
+
+    /// The second half of [`publish_staged_base_or_freeze`](Self::publish_staged_base_or_freeze).
+    #[cfg(feature = "mmap")]
+    fn publish_or_freeze(&mut self, staged: StagedBase) -> std::io::Result<()> {
+        let dir = staged.dir.clone();
+        let lock = self.lock.clone();
         let role = staged.role;
         let tree = std::sync::Arc::clone(&self.tree);
         if role.is_root() || !self.named.is_empty() {
@@ -7803,6 +7822,29 @@ fn stage_new_base<F>(
 where
     F: FnOnce(&std::path::Path, Role) -> std::io::Result<()>,
 {
+    prepare_staging(dir, lock)?.write(write_new_base)
+}
+
+/// The empty `compact-new` staging of a store that is to get a new base, with the locks of its
+/// staging paths. The store's directory is not read any more.
+#[cfg(feature = "mmap")]
+struct Staging {
+    dir: std::path::PathBuf,
+    new_dir: std::path::PathBuf,
+    old_dir: std::path::PathBuf,
+    id: String,
+    role: Role,
+    locks: (dir_lock::DirLock, dir_lock::DirLock),
+    /// Whether the new base of a root store is to have its inside lock.
+    lock_inside: bool,
+}
+
+/// The first part of [`stage_new_base`], with `lock` as there.
+#[cfg(feature = "mmap")]
+fn prepare_staging(
+    dir: &std::path::Path,
+    lock: Option<&dir_lock::DirLock>,
+) -> Result<Staging, SwapFailure> {
     let unchanged = |error| SwapFailure { error };
     // A named graph's directory is swapped as a named graph's: its marker says so. Its identity
     // goes on the new base and on both staging directories (their recorded provenance).
@@ -7826,45 +7868,56 @@ where
     // Only this store's own leftover staging is cleared; anything else there refuses the swap.
     remove_staging(&new_dir, "compact-new", Some(&id), dir).map_err(unchanged)?;
     remove_staging(&old_dir, "compact-old", Some(&id), dir).map_err(unchanged)?;
-    // Build + sync the new base FIRST. A failure here leaves `dir` untouched (fail-closed) —
-    // the two renames below have not started, so the old durable store is intact.
     create_staging(&new_dir, "compact-new", &id, dir).map_err(unchanged)?;
-    let written = (|| {
-        // From here to `finish`, every sync below `new_dir` is left to one barrier
-        // (`staged_sync`), which knows only the files written as a `FreshFile`:
-        // `write_new_base` may put no others there, save empty ones.
-        let sync = staged_sync::StagedSync::begin(&new_dir, role)?;
-        write_marker(&new_dir, role, &id)?;
-        write_new_base(&new_dir, role)?;
-        verify_new_base(&new_dir, role)?;
-        // A root store's new base gets its inside lock file now; on Unix it is locked now too,
-        // so whoever opens the directory once the new base is in place finds it held.
-        let new_inside = if role.is_root() && lock.is_some() {
-            new_inside_lock(&new_dir)?
-        } else {
-            None
-        };
-        sync.finish()?;
-        Ok(new_inside)
-    })();
-    let new_inside = match written {
-        Ok(new_inside) => new_inside,
-        Err(error) => {
-            // Give back the space of a partial copy now: on a full volume the live store could
-            // otherwise not write either. Best effort, as the next swap or open clears it too.
-            let _ = remove_staging(&new_dir, "compact-new", Some(&id), dir);
-            return Err(unchanged(error));
-        }
-    };
-    Ok(StagedBase {
+    Ok(Staging {
         dir: dir.to_path_buf(),
         new_dir,
         old_dir,
         id,
         role,
-        new_inside,
-        _locks: staging_locks,
+        locks: staging_locks,
+        lock_inside: lock.is_some(),
     })
+}
+
+#[cfg(feature = "mmap")]
+impl Staging {
+    /// Builds and syncs the new base. A failure here leaves the store untouched (fail-closed):
+    /// the two renames have not started.
+    fn write<F>(self, write_new_base: F) -> Result<StagedBase, SwapFailure>
+    where
+        F: FnOnce(&std::path::Path, Role) -> std::io::Result<()>,
+    {
+        let Staging { dir, new_dir, old_dir, id, role, locks, lock_inside } = self;
+        let written = (|| {
+            // From here to `finish`, every sync below `new_dir` is left to one barrier
+            // (`staged_sync`), which knows only the files written as a `FreshFile`:
+            // `write_new_base` may put no others there, save empty ones.
+            let sync = staged_sync::StagedSync::begin(&new_dir, role)?;
+            write_marker(&new_dir, role, &id)?;
+            write_new_base(&new_dir, role)?;
+            verify_new_base(&new_dir, role)?;
+            // A root store's new base gets its inside lock file now; on Unix it is locked now too,
+            // so whoever opens the directory once the new base is in place finds it held.
+            let new_inside = if role.is_root() && lock_inside {
+                new_inside_lock(&new_dir)?
+            } else {
+                None
+            };
+            sync.finish()?;
+            Ok(new_inside)
+        })();
+        let new_inside = match written {
+            Ok(new_inside) => new_inside,
+            Err(error) => {
+                // Give back the space of a partial copy now: on a full volume the live store could
+                // otherwise not write either. Best effort, as the next swap or open clears it too.
+                let _ = remove_staging(&new_dir, "compact-new", Some(&id), &dir);
+                return Err(SwapFailure { error });
+            }
+        };
+        Ok(StagedBase { dir, new_dir, old_dir, id, role, new_inside, _locks: locks })
+    }
 }
 
 /// The inside lock of the new base in `new_dir`: created there, and on Unix locked (held by the
