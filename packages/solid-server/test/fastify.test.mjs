@@ -121,6 +121,37 @@ for (const { expected, label, specifier } of FASTIFY_MAJORS) {
     }
   });
 
+  test(`${label}: plugin answers with the pod's own header fields`, { skip, timeout: 60_000 }, async () => {
+    const app = await buildApp(specifier, expected);
+    try {
+      const put = (url, type) => app.inject({
+        method: 'PUT', url, headers: { 'content-type': type }, payload: turtle,
+      });
+      const created = await put('/card', 'text/turtle');
+      assert.equal(created.statusCode, 201);
+      assert.equal(created.headers['content-type'], undefined, 'an empty body has no type');
+      assert.equal(created.headers['content-length'], '0');
+
+      const head = await app.inject({ method: 'HEAD', url: '/card' });
+      assert.equal(head.headers['content-type'], 'text/turtle');
+      assert.equal(head.headers['content-length'], String(turtle.length));
+
+      const odd = await put('/odd', 'odd');
+      assert.equal(odd.statusCode, 201, 'the pod decides about the media type, not Fastify');
+
+      const big = await app.inject({
+        method: 'PUT',
+        url: '/big',
+        headers: { 'content-type': 'text/turtle', origin: 'https://app.example' },
+        payload: Buffer.alloc(2 * 1024 * 1024 + 1),
+      });
+      assert.equal(big.statusCode, 413);
+      assert.equal(big.headers['access-control-allow-origin'], 'https://app.example');
+    } finally {
+      await app.close();
+    }
+  });
+
   test(`${label}: plugin preserves the /sparql query string`, { skip, timeout: 60_000 }, async () => {
     const app = await buildApp(specifier, expected);
     try {

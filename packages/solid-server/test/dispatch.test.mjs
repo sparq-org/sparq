@@ -95,6 +95,77 @@ test('authenticate receives a request view with method/url/headers/headersDistin
   free();
 });
 
+test('field names from Object.prototype are ordinary request headers', async () => {
+  const views = [];
+  const { dispatch, free } = createPodDispatcher(() => fakePod(async () => okResponse()), {
+    authenticate: (request) => { views.push(request); },
+  });
+  const rawHeaders = ['Constructor', 'a', '__proto__', 'b', '__proto__', 'c'];
+  assert.equal((await dispatch({ rawHeaders })).status, 200);
+  const [view] = views;
+  assert.deepEqual(Object.entries(view.headers), [['constructor', 'a'], ['__proto__', 'b']]);
+  assert.deepEqual(Object.entries(view.headersDistinct), [['constructor', ['a']], ['__proto__', ['b', 'c']]]);
+  free();
+});
+
+test('an absolute-form target reaches the authenticator and the pod in origin form', async () => {
+  const seen = [];
+  const pod = fakePod(async (_method, url) => { seen.push(url); return okResponse(); });
+  const { dispatch, free } = createPodDispatcher(() => pod, {
+    authenticate: ({ url }) => { seen.push(url); },
+  });
+  for (const [target, expected] of [
+    ['http://pod.example/card?x=1', '/card?x=1'],
+    ['HTTPS://elsewhere.example:8443/card', '/card'],
+    ['http://pod.example', '/'],
+    ['http://pod.example?x=http://y/', '/?x=http://y/'],
+    ['/card?next=http://pod.example/', '/card?next=http://pod.example/'],
+    ['*', '*'],
+  ]) {
+    await dispatch({ url: target });
+    assert.deepEqual(seen.splice(0), [expected, expected], target);
+  }
+  free();
+});
+
+test('pages of other origins can read the answers that the host makes', async () => {
+  const { dispatch, free } = createPodDispatcher(
+    () => fakePod(async () => { throw new Error('refused'); }),
+    anonymous,
+  );
+  const rawHeaders = ['Origin', 'https://app.example'];
+  for (const [status, request] of [
+    [413, { method: 'PUT', rawHeaders, body: Buffer.alloc(MAX_BODY_BYTES + 1) }],
+    [500, { rawHeaders }],
+  ]) {
+    const result = await dispatch(request);
+    assert.equal(result.status, status);
+    assert.deepEqual(result.headers, [
+      'content-type', 'text/plain; charset=utf-8',
+      'access-control-allow-origin', 'https://app.example',
+      'access-control-allow-credentials', 'true',
+      'vary', 'Origin',
+    ]);
+  }
+  free();
+});
+
+test('an answer without a body has no content-length', async () => {
+  for (const [status, kept] of [[204, false], [304, false], [200, true]]) {
+    const pod = fakePod(async () => ({
+      ...okResponse('', ['etag', '"content-length"', 'Content-Length', '0', 'vary', 'Origin']),
+      status,
+    }));
+    const { dispatch, free } = createPodDispatcher(() => pod, anonymous);
+    const { headers } = await dispatch({});
+    assert.deepEqual(
+      headers,
+      ['etag', '"content-length"', ...(kept ? ['Content-Length', '0'] : []), 'vary', 'Origin'],
+    );
+    free();
+  }
+});
+
 test('an oversized pre-buffered body answers the host 413 shape without reaching the pod', async () => {
   let handled = 0;
   const pod = fakePod(async () => { handled += 1; return okResponse(); });
