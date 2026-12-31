@@ -486,3 +486,93 @@ impl<W: Work> Run<'_, W> {
         })
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::super::algebra::tests::{pattern, vars};
+    use super::*;
+
+    /// The patterns that hang on `?a`, and the others.
+    #[test]
+    fn what_hangs_on_a_blank_node() {
+        for (text, parts) in [
+            ("?a :p ?b . ?c :q ?a . ?b :r ?c", Some(("?a :p ?b . ?c :q ?a", "?b :r ?c"))),
+            ("?a :p ?b", Some(("?a :p ?b", ""))),
+            ("?b :p ?c", Some(("", "?b :p ?c"))),
+            (
+                "GRAPH :g { ?a :p ?b . ?b :r ?c }",
+                Some(("GRAPH :g { ?a :p ?b }", "GRAPH :g { ?b :r ?c }")),
+            ),
+            ("GRAPH ?g { ?a :p ?b }", Some(("GRAPH ?g { ?a :p ?b }", ""))),
+            (
+                "{ ?a :p ?b } { ?b :r ?c } { ?a :q ?c } { ?c :s ?d }",
+                Some(("{ ?a :p ?b } { ?a :q ?c }", "{ ?b :r ?c } { ?c :s ?d }")),
+            ),
+            ("?a :p ?b VALUES ?b { 1 }", Some(("?a :p ?b", "VALUES ?b { 1 }"))),
+            (
+                "?a :p ?b . ?b :r ?c OPTIONAL { ?a :q ?d }",
+                Some(("?a :p ?b OPTIONAL { ?a :q ?d }", "?b :r ?c")),
+            ),
+            (
+                "?a :p ?b . ?b :r ?c MINUS { ?a :q ?d }",
+                Some(("?a :p ?b MINUS { ?a :q ?d }", "?b :r ?c")),
+            ),
+            (
+                "?a :p ?b . ?b :r ?c FILTER(?b > 1) FILTER(?c > 2)",
+                Some(("?a :p ?b FILTER(?b > 1)", "?b :r ?c FILTER(?c > 2)")),
+            ),
+            (
+                "?a :p ?b . ?b :r ?c FILTER EXISTS { ?a :q ?b }",
+                Some(("?a :p ?b FILTER EXISTS { ?a :q ?b }", "?b :r ?c")),
+            ),
+            // A blank node is no predicate, and no name of a graph.
+            ("?b ?a ?c", None),
+            ("GRAPH ?a { ?b :p ?c }", None),
+            ("?a :p ?b VALUES ?a { 1 }", None),
+            // This reads a variable of both parts.
+            ("?a :p ?b . ?b :r ?c OPTIONAL { ?a :q ?c }", None),
+            ("?a :p ?b . ?b :r ?c MINUS { ?a :q ?c }", None),
+            ("?a :p ?b . ?b :r ?c FILTER(?a != ?c)", None),
+            ("?a :p ?b . ?b :r ?c FILTER EXISTS { ?a :q ?c }", None),
+            // Another source can have this triple.
+            ("?a :p ?b . ?b :r ?c OPTIONAL { ?d :q ?e }", None),
+            ("?a :p ?b . ?b :r ?c MINUS { ?b :q ?e }", None),
+            ("?a :p ?b . ?b :r ?c OPTIONAL { ?a :q ?d FILTER EXISTS { ?a :s ?d } }", None),
+        ] {
+            let part = |text: &str| (!text.is_empty()).then(|| pattern(text));
+            let found = divide(&pattern(text), &vars("a")).map(|d| (d.group, d.rest));
+            assert_eq!(found, parts.map(|(group, rest)| (part(group), part(rest))), "{text}");
+        }
+    }
+
+    /// `?a` is a blank node, so its source has all triples with it.
+    #[test]
+    fn operands_that_one_source_answers() {
+        for (text, expected) in [
+            ("?a :p ?b", true),
+            ("?b :p ?c", false),
+            ("{ ?a :p ?b } { ?a :q ?c }", true),
+            ("{ ?a :p ?b } { ?b :q ?c }", false),
+            ("{ ?b :p ?c } { ?a :q ?c }", false),
+            ("{ ?a :p ?b } UNION { ?a :q ?b }", true),
+            ("{ ?a :p ?b } UNION { ?b :q ?c }", false),
+            ("?a :p ?b MINUS { ?a :q ?c }", true),
+            ("?a :p ?b MINUS { ?b :q ?c }", false),
+            ("?b :p ?c MINUS { ?a :q ?c }", false),
+            ("?a :p ?b OPTIONAL { ?a :q ?c }", true),
+            ("?a :p ?b OPTIONAL { ?b :q ?c }", false),
+            ("?a :p ?b OPTIONAL { ?a :q ?c FILTER EXISTS { ?a :r ?c } }", false),
+            ("?a :p ?b FILTER EXISTS { ?a :q ?c }", true),
+            ("?a :p ?b FILTER EXISTS { ?b :q ?c }", false),
+            ("?b :p ?c FILTER EXISTS { ?a :q ?c }", false),
+            ("?a :p ?b FILTER(?b > 1)", true),
+            ("GRAPH ?g { ?a :p ?b }", true),
+            ("GRAPH ?g { ?b :p ?c }", false),
+            ("VALUES ?b { 1 }", true),
+            ("?a :p+ ?b", false),
+        ] {
+            assert_eq!(together(&pattern(text), &vars("a"), &vars("a")), expected, "{text}");
+        }
+        assert!(!together(&pattern("?a :p ?b"), &vars("a"), &vars("b")));
+    }
+}

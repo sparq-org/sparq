@@ -366,3 +366,157 @@ fn first(g: &G, keys: Option<&[OrderExpression]>, n: usize) -> G {
         length: Some(n),
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::super::algebra::tests::{pattern, query, vars};
+    use super::*;
+
+    fn want(names: &str, set: bool) -> Want {
+        Want {
+            vars: vars(names),
+            set,
+        }
+    }
+
+    #[test]
+    fn what_an_operator_needs() {
+        for (text, before, after) in [
+            ("SELECT ?s { ?s :p ?o }", ("s x", false), ("s", false)),
+            ("SELECT DISTINCT ?s ?o { ?s :p ?o }", ("s", false), ("s o", true)),
+            // Nobody cares about the other variables, nor how many solutions there are.
+            ("SELECT DISTINCT ?s ?o { ?s :p ?o }", ("s", true), ("s", true)),
+            ("SELECT * { ?s :p ?o } ORDER BY ?o LIMIT 1", ("s", true), ("s", false)),
+        ] {
+            let g = query(text);
+            let found = want(before.0, before.1).inside(&g);
+            assert_eq!((found.vars, found.set), (vars(after.0), after.1), "{text}");
+        }
+        for (values, names, set) in [
+            ("(COUNT(DISTINCT *) AS ?n)", "s o x", true),
+            ("(COUNT(DISTINCT ?o) AS ?n)", "s o", true),
+            ("(MAX(?o) AS ?n) (MIN(?x) AS ?m)", "s o x", true),
+            ("(SUM(?o) AS ?n)", "s o", false),
+            ("(COUNT(*) AS ?n) (MAX(?o) AS ?m)", "s o", false),
+            ("(SUM(?o) AS ?n) (COUNT(DISTINCT ?x) AS ?m)", "s o x", false),
+            ("(MAX(?o * RAND()) AS ?n)", "s o", false),
+        ] {
+            let g = query(&format!("SELECT ?s {values} {{ ?s :p ?o ; :q ?x }} GROUP BY ?s"));
+            let mut groups = 0;
+            walk(&g, &mut |g| {
+                if matches!(g, G::Group { .. }) {
+                    let found = want("s", true).inside(g);
+                    assert_eq!((found.vars, found.set), (vars(names), set), "{values}");
+                    groups += 1;
+                }
+            });
+            assert_eq!(groups, 1);
+        }
+    }
+
+    #[test]
+    fn only_what_is_needed() {
+        for (text, needed, set, after) in [
+            ("SELECT ?s ?o { ?s :p ?o }", "s", false, "SELECT ?s { ?s :p ?o }"),
+            ("SELECT ?s ?o { ?s :p ?o }", "s", true, "SELECT DISTINCT ?s { ?s :p ?o }"),
+            // The number of solutions would change.
+            (
+                "SELECT DISTINCT ?s ?o { ?s :p ?o }",
+                "s",
+                false,
+                "SELECT DISTINCT ?s ?o { ?s :p ?o }",
+            ),
+            (
+                "SELECT DISTINCT ?s ?o { ?s :p ?o }",
+                "s",
+                true,
+                "SELECT DISTINCT ?s { { SELECT DISTINCT ?s ?o { ?s :p ?o } } }",
+            ),
+        ] {
+            assert_eq!(want(needed, set).of(&query(text)), query(after), "{text}");
+        }
+    }
+
+    fn moved(text: &str) -> Option<G> {
+        match pattern(text) {
+            G::Filter { expr, inner } => filter_inside(&expr, &inner),
+            g => panic!("{g}"),
+        }
+    }
+
+    #[test]
+    fn filters_go_to_where_they_can_be_tested() {
+        for (before, after) in [
+            (
+                "GRAPH :g { ?s :p ?o OPTIONAL { ?s :q ?x } } FILTER(?s = :a)",
+                "GRAPH :g { ?s :p ?o OPTIONAL { ?s :q ?x } FILTER(?s = :a) }",
+            ),
+            (
+                "GRAPH ?g { ?s :p ?o OPTIONAL { ?s :q ?x } } FILTER(?s = :a)",
+                "GRAPH ?g { ?s :p ?o OPTIONAL { ?s :q ?x } FILTER(?s = :a) }",
+            ),
+            (
+                "{ SELECT ?s { ?s :p ?o } } FILTER(?s = :a)",
+                "{ SELECT ?s { ?s :p ?o FILTER(?s = :a) } }",
+            ),
+            (
+                "{ SELECT ?s { ?s :p ?o } } FILTER(?x = :a)",
+                "{ SELECT ?s { ?s :p ?o FILTER(?x = :a) } }",
+            ),
+        ] {
+            assert_eq!(moved(before), Some(pattern(after)), "{before}");
+        }
+        for text in [
+            // One request can read the pattern in all graphs with the filter.
+            "GRAPH ?g { ?s :p ?o } FILTER(?s = :a)",
+            // The variable has no value inside.
+            "GRAPH ?g { ?s :p ?o OPTIONAL { ?s :q ?x } } FILTER(?g = :a)",
+            // That is another `?o`.
+            "{ SELECT ?s { ?s :p ?o } } FILTER(?o = :a)",
+            "?s :p ?o OPTIONAL { ?s :q ?x } FILTER(?x = :a)",
+            "?s :p ?o OPTIONAL { ?s :q ?x } FILTER(RAND() < 1)",
+        ] {
+            assert_eq!(moved(text), None, "{text}");
+        }
+    }
+
+    #[test]
+    fn limits_go_to_where_the_solutions_come_from() {
+        for (before, after) in [
+            (
+                "GRAPH ?g { ?s :p ?o OPTIONAL { ?s :q ?x } }",
+                "GRAPH ?g { SELECT ?s ?o ?x { ?s :p ?o OPTIONAL { ?s :q ?x } } LIMIT 3 }",
+            ),
+            (
+                "{ SELECT * { ?s :p ?o BIND(1 AS ?x) } ORDER BY ?s }",
+                "{ SELECT * { { SELECT ?s ?o { ?s :p ?o } ORDER BY ?s LIMIT 3 } BIND(1 AS ?x) } \
+                 ORDER BY ?s }",
+            ),
+            (
+                "{ SELECT * { ?s :p ?o OPTIONAL { ?s :q ?x } } ORDER BY ?s }",
+                "{ SELECT * { { SELECT ?s ?o { ?s :p ?o } ORDER BY ?s LIMIT 3 } \
+                 OPTIONAL { ?s :q ?x } } ORDER BY ?s }",
+            ),
+            (
+                "{ SELECT * { { ?s :p ?o } UNION { ?s :q ?o } } ORDER BY ?s }",
+                "{ SELECT * { { SELECT ?s ?o { ?s :p ?o } ORDER BY ?s LIMIT 3 } UNION \
+                 { SELECT ?s ?o { ?s :q ?o } ORDER BY ?s LIMIT 3 } } ORDER BY ?s }",
+            ),
+        ] {
+            assert_eq!(limited(&pattern(before), 3), pattern(after), "{before}");
+        }
+        for text in [
+            // One request has all graphs, and the limit is for all of them.
+            "GRAPH ?g { ?s :p ?o }",
+            // Some of the first solutions may not agree with the name of the graph.
+            "GRAPH ?g { ?s :p ?g OPTIONAL { ?s :q ?x } }",
+            // The order depends on the other part, or on chance.
+            "{ SELECT * { ?s :p ?o BIND(STR(?o) AS ?x) } ORDER BY ?x }",
+            "{ SELECT * { ?s :p ?o OPTIONAL { ?s :q ?x } } ORDER BY ?s ?x }",
+            "{ SELECT * { { ?s :p ?o } UNION { ?s :q ?o } } ORDER BY RAND() }",
+        ] {
+            let g = pattern(text);
+            assert_eq!(limited(&g, 3), g, "{text}");
+        }
+    }
+}

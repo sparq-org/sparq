@@ -228,3 +228,136 @@ pub(super) fn lift(mut g: G) -> (G, Place) {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::super::algebra::tests::{pattern, query};
+    use super::*;
+
+    #[test]
+    fn the_graph_of_each_pattern() {
+        let g = pattern(
+            "GRAPH ?x { ?x :a/:b+ ?y } GRAPH :g { ?s :c+ ?o . ?s :d ?o } ?s :e+ ?o \
+             SERVICE :m { ?s :f ?o } FILTER EXISTS { ?s :h ?o GRAPH ?z { ?s :i ?o } }",
+        );
+        let mut found = Vec::new();
+        quads(&g, &None, &mut |place, t| {
+            let place = place.as_ref().map_or_else(String::new, ToString::to_string);
+            found.push(format!("{place} {}", t.predicate));
+        });
+        found.sort();
+        let expected = [
+            " <urn:e>", " <urn:h>", "<urn:g> <urn:c>", "<urn:g> <urn:d>",
+            // The variable of the graph is not one end of the path.
+            "?g <urn:b>", "?x <urn:a>", "?z <urn:i>",
+        ];
+        assert_eq!(found, expected);
+    }
+
+    #[test]
+    fn patterns_that_need_a_triple() {
+        for (text, expected) in [
+            ("SELECT * { ?s :p ?o }", true),
+            ("SELECT * { ?s :p+ ?o }", true),
+            ("SELECT * { ?s :p* ?o }", false),
+            ("SELECT * { :a :p ?o OPTIONAL { ?o :q ?x } }", true),
+            ("SELECT * { { ?s :p ?o } UNION {} }", false),
+            ("SELECT ?s (COUNT(*) AS ?n) { ?s :p ?o } GROUP BY ?s", true),
+            ("SELECT (COUNT(*) AS ?n) { ?s :p ?o }", false),
+        ] {
+            assert_eq!(needs(&query(text)).is_some(), expected, "{text}");
+        }
+    }
+
+    #[test]
+    fn a_name_is_not_a_part_of_another() {
+        let g = pattern("?sx :p ?s_ . ?x ?s1 \"?y\"");
+        assert!(!uses(&g, "s"));
+        assert!(uses(&g, "sx") && uses(&g, "s_") && uses(&g, "s1"));
+        assert!(uses(&pattern("?x :p ?s"), "s"));
+    }
+
+    /// `GRAPH ?g` goes to the triple patterns.
+    #[test]
+    fn spread_means_the_same() {
+        for (before, after) in [
+            (
+                "?s :p ?o { SELECT ?o { ?o :q ?x } }",
+                "GRAPH ?g { ?s :p ?o } { SELECT ?o ?g { GRAPH ?g { ?o :q ?x } } }",
+            ),
+            ("?s :p ?o VALUES ?s { :a }", "GRAPH ?g { ?s :p ?o } VALUES ?s { :a }"),
+            ("VALUES ?s { :a } ?s :p ?o", "VALUES ?s { :a } GRAPH ?g { ?s :p ?o }"),
+            (
+                "{ ?s :p ?o } UNION { ?s :q ?o }",
+                "{ GRAPH ?g { ?s :p ?o } } UNION { GRAPH ?g { ?s :q ?o } }",
+            ),
+            (
+                "?s :p ?o OPTIONAL { ?s :q ?x FILTER(?x > ?o) }",
+                "GRAPH ?g { ?s :p ?o } OPTIONAL { GRAPH ?g { ?s :q ?x } FILTER(?x > ?o) }",
+            ),
+            (
+                "?s :p ?o OPTIONAL { VALUES ?x { :a } }",
+                "GRAPH ?g { ?s :p ?o } OPTIONAL { VALUES ?x { :a } }",
+            ),
+            (
+                "?s :p ?o MINUS { ?s :q ?x }",
+                "GRAPH ?g { ?s :p ?o } MINUS { GRAPH ?g { ?s :q ?x } }",
+            ),
+            ("?s :p ?o MINUS { ?x :q ?y }", "GRAPH ?g { ?s :p ?o }"),
+            ("?s :p ?o BIND(STR(?o) AS ?x)", "GRAPH ?g { ?s :p ?o } BIND(STR(?o) AS ?x)"),
+            ("?s :p ?o FILTER(?o > 1)", "GRAPH ?g { ?s :p ?o } FILTER(?o > 1)"),
+            (
+                "?s :p ?o FILTER(!EXISTS { ?s :q ?x } && (?o > 1 || EXISTS { ?s :r ?x }))",
+                "GRAPH ?g { ?s :p ?o } FILTER(!EXISTS { GRAPH ?g { ?s :q ?x } } && \
+                 (?o > 1 || EXISTS { GRAPH ?g { ?s :r ?x } }))",
+            ),
+            (
+                "?s :p ?o FILTER EXISTS { VALUES ?o { 1 } }",
+                "GRAPH ?g { ?s :p ?o } FILTER EXISTS { VALUES ?o { 1 } }",
+            ),
+            ("SELECT ?s { ?s :p ?o }", "SELECT ?s ?g { GRAPH ?g { ?s :p ?o } }"),
+            ("SELECT DISTINCT ?s { ?s :p ?o }", "SELECT DISTINCT ?s ?g { GRAPH ?g { ?s :p ?o } }"),
+            ("SELECT REDUCED ?s { ?s :p ?o }", "SELECT REDUCED ?s ?g { GRAPH ?g { ?s :p ?o } }"),
+            ("SELECT ?s { ?s :p ?o } ORDER BY ?o", "SELECT ?s ?g { GRAPH ?g { ?s :p ?o } }"),
+        ] {
+            let name = Variable::new_unchecked("g");
+            let found = spread(&name, &pattern(&format!("{{ {before} }}")));
+            assert_eq!(found, Some(pattern(&format!("{{ {after} }}"))), "{before}");
+        }
+        let grouped = "SELECT ?s (COUNT(*) AS ?n) { ?s :p ?o } GROUP BY ?s";
+        let found = spread(&Variable::new_unchecked("g"), &query(grouped)).unwrap().to_string();
+        assert!(found.contains("GROUP BY ?s ?g"), "{found}");
+        // Its solutions depend on which graphs exist, or it is not the same in one of them.
+        for text in [
+            "{}",
+            "VALUES ?s { :a } VALUES ?o { 1 }",
+            "{} UNION { ?s :p ?o }",
+            "?s :p* ?o",
+            "?s :p ?g OPTIONAL { ?s :q ?o }",
+            "?s :p ?o MINUS { ?x :q ?y OPTIONAL { ?s :r ?y } }",
+            "?s :p ?o FILTER(EXISTS { ?s :q ?x } = ?o)",
+            "SELECT ?s { ?s :p ?o } LIMIT 1",
+            "SELECT (COUNT(*) AS ?n) { ?s :p ?o }",
+            "SELECT ?s (SUM(?o + EXISTS { ?s :q ?x }) AS ?n) { ?s :p ?o } GROUP BY ?s",
+        ] {
+            let name = Variable::new_unchecked("g");
+            assert_eq!(spread(&name, &pattern(&format!("{{ {text} }}"))), None, "{text}");
+        }
+    }
+
+    #[test]
+    fn one_graph_around_the_pattern() {
+        for (text, name) in [
+            ("GRAPH ?g { ?s :p ?o } FILTER(?o > 1)", Some("?g")),
+            ("GRAPH :g { ?s :p ?o OPTIONAL { ?s :q ?x } }", Some("<urn:g>")),
+            // Each graph has its own solutions.
+            ("GRAPH ?g { ?s :p ?o OPTIONAL { ?s :q ?x } }", None),
+            ("?s :p ?o", None),
+        ] {
+            let g = pattern(text);
+            let (inner, place) = lift(g.clone());
+            assert_eq!(place.map(|name| name.to_string()).as_deref(), name, "{text}");
+            assert_eq!(inner == g, name.is_none(), "{text}");
+        }
+    }
+}

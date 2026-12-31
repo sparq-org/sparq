@@ -925,4 +925,56 @@ mod tests {
             assert_eq!(back.predicate.to_string(), "<http://ex/p>");
         }
     }
+
+    #[test]
+    fn escapes_are_found_everywhere() {
+        for (text, expected) in [
+            ("\\u0041", true),
+            ("a\\u0041", true),
+            ("abcde\\u0041", true),
+            ("abcde\\U00000041", true),
+            ("abcde\\U0000004", false),
+            ("abcde\\u004", false),
+            ("a\\n0041", false),
+        ] {
+            assert_eq!(has_code_point_escape(text), expected, "{text}");
+        }
+    }
+
+    #[test]
+    fn a_term_that_cant_be_written_is_named() {
+        for (error, text) in [
+            (RenderError::Var("a b".into()), "a b"),
+            (RenderError::Iri("urn:<".into()), "urn:<"),
+            (RenderError::Literal("'a".into()), "'a"),
+            (RenderError::Values("2 of 3".into()), "2 of 3"),
+        ] {
+            assert!(error.to_string().contains(text), "{error}");
+        }
+    }
+
+    #[cfg(feature = "pattern_probe")]
+    #[test]
+    fn statistics_that_say_something_about_a_pattern() {
+        let descriptor = |total: u64| {
+            let known = sparq_fedplan::PredPartition {
+                predicate: "urn:p".into(),
+                triples: 2,
+                distinct_subjects: 2,
+                distinct_objects: 2,
+            };
+            let builder = SourceDescriptor::builder(sparq_fedplan::SourceId::new("A"));
+            builder.total_triples(total).predicate(known).build()
+        };
+        for (predicate, total, expected) in [
+            (iri("urn:p"), 0, true),
+            (iri("urn:q"), 5, false),
+            (var("p"), 5, true),
+            (var("p"), 0, false),
+        ] {
+            let pattern = TriplePattern::new(var("s"), predicate, var("o"));
+            let found = descriptor_has_cardinality(&pattern, &descriptor(total));
+            assert_eq!(found, expected, "{pattern:?} {total}");
+        }
+    }
 }

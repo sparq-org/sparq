@@ -130,7 +130,8 @@ fn write_varint(out: &mut Vec<u8>, mut value: u64) {
             out.push(byte);
             return;
         }
-        out.push(byte | 0x80);
+        // It has seven bits so far.
+        out.push(byte + 0x80);
     }
 }
 

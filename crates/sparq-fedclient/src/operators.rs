@@ -755,8 +755,8 @@ fn tuple_to_solution(t: &Tuple, out_vars: &[String]) -> Result<Solution, FedErro
 /// consumer pulls (the backpressure). The producing pool therefore MUST outlive the returned
 /// stream — joining it on drop would either defeat streaming (block the caller until every
 /// fetch finishes) or deadlock (a worker blocked on `emit` while the only consumer waits for
-/// the call to return). So `Drop` only **closes the queue** (so idle workers exit once it
-/// drains) and lets the running workers finish detached; each terminates when its fetch
+/// the call to return). So dropping it only **closes the queue** (idle workers exit once it
+/// drains) and drops the handles, which lets the running workers finish detached; each terminates when its fetch
 /// completes or its consumer goes away (`emit` → `false`). Threads are query-scoped: every
 /// worker exits once the leaf streams are consumed or dropped. Call [`ScatterPool::join`] to
 /// block for a clean shutdown when you DO want to wait (tests). sq-vtba.
@@ -813,15 +813,6 @@ impl ScatterPool {
         for h in self.workers.drain(..) {
             let _ = h.join();
         }
-    }
-}
-
-impl Drop for ScatterPool {
-    fn drop(&mut self) {
-        // Detached: close the queue so idle workers exit, but DO NOT join (see the type doc —
-        // joining here would block the caller or deadlock against an un-drained consumer).
-        self.tx.take();
-        // `workers` JoinHandles drop un-joined → the threads run detached to completion.
     }
 }
 

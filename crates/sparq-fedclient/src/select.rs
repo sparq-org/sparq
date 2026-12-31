@@ -531,10 +531,8 @@ fn check_surface(query: &str) -> Result<(), String> {
                 let end = text[i..]
                     .iter()
                     .position(|&b| b <= b' ' || b"<>\"{}|^`".contains(&b));
-                if let Some(n) = end {
-                    if text[i + n] == b'>' {
-                        i += n + 1;
-                    }
+                if let Some(n) = end.filter(|n| text[i + n] == b'>') {
+                    i += n;
                 }
             }
             b'^' if rest.starts_with(b"^^") => i += 2,
@@ -559,10 +557,6 @@ fn unsupported(what: &str) -> String {
 
 fn operator(p: &G) -> &'static str {
     match p {
-        G::Bgp { .. } => "Joining separate graph patterns",
-        G::Join { right, .. } if matches!(right.as_ref(), G::Values { .. }) => "VALUES",
-        G::Join { left, right } if matches!(left.as_ref(), G::Bgp { .. }) => operator(right),
-        G::Join { left, .. } => operator(left),
         G::Path { .. } => "Property path",
         G::LeftJoin { .. } => "OPTIONAL",
         G::Lateral { .. } => "LATERAL",
@@ -577,7 +571,8 @@ fn operator(p: &G) -> &'static str {
         G::Reduced { .. } => "REDUCED",
         G::Group { .. } => "GROUP BY or aggregate",
         G::Service { .. } => "SERVICE",
-        G::Filter { inner, .. } => operator(inner),
+        // `Group::add` takes these apart.
+        G::Bgp { .. } | G::Join { .. } | G::Filter { .. } => "This combination of patterns",
     }
 }
 
@@ -671,6 +666,9 @@ mod tests {
             ("SELECT * { ?s ?p ?o } LIMIT 10OFFSET 0", "OFFSET"),
             ("SELECT * { ?s ?p ?o }LIMIT3offset0", "OFFSET"),
             ("SELECT * { ?s ?p ?o } offset 0 limit 3", "OFFSET"),
+            ("SELECT * { ?s ?p ?o } LIMIT 3 OFFSET 0 # see a:b", "OFFSET"),
+            ("SELECT * { ?s <urn:p#> ?o } LIMIT 3 OFFSET 0", "OFFSET"),
+            (r"PREFIX : <urn:> SELECT * { ?s :o\'clock ?o } LIMIT 3 OFFSET 0", "OFFSET"),
             ("SELECT * { ?s <urn:p>+ ?o }", "path"),
             ("SELECT * { ?s <urn:p>/<urn:q> ?o }", "path"),
             ("SELECT * { ?s ?p ?o } OFFSET 1", "OFFSET"),
@@ -719,6 +717,12 @@ mod tests {
         assert_eq!(Select::parse(query).unwrap().bgp.len(), 2);
     }
 
+    /// The parser refuses such a query first.
+    #[test]
+    fn a_literal_without_an_end_is_no_clause() {
+        assert_eq!(check_surface("SELECT * { ?s ?p 'OFFSET 0"), Ok(()));
+    }
+
     #[test]
     fn connects_blank_nodes_and_keeps_expression_order_local() {
         let q = Select::parse(
@@ -736,6 +740,14 @@ mod tests {
         assert!(!request.sub.sparql.contains("LIMIT"));
         assert_eq!(request.pushed_filters, [0]);
         assert!(q.requests(&selection, &[]).is_err());
+        let options = crate::StreamOptions::default();
+        let descriptor = [SourceDescriptor::builder(SourceId::new("A")).build()];
+        for (descriptors, caps) in [(&descriptor[..], &[][..]), (&[][..], &[Capability::endpoint()][..])] {
+            let source: crate::execute::Source =
+                std::sync::Arc::new(crate::LocalSource { id: "A".into() });
+            let answers = q.stream(&selection, descriptors, caps, &[source], &options);
+            assert!(answers.err().unwrap().contains("one descriptor and one capability"));
+        }
     }
 
     #[test]
@@ -917,5 +929,134 @@ mod tests {
         };
         let requests = both([no_filter, Capability::local()], Some(1), false, query);
         assert_eq!(requests[0].pushed.sub.sparql, "SELECT ?s ?o WHERE { ?s <urn:p> ?o }");
+    }
+
+    #[test]
+    fn errors_are_about_the_query() {
+        for query in ["", " ", "SELEC * { ?s ?p ?o }"] {
+            let error = Select::parse(query).err().unwrap();
+            assert!(error.contains("Invalid SPARQL"), "{query}: {error}");
+        }
+        // As the federation uses it, without the text.
+        for (query, fine) in [
+            ("SELECT * { ?s ?p ?o } LIMIT 1", true),
+            ("SELECT * { ?s ?p ?o } LIMIT 1 OFFSET 1", false),
+            ("SELECT * { ?s ?p ?o } OFFSET 1", false),
+        ] {
+            let Ok(Query::Select { pattern, .. }) = SparqlParser::new().parse_query(query) else {
+                panic!("{query}");
+            };
+            assert_eq!(Select::from_algebra(pattern).is_ok(), fine, "{query}");
+        }
+    }
+
+    /// The parser doesn't say whether there was an `OFFSET 0`, so the text is read again.
+    #[test]
+    fn an_offset_after_any_text_is_found() {
+        for group in [
+            "?s ?p ?o",
+            "?s ?p ?o # } ^ OFFSET 0\n",
+            "?s ?p ?o # } ^ OFFSET 0\r",
+            "?s ?p '} OFFSET 0 ^'",
+            "?s ?p \"} OFFSET 0 ^\"",
+            "?s ?p 'it\\'s ^', '', \"\"",
+            "?s ?p '''it's ''' , \"\"\"a \"^\" \\\"\"\" \"\"\"",
+            "?s ?p 'a#b', 'c'",
+            "?s <urn:a#b> '^'",
+            "?s ?p '1'^^<urn:a#b>",
+            "?s ?p ?o FILTER(?s<?o && ?o >'^' || ?s <'#')",
+            "?s ?p ?o FILTER(?o <3 ) FILTER(?s < <urn:a#b>)",
+            "?limit ?p ?offset",
+        ] {
+            let query = |end: &str| format!("SELECT * {{ {group} }} {end}");
+            for end in ["LIMIT 3", "ORDER BY ?s LIMIT 3", "LIMIT 3 # OFFSET 0"] {
+                let limit = Select::parse(&query(end)).map(|q| q.limit);
+                assert_eq!(limit, Ok(Some(3)), "{}", query(end));
+            }
+            for end in ["LIMIT 3 OFFSET 0", "OFFSET 0 LIMIT 3", "LIMIT 3#\noffset 0"] {
+                let error = Select::parse(&query(end)).err().unwrap_or_default();
+                assert!(error.contains("OFFSET is not supported"), "{}: {error}", query(end));
+            }
+        }
+        // Outside of all these, it is an inverse path.
+        for path in ["?s ^<urn:p#q> ?o", "?s ?p '\\'' , '1'^^<urn:q> ; ^<urn:p> ?o"] {
+            let error = Select::parse(&format!("SELECT * {{ {path} }}")).err().unwrap_or_default();
+            assert!(error.contains("Property path is not supported"), "{path}: {error}");
+        }
+    }
+
+    #[test]
+    fn blank_nodes_get_unused_names() {
+        let query = "SELECT * { ?__blank <urn:p> _:a . _:a <urn:p> ?__blank0_ , ?__blank1_0 }";
+        let q = Select::parse(query).unwrap();
+        let patterns = q.patterns().unwrap();
+        assert_eq!(patterns.len(), 3);
+        let name = patterns[0].strip_prefix("?__blank <urn:p> ").unwrap();
+        assert!(name.starts_with('?') && !query.contains(name), "{name}");
+        assert_eq!(patterns[1], format!("{name} <urn:p> ?__blank0_"));
+    }
+
+    /// Statistics without predicates can still name classes.
+    #[test]
+    fn sources_without_predicates_are_kept_once() {
+        let q = Select::parse("SELECT * { ?s a <urn:C> . ?s <urn:p> ?o . ?s ?q ?x }").unwrap();
+        let descriptor = |id: &str| SourceDescriptor::builder(SourceId::new(id)).total_triples(5);
+        let known = sparq_fedplan::PredPartition {
+            predicate: "urn:p".into(),
+            triples: 2,
+            distinct_subjects: 2,
+            distinct_objects: 2,
+        };
+        let descriptors = [
+            descriptor("A").class(sparq_fedplan::ClassPartition {
+                class: "urn:C".into(),
+                entities: 3,
+            }).build(),
+            descriptor("B").predicate(known).build(),
+        ];
+        let sources = |p: &PatternSources| {
+            let mut sources: Vec<usize> = p.candidates.iter().map(|c| c.source).collect();
+            sources.sort();
+            sources
+        };
+        let selection: Vec<_> = q.select(&descriptors).iter().map(sources).collect();
+        assert_eq!(selection, [vec![0], vec![0, 1], vec![0, 1]]);
+    }
+
+    #[test]
+    fn a_selection_must_match_the_query() {
+        let q = Select::parse("SELECT * { ?s <urn:p> ?o . ?o <urn:q> ?x }").unwrap();
+        let caps = [Capability::endpoint(), Capability::endpoint()];
+        let at = |pattern: usize, source: usize| PatternSources {
+            pattern,
+            candidates: vec![SourceCandidate {
+                source,
+                estimated_cardinality: 1.0,
+            }],
+        };
+        for (selection, fine) in [
+            (vec![at(0, 0), at(1, 1)], true),
+            (vec![at(1, 0), at(0, 1)], false),
+            (vec![at(0, 0), at(1, 2)], false),
+            (vec![at(0, 0)], false),
+        ] {
+            assert_eq!(q.requests(&selection, &caps).is_ok(), fine, "{selection:?}");
+        }
+    }
+
+    /// A source that evaluates only `=` and `IN` gets the filters with these.
+    #[test]
+    fn each_source_gets_the_filters_that_it_evaluates() {
+        let q = Select::parse(
+            "SELECT * { ?s <urn:p> ?o FILTER(?o = 1) FILTER(?s IN (<urn:a>)) FILTER(?o < 2) }",
+        )
+        .unwrap();
+        let mut cap = Capability::endpoint();
+        cap.pushable_filters = FilterClass::Equality;
+        let selection = q.select(&[SourceDescriptor::builder(SourceId::new("A")).build()]);
+        let requests = q.requests(&selection, &[cap]).unwrap();
+        let sparql = &requests[0].pushed.sub.sparql;
+        assert!([" = ", " IN "].iter().all(|op| sparql.contains(op)), "{sparql}");
+        assert!(!sparql.contains(" < "), "{sparql}");
     }
 }

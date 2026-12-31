@@ -158,3 +158,45 @@ pub(super) fn merge(into: &mut Origins, from: Origins) {
         into.entry(v).or_default().extend(origins);
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::super::algebra::tests::query;
+    use super::*;
+
+    /// `?x` has blank nodes of two answers of one source, `?y` of one answer.
+    #[test]
+    fn names_of_two_answers_are_not_compared() {
+        let origins = |answers: &[(usize, usize)]| answers.iter().copied().collect();
+        let known: Origins = HashMap::from([
+            (Variable::new_unchecked("x"), origins(&[(0, 0), (1, 0)])),
+            (Variable::new_unchecked("y"), origins(&[(0, 0), (2, 1)])),
+        ]);
+        let blanks = Blanks {
+            tables: HashMap::from([(7, &known)]),
+            patterns: &HashMap::new(),
+        };
+        for (text, fine) in [
+            ("SELECT * { TABLE }", true),
+            ("SELECT DISTINCT * { TABLE }", false),
+            ("SELECT DISTINCT ?x { TABLE }", false),
+            ("SELECT DISTINCT ?y { TABLE }", true),
+            ("SELECT DISTINCT ?z { TABLE BIND(?x AS ?z) }", false),
+            ("SELECT DISTINCT ?z { TABLE BIND(?y AS ?z) }", true),
+            ("SELECT (COUNT(*) AS ?n) { TABLE }", true),
+            ("SELECT (COUNT(DISTINCT *) AS ?n) { TABLE }", false),
+            ("SELECT (COUNT(DISTINCT ?x) AS ?n) { TABLE }", false),
+            ("SELECT (COUNT(DISTINCT ?y) AS ?n) { TABLE }", true),
+            ("SELECT (COUNT(?x) AS ?n) { TABLE }", true),
+            ("SELECT ?x (COUNT(*) AS ?n) { TABLE } GROUP BY ?x", false),
+            ("SELECT ?y (COUNT(*) AS ?n) { TABLE } GROUP BY ?y", true),
+            ("SELECT * { TABLE FILTER(?x = ?y) }", false),
+            ("SELECT * { TABLE FILTER(?y = ?y) }", true),
+            ("SELECT * { TABLE FILTER(?x != 1) }", true),
+        ] {
+            let table = format!("SERVICE <{}7> {{ VALUES (?x ?y) {{}} }}", super::super::TABLE);
+            let g = query(&text.replace("TABLE", &table));
+            assert_eq!(blanks.check(&g, &Origins::new()).is_ok(), fine, "{text}");
+        }
+    }
+}

@@ -576,6 +576,8 @@ fn less(rng: &mut Rng) -> Capability {
 /// Check that the endpoint can evaluate the request.
 fn understood(can: &Capability, request: &str) {
     let none = |words: &[&str]| assert!(!words.iter().any(|w| request.contains(w)), "{request}");
+    // Such a filter does nothing.
+    none(&["!((?p IN ()))"]);
     if can.pushable_filters == FilterClass::None {
         none(&["FILTER"]);
     }
@@ -820,6 +822,7 @@ fn each_kind_of_query() {
         "SELECT * { ?s :knows ?o OPTIONAL { ?s :mail ?m } }",
         "SELECT * { { ?s :mail ?x } UNION { ?s :likes ?x } }",
         "SELECT * { ?s :knows ?o MINUS { ?s :mail ?m } }",
+        "SELECT * { { SELECT ?s { ?s :knows ?o } } MINUS { ?s :mail \"a\" } }",
         "SELECT * { ?s :knows ?o VALUES ?o { :cat } }",
         "SELECT * { VALUES (?s ?a) { (:ann UNDEF) (UNDEF 50) } ?s :age ?a }",
         "SELECT * { ?s :age ?a BIND(?a + 1 AS ?b) }",
@@ -835,6 +838,8 @@ fn each_kind_of_query() {
         "SELECT * { ?s :age ?a FILTER NOT EXISTS { ?s :knows ?o . ?o :likes ?x } }",
         "SELECT * { ?s :knows+ ?o }",
         "SELECT * { :ann (:knows|:likes)* ?o }",
+        // The first step of zero length needs the ages of the start itself.
+        "SELECT * { :ann ((:knows*/:age)|:mail) ?o }",
         "SELECT * { ?s ^:knows/:mail ?o }",
         "SELECT * { ?s !(:age|:mail) ?o }",
         "SELECT * { ?s :knows/(:likes?) ?o }",
@@ -1129,6 +1134,8 @@ fn known_values_are_sent_along() {
         ("SELECT * { VALUES ?o { <urn:n1> <urn:n2> } ?o <urn:label> ?l }", 3),
         ("SELECT * { ?s <urn:start> ?o { ?o <urn:label> ?l } UNION { ?o <urn:next> ?l } }", 4),
         ("SELECT * { ?s <urn:start> ?o . ?o <urn:next>? ?n }", 2),
+        // There are fewer triples of `next`, but the labels are known.
+        ("SELECT * { VALUES ?l { \"7\" } ?n <urn:label> ?l . ?o <urn:next> ?n }", 2),
         ("SELECT * { ?s (<urn:start>|<urn:next>)+ <urn:n4> }", 6),
         (
             "SELECT ?o (COUNT(*) AS ?n) { ?s <urn:start> ?o { ?o <urn:label> ?l } UNION {} } \
@@ -1394,7 +1401,7 @@ fn compare_blank_nodes(graphs: bool, terms: bool) {
 fn blank_nodes_of_two_answers_are_compared() {
     let data = parts([
         &["_:a <urn:p> <urn:x>", "_:a <urn:q> <urn:x>", "<urn:s> <urn:p> _:a"],
-        &["_:b <urn:p> <urn:y>", "_:b <urn:q> <urn:x>", "_:c <urn:p> _:b", "_:d <urn:q> \"d\""],
+        &["_:b <urn:p> <urn:y>", "_:b <urn:q> <urn:x>", "_:c <urn:p> _:b", "_:d <urn:q> \"d\"", "<urn:l> <urn:r> _:e"],
     ]);
     let merged = graph(&data.iter().flatten().cloned().collect());
     for (query, all, joins) in [
@@ -1405,6 +1412,18 @@ fn blank_nodes_of_two_answers_are_compared() {
         ("SELECT DISTINCT ?s { { ?s <urn:p> ?o } UNION { ?s <urn:q> ?o } }", false, false),
         ("SELECT * { ?s <urn:p>+ ?o . ?o <urn:q> ?x }", false, false),
         ("SELECT * { <urn:s> <urn:p>/<urn:q>? ?o . ?o <urn:p> <urn:x> }", false, false),
+        (
+            "SELECT * { { SELECT (?x AS ?o) { ?s <urn:p>+ ?x . ?x <urn:q> ?z } } ?o <urn:none>* ?y }",
+            false,
+            false,
+        ),
+        // The only triple of :l has a blank node, and matches no other pattern.
+        (
+            "SELECT * { ?s <urn:p>+ ?o . ?o <urn:q> ?x VALUES ?l { <urn:l> } \
+             FILTER EXISTS { ?l <urn:none>* ?y } }",
+            true,
+            false,
+        ),
         ("SELECT * { ?s (<urn:p>/<urn:q>)? ?o OPTIONAL { ?o <urn:q> ?x } }", true, false),
     ] {
         let (endpoints, members) = federation(&data, true);
@@ -1568,6 +1587,24 @@ fn answers_at_hand_have_no_other_solutions() {
     }
 }
 
+/// The first solution of all addresses says nothing about the first one with a name.
+#[test]
+fn an_answer_with_a_limit_is_no_answer_at_hand() {
+    let blank = |i: usize| (0..9).map(move |n| format!("<urn:p{n}> <urn:address> _:a{i}_{n}"));
+    let data = [0, 1].map(|i| {
+        let named = format!("<urn:p9> <urn:address> <urn:a{i}>");
+        blank(i).chain([named]).collect::<BTreeSet<_>>()
+    });
+    let (endpoints, members) = federation(&data, true);
+    let all = "?p <urn:address> ?a";
+    let query = format!(
+        "SELECT * {{ {{ SELECT ?a {{ {all} }} LIMIT 1 }} UNION \
+         {{ SELECT ?a {{ {all} FILTER(!isBLANK(?a)) }} LIMIT 1 }} }}"
+    );
+    let got = solutions(answer(&query, &members, &endpoints));
+    assert_eq!(got.rows.len(), 2, "{:?}", got.rows);
+}
+
 /// `isBLANK` is false for a triple term, also if it has a blank node.
 #[test]
 fn blank_nodes_beside_shared_triple_terms() {
@@ -1621,31 +1658,22 @@ fn blank_nodes_of_one_answer_need_nothing() {
 #[test]
 fn bind_joins_send_full_blocks() {
     let n = 2 * DEFAULT_BIND_BLOCK + 1;
-    let data = [
-        (0..n)
-            .map(|i| format!("<urn:s{i}> <urn:p> <urn:o{}>", i / 2))
-            .collect(),
-        (0..20 * n)
-            .map(|i| format!("<urn:o{i}> <urn:q> \"{i}\""))
-            .collect(),
-    ];
-    let merged = graph(&data.iter().flatten().cloned().collect());
-    let (endpoints, members) = federation(&data, true);
-    let query = "SELECT * { ?s <urn:p> ?o . ?o <urn:q> ?x }";
-    assert_same(
-        query,
-        &merged,
-        &solutions(answer(query, &members, &endpoints)),
-    );
     // 101 solutions with 51 keys make two blocks, because a block has each key once.
-    let sent = endpoints.sent.lock().unwrap();
-    let blocks: Vec<usize> = sent
-        .iter()
-        .filter(|q| q.contains("VALUES"))
-        .map(|q| q.matches("<urn:o").count())
-        .collect();
-    assert_eq!(blocks.len(), 2, "{sent:?}");
-    assert_eq!(blocks.iter().max(), Some(&DEFAULT_BIND_BLOCK), "{sent:?}");
+    for (same, count) in [(2, 2), (1, 3)] {
+        let data = [
+            (0..n).map(|i| format!("<urn:s{i}> <urn:p> <urn:o{}>", i / same)).collect(),
+            (0..20 * n).map(|i| format!("<urn:o{i}> <urn:q> \"{i}\"")).collect(),
+        ];
+        let merged = graph(&data.iter().flatten().cloned().collect());
+        let (endpoints, members) = federation(&data, true);
+        let query = "SELECT * { ?s <urn:p> ?o . ?o <urn:q> ?x }";
+        assert_same(query, &merged, &solutions(answer(query, &members, &endpoints)));
+        let sent = endpoints.sent.lock().unwrap();
+        let blocks = sent.iter().filter(|q| q.contains("VALUES"));
+        let blocks: Vec<usize> = blocks.map(|q| q.matches("<urn:o").count()).collect();
+        assert_eq!(blocks.len(), count, "{sent:?}");
+        assert_eq!(blocks.iter().max(), Some(&DEFAULT_BIND_BLOCK), "{sent:?}");
+    }
 }
 
 #[test]
@@ -2252,4 +2280,463 @@ fn an_explanation_has_the_steps_and_requests() {
     let expected = [("?s <urn:mail> ?m", 1), ("?s <urn:no> ?m", 0), ("?s <urn:no> \"a\"@en", 0)];
     assert_eq!(patterns, expected);
     assert!(endpoints.sent.lock().unwrap().is_empty());
+}
+
+/// What each step of a query needs of the steps before it. The query sends just these requests.
+#[test]
+fn an_explanation_has_what_is_sent() {
+    let data = parts([
+        &[
+            "<urn:ann> <urn:knows> <urn:bob>",
+            "<urn:ann> <urn:age> \"30\"",
+            "<urn:ann> <urn:mail> \"a\"",
+        ],
+        &[
+            "<urn:bob> <urn:knows> <urn:cat>",
+            "<urn:bob> <urn:age> \"40\"",
+            "<urn:cat> <urn:likes> <urn:ann>",
+        ],
+    ]);
+    let merged = graph(&data.iter().flatten().cloned().collect());
+    for (query, requests, steps) in [
+        (
+            "SELECT * { ?s :knows ?o OPTIONAL { ?s :mail ?m } } ORDER BY ?m ?s LIMIT 2 OFFSET 1",
+            3,
+            r#"
+1.
+   m0 SELECT ?s ?o WHERE { ?s <urn:knows> ?o }
+   m1 SELECT ?s ?o WHERE { ?s <urn:knows> ?o }
+2. ?s
+   m0 SELECT ?s ?m WHERE { VALUES ?s { … } ?s <urn:mail> ?m . }
+3. LIMIT 2 OFFSET 1 [SELECT ?m ?o ?s [ORDER BY ASC(?m) ASC(?s) [OPTIONAL [1, 2]]]]
+"#,
+        ),
+        (
+            "SELECT * { ?s :none+ ?o OPTIONAL { ?s :age ?a } }",
+            0,
+            r#"
+1.
+2. Follow the path ?s (<urn:none>)+ ?o . [1]
+"#,
+        ),
+        (
+            "SELECT * { { ?s :mail ?o } UNION { :ann (:knows/:likes?)+ ?o } }",
+            9,
+            r#"
+1.
+   m0 SELECT ?s ?o WHERE { ?s <urn:mail> ?o . }
+2. again and again ?s
+   m0 SELECT ?s ?o WHERE { ?s <urn:knows> ?o }
+   m1 SELECT ?s ?o WHERE { ?s <urn:knows> ?o }
+3. ?s
+   m1 SELECT ?s ?o WHERE { VALUES ?s { … } ?s <urn:likes> ?o . }
+4. Follow the path <urn:ann> ((<urn:knows> / (<urn:likes>)?))+ ?o . [2, 3]
+5. SELECT ?o ?s [UNION [1, 4]]
+"#,
+        ),
+        (
+            "SELECT * { ?s :knows ?o OPTIONAL { ?s :mail ?m } MINUS { ?s :age ?a OPTIONAL { ?s \
+             :likes ?x } } }",
+            6,
+            r#"
+1.
+   m0 SELECT ?s ?o WHERE { ?s <urn:knows> ?o }
+   m1 SELECT ?s ?o WHERE { ?s <urn:knows> ?o }
+2. ?s
+   m0 SELECT ?s ?m WHERE { VALUES ?s { … } ?s <urn:mail> ?m . }
+3. OPTIONAL [1, 2]
+4. ?s
+   m0 SELECT DISTINCT ?s WHERE { ?s <urn:age> ?a }
+   m1 SELECT DISTINCT ?s WHERE { ?s <urn:age> ?a }
+5. DISTINCT [SELECT ?s [4]]
+6. ?s
+   m1 SELECT DISTINCT ?s WHERE { VALUES ?s { … } ?s <urn:likes> ?x . }
+7. SELECT ?m ?o ?s [MINUS [3, OPTIONAL [5, 6]]]
+"#,
+        ),
+        (
+            "SELECT * { VALUES ?s {} ?s :age ?a }",
+            0,
+            r#"
+1. VALUES ( ?s ) {  } []
+"#,
+        ),
+        (
+            "SELECT * { { SELECT ?s (COUNT(*) AS ?n) { ?s :none ?o } GROUP BY ?s } ?s :age ?a }",
+            0,
+            r#"
+1.
+2. SELECT ?s ?n [BIND (?value1 AS ?n) [GROUP BY ?s: (COUNT(*) AS ?value1) [1]]]
+"#,
+        ),
+        (
+            "SELECT * { { SELECT (COUNT(*) AS ?n) { ?s :none ?o } } ?s :age ?a }",
+            2,
+            r#"
+1.
+2. SELECT ?n [BIND (?value1 AS ?n) [All in one group: (COUNT(*) AS ?value1) [1]]]
+3.
+   m0 SELECT ?s ?a WHERE { ?s <urn:age> ?a }
+   m1 SELECT ?s ?a WHERE { ?s <urn:age> ?a }
+4. Join [2, 3]
+"#,
+        ),
+        (
+            "SELECT * { ?s :mail ?m { ?s :likes ?x } UNION { ?y :likes ?x } }",
+            3,
+            r#"
+1.
+   m0 SELECT ?s ?m WHERE { ?s <urn:mail> ?m . }
+2. ?s
+   m1 SELECT ?s ?x WHERE { VALUES ?s { … } ?s <urn:likes> ?x . }
+3.
+   m1 SELECT ?y ?x WHERE { ?y <urn:likes> ?x . }
+4. UNION [2, 3]
+5. Join [1, 4]
+"#,
+        ),
+        (
+            "SELECT * { ?s :mail ?m { ?s :likes ?x } UNION { ?x :likes ?s } }",
+            2,
+            r#"
+1.
+   m0 SELECT ?s ?m WHERE { ?s <urn:mail> ?m . }
+2. ?s
+   m1 SELECT ?s ?x WHERE { { VALUES ?s { … } ?s <urn:likes> ?x . } UNION { VALUES ?s { … } ?x <urn:likes> ?s . } }
+3. Join [1, 2]
+"#,
+        ),
+        (
+            "SELECT * { ?s :mail ?m VALUES ?m { \"a\" } }",
+            1,
+            r#"
+1.
+   m0 SELECT ?m ?s WHERE { ?s <urn:mail> ?m . VALUES ( ?m ) { ( "a" )  } }
+"#,
+        ),
+        (
+            "SELECT * { ?s :knows ?o MINUS { ?x :likes ?y } }",
+            2,
+            r#"
+1.
+   m0 SELECT ?s ?o WHERE { ?s <urn:knows> ?o }
+   m1 SELECT ?s ?o WHERE { ?s <urn:knows> ?o }
+"#,
+        ),
+        (
+            "SELECT * { ?s :mail+ ?m . ?s (:knows|:age)+ ?o . ?x :likes+ ?y }",
+            14,
+            r#"
+1.
+   m0 SELECT ?s ?m WHERE { ?s (<urn:mail>)+ ?m . }
+2. again and again ?s
+   m0 SELECT ?s ?o WHERE { ?s <urn:knows> ?o }
+   m1 SELECT ?s ?o WHERE { ?s <urn:knows> ?o }
+3. again and again ?s
+   m0 SELECT ?s ?o WHERE { ?s <urn:age> ?o }
+   m1 SELECT ?s ?o WHERE { ?s <urn:age> ?o }
+4. Follow the path ?s ((<urn:knows> | <urn:age>))+ ?o . [2, 3]
+5. Join [1, 4]
+6.
+   m1 SELECT ?x ?y WHERE { ?x (<urn:likes>)+ ?y . }
+7. Join [5, 6]
+"#,
+        ),
+        (
+            "SELECT * { { ?s :knows ?o FILTER(?o != :x) } { ?o :age ?a } ?s :mail+ ?m }",
+            5,
+            r#"
+1.
+   m0 SELECT ?s ?m WHERE { ?s (<urn:mail>)+ ?m . }
+2. ?s
+   m0 SELECT ?s ?o WHERE { ?s <urn:knows> ?o FILTER(!((?o = <urn:x>))) }
+   m1 SELECT ?s ?o WHERE { ?s <urn:knows> ?o FILTER(!((?o = <urn:x>))) }
+   m0 SELECT ?o ?a WHERE { ?o <urn:age> ?a FILTER(!((?o = <urn:x>))) }
+   m1 SELECT ?o ?a WHERE { ?o <urn:age> ?a FILTER(!((?o = <urn:x>))) }
+3. Join [1, 2]
+"#,
+        ),
+        (
+            "SELECT * { ?s :mail+ ?m . ?s :mail/:mail? ?x . ?s :knows+ ?o }",
+            7,
+            r#"
+1.
+   m0 SELECT ?s ?m ?__middle0 WHERE { ?s (<urn:mail>)+ ?m . ?s <urn:mail> ?__middle0 . }
+2. ?s
+   m0 SELECT ?s ?o WHERE { VALUES ?s { … } ?s <urn:mail> ?o . }
+3. Follow the path ?__middle0 (<urn:mail>)? ?x . [2]
+4. SELECT ?s ?m ?x [Join [1, 3]]
+5. again and again ?s
+   m0 SELECT ?s ?o WHERE { ?s <urn:knows> ?o }
+   m1 SELECT ?s ?o WHERE { ?s <urn:knows> ?o }
+6. Follow the path ?s (<urn:knows>)+ ?o . [5]
+7. Join [4, 6]
+"#,
+        ),
+        (
+            "SELECT * { ?s (:knows|:likes)+ ?o }",
+            2,
+            r#"
+1. ?p
+   m0 SELECT ?s ?p ?o WHERE { ?s ?p ?o }
+   m1 SELECT ?s ?p ?o WHERE { ?s ?p ?o }
+2. Follow the path ?s ((<urn:knows> | <urn:likes>))+ ?o . [1]
+"#,
+        ),
+        (
+            "SELECT * { ?s (:knows|!:age)+ ?o }",
+            2,
+            r#"
+1.
+   m0 SELECT ?s ?p ?o WHERE { ?s ?p ?o FILTER(((?p IN (<urn:knows>)) || !((?p IN (<urn:age>))))) }
+   m1 SELECT ?s ?p ?o WHERE { ?s ?p ?o FILTER(((?p IN (<urn:knows>)) || !((?p IN (<urn:age>))))) }
+2. Follow the path ?s ((<urn:knows> | !(<urn:age>)))+ ?o . [1]
+"#,
+        ),
+        (
+            "SELECT * { :ann !:age ?o }",
+            2,
+            r#"
+1. ?s
+   m0 SELECT ?s ?p ?o WHERE { ?s ?p ?o FILTER(!((?p IN (<urn:age>)))) }
+   m1 SELECT ?s ?p ?o WHERE { ?s ?p ?o FILTER(!((?p IN (<urn:age>)))) }
+2. Follow the path <urn:ann> !(<urn:age>) ?o . [1]
+"#,
+        ),
+        (
+            "SELECT * { ?s :age ?a FILTER EXISTS { ?s :knows* ?o } }",
+            6,
+            r#"
+1.
+   m0 SELECT ?s ?a WHERE { ?s <urn:age> ?a }
+   m1 SELECT ?s ?a WHERE { ?s <urn:age> ?a }
+2. again and again ?s
+   m0 SELECT ?s ?o WHERE { ?s <urn:knows> ?o }
+   m1 SELECT ?s ?o WHERE { ?s <urn:knows> ?o }
+3. SELECT ?a ?s [FILTER (EXISTS { ?s (<urn:knows>)* ?o . }) [1, 2]]
+"#,
+        ),
+        (
+            "SELECT * { ?x :likes ?s SERVICE <http://m0.example/sparql> { ?s :mail ?m } }",
+            2,
+            r#"
+1.
+   m1 SELECT ?x ?s WHERE { ?x <urn:likes> ?s . }
+2. ?s
+   m0 SELECT ?s ?m WHERE { VALUES ?s { … } ?s <urn:mail> ?m . }
+3. Join [1, 2]
+"#,
+        ),
+        (
+            "SELECT * { ?s :age ?a OPTIONAL { ?s :mail ?m } FILTER(?m = \"a\" || EXISTS { ?s \
+             :likes ?x }) }",
+            4,
+            r#"
+1.
+   m0 SELECT ?s ?a WHERE { ?s <urn:age> ?a }
+   m1 SELECT ?s ?a WHERE { ?s <urn:age> ?a }
+2. ?s
+   m0 SELECT ?s ?m WHERE { VALUES ?s { … } ?s <urn:mail> ?m . }
+3. OPTIONAL [1, 2]
+4. ?s
+   m1 SELECT ?s ?x WHERE { VALUES ?s { … } ?s <urn:likes> ?x . }
+5. SELECT ?a ?m ?s [FILTER (((?m = "a") || EXISTS { ?s <urn:likes> ?x . })) [3, 4]]
+"#,
+        ),
+    ] {
+        let query = format!("PREFIX : <urn:> {query}");
+        let (endpoints, members) = federation(&data, true);
+        let explanation = Federation::new(&members).explain(&query).unwrap();
+        assert_eq!(story(&explanation, &members).trim(), steps.trim(), "{query}");
+        let got = Federation::new(&members).query(&query).unwrap();
+        let want = with_local_services(&services(&data), || expected(&merged, &query));
+        assert_eq!(lines(&got), lines(&want), "{query}");
+        let known = explained(&query, &members, &endpoints, "");
+        let sent = endpoints.sent.lock().unwrap();
+        assert_eq!(sent.len(), requests, "{query}: {sent:#?}");
+        assert!(sent.iter().all(|request| known.contains(&shape(request))), "{query}: {sent:#?}");
+    }
+}
+
+/// Each step says which variables it has values for, and how much data the statistics promise.
+#[test]
+fn an_explanation_has_variables_and_estimates() {
+    let data = parts([&["<urn:a> <urn:p> <urn:b>", "<urn:b> <urn:p> <urn:c>", "<urn:a> <urn:q> <urn:b>"]]);
+    let (_, mut members) = federation(&data, true);
+    let explain = |members: &[Member], query: &str| Federation::new(members).explain(query).unwrap();
+    let vars = |query: &str| -> Vec<Vec<String>> {
+        explain(&members, query).steps.into_iter().map(|step| step.vars).collect()
+    };
+    // The blank node has no name in the query. A SELECT is no step of its own.
+    let query = "SELECT * { ?s <urn:p> [] ; <urn:q> ?o . ?o <urn:p> ?x FILTER(?x > ?s) }";
+    assert_eq!(vars(query), [["o", "s", "x"]]);
+    assert_eq!(vars("SELECT ?x { ?s <urn:p> ?o BIND(?o AS ?x) }"), [["x"]]);
+    // Two members have a part each. The variable that joins them is not in the solutions.
+    let two = parts([&["<urn:a> <urn:p> <urn:b>"], &["<urn:b> <urn:q> <urn:c>"]]);
+    let (_, two) = federation(&two, true);
+    let query = "SELECT ?x ?s { ?s <urn:p> ?o . ?o <urn:q> ?x }";
+    assert_eq!(explain(&two, query).steps[0].vars, ["x", "s"]);
+    let query = "SELECT * { ?s <urn:p> [ <urn:q> ?x ] }";
+    assert_eq!(explain(&two, query).steps[0].vars, ["s", "x"]);
+    // A part without solutions has variables too.
+    let query = "SELECT * { { ?s <urn:none> ?n } UNION { ?s <urn:p> ?o . ?o <urn:q> ?x } }";
+    let last = explain(&two, query).steps.pop().unwrap().vars;
+    assert_eq!(last.into_iter().collect::<BTreeSet<_>>().len(), 4);
+    let estimate = |members: &[Member], query: &str| -> Vec<Option<f64>> {
+        let steps = explain(members, query).steps;
+        steps[0].patterns.iter().map(|p| p.members[0].1).collect()
+    };
+    let query = "SELECT * { ?s ?p ?o . ?s <urn:p> ?x . ?s <urn:q> <urn:b> }";
+    assert_eq!(estimate(&members, query), [Some(3.0), Some(2.0), Some(1.0)]);
+    // Without the number of all triples, only a part of these is known.
+    let predicate = PredPartition {
+        predicate: "urn:p".into(),
+        triples: 2,
+        distinct_subjects: 2,
+        distinct_objects: 2,
+    };
+    let id = SourceId::new(&members[0].url);
+    members[0].descriptor = Some(SourceDescriptor::builder(id).predicate(predicate).build());
+    let query = "SELECT * { ?s ?p ?o . ?s <urn:p> ?x }";
+    assert_eq!(estimate(&members, query), [None, Some(2.0)]);
+    members[0].descriptor = None;
+    assert_eq!(estimate(&members, query), [None, None]);
+}
+
+/// A SERVICE that fails, one that can't be sent, and one with known values.
+#[test]
+fn services_of_members() {
+    let mut data = parts([
+        &["<urn:a> <urn:p> <urn:b>", "<urn:c> <urn:p> <urn:d>"],
+        &["<urn:b> <urn:q> <urn:x>", "<urn:d> <urn:q> <urn:y>"],
+    ]);
+    let query = "SELECT * { ?s <urn:p> ?o SERVICE <http://m1.example/sparql> { ?o ?q ?x } }";
+    let silent = query.replace("SERVICE", "SERVICE SILENT");
+    let (endpoints, mut members) = federation(&data, true);
+    let got = solutions(Federation::new(&members).query(&silent));
+    assert_eq!(got.rows.len(), 2);
+    let sent = endpoints.sent.lock().unwrap().clone();
+    assert!(sent.iter().any(|r| r.contains("m1.") && r.contains("VALUES ?o")), "{sent:#?}");
+    break_after(&mut members[1], 0, down);
+    let error = Federation::new(&members).query(query).unwrap_err();
+    assert_eq!(error, QueryError::Source(FedError::Transport("down".into())));
+    // Then the SERVICE has one solution without values.
+    let got = solutions(Federation::new(&members).query(&silent));
+    let names = |row: &Vec<Option<oxrdf::Term>>| row.iter().flatten().count();
+    assert_eq!(got.rows.iter().map(names).collect::<Vec<_>>(), [2, 2]);
+
+    let unsupported = |members: &[Member], query: &str| match Federation::new(members).query(query) {
+        Err(QueryError::Unsupported(what)) => what,
+        other => panic!("{query}: {other:?}"),
+    };
+    let (_, mut members) = federation(&data, true);
+    let escape = query.replace("?q ?x", "?q '\\\\u0041'");
+    assert!(unsupported(&members, &escape).contains("this SERVICE"));
+    serve_fragments(&mut members[1], &mut data[1]);
+    assert!(unsupported(&members, query).contains("this SERVICE"));
+    // Such a server can't be asked whether something is in its data.
+    let query = "SELECT * { VALUES ?s { <urn:a> <urn:none> } ?s <urn:p>* ?o }";
+    assert!(unsupported(&members, query).contains("a path of length zero"));
+}
+
+/// Two endpoints say something about the same resource, and one statement is at both.
+#[test]
+fn statements_count_once() {
+    let data = parts([
+        &["<urn:r> <urn:says> <<( <urn:a> <urn:b> 1 )>>", "<urn:r> <urn:says> <<( <urn:a> <urn:b> 2 )>>"],
+        &["<urn:r> <urn:says> <<( <urn:a> <urn:b> 1 )>>", "<urn:r> <urn:says> <<( <urn:a> <urn:b> 3 )>>"],
+    ]);
+    let number = "\"^^<http://www.w3.org/2001/XMLSchema#integer> )>>";
+    let quote = |t: &String| t.replace("<urn:b> ", "<urn:b> \"").replace(" )>>", number);
+    let data: Vec<BTreeSet<String>> =
+        data.iter().map(|part| part.iter().map(quote).collect()).collect();
+    for (query, solutions_, rows) in [
+        ("SELECT ?r { ?r <urn:says> <<( ?a ?b ?c )>> }", 3, 4),
+        ("SELECT DISTINCT ?r { ?r <urn:says> <<( ?a ?b ?c )>> }", 1, 2),
+        ("SELECT (SUM(?c) AS ?n) { ?r <urn:says> <<( ?a ?b ?c )>> }", 1, 4),
+    ] {
+        let (endpoints, members) = federation(&data, true);
+        let got = solutions(Federation::new(&members).query(query));
+        assert_eq!(got.rows.len(), solutions_, "{query}");
+        assert_eq!(endpoints.rows.load(Ordering::Relaxed), rows, "{query}");
+        let merged = graph(&data.iter().flatten().cloned().collect());
+        assert_same(query, &merged, &got);
+    }
+}
+
+/// These joins need no triples but those that the query mentions.
+#[test]
+fn blank_nodes_need_few_requests() {
+    let chain = |home: usize| -> BTreeSet<String> {
+        let next = (0..7).map(|i| format!("_:n{home}_{i} <urn:p> _:n{home}_{}", i + 1));
+        let label = |i| format!("_:n{home}_{i} <urn:q> \"{i}\"");
+        next.chain((0..8).map(label)).collect()
+    };
+    let chains = [chain(0), chain(1)];
+    let only = parts([
+        &["<urn:s> <urn:p> _:a", "_:a <urn:q> <urn:x>", "<urn:t> <urn:p> <urn:a>"],
+        &["<urn:t> <urn:p> <urn:b>", "<urn:u> <urn:r> <urn:a>"],
+    ]);
+    let path = |n: usize| {
+        let steps: Vec<String> = (0..n).map(|i| format!("?n{i} <urn:p> ?n{}", i + 1)).collect();
+        format!("SELECT * {{ {} }}", steps.join(" . "))
+    };
+    let branches: Vec<String> = (0..8)
+        .map(|i| format!("{{ ?s <urn:p> ?o OPTIONAL {{ ?s <urn:q> ?x{i} }} }}"))
+        .collect();
+    let union = format!("SELECT * {{ {} }}", branches.join(" UNION "));
+    for (query, data, requests, fetched) in [
+        // Six nodes are joined.
+        (path(7), &chains[..], 200, false),
+        (path(8), &chains[..], 200, true),
+        // Each branch is divided on its own.
+        (union, &chains[..], 40, false),
+        // The first endpoint has the triples of its own node, and the second has none.
+        ("SELECT * { ?s <urn:p> ?o OPTIONAL { ?o <urn:q> ?x } }".into(), &only[..], 9, false),
+        ("SELECT * { ?s <urn:p> ?o OPTIONAL { ?x <urn:r> ?o } }".into(), &only[..], 3, false),
+        // No predicate is a blank node.
+        ("SELECT * { ?s ?p ?o . ?p <urn:q> ?x . ?o <urn:q> ?y }".into(), &only[..], 9, false),
+    ] {
+        let merged = graph(&data.iter().flatten().cloned().collect());
+        let (endpoints, members) = federation(data, true);
+        let got = Federation::new(&members).query(&query).unwrap_or_else(|e| panic!("{query}: {e}"));
+        check(&got, &merged, &query, true, "");
+        let sent = endpoints.sent.lock().unwrap();
+        let all = |request: &String| request.contains("(isBLANK(?s) || isBLANK(?o))");
+        assert_eq!(sent.iter().any(all), fetched, "{query}: {sent:#?}");
+        assert!(sent.len() <= requests, "{query}: {} requests", sent.len());
+    }
+}
+
+/// A path of length zero starts at a node of the graph. These values come from another one.
+#[test]
+fn paths_from_nodes_of_another_graph() {
+    let data = parts([
+        &[
+            "<urn:s> <urn:p> _:b", "_:b <urn:q> <urn:x> <urn:g>",
+            "<urn:t> <urn:p> _:c", "_:c <urn:q> <urn:x> <urn:h>",
+            "<urn:t> <urn:p> <urn:y>", "<urn:x> <urn:p> <urn:x>",
+        ],
+        &["<urn:u> <urn:p> _:d", "<urn:u> <urn:p> <urn:x>", "<urn:y> <urn:q> <urn:z> <urn:h>"],
+    ]);
+    let merged = graph(&data.iter().flatten().cloned().collect());
+    for query in [
+        "SELECT * { ?s <urn:p> ?b GRAPH <urn:g> { ?b <urn:none>* ?y } }",
+        "SELECT * { ?s <urn:p> ?b GRAPH ?g { ?b <urn:none>* ?y } }",
+        "SELECT * { ?s <urn:p> ?b FILTER EXISTS { GRAPH <urn:g> { ?b <urn:none>* ?y } } }",
+        "SELECT * { ?s <urn:p> ?b FILTER EXISTS { GRAPH <urn:h> { ?b <urn:q>* ?y } } }",
+        "SELECT * { ?s <urn:p> ?b FILTER NOT EXISTS { GRAPH <urn:h> { ?b <urn:q>* ?y } } }",
+        "SELECT * { ?s <urn:p> ?b FILTER EXISTS { ?b <urn:none>* ?y } }",
+        "SELECT * { ?s <urn:p> ?b FILTER EXISTS { ?b <urn:p>* ?y } }",
+        "SELECT * { VALUES ?b { <urn:x> <urn:z> } FILTER EXISTS { ?b <urn:p>* ?y } }",
+        "SELECT * { VALUES ?b { <urn:x> <urn:z> } FILTER EXISTS { ?y <urn:p>* ?b } }",
+    ] {
+        for described in [false, true] {
+            let (_, members) = federation(&data, described);
+            let got = Federation::new(&members).query(query);
+            let got = got.unwrap_or_else(|e| panic!("{query}: {e}"));
+            assert!(!lines(&got).is_empty(), "{query}");
+            assert_eq!(lines(&got), lines(&expected(&merged, query)), "{query}");
+        }
+    }
 }

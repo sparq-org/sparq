@@ -388,8 +388,8 @@ pub fn exclusive_groups(selection: &[PatternSources], bgp: &Bgp) -> Vec<Exclusiv
         x
     }
     // Merge two exclusive patterns iff SAME source AND they share a variable in the BGP.
-    for i in 0..n {
-        for j in (i + 1)..n {
+    for j in 0..n {
+        for i in 0..j {
             if exclusive[i].1 != exclusive[j].1 {
                 continue; // different source — never the same exclusive group.
             }
@@ -675,12 +675,7 @@ pub(crate) fn push_group_in(
     Some(PushedGroup {
         sub: SubQuery {
             sparql,
-            project: if project.is_empty() && output_vars.is_empty() {
-                // No explicit narrowing requested — let the query's projection stand.
-                Vec::new()
-            } else {
-                project
-            },
+            project,
         },
         pushed_filters,
         local_filters,
@@ -1333,5 +1328,22 @@ mod tests {
         assert!(!class_covers(FilterClass::Equality, FilterClass::Full));
         assert!(!class_covers(FilterClass::None, FilterClass::Equality));
         assert!(class_covers(FilterClass::Full, FilterClass::None));
+    }
+
+    #[test]
+    fn each_operand_of_a_filter_must_be_pushable() {
+        for (expr, expected) in [
+            ("?x IN (?y, 1)", true),
+            ("?x IN (?y, RAND())", false),
+            ("RAND() IN (?x, ?y)", false),
+            ("IF(?x, ?y, 1)", true),
+            ("IF(RAND() > 1, ?y, ?x)", false),
+            ("IF(?x, NOW(), ?y)", false),
+            ("IF(?x, ?y, NOW())", false),
+            ("COALESCE(?x, UUID())", false),
+        ] {
+            let filter = Filter::new(vec!["x".into(), "y".into()], expr, FilterClass::Full);
+            assert_eq!(filter.expr_is_pushable(), expected, "{expr}");
+        }
     }
 }

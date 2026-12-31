@@ -1678,4 +1678,26 @@ _:c1 <http://rdfs.org/ns/void#entities> "100"^^<http://www.w3.org/2001/XMLSchema
             .expect("case-insensitive allowlist match must permit the private host");
         assert!(addrs.iter().any(|sa| sa.ip().to_string() == "fc00::ab"));
     }
+
+    /// What an endpoint doesn't offer is not asked for.
+    #[test]
+    fn the_planner_knows_what_was_found() {
+        let found = Capability {
+            order_limit: false,
+            pushable_filters: FilterClass::None,
+            ..Capability::ask_fallback()
+        };
+        let known = crate::source::Capability::from(found);
+        assert_eq!(known.pushable_filters, crate::source::FilterClass::None);
+        assert!(!known.aggregates && !known.property_paths && !known.order_limit);
+        let found = Capability {
+            aggregates: true,
+            property_paths: true,
+            pushable_filters: FilterClass::Full,
+            ..Capability::ask_fallback()
+        };
+        let known = crate::source::Capability::from(found);
+        assert_eq!(known.pushable_filters, crate::source::FilterClass::Full);
+        assert!(known.aggregates && known.property_paths && known.order_limit);
+    }
 }

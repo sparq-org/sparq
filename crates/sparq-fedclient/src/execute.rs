@@ -444,7 +444,7 @@ impl Arm {
         let text = match &self.ask {
             Ask::Fragment(tp) => format!("{tp:?}"),
             Ask::Sparql(sub, None) => with_values(&sub.sparql),
-            Ask::Sparql(sub, Some(place)) if place.is_empty() => sub.sparql.clone(),
+            // There are no keys without a place for them.
             Ask::Sparql(sub, Some(place)) => {
                 sub.sparql.replace(place, values.as_deref().unwrap_or_default())
             }
@@ -784,4 +784,27 @@ fn values(key: &[Option<RdfTerm>]) -> Option<Vec<Term>> {
             _ => None,
         })
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn answers_are_kept_up_to_a_size() {
+        let answer = |vars: usize, rows: usize| Relation {
+            vars: (0..vars).map(|v| v.to_string()).collect(),
+            rows: vec![vec![None; vars]; rows],
+        };
+        let kept = Kept::default();
+        kept.put(0, "a", &answer(3, 5));
+        // A solution without variables takes space too.
+        kept.put(0, "b", &answer(0, 7));
+        assert_eq!(kept.0.lock().unwrap().terms, 22);
+        kept.put(1, "c", &answer(2, (KEPT - 22) / 2 + 1));
+        assert!(kept.get(1, "c").is_none());
+        kept.put(1, "c", &answer(2, (KEPT - 22) / 2));
+        assert_eq!(kept.get(1, "c").unwrap().rows.len(), (KEPT - 22) / 2);
+        assert!(kept.get(0, "c").is_none());
+    }
 }

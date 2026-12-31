@@ -665,3 +665,196 @@ pub(super) fn step(predicate: NamedNodePattern) -> TriplePattern {
         object: Variable::new_unchecked("o").into(),
     }
 }
+
+#[cfg(test)]
+pub(super) mod tests {
+    use super::*;
+    use oxrdf::Literal;
+    use spargebra::{Query, SparqlParser};
+
+    /// The pattern of a query for all of `text`, without the SELECT.
+    pub fn pattern(text: &str) -> G {
+        match query(&format!("SELECT * {{ {text} }}")) {
+            G::Project { inner, .. } => *inner,
+            g => panic!("{g}"),
+        }
+    }
+
+    pub fn query(text: &str) -> G {
+        let query = SparqlParser::new().parse_query(&format!("PREFIX : <urn:> {text}"));
+        match query.unwrap_or_else(|e| panic!("{text}: {e}")) {
+            Query::Select { pattern, .. } => pattern,
+            query => panic!("{query}"),
+        }
+    }
+
+    pub fn vars(names: &str) -> Vars {
+        names.split_whitespace().map(Variable::new_unchecked).collect()
+    }
+
+    #[test]
+    fn values_that_change_are_not_portable() {
+        for (text, expected) in [
+            ("SELECT ?s { ?s :p ?o } ORDER BY ?o", true),
+            ("SELECT ?s { ?s :p ?o } ORDER BY RAND()", false),
+            ("SELECT (SUM(?o) AS ?n) { ?s :p ?o }", true),
+            ("SELECT (SUM(RAND()) AS ?n) { ?s :p ?o }", false),
+            ("SELECT * { ?s :p ?o OPTIONAL { ?s :q ?x FILTER(?x > RAND()) } }", false),
+        ] {
+            assert_eq!(portable(&query(text)), expected, "{text}");
+        }
+    }
+
+    #[test]
+    fn paths_of_length_zero() {
+        for (path, expected) in [
+            (":p", false),
+            ("!:p", false),
+            (":p*", true),
+            (":p?", true),
+            (":p+", false),
+            ("(:p?)+", true),
+            ("^(:p*)", true),
+            (":p*/:q", false),
+            (":p/:q*", false),
+            (":p*/:q?", true),
+            (":p|:q*", true),
+            (":p|:q", false),
+        ] {
+            // The parser makes a join of a path that starts with a sequence.
+            let G::Path { path: p, .. } = pattern(&format!("?s ({path})|({path}) ?o")) else {
+                panic!("{path}");
+            };
+            assert_eq!(nullable(&p), expected, "{path}");
+        }
+    }
+
+    /// The table goes to each place that a request reads triples from.
+    #[test]
+    fn restrict_goes_inside() {
+        let table = "VALUES ?s { :a }";
+        for (before, after) in [
+            ("?s :p ?o", "TABLE { ?s :p ?o }"),
+            (
+                "{ ?s :p ?o } UNION { ?s :q ?o }",
+                "{ TABLE { ?s :p ?o } } UNION { TABLE { ?s :q ?o } }",
+            ),
+            ("?s :p ?o OPTIONAL { ?s :q ?x }", "TABLE { ?s :p ?o } OPTIONAL { ?s :q ?x }"),
+            ("?s :p ?o MINUS { ?s :q ?x }", "TABLE { ?s :p ?o } MINUS { ?s :q ?x }"),
+            // Not every solution has an `?s`.
+            (
+                "{ ?s :p ?o } UNION { ?x :q ?o }",
+                "TABLE { { ?s :p ?o } UNION { ?x :q ?o } }",
+            ),
+        ] {
+            let after = pattern(&after.replace("TABLE", table));
+            assert_eq!(restrict(&pattern(before), &pattern(table), &vars("s")), after, "{before}");
+        }
+    }
+
+    #[test]
+    fn certain_variables() {
+        for (text, all, nodes) in [
+            ("?s ?p ?o", "s p o", "s o"),
+            ("?s :p+ ?o", "s o", "s o"),
+            ("?s :p* ?o", "s o", ""),
+            // The path starts at a node.
+            ("?s :p ?o . ?o :q* ?x", "s o x", "s o x"),
+            ("?s :p ?o . ?x :q* ?y", "s o x y", "s o"),
+            ("?s :p ?o OPTIONAL { ?s :q ?x }", "s o", "s o"),
+            ("VALUES (?s ?o) { (:a UNDEF) }", "s", ""),
+            ("GRAPH ?g { ?s :p ?o }", "g s o", ""),
+        ] {
+            let g = pattern(text);
+            assert_eq!(certain(&g, false), vars(all), "{text}");
+            assert_eq!(certain(&g, true), vars(nodes), "{text}");
+        }
+    }
+
+    /// The solutions of a path of length zero are all nodes of the data, if nothing else says
+    /// where it starts or ends.
+    #[test]
+    fn anchored_paths() {
+        for (text, expected) in [
+            ("?s :p+ ?o", true),
+            ("?s :p/:q* ?o", true),
+            ("?s :p?/:q* ?o", false),
+            ("?s :p|:q* ?o", false),
+            ("?s ^(:p*) ?o", false),
+            (":a :p* ?o", true),
+            ("?s :p ?o . ?o :q* ?x", true),
+            ("?s :p ?o OPTIONAL { ?o :q* ?x }", true),
+            ("?s :p ?o OPTIONAL { ?x :q* ?y }", false),
+            ("?s :p* ?o OPTIONAL { ?o :q ?x }", false),
+            ("?s :p ?o OPTIONAL { ?o :q ?x FILTER EXISTS { ?o :r* ?y } }", true),
+            ("?s :p ?o OPTIONAL { ?o :q ?x FILTER EXISTS { ?y :r* ?z } }", false),
+            ("?s :p ?o MINUS { ?o :q* ?x }", true),
+            ("?s :p ?o MINUS { ?x :q* ?y }", false),
+            ("?s :p* ?o MINUS { ?o :q ?x }", false),
+        ] {
+            let mut g = pattern(text);
+            name_shared_blanks(&mut g);
+            assert_eq!(anchored(&g, &Vars::new()), expected, "{text}");
+        }
+    }
+
+    #[test]
+    fn the_time_is_set_everywhere() {
+        let mut g = pattern(
+            "?s :p ?o BIND(NOW() AS ?t) FILTER(?o < NOW() || EXISTS { ?s :q ?x FILTER(?x > NOW()) })",
+        );
+        set_time(&mut g, &Literal::from("then"));
+        let text = g.to_string();
+        assert_eq!((text.contains("NOW"), text.matches("\"then\"").count()), (false, 3), "{text}");
+    }
+
+    /// Only blank nodes that join two patterns become variables, and COUNT(DISTINCT *) counts
+    /// none of these.
+    #[test]
+    fn blank_nodes_with_names() {
+        for (text, blank, narrow) in [
+            ("SELECT ?s { ?s :p [] }", true, false),
+            ("SELECT ?s { ?s :p [ :q ?o ] }", false, false),
+            ("SELECT ?s { ?s :p/:q* ?o }", false, false),
+            ("SELECT (COUNT(DISTINCT *) AS ?n) { ?s :p/:q* ?o }", false, true),
+            ("SELECT (COUNT(*) AS ?n) { ?s :p/:q* ?o }", false, false),
+            ("SELECT (COUNT(DISTINCT ?s) AS ?n) { ?s :p/:q* ?o }", false, false),
+            (
+                "SELECT * { { SELECT (COUNT(DISTINCT *) AS ?n) { ?s :p ?o } } ?x :p/:q* ?y }",
+                false,
+                false,
+            ),
+        ] {
+            let mut g = query(text);
+            name_shared_blanks(&mut g);
+            let mut narrowed = false;
+            walk(&g, &mut |g| {
+                if let G::Group { inner, .. } = g {
+                    narrowed |= matches!(**inner, G::Project { .. });
+                }
+            });
+            assert_eq!((g.to_string().contains("_:"), narrowed), (blank, narrow), "{text}: {g}");
+        }
+    }
+
+    #[test]
+    fn one_pattern_with_a_triple_term() {
+        let term = "?s :p <<( ?a :q ?b )>>";
+        for (text, expected) in [
+            ("TERM", Some((false, false))),
+            ("GRAPH ?g { TERM }", Some((true, false))),
+            ("TERM FILTER(?a = :a)", Some((false, true))),
+            ("GRAPH ?g { TERM } FILTER(?a = :a)", Some((true, true))),
+            // In the GRAPH, `?g` has no value.
+            ("GRAPH ?g { TERM FILTER(?g = :a) }", None),
+            ("TERM FILTER(RAND() < 1)", None),
+            ("TERM FILTER EXISTS { ?a :r ?x }", None),
+            ("?s :p ?o", None),
+            ("TERM . ?s :p ?o", None),
+        ] {
+            let g = pattern(&text.replace("TERM", term));
+            let found = one_term(&g).map(|(name, _, filter)| (name.is_some(), filter));
+            assert_eq!(found, expected, "{text}");
+        }
+    }
+}

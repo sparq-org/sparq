@@ -1910,7 +1910,7 @@ impl<'a, W: Work> Run<'a, W> {
         let keys = keys.as_ref();
         let with = |other: &G| -> Vars { bound.union(&certain(other, true)).cloned().collect() };
         match g {
-            G::Bgp { patterns } if !patterns.is_empty() => {
+            G::Bgp { patterns } => {
                 let patterns: Vec<TriplePattern> = patterns.iter().map(without_blanks).collect();
                 let bgp = G::Bgp {
                     patterns: patterns.clone(),
@@ -2198,4 +2198,166 @@ fn instance(t: &TriplePattern, vars: &[String], row: &[Option<Term>]) -> Option<
         NamedNodePattern::Variable(v) => value(v),
     };
     Some([term(&t.subject)?, predicate?, term(&t.object)?])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::algebra::tests::{pattern, vars};
+    use super::*;
+
+    fn iri(name: &str) -> Term {
+        NamedNode::new_unchecked(format!("urn:{name}")).into()
+    }
+
+    fn triple(text: &str) -> TriplePattern {
+        match pattern(text) {
+            G::Bgp { patterns } if patterns.len() == 1 => patterns[0].clone(),
+            g => panic!("{g}"),
+        }
+    }
+
+    #[test]
+    fn why_a_query_is_refused() {
+        for (text, update) in [
+            ("", false),
+            (" ", false),
+            ("SELEC * {}", false),
+            ("INSERT DATA { <urn:a> <urn:b> <urn:c> }", true),
+        ] {
+            let found = matches!(parse(text), Err(QueryError::Unsupported(_)));
+            assert!(parse(text).is_err() && found == update, "{text}");
+        }
+    }
+
+    /// Patterns that differ only in the names of their variables have the same key.
+    #[test]
+    fn variables_have_numbers() {
+        for (text, name, expected) in [
+            ("?x :p ?y", None, "?v0 <urn:p> ?v1"),
+            ("?x :p ?x", None, "?v0 <urn:p> ?v0"),
+            ("?x ?y ?x", None, "?v0 ?v1 ?v0"),
+            ("?x :p ?y", Some("y"), "GRAPH ?v1 { ?v0 <urn:p> ?v1 }"),
+            ("?x :p ?y", Some("g"), "GRAPH ?v2 { ?v0 <urn:p> ?v1 }"),
+        ] {
+            let place = name.map(|name| Variable::new_unchecked(name).into());
+            let found = clause(&place, plan_terms(&triple(text)));
+            assert_eq!(found.as_deref(), Some(expected), "{text}");
+        }
+    }
+
+    #[test]
+    fn triples_that_match_a_pattern() {
+        let [a, b, p, g] = ["a", "b", "p", "g"].map(iri);
+        let one = Term::from(Literal::from("1"));
+        let default = |o: &Term| ([a.clone(), p.clone(), o.clone()], None);
+        let named = |o: &Term| ([a.clone(), p.clone(), o.clone()], Some(g.clone()));
+        for (text, name, quad, expected) in [
+            ("?s :p ?o", None, default(&b), true),
+            (":a :p :b", None, default(&b), true),
+            (":b :p :b", None, default(&b), false),
+            ("?s :q ?o", None, default(&b), false),
+            ("?s :p '1'", None, default(&one), true),
+            ("?s :p '2'", None, default(&one), false),
+            ("?s :p :b", None, default(&one), false),
+            ("?s :p ?s", None, default(&b), false),
+            ("?s :p ?s", None, default(&a), true),
+            ("?s :p ?o", None, named(&b), false),
+            ("?s :p ?o", Some("?g"), default(&b), false),
+            ("?s :p ?o", Some("?g"), named(&b), true),
+            ("?s :p ?g", Some("?g"), named(&b), false),
+            ("?s :p ?g", Some("?g"), named(&g), true),
+            ("?s :p ?o", Some("urn:g"), named(&b), true),
+            ("?s :p ?o", Some("urn:h"), named(&b), false),
+        ] {
+            let place = name.map(|name| match name.strip_prefix('?') {
+                Some(v) => Variable::new_unchecked(v).into(),
+                None => NamedNode::new_unchecked(name).into(),
+            });
+            let found = fits(&place, &plan_terms(&triple(text)), &quad);
+            assert_eq!(found, expected, "{text} in {name:?}: {quad:?}");
+        }
+    }
+
+    #[test]
+    fn escapes_that_change_a_query() {
+        assert!(unescaped("SELECT * { ?s ?p \"a\\nb\" }"));
+        assert!(!unescaped("SELECT * { ?s ?p \"\\\\u0041\" }"));
+        assert!(!unescaped("SELECT * { ?s ?p \"\\\\U00000041\" }"));
+    }
+
+    #[test]
+    fn keys_for_a_part() {
+        let blank = Term::from(BlankNode::new_unchecked("a0s0_b"));
+        let table = Relation {
+            vars: ["a", "b", "c"].map(String::from).to_vec(),
+            rows: vec![
+                vec![Some(iri("a")), Some(blank), Some(iri("c"))],
+                vec![Some(iri("a")), Some(iri("b")), Some(iri("c"))],
+            ],
+        };
+        let keys = Keys::take(&table, vars("a b x"), &[0, 1]).unwrap();
+        assert_eq!((keys.columns(), &keys.nodes), (vars("a b"), &vars("a b")));
+        assert_eq!(keys.rows.rows.len(), 2);
+        let named = keys.named().unwrap();
+        assert_eq!((named.columns(), &named.nodes), (vars("a"), &vars("a")));
+        assert_eq!(named.rows.rows, [[Some(iri("a"))]]);
+        assert!(keys.on(&vars("c")).is_none());
+        assert!(keys.on(&vars("b")).unwrap().named().is_none());
+    }
+
+    /// The source in this process, with three triples of `:p`, one of them a loop, and one of
+    /// `:q`. All others are without triples.
+    fn sources() -> Sources {
+        let options = StreamOptions::default();
+        let now = Literal::from("now");
+        let (_, mut sources) = Federation::new(&[]).prepare("ASK {}", &now).unwrap();
+        assert!(sources.fetch_blanks(true, &options).unwrap());
+        let own = sources.own.as_mut().unwrap();
+        own.answers = BTreeSet::from([(4, 0), (5, 1)]);
+        own.quads = [("a", "p", "a"), ("a", "p", "b"), ("b", "p", "b"), ("a", "q", "b")]
+            .map(|(s, p, o)| ([iri(s), iri(p), iri(o)], None))
+            .to_vec();
+        sources
+    }
+
+    #[test]
+    fn names_that_every_answer_gives() {
+        let sources = sources();
+        for (term, expected) in [
+            (iri("a"), true),
+            (BlankNode::new_unchecked("a4s0_x").into(), true),
+            (BlankNode::new_unchecked("a5s1_x").into(), true),
+            (BlankNode::new_unchecked("a6s1_x").into(), false),
+            (BlankNode::new_unchecked("x").into(), false),
+        ] {
+            assert_eq!(sources.stable(&term), expected, "{term}");
+        }
+    }
+
+    #[test]
+    fn sizes_of_patterns() {
+        let sources = sources();
+        let options = StreamOptions::default();
+        let query = parse("ASK {}").unwrap();
+        let run = Run::new(&sources, &options, &query, Live);
+        for (text, expected) in [
+            ("?s :p ?o", 3.0),
+            ("?s :p :b", 2.0),
+            ("?s :p ?o . ?o :q ?x", 1.0),
+            ("?s (:p|:q)+ ?o", 4.0),
+            ("{ ?s :p ?o } UNION { ?s :p :b }", 5.0),
+            ("?s :p ?o OPTIONAL { ?s :q ?x }", 3.0),
+            ("{ SELECT ?s { ?s :p ?o } LIMIT 2 }", 2.0),
+            ("{ SELECT ?s (COUNT(*) AS ?n) { ?s :p ?o } GROUP BY ?s }", 3.0),
+            ("{ SELECT (COUNT(*) AS ?n) { ?s :p ?o } }", 1.0),
+            ("VALUES ?s { 1 2 }", 2.0),
+        ] {
+            assert_eq!(run.size(&pattern(text)), expected, "{text}");
+        }
+        assert!(sources.of(&None, &plan_terms(&triple("?s :r ?o"))).is_empty());
+        let guess = |text: &str| sources.guess(&plan_terms(&triple(text)));
+        assert_eq!(guess("?s :p ?o"), sources.fallback);
+        assert_eq!(guess(":a :p ?o"), sources.fallback / 100.0);
+        assert_eq!(guess(":a :p :b"), sources.fallback / 1000.0);
+    }
 }

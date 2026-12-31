@@ -171,7 +171,7 @@ impl Federation<'_> {
             }
         };
         if let Some(result) = result {
-            run.work.made(0, &|| result.clone(), nothing(vec![]));
+            run.work.made(0, &|| result.clone(), Relation::default());
         }
         let mut steps = run.work.steps;
         name_values(&query, sparql, &mut steps);
@@ -282,7 +282,7 @@ impl Work for Notes {
         selection: Vec<PatternSources>,
         keys: Option<&Keys>,
         _enough: Option<u64>,
-        shown: &[Variable],
+        _shown: &[Variable],
     ) -> Result<Relation, QueryError> {
         let place = select.scope.graph.as_ref();
         let patterns = select.bgp.patterns.iter().zip(&selection);
@@ -294,7 +294,7 @@ impl Work for Notes {
         let all = select.bgp.patterns.iter().flat_map(crate::planner::pattern_vars);
         let mut vars: Vec<String> = Vec::new();
         for v in select.scope.and(all.collect()) {
-            if !vars.contains(&v) && shown.iter().any(|w| w.as_str() == v) {
+            if !vars.contains(&v) {
                 vars.push(v);
             }
         }
@@ -313,7 +313,7 @@ impl Work for Notes {
             let values = vars.iter().map(Variable::new_unchecked).map(made_up).collect();
             solution(vars, &values, keys)
         } else {
-            nothing(vars)
+            Relation { vars, rows: vec![] }
         })
     }
 
@@ -348,7 +348,7 @@ impl Work for Notes {
         run.tables.retain(|id, _| !used.contains(id));
         Ok(match values {
             Some(values) => solution(vars, &values, None),
-            None => nothing(vars),
+            None => Relation { vars, rows: vec![] },
         })
     }
 
@@ -396,7 +396,7 @@ impl Work for Notes {
             let values = rows.vars.iter().map(Variable::new_unchecked).map(made_up).collect();
             solution(rows.vars, &values, None)
         } else {
-            nothing(rows.vars)
+            Relation { vars: rows.vars, rows: vec![] }
         }
     }
 
@@ -570,10 +570,6 @@ fn solution(vars: Vec<String>, values: &Values, keys: Option<&Keys>) -> Relation
     }
 }
 
-fn nothing(vars: Vec<String>) -> Relation {
-    Relation { vars, rows: vec![] }
-}
-
 /// A triple pattern in its graph.
 fn clause(place: Option<&NamedNodePattern>, text: String) -> String {
     match place {
@@ -653,5 +649,29 @@ fn name_values(query: &Query, sparql: &str, steps: &mut [Step]) {
         let new = format!("{free}{}", i + 1);
         let mut rename = |text: &mut String| *text = text.replace(name.as_str(), &new);
         steps.iter_mut().for_each(|step| step.texts(&mut rename));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_size_of_a_query() {
+        for (query, patterns, depth) in [
+            // SELECT and the pattern.
+            ("SELECT * { ?s ?p ?o }", 1, 2),
+            ("SELECT * { ?s ?p ?o . ?o ?q ?x }", 2, 2),
+            // SELECT, FILTER, `=`, and what it compares.
+            ("SELECT * { ?s ?p ?o FILTER(?o = 1) }", 1, 4),
+            ("SELECT * { ?s ?p ?o FILTER(!(?o = 1)) }", 1, 5),
+            // SELECT, FILTER, NOT, EXISTS, FILTER, `=`, and what it compares.
+            ("SELECT * { ?s ?p ?o FILTER NOT EXISTS { ?s ?q ?x FILTER(?x = ?o) } }", 2, 7),
+            // SELECT, and one UNION in the other.
+            ("SELECT * { { ?s ?p ?o } UNION { ?s ?q ?o } UNION { ?s ?r ?o } }", 3, 4),
+        ] {
+            let size = QuerySize::of(query).unwrap();
+            assert_eq!((size.patterns, size.depth), (patterns, depth), "{query}");
+        }
     }
 }

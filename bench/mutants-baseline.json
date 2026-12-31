@@ -28,13 +28,13 @@
       "unviable": 32
     },
     "sparq-fedclient": {
-      "_note": "[FABLE-5] sq-3dyje.6: the prior 0-caught/553-survived entry was a FEATURE-OFF ARTIFACT \u2014 the whole crate + every test is #[cfg(feature=\"fedclient\")]-gated, so a features-off cargo-mutants built+tested an EMPTY crate and every mutant trivially survived. Measured features-ON (--features fedclient,fedclient-adaptive, now set in the ci.yml mutants matrix like the sparq-canon/sparq-prov quirks): 465 caught / 10 survived / 5 timeout / 73 unviable (caught 0->465). The 10 survivors are ALL genuinely-EQUIVALENT mutants (documented in skills/federated-planning/SKILL.md): wire.rs |/^ bit-ops (header flag-sets, read_varint, write_varint \u2014 XOR==OR on every reachable input); EgressGuard::deny_private->Default::default() (derived Default over the empty allowlist); ScatterPool Drop->() (the tx field-drop closes the channel identically); exclusive_groups (i+1)..n->(i*1)..n (idempotent self-union); push_group SubQuery.project &&->|| (both branches yield an empty Vec). ceiling = 10 + 2 margin = 12.",
-      "caught": 465,
-      "caught_pct": 97.92,
+      "_note": "Counted on 2026-12-31 with the features fedclient, fedclient-adaptive and federate; without them the code is not compiled and every fault counts as unnoticed. The faults left change no answer: other spellings of the same value, shortcuts, checks that another place repeats, and waits.",
+      "caught": 1637,
+      "caught_pct": 99.28,
       "ceiling": 12,
-      "measured_surviving": 10,
-      "timeout": 5,
-      "unviable": 73
+      "measured_surviving": 12,
+      "timeout": 26,
+      "unviable": 197
     },
     "sparq-fedplan": {
       "caught": 415,
