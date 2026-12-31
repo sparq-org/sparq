@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- **Native Solid server:** a running server now folds the logs of its index one graph at a
+  time and serves requests in between, instead of rewriting the whole index while every
+  request waits. This is on by default when the logs together reach 256 MiB. Set
+  `SOLID_SERVER_SPARQ_WAL_COMPACT_BYTES` to another size, or to `0` to turn it off. It also
+  works when the index directory is a mount point. In Rust, `Graph::compact_named_slot`
+  (sparq-core) and `EmbeddedSparqClient::compact_graph` (sparq-lws-core) fold the log of one
+  named graph and leave the other graphs alone. (#7189)
+
 ### Fixed
 
 - **sparq-jsonld:** remote contexts and HTML pages are read as the JSON-LD 1.1 specification says. (#2874)
@@ -28,6 +38,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **Which graphs a query reads.** `sparq_engine::with_read_trace` (feature `read-trace`)
+  reports the graphs that queries read, across worker threads and under a `DatasetView`.
+  `sparq-server --access-audit-graphs` (feature `access-audit`) writes them to the
+  access-audit sink for each query on `/sparql` (#3376).
 - **OWL 2 EL, QL and RL membership** on the full structural model in `sparq-reason-dl`.
   `owl2dl::check_profiles` combines the OWL 2 DL report with the profile grammars and
   EL property chain restrictions. It reports violations with source triple indices,

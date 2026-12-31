@@ -109,8 +109,8 @@ branch and table in the statement. It has no store, opening or commitment.
   This also applies to a holder with no rows.
 - The query text can contain up to 8,192 bytes. All tables of a holder together
   can return up to 4,096 rows.
-- The request carries the query as text. The SPARQL printer leaves out some brackets.
-  `statement` rejects queries that change meaning when printed and parsed again.
+- The request carries the query as text. `statement` rejects queries that change
+  meaning when printed and parsed again.
 - A property path sequence with an optional step, such as `<urn:a>/<urn:b>*`, is
   [not covered](../../../skills/zk-query-proofs/references/nullable-paths.md).
 - A key term, group or value must be an IRI or a literal.
