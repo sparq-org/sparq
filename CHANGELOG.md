@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- **sparq-engine, sparq-shacl:** `REGEX`, `REPLACE` and `sh:pattern` read a pattern as XPath defines it. Character class
+  subtraction (`[A-Z-[OI]]`), `\i` and `\c`, the flag `x`, `\s` and `\p{Lu}` with the flag `i` gave wrong answers or
+  errors. So did a replacement such as `$1c`, `\$` or `$12` with fewer groups. `${1}`, `$$` and a single `$` in a
+  replacement, and `[` or `&&` with their meaning in Rust inside a class, no longer work.
+
 ## [0.2.1] - 2026-12-31
 
 0.2.0 was tagged, but its release build stopped, because the native Solid server did not

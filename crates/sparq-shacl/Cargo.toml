@@ -49,12 +49,12 @@ regex = "1"
 # OFF so rayon never leaks in (wasm-deps-guard) and the bundle stays lean. sparq-engine
 # does NOT depend on sparq-shacl, so there is no dependency cycle either way.
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
-sparq-engine = { path = "../sparq-engine", version = "0.2.1" }
+sparq-engine = { path = "../sparq-engine", features = ["xpath-regex"], version = "0.2.1" }
 # Behind `validate-service`. Already in the engine's native dependency graph.
 rayon = { version = "1", optional = true }
 
 [target.'cfg(target_arch = "wasm32")'.dependencies]
-sparq-engine = { path = "../sparq-engine", version = "0.2.1", default-features = false }
+sparq-engine = { path = "../sparq-engine", features = ["xpath-regex"], version = "0.2.1", default-features = false }
 
 [features]
 default = []
