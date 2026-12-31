@@ -1,15 +1,14 @@
 {
  "pr": 8132,
- "sha": "a68a5bc89f4d9f87a9975db8d3c7f613d32d4b73",
+ "sha": "75ab6baf719f60c581f215341c3df70d97b456d1",
  "title": "fix(hdt): read headers with quotes, and keep a file when a graph is refused",
  "message": "",
  "thread": "cmsg_01SxfworQBfyevnJT75QXMSGNDRnoou2gtdF51g3ZaPv6U",
  "joined": "2026-12-31T00:08:59.953551+00:00",
- "hold_from": "2026-12-31T14:06:20.424447+00:00",
+ "hold_from": "2026-12-31T16:27:16.696535+00:00",
  "reruns": 0,
  "built_with": "",
  "fixes_main": "",
- "note": "conflicts with main, resolve it and get the new head reviewed",
- "side_check_ok": "",
- "state": "stuck"
+ "note": "",
+ "side_check_ok": ""
 }
