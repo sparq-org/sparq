@@ -116,8 +116,8 @@ function Numbers({ pkg, suiteLabels }: { pkg: RepoPackage; suiteLabels: string[]
       {official.length > 0 && (
         <details>
           <summary className="cursor-pointer">
-            Tests that must pass, from {official.length}{" "}
-            {official.length === 1 ? "suite" : "suites"}
+            Minimum counts for {official.length} {official.length === 1 ? "suite" : "suites"}
+            {" "}(some include assertions or documented differences)
           </summary>
           <ul className="mt-1 space-y-0.5 pl-4">
             {official.map(({ label, floor }) => (
