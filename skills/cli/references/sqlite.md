@@ -97,9 +97,9 @@ In RML, the logical source names the file, so one mapping can read several datab
 ## When it fails
 
 - `needs a build with --features tabular-sqlite`: this `sparq-cli` can't read SQLite files.
-- `attempt to write a readonly database`: a file in WAL mode needs a folder that can be written
-  to, because SQLite puts two more files next to it. Copy it, with its `-wal` file, or run
-  `PRAGMA journal_mode = DELETE` in the database first.
+- `attempt to write a readonly database`: to read a file in WAL mode, SQLite puts two more files
+  next to it (`-wal` and `-shm`), and leaves them there. So the folder has to be writable. Copy the
+  file, with its `-wal` file if there is one, or run `PRAGMA journal_mode = DELETE` in it first.
 - `not authorized`: a query of a mapping can only read, and only from the file it runs on.
 - `the foreign key … gives no links` (a warning): the other table is missing, or the key does not
   refer to its primary key or a unique index.

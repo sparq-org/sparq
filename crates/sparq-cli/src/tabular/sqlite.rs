@@ -911,6 +911,56 @@ fn date_time(text: &str) -> Option<String> {
 mod tests {
     use super::*;
 
+    /// The sizes of the batches that reading column `v` of a table hands over, `stop` at most.
+    fn batches(name: &str, rows: &str, stop: usize) -> Vec<usize> {
+        let path = std::env::temp_dir().join(format!("sparq-{name}-{}.db", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        Connection::open(&path)
+            .and_then(|c| c.execute_batch(&format!("CREATE TABLE t (v); INSERT INTO t {rows}")))
+            .unwrap();
+        let mut source = Database::open(path.to_str().unwrap())
+            .and_then(|database| database.table("t"))
+            .unwrap();
+        source.resolve("v").unwrap();
+        let mut sizes = Vec::new();
+        source
+            .read(&mut |records| {
+                sizes.push(records.len());
+                sizes.len() < stop
+            })
+            .unwrap();
+        std::fs::remove_file(&path).unwrap();
+        sizes
+    }
+
+    #[test]
+    fn batches_are_limited_in_records_and_bytes() {
+        let count = "WITH RECURSIVE n (i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n LIMIT 1100) SELECT i FROM n";
+        assert_eq!(batches("records", count, 9), [512, 512, 76]);
+        assert_eq!(batches("stop", count, 1), [512]);
+        let long = "(hex(zeroblob(300000)))";
+        assert_eq!(
+            batches("bytes", &format!("VALUES {long}, {long}, {long}, (1)"), 9),
+            [2, 2]
+        );
+    }
+
+    #[test]
+    fn errors_with_a_hint() {
+        let message = |code| {
+            let error = rusqlite::Error::SqliteFailure(rusqlite::ffi::Error::new(code), None);
+            failure("x.db", &error)
+        };
+        for code in [
+            rusqlite::ffi::SQLITE_READONLY,
+            rusqlite::ffi::SQLITE_CANTOPEN,
+        ] {
+            assert!(message(code).contains("WAL mode"), "{}", message(code));
+        }
+        assert!(message(rusqlite::ffi::SQLITE_AUTH).contains("can only read"));
+        assert!(!message(rusqlite::ffi::SQLITE_CORRUPT).contains('('));
+    }
+
     #[test]
     fn dates_that_exist() {
         for text in ["2024-02-29", "2000-02-29", "2023-12-31", "0001-04-30"] {
