@@ -285,7 +285,11 @@ def prepare(repo: Path, commit="HEAD", version=None, day=None) -> Plan:
             changes = candidates or [Change("change", "", "Rebuild with unknown inputs", "", False, False)]
         target = next_version(inputs.version, changes, version)
         text = (root / "CHANGELOG.md").read_text()
-        text = reclaim_late_entries(text, git(repo, "show", f"{tag}:CHANGELOG.md"), tag[1:])
+        tagged = git(repo, "show", f"{tag}:CHANGELOG.md")
+        # An entry stays with the lines it was written next to, so it can also land under a
+        # version before the last one.
+        for version_then in re.findall(r"^## \[(\d[^\]]*)\]", tagged, re.MULTILINE):
+            text = reclaim_late_entries(text, tagged, version_then)
         known = {entry for _, entry, _, _ in entries(text.splitlines())}
         text = add_pending(text, [e for e in own_files(repo, tag, base) if e[1] not in known])
         packages = package_plan(text, tag, target, products, changed)
