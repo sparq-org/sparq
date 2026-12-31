@@ -418,6 +418,7 @@ fn long_lists_are_checked_in_linear_time() {
     let counts = (0..N).map(|i| format!("COUNT(?v{i})")).collect::<Vec<_>>().join("||");
     let accepted = [
         ("select", format!("SELECT {vars} {{}}")),
+        ("select twice", format!("SELECT {vars} {vars} {{}}")),
         ("star", format!("SELECT * {{ {triples} }}")),
         ("nested star", format!("SELECT * {{ {{ SELECT * {{ {{ SELECT * {{ {triples} }} }} }} }} }}")),
         ("values", format!("ASK {{ VALUES ({vars}) {{}} }}")),
@@ -433,7 +434,7 @@ fn long_lists_are_checked_in_linear_time() {
             format!("ASK {{ {triples} LATERAL {{ SELECT ?v1 {{ VALUES (?v0 ?v1) {{}} }} }} }}"),
             "expected",
         ),
-        ("select twice", format!("SELECT {vars} ?v0 {{}}"), "Duplicated variable"),
+        ("name taken", format!("SELECT {vars} (1 AS ?v0) {{}}"), "Duplicated variable"),
         ("values twice", format!("ASK {{ VALUES ({vars} ?v0) {{}} }}"), "Repeated variables"),
     ];
     let started = Instant::now();

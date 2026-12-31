@@ -78,6 +78,10 @@ path = "tests/update_prologue.rs"
 name = "update_triples"
 path = "tests/update_triples.rs"
 
+[[test]]
+name = "grouping"
+path = "tests/grouping.rs"
+
 # [OPUS-4.8] Regression test for the custom-aggregate DISTINCT parse fix
 # (SPARQ-PATCHES.md §9, bead sq-fldo). Declared explicitly for the same
 # `autotests = false` reason as the recursion-depth target above. Not an

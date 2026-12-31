@@ -224,6 +224,23 @@ fn capacity_is_checked_before_dedup_and_never_truncates_the_graph() {
 }
 
 #[test]
+fn groups_of_an_ask_match_the_engine() {
+    let rdf = "_:a <urn:p> <urn:x> .\n_:a <urn:p> <urn:y> .\n";
+    let (data, _) = fixture_support::dataset(rdf);
+    for modifiers in [
+        "GROUP BY ?s HAVING (COUNT(*) = 2)",
+        "GROUP BY ?o HAVING (COUNT(*) = 2)",
+        "HAVING (COUNT(*) = 2)",
+        "HAVING (COUNT(*) = 0)",
+    ] {
+        let query = format!("ASK {{ ?s <urn:p> ?o }} {modifiers}");
+        let plan = lower(&query, B).unwrap();
+        let trace = evaluate(&plan, &data, &SuiteEncoder).unwrap();
+        fixture_support::assert_engine(&query, rdf, &trace.result);
+    }
+}
+
+#[test]
 fn graph_oracle_preserves_shared_input_blanks_and_template_scope() {
     let rdf = "_:a <urn:p> <urn:x> .\n_:a <urn:p> <urn:y> .\n";
     let (data, vocabulary) = fixture_support::dataset(rdf);
@@ -234,6 +251,11 @@ fn graph_oracle_preserves_shared_input_blanks_and_template_scope() {
         "CONSTRUCT WHERE { ?s <urn:p> ?o }",
         "CONSTRUCT { _:b <urn:p> ?o } WHERE { ?s <urn:p> ?o } ORDER BY DESC(?o)",
         "CONSTRUCT {} WHERE {}",
+        "CONSTRUCT { ?s <urn:q> <urn:g> } WHERE { ?s <urn:p> ?o } GROUP BY ?s",
+        "CONSTRUCT { ?o <urn:q> <urn:g> } WHERE { ?s <urn:p> ?o } GROUP BY ?o HAVING (COUNT(?s) > 0)",
+        "CONSTRUCT { ?o <urn:q> <urn:g> } WHERE { ?s <urn:p> ?o } GROUP BY ?o HAVING (COUNT(?s) > 1)",
+        "CONSTRUCT { <urn:a> <urn:q> <urn:g> } WHERE { ?s <urn:p> ?o } HAVING (COUNT(*) = 2)",
+        "CONSTRUCT { <urn:a> <urn:q> <urn:g> } WHERE { ?s <urn:p> ?o } HAVING (COUNT(*) = 1)",
     ] {
         let plan = lower(query, B).unwrap();
         let mut trace = evaluate(&plan, &data, &SuiteEncoder).unwrap();
