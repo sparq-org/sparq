@@ -9,9 +9,9 @@
  "reruns": 1,
  "built_with": "",
  "fixes_main": "",
- "note": "NOT MERGED #8010: could not verify the PR: Command '['gh', 'api', 'repos/sparq-org/sparq/pulls/8010/ccr/review_threads?per_page=100&page=1']' returned non-zero exit status 1. gh: Not Found (HTTP 404)",
+ "note": "waits for #7975, which is before it: both change gui/app/ gui/e2e-playwright/",
  "side_check_ok": "",
- "state": "stuck",
+ "state": "waiting",
  "requested": [
   52658389532,
   1
