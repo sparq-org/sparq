@@ -1,6 +1,6 @@
 # sparq-lws-crypt
 
-Native, unpublished workspace crate for key providers and the `e1` encrypted blob format
+Native, unpublished workspace crate for key providers, the `e1` encrypted blob format and `s1` sealed streams
 ([#7189](https://github.com/sparq-org/sparq/issues/7189)), consumed by the default-off native
 `sparq-lws-core/crypt` decorator and its server environment configuration. Its API and dependencies
 are absent on wasm32. The default build runs on the existing `aws-lc-rs`, `zeroize` and
@@ -47,15 +47,15 @@ All offsets and lengths below count bytes. AES-256-GCM uses a 16-byte tag.
 | 33 | plaintext length | ciphertext |
 | end minus 16 | 16 | authentication tag |
 
-AAD is exactly `"e1" || dek_id || u32BE(blob_key byte length) || blob_key UTF-8`, with no URI or
-Unicode normalization. Each DEK belongs to exactly one pod and unwraps only under that pod's
-`KeyContext`, so its unique `dek_id` in AAD binds the envelope to that pod's key identity as well as
-the blob key. The caller must never reuse DEK material across pods.
+AAD is exactly `"e1" || dek_id || u32BE(blob_key byte length) || blob_key UTF-8`, with no URI or Unicode normalization. Each DEK belongs to exactly one pod and unwraps only under that pod's `KeyContext`, so its unique `dek_id` in AAD binds the envelope to that pod's key identity as well as the blob key. The caller must never reuse DEK material across pods.
 
-`parse_header` reads a complete header without authenticating it; `open` also requires a tag,
-checks the expected id and authenticates first. `is_envelope` reserves every `SQLB` prefix, even
-truncated or unknown versions: a matching blob must go through `open`, with errors propagated; other
-prefixes can remain legacy plaintext `b1` blobs. A new version bumps the version byte after the reserved `SQLB`, and old readers refuse unknown versions.
+`parse_header` reads a complete header without authenticating it; `open` also requires a tag, checks the expected id and authenticates first. `is_envelope` reserves every `SQLB` prefix, even truncated or unknown versions: a matching blob must go through `open`, with errors propagated; other prefixes can remain legacy plaintext `b1` blobs. A new version bumps the version byte after the reserved `SQLB`, and old readers refuse unknown versions.
+
+### s1 sealed streams
+
+`StreamSealer` and `StreamOpener` seal and open bytes of any length piece by piece, such as a copy of the index. A stream is `SQLS || 01 || LP(WrappedKey) || chunk …`, and its data key is used for nothing else. Each chunk is AES-256-GCM ciphertext and tag of 65,536 plain bytes; the last one holds the rest, and only an empty stream has an empty chunk.
+The nonce is `000000 || last || u64BE(position)`, where `last` is `01` for the last chunk and `00` before it. AAD is `"s1" || KeyContext bytes || nonce`, so a chunk that is changed, missing, moved, or from a stream with another name does not open.
+Use nothing before `finish` succeeds: only then is the stream known to be complete. Both sides return the SHA-256 digest of the sealed stream. The format shows that a holder of the key service's permission to wrap made the stream, not that it is the newest one.
 
 ### Context and wrapped-key formats
 
@@ -113,7 +113,7 @@ is research, see [`research/e2ee-queryable-options.md`](../../research/e2ee-quer
 [Solid/LWS server skill](../../skills/solid-lws-server/SKILL.md): server integration status.
 Run `cargo test -p sparq-lws-crypt` (add `--features aws-kms,azure-kv,attested` for the provider contract
 tests) for vectors, tampering, parser properties, nonce uniqueness and key-file permissions.
-`tests/vectors/e1.json` holds public test-only keys and deterministic vectors checked through private nonce hooks and cross-checked with an independent AES-GCM implementation. Deterministic nonces are absent from the public API.
+`tests/vectors/` holds public test-only keys and deterministic vectors from an independent AES-GCM implementation. The nonces of `e1` go through private hooks: the public API has no way to choose one.
 
 ## License
 

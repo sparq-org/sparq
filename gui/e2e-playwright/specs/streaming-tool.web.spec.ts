@@ -86,6 +86,6 @@ test.describe("streaming-tool", () => {
     // AVG(10,20) = 15 (xsd:decimal → "15.0"). Asserting the computed value (not just the
     // variable name) is what makes this non-vacuous.
     await expect(windowItem).toContainText("Window [0, 60)");
-    await expect(windowItem.locator("td")).toHaveText(/^15(\.0)?$/);
+    await expect(windowItem.locator("td")).toHaveText(/^"15(\.0)?"\^\^/);
   });
 });

@@ -394,6 +394,47 @@ fn writer_refuses_terms_that_would_not_parse_back() {
     assert_eq!(err.residual, graph[2..]);
 }
 
+/// A string with a line break is written between triple quotation marks, where only some
+/// quotation marks need an escape.
+#[test]
+fn every_mix_of_quotes_backslashes_and_line_breaks_parses_back() {
+    let (graph, prefixes) = base_graph();
+    let mut strings = vec![String::new()];
+    let mut from = 0;
+    for _ in 0..5 {
+        let to = strings.len();
+        for i in from..to {
+            for c in ['"', '\\', '\n', '\r', 'a'] {
+                strings.push(format!("{}{c}", strings[i]));
+            }
+        }
+        from = to;
+    }
+    let shape = NamedNode::new_unchecked("http://e/S");
+    let has_value = NamedNode::new_unchecked("http://www.w3.org/ns/shacl#hasValue");
+    for string in strings {
+        let mut graph = graph.clone();
+        graph.push(Triple::new(
+            shape.clone(),
+            oxrdf::vocab::rdf::TYPE,
+            node_shape(),
+        ));
+        graph.push(Triple::new(
+            shape.clone(),
+            has_value.clone(),
+            Literal::from(string.as_str()),
+        ));
+        let text = write(&graph, None, &prefixes, Profile::Strict).expect(&string);
+        let (re, _) = parse(&text, ANOTHER_BASE, Profile::Strict)
+            .unwrap_or_else(|e| panic!("{string:?}: {e}\n{text}"));
+        assert!(re.contains(&graph[graph.len() - 1]), "{string:?}\n{text}");
+    }
+}
+
+fn node_shape() -> NamedNode {
+    NamedNode::new_unchecked("http://www.w3.org/ns/shacl#NodeShape")
+}
+
 #[test]
 fn an_unresolved_ontology_iri_is_refused_but_not_missing() {
     let (mut graph, _) = base_graph();

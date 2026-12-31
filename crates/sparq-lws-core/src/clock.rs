@@ -20,3 +20,10 @@ pub(crate) fn now() -> SystemTime {
         UNIX_EPOCH
     }
 }
+
+/// Seconds since the Unix epoch; 0 for a clock set before it.
+pub(crate) fn epoch_secs() -> i64 {
+    now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs() as i64)
+}
