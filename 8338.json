@@ -1,0 +1,14 @@
+{
+ "pr": 8338,
+ "sha": "fba1cd41965b3bfb11c5adcbf43d7684d5f60d0f",
+ "title": "fix(fedplan): read the statistics of a source from the dataset's own partitions",
+ "message": "",
+ "thread": "cmsg_01SxfworQBfyevnJT75QXMSG3rdtuAK47n6BjZdeiKgfBc",
+ "joined": "2026-12-31T04:09:26.462881+00:00",
+ "hold_from": "2026-12-31T04:09:26.462881+00:00",
+ "reruns": 0,
+ "built_with": "",
+ "fixes_main": "",
+ "note": "",
+ "side_check_ok": ""
+}
