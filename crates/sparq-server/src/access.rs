@@ -36,7 +36,8 @@ use sparq_core::Graph;
 use sparq_engine::{DatasetView, DefaultGraphMode, FxHashSet, QueryBudget, UpdateEffect};
 
 use crate::http::{
-    bearer_token, constant_time_eq, json_error, subprotocol_bearer_token, unauthorized, Operation,
+    bearer_token, constant_time_eq, json_error, subprotocol_bearer_token, unauthorized,
+    ForbiddenBy, Operation,
 };
 
 #[cfg(feature = "access-openid")]
@@ -475,10 +476,16 @@ impl Caller {
 
     /// `401` to sign in, `403` for whoever did.
     fn refuse(&self) -> Response {
+        self.refuse_with("your roles do not allow this")
+    }
+
+    fn refuse_with(&self, message: &str) -> Response {
         if self.name.is_none() {
             return unauthorized();
         }
-        let mut response = json_error(StatusCode::FORBIDDEN, "your roles do not allow this");
+        let mut response = json_error(StatusCode::FORBIDDEN, message);
+        let reason = ForbiddenBy("access-rules: no role allows it");
+        response.extensions_mut().insert(reason);
         let headers = response.headers_mut();
         headers.insert(
             header::WWW_AUTHENTICATE,
@@ -565,6 +572,13 @@ pub(crate) fn check_graph(op: Operation, graph: Option<&str>) -> Option<Response
     let name = graph.map(|iri| Term::NamedNode(NamedNode::new_unchecked(iri)));
     let allowed = caller.grants.of(op).has(name.as_ref());
     (!allowed).then(|| caller.refuse())
+}
+
+/// The refusal of a plan, which counts rows of the whole store.
+pub(crate) fn refuse_plan() -> Response {
+    Caller::current().refuse_with(
+        "a plan tells about the whole store, so it needs a role that reads every graph",
+    )
 }
 
 /// The graphs that the caller may read, or `None` for all of them.

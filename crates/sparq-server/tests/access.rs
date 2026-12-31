@@ -406,7 +406,14 @@ async fn routes_for_the_whole_store_need_every_graph() {
         assert_eq!(server.status("", "GET", path).await, 401, "{path}");
     }
     let analyze = format!("{SELECT}&explain=analyze");
-    assert_eq!(server.status("limited", "GET", &analyze).await, 403);
+    for path in [&plan, &analyze] {
+        let refused = server.request("limited", "GET", path).send().await.unwrap();
+        assert_eq!(refused.status(), 403);
+        let challenge = &refused.headers()["www-authenticate"];
+        assert_eq!(challenge, "Bearer error=\"insufficient_scope\"");
+        assert_eq!(refused.headers()["cache-control"], "no-store");
+        assert!(refused.text().await.unwrap().contains("every graph"));
+    }
     // No route: nothing to protect, and nothing to learn.
     assert_eq!(server.status("", "GET", "/nothing-here").await, 404);
 }
@@ -715,6 +722,27 @@ async fn limited_updates_are_durable() {
     );
 }
 
+/// The records in the audit file that `wanted` picks, once there are `count`, or after ten
+/// seconds those that came.
+#[cfg(feature = "access-audit")]
+async fn audit_records(
+    file: &std::path::Path,
+    count: usize,
+    wanted: impl Fn(&Value) -> bool,
+) -> Vec<Value> {
+    let mut records = Vec::new();
+    for _ in 0..500 {
+        let text = std::fs::read_to_string(file).unwrap_or_default();
+        let lines = text.lines().map(|l| serde_json::from_str(l).unwrap());
+        records = lines.filter(&wanted).collect();
+        if records.len() >= count {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    records
+}
+
 /// The audit trail names the caller, and a refusal is one.
 #[cfg(feature = "access-audit")]
 #[tokio::test]
@@ -731,30 +759,30 @@ async fn the_audit_trail_names_the_caller() {
     server.status("limited", "GET", secret).await;
     server.update("limited", "CLEAR ALL").await;
     server.status("", "GET", secret).await;
-    let mut lines = Vec::new();
-    while lines.len() < 4 {
-        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-        let text = std::fs::read_to_string(&file).unwrap_or_default();
-        lines = text
-            .lines()
-            .map(|l| serde_json::from_str::<Value>(l).unwrap())
-            .collect();
-    }
-    let records: Vec<_> = lines
+    let records = audit_records(&file, 4, |_| true).await;
+    let field = |r: &Value, name: &str| r[name].as_str().unwrap().to_owned();
+    let records: Vec<_> = records
         .iter()
         .map(|r| {
             (
-                r["actor"].as_str().unwrap(),
-                r["decision"].as_str().unwrap(),
+                field(r, "actor"),
+                field(r, "decision"),
+                field(r, "policy_basis"),
             )
         })
         .collect();
+    let limited = (
+        "token:key:limited",
+        "deny",
+        "access-rules: no role allows it",
+    );
     let expected = [
-        ("token:key:reader", "allow"),
-        ("token:key:limited", "deny"),
-        ("token:key:limited", "deny"),
-        ("anonymous", "deny"),
-    ];
+        ("token:key:reader", "allow", "bearer-auth: allowed"),
+        limited,
+        limited,
+        ("anonymous", "deny", "bearer-auth: missing or invalid token"),
+    ]
+    .map(|(actor, decision, basis)| (actor.into(), decision.into(), basis.into()));
     assert_eq!(records, expected);
 }
 
@@ -776,14 +804,8 @@ async fn the_record_of_graphs_names_the_caller() {
     let mut records = Vec::new();
     for (who, rows) in [("reader", 3), ("limited", 2)] {
         assert_eq!(server.answer(who, every, json).await.len(), rows);
-        while records.len() < 1 + usize::from(who == "limited") {
-            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-            let text = std::fs::read_to_string(&file).unwrap_or_default();
-            let lines = text
-                .lines()
-                .map(|l| serde_json::from_str::<Value>(l).unwrap());
-            records = lines.filter(|r| r["event"] == "graph_reads").collect();
-        }
+        let known = records.len() + 1;
+        records = audit_records(&file, known, |r| r["event"] == "graph_reads").await;
     }
     let records: Vec<_> = records.iter().map(|r| (&r["actor"], &r["graphs"])).collect();
     let (open, own, secret) = ("http://ex/open", "http://ex/own", "http://ex/secret");

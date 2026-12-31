@@ -1993,9 +1993,31 @@ fn audit_actor(config: &ServerConfig, headers: &HeaderMap) -> crate::access_audi
     actor
 }
 
+/// What refused a request with a `403`, for the audit logs. It travels with the response.
+#[cfg_attr(
+    not(any(feature = "audit-log", feature = "access-audit")),
+    allow(dead_code)
+)]
+#[derive(Clone, Copy)]
+pub(crate) struct ForbiddenBy(pub(crate) &'static str);
+
+#[cfg(any(
+    feature = "audit-log",
+    feature = "access-audit",
+    all(feature = "service", test)
+))]
+impl ForbiddenBy {
+    pub(crate) fn reason(response: &Response) -> &'static str {
+        response
+            .extensions()
+            .get()
+            .map_or("forbidden", |Self(reason)| reason)
+    }
+}
+
 /// (sq-gos8) Finishes a pending record and records it through the installed sink,
 /// deriving the ACTUALLY-enforced decision from the finished [`Response`]: a `401` is the auth
-/// gate's denial (`Deny` + the bearer-auth policy basis), a `403` that of the `--access` rules,
+/// gate's denial (`Deny` + the bearer-auth policy basis), a `403` that of [`ForbiddenBy`],
 /// anything else is the allowed-and-served outcome. So the recorded decision is the one the server enforced, never a claimed-but-
 /// disconnected one. A no-op when `pending` is `None` (no sink).
 #[cfg(feature = "access-audit")]
@@ -2015,7 +2037,7 @@ fn audit_access_finish(
             "bearer-auth: missing or invalid token",
         )
     } else if status == StatusCode::FORBIDDEN {
-        (AccessDecision::Deny, "access-rules: no role allows it")
+        (AccessDecision::Deny, ForbiddenBy::reason(resp))
     } else {
         (AccessDecision::Allow, "bearer-auth: allowed")
     };
@@ -7130,11 +7152,9 @@ async fn run_query_pinned(
         // sq-9xoh: resolve the per-request SERVICE egress allowlist HERE (headers are
         // not `'static`, so it must happen before the spawn) and move it into the worker.
         let allow = ReadScope::new(&state.config, headers);
+        #[cfg(feature = "access")]
         if allow.limited() {
-            return json_error(
-                StatusCode::FORBIDDEN,
-                "a plan tells about the whole store, so it needs a role that reads every graph",
-            );
+            return crate::access::refuse_plan();
         }
         // sq-ixc3.19: structured-plan negotiation. Resolved HERE (headers are
         // not `'static`) and moved into the worker. A build without the `explain-json`
@@ -11074,13 +11094,16 @@ pub(crate) fn content_error(
 #[cfg(feature = "service")]
 fn forbidden_egress(msg: &str, redact: bool) -> Response {
     // The refused host comes from the query.
-    content_error(
+    let mut response = content_error(
         StatusCode::FORBIDDEN,
         "service-egress-refused",
         "SERVICE federation refused: the requested endpoint is not permitted by the server's egress allowlist",
         msg,
         redact,
-    )
+    );
+    let reason = ForbiddenBy("service: the egress allowlist refuses the endpoint");
+    response.extensions_mut().insert(reason);
+    response
 }
 
 fn execution_error(msg: &str, redact: bool) -> Response {
@@ -13314,6 +13337,8 @@ mod egress_refusal_status_tests {
             StatusCode::FORBIDDEN,
             "a blocked SERVICE is a policy refusal (403), not a server fault (500)",
         );
+        let reason = crate::http::ForbiddenBy::reason(&resp);
+        assert!(reason.contains("egress allowlist"), "{reason}");
 
         let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
             .await

@@ -149,7 +149,7 @@ pub enum Decision {
     /// The request passed the auth gate and was processed.
     Allowed,
     /// The request was refused: at the auth gate (401) — missing or invalid Bearer token, or by
-    /// the `--access` rules (403).
+    /// the `--access` rules or the egress allowlist of `SERVICE` (403).
     DeniedAuth,
 }
 
@@ -210,7 +210,11 @@ impl AuditRecord {
         } else {
             Decision::Allowed
         };
-        self.emit_with(decision, status, None);
+        let reason = match status {
+            StatusCode::FORBIDDEN => crate::http::ForbiddenBy::reason(resp),
+            _ => decision.reason(),
+        };
+        self.write(decision, reason, status, None);
     }
 
     /// Emits the audit event with an explicit decision / status / optional row count — used by
@@ -219,16 +223,17 @@ impl AuditRecord {
     /// update, a denial, a non-SELECT form); when present it records the exact number of result
     /// rows returned.
     pub fn emit_with(self, decision: Decision, status: StatusCode, row_count: Option<u64>) {
+        self.write(decision, decision.reason(), status, row_count);
+    }
+
+    fn write(self, decision: Decision, reason: &str, status: StatusCode, row_count: Option<u64>) {
         tracing::info!(
             target: AUDIT_TARGET,
             requester = %self.requester,
             op = self.op.as_str(),
             fingerprint = %self.fingerprint,
             decision = decision.as_str(),
-            reason = match status {
-                StatusCode::FORBIDDEN => "auth: no role of the caller allows this",
-                _ => decision.reason(),
-            },
+            reason,
             status = status.as_u16(),
             rows = row_count,
             duration_us = self.started.elapsed().as_micros() as u64,
