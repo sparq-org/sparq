@@ -1,15 +1,14 @@
 {
  "pr": 8356,
- "sha": "9881f22f71fd279f2d8b32755f4760fdb7810ee8",
+ "sha": "71205766742bcf82fb1ab401c4365adcdcde48ec",
  "title": "fix(lws-wasm): restore a pod that is nearly full from its snapshot",
  "message": "",
  "thread": "cmsg_01SxfworQBfyevnJT75QXMSG3rdtuAK47n6BjZdeiKgfBc",
  "joined": "2026-12-31T04:23:58.314169+00:00",
- "hold_from": "2026-12-31T04:23:58.314169+00:00",
+ "hold_from": "2026-12-31T05:09:05.854018+00:00",
  "reruns": 0,
  "built_with": "",
  "fixes_main": "",
- "note": "waiting for ci-fast to finish",
- "side_check_ok": "",
- "state": "waiting"
+ "note": "",
+ "side_check_ok": ""
 }
