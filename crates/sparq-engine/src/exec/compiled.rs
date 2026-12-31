@@ -1360,9 +1360,9 @@ pub(super) fn arith(graph: &Graph, local: &LocalVocab, b: &Bindings, row: &[Id],
 pub(super) fn binary(x: &Value, y: &Value, op: ArithOp) -> Result<Value, String> {
     match (as_numeric(x), as_numeric(y)) {
         (Some(p), Some(q)) => Ok(numeric_capacity::binop(p, q, op).map_or(Value::Error, Value::Num)),
-        #[cfg(feature = "date-arithmetic")]
+        #[cfg(feature = "sep-0002")]
         _ => date_arithmetic::binop(x, y, op),
-        #[cfg(not(feature = "date-arithmetic"))]
+        #[cfg(not(feature = "sep-0002"))]
         _ => Ok(Value::Error),
     }
 }
@@ -1938,6 +1938,8 @@ pub(super) fn eval_function_inner<E: Fn(usize) -> Result<Value, String>>(
         #[cfg(all(not(target_os = "zkvm"), any(not(target_arch = "wasm32"), feature = "wasm-volatile-builtins")))]
         F::StrUuid => rand_unit::uuid_v4().map_or(Value::Error, simple),
         // xsd:dateTime accessors — parse the lexical form and return the numeric component.
+        #[cfg(feature = "sep-0002")]
+        F::Adjust if !budget::canonical_answers() => date_functions::adjust(&ev(0)?, &ev(1)?)?,
         F::Year => datetime_field(&ev(0)?, 0),
         F::Month => datetime_field(&ev(0)?, 1),
         F::Day => datetime_field(&ev(0)?, 2),
@@ -2505,7 +2507,7 @@ fn number_compiled(
 
 /// An operand of an operator that also takes times. A number leaves `other` empty, and so does
 /// a stored term that is neither.
-#[cfg(feature = "date-arithmetic")]
+#[cfg(feature = "sep-0002")]
 fn number_or_time(
     graph: &Graph,
     local: &LocalVocab,
@@ -2529,7 +2531,7 @@ fn number_or_time(
 }
 
 /// Whether a stored term or a constant that is no number has a datatype of times.
-#[cfg(all(feature = "date-arithmetic", not(target_arch = "wasm32")))]
+#[cfg(all(feature = "sep-0002", not(target_arch = "wasm32")))]
 #[cold]
 fn stored_time(graph: &Graph, row: &[Id], e: &CompiledExpr) -> bool {
     match e {
@@ -2571,7 +2573,7 @@ pub(super) fn arith_compiled(
         let y = while_held(local, &x, || eval_compiled(graph, local, b, row, c))?;
         return binary(&x, &y, op);
     }
-    #[cfg(feature = "date-arithmetic")]
+    #[cfg(feature = "sep-0002")]
     {
         let (mut left, mut right) = (None, None);
         let x = number_or_time(graph, local, b, row, a, &mut left)?;
@@ -2586,7 +2588,7 @@ pub(super) fn arith_compiled(
             _ => date_arithmetic::binop(&value(x, left), &value(y, right), op),
         }
     }
-    #[cfg(not(feature = "date-arithmetic"))]
+    #[cfg(not(feature = "sep-0002"))]
     Ok(match (number_compiled(graph, local, b, row, a)?, number_compiled(graph, local, b, row, c)?) {
         (Some(p), Some(q)) => numeric_capacity::binop(p, q, op).map_or(Value::Error, Value::Num),
         _ => Value::Error,
@@ -2877,6 +2879,9 @@ pub(super) enum XsdCast {
     Decimal,
     Float,
     Double,
+    /// `xsd:time` or a datatype for durations.
+    #[cfg(feature = "sep-0002")]
+    Sep0002(oxrdf::NamedNodeRef<'static>),
 }
 
 impl XsdCast {
@@ -2892,6 +2897,10 @@ impl XsdCast {
             xsd::DECIMAL => Self::Decimal,
             xsd::FLOAT => Self::Float,
             xsd::DOUBLE => Self::Double,
+            #[cfg(feature = "sep-0002")]
+            _ if !budget::canonical_answers() => {
+                Self::Sep0002(date_functions::CASTS.into_iter().find(|target| *target == iri)?)
+            }
             _ => return None,
         })
     }
@@ -2952,6 +2961,10 @@ fn eval_cast(iri: oxrdf::NamedNodeRef<'_>, v: &Value) -> Option<Value> {
             Some("false") | Some("0") => Value::Bool(false),
             _ => Value::Error,
         });
+    }
+    #[cfg(feature = "sep-0002")]
+    if let XsdCast::Sep0002(datatype) = target {
+        return Some(date_functions::cast(datatype, v, src_str()));
     }
     if target == XsdCast::DateTime {
         return Some(match v {
@@ -3302,6 +3315,12 @@ pub(super) fn datetime_arg_tz(v: &Value) -> Option<String> {
         {
             l
         }
+        #[cfg(feature = "sep-0002")]
+        _ => {
+            let date = date_functions::as_datetime(v, xsd::DATE);
+            return datetime_arg_tz(&date.or_else(|| date_functions::as_datetime(v, xsd::TIME))?);
+        }
+        #[cfg(not(feature = "sep-0002"))]
         _ => return None,
     };
     temporal_of_lit(l)?; // Shared datatype validation includes dateTimeStamp's required timezone.
@@ -3390,7 +3409,13 @@ pub(super) fn datetime_field(v: &Value, idx: usize) -> Value {
                 }
                 l.value()
             },
-        _ => return Value::Error,
+        _ => {
+            #[cfg(feature = "sep-0002")]
+            if let Some(v) = date_functions::as_datetime(v, if idx < 3 { xsd::DATE } else { xsd::TIME }) {
+                return datetime_field(&v, idx);
+            }
+            return Value::Error;
+        }
     };
     let fields = match parse_datetime(s) {
         Some(f) => f,

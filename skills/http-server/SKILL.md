@@ -642,7 +642,7 @@ curl -G http://127.0.0.1:3030/sparql \
 > exact fallback comparisons and pairs rejected by filters. If they exceed a cap, eligible
 > queries retry once with the original plan. ANALYZE honors the cap under a deadline alone. A count marked `stopped at cap` has no q-error.
 
-The default feature `date-arithmetic` adds and subtracts dates, times and durations in queries
+The default feature `sep-0002` lets queries calculate with dates, times and durations
 ([rules](../sparql-query/SKILL.md)).
 
 **2. EXPLAIN a query plan (no execution) or analyze (execute + per-operator trace).**
