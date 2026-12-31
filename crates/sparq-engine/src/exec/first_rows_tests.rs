@@ -203,18 +203,14 @@ fn exact_or_canonical_answers_keep_the_ordinary_plan() {
         LEFT_OUT.get()
     };
     assert!(run(QueryBudget::unlimited()) > 0);
-    let (strict_numeric_capacity, canonical_answers) = (true, true);
-    for budget in [
-        QueryBudget {
-            strict_numeric_capacity,
-            ..QueryBudget::unlimited()
-        },
-        QueryBudget {
-            canonical_answers,
-            ..QueryBudget::unlimited()
-        },
-    ] {
-        assert_eq!(run(budget), 0);
+    let mut strict = QueryBudget::unlimited();
+    strict.strict_numeric_capacity = true;
+    assert_eq!(run(strict), 0);
+    #[cfg(feature = "canonical-answers")]
+    {
+        let mut canonical = QueryBudget::unlimited();
+        canonical.canonical_answers = true;
+        assert_eq!(run(canonical), 0);
     }
 }
 
