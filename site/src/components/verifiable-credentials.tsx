@@ -718,6 +718,7 @@ function QueryPanel({
               key={q.id}
               variant="outline"
               size="sm"
+              wrap
               title={q.blurb}
               onClick={() => onQuery(q.sparql)}
             >

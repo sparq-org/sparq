@@ -1927,6 +1927,70 @@ mod tests {
     }
 
     #[test]
+    fn constants_keep_their_pattern_and_slot() {
+        let keys = fragment_patterns("SELECT * WHERE { ?s <http://ex/p> 7 . <http://ex/a> ?p ?s }").unwrap();
+        let iri = |s: &str| Some(oxrdf::Term::NamedNode(oxrdf::NamedNode::new_unchecked(s)));
+        let seven = Some(oxrdf::Term::Literal(oxrdf::Literal::from(7)));
+        assert_eq!(
+            fragment_pattern_consts(&keys),
+            [[None, iri("http://ex/p"), seven], [iri("http://ex/a"), None, None]]
+        );
+    }
+
+    #[test]
+    fn exists_is_found_in_every_operand() {
+        use Expression as E;
+        let plain = || E::Variable(spargebra::term::Variable::new_unchecked("x"));
+        let exists = || E::Exists(Box::new(GraphPattern::Bgp { patterns: vec![] }));
+        type Build = fn([Expression; 3]) -> Expression;
+        let builds: [(usize, Build); 8] = [
+            (1, |[a, ..]| E::Not(Box::new(a))),
+            (2, |[a, b, _]| E::Or(Box::new(a), Box::new(b))),
+            (2, |[a, b, _]| E::Equal(Box::new(a), Box::new(b))),
+            (2, |[a, b, _]| E::Add(Box::new(a), Box::new(b))),
+            (3, |[a, b, c]| E::In(Box::new(a), vec![b, c])),
+            (3, |[a, b, c]| E::If(Box::new(a), Box::new(b), Box::new(c))),
+            (3, |[a, b, c]| E::Coalesce(vec![a, b, c])),
+            (3, |args| E::FunctionCall(spargebra::algebra::Function::Concat, args.into())),
+        ];
+        for (n, (operands, build)) in builds.into_iter().enumerate() {
+            assert!(!expression_has_exists(&build([plain(), plain(), plain()])), "{n}");
+            for i in 0..operands {
+                let mut args = [plain(), plain(), plain()];
+                args[i] = exists();
+                assert!(expression_has_exists(&build(args)), "{n} {i}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_pattern_has_at_most_its_two_anchors() {
+        for ok in ["", "^", "$", "^$", "ab", "^ab", "ab$", "^ab$"] {
+            assert!(bounded_regex_ok(ok), "{ok:?}");
+        }
+        for bad in ["^^", "$$", "a^b", "a$b", "$^", "a.b", "a|b", "\\", "^a*$"] {
+            assert!(!bounded_regex_ok(bad), "{bad:?}");
+        }
+    }
+
+    // The numbers are public inputs of the FILTER circuits.
+    #[test]
+    fn comparison_codes_are_fixed() {
+        use FilterCmp::*;
+        assert_eq!([Lt, Le, Gt, Ge, Eq, Ne].map(FilterCmp::code), [0, 1, 2, 3, 4, 5]);
+    }
+
+    #[test]
+    fn only_the_one_spelling_of_a_number_is_a_bound() {
+        assert_eq!(canonical_u64("0"), Some(0));
+        assert_eq!(canonical_u64("10"), Some(10));
+        assert_eq!(canonical_u64("18446744073709551615"), Some(u64::MAX));
+        for other in ["", "00", "01", "+1", "-1", "1.0", " 1", "18446744073709551616"] {
+            assert_eq!(canonical_u64(other), None, "{other:?}");
+        }
+    }
+
+    #[test]
     fn outside_fragment_fails_closed() {
         for (q, what) in [
             ("SELECT * WHERE { ?s ?p ?o OPTIONAL { ?o ?q ?r } }", "OPTIONAL"),
@@ -2627,6 +2691,15 @@ mod tests {
         let pats = &fq.branches[0].patterns;
         assert_eq!(pats[0].slots[0], var("!bnode:0"));
         assert_eq!(pats[1].slots[0], var("!bnode:0"), "shared label, shared variable");
+        // Different nodes, also those between the steps of two paths, stay apart.
+        let fq = fragment_query(
+            "SELECT * WHERE { _:a <http://ex/a>/<http://ex/b> _:b . _:b <http://ex/a>/<http://ex/b> _:a }",
+        )
+        .unwrap();
+        let ends: Vec<_> = fq.branches[0].patterns.iter().map(|p| [&p.slots[0], &p.slots[2]]).collect();
+        let [a, m, b, n] = [ends[0][0], ends[0][1], ends[1][1], ends[2][1]];
+        assert_eq!(ends, [[a, m], [m, b], [b, n], [n, a]]);
+        assert_eq!([a, m, b, n].into_iter().map(|v| format!("{v:?}")).collect::<BTreeSet<_>>().len(), 4);
     }
 
     #[test]
@@ -2658,6 +2731,10 @@ mod tests {
         assert_eq!(
             branch_obligations(b, &attrs(&[&[0], &[0]]), &attrs(&[])),
             Err(VerifyError::ArityMismatch { patterns: 2, attributions: 2 })
+        );
+        assert_eq!(
+            branch_obligations(b, &attrs(&[]), &attrs(&[&[0], &[0], &[0]])),
+            Err(VerifyError::ArityMismatch { patterns: 2, attributions: 3 })
         );
         // Empty attribution sets are rejected (inherited from the stage-1
         // rule; the path obligation occupies the combined index space).
@@ -2711,6 +2788,7 @@ mod tests {
             ("SELECT * WHERE { ?s !(<http://ex/a>) ?o }", "negated property set"),
             // Completeness-claiming forms.
             ("SELECT (COUNT(?s) AS ?c) WHERE { ?s ?p ?o }", "aggregates"),
+            ("SELECT (COUNT(?s) AS ?c) (SUM(?o) AS ?d) WHERE { ?s ?p ?o }", "aggregates"),
             ("SELECT ?o WHERE { ?s ?p ?o } GROUP BY ?o", "aggregates"),
             ("SELECT * WHERE { ?s ?p ?o } ORDER BY ?o", "ORDER BY"),
             // Result forms outside the membership property.
@@ -2846,6 +2924,28 @@ mod tests {
         let alt8 = (0..8).map(|i| format!("<http://ex/a{i}>")).collect::<Vec<_>>().join("|");
         let alt9 = (0..9).map(|i| format!("<http://ex/b{i}>")).collect::<Vec<_>>().join("|");
         let q = format!("SELECT * WHERE {{ ?s ({alt8}) ?m . ?m ({alt9}) ?o }}");
+        assert!(
+            matches!(fragment_query(&q), Err(VerifyError::UnsupportedFragment(m)) if m.contains("exceeds the cap"))
+        );
+    }
+
+    #[test]
+    fn wave1_a_query_may_have_as_many_branches_as_the_cap() {
+        let path = |n: usize, c: char| {
+            (0..n).map(|i| format!("<http://ex/{c}{i}>")).collect::<Vec<_>>().join("|")
+        };
+        let union = |n: usize| {
+            (0..n).map(|i| format!("{{ ?s <http://ex/{i}> ?o }}")).collect::<Vec<_>>().join(" UNION ")
+        };
+        for body in [
+            format!("?s ({}) ?o", path(MAX_FRAGMENT_BRANCHES, 'a')),
+            format!("?s ({}) ?m . ?m ({}) ?o", path(8, 'a'), path(MAX_FRAGMENT_BRANCHES / 8, 'b')),
+            union(MAX_FRAGMENT_BRANCHES),
+        ] {
+            let fq = fragment_query(&format!("SELECT * WHERE {{ {body} }}")).unwrap();
+            assert_eq!(fq.branches.len(), MAX_FRAGMENT_BRANCHES);
+        }
+        let q = format!("SELECT * WHERE {{ {} }}", union(MAX_FRAGMENT_BRANCHES + 1));
         assert!(
             matches!(fragment_query(&q), Err(VerifyError::UnsupportedFragment(m)) if m.contains("exceeds the cap"))
         );

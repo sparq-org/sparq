@@ -83,3 +83,27 @@ test("a per-spec page renders ReSpec conventions and states it has NO W3C standi
 
   expect(consoleErrors, `console errors: ${consoleErrors.join("\n")}`).toEqual([]);
 });
+
+test("the box of a long formula scrolls only sideways and leaves the formula on its line", async ({
+  page,
+}) => {
+  await gotoSettled(page, "specs/zk-signature-algorithms/");
+  // Narrow, but each formula in a sentence still fits.
+  await page.setViewportSize({ width: 600, height: 720 });
+  const boxes = await page.locator(".math-scroll").evaluateAll((elements) =>
+    elements.map((box) => {
+      const top = () => box.querySelector("math")!.getBoundingClientRect().top;
+      const cutOff = box.scrollHeight - box.clientHeight;
+      const withBox = top();
+      (box as HTMLElement).style.display = "contents";
+      const moved = Math.abs(withBox - top());
+      (box as HTMLElement).style.display = "";
+      return { inSentence: box.tagName === "SPAN", cutOff, moved };
+    }),
+  );
+  expect(new Set(boxes.map((box) => box.inSentence))).toEqual(new Set([true, false]));
+  for (const box of boxes) {
+    expect(box.cutOff).toBe(0);
+    expect(box.moved).toBeLessThan(0.5);
+  }
+});

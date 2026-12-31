@@ -421,7 +421,7 @@ Pushing the tag triggers `.github/workflows/release.yml`:
    match. A branch dispatch naming an older tag refuses before any build or publication.
    Then the job runs
    `scripts/release-interval-guard.py --enforce --released-tag vX.Y.Z` before anything is
-   built. Outside the fixed v0.1.3 and v0.2.1 recovery exceptions (§8d), if the previous release
+   built. Outside the fixed v0.1.3 recovery exception (§8d), if the previous release
    was less than 24h ago the job fails and **every** job
    below it is blocked (they all depend on `setup`). See §8d — this is the tag-push half
    of the at-most-one-release-per-day policy. Keep the tag immutable. After the window,
@@ -534,8 +534,11 @@ stanza and the crate is `publish = false`). A **second** workflow fires on a `v*
 (`crates/sparq-lws-core/tests/container-smoke.sh`) and Trivy-scans a native amd64 image, then
 pushes a multi-arch `linux/amd64,linux/arm64` index to
 `ghcr.io/sparq-org/sparq-lws-core:{X.Y.Z, X.Y, latest}` with SBOM and max-mode build
-provenance. It is also `workflow_dispatch`-able, which tags only `:latest` — that is the form
-the demo and the `deploy/` templates reference. Nothing else about the LWS binary is published.
+provenance. To publish `main` between two releases, run
+`gh workflow run lws-container.yml --ref main -f publish=true`. That moves only `:latest`, the
+form the demo and the `deploy/` templates reference. Every other run of the workflow (after a
+merge that changes the image, or by hand without `publish`) builds, starts and scans the image and
+publishes nothing. Nothing else about the LWS binary is published.
 
 Why not a `dist`/`release` archive:
 
@@ -966,10 +969,8 @@ you flip.
    crates.io publication)`. It refuses on any indeterminacy — shallow checkout, unreadable
    tag list, unparseable date, unreachable crates.io, a future-dated last release. A
    definitive crates.io 404 is the only accepted "never published" answer. There is no
-   override flag; only the fixed v0.1.3 recovery evidence above, or the fixed v0.2.1
-   evidence (directly after the exact v0.2.0 tag, whose release build failed, with every
-   public crate absent), can admit a shorter interval. Ordinary publication still
-   requires the full 24 hours.
+   override flag; only the fixed v0.1.3 recovery evidence above can admit a shorter
+   interval. Ordinary publication still requires the full 24 hours.
 3. **The same interval, on the tag-push path** (issue #2552). Protection 2 only covers
    releases that go through the Release PR. A `vX.Y.Z` tag push fires
    `release.yml` **directly**. Before this guard, a hand-pushed

@@ -25,9 +25,9 @@
 //! traits: outgoing traversal from a literal focus does not compile, turning
 //! the untyped wrapper's run-time `StoreError::LiteralSubject` contract into
 //! a compile-time guarantee. Predicate-position helpers exist only on IRI
-//! foci. Triple terms follow the RDF/JS `Quad_Subject` convention and this
-//! crate's run-time rule (only literals are rejected as subjects): they are
-//! legal subjects, never predicates.
+//! foci. Triple terms follow the RDF/JS `Quad_Subject` convention: they can be
+//! followed outwards, for a graph that something else filled with such
+//! subjects. RDF 1.2 doesn't allow them, so this crate never writes one.
 //!
 //! Factories bind borrowed store state only — a [`NodeFactory`] is one shared
 //! graph reference, so constructing it never clones a term, copies a triple,
@@ -63,7 +63,7 @@ pub trait FocusKind: sealed::Sealed {
     fn into_term(focus: Self::Term) -> Term;
 }
 
-/// Focus kinds that are legal in the subject position of a triple.
+/// Focus kinds that outgoing traversal can start from.
 ///
 /// Implemented for [`IriFocus`], [`BlankFocus`], and [`TripleFocus`] — never
 /// for [`LiteralFocus`]: RDF literals cannot be triple subjects, so subject
@@ -120,7 +120,8 @@ impl FocusKind for LiteralFocus {
     }
 }
 
-/// Marker kind for an RDF 1.2 triple-term focus. Legal as subject or object.
+/// Marker kind for an RDF 1.2 triple-term focus. Legal only in the object
+/// position; outgoing traversal finds what a graph holds all the same.
 #[derive(Debug, Clone, Copy)]
 pub enum TripleFocus {}
 
@@ -215,7 +216,7 @@ impl<'g, K: FocusKind> TypedNode<'g, K> {
 impl<'g, K: SubjectFocus> TypedNode<'g, K> {
     /// Traverses `(focus, predicate, object)` and returns the matched objects.
     ///
-    /// Only focus kinds that are legal triple subjects have this method; a
+    /// Only [`SubjectFocus`] kinds have this method; a
     /// literal focus fails to compile (see [`NodeFactory::literal`]).
     pub fn out(&self, predicate: &NamedNode) -> NodeSet<'g> {
         self.as_node().out(predicate)

@@ -14,6 +14,10 @@ It links `sparq-solid` (with `odrl-bridge` ON) and runs the real WAC/ACP/ODRL en
   (ODRL: the read requests). Hard fail-closed gates: any over-share (oracle=Deny but engine
   returns rows) and, for WAC and ACP, any under-share (oracle=Allow but no rows) exits
   non-zero, and an ODRL lane that materializes zero allow-rows FAILS as vacuous.
+- **W2 queries**: loads the generated data, each statement in the graph of its subject, and
+  runs the generator's own queries (a lookup, a scan, a join and a count over many resources)
+  through `query_as`. For WAC and ACP the rows must be exactly those the oracle allows; for
+  ODRL a row too many fails, as does an answer that is empty for every query.
 - **W4 concurrent**: wraps the `PodStore` in `Arc` and spawns N threads that concurrently
   call `decide_batch` + `query_as` via the `&self` read-side, asserting consistency.
 - **Anti-vacuity**: a `PodStore` with no policy must deny all queries.
@@ -35,7 +39,8 @@ security-critical check (over-share) is fully fail-closed for all three models.
 cd bench/ac && bash run.sh --smoke
 ```
 
-Or invoke directly: `cargo run -- --smoke` (from `bench/ac/live/`).
+From `bench/ac/live/`, run `cargo run -- --smoke --threads 4` to select the W4
+reader count directly. The wrapper runs the oracle first and accepts only shared options.
 
 ## License
 
