@@ -15,6 +15,18 @@ CHECK = "scripts/check-pipefail.py"
 TEST = "scripts/tests/test_check_pipefail.py"
 
 
+class Pipelines(unittest.TestCase):
+    def test_multiline_pattern_and_quoted_example(self):
+        import runpy
+
+        findings = runpy.run_path(str(_side_checks.ROOT / CHECK))["findings"]
+        self.assertEqual(list(findings(1, "echo 'example\nx | grep -q y\nend'")), [])
+        self.assertEqual([n for n, _, _ in findings(1, "cat <<EOF\ndon't\nEOF\nx | grep -q y\n")], [4])
+        for grep in ("egrep", "fgrep", "ggrep"):
+            script = f"x | {grep} -e 'one\ntwo' -q"
+            self.assertEqual([n for n, _, _ in findings(5, script)], [5])
+
+
 class Pipefail(unittest.TestCase):
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
