@@ -76,6 +76,14 @@ pub(crate) fn load_store(file: Option<&Path>) -> Result<Store, String> {
         return Ok(Store::new());
     };
     if !path.exists() {
+        let dir = path.parent().filter(|dir| !dir.as_os_str().is_empty());
+        if let Some(dir) = dir.filter(|dir| !dir.is_dir()) {
+            return Err(format!(
+                "templates file {}: there is no directory {}",
+                path.display(),
+                dir.display()
+            ));
+        }
         return Ok(Store::new());
     }
     let text = std::fs::read_to_string(path)

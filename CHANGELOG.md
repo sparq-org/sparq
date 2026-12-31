@@ -9,12 +9,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- `sparq-server` reads `--option=value`, has `--version`, and takes the format of its data
+  file from the extension when there is no `--format`. `--addr 127.0.0.1:0` works: the start
+  message names the port. (#2874)
+
 - **sparq-server, sparq-cli:** the feature `terse-vectors` resolves `V("phrase")` in a terse
   query to the entity with that label. If no label matches, it takes the entity nearest to a
   vector that the client sends, from the store in `--terse-vectors` (#3231).
 
 - **sparq-lws-crypt:** `StreamSealer` and `StreamOpener` seal and open bytes of any length in
   constant memory, for objects that are too large for one envelope (format `s1`).
+
+### Changed
+
+- **`sparq-server` checks its settings before it starts.** An unknown option, a second data
+  file, a number or a switch in a `SPARQ_*` variable that it can't read, and
+  `--auth-token-read` without a token now stop the start with a message. Until now they were
+  ignored. If a start is refused after an update, correct the setting or take it out. (#2874)
 
 ### Fixed
 
@@ -32,6 +43,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - `text/*` and `application/*` in `Accept` are understood.
   - XML results keep carriage returns, and a `405` says what is wrong.
   - Over HTTP/2 and HTTP/3, the name of a graph under `/graphs/` keeps the host of the request.
+
+- `sparq-server` no longer fails on very large values for a timeout or for the number of
+  requests at once. It refuses a change log, a template file or an audit file inside the
+  `--persist` directory, because a compaction or a restore deleted them there. (#2874)
+- `sparq-server` stops while clients listen to `/subscriptions/sse`; it waited for them
+  without end. It closes its port at once, and ends after 30 seconds or on a second signal
+  even if a request is still running. A client that is refused with `429` or `413` while it
+  sends its request now gets that answer and not a broken connection. (#2874)
 
 - HDT files (`sparq-hdt`): `header()` failed for the whole header as soon as one text in it
   contained a quotation mark, a backslash or a line break; it now reads them. `save` wrote

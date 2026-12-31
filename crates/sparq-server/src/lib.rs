@@ -166,6 +166,10 @@ pub mod templates;
 #[cfg(feature = "server")]
 mod client_progress;
 
+/// How a connection ends when the server stops or refuses a request.
+#[cfg(feature = "server")]
+mod connection;
+
 /// Limits on streamed SELECTs that hold a superseded store generation for a slow client.
 #[cfg(feature = "server")]
 mod stream_pin;

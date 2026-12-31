@@ -67,9 +67,9 @@ sparqServer:
   corsAllowOrigin: ""           # SPARQ_CORS_ALLOW_ORIGIN
   maxBodyBytes: ""              # SPARQ_MAX_BODY_BYTES
   maxConcurrent: ""             # SPARQ_MAX_CONCURRENT
-  queryTimeout: ""              # SPARQ_QUERY_TIMEOUT (e.g. "30s")
+  queryTimeout: ""              # SPARQ_QUERY_TIMEOUT (seconds, e.g. "30")
   serviceAllow: ""              # SPARQ_SERVICE_ALLOW (comma-sep allowlist for SERVICE federation)
-  accessAudit: ""               # SPARQ_ACCESS_AUDIT ("1" to enable)
+  accessAudit: ""               # SPARQ_ACCESS_AUDIT ("stderr", or the path of a file)
   # Data volume: mount a PV at /data and pass the dataset path as extraArgs.
   # Example: extraArgs: ["--format", "turtle", "/data/dataset.ttl"]
   extraArgs: []
