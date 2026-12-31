@@ -1,0 +1,14 @@
+{
+ "pr": 8215,
+ "sha": "7fd6fe923f5c3a6b23ffcb654e5c3c60514e04b0",
+ "title": "fix(shacl): report the SPARQL constraints that cannot run",
+ "message": "",
+ "thread": "cmsg_01SxfworQBfyevnJT75QXMSGDWXy84nzXfA8ZxeTGZSmG8",
+ "joined": "2026-12-31T02:20:40.297941+00:00",
+ "hold_from": "2026-12-31T02:20:40.297941+00:00",
+ "reruns": 0,
+ "built_with": "",
+ "fixes_main": "",
+ "note": "",
+ "side_check_ok": ""
+}
