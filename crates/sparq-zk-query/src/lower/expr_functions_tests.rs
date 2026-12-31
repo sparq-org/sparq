@@ -124,6 +124,8 @@ fn term_functions_against_engine() {
         "LANGMATCHES(\"eng\",\"en\")",
         "LANGMATCHES(\"\",\"*\")",
         "LANGMATCHES(\"en\",\"\")",
+        "LANGMATCHES(\"\",\"\")",
+        "LANGMATCHES(\"-x\",\"\")",
         "LANGMATCHES(\"en\\u0000\",\"en\")",
     ] {
         compare_engine(text, None);

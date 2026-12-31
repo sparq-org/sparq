@@ -338,8 +338,7 @@ pub(crate) fn check<let N: u32, let L: u32>(
     let far = keyless_time(cell);
     let formed = crate::ops_value::formed(time.at);
     let times = if cell.dt == DT_DATE { list.date } else { list.clock };
-    let floating = numeric_class(cell) & !exact & !keyless_exact(cell);
-    assert(found | !(floating & list.long), "comparison without a lexical form");
+    assert(found | !(numeric_class(cell) & !exact & list.long), "comparison without a lexical form");
     assert(found | !((near | (far & formed)) & times.far), "comparison without a lexical form");
     assert(found | !(far & formed & !time.at.valid & times.near), "calendar range");
     let known = if far { formed } else { valued(cell) };

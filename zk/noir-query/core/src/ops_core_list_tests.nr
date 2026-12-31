@@ -112,6 +112,8 @@ unconstrained fn an_iri_or_nothing_in_a_list() {
     assert(found(all, x) == (true, false));
     assert(found(all, none) == (false, true));
     assert(found(listed([unbound(), iri], 2), none) == (false, true));
+    // Nothing is in an empty list, and that is no error.
+    assert(found(listed([iri], 0), none) == (false, false));
     assert(found(all, needle("2", DT_INTEGER)) == (false, true));
     iri.enc = 8;
     assert(found(all, Needle { cell: iri, images: x.images, time: x.time }) == (false, false));
@@ -132,6 +134,10 @@ unconstrained fn refused<let M: u32, let N: u32>(x: str<M>, dt: Field, y: str<N>
 #[test(should_fail_with="comparison without a lexical form")]
 unconstrained fn a_long_constant_and_a_double() {
     refused("0.1", DT_DOUBLE, "0.0000000000000000000000001", DT_DECIMAL);
+}
+#[test(should_fail_with="comparison without a lexical form")]
+unconstrained fn two_long_numbers() {
+    refused("0.00000000000000000000000010", DT_DECIMAL, "0.0000000000000000000000001", DT_DECIMAL);
 }
 #[test(should_fail_with="comparison without a lexical form")]
 unconstrained fn a_long_date_constant() { refused("2024-02-29", DT_DATE, "2024-02-29Z", DT_DATE); }
@@ -198,6 +204,17 @@ unconstrained fn an_equal_string_is_not_hidden() {
     let x = needle("a", DT_STRING);
     let _ = check(listed([cell("a", DT_STRING)], 1), x.cell, x.images, x.time, nothing());
 }
+#[test]
+unconstrained fn two_differences_do_not_cancel() {
+    let x = needle("a", DT_STRING);
+    let mut near = x.cell;
+    // The tag of a scope counts in steps of sixteen.
+    near.scope += 1;
+    for shift in [16, -16] {
+        near.enc = x.cell.enc + shift;
+        assert(check(listed([near], 1), x.cell, x.images, x.time, nothing()) == (false, false));
+    }
+}
 #[test(should_fail_with="exact number below")]
 unconstrained fn an_exact_number_at_the_place_is_not_hidden() {
     claimed("1", DT_DOUBLE, Claim { found: false, at: 0, place: 1, float: 0, double: 0 });
@@ -218,6 +235,15 @@ unconstrained fn a_smaller_value_has_no_later_place() {
 unconstrained fn another_constant_is_not_equal() {
     let one = key("1", DT_DOUBLE);
     claimed("1", DT_INTEGER, Claim { found: true, at: 0, place: 0, float: one, double: one });
+}
+#[test(should_fail_with="constant of the list")]
+unconstrained fn the_place_says_nothing_about_an_exact_number() {
+    let one = key("1", DT_DOUBLE);
+    claimed("1", DT_INTEGER, Claim { found: true, at: 0, place: 2, float: one, double: one });
+}
+#[test(should_fail_with="constant of the list")]
+unconstrained fn the_place_says_nothing_about_another_term() {
+    claimed("a", DT_STRING, Claim { found: true, at: 0, place: 2, float: 0, double: 0 });
 }
 #[test(should_fail_with="constant of the list")]
 unconstrained fn an_exact_number_beside_the_place_is_not_equal() {

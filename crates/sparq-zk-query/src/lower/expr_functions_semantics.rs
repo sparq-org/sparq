@@ -421,10 +421,8 @@ pub(super) fn function(op: &ExprOp, args: &[std::result::Result<Term, Error>]) -
             let matched = if range == "*" {
                 !tag.is_empty()
             } else {
-                !range.is_empty()
-                    && tag
-                        .get(..range.len())
-                        .is_some_and(|p| p.eq_ignore_ascii_case(range))
+                tag.get(..range.len())
+                    .is_some_and(|p| p.eq_ignore_ascii_case(range))
                     && (tag.len() == range.len() || tag.as_bytes().get(range.len()) == Some(&b'-'))
             };
             Ok(base::bool_term(matched))

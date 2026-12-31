@@ -278,6 +278,15 @@ fn language_matching_examples_and_nul() {
         false,
         false,
     );
+    // The empty range asks for a string without a language tag.
+    check_bool(
+        term_fn::lang_matches(
+            (lane(text("".as_bytes())), false),
+            (lane(text("".as_bytes())), false),
+        ),
+        true,
+        false,
+    );
     check_bool(
         term_fn::lang_matches(
             (lane(text([101, 110, 0])), false),
