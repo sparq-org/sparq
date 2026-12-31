@@ -22,8 +22,9 @@ the others stay out. A thread can queue any of them itself.
 
 Entries, the lease and the hold live on GitHub (merge_state.py), so every
 project that merges into sparq sees the same queue. While main is broken, hold
-stops every merge but the fix (FIXES_MAIN=1), until resume. An entry that is
-gone is no proof of a merge.
+stops every merge but the fix (FIXES_MAIN=1), until resume. Until then a drain
+checks only the fix and the caller's own entry, and no entry's time runs out.
+An entry that is gone is no proof of a merge.
 """
 from __future__ import annotations
 
@@ -394,6 +395,24 @@ def describe(e: dict) -> str:
     return f"#{e['pr']}{who} {e.get('state', 'queued')}: {e.get('note') or 'waiting for a drain'}"
 
 
+def held() -> str:
+    return STATE.read().get(MAIN_HOLD, "").strip()
+
+
+def resume(at: dt.datetime) -> None:
+    """Lift the hold. The time on hold does not count against an entry."""
+
+    def edit(files: dict) -> dict:
+        changes: dict = {MAIN_HOLD: None}
+        if files.get(MAIN_HOLD, "").strip():
+            for e in read_queue(files):
+                changes[entry_path(e["pr"])] = json.dumps(
+                    {**e, "hold_from": at.isoformat()}, indent=1) + "\n"
+        return changes
+
+    STATE.change(edit)
+
+
 def needs_attention() -> None:
     for entry in read_queue():
         if entry.get("state") == "stuck":
@@ -597,8 +616,8 @@ class Updates:
 
 
 class Queue:
-    def __init__(self, gh, at: dt.datetime) -> None:
-        self.gh, self.at, self.say = gh, at, []
+    def __init__(self, gh, at: dt.datetime, asked: int | None = None) -> None:
+        self.gh, self.at, self.asked, self.say = gh, at, asked, []
         self.updates = Updates(gh, at)
         self.cargo_landed = False
         self.files: dict[tuple[int, str], list[str]] = {}
@@ -797,7 +816,11 @@ class Queue:
         """Raises Busy when another drain has the lease, or took it over."""
         self.lease.take()
         try:
-            self.updates.find()
+            if why := held():
+                # Nothing else can merge now, and each check costs several requests.
+                self.say.append(f"Every merge waits: {why}")
+            else:
+                self.updates.find()
             self.drain_all()
         finally:
             self.lease.release()
@@ -807,6 +830,8 @@ class Queue:
         while True:
             # Pick up arrivals during this drain, without polling an unfinished check.
             entries = [e for e in read_queue() if (e["pr"], e["sha"]) not in seen]
+            if held():
+                entries = [e for e in entries if e["fixes_main"] == "1" or e["pr"] == self.asked]
             # Dependabot comes last and one at a time: a thread can queue something meanwhile.
             entries = [e for e in entries if "dependabot" not in e] or entries[:1]
             if not entries:
@@ -856,7 +881,7 @@ def show() -> None:
     """Reads only the shared state. What it says of Dependabot is from the last drain."""
     files = STATE.read()
     if why := files.get(MAIN_HOLD, "").strip():
-        print(f"Every merge waits, because main is broken: {why}")
+        print(f"Every merge waits: {why}")
     entries = read_queue(files)
     for e in entries:
         print(describe(e))
@@ -895,8 +920,11 @@ def main(argv: list[str]) -> int:
     if argv[:1] == ["leave"] and len(argv) == 2:
         leave(int(argv[1]))
         return 0
-    if argv == ["resume"] or (argv[:1] == ["hold"] and len(argv) == 2 and argv[1].strip()):
-        text = " ".join(argv[1].split()) + "\n" if argv[0] == "hold" else None
+    if argv == ["resume"]:
+        resume(now())
+        return 0
+    if argv[:1] == ["hold"] and len(argv) == 2 and argv[1].strip():
+        text = " ".join(argv[1].split()) + "\n"
         STATE.change(lambda files: {MAIN_HOLD: text})
         return 0
     asked = None
@@ -918,7 +946,7 @@ def main(argv: list[str]) -> int:
         print(__doc__)
         return 2
 
-    queue = Queue(gh, now())
+    queue = Queue(gh, now(), asked)
     try:
         queue.drain()
     except Busy as busy:

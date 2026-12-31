@@ -28,6 +28,9 @@ export function createFormCache(load = loadForms) {
   let loading: Promise<Constructor> | undefined;
   let current: { data: string; format: string; workspace: Workspace } | undefined;
   let generation = 0;
+  // Only a derivation opens the tool's workspace. A review can still be queued when the tool
+  // closes, and nobody would free what it opened then.
+  let closed = true;
 
   function invalidate() {
     current = undefined;
@@ -71,10 +74,12 @@ export function createFormCache(load = loadForms) {
 
   return {
     derive(data: string, shapes: string, focus: string, format: string, options: string) {
+      closed = false;
       return open(data, format, (workspace) =>
         workspace.deriveForm(focus, options, shapes === data ? undefined : shapes));
     },
     review(request: string, data: string) {
+      if (closed) throw new Error("The form workspace is closed.");
       // Reviews use the workspace N-Quads for both data and shapes.
       if (!current) return open(data, "nquads", (workspace) => workspace.reviewForm(request));
       if (current.data !== data) throw new Error("The form workspace changed.");
@@ -82,6 +87,7 @@ export function createFormCache(load = loadForms) {
       return invoke(() => workspace.reviewForm(request));
     },
     free() {
+      closed = true;
       generation++;
       release();
     },

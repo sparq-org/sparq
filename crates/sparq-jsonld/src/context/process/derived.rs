@@ -277,8 +277,8 @@ mod tests {
                 JsonLdErrorCode::InvalidScopedContext
             );
         });
-        let _levels: Vec<_> = (1..budget::MAX_NESTING)
-            .map(|_| budget::nest().unwrap())
+        let _levels: Vec<_> = (1..budget::MAX_CONTEXT_NESTING)
+            .map(|_| budget::nest_context().unwrap())
             .collect();
         assert_eq!(fold().unwrap_err().code(), JsonLdErrorCode::ContextOverflow);
     }

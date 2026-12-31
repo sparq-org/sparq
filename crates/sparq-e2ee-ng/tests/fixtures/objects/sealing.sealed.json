@@ -1,0 +1,19 @@
+{
+  "cases": {},
+  "setting": {
+    "administrator": "af5b86221fe85af9741701e8724fe7f958526061d5269a706481abd7346216ff",
+    "branch": "3f498306cdf021432b25ddfba3c75abd2c1707f51c9f4f8525978243d681b43f",
+    "epochs": {
+      "e0": {
+        "epoch": 0,
+        "publishers": {
+          "alice": "dcf293afbb379808becfa6974446de726455b7c70b946f3bba6864a4db87eccd"
+        },
+        "readSecret": "0b50f1a30c27cd9125a53523d8202e4b7a9075a35804a67a502eda39abdddf1a",
+        "readSecretDigest": "2a0acf2f539ce1e86329657ae5efb330aa05a2b4f2913fc412eaf2cceb1d1dc6",
+        "topic": "db2f6e3b9cde58508c8f6dc81816c031b74bd7626804f964be0d07f22835cc21"
+      }
+    },
+    "repository": "431b77649411108ab445f07f299633572da19cf83b44839a5daeaf1eaf909268"
+  }
+}
