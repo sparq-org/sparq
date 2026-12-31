@@ -1,15 +1,14 @@
 {
  "pr": 8153,
- "sha": "ca9c905aa99750460a6cf8b811bf469feefdf59f",
+ "sha": "51497b798fadaeb1e484897de0396d08e5ce51d4",
  "title": "feat(n3-compat): a package with the API of N3.js",
  "message": "",
  "thread": "cmsg_01SxfworQBfyevnJT75QXMSGQgwnDCRQ5XWC68w4ZypPqX",
  "joined": "2026-12-31T00:29:51.009810+00:00",
- "hold_from": "2026-12-31T02:21:06.222890+00:00",
+ "hold_from": "2026-12-31T05:08:12.349922+00:00",
  "reruns": 0,
  "built_with": "",
  "fixes_main": "",
- "note": "waits for #8014, which is before it: they conflict",
- "side_check_ok": "",
- "state": "waiting"
+ "note": "",
+ "side_check_ok": ""
 }
