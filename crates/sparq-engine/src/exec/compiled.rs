@@ -501,20 +501,15 @@ pub(super) fn eval_exists_inner(
     }))
 }
 
-// Num::neg promotes an overflowing integer or decimal to double. Decline
-// these images before the tie recheck can negate the original digits. Nearby
-// values sharing an image also take the typed path, which knows their tier.
-// A scaled decimal with an i128::MIN mantissa already misses the cache.
+// Num::neg promotes a number beyond i128 to double. Decline this image before the tie
+// recheck can negate the original digits. Nearby values sharing it also take the typed path.
+// A scaled decimal with an i128::MIN mantissa already misses the cache. Canonical answers,
+// whose integers end at i64, don't take these shortcuts.
 fn cached_negation(value: f64) -> Option<f64> {
-    (value != i64::MIN as f64 && value != i128::MIN as f64).then_some(-value)
+    (value != i128::MIN as f64).then_some(-value)
 }
 
-// The arithmetic shortcut widens integers to Dec, losing the distinction
-// between i64::MIN (negation overflows) and the same decimal (it fits).
 fn decimal_negation(d: Dec) -> Option<Dec> {
-    if d.scale == 0 && d.mant == i128::from(i64::MIN) {
-        return None;
-    }
     Some(Dec { mant: d.mant.checked_neg()?, scale: d.scale })
 }
 
@@ -995,7 +990,7 @@ pub(super) fn relational_value(x: &Value, y: &Value, arith: bool, f: impl Fn(Ord
             return Value::Bool(false);
         }
     }
-    match value_compare_strict(x, y) {
+    match value_compare_strict(x, y).or_else(|| binary_cmp(x, y)) {
         Some(o) => Value::Bool(f(o)),
         None if arith && as_numeric(x).is_some() && as_numeric(y).is_some() => Value::Bool(false),
         None => Value::Error,
@@ -1068,10 +1063,14 @@ pub(super) enum LitKind<'a> {
     DateTime(Option<ExactTimeline<'a>>),
     /// xsd:date on the timeline (midnight); `None` = ill-formed.
     Date(Option<ExactTimeline<'a>>),
-    /// Another XSD datatype (time, duration, gYear, …): (datatype IRI, lexical).
+    /// xsd:time, a duration, or a Gregorian datatype such as xsd:gYear; `None` = ill-formed.
+    OtherTime(Option<OtherTime<'a>>),
+    /// xsd:hexBinary or xsd:base64Binary; `None` = ill-formed.
+    Binary(Option<Binary<'a>>),
+    /// Another XSD datatype (anyURI, token, …): (datatype IRI, lexical).
     OtherXsd(&'a str, &'a str),
-    /// Language-tagged: (lowercased tag, value).
-    Lang(String, &'a str),
+    /// Language-tagged: (lowercased tag, base direction, value).
+    Lang(String, Option<oxrdf::BaseDirection>, &'a str),
     /// A literal of a NON-XSD (unknown) datatype: open-world, never decidable.
     Unknown,
     NotLiteral,
@@ -1086,7 +1085,7 @@ pub(super) fn lit_kind(v: &Value) -> LitKind<'_> {
                 if l.direction().is_some() && budget::canonical_answers() {
                     return LitKind::Unknown;
                 }
-                return LitKind::Lang(tag.to_ascii_lowercase(), l.value());
+                return LitKind::Lang(tag.to_ascii_lowercase(), l.direction(), l.value());
             }
             let dt = l.datatype();
             if is_numeric_dt(l) {
@@ -1100,7 +1099,13 @@ pub(super) fn lit_kind(v: &Value) -> LitKind<'_> {
             } else if dt == xsd::DATE {
                 LitKind::Date(temporal_of_lit(l).map(|value| value.timeline))
             } else if dt.as_str().starts_with("http://www.w3.org/2001/XMLSchema#") && !budget::canonical_answers() {
-                LitKind::OtherXsd(dt.as_str(), l.value())
+                if OtherTime::covers(dt.as_str()) {
+                    LitKind::OtherTime(OtherTime::of_lit(l.value(), dt.as_str()))
+                } else if Binary::covers(dt.as_str()) {
+                    LitKind::Binary(Binary::of_lit(l.value(), dt.as_str()))
+                } else {
+                    LitKind::OtherXsd(dt.as_str(), l.value())
+                }
             } else {
                 LitKind::Unknown
             }
@@ -1154,14 +1159,14 @@ pub(super) fn values_equal(x: &Value, y: &Value) -> Option<bool> {
             return Some(!term_is_nan_literal(p));
         }
         // RDF 1.2 triple terms compare componentwise, with VALUE equality on the
-        // objects (`<<(:a :b 01)>> = <<(:a :b 1)>>` is true, errors propagate).
+        // objects (`<<(:a :b 01)>> = <<(:a :b 1)>>` is true). An undecided component is
+        // an error even when another component differs.
         if let (Term::Triple(a), Term::Triple(b)) = (p, q) {
             let same = a.subject == b.subject && a.predicate == b.predicate;
-            if !same && !budget::canonical_answers() {
-                return Some(false);
+            // Within a triple term `NaN` is the same value as itself (`sameValue` in SPARQL 1.2).
+            if !budget::canonical_answers() && term_is_nan_literal(&a.object) && term_is_nan_literal(&b.object) {
+                return Some(same);
             }
-            // Under the canonical rules an undecided component is an error even
-            // when another component differs.
             return values_equal(&Value::Term(a.object.clone()), &Value::Term(b.object.clone())).map(|o| o && same);
         }
         if !matches!(p, Term::Literal(_)) || !matches!(q, Term::Literal(_)) {
@@ -1189,9 +1194,12 @@ pub(super) fn values_equal(x: &Value, y: &Value) -> Option<bool> {
         // An ill-formed operand (e.g. a timezone-free dateTimeStamp) is not a value: error.
         (DateTime(Some(_)), Date(Some(_))) | (Date(Some(_)), DateTime(Some(_))) => Some(false),
         // Nor is it known different from a language-tagged literal (#3902): still an error.
-        (DateTime(None) | Date(None), _) | (_, DateTime(None) | Date(None)) => None,
-        // A language-tagged literal equals only a literal with the same (ci) tag.
-        (Lang(t1, v1), Lang(t2, v2)) => Some(t1 == t2 && v1 == v2),
+        (DateTime(None) | Date(None) | OtherTime(None) | Binary(None), _)
+        | (_, DateTime(None) | Date(None) | OtherTime(None) | Binary(None)) => None,
+        (OtherTime(Some(a)), OtherTime(Some(b))) => a.equals(b),
+        (Binary(Some(a)), Binary(Some(b))) => a.compare(b).map(|o| o == Ordering::Equal),
+        // A language-tagged literal equals only a literal with the same (ci) tag and direction.
+        (Lang(t1, d1, v1), Lang(t2, d2, v2)) => Some(t1 == t2 && d1 == d2 && v1 == v2),
         (Lang(..), _) | (_, Lang(..)) => Some(false),
         (OtherXsd(d1, l1), OtherXsd(d2, l2)) if d1 == d2 => Some(l1 == l2),
         // Cross-family, unknown datatypes, unknown XSD pairings: open world -> error.
@@ -1212,10 +1220,21 @@ pub(super) fn value_compare_strict(x: &Value, y: &Value) -> Option<Ordering> {
         (DateTime(a), DateTime(b)) | (Date(a), Date(b)) => compare_time(x, y, a, b),
         // SPARQL maps no ordering operator to these kinds.
         (Lang(..), Lang(..)) | (OtherXsd(..), OtherXsd(..)) if budget::canonical_answers() => None,
-        // Same language tag: compare values (the suites' lenient extension).
-        (Lang(t1, v1), Lang(t2, v2)) if t1 == t2 => Some(v1.cmp(v2)),
-        // Same other-XSD datatype: lexical order (correct for time, gYear, …).
+        // Same language tag and direction: compare values (the suites' lenient extension).
+        (Lang(t1, d1, v1), Lang(t2, d2, v2)) if t1 == t2 && d1 == d2 => Some(v1.cmp(v2)),
+        (OtherTime(Some(a)), OtherTime(Some(b))) => a.compare(b),
+        // Same other-XSD datatype: lexical order.
         (OtherXsd(d1, l1), OtherXsd(d2, l2)) if d1 == d2 => Some(l1.cmp(l2)),
+        _ => None,
+    }
+}
+
+/// Binary values by their bytes. ORDER BY keeps the order of their text, which it needs for
+/// the ill-formed ones among them, so [`value_compare_strict`] leaves them out.
+#[cold]
+fn binary_cmp(x: &Value, y: &Value) -> Option<Ordering> {
+    match (lit_kind(x), lit_kind(y)) {
+        (LitKind::Binary(Some(a)), LitKind::Binary(Some(b))) => a.compare(b),
         _ => None,
     }
 }
@@ -1288,7 +1307,8 @@ fn check_comparison_capacity(x: &Value, y: &Value) {
 }
 
 /// The TOTAL-order verdict for a same-family temporal pair `value_compare_strict` left
-/// indeterminate (the mixed-timezone ±14h window) — `None` for every other pair, which
+/// indeterminate (the mixed-timezone ±14h window, a month against 30 days) — `None` for
+/// every other pair, which
 /// keeps the caller's own fallback. Reached ONLY from the `CompareTerm` total order, never
 /// from a relational operator. sq-2k5py
 #[cold]
@@ -1296,6 +1316,7 @@ pub(super) fn temporal_total_cmp(x: &Value, y: &Value) -> Option<Ordering> {
     match (lit_kind(x), lit_kind(y)) {
         (LitKind::DateTime(Some(a)), LitKind::DateTime(Some(b)))
         | (LitKind::Date(Some(a)), LitKind::Date(Some(b))) => Some(ExactTimeline::compare_total(a, b)),
+        (LitKind::OtherTime(Some(a)), LitKind::OtherTime(Some(b))) => Some(a.compare_total(b)),
         _ => None,
     }
 }
@@ -1342,10 +1363,18 @@ pub(super) fn or3(x: Option<bool>, y: Option<bool>) -> Value {
 pub(super) fn arith(graph: &Graph, local: &LocalVocab, b: &Bindings, row: &[Id], a: &Expression, c: &Expression, op: ArithOp) -> Result<Value, String> {
     let x = eval_expr(graph, local, b, row, a)?;
     let y = while_held(local, &x, || eval_expr(graph, local, b, row, c))?;
-    Ok(match (as_numeric(&x), as_numeric(&y)) {
-        (Some(p), Some(q)) => numeric_capacity::binop(p, q, op).map(Value::Num).unwrap_or(Value::Error),
-        _ => Value::Error,
-    })
+    binary(&x, &y, op)
+}
+
+/// The value of `+`, `-`, `*` or `/`.
+pub(super) fn binary(x: &Value, y: &Value, op: ArithOp) -> Result<Value, String> {
+    match (as_numeric(x), as_numeric(y)) {
+        (Some(p), Some(q)) => Ok(numeric_capacity::binop(p, q, op).map_or(Value::Error, Value::Num)),
+        #[cfg(feature = "sep-0002")]
+        _ => date_arithmetic::binop(x, y, op),
+        #[cfg(not(feature = "sep-0002"))]
+        _ => Ok(Value::Error),
+    }
 }
 
 /// The TYPED numeric value of an evaluated operand: a computed numeric as-is, a
@@ -1374,6 +1403,7 @@ pub(super) fn unary_plus(value: Value) -> Value {
 pub(super) fn integer_argument(v: &Value) -> Option<i128> {
     match v {
         Value::Num(Num::Int(n)) => Some(i128::from(*n)),
+        Value::Num(Num::Big(n)) => Some(*n),
         Value::Term(Term::Literal(l))
             if l.language().is_none()
                 && sparq_core::is_integer_datatype(l.datatype().as_str())
@@ -1488,6 +1518,7 @@ impl CompareTerm for Value {
             LitKind::Lang(..) => LiteralKind::Lang,
             LitKind::DateTime(Some(_)) => LiteralKind::DateTime,
             LitKind::Date(Some(_)) => LiteralKind::Date,
+            LitKind::OtherTime(Some(_)) => LiteralKind::OtherTime,
             // Ill-formed numerics/booleans/temporals, other-XSD, unknown datatypes (and the
             // unreachable non-literal case — `compare_terms` gates on the class).
             _ => LiteralKind::Other,
@@ -1571,8 +1602,8 @@ impl CompareTerm for Value {
 /// The TOTAL order for ORDER BY (and the MIN/MAX fallback): SPARQL orders
 /// unbound < blank nodes < IRIs < literals (< triple terms), then literals KIND-FIRST —
 /// a fixed `LiteralKind` rank between literal kinds (numeric < boolean < dateTime <
-/// date < string < language-tagged < other), value order only WITHIN a kind (numerics
-/// by exact value with NaN first, dateTimes by timeline, else lexically).
+/// date < string < language-tagged < other times < other), value order only WITHIN a kind (numerics
+/// by exact value with NaN first, dates, times and durations by value, else lexically).
 ///
 /// sq-vezew: the algorithm lives in `sparq_substrate::compare::compare_terms`,
 /// generic over the `CompareTerm` trait the engine implements for `Value` above — a thin
@@ -1597,11 +1628,11 @@ pub(crate) fn compare_numeric_literals(a: &Literal, b: &Literal) -> Ordering {
 /// Evaluates the second operand of a binary operator while the first one is counted: each
 /// level of a nested expression keeps one.
 #[inline]
-fn while_held(
+fn while_held<T>(
     local: &LocalVocab,
     first: &Value,
-    second: impl FnOnce() -> Result<Value, String>,
-) -> Result<Value, String> {
+    second: impl FnOnce() -> Result<T, String>,
+) -> Result<T, String> {
     let held = local.strings.scoped();
     held.add_value(first)?;
     second()
@@ -1918,6 +1949,8 @@ pub(super) fn eval_function_inner<E: Fn(usize) -> Result<Value, String>>(
         #[cfg(all(not(target_os = "zkvm"), any(not(target_arch = "wasm32"), feature = "wasm-volatile-builtins")))]
         F::StrUuid => rand_unit::uuid_v4().map_or(Value::Error, simple),
         // xsd:dateTime accessors — parse the lexical form and return the numeric component.
+        #[cfg(feature = "sep-0002")]
+        F::Adjust if !budget::canonical_answers() => date_functions::adjust(&ev(0)?, &ev(1)?)?,
         F::Year => datetime_field(&ev(0)?, 0),
         F::Month => datetime_field(&ev(0)?, 1),
         F::Day => datetime_field(&ev(0)?, 2),
@@ -1953,6 +1986,14 @@ pub(super) fn eval_function_inner<E: Fn(usize) -> Result<Value, String>>(
             }
             match regex_cache::get(&pat, &flags, written_pattern) {
                 Some(re) => {
+                    let rep = if flags.contains('q') {
+                        Cow::Owned(rep.replace('$', "$$"))
+                    } else {
+                        match sparq_substrate::xpath_regex::replacement(&rep, re.captures_len() - 1) {
+                            Some(rep) => rep,
+                            None => return Ok(Value::Error),
+                        }
+                    };
                     let replaced = computed_strings::replace_all(&local.strings, &re, &text, &rep)?;
                     lit_with_lang(replaced, lang.as_deref())
                 }
@@ -2456,7 +2497,7 @@ fn stored_number(graph: &Graph, row: &[Id], e: &CompiledExpr) -> Option<Option<N
                             }));
                         }
                     }
-                    Num::of_parts(value, datatype)
+                    numeric_capacity::stored(value, datatype)
                 }
                 dict::TermParts::Triple(_) => return None,
                 _ => None,
@@ -2483,6 +2524,45 @@ fn number_compiled(
     Ok(as_numeric(&eval_compiled(graph, local, b, row, e)?))
 }
 
+/// An operand of an operator that also takes times. A number leaves `other` empty, and so does
+/// a stored term that is neither.
+#[cfg(feature = "sep-0002")]
+fn number_or_time(
+    graph: &Graph,
+    local: &LocalVocab,
+    b: &Bindings,
+    row: &[Id],
+    e: &CompiledExpr,
+    other: &mut Option<Value>,
+) -> Result<Option<Num>, String> {
+    #[cfg(not(target_arch = "wasm32"))]
+    if let Some(number) = stored_number(graph, row, e) {
+        if number.is_some() || !stored_time(graph, row, e) {
+            return Ok(number);
+        }
+    }
+    let value = eval_compiled(graph, local, b, row, e)?;
+    let number = as_numeric(&value);
+    if number.is_none() {
+        *other = Some(value);
+    }
+    Ok(number)
+}
+
+/// Whether a stored term or a constant that is no number has a datatype of times.
+#[cfg(all(feature = "sep-0002", not(target_arch = "wasm32")))]
+#[cold]
+fn stored_time(graph: &Graph, row: &[Id], e: &CompiledExpr) -> bool {
+    match e {
+        CompiledExpr::Literal(l, _) => date_arithmetic::covers(l.datatype().as_str()),
+        CompiledExpr::Captured(term) => captured_literal(term).is_some_and(|l| date_arithmetic::covers(l.datatype().as_str())),
+        _ => stored_operand(row, e).is_some_and(|id| match graph.dict().term_parts(id) {
+            dict::TermParts::Lit { datatype, lang: None, .. } => date_arithmetic::covers(datatype),
+            _ => false,
+        }),
+    }
+}
+
 /// For casts, only inline integers justify a shortcut. Check the ID before looking up
 /// the cast name, which the general evaluator will also do.
 #[cfg(not(target_arch = "wasm32"))]
@@ -2507,15 +2587,29 @@ pub(super) fn arith_compiled(
 ) -> Result<Value, String> {
     // Under capacity limits, evaluate both operands before converting either.
     // A failure on the right must precede a conversion failure on the left.
-    let (x, y) = if budget::evaluation_capacity_active() {
+    if budget::evaluation_capacity_active() {
         let x = eval_compiled(graph, local, b, row, a)?;
         let y = while_held(local, &x, || eval_compiled(graph, local, b, row, c))?;
-        (as_numeric(&x), as_numeric(&y))
-    } else {
-        (number_compiled(graph, local, b, row, a)?, number_compiled(graph, local, b, row, c)?)
-    };
-    Ok(match (x, y) {
-        (Some(p), Some(q)) => numeric_capacity::binop(p, q, op).map(Value::Num).unwrap_or(Value::Error),
+        return binary(&x, &y, op);
+    }
+    #[cfg(feature = "sep-0002")]
+    {
+        let (mut left, mut right) = (None, None);
+        let x = number_or_time(graph, local, b, row, a, &mut left)?;
+        let mut second = || number_or_time(graph, local, b, row, c, &mut right);
+        let y = match &left {
+            None => second()?,
+            Some(value) => while_held(local, value, second)?,
+        };
+        let value = |number: Option<Num>, other| number.map(Value::Num).or(other).unwrap_or(Value::Error);
+        match (x, y) {
+            (Some(p), Some(q)) => Ok(numeric_capacity::binop(p, q, op).map_or(Value::Error, Value::Num)),
+            _ => date_arithmetic::binop(&value(x, left), &value(y, right), op),
+        }
+    }
+    #[cfg(not(feature = "sep-0002"))]
+    Ok(match (number_compiled(graph, local, b, row, a)?, number_compiled(graph, local, b, row, c)?) {
+        (Some(p), Some(q)) => numeric_capacity::binop(p, q, op).map_or(Value::Error, Value::Num),
         _ => Value::Error,
     })
 }
@@ -2705,7 +2799,7 @@ pub(super) fn plain_min1(f: f64) -> String {
 /// [`plain_min1`] with the shortest digits that identify the `f32`.
 fn plain_min1_f32(f: f32) -> String {
     if f.fract() == 0.0 && f.abs() < 1e15 {
-        format!("{f:.1}")
+        format!("{f}.0")
     } else {
         format!("{f}")
     }
@@ -2804,6 +2898,9 @@ pub(super) enum XsdCast {
     Decimal,
     Float,
     Double,
+    /// `xsd:time` or a datatype for durations.
+    #[cfg(feature = "sep-0002")]
+    Sep0002(oxrdf::NamedNodeRef<'static>),
 }
 
 impl XsdCast {
@@ -2819,6 +2916,10 @@ impl XsdCast {
             xsd::DECIMAL => Self::Decimal,
             xsd::FLOAT => Self::Float,
             xsd::DOUBLE => Self::Double,
+            #[cfg(feature = "sep-0002")]
+            _ if !budget::canonical_answers() => {
+                Self::Sep0002(date_functions::CASTS.into_iter().find(|target| *target == iri)?)
+            }
             _ => return None,
         })
     }
@@ -2846,19 +2947,19 @@ fn eval_cast(iri: oxrdf::NamedNodeRef<'_>, v: &Value) -> Option<Value> {
     if target == XsdCast::String {
         // STR semantics with VALUE canonicalisation for typed sources: booleans print
         // true/false, decimals trim trailing zeros ("0.0" -> "0"), float/double print
-        // plain when integral ("0E1" -> "0") — everything else keeps its lexical.
+        // plain digits unless they are large or small ("0E1" -> "0", "1e6" -> "1.0E6") —
+        // everything else keeps its lexical.
         if let Some(b) = as_bool_val(v) {
             return Some(typed(b.to_string(), xsd::STRING));
         }
         if let Some(n) = src_num() {
             let s = match n {
-                Num::Int(i) => i.to_string(),
                 Num::Dec(d) => dec_trim(d),
-                // plain shortest decimal form, never scientific ("0E1" -> "0",
-                // "1.25"^^xsd:float -> "1.25")
-                Num::Float(f) if f.is_finite() => format!("{f}"),
-                Num::Double(f) if f.is_finite() => format!("{f}"),
-                other => other.lexical(),
+                // XPath F&O §19.1.2.2: plain digits if 0.000001 <= |x| < 1000000 or zero,
+                // else the canonical form.
+                Num::Float(f) if f == 0.0 || (1e-6..1e6).contains(&f.abs()) => format!("{f}"),
+                Num::Double(f) if f == 0.0 || (1e-6..1e6).contains(&f.abs()) => format!("{f}"),
+                other => other.canonical_lexical(),
             };
             return Some(typed(s, xsd::STRING));
         }
@@ -2880,6 +2981,10 @@ fn eval_cast(iri: oxrdf::NamedNodeRef<'_>, v: &Value) -> Option<Value> {
             _ => Value::Error,
         });
     }
+    #[cfg(feature = "sep-0002")]
+    if let XsdCast::Sep0002(datatype) = target {
+        return Some(date_functions::cast(datatype, v, src_str()));
+    }
     if target == XsdCast::DateTime {
         return Some(match v {
             Value::Term(Term::Literal(l))
@@ -2887,6 +2992,14 @@ fn eval_cast(iri: oxrdf::NamedNodeRef<'_>, v: &Value) -> Option<Value> {
                     && temporal_of_lit(l).is_some() =>
             {
                 typed(l.value().to_string(), xsd::DATE_TIME)
+            }
+            // XPath F&O §19.1.6: a date becomes its midnight, in its timezone.
+            Value::Term(Term::Literal(l)) if l.datatype() == xsd::DATE && temporal_of_lit(l).is_some() => {
+                // `Z` or `+hh:mm`; the date itself has no colon.
+                let date = l.value();
+                let end = if date.ends_with('Z') { 1 } else if date.contains(':') { 6 } else { 0 };
+                let (date, tz) = date.split_at(date.len() - end);
+                typed(format!("{date}T00:00:00{tz}"), xsd::DATE_TIME)
             }
             _ => match src_str() {
                 Some(s) if parse_datetime(&s).is_some() => typed(s, xsd::DATE_TIME),
@@ -2916,37 +3029,32 @@ fn eval_cast(iri: oxrdf::NamedNodeRef<'_>, v: &Value) -> Option<Value> {
     }
     if target == XsdCast::Integer {
         // Truncate toward zero; strings must be valid xsd:integer lexicals.
+        let integer = |i: Option<i128>| numeric_capacity::integer(i).map_or(Value::Error, Value::Num);
         if let Some(b) = as_bool_val(v) {
             return Some(Value::Num(Num::Int(b as i64)));
         }
         if let Some(n) = src_num() {
             return Some(match n {
-                Num::Int(i) => Value::Num(Num::Int(i)),
-                Num::Dec(d) => {
-                    // An unrepresentable power means |value| < 1, so
-                    // truncation is zero. Reject an out-of-range integer instead
-                    // of wrapping its i128 mantissa through an `as i64` cast.
-                    let integer = 10i128.checked_pow(d.scale).map_or(0, |p| d.mant / p);
-                    numeric_capacity::representable(true, i64::try_from(integer).ok())
-                        .map(|i| Value::Num(Num::Int(i))).unwrap_or(Value::Error)
-                },
+                Num::Int(_) | Num::Big(_) => integer(n.to_dec().map(|d| d.mant)),
+                // An unrepresentable power means |value| < 1, so truncation is zero.
+                Num::Dec(d) => integer(Some(10i128.checked_pow(d.scale).map_or(0, |p| d.mant / p))),
                 Num::Float(_) | Num::Double(_) => {
                     let f = n.f64();
-                    // i64::MAX rounds up to 2^63 in f64: use an exclusive
-                    // positive bound and inclusive negative bound.
-                    let lower = i64::MIN as f64;
-                    if (lower..-lower).contains(&f) {
-                        Value::Num(Num::Int(f.trunc() as i64))
+                    // i128::MAX rounds up to 2^127 in f64: use an exclusive positive bound
+                    // and an inclusive negative bound.
+                    let lower = i128::MIN as f64;
+                    if f.is_finite() {
+                        integer((lower..-lower).contains(&f).then_some(f as i128))
                     } else {
-                        let _ = numeric_capacity::representable::<()>(f.is_finite(), None);
                         Value::Error
                     }
                 }
             });
         }
-        return Some(src_str().and_then(|s| numeric_capacity::representable(
-            sparq_core::numeric_literal_valid(&s, xsd::INTEGER.as_str()), s.parse::<i64>().ok()))
-            .map(|i| Value::Num(Num::Int(i))).unwrap_or(Value::Error));
+        return Some(match src_str() {
+            Some(s) if sparq_core::numeric_literal_valid(&s, xsd::INTEGER.as_str()) => integer(s.parse().ok()),
+            _ => Value::Error,
+        });
     }
     if target == XsdCast::Decimal {
         if let Some(b) = as_bool_val(v) {
@@ -2956,7 +3064,7 @@ fn eval_cast(iri: oxrdf::NamedNodeRef<'_>, v: &Value) -> Option<Value> {
             return Some(match n {
                 // integer -> N.0 (zero prints bare, per the reference results)
                 Num::Int(0) => typed("0".to_string(), xsd::DECIMAL),
-                Num::Int(i) => typed(format!("{i}.0"), xsd::DECIMAL),
+                Num::Int(_) | Num::Big(_) => typed(format!("{}.0", n.lexical()), xsd::DECIMAL),
                 // decimal -> decimal keeps its lexical
                 Num::Dec(d) => typed(d.lexical(), xsd::DECIMAL),
                 Num::Float(_) | Num::Double(_) => {
@@ -2988,7 +3096,7 @@ fn eval_cast(iri: oxrdf::NamedNodeRef<'_>, v: &Value) -> Option<Value> {
         return Some(match n {
             // integer -> N.0 (zero prints bare)
             Num::Int(0) => typed("0".to_string(), dt),
-            Num::Int(i) => typed(format!("{i}.0"), dt),
+            Num::Int(_) | Num::Big(_) => typed(format!("{}.0", n.lexical()), dt),
             // decimal -> keeps its lexical
             Num::Dec(d) => typed(d.lexical(), dt),
             // float/double -> plain decimal form with >= 1 fraction digit. Round to the target
@@ -3229,6 +3337,12 @@ pub(super) fn datetime_arg_tz(v: &Value) -> Option<String> {
         {
             l
         }
+        #[cfg(feature = "sep-0002")]
+        _ => {
+            let date = date_functions::as_datetime(v, xsd::DATE);
+            return datetime_arg_tz(&date.or_else(|| date_functions::as_datetime(v, xsd::TIME))?);
+        }
+        #[cfg(not(feature = "sep-0002"))]
         _ => return None,
     };
     temporal_of_lit(l)?; // Shared datatype validation includes dateTimeStamp's required timezone.
@@ -3271,9 +3385,10 @@ pub(super) fn tz_to_duration(tz: &str) -> Option<String> {
 }
 
 
-/// Build a regex honouring the SPARQL flag string (`i` case-insensitive, `s` dot-all, `m`
-/// multi-line, `x` extended/ignore-whitespace, `q` literal-pattern mode per XPath F&O —
-/// every pattern character is matched literally, combinable with `i`).
+/// Build a regex from an XPath pattern (see [`sparq_substrate::xpath_regex`]), honouring the
+/// SPARQL flag string (`i` case-insensitive, `s` dot-all, `m` multi-line, `x` without the white
+/// space of the pattern, `q` literal-pattern mode per XPath F&O — every pattern character is
+/// matched literally, combinable with `i`).
 /// `size_limit` bounds the compiled program.
 /// Fails on an invalid pattern or an unknown flag (→ type error), and with `true` when only
 /// the size limit was exceeded.
@@ -3284,7 +3399,11 @@ pub(super) fn build_regex(pattern: &str, flags: &str, size_limit: usize) -> Resu
         return Err(false);
     }
     let literal = flags.contains('q');
-    let pattern = if literal { Cow::Owned(regex::escape(pattern)) } else { Cow::Borrowed(pattern) };
+    let pattern = if literal {
+        Cow::Owned(regex::escape(pattern))
+    } else {
+        sparq_substrate::xpath_regex::pattern(pattern, flags).map_err(|_| false)?
+    };
     let mut builder = regex::RegexBuilder::new(&pattern);
     builder
         .size_limit(size_limit)
@@ -3293,7 +3412,6 @@ pub(super) fn build_regex(pattern: &str, flags: &str, size_limit: usize) -> Resu
         // XPath, only `i` keeps its effect alongside `q`).
         .dot_matches_new_line(!literal && flags.contains('s'))
         .multi_line(!literal && flags.contains('m'))
-        .ignore_whitespace(!literal && flags.contains('x'))
         .build()
         .map_err(|e| matches!(e, regex::Error::CompiledTooBig(_)))
 }
@@ -3317,7 +3435,13 @@ pub(super) fn datetime_field(v: &Value, idx: usize) -> Value {
                 }
                 l.value()
             },
-        _ => return Value::Error,
+        _ => {
+            #[cfg(feature = "sep-0002")]
+            if let Some(v) = date_functions::as_datetime(v, if idx < 3 { xsd::DATE } else { xsd::TIME }) {
+                return datetime_field(&v, idx);
+            }
+            return Value::Error;
+        }
     };
     let fields = match parse_datetime(s) {
         Some(f) => f,

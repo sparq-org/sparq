@@ -193,7 +193,7 @@ sparq-core = { path = "../sparq-core", version = "0.2.0", features = ["mmap"] }
 # witnesses run in the `sparq-engine (algebra-rewrite)` feature-matrix leg, and
 # `tests/cli_contract.rs::algebra_rewrite_*` is the compile-time + behavioral tripwire
 # that this dep line keeps the pass lit.
-sparq-engine = { path = "../sparq-engine", version = "0.2.0", features = ["dp-planner", "algebra-rewrite"] }
+sparq-engine = { path = "../sparq-engine", version = "0.2.0", features = ["dp-planner", "algebra-rewrite", "sep-0002"] }
 # `remote-contexts` only. The ureq settings mirror sparq-engine-service's own.
 sparq-engine-service = { path = "../sparq-engine-service", version = "0.2.0", features = ["service"], optional = true }
 ureq = { version = "3", default-features = false, features = ["rustls", "platform-verifier"], optional = true }

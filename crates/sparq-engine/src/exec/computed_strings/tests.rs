@@ -102,7 +102,7 @@ fn replace_is_refused_just_above_the_bound() {
     let x = "x".repeat(40);
     at_the_bound(&format!("REPLACE('{x}', 'x', '{x}')"), 1600);
     at_the_bound(&format!("REPLACE('a{x}b', 'x', '{x}')"), 1602);
-    at_the_bound(&format!("REPLACE('{x}', '(x+)', '$1-$1$$${{1}}')"), 122);
+    at_the_bound(&format!("REPLACE('{x}', '(x+)', '$1-$1\\\\$$1')"), 122);
     at_the_bound(&format!("REPLACE('{x}', 'y|$', '{x}{x}')"), 120);
 }
 

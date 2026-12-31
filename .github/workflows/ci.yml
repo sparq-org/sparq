@@ -1207,6 +1207,10 @@ jobs:
         run: |
           cargo test --profile release-fast -p sparq-conformance \
             --test rdf_line_syntax_ratchet --test parser_differential -- --nocapture
+      - name: Functions, operators and casts against the W3C XPath tests
+        run: |
+          ./scripts/fetch-xpath-tests.sh
+          cargo test --profile release-fast -p sparq-conformance --test xpath_suite -- --nocapture
       - name: RDF 1.2 syntax, eval and canonical-form ratchets
         run: |
           python3 scripts/tests/test_earl_report_runner.py

@@ -582,6 +582,39 @@ fn pattern_xpath_name_class_complements_and_in_class() {
     assert_eq!(flagged_values(&r), vec!["\"x\"".to_string()]);
 }
 
+/// `sh:pattern` reads a pattern as `REGEX` does: `-[…]` takes characters away, `\\s` is not a
+/// no-break space, and the flag `x` keeps the white space inside a class.
+#[test]
+fn pattern_is_an_xpath_regular_expression() {
+    for (pattern, flags, values, flagged) in [
+        ("^[A-Z-[OI]]+$", "", "\"AB\" , \"AO\"", "\"AO\""),
+        ("^[A-Z-[OI]]+$", "i", "\"ab\" , \"ao\"", "\"ao\""),
+        ("^a\\\\sb$", "", "\"a b\" , \"a\u{A0}b\"", "\"a\u{A0}b\""),
+        ("^ a [ ] b $", "x", "\"a b\" , \"ab\"", "\"ab\""),
+    ] {
+        let shapes = format!(
+            r#"ex:S a sh:NodeShape ; sh:targetNode ex:n ;
+                 sh:property [ sh:path ex:code ; sh:pattern "{pattern}" ; sh:flags "{flags}" ] ."#
+        );
+        let r = run(&format!("ex:n ex:code {values} ."), &shapes);
+        assert!(r.diagnostics.is_empty(), "{pattern}: {:?}", r.diagnostics);
+        assert_eq!(flagged_values(&r), vec![flagged.to_string()], "{pattern}");
+    }
+}
+
+/// A pattern that XPath refuses is skipped with a diagnostic, like one that doesn't compile.
+#[test]
+fn pattern_that_xpath_refuses_is_skipped_with_a_diagnostic() {
+    let r = run(
+        r#"ex:n ex:code "a" ."#,
+        r#"ex:S a sh:NodeShape ; sh:targetNode ex:n ;
+             sh:property [ sh:path ex:code ; sh:pattern "[x[y]]" ] ."#,
+    );
+    assert!(r.conforms, "{}", r.to_text());
+    assert_eq!(r.diagnostics.len(), 1);
+    assert!(r.diagnostics[0].message.contains("need a backslash"), "{}", r.diagnostics[0].message);
+}
+
 // ---- sh:languageIn / sh:uniqueLang ----
 
 #[test]

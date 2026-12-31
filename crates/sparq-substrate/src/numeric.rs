@@ -439,13 +439,16 @@ pub enum RoundMode {
 /// A COMPUTED numeric value carrying its XSD type, implementing the SPARQL/XPath
 /// operand-type-promotion tower: integer < decimal < float < double. Arithmetic
 /// promotes both operands to the greater type; integer and decimal arithmetic is
-/// EXACT (i64 / fixed-point [`Dec`]), falling back to double only on overflow.
+/// EXACT (`i128` / fixed-point [`Dec`]), falling back to double only on overflow.
 /// Serialisation (see [`Num::lexical`]) is the XSD canonical form of the type.
 #[derive(Clone, Copy, Debug)]
 pub enum Num {
     /// `xsd:integer` (and its sub-types) within `i64`.
     Int(i64),
-    /// `xsd:decimal`, or an `xsd:integer` beyond `i64`, as an exact fixed-point [`Dec`].
+    /// `xsd:integer` beyond `i64`. Build it with [`Num::integer`], which keeps a smaller value
+    /// in [`Num::Int`].
+    Big(i128),
+    /// `xsd:decimal` as an exact fixed-point [`Dec`].
     Dec(Dec),
     /// `xsd:float` (single precision).
     Float(f32),
@@ -454,12 +457,18 @@ pub enum Num {
 }
 
 impl Num {
-    /// Promotion rank in the XPath numeric tower (`Int` < `Dec` < `Float` < `Double`). A
+    /// An `xsd:integer` in the smallest variant that holds it.
+    #[inline]
+    pub fn integer(i: i128) -> Num {
+        i64::try_from(i).map_or(Num::Big(i), Num::Int)
+    }
+
+    /// Promotion rank in the XPath numeric tower (integer < `Dec` < `Float` < `Double`). A
     /// binary numeric op promotes both operands to the higher rank.
     #[inline]
     pub fn rank(self) -> u8 {
         match self {
-            Num::Int(_) => 0,
+            Num::Int(_) | Num::Big(_) => 0,
             Num::Dec(_) => 1,
             Num::Float(_) => 2,
             Num::Double(_) => 3,
@@ -472,6 +481,7 @@ impl Num {
     pub fn f64(self) -> f64 {
         match self {
             Num::Int(i) => i as f64,
+            Num::Big(i) => i as f64,
             Num::Dec(d) => d.f64(),
             Num::Float(f) => f as f64,
             Num::Double(d) => d,
@@ -497,18 +507,20 @@ impl Num {
     pub fn f32(self) -> f32 {
         match self {
             Num::Int(i) => i as f32,
+            Num::Big(i) => i as f32,
             Num::Dec(d) => d.f32(),
             Num::Float(f) => f,
             Num::Double(d) => d as f32,
         }
     }
 
-    /// As an exact [`Dec`] for the exact tiers (`Int` / `Dec`); `None` for `Float` /
+    /// As an exact [`Dec`] for the exact tiers (integers and `Dec`); `None` for `Float` /
     /// `Double` (which are not exactly representable as a fixed-point decimal).
     #[inline]
     pub fn to_dec(self) -> Option<Dec> {
         match self {
             Num::Int(i) => Some(Dec { mant: i as i128, scale: 0 }),
+            Num::Big(i) => Some(Dec { mant: i, scale: 0 }),
             Num::Dec(d) => Some(d),
             _ => None,
         }
@@ -644,17 +656,27 @@ impl Num {
             };
         }
         if rank == 0 {
-            // integer op integer -> integer (i64; on overflow fall back to double).
-            let (x, y) = (match self { Num::Int(i) => i, _ => unreachable!() }, match o { Num::Int(i) => i, _ => unreachable!() });
+            // integer op integer -> integer. Two `i64` rarely leave `i64`.
+            if let (Num::Int(x), Num::Int(y)) = (self, o) {
+                let r = match op {
+                    ArithOp::Add => x.checked_add(y),
+                    ArithOp::Sub => x.checked_sub(y),
+                    ArithOp::Mul => x.checked_mul(y),
+                    ArithOp::Div => unreachable!(),
+                };
+                if let Some(i) = r {
+                    return Some(Num::Int(i));
+                }
+            }
             let r = match op {
-                ArithOp::Add => x.checked_add(y),
-                ArithOp::Sub => x.checked_sub(y),
-                ArithOp::Mul => x.checked_mul(y),
+                ArithOp::Add => a.mant.checked_add(b.mant),
+                ArithOp::Sub => a.mant.checked_sub(b.mant),
+                ArithOp::Mul => a.mant.checked_mul(b.mant),
                 ArithOp::Div => unreachable!(),
             };
             return Some(match r {
-                Some(i) => Num::Int(i),
-                None => Num::Double(apply_f64(x as f64, y as f64, op)),
+                Some(i) => Num::integer(i),
+                None => Num::Double(apply_f64(self.f64(), o.f64(), op)),
             });
         }
         let r = match op {
@@ -669,6 +691,26 @@ impl Num {
         })
     }
 
+    /// This number for arithmetic whose integers end at `i64`: a larger `xsd:integer` counts as a
+    /// decimal there. Proofs of query answers calculate like this.
+    #[inline]
+    pub fn narrow(self) -> Num {
+        match self {
+            Num::Big(mant) => Num::Dec(Dec { mant, scale: 0 }),
+            n => n,
+        }
+    }
+
+    /// [`Num::binop`] for the arithmetic of [`Num::narrow`]: two integers whose result leaves
+    /// `i64` give a double.
+    pub fn narrow_binop(self, o: Num, op: ArithOp) -> Option<Num> {
+        let (a, b) = (self.narrow(), o.narrow());
+        match a.binop(b, op) {
+            Some(Num::Big(_)) => Some(Num::Double(apply_f64(a.f64(), b.f64(), op))),
+            result => result,
+        }
+    }
+
     /// Unary negation, preserving the datatype (overflow falls back to double).
     // Deliberately NOT `Neg::neg`: SPARQL unary minus promotes to `Double` on `i64`/`Dec`
     // overflow (it never panics/wraps), so the typed result differs from a plain `Neg`. Kept
@@ -677,7 +719,8 @@ impl Num {
     #[inline]
     pub fn neg(self) -> Num {
         match self {
-            Num::Int(i) => i.checked_neg().map(Num::Int).unwrap_or(Num::Double(-(i as f64))),
+            Num::Int(i) => i.checked_neg().map_or(Num::Big(-i128::from(i)), Num::Int),
+            Num::Big(i) => i.checked_neg().map_or(Num::Double(-(i as f64)), Num::integer),
             Num::Dec(d) => d.mant.checked_neg().map(|m| Num::Dec(Dec { mant: m, scale: d.scale })).unwrap_or(Num::Double(-d.f64())),
             Num::Float(f) => Num::Float(-f),
             Num::Double(d) => Num::Double(-d),
@@ -688,7 +731,8 @@ impl Num {
     #[inline]
     pub fn abs(self) -> Num {
         match self {
-            Num::Int(i) => i.checked_abs().map(Num::Int).unwrap_or(Num::Double((i as f64).abs())),
+            Num::Int(i) => i.checked_abs().map_or(Num::Big(i128::from(i).abs()), Num::Int),
+            Num::Big(i) => i.checked_abs().map_or(Num::Double((i as f64).abs()), Num::Big),
             Num::Dec(d) => d.mant.checked_abs().map(|m| Num::Dec(Dec { mant: m, scale: d.scale })).unwrap_or(Num::Double(d.f64().abs())),
             Num::Float(f) => Num::Float(f.abs()),
             Num::Double(d) => Num::Double(d.abs()),
@@ -699,7 +743,7 @@ impl Num {
     #[inline]
     pub fn ceil(self) -> Num {
         match self {
-            Num::Int(_) => self,
+            Num::Int(_) | Num::Big(_) => self,
             Num::Dec(d) => Num::Dec(d.round_to_int(RoundMode::Ceil)),
             Num::Float(f) => Num::Float(f.ceil()),
             Num::Double(d) => Num::Double(d.ceil()),
@@ -710,7 +754,7 @@ impl Num {
     #[inline]
     pub fn floor(self) -> Num {
         match self {
-            Num::Int(_) => self,
+            Num::Int(_) | Num::Big(_) => self,
             Num::Dec(d) => Num::Dec(d.round_to_int(RoundMode::Floor)),
             Num::Float(f) => Num::Float(f.floor()),
             Num::Double(d) => Num::Double(d.floor()),
@@ -726,7 +770,7 @@ impl Num {
     #[inline]
     pub fn round(self) -> Num {
         match self {
-            Num::Int(_) => self,
+            Num::Int(_) | Num::Big(_) => self,
             Num::Dec(d) => Num::Dec(d.round_to_int(RoundMode::HalfUp)),
             // f32 promotes to f64 losslessly and the integral result is exact in f32,
             // so the shared f64 helper yields the correct f32 round.
@@ -740,7 +784,7 @@ impl Num {
     pub fn datatype(self) -> oxrdf::NamedNodeRef<'static> {
         use oxrdf::vocab::xsd;
         match self {
-            Num::Int(_) => xsd::INTEGER,
+            Num::Int(_) | Num::Big(_) => xsd::INTEGER,
             Num::Dec(_) => xsd::DECIMAL,
             Num::Float(_) => xsd::FLOAT,
             Num::Double(_) => xsd::DOUBLE,
@@ -754,6 +798,7 @@ impl Num {
     pub fn lexical(self) -> String {
         match self {
             Num::Int(i) => i.to_string(),
+            Num::Big(i) => i.to_string(),
             Num::Dec(d) => d.lexical(),
             // f32 must be formatted as f32 (shortest round-trip); via f64 it would
             // grow spurious digits ("2.0000000298023224E-1" for 0.2f32).
@@ -786,7 +831,7 @@ impl Num {
     /// generated by different engines.
     pub fn canonical_lexical(self) -> String {
         match self {
-            Num::Int(_) | Num::Dec(_) => self.lexical(),
+            Num::Int(_) | Num::Big(_) | Num::Dec(_) => self.lexical(),
             Num::Float(f) => {
                 if f.is_nan() || f.is_infinite() {
                     self.lexical()
@@ -827,6 +872,7 @@ impl Num {
     pub fn is_zero(self) -> bool {
         match self {
             Num::Int(i) => i == 0,
+            Num::Big(i) => i == 0,
             Num::Dec(d) => d.mant == 0,
             Num::Float(f) => f == 0.0,
             Num::Double(d) => d == 0.0,
@@ -873,10 +919,7 @@ impl Num {
             if let Ok(i) = v.parse::<i64>() {
                 return Some(Num::Int(i));
             }
-            return match Dec::parse(v) {
-                Some(d) if d.scale == 0 => Some(Num::Dec(d)),
-                _ => None,
-            };
+            return v.parse().ok().map(Num::integer);
         }
         if datatype == xsd::DECIMAL.as_str() {
             return Dec::parse_lexical(v).map(Num::Dec);
@@ -1072,12 +1115,53 @@ mod tests {
     }
 
     #[test]
-    fn big_integer_beyond_i64_classifies_to_exact_dec() {
-        // 2^63 overflows i64 but fits an i128 mantissa with scale 0 — kept EXACT, not f64.
-        let big = "9223372036854775808"; // i64::MAX + 1
-        let n = as_numeric(&typed(big, xsd::INTEGER)).expect("a large integer is exact in Dec");
-        assert_eq!(n.to_dec(), Some(Dec { mant: 9_223_372_036_854_775_808i128, scale: 0 }));
-        assert_eq!(n.rank(), 1);
+    fn integer_beyond_i64_stays_an_exact_integer() {
+        for (lexical, value) in [
+            ("9223372036854775808", 1i128 << 63),
+            ("-9223372036854775809", -(1i128 << 63) - 1),
+            ("+170141183460469231731687303715884105727", i128::MAX),
+            ("-170141183460469231731687303715884105728", i128::MIN),
+        ] {
+            let n = as_numeric(&typed(lexical, xsd::INTEGER)).expect("fits i128");
+            assert!(matches!(n, Num::Big(i) if i == value), "{lexical}: {n:?}");
+            assert_eq!(n.to_dec(), Some(Dec { mant: value, scale: 0 }));
+            assert_eq!(n.rank(), 0);
+            assert_eq!(n.datatype(), xsd::INTEGER);
+            assert_eq!(n.lexical(), value.to_string());
+            assert_eq!(n.canonical_lexical(), value.to_string());
+            assert_eq!(n.f64(), value as f64);
+            assert_eq!(n.f32(), value as f32);
+            assert!(!n.is_zero());
+            for rounded in [n.ceil(), n.floor(), n.round()] {
+                assert!(matches!(rounded, Num::Big(i) if i == value));
+            }
+        }
+        // One more than i128 holds.
+        for lexical in ["170141183460469231731687303715884105728", "-170141183460469231731687303715884105729"] {
+            assert!(as_numeric(&typed(lexical, xsd::INTEGER)).is_none(), "{lexical}");
+        }
+        // The smallest variant that holds the value.
+        assert!(matches!(Num::integer(i64::MAX.into()), Num::Int(i64::MAX)));
+        assert!(matches!(Num::integer(i64::MIN.into()), Num::Int(i64::MIN)));
+    }
+
+    #[test]
+    fn narrow_numbers_end_their_integers_at_i64() {
+        let (max, min, beyond) = (Num::Int(i64::MAX), Num::Int(i64::MIN), Num::integer(1 << 63));
+        assert!(matches!(max.narrow(), Num::Int(i64::MAX)));
+        assert!(matches!(beyond.narrow(), Num::Dec(d) if d == Dec { mant: 1 << 63, scale: 0 }));
+        assert!(matches!(Num::Double(1.5).narrow(), Num::Double(1.5)));
+        // Rounded before the operation: the exact sum rounds to 9223372036854775808.
+        let sum = |a: Num, b: Num| a.narrow_binop(b, ArithOp::Add);
+        assert!(matches!(sum(max, Num::Int(1025)), Some(Num::Double(9223372036854777856.0))));
+        assert!(matches!(max.narrow_binop(Num::Int(3), ArithOp::Mul), Some(Num::Double(d)) if d == 3.0 * 2f64.powi(63)));
+        assert!(matches!(min.narrow_binop(Num::Int(1), ArithOp::Sub), Some(Num::Double(d)) if d == -2f64.powi(63)));
+        assert!(matches!(sum(max, Num::Int(-1)), Some(Num::Int(i)) if i == i64::MAX - 1));
+        // A larger operand is a decimal, on either side.
+        for pair in [(beyond, Num::Int(1)), (Num::Int(1), beyond)] {
+            assert!(matches!(sum(pair.0, pair.1), Some(Num::Dec(d)) if d == Dec { mant: (1 << 63) + 1, scale: 0 }));
+        }
+        assert!(max.narrow_binop(Num::Int(0), ArithOp::Div).is_none());
     }
 
     #[test]
@@ -1485,15 +1569,40 @@ mod tests {
     }
 
     #[test]
-    fn num_binop_int_tier_exact_and_overflow_to_double() {
+    fn num_binop_int_tier_is_exact_up_to_i128() {
         // integer op integer stays integer and is exact.
         assert!(matches!(Num::Int(2).binop(Num::Int(3), ArithOp::Add), Some(Num::Int(5))));
         assert!(matches!(Num::Int(10).binop(Num::Int(4), ArithOp::Sub), Some(Num::Int(6))));
         assert!(matches!(Num::Int(6).binop(Num::Int(7), ArithOp::Mul), Some(Num::Int(42))));
-        // i64::MAX + 1 overflows the exact tier -> falls back to Double.
-        assert!(matches!(Num::Int(i64::MAX).binop(Num::Int(1), ArithOp::Add), Some(Num::Double(_))));
-        // i64::MAX * 2 likewise overflows -> Double.
-        assert!(matches!(Num::Int(i64::MAX).binop(Num::Int(2), ArithOp::Mul), Some(Num::Double(_))));
+        let (max, min) = (i128::from(i64::MAX), i128::from(i64::MIN));
+        let big = |a: i128, op, b: i128| match Num::integer(a).binop(Num::integer(b), op) {
+            Some(Num::Big(i)) => i,
+            other => panic!("{a} {b}: {other:?}"),
+        };
+        // Two i64 whose result leaves i64.
+        assert_eq!(big(max, ArithOp::Add, 1), max + 1);
+        assert_eq!(big(min, ArithOp::Sub, 1), min - 1);
+        assert_eq!(big(max, ArithOp::Mul, 3), max * 3);
+        // A larger operand on either side, and both.
+        assert_eq!(big(max + 1, ArithOp::Add, 7), max + 8);
+        assert_eq!(big(7, ArithOp::Sub, max + 9), -max - 2);
+        assert_eq!(big(max + 1, ArithOp::Mul, max + 1), 1 << 126);
+        // Back into i64.
+        assert!(matches!(Num::integer(max + 1).binop(Num::Int(1), ArithOp::Sub), Some(Num::Int(i64::MAX))));
+        // A quotient is a decimal, and integer with decimal too.
+        let quotient = Num::integer(max + 1).binop(Num::Int(4), ArithOp::Div).unwrap();
+        assert_eq!((quotient.lexical().as_str(), quotient.rank()), ("2305843009213693952.0", 1));
+        assert!(matches!(Num::integer(max + 1).binop(Num::Dec(Dec { mant: 5, scale: 1 }), ArithOp::Add),
+            Some(Num::Dec(d)) if d == Dec { mant: (max + 1) * 10 + 5, scale: 1 }));
+        // Beyond i128 the result is a double.
+        for (a, op, b, double) in [
+            (i128::MAX, ArithOp::Add, 1, 2f64.powi(127)),
+            (i128::MIN, ArithOp::Sub, 1, -2f64.powi(127)),
+            (i128::MAX, ArithOp::Mul, 2, 2f64.powi(128)),
+        ] {
+            let result = Num::integer(a).binop(Num::integer(b), op);
+            assert!(matches!(result, Some(Num::Double(d)) if d == double), "{a} {b}: {result:?}");
+        }
     }
 
     #[test]
@@ -1924,26 +2033,31 @@ mod tests {
     }
 
     #[test]
-    fn num_neg_all_variants_and_overflow_to_double() {
+    fn num_neg_all_variants() {
         assert!(matches!(Num::Int(5).neg(), Num::Int(-5)));
         assert!(matches!(Num::Dec(Dec { mant: 15, scale: 1 }).neg(), Num::Dec(d) if d == Dec { mant: -15, scale: 1 }));
         assert!(matches!(Num::Float(3.0).neg(), Num::Float(f) if f == -3.0));
         assert!(matches!(Num::Double(2.5).neg(), Num::Double(d) if d == -2.5));
-        // i64::MIN has no i64 negation -> promotes to Double (never panics/wraps).
-        assert!(matches!(Num::Int(i64::MIN).neg(), Num::Double(d) if d == (i64::MIN as f64).abs()));
-        // i128::MIN mantissa negation overflows -> Double as well.
+        // The negation of i64::MIN leaves i64, and comes back.
+        assert!(matches!(Num::Int(i64::MIN).neg(), Num::Big(i) if i == 1 << 63));
+        assert!(matches!(Num::Big(1 << 63).neg(), Num::Int(i64::MIN)));
+        assert!(matches!(Num::Big(i128::MAX).neg(), Num::Big(i) if i == -i128::MAX));
+        // i128::MIN has no negation in i128 -> Double.
+        assert!(matches!(Num::Big(i128::MIN).neg(), Num::Double(d) if d == 2f64.powi(127)));
         assert!(matches!(Num::Dec(Dec { mant: i128::MIN, scale: 0 }).neg(), Num::Double(d) if d > 0.0));
     }
 
     #[test]
-    fn num_abs_all_variants_and_overflow_to_double() {
+    fn num_abs_all_variants() {
         assert!(matches!(Num::Int(-5).abs(), Num::Int(5)));
         assert!(matches!(Num::Dec(Dec { mant: -15, scale: 1 }).abs(), Num::Dec(d) if d == Dec { mant: 15, scale: 1 }));
         assert!(matches!(Num::Float(-3.0).abs(), Num::Float(f) if f == 3.0));
         assert!(matches!(Num::Double(-2.5).abs(), Num::Double(d) if d == 2.5));
-        // i64::MIN has no i64 absolute value -> Double.
-        assert!(matches!(Num::Int(i64::MIN).abs(), Num::Double(d) if d > 0.0));
-        // i128::MIN likewise.
+        // The absolute value of i64::MIN leaves i64.
+        assert!(matches!(Num::Int(i64::MIN).abs(), Num::Big(i) if i == 1 << 63));
+        assert!(matches!(Num::Big(-(1 << 70)).abs(), Num::Big(i) if i == 1 << 70));
+        // i128::MIN has none in i128 -> Double.
+        assert!(matches!(Num::Big(i128::MIN).abs(), Num::Double(d) if d == 2f64.powi(127)));
         assert!(matches!(Num::Dec(Dec { mant: i128::MIN, scale: 0 }).abs(), Num::Double(d) if d > 0.0));
     }
 

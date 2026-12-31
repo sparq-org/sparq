@@ -45,7 +45,7 @@ fn product_rounding_and_written_scale_match_plain_rows() {
         for (a, b, ty) in cases {
             let doc = issue(1, &[("a", a, ty), ("b", b, ty)]);
             let p = evaluate(&r, &[&Imported::import(&doc).unwrap()]);
-            compare(&r, &reference(&[&doc]), &p);
+            compare_expressions(&r, &reference(&[&doc]), &p);
             assert!(valid(&template, p), "{expr} {a} {b}");
         }
         r.max_bytes -= 1;
@@ -118,7 +118,7 @@ fn product_proofs_hide_the_choice_of_preimage() {
             let answer = evidence.select.as_ref().unwrap();
             assert_eq!(
                 answer.rows,
-                sparq_engine::query(&reference(&[&doc]), &r.query)
+                sparq_engine::query_with_budget(&reference(&[&doc]), &r.query, &canonical())
                     .unwrap()
                     .rows
             );

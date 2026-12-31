@@ -230,6 +230,15 @@ per-comparison reparsing. Forks start with an empty memo; dictionary appends ext
 initialized entries only for new temporal IDs. Cold mmap lookup still scans temporal
 flags and parses all cached temporal literals; selective cold-read performance remains
 unmeasured. See [cache work and benchmark scope](temporal-cache-work.md).
+
+`xsd:time`, the three duration datatypes and the Gregorian ones (`xsd:gYear`, ...) also
+compare by value, outside that cache: `"PT60M"^^xsd:duration = "PT1H"^^xsd:duration`.
+The order is the partial one of XSD, so `<` between `P1M` and `P30D` is an error, as is
+any comparison of a time with a zone against one without at most 14 hours away. `ORDER BY`,
+`MIN` and `MAX` place such pairs deterministically. Durations of all three datatypes sort
+together. `=` and `<` compare `xsd:hexBinary` and `xsd:base64Binary` by their bytes
+(`"FF"^^xsd:hexBinary = "ff"^^xsd:hexBinary`); `ORDER BY`, `MIN` and `MAX` sort them by
+their text.
 SECONDS preserves all validated
 fractional digits as an xsd:decimal result; this does not expand finite decimal
 arithmetic. See [exact temporal scope](../zk-query-proofs/references/exact-temporals.md).
@@ -268,7 +277,8 @@ Each alias must be fresh, including when the existing column is unbound.
 Use `GROUP BY ?x` to group on the original variable directly.
 The parser's default-off `sep-0002-algebra` feature exposes the ADJUST
 enum variant for visitors. Parsing that extension requires `sep-0002`,
-which is also off by default. The engine does not evaluate ADJUST.
+which is also off by default. The engine's feature `sep-0002` turns it on
+and evaluates ADJUST (see "Dates, times and durations" below).
 
 For incremental rule evaluation, `query_bgp_with_pattern_source(graph, patterns,
 (index, store), input, budget)` evaluates a basic graph pattern with one
@@ -457,6 +467,8 @@ default. With `default-features = false`, add it by name.
 Missing timezones mean UTC in comparisons of `xsd:dateTime` or `xsd:date` values.
 Dates start at local midnight. The terms, `TZ`, `TIMEZONE`, joins, grouping,
 `DISTINCT`, `MINUS` and `sameTerm` retain their usual behavior.
+Integer arithmetic ends at 64 bits, as in proofs of query answers: a larger operand
+counts as a decimal, a larger result is an `xsd:double`, and a cast to a larger integer fails.
 
 The comparison operators recognize numbers, `xsd:string`, `xsd:boolean`,
 `xsd:dateTime`, `xsd:date` and language-tagged strings. Well-typed literals of two
@@ -542,19 +554,50 @@ their existing promotion behavior.
 
 **Builtin value/error boundaries** — `isNumeric` checks lexical grammar and integer
 subtype facets, including `xsd:byte` range, separately from arithmetic capacity.
-A huge valid integer can be numeric while an operation exceeds the existing
-`i64`/`i128` value tower. Integer casts use the existing `i64` output range and
-truncate toward zero; out-of-range casts become expression errors (unbound BIND
-or projected cells, excluded FILTER rows). `SUBSTR` requires valid integer or derived
+Integer arithmetic, `SUM` and casts to `xsd:integer` are exact up to 128 bits
+(`i128`), so `9223372036854775807 + 1` is `9223372036854775808`. A result of
+integers beyond that is an `xsd:double`. Integer casts truncate toward zero;
+casts beyond 128 bits become expression errors (unbound BIND or projected cells,
+excluded FILTER rows). A longer valid integer is still numeric.
+`xsd:string` of a double or float has plain
+digits from 0.000001 up to below 1000000 (`xsd:string(1.5e2)` is `"150"`) and the
+canonical form otherwise (`"1.0E7"`); `STR` keeps the form of the literal. `xsd:dateTime`
+of an `xsd:date` is its midnight. `SUBSTR` requires valid integer or derived
 integer start/length operands, rejecting decimal, float, double and invalid facets.
 This follows SPARQL's declared integer argument signature; the linked XPath
 `substring` function has a wider numeric signature, so this is an explicit
 SPARQL signature interpretation rather than a claim about all XPath calls.
 Its integer arguments clip
 its original one-based interval, so `SUBSTR("abcd", -1, 3)` yields `"a"`.
-Date accessors require typed dateTime operands, and calendar/timezone validation
-is shared with stored comparison caches. Valid `24:00:00` exposes next-day
-components and hour zero. Ill-typed or malformed Unicode literals
+
+**Dates, times and durations** can be calculated with if the cargo feature `sep-0002` is on.
+It is off in the library, and on in `sparq-cli`, `sparq-server` and the Python package. It
+follows SEP-0002, a proposal of the SPARQL community group, and the rules of XPath behind it.
+SPARQL 1.1 leaves room for such operators (§17.3.1), so another engine may report an error.
+
+| Expression | Result |
+| --- | --- |
+| `"2024-01-31"^^xsd:date + "P1M"^^xsd:yearMonthDuration` | `2024-02-29`, the last day of the shorter month |
+| `?end - ?start`, both `xsd:dateTime`, `xsd:date` or `xsd:time` | an `xsd:dayTimeDuration` such as `P1DT2H` |
+| `"PT2H"^^xsd:dayTimeDuration * 1.5`, also `/ 1.5` | `PT3H` |
+| `"P1D"^^xsd:dayTimeDuration / "PT1H"^^xsd:dayTimeDuration` | `24.0`, an `xsd:decimal` |
+| `YEAR`, `MONTH`, `DAY`, `TIMEZONE`, `TZ` of an `xsd:date` | as for an `xsd:dateTime` |
+| `HOURS`, `MINUTES`, `SECONDS`, `TIMEZONE`, `TZ` of an `xsd:time` | as for an `xsd:dateTime` |
+| `ADJUST("10:00:00Z"^^xsd:time, "PT2H"^^xsd:dayTimeDuration)` | `12:00:00+02:00`, the same instant in that time zone |
+| `xsd:time(?dateTime)` | the time of day |
+| `xsd:duration(?x)`, `xsd:dayTimeDuration(?x)`, `xsd:yearMonthDuration(?x)` | the duration in a string, or the part of a duration that the datatype can hold |
+
+A point of time keeps its time zone. `?end - ?start` is an error if only one of them has a time
+zone. An `xsd:duration` can be added to a point of time or to another duration, which XPath does
+not allow, but not multiplied. `P1M` minus `P1D` is an error, because a duration has one sign.
+`ADJUST` gives its time zone to a value without one, and takes whole minutes up to 14 hours.
+`SUM` and `AVG` take numbers or durations, but not both in one group: `SUM(?end - ?start)`
+is the total time. Of nothing they are `0`, as without the feature. `canonical_answers` keeps
+all of this an error, and so do proofs, which follow SPARQL 1.1.
+
+Date accessors require typed dateTime operands (or dates and times, as above), and
+calendar/timezone validation is shared with stored comparison caches. Valid `24:00:00`
+exposes next-day components and hour zero. Ill-typed or malformed Unicode literals
 fail soft. These controls target the published SPARQL 1.1 Recommendation and
 the current snapshot's datatype rules; they do not establish complete builtin conformance.
 Numeric integer facets retain XSD 1.1 sign handling (including `+1` and `-0` for
@@ -842,6 +885,10 @@ so numeric keys with equal values compare equal across lexical spellings and num
 datatypes. Other literals, including ill-typed numerics, compare by datatype, language tag,
 and lexical form.
 
+`SUM` and `AVG` over a window calculate as the plain aggregates do: integers and decimals stay
+exact, and a value that can't be added, such as the string `"5"`, leaves the frame without an
+answer. Unbound cells don't count, and `AVG` of a frame without values is unbound.
+
 ```rust
 use sparq_engine::window::{apply_window, SortKey, WindowFunction, WindowSpec};
 use oxrdf::Variable;
@@ -1017,6 +1064,17 @@ SPARQL Update `USING` identity behavior.
   `REGEX()`/`REPLACE()` memoise the compiled `(pattern, flags)` per thread (capped at 64 entries),
   so a constant-pattern FILTER compiles once instead of per row; an invalid pattern/flag is still a
   per-row type error — the failure outcome is memoised, the semantics are unchanged.
+- **`REGEX` and `REPLACE` take XPath's regular expressions**, rewritten for the `regex` crate by
+  `sparq_substrate::xpath_regex`. `[a-z-[aeiou]]` takes the vowels away, `\s` is one of four
+  characters (no no-break space), a dot matches `\n` and `\r` only with the flag `s`, the flag `x`
+  removes white space outside `[…]` and `#` starts no comment. In a replacement, `$1` to `$N` are
+  groups, `$0` is the match, and `\$` and `\\` are the two characters. Any other `$` or `\` is an error, also `${1}`. The rest differs from XPath:
+  - `\w` includes `_`, and no symbols such as `+`. `REPLACE` accepts a pattern that matches the
+    empty string. Both are as in Oxigraph.
+  - Extra syntax of the `regex` crate works where XPath has none, such as `\b`, `\x41` and `(?i)`.
+  - Back-references (`\1`) and blocks (`\p{IsGreek}`) are errors.
+  - Inside `[…]`, the flag `i` also applies to `\p{Lu}`. With the flag `m`, `^` also matches after
+    a line feed at the end of the text.
 - **`update` vs `update_in_place` vs `update_in_place_atomic`** — `update` returns a fresh `Graph`
   (input borrowed, untouched, atomic by construction); `update_in_place(&mut g, …)` mutates via the
   delta overlay (call `Graph::compact` periodically) but is NON-atomic on error; `update_in_place_atomic`

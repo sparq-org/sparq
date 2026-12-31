@@ -1,6 +1,6 @@
 ---
 name: substrate
-description: The opt-in shared zero-overhead evaluation substrate for the sparq engine and the reasoners — id-tuple row/key/posting vocabulary (`rows`), the XSD numeric value tower (`numeric`), the four id-tuple join kernels (`join`), and the SPARQL term total order (`compare`). All features are DEFAULT-OFF; opt in to exactly the slice you need. Use this crate when wiring a new reasoner that shares joins or numeric evaluation with the engine, or when working on the sparq-substrate crate itself. sq-qonbz.4
+description: The opt-in shared zero-overhead evaluation substrate for the sparq engine and the reasoners — id-tuple row/key/posting vocabulary (`rows`), the XSD numeric value tower (`numeric`), the four id-tuple join kernels (`join`), the SPARQL term total order (`compare`), and XPath's regular expressions for the `regex` crate (`xpath-regex`). All features are DEFAULT-OFF; opt in to exactly the slice you need. Use this crate when wiring a new reasoner that shares joins or numeric evaluation with the engine, or when working on the sparq-substrate crate itself. sq-qonbz.4
 ---
 
 # sparq-substrate
@@ -10,10 +10,10 @@ id-tuple evaluation primitives shared between the SPARQL engine and every reason
 ONLY on `sparq-core` — no cycle with `sparq-engine` — so both consumers can share one join
 kernel / numeric value tower with no dependency problem.
 
-All four modules are gated behind **DEFAULT-OFF** cargo features; enabling one never forces a
+All modules are gated behind **DEFAULT-OFF** cargo features; enabling one never forces a
 heavy dependency on the engine's or the wasm bundle's build graph.
 
-## Four public modules
+## Public modules
 
 ### `rows` — `#[cfg(feature = "rows")]`
 
@@ -36,7 +36,10 @@ let int_id: Option<Id> = inline_id_of_int(42);
 
 ### `numeric` — `#[cfg(feature = "numeric")]`
 
-The XSD numeric value tower: `Num` (`Int(i64)` / `Dec(Dec)` / `Float(f32)` / `Double(f64)`),
+The XSD numeric value tower: `Num` (`Int(i64)` / `Big(i128)` / `Dec(Dec)` / `Float(f32)` /
+`Double(f64)`). `Big` is an `xsd:integer` beyond `i64`; build integers with `Num::integer`, which
+picks the variant. `Num::narrow` and `Num::narrow_binop` are the arithmetic with integers of 64
+bits that proofs of query answers use. The feature also has
 the fixed-point `Dec` struct (EXACT integer/decimal arithmetic, no f64 rounding), `ArithOp`
 (`Add`/`Sub`/`Mul`/`Div`), `RoundMode`, `as_numeric` (classifies an `oxrdf::Literal` into the
 tower), and the XSD lexical helpers `split_decimal`, `parse_xsd_f64`, `parse_xsd_f32`,
@@ -249,6 +252,25 @@ relational comparison's lexical fallback is the intransitive shape, pinned by th
 unit test rather than by Kani); and `exact_cmp` impls bounded by the i128 tower keep collapsed ties for lexicals
 beyond ~38 significant digits (beaded).
 
+### `xpath_regex` — `#[cfg(feature = "xpath-regex")]`
+
+`REGEX`, `REPLACE` and `sh:pattern` take XPath's regular expressions. `pattern(source, flags)`
+writes one in the syntax of the `regex` crate, and `replacement(text, groups)` does the same for
+the third argument of `REPLACE`. Both only turn text into text, so the feature pulls no crate.
+
+- `pattern` applies the flag `x`. Pass `i`, `s` and `m` on to the `regex` crate, and use
+  `regex::escape` instead for the flag `q`.
+- An error is a pattern that XPath refuses or that isn't supported. Mistakes that both syntaxes
+  share pass through, and the `regex` crate reports them.
+- The module documentation lists what still differs from XPath.
+
+```rust,ignore
+use sparq_substrate::xpath_regex::{pattern, replacement};
+
+let re = regex::Regex::new(&pattern("[a-z-[aeiou]]+(o)", "")?)?;   // [a-z--[aeiou]]+(o)
+let by = replacement("$12", re.captures_len() - 1);                // Some("${1}2")
+```
+
 ### `overhead` — `#[cfg(feature = "overhead")]` — the zero-overhead DELTA harness
 
 The **substrate half of the sparq-engine-systems paper's §8 protocol** (`site/papers/
@@ -288,12 +310,13 @@ The envelope's `canonical` flag is true ONLY for a `--canonical` run; a work-box
 | `numeric` | `sparq_substrate::numeric` | `oxrdf` |
 | `join` | `sparq_substrate::join` (implies `rows`) | `rustc-hash`, `hashbrown` |
 | `compare` | `sparq_substrate::compare` | — |
+| `xpath-regex` | `sparq_substrate::xpath_regex` | — |
 | `overhead` | `sparq_substrate::overhead` (implies `join`+`numeric`+`compare`) | — |
 
 All features are off by default, so a bare dependency compiles nothing from this crate.
 `sparq-engine` depends on it unconditionally with `numeric` + `join` + `compare` (the
-code-moved kernels), so those modules are in every engine build, wasm included; `overhead`
-stays opt-in. The crate is `forbid(unsafe_code)`.
+code-moved kernels), so those modules are in every engine build, wasm included. The engine's
+feature `regex` and `sparq-shacl` add `xpath-regex`; `overhead` stays opt-in. The crate is `forbid(unsafe_code)`.
 
 ## When to use
 

@@ -241,12 +241,13 @@ profile omit the repeated key and use just `GROUP BY (?x AS ?k)`.
 
 ## Numeric expressions
 
-When the planner asks for [`total-range`](exact-queries.md#data-conditions), the circuit checks the exact group total before AVG division. A partial integer overflow can cause the native engine to promote and round before later cancellation. The circuit keeps the exact total throughout.
+When the planner asks for [`total-range`](exact-queries.md#data-conditions), the circuit checks the exact group total before AVG division. With `canonical_answers`, a partial integer overflow can cause the native engine to promote and round before later cancellation. The circuit keeps the exact total throughout.
 
-To match the default engine on signed 64-bit overflow, convert both operands to binary64
+On signed 64-bit overflow, convert both operands to binary64
 before the operation and round the result to nearest with ties to even.
 Negating the minimum signed integer and applying ABS to it also produce doubles.
-This fallback is engine-specific. Its strict numeric mode can report a capacity error.
+The native engine does the same with `canonical_answers`. By default its integers reach 128 bits,
+and its strict numeric mode can report a capacity error.
 The supported promotion range contains only finite, integral results.
 A subsequent addition, subtraction or comparison requires an integral peer
 of magnitude at most `2^53`, including scale-zero decimals. Permit up to 31 further additions or subtractions.

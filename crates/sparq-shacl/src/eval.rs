@@ -3380,18 +3380,14 @@ impl<'a> Validator<'a> {
         let key = format!("{}\u{0}{}", source, flags.unwrap_or(""));
         self.regexes
             .entry(key)
-            .or_insert_with(|| {
-                regex::Regex::new(&compose_pattern(source, flags))
-                    .ok()
-                    .map(Rc::new)
-            })
+            .or_insert_with(|| compile_pattern(source, flags).ok().map(Rc::new))
             .clone()
     }
 
     /// (sq-lz99x) Records a diagnostic for an uncompilable
     /// `sh:pattern` that was SKIPPED, de-duplicated per (shape, pattern, flags) so
     /// it is reported once regardless of how many focus nodes / values the shape
-    /// has. The recorded message carries the `regex` crate's own compile error
+    /// has. The recorded message carries the compile error
     /// (recomputed here — only on the rare skip path), which names the unsupported
     /// construct (e.g. look-around).
     fn note_pattern_skipped(&mut self, sid: usize, source: &str, flags: Option<&str>) {
@@ -3406,8 +3402,8 @@ impl<'a> Validator<'a> {
         if already {
             return;
         }
-        let detail = match regex::Regex::new(&compose_pattern(source, flags)) {
-            Err(e) => e.to_string(),
+        let detail = match compile_pattern(source, flags) {
+            Err(e) => e,
             // Unreachable: this is only called when `regex_for` returned None, but
             // be defensive rather than panic.
             Ok(_) => "the pattern did not compile".to_string(),
@@ -3429,109 +3425,26 @@ impl<'a> Validator<'a> {
     }
 }
 
-/// (sq-lz99x) Builds the final regex source for a `sh:pattern` /
-/// `sh:flags` pair: the supported XPath-regex flags (`i`/`m`/`s`/`x`/`U`) are
-/// turned into a leading inline `(?...)` group. Shared by [`Validator::regex_for`]
-/// (compile + match) and [`Validator::note_pattern_skipped`] (recompute the error)
-/// so both see byte-identical input.
-///
-/// (sq-8ro) XPath-regex divergences from the Rust `regex` crate are
-/// translated here: the XPath F&O `q` flag (literal-pattern mode — only `i` keeps
-/// its effect alongside it, mirroring the engine's `build_regex`), and the
-/// XPath/XSD `\i` / `\I` / `\c` / `\C` name-character classes (see
-/// [`translate_xpath_escapes`]).
-fn compose_pattern(source: &str, flags: Option<&str>) -> String {
+/// (sq-lz99x) Compiles a `sh:pattern` / `sh:flags` pair, or says why that fails. Shared by
+/// [`Validator::regex_for`] (compile + match) and [`Validator::note_pattern_skipped`]
+/// (recompute the error). The pattern is one of XPath, as in SPARQL's `REGEX`
+/// ([`sparq_substrate::xpath_regex`]). The flags `i`/`m`/`s`/`U` become a leading inline
+/// `(?...)` group.
+fn compile_pattern(source: &str, flags: Option<&str>) -> Result<regex::Regex, String> {
     let flags = flags.unwrap_or("");
-    if flags.contains('q') {
-        // Literal-pattern mode: every pattern character matches itself, which
-        // also suppresses the other flags' metacharacters — per XPath, only `i`
-        // is combinable with `q`.
-        let escaped = regex::escape(source);
-        return if flags.contains('i') {
-            format!("(?i){}", escaped)
-        } else {
-            escaped
-        };
-    }
-    let source = translate_xpath_escapes(source);
-    let mut inline = String::new();
-    for f in flags.chars() {
-        if matches!(f, 'i' | 'm' | 's' | 'x' | 'U') {
-            inline.push(f);
-        }
-    }
-    if inline.is_empty() {
+    // The flag `q` makes every character literal. Only `i` combines with it.
+    let (source, kept) = if flags.contains('q') {
+        (regex::escape(source).into(), "i")
+    } else {
+        (sparq_substrate::xpath_regex::pattern(source, flags)?, "imsU")
+    };
+    let inline: String = flags.chars().filter(|&f| kept.contains(f)).collect();
+    let source = if inline.is_empty() {
         source
     } else {
-        format!("(?{inline}){source}")
-    }
-}
-
-/// XML 1.0 `NameStartChar` as a Rust-regex character-class BODY (no brackets).
-macro_rules! xml_name_start_char {
-    () => {
-        concat!(
-            r":A-Z_a-z\x{C0}-\x{D6}\x{D8}-\x{F6}\x{F8}-\x{2FF}\x{370}-\x{37D}",
-            r"\x{37F}-\x{1FFF}\x{200C}-\x{200D}\x{2070}-\x{218F}\x{2C00}-\x{2FEF}",
-            r"\x{3001}-\x{D7FF}\x{F900}-\x{FDCF}\x{FDF0}-\x{FFFD}\x{10000}-\x{EFFFF}"
-        )
+        format!("(?{inline}){source}").into()
     };
-}
-const XML_NAME_START_CHAR: &str = xml_name_start_char!();
-/// XML 1.0 `NameChar` (`NameStartChar` plus `-` `.` digits #xB7 combining marks).
-const XML_NAME_CHAR: &str = concat!(
-    xml_name_start_char!(),
-    r"\-.0-9\x{B7}\x{300}-\x{36F}\x{203F}-\x{2040}"
-);
-
-/// (sq-8ro) Translates the XPath/XSD multi-character escapes the Rust
-/// `regex` crate does not recognise — `\i` (XML `NameStartChar`), `\c` (XML
-/// `NameChar`) and their complements `\I` / `\C` — into bracketed character
-/// classes. The replacement is a bracketed class even INSIDE `[...]`: the Rust
-/// regex syntax accepts nested classes, so `[\c!]` becomes `[[…]!]` with the
-/// correct union (and `[^\i]` the correct complement-of-union) semantics. Every
-/// other escape pair passes through untouched, so `\\i` stays a literal
-/// backslash + `i` and constructs the Rust engine genuinely lacks (look-around)
-/// still land on the sq-lz99x skip-with-diagnostic path.
-fn translate_xpath_escapes(source: &str) -> String {
-    let mut out = String::with_capacity(source.len());
-    let mut chars = source.chars();
-    while let Some(c) = chars.next() {
-        if c != '\\' {
-            out.push(c);
-            continue;
-        }
-        match chars.next() {
-            Some('i') => {
-                out.push('[');
-                out.push_str(XML_NAME_START_CHAR);
-                out.push(']');
-            }
-            Some('I') => {
-                out.push_str("[^");
-                out.push_str(XML_NAME_START_CHAR);
-                out.push(']');
-            }
-            Some('c') => {
-                out.push('[');
-                out.push_str(XML_NAME_CHAR);
-                out.push(']');
-            }
-            Some('C') => {
-                out.push_str("[^");
-                out.push_str(XML_NAME_CHAR);
-                out.push(']');
-            }
-            Some(other) => {
-                out.push('\\');
-                out.push(other);
-            }
-            // A trailing lone backslash: pass through (an invalid regex either
-            // way — it takes the skip-with-diagnostic path).
-            None => out.push('\\'),
-        }
-    }
-    out
+    regex::Regex::new(&source).map_err(|e| e.to_string())
 }
 
 /// (sq-f8gu) The DISTINCT members of `members` that appear more than

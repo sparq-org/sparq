@@ -38,7 +38,7 @@ let n: Option<Num> = as_numeric(&lit);  // exact xsd:decimal (no f64 rounding)
 `sparq_core::numeric_literal_valid` grammar/facets: `"5.0"^^xsd:integer` and
 `"1200"^^xsd:byte` are invalid; raw boundary whitespace is invalid too.
 
-The finite tower uses `i64` integers, `i128` decimal mantissas and binary floats.
+The finite tower uses `i64` and `i128` integers, `i128` decimal mantissas and binary floats.
 Larger valid literals can return `None` here while validation returns `true`.
 `Dec::checked_add` keeps sums exact when they fit at the greater operand scale, including after cancellation.
 Validation scans lexicals on decode. Cached values avoid per-row parsing. [Numeric guide](../../skills/substrate/SKILL.md).
@@ -50,7 +50,7 @@ Validation scans lexicals on decode. Cached values avoid per-row parsing. [Numer
   inline-integer id helpers (`inline_id_of_int`, `is_inline`, `NO_ID`). These mirror the
   engine's private `exec` aliases byte for byte so the eventual join-kernel move is a pure
   code-move. The aliases are concrete monomorphic types, **not** generic over a `dyn` trait.
-- **`numeric`** — the XSD numeric value tower: `Num` (`Int`/`Dec`/`Float`/`Double`, XPath
+- **`numeric`** — the XSD numeric value tower: `Num` (`Int`/`Big`/`Dec`/`Float`/`Double`, XPath
   promotion ranks), `as_numeric` (classifies an `oxrdf::Literal` while keeping the **exact**
   integer / fixed-point `Dec` — a high-precision decimal is not silently flattened to `f64`),
   the arithmetic ops (`binop`/`neg`/`abs`/`ceil`/`floor`/`round`), the two serialisation
@@ -87,14 +87,14 @@ Validation scans lexicals on decode. Cached values avoid per-row parsing. [Numer
   over a model impl — `cargo kani -p sparq-substrate --features compare` (sq-sqtk2.4 + sq-wjl8i).
   Boundaries: they cover the shared ALGORITHM over the bounded model, not the engine's `Value`
   impl, and assume `strict_cmp`'s sq-2k5py TOTALITY contract within the dateTime/date kinds.
+- **`xpath-regex`** — `xpath_regex` rewrites XPath's patterns and replacements for the `regex` crate.
 - **`overhead`** — the **zero-overhead DELTA harness** (the substrate half of the
   sparq-engine-systems paper §8): `overhead::OverheadReport::run` measures each shared kernel
   against a hand-SPECIALISED pre-extraction equivalent (SAME algorithm + data structure,
   generalisation removed) and emits the house JSON envelope with `substrate.overhead_<kernel>`
   records. It MEASURES the "zero measured marginal overhead" claim; a non-zero delta carries an
-  honest `root_cause`, never bent to the claim. Implies `join`+`numeric`+`compare`; links no new
-  dep. Run: `cargo run -p sparq-substrate --example substrate_overhead --features overhead
-  --release -- --json` (add `--canonical` only on a dedicated quiet host). sq-atjue
+  honest `root_cause`. Implies `join`+`numeric`+`compare`. Run: `cargo run -p sparq-substrate
+  --example substrate_overhead --features overhead --release -- --json` (`--canonical` on a quiet host).
 
 All features are **off by default**. The crate is `forbid(unsafe_code)`.
 

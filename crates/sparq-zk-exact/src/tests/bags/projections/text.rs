@@ -38,7 +38,7 @@ fn differentials(doc: &Credential, exprs: &[&str]) {
     for expression in exprs {
         let r = request_for(expression);
         let p = evaluate(&r, &[&imported]);
-        compare(&r, &graph, &p);
+        compare_expressions(&r, &graph, &p);
         let t = local(r.shape().unwrap());
         assert!(valid(&t, p.clone()), "{expression}");
         let mut changed = p.statement.release.select.clone().unwrap();

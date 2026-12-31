@@ -17,10 +17,29 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   (sparq-core) and `EmbeddedSparqClient::compact_graph` (sparq-lws-core) fold the log of one
   named graph and leave the other graphs alone. (#7189)
 
+### Fixed
+
+- **sparq-engine:** `=` tells literals with different base directions apart: `"a"@en = "a"@en--ltr` was true. `=` on two triple
+  terms has no answer if that is so for their objects, also when the subjects differ, and `NaN` is equal to itself in them,
+  as SPARQL 1.2 has it.
+
+- **sparq-engine, sparq-shacl:** without the flag `s`, a dot in `REGEX`, `REPLACE` and `sh:pattern` no longer matches a carriage
+  return, as in XPath 3.1.
+
+- **sparq-engine:** the cast of a large number to `xsd:float` is written with the digits that identify it (`100000000000000.0`), and
+  not with all digits of its binary value (`100000000376832.0`).
+
 ## [0.2.0] - 2026-12-30
 
 ### Added
 
+- **sparq-engine, sparq-cli, sparq-server, sparq-py:** dates, times and durations as the SPARQL
+  community group proposes them in SEP-0002. `+`, `-`, `*` and `/` work with them, by the rules
+  of XPath: `?end - ?start` is an `xsd:dayTimeDuration`. `YEAR`, `MONTH`, `DAY`, `TIMEZONE` and
+  `TZ` take an `xsd:date`, and `HOURS`, `MINUTES`, `SECONDS`, `TIMEZONE` and `TZ` an `xsd:time`.
+  `SUM` and `AVG` add up durations. New are `ADJUST`, which changes the time zone, and casts to
+  `xsd:time`, `xsd:duration`, `xsd:dayTimeDuration` and `xsd:yearMonthDuration`. In the library
+  this is the opt-in feature `sep-0002`. Before, all of this was an error.
 - **Which graphs a query reads.** `sparq_engine::with_read_trace` (feature `read-trace`)
   reports the graphs that queries read, across worker threads and under a `DatasetView`.
   `sparq-server --access-audit-graphs` (feature `access-audit`) writes them to the
@@ -245,9 +264,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **sparq-engine, sparq-shacl:** `REGEX`, `REPLACE` and `sh:pattern` read a pattern as XPath defines it. Character class
+  subtraction (`[A-Z-[OI]]`), `\i` and `\c`, the flag `x`, `\s` and `\p{Lu}` with the flag `i` gave wrong answers or
+  errors. So did a replacement such as `$1c`, `\$` or `$12` with fewer groups. `${1}`, `$$` and a single `$` in a
+  replacement, and `[` or `&&` with their meaning in Rust inside a class, no longer work.
+
 - **sparq-engine:** row, byte and time limits now stop a join inside one group of equal
   keys. Before, a limit was checked only after the whole group had been expanded, so a
   short query over one very common value could use far more memory than its limit allows.
+
+- **sparq-engine:** `xsd:string` writes a double or float of a million or more, or below
+  0.000001, as XPath defines it (`1.0E7`, before `10000000`), and `xsd:dateTime` of an
+  `xsd:date` gives its midnight instead of an error.
 
 - **sparq-engine:** a deadline or a cancelled query now also stops the loops of `FILTER`,
   `BIND`, `ORDER BY` keys, aggregates, `VALUES`, `MINUS`, `OPTIONAL` conditions, update
@@ -331,6 +359,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   no pairs says that the requester is in none. A node of class `odrl:Duty` linked as a rule is refused.
 
 - **sparq-engine:** `MIN` and `MAX` over very long values stop at the query's deadline.
+
+- **sparq-engine, sparq-substrate:** integers beyond 64 bits stay `xsd:integer`, exact up to 128 bits. `9223372036854775807 + 1`
+  gave the `xsd:double` `9.223372036854776E18`, `9223372036854775808 + 1` an `xsd:decimal`, and `xsd:integer("99999999999999999999")`
+  no value. This also holds for `-`, `*`, `ABS`, `SUM`, `AVG` and `SUBSTR`. With `QueryBudget::canonical_answers`, the setting for
+  proofs, integers still end at 64 bits. New in `sparq-substrate`: `Num::Big`, `Num::integer`, `Num::narrow` and `Num::narrow_binop`.
+
+- **sparq-engine (`window-functions`):** `SUM` and `AVG` over a window give the same answers as the plain aggregates. They added
+  everything as `xsd:double`, so decimals and integers above 2^53 were not exact, and the string `"5"` counted as a number. A value
+  that is no number now leaves the frame without an answer. A running total no longer adds all earlier rows again for each row.
+
+- **sparq-engine:** durations, `xsd:time` and the Gregorian datatypes such as `xsd:gYear` compare by value in filters, joins,
+  `ORDER BY`, `MIN` and `MAX`. They compared by their text, so `"PT60M"^^xsd:duration` was not equal to `"PT1H"^^xsd:duration`
+  and came after it. Two values without an order, such as `P1M` and `P30D`, are now an error in `<`.
+
+- **sparq-engine:** `=` and `<` compare `xsd:hexBinary` and `xsd:base64Binary` values by their bytes. They compared the
+  text, so `"FF"^^xsd:hexBinary` was not equal to `"ff"^^xsd:hexBinary`.
 
 - **sparq-lws-core (`odrl-authz`):** an attached policy that prohibits reading a document also closes its old versions and its
   trashed copy.

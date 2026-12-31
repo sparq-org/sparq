@@ -621,8 +621,7 @@ fn facet_value(dict: &Dict, id: Id) -> Option<Dec> {
     };
     let lit = oxrdf::Literal::new_typed_literal(value, oxrdf::NamedNode::new_unchecked(datatype));
     let d = match as_numeric(&lit)? {
-        Num::Int(i) => Dec { mant: i128::from(i), scale: 0 },
-        Num::Dec(d) => d,
+        n @ (Num::Int(_) | Num::Big(_) | Num::Dec(_)) => n.to_dec()?,
         Num::Float(_) | Num::Double(_) => return None,
     };
     if sparq_core::is_integer_datatype(datatype) {

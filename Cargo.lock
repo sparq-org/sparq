@@ -7081,6 +7081,7 @@ dependencies = [
  "hashbrown 0.17.2",
  "oxrdf 0.3.3",
  "proptest",
+ "regex",
  "rustc-hash 2.1.5",
  "smallvec",
  "sparq-core",

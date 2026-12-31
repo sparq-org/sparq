@@ -39,7 +39,7 @@
 # which `scripts/check-feature-test-execution.py` now detects as well.
 # `overhead = ["join", "numeric", "compare"]`, so this set is now the crate's MAXIMAL one and
 # also builds the `substrate_overhead` example (`required-features = ["overhead"]`).
-- name: "sparq-substrate (rows, numeric, join, compare, overhead — shared eval-substrate correctness core)"
+- name: "sparq-substrate (rows, numeric, join, compare, overhead, xpath-regex — shared eval-substrate correctness core)"
   crate: "sparq-substrate"
-  features: "rows,numeric,join,compare,overhead"
+  features: "rows,numeric,join,compare,overhead,xpath-regex"
   test: true

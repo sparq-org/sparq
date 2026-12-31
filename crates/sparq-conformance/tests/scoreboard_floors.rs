@@ -184,6 +184,11 @@ const CRATE_LOCAL_FLOORS: &[(&str, &str, &str)] = &[
         "tests/rdf_line_syntax_ratchet.rs",
         "TRIG_SYNTAX_FLOOR",
     ),
+    (
+        "XPath functions, operators and casts (W3C QT3, translated)",
+        "tests/xpath_suite.rs",
+        "XPATH_FLOOR",
+    ),
     // sq-e5atd (epic sq-pbz04) — the W3C SPARQL 1.1 D-entailment ratchet.
     // `pub const D_ENTAIL_FLOOR` lives in this crate's `tests/d_entail_suite.rs`
     // (behind the opt-in `d-entail` feature, inside the `gated` module — the guard
@@ -827,8 +832,10 @@ fn scoreboard_renders_all_suites() {
     // sparq EXTENSION (self-authored fixtures pinning the normative RDF 1.2
     // triple-term semantics; NOT folded into the conformance total).
     assert!(md.contains("RDF 1.2 quoted-triple opacity (reasoning)"));
+    // The tests are the W3C's, the translation to SPARQL is ours.
+    assert!(md.contains("XPath functions, operators and casts (W3C QT3, translated)"));
     assert!(
-        md.contains("sparq-extension (11 rows, NOT conformance)"),
-        "eleven extension rows should be tallied separately and pluralised"
+        md.contains("sparq-extension (12 rows, NOT conformance)"),
+        "twelve extension rows should be tallied separately and pluralised"
     );
 }
