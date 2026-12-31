@@ -332,6 +332,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   agree or a projected variable to equal a constant. Branch filters and VALUES see
   the restored bindings. SELECT counts each projected tuple once. Inverse and range
   rewrites preserve the RDF subject restriction on literals.
+- **sparq-shacl:** node expressions follow the text of SHACL 1.2 in more cases. `shnex:sum` of
+  anything but numbers is an error, as in SPARQL, and no longer the sum of the rest.
+  `shnex:nodesMatching` finds literals too. `shnex:if` takes only the term `true` for true. An
+  expression with two functions, such as `shnex:orderBy` with `shnex:limit`, or with a `limit`,
+  `offset` or `desc` of the wrong type is refused; before, a part of it was ignored.
 - **sparq-server, sparq-cli:** XML and TSV results keep the base direction of a literal
   (`its:dir` and `@en--rtl`). They dropped it.
 

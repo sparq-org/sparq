@@ -269,8 +269,12 @@ fn parse_blank_node_expr(g: &GraphView, model: &ShapesModel, node: &Term) -> Opt
         return Some(NodeExpr::List(members));
     }
     // An empty blank node `[]` (no predicates) is the EMPTY node expression.
-    if g.predicate_objects(node).is_empty() {
+    let properties = g.predicate_objects(node);
+    if properties.is_empty() {
         return Some(NodeExpr::List(Vec::new()));
+    }
+    if is_ambiguous(&properties) {
+        return None;
     }
     // Intersection / union: a SHACL list of member node expressions
     // (`shnex:`/`sh:` spelling, sq-mue75).
@@ -315,6 +319,58 @@ fn parse_blank_node_expr(g: &GraphView, model: &ShapesModel, node: &Term) -> Opt
     // built-in, or a custom `sh:SPARQLFunction` IRI) applied to its operands. An
     // unregistered function IRI / ill-formed operand list yields `None` (dropped).
     func::parse(g, model, node).map(|f| NodeExpr::Func(Box::new(f)))
+}
+
+/// The parameters of the named functions of this module and [`func`].
+/// The first ones each name their function.
+const KEYS: [&str; 24] = [
+    "arg",
+    "concat",
+    "conformsToShape",
+    "count",
+    "distinct",
+    "exists",
+    "filterShape",
+    "findFirst",
+    "flatMap",
+    "if",
+    "instancesOf",
+    "intersection",
+    "limit",
+    "matchAll",
+    "max",
+    "min",
+    "nodesMatching",
+    "offset",
+    "orderBy",
+    "pathValues",
+    "remove",
+    "sum",
+    "union",
+    "var",
+];
+const OTHER_PARAMETERS: [&str; 5] = ["desc", "else", "focusNode", "nodes", "then"];
+
+/// Whether an expression names two functions or gives a parameter two values, so that its
+/// meaning would depend on which one is read first. `limit` and `offset` go together.
+fn is_ambiguous(properties: &[(Term, Term)]) -> bool {
+    let mut seen = FxHashSet::default();
+    let names = properties
+        .iter()
+        .filter_map(|(predicate, _)| match predicate {
+            Term::NamedNode(p) => p
+                .as_str()
+                .strip_prefix(SHNEX)
+                .or_else(|| p.as_str().strip_prefix(crate::model::SH)),
+            _ => None,
+        });
+    for name in names {
+        if (KEYS.contains(&name) || OTHER_PARAMETERS.contains(&name)) && !seen.insert(name) {
+            return true;
+        }
+    }
+    let functions = KEYS.iter().filter(|key| seen.contains(*key)).count();
+    functions > 1 + usize::from(seen.contains("limit") && seen.contains("offset"))
 }
 
 /// The input/start node expression of a path / filter expression, defaulting to
@@ -443,9 +499,8 @@ pub(crate) fn eval_parsed_expr(
     expr.eval(graph, &view, model, value, &Scope::default(), severity)
 }
 
-/// True iff a node-expression result set is exactly `{ xsd:boolean "true" }` — the
-/// SHACL-AF `sh:expression` "satisfied" condition.
-#[cfg(feature = "shacl-af")]
+/// Whether the output nodes are exactly `true`, as `sh:expression` and `shnex:if` ask.
+/// Nodes are compared as terms, so `"1"^^xsd:boolean` is not `true`.
 pub(crate) fn is_true_result(set: &[Term]) -> bool {
     set.len() == 1
         && matches!(&set[0], Term::Literal(l)

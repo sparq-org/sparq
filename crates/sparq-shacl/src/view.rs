@@ -150,6 +150,12 @@ impl<'g> GraphView<'g> {
             .collect()
     }
 
+    /// The nodes of the graph: every distinct subject and object of a triple.
+    pub(crate) fn nodes(&self) -> Vec<Term> {
+        let triples = self.triples(None, None, None);
+        dedup(triples.into_iter().flat_map(|[s, _, o]| [s, o]))
+    }
+
     /// Distinct subjects of any triple with predicate `p`.
     pub fn subjects_of(&self, p: &str) -> Vec<Term> {
         dedup(
