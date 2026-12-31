@@ -1,0 +1,14 @@
+{
+ "pr": 8199,
+ "sha": "401de5cbe6c2c01d97e9227aa69ae9b15b710100",
+ "title": "fix(shacl): fail when sh:nodeByExpression computes no shape",
+ "message": "",
+ "thread": "cmsg_01SxfworQBfyevnJT75QXMSGDWXy84nzXfA8ZxeTGZSmG8",
+ "joined": "2026-12-31T01:48:36.468593+00:00",
+ "hold_from": "2026-12-31T01:48:36.468593+00:00",
+ "reruns": 0,
+ "built_with": "",
+ "fixes_main": "",
+ "note": "",
+ "side_check_ok": ""
+}
