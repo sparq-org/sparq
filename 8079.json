@@ -5,8 +5,8 @@
  "message": "",
  "thread": "cmsg_01SxfworQBfyevnJT75QXMSGHcYeSCgkLUr9C293LwnSnD",
  "joined": "2026-12-30T23:01:22.704373+00:00",
- "hold_from": "2026-12-31T15:48:15.273690+00:00",
- "reruns": 1,
+ "hold_from": "2026-12-31T16:38:46.210786+00:00",
+ "reruns": 2,
  "built_with": "",
  "fixes_main": "",
  "note": "main changed ci/path-ownership.toml since the green run, so ci-fast and docs-quality were started again.",
@@ -14,10 +14,10 @@
  "state": "waiting",
  "requested": [
   52856932344,
-  1
+  2
  ],
  "requested_docs": [
   52856932925,
-  1
+  2
  ]
 }
