@@ -22,7 +22,7 @@ heavy MCP-SDK dependency.
 | `construct` | `sparq_engine::construct_ntriples` (CONSTRUCT/DESCRIBE) | N-Triples text |
 | `introspect` | `sparq_introspect::Introspection` | effective schema — JSON or token-budgeted text |
 | `shapes` | `sparq_introspect::Introspection` (per-class) | data-grounded SHACL-style shape for one class IRI |
-| `stats` | graph count + introspection totals | small JSON object |
+| `stats` | graph counts + introspection totals of the default graph | small JSON object; `named_graphs` and `named_graph_triples` give the size of the named graphs |
 | `classes` | `sparq_introspect::Introspection` | class IRIs + instance and predicate counts, largest first |
 | `prefixes` | `sparq_introspect::Introspection` | namespace declarations + distinct IRI term counts, largest first |
 | `void` | `sparq_introspect::Introspection` | W3C VoID N-Triples; optional characteristic sets |
@@ -36,6 +36,11 @@ heavy MCP-SDK dependency.
 | `validate` *(feature `shacl`, OFF by default)* | `sparq_shacl::validate` | `{conforms, results}` JSON |
 | `describe_form` *(feature `shacl`, OFF by default)* | `sparq_forms::derive_form` | `FormDescription` JSON, verbatim |
 | `apply_form_edit` *(feature `shacl`, writes enabled)* | `sparq_forms::review_changes` | reviewed update, validation results and resulting form |
+
+**Arguments** are checked against the `inputSchema` that the tool advertises. An unknown
+name, a value of another JSON type or a number outside the stated range is a tool error that
+names the argument; nothing is ignored or cut to fit. `null` stands for an argument that is
+left out. The same holds for the tools of the pod server below.
 
 ### SHACL validation (feature `shacl`, OFF by default) — sq-lsp7k.22
 
@@ -104,10 +109,10 @@ server then advertises `template_list` (definitions: name/kind/text/typed parame
 string concatenation — and execute; **fail-closed** on an unknown template or an
 unknown/missing/mistyped parameter). An **UPDATE template stays behind the same
 `allow_update` gate** as the raw `update` tool: listed on a read-only server, refused at
-invocation. `text_search` (feature `text`) BM25-ranks the graph's string literals via a
-lazily-built `sparq-text` index, reconciled incrementally (`O(new dict terms)`) before every
-search so it stays current across updates; modes `and`/`any`, `tok*` prefix matching for
-autocomplete-style discovery. The HTTP server exposes the same template layer at
+invocation. `text_search` (feature `text`) BM25-ranks the string literals of the default graph
+via a lazily-built `sparq-text` index, reconciled incrementally (`O(new dict terms)`) before
+every search so it stays current across updates (a literal whose last triple was deleted is
+left out); modes `and`/`any`, `tok*` prefix matching for autocomplete-style discovery. The HTTP server exposes the same template layer at
 `/templates` (see the `http-server` skill §5g).
 
 ### Dataset discovery: `facets` (default build) and `complete` (feature `text`)
@@ -199,6 +204,13 @@ their replacement and rollback require an in-memory dataset.
 | `resource_put` *(gated)* | atomic named-graph swap (+ containment link on create) | `.acl`/`.acr` route through `put_acl`/`put_acl_acp`; a document it creates records the SESSION AGENT as creator for `acp:CreatorAgent` rules, while an existing resource, and any container the write brings into being above it, keeps its creator and owner (`PodStore::rematerialize_after_edit`); a rolled-back write changes no provenance, and a containment chain that cannot be completed adds nothing |
 | `resource_delete` *(gated)* | slot removal + containment unlink | needs Write on the resource and on its parent container; also removes the resource's own `.acl`/`.acr`, all or nothing; containers with anything stored below them (or a non-empty listing) and the root container (or any other name without a parent container) rejected; `.acl` via `delete_acl`; a resource that no longer exists afterwards (a deleted document, or an emptied container) loses its creator and owner, unless it is a container emptied under its own stored `.acr` |
 | `container_create` *(gated)* | typed `ldp:BasicContainer` graph + containment | slash-terminated IRIs only; records the session agent as the created container's creator, like `resource_put` does for a document |
+
+A document or container is created only under a name of its own: a URL with a fragment or
+with `.`/`..` segments is refused, and so is one that differs only in its last slash from an
+existing resource (`notes` beside `notes/`), also when a parent container would. The blank
+nodes of a document that `resource_put` writes get labels of their own, so that a query over
+several documents never joins them; writing the same content again is no change. A JSON-LD
+document with named graphs is refused, because a resource is a single graph.
 
 Key contracts: a resource the session cannot read errors **byte-identically** to a
 nonexistent one (existence non-disclosure, ERR-3); ACL writes are gated on
@@ -321,8 +333,8 @@ same `nlq` feature:
 
 - **`shapes`** (structured, **no LLM**, default build) — give it a **class IRI** and it
   returns the predicates instances of that class actually use, each with coverage,
-  observed datatypes / object-kind (IRI vs literal), observed range, and the
-  cardinalities the data proves (`min_count`/`max_count` emitted **only** when the data
+  observed datatypes / object-kind (IRI vs literal), observed range (all counted on the
+  instances of that class only), and the cardinalities the data proves (`min_count`/`max_count` emitted **only** when the data
   establishes the bound). The **client's own** LLM grounds NL→SPARQL on this. Reuses the
   introspection miner; describes the **effective** schema (what the graph asserts), not an
   aspirational contract.
@@ -392,7 +404,11 @@ receiving them is what lets that revision sit in `SUPPORTED_PROTOCOL_VERSIONS`. 
 is dispatched element by element, in order, against the same server, and answered with
 an array of the non-notification responses; a batch of nothing but notifications gets no
 response at all, an empty array is answered with a single `-32600` error object, and a
-malformed element gets its own null-id error without voiding the rest of the batch.
+malformed element gets an error of its own without voiding the rest of the batch.
+Text that is not JSON is answered with `-32700`. JSON that is no request is answered with
+`-32600`, under its `id` where that is a string or a number and otherwise under `null`; a
+request whose `id` is `null` is such an error, not a notification. A response gets no answer,
+because the server sends no requests.
 Batches are accepted whatever revision was negotiated — an array is only ever emitted in
 reply to an array, so a client on a batch-free revision is never handed one it did not
 ask for.
