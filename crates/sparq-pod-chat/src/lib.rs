@@ -39,9 +39,10 @@ mod schema;
 pub use evidence::{Evidence, Statement};
 pub use plan::Step;
 pub use sparq_nlq::Llm;
-pub use sparq_pod_mirror::Mirror;
+pub use sparq_pod_mirror::{Axiom, Mirror, Schema};
 
 use evidence::{of_passage, of_query, statements};
+use oxrdf::NamedNode;
 use plan::{Problem, Steps};
 use sparq_engine::QueryBudget;
 use sparq_nlq::constrain::unknown_terms;
@@ -117,6 +118,9 @@ pub struct Reply {
     pub unsupported: usize,
     /// What was done to find the evidence.
     pub steps: Vec<Step>,
+    /// The statements about classes and properties that the evidence could be based on, if the
+    /// mirror has a [schema](Mirror::with_schema).
+    pub axioms: BTreeSet<Axiom>,
     /// The number of pods, with those that are missing.
     pub pods: usize,
     /// The storage of each pod that could not be read, and why.
@@ -135,10 +139,13 @@ struct Findings {
     evidence: Vec<Evidence>,
     blocks: Vec<Block>,
     undecided: Vec<String>,
+    axioms: BTreeSet<Axiom>,
 }
 
 /// How many earlier questions the models see.
 const MEMORY: usize = 10;
+/// How many statements about classes and properties are written out for a person.
+const SHOWN: usize = 10;
 
 impl<P: Llm, W: Llm> Conversation<P, W> {
     /// The planner learns the questions and the names of the classes and properties in the pods.
@@ -220,6 +227,7 @@ impl<P: Llm, W: Llm> Conversation<P, W> {
             undecided: findings.undecided,
             unsupported,
             steps: self.steps[steps].to_vec(),
+            axioms: findings.axioms,
             pods: self.mirror.storages().count(),
             missing: self.mirror.missing(),
         })
@@ -234,7 +242,14 @@ impl<P: Llm, W: Llm> Conversation<P, W> {
                 for step in &new {
                     let Step::Query(query) = step else { continue };
                     let query = plan::parse(query, &declared)?;
-                    let unknown = unknown_terms(self.mirror.graph(), &query);
+                    let mut unknown = unknown_terms(self.mirror.graph(), &query);
+                    if let Some(schema) = self.mirror.schema() {
+                        unknown.retain(|term| {
+                            let name = NamedNode::new_unchecked(&term.iri);
+                            let below = schema.below(&name, |name| self.mirror.uses(name));
+                            below.is_empty()
+                        });
+                    }
                     // The second time, it is a question about something that is not there.
                     if first && !unknown.is_empty() {
                         let names = unknown.iter().map(|term| format!("<{}>", term.iri));
@@ -313,6 +328,7 @@ impl<P: Llm, W: Llm> Conversation<P, W> {
                          too many results."
                             .to_owned()
                     })?;
+                    findings.axioms.extend(answer.axioms);
                     match answer.found {
                         None => findings.undecided.push(query.clone()),
                         Some(found) if found.vars.is_empty() => {
@@ -471,6 +487,30 @@ impl fmt::Display for Reply {
             if !sources.is_empty() {
                 writeln!(f, "[{number}] {}", sources.join(" "))?;
             }
+        }
+        if !self.axioms.is_empty() {
+            writeln!(
+                f,
+                "These statements about words of the data were taken into account:"
+            )?;
+        }
+        for axiom in self.axioms.iter().take(SHOWN) {
+            let Axiom {
+                subject,
+                predicate,
+                object,
+                source,
+            } = axiom;
+            let predicate = schema::split(predicate.as_str()).1;
+            let [subject, object] = [subject, object].map(|name| name.as_str());
+            writeln!(
+                f,
+                "{subject} {predicate} {object}, from {}",
+                source.as_str()
+            )?;
+        }
+        if let more @ 1.. = self.axioms.len().saturating_sub(SHOWN) {
+            writeln!(f, "and {more} more")?;
         }
         if !self.undecided.is_empty() {
             writeln!(

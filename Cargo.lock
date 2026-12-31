@@ -6754,6 +6754,8 @@ dependencies = [
  "sparq-engine",
  "sparq-fedclient",
  "sparq-pod-testbed",
+ "sparq-reason",
+ "sparq-spargebra",
  "sparq-text",
  "sparq-vectors",
 ]

@@ -1,7 +1,7 @@
 # Search and conversation over data in about 100 Solid pods
 
 **Status:** design record, 2026-12-30, for [#2948](https://github.com/sparq-org/sparq/issues/2948)
-(bead `sq-0xquh`). Steps 1 to 6 of the plan (§10) have been built since. It continues
+(bead `sq-0xquh`). Steps 1 to 7 of the plan (§10) have been built since. It continues
 [`structure-aware-vectorisation.md`](structure-aware-vectorisation.md), which covers one graph.
 Statements about the code were checked against `main` at `81173eef5`. The record holds no
 measurements of sparq. Numbers from papers carry their source.
@@ -355,7 +355,7 @@ The argument above is the reason.
 ### 7.2 What follows
 
 - **Mirrored pods:** compute the closure locally over all views. `MaterializedOwlGraph` keeps it up to
-  date when a pod changes.
+  date when a pod changes. The first version rewrites the query here too (§7.4).
 - **Remote pods, RDFS and OWL 2 QL:** extend the *query* with the collected schema. `sparq-reason-ql`
   (experimental) rewrites a query into a union, so pods need no reasoner. A question for `Person` then also asks for
   the subclasses. Pods can keep answering from plain data.
@@ -375,6 +375,35 @@ The argument above is the reason.
   vectors only *propose* a mapping, and the answer marks what depends on it.
 - **The same person in two pods:** equal WebIDs are the same. Everything else (equal e-mail, functional
   property) is an inference and is shown as one.
+
+### 7.4 The first version
+
+`Schema` in `sparq-pod-mirror` rewrites the query for mirrored pods too, instead of computing the
+closure of the mirror as §7.2 proposed. The reasons are:
+
+- Each solution keeps its exact sources, because every triple that it is made of is in a pod.
+- An axiom counts at once when its resource is new, and no more when the reader may not read it any
+  more. There is nothing to take back.
+- `GRAPH` still looks into one resource.
+- The rewritten query is plain SPARQL, so the same code serves remote pods.
+
+`sparq-reason-ql` was not used. It covers unions of conjunctive queries under OWL 2 QL, and it finds
+more there: things that must exist although no triple names them. A conversation needs whole queries, with
+`OPTIONAL`, counts, negation, `GRAPH`, repeated paths and variables for properties, and each inferred
+triple has to count once.
+
+**What it covers:** subclasses, subproperties, domain, range, equivalent classes and properties, inverse and
+symmetric properties, and transitive ones as repeated paths. On random queries the result equals that over
+the closure of `sparq-reason`, for the joined data and for each named graph.
+
+**Authority** follows Hogan et al. An axiom says that one term is a part of another, and it has to come
+from where the narrower term is defined: the document of a vocabulary, or a resource in a pod for its own
+`#` terms. For two equivalent or inverse properties, each half counts by itself. The reader's own
+mapping counts in full. Other axioms in pods are ignored, also for the data of the same pod. The rule
+in §7.3 would allow that, but then the same query would mean something else in each pod.
+
+**Not covered:** `sameAs` and functional properties, which need rounds over the data, and classes that only
+exist as a restriction.
 
 ## 8. A conversation
 
@@ -496,7 +525,7 @@ Solid server. Work in `sparq-fedclient` is agreed with whoever extends that crat
 | 4. Mirror | Load the views, keep them current per resource, ask again before citing, drop on refusal | new crate `sparq-pod-mirror` | Property E holds; local results equal the reference |
 | 5. Comparable scores | Keyword search with given counts, counts per resource, exact deletion; merge function for keywords and vectors that refuses unequal provenance | `sparq-text`, `sparq-vectors` | Merged ranking equals the ranking of one index on random splits |
 | 6. Conversation | Turn loop over named graphs, planning without pod text, permission for values, citations with pod and resource | new crate `sparq-pod-chat`, then `sparq-mcp` | Recorded replies pass the question set, including the planted instruction |
-| 7. Inference | Collect schemas, accept axioms by authority, rewrite for remote pods, bounded rounds for recursive rules | `sparq-introspect`, `sparq-reason-ql`, mirror crate | §7.1 is a property test; results equal the closure of the reference |
+| 7. Inference | Collect schemas, accept axioms by authority, rewrite queries; bounded rounds for `sameAs` later | mirror crate (§7.4) | §7.1 is a property test; results equal the closure of the reference |
 | 8. Search in the pod | Segments per resource, text and vector search over the caller's view, entry in the service description | `sparq-lws-core` | Adding an unreadable resource changes no byte of any answer |
 | 9. Measure and decide | Routing by similarity, approximate search, thresholds for mirror or remote | benchmark | A decision with numbers for each |
 

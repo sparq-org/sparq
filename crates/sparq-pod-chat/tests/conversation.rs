@@ -3,7 +3,8 @@
 
 use oxrdf::vocab::xsd;
 use oxrdf::{NamedNode, Term};
-use sparq_pod_chat::{Conversation, Limits, Llm, Mirror, Reply, Step};
+use sparq_core::Graph;
+use sparq_pod_chat::{Conversation, Limits, Llm, Mirror, Reply, Schema, Step};
 use sparq_pod_testbed::{person, Document, Fault, Pod, Readers, Testbed, World};
 use std::cell::RefCell;
 use std::collections::{BTreeSet, VecDeque};
@@ -835,4 +836,66 @@ ns1:at_the-end (1 pod): foaf:Person, ns1:Friend -> blank node, triple term
 ns1:born (1 pod): foaf:Person, ns1:Friend -> xsd:date
 and 1 more"
     );
+}
+
+/// The planner learns what a schema adds, and the reply says which statements it took from it.
+#[test]
+fn the_meaning_of_names_counts() {
+    let foaf = "http://xmlns.com/foaf/0.1/";
+    let pods = small(&format!(
+        "<urn:a> a <https://my.example/v#Student> ; <{foaf}name> \"Ann\" ; <{foaf}knows> <urn:b> .
+         <urn:b> a <https://my.example/v#Teacher> ; <{foaf}name> \"Ben\" .
+         <urn:c> a <https://my.example/v#Dog> , <https://my.example/v#Cat> , <{foaf}Person> ."
+    ));
+    let rules = Graph::load_str(
+        &format!(
+            "@prefix : <https://my.example/v#> . @prefix foaf: <{foaf}> .
+             @prefix rdfs: <http://www.w3.org/2000/01/rdf-schema#> .
+             :Student rdfs:subClassOf foaf:Person . :Teacher rdfs:subClassOf foaf:Person .
+             :Dog rdfs:subClassOf foaf:Agent . :Cat rdfs:subClassOf foaf:Agent .
+             foaf:Person rdfs:subClassOf foaf:Agent . :Ghost rdfs:subClassOf :Spirit .
+             foaf:knows rdfs:subPropertyOf :met ."
+        ),
+        "turtle",
+    );
+    let mut schema = Schema::default();
+    schema.trust(
+        &NamedNode::new_unchecked("https://my.example/rules"),
+        &rules.unwrap(),
+    );
+    let mirror = mirror(&pods, &person(0)).with_schema(schema);
+    let planner = Script::default();
+    let mut talk = Conversation::new(mirror, &planner, Echo);
+
+    // Neither foaf:Agent nor ns1:met is in the data.
+    planner.say(&sparql(
+        "SELECT ?name { ?a a foaf:Agent ; ns1:met ?b ; foaf:name ?name }",
+    ));
+    let reply = talk.ask("Who met someone?").unwrap();
+    let prompt = planner.prompts().remove(0);
+    let start = prompt.find("A query for a name").unwrap();
+    let end = prompt.find("The next step").unwrap();
+    assert_eq!(
+        prompt[start..end].trim(),
+        "A query for a name on the left also finds what the data says with those on the right:
+foaf:Agent: foaf:Person, ns1:Cat, ns1:Dog, ns1:Student, ...
+foaf:Person: ns1:Student, ns1:Teacher
+ns1:met: foaf:knows"
+    );
+    assert_eq!(evidence(&reply), ["name: \"Ann\""]);
+    assert_eq!(reply.axioms.len(), 6);
+    let text = reply.to_string();
+    let knows = format!("{foaf}knows subPropertyOf https://my.example/v#met");
+    let line = format!("{knows}, from https://my.example/rules");
+    assert!(text.lines().any(|l| l == line), "{text}");
+    assert!(!text.contains("Ghost"));
+
+    // What has no data is still a reason to ask the planner again.
+    planner.say(&sparql("ASK { ?a a ns1:Spirit }"));
+    planner.say(&sparql("ASK { ?a a foaf:Person }"));
+    let reply = talk.ask("Are there spirits?").unwrap();
+    assert!(planner.prompts()[1].contains("No pod uses the classes or properties"));
+    assert_eq!(evidence(&reply), ["yes"]);
+    assert_eq!(reply.axioms.len(), 2);
+    assert!(!reply.to_string().contains("more"));
 }

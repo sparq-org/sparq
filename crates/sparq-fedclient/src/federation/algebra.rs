@@ -337,7 +337,7 @@ fn loops(subject: &TermPattern, object: &TermPattern) -> bool {
 }
 
 /// Change `g` from the inside out: `pattern` gets each pattern and `value` each expression.
-fn edit(g: &mut G, pattern: &mut dyn FnMut(&mut G), value: &mut dyn FnMut(&mut E)) {
+pub(super) fn edit(g: &mut G, pattern: &mut dyn FnMut(&mut G), value: &mut dyn FnMut(&mut E)) {
     match g {
         G::Bgp { .. } | G::Path { .. } | G::Values { .. } => {}
         G::Join { left, right }

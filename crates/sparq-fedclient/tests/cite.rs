@@ -262,6 +262,42 @@ fn limits_are_an_error() {
     }
 }
 
+/// Only the solutions of the answer need sources, not all that the pattern has.
+#[test]
+fn a_limit_also_limits_the_search() {
+    // A ring of thirty people, so there is a path from each to each along all steps.
+    let mut ring: Vec<_> = (0..30)
+        .map(|i| {
+            (
+                format!("d{i}"),
+                triples(&format!("n{i} knows n{}", (i + 1) % 30)),
+            )
+        })
+        .collect();
+    ring.push(("d30".to_owned(), triples("n0 knows _:x")));
+    let data = dataset(ring.iter().map(|(name, text)| (&name[..], text.clone())));
+    let budget = QueryBudget {
+        max_rows: Some(5_000),
+        ..QueryBudget::unlimited()
+    };
+    for (query, sources) in [
+        ("SELECT ?x ?y { ?x :knows+ ?y FILTER(isIRI(?y)) }", 30),
+        (
+            "SELECT ?x ?y { ?x :knows+ ?y OPTIONAL { ?x :likes ?z } FILTER(isIRI(?y)) }",
+            30,
+        ),
+        // A table of the solutions can't have blank nodes.
+        ("SELECT ?x ?y { ?x :knows+ ?y FILTER(isBlank(?y)) }", 31),
+    ] {
+        let query = format!("PREFIX : <urn:> {query}");
+        assert!(cite_with_budget(&data, &query, &budget).is_err());
+        let found = cite_with_budget(&data, &format!("{query} LIMIT 3"), &budget);
+        let found = found.expect(&query);
+        assert_eq!(found.rows.len(), 3);
+        assert!(found.rows.iter().all(|row| row.sources.len() == sources));
+    }
+}
+
 /// xorshift64*
 struct Rng(u64);
 

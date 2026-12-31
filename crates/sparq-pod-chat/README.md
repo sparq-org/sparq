@@ -10,8 +10,8 @@ statement. It works on a local copy (`sparq-pod-mirror`), so no pod sees a quest
   writes starts a search or a request.
 - A later question can use what earlier steps find. They run again each time, so data that the
   reader may not read any more is in no later answer.
-- `Reply` has the sentences with their evidence and its resources, the pods that are missing, and
-  what was left out.
+- `Reply` has the sentences with their evidence and its resources, the pods that are missing,
+  what was left out, and the statements about classes and properties that were used.
 
 You connect the models through the `Llm` trait of `sparq-nlq`. The tests use written replies.
 

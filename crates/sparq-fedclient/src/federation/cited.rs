@@ -1,16 +1,17 @@
 //! Which named graphs support each solution of a query over all of them.
 
 use super::algebra::{
-    all_of, anchored, children, name_shared_blanks, reads, scope, set_time, walk, Vars,
+    all_of, anchored, certain, children, edit, joined, name_shared_blanks, reads, restrict, scope,
+    set_time, walk, Vars,
 };
 use super::{now, QueryError};
 use oxrdf::{NamedNode, Term, Variable};
 use spargebra::algebra::{Expression as E, GraphPattern as G, PropertyPathExpression as P};
-use spargebra::term::{NamedNodePattern as N, TermPattern as T, TriplePattern};
+use spargebra::term::{GroundTerm, NamedNodePattern as N, TermPattern as T, TriplePattern};
 use spargebra::Query;
 use sparq_core::Graph;
-use sparq_engine::{PreparedQuery, QueryBudget};
-use std::collections::{BTreeSet, HashMap};
+use sparq_engine::{PreparedQuery, QueryBudget, QueryResult};
+use std::collections::{BTreeSet, HashMap, HashSet};
 
 /// The answer of [`cite`].
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -121,8 +122,16 @@ pub fn cite_with_budget(
     };
     let mut sources: HashMap<Vec<Option<Term>>, BTreeSet<NamedNode>> = HashMap::new();
     if !answer.is_empty() {
+        let known = few(&answer, &certain(top, false));
         for pattern in citer.cite(top) {
-            let inner = Box::new(pattern);
+            let inner = Box::new(match &known {
+                Some((table, vars)) => {
+                    let mut pattern = restrict(&pattern, table, vars);
+                    edit(&mut pattern, &mut |g| start_with(table, g), &mut |_| {});
+                    project(pattern, &answer.vars)
+                }
+                None => pattern,
+            });
             for mut row in run(G::Distinct { inner })?.rows {
                 let source = row.pop().flatten();
                 let sources = sources.entry(row).or_default();
@@ -143,6 +152,50 @@ pub fn cite_with_budget(
         rows: rows.collect(),
         vars: vars.map(|v| v.as_str().to_owned()).collect(),
     })
+}
+
+/// How many solutions there can be, so that only their sources are looked for and not those of
+/// all that the pattern has.
+const FEW: usize = 1_000;
+
+/// The solutions as a table with the variables of `certain`, if there are few. A table can't have
+/// blank nodes, so it is without the variables that have one.
+fn few(answer: &QueryResult, certain: &Vars) -> Option<(G, Vars)> {
+    if answer.rows.len() > FEW {
+        return None;
+    }
+    let mut columns = Vec::new();
+    for (i, variable) in answer.vars.iter().enumerate() {
+        let values = answer.rows.iter().map(|row| {
+            let value = row[i].clone()?;
+            GroundTerm::try_from(value).ok().map(Some)
+        });
+        if let (true, Some(values)) = (certain.contains(variable), values.collect()) {
+            columns.push((variable.clone(), values));
+        }
+    }
+    let (variables, columns): (Vec<_>, Vec<Vec<_>>) = columns.into_iter().unzip();
+    let row = |i: usize| columns.iter().map(|column| column[i].clone()).collect();
+    let rows: HashSet<Vec<_>> = (0..answer.rows.len()).map(row).collect();
+    let vars: Vars = variables.iter().cloned().collect();
+    let table = G::Values {
+        variables,
+        bindings: rows.into_iter().collect(),
+    };
+    (!vars.is_empty()).then_some((table, vars))
+}
+
+/// If `g` joins `table` with a join, makes one join of all parts. The engine goes from left to
+/// right then, and the table limits each step.
+fn start_with(table: &G, g: &mut G) {
+    let changed = match g {
+        G::Join { left, right } if **left == *table => {
+            let parts = joined(right).into_iter().cloned();
+            parts.fold(table.clone(), join)
+        }
+        _ => return,
+    };
+    *g = changed;
 }
 
 /// Rewrites a pattern so that one more variable, [`source`], has the names of the graphs of its
@@ -183,8 +236,9 @@ impl Citer {
                 path,
                 object,
             } => {
+                // The path itself is for the solutions without a step.
                 let cited = self.path(subject, path, object, &mut 0).into_iter();
-                cited.map(|cited| left_join(g.clone(), cited)).collect()
+                cited.map(|cited| union(g.clone(), cited)).collect()
             }
             G::Values { .. } => vec![],
             G::Graph { name, inner } => {

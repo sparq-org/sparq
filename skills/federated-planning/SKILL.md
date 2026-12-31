@@ -258,6 +258,8 @@ for (pod, why) in &answer.missing {
 - **Questions in everyday words:** `mirror.find("who walks a dog in the rain?", 10)?` joins the
   ranks of `search_any` and, if there is an embedder, of `nearest`. `about(&passage)` gives the
   properties of what was found.
+- **What follows:** `with_schema(schema)` makes queries find what follows from statements such as
+  "each student is a person". See the next section.
 - **Queries of others:** `query_with_budget(sparql, &budget)` stops a query that takes too long
   or gets too many rows.
 - **Other searches:** `graph()` is a normal `Graph` with one named graph for each resource and
@@ -272,6 +274,42 @@ for (pod, why) in &answer.missing {
 
 `sparq_fedclient::cite(&graph, sparql)` finds the sources of each solution in any graph whose
 default graph is the union of its named graphs. `cite_with_budget` does it with limits.
+
+### Use what classes and properties mean
+
+People describe the same things with different words. A `Schema` of `sparq-pod-mirror` says what
+includes what, and queries then find it without a reasoner:
+
+```rust
+use sparq_pod_mirror::{Mirror, Schema};
+
+let mut schema = Schema::default();
+schema.vocabulary(&foaf, &foaf_document); // the graph behind http://xmlns.com/foaf/0.1/
+schema.trust(&my_rules, &rules);          // a mapping that you wrote or chose
+
+let mut mirror = Mirror::new(&http).with_schema(schema);
+mirror.load(&pods);
+let answer = mirror.query("SELECT ?x { ?x a <http://xmlns.com/foaf/0.1/Agent> }")?;
+for axiom in &answer.axioms {
+    println!("{} {} {}", axiom.subject, axiom.predicate, axiom.object); // and its source
+}
+```
+
+- **These statements count:** `rdfs:subClassOf`, `rdfs:subPropertyOf`, `rdfs:domain`,
+  `rdfs:range`, `owl:equivalentClass`, `owl:equivalentProperty`, `owl:inverseOf`, and the types
+  `owl:SymmetricProperty` and `owl:TransitiveProperty`, between IRIs. All others are ignored,
+  such as `owl:sameAs`, functional properties and restrictions.
+- **Who may say it:** a statement counts only from where its term is defined. `vocabulary` takes
+  those about terms in its namespace, and `resource` those about the resource and its `#` parts.
+  The mirror does the latter for each resource of the pods. So no pod can change what the data
+  of others means. `trust` takes all, so use it only for what you wrote or chose.
+- **`answer.axioms`** has the statements that a solution could be based on. If one comes from a
+  pod, that resource is asked for again too. `mirror.uses(&name)` says whether the data has a
+  class or property at all.
+- **Pods that are not copied:** `schema.rewrite(sparql, |_| true)?.query` is the same query with
+  all that follows written into it. Send it to a `Federation`. No pod needs a reasoner. The
+  pods then see the names in it.
+- **Errors:** `SERVICE`, `LATERAL`, and `a` or `!` inside of a path with `*`, `+` or `?`.
 
 ### A conversation about private pods
 
@@ -303,6 +341,8 @@ for statement in &reply.statements {
 - **Later questions** can use what earlier steps find. The plan names the step, as in
   `VALUES ?x { <step:3> }`, and the step runs again. So what the reader may not read any more is
   in no later answer.
+- **Words with a meaning:** if the mirror has a schema, the planner learns which names include
+  others, and `reply.axioms` has the statements that were taken into account.
 - **Missing pods** are in `reply.missing`. A query that needs all pods, such as a count, then has
   no result and is in `reply.undecided`.
 - **Limits:** `with_limits` sets how many hits, lines, characters, rows and seconds a step can

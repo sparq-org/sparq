@@ -2,7 +2,7 @@
 //! pods use them. No text from a pod is among them, not even a label.
 
 use oxrdf::vocab::{rdf, xsd};
-use oxrdf::Term;
+use oxrdf::{NamedNode, Term};
 use sparq_pod_mirror::Mirror;
 use std::collections::{HashMap, HashSet};
 use std::fmt::Write;
@@ -31,7 +31,8 @@ const KNOWN: &[(&str, &str)] = &[
 
 /// How many classes, and how many properties, the description has at most.
 const MAX_NAMES: usize = 200;
-/// How many kinds of subjects, and of values, it has for a property.
+/// How many kinds of subjects, and of values, it has for a property, and how many narrower names
+/// for a wide one.
 const MAX_KINDS: usize = 4;
 
 /// The prefixes that queries can use. One that was given stays the same.
@@ -200,6 +201,45 @@ pub(crate) fn describe(mirror: &Mirror, prefixes: &mut Prefixes) -> String {
         let _ = writeln!(text, "{property} ({}): {subjects} -> {values}", count(pods));
     }
     left_out(&mut text, more);
+
+    let mut wide: HashMap<&str, (HashSet<&str>, String)> = HashMap::new();
+    if let Some(schema) = mirror.schema() {
+        let pods_of = |name: &NamedNode| {
+            let property = properties.get(name.as_str()).map(|known| &known.pods);
+            classes.get(name.as_str()).or(property)
+        };
+        let (wide_classes, wide_properties) = schema.names();
+        for name in wide_classes.union(&wide_properties) {
+            let below = schema.below(name, |name| pods_of(name).is_some());
+            let pods = below.iter().filter_map(pods_of).flatten().copied();
+            let pods: HashSet<_> = pods.collect();
+            let (shown, more) = first(
+                below.iter().map(|name| {
+                    let pods = pods_of(name).map_or(0, HashSet::len);
+                    (name.as_str(), pods)
+                }),
+                MAX_KINDS,
+            );
+            if !shown.is_empty() {
+                let names = shown.into_iter().map(|(name, _)| prefixes.shorten(name));
+                let names = names.chain((more > 0).then(|| "...".to_owned()));
+                let names = names.collect::<Vec<_>>().join(", ");
+                wide.insert(name.as_str(), (pods, names));
+            }
+        }
+    }
+    let (shown, more) = first(
+        wide.iter().map(|(name, (pods, _))| (*name, pods.len())),
+        MAX_NAMES,
+    );
+    if !shown.is_empty() {
+        text += "A query for a name on the left also finds what the data says with those on the \
+                 right:\n";
+        for (name, _) in shown {
+            let _ = writeln!(text, "{}: {}", prefixes.shorten(name), wide[name].1);
+        }
+        left_out(&mut text, more);
+    }
     let used = prefixes
         .all()
         .filter(|(prefix, _)| text.contains(&format!("{prefix}:")));

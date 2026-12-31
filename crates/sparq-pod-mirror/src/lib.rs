@@ -4,7 +4,8 @@
 //! every other tool for one graph work on [`Mirror::graph`], and the pods see nothing of the
 //! question. Rights can end, so [`Mirror::query`] asks the pods again for the resources behind an
 //! answer before it returns it. [`Mirror::search`] does the same for a search by words, and
-//! [`Mirror::nearest`] for one by meaning.
+//! [`Mirror::nearest`] for one by meaning. With a [`Schema`], queries also find what follows from
+//! statements about classes and properties, such as that each student is a person.
 //!
 //! ```no_run
 //! use sparq_fedclient::{EgressGuard, SignedHttp, Storage};
@@ -35,12 +36,15 @@
 
 #![forbid(unsafe_code)]
 
+mod schema;
 mod search;
 mod view;
 
+pub use schema::{Axiom, Rewritten, Schema};
 pub use search::{Found, Passage};
 pub use sparq_fedclient::{Cited, CitedRow};
 
+use oxrdf::vocab::rdf;
 use oxrdf::{NamedNode, Term};
 use sparq_core::dict::Id;
 use sparq_core::Graph;
@@ -60,9 +64,17 @@ pub struct Mirror {
     /// The number of resources that have a triple of the default graph.
     holders: HashMap<[Id; 3], usize>,
     indexes: search::Indexes,
+    beliefs: Option<Beliefs>,
     /// How many resources were stored, to keep the blank nodes of each apart.
     stored: usize,
     revision: u64,
+}
+
+/// What follows from what.
+struct Beliefs {
+    given: Schema,
+    /// With what the resources say about their own terms.
+    all: Schema,
 }
 
 struct Pod {
@@ -83,6 +95,9 @@ pub struct Answer {
     /// for the same queries as with
     /// [`Federation::query_partial`](sparq_fedclient::Federation::query_partial).
     pub found: Option<Cited>,
+    /// The statements about classes and properties that a solution could be based on, if there is
+    /// a [schema](Mirror::with_schema).
+    pub axioms: Vec<Axiom>,
     /// The storage of each pod that is not in the mirror, and why.
     pub missing: Vec<(String, String)>,
 }
@@ -107,6 +122,7 @@ impl Mirror {
             graph: Graph::new(),
             holders: HashMap::new(),
             indexes: search::Indexes::default(),
+            beliefs: None,
             stored: 0,
             revision: 0,
         }
@@ -123,6 +139,48 @@ impl Mirror {
     pub fn with_max_triples(mut self, max: usize) -> Mirror {
         self.max_rows = Some(max);
         self
+    }
+
+    /// Makes the answers of [`query`](Self::query) take into account what follows from `schema`.
+    ///
+    /// What a resource in the mirror says about its own terms is added, as with
+    /// [`Schema::resource`]. If an answer uses it, the resource is read again like those of the
+    /// solutions.
+    pub fn with_schema(mut self, schema: Schema) -> Mirror {
+        let all = Schema::default();
+        self.beliefs = Some(Beliefs { given: schema, all });
+        self.learn();
+        self
+    }
+
+    /// The [given schema](Self::with_schema) with what the resources say about their own terms.
+    pub fn schema(&self) -> Option<&Schema> {
+        self.beliefs.as_ref().map(|beliefs| &beliefs.all)
+    }
+
+    /// Whether the data has a thing with this class, or a triple with this property. A statement
+    /// about the name alone doesn't count.
+    pub fn uses(&self, name: &NamedNode) -> bool {
+        let term = Term::from(name.clone());
+        let a = rdf::TYPE.into_owned();
+        let patterns = [
+            self.graph.pattern(None, Some(name), None),
+            self.graph.pattern(None, Some(&a), Some(&term)),
+        ];
+        let mut patterns = patterns.iter().flatten();
+        patterns.any(|pattern| self.graph.store().estimate(pattern) > 0)
+    }
+
+    fn learn(&mut self) {
+        let Some(beliefs) = &mut self.beliefs else {
+            return;
+        };
+        beliefs.all = beliefs.given.clone();
+        for (name, graph) in self.graph.named() {
+            if let Term::NamedNode(name) = name {
+                beliefs.all.resource(name, graph);
+            }
+        }
     }
 
     /// Copies pods, or copies them again. Each is given by the URL of its storage, which all its
@@ -297,11 +355,22 @@ impl Mirror {
         sparql: &str,
         budget: &QueryBudget,
     ) -> Result<Answer, String> {
-        let found = self.confirm(|graph| {
-            let found = cite_with_budget(graph, sparql, budget).map_err(|e| e.to_string())?;
+        let (found, axioms) = self.confirm_here(|mirror| {
+            let (query, axioms) = match mirror.schema() {
+                Some(schema) => {
+                    let rewritten = schema.rewrite(sparql, |name| mirror.uses(name))?;
+                    (rewritten.query, rewritten.axioms)
+                }
+                None => (sparql.to_owned(), Vec::new()),
+            };
+            let found = cite_with_budget(&mirror.graph, &query, budget);
+            let found = found.map_err(|e| e.to_string())?;
             let sources = found.rows.iter().flat_map(|row| &row.sources);
-            let sources = sources.cloned().collect();
-            Ok((found, sources))
+            // Other sources of the schema are not in a pod.
+            let own = axioms.iter().map(|axiom| &axiom.source);
+            let own = own.filter(|source| mirror.pod_of(source).is_some());
+            let sources = sources.chain(own).cloned().collect();
+            Ok(((found, axioms), sources))
         })?;
         let missing = self.missing();
         // An ASK that found nothing has no variables and no rows.
@@ -309,6 +378,7 @@ impl Mirror {
         let sure = missing.is_empty() || !is_false && more_data_only_adds(sparql);
         Ok(Answer {
             found: sure.then_some(found),
+            axioms,
             missing,
         })
     }
@@ -460,6 +530,7 @@ impl Mirror {
         });
         let new: Vec<_> = new.collect();
         self.graph.extend_named(new).expect(IN_MEMORY);
+        self.learn();
     }
 }
 

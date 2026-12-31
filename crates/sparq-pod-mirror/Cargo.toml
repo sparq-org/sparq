@@ -10,6 +10,7 @@ description = "A local copy of what one reader may read in many Solid pods, chec
 
 [dependencies]
 oxrdf = { workspace = true }
+spargebra = { workspace = true }
 sparq-core = { path = "../sparq-core" }
 sparq-engine = { path = "../sparq-engine" }
 sparq-fedclient = { path = "../sparq-fedclient", features = ["federate"] }
@@ -18,3 +19,4 @@ sparq-vectors = { path = "../sparq-vectors" }
 
 [dev-dependencies]
 sparq-pod-testbed = { path = "../sparq-pod-testbed" }
+sparq-reason = { path = "../sparq-reason" }

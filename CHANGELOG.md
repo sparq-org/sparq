@@ -114,6 +114,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **sparq-pod-chat:** new internal crate. `Conversation` answers questions in everyday words
   from a `Mirror`, each statement with its sources. One language model plans without seeing
   text from the pods, another writes from numbered evidence (#2948).
+- **sparq-pod-mirror:** with `Mirror::with_schema`, queries find what follows from statements
+  about classes and properties, such as "each student is a person". A statement counts only
+  from where its term is defined, or from the reader. `Schema::rewrite` does the same for
+  queries to remote sources (#2948).
 - **sparq-fedclient:** `Federation::query_partial` goes on without the sources that fail or
   miss a deadline, and reports what came from each. It gives no answer where missing data
   could make a solution wrong, such as a count. Pattern probes now run at the same time, so
