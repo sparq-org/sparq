@@ -322,6 +322,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - **sparq-engine:** `MIN` and `MAX` over very long values stop at the query's deadline.
 
+- **sparq-engine, sparq-substrate:** integers beyond 64 bits stay `xsd:integer`, exact up to 128 bits. `9223372036854775807 + 1`
+  gave the `xsd:double` `9.223372036854776E18`, `9223372036854775808 + 1` an `xsd:decimal`, and `xsd:integer("99999999999999999999")`
+  no value. This also holds for `-`, `*`, `ABS`, `SUM`, `AVG` and `SUBSTR`. With `QueryBudget::canonical_answers`, the setting for
+  proofs, integers still end at 64 bits. New in `sparq-substrate`: `Num::Big`, `Num::integer`, `Num::narrow` and `Num::narrow_binop`.
+
 - **sparq-engine (`window-functions`):** `SUM` and `AVG` over a window give the same answers as the plain aggregates. They added
   everything as `xsd:double`, so decimals and integers above 2^53 were not exact, and the string `"5"` counted as a number. A value
   that is no number now leaves the frame without an answer. A running total no longer adds all earlier rows again for each row.

@@ -297,7 +297,7 @@ impl Length {
 /// a decimal. Outside, it is no number at all.
 fn factor(n: Num) -> Option<Option<Dec>> {
     match n {
-        Num::Int(_) | Num::Dec(_) => Some(n.to_dec()),
+        Num::Int(_) | Num::Big(_) | Num::Dec(_) => Some(n.to_dec()),
         // The shortest digits that mean this value, without an exponent.
         Num::Float(f) => (!f.is_nan()).then(|| Dec::parse(&f.to_string())),
         Num::Double(f) => (!f.is_nan()).then(|| Dec::parse(&f.to_string())),

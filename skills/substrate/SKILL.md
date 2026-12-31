@@ -36,7 +36,10 @@ let int_id: Option<Id> = inline_id_of_int(42);
 
 ### `numeric` — `#[cfg(feature = "numeric")]`
 
-The XSD numeric value tower: `Num` (`Int(i64)` / `Dec(Dec)` / `Float(f32)` / `Double(f64)`),
+The XSD numeric value tower: `Num` (`Int(i64)` / `Big(i128)` / `Dec(Dec)` / `Float(f32)` /
+`Double(f64)`). `Big` is an `xsd:integer` beyond `i64`; build integers with `Num::integer`, which
+picks the variant. `Num::narrow` and `Num::narrow_binop` are the arithmetic with integers of 64
+bits that proofs of query answers use. The feature also has
 the fixed-point `Dec` struct (EXACT integer/decimal arithmetic, no f64 rounding), `ArithOp`
 (`Add`/`Sub`/`Mul`/`Div`), `RoundMode`, `as_numeric` (classifies an `oxrdf::Literal` into the
 tower), and the XSD lexical helpers `split_decimal`, `parse_xsd_f64`, `parse_xsd_f32`,

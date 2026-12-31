@@ -410,6 +410,8 @@ pub struct QueryBudget {
     /// recognize numbers, strings, booleans, dateTime, date and language-tagged
     /// strings. Well-typed literals of two of these kinds are unequal. Distinct
     /// literals of any other datatype cannot be compared. Defaults to false.
+    /// Integer arithmetic ends at `i64`, as in proofs of query answers: a larger operand counts
+    /// as a decimal, a larger result is a double, and a cast to a larger integer fails.
     /// RDF term identity and the lexical forms of results are unchanged.
     /// Needs the default feature `canonical-answers`.
     #[cfg(feature = "canonical-answers")]

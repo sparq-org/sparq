@@ -465,6 +465,8 @@ default. With `default-features = false`, add it by name.
 Missing timezones mean UTC in comparisons of `xsd:dateTime` or `xsd:date` values.
 Dates start at local midnight. The terms, `TZ`, `TIMEZONE`, joins, grouping,
 `DISTINCT`, `MINUS` and `sameTerm` retain their usual behavior.
+Integer arithmetic ends at 64 bits, as in proofs of query answers: a larger operand
+counts as a decimal, a larger result is an `xsd:double`, and a cast to a larger integer fails.
 
 The comparison operators recognize numbers, `xsd:string`, `xsd:boolean`,
 `xsd:dateTime`, `xsd:date` and language-tagged strings. Well-typed literals of two
@@ -550,10 +552,11 @@ their existing promotion behavior.
 
 **Builtin value/error boundaries** — `isNumeric` checks lexical grammar and integer
 subtype facets, including `xsd:byte` range, separately from arithmetic capacity.
-A huge valid integer can be numeric while an operation exceeds the existing
-`i64`/`i128` value tower. Integer casts use the existing `i64` output range and
-truncate toward zero; out-of-range casts become expression errors (unbound BIND
-or projected cells, excluded FILTER rows). `SUBSTR` requires valid integer or derived
+Integer arithmetic, `SUM` and casts to `xsd:integer` are exact up to 128 bits
+(`i128`), so `9223372036854775807 + 1` is `9223372036854775808`. A result of
+integers beyond that is an `xsd:double`. Integer casts truncate toward zero;
+casts beyond 128 bits become expression errors (unbound BIND or projected cells,
+excluded FILTER rows). A longer valid integer is still numeric. `SUBSTR` requires valid integer or derived
 integer start/length operands, rejecting decimal, float, double and invalid facets.
 This follows SPARQL's declared integer argument signature; the linked XPath
 `substring` function has a wider numeric signature, so this is an explicit

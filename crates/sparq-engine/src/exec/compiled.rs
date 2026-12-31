@@ -501,8 +501,8 @@ pub(super) fn eval_exists_inner(
     }))
 }
 
-// Num::neg promotes an overflowing integer or decimal to double. Decline
-// these images before the tie recheck can negate the original digits. Nearby
+// Num::neg promotes a decimal beyond i128 to double, and in canonical answers
+// an integer beyond i64 too. Decline these images before the tie recheck can negate the original digits. Nearby
 // values sharing an image also take the typed path, which knows their tier.
 // A scaled decimal with an i128::MIN mantissa already misses the cache.
 fn cached_negation(value: f64) -> Option<f64> {
@@ -510,7 +510,8 @@ fn cached_negation(value: f64) -> Option<f64> {
 }
 
 // The arithmetic shortcut widens integers to Dec, losing the distinction
-// between i64::MIN (negation overflows) and the same decimal (it fits).
+// between i64::MIN (its negation is a double in canonical answers) and the
+// same decimal (it fits).
 fn decimal_negation(d: Dec) -> Option<Dec> {
     if d.scale == 0 && d.mant == i128::from(i64::MIN) {
         return None;
@@ -1393,6 +1394,7 @@ pub(super) fn unary_plus(value: Value) -> Value {
 pub(super) fn integer_argument(v: &Value) -> Option<i128> {
     match v {
         Value::Num(Num::Int(n)) => Some(i128::from(*n)),
+        Value::Num(Num::Big(n)) => Some(*n),
         Value::Term(Term::Literal(l))
             if l.language().is_none()
                 && sparq_core::is_integer_datatype(l.datatype().as_str())
@@ -2934,7 +2936,6 @@ fn eval_cast(iri: oxrdf::NamedNodeRef<'_>, v: &Value) -> Option<Value> {
         }
         if let Some(n) = src_num() {
             let s = match n {
-                Num::Int(i) => i.to_string(),
                 Num::Dec(d) => dec_trim(d),
                 // plain shortest decimal form, never scientific ("0E1" -> "0",
                 // "1.25"^^xsd:float -> "1.25")
@@ -3002,37 +3003,32 @@ fn eval_cast(iri: oxrdf::NamedNodeRef<'_>, v: &Value) -> Option<Value> {
     }
     if target == XsdCast::Integer {
         // Truncate toward zero; strings must be valid xsd:integer lexicals.
+        let integer = |i: Option<i128>| numeric_capacity::integer(i).map_or(Value::Error, Value::Num);
         if let Some(b) = as_bool_val(v) {
             return Some(Value::Num(Num::Int(b as i64)));
         }
         if let Some(n) = src_num() {
             return Some(match n {
-                Num::Int(i) => Value::Num(Num::Int(i)),
-                Num::Dec(d) => {
-                    // An unrepresentable power means |value| < 1, so
-                    // truncation is zero. Reject an out-of-range integer instead
-                    // of wrapping its i128 mantissa through an `as i64` cast.
-                    let integer = 10i128.checked_pow(d.scale).map_or(0, |p| d.mant / p);
-                    numeric_capacity::representable(true, i64::try_from(integer).ok())
-                        .map(|i| Value::Num(Num::Int(i))).unwrap_or(Value::Error)
-                },
+                Num::Int(_) | Num::Big(_) => integer(n.to_dec().map(|d| d.mant)),
+                // An unrepresentable power means |value| < 1, so truncation is zero.
+                Num::Dec(d) => integer(Some(10i128.checked_pow(d.scale).map_or(0, |p| d.mant / p))),
                 Num::Float(_) | Num::Double(_) => {
                     let f = n.f64();
-                    // i64::MAX rounds up to 2^63 in f64: use an exclusive
-                    // positive bound and inclusive negative bound.
-                    let lower = i64::MIN as f64;
-                    if (lower..-lower).contains(&f) {
-                        Value::Num(Num::Int(f.trunc() as i64))
+                    // i128::MAX rounds up to 2^127 in f64: use an exclusive positive bound
+                    // and an inclusive negative bound.
+                    let lower = i128::MIN as f64;
+                    if f.is_finite() {
+                        integer((lower..-lower).contains(&f).then_some(f as i128))
                     } else {
-                        let _ = numeric_capacity::representable::<()>(f.is_finite(), None);
                         Value::Error
                     }
                 }
             });
         }
-        return Some(src_str().and_then(|s| numeric_capacity::representable(
-            sparq_core::numeric_literal_valid(&s, xsd::INTEGER.as_str()), s.parse::<i64>().ok()))
-            .map(|i| Value::Num(Num::Int(i))).unwrap_or(Value::Error));
+        return Some(match src_str() {
+            Some(s) if sparq_core::numeric_literal_valid(&s, xsd::INTEGER.as_str()) => integer(s.parse().ok()),
+            _ => Value::Error,
+        });
     }
     if target == XsdCast::Decimal {
         if let Some(b) = as_bool_val(v) {
@@ -3042,7 +3038,7 @@ fn eval_cast(iri: oxrdf::NamedNodeRef<'_>, v: &Value) -> Option<Value> {
             return Some(match n {
                 // integer -> N.0 (zero prints bare, per the reference results)
                 Num::Int(0) => typed("0".to_string(), xsd::DECIMAL),
-                Num::Int(i) => typed(format!("{i}.0"), xsd::DECIMAL),
+                Num::Int(_) | Num::Big(_) => typed(format!("{}.0", n.lexical()), xsd::DECIMAL),
                 // decimal -> decimal keeps its lexical
                 Num::Dec(d) => typed(d.lexical(), xsd::DECIMAL),
                 Num::Float(_) | Num::Double(_) => {
@@ -3074,7 +3070,7 @@ fn eval_cast(iri: oxrdf::NamedNodeRef<'_>, v: &Value) -> Option<Value> {
         return Some(match n {
             // integer -> N.0 (zero prints bare)
             Num::Int(0) => typed("0".to_string(), dt),
-            Num::Int(i) => typed(format!("{i}.0"), dt),
+            Num::Int(_) | Num::Big(_) => typed(format!("{}.0", n.lexical()), dt),
             // decimal -> keeps its lexical
             Num::Dec(d) => typed(d.lexical(), dt),
             // float/double -> plain decimal form with >= 1 fraction digit. Round to the target
