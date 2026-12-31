@@ -1,15 +1,14 @@
 {
  "pr": 8104,
- "sha": "9248e42f6f1566b5912d131b63bf5aa70aaebdda",
+ "sha": "b99298285a4a435d8b1d7d024f33203f7bf0679e",
  "title": "fix(fedplan): keep the spilled rows of two joins apart",
  "message": "",
  "thread": "cmsg_01SxfworQBfyevnJT75QXMSGWKrJjpdwEfL8jZHyRJ3CRG",
  "joined": "2026-12-30T23:35:28.004988+00:00",
- "hold_from": "2026-12-31T16:33:59.820305+00:00",
+ "hold_from": "2026-12-31T18:33:07.385113+00:00",
  "reruns": 0,
  "built_with": "",
  "fixes_main": "",
- "note": "conflicts with main, resolve it and get the new head reviewed",
- "side_check_ok": "",
- "state": "stuck"
+ "note": "",
+ "side_check_ok": ""
 }
