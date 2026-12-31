@@ -26,6 +26,10 @@ thread_local! {
 /// estimate.
 const SEED_MARGIN: f64 = 4.0;
 
+/// How much more a plan without the keys has to read than the number of keys, to count the
+/// triples of each key.
+const COUNT_MARGIN: f64 = 128.0;
+
 /// The solutions of `p`, except that any solution incompatible with every row
 /// of `outer` may be missing.
 pub(super) fn eval_restricted(
@@ -273,7 +277,7 @@ fn seeded(
     }
     // A plan without the keys reads at least this many triples.
     let scan = prepared.iter().map(|p| p.est).min().unwrap_or(0);
-    let (_, cold) = plan(graph, &prepared, None);
+    let (_, cold) = plan(graph, &prepared, None, None);
     // Repeated keys are common, but reading them has a cost too.
     let too_many = outer.rows.len() as f64 > cold * most;
     #[cfg(test)]
@@ -308,7 +312,9 @@ fn seeded(
         rows.sort_unstable();
         rows.dedup();
         let keys = Bindings::unsorted(cols.iter().map(|&c| outer.vars[c].clone()).collect(), rows);
-        let (order, cost) = plan(graph, &prepared, Some(&keys));
+        // Values such as the types of nodes can have very different numbers of triples.
+        let first = (keys.rows.len() as f64 * COUNT_MARGIN < cold).then(|| count(graph, &prepared, &keys)).flatten();
+        let (order, cost) = plan(graph, &prepared, Some(&keys), first);
         if best.as_ref().is_none_or(|(least, ..)| cost < *least) {
             best = Some((cost, order, keys));
         }
@@ -345,9 +351,30 @@ fn seeded(
     Ok(Some(b))
 }
 
+/// The pattern with the fewest triples for the keys, and their number.
+pub(super) fn count(graph: &Graph, prepared: &[Prepared], keys: &Bindings) -> Option<(usize, f64)> {
+    let found = |(i, p): (usize, &Prepared)| {
+        let columns: Option<SmallVec<[usize; 3]>> = keys.vars.iter().map(|v| p.var_pos(v)).collect();
+        let columns = columns?;
+        let mut pattern = p.id_pat;
+        let triples = keys.rows.iter().fold(0, |sum: usize, row| {
+            columns.iter().zip(row).for_each(|(&pos, &id)| pattern[pos] = Some(id));
+            sum.saturating_add(graph.store().estimate(&pattern))
+        });
+        Some((i, triples as f64))
+    };
+    prepared.iter().enumerate().filter_map(found).min_by(|a, b| a.1.total_cmp(&b.1))
+}
+
 /// A greedy join order and its estimated cost in triples read. A plan that
-/// starts from `keys` looks up every pattern. Any other plan can also scan.
-fn plan(graph: &Graph, prepared: &[Prepared], keys: Option<&Bindings>) -> (Vec<usize>, f64) {
+/// starts from `keys` looks up every pattern, `first` the one whose triples
+/// were counted. Any other plan can also scan.
+fn plan(
+    graph: &Graph,
+    prepared: &[Prepared],
+    keys: Option<&Bindings>,
+    mut first: Option<(usize, f64)>,
+) -> (Vec<usize>, f64) {
     let price = probe_price(graph) as f64;
     let mut cs = CsCtx::new(prepared);
     let mut ndv: FxHashMap<Variable, f64> = FxHashMap::default();
@@ -372,7 +399,10 @@ fn plan(graph: &Graph, prepared: &[Prepared], keys: Option<&Bindings>) -> (Vec<u
         }
     };
     while order.len() < prepared.len() {
-        let (i, out, _) = goo_pick(graph, prepared, &done, &ndv, rows, &cs);
+        let (i, out) = first.take().unwrap_or_else(|| {
+            let (i, out, _) = goo_pick(graph, prepared, &done, &ndv, rows, &cs);
+            (i, out)
+        });
         let lookups = rows * price;
         cost += if keys.is_some() { lookups + out } else { lookups.min(prepared[i].est as f64) + out };
         rows = out;

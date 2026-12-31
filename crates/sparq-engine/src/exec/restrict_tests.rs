@@ -1,4 +1,4 @@
-use super::restrict::{look_up, operand, repeatable, ABANDONED, ALWAYS, OPTIMISTIC, SEEDED};
+use super::restrict::{count, look_up, operand, repeatable, ABANDONED, ALWAYS, OPTIMISTIC, SEEDED};
 use super::*;
 use std::fmt::Write;
 
@@ -453,4 +453,33 @@ fn random_operands_match_complete_ones() {
         budget::RESTARTS.get()
     );
     assert!(used > count / 4);
+}
+
+#[test]
+fn few_keys_start_from_the_pattern_with_the_fewest_triples() {
+    let ttl = ":k1 :p :a . :k2 :p :a , :b . :k3 :p :a . :a :q :k1 , :k2 . :b :q :k2 , :k3 , :k4 .";
+    let g = Graph::load_str(&format!("{PREFIX}{ttl}"), "turtle").unwrap();
+    let query = format!("{PREFIX}SELECT * {{ ?a :q ?k . ?k :p ?b . ?a ?c ?d }}");
+    let parsed = spargebra::SparqlParser::new().parse_query(&query).unwrap();
+    let spargebra::Query::Select { pattern: GraphPattern::Project { inner, .. }, .. } = &parsed
+    else {
+        panic!("{parsed}")
+    };
+    let mut patterns = Vec::new();
+    flatten_conjunction(inner, &mut patterns, &mut Vec::new());
+    let prepared = prepare_bgp(&g, &patterns).unwrap();
+    for (names, expected) in [
+        (&["k1"][..], (0, 1.0)),
+        (&["k2"], (0, 2.0)),
+        (&["k4"], (1, 0.0)),
+        (&["k1", "k2", "k3"], (0, 4.0)),
+        (&["k3", "k4"], (1, 1.0)),
+    ] {
+        let id = |n: &&str| g.id_of(&oxrdf::NamedNode::new_unchecked(format!("http://ex/{n}")).into());
+        let rows = names.iter().map(|n| std::iter::once(id(n).unwrap()).collect()).collect();
+        let keys = Bindings::unsorted(vec![Variable::new_unchecked("k")], rows);
+        assert_eq!(count(&g, &prepared, &keys), Some(expected), "{names:?}");
+    }
+    let other = Bindings::unsorted(vec![Variable::new_unchecked("z")], Vec::new());
+    assert_eq!(count(&g, &prepared, &other), None);
 }

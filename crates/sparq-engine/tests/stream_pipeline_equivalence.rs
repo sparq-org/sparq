@@ -339,7 +339,8 @@ fn documents(docs: usize) -> String {
         let _ = writeln!(
             nt,
             "<http://e/d{d}> <http://e/year> \"{}\"^^<http://www.w3.org/2001/XMLSchema#integer> .",
-            1950 + d % 75
+            // Too many to try a condition on each of them.
+            1950 + d % 130
         );
         let _ = writeln!(nt, "<http://e/d{d}> <http://e/title> \"A \\\"quoted\\\" title {}\"@en .", d % 90);
         for c in 0..10 {

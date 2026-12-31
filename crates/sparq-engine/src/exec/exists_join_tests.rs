@@ -208,6 +208,7 @@ fn keys_with_many_matches_do_not_drive_the_inner_pattern() {
     for i in 0..4000 {
         nt.push_str(&format!("<http://ex/m{i}> <http://ex/type> <http://ex/T{}> .\n", i % 4));
         nt.push_str(&format!("<http://ex/m{i}> <http://ex/skew> <http://ex/U{}> .\n", i.max(2000) % 2001));
+        nt.push_str(&format!("<http://ex/a{i}> <http://ex/at> <http://ex/U{i}> .\n"));
         if i % 20 == 0 {
             nt.push_str(&format!("<http://ex/m{i}> <http://ex/status> <http://ex/flagged> .\n"));
         }
@@ -215,8 +216,11 @@ fn keys_with_many_matches_do_not_drive_the_inner_pattern() {
     let g = Graph::load_str(&nt, "ntriples").unwrap();
     let q = "SELECT ?t { VALUES ?t { :T0 :T1 } FILTER EXISTS { ?y :type ?t . ?y :status :flagged } }";
     assert_eq!(seeds(&g, q), (0, 0));
-    // Average fan-out is small here, but one key has half of the triples.
+    // Average fan-out is small here, but one key has half of the triples. A few keys are
+    // counted in the first pattern, not in the others.
     let q = "SELECT ?t { VALUES ?t { :U0 :U2000 } FILTER EXISTS { ?y :skew ?t . ?y :type ?u } }";
+    assert_eq!(seeds(&g, q), (0, 0));
+    let q = "SELECT ?t { VALUES ?t { :a0 :a2000 } FILTER EXISTS { ?t :at ?s . ?y :skew ?s . ?y :type ?u } }";
     assert_eq!(seeds(&g, q), (0, 1));
 }
 
@@ -345,7 +349,7 @@ fn loops_over_candidates_can_be_cancelled() {
     let g = Graph::load_str(&nt, "ntriples").unwrap();
     for q in [
         // `?h` is unbound, and no `?z` is an object of `:p`.
-        "?z :r ?w OPTIONAL { ?z :nop ?h } FILTER NOT EXISTS { ?q (:p|:nop) ?h . ?q :p ?z }",
+        "?z :r ?w OPTIONAL { ?z :nop ?h } FILTER NOT EXISTS { ?q (:p|:nop) ?h . ?q (:p|:nop) ?z }",
         "?z :r ?w FILTER NOT EXISTS { ?q :p ?w FILTER(?q = ?z || ?q = ?w) }",
     ] {
         let q = format!("{PREFIX}SELECT * {{ {q} }}");

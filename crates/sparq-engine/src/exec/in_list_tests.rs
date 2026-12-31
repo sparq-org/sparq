@@ -1,4 +1,4 @@
-use super::in_list::LISTED;
+use super::in_list::{LISTED, TRIED, TRYING};
 use super::restrict::{ABANDONED, ALWAYS, OPTIMISTIC, SEEDED};
 use super::restrict_tests::{check, dataset, group, sorted, Random, PREFIX, SEEDS};
 use super::*;
@@ -29,6 +29,7 @@ const OPEN: &[&str] = &[
 #[test]
 fn a_filtered_group_starts_from_the_listed_terms() {
     ALWAYS.set(true);
+    TRYING.set(false);
     for (conditions, seeded) in [(LISTS, true), (OPEN, false)] {
         for condition in conditions {
             for operand in SEEDS {
@@ -45,6 +46,7 @@ fn a_filtered_group_starts_from_the_listed_terms() {
         }
     }
     ALWAYS.set(false);
+    TRYING.set(true);
 }
 
 /// Fewer solutions would change how often a call runs, or which rows it gets.
@@ -168,6 +170,136 @@ fn a_short_list_is_worth_its_lookups() {
 }
 
 #[test]
+fn a_condition_is_tried_once_for_each_of_few_values() {
+    let mut ttl = PREFIX.to_owned();
+    for i in 0..3000 {
+        let other = i * 7919 % 3000;
+        writeln!(
+            ttl,
+            ":s{i} :r :s{other} ; :name \"n{i}\" ; :part :t{} ; :year {} ; :kind :k{} ; :group :g{} ; :half :h{} ; :more :m{} .",
+            i % 50,
+            1900 + i % 40,
+            if i % 100 == 0 { 1 } else { 0 },
+            i % 200,
+            i % 32,
+            i % 33
+        )
+        .unwrap();
+    }
+    let g = Graph::load_str(&ttl, "turtle").unwrap();
+    let mut changed = g.fork();
+    changed
+        .apply_delta_nquads("<http://ex/s1> <http://ex/part> <http://ex/t77> .", "")
+        .unwrap();
+    let compressed = g.fork().into_compressed();
+    for (q, rows, tried, started) in [
+        ("?s :part ?t FILTER(STRENDS(STR(?t), \"t7\"))", 60, 1, 1),
+        (
+            "?s :part ?t ; :r ?o FILTER(STRENDS(STR(?t), \"t7\"))",
+            60,
+            1,
+            1,
+        ),
+        (
+            "?s :part ?t ; :r ?o OPTIONAL { ?s :name ?n } FILTER(STRENDS(STR(?t), \"t7\"))",
+            60,
+            0,
+            0,
+        ),
+        ("?s :part ?t FILTER(STRSTARTS(STR(?t), \"urn:\"))", 0, 1, 1),
+        ("?s :year ?y ; :r ?o FILTER(?y - 1900 > 38)", 75, 1, 1),
+        // Values with very different numbers of triples.
+        (
+            "?s :kind ?k ; :r ?o FILTER(STRENDS(STR(?k), \"1\"))",
+            30,
+            1,
+            1,
+        ),
+        (
+            "?s :kind ?k ; :r ?o FILTER(STRENDS(STR(?k), \"0\"))",
+            2970,
+            1,
+            0,
+        ),
+        // Two conditions, on one variable and on two.
+        (
+            "?s :part ?t FILTER(STRENDS(STR(?t), \"7\")) FILTER(!CONTAINS(STR(?t), \"t7\"))",
+            240,
+            1,
+            1,
+        ),
+        (
+            "?s :part ?t ; :year ?y ; :r ?o FILTER(STRENDS(STR(?t), \"t7\") && ?y + 0 = 1907)",
+            15,
+            2,
+            1,
+        ),
+        ("?s :part ?t FILTER(STRLEN(STR(?t)) < 100) FILTER(STRENDS(STR(?t), \"7\"))", 300, 1, 1),
+        ("?s :part ?t FILTER(STRENDS(STR(?t), \"7\")) FILTER(STRLEN(STR(?t)) < 100)", 300, 1, 1),
+        ("?s :part ?t FILTER(IF(BOUND(?t), STRENDS(STR(?t), \"7\"), false))", 300, 1, 1),
+        ("?s :part ?t FILTER(STRENDS(STR(?t), \"7\") || EXISTS { ?t :r ?s })", 300, 0, 0),
+        // The predicates of all triples.
+        (
+            "?s ?p ?o FILTER(CONTAINS(STR(?p), \"kin\") && ?o != :k0)",
+            30,
+            1,
+            1,
+        ),
+        ("?s :group ?t FILTER(STRENDS(STR(?t), \"g7\"))", 15, 0, 0),
+        // Too many values, and conditions that read more than the value.
+        ("?s :name ?n FILTER(STRENDS(?n, \"77\"))", 30, 0, 0),
+        ("?s :part ?t ; :year ?y FILTER(?t IN (:t9, IRI(CONCAT(\"http://ex/t\", STR(?y - 1900)))))", 645, 0, 0),
+        ("?s :part ?t ; :year ?y FILTER(IF(?y < 1905, ?y > 0, STRENDS(STR(?t), \"7\")))", 675, 0, 0),
+        ("?s :part ?t ; :year ?y FILTER(COALESCE(STRENDS(STR(?t), \"t7\"), false) || ?y = 1907)", 120, 0, 0),
+        (
+            "?s :part ?t ; :year ?y FILTER(STRLEN(STR(?t)) + ?y < 1912)",
+            0,
+            0,
+            0,
+        ),
+        (
+            "?s :part ?t FILTER(RAND() < 2 && RAND() * STRLEN(STR(?t)) >= 0)",
+            3000,
+            0,
+            0,
+        ),
+        (
+            "?s :part ?t FILTER(EXISTS { ?s :part ?t } && ?t != :t1)",
+            2940,
+            0,
+            0,
+        ),
+    ] {
+        let q = format!("SELECT * {{ {q} }}");
+        for (g, plain) in [(&g, true), (&changed, false), (&compressed, false)] {
+            TRIED.set(0);
+            LISTED.set(0);
+            let found = check(g, &q).0.len();
+            if plain {
+                assert_eq!(found, rows, "{q}");
+                assert_eq!((TRIED.get(), LISTED.get()), (tried, started), "{q}");
+            } else if g.store().is_compressed() || !q.contains(":year") && !q.contains(":kind") {
+                assert_eq!((TRIED.get(), LISTED.get()), (0, 0), "{q}");
+            }
+        }
+    }
+    // A plan that can stop early tries fewer values.
+    for (q, tried, started) in [
+        ("?s :kind ?k FILTER(STRENDS(STR(?k), \"1\"))", 1, 1),
+        ("?s :kind ?k FILTER(STRENDS(STR(?k), \"0\"))", 1, 0),
+        ("?s :part ?t FILTER(STRENDS(STR(?t), \"t7\"))", 0, 0),
+        ("?s :half ?t FILTER(STRENDS(STR(?t), \"h7\"))", 1, 1),
+        ("?s :more ?t FILTER(STRENDS(STR(?t), \"m7\"))", 0, 0),
+    ] {
+        TRIED.set(0);
+        LISTED.set(0);
+        let q = format!("{PREFIX}SELECT ?s {{ {q} }} LIMIT 5");
+        assert_eq!(sorted(&g, &q).len(), 5, "{q}");
+        assert_eq!((TRIED.get(), LISTED.get()), (tried, started), "{q}");
+    }
+}
+
+#[test]
 fn random_groups_match_with_a_list() {
     let read =
         |name: &str, default: usize| std::env::var(name).map_or(default, |n| n.parse().unwrap());
@@ -187,8 +319,24 @@ fn random_groups_match_with_a_list() {
             write!(list, "{}{term}", if i > 0 { ", " } else { "" }).unwrap();
         }
         let var = random.pick(&["?a", "?b", "?x", "?y"]);
+        let condition = match random.below(2) {
+            0 => format!("{var} IN ({list})"),
+            _ => random
+                .pick(&[
+                    "?? != :n1",
+                    "ISIRI(??)",
+                    "STRENDS(STR(??), \"3\")",
+                    "?? > 1",
+                    "!(?? = 1)",
+                    "REGEX(STR(??), \"[1-4]$\")",
+                    "?? + 1 = 2 || ?? = :n2",
+                    "COALESCE(?? > 1, true)",
+                    "STR(??) = \"none\"",
+                ])
+                .replace("??", var),
+        };
         let q = format!(
-            "SELECT * {{ {} {{ {} {} FILTER({var} IN ({list})) }} }}",
+            "SELECT * {{ {} {{ {} {} FILTER({condition}) }} }}",
             if random.below(3) == 0 {
                 group(&mut random, 0)
             } else {
@@ -219,5 +367,5 @@ fn random_groups_match_with_a_list() {
     ALWAYS.set(false);
     OPTIMISTIC.set(false);
     println!("{used} of {count} started from a list");
-    assert!(used > count / 4);
+    assert!(used > count / 6);
 }
