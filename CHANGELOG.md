@@ -160,6 +160,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - **sparq-cli, sparq-server:** default builds read RDF/XML files. The streaming and external
   loaders of `sparq-core` read it too, where they took such a file for N-Triples.
+- **sparq-core:** RDF/XML documents load faster, and large ones on several threads. The
+  triples and the errors are the same.
 - **sparq-cli:** `--shapes` reads files named `.rdf` and `.owl` as RDF/XML.
 - **sparq-cli:** `dump` exits 2 for an unknown option, and for one without an
   effect on the chosen format. It ignored them.

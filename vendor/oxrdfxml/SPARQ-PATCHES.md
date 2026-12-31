@@ -8,6 +8,9 @@ upstream repository. `Cargo.toml` leaves out the lint settings.
 `crates/sparq-core/tests/rdfxml_forms.rs` covers the parser and
 `crates/sparq-server/tests/graph_serializer_oracle.rs` the serializer.
 
+`crates/sparq-core/src/rdfxml.rs` reads most documents of the loaders in `sparq-core` itself, exactly
+as this parser does. After a change here, run its tests, which compare the two.
+
 `crates/sparq-core/src/untrusted/rdfxml.rs` limits the memory that a document can take before this
 parser reads it, by counting what the parser would copy. A change of the parser must keep that count
 an upper bound. It also has to hold for the published crate, because a sparq crate from crates.io

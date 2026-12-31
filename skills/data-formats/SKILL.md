@@ -265,8 +265,8 @@ use sparq_core::Graph;
 //   likewise needs the OPT-IN `rdfxml` feature on `sparq-core` (OFF by default — it links
 //   `oxrdfxml`/`quick-xml`, kept off the lean wasm bundle); without it those strings error
 //   rather than mis-parsing. RDF/XML has no named-graph syntax, so it loads via `load_str` /
-//   `parse_to_triples`, or through `load_reader` / `build_external`, which read it whole first;
-//   serial-only (XML is not line-delimited). The `sparq-cli` and `sparq-server` BINARIES enable
+//   `parse_to_triples`, or through `load_reader` / `build_external`, which read it whole first.
+//   With the `parallel` feature, a large document is read on several threads. The `sparq-cli` and `sparq-server` BINARIES enable
 //   it by DEFAULT.
 //   A document that ends too early is an `Err`, never a smaller graph. The first version of
 //   RDF/XML is read too (`about` for `rdf:about`), except `rdf:aboutEach` and `rdf:bagID`.

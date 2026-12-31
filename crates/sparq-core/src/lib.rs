@@ -84,6 +84,8 @@ mod named_slot_tests;
 pub mod net;
 mod nt;
 pub mod percent;
+#[cfg(feature = "rdfxml")]
+mod rdfxml;
 // sq-jocpn: the opt-in native byte-level Turtle parser. OFF by default (it names
 // `oxiri` as a dep for byte-identical base resolution) so the lean default / wasm build never
 // links it and the incumbent oxttl Turtle path stays shipped until this drop-in is A/B-validated.
@@ -1189,14 +1191,10 @@ impl Graph {
             // sq-f47w1 (survey §B1): RDF/XML. A whole-document XML parse (NOT
             // line-oriented, so no parallel chunking applies) yielding TRIPLES — RDF/XML has
             // no named-graph syntax, so nothing is folded. OPT-IN behind the `rdfxml` feature
-            // (keeps the lean bundle free of oxrdfxml / quick-xml). Same proven parser the
-            // sparq-server GSP write-body + conformance paths already use.
+            // (keeps the lean bundle free of oxrdfxml / quick-xml).
             #[cfg(feature = "rdfxml")]
             _ if is_rdfxml_format(format) => {
-                for t in rdfxml_triples(bytes, None)? {
-                    let t = t?;
-                    push_triple!(&t.subject, &t.predicate, &t.object);
-                }
+                return parse_rdfxml(bytes, None);
             }
             // (sq-m2pc) Turtle is gated on its explicit alias set — NOT a
             // catch-all — so a typo'd or unsupported `format` errors below instead of
@@ -1315,10 +1313,7 @@ impl Graph {
             // has no named graphs, so nothing is folded. OPT-IN behind the `rdfxml` feature.
             #[cfg(feature = "rdfxml")]
             _ if is_rdfxml_format(format) => {
-                for t in rdfxml_triples(bytes, Some(base))? {
-                    let t = t?;
-                    push_triple!(&t.subject, &t.predicate, &t.object);
-                }
+                return parse_rdfxml(bytes, Some(base));
             }
             // (sq-m2pc) Turtle is gated on its explicit alias set, mirroring
             // `parse_to_triples`; an unknown `format` errors instead of parsing as Turtle.
@@ -2218,10 +2213,7 @@ impl Graph {
             }
             #[cfg(feature = "rdfxml")]
             _ if is_rdfxml_format(format) => {
-                for t in rdfxml_triples(&read_whole(reader)?, None)? {
-                    let t = t?;
-                    push_triple!(&t.subject, &t.predicate, &t.object);
-                }
+                (dict, triples) = parse_rdfxml(&read_whole(reader)?, None)?;
             }
             _ => {
                 for t in NTriplesParser::new().for_reader(nesting::Checked::lines(reader)) {
@@ -3229,9 +3221,13 @@ impl Graph {
                 }
                 #[cfg(feature = "rdfxml")]
                 _ if is_rdfxml_format(format) => {
-                    for t in rdfxml_triples(&read_whole(reader)?, None)? {
-                        let t = t?;
-                        push_triple!(&t.subject, &t.predicate, &t.object);
+                    let rows;
+                    (dict, rows) = parse_rdfxml(&read_whole(reader)?, None)?;
+                    for row in rows {
+                        buf.push(row);
+                        if buf.len() >= chunk {
+                            extsort::spill_run(&mut buf, &mut runs, &tmp).map_err(|e| e.to_string())?;
+                        }
                     }
                 }
                 _ => {
@@ -10039,6 +10035,36 @@ fn rdfxml_triples<'a>(
     Ok(sparq_jsonld::untrusted::limited(bytes.len(), parser.for_slice(bytes)))
 }
 
+/// Parses an RDF/XML document: on several threads if it is large, with [`rdfxml`] if that reads it,
+/// and else with `oxrdfxml`. All of them give the same triples.
+#[cfg(feature = "rdfxml")]
+fn parse_rdfxml(bytes: &[u8], base: Option<&str>) -> Result<(Dict, Vec<[Id; 3]>), String> {
+    #[cfg(feature = "parallel")]
+    {
+        // Smaller parts cost more than they save.
+        let parts = (rayon::current_num_threads() * 4).min(bytes.len() >> 16);
+        if parts > 4 {
+            if let Some(partials) = rdfxml::parse_parts(bytes, base, parts) {
+                return Ok(merge_partials(partials));
+            }
+        }
+    }
+    let mut dict = Dict::new();
+    let mut rows = Vec::new();
+    if rdfxml::parse(bytes, base, &mut dict, &mut rows).is_some() {
+        return Ok((dict, rows));
+    }
+    (dict, rows) = (Dict::new(), Vec::new());
+    for triple in rdfxml_triples(bytes, base)? {
+        let triple = triple?;
+        let subject = dict.intern(&subject_term(&triple.subject));
+        let predicate = dict.intern_iri(triple.predicate.as_str());
+        let object = dict.intern(&triple.object);
+        rows.push([subject, predicate, object]);
+    }
+    Ok((dict, rows))
+}
+
 /// The document that `reader` holds, for a syntax whose limits need all of it.
 #[cfg(any(feature = "jsonld", feature = "rdfxml"))]
 fn read_whole(mut reader: impl std::io::Read) -> Result<Vec<u8>, String> {
@@ -12506,19 +12532,21 @@ mod tests {
             let expected = dump_terms(&Graph::load_str(doc, fmt).unwrap());
             assert_eq!(expected.len(), 2);
             assert_eq!(dump_terms(&Graph::load_reader(doc.as_bytes(), fmt).unwrap()), expected);
+            #[cfg(feature = "parallel")]
             assert_eq!(
                 dump_terms(&Graph::load_reader_parallel(doc.as_bytes(), fmt).unwrap()),
                 expected
             );
+            // The rows fit into one run, or each of them has its own.
             #[cfg(feature = "mmap")]
-            {
+            for chunk in [256, 1] {
                 let dir = std::env::temp_dir()
                     .join(format!("sparq-rdfxml-build-{}-{}", std::process::id(), fmt.len()));
                 let _ = std::fs::remove_dir_all(&dir);
-                Graph::build_external(doc.as_bytes(), fmt, &dir, 256).unwrap();
+                Graph::build_external(doc.as_bytes(), fmt, &dir, chunk).unwrap();
                 assert_eq!(dump_terms(&Graph::open(&dir).unwrap()), expected);
                 std::fs::remove_dir_all(&dir).unwrap();
-                assert!(Graph::build_external(&b"<rdf:RDF>"[..], fmt, &dir, 256).is_err());
+                assert!(Graph::build_external(&b"<rdf:RDF>"[..], fmt, &dir, chunk).is_err());
                 let _ = std::fs::remove_dir_all(&dir);
             }
         }
