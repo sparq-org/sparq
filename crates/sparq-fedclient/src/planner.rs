@@ -80,54 +80,58 @@ pub fn select_sources_with_pattern_probes(
     sources: &[ProbeSource<'_>],
     probe: &mut PatternProbeSession<'_>,
 ) -> Vec<PatternSources> {
-    bgp.patterns
-        .iter()
-        .enumerate()
-        .map(|(pattern_index, pattern)| {
-            let mut candidates = Vec::new();
-            for (source_index, source) in sources.iter().enumerate() {
-                let (baseline, has_served_cardinality) = match source.descriptor {
-                    Some(descriptor) => {
-                        let selected = select_sources(
-                            &Bgp::new(vec![pattern.clone()]),
-                            std::slice::from_ref(descriptor),
-                        );
-                        let Some(candidate) = selected[0].candidates.first() else {
-                            // The served capability descriptor definitively excludes this
-                            // source. Preserve fedplan's existing recall-safe prune.
-                            continue;
-                        };
-                        (
-                            candidate.estimated_cardinality,
-                            descriptor_has_cardinality(pattern, descriptor),
-                        )
-                    }
-                    None => (probe.config().fallback_cardinality, false),
-                };
-
-                let outcome = if has_served_cardinality {
-                    PatternProbeOutcome::Unknown
-                } else {
-                    probe.probe(source.endpoint, pattern)
-                };
-                match outcome {
-                    PatternProbeOutcome::Empty => {}
-                    PatternProbeOutcome::Cardinality { observed, .. } => {
-                        candidates.push(SourceCandidate {
-                            source: source_index,
-                            estimated_cardinality: observed as f64,
-                        });
-                    }
-                    PatternProbeOutcome::Unknown => candidates.push(SourceCandidate {
-                        source: source_index,
-                        estimated_cardinality: baseline,
-                    }),
+    // For each pattern the sources that can have triples, with an estimate and whether the
+    // source gave it.
+    let mut kept: Vec<Vec<(SourceCandidate, bool)>> = Vec::new();
+    let mut unknown = Vec::new();
+    for pattern in &bgp.patterns {
+        let mut candidates = Vec::new();
+        for (index, source) in sources.iter().enumerate() {
+            let (estimated_cardinality, served) = match source.descriptor {
+                Some(descriptor) => {
+                    let selected = select_sources(
+                        &Bgp::new(vec![pattern.clone()]),
+                        std::slice::from_ref(descriptor),
+                    );
+                    let Some(candidate) = selected[0].candidates.first() else {
+                        // The served capability descriptor definitively excludes this
+                        // source. Preserve fedplan's existing recall-safe prune.
+                        continue;
+                    };
+                    let served = descriptor_has_cardinality(pattern, descriptor);
+                    (candidate.estimated_cardinality, served)
                 }
+                None => (probe.config().fallback_cardinality, false),
+            };
+            if !served {
+                unknown.push((source.endpoint, pattern));
             }
-            PatternSources {
-                pattern: pattern_index,
-                candidates,
+            let candidate = SourceCandidate {
+                source: index,
+                estimated_cardinality,
+            };
+            candidates.push((candidate, served));
+        }
+        kept.push(candidates);
+    }
+    let mut outcomes = probe.probe_all(&unknown).into_iter();
+    let mut settle = |(mut candidate, served): (SourceCandidate, bool)| {
+        if !served {
+            match outcomes.next()? {
+                PatternProbeOutcome::Empty => return None,
+                PatternProbeOutcome::Cardinality { observed, .. } => {
+                    candidate.estimated_cardinality = observed as f64;
+                }
+                PatternProbeOutcome::Unknown => {}
             }
+        }
+        Some(candidate)
+    };
+    kept.into_iter()
+        .enumerate()
+        .map(|(pattern, candidates)| PatternSources {
+            pattern,
+            candidates: candidates.into_iter().filter_map(&mut settle).collect(),
         })
         .collect()
 }
