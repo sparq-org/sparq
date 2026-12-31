@@ -243,6 +243,12 @@ crates = ["sparq-zk"]
 pattern = "zk/compose/compose_core/src/hashes.nr"
 crates = ["sparq-zk"]
 
+# The example for the tests of `unlinkable.nr`, compared with a new one by
+# crates/sparq-zk-unlinkable/tests/noir_example.rs.
+[[map]]
+pattern = "zk/compose/compose_core/src/unlinkable_example.nr"
+crates = ["sparq-zk-unlinkable"]
+
 # The hash-based signature test vectors, read by sparq-zk's
 # tests/hbs_noir_vectors.rs (the Rust signer and the Noir verifier must agree).
 [[map]]

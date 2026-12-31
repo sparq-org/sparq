@@ -345,6 +345,10 @@
     "sparq-zk-result-wasm": {
       "floor": 97
     },
+    "sparq-zk-unlinkable": {
+      "floor": 0,
+      "seed_pending": true
+    },
     "sparq-zkrdf": {
       "floor": 96
     }

@@ -7311,6 +7311,7 @@ dependencies = [
  "sparq-spargebra",
  "sparq-zk",
  "sparq-zk-inference",
+ "sparq-zk-unlinkable",
 ]
 
 [[package]]
@@ -7448,6 +7449,15 @@ dependencies = [
  "sparq-zk",
  "sparq-zk-compose",
  "wasm-bindgen",
+]
+
+[[package]]
+name = "sparq-zk-unlinkable"
+version = "0.2.0"
+dependencies = [
+ "oxrdf 0.3.3",
+ "sparq-zk",
+ "sparq-zk-compose",
 ]
 
 [[package]]

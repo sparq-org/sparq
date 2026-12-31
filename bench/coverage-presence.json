@@ -406,6 +406,10 @@
       "had_integration_dir": false,
       "min_tests": 18
     },
+    "sparq-zk-unlinkable": {
+      "had_integration_dir": true,
+      "min_tests": 10
+    },
     "sparq-zkrdf": {
       "had_integration_dir": true,
       "min_tests": 220

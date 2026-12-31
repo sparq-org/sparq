@@ -362,6 +362,15 @@ FAMILIES: list[dict] = [
         "holder can show once per period.",
     },
     {
+        "key": "unlinkable_claims",
+        "pattern": r"unlinkable_claims_n(?P<n>\d+)_c(?P<c>\d+)_i(?P<i>\d+)_d(?P<d>\d+)"
+        r"_a(?P<a>\d+)",
+        "params": ["n", "c", "i", "d", "a"],
+        "layer": "credential",
+        "role": "c claims from a hidden credential of n facts: issuer, holder, revocation and "
+        "one use per period in one relation, for 2^i issuers and 2^a lists of 2^d places.",
+    },
+    {
         "key": "revoke_unset",
         "pattern": r"revoke_unset_d(?P<d>\d+)",
         "params": ["d"],

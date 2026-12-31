@@ -67,11 +67,12 @@
         "holder_pok",
         "holder_set",
         "holder_set_once",
+        "unlinkable_claims",
         "revoke_unset",
         "revoke_hidden_ref",
         "hidden_issuer"
       ],
-      "members": 8
+      "members": 9
     }
   },
   "families": {
@@ -3043,6 +3044,34 @@
       ],
       "invariances": []
     },
+    "unlinkable_claims": {
+      "layer": "credential",
+      "role": "c claims from a hidden credential of n facts: issuer, holder, revocation and one use per period in one relation, for 2^i issuers and 2^a lists of 2^d places.",
+      "parameters": [
+        "n",
+        "c",
+        "i",
+        "d",
+        "a"
+      ],
+      "members": [
+        {
+          "member": "unlinkable_claims_n16_c4_i4_d10_a4",
+          "params": {
+            "n": 16,
+            "c": 4,
+            "i": 4,
+            "d": 10,
+            "a": 4
+          },
+          "circuit_size": 35045
+        }
+      ],
+      "min_circuit_size": 35045,
+      "max_circuit_size": 35045,
+      "scaling": [],
+      "invariances": []
+    },
     "revoke_unset": {
       "layer": "credential",
       "role": "Revocation non-membership against a depth-d status structure.",
@@ -3198,9 +3227,9 @@
     ]
   },
   "summary": {
-    "families": 30,
-    "members": 95,
-    "snapshot_members": 95,
+    "families": 31,
+    "members": 96,
+    "snapshot_members": 96,
     "scaling_pairs": 93,
     "invariance_facts": 3
   }

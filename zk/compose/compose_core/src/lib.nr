@@ -84,6 +84,11 @@ pub mod n3;
 // (sq-qhy4).
 pub mod nullifier;
 
+// A hidden holder shows claims from a hidden credential of a hidden issuer, once per period
+// (#2944). Opt-in, research-stage, not externally audited (sq-qhy4).
+pub mod unlinkable;
+mod unlinkable_example;
+
 mod tests;
 mod result_tests;
 

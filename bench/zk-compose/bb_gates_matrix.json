@@ -1957,6 +1957,25 @@
           "reason": "IllegalPair"
         }
       }
+    },
+    "unlinkable_claims_n16_c4_i4_d10_a4": {
+      "circuit_size": 35045,
+      "lane": "string",
+      "configs": {
+        "string-canonical": {
+          "legal": true
+        },
+        "dual-leaf": {
+          "legal": true
+        },
+        "dual-leaf-v2": {
+          "legal": true
+        },
+        "value-only": {
+          "legal": false,
+          "reason": "IllegalPair"
+        }
+      }
     }
   },
   "comparison": {
@@ -1995,10 +2014,10 @@
     }
   },
   "summary": {
-    "circuits": 95,
+    "circuits": 96,
     "methods": 4,
-    "configs": 380,
-    "legal_configs": 169,
-    "illegal_configs": 211
+    "configs": 384,
+    "legal_configs": 172,
+    "illegal_configs": 212
   }
 }

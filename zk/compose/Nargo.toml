@@ -122,6 +122,7 @@ members = [
     # Programs with gate counts and tests: no manifest carries their proofs yet.
     "holder_set_once_d4",
     "holder_set_once_d10",
+    "unlinkable_claims_n16_c4_i4_d10_a4",
     "join_eq_na16_nb16",
     "join_eq_v2dl_na16_nb16",
     # [OPUS-4.8] sq-pzet: remaining hidden-join graph-size members (the N=64

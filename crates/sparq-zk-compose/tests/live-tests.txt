@@ -152,6 +152,7 @@ live tests/method_auth_binding.rs::live_verify_manifest_with_an_m5_attestation
 live tests/method_auth_binding.rs::live_verify_manifest_with_an_m5_attestation_over_a_v2_commitment
 live tests/toolchain_gate.rs::a_tool_on_path_passes_the_gate
 live tests/toolchain_gate.rs::gate_child_probe
+live tests/unlinkable_claims.rs::two_presentations_have_only_the_claims_in_common
 structural src/driver.rs::concurrent_verification_workspaces_never_share_artifact_paths
 structural src/driver.rs::content_addressed_compile_cache_never_rewrites_returned_snapshots
 structural src/driver.rs::display_renders_each_variant_distinctly

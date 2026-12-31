@@ -121,7 +121,7 @@ layout the verifier must reconstruct.
 `scan_k{1,2}_n{16,64}_r{4,8}`, `filter_int_d{1..4}`, `filter_signed_int_d{2,4}`,
 `filter_decimal_i3_f2`, `filter_f64`, `filter_f64_d{1..4}`, `join_eq_na{16,64}_nb{16,64}`,
 `holder_pok`, `holder_set_d4`, `holder_set_once_d{4,10}`, `hidden_issuer_d{4,10}`,
-`revoke_unset_d10`.
+`revoke_unset_d10`, `unlinkable_claims_n16_c4_i4_d10_a4`.
 
 ### 1.4 The composition seam (the auditor's load-bearing focus)
 
@@ -254,6 +254,14 @@ auditor should re-confirm by symbol.
   (`sparq_zk::nullifier::epoch`) and records a number only after its proof holds. The
   number says nothing about a credential. Compiled as `holder_set_once_d{4,10}`,
   **NOT manifest-dispatched, NOT-yet-sound**.
+- **D4 — presentations that can't be connected.** `unlinkable.nr` composes the hidden
+  issuer, D2, D3 and the hidden revocation with claims from the graph. To check: every
+  value that the parts share is computed once and used by all of them (the graph
+  commitment, the digest of the key, both status commitments, `hsk`); the public inputs
+  are the challenge, the policy, `epoch`, `nullifier` and the claims, and nothing else;
+  `sparq_zk_unlinkable::admit` uses up the challenge first and records the number last.
+  Compiled as `unlinkable_claims_n16_c4_i4_d10_a4`, **NOT manifest-dispatched,
+  NOT-yet-sound**.
 
 ### Reject list (constraints a mis-implemented reduction would TRADE)
 

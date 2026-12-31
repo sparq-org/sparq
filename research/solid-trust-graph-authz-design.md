@@ -793,8 +793,11 @@ single-axis "the hidden-issuer upgrade is not yet reached", which was **factuall
    load-bearing for ZKAPs' anti-replay/anti-Sybil property.
    *Since this record was written* the relation has been built and compiled: `nullifier.nr`, one
    use per holder and period ([`zk-inference-and-credentials.md`](./zk-inference-and-credentials.md)
-   §6.3 Status). No manifest carries it and nothing here uses it, so every row and sentence below
-   that calls it absent still holds for what the admission gate can enforce.
+   §6.3 Status), and so has the three-part composite that this section asks for: one relation
+   with the hidden issuer, the holder's key, revocation, claims and the nullifier, and a
+   verifier's gate for it, `sparq_zk_unlinkable::admit` (§6.4 there). The admission gate of
+   the trust graph, `sparq_trust::admit`, uses neither. It still wants a WebID, so every row
+   and sentence below that calls the nullifier absent holds for what that gate can enforce.
 
 **The deeper tension the prior draft missed:** even with a hidden issuer *and* a selective
 disclosure predicate proof, **§3.4's holder binding (`credentialSubject == Session.agent`)

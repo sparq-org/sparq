@@ -492,6 +492,14 @@ Scaling — pairs differing in exactly one parameter:
 | --- | --- | --- | --- | --- | --- |
 | `d` | 4 (10,727) | 10 (11,197) | — | +470 | 1.0438 |
 
+### `unlinkable_claims`
+
+c claims from a hidden credential of n facts: issuer, holder, revocation and one use per period in one relation, for 2^i issuers and 2^a lists of 2^d places.
+
+| member | parameters | `circuit_size` |
+| --- | --- | --- |
+| `unlinkable_claims_n16_c4_i4_d10_a4` | n=16, c=4, i=4, d=10, a=4 | 35,045 |
+
 ### `revoke_unset`
 
 Revocation non-membership against a depth-d status structure.
@@ -563,4 +571,4 @@ bench/zk-compose/scripts/constraint_pack.py --write
 bench/zk-compose/scripts/constraint_pack.py --check
 ```
 
-Coverage: 95 of 95 snapshot members across 30 families, 93 single-parameter scaling pairs, 3 invariance facts. The generator **fails** on a snapshot member it cannot classify, so a new circuit family cannot silently drop out of this evaluation.
+Coverage: 96 of 96 snapshot members across 31 families, 93 single-parameter scaling pairs, 3 invariance facts. The generator **fails** on a snapshot member it cannot classify, so a new circuit family cannot silently drop out of this evaluation.

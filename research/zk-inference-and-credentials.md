@@ -94,6 +94,7 @@ This is the load-bearing table. Each feature below cites which row it stands on.
 | A1 | In-circuit ZK-over-hidden-antecedent derivation (`sq-rsd3v.2`) | **relation landed, NOT-yet-sound (`sq-qhy4`); compiled members with gate counts; inputs made from a proof of the reasoner; no dispatch** (§3.3 Status) | `derivation.nr`; `crates/sparq-zk-inference` |
 | A2 | Witnessed-rule-shape N3 derivation step (`sq-rsd3v.3`) | **relation + host mirror landed; NOT-yet-sound (`sq-qhy4`), compiled members with gate counts; inputs made from a proof of the reasoner; NOT manifest-dispatched** (§4.4) | `n3.nr`; `n3.rs`; `crates/sparq-zk-inference` |
 | A3 | Single-use nullifier (computed in-circuit) (`sq-rsd3v.1`) | **relation + host mirror landed, NOT-yet-sound (`sq-qhy4`); compiled members with gate counts, NOT manifest-dispatched** (§6.3 Status) | `nullifier.nr`; `sparq-zk` `nullifier.rs` |
+| A7 | Unlinkable presentation: A3, P5, P6, revocation and claims in one relation (`sq-rsd3v.5`) | **relation + host crate landed, NOT-yet-sound (`sq-qhy4`); one compiled member with a gate count, NOT manifest-dispatched** (§6.4) | `unlinkable.nr`; `crates/sparq-zk-unlinkable` |
 | A4 | Delegation chain-carry + per-request key-proof (`sq-rsd3v.4`) | **ZERO substrate today** | — (§5 deliverable) |
 | A5 | `sparq-trust` admission gate (`admit`) (`sq-rsd3v.8`) | **PoC only** (`sq-pfae.10`, PR #966); not the generalised gate | `crates/sparq-trust` (PoC) |
 | A6 | `owl:sameAs` in-circuit canonicalisation + representative-membership (`sq-rsd3v.6`) | **relation + host mirror landed; NOT-yet-sound (`sq-qhy4`); compiled members with gate counts, NOT manifest-dispatched** | `sameas.nr`; `sameas.rs` (§3.5.1) |
@@ -608,10 +609,10 @@ code-verified):
 |-------|--------|-------|
 | (i) Hidden-issuer set-membership (`pk_i ∈ K`) | **BUILT, NOT-yet-sound** (`sq-z9l`; `sq-qhy4`) | `issuer.rs` (`key_set_root`, `key_membership_witness`, `hidden_issuer_prover_toml`); `issuer.nr` (Poseidon2-Merkle `key_set_membership`); `verifier.rs:3002` `bind_hidden_issuer_attestations` |
 | (ii) Hidden-holder PoK (proof-of-possession of `hsk`) | **BUILT + WIRED, NOT-yet-sound** (`sq-xqfg`/`sq-i1dt`; `sq-qhy4`) | `holder.nr` (`hpk = hsk·G`, `Poseidon2([ZKSIG_HK,hpk.x,hpk.y]) == holder_pk_digest`); `verifier.rs:3158` `bind_holder_pok` |
-| (iii) Single-use NULLIFIER / double-spend primitive | **BUILT, NOT WIRED, NOT-yet-sound** (row A3; `sq-qhy4`) | `nullifier.nr` (members `holder_set_once_d{4,10}`); `nullifier.rs` of `sparq-zk` (§6.3 Status) |
+| (iii) Single-use NULLIFIER / double-spend primitive | **BUILT, NOT-yet-sound** (row A3; `sq-qhy4`) | `nullifier.nr` (members `holder_set_once_d{4,10}`); `nullifier.rs` of `sparq-zk` (§6.3 Status) |
 
-So all three are built (all NOT-yet-sound, §1), and no manifest carries the third
-yet. The clear-WebID holder binding of the trust-graph PoC (`admit`,
+So all three are built (all NOT-yet-sound, §1). §6.4 puts them into one relation; no
+manifest carries it or the third piece yet. The clear-WebID holder binding of the trust-graph PoC (`admit`,
 `sq-pfae.10`) authenticates the requester WebID **in the clear**, so even with
 (i)+(ii) the verifier learns *which* WebID requests — presentations are trivially
 linkable by requester identity. A ZKAPs-equivalent presentation must **replace
@@ -663,9 +664,42 @@ gate counts in `bench/zk-compose/CONSTRAINT_COUNTS.md`).
   visit of a holder whose number they have seen.
 - `crates/sparq-zk-compose/tests/holder_once.rs` runs all of it with real proofs.
 
-Not built: a `CircuitId` and a manifest field (`sq-wvne`), and with them the tie between
-the holder of the set and the holder in the issuer's signature. A caller that needs both
-today has to know that nothing ties them together.
+Not built: a `CircuitId` and a manifest field (`sq-wvne`). Nothing ties the holder of the
+set to the holder in an issuer's signature. The relation of §6.4 does.
+
+### 6.4 The composite — one relation, because the seam leaks
+
+Three proofs side by side can't be unlinkable, however well each hides its own part: what
+ties them together has to be public, and it is the same in the next presentation. That is
+the graph commitment for the scans, the signed message for `hidden_issuer_d*`, and the
+digest of the holder's key for `holder_pok`. So `unlinkable.nr` has all of it in one
+relation, and none of these values leaves it:
+
+| Part | Relation used | Hidden here, public in the part alone |
+|---|---|---|
+| the claims are in the graph | `row_present_in` | the graph commitment, the salt |
+| an issuer of the set signed the graph for this key | `hidden_issuer_attestation` | the signed message (`ZKSIG_M4`) |
+| the credential is not revoked | `revoke_hidden_ref_check` | both status commitments |
+| the holder has the key | `holder_pok` | the digest of the key |
+| one use per period | `nullifier_of` | — |
+
+Public are the challenge, the policy (`key_set_root`, `accepted_set_root`, `min_version`),
+`epoch`, `nullifier`, and four claims, each a predicate and an object that one hidden thing
+in the graph has. The program is `unlinkable_claims_n16_c4_i4_d10_a4` (gate count in
+`bench/zk-compose/CONSTRAINT_COUNTS.md`).
+
+- The two blinding numbers of the status reference need not be new for each presentation,
+  as they do for `revoke_hidden_ref_d10_a4`, because their commitments stay hidden. One
+  signature serves for all presentations.
+- `crates/sparq-zk-unlinkable` makes the inputs and has the verifier's side, `admit`: use up
+  the challenge, check the proof with public inputs that the verifier computes, and record
+  the number last. `crates/sparq-zk-compose/tests/unlinkable_claims.rs` runs it with real
+  proofs, with a second visit in the same period that is refused.
+- What stays linkable: a claim that few holders have, a policy that a verifier makes for one
+  visitor, and anything outside of the proof, such as a network address. The documentation
+  of the crate says so.
+- It is an API of its own and not a field of the manifest: a manifest answers a query and
+  discloses a commitment for each graph, which is what this has to avoid.
 
 ---
 
