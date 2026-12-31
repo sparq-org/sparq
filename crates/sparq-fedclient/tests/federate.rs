@@ -1,27 +1,30 @@
-//! `Select::stream` and the `federate` example against the merged data: whatever way the
-//! triples are divided over the endpoints, the answer must be the one that `sparq-engine`
-//! gives over all of them.
-#![cfg(feature = "pattern_probe")]
+//! `Federation` against the merged data: whatever way the triples are divided over the
+//! endpoints, the answer must be the one that `sparq-engine` gives over all of them.
+#![cfg(feature = "federate")]
 
-#[path = "../examples/federate/answer.rs"]
-mod answer;
-
-use answer::{answer, Member};
 use sparq_core::Graph;
 use sparq_fedclient::discovery::{Fetcher, HttpFetcher};
 use sparq_fedclient::{
-    parse_srj, solutions_equal, Capability, EgressGuard, Endpoint, Transport, DEFAULT_BIND_BLOCK,
+    parse_srj, solutions_equal, Answer, BindJoin, Capability, EgressGuard, Endpoint, FedError,
+    FederatedSource, Federation, FilterClass, FragBinding, FragPattern, FragTerm, FragTriple,
+    FragmentPage, FragmentTransport, Member, Outcome, PartialAnswer, PatternProbeConfig,
+    PatternTerm, QueryError, Relation, SourceType, SubQuery, TpfSource, Transport,
+    DEFAULT_BIND_BLOCK,
 };
+use sparq_engine::{with_local_services, LocalServiceRegistry, LocalServiceRows};
 use sparq_fedplan::{PredPartition, SourceDescriptor, SourceId};
 use sparq_server::{router, serve, AppState, ServerConfig};
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
+use std::time::{Duration, Instant};
 
 /// Endpoints in this process, by host name. Each answers from its own graph.
 #[derive(Clone)]
 struct Endpoints {
     graphs: Arc<BTreeMap<String, Graph>>,
     sent: Arc<Mutex<Vec<String>>>,
+    rows: Arc<AtomicUsize>,
 }
 
 impl Endpoints {
@@ -33,8 +36,12 @@ impl Endpoints {
 
 impl Transport for Endpoints {
     fn fetch(&self, endpoint: &str, query: &str) -> Result<String, String> {
-        self.sent.lock().unwrap().push(query.to_owned());
-        self.ask(endpoint, query)
+        self.sent.lock().unwrap().push(format!("# {endpoint}\n{query}"));
+        let body = self.ask(endpoint, query)?;
+        // The answer to an ASK has no rows.
+        let rows = parse_srj(&body).map_or(0, |answer| answer.rows.len());
+        self.rows.fetch_add(rows, Ordering::Relaxed);
+        Ok(body)
     }
 }
 
@@ -56,6 +63,7 @@ fn federation(parts: &[BTreeSet<String>], described: bool) -> (Endpoints, Vec<Me
     let endpoints = Endpoints {
         graphs: Arc::new(graphs),
         sent: Arc::default(),
+        rows: Arc::default(),
     };
     let guard = (0..parts.len()).fold(EgressGuard::deny_private(), |guard, i| {
         guard.allow_host(format!("m{i}.example"))
@@ -77,15 +85,67 @@ fn federation(parts: &[BTreeSet<String>], described: bool) -> (Endpoints, Vec<Me
     (endpoints, members)
 }
 
+/// A fragment server: it answers one triple pattern, and knows nothing about named graphs.
+struct Fragments(Graph);
+
+impl FragmentTransport for Fragments {
+    fn fetch_fragment(
+        &self,
+        _url: &str,
+        pattern: &FragPattern,
+        _bindings: &[FragBinding],
+        _page: Option<&str>,
+    ) -> Result<FragmentPage, String> {
+        let ends = [&pattern.subject, &pattern.predicate, &pattern.object];
+        let text = |t: &PatternTerm| match t {
+            PatternTerm::Var(v) => format!("?{v}"),
+            PatternTerm::Bound(FragTerm::Iri(iri)) => format!("<{iri}>"),
+            PatternTerm::Bound(FragTerm::Blank(_)) => panic!("a name from another answer"),
+            PatternTerm::Bound(FragTerm::Literal(text)) => text.clone(),
+        };
+        let found = local(&self.0, &format!("SELECT * {{ {} }}", ends.map(text).join(" ")));
+        let term = |row: &[Option<oxrdf::Term>], t: &PatternTerm| match t {
+            PatternTerm::Bound(term) => term.clone(),
+            PatternTerm::Var(v) => {
+                let at = found.vars.iter().position(|w| w == v).unwrap();
+                match row[at].clone().unwrap() {
+                    oxrdf::Term::NamedNode(n) => FragTerm::Iri(n.into_string()),
+                    oxrdf::Term::BlankNode(b) => FragTerm::Blank(b.into_string()),
+                    other => FragTerm::Literal(other.to_string()),
+                }
+            }
+        };
+        let triple = |row: &Vec<_>| {
+            let [s, p, o] = ends.map(|t| term(row, t));
+            FragTriple::new(s, p, o)
+        };
+        Ok(FragmentPage {
+            total_items: found.rows.len() as u64,
+            triples: found.rows.iter().map(triple).collect(),
+            next: None,
+        })
+    }
+}
+
+/// Put a fragment server in the place of this member. Its triples in named graphs are gone.
+fn serve_fragments(member: &mut Member, part: &mut BTreeSet<String>) {
+    part.retain(|t| t.split(' ').count() == 3);
+    let server = Box::new(Fragments(graph(part)));
+    member.source = Arc::new(TpfSource::new(member.url.clone(), server));
+    member.capability = Capability::tpf();
+}
+
+/// The dataset with these triples and quads.
 fn graph(triples: &BTreeSet<String>) -> Graph {
     let text: String = triples.iter().map(|t| format!("{t} .\n")).collect();
-    Graph::load_str(&text, "ntriples").unwrap()
+    Graph::load_dataset(&text, "nquads").unwrap()
 }
 
 fn describe(url: &str, triples: &BTreeSet<String>) -> SourceDescriptor {
     let mut predicates: BTreeMap<&str, [BTreeSet<&str>; 2]> = BTreeMap::new();
     let mut counts: BTreeMap<&str, u64> = BTreeMap::new();
-    for t in triples {
+    // The statistics say nothing about the named graphs.
+    for t in triples.iter().filter(|t| !t.contains(" <urn:g")) {
         let mut parts = t.splitn(3, ' ');
         let (s, p, o) = (
             parts.next().unwrap(),
@@ -113,9 +173,30 @@ fn describe(url: &str, triples: &BTreeSet<String>) -> SourceDescriptor {
         .build()
 }
 
-fn assert_same(query: &str, merged: &Graph, got: &str) {
-    let got = parse_srj(got).unwrap();
-    let want = parse_srj(&sparq_engine::query_json(merged, query).unwrap()).unwrap();
+fn answer(query: &str, members: &[Member], fetcher: &dyn Fetcher) -> Result<Answer, QueryError> {
+    Federation::new(members)
+        .probing(fetcher, PatternProbeConfig::default())
+        .query(query)
+}
+
+fn solutions(answer: Result<Answer, QueryError>) -> Relation {
+    match answer.unwrap() {
+        Answer::Solutions(solutions) => solutions,
+        other => panic!("{other:?}"),
+    }
+}
+
+/// The solutions over the merged data.
+fn local(merged: &Graph, query: &str) -> Relation {
+    let answer = sparq_engine::query(merged, query).unwrap_or_else(|e| panic!("{query}: {e}"));
+    Relation {
+        vars: answer.vars.iter().map(|v| v.as_str().to_owned()).collect(),
+        rows: answer.rows,
+    }
+}
+
+fn assert_same(query: &str, merged: &Graph, got: &Relation) {
+    let want = local(merged, query);
     assert!(
         solutions_equal(&got.vars, &got.rows, &want.vars, &want.rows),
         "{query}\n{} solutions instead of {}",
@@ -153,104 +234,450 @@ fn object(rng: &mut Rng) -> String {
     }
 }
 
-fn group(rng: &mut Rng) -> String {
-    let mut out = String::new();
-    for _ in 0..1 + rng.below(3) {
-        let s = match rng.below(8) {
-            0 => subject(rng),
-            1 => "_:x".to_owned(),
-            _ => rng.pick(&VARS).to_owned(),
-        };
-        let p = match rng.below(12) {
-            0 => rng.pick(&VARS).to_owned(),
-            _ => format!("<urn:p{}>", rng.below(4)),
-        };
-        let o = match rng.below(5) {
-            0 => object(rng),
-            _ => rng.pick(&VARS).to_owned(),
-        };
-        out += &format!("{s} {p} {o} . ");
-    }
-    if rng.below(2) == 0 {
-        let v = rng.pick(&VARS);
-        let n = rng.below(5);
-        out += &match rng.below(5) {
-            0 => format!("FILTER({v} != {}) ", rng.pick(&VARS)),
-            1 => format!("FILTER({v} = {}) ", subject(rng)),
-            2 => format!("FILTER(BOUND({v}) || {} > {n}) ", rng.pick(&VARS)),
-            // RAND never leaves the client, so this filter is applied there.
-            3 => format!("FILTER(RAND() < 2 && {v} < {n}) "),
-            _ => format!("FILTER({v} <= {n}) "),
-        };
-    }
-    out
+/// Writes random queries.
+struct Queries {
+    rng: Rng,
+    /// Numbers the names that must not repeat.
+    fresh: usize,
+    /// Whether a subquery can have a LIMIT, after an ORDER BY that leaves no choice.
+    limits: bool,
+    /// Whether the query has GRAPH and FROM.
+    graphs: bool,
+    /// Whether the query has triple terms.
+    terms: bool,
 }
 
-fn query(rng: &mut Rng) -> String {
-    let (a, b) = (group(rng), group(rng));
-    let b = b.replace("_:x", "_:y");
-    let body = match rng.below(7) {
-        0 | 1 => a,
-        2 => format!("{{ {a} }} {{ {b} }}"),
-        3 => format!("{a} OPTIONAL {{ {b} }}"),
-        4 => format!("{{ {a} }} UNION {{ {b} }}"),
-        5 => format!("{a} MINUS {{ {b} }}"),
-        _ => format!("{a} VALUES ?b {{ <urn:s1> <urn:s2> 1 }}"),
-    };
-    match rng.below(5) {
-        // All variables are sort keys, so the kept solutions don't depend on their order.
-        0 => format!(
-            "SELECT * {{ {body} }} ORDER BY ?a DESC(?b) ?c ?d LIMIT {}",
-            rng.below(9)
-        ),
-        1 => format!("SELECT DISTINCT ?a ?c {{ {body} }}"),
-        2 => format!("SELECT ?b (COUNT(*) AS ?n) {{ {body} }} GROUP BY ?b"),
-        3 => format!("SELECT ?a ?d {{ {body} }}"),
-        _ => format!("SELECT * {{ {body} }}"),
+impl Queries {
+    fn fresh(&mut self, prefix: &str) -> String {
+        self.fresh += 1;
+        format!("{prefix}{}", self.fresh)
     }
+
+    fn end(&mut self, constant: usize, blank: &str) -> String {
+        match self.rng.below(10) {
+            n if n < constant => subject(&mut self.rng),
+            9 => blank.to_owned(),
+            _ => self.rng.pick(&VARS).to_owned(),
+        }
+    }
+
+    fn triples(&mut self, most: usize) -> String {
+        let blank = self.fresh("_:x");
+        let mut out = String::new();
+        for _ in 0..1 + self.rng.below(most) {
+            let s = self.end(1, &blank);
+            let p = match self.rng.below(12) {
+                0 => self.rng.pick(&VARS).to_owned(),
+                _ => format!("<urn:p{}>", self.rng.below(4)),
+            };
+            let o = match self.rng.below(5) {
+                0 => object(&mut self.rng),
+                1 | 2 if self.terms => {
+                    let (s, o) = (self.end(1, &blank), self.end(1, &blank));
+                    let p = self.rng.pick(&["<urn:p0>", "<urn:p1>", "?c", "?d"]);
+                    match self.rng.below(6) {
+                        // This stands for a node with `rdf:reifies`.
+                        0 => format!("<< {s} {p} {o} >>"),
+                        1 => format!("<<( {s} {p} <<( {o} {p} ?d )>> )>>"),
+                        _ => format!("<<( {s} {p} {o} )>>"),
+                    }
+                }
+                _ => self.end(0, &blank),
+            };
+            let note = if self.terms && self.rng.below(12) == 0 {
+                format!("{{| <urn:p1> {} |}} ", self.end(1, &blank))
+            } else {
+                String::new()
+            };
+            out += &format!("{s} {p} {o} {note}. ");
+        }
+        out
+    }
+
+    fn path(&mut self) -> String {
+        let blank = self.fresh("_:x");
+        let (s, o) = (self.end(2, &blank), self.end(1, &blank));
+        let (n, m) = (self.rng.below(4), self.rng.below(4));
+        let path = self.rng.pick(&[
+            "P+", "P*", "P?", "(P|Q)", "(P|Q)+", "(P/Q)*", "^P/Q+", "!P", "!(P|^Q)", "(^P|Q*)",
+            "(P/Q?)+", "(!P)+", "(P|P)",
+        ]);
+        let path = path.replace('P', &format!("<urn:p{n}>")).replace('Q', &format!("<urn:p{m}>"));
+        format!("{s} {path} {o} . ")
+    }
+
+    fn filter(&mut self) -> String {
+        let (v, w) = (self.rng.pick(&VARS), self.rng.pick(&VARS));
+        let n = self.rng.below(5);
+        match self.rng.below(6) {
+            0 => format!("FILTER({v} != {w}) "),
+            1 => format!("FILTER({v} = {}) ", subject(&mut self.rng)),
+            2 => format!("FILTER(BOUND({v}) || {w} > {n}) "),
+            // RAND never leaves the client, so this filter is applied there.
+            3 => format!("FILTER(RAND() < 2 && {v} < {n}) "),
+            4 => format!("FILTER(STR({v}) > STR({w})) "),
+            _ => format!("FILTER({v} <= {n}) "),
+        }
+    }
+
+    /// The group, or its solutions in a named graph.
+    fn place(&mut self, inner: String) -> String {
+        if !self.graphs || self.rng.below(3) == 0 {
+            return inner;
+        }
+        // The endpoints of the tests don't ask each other.
+        if self.rng.below(12) == 0 && !inner.contains("SERVICE") {
+            let silent = self.rng.pick(&["", "SILENT "]);
+            return format!("SERVICE {silent}<http://m0.example/sparql> {{ {inner} }} ");
+        }
+        let constant = format!("<urn:g{}>", self.rng.below(4));
+        let name = self.rng.pick(&["?g", "?g", "?g", "?h", "?a", &constant, &constant, &constant]);
+        format!("GRAPH {name} {{ {inner} }} ")
+    }
+
+    fn from(&mut self) -> &'static str {
+        if !self.graphs || self.rng.below(3) > 0 {
+            return "";
+        }
+        self.rng.pick(&[
+            "FROM <urn:g0> ",
+            "FROM <urn:g0> FROM <urn:g1> ",
+            "FROM NAMED <urn:g1> FROM NAMED <urn:g2> ",
+            "FROM <urn:g2> FROM NAMED <urn:g0> FROM NAMED <urn:g2> ",
+        ])
+    }
+
+    fn group(&mut self, depth: usize) -> String {
+        let out = match self.rng.below(8) {
+            0 => String::new(),
+            1 => self.path(),
+            _ => self.triples(3),
+        };
+        let mut out = self.place(out);
+        for _ in 0..self.rng.below(3) {
+            let inner = match depth {
+                0 => self.triples(2),
+                _ => self.group(depth - 1),
+            };
+            let inner = self.place(inner);
+            let kind = match self.rng.below(12) {
+                // A SERVICE in an EXISTS is not supported.
+                4 | 5 if inner.contains("SERVICE") => 9,
+                kind => kind,
+            };
+            out += &match kind {
+                0 | 1 => format!("OPTIONAL {{ {inner} }} "),
+                2 => format!("{{ {inner} }} UNION {{ {} }} ", self.triples(2)),
+                3 => format!("MINUS {{ {inner} }} "),
+                4 => format!("FILTER EXISTS {{ {inner} }} "),
+                5 => format!("FILTER(NOT EXISTS {{ {inner} }} || ?a > 2) "),
+                6 => "VALUES (?b ?c) { (<urn:s1> UNDEF) (<urn:s2> 1) (1 <urn:s1>) } ".into(),
+                7 => {
+                    let v = self.fresh("?e");
+                    let test = self.rng.pick(&["", "FILTER(V > \"1\") ", "FILTER(?b != V) "]);
+                    format!("BIND(STR(?a) AS {v}) {}", test.replace('V', &v))
+                }
+                8 => {
+                    let select = match self.rng.below(5) {
+                        0 => "?a ?b { X }",
+                        1 => "?a (COUNT(*) AS ?d) { X } GROUP BY ?a",
+                        2 => "?b { X } GROUP BY ?b",
+                        3 if self.limits => "?a ?c { X } ORDER BY ?a ?c LIMIT 4",
+                        _ => "DISTINCT ?a ?b { X }",
+                    };
+                    format!("{{ SELECT {} }} ", select.replace('X', &inner))
+                }
+                9 => format!("{{ {inner} }} "),
+                10 => self.path(),
+                _ => self.filter(),
+            };
+        }
+        out
+    }
+
+    fn query(&mut self) -> String {
+        let query = self.any_dataset();
+        // The first brace starts the pattern, except in a CONSTRUCT.
+        let start = query.find("} {").filter(|_| query.starts_with("CONSTRUCT"));
+        let start = start.map_or_else(|| query.find('{').unwrap(), |i| i + 2);
+        let (form, body) = query.split_at(start);
+        format!("{form}{}{body}", self.from())
+    }
+
+    fn any_dataset(&mut self) -> String {
+        let body = self.group(1);
+        let (limit, offset) = (self.rng.below(9), self.rng.below(3));
+        match self.rng.below(18) {
+            // All variables are sort keys, so the kept solutions don't depend on their order.
+            0 => format!(
+                "SELECT ?a ?b ?c ?d {{ {body} }} ORDER BY ?a DESC(?b) ?c ?d LIMIT {limit} \
+                 OFFSET {offset}"
+            ),
+            1 => format!("SELECT DISTINCT ?a ?c {{ {body} }}"),
+            2 => format!("SELECT ?b (COUNT(*) AS ?n) (SUM(?a) AS ?m) {{ {body} }} GROUP BY ?b"),
+            3 => format!(
+                "SELECT (COUNT(DISTINCT *) AS ?n) (COUNT(DISTINCT ?a) AS ?m) {{ {body} }}"
+            ),
+            4 => format!("SELECT ?a ?d {{ {body} }}"),
+            5 => format!("ASK {{ {body} }}"),
+            6 => format!("CONSTRUCT {{ ?a <urn:new> ?b . _:n <urn:of> ?c }} {{ {body} }}"),
+            7 => format!("SELECT * {{ {body} }} LIMIT {limit} OFFSET {offset}"),
+            8 => format!("SELECT DISTINCT ?a {{ {body} }} LIMIT {limit}"),
+            9 => format!("SELECT ?a {{ {body} }} ORDER BY DESC(?a) LIMIT {limit}"),
+            10 => format!("SELECT DISTINCT ?b {{ {body} }} ORDER BY ?b LIMIT {limit}"),
+            11 => format!("SELECT (STR(?a) AS ?k) {{ {body} }} ORDER BY ?k LIMIT {limit}"),
+            // Which of two triple terms with blank nodes comes first is up to the engine.
+            12 if self.terms && !self.limits => {
+                format!("SELECT ?b (MIN(STR(?a)) AS ?n) {{ {body} }} GROUP BY ?b")
+            }
+            12 => format!("SELECT ?b (MIN(?a) AS ?n) (MAX(?c) AS ?m) {{ {body} }} GROUP BY ?b"),
+            13 => format!("SELECT ?c {{ {body} }} GROUP BY ?c"),
+            14 => format!("SELECT ?a ?d {{ {body} }} LIMIT {limit}"),
+            15 => format!("DESCRIBE ?a {} {{ {body} }}", subject(&mut self.rng)),
+            _ => format!("SELECT * {{ {body} }}"),
+        }
+    }
+}
+
+/// Random triples at one endpoint or more, some in named graphs, and the merged data.
+fn data(rng: &mut Rng, graphs: bool, terms: bool) -> (Vec<BTreeSet<String>>, Graph) {
+    let mut merged = BTreeSet::new();
+    let mut parts = vec![BTreeSet::new(); 1 + rng.below(3)];
+    for _ in 0..rng.below(50) {
+        let (mut s, p, mut o) = (subject(rng), rng.below(4), object(rng));
+        let mut p_name = format!("<urn:p{p}>");
+        if terms && rng.below(2) == 0 {
+            let inner = format!("<<( {} <urn:p{}> {o} )>>", subject(rng), rng.below(2));
+            o = match rng.below(6) {
+                0 => format!("<<( {} <urn:p{}> {inner} )>>", subject(rng), rng.below(2)),
+                _ => inner,
+            };
+            if rng.below(3) == 0 {
+                p_name = "<http://www.w3.org/1999/02/22-rdf-syntax-ns#reifies>".into();
+            }
+        }
+        let mut place = String::new();
+        if graphs {
+            if rng.below(6) == 0 {
+                s = format!("<urn:g{}>", rng.below(3));
+            }
+            if rng.below(3) > 0 {
+                place = format!(" <urn:g{}>", rng.below(3));
+            }
+        }
+        let triple = format!("{s} {p_name} {o}{place}");
+        // Two predicates live at one endpoint each, the other two anywhere.
+        let n = parts.len();
+        let homes = match p {
+            0 | 1 => vec![p % n],
+            _ => vec![rng.below(n), rng.below(n)],
+        };
+        for home in homes {
+            parts[home].insert(triple.clone());
+        }
+        merged.insert(triple);
+    }
+    (parts, graph(&merged))
+}
+
+/// The endpoints as handlers for a SERVICE in the engine.
+fn services(parts: &[BTreeSet<String>]) -> LocalServiceRegistry {
+    let mut services = LocalServiceRegistry::new();
+    for (i, part) in parts.iter().enumerate() {
+        let graph = graph(part);
+        services.register(format!("http://m{i}.example/sparql"), move |request| {
+            let answer = sparq_engine::query(&graph, request.query())?;
+            Ok(LocalServiceRows::new(answer.vars, answer.rows))
+        });
+    }
+    services
+}
+
+/// Whether the answer says more than that there is nothing.
+fn not_empty(answer: &Answer) -> bool {
+    match answer {
+        Answer::Solutions(solutions) => !solutions.rows.is_empty(),
+        Answer::Boolean(yes) => *yes,
+        Answer::Graph(triples) => !triples.is_empty(),
+    }
+}
+
+/// The answer over the merged data.
+fn expected(merged: &Graph, query: &str) -> Answer {
+    let form = query.rsplit_once("PREFIX").and_then(|(_, rest)| rest.split_once("> "));
+    let form = form.map_or(query, |(_, form)| form);
+    if form.starts_with("ASK") {
+        Answer::Boolean(sparq_engine::ask(merged, query).unwrap())
+    } else if form.starts_with("CONSTRUCT") {
+        Answer::Graph(sparq_engine::construct(merged, query).unwrap())
+    } else if form.starts_with("DESCRIBE") {
+        Answer::Graph(sparq_engine::describe(merged, query).unwrap())
+    } else {
+        Answer::Solutions(local(merged, query))
+    }
+}
+
+/// Check the answer against the merged data. A LIMIT leaves a choice, unless all that the query
+/// shows is a sort key and is no blank node.
+fn check(got: &Answer, merged: &Graph, query: &str, blanks: bool, context: &str) {
+    let end = query.rfind('}').map_or(0, |i| i + 1);
+    let (group, modifiers) = query.split_at(end);
+    let Some((order, _)) = modifiers.split_once("LIMIT").filter(|(o, _)| blanks || o.len() < 2)
+    else {
+        assert_eq!(lines(got), lines(&expected(merged, query)), "{context} {query}");
+        return;
+    };
+    let mut all = lines(&expected(merged, &format!("{group}{order}")));
+    let got = lines(got);
+    assert_eq!(got.len(), lines(&expected(merged, query)).len(), "{context} {query}");
+    for line in got {
+        let at = all.iter().position(|l| *l == line);
+        let at = at.unwrap_or_else(|| panic!("{context} {query}: {line} is wrong"));
+        all.swap_remove(at);
+    }
+}
+
+/// An endpoint that evaluates only a part of SPARQL.
+fn less(rng: &mut Rng) -> Capability {
+    let filters = [FilterClass::None, FilterClass::Equality, FilterClass::Full];
+    let joins = [BindJoin::None, BindJoin::Values];
+    Capability {
+        pushable_filters: filters[rng.below(3)],
+        bind_join: joins[rng.below(2)],
+        aggregates: rng.below(2) == 0,
+        property_paths: rng.below(2) == 0,
+        order_limit: rng.below(2) == 0,
+        ..Capability::endpoint()
+    }
+}
+
+/// Check that the endpoint can evaluate the request.
+fn understood(can: &Capability, request: &str) {
+    let none = |words: &[&str]| assert!(!words.iter().any(|w| request.contains(w)), "{request}");
+    if can.pushable_filters == FilterClass::None {
+        none(&["FILTER"]);
+    }
+    if can.bind_join == BindJoin::None {
+        none(&["VALUES"]);
+    }
+    if !can.aggregates {
+        none(&["COUNT", "GROUP BY"]);
+    }
+    if !can.property_paths {
+        none(&[")+", ")*", ")?", "^(", "!(<", "!(^"]);
+    }
+    // The request whether one triple exists has a LIMIT without need.
+    if !can.order_limit && request.contains('?') {
+        none(&["LIMIT", "ORDER BY"]);
+    }
+}
+
+/// The parts of the answer without their order. All blank nodes look the same.
+fn lines(answer: &Answer) -> Vec<String> {
+    let anonymous = |text: String| {
+        let words = text.split(' ');
+        let words = words.map(|w| if w.starts_with("_:") { "_:x" } else { w });
+        words.collect::<Vec<_>>().join(" ")
+    };
+    let mut lines: Vec<String> = match answer {
+        Answer::Boolean(yes) => vec![yes.to_string()],
+        Answer::Graph(triples) => triples.iter().map(|t| anonymous(t.to_string())).collect(),
+        Answer::Solutions(solutions) => {
+            let line = |row: &Vec<Option<oxrdf::Term>>| {
+                let cells = solutions.vars.iter().zip(row);
+                let mut cells: Vec<String> = cells
+                    .filter_map(|(v, t)| Some(format!("{v} {}", t.as_ref()?)))
+                    .collect();
+                cells.sort();
+                anonymous(cells.join(" "))
+            };
+            solutions.rows.iter().map(line).collect()
+        }
+    };
+    lines.sort();
+    lines
 }
 
 #[test]
 fn random_queries_equal_the_merged_data() {
-    let (mut bound, mut groups, mut answered, mut single) = (0, 0, 0, 0);
-    for seed in 1..=400 {
+    compare_random_queries(false, false);
+}
+
+#[test]
+fn random_queries_over_named_graphs() {
+    compare_random_queries(true, false);
+}
+
+#[test]
+fn random_queries_with_triple_terms() {
+    compare_random_queries(false, true);
+}
+
+fn compare_random_queries(graphs: bool, terms: bool) {
+    let mut counts: BTreeMap<&str, usize> = BTreeMap::new();
+    let mut count = |what, n: usize| *counts.entry(what).or_default() += n;
+    for seed in 1..=500 {
         let mut rng = Rng(seed);
-        let mut merged = BTreeSet::new();
-        let mut parts = vec![BTreeSet::new(); 1 + rng.below(3)];
-        for _ in 0..rng.below(90) {
-            let triple = format!(
-                "{} <urn:p{}> {}",
-                subject(&mut rng),
-                rng.below(4),
-                object(&mut rng)
-            );
-            if merged.insert(triple.clone()) {
-                // Two predicates live at one endpoint each, the other two anywhere.
-                let n = parts.len();
-                let part = match triple.contains("urn:p0") || triple.contains("urn:p1") {
-                    true => usize::from(triple.contains("urn:p1")) % n,
-                    false => rng.below(n),
-                };
-                parts[part].insert(triple);
+        let (mut parts, mut merged) = data(&mut rng, graphs, terms);
+        let mut queries = Queries {
+            rng,
+            fresh: 0,
+            limits: true,
+            graphs,
+            terms,
+        };
+        for kind in ["plain", "described", "simple", "fragments"] {
+            let query = queries.query();
+            let (endpoints, mut members) = federation(&parts, ["described", "simple"].contains(&kind));
+            if kind == "simple" {
+                members.iter_mut().for_each(|m| m.capability = less(&mut queries.rng));
             }
-        }
-        let merged = graph(&merged);
-        for described in [false, true] {
-            let query = query(&mut rng);
-            let (endpoints, members) = federation(&parts, described);
-            let got =
-                answer(&query, &members, &endpoints).unwrap_or_else(|e| panic!("{query}: {e}"));
-            assert_same(&query, &merged, &got);
+            if kind == "fragments" {
+                if terms || query.contains("SERVICE") {
+                    continue;
+                }
+                serve_fragments(&mut members[0], &mut parts[0]);
+                merged = graph(&parts.iter().flatten().cloned().collect());
+            }
+            let got = answer(&query, &members, &endpoints);
+            if let (Err(QueryError::Unsupported(what)), "fragments") = (&got, kind) {
+                assert!(what.contains("fragment server"), "{seed} {query}: {what}");
+                continue;
+            }
+            let got = got.unwrap_or_else(|e| panic!("{seed} {query}: {e}"));
+            let context = format!("{seed} {kind}");
+            with_local_services(&services(&parts), || {
+                check(&got, &merged, &query, false, &context);
+            });
             let sent = endpoints.sent.lock().unwrap();
-            bound += sent.iter().filter(|q| q.contains("VALUES")).count();
-            groups += sent.iter().filter(|q| q.contains(" . ")).count();
-            single += usize::from(sent.len() == 1);
-            answered += usize::from(got.contains("\"value\""));
+            for q in sent.iter() {
+                let member = members.iter().find(|m| q.starts_with(&format!("# {}\n", m.url)));
+                // What is in a SERVICE goes there as it is.
+                if !query.contains("SERVICE") {
+                    understood(&member.unwrap().capability, q);
+                }
+            }
+            let with = |text: &str| sent.iter().filter(|q| q.contains(text)).count();
+            count("bind blocks", with("{ VALUES"));
+            count("several patterns", with(" . "));
+            count("whole query", usize::from(sent.len() == 1));
+            count("no request", usize::from(sent.is_empty()));
+            count("optional at the source", with("OPTIONAL"));
+            count("exists at the source", with("EXISTS"));
+            count("groups at the source", with("COUNT"));
+            if graphs {
+                count("graphs", with("GRAPH ?"));
+                count("one graph", with("GRAPH <"));
+                count("datasets", with("FROM "));
+            }
+            if !terms {
+                count("fragment servers", usize::from(kind == "fragments" && not_empty(&got)));
+            }
+            count("not empty", usize::from(not_empty(&got)));
         }
     }
-    eprintln!("bind blocks {bound}, multi-pattern requests {groups}, single requests {single}, non-empty answers {answered}");
-    // Keep the generator honest: each way of running a query must occur often.
-    assert!(bound > 100 && groups > 100 && single > 100 && answered > 200);
+    // Each way to evaluate a query is tested often.
+    assert!(counts.values().all(|n| *n > 15), "{counts:?}");
 }
 
 fn parts<const N: usize>(parts: [&[&str]; N]) -> Vec<BTreeSet<String>> {
@@ -258,24 +685,634 @@ fn parts<const N: usize>(parts: [&[&str]; N]) -> Vec<BTreeSet<String>> {
     parts.iter().map(owned).collect()
 }
 
-/// Blank node names are only valid inside one answer: the same name at two endpoints is not
-/// the same node, and there is no way to ask one endpoint for a blank node of another.
+/// One query of each kind. Two people are at one endpoint each and one at both.
 #[test]
-fn blank_nodes_stay_in_their_own_answer() {
+fn each_kind_of_query() {
+    let data = parts([
+        &[
+            "<urn:ann> <urn:knows> <urn:bob>",
+            "<urn:ann> <urn:age> 30",
+            "<urn:ann> <urn:mail> \"a\"",
+            "<urn:bob> <urn:knows> <urn:cat>",
+        ],
+        &[
+            "<urn:bob> <urn:knows> <urn:cat>",
+            "<urn:bob> <urn:age> 40",
+            "<urn:cat> <urn:age> 50",
+            "<urn:cat> <urn:likes> <urn:ann>",
+        ],
+    ]);
+    let number = "^^<http://www.w3.org/2001/XMLSchema#integer>";
+    let data: Vec<BTreeSet<String>> = data
+        .iter()
+        .map(|part| {
+            let quote = |t: &String| match t.split_once("age> ") {
+                Some((s, n)) => format!("{s}age> \"{n}\"{number}"),
+                None => t.clone(),
+            };
+            part.iter().map(quote).collect()
+        })
+        .collect();
+    let merged = graph(&data.iter().flatten().cloned().collect());
+    for query in [
+        "SELECT * { ?s :knows ?o . ?o :age ?a FILTER(?a > 35) } ORDER BY DESC(?a) LIMIT 1",
+        "SELECT * { ?s :knows ?o }",
+        "SELECT * { ?s :knows ?o OPTIONAL { ?s :mail ?m } }",
+        "SELECT * { { ?s :mail ?x } UNION { ?s :likes ?x } }",
+        "SELECT * { ?s :knows ?o MINUS { ?s :mail ?m } }",
+        "SELECT * { ?s :knows ?o VALUES ?o { :cat } }",
+        "SELECT * { VALUES (?s ?a) { (:ann UNDEF) (UNDEF 50) } ?s :age ?a }",
+        "SELECT * { ?s :age ?a BIND(?a + 1 AS ?b) }",
+        "SELECT DISTINCT ?p { ?s ?p ?o }",
+        "SELECT (COUNT(*) AS ?n) { ?s ?p ?o }",
+        "SELECT ?p (AVG(?a) AS ?m) { ?s :age ?a ; ?p ?o } GROUP BY ?p HAVING(COUNT(*) > 1)",
+        "SELECT * { ?s :age ?a } ORDER BY ?a OFFSET 1",
+        "SELECT (COUNT(DISTINCT ?r) AS ?n) { ?s :knows ?o BIND(RAND() AS ?r) }",
+        "SELECT * { ?s :knows ?o { SELECT ?o { ?o :age ?a } ORDER BY DESC(?a) LIMIT 1 } }",
+        "SELECT DISTINCT ?s { { SELECT ?s { ?s ?p ?o MINUS { ?s :likes ?x } } \
+         ORDER BY ?s LIMIT 2 } }",
+        "SELECT * { ?s :knows ?o FILTER EXISTS { ?s :mail ?m } }",
+        "SELECT * { ?s :age ?a FILTER NOT EXISTS { ?s :knows ?o . ?o :likes ?x } }",
+        "SELECT * { ?s :knows+ ?o }",
+        "SELECT * { :ann (:knows|:likes)* ?o }",
+        "SELECT * { ?s ^:knows/:mail ?o }",
+        "SELECT * { ?s !(:age|:mail) ?o }",
+        "SELECT * { ?s :knows/(:likes?) ?o }",
+        "SELECT * { VALUES ?s { :ann :none } ?s :knows* ?o }",
+        "SELECT * { ?s :mail ?m FILTER EXISTS { ?s :knows+/:likes ?s } }",
+        "ASK { ?s :knows/:likes ?o }",
+        "ASK { ?s :likes/:likes ?o }",
+        "CONSTRUCT { ?o :knownBy ?s } { ?s :knows ?o }",
+        "CONSTRUCT WHERE { ?s :likes ?o }",
+        "BASE <urn:x:> SELECT * { ?s :mail ?m BIND(IRI(CONCAT(\"urn:\", ?m)) AS ?i) }",
+        "BASE <http://b.example/> SELECT * { ?s ?p ?m FILTER(IRI(\"x\") != ?m) }",
+        "BASE <http://b.example/> SELECT * { ?s :mail ?m BIND(IRI(?m) AS ?i) }",
+        "SELECT (COUNT(DISTINCT ?t) AS ?n) { { ?s :mail ?m BIND(NOW() AS ?t) } UNION \
+         { ?s :likes ?m BIND(NOW() AS ?t) } UNION { ?s :knows ?m FILTER(NOW() > ?s) } }",
+        "SELECT * { ?s :knows ?o OPTIONAL { ?s :mail ?m FILTER(?m != \"\\\\u0041\") } }",
+    ] {
+        let query = format!("PREFIX : <urn:> {query}");
+        for described in [false, true] {
+            let (endpoints, members) = federation(&data, described);
+            let got = answer(&query, &members, &endpoints);
+            let got = got.unwrap_or_else(|e| panic!("{query}: {e}"));
+            let want = match () {
+                () if query.contains("ASK") => {
+                    Answer::Boolean(sparq_engine::ask(&merged, &query).unwrap())
+                }
+                () if query.contains("CONSTRUCT") => {
+                    Answer::Graph(sparq_engine::construct(&merged, &query).unwrap())
+                }
+                () => Answer::Solutions(local(&merged, &query)),
+            };
+            assert_eq!(lines(&got), lines(&want), "{query}");
+            let some = !lines(&got).is_empty();
+            assert!(some, "{query}");
+        }
+    }
+}
+
+/// Two endpoints have triples in the same named graph, and one has a graph for itself.
+#[test]
+fn named_graphs() {
+    let data = parts([
+        &[
+            "<urn:ann> <urn:name> \"Ann\"",
+            "<urn:ann> <urn:knows> <urn:bob> <urn:g1>",
+            "<urn:bob> <urn:knows> <urn:cat> <urn:g1>",
+            "<urn:ann> <urn:likes> <urn:bob> <urn:g2>",
+            "<urn:zoe> <urn:made> <urn:g2> <urn:g2>",
+        ],
+        &[
+            "<urn:g1> <urn:date> \"2026\"",
+            "<urn:bob> <urn:knows> <urn:cat> <urn:g1>",
+            "<urn:cat> <urn:knows> <urn:ann> <urn:g1>",
+            "<urn:ann> <urn:name> \"Anna\" <urn:g1>",
+        ],
+    ]);
+    let merged = graph(&data.iter().flatten().cloned().collect());
+    for query in [
+        "SELECT * { GRAPH :g1 { ?s :knows ?o } }",
+        "SELECT * { GRAPH ?g { ?s ?p ?o } }",
+        "SELECT ?g (COUNT(*) AS ?n) { GRAPH ?g { ?s ?p ?o } } GROUP BY ?g",
+        "SELECT DISTINCT ?g { GRAPH ?g { ?s ?p ?o } }",
+        "SELECT * { ?s :name ?n GRAPH ?g { ?s :knows ?o } }",
+        "SELECT * { ?g :date ?d GRAPH ?g { ?s :knows ?o OPTIONAL { ?s :name ?n } } }",
+        "SELECT * { GRAPH :g1 { :ann :knows+ ?o } }",
+        "SELECT * { GRAPH ?g { ?s :knows+ :cat } }",
+        "SELECT * { GRAPH ?g { ?s :knows ?o } FILTER(?g = :g1 && ?s = :bob) }",
+        "SELECT * { GRAPH ?g { ?s ?p ?o MINUS { ?s :likes ?o } } }",
+        "SELECT * { GRAPH ?g { SELECT (COUNT(*) AS ?n) { ?s :knows ?o } } }",
+        "SELECT * { GRAPH ?g { } }",
+        "SELECT * { ?s :name ?n FILTER EXISTS { GRAPH ?g { ?s :likes ?o } } }",
+        "SELECT * { GRAPH ?g { ?s :knows ?o FILTER NOT EXISTS { ?o :name ?n } } }",
+        // A graph that only the query mentions doesn't exist.
+        "ASK { ?s :name ?n FILTER NOT EXISTS { \
+         GRAPH :g3 {} FILTER NOT EXISTS { GRAPH :g3 { ?s ?p ?o } } } }",
+        "SELECT * { GRAPH :g1 { ?s :knows ?o } } ORDER BY DESC(?o) LIMIT 1",
+        "SELECT * { VALUES ?g { :g2 :g3 } GRAPH ?g { ?s ?p ?o } }",
+        "SELECT * FROM :g1 { ?s :knows ?o }",
+        // Nothing is open in the first pattern.
+        "SELECT * FROM :g1 { :bob :knows :cat . ?s :name ?n }",
+        "SELECT * { GRAPH :g1 { :bob :knows :cat . ?s :name ?n } }",
+        "SELECT * FROM :g1 FROM :g2 { ?s :knows ?o . ?s :likes ?x }",
+        "SELECT * FROM :g2 FROM NAMED :g1 { ?s :likes ?o GRAPH ?g { ?o :knows ?x } }",
+        "SELECT (COUNT(*) AS ?n) FROM NAMED :g1 { ?s ?p ?o }",
+        "ASK { GRAPH ?g { ?s :likes ?o } }",
+        // The first nodes of this graph are not its name.
+        "ASK { GRAPH ?g { ?g :likes* ?o } }",
+        "ASK FROM :g1 { :cat :knows+ :cat }",
+        "CONSTRUCT { ?s :in ?g } { GRAPH ?g { ?s ?p ?o } }",
+        "CONSTRUCT { ?s ?p ?o } FROM :g1 { ?s ?p ?o }",
+        "DESCRIBE ?s { ?s :name ?n }",
+        "DESCRIBE :ann :bob FROM :g1 {}",
+        "SELECT * { SERVICE <http://m1.example/sparql> { ?g :date ?d } GRAPH ?g { ?s ?p ?o } }",
+        "SELECT * { ?s :name ?n SERVICE <http://m1.example/sparql> { GRAPH ?g { ?s ?p ?o } } }",
+        "SELECT * { SERVICE SILENT <http://m0.example/sparql> { ?s :name ?n } }",
+    ] {
+        let query = format!("PREFIX : <urn:> {query}");
+        for described in [false, true] {
+            let (endpoints, members) = federation(&data, described);
+            let got = answer(&query, &members, &endpoints);
+            let got = got.unwrap_or_else(|e| panic!("{query}: {e}"));
+            let want = with_local_services(&services(&data), || expected(&merged, &query));
+            assert!(!lines(&got).is_empty(), "{query}");
+            assert_eq!(lines(&got), lines(&want), "{query}");
+        }
+    }
+}
+
+/// Two endpoints have statements about triples.
+#[test]
+fn triple_terms() {
+    let reifies = "<http://www.w3.org/1999/02/22-rdf-syntax-ns#reifies>";
+    let data = parts([
+        &[
+            "<urn:ann> <urn:age> \"30\"",
+            "<urn:r1> REIFIES <<( <urn:ann> <urn:age> \"30\" )>>",
+            "<urn:r1> <urn:source> <urn:x>",
+            "_:r REIFIES <<( <urn:bob> <urn:age> \"40\" )>>",
+            "_:r <urn:source> <urn:y>",
+        ],
+        &[
+            "<urn:bob> <urn:age> \"40\"",
+            "<urn:r1> REIFIES <<( <urn:ann> <urn:age> \"30\" )>>",
+            "<urn:r2> REIFIES <<( <urn:bob> <urn:age> \"40\" )>> <urn:g>",
+            "<urn:r2> <urn:source> <urn:x> <urn:g>",
+            "<urn:bob> <urn:says> <<( _:b <urn:likes> <urn:ann> )>>",
+            "<urn:bob> <urn:source> <<( <urn:ann> <urn:says> <<( _:b <urn:likes> _:b )>> )>>",
+            "_:b <urn:name> \"B\"",
+        ],
+    ]);
+    let full = |part: &BTreeSet<String>| part.iter().map(|t| t.replace("REIFIES", reifies)).collect();
+    let data: Vec<BTreeSet<String>> = data.iter().map(full).collect();
+    let merged = graph(&data.iter().flatten().cloned().collect());
+    for (query, requests) in [
+        ("SELECT * { ?s :age ?a {| :source ?from |} }", 12),
+        ("SELECT * { << ?s :age ?a >> :source ?from }", 8),
+        ("SELECT * { ?r rdf:reifies <<( :ann :age ?a )>> }", 2),
+        ("SELECT ?p { ?r rdf:reifies <<( ?s ?p ?a )>> FILTER(?a = \"30\") }", 2),
+        ("SELECT DISTINCT ?p { ?r rdf:reifies <<( ?s ?p ?a )>> }", 2),
+        ("SELECT * { ?r rdf:reifies ?t FILTER(SUBJECT(?t) = :ann) }", 2),
+        ("SELECT * { GRAPH ?g { ?r rdf:reifies <<( ?s ?p ?a )>> . ?r :source ?from } }", 4),
+        ("SELECT * { ?s :age ?a FILTER NOT EXISTS { << ?s :age ?a >> :source :y } }", 12),
+        ("SELECT (COUNT(*) AS ?n) { _:r rdf:reifies <<( ?s ?p _:a )>> }", 2),
+        // The name of a blank node in a triple term is compared with one outside.
+        ("SELECT * { ?s :says <<( ?b ?p ?o )>> . ?b :name ?n }", 1),
+        ("SELECT * { ?s :source <<( ?x :says <<( ?b ?p ?b )>> )>> . ?s :says <<( ?b ?q ?y )>> }", 5),
+        ("SELECT * { ?s :says|:source ?t . ?b :name ?n FILTER(SUBJECT(?t) = ?b) }", 8),
+        ("CONSTRUCT { ?s :said ?t } { ?s :says|:source ?t }", 2),
+        ("DESCRIBE ?s { ?s :age ?a }", 4),
+    ] {
+        let query = format!(
+            "PREFIX : <urn:> PREFIX rdf: <http://www.w3.org/1999/02/22-rdf-syntax-ns#> {query}"
+        );
+        for described in [false, true] {
+            let (endpoints, members) = federation(&data, described);
+            let got = answer(&query, &members, &endpoints);
+            let got = got.unwrap_or_else(|e| panic!("{query}: {e}"));
+            let want = expected(&merged, &query);
+            assert!(!lines(&got).is_empty(), "{query}");
+            assert_eq!(lines(&got), lines(&want), "{query}");
+            let sent = endpoints.sent.lock().unwrap();
+            assert!(sent.len() <= requests, "{query}: {sent:#?}");
+        }
+    }
+}
+
+/// The source in this process gets all triple terms of the first endpoint, because one has a
+/// blank node, but not those of the second. A triple that both have still counts once.
+#[test]
+fn triple_terms_beside_blank_nodes() {
+    let both = ["<urn:s> <urn:p> <<( <urn:a> <urn:p> <urn:b> )>>", "<urn:s> <urn:q> \"1\""];
+    let data = parts([
+        &[both[0], both[1], "<urn:t> <urn:p> <<( _:b <urn:p> <urn:b> )>>", "_:b <urn:q> \"1\""],
+        &[both[0], both[1], "_:c <urn:p> \"1\"", "_:c <urn:q> \"1\"", "<urn:t> <urn:q> \"1\""],
+    ]);
+    let merged = graph(&data.iter().flatten().cloned().collect());
+    let query = "SELECT ?s ?t { ?s <urn:q> ?x OPTIONAL { ?s <urn:p> ?t } }";
+    let (endpoints, members) = federation(&data, true);
+    let got = answer(query, &members, &endpoints).unwrap();
+    assert_eq!(lines(&got), lines(&expected(&merged, query)));
+    let sent = endpoints.sent.lock().unwrap();
+    let asked = |name: &str| sent.iter().any(|r| r.contains(name) && r.contains("isTRIPLE(?o)"));
+    assert!(asked("m0.") && !asked("m1."), "{sent:#?}");
+}
+
+/// An endpoint without SPARQL 1.2 would refuse a query with a triple term.
+#[test]
+fn triple_terms_beside_sparql_11() {
+    let says = "<urn:r> <urn:says> <<( <urn:s> <urn:p> _:b )>>";
+    let data = parts([
+        &["<urn:s> <urn:p> <urn:o>", "_:c <urn:q> \"1\"", "<urn:r> <urn:says> \"1\""],
+        &[says, "_:b <urn:q> \"1\""],
+    ]);
+    let merged = graph(&data.iter().flatten().cloned().collect());
+    for query in [
+        "SELECT ?r ?p { ?r <urn:says> <<( ?s ?p ?o )>> . ?s ?p ?x }",
+        "SELECT ?r ?q { ?r <urn:says> <<( ?s ?p ?o )>> . ?o ?q '1' }",
+    ] {
+        for asked in [false, true] {
+            let (endpoints, mut members) = federation(&data, false);
+            members[0].capability.triple_terms = asked;
+            let got = answer(query, &members, &endpoints).unwrap();
+            assert_eq!(lines(&got), lines(&expected(&merged, query)), "{query}");
+            let sent = endpoints.sent.lock().unwrap();
+            let new = |r: &&String| r.contains("m0.") && (r.contains("<<(") || r.contains("isTRIPLE"));
+            assert_eq!(sent.iter().any(|r| new(&r)), asked, "{query}: {sent:#?}");
+        }
+    }
+}
+
+/// GRAPH goes to the endpoints with the patterns, not as one request for each graph.
+#[test]
+fn graph_patterns_need_few_requests() {
+    // Three endpoints with seven graphs in all, some of them at several endpoints.
+    let data = [0, 1, 2].map(|i| {
+        let triples = (0..40).flat_map(|n| {
+            let graph = format!("<urn:g{}>", n % 5 + i);
+            let next = format!("<urn:n{n}> <urn:next> <urn:n{}> {graph}", n + 1);
+            [next, format!("<urn:n{n}> <urn:label> \"{n}\" {graph}")]
+        });
+        let date = (i == 0).then(|| "<urn:g1> <urn:date> \"2026\"".to_owned());
+        triples.chain(date).collect::<BTreeSet<_>>()
+    });
+    let merged = graph(&data.iter().flatten().cloned().collect());
+    for (query, requests, rows) in [
+        ("SELECT * { GRAPH ?g { ?s ?p ?o } } LIMIT 5", 3, 15),
+        ("SELECT DISTINCT ?g { GRAPH ?g { ?s ?p ?o } }", 3, 15),
+        ("SELECT * { GRAPH ?g { } }", 3, 15),
+        ("SELECT * { GRAPH <urn:g1> { ?s <urn:next> ?o } FILTER(?o = <urn:n2>) }", 3, 1),
+        ("SELECT * { GRAPH ?g { ?s <urn:next> ?o } FILTER(?o = <urn:n2>) } LIMIT 1", 3, 3),
+        ("SELECT * { GRAPH ?g { ?s <urn:next> ?o . ?s <urn:label> \"3\" } }", 6, 6),
+        ("SELECT * { ?g <urn:date> ?d GRAPH ?g { ?s <urn:next> ?o } }", 4, 17),
+        (
+            "SELECT * { GRAPH ?g { ?s <urn:next> ?o OPTIONAL { ?s <urn:label> ?l } } \
+             FILTER(?o = <urn:n2>) }",
+            6,
+            6,
+        ),
+        ("SELECT * FROM <urn:g1> { ?s <urn:next> ?o } LIMIT 3", 3, 9),
+        ("SELECT * { SERVICE <http://m1.example/sparql> { GRAPH ?g { ?s ?p \"3\" } } }", 1, 1),
+        ("DESCRIBE <urn:g1>", 3, 1),
+    ] {
+        let (endpoints, members) = federation(&data, true);
+        let got = answer(query, &members, &endpoints);
+        let got = got.unwrap_or_else(|e| panic!("{query}: {e}"));
+        let want = with_local_services(&services(&data), || expected(&merged, query));
+        assert_eq!(lines(&got).len(), lines(&want).len(), "{query}");
+        let sent = endpoints.sent.lock().unwrap();
+        assert!(sent.len() <= requests, "{query}: {sent:#?}");
+        let got = endpoints.rows.load(Ordering::Relaxed);
+        assert!(got <= rows, "{query}: {got} rows\n{sent:#?}");
+    }
+}
+
+/// What the endpoints get for a query over 1,000 labels, all but one at the second endpoint, and
+/// the number of rows that they return.
+fn traffic(query: &str) -> (Vec<String>, usize) {
+    let data = [
+        BTreeSet::from([
+            "<urn:s> <urn:start> <urn:n1>".to_owned(),
+            "<urn:n1> <urn:label> \"0\"".to_owned(),
+        ]),
+        (0..1000)
+            .flat_map(|i| {
+                let next = format!("<urn:n{i}> <urn:next> <urn:n{}>", i + 1);
+                [format!("<urn:n{i}> <urn:label> \"{i}\""), next]
+            })
+            .collect(),
+    ];
+    let merged = graph(&data.iter().flatten().cloned().collect());
+    let (endpoints, members) = federation(&data, true);
+    let got = answer(query, &members, &endpoints);
+    let got = got.unwrap_or_else(|e| panic!("{query}: {e}"));
+    let (found, want) = (lines(&got), lines(&expected(&merged, query)));
+    if query.contains("LIMIT") && !query.contains("ORDER BY") {
+        assert_eq!(found.len(), want.len(), "{query}");
+    } else {
+        assert_eq!(found, want, "{query}");
+    }
+    let sent = endpoints.sent.lock().unwrap().clone();
+    (sent, endpoints.rows.load(Ordering::Relaxed))
+}
+
+#[test]
+fn known_values_are_sent_along() {
+    for (query, most) in [
+        ("SELECT * { ?s <urn:start> ?o OPTIONAL { ?o <urn:label> ?l } }", 3),
+        ("SELECT * { ?s <urn:start> ?o MINUS { ?o <urn:label> ?l } }", 3),
+        ("SELECT * { ?s <urn:start> ?o { SELECT DISTINCT ?o { ?o <urn:label> ?l } } }", 3),
+        ("SELECT * { ?s <urn:start> ?o FILTER NOT EXISTS { ?o <urn:label> \"7\" } }", 1),
+        ("SELECT * { ?s <urn:start> ?o FILTER EXISTS { ?o <urn:label> ?l } }", 3),
+        ("SELECT * { VALUES ?o { <urn:n1> <urn:n2> } ?o <urn:label> ?l }", 3),
+        ("SELECT * { ?s <urn:start> ?o { ?o <urn:label> ?l } UNION { ?o <urn:next> ?l } }", 4),
+        ("SELECT * { ?s <urn:start> ?o . ?o <urn:next>? ?n }", 2),
+        ("SELECT * { ?s (<urn:start>|<urn:next>)+ <urn:n4> }", 6),
+        (
+            "SELECT ?o (COUNT(*) AS ?n) { ?s <urn:start> ?o { ?o <urn:label> ?l } UNION {} } \
+             GROUP BY ?o",
+            3,
+        ),
+    ] {
+        let (sent, rows) = traffic(query);
+        assert!(rows <= most, "{query}: {rows} rows\n{sent:#?}");
+    }
+}
+
+/// Both endpoints have labels, so neither can answer a query for them alone.
+#[test]
+fn sources_with_the_same_pattern_send_only_what_is_needed() {
+    for (query, most) in [
+        ("SELECT * { ?s <urn:label> ?l FILTER(?l = \"7\") }", 1),
+        ("SELECT * { ?s <urn:label> ?l } LIMIT 5", 6),
+        ("SELECT * { ?s <urn:label> ?l } LIMIT 5 OFFSET 10", 16),
+        ("SELECT * { ?s <urn:label> ?l } ORDER BY DESC(?l) LIMIT 5", 6),
+        ("SELECT * { ?s <urn:label> ?l FILTER(?l > \"5\") } ORDER BY ?l LIMIT 5", 5),
+        ("ASK { ?s <urn:label> ?l }", 2),
+        ("SELECT DISTINCT ?p { ?s ?p ?o }", 4),
+        ("SELECT DISTINCT ?p { ?s ?p ?o } LIMIT 1", 2),
+        ("SELECT ?p { ?s ?p ?o } GROUP BY ?p", 4),
+        ("SELECT (COUNT(DISTINCT ?p) AS ?n) { ?s ?p ?o }", 4),
+        ("SELECT (MAX(?p) AS ?last) (MIN(?p) AS ?first) { ?s ?p ?o }", 4),
+        ("SELECT DISTINCT ?q { ?s <urn:start> ?o . ?o ?p ?x . ?x ?q ?y }", 9),
+        // The filter is around other parts than the labels.
+        ("SELECT * { ?s <urn:label> ?l OPTIONAL { ?s <urn:next> ?o } FILTER(?l = \"7\") }", 2),
+        ("SELECT * { ?s <urn:label> ?l MINUS { ?x <urn:start> ?s } FILTER(?l = \"7\") }", 2),
+        ("SELECT * { ?s <urn:label> ?l BIND(STR(?s) AS ?i) FILTER(?l = \"7\") }", 1),
+        ("SELECT * { ?s <urn:next>? ?o . ?s <urn:label> ?l FILTER(?l = \"7\") }", 2),
+        (
+            "SELECT * { { ?s <urn:label> ?l } UNION { ?s <urn:next> ?l } FILTER(?s = <urn:n7>) }",
+            2,
+        ),
+        (
+            "SELECT * { { SELECT ?s (COUNT(*) AS ?n) { ?s <urn:label> ?l } GROUP BY ?s } \
+             FILTER(?s = <urn:n7>) }",
+            1,
+        ),
+        ("SELECT * { ?s <urn:start> ?x OPTIONAL { ?o <urn:label> ?l FILTER(?l = \"7\") } }", 2),
+        // Each label gives one solution or more.
+        ("SELECT * { ?s <urn:label> ?l OPTIONAL { ?s <urn:next> ?o } } LIMIT 5", 11),
+        ("SELECT * { ?s <urn:label> ?l OPTIONAL { ?s <urn:next> ?o } } ORDER BY ?l LIMIT 5", 11),
+        ("SELECT * { { ?s <urn:label> ?l } UNION { ?s <urn:next> ?l } } LIMIT 5", 11),
+        ("SELECT * { ?s <urn:label> ?l BIND(STR(?s) AS ?i) } LIMIT 5", 6),
+    ] {
+        let (sent, rows) = traffic(query);
+        assert!(rows <= most, "{query}: {rows} rows\n{sent:#?}");
+    }
+    // Nothing more is asked for once there are enough solutions.
+    let (sent, _) = traffic("SELECT * { ?s <urn:next> ?o . ?o <urn:label> ?l } LIMIT 5");
+    assert!(sent.len() < 20, "{sent:#?}");
+}
+
+/// Answers from the endpoints after a while.
+struct Slow(Endpoints);
+
+impl Transport for Slow {
+    fn fetch(&self, endpoint: &str, query: &str) -> Result<String, String> {
+        std::thread::sleep(Duration::from_millis(20));
+        self.0.fetch(endpoint, query)
+    }
+}
+
+#[test]
+fn enough_solutions_end_the_requests_to_other_sources() {
+    let data: Vec<BTreeSet<String>> = (0..80)
+        .map(|i| BTreeSet::from([format!("<urn:n{i}> <urn:label> \"{i}\"")]))
+        .collect();
+    let (endpoints, mut members) = federation(&data, true);
+    through(&mut members, || Box::new(Slow(endpoints.clone())));
+    for query in [
+        "ASK { ?s <urn:label> ?l }",
+        "SELECT * { ?s <urn:label> ?l } LIMIT 3",
+        "SELECT DISTINCT ?l { ?s <urn:label> ?l } LIMIT 3",
+    ] {
+        endpoints.sent.lock().unwrap().clear();
+        answer(query, &members, &endpoints).unwrap();
+        // The requests that are on their way when the answer is there still end.
+        std::thread::sleep(Duration::from_millis(200));
+        let sent = endpoints.sent.lock().unwrap().len();
+        assert!(sent < 30, "{query}: {sent}");
+    }
+}
+
+/// Send the requests to the members through this transport.
+fn through(members: &mut [Member], transport: impl Fn() -> Box<dyn Transport + Send + Sync>) {
+    for member in members {
+        let host = member.url.trim_start_matches("http://").trim_end_matches("/sparql");
+        let guard = EgressGuard::deny_private().allow_host(host);
+        member.source = Arc::new(Endpoint::with_guard(&member.url, transport(), guard));
+    }
+}
+
+/// Answers a request for known nodes only when one for every member is on its way.
+#[derive(Clone)]
+struct Together {
+    endpoints: Endpoints,
+    members: usize,
+    waiting: Arc<(Mutex<usize>, Condvar)>,
+}
+
+impl Transport for Together {
+    fn fetch(&self, endpoint: &str, query: &str) -> Result<String, String> {
+        if query.contains("VALUES") {
+            let (waiting, changed) = &*self.waiting;
+            let mut waiting = waiting.lock().unwrap();
+            *waiting += 1;
+            changed.notify_all();
+            let too_few = |n: &mut usize| *n < self.members;
+            let long = Duration::from_secs(10);
+            let (_waiting, end) = changed.wait_timeout_while(waiting, long, too_few).unwrap();
+            if end.timed_out() {
+                return Err("the requests come one after the other".into());
+            }
+        }
+        self.endpoints.fetch(endpoint, query)
+    }
+}
+
+#[test]
+fn all_sources_are_asked_for_known_values_at_the_same_time() {
+    let data: Vec<BTreeSet<String>> = (0..4)
+        .map(|i| {
+            let labels = (0..50).map(|n| format!("<urn:n{i}-{n}> <urn:label> \"{n}\""));
+            labels.chain([format!("<urn:n{i}-0> <urn:next> <urn:n0-1>")]).collect()
+        })
+        .collect();
+    for (query, rows) in [
+        ("SELECT * { ?s <urn:next> ?o . ?o <urn:label> ?l }", 4),
+        ("SELECT * { VALUES ?s { <urn:n2-3> <urn:none> } ?s <urn:next>? ?o }", 1),
+    ] {
+        let (endpoints, mut members) = federation(&data, true);
+        let together = Together {
+            endpoints: endpoints.clone(),
+            members: data.len(),
+            waiting: Arc::default(),
+        };
+        through(&mut members, || Box::new(together.clone()));
+        let got = solutions(answer(query, &members, &endpoints));
+        assert_eq!(got.rows.len(), rows, "{query}");
+    }
+}
+
+/// A part whose triples all lie at one endpoint goes there as it is.
+#[test]
+fn one_source_answers_whole_parts() {
+    for (query, rows) in [
+        ("SELECT (COUNT(*) AS ?n) { ?s <urn:next> ?o }", 1),
+        ("SELECT DISTINCT ?s { ?s <urn:next> ?o . ?o <urn:next> ?x } LIMIT 3", 3),
+        ("SELECT * { ?s <urn:next> ?o OPTIONAL { ?o <urn:next> ?x } } ORDER BY ?x LIMIT 4", 4),
+        ("SELECT * { <urn:n5> <urn:next>* ?o } LIMIT 2 OFFSET 3", 2),
+        ("ASK { ?s <urn:next> ?o FILTER NOT EXISTS { ?o <urn:next> ?x } }", 1),
+        (
+            "SELECT * { ?s <urn:next> ?o { SELECT ?o { ?x <urn:next> ?o } ORDER BY ?o LIMIT 1 } }",
+            1,
+        ),
+    ] {
+        let (sent, got) = traffic(query);
+        assert_eq!((sent.len(), got), (1, rows), "{query}: {sent:#?}");
+    }
+}
+
+/// The same with blank nodes in the data. Each endpoint names them anew in each answer. An answer
+/// must be right up to these names, or the query must say that it compares blank nodes.
+#[test]
+fn random_queries_with_blank_nodes() {
+    compare_blank_nodes(false, false);
+}
+
+#[test]
+fn random_queries_with_blank_nodes_in_named_graphs() {
+    compare_blank_nodes(true, false);
+}
+
+#[test]
+fn random_queries_with_blank_nodes_in_triple_terms() {
+    compare_blank_nodes(true, true);
+}
+
+fn compare_blank_nodes(graphs: bool, terms: bool) {
+    let mut counts: BTreeMap<&str, usize> = BTreeMap::new();
+    let mut count = |what, n: usize| *counts.entry(what).or_default() += n;
+    for seed in 1..=500 {
+        let mut rng = Rng(seed);
+        let (mut parts, _) = data(&mut rng, graphs, terms);
+        // Some names become blank nodes, which each endpoint has for itself.
+        let blank = 1 + rng.below(4);
+        for (i, part) in parts.iter_mut().enumerate() {
+            let rename = |t: &String| {
+                (0..blank).fold(t.clone(), |t, b| {
+                    t.replace(&format!("<urn:s{b}>"), &format!("_:m{i}s{b}"))
+                })
+            };
+            *part = part.iter().map(rename).collect();
+        }
+        let merged = graph(&parts.iter().flatten().cloned().collect());
+        // Which blank nodes come first is up to the engine.
+        let mut queries = Queries {
+            rng,
+            fresh: 0,
+            limits: false,
+            graphs,
+            terms,
+        };
+        for described in [false, true] {
+            let query = queries.query();
+            let (endpoints, members) = federation(&parts, described);
+            let got = answer(&query, &members, &endpoints);
+            // What comes from a SERVICE can't be compared with other answers.
+            if query.contains("SERVICE") && matches!(got, Err(QueryError::BlankNode)) {
+                continue;
+            }
+            let got = got.unwrap_or_else(|e| panic!("{seed} {query}: {e}"));
+            let context = format!("{seed} {described}");
+            with_local_services(&services(&parts), || {
+                check(&got, &merged, &query, true, &context);
+            });
+            let some = lines(&got).iter().any(|l| l.contains("_:x"));
+            count("answers with blank nodes", usize::from(some));
+            let sent = endpoints.sent.lock().unwrap();
+            let compared = sent.iter().any(|q| q.contains("isBLANK("));
+            count("blank nodes of two answers", usize::from(compared));
+        }
+    }
+    assert!(counts.values().all(|n| *n > 15), "{counts:?}");
+}
+
+/// Several endpoints have both patterns, so a join on a blank node needs two answers.
+#[test]
+fn blank_nodes_of_two_answers_are_compared() {
+    let data = parts([
+        &["_:a <urn:p> <urn:x>", "_:a <urn:q> <urn:x>", "<urn:s> <urn:p> _:a"],
+        &["_:b <urn:p> <urn:y>", "_:b <urn:q> <urn:x>", "_:c <urn:p> _:b", "_:d <urn:q> \"d\""],
+    ]);
+    let merged = graph(&data.iter().flatten().cloned().collect());
+    for (query, all) in [
+        ("SELECT * { ?s <urn:p> ?o . ?o <urn:q> ?x }", false),
+        ("SELECT * { ?s <urn:p> ?o OPTIONAL { ?s <urn:q> ?x } }", false),
+        ("SELECT * { ?s <urn:p> ?o MINUS { ?s <urn:q> ?x } }", false),
+        ("SELECT * { ?s <urn:p> ?o FILTER EXISTS { ?s <urn:q> ?x } }", false),
+        ("SELECT DISTINCT ?s { { ?s <urn:p> ?o } UNION { ?s <urn:q> ?o } }", false),
+        ("SELECT * { ?s <urn:p>+ ?o . ?o <urn:q> ?x }", false),
+        ("SELECT * { <urn:s> <urn:p>/<urn:q>? ?o . ?o <urn:p> <urn:x> }", false),
+        ("SELECT * { ?s (<urn:p>/<urn:q>)? ?o OPTIONAL { ?o <urn:q> ?x } }", true),
+    ] {
+        let (endpoints, members) = federation(&data, true);
+        let got = answer(query, &members, &endpoints);
+        let got = got.unwrap_or_else(|e| panic!("{query}: {e}"));
+        let want = expected(&merged, query);
+        assert_eq!(lines(&got), lines(&want), "{query}");
+        assert!(!lines(&got).is_empty(), "{query}");
+        let sent = endpoints.sent.lock().unwrap();
+        let whole = "?s ?p ?o . FILTER((isBLANK(?s) || isBLANK(?o)))";
+        assert_eq!(sent.iter().any(|q| q.contains(whole)), all, "{query}: {sent:#?}");
+
+        // An endpoint that evaluates no FILTER can't pick out these triples.
+        let (endpoints, mut members) = federation(&data, true);
+        members[1].capability.pushable_filters = FilterClass::None;
+        let error = answer(query, &members, &endpoints).unwrap_err();
+        assert_eq!(error, QueryError::BlankNode, "{query}");
+    }
+}
+
+/// Two endpoints never share a blank node, also if they use the same name.
+#[test]
+fn blank_nodes_of_one_answer_need_nothing() {
     let data = parts([
         &["_:b <urn:p> <urn:x>", "_:b <urn:only> <urn:x>"],
         &["_:b <urn:p> <urn:y>", "_:b <urn:q> <urn:x>"],
     ]);
-    for described in [false, true] {
-        let (endpoints, members) = federation(&data, described);
-        let ask = |query: &str| answer(query, &members, &endpoints);
-        let got = parse_srj(&ask("SELECT DISTINCT ?s { ?s <urn:p> ?o }").unwrap()).unwrap();
-        assert_eq!(got.rows.len(), 2);
+    for (query, rows) in [
+        ("SELECT DISTINCT ?s { ?s <urn:p> ?o }", 2),
         // One endpoint has both patterns, so it can join them itself.
-        let got = ask("SELECT ?s { ?s <urn:only> ?o . ?s <urn:only> ?x }").unwrap();
-        assert_eq!(parse_srj(&got).unwrap().rows.len(), 1);
-        let error = ask("SELECT ?s { ?s <urn:only> ?o . ?s <urn:q> ?x }").unwrap_err();
-        assert!(error.contains("blank node"), "{error}");
+        ("SELECT ?s { ?s <urn:only> ?o . ?s <urn:only> ?x }", 1),
+        ("SELECT ?s { ?s <urn:only> ?o . ?s <urn:q> ?x }", 0),
+    ] {
+        let (endpoints, members) = federation(&data, true);
+        let got = solutions(answer(query, &members, &endpoints));
+        assert_eq!(got.rows.len(), rows, "{query}");
+        let sent = endpoints.sent.lock().unwrap();
+        assert!(!sent.iter().any(|q| q.contains("isBLANK(")), "{query}: {sent:#?}");
     }
 }
 
@@ -296,7 +1333,7 @@ fn bind_joins_send_full_blocks() {
     assert_same(
         query,
         &merged,
-        &answer(query, &members, &endpoints).unwrap(),
+        &solutions(answer(query, &members, &endpoints)),
     );
     // 101 solutions with 51 keys make two blocks, because a block has each key once.
     let sent = endpoints.sent.lock().unwrap();
@@ -311,31 +1348,27 @@ fn bind_joins_send_full_blocks() {
 
 #[test]
 fn unsupported_parts_are_errors() {
-    let (endpoints, members) = federation(&parts([&["<urn:s> <urn:p> <urn:o>"]]), true);
+    let data = parts([&["<urn:s> <urn:p> <urn:o>"], &["<urn:s> <urn:p> <urn:x>"]]);
+    let (endpoints, members) = federation(&data, true);
     for (query, reason) in [
+        ("SELECT * { SERVICE <http://m2.example/sparql> { ?s <urn:p> ?o } }", "no member"),
+        ("SELECT * { SERVICE SILENT <http://m2.example/sparql> { ?s <urn:p> ?o } }", "no member"),
+        ("SELECT * { ?s <urn:p> ?o SERVICE ?o { ?s <urn:p> ?x } }", "no member"),
         (
-            "SELECT * { ?s <urn:p> ?o FILTER EXISTS { ?s <urn:q> ?x } }",
-            "EXISTS",
+            "ASK { ?s <urn:p> ?o FILTER EXISTS { \
+             SERVICE <http://m0.example/sparql> { ?s ?p ?o } } }",
+            "SERVICE",
         ),
-        (
-            "SELECT * { ?s <urn:p> ?o OPTIONAL { ?o <urn:p> ?x FILTER EXISTS { ?s <urn:q> ?x } } }",
-            "EXISTS",
-        ),
-        (
-            "SELECT (COUNT(*) AS ?n) { ?s <urn:p>+ ?o }",
-            "not supported",
-        ),
-        (
-            "SELECT * { SERVICE <http://m0.example/sparql> { ?s <urn:p> ?o } }",
-            "not supported",
-        ),
-        ("SELECT * { GRAPH ?g { ?s <urn:p> ?o } }", "not supported"),
-        ("SELECT * FROM <urn:g> { ?s <urn:p> ?o }", "FROM"),
-        ("ASK { ?s <urn:p> ?o }", "SELECT"),
+        ("SELECT * { ?s <urn:p>+ <<( ?a ?b ?c )>> }", "a triple term in a path"),
+        ("SELECT * { ?s ?p ?o LATERAL { ?s ?p ?x } }", "LATERAL"),
     ] {
-        let error = answer(query, &members, &endpoints).unwrap_err();
-        assert!(error.contains(reason), "{query}: {error}");
+        match answer(query, &members, &endpoints).unwrap_err() {
+            QueryError::Unsupported(what) => assert!(what.contains(reason), "{query}: {what}"),
+            other => panic!("{query}: {other}"),
+        }
     }
+    let error = answer("SELECT", &members, &endpoints).unwrap_err();
+    assert!(matches!(error, QueryError::Syntax(_)), "{error}");
 }
 
 /// An endpoint that fails must not look like an endpoint without data.
@@ -358,7 +1391,7 @@ fn a_failing_endpoint_fails_the_query() {
         "SELECT * { ?s <urn:p> ?o . ?s <urn:q> ?x }",
         "SELECT * { ?s <urn:p> ?o OPTIONAL { ?s <urn:q> ?x } }",
     ] {
-        let error = answer(query, &members, &endpoints).unwrap_err();
+        let error = answer(query, &members, &endpoints).unwrap_err().to_string();
         assert!(error.contains("no such endpoint"), "{query}: {error}");
     }
 }
@@ -417,7 +1450,268 @@ fn servers_equal_the_merged_data() {
             "SELECT ?product (COUNT(?review) AS ?n) { { ?offer <urn:product> ?product } \
              { ?review <urn:for> ?product } } GROUP BY ?product",
         ] {
-            assert_same(query, &merged, &answer(query, &members, &http).unwrap());
+            assert_same(query, &merged, &solutions(answer(query, &members, &http)));
         }
     }
+}
+
+/// A source that does `fault` with every request after the first `good` ones.
+struct Faulty {
+    source: Arc<dyn FederatedSource + Send + Sync>,
+    good: usize,
+    fault: fn(String) -> Result<String, FedError>,
+    asked: AtomicUsize,
+}
+
+impl FederatedSource for Faulty {
+    fn source_type(&self) -> SourceType<'_> {
+        self.source.source_type()
+    }
+
+    fn discover(&self) -> Result<(Capability, Option<SourceDescriptor>), FedError> {
+        self.source.discover()
+    }
+
+    fn execute(&self, sub: &SubQuery) -> Result<String, FedError> {
+        let good = self.asked.fetch_add(1, Ordering::Relaxed) < self.good;
+        let body = self.source.execute(sub)?;
+        if good {
+            Ok(body)
+        } else {
+            (self.fault)(body)
+        }
+    }
+}
+
+/// Lets `member` fail after `good` requests.
+fn break_after(
+    member: &mut Member,
+    good: usize,
+    fault: fn(String) -> Result<String, FedError>,
+) -> Arc<Faulty> {
+    let faulty = Arc::new(Faulty {
+        source: Arc::clone(&member.source),
+        good,
+        fault,
+        asked: AtomicUsize::new(0),
+    });
+    member.source = Arc::clone(&faulty) as _;
+    faulty
+}
+
+fn down(_: String) -> Result<String, FedError> {
+    Err(FedError::Transport("down".into()))
+}
+
+fn partial(query: &str, members: &[Member], deadline: Option<Duration>) -> PartialAnswer {
+    let unused = Endpoints {
+        graphs: Arc::default(),
+        sent: Arc::default(),
+        rows: Arc::default(),
+    };
+    Federation::new(members)
+        .probing(&unused, PatternProbeConfig::default())
+        .query_partial(query, deadline)
+        .unwrap_or_else(|e| panic!("{query}: {e}"))
+}
+
+/// Whether `right` has each part of `answer`, perhaps with more values in a solution.
+fn covers(right: &Answer, answer: &Answer) -> bool {
+    if let (Answer::Solutions(right), Answer::Solutions(answer)) = (right, answer) {
+        let known: BTreeSet<String> = right.rows.iter().map(|row| format!("{row:?}")).collect();
+        return right.vars == answer.vars
+            && answer.rows.iter().all(|row| {
+                let extends = |more: &Vec<Option<oxrdf::Term>>| {
+                    row.iter().zip(more).all(|(cell, more)| cell.is_none() || cell == more)
+                };
+                known.contains(&format!("{row:?}")) || right.rows.iter().any(extends)
+            });
+    }
+    let right = lines(right);
+    lines(answer).iter().all(|line| right.contains(line))
+}
+
+#[test]
+fn random_queries_without_all_sources_give_nothing_wrong() {
+    queries_without_all_sources(false);
+}
+
+#[test]
+fn random_queries_over_named_graphs_without_all_sources() {
+    queries_without_all_sources(true);
+}
+
+fn queries_without_all_sources(graphs: bool) {
+    let mut counts: BTreeMap<&str, usize> = BTreeMap::new();
+    let mut count = |what, yes: bool| *counts.entry(what).or_default() += usize::from(yes);
+    for seed in 1..=1000 {
+        let mut rng = Rng(seed);
+        let (parts, merged) = data(&mut rng, graphs, false);
+        let mut queries = Queries {
+            rng,
+            fresh: 0,
+            limits: true,
+            graphs,
+            terms: false,
+        };
+        for described in [false, true] {
+            let query = queries.query();
+            let (_, mut members) = federation(&parts, described);
+            let sources: Vec<Arc<Faulty>> = members
+                .iter_mut()
+                .map(|member| {
+                    let good = [0, 1, 2, usize::MAX, usize::MAX][queries.rng.below(5)];
+                    break_after(member, good, down)
+                })
+                .collect();
+            let context = format!("{seed} {described} {query}");
+            let got = partial(&query, &members, None);
+            // With enough solutions, or when a graph is found, nothing waits for the last
+            // requests.
+            let early = graphs || query.contains("LIMIT") || query.starts_with("ASK");
+            for (source, outcome) in sources.iter().zip(&got.outcomes) {
+                let after = |asked| match asked {
+                    0 => Outcome::NotNeeded,
+                    n if n <= source.good => Outcome::Answered,
+                    _ => Outcome::Failed(FedError::Transport("down".into())),
+                };
+                let asked = source.asked.load(Ordering::Relaxed);
+                let mut known = if early { 0 } else { asked }..=asked;
+                assert!(known.any(|n| after(n) == *outcome), "{context}: {asked}, {outcome:?}");
+            }
+            let complete = got.is_complete();
+            count("complete", complete);
+            count("no answer", got.answer.is_none());
+            count("a SERVICE", !graphs || !complete && query.contains("SERVICE"));
+            if let Some(got) = got.answer {
+                let services = services(&parts);
+                if complete {
+                    with_local_services(&services, || check(&got, &merged, &query, false, &context));
+                    continue;
+                }
+                // Any solutions can be those within the LIMIT.
+                let (group, modifiers) = query.split_at(query.rfind('}').unwrap() + 1);
+                let modifiers = modifiers.split("LIMIT").next().unwrap();
+                let all = format!("{group}{modifiers}");
+                let want = with_local_services(&services, || expected(&merged, &all));
+                assert!(covers(&want, &got), "{context}: {got:?}");
+                let (got, want) = (lines(&got), lines(&want));
+                count("shorter answer", !got.is_empty() && got.len() < want.len());
+                count("same answer", !got.is_empty() && got == want);
+            } else {
+                assert!(!complete, "{context}");
+            }
+        }
+    }
+    assert!(counts.values().all(|n| *n > 10), "{counts:?}");
+}
+
+#[test]
+fn a_report_names_each_missing_source() {
+    let data = parts([
+        &["<urn:s> <urn:p> <urn:o>"],
+        &["<urn:t> <urn:p> <urn:o>", "<urn:s> <urn:q> <urn:x>"],
+        &["<urn:s> <urn:r> <urn:x>"],
+    ]);
+    let cut = |mut body: String| {
+        body.truncate(body.len() / 2);
+        Ok(body)
+    };
+    for (fault, reason) in [(down as fn(_) -> _, "down"), (cut, "JSON")] {
+        for (query, want) in [
+            ("SELECT ?s { ?s <urn:p> ?o }", Some("s <urn:s>")),
+            ("SELECT ?s ?x { ?s <urn:p> ?o OPTIONAL { ?s <urn:q> ?x } }", Some("s <urn:s>")),
+            ("ASK { ?s <urn:q> ?o }", None),
+            ("SELECT (COUNT(*) AS ?n) { ?s <urn:p> ?o }", None),
+            ("SELECT * { ?s <urn:p> ?o FILTER NOT EXISTS { ?s <urn:q> ?x } }", None),
+        ] {
+            let (_, mut members) = federation(&data, true);
+            let source = break_after(&mut members[1], 0, fault);
+            let got = partial(query, &members, None);
+            assert!(!got.is_complete(), "{query}");
+            let answer = got.answer.map(|answer| lines(&answer).join(" "));
+            assert_eq!(answer.as_deref(), want, "{query}");
+            let [first, Outcome::Failed(error), Outcome::NotNeeded] = &got.outcomes[..] else {
+                panic!("{query}: {:?}", got.outcomes);
+            };
+            assert_eq!(*first == Outcome::Answered, query.contains("<urn:p>"), "{query}");
+            assert!(error.to_string().contains(reason), "{query}: {error}");
+            assert_eq!(source.asked.load(Ordering::Relaxed), 1, "{query}: asked again");
+
+            // One solution is enough. Maybe it comes before the other source fails.
+            let got = partial("ASK { ?s <urn:p> ?o }", &members, None);
+            assert!(matches!(got.answer, Some(Answer::Boolean(true))), "{got:?}");
+        }
+    }
+    // Without a fault it is the answer of `query`.
+    let (endpoints, members) = federation(&data, true);
+    let query = "SELECT (COUNT(*) AS ?n) { ?s <urn:p> ?o }";
+    let got = partial(query, &members, Some(Duration::MAX));
+    assert!(got.is_complete());
+    let want = answer(query, &members, &endpoints).unwrap();
+    assert_eq!(lines(&got.answer.unwrap()), lines(&want));
+}
+
+#[test]
+fn a_probe_rules_out_a_source() {
+    let data = parts([&["<urn:s> <urn:p> <urn:o>"], &["<urn:s> <urn:q> <urn:o>"]]);
+    let (endpoints, members) = federation(&data, false);
+    let got = partial("SELECT ?s { ?s <urn:p> ?o }", &members, None);
+    assert_eq!(got.outcomes, [Outcome::Answered, Outcome::Answered]);
+    assert_eq!(lines(&got.answer.unwrap()), ["s <urn:s>"]);
+    let sent = endpoints.sent.lock().unwrap();
+    let probes = sent.iter().filter(|q| q.contains("\nASK")).count();
+    // Only the first source is asked for its number of solutions and for the solutions.
+    assert_eq!((probes, sent.len()), (2, 4), "{sent:#?}");
+}
+
+#[test]
+fn no_source_can_exceed_the_deadline() {
+    let data = parts([&["<urn:s> <urn:p> <urn:o>"], &["<urn:t> <urn:p> <urn:o>"]]);
+    let query = "SELECT ?s { ?s <urn:p> ?o }";
+    for described in [false, true] {
+        let (_, mut members) = federation(&data, described);
+        break_after(&mut members[1], 0, |_| {
+            std::thread::sleep(Duration::from_secs(60));
+            down(String::new())
+        });
+        let (start, deadline) = (Instant::now(), Duration::from_secs(4));
+        let got = partial(query, &members, Some(deadline));
+        assert!(start.elapsed() < deadline);
+        assert_eq!(got.outcomes[1], Outcome::Late);
+        assert_eq!(got.outcomes[0], Outcome::Answered);
+        assert_eq!(lines(&got.answer.unwrap()), ["s <urn:s>"]);
+
+        let (endpoints, members) = federation(&data, described);
+        let got = partial(query, &members, Some(Duration::ZERO));
+        assert_eq!(got.outcomes, [Outcome::Late, Outcome::Late]);
+        assert!(lines(&got.answer.unwrap()).is_empty());
+        assert!(endpoints.sent.lock().unwrap().is_empty());
+    }
+}
+
+struct NoFragments;
+
+impl FragmentTransport for NoFragments {
+    fn fetch_fragment(
+        &self,
+        _url: &str,
+        _pattern: &FragPattern,
+        _bindings: &[FragBinding],
+        _page: Option<&str>,
+    ) -> Result<FragmentPage, String> {
+        Err("down".into())
+    }
+}
+
+#[test]
+fn a_missing_fragment_server_is_in_the_report() {
+    let data = parts([&["<urn:s> <urn:p> <urn:o>"], &[]]);
+    let (_, mut members) = federation(&data, false);
+    members[1].source = Arc::new(TpfSource::new("http://m1.example/", Box::new(NoFragments)));
+    members[1].capability = Capability::tpf();
+    let got = partial("SELECT ?s { ?s <urn:p> ?o }", &members, None);
+    assert_eq!(lines(&got.answer.unwrap()), ["s <urn:s>"]);
+    assert_eq!(got.outcomes[0], Outcome::Answered);
+    assert!(matches!(&got.outcomes[1], Outcome::Failed(e) if e.to_string().contains("down")));
 }

@@ -79,7 +79,7 @@ if ! "$SPARQ_SERVER_BIN" --help 2>&1 | grep -- '--service-allow' >/dev/null; the
   die "this sparq-server build has no SERVICE federation — rebuild: cargo build --release -p sparq-server --features service,federation-descriptors"
 fi
 SPARQ_FEDCLIENT_BIN="${SPARQ_FEDCLIENT_BIN:-$ROOT/target/release/examples/federate}"
-[ -x "$SPARQ_FEDCLIENT_BIN" ] || die "federation client not found at $SPARQ_FEDCLIENT_BIN — build it: cargo build --release -p sparq-fedclient --features pattern_probe --example federate"
+[ -x "$SPARQ_FEDCLIENT_BIN" ] || die "federation client not found at $SPARQ_FEDCLIENT_BIN — build it: cargo build --release -p sparq-fedclient --features federate --example federate"
 
 # ---- 1. hermetic self-test of the driver (no HTTP, no node; fails fast + loud) --------
 python3 "$ROOT/bench/federation/compare.py" --self-test || die "compare.py self-test failed"

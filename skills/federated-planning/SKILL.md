@@ -137,12 +137,96 @@ let selection = select_sources_with_pattern_probes(
 );
 ```
 
-The request budget is per query and counts every ASK/SELECT HTTP request; repeated
-source-pattern pairs are cached. Served VoID cardinalities issue no probe. Recall safety is
+Up to four probes run at the same time; `PatternProbeSession::with_workers` changes that. The
+request budget is per query and counts every ASK/SELECT HTTP request, first the ASKs of all
+pairs, then the SELECTs. Repeated source-pattern pairs are cached. Served VoID cardinalities issue no probe. Recall safety is
 load-bearing: only an exact ASK `false` removes a source. Timeout, HTTP/parse error,
 inconsistent responses, or budget exhaustion retain it with the uniform fallback. A successful
 capped SELECT row count replaces that fallback and can change ranking/join order, never the
 answer multiset. sq-fx5id.
+
+## Answer a whole query (`sparq_fedclient::Federation`)
+
+The federation client also runs queries. Its default-OFF `federate` feature (which implies
+`pattern_probe`) answers SELECT, ASK, CONSTRUCT and DESCRIBE over several endpoints as if their
+data were one dataset:
+
+```rust
+use sparq_fedclient::{discovery::HttpFetcher, EgressGuard, Endpoint};
+use sparq_fedclient::{Answer, Federation, Member, PatternProbeConfig};
+use std::sync::Arc;
+
+let http = HttpFetcher::new();
+let mut members = Vec::new();
+for url in ["https://a.example/sparql", "https://b.example/sparql"] {
+    let source = Endpoint::with_guard_native(url, EgressGuard::deny_private());
+    members.push(Member::discover(url, Arc::new(source), &http)?);
+}
+let federation = Federation::new(&members).probing(&http, PatternProbeConfig::default());
+if let Answer::Solutions(solutions) = federation.query("SELECT * { ?s ?p ?o } LIMIT 10")? {
+    println!("{} solutions", solutions.rows.len());
+}
+```
+
+A `Member` can also be built by hand from any `FederatedSource`, for example an `Endpoint`
+over your own `Transport`.
+
+- **Supported:** OPTIONAL, UNION, MINUS, FILTER with EXISTS, VALUES, BIND, subqueries,
+  aggregates, property paths, DISTINCT, ORDER BY, LIMIT, OFFSET, GRAPH, FROM, FROM NAMED and
+  triple terms, also written as `<< ?s ?p ?o >>` or `{| ?p ?o |}`.
+- **SERVICE** works for members, by their `url`: only this member answers the patterns in it.
+  Any other address is `QueryError::Unsupported`, also with SILENT, so a query can't send
+  requests to other places.
+- **`QueryError::Unsupported`:** LATERAL, SERVICE in an EXISTS, and a triple term at the end
+  of a path or in a pattern that a fragment server has.
+- **Triple terms** need SPARQL 1.2 at the source. A source that names only older versions in
+  its service description isn't asked for them (`Capability::triple_terms`). One that names
+  none is asked, and if it refuses such a query, the whole query fails.
+- **Named graphs** with the same name at several sources are one graph. Fragment servers have
+  none.
+- **Merge as in RDF:** a triple that several sources have counts once. Two sources never
+  share a blank node.
+- **Blank nodes:** a source names its blank nodes anew in each answer. One node can therefore
+  appear under several names in the result. If a query compares blank nodes of two answers,
+  such as `?p :address ?a . ?a :city ?c` over several sources, it starts again and first reads
+  all matching triples with blank nodes from each source in one answer. Fragment servers and
+  endpoints without FILTER can't do that. The query then ends with `QueryError::BlankNode`,
+  never with a wrong answer.
+- **Failures:** if a source fails, so does the query. `query_partial` goes on without it.
+
+### Go on without the sources that fail
+
+`query_partial(sparql, deadline)` counts a source that fails or comes too late as empty from
+then on, and reports what came from each member:
+
+```rust
+use sparq_fedclient::Outcome;
+use std::time::Duration;
+
+let found = federation.query_partial(sparql, Some(Duration::from_secs(5)))?;
+for (member, outcome) in members.iter().zip(&found.outcomes) {
+    match outcome {
+        Outcome::Failed(error) => println!("{} failed: {error}", member.url),
+        Outcome::Late => println!("{} did not answer in time", member.url),
+        _ => {}
+    }
+}
+match found.answer {
+    Some(answer) if found.is_complete() => show(answer),
+    Some(answer) => show_as_incomplete(answer),
+    None => println!("Too much is missing for an answer"),
+}
+```
+
+- Each solution in `answer` also holds with the missing data. More solutions can be missing. A
+  variable of an OPTIONAL can lack a value that a missing source has.
+- `answer` is `None` if data is missing and could make a solution wrong: aggregates, MINUS,
+  NOT EXISTS, ORDER BY with LIMIT, an expression over a variable of an OPTIONAL, and an ASK
+  that found nothing.
+- One request takes at most half of the time that is left, so that a source that hangs leaves
+  time for the others. `StreamOptions::workers` limits how many requests run at once.
+- A source that refuses the reader's token is `Failed`. A Solid pod that got no token answers
+  from its public data, so it is `Answered`.
 
 ## Plan the join (bind vs hash)
 
@@ -401,7 +485,9 @@ since:
   single-source + blocking (its streaming counterpart is Phase 5 below); a leaf the planner
   retained >1 source for fails closed with `InterpError::MultiSource`. To fan such a leaf out
   as a per-source UNION use `materialize_multi_source` / `stream_multi_source` (bead `sq-7yf0`,
-  below) — the opt-in multi-source entry points that never return `MultiSource`.
+  below) — the opt-in multi-source entry points that never return `MultiSource`. A blank node
+  label means nothing outside its answer. So blank nodes of different sources never join, and
+  two patterns that meet in a blank node of one source are refused with `FedError::Unsupported`.
 - **Phase 4 capability-aware pushdown** (`sq-7byx`) — the `pushdown` module decides the most
   precise sub-query each source is asked. `exclusive_groups(selection, bgp)` derives the FedX
   **exclusive groups** (maximal connected sub-patterns whose only retained source is one
@@ -428,7 +514,8 @@ since:
   **narrows** a source's result, so it is correctness-preserving; the FILTER model is light
   (the parsed-query FILTER algebra wiring is Phase 5).
 - The [execution reference](references/execution.md) covers streaming joins,
-  multi-source fan-out, TPF and brTPF transports, the wire codec and adaptive plans.
+  multi-source fan-out, credentials for private sources (`SignedHttp`), TPF and brTPF
+  transports, the wire codec and adaptive plans.
 
 **Test-quality note — the mutation ratchet is measured features-ON (`sq-3dyje.6`).** The whole
 `sparq-fedclient` surface (and every test file) is `#[cfg(feature = "fedclient")]`-gated, so

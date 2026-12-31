@@ -46,7 +46,7 @@
 
 use crate::planner::{lower_leaf, lower_leaf_fragment, pattern_vars, SourceResolver};
 use crate::source::{FedError, FederatedSource, FragBinding, FragPattern, FragTerm, SourceType};
-use oxrdf::{BlankNode, Literal, NamedNode, Term, Variable};
+use oxrdf::{BlankNode, Literal, NamedNode, Term, Triple, Variable};
 use sparq_fedplan::{JoinNode, JoinTree, PatternSources, TriplePattern};
 use std::collections::HashMap;
 // sq-vtba (Phase 5): the streaming-operator surface reuses the planner's proven
@@ -55,7 +55,8 @@ use std::collections::HashMap;
 use crate::stream::{Solution, SolutionSink, SolutionStream};
 use sparq_fedplan::{StreamJoin, StreamJoinOptions, Tuple, Var as FpVar};
 use std::str::FromStr;
-use std::sync::mpsc::{sync_channel, Receiver};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::mpsc::sync_channel;
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 
@@ -176,6 +177,10 @@ impl From<FedError> for InterpError {
 /// honoured *semantically* but not *physically* in this phase: bind and hash both execute
 /// as the same materialised natural join (identical result multiset). The non-blocking
 /// `StreamJoin` feeder + the pushed-down bind-join operator are Phase 5. sq-j27p.
+///
+/// **Blank nodes.** A blank node label means nothing outside its answer. Two patterns that meet
+/// in a blank node are therefore an error, [`FedError::BlankNode`], not a match by label. In
+/// the solutions, blank nodes of different answers have different labels.
 pub fn materialize_single_source(
     resolver: &SourceResolver<'_>,
     selection: &[PatternSources],
@@ -215,6 +220,9 @@ pub fn materialize_single_source(
 /// A leaf whose selection retained **no** source is an empty relation over the pattern's
 /// variables (the source-selection layer is the single source of truth; the interpreter
 /// does not silently fall back to "every adapter"). sq-7yf0.
+///
+/// Blank nodes of different sources are different nodes and never join. Where one source answers
+/// both patterns, the rule of [`materialize_single_source`] applies.
 pub fn materialize_multi_source(
     resolver: &SourceResolver<'_>,
     selection: &[PatternSources],
@@ -268,7 +276,8 @@ where
         rows: Vec::new(),
     };
     for idx in leaf_source_indices(selection, pattern) {
-        let leaf = fetch(idx, resolver.source(idx)?, tp)?;
+        let mut leaf = fetch(idx, resolver.source(idx)?, tp)?;
+        separate_blanks(&mut leaf, idx, &joined_at(resolver, selection, pattern, idx))?;
         for row in &leaf.rows {
             union.rows.push(rel_row_project(&leaf.vars, row, &vars));
         }
@@ -326,7 +335,9 @@ pub(crate) fn single_source_leaf(
     pattern: usize,
 ) -> Result<Relation, InterpError> {
     single_source_guard(selection, pattern)?;
-    fetch_leaf_relation(source, resolver.pattern(pattern)?)
+    let mut leaf = fetch_leaf_relation(source, resolver.pattern(pattern)?)?;
+    separate_blanks(&mut leaf, 0, &joined_vars(resolver, pattern, |_| true))?;
+    Ok(leaf)
 }
 
 /// Answer ONE leaf triple pattern against `source`, returning the leaf [`Relation`] —
@@ -374,6 +385,100 @@ pub(crate) fn fetch_leaf_relation(
             parse_srj(&body).map_err(InterpError::BadSrj)
         }
     }
+}
+
+/// Give the blank nodes of one answer names of their own: a label means nothing outside its
+/// answer (SPARQL 1.1 Query Results JSON Format, 3.2.2). A blank node of a variable in `joined`
+/// is an error, because nobody can tell which nodes of the other answers it is.
+/// [`blank_origin`] reads the number of the answer and the index of its `source` back from a name.
+pub(crate) fn separate_blanks(
+    answer: &mut Relation,
+    source: usize,
+    joined: &[String],
+) -> Result<(), FedError> {
+    static ANSWERS: AtomicUsize = AtomicUsize::new(0);
+    let scope = format!("a{}s{source}", ANSWERS.fetch_add(1, Ordering::Relaxed));
+    for row in &mut answer.rows {
+        for (cell, var) in row.iter_mut().zip(&answer.vars) {
+            if let Some(term) = cell {
+                if rename_blanks(term, &scope) && joined.contains(var) {
+                    return Err(FedError::BlankNode);
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// The number of the answer and the index of the source in a name from [`separate_blanks`].
+#[cfg(feature = "federate")]
+pub(crate) fn blank_origin(label: &str) -> Option<(usize, usize)> {
+    let (scope, _) = label.strip_prefix('a')?.split_once('_')?;
+    let (answer, source) = scope.split_once('s')?;
+    Some((answer.parse().ok()?, source.parse().ok()?))
+}
+
+/// Whether the term is a blank node or a triple term with one inside.
+pub(crate) fn has_blank(term: &Term) -> bool {
+    match term {
+        Term::BlankNode(_) => true,
+        Term::Triple(t) => {
+            matches!(t.subject, oxrdf::NamedOrBlankNode::BlankNode(_)) || has_blank(&t.object)
+        }
+        _ => false,
+    }
+}
+
+/// Give the blank nodes of one answer their own names. Returns whether there are any.
+fn rename_blanks(term: &mut Term, scope: &str) -> bool {
+    match term {
+        Term::BlankNode(b) => {
+            *b = BlankNode::new_unchecked(format!("{scope}_{}", b.as_str()));
+            true
+        }
+        Term::Triple(t) => {
+            let mut subject = Term::from(t.subject.clone());
+            let mut object = t.object.clone();
+            let found = rename_blanks(&mut subject, scope) | rename_blanks(&mut object, scope);
+            if let (true, Ok(subject)) = (found, subject.try_into()) {
+                **t = Triple {
+                    subject,
+                    predicate: t.predicate.clone(),
+                    object,
+                };
+            }
+            found
+        }
+        _ => false,
+    }
+}
+
+/// The variables of `pattern` that another pattern uses too, of those that go to the same source
+/// (`same_source`). Nodes of different sources are different, so they need no care.
+fn joined_vars(
+    resolver: &SourceResolver<'_>,
+    pattern: usize,
+    same_source: impl Fn(usize) -> bool,
+) -> Vec<String> {
+    let patterns = &resolver.bgp().patterns;
+    let others: Vec<String> = (0..patterns.len())
+        .filter(|&i| i != pattern && same_source(i))
+        .flat_map(|i| pattern_vars(&patterns[i]))
+        .collect();
+    let vars = pattern_vars(&patterns[pattern]).into_iter();
+    vars.filter(|v| others.contains(v)).collect()
+}
+
+/// [`joined_vars`] for the source with index `source`.
+fn joined_at(
+    resolver: &SourceResolver<'_>,
+    selection: &[PatternSources],
+    pattern: usize,
+    source: usize,
+) -> Vec<String> {
+    joined_vars(resolver, pattern, |other| {
+        leaf_source_indices(selection, other).contains(&source)
+    })
 }
 
 /// Build a [`Relation`] from a fragment source's typed solution mappings for `pattern`. The
@@ -911,7 +1016,7 @@ fn pump(
 /// without an async runtime. It buffers a single look-ahead item pulled with `try_recv` (the
 /// `ready()` probe) and a `done` flag once the channel closes. sq-vtba.
 struct ChannelPeek {
-    rx: Receiver<crate::stream::StreamItem>,
+    stream: SolutionStream,
     look: Option<crate::stream::StreamItem>,
     done: bool,
 }
@@ -931,7 +1036,7 @@ impl ChannelPeek {
         if self.done {
             return false;
         }
-        match self.rx.try_recv() {
+        match self.stream.rx.try_recv() {
             Ok(item) => {
                 self.look = Some(item);
                 true
@@ -953,7 +1058,7 @@ impl ChannelPeek {
         if self.done {
             return None;
         }
-        match self.rx.recv() {
+        match self.stream.rx.recv() {
             Ok(item) => Some(item),
             Err(_) => {
                 self.done = true;
@@ -964,10 +1069,10 @@ impl ChannelPeek {
 }
 
 impl ChannelPeek {
-    /// Wrap a [`SolutionStream`]'s receiver for readiness-multiplexed pulling.
+    /// Wrap a [`SolutionStream`] for readiness-multiplexed pulling.
     fn over(stream: SolutionStream) -> ChannelPeek {
         ChannelPeek {
-            rx: stream.into_rx(),
+            stream,
             look: None,
             done: false,
         }
@@ -1018,6 +1123,8 @@ impl Default for StreamOptions {
 /// keys / output headers match the Phase-3 `natural_join`, the streamed bag equals the
 /// materialised bag.
 ///
+/// A blank node in a shared variable is the same error as there; it arrives in the stream.
+///
 /// The returned stream borrows nothing (it owns its channels + threads), but the leaf fetches
 /// need the resolver/selection/source for the lifetime of the fetch, so this collects each
 /// leaf's lowered [`SubQuery`](crate::source::SubQuery) eagerly (cheap, pure) and moves owned
@@ -1039,8 +1146,9 @@ pub fn stream_single_source(
     let pool = Arc::new(ScatterPool::new(opts.workers, leaf_count));
     let node = stream_tree(&tree.root, opts, &mut |pattern| {
         single_source_guard(selection, pattern)?;
+        let joined = joined_vars(resolver, pattern, |_| true);
         let tp = resolver.pattern(pattern)?;
-        Ok(stream_leaf(tp, vec![Arc::clone(&source)], &pool, opts))
+        Ok(stream_leaf(tp, vec![(0, Arc::clone(&source), joined)], &pool, opts))
     })?;
     // Project onto the whole-BGP variable set, matching `materialize_single_source`.
     let project = bgp_vars(resolver);
@@ -1124,14 +1232,15 @@ pub fn stream_multi_source(
         let sources = leaf_source_indices(selection, pattern)
             .into_iter()
             .map(|idx| {
-                adapters.get(idx).cloned().ok_or(InterpError::Resolve(
+                let source = adapters.get(idx).cloned().ok_or(InterpError::Resolve(
                     crate::planner::ResolveError::SourceOutOfRange {
                         index: idx,
                         sources: adapters.len(),
                     },
-                ))
+                ))?;
+                Ok((idx, source, joined_at(resolver, selection, pattern, idx)))
             })
-            .collect::<Result<Vec<_>, _>>()?;
+            .collect::<Result<Vec<_>, InterpError>>()?;
         Ok(stream_leaf(tp, sources, &pool, opts))
     })?;
     let project = bgp_vars(resolver);
@@ -1147,18 +1256,22 @@ pub fn stream_multi_source(
 /// feeds the join while a slow one is still in flight. sq-vtba / sq-7yf0 / sq-yzca.
 fn stream_leaf(
     tp: &TriplePattern,
-    sources: Vec<Arc<dyn FederatedSource + Send + Sync>>,
+    sources: Vec<(usize, Arc<dyn FederatedSource + Send + Sync>, Vec<String>)>,
     pool: &Arc<ScatterPool>,
     opts: &StreamOptions,
 ) -> StreamNode {
     let vars = pattern_vars(tp);
     let (sink, stream) = SolutionStream::bounded(opts.channel_cap);
-    for source in sources {
+    for (index, source, joined) in sources {
         let tp_owned = tp.clone();
         let leaf_vars = vars.clone();
         let job_sink = sink.clone();
         pool.submit(move || {
-            match fetch_leaf_relation(source.as_ref(), &tp_owned) {
+            let answer = fetch_leaf_relation(source.as_ref(), &tp_owned).and_then(|mut rel| {
+                separate_blanks(&mut rel, index, &joined)?;
+                Ok(rel)
+            });
+            match answer {
                 Ok(rel) => {
                     for row in rel.rows {
                         let proj = rel_row_project(&rel.vars, &row, &leaf_vars);
@@ -2052,6 +2165,43 @@ mod tests {
             fragterm_to_oxterm(&FragTerm::Literal("\"hi\"@en".into())),
             Term::Literal(Literal::new_language_tagged_literal("hi", "en").unwrap())
         );
+    }
+
+    /// Blank nodes inside triple terms count too, on both sides and at any depth.
+    #[test]
+    fn separate_blanks_reaches_into_triple_terms() {
+        let blank = || Term::BlankNode(BlankNode::new("b0").unwrap());
+        let triple = |subject: Term, object: Term| {
+            let predicate = NamedNode::new("http://ex/p").unwrap();
+            let subject = subject.try_into().unwrap();
+            Term::from(Triple { subject, predicate, object })
+        };
+        let labels = |term: &Term| -> Vec<String> {
+            let text = term.to_string();
+            let words = text.split_whitespace();
+            words.filter(|w| w.starts_with("_:")).map(str::to_owned).collect()
+        };
+        for (term, count) in [
+            (blank(), 1),
+            (triple(blank(), nn("http://ex/o")), 1),
+            (triple(nn("http://ex/s"), blank()), 1),
+            (triple(blank(), triple(blank(), blank())), 3),
+            (triple(nn("http://ex/s"), nn("http://ex/o")), 0),
+        ] {
+            let answer = || Relation {
+                vars: vec!["s".into()],
+                rows: vec![vec![Some(term.clone())]],
+            };
+            let (mut first, mut second) = (answer(), answer());
+            separate_blanks(&mut first, 0, &["t".into()]).unwrap();
+            separate_blanks(&mut second, 0, &[]).unwrap();
+            let [first, second] = [first, second].map(|r| labels(r.rows[0][0].as_ref().unwrap()));
+            assert_eq!([first.len(), second.len()], [count; 2], "{term}");
+            // One node stays one node in its answer, and is another one in the next.
+            assert!(first.iter().all(|l| *l == first[0] && !second.contains(l)), "{term}");
+            let joined = separate_blanks(&mut answer(), 0, &["s".into()]);
+            assert_eq!(joined.is_err(), count > 0, "{term}");
+        }
     }
 
     // ─── sq-7yf0: multi-source UNION-per-leaf fan-out ─────────────────────────────────
