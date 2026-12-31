@@ -42,6 +42,7 @@ const EVALUATORS: &[&str] = &[
     "src/n3/mod.rs",
     "src/n3/any_predicate.rs",
     "src/n3/compiled.rs",
+    "src/n3/equal_variables.rs",
     "src/n3/join_order.rs",
     "src/n3/kernel.rs",
     "src/n3/strata.rs",
@@ -49,6 +50,7 @@ const EVALUATORS: &[&str] = &[
     "src/n3/parser.rs",
     "src/n3/model.rs",
     "src/n3/serialize.rs",
+    "src/n3/unread.rs",
     "src/incremental.rs",
 ];
 

@@ -5388,10 +5388,6 @@ impl<'a> Premise<'a> {
 
     /// `None` when all rows are to be kept as they are.
     fn unread(&self, bw: &BwCtx) -> Option<&unread::Unread> {
-        #[cfg(test)]
-        if unread::tests::KEEP_ALL.get() {
-            return None;
-        }
         let conclusion = self.conclusion.filter(|_| self.quantified.is_none())?;
         let unread = || unread::Unread::of(self.atoms, conclusion, bw);
         self.unread.get_or_init(unread).as_ref()
@@ -5399,10 +5395,6 @@ impl<'a> Premise<'a> {
 
     /// Bind in `rows` the variables that an equality gives to the run of joins at atom `at`.
     fn bind_equal(&self, at: usize, rows: &mut [Binding], facts: &FactIndex, bw: &BwCtx) {
-        #[cfg(test)]
-        if equal_variables::tests::AS_WRITTEN.get() {
-            return;
-        }
         let equal = || equal_variables::equal_variables(self.atoms);
         let equal = self.equal.get_or_init(equal);
         if !equal.is_empty() {

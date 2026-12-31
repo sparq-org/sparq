@@ -42,6 +42,13 @@ fn edges(pred: &str, from: usize, to: usize) -> Vec<[Term; 3]> {
         .collect()
 }
 
+/// `:a{i} <pred> :b` for `i` in `from..to`.
+fn links(pred: &str, from: usize, to: usize) -> Vec<[Term; 3]> {
+    (from..to)
+        .map(|i| [ex(&format!("a{i}")), ex(pred), ex("b")])
+        .collect()
+}
+
 fn n3(facts: &[[Term; 3]]) -> String {
     let mut out = String::new();
     for f in facts {
@@ -56,22 +63,25 @@ fn n3(facts: &[[Term; 3]]) -> String {
     out
 }
 
-/// A cross product: `n` `:p` facts and a rule over two unconstrained `:p` patterns that
-/// concludes one fact. The text engine's first (naive) round charges `n` rows for the
+/// A cross product: `n` `:p` facts and a rule over two unconstrained `:p` patterns. Its
+/// conclusion reads both variables, or one match of each pattern would be enough and there
+/// would be no product. The text engine's first (naive) round charges `n` rows for the
 /// first pattern, `n²` for the second, and `n²` firings: `n + 2n²`. Its later rounds
 /// charge nothing (release) or the same again (debug's closing naive round).
-const CROSS: &str = "{ ?x :p ?y. ?z :p ?w } => { :k :v :done }.";
+const CROSS: &str = "{ ?x :p :b. ?z :p :b } => { ?x :r ?z }.";
 
 fn cross_rows(n: usize) -> usize {
     n + 2 * n * n
 }
+
+const PRODUCT: &str = "{ ?a :p :b. ?c :p :b. ?e :p :b. ?g :p :b } => { ?a :r ?c. ?e :r ?g }.";
 
 /// Two rules, the second a cross product over what the first derives. Round 1 charges
 /// `2n` (the first rule's `n` rows and `n` firings; the second finds no `:q` yet). Round 2
 /// is semi-naive over the `n` new `:q` facts: once per join position, `n` delta seeds,
 /// `n²` rows for the other pattern and `n²` firings, so `2n + 4n²`. Debug's closing naive
 /// round charges `2n` and `n + 2n²`, less.
-const CHAIN: &str = "{ ?x :p ?y } => { ?x :q ?y }.\n{ ?x :q ?y. ?z :q ?w } => { :k :v :done }.";
+const CHAIN: &str = "{ ?x :p ?y } => { ?x :q ?y }.\n{ ?x :q :b. ?z :q :b } => { ?x :r ?z }.";
 
 fn chain_rows(n: usize) -> usize {
     2 * n + 4 * n * n
@@ -126,20 +136,17 @@ fn assert_text_boundary(what: &str, src: &str, w: usize) {
 
 #[test]
 fn a_cross_product_is_refused_before_its_rows_are_built() {
-    // Four unconstrained patterns over 300 facts: 300^4 rows, one concluded fact. Main
-    // built them until memory ran out; the allowance refuses the round within a million.
-    let src = doc(
-        "{ ?a :p ?b. ?c :p ?d. ?e :p ?f. ?g :p ?h } => { :k :v :done }.",
-        &edges("p", 0, 300),
-    );
+    // Four unconstrained patterns over 300 facts: 300^4 rows. Main built them until memory
+    // ran out; the allowance refuses the round within a million.
+    let src = doc(PRODUCT, &links("p", 0, 300));
     assert_join_refusal("text engine", text(&src, rows(1_000_000)).map(|c| c.len()));
 }
 
 #[test]
 fn the_default_allowance_accepts_the_fixtures() {
     for (what, src) in [
-        ("cross", doc(CROSS, &edges("p", 0, N))),
-        ("chain", doc(CHAIN, &edges("p", 0, N))),
+        ("cross", doc(CROSS, &links("p", 0, N))),
+        ("chain", doc(CHAIN, &links("p", 0, N))),
         ("guard", doc(GUARD, &guard_facts(N, 5))),
     ] {
         text(&src, ClosureLimits::default()).unwrap_or_else(|e| panic!("{what}: {e}"));
@@ -148,12 +155,21 @@ fn the_default_allowance_accepts_the_fixtures() {
 
 #[test]
 fn text_engine_boundary_joins_and_firings() {
-    assert_text_boundary("cross", &doc(CROSS, &edges("p", 0, N)), cross_rows(N));
+    assert_text_boundary("cross", &doc(CROSS, &links("p", 0, N)), cross_rows(N));
 }
 
 #[test]
 fn text_engine_boundary_delta_seeds() {
-    assert_text_boundary("chain", &doc(CHAIN, &edges("p", 0, N)), chain_rows(N));
+    assert_text_boundary("chain", &doc(CHAIN, &links("p", 0, N)), chain_rows(N));
+}
+
+/// The text engine keeps one of the rows that are the same for the rest of the rule. With `n`
+/// facts of one group, `n` rows for the first pattern leave one, which has one match of the
+/// second and one firing.
+#[test]
+fn text_engine_boundary_rows_that_nothing_tells_apart() {
+    let rule = "{ ?x :p ?k. ?y :p ?k } => { ?k :v :done }.";
+    assert_text_boundary("one group", &doc(rule, &links("p", 0, N)), N + 2);
 }
 
 #[test]
@@ -302,7 +318,7 @@ fn graph_matches_batch(
 fn counting_engine_boundary_at_construction() {
     // The counting engine builds a closure by evaluating each rule once over the whole base,
     // so CROSS charges what the batch round charges.
-    let base = edges("p", 0, N);
+    let base = links("p", 0, N);
     let g = graph_matches_batch(CROSS, &base, rows(cross_rows(N)), "at the batch round")
         .expect("accepted");
     assert_eq!(g.mode(), N3Mode::Counting);
@@ -393,7 +409,7 @@ fn counting_engine_layer_rounds_leave_the_wave_allowance_alone() {
 
 #[test]
 fn counting_engine_insert_and_delete() {
-    let base = edges("p", 0, N);
+    let base = links("p", 0, N);
     // Exactly the counting construction's charge (see the construction test).
     let l = rows(cross_rows(N));
     let mut g = MaterializedN3Graph::with_limits(&format!("{PREFIXES}{CROSS}"), &base, l)
@@ -403,7 +419,7 @@ fn counting_engine_insert_and_delete() {
     // Ten new facts in one insert: a wave of `10(1 + 2(n + 10)) + 10(1 + 2n)` rows, past
     // the allowance, so the graph rebuilds through the batch engine, which refuses (its
     // round over 30 facts charges `30 + 2·30²`): the graph fails closed.
-    let more = edges("p", N, N + 10);
+    let more = links("p", N, N + 10);
     g.insert(&more);
     let all: Vec<[Term; 3]> = base.iter().chain(&more).cloned().collect();
     assert_matches_batch(&g, CROSS, &all, l, "after the refused insert");
@@ -419,11 +435,11 @@ fn counting_engine_insert_and_delete() {
     // `(n + 1) + 2(n + 1)²` and refuses: the documented divergence (the graph never
     // refuses a closure the batch engine accepts, but a mutation whose wave fits is kept
     // even when a from-scratch batch round would not fit).
-    let one = edges("p", N, N + 1);
+    let one = links("p", N, N + 1);
     g.insert(&one);
     assert_eq!(g.mode(), N3Mode::Counting);
     assert_eq!(g.stratification_warning(), None);
-    assert!(g.contains(&[ex("k"), ex("v"), ex("done")]));
+    assert!(g.contains(&[ex(&format!("a{N}")), ex("r"), ex("a0")]));
     let all: Vec<[Term; 3]> = base.iter().chain(&one).cloned().collect();
     assert_join_refusal(
         "batch over n + 1 facts",
@@ -492,18 +508,15 @@ mod compiled {
 
     #[test]
     fn a_cross_product_is_refused_before_its_rows_are_built() {
-        let src = doc(
-            "{ ?a :p ?b. ?c :p ?d. ?e :p ?f. ?g :p ?h } => { :k :v :done }.",
-            &edges("p", 0, 300),
-        );
+        let src = doc(PRODUCT, &links("p", 0, 300));
         assert_join_refusal("compiled", compiled(&src, rows(1_000_000)).map(|c| c.len()));
     }
 
     #[test]
     fn compiled_boundaries() {
         for (what, src, w) in [
-            ("cross", doc(CROSS, &edges("p", 0, N)), cross_rows(N)),
-            ("chain", doc(CHAIN, &edges("p", 0, N)), chain_rows(N)),
+            ("cross", doc(CROSS, &links("p", 0, N)), cross_rows(N)),
+            ("chain", doc(CHAIN, &links("p", 0, N)), chain_rows(N)),
             ("guard", doc(GUARD, &guard_facts(N, 7)), guard_rows(N, 7)),
         ] {
             if let Err(e) = compiled(&src, rows(w)) {
@@ -516,8 +529,8 @@ mod compiled {
     #[test]
     fn the_text_and_compiled_engines_agree_at_every_allowance() {
         for (what, src, w) in [
-            ("cross", doc(CROSS, &edges("p", 0, N)), cross_rows(N)),
-            ("chain", doc(CHAIN, &edges("p", 0, N)), chain_rows(N)),
+            ("cross", doc(CROSS, &links("p", 0, N)), cross_rows(N)),
+            ("chain", doc(CHAIN, &links("p", 0, N)), chain_rows(N)),
             ("guard", doc(GUARD, &guard_facts(N, 7)), guard_rows(N, 7)),
         ] {
             for at in w - 2 * N..=w + 2 * N {
@@ -610,7 +623,10 @@ fn the_cumulative_allowance_refuses_work_spread_over_rounds() {
         Err(e) => {
             assert!(e.contains("forward closure limit exceeded"), "{e}");
             assert!(e.contains("max_total_join_rows"), "{e}");
-            assert!(!e.contains("one round's"), "the refusal names the total, not a round: {e}");
+            assert!(
+                !e.contains("one round's"),
+                "the refusal names the total, not a round: {e}"
+            );
         }
         Ok(c) => panic!("accepted past the cumulative allowance: {} facts", c.len()),
     }
@@ -635,7 +651,10 @@ fn the_per_round_and_cumulative_allowances_compose() {
     tight_round.max_join_rows = per_round - 1;
     tight_round.max_total_join_rows = cumulative;
     let e = text(&src, tight_round).expect_err("the round's allowance is one short");
-    assert!(e.contains("max_join_rows") && e.contains("one round's"), "{e}");
+    assert!(
+        e.contains("max_join_rows") && e.contains("one round's"),
+        "{e}"
+    );
 
     let mut tight_total = ClosureLimits::default();
     tight_total.max_join_rows = per_round;

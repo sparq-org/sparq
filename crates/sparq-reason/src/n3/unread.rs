@@ -34,6 +34,10 @@ impl Unread {
     /// `None` when the rows of `premise` are to be kept as they are. The conclusion reads the
     /// variables `conclusion`.
     pub(super) fn of(premise: &[[Term; 3]], conclusion: &[String], bw: &BwCtx) -> Option<Unread> {
+        #[cfg(test)]
+        if tests::KEEP_ALL.get() {
+            return None;
+        }
         if premise.len() < 2 || !premise.iter().all(|atom| reads_what_it_names(atom, bw)) {
             return None;
         }
@@ -140,7 +144,7 @@ fn reads_what_it_names(atom: &[Term; 3], bw: &BwCtx) -> bool {
 }
 
 #[cfg(test)]
-pub(super) mod tests {
+mod tests {
     use super::super::{
         bounded::Truncation, reason_n3_proof_run, reason_n3_query_terms, reason_n3_terms,
         reason_n3_terms_with_limits, tests::DELTA_CANDIDATES, tests::JOIN_CANDIDATES, Binding,
@@ -152,7 +156,7 @@ pub(super) mod tests {
     use std::fmt::Write;
 
     thread_local! {
-        pub(in crate::n3) static KEEP_ALL: Cell<bool> = const { Cell::new(false) };
+        pub(super) static KEEP_ALL: Cell<bool> = const { Cell::new(false) };
     }
 
     const PREFIXES: &str = "@prefix : <urn:> . @prefix log: <http://www.w3.org/2000/10/swap/log#> .

@@ -28,6 +28,10 @@ pub(super) struct EqualVariable {
 /// The equalities of `premise` between two variables.
 pub(super) fn equal_variables(premise: &[[Term; 3]]) -> Vec<EqualVariable> {
     let mut found = Vec::new();
+    #[cfg(test)]
+    if tests::AS_WRITTEN.get() {
+        return found;
+    }
     for atom in premise {
         let [Term::Var(a), p, Term::Var(b)] = atom else {
             continue;
@@ -79,7 +83,7 @@ pub(super) fn bind(
 }
 
 #[cfg(test)]
-pub(super) mod tests {
+mod tests {
     use super::super::{reason_n3_proof_run, reason_n3_terms, tests::JOIN_CANDIDATES, N3Closure};
     use sparq_core::dict::Dict;
     use std::cell::Cell;
@@ -89,7 +93,7 @@ pub(super) mod tests {
         /// The values that joins started from.
         pub(super) static BOUND: Cell<usize> = const { Cell::new(0) };
         /// Only test the equalities.
-        pub(in crate::n3) static AS_WRITTEN: Cell<bool> = const { Cell::new(false) };
+        pub(super) static AS_WRITTEN: Cell<bool> = const { Cell::new(false) };
     }
 
     const PREFIXES: &str = "@prefix : <urn:> . @prefix log: <http://www.w3.org/2000/10/swap/log#> .

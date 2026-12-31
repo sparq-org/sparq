@@ -200,7 +200,7 @@ fn replacements_are_charged_by_the_size_of_the_pattern() {
     let body = items(10)
         + &format!(
             ":b :l \"{}\".
-             {{:d :i ?i. :b :l ?l. (?l \"a[ab]{{100}}c|b\" \"\") string:replace ?r}} => {{:a :r ?r}}.",
+             {{:d :i ?i. :b :l ?l. (?l \"a[ab]{{100}}c|b\" \"\") string:replace ?r}} => {{?i :r ?r}}.",
             "ab".repeat(700)
         );
     let e = run(&body, small()).expect_err("replace");
