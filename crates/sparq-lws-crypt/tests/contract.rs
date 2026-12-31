@@ -459,6 +459,15 @@ async fn diagnostics_are_redacted() {
         "{local:?} {ctx:?} {wrapped:?} {key:?} {header:?} {:?}",
         SecretKey::from_bytes([0x41; 32])
     );
+    for name in [
+        "LocalKeyProvider",
+        "KeyContext",
+        "WrappedKey",
+        "Dek",
+        "SecretKey",
+    ] {
+        assert!(diagnostics.contains(&format!("{name}([REDACTED])")));
+    }
     for private in [
         secret_debug,
         secret_hex,

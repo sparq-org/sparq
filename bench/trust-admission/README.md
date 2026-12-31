@@ -9,7 +9,7 @@ cargo run -p sparq-trust --features cert-graph --example admission_cost -- \
 ```
 
 The document is a JSON object with `schema_version` (currently `1`) and `cases`, an
-ordered array. Every case contains these integer fields:
+ordered array. Each case contains integer counts and a breakdown of rejections.
 
 - `fixture_size`: synthetic rules and certification edges constructed for the case.
 - `depth_bound`: closure bound supplied to `derive_effective_rules`.
@@ -18,8 +18,8 @@ ordered array. Every case contains these integer fields:
 - `edges_rejected`: counts keyed by every public `EdgeRejection` reason:
   `no_anchor`, `signature_invalid`, `out_of_window`, `cyclic`, `broadening`, and
   `over_depth`.
-- `max_closure_depth_reached`: actual closure rounds reached. The current implementation
-  is intentionally depth-1, so this is either zero or one.
+- `max_closure_depth_reached`: one when the bound is positive and the fixture has
+  certification edges, otherwise zero. The harness computes this from the inputs.
 - `visited_set_size`: unique certifier and certified-issuer identities observed. This is
   the deterministic visited-set input size for evaluating cycle handling; it does not
   claim that the current depth-1 library implementation allocates such a set.

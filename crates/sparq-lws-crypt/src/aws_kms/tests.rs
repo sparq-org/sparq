@@ -228,6 +228,7 @@ async fn generate_and_unwrap_round_trip() {
     let context = context("https://pods.example/alice/");
     let (secret, wrapped) = provider.generate_data_key(&context).await.unwrap();
     assert_eq!(wrapped.provider_id, "aws-kms");
+    assert_eq!(provider.id(), "aws-kms");
     assert_eq!(wrapped.kek_id, KEY_ARN);
     let restored = WrappedKey::from_bytes(&wrapped.to_bytes().unwrap()).unwrap();
     let unwrapped = provider.unwrap(&restored, &context).await.unwrap();
@@ -514,6 +515,18 @@ fn credential_source_prefers_static_then_container() {
             refused
         );
     }
+    // The relative URI counts if both are set, as in AWS's own tools.
+    assert_eq!(
+        credential_source_from_env(env(&[
+            ("AWS_CONTAINER_CREDENTIALS_FULL_URI", "http://127.0.0.1/a"),
+            ("AWS_CONTAINER_CREDENTIALS_RELATIVE_URI", "/b"),
+        ]))
+        .unwrap(),
+        AwsCredentialSource::Container {
+            url: "http://169.254.170.2/b".to_owned(),
+            token: None,
+        }
+    );
     // A relative URI must not be able to move the request to another host.
     assert_eq!(
         credential_source_from_env(env(&[(
@@ -584,6 +597,68 @@ async fn a_rotated_token_file_is_read_again_on_every_fetch() {
         provider.unwrap(&wrapped, &alice).await.unwrap_err(),
         Error::CredentialsUnavailable
     );
+}
+
+/// Credentials are fetched again once they expire within five minutes.
+#[tokio::test]
+async fn credentials_are_kept_until_shortly_before_they_expire() {
+    struct Endpoint(&'static str, Mutex<usize>);
+
+    #[async_trait]
+    impl HttpTransport for Endpoint {
+        async fn send(&self, _: HttpRequest) -> Result<HttpResponse> {
+            *self.1.lock().unwrap() += 1;
+            let body = serde_json::json!({
+                "AccessKeyId": "id",
+                "SecretAccessKey": "secret",
+                "Expiration": self.0,
+            });
+            Ok(HttpResponse {
+                status: 200,
+                body: serde_json::to_vec(&body).unwrap().into(),
+            })
+        }
+    }
+
+    for (expiration, fetches) in [("2025-12-16T00:05:00Z", 2), ("2025-12-16T00:05:01Z", 1)] {
+        let endpoint = Arc::new(Endpoint(expiration, Mutex::new(0)));
+        let provider = AwsKmsKeyProvider::with_transports(
+            AwsKmsOptions::new(KEY_ARN, "eu-west-2"),
+            AwsCredentialSource::Container {
+                url: "http://169.254.170.2/v2/credentials".into(),
+                token: None,
+            },
+            Box::new(FakeKms::new()),
+            Box::new(endpoint.clone()),
+        )
+        .unwrap()
+        .with_fixed_time(FIXED_TIME);
+        let alice = context("https://pods.example/alice/");
+        let (_, wrapped) = provider.generate_data_key(&alice).await.unwrap();
+        provider.unwrap(&wrapped, &alice).await.unwrap();
+        assert_eq!(*endpoint.1.lock().unwrap(), fetches, "{expiration}");
+    }
+}
+
+/// A session token is sent when there is one; a blank one counts as unset.
+#[test]
+fn environment_credentials_take_a_session_token() {
+    for (token, expect) in [
+        (None, None),
+        (Some(" "), None),
+        (Some("session"), Some("session")),
+    ] {
+        let credentials = environment_credentials(|key| match key {
+            "AWS_ACCESS_KEY_ID" => Some("id".to_owned()),
+            "AWS_SECRET_ACCESS_KEY" => Some("secret".to_owned()),
+            "AWS_SESSION_TOKEN" => token.map(str::to_owned),
+            _ => None,
+        })
+        .unwrap();
+        assert_eq!(credentials.access_key_id, "id");
+        assert_eq!(credentials.secret_access_key.as_str(), "secret");
+        assert_eq!(credentials.session_token.as_deref(), expect, "{token:?}");
+    }
 }
 
 /// `http::validate_endpoint`, through the options and the constructor that use it.
@@ -829,7 +904,57 @@ fn timestamps_and_expiries_round_trip() {
     assert_eq!(parse_rfc3339("2025-12-16T00:00:00Z"), Some(FIXED_TIME));
     assert_eq!(parse_rfc3339("2025-12-16T00:00:00.123Z"), Some(FIXED_TIME));
     assert_eq!(parse_rfc3339("not-a-timestamp-at-all"), None);
-    assert_eq!(parse_rfc3339("2025-13-16T00:00:00Z"), None);
+    for absent in [
+        "2025-13-16T00:00:00Z",
+        "2025-00-16T00:00:00Z",
+        "2025-02-29T00:00:00Z",
+        "2025-12-32T00:00:00Z",
+        "2025-12-00T00:00:00Z",
+        "2025-12-16T24:00:00Z",
+        "2025-12-16T00:60:00Z",
+        "2025-12-16T00:00:61Z",
+        "2025-12-16T+1:00:00Z",
+        "2025-12-16T00.00.00Z",
+        "2025-12-16 00:00:00Z",
+        "2025/12/16T00:00:00Z",
+        "2025-12-16T00:00:0Z",
+        "2025-12-16T00:00:00+01:00",
+        "2025-12-16T00:00:0\u{20ac}Z",
+        "1969-12-31T23:59:59Z",
+    ] {
+        assert_eq!(parse_rfc3339(absent), None, "{absent}");
+    }
+}
+
+/// Every day of 140 years, against a calendar that is counted up day by day.
+#[test]
+fn each_day_has_its_date() {
+    let (mut year, mut month, mut day) = (1970, 1, 1);
+    for days in 0..51_134u64 {
+        // A time of day that differs from one day to the next.
+        let seconds = days * 7919 % 86_400;
+        let (hour, minute, second) = (seconds / 3600, seconds / 60 % 60, seconds % 60);
+        let time = days * 86_400 + seconds;
+        let date = format!("{year:04}{month:02}{day:02}");
+        let stamp = format!("{date}T{hour:02}{minute:02}{second:02}Z");
+        assert_eq!(amz_date(time).unwrap(), (date, stamp));
+        let text = format!("{year:04}-{month:02}-{day:02}T{hour:02}:{minute:02}:{second:02}Z");
+        assert_eq!(parse_rfc3339(&text), Some(time), "{text}");
+        let leap = year % 4 == 0 && (year % 100 != 0 || year % 400 == 0);
+        let length = match month {
+            2 => 28 + i32::from(leap),
+            4 | 6 | 9 | 11 => 30,
+            _ => 31,
+        };
+        day += 1;
+        if day > length {
+            (month, day) = (month + 1, 1);
+        }
+        if month > 12 {
+            (year, month) = (year + 1, 1);
+        }
+    }
+    assert_eq!((year, month, day), (2110, 1, 1));
 }
 
 #[test]

@@ -15,6 +15,7 @@
 // even at the >MAX_GRAPH_NODES cap boundary, where a result's only qualifying edge/resource can
 // sit entirely past the cap and must therefore NOT be offered a Graph view it cannot draw.
 
+import { XSD } from "./curie";
 import type { SparqlResults, SparqlTerm } from "./sparq-wasm";
 
 /** The most nodes the compact node-link view draws; beyond this the caller shows a truncation note. */
@@ -26,11 +27,18 @@ export const MAX_GRAPH_NODES = 24;
  * the derivation's node identity can never disagree.
  */
 export function termKey(t: SparqlTerm): string {
-  const dt = t.type === "literal" ? (t.datatype ?? "") : "";
-  const lang = t.type === "literal" ? (t["xml:lang"] ?? "") : "";
-  // RDF 1.2 base direction is part of the literal's identity (`"hi"@en--ltr` ≠ `"hi"@en`).
-  const dir = t.type === "literal" ? (t["its:dir"] ?? "") : "";
-  return JSON.stringify([t.type, t.value, dt, lang, dir]);
+  return JSON.stringify(termParts(t));
+}
+
+function termParts(t: SparqlTerm): unknown[] {
+  if (t.type === "triple") {
+    const { subject, predicate, object } = t.value;
+    return [t.type, termParts(subject), termParts(predicate), termParts(object)];
+  }
+  if (t.type !== "literal") return [t.type, t.value];
+  const lang = t["xml:lang"]?.toLowerCase();
+  if (lang) return [t.type, t.value, lang, t["its:dir"] ?? ""];
+  return [t.type, t.value, t.datatype ?? XSD + "string"];
 }
 
 /**
@@ -54,7 +62,7 @@ export function isGraphShaped(results: SparqlResults): boolean {
     let prevKey: string | null = null;
     let prevAdmitted = false;
     for (const v of vars) {
-      const t = row[v];
+      const t = Object.hasOwn(row, v) ? row[v] : undefined;
       if (!t) continue; // unbound cell: skip so an OPTIONAL gap never breaks the adjacency chain
       const key = termKey(t);
       let ok = admitted.has(key);
@@ -62,7 +70,7 @@ export function isGraphShaped(results: SparqlResults): boolean {
         admitted.add(key);
         ok = true;
       }
-      if (!hasResource && ok && t.type !== "literal") hasResource = true;
+      if (!hasResource && ok && (t.type === "uri" || t.type === "bnode")) hasResource = true;
       // A drawable edge needs BOTH endpoints admitted and DIFFERENT terms (a row binding two
       // adjacent columns to one term is a self-loop, which draws no edge).
       if (!hasEdge && ok && prevAdmitted && prevKey !== key) hasEdge = true;

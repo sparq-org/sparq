@@ -77,7 +77,7 @@ def load_config(path: Path = CONFIG_PATH) -> tuple[str, list[Term], dict]:
     allow_marker: str = cfg["allowMarker"]
     surfaces: dict = cfg["surfaces"]
     per_term_allow: dict = cfg.get("allowPatterns", {})
-    marker_rx = re.escape(allow_marker) + r"\s*:"
+    marker_rx = r"(?<![\w-])" + re.escape(allow_marker) + r"\s*:\s*(?!-->|\*/)\S"
     terms = [
         Term(raw, list(per_term_allow.get(raw["id"], [])) + [marker_rx], surfaces)
         for raw in cfg["terms"]
@@ -87,9 +87,9 @@ def load_config(path: Path = CONFIG_PATH) -> tuple[str, list[Term], dict]:
 
 def surface_files(surface: dict) -> list[str]:
     """Resolve a surface's include/exclude globs through `git ls-files`."""
-    args = ["git", "ls-files"] + list(surface["include"]) + list(surface.get("exclude", []))
+    args = ["git", "ls-files", "-z"] + list(surface["include"]) + list(surface.get("exclude", []))
     out = subprocess.run(args, capture_output=True, text=True, check=True, cwd=REPO_ROOT)
-    return sorted({p for p in out.stdout.splitlines() if p})
+    return sorted({p for p in out.stdout.split("\0") if p})
 
 
 def scan_file(
@@ -106,13 +106,12 @@ def scan_file(
     the inline `terminology-allow:` marker) still apply in both modes.
     """
     findings: list[tuple[int, str, str]] = []
-    try:
-        with open(REPO_ROOT / path, encoding="utf-8") as fh:
-            lines = fh.readlines()
-    except (OSError, UnicodeDecodeError):
-        return findings
     if honor_exempt_paths:
         terms = [term for term in terms if not term.exempt_path(path)]
+    if not terms:
+        return findings
+    with open(REPO_ROOT / path, encoding="utf-8") as fh:
+        lines = fh.readlines()
     for n, line in enumerate(lines, 1):
         for term in terms:
             # The banned patterns go first: almost no line has one, and an escape can only
@@ -141,10 +140,20 @@ def run(explicit_paths: list[str]) -> int:
             for p in cache[term.surface_name]:
                 per_file.setdefault(p, []).append(term)
 
+    if not per_file:
+        print("terminology: no files found to check", file=sys.stderr)
+        return 1
     total = 0
+    read_errors = 0
     honor_exempt = not explicit_paths
     for path in sorted(per_file):
-        for n, label, line in scan_file(path, per_file[path], honor_exempt):
+        try:
+            findings = scan_file(path, per_file[path], honor_exempt)
+        except (OSError, UnicodeDecodeError) as exc:
+            print(f"terminology: {path}: could not read: {exc}", file=sys.stderr)
+            read_errors += 1
+            continue
+        for n, label, line in findings:
             total += 1
             print(f"{path}:{n}: banned terminology — {label}")
             print(f"    {line.strip()}")
@@ -158,6 +167,8 @@ def run(explicit_paths: list[str]) -> int:
             "path exclusion to make a violation pass — that defeats the gate.",
             file=sys.stderr,
         )
+        return 1
+    if read_errors:
         return 1
     scanned = len(per_file)
     print(

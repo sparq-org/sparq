@@ -35,7 +35,7 @@ index c0d1076..2ff6f9a 100644
              t_m0: -1,
 @@ -301,7 +304,11 @@ ${hasLabels ? '            trail: Vec::new(),' : ''}
      }
- 
+
      fn perr(&self, code: &'static str) -> PErr {
 -        let (l, c) = self.line_col(self.ts);
 +        self.perr_at(self.ts, code)
@@ -45,7 +45,7 @@ index c0d1076..2ff6f9a 100644
 +        let (l, c) = self.line_col(at);
          PErr::Syntax(SyntaxError { message: format!("parse error at line {l}:{c}"), line: l, column: c, code: Some(code) })
      }
- 
+
 diff --git a/packages/gen-rs/src/lexer-gen.js b/packages/gen-rs/src/lexer-gen.js
 index 9a232b1..37e801f 100644
 --- a/packages/gen-rs/src/lexer-gen.js
@@ -65,7 +65,7 @@ index 1e3e2d5..ee59057 100644
 @@ -219,22 +219,44 @@ enum ChainElem {
      Node,
  }
- 
+
 +/// How many paths, bodies, sections, lists and triple terms the printer opens
 +/// inside each other. A graph that needs more is refused.
 +pub const MAX_PRINT_DEPTH: usize = 63;
@@ -92,7 +92,7 @@ index 1e3e2d5..ee59057 100644
      /// longest-IRI-first (stable) prefix list for abbreviation
      prefix_list: Vec<(String, String)>,
  }
- 
+
  impl<'a> RPrinter<'a> {
 +    /// Called by every function that can call itself, directly or not, once per
 +    /// blank node or triple term it prints: this alone bounds the recursion.
@@ -112,10 +112,10 @@ index 1e3e2d5..ee59057 100644
 -            .unwrap_or(&[])
 +        self.by_subj.get(key).map_or(&[], Vec::as_slice)
      }
- 
+
      fn on(&self, t: &Term) -> Vec<usize> {
 @@ -247,7 +269,7 @@ impl<'a> RPrinter<'a> {
- 
+
      fn single_ref(&self, t: &Term) -> bool {
          match bn_value(t) {
 -            Some(label) => self.b_ref.iter().find(|(l, _)| l == label).map_or(0, |(_, c)| *c) == 1,
@@ -192,7 +192,7 @@ index 1e3e2d5..ee59057 100644
          let idxs: Vec<usize> = self.on(t).into_iter().filter(|&i| self.free(i, txn)).collect();
 @@ -648,15 +676,19 @@ impl<'a> RPrinter<'a> {
      }
- 
+
      /* ---- nested shape bodies: all-or-nothing constraint printing ---- */
 -    fn body_text(&self, n: &Term, txn: &mut Txn, depth: usize) -> Option<String> {
 -        let pad = "  ".repeat(depth + 1);
@@ -234,7 +234,7 @@ index 1e3e2d5..ee59057 100644
 @@ -701,7 +733,7 @@ impl<'a> RPrinter<'a> {
          lines
      }
- 
+
 -    fn property_shape_text(&self, ps: &Term, txn: &mut Txn, depth: usize) -> Option<String> {
 +    fn property_shape_text(&self, ps: &Term, txn: &mut Txn) -> Option<String> {
          let mut sub = txn.clone();
@@ -271,16 +271,16 @@ index 1e3e2d5..ee59057 100644
 +            *b_ref.entry(l.to_string()).or_default() += 1;
          }
      }
- 
+
 @@ -850,7 +874,7 @@ pub fn print_with_residual(
      prefix_list.sort_by_key(|e| std::cmp::Reverse(e.1.len())); // stable: ties keep insertion order
- 
+
      let n_all = all.len();
 -    let mut p = RPrinter { all, used: vec![false; n_all], by_subj, b_ref, prefix_list };
 +    let mut p = RPrinter { all, used: vec![false; n_all], by_subj, b_ref, open: Default::default(), bodies: Default::default(), prefix_list };
- 
+
      let mut out: Vec<String> = Vec::new();
- 
+
 @@ -955,7 +979,7 @@ pub fn print_with_residual(
                  header.push_str(&format!(" {K_ARROW} {}", targets.join(" ")));
              }
@@ -310,7 +310,7 @@ index 86edab4..1b5ebb9 100644
      out.push_str(&s[i..]);
 @@ -264,10 +269,22 @@ fn esc_str_short(s: &str) -> Cow<'_, str> {
  }
- 
+
  fn esc_str_long(s: &str) -> String {
 -    let mut out = s.replace('\\', "\\\\").replace("\"\"\"", "\\\"\"\"");
 -    if out.ends_with('"') {
@@ -347,5 +347,5 @@ index 86edab4..1b5ebb9 100644
 +    let hier = &rest[..rest.find(['?', '#']).unwrap_or(rest.len())];
 +    !hier.contains("./") && !hier.ends_with('.')
  }
- 
+
  fn rebuild(
