@@ -261,8 +261,9 @@ class GitHub:
         return self.refresh_step(run, check) == ("skipped" if run["run_attempt"] == 1 else "success")
 
     def git(self, *args: str) -> subprocess.CompletedProcess:
-        return subprocess.run(["git", "-C", self.dir, *args], capture_output=True,
-                              text=True, timeout=120, check=False)
+        # A file or a name need not be UTF-8, and what is printed or stored must be.
+        return subprocess.run(["git", "-C", self.dir, *args], capture_output=True, text=True,
+                              errors="backslashreplace", timeout=120, check=False)
 
     def output(self, *args: str) -> str:
         result = self.git(*args)
@@ -1005,8 +1006,6 @@ class Queue:
                 return
             self.updates.find()
             holders = self.batches.settle()
-            for e in holders:
-                self.reserve(e["pr"], e["sha"], self.gh.touched(e["sha"]))
             self.drain_all(holders)
             self.batches.plan(holders)
         finally:
@@ -1039,11 +1038,12 @@ class Queue:
         rest, ready = deque(entries), deque()
         with ThreadPoolExecutor(max_workers=READERS) as pool:
             while rest or ready:
+                if time.monotonic() > self.end:
+                    pool.shutdown(wait=False, cancel_futures=True)
+                    return False
                 while rest and len(ready) < AHEAD:
                     e = rest.popleft()
                     ready.append((e, Facts(pool, self.gh, e["sha"])))
-                if time.monotonic() > self.end:
-                    return False
                 self.lease.keep()
                 if self.turn(*ready.popleft(), holders):
                     self.gh.fetch([])
@@ -1053,9 +1053,11 @@ class Queue:
         """Has main changed?"""
         before = dict(e)
         try:
+            if self.paused(e):
+                return False
             if self.at - dt.datetime.fromisoformat(e["hold_from"]) > FORGET:
                 state, e["note"] = "gone", "expired, add it again after checking the review"
-            elif json.loads(self.shared().get(entry_path(e["pr"]), "null")) != before or self.paused(e):
+            elif json.loads(self.shared().get(entry_path(e["pr"]), "null")) != before:
                 return False
             else:
                 state = self.one(e, holders, facts)

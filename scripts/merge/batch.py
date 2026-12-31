@@ -20,7 +20,6 @@ from __future__ import annotations
 
 import datetime as dt
 import json
-import os
 import re
 import time
 from typing import NamedTuple
@@ -84,27 +83,36 @@ def verdict(found: dict[str, dict | None]) -> tuple[str, str]:
     return "passed", ""
 
 
-def tested(gh, main: str, pr: int, sha: str, files: list[str]) -> bool:
-    """Did the batch that the queue names test this head with what main has now? The answer rests
-    on Git and on the runs, not on what the queue stored."""
-    head = os.environ.get("BATCH", "")
+def steps(gh, head: str) -> list[list[str]]:
+    """[commit, the one before it, title] for each pull request of the batch `head`."""
+    base, last = gh.parents(head)
+    if gh.tree(head) != gh.tree(last):
+        raise ValueError("the batch tested something else than its pull requests")
+    return [row.split(" ", 2) for row in gh.output(
+        "log", "--first-parent", "--format=%H %P %s", f"{base}..{last}").splitlines()]
+
+
+def between(gh, old: str, new: str) -> list[str]:
+    """The files that differ, with both names of a rename."""
+    names = gh.output("diff", "--name-only", "--no-renames", "-z", old, new, "--")
+    return [name for name in names.split("\0") if name]
+
+
+def tested(gh, main: str, pr: int, sha: str, files: list[str], head: str) -> bool:
+    """Did the batch `head` that the queue names test this pull request with what main has now?
+    The answer rests on Git and on the runs, not on what the queue stored."""
     if not head:
         return False
     if not SHA.fullmatch(head):
         raise ValueError("BATCH must be a full commit")
-    base, last = gh.parents(head)
-    if gh.tree(head) != gh.tree(last):
-        raise ValueError("the batch tested something else than its pull requests")
-    rows = [row.split(" ", 2) for row in gh.output(
-        "log", "--first-parent", "--format=%H %P %s", f"{base}..{last}").splitlines()]
-    (commit, before), = [(c, parent) for c, parent, title in rows if title == f"#{pr} {sha}"]
+    (commit, before), = [(c, parent) for c, parent, title in steps(gh, head)
+                         if title == f"#{pr} {sha}"]
     again = gh.merge(before, sha)
     if again is None or gh.tree(again) != gh.tree(commit):
         raise ValueError(f"the batch did not test #{pr} at the reviewed head")
     if verdict(checks(gh, head))[0] != "passed":
         return False
-    differ = gh.output("diff", "--name-only", "--no-renames", "-z", before, main, "--").split("\0")
-    return not reads(files) & reads(differ)
+    return not reads(files) & reads(between(gh, before, main))
 
 
 class Member(NamedTuple):
@@ -127,8 +135,9 @@ class Batches:
     def settle(self) -> list[dict]:
         """Merge what passed and split what failed. Returns the entries that are being tested."""
         queue = self.queue
+        state = queue.look()  # Without it the drain ends, and forgets nothing.
         try:
-            stored = [b for b in json.loads(queue.look().get(STORE, "[]"))
+            stored = [b for b in json.loads(state.get(STORE, "[]"))
                       if queue.at - dt.datetime.fromisoformat(b["at"]) < ENDS]
         except ERRORS as error:
             print(f"The stored batches cannot be read and are forgotten: {error}")
@@ -144,7 +153,24 @@ class Batches:
         queue.write()  # The pass over the queue reads the entries again.
         self.save()
         self.testing = {(m["pr"], m["sha"]): b for b in self.live for m in b["members"]}
+        for b in self.live:
+            try:
+                files = self.files(b)
+            except ERRORS as error:
+                # Then others in these crates may merge first. The last step notices it.
+                print(f"Cannot read what batch {b['slot']} changes: {error}")
+                files = {}
+            for m in b["members"]:
+                queue.reserve(m["pr"], m["sha"], files.get(m["pr"], []))
         return [entries[key] for key in self.testing if key in entries]
+
+    def files(self, b: dict) -> dict[int, list[str]]:
+        """What each pull request of a batch changes. Its own head can be gone after a force-push,
+        so this is read from the batch."""
+        found = {}
+        for commit, before, title in steps(self.gh, b["head"]):
+            found[int(title.split()[0].removeprefix("#"))] = between(self.gh, before, commit)
+        return found
 
     def each(self, stored: list[dict], entries: dict) -> list[dict]:
         """The ones that the next drain has to look at again."""
@@ -154,7 +180,8 @@ class Batches:
         waiting: set[str] = set()  # What the batches before it still test,
         broken: set[str] = set()  # or did not bring to main after all.
         for b in stored:
-            changes = [reads(self.gh.touched(m["sha"])) for m in b["members"]]
+            files = self.files(b)
+            changes = [reads(files[m["pr"]]) for m in b["members"]]
             mine = set().union(*changes)
             state, why = self.state(b)
             if mine & broken:
@@ -226,13 +253,15 @@ class Batches:
     def plan(self, holders: list[dict]) -> None:
         """Start the next batches from everything that waits for a new check of its own."""
         queue = self.queue
-        if self.trouble or queue.look().get(MAIN_HOLD, "").strip():
+        if self.trouble:
             return
         todo = sorted(queue.old.values(), key=lambda pair: order(pair[0]))
         base = self.end() if todo else None
         free = [n for n in range(1, SLOTS + 1) if n not in {b["slot"] for b in self.live}]
         while todo:
             queue.lease.keep()
+            if queue.look().get(MAIN_HOLD, "").strip():
+                return  # It can begin at any time.
             if base and not free:
                 for e, again in todo:
                     if again and self.limit(e) > 1:

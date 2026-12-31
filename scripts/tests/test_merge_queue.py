@@ -545,9 +545,9 @@ class Order(unittest.TestCase):
         for n in (1, 2):
             self.gh.pr(n, [f"crates/{n}/x.rs"])
             self.add(n, n)
-        with patch.object(q, "LIMIT", -1):
+        with patch.object(q, "LIMIT", -1), patch.object(self.gh, "newest_run") as asked:
             self.assertIn("Run the same command again", self.drain(3))
-        self.assertEqual((self.gh.landed, self.left()), ([], [1, 2]))
+        self.assertEqual((self.gh.landed, self.left(), asked.call_count), ([], [1, 2], 0))
         self.assertNotIn(shared.LEASE, self.state.data)
         self.assertNotIn("Run the same command again", self.drain(4))
         self.assertEqual(self.gh.landed, [1, 2])
@@ -588,6 +588,18 @@ class Order(unittest.TestCase):
             self.drain(4)
         self.assertEqual((self.gh.landed, self.left()), ([1, 3], [2]))
         self.assertEqual(q.load(q.entry_path(2))["note"], "")
+
+    def test_no_entry_expires_when_a_hold_begins_during_the_drain(self):
+        for n, at in ((2, 1), (1, 12 * 60)):
+            self.gh.pr(n, [f"crates/{n}/x.rs"])
+            self.add(n, at)
+
+        def hold(*args):
+            self.state.data[q.MAIN_HOLD] = "main is broken\n"
+
+        with patch.object(q, "AGE", 0), patch.object(self.gh, "fetch", hold):
+            self.drain(13 * 60)
+        self.assertEqual((self.gh.landed, self.left()), ([], [2, 1]))
 
     def test_only_a_file_that_both_change_is_compared(self):
         self.gh.pr(1, ["docs/a.md"], "running")
@@ -766,6 +778,7 @@ class Git(unittest.TestCase):
             for name in ("log.md", "old.md"):
                 Path(d, name).write_text("\n".join(lines) + "\n")
             Path(d, "data.bin").write_bytes(bytes(range(256)))
+            Path(d, "latin.txt").write_bytes("é\n".encode("latin-1") * 40)
             g("add", ".")
             g("commit", "-qm", "0")
             gh.main = g("rev-parse", "main")
@@ -776,6 +789,8 @@ class Git(unittest.TestCase):
                 "added": text(0, "x", "new.md"), "added too": text(3, "y", "new.md"),
                 "moved": lambda root: (root / "old.md").rename(root / "moved.md"),
                 "edited": text(5, "z", "old.md"),
+                "not UTF-8": lambda root: (root / "latin.txt").write_bytes(b"\xe8\n" + b"\xe9\n" * 39),
+                "nor this": lambda root: (root / "latin.txt").write_bytes(b"\xe9\n" * 39 + b"\xe8\n"),
                 "binary": lambda root: (root / "data.bin").write_bytes(b"\0a"),
                 "binary too": lambda root: (root / "data.bin").write_bytes(b"\0b"),
             }.items()}
@@ -2873,10 +2888,9 @@ class Team(q.GitHub):
         p, sha = self.pulls[n], e["sha"]
         files = self.touched(sha)
         since = self.output("diff", "--name-only", p["main"], self.main).split()
-        with patch.dict(os.environ, {"BATCH": head}):
-            if (q.crates(files) & q.crates(since)
-                    and not batch.tested(self, self.main, n, sha, files)):
-                return q.STALE, "main changed a crate since the green run. Test with current main."
+        if (q.crates(files) & q.crates(since)
+                and not batch.tested(self, self.main, n, sha, files, head)):
+            return q.STALE, "main changed a crate since the green run. Test with current main."
         self.output("update-ref", "refs/heads/main", self.merge(self.main, sha))
         self.landed.append(n)
         p["pull"].update(state="closed", merged=True, merged_at="now")
@@ -3035,6 +3049,25 @@ class Together(unittest.TestCase):
                 self.assertEqual(self.gh.landed[:2], [2, 4])
                 self.assertNotIn(5, self.gh.landed)
 
+    def test_a_head_that_was_replaced_does_not_stop_the_drain(self):
+        for n in range(1, 5):
+            self.pr(n, f"crates/a/{n}.rs")
+        self.drain()
+        self.pr(5, "crates/b/5.rs")
+        gone, touched = self.gh.pulls[3]["pull"]["head"]["sha"], self.gh.touched
+
+        def without(sha):
+            """A new clone doesn't have the commit that a force-push replaced."""
+            if sha == gone:
+                raise RuntimeError(f"git merge-base: Not a valid object name {sha}")
+            return touched(sha)
+
+        with patch.object(self.gh, "touched", without):
+            self.assertEqual((self.drain(), self.batches()), ([5], [[2, 3, 4]]))
+            self.gh.finish()
+            self.gh.codes = {3: [1]}
+            self.assertEqual(self.drain()[:1], [2])
+
     def test_an_older_pull_request_waits_for_a_batch_in_its_crate(self):
         for n in range(1, 4):
             self.pr(n, f"crates/a/{n}.rs")
@@ -3090,6 +3123,18 @@ class Together(unittest.TestCase):
             self.drain()
         self.assertEqual((self.gh.pushes, self.gh.reruns), ([], []))
 
+    def test_a_hold_after_the_first_batch_stops_the_second(self):
+        for n in range(1, 6):
+            self.pr(n, f"crates/a/{n}.rs")
+        push = self.gh.push
+
+        def hold(*args):
+            push(*args)
+            self.state.data[q.MAIN_HOLD] = "broken\n"
+
+        with patch.object(batch, "SIZE", 2), patch.object(self.gh, "push", hold):
+            self.assertEqual((self.drain(), self.batches()), ([1], [[2, 3]]))
+
     def test_without_batches_each_one_repeats_its_own_check(self):
         for n in range(1, 4):
             self.pr(n, f"crates/a/{n}.rs")
@@ -3130,6 +3175,17 @@ class Together(unittest.TestCase):
         with patch.object(self.gh, "pages", side_effect=RuntimeError("no answer")):
             self.assertEqual((self.drain(), self.batches()), ([], [[2, 3, 4]]))
         self.assertIn("Cannot look at the batches", self.out)
+        # Without the shared state nobody knows what is being tested, so the drain ends.
+        look, answers = q.Queue.look, [RuntimeError("no state")]
+
+        def fails_once(queue):
+            if answers:
+                raise answers.pop()
+            return look(queue)
+
+        with patch.object(q.Queue, "look", fails_once), self.assertRaisesRegex(RuntimeError, "no state"):
+            self.drain()
+        self.assertEqual(self.batches(), [[2, 3, 4]])
         self.state.data[batch.STORE] = "broken"
         self.drain()
         self.assertEqual((self.batches(), len(self.gh.pushes)), ([[2, 3, 4]], 2))
@@ -3144,8 +3200,8 @@ class Together(unittest.TestCase):
         shas = {n: self.gh.pulls[n]["pull"]["head"]["sha"] for n in (1, 2, 3)}
 
         def tested(n, main=base, batch_head=head, files=(), sha=""):
-            with patch.dict(os.environ, {"BATCH": batch_head}):
-                return batch.tested(self.gh, main, n, sha or shas[n], [f"crates/a/{n}.rs", *files])
+            return batch.tested(self.gh, main, n, sha or shas[n], [f"crates/a/{n}.rs", *files],
+                                batch_head)
 
         two = self.gh.merge(base, shas[2])
         self.assertTrue(tested(2))
