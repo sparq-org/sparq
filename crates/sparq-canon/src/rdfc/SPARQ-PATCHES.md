@@ -114,7 +114,8 @@ amplification.
 `crates/sparq-canon/src/rdf12.rs` (feature `rdf12-triple-terms`) re-implements this
 algorithm over oxrdf 0.3. It must give the same bytes as this module on input without
 triple terms, so it carries the same §1 and §2 tie-breaks, with matching keys. Its
-key also rewrites blank nodes nested inside triple terms. Change both together.
+key also rewrites blank nodes nested inside triple terms. Change both together. What
+§4 and §5 correct in this module was never wrong there.
 
 ## Residual and tests
 
@@ -149,6 +150,33 @@ supply this budget; default entry points retain their existing behavior.
 The input/output preflight remains in `bounded.rs`. Regression tests compare
 bounded and standard output for high-degree first-degree-resolved inputs and
 exercise budget exhaustion across HNDQ calls.
+
+## 4. One entry for each quad in the blank node to quads map
+
+**Symptom.** `_:x <http://ex/p> _:x _:y .` gave `_:x` the label `c14n1`. It has the
+smaller first-degree hash, so it must get `c14n0`, as in other implementations.
+
+**Root cause.** [§4.4.3][canon] step 2.1 adds a quad to the map "for each blank node that
+is a component" of it. Upstream adds it for each component that is a blank node, so a
+quad that names one blank node twice stood in its list twice. Both hash algorithms then
+read that quad twice.
+
+**Patch.** `update_blank_node_to_quads_map` removes the second and third entry.
+
+## 5. Canonical identifiers in the order of issue
+
+**Symptom.** In a ring of twelve blank nodes, `c14n1` pointed to `c14n4`.
+
+**Root cause.** [§4.4.3][canon] step 5.3.1 issues canonical identifiers "in the same
+order" as the temporary ones. Upstream sorts the temporary identifiers as strings, which
+puts `b10` and `b11` before `b2`. It shows once a single result has issued more than ten.
+
+**Patch.** `issued_in_order` orders them by length first.
+
+§4 and §5 change the labels, and so signatures and commitments, of the datasets that they
+concern: those with a quad that names one blank node twice, and those with more than ten
+blank nodes that are told apart only together. `tests/spec_labels.rs` compares both with
+the specification and with the output of `rdf-canonize` 5.0.0.
 
 ## zkVM collection adapter
 

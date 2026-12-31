@@ -449,6 +449,12 @@ proptest! {
         prop_assert_eq!(&map, &map_default, "issue_quads must alias issue_quads_with::<Sha256>");
         let c_text = canonicalize_nquads(&to_input_nquads(&d)).expect("canonicalize_nquads");
         prop_assert_eq!(&c_default, &c_text, "text path must agree with the quads path");
+        #[cfg(feature = "rdf12-triple-terms")]
+        prop_assert_eq!(
+            &c_default,
+            &sparq_canon::canonicalize_rdf12(&d).expect("canonicalize_rdf12"),
+            "the RDF 1.2 profile must agree on input without triple terms"
+        );
     }
 }
 

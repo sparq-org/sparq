@@ -43,6 +43,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **sparq-terse:** a `V("phrase")` that is the label of two entities, or a part of two labels,
   is an error that names both. It used to take one of them.
 
+- **sparq-canon, sparq-vc, sparq-zk, @sparq-org/sparq:** two kinds of datasets get the blank
+  node labels that RDFC-1.0 prescribes and other implementations give: those with a statement
+  that names one blank node twice, and those with more than ten blank nodes that can only be told
+  apart together. Signatures and commitments that an earlier version made over such data no
+  longer match. The `rdf12-triple-terms` profile counts a repeated statement once.
+
 - **sparq-fedplan:** two `StreamJoin`s that run at the same time no longer use the same
   temporary files, so none reads or deletes rows of the other. Values with line breaks or
   control characters come back from such a file as they were, and never make two different
