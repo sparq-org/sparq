@@ -16,6 +16,7 @@ use std::time::Instant;
 
 use axum::http::StatusCode;
 use axum::response::Response;
+use spargebra::{GraphUpdateOperation, Query, SparqlParser};
 use sparq_core::Graph;
 use sparq_serve::Generation;
 use sparq_text::{rewrite_query_with_budget, uses_text, vocab, DatasetIndex};
