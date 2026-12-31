@@ -6045,9 +6045,6 @@ fn match_premise_admitted(
                     if bindings.is_empty() {
                         break;
                     }
-                    if let Some(unread) = plan.unread(bw).filter(|_| !counted && end < premise.len()) {
-                        unread.merge(&mut bindings, end - 1, &bw.truncated);
-                    }
                     matched_to = end;
                     continue;
                 }

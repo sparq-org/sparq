@@ -322,6 +322,8 @@ mod tests {
             row(&[("v", "1"), ("k", "a"), ("y", "2")]),
             row(&[("v", "2"), ("k", "a"), ("y", "2")]),
             row(&[("v", "2"), ("k", "a"), ("y", "1"), ("z", "2")]),
+            row(&[("x", "5"), ("y", "1"), ("k", "a"), ("z", "2"), ("v", "3")]),
+            row(&[("x", "6"), ("y", "1"), ("k", "a"), ("v", "3")]),
         ];
         let left = |merge: &dyn Fn(&mut Vec<Binding>)| {
             let mut rows = rows.to_vec();
@@ -336,12 +338,14 @@ mod tests {
                 "k=b y=2 z=2",
                 "k=a v=1 y=2",
                 "k=a v=2 y=2",
-                "k=a v=2 y=1 z=2"
+                "k=a v=2 y=1 z=2",
+                "k=a v=3 y=1 z=2",
+                "k=a v=3 y=1"
             ]
         );
         assert_eq!(
             left(&|rows| unread.merge(rows, 1, &run)),
-            ["z=2", "z=1", "v=1", "v=2", "v=2 z=2"]
+            ["z=2", "z=1", "v=1", "v=2", "v=2 z=2", "v=3 z=2", "v=3"]
         );
         // Atoms before it still read `?y` and `?k`.
         assert_eq!(
