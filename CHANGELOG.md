@@ -346,6 +346,12 @@ Only container images were published. Use 0.2.1.
 - **sparq-jsonld:** a later context can no longer give a protected term another meaning by a
   reverse property, or remove it with an `@id` or `@reverse` that looks like a keyword.
 
+- **sparq-vc (`vc-api`):** the test service signs and verifies credentials with a JSON literal, such
+  as the `jsonSchema` of a `JsonSchemaCredential`. It refused all of them. `validFrom` and
+  `validUntil` accept every `xsd:dateTimeStamp` and are compared with all their fraction digits,
+  and a credential with the v1 context needs an `issuanceDate`.
+- **sparq-vc, sparq-trust:** a `did:key` whose key type is written with more bytes than needed is
+  refused, so that a key has one DID.
 - **sparq-forms, sparq-mcp:** a derived form has a limited number of parts and amount of text, and stops at the
   deadline of the query limits around it. A form that hits a limit says so in its validation.
   `describe_form` and `validate` run under the limits of the server.
