@@ -420,6 +420,7 @@ fn cmd_bench_remap(args: &[String]) {
 fn cmd_scaling(args: &[String]) {
     const SCALING_USAGE: &str =
         "sparq-cli scaling <data-file> <format> <queries-dir> [threads=1,2,4,8,…] [iters=3]";
+    args::at_most(args, 5, SCALING_USAGE);
     let (path, format, qdir) = match (args.get(2), args.get(3), args.get(4)) {
         (Some(p), Some(f), Some(d)) => (p.clone(), f.clone(), d.clone()),
         _ => {
@@ -539,6 +540,7 @@ fn cmd_scaling(args: &[String]) {
 /// Reports triples/s and extrapolates to full Wikidata truthy (~8.0B triples).
 fn cmd_ingest(args: &[String]) {
     const USAGE: &str = "sparq-cli ingest <file[.gz|.bz2|.zst]> [parse|intern|full] [max_millions]";
+    args::at_most(args, 3, USAGE);
     let path = match args.get(2) {
         Some(p) => p.clone(),
         None => {
@@ -718,6 +720,7 @@ fn with_emit_v2<R>(_v2: bool, f: impl FnOnce() -> R) -> R {
 /// `SPQCPRM1` (opt-in `spqcprm2` builds only; see the emit-flag notes above).
 fn cmd_save(args: &[String]) {
     let (args, v2) = take_emit_v2(args, SAVE_USAGE);
+    args::at_most(&args, 4, SAVE_USAGE);
     let (path, format, dir) = match (args.get(2), args.get(3), args.get(4)) {
         (Some(p), Some(f), Some(d)) => (p.as_str(), f.as_str(), d.as_str()),
         _ => {
@@ -943,6 +946,7 @@ fn cmd_diff(args: &[String]) {
 fn cmd_build(args: &[String]) {
     const USAGE: &str = "sparq-cli build <file[.gz|.bz2|.zst]> <format> <dir> [chunk_millions]\n  \
          (set SPARQ_BUILD_COMPRESSED=1 to write block-compressed perms directly, no recompress pass)";
+    args::at_most(args, 4, USAGE);
     let (path, format, dir) = match (args.get(2), args.get(3), args.get(4)) {
         (Some(p), Some(f), Some(d)) => (p.as_str(), f.as_str(), d.as_str()),
         _ => {
@@ -2005,6 +2009,7 @@ fn load(path: &str, format: &str) -> sparq_core::Graph {
 /// collection in `load_s` before sampling resident memory.
 fn cmd_memstat(args: &[String]) {
     const USAGE: &str = "sparq-cli memstat <data-file> <format> [compressed]";
+    args::at_most(args, 3, USAGE);
     let (path, format) = match (args.get(2), args.get(3)) {
         (Some(p), Some(f)) => (p.as_str(), f.as_str()),
         _ => {
@@ -3007,6 +3012,7 @@ fn bench_mode<'a>(arg: Option<&'a String>, default: &'a str) -> &'a str {
 fn cmd_bench(args: &[String]) {
     const USAGE: &str = "sparq-cli bench <data-file> <format> <queries-dir> [iters] [count|materialize|json] [--json <results.json>]";
     let (args, json_path) = take_json_flag(args);
+    args::at_most(&args, 5, USAGE);
     let (path, format, dir) = match (args.get(2), args.get(3), args.get(4)) {
         (Some(p), Some(f), Some(d)) => (p, f, d),
         _ => {
@@ -3027,6 +3033,7 @@ fn cmd_bench(args: &[String]) {
 fn cmd_bench_mmap(args: &[String]) {
     const USAGE: &str = "sparq-cli bench-mmap <index-dir> <queries-dir> [iters] [count|materialize|json] [decompress] [--json <results.json>]";
     let (args, json_path) = take_json_flag(args);
+    args::at_most(&args, 5, USAGE);
     let (dir, qdir) = match (args.get(2), args.get(3)) {
         (Some(d), Some(q)) => (d.as_str(), q.as_str()),
         _ => {

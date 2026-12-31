@@ -7,6 +7,13 @@ pub(crate) fn refuse(message: &str, usage: &str) -> ! {
     std::process::exit(2);
 }
 
+/// Check the positional count after removing any named options.
+pub(crate) fn at_most(args: &[String], most: usize, usage: &str) {
+    if let Some(extra) = args.get(2 + most) {
+        refuse(&format!("unexpected argument '{extra}'"), usage);
+    }
+}
+
 /// The positional arguments after the name of the command, at most `most`. `flags` names each
 /// option and says whether a value follows it.
 pub(crate) fn positional<'a>(

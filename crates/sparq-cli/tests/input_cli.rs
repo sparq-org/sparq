@@ -208,6 +208,37 @@ fn reasoning_reads_what_a_plain_query_reads() {
 }
 
 #[test]
+fn surplus_arguments_are_refused_before_opening_the_input() {
+    let dir = Dir::new("surplus");
+    for args in [
+        &["ingest", "missing.nt", "parse", "1", "--typo"][..],
+        &["build", "missing.nt", "nt", "index", "1", "extra"],
+        &["save", "missing.nt", "nt", "index", "compressed", "extra"],
+        &["memstat", "missing.nt", "nt", "compressed", "extra"],
+        &["bench", "missing.nt", "nt", ".", "1", "count", "extra"],
+        &[
+            "bench-mmap",
+            "index",
+            ".",
+            "1",
+            "count",
+            "decompress",
+            "extra",
+        ],
+        &["scaling", "missing.nt", "nt", ".", "1", "1", "extra"],
+    ] {
+        let output = dir.run(args);
+        let err = String::from_utf8(output.stderr).unwrap();
+        assert_eq!(output.status.code(), Some(2), "{args:?}: {err}");
+        assert!(
+            err.contains("usage:") && err.contains(args.last().unwrap()),
+            "{err}"
+        );
+        assert!(output.stdout.is_empty());
+    }
+}
+
+#[test]
 fn an_argument_that_a_command_does_not_know_is_refused() {
     let dir = Dir::new("arguments");
     dir.file("d.nq", DATASET);
