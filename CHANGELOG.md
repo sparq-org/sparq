@@ -136,6 +136,9 @@ Only container images were published. Use 0.2.1.
   are given by URL, from a caller's `DocumentLoader`.
 - **sparq-jsonld:** `JsonLdError::limit_message` names the processor limit that a document
   passed.
+- **sparq-fedclient:** `SignedHttp` queries and discovers private sources, such as Solid
+  pods. Each `Storage` has its own token or signing function, which is sent only to URLs
+  under its base URL, and can name the default graph of its queries (#2948).
 - **sparq-jsonld:** `to_rdf::to_rdf_sink_str` hands the quads of a document to an
   `RdfSink` from its text, one item at a time of
   a top-level array or of a `@graph` that has only a `@context` before it, and

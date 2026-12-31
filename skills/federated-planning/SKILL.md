@@ -434,7 +434,8 @@ since:
   module (the SERVICE transport the engine's `service` feature pulls in). `Select::parse`
   extracts filters. Apply any remaining filters returned by `Select::residual`.
 - The [execution reference](references/execution.md) covers streaming joins,
-  multi-source fan-out, TPF and brTPF transports, the wire codec and adaptive plans.
+  multi-source fan-out, credentials for private sources (`SignedHttp`), TPF and brTPF
+  transports, the wire codec and adaptive plans.
 
 **Test-quality note — the mutation ratchet is measured features-ON (`sq-3dyje.6`).** The whole
 `sparq-fedclient` surface (and every test file) is `#[cfg(feature = "fedclient")]`-gated, so

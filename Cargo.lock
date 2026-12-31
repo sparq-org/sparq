@@ -6176,6 +6176,7 @@ dependencies = [
 name = "sparq-fedclient"
 version = "0.2.1"
 dependencies = [
+ "oxiri",
  "oxrdf 0.3.3",
  "oxttl 0.2.3",
  "rustc-hash 2.1.5",
@@ -6183,6 +6184,7 @@ dependencies = [
  "sparq-core",
  "sparq-engine",
  "sparq-fedplan",
+ "sparq-lws-core",
  "sparq-server",
  "sparq-spargebra",
  "tokio",
