@@ -1,0 +1,14 @@
+{
+ "pr": 8154,
+ "sha": "def93f557ab3b6443d72a88bd649dc78fb7d8c3a",
+ "title": "feat(engine): LOAD over HTTP from allowed hosts, off by default",
+ "message": "",
+ "thread": "cmsg_01SxfworQBfyevnJT75QXMSGYKgvZMFGGRm4EsQyYrRpTu",
+ "joined": "2026-12-31T00:35:43.709774+00:00",
+ "hold_from": "2026-12-31T00:35:43.709774+00:00",
+ "reruns": 0,
+ "built_with": "",
+ "fixes_main": "",
+ "note": "",
+ "side_check_ok": ""
+}
