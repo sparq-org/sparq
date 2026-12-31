@@ -161,3 +161,18 @@ fn malformed_parquet_is_rejected() {
         "{error}"
     );
 }
+
+/// A Parquet file without columns has no rows either, so the answer of `SELECT * {}` cannot be
+/// stored. The rows used to be lost without a word.
+#[test]
+fn rows_without_variables_are_rejected() {
+    let mut result = QueryResult {
+        vars: vec![],
+        rows: vec![vec![], vec![]],
+    };
+    let error = to_parquet_bytes(&result).unwrap_err();
+    assert!(error.to_string().contains("zero-variable"), "{error}");
+    result.rows.clear();
+    let restored = from_parquet_bytes(&to_parquet_bytes(&result).unwrap()).unwrap();
+    assert!(restored.vars.is_empty() && restored.rows.is_empty());
+}

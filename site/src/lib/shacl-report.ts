@@ -95,7 +95,7 @@ export function reportToTurtle(report: ShaclReport): string {
       `    sh:sourceConstraintComponent ${turtleIri(r.sourceConstraintComponent)} ;`,
     );
     lines.push(`    sh:sourceShape ${r.sourceShape} ;`);
-    if (r.message) lines.push(`    sh:resultMessage ${turtleString(r.message)} ;`);
+    if (r.message != null) lines.push(`    sh:resultMessage ${turtleString(r.message)} ;`);
     // Trim the trailing ` ;` of the last property inside the blank node.
     lines[lines.length - 1] = lines[lines.length - 1].replace(/ ;$/, "");
     lines.push(last ? "  ] ." : "  ] ;");

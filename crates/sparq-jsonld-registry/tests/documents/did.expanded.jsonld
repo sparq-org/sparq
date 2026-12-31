@@ -1,0 +1,41 @@
+[
+  {
+    "https://w3id.org/security#authenticationMethod": [
+      {
+        "@id": "did:example:123#key-1"
+      }
+    ],
+    "https://w3id.org/security#controller": [
+      {
+        "@id": "did:example:456"
+      }
+    ],
+    "@id": "did:example:123",
+    "https://www.w3.org/ns/did#service": [
+      {
+        "@id": "did:example:123#pod",
+        "https://www.w3.org/ns/did#serviceEndpoint": [
+          {
+            "@id": "https://pod.example/ada/"
+          }
+        ],
+        "@type": [
+          "https://service.example/vocab#Pod"
+        ]
+      }
+    ],
+    "https://w3id.org/security#verificationMethod": [
+      {
+        "https://w3id.org/security#controller": [
+          {
+            "@id": "did:example:123"
+          }
+        ],
+        "@id": "did:example:123#key-1",
+        "@type": [
+          "https://w3id.org/security#Multikey"
+        ]
+      }
+    ]
+  }
+]

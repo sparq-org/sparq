@@ -191,6 +191,42 @@ fn project(path: &Path, name: &str, source: &str) {
     fs::write(path.join("src/main.nr"), source).unwrap();
 }
 
+/// The most inputs that one execution checks.
+const BATCH: usize = 32;
+
+/// Check a batch of inputs in one execution of a program for `size` of them; the
+/// last input fills the places that are left. If the execution fails, each input
+/// runs again by itself, so that the message names the ones that fail.
+fn check_batch(gate: &support::LiveToolchain, path: &Path, size: usize, inputs: &[Value]) {
+    let fill = |inputs: &[Value]| {
+        let last = inputs.last().unwrap();
+        let mut all = inputs.to_vec();
+        all.resize(size, last.clone());
+        prover(path, &serde_json::json!({ "inputs": all }));
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| execute(gate, path)))
+    };
+    if fill(inputs).is_ok() {
+        return;
+    }
+    let failing: Vec<_> = inputs
+        .iter()
+        .filter(|input| fill(std::slice::from_ref(*input)).is_err())
+        .map(|input| {
+            let len = input["len"].as_u64().unwrap() as usize;
+            let bytes = input["bytes"].as_array().unwrap()[..len].iter();
+            let lexical: Vec<_> = bytes.map(|b| b.as_u64().unwrap() as u8).collect();
+            format!("{} ({input})", String::from_utf8_lossy(&lexical))
+        })
+        .collect();
+    panic!(
+        "{} of {} inputs in {} fail:\n{}",
+        failing.len(),
+        inputs.len(),
+        path.display(),
+        failing.join("\n")
+    );
+}
+
 #[test]
 fn random_literals_execute_against_rust_and_engine() {
     let gate = match support::gate(
@@ -211,10 +247,12 @@ fn random_literals_execute_against_rust_and_engine() {
                     break;
                 };
                 let path = scratch.0.join(format!("{datatype}-{bucket}"));
-                project(&path, "merkle_keys", &cases::program(&datatype, bucket));
-                for input in inputs {
-                    prover(&path, &input);
-                    execute(&gate, &path);
+                // Batches of equal size, so that few places are filled twice.
+                let size = inputs.len().div_ceil(inputs.len().div_ceil(BATCH));
+                let source = cases::batch_program(&datatype, bucket, size);
+                project(&path, "merkle_keys", &source);
+                for batch in inputs.chunks(size) {
+                    check_batch(&gate, &path, size, batch);
                 }
             });
         }

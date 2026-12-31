@@ -365,6 +365,9 @@ pub fn sign(
 /// [`sparq_canon::graph_triples`] and signs them as [`sign`] does — the resulting
 /// proof is the portable *"this endpoint asserted exactly this graph"* attestation.
 ///
+/// Named graphs of `graph` are not signed, and [`verify_graph`] does not notice a change in
+/// them. Sign each one on its own ([`sparq_core::Graph::named_graph`]).
+///
 /// # Errors
 ///
 /// As [`sign`]; the proof options are validated before the graph is materialized.

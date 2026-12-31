@@ -120,7 +120,7 @@ pub mod validate {
 
 /// SPARQL-query helpers over the ingested PKG graph — the **introspect → ground →
 /// ask** mechanism of the dogfooding epic (sq-2m6zm.3). OPT-IN behind the default-OFF
-/// `query` cargo feature (pulls in the SPARQL engine); the optional [`close`](query::close)
+/// `query` cargo feature (pulls in the SPARQL engine); the optional `close`
 /// step is gated behind the further default-OFF `close` feature (pulls in
 /// `sparq-reason`). The answers are computed deterministically by the engine, not
 /// generated, so within the store the agent cannot fabricate a fact the data does not

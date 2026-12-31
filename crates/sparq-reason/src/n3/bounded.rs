@@ -1933,10 +1933,18 @@ const TERM_DEPTH: usize = 2 * PARSE_DEPTH;
 /// Why a generated term was dropped.
 const TERM_DEPTH_CUT: &str = "a term built during evaluation passed the term-depth limit";
 
+#[cfg(test)]
+thread_local! {
+    /// The terms [`fits`] has looked at.
+    pub(super) static DEPTH_STEPS: Cell<usize> = const { Cell::new(0) };
+}
+
 /// Whether `t` nests at most `room` levels deep. It recurses at most `room + 1` levels,
 /// however deep `t` is.
 fn fits(t: &super::Term, room: usize) -> bool {
     use super::Term;
+    #[cfg(test)]
+    DEPTH_STEPS.set(DEPTH_STEPS.get() + 1);
     match t {
         Term::List(ms) => room > 0 && ms.iter().all(|m| fits(m, room - 1)),
         Term::Formula(ts) => room > 0 && ts.iter().flatten().all(|m| fits(m, room - 1)),
@@ -1984,6 +1992,11 @@ pub(crate) fn given_terms<'a>(run: &Truncation, terms: impl IntoIterator<Item = 
     if deepest > run.term_depth.get() {
         run.term_depth.set(deepest);
     }
+}
+
+/// The run's term allowance, as [`generated`] applies it.
+pub(crate) fn term_room(run: &Truncation) -> usize {
+    run.term_depth.get()
 }
 
 /// Terms evaluation built (a conclusion, the values of a binding) in the run `run`:
