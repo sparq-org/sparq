@@ -412,6 +412,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   orders when a premise joined on the subject of a `log:uri` over a literal that is not a
   plain `xsd:string`, or read a variable written inside a triple term in a builtin
   operand. (#2895)
+- **sparq-shacl:** `validate_strict` refuses shapes with two values where SHACL 1.2 allows one,
+  such as two `sh:datatype`, `sh:in`, `sh:pattern` or `sh:severity`. It also refuses
+  `sh:minCount`, `sh:maxCount`, `sh:uniqueLang`, `sh:lessThan`, `sh:lessThanOrEquals` and
+  `sh:qualifiedValueShape` on node shapes, `sh:values`, `sh:defaultValue` and
+  `sh:reifierShape` with a path that is no IRI, and annotations that give one constraint two
+  severities. `validate` applies such shapes as before and names them in the diagnostics.
+  `sparq-server` with the SHACL write guard doesn't start with such shapes: put the second
+  value on a shape of its own.
 - **sparq-shacl:** when the expression of `sh:nodeByExpression` gives a node that is not the IRI
   of a shape in the shapes graph, that is a failure now, as SHACL 1.2 asks. Before, the node was
   skipped, so a misspelled shape accepted everything. Results of `sh:nodeByExpression` name the

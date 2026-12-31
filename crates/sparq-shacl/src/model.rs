@@ -13,6 +13,8 @@ use sparq_core::Graph;
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
+mod syntax_rules;
+
 pub const SH: &str = "http://www.w3.org/ns/shacl#";
 /// The local names of the parameters of the built-in constraint components.
 const BUILT_IN_PARAMETERS: [&str; 47] = [
@@ -357,7 +359,7 @@ impl Constraints {
                 .or_insert_with(|| ComponentMeta::of_statement(g, node, predicate, value));
             let add = |metas: &mut Vec<ComponentMeta>| {
                 let at = || (node.clone(), iri(predicate));
-                metas[*i].add(annotation, |bytes| {
+                metas[*i].add(node, annotation, |bytes| {
                     crate::expansion::take_bytes(g, bytes, at)
                 });
             };
@@ -390,26 +392,47 @@ impl ComponentMeta {
         let reifiers = g.subjects(RDF_REIFIES, &Term::Triple(Box::new(statement)));
         let mut messages = Vec::new();
         let mut meta = Self::default();
+        let mut deciding = 0;
         for r in &reifiers {
             let (deactivated, expression) = deactivation(g, r);
             meta.deactivated |= deactivated;
             meta.deactivated_by.extend(expression);
+            deciding += usize::from(g.object(r, &sh("deactivated")).is_some());
             messages.extend(g.objects(r, &sh("message")));
-            if let Some(Term::NamedNode(n)) = g.object(r, &sh("severity")) {
-                meta.severity = Some(n.into_string());
+            for value in g.objects(r, &sh("severity")) {
+                if let Term::NamedNode(severity) = value {
+                    meta.set_severity(node, severity.as_str());
+                } else {
+                    let message = "the value of sh:severity must be an IRI";
+                    crate::expansion::note(r, "severity", message);
+                }
             }
+        }
+        if deciding > 1 {
+            let message = "only one annotation of a statement can have sh:deactivated";
+            crate::expansion::note(node, "deactivated", message);
         }
         meta.messages = messages.into();
         meta
     }
 
-    /// Adds the annotation of another parameter of the same constraint. `fits` says whether
-    /// so many bytes of messages may be copied.
-    fn add(&mut self, other: &Self, fits: impl FnOnce(usize) -> bool) {
+    /// Takes the severity that an annotation of a constraint of the shape `node` gives.
+    fn set_severity(&mut self, node: &Term, severity: &str) {
+        let given = self.severity.as_deref();
+        if given.is_some_and(|other| other != severity) {
+            let message = "the annotations of a constraint must have at most one sh:severity";
+            crate::expansion::note(node, "severity", message);
+        }
+        self.severity = Some(severity.to_owned());
+    }
+
+    /// Adds the annotation of another parameter of the same constraint of the shape `node`.
+    /// `fits` says whether so many bytes of messages may be copied.
+    fn add(&mut self, node: &Term, other: &Self, fits: impl FnOnce(usize) -> bool) {
         self.deactivated |= other.deactivated;
         self.deactivated_by.extend_from_slice(&other.deactivated_by);
-        if other.severity.is_some() {
-            self.severity.clone_from(&other.severity);
+        if let Some(severity) = &other.severity {
+            self.set_severity(node, severity);
         }
         if self.messages.is_empty() {
             self.messages = other.messages.clone();
@@ -781,7 +804,8 @@ pub struct ShapesModel {
     /// [`crate::validate_strict`] reports them as a failure (the W3C test-suite
     /// `sht:Failure` outcome). Empty for a well-formed shapes graph.
     pub(crate) ill_formed: Vec<IllFormedConstruct>,
-    /// How many of `ill_formed` are about the parameters of constraint components.
+    /// How many of `ill_formed` are about the parameters of constraint components, or about
+    /// the number of values of a property.
     ill_formed_parameters: usize,
     /// Whether a path or expression beyond the [`crate::expansion`] limits was left out.
     /// Nothing may then depend on a node conforming.
@@ -1009,6 +1033,7 @@ impl ShapesModel {
         m.targeted = (0..m.shapes.len())
             .filter(|&i| !m.shapes[i].targets.is_empty())
             .collect();
+        m.record_broken_rules(&g);
         m.check_parameter_values(&g);
         m.path_validator_ids = Default::default();
         m.path_checked = Default::default();
@@ -1201,8 +1226,8 @@ impl ShapesModel {
     }
 
     /// Whether an ill-formed construct or a rejected query makes the verdicts of shapes
-    /// unreliable. Breaches of the parameter rules of constraint components do not count:
-    /// they are reported, and the rest of the model stands.
+    /// unreliable. Breaches of the parameter rules of constraint components and of the rules
+    /// on the number of values do not count: they are reported, and the rest of the model stands.
     pub(crate) fn has_unreliable_shapes(&self) -> bool {
         self.ill_formed.len() > self.ill_formed_parameters || !self.pre_binding_failures.is_empty()
     }

@@ -215,6 +215,8 @@ fn a_skipped_pattern_is_reported_once_for_each_shape() {
         let mut found: Vec<_> = report
             .diagnostics
             .iter()
+            // One shape can't have two patterns, and that is on record too.
+            .filter(|d| !d.message.contains("at most one value"))
             .map(|d| {
                 let shape = d
                     .source_shape

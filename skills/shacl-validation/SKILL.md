@@ -166,7 +166,13 @@ pub fn is_well_formed_literal(literal: &Literal) -> bool;
 // case), ANY sh:entailment declaration (no entailment regime is supported — the
 // SHACL §3.4 unsupported-regime failure), and (feature `shacl-af`) an
 // sh:expression / sh:nodeByExpression structural node expression that does not
-// build. Broken constraint-component declarations and uses are listed under
+// build. Also a second value where SHACL 1.2 allows one: sh:severity, sh:deactivated,
+// sh:values, sh:defaultValue, sh:in, sh:languageIn, sh:datatype, sh:nodeKind, the counts,
+// lengths, ranges and booleans, and each parameter of sh:pattern, sh:closed,
+// sh:reifierShape and sh:qualifiedValueShape. Then sh:minCount, sh:maxCount, sh:uniqueLang,
+// sh:lessThan(OrEquals) or sh:qualifiedValueShape on a NODE shape, and sh:values,
+// sh:defaultValue or sh:reifierShape with a path that is no IRI. `validate` still applies these.
+// Broken constraint-component declarations and uses are listed under
 // "Custom SPARQL-based constraint component" below. Construct-local checks, NOT a full SHACL-of-SHACL pass;
 // ShaclFailure.ill_formed / ShapesModel::ill_formed() carry (node, predicate,
 // message). `validate` instead SKIPS all of the above unchanged (its never-fails

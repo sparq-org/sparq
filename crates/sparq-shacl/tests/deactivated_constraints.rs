@@ -95,7 +95,8 @@ fn a_constant_decides_for_all_focus_nodes() {
     }
 }
 
-/// One statement can have several annotations, and one of them is enough.
+/// Only one annotation of a statement can have `sh:deactivated`. With more, one `true` is
+/// enough, and that is on record.
 #[test]
 fn one_of_several_annotations_switches_a_constraint_off() {
     for (annotations, off) in [
@@ -108,7 +109,7 @@ fn one_of_several_annotations_switches_a_constraint_off() {
     ] {
         let shapes = format!("ex:S {TARGETS} ; sh:in () {annotations} .");
         let (nodes, records) = checked(&shapes);
-        assert_eq!((nodes.is_empty(), records), (off, 0), "{shapes}");
+        assert_eq!((nodes.is_empty(), records), (off, 1), "{shapes}");
     }
 }
 

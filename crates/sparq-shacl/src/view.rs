@@ -109,6 +109,25 @@ impl<'g> GraphView<'g> {
         scan.rows.iter().map(|row| scan.to_spo(row)[1]).collect()
     }
 
+    /// The subjects with more than one value for `p`.
+    pub(crate) fn subjects_with_several(&self, p: &str) -> Vec<Term> {
+        let Some(p) = self.pred_id(p) else {
+            return Vec::new();
+        };
+        let scan = self.g.store().scan(&[None, Some(p), None]);
+        let mut values: FxHashMap<Id, usize> = FxHashMap::default();
+        let mut several = Vec::new();
+        for row in scan.rows.iter() {
+            let subject = scan.to_spo(row)[0];
+            let count = values.entry(subject).or_default();
+            *count += 1;
+            if *count == 2 {
+                several.push(self.term_of(subject));
+            }
+        }
+        several
+    }
+
     /// Object ids of `(s, p, ?)` — id twin of [`Self::objects`], same row order.
     pub(crate) fn object_ids(&self, s: Id, p: Id) -> impl ExactSizeIterator<Item = Id> + '_ {
         last_column(point_rows(self.g, s, p, true))
