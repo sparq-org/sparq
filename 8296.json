@@ -1,0 +1,14 @@
+{
+ "pr": 8296,
+ "sha": "9cc5a65d05ea14120e64bf50d26fd1a58d014cd8",
+ "title": "fix(gpu): count an empty column as zero",
+ "message": "",
+ "thread": "cmsg_01SxfworQBfyevnJT75QXMSGB137HxFwUprtqttjJHRQ6W",
+ "joined": "2026-12-31T03:15:39.362135+00:00",
+ "hold_from": "2026-12-31T03:15:39.362135+00:00",
+ "reruns": 0,
+ "built_with": "",
+ "fixes_main": "",
+ "note": "",
+ "side_check_ok": ""
+}
