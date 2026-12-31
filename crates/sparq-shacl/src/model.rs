@@ -736,11 +736,12 @@ pub struct ShapesModel {
     path_validator_ids: FxHashMap<usize, FxHashMap<String, Option<usize>>>,
     /// The results of [`Self::by_types_nodes`] so far.
     by_types_nodes: std::sync::Mutex<FxHashMap<String, Arc<FxHashSet<Term>>>>,
-    /// (sq-mk9n, `shacl-af`) Parsed `sh:expression` node expressions,
-    /// referenced by [`Component::Expression`]. Kept off the public `Component`
+    /// (sq-mk9n, `shacl-af`) The node and the parsed form of each `sh:expression` and
+    /// `sh:nodeByExpression`, referenced by [`Component::Expression`] and
+    /// [`Component::NodeByExpression`]. Kept off the public `Component`
     /// enum so the (crate-private) node-expression type is not exposed.
     #[cfg(feature = "shacl-af")]
-    pub(crate) expressions: Vec<crate::rules::NodeExpr>,
+    pub(crate) expressions: Vec<(Term, crate::rules::NodeExpr)>,
     /// (sq-0mjfd) SHACL-SPARQL pre-binding FAILURES discovered at
     /// parse: a `sh:sparql` constraint (or a SPARQL-based constraint-component
     /// validator) whose query violates the pre-binding rules (MINUS / VALUES /
@@ -1344,10 +1345,6 @@ impl ShapesModel {
                     #[cfg(feature = "shacl-af")]
                     {
                         self.register_expression_shapes(shapes_graph, &expr);
-                        // A constant names its node shape, which needs no other mention.
-                        if *predicate == "nodeByExpression" && matches!(expr, Term::NamedNode(_)) {
-                            self.shape_id(&g, &expr);
-                        }
                         expressions.push((sid, *predicate, expr));
                     }
                 }
@@ -1394,7 +1391,7 @@ impl ShapesModel {
     ) {
         if matches!(predicate, "expression" | "nodeByExpression") {
             let idx = self.expressions.len();
-            self.expressions.push(parsed);
+            self.expressions.push((expr.clone(), parsed));
             let component = match predicate {
                 "expression" => Component::Expression(idx),
                 _ => Component::NodeByExpression(idx),

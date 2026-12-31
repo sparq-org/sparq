@@ -180,6 +180,22 @@ fn expressions_that_need_the_feature_are_reported() {
     }
 }
 
+/// A constant is no node expression that could give `true`.
+#[test]
+fn only_a_boolean_or_an_expression_deactivates() {
+    for value in ["ex:yes", "5", "'yes'", "[sh:select 'SELECT']"] {
+        let failure = failure(&format!(
+            "ex:S sh:targetNode ex:a; sh:deactivated {value} ."
+        ));
+        let of_boolean = |i: &&sparq_shacl::IllFormedConstruct| i.message.contains("boolean");
+        assert_eq!(
+            failure.ill_formed.iter().filter(of_boolean).count(),
+            1,
+            "{value}"
+        );
+    }
+}
+
 /// A shape can depend on a value that depends on the shape. That has no answer.
 #[cfg(feature = "shacl-af")]
 #[test]

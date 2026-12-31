@@ -1668,7 +1668,7 @@ impl<'a> Validator<'a> {
             path: shape.path.clone(),
             value,
             source_shape: shape.node.clone(),
-            // Core components have no `sh:SPARQLConstraint` node (sq-mue75).
+            // Only constraints with an expression have one, and set it themselves.
             source_constraint: None,
             source_component: sh(component),
             severity,
@@ -2853,7 +2853,7 @@ impl<'a> Validator<'a> {
             // the node expression does NOT evaluate to `{ true }` for that value.
             Component::Expression(idx) => {
                 let data = self.data.graph();
-                let expr = &self.shapes.expressions[*idx];
+                let (node, expr) = &self.shapes.expressions[*idx];
                 for v in values {
                     let result = expr.eval(
                         data,
@@ -2866,13 +2866,15 @@ impl<'a> Validator<'a> {
                         self.severity,
                     );
                     if !crate::rules::is_true_result(&result) {
-                        out.push(self.result(
+                        let mut result = self.result(
                             sid,
                             focus,
                             Some(v.clone()),
                             "ExpressionConstraintComponent",
                             "Value does not satisfy the sh:expression".to_string(),
-                        ));
+                        );
+                        result.source_constraint = Some(node.clone());
+                        out.push(result);
                     }
                 }
             }
@@ -2880,16 +2882,17 @@ impl<'a> Validator<'a> {
             // (`sh:NodeByExpressionConstraintComponent`): for each value node `v`,
             // the node expression is evaluated against `v` as focus to a set of
             // node-shape terms; `v` is violated when it does NOT conform to one of
-            // them. (Per SHACL-AF, `sh:node` is the special case of a constant IRI
-            // node-shape expression.) Result-set evaluation borrows the model
-            // immutably, so the (value → shape ids) work is collected up front and
-            // the recursion-safe `conforms` (which needs `&mut self`) runs after.
+            // them, and a term that names no shape is a failure. (Per SHACL-AF, `sh:node`
+            // is the special case of a constant IRI node-shape expression.) Result-set
+            // evaluation borrows the model immutably, so the (value → shape ids) work is
+            // collected up front and the recursion-safe `conforms` (which needs `&mut self`)
+            // runs after.
             Component::NodeByExpression(idx) => {
                 let kept = self.step.as_mut().and_then(|step| step.computed.take());
                 let (checks, failures) = kept.unwrap_or_else(|| {
                     crate::functions::capture_failures(|| {
                         let data = self.data.graph();
-                        let expr = &self.shapes.expressions[*idx];
+                        let (_, expr) = &self.shapes.expressions[*idx];
                         values
                             .iter()
                             .map(|v| {
@@ -2900,13 +2903,16 @@ impl<'a> Validator<'a> {
                                     v,
                                     self.severity,
                                 );
-                                // Resolve each computed shape term to a parsed shape id. An
-                                // unparsed term (no such shape) is skipped — lenient, per
-                                // this crate's policy.
-                                let sids: Vec<usize> = shape_terms
-                                    .iter()
-                                    .filter_map(|s| self.shapes.by_node(s))
-                                    .collect();
+                                // Each has to be the IRI of a shape. A blank node of the
+                                // data graph is none, whatever its label.
+                                let mut sids = Vec::with_capacity(shape_terms.len());
+                                for s in &shape_terms {
+                                    let named = matches!(s, Term::NamedNode(_));
+                                    match self.shapes.by_node(s).filter(|_| named) {
+                                        Some(id) => sids.push(id),
+                                        None => crate::functions::record_failure(v),
+                                    }
+                                }
                                 (v.clone(), sids)
                             })
                             .collect()
@@ -2921,17 +2927,14 @@ impl<'a> Validator<'a> {
                 for (v, sids) in checks {
                     for s in sids {
                         if self.conforms(&v, s) == Conformance::Nonconforming {
-                            out.push(
-                                self.result(
-                                    sid,
-                                    focus,
-                                    Some(v.clone()),
-                                    "NodeByExpressionConstraintComponent",
-                                    "Value does not conform to the node shape computed by \
-                                 sh:nodeByExpression"
-                                        .to_string(),
-                                ),
-                            );
+                            let message = "Value does not conform to the node shape computed by \
+                                           sh:nodeByExpression";
+                            let component = "NodeByExpressionConstraintComponent";
+                            let value = Some(v.clone());
+                            let mut result =
+                                self.result(sid, focus, value, component, message.to_string());
+                            result.source_constraint = Some(self.shapes.shapes[s].node.clone());
+                            out.push(result);
                         }
                     }
                 }
