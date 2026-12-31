@@ -94,6 +94,11 @@ pub fn verification_key(req: &Request) -> Result<Digest> {
     Ok(key(&req.shape_for_generation()?)?.digest())
 }
 
+#[cfg(test)]
+pub(crate) fn compiled(req: &Request) -> Result<Arc<Key>> {
+    key(&req.shape_for_generation()?)
+}
+
 /// Admit a request under the key that this process derives for it.
 fn admit(req: &Request) -> Result<crate::Plan> {
     if !req.is_pq() {

@@ -52,13 +52,12 @@ fn mixed_bound_and_unbound_group_vars() {
     }
 }
 
-/// SUM over a never-bound grouping var: one group, the unbound key, SUM is unbound (no
-/// numeric members) — and crucially, no panic.
+/// SUM over a never-bound variable, grouped by another: one group with an unbound key, and
+/// no sum, because no member has a value. No panic.
 #[test]
 fn group_by_never_bound_var_with_sum() {
     let r = run("SELECT ?kind (SUM(?missing) AS ?total) WHERE { ?x a ex:Thing } GROUP BY ?kind");
     assert_eq!(r.rows.len(), 1);
     assert_eq!(r.rows[0][0], None, "?kind unbound");
-    // SUM over an all-unbound column is "0"^^xsd:integer (Sum({}) = 0).
-    assert_eq!(r.rows[0][1], Some(int_lit(0)));
+    assert_eq!(r.rows[0][1], None);
 }

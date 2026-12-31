@@ -202,7 +202,7 @@ Under this suite #col("COL-13") step 2 and #col("COL-39") admit only this encodi
 
 == Proof method entry <sec-pqx-entry>
 
-#rid("PQX-11") The entry MUST carry the method IRI, the `parameters` of #exact("EXACT-3") with the profile `algebra-bn254-v16` and as `verificationKey` the 32-byte key digest of #rref("PQX-17") for the shape of the request. It MUST omit `pseudonym`, `signedStatus` and `dataConditions`. The method IRI distinguishes the relations.
+#rid("PQX-11") The entry MUST carry the method IRI, the `parameters` of #exact("EXACT-3") with the profile `algebra-bn254-v17` and as `verificationKey` the 32-byte key digest of #rref("PQX-17") for the shape of the request. It MUST omit `pseudonym`, `signedStatus` and `dataConditions`. The method IRI distinguishes the relations.
 
 == Issuer keys in requests <sec-pqx-keys>
 
@@ -575,10 +575,10 @@ Inputs: COL A.2 with the birth date `"2009-05-23"^^xsd:date` and the added tripl
   [#rref("PQX-7") digest],[`717aebeb4c5e62eef70995508c607d333c16edb255689525f8fa1b7c85e74aa8`],
   [SHA of the state signature],[`19a61b6c1b6f0f05c1f684c62384f3bf68bf461e1edcc6e7f6e334c3dd82efd7`],
   [K],[`1697c21cdeb3f6e6554b480115f0476e5b519fbe2e9eb67c7f8d8b0fb29cca04`],
-  [Ctx],[`3a9948df92ba1e779f43484ede7a99d299823e3ad716d62d079b89838bff2d4d`],
+  [Ctx],[`3ed845fa860b9cdb40768aebfe01f0643a12340912bac61de8328d173faf1ef2`],
   [auth₀ (class 1, scope 0, `sel=1`)],[`1622686d3ea4d2d1eea45f4c58b815bd11eb4d4783d8fb799be1d64762cd980a`],
-  [Binding word b],[`1fbd97ff287eb684698025c78561d893bbb39ab18235e13555c5556057c9e96a`],
-  [SHA of the `le` encodings of the 88 inputs `b,0,0,1,20090523,0,(kw,root,1,1,0)×16,1,K`],[`947773d26bb61a718afd60b11b298d111a769654fab581c4b3e1574c1c93ccdc`],
+  [Binding word b],[`050c51a6fcf88a11fa8c93a74aec2442f282d88f9b34b5396ecff9429be900ae`],
+  [SHA of the `le` encodings of the 88 inputs `b,0,0,1,20090523,0,(kw,root,1,1,0)×16,1,K`],[`ec429d9d6fb4f62c1bbdb3e42e1c84f1bde4b3403d9a9000bcbff1861deb79ce`],
   [s (from the holder seed)],[`02f3365948b901d2f76c0900a86bf401531f0dfd2c0c1f1158f9330610a885e3`],
   [Holder key],[`f8580c001183d560e1b1faa9fe616d7ad16821fac2dac2c9621ffff6f6f6babba835bf0de`],
   [List SHA (5,103 bytes)],[`24d452d4c8a742745ef17d47c0e60bd58150221515a6c2e14914b07d588f6806`],
@@ -594,11 +594,11 @@ This shape gives these values at the revision of #cite("ENGINE").
   [n, v, ℓ, n′, v′],[7,077, 7,152, 88, 3,733, 3,808],
   [Compilation],[Candidate PF. Pass P removes nothing, pass F matches 1,672 times. `η_D=1`, `η_E=0`, δ=6, f=4, g=5],
   [`m₀`, M, coefficient table length],[12, 12, 1,723],
-  [Circuit hash],[`bc76eba8e91a4eb96d1da7c37b58e9c61254eb931b0180669cb7636d5694de97`],
+  [Circuit hash],[`6a209cfe68a9d0cc54286e4e5fd6454c3931dee64af949a214c0c3ed5d243ce0`],
   [`params`],[`04000000030000000000000002000000000000009a9999999999a93f02`],
   [cfg (6,101 bytes), SHA of cfg],[`d23efba57c53346bd110de8d206c469b6f6a421618f86e42385ab28fc61b7d96`],
-  [Key digest],[`ce60097c8347e15ad96658631e53e5b3e1b6e40d88161947b084f00e0d319f3a`],
-  [Protocol identifier],[`29212f20853e1a69a857b86a599bae827a81400df0e708d36bc19b8d09702b32` `6eb698578ff2f1bdc0bd75dc51a215cafcc5ee4e0a98c4201093c54f1be97bec`],
+  [Key digest],[`8d3745805f9a00c7ee604d32b19196d7834902b483ca02b5753e56a597adede7`],
+  [Protocol identifier],[`18ed9d870016ee1267ccb3fd1f046e3b186c3428acc966384b7be07d41c033da` `b70b230681f60f6092e1fb778feb8f73de81ec94cfdfdc4687e6ddc702cd85fd`],
   [q, c, W, t per commitment],[Witness (67, 8, 8192, 1), round 1 (45, 4, 8192, 1), final (45, 1, 8192, 2), masks (63, 2, 16384, 1)],
   [R, Σsⱼ, Σoⱼ, F, K, B],[2, 26, 2, 128, 847, 1,889],
   [N, Hmax, total],[34,912, 90,304, 125,224 bytes],
@@ -654,7 +654,7 @@ This section is non-normative.
 
 This section is non-normative.
 
-The initial draft dates from 24 December 2026. On 28 December 2026 the method moved to version 2 of the exact method. On 29 December 2026 it took the profile `algebra-bn254-v14` with the sort keys and selections of EXACT, and then `algebra-bn254-v15` with its comparisons and `algebra-bn254-v16`, which changes no circuit beyond the profile itself.
+The initial draft dates from 24 December 2026. On 28 December 2026 the method moved to version 2 of the exact method. On 29 December 2026 it took the profile `algebra-bn254-v14` with the sort keys and selections of EXACT, then `algebra-bn254-v15` with its comparisons, `algebra-bn254-v16`, which changes no circuit beyond the profile itself, and `algebra-bn254-v17` with its aggregates of unbound arguments.
 
 = References <sec-pqx-refs>
 

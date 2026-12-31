@@ -136,6 +136,16 @@ Only container images were published. Use 0.2.1.
 
 ### Changed
 
+- **Aggregates over unbound values** follow the SPARQL specification: `SUM`, `AVG` and
+  `GROUP_CONCAT` are unbound for a group in which the argument has no value for some
+  solution, also with `DISTINCT`. They skipped such solutions before. **This changes the
+  results of queries** that aggregate a variable of an `OPTIONAL`. Say
+  what a missing value means with `SUM(COALESCE(?x, 0))`, or leave those solutions out, as
+  before, with `FILTER(BOUND(?x))`. `COUNT`, `MIN`, `MAX` and `SAMPLE` still use the values
+  that exist. `AVG` stays `0` where there is none at all. (#7683)
+  - The exact proof methods follow the same rule under the new profile
+    `algebra-bn254-v17`. Run their setup again and issue new requests: keys, requests
+    and presentations of the earlier profile are refused.
 - **sparq-engine, sparq-server, sparq-mcp:** the triples of a `CONSTRUCT` or `DESCRIBE`
   now count against the row and byte limits. `--max-results`, `--max-query-rows` and
   `--max-query-bytes` can therefore refuse a graph result that passed before.

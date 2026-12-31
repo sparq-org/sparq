@@ -145,12 +145,64 @@ fn group_concat_rejects_expression_errors_and_terms_without_strings() {
 }
 
 #[test]
-fn group_concat_skips_only_unbound_and_keeps_empty_strings() {
+fn group_concat_keeps_empty_strings() {
     let q = r#"SELECT (GROUP_CONCAT(?x; SEPARATOR="|") AS ?v)
-               WHERE { VALUES ?x { UNDEF "" <urn:a> UNDEF "b"@en 4 } }"#;
+               WHERE { VALUES ?x { "" <urn:a> "b"@en 4 } }"#;
     assert_eq!(one_cell(q), Some(Term::Literal(Literal::new_simple_literal("|urn:a|b|4"))));
-    assert_eq!(
-        one_cell("SELECT (GROUP_CONCAT(?x) AS ?v) WHERE { VALUES ?x { UNDEF UNDEF } }"),
-        Some(Term::Literal(Literal::new_simple_literal("")))
-    );
+}
+
+/// SUM, AVG and GROUP_CONCAT use every member, and an unbound one is an error
+/// (SPARQL 18.5.1, ListEval). COUNT removes it. MIN, MAX and SAMPLE choose among the others.
+/// AVG is zero where COUNT is zero. A computed argument takes another path than a variable.
+#[test]
+fn an_unbound_member_is_an_error() {
+    let text = |s: &str| Some(Term::Literal(Literal::new_simple_literal(s)));
+    let avg = Some(Term::Literal(Literal::new_typed_literal("1.5", xsd::DECIMAL)));
+    let int = |n| Some(int_lit(n));
+    let aggregates = |x: &str, distinct: &str| {
+        ["SUM", "AVG", "GROUP_CONCAT", "COUNT", "MIN", "MAX", "SAMPLE"]
+            .map(|name| format!("({name}({distinct}{x}) AS ?{name})"))
+            .join(" ")
+    };
+    for distinct in ["", "DISTINCT "] {
+        // The last argument is never bound, so it has no column.
+        for x in ["?x", "?x + 0", "IF(BOUND(?x), ?x, ?never)", "?never"] {
+            for (values, want) in [
+                ("1 2", [int(3), avg.clone(), text("1 2"), int(2), int(1), int(2), int(1)]),
+                ("1 UNDEF 2", [None, None, None, int(2), int(1), int(2), int(1)]),
+                ("UNDEF 1 2 UNDEF", [None, None, None, int(2), int(1), int(2), int(1)]),
+                ("UNDEF UNDEF", [None, int(0), None, int(0), None, None, None]),
+                ("", [int(0), int(0), text(""), int(0), None, None, None]),
+            ] {
+                let want = match (x, values) {
+                    ("?never", "1 2" | "1 UNDEF 2" | "UNDEF 1 2 UNDEF") => {
+                        [None, int(0), None, int(0), None, None, None]
+                    }
+                    _ => want,
+                };
+                let all = aggregates(x, distinct);
+                let q = format!("SELECT {all} WHERE {{ VALUES ?x {{ {values} }} }}");
+                assert_eq!(run(&q).rows, [want.to_vec()], "{q}");
+                // One aggregate alone can take a shorter path than several together.
+                for (name, want) in ["SUM", "AVG", "GROUP_CONCAT"].iter().zip(want) {
+                    let q = format!("SELECT ({name}({distinct}{x}) AS ?v) WHERE {{ VALUES ?x {{ {values} }} }}");
+                    assert_eq!(one_cell(&q), want, "{q}");
+                }
+            }
+        }
+    }
+}
+
+/// Only the group with the unbound member loses its sum.
+#[test]
+fn an_unbound_member_stays_in_its_group() {
+    let q = "SELECT ?g (SUM(?x) AS ?s) (AVG(?x) AS ?a) (GROUP_CONCAT(?x) AS ?c)
+             WHERE { VALUES (?g ?x) { (1 5) (2 UNDEF) (1 5) (2 7) (3 0) } } GROUP BY ?g ORDER BY ?g";
+    let text = |s: &str| Some(Term::Literal(Literal::new_simple_literal(s)));
+    let decimal = |s: &str| Some(Term::Literal(Literal::new_typed_literal(s, xsd::DECIMAL)));
+    let int = |n| Some(int_lit(n));
+    let rows = run(q).rows;
+    assert_eq!(rows[0], [int(1), int(10), decimal("5.0"), text("5 5")]);
+    assert_eq!(rows[1], [int(2), None, None, None]);
+    assert_eq!(rows[2], [int(3), int(0), decimal("0.0"), text("0")]);
 }

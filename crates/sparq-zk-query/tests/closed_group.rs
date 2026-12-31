@@ -448,13 +448,7 @@ fn differential_empty_distinct_average_sample_and_errors() {
             &["v"],
         );
         let actual = group(&input, &errors(&input, 1), &s, &codec).unwrap();
-        if values == "1 UNDEF 2" && kind == AggregateKind::Sum {
-            // Recommendation discriminator: the engine currently skips UNDEF.
-            assert_eq!(expected.rows, vec![vec![int(3)]]);
-            assert_eq!(actual.rows, vec![vec![Cell::default()]]);
-        } else {
-            assert_eq!(actual, expected, "{values}: {expression}");
-        }
+        assert_eq!(actual, expected, "{values}: {expression}");
     }
 }
 
@@ -463,14 +457,11 @@ fn recommendation_error_operands_record_engine_divergences() {
     let codec = IntegerCodec::new(Encoder).unwrap();
     let input = canonical(engine("", "SELECT ?x {VALUES ?x {1 UNDEF 3}}", &["x"]).rows);
     for (name, kind, engine_value) in [
-        ("SUM", AggregateKind::Sum, int(4)),
+        ("SUM", AggregateKind::Sum, Cell::default()),
+        ("AVG", AggregateKind::Avg, Cell::default()),
+        // The errata leave these two open, and the engine keeps to the bound members.
         ("MIN", AggregateKind::Min, int(1)),
         ("MAX", AggregateKind::Max, int(3)),
-        (
-            "AVG",
-            AggregateKind::Avg,
-            codec.encode_numeric(key("2"), true).unwrap(),
-        ),
     ] {
         let mut s = spec(kind, false);
         s.input_width = 1;

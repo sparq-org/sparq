@@ -1305,22 +1305,12 @@ impl Database {
                 let rows = self.eval(child, outer, graph)?;
                 let mut keep = vec![];
                 for agg in aggs {
-                    let mut errors = Vec::new();
                     let values = agg
                         .arg
                         .as_ref()
                         .map(|arg| {
                             rows.iter()
-                                .map(|r| {
-                                    if matches!(agg.name, F::Sum | F::Avg) {
-                                        let (cell, error) =
-                                            self.aggregate_operand(arg, r, graph)?;
-                                        errors.push(error);
-                                        Ok(cell)
-                                    } else {
-                                        self.expr(arg, r, graph)
-                                    }
-                                })
+                                .map(|r| self.expr(arg, r, graph))
                                 .collect::<Result<Vec<_>>>()
                         })
                         .transpose()?;
@@ -1350,7 +1340,7 @@ impl Database {
                         }
                         distinct.push(first);
                     }
-                    keep.push((distinct, values, errors, wide));
+                    keep.push((distinct, values, wide));
                 }
                 // Rows i and j share a group when both are live and agree on
                 // the keys. The relation is symmetric, so visit each pair
@@ -1395,9 +1385,8 @@ impl Database {
                             .fold(constant(0), |n, member| n + Wire::from(member.clone()));
                         row.live &= earlier.is_eq(&constant(0))?;
                     }
-                    for (agg, (first, values, errors, wide)) in aggs.iter().zip(&keep) {
-                        let cell =
-                            self.aggregate(agg, values.as_deref(), &group, first, errors, wide)?;
+                    for (agg, (first, values, wide)) in aggs.iter().zip(&keep) {
+                        let cell = self.aggregate(agg, values.as_deref(), &group, first, wide)?;
                         row.cells.insert(agg.out, cell);
                     }
                     out.push(row);
@@ -1428,17 +1417,11 @@ impl Database {
         values: Option<&[Cell]>,
         group: &[Bit],
         first: &[Bit],
-        errors: &[Bit],
         wide: &[Bit],
     ) -> Result<Cell> {
         let mut count = constant(0);
         let mut sum = constant(0);
-        // Errors are fatal for SUM/AVG even when a preceding unbound
-        // cell has the same empty identity under DISTINCT.
-        let mut bad = errors
-            .iter()
-            .zip(group)
-            .fold(Bit::FALSE, |bad, (error, member)| bad | (member & error));
+        let mut bad = Bit::FALSE;
         let mut decimal = Bit::FALSE;
         let mut integral_decimal = Bit::FALSE;
         let mut wide_integer = Bit::FALSE;
@@ -1465,9 +1448,13 @@ impl Database {
             let mut on = in_group & unique;
             if let Some(values) = values {
                 let x = values[i].clone();
-                on &= x.bound()?;
+                let bound = x.bound()?;
+                on &= &bound;
                 match agg.name {
                     F::Sum | F::Avg => {
+                        // A member without a value is an error, whether its
+                        // expression failed or its variable is unbound.
+                        bad |= in_group & !bound;
                         bad |= &on & !x.numeric()?;
                         decimal |= &on & x.is(DEC)?;
                         integral_decimal |= &on & x.is(DEC_ZERO)?;

@@ -488,7 +488,7 @@ fn gen_query(rng: &mut Rng, category: &str) -> String {
         "aggregate" => {
             let k = rng.below(4);
             let t = rng.below(200);
-            return match rng.below(9) {
+            return match rng.below(10) {
                 0 => format!("{pfx}SELECT (COUNT(*) AS ?c) WHERE {{ ?s ex:age ?a }}"),
                 1 => format!("{pfx}SELECT ?s (COUNT(?o) AS ?c) WHERE {{ ?s ex:p ?o }} GROUP BY ?s"),
                 2 => format!(
@@ -519,6 +519,13 @@ fn gen_query(rng: &mut Rng, category: &str) -> String {
                 7 => format!(
                     "{pfx}SELECT ?s (GROUP_CONCAT(STR(?a)) AS ?g) WHERE {{ ?s ex:age ?a }} \
                      GROUP BY ?s"
+                ),
+                // A member that OPTIONAL left unbound is an error (§18.5.1, ListEval), so
+                // its group has no sum and no text, while COUNT leaves it out (#7683).
+                8 => format!(
+                    "{pfx}SELECT ?o (SUM(?a) AS ?t) (STRLEN(GROUP_CONCAT(STR(?a))) AS ?l) \
+                     (COUNT(?a) AS ?c) WHERE {{ ?s ex:p ?o OPTIONAL {{ ?s ex:age ?a }} }} \
+                     GROUP BY ?o"
                 ),
                 _ => format!(
                     "{pfx}SELECT ?s (STRLEN(GROUP_CONCAT(STR(?o))) AS ?l) \

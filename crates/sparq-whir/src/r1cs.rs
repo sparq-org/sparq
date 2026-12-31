@@ -491,6 +491,11 @@ impl Circuit {
         Self::from_rows_with(a, b, c, num_variables, num_public, Rewrite::Auto)
     }
 
+    /// SHA-256 of the rewritten system, the removed rows and the column map.
+    pub fn digest(&self) -> [u8; 32] {
+        self.hash
+    }
+
     /// [`Circuit::from_rows`] with an explicit choice of rewrite passes.
     #[doc(hidden)]
     pub fn from_rows_with(

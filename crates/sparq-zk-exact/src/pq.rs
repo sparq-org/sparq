@@ -17,6 +17,8 @@ use sparq_zk::poseidon2::hash;
 pub(crate) mod credential;
 mod proof;
 pub(crate) use proof::circuit_bytes;
+#[cfg(test)]
+pub(crate) use proof::compiled;
 pub use proof::{forget_keys, prove, verification_key, verify};
 
 pub const METHOD: &str = "urn:sparq:vcq:method:exact-whir:v1";

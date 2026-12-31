@@ -265,8 +265,8 @@ async fn usage_aggregate_sum_and_distinct_count_under_prefix() {
     assert_typed_literal(&rows[0]["n"], "3", XSD_INTEGER);
 }
 
-/// The empty-match path: with a prefix that matches NO graph, `SUM` is unbound and
-/// `COALESCE(SUM(...), 0)` must supply the explicit `0` default (a sized literal, not an
+/// The empty-match path: with a prefix that matches NO graph, `SUM` over no members is `0`
+/// and `COALESCE(SUM(...), 0)` must return it (a sized literal, not an
 /// absent cell) — the property that makes the usage query safe for an empty pod.
 #[tokio::test]
 async fn usage_aggregate_coalesce_defaults_to_zero_on_empty_match() {

@@ -492,17 +492,15 @@ fn agg_cell(engine: &dyn SparqlEngine, query: &str) -> Option<String> {
 }
 
 /// The additive law, checked value-by-value on the real engine: `COUNT(*)` and
-/// `SUM(?w)` over the three branches recombine to the base. Unbound `?w` rows are
-/// removed from the fold row-locally (s3/s4/s6 contribute nothing), and an EMPTY branch
-/// would contribute the identity `0` — never unbound — which is what makes the sum law
-/// hold at the edges.
+/// a `SUM` over the three branches recombine to the base. `COALESCE` gives the rows without
+/// `?w` (s3/s4/s6) a zero, so the error branch, which owns only s4, sums to the identity.
 #[test]
 fn aggregate_partitions_recombine_by_addition() {
     let engine = agg_engine();
     for (agg, base, kept_true, kept_false, kept_error) in [
         (PartitionedAggregate::CountStar, "6", "2", "3", "1"),
         (
-            PartitionedAggregate::SumInteger("?w".into()),
+            PartitionedAggregate::SumInteger("COALESCE(?w, 0)".into()),
             "13",
             "6",
             "7",
@@ -525,7 +523,7 @@ fn aggregate_partitions_recombine_by_addition() {
         assert_eq!(
             agg_cell(&engine, &q.branch_error).as_deref(),
             Some(kept_error),
-            "{agg:?} — the error branch (s4, no ?w) folds to the identity, not unbound"
+            "{agg:?} — the error branch (s4, no ?w) folds to the identity"
         );
         let verdict = check_tlp_aggregate(&engine, AGG_PATTERN, AGG_PREDICATE, &agg);
         assert!(verdict.is_pass(), "{agg:?}: expected a pass, got {verdict:?}");
@@ -566,6 +564,11 @@ fn an_aggregate_error_lands_in_exactly_one_branch_and_unbinds_the_base() {
 #[test]
 fn sum_is_fatal_on_an_aggregate_error_while_count_drops_the_erroring_member() {
     let engine = agg_engine();
+    // A bare variable without a binding is the same error as the failed addition.
+    let bare = PartitionedAggregate::SumInteger("?w".into());
+    let bare_q = sparq_metamorph::tlp_aggregate_queries(AGG_PATTERN, AGG_PREDICATE, &bare);
+    assert_eq!(agg_cell(&engine, &bare_q.base), None);
+    assert_eq!(agg_cell(&engine, &bare_q.branch_true).as_deref(), Some("6"));
     let sum = PartitionedAggregate::SumInteger("?w + 1".into());
     let count = PartitionedAggregate::Count("?w + 1".into());
     let sum_q = sparq_metamorph::tlp_aggregate_queries(AGG_PATTERN, AGG_PREDICATE, &sum);
@@ -584,7 +587,7 @@ fn sum_is_fatal_on_an_aggregate_error_while_count_drops_the_erroring_member() {
     // COUNT = 1. The law holds either way.
     assert_eq!(agg_cell(&engine, &sum_q.branch_false), None);
     assert_eq!(agg_cell(&engine, &count_q.branch_false).as_deref(), Some("1"));
-    for agg in [&sum, &count] {
+    for agg in [&bare, &sum, &count] {
         let verdict = check_tlp_aggregate(&engine, AGG_PATTERN, AGG_PREDICATE, agg);
         assert!(verdict.is_pass(), "{agg:?}: expected a pass, got {verdict:?}");
     }
@@ -649,7 +652,7 @@ impl<E: SparqlEngine> SparqlEngine for AggregateUnbinds<E> {
 #[test]
 fn aggregate_oracle_flags_every_seeded_mutant() {
     let count_star = PartitionedAggregate::CountStar;
-    let sum_w = PartitionedAggregate::SumInteger("?w".into());
+    let sum_w = PartitionedAggregate::SumInteger("COALESCE(?w, 0)".into());
     for agg in [&count_star, &sum_w] {
         // Cardinality mutant: each branch query returns exactly one row, so dropping it
         // breaks the single-group rule.
@@ -868,7 +871,7 @@ fn ordered_differential_fails_closed_on_an_erroring_engine() {
 /// same seeds (a sweep that only ever sees empty results would prove nothing).
 #[test]
 fn extension_oracles_hold_on_generated_cases_and_flag_the_mutant() {
-    let sum_w = PartitionedAggregate::SumInteger("?w".into());
+    let sum_w = PartitionedAggregate::SumInteger("COALESCE(?w, 0)".into());
     // `?w + 1` errors on every solution whose OPTIONAL ?w is unbound, so this variant
     // exercises the error-status law across the seed stream while staying inside the
     // integer exactness precondition.

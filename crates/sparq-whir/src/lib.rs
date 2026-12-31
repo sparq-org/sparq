@@ -423,6 +423,12 @@ impl Key {
         self.digest
     }
 
+    /// The 64 bytes that start every transcript of this key. They bind the protocol
+    /// label, [`Key::digest`] and the WHIR layout.
+    pub fn protocol_id(&self) -> [u8; 64] {
+        self.domain_separator.protocol_id
+    }
+
     /// The fixed encoded length of every proof for this key.
     ///
     /// Proofs are `[u32 BE narg_len][narg][u32 BE hints_len][hints]` followed by zero

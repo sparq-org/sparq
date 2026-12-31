@@ -370,8 +370,11 @@ pub(in crate::plan::eval) fn group(
 ) -> Result<Cell> {
     let mut bytes = vec![];
     let mut seen = Bit::FALSE;
+    let mut missing = Bit::FALSE;
     for ((x, member), unique) in values.iter().zip(group).zip(first) {
-        let on = member & unique & x.bound()?;
+        let bound = x.bound()?;
+        missing |= member & !&bound;
+        let on = member & unique & bound;
         string_arg(x, &on)?.conditional_enforce_equal(&Bit::TRUE, &on)?;
         for byte in separator.bytes() {
             bytes.push((&seen & &on, constant(u64::from(byte) + 1)));
@@ -381,7 +384,12 @@ pub(in crate::plan::eval) fn group(
         }
         seen |= on;
     }
-    string(compact(&bytes, &Bit::TRUE)?, constant(0))
+    let text = string(compact(&bytes, &Bit::TRUE)?, constant(0))?;
+    if values.iter().all(|x| x.sure) {
+        return Ok(text);
+    }
+    // One member without a value leaves the group without a text.
+    Cell::choose(&missing, &Cell::empty(), &text)
 }
 
 #[cfg(test)]
