@@ -1,0 +1,14 @@
+{
+ "pr": 8266,
+ "sha": "f8d8e13a9d8437ec3c23c6da0b11bbdfeb03c051",
+ "title": "fix(client): let the web app connect to a server on the same machine",
+ "message": "",
+ "thread": "cmsg_01SxfworQBfyevnJT75QXMSGX6rERL2sndo3byws5Axapj",
+ "joined": "2026-12-31T02:47:20.840327+00:00",
+ "hold_from": "2026-12-31T02:47:20.840327+00:00",
+ "reruns": 0,
+ "built_with": "",
+ "fixes_main": "",
+ "note": "",
+ "side_check_ok": ""
+}
