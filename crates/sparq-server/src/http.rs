@@ -684,7 +684,7 @@ pub struct ServerConfig {
     ///
     /// The search can't apply permissions of a user or record which graphs it reads. So such a
     /// query gets a `403` when `solid_authz` is set too, or with
-    /// [`AppState::with_graph_read_audit`].
+    /// `AppState::with_graph_read_audit`.
     #[cfg(feature = "text")]
     pub text_search: bool,
     /// (sq-bzh1, epic sq-3183) OPT-IN Triple Pattern Fragments / Linked Data
