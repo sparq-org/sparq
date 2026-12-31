@@ -9,8 +9,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [0.2.1] - 2026-12-31
 
-0.2.0 was tagged, but no packages of it were published, because the native Solid server did
-not compile on Windows. 0.2.1 is the first published version with the changes listed under
+0.2.0 was tagged, but its release build stopped, because the native Solid server did not
+compile on Windows. Only container images of it were published: it has no GitHub Release and
+is not on npm or PyPI. 0.2.1 is the first complete release with the changes listed under
 0.2.0, including its security fixes. Read that section too before you upgrade from 0.1.10.
 
 ### Changed
@@ -58,7 +59,7 @@ The CLI and desktop archives follow the tag. See the [release notes](https://git
 
 ## [0.2.0] - 2026-12-30
 
-Tagged, but not published. Use 0.2.1.
+Only container images were published. Use 0.2.1.
 
 ### Added
 

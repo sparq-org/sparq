@@ -8,6 +8,8 @@
 # compiles and then fails at run time, such as opening a directory without
 # `FILE_FLAG_BACKUP_SEMANTICS`. Every other lane that runs these tests is Linux.
 #
+# A second job compiles the packages that the release builds for Windows.
+#
 # Not a required check (the only required PR check is ci-fast, docs/branch-protection.md), and
 # POST-MERGE: it runs on main after merges that touch its inputs (ci/post-merge.toml). A
 # Windows host is one of the slowest runner claims here, and a break on main opens this lane's

@@ -294,6 +294,7 @@ paths = [
   "crates/**",
   "vendor/**",
   ".github/workflows/windows-store.yml",
+  "Cargo.toml",
   "Cargo.lock",
   "rust-toolchain.toml",
 ]
