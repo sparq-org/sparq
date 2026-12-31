@@ -377,6 +377,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **sparq-fedclient:** a brTPF binding restricts the position its variable has in the
   pattern, whatever the variable is called, and `BrTpfSource::solutions` returns each match
   once. `encode_bindings_text` takes the pattern as its first argument.
+- **sparq-rsp:** the RSP-QL parser changes only the keywords of a query. Variables such as
+  `?window`, names such as `ex:window`, long strings and comments keep their text, and a
+  `<` in a filter no longer hides the clauses after it. Names of windows and streams mean
+  the same as in SPARQL, also with a relative `BASE` or escapes, and prefixes can stand
+  before `REGISTER`. A `RANGE` or `STEP` of 0, or of more seconds than there are
+  timestamps, is an error and no longer a panic. Windows near the largest timestamp no
+  longer overflow.
 
 ### Merged changes
 
