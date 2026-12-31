@@ -619,3 +619,49 @@ fn generated(params: &GenParams) -> [(&'static str, Compiled); 4] {
         ),
     ]
 }
+
+/// Rows of one resource that differ only in their condition are different rules.
+#[test]
+fn each_condition_has_a_rule_of_its_own() {
+    let time = |end: &str| Condition::Temporal {
+        start: "2020-01-01T00:00:00Z".into(),
+        end: end.into(),
+    };
+    let purpose = |name: &str| Condition::Purpose(format!("urn:{name}"));
+    let and = |a, b| Condition::And(Box::new(a), Box::new(b));
+    let conditions = [
+        Condition::None,
+        time("2021-01-01T00:00:00Z"),
+        time("2022-01-01T00:00:00Z"),
+        purpose("a"),
+        purpose("b"),
+        Condition::Count(1),
+        Condition::Count(2),
+        and(purpose("a"), Condition::Count(1)),
+        and(purpose("a"), Condition::Count(2)),
+        and(purpose("b"), Condition::Count(1)),
+    ];
+    // Also many that look alike.
+    let conditions: Vec<Condition> = conditions
+        .into_iter()
+        .chain((3..1000).map(Condition::Count))
+        .collect();
+    let mut subjects = BTreeSet::new();
+    for condition in &conditions {
+        let row = IntentRow {
+            audience: Audience::Public,
+            scope: Scope::Resource,
+            mode: AccessMode::read_only(),
+            condition: condition.clone(),
+            effect: Effect::Allow,
+            resource_uri: "https://pod.example/r".into(),
+        };
+        let nquads = compile_odrl(&row).nquads;
+        let policy = nquads
+            .iter()
+            .find(|line| line.contains("22-rdf-syntax-ns#type"))
+            .unwrap();
+        subjects.insert(policy.split(' ').next().unwrap().to_owned());
+    }
+    assert_eq!(subjects.len(), conditions.len());
+}

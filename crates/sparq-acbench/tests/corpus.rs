@@ -211,9 +211,16 @@ fn the_shares_are_those_of_the_parameters() {
             )
         });
         let private = share(|audience| matches!(audience, Audience::Agent(_)));
-        // In U2 the policies of the project are enough for a private document.
-        let covered = if corpus.name == "personal" { 0.05 } else { 0.0 };
-        for (found, expected) in [(public, 0.4), (shared, 0.4), (private, covered)] {
+        let one_app = share(|audience| matches!(audience, Audience::ClientRestricted { .. }));
+        // In U2 the policies of the project are enough for a private document, and nothing
+        // is for one app only. In U1 a quarter of what is shared is.
+        let personal = f64::from(u8::from(corpus.name == "personal"));
+        for (found, expected) in [
+            (public, 0.4),
+            (shared, 0.4),
+            (private, 0.05 * personal),
+            (one_app, 0.1 * personal),
+        ] {
             assert!(
                 (found - expected).abs() < 0.04,
                 "{}: {found} for {expected}",

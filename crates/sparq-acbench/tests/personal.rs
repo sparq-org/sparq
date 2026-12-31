@@ -452,3 +452,58 @@ fn data_nquads_sorted() {
         "data_nquads must be lexicographically sorted for determinism"
     );
 }
+
+/// The container tree has two branches at each level, and says what each container holds.
+#[test]
+fn containers_hold_what_their_names_say() {
+    use sparq_acbench::{personal, GenParams};
+    let mut params = GenParams::smoke();
+    params.container_depth = 2;
+    let ds = personal::generate(&params);
+    let pod = "https://pod.example/user42/";
+    let subjects = |object: &str| -> Vec<&str> {
+        ds.data_nquads
+            .iter()
+            .filter(|line| line.contains(object))
+            .map(|line| &line[1..line.find('>').unwrap()])
+            .collect()
+    };
+    let containers = subjects("ldp#BasicContainer");
+    let expected =
+        ["", "a/", "a/a/", "a/b/", "b/", "b/a/", "b/b/"].map(|path| format!("{pod}{path}"));
+    assert_eq!(containers, expected);
+    for held in containers[1..].iter().chain(&subjects("ldp#Resource")) {
+        let name = held.trim_end_matches('/').rsplit('/').next().unwrap();
+        let parent = held.trim_end_matches('/').strip_suffix(name).unwrap();
+        let statement =
+            format!("<{parent}> <http://www.w3.org/ns/ldp#contains> <{held}> <{parent}> .");
+        let lines = ds.data_nquads.iter().filter(|line| **line == statement);
+        assert_eq!(lines.count(), 1, "{statement}");
+    }
+}
+
+/// The point query asks for a public resource, also if the first resource is private.
+#[test]
+fn the_point_query_asks_for_a_public_resource() {
+    use sparq_acbench::{personal, AudienceMix, GenParams};
+    let mut params = GenParams::smoke();
+    params.mix = AudienceMix {
+        public: 0.3,
+        private: 0.4,
+        shared: 0.3,
+    };
+    for seed in 0..20 {
+        params.seed = seed;
+        let ds = personal::generate(&params);
+        let point = ds
+            .queries
+            .iter()
+            .find(|query| query.class == QueryClass::Point)
+            .unwrap();
+        let resource = &point.solutions[0].resources[0];
+        let public = ds.intents.iter().any(|row| {
+            row.resource_uri == *resource && row.audience == sparq_acbench::Audience::Public
+        });
+        assert!(public, "seed {seed}: {resource}");
+    }
+}

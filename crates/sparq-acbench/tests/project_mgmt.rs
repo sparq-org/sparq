@@ -447,3 +447,49 @@ fn expected_decisions_consistent_with_oracle() {
         );
     }
 }
+
+/// The first project of each org is closed to everybody but the org, where a model can say so.
+#[test]
+fn only_the_first_project_is_closed_to_other_orgs() {
+    use sparq_acbench::{project_mgmt, AcModel, Audience, Decision, GenParams};
+    let ds = project_mgmt::generate(&GenParams::smoke());
+    let closed: Vec<&str> = ds
+        .intents
+        .iter()
+        .filter(|row| matches!(row.audience, Audience::AllExcept(_)))
+        .map(|row| row.resource_uri.as_str())
+        .collect();
+    let base = "https://bench.sparq.dev/pm";
+    let first = [0, 1].map(|org| format!("{base}/org/{org}/project/0/"));
+    assert_eq!(closed, first);
+
+    // The next org has subcontractors for the first one; there is nobody after the last.
+    // In ACP the refusal wins, in ODRL the permission.
+    let mut asked: Vec<_> = ds
+        .expected_decisions
+        .iter()
+        .filter(|ed| {
+            let org = |uri: &str| uri.split("/org/").nth(1).map(|rest| rest[..1].to_owned());
+            org(&ed.request.agent).is_some_and(|agent| Some(agent) != org(&ed.request.resource))
+        })
+        .map(|ed| {
+            (
+                ed.request.agent.as_str(),
+                ed.request.resource.as_str(),
+                &ed.model,
+                &ed.decision,
+            )
+        })
+        .collect();
+    asked.dedup();
+    let agent = format!("{base}/agents/org/1/agent/0");
+    let subcontractor = |model, decision| (agent.as_str(), first[0].as_str(), model, decision);
+    assert_eq!(
+        asked,
+        [
+            subcontractor(&AcModel::Wac, &Decision::Allow),
+            subcontractor(&AcModel::Acp, &Decision::Deny),
+            subcontractor(&AcModel::Odrl, &Decision::Allow),
+        ]
+    );
+}

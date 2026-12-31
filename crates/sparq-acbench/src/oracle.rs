@@ -630,6 +630,15 @@ mod tests {
     }
 
     #[test]
+    fn a_row_for_the_container_alone_reaches_nothing_inside() {
+        // It becomes `acl:accessTo` without `acl:default`, in an ACL that still governs `doc`.
+        let intents = vec![row(Audience::Public, Scope::Resource, POD)];
+        let decide = |resource| evaluate_wac(&read_req(ALICE, resource), &intents, &NO_GROUPS);
+        assert_eq!(decide(POD), Decision::Allow);
+        assert_eq!(decide("https://pod.ex/u/a/doc"), Decision::Deny);
+    }
+
+    #[test]
     fn wac_is_fail_closed_when_no_acl_document_governs_the_resource() {
         let intents = vec![row(Audience::Public, Scope::Resource, "https://pod.ex/u/a/doc")];
         // Public grant exists, but it governs a DIFFERENT resource with no ancestry link.

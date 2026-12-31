@@ -392,7 +392,15 @@ fn w2_over_share_fails() {
     let lane = W2QueryLane { checks: vec![check] };
     let outcome = lane.run_oracle();
     assert!(outcome.is_failure(), "over-share must fail: {outcome:?}");
-    assert!(outcome.mismatch().unwrap().contains("over-shared"));
+    let mismatch = outcome.mismatch().unwrap();
+    assert!(
+        mismatch.contains("1 over-shared row(s) (e.g. Some(\"<r2> <p> <o2> .\"))"),
+        "{mismatch}"
+    );
+    assert!(
+        mismatch.contains("0 missing row(s) (e.g. None)"),
+        "{mismatch}"
+    );
 }
 
 #[test]
@@ -408,7 +416,38 @@ fn w2_under_share_fails() {
     let lane = W2QueryLane { checks: vec![check] };
     let outcome = lane.run_oracle();
     assert!(outcome.is_failure());
-    assert!(outcome.mismatch().unwrap().contains("missing"));
+    let mismatch = outcome.mismatch().unwrap();
+    assert!(
+        mismatch.contains("0 over-shared row(s) (e.g. None)"),
+        "{mismatch}"
+    );
+    assert!(
+        mismatch.contains("1 missing row(s) (e.g. Some(\"<r2> <p> <o2> .\"))"),
+        "{mismatch}"
+    );
+}
+
+/// A lane that passes reports the rows of all its checks.
+#[test]
+fn w2_lane_adds_up_the_rows() {
+    let check = |rows: &[&str]| {
+        let rows: Vec<String> = rows.iter().map(ToString::to_string).collect();
+        W2QueryCheck {
+            class: QueryClass::Scan,
+            model: AcModel::Wac,
+            candidate_rows: rows.clone(),
+            authorized_rows: rows.clone(),
+            produced_rows: rows,
+        }
+    };
+    let lane = W2QueryLane {
+        checks: vec![check(&["a", "b", "c"]), check(&[]), check(&["d", "e"])],
+    };
+    let outcome = lane.run_oracle();
+    assert!(
+        matches!(outcome, RunOutcome::Passed { decisions: 5, .. }),
+        "{outcome:?}"
+    );
 }
 
 /// An aggregate is checked by its count: of the authorized rows, not of all.
@@ -605,6 +644,7 @@ fn harness_all_pass_exits_zero() {
     );
     assert_eq!(report.exit_code(), 0, "all-pass (+ skips) exits zero");
     assert_eq!(report.skipped_count(), 1);
+    assert_eq!(report.failed_count(), 0);
     assert!(!report.any_failed());
 }
 
@@ -615,4 +655,5 @@ fn harness_any_fail_exits_nonzero() {
     report.record("W3/x/WAC", RunOutcome::Failed { mismatch: "stale grant".to_string() });
     assert_eq!(report.exit_code(), 1, "any failed lane exits non-zero");
     assert_eq!(report.failed_count(), 1);
+    assert_eq!(report.skipped_count(), 0);
 }

@@ -678,3 +678,37 @@ pub fn generate(params: &GenParams) -> FinancialDataset {
         queries,
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn windows_and_purposes_differ_between_accounts() {
+        let years = |index| {
+            let (start, end) = temporal_window(index);
+            assert!(start.ends_with("-01-01T00:00:00Z") && end.ends_with("-01-01T00:00:00Z"));
+            [&start[..4], &end[..4]].map(|year| year.parse::<u32>().unwrap())
+        };
+        // Four accounts share a window of two years, and after ten windows it starts again.
+        assert_eq!(
+            [0, 3, 4, 39, 40].map(years),
+            [
+                [2020, 2022],
+                [2020, 2022],
+                [2021, 2023],
+                [2029, 2031],
+                [2020, 2022]
+            ]
+        );
+        assert_eq!(
+            [0, 1, 2, 3].map(purpose_for),
+            [
+                PURPOSE_REPORTING,
+                PURPOSE_AUDIT,
+                PURPOSE_RISK,
+                PURPOSE_REPORTING
+            ]
+        );
+    }
+}

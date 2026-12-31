@@ -666,23 +666,3 @@ pub fn acp_expressibility(row: &IntentRow, groups: &GroupMemberships) -> Express
 pub fn odrl_expressibility(row: &IntentRow) -> Expressibility {
     compile_odrl(row).expressibility
 }
-
-// ── Smoke-test helper ────────────────────────────────────────────────────────────────
-
-/// Smoke-test helper: generate U1 at `GenParams::smoke()` and return the first
-/// `n` expected decisions (WAC model).
-///
-/// # Panics
-/// Panics if `GenParams::smoke()` validation fails (it should not).
-#[doc(hidden)]
-#[must_use]
-pub fn smoke_decisions(n: usize) -> Vec<(Request, Decision)> {
-    let params = GenParams::smoke();
-    let ds = generate(&params);
-    ds.expected_decisions
-        .iter()
-        .filter(|ed| ed.model == AcModel::Wac)
-        .take(n)
-        .map(|ed| (ed.request.clone(), ed.decision.clone()))
-        .collect()
-}

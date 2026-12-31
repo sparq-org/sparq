@@ -473,3 +473,140 @@ fn generate_u3_acp_policy_empty_for_constraint_intents() {
         }
     }
 }
+
+const BASE: &str = "https://bench.sparq.dev/financial/";
+
+/// A client reads their own container, and not that of the next client.
+#[test]
+fn generate_u3_clients_are_kept_apart() {
+    use sparq_acbench::financial;
+    let mut params = GenParams::smoke();
+    params.sf = 3;
+    let ds = financial::generate(&params);
+    for model in [AcModel::Wac, AcModel::Acp, AcModel::Odrl] {
+        for client in 0..4 {
+            let mut decisions: Vec<(&str, &Decision)> = ds
+                .expected_decisions
+                .iter()
+                .filter(|ed| {
+                    ed.model == model && ed.request.agent == format!("{BASE}agent/client/{client}")
+                })
+                .map(|ed| (ed.request.resource.as_str(), &ed.decision))
+                .collect();
+            decisions.sort_by_key(|(resource, _)| *resource);
+            let own = format!("{BASE}client/{client}/");
+            let next = format!("{BASE}client/{}/", client + 1);
+            let mut expected = vec![(own.as_str(), &Decision::Allow)];
+            if client < 3 {
+                expected.push((next.as_str(), &Decision::Deny));
+            }
+            assert_eq!(decisions, expected, "{model:?}");
+        }
+    }
+}
+
+/// Each advisory document has one advisor, who may write it at any time.
+#[test]
+fn generate_u3_advisory_documents_belong_to_their_advisor() {
+    use sparq_acbench::{financial, AccessMode, Audience};
+    for (sf, documents) in [(1, 1), (2, 2), (5, 3)] {
+        let mut params = GenParams::smoke();
+        params.sf = sf;
+        params.constraint_complexity = ConstraintComplexity::Temporal;
+        let ds = financial::generate(&params);
+        let reports = ds
+            .data_nquads
+            .iter()
+            .filter(|line| line.contains("schema.org/Report"));
+        assert_eq!(reports.count(), documents);
+        let groups = ds.group_memberships.len();
+        assert_eq!(groups, documents, "as many advisors as documents");
+        let rows: Vec<_> = ds
+            .intents
+            .iter()
+            .filter(|row| row.resource_uri.contains("/advisory/"))
+            .collect();
+        assert_eq!(rows.len(), 2 * documents);
+        for (document, rows) in rows.chunks(2).enumerate() {
+            for row in rows {
+                assert_eq!(row.resource_uri, format!("{BASE}advisory/{document}"));
+                let advisor = format!("{BASE}agent/advisor/{document}");
+                assert_eq!(row.audience, Audience::Agent(advisor));
+            }
+            assert_eq!(rows[0].mode, AccessMode::read_only());
+            assert!(matches!(rows[0].condition, Condition::Temporal { .. }));
+            assert!(rows[1].mode.write && !rows[1].mode.read);
+            assert_eq!(rows[1].condition, Condition::None);
+        }
+    }
+}
+
+/// What the regulator and the other advisors have to meet, at each level.
+#[test]
+fn generate_u3_conditions_of_regulators_and_other_advisors() {
+    use sparq_acbench::{financial, Audience};
+    fn describe(condition: &Condition) -> String {
+        match condition {
+            Condition::None => "none".into(),
+            Condition::Temporal { start, end } => format!("{} to {}", &start[..4], &end[..4]),
+            Condition::Purpose(purpose) => purpose.rsplit(['/', '#']).next().unwrap().to_owned(),
+            Condition::Count(n) => n.to_string(),
+            Condition::And(a, b) => format!("{} for {}", describe(a), describe(b)),
+        }
+    }
+    let conditions = |complexity, suffix: &str, agent: &str| -> Vec<String> {
+        let mut params = GenParams::smoke();
+        params.sf = 4;
+        params.policies_per_resource = 4;
+        params.constraint_complexity = complexity;
+        let ds = financial::generate(&params);
+        // The last client, whose advisor isn't the first one.
+        let resource = format!("{BASE}client/4/account/0{suffix}");
+        ds.intents
+            .iter()
+            .filter(|row| row.resource_uri == resource)
+            .filter_map(|row| match &row.audience {
+                Audience::Agent(a) if a.contains(agent) => Some((a, &row.condition)),
+                _ => None,
+            })
+            .map(|(agent, condition)| {
+                let agent = agent.rsplit('/').next().unwrap();
+                format!("{agent}: {}", describe(condition))
+            })
+            .collect()
+    };
+    let regulator = |complexity: ConstraintComplexity| {
+        [0, 1, 2].map(|txn| {
+            conditions(complexity.clone(), &format!("/txn/{txn}"), "/regulator/").concat()
+        })
+    };
+    assert_eq!(regulator(ConstraintComplexity::None), ["0: none"; 3]);
+    assert_eq!(
+        regulator(ConstraintComplexity::Temporal),
+        ["0: 2019 to 2026", "0: 2020 to 2027", "0: 2021 to 2028"]
+    );
+    assert_eq!(
+        regulator(ConstraintComplexity::PurposeOrCount),
+        ["0: 5", "0: 6", "0: 7"]
+    );
+    assert_eq!(
+        regulator(ConstraintComplexity::Compound),
+        [
+            "0: 2019 to 2026 for reporting",
+            "0: 2020 to 2027 for reporting",
+            "0: 2021 to 2028 for reporting"
+        ]
+    );
+
+    let advisors = |complexity| conditions(complexity, "", "/advisor/");
+    assert_eq!(
+        advisors(ConstraintComplexity::None),
+        ["2: none", "3: none", "4: none"]
+    );
+    let purposes = advisors(ConstraintComplexity::Temporal);
+    assert_eq!(purposes.len(), 3);
+    assert!(
+        purposes.iter().all(|purpose| !purpose.contains("none")),
+        "{purposes:?}"
+    );
+}

@@ -364,13 +364,71 @@ fn generate_u4_datasets_are_public_or_under_a_lasting_embargo() {
                 })
                 .collect();
             assert_eq!(ends.len(), usize::from(!public), "{dataset}");
+            // It lasts for whole days.
             assert!(
-                ends.iter().all(|end| *end > BENCH_EVAL_INSTANT),
-                "{dataset}"
+                ends.iter()
+                    .all(|end| *end > BENCH_EVAL_INSTANT && end.ends_with("T00:00:00Z")),
+                "{dataset}: {ends:?}"
             );
             embargoes += ends.len();
         }
         assert!(embargoes > 0, "seed {seed}");
         assert_eq!(ds.embargo_flips.len(), embargoes, "seed {seed}");
+    }
+}
+
+/// One institution and one instrument more for each step of the scale factor.
+#[test]
+fn generate_u4_institutions_and_instruments_grow_with_the_scale_factor() {
+    use sparq_acbench::{consortium, GenParams};
+    for (sf, count) in [(1, 3), (3, 5)] {
+        let mut params = GenParams::smoke();
+        params.sf = sf;
+        let ds = consortium::generate(&params);
+        assert_eq!(ds.group_memberships.len(), count, "institutions at {sf}");
+        for (kind, expected) in [("instruments/inst", count), ("/datasets/ds", 4 * count)] {
+            let resources: std::collections::BTreeSet<&str> = ds
+                .intents
+                .iter()
+                .map(|row| row.resource_uri.as_str())
+                .filter(|uri| uri.contains(kind))
+                .collect();
+            assert_eq!(resources.len(), expected, "{kind} at {sf}");
+        }
+    }
+}
+
+/// The end of an embargo opens the dataset to a stranger in each model. A member could read
+/// it before where the model can't express the embargo and leaves the group's grant out.
+#[test]
+fn generate_u4_embargo_flips_change_what_they_should() {
+    use sparq_acbench::{consortium, AcModel, Decision, GenParams};
+    let mut params = GenParams::smoke();
+    params.sf = 3;
+    let ds = consortium::generate(&params);
+    assert!(ds.embargo_flips.len() > 1);
+    for flip in &ds.embargo_flips {
+        let deltas: Vec<(&str, &AcModel, &Decision)> = flip
+            .expected_deltas
+            .iter()
+            .map(|ed| {
+                (
+                    ed.request.agent.rsplit('/').next().unwrap(),
+                    &ed.model,
+                    &ed.decision,
+                )
+            })
+            .collect();
+        let dataset = &flip.expected_deltas[0].request.resource;
+        let institution = dataset.split('/').nth(3).unwrap();
+        let member = format!("{institution}-m0");
+        let expected = [
+            ("stranger", &AcModel::Wac, &Decision::Allow),
+            ("stranger", &AcModel::Acp, &Decision::Allow),
+            ("stranger", &AcModel::Odrl, &Decision::Allow),
+            (member.as_str(), &AcModel::Wac, &Decision::Allow),
+            (member.as_str(), &AcModel::Acp, &Decision::Allow),
+        ];
+        assert_eq!(deltas, expected, "{dataset}");
     }
 }
