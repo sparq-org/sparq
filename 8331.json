@@ -1,0 +1,14 @@
+{
+ "pr": 8331,
+ "sha": "3e96281277bd993103e8bcbdf82b89c1a0892eb2",
+ "title": "fix(lws): read Link, Slug and Content-Type of a new resource as the client meant them",
+ "message": "",
+ "thread": "cmsg_01SxfworQBfyevnJT75QXMSGNHYNnUxLEctS3Hgm5rL7by",
+ "joined": "2026-12-31T04:04:02.099797+00:00",
+ "hold_from": "2026-12-31T04:04:02.099797+00:00",
+ "reruns": 0,
+ "built_with": "",
+ "fixes_main": "",
+ "note": "",
+ "side_check_ok": ""
+}
