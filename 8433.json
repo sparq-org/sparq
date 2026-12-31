@@ -5,10 +5,19 @@
  "message": "Only an open version PR can make the merge queue stand back. A build that main\novertook was dropped, so a busy main could keep a due release from starting.\nOpen the first PR for a version anyway. It is refreshed before it can land.\n\nClaude-Session: https://claude.ai/code/session_01KLrUev7ok1QbZPZcCGpotc\n",
  "thread": "",
  "joined": "2026-12-31T18:36:57.057517+00:00",
- "hold_from": "2026-12-31T18:36:57.057517+00:00",
- "reruns": 0,
+ "hold_from": "2026-12-31T18:31:17.180511+00:00",
+ "reruns": 1,
  "built_with": "",
  "fixes_main": "",
- "note": "",
- "side_check_ok": ""
+ "note": "main changed scripts/release_train.py scripts/tests/test_release_train.py since the green run, so ci-fast and docs-quality were started again.",
+ "side_check_ok": "",
+ "requested": [
+  53018243938,
+  1
+ ],
+ "requested_docs": [
+  53018243951,
+  1
+ ],
+ "state": "waiting"
 }
