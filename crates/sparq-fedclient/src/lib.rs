@@ -181,6 +181,11 @@ pub use source::HttpTransport;
 #[cfg(all(feature = "fedclient", not(target_arch = "wasm32")))]
 pub use source::HttpFragmentTransport;
 
+#[cfg(all(feature = "fedclient", not(target_arch = "wasm32")))]
+pub mod signed;
+#[cfg(all(feature = "fedclient", not(target_arch = "wasm32")))]
+pub use signed::{SignedHttp, Storage, UNION_DEFAULT_GRAPH};
+
 /// brTPF binding-block **transport encodings** (bead `sq-6ihg`, follow-up to the server's
 /// `sq-dxhb`): a COMPACT, self-describing BINARY mapping wire ([`wire::encode_bindings`] /
 /// [`wire::decode_bindings`]) alongside the line-oriented TEXT wire the server already parses

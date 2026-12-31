@@ -216,7 +216,7 @@ R  rdfs:label          "cax-sco" .          # rdfs9 / prp-trp / n3-rule-0 / …
 F  prov:wasGeneratedBy R .
 R  prov:used           Pᵢ .                  # one per premise
 F  prov:wasDerivedFrom Pᵢ .
-R  prov:generatedAtTime "…Z"^^xsd:dateTime . # iff ProvProofConfig.clock is set
+F  prov:generatedAtTime "…Z"^^xsd:dateTime . # iff ProvProofConfig.clock is set
 R  prov:wasAssociatedWith <agent> .          # iff ProvProofConfig.agent is set
 ```
 

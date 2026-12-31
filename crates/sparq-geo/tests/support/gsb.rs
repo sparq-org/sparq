@@ -222,6 +222,24 @@ pub(crate) struct ResultSet {
     rows: Vec<BTreeMap<String, Binding>>,
 }
 
+impl ResultSet {
+    fn normalized(mut self) -> Self {
+        for binding in self.rows.iter_mut().flat_map(BTreeMap::values_mut) {
+            *binding = binding.clone().normalized();
+        }
+        self
+    }
+
+    /// The value and datatype of each literal, in row order.
+    #[allow(dead_code)] // The `gsb_compliance` example compares whole result sets only.
+    pub(crate) fn literals(&self) -> Vec<(&str, &str)> {
+        let bindings = self.rows.iter().flat_map(BTreeMap::values);
+        bindings
+            .filter_map(|b| Some((b.value.as_str(), b.datatype.as_deref()?)))
+            .collect()
+    }
+}
+
 fn term_binding(t: &Term) -> Binding {
     match t {
         Term::NamedNode(n) => Binding {
@@ -263,7 +281,7 @@ fn from_query_result(r: &sparq_engine::QueryResult) -> ResultSet {
             let mut m = BTreeMap::new();
             for (i, cell) in row.iter().enumerate() {
                 if let (Some(name), Some(t)) = (vars.get(i), cell.as_ref()) {
-                    m.insert(name.clone(), term_binding(t).normalized());
+                    m.insert(name.clone(), term_binding(t));
                 }
             }
             m
@@ -272,8 +290,13 @@ fn from_query_result(r: &sparq_engine::QueryResult) -> ResultSet {
     ResultSet { vars, rows }
 }
 
-/// Parses a SPARQL Results XML (`.srx`) answer file.
+#[cfg(test)]
 fn parse_srx(xml: &str) -> Result<ResultSet, String> {
+    read_srx(xml).map(ResultSet::normalized)
+}
+
+/// Parses a SPARQL Results XML (`.srx`) answer file.
+fn read_srx(xml: &str) -> Result<ResultSet, String> {
     let input = xml.replace("\r\n", "\n").replace('\r', "\n");
     let mut reader = Reader::from_str(&input);
     reader.config_mut().expand_empty_elements = true;
@@ -368,7 +391,7 @@ fn parse_srx(xml: &str) -> Result<ResultSet, String> {
                     }
                     b"binding" => {
                         if let (Some(n), Some(b)) = (binding_name.take(), term.take()) {
-                            row.insert(n, b.normalized());
+                            row.insert(n, b);
                         }
                     }
                     b"result" => rows.push(std::mem::take(&mut row)),
@@ -412,6 +435,12 @@ pub(crate) fn load_dataset(dir: &Path, rdfs: bool) -> Graph {
 /// where a `geo:sfWithin` triple matches only ASSERTED triples. `GSB_REWRITE=0`
 /// picks the latter so the rewrite's net effect on the score is measurable.
 pub(crate) fn run_query(graph: &Graph, sparql: &str, rewrite: bool) -> Result<ResultSet, String> {
+    raw_query(graph, sparql, rewrite).map(ResultSet::normalized)
+}
+
+/// [`run_query`] with the literals as they are. The benchmark's normalisation takes the
+/// space between two WKT coordinates away, so its results can't be read as geometries.
+pub(crate) fn raw_query(graph: &Graph, sparql: &str, rewrite: bool) -> Result<ResultSet, String> {
     let registry = sparq_geo::geof_registry();
     let result = sparq_engine::with_functions(&registry, || {
         if rewrite {
@@ -425,9 +454,15 @@ pub(crate) fn run_query(graph: &Graph, sparql: &str, rewrite: bool) -> Result<Re
 
 /// The expected answer plus every `-alternative-N.srx` the benchmark accepts.
 pub(crate) fn expected_answers(dir: &Path, id: &str) -> Result<Vec<ResultSet>, String> {
+    let answers = raw_answers(dir, id)?;
+    Ok(answers.into_iter().map(ResultSet::normalized).collect())
+}
+
+/// [`expected_answers`] with the literals as they are.
+pub(crate) fn raw_answers(dir: &Path, id: &str) -> Result<Vec<ResultSet>, String> {
     let parse = |path: &Path| {
         let text = fs::read_to_string(path).map_err(|e| format!("{}: {}", path.display(), e))?;
-        parse_srx(&text).map_err(|e| format!("{}: {}", path.display(), e))
+        read_srx(&text).map_err(|e| format!("{}: {}", path.display(), e))
     };
     let mut out = vec![parse(&dir.join(format!("gsb_answers/{}.srx", id)))?];
     // GSBSeqTaskGenerator stops at the first absent numbered alternative.

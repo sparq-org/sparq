@@ -150,7 +150,8 @@ sparq_introspect::characteristic_set_ids(graph: &Graph) -> Vec<CsIdSet>
 //   CsIdSet { predicates: Box<[Id]>, subjects: u64, predicate_triples: Box<[u64]> }
 
 // One-call faceted browsing counts. Candidate subjects match the optional class
-// and every `(predicate IRI, object N-Triples term)` constraint. Results are ordered
+// and every constraint. Supply a predicate IRI and a single N-Triples object term.
+// A full statement or a trailing comment gives no matches. Results are ordered
 // by count descending then value ascending; `top_k` bounds each distribution.
 sparq_introspect::facets(graph: &Graph, request: &FacetRequest) -> FacetResponse
 // FacetResponse { candidates, types, predicates, values }
@@ -442,7 +443,8 @@ subset), so it re-parses with either parser:
 let void_nt = Introspection::build(&graph).to_void("http://ex.org/dataset");
 // void:Dataset with void:triples / void:entities / void:distinctSubjects /
 // void:classes / void:properties, plus one classPartition per class and one
-// propertyPartition per predicate. NOTE: void:distinctObjects is NOT emitted.
+// propertyPartition per predicate (void:triples, void:distinctSubjects,
+// void:distinctObjects). The dataset itself has no void:distinctObjects.
 ```
 
 **4b. Bootstrap SHACL shapes from the effective schema.** Each characteristic set becomes
@@ -575,9 +577,17 @@ output (the silent-rewrite canary); echo IRI + score + runner-up + confidence + 
 `TerseError::Unresolved` with candidates — loud-fail beats silent-wrong, never auto-accept
 the uncertain); **lexical-first, vector-fallback** (the `sparq-nlq` lexical linker is
 primary; the staleness-guarded `sparq-vectors` search is the fuzzy fallback); and a
-**mandatory staleness guard** (a store built against a different graph generation is a hard
-`TerseError::StaleStore`). It reuses, not reinvents: `sparq-nlq::link::EntityLinker`
-(lexical) + `VectorStore::check_graph` + `ann::nearest_exact` (vector).
+**mandatory staleness guard**. A graph fingerprint mismatch returns `TerseError::StaleStore`.
+The check cannot detect reassigned term ids. Use the exact persisted graph the store was built
+from and rebuild the store after writes, imports or restores. The resolver uses
+`sparq-nlq::link::LabelIndex` for labels and `VectorStore::check_graph` and `ann::nearest_exact`
+for vector lookup.
+
+Two entities with the same label, or with the same phrase in their labels, are ambiguous: the
+error names both. For many queries over one graph keep a `ResolveIndex` (the labels, the store and
+the result of its check) and make each context with `ResolveCtx::with_index`. `phrases(src)` lists
+the phrases of a query, for example to embed them first. `sparq-server` and `sparq-cli` resolve
+phrases with the feature `terse-vectors` (see the `http-server` and `cli` skills).
 
 **Adoption verdict (MEASURED, non-sycophantic — bead `sq-bzign`, the adoption gate, PR #1174).**
 A pre-registered, falsifiable query-authoring A/B over the real PKG (30 frozen stratified tasks,
@@ -711,10 +721,11 @@ in `bench/compose/RESULTS.md` and `bench/compose/k4/` (work-box, NON-CANONICAL).
   `#[cfg(feature = "live")]` **and** `#[ignore]`'d — it is never in the gate, so the
   scored numbers in CI come only from scripted/recorded completions. Treat them as a
   harness/mechanism check, not a model-quality benchmark.
-- **Summary hints are hints.** In `to_text_summary`, per-class counts/coverage are
-  exact, but the trailing `→ range, e.g. sample` come from the predicate's *global*
-  profile. `schema_summary_for` is struct-level scoping (filters already-mined
-  profiles by IRI) — it does NOT re-scan, so it won't chase a seed entity's instances.
+- **Schema summaries** use global range hints and prefer class-specific examples.
+  Sample labels are distinct after escaping and truncation. Join hints count IRI
+  objects only. Both summaries stop at the first line that does not fit.
+  `schema_summary_for` filters existing profiles by IRI. A seed matching both a
+  class and a predicate counts once and shows both profiles.
 - **Cost.** Introspection is `O(|G| + |dict|)` (sorted scans, no GROUP BY). LLM-excluded
   `ask` latency is the engine's query time — the LLM round trip typically dominates wall clock.
 - **Graph scoping (sq-quuu).** `Introspection::build(&graph)` describes the **store of

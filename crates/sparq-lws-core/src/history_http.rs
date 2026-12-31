@@ -540,10 +540,9 @@ impl<S: Store> Context for Solid<'_, S> {
     /// the document, not what the document said before.
     #[cfg(all(feature = "odrl-authz", not(target_arch = "wasm32")))]
     fn barred(&self, original: &str) -> bool {
-        let gate = self.state.odrl_gate.as_deref();
         let read = crate::authz::AccessMode::Read;
         let web_id = self.token.web_id.as_deref();
-        !crate::authz::odrl::compose(gate, original, web_id, read, true)
+        !self.state.compose_odrl(original, web_id, read, true)
     }
     async fn move_to_trash(&self, path: &str, headers: &HeaderMap) -> ServerResult<Response> {
         crate::ldp::handler::delete_resource(
@@ -561,7 +560,7 @@ impl<S: Store> Context for Solid<'_, S> {
         if entry.member.ends_with('/') {
             return Ok(false);
         }
-        Ok(self
+        let controls = match self
             .state
             .authorize_iri(
                 &format!("{}/", self.base()),
@@ -570,8 +569,21 @@ impl<S: Store> Context for Solid<'_, S> {
                 self.origin,
             )
             .await
-            .is_ok()
-            || (entry.fields.deleter_could_read
+        {
+            Ok(()) => true,
+            // Undecided for now is no denial.
+            Err(e @ ServerError::AuthorizationUnavailable(_)) => return Err(e),
+            Err(_) => false,
+        };
+        // What a deleter could read depended on the client under ACP, and the entry records the
+        // WebID alone.
+        let deleters = matches!(
+            self.state.access_control(),
+            crate::authz::AccessControl::Wac
+        );
+        Ok(controls
+            || (deleters
+                && entry.fields.deleter_could_read
                 && self.token.web_id.is_some()
                 && entry.fields.deleted_by == self.token.web_id
                 && !self.barred(&entry.fields.original)))

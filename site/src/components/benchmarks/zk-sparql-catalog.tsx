@@ -1,4 +1,4 @@
-// [OPUS-4.8] sq-1s2.1.3 — the comprehensive SPARQL → ZK gate-cost catalog on the in-site
+// sq-1s2.1.3 — the comprehensive SPARQL → ZK gate-cost catalog on the in-site
 // /benchmarks/zk page. Renders the canonical catalog (src/data/zk-sparql-catalog.generated
 // .json, synced from bench/zk-compose/sparql_feature_catalog.json) as a coverage table
 // grouped by SPARQL-1.1 feature area: query shape → ZK circuit member(s) → circuit_size
@@ -8,20 +8,20 @@
 // HONESTY (load-bearing):
 //   - Gate counts are DETERMINISTIC circuit-SIZE metrics (`bb gates -s ultra_honk`), NOT
 //     performance/throughput. The header + each tooltip frame them as such.
-//   - High-gate rows are flagged in TWO honest categories: HIGH_GATE_blake3_binding (the
-//     value-hook reduction TARGET) vs HIGH_GATE_lattice (large scan/join lattice corners —
+//   - High-gate rows are flagged in TWO honest categories: HIGH_GATE_blake3_binding (what
+//     the value lane makes smaller) vs HIGH_GATE_lattice (large scan/join lattice corners —
 //     big for a different reason). They are visually distinct.
+//   - BOUNDED_DEPTH_EXISTENCE_ONLY rows (`p+`, `p*`) have a circuit and a gate count, but
+//     the circuit proves less than the SPARQL feature. The chip and the legend say what.
 //   - "NO ZK CIRCUIT YET (gap)" rows are greyed and labelled "not yet ZK-provable"; they
 //     carry no gate number (never fabricated).
-//   - The value-hook before→after (17,416 → ~3,200) is a PROJECTION, surfaced from the
-//     catalog's own self-labelled `projected_after` ESTIMATE string and rendered as
-//     projected-pending-audit (bb gates re-measurement + external audit, CR-G8 / sq-qhy4),
-//     NEVER as an achieved result.
+//   - The value lane's sizes are measured where its circuit exists. A row without one shows
+//     the catalog's own self-labelled `projected_after` ESTIMATE, NEVER as a result.
 //
 // PRIVACY-CLAIMS GATE (sq-qhy4): the v1 composition verifier is NOT externally audited and
 // is research-grade only — a passing proof is not a soundness or privacy guarantee. The
 // banner surfaces that caveat verbatim. (This file is scanned by check-privacy-claims.sh.)
-import { CircleAlert, FlaskConical, Layers, ShieldQuestion } from "lucide-react";
+import { CircleAlert, FlaskConical, Layers, Ruler, ShieldQuestion } from "lucide-react";
 
 import { Badge } from "@/components/ui/badge";
 import {
@@ -30,7 +30,7 @@ import {
   ZK_SPARQL_GATE_TOOL,
   ZK_SPARQL_BB_VERSION,
   ZK_SPARQL_NARGO_VERSION,
-  blake3ReductionProjection,
+  ZK_TOKEN_BOUND_FILTERS,
   type CatalogEntry,
   type CatalogStatus,
 } from "@/data/zk-sparql-catalog";
@@ -91,10 +91,10 @@ function GateFlag({ entry }: { entry: CatalogEntry }) {
       <Badge
         variant="warning"
         className="gap-1 font-normal"
-        title="High gate count driven by the blake3 token-binding — the value-hook reduction TARGET (projection only, pending bb-gates re-measurement + external audit)."
+        title="High gate count driven by the blake3 token-binding. The value lane compares the committed number instead."
       >
         <FlaskConical aria-hidden />
-        blake3-binding · reduction target
+        blake3-binding
       </Badge>
     );
   if (entry.flag === "HIGH_GATE_lattice")
@@ -102,16 +102,27 @@ function GateFlag({ entry }: { entry: CatalogEntry }) {
       <Badge
         variant="muted"
         className="gap-1 font-normal"
-        title="High gate count at a scan/join (k,n,r)/(na,nb) lattice corner — large for a different reason than blake3-binding; not a value-hook target."
+        title="High gate count at a scan/join (k,n,r)/(na,nb) lattice corner — large for a different reason than blake3-binding; the value lane does not change it."
       >
         <Layers aria-hidden />
         scan/join lattice corner
       </Badge>
     );
+  if (entry.flag === "BOUNDED_DEPTH_EXISTENCE_ONLY")
+    return (
+      <Badge
+        variant="warning"
+        className="gap-1 font-normal"
+        title="The circuit proves that a path up to a fixed length exists. It proves nothing about longer paths, or that all paths were found."
+      >
+        <Ruler aria-hidden />
+        bounded depth · existence only
+      </Badge>
+    );
   return null;
 }
 
-/** A gate count, or an honest em-dash for partial/gap rows (never a fabricated number). */
+/** A gate count, or an honest em-dash for a row without a circuit (never a fabricated number). */
 function gates(n: number | null): string {
   return n == null ? "—" : n.toLocaleString();
 }
@@ -161,6 +172,14 @@ function CatalogRow({ entry }: { entry: CatalogEntry }) {
                 )}
               </li>
             ))}
+            {entry.valueLaneMember && entry.valueLaneCircuitSize != null && (
+              <li className="font-mono text-[11.5px]">
+                {entry.valueLaneMember}
+                <span className="ml-1.5 tabular-nums text-muted-foreground">
+                  {entry.valueLaneCircuitSize.toLocaleString()} · value lane
+                </span>
+              </li>
+            )}
           </ul>
         )}
       </td>
@@ -184,7 +203,6 @@ function CatalogRow({ entry }: { entry: CatalogEntry }) {
 }
 
 export function ZkSparqlCatalog() {
-  const proj = blake3ReductionProjection();
   // Group the catalog rows in a stable feature-area order; preserve catalog order within.
   const grouped = GROUP_ORDER.map((g) => ({
     group: g,
@@ -240,21 +258,30 @@ export function ZkSparqlCatalog() {
         </p>
       </div>
 
-      {/* Legend for the two high-gate categories + the gap state. */}
-      <div className="grid gap-2 text-xs sm:grid-cols-3">
+      {/* Legend for the two high-gate categories, the bounded rows and the gap state. */}
+      <div className="grid gap-2 text-xs sm:grid-cols-2">
         <div className="flex items-start gap-2 rounded-lg border bg-card p-2.5">
           <FlaskConical className="mt-0.5 size-3.5 shrink-0 text-[var(--warning)]" aria-hidden />
           <span className="text-muted-foreground">
             <strong className="text-foreground">blake3-binding</strong> — the numeric-FILTER
-            family. High because of the blake3 token-binding; the value-hook{" "}
-            <strong>reduction target</strong>.
+            family. High because the circuit hashes the literal&rsquo;s text. The value lane
+            below needs fewer gates.
           </span>
         </div>
         <div className="flex items-start gap-2 rounded-lg border bg-card p-2.5">
           <Layers className="mt-0.5 size-3.5 shrink-0 text-muted-foreground" aria-hidden />
           <span className="text-muted-foreground">
             <strong className="text-foreground">scan/join lattice corner</strong> — big for
-            a different reason (the (k,n,r)/(na,nb) lattice), not a value-hook target.
+            a different reason (the (k,n,r)/(na,nb) lattice). The value lane does not change
+            it.
+          </span>
+        </div>
+        <div className="flex items-start gap-2 rounded-lg border bg-card p-2.5">
+          <Ruler className="mt-0.5 size-3.5 shrink-0 text-[var(--warning)]" aria-hidden />
+          <span className="text-muted-foreground">
+            <strong className="text-foreground">bounded depth</strong> — the circuit proves
+            that a path up to a fixed length exists. It proves <strong>nothing</strong> about
+            longer paths, or that all paths were found.
           </span>
         </div>
         <div className="flex items-start gap-2 rounded-lg border bg-card p-2.5">
@@ -301,59 +328,59 @@ export function ZkSparqlCatalog() {
         </table>
       </div>
 
-      {/* The value-hook PROJECTION — explicitly projected, never achieved. */}
-      {proj && (
-        <div className="rounded-lg border border-dashed bg-muted/20 p-4 text-sm">
-          <p className="mb-1.5 flex items-center gap-2 font-medium">
-            <FlaskConical className="size-4 text-[var(--warning)]" aria-hidden />
-            Value-hook reduction target (projection — not yet measured)
-          </p>
-          <p className="measure text-muted-foreground">
-            The numeric-FILTER family currently measures{" "}
-            <span className="font-mono tabular-nums text-foreground">
-              {proj.measuredCeiling.toLocaleString()}
-            </span>{" "}
-            gates (driven by the blake3 token-binding, gate-identical across digit count).
-            The field-native value-hook encoding is a <strong>projected</strong> reduction
-            {proj.projectedGates && (
-              <>
-                {" "}
-                to{" "}
-                <span className="font-mono text-foreground">
-                  ~{proj.projectedGates}
-                </span>
-              </>
-            )}{" "}
-            gates — an{" "}
-            <strong className="text-foreground">
-              estimate that must be re-measured with{" "}
-              <code className="font-mono">bb gates</code>
-            </strong>
-            ; it is <strong>not</strong> an achieved result, and lands only after the
-            external audit (CR-G8 / sq-qhy4).
-            {proj.floorMember && proj.floorCircuitSize != null && (
-              <>
-                {" "}
-                For context, the raw-compare floor member{" "}
-                <code className="font-mono text-foreground">{proj.floorMember}</code>{" "}
-                (no token-binding) measures{" "}
-                <span className="font-mono tabular-nums text-foreground">
-                  {proj.floorCircuitSize.toLocaleString()}
-                </span>{" "}
-                gates — a measured lower bound on the achievable size.
-              </>
-            )}
-          </p>
-          <p className="mt-1.5 text-[11px] text-muted-foreground">
-            Projection string from the canonical catalog:{" "}
-            <span className="italic">&ldquo;{proj.projectedRaw}&rdquo;</span>
-          </p>
-        </div>
-      )}
+      {/* The value lane: measured where its circuit exists, an estimate elsewhere. */}
+      <div className="rounded-lg border border-dashed bg-muted/20 p-4 text-sm">
+        <p className="mb-1.5 flex items-center gap-2 font-medium">
+          <FlaskConical className="size-4 text-[var(--warning)]" aria-hidden />
+          Numeric FILTERs on the value lane
+        </p>
+        <p className="measure text-muted-foreground">
+          The circuits marked <em>blake3-binding</em> hash the literal&rsquo;s text to tie it to
+          the commitment. The value lane compares a number that was committed next to the text.
+          It needs the opt-in <code className="font-mono">dual-leaf</code> commitment method, and
+          it trusts the issuer that number and text agree. It has not been externally audited
+          (CR-G8 / sq-qhy4).
+        </p>
+        <ul className="mt-2 space-y-1 text-muted-foreground">
+          {ZK_TOKEN_BOUND_FILTERS.map((e) => (
+            <li key={e.id}>
+              <span className="text-foreground">{e.feature}</span>:{" "}
+              <span className="font-mono tabular-nums">{gates(e.circuitSize)}</span> gates.{" "}
+              {e.valueLaneCircuitSize != null ? (
+                <>
+                  Value lane:{" "}
+                  <span className="font-mono tabular-nums text-foreground">
+                    {gates(e.valueLaneCircuitSize)}
+                  </span>
+                  , measured.
+                </>
+              ) : (
+                <>
+                  No value-lane circuit yet.
+                  {e.projectedAfter && (
+                    <>
+                      {" "}
+                      The catalog says: <span className="italic">{e.projectedAfter}</span>.
+                    </>
+                  )}
+                </>
+              )}
+              {e.floorMember && e.floorCircuitSize != null && (
+                <>
+                  {" "}
+                  The comparison alone (
+                  <code className="font-mono">{e.floorMember}</code>, without any binding) has{" "}
+                  <span className="font-mono tabular-nums">{gates(e.floorCircuitSize)}</span>.
+                </>
+              )}
+            </li>
+          ))}
+        </ul>
+      </div>
 
       <p className="text-xs text-muted-foreground">
         Source: <code className="font-mono">bench/zk-compose/sparql_feature_catalog.json</code>{" "}
-        (regenerated by <code className="font-mono">scripts/sparql_catalog.py</code>; every
+        (built by <code className="font-mono">scripts/sparql_catalog.py</code>; every
         covered <code className="font-mono">circuit_size</code> is joined from
         <code className="font-mono"> gate_count_snapshot.json</code> and regression-gated,
         so it cannot drift).

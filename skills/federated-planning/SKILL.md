@@ -434,7 +434,8 @@ since:
   module (the SERVICE transport the engine's `service` feature pulls in). `Select::parse`
   extracts filters. Apply any remaining filters returned by `Select::residual`.
 - The [execution reference](references/execution.md) covers streaming joins,
-  multi-source fan-out, TPF and brTPF transports, the wire codec and adaptive plans.
+  multi-source fan-out, credentials for private sources (`SignedHttp`), TPF and brTPF
+  transports, the wire codec and adaptive plans.
 
 **Test-quality note — the mutation ratchet is measured features-ON (`sq-3dyje.6`).** The whole
 `sparq-fedclient` surface (and every test file) is `#[cfg(feature = "fedclient")]`-gated, so
@@ -473,8 +474,10 @@ equivalents are noted, not asserted on — a test that "kills" an equivalent mut
 
 `crates/sparq-fedplan-wasm` compiles `select_sources` + `plan_bgp` to a separate WebAssembly
 bundle with one stateless call, `FederationPlanner.explain(requestJson)`. It takes declared
-descriptors, triple patterns and plan options as JSON, and returns the selection and the join
-plan as JSON. It never contacts an endpoint or executes a plan. Its
+descriptors, triple patterns and plan options as JSON, and returns the selection and the join plan as JSON.
+Use JSON objects for descriptors and options. Omit unused options. A supplied
+`null` is invalid. Write SPARQL variables with `?` and quote N-Triples literals.
+It never contacts an endpoint or executes a plan. Its
 [README](../../crates/sparq-fedplan-wasm/README.md) lists the fields and limits; the federation
 demo on the site's `/capabilities` page runs it. Build it with `npm run build:fedplan-wasm` in
 `js/`.

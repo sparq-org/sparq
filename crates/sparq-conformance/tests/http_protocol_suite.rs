@@ -47,6 +47,7 @@ fn http_protocol_suite_skipped_without_feature() {
 #[cfg(feature = "http-protocol")]
 mod gated {
     use sparq_conformance::http_protocol::{self, Outcome};
+    use sparq_conformance::protocol_manifests;
 
     /// The SPARQL-Protocol PASS FLOOR (the RATCHET). MEASURED count of PASS assertions the
     /// suite makes against the real in-process loopback server; MIRRORED in the central
@@ -101,5 +102,44 @@ mod gated {
             pass,
             HTTP_PROTOCOL_FLOOR
         );
+    }
+
+    /// The number of tests in the W3C manifests of the Protocol and the Graph Store HTTP
+    /// Protocol that pass. MIRRORED in `scoreboard::SUITES`; it may only rise.
+    pub const PROTOCOL_MANIFEST_FLOOR: usize = 42;
+
+    /// Needs the W3C test data (`scripts/fetch-conformance.sh`), and says so when it is missing.
+    #[test]
+    fn w3c_protocol_manifests() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../tests/w3c/rdf-tests/sparql/sparql11");
+        if !root.is_dir() {
+            eprintln!(
+                "SKIP: no W3C tests at {}; run scripts/fetch-conformance.sh",
+                root.display()
+            );
+            return;
+        }
+        let manifests = [
+            "protocol/manifest.ttl",
+            "graph-store-protocol/manifest-indirect.ttl",
+            "graph-store-protocol/manifest-direct.ttl",
+        ];
+        let report = protocol_manifests::run(&manifests.map(|m| root.join(m))).unwrap();
+        for (name, outcome) in &report.outcomes {
+            match outcome {
+                Outcome::Pass => {}
+                Outcome::Divergence(why) => println!("  ~ {name}: {why}"),
+                Outcome::Fail(why) => println!("  - {name}: {why}"),
+            }
+        }
+        println!(
+            "TOTAL protocol-manifests {} {} {} (floor {PROTOCOL_MANIFEST_FLOOR})",
+            report.pass(),
+            report.failures().len(),
+            report.divergences(),
+        );
+        assert_eq!(report.failures(), []);
+        assert!(report.pass() >= PROTOCOL_MANIFEST_FLOOR);
     }
 }

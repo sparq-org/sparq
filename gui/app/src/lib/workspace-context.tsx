@@ -43,7 +43,7 @@ import { canReadFilesAgain, type LocalFileHandle } from "@/lib/file-ingest";
 import type { LocalFiles, TrackedImport } from "@/lib/local-files";
 import { hasNativeLoader } from "@/lib/tauri-ipc";
 import { loadTauriFs } from "@/lib/tauri-fs";
-import { upsertSource } from "@/lib/workspace-sources";
+import { appendRulesDocs, importTarget, upsertSource } from "@/lib/workspace-sources";
 import { DEFAULT_QUERY } from "@/data/sample-graph";
 
 // [OPUS-4.8] sq-lcd6e — the starting editor query a freshly-created workspace carries. It is the
@@ -303,9 +303,13 @@ export function WorkspaceProvider({ children }: { children: React.ReactNode }) {
     [refreshList],
   );
 
+  const workspaceId = workspace?.id;
   const recordImport = React.useCallback(
     async (source: WorkspaceSourceMeta, snapshot: string | null): Promise<boolean> => {
-      const base = workspaceRef.current ?? newWorkspace("default workspace", STARTER_QUERY);
+      const open = workspaceRef.current;
+      // The import belongs to a workspace that is no longer open.
+      if (workspaceId !== undefined && open?.id !== workspaceId) return false;
+      const base = open ?? newWorkspace("default workspace", STARTER_QUERY);
       const next: Workspace = {
         ...base,
         // [OPUS-5] sq-ixc3.13 — UPSERT, not append: re-fetching a recorded `url` source updates
@@ -318,7 +322,7 @@ export function WorkspaceProvider({ children }: { children: React.ReactNode }) {
       applyWorkspace(next);
       return persist(next);
     },
-    [applyWorkspace, persist],
+    [applyWorkspace, persist, workspaceId],
   );
 
   // Loaded by the first import of a file with a handle, or by a workspace that has one.
@@ -352,7 +356,7 @@ export function WorkspaceProvider({ children }: { children: React.ReactNode }) {
   const importRdf = React.useCallback(
     (req: ImportRequest, given: LocalFileHandle | null = null) =>
       enqueueImport<TrackedImport>(async () => {
-        const open = workspaceRef.current;
+        const open = importTarget(workspaceRef.current, workspaceId);
         // The desktop app reads files through its native loader, whatever its webview offers.
         const handle = hasNativeLoader() ? null : given;
         if (!open || (!handle && !open.sources.some((source) => source.fileId))) {
@@ -360,7 +364,7 @@ export function WorkspaceProvider({ children }: { children: React.ReactNode }) {
         }
         return (await localFiles()).importDocument(req, open.id, handle);
       }),
-    [enqueueImport, localFiles],
+    [enqueueImport, localFiles, workspaceId],
   );
 
   const rereadFile = React.useCallback(
@@ -486,18 +490,11 @@ export function WorkspaceProvider({ children }: { children: React.ReactNode }) {
     [applyWorkspace, persist],
   );
 
-  // [sq-glo5r] — bulk-add N3 rule documents; each gets a unique addedAt (now + index offset so
-  // rapid bulk adds never collide). Pushes the updated list to the engine immediately.
+  // Push the new rule documents to the engine immediately.
   const addRulesDocs = React.useCallback(
     async (docs: Array<{ name: string; text: string }>): Promise<void> => {
       const base = workspaceRef.current ?? newWorkspace("default workspace", STARTER_QUERY);
-      const now = Date.now();
-      const newDocs: WorkspaceRulesDoc[] = docs.map((d, i) => ({
-        name: d.name,
-        text: d.text,
-        addedAt: now + i, // +i keeps addedAt unique within a single bulk add
-      }));
-      const nextDocs = [...(base.rulesDocs ?? []), ...newDocs];
+      const nextDocs = appendRulesDocs(base.rulesDocs ?? [], docs);
       const next: Workspace = { ...base, rulesDocs: nextDocs, updatedAt: Date.now() };
       applyWorkspace(next);
       engineRef.current.setN3Rules(nextDocs);

@@ -9,7 +9,23 @@
 // through which the file can be read again (lib/local-files.ts). Without one, two picks of the same
 // filename may be different files, so the import appends.
 
-import type { WorkspaceSourceMeta } from "@sparq/client";
+import type { Workspace, WorkspaceRulesDoc, WorkspaceSourceMeta } from "@sparq/client";
+
+/** A download or queued import belongs to the workspace that started it. Before the app has opened
+ *  one, `startedIn` is undefined, and the import goes to the workspace that opens. */
+export function importTarget(open: Workspace | null, startedIn: string | undefined) {
+  if (startedIn !== undefined && open?.id !== startedIn) throw new Error("Another workspace was opened in the meantime.");
+  return open;
+}
+
+/** Give each rule document a key for toggling and removal. */
+export function appendRulesDocs(
+  previous: readonly WorkspaceRulesDoc[],
+  docs: Array<{ name: string; text: string }>,
+): WorkspaceRulesDoc[] {
+  const first = previous.reduce((next, doc) => Math.max(next, doc.addedAt + 1), Date.now());
+  return [...previous, ...docs.map((d, i) => ({ name: d.name, text: d.text, addedAt: first + i }))];
+}
 
 /**
  * Add `next` to the workspace's source list, REPLACING an existing entry that denotes the same

@@ -35,14 +35,12 @@
 //! **Only bead `sq-i6du2.2` edits this file.**
 //! All other beads in the `sq-i6du2` family leave it untouched.
 
-use rand::rngs::SmallRng;
-use rand::{Rng, SeedableRng};
-
+use crate::rng::SplitMix64;
 use crate::{
-    compile_acp, compile_odrl, compile_wac, oracle_acp, oracle_odrl, oracle_wac, AcModel,
-    AccessMode, Audience, CompiledPolicy, Condition, Decision, Effect, ExpectedDecision,
-    Expressibility, GenParams, GroupMemberships, IntentRow, QueryClass, QueryFixture, Request,
-    Scope,
+    compile_acp, compile_odrl, compile_wac, oracle_acp, oracle_odrl, oracle_wac, statement,
+    AcModel, AccessMode, Audience, CompiledPolicy, Condition, Decision, Effect, ExpectedDecision,
+    Expressibility, GenParams, GroupMemberships, IntentRow, MixedAudience, QueryClass,
+    QueryFixture, QuerySolution, Request, Scope, LDP_CONTAINS, RDF_TYPE,
 };
 
 // ── Pod resource categories ─────────────────────────────────────────────────────────
@@ -63,8 +61,8 @@ struct PodResource {
 enum ResourceCategory {
     /// Public subset of the profile (foaf:Person metadata).
     PublicProfile,
-    /// Private resource (owner-only access).
-    Private,
+    /// Private resource (owner-only access), with a policy of its own or that of the pod.
+    Private { inherits: bool },
     /// Shared with a named group or specific agents.
     Shared,
     /// App-restricted: shared but only via a specific client app.
@@ -136,7 +134,7 @@ pub fn generate(params: &GenParams) -> PersonalDataset {
     params.validate().expect("GenParams validation failed");
 
     // Deterministic PRNG seeded from params.seed.
-    let mut rng = SmallRng::seed_from_u64(params.seed);
+    let mut rng = SplitMix64::new(params.seed);
 
     // ── Pod and agent URIs ────────────────────────────────────────────────────────
     let pod_base = format!("https://pod.example/user{}/", params.seed % 1000);
@@ -159,7 +157,6 @@ pub fn generate(params: &GenParams) -> PersonalDataset {
         params.group_nesting_depth,
         params.members_per_group,
         &agents,
-        &mut rng,
     );
 
     // ── Container tree ────────────────────────────────────────────────────────────
@@ -173,19 +170,15 @@ pub fn generate(params: &GenParams) -> PersonalDataset {
     let resources: Vec<PodResource> = (0..total_resources)
         .map(|i| {
             let container_idx = i / resources_per_container;
-            let roll: f32 = rng.gen();
-            let category = if roll < mix.public {
-                ResourceCategory::PublicProfile
-            } else if roll < mix.public + mix.private {
-                ResourceCategory::Private
-            } else {
-                // shared bucket: sub-divide into app-restricted and plain shared
-                let roll2: f32 = rng.gen();
-                if roll2 < app_restricted_fraction {
+            let category = match mix.draw(&mut rng) {
+                MixedAudience::Public => ResourceCategory::PublicProfile,
+                MixedAudience::Private => ResourceCategory::Private {
+                    inherits: !rng.chance(params.acl_coverage),
+                },
+                MixedAudience::Shared if rng.chance(app_restricted_fraction) => {
                     ResourceCategory::AppRestricted
-                } else {
-                    ResourceCategory::Shared
                 }
+                MixedAudience::Shared => ResourceCategory::Shared,
             };
 
             let container_uri = &containers[container_idx];
@@ -245,9 +238,10 @@ pub fn generate(params: &GenParams) -> PersonalDataset {
                     resource_uri: resource.uri.clone(),
                 });
             }
-            ResourceCategory::Private => {
-                // Private: owner-only (covered by pod-root subtree intent above;
-                // emit explicit resource-level for precision in the oracle).
+            // The pod-root subtree intent above lets only the owner in.
+            ResourceCategory::Private { inherits: true } => {}
+            ResourceCategory::Private { inherits: false } => {
+                // The same once more, in a policy of the resource itself.
                 intents.push(IntentRow {
                     audience: Audience::Agent(owner_uri.clone()),
                     scope: Scope::Resource,
@@ -396,6 +390,7 @@ pub fn generate(params: &GenParams) -> PersonalDataset {
     // ── W2 query fixtures ─────────────────────────────────────────────────────────
     let queries = build_query_fixtures(
         &resources,
+        &containers,
         &owner_uri,
         &friend_agent,
         &intents,
@@ -447,15 +442,12 @@ fn build_containers(pod_base: &str, depth: u8) -> Vec<String> {
 /// Each parent group contains the child group's members (flattened for oracle use).
 ///
 /// # Determinism
-/// All agent indices are computed arithmetically from group index × `members_per_group`;
-/// `_rng` is accepted to reserve the parameter slot for future shape randomisation
-/// without breaking the function signature.
+/// All agent indices are computed arithmetically from group index × `members_per_group`.
 fn build_groups(
     pod_base: &str,
     nesting_depth: u8,
     members_per_group: u32,
     agents: &[String],
-    _rng: &mut SmallRng,
 ) -> Vec<Group> {
     let depth = (nesting_depth as usize).max(1);
     let mpg = (members_per_group as usize).max(1);
@@ -495,65 +487,57 @@ fn build_data_nquads(
     resources: &[PodResource],
     groups: &[Group],
 ) -> Vec<String> {
+    const LDP_BASIC_CONTAINER: &str = "<http://www.w3.org/ns/ldp#BasicContainer>";
+    const VCARD_GROUP: &str = "<http://www.w3.org/2006/vcard/ns#Group>";
+    const VCARD_HAS_MEMBER: &str = "http://www.w3.org/2006/vcard/ns#hasMember";
+
     let mut nquads: Vec<String> = Vec::new();
-    let graph = format!("<{pod_base}data>");
 
-    // Pod root type
-    nquads.push(format!(
-        "<{pod_base}> <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <http://www.w3.org/ns/ldp#BasicContainer> {graph} ."
-    ));
     // Pod owner
-    nquads.push(format!(
-        "<{pod_base}> <http://www.w3.org/ns/solid/terms#owner> <{owner_uri}> {graph} ."
+    nquads.push(statement(
+        pod_base,
+        "http://www.w3.org/ns/solid/terms#owner",
+        &format!("<{owner_uri}>"),
     ));
 
-    // Containers: type + containment chain
+    // Containers, the pod root first: type + containment chain
     for (i, c_uri) in containers.iter().enumerate() {
-        nquads.push(format!(
-            "<{c_uri}> <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <http://www.w3.org/ns/ldp#BasicContainer> {graph} ."
-        ));
+        nquads.push(statement(c_uri, RDF_TYPE, LDP_BASIC_CONTAINER));
         if i > 0 {
             let parent_uri = &containers[(i - 1) / 2];
-            nquads.push(format!(
-                "<{parent_uri}> <http://www.w3.org/ns/ldp#contains> <{c_uri}> {graph} ."
-            ));
+            nquads.push(statement(parent_uri, LDP_CONTAINS, &format!("<{c_uri}>")));
         }
     }
 
     // Resources: type + containment + category metadata
     for resource in resources {
         let container_uri = &containers[resource.container_idx];
-        nquads.push(format!(
-            "<{}> <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <http://www.w3.org/ns/ldp#Resource> {graph} .",
-            resource.uri
+        let [resource_type, category] = resource.describe();
+        nquads.push(statement(
+            container_uri,
+            LDP_CONTAINS,
+            &format!("<{}>", resource.uri),
         ));
-        nquads.push(format!(
-            "<{container_uri}> <http://www.w3.org/ns/ldp#contains> <{}> {graph} .",
-            resource.uri
-        ));
-        let cat_iri = category_iri(&resource.category);
-        nquads.push(format!(
-            "<{}> <https://sparq.dev/vocab/bench#category> <{cat_iri}> {graph} .",
-            resource.uri
-        ));
+        for (predicate, object) in [resource_type, category] {
+            nquads.push(statement(&resource.uri, predicate, object));
+        }
     }
 
     // Groups: vcard:Group + vcard:hasMember
     for group in groups {
-        nquads.push(format!(
-            "<{}> <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <http://www.w3.org/2006/vcard/ns#Group> {graph} .",
-            group.uri
-        ));
+        nquads.push(statement(&group.uri, RDF_TYPE, VCARD_GROUP));
         if let Some(ref parent) = group.parent {
-            nquads.push(format!(
-                "<{parent}> <http://www.w3.org/2006/vcard/ns#hasMember> <{}> {graph} .",
-                group.uri
+            nquads.push(statement(
+                parent,
+                VCARD_HAS_MEMBER,
+                &format!("<{}>", group.uri),
             ));
         }
         for member in &group.members {
-            nquads.push(format!(
-                "<{}> <http://www.w3.org/2006/vcard/ns#hasMember> <{member}> {graph} .",
-                group.uri
+            nquads.push(statement(
+                &group.uri,
+                VCARD_HAS_MEMBER,
+                &format!("<{member}>"),
             ));
         }
     }
@@ -563,134 +547,99 @@ fn build_data_nquads(
     nquads
 }
 
-/// Return the category benchmark IRI for a [`ResourceCategory`].
-fn category_iri(cat: &ResourceCategory) -> &'static str {
-    match cat {
-        ResourceCategory::PublicProfile => "https://sparq.dev/vocab/bench#PublicProfile",
-        ResourceCategory::Private => "https://sparq.dev/vocab/bench#Private",
-        ResourceCategory::Shared => "https://sparq.dev/vocab/bench#Shared",
-        ResourceCategory::AppRestricted => "https://sparq.dev/vocab/bench#AppRestricted",
+impl PodResource {
+    /// What the data says about the resource, as predicates and objects: its type and its
+    /// category.
+    fn describe(&self) -> [(&'static str, &'static str); 2] {
+        let category = match self.category {
+            ResourceCategory::PublicProfile => "<https://sparq.dev/vocab/bench#PublicProfile>",
+            ResourceCategory::Private { .. } => "<https://sparq.dev/vocab/bench#Private>",
+            ResourceCategory::Shared => "<https://sparq.dev/vocab/bench#Shared>",
+            ResourceCategory::AppRestricted => "<https://sparq.dev/vocab/bench#AppRestricted>",
+        };
+        [
+            (RDF_TYPE, "<http://www.w3.org/ns/ldp#Resource>"),
+            ("https://sparq.dev/vocab/bench#category", category),
+        ]
     }
 }
 
 /// Build W2 query fixtures with closed-form expected result sets.
 ///
-/// Produces four query classes:
-/// - Q-point: explicit `GRAPH` lookup for a single known resource (owner can read).
-/// - Q-scan: list of resources owner can read in the pod root.
-/// - Q-join: list of resources the first friend agent can read.
-/// - Q-agg: COUNT of resources owner can read (WAC model).
+/// Produces four query classes, each for all three models:
+/// - Q-point: explicit `GRAPH` lookup for a single known resource, by the owner.
+/// - Q-scan: the resources that the containers of the pod list, by the owner.
+/// - Q-join: the resources with their categories, by the first friend agent.
+/// - Q-agg: COUNT of resources, by the owner.
 ///
 /// All expected results are computed from the intent table by the same procedural
 /// oracle used for W1 — no sparq evaluator is called.
 fn build_query_fixtures(
     resources: &[PodResource],
+    containers: &[String],
     owner_uri: &str,
     friend_agent: &str,
     intents: &[IntentRow],
     groups: &GroupMemberships,
 ) -> Vec<QueryFixture> {
-    let mut fixtures: Vec<QueryFixture> = Vec::new();
-
-    // ── Q-point: first public resource the owner can read ─────────────────────────
-    let public_res = resources
+    // Q-point: the first public resource, or the first one if none is public.
+    let known = resources
         .iter()
-        .find(|r| r.category == ResourceCategory::PublicProfile);
+        .find(|r| r.category == ResourceCategory::PublicProfile)
+        .unwrap_or(&resources[0]);
+    let known_uri = format!("<{}>", known.uri);
+    let point = known.describe().map(|(predicate, object)| {
+        QuerySolution::new(
+            [&known_uri, &format!("<{predicate}>"), object],
+            [&known.uri],
+        )
+    });
 
-    if let Some(res) = public_res {
-        let sparql = format!(
-            "SELECT ?s ?p ?o WHERE {{ GRAPH <{}> {{ ?s ?p ?o }} }}",
-            res.uri
-        );
-        // Expected result rows: type and category triples for this resource.
-        let mut expected_rows = vec![
+    // One solution for each resource, made by `solution`.
+    let each = |solution: &dyn Fn(&PodResource, &str) -> QuerySolution| -> Vec<QuerySolution> {
+        resources
+            .iter()
+            .map(|r| solution(r, &format!("<{}>", r.uri)))
+            .collect()
+    };
+
+    let queries = [
+        (
+            QueryClass::Point,
+            format!("SELECT ?s ?p ?o WHERE {{ GRAPH {known_uri} {{ ?s ?p ?o }} }}"),
+            owner_uri,
+            point.to_vec(),
+        ),
+        (
+            QueryClass::Scan,
             format!(
-                "<{}> <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <http://www.w3.org/ns/ldp#Resource>",
-                res.uri
+                "SELECT ?res WHERE {{ ?container <{LDP_CONTAINS}> ?res . \
+                 ?res <{RDF_TYPE}> <http://www.w3.org/ns/ldp#Resource> }}"
             ),
+            owner_uri,
+            each(&|r, uri| QuerySolution::new([uri], [&containers[r.container_idx], &r.uri])),
+        ),
+        (
+            QueryClass::Join,
             format!(
-                "<{}> <https://sparq.dev/vocab/bench#category> <{}>",
-                res.uri,
-                category_iri(&res.category)
+                "SELECT ?res ?category WHERE {{ \
+                 ?res <{RDF_TYPE}> <http://www.w3.org/ns/ldp#Resource> . \
+                 ?res <https://sparq.dev/vocab/bench#category> ?category }}"
             ),
-        ];
-        expected_rows.sort();
-        fixtures.push(QueryFixture {
-            class: QueryClass::Point,
-            sparql,
-            expected_rows,
-            agent: owner_uri.to_string(),
-            model: AcModel::Wac,
-        });
-    }
-
-    // ── Q-scan: owner-accessible resource URIs ────────────────────────────────────
-    let mut owner_read_uris: Vec<String> = resources
-        .iter()
-        .filter(|r| {
-            let req = Request {
-                agent: owner_uri.to_string(),
-                client: None,
-                resource: r.uri.clone(),
-                mode: AccessMode::read_only(),
-            };
-            oracle_wac(&req, intents, groups) == Decision::Allow
-        })
-        .map(|r| format!("<{}>", r.uri))
-        .collect();
-    owner_read_uris.sort();
-
-    fixtures.push(QueryFixture {
-        class: QueryClass::Scan,
-        sparql: "SELECT ?res WHERE { ?pod <http://www.w3.org/ns/ldp#contains> ?res }".to_string(),
-        expected_rows: owner_read_uris.clone(),
-        agent: owner_uri.to_string(),
-        model: AcModel::Wac,
-    });
-
-    // ── Q-join: friend agent's accessible resources ───────────────────────────────
-    let mut friend_accessible: Vec<String> = resources
-        .iter()
-        .filter(|r| {
-            let req = Request {
-                agent: friend_agent.to_string(),
-                client: None,
-                resource: r.uri.clone(),
-                mode: AccessMode::read_only(),
-            };
-            oracle_wac(&req, intents, groups) == Decision::Allow
-        })
-        .map(|r| format!("<{}>", r.uri))
-        .collect();
-    friend_accessible.sort();
-
-    let join_sparql = format!(
-        "SELECT ?res WHERE {{ ?res <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <http://www.w3.org/ns/ldp#Resource> . FILTER(?res IN ({})) }}",
-        if friend_accessible.is_empty() {
-            "<urn:sparq:empty>".to_string()
-        } else {
-            friend_accessible.join(", ")
-        }
-    );
-    fixtures.push(QueryFixture {
-        class: QueryClass::Join,
-        sparql: join_sparql,
-        expected_rows: friend_accessible,
-        agent: friend_agent.to_string(),
-        model: AcModel::Wac,
-    });
-
-    // ── Q-agg: COUNT of owner-accessible resources ────────────────────────────────
-    let owner_count = owner_read_uris.len();
-    fixtures.push(QueryFixture {
-        class: QueryClass::Aggregate,
-        sparql: "SELECT (COUNT(?res) AS ?count) WHERE { ?res <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <http://www.w3.org/ns/ldp#Resource> }".to_string(),
-        expected_rows: vec![format!("{owner_count}")],
-        agent: owner_uri.to_string(),
-        model: AcModel::Wac,
-    });
-
-    fixtures
+            friend_agent,
+            each(&|r, uri| QuerySolution::new([uri, r.describe()[1].1], [&r.uri])),
+        ),
+        (
+            QueryClass::Aggregate,
+            format!(
+                "SELECT (COUNT(?res) AS ?count) WHERE {{ \
+                 ?res <{RDF_TYPE}> <http://www.w3.org/ns/ldp#Resource> }}"
+            ),
+            owner_uri,
+            each(&|r, uri| QuerySolution::new([uri], [&r.uri])),
+        ),
+    ];
+    QueryFixture::for_all_models(queries, intents, groups)
 }
 
 // ── Expressibility matrix helpers ────────────────────────────────────────────────────

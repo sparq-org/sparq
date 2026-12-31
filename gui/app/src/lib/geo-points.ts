@@ -5,6 +5,7 @@ import type { GeoShape, Position, SparqlBinding, SparqlTerm } from "@sparq/clien
 
 import { resourcePattern, type Selection } from "./browse-query.js";
 import { countOf, iriToken, triplePattern, valuesClause } from "./explore-query.js";
+import { keyOfSparqlTerm } from "./inferred-facts.js";
 
 const WGS84 = "http://www.w3.org/2003/01/geo/wgs84_pos#";
 export const GEO = "http://www.opengis.net/ont/geosparql#";
@@ -53,14 +54,15 @@ const MAX_POSITION_LENGTH = 1_000;
 
 // Each pattern can match a text in one way only, so a text that does not fit fails in one pass.
 const NUMBER = String.raw`[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?`;
-const POINT_START = String.raw`^(?:<([^<>]*)>\s*)?POINT\s*(?:(?:ZM|Z|M)\s*)?\(`;
+const POINT_START = String.raw`^(?:<([^<>]*)>\s*)?POINT\s*(?:(ZM|Z|M)\s*)?\(`;
 const POINT = new RegExp(
-  String.raw`${POINT_START}\s*(${NUMBER})\s+(${NUMBER})(?:\s+${NUMBER}){0,2}\s*\)$`,
+  String.raw`${POINT_START}\s*(${NUMBER})\s+(${NUMBER})(?:\s+(${NUMBER})(?:\s+(${NUMBER}))?)?\s*\)$`,
   "i",
 );
 const STARTS_POINT = new RegExp(POINT_START, "i");
-const CRS84 = /\/OGC\/[^/]*\/CRS84$/i;
-const EPSG_4326 = /\/EPSG\/[^/]*\/4326$/i;
+// The part before the code is the version of the register.
+const CRS84 = /^https?:\/\/www\.opengis\.net\/def\/crs\/OGC\/[^/]+\/CRS84$/i;
+const EPSG_4326 = /^https?:\/\/www\.opengis\.net\/def\/crs\/EPSG\/[^/]+\/4326$/i;
 
 function position(lat: number, long: number): LatLong | "invalid" {
   const ok = Math.abs(lat) <= 90 && Math.abs(long) <= 180;
@@ -75,9 +77,12 @@ export function parseWktPoint(lexical: string): LatLong | SkipReason {
   const text = lexical.trim();
   const m = text.length > MAX_POSITION_LENGTH ? null : POINT.exec(text);
   if (!m) return STARTS_POINT.test(text.slice(0, MAX_POSITION_LENGTH)) ? "invalid" : "shape";
-  const [first, second] = [Number(m[2]), Number(m[3])];
-  if (m[1] === undefined || CRS84.test(m[1])) return position(second, first);
-  if (EPSG_4326.test(m[1])) return position(first, second);
+  const [, crs, dimension, x, y, z, measure] = m;
+  const extra = measure !== undefined ? 2 : z !== undefined ? 1 : 0;
+  if (dimension && dimension.length !== extra) return "invalid";
+  const [first, second] = [Number(x), Number(y)];
+  if (crs === undefined || CRS84.test(crs)) return position(second, first);
+  if (EPSG_4326.test(crs)) return position(first, second);
   return "crs";
 }
 
@@ -119,7 +124,7 @@ export function collectPlaces(rows: readonly SparqlBinding[]): PlaceSet {
       continue;
     }
     const key = `${point.lat},${point.long}`;
-    const id = `${key} ${JSON.stringify(resource)}`;
+    const id = `${key} ${keyOfSparqlTerm(resource)}`;
     if (seen.has(id)) continue; // both vocabularies can state the same position
     seen.add(id);
     const place = places.get(key);
