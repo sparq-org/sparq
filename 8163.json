@@ -1,15 +1,14 @@
 {
  "pr": 8163,
- "sha": "1746505d76df68b54a6c57ae410e692cf52d2324",
+ "sha": "01f69478eaf6c617b5eafb523a7fbc174f20ecaa",
  "title": "fix(rsp): read RSP-QL queries token by token",
  "message": "",
  "thread": "cmsg_01SxfworQBfyevnJT75QXMSGWKrJjpdwEfL8jZHyRJ3CRG",
  "joined": "2026-12-31T00:51:37.834192+00:00",
- "hold_from": "2026-12-31T02:21:06.222890+00:00",
+ "hold_from": "2026-12-31T05:56:26.956473+00:00",
  "reruns": 0,
  "built_with": "",
  "fixes_main": "",
- "note": "NOT MERGED #8163: main is broken, waiting for release: v0.2.0 can't be built for Windows, main waits for the 0.2.1 version commit (private-fix thread)",
- "side_check_ok": "",
- "state": "waiting"
+ "note": "",
+ "side_check_ok": ""
 }
