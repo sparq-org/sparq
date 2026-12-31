@@ -401,7 +401,9 @@ since:
   single-source + blocking (its streaming counterpart is Phase 5 below); a leaf the planner
   retained >1 source for fails closed with `InterpError::MultiSource`. To fan such a leaf out
   as a per-source UNION use `materialize_multi_source` / `stream_multi_source` (bead `sq-7yf0`,
-  below) — the opt-in multi-source entry points that never return `MultiSource`.
+  below) — the opt-in multi-source entry points that never return `MultiSource`. A blank node
+  label means nothing outside its answer. So blank nodes of different sources never join, and
+  two patterns that meet in a blank node of one source are refused with `FedError::Unsupported`.
 - **Phase 4 capability-aware pushdown** (`sq-7byx`) — the `pushdown` module decides the most
   precise sub-query each source is asked. `exclusive_groups(selection, bgp)` derives the FedX
   **exclusive groups** (maximal connected sub-patterns whose only retained source is one

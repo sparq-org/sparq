@@ -12,9 +12,8 @@ use crate::view::{GraphView, PredicateRanges};
 use oxrdf::{Literal, Term};
 use rustc_hash::{FxHashMap, FxHashSet};
 use sparq_core::dict::{is_inline, split_lang_dir, Id, TermParts};
-use sparq_core::parse_xsd_f64;
 use sparq_core::temporal::ExactTemporal;
-use sparq_core::Graph;
+use sparq_core::{numeric_literal_valid, parse_xsd_f64, Graph};
 use sparq_substrate::numeric::{cmp_decimal_parts, parse_xsd_f32};
 use std::borrow::Cow;
 use std::cell::{Cell, OnceCell};
@@ -25,6 +24,7 @@ const RDF_LANG_STRING: &str = "http://www.w3.org/1999/02/22-rdf-syntax-ns#langSt
 const XSD: &str = "http://www.w3.org/2001/XMLSchema#";
 /// The datatype of every dictionary inline id (sq-7d3dj.33.4).
 const XSD_INTEGER: &str = "http://www.w3.org/2001/XMLSchema#integer";
+const XSD_DATE_TIME: &str = "http://www.w3.org/2001/XMLSchema#dateTime";
 /// (sq-0mjfd) The RDF-1.2 reification predicate: a reifier `?r` reifies
 /// a triple-term via `?r rdf:reifies <<( s p o )>>`. Used by `sh:reifierShape`.
 const RDF_REIFIES: &str = "http://www.w3.org/1999/02/22-rdf-syntax-ns#reifies";
@@ -2255,48 +2255,38 @@ impl<'a> Validator<'a> {
             // One result per FAILING PAIR (value, other) — the suite expects e.g.
             // `1 < "a"` and `1 < "b"` to report `sh:value 1` twice.
             // (sq-sx15d) the comparand is a PATH (SHACL 1.2).
-            Component::LessThan(p) => {
+            Component::LessThan(p) | Component::LessThanOrEquals(p) => {
+                let or_equal = matches!(comp, Component::LessThanOrEquals(_));
+                let (kind, relation) = match or_equal {
+                    false => ("LessThanConstraintComponent", "less than"),
+                    true => (
+                        "LessThanOrEqualsConstraintComponent",
+                        "less than or equal to",
+                    ),
+                };
+                let holds = |v: &Term, o: &Term| {
+                    cmp_terms(v, o).is_some_and(|c| c.is_lt() || or_equal && c.is_eq())
+                };
                 // (sq-j9hls) The pair comparison needs terms either
                 // way, so only the comparand WALK is id-level here.
                 let others = self.comparand_terms(sid, comp_idx, fid, p, focus);
+                let least = least(&others);
                 for v in values {
                     // The pairs can far outnumber the values.
                     if self.limits.stopped(out.len()) {
                         break;
                     }
-                    for o in &others {
-                        if !matches!(cmp_terms(v, o), Some(Ordering::Less)) {
-                            out.push(self.result(
-                                sid,
-                                focus,
-                                Some(v.clone()),
-                                "LessThanConstraintComponent",
-                                format!("Value is not less than {o} (via {})", p.to_turtle()),
-                            ));
-                        }
+                    if least.is_some_and(|least| holds(v, least)) {
+                        continue;
                     }
-                }
-            }
-            Component::LessThanOrEquals(p) => {
-                let others = self.comparand_terms(sid, comp_idx, fid, p, focus);
-                for v in values {
-                    // The pairs can far outnumber the values.
-                    if self.limits.stopped(out.len()) {
-                        break;
-                    }
-                    for o in &others {
-                        if !matches!(cmp_terms(v, o), Some(Ordering::Less | Ordering::Equal)) {
-                            out.push(self.result(
-                                sid,
-                                focus,
-                                Some(v.clone()),
-                                "LessThanOrEqualsConstraintComponent",
-                                format!(
-                                    "Value is not less than or equal to {o} (via {})",
-                                    p.to_turtle()
-                                ),
-                            ));
-                        }
+                    for o in others.iter().filter(|o| !holds(v, o)) {
+                        out.push(self.result(
+                            sid,
+                            focus,
+                            Some(v.clone()),
+                            kind,
+                            format!("Value is not {relation} {o} (via {})", p.to_turtle()),
+                        ));
                     }
                 }
             }
@@ -3752,6 +3742,26 @@ fn cmp_literals(a: &Literal, b: &Literal) -> Option<Ordering> {
     None
 }
 
+/// The least of several terms that are all comparable, or `None`. A value that is less than
+/// it is less than all of them.
+fn least(terms: &[Term]) -> Option<&Term> {
+    // Exact numbers are rounded to compare them with one of these. Then the least one can be
+    // less than another, but not the value that is less than the least one.
+    let rounds = |t: &Term| match t {
+        Term::Literal(l) => num_kind(l.datatype().as_str()) >= Some(NumKind::Float),
+        _ => false,
+    };
+    let (first, rest) = terms.split_first().filter(|(_, rest)| !rest.is_empty())?;
+    let least = rest.iter().try_fold(first, |least, t| {
+        Some(if cmp_terms(t, least)?.is_lt() {
+            t
+        } else {
+            least
+        })
+    })?;
+    (!terms.iter().any(rounds)).then_some(least)
+}
+
 /// The one numeric comparison every SHACL constraint uses (`sh:lessThan`,
 /// `sh:lessThanOrEquals`, `sh:min/maxInclusive`, `sh:min/maxExclusive`): SPARQL `<` / `=`
 /// on the values (SHACL Core §4.3), with XPath's promotion to the least common type.
@@ -3812,7 +3822,7 @@ fn exact_parts<'a>(v: &'a str, kind: NumKind, dt: &str) -> Option<(bool, &'a str
     if n - start == usize::from(point != n) {
         return None; // no digit at all
     }
-    if kind == NumKind::IntegerSubtype && !sparq_core::numeric_literal_valid(v, dt) {
+    if kind == NumKind::IntegerSubtype && !numeric_literal_valid(v, dt) {
         return None;
     }
     let mut int_start = start;
@@ -3924,22 +3934,27 @@ fn cmp_temporal(a: &str, da: &str, b: &str, db: &str) -> Option<Ordering> {
         // dateTime parser checks the whole lexical first (fields, hour 24 only as
         // 24:00:00 with a zero fraction, timezone); a value it rejects compares with
         // nothing. Only then is a valid hour 24 read as midnight of the same day.
-        let dt = xsd("dateTime");
+        let dt = XSD_DATE_TIME;
         let on_ref = |v: &str| -> Option<String> {
-            let anchored = format!("1972-12-31T{v}");
-            ExactTemporal::of_lit(&anchored, &dt)?;
+            let anchored = on_reference_date(v);
+            ExactTemporal::of_lit(&anchored, dt)?;
             Some(match v.strip_prefix("24:00:00") {
                 Some(rest) => format!("1972-12-31T00:00:00{}", rest.trim_start_matches(['.', '0'])),
                 None => anchored,
             })
         };
         let (a, b) = (on_ref(a)?, on_ref(b)?);
-        return ExactTemporal::of_lit(&a, &dt)?.compare(ExactTemporal::of_lit(&b, &dt)?);
+        return ExactTemporal::of_lit(&a, dt)?.compare(ExactTemporal::of_lit(&b, dt)?);
     }
     if !(is_exact_temporal(da) && is_exact_temporal(db)) {
         return None;
     }
     ExactTemporal::of_lit(a, da)?.compare(ExactTemporal::of_lit(b, db)?)
+}
+
+/// An `xsd:time` as the dateTime on the XSD reference date.
+fn on_reference_date(time: &str) -> String {
+    format!("1972-12-31T{time}")
 }
 
 fn xsd(local: &str) -> String {
@@ -3981,176 +3996,6 @@ fn parse_bool(v: &str) -> Option<bool> {
     }
 }
 
-/// Seconds-since-epoch of an XSD date/time lexical value plus whether it
-/// carries an explicit timezone (an untimezoned value is normalised AS IF UTC;
-/// against a timezoned value it is ordered via the ±14h determinate window —
-/// see `cmp_literals`).
-fn timestamp(value: &str, dt: &str) -> Option<(f64, bool)> {
-    let local = dt.strip_prefix(XSD)?;
-    let v = value.trim();
-    let (date_part, rest) = match local {
-        "time" => ("2000-01-01", v),
-        "date" => {
-            // The date may carry a timezone suffix directly.
-            let split = date_tz_split(v);
-            (&v[..split], &v[split..])
-        }
-        _ => {
-            let i = v.find('T')?;
-            (&v[..i], &v[i + 1..])
-        }
-    };
-    let (y, m, d) = parse_date(date_part)?;
-    let (mut rest, mut secs) = (rest, 0.0f64);
-    if local != "date" {
-        let tz_at = rest
-            .char_indices()
-            .find(|(i, c)| *c == 'Z' || ((*c == '+' || *c == '-') && *i > 0))
-            .map(|(i, _)| i)
-            .unwrap_or(rest.len());
-        let time_part = &rest[..tz_at];
-        rest = &rest[tz_at..];
-        // xsd:dateTime / dateTimeStamp REQUIRE a time after the 'T'; the old code left
-        // secs=0 for an empty time part, accepting "2024-01-01T" / "2024-01-01TZ". Reject it. 1616.
-        if time_part.is_empty() {
-            return None;
-        }
-        let mut it = time_part.split(':');
-        let h: f64 = parse_time_field(it.next()?, 2)?;
-        let mi: f64 = parse_time_field(it.next()?, 2)?;
-        // Seconds may carry a fractional part (ss.sss…); validate the integral part shape.
-        let s = parse_seconds_field(it.next().unwrap_or("00"))?;
-        if it.next().is_some() {
-            return None;
-        }
-        // Range-check the fields: hour 0..=24 (24 only as 24:00:00), minute/second
-        // 0..=59. The old code accepted out-of-range values like 99:99:99. 1616.
-        if h > 24.0 || mi > 59.0 || s >= 60.0 || (h == 24.0 && (mi != 0.0 || s != 0.0)) {
-            return None;
-        }
-        secs = h * 3600.0 + mi * 60.0 + s;
-    }
-    let tz_offset_secs = parse_tz(rest)?;
-    let has_tz = !rest.is_empty();
-    // xsd:dateTimeStamp requires an explicit timezone; a timezone-less value is NOT in
-    // its lexical space (this is the sole lexical difference from xsd:dateTime). See review 1616.
-    if local == "dateTimeStamp" && !has_tz {
-        return None;
-    }
-    Some((
-        days_from_civil(y, m, d) as f64 * 86_400.0 + secs - tz_offset_secs,
-        has_tz,
-    ))
-}
-
-/// The byte index where a date lexical's optional timezone suffix starts.
-fn date_tz_split(v: &str) -> usize {
-    if v.ends_with('Z') {
-        return v.len() - 1;
-    }
-    // ±hh:mm — but the leading sign of a negative year is not a timezone.
-    if v.len() > 6 {
-        let tail = &v[v.len() - 6..];
-        if (tail.starts_with('+') || tail.starts_with('-')) && tail.as_bytes()[3] == b':' {
-            return v.len() - 6;
-        }
-    }
-    v.len()
-}
-
-fn parse_tz(s: &str) -> Option<f64> {
-    if s.is_empty() || s == "Z" {
-        return Some(0.0);
-    }
-    let (sign, rest) = match s.as_bytes()[0] {
-        b'+' => (1.0, &s[1..]),
-        b'-' => (-1.0, &s[1..]),
-        _ => return None,
-    };
-    let mut it = rest.split(':');
-    // Enforce the fixed ±hh:mm shape and the XSD timezone range (≤ ±14:00). The old
-    // bare f64 parse accepted "+9:5", "+99:99", etc. 1616.
-    let h = parse_time_field(it.next()?, 2)?;
-    let m = parse_time_field(it.next()?, 2)?;
-    if it.next().is_some() || h > 14.0 || m > 59.0 || (h == 14.0 && m != 0.0) {
-        return None;
-    }
-    Some(sign * (h * 3600.0 + m * 60.0))
-}
-
-/// Parse a fixed-width all-digit time field (hh / mm) of exactly `width` digits.
-/// Rejects signs, whitespace, and wrong widths the bare f64 parse would otherwise accept. 1616.
-fn parse_time_field(s: &str, width: usize) -> Option<f64> {
-    if s.len() != width || !s.bytes().all(|b| b.is_ascii_digit()) {
-        return None;
-    }
-    s.parse().ok()
-}
-
-/// Parse the seconds field `ss` or `ss.sss…`: two leading digits, an optional fraction
-/// of one-or-more digits. Returns the numeric value (range-checked by the caller). 1616.
-fn parse_seconds_field(s: &str) -> Option<f64> {
-    let (int_part, frac_ok) = match s.split_once('.') {
-        Some((i, f)) => (i, !f.is_empty() && f.bytes().all(|b| b.is_ascii_digit())),
-        None => (s, true),
-    };
-    if !frac_ok || int_part.len() != 2 || !int_part.bytes().all(|b| b.is_ascii_digit()) {
-        return None;
-    }
-    s.parse().ok()
-}
-
-fn parse_date(s: &str) -> Option<(i64, u32, u32)> {
-    let (neg, s) = match s.strip_prefix('-') {
-        Some(rest) => (true, rest),
-        None => (false, s),
-    };
-    let mut it = s.split('-');
-    let ys = it.next()?;
-    let ms = it.next()?;
-    let ds = it.next()?;
-    // XSD lexical space is fixed-width: yyyy (≥4 digits), mm, dd, all ASCII digits.
-    // The plain f64/u32 parse below accepts e.g. "+04" or whitespace; enforce the shape. 1616.
-    if ys.len() < 4
-        || !ys.bytes().all(|b| b.is_ascii_digit())
-        || ms.len() != 2
-        || !ms.bytes().all(|b| b.is_ascii_digit())
-        || ds.len() != 2
-        || !ds.bytes().all(|b| b.is_ascii_digit())
-    {
-        return None;
-    }
-    let y: i64 = ys.parse().ok()?;
-    let m: u32 = ms.parse().ok()?;
-    let d: u32 = ds.parse().ok()?;
-    // Reject impossible calendar days (e.g. 2024-02-30, 2023-02-29, 2024-04-31): the
-    // old check only rejected d>31, so February 30th and April 31st passed as well-formed. 1616.
-    if it.next().is_some() || m == 0 || m > 12 || d == 0 || d > days_in_month(y, m) {
-        return None;
-    }
-    Some((if neg { -y } else { y }, m, d))
-}
-
-/// Days in a (proleptic-Gregorian) month, accounting for leap years. The `y` is the
-/// signed calendar year as written (sign applied by the caller); leap rules are sign-symmetric for
-/// the purpose of day-count here. See review 1616.
-fn days_in_month(y: i64, m: u32) -> u32 {
-    match m {
-        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
-        4 | 6 | 9 | 11 => 30,
-        2 => {
-            if (y % 4 == 0 && y % 100 != 0) || y % 400 == 0 {
-                29
-            } else {
-                28
-            }
-        }
-        _ => 0,
-    }
-}
-
-use sparq_core::civil::days_from_civil;
-
 /// Is the literal's lexical form in the lexical space of its (known XSD)
 /// datatype? Unknown datatypes are accepted (no lexical check possible).
 pub(crate) fn well_formed(l: &Literal) -> bool {
@@ -4167,72 +4012,29 @@ fn well_formed_parts(v: &str, dt: &str, has_lang: bool) -> bool {
         return dt != RDF_LANG_STRING || has_lang;
     };
     match local {
-        "integer" => parse_integer(v).is_some(),
-        "long" => in_range(v, i64::MIN as i128, i64::MAX as i128),
-        "int" => in_range(v, i32::MIN as i128, i32::MAX as i128),
-        "short" => in_range(v, i16::MIN as i128, i16::MAX as i128),
-        "byte" => in_range(v, i8::MIN as i128, i8::MAX as i128),
-        "nonNegativeInteger" => parse_integer(v).map(|n| n >= 0).unwrap_or(false),
-        "positiveInteger" => parse_integer(v).map(|n| n > 0).unwrap_or(false),
-        "nonPositiveInteger" => parse_integer(v).map(|n| n <= 0).unwrap_or(false),
-        "negativeInteger" => parse_integer(v).map(|n| n < 0).unwrap_or(false),
-        "unsignedLong" => in_range(v, 0, u64::MAX as i128),
-        "unsignedInt" => in_range(v, 0, u32::MAX as i128),
-        "unsignedShort" => in_range(v, 0, u16::MAX as i128),
-        "unsignedByte" => in_range(v, 0, u8::MAX as i128),
-        "decimal" => is_decimal(v),
-        "float" | "double" => is_float(v),
         "boolean" => parse_bool(v).is_some(),
-        "dateTime" | "dateTimeStamp" | "date" | "time" => timestamp(v, dt).is_some(),
-        _ => true,
+        "dateTime" | "dateTimeStamp" | "date" => is_temporal(v, dt),
+        "time" => is_temporal(&on_reference_date(v), XSD_DATE_TIME),
+        _ => num_kind(dt).is_none() || numeric_literal_valid(v, dt),
     }
 }
 
-fn parse_integer(v: &str) -> Option<i128> {
-    let body = v.strip_prefix(['+', '-']).unwrap_or(v);
-    if body.is_empty() || !body.bytes().all(|b| b.is_ascii_digit()) {
-        return None;
-    }
-    v.parse().ok()
-}
-
-fn in_range(v: &str, lo: i128, hi: i128) -> bool {
-    parse_integer(v)
-        .map(|n| n >= lo && n <= hi)
-        .unwrap_or(false)
-}
-
-fn is_decimal(v: &str) -> bool {
-    let body = v.strip_prefix(['+', '-']).unwrap_or(v);
-    if body.is_empty() {
-        return false;
-    }
-    let mut dots = 0;
-    let mut digits = 0;
-    for b in body.bytes() {
-        match b {
-            b'.' => dots += 1,
-            b'0'..=b'9' => digits += 1,
-            _ => return false,
+/// Is `v` a date, dateTime or dateTimeStamp of XSD, whatever its year?
+fn is_temporal(v: &str, dt: &str) -> bool {
+    // `ExactTemporal` has a greatest year, XSD has none. The calendar repeats every 10,000
+    // years, so the last four digits of a long year decide which days it has.
+    const YEAR_DIGITS: usize = 9;
+    let (sign, rest) = v.strip_prefix('-').map_or(("", v), |rest| ("-", rest));
+    match rest.split_once('-') {
+        Some((year, rest))
+            if year.len() > YEAR_DIGITS
+                && !year.starts_with('0')
+                && year.bytes().all(|b| b.is_ascii_digit()) =>
+        {
+            let year = &year[year.len() - 4..];
+            ExactTemporal::of_lit(&format!("{sign}1{year}-{rest}"), dt).is_some()
         }
-    }
-    dots <= 1 && digits > 0
-}
-
-fn is_float(v: &str) -> bool {
-    if matches!(v, "NaN" | "INF" | "-INF" | "+INF") {
-        return true;
-    }
-    let (mantissa, exp) = match v.find(['e', 'E']) {
-        Some(i) => (&v[..i], Some(&v[i + 1..])),
-        None => (v, None),
-    };
-    if !is_decimal(mantissa) {
-        return false;
-    }
-    match exp {
-        None => true,
-        Some(e) => parse_integer(e).is_some(),
+        _ => ExactTemporal::of_lit(v, dt).is_some(),
     }
 }
 
@@ -5716,13 +5518,10 @@ mod tests {
 
     #[test]
     fn date_time_ordering() {
-        let cmp = |a: &str, b: &str, dt: &str| {
-            timestamp(a, &xsd(dt))
-                .unwrap()
-                .0
-                .partial_cmp(&timestamp(b, &xsd(dt)).unwrap().0)
-                .unwrap()
+        let typed = |v: &str, dt: &str| {
+            Literal::new_typed_literal(v, oxrdf::NamedNode::new(xsd(dt)).unwrap())
         };
+        let cmp = |a: &str, b: &str, dt: &str| cmp_literals(&typed(a, dt), &typed(b, dt)).unwrap();
         assert_eq!(cmp("2024-01-01", "2024-01-02", "date"), Ordering::Less);
         assert_eq!(
             cmp(
@@ -5793,9 +5592,6 @@ mod tests {
             "a fraction past the window edge is determinate"
         );
         // date and dateTime are disjoint XSD types: incomparable, as in SPARQL.
-        let typed = |v: &str, dt: &str| {
-            Literal::new_typed_literal(v, oxrdf::NamedNode::new(xsd(dt)).unwrap())
-        };
         let date = typed("2000-01-01", "date");
         assert_eq!(cmp_literals(&date, &lit("2000-01-05T00:00:00Z")), None);
         // A timezone-free dateTimeStamp is ill-formed, so it compares as nothing.
