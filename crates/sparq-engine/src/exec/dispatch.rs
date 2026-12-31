@@ -55,6 +55,10 @@ pub(super) fn eval_modifiers(
                 if let Some(b) = try_distinct_pushdown(graph, local, inner)? {
                     return Ok(b);
                 }
+                #[cfg(not(target_arch = "wasm32"))]
+                if let Some(b) = folded_joins::try_distinct(graph, local, inner)? {
+                    return Ok(b);
+                }
             }
             let mut b = eval_modifiers(graph, local, inner, canonical_root, sink)?;
             distinct_bindings(&mut b);
@@ -135,6 +139,10 @@ pub(super) fn eval_modifiers(
             }
             #[cfg(not(any(target_arch = "wasm32", feature = "vectorized")))]
             if let Some(b) = id_groups::try_group_scan(graph, local, inner, variables, aggregates)? {
+                return Ok(b);
+            }
+            #[cfg(not(target_arch = "wasm32"))]
+            if let Some(b) = folded_joins::try_group(graph, local, inner, variables, aggregates)? {
                 return Ok(b);
             }
             let b = eval_graph_pattern(graph, local, inner)?;

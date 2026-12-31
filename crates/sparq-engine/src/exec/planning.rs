@@ -1530,7 +1530,7 @@ impl ComponentLayout {
 }
 
 /// Collect every variable an expression reads, including `BOUND`.
-#[cfg(any(feature = "value-join", feature = "spatial-join"))]
+#[cfg(any(feature = "value-join", feature = "spatial-join", not(target_arch = "wasm32")))]
 pub(super) fn expr_vars(e: &Expression, out: &mut FxHashSet<Variable>) {
     use Expression::*;
     match e {
