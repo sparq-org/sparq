@@ -1,0 +1,14 @@
+{
+ "pr": 8150,
+ "sha": "b3d1fab1dd75fc952372faa98d7585897513f5d4",
+ "title": "perf(sparq-fedclient): read less data for queries over several sources",
+ "message": "",
+ "thread": "cmsg_01SxfworQBfyevnJT75QXMSG8CkAPdXEJ9xkkGbFNHLbAq",
+ "joined": "2026-12-31T00:28:56.707163+00:00",
+ "hold_from": "2026-12-31T00:28:56.707163+00:00",
+ "reruns": 0,
+ "built_with": "",
+ "fixes_main": "",
+ "note": "",
+ "side_check_ok": ""
+}
