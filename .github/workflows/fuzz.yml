@@ -47,8 +47,8 @@ env:
   # Per-target wall-clock budgets by trigger (seconds); libFuzzer's `-max_total_time`
   # caps each target hard.
   MAIN_SECS: "120"
-  # 240s keeps the nightly sweep (13 targets today) inside the job ceiling below.
-  NIGHTLY_SECS: "240"
+  # 180s keeps the nightly sweep (19 targets today) inside the job ceiling below.
+  NIGHTLY_SECS: "180"
   # Build the fuzz targets for the GNU triple. On x86_64 Linux cargo-fuzz defaults to
   # the MUSL target (static libc), which the address sanitizer rejects; the gnu target
   # links libc dynamically and is sanitizer-compatible. (On the runner this is the host
@@ -64,7 +64,7 @@ jobs:
       queue: max
     # LEAST-PRIVILEGE: this job compiles and executes the fuzz targets, so it holds no
     # elevated scope (top-level `contents: read`). Only nightly-alerts.yml writes issues.
-    # Ceiling above the worst case (nightly: 13 targets × 240s ≈ 52 min + build) so a
+    # Ceiling above the worst case (nightly: 19 targets × 180s = 57 min + build) so a
     # hung target fails with a clear timeout rather than running away. Revisit
     # NIGHTLY_SECS when targets are added: `cargo fuzz list` picks them up automatically.
     timeout-minutes: 90

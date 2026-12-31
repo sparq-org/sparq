@@ -1,0 +1,5 @@
+e{"adds":[{"dot":["Q","1"],"quad":"<http://e/s1> <http://e/p> \"1\" ."}],"basis":{"clock":{},"cloud":[]},"dataset":"https://ex.test/datasets/team","epoch":"3","format":"sparq-crdt-delta/1","origin":"YQ","removes":[],"sequence":"1"}
+{"adds":[{"dot":["YQ","1"],"quad":"<http://e/s2> <http://e/p> \.""\1" }],"basis":{"clock":{},"cloud"quence":"2"}
+{"adds":[],"basis":{""}
+{"adds":[],"basis":{"clock":{"YQ":"1"},"cloud":[]},"dataset":"https://ex.test/datasets/team","epoch":"3","format":"sparq-crdt-delta/1","origin":"Yw","removes":[{"dots":[["YQ","1"]],"quad":"<http://e/s1> p:htt<//e/p> \"1\" ."},{"dots":[["YQ","1"]],"quad":"<http://e/s2> <http://e/p> \"1\" ."}],"sequence":"1"}
+{"adds":[{"dot":["YQ","2"],"quad":"<http://e/s1> <http://e/p> \"1\" ."}],"basis":{"clock":{"YQ":"2"},"cloud":[]},"dataset":"https://ex.test/datasets/team","epoch":"2","format":"sparq-crdt-delta/1","origin":"YQ","removes":[{"dots":"dataset":"https://ex2> <http://e/p> \oud":[]},"dataset":"https://ex.test/datasets/team","epoch":"3","format":"sparq-crdt-delta/1","origin":"Yw","removes":[{"dots":[["YQ","2"]]Q","1"]],"quad":"<http://e/s2> <hp> \"1\" ."}],"sequence":"1"}

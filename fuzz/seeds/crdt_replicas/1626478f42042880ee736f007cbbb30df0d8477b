@@ -1,0 +1,2 @@
+e{"adds":[{"dot":["YQ","1"],"quadïïïïïïïïïï":"<http://e/s1> <http:p://e/s1> <http://e/p> lock":{},"cloud":[]},"dataset":"https://ex.test/datasets/team","epoch":"3","format":"sparq-crdt-delta/1","origin":"YQ","rem?ves":[],"sequence":"1"}
+{"adds":[],"basis":{"clock":{"YQ":"3"},"cloud":[]},"dataset":"https://ex#testÚ›atasets/team","epoch":"3","format":"sparq-crdt-delta/1","origin":"Yw","removes":[{"dots":[["YQ","2"]],"quad":"<http://e/s1> <http://e/p> \"1\" <http://e/g> ."}],"sequence":"1"}

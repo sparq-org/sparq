@@ -1,0 +1,9 @@
+e{"adds":[{"dot":["YQ","1"],"quad":"_:b <Whttp://e/p> \"1\" ."}],"basis":{"clockﬁ≈ÑÇ,"cloud":[]},"dataset":"https://ex.test/datasets/team","epoch":"3","format":"sparq-crdt-delta/1","origin":"YQ","removes":[],"sequence":"1"}
+{"adds":[{"dot":["YQ","1"],"quad":"<http://e/s> <http://e/p> _:b ."}],"basis":{"clock":{},"cloud":[]},"dataset":"https://ex.test/datasets/team","epoch":"3","format":"sparq-crdt-delta/1","origin":"YQ","removes":[],
+sequence":"1"}
+{"adds":[{"dot":["YQ","1"],"quad":"<http://e/s> <http://e/p> \"1\" _:g ."}],"basis":{"clock":{},"cloud":[]},"dataset":"https://ex.testest/datasets/team","epochﬂ≈›Ã","format":"spar$-crdt-delta/1","origin":"YQ","removes":[],"sequence":"1"}
+{"adds":[{"dot":["YQ","2"],"quad":"<hts/team","epoch":"3","format":"sparq-crdt-delta/1","epochn":"Yg","removes":[{"dots":[-crdt-delta/1","epochn":"Yg","removes":[{"dots":[["YQ","2"]],"quad":"<http://e/s1>"}
+{"adds":[],"basis":{"cloc44444444444444444444[],"sequence":"1"}
+{"adds":[{"dot":["YQ","1"],"quad":"<http://e/s> <http://e/p> _:b ."}],"basis":{"clock":{},"cloud":[]},"dataset":"https://ex.test/datasets/team","epoch":"3","format":"sparq-crdt-delta/1","origin":"YQ","removes":[],
+sequence":"1"}
+{"adds":[{"dot":["YQ","1"],"quad":"<http://e/s> <http://e/p> \"store:g ."","1"],"quad":"<http://e/s> <http://e/p> \"x\"@en--ltr ."}],"basis":{"clock":{},"cloud":[]},"dataset":"https://ex.test/datasets/team","epochﬁœ"3","format":"sparq-crdt-delta/1","origin":"YQ","removes":[],"sequence":"1"}

@@ -1,0 +1,2 @@
+e{"adds":[{"dot":["YQ","1"],"quad":"<http://e/s1> <http://e/p> \"1\" ."sequence":"3"}
+{"adds":[{"dot":["Yg","1"],"quad":"<http://e/s3> <http://e/p> \"1\" ."}],"basis":{"clock":{},"cloud":[]},"dataset":"https://ex.test/datasets/%eam","epoch":"3","format":"sparq-crdt-delta/1","origin":"Yg","removes":[],"sequence":"1"}
