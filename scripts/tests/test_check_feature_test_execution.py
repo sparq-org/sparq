@@ -77,6 +77,19 @@ class TestComputeClosure(unittest.TestCase):
 # ---------------------------------------------------------------------------
 
 class TestCoverageFsmParser(unittest.TestCase):
+    def test_comments_and_indentation(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = self._write_fake_coverage_sh(tmp, '''case "$crate" in
+    sparq-first)
+      # --features stale
+      cargo_args+=(--features x) ;; # --features ignored
+  sparq-next)
+    cargo_args+=(--features y) ;;
+esac
+''')
+            self.assertEqual(fte._parse_coverage_case_extras(path),
+                             {"sparq-first": {"x"}, "sparq-next": {"y"}})
+
     def _write_fake_coverage_sh(self, tmpdir: str, content: str) -> Path:
         p = Path(tmpdir) / "coverage.sh"
         p.write_text(content, encoding="utf-8")
@@ -252,6 +265,8 @@ class TestModuleTreeSurface(TreeCase):
     def test_gate_positions(self):
         test = "#[test] fn t() {}"
         for name, lib in {
+            "spaces": '# [cfg (feature = "f")] # [test] fn t() {}',
+            "block comment": '#[cfg(/* reason */ feature = "f")] ' + test,
             "on the function": '#[cfg(feature = "f")] ' + test,
             "on an inline module": '#[cfg(feature = "f")] mod m { mod n { ' + test + " } }",
             "inner attribute": 'mod m { #![cfg(feature = "f")] fn x() {} ' + test + " }",
@@ -374,6 +389,12 @@ class TestModuleTreeSurface(TreeCase):
         self.assertEqual(len(self.findings()), 1)
         self.assertIn("STALE", self.findings()[0])
 
+    def test_allowlist_needs_a_written_reason(self):
+        self.write("crates/c/src/lib.rs", '#[cfg(feature = "f")] #[test] fn t() {}')
+        self.allowlist = [{"crate": "c", "test": "src/lib.rs", "features": ["f"], "reason": "  "}]
+        with self.assertRaises(SystemExit):
+            self.findings()
+
 
 class TestRemedies(TreeCase):
     """A finding names the exact leg or step to add, and adding it clears the finding."""
@@ -444,6 +465,9 @@ class TestWorkflowExecutors(TreeCase):
     def test_lib_test(self):
         self.write("crates/c/src/lib.rs", '#[cfg(feature = "f")] #[test] fn t() {}')
         for line, credited in {
+            "true # cargo test -p c --features f": False,
+            "printf 'cargo test -p c --features f'": False,
+            "cargo test -p c --features f # || true": True,
             "cargo test -p c --features f": True,
             "cargo test -p c --features f --lib 2>&1 | tee log": True,
             "cargo test --workspace --features c/f": True,
@@ -500,6 +524,24 @@ class TestWorkflowExecutors(TreeCase):
         self.assertFalse(self.covered("cargo test -p c --features f --lib"))
         self.assertIn("in a bin target", self.findings()[0])
         self.assertTrue(self.covered("cargo test -p c --features f --bins"))
+
+    def test_named_binary_only_covers_itself(self):
+        self.write("crates/c/src/bin/tool.rs", '#[cfg(feature = "f")] #[test] fn t() {}')
+        self.assertTrue(self.covered("cargo test -p c -F f --bin tool"))
+        self.assertFalse(self.covered("cargo test -p c -F f --bin other"))
+
+    def test_bench_is_not_a_same_named_test(self):
+        self.write("crates/c/Cargo.toml", '[package]\nname = "c"\n[features]\nf = []\n'
+                   '[[bench]]\nname = "it"\nrequired-features = ["f"]\n')
+        self.assertFalse(self.covered("cargo test -p c -F f --test it"))
+        self.assertTrue(self.covered("cargo test -p c -F f --bench it"))
+
+    def test_yaml_extension(self):
+        self.write("crates/c/src/lib.rs", '#[cfg(feature = "f")] #[test] fn t() {}')
+        self.workflow("cargo test -p c -F f")
+        path = self.root / ".github/workflows/w.yml"
+        path.rename(path.with_suffix(".yaml"))
+        self.assertEqual(self.findings(), [])
 
     def test_runs_that_do_not_gate(self):
         self.write("crates/c/src/lib.rs", '#[cfg(feature = "f")] #[test] fn t() {}')
@@ -562,6 +604,9 @@ class TestScriptAndNpmSuites(TreeCase):
         self.write("scripts/tests/test_x.py", "")
         self.write("scripts/tests/fixtures/test_data.py", "")
         self.assert_run_by({
+            "true # python3 scripts/tests/test_x.py": False,
+            "printf '%s' python3 scripts/tests/test_x.py": False,
+            "python3 scripts/tests/test_x.py | tee log || true": False,
             "python3 scripts/tests/test_x.py": True,
             "python3 -m unittest scripts/tests/test_x.py": True,
             "python3 -m unittest discover -s scripts/tests -p 'test_*.py'": True,
@@ -575,6 +620,12 @@ class TestScriptAndNpmSuites(TreeCase):
             "python3 scripts/run.py scripts/tests/test_x.py": False,
             "# python3 scripts/tests/test_x.py": False,
         })
+
+    def test_quoted_script_path(self):
+        self.write("scripts/two words/test_x.py", "")
+        self.assert_run_by({'python3 "scripts/two words/test_x.py"': True})
+        self.workflow("true")
+        self.assertIn("python3 'scripts/two words/test_x.py'", self.findings()[0])
 
     def test_shell_suite(self):
         self.write("scripts/tests/test_x.sh", "")
@@ -607,6 +658,50 @@ class TestScriptAndNpmSuites(TreeCase):
                     + "}}\n    steps:\n      - run: npm run test:unit\n",
                 )
                 self.assertEqual(self.findings() == [], runs)
+
+    def test_npm_files_without_a_test_script(self):
+        self.write("package.json", "{}")
+        self.write("packages/p/package.json", '{"scripts": {"build": "x"}}')
+        for file in ("test/smoke.mjs", "tests/check.cjs", "src/a.test.ts", "b.spec.js",
+                     "src/__tests__/view.tsx"):
+            with self.subTest(file):
+                self.write("packages/p/" + file, "")
+                found = self.findings()
+                self.assertEqual(len(found), 1, found)
+                self.assertIn("packages/p", found[0])
+                self.assertIn(file, found[0])
+                self.assertIn("test:unit", found[0])
+                (self.root / "packages/p" / file).unlink()
+
+    def test_only_the_package_that_owns_a_test_needs_a_script(self):
+        self.write("package.json", "{}")
+        for file in ("node_modules/x.test.js", "fixtures/a.spec.ts", "tests/w3c/s/c.js", "target/b.test.mjs",
+                     "tests/README.md", "src/latest.js", "packages/p/test/check.js"):
+            self.write(file, "")
+        self.write("packages/p/package.json", '{"scripts": {"test": "node --test"}}')
+        self.workflow("npm test -w packages/p")
+        self.assertEqual(self.findings(), [])
+
+    def test_npm_exception_covers_one_file_until_a_script_exists(self):
+        self.write("package.json", "{}")
+        self.write("bench/a.test.mjs", "")
+        self.assertEqual(len(self.findings()), 1)
+        self.allowlist = [{"package": ".", "test": "bench/a.test.mjs", "reason": "Standalone"}]
+        self.assertEqual(self.findings(), [])
+        self.write("bench/b.test.mjs", "")
+        found = self.findings()
+        self.assertEqual(len(found), 1, found)
+        self.assertIn("b.test.mjs", found[0])
+        self.write("package.json", '{"scripts": {"test:unit": "node --test"}}')
+        self.workflow("npm run test:unit")
+        self.assertIn("STALE", self.findings()[0])
+
+    def test_npm_exception_needs_a_reason(self):
+        self.write("package.json", "{}")
+        self.write("a.test.js", "")
+        self.allowlist = [{"package": ".", "test": "a.test.js", "reason": "  "}]
+        with self.assertRaisesRegex(SystemExit, "written reason"):
+            self.findings()
 
 
 # ---------------------------------------------------------------------------

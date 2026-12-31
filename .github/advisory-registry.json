@@ -4,6 +4,7 @@
   "secret-literal grep (advisory)": {
    "workflow": "deploy-terraform-lint.yml",
    "job_id": "secret-grep-advisory",
+   "gate_script_waiver": "The secret-literal grep and sensitive variable checks apply only to the new Terraform templates. They remain advisory while those templates stabilize.",
    "owner_bead": "sq-sos84",
    "promotion_criteria": "advisory while the multi-cloud Terraform deploy templates are new; promote by moving the R4 secret-literal grep into a gating deploy-lint job once the deploy surface is proven stable on main",
    "registered": "2026-07-15"
@@ -84,6 +85,7 @@
   "Helm lint, render, and schema validation (advisory)": {
    "workflow": "deploy-lint.yml",
    "job_id": "helm-validate",
+   "gate_script_waiver": "The policy and secret-literal grep checks share a deploy validation job that downloads its validators. The job remains advisory while those downloads can interrupt validation.",
    "owner_bead": "sq-0d744",
    "promotion_criteria": "advisory: the helm-validate job runs on push/PR (path-filtered to deploy/**) and installs network-fetched helm+kubeconform. Promote by removing the (advisory) token once proven non-flaky on main",
    "registered": "2026-07-15"

@@ -25,6 +25,7 @@ import os
 import sys
 import tempfile
 import unittest
+from unittest import mock
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -75,6 +76,23 @@ def _write(d: Path, rel: str, text: str) -> str:
 
 
 class CheckFileTest(unittest.TestCase):
+    def test_indented_separator_in_description(self):
+        with tempfile.TemporaryDirectory() as t:
+            path = _write(Path(t), "skills/foo/SKILL.md",
+                          "---\r\ndescription: |\r\n  first\r\n  ---\r\n  second\r\n"
+                          "name: foo\r\n---\r\n")
+            self.assertEqual(fm.check_file(path), ([], []))
+
+    def test_indented_separator_cannot_end_the_header(self):
+        self.assertIsNotNone(fm.extract_frontmatter("---\nname: foo\ndescription: |\n  text\n  ---")[1])
+
+    def test_required_strings(self):
+        with tempfile.TemporaryDirectory() as t:
+            for value in ("false", "'   '", "[]"):
+                with self.subTest(value):
+                    path = _write(Path(t), "SKILL.md", f"---\nname: foo\ndescription: {value}\n---\n")
+                    self.assertTrue(fm.check_file(path)[0])
+
     def test_unquoted_colon_in_agent_description_is_an_error(self):
         with tempfile.TemporaryDirectory() as t:
             d = Path(t)
@@ -127,6 +145,10 @@ class CheckFileTest(unittest.TestCase):
 
 
 class DefaultPathsTest(unittest.TestCase):
+    def test_an_empty_scan_fails(self):
+        with mock.patch.object(fm, "default_paths", return_value=[]), mock.patch.object(sys, "argv", ["gate"]):
+            self.assertEqual(fm.main(), 1)
+
     def test_default_glob_covers_both_families(self):
         prev = os.getcwd()
         with tempfile.TemporaryDirectory() as t:
