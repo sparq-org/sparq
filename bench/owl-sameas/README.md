@@ -24,7 +24,7 @@ individuals declared equal via a **star** of `N-1` `owl:sameAs` edges to the cla
 ```turtle
 # class c (one of K):
 :c{c}_e0 owl:sameAs :c{c}_e1 .   …   :c{c}_e0 owl:sameAs :c{c}_e{N-1} .   # N-1 star edges
-:c{c}_e0 :p0 :v0 .   :c{c}_e1 …            # … M anchor data triples (:p0..:p{M-1})
+:c{c}_e0 :p0 :v0 .   :c{c}_e0 …            # … M anchor data triples (:p0..:p{M-1})
 ```
 
 `gen.sh` fixes `K=4` and `M=3` so a single numeric tier knob (`N`, the per-class size) drives the
@@ -33,7 +33,7 @@ dashboard scaling axis. The star (not a clique) keeps the **input linear in N** 
 
 ## Closed-form closure size (the gate)
 
-After `sparq-cli reason <corpus> ntriples owl`, the materialised closure is **fully determined** by
+After `sparq-cli reason <corpus> ntriples owl <closure.nt>`, the materialised closure is **fully determined** by
 `(K, N, M)` (these are the engine's actual emitted sizes, verified — not assumed):
 
 | quantity | value | why |

@@ -4,18 +4,16 @@
 > test environment for the sparq Solid/LWS server (`crates/sparq-lws-core`) with a bundled
 > throwaway IdP. `[FABLE]`
 >
-> **Status: ratified, mostly designed-only.** The three judgment calls in this record (§0
-> seed flag, §0/§5 no per-visitor isolation, §2 CSS + two services) were surfaced post-hoc
-> via proceed-and-document issue #2329; the steering window closed with no maintainer
-> redirect, so they stand as written — including the §6 bundled-IdP-over-fallback trade.
-> Since this record merged, a `SOLID_SERVER_SEED_DEMO` flag has landed on main (PR #2403,
-> target issue #2393) with a DIFFERENT, local-demo contract than §3.2 — see the §3.2
-> divergence note; bead B is now an alignment bead. Nothing else (manifests, compat smoke,
-> site section, deploy) is implemented or deployed. This is a THROWAWAY
-> demo design: **its auth is throwaway, not production identity**, and the LWS server itself
-> boots with an "EXPERIMENTAL parallel track" banner (`main.rs`). Every claim below is either
-> verified against origin/main / upstream source (cited) or explicitly marked
-> designed-only/to-be-validated.
+> **Status: decided, and built except for running it.** The manifests are in
+> [`deploy/demo`](../deploy/demo/README.md), the compatibility test in `deploy/demo/compat`, and the
+> deploy page of the website has the demo section. The seed flag is `SOLID_SERVER_SEED_DEMO`. No
+> public instance is documented. The three judgment calls in this record (§0 seed flag, §0/§5 no
+> per-visitor isolation, §2 CSS + two services) were surfaced post-hoc via proceed-and-document
+> issue #2329; the steering window closed with no maintainer redirect, so they stand as written —
+> including the §6 bundled-IdP-over-fallback trade. This is a THROWAWAY demo design: **its auth is
+> throwaway, not production identity**, and the LWS server itself boots with an "EXPERIMENTAL
+> parallel track" banner (`main.rs`). Every claim below is either verified against origin/main /
+> upstream source (cited) or explicitly marked designed-only/to-be-validated.
 
 ## 0. Premise check (verified against origin/main) + one load-bearing correction
 

@@ -45,7 +45,7 @@
 //! This whole module (and the `trust-framework.ttl` it pins) is behind the **default-OFF
 //! `framework-vocab`** cargo feature, so it adds **nothing** to the lean default build —
 //! it is plain `const &str` data plus a test, no new dependency, strictly additive
-//! (the same discipline as [`crate::secprop`]).
+//! (the same discipline as `crate::secprop`).
 //!
 //! The canonical machine-readable form is
 //! `ontologies/trust/trust-framework.ttl`; the `framework_ttl_iris_match_rust_constants`
@@ -167,7 +167,7 @@ pub const SEC_REQ_UK_DVS: &str = "https://w3id.org/zkp-sparql/sec-req#UkDvs";
 /// vendored `sec-req:` individuals the framework instances reference. The single source
 /// of truth the `tests` drift-check iterates — keeping the published
 /// `trust-framework.ttl` and these constants from diverging (the [`crate::vocab`] and
-/// [`crate::secprop`] discipline).
+/// `crate::secprop` discipline).
 pub const ALL_TRUSTX_IRIS: &[&str] = &[
     // trust requirements
     TRUSTX_TRUST_REQUIREMENTS,

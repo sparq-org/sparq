@@ -4,7 +4,8 @@ These loader and HTML behaviors belong to the `sparq-jsonld` API measured by the
 JSON-LD EARL report. `sparq-core`'s Graph loads JSON-LD only, never HTML, whether or not
 `html` is enabled here.
 
-For trusted local HTML fixtures, enable the default-off feature:
+Save `<script id="details" type="application/ld+json">{"urn:name":"Alice"}</script>`
+as `fixtures/page.html` under the working directory. Enable the default-off feature:
 
 ```toml
 [dependencies]

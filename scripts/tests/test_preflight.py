@@ -12,7 +12,9 @@
 
 from __future__ import annotations
 
+import contextlib
 import importlib.util
+import io
 import re
 import shutil
 import subprocess
@@ -152,6 +154,23 @@ class SuppressionRequiresAReason(unittest.TestCase):
 
 
 class AddedLineParsing(unittest.TestCase):
+    def test_space_in_path(self):
+        path = "scripts/check thing.py"
+        with mock.patch.object(pf.subprocess, "run", side_effect=[
+            mock.Mock(stdout="base"), mock.Mock(stdout=path + "\0"),
+            mock.Mock(stdout=f"+++ b/{path}\t\n@@ -0,0 +1 @@\n+def check_it():\n"),
+        ]) as run:
+            names, added = pf.collect_diff("HEAD", REPO_ROOT)
+        self.assertIn("-z", run.call_args_list[1].args[0])
+        self.assertEqual(names, [path])
+        self.assertEqual(pf.added_symbols(added), [(path, "check_it")])
+
+    def test_marker_cannot_cross_hunks(self):
+        diff = ("+++ b/scripts/a.py\n@@ -0,0 +1 @@\n"
+                "+# preflight-allow: guard-untested — other check\n"
+                "@@ -20,0 +22 @@\n+def check_it():\n")
+        self.assertEqual(pf.added_symbols(pf.parse_added(diff)), [("scripts/a.py", "check_it")])
+
     def test_only_added_lines_are_read(self) -> None:
         # Kills: reading removed or context lines — a guard DELETED by the diff
         # would otherwise be reported as newly untested.
@@ -722,6 +741,40 @@ class TheDelegateRegistryIsPinned(unittest.TestCase):
     def _by_script(self) -> dict[str, object]:
         return {d.script: d for d in pf.DELEGATES}
 
+    def test_perf_files_and_fences(self):
+        checker = REPO_ROOT / "scripts/check-no-perf-numbers.py"
+        claim = "Throughput was 7 MB/s.\n"
+        with tempfile.TemporaryDirectory() as td:
+            for path, body, rc in (
+                ("CHANGELOG.md", claim, 0),
+                ("CHANGELOG.md.notes.md", claim, 1),
+                ("guide.md", "~~~~\n~~~\n" + claim + "~~~~\n", 0),
+                ("guide.md", "~~~~\n~~~\n~~~~\n" + claim, 1),
+                ("guide.md", "~~~\n~~~example\n" + claim + "~~~\n", 0),
+                ("paper.typ", "/* notes\n*/ // perf-ok: example\n" + claim, 1),
+                ("paper.typ", "/* perf-ok: example\n" + claim + "*/\n", 0),
+                ("paper.typ", '#ev(\n "7 MB/s"\n)\n', 0),
+                ("paper.typ", "// #ev(\n" + claim + ")\n", 1),
+                ("guide.md", "Queries ran 3× faster.\n", 1),
+                ("guide.md", "Queries reached 3× the throughput.\n", 1),
+                ("guide.md", "Costs scale by 3× at the default latency_weight.\n", 0),
+                ("guide.md", "Queries ran at 4 GB/s.\n", 1),
+            ):
+                with self.subTest(path=path, body=body):
+                    (Path(td) / path).write_text(body)
+                    result = subprocess.run(
+                        [sys.executable, str(checker), "--enforce", "--honour-allowlist", path],
+                        cwd=td, capture_output=True, text=True,
+                    )
+                    self.assertEqual(result.returncode, rc, result.stdout + result.stderr)
+
+    def test_perf_paths_keep_non_ascii_names(self):
+        gate = _load("perf_docs", "check-no-perf-numbers.py")
+        with mock.patch.object(gate.subprocess, "run") as run:
+            run.return_value.stdout = "docs/café.md\0site/specs/a b.typ\0"
+            self.assertEqual(gate.tracked_sources(), ["docs/café.md", "site/specs/a b.typ"])
+            self.assertIn("-z", run.call_args.args[0])
+
     def test_every_required_repo_gate_is_delegated(self) -> None:
         # Kills: `DELEGATES = []`, and dropping ANY single delegate (e.g. G1).
         have = self._by_script()
@@ -980,6 +1033,12 @@ class ExitCodeContract(unittest.TestCase):
 class IssueReferencesAtLineStart(unittest.TestCase):
     """markdownlint MD018 reads a wrapped `#1234` as a malformed heading."""
 
+    def test_fence_kind_and_length(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            (root / "a.md").write_text("~~~~\n~~~\n#1\n```\n#2\n~~~~\n#3\n")
+            self.assertEqual([f.path for f in pf.check_issue_ref_headings(["a.md"], root)], ["a.md:7"])
+
     def test_only_an_unfenced_line_initial_reference_is_reported(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             t = _Tree(td)
@@ -994,6 +1053,69 @@ class IssueReferencesAtLineStart(unittest.TestCase):
             with mock.patch.object(pf, "DELEGATES", []):
                 rc = pf.main(["--root", str(t.root), "--changed-files", str(cf), "--quiet"])
             self.assertEqual(rc, 1)
+
+
+class ResearchCitations(unittest.TestCase):
+    """scripts/check-research-citations.py, and the note that preflight makes of it (#4525)."""
+
+    RECORD = ("`a.rs:3` and `crates/x/src/a.rs:2-4`, `x/src/a.rs:1,9`\n"
+              "`lib.rs:5` but `y/src/lib.rs:2`, `noir/dfg.rs:700`, host:8080, v1.rs:2.5, see lib.rs:4.\n"
+              "`x/src/lib.rs:4`\n")
+
+    def _tree(self, td: str) -> Path:
+        root = Path(td)
+        for path, text in {
+            "crates/x/src/a.rs": "1\n2\n3\n", "crates/x/src/lib.rs": "1\n",
+            "crates/y/src/lib.rs": "1\n2\n3\n4\n5", "research/r.md": self.RECORD,
+            "research/fine.md": "`a.rs:3`\n", "docs/d.md": "`a.rs:99`\n",
+            "scripts/check-research-citations.py":
+                (REPO_ROOT / "scripts/check-research-citations.py").read_text(),
+        }.items():
+            (root / path).parent.mkdir(parents=True, exist_ok=True)
+            (root / path).write_text(text)
+        subprocess.run(["git", "init", "-q"], cwd=root, check=True)
+        subprocess.run(["git", "add", "-A"], cwd=root, check=True)
+        return root
+
+    def _report(self, root: Path, *args: str) -> list[str]:
+        # `check=True`: the report exits 0 also when it has something to say.
+        return subprocess.run(
+            [sys.executable, "scripts/check-research-citations.py", "--root", str(root), *args],
+            cwd=root, check=True, capture_output=True, text=True).stdout.splitlines()
+
+    def test_it_lists_a_line_that_no_matching_file_has(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = self._tree(td)
+            *stale, summary = self._report(root)
+            # Not `a.rs:3` and `lib.rs:5`, the last lines, and not docs/d.md.
+            self.assertEqual(stale, [
+                "research/r.md:1: `crates/x/src/a.rs:2-4` but crates/x/src/a.rs has 3 lines",
+                "research/r.md:1: `x/src/a.rs:1,9` but crates/x/src/a.rs has 3 lines",
+                "research/r.md:3: `x/src/lib.rs:4` but crates/x/src/lib.rs has 1 lines"])
+            self.assertTrue(summary.startswith("9 citations"), summary)
+            self.assertIn("3 past the end of the file, 1 of a file", summary)
+            self.assertEqual(self._report(root, "--all")[3],
+                             "research/r.md:2: `noir/dfg.rs:700` names no file in this repository")
+
+    def test_a_short_name_means_the_longest_file_it_can_be(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = self._tree(td)
+            (root / "research/r.md").write_text("`lib.rs:5` `lib.rs:6`\n")
+            self.assertEqual(self._report(root, "research/r.md")[:-1], [
+                "research/r.md:1: `lib.rs:6` but the longest of 2, crates/y/src/lib.rs, has 5 lines"])
+
+    def test_preflight_notes_it_for_a_changed_record_and_still_passes(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = self._tree(td)
+            self.assertEqual(len(pf.research_citation_note(["research/r.md"], root)), 4)
+            self.assertEqual(pf.research_citation_note(["research/fine.md", "docs/d.md"], root), [])
+            cf = root / "changed.txt"
+            cf.write_text("research/r.md\n")
+            out = io.StringIO()
+            with mock.patch.object(pf, "DELEGATES", []), contextlib.redirect_stdout(out):
+                rc = pf.main(["--root", str(root), "--changed-files", str(cf), "--quiet"])
+            self.assertEqual(rc, 0)
+            self.assertIn("research/r.md:1: `x/src/a.rs:1,9`", out.getvalue())
 
 
 class NonMechanicalObligationsAreStated(unittest.TestCase):

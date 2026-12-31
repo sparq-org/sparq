@@ -115,3 +115,31 @@ test("windowSummary: row count, and 'empty window' when the watermark jumped a g
   );
   assert.equal(windowSummary(empty), "[60, 120) — empty window");
 });
+
+test("malformed window tables fail at the affected window", () => {
+  for (const results of [null, [], {}, { head: { vars: [] } },
+    { head: { vars: ["s"] }, results: { bindings: [null] } }]) {
+    const windows = [...JSON.parse(AVG_PUSH), { start: 60, end: 120, results }];
+    assert.throws(() => parseClosedWindows(JSON.stringify(windows)), /closed window 1/);
+  }
+});
+
+test("window tables retain language direction, blank nodes and unbound cells", () => {
+  const results = {
+    head: { vars: ["s", "constructor", "label"] },
+    results: { bindings: [
+      { s: { type: "bnode", value: "b" }, label: { type: "literal", value: "hi", "xml:lang": "en", "its:dir": "ltr" } },
+      {},
+    ] },
+  };
+  const [w] = parseClosedWindows(JSON.stringify([{ start: 0, end: 1, results }]));
+  assert.deepEqual(windowCells(w).rows, [["_:b", "", '"hi"@en--ltr'], ["", "", ""]]);
+  assert.equal(windowSummary(w), "[0, 1) — 2 rows");
+});
+
+test("window bounds must be exact non-negative timestamps in order", () => {
+  const [{ results }] = JSON.parse(AVG_PUSH);
+  for (const [start, end] of [[-1, 1], [5, 4], [1, 1], [1.5, 2], [0, 2 ** 53]]) {
+    assert.throws(() => parseClosedWindows(JSON.stringify([{ start, end, results }])), /closed window 0/);
+  }
+});

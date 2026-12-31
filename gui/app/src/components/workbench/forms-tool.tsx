@@ -15,7 +15,7 @@ import { useFormDraft, type StoredForm } from "@/components/workbench/use-form-d
 import { useKeptFocus } from "@/components/workbench/use-kept-focus";
 import { useHandoff, useWorkbench } from "@/components/workbench/workbench-context";
 import { createFormCache } from "@/lib/forms-wasm";
-import { formLeaveDecision } from "@/lib/form-draft";
+import { formLeaveDecision, mirrorEdit } from "@/lib/form-draft";
 import { FORM_RESOURCE_LIMIT, useEngine, type FormResource } from "@/lib/engine-context";
 import {
   deriveForm,
@@ -433,7 +433,7 @@ export function FormsTool() {
                     // A late workspace response must not replace edits made while it loaded.
                     requestGeneration.current += 1;
                     setSelection(null);
-                    setManual({ form: next, edited: true });
+                    setManual({ form: mirrorEdit(manual.form, next), edited: true });
                   }}
                 />
               </>
