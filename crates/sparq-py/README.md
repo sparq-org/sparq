@@ -62,10 +62,9 @@ g.ask("PREFIX ex: <http://ex/> ASK { ex:alice ex:knows ex:bob }")   # -> True
   closure over the **default graph** in place (named graphs carried across
   untouched) and return the entailed-triple count; `g.inconsistencies()` reports the
   OWL 2 RL clash list. Notation3 rules load via `sparq.Graph.load_n3(...)` or apply
-  to an existing graph with `g.reason_n3_with(rules)` — the graph's blank nodes are
-  renamed under a reserved `sparqg` prefix first, so a rule's blank-node label
-  cannot alias an existing data node; RDF 1.2 triple terms have no N3 form and are
-  rejected there.
+  to an existing graph with `g.reason_n3_with(rules)`. The latter rejects existing RDF 1.2 triple terms
+  in the default graph and prefixes its blank node labels with `sparqg`.
+  Reserve that prefix for data when writing rules.
 - **Opt-in BM25 full-text search** — `g.text_search("ali*")` (ranked
   `[(Term, score), …]`; `any=True` for OR, `limit=n` for top-n) and the `text:`
   magic predicates inside plain SPARQL via `g.query_text(...)` (`text:matches` AND,

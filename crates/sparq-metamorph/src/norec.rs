@@ -106,6 +106,7 @@ fn is_boolean_true(term: &sparq_difftest::Term) -> bool {
             datatype,
             lang: None,
         } => {
+            let lexical = lexical.trim_matches([' ', '\t', '\r', '\n']);
             datatype == "http://www.w3.org/2001/XMLSchema#boolean"
                 && (lexical == "true" || lexical == "1")
         }

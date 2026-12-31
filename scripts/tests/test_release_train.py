@@ -213,6 +213,40 @@ class Decisions(unittest.TestCase):
         self.assertEqual((d.action, d.issue, d.retry_tag), ("WAIT_PENDING", "publish.yml failed", False))
 
 
+    def test_look_again_soon_only_while_a_release_is_on_its_way(self):
+        def again(state):
+            return train.again(state, decide(state))
+
+        old = train.FOLLOW
+        pending = replace(DUE, pending_at=NOW - HOUR, health="unknown")
+        for state in (
+            DUE,
+            replace(DUE, pr=None),
+            replace(DUE, health="unknown"),
+            replace(DUE, pr=replace(PR, checks_passed=False)),
+            replace(DUE, pr=replace(PR, current=False)),
+            replace(DUE, target="0.5.0"),
+            pending,
+            replace(pending, health="red"),  # post-merge.yml can still repeat a job without a runner
+        ):
+            self.assertTrue(again(state), decide(state))
+        for state in (
+            HELD,
+            replace(DUE, target=None),
+            replace(DUE, settings=None),
+            replace(DUE, settings=Settings("paused")),
+            replace(DUE, pr=None, settings=Settings("paused")),
+            replace(DUE, health="red"),
+            replace(DUE, foreign="unowned commit"),
+            replace(DUE, failed_run="publish.yml failed"),
+            replace(DUE, last_tag_at=NOW - HOUR),
+            replace(DUE, pr=None, last_tag_at=NOW - HOUR),
+            replace(DUE, pr=replace(PR, checks_passed=False, generated_at=NOW - old)),
+            replace(pending, pending_at=NOW - old),
+        ):
+            self.assertFalse(again(state), decide(state))
+
+
 class Actions(unittest.TestCase):
     def setUp(self):
         self.stack = ExitStack()
@@ -1461,6 +1495,16 @@ class GitBoundary(Repository):
                 calls["propose"].assert_called_once_with(None, "0.4.9")
             push.reset_mock()
             calls["propose"].reset_mock()
+            # A stale proposal opens unless its version already has a PR, which can hold the queue.
+            for pr in (None, pull_json() | {"title": branch.title("0.4.10")}):
+                calls["proposal"].return_value = pr
+                with mock.patch.object(train, "tip", return_value=changed):
+                    train.run("propose", env, self.repo)
+                push.assert_called_once_with(self.repo, branch.create_commit(self.repo, self.info, tree), "")
+                calls["propose"].assert_called_once_with(pr, "0.4.9")
+                push.reset_mock()
+                calls["propose"].reset_mock()
+            calls["proposal"].return_value = pull_json()
             for tips in ([changed, changed], [self.base, self.base], [self.main, newer]):
                 with mock.patch.object(train, "tip", side_effect=tips), redirect_stdout(io.StringIO()) as log:
                     train.run("propose", env, self.repo)
@@ -1488,7 +1532,7 @@ class GitBoundary(Repository):
         ):
             self.assertEqual(train.main(["decide"]), 0)
             self.assertIn("MERGE", (self.repo / "summary").read_text())
-            self.assertIn("dry_run=true\nact=true", (self.repo / "outputs").read_text())
+            self.assertIn("dry_run=true\nact=true\nagain=true", (self.repo / "outputs").read_text())
             for job in ("merge", "propose"):
                 self.assertEqual(train.main([job]), 1)
             with mock.patch.dict(os.environ, GITHUB_EVENT_NAME="pull_request"):

@@ -399,3 +399,35 @@ test("parseGraphStats skips a defensive named-graph row that does not bind ?g", 
     { iri: "http://ex/g1", isDefault: false, count: 3 },
   ]);
 });
+
+test("query forms survive fragment IRIs and comments between prologue tokens", () => {
+  assert.equal(classifyQueryForm("PREFIX :<urn:ns#> ASK{}"), "ask");
+  assert.equal(classifyQueryForm("# hi\rBASE <https://ex/#> PREFIX ex: # note\r<urn:x#> DESCRIBE ex:a"), "describe");
+  assert.equal(classifyQueryForm("PREFIX a.b:<urn:x#>CONSTRUCT WHERE { ?s ?p ?o }"), "construct");
+  assert.equal(classifyQueryForm('VERSION "1.2" ASK {}'), "ask");
+});
+
+test("dispatch reads whole keywords with SPARQL separators", () => {
+  for (const update of ["INSERT\tDATA {}", "DELETE\rWHERE {}", "LOAD<urn:x>", "CLEAR# note\rALL"]) {
+    assert.equal(classifyQueryForm(update), "update", update);
+  }
+  for (const word of ["ASKED", "CONSTRUCTOR", "DESCRIBES", "INSERTED"]) {
+    assert.equal(classifyQueryForm(word), "select", word);
+  }
+});
+
+test("a malformed count cannot contribute a numeric prefix", () => {
+  for (const value of ["12junk", "1.5", "2e3", "-1"]) {
+    assert.equal(parseGraphStats({ results: { bindings: [{ c: count(value) }] } }, {})[0].count, 0);
+  }
+});
+
+test("unrecognised media types leave format selection to the file name", () => {
+  assert.equal(formatFromContentType("constructor"), undefined);
+  assert.equal(formatFromContentType("__proto__"), undefined);
+  assert.equal(guessFormat("https://ex/data.NQ?x=.ttl"), "nquads");
+});
+
+test("a leading byte order mark does not obscure a graph query", () => {
+  assert.equal(classifyQueryForm("\uFEFFDESCRIBE<urn:x>"), "describe");
+});

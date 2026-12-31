@@ -109,7 +109,7 @@ function rejectedReasonUnsupported(accept: string[]): string {
  * single-file cap second, then `File.text()` — a per-file read failure becomes a rejection,
  * never an exception and never a silent drop.
  */
-async function readFiles(picked: PickResult, opts: IngestOptions): Promise<IngestResult> {
+export async function readFiles(picked: PickResult, opts: IngestOptions): Promise<IngestResult> {
   const accepted: IngestedFile[] = [];
   const rejected: RejectedFile[] = [...picked.rejected];
   for (const { file } of picked.files) {
@@ -258,8 +258,18 @@ export async function collectDroppedFiles(dataTransfer: DataTransfer | null): Pr
     // Synchronous extraction — no await before this loop completes (see doc comment).
     for (const item of Array.from(dataTransfer.items)) {
       if (item.kind !== "file") continue;
-      const entry = typeof item.webkitGetAsEntry === "function" ? item.webkitGetAsEntry() : null;
-      const file = item.getAsFile();
+      let entry: FileSystemEntry | null = null;
+      let file: File | null;
+      try {
+        entry = item.webkitGetAsEntry?.() ?? null;
+        file = item.getAsFile();
+      } catch (err) {
+        rejected.push({
+          name: entry?.name ?? "(unreadable item)",
+          reason: `could not be read: ${errorMessage(err)}`,
+        });
+        continue;
+      }
       if (entry?.isDirectory) {
         rejected.push({
           name: entry.name || file?.name || "(directory)",

@@ -17,7 +17,7 @@ import { TIER_LABEL, TIER_VARIANT } from "@/data/surfaces";
 export const metadata: Metadata = {
   title: "MPC £100k secure threshold",
   description:
-    "Four flatmates learn only whether their combined income clears a £100k threshold — no salary, and not even the exact total, is revealed. A faithful in-tab illustration of the sparq-mpc secure-threshold protocol — not the hardened crate, and not a proof of correctness.",
+    "Simulate four flatmates testing whether their combined income reaches £100k. The browser shows the example amounts and the verdict. This illustration provides no privacy or proof of correctness.",
 };
 
 const REPO_URL = "https://github.com/sparq-org/sparq";
@@ -53,9 +53,8 @@ export default function MpcFlagshipPage() {
 
       {/* One-line caption. */}
       <p className="measure text-sm text-muted-foreground">
-        Set each party&rsquo;s private income and run the secure threshold: the page reveals
-        only the yes/no verdict bit — not any salary, and not even the exact total — and the
-        share matrix shows exactly what crosses the wire.
+        Use example incomes only. The simulation shows the shares and the yes/no verdict.
+        It also displays each income and the total crossed out.
       </p>
 
       {/* The protocol explanation + the FULL security caveat — behind a closed disclosure. */}
@@ -65,59 +64,50 @@ export default function MpcFlagshipPage() {
         </summary>
         <div className="mt-3 space-y-3 text-muted-foreground">
           <p>
-            Four flatmates want a £100k mortgage together. The lender needs only one bit:{" "}
+            Four flatmates apply for a mortgage together. The lender asks one question.{" "}
             <strong className="text-foreground">
-              does their combined income clear £100,000?
+              Does their combined income reach £100,000?
             </strong>{" "}
-            Secure multi-party computation lets them jointly compute that bit without anyone
-            disclosing a salary. Each party splits its value into{" "}
-            <strong className="text-foreground">random shares</strong> (any single share is a
-            uniform random number that leaks nothing), addition is free over shares, and a
-            secure comparison opens only the boolean total ≥ £100k — never the total itself.
-            This mirrors the native <code className="font-mono">sparq-mpc</code> crate
-            (30k + 28k + 26k + 24k = 108k →{" "}
-            <strong className="text-foreground">true</strong>).
+            The simulation splits each income into{" "}
+            <strong className="text-foreground">random shares</strong>, adds the shares
+            locally and reconstructs the total to test total ≥ £100k. The native{" "}
+            <code className="font-mono">sparq-mpc</code> comparison uses strict greater-than,
+            so exactly £100k passes only in the demo. Both give the same answer for
+            30k + 28k + 26k + 24k = 108k →{" "}
+            <strong className="text-foreground">true</strong>.
           </p>
           <p>
             <strong className="text-foreground">What this demo is, and is not.</strong> This
             page is a{" "}
             <strong className="text-foreground">
               client-side illustration of the protocol shape
-            </strong>
-            , not the hardened crate running in your browser — the{" "}
-            <code className="font-mono">sparq-mpc</code> crate is deliberately native-only and
-            absent from the wasm bundle, so nothing cryptographic runs here. The in-tab code
-            uses simple additive (n-of-n) secret sharing with{" "}
-            <code className="font-mono">Math.random</code> to make the &ldquo;shares reveal
-            nothing&rdquo; / &ldquo;addition is free&rdquo; properties visible; the real crate
-            uses honest-majority{" "}
-            <strong className="text-foreground">Shamir t-of-n</strong> sharing and a
-            bit-decomposition secure comparison.
+            </strong>. The in-tab code uses additive (n-of-n) sharing with{" "}
+            <code className="font-mono">Math.random</code>. All parties run in one tab.
+            The native comparison uses{" "}
+            <strong className="text-foreground">Shamir sharing</strong> with a reconstruction
+            threshold of t + 1 and compares secret-shared bits to produce a verdict.
           </p>
           <p>
             Even the native crate makes{" "}
             <strong className="text-foreground">no production security claim</strong>. It is
-            honest-majority <strong className="text-foreground">semi-honest</strong> only —
-            confidentiality holds against parties that follow the protocol but try to learn
-            more, <strong className="text-foreground">not</strong> against actively-cheating
-            (malicious) parties, and assumes an honest majority. The collaborative
-            zero-knowledge <em>proof of correctness and source-attestation</em> layer is a{" "}
-            <strong className="text-foreground">stub</strong> that returns{" "}
+            designed for an honest majority and <strong className="text-foreground">semi-honest</strong>{" "}
+            parties who follow the protocol but try to learn more. The comparison assumes
+            at most t colluding parties and offers no guarantee against active cheating.
+            The collaborative
+            zero-knowledge <em>proof of correctness and source-attestation</em> layer is
+            unimplemented. The <strong className="text-foreground">test stubs</strong> return{" "}
             <code className="font-mono">NotYetImplemented</code> (beads{" "}
             <code className="font-mono">sq-9hrn</code> / <code className="font-mono">sq-qhy4</code>),
             so this demo does <strong className="text-foreground">not</strong> prove the result
-            is correct — there is no soundness guarantee, only that the disclosure pattern is
-            minimal under the semi-honest, honest-majority assumption. No external
-            cryptographer has reviewed sparq&rsquo;s bespoke MPC; treat it as a research /
-            explainer artifact, not a certified secure-computation system.
+            is correct. Treat this unaudited research demo as an illustration only.
           </p>
           <p className="flex flex-wrap gap-4">
             <Link
               className="inline-flex items-center gap-1 text-primary underline-offset-4 hover:underline"
-              href="/capabilities#privacy"
+              href="/capabilities/#privacy"
             >
               <Info className="size-3.5" aria-hidden="true" />
-              The MPC surface in depth
+              Privacy capabilities
             </Link>
             <a
               className="inline-flex items-center gap-1 text-primary underline-offset-4 hover:underline"

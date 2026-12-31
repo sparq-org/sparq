@@ -23,6 +23,20 @@ import { downloadText } from "@/lib/download";
 import { EXPORT_FORMATS, EXPORT_FORMAT_META, exportFilename, type ExportFormat } from "@/lib/rdf-format";
 
 /**
+ * What a reader of the exported `text` will miss. JSON-LD has no form for triple terms, so the
+ * writer gives them as an `@id` that is not an IRI, and a reader skips those facts.
+ */
+function lossNote(format: ExportFormat, text: string): string | null {
+  if (format !== "jsonld") return null;
+  const count = text.match(/"@id":\s*"<<\(/g)?.length ?? 0;
+  if (count === 0) return null;
+  return (
+    `JSON-LD has no form for triple terms, so readers will skip ` +
+    `${count === 1 ? "1 fact" : `${count.toLocaleString()} facts`} of this file. TriG keeps them.`
+  );
+}
+
+/**
  * The "Export data…" control for the left rail's datasets tree: a dashed teal trigger (sibling of
  * the "+ Import data…" affordance) that opens a small menu of the export serialisations. Selecting
  * one serialises the whole live store and downloads it. Disabled until the engine is ready with a
@@ -31,12 +45,14 @@ import { EXPORT_FORMATS, EXPORT_FORMAT_META, exportFilename, type ExportFormat }
 export function ExportDataMenu() {
   const { status, storeSize, exportStore } = useEngine();
   const [error, setError] = React.useState<string | null>(null);
+  const [note, setNote] = React.useState<string | null>(null);
 
   const disabled = status.kind !== "ready" || storeSize === 0;
 
   const onExport = React.useCallback(
     (format: ExportFormat) => {
       setError(null);
+      setNote(null);
       const meta = EXPORT_FORMAT_META[format];
       try {
         const text = exportStore(format);
@@ -45,6 +61,7 @@ export function ExportDataMenu() {
           return;
         }
         downloadText(exportFilename(format), text, meta.mime);
+        setNote(lossNote(format, text));
       } catch (e) {
         setError(e instanceof Error ? e.message : String(e));
       }
@@ -113,6 +130,16 @@ export function ExportDataMenu() {
         >
           <AlertTriangle className="mt-0.5 size-3 shrink-0" />
           <span>{error}</span>
+        </p>
+      )}
+      {note && (
+        <p
+          role="status"
+          data-export-feedback="note"
+          className="mt-1 flex items-start gap-1.5 px-1 text-[11px] text-muted-foreground"
+        >
+          <AlertTriangle className="mt-0.5 size-3 shrink-0 text-[var(--warning)]" />
+          <span>{note}</span>
         </p>
       )}
     </div>
