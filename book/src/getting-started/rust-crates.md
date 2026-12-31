@@ -22,7 +22,7 @@ crates.io publication is still pending; until then, build from source.
 | [`sparq-hdt`](https://crates.io/crates/sparq-hdt) | HDT archive loading | [Data formats](https://github.com/sparq-org/sparq/blob/main/skills/data-formats/SKILL.md) |
 | [`sparq-serve`](https://crates.io/crates/sparq-serve) | Serving layer under the HTTP server | [HTTP server](https://github.com/sparq-org/sparq/blob/main/skills/http-server/SKILL.md) |
 | [`sparq-server`](https://crates.io/crates/sparq-server) | SPARQL 1.1 Protocol / Graph Store HTTP server | [HTTP server](https://github.com/sparq-org/sparq/blob/main/skills/http-server/SKILL.md) |
-| [`sparq-cli`](https://crates.io/crates/sparq-cli) | The `sparq` command-line tool | [CLI](https://github.com/sparq-org/sparq/blob/main/skills/cli/SKILL.md) |
+| [`sparq-cli`](https://crates.io/crates/sparq-cli) | The `sparq-cli` command-line tool | [CLI](https://github.com/sparq-org/sparq/blob/main/skills/cli/SKILL.md) |
 
 The SPARQL parser ships as [`sparq-spargebra`](https://crates.io/crates/sparq-spargebra),
 oxigraph's `spargebra` with sparq's conformance and hardening patches.
