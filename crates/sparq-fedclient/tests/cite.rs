@@ -4,9 +4,11 @@
 
 use oxrdf::Term;
 use sparq_core::Graph;
-use sparq_fedclient::{cite, more_data_only_adds, Cited, QueryError};
+use sparq_engine::QueryBudget;
+use sparq_fedclient::{cite, cite_with_budget, more_data_only_adds, Cited, QueryError};
 use std::collections::BTreeSet;
 use std::fmt::Write;
+use std::time::Instant;
 
 /// One dataset with the triples of each document in its graph and in the default graph.
 fn dataset<'a>(documents: impl IntoIterator<Item = (&'a str, String)>) -> Graph {
@@ -226,6 +228,38 @@ fn other_queries_are_refused() {
     assert!(refused("CONSTRUCT WHERE { ?s ?p ?o }").contains("CONSTRUCT"));
     let invalid = cite(&data, "SELECT").unwrap_err();
     assert!(matches!(invalid, QueryError::Syntax(_)));
+}
+
+/// The limits hold for the query and for the search for its sources.
+#[test]
+fn limits_are_an_error() {
+    let data = dataset([
+        ("d1", triples("ann name \"Ann\"")),
+        ("d2", triples("ann name \"Ann\"")),
+        ("d3", triples("ann name \"Ann\"")),
+    ]);
+    let query = "SELECT ?n { <urn:ann> <urn:name> ?n }";
+    let none = QueryBudget::unlimited();
+    let rows = |max: usize| QueryBudget {
+        max_rows: Some(max),
+        ..QueryBudget::unlimited()
+    };
+    let late = QueryBudget {
+        deadline: Some(Instant::now()),
+        ..QueryBudget::unlimited()
+    };
+    for (budget, fits) in [
+        (none, true),
+        (rows(3), true),
+        (rows(2), false),
+        (late, false),
+    ] {
+        match cite_with_budget(&data, query, &budget) {
+            Ok(found) => assert!(fits && found.rows[0].sources.len() == 3),
+            Err(QueryError::Engine(why)) => assert!(!fits, "{why}"),
+            Err(why) => panic!("{why}"),
+        }
+    }
 }
 
 /// xorshift64*

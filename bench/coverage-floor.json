@@ -200,6 +200,9 @@
     "sparq-parse": {
       "floor": 91
     },
+    "sparq-pod-chat": {
+      "floor": 94
+    },
     "sparq-pod-mirror": {
       "floor": 98
     },

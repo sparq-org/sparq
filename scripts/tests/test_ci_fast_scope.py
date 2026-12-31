@@ -244,6 +244,7 @@ class Plan(PlannerCase):
             "crates/sparq-engine-service/src/service.rs",
             "crates/sparq-fedclient/src/lib.rs",
             "crates/sparq-fedclient-wasm/src/lib.rs",
+            "crates/sparq-pod-chat/src/lib.rs",
             "crates/sparq-pod-mirror/src/lib.rs",
             "crates/sparq-prov-wasm/src/lib.rs",
             "crates/sparq-hdt/src/lib.rs",

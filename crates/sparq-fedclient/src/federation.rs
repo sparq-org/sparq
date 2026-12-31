@@ -49,7 +49,7 @@ mod partial;
 mod paths;
 mod rewrite;
 
-pub use cited::{cite, Cited, CitedRow};
+pub use cited::{cite, cite_with_budget, Cited, CitedRow};
 pub use partial::{more_data_only_adds, Outcome, PartialAnswer};
 
 use crate::discovery::{discover, Fetcher};

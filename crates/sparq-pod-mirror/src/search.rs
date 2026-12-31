@@ -6,7 +6,8 @@ use oxrdf::vocab::xsd;
 use oxrdf::{BlankNode, NamedNode, Term};
 use sparq_text::{Collection, OtherWords, Ranked, WordCounts};
 use sparq_vectors::{
-    Embedder, EmbeddingMetric, EmbeddingProvenance, Normalization, QueryVector, VectorCollection,
+    fuse_rrf, Embedder, EmbeddingMetric, EmbeddingProvenance, Normalization, QueryVector,
+    VectorCollection, RRF_K,
 };
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
@@ -19,7 +20,7 @@ pub struct Passage {
     pub subject: NamedNode,
 }
 
-/// What [`Mirror::search`] or [`Mirror::nearest`] found.
+/// What a search in the [`Mirror`] found.
 #[derive(Debug, Clone)]
 pub struct Found {
     /// Each passage with its score, the best first. All of them could be read during the call.
@@ -69,6 +70,19 @@ impl Mirror {
     }
 
     fn ranked(&mut self, words: &str, limit: usize, rank: Rank) -> Found {
+        self.index_words();
+        let hits = self.confirm_here(|mirror| {
+            let hits = mirror.by_words(words, limit, rank);
+            let sources = resources(&hits);
+            Ok((hits, sources))
+        });
+        Found {
+            hits: hits.expect("the index has the resources of the graph"),
+            missing: self.missing(),
+        }
+    }
+
+    fn index_words(&mut self) {
         if self.indexes.words.is_none() {
             let empty = Indexes {
                 words: Some(Collection::new()),
@@ -76,16 +90,12 @@ impl Mirror {
             };
             self.indexes.words = self.fill(empty).words;
         }
-        let hits = self.confirm_here(|mirror| {
-            let index = mirror.indexes.words.as_ref().expect(BUILT);
-            let hits = rank(index, &index.count(words), limit).map_err(|e| e.to_string())?;
-            let hits: Vec<_> = hits.into_iter().map(|hit| (hit.key, hit.score)).collect();
-            Ok((hits.clone(), resources(&hits)))
-        });
-        Found {
-            hits: hits.expect("the index has the resources of the graph and its own words"),
-            missing: self.missing(),
-        }
+    }
+
+    fn by_words(&self, words: &str, limit: usize, rank: Rank) -> Vec<(Passage, f32)> {
+        let index = self.indexes.words.as_ref().expect(BUILT);
+        let hits = rank(index, &index.count(words), limit).expect("the same index counted");
+        hits.into_iter().map(|hit| (hit.key, hit.score)).collect()
     }
 
     /// Sets what turns texts into vectors for [`nearest`](Self::nearest). It gets every text of
@@ -105,28 +115,99 @@ impl Mirror {
         self
     }
 
+    /// Whether [`with_embedder`](Self::with_embedder) was called.
+    pub fn has_embedder(&self) -> bool {
+        self.indexes.vectors.is_some()
+    }
+
     /// The best `limit` passages by the cosine between their vector and that of `question`,
     /// otherwise like [`search`](Self::search).
     ///
     /// The first call embeds all texts, and later ones what changed. It is an error if the
     /// embedder fails, or if there is none.
     pub fn nearest(&mut self, question: &str, limit: usize) -> Result<Found, String> {
-        let vectors = self.indexes.vectors.as_ref();
-        let vectors = vectors.ok_or("the mirror has no embedder")?;
-        let query = QueryVector {
-            provenance: pipeline(),
-            vector: vectors.embed(&[question])?.remove(0),
-        };
+        let question = self.embedded(question)?;
         let hits = self.confirm_here(|mirror| {
-            let vectors = mirror.indexes.vectors.as_mut().expect(BUILT);
-            vectors.embed_waiting()?;
-            let hits = vectors.known.nearest(&query, limit)?.hits;
-            Ok((hits.clone(), resources(&hits)))
+            let hits = mirror.by_meaning(&question, limit)?;
+            let sources = resources(&hits);
+            Ok((hits, sources))
         })?;
         Ok(Found {
             hits,
             missing: self.missing(),
         })
+    }
+
+    /// The best `limit` passages for a question in everyday words, otherwise like
+    /// [`search`](Self::search). This joins the ranks of [`search_any`](Self::search_any) and, if
+    /// there is an embedder, of [`nearest`](Self::nearest) with [`fuse_rrf`]. A score comes from
+    /// these ranks and means nothing outside of its list.
+    pub fn find(&mut self, question: &str, limit: usize) -> Result<Found, String> {
+        self.index_words();
+        let vector = match self.has_embedder() {
+            true => Some(self.embedded(question)?),
+            false => None,
+        };
+        let depth = limit.max(100);
+        let hits = self.confirm_here(|mirror| {
+            let mut lists = vec![mirror.by_words(question, depth, Collection::search_any)];
+            if let Some(vector) = &vector {
+                lists.push(mirror.by_meaning(vector, depth)?);
+            }
+            let ranked = |list: Vec<(Passage, f32)>| -> Vec<_> {
+                list.into_iter()
+                    .map(|(p, score)| (p, score.into()))
+                    .collect()
+            };
+            let lists: Vec<_> = lists.into_iter().map(ranked).collect();
+            let lists: Vec<_> = lists.iter().map(|list| &list[..]).collect();
+            let hits = fuse_rrf(&lists, RRF_K, limit).into_iter();
+            let hits: Vec<_> = hits.map(|(p, score)| (p, score as f32)).collect();
+            let sources = resources(&hits);
+            Ok((hits, sources))
+        })?;
+        Ok(Found {
+            hits,
+            missing: self.missing(),
+        })
+    }
+
+    fn embedded(&self, question: &str) -> Result<QueryVector, String> {
+        let vectors = self.indexes.vectors.as_ref();
+        let vectors = vectors.ok_or("the mirror has no embedder")?;
+        Ok(QueryVector {
+            provenance: pipeline(),
+            vector: vectors.embed(&[question])?.remove(0),
+        })
+    }
+
+    fn by_meaning(
+        &mut self,
+        question: &QueryVector,
+        limit: usize,
+    ) -> Result<Vec<(Passage, f32)>, String> {
+        let vectors = self.indexes.vectors.as_mut().expect(BUILT);
+        vectors.embed_waiting()?;
+        Ok(vectors.known.nearest(question, limit)?.hits)
+    }
+
+    /// What the resource of a passage says about its subject: each property with its value, in
+    /// alphabetical order. Those of a blank node count for the subject that its text belongs to.
+    pub fn about(&self, passage: &Passage) -> Vec<(NamedNode, Term)> {
+        let triples = self.triples_of(&passage.resource);
+        let owners = owners(&triples);
+        let mut about = Vec::new();
+        for [subject, property, value] in &triples {
+            let owner = owner(subject, &owners, &passage.resource);
+            if let (Term::NamedNode(property), true) = (property, *owner == passage.subject) {
+                if !matches!(value, Term::BlankNode(_)) {
+                    about.push((property.clone(), value.clone()));
+                }
+            }
+        }
+        about.sort_by_cached_key(|(property, value)| (property.clone(), value.to_string()));
+        about.dedup();
+        about
     }
 
     /// `empty` with the texts of all resources.
@@ -233,19 +314,26 @@ fn passages<'a>(
         if texts.is_empty() {
             continue;
         }
-        let subject = match subject {
-            Term::NamedNode(name) => name,
-            Term::BlankNode(b) => owners.get(b).copied().unwrap_or(resource),
-            _ => resource,
-        };
         let passage = Passage {
             resource: resource.clone(),
-            subject: subject.clone(),
+            subject: owner(subject, &owners, resource).clone(),
         };
         found.entry(passage).or_default().extend(texts);
     }
     found.values_mut().for_each(|texts| texts.sort_unstable());
     found
+}
+
+fn owner<'a>(
+    subject: &'a Term,
+    owners: &HashMap<&BlankNode, &'a NamedNode>,
+    resource: &'a NamedNode,
+) -> &'a NamedNode {
+    match subject {
+        Term::NamedNode(name) => name,
+        Term::BlankNode(b) => owners.get(b).copied().unwrap_or(resource),
+        _ => resource,
+    }
 }
 
 /// The strings in an object, also those inside a triple term.

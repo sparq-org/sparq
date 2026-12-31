@@ -39,11 +39,13 @@ mod search;
 mod view;
 
 pub use search::{Found, Passage};
+pub use sparq_fedclient::{Cited, CitedRow};
 
 use oxrdf::{NamedNode, Term};
 use sparq_core::dict::Id;
 use sparq_core::Graph;
-use sparq_fedclient::{cite, more_data_only_adds, Cited, SignedHttp, Transport};
+use sparq_engine::QueryBudget;
+use sparq_fedclient::{cite_with_budget, more_data_only_adds, SignedHttp, Transport};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 use view::{relabel, Triple, View};
@@ -189,6 +191,19 @@ impl Mirror {
         self.pods.iter().filter_map(failed).collect()
     }
 
+    /// The storage of each pod that was loaded, also of those that failed.
+    pub fn storages(&self) -> impl Iterator<Item = &str> {
+        self.pods.iter().map(|pod| &pod.storage[..])
+    }
+
+    /// Each resource, behind the storage of its pod.
+    pub fn resources(&self) -> impl Iterator<Item = (&str, &NamedNode)> {
+        self.pods.iter().flat_map(|pod| {
+            let names = pod.view.iter().flat_map(|view| view.keys());
+            names.map(|name| (&pod.storage[..], name))
+        })
+    }
+
     /// The storage of the pod that `resource` was copied from.
     pub fn storage_of(&self, resource: &NamedNode) -> Option<&str> {
         self.pod_of(resource).map(|pod| &self.pods[pod].storage[..])
@@ -272,8 +287,18 @@ impl Mirror {
     /// A resource that is new, or that changed and wasn't part of the answer, is unknown until
     /// the pod is [loaded](Self::load) again.
     pub fn query(&mut self, sparql: &str) -> Result<Answer, String> {
+        self.query_with_budget(sparql, &QueryBudget::unlimited())
+    }
+
+    /// [`query`](Self::query) with limits, for queries that someone else wrote. They count as in
+    /// [`cite_with_budget`], and the requests to the pods have only their own time limit.
+    pub fn query_with_budget(
+        &mut self,
+        sparql: &str,
+        budget: &QueryBudget,
+    ) -> Result<Answer, String> {
         let found = self.confirm(|graph| {
-            let found = cite(graph, sparql).map_err(|e| e.to_string())?;
+            let found = cite_with_budget(graph, sparql, budget).map_err(|e| e.to_string())?;
             let sources = found.rows.iter().flat_map(|row| &row.sources);
             let sources = sources.cloned().collect();
             Ok((found, sources))

@@ -1,7 +1,7 @@
 # Search and conversation over data in about 100 Solid pods
 
 **Status:** design record, 2026-12-30, for [#2948](https://github.com/sparq-org/sparq/issues/2948)
-(bead `sq-0xquh`). Nothing described here as proposed is built. It continues
+(bead `sq-0xquh`). Steps 1 to 6 of the plan (§10) have been built since. It continues
 [`structure-aware-vectorisation.md`](structure-aware-vectorisation.md), which covers one graph.
 Statements about the code were checked against `main` at `81173eef5`. The record holds no
 measurements of sparq. Numbers from papers carry their source.
@@ -272,7 +272,8 @@ pod needs to return only what beats it. The result stays exact and the answers g
 | Remote text search | The words of the question. In round 2 also how often they occur in the other pods together (§5.3) | Nothing |
 | Remote vector search | In effect the question. Vectors can be turned back: [Morris et al. 2023](https://doi.org/10.18653/v1/2023.emnlp-main.765) (not read in full) recovered 92 % of texts of 32 tokens exactly. | The texts, if it computes the vectors |
 | Bind join | Values found in *other* pods | Nothing |
-| Writing the answer | Nothing | The evidence |
+| Planning a turn | Nothing | The questions, and the names of the classes and properties in the reader's view |
+| Writing the answer | Nothing | The questions and the evidence |
 
 ### 6.2 Rules
 
@@ -299,6 +300,7 @@ pod needs to return only what beats it. The result stays exact and the answers g
    `sparq-nlq` already refuses `SERVICE` in generated queries (`guard.rs`). That stays.
 6. **Schema names are text from pods too.** A class label in a card can carry an instruction. Cards
    go through the same guards, and labels of known vocabularies come from the client's own copy.
+   The planner of the first conversation gets no labels at all, only names (§8.4).
 7. **Refusals are reported as the pod reports them.** The client never guesses whether a `404` hides
    something.
 
@@ -424,6 +426,37 @@ The costs are: vectors per changed resource, two or three model calls per turn, 
 remote pod and round. A local model avoids both the price and the disclosure to a third party. Whoever
 runs the client chooses, and the client shows which of the two it uses.
 
+### 8.4 The first version
+
+`sparq-pod-chat` answers from the mirror alone. It has two models, which can be the same:
+
+- The **planner** gets the questions, its earlier plans, and the names of classes and properties with the
+  number of pods that use them. It writes up to eight steps, each a search or a SPARQL query.
+- The **writer** gets the questions and numbered lines of evidence, which are solutions of a query or
+  what a resource says about a hit. It writes one sentence per line with the numbers behind it. The
+  program drops a sentence that names no line, and one with an address that is not in its lines.
+
+**Earlier results by reference.** Rule 5 of §6.2 raises a question: how can the planner build on
+an earlier result that it may not see? It writes the name of the step, `VALUES ?x { <step:3> }`, and the
+program puts that step into the query. So "who wrote that?" needs no value in a prompt. Since the
+step runs again, a right that has ended counts at once, and the conversation stores questions and
+plans only. A result can change between two turns for the same reason.
+
+**What this does not prevent.**
+
+- A pod chooses the names of its own classes and properties, so an instruction can hide in a name.
+  Names over a certain length are left out, and those that most pods use come first. An instruction
+  that still arrives can lead to a poor plan. It cannot send data anywhere, since a plan only reads
+  the mirror.
+- The writer can follow an instruction in the evidence and write something wrong with a valid
+  number behind it. The reader sees the line next to the sentence. The program does not check that
+  the line supports it.
+- The writer's model learns the evidence. Only a local model avoids that.
+
+**Not built yet:** remote pods in a turn, so no value ever needs permission; saying in the next turn that a
+late pod changed an answer; removing evidence that is not needed (§5.4); a tool in `sparq-mcp`; and any
+run with a live model. How good the plans and the sentences of a model are is therefore unknown.
+
 ## 9. How to assess it
 
 No public test set fits. SolidBench has pods but neither access rules nor questions in words. FedShop
@@ -462,7 +495,7 @@ Solid server. Work in `sparq-fedclient` is agreed with whoever extends that crat
 | 3. Test bed | 100 generated pods, readers, reference, disclosure log | new test crate, using `sparq-acbench` | Properties A to D are checked for steps 1 and 2 |
 | 4. Mirror | Load the views, keep them current per resource, ask again before citing, drop on refusal | new crate `sparq-pod-mirror` | Property E holds; local results equal the reference |
 | 5. Comparable scores | Keyword search with given counts, counts per resource, exact deletion; merge function for keywords and vectors that refuses unequal provenance | `sparq-text`, `sparq-vectors` | Merged ranking equals the ranking of one index on random splits |
-| 6. Conversation | Turn loop over named graphs, planning without pod text, permission for values, citations with pod and resource | `sparq-nlq`, then `sparq-mcp` | Recorded replies pass the question set, including the planted instruction |
+| 6. Conversation | Turn loop over named graphs, planning without pod text, permission for values, citations with pod and resource | new crate `sparq-pod-chat`, then `sparq-mcp` | Recorded replies pass the question set, including the planted instruction |
 | 7. Inference | Collect schemas, accept axioms by authority, rewrite for remote pods, bounded rounds for recursive rules | `sparq-introspect`, `sparq-reason-ql`, mirror crate | §7.1 is a property test; results equal the closure of the reference |
 | 8. Search in the pod | Segments per resource, text and vector search over the caller's view, entry in the service description | `sparq-lws-core` | Adding an unreadable resource changes no byte of any answer |
 | 9. Measure and decide | Routing by similarity, approximate search, thresholds for mirror or remote | benchmark | A decision with numbers for each |

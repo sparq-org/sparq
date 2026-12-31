@@ -111,6 +111,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `Mirror::nearest` for a search by meaning with an embedder of the caller's choice. The
   new function `cite` of `sparq-fedclient` finds the named graphs behind each solution, and
   `SignedHttp::without_default_graphs` lets queries with `GRAPH` work on such pods (#2948).
+- **sparq-pod-chat:** new internal crate. `Conversation` answers questions in everyday words
+  from a `Mirror`, each statement with its sources. One language model plans without seeing
+  text from the pods, another writes from numbered evidence (#2948).
 - **sparq-fedclient:** `Federation::query_partial` goes on without the sources that fail or
   miss a deadline, and reports what came from each. It gives no answer where missing data
   could make a solution wrong, such as a count. Pattern probes now run at the same time, so

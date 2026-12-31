@@ -9,7 +9,7 @@ use spargebra::algebra::{Expression as E, GraphPattern as G, PropertyPathExpress
 use spargebra::term::{NamedNodePattern as N, TermPattern as T, TriplePattern};
 use spargebra::Query;
 use sparq_core::Graph;
-use sparq_engine::PreparedQuery;
+use sparq_engine::{PreparedQuery, QueryBudget};
 use std::collections::{BTreeSet, HashMap};
 
 /// The answer of [`cite`].
@@ -55,6 +55,16 @@ pub struct CitedRow {
 /// # }
 /// ```
 pub fn cite(graph: &Graph, sparql: &str) -> Result<Cited, QueryError> {
+    cite_with_budget(graph, sparql, &QueryBudget::unlimited())
+}
+
+/// [`cite`] with limits. The deadline is for the whole call. The others count for the query and
+/// for each search for sources, of which there is about one per triple pattern.
+pub fn cite_with_budget(
+    graph: &Graph,
+    sparql: &str,
+    budget: &QueryBudget,
+) -> Result<Cited, QueryError> {
     let parsed = PreparedQuery::parse(sparql).map_err(QueryError::Syntax)?;
     let (mut pattern, dataset, is_ask) = match parsed.query().clone() {
         Query::Select {
@@ -92,7 +102,7 @@ pub fn cite(graph: &Graph, sparql: &str) -> Result<Cited, QueryError> {
         };
         let versions = parsed.versions().to_vec();
         PreparedQuery::from_query_with_versions(query, versions)
-            .and_then(|query| sparq_engine::query_prepared(graph, &query))
+            .and_then(|query| sparq_engine::query_prepared_with_budget(graph, &query, budget))
             .map_err(QueryError::Engine)
     };
     let answer = run(pattern.clone())?;

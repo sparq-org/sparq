@@ -2,6 +2,7 @@
 
 use oxrdf::{NamedNode, Term};
 use sparq_core::Graph;
+use sparq_engine::QueryBudget;
 use sparq_fedclient::Transport;
 use sparq_pod_mirror::{Mirror, Passage};
 use sparq_text::Collection;
@@ -74,6 +75,12 @@ fn assert_same(mirror: &Mirror, want: &BTreeMap<String, BTreeSet<String>>, conte
     all.extend(shared);
     all.sort();
     assert_eq!(lines(mirror.graph()), all, "{context}");
+    let resources = mirror.resources().map(|(storage, name)| {
+        assert_eq!(mirror.storage_of(name), Some(storage));
+        name.as_str()
+    });
+    let resources: BTreeSet<_> = resources.collect();
+    assert!(resources.into_iter().eq(want.keys()), "{context}");
     let blanks = mirror.graph().iter_ids().flatten();
     let blanks: HashSet<_> = blanks
         .map(|id| mirror.graph().dict().term(id))
@@ -174,6 +181,8 @@ enum By {
     AllWords,
     AnyWord,
     Meaning,
+    /// The two before, or only the first of them.
+    Both(bool),
 }
 
 /// The best passages, from new indexes.
@@ -183,6 +192,22 @@ fn best(
     by: By,
     limit: usize,
 ) -> Vec<(Passage, f32)> {
+    if let By::Both(embeds) = by {
+        let kinds = [By::AnyWord, By::Meaning].into_iter();
+        let mut fused: Vec<(Passage, f64)> = Vec::new();
+        for by in kinds.take(1 + usize::from(embeds)) {
+            for (i, (passage, _)) in best(texts.clone(), words, by, 100).into_iter().enumerate() {
+                let score = 1.0 / (61.0 + i as f64);
+                match fused.iter_mut().find(|(p, _)| *p == passage) {
+                    Some((_, known)) => *known += score,
+                    None => fused.push((passage, score)),
+                }
+            }
+        }
+        fused.sort_by(|a, b| b.1.total_cmp(&a.1));
+        fused.truncate(limit);
+        return fused.into_iter().map(|(p, s)| (p, s as f32)).collect();
+    }
     if by == By::Meaning {
         let vector = |text: &str| embedder().embed(&[text]).unwrap().remove(0);
         let score = |texts: Vec<&str>| cosine(&vector(words), &vector(&texts.join("\n")));
@@ -299,10 +324,12 @@ fn the_mirror_has_what_the_pods_said_last() {
             } else if kind == 3 {
                 let limit = 1 + rng.below(4);
                 let words = ["dog", "cat dog", "ca* and", "bird"][rng.below(4)];
-                let by = [By::AllWords, By::AnyWord, By::Meaning][rng.below(3)];
+                let by = [By::AllWords, By::AnyWord, By::Meaning, By::Both(embeds)][rng.below(4)];
+                assert_eq!(mirror.has_embedder(), embeds);
                 let found = match by {
                     By::AllWords => mirror.search(words, limit),
                     By::AnyWord => mirror.search_any(words, limit),
+                    By::Both(_) => mirror.find(words, limit).unwrap(),
                     By::Meaning => {
                         if !embeds {
                             assert!(mirror.nearest(words, limit).is_err());
@@ -336,6 +363,13 @@ fn the_mirror_has_what_the_pods_said_last() {
             }
             let context = format!("seed {seed}, step {step}");
             assert_same(&mirror, &want, &context);
+            let mut storages: Vec<_> = mirror.storages().collect();
+            storages.sort_unstable();
+            storages.dedup();
+            assert_eq!(storages.len(), mirror.storages().count(), "{context}");
+            let known = |pod: &str| storages.contains(&pod);
+            assert!(mirror.resources().all(|(pod, _)| known(pod)), "{context}");
+            assert!(missing.iter().all(|pod| known(pod)), "{context}");
             let failed: BTreeSet<_> = mirror.missing().into_iter().map(|(pod, _)| pod).collect();
             assert_eq!(failed, missing, "{context}");
             let same = want == before;
@@ -513,7 +547,7 @@ fn blank_nodes_belong_to_one_resource() {
     assert!(found.rows.iter().all(|row| row.sources.len() == 1));
 }
 
-/// The subject that the text of a blank node counts for.
+/// The subject that the text of a blank node counts for, and all that the resource says about it.
 #[test]
 fn a_text_belongs_to_the_nearest_iri() {
     let triples = [
@@ -526,20 +560,29 @@ fn a_text_belongs_to_the_nearest_iri() {
         "_:c <urn:p> \"three\"",
         "_:alone <urn:p> \"none\"",
         "<urn:near> <urn:p> <<( <urn:x> <urn:p> \"quoted\" )>>",
+        "<urn:near> <urn:a> <urn:x>",
+        "<urn:x> <urn:p> \"1\"^^<urn:int>",
+        "_:c <urn:p> \"3\"^^<urn:int>",
+        "_:b <urn:p> \"3\"^^<urn:int>",
     ];
     let name = format!("{}a", storage(0));
     let documents = BTreeMap::from([(name.clone(), triples.map(str::to_owned).into())]);
     let mut mirror = Mirror::with_transport(Arc::new(Memory(Mutex::new(vec![documents]))));
     mirror.load(&[(&storage(0), "0")]);
-    for (word, subject) in [
-        ("one", "urn:far"),
-        ("three", "urn:near"),
-        ("none", &name[..]),
-        ("quoted", "urn:near"),
+    let near = "a <urn:x>, p \"3\"^^<urn:int>, p \"three\", \
+                p <<( <urn:x> <urn:p> \"quoted\" )>>";
+    for (word, subject, about) in [
+        ("one", "urn:far", "p \"one\""),
+        ("three", "urn:near", near),
+        ("none", &name[..], "p \"none\""),
+        ("quoted", "urn:near", near),
     ] {
         let hits = mirror.search(word, 10).hits;
         let subjects: Vec<_> = hits.iter().map(|(p, _)| p.subject.as_str()).collect();
         assert_eq!(subjects, [subject], "{word}");
+        let said = mirror.about(&hits[0].0).into_iter();
+        let said = said.map(|(p, value)| format!("{} {value}", &p.as_str()[4..]));
+        assert_eq!(said.collect::<Vec<_>>().join(", "), about, "{word}");
     }
 }
 
@@ -581,6 +624,13 @@ fn an_index_that_is_out_of_date_is_an_error() {
     let failed = mirror.confirm(|_| Err::<((), _), _>("no index".into()));
     assert_eq!(failed, Err("no index".to_owned()));
     assert!(mirror.query("SELECT").is_err());
+    let few = QueryBudget {
+        max_rows: Some(1),
+        ..QueryBudget::unlimited()
+    };
+    let two = "SELECT ?x { VALUES ?x { 1 2 } }";
+    assert_eq!(mirror.query(two).unwrap().found.unwrap().rows.len(), 2);
+    assert!(mirror.query_with_budget(two, &few).is_err());
     let service = "SELECT * { SERVICE <https://a.example/> { ?s ?p ?o } }";
     assert!(mirror.query(service).unwrap_err().contains("SERVICE"));
 }
@@ -602,9 +652,11 @@ impl Embedder for Wrong {
 fn a_wrong_embedder_is_an_error() {
     let mirror = || Mirror::with_transport(Arc::new(Fixed(String::new())));
     assert!(mirror().nearest("a", 1).is_err());
+    assert!(mirror().find("a", 1).is_ok());
     for (count, length, right) in [(1, 2, true), (0, 2, false), (2, 2, false), (1, 3, false)] {
         let mut mirror = mirror().with_embedder(Wrong(count, length));
         let found = mirror.nearest("a", 1);
         assert_eq!(found.is_ok(), right, "{count} {length}");
+        assert_eq!(mirror.find("a", 1).is_ok(), right, "{count} {length}");
     }
 }

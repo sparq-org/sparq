@@ -255,8 +255,11 @@ for (pod, why) in &answer.missing {
   `mirror.nearest("a walk with the dog", 10)?` returns the passages with the closest vectors.
   The first call embeds all texts, each different one once, and later calls only what changed. A
   service behind the embedder learns all texts of the copy.
-- **Both:** the scores of the two searches are not comparable. Join the lists by their ranks with
-  `sparq_vectors::fuse_rrf`.
+- **Questions in everyday words:** `mirror.find("who walks a dog in the rain?", 10)?` joins the
+  ranks of `search_any` and, if there is an embedder, of `nearest`. `about(&passage)` gives the
+  properties of what was found.
+- **Queries of others:** `query_with_budget(sparql, &budget)` stops a query that takes too long
+  or gets too many rows.
 - **Other searches:** `graph()` is a normal `Graph` with one named graph for each resource and
   their union as the default graph. `confirm` runs any search over it and asks for its sources
   again in the same way. An index of your own is out of date when `revision()` has changed.
@@ -268,7 +271,46 @@ for (pod, why) in &answer.missing {
 - A pod can only name resources below its own storage URL. Otherwise it is left out.
 
 `sparq_fedclient::cite(&graph, sparql)` finds the sources of each solution in any graph whose
-default graph is the union of its named graphs.
+default graph is the union of its named graphs. `cite_with_budget` does it with limits.
+
+### A conversation about private pods
+
+`sparq-pod-chat` answers questions in everyday words from such a copy, each statement with its
+sources. It needs a language model, which you connect through the `Llm` trait of `sparq-nlq`:
+
+```rust
+use sparq_pod_chat::Conversation;
+
+let mut talk = Conversation::new(mirror, planner, writer); // two models, or one twice
+let reply = talk.ask("Which of my friends like chess?")?;
+println!("{reply}"); // the answer, its sources, and which pods are missing
+let reply = talk.ask("And who of them lives in Oslo?")?;
+for statement in &reply.statements {
+    for number in &statement.evidence {
+        show(&statement.text, &reply.evidence[number - 1].sources);
+    }
+}
+```
+
+- **The planner** writes searches and SPARQL queries. It learns the questions and the names of
+  the classes and properties in the pods, and no text or value from them.
+- **The writer** puts what was found into sentences. It learns the questions and this evidence,
+  so take a local model if no service should have it. Nothing that it writes starts a search or
+  a request.
+- **Evidence:** each sentence has to name lines of evidence that exist, or it is left out and
+  counted in `reply.unsupported`. The program can't tell whether the line really says so. Show
+  `reply.evidence` with the sentence, and show both as plain text, not as Markdown or HTML.
+- **Later questions** can use what earlier steps find. The plan names the step, as in
+  `VALUES ?x { <step:3> }`, and the step runs again. So what the reader may not read any more is
+  in no later answer.
+- **Missing pods** are in `reply.missing`. A query that needs all pods, such as a count, then has
+  no result and is in `reply.undecided`.
+- **Limits:** `with_limits` sets how many hits, lines, characters, rows and seconds a step can
+  have. What is left out is counted in `reply.more`.
+- **Errors:** a plan that can't be run goes back to the planner once. If the second one fails
+  too, or a model gives no answer, `ask` returns an error and the conversation stays as it was.
+- Tests need no model: `Llm` is one method that returns a text. See
+  `crates/sparq-pod-chat/tests/conversation.rs`.
 
 ## Plan the join (bind vs hash)
 

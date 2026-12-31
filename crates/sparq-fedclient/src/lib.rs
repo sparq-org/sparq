@@ -246,8 +246,8 @@ pub use planner::{select_sources_with_pattern_probes, ProbeSource};
 pub mod federation;
 #[cfg(feature = "federate")]
 pub use federation::{
-    cite, more_data_only_adds, Answer, Cited, CitedRow, Federation, Member, Outcome, PartialAnswer,
-    QueryError,
+    cite, cite_with_budget, more_data_only_adds, Answer, Cited, CitedRow, Federation, Member,
+    Outcome, PartialAnswer, QueryError,
 };
 
 /// §4.3 — **capability-aware pushdown**: per leaf / FedX exclusive group, build the
