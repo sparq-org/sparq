@@ -336,3 +336,69 @@ fn cyclic_inclusions_are_rewritten_to_the_end() {
         );
     }
 }
+
+#[test]
+fn duplicate_complement_triples_preserve_the_violation() {
+    let kb =
+        ttl(":A rdfs:subClassOf _:c . _:c a owl:Class ; owl:complementOf :B, :B . :x a :A, :B .");
+    assert!(matches!(
+        check_consistency(&kb),
+        QlConsistency::Inconsistent(_)
+    ));
+}
+
+#[test]
+fn built_in_class_assertions_are_recognised() {
+    let kb = ttl(":x a owl:Nothing .");
+    assert!(sparq_reason_ql::TBox::extract(&kb).fully_captured());
+    assert!(matches!(
+        check_consistency(&kb),
+        QlConsistency::Inconsistent(_)
+    ));
+    assert_eq!(
+        check_consistency(&ttl(":x a owl:Thing .")),
+        QlConsistency::Consistent
+    );
+}
+
+#[test]
+fn built_in_annotation_domains_do_not_type_individuals() {
+    for p in ["rdfs:label", "owl:versionInfo"] {
+        let kb = ttl(&format!(
+            "{p} rdfs:domain :A . :A owl:disjointWith :B . :x a :B ; {p} 'x' ."
+        ));
+        assert_eq!(check_consistency(&kb), QlConsistency::Consistent, "{p}");
+    }
+}
+
+#[test]
+fn datatype_ranges_leave_an_unchecked_constraint() {
+    for ty in [
+        "owl:real",
+        "owl:rational",
+        "rdf:langString",
+        "rdf:XMLLiteral",
+    ] {
+        let kb = ttl(&format!(
+            "@prefix rdf: <http://www.w3.org/1999/02/22-rdf-syntax-ns#> . :p rdfs:range {ty} ."
+        ));
+        assert_eq!(
+            check_consistency(&kb),
+            QlConsistency::Unknown(QlConsistencyGap::UncapturedNegativeAxioms { uncaptured: 1 }),
+            "{ty}"
+        );
+    }
+}
+
+#[test]
+fn disjoint_domains_can_have_different_successors() {
+    let kb = ttl(
+        "[ owl:onProperty :p ; owl:someValuesFrom owl:Thing ] owl:disjointWith
+         [ owl:onProperty :q ; owl:someValuesFrom owl:Thing ] .
+         :x :p :a ; :q :b .",
+    );
+    assert!(matches!(
+        check_consistency(&kb),
+        QlConsistency::Inconsistent(_)
+    ));
+}

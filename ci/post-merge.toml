@@ -291,8 +291,10 @@ paths = [
 workflow = "windows-store.yml"
 hours = 3
 paths = [
-  "crates/sparq-core/**",
+  "crates/**",
+  "vendor/**",
   ".github/workflows/windows-store.yml",
+  "Cargo.toml",
   "Cargo.lock",
   "rust-toolchain.toml",
 ]
@@ -428,6 +430,24 @@ paths = [
   ".hadolint.yaml",
   ".github/workflows/container-scan.yml",
 ]
+
+# The image of the Solid server: what it is built, started and scanned with.
+[[suite]]
+workflow = "lws-container.yml"
+hours = 3
+paths = [
+  "crates/sparq-lws-core/Dockerfile",
+  "crates/sparq-lws-core/tests/container-smoke.sh",
+  ".dockerignore",
+  ".trivyignore",
+  ".github/workflows/lws-container.yml",
+]
+
+# The server inside it. A library that the small base image lacks shows only when it starts there.
+[[suite]]
+workflow = "lws-container.yml"
+hours = 24
+paths = ["crates/sparq-lws-core/**", "Cargo.lock"]
 
 [[suite]]
 workflow = "pkg-ingest.yml"
@@ -664,6 +684,22 @@ paths = [
   "scripts/ci_report_finding.py",
   "scripts/lib/bot_issues.py",
   ".github/workflows/metamorph.yml",
+]
+
+# A broken link or a feature that does not compile alone can wait some days.
+[[suite]]
+workflow = "feature-docs.yml"
+hours = 168
+paths = [
+  "crates/**",
+  "vendor/**",
+  "Cargo.toml",
+  "Cargo.lock",
+  "rust-toolchain*",
+  ".cargo/**",
+  "scripts/ci-free-disk.sh",
+  "scripts/feature_docs.py",
+  ".github/workflows/feature-docs.yml",
 ]
 
 # The largest single claim on the runners, and advisory, so once in four weeks at most.

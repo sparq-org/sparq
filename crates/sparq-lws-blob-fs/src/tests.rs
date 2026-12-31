@@ -94,12 +94,17 @@ fn second_put_in_same_leaf_only_syncs_file_and_parent_across_clones() {
 #[test]
 fn preexisting_fanout_is_synced_on_first_use_and_after_reopen() {
     let dir = Directory::new();
-    for suffix in ["objects/01/23", "objects/01/24", "pool/01"] {
+    for suffix in ["objects/00/ff", "objects/01/23", "objects/01/24", "pool/01"] {
         fs::create_dir_all(dir.0.join(suffix)).unwrap();
     }
     for tail in ['a', 'b'] {
         let store = FsBlobStore::open(&dir.0).unwrap();
         for (prefix, marker, expected) in [
+            (
+                "00ff",
+                "",
+                vec!["objects/00", "objects", "objects/00/ff", "objects/00"],
+            ),
             (
                 "0123",
                 "",

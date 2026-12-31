@@ -5,7 +5,7 @@ import { EXPLORE_PREFIXES } from "./explore-data.ts";
 
 type Tool = "vector" | "geosparql";
 const folder = (tool: Tool) => tool === "vector" ? "vectors" : "geo";
-type Panel = Tool | "odrl" | "lineage" | "federated-plan";
+type Panel = Tool | "odrl" | "lineage" | "federated-plan" | "zk";
 const selector = (tool: Panel) => `[data-tool-panel="${tool}"]`;
 
 async function open(page: Page, tool: Tool) {

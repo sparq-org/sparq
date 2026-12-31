@@ -584,6 +584,31 @@ impl EmbeddedSparqClient {
             .await
     }
 
+    /// Fold the log of one named graph into its base on the graph actor, after previously queued
+    /// writes ([`Graph::compact_named_slot`]). `slot` is the number of the graph's directory,
+    /// `named/<slot>` in the backing directory.
+    ///
+    /// The other graphs are left alone, so requests wait only as long as this graph takes.
+    /// Returns whether the graph was folded: `false` when no graph has this slot, or its log is
+    /// empty. This maintenance job does not increment [`Self::engine_round_trips`].
+    /// A fold on a replica preserves both its role and the applied position.
+    ///
+    /// # Errors
+    ///
+    /// Returns a backend error when the fold fails or the actor has stopped. Unless the store is
+    /// then frozen ([`super::Lifecycle::has_stopped`]) it goes on as before, and the fold can be
+    /// tried again.
+    pub async fn compact_graph(&self, slot: u32) -> Result<bool, SparqError> {
+        self.actor
+            .call_barrier(move |graph| {
+                refuse_frozen(graph)?;
+                graph
+                    .compact_named_slot(slot)
+                    .map_err(|e| engine_err("compact_graph", e))
+            })
+            .await
+    }
+
     /// Give an existing graph to a new actor. For example, use a fork of a
     /// snapshot to check its wrapped keys before restoring it. Use
     /// [Self::open_data_dir] for a live native store so retained pins are loaded.

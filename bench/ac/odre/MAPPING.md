@@ -37,9 +37,9 @@ run three ways and all three are reported.
   requires: constraint properties inlined onto the rule node, and timezone-naive
   `xsd:dateTime` lexical forms (pyodre's `cast_dateTime` uses `%Y-%m-%d %H:%M:%S` and
   raises on an offset-aware literal). The instant is unchanged.
-- **`projected`** — `odre-native` plus harness-side **request binding**: rules whose
-  `odrl:assignee` does not bind the requesting party, or which do not carry the requested
-  action, are removed before ODRE sees the policy. This is the charitable encoding — it
+- **`projected`** — first drop rules with a nonmatching assignee or action, then
+  apply `odre-native` to the remaining policy. Missing assignee or action fields
+  do not exclude a rule. This is the charitable encoding — it
   performs, outside ODRE, the step ODRE's API cannot express — and is the **headline**.
 
 ## 3. Request mapping
@@ -68,15 +68,14 @@ compiled policy's `PartyCollection` IRI. It supplies the identical set to both s
 plus `odrl:All` and, for a non-empty agent,
 `odrl:AllAuthenticated`.
 
-**Pinned constants.** `EVAL_INSTANT` and `GRANTED_PURPOSE` duplicate `pub(crate)`
-constants in `sparq_acbench::oracle`. The exporter asserts both against the oracle's
-observable behaviour on startup (an in-window intent must be admitted, an expired one
-refused; the granted purpose admitted, any other refused), so drift aborts the export
-instead of silently re-dating the corpus.
+**Pinned constants.** The instant and the granted purpose are the oracle's own
+(`sparq_acbench::BENCH_EVAL_INSTANT` and `BENCH_GRANTED_PURPOSE`), so the exported corpus
+cannot drift from the decisions it is compared with.
 
 ## 4. Harness interventions (each one a declared deviation)
 
-Recorded per case in the report's `harness_interventions`, never left implicit.
+`harness_interventions` describes the whole run. Each encoding records its own
+`interventions` for the case.
 
 1. **clock-pinning** — `odrl_dateTime()` is rebound to the corpus's pinned instant via a
    `PythonInterpreter` subclass. Without it every temporal decision would depend on the
@@ -98,7 +97,8 @@ Recorded per case in the report's `harness_interventions`, never left implicit.
   out-of-scope-for-ODRE. That is a scope statement about the comparison, not a defect
   finding about ODRE.
 - **Multi-constraint rules** — a rule bearing two or more constraints is
-  **unrepresentable** for ODRE and is refused rather than encoded. `ODRE._constraints`
+  **unrepresentable** when inlined. `standard` passes it through unchanged.
+  `odre-native` refuses it, and `projected` refuses it only if the rule survives binding. `ODRE._constraints`
   selects `?operator`, `?left_operand` and `?right_operand` independently from the rule
   node, i.e. their cartesian product. A two-bound temporal window inlines to four
   conjuncts including `dateTime >= end` and `dateTime < start` — unsatisfiable at every

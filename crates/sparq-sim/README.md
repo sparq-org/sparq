@@ -3,7 +3,7 @@
 
 **Training-free structural entity similarity** for the sparq RDF engine — an **opt-in**
 crate that computes similarity straight from existing permutation indexes. No embeddings,
-models, network, or extra state: the indexes stay the feature store under graph updates.
+models or network. The default configuration needs no separate similarity index.
 
 ## 🚀 Quickstart
 
@@ -22,7 +22,7 @@ let sim = Sim::with_config(&graph, SimConfig {    // or configure:
 sim.similarity(&a, &b);                  // weighted Jaccard in [0, 1]
 sim.most_similar(&a, 10);                // Vec<(Term, f64)>, best first, self excluded
 let sig = sim.signature(&a).unwrap();    // build once, reuse
-sim.similar_by_signature(&sig, 10);      // probe with an arbitrary signature
+sim.similar_by_signature(&sig, 10);      // probe with a signature of the same graph
 weighted_jaccard(&sig_a, &sig_b);        // for callers that cache signatures
 ```
 
@@ -37,11 +37,11 @@ weighted_jaccard(&sig_a, &sig_b);        // for callers that cache signatures
   the shared (direction, predicate, neighbor, weight) elements behind a score, strongest
   first; the weights sum to the exact weighted-Jaccard numerator.
 - **IDF-weighted Jaccard** — `w(e) = 1 + ln(|G| / freq(pred))`, frequencies from the
-  store's existing planner stats, so sharing a rare predicate counts for more than
-  sharing `rdf:type`.
+  store's existing planner stats (counted instead while updates are pending), so sharing a
+  rare predicate counts for more than sharing `rdf:type`.
 - **Index-driven `most_similar(a, k)`** — candidate generation through contiguous index
-  ranges (**not a full scan**); top `max(4k, 64)` re-scored exactly. Hub elements
-  (`max_pair_frequency`) skipped during generation only; set `usize::MAX` for exact.
+  ranges (**not a full scan**), re-scored exactly until no other can reach the best `k`.
+  Hub elements (`max_pair_frequency`) skipped during generation only; `usize::MAX` = exact.
 - **Opt-in MinHash/LSH sketch index** — the default-off `sketch` feature +
   `Sim::sketch_index(SketchConfig)`: prebuilt sketches + LSH buckets replace per-query
   range scans on dense graphs (§6). Scores stay **exact**; only recall is probabilistic.
@@ -57,7 +57,7 @@ weighted_jaccard(&sig_a, &sig_b);        // for callers that cache signatures
   local-name trigram-Jaccard tertiary fallback; ranks below structural; no new deps.
 - **Hybrid search with text vectors** — structural similarity knows how entities are
   *connected*, not what their labels *mean*. The opt-in [`sparq-vectors`](../sparq-vectors)
-  crate covers the text side and ships dependency-free fusion helpers (no cross-dependency):
+  crate supplies the fusion helpers. Here `index` is its `VectorIndex` (feature `approx-ann`).
 
   ```rust,ignore
   let structural = Sim::new(&graph).most_similar(&query, 50);
@@ -88,11 +88,11 @@ multi-graph dataset choose the graph (or the default graph) explicitly.
 
 ## Measured results — olympics
 
-`bench/qlever-olympics/olympics.nt` (134,730 foaf:Person + SportsTeam/SportsEvent/
-Olympics/Sport/City), ground truth = `rdf:type`, **type triples excluded** (leakage rule,
+Supply `bench/qlever-olympics/olympics.nt` or set `SPARQ_OLYMPICS_NT` to its path.
+Ground truth = `rdf:type`, **type triples excluded** (leakage rule,
 design doc §5.5), stratified per-class sampling. The `olympics_eval` example reports
-quality + latency and checks the gates (same-class precision@10; `Predicates`-mode
-class-separation AUC; `most_similar(k=10)` latency); absolute figures live on the perf
+same-class precision@10, class-separation AUC and `most_similar(k=10)` latency.
+It skips the run if the dataset is missing. Absolute figures live on the perf
 dashboard.
 
 ```sh

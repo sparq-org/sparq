@@ -108,6 +108,7 @@ vc-bridge = [
     "dep:sparq-jsonld",
     "sparq-jsonld/oxrdf",
     "dep:bs58",
+    "dep:base64",
 ]
 
 [dependencies]
@@ -115,8 +116,8 @@ sparq-vc = { path = "../sparq-vc", optional = true }
 # sparq term model / store / engine. The engine dep turns on its non-default
 # `zk` feature (the zk-trace executor seam); that feature only exists inside
 # sparq-zk's own dependency graph.
-sparq-core = { path = "../sparq-core", version = "0.2.0" }
-sparq-engine = { path = "../sparq-engine", version = "0.2.0", features = ["zk"] }
+sparq-core = { path = "../sparq-core", version = "0.2.1" }
+sparq-engine = { path = "../sparq-engine", version = "0.2.1", features = ["zk"] }
 oxrdf = { workspace = true }
 spargebra = { workspace = true }
 
@@ -124,7 +125,7 @@ spargebra = { workspace = true }
 # `sparq-canon` crate (the public canonicalization surface; sq-0qip). It owns
 # the oxrdf 0.3 <-> 0.2 bridge and the rdf-canon dependency, so `sparq-zk`'s
 # `canon` module is now just a re-export.
-sparq-canon = { path = "../sparq-canon", version = "0.2.0" }
+sparq-canon = { path = "../sparq-canon", version = "0.2.1" }
 
 # BN254 scalar field (the Noir `Field`) for Poseidon2.
 # The whole arkworks stack (ark-bn254/ark-ff/ark-ec/ark-serialize/ark-ed-on-bn254/
@@ -152,7 +153,7 @@ oxttl = { workspace = true, optional = true }
 # `include_str!("../../sparq-trust/…")` drift test that broke `cargo package` here. It has
 # no dependencies of its own, so the opt-in build grows by a `const &str` table only and
 # the default build pulls nothing.
-sparq-secprop-vocab = { path = "../sparq-secprop-vocab", version = "0.2.0", optional = true }
+sparq-secprop-vocab = { path = "../sparq-secprop-vocab", version = "0.2.1", optional = true }
 
 # sq-u8a8 (epic sq-toze / from side-channel analysis sq-egx6, gap
 # CR-G5): secret-memory hygiene + constant-time-equality PRIMITIVES for the
@@ -199,8 +200,10 @@ sha2 = { version = "0.10", default-features = false, optional = true }
 #   * bs58       — decode the `z` (base58-btc) multibase `proofValue`. Same crate
 #     and major as `sparq-vc`'s.
 serde_json = { version = "1", optional = true }
-sparq-jsonld = { path = "../sparq-jsonld", version = "0.2.0", optional = true, default-features = false }
+sparq-jsonld = { path = "../sparq-jsonld", version = "0.2.1", optional = true, default-features = false }
 bs58 = { version = "0.5", default-features = false, features = ["alloc"], optional = true }
+# The `u` (unpadded base64url) multibase `proofValue` of `bbs-2023` and `ecdsa-sd-2023`.
+base64 = { version = "0.22", default-features = false, features = ["alloc"], optional = true }
 
 # [dev-dependencies] removed: the W3C rdf-canon suite (and its serde_json/sha2
 # deps) moved to `sparq-canon` with the canonicalization surface (sq-0qip).

@@ -34,7 +34,14 @@ const buttonVariants = cva(
         lg: "h-10 rounded-lg px-6",
         icon: "size-8",
       },
+      // For a label that is as wide as a phone: it breaks into lines instead of widening the page.
+      wrap: { true: "h-auto max-w-full py-1 whitespace-normal [&_svg]:shrink-0" },
     },
+    compoundVariants: [
+      { wrap: true, size: "default", className: "min-h-8" },
+      { wrap: true, size: "sm", className: "min-h-7" },
+      { wrap: true, size: "lg", className: "min-h-10" },
+    ],
     defaultVariants: { variant: "default", size: "default" },
   },
 );
@@ -43,6 +50,7 @@ function Button({
   className,
   variant,
   size,
+  wrap,
   asChild = false,
   ...props
 }: React.ComponentProps<"button"> &
@@ -51,7 +59,7 @@ function Button({
   return (
     <Comp
       data-slot="button"
-      className={cn(buttonVariants({ variant, size, className }))}
+      className={cn(buttonVariants({ variant, size, wrap, className }))}
       {...props}
     />
   );
