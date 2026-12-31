@@ -9,7 +9,7 @@
  "reruns": 2,
  "built_with": "",
  "fixes_main": "",
- "note": "NOT MERGED #8041: main is broken, waiting for main is not broken: version 0.2.0 needs one more fix in the site first, wait for it",
+ "note": "NOT MERGED #8041: main is broken, waiting for release: v0.2.0 can't be built for Windows, main waits for the 0.2.1 version commit (private-fix thread)",
  "side_check_ok": "",
  "state": "waiting",
  "requested": [
