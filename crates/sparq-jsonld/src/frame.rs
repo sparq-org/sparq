@@ -324,17 +324,7 @@ fn frame_maps(
         "@merged"
     };
 
-    let mut st = FState {
-        options,
-        graph: graph.to_string(),
-        subject_stack: Vec::new(),
-        unique_embeds: BTreeMap::new(),
-        bnode_counts: BTreeMap::new(),
-        last_ids: BTreeSet::new(),
-        budget: Budget::new(output_bound(input_bytes, &frame_arr)),
-        reverse: BTreeMap::new(),
-        implicit_frames: Default::default(),
-    };
+    let mut st = FState::new(options, graph, output_bound(input_bytes, &frame_arr));
 
     // §4.1 steps 5–6: match the frame over every subject of the active graph.
     let subjects: Vec<String> = maps
@@ -435,6 +425,22 @@ fn output_bound(input_bytes: usize, frame: &Json) -> usize {
         .saturating_add(OUTPUT_FLOOR)
 }
 
+impl<'a> FState<'a> {
+    fn new(options: &'a JsonLdOptions, graph: &str, budget: usize) -> Self {
+        FState {
+            options,
+            graph: graph.to_string(),
+            subject_stack: Vec::new(),
+            unique_embeds: BTreeMap::new(),
+            bnode_counts: BTreeMap::new(),
+            last_ids: BTreeSet::new(),
+            budget: Budget::new(budget),
+            reverse: BTreeMap::new(),
+            implicit_frames: Default::default(),
+        }
+    }
+}
+
 impl FState<'_> {
     /// The implicit sub-frame carrying `flags` forward ([`implicit_frame`]), built once
     /// per distinct set of flags.
@@ -511,6 +517,11 @@ mod output {
     impl Budget {
         pub(super) fn new(left: usize) -> Self {
             Budget { left }
+        }
+
+        #[cfg(test)]
+        pub(super) fn left(&self) -> usize {
+            self.left
         }
 
         /// Charges `n` bytes before they are allocated.
@@ -638,6 +649,11 @@ mod output {
                 nodes.extend(framed);
             }
             Ok(())
+        }
+
+        #[cfg(test)]
+        pub(super) fn bytes(&self) -> usize {
+            json_bytes(&self.0)
         }
 
         /// The finished output.
@@ -1755,7 +1771,6 @@ fn cleanup_preserve(j: Json, compact_arrays: bool) -> Json {
             if let Some(pos) = members.iter().position(|(k, _)| k == "@preserve") {
                 let preserved = members[pos].1.clone();
                 let unwrapped = match preserved {
-                    Json::Str(s) if s == "@null" => Json::null(),
                     Json::Arr(items) if items.len() == 1 && compact_arrays => {
                         items.into_iter().next().unwrap()
                     }
@@ -1894,6 +1909,98 @@ mod tests {
 
     fn parse(s: &str) -> Json {
         Json::parse(s).expect("valid JSON fixture")
+    }
+
+    /// The output bound holds only if each step charges for what it allocates. It may charge a
+    /// little more, but not so much that a small output fails.
+    #[test]
+    fn output_is_charged_for_what_it_takes() {
+        const LEFT: usize = 1 << 20;
+        let long = "x".repeat(1_000);
+        let value = parse(r#"[{"@value":"abc"},{"@value":"de"}]"#);
+        let check = |step: &str, takes: usize, budget: &Budget| {
+            let charged = LEFT - budget.left();
+            assert!((takes..takes + 120).contains(&charged), "{step}: {charged} for {takes}");
+        };
+        type Make<'a> = &'a dyn Fn(&mut Budget) -> Result<Out, JsonLdError>;
+        let makes: [(&str, Make<'_>); 7] = [
+            ("array", &|b| Out::array(b)),
+            ("node", &|b| Out::node(b, &long)),
+            ("list", &|b| Out::list(b)),
+            ("copy", &|b| Out::copy(b, &value)),
+            ("no default", &|b| Out::default_fill(b, None, false)),
+            ("default", &|b| Out::default_fill(b, Some(&value), false)),
+            ("default of @type", &|b| Out::default_fill(b, Some(&value), true)),
+        ];
+        for (step, make) in makes {
+            let mut budget = Budget::new(LEFT);
+            let made = make(&mut budget).unwrap().into_json();
+            check(step, json_bytes(&made), &budget);
+        }
+
+        // Steps that add to an output: twice, as the second time the member is there.
+        type Change<'a> = &'a dyn Fn(&mut Out, &mut Budget, Out) -> Result<(), JsonLdError>;
+        let changes: [(&str, Make<'_>, Change<'_>); 4] = [
+            ("set", &|b| Out::node(b, "u:x"), &|out, b, value| out.set(b, &long, value)),
+            ("append", &|b| Out::node(b, "u:x"), &|out, b, value| out.append(b, Some(&long), value)),
+            ("append to an array", &|b| Out::array(b), &|out, b, value| out.append(b, None, value)),
+            ("append to @reverse", &|b| Out::node(b, "u:x"), &|out, b, value| out.append_reverse(b, &long, value)),
+        ];
+        for (step, make, change) in changes {
+            let free = &mut Budget::new(LEFT);
+            let mut out = make(free).unwrap();
+            // Setting a member again takes nothing.
+            for round in 1..=if step == "set" { 1 } else { 2 } {
+                let before = out.bytes();
+                let mut budget = Budget::new(LEFT);
+                change(&mut out, &mut budget, Out::copy(free, &value).unwrap()).unwrap();
+                // The value was charged when it was made.
+                let takes = (out.bytes() - before).saturating_sub(json_bytes(&value));
+                check(&format!("{step}, round {round}"), takes, &budget);
+            }
+        }
+    }
+
+    #[test]
+    fn an_implicit_frame_is_built_and_charged_once() {
+        let options = JsonLdOptions::default();
+        let mut state = FState::new(&options, "@merged", 1 << 20);
+        for round in 0..2 {
+            for embed in [Embed::Always, Embed::Once, Embed::Never, Embed::Last] {
+                for (explicit, require_all) in [(false, false), (false, true), (true, false), (true, true)] {
+                    let flags = Flags { embed, explicit, require_all };
+                    let before = state.budget.left();
+                    let frame = state.implicit(&flags).unwrap();
+                    assert_eq!(*frame, implicit_frame(&flags));
+                    let charged = if round == 0 { json_bytes(&frame) } else { 0 };
+                    assert_eq!(before - state.budget.left(), charged);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn lists_of_subjects_are_charged() {
+        let input = parse(
+            r#"[{"@id":"u:one","u:p":[{"@id":"u:three"},{"@id":"u:three"},{"@value":1}]},{"@id":"u:two","u:p":[{"@id":"u:three"}]}]"#,
+        );
+        let maps = build_graph_maps(input, false).unwrap();
+        let options = JsonLdOptions::default();
+        let mut state = FState::new(&options, "@merged", 1 << 20);
+        let mut charged = |what: &mut dyn FnMut(&mut FState<'_>) -> Vec<String>| {
+            let before = state.budget.left();
+            let found = what(&mut state);
+            (found.join(" "), before - state.budget.left())
+        };
+        let subjects = &maps.graphs["@merged"];
+        assert_eq!(charged(&mut |s| s.subject_ids(subjects).unwrap()), ("u:one u:three u:two".to_string(), 17 + 3 * 8));
+        let mut referrers = |id: &str| charged(&mut |s| s.referrers(&maps, "u:p", id).unwrap());
+        // The index of the property takes 8 for each subject, and for each reference both
+        // names and 16 more. The answer takes its names and 8 for each.
+        let index = 3 * 8 + (5 + 7 + 16) + (5 + 7 + 16);
+        assert_eq!(referrers("u:three"), ("u:one u:two".to_string(), index + 10 + 2 * 8));
+        assert_eq!(referrers("u:three"), ("u:one u:two".to_string(), 10 + 2 * 8));
+        assert_eq!(referrers("u:two"), (String::new(), 0));
     }
 
     #[test]

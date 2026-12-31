@@ -262,7 +262,10 @@ struct KeptContexts {
 }
 
 /// The bytes of loaded contexts that one conversion keeps. Above it, it starts again from empty.
+#[cfg(not(test))]
 const MAX_CONTEXTS: usize = 64 << 20;
+#[cfg(test)]
+const MAX_CONTEXTS: usize = 1 << 20;
 
 impl MeteredLoader<'_> {
     /// Charges a part of the document to the ceiling that loaded documents share with it.
@@ -415,5 +418,138 @@ mod tests {
         let nested = items[..30].iter().rev().fold("1".to_string(), |inner, item| item.replace(":1}", &format!(":{inner}}}")));
         let error = convert(&nested).unwrap_err();
         assert_eq!(error.limit_message(), Some(crate::rdf_text::TOO_MUCH_MEMORY));
+    }
+
+    /// Gives a document of as many bytes as the URL says, or a context that defines a term of
+    /// that length, and counts its answers.
+    #[derive(Default)]
+    struct Sized(Cell<usize>);
+
+    impl DocumentLoader for Sized {
+        fn load_document(&self, url: &str) -> Result<RemoteDocument, JsonLdError> {
+            self.0.set(self.0.get() + 1);
+            let name = url.trim_start_matches("u:");
+            let document = match name.strip_prefix("context") {
+                Some(len) => format!(r#"{{"@context":{{"{}":"u:x"}}}}"#, "x".repeat(len.parse().unwrap())),
+                None => " ".repeat(name.parse().unwrap()),
+            };
+            Ok(RemoteDocument::new(document, url))
+        }
+    }
+
+    fn metered(inner: &Sized, left: usize) -> MeteredLoader<'_> {
+        MeteredLoader { inner, left: Cell::new(left), charged: RefCell::default(), contexts: RefCell::default() }
+    }
+
+    #[test]
+    fn a_document_counts_once_and_costs_work_each_time_after() {
+        let inner = Sized::default();
+        let loader = metered(&inner, 10_000);
+        let load = |url: &str| {
+            budget::with_budget(|| {
+                let before = budget::remaining();
+                loader.load_document(url).map(|_| before - budget::remaining())
+            })
+        };
+        assert_eq!(load("u:6400").unwrap(), 0);
+        assert_eq!(loader.left.get(), 3_600);
+        assert_eq!(load("u:6400").unwrap(), 100);
+        assert_eq!(loader.left.get(), 3_600);
+        assert!(load("u:3601").unwrap_err().is_limit);
+        assert_eq!(load("u:3600").unwrap(), 0);
+        assert_eq!(loader.left.get(), 0);
+    }
+
+    #[test]
+    fn a_context_is_loaded_once_as_long_as_there_is_room() {
+        let inner = Sized::default();
+        let loader = metered(&inner, usize::MAX);
+        let load = |url: &str| budget::with_budget(|| loader.load_context(url, false).map(|_| inner.0.get())).unwrap();
+        let bytes = || loader.contexts.borrow().bytes;
+        assert_eq!([load("u:context9"), load("u:context9"), load("u:context8")], [1, 1, 2]);
+        assert!((1..2_000).contains(&bytes()), "{}", bytes());
+        // One that is too large by itself is not kept, and leaves the others.
+        assert_eq!([load("u:context2000000"), load("u:context2000000"), load("u:context9")], [3, 4, 4]);
+        // Two that fill the room only together: the second starts again from empty.
+        assert_eq!([load("u:context600000"), load("u:context600000"), load("u:context9")], [5, 5, 5]);
+        assert!(bytes() > 600_000);
+        assert_eq!([load("u:context600001"), load("u:context600001")], [6, 6]);
+        assert!((600_000..700_000).contains(&bytes()), "{}", bytes());
+        assert_eq!([load("u:context9"), load("u:context600000")], [7, 8]);
+    }
+
+    #[test]
+    fn limits_grow_with_the_document() {
+        let limits = |len| {
+            let limits = ToRdfLimits::for_input_len(len);
+            (limits.max_context_work, limits.max_bytes, limits.max_memory)
+        };
+        assert_eq!(limits(0), (4 << 20, 256 << 20, 448 << 20));
+        assert_eq!(limits(1 << 20), limits(0));
+        assert_eq!(limits(1 << 30), (4 << 30, 64 << 30, 192 << 30));
+        let limits = ToRdfLimits::for_input_len(0);
+        assert_eq!((limits.max_depth, limits.max_quads), (usize::MAX, usize::MAX));
+    }
+
+    #[test]
+    fn contexts_may_take_exactly_what_is_left() {
+        let contexts = Some(Arc::new(AtomicUsize::new(100)));
+        let state = |memory| Expansion { depth: 1, left: None, memory };
+        with_contexts(contexts, || {
+            assert!(state(100).check_memory().is_ok());
+            assert!(state(99).check_memory().is_err());
+        });
+    }
+
+    /// What expansion makes counts as [`check_tree`] counts the result, without the array around
+    /// it, although expansion counts each piece when it makes it.
+    #[test]
+    fn expansion_counts_what_it_makes() {
+        let context = r#""@context":{"@vocab":"u:v#","@language":"en","long":"u:some/longer/property","id":"@id","nest":"@nest",
+            "index":{"@container":"@index"},"named":{"@container":"@index","@index":"key"},"lang":{"@container":"@language","@direction":"rtl"},
+            "ids":{"@container":"@id"},"types":{"@container":"@type"},"list":{"@container":"@list"},"json":{"@type":"@json"},
+            "graph":{"@container":"@graph"},"graphs":{"@container":["@graph","@index"]},"byName":{"@container":["@graph","@id"]},
+            "of":{"@reverse":"u:v#has"},"ofs":{"@reverse":"u:v#hasNot","@container":"@index"}}"#;
+        let documents = [
+            r#""@id":"u:a","@type":["T","u:U"],"long":["x",1,true,null,{"@value":"y","@type":"u:D"}],"@index":"i""#,
+            // Two keys for one property, and one property in two nested objects.
+            r#""long":"x","u:some/longer/property":["y","z"],"nest":[{"a":1},{"a":[2,{"@id":"b"}]}]"#,
+            r#""index":{"one":["x",{"@id":"u:b"}],"@none":"y","two":{"@value":"z","@index":"kept"}}"#,
+            r#""named":{"one":{"@id":"u:b"},"two":[{"@id":"u:c","u:v#key":"three"},{"@id":"u:d"}],"@none":{"@id":"u:e"}}"#,
+            r#""lang":{"de":"x","fr":["y",null,"z"],"@none":"w"}"#,
+            r#""ids":{"u:b":{"a":1},"@none":{"a":2},"rel":[{"@id":"u:own"},{}]}"#,
+            r#""types":{"T":{"a":1},"@none":{"@type":"U"},"V":[{"@type":["U","W"]},"u:reference"]}"#,
+            r#""list":["x",["y",[]],{"@id":"u:b"}],"a":{"@list":[]},"b":{"@set":[1,{"@set":["q"]}]}"#,
+            r#""json":{"any":[1,null,{"deep":"text"}]},"a":{"@value":[1,2],"@type":"@json"}"#,
+            r#""graph":[{"a":1},{"@graph":{"a":2}}],"graphs":{"i":{"a":1},"@none":[{"a":2},{"a":3}]},"byName":{"u:g":{"a":1},"@none":{"a":2}}"#,
+            r#""of":[{"@id":"u:b","a":1},{"@id":"u:c"}],"ofs":{"i":{"@id":"u:d"}},"@reverse":{"other":{"@id":"u:e"},"long":[{"a":1},{"a":2}],"of":{"@id":"u:f"}}"#,
+            r#""@included":[{"@id":"u:b","a":1},{"a":{"@id":"u:c"}}],"a":{"@value":"x","@language":"DE","@direction":"ltr"}"#,
+            r#""@id":"u:g","@graph":[{"@id":"u:dropped"},{"a":{"@id":"u:kept"}},"dropped"],"a":1"#,
+            r#""@graph":{"a":{"b":{"c":"d"}}},"@index":"i""#,
+            // Nothing is left of these.
+            r#""@id":"u:only""#,
+            r#""@value":"free","@type":"u:D""#,
+            r#""a":null,"@id":"u:b","b":{"@value":null},"c":[],"d":{"@set":[]},"e":{"@language":"en"}"#,
+        ];
+        let options = JsonLdOptions { base: Some("u:base/".into()), ..Default::default() };
+        let sizes = |input: &str| {
+            let input = Json::parse(input).unwrap();
+            let expanded = crate::expand(&input, &options, &NoopLoader).unwrap();
+            let mut left = usize::MAX;
+            check_tree(&expanded, usize::MAX, &mut left).unwrap();
+            let limits = ToRdfLimits::default();
+            let counted = limits.metered(&options, &NoopLoader, |_, loader| {
+                crate::expand(&input, &options, loader)?;
+                Ok(limits.max_bytes - EXPANSION.get().unwrap().left.unwrap())
+            });
+            (counted.unwrap(), usize::MAX - left)
+        };
+        for document in documents {
+            let (counted, size) = sizes(&format!("{{{context},{document}}}"));
+            assert_eq!(counted + 1, size, "{document}");
+        }
+        // The array of a lone `@graph` becomes the one around the result.
+        let (counted, size) = sizes(&format!(r#"{{{context},"@graph":[{{"a":1}},{{"@id":"u:dropped"}},{{"long":"x"}}]}}"#));
+        assert_eq!(counted, size);
     }
 }

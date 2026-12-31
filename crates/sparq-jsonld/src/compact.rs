@@ -696,7 +696,7 @@ fn compact_element(
     let type_scoped = ctx;
 
     // step 2: scalars (and null) are already in compact form.
-    if element.is_scalar() || element.is_null() {
+    if let Json::Str(_) | Json::Raw(_) = element {
         return Ok(element.clone());
     }
     env.visit()?;
@@ -1873,7 +1873,6 @@ fn nest_target<'a>(
     Ok(result.get_mut(&nest_term).expect("nest entry just ensured"))
 }
 
-/// Removes and returns the `key` member of a JSON object, if present.
 /// JSON equality ignoring the order of object members.
 fn same_entries(a: &Json, b: &Json) -> bool {
     match (a, b) {
@@ -1888,6 +1887,7 @@ fn same_entries(a: &Json, b: &Json) -> bool {
     }
 }
 
+/// Removes and returns the `key` member of a JSON object, if present.
 fn take_entry(obj: &mut Json, key: &str) -> Option<Json> {
     match obj {
         Json::Obj(members) => {
@@ -2156,6 +2156,52 @@ mod tests {
         let out = compact_expanded(&doc, &ctx, &opts, &NoopLoader).unwrap();
         let back = expand(&out, &opts, &NoopLoader).unwrap();
         assert!(same_entries(&back, &doc), "round trip changed the data: {back:?}");
+    }
+
+    #[test]
+    fn a_derived_context_counts_with_those_it_reverts_to() {
+        let (options, root) = (JsonLdOptions::default(), Ctx::new(ActiveContext::new(None), ProcessingMode::JsonLd11));
+        let env = Env { loader: &NoopLoader, options: &options, root: &root, visits: Cell::new(2) };
+        let key = |base| DerivedKey::Scoped { lookup: 0, base, term: "t".to_string(), type_scoped: false };
+        let with_terms = |count: usize, previous: Option<ActiveContext>| {
+            let terms: Vec<String> = (0..count).map(|i| format!(r#""t{i}":"u:{i}""#)).collect();
+            let json = Json::parse(&format!("{{{}}}", terms.join(","))).unwrap();
+            let mut context = ActiveContext::new(None).process(&json, None, &NoopLoader, &options).unwrap();
+            if let Some(previous) = previous {
+                context.set_previous(previous).unwrap();
+            }
+            context
+        };
+        let context = with_terms(10, Some(with_terms(300, Some(with_terms(4_000, None)))));
+        let units = budget::with_budget(|| {
+            let before = budget::remaining();
+            env.derived(key(0), || Ok(context)).unwrap();
+            before - budget::remaining()
+        });
+        assert_eq!(units, 10 * budget::DEFINITION + 1);
+        assert_eq!(root.retained.get(), 4_313);
+        budget::with_budget(|| {
+            // The first one is known, so these fill the cache.
+            for id in 0..DERIVED_CAP as u64 {
+                env.derived(key(id), || Ok(with_terms(0, None))).unwrap();
+            }
+            assert_eq!((root.derived.borrow().len(), root.overflowed.get()), (DERIVED_CAP, false));
+            env.derived(key(u64::MAX), || Ok(with_terms(0, None))).unwrap();
+        });
+        assert_eq!((root.derived.borrow().len(), root.overflowed.get()), (DERIVED_CAP, true));
+        // Compaction may walk as many arrays and objects as it was given.
+        assert_eq!([env.visit().is_ok(), env.visit().is_ok(), env.visit().is_ok()], [true, true, false]);
+    }
+
+    #[test]
+    fn a_full_memo_stays_until_it_is_too_large() {
+        let ctx = Ctx::new(ActiveContext::new(None), ProcessingMode::JsonLd11);
+        for (used, kept) in [(MEMO_CAP, 1), (MEMO_CAP + 1, 0)] {
+            ctx.ciri("http://ex/n", None, false, false);
+            ctx.memo_used.set(used);
+            ctx.trim_memos();
+            assert_eq!(ctx.memo.borrow().len(), kept);
+        }
     }
 
     // Within one call, new IRIs stop being memoised once the shared budget is spent.

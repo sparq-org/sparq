@@ -834,6 +834,7 @@ mod tests {
         assert!(is_absolute_iri("http://\u{4f8b}\u{3048}.jp/\u{30d1}\u{30b9}"));
         assert!(is_absolute_iri("http://example.com/\u{f900}"));
         assert!(is_absolute_iri("http://example.com/\u{10000}"));
+        assert!(is_absolute_iri("http://example.com/\u{e1000}"));
 
         // Negative: C1 control, BMP noncharacters, and the excluded plane-14 tag block.
         assert!(!is_absolute_iri("http://example.com/\u{80}"));

@@ -1,0 +1,98 @@
+{"op":"frame","input":{"ex:p":{}},"context":{"@type":{"@default":"ex:T"}},"answer":{"ok":{"@graph":[{"ex:p":{"@id":"_:b1"},"@type":"ex:T"},{"@id":"_:b1","@type":"ex:T"}]}}}
+{"op":"frame","input":{"@context":{"@language":"de-AT","b":{"@id":"http://ex.org/a","@language":null}},"@included":{"b":"http://ex.org/a"}},"context":{},"answer":{"ok":{"@graph":[{},{"http://ex.org/a":"http://ex.org/a"}]}}}
+{"op":"frame","input":{"@type":"_:t"},"context":{},"answer":{"ok":{"@type":"_:b1"}}}
+{"op":"frame","input":[{"@id":"ex:n1","ex:q":1},{"ex:q":{"@id":"ex:n1"}}],"context":{"@embed":false},"answer":{"ok":{"@graph":[{"ex:q":{"@id":"ex:n1"}},{"@id":"ex:n1","ex:q":1}]}}}
+{"op":"frame","input":{},"context":{"@embed":true},"answer":{"ok":{}}}
+{"op":"frame","input":{"@type":"ex:T"},"context":{"ex:r":[]},"answer":{"ok":{"@type":"ex:T","ex:r":null}}}
+{"op":"frame","input":{"@context":{"ex":"http://ex.org/"},"@graph":{"ex:r":{"@list":{"@value":"x"}}}},"context":{"@context":{"ex":"http://ex.org/"},"ex:r":{"@list":{}}},"answer":{"ok":{"@context":{"ex":"http://ex.org/"}}}}
+{"op":"flatten","input":{"@context":{"n":"ex:r"},"@reverse":{"n":{}}},"answer":{"ok":[{"@id":"_:b1","ex:r":[{"@id":"_:b0"}]}]}}
+{"op":"compact","input":{"http://ex.org/":{"@list":{"@value":"y","@language":"de","@direction":"ltr"}}},"context":{"b":{"@id":"http://ex.org/","@language":"de","@direction":"ltr"}},"answer":{"ok":{"@context":{"b":{"@id":"http://ex.org/","@language":"de","@direction":"ltr"}},"b":{"@list":["y"]}}}}
+{"op":"compact","input":{"@type":"http://ex.org/T"},"context":{"ex":"http://ex.org/","p":"http://ex.org/"},"answer":{"ok":{"@context":{"ex":"http://ex.org/","p":"http://ex.org/"},"@type":"p:T"}}}
+{"op":"compact","input":{"http://ex.org/ns#q":{}},"context":{"ex":"http://ex.org/ns#","d":"http://ex.org/"},"answer":{"ok":{"@context":{"ex":"http://ex.org/ns#","d":"http://ex.org/"},"ex:q":{}}}}
+{"op":"compact","input":{"@id":"_:nx","_:n":[]},"context":{"n":"_:n","p":"_:n"},"answer":{"ok":{"@context":{"n":"_:n","p":"_:n"},"@id":"n:x","n":[]}}}
+{"op":"expand","input":{"@context":{"a/b":{}}},"answer":{"error":"invalid IRI mapping"}}
+{"op":"compact","input":{"@context":{"@vocab":"http://v.org/"},"e":{"@context":{"a/b":{}}}},"context":{},"answer":{"ok":{"http://v.org/e":{}}}}
+{"op":"compact","input":{"@direction":[]},"context":{},"answer":{"error":"invalid base direction"}}
+{"op":"frame","input":[],"options":{"expandContext":{"@vocab":"http://v.org/"}},"context":{"a":{"@value":5,"@type":"_:t"},"@context":{"a":"a"}},"answer":{"error":"invalid IRI mapping"}}
+{"op":"frame","input":[],"context":{"@value":"ex:q","@type":"@value"},"answer":{"error":"invalid typed value"}}
+{"op":"frame","input":{"@id":"_:t","@type":"_:t"},"context":{},"answer":{"ok":{"@id":"_:b0","@type":"_:b0"}}}
+{"op":"compact","input":{"http://ex.org/b":{"@value":"x"}},"context":{"ex":"http://ex.org/","p":{"@id":"ex:b","@direction":null},"@direction":"ltr"},"answer":{"ok":{"@context":{"ex":"http://ex.org/","p":{"@id":"ex:b","@direction":null},"@direction":"ltr"},"p":"x"}}}
+{"op":"frame","input":{"ex:p":{}},"context":{"@explicit":"true"},"answer":{"ok":{"@graph":[{},{}]}}}
+{"op":"frame","input":{"@context":{"ex":"http://ex.org/"},"@graph":{"ex:r":{}}},"options":{"requireAll":true},"context":{"@context":{"ex":"http://ex.org/"},"ex:r":{},"ex:p":{},"@requireAll":"@requireAll"},"answer":{"ok":{"@context":{"ex":"http://ex.org/"}}}}
+{"op":"frame","input":{},"context":{"@embed":{"@value":0}},"answer":{"error":"invalid @embed value"}}
+{"op":"flatten","input":{"@context":{"c":{"@id":null,"@language":"FR"}}},"answer":{"ok":[]}}
+{"op":"compact","input":{},"context":{"c":{"@id":"_:n","@nest":"@nest"}},"answer":{"ok":{"@context":{"c":{"@id":"_:n","@nest":"@nest"}}}}}
+{"op":"compact","input":{"@type":"http://base.org/dir/d","@graph":{"ex:q":[]}},"context":null,"answer":{"ok":{"@type":"http://base.org/dir/d","@graph":[{"ex:q":[]}]}}}
+{"op":"compact","input":{"@reverse":{"http://ex.org/b":{}}},"context":{"c":{"@reverse":"http://ex.org/b","@container":"@set"}},"answer":{"ok":{"@context":{"c":{"@reverse":"http://ex.org/b","@container":"@set"}},"c":[{}]}}}
+{"op":"compact","input":{"http://v.org/a":[{"@list":[]},{"@list":[]}]},"context":{"c":{"@id":"http://v.org/a","@container":"@list"}},"answer":{"ok":{"@context":{"c":{"@id":"http://v.org/a","@container":"@list"}},"c":[],"http://v.org/a":{"@list":[]}}}}
+{"op":"compact","input":{"http://ex.org/a":{"@id":"http://base.org/dir/rel"}},"options":{"base":"http://base.org/dir/doc"},"context":{"c":{"@id":"http://ex.org/a","@container":"@id"}},"answer":{"ok":{"@context":{"c":{"@id":"http://ex.org/a","@container":"@id"}},"c":{"rel":{}}}}}
+{"op":"compact","input":{"http://ex.org/q":{"@type":["http://www.w3.org/2001/XMLSchema#date","http://ex.org/T"]}},"context":{"ex":"http://ex.org/","e":{"@id":"ex:q","@container":"@type"}},"answer":{"ok":{"@context":{"ex":"http://ex.org/","e":{"@id":"ex:q","@container":"@type"}},"e":{"http://www.w3.org/2001/XMLSchema#date":{"@type":"ex:T"}}}}}
+{"op":"compact","input":{"http://v.org/x":{"@id":"http://base.org/dir/rel","@type":"@id"}},"context":{"b":{"@id":"http://v.org/x","@container":"@type"}},"answer":{"ok":{"@context":{"b":{"@id":"http://v.org/x","@container":"@type"}},"b":{"@id":"http://base.org/dir/rel"}}}}
+{"op":"compact","input":"http://base.org/other/in","documents":{"http://base.org/other/in":{"http://ex.org/b":false}},"context":{"ex":"http://ex.org/","x":{"@id":"ex:b","@context":{"x":{"@id":"ex:a","@type":"@id"}}}},"answer":{"ok":{"@context":{"ex":"http://ex.org/","x":{"@id":"ex:b","@context":{"x":{"@id":"ex:a","@type":"@id"}}}},"x":false}}}
+{"op":"compact","input":[],"context":[],"answer":{"ok":{}}}
+{"op":"expand","input":{"@context":{"p":{"@reverse":"http://ex.org/ns#"}},"p":5},"answer":{"error":"invalid reverse property value"}}
+{"op":"compact","input":{"@context":{"c":"@id"},"c":{}},"context":{},"answer":{"error":"invalid @id value"}}
+{"op":"frame","input":{"@context":{"ex":"http://ex.org/"},"@graph":{"@type":"ex:T"}},"context":{"@context":{"ex":"http://ex.org/"},"@type":["ex:T"]},"answer":{"ok":{"@context":{"ex":"http://ex.org/"},"@type":"ex:T"}}}
+{"op":"compact","input":{"@context":{"a":"@language"},"b":{"a":{}}},"options":{"expandContext":{"@vocab":"ex:"}},"context":{},"answer":{"error":"invalid language-tagged string"}}
+{"op":"frame","input":{},"context":{"@direction":[]},"answer":{"ok":{}}}
+{"op":"compact","input":{"http://ex.org/":{"@graph":{"_:x":{}},"@id":"_:b0"}},"context":{"d":{"@id":"http://ex.org/","@container":"@graph"}},"answer":{"ok":{"@context":{"d":{"@id":"http://ex.org/","@container":"@graph"}},"d":{"@graph":{"_:x":{}},"@id":"_:b0"}}}}
+{"op":"frame","input":{"@omitDefault":{"@nest":"@nest"}},"context":"http://ex.org/b","answer":{"error":"loading document failed"}}
+{"op":"frame","input":[],"context":{"@id":[{"ex":"ex:n4"}]},"answer":{"error":"invalid @id value"}}
+{"op":"frame","input":{"@id":[]},"context":{},"answer":{"error":"invalid @id value"}}
+{"op":"expand","input":{"@context":{"ex":"http://ex.org/","b":{"@id":"@type"}},"ex":{"b":{}}},"answer":{"error":"invalid type value"}}
+{"op":"expand","input":{"@context":{"c":{"@id":"@type"}},"c":[]},"answer":{"ok":[]}}
+{"op":"frame","input":{"@type":{"@default":"http://ex.org/T"}},"context":{},"answer":{"error":"invalid type value"}}
+{"op":"frame","input":{},"context":{"@type":["a"]},"answer":{"error":"invalid frame"}}
+{"op":"compact","input":{"@context":"c1","ex:r":{"T":[]}},"options":{"base":"http://base.org/dir/doc"},"documents":{"http://base.org/dir/c1":{"@context":{"T":"@language"}}},"context":{},"answer":{"error":"invalid language-tagged string"}}
+{"op":"expand","input":{"@direction":"http://ex.org/%4"},"answer":{"error":"invalid base direction"}}
+{"op":"compact","input":{"@context":{"b":{"@id":"http://ex.org/b","@container":"@index"}},"@reverse":{"b":{"@type":"b"}}},"context":{},"answer":{"error":"invalid reverse property value"}}
+{"op":"expand","input":{"@context":{"d":"@list"},"d":false,"p:x":{}},"answer":{"ok":[{"p:x":[{}]}]}}
+{"op":"expand","input":{"@context":{"my_p":"http://my.org/","p":{"@id":"ex:a","@container":"@id","@direction":null}},"my_p:x":{"p":{"EN":"rel"},"@context":{"@direction":"ltr"}}},"answer":{"ok":[{"http://my.org/x":[{"ex:a":[{"@value":"rel","@id":"EN"}]}]}]}}
+{"op":"frame","input":{},"context":{"@value":"x","@type":{"@default":"x"}},"answer":{"error":"invalid typed value"}}
+{"op":"frame","input":{},"context":{"@value":1,"@language":"EN"},"answer":{"error":"invalid language-tagged value"}}
+{"op":"expand","input":{"@context":{"@import":"http://base.org/dir/c1"},"a":"a"},"documents":{"http://base.org/dir/c1":{"@context":{"a":"@language"}}},"answer":{"ok":[]}}
+{"op":"frame","input":{"@context":{"ex":"http://ex.org/"},"@graph":{"ex:p":{},"ex:q":{"@list":[]}}},"options":{"embed":"@always"},"context":{"@context":{"ex":"http://ex.org/"},"@included":{"@explicit":true,"ex:q":{}}},"answer":{"ok":{"@context":{"ex":"http://ex.org/"},"@graph":[{"@id":"_:b0","ex:p":{"@id":"_:b1"},"ex:q":{"@list":[]}},{"@id":"_:b1","@included":{"@id":"_:b0","ex:q":{"@list":[]}}}]}}}
+{"op":"frame","input":{"@context":{"ex":"http://ex.org/"},"@graph":{"@id":"ex:n4","ex:q":0,"ex:r":{"ex:q":{"@id":"ex:n4"}}}},"context":{"@context":{"ex":"http://ex.org/"},"@embed":"@never","ex:q":{}},"answer":{"ok":{"@context":{"ex":"http://ex.org/"},"@graph":[{"@id":"_:b0","ex:q":{"@id":"ex:n4","ex:q":0,"ex:r":{"@id":"_:b0"}}},{"@id":"ex:n4","ex:q":0,"ex:r":{"@id":"_:b0"}}]}}}
+{"op":"frame","input":{"ex:q":{}},"options":{"omitGraph":false},"context":{},"answer":{"ok":{"@graph":[{"ex:q":{"@id":"_:b1"}},{"@id":"_:b1"}]}}}
+{"op":"frame","input":{"ex:p":{}},"options":{"embed":"@always"},"context":{"@requireAll":true},"answer":{"ok":{"@graph":[{"ex:p":{"@id":"_:b1"}},{"@id":"_:b1"}]}}}
+{"op":"frame","input":{"@context":{"ex":"http://ex.org/"},"@graph":[{"@id":"ex:n4","ex:p":{}},{"ex:r":{"@id":"ex:n4"}},{"ex:r":{"@list":{"@id":"ex:n4"}}}]},"context":{"@context":{"ex":"http://ex.org/"},"@explicit":true,"ex:r":{}},"answer":{"ok":{"@context":{"ex":"http://ex.org/"},"@graph":[{"ex:r":{"@id":"ex:n4","ex:p":{}}},{"ex:r":{"@list":[{"@id":"ex:n4"}]}}]}}}
+{"op":"frame","input":{"@context":{"ex":"http://ex.org/"},"@graph":{"ex:r":{}}},"context":{"@context":{"ex":"http://ex.org/"},"@reverse":{"ex:r":{}}},"answer":{"ok":{"@context":{"ex":"http://ex.org/"},"@graph":[{"@id":"_:b0","ex:r":{"@id":"_:b1"}},{"@id":"_:b1","@reverse":{"ex:r":{"@id":"_:b0","ex:r":{"@id":"_:b1"}}}}]}}}
+{"op":"frame","input":{"@context":{"ex":"http://ex.org/"},"@graph":{"ex:q":{"@id":"ex:n2"}}},"context":{"@context":{"ex":"http://ex.org/"},"@reverse":{"ex:q":{}}},"answer":{"ok":{"@context":{"ex":"http://ex.org/"},"@graph":[{"@id":"_:b0","ex:q":{"@id":"ex:n2"}},{"@id":"ex:n2","@reverse":{"ex:q":{"@id":"_:b0","ex:q":{"@id":"ex:n2"}}}}]}}}
+{"op":"frame","input":{"@graph":{},"@id":"http://www.w3.org/2001/XMLSchema#double"},"context":{},"answer":{"ok":{"@id":"http://www.w3.org/2001/XMLSchema#double"}}}
+{"op":"frame","input":{"@id":"_:b2","@graph":{"@id":"_:b2","@index":"http://ex.org/idx"}},"context":{},"answer":{"ok":{"@index":"http://ex.org/idx"}}}
+{"op":"frame","input":{"@id":"ex:n1","ex:r":{"@id":"ex:n1"}},"options":{"embed":"@always"},"context":{},"answer":{"ok":{"@id":"ex:n1","ex:r":{"@id":"ex:n1"}}}}
+{"op":"frame","input":[],"context":{"@type":"@json"},"answer":{"ok":{}}}
+{"op":"frame","input":{"@graph":{"@graph":[]}},"options":{"omitDefault":true},"context":{"@type":{"@default":"ex:T"},"ex:p":{"@omitDefault":false}},"answer":{"ok":{"ex:p":null}}}
+{"op":"frame","input":{"@context":{"ex":"http://ex.org/"},"@graph":{"ex:r":{"@list":{}}}},"context":{"@context":{"ex":"http://ex.org/"},"ex:r":{"@list":true}},"answer":{"ok":{"@context":{"ex":"http://ex.org/"}}}}
+{"op":"frame","input":{"@context":{"ex":"http://ex.org/"},"@graph":{"ex:r":{}}},"context":{"@context":{"ex":"http://ex.org/"},"ex:r":{"@list":[]}},"answer":{"ok":{"@context":{"ex":"http://ex.org/"}}}}
+{"op":"frame","input":{"@type":"a"},"options":{"omitGraph":false},"context":{},"answer":{"ok":{"@graph":[{"@type":"a"}]}}}
+{"op":"frame","input":{},"options":{"processingMode":"json-ld-1.0"},"context":{},"answer":{"ok":{"@graph":[]}}}
+{"op":"fromRdf","input":{"http://ex.org/a":{"@value":false,"@type":"@json"}},"answer":{"ok":[{"@id":"_:b0","http://ex.org/a":[{"@value":false,"@type":"@json"}]}]}}
+{"op":"fromRdf","input":{"@context":{"@vocab":"http://ex.org/ns#"},"@reverse":{"d":[{"@context":{"b":{"@container":"@graph"}},"b":0},{}]}},"answer":{"ok":[{"@id":"_:b1","http://ex.org/ns#b":[{"@id":"_:b2"}],"http://ex.org/ns#d":[{"@id":"_:b0"}]},{"@id":"_:b3","http://ex.org/ns#d":[{"@id":"_:b0"}]}]}}
+{"op":"toRdf","input":{"T":{"b":1e-07}},"options":{"expandContext":{"T":{"@id":"http://ex.org/b","@type":"@json"}}},"answer":{"ok":["_:b0 <http://ex.org/b> \"{\\\"b\\\":1e-7}\"^^<http://www.w3.org/1999/02/22-rdf-syntax-ns#JSON>"]}}
+{"op":"toRdf","input":{"@context":{"a":{"@id":"http://ex.org/ns#c","@container":"@graph"}},"a":["ex:q",{"@set":"ex:q"}]},"options":{"rdfDirection":"compound-literal"},"answer":{"ok":["_:b0 <http://ex.org/ns#c> _:b1","_:b0 <http://ex.org/ns#c> _:b2"]}}
+{"op":"compact","input":{"@context":{"ex":"http://ex.org/","p":{"@id":"ex:b","@type":"@id"}},"p":{"@list":["","2020-01-01"]}},"context":{"ex":"http://ex.org/","p":{"@id":"ex:b","@type":"@id"}},"answer":{"ok":{"@context":{"ex":"http://ex.org/","p":{"@id":"ex:b","@type":"@id"}},"p":{"@list":["","2020-01-01"]}}}}
+{"op":"compact","input":{"@context":{"ex":"http://ex.org/","T":{"@id":"ex:a"}},"T":{"@list":[{},1]}},"context":{"ex":"http://ex.org/","T":{"@id":"ex:a","@type":"@id"}},"answer":{"ok":{"@context":{"ex":"http://ex.org/","T":{"@id":"ex:a","@type":"@id"}},"ex:a":{"@list":[{},1]}}}}
+{"op":"compact","input":{"@context":{"d":{"@id":"http://ex.org/ns#c","@language":"de","@direction":"ltr"}},"@graph":{"d":"x"}},"context":{"d":{"@id":"http://ex.org/ns#c","@language":"de","@direction":"ltr"}},"answer":{"ok":{"@context":{"d":{"@id":"http://ex.org/ns#c","@language":"de","@direction":"ltr"}},"d":"x"}}}
+{"op":"compact","input":{"@type":"http://ex.org/ns#"},"context":{"@vocab":"http://ex.org/ns#"},"answer":{"ok":{"@context":{"@vocab":"http://ex.org/ns#"},"@type":"http://ex.org/ns#"}}}
+{"op":"compact","input":{"http://my.org/":[{"@id":"ex:q"},{"@id":"http://ex.org/b"}]},"context":{"ex":"http://ex.org/","my_p":"http://my.org/"},"answer":{"error":"IRI confused with prefix"}}
+{"op":"toRdf","input":{"http://ex.org/󡀀":"@foo"},"answer":{"ok":["_:b0 <http://ex.org/󡀀> \"@foo\"^^<http://www.w3.org/2001/XMLSchema#string>"]}}
+{"op":"compact","input":{"@id":"http://ex.org/","@type":"a"},"context":{"ex":"http://ex.org/"},"answer":{"ok":{"@context":{"ex":"http://ex.org/"},"@id":"http://ex.org/","@type":"a"}}}
+{"op":"expand","input":{"@context":{"@vocab":"http://v.org/"}},"options":{"processingMode":"json-ld-1.0"},"answer":{"ok":[]}}
+{"op":"compact","input":[],"context":{"@type":{}},"answer":{"error":"keyword redefinition"}}
+{"op":"expand","input":{"@context":{"a/b":"@list"}},"answer":{"error":"invalid IRI mapping"}}
+{"op":"expand","input":{"@context":{"x:y":"@type"}},"answer":{"error":"invalid IRI mapping"}}
+{"op":"expand","input":{"@context":{"@vocab":"rel/"}},"answer":{"error":"invalid vocab mapping"}}
+{"op":"compact","input":{"@type":"http://ex.org/T"},"context":{"a":{"@id":"http://ex.org/"}},"answer":{"ok":{"@context":{"a":{"@id":"http://ex.org/"}},"@type":"http://ex.org/T"}}}
+{"op":"expand","input":{"@context":{"@vocab":"http://ex.org/ns#","ex":"x","a":"ex:q","ex:q":{}},"@included":{"a":{}}},"answer":{"ok":[{"@included":[{"http://ex.org/ns#xq":[{}]}]}]}}
+{"op":"expand","input":{"@context":{"@type":{"@value":"@json"}}},"answer":{"error":"keyword redefinition"}}
+{"op":"compact","input":{},"context":{"d":{"@id":"@nest","@container":"@index","@index":"a"}},"answer":{"error":"invalid term definition"}}
+{"op":"expand","input":{"@context":{"@type":{"@container":{}}}},"answer":{"error":"keyword redefinition"}}
+{"op":"expand","input":{"@context":{"a":{"@id":"http://ex.org/b","@container":["http://v.org/a","@set"]}}},"answer":{"error":"invalid container mapping"}}
+{"op":"expand","input":{},"options":{"processingMode":"json-ld-1.0","expandContext":{"e":{"@id":"http://ex.org/b","@container":"@index","@index":"http://ex.org/a"}}},"answer":{"error":"invalid term definition"}}
+{"op":"expand","input":{"@context":{"ex:q":{"@prefix":true}}},"answer":{"error":"invalid term definition"}}
+{"op":"flatten","input":{"@context":{"@propagate":1}},"answer":{"error":"invalid @propagate value"}}
+{"op":"flatten","input":{},"context":{"p":{"@reverse":"a"}},"answer":{"error":"invalid IRI mapping"}}
+{"op":"flatten","input":{"@context":{"p":"ex:r"},"p:x":5},"answer":{"ok":[{"@id":"_:b0","p:x":[{"@value":5}]}]}}
+{"op":"compact","input":{"http://ex.org/b":[{"@value":{},"@type":"@json"},{"@value":"y","@type":"@json"}]},"context":{"ex":"http://ex.org/","a":{"@id":"ex:b","@type":"@json"}},"answer":{"ok":{"@context":{"ex":"http://ex.org/","a":{"@id":"ex:b","@type":"@json"}},"a":{},"http://ex.org/b":{"@value":"y","@type":"@json"}}}}
+{"op":"expand","input":{"@included":{"@type":"xsd:integer"},"@nest":{"@included":[]}},"answer":{"ok":[{"@included":[{"@type":["xsd:integer"]}]}]}}

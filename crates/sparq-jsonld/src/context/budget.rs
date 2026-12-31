@@ -184,7 +184,7 @@ thread_local! {
 }
 
 /// Snapshot inside `with_budget` for replaying a successful context fold.
-pub(super) fn remaining() -> usize {
+pub(crate) fn remaining() -> usize {
     LEFT.get()
         .expect("context processing runs inside with_budget")
 }
@@ -220,4 +220,64 @@ fn enter(levels: &'static LocalKey<Cell<usize>>, max: usize) -> Result<Nested, J
     }
     levels.set(depth + 1);
     Ok(Nested(levels))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The units that `f` spends.
+    fn spent(f: impl FnOnce() -> Result<(), JsonLdError>) -> usize {
+        with_budget(|| {
+            let before = remaining();
+            f().expect("within the budget");
+            before - remaining()
+        })
+    }
+
+    #[test]
+    fn only_long_texts_cost_something() {
+        let text = |bytes, times| spent(|| charge_text(bytes, times));
+        assert_eq!([text(4_095, 9), text(4_096, 3), text(6_400, 2)], [0, 192, 200]);
+        for len_and_units in [(0, 0), (511, 0), (512, 32), (1_600, 100)] {
+            let (len, units) = len_and_units;
+            assert_eq!(spent(|| charge_long(len)), units);
+            assert_eq!(spent(|| { spend_long(len); check() }), units);
+        }
+    }
+
+    #[test]
+    fn overspending_fails_at_the_next_check() {
+        with_fresh_budget(100, || {
+            spend_long(1_600);
+            assert_eq!((remaining(), check().is_ok()), (0, true));
+            spend_long(511);
+            assert!(check().is_ok());
+            spend_long(512);
+            assert!(check().is_err() && charge(0).is_err());
+        });
+        with_fresh_budget(100, || assert!(check().is_ok()));
+    }
+
+    #[test]
+    fn a_part_with_its_own_limit_spends_what_the_whole_has() {
+        with_fresh_budget(100, || {
+            with_work_limit(30, || {
+                charge(10).expect("a third");
+                assert!(charge(21).is_err());
+                assert_eq!(remaining(), 20);
+            });
+            assert_eq!(remaining(), 90);
+            with_work_limit(200, || {
+                assert_eq!(remaining(), 90);
+                charge(40).expect("less than what is left");
+            });
+            assert_eq!(remaining(), 50);
+            with_work_limit(10, || {
+                spend_long(512);
+                assert!(check().is_err());
+            });
+            assert!(check().is_ok());
+        });
+    }
 }

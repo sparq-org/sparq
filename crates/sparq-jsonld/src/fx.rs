@@ -128,4 +128,30 @@ mod tests {
         let b = FxBuild::default();
         assert_ne!(b.hash_one(&a[..]), b.hash_one(&c[..]));
     }
+
+    #[test]
+    fn a_product_folds_both_halves() {
+        // 6 · (2^63 + 1) is 3 · 2^64 + 6.
+        assert_eq!(folded_mul(6, (1 << 63) + 1), 3 ^ 6);
+    }
+
+    #[test]
+    fn keys_of_any_length_have_their_own_hashes() {
+        let texts = ["a", "b", "a\0", "a\0\0", "ab", "ba", "abcdefgh", "abcdefgi", "abcdefgh\0", "abcdefghi", "abcdefghabcdefgh"];
+        // A state of only ones or zeros keeps every bit of the first block.
+        for state in [0, u64::MAX] {
+            let build = FxBuild([0x9e37_79b9_7f4a_7c15, state]);
+            let hash = |write: &dyn Fn(&mut FxHasher)| {
+                let mut hasher = build.build_hasher();
+                write(&mut hasher);
+                hasher.finish()
+            };
+            let mut hashes: Vec<_> = texts.iter().map(|text| hash(&|h| h.write(text.as_bytes()))).collect();
+            hashes.extend((1..=u8::MAX).map(|i| hash(&|h| h.write_u8(i))));
+            let count = hashes.len();
+            hashes.sort_unstable();
+            hashes.dedup();
+            assert_eq!(hashes.len(), count);
+        }
+    }
 }

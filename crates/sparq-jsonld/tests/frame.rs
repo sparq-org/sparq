@@ -568,3 +568,37 @@ fn a_reverse_property_lists_every_referrer() {
     );
     assert_eq!(reverse(two, r#""@id":"ex:a","@reverse":{"ex:q":{}}"#, "ex:a"), None);
 }
+
+/// The flags of a frame may be strings, as in the W3C frames g005 and g008. Another string
+/// leaves the option as it is.
+#[test]
+fn flags_may_be_strings() {
+    let input = r#"{"@context":{"ex":"http://ex/"},"@id":"ex:a","ex:p":1}"#;
+    let shown = |flag: &str, explicit: bool| {
+        let frame_doc = format!(r#"{{"@context":{{"ex":"http://ex/"}},"@explicit":{flag}}}"#);
+        let mut options = JsonLdOptions::default();
+        options.explicit = explicit;
+        run_opts(input, &frame_doc, &options, &FrameOptions::default()).expect("frame ok").get("ex:p").is_some()
+    };
+    for (flag, by_default, with_option) in [
+        (r#""true""#, false, false),
+        (r#""false""#, true, true),
+        (r#""no""#, true, false),
+        ("true", false, false),
+        ("false", true, true),
+        (r#"{"@value":"false"}"#, true, true),
+    ] {
+        assert_eq!(shown(flag, false), by_default, "{flag}");
+        assert_eq!(shown(flag, true), with_option, "{flag}");
+    }
+}
+
+/// A frame is one map, perhaps in an array. No map at all matches everything, like `{}`.
+#[test]
+fn a_frame_is_one_map() {
+    let input = r#"{"@id":"http://ex/a","http://ex/p":1}"#;
+    assert_eq!(run(input, "[]"), run(input, "{}"));
+    assert_eq!(run(input, r#"[{"http://ex/p":{}}]"#).get("@id").and_then(Json::as_str), Some("http://ex/a"));
+    let two = run_opts(input, "[{},{}]", &JsonLdOptions::default(), &FrameOptions::default());
+    assert_eq!(two.map_err(|e| e.code()), Err(JsonLdErrorCode::InvalidFrame));
+}
