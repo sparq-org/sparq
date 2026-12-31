@@ -267,7 +267,7 @@ pod needs to return only what beats it. The result stays exact and the answers g
 
 | Step | A pod learns | A third-party model learns |
 | --- | --- | --- |
-| Mirror | That the reader copied the view, when, and which of its resources an answer cites | Nothing |
+| Mirror | That the reader copied the view, when, and which of its resources an answer cites | Nothing. If a service computes the vectors, all texts |
 | Remote SPARQL | Its part of the query, with the constants in it | The question and the schema given to it, if it writes the query |
 | Remote text search | The words of the question. In round 2 also how often they occur in the other pods together (§5.3) | Nothing |
 | Remote vector search | In effect the question. Vectors can be turned back: [Morris et al. 2023](https://doi.org/10.18653/v1/2023.emnlp-main.765) (not read in full) recovered 92 % of texts of 32 tokens exactly. | The texts, if it computes the vectors |

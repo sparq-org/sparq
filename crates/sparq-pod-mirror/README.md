@@ -9,7 +9,8 @@ see.
 - `Mirror::query` answers SELECT and ASK with the resources behind each solution. It asks the
   pods for these resources again first. What the reader may not read any more disappears from
   the answer and from the copy. `Mirror::confirm` does the same for any other search.
-- `Mirror::search` ranks texts by words with the scores of one index over all pods.
+- `Mirror::search` ranks texts by words with the scores of one index over all pods, and
+  `Mirror::nearest` by meaning, with an embedder that you choose.
 - A pod that fails is left out and is in `Answer::missing`. An answer that needs all pods, such
   as a count, is then `None`.
 

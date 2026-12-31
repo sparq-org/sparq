@@ -248,8 +248,15 @@ for (pod, why) in &answer.missing {
   answered again. The pod learns the names of these resources and nothing else.
 - **Search by words:** `mirror.search("rain dog", 10)` returns the best passages that have all
   words, `search_any` those with at least one, and `rain*` stands for any end. A passage is all
-  texts of one subject in one resource, and `hit.key` names both. The scores are those of one
-  index over the whole copy. The hits' resources are asked for again as with `query`.
+  texts of one subject in one resource, and each hit is a `Passage` with its score. The scores
+  are those of one index over the whole copy. The hits' resources are asked for again as with
+  `query`.
+- **Search by meaning:** `with_embedder(e)` takes any `Embedder` of `sparq-vectors`. Then
+  `mirror.nearest("a walk with the dog", 10)?` returns the passages with the closest vectors.
+  The first call embeds all texts, each different one once, and later calls only what changed. A
+  service behind the embedder learns all texts of the copy.
+- **Both:** the scores of the two searches are not comparable. Join the lists by their ranks with
+  `sparq_vectors::fuse_rrf`.
 - **Other searches:** `graph()` is a normal `Graph` with one named graph for each resource and
   their union as the default graph. `confirm` runs any search over it and asks for its sources
   again in the same way. An index of your own is out of date when `revision()` has changed.
