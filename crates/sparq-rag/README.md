@@ -61,7 +61,8 @@ of yours.
 ### Limits
 
 - `check_citations` finds sources that don't exist. It can't tell whether a source supports a sentence.
-- Rules of your own have to be monotone: with more statements, they may only conclude more.
+- Rules of your own have to be monotone: with more statements, they may only conclude more. What they say
+  without any statement has no source, `[?]`.
 - The dataset is read once and lives in memory. Build a new `Corpus` after a change.
 
 ## 📚 Learn more

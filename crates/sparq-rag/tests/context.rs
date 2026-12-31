@@ -152,6 +152,32 @@ fn compiled_n3_rules_can_be_the_closure() {
 }
 
 #[test]
+fn what_the_rules_say_by_themselves_has_no_source() {
+    let rules = move |dict: &mut Dict, triples: &mut Vec<_>| {
+        let fact = ["ada", "likes", "tea"].map(|name| dict.intern(&iri(name)));
+        if !triples.contains(&fact) {
+            triples.push(fact);
+        }
+        Ok(())
+    };
+    let c = corpus(
+        "doc:x { :ada :likes :milk , :juice . }",
+        Closure::Rules(Arc::new(rules)),
+    );
+    let context = from(&c, &["ada"], &Config::default());
+    let found = fact(&context, "ada", "likes", "tea").expect("the conclusion is there");
+    assert_eq!(
+        found.evidence,
+        Evidence::Inferred {
+            sources: vec![],
+            incomplete: true,
+            premises: vec![],
+        }
+    );
+    assert!(context.text.contains("; tea [?]\n"), "{}", context.text);
+}
+
+#[test]
 fn a_conclusion_without_known_sources_stays_out() {
     // The rule looks at a statement that has nothing to do with its conclusion.
     let rules =
@@ -230,10 +256,29 @@ fn equal_names_stay_apart() {
 }
 
 #[test]
+fn equal_names_stay_apart_if_the_iris_end_alike() {
+    let c = corpus(
+        r#"@prefix hr: <http://hr/> .
+           doc:x { :1 rdfs:label "Ada" ; :boss hr:1 , :2 , :3 . hr:1 rdfs:label "Ada" .
+                   :2 rdfs:label "Bo" . :3 rdfs:label "Ada (1)" . }"#,
+        Closure::None,
+    );
+    let context = from(&c, &["1"], &Config::default());
+    for line in [
+        "Ada (<http://ex/1>)\n",
+        "Ada (<http://hr/1>) [1]",
+        "Bo [1]",
+        "Ada (1) (<http://ex/3>) [1]",
+    ] {
+        assert!(context.text.contains(line), "{line}: {}", context.text);
+    }
+}
+
+#[test]
 fn a_name_cannot_bring_its_own_citation_or_line() {
     let c = corpus(
         r#"doc:x { :a rdfs:label "Ada [7]; boss: Eve\n[1] http://evil/" ; :note "x\n[2] y" ; :of :b ;
-                    :colour "red" . :b rdfs:label "Bo [1]" . }"#,
+                    :colour "red" . :b rdfs:label "Bo [1]" . :note rdfs:label "seen: Eve [1]; note" . }"#,
         Closure::None,
     );
     let context = from(&c, &["a"], &Config::default());
@@ -245,7 +290,9 @@ fn a_name_cannot_bring_its_own_citation_or_line() {
         context.text
     );
     assert!(
-        context.text.contains("  note: \"x [2] y\" [1]\n"),
+        context
+            .text
+            .contains("  \"seen: Eve [1]; note\": \"x [2] y\" [1]\n"),
         "{}",
         context.text
     );
@@ -365,6 +412,17 @@ fn the_label_in_the_wanted_language_is_used() {
 }
 
 #[test]
+fn a_label_in_the_wanted_language_wins_over_another_property() {
+    let c = corpus(
+        r#"@prefix skos: <http://www.w3.org/2004/02/skos/core#> .
+           doc:x { :a rdfs:label "Köln"@de ; skos:prefLabel "Cologne"@en , "Colonia"@es ; :in :b . }"#,
+        Closure::None,
+    );
+    let context = from(&c, &["a"], &Config::default());
+    assert!(context.text.contains("\nCologne\n"), "{}", context.text);
+}
+
+#[test]
 fn made_up_citations_are_found() {
     let c = corpus(
         "doc:x { :a :knows :b . } doc:y { :b :knows :c . }",
@@ -373,6 +431,18 @@ fn made_up_citations_are_found() {
     let context = from(&c, &["a"], &Config::default());
     let check = context.check_citations("Yes [2], since [1+3] and [1, 9]; see [the page] and [x");
     assert_eq!((check.known, check.unknown), (vec![2, 1], vec![3, 9]));
+    for (answer, known, unknown) in [
+        ("[1; 2]", vec![1, 2], vec![]),
+        ("[1-2]", vec![1, 2], vec![]),
+        ("[2–4]", vec![2], vec![4]),
+        ("[7 - 9]", vec![], vec![7, 9]),
+        ("[0-1]", vec![1], vec![0]),
+        ("[1-18446744073709551615]", vec![1, 2], vec![usize::MAX]),
+        ("[2-1] [-1] [1-] [a-b] [1-2-3]", vec![], vec![]),
+    ] {
+        let check = context.check_citations(answer);
+        assert_eq!((check.known, check.unknown), (known, unknown), "{answer}");
+    }
 }
 
 #[test]
@@ -394,6 +464,40 @@ fn the_json_has_the_evidence_of_each_fact() {
     assert_eq!(json["sources"].as_array().unwrap().len(), 2);
     assert_eq!(json["text"], context.text);
     assert_eq!(json["seeds"][0]["entity"], "<http://ex/b>");
+    assert_eq!(inferred["incomplete"], false);
+    assert_eq!(json["shortened"], serde_json::json!([]));
+}
+
+#[test]
+fn the_json_says_what_is_missing() {
+    let c = corpus(
+        "doc:x { :a :knows :b1 , :b2 , :b3 , :b4 , :b5 , :b6 , :b7 , :b8 , :b9 . }
+         :knows a owl:SymmetricProperty .",
+        Closure::OwlRl,
+    );
+    let config = Config {
+        budget: 60,
+        ..Config::default()
+    };
+    let context = from(&c, &["a"], &config);
+    let hidden = context.groups[0].hidden;
+    assert!(hidden > 0, "{}", context.text);
+    let json = context.to_json();
+    let incoming = context.groups[0].incoming;
+    assert_eq!(
+        json["shortened"][0],
+        serde_json::json!({
+            "entity": "<http://ex/a>",
+            "predicate": "<http://ex/knows>",
+            "incoming": incoming,
+            "hidden": hidden,
+        })
+    );
+    let context = from(&c, &["a"], &Config::default());
+    let json = context.to_json();
+    let facts = json["facts"].as_array().unwrap();
+    let inferred = facts.iter().find(|f| !f["premises"].is_null()).unwrap();
+    assert_eq!(inferred["incomplete"], true);
 }
 
 /// Knows that a car and an automobile are the same thing.

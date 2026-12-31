@@ -250,7 +250,7 @@ impl Corpus {
     }
 
     /// What to call `id`: its label in the best language, the value of a literal, or the last part
-    /// of the IRI.
+    /// of the IRI. The order of the label properties only decides between labels in one language.
     pub(crate) fn name(&self, id: Id, languages: &[String]) -> String {
         let term = self.graph.dict().term(id);
         if let Term::Literal(l) = &term {
@@ -268,24 +268,20 @@ impl Corpus {
                             .is_some_and(|l| l.eq_ignore_ascii_case(want)))
             })
         };
-        for &p in &self.labels {
+        let labels = self.labels.iter().enumerate().flat_map(|(place, &p)| {
             let scan = self.graph.store().scan(&[Some(id), Some(p), None]);
-            let best = scan
-                .rows
-                .iter()
-                .filter_map(|row| match self.graph.dict().term(scan.to_spo(row)[2]) {
-                    Term::Literal(l) => Some(l),
-                    _ => None,
-                })
-                .min_by_key(|l| {
-                    (
-                        rank(l.language()).unwrap_or(usize::MAX),
-                        l.value().to_owned(),
-                    )
-                });
-            if let Some(l) = best {
-                return one_line(l.value());
-            }
+            let values = scan.rows.iter().map(|row| scan.to_spo(row)[2]);
+            let labels = values.filter_map(|o| match self.graph.dict().term(o) {
+                Term::Literal(l) => {
+                    let rank = rank(l.language()).unwrap_or(usize::MAX);
+                    Some((rank, place, l.value().to_owned()))
+                }
+                _ => None,
+            });
+            labels.collect::<Vec<_>>()
+        });
+        if let Some((_, _, label)) = labels.min() {
+            return one_line(&label);
         }
         match &term {
             Term::NamedNode(n) => local_name(n.as_str()).to_owned(),

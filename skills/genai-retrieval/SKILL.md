@@ -630,8 +630,8 @@ let made_up = context.check_citations("The Heron team [2].").unknown;   // sourc
 ```
 
 - **Citations in the text**: `[1]` is a source, `[1][2]` are two that say the same, `[1+2]` marks a
-  conclusion that needs both, `[?]` is a statement of the default graph. A dataset without named
-  graphs gets no citations.
+  conclusion that needs both, `[?]` is a statement of the default graph, or what your rules say without
+  any statement. A dataset without named graphs gets no citations.
 - **You know the entities already** (from a form, a selection, or a concept linker):
   `corpus.retrieve_from(question, &entities, &config)` skips the search.
 - **Search by meaning**: fill a `VectorStore` with `embed_entities(corpus.graph(), ..)` and pass it with the

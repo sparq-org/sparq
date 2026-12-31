@@ -80,8 +80,8 @@ impl Axioms {
 }
 
 impl Corpus {
-    /// Statements that `triple` follows from, and from no smaller part of them. `None` if the
-    /// search finds none within its limits.
+    /// Statements that `triple` follows from, and from no smaller part of them. Empty if the rules
+    /// say it by themselves. `None` if the search finds none within its limits.
     pub(crate) fn justify(&self, triple: Triple) -> Option<Vec<Triple>> {
         let [_, p, o] = triple;
         let is_type = Some(p) == self.rdf_type;
@@ -209,6 +209,9 @@ impl<'a> Problem<'a> {
     }
 
     fn minimal(&mut self) -> Vec<usize> {
+        if self.follows(&[]) {
+            return Vec::new(); // The rules say it by themselves.
+        }
         let all = self.all();
         let mut needed = self.needed(&[], false, &all);
         needed.sort_unstable();

@@ -16,9 +16,10 @@ pub enum Evidence {
     /// The fact follows from statements in these sources together.
     Inferred {
         sources: Vec<usize>,
-        /// One of the statements has no source.
+        /// One of the statements has no source, or there are none.
         incomplete: bool,
-        /// The statements. The fact follows from all of them, and from no part of them.
+        /// The statements. The fact follows from all of them, and from no part of them. There
+        /// are none if your own rules say it by themselves.
         premises: Vec<[Term; 3]>,
     },
 }
@@ -73,20 +74,26 @@ impl Context {
         self.groups.iter().flat_map(|g| &g.facts)
     }
 
-    /// Reads the citations of an answer, such as `[2]`, `[1+3]` or `[1, 3]`, and looks them up. It
-    /// checks that the sources exist, not that they support the sentence.
+    /// Reads the citations of an answer, such as `[2]`, `[1+3]`, `[1, 3]` or `[1-3]`, and looks
+    /// them up. It checks that the sources exist, not that they support the sentence. Of a range
+    /// that leaves the list, only the ends are reported as unknown.
     pub fn check_citations(&self, answer: &str) -> CitationCheck {
         let mut check = CitationCheck::default();
         for part in answer.split('[').skip(1) {
             let Some((inside, _)) = part.split_once(']') else {
                 continue;
             };
-            let numbers: Option<Vec<usize>> = inside
-                .split(['+', ','])
-                .map(|n| n.trim().parse().ok())
-                .collect();
-            for n in numbers.into_iter().flatten() {
-                let list = if (1..=self.sources.len()).contains(&n) {
+            let ranges: Option<Vec<_>> = inside.split(['+', ',', ';']).map(range).collect();
+            let last = self.sources.len();
+            let numbers = ranges.into_iter().flatten().flat_map(|(from, to)| {
+                let known = from.max(1)..=to.min(last);
+                let ends = [from, to]
+                    .into_iter()
+                    .filter(move |n| !(1..=last).contains(n));
+                known.chain(ends)
+            });
+            for n in numbers {
+                let list = if (1..=last).contains(&n) {
                     &mut check.known
                 } else {
                     &mut check.unknown
@@ -99,15 +106,19 @@ impl Context {
         check
     }
 
-    /// The context as JSON. Terms are written as in N-Triples.
+    /// The context as JSON. Terms are written as in N-Triples. `shortened` names the lists that are
+    /// not complete, as in [`Group::hidden`].
     pub fn to_json(&self) -> serde_json::Value {
         let facts = self.facts().map(|f| {
-            let (sources, premises) = match &f.evidence {
-                Evidence::Stated(s) => (s, None),
+            let (sources, incomplete, premises) = match &f.evidence {
+                Evidence::Stated(s) => (s, None, None),
                 Evidence::Inferred {
-                    sources, premises, ..
+                    sources,
+                    incomplete,
+                    premises,
                 } => (
                     sources,
+                    Some(*incomplete),
                     Some(
                         premises
                             .iter()
@@ -121,8 +132,17 @@ impl Context {
                 "predicate": f.predicate.to_string(),
                 "object": f.object.to_string(),
                 "sources": sources,
+                "incomplete": incomplete,
                 "premises": premises,
                 "score": f.score,
+            })
+        });
+        let shortened = self.groups.iter().filter(|g| g.hidden > 0).map(|g| {
+            serde_json::json!({
+                "entity": g.entity.to_string(),
+                "predicate": g.predicate.to_string(),
+                "incoming": g.incoming,
+                "hidden": g.hidden,
             })
         });
         serde_json::json!({
@@ -130,11 +150,20 @@ impl Context {
                 .map(|s| serde_json::json!({"entity": s.entity.to_string(), "score": s.score}))
                 .collect::<Vec<_>>(),
             "facts": facts.collect::<Vec<_>>(),
+            "shortened": shortened.collect::<Vec<_>>(),
             "sources": self.sources.iter().map(ToString::to_string).collect::<Vec<_>>(),
             "tokens": self.tokens,
             "text": self.text,
         })
     }
+}
+
+/// Reads `2` or `2-4`.
+fn range(text: &str) -> Option<(usize, usize)> {
+    let number = |n: &str| n.trim().parse().ok();
+    let (from, to) = text.split_once(['-', '–']).unwrap_or((text, text));
+    let (from, to) = (number(from)?, number(to)?);
+    (from <= to).then_some((from, to))
 }
 
 /// A fact that the walk has reached.
@@ -251,7 +280,7 @@ impl<'a> Builder<'a> {
             return Some(Support::Stated(sources));
         }
         let premises = self.corpus.justify(triple)?;
-        let (mut sources, mut incomplete) = (Vec::new(), false);
+        let (mut sources, mut incomplete) = (Vec::new(), premises.is_empty());
         for &premise in &premises {
             let stated = self.corpus.stated_in(premise)?;
             // One source is enough; one that the context names already costs nothing more.
@@ -404,11 +433,9 @@ impl<'a> Builder<'a> {
     }
 
     /// The name of each term in the text. Two entities with the same name get a part of their IRI,
-    /// so that the text never joins what the graph keeps apart.
+    /// or all of it, so that the text never joins what the graph keeps apart.
     fn names(&self) -> FxHashMap<Id, String> {
         let mut names: FxHashMap<Id, String> = FxHashMap::default();
-        let mut same: FxHashMap<String, usize> = FxHashMap::default();
-        let dict = self.corpus.graph.dict();
         for (fact, _) in &self.picked {
             for id in [fact.anchor, fact.other, fact.predicate] {
                 if names.contains_key(&id) {
@@ -417,28 +444,35 @@ impl<'a> Builder<'a> {
                 let mut name = self.corpus.name(id, &self.config.languages);
                 if id == fact.predicate {
                     name = spaced(&name);
-                } else if !self.corpus.is_entity(id) && !is_inline(id) {
-                    name = quoted(&name);
-                } else if name.contains(['[', ']', ';', '"']) {
-                    // An entity could otherwise bring its own citations.
+                }
+                let is_value = !self.corpus.is_entity(id) && !is_inline(id);
+                // A name could otherwise bring its own citations.
+                if is_value || name.contains(['[', ']', ';', '"']) {
                     name = quoted(&name);
                 }
-                *same.entry(name.clone()).or_default() += 1;
                 names.insert(id, name);
             }
         }
-        for (&id, name) in &mut names {
-            if same[name] > 1 && self.corpus.is_entity(id) {
-                let term = dict.term(id);
+        let plain = names.clone();
+        for by_iri in [false, true] {
+            let mut same: FxHashMap<String, usize> = FxHashMap::default();
+            for name in names.values() {
+                *same.entry(name.clone()).or_default() += 1;
+            }
+            for (&id, name) in &mut names {
+                if same[name] == 1 || !self.corpus.is_entity(id) {
+                    continue;
+                }
+                let term = self.corpus.graph.dict().term(id);
                 let part = match &term {
-                    Term::NamedNode(n) => local_name(n.as_str()).to_owned(),
+                    Term::NamedNode(n) if !by_iri => local_name(n.as_str()).to_owned(),
                     other => other.to_string(),
                 };
-                if part != *name {
-                    let _ = write!(name, " ({part})");
+                *name = if part == plain[&id] {
+                    term.to_string()
                 } else {
-                    *name = term.to_string();
-                }
+                    format!("{} ({part})", plain[&id])
+                };
             }
         }
         names
