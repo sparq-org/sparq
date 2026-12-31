@@ -55,7 +55,18 @@ if [ ! -d "$OUT_DIR" ]; then
 fi
 
 # Absolute path so the file:// remap patterns are unambiguous regardless of CWD.
-OUT_ABS="$(cd "$OUT_DIR" && pwd)"
+OUT_ABS="$(cd -- "$OUT_DIR" && pwd)"
+html="$(cd "$OUT_ABS" && find . \( -path ./dev -o -path ./guide \) -prune -o -type f -name '*.html' -print -quit)"
+if [[ -z "$html" ]]; then
+  echo "check-site-links: no site HTML found in '$OUT_DIR'." >&2
+  exit 1
+fi
+
+# Remaps match file URLs. Escape the literal path in the pattern.
+url="${OUT_ABS//%/%25}"
+url="${url// /%20}"
+url="${url//#/%23}"
+pattern="$(printf '%s' "$url" | sed 's/[][\\.^$*+?(){}|]/\\&/g')"
 
 echo "check-site-links: lychee --offline over ${OUT_ABS}/**/*.html (root-relative basePath, sq-uj38w)"
 
@@ -79,8 +90,8 @@ lychee \
   --include-fragments \
   --no-progress \
   --root-dir "$OUT_ABS" \
-  --remap "file://${OUT_ABS}/((?:[^#]*/)?[^#/.]+)/?#(.+) file://${OUT_ABS}/\$1/index.html#\$2" \
-  --remap "file://${OUT_ABS}/?#(.+) file://${OUT_ABS}/index.html#\$1" \
+  --remap "^(file://${pattern})/((?:[^#]*/)?[^#/.]+)/?#(.+) \$1/\$2/index.html#\$3" \
+  --remap "^(file://${pattern})/?#(.+) \$1/index.html#\$2" \
   --exclude-path "${OUT_ABS}/dev" \
   --exclude-path "${OUT_ABS}/guide" \
   "${OUT_ABS}/**/*.html"

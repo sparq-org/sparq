@@ -2,7 +2,7 @@
 
 **Thread:** incremental-inference (2026-06-12) · **Harness:**
 `crates/sparq-reason/examples/incremental_olympics_bench.rs`
-(`cargo run -p sparq-reason --example incremental_olympics_bench --release [olympics.nt]`)
+(`cargo run -p sparq-reason --example incremental_olympics_bench --release -- bench/qlever-olympics/olympics.nt`)
 · **Machine:** Apple M1, 16 GB, rustc 1.89.0, `--release`, default (parallel) features.
 
 The question these benchmarks answer: with a materialized closure already built, what does a
@@ -14,7 +14,8 @@ re-materialization), for **both inserts and deletes**?
 
 * **Dataset (RDFS/OWL):** `bench/qlever-olympics/olympics.nt` — the real QLever olympics
   dataset, **1,781,625 triples** (athletes/teams/results; gitignored, fetch via the QLever
-  harness in that directory). The data carries only 765 `rdfs:subClassOf` triples of its
+  harness in that directory). If the file cannot be read, the example skips
+  RDFS and OWL and still runs the synthetic WAC workload. The data carries only 765 `rdfs:subClassOf` triples of its
   own, so each workload adds a small synthesized TBox over the dataset's REAL vocabulary
   (printed by the bench, defined in `olympics_tbox`): class chains above `foaf:Person` /
   `dbo:SportsTeam` / `dbo:SportsEvent` / `dbo:Olympics`, domains/ranges for the heavy
@@ -27,7 +28,7 @@ re-materialization), for **both inserts and deletes**?
 * **Deltas:** inserts are FRESH athlete-shaped triples (new athlete: type/team/age + a
   result edge); deletes are uniformly sampled EXISTING ABox triples (TBox triples excluded —
   TBox deltas are the documented full-rebuild path by design). Sizes 1 / 100 / 10,000.
-  After each measurement the delta is reverted, and the closure is asserted equal to a
+  After each insert/delete pair both changes are reverted, and the closure is asserted equal to a
   from-scratch run at the end (the oracle rides along).
 * **Baseline:** full `materialize_rdfs` / `materialize_owl_rl` over the same base — what an
   update had to pay before incremental maintenance.
@@ -73,7 +74,7 @@ the same order as insertion (the counting property: no overdelete/rederive pass)
 Rules: the REAL `crates/sparq-solid/rules/common.n3 + wac.n3` (read-only; the
 ?UNSCOPED-migrated WAC rules qualify for counting — asserted by
 `tests/incremental_n3_prop.rs`). Pod: synthetic 1k-doc fixture shaped like the sparq-solid
-loader output — 200 containers x 5 docs + root (1,201 resources), root owner ACL
+loader output — 200 containers (`PODN` default) x 5 docs + root (1,201 resources), root owner ACL
 (agent, accessTo+default, Read/Write/Control), every 10th container with its own ACL
 (public-read agentClass + group write + an origin-restricted grant), one 8-member group:
 **1,578 reasoner input facts → 14,406-fact closure**.
@@ -112,10 +113,9 @@ follow-up with the rules' owner.
 
 ## Caveats
 
-* The olympics TBox is synthesized (documented above) because the dataset ships none; the
+* The synthetic TBox supplements the dataset's own subclass triples. The
   ABox — the part that matters for delta cost — is the real 1.78M-triple dump.
-* Insert deltas intern fresh IRIs into the shared `Dict`; that cost is included in the
-  incremental timings.
+* `fresh_inserts` interns the new IRIs in the shared `Dict` before the insert timer starts.
 * The WAC pod is synthetic but loader-shaped (sparq-solid's `assemble_input` output schema);
   the real fixture lives behind sparq-solid's private loader. The engine-re-run baseline
   (0.84 s) matches the real-fixture full `materialize_wac` pipeline measured the same day

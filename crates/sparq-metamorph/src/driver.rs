@@ -334,6 +334,7 @@ pub fn form_urlencode(value: &str) -> String {
 /// `base_url` has no query string yet and `&` when it already has one.  A pre-existing
 /// trailing `?` is treated the same as having a query string (we just append).
 fn append_query_string(base_url: &str, params: &str) -> String {
+    let base_url = base_url.split('#').next().unwrap_or_default();
     if base_url.contains('?') {
         format!("{}&{}", base_url, params)
     } else {
@@ -447,6 +448,13 @@ impl SparqlEngine for HttpSparqlEngine {
             }
             request.send(parts.body.as_deref().unwrap_or(""))
         };
+        let response = response.and_then(|r| {
+            if r.status().is_success() {
+                Ok(r)
+            } else {
+                Err(ureq::Error::StatusCode(r.status().as_u16()))
+            }
+        });
         let body = match response {
             Ok(mut r) => r
                 .body_mut()

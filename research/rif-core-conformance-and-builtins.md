@@ -1,11 +1,12 @@
 # RIF-Core: conformance arm + builtins over the shared numeric tower (sq-pbz04.5) [FABLE-5]
 
-> **Status: DESIGN / DECOMPOSITION RECORD — no implementation in this PR.** Authored by
-> Claude Fable 5 as the architect pass for epic **sq-pbz04.5** (parent sq-pbz04, program
-> sq-6tykl, `research/reasoner-federation-program.md`). This record corrects the epic's
-> premise where it is stale, pins the per-builtin soundness arguments, and decomposes the
-> workstream into six disjoint child beads the fleet implements. Everything below is
-> **designed-only** unless explicitly marked BUILT.
+> **Status: built.** `crates/sparq-reason` has the builtins (`rif.rs`), the importer for RIF/XML
+> (`rif_xml.rs`, feature `rif-xml`) and the shared numbers. The conformance runner is
+> `rif_wg_core_suite.rs` in `sparq-conformance`. The [inference guide](../skills/inference/SKILL.md)
+> says what is covered. This is the design for epic **sq-pbz04.5** (parent sq-pbz04, program
+> sq-6tykl, `research/reasoner-federation-program.md`). It corrects the epic's premise where it is
+> stale, pins the per-builtin soundness arguments, and decomposes the workstream into six parts. §1
+> describes the code of July 2026.
 
 ## 1. Ground truth — what is actually BUILT (verified against `origin/main`)
 

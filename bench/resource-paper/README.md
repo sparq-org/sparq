@@ -1,7 +1,7 @@
 # Resource paper HTTP comparison
 
 Run from the pinned checkout as root on the dedicated Ubuntu VM with Rust,
-Python, a JDK, Docker, curl, GNU build tools and Boost date-time installed.
+Python 3.11 or newer, a JDK, Docker, curl, GNU build tools and Boost date-time installed.
 Set `HOST_LABEL` to the actual machine description or use its hostname.
 
 ```sh
@@ -17,7 +17,7 @@ parameters against the generated corpus. Empty results stay in the workload.
 The driver uses persistent loopback HTTP, excludes warm-ups from latency statistics,
 and checks reference counts, ASK values and result multiset hashes. Missing
 engine prerequisites produce skipped envelopes. Watch `/root/GATHER_STEP`
-for progress and `/root/GATHER_DONE` for completion.
+for progress and the exit status. `/root/GATHER_DONE` marks the end even on failure.
 
 Find the per-engine JSON with query texts and raw trials, `summary.md` and
 `trials.csv` in `bench/competitor-results/resource-paper/`. The summariser

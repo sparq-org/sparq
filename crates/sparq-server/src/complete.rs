@@ -1,9 +1,10 @@
-//! `GET /complete`: IRI and label completion over the default graph, for editors and pickers.
+//! `GET /complete`: IRI and label completion over the default graph or one named graph, for editors
+//! and pickers.
 //!
 //! Compiled only with the `complete` feature and served only when
 //! [`ServerConfig::complete`](crate::http::ServerConfig::complete) is set. It is a read, so it
-//! takes the same token as a query, and it sees what a query over the default graph sees: the
-//! terms of the pinned generation's triples, never a term whose last triple was deleted.
+//! takes the same token as a query, and it sees what a query over that graph sees: the terms of
+//! the pinned generation's triples, never a term whose last triple was deleted.
 //!
 //! It has no notion of a user. On a server with per-user graph permissions (`--solid-authz`) it
 //! therefore refuses every request instead of guessing whose terms may be shown.
@@ -15,6 +16,7 @@ use std::time::Instant;
 use axum::extract::{Query, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::Response;
+use oxrdf::{NamedNode, Term};
 use sparq_core::dict::{split_lang_dir, TermParts};
 use sparq_core::Graph;
 use sparq_serve::Generation;
@@ -22,8 +24,8 @@ use sparq_text::{CompletionIndex, CompletionQuery, MAX_COMPLETION_EDITS};
 use tokio::sync::Semaphore;
 
 use crate::http::{
-    auth_gate, await_worker, json_error, text_response, timeout_response, AppState, Operation,
-    PinnedGen,
+    auth_gate, await_worker, json_error, sanitized_error, text_response, timeout_response,
+    AppState, Operation, PinnedGen,
 };
 
 const DEFAULT_LIMIT: usize = 20;
@@ -37,9 +39,14 @@ const MAX_LANGUAGE_RANGES: usize = 16;
 /// client stops waiting at the query timeout, but its search or index build cannot stop.
 const MAX_WORKERS: usize = 8;
 
+/// How many graphs keep their index. A client works in few graphs at a time, and an index can be
+/// as large as its graph.
+const MAX_CACHED_GRAPHS: usize = 8;
+
 pub(crate) struct CompletionCache {
-    /// Only entry selection takes the lock. Each build runs on the blocking pool.
-    current: Mutex<Option<Arc<Completions>>>,
+    /// All of one generation, the one asked for last at the end. Only entry selection takes the
+    /// lock. Each build runs on the blocking pool.
+    current: Mutex<Vec<Arc<Completions>>>,
     /// A worker holds its permit until it ends, also after its client got a timeout.
     workers: Arc<Semaphore>,
 }
@@ -57,39 +64,55 @@ impl Default for CompletionCache {
 struct Completions {
     // A restore can reuse a generation number. Identify the allocation without keeping it alive.
     generation: Weak<Generation<Graph>>,
+    /// `None` is the default graph.
+    graph: Option<Term>,
     index: OnceLock<CompletionIndex>,
     #[cfg(feature = "complete-rank")]
     importance: OnceLock<sparq_text::Scores>,
 }
 
 impl CompletionCache {
-    fn get(&self, pin: &PinnedGen, deadline: Option<Instant>) -> Option<Arc<Completions>> {
+    fn get(
+        &self,
+        pin: &PinnedGen,
+        graph: Option<&Term>,
+        deadline: Option<Instant>,
+    ) -> Option<Arc<Completions>> {
         let mut current = self.current.lock().unwrap_or_else(PoisonError::into_inner);
-        if let Some(entry) = current.as_ref() {
-            if entry.generation.as_ptr() == Arc::as_ptr(pin) {
-                return Some(entry.clone());
+        let is_current = |entry: &Arc<Completions>| entry.generation.as_ptr() == Arc::as_ptr(pin);
+        let cached = (current.iter())
+            .position(|entry| is_current(entry) && entry.graph.as_ref() == graph)
+            .map(|at| current.remove(at));
+        let entry = match cached {
+            Some(entry) => entry,
+            // A worker may have waited in the queue past its client's timeout.
+            None if deadline.is_some_and(|deadline| Instant::now() >= deadline) => return None,
+            None => {
+                current.retain(is_current);
+                if current.len() == MAX_CACHED_GRAPHS {
+                    current.remove(0);
+                }
+                Arc::new(Completions {
+                    generation: Arc::downgrade(pin),
+                    graph: graph.cloned(),
+                    ..Completions::default()
+                })
             }
-        }
-        // A worker may have waited in the queue past its client's timeout.
-        if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
-            return None;
-        }
-        let entry = Arc::new(Completions {
-            generation: Arc::downgrade(pin),
-            ..Completions::default()
-        });
-        *current = Some(entry.clone());
+        };
+        current.push(entry.clone());
         Some(entry)
     }
 
     #[cfg(feature = "backup")]
     pub(crate) fn clear(&self) {
-        *self.current.lock().unwrap_or_else(PoisonError::into_inner) = None;
+        (self.current.lock().unwrap_or_else(PoisonError::into_inner)).clear();
     }
 }
 
 /// The request's parameters, or the message of its `400`.
 struct Request {
+    /// `None` is the default graph.
+    graph: Option<Term>,
     prefix: String,
     limit: usize,
     languages: Vec<String>,
@@ -105,6 +128,14 @@ impl Request {
         if prefix.len() > MAX_PREFIX_BYTES {
             return Err("completion text too long");
         }
+        let graph = match params.get("graph") {
+            Some(iri) => {
+                Some(Term::from(NamedNode::new(iri).map_err(|_| {
+                    "malformed 'graph' parameter: expected an IRI"
+                })?))
+            }
+            None => None,
+        };
         let limit = match params.get("limit") {
             Some(raw) => raw.parse().map_err(|_| "malformed completion limit")?,
             None => DEFAULT_LIMIT,
@@ -136,6 +167,7 @@ impl Request {
             return Err("too many language ranges");
         }
         Ok(Self {
+            graph,
             prefix,
             limit: limit.min(MAX_LIMIT),
             languages,
@@ -193,7 +225,8 @@ fn answer(graph: &Graph, completions: &Completions, request: &Request) -> String
     serde_json::Value::from(rows).to_string()
 }
 
-/// `GET /complete?q=<text>&limit=<k>&lang=<ranges>&fuzzy=<0..2>&distinct=<bool>&rank=importance`.
+/// `GET /complete?q=<text>&graph=<iri>&limit=<k>&lang=<ranges>&fuzzy=<0..2>&distinct=<bool>
+/// &rank=importance`. A graph that does not exist is empty, as in a query.
 ///
 /// `404` unless enabled, `401` without the read token, `403` where per-user graph permissions
 /// are on, `400` for a missing or malformed parameter. Building and searching run on the
@@ -235,13 +268,30 @@ pub(crate) async fn complete_endpoint(
     let task = tokio::task::spawn_blocking(move || {
         let _permit = permit;
         let config = worker.config();
-        let Some(completions) = worker.completions().get(&pin, deadline) else {
-            return timeout_response(config);
+        let name = request.graph.as_ref();
+        let graph = match name {
+            Some(name) => pin.snapshot().try_named_graph(name),
+            None => Ok(Some(pin.snapshot())),
+        };
+        let rows = match graph {
+            Ok(Some(graph)) => match worker.completions().get(&pin, name, deadline) {
+                Some(completions) => answer(graph, &completions, &request),
+                None => return timeout_response(config),
+            },
+            Ok(None) => "[]".to_owned(),
+            Err(error) => {
+                return sanitized_error(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "completion",
+                    "the graph cannot be read",
+                    &error.to_string(),
+                )
+            }
         };
         text_response(
             StatusCode::OK,
             "application/json; charset=utf-8",
-            answer(pin.snapshot(), &completions, &request),
+            rows,
             false,
         )
     });
@@ -292,7 +342,10 @@ mod tests {
         }
         #[cfg(feature = "complete-rank")]
         {
-            let entry = state.completions().get(&state.current(), None).unwrap();
+            let entry = state
+                .completions()
+                .get(&state.current(), None, None)
+                .unwrap();
             assert!(entry.importance.get().is_none());
             let (status, ranked) = lookup(&state, "&rank=importance").await;
             assert_eq!(status, StatusCode::OK);
@@ -317,7 +370,7 @@ mod tests {
         };
         let state = AppState::with_config(Graph::load_str("", "nt").unwrap(), config);
         assert_eq!(lookup(&state, "").await.0, StatusCode::FORBIDDEN);
-        assert!(state.completions().current.lock().unwrap().is_none());
+        assert!(state.completions().current.lock().unwrap().is_empty());
     }
 
     /// Workers that outlive their requests do not add up: the next request waits, and times out.
@@ -335,7 +388,7 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(lookup(&state, "").await.0, StatusCode::SERVICE_UNAVAILABLE);
-        assert!(state.completions().current.lock().unwrap().is_none());
+        assert!(state.completions().current.lock().unwrap().is_empty());
         drop(busy);
         assert_eq!(lookup(&state, "").await.0, StatusCode::OK);
         assert_eq!(state.completions().workers.available_permits(), MAX_WORKERS);
@@ -346,19 +399,43 @@ mod tests {
         let ring = || sparq_serve::GenerationRing::new(Graph::load_str("", "turtle").unwrap());
         let (before, restored) = (ring(), ring());
         let cache = CompletionCache::default();
-        let first = cache.get(&before.current(), None).unwrap();
+        let first = cache.get(&before.current(), None, None).unwrap();
         assert!(first.index.get().is_none());
         assert!(Arc::ptr_eq(
             &first,
-            &cache.get(&before.current(), None).unwrap()
+            &cache.get(&before.current(), None, None).unwrap()
         ));
 
         // A restore can reuse a generation number, even with identical data.
         assert_eq!(before.current().number(), restored.current().number());
         assert!(!Arc::ptr_eq(
             &first,
-            &cache.get(&restored.current(), None).unwrap()
+            &cache.get(&restored.current(), None, None).unwrap()
         ));
+    }
+
+    #[test]
+    fn graphs_of_one_generation_have_their_own_entries_and_the_oldest_leave() {
+        let pin = AppState::new(Graph::load_str("", "nt").unwrap()).current();
+        let cache = CompletionCache::default();
+        let entry = |graph: Option<&Term>| cache.get(&pin, graph, None).unwrap();
+        let name = |n: usize| Term::from(NamedNode::new(format!("http://e/g{n}")).unwrap());
+        let default = entry(None);
+        let first = entry(Some(&name(1)));
+        assert!(!Arc::ptr_eq(&default, &first));
+        for n in 2..MAX_CACHED_GRAPHS {
+            entry(Some(&name(n)));
+        }
+        // The cache is full. Asking for the default graph again makes graph 1 the oldest.
+        assert!(Arc::ptr_eq(&default, &entry(None)));
+        entry(Some(&name(MAX_CACHED_GRAPHS)));
+        assert_eq!(cache.current.lock().unwrap().len(), MAX_CACHED_GRAPHS);
+        assert!(Arc::ptr_eq(&default, &entry(None)));
+        assert!(!Arc::ptr_eq(&first, &entry(Some(&name(1)))));
+
+        let next = AppState::new(Graph::load_str("", "nt").unwrap()).current();
+        cache.get(&next, None, None).unwrap();
+        assert_eq!(cache.current.lock().unwrap().len(), 1);
     }
 
     #[test]
@@ -371,7 +448,7 @@ mod tests {
             let workers: Vec<_> = (0..8)
                 .map(|_| {
                     scope.spawn(|| {
-                        let entry = state.completions().get(&pin, None).unwrap();
+                        let entry = state.completions().get(&pin, None, None).unwrap();
                         assert!(answer(pin.snapshot(), &entry, &request).contains("http://e/a"));
                         entry
                     })
@@ -389,9 +466,15 @@ mod tests {
         assert_eq!(other.current().number(), pin.number());
         // A build that would start after its deadline does not start.
         let past = Some(Instant::now());
-        assert!(state.completions().get(&other.current(), past).is_none());
-        assert!(state.completions().get(&pin, past).is_some());
-        let rebuilt = state.completions().get(&other.current(), None).unwrap();
+        assert!(state
+            .completions()
+            .get(&other.current(), None, past)
+            .is_none());
+        assert!(state.completions().get(&pin, None, past).is_some());
+        let rebuilt = state
+            .completions()
+            .get(&other.current(), None, None)
+            .unwrap();
         assert!(!Arc::ptr_eq(&rebuilt, &results[0]));
         assert!(rebuilt.index.get().is_none());
         assert_eq!(answer(other.current().snapshot(), &rebuilt, &request), "[]");

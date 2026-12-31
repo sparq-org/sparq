@@ -410,3 +410,106 @@ fn created_directories_are_owner_only_and_existing_ones_keep_their_mode() {
         assert_eq!(mode, 0o700, "{}", path.display());
     }
 }
+
+#[test]
+fn open_rejects_files_in_place_of_storage_directories() {
+    for name in ["objects", "pool", "tmp"] {
+        let dir = Directory::new();
+        let path = dir.0.join(name);
+        fs::write(&path, b"existing").unwrap();
+        assert!(FsBlobStore::open(&dir.0).is_err(), "{name}");
+        assert_eq!(fs::read(path).unwrap(), b"existing");
+    }
+}
+
+#[test]
+fn stat_rejects_a_directory_in_place_of_a_blob() {
+    let dir = Directory::new();
+    let store = dir.open();
+    fs::create_dir_all(dir.0.join("objects/01/23").join(KEY)).unwrap();
+    assert_eq!(store.stat(KEY).unwrap_err().kind(), ErrorKind::InvalidData);
+}
+
+#[cfg(unix)]
+#[test]
+fn foreign_symlinks_cannot_supply_blob_bytes_or_metadata() {
+    let dir = Directory::new();
+    let store = dir.open();
+    store.put(KEY, b"original").unwrap();
+    let leaf = dir.0.join("pool/fe");
+    fs::create_dir(&leaf).unwrap();
+    std::os::unix::fs::symlink(dir.0.join("objects/01/23").join(KEY), leaf.join(POOLED)).unwrap();
+    assert_eq!(store.list().unwrap().foreign, [leaf.join(POOLED)]);
+    assert_eq!(
+        store.exists(POOLED).unwrap_err().kind(),
+        ErrorKind::InvalidData
+    );
+    assert_eq!(
+        store.get(POOLED).unwrap_err().kind(),
+        ErrorKind::InvalidData
+    );
+    assert_eq!(
+        store.stat(POOLED).unwrap_err().kind(),
+        ErrorKind::InvalidData
+    );
+}
+
+#[test]
+fn delete_propagates_unlink_errors() {
+    let dir = Directory::new();
+    let store = dir.open();
+    let path = dir.0.join("pool/fe").join(POOLED);
+    fs::create_dir_all(&path).unwrap();
+    assert!(store.delete(POOLED).is_err());
+    assert!(path.is_dir());
+}
+
+#[test]
+fn listing_stops_at_unexpected_fanout_directories() {
+    let dir = Directory::new();
+    let store = dir.open();
+    let mut unexpected = ["objects/abc", "objects/zz", "pool/fe/01"].map(|p| dir.0.join(p));
+    for path in &unexpected {
+        fs::create_dir_all(path).unwrap();
+        fs::write(path.join("stray"), b"foreign").unwrap();
+    }
+    unexpected.sort();
+    let listing = store.list().unwrap();
+    assert_eq!(listing.foreign, unexpected);
+    assert!(listing.blobs.is_empty());
+}
+
+#[test]
+fn missing_temporary_directory_returns_an_error_without_retrying() {
+    let dir = Directory::new();
+    let store = dir.open();
+    fs::remove_dir(dir.0.join("tmp")).unwrap();
+    let (tx, rx) = std::sync::mpsc::channel();
+    let writer = store.clone();
+    let worker = std::thread::spawn(move || tx.send(writer.put(KEY, b"body")).unwrap());
+    let result = rx.recv_timeout(std::time::Duration::from_secs(5)).unwrap();
+    worker.join().unwrap();
+    assert_eq!(result.unwrap_err().kind(), ErrorKind::NotFound);
+    assert!(!store.exists(KEY).unwrap());
+}
+
+#[cfg(unix)]
+#[test]
+fn put_preserves_fanout_creation_errors() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = Directory::new();
+    let store = dir.open();
+    let objects = dir.0.join("objects");
+    fs::set_permissions(&objects, fs::Permissions::from_mode(0o500)).unwrap();
+    // A privileged caller may still be able to create the directory.
+    let probe = objects.join("probe");
+    let expected = fs::create_dir(&probe);
+    let result = store.put(KEY, b"body");
+    fs::set_permissions(&objects, fs::Permissions::from_mode(0o700)).unwrap();
+    assert_eq!(
+        result.err().map(|e| e.kind()),
+        expected.err().map(|e| e.kind())
+    );
+    assert_eq!(store.exists(KEY).unwrap(), probe.is_dir());
+}

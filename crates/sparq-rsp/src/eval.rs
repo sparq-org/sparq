@@ -107,15 +107,19 @@ const MIN_COMPACT_CHURN: usize = 256;
 /// dictionary. Instead we let the dead set grow and compact only when it is
 /// both ABSOLUTELY large enough to matter and a SUBSTANTIAL fraction of the
 /// dictionary, so the amortised compaction cost per interned term is O(1) and
-/// the steady-state dictionary size is bounded by `live · (1 + DEAD_RATIO)`.
+/// the steady-state dictionary size is bounded by `live · (1 + 1 / LIVE_PER_DEAD)`.
 ///
-/// `MIN_DEAD` keeps small/low-churn streams from ever compacting (the rebuild
-/// would cost more than the few bytes it reclaims); `DEAD_RATIO` makes the
+/// `MIN_DEAD_TERMS` keeps small/low-churn streams from ever compacting (the rebuild
+/// would cost more than the few bytes it reclaims); `LIVE_PER_DEAD` makes the
 /// reclaimed-fraction worthwhile when we do pay it.
 const MIN_DEAD_TERMS: usize = 1024;
-/// Compact once the estimated dead terms reach this fraction of the live set.
-const DEAD_RATIO_NUM: usize = 1;
-const DEAD_RATIO_DEN: usize = 2;
+/// Compact once there is at least one dead term for this many live ones.
+const LIVE_PER_DEAD: usize = 2;
+
+/// Whether reclaiming the dead terms of a dictionary is worth a full rebuild.
+fn worth_compacting(live: usize, dead: usize) -> bool {
+    dead >= MIN_DEAD_TERMS.max(live.div_ceil(LIVE_PER_DEAD))
+}
 
 // The PersistentDict variant holds the live `Dict` inline — that IS the
 // persistent-dictionary mode (the dict lives across windows). Boxing it to equalise
@@ -340,8 +344,7 @@ impl WindowEval {
     ///   re-interns terms already present), so there is no partial state.
     ///
     /// Skips the rebuild when nothing would be reclaimed (dead set below
-    /// [`MIN_DEAD_TERMS`] or below the [`DEAD_RATIO_NUM`]/[`DEAD_RATIO_DEN`]
-    /// fraction of the live set), but always advances `dict_len_at_compact` so
+    /// [`MIN_DEAD_TERMS`] or fewer than one for [`LIVE_PER_DEAD`] live terms), but always advances `dict_len_at_compact` so
     /// the next liveness scan is again `MIN_DEAD_TERMS` interns away.
     fn compact_dict(
         dict: &mut Option<Dict>,
@@ -364,9 +367,7 @@ impl WindowEval {
         // number of dictionary entries no live window references any more.
         let total = old.len();
         let dead = total.saturating_sub(live.len());
-        let worth_it = dead >= MIN_DEAD_TERMS
-            && dead * DEAD_RATIO_DEN >= live.len().max(1) * DEAD_RATIO_NUM;
-        if !worth_it {
+        if !worth_compacting(live.len(), dead) {
             // Defer: record the current size so the next scan is MIN_DEAD_TERMS
             // interns away (otherwise a once-large-but-now-mostly-live dict
             // would re-scan on every batch).
@@ -773,5 +774,77 @@ mod tests {
         };
         assert_eq!(counts(EvalMode::Snapshot), counts(EvalMode::Delta));
         assert!(!counts(EvalMode::Snapshot).is_empty());
+    }
+
+    #[test]
+    fn a_dictionary_is_rebuilt_only_for_many_dead_terms() {
+        assert!(!worth_compacting(0, MIN_DEAD_TERMS - 1));
+        assert!(worth_compacting(0, MIN_DEAD_TERMS));
+        assert!(worth_compacting(2 * MIN_DEAD_TERMS, MIN_DEAD_TERMS));
+        assert!(!worth_compacting(2 * MIN_DEAD_TERMS + 1, MIN_DEAD_TERMS));
+        assert!(worth_compacting(2 * MIN_DEAD_TERMS + 1, MIN_DEAD_TERMS + 1));
+    }
+
+    /// Looking for dead terms costs a pass over all windows.
+    #[test]
+    fn dead_terms_are_looked_for_only_after_many_new_ones() {
+        let mut ev = WindowEval::new(WindowSpec::time(10, 10), EvalMode::PersistentDict);
+        let mut looked = Vec::new();
+        for ts in 0..1_100u64 {
+            ev.push(triple("s", "p", &format!("o{ts}")), ts);
+            ev.eval_closed(false, &mut |_, _, _| Ok(())).unwrap();
+            let Materializer::PersistentDict { dict_len_at_compact, .. } = &ev.m else {
+                unreachable!();
+            };
+            if *dict_len_at_compact > 0 && looked.is_empty() {
+                looked.push((ts, *dict_len_at_compact));
+            }
+        }
+        // `s`, `p` and 1,022 objects are 1,024 terms.
+        assert_eq!(looked, [(1_021, 1_024)]);
+    }
+
+    /// The live graph is compacted once as much has changed as it holds, but only then.
+    #[test]
+    fn only_changes_count_towards_compacting_the_live_graph() {
+        let objects = |numbers: std::ops::Range<usize>| numbers.map(|n| format!("o{n}"));
+        // (the window's objects, the changes since the graph was last compacted)
+        let small = [
+            (objects(0..2), 2),
+            (objects(0..2), 2),
+            // Two gone, three new
+            (objects(2..5), 7),
+            (objects(2..5), 7),
+            // `MIN_COMPACT_CHURN` changes: three gone, the others new
+            (objects(5..5 + MIN_COMPACT_CHURN - 11), MIN_COMPACT_CHURN - 1),
+            (objects(5..5 + MIN_COMPACT_CHURN - 12), 0),
+        ];
+        let large = [
+            (objects(0..300), 0),
+            (objects(0..299), 1),
+        ];
+        for mode in [EvalMode::Delta, EvalMode::Snapshot] {
+            for windows in [&small[..], &large[..]] {
+                let mut ev = WindowEval::new(WindowSpec::time(10, 10), mode);
+                for (start, (objects, expected)) in (0..).step_by(10).zip(windows) {
+                    for object in objects.clone() {
+                        ev.push(triple("s", "p", &object), start);
+                        // The same triple again is no change.
+                        ev.push(triple("s", "p", &object), start + 9);
+                    }
+                    ev.eval_closed(true, &mut |_, _, graph| {
+                        assert_eq!(graph.len(), objects.clone().count());
+                        Ok(())
+                    })
+                    .unwrap();
+                    let (Materializer::Delta { churn, .. } | Materializer::Snapshot { churn, .. }) =
+                        &ev.m
+                    else {
+                        unreachable!();
+                    };
+                    assert_eq!(churn, expected, "{mode:?}, window at {start}");
+                }
+            }
+        }
     }
 }
