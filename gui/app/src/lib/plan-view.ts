@@ -34,7 +34,7 @@ export function qErrorSeverity(qError: number | null): QErrorSeverity {
 
 /** The worst q-error anywhere in the subtree, or null when nothing carries one. */
 export function maxQError(node: PlanNode): number | null {
-  let worst = node.qError;
+  let worst = Number.isFinite(node.qError) ? node.qError : null;
   for (const child of node.children) {
     const c = maxQError(child);
     if (c !== null && (worst === null || c > worst)) worst = c;
@@ -55,7 +55,7 @@ export function maxQError(node: PlanNode): number | null {
 export function hotOperatorPath(node: PlanNode): number[] | null {
   let best: { path: number[]; nanos: number } | null = null;
   const walk = (n: PlanNode, path: number[]) => {
-    if (n.nanos !== null && n.nanos > 0 && (best === null || n.nanos > best.nanos)) {
+    if (n.nanos !== null && Number.isFinite(n.nanos) && n.nanos > 0 && (best === null || n.nanos > best.nanos)) {
       best = { path, nanos: n.nanos };
     }
     n.children.forEach((c, i) => walk(c, [...path, i]));
@@ -80,7 +80,7 @@ export function planNodeId(path: number[]): string {
  * unit. The panel-level source note explains WHY times may be absent.
  */
 export function formatNanos(nanos: number | null): string {
-  if (nanos === null || nanos <= 0) return "—";
+  if (nanos === null || !Number.isFinite(nanos) || nanos <= 0) return "—";
   if (nanos < 1_000) return `${nanos} ns`;
   if (nanos < 1_000_000) return `${(nanos / 1_000).toFixed(1)} µs`;
   if (nanos < 1_000_000_000) return `${(nanos / 1_000_000).toFixed(1)} ms`;

@@ -1314,9 +1314,12 @@ impl SparqClient for InMemorySparqClient {
                 "Conflict: restore target or parent".into(),
             ));
         }
-        let own_rules = acl_of(target);
         let t = index.trash.get(member).ok_or(SparqError::NotFound)?;
-        if t.fields.rules.is_some() && index.meta.contains_key(&own_rules) {
+        let own_rules = t.fields.rules_of(target);
+        if own_rules
+            .as_ref()
+            .is_some_and(|own| index.meta.contains_key(own))
+        {
             return Err(SparqError::Backend("Conflict: restore rules".into()));
         }
         let t = index.trash.remove(member).ok_or(SparqError::NotFound)?;
@@ -1326,8 +1329,10 @@ impl SparqClient for InMemorySparqClient {
             .remove(&(t.fields.trashed_at, member.to_string()));
         index.remove_meta(member);
         index.replace_meta(target, t.meta);
-        if let Some(kept) = index.remove_meta(&acl_of(member)) {
-            index.replace_meta(&own_rules, kept);
+        if let Some(own_rules) = own_rules {
+            if let Some(kept) = index.remove_meta(&acl_of(member)) {
+                index.replace_meta(&own_rules, kept);
+            }
         }
         let children = index.children.entry(parent.to_string()).or_default();
         if !children.iter().any(|c| c == target) {

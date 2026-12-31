@@ -270,13 +270,13 @@ function selects(clause: string, variable: string): boolean {
   return (
     /^\s*((DISTINCT|REDUCED)\s*)?\*/i.test(outside) ||
     mentions(outside, variable) ||
-    new RegExp(`\\bAS\\s+[?$]${variable}\\s*\\)`, "i").test(clause)
+    new RegExp(`\\b[Aa][Ss]\\s*[?$]${variable}\\s*\\)`).test(clause)
   );
 }
 
 /** Whether a subquery uses `variable` and does not return it, so that nothing can set it. */
 function hidesVariable(text: string, variable: string): boolean {
-  for (const { index, 0: opening } of text.matchAll(/\{\s*SELECT\b/gi)) {
+  for (const { index, 0: opening } of text.matchAll(/\{\s*SELECT\b(?![:.-])/gi)) {
     const clause = index + opening.length;
     const group = groupStart(text, clause);
     if (group < 0) continue;
@@ -311,7 +311,7 @@ export function lensQueryProblem(slot: LensSlot, query: string): string | null {
       ? "Write the query as CONSTRUCT { … } WHERE { … }, so that ?node can be set."
       : "The query needs a WHERE { … } group.";
   }
-  if (!mentions(text.slice(start), variable)) {
+  if (!mentions(text.slice(start, closingBrace(text, start - 1)), variable)) {
     return `Use ?${variable} in the WHERE group: it is the ${variable === "node" ? "node" : "property"} the query is about.`;
   }
   if (slot === "nodes" || slot === "edges") {
@@ -410,7 +410,7 @@ export function bindTerms(
     return termToNTriples(toSparqlTerm(t));
   });
   const block = ` VALUES ?${variable} { ${values.join(" ")} } `;
-  if (!/^\s*SELECT\b/i.test(text.slice(at))) return query.slice(0, at) + block + query.slice(at);
+  if (!/^\s*SELECT\b(?![:.-])/i.test(text.slice(at))) return query.slice(0, at) + block + query.slice(at);
   const end = closingBrace(text, at - 1);
   return `${query.slice(0, at)}${block}{${query.slice(at, end)}}${query.slice(end)}`;
 }
@@ -448,7 +448,7 @@ export const SAMPLE_TERM: RdfTerm = {
 /** One line of plain text: no control or text-direction characters, and not too long. */
 export function cleanLensName(name: string): string {
   const cleaned = name
-    .replace(/[\u0000-\u001F\u007F-\u009F\u2028-\u202E\u2066-\u2069]+/g, " ")
+    .replace(/[\u0000-\u001F\u007F-\u009F\u061C\u200E\u200F\u2028-\u202E\u2066-\u2069]+/g, " ")
     .trim();
   return Array.from(cleaned).slice(0, MAX_LENS_NAME_CHARS).join("") || "Untitled lens";
 }
@@ -457,7 +457,12 @@ export function cleanLensName(name: string): string {
 export function uniqueLensName(name: string, taken: readonly string[]): string {
   const base = cleanLensName(name);
   if (!taken.includes(base)) return base;
-  for (let i = 2; ; i += 1) if (!taken.includes(`${base} (${i})`)) return `${base} (${i})`;
+  const chars = Array.from(base);
+  for (let i = 2; ; i += 1) {
+    const suffix = ` (${i})`;
+    const candidate = chars.slice(0, MAX_LENS_NAME_CHARS - suffix.length).join("").trimEnd() + suffix;
+    if (!taken.includes(candidate)) return candidate;
+  }
 }
 
 /** An id no stored record uses, readable or not. */
