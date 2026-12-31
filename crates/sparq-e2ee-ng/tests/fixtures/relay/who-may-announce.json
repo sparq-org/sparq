@@ -1,0 +1,58 @@
+{
+  "id": "relay/who-may-announce",
+  "requirements": ["RL-2"],
+  "why": "Alice is admitted by the administrator, and Bob only reads. Mallory signed an admission with a second key, mallory-2, instead of that of the administrator. Eve has one that names the key of the administrator but has a signature by mallory-2. Nobody can announce with either, nor over the connection of Alice with a signature by another key, whichever key the announcement names. What was refused reaches no subscriber.",
+  "topics": {"t0": 0},
+  "admissions": [
+    {"of": "alice", "to": "t0"},
+    {"of": "mallory", "to": "t0", "signedBy": "mallory-2"},
+    {"of": "eve", "to": "t0", "signedBy": "mallory-2", "inTheNameOf": "admin"}
+  ],
+  "blocks": [{"name": "a", "text": "a"}, {"name": "b", "text": "b"}, {"name": "c", "text": "c"}],
+  "steps": [
+    {
+      "store": {
+        "by": "alice",
+        "in": "t0",
+        "blocks": ["a", "b", "c"],
+        "expect": "accepted"
+      }
+    },
+    {"subscribe": {"as": "reader", "to": "t0"}},
+    {"announce": {"by": "alice", "in": "t0", "commit": "a", "expect": "accepted"}},
+    {"announce": {"by": "bob", "in": "t0", "commit": "b", "expect": "refused"}},
+    {"announce": {"by": "mallory", "in": "t0", "commit": "b", "expect": "refused"}},
+    {"announce": {"by": "eve", "in": "t0", "commit": "b", "expect": "refused"}},
+    {
+      "announce": {
+        "by": "alice",
+        "in": "t0",
+        "commit": "b",
+        "signedBy": "mallory",
+        "expect": "refused"
+      }
+    },
+    {
+      "announce": {
+        "by": "alice",
+        "in": "t0",
+        "commit": "b",
+        "signedBy": "bob",
+        "expect": "refused"
+      }
+    },
+    {
+      "announce": {
+        "by": "alice",
+        "in": "t0",
+        "commit": "b",
+        "signedBy": "mallory",
+        "inTheNameOf": "alice",
+        "expect": "refused"
+      }
+    },
+    {"announce": {"by": "alice", "in": "t0", "commit": "c", "expect": "accepted"}},
+    {"hears": {"as": "reader", "announced": ["a", "c"]}},
+    {"list": {"in": "t0", "announced": ["a", "c"]}}
+  ]
+}

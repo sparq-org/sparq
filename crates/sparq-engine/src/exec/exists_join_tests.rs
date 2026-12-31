@@ -983,6 +983,24 @@ fn exists_with_a_computed_value_reads_the_inner_pattern_once() {
     }
 }
 
+/// Each value mentions the one before it three times.
+#[test]
+fn a_chain_of_values_does_not_grow_without_a_bound() {
+    let nt = "<http://ex/s> <http://ex/p> \"4\" .\n<http://ex/s> <http://ex/q> \"4\" .\n\
+              <http://ex/t> <http://ex/p> \"5\" .\n<http://ex/t> <http://ex/q> \"4\" .\n";
+    let g = Graph::load_str(nt, "ntriples").unwrap();
+    for (length, expected) in [(3, 1), (50, 0)] {
+        let mut chain = String::from("?s :q ?v0 ");
+        for i in 1..=length {
+            let v = format!("?v{}", i - 1);
+            chain += &format!("BIND(IF({v} = \"4\", {v}, {v}) AS ?v{i}) ");
+        }
+        let q = format!("SELECT ?s {{ ?s :p ?o FILTER EXISTS {{ {chain} FILTER(?v{length} = ?o) }} }}");
+        let (rows, used) = compare(&g, &q);
+        assert_eq!((rows.unwrap().len(), used), (1, expected), "{length}");
+    }
+}
+
 #[test]
 fn a_new_column_can_be_cancelled() {
     let mut nt = String::new();
