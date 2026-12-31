@@ -9,7 +9,7 @@
  "reruns": 0,
  "built_with": "",
  "fixes_main": "",
- "note": "NOT MERGED #8205: main is broken, waiting for main is not broken: the tests of version 0.2.0 run on this commit, wait for its tag",
+ "note": "waits for #8010, which is before it: both change gui/app/",
  "side_check_ok": "",
  "state": "waiting"
 }
