@@ -405,6 +405,25 @@
         }
       }
     },
+    "hidden_issuer_d10": {
+      "circuit_size": 24922,
+      "lane": "string",
+      "configs": {
+        "string-canonical": {
+          "legal": true
+        },
+        "dual-leaf": {
+          "legal": true
+        },
+        "dual-leaf-v2": {
+          "legal": true
+        },
+        "value-only": {
+          "legal": false,
+          "reason": "IllegalPair"
+        }
+      }
+    },
     "hidden_issuer_d4": {
       "circuit_size": 24452,
       "lane": "string",
@@ -1899,10 +1918,10 @@
     }
   },
   "summary": {
-    "circuits": 90,
+    "circuits": 91,
     "methods": 4,
-    "configs": 360,
-    "legal_configs": 155,
-    "illegal_configs": 205
+    "configs": 364,
+    "legal_configs": 158,
+    "illegal_configs": 206
   }
 }

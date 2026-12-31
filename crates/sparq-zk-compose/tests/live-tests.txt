@@ -73,6 +73,7 @@ live tests/e2e.rs::fully_hidden_revocation_linkage_reuse_rejected
 live tests/e2e.rs::fully_hidden_revocation_revoked_credential_unprovable
 live tests/e2e.rs::hidden_issuer_forged_root_rejected
 live tests/e2e.rs::hidden_issuer_forged_signature_is_unprovable
+live tests/e2e.rs::hidden_issuer_in_a_set_of_more_than_sixteen_keys_verifies
 live tests/e2e.rs::hidden_issuer_in_set_verifies_and_key_is_private
 live tests/e2e.rs::hidden_issuer_only_message_is_held_to_the_method_policy
 live tests/e2e.rs::hidden_issuer_only_verifies_with_clear_key_absent

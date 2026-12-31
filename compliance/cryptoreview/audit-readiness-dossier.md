@@ -120,7 +120,7 @@ layout the verifier must reconstruct.
 **Deployed circuit binaries** (size buckets, each with its own `main`):
 `scan_k{1,2}_n{16,64}_r{4,8}`, `filter_int_d{1..4}`, `filter_signed_int_d{2,4}`,
 `filter_decimal_i3_f2`, `filter_f64`, `filter_f64_d{1..4}`, `join_eq_na{16,64}_nb{16,64}`,
-`holder_pok`, `holder_set_d4`, `hidden_issuer_d4`, `revoke_unset_d10`.
+`holder_pok`, `holder_set_d4`, `hidden_issuer_d{4,10}`, `revoke_unset_d10`.
 
 ### 1.4 The composition seam (the auditor's load-bearing focus)
 

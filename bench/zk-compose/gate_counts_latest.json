@@ -61,6 +61,9 @@
     "filter_value_dl_int": {
       "circuit_size": 3033
     },
+    "hidden_issuer_d10": {
+      "circuit_size": 24922
+    },
     "hidden_issuer_d4": {
       "circuit_size": 24452
     },

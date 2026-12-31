@@ -491,6 +491,13 @@ Issuer attestation against a hidden issuer drawn from a depth-d trusted set.
 | member | parameters | `circuit_size` |
 | --- | --- | --- |
 | `hidden_issuer_d4` | d=4 | 24,452 |
+| `hidden_issuer_d10` | d=10 | 24,922 |
+
+Scaling — pairs differing in exactly one parameter:
+
+| parameter | from | to | held fixed | Δ gates | ratio |
+| --- | --- | --- | --- | --- | --- |
+| `d` | 4 (24,452) | 10 (24,922) | — | +470 | 1.0192 |
 
 ## String lane vs value lane
 
@@ -532,4 +539,4 @@ bench/zk-compose/scripts/constraint_pack.py --write
 bench/zk-compose/scripts/constraint_pack.py --check
 ```
 
-Coverage: 90 of 90 snapshot members across 28 families, 91 single-parameter scaling pairs, 3 invariance facts. The generator **fails** on a snapshot member it cannot classify, so a new circuit family cannot silently drop out of this evaluation.
+Coverage: 91 of 91 snapshot members across 28 families, 92 single-parameter scaling pairs, 3 invariance facts. The generator **fails** on a snapshot member it cannot classify, so a new circuit family cannot silently drop out of this evaluation.

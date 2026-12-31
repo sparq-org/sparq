@@ -336,9 +336,8 @@ impl KeySet {
     /// ([`KeySet::with_hidden_issuer_depth`]), so a relying party with a large or
     /// growing issuer registry can pick a deep tree without the verifier
     /// materialising all `2^depth` leaves. Mirrors `revocation::merkle_root`, whose
-    /// sparse builder is likewise the default (sq-hwe). The matching deeper COMPILED
-    /// circuit member (`hidden_issuer_d{depth}` beyond `d4`) is a follow-up requiring
-    /// the nargo/bb toolchain lane to gate-baseline.
+    /// sparse builder is likewise the default (sq-hwe). The compiled members are
+    /// `hidden_issuer_d4` (16 issuers) and `hidden_issuer_d10` (1024 issuers).
     ///
     /// # What the substitution guarantees (NOT "scaling-only")
     /// The sparse root is **value-equivalent to the dense root wherever the dense

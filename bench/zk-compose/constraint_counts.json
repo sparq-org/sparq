@@ -69,7 +69,7 @@
         "revoke_hidden_ref",
         "hidden_issuer"
       ],
-      "members": 5
+      "members": 6
     }
   },
   "families": {
@@ -3023,11 +3023,31 @@
             "d": 4
           },
           "circuit_size": 24452
+        },
+        {
+          "member": "hidden_issuer_d10",
+          "params": {
+            "d": 10
+          },
+          "circuit_size": 24922
         }
       ],
       "min_circuit_size": 24452,
-      "max_circuit_size": 24452,
-      "scaling": [],
+      "max_circuit_size": 24922,
+      "scaling": [
+        {
+          "parameter": "d",
+          "from_member": "hidden_issuer_d4",
+          "from_value": 4,
+          "from_circuit_size": 24452,
+          "to_member": "hidden_issuer_d10",
+          "to_value": 10,
+          "to_circuit_size": 24922,
+          "delta_gates": 470,
+          "ratio": 1.0192,
+          "held_fixed": {}
+        }
+      ],
       "invariances": []
     }
   },
@@ -3104,9 +3124,9 @@
   },
   "summary": {
     "families": 28,
-    "members": 90,
-    "snapshot_members": 90,
-    "scaling_pairs": 91,
+    "members": 91,
+    "snapshot_members": 91,
+    "scaling_pairs": 92,
     "invariance_facts": 3
   }
 }

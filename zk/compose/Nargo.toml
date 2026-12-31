@@ -111,6 +111,7 @@ members = [
     # audited (sq-qhy4) -- the verifier remains NOT-yet-sound.
     "revoke_hidden_ref_d10_a4",
     "hidden_issuer_d4",
+    "hidden_issuer_d10",
     "holder_pok",
     # [OPUS-4.8] sq-3c00: hidden-holder-SET anonymity tier (Merkle holder-set
     # membership; the holder analogue of hidden_issuer_d4). Opt-in, NOT-yet-sound

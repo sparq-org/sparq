@@ -57,6 +57,7 @@
     "filter_value_dl_bool": 3032,
     "revoke_hidden_ref_d10_a4": 4308,
     "revoke_unset_d10": 899,
+    "hidden_issuer_d10": 24922,
     "hidden_issuer_d4": 24452,
     "holder_pok": 10334,
     "holder_set_d4": 10650,
