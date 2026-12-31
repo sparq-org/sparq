@@ -3,8 +3,8 @@
 //! Integers are compared as arbitrary-precision [`num_bigint::BigInt`] (so distinct integers
 //! **beyond `i128`** — where sparq's own exact tier and any `f64` collapse them — stay distinct);
 //! decimals as arbitrary-precision [`bigdecimal::BigDecimal`] (so high-precision decimals that
-//! share an `f64` stay distinct); `xsd:double`/`xsd:float` as `f64`, with the XSD special values
-//! `INF` / `-INF` / `NaN` handled explicitly.
+//! share an `f64` stay distinct); `xsd:double` as `f64` and `xsd:float` as the `f64` of its `f32`
+//! value, with the XSD special values `INF` / `-INF` / `NaN` handled explicitly.
 //!
 //! Two notions of double equality are exposed on purpose (they differ, and the design calls it out):
 //!
@@ -32,7 +32,8 @@ pub enum NumericValue {
     Integer(BigInt),
     /// `xsd:decimal`: compared as an arbitrary-precision decimal (value-equal, scale-insensitive).
     Decimal(BigDecimal),
-    /// `xsd:double` / `xsd:float`: compared as `f64`, incl. `INF`/`-INF`/`NaN`.
+    /// `xsd:double` / `xsd:float`: compared as `f64`, incl. `INF`/`-INF`/`NaN`. A float is first
+    /// rounded to its 24 bits, so `"16777217"` and `"16777216"` are one `xsd:float` value.
     Double(f64),
 }
 
@@ -40,6 +41,7 @@ pub enum NumericValue {
 enum Kind {
     Integer,
     Decimal,
+    Float,
     Double,
 }
 
@@ -51,7 +53,8 @@ fn classify(datatype: &str) -> Option<Kind> {
         | "positiveInteger" | "nonPositiveInteger" | "negativeInteger" | "unsignedLong"
         | "unsignedInt" | "unsignedShort" | "unsignedByte" => Kind::Integer,
         "decimal" => Kind::Decimal,
-        "double" | "float" => Kind::Double,
+        "float" => Kind::Float,
+        "double" => Kind::Double,
         _ => return None,
     })
 }
@@ -89,6 +92,14 @@ pub fn parse_numeric(lexical: &str, datatype: &str) -> Option<NumericValue> {
                 return None;
             }
             BigDecimal::from_str(s).ok().map(NumericValue::Decimal)
+        }
+        // Read as `f32` directly: rounding to `f64` first could round twice.
+        Kind::Float => {
+            parse_double(s)?;
+            let value = s.strip_prefix('+').unwrap_or(s).replace("INF", "inf");
+            f32::from_str(&value)
+                .ok()
+                .map(|x| NumericValue::Double(x.into()))
         }
         Kind::Double => parse_double(s).map(NumericValue::Double),
     }
@@ -230,6 +241,33 @@ mod tests {
             fold_derived_integer("http://example.org/myInt"),
             "http://example.org/myInt"
         );
+    }
+
+    /// An `xsd:float` has 24 bits, so more digits than that can name one value. A double keeps
+    /// them apart.
+    #[test]
+    fn floats_compare_as_32_bit_values() {
+        let same = |a: &str, b: &str, datatype: &str| {
+            let read = |s| parse_numeric(s, &format!("{XSD}{datatype}")).unwrap();
+            numeric_equal(&read(a), &read(b))
+        };
+        for (a, b) in [("16777217", "1.6777216E7"), ("0.1", "0.10000000149011612")] {
+            assert!(same(a, b, "float"), "{a} {b}");
+            assert!(!same(a, b, "double"), "{a} {b}");
+        }
+        assert!(!same("16777216", "16777218", "float"));
+        // Just above the middle of two floats. Through a double it would be the middle itself,
+        // and round to the even one below.
+        assert!(same("16777217.0000000001", "16777218", "float"));
+        assert!(same("INF", "+INF", "float") && same("-INF", "-INF", "float"));
+        assert!(!same("INF", "-INF", "float") && !same("NaN", "NaN", "float"));
+        for wrong in ["inf", "nan", "infinity", "1e", "", "NaN"] {
+            assert_eq!(
+                parse_numeric(wrong, &format!("{XSD}float")).is_some(),
+                parse_numeric(wrong, &format!("{XSD}double")).is_some(),
+                "{wrong}"
+            );
+        }
     }
 
     #[test]
