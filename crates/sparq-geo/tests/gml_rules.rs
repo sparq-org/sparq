@@ -322,3 +322,46 @@ fn an_arc_by_its_centre_has_the_right_vertices() {
         assert!(by_centre(radius, 0.0, Some(90.0)).is_err(), "{radius}");
     }
 }
+
+#[test]
+fn an_unknown_entity_is_an_error_however_often_it_occurs() {
+    for text in ["1 2", "1 2&x;", "1 &x;&x; 2", "1 &x;&y;&x; 2"] {
+        let point = format!("<Point><pos>{text}</pos></Point>");
+        assert_eq!(parse_gml_literal(&point).is_ok(), text == "1 2", "{text}");
+    }
+}
+
+/// An entity that stands for blanks changes nothing, if all declarations are correct.
+#[test]
+fn a_wrong_declaration_of_an_entity_makes_the_others_unknown() {
+    let read = |declaration: &str| {
+        parse_gml_literal(&format!(
+            "<!DOCTYPE Point [{declaration}<!ENTITY gap ' '>]><Point>&gap;<pos>1 2</pos></Point>"
+        ))
+    };
+    for correct in ["", "<!ENTITY word 'one'>", "<!ENTITY tab '&#9;'>"] {
+        assert!(read(correct).is_ok(), "{correct}");
+    }
+    for wrong in [
+        "<!ENTITY amp ' '>",
+        "<!ENTITY 1st ' '>",
+        "<!ENTITY bell '&#7;'>",
+        "<!ENTITY part '%x;'>",
+    ] {
+        assert!(read(wrong).is_err(), "{wrong}");
+    }
+}
+
+#[test]
+fn a_ring_needs_four_coordinates() {
+    let ring = |points: &str| {
+        parse_gml_literal(&format!(
+            "<Surface><patches><PolygonPatch><exterior><Ring><curveMember><Curve><segments>\
+             <LineStringSegment><posList>{points}</posList></LineStringSegment>\
+             </segments></Curve></curveMember></Ring></exterior></PolygonPatch></patches></Surface>"
+        ))
+    };
+    let triangle = ring("0 0 4 0 0 4 0 0").unwrap();
+    assert_eq!(triangle.to_wkt_literal(), "POLYGON((0 0,4 0,0 4,0 0))");
+    assert!(ring("0 0 4 0 0 0").is_err());
+}

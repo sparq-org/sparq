@@ -238,3 +238,59 @@ pub(crate) fn bounds(g: &Geometry<f64>) -> Option<([f64; 2], [f64; 2])> {
     };
     Some(([low[0], -peak(-low[1])], [high[0], peak(high[1])]))
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use wkt::TryFromWkt;
+
+    /// The box of a geometry, with its latitudes to three decimals.
+    fn box_of(wkt: &str) -> [f64; 4] {
+        let geometry: Geometry<f64> = Geometry::try_from_wkt_str(wkt).unwrap();
+        let (low, high) = bounds(&geometry).unwrap();
+        let short = |v: f64| (v * 1000.0).round() / 1000.0;
+        [low[0], short(low[1]), high[0], short(high[1])]
+    }
+
+    #[test]
+    fn a_box_holds_the_arcs_between_the_vertices() {
+        for (wkt, expected) in [
+            ("POINT(3 4)", [3.0, 4.0, 3.0, 4.0]),
+            ("LINESTRING(3 -4,3 50)", [3.0, -4.0, 3.0, 50.0]),
+            // atan(tan(50) / cos(10))
+            ("LINESTRING(0 50,20 50)", [0.0, 50.0, 20.0, 50.431]),
+            ("LINESTRING(20 -50,0 -50)", [0.0, -50.431, 20.0, -50.0]),
+            ("LINESTRING(0 50,180 50)", [0.0, 50.0, 180.0, 90.0]),
+            ("LINESTRING(-60 0,60 0)", [-60.0, 0.0, 60.0, 0.0]),
+        ] {
+            assert_eq!(box_of(wkt), expected, "{wkt}");
+        }
+        assert!(bounds(&Geometry::MultiPoint(geo_types::MultiPoint(vec![]))).is_none());
+    }
+
+    #[test]
+    fn an_edge_over_the_date_line_is_in_the_box() {
+        // Also if the number of such edges is even.
+        for wkt in [
+            "LINESTRING(170 50,-170 50)",
+            "LINESTRING(170 50,-170 50,170 50)",
+            "MULTILINESTRING((170 50,-170 50),(-170 50,-175 50))",
+        ] {
+            assert_eq!(box_of(wkt), [-180.0, 50.0, 180.0, 50.431], "{wkt}");
+        }
+    }
+
+    #[test]
+    fn a_box_out_of_range_holds_the_whole_range_on_that_side() {
+        for (wkt, expected) in [
+            ("POINT(-190 10)", [-190.0, -90.0, 180.0, 90.0]),
+            ("POINT(190 10)", [-180.0, -90.0, 190.0, 90.0]),
+            ("POINT(10 -95)", [-180.0, -95.0, 180.0, 90.0]),
+            ("POINT(10 95)", [-180.0, -90.0, 180.0, 95.0]),
+            ("POINT(-180 -90)", [-180.0, -90.0, -180.0, -90.0]),
+            ("POINT(180 90)", [180.0, 90.0, 180.0, 90.0]),
+        ] {
+            assert_eq!(box_of(wkt), expected, "{wkt}");
+        }
+    }
+}

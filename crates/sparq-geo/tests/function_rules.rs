@@ -152,12 +152,18 @@ fn points_that_differ_by_rounding_are_one_point() {
             assert_eq!(points.0.len(), 1, "{p} {q}");
         }
     }
-    check(
-        geof::union,
-        "POINT(1 1)",
-        "POINT(1.00000000001 1)",
-        "MULTIPOINT((1 1),(1.00000000001 1))",
-    );
+    // More than rounding, in the next cell and further away.
+    for far in ["3e-12", "-3e-12", "1e-11"] {
+        for q in [
+            format!("{far} 0"),
+            format!("0 {far}"),
+            format!("{far} {far}"),
+        ] {
+            let union = geof::union(&read("POINT(0 0)"), &read(&format!("POINT({q})")));
+            let expected = read(&format!("MULTIPOINT((0 0),({q}))"));
+            assert_eq!(union.unwrap(), expected, "{q}");
+        }
+    }
 }
 
 #[test]

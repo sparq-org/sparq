@@ -1042,7 +1042,7 @@ fn coord_eq(a: Coord<f64>, b: Coord<f64>) -> bool {
 fn collect_points(coords: Vec<Coord<f64>>) -> Geometry<f64> {
     // Coords that `coord_eq` accepts fall in the same or in adjacent cells.
     let mut cells: HashMap<[u64; 2], Vec<Coord<f64>>> = HashMap::new();
-    let cell = |v: f64, step: f64| (((v / 4e-12).floor() + step) + 0.0).to_bits();
+    let cell = |v: f64, step: f64| ((v / 4e-12).floor() + step).to_bits();
     let mut out: Vec<Point<f64>> = Vec::new();
     for c in coords {
         let seen = [-1.0, 0.0, 1.0].iter().any(|dx| {

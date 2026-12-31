@@ -102,6 +102,29 @@ fn examples() {
             "LINESTRING(0 2,2 4e-16)",
             "0F1F00102",
         ),
+        // A line along a border, with a gap between them that is thinner than an `f64` can
+        // show at the middle of the line.
+        (
+            "POLYGON((24.2 -37.8,23.8 -37.0,23.7 -37.6,24.2 -37.8),(24.0 -37.4,23.9 -37.5,23.9 -37.4,24.0 -37.4))",
+            "LINESTRING(24.0 -37.4,23.9 -37.2)",
+            "102F01FF2",
+        ),
+        (
+            "GEOMETRYCOLLECTION(POLYGON((24.0 -37.0,23.7 -37.3,24.4 -37.6,24.0 -37.0)),LINESTRING(23.9 -37.1,24.2 -37.8))",
+            "LINESTRING(24.0 -37.0,23.9 -37.1)",
+            "102F01FF2",
+        ),
+        (
+            "GEOMETRYCOLLECTION(POLYGON((23.9 -37.9,24.4 -37.0,24.4 -37.4,23.9 -37.9)),POLYGON((23.9 -37.9,24.025 -37.675,24.4 -37.0,24.4 -37.199999999999996,23.9 -37.9)))",
+            "LINESTRING(24.4 -37.199999999999996,24.025 -37.675)",
+            "1F2F01FF2",
+        ),
+        // Two lines cross next to the point where two polygons almost touch.
+        (
+            "MULTIPOLYGON(((24.3 -37.199999999999996,24.4 -37.9,23.8 -37.5,24.3 -37.199999999999996)),((24.32 -37.339999999999996,24.84 -37.17999999999999,24.708 -37.395999999999994,24.32 -37.339999999999996)))",
+            "MULTILINESTRING((24.3 -37.199999999999996,24.32 -37.339999999999996),(24.36 -37.62,24.310000000000002 -37.269999999999996))",
+            "1F2101102",
+        ),
     ] {
         let [a, b] = [a, b].map(|g| parse_wkt_literal(g).unwrap());
         assert_matrix(&a, &b, matrix);

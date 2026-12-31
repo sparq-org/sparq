@@ -5,6 +5,9 @@
 //! of both, and the other operand runs through the same place, it can take one point for
 //! several. It also takes the parts of a collection one by one, although their surfaces can
 //! overlap. [`exact`] computes these matrices without rounding.
+//!
+//! One case stays with `geo`: between two operands that do not touch themselves, it can miss
+//! a crossing that is closer to the end of a segment than the last digit of a coordinate.
 
 use crate::crossings::{
     any_through, check_relation_of, self_crossings, too_complex, touching_pairs, Operand,
@@ -174,6 +177,12 @@ impl Sum {
         sum
     }
 
+    fn abs(mut self) -> Self {
+        let sign = self.sign();
+        self.0.iter_mut().for_each(|part| *part *= sign);
+        self
+    }
+
     fn add(&mut self, value: f64) {
         let mut rest = value;
         self.0.retain_mut(|part| {
@@ -199,19 +208,26 @@ impl Sum {
         }
     }
 
+    fn rounded(&self) -> f64 {
+        self.0.last().copied().unwrap_or(0.0)
+    }
+
     fn sign(&self) -> f64 {
         self.0.last().map_or(0.0, |last| last.signum())
     }
 
-    /// Twice the area of the triangle of `l` and `c`.
-    fn area(l: Line<f64>, c: Coord<f64>) -> Self {
+    /// Twice the area of the triangle of `l` and `c`, negative if `c` is on the right.
+    fn signed_area(l: Line<f64>, c: Coord<f64>) -> Self {
         let mut area = Sum(Vec::new());
         let of = |a: f64, b: f64| Sum::of(a, -b);
         area.add_product(1.0, &of(l.start.x, c.x), &of(l.end.y, c.y));
         area.add_product(-1.0, &of(l.start.y, c.y), &of(l.end.x, c.x));
-        let sign = area.sign();
-        area.0.iter_mut().for_each(|part| *part *= sign);
         area
+    }
+
+    /// Twice the area of the triangle of `l` and `c`.
+    fn area(l: Line<f64>, c: Coord<f64>) -> Self {
+        Sum::signed_area(l, c).abs()
     }
 }
 
@@ -228,6 +244,61 @@ enum Place {
     Vertex(Coord<f64>),
     /// The other segment, and the [`rounded_area`] of it with both ends of this one.
     Crossing(Line<f64>, [(f64, f64); 2]),
+}
+
+impl Place {
+    /// The weights of the start and the end of `on` whose mean is this place.
+    fn weights(&self, on: Line<f64>) -> [Sum; 2] {
+        match self {
+            Place::Vertex(c) => {
+                let d = on.delta();
+                if d.x.abs() > d.y.abs() {
+                    [Sum::of(on.end.x, -c.x), Sum::of(c.x, -on.start.x)].map(Sum::abs)
+                } else {
+                    [Sum::of(on.end.y, -c.y), Sum::of(c.y, -on.start.y)].map(Sum::abs)
+                }
+            }
+            // The areas are in proportion to the distances from both ends.
+            Place::Crossing(other, _) => [on.end, on.start].map(|c| Sum::area(*other, c)),
+        }
+    }
+}
+
+/// A point on a segment, without rounding: the mean of the ends of `on` with these weights.
+struct Spot {
+    on: Line<f64>,
+    weights: [Sum; 2],
+}
+
+impl Spot {
+    /// A point between two places on `on`: the middle, up to a relative error of `1e-15`.
+    fn between(on: Line<f64>, a: &Place, b: &Place) -> Self {
+        let mut weights = [(); 2].map(|()| Sum(Vec::new()));
+        for place in [a, b] {
+            let of_place = place.weights(on);
+            let whole: f64 = of_place.iter().map(Sum::rounded).sum();
+            for (sum, weight) in weights.iter_mut().zip(&of_place) {
+                sum.add_product(1.0, &Sum::of(1.0 / whole, 0.0), weight);
+            }
+        }
+        Spot { on, weights }
+    }
+
+    /// Whether the mean of `of`, a linear function of the coordinates, is above zero here.
+    fn is_positive(&self, of: impl Fn(Coord<f64>) -> Sum) -> bool {
+        let mut mean = Sum(Vec::new());
+        mean.add_product(1.0, &self.weights[0], &of(self.on.start));
+        mean.add_product(1.0, &self.weights[1], &of(self.on.end));
+        mean.sign() > 0.0
+    }
+
+    /// Whether a ray from here to the right crosses `edge`, which does not contain it.
+    fn is_left_of(&self, edge: Line<f64>) -> bool {
+        let is_below = |v: Coord<f64>| self.is_positive(|c| Sum::of(v.y, -c.y));
+        let is_upward = is_below(edge.end);
+        is_below(edge.start) != is_upward
+            && self.is_positive(|c| Sum::signed_area(edge, c)) == is_upward
+    }
 }
 
 /// Which of two places on `on` comes first, or `Equal` if they are one point.
@@ -355,13 +426,14 @@ impl Parts {
 #[derive(Default)]
 struct Nodes {
     vertices: HashMap<[u64; 2], usize>,
-    coords: Vec<Coord<f64>>,
+    /// The rounded coordinates, and how far away the node can be.
+    coords: Vec<(Coord<f64>, f64)>,
     same: Vec<usize>,
 }
 
 impl Nodes {
-    fn add(&mut self, c: Coord<f64>) -> usize {
-        self.coords.push(c);
+    fn add(&mut self, c: Coord<f64>, error: f64) -> usize {
+        self.coords.push((c, error));
         self.same.push(self.same.len());
         self.same.len() - 1
     }
@@ -370,7 +442,7 @@ impl Nodes {
         if let Some(node) = self.vertices.get(&key(c)) {
             return *node;
         }
-        let node = self.add(c);
+        let node = self.add(c, 0.0);
         self.vertices.insert(key(c), node);
         node
     }
@@ -403,6 +475,12 @@ impl RTreeObject for Edge {
     }
 }
 
+/// More than the error of a sum of coordinates of `a` and `b`.
+fn rounding(a: Coord<f64>, b: Coord<f64>) -> f64 {
+    let size = |c: Coord<f64>| c.x.abs().max(c.y.abs());
+    2e-15 * size(a).max(size(b))
+}
+
 /// The polygons of one operand.
 struct Surfaces(RTree<Edge>);
 
@@ -419,18 +497,26 @@ impl Surfaces {
         Surfaces(RTree::bulk_load(of_operand.filter_map(edge).collect()))
     }
 
-    /// Whether `c` is inside one of the polygons that are not in `except`.
+    /// Whether a point is inside one of the polygons that are not in `except`. It is at most
+    /// `margin` away from `c`, and equal to `spot`.
     fn contain(
         &self,
-        c: Coord<f64>,
+        (c, margin): (Coord<f64>, f64),
+        spot: impl Fn() -> Spot,
         except: impl Fn(usize) -> bool,
         visits: &mut usize,
     ) -> Result<bool, GeoError> {
         // A point is inside if a ray from it crosses an odd number of edges.
-        let ray = AABB::from_corners([c.x, c.y], [f64::INFINITY, c.y]);
+        let ray = AABB::from_corners([c.x - margin, c.y - margin], [f64::INFINITY, c.y + margin]);
         let mut crossed = Vec::new();
+        let mut is_near = false;
         for Edge { line, polygon } in self.0.locate_in_envelope_intersecting(ray) {
             *visits += 1;
+            // Then `c` can be on the other side.
+            is_near = is_within(*line, c, margin) && !except(*polygon);
+            if is_near {
+                break;
+            }
             let is_upward = line.end.y > c.y;
             let left = if is_upward {
                 Orientation::CounterClockwise
@@ -441,6 +527,15 @@ impl Surfaces {
                 crossed.push(*polygon);
             }
         }
+        if is_near {
+            let spot = spot();
+            let edges = self.0.locate_in_envelope_intersecting(ray);
+            let is_crossed = |edge: &&Edge| {
+                *visits += 1;
+                spot.is_left_of(edge.line)
+            };
+            crossed = edges.filter(is_crossed).map(|e| e.polygon).collect();
+        }
         if *visits > MAX_VISITS {
             return Err(too_complex());
         }
@@ -448,6 +543,15 @@ impl Surfaces {
         let is_in = |same: &[usize]| same.len() % 2 == 1 && !except(same[0]);
         Ok(crossed.chunk_by(|a, b| a == b).any(is_in))
     }
+}
+
+/// Whether `l` can be at most `margin` away from `c`. True for some that are further away.
+fn is_within(l: Line<f64>, c: Coord<f64>, margin: f64) -> bool {
+    let d = l.delta();
+    let (area, error) = rounded_area(l, c);
+    margin > 0.0
+        && l.start.x.min(l.end.x) <= c.x + margin
+        && area - error <= 1.01 * margin * (d.x.abs() + d.y.abs())
 }
 
 /// Where a point or a piece of a segment is in an operand.
@@ -512,7 +616,7 @@ fn exact(a: &Geometry<f64>, b: &Geometry<f64>) -> Result<Option<IntersectionMatr
     lines.extend(
         points
             .iter()
-            .map(|(n, _)| Line::new(nodes.coords[*n], nodes.coords[*n])),
+            .map(|(n, _)| Line::new(nodes.coords[*n].0, nodes.coords[*n].0)),
     );
     let mut places: Vec<Vec<(Place, usize)>> = vec![Vec::new(); segments.len()];
     touching_pairs(&lines, |i, j| {
@@ -544,9 +648,16 @@ fn exact(a: &Geometry<f64>, b: &Geometry<f64>) -> Result<Option<IntersectionMatr
                 [rounded_area(of, on.start), rounded_area(of, on.end)]
             };
             let (of_q, of_p) = (areas(q, p), areas(p, q));
-            let share = of_q[0].0 / (of_q[0].0 + of_q[1].0);
-            let share = if share.is_nan() { 0.5 } else { share };
-            let node = nodes.add(p.start + p.delta() * share);
+            let whole = of_q[0].0 + of_q[1].0;
+            let error = (of_q[0].1 + of_q[1].1) / whole;
+            let (share, error) = if error < 0.1 {
+                (of_q[0].0 / whole, 2.0 * error)
+            } else {
+                (0.5, 1.0)
+            };
+            let d = p.delta();
+            let c = p.start + d * share;
+            let node = nodes.add(c, error * (d.x.abs() + d.y.abs()) + rounding(c, p.start));
             places[i].push((Place::Crossing(q, of_q), node));
             places[j].push((Place::Crossing(p, of_p), node));
         }
@@ -561,16 +672,16 @@ fn exact(a: &Geometry<f64>, b: &Geometry<f64>) -> Result<Option<IntersectionMatr
         }
     }
 
-    // The pieces, each with its ends in ascending order, its segment, and whether that
-    // runs the other way.
+    // The pieces, each with its ends in ascending order, its segment, whether that runs the
+    // other way, and which piece of the segment it is.
     let mut pieces = Vec::new();
     for (i, places) in places.iter().enumerate() {
         let [start, end] = ends_of[i];
         let mut from = nodes.find(start);
-        for node in places.iter().map(|p| p.1).chain([end]) {
+        for (k, node) in places.iter().map(|p| p.1).chain([end]).enumerate() {
             let to = nodes.find(node);
             if from != to {
-                pieces.push((from.min(to), from.max(to), i, from > to));
+                pieces.push((from.min(to), from.max(to), i, from > to, k));
             }
             from = to;
         }
@@ -588,8 +699,17 @@ fn exact(a: &Geometry<f64>, b: &Geometry<f64>) -> Result<Option<IntersectionMatr
     let mut at = vec![[At::default(); 2]; nodes.coords.len()];
     let mut has_piece = vec![false; at.len()];
     for same in pieces.chunk_by(|p, q| (p.0, p.1) == (q.0, q.1)) {
-        let (from, to, ..) = same[0];
-        let middle = (nodes.coords[from] + nodes.coords[to]) / 2.0;
+        let (from, to, i, _, k) = same[0];
+        let [(p, p_error), (q, q_error)] = [from, to].map(|node| nodes.coords[node]);
+        let middle = (p + q) / 2.0;
+        let middle = (middle, p_error.max(q_error) + rounding(p, q));
+        let spot = || {
+            let on = segments[i].line;
+            let start = Place::Vertex(on.start);
+            let end = Place::Vertex(on.end);
+            let from = k.checked_sub(1).map_or(&start, |k| &places[i][k].0);
+            Spot::between(on, from, places[i].get(k).map_or(&end, |p| &p.0))
+        };
         let mut place = [OUTSIDE; 2];
         let mut sides = [[false; 2]; 2];
         for operand in [0, 1] {
@@ -600,7 +720,7 @@ fn exact(a: &Geometry<f64>, b: &Geometry<f64>) -> Result<Option<IntersectionMatr
             let rings = || of_operand().filter_map(|(s, reversed)| Some((s.ring?, reversed)));
             let is_ring = |polygon| rings().any(|((p, _), _)| p == polygon);
             let [left, right] = &mut sides[operand];
-            if surfaces[operand].contain(middle, is_ring, &mut visits)? {
+            if surfaces[operand].contain(middle, spot, is_ring, &mut visits)? {
                 (*left, *right) = (true, true);
             }
             for ((_, inside_is_left), reversed) in rings() {
@@ -635,9 +755,11 @@ fn exact(a: &Geometry<f64>, b: &Geometry<f64>) -> Result<Option<IntersectionMatr
         let node = nodes.find(node);
         at[node][operand].on_line = true;
         if !std::mem::replace(&mut has_piece[node], true) {
+            let (c, _) = nodes.coords[node];
+            let spot = || unreachable!("a vertex is not rounded");
             for operand in [0, 1] {
                 at[node][operand].in_surface =
-                    surfaces[operand].contain(nodes.coords[node], |_| false, &mut visits)?;
+                    surfaces[operand].contain((c, 0.0), spot, |_| false, &mut visits)?;
             }
         }
     }
@@ -777,5 +899,50 @@ mod tests {
         let line = |x: f64| Geometry::from(Line::new((x, 0.0), (1.0, 1.0)));
         let matrix = exact(&line(0.0), &line(-0.0)).unwrap().unwrap();
         assert!(matrix.is_equal_topo());
+    }
+
+    /// A random surface or curve with small whole coordinates. It need not be valid.
+    fn random_shape(number: &mut impl FnMut() -> i64) -> Geometry<f64> {
+        let kind = number() & 3;
+        let size = 3 + (number() & 1);
+        let path = (0..size).map(|_| coord([number() & 7, number() & 7]));
+        let path: LineString<f64> = path.collect();
+        match kind {
+            0 => path.into(),
+            1 => {
+                let part = random_shape(number);
+                Geometry::GeometryCollection(vec![path.into(), part].into())
+            }
+            2 => Polygon::new(path, vec![]).into(),
+            _ => {
+                let part = random_shape(number);
+                let polygon = Polygon::new(path, vec![]).into();
+                Geometry::GeometryCollection(vec![polygon, part].into())
+            }
+        }
+    }
+
+    /// Far from the origin, an `f64` has no digits left for the places where these shapes
+    /// cross. The matrices must stay the same.
+    #[test]
+    fn matrices_do_not_depend_on_the_origin() {
+        use geo::Translate;
+        let mut number = numbers(20);
+        let (far, less) = (2f64.powi(52), 2f64.powi(46));
+        let mut matrices = HashMap::new();
+        for _ in 0..800 {
+            let [a, b] = [(); 2].map(|()| random_shape(&mut number));
+            let matrix = |a: &Geometry<f64>, b: &Geometry<f64>| {
+                let matrix = exact(a, b).unwrap().unwrap();
+                format!("{matrix:?}")
+            };
+            let near = matrix(&a, &b);
+            for (x, y) in [(far, 0.0), (-far, far), (0.0, less), (less, -less)] {
+                let [p, q] = [&a, &b].map(|g| g.translate(x, y));
+                assert_eq!(matrix(&p, &q), near, "{a:?} {b:?} {x} {y}");
+            }
+            *matrices.entry(near).or_insert(0) += 1;
+        }
+        assert!(matrices.len() > 50, "{}", matrices.len());
     }
 }
