@@ -219,4 +219,19 @@ async fn audit_log_emits_records_for_allowed_and_denied_requests() {
     // The fingerprint is still recorded for the denied request (so an operator sees WHAT was
     // attempted), but never the raw query text.
     assert_eq!(denied.get("fingerprint"), fp);
+
+    // ---- An endpoint that is not on the allowlist: no matter of the caller's roles ----
+    if cfg!(feature = "service") {
+        let refused = cl
+            .get(format!("{base}/sparql"))
+            .header("authorization", format!("Bearer {TOKEN}"))
+            .query(&[("query", "SELECT * { SERVICE <http://ex/> { ?s ?p ?o } }")])
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(refused.status(), 403);
+        let last = records.lock().unwrap().last().cloned().unwrap();
+        assert_eq!(last.get("status"), "403");
+        assert!(last.get("reason").contains("egress allowlist"), "{last:?}");
+    }
 }

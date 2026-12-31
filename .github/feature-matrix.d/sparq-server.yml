@@ -288,3 +288,10 @@
   crate: "sparq-server"
   features: "n3-patch,shacl,query-registry"
   test: true
+
+# Executor for src/access.rs, src/access/openid.rs, tests/access.rs and tests/access_openid.rs.
+# The other features have code or tests for signed-in callers.
+- name: "sparq-server (access-openid + features that depend on the caller)"
+  crate: "sparq-server"
+  features: "access-openid,audit-log,access-audit,templates,federation-descriptors"
+  test: true

@@ -80,6 +80,10 @@ mod complete;
 #[cfg(feature = "audit-log")]
 pub mod audit;
 
+/// Opt-in access control: API keys, OpenID providers, roles and their graphs (`--access`).
+#[cfg(feature = "access")]
+pub mod access;
+
 /// (sq-gos8, epic sq-toze) OPT-IN RICHER STRUCTURED access-audit sink (ASVS V7 /
 /// ISO 27001 A.8.15 / CDMC CD-2 logging). Compiled only behind the `access-audit` feature, and
 /// emitted only when a sink is configured (`--access-audit <file|stderr>` /

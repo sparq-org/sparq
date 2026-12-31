@@ -191,6 +191,9 @@ not part of v1.)
   response that is **byte-identical for a missing vs a wrong token** (no oracle). Token
   comparison is constant-time.
 - No token configured (default): all surfaces open, loopback-only bind by default.
+- *(feature: `access`)* `--access <FILE>` replaces the token with API keys and OpenID tokens, sent the
+  same way. A valid credential whose roles do not allow the request → **`403`** with
+  `WWW-Authenticate: Bearer error="insufficient_scope"` and `Cache-Control: no-store`.
 
 ### 6. Error contract
 
@@ -205,6 +208,7 @@ on full message text.
 | `400` | malformed query / update / RDF body; missing `query=`; bad `generation` token | permanent | — |
 | `401` | missing/wrong Bearer token on a gated surface | permanent | — (see §5 headers) |
 | `403` | *(feature: `service`)* non-`SILENT` `SERVICE` to a host the default-deny egress allowlist refuses | permanent (policy refusal) | `egress allowlist` |
+| `403` | *(feature: `access`)* the caller's roles do not allow the request | permanent | — (see §5 headers) |
 | `404` | unknown route; `DELETE` of an absent named graph (a `GET` serves the empty graph instead, §3); a compiled-but-flag-disabled opt-in route | permanent | `not found` (unknown route) |
 | `405` | method not allowed on a route | permanent | — (carries `Allow`) |
 | `406` | present-but-unsatisfiable `Accept` (both result classes, §2) | permanent | — |
@@ -213,7 +217,7 @@ on full message text.
 | `415` | unsupported request `Content-Type` (§1, §3) | permanent | — |
 | `429` | concurrency cap: request shed **before it ran** | **transient** | — |
 | `500` | caught handler panic / unclassified internal error | defect — surface, do not hot-retry | — |
-| `503` | query/update timeout; durable-write refusal (write **not** applied); subscription capacity | **transient** | `timed out` (timeout case) |
+| `503` | query/update timeout; durable-write refusal (write **not** applied); subscription capacity; *(feature: `access-openid`)* the keys of the token's provider can't be fetched | **transient** | `timed out` (timeout case) |
 
 **Transient = `429` and `503` only; everything else is permanent.** The full
 transient-vs-permanent rationale, per-condition, is the versioned `status_contract` rustdoc

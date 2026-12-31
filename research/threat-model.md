@@ -353,9 +353,15 @@ unless `with_load_base` installs an allowlisted, canonicalized, containment-chec
 base dir — `crates/sparq-engine/src/update.rs`; the server never calls
 `with_load_base`, so `file://` LOAD always fails), so SSRF via `LOAD` is *not*
 reachable.
-*RESIDUAL GAP:* the gate is a single shared secret (no per-user identity / scopes
-/ TLS of its own — deliver it over TLS via a proxy, and use a real authz layer
-such as `sparq-solid` for per-user authz), and the `/subscriptions` WebSocket
+*Existing mitigation (`access` feature, opt-in, #907):* `--access FILE` replaces the
+shared secret with named API keys (only hashes on disk), tokens of OpenID providers,
+and roles that can be limited to named graphs (`crates/sparq-server/src/access.rs`).
+Routes start closed: one that the module does not list needs the `admin` role. A
+limited caller's query runs in a `DatasetView` of its graphs, and its update is
+checked before it changes a graph.
+*RESIDUAL GAP:* `--auth-token` is a single shared secret (no per-user identity / scopes),
+neither gate has TLS of its own (deliver credentials over TLS via a proxy), the access
+rules are read once at startup, and the `/subscriptions` WebSocket
 (a read surface) is **not** gated by the token yet — **bead sq-cxk5** tracks
 gating it. Beads: **sq-zcby** (write gate, done), **sq-o4qf** (bind posture),
 **sq-cxk5** (subscriptions gate, open), **sq-ebii** (deploy-policy doc).
@@ -465,7 +471,7 @@ Ordered by severity. Every gap maps to a bead (existing or new).
 | 2 | mmap loader unfuzzed against hostile/truncated files (the whole B5 surface incl. dict-spill & raw-perm sortedness, plus parser-robustness) | **High** | B5 / B1 | Add a fuzz target: corrupt/truncated/hostile store + hostile RDF/SPARQL bytes → must error, never UB/panic-loop; run under `--features dict-spill` | **sq-ky2a** (exists, P2) |
 | 3 | Compressed-perm header arithmetic overflow + unchecked block offsets/varints → panic / OOB-read | **High** | B5 | `checked_mul`/`checked_add` header math; bounds-check directory offsets and varint reads | **sq-ed2i** (new, P2) |
 | 4 | SPARQL parser stack-overflow on deeply-nested query → process abort | **High** → mitigated | B2 | Recursion-depth cap (`MAX_RECURSION_DEPTH = 128`) at the parse productions returning a clean `TooDeeplyNested` error; engine-seam + 1 MiB body-cap regression assertion; upstream the cap | **sq-v5dg** (cap, done) + **sq-1ukn** (cert assertion, done) |
-| 5 | Server auth: write surface now has a Bearer-token gate (`--auth-token`, sq-zcby) + bind-posture refusal (sq-o4qf); RESIDUAL — `/subscriptions` WS not yet token-gated, no per-user authz, `max-results` unlimited, no rate limit / query-complexity bound | **Medium** (was High) | B3 / B2 | Gate the subscriptions WS (sq-cxk5); default-on rate limit + sensible `max-results`; document gateway expectation | **sq-zcby** (write gate, done) + **sq-o4qf** (bind, done) + **sq-cxk5** (WS, new) + **sq-ebii** (exists, P2) |
+| 5 | Server auth: write surface now has a Bearer-token gate (`--auth-token`, sq-zcby) + bind-posture refusal (sq-o4qf); RESIDUAL — `/subscriptions` WS not yet token-gated, per-user authz only with the opt-in `access` feature, `max-results` unlimited, no rate limit / query-complexity bound | **Medium** (was High) | B3 / B2 | Gate the subscriptions WS (sq-cxk5); default-on rate limit + sensible `max-results`; document gateway expectation | **sq-zcby** (write gate, done) + **sq-o4qf** (bind, done) + **sq-cxk5** (WS, new) + **sq-ebii** (exists, P2) |
 | 6 | No documented/enforced server timeout-memory-decompression-SSRF policy; minor 500-error engine-internal disclosure; reason/SHACL materialization budgets | **Medium** | B3 / B1 | Write+enforce the DoS/SSRF policy doc; redact `{:?}` algebra from 500s; add reasoning/validation budgets when exposed to untrusted input | **sq-ebii** (exists, P2) |
 | 7 | SERVICE federation has zero SSRF egress filtering **if** the `service` feature is enabled | **Medium** (gated off by default) | B4 | Default-deny loopback/RFC1918/link-local/metadata; config allowlist; document the sharp edge | **sq-2v6f** (new, P2) |
 | 8 | Decompression bomb on CLI/operator ingest (not network-reachable in the shipped server) | **Medium** | B1 | Decompression-ratio + output-size cap on the fused-decompress ingest | **sq-ebii** (exists, P2) |

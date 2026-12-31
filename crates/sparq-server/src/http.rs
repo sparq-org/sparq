@@ -112,7 +112,8 @@ pub(crate) fn with_extensions<T>(f: impl FnOnce() -> T) -> T {
 /// code exists, so there is nothing to gate (a SERVICE clause errors at execution).
 #[cfg(feature = "service")]
 pub(crate) fn with_engine_scope<T>(config: &ServerConfig, f: impl FnOnce() -> T) -> T {
-    with_engine_scope_allow(&config.service_allow, f)
+    let allow = config.service_allow.engine_entries();
+    sparq_engine::with_service_egress_policy(true, allow, || with_extensions(f))
 }
 
 #[cfg(not(feature = "service"))]
@@ -137,25 +138,54 @@ pub(crate) fn with_engine_scope<T>(_config: &ServerConfig, f: impl FnOnce() -> T
 /// The resolved allowlist must be computed by the caller BEFORE the engine call is spawned
 /// (request headers are not `'static`); [`ServerConfig::resolve_service_allow`] does that and
 /// yields an owned [`ServiceAllowlist`](crate::service_config::ServiceAllowlist) that moves into
-/// the `spawn_blocking` closure.
-#[cfg(feature = "service")]
-pub(crate) fn with_engine_scope_allow<T>(
-    allow: &crate::service_config::ServiceAllowlist,
-    f: impl FnOnce() -> T,
-) -> T {
-    sparq_engine::with_service_egress_policy(true, allow.engine_entries(), || with_extensions(f))
+/// the `spawn_blocking` closure, as a part of the [`ReadScope`].
+#[cfg_attr(not(any(feature = "service", feature = "access")), allow(unused_variables))]
+#[inline(always)]
+pub(crate) fn with_engine_scope_allow<T>(scope: &ReadScope, f: impl FnOnce() -> T) -> T {
+    #[cfg(feature = "access")]
+    let f = || match &scope.graphs {
+        Some(graphs) => graphs.scope(f),
+        None => f(),
+    };
+    // Without the `service` feature there is no federation code to gate.
+    #[cfg(feature = "service")]
+    return sparq_engine::with_service_egress_policy(true, scope.services.engine_entries(), || {
+        with_extensions(f)
+    });
+    #[cfg(not(feature = "service"))]
+    with_extensions(f)
 }
 
-/// (sq-9xoh) Without the `service` feature there is no federation code to gate, so
-/// the per-request allowlist is inert — this is exactly [`with_extensions`], mirroring the
-/// `#[cfg(not(feature = "service"))]` form of [`with_engine_scope`].
-#[cfg(not(feature = "service"))]
-#[inline(always)]
-pub(crate) fn with_engine_scope_allow<T>(
-    _allow: &crate::service_config::ServiceAllowlist,
-    f: impl FnOnce() -> T,
-) -> T {
-    with_extensions(f)
+/// What the engine may reach for one read request.
+pub(crate) struct ReadScope {
+    #[cfg_attr(not(feature = "service"), allow(dead_code))]
+    services: crate::service_config::ServiceAllowlist,
+    /// The only graphs that the request's caller may read. `None` is every graph.
+    #[cfg(feature = "access")]
+    graphs: Option<crate::access::Graphs>,
+}
+
+impl ReadScope {
+    /// Call it in the task that serves the request, where the caller is known.
+    fn new(config: &ServerConfig, headers: &HeaderMap) -> Self {
+        Self {
+            services: config.resolve_service_allow(headers),
+            #[cfg(feature = "access")]
+            graphs: config
+                .access
+                .as_ref()
+                .and_then(|_| crate::access::readable()),
+        }
+    }
+
+    /// Whether some graph is out of reach. What then looks at the store without
+    /// [`with_engine_scope_allow`], such as the inline probes and the plans, must not run.
+    fn limited(&self) -> bool {
+        #[cfg(feature = "access")]
+        return self.graphs.is_some();
+        #[cfg(not(feature = "access"))]
+        false
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -533,6 +563,10 @@ pub struct ServerConfig {
     /// WS handshake) a `Sec-WebSocket-Protocol: bearer.<token>` subprotocol — see
     /// [`crate::subscriptions::subscriptions_endpoint`] and `ws_auth_gate`.
     pub auth_token_read: bool,
+    /// Who may do what (`--access`): API keys, OpenID providers, roles and their graphs. When
+    /// set, it decides every request, and [`auth_token`](Self::auth_token) is ignored.
+    #[cfg(feature = "access")]
+    pub access: Option<Arc<crate::access::AccessRules>>,
     /// (sq-4w18) SERVICE federation egress allowlist. SPARQL `SERVICE <iri>`
     /// makes attacker-controlled query text trigger an outbound HTTP request from the
     /// server host — an SSRF surface. The server's posture is **default-DENY-all
@@ -994,6 +1028,8 @@ impl Default for ServerConfig {
             // sq-zcby: safe default — no token => no write auth (back-compat).
             auth_token: None,
             auth_token_read: false,
+            #[cfg(feature = "access")]
+            access: None,
             // sq-4w18: safe default — empty allowlist = deny ALL SERVICE.
             service_allow: crate::service_config::ServiceAllowlist::default(),
             #[cfg(feature = "jsonld")]
@@ -1322,6 +1358,10 @@ impl ServerConfig {
         if let Ok(v) = std::env::var("SPARQ_AUTH_TOKEN_READ") {
             cfg.auth_token_read = env_truthy(&v);
         }
+        #[cfg(feature = "access")]
+        if let Some(path) = std::env::var_os("SPARQ_ACCESS").filter(|v| !v.is_empty()) {
+            cfg.access = Some(Arc::new(crate::access::AccessRules::load(path.as_ref())?));
+        }
         // sq-4w18: SERVICE egress allowlist baseline from SPARQ_SERVICE_ALLOW
         // (comma/whitespace-separated). The binary then ADDS any `--service-allow` /
         // `--service-allow-file` entries (the union — CLI only ever widens). A malformed
@@ -1585,14 +1625,14 @@ pub fn bind_posture(addr: &SocketAddr, allow_remote: bool, auth: AuthPosture) ->
         return BindPosture::RemoteAllowed {
             warning: format!(
                 "WARNING: sparq-server is binding the non-loopback address {addr}. The whole \
-                 surface is gated by the --auth-token Bearer token (reads AND writes), so it \
-                 is not open to anonymous access. NOTE: the token is a single shared secret \
-                 (not per-user authz) — deliver it over TLS (terminate at a proxy), and front \
-                 it with a real authorization layer (a reverse proxy / gateway or sparq-solid) \
-                 for per-user access control. The /subscriptions WebSocket \
-                 AND /subscriptions/sse stream (read surfaces) are gated by --auth-token-read \
-                 too — browser WS clients pass the token as a 'Sec-WebSocket-Protocol: \
-                 bearer.<token>' subprotocol."
+                 surface needs a Bearer token (reads AND writes), so it is not open to \
+                 anonymous access. NOTE: the token of --auth-token is a single shared secret \
+                 (not per-user authz) — for per-user access control use the keys and roles of \
+                 --access (the `access` build feature) or a reverse proxy / gateway. Deliver \
+                 every token over TLS (terminate at a proxy). The /subscriptions WebSocket \
+                 AND /subscriptions/sse stream (read surfaces) are gated too — browser WS \
+                 clients pass the token as a 'Sec-WebSocket-Protocol: bearer.<token>' \
+                 subprotocol."
             ),
         };
     }
@@ -1606,9 +1646,11 @@ pub fn bind_posture(addr: &SocketAddr, allow_remote: bool, auth: AuthPosture) ->
             }
             // WriteOnly: writes are gated, but reads are still open on this remote bind.
             AuthPosture::WriteOnly => {
-                "Writes are gated by --auth-token, but READS remain OPEN to anyone who can \
-                 reach this port (add --auth-token-read to gate reads too). The /subscriptions \
-                 WebSocket (a read surface) is also open."
+                "Writes are gated by --auth-token or --access, but READS remain OPEN to anyone \
+                 who can reach this port (add --auth-token-read to gate reads too, or give \
+                 \"everyone\" no role in the --access file). The /subscriptions WebSocket (a \
+                 read surface) is open too, unless the --access file limits those reads to \
+                 some graphs."
             }
             AuthPosture::ReadAndWrite => unreachable!("handled above"),
         };
@@ -1629,9 +1671,10 @@ pub fn bind_posture(addr: &SocketAddr, allow_remote: bool, auth: AuthPosture) ->
                  READ AND WRITE to the network"
             }
             AuthPosture::WriteOnly => {
-                "--auth-token gates writes but READS would still be OPEN on a non-loopback bind \
-                 (add --auth-token-read to gate reads too, which makes the whole surface \
-                 authenticated and the bind safe)"
+                "writes are gated but READS would still be OPEN on a non-loopback bind \
+                 (add --auth-token-read to --auth-token to gate reads too, or give \"everyone\" \
+                 no role in the --access file, which makes the whole surface authenticated and \
+                 the bind safe)"
             }
             AuthPosture::ReadAndWrite => unreachable!("handled above"),
         };
@@ -1668,8 +1711,17 @@ pub enum AuthPosture {
 
 impl AuthPosture {
     /// Derives the posture from a [`ServerConfig`]: no token → `None`; a token without the
-    /// read gate → `WriteOnly`; a token with `--auth-token-read` → `ReadAndWrite`.
+    /// read gate → `WriteOnly`; a token with `--auth-token-read` → `ReadAndWrite`. With
+    /// `--access` it depends on what a caller without a credential may do.
     pub fn from_config(config: &ServerConfig) -> Self {
+        #[cfg(feature = "access")]
+        if let Some(access) = &config.access {
+            return match access.open_to_all() {
+                (_, true) => AuthPosture::None,
+                (true, false) => AuthPosture::WriteOnly,
+                (false, false) => AuthPosture::ReadAndWrite,
+            };
+        }
         match (config.auth_token.is_some(), config.auth_token_read) {
             (false, _) => AuthPosture::None,
             (true, false) => AuthPosture::WriteOnly,
@@ -1720,7 +1772,7 @@ pub(crate) fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
 /// sq-zcby: extracts the token from an `Authorization: Bearer <token>` header,
 /// tolerant of scheme casing (`Bearer`/`bearer`/`BEARER`) and of leading/trailing space. Any
 /// other scheme (or no header) yields `None`.
-fn bearer_token(headers: &HeaderMap) -> Option<&str> {
+pub(crate) fn bearer_token(headers: &HeaderMap) -> Option<&str> {
     let raw = headers.get(header::AUTHORIZATION)?.to_str().ok()?;
     let (scheme, token) = raw.split_once(' ')?;
     if scheme.eq_ignore_ascii_case("bearer") {
@@ -1774,6 +1826,10 @@ pub(crate) fn auth_check(
     op: Operation,
     presented: Option<&str>,
 ) -> Option<Response> {
+    #[cfg(feature = "access")]
+    if config.access.is_some() {
+        return crate::access::check(op);
+    }
     let token = config.auth_token.as_deref()?; // no token configured => never gated
     let gated = match op {
         Operation::Write => true,
@@ -1917,18 +1973,52 @@ fn audit_access_begin(
     sparql: Option<&str>,
 ) -> Option<crate::access_audit::AuditPending> {
     state.access_audit_sink().map(|_| {
-        let actor = crate::access_audit::Actor::from_session(
-            forwarded_webid(state.config(), headers),
-            bearer_token(headers),
-        );
+        let actor = audit_actor(state.config(), headers);
         crate::access_audit::AuditPending::begin(action, actor, resource, sparql)
     })
 }
 
+/// Who an audit record names: a forwarded WebID, else the name of the `--access` caller, else the
+/// Bearer token's fingerprint.
+#[cfg(feature = "access-audit")]
+fn audit_actor(config: &ServerConfig, headers: &HeaderMap) -> crate::access_audit::Actor {
+    use crate::access_audit::Actor;
+    let actor = Actor::from_session(forwarded_webid(config, headers), bearer_token(headers));
+    #[cfg(feature = "access")]
+    if let (Actor::Anonymous | Actor::TokenFingerprint(_), Some(name)) =
+        (&actor, crate::access::caller_name())
+    {
+        return Actor::TokenFingerprint(name.to_string());
+    }
+    actor
+}
+
+/// What refused a request with a `403`, for the audit logs. It travels with the response.
+#[cfg_attr(
+    not(any(feature = "audit-log", feature = "access-audit")),
+    allow(dead_code)
+)]
+#[derive(Clone, Copy)]
+pub(crate) struct ForbiddenBy(pub(crate) &'static str);
+
+#[cfg(any(
+    feature = "audit-log",
+    feature = "access-audit",
+    all(feature = "service", test)
+))]
+impl ForbiddenBy {
+    pub(crate) fn reason(response: &Response) -> &'static str {
+        response
+            .extensions()
+            .get()
+            .map_or("forbidden", |Self(reason)| reason)
+    }
+}
+
 /// (sq-gos8) Finishes a pending record and records it through the installed sink,
 /// deriving the ACTUALLY-enforced decision from the finished [`Response`]: a `401` is the auth
-/// gate's denial (`Deny` + the bearer-auth policy basis), anything else is the allowed-and-served
-/// outcome. So the recorded decision is the one the server enforced, never a claimed-but-
+/// gate's denial (`Deny` + the bearer-auth policy basis), a `403` that of [`ForbiddenBy`],
+/// anything else is the allowed-and-served outcome. So the recorded decision is the one the server enforced, never a claimed-but-
 /// disconnected one. A no-op when `pending` is `None` (no sink).
 #[cfg(feature = "access-audit")]
 fn audit_access_finish(
@@ -1946,6 +2036,8 @@ fn audit_access_finish(
             AccessDecision::Deny,
             "bearer-auth: missing or invalid token",
         )
+    } else if status == StatusCode::FORBIDDEN {
+        (AccessDecision::Deny, ForbiddenBy::reason(resp))
     } else {
         (AccessDecision::Allow, "bearer-auth: allowed")
     };
@@ -2164,6 +2256,9 @@ pub(crate) enum WriteOp {
     /// A Solid N3 Patch, resolved against the store when the writer gets to it.
     #[cfg(feature = "n3-patch")]
     N3Patch(Box<crate::n3_patch::GraphPatch>),
+    /// An update by a caller that may not write every graph.
+    #[cfg(feature = "access")]
+    Limited(Box<crate::access::LimitedUpdate>),
 }
 
 impl WriteOp {
@@ -2173,6 +2268,8 @@ impl WriteOp {
             WriteOp::Sparql(update) => update,
             #[cfg(feature = "n3-patch")]
             WriteOp::N3Patch(patch) => &patch.text,
+            #[cfg(feature = "access")]
+            WriteOp::Limited(update) => &update.text,
         }
     }
 }
@@ -2445,6 +2542,13 @@ impl ApplyUpdates for ServerApplier {
             WriteOp::N3Patch(patch) => {
                 let effects = patch.effects(working, &budget)?;
                 sparq_engine::apply_effects(working, &effects)?;
+                if let Some(d) = &mut self.durable {
+                    d.batch.extend(effects);
+                }
+            }
+            #[cfg(feature = "access")]
+            WriteOp::Limited(update) => {
+                let effects = with_engine_scope(&self.config, || update.apply(working, &budget))?;
                 if let Some(d) = &mut self.durable {
                     d.batch.extend(effects);
                 }
@@ -3376,10 +3480,7 @@ impl AppState {
         let sink = self.access_audit_sink.as_ref().filter(|_| self.audit_graph_reads)?;
         Some(ReadAudit {
             sink: Arc::clone(sink),
-            actor: crate::access_audit::Actor::from_session(
-                forwarded_webid(&self.config, headers),
-                bearer_token(headers),
-            ),
+            actor: audit_actor(&self.config, headers),
             fingerprint: crate::access_audit::fingerprint(sparql),
         })
     }
@@ -3578,6 +3679,18 @@ impl AppState {
         // (conservative, never under-invalidating). See [`touched_pods`].
         let touched = touched_pods(sparql);
         self.submit_write(WriteOp::Sparql(sparql.to_string()), touched)
+    }
+
+    /// [`apply_update`](Self::apply_update) for a caller that may not write every graph.
+    #[cfg(feature = "access")]
+    fn apply_limited_update(
+        &self,
+        sparql: String,
+        grants: Arc<crate::access::Grants>,
+    ) -> Result<u64, String> {
+        let touched = touched_pods(&sparql);
+        let update = crate::access::LimitedUpdate::new(sparql, grants)?;
+        self.submit_write(WriteOp::Limited(Box::new(update)), touched)
     }
 
     /// Applies a Solid N3 Patch through the sequenced writer, which solves its conditions and
@@ -4138,6 +4251,14 @@ pub fn router(state: AppState) -> Router {
     // carries the stable `not found` category. The message is a fixed, server-constructed
     // string — it never echoes the request path, so the body stays leak-free (no internal
     // paths, no stack info, no request internals), matching the existing error contract.
+    #[cfg(feature = "access")]
+    let routes = match &config.access {
+        Some(rules) => routes.route_layer(axum::middleware::from_fn_with_state(
+            Arc::clone(rules),
+            crate::access::guard,
+        )),
+        None => routes,
+    };
     let routes = routes.fallback(unmatched_route);
     // The middleware and its State extractor each clone their state per
     // request. Only the counters need to be shared with the observer.
@@ -4373,8 +4494,8 @@ fn service_description_response(
 ///
 ///   * `update` — advertise `sd:SPARQL11Update` only when an anonymous client could run one:
 ///     the write path is always compiled in, but a configured write-token
-///     ([`ServerConfig::auth_token`]) makes anonymous Update impossible, so we suppress the
-///     advertisement in that case (the operator who holds the token still knows it works).
+///     ([`ServerConfig::auth_token`]) or `--access` file can make anonymous Update impossible, so
+///     we suppress the advertisement in that case (the operator still knows it works).
 ///   * `federated_query` — `true` exactly when built with the `service` feature (the engine's
 ///     `SERVICE` evaluation is compiled in); otherwise a `SERVICE` clause errors at execution.
 ///   * `extension_functions` — the IRIs the engine has ACTUALLY registered. With the `geo`
@@ -4387,8 +4508,8 @@ fn service_description_response(
 ///     this is keyed off the DOCUMENTED conformance state, not a `cfg!`; see that constant.
 #[cfg(feature = "federation-descriptors")]
 fn service_capabilities(config: &ServerConfig) -> crate::descriptors::Capabilities {
-    // Anonymous Update is possible iff no write-token gates the write surface.
-    let update = config.auth_token.is_none();
+    // Anonymous Update is possible iff no credential gates the write surface.
+    let update = AuthPosture::from_config(config) == AuthPosture::None;
     let federated_query = cfg!(feature = "service");
     #[cfg(feature = "geo")]
     let extension_functions: Vec<String> = {
@@ -6200,7 +6321,10 @@ async fn sparql_endpoint(
                 // `federation-descriptors` feature is compiled in AND the config flag is set).
                 // Otherwise the historical 400.
                 #[cfg(feature = "federation-descriptors")]
-                None if method != Method::HEAD => {
+                // It names the graphs of the store, so it is not for a caller who may not read all.
+                None if method != Method::HEAD
+                    && !ReadScope::new(state.config(), &headers).limited() =>
+                {
                     #[cfg(feature = "http2")]
                     let transport = transport.map(|extension| extension.0.as_str());
                     #[cfg(not(feature = "http2"))]
@@ -6888,6 +7012,12 @@ async fn admin_backup_delta(
 }
 
 pub(crate) async fn run_update(state: &AppState, update: String) -> Response {
+    #[cfg(feature = "access")]
+    if state.config.access.is_some() {
+        if let Some(grants) = crate::access::limits() {
+            return run_write(state, move |st| st.apply_limited_update(update, grants)).await;
+        }
+    }
     run_write(state, move |st| st.apply_update(&update)).await
 }
 
@@ -7019,6 +7149,13 @@ async fn run_query_pinned(
     // but both run on the blocking pool and under the worker timeout cap anyway;
     // analyze executes, so it gets the standard per-request budget.
     if explain != ExplainMode::Off {
+        // sq-9xoh: resolve the per-request SERVICE egress allowlist HERE (headers are
+        // not `'static`, so it must happen before the spawn) and move it into the worker.
+        let allow = ReadScope::new(&state.config, headers);
+        #[cfg(feature = "access")]
+        if allow.limited() {
+            return crate::access::refuse_plan();
+        }
         // sq-ixc3.19: structured-plan negotiation. Resolved HERE (headers are
         // not `'static`) and moved into the worker. A build without the `explain-json`
         // feature answers a structured request 406 up front — never a silent text
@@ -7057,9 +7194,6 @@ async fn run_query_pinned(
         #[cfg(not(feature = "query-registry"))]
         let (budget, qr_guard): (QueryBudget, Option<Box<dyn std::any::Any + Send>>) =
             (make_budget(&config, true), None);
-        // sq-9xoh: resolve the per-request SERVICE egress allowlist HERE (headers are
-        // not `'static`, so it must happen before the spawn) and move it into the worker.
-        let allow = config.resolve_service_allow(headers);
         let task = tokio::task::spawn_blocking(move || {
             // Hold qr_guard alive for the duration of the engine call (sq-t1isr).
             let _guard = qr_guard;
@@ -7121,7 +7255,7 @@ async fn run_query_pinned(
     // sq-9xoh: the per-request SERVICE egress allowlist for this read (the static
     // `service_allow` unless a per-request override hook is installed). Resolved here while the
     // request headers are still in scope, then moved into the per-form worker closure.
-    let allow = config.resolve_service_allow(headers);
+    let allow = ReadScope::new(&config, headers);
     // Records on drop, so it also covers an answer returned below without a worker.
     let mut slow = state
         .slow_queries
@@ -7161,14 +7295,15 @@ async fn run_query_pinned(
                 let Some(slot) = state.try_stream_worker() else {
                     return stream_workers_exhausted();
                 };
-                let inline = reads.is_none();
+                let inline = reads.is_none() && !allow.limited();
                 let mut held = StreamHeld { qr_guard, slot, slow: None, reads };
                 if let Some(select) = select {
                     held.slow = slow.map(Timer::hand_off);
                     return stream_select_rendered(gen, select, fmt, budget, allow, held, &config)
                         .await;
                 }
-                // Only the engine knows what a query reads, so an audited one goes there.
+                // Only the engine knows what a query reads and which graphs a role may see, so an
+                // audited or limited one goes there.
                 let small = inline
                     .then(|| {
                         crate::small_query::select_json(gen.snapshot(), &prepared.query, &budget)
@@ -7188,12 +7323,13 @@ async fn run_query_pinned(
             }
             let cfg = config.clone();
             let pquery = prepared.query;
-            let small = if is_ask && reads.is_none() {
+            let probe = is_ask && !allow.limited();
+            let small = if probe && reads.is_none() {
                 crate::small_query::ask(gen.snapshot(), &pquery, &budget)
             } else {
                 None
             };
-            let inline = small.is_some() || (is_ask && can_inline_ask(gen.snapshot(), &pquery));
+            let inline = small.is_some() || (probe && can_inline_ask(gen.snapshot(), &pquery));
             // The inline case stays on the request's own timer.
             let queued = if inline { None } else { slow.take().map(Timer::hand_off) };
             let execute = move || {
@@ -8105,7 +8241,7 @@ async fn stream_select_json(
     // (sq-7d3dj.26) `HEAD`-ness and `TE: trailers` negotiation, both read off the
     // request head by the caller — see [`StreamShape`].
     shape: StreamShape,
-    allow: crate::service_config::ServiceAllowlist,
+    allow: ReadScope,
     // (sq-qsm5z) The RAII registry guard plus the streamed-worker slot, moved into
     // the worker so both are held for the full streaming evaluation and dropped when it exits.
     held: StreamHeld,
@@ -8431,7 +8567,7 @@ async fn stream_graph_result(
     runnable: String,
     output: GraphOutput,
     budget: QueryBudget,
-    allow: crate::service_config::ServiceAllowlist,
+    allow: ReadScope,
     // (sq-qsm5z) The RAII running-query registry guard plus the streamed-worker
     // slot. Held for the whole evaluation AND rendering, released when the worker exits.
     held: StreamHeld,
@@ -8461,7 +8597,7 @@ async fn stream_select_rendered(
     select: String,
     fmt: Format,
     budget: QueryBudget,
-    allow: crate::service_config::ServiceAllowlist,
+    allow: ReadScope,
     held: StreamHeld,
     config: &ServerConfig,
 ) -> Response {
@@ -8496,7 +8632,7 @@ async fn stream_materialised_result<R, E, W>(
     gen: PinnedGen,
     job: MaterialisedStream<E, W>,
     budget: QueryBudget,
-    allow: crate::service_config::ServiceAllowlist,
+    allow: ReadScope,
     held: StreamHeld,
     config: &ServerConfig,
 ) -> Response
@@ -9333,6 +9469,10 @@ pub(crate) fn engine_error_response(e: &str, config: &ServerConfig, apply_max_re
 /// hit (the memory cap / deadline tripped inside a `DELETE/INSERT … WHERE`) is a 413 / 503,
 /// exactly like a query; any other rejection (parse / semantic error) is the client's 400.
 fn update_rejection_response(e: &str, config: &ServerConfig) -> Response {
+    #[cfg(feature = "access")]
+    if let Some(response) = crate::access::rejection(e) {
+        return response;
+    }
     #[cfg(feature = "n3-patch")]
     if let Some(response) = crate::n3_patch::rejection(e) {
         return response;
@@ -9528,7 +9668,13 @@ async fn graph_store(
         headers,
         None,
     );
-    if let Some(resp) = auth_gate(state.config(), headers, op) {
+    let refused = auth_gate(state.config(), headers, op);
+    #[cfg(feature = "access")]
+    let refused = match &state.config().access {
+        Some(_) => refused.or_else(|| crate::access::check_graph(op, base_iri(&graph))),
+        None => refused,
+    };
+    if let Some(resp) = refused {
         #[cfg(feature = "audit-log")]
         if let Some(a) = audit {
             a.emit(&resp);
@@ -10948,13 +11094,16 @@ pub(crate) fn content_error(
 #[cfg(feature = "service")]
 fn forbidden_egress(msg: &str, redact: bool) -> Response {
     // The refused host comes from the query.
-    content_error(
+    let mut response = content_error(
         StatusCode::FORBIDDEN,
         "service-egress-refused",
         "SERVICE federation refused: the requested endpoint is not permitted by the server's egress allowlist",
         msg,
         redact,
-    )
+    );
+    let reason = ForbiddenBy("service: the egress allowlist refuses the endpoint");
+    response.extensions_mut().insert(reason);
+    response
 }
 
 fn execution_error(msg: &str, redact: bool) -> Response {
@@ -12789,7 +12938,7 @@ mod inline_probe_tests {
                             head_only,
                             trailers_ok: false,
                         },
-                        raw.config.resolve_service_allow(&headers),
+                        ReadScope::new(&raw.config, &headers),
                         StreamHeld {
                             qr_guard: None,
                             slot: raw.try_stream_worker().unwrap(),
@@ -13188,6 +13337,8 @@ mod egress_refusal_status_tests {
             StatusCode::FORBIDDEN,
             "a blocked SERVICE is a policy refusal (403), not a server fault (500)",
         );
+        let reason = crate::http::ForbiddenBy::reason(&resp);
+        assert!(reason.contains("egress allowlist"), "{reason}");
 
         let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
             .await

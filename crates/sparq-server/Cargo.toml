@@ -156,6 +156,11 @@ audit-log = ["server"]
 # enforcement seam) and reuses the already-present `serde_json` for the JSON-Lines records.
 # `--access-audit-graphs` additionally records which graphs each query reads (`read-trace`).
 access-audit = ["server", "sparq-engine/read-trace"]
+# `access` (default OFF): access control with API keys, roles and per-graph rights, from the JSON
+# file of `--access`. Off at runtime until that flag is given. `access-openid` also accepts tokens
+# of the OpenID providers that the file names, and fetches their keys.
+access = ["server", "axum/matched-path", "dep:getrandom", "dep:serde", "dep:sha2"]
+access-openid = ["access", "dep:reqwest", "dep:sparq-lws-authn"]
 # (sq-7cxr, gh-44) `server` turns on `sparq-core/mmap` so the binary can use the
 # engine's durable directory-backed `Graph` (`Graph::open`/`save` + the per-graph write-ahead
 # log + named-graph persistence) behind the `--persist <DIR>` flag — the QLever `--persist-updates`
@@ -592,6 +597,13 @@ futures-util = { version = "0.3", optional = true, default-features = false }
 # Subscription protocol messages + result diffs (T23) — already in axum's dependency
 # graph (its `json` feature), so this adds no new transitive code.
 serde_json = { version = "1", optional = true }
+# The rules file, the hashes of the keys and new random keys, for `access`.
+serde = { version = "1", optional = true, features = ["derive"] }
+sha2 = { version = "0.10", optional = true }
+getrandom = { version = "0.3", optional = true }
+# Token checks and guarded fetches, shared with the Solid server, for `access-openid`.
+sparq-lws-authn = { path = "../sparq-lws-authn", optional = true }
+reqwest = { version = "0.12", optional = true, default-features = false, features = ["rustls-tls"] }
 # (sq-ebii) Bounded gzip inflate for `Content-Encoding: gzip` request bodies
 # (the GSP write / RDF-load path) under the decompression-ratio cap (zip-bomb guard). Same
 # `flate2 = "1"` the CLI / parse / hdt crates already use, so the workspace gains no new
@@ -642,5 +654,6 @@ futures-util = { version = "0.3", default-features = false, features = ["sink"] 
 flate2 = "1"
 # sq-oprna.3: feature-gated integration client for the real QUIC listener.
 bytes = "1"
+tempfile = "3"
 h3 = "0.0.9"
 h3-quinn = "0.0.12"

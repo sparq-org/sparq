@@ -45,6 +45,7 @@
 //! | `400 Bad Request` | malformed query / malformed UPDATE / malformed RDF body / malformed TPF pattern / `GET /sparql` with no `query` / unparsable `?generation` / not-yet-published generation / a JSON-LD context or frame (`Link` header) that is missing, unknown, invalid, or cannot represent the graph | **permanent** | fix the request; do **not** retry as-is |
 //! | `401 Unauthorized` | a write (or, with `--auth-token-read`, a read) without a valid Bearer token; carries `WWW-Authenticate: Bearer` + `Cache-Control: no-store`; **byte-identical for a missing vs a wrong token** | **permanent** | obtain/correct the token; do **not** retry as-is |
 //! | `403 Forbidden` | (`service` feature) a non-`SILENT` `SERVICE` to a host the egress **allowlist** / default-deny SSRF policy refused (`--service-allow` / `SPARQ_SERVICE_ALLOW`, `sq-4w18`/`sq-iu0c`) -- a **policy** refusal, NOT a server fault | **permanent** | the endpoint is off the server's egress allowlist; do **not** retry -- ask the operator to allowlist it (or use `SERVICE SILENT` to tolerate the refusal) |
+//! | `403 Forbidden` | (`access` feature) the roles of a signed-in caller do not allow the request; carries `WWW-Authenticate: Bearer error="insufficient_scope"` + `Cache-Control: no-store` | **permanent** | ask the operator for a role; do **not** retry as-is |
 //! | `404 Not Found` | unknown route / GSP `DELETE` of a named graph that does not exist (a GSP `GET` of an absent named graph serves the EMPTY graph -- `200`, empty body -- it does not `404`; pinned by `tests/protocol.rs` + `tests/wire_contract.rs`) sq-fdurb | **permanent** | -- |
 //! | `405 Method Not Allowed` | method not allowed on the route; carries `Allow` | **permanent** | use a listed method |
 //! | `406 Not Acceptable` | a PRESENT, non-empty `Accept` naming no supported result media type and no wildcard (both result classes: SELECT/ASK and CONSTRUCT/DESCRIBE; absent / empty / `*/*` keeps the default, never a `406`) sq-fdurb | **permanent** | send a supported `Accept` (or none) |
@@ -52,7 +53,7 @@
 //! | `413 Payload Too Large` | request **body** over `--max-body-bytes`; **result** over `--max-results` / `--max-query-rows` (row) / `--max-query-bytes` (byte-accounted, `sq-s5is`) working-set cap; gzip body over the `--max-decompress-ratio` zip-bomb cap | **permanent for the identical request** | narrow the query (e.g. add `LIMIT` / project fewer variables) or shrink the body -- retrying the same request fails identically |
 //! | `415 Unsupported Media Type` | POST query/update with an unsupported `Content-Type` | **permanent** | send a supported content type |
 //! | `429 Too Many Requests` | in-flight concurrency cap (`--max-concurrent`) tripped; the request was **shed, never started** | **TRANSIENT** | back off and retry -- the work was not done |
-//! | `503 Service Unavailable` | query/UPDATE **timeout** (`--query-timeout`); **durable-write** error on the `--persist` mirror (write refused, NOT applied); a subscription registration refused for capacity | **TRANSIENT** | back off and retry; a timeout may also warrant simplifying the query |
+//! | `503 Service Unavailable` | query/UPDATE **timeout** (`--query-timeout`); **durable-write** error on the `--persist` mirror (write refused, NOT applied); a subscription registration refused for capacity; (`access-openid` feature) the keys of the token's provider can't be fetched | **TRANSIENT** | back off and retry; a timeout may also warrant simplifying the query |
 //! | `500 Internal Server Error` | a handler panic (caught, connection kept alive) or an unclassified engine execution error | **treat as permanent** | a `500` is a server bug, not a load signal -- do not hot-retry; surface it |
 //!
 //! ## Transient vs permanent -- the rule a classifier should encode
@@ -60,10 +61,10 @@
 //! - **Transient (a retry of the identical request may succeed):** `429` and `503` ONLY.
 //!   - `429` -- the request was load-shed *before it ran*; nothing happened, so a back-off
 //!     retry is exactly right.
-//!   - `503` -- three sub-causes, all retryable: a cooperative query/UPDATE **timeout**, a
+//!   - `503` -- these sub-causes, all retryable: a cooperative query/UPDATE **timeout**, a
 //!     **durable-write** refusal (the write was *not* applied and not acked -- fail-closed, so a
-//!     retry once durability recovers is safe and will not double-apply), and a subscription
-//!     **capacity** refusal.
+//!     retry once durability recovers is safe and will not double-apply), a subscription
+//!     **capacity** refusal, and missing **keys** of an OpenID provider.
 //! - **Permanent (retrying the identical request cannot help):** everything else --
 //!   `400` / `401` / `403` / `404` / `405` / `406` / `410` / `413` / `415`.
 //!   - **`403` is a policy refusal, not a fault.** A blocked `SERVICE` (egress allowlist) is a
