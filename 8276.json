@@ -1,0 +1,14 @@
+{
+ "pr": 8276,
+ "sha": "491273c3a7529e87876aeb542cf0cde53054175d",
+ "title": "fix(bench): don't report agreement after a broken comparison",
+ "message": "",
+ "thread": "cmsg_01SxfworQBfyevnJT75QXMSGXpCq5KKW83HUzEep3BL37S",
+ "joined": "2026-12-31T02:56:01.253872+00:00",
+ "hold_from": "2026-12-31T02:56:01.253872+00:00",
+ "reruns": 0,
+ "built_with": "",
+ "fixes_main": "",
+ "note": "",
+ "side_check_ok": ""
+}
