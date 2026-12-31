@@ -1570,7 +1570,7 @@ fn line_minus_lines(
     let split = lines.len();
     lines.extend(segments(b));
     // Where `b` overlaps a segment of `a`: the parameters and places of both ends.
-    let mut covered: Vec<(usize, [(f64, Coord<f64>); 2])> = Vec::new();
+    let mut covered = Vec::new();
     sweep(&lines, |i, j| {
         if i >= split || j < split {
             return false;
