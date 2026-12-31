@@ -5403,7 +5403,7 @@ impl<'a> Premise<'a> {
         if equal_variables::tests::AS_WRITTEN.get() {
             return;
         }
-        let equal = || equal_variables::equal_variables(self.atoms, bw);
+        let equal = || equal_variables::equal_variables(self.atoms);
         let equal = self.equal.get_or_init(equal);
         if !equal.is_empty() {
             let end = join_order::end_of_run(self, at, bw);

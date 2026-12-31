@@ -9,11 +9,10 @@
 //! Other rows would fail the test and nothing else. The rows that are left out have an atomic
 //! term in each of the two variables, and two different ones are never equal later. All atoms
 //! before the join leave `?z` unread, and the join itself only compares terms
-//! ([`join_order::is_plain_join`]).
+//! ([`super::join_order::is_plain_join`]).
 
 use super::{
-    builtin, is_atomic, join_order, quoted_universal, variables, Binding, BoundTerm, Builtin,
-    BwCtx, FactIndex, Term,
+    builtin, is_atomic, quoted_universal, variables, Binding, BoundTerm, Builtin, FactIndex, Term,
 };
 use std::ops::Range;
 use std::rc::Rc;
@@ -22,12 +21,12 @@ use std::rc::Rc;
 pub(super) struct EqualVariable {
     known: Rc<str>,
     variable: Rc<str>,
-    /// The join that binds `variable`, the first atom that mentions it.
+    /// The first atom that mentions `variable`.
     at: usize,
 }
 
-/// The equalities of `premise` that a join can start from.
-pub(super) fn equal_variables(premise: &[[Term; 3]], bw: &BwCtx) -> Vec<EqualVariable> {
+/// The equalities of `premise` between two variables.
+pub(super) fn equal_variables(premise: &[[Term; 3]]) -> Vec<EqualVariable> {
     let mut found = Vec::new();
     for atom in premise {
         let [Term::Var(a), p, Term::Var(b)] = atom else {
@@ -43,21 +42,17 @@ pub(super) fn equal_variables(premise: &[[Term; 3]], bw: &BwCtx) -> Vec<EqualVar
             let first = premise
                 .iter()
                 .position(|atom| variables(atom).contains(variable));
-            found.extend(
-                first
-                    .filter(|&at| join_order::is_plain_join(&premise[at], bw))
-                    .map(|at| EqualVariable {
-                        known: known.as_str().into(),
-                        variable: variable.as_str().into(),
-                        at,
-                    }),
-            );
+            found.extend(first.map(|at| EqualVariable {
+                known: known.as_str().into(),
+                variable: variable.as_str().into(),
+                at,
+            }));
         }
     }
     found
 }
 
-/// Bind in `rows` what the joins `from` would bind to the value of a known variable.
+/// Bind in `rows` what the plain joins `from` would bind to the value of a known variable.
 pub(super) fn bind(
     equal: &[EqualVariable],
     from: Range<usize>,
@@ -71,6 +66,7 @@ pub(super) fn bind(
             continue;
         }
         for row in rows.iter_mut() {
+            // Lists and formulas equal no atomic term, and long ones take long to look up.
             let value = row.map.get(&e.known).filter(|v| is_atomic(v.term()));
             if let Some(value) = value.filter(|_| !row.map.contains_key(&e.variable)) {
                 let value: BoundTerm = value.clone();
@@ -129,7 +125,10 @@ pub(super) mod tests {
     fn a_join_starts_from_the_equal_variable() {
         let n = 100;
         let data = each(n, |i| {
-            format!(":s{i} :next :s{} ; :kind :k{}", (i * 7 + 1) % n, i % 9)
+            format!(
+                ":s{i} a :Node ; :next :s{} ; :kind :k{i} . :k{i} a :Kind",
+                (i * 7 + 1) % n
+            )
         });
         for premise in [
             "?x :next ?y . ?z :kind ?k . ?y log:equalTo ?z",
@@ -138,6 +137,10 @@ pub(super) mod tests {
             "?z :kind ?k . ?x :next ?y . ?y log:equalTo ?z",
             // The value goes on to a third variable.
             "?x :next ?y . ?z :kind ?j . ?w :kind ?k . ?y log:equalTo ?z . ?z log:equalTo ?w",
+            // The joins change places: the atom with `?z` is not the next one, or not yet the
+            // next one when `?y` gets its value.
+            "?x :next ?y . ?x log:notEqualTo :k3 . ?k a :Kind . ?z :kind ?k . ?y log:equalTo ?z",
+            "?x a :Node . ?k a :Kind . ?x :next ?y . ?z :kind ?k . ?y log:equalTo ?z",
             // Another atom between the joins.
             "?x :next ?y . ?x :kind ?j . ?j log:notEqualTo :k3 . ?z :kind ?k . ?y log:equalTo ?z",
         ] {
@@ -157,6 +160,8 @@ pub(super) mod tests {
         for premise in [
             // A computed value and one that is equal as a number.
             "?x :size ?y . ( ?y 0.0 ) math:sum ?z . ?y log:equalTo ?z",
+            // Equal as numbers, but not the same term.
+            "?x :size ?y . ?z :size ?w . ?y math:equalTo ?w",
             // A predicate that has facts with lists or formulas.
             "?x :next ?y . ?z :parts ?k . ?y log:equalTo ?z",
             "?x :next ?y . ?z :holds ?k . ?y log:equalTo ?z",
@@ -173,6 +178,11 @@ pub(super) mod tests {
         let proved = "{ ?a :size ?b } <= { ?b :made ?a } . 7 :made :s7 .
             { ?x :next ?y . ?z :size ?k . ?y log:equalTo ?z } => { ?x :to ?k } .";
         let (written, now) = tried(&format!("{data}{proved}"));
+        assert_eq!(written, now);
+        // The proofs of a backward rule count their steps.
+        let nested = "{ ?x :to ?k } <= { ?x :next ?y . ?z :size ?k . ?y log:equalTo ?z } .
+            { ?x :to 1 } => { ?x :is :first } .";
+        let (written, now) = tried(&format!("{data}{nested}"));
         assert_eq!(written, now);
     }
 
