@@ -790,6 +790,11 @@ fn expand_keyword(
                     return Err(JsonLdError::new(E::InvalidIncludedValue));
                 }
             }
+            // Without items the entry stays too, and keeps its node.
+            if items.is_empty() && obj_get(result, "@included").is_none() {
+                set_obj(result, "@included", Json::Arr(items));
+                return Ok(());
+            }
             for item in items {
                 node_fields.push(result, "@included", item);
             }
@@ -1268,20 +1273,6 @@ fn cleanup(
 ) -> Result<Option<Json>, JsonLdError> {
     let has = |m: &[(String, Json)], k: &str| m.iter().any(|(kk, _)| kk == k);
 
-    // step 19 (W3C JSON-LD 1.1 API §5.1.2): under a null or `@graph` active
-    // property, drop free-floating values — a value object (ANY map with
-    // `@value`, e.g. also carrying `@language`/`@type`/`@index`), a list object
-    // (`@list`), an empty map, or an `@id`-only node object. Checked BEFORE the
-    // value/list branches return so the drop reaches those shapes (W3C
-    // expand/0045, 0046). Reference: jsonld.js drops when the result contains
-    // `@value` or `@list`, not merely when those are the SOLE key.
-    if free_floating(active_property, frame_expansion) {
-        let only_id = members.len() == 1 && members[0].0 == "@id";
-        if members.is_empty() || has(&members, "@value") || has(&members, "@list") || only_id {
-            return Ok(None);
-        }
-    }
-
     // step 15: a value object.
     if has(&members, "@value") {
         const ALLOWED: &[&str] = &["@value", "@type", "@language", "@index", "@direction"];
@@ -1376,6 +1367,17 @@ fn cleanup(
         // step 16: a node object's @type is always an array.
         if !matches!(slot.1, Json::Arr(_)) {
             slot.1 = Json::Arr(vec![slot.1.clone()]);
+        }
+    }
+
+    // step 19: without a property, or under `@graph`, an empty map, a value object, a list object
+    // and a node object with only an `@id` are dropped. Checked after step 15, so that an
+    // invalid value object is an error there too. (The text drops value and list objects without
+    // other entries. The W3C tests expand/0045 and 0046 drop all of them, as others do.)
+    if free_floating(active_property, frame_expansion) {
+        let only_id = members.len() == 1 && members[0].0 == "@id";
+        if members.is_empty() || has(&members, "@value") || has(&members, "@list") || only_id {
+            return Ok(None);
         }
     }
 

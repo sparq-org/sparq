@@ -526,3 +526,45 @@ fn warm_caches_give_the_results_of_a_cold_run() {
     }
     assert!(framed > 200 && failed > 20, "{framed} {failed}");
 }
+
+/// JSON-LD 1.1 Framing 4.1, the last step for `@reverse`: whatever refers to the node is there, as
+/// a reference if it is already embedded, encloses this node, or `@embed` says so.
+#[test]
+fn a_reverse_property_lists_every_referrer() {
+    let context = r#""@context":{"ex":"http://ex/"}"#;
+    let reverse = |input: &str, frame_doc: &str, id: &str| {
+        let out = run(&format!("{{{context},\"@graph\":{input}}}"), &format!("{{{context},{frame_doc}}}"));
+        let nodes = out.get("@graph").map_or_else(|| vec![out.clone()], |g| match g {
+            Json::Arr(nodes) => nodes.clone(),
+            node => vec![node.clone()],
+        });
+        let node = nodes.iter().find(|n| n.get("@id").and_then(Json::as_str) == Some(id)).expect("the node");
+        node.get("@reverse").map(text)
+    };
+    // The node refers to itself.
+    assert_eq!(
+        reverse(r#"[{"@id":"ex:a","ex:p":{"@id":"ex:a"}}]"#, r#""@reverse":{"ex:p":{}}"#, "ex:a").as_deref(),
+        Some(r#"{"ex:p":{"@id":"ex:a"}}"#)
+    );
+    // The node embeds the one that refers to it.
+    assert_eq!(
+        reverse(
+            r#"[{"@id":"ex:a","ex:q":{"@id":"ex:b"}},{"@id":"ex:b","ex:p":{"@id":"ex:a"}}]"#,
+            r#""@id":"ex:a","@reverse":{"ex:p":{}}"#,
+            "ex:a"
+        )
+        .as_deref(),
+        Some(r#"{"ex:p":{"@id":"ex:b"}}"#)
+    );
+    let two = r#"[{"@id":"ex:a"},{"@id":"ex:b","ex:p":{"@id":"ex:a"},"ex:n":1}]"#;
+    assert_eq!(
+        reverse(two, r#""@id":"ex:a","@reverse":{"ex:p":{"@embed":"@never"}}"#, "ex:a").as_deref(),
+        Some(r#"{"ex:p":{"@id":"ex:b"}}"#)
+    );
+    // Something refers to the node, but does not match the frame.
+    assert_eq!(
+        reverse(two, r#""@id":"ex:a","@reverse":{"ex:p":{"ex:n":[]}}"#, "ex:a").as_deref(),
+        Some(r#"{"ex:p":[]}"#)
+    );
+    assert_eq!(reverse(two, r#""@id":"ex:a","@reverse":{"ex:q":{}}"#, "ex:a"), None);
+}

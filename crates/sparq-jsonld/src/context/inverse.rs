@@ -793,7 +793,7 @@ pub(crate) fn try_compact_iri(
     // with a prefix. A selected term or compact IRI may have the same spelling.
     // The JSON-LD 1.0 algorithm has no prefix-confusion error (frame/t0010).
     if mode != ProcessingMode::JsonLd10
-        && crate::context::iri::is_absolute_iri(iri)
+        && !crate::context::iri::is_blank_node(iri)
         && iri.split_once(':').is_some_and(|(prefix, suffix)| {
             !suffix.starts_with("//")
                 && ctx.term_definition(prefix).is_some_and(|d| d.is_prefix())

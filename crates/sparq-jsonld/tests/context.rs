@@ -492,6 +492,31 @@ fn invalid_reverse_property_with_id() {
     );
 }
 
+/// The entries that any definition can have are read in a `@reverse` definition too, and an unknown
+/// or invalid one is an error there.
+#[test]
+fn a_reverse_definition_is_read_to_its_end() {
+    let definition = |more: &str| format!(r#"{{"x": {{"@reverse": "http://example.org/r", {more}}}}}"#);
+    for (more, code) in [
+        (r#""@unknown": 1"#, JsonLdErrorCode::InvalidTermDefinition),
+        (r#""@context": {"@vocab": 1}"#, JsonLdErrorCode::InvalidScopedContext),
+        (r#""@context": {"y": 1}"#, JsonLdErrorCode::InvalidScopedContext),
+        (r#""@prefix": "yes""#, JsonLdErrorCode::InvalidPrefixValue),
+        (r#""@language": 1"#, JsonLdErrorCode::InvalidLanguageMapping),
+        (r#""@index": "i""#, JsonLdErrorCode::InvalidTermDefinition),
+        (r#""@container": "@list""#, JsonLdErrorCode::InvalidReverseProperty),
+        (r#""@container": ["@set"]"#, JsonLdErrorCode::InvalidReverseProperty),
+        (r#""@nest": "@nest""#, JsonLdErrorCode::InvalidReverseProperty),
+    ] {
+        assert_eq!(err_code(&definition(more)), code, "{more}");
+    }
+    let context = ok(&definition(r#""@container": "@set", "@context": {"y": "http://example.org/y"}"#));
+    let term = context.term_definition("x").unwrap();
+    assert!(term.is_reverse() && term.context().is_some());
+    assert_eq!(term.container(), &["@set".to_string()]);
+    assert!(ok(&definition(r#""@container": null"#)).term_definition("x").unwrap().container().is_empty());
+}
+
 #[test]
 fn invalid_container_mapping_error() {
     // @list cannot combine with @set.

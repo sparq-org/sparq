@@ -627,6 +627,29 @@ fn reverse_entries_redistribute_onto_reverse_terms() {
 }
 
 #[test]
+fn a_reverse_term_named_after_its_iri_round_trips_only_in_reverse() {
+    let input = r#"[{"@id":"http://ex/s","@reverse":{"http://ex/p":[{"@id":"http://ex/o"}]}}]"#;
+    // Remove the prefix after defining the term so the forward case has no other spelling.
+    let ctx = r#"[{"ex":"http://ex/","http://ex/p":{"@reverse":"ex:p"}},{"ex":null}]"#;
+    let compacted = run_default(input, ctx);
+    assert_eq!(
+        compacted,
+        format!(r#"{{"@context":{ctx},"@id":"http://ex/s","http://ex/p":{{"@id":"http://ex/o"}}}}"#)
+    );
+    let compacted = Json::parse(&compacted).unwrap();
+    let expanded = sparq_jsonld::expand(&compacted, &JsonLdOptions::default(), &NoopLoader).unwrap();
+    assert_eq!(expanded, Json::parse(input).unwrap());
+
+    let empty = Json::parse(r#"[{"@id":"http://ex/s","@reverse":{"http://ex/p":[]}}]"#).unwrap();
+    let context = Json::parse(r#"{"ex":"http://ex/","http://ex/p":{"@reverse":"ex:p","@container":"@set"}}"#).unwrap();
+    let out = compact_expanded(&empty, &context, &JsonLdOptions::default(), &NoopLoader).unwrap();
+    assert_eq!(out.get("http://ex/p"), Some(&Json::Arr(vec![])), "{out:?}");
+
+    let forward = r#"[{"@id":"http://ex/s","http://ex/p":[{"@id":"http://ex/o"}]}]"#;
+    assert_eq!(run_err(forward, ctx).code(), JsonLdErrorCode::IriConfusedWithPrefix);
+}
+
+#[test]
 fn reverse_index_container_builds_the_map_under_the_reverse_term() {
     // The t0036 shape: @index containers must be considered for REVERSE properties
     // (the spec appends @index containers before the reverse branch).
@@ -827,4 +850,45 @@ fn an_empty_list_is_not_written_under_a_reverse_term() {
         run(doc, ctx, &JsonLdOptions::default()),
         format!(r#"{{"@context":{ctx},"@id":"http://ex/s","long":{{"@list":[]}}}}"#)
     );
+}
+
+/// A property that no term fits is written as its IRI. If that IRI is the name of a term with
+/// another meaning, the value would come back under another property, or not at all.
+#[test]
+fn an_iri_that_is_also_the_name_of_another_term_is_an_error() {
+    let doc = r#"[{"@id":"http://ex/s","http://ex/p":[{"@id":"http://ex/o"}]}]"#;
+    for term in [
+        r#"null"#,
+        r#"{"@id":null}"#,
+        r#"{"@reverse":"http://ex/q"}"#,
+    ] {
+        let error = run_err(doc, &format!(r#"{{"http://ex/p":{term}}}"#));
+        assert_eq!(error.code(), JsonLdErrorCode::IriConfusedWithPrefix, "{term}");
+        assert!(error.to_string().contains("http://ex/p"), "{error}");
+    }
+    // Written in another way it is no problem.
+    assert_eq!(
+        run_default(doc, r#"{"http://ex/p":null,"ex":"http://ex/"}"#),
+        r#"{"@context":{"http://ex/p":null,"ex":"http://ex/"},"@id":"ex:s","ex:p":{"@id":"ex:o"}}"#
+    );
+}
+
+/// The same for a prefix whose name is no URI scheme.
+#[test]
+fn a_relative_property_with_the_name_of_a_prefix_is_an_error() {
+    let error = run_err(r#"[{"my_p:x":[{"@value":1}]}]"#, r#"{"my_p":"http://ex/"}"#);
+    assert_eq!(error.code(), JsonLdErrorCode::IriConfusedWithPrefix);
+}
+
+#[test]
+fn a_number_or_boolean_keeps_its_direction() {
+    for value in ["1", "true"] {
+        let doc = format!(r#"[{{"http://ex/p":[{{"@value":{value},"@direction":"rtl"}}]}}]"#);
+        for ctx in [r#"{"p":"http://ex/p"}"#, r#"{"p":{"@id":"http://ex/p","@direction":"rtl"}}"#] {
+            assert_eq!(
+                run_default(&doc, ctx),
+                format!(r#"{{"@context":{ctx},"p":{{"@value":{value},"@direction":"rtl"}}}}"#)
+            );
+        }
+    }
 }
