@@ -1,0 +1,14 @@
+{
+ "pr": 8228,
+ "sha": "11200b04b078a838d0561362e48b2399642176b3",
+ "title": "fix(py): raise the errors that Python code expects and refuse stale reads",
+ "message": "",
+ "thread": "cmsg_01SxfworQBfyevnJT75QXMSGXpCq5KKW83HUzEep3BL37S",
+ "joined": "2026-12-31T02:25:43.159357+00:00",
+ "hold_from": "2026-12-31T02:25:43.159357+00:00",
+ "reruns": 0,
+ "built_with": "",
+ "fixes_main": "",
+ "note": "",
+ "side_check_ok": ""
+}
