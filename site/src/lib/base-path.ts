@@ -29,7 +29,7 @@ export function basePath(): string {
   const raw = process.env.NEXT_PUBLIC_BASE_PATH;
   if (raw === undefined) return "/sparq";
   if (raw === "") return "";
-  if (raw.startsWith("/")) return raw.replace(/\/$/, ""); // strip any trailing slash
+  if (/^\/(?!\/)[^?#\\]*$/.test(raw)) return raw.replace(/\/+$/, "");
   return "/sparq";
 }
 

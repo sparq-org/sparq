@@ -106,7 +106,7 @@ protect against a root admin dumping process memory or reading the mmap'd index 
 confidentiality and binding of genuine records but **not** authenticity: an index writer who also holds
 the RSA public key can choose the key that protects a pod's new bodies. **The sparq index directory holds the RDF graph in plaintext on
 disk; P1 requires it to sit on a CMK-encrypted block volume (EBS/Azure Disk/dm-crypt).** Application-level index encryption
-is research tracked in [#2567](https://github.com/sparq-org/sparq/issues/2567). Equal plaintext bodies and media types can yield equal ETags across pods. Stored inserts use opaque tags.
+is research, see [`research/e2ee-queryable-options.md`](../../research/e2ee-queryable-options.md). Equal plaintext bodies and media types can yield equal ETags across pods. Stored inserts use opaque tags.
 
 ## 📚 Learn more
 

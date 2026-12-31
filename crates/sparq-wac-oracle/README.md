@@ -65,12 +65,12 @@ assert!(report.passed(), "{report}");
   chokepoint guard (`sq-gg0qq.5`); includes a genuine-escalation cover witness.
 
 One opt-in cargo feature, **`odrl-bridge`** (OFF by default) — the
-`window_corpus` module, whose rows turn on `Session::now` against a persisted
-`auth:notBefore`/`auth:notAfter` window (allowed inside it, denied before and
-after it, and fail-closed with no clock, all decided by *one* store without
-re-materializing). ACP has no time vocabulary, so the window is minted by
-`sparq-solid`'s ODRL bridge; the feature enables that plus the `sparq-policy`
-dependency, keeping them off the default build. Otherwise the crate is opt-in by
+`window_corpus` module, whose rows set `Session::now` before, inside and after the
+time window of an ODRL permission. The bridge of `sparq-solid` doesn't store a
+permission with a window, so its assignee is denied at every instant, and a grant
+without a window ignores the clock. ACP has no time vocabulary; the feature enables
+that bridge plus the `sparq-policy` dependency, keeping them off the default build.
+Otherwise the crate is opt-in by
 being a leaf `publish = false` workspace member that nothing depends on.
 
 ## 📚 Learn more

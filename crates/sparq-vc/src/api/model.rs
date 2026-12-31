@@ -4,13 +4,13 @@ use base64::{
     engine::general_purpose::{STANDARD, STANDARD_NO_PAD, URL_SAFE, URL_SAFE_NO_PAD},
     Engine as _,
 };
-use chrono::{DateTime, FixedOffset};
 use oxrdf::NamedNode;
 use serde_json::Value;
 use sha2::{Digest as _, Sha256, Sha384, Sha512};
 use tiny_keccak::{Hasher as _, Sha3};
 
-use super::{ApiError, OfflineContexts};
+use super::{is_json_literal, ApiError, OfflineContexts};
+use crate::check_validity;
 
 pub(super) const V2: &str = "https://www.w3.org/ns/credentials/v2";
 pub(super) const V1: &str = "https://www.w3.org/2018/credentials/v1";
@@ -81,15 +81,16 @@ fn types(value: &Value) -> Result<Vec<&str>, ApiError> {
         .collect()
 }
 
-// The core proof validator implements XSD 1.1 calendar and timezone rules. Add the
-// dateTimeStamp timezone requirement and use chrono only for temporal comparison.
-pub(super) fn timestamp(value: &str) -> Result<DateTime<FixedOffset>, ApiError> {
-    let config = crate::ProofConfig::new("urn:vc-api:timestamp").with_created(value);
-    config
-        .validate()
-        .map_err(|_| ApiError::new("invalid dateTimeStamp"))?;
-    DateTime::parse_from_rfc3339(value)
-        .map_err(|_| ApiError::new("dateTimeStamp requires a timezone and a supported year"))
+/// The optional `xsd:dateTimeStamp` in `field`.
+fn timestamp<'a>(vc: &'a Value, field: &str) -> Result<Option<&'a str>, ApiError> {
+    if vc.get(field).is_none() {
+        return Ok(None);
+    }
+    let time = string(vc, field)?;
+    // Without a period this only reads the time.
+    check_validity(time, None, None)
+        .map_err(|_| ApiError::new(format!("{field} must be an xsd:dateTimeStamp")))?;
+    Ok(Some(time))
 }
 
 fn document(vc: &Value, cache: &OfflineContexts, kind: &str) -> Result<(), ApiError> {
@@ -191,20 +192,18 @@ pub(super) fn validate(vc: &Value, cache: &OfflineContexts) -> Result<(), ApiErr
             }
         }
     }
-    let mut dates = Vec::new();
-    for field in if contexts[0] == V2 {
-        ["validFrom", "validUntil"]
+    let (from, until) = if contexts[0] == V2 {
+        ("validFrom", "validUntil")
     } else {
-        ["issuanceDate", "expirationDate"]
-    } {
-        dates.push(
-            vc.get(field)
-                .map(|_| string(vc, field).and_then(timestamp))
-                .transpose()?,
-        );
-    }
-    if let (Some(from), Some(until)) = (dates[0], dates[1]) {
-        require(from <= until, "validUntil precedes validFrom")?;
+        require(vc.get("issuanceDate").is_some(), "issuanceDate is required")?;
+        ("issuanceDate", "expirationDate")
+    };
+    let start = timestamp(vc, from)?;
+    if let Some(end) = timestamp(vc, until)? {
+        require(
+            check_validity(end, start, None).is_ok(),
+            &format!("{until} precedes {from}"),
+        )?;
     }
     if let Some(resources) = vc.get("relatedResource") {
         let mut ids = BTreeSet::new();
@@ -384,6 +383,7 @@ fn language_values(value: &Value) -> Result<(), ApiError> {
 
 pub(super) fn expanded_types(value: &Value) -> Result<(), ApiError> {
     match value {
+        value if is_json_literal(value) => (),
         Value::Object(object) => {
             if let Some(value) = object.get("@type") {
                 for term in types(value)? {

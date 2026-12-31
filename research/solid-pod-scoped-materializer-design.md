@@ -492,7 +492,7 @@ slips or is declined, P4 ships with that edge retained.
 - **Q3 — scope of the fix.** Solid-specific closure-scoping (this record), or invest in
   generic incremental/differential N3 evaluation in `sparq-reason` (§6)? The latter is much
   larger and needs non-monotonic maintenance under `log:notIncludes`, but it is the answer
-  that does not need re-deriving for the next consumer.
+  that does not need re-deriving for the next consumer. *Answered in §12: scoping, for now.*
 - **Q4 — the `<https://>` guard.** §2.1 identifies a termination assumption whose violation
   would make every pod root a descendant of one global container. Reachability is
   **unconfirmed** (it needs an agent able to create a graph named `<https://>` *and*
@@ -556,3 +556,67 @@ Where it departs from §5:
   the view; neither reasons.
 
 The property test of §7 is `crates/sparq-solid/src/scoped_tests.rs`.
+
+## 12. Would incremental reasoning beat the scoped rebuild? (#2975)
+
+**No, not as a replacement today.** This answers Q3 of §9 with a measurement. The figures are
+in the pull request that added this section; they are not repeated here.
+
+**What can be maintained incrementally.** Four families of algorithms do it:
+
+- *Counting* keeps the number of derivations of each fact. It is exact and cheap, but a
+  recursive fact can count itself (Gupta, Mumick and Subrahmanian, "Maintaining views
+  incrementally", SIGMOD 1993).
+- *Delete and rederive* (same paper) handles recursion: take out everything a deletion might
+  touch, then put back what still has a proof.
+- *Backward/forward* (Motik et al., AAAI 2015) looks for another proof before it takes a fact
+  out, which saves work when most facts have several.
+- *Differential dataflow* (McSherry et al., CIDR 2013) keeps the history of every operator, so
+  it covers any plan, and pays for it with the memory of all intermediate results.
+
+All four extend to stratified negation: carry the change through the strata in order, and a
+gain below a negation becomes a possible loss above it, and the other way round.
+`MaterializedN3Graph` does this with counting for rules that read nothing they conclude, and
+delete and rederive for the rest (#2895). The blocker this issue named, that the reasoner
+could count only without negation, is therefore gone.
+
+**What was compared.** The unchanged WAC rules, and the ACP rules in one document, over the
+input `loader.rs` assembles from `fixture.rs`. The maintained closure held the same auth view
+as `PodStore` installs. Each control document was taken out and put back, and one agent was
+added to and taken from each authorization or matcher. The pod was then grown to many times
+its documents. The ACP rules needed these rewrites, which change no conclusion:
+
+- one rule per mode instead of the conclusion `?p ?pred ?r`, and one per kind instead of the
+  premise `?r ?kind ?w`: an unknown predicate may be any predicate, so the whole rule set would
+  negate itself. With them the three strata need no separate documents either;
+- a scope variable of its own for each `log:notIncludes` of a rule. The engine no longer needs
+  this one.
+
+**What came out.**
+
+| | Scoped rebuild (§11) | Maintained closure |
+| --- | --- | --- |
+| Cost follows | the resources of the origin written to | the facts that change |
+| One agent, where few resources are governed | slower, by one to two orders of magnitude | fast at every size tried |
+| A whole control document low in the tree | slower | faster |
+| A policy that governs most of the pod (ACP at the root) | faster, and more so as the pod grows | slower: most of the closure changes |
+| More pods in the store | no change | not measured |
+| Memory between writes | the view | the facts of every stratum with their terms, several times as many as the view has |
+
+- The rebuild has become much faster since the issue was written and is no longer near the
+  second it speaks of. It now evaluates compiled rules over ids.
+- The maintained graph works on whole terms, not ids. A changed fact therefore costs it more
+  than a derived one costs the rebuild, and it loses when a large part of the closure changes.
+- Reasoning is no longer the only large part of an ACP write. Installing the view is about as
+  expensive, and a maintained closure would not change that.
+- The session cache needs nothing more: it already drops only the origins that were derived
+  again.
+
+**Decision.** Keep the scoped rebuild. It bounds a write by one pod, keeps little state, and
+falls back to a full run whenever it is in doubt. What a maintained closure would add is a
+shorter wait after a small edit in one very large pod.
+
+**What would change it.** A deployment with pods so large that one rebuild is noticeable, and
+frequent small edits. Then the way is an *id-level* maintained graph over the compiled rules,
+with the assembled facts of a document changed in step, and a rebuild for edits near the root.
+Before that, look at the installation of the view (`replace_view`) for ACP.

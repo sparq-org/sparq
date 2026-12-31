@@ -23,8 +23,7 @@ export const metadata: Metadata = {
     "sparq's Proposed Specifications — W3C ReSpec-style Unofficial Proposal Drafts of sparq's novel interfaces. Each is authored once and built into both an in-site render and a downloadable PDF. These are proposals for discussion; none is a W3C standard.",
 };
 
-// basePath-aware PDF asset link (mirrors papers). Resolves under both the Pages `/sparq`
-// prefix and the Tauri root-relative build.
+// PDF links use the configured site base path.
 function pdfHref(slug: string): string {
   return withBasePath(`/specs/${slug}.pdf`);
 }

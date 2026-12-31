@@ -32,12 +32,11 @@ bench/bsbm/
 ## Generator decision (empirical)
 
 The canonical `bsbmtools` v0.2 SourceForge distribution ships a **prebuilt `lib/bsbm.jar`**
-plus its dependency jars (`ssj`, `log4j`, `jdom`), so generation needs only a **JRE** — **no
-Maven, no Ant, no compile step** (the JDK-21 `java` already on the box suffices). `gen.sh`
-fetches the 2.4 MB zip once (sha256-pinned `40f5e59b…`), caches the unpacked tools, and runs
+plus its dependency jars (`ssj`, `log4j`, `jdom`). Generation needs a **JRE**.
+On a cold cache, `gen.sh` uses `curl`, `sha256sum` and `unzip` to fetch and check the
+2.4 MB zip (sha256-pinned `40f5e59b…`). It caches the unpacked tools and runs
 `benchmark.generator.Generator -fc -pc 300 -s nt`. The generator is **deterministic** — at a
-given `-pc` it emits byte-identical N-Triples every run (seeded RNG; sha256-verified in
-`gen.sh`'s idempotent path), so the corpus is reproducible per-commit and the instantiated
+given `-pc` it emits byte-identical N-Triples every run (seeded RNG), so the instantiated
 Explore queries have stable result sizes. At `-pc 300` it produces **~115,987 triples** (the
 design's ~100k per-commit target) in a couple of seconds.
 
@@ -81,6 +80,11 @@ runner. `run.sh` then diffs every query against `expected-rows.tsv` (counts are 
 independent for this mix, so `count` and `materialize` agree) and **exits 1 on any mismatch or
 query error**, so a correctness regression fails the build.
 
+The runner reads `BSBM_PC` (default 300), `ITERS` (3) and `SPARQ_CLI`.
+`gen.sh` reuses any non-empty corpus under `BSBM_CACHE` (default `/tmp/bsbm`).
+The expected rows apply only at the pinned scale. `scripts/ci-bench.sh` skips an
+unavailable generator, times count, materialize and json, and checks materialize.
+
 ## Tiering — per-commit vs EC2/nightly
 
 - **Per-commit (this dir, `-pc 300`, ~115k triples):** the 11 Explore queries in `queries/`.
@@ -90,5 +94,4 @@ query error**, so a correctness regression fails the build.
   (`-pc ~284,826` ≈ 100M triples, and larger), plus the **Explore-and-Update** and **Business
   Intelligence** mixes and **multi-client concurrency** driven through the serve harness. Query
   `query06` (the unanchored-regex query that the official Explore `querymix.txt` deliberately
-  omits) lives in `queries-heavy/` for that tier. Full-scale runs belong to `bench-ec2.yml` /
-  nightly with per-query timeouts and result-size assertions vs the published reference numbers.
+  omits) lives in `queries-heavy/` for that tier. These are manual workloads. `bench-ec2.yml` does not run these extra mixes.
