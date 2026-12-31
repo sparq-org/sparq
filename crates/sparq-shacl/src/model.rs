@@ -340,6 +340,7 @@ impl PreparedComponentValidator {
             raw: String::new(),
             prefixes: 0,
             is_ask: self.is_ask,
+            shape_variables: self.shape_variables,
         })
     }
 }
@@ -395,6 +396,9 @@ pub(crate) struct PreparedComponentValidator {
     /// The length of the prefix declarations in `raw`.
     pub prefixes: usize,
     pub is_ask: bool,
+    /// The variables that the query reads about its shape. A parameter with the same
+    /// name takes precedence.
+    pub shape_variables: crate::sparql::ShapeVariables,
 }
 
 /// A `sh:sparql` constraint's components (SHACL §5.2): the `sh:select` query,
@@ -1824,8 +1828,10 @@ impl ShapesModel {
             // (sq-rnkdh) SHACL 1.2: a `sh:targetNode` object that is a
             // SPARQL-based node expression (`[ sh:select … ]` / `[ sh:sparqlExpr … ]`)
             // COMPUTES the target nodes; any other object is a literal target node.
+            // A rejected query selects nothing.
             match self.intern_select_expr(g, &t) {
                 Some(idx) => shape.targets.push(Target::Sparql(idx)),
+                None if is_query_expression(g, &t) => {}
                 None => shape.targets.push(Target::Node(t)),
             }
         }
@@ -2345,7 +2351,8 @@ impl ShapesModel {
     /// — e.g. a plain `sh:targetNode` IRI), or when the derived query is ill-formed
     /// (dropped leniently, like an ill-formed `sh:sparql` — (sq-ehq4g)
     /// but ALSO recorded for the strict channel, fail-closed relative to this
-    /// engine's SPARQL parser). `sh:select` takes precedence over `sh:sparqlExpr`
+    /// engine's SPARQL parser). A query that breaks the pre-binding rules is recorded
+    /// as a failure and dropped too. `sh:select` takes precedence over `sh:sparqlExpr`
     /// when both are present.
     fn intern_select_expr(&mut self, g: &GraphView, node: &Term) -> Option<usize> {
         // Only blank-node / IRI node-expression resources carry these predicates; a
@@ -2388,6 +2395,13 @@ impl ShapesModel {
                 _ => return None, // not a SPARQL node expression — caller's fallback
             },
         }?;
+        if let Err(violation) = prepared.check(&["this"]) {
+            self.pre_binding_failures.push(PreBindingFailure {
+                node: node.clone(),
+                message: violation.message(),
+            });
+            return None;
+        }
         let idx = self.select_exprs.len();
         self.select_exprs.push(prepared);
         Some(idx)
@@ -2785,18 +2799,21 @@ fn discover_components(
         // Validators parse under the component's own `sh:prefixes` (SHACL §6.3),
         // reusing the `sh:declare`/`owl:imports` chasing of the `sh:sparql` path.
         let prefixes = collect_prefixes_from(g, &g.objects(&node, &sh("prefixes")));
-        // (sq-0mjfd) A validator query pre-binds `$this`, `$value` and
-        // each parameter (§6.3); a pre-binding violation in any of the three
-        // validator slots is a FAILURE for this component (the ASK
-        // `unsupported-sparql-006` re-binds `?value`).
-        let mut pre_bound: Vec<&str> = vec!["this", "value"];
+        // (sq-0mjfd) A validator query pre-binds `$this`, `$value`, `$currentShape`,
+        // `$shapesGraph` and each parameter (§6.3); a pre-binding violation in any of the
+        // three validator slots is a FAILURE for this component (the ASK
+        // `unsupported-sparql-006` re-binds `?value`), which then does not run.
+        let mut pre_bound: Vec<&str> = vec!["this", "value", "currentShape", "shapesGraph"];
         for p in &parameters {
             pre_bound.push(p.var.as_str());
         }
-        check_component_validators(g, &node, &prefixes, &pre_bound, failures);
-        let validator = parse_validator(g, &node, "validator", &prefixes);
-        let node_validator = parse_validator(g, &node, "nodeValidator", &prefixes);
-        let property_validator = parse_validator(g, &node, "propertyValidator", &prefixes);
+        if !check_component_validators(g, &node, &prefixes, &pre_bound, failures) {
+            continue;
+        }
+        let slot = |slot: &str| parse_validator(g, &node, slot, &prefixes, &parameters);
+        let validator = slot("validator");
+        let node_validator = slot("nodeValidator");
+        let property_validator = slot("propertyValidator");
         if validator.is_none() && node_validator.is_none() && property_validator.is_none() {
             continue; // no usable validator — skip (lenient)
         }
@@ -2839,13 +2856,15 @@ fn parse_conformance_disallows(g: &GraphView) -> Option<Vec<String>> {
 /// (sq-0mjfd) Records a [`PreBindingFailure`] for each of a component's
 /// validator slots (`sh:validator` / `sh:nodeValidator` / `sh:propertyValidator`)
 /// whose `sh:ask` / `sh:select` query violates the SHACL-SPARQL pre-binding rules.
+/// Returns whether there is none.
 fn check_component_validators(
     g: &GraphView,
     node: &Term,
     prefixes: &str,
     pre_bound: &[&str],
     failures: &mut Vec<PreBindingFailure>,
-) {
+) -> bool {
+    let before = failures.len();
     for slot in ["validator", "nodeValidator", "propertyValidator"] {
         let Some(v) = g.object(node, &sh(slot)) else {
             continue;
@@ -2864,6 +2883,7 @@ fn check_component_validators(
             });
         }
     }
+    failures.len() == before
 }
 
 /// Parses one validator (`local` = `sh:validator` / `sh:nodeValidator` /
@@ -2876,6 +2896,7 @@ fn parse_validator(
     node: &Term,
     local: &str,
     prefixes: &str,
+    parameters: &[ComponentParameter],
 ) -> Option<PreparedComponentValidator> {
     let v = g.object(node, &sh(local))?;
     let (full, prefixes, is_ask) = validator_query(g, &v, prefixes)?;
@@ -2887,12 +2908,16 @@ fn parse_validator(
     if messages.is_empty() {
         messages = g.objects(node, &sh("message"));
     }
+    let shape_variables = prepared
+        .shape_variables()
+        .without(|name| parameters.iter().any(|p| p.var == name));
     Some(PreparedComponentValidator {
         prepared,
         messages: messages.into(),
         raw: full,
         prefixes,
         is_ask,
+        shape_variables,
     })
 }
 
@@ -2916,6 +2941,14 @@ fn validator_query(g: &GraphView, v: &Term, prefixes: &str) -> Option<(String, u
 fn path_substituted_len(select: &str, pp: &str) -> usize {
     let copies = select.matches("PATH").count();
     copies.saturating_mul(pp.len()).saturating_add(select.len())
+}
+
+/// Whether `node` is a SPARQL-based node expression, well-formed or not.
+fn is_query_expression(g: &GraphView, node: &Term) -> bool {
+    !matches!(node, Term::Literal(_))
+        && ["select", "sparqlExpr"]
+            .iter()
+            .any(|key| matches!(g.object(node, &sh(key)), Some(Term::Literal(_))))
 }
 
 /// Substitutes the `$PATH` / `?PATH` query variable (a SHACL property-shape

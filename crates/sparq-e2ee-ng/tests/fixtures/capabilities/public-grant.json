@@ -1,0 +1,76 @@
+{
+  "id": "capabilities/public-grant",
+  "requirements": ["BR-4"],
+  "why": "A grant is what the administrator signs, and members show it to each other. It has no field for a secret, so octets with one are not a grant, although the signature does not cover that field.",
+  "branches": ["a", "b"],
+  "cases": {
+    "a grant": {
+      "epoch": 1,
+      "branches": ["a", "b"],
+      "authority": ["read", "publish"],
+      "validity": [10, 20],
+      "publisher": "bob",
+      "form": "grant",
+      "accepted": {}
+    },
+    "with a read secret": {
+      "epoch": 1,
+      "branches": ["a", "b"],
+      "authority": ["read", "publish"],
+      "validity": [10, 20],
+      "publisher": "bob",
+      "form": "grant",
+      "changedAfterwards": {"10": {"readSecretOf": "a"}},
+      "accepted": false
+    },
+    "with a private key for publishing": {
+      "epoch": 1,
+      "branches": ["a", "b"],
+      "authority": ["read", "publish"],
+      "validity": [10, 20],
+      "publisher": "bob",
+      "form": "grant",
+      "changedAfterwards": {
+        "11": {
+          "privateKeyOf": "bob"
+        }
+      },
+      "accepted": false
+    },
+    "with a private key for administration": {
+      "epoch": 1,
+      "branches": ["a", "b"],
+      "authority": ["read", "publish"],
+      "validity": [10, 20],
+      "publisher": "bob",
+      "form": "grant",
+      "changedAfterwards": {
+        "12": {
+          "privateKeyOf": "admin"
+        }
+      },
+      "accepted": false
+    },
+    "with read secrets of further branches": {
+      "epoch": 1,
+      "branches": ["a", "b"],
+      "authority": ["read", "publish"],
+      "validity": [10, 20],
+      "publisher": "bob",
+      "form": "grant",
+      "changedAfterwards": {
+        "19": [
+          {
+            "1": {
+              "branch": "b"
+            },
+            "2": {
+              "readSecretOf": "b"
+            }
+          }
+        ]
+      },
+      "accepted": false
+    }
+  }
+}

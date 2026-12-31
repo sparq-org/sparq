@@ -140,6 +140,15 @@ impl Json {
         }
     }
 
+    /// How many arrays and objects lie inside one another here.
+    pub(crate) fn nesting(&self) -> usize {
+        match self {
+            Json::Str(_) | Json::Raw(_) => 0,
+            Json::Arr(items) => 1 + items.iter().map(Json::nesting).max().unwrap_or(0),
+            Json::Obj(members) => 1 + members.iter().map(|(_, v)| v.nesting()).max().unwrap_or(0),
+        }
+    }
+
     /// The bytes that a copy counts as in the work budget: its text, or more if most of the work
     /// is in many tiny values.
     pub(crate) fn copy_size(&self) -> usize {

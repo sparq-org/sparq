@@ -62,6 +62,9 @@ and direction together give an RDF 1.2 directional string. Invalid resource IRIs
 language tags drop affected statements. An invalid base or literal datatype aborts
 conversion. The sink also bounds the text of the emitted quads.
 
+Documents that name the same context by URL share the processed context, across calls and
+threads, as long as the loader returns the same text. The loader is asked each time.
+
 For documents that share a vocabulary and repeat nested or scoped contexts,
 enable `sparq-jsonld`'s `context-cache` Cargo feature (off by default).
 The same `expand`, `flatten`, `compact` and `frame` calls then reuse successful
