@@ -1,0 +1,14 @@
+{
+ "pr": 8217,
+ "sha": "b1bd10dc001e951aacb1018fa890fdc65723adcd",
+ "title": "feat(site): a page that explains why each package is correct",
+ "message": "",
+ "thread": "cmsg_01SxfworQBfyevnJT75QXMSGQgwnDCRQ5XWC68w4ZypPqX",
+ "joined": "2026-12-31T02:07:57.572560+00:00",
+ "hold_from": "2026-12-31T02:07:57.572560+00:00",
+ "reruns": 0,
+ "built_with": "",
+ "fixes_main": "",
+ "note": "",
+ "side_check_ok": ""
+}
