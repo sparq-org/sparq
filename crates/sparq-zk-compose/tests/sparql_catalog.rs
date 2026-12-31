@@ -36,10 +36,8 @@
 //!     a strictly weaker statement than the SPARQL feature. A bounded row must
 //!     never be relabelled `covered` — see `bounded_paths_are_not_labelled_covered`.
 //!
-//! If this fails after an INTENTIONAL circuit change, re-run
-//! `bench/zk-compose/scripts/gate_counts.sh` (re-baseline the snapshot + bench
-//! JSON) and then `bench/zk-compose/scripts/sparql_catalog.py >
-//! bench/zk-compose/sparql_feature_catalog.json` to re-join the new numbers.
+//! If this fails after an INTENTIONAL circuit change, run
+//! `python3 bench/zk-compose/scripts/gate_files.py --measure`.
 
 use serde::Deserialize;
 use std::collections::BTreeMap;
@@ -160,7 +158,7 @@ fn catalog_members_exist_in_snapshot() {
     }
     assert!(
         errors.is_empty(),
-        "catalog ↔ snapshot member mismatch (re-run bench/zk-compose/scripts/sparql_catalog.py):\n{}",
+        "catalog ↔ snapshot member mismatch (run python3 bench/zk-compose/scripts/gate_files.py):\n{}",
         errors.join("\n")
     );
 }
@@ -230,7 +228,7 @@ fn covered_circuit_sizes_match_snapshot() {
     assert!(
         errors.is_empty(),
         "catalog circuit_size disagrees with the regression-gated snapshot \
-         (re-run bench/zk-compose/scripts/sparql_catalog.py to re-join):\n{}",
+         (run python3 bench/zk-compose/scripts/gate_files.py):\n{}",
         errors.join("\n")
     );
 }

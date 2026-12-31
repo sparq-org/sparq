@@ -8,12 +8,14 @@
 
 # Vector-at-a-time (M4) completion: refined specs for the open phases
 
-**Status:** design record, 2026-07-02. Epic **sq-pntvh**. Companion to
-[`vector-at-a-time-m4.md`](vector-at-a-time-m4.md) (the operator-model record) — that record
-chose *what* to build and in what order; this one pins the **byte-identity argument, the
-eligibility gate, and the non-vacuous acceptance test** for each still-open phase, and takes
-a position on the two genuinely subtle questions (the general-column FILTER, and evaluator
-wiring). It is the build contract for the implementing fleet.
+**Status:** §2 to §4 are built behind the feature `vectorized` (`vec_dispatch.rs`,
+`chunk_select.rs`, and the seams in `exec/`), which no released program turns on. The merge join of
+§5 is not. This is the design of 2 July 2026, epic **sq-pntvh**. Companion to
+[`vector-at-a-time-m4.md`](vector-at-a-time-m4.md) (the operator-model record) — that record chose
+*what* to build and in what order; this one pins the **byte-identity argument, the eligibility gate,
+and the non-vacuous acceptance test** for each still-open phase, and takes a position on the two
+genuinely subtle questions (the general-column FILTER, and evaluator wiring). It is the build
+contract for the implementing fleet.
 
 ---
 

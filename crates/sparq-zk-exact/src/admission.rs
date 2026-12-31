@@ -289,6 +289,7 @@ impl Shape {
             Some((shape, fixed)) if *shape == self => {
                 Ok(fixed + self.program.as_ref().map_or(0, |p| p.source.len()))
             }
+            _ if self.pq => crate::pq::circuit_bytes(self),
             _ => crate::artifacts::setup_bytes(self),
         }
     }
@@ -325,14 +326,14 @@ impl Shape {
     };
     pub fn check(self) -> Result<Self> {
         if (1..=MAX_SLOTS as u8).contains(&self.slots)
-            && !(self.pq && (self.linkable || self.pseudonym || self.signed))
+            && !(self.pq && self.linkable)
             && columns::capacity(self.schema).is_some()
             && !(self.pseudonym && (self.holder || self.linkable))
             && !((self.signed || self.schema != columns::SCHEMA) && self.linkable)
             && self
                 .program
                 .as_ref()
-                .is_none_or(|p| p.profile == self.schema && !(self.pq && !p.conditions.is_empty()))
+                .is_none_or(|p| p.profile == self.schema)
             && (!self.subject
                 || (self.program.is_none()
                     && (self.holder || self.pseudonym)
@@ -435,12 +436,11 @@ impl Plan {
             cutoff: 10101,
             view: View::Default,
         };
-        let pq = request.is_some_and(|(r, _)| r.is_pq());
         let mut retry = report.clone();
-        let ordinary = Program::compile_parsed(parsed, slots, max, schema, pq, report).map(of);
+        let ordinary = Program::compile_parsed(parsed, slots, max, schema, report).map(of);
         // Read few rows of page 0 only if every lowering that reads it whole
         // is refused, by its analysis or by the size of its setup.
-        if pq || matches!(&ordinary, Ok(Self { program: Some(p), .. }) if !p.reads_whole()) {
+        if matches!(&ordinary, Ok(Self { program: Some(p), .. }) if !p.reads_whole()) {
             return ordinary;
         }
         let Ok(few) = Program::compile_compact(text, slots, max, schema, &mut retry).map(of) else {
@@ -970,13 +970,6 @@ impl Request {
     ) -> Result<(Plan, Shape)> {
         if let Some(policy) = &self.checks.pseudonym {
             policy.check(self)?;
-        }
-        // The post-quantum method defines none of these checks.
-        let extra = self.checks.pseudonym.is_some()
-            || self.checks.signed_status.is_some()
-            || !self.checks.conditions.is_empty();
-        if self.is_pq() && extra {
-            return Err(Error::UnsupportedChecks);
         }
         // Signature testing identifies the key and the number of live slots.
         // Both must already be fixed by the request.

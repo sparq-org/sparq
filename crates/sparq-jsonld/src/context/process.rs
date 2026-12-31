@@ -499,8 +499,11 @@ fn is_context_keyword(key: &str) -> bool {
 fn merge_import(import_members: &[(String, Json)], context: &Json) -> Json {
     let mut merged = import_members.to_vec();
     if let Json::Obj(members) = context {
-        let positions: FxMap<_, _> =
-            import_members.iter().enumerate().map(|(i, (k, _))| (k, i)).collect();
+        // Not collected: that compiles another sort where the map is an ordered one.
+        let mut positions = FxMap::default();
+        for (i, (k, _)) in import_members.iter().enumerate() {
+            positions.insert(k, i);
+        }
         for (k, v) in members {
             match positions.get(k) {
                 _ if k == "@import" => {}
@@ -1039,7 +1042,7 @@ fn finish_definition(
 
 /// Normalises an `@container` value (a string or array of strings) to a list of keywords,
 /// or `None` if it is not a string / string-array.
-fn normalize_container(c: &Json) -> Option<Vec<String>> {
+pub(super) fn normalize_container(c: &Json) -> Option<Vec<String>> {
     match c {
         Json::Str(s) => Some(vec![s.clone()]),
         Json::Arr(items) => {

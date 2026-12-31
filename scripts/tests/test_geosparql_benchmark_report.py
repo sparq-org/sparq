@@ -14,6 +14,7 @@ import unittest
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import _side_checks  # noqa: E402
+from _yaml_seam import yaml_or_local_skip  # noqa: E402
 
 
 class BenchmarkReportTest(unittest.TestCase):
@@ -210,7 +211,7 @@ sys.exit(101)
                                  str(self.clone / "src/main/resources"))
 
     def test_fetch_and_report_tests_run_whenever_a_change_can_affect_them(self):
-        import yaml
+        yaml = yaml_or_local_skip(whole_file=False)
 
         workflow = yaml.safe_load((ROOT / ".github/workflows/docs-quality.yml").read_text())
         needs = _side_checks.needs_of(

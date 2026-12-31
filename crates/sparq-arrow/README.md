@@ -93,17 +93,17 @@ literal. `term_schema(&vars)` builds the schema without materialising rows.
 row order, unbound cells, and RDF terms. Invalid variable names, schemas, kinds, IRIs,
 blank-node labels, language tags, directions, triple terms, or incompatible literal
 metadata return `ArrowError`; they never panic or silently select a fallback term kind.
+An IRI is valid if sparq loads it from N-Triples, which is more than RFC 3987 allows.
 `to_parquet_bytes` / `to_ipc_bytes` / `to_csv_bytes` wrap this exact projection in
 checked containers whose importers validate it before decoding; empty results keep
 their variables, and the schema-only `*_variables_from_bytes` readers (plus
-`parquet_row_count_from_bytes`) decode no rows. CSV alone cannot carry a zero-variable
-result — `to_csv_bytes` rejects it honestly rather than writing unreadable rows.
+`parquet_row_count_from_bytes`) decode no rows. CSV and Parquet cannot carry the rows of a
+zero-variable result, so `to_csv_bytes` and `to_parquet_bytes` reject them.
 
 ## 📚 Honest boundary / caveats
 
 - **`xsd:string` is written explicitly**, not elided (SPARQL-JSON elides it); `kind`
-  already separates literals from IRIs, so this is purely additive and removes a
-  consumer special-case.
+  already separates literals from IRIs, so this only removes a consumer special-case.
 - **No numeric narrowing yet.** `42^^xsd:integer` is the *string* `"42"` plus a datatype
   field, not an Arrow `Int64`. A typed-column projection (numbers/dates → native Arrow
   types, term-struct fallback) is a deliberate follow-up — this v1 is the lossless
@@ -111,8 +111,8 @@ result — `to_csv_bytes` rejects it honestly rather than writing unreadable row
 - **Triple terms are stringified** to N-Triples in `value` (`kind = "triple"`), not
   exploded into nested struct fields.
 - This is a **projection for transport**, not a canonical RDF serialisation: the Arrow
-  batch and its Parquet / IPC / CSV containers are not RDF documents. Each importer is
-  a checked inverse of its corresponding exporter.
+  batch and its Parquet / IPC / CSV containers are not RDF documents. Each importer is a
+  checked inverse of its exporter, and reads only uncompressed Parquet.
 - **Python binding.** `sparq-py`'s opt-in `arrow` feature exposes `Graph.query_arrow() -> pyarrow.Table` over `to_record_batch` via the Arrow C Data Interface.
 
 ## License

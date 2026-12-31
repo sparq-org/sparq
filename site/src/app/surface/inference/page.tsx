@@ -23,10 +23,10 @@ export default function InferenceSurfacePage() {
       intro={
         <p>
           <code className="font-mono text-foreground">sparq-reason</code> materializes
-          the deductive closure under RDFS, OWL 2 RL or Notation3 rules and — uniquely —
-          reconstructs a <code className="font-mono">why()</code> derivation proof tree
-          for any entailed triple; the playground above runs it in your tab on the
-          lazily-loaded W-reason wasm bundle.
+          the closure under RDFS, OWL 2 RL or Notation3 rules. With the{" "}
+          <code className="font-mono">explain</code> feature,{" "}
+          <code className="font-mono">why()</code> searches for one derivation
+          within depth and size limits.
         </p>
       }
       capabilities={[
@@ -40,19 +40,19 @@ export default function InferenceSurfacePage() {
         },
         {
           title: "Base vs entailed counts",
-          body: "Distinct asserted triples, the closure size, and exactly how many triples reasoning added.",
+          body: "For RDFS and OWL, see distinct asserted triples, closure size and the number added.",
         },
         {
           title: "why() proof trees",
-          body: "Click an entailed triple for one derivation: a premises-before-conclusion DAG bottoming out in asserted facts.",
+          body: "For RDFS and OWL, click why? to trace a derivation back to asserted facts or axioms.",
         },
         {
           title: "Entailed-only delta",
           body: "Just the triples reasoning ADDED — the closure minus the asserted base — not the whole closure.",
         },
       ]}
-      runsNote="Live in your browser tab — the reasoner is pure Rust over the engine, compiled to the separate W-reason wasm bundle that the page lazy-loads on first interaction, so nothing is sent to a server."
-      reproduce="cargo test -p sparq-reason"
+      runsNote="Live in your browser tab — the reasoner is pure Rust over the engine, compiled to the separate W-reason wasm bundle that the page starts loading on mount. Your data stays in the tab."
+      reproduce="cargo test -p sparq-reason --features explain"
       caveat={
         <p>
           This is a forward-chaining materializer sized for the illustrative documents

@@ -1,10 +1,9 @@
 # D-entailment: datatype-map broadening + shared value-space comparator adoption (sq-pbz04.6) [FABLE-5]
 
-> **Status: DESIGN + DECOMPOSITION RECORD.** Authored by Claude Fable 5 as the
-> architecture pass for epic **sq-pbz04.6** (parent sq-pbz04, program sq-6tykl,
-> program record `research/reasoner-federation-program.md`). Design and
-> decomposition only — the implementation is fleet work tracked in the child
-> beads listed in §5. 🤖 SPARQ agent.
+> **Status: built** in `crates/sparq-reason/src/dtype.rs` (feature `d-entail`). Its module
+> documentation lists the datatypes and the ones left out, with reasons. This is the design for epic
+> **sq-pbz04.6** (parent sq-pbz04, program sq-6tykl, program record
+> `research/reasoner-federation-program.md`). §5 is the plan of work.
 >
 > Builds on: `research/reasoner-federation-program.md` (seam 2 / F6),
 > `research/shared-eval-substrate.md` §2.1 (the value-space carve-out that became

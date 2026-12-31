@@ -62,10 +62,12 @@
 //!   ([`MpcBackend::run_secure`]) then a secure comparison that
 //!   opens only the verdict ([`crate::compare`]). Routed `Hidden`.
 //!
-//! The routing is fixed ([`federated_routing`]). The driver takes no plan, so a plan from the
-//! (untrusted, §4.1) planner only describes a run if it has this routing; `accept_plan` in
-//! `sparq-fedplan-mpc` refuses any other. The disclosed-key join independently checks that the
-//! key is present, and the differential-vs-union-store test is the correctness anchor.
+//! The routing is fixed ([`federated_routing`]). The driver takes no routing, so a plan from the
+//! (untrusted, §4.1) planner only describes a run if it has this one; `accept_plan` in
+//! `sparq-fedplan-mpc` refuses any other. [`run_federated_by_pattern`] takes one thing from a
+//! plan: which holders to ask for each triple pattern. The disclosed-key join independently
+//! checks that the key is present, and the differential-vs-union-store test is the correctness
+//! anchor.
 //!
 //! ## Security tier (stated, not papered over)
 //!
@@ -81,7 +83,7 @@ use crate::backend::{MpcBackend, OperatorClass};
 use crate::federated_binding::{SeenChallenges, VerifierChallenge};
 use crate::field::Fp;
 use crate::holder::Holder;
-use crate::join::{DisclosedKeyJoin, GlobalJoin, JoinPlan};
+use crate::join::{canonicalize_rows, DisclosedKeyJoin, GlobalJoin, JoinPlan};
 use crate::partial::{HolderId, MpcError, PartialResult};
 use crate::proof::ProofStatement;
 use crate::randomness::DistributedRandomness;
@@ -91,7 +93,11 @@ use crate::signed_outcome::{
     HolderPublicKey, HolderSigningKey, InputOpening, RunTerms, SignedOutcome,
 };
 use crate::wan::{self, ThresholdProtocol};
-use oxrdf::Variable;
+use oxrdf::{BlankNode, NamedOrBlankNode, Term, Triple, Variable};
+use spargebra::algebra::GraphPattern;
+use spargebra::term::{NamedNodePattern, TermPattern, TriplePattern};
+use spargebra::{Query, SparqlParser};
+use std::collections::HashSet;
 use zeroize::Zeroizing;
 
 /// Where ONE operator of the federated query is routed under the disclosure-
@@ -251,7 +257,8 @@ impl FederatedResponse {
 /// invents no crypto:
 ///
 /// 1. **holders** evaluate their disclosed membership fragment locally; their
-///    PRIVATE salaries are secret-shared ([`MpcBackend::share_private_input`]).
+///    PRIVATE salaries are secret-shared ([`MpcBackend::share_private_input`]). Blank nodes
+///    get new labels, so those of two holders never join.
 /// 2. **join** — the disclosed-key membership join folds over the global IRI
 ///    (`Disclosed` routing); the salary aggregate is routed `Hidden`.
 /// 3. **secure aggregate** — [`MpcBackend::run_secure`] sums the hidden salary
@@ -301,6 +308,62 @@ pub fn run_federated_with(
         &private_inputs,
         query,
         threshold_protocol,
+        None,
+    )
+}
+
+/// [`run_federated`] for a query in which several flatmates can answer one triple pattern.
+///
+/// `asked` has one entry for each triple pattern of
+/// [`federated_query`](FederatedQuery::federated_query), in the order of the text: the holders
+/// that evaluate this pattern and disclose their rows for it. Nobody else evaluates it, and no
+/// [`disclosed_fragment`](Flatmate::disclosed_fragment) is used. With `sparq-fedplan-mpc`,
+/// `LiveRouting::holders_to_ask` gives the holders that some live source combination needs.
+///
+/// The disclosed result is the answer of the query over the triples of the holders that are
+/// asked, pattern by pattern. It equals the answer over the merged graphs of all flatmates if
+/// each holder that is left out for a pattern has no triple for it that is part of an answer.
+/// Nothing here checks that.
+///
+/// The rows for one pattern are put together and joined once. Joining each source combination
+/// alone gives the same answers, but reads a row once for each combination that it is part of.
+/// The secure sum and its threshold do not depend on `asked`: every flatmate takes part in them,
+/// and so they cost the same.
+///
+/// Blank nodes get new labels, because those of two holders are never the same node.
+///
+/// There is no signed variant. The plan that `accept_plan` of `sparq-fedplan-mpc` puts into the
+/// signatures names all candidates of a pattern, not the ones that were asked.
+///
+/// # Errors
+///
+/// [`MpcError::Protocol`], before a holder discloses anything, if
+///
+/// - the query is anything but `SELECT` over triple patterns, or a pattern contains a blank node
+///   or a triple term;
+/// - a pattern lacks the join variable;
+/// - a predicate is a variable or [`FEDERATED_PRIVATE_INPUT`], since that would disclose the
+///   private inputs; or
+/// - `asked` has another length than the query has patterns, or an entry does not name exactly
+///   one flatmate.
+///
+/// Otherwise the errors are those of [`run_federated`].
+pub fn run_federated_by_pattern(
+    backend: &ShamirBackend,
+    flatmates: &[Flatmate<'_>],
+    query: &FederatedQuery<'_>,
+    asked: &[Vec<HolderId>],
+) -> Result<FederatedResponse, MpcError> {
+    require_enough_parties(backend, flatmates)?;
+    let private_inputs = private_inputs(backend, flatmates)?;
+    evaluate(
+        backend,
+        None,
+        flatmates,
+        &private_inputs,
+        query,
+        &ThresholdProtocol::Default,
+        Some(asked),
     )
 }
 
@@ -329,6 +392,7 @@ pub fn run_federated_through(
         &private_inputs,
         query,
         &ThresholdProtocol::Default,
+        None,
     )
 }
 
@@ -374,8 +438,179 @@ fn private_inputs(
     Ok(inputs)
 }
 
+/// The rows that each flatmate discloses with its own fragment, joined.
+fn join_own_fragments(
+    flatmates: &[Flatmate<'_>],
+    join_plan: &JoinPlan,
+) -> Result<PartialResult, MpcError> {
+    let mut partials: Vec<PartialResult> = Vec::with_capacity(flatmates.len());
+    for (index, fm) in flatmates.iter().enumerate() {
+        partials.push(disclose(fm, index, fm.disclosed_fragment)?);
+    }
+    DisclosedKeyJoin::new().join(&partials, join_plan)
+}
+
+/// The rows that the holders in `asked` disclose for each pattern of the query, joined and
+/// projected. See [`run_federated_by_pattern`].
+fn join_by_pattern(
+    flatmates: &[Flatmate<'_>],
+    query: &FederatedQuery<'_>,
+    asked: &[Vec<HolderId>],
+    join_plan: &JoinPlan,
+) -> Result<PartialResult, MpcError> {
+    let (patterns, projected) = patterns_of(query)?;
+    if patterns.len() != asked.len() {
+        return Err(MpcError::Protocol(format!(
+            "the query has {} triple patterns, but holders are named for {}",
+            patterns.len(),
+            asked.len()
+        )));
+    }
+    // Every name is resolved before the first holder evaluates anything.
+    let asked = asked
+        .iter()
+        .map(|holders| {
+            holders
+                .iter()
+                .map(|holder| the_one_flatmate(flatmates, holder))
+                .collect::<Result<Vec<usize>, _>>()
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+
+    let mut partials = Vec::with_capacity(patterns.len());
+    for (pattern, holders) in patterns.iter().zip(asked) {
+        let vars = variables_of(pattern);
+        let names: Vec<String> = vars.iter().map(Variable::to_string).collect();
+        let fragment = format!("SELECT {} WHERE {{ {pattern} }}", names.join(" "));
+        // All variables are projected, so a row stands for one triple. Two holders can have the
+        // same triple, and the merged graph has it once.
+        let mut rows = HashSet::new();
+        for index in holders {
+            rows.extend(disclose(&flatmates[index], index, &fragment)?.rows);
+        }
+        partials.push(PartialResult {
+            holder: federation_holder_id(),
+            vars,
+            rows: rows.into_iter().collect(),
+        });
+    }
+    let joined = DisclosedKeyJoin::new().join(&partials, join_plan)?;
+
+    let columns: Vec<Option<usize>> = projected
+        .iter()
+        .map(|variable| joined.vars.iter().position(|v| v == variable))
+        .collect();
+    let mut rows: Vec<Vec<Option<Term>>> = joined
+        .rows
+        .iter()
+        .map(|row| columns.iter().map(|&c| row[c?].clone()).collect())
+        .collect();
+    canonicalize_rows(&mut rows);
+    Ok(PartialResult {
+        holder: joined.holder,
+        vars: projected,
+        rows,
+    })
+}
+
+/// The triple patterns of the query in the order of the text, and the projected variables.
+fn patterns_of(
+    query: &FederatedQuery<'_>,
+) -> Result<(Vec<TriplePattern>, Vec<Variable>), MpcError> {
+    let refuse = |what: &str| Err(MpcError::Protocol(what.into()));
+    let parsed = SparqlParser::new()
+        .parse_query(query.federated_query)
+        .map_err(|e| MpcError::Protocol(format!("the query is not valid: {e}")))?;
+    let Query::Select {
+        dataset: None,
+        pattern: GraphPattern::Project { inner, variables },
+        ..
+    } = parsed
+    else {
+        return refuse("the query is not a plain SELECT query on the whole dataset");
+    };
+    let GraphPattern::Bgp { patterns } = *inner else {
+        return refuse("the query has something else than triple patterns in it");
+    };
+    for pattern in &patterns {
+        if [&pattern.subject, &pattern.object]
+            .iter()
+            .any(|term| matches!(term, TermPattern::BlankNode(_) | TermPattern::Triple(_)))
+        {
+            return refuse("a triple pattern contains a blank node or a triple term");
+        }
+        match &pattern.predicate {
+            NamedNodePattern::NamedNode(p) if p.as_str() != FEDERATED_PRIVATE_INPUT => {}
+            _ => return refuse("a triple pattern would disclose the private inputs"),
+        }
+        if !variables_of(pattern).contains(&query.join_var) {
+            return refuse("a triple pattern does not contain the join variable");
+        }
+    }
+    Ok((patterns, variables))
+}
+
+/// The variables in the subject and the object of a pattern, each once.
+fn variables_of(pattern: &TriplePattern) -> Vec<Variable> {
+    let mut variables = Vec::with_capacity(2);
+    for term in [&pattern.subject, &pattern.object] {
+        if let TermPattern::Variable(v) = term {
+            if !variables.contains(v) {
+                variables.push(v.clone());
+            }
+        }
+    }
+    variables
+}
+
+/// The index of the flatmate with this id.
+fn the_one_flatmate(flatmates: &[Flatmate<'_>], holder: &HolderId) -> Result<usize, MpcError> {
+    let mut found = flatmates
+        .iter()
+        .enumerate()
+        .filter(|(_, fm)| fm.holder.id() == holder)
+        .map(|(index, _)| index);
+    match (found.next(), found.next()) {
+        (Some(index), None) => Ok(index),
+        _ => Err(MpcError::Protocol(format!(
+            "{holder} is not the name of exactly one flatmate"
+        ))),
+    }
+}
+
+/// The rows of `fragment` over the graph of flatmate `index`, with blank node labels that no
+/// other flatmate's rows have. Without this, `_:b` of one holder would join with `_:b` of another.
+fn disclose(
+    flatmate: &Flatmate<'_>,
+    index: usize,
+    fragment: &str,
+) -> Result<PartialResult, MpcError> {
+    fn own_blank(node: &BlankNode, index: usize) -> BlankNode {
+        BlankNode::new_unchecked(format!("h{index}_{}", node.as_str()))
+    }
+    fn own(term: Term, index: usize) -> Term {
+        match term {
+            Term::BlankNode(node) => own_blank(&node, index).into(),
+            Term::Triple(triple) => {
+                let subject = match triple.subject {
+                    NamedOrBlankNode::BlankNode(node) => own_blank(&node, index).into(),
+                    subject => subject,
+                };
+                Triple::new(subject, triple.predicate, own(triple.object, index)).into()
+            }
+            term => term,
+        }
+    }
+    let mut partial = flatmate.holder.evaluate_local(fragment)?;
+    for slot in partial.rows.iter_mut().flatten() {
+        *slot = slot.take().map(|term| own(term, index));
+    }
+    Ok(partial)
+}
+
 /// Steps 1 to 6 of [`run_federated`], for private inputs that are already evaluated. Without
-/// a `source`, each holder's input and the comparison have a fresh dealer of their own.
+/// a `source`, each holder's input and the comparison have a fresh dealer of their own. With
+/// `asked`, the holders disclose what [`run_federated_by_pattern`] says.
 fn evaluate(
     backend: &ShamirBackend,
     mut source: Option<&mut dyn DistributedRandomness>,
@@ -383,23 +618,22 @@ fn evaluate(
     private_inputs: &[u64],
     query: &FederatedQuery<'_>,
     threshold_protocol: &ThresholdProtocol,
+    asked: Option<&[Vec<HolderId>]>,
 ) -> Result<FederatedResponse, MpcError> {
-    // === Steps 1–2 (DISCLOSED operator): each holder evaluates its membership ===
-    // fragment LOCALLY over its OWN graph and discloses only the projected row
+    // === Steps 1–3 (DISCLOSED operator): each holder evaluates its membership ===
+    // fragment LOCALLY over its OWN graph and discloses only the projected rows
     // (the global-IRI key + membership columns). Raw graphs never leave (§4.2).
-    let mut partials: Vec<PartialResult> = Vec::with_capacity(flatmates.len());
-    for fm in flatmates {
-        partials.push(fm.holder.evaluate_local(fm.disclosed_fragment)?);
-    }
-
-    // === Step 3 (DISCLOSED operator): fold the disclosed-key join over the ===
-    // global IRI — crypto-free, OUTSIDE the cryptographic core (convention #4).
-    // This is the `Disclosed` half of the per-operator routing (RQ2a).
+    // Then fold the disclosed-key join over the global IRI — crypto-free, OUTSIDE
+    // the cryptographic core (convention #4). This is the `Disclosed` half of the
+    // per-operator routing (RQ2a).
     let join_plan = JoinPlan {
         join_var: query.join_var.clone(),
         key_disclosed: true,
     };
-    let disclosed_result = DisclosedKeyJoin::new().join(&partials, &join_plan)?;
+    let disclosed_result = match asked {
+        None => join_own_fragments(flatmates, &join_plan)?,
+        Some(asked) => join_by_pattern(flatmates, query, asked, &join_plan)?,
+    };
 
     // === Steps 2 + 4 (HIDDEN operator): the PRIVATE salaries enter the MPC. ===
     // Each holder secret-shares its private salary through a dealer of its own; the
@@ -565,6 +799,7 @@ pub fn run_federated_signed(
         &private_inputs,
         query,
         &ThresholdProtocol::Default,
+        None,
     )?;
     response.statement.challenge = challenge.as_word().as_be_bytes().to_vec();
 
@@ -1032,6 +1267,215 @@ mod tests {
         }
     }
 
+    /// Three holders of the same two predicates. `?flat` is what the patterns join on.
+    fn landlords(docs: [&str; 3]) -> Vec<Flatmate<'static>> {
+        ["alice", "bob", "carol"]
+            .into_iter()
+            .zip(docs)
+            .zip([10_000, 20_000, 30_000])
+            .map(|((name, doc), salary)| {
+                let doc = format!("{PFX} {doc} ex:{name} ex:salary {salary} .");
+                Flatmate {
+                    holder: Holder::from_rdf(name, &doc, "turtle").unwrap(),
+                    disclosed_fragment: "not used",
+                    issuer_key: name.into(),
+                }
+            })
+            .collect()
+    }
+
+    const LANDLORD_DOCS: [&str; 3] = [
+        "ex:f1 ex:rent 700 ; ex:city \"Leeds\" . ex:f2 ex:rent 800 . ex:f4 ex:rent 5 .",
+        "ex:f2 ex:city \"York\" , \"Hull\" . ex:f1 ex:rent 700 , 750 .",
+        "ex:f3 ex:rent 900 ; ex:city \"Bath\" . ex:f1 ex:city \"Leeds\" .",
+    ];
+
+    /// The names of the holders to ask, a word for each pattern: `"ab c"`.
+    fn ask(words: &str) -> Vec<Vec<HolderId>> {
+        let name = |c| match c {
+            'a' => "alice",
+            'b' => "bob",
+            'c' => "carol",
+            _ => "nobody",
+        };
+        words
+            .split(' ')
+            .map(|word| word.chars().map(|c| HolderId::new(name(c))).collect())
+            .collect()
+    }
+
+    fn by_pattern(
+        flatmates: &[Flatmate<'_>],
+        text: &str,
+        asked: &str,
+    ) -> Result<FederatedResponse, MpcError> {
+        let query = FederatedQuery {
+            federated_query: text,
+            ..fed_query(50_000)
+        };
+        let backend = ShamirBackend::new_seeded(3, 0x4257).unwrap();
+        run_federated_by_pattern(&backend, flatmates, &query, &ask(asked))
+    }
+
+    /// Several holders answer each pattern, two of them with the same triple. The answer is that
+    /// of the merged graphs, with its duplicates if the query leaves out a variable.
+    #[test]
+    fn several_flatmates_can_answer_one_pattern() {
+        let docs = LANDLORD_DOCS.map(String::from);
+        let flatmates = landlords(LANDLORD_DOCS);
+        for (projection, rows) in [
+            ("?flat ?rent ?city", 5),
+            ("?city ?flat ?none", 5),
+            ("?flat", 5),
+            ("*", 5),
+        ] {
+            let text = format!(
+                "PREFIX ex: <http://ex/> SELECT {projection} \
+                 WHERE {{ ?flat ex:rent ?rent ; ex:city ?city }}"
+            );
+            let response = by_pattern(&flatmates, &text, "abc abc").unwrap();
+            assert_eq!(response.disclosed_result.rows.len(), rows, "{projection}");
+            assert_eq!(
+                response.disclosed_result,
+                union_store_eval_from_docs(&docs, &text)
+            );
+            assert_eq!(
+                response.statement.disclosed_result,
+                response.disclosed_result
+            );
+            assert_eq!(response.statement.query, text);
+            assert!(response.over_threshold);
+        }
+    }
+
+    /// Each list belongs to the pattern at its place, and nobody else is asked. The sum still
+    /// covers every flatmate.
+    #[test]
+    fn only_the_named_flatmates_are_asked() {
+        let flatmates = landlords(LANDLORD_DOCS);
+        let text = "PREFIX ex: <http://ex/> \
+                    SELECT ?flat ?rent ?city WHERE { ?flat ex:rent ?rent . ?flat ex:city ?city }";
+        for (asked, rows) in [
+            ("abc abc", 5),
+            ("ab bc", 4),  // without Bath, and Leeds comes from carol
+            ("bc a", 2),   // both rents of f1, from bob
+            ("a bc", 3),   // f1 with one rent, f2 with two cities
+            ("aa bcb", 3), // naming a holder twice changes nothing
+            ("abc ", 0),
+            (" ", 0),
+        ] {
+            let response = by_pattern(&flatmates, text, asked).unwrap();
+            let result = &response.disclosed_result;
+            assert_eq!(result.rows.len(), rows, "{asked:?}");
+            assert_eq!(result.vars.len(), 3);
+            assert!(response.over_threshold);
+        }
+    }
+
+    /// `_:b` in the data of two holders is not the same node, not even inside a triple term.
+    /// Within one holder it is.
+    #[test]
+    fn blank_nodes_of_two_flatmates_do_not_join() {
+        let flatmates = landlords([
+            "_:b ex:rent 700 ; ex:city \"Leeds\" .",
+            "_:b ex:city \"York\" . ex:f ex:rent <<( _:b ex:p _:b )>> .",
+            "ex:f ex:city <<( _:b ex:p _:b )>> . ex:g ex:p ex:h .",
+        ]);
+        let text = "PREFIX ex: <http://ex/> \
+                    SELECT ?flat ?rent ?city WHERE { ?flat ex:rent ?rent ; ex:city ?city }";
+        let rows = by_pattern(&flatmates, text, "abc abc")
+            .unwrap()
+            .disclosed_result
+            .rows;
+        assert_eq!(rows.len(), 2, "{rows:?}");
+        let shown = format!("{rows:?}");
+        assert!(shown.contains("Leeds") && !shown.contains("York"));
+        let triple = rows
+            .iter()
+            .find(|row| matches!(row[1], Some(Term::Triple(_))));
+        let triple = triple.expect("the row of ex:f");
+        assert_ne!(triple[1], triple[2]);
+
+        // The same with a fragment of each flatmate's own.
+        let mut flatmates = landlords([
+            "_:b ex:rent 700 .",
+            "_:b ex:city \"York\" .",
+            "_:b ex:postcode \"LS1\" .",
+        ]);
+        for (flatmate, fragment) in
+            flatmates
+                .iter_mut()
+                .zip([FRAGMENTS[0], FRAGMENTS[1], FRAGMENTS[3]])
+        {
+            flatmate.disclosed_fragment = fragment;
+        }
+        let backend = ShamirBackend::new_seeded(3, 0x4257).unwrap();
+        let response = run_federated(&backend, &flatmates, &fed_query(1)).unwrap();
+        assert!(response.disclosed_result.is_empty());
+    }
+
+    #[test]
+    fn a_query_that_cannot_be_asked_by_pattern_is_refused() {
+        let flatmates = landlords(LANDLORD_DOCS);
+        let rent = "?flat ex:rent ?rent";
+        let cases = [
+            ("SELECT * WHERE { ?flat ex:rent }", "a", "not valid"),
+            ("ASK { RENT }", "a", "plain SELECT"),
+            ("SELECT DISTINCT ?flat WHERE { RENT }", "a", "plain SELECT"),
+            ("SELECT * WHERE { RENT } LIMIT 1", "a", "plain SELECT"),
+            ("SELECT * FROM ex:g WHERE { RENT }", "a", "plain SELECT"),
+            (
+                "SELECT * WHERE { RENT FILTER(?rent > 1) }",
+                "a",
+                "something else",
+            ),
+            (
+                "SELECT * WHERE { RENT OPTIONAL { ?flat ex:city ?c } }",
+                "a a",
+                "something else",
+            ),
+            ("SELECT * WHERE { ?flat ex:rent [] }", "a", "blank node"),
+            ("SELECT * WHERE { [] ex:rent ?flat }", "a", "blank node"),
+            (
+                "SELECT * WHERE { ?flat ex:rent <<( ?x ex:p ?y )>> }",
+                "a",
+                "triple term",
+            ),
+            ("SELECT * WHERE { ?flat ?p ?o }", "a", "private inputs"),
+            (
+                "SELECT * WHERE { RENT . ?flat ex:salary ?s }",
+                "a a",
+                "private inputs",
+            ),
+            (
+                "SELECT * WHERE { RENT . ?x ex:city ?y }",
+                "a a",
+                "join variable",
+            ),
+            (
+                "SELECT * WHERE { RENT }",
+                "a a",
+                "1 triple patterns, but holders are named for 2",
+            ),
+            ("SELECT * WHERE { RENT }", "ax", "nobody is not the name"),
+        ];
+        for (query, asked, reason) in cases {
+            let text = format!("PREFIX ex: <http://ex/> {}", query.replace("RENT", rent));
+            let error = by_pattern(&flatmates, &text, asked).unwrap_err();
+            assert!(
+                matches!(&error, MpcError::Protocol(m) if m.contains(reason)),
+                "{query}: {error:?}"
+            );
+        }
+
+        let mut twice = landlords(LANDLORD_DOCS);
+        twice[1].holder =
+            Holder::from_rdf("alice", "<http://ex/x> <http://ex/salary> 1 .", "turtle").unwrap();
+        let text = "PREFIX ex: <http://ex/> SELECT * WHERE { ?flat ex:rent ?rent }";
+        let error = by_pattern(&twice, text, "a").unwrap_err();
+        assert!(matches!(&error, MpcError::Protocol(m) if m.contains("exactly one")));
+    }
+
     /// Two holders run with a third compute party that has no input, and so do two holders
     /// with three of them. The answer is the plaintext one.
     #[test]
@@ -1344,6 +1788,7 @@ mod tests {
             &[0; 4],
             &q,
             &Default::default(),
+            None,
         )
         .unwrap();
         response.statement.challenge = signed.response.statement.challenge.clone();

@@ -4,6 +4,7 @@
 import importlib.util
 import json
 import os
+import re
 from pathlib import Path
 import subprocess
 import tempfile
@@ -335,6 +336,22 @@ class TestWorkflowWiring(unittest.TestCase):
             self.assertIn(f'"{tier}"', native["if"])
         self.assertIn("cargo auditable build --release --locked -p sparq-lws-core --features authn-saml", native["run"])
         self.assertNotIn("RUSTFLAGS", native["run"])
+
+    def test_main_compiles_for_windows_what_a_tag_builds_there(self):
+        def packages(run):
+            return set(re.findall(r" -p (\S+)", run))
+
+        jobs = {name: yaml.safe_load((ROOT / f".github/workflows/{name}.yml").read_text())["jobs"]
+                for name in ("build-matrix", "ci-main")}
+        built = [step["run"] for step in jobs["build-matrix"]["build"]["steps"]
+                 if "cargo auditable build" in step.get("run", "")]
+        [check] = [step for step in jobs["ci-main"]["lint"]["steps"]
+                   if "x86_64-pc-windows-gnu" in step.get("run", "")]
+        self.assertEqual(set().union(*map(packages, built)), packages(check["run"]))
+        self.assertEqual({f"{package}/{feature}" for run in built for package, feature in
+                          re.findall(r" -p (\S+) --features (\S+)", run)},
+                         set(re.findall(r" --features (\S+)", check["run"])))
+        self.assertNotIn("continue-on-error", check)
 
     def test_source_regressions_run_in_ci(self):
         workflow = yaml.safe_load((ROOT / ".github/workflows/docs-quality.yml").read_text())
