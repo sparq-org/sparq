@@ -752,3 +752,51 @@ fn refusal_messages_do_not_name_hidden_predicates() {
     assert!(message.contains("1 place"), "{message}");
     assert!(!message.contains("salary") && !message.contains("bonus"));
 }
+
+#[test]
+fn assemble_signed_inputs() {
+    use sparq_fedplan_mpc::plan_inputs::InputPolicy;
+    use sparq_mpc::{ValidityWindow, WORD_BYTES};
+    let view = View::agreed();
+    let plan = view.plan();
+    let parameters = view.accept_as_verifier(&plan.commitment).unwrap();
+    let mut signed = run(&view.accept_as_holder(0, &plan.commitment).unwrap());
+    signed.outcome.commitments.reverse();
+    let mut seen = InMemorySeenChallenges::new();
+    let policy = InputPolicy {
+        challenge: challenge(),
+        window: ValidityWindow::new(10, 20).unwrap(),
+        roster: view.roster.clone(),
+        expected_issuers: vec!["did:example:hr#1".into()],
+    };
+    let statement = policy
+        .assemble(
+            &parameters,
+            &query(&parameters.as_parameters()),
+            &signed.response,
+            &signed.outcome,
+            15,
+            &mut seen,
+        )
+        .unwrap();
+    assert_eq!(seen.len(), 1);
+    let bytes = statement.reconstruct_public_inputs();
+    assert_eq!(
+        &bytes[WORD_BYTES..2 * WORD_BYTES],
+        view.terms(&parameters).query().as_be_bytes()
+    );
+    assert_eq!(statement.holders().len(), NAMES.len());
+    for (segment, name) in statement.holders().iter().zip(NAMES) {
+        let holder = HolderId::new(name);
+        assert_eq!(segment.holder(), &holder);
+        let signed = signed
+            .outcome
+            .commitments
+            .iter()
+            .find(|c| c.holder == holder)
+            .unwrap();
+        assert_eq!(segment.commitments(), &[signed.commitment]);
+        assert_eq!(segment.attribution(), &[true]);
+        assert!(segment.rows().is_empty());
+    }
+}

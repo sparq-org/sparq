@@ -199,6 +199,8 @@ mod seam;
 pub mod selection;
 // #4853: Phase 5b, the plan and descriptor digests in the signed run terms.
 #[cfg(feature = "fedplan-mpc")]
+pub mod plan_inputs;
+#[cfg(feature = "fedplan-mpc")]
 pub mod signed_plan;
 
 #[cfg(feature = "fedplan-mpc")]
