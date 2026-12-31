@@ -219,7 +219,7 @@ export interface PlanOptions {
 export const DEFAULT_OPTIONS: PlanOptions = {
   requestCost: 1,
   streamThreshold: 100_000,
-  usePredicateSelectivity: false,
+  usePredicateSelectivity: true,
 };
 
 /** One preset of the plan options, with the captured plan for the sample. */
@@ -239,48 +239,48 @@ export const SCENARIOS: PlanScenario[] = [
     id: "default",
     label: "Default cost model",
     caption:
-      "Round trips are cheap, so per-row bound requests (SERVICE/VALUES push-down) win both joins.",
+      "Round trips are cheap, so one bound request per row (SERVICE/VALUES push-down) wins the first join. The second has far more rows on its left, so a local hash join scans both sides once.",
     options: DEFAULT_OPTIONS,
     plan: {
-      joinOrder: [1, 0, 2],
+      joinOrder: [1, 2, 0],
       steps: [
-        { right: 0, algo: "Bind", cardinality: 2900, cost: 5800 },
         { right: 2, algo: "Bind", cardinality: 8000, cost: 10900 },
+        { right: 0, algo: "Hash", cardinality: 32000, cost: 20000 },
       ],
-      totalCost: 16700,
-      rootCardinality: 8000,
+      totalCost: 30900,
+      rootCardinality: 32000,
     },
   },
   {
     id: "pricier-round-trips",
     label: "Pricier round-trips",
     caption:
-      "Doubling the cost of a request flips the wide second join to a local hash join: scan both sides once instead of sending one bound request per row.",
+      "Doubling the cost of a request flips the first join to a local hash join too: scan both sides once instead of sending one bound request per row.",
     options: { ...DEFAULT_OPTIONS, requestCost: 2 },
     plan: {
-      joinOrder: [1, 0, 2],
+      joinOrder: [1, 2, 0],
       steps: [
-        { right: 0, algo: "Bind", cardinality: 2900, cost: 8700 },
         { right: 2, algo: "Hash", cardinality: 8000, cost: 10900 },
+        { right: 0, algo: "Hash", cardinality: 32000, cost: 20000 },
       ],
-      totalCost: 19600,
-      rootCardinality: 8000,
+      totalCost: 30900,
+      rootCardinality: 32000,
     },
   },
   {
     id: "bounded-memory",
     label: "Bounded memory",
     caption:
-      "With a lower streaming threshold, the large hash join runs as the non-blocking StreamJoin operator (emit as you go, spill when full). Same cost, different execution.",
+      "With a lower streaming threshold, both hash joins run as the non-blocking StreamJoin operator (emit as you go, spill when full). Same cost, different execution.",
     options: { ...DEFAULT_OPTIONS, requestCost: 2, streamThreshold: 10_000 },
     plan: {
-      joinOrder: [1, 0, 2],
+      joinOrder: [1, 2, 0],
       steps: [
-        { right: 0, algo: "Bind", cardinality: 2900, cost: 8700 },
         { right: 2, algo: "Streaming", cardinality: 8000, cost: 10900 },
+        { right: 0, algo: "Streaming", cardinality: 32000, cost: 20000 },
       ],
-      totalCost: 19600,
-      rootCardinality: 8000,
+      totalCost: 30900,
+      rootCardinality: 32000,
     },
   },
 ];

@@ -380,6 +380,17 @@ Only container images were published. Use 0.2.1.
 - **sparq-core:** saving or building a store over an earlier one removes its write-ahead
   logs, so the next open does not replay old records over the new data.
 
+- **sparq-fedplan:** `SourceDescriptor::from_void_nt` reads the counts of a property and a class
+  from the partitions of the dataset. The statistics of characteristic sets, which
+  `sparq-server` writes into the same document, no longer replace them, nor do partitions of a
+  class or a subset. Partitions and datasets may have IRIs or be blank nodes.
+  `select_sources` keeps a source whose description lists no properties; it left such a source
+  out of every pattern with a property, and its answers were missing.
+- **sparq-fedplan:** the planner now uses the fixed values of a query in its estimates of
+  joins, the size of each class, and the distinct counts of a source for every join
+  (`PlanOptions::use_predicate_selectivity` is on by default). It took a pattern after
+  `?s :status "open"` for as large as if every subject were open, and often read a large
+  property that a few lookups would have replaced. Answers don't change. (#2874)
 - **sparq-reason-ql** now returns answers that require two projected variables to
   agree or a projected variable to equal a constant. Branch filters and VALUES see
   the restored bindings. SELECT counts each projected tuple once. Inverse and range

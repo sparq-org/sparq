@@ -185,7 +185,8 @@ pub struct SourceDescriptor {
     /// partitions sees only predicate/class authorities, NOT subject/object instance
     /// authorities, so it is **incomplete** and authority-pruning of subject/object
     /// positions is disabled (recall-safe). Predicate-position pruning still applies
-    /// because the predicate partition set IS the complete predicate capability set.
+    /// because the property partitions of a dataset, where it has any, list all its
+    /// predicates.
     authorities_complete: bool,
     /// The source's declared GenAI retrieval capability, `None` (the default) when the
     /// source declares none. ADVISORY ONLY — see [`RetrievalCapability`]'s
@@ -433,8 +434,15 @@ impl SourceDescriptorBuilder {
 impl SourceDescriptor {
     /// Parses a served descriptor from its N-Triples form — the document a
     /// `sparq-server` serves at `/.well-known/void` (VoID partitions + `scs:`
-    /// characteristic sets). Blank-node-keyed partitions (`void:propertyPartition`,
-    /// `void:classPartition`, `scs:` sets) are reassembled by blank-node label.
+    /// characteristic sets). The dataset, its partitions (`void:propertyPartition`,
+    /// `void:classPartition`) and its `scs:` sets may be blank nodes or have IRIs.
+    ///
+    /// Counts come from the partitions of the dataset. A partition of something smaller (the
+    /// properties of one class or of a `void:subset`, the predicates of one characteristic
+    /// set) counts a part of the triples only, so it is read only for a property or class
+    /// that the dataset's own partitions leave out. A document whose dataset has no property partitions says
+    /// nothing about its properties, and [`select_sources`](crate::select_sources) then keeps
+    /// the source for each of them.
     ///
     /// The parse path produces an **incomplete** authority set (VoID partitions reveal
     /// only predicate/class authorities, never subject/object instance authorities), so
@@ -444,36 +452,63 @@ impl SourceDescriptor {
     /// Characteristic-set completeness also stays undeclared: like authority
     /// completeness, it is a builder-only opt-in with no RDF parse signal.
     pub fn from_void_nt(id: SourceId, nt: &str) -> Result<SourceDescriptor, String> {
-        use oxrdf::{NamedOrBlankNode, Term as OxTerm};
+        use oxrdf::Term as OxTerm;
         let v = |local: &str| format!("{VOID_NS}{local}");
         let cs = |local: &str| format!("{CS_NS}{local}");
         let ret = |local: &str| format!("{RETRIEVAL_NS}{local}");
 
-        // Collect blank-node partition rows: bnode label -> (predicate -> objects).
-        let mut bn: DescriptorMap<String, DescriptorMap<String, Vec<OxTerm>>> =
+        // Collect the statements of each node: node -> (predicate -> objects).
+        let mut nodes: DescriptorMap<String, DescriptorMap<String, Vec<OxTerm>>> =
             DescriptorMap::default();
-        let mut total_triples = 0u64;
-        // scs ordered-list members: bnode -> Vec<(index, value)> for predicate/mult lists.
         for r in oxttl::NTriplesParser::new().for_slice(nt.as_bytes()) {
             let t = r.map_err(|e| format!("malformed descriptor N-Triples: {e}"))?;
-            let pred = t.predicate.as_str().to_string();
-            // Top-level dataset void:triples (subject is an IRI, not a partition bnode).
-            if pred == v("triples") {
-                if let NamedOrBlankNode::NamedNode(_) = &t.subject {
-                    if let Some(n) = as_u64(&t.object) {
-                        total_triples = total_triples.max(n);
-                    }
-                    continue;
-                }
-            }
-            if let NamedOrBlankNode::BlankNode(b) = &t.subject {
-                bn.entry(b.as_str().to_string())
-                    .or_default()
-                    .entry(pred)
-                    .or_default()
-                    .push(t.object.clone());
-            }
+            nodes
+                .entry(t.subject.to_string())
+                .or_default()
+                .entry(t.predicate.as_str().to_string())
+                .or_default()
+                .push(t.object);
         }
+        let partition_links = [v("propertyPartition"), v("classPartition")];
+        let linked = |props: &DescriptorMap<String, Vec<OxTerm>>, links: &[String]| {
+            let objects = links.iter().filter_map(|link| props.get(link)).flatten();
+            objects.map(ToString::to_string).collect::<Vec<_>>()
+        };
+        let partitions: DescriptorSet<String> = nodes
+            .values()
+            .flat_map(|props| linked(props, &partition_links))
+            .collect();
+        let subsets: DescriptorSet<String> = nodes
+            .values()
+            .flat_map(|props| linked(props, &[v("subset")]))
+            .collect();
+        // Partitions of a partition or a subset, and the statistics of a characteristic set.
+        let parts: DescriptorSet<String> = nodes
+            .iter()
+            .flat_map(|(node, props)| {
+                let mut parts = linked(props, &[cs("predicateStat")]);
+                if partitions.contains(node) || subsets.contains(node) {
+                    parts.extend(linked(props, &partition_links));
+                }
+                parts
+            })
+            .collect();
+        // The void:triples of a dataset, not of a partition. A blank node has to say that it
+        // is a dataset.
+        let total_triples = nodes
+            .iter()
+            .filter(|(node, props)| {
+                let dataset = !linked(props, &partition_links).is_empty()
+                    || props
+                        .get(RDF_TYPE)
+                        .is_some_and(|o| o.iter().any(|t| iri_eq(t, &v("Dataset"))));
+                let partition =
+                    props.contains_key(&v("property")) || props.contains_key(&v("class"));
+                !partition && (dataset || !node.starts_with("_:"))
+            })
+            .filter_map(|(_, props)| props.get(&v("triples")).and_then(|o| max_u64(o)))
+            .max()
+            .unwrap_or(0);
 
         let mut builder = SourceDescriptor::builder(id).total_triples(total_triples);
 
@@ -484,10 +519,15 @@ impl SourceDescriptor {
         // below feeds it into any partition/char-set/authority state.
         let mut retrieval: Option<RetrievalCapability> = None;
 
-        for props in bn.values() {
+        // The partitions, each with whether it is a part of another one.
+        let mut properties: Vec<(bool, PredPartition)> = Vec::new();
+        let mut classes: Vec<(bool, ClassPartition)> = Vec::new();
+
+        for (node, props) in &nodes {
+            let part = parts.contains(node);
             // --- void:propertyPartition: keyed by void:property.
             if let Some(p) = props.get(&v("property")).and_then(|o| first_iri(o)) {
-                builder = builder.predicate(PredPartition {
+                let partition = PredPartition {
                     predicate: p,
                     triples: props
                         .get(&v("triples"))
@@ -501,18 +541,20 @@ impl SourceDescriptor {
                         .get(&v("distinctObjects"))
                         .and_then(|o| first_u64(o))
                         .unwrap_or(0),
-                });
+                };
+                properties.push((part, partition));
                 continue;
             }
             // --- void:classPartition: keyed by void:class.
             if let Some(c) = props.get(&v("class")).and_then(|o| first_iri(o)) {
-                builder = builder.class(ClassPartition {
+                let partition = ClassPartition {
                     class: c,
                     entities: props
                         .get(&v("entities"))
                         .and_then(|o| first_u64(o))
                         .unwrap_or(0),
-                });
+                };
+                classes.push((part, partition));
                 continue;
             }
             // --- scs:CharacteristicSet: scs:subjects + per-predicate scs:predicateStat
@@ -529,16 +571,13 @@ impl SourceDescriptor {
                 let mut preds: Vec<(String, f64)> = Vec::new();
                 if let Some(stats) = props.get(&cs("predicateStat")) {
                     for st in stats {
-                        if let OxTerm::BlankNode(sb) = st {
-                            if let Some(stat) = bn.get(sb.as_str()) {
-                                if let Some(p) = stat.get(&v("property")).and_then(|o| first_iri(o))
-                                {
-                                    let m = stat
-                                        .get(&cs("avgMultiplicity"))
-                                        .and_then(|o| first_f64(o))
-                                        .unwrap_or(1.0);
-                                    preds.push((p, m));
-                                }
+                        if let Some(stat) = nodes.get(&st.to_string()) {
+                            if let Some(p) = stat.get(&v("property")).and_then(|o| first_iri(o)) {
+                                let m = stat
+                                    .get(&cs("avgMultiplicity"))
+                                    .and_then(|o| first_f64(o))
+                                    .unwrap_or(1.0);
+                                preds.push((p, m));
                             }
                         }
                     }
@@ -582,6 +621,24 @@ impl SourceDescriptor {
 
         if let Some(r) = retrieval {
             builder = builder.retrieval(r);
+        }
+
+        // The builder keeps the last partition that it gets for a property or class: the
+        // dataset's own before a part of one, then the largest. Parts alone don't list all
+        // that the dataset holds, so they don't count without an own partition.
+        if properties.iter().any(|(part, _)| !part) {
+            properties.sort_by_key(|(part, p)| {
+                (!part, p.triples, p.distinct_subjects, p.distinct_objects)
+            });
+            for (_, partition) in properties {
+                builder = builder.predicate(partition);
+            }
+        }
+        if classes.iter().any(|(part, _)| !part) {
+            classes.sort_by_key(|(part, c)| (!part, c.entities));
+            for (_, partition) in classes {
+                builder = builder.class(partition);
+            }
         }
 
         Ok(builder.build())
@@ -931,6 +988,196 @@ _:st2 <http://sparq.dev/ns/cs#avgMultiplicity> "2.0"^^<http://www.w3.org/2001/XM
     // unparseable IRI under a complete set, and the is_subset / star-estimate non-cover
     // paths). Drives the REAL parser/builder/estimator, not a re-implementation.
     // ============================================================================
+
+    /// Parses statements written with the short names `void:`, `scs:` and `ex:`; a plain
+    /// number is an integer.
+    fn parse_short(statements: &str) -> SourceDescriptor {
+        let mut nt = String::new();
+        for line in statements.lines().filter(|line| !line.trim().is_empty()) {
+            for word in line.split_whitespace() {
+                nt.push_str(&match word.split_once(':') {
+                    Some(("void", local)) => format!("<{VOID_NS}{local}>"),
+                    Some(("scs", local)) => format!("<{CS_NS}{local}>"),
+                    Some(("ex", local)) => format!("<http://ex/{local}>"),
+                    Some(_) => word.to_string(),
+                    None if word == "a" => format!("<{RDF_TYPE}>"),
+                    None => format!("\"{word}\"^^<http://www.w3.org/2001/XMLSchema#integer>"),
+                });
+                nt.push(' ');
+            }
+            nt.push_str(".\n");
+        }
+        SourceDescriptor::from_void_nt(SourceId::new("http://s/"), &nt).unwrap()
+    }
+
+    /// The triples, subjects and objects of a property.
+    fn counts(d: &SourceDescriptor, property: &str) -> Option<(u64, u64, u64)> {
+        d.predicate(property)
+            .map(|p| (p.triples, p.distinct_subjects, p.distinct_objects))
+    }
+
+    /// Repeats a parse, because the order of the nodes in the maps of the parser is not
+    /// fixed with every hasher and a wrong choice can depend on it.
+    fn many_nodes(statement: impl Fn(usize) -> String) -> String {
+        (0..32).map(statement).collect()
+    }
+
+    // `sparq-server` writes the statistics of characteristic sets with void:property and
+    // void:triples as well. They count the triples of some subjects only.
+    #[test]
+    fn statistics_of_characteristic_sets_are_no_property_partitions() {
+        let d = parse_short(&many_nodes(|i| {
+            format!(
+                "ex:data void:propertyPartition _:p{i}
+                 _:p{i} void:property ex:p{i}
+                 _:p{i} void:triples 20
+                 _:p{i} void:distinctSubjects 10
+                 _:p{i} void:distinctObjects 5
+                 _:set a scs:CharacteristicSet
+                 _:set scs:subjects 3
+                 _:set scs:predicateStat _:stat{i}
+                 _:stat{i} void:property ex:p{i}
+                 _:stat{i} void:triples 4
+                 "
+            )
+        }));
+        for i in 0..32 {
+            assert_eq!(counts(&d, &format!("http://ex/p{i}")), Some((20, 10, 5)));
+        }
+        assert_eq!(d.char_sets()[0].predicates.len(), 32);
+    }
+
+    // Many publishers count the properties of each class too.
+    #[test]
+    fn a_partition_of_the_dataset_counts_before_one_of_a_class_or_subset() {
+        let d = parse_short(&many_nodes(|i| {
+            format!(
+                "ex:data void:propertyPartition ex:own{i}
+                 ex:own{i} void:property ex:p{i}
+                 ex:own{i} void:triples 20
+                 ex:data void:classPartition ex:class{i}
+                 ex:class{i} void:class ex:C{i}
+                 ex:class{i} void:entities 7
+                 ex:class{i} void:propertyPartition ex:inner{i}
+                 ex:inner{i} void:property ex:p{i}
+                 ex:inner{i} void:triples 90
+                 ex:inner{i} void:classPartition ex:objects{i}
+                 ex:objects{i} void:class ex:C{i}
+                 ex:objects{i} void:entities 80
+                 ex:data void:subset ex:part
+                 ex:part void:propertyPartition ex:sub{i}
+                 ex:sub{i} void:property ex:p{i}
+                 ex:sub{i} void:triples 95
+                 "
+            )
+        }));
+        for i in 0..32 {
+            assert_eq!(counts(&d, &format!("http://ex/p{i}")), Some((20, 0, 0)));
+            assert_eq!(d.class(&format!("http://ex/C{i}")).unwrap().entities, 7);
+        }
+    }
+
+    // What only a part mentions is there all the same.
+    #[test]
+    fn a_part_counts_where_the_dataset_has_no_own_partition() {
+        let d = parse_short(
+            "ex:data void:propertyPartition _:own
+             _:own void:property ex:p
+             _:own void:triples 20
+             ex:data void:classPartition _:class
+             _:class void:class ex:C
+             _:class void:propertyPartition _:first
+             _:first void:property ex:q
+             _:first void:triples 4
+             _:first void:classPartition _:objects
+             _:objects void:class ex:D
+             _:objects void:entities 3
+             ex:data void:classPartition _:other
+             _:other void:class ex:E
+             _:other void:propertyPartition _:second
+             _:second void:property ex:q
+             _:second void:triples 6
+             ",
+        );
+        assert_eq!(counts(&d, "http://ex/p"), Some((20, 0, 0)));
+        assert_eq!(counts(&d, "http://ex/q"), Some((6, 0, 0)));
+        assert_eq!(d.class("http://ex/D").unwrap().entities, 3);
+    }
+
+    // The partitions of some classes, of a subset or of a characteristic set don't list all
+    // that the dataset holds.
+    #[test]
+    fn parts_alone_leave_the_properties_and_classes_unknown() {
+        for (link, class) in [
+            (
+                "ex:data void:classPartition _:part\n_:part void:class ex:C\n",
+                1,
+            ),
+            ("ex:data void:subset _:part\n", 0),
+        ] {
+            let d = parse_short(&format!(
+                "{link}
+                 _:part void:propertyPartition _:p
+                 _:p void:property ex:p
+                 _:p void:triples 4
+                 _:part void:classPartition _:c
+                 _:c void:class ex:D
+                 "
+            ));
+            assert_eq!(d.predicates().count(), 0, "{link}");
+            assert_eq!(d.classes().count(), 2 * class, "{link}");
+        }
+        let d = parse_short(
+            "_:set a scs:CharacteristicSet
+             _:set scs:subjects 3
+             _:set scs:predicateStat _:stat
+             _:stat void:property ex:p
+             ",
+        );
+        assert_eq!(d.predicates().count(), 0);
+        assert_eq!(d.char_sets()[0].predicates, ["http://ex/p"]);
+    }
+
+    #[test]
+    fn partitions_and_characteristic_sets_may_have_iris() {
+        let d = parse_short(
+            "ex:data void:triples 30
+             ex:data void:propertyPartition ex:part1
+             ex:part1 void:property ex:p
+             ex:part1 void:triples 20
+             ex:data void:classPartition ex:part2
+             ex:part2 void:class ex:C
+             ex:part2 void:triples 99
+             ex:part2 void:entities 7
+             ex:set a scs:CharacteristicSet
+             ex:set scs:subjects 7
+             ex:set scs:predicateStat ex:stat
+             ex:stat void:property ex:p
+             ex:stat void:triples 98
+             ",
+        );
+        assert_eq!(counts(&d, "http://ex/p"), Some((20, 0, 0)));
+        assert_eq!(d.class("http://ex/C").unwrap().entities, 7);
+        assert_eq!(d.char_sets()[0].predicates, ["http://ex/p"]);
+        assert_eq!(d.total_triples, 30, "not the triples of a partition");
+    }
+
+    #[test]
+    fn the_dataset_may_be_a_blank_node() {
+        let typed = parse_short("_:d a void:Dataset\n_:d void:triples 30");
+        assert_eq!(typed.total_triples, 30);
+        let linked = parse_short(
+            "_:d void:triples 30
+             _:d void:propertyPartition _:p
+             _:p void:property ex:p
+             _:p void:triples 40
+             ",
+        );
+        assert_eq!(linked.total_triples, 30);
+        assert_eq!(counts(&linked, "http://ex/p"), Some((40, 0, 0)));
+        let unknown = parse_short("_:x void:triples 30\n_:y a ex:Thing\n_:y void:triples 40");
+        assert_eq!(unknown.total_triples, 0);
+    }
 
     // ---- A malformed N-Triples descriptor is a clean Err (not a panic / partial parse).
     #[test]

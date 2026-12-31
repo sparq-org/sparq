@@ -25,8 +25,10 @@
 //! characteristic sets — Neumann & Moerkotte's `Σ_{C⊇Q} count(C)·Π avg_mult` — which
 //! captures the predicate *correlation* a per-predicate-independence product loses
 //! (CS estimates are taken on the source contributing the star; a multi-source star
-//! sums per source). Non-star joins fall back to an independence estimate scaled by the
-//! joined predicate's selectivity.
+//! sums per source). They say how much one more arm changes the size of the star, and
+//! the rows joined so far change by that factor: fixed values and other patterns may
+//! have left only a few of the star's subjects. A non-star join divides by the number of
+//! distinct values of the join variable in the joined pattern.
 //!
 //! ## Bind vs hash (the per-join algorithm decision)
 //!
@@ -68,7 +70,7 @@
 
 use crate::descriptor::SourceDescriptor;
 use crate::pattern::{Bgp, Term, Var};
-use crate::selection::PatternSources;
+use crate::selection::{object_share, PatternSources};
 
 /// The join algorithm chosen for a binary join node.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -165,7 +167,7 @@ pub struct PlanOptions {
     /// front is the latency/memory risk, so the streaming operator is preferred. Set to
     /// `f64::INFINITY` to always use plain hash. Default `100_000` rows.
     pub stream_threshold: f64,
-    /// sq-jsuzr (survey C2). Opt-in: use the candidate's per-predicate
+    /// sq-jsuzr (survey C2). Use the candidate's per-predicate
     /// **distinct-subject / distinct-object** statistics (already carried by every
     /// [`crate::SourceDescriptor`]) for the join-key ndv in the **non-star** join estimate,
     /// instead of the coarse `max(|L|, |R|)` leaf-cardinality approximation. When `true` and
@@ -177,9 +179,8 @@ pub struct PlanOptions {
     /// This is a **cost-estimate-only** knob: it changes the planner's cardinality estimate
     /// (and thus its join order / bind-vs-hash decision), but the planned join's *result
     /// multiset is unchanged* — BGP join is commutative/associative, so any order over the
-    /// same patterns yields the same answers. Default `false` (preserves the prior estimate
-    /// exactly, for A/B comparison). Star joins still use the characteristic-set estimate
-    /// regardless of this flag.
+    /// same patterns yields the same answers. Default `true`. Star joins use the
+    /// characteristic-set estimate regardless of this flag.
     pub use_predicate_selectivity: bool,
 }
 
@@ -188,7 +189,7 @@ impl Default for PlanOptions {
         PlanOptions {
             request_cost: 1.0,
             stream_threshold: 100_000.0,
-            use_predicate_selectivity: false,
+            use_predicate_selectivity: true,
         }
     }
 }
@@ -335,12 +336,11 @@ fn cost_join(
     let out = if connected {
         // Try a characteristic-set star estimate first (captures predicate correlation
         // when `cand` extends a star already joined on its subject variable).
-        star_estimate(bgp, joined, cand, descriptors, selection).unwrap_or_else(|| {
-            // sq-jsuzr (survey C2): for the non-star fallback, optionally fold the
-            // candidate's per-predicate distinct-subject/-object stats into the join-key ndv
-            // (a tighter estimate than `max(|L|, |R|)`); fall back to max-leaf when the stat
-            // is absent. Gated by the opt-in `use_predicate_selectivity` knob so the default
-            // path is byte-identical for A/B.
+        star_estimate(bgp, cur_card, joined, cand, descriptors, selection).unwrap_or_else(|| {
+            // sq-jsuzr (survey C2): for the non-star fallback, fold the candidate's
+            // per-predicate distinct-subject/-object stats into the join-key ndv (a tighter
+            // estimate than `max(|L|, |R|)`), unless `use_predicate_selectivity` is off;
+            // fall back to max-leaf when the stat is absent.
             opts.use_predicate_selectivity
                 .then(|| {
                     predicate_selectivity_estimate(
@@ -375,10 +375,12 @@ fn cost_join(
 }
 
 /// Characteristic-set star estimate for joining `cand` onto the star already joined on
-/// `cand`'s subject variable. Returns `None` when `cand` is not a star arm (subject not
+/// `cand`'s subject variable: the rows so far, times the factor by which the star grows or
+/// shrinks with the new arm. Returns `None` when `cand` is not a star arm (subject not
 /// a variable, predicate not bound, or no covering characteristic set on any source).
 fn star_estimate(
     bgp: &Bgp,
+    cur_card: f64,
     joined: &[usize],
     cand: usize,
     descriptors: &[SourceDescriptor],
@@ -389,11 +391,13 @@ fn star_estimate(
     let cand_pred = tp.predicate_iri()?.to_string();
 
     // The predicates already joined on this subject variable (the star Q).
+    let mut arms: Vec<usize> = Vec::new();
     let mut q: Vec<String> = Vec::new();
     for &j in joined {
         let jtp = &bgp.patterns[j];
         if star_subject_var(jtp) == Some(sv) {
             if let Some(p) = jtp.predicate_iri() {
+                arms.push(j);
                 if !q.contains(&p.to_string()) {
                     q.push(p.to_string());
                 }
@@ -408,21 +412,47 @@ fn star_estimate(
     let pos = q_new.binary_search(&cand_pred).unwrap_err();
     q_new.insert(pos, cand_pred);
 
-    // Sum the CS estimate over the sources retained for `cand` (a multi-source star is a
-    // union). card(Q∪{p}) is the joined output; we report it directly (it already
-    // conditions on the whole star).
-    let mut total = 0.0f64;
+    // A fixed object, or a variable that already has a value, keeps only the triples with
+    // that object.
+    let object_known = tp.object.is_bound()
+        || tp
+            .object
+            .as_var()
+            .is_some_and(|v| joined.iter().any(|&j| bgp.patterns[j].vars().contains(&v)));
+
+    // Sum both CS estimates over the sources (a multi-source star is a union): card(Q) over
+    // those that answer the whole star so far, card(Q∪{p}) over those that `cand` is asked
+    // at too.
+    let asked = |pattern: usize, source: usize| {
+        let candidates = &selection[pattern].candidates;
+        candidates.iter().any(|c| c.source == source)
+    };
+    let mut before = 0.0f64;
+    let mut after = 0.0f64;
     let mut covered = false;
-    for c in &selection[cand].candidates {
-        let src = &descriptors[c.source];
-        let card_q = src.star_cardinality(&q);
-        if card_q <= 0.0 {
+    for (i, src) in descriptors.iter().enumerate() {
+        if !arms.iter().all(|&arm| asked(arm, i)) {
             continue;
         }
-        covered = true;
-        total += src.star_cardinality(&q_new);
+        let star = src.star_cardinality(&q);
+        before += if src.char_sets().is_empty() {
+            // Says nothing about stars: about the rows of its rarest property.
+            let rows = q.iter().filter_map(|p| src.predicate(p)).map(|p| p.triples);
+            rows.min().unwrap_or(0) as f64
+        } else {
+            star
+        };
+        if star > 0.0 && asked(cand, i) {
+            covered = true;
+            let share = if object_known {
+                object_share(tp, src)
+            } else {
+                1.0
+            };
+            after += src.star_cardinality(&q_new) * share;
+        }
     }
-    covered.then_some(total)
+    covered.then(|| cur_card.max(1.0) * after / before)
 }
 
 /// The subject variable of a star arm `?s <p> ?o`/`?s <p> lit` — a variable subject with
@@ -509,9 +539,11 @@ fn predicate_selectivity_estimate(
         }
     }
 
-    // Sum the join key's distinct count over `cand`'s retained sources (a union). When the join
+    // Sum the join key's distinct count over `cand`'s retained sources (a union). When ONE join
     // variable is in BOTH positions (`?s p ?s` joined on `?s`) prefer the smaller of the two
-    // distinct counts — the tighter, recall-safe ndv. 0 means "stat unavailable" ⇒ None.
+    // distinct counts — the tighter, recall-safe ndv. Two join variables (`?s p ?o` joined on
+    // both) are a key of two parts, and one known count still helps. 0 means "stat
+    // unavailable" ⇒ None.
     let mut ndv_subjects = 0u64;
     let mut ndv_objects = 0u64;
     for c in &selection[cand].candidates {
@@ -521,7 +553,9 @@ fn predicate_selectivity_estimate(
         }
     }
     let ndv = match (shares_subject, shares_object) {
-        (true, true) => ndv_subjects.min(ndv_objects),
+        (true, true) if tp.subject == tp.object => ndv_subjects.min(ndv_objects),
+        (true, true) if ndv_subjects == 0 && ndv_objects == 0 => 0,
+        (true, true) => ndv_subjects.max(1).saturating_mul(ndv_objects.max(1)),
         (true, false) => ndv_subjects,
         (false, true) => ndv_objects,
         (false, false) => return None, // join key not in a known position ⇒ max-leaf fallback.
@@ -874,6 +908,195 @@ mod tests {
         );
     }
 
+    // ---- What a star arm does to the rows joined so far.
+
+    const TYPE: &str = "http://www.w3.org/1999/02/22-rdf-syntax-ns#type";
+
+    /// A source whose subjects all have the same properties: `subjects` of them, and for each
+    /// property its values per subject and its distinct objects.
+    fn uniform(subjects: u64, props: &[(&str, u64, u64)]) -> SourceDescriptor {
+        let mut builder = SourceDescriptor::builder(SourceId::new("S")).total_triples(100_000);
+        for &(p, per_subject, objects) in props {
+            builder = builder.predicate(pred(p, subjects * per_subject, subjects, objects));
+        }
+        let mut props = props.to_vec();
+        props.sort();
+        builder
+            .char_set(CharSet {
+                predicates: props.iter().map(|p| p.0.to_string()).collect(),
+                subjects,
+                avg_multiplicity: props.iter().map(|p| p.1 as f64).collect(),
+            })
+            .build()
+    }
+
+    /// The join order and the estimated size of the whole result.
+    fn planned(patterns: Vec<TriplePattern>, srcs: &[SourceDescriptor]) -> (Vec<usize>, f64) {
+        let bgp = Bgp::new(patterns);
+        let sel = select_sources(&bgp, srcs);
+        let tree = plan_bgp(&bgp, &sel, srcs, &PlanOptions::default()).unwrap();
+        (tree.join_order(), tree.root.cardinality())
+    }
+
+    fn arm(p: &str, o: Term) -> TriplePattern {
+        TriplePattern::new(var("s"), iri(p), o)
+    }
+
+    #[test]
+    fn a_star_arm_multiplies_the_rows_that_are_left() {
+        // :a "1" keeps 100 / 20 = 5 subjects, and each has 2 values of :b. The whole star has
+        // 200 rows.
+        let src = uniform(100, &[("http://ex/a", 1, 20), ("http://ex/b", 2, 100)]);
+        let one = Term::Literal("\"1\"".into());
+        let star = vec![arm("http://ex/b", var("y")), arm("http://ex/a", one)];
+        assert_eq!(planned(star, &[src]), (vec![1, 0], 10.0));
+    }
+
+    #[test]
+    fn a_star_arm_with_a_known_object_keeps_its_share() {
+        let srcs = [uniform(
+            100,
+            &[("http://ex/a", 1, 100), ("http://ex/b", 10, 5)],
+        )];
+        // 100 rows of :a, 10 values of :b each, a fifth of them "1".
+        let one = Term::Literal("\"1\"".into());
+        let fixed = vec![arm("http://ex/a", var("x")), arm("http://ex/b", one)];
+        assert_eq!(planned(fixed, &srcs), (vec![0, 1], 200.0));
+        // The same if the object is a variable that has a value already.
+        let shared = vec![arm("http://ex/a", var("x")), arm("http://ex/b", var("x"))];
+        assert_eq!(planned(shared, &srcs), (vec![0, 1], 200.0));
+        let open = vec![arm("http://ex/a", var("x")), arm("http://ex/b", var("y"))];
+        assert_eq!(planned(open, &srcs), (vec![0, 1], 1000.0));
+    }
+
+    #[test]
+    fn a_star_arm_drops_the_rows_of_sources_without_it() {
+        // 1000 subjects with :a only, 10 with :a and :b.
+        let srcs = [
+            uniform(1000, &[("http://ex/a", 1, 1000)]),
+            uniform(10, &[("http://ex/a", 1, 10), ("http://ex/b", 200, 1)]),
+        ];
+        let star = vec![arm("http://ex/a", var("x")), arm("http://ex/b", var("y"))];
+        assert_eq!(planned(star, &srcs), (vec![0, 1], 2000.0));
+    }
+
+    #[test]
+    fn rows_of_a_source_without_characteristic_sets_count_too() {
+        // 30 of the 40 rows come from a source that has no :c and doesn't describe its stars.
+        let plain = SourceDescriptor::builder(SourceId::new("P"))
+            .total_triples(100_000)
+            .predicate(pred("http://ex/a", 30, 30, 30))
+            .predicate(pred("http://ex/b", 90, 45, 90))
+            .build();
+        let full = uniform(
+            10,
+            &[
+                ("http://ex/a", 1, 10),
+                ("http://ex/b", 9, 90),
+                ("http://ex/c", 200, 1),
+            ],
+        );
+        let a = || arm("http://ex/a", var("x"));
+        let two = vec![a(), arm("http://ex/c", var("z"))];
+        assert_eq!(
+            planned(two, &[plain.clone(), full.clone()]),
+            (vec![0, 1], 2000.0)
+        );
+        // Of two properties the rarer one counts: 40 rows of :a, then 180 of :b.
+        let three = vec![
+            a(),
+            arm("http://ex/b", var("y")),
+            arm("http://ex/c", var("z")),
+        ];
+        let (order, rows) = planned(three, &[plain, full]);
+        assert_eq!(order, [0, 1, 2]);
+        let b = 40.0 * 90.0 / 40.0;
+        assert_eq!(rows, b * 18_000.0 / (30.0 + 90.0));
+    }
+
+    #[test]
+    fn a_star_arm_counts_only_sources_that_were_asked() {
+        // The second source has no :Shop, so the 30 rows all come from the first.
+        let class = |src: &SourceDescriptor, class: &str, entities| {
+            SourceDescriptor::builder(SourceId::new("S"))
+                .total_triples(src.total_triples)
+                .predicate(src.predicate(TYPE).unwrap().clone())
+                .class(crate::descriptor::ClassPartition {
+                    class: class.into(),
+                    entities,
+                })
+        };
+        let shops = uniform(30, &[(TYPE, 1, 1), ("http://ex/b", 2, 60)]);
+        let items = uniform(400, &[(TYPE, 1, 1)]);
+        let srcs = [
+            class(&shops, "http://ex/Shop", 30)
+                .predicate(shops.predicate("http://ex/b").unwrap().clone())
+                .char_set(shops.char_sets()[0].clone())
+                .build(),
+            class(&items, "http://ex/Item", 400)
+                .char_set(items.char_sets()[0].clone())
+                .build(),
+        ];
+        let star = vec![
+            arm(TYPE, iri("http://ex/Shop")),
+            arm("http://ex/b", var("y")),
+        ];
+        assert_eq!(planned(star, &srcs), (vec![0, 1], 60.0));
+    }
+
+    #[test]
+    fn a_star_over_two_sources_uses_the_distinct_counts() {
+        // No source has both properties, so no characteristic set says how they combine:
+        // 20 rows, and 300 / 100 values of :b for each subject.
+        let srcs = [
+            uniform(20, &[("http://ex/a", 1, 20)]),
+            uniform(100, &[("http://ex/b", 3, 300)]),
+        ];
+        let star = vec![arm("http://ex/a", var("x")), arm("http://ex/b", var("y"))];
+        assert_eq!(planned(star, &srcs), (vec![0, 1], 60.0));
+    }
+
+    #[test]
+    fn a_join_on_two_variables_divides_by_both_counts() {
+        let pair = || {
+            vec![
+                TriplePattern::new(var("x"), iri("http://ex/a"), var("y")),
+                TriplePattern::new(var("y"), iri("http://ex/b"), var("x")),
+            ]
+        };
+        let src = |subjects, objects| {
+            SourceDescriptor::builder(SourceId::new("S"))
+                .total_triples(100_000)
+                .predicate(pred("http://ex/a", 100, 100, 100))
+                .predicate(pred("http://ex/b", 200, subjects, objects))
+                .build()
+        };
+        assert_eq!(
+            planned(pair(), &[src(20, 50)]).1,
+            100.0 * 200.0 / (20.0 * 50.0)
+        );
+        // One of the two counts is enough.
+        assert_eq!(planned(pair(), &[src(20, 0)]).1, 100.0 * 200.0 / 20.0);
+        assert_eq!(planned(pair(), &[src(0, 50)]).1, 100.0 * 200.0 / 50.0);
+        // Without any, the larger pattern counts: 100 * 200 / 200.
+        assert_eq!(planned(pair(), &[src(0, 0)]).1, 100.0);
+    }
+
+    #[test]
+    fn a_variable_in_both_positions_is_one_join_key() {
+        // ?x :a ?y, then ?x :b ?x with 20 subjects and 50 objects: 10 * 200 / 20.
+        let src = SourceDescriptor::builder(SourceId::new("S"))
+            .total_triples(100_000)
+            .predicate(pred("http://ex/a", 10, 10, 10))
+            .predicate(pred("http://ex/b", 200, 20, 50))
+            .build();
+        let looped = vec![
+            TriplePattern::new(var("x"), iri("http://ex/a"), var("y")),
+            TriplePattern::new(var("x"), iri("http://ex/b"), var("x")),
+        ];
+        assert_eq!(planned(looped, &[src]).1, 100.0);
+    }
+
     // ---- A multi-source star sums the characteristic-set estimate over the sources retained
     //      for the joining arm (a multi-source star is a UNION): two sources each with the
     //      same covering CS contribute additively.
@@ -1183,7 +1406,7 @@ mod tests {
     //      is exactly the independence (max-leaf) value whether the field is left at its default
     //      or set explicitly to `false`. This is the A/B baseline the knob must preserve.
     #[test]
-    fn predicate_selectivity_off_is_unchanged_independence_estimate() {
+    fn predicate_selectivity_is_on_unless_turned_off() {
         // Chain ?s :p ?o . ?o :q ?z (join on ?o). Seed :p (20, smaller); cand :q (200).
         let bgp = Bgp::new(vec![
             TriplePattern::new(var("s"), iri("http://ex/p"), var("o")),
@@ -1196,23 +1419,20 @@ mod tests {
             .build();
         let srcs = [src];
         let sel = select_sources(&bgp, &srcs);
+        let card = |opts: &PlanOptions| {
+            plan_bgp(&bgp, &sel, &srcs, opts)
+                .unwrap()
+                .root
+                .cardinality()
+        };
         // Independence: l=20 (:p), r=200 (:q), ndv=max(20,200)=200 ⇒ out = 20*200/200 = 20.
-        let default_tree = plan_bgp(&bgp, &sel, &srcs, &PlanOptions::default()).unwrap();
-        assert_eq!(default_tree.root.cardinality(), 20.0);
-        // Explicit `false` matches the default exactly (and equals the whole tree, not just card).
-        let explicit_off = plan_bgp(
-            &bgp,
-            &sel,
-            &srcs,
-            &PlanOptions {
-                use_predicate_selectivity: false,
-                ..PlanOptions::default()
-            },
-        )
-        .unwrap();
-        assert_eq!(explicit_off.root.cardinality(), 20.0);
-        assert_eq!(explicit_off.join_order(), default_tree.join_order());
-        assert_eq!(explicit_off.total_cost, default_tree.total_cost);
+        let off = PlanOptions {
+            use_predicate_selectivity: false,
+            ..PlanOptions::default()
+        };
+        assert_eq!(card(&off), 20.0);
+        // By default the 10 subjects of :q count: out = 20*200/10 = 400.
+        assert_eq!(card(&PlanOptions::default()), 400.0);
     }
 
     // ---- The ON path reads the candidate's per-predicate distinct-SUBJECT count for the join-key

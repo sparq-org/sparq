@@ -51,6 +51,10 @@ let src = SourceDescriptor::builder(SourceId::new("https://a.example/sparql"))
 let parsed = SourceDescriptor::from_void_nt(SourceId::new("https://b.example/sparql"), nt)?;
 ```
 
+`from_void_nt` takes the counts from the dataset's own partitions. Partitions of a class, of a
+`void:subset` or of a characteristic set count a part of the triples; they are read only for a
+property or class that the dataset's own partitions leave out. Nodes may be blank or have IRIs.
+
 Read the partitions back with `predicate(iri)` / `class(iri)`, or all of them with `predicates()` /
 `classes()`, which iterate in no particular order.
 
@@ -99,10 +103,11 @@ let selection = select_sources(&bgp, &sources);
 
 **Recall-safety invariant:** a source is pruned for a pattern *only when the descriptor
 proves it holds no matching triple*. A missing predicate partition prunes a bound
-predicate, except `rdf:type` when the source declares any class partition.
+predicate, except `rdf:type` when the source declares any class partition. A source
+without any predicate partition is kept: its properties are unknown.
 A declared class section excludes absent classes. An absent subject or object authority
 prunes *only* when the authority set is complete. On any uncertainty — open predicate, incomplete authority set, absent
-class section — the source is **kept**. The cardinality estimate never prunes (a source
+property or class section — the source is **kept**. The cardinality estimate never prunes (a source
 with a tiny or zero estimate is still retained). This is HiBISCuS's design goal: maximise
 pruning subject to never losing a result.
 
@@ -161,27 +166,27 @@ the right unselective). The decision flips as the left intermediate grows past t
 where per-row requests overtake a full scan; tune the round-trip penalty with
 `PlanOptions::request_cost`. Star arms (`?s p₁ ?a . ?s p₂ ?b`) use characteristic-set
 cardinality (`Σ_{C⊇Q} count(C)·Π avg_mult`) for intermediate sizes, capturing the
-predicate correlation an independence product loses.
+predicate correlation an independence product loses. The rows joined so far change by the
+factor by which the star changes, so an arm after `?s :status "open"` starts from the few open
+subjects and not from the whole star. An arm with a fixed object, or with an object variable
+that has a value already, keeps `1 / distinct_objects` of its rows, and `?s a :C` as many as
+the source counts instances of `:C`.
 
-### Predicate-selectivity-aware non-star cardinality (opt-in, `use_predicate_selectivity`, sq-jsuzr)
+### Predicate-selectivity-aware non-star cardinality (`use_predicate_selectivity`, sq-jsuzr)
 
-By default a connected **non-star** join (e.g. a chain `?s :p ?o . ?o :q ?z`) falls back to a
-coarse independence estimate `out = |L|·|R| / max(|L|, |R|)` that approximates the join-key
-distinct-value count by the larger leaf cardinality. Setting
-`PlanOptions::use_predicate_selectivity = true` instead folds the candidate's *actual*
-per-predicate distinct counts — `distinct_subjects` when the join variable sits in the
-candidate's subject position, `distinct_objects` when in its object position, summed (union)
-over the candidate's retained sources — into the ndv, giving a skew-aware estimate
-`out = |L|·|R| / Σ distinct(join-key)`. These are the same VoID stats every `SourceDescriptor`
+A connected **non-star** join (e.g. a chain `?s :p ?o . ?o :q ?z`), and a star that no
+characteristic set covers, use the candidate's *actual* per-predicate distinct counts —
+`distinct_subjects` when the join variable sits in the candidate's subject position,
+`distinct_objects` when in its object position, summed (union) over the candidate's retained
+sources — as the ndv, giving a skew-aware estimate `out = |L|·|R| / Σ distinct(join-key)`. A
+join on two variables divides by both counts. These are the same VoID stats every `SourceDescriptor`
 already carries. When the relevant distinct count is absent (VoID leaves it 0 when unknown), or
-the join key is in neither position, it falls back to the identical max-leaf estimate, so it
-never fabricates an ndv. **Cost-estimate-only**: this changes the planner's cardinality (hence
+the join key is in neither position, it falls back to the coarse `out = |L|·|R| / max(|L|, |R|)`
+over the leaf cardinalities, so it never fabricates an ndv. **Cost-estimate-only**: this changes the planner's cardinality (hence
 its join order and bind-vs-hash choice), but never the *result multiset* — BGP join is
 commutative/associative, so any order over the same patterns answers identically. The flag is
-**OFF by default** so the prior estimate is preserved byte-for-byte for A/B comparison; star
-arms keep using the characteristic-set estimate regardless. Whether the tighter estimate yields
-faster plans is a measurable hypothesis to confirm on the canonical perf host (sq-0g6g), not a
-claim made here.
+**ON by default**; `false` uses the coarse estimate everywhere, for comparison. Star arms keep
+using the characteristic-set estimate regardless.
 
 ## Non-blocking streaming join + spill (`StreamJoin`, sq-vf7q)
 

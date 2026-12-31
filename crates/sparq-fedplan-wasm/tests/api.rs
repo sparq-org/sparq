@@ -223,7 +223,7 @@ fn every_descriptor_field_and_option_reaches_the_planner() {
             ["?y", format!("<{NAME}>"), "?z"],
             ["?y", "?p", "?o"],
         ],
-        "options": {"requestCost": 0.5, "streamThreshold": 20, "usePredicateSelectivity": true},
+        "options": {"requestCost": 0.5, "streamThreshold": 20, "usePredicateSelectivity": false},
     });
     let a = SourceDescriptor::builder(SourceId::new("https://a.example/sparql"))
         .total_triples(700)
@@ -261,7 +261,7 @@ fn every_descriptor_field_and_option_reaches_the_planner() {
     let options = PlanOptions {
         request_cost: 0.5,
         stream_threshold: 20.0,
-        use_predicate_selectivity: true,
+        use_predicate_selectivity: false,
     };
     let got = explain(&request).unwrap();
     assert_same(&got, &direct(&bgp, &[a, b], &options), "full request");

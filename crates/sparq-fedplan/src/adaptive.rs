@@ -1607,6 +1607,49 @@ mod tests {
     // sq-b51o — per-source latency folded into the adaptive cost model.
     // ============================================================================
 
+    /// The coarse estimate for a join of patterns without a common characteristic set. The
+    /// fixtures that use it have one row per subject in every arm, so with the distinct
+    /// counts every order costs the same and there is nothing to switch to.
+    fn max_leaf() -> PlanOptions {
+        PlanOptions {
+            use_predicate_selectivity: false,
+            ..PlanOptions::default()
+        }
+    }
+
+    // With the default estimate a slow source is deferred too, if the arm that overtakes it
+    // leaves fewer rows to ask it about: 10 rows, of which :b "1" keeps one and :c "1" two.
+    #[test]
+    fn latency_defers_a_slow_source_behind_a_selective_arm() {
+        let one = || crate::pattern::Term::Literal("\"1\"".to_string());
+        let bgp = Bgp::new(vec![
+            TriplePattern::new(v("s"), iri("http://ex/a"), v("x")),
+            TriplePattern::new(v("s"), iri("http://ex/b"), one()),
+            TriplePattern::new(v("s"), iri("http://ex/c"), one()),
+        ]);
+        let (_, mut srcs) = three_source_star();
+        for (i, (p, objects)) in [("http://ex/b", 10), ("http://ex/c", 5)]
+            .into_iter()
+            .enumerate()
+        {
+            srcs[i + 1] = SourceDescriptor::builder(SourceId::new(p))
+                .total_triples(100_000)
+                .predicate(pred(p, 1000, 1000, objects))
+                .build();
+        }
+        let sel = select_sources(&bgp, &srcs);
+        let opts = PlanOptions::default();
+        let plan = plan_bgp(&bgp, &sel, &srcs, &opts).unwrap();
+        assert_eq!(plan.join_order(), [0, 1, 2]);
+        let mut exec =
+            AdaptiveExecutor::new(&bgp, &srcs, &sel, &plan, opts, ReplanPolicy::default());
+        exec.advance().unwrap();
+        let mut stats = RuntimeStats::new();
+        stats.record_source_latency(1, 1000.0);
+        assert_eq!(exec.maybe_replan(&stats), ReplanOutcome::Switched);
+        assert_eq!(exec.remaining_order(), [2, 1]);
+    }
+
     // A 3-arm star on ?s where each arm's predicate is served by a DIFFERENT source, so a
     // per-source latency observation maps cleanly onto a per-pattern (per-arm) cost weight.
     //   pattern 0: ?s :a ?x  (source 0)
@@ -1642,7 +1685,7 @@ mod tests {
     fn latency_defers_slow_source() {
         let (bgp, srcs) = three_source_star();
         let sel = select_sources(&bgp, &srcs);
-        let plan = plan_bgp(&bgp, &sel, &srcs, &PlanOptions::default()).unwrap();
+        let plan = plan_bgp(&bgp, &sel, &srcs, &max_leaf()).unwrap();
 
         // Baseline (no latency observed): suffix after the :a seed is [:b, :c] by card.
         let mut exec = AdaptiveExecutor::new(
@@ -1650,7 +1693,7 @@ mod tests {
             &srcs,
             &sel,
             &plan,
-            PlanOptions::default(),
+            max_leaf(),
             ReplanPolicy::default(),
         );
         assert_eq!(exec.advance().unwrap(), 0, ":a is the seed");
@@ -1708,7 +1751,7 @@ mod tests {
             ],
         ];
         let sel = select_sources(&bgp, &srcs);
-        let plan = plan_bgp(&bgp, &sel, &srcs, &PlanOptions::default()).unwrap();
+        let plan = plan_bgp(&bgp, &sel, &srcs, &max_leaf()).unwrap();
         let static_order = plan.join_order();
         let static_result = evaluate(&bgp, &solutions, &static_order);
 
@@ -1717,7 +1760,7 @@ mod tests {
             &srcs,
             &sel,
             &plan,
-            PlanOptions::default(),
+            max_leaf(),
             ReplanPolicy::default(),
         );
         let _seed = exec.advance().unwrap();
@@ -2041,7 +2084,7 @@ mod tests {
             2,
             "fixture: :b must be retained on both B1 and B2"
         );
-        let plan = plan_bgp(&bgp, &sel, &srcs, &PlanOptions::default()).unwrap();
+        let plan = plan_bgp(&bgp, &sel, &srcs, &max_leaf()).unwrap();
 
         let run = |aggregation: LatencyAggregation| {
             let policy = ReplanPolicy {
@@ -2051,8 +2094,7 @@ mod tests {
                 improvement_margin: 0.17,
                 ..ReplanPolicy::default()
             };
-            let mut exec =
-                AdaptiveExecutor::new(&bgp, &srcs, &sel, &plan, PlanOptions::default(), policy);
+            let mut exec = AdaptiveExecutor::new(&bgp, &srcs, &sel, &plan, max_leaf(), policy);
             assert_eq!(exec.advance().unwrap(), 0, ":a is the seed");
             assert_eq!(exec.remaining_order(), &[1, 2], "static suffix is [:b, :c]");
             let mut stats = RuntimeStats::new();
@@ -2177,13 +2219,13 @@ mod tests {
     fn sustained_latency_shift_does_trigger_replan() {
         let (bgp, srcs) = three_source_star();
         let sel = select_sources(&bgp, &srcs);
-        let plan = plan_bgp(&bgp, &sel, &srcs, &PlanOptions::default()).unwrap();
+        let plan = plan_bgp(&bgp, &sel, &srcs, &max_leaf()).unwrap();
         let mut exec = AdaptiveExecutor::new(
             &bgp,
             &srcs,
             &sel,
             &plan,
-            PlanOptions::default(),
+            max_leaf(),
             ReplanPolicy::default(),
         );
         let _ = exec.advance(); // execute :a seed.
@@ -2238,7 +2280,7 @@ mod tests {
             ],
         ];
         let sel = select_sources(&bgp, &srcs);
-        let plan = plan_bgp(&bgp, &sel, &srcs, &PlanOptions::default()).unwrap();
+        let plan = plan_bgp(&bgp, &sel, &srcs, &max_leaf()).unwrap();
         let static_order = plan.join_order();
         let static_result = evaluate(&bgp, &solutions, &static_order);
 
@@ -2247,7 +2289,7 @@ mod tests {
             &srcs,
             &sel,
             &plan,
-            PlanOptions::default(),
+            max_leaf(),
             ReplanPolicy::default(),
         );
         let _seed = exec.advance().unwrap();
@@ -2737,7 +2779,7 @@ mod tests {
         for &source in slow {
             stats.record_source_latency(source, 1000.0);
         }
-        let (opts, policy) = (PlanOptions::default(), ReplanPolicy::default());
+        let (opts, policy) = (max_leaf(), ReplanPolicy::default());
         plan_suffix_greedy(bgp, &[0], suffix, &sel, &srcs, &opts, &stats, &policy)
     }
 
@@ -2823,14 +2865,13 @@ mod tests {
         let bgp = star_bgp();
         let srcs = one_source_per_pattern(&bgp, &[10, 100, 200]);
         let sel = select_sources(&bgp, &srcs);
-        let plan = plan_bgp(&bgp, &sel, &srcs, &PlanOptions::default()).unwrap();
+        let plan = plan_bgp(&bgp, &sel, &srcs, &max_leaf()).unwrap();
         let policy = ReplanPolicy {
             max_replans: 1,
             improvement_margin: 0.0,
             ..ReplanPolicy::default()
         };
-        let mut exec =
-            AdaptiveExecutor::new(&bgp, &srcs, &sel, &plan, PlanOptions::default(), policy);
+        let mut exec = AdaptiveExecutor::new(&bgp, &srcs, &sel, &plan, max_leaf(), policy);
         exec.advance().unwrap();
         let mut stats = RuntimeStats::new();
         stats.record_source_latency(1, 1000.0);

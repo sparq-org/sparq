@@ -10,7 +10,8 @@
 //!
 //! 1. **Bound-predicate prune** — when the pattern's predicate is a bound IRI and the
 //!    source's property partitions omit it. Class partitions also establish coverage of
-//!    `rdf:type`.
+//!    `rdf:type`. (Only fires when the source declares *some* property partition — an absent
+//!    section means "unknown", not "no triples".)
 //! 2. **Authority prune** (subject / object positions) — when a position is a bound IRI
 //!    whose authority is *not* in the source's authority capability set, AND that set is
 //!    declared **complete** ([`SourceDescriptor::authorities_complete`]). A
@@ -29,9 +30,8 @@
 //!
 //! Equivalently: a source is dropped for a pattern only when the descriptor *proves* it
 //! holds no matching triple. Every prune rule fires only on positive evidence of
-//! non-contribution; on any uncertainty (unknown predicate set membership impossible —
-//! the predicate set is complete; incomplete authority set; absent class section) the
-//! source is **kept**. The cardinality estimate never causes a prune: a source with an
+//! non-contribution; on any uncertainty (absent property section; incomplete authority
+//! set; absent class section) the source is **kept**. The cardinality estimate never causes a prune: a source with an
 //! estimate of 0 is still retained (estimates are lossy; only capability evidence
 //! prunes). This is exactly HiBISCuS's design goal — maximise pruning subject to never
 //! losing a result. Proven by the `recall_safe_*` tests below.
@@ -155,11 +155,14 @@ fn retrieval_rank(src: &SourceDescriptor) -> (bool, u64) {
 /// contribute. **Recall-safe**: returns `true` on any uncertainty; returns `false` only
 /// on positive evidence of non-contribution.
 fn can_contribute(tp: &TriplePattern, src: &SourceDescriptor) -> bool {
-    // A class partition is direct evidence for rdf:type triples, even when the property
-    // partitions omit rdf:type. Rule 3 still removes a bound class that is not declared.
+    // Rule 1 — bound-predicate prune. Only when the source declares SOME property partition
+    // (otherwise its properties are unknown). A class partition is direct evidence for
+    // rdf:type triples, even when the property partitions omit rdf:type. Rule 3 still
+    // removes a bound class that is not declared.
     if let Some(p) = tp.predicate_iri() {
+        let declares_properties = src.predicates().next().is_some();
         let typed = p == RDF_TYPE && src.declares_any_class();
-        if !src.has_predicate(p) && !typed {
+        if declares_properties && !src.has_predicate(p) && !typed {
             return false;
         }
     }
@@ -199,7 +202,8 @@ fn can_contribute(tp: &TriplePattern, src: &SourceDescriptor) -> bool {
 /// * Bound predicate, both subject and object unbound: the predicate's `void:triples`.
 /// * Bound predicate + bound subject: `triples / distinctSubjects` (avg multiplicity) —
 ///   the expected fan-out of one subject.
-/// * Bound predicate + bound object: `triples / distinctObjects` when known, else the
+/// * Bound predicate + bound object: the number of instances for `rdf:type` with a class
+///   that the source counts, else `triples / distinctObjects` when known, else the
 ///   conservative `triples` (recall-safe over-estimate — never prunes).
 /// * Bound predicate + both bound: `triples / (distinctSubjects · distinctObjects)`,
 ///   floored at 0 (presence is uncertain; the join planner treats it as a probe).
@@ -209,30 +213,38 @@ fn estimate_cardinality(tp: &TriplePattern, src: &SourceDescriptor) -> f64 {
         return src.total_triples.max(1) as f64;
     };
     let Some(part) = src.predicate(p) else {
-        // A matching class can keep a pattern without predicate statistics.
+        // A matching class, or a source that lists no properties, can keep a pattern
+        // without predicate statistics.
         return src.total_triples.max(1) as f64;
     };
-    let triples = part.triples.max(1) as f64;
-    let s_bound = tp.subject.is_bound();
-    let o_bound = tp.object.is_bound();
-    match (s_bound, o_bound) {
-        (false, false) => triples,
-        (true, false) => {
-            // Expected objects for one subject = avg multiplicity.
-            triples / part.distinct_subjects.max(1) as f64
-        }
-        (false, true) => {
-            if part.distinct_objects > 0 {
-                triples / part.distinct_objects as f64
-            } else {
-                triples // unknown distinct-objects ⇒ conservative.
-            }
-        }
-        (true, true) => {
-            let denom = part.distinct_subjects.max(1) as f64 * part.distinct_objects.max(1) as f64;
-            (triples / denom).max(0.0)
+    let mut rows = part.triples.max(1) as f64;
+    if tp.subject.is_bound() {
+        rows /= part.distinct_subjects.max(1) as f64;
+    }
+    if tp.object.is_bound() {
+        rows *= object_share(tp, src);
+    }
+    rows
+}
+
+/// The part of a property's triples in `src` that has the object of `tp`, or any one object
+/// if that is a variable: at most 1, and 1 if the source doesn't say how many objects the
+/// property has.
+pub(crate) fn object_share(tp: &TriplePattern, src: &SourceDescriptor) -> f64 {
+    let Some(p) = tp.predicate_iri() else {
+        return 1.0;
+    };
+    let Some(part) = src.predicate(p) else {
+        return 1.0;
+    };
+    // Classes differ a lot in size, and a source counts the instances of each.
+    let class = tp.object.as_iri().filter(|_| p == RDF_TYPE);
+    if let Some(class) = class.and_then(|c| src.class(c)) {
+        if class.entities > 0 {
+            return (class.entities as f64 / part.triples.max(1) as f64).min(1.0);
         }
     }
+    1.0 / part.distinct_objects.max(1) as f64
 }
 
 #[cfg(test)]
@@ -369,6 +381,39 @@ mod tests {
     }
 
     #[test]
+    fn bound_predicate_prunes_only_when_properties_are_declared() {
+        let bgp = Bgp::new(vec![
+            TriplePattern::new(var("s"), iri("http://ex/p"), var("o")),
+            TriplePattern::new(var("s"), iri(RDF_TYPE), iri("http://ex/Person")),
+            TriplePattern::new(var("s"), iri(RDF_TYPE), iri("http://ex/Company")),
+        ]);
+        // Many published descriptions only have the number of triples: that proves nothing.
+        let total = SourceDescriptor::builder(SourceId::new("T")).total_triples(500);
+        // Classes say nothing about other properties than rdf:type.
+        let classes = SourceDescriptor::builder(SourceId::new("C"))
+            .total_triples(400)
+            .class(ClassPartition {
+                class: "http://ex/Person".into(),
+                entities: 5,
+            });
+        let other =
+            SourceDescriptor::builder(SourceId::new("O")).predicate(pred("http://ex/q", 10, 10, 5));
+        let selected = select_sources(&bgp, &[total.build(), classes.build(), other.build()]);
+        let found: Vec<Vec<(usize, f64)>> = selected
+            .iter()
+            .map(|s| {
+                let candidates = s.candidates.iter();
+                candidates
+                    .map(|c| (c.source, c.estimated_cardinality))
+                    .collect()
+            })
+            .collect();
+        assert_eq!(found[0], [(0, 500.0), (1, 400.0)]);
+        assert_eq!(found[1], [(0, 500.0), (1, 400.0)]);
+        assert_eq!(found[2], [(0, 500.0)]);
+    }
+
+    #[test]
     fn bound_class_prunes_only_when_class_section_declared() {
         // ?x rdf:type :Person — a source that declares classes but NOT :Person prunes;
         // a source with NO class section is KEPT (recall-safe: absent ≠ empty).
@@ -414,6 +459,35 @@ mod tests {
         // open predicate ⇒ total triples bound.
         let op = TriplePattern::new(var("s"), var("p"), var("o"));
         assert_eq!(estimate_cardinality(&op, &a), 1000.0);
+    }
+
+    #[test]
+    fn a_class_pattern_has_the_instances_of_that_class() {
+        let typed = |class: &str| TriplePattern::new(var("x"), iri(RDF_TYPE), iri(class));
+        let src = |entities| {
+            SourceDescriptor::builder(SourceId::new("C"))
+                .predicate(pred(RDF_TYPE, 1000, 900, 4))
+                .class(ClassPartition {
+                    class: "http://ex/Shop".into(),
+                    entities,
+                })
+                .build()
+        };
+        let shop = typed("http://ex/Shop");
+        assert_eq!(estimate_cardinality(&shop, &src(30)), 30.0);
+        // Never more than there are triples, and no count is not a count of zero.
+        assert_eq!(estimate_cardinality(&shop, &src(5000)), 1000.0);
+        assert_eq!(estimate_cardinality(&shop, &src(0)), 250.0);
+        // A class counts for `rdf:type` only.
+        let other = TriplePattern::new(var("x"), iri("http://ex/p"), iri("http://ex/Shop"));
+        let with_p = SourceDescriptor::builder(SourceId::new("D"))
+            .predicate(pred("http://ex/p", 100, 100, 10))
+            .class(ClassPartition {
+                class: "http://ex/Shop".into(),
+                entities: 30,
+            })
+            .build();
+        assert_eq!(estimate_cardinality(&other, &with_p), 10.0);
     }
 
     #[test]

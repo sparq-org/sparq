@@ -132,7 +132,12 @@ fn assert_adaptive_equals_static_and_local(
         &ep_ad,
         &tree,
         PlanOptions::default(),
-        ReplanPolicy::default(),
+        // Switch for any gain: the better order of so few rows saves less than the margin that
+        // the default policy asks for.
+        ReplanPolicy {
+            improvement_margin: 0.0,
+            ..ReplanPolicy::default()
+        },
     )
     .expect("phase-7 succeeds");
 
