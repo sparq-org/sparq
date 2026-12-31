@@ -1008,7 +1008,10 @@ where
         ));
     }
     let outcome = dispatch(req);
-    let id = req.id.clone()?;
+    if req.is_notification() {
+        return None;
+    }
+    let id = req.id.clone().unwrap_or(Value::Null);
     Some(match outcome {
         Ok(result) => Response::ok(id, result),
         Err(e) => Response::err(id, e),

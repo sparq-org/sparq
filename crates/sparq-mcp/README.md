@@ -88,9 +88,8 @@ delivery** — a revoked session silently stops receiving, since a revocation no
 itself disclose the change. <!-- sq-cmjmr -->
 
 Each tool ships a proper MCP `inputSchema` (JSON-Schema); `tools/call` wraps output in
-the MCP `CallToolResult` shape, and a bad query is an MCP tool error (`isError: true`),
-not a protocol error, so the agent can read it and retry. So is an argument that the schema
-does not have, or one of the wrong type or out of range.
+the MCP `CallToolResult` shape, and a bad query or an argument that does not fit the schema
+is an MCP tool error (`isError: true`), not a protocol error, so the agent can read it and retry.
 
 ## 🔒 Trust model — read this
 
