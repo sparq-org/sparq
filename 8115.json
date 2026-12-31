@@ -1,15 +1,14 @@
 {
  "pr": 8115,
- "sha": "3e5bd8a377f06a2e85254ea76a590ee33b986df0",
+ "sha": "b8249c52a11e5d6cb65aa0493a8f9d2fc638f9a8",
  "title": "fix(substrate): compare large decimals exactly, and test the arithmetic behind it",
  "message": "",
  "thread": "cmsg_01SxfworQBfyevnJT75QXMSG4qjSbLPtj38wduQjo8Kw4q",
  "joined": "2026-12-30T23:45:25.716699+00:00",
- "hold_from": "2026-12-31T02:21:06.222890+00:00",
+ "hold_from": "2026-12-31T05:19:33.085757+00:00",
  "reruns": 0,
  "built_with": "",
  "fixes_main": "",
- "note": "waits for #8096, which is before it: both change crates/sparq-substrate/",
- "side_check_ok": "",
- "state": "waiting"
+ "note": "",
+ "side_check_ok": ""
 }
