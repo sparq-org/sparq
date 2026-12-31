@@ -158,11 +158,12 @@ fn is_json_literal(members: &serde_json::Map<String, Value>) -> bool {
 
 /// Multiset-equality for arrays under set semantics: every element of `xs` must
 /// match exactly one unused element of `ys`, regardless of position.
-/// O(n²) but conformance-suite arrays are small (typically ≤ 10 elements).
+/// O(n²) in the worst case. Trying the same position first makes it linear for the large
+/// arrays of `bench/jsonld/corpus.py`, where engines keep the order of the nodes.
 fn json_ld_array_equal_unordered(xs: &[Value], ys: &[Value]) -> bool {
     let mut used = vec![false; ys.len()];
-    'outer: for x in xs {
-        for (j, y) in ys.iter().enumerate() {
+    'outer: for (i, x) in xs.iter().enumerate() {
+        for (j, y) in ys.iter().enumerate().skip(i).chain(ys.iter().enumerate().take(i)) {
             if !used[j] && json_ld_equal_inner(x, y, Arrays::Unordered) {
                 used[j] = true;
                 continue 'outer;

@@ -59,3 +59,16 @@ test("mustAskToRead: agreeing covers a store and some growth, not a much larger 
   assert.equal(mustAskToRead(large + 10, large), false);
   assert.equal(mustAskToRead(large * 10, large), true);
 });
+
+test("the agreed size includes exactly twice as many quads", () => {
+  const size = AUTO_READ_MAX_QUADS + 1;
+  assert.equal(mustAskToRead(2 * size, size), false);
+  assert.equal(mustAskToRead(2 * size + 1, size), true);
+});
+
+test("a task that throws before returning a promise reports its failure", async () => {
+  const results: TaskResult<string>[] = [];
+  startTask<string>(() => { throw new Error("invalid query"); }, (result) => results.push(result));
+  await settle();
+  assert.deepEqual(results, [{ data: null, error: "invalid query" }]);
+});

@@ -6,10 +6,11 @@ import ast
 import datetime as dt
 import json
 import os
+import re
 import subprocess
 import sys
 from pathlib import Path
-from urllib.parse import quote
+from urllib.parse import parse_qs, quote, urlsplit
 
 import tomllib
 from merge_queue import (
@@ -103,11 +104,167 @@ def final_checks(gh: GitHub, pull: dict, fixes: bool, reason: str) -> dict:
     return latest
 
 
-def reviews(gh: GitHub, pr: int) -> None:
-    for thread in gh.pages(f"pulls/{pr}/ccr/review_threads"):
-        states = [thread[k] for k in ("resolved", "isResolved", "is_resolved") if k in thread]
-        if not states or not all(s is True for s in states):
-            raise Refused("unresolved or unreadable review threads, resolve them first")
+THREAD_QUERY = """
+query($owner: String!, $name: String!, $pr: Int!, $after: String) {
+  repository(owner: $owner, name: $name) {
+    nameWithOwner
+    pullRequest(number: $pr) {
+      number headRefOid
+      reviewThreads(first: 100, after: $after) {
+        totalCount nodes { id isResolved } pageInfo { hasNextPage endCursor }
+      }
+    }
+  }
+}
+"""
+
+
+def graphql_reviews(gh: GitHub, pr: int, sha: str) -> None:
+    _, owner, name = REPO.split("/")
+    args = ["gh", "api", "graphql", "-f", f"query={THREAD_QUERY}", "-f", f"owner={owner}",
+            "-f", f"name={name}", "-F", f"pr={pr}"]
+    after = []
+    cursors = set()
+    seen = set()
+    total = None
+    while True:
+        result = subprocess.run(args + after, check=True, capture_output=True,
+                                text=True, timeout=gh.timeout)
+        response = json.loads(result.stdout, object_pairs_hook=unique_review_fields)
+        if "errors" in response:
+            raise Refused("GraphQL errors reading review threads")
+        repo = response["data"]["repository"]
+        pull = repo["pullRequest"]
+        if (repo["nameWithOwner"] != f"{owner}/{name}" or type(pull["number"]) is not int
+                or pull["number"] != pr or pull["headRefOid"] != sha):
+            raise Refused("review threads do not match the reviewed pull request")
+        page = pull["reviewThreads"]
+        count, nodes = page["totalCount"], page["nodes"]
+        info = page["pageInfo"]
+        more, cursor = info["hasNextPage"], info["endCursor"]
+        if (type(count) is not int or count < 0 or (total is not None and count != total)
+                or not isinstance(nodes, list) or len(nodes) > 100 or type(more) is not bool):
+            raise Refused("invalid review threads page")
+        total = count
+        if nodes:
+            if not isinstance(cursor, str) or not cursor.strip() or cursor in cursors:
+                raise Refused("invalid review threads cursor")
+            cursors.add(cursor)
+        elif total or cursor is not None:
+            raise Refused("unexpected empty review threads page")
+        for thread in nodes:
+            identity = thread["id"]
+            if not isinstance(identity, str) or not identity.strip() or identity in seen:
+                raise Refused("invalid or duplicate review threads")
+            seen.add(identity)
+            if thread["isResolved"] is not True:
+                raise Refused("unresolved or unreadable review threads, resolve them first")
+        if len(seen) > total or more != (len(seen) < total):
+            raise Refused("incomplete or inconsistent review threads")
+        if not more:
+            return
+        after = ["-f", f"after={cursor}"]
+
+
+def ccr_pagination(headers: str) -> tuple[dict[str, int], int | None]:
+    """Read pagination evidence only. Never use Link targets for requests."""
+    links = {}
+    total = None
+    for line in headers.split("\n")[1:]:
+        key, sep, value = line.partition(":")
+        if not sep or not key or key.strip() != key or key.lower() == "content-range":
+            raise Refused("incomplete CCR response headers")
+        if key.lower() == "x-total-count":
+            if total is not None or not re.fullmatch("[0-9]+", value.strip()):
+                raise Refused("invalid CCR total count")
+            total = int(value)
+        if key.lower() != "link":
+            continue
+        for item in value.split(","):
+            match = re.fullmatch(r'<([^<>\s]+)>\s*;\s*rel\s*=\s*("[a-z]+"|[a-z]+)',
+                                 item.strip(), re.IGNORECASE)
+            if not match:
+                raise Refused("incomplete CCR pagination metadata")
+            rel = match[2].strip('"').lower()
+            pages = parse_qs(urlsplit(match[1]).query, keep_blank_values=True).get("page", [])
+            if (rel not in ("first", "prev", "next", "last") or rel in links
+                    or len(pages) != 1 or not re.fullmatch("[1-9][0-9]*", pages[0])):
+                raise Refused("incomplete CCR pagination metadata")
+            links[rel] = int(pages[0])
+    return links, total
+
+
+def unique_review_fields(pairs: list) -> dict:
+    fields = dict(pairs)
+    if len(fields) != len(pairs):
+        raise Refused("duplicate review response field")
+    return fields
+
+
+def reviews(gh: GitHub, pr: int, sha: str) -> None:
+    # Include headers so only the HTTP status can select the fallback.
+    required = 1
+    total = None
+    last = None
+    seen = set()
+    # Anonymous threads can look identical across valid pages. Bound requests
+    # even when CCR repeats a full page forever without pagination metadata.
+    for page in range(1, 101):
+        path = f"{REPO}/pulls/{pr}/ccr/review_threads?per_page=100&page={page}"
+        result = subprocess.run(["gh", "api", path, "--include"], capture_output=True,
+                                text=True, timeout=gh.timeout)
+        headers, separator, body = result.stdout.partition("\n\n")
+        status = re.fullmatch(r"HTTP/\d+(?:\.\d+)? (\d{3})(?: .*)?", headers.partition("\n")[0])
+        if page == 1 and separator and status and status[1] == "404" and result.returncode == 1:
+            return graphql_reviews(gh, pr, sha)
+        result.check_returncode()
+        if not separator or not status or status[1] != "200":
+            raise Refused("unreadable review threads response")
+        threads = json.loads(body, object_pairs_hook=unique_review_fields)
+        if not isinstance(threads, list) or len(threads) > 100:
+            raise Refused("unreadable listing for review threads")
+        links, count = ccr_pagination(headers)
+        if count is not None:
+            if total is not None and count != total:
+                raise Refused("inconsistent CCR total count")
+            total = count
+        if total is not None:
+            received = (page - 1) * 100 + len(threads)
+            if received > total or (len(threads) < 100 and received != total):
+                raise Refused("incomplete CCR thread count")
+        if "last" in links:
+            if last is not None and last != links["last"]:
+                raise Refused("inconsistent CCR last page")
+            last = links["last"]
+        if (links.get("next", page + 1) != page + 1 or links.get("first", 1) != 1
+                or links.get("prev", page - 1) != page - 1):
+            raise Refused("incomplete CCR pagination")
+        # A full page without links still needs a probe. An advertised page,
+        # unlike that probe, must contain at least one thread.
+        if "next" in links:
+            required = page + 1
+        if last is not None:
+            if last < required or (page > last and threads):
+                raise Refused("inconsistent CCR page count")
+            required = last
+        if (len(threads) < 100 and page < required
+                or not threads and 1 < page <= required):
+            raise Refused("incomplete CCR review threads")
+        for thread in threads:
+            if not isinstance(thread, dict):
+                raise Refused("unreadable CCR review thread")
+            if "id" in thread:
+                identity = thread["id"]
+                if (type(identity) not in (str, int) or not str(identity).strip()
+                        or str(identity) in seen):
+                    raise Refused("invalid or duplicate CCR review thread")
+                seen.add(str(identity))
+            states = [thread[k] for k in ("resolved", "isResolved", "is_resolved") if k in thread]
+            if not states or not all(s is True for s in states):
+                raise Refused("unresolved or unreadable review threads, resolve them first")
+        if len(threads) < 100:
+            return
+    raise Refused("CCR pagination limit reached before confirming completion")
 
 
 def main_status(gh: GitHub, fixes: bool) -> None:
@@ -266,7 +423,7 @@ def authorize(gh: GitHub, pr: int, sha: str, title: str, message: str) -> str:
     main_status(gh, fixes)
     release_version(gh, main)
     release_labels(gh)
-    reviews(gh, pr)
+    reviews(gh, pr, sha)
     check_stale(gh, main, files, run, pull)
 
     # The REST merge pins the head only. The lease keeps every other project out from

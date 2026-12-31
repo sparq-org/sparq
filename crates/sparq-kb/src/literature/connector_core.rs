@@ -179,9 +179,14 @@ pub fn backoff_delay(attempt: u32, retry_after: Option<u64>, policy: &RetryPolic
     if let Some(secs) = retry_after {
         return Duration::from_secs(secs).min(policy.max_delay);
     }
-    let factor = 2u64.saturating_pow(attempt);
-    let base_ms = policy.base_delay.as_millis() as u64;
-    Duration::from_millis(base_ms.saturating_mul(factor)).min(policy.max_delay)
+    let mut delay = policy.base_delay.min(policy.max_delay);
+    for _ in 0..attempt {
+        if delay.is_zero() || delay == policy.max_delay {
+            break;
+        }
+        delay = delay.saturating_mul(2).min(policy.max_delay);
+    }
+    delay
 }
 
 /// Fetch one URL with retry discipline. Increments `requests` per attempt and refuses to
@@ -365,12 +370,7 @@ impl Transport for UreqTransport {
             .get("retry-after")
             .and_then(|v| v.to_str().ok())
             .and_then(|s| s.trim().parse::<u64>().ok());
-        let body = resp
-            .body_mut()
-            .with_config()
-            .limit(CORE_MAX_BODY_BYTES)
-            .read_to_string()
-            .map_err(|e| format!("CORE: reading response body: {}", e))?;
+        let body = read_page(resp.body_mut())?;
         Ok(HttpResponse {
             status,
             retry_after,
@@ -430,6 +430,14 @@ impl CoreClient {
             &mut |d| std::thread::sleep(d),
         )
     }
+}
+
+#[cfg(feature = "literature-live")]
+fn read_page(body: &mut ureq::Body) -> Result<String, String> {
+    body.with_config()
+        .limit(CORE_MAX_BODY_BYTES)
+        .read_to_string()
+        .map_err(|e| format!("CORE: reading response body: {}", e))
 }
 
 #[cfg(test)]
@@ -678,5 +686,13 @@ mod tests {
             percent_encode_query(&all),
             "%20%21%22%23%24%25%26%27%28%29%2A%2B%2C-.%2F0123456789%3A%3B%3C%3D%3E%3F%40ABCDEFGHIJKLMNOPQRSTUVWXYZ%5B%5C%5D%5E_%60abcdefghijklmnopqrstuvwxyz%7B%7C%7D~%09%0A%C3%A9%F0%9F%98%80"
         );
+    }
+
+    #[cfg(feature = "literature-live")]
+    #[test]
+    fn a_large_page_is_read_in_full() {
+        let page = format!(r#"{{"results":[{{"abstract":"{}"}}]}}"#, "x".repeat(1_100_000));
+        let mut body = ureq::Body::builder().data(page.as_bytes());
+        assert_eq!(read_page(&mut body).unwrap().len(), page.len());
     }
 }

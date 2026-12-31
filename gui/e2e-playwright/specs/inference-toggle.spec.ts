@@ -2,7 +2,7 @@
 //
 // Exercises the InferenceControl component (gui/app/src/components/workbench/inference-control.tsx):
 //   * Off (default) → RDFS: aria-pressed changes, a status chip appears.
-//   * Status chip settles to either "ready" (+N entailed) or "error" (reasoner unavailable).
+//   * Status chip settles to either "ready" (+N entailed) or "error" (reasoning failed).
 //   * RDFS → Off: chip disappears (InferenceStatusPill returns null when mode is "off").
 //
 // Stable selectors:
