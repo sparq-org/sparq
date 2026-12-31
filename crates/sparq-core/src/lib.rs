@@ -94,6 +94,8 @@ mod ttl;
 // dep — but the surface stays out of the default API).
 #[cfg(feature = "shared")]
 pub mod shared;
+#[cfg(all(test, feature = "mmap"))]
+mod storage_step_tests;
 pub mod store;
 pub mod strdist;
 pub mod temporal;
@@ -5995,6 +5997,7 @@ impl Drop for FreshFile {
 /// file or link already there is unlinked first, never written through.
 #[cfg(feature = "mmap")]
 pub(crate) fn create_scratch(path: &std::path::Path) -> std::io::Result<std::fs::File> {
+    fault_point("create-scratch", path)?;
     match std::fs::remove_file(path) {
         Ok(()) => {}
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
