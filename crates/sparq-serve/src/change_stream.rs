@@ -2839,6 +2839,11 @@ mod tests {
             assert_eq!(log.active_bytes, ends[complete], "{cut}");
             assert_eq!(fs::metadata(&path).expect("metadata").len(), ends[complete], "{cut}");
         }
+        // Neither is a record complete whose last byte is not the end of a line.
+        let mut wrong_end = whole;
+        *wrong_end.last_mut().expect("bytes") = b'x';
+        fs::write(&path, wrong_end).expect("write");
+        assert_eq!(read_from(&tmp, 0).expect("poll"), records[..2]);
         let _ = fs::remove_dir_all(&tmp);
     }
 
