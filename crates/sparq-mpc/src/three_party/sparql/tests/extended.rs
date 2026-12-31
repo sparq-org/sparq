@@ -20,6 +20,15 @@ fn limits(query: &SumQuery, n: usize) -> Limits {
 /// Local labels are shared within a holder and disjoint across holders in the oracle.
 fn compare(text: &str, data: &[String], seed: u8) -> Result<Answer, MpcError> {
     let query = SumQuery::parse(text).unwrap_or_else(|e| panic!("{e} in {text}"));
+    compare_query(query, text, data, seed)
+}
+
+fn compare_query(
+    query: SumQuery,
+    text: &str,
+    data: &[String],
+    seed: u8,
+) -> Result<Answer, MpcError> {
     let limits = limits(&query, data.len());
     let plan = query.plan(&limits, [seed; 32]).unwrap();
     let holders = data
@@ -685,4 +694,21 @@ fn random_queries_match_the_merged_dataset() {
     );
     assert_eq!(refused, 12);
     assert!(ran.iter().all(|&n| n >= 18) && combined >= 10 && answers.len() > 20);
+}
+
+#[test]
+fn extended_aggregates_and_presence_match_the_dataset() {
+    for (i, select) in [
+        format!("DISTINCT (SUM(?v) AS ?s) WHERE {{ {FACT} FILTER EXISTS {{ ?p :stop :yes }} }}"),
+        format!("(SUM(?v) = 0 AS ?ok) WHERE {{ {FACT} FILTER(?v > 10 && EXISTS {{ ?p :stop :yes }}) }}"),
+        format!("(0 != COUNT(*) AS ?ok) WHERE {{ {FACT} FILTER EXISTS {{ ?p :stop :yes }} }}"),
+        format!("(SUM(?v) AS ?s) WHERE {{ {FACT} FILTER(EXISTS {{ ?p :stop :yes }} = false) }}"),
+        format!("(SUM(?v) AS ?s) WHERE {{ {FACT} FILTER(true != NOT EXISTS {{ GRAPH ?b {{ ?p :stop :yes }} }}) }}"),
+        format!("DISTINCT ?g WHERE {{ GRAPH ?a {{ ?p :pay ?v BIND(:g0 AS ?g) }} FILTER EXISTS {{ ?p :stop :yes }} }} GROUP BY ?g HAVING(COUNT(*) != 0)"),
+    ].iter().enumerate() {
+        let text = format!("{PREFIX}SELECT {select}");
+        assert!(SumQuery::parse(&text).is_err(), "{text}");
+        let query = SumQuery::parse_extended(&text).unwrap();
+        compare_query(query, &text, &data(), i as u8).unwrap();
+    }
 }
