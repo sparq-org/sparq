@@ -29,6 +29,9 @@ for i, line in enumerate(sys.stdin):
         print(json.dumps({"id": n, "boolean": i != 1 or n != 3}))
     elif data == "same-process":
         print(json.dumps({"id": n, "boolean": i == 2}))
+    elif data == "path-case":
+        original = req["query"] == "ASK { GRAPH ?g { ?s ?p ?o } }"
+        print(json.dumps({"id": n, "boolean": original and req["named"] == "urn:paths"}))
     else:
         print(json.dumps({"id": n, "boolean": True}))
 "#,
@@ -37,15 +40,37 @@ for i, line in enumerate(sys.stdin):
 }
 
 #[test]
+fn path_worker_receives_its_query_and_graph_name() {
+    let case = Case {
+        data: "path-case".into(),
+        query: "ASK { GRAPH ?g { ?s ?p ?o } }".into(),
+        jena: None,
+        oxigraph: Some("ASK {}".into()),
+        named: Some("urn:paths"),
+    };
+    let mut jena = fake();
+    assert!(matches!(jena.eval_case(&case), Ok(Answer::Boolean(true))));
+    let alternate = Case {
+        jena: Some(case.query.clone()),
+        query: "ASK {}".into(),
+        ..case
+    };
+    assert!(matches!(
+        jena.eval_case(&alternate),
+        Ok(Answer::Boolean(true))
+    ));
+}
+
+#[test]
 fn late_reply_on_a_live_pipe_cannot_answer_the_next_request() {
     let mut jena = fake();
     // Bypass the automatic restart to force the stale line through the id guard.
     assert!(matches!(
-        jena.request("late", "ASK {}", Duration::from_millis(50)),
+        jena.request("late", "ASK {}", None, Duration::from_millis(50)),
         Err(OracleError::Failed(e)) if e.contains("timed out")
     ));
     assert!(matches!(
-        jena.request("", "ASK {}", TIMEOUT),
+        jena.request("", "ASK {}", None, TIMEOUT),
         Err(OracleError::Failed(e)) if e.contains("expected Jena id 2, got 1")
     ));
 }
@@ -158,6 +183,18 @@ fn valid_wire_answers_preserve_terms_projection_and_duplicates() {
 fn real_jena_uses_new_datasets_and_strict_sparql() {
     let mut jena = Jena::new().unwrap();
     let data = r#"<urn:x> <urn:p> 4 . <urn:y> <urn:p> "ok" ."#;
+    let named = Case {
+        data: data.into(),
+        query: "ASK { GRAPH <urn:paths> { ?s ?p ?o } FILTER NOT EXISTS { ?s ?p ?o } }".into(),
+        oxigraph: None,
+        jena: None,
+        named: Some("urn:paths"),
+    };
+    assert!(matches!(jena.eval_case(&named), Ok(Answer::Boolean(true))));
+    assert!(matches!(
+        jena.eval(data, &named.query),
+        Ok(Answer::Boolean(false))
+    ));
     for (data, query) in [
         (data, "SELECT * WHERE { ?s ?p ?o }"),
         (data, "ASK { ?s ?p ?o }"),

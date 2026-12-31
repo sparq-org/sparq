@@ -1,14 +1,26 @@
 //! Reference engines expose only neutral, fully materialized answers.
 
+use oxigraph::io::{RdfFormat, RdfParser};
 use oxigraph::sparql::{QueryEvaluationError, QueryResults, SparqlEvaluator};
 use oxigraph::store::Store;
 use sparq_difftest::answer::{Answer, Table};
 
+use super::Case;
 use crate::neutral::{neutral_solution, neutral_triple};
 
 pub(super) trait Oracle {
     fn name(&self) -> &'static str;
-    fn eval(&mut self, data: &str, query: &str) -> Evaluation;
+    fn eval_case(&mut self, case: &Case) -> Evaluation;
+    #[cfg(test)]
+    fn eval(&mut self, data: &str, query: &str) -> Evaluation {
+        self.eval_case(&Case {
+            data: data.into(),
+            query: query.into(),
+            oxigraph: None,
+            jena: None,
+            named: None,
+        })
+    }
     fn exhausted(&self) -> bool {
         false
     }
@@ -46,16 +58,26 @@ impl Oracle for Oxigraph {
         "oxigraph"
     }
 
-    fn eval(&mut self, data: &str, query: &str) -> Evaluation {
-        let store = Store::new().map_err(OracleError::failed)?;
-        store
-            .load_from_reader(oxigraph::io::RdfFormat::Turtle, data.as_bytes())
-            .map_err(OracleError::failed)?;
-        Self::query(&store, query)
+    fn eval_case(&mut self, case: &Case) -> Evaluation {
+        let store = Self::store(&case.data, case.named).map_err(OracleError::Failed)?;
+        Self::query(&store, case.oxi_query())
     }
 }
 
 impl Oxigraph {
+    pub(super) fn store(data: &str, named: Option<&str>) -> Result<Store, String> {
+        let mut parser = RdfParser::from_format(RdfFormat::Turtle);
+        if let Some(iri) = named {
+            parser =
+                parser.with_default_graph(oxrdf::NamedNode::new(iri).map_err(|e| e.to_string())?);
+        }
+        let store = Store::new().map_err(|e| e.to_string())?;
+        store
+            .load_from_reader(parser, data.as_bytes())
+            .map_err(|e| e.to_string())?;
+        Ok(store)
+    }
+
     // Replay also records raw terms, before neutralisation.
     pub(super) fn execute<'a>(
         store: &'a Store,
@@ -96,6 +118,23 @@ impl Oxigraph {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn oxigraph_uses_the_requested_query_and_named_graph() {
+        let case = Case {
+            data: crate::fuzz::generate(0, "bgp").data,
+            query: "ASK { ?s ?p ?o }".into(),
+            jena: None,
+            oxigraph: Some(
+                "ASK { GRAPH <urn:paths> { ?s ?p ?o } FILTER NOT EXISTS { ?s ?p ?o } }".into(),
+            ),
+            named: Some("urn:paths"),
+        };
+        assert!(matches!(
+            Oxigraph.eval_case(&case),
+            Ok(Answer::Boolean(true))
+        ));
+    }
 
     #[test]
     fn oxigraph_distinguishes_query_rejection_from_load_failure() {

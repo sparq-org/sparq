@@ -118,6 +118,22 @@ functions, ASK and graph queries. The `construct` category includes DESCRIBE.
 Typed columns include booleans, dates, durations, high-precision decimals,
 integers beyond i128, floats and doubles including infinities and NaN.
 
+The [path generator](../crates/sparq-bench/src/fuzz/paths.rs) keeps the existing
+examples every fifth seed. Other seeds sample edges of a small graph with two
+predicates, a cycle, parallel edges and a pair of routes through different nodes.
+Paths nest inverses, sequences, alternatives, mixed negated property sets and
+reachability operators. An endpoint can be constant, shared or bound by a join.
+The path can occur inside OPTIONAL, UNION, MINUS, EXISTS, a subquery or GRAPH.
+For GRAPH the dataset contains one named graph and an empty default graph.
+
+Each engine receives the same pattern around the path. For Oxigraph, an
+alternative becomes a UNION and a sequence joins through a fresh variable
+outside the projection. Inside `*`, `+` and `?`, paths retain their endpoint set
+semantics. For a ground path in `GRAPH ?g`, the Oxigraph query can project
+the sole graph name directly. For Jena the generator puts inverse steps on
+individual predicates and reverses the order of an inverted sequence.
+All three answers still go through the full multiset comparison.
+
 Two thirds of the `strfn`, `bind`, `typed` and `aggregate` seeds nest calls of the
 [function library](../crates/sparq-bench/src/fuzz/functions.rs). A test checks that
 every function, aggregate and cast of SPARQL 1.2 is generated. Jena 5.2 can't parse
@@ -134,15 +150,16 @@ need review, even if two implementations made the same choice.
 
 ### 5.1 The Oracle trait and protocol
 
-[`Oracle`](../crates/sparq-bench/src/fuzz/oracle.rs) accepts the original data and
-query. Oxigraph uses a fresh in-memory store. With `--jena`, the
+[`Oracle`](../crates/sparq-bench/src/fuzz/oracle.rs) accepts a case with the data,
+graph scope and query for each engine. Oxigraph uses a fresh in-memory store. With `--jena`, the
 [adapter](../crates/sparq-bench/src/fuzz/jena.rs) starts one JVM per invocation
 and probes it with `ASK {}`. The [Java source](../crates/sparq-bench/oracles/JenaOracle.java)
 uses ARQ in strict SPARQL 1.1 mode and a new plain in-memory dataset per case.
 The Java runtime and Jena distribution are required only for this option.
 An unusable `JENA_HOME`, missing `java` or failed startup probe stops the command.
 
-Each UTF-8 line on stdin contains a JSON object with `id`, `data` and `query`.
+Each UTF-8 line on stdin contains a JSON object with `id`, `data`, `query` and
+`named` (the graph IRI or null for the default graph).
 Each reply echoes the id and carries exactly one of `solutions` (SPARQL Results
 JSON), `boolean`, `graph` (arrays of three RDF cells), `unsupported` or `failed`.
 The last two contain a reason. An unsupported query removes only that reference

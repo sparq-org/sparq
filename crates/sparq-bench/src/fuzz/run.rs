@@ -10,7 +10,27 @@ use super::oracle::{Oracle, OracleError, Oxigraph};
 use super::review::DivergenceAllowlist;
 use super::summary::Summary;
 use super::triage::{assess, Verdict};
-use super::{case, sparq_answer, CATEGORIES};
+use super::{generate, sparq_answer, Case, CATEGORIES};
+
+impl Case {
+    /// Wrap the selected storage after conversion, so even the triple-only
+    /// spill path supplies the same single graph to the named dataset.
+    pub(super) fn dataset(&self, graph: Graph) -> Result<Graph, String> {
+        let Some(iri) = self.named else {
+            return Ok(graph);
+        };
+        let name = oxrdf::NamedNode::new(iri).map_err(|e| e.to_string())?;
+        // Directory-backed graphs can be attached through their in-memory views.
+        let contents = if graph.is_directory_backed() {
+            graph.fork()
+        } else {
+            graph
+        };
+        let mut dataset = Graph::new();
+        dataset.add_named(name.into(), contents)?;
+        Ok(dataset)
+    }
+}
 
 pub(crate) fn run(args: &[String]) -> Result<bool, String> {
     let mut jena = false;
@@ -59,10 +79,22 @@ pub(crate) fn run(args: &[String]) -> Result<bool, String> {
     let mut first = None;
     let mut completed = start;
     for seed in start..end {
-        let (data, query) = case(seed, category);
-        if let Some(detail) = evaluate(seed, &data, &query, &allow, &mut oracles, &mut summary) {
+        let case = generate(seed, category);
+        if let Some(detail) = evaluate(seed, &case, &allow, &mut oracles, &mut summary) {
+            let scope = case.named.unwrap_or("default");
+            let mut reference = case
+                .oxigraph
+                .as_ref()
+                .map(|q| format!("--- Oxigraph query ---\n{q}\n"))
+                .unwrap_or_default();
+            if oracles.len() > 1 {
+                if let Some(q) = &case.jena {
+                    reference.push_str(&format!("--- Jena query ---\n{q}\n"));
+                }
+            }
             let repro = format!(
-                "seed={seed} category={category}\n--- query ---\n{query}\n--- graph ---\n{data}\n--- comparison ---\n{detail}"
+                "seed={seed} category={category} graph={scope}\n--- query ---\n{}\n{reference}--- graph ---\n{}\n--- comparison ---\n{detail}",
+                case.query, case.data
             );
             if first.is_none() {
                 first = Some(repro);
@@ -103,17 +135,18 @@ pub(crate) fn run(args: &[String]) -> Result<bool, String> {
 
 fn evaluate(
     seed: u64,
-    data: &str,
-    query: &str,
+    case: &Case,
     allow: &DivergenceAllowlist,
     oracles: &mut [Box<dyn Oracle>],
     summary: &mut Summary,
 ) -> Option<String> {
+    let data = case.data.as_str();
+    let query = case.query.as_str();
     let mut errors = Vec::new();
     let mut answers = Vec::new();
     for oracle in oracles {
         let name = oracle.name();
-        let answer = oracle.eval(data, query);
+        let answer = oracle.eval_case(case);
         summary.observe(name, &answer);
         if let Err(OracleError::Failed(reason)) = &answer {
             eprintln!("ENGINE-FAILURE seed={seed} oracle={name}");
@@ -125,8 +158,8 @@ fn evaluate(
     if failed {
         summary.oracle_failure += 1;
     }
-    let g = match Graph::load_str(data, "turtle") {
-        Ok(g) => storage(g),
+    let g = match Graph::load_str(data, "turtle").and_then(|g| case.dataset(storage(g))) {
+        Ok(g) => g,
         Err(e) => {
             summary.mismatch();
             eprintln!("MISMATCH seed={seed}");
