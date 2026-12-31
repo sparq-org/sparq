@@ -787,6 +787,9 @@ if isinstance(result, dict) and "then" in result:
     result = result["then"][min(previous, len(result["then"]) - 1)]
 if result == "ERROR":
     sys.exit(f"cannot read {path}")
+if path == "graphql" and isinstance(result, dict) and "raw" in result:
+    print(result["raw"])
+    sys.exit(0)
 if "--include" in sys.argv:
     if isinstance(result, int):
         print(f"HTTP/2.0 {result} Error\n")
@@ -1288,6 +1291,26 @@ class Guard(unittest.TestCase):
                 "pageInfo": {"hasNextPage": more, "endCursor": cursor}}
         pull = {"number": 7, "headRefOid": self.head, "reviewThreads": page}
         return {"data": {"repository": {"nameWithOwner": "sparq-org/sparq", "pullRequest": pull}}}
+
+    def test_duplicate_graphql_resolution_is_unreadable(self):
+        self.data[REVIEWS] = 404
+        raw = json.dumps(self.thread_page(["a"], 1, False, "end"))
+        self.data["graphql"] = {"raw": raw.replace(
+            '"isResolved": true', '"isResolved": false, "isResolved": true')}
+        self.assertIn("duplicate review response field", self.invoke(1))
+        self.assertEqual(self.requests[-1][0], "graphql")
+
+    def test_repeated_full_ccr_pages_are_bounded(self):
+        self.data[REVIEWS] = [{"resolved": True}] * 100
+        # Identical anonymous pages can be genuine. A short probe proves completion.
+        third = f"{REVIEWS}?per_page=100&page=3"
+        self.data[third] = []
+        self.invoke(0, put=True)
+        del self.data[third]
+        # Stop a broken implementation in the fixture instead of timing out.
+        self.data[f"{REVIEWS}?per_page=100&page=101"] = []
+        self.assertIn("CCR pagination limit", self.invoke(1))
+        self.assertEqual(self.requests[-1][0], f"{REVIEWS}?per_page=100&page=100")
 
     def test_short_ccr_page_advertising_next_is_incomplete(self):
         self.data[REVIEWS] = {

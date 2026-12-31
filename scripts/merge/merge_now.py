@@ -130,7 +130,7 @@ def graphql_reviews(gh: GitHub, pr: int, sha: str) -> None:
     while True:
         result = subprocess.run(args + after, check=True, capture_output=True,
                                 text=True, timeout=gh.timeout)
-        response = json.loads(result.stdout)
+        response = json.loads(result.stdout, object_pairs_hook=unique_review_fields)
         if "errors" in response:
             raise Refused("GraphQL errors reading review threads")
         repo = response["data"]["repository"]
@@ -194,21 +194,22 @@ def ccr_pagination(headers: str) -> tuple[dict[str, int], int | None]:
     return links, total
 
 
-def unique_ccr_fields(pairs: list) -> dict:
+def unique_review_fields(pairs: list) -> dict:
     fields = dict(pairs)
     if len(fields) != len(pairs):
-        raise Refused("duplicate CCR response field")
+        raise Refused("duplicate review response field")
     return fields
 
 
 def reviews(gh: GitHub, pr: int, sha: str) -> None:
     # Include headers so only the HTTP status can select the fallback.
-    page = 1
     required = 1
     total = None
     last = None
     seen = set()
-    while True:
+    # Anonymous threads can look identical across valid pages. Bound requests
+    # even when CCR repeats a full page forever without pagination metadata.
+    for page in range(1, 101):
         path = f"{REPO}/pulls/{pr}/ccr/review_threads?per_page=100&page={page}"
         result = subprocess.run(["gh", "api", path, "--include"], capture_output=True,
                                 text=True, timeout=gh.timeout)
@@ -219,7 +220,7 @@ def reviews(gh: GitHub, pr: int, sha: str) -> None:
         result.check_returncode()
         if not separator or not status or status[1] != "200":
             raise Refused("unreadable review threads response")
-        threads = json.loads(body, object_pairs_hook=unique_ccr_fields)
+        threads = json.loads(body, object_pairs_hook=unique_review_fields)
         if not isinstance(threads, list) or len(threads) > 100:
             raise Refused("unreadable listing for review threads")
         links, count = ccr_pagination(headers)
@@ -263,7 +264,7 @@ def reviews(gh: GitHub, pr: int, sha: str) -> None:
                 raise Refused("unresolved or unreadable review threads, resolve them first")
         if len(threads) < 100:
             return
-        page += 1
+    raise Refused("CCR pagination limit reached before confirming completion")
 
 
 def main_status(gh: GitHub, fixes: bool) -> None:
