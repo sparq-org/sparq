@@ -16,6 +16,10 @@ use sparq_mpc::{
     FEDERATED_PRIVATE_INPUT,
 };
 
+#[cfg(all(feature = "odrl-attestation", not(target_arch = "wasm32")))]
+#[path = "signed_plan/attestation.rs"]
+mod attestation;
+
 const NAMES: [&str; 3] = ["alice", "bob", "carol"];
 const FACTS: [&str; 3] = ["http://ex/rent", "http://ex/city", "http://ex/landlord"];
 const SALARY: &str = FEDERATED_PRIVATE_INPUT;
@@ -246,9 +250,8 @@ fn local_disclosure_checks_preserve_the_signed_run() {
     let plan = view.plan();
     let permissions = FACTS
         .map(|p| {
-            format!(
-        "o:permission [o:action <urn:sparq:odrl:disclose>; o:target <{p}>; o:assignee <urn:reader>]"
-    )
+            let action = sparq_fedplan_mpc::disclosure::DISCLOSE;
+            format!("o:permission [o:action <{action}>; o:target <{p}>; o:assignee <urn:reader>]")
         })
         .join("; ");
     let policy = parse_policy_str(
@@ -285,6 +288,15 @@ fn local_disclosure_checks_preserve_the_signed_run() {
             .unwrap()
             .as_parameters()
     );
+    let limited = PlanParty::Verifier {
+        max_disclosed_operands: Some(1),
+    };
+    assert!(matches!(
+        accept(&inputs, &plan.commitment, limited, &policies, "urn:reader"),
+        Err(SeamError::PlanNotRatified(
+            RatificationOutcome::VerifierRejected { .. }
+        ))
+    ));
     let signed = run(&accepted[0]);
     verify(&view, &parameters, &signed).unwrap();
     assert_eq!(signed.response.routing, plan.routing.routing);

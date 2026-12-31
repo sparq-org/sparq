@@ -33,6 +33,7 @@ publish = false
 # feature of `sparq-fedplan` (the planner surface this seam consumes) too.
 default = []
 odrl-disclosure = ["fedplan-mpc", "dep:sparq-policy"]
+odrl-attestation = ["dep:sparq-merkle-suite", "dep:oxrdf", "odrl-disclosure", "dep:sparq-zk-query", "dep:sparq-query-protocol"]
 fedplan-mpc = ["dep:sparq-fedplan", "dep:sparq-mpc", "sparq-fedplan/fedplan"]
 
 [dependencies]
@@ -48,6 +49,12 @@ sparq-policy = { path = "../sparq-policy", optional = true }
 #                     is invoked from here in Phase 1.
 sparq-fedplan = { path = "../sparq-fedplan", optional = true }
 sparq-mpc = { path = "../sparq-mpc", optional = true }
+
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+sparq-zk-query = { path = "../sparq-zk-query", optional = true }
+sparq-query-protocol = { path = "../sparq-query-protocol", optional = true }
+sparq-merkle-suite = { path = "../sparq-merkle-suite", optional = true }
+oxrdf = { workspace = true, optional = true }
 
 [dev-dependencies]
 # The variable type in `sparq_mpc::FederatedQuery`, for the end-to-end test and the doc example.

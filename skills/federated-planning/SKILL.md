@@ -515,3 +515,29 @@ research preview grants no execution rights and replaces no ratification check.
 For the signed threshold run, have every holder and verifier call
 `disclosure::accept` with its own policies before sharing. A different required
 route stops the fixed run. The existing plan digest does not bind local policy.
+
+### Native attestation duty
+
+The additional default-off `odrl-attestation` feature supports one unqualified
+`urn:sparq:odrl:proveAttestation` duty on an explicit disclosure permission.
+Use `disclosure::attestation::query(requester, predicate)` to build the exact ASK.
+Each party issues a fresh authenticated query request with listed issuers and
+hidden signatures, recording the source, target, issuer root, audience and
+request locally. Only the presentation comes from the holder. Pass the entries
+to `attestation::Verifier::accept` with the party's trusted compiler, challenge
+store and clock. A successful ASK means the credential dataset contains the
+requester’s `urn:sparq:odrl:attestedFor` statement for that asset. The verifier
+must choose the issuer set for the source. The statement alone says nothing
+about possession, current status or the execution of a join.
+
+The verifier checks the existing query presentation directly. This in-memory
+manifest has no new wire format. Scope stays local to one call because the
+general ODRL evaluator records discharge by action. Verified challenges remain
+consumed on a later refusal. Issue fresh requests for a retry. This experimental
+path has had no outside audit. See #8458 and #8467.
+
+Run the host checks with
+`cargo test --locked -p sparq-fedplan-mpc --all-features -- disclosure attestation_requires attestation_credential`.
+For the separate live round trip use the repository-pinned Nargo and bb on PATH,
+a fresh writable artifact directory with bb reference data under `crs/`, and
+`SPARQ_ODRL_TEST_ROOT=/path/to/artifacts cargo test --locked -p sparq-fedplan-mpc --features odrl-attestation --test signed_plan live_attestation -- --ignored`.
