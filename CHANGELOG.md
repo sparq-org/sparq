@@ -112,6 +112,11 @@ Only container images were published. Use 0.2.1.
   `--allow-remote-contexts HOSTS`.
 - **sparq-py:** `expand`, `compact`, `flatten` and `frame`, and `context`, `frame` and
   `options` for `Graph.serialize`.
+- **JavaScript:** `packages/comunica-compat`, a package in this repository that is not published
+  yet, has the API of Comunica's `QueryEngine` on top of `@sparq-org/sparq`: queries and updates over
+  any number of RDF/JS stores, documents, SPARQL endpoints and pattern fragments at once. It runs
+  Comunica's own tests and the SPARQL tests of the W3C, with a list of the ones that fail and why
+  (#1576).
 - **sparq-wasm, @sparq-org/sparq:** `SparqStore.fromStream` loads a document from the
   chunks of a stream, `compact()` frees the space of deleted triples and unused terms,
   and `serializeFramed` writes framed JSON-LD.
@@ -292,9 +297,25 @@ Only container images were published. Use 0.2.1.
   keys. Before, a limit was checked only after the whole group had been expanded, so a
   short query over one very common value could use far more memory than its limit allows.
 
+- **@sparq-org/sparq:** `SparqlJsonRowsParser` reads SPARQL JSON results with spaces or line
+  breaks before the first row, as many endpoints write them. It found no rows in them. (#1576)
+
 - **sparq-engine:** a deadline or a cancelled query now also stops the loops of `FILTER`,
   `BIND`, `ORDER BY` keys, aggregates, `VALUES`, `MINUS`, `OPTIONAL` conditions, update
   templates and result writing.
+
+- **@sparq-org/sparq:** RDF 1.2 triple terms work in both directions, as a `Quad` in the
+  default graph. Before, `match()`, `query()` and reading a `Dataset` failed on a store that
+  held one, and `queryQuads()` returned a wrong address in its place. The type
+  `SparqlJsonTerm` now has the triple term as well.
+- **@sparq-org/sparq:** `match()`, `countQuads()` and `Dataset.has()` find nothing for a term
+  that the store cannot hold, such as a relative address or a literal as the predicate, instead
+  of failing with a syntax error. A lookup of one whole quad no longer reads every quad with
+  the same predicate and object, and `fromQuads()` loads quads without graph names faster.
+- **@sparq-org/sparq:** `Dataset.contains()` no longer answers `false` for data that is there
+  but has a chain or list of about 20 alike blank nodes, and `Dataset.equals()` no longer fails
+  on longer ones or on RDF 1.2 terms next to blank nodes. If blank nodes are too much alike to
+  decide, both throw. `Dataset.has()` no longer reads a variable as "any term".
 
 - **sparq-geo:** set operations and buffers of polygons whose sides nearly coincide and
   cross each other are an ordinary error instead of running without an end.

@@ -66,7 +66,7 @@ static empty(): Promise<SparqStore>                                        // em
 static fromString(data: string, format?: RdfFormat, opts?: SparqStoreOptions): Promise<SparqStore>
 static fromBytes(bytes: Uint8Array, format?: RdfFormat, opts?: Pick<SparqStoreOptions, 'baseIri'>): Promise<SparqStore>
 static fromStream(source: ByteChunks, format?: 'turtle' | 'trig' | 'ntriples' | 'nquads', opts?: { baseIri?, dataset? }): Promise<SparqStore> // parse a fetch body as it arrives
-static fromQuads(quads: Iterable<RDF.Quad>, opts?: SparqStoreOptions): Promise<SparqStore>     // serialised to N-Quads internally
+static fromQuads(quads: Iterable<RDF.Quad>, opts?: SparqStoreOptions): Promise<SparqStore>     // serialised to N-Triples or N-Quads internally
 static fromCompressed(bytes: Uint8Array, format?: RdfFormat,
                       opts?: SparqStoreOptions & { codec?: 'zstd' | 'gzip' }): Promise<SparqStore>
 // Sync variants (engine must already be initialised — see fromStringSync): emptySync(), fromStringSync(...), fromQuadsSync(...)
@@ -115,7 +115,7 @@ free(): void                                         // also Symbol.dispose
 
 `Bindings` (RDF/JS Query-spec, Map-like): `.get('var') -> RDF.Term | undefined`, `.has`, `.keys()`, `.values()`, `.entries()`, `.size`, `.equals`, immutable `.set/.delete/.filter/.map/.merge`, iterable, plus `.toMap() -> Map<string, Term>` (the Oxigraph-shaped bare-string-keyed view — #1123). Terms: `.termType` (`'NamedNode' | 'Literal' | 'BlankNode' | ...`), `.value`, plus `.language` / `.datatype` / `.direction` (`'ltr' | 'rtl' | ''`, RDF 1.2 base direction) on literals.
 
-`Dataset` (named export — the full RDF/JS [`Dataset`](https://rdf.js.org/dataset-spec/) over the engine; async factories `Dataset.create/fromString/fromQuads`): `DatasetCore` (`add/delete/has/match/size/[Symbol.iterator]`) PLUS the algebra `union/intersection/difference/addAll/deleteMatches/contains/equals/filter/map/forEach/some/every/reduce/import/toStream/toArray/toString/toCanonical`. The binary set ops (`union/intersection/difference/addAll/contains/equals`) are INTEROP-aware — the operand may be another sparq `Dataset` OR any foreign RDF/JS dataset/store (N3.Store, @rdfjs/dataset), detected via `[Symbol.iterator]`. Full SPARQL surface one accessor away via `dataset.store`. (`toCanonical/equals/contains` are RDFC-1.0 blank-node-ISOMORPHISM-aware — `toCanonical` emits canonical `_:c14nN` N-Quads, `equals` compares canonical forms, `contains` matches a relabelled subgraph; backed by the engine's RDFC-1.0 surfaced over the opt-in `canon` wasm feature.)
+`Dataset` (named export — the full RDF/JS [`Dataset`](https://rdf.js.org/dataset-spec/) over the engine; async factories `Dataset.create/fromString/fromQuads`): `DatasetCore` (`add/delete/has/match/size/[Symbol.iterator]`) PLUS the algebra `union/intersection/difference/addAll/deleteMatches/contains/equals/filter/map/forEach/some/every/reduce/import/toStream/toArray/toString/toCanonical`. The binary set ops (`union/intersection/difference/addAll/contains/equals`) are INTEROP-aware — the operand may be another sparq `Dataset` OR any foreign RDF/JS dataset/store (N3.Store, @rdfjs/dataset), detected via `[Symbol.iterator]`. Full SPARQL surface one accessor away via `dataset.store`. (All three ignore blank-node labels. `toCanonical` emits canonical RDFC-1.0 `_:c14nN` N-Quads, over the opt-in `canon` wasm feature, and throws on RDF 1.2 terms. `equals` (one-to-one renaming) and `contains` (each blank node of the operand stands for one of the dataset, two may share one) also take triple terms and text direction, and throw instead of guessing when too many blank nodes look alike.)
 
 `SparqSource` (named export, also `store.asSource()` — the RDF/JS [Stream spec](https://rdf.js.org/stream-spec/)'s `Source`/`Sink`/`Store` over a `SparqStore`): `match(s?, p?, o?, g?)` returns an event-based quad `Stream` that PULLS from `matchStream` (never materialised whole); `import(stream, opts?)` / `remove(stream, opts?)` consume a quad `Stream` and apply it as O(batch) deltas of `opts.chunkSize` quads (default 1024, so the JS heap holds at most one chunk; `0` buffers the whole stream and applies ONE all-or-nothing delta on `end` — with chunking, quads applied before a later `error` stay applied, as in N3.js); `removeMatches(s?, p?, o?, g?)` and `deleteGraph(graph)` mutate by pattern. Every mutation returns a stream that emits `end` only once the delta is actually applied. `deleteGraph` takes a `NamedNode`/`BlankNode`/`DefaultGraph` term or a string — `''` is the default graph, any other string a named-graph IRI (N3.js's convention, except that sparq reads a leading `_:` as an IRI rather than a blank-node graph name). An argument that cannot NAME a graph (a `Variable`, a `Literal`, nothing at all) emits `error` and deletes nothing — in particular a `Variable` no longer falls through to `match`'s "every graph" wildcard and deletes the entire dataset. `new SparqSource(store, { chunkSize })` sets the default for that adapter.
 
@@ -138,7 +138,7 @@ as N-Triples with the same datatype map. Filtering profile violations by `annota
 keeps diagnostics for unresolved ordinary assertion predicates. These options also
 apply to sessions and store checks.
 
-Other named exports from `@sparq-org/sparq`: `DataFactory` (RDF/JS factory: `namedNode`, `blankNode`, `literal`, `variable`, `quad`, ...) and term classes `NamedNode/BlankNode/Literal/Variable/DefaultGraph/Quad`; `init` (idempotent wasm bootstrap); compression helpers `decompress / decompressToString / sniffCodec`; SPARQL helpers `termFromSparqlJson / termToNT / quadsToNQuads / detectQueryForm / SparqlJsonRowsParser`; and the `SparqDictionaryClient` (server dictionary-fetch protocol). `termFromSparqlJson` accepts the SPARQL 1.2 JSON directional-literal shape — `{ type: 'literal', value: 'x', 'xml:lang': 'en', 'its:dir': 'ltr' }` yields a `Literal` with `.language === 'en'`, `.direction === 'ltr'`, and datatype `rdf:dirLangString` (round-tripped by `termToNT` as `"x"@en--ltr`); without `its:dir` the literal stays plain `rdf:langString`. `termToNT` (and so `quadsToNQuads`, `fromQuads`, `addQuads`, `applyDelta`, `match`, `countQuads`) throws on a blank-node label that is not an N-Triples `BLANK_NODE_LABEL`, a language tag that is not a `LANGTAG`, a direction other than `ltr`/`rtl`, or a lone UTF-16 surrogate; IRIs are percent-encoded and literal values escaped.
+Other named exports from `@sparq-org/sparq`: `DataFactory` (RDF/JS factory: `namedNode`, `blankNode`, `literal`, `variable`, `quad`, ...) and term classes `NamedNode/BlankNode/Literal/Variable/DefaultGraph/Quad`; `init` (idempotent wasm bootstrap); compression helpers `decompress / decompressToString / sniffCodec`; SPARQL helpers `termFromSparqlJson / termToNT / quadsToNQuads / detectQueryForm / SparqlJsonRowsParser`; and the `SparqDictionaryClient` (server dictionary-fetch protocol). `termFromSparqlJson` accepts the SPARQL 1.2 JSON directional-literal shape — `{ type: 'literal', value: 'x', 'xml:lang': 'en', 'its:dir': 'ltr' }` yields a `Literal` with `.language === 'en'`, `.direction === 'ltr'`, and datatype `rdf:dirLangString` (round-tripped by `termToNT` as `"x"@en--ltr`); without `its:dir` the literal stays plain `rdf:langString`. `termToNT` (and so `quadsToNQuads`, `fromQuads`, `addQuads`, `applyDelta`, `match`, `countQuads`) throws on a blank-node label that is not an N-Triples `BLANK_NODE_LABEL`, a language tag that is not a `LANGTAG`, a direction other than `ltr`/`rtl`, or a lone UTF-16 surrogate; IRIs are percent-encoded and literal values escaped. A `Quad` as an object is written as an RDF 1.2 triple term `<<( s p o )>>`; one with a graph name, or with a term in the wrong position, throws. `termFromSparqlJson` and `parseNTriples` read triple terms back as `Quad`s.
 
 Raw wasm `Store` (from `../wasm/sparq_wasm.js`, re-exported as `WasmStore` internally) — use only when you need CONSTRUCT/DESCRIBE, batch cursors, or **query-plan introspection**. Methods return SPARQL-JSON / N-Triples / plan-text **strings**, not RDF/JS terms: `Store.load/loadDataset/loadCompressed(text, format)`, `Store.loadBytes(bytes, format)` / `Store.loadBytesWithBase(bytes, format, base)` (ingest a `Uint8Array` directly, `bytes-ingest` bundle only — see below), `Store.loadJsonLdWithContexts(text, contexts)` / `Store.loadDatasetWithContexts(text, contexts)` (JSON-LD with supplied context documents, included in the default npm bundle — see below), `.query(sparql)`, `.queryChunks(sparql)`, `.queryCursor(sparql, batchSize)`, `.queryQuads(sparql)` (CONSTRUCT/DESCRIBE -> N-Triples), `.queryQuadsChunks(sparql, batchSize)`, `.count`, `.ask`, `.askWithMaxRows(sparql, maxRows)`, `.explain(sparql)`, `.explainAnalyze(sparql)`, `.validate(data, shapes, format)` (SHACL report as a JSON **string**, shacl bundle only), `.validateStore(shapes, format)` (the same report over the store's OWN triples, shacl bundle only — see below), `.serialize(format, pretty, indent, abbreviate, prefixes?)` (the store's contents as a Turtle / TriG / JSON-LD **string**, serialize-rdf bundle only — see below), `.parseShaclCompact(text, base?)` (SHACL Compact Syntax → the shapes graph as a Turtle **string**, scs bundle only — see below), `.update`, `.updateInPlace`, `.applyDelta(inserts, deletes)`, `.size`, `.heapBytes()`.
 
@@ -338,7 +338,7 @@ for await (const row of store.queryBindingsStream('SELECT ?s ?o WHERE { ?s ?p ?o
 }
 ```
 
-**RDF/JS match() / countQuads().** Wildcards are `null`/`undefined`/Variable.
+**RDF/JS match() / countQuads().** Wildcards are `null`/`undefined`/Variable. A term that RDF does not allow in its position (a literal predicate) or that no document can hold (a relative IRI) matches nothing. An RDF 1.2 triple term is a `Quad` in the default graph, here and in query results: `store.match(null, null, DF.quad(s, p, o))`.
 
 ```js
 store.match(null, DF.namedNode('http://ex/name'), null);     // -> Quad[]
@@ -521,6 +521,34 @@ const store = Store.load('<a> <b> <c> .', 'ntriples');
 - **Untrusted RDF text.** JSON-LD and RDF/XML that would expand far beyond their size are refused. The other syntaxes are not checked: a short document with one long prefix used many times can exhaust the memory of the module, so cap the size of what you load from strangers.
 - **Errors are JS exceptions.** Every fallible `Store` method (`load*`, `query`, `ask`, `update`, `applyDelta`, `validate`, …) maps a Rust `Err(String)` to a thrown `Error` (wasm-bindgen `JsError`) carrying the engine message (parse error with position, malformed SPARQL, an unrecognised format, a query form routed to the wrong method — e.g. CONSTRUCT through `query`). Wrap calls in `try/catch`; there are no silent failures.
 - **`.free()` — when and on what.** wasm linear memory is NOT GC'd: call `.free()` on every `Store` you create, AND on each cursor object (`QueryChunks` / the `queryCursor` / `queryQuadsChunks` handles) once drained or abandoned. After `.free()` the handle (and any cursor it spawned) must not be touched. In the high-level wrapper use `store.free()` or `using store = await SparqStore.from…()` (`Symbol.dispose`); for the raw `Store`, `break`ing out of a streaming `for…of` over a cursor still requires freeing that cursor. Leaking handles grows the 4 GB wasm heap until the tab/process OOMs.
+
+## Replacing Comunica (`packages/comunica-compat`)
+
+A package with the `QueryEngine` of [Comunica](https://comunica.dev/), for programs that are written
+against it. It is private: built and tested in this repository, not published on npm. Use it also when one
+query has to read several sources, or a source on the web, because `SparqStore` answers only for itself.
+
+```js
+import { QueryEngine } from '@sparq-org/comunica-compat'; // was: '@comunica/query-sparql'
+
+const engine = new QueryEngine();
+const bindings = await engine.queryBindings('SELECT * WHERE { ?s ?p ?o } LIMIT 10', {
+  sources: [store, 'https://example.org/data.ttl', { type: 'sparql', value: 'https://example.org/sparql' }],
+});
+const rows = await bindings.toArray();
+```
+
+- **Same methods and context as Comunica**: `queryBindings`, `queryQuads`, `queryBoolean`, `queryVoid`,
+  `query`, `explain`, `resultToString`; sources and `destination` can be RDF/JS stores, a `SparqStore`,
+  SPARQL endpoints, pattern fragments, documents and text. `@sparq-org/comunica-compat/file` also reads
+  local files.
+- **One source is the fast case.** A single `SparqStore` runs the query itself, and a single endpoint
+  gets it unchanged. Otherwise the quads that the query needs are copied into a store first, so an
+  RDF/JS store that is queried often is better loaded into a `SparqStore` once.
+- **`SERVICE` and JavaScript functions** (`extensionFunctions`, `extensionAggregators`,
+  `serviceExecutors`) work here, though the engine's WebAssembly build has neither.
+- **Tests.** `npm run test:comunica` runs Comunica's own tests at a pinned commit, `npm run test:w3c` the
+  SPARQL tests of the W3C. `suite/expected-failures.json` says what differs and why.
 
 ## Gotchas / feature flags / prerequisites
 

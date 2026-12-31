@@ -8,7 +8,8 @@ import { BlankNode, DataFactory, Literal, NamedNode, Quad } from './terms.js';
 
 // --- SPARQL 1.1 JSON results → RDF/JS terms -----------------------------------------------------
 
-export interface SparqlJsonTerm {
+/** An IRI, a blank node or a literal in SPARQL JSON results. */
+export interface SparqlJsonAtomicTerm {
   type: 'uri' | 'literal' | 'typed-literal' | 'bnode';
   value: string;
   'xml:lang'?: string;
@@ -21,12 +22,21 @@ export interface SparqlJsonTerm {
   datatype?: string;
 }
 
+/** An RDF 1.2 triple term in SPARQL 1.2 JSON results. Its object can be another one. */
+export interface SparqlJsonTripleTerm {
+  type: 'triple';
+  value: { subject: SparqlJsonTerm; predicate: SparqlJsonTerm; object: SparqlJsonTerm };
+}
+
+export type SparqlJsonTerm = SparqlJsonAtomicTerm | SparqlJsonTripleTerm;
+
 export interface SparqlJsonResults {
   head: { vars?: string[] };
   results?: { bindings: Record<string, SparqlJsonTerm>[] };
   boolean?: boolean;
 }
 
+/** The RDF/JS term of a SPARQL JSON term; a triple term becomes a `Quad` in the default graph. */
 export function termFromSparqlJson(term: SparqlJsonTerm): RDF.Term {
   switch (term.type) {
     case 'uri':
@@ -40,21 +50,32 @@ export function termFromSparqlJson(term: SparqlJsonTerm): RDF.Term {
       }
       if (term.datatype !== undefined) return new Literal(term.value, new NamedNode(term.datatype));
       return new Literal(term.value);
+    case 'triple':
+      return tripleTerm(
+        termFromSparqlJson(term.value.subject),
+        termFromSparqlJson(term.value.predicate),
+        termFromSparqlJson(term.value.object),
+      );
     default:
       throw new Error(`unsupported SPARQL JSON term type: ${(term as { type: string }).type}`);
   }
 }
 
-type JsonRow = Record<string, SparqlJsonTerm>;
+function tripleTerm(subject: RDF.Term, predicate: RDF.Term, object: RDF.Term): Quad {
+  return new Quad(subject as RDF.Quad_Subject, predicate as RDF.Quad_Predicate, object as RDF.Quad_Object);
+}
 
-function compactTerm(type: SparqlJsonTerm['type'], rawValue: string, datatype?: string): SparqlJsonTerm {
+type JsonRow = Record<string, SparqlJsonTerm>;
+type CompactType = SparqlJsonAtomicTerm['type'];
+
+function compactTerm(type: CompactType, rawValue: string, datatype?: string): SparqlJsonAtomicTerm {
   const value = detached(rawValue);
   return datatype === undefined ? { type, value } : { type, value, datatype };
 }
 
 interface CompactField {
   name: string;
-  type: SparqlJsonTerm['type'];
+  type: CompactType;
   datatype?: string;
   prefix: string;
   suffix: string;
@@ -129,7 +150,7 @@ function parseRowBatch(buf: string, start: number, end: number): JsonRow[] | und
         const match = field.exec(buf);
         // Leave duplicates and inherited names (including __proto__) to JSON.parse.
         if (!match || match[1]! in row || isMultiDigitIndex(match[1]!)) break batch;
-        const type = match[2] as SparqlJsonTerm['type'];
+        const type = match[2] as CompactType;
         const datatype = match[4] === undefined ? undefined : detached(match[4]);
         row[match[1]!] = compactTerm(type, match[3]!, datatype);
         i = field.lastIndex;
@@ -196,8 +217,9 @@ export class SparqlJsonRowsParser {
     if (this.#done) return [];
     this.#buf += chunk;
     if (!this.#inBindings) {
-      const start = this.#buf.indexOf('"bindings":[');
-      if (start < 0) {
+      // The engine writes no spaces here, but other SPARQL endpoints do.
+      const start = /"bindings"\s*:\s*\[/.exec(this.#buf);
+      if (!start) {
         // The ASK boolean form has no bindings array at all.
         const bool = /"boolean"\s*:\s*(true|false)/.exec(this.#buf);
         if (bool) {
@@ -207,7 +229,7 @@ export class SparqlJsonRowsParser {
         }
         return []; // head not complete yet — keep buffering
       }
-      this.#buf = this.#buf.slice(start + '"bindings":['.length);
+      this.#buf = this.#buf.slice(start.index + start[0].length);
       this.#inBindings = true;
     }
     // queryChunks flushes after a row, with the comma on the next chunk.
@@ -361,7 +383,8 @@ function noLoneSurrogate(value: string, what: string): string {
  * Serialises a term to its N-Triples (and SPARQL constant) form. IRIs are percent-encoded
  * (see {@link escapeIri}) and literal values escaped; a blank-node label that is not a
  * `BLANK_NODE_LABEL`, a language tag that is not a `LANGTAG`, a direction other than
- * `ltr`/`rtl`, or a lone surrogate throws an `Error` instead.
+ * `ltr`/`rtl`, or a lone surrogate throws an `Error` instead. A `Quad` is written as an
+ * RDF 1.2 triple term, `<<( s p o )>>`, and throws if it is not one (see {@link isTripleTerm}).
  */
 export function termToNT(term: RDF.Term): string {
   switch (term.termType) {
@@ -394,21 +417,59 @@ export function termToNT(term: RDF.Term): string {
     }
     case 'DefaultGraph':
       return '';
+    case 'Quad':
+      if (!isTripleTerm(term)) {
+        throw new Error('cannot serialise a quad as a triple term: it has a graph name or a term in the wrong position');
+      }
+      return `<<( ${termToNT(term.subject)} ${termToNT(term.predicate)} ${termToNT(term.object)} )>>`;
     default:
       throw new Error(`cannot serialise term type ${term.termType} to N-Triples`);
   }
 }
 
+/** Whether RDF 1.2 allows `term` as the object of a triple. */
+export function isObject(term: RDF.Term): boolean {
+  switch (term.termType) {
+    case 'NamedNode':
+    case 'BlankNode':
+    case 'Literal':
+      return true;
+    case 'Quad':
+      return isTripleTerm(term);
+    default:
+      return false;
+  }
+}
+
+/** Whether `quad` is an RDF 1.2 triple term: no graph name, and in each position a term that RDF allows there. */
+const isTripleTerm = (quad: RDF.BaseQuad): boolean => quad.graph.termType === 'DefaultGraph' && isRdfQuad(quad);
+
+/** Whether each position of `quad` has a term that RDF 1.2 allows there. */
+export function isRdfQuad({ subject, predicate, object, graph }: RDF.BaseQuad): boolean {
+  return (
+    (subject.termType === 'NamedNode' || subject.termType === 'BlankNode') &&
+    predicate.termType === 'NamedNode' &&
+    isObject(object) &&
+    (graph.termType === 'DefaultGraph' || graph.termType === 'NamedNode' || graph.termType === 'BlankNode')
+  );
+}
+
+/** Whether `term` is a blank node or a triple term with a blank node in it. */
+export function hasBlankNode(term: RDF.Term): boolean {
+  if (term.termType === 'Quad') return hasBlankNode(term.subject) || hasBlankNode(term.object);
+  return term.termType === 'BlankNode';
+}
+
 /**
  * Serialises quads to N-Quads (a superset of N-Triples; default-graph quads
- * produce plain N-Triples lines). The sparq engine folds named graphs into the
- * default graph on load.
+ * produce plain N-Triples lines). An object can be an RDF 1.2 triple term; a subject cannot.
+ * The sparq engine folds named graphs into the default graph on load.
  */
 export function quadsToNQuads(quads: Iterable<RDF.Quad>): string {
   let out = '';
   for (const quad of quads) {
-    if (quad.subject.termType === 'Quad' || quad.object.termType === 'Quad') {
-      throw new Error('RDF 1.2 triple terms are not supported');
+    if (quad.subject.termType === 'Quad') {
+      throw new Error('cannot serialise a triple term as a subject: RDF 1.2 allows it only as an object');
     }
     const graph = quad.graph.termType === 'DefaultGraph' ? '' : ` ${termToNT(quad.graph)}`;
     out += `${termToNT(quad.subject)} ${termToNT(quad.predicate)} ${termToNT(quad.object)}${graph} .\n`;
@@ -464,9 +525,27 @@ function unescapeNT(input: string, pos: number, end: '"' | '>'): { value: string
   throw new Error(`unterminated N-Triples ${end === '"' ? 'literal' : 'IRI'}`);
 }
 
-/** Reads one N-Triples term (IRI / blank node / literal) starting at `pos`. */
+function skipSpace(line: string, pos: number): number {
+  while (line[pos] === ' ' || line[pos] === '\t') pos++;
+  return pos;
+}
+
+/** Reads the three terms of an N-Triples triple or triple term, and the space around them. */
+function parseTerms(line: string, pos: number): { terms: [RDF.Term, RDF.Term, RDF.Term]; next: number } {
+  const s = parseTerm(line, skipSpace(line, pos));
+  const p = parseTerm(line, skipSpace(line, s.next));
+  const o = parseTerm(line, skipSpace(line, p.next));
+  return { terms: [s.term, p.term, o.term], next: skipSpace(line, o.next) };
+}
+
+/** Reads one N-Triples term (IRI / blank node / literal / triple term) starting at `pos`. */
 function parseTerm(line: string, pos: number): { term: RDF.Term; next: number } {
   const c = line[pos];
+  if (line.startsWith('<<(', pos)) {
+    const { terms, next } = parseTerms(line, pos + 3);
+    if (!line.startsWith(')>>', next)) throw new Error('unterminated N-Triples triple term');
+    return { term: tripleTerm(...terms), next: next + 3 };
+  }
   if (c === '<') {
     const { value, next } = unescapeNT(line, pos + 1, '>');
     return { term: new NamedNode(value), next: next + 1 };
@@ -504,7 +583,7 @@ function parseTerm(line: string, pos: number): { term: RDF.Term; next: number } 
  * Parses an N-Triples document (the exact form the engine's CONSTRUCT /
  * DESCRIBE serialiser emits — `<s> <p> <o> .`, one triple per line, absolute
  * IRIs, canonical literal escapes) into RDF/JS {@link Quad}s in the default
- * graph. Blank-node labels are preserved verbatim (the engine freshens
+ * graph. An RDF 1.2 triple term `<<( s p o )>>` becomes a `Quad` as well. Blank-node labels are preserved verbatim (the engine freshens
  * template bnodes per solution, so labels are already globally unique). Blank
  * lines are skipped; a malformed line throws.
  */
@@ -513,20 +592,9 @@ export function parseNTriples(nt: string): Quad[] {
   for (const raw of nt.split('\n')) {
     const line = raw.trim();
     if (line === '') continue;
-    const s = parseTerm(line, 0);
-    let i = s.next;
-    while (line[i] === ' ' || line[i] === '\t') i++;
-    const p = parseTerm(line, i);
-    i = p.next;
-    while (line[i] === ' ' || line[i] === '\t') i++;
-    const o = parseTerm(line, i);
-    quads.push(
-      new Quad(
-        s.term as RDF.Quad_Subject,
-        p.term as RDF.Quad_Predicate,
-        o.term as RDF.Quad_Object,
-      ),
-    );
+    const { terms, next } = parseTerms(line, 0);
+    if (line[next] !== '.') throw new Error(`expected "." after an N-Triples triple, got ${JSON.stringify(line.slice(next, next + 20))}`);
+    quads.push(tripleTerm(...terms));
   }
   return quads;
 }
