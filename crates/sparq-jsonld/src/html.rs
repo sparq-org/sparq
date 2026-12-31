@@ -29,8 +29,24 @@ impl Script {
 
     /// Whether the `profile` parameter of its media type names `profile`. It can name several.
     fn has_profile(&self, profile: &str) -> bool {
-        let parameters = self.media.iter().flat_map(|media| media.split(';').skip(1));
+        let Some(media) = self.media.as_deref() else {
+            return false;
+        };
+        // A quoted parameter can contain semicolons in IRIs and backslash-escaped quotes.
+        let mut quoted = false;
+        let mut escaped = false;
+        let parameters = media.split(|c| {
+            if escaped {
+                escaped = false;
+            } else if quoted && c == '\\' {
+                escaped = true;
+            } else if c == '"' {
+                quoted = !quoted;
+            }
+            c == ';' && !quoted
+        });
         parameters
+            .skip(1)
             .filter_map(|parameter| parameter.split_once('='))
             .any(|(name, value)| {
                 let mut iris = value.trim().trim_matches('"').split_ascii_whitespace();

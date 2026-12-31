@@ -163,6 +163,14 @@ fn a_context_comes_from_the_script_with_its_profile() {
         &format!(r#"Application/LD+JSON; charset=utf-8; Profile="http://ex/other {context}""#),
         "https://ex/context",
     );
+    let list = script(
+        &format!(r#"application/ld+json;profile="http://ex/other;v=1 {context}";charset=utf-8"#),
+        "https://ex/list",
+    );
+    let unrelated = script(
+        &format!(r#"application/ld+json;note="escaped \";profile={context}""#),
+        "https://ex/unrelated",
+    );
     let other = script(
         "application/ld+json;profile=http://www.w3.org/ns/json-ld#frame",
         "https://ex/frame",
@@ -177,6 +185,8 @@ fn a_context_comes_from_the_script_with_its_profile() {
             format!("{data}{other}{quoted}{second}"),
             "https://ex/context",
         ),
+        (format!("{data}{list}{second}"), "https://ex/list"),
+        (format!("{data}{unrelated}{plain}"), "https://ex/context"),
         // Without such a script it is the first one, as for a document.
         (format!("{data}{other}"), "https://ex/data"),
     ] {
