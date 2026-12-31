@@ -481,6 +481,26 @@ fn container_list_omits_members_the_session_may_not_read() {
     assert!(!text.contains("secret"), "{text}");
 }
 
+/// The same for a member that is a stored document, which only its rules keep off the list.
+#[test]
+fn container_list_omits_a_stored_document_the_session_may_not_read() {
+    let link = "<https://pod.ex/notes/> <http://www.w3.org/ns/ldp#contains> \
+                <https://pod.ex/secret/s1> <https://pod.ex/notes/> .";
+    let pod = Graph::load_dataset(&format!("{POD_NQ}{link}"), "nquads").unwrap();
+    let config = SolidServerConfig {
+        agent: Some(ALICE.to_string()),
+        ..SolidServerConfig::default()
+    };
+    let mut alice = SolidMcpServer::with_config(PodStore::new(pod), config).unwrap();
+    let notes = json!({"url": "https://pod.ex/notes/"});
+    let (text, is_err) = tool(&mut alice, "container_list", notes);
+    assert!(
+        !is_err && text.contains("https://pod.ex/notes/n1"),
+        "{text}"
+    );
+    assert!(!text.contains("secret"), "{text}");
+}
+
 /// gh #5287 review: a STRUCTURAL container (no stored document, but granted inherited
 /// modes by the authorization view) must not be listed either. Here the readable root
 /// links to `hidden/`, which has no document of its own, and the only thing beneath it is
@@ -1472,6 +1492,16 @@ fn anonymous_session_fails_closed_everywhere() {
     assert!(!is_err, "query never errors on authorization: {text}");
     let v: Value = serde_json::from_str(&text).unwrap();
     assert_eq!(v["results"]["bindings"].as_array().unwrap().len(), 0);
+}
+
+#[test]
+fn a_request_may_be_as_long_as_the_cap() {
+    let mut s = server_for(ALICE, false);
+    let ping = r#"{"jsonrpc":"2.0","id":1,"method":"ping"}"#;
+    s.set_max_request_bytes(Some(ping.len()));
+    assert_eq!(rpc(&mut s, ping)["result"], json!({}));
+    s.set_max_request_bytes(Some(ping.len() - 1));
+    assert_eq!(rpc(&mut s, ping)["error"]["code"], -32600);
 }
 
 #[test]

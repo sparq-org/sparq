@@ -309,17 +309,22 @@ fn limits_are_checked_before_review() {
     let mut args = edit(&[]);
     args["changes"]["added"] = json!(vec![name("x"); 10_000]);
     args["shapes"] = json!("[ broken");
-    refused(&mut server, args, "10000");
-    let mut deep = json!(0);
-    for _ in 0..65 {
-        deep = json!([deep]);
-    }
-    for key in ["changes", "based_on"] {
-        let mut args = edit(&[name("Anna")]);
-        args["based_on"] = describe(&mut server, SHAPES);
-        args[key]["extra"] = deep.clone();
-        args["shapes"] = json!("[ broken");
-        refused(&mut server, args, "nest");
+    refused(&mut server, args.clone(), "10000");
+    args["changes"]["added"].as_array_mut().unwrap().pop();
+    refused(&mut server, args, "invalid SHACL shapes graph");
+    // The member itself is one level below the argument.
+    let deepest = sparq_shacl::path::MAX_DEPTH - 1;
+    for (key, next_check) in [("changes", "`extra`"), ("based_on", "shapes graph")] {
+        for wrap in [|inner| json!([inner]), |inner| json!({ "x": inner })] {
+            let mut args = edit(&[name("Anna")]);
+            args["based_on"] = describe(&mut server, SHAPES);
+            args["shapes"] = json!("[ broken");
+            let nested: Value = (0..deepest).fold(json!(0), |inner, _| wrap(inner));
+            args[key]["extra"] = nested.clone();
+            refused(&mut server, args.clone(), next_check);
+            args[key]["extra"] = wrap(nested);
+            refused(&mut server, args, "nested too deeply");
+        }
     }
     for key in ["changes", "based_on", "shapes"] {
         let mut small = McpServer::with_config(
