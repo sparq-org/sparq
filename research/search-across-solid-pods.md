@@ -518,7 +518,7 @@ tests with recorded replies, runs without one.
 The example `measure` of `sparq-pod-mirror` prints the tables behind this section:
 
 ```sh
-cargo run --release -p sparq-pod-mirror --example measure -- pods 100 0,100,600,2500
+cargo run --release -p sparq-pod-mirror --example measure -- pods 100 0,100,600
 cargo run --release -p sparq-pod-mirror --example measure -- vectors 384,1024 10000,100000,1000000
 ```
 

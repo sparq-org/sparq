@@ -2,7 +2,7 @@
 //!
 //! ```sh
 //! # Copy the pods, or ask them each time? 100 pods with more and more notes in each.
-//! cargo run --release -p sparq-pod-mirror --example measure -- pods 100 0,100,1000
+//! cargo run --release -p sparq-pod-mirror --example measure -- pods 100 0,100,600
 //! # How long does the exact search by meaning take? Vectors with 384 and 1024 numbers.
 //! cargo run --release -p sparq-pod-mirror --example measure -- vectors 384,1024 10000,100000
 //! ```
@@ -178,26 +178,31 @@ fn pods(count: usize, notes: usize) {
         cost.row(&format!("{}: copy", question.name), rows);
         solutions.push(rows);
     }
+    let options = StreamOptions {
+        workers: WORKERS,
+        ..StreamOptions::default()
+    };
     for (question, rows) in questions.iter().zip(solutions) {
-        // The tokens of the first client end while the largest pods answer.
-        let http = testbed.client(&reader);
         for (how, bind_join) in [
             ("ask", BindJoin::None),
             ("ask, sending values", BindJoin::Values),
         ] {
-            let members = members(&testbed, &http, bind_join);
-            let options = StreamOptions {
-                workers: WORKERS,
-                ..StreamOptions::default()
-            };
-            // Without probes: with pods as small as these, they cost more than they save.
-            let federation = Federation::new(&members).with_options(options);
-            let (cost, answer) = Cost::of(&testbed, count, || federation.query(&question.sparql));
-            let Answer::Solutions(found) = answer.expect("an answer") else {
-                panic!("each question is a SELECT query");
-            };
-            assert_eq!(found.rows.len(), rows, "{}", question.name);
-            cost.row(&format!("{}: {how}", question.name), rows);
+            let (cost, answer) = Cost::of(&testbed, count, || {
+                // A new client each time, because its tokens end after five minutes.
+                let members = members(&testbed, &testbed.client(&reader), bind_join);
+                // Without probes: with pods as small as these, they cost more than they save.
+                let federation = Federation::new(&members).with_options(options.clone());
+                federation.query(&question.sparql)
+            });
+            let name = format!("{}: {how}", question.name);
+            match answer {
+                Ok(Answer::Solutions(found)) => {
+                    assert_eq!(found.rows.len(), rows, "{name}");
+                    cost.row(&name, rows);
+                }
+                // With many hits in large pods it can take longer than five minutes.
+                answer => println!("| {name} | | | | | {answer:?} |"),
+            }
         }
     }
 }
