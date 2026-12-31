@@ -139,6 +139,7 @@ jobs:
           python3 scripts/check-skill-frontmatter.py
           python3 scripts/check-no-dyn-dispatch.py
           python3 scripts/check-advisory-registry.py
+          python3 scripts/model_tags.py --check
           python3 bench/zk-compose/scripts/constraint_pack.py --check
           python3 site/scripts/gen-vcq-requirements.py --check
           python3 site/scripts/check-vcq-methods.py
@@ -159,6 +160,7 @@ jobs:
           python3 scripts/tests/test_raw_commitment_signers.py
           python3 scripts/tests/test_banned_terminology.py
           python3 scripts/check-terminology.py --self-test
+          python3 scripts/tests/test_model_tags.py
 
           # Shell scripts and run steps, including composite actions outside .github.
           # needs: tools **/*.sh **/action.y*ml
@@ -205,6 +207,9 @@ jobs:
 
           # needs: tools bench/sp2b/**
           python3 scripts/tests/test_resource_paper.py
+
+          # needs: bench/wasm-compare/** bench/sp2b/** bench/watdiv/**
+          node --test bench/wasm-compare/series.test.mjs bench/wasm-compare/browser/*.test.mjs
 
           # needs: tools crates/*/Cargo.toml
           python3 scripts/tests/test_mutation_sweep.py

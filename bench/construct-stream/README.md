@@ -1,9 +1,10 @@
 <!-- sq-0kq6k — streamed-vs-buffered CONSTRUCT/DESCRIBE response measurement. -->
 # Streamed vs buffered CONSTRUCT / DESCRIBE responses
 
-Measures what wiring `sparq-server`'s CONSTRUCT / DESCRIBE response body through a chunk sink
-(`stream_graph_result`, `crates/sparq-server/src/http.rs`) actually buys, against the real
-buffered path — **peak RSS** and **time-to-first-byte**. Registered as `construct-stream` in
+A CONSTRUCT query exercises the shared CONSTRUCT / DESCRIBE response path in `sparq-server`
+through `stream_graph_result` in `crates/sparq-server/src/http.rs`.
+The runner compares **peak RSS** and
+**time-to-first-byte** against the buffered path. Registered as `construct-stream` in
 [`bench/benchmarks.d/construct-stream.toml`](../benchmarks.d/construct-stream.toml).
 
 ```bash
@@ -25,7 +26,10 @@ that is why the streaming change deliberately left it on the buffered path.) So:
 | `streamed` | `GET` | answers after the first chunk, streams the rest |
 
 Each arm gets its **own server process**: `VmHWM` is a monotonic high-water mark, so one
-process cannot report a before and an after.
+process cannot report a before and an after. The full run warms each arm once,
+then reports median times over `CS_ITERS` requests (default 5). Linux `VmHWM`
+includes startup and warmup. If `/proc` cannot supply it, the table shows zero
+for peak RSS. Smoke mode checks agreement only.
 
 Only the **TTFB** and **peak RSS** columns are like-for-like. `HEAD` transfers no body, so the
 two `total` columns are not comparable to each other and the script says so in its own output.

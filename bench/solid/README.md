@@ -1,7 +1,7 @@
 <!-- [OPUS-4.8] sq-k0km — Solid WAC/ACP auth-view feed for the CI bench dashboard. -->
 # Solid WAC/ACP auth-view feed
 
-A small, self-asserting per-commit runner that feeds the dashboard's **Solid /
+A small, self-asserting main-branch runner that feeds the dashboard's **Solid /
 access-control family** card so it stops rendering "not yet reported". It mirrors
 the LUBM / SHACL / HDT / RSP template: a crate-example runner wrapped by a
 `run.sh` built around a **deterministic count gate**.
@@ -18,9 +18,9 @@ is not a quiet bench instance) and are **NOT** harvested. What IS harvested and
 asserted are the **deterministic structural counts** — a pure function of the
 **fixed** in-crate fixture, so they are byte-stable across machines: how many
 named graphs / quads the fixture holds, how many triples each materialised auth
-view contains, how many graphs are visible to ALICE, and the authorized-subset
-row count of the title query (the `query_as` vs `query_as_rewrite` paths
-assert-equal in the example).
+view contains, how many graphs are visible to ALICE, and the full and authorized
+row counts of the title query. The example checks `query_as` with an explicit
+union against `query_as_rewrite`. A bare pattern sees an empty default graph.
 
 There is **no competitor perf column**: no Solid peer engine computes a
 like-for-like WAC/ACP auth view, and this suite is `featured = false` in

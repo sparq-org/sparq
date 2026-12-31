@@ -26,7 +26,8 @@ Engines, over the SAME FedShop-shaped federated queries:
 multisets must agree across engines BEFORE any timing is reported**; per-member
 request counts + source-selection precision/recall (vs *measured* per-member
 block-relevance ground truth) are always reported alongside wall time.
-A virtual cell has a time only if its answer equals the explicit one, and for sparq a
+At least two explicit engines must return results to time a query. Disagreement
+fails the run, as does a run with no sparq–Comunica agreement. A virtual cell has a time only if its answer equals the explicit one, and for sparq a
 different answer fails the run.
 
 Timing regimes differ by engine nature and are recorded in the results JSON, not
@@ -42,7 +43,9 @@ bash bench/federation/run.sh --smoke   # acceptance: one query, sparq-vs-Comunic
 bash bench/federation/run.sh           # full panel: 5 queries, timed, explicit + virtual
 ```
 
-Comunica is installed **at gather time** into `bench/federation/node_modules`
+The full panel takes the minimum of `FED_ITERS` runs (default 5) on `FED_SCALE`
+products (default 500, or 40 in smoke mode). The wrapper installs `n3` alongside
+Comunica **at gather time** into `bench/federation/node_modules`
 (git-ignored, never a committed dependency); the resolved npm version is recorded
 in the results JSON. Default spec `@comunica/query-sparql@^5`, which needs Node ≥ 22.
 Results: `bench/competitor-results/federation-fedshop-<UTC>.json` (git-ignored).

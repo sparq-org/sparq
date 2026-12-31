@@ -210,10 +210,11 @@ export function ZkCircuitCostBreakdown() {
         <div className="rounded-lg border bg-card p-4 text-sm">
           <p className="mb-1.5 font-medium">Browser single-thread overhead (~4.2×)</p>
           <p className="text-muted-foreground">
-            The deployed GitHub Pages demo is forced single-threaded: bb.js worker fan-out
-            needs <code className="font-mono">SharedArrayBuffer</code>, which requires
-            cross-origin isolation that Pages cannot set. A COI service-worker shim is the
-            lever that unlocks multithreaded proving.
+            bb.js worker fan-out needs{" "}
+            <code className="font-mono">SharedArrayBuffer</code>, which requires cross-origin
+            isolation that GitHub Pages cannot set. The car-hire showcase gets it from a
+            service worker and proves on several threads; the same demo inside the
+            capabilities gallery proves on one.
           </p>
           {ZK_LIVE_MEMBER && (
             <p className="mt-2 text-muted-foreground">

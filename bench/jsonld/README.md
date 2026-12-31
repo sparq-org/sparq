@@ -28,13 +28,16 @@ bash bench/jsonld/run.sh --smoke     # offline, sparq-only, self-asserting (exit
 bash bench/jsonld/run.sh --gather    # + peers (gather-only, never committed deps)
 ```
 
-`--smoke` asserts: expand deep-equality vs the vendored jsonld.js-generated
+Smoke mode is the default. Set `BENCH_JSONLD` to use a different example binary.
+It checks expand deep-equality vs the vendored jsonld.js-generated
 expectations, flatten/toRdf dataset-equality, compact losslessness, the deterministic
 anchors in [`expected.tsv`](./expected.tsv), and a NEGATIVE self-test (the comparator
 must be able to say NO — the gate is proven non-vacuous on every run).
 
-`--gather` (delegates to [`gather.py`](./gather.py)) needs: `npm install jsonld` in a
-scratch dir (`--node-path <its node_modules>`), and optionally `TITANIUM_CP` pointing
+`--gather` runs the smoke checks first, then calls [`gather.py`](./gather.py)
+with `--iters 50 --warmup 5` by default. For jsonld.js, install `jsonld` in a
+scratch directory and pass `--node-path` with its `node_modules` path after
+`--gather`. For Titanium, set `TITANIUM_CP` pointing
 at the five pinned jars (see [`scripts/bench-adapters/jsonld_adapter.py`](../../scripts/bench-adapters/jsonld_adapter.py)).
 Envelopes land in `bench/competitor-results/` (git-ignored) with env metadata; all
 timings are advisory wall-clock — work-box numbers are NON-canonical and never
@@ -69,7 +72,8 @@ and wasm exports of each. Neither build installs a document loader.
 The probe checks every generated triple after timing. Small documents use
 warmed `Graph::load_str` batches in alternating paired processes. The latency
 decision uses a percentile bootstrap interval for the median paired
-current/baseline ratio. Passing requires its upper endpoint to be at most one.
+current/baseline ratio. `latency_pass` requires its upper endpoint to be at most one. Check this field
+and `reader_sample_pass` in the JSON. A false value does not set the exit code.
 The file comparison times `Graph::load_reader` with a configurable number
 of distinct subjects and reports throughput and Linux peak resident memory.
 Timeouts and process failures are recorded separately. The address-space

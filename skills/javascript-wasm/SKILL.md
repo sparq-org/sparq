@@ -179,12 +179,14 @@ bytes)` is the opt-in persistent constructor: the same in-memory pod behind a jo
 decorator. `snapshot()` returns the bytes to persist (`undefined` for a pod built with `new`), and
 `snapshotRevision()` is a monotonic mutation counter so a host can skip a flush when nothing moved.
 
-The Solid host's persistence journal also records `Store::append` insert lines without
-reading the target. Journal format version 2 replays these append records after their
-resource is created; the decoder still accepts version 1 snapshots. Insert-only PATCH
+The Solid host's persistence journal has one record for each resource, where the resource was
+created, with the body that the pod holds: a replacement takes the place of the old body, and
+`Store::append` insert lines join it without reading the target. A pod that is nearly full
+therefore fits in its limits again when it is restored. Snapshots of earlier versions, with
+separate append records and superseded bodies, are folded in the same way before the replay.
+Insert-only PATCH
 journals a child creation after it commits, or the append if another writer created
-the child first. A replacement or delete folds away earlier append records when
-no retained container dependency prevents that fold. Insert-only PATCH without Read
+the child first. Insert-only PATCH without Read
 refuses every `If-Match` and
 `If-None-Match` header, including `*`, before looking up the target. Reader-triggered
 folding and complete merged-body caching use the core store's snapshot rules
@@ -203,9 +205,9 @@ IndexedDB) and the flush policy stay in the host. A `Store` that awaits a JS pro
 is not available: the trait is `Send + Sync` and every `JsValue` is `!Send`. The encoding folds
 superseded writes and deleted resources away, so it tracks current contents rather than full
 history. Restart replays the writes, so `Last-Modified` becomes the replay instant, while the
-body-derived `ETag` of a full write is unchanged. Replayed inserts receive fresh
-opaque ETags; a pre-restart `If-None-Match` for those resources receives a fresh
-representation. An owner ACL is provisioned only when the
+body-derived `ETag` of a full write is unchanged. A resource with inserted lines had an
+opaque `ETag` and gets a body-derived one; a pre-restart `If-None-Match` for it receives a
+fresh representation. An owner ACL is provisioned only when the
 restored pod has none, so a restart never reverts an ACL the owner edited; a snapshot that cannot be
 decoded or replayed is refused rather than booting a partly-populated pod.
 

@@ -77,14 +77,21 @@ fn parses_iso8601_and_integer_durations() {
 /// declaration and in the WHERE.
 #[test]
 fn rejects_window_variables() {
-    let decl_var = "SELECT * WHERE { WINDOW <http://ex/w> { ?s ?p ?o } }\n\
-                    FROM NAMED WINDOW ?w ON <http://ex/s> RANGE 10";
-    assert!(RspqlQuery::parse(decl_var).is_err());
+    for variable in ["?w", "$w"] {
+        let decl_var = format!(
+            "SELECT * WHERE {{ WINDOW <http://ex/w> {{ ?s ?p ?o }} }}\n\
+             FROM NAMED WINDOW {variable} ON <http://ex/s> RANGE 10"
+        );
+        let e = RspqlQuery::parse(&decl_var).unwrap_err();
+        assert!(e.contains("window VARIABLES"), "got: {e}");
 
-    let where_var = "SELECT * WHERE { WINDOW ?w { ?s ?p ?o } }\n\
-                     FROM NAMED WINDOW <http://ex/w> ON <http://ex/s> RANGE 10";
-    let e = RspqlQuery::parse(where_var).unwrap_err();
-    assert!(e.contains("WINDOW variables"), "got: {e}");
+        let where_var = format!(
+            "SELECT * WHERE {{ WINDOW {variable} {{ ?s ?p ?o }} }}\n\
+             FROM NAMED WINDOW <http://ex/w> ON <http://ex/s> RANGE 10"
+        );
+        let e = RspqlQuery::parse(&where_var).unwrap_err();
+        assert!(e.contains("WINDOW variables"), "got: {e}");
+    }
 }
 
 /// Malformed headers and missing pieces error rather than silently mis-parse.

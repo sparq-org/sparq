@@ -9,9 +9,11 @@ provenance). -->
 
 # Comparative benchmarking EVERYTHING — program design record
 
-**Status:** design record / program decomposition. **Date:** 2026-07-07.
-**Epic:** `sq-hmd7l` (28 child beads, listed in §6). **Stage:** Fable architect —
-decomposition only; the fleet implements.
+**Status:** the plan of 7 July 2026, carried out for most axes. Each axis has a record
+`research/gap-<axis>-2026-07.md` that says what was measured, and on which machine.
+[`bench/CATALOG.md`](../bench/CATALOG.md) lists the runners and
+`bench/canonical-competitor-results/` holds the raw results. **Epic:** `sq-hmd7l` (28 parts, listed
+in §6).
 
 **Mandate (maintainer, 2026-07-07, verbatim):** "set up to do comparative benchmarking
 on _everything_ - not just sparql but _everything_ where you can do a comparison

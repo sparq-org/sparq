@@ -76,3 +76,39 @@ test("site decoding goes through @sparq/client, not a site-local codec copy (#51
   assert.match(source, /decompressDatasetBytes,[\s\S]*from "@sparq\/client"/);
   assert.doesNotMatch(source, /fzstd|DecompressionStream/);
 });
+
+test("invalid UTF-8 inside an RDF literal is never replaced silently", async () => {
+  const bytes = Buffer.concat([Buffer.from('<urn:a> <urn:p> "'), Buffer.from([0xff]), Buffer.from('" .')]);
+  await assert.rejects(bytesToRdf(bytes, "bad.nt"), TypeError);
+  await assert.rejects(bytesToRdf(gzipSync(bytes), "bad.nt.gz"), TypeError);
+});
+
+test("explicit format wins over media type and compressed or plain file names", async () => {
+  const bytes = Buffer.from(SAMPLE_NT);
+  const options = { contentType: "application/n-quads; charset=utf-8" };
+  assert.equal((await bytesToRdf(bytes, "data.ttl", options)).format, "nquads");
+  for (const [data, name] of [[bytes, "data.ttl"], [gzipSync(bytes), "data.ttl.gz"]]) {
+    assert.deepEqual(await bytesToRdf(data, name, { ...options, explicitFormat: "ntriples" }),
+      { text: SAMPLE_NT, format: "ntriples" });
+  }
+});
+
+test("unknown content types cannot masquerade as compression codecs", async () => {
+  const bytes = Buffer.from(SAMPLE_NT);
+  const result = await bytesToRdf(bytes, "https://ex/data.nt", { contentType: "constructor" });
+  assert.deepEqual(result, { text: SAMPLE_NT, format: "ntriples" });
+});
+
+test("the upload decoder uses the same magic as the file picker", async () => {
+  const bytes = gzipSync(Buffer.from(SAMPLE_NT));
+  assert.equal(archiveCodecForFile(bytes, "example.nt.zip"), "gzip");
+  assert.deepEqual(await bytesToRdf(bytes, "example.nt.zip"), { text: SAMPLE_NT, format: "ntriples" });
+});
+
+test("URL imports keep their declared archive type ahead of other signals", async () => {
+  const bytes = gzipSync(Buffer.from(SAMPLE_NT));
+  const url = "https://ex/data.nt.zip";
+  assert.deepEqual(await bytesToRdf(bytes, url, { contentType: "application/gzip" }),
+    { text: SAMPLE_NT, format: "ntriples" });
+  await assert.rejects(bytesToRdf(bytes, url), /zip/i);
+});

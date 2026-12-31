@@ -32,6 +32,9 @@ import unittest
 from contextlib import redirect_stdout
 from pathlib import Path
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from _yaml_seam import yaml_or_local_skip  # noqa: E402
+
 REPO_ROOT = Path(__file__).resolve().parent.parent.parent
 ASSEMBLER = REPO_ROOT / "scripts" / "assemble-feature-matrix.py"
 GOLDEN = Path(__file__).resolve().parent / "feature-matrix-legnames.golden.txt"
@@ -47,6 +50,7 @@ ADVISORY_RE = re.compile(r"\b(advisory|informational)\b", re.IGNORECASE)
 
 
 def _load_assembler():
+    yaml_or_local_skip(whole_file=False)
     spec = importlib.util.spec_from_file_location("assemble_feature_matrix", ASSEMBLER)
     mod = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(mod)
@@ -182,7 +186,7 @@ class TestFeatureMatrixAssemble(unittest.TestCase):
         )
 
     def test_every_fragment_is_a_clean_leg_list(self):
-        import yaml  # noqa: PLC0415  (lazy: only when the test runs)
+        yaml = yaml_or_local_skip(whole_file=False)
 
         self.assertTrue(FRAGMENT_DIR.is_dir(), f"missing {FRAGMENT_DIR}")
         frags = sorted(FRAGMENT_DIR.glob("*.yml"))
@@ -565,7 +569,7 @@ class TestTierBehaviorPreservation(unittest.TestCase):
 class TestAssembleFailureAnnotation(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        import yaml  # noqa: PLC0415  (lazy: only when the test runs)
+        yaml = yaml_or_local_skip(whole_file=False)
 
         workflow = yaml.safe_load(WORKFLOW.read_text(encoding="utf-8"))
         cls.setup_steps = workflow["jobs"]["setup"]["steps"]
@@ -804,7 +808,7 @@ class TestGroupedWorkflowWiring(unittest.TestCase):
 
     @classmethod
     def setUpClass(cls):
-        import yaml  # noqa: PLC0415
+        yaml = yaml_or_local_skip(whole_file=False)
 
         cls.text = WORKFLOW.read_text(encoding="utf-8")
         cls.wf = yaml.safe_load(cls.text)
@@ -923,7 +927,7 @@ class TestReportWorkflowTrustBoundary(unittest.TestCase):
 
     @classmethod
     def setUpClass(cls):
-        import yaml  # noqa: PLC0415
+        yaml = yaml_or_local_skip(whole_file=False)
 
         cls.text = REPORT_WORKFLOW.read_text(encoding="utf-8")
         cls.wf = yaml.safe_load(cls.text)
