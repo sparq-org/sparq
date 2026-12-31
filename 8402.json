@@ -9,9 +9,9 @@
  "reruns": 1,
  "built_with": "",
  "fixes_main": "",
- "note": "main changed one of its crates, so ci-fast was started again.",
+ "note": "ci-fast ended as failure, inspect the run and fix it. If main caused it and main is fixed, re-run the failed job, which tests current main.",
  "side_check_ok": "",
- "state": "waiting",
+ "state": "stuck",
  "requested": [
   52907321502,
   1
