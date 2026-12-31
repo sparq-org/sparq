@@ -1,0 +1,14 @@
+{
+ "pr": 8292,
+ "sha": "b0497d3f7ef114ad640526dee0ad43e3441efd8e",
+ "title": "feat(text): search in named graphs",
+ "message": "",
+ "thread": "cmsg_01SxfworQBfyevnJT75QXMSGNDRnoou2gtdF51g3ZaPv6U",
+ "joined": "2026-12-31T03:10:29.981346+00:00",
+ "hold_from": "2026-12-31T03:10:29.981346+00:00",
+ "reruns": 0,
+ "built_with": "",
+ "fixes_main": "",
+ "note": "",
+ "side_check_ok": ""
+}
