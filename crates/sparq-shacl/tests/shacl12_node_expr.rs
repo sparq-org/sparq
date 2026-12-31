@@ -469,15 +469,12 @@ fn numeric_order_refines_float_ties_and_keeps_large_lexicals_exact() {
 }
 
 #[test]
-fn sum_preserves_exact_digits_and_distinguishes_capacity_from_failure() {
+fn sum_preserves_exact_digits_and_fails_beyond_its_capacity() {
     assert_eq!(
         eval("[shnex:sum (9007199254740992 1)]").unwrap(),
         ints(&[9007199254740993])
     );
-    assert_eq!(
-        eval("[shnex:sum (340282366920938463463374607431768211456000 1)]").unwrap(),
-        vec![]
-    );
+    assert!(eval("[shnex:sum (340282366920938463463374607431768211456000 1)]").is_err());
     assert!(eval("[shnex:sum [shnex:instancesOf 42]]").is_err());
 }
 
@@ -853,4 +850,111 @@ fn a_host_limit_survives_nested_calls_and_ends_with_the_review() {
     let error = with_query_budget(cancelled, |_| panic!("cancelled before review")).unwrap_err();
     assert_eq!(error, "query budget exceeded (cancelled)");
     assert_eq!(read().unwrap().len(), 3);
+}
+
+/// `shnex:if` compares its condition with `true` as a term.
+#[test]
+fn only_the_term_true_selects_then() {
+    for (condition, expected) in [
+        ("true", 1),
+        ("\"true\"^^xsd:boolean", 1),
+        ("\"1\"^^xsd:boolean", 2),
+        ("\" true \"^^xsd:boolean", 2),
+        ("false", 2),
+        ("\"true\"", 2),
+        ("(true true)", 2),
+        ("[]", 2),
+    ] {
+        let expr = format!("[shnex:if {condition}; shnex:then 1; shnex:else 2]");
+        assert_eq!(eval(&expr).unwrap(), ints(&[expected]), "{condition}");
+    }
+}
+
+#[test]
+fn the_sum_of_anything_but_numbers_is_a_failure() {
+    for member in ["\"a\"", "\"1\"", "ex:a", "true", "\"x\"^^xsd:integer"] {
+        for list in [format!("(1 {member})"), format!("({member} 1)")] {
+            assert!(eval(&format!("[shnex:sum {list}]")).is_err(), "{list}");
+        }
+    }
+    assert_eq!(eval("[shnex:sum []]").unwrap(), ints(&[0]));
+}
+
+/// Literals are nodes of a graph too, for `shnex:nodesMatching` as for `sh:targetWhere`.
+#[test]
+fn matching_nodes_can_be_literals() {
+    let data = graph("ex:a ex:p 7, 12, ex:b . ex:b ex:q 12 .");
+    let shape = "[sh:minInclusive 10]";
+    let shapes = graph(&format!(
+        "ex:Decl ex:expr [shnex:nodesMatching {shape}] .
+         ex:S a sh:NodeShape; sh:targetWhere {shape}; sh:nodeKind sh:IRI ."
+    ));
+    assert_eq!(run(&data, &shapes, &Scope::default()).unwrap(), ints(&[12]));
+    let results = sparq_shacl::validate(&data, &shapes).results;
+    let focus: Vec<_> = results.into_iter().map(|r| r.focus_node).collect();
+    assert_eq!(focus, ints(&[12]));
+}
+
+/// An argument with an error is an error of `sparql:bound`, and one without a node is unbound.
+#[test]
+fn bound_tells_an_error_from_an_unbound_argument() {
+    let no = vec![Literal::from(false).into()];
+    assert_eq!(eval("[sparql:bound ([])]").unwrap(), no);
+    assert!(eval("[sparql:bound ((1 2))]").is_err());
+    assert!(eval("[sparql:bound ([shnex:instancesOf 42])]").is_err());
+}
+
+#[test]
+fn parameters_of_the_wrong_type_are_refused() {
+    let nodes = "shnex:nodes (3 5 1)";
+    let order = "shnex:orderBy [shnex:var \"focusNode\"]";
+    for (expr, expected) in [
+        ("shnex:limit 2".to_string(), vec![3, 5]),
+        (
+            "shnex:limit \"2\"^^xsd:nonNegativeInteger".into(),
+            vec![3, 5],
+        ),
+        ("shnex:limit 0".into(), vec![]),
+        ("shnex:limit 99999999999999999999999".into(), vec![3, 5, 1]),
+        ("shnex:offset 1".into(), vec![5, 1]),
+        ("shnex:offset 1; shnex:limit 1".into(), vec![5]),
+        (order.into(), vec![1, 3, 5]),
+        (format!("{order}; shnex:desc false"), vec![1, 3, 5]),
+        (format!("{order}; shnex:desc true"), vec![5, 3, 1]),
+    ] {
+        let expr = format!("[{nodes}; {expr}]");
+        assert_eq!(eval(&expr).unwrap(), ints(&expected), "{expr}");
+    }
+    for value in ["-1", "\"2\"", "2.0", "ex:Two", "[]", "\"x\"^^xsd:integer"] {
+        for parameter in ["shnex:limit", "shnex:offset"] {
+            let expr = format!("[{nodes}; {parameter} {value}]");
+            assert!(eval(&expr).is_err(), "{expr}");
+        }
+    }
+    for value in ["1", "\"true\"", "\"yes\"^^xsd:boolean", "ex:Yes"] {
+        let expr = format!("[{nodes}; {order}; shnex:desc {value}]");
+        assert!(eval(&expr).is_err(), "{expr}");
+    }
+}
+
+/// Which of two functions or values is meant is not left to the order of the statements.
+#[test]
+fn an_expression_has_one_function_and_one_value_for_each_parameter() {
+    let order = "shnex:orderBy [shnex:var \"focusNode\"]";
+    for expr in [
+        format!("shnex:nodes (3 5 1); {order}; shnex:limit 1"),
+        format!("shnex:nodes (3 5 1); {order}; shnex:limit 1; shnex:offset 1"),
+        "shnex:count (1); shnex:sum (1)".into(),
+        "shnex:count (1); sh:sum (1)".into(),
+        "shnex:count (1), (2)".into(),
+        "shnex:count (1); sh:count (2)".into(),
+        "shnex:nodes (1), (2); shnex:limit 1".into(),
+        "shnex:if true; shnex:then 1, 2".into(),
+        "shnex:pathValues ex:p; shnex:var \"focusNode\"".into(),
+    ] {
+        assert!(eval(&format!("[{expr}]")).is_err(), "{expr}");
+    }
+    // Other statements about the expression don't change what it means.
+    let commented = "[shnex:count (4 5); rdfs:comment \"two\", \"deux\"]";
+    assert_eq!(eval(commented).unwrap(), ints(&[2]));
 }

@@ -133,10 +133,31 @@ pub(crate) fn prefixes(g: &GraphView, roots: &[Term], assemble: impl FnOnce() ->
     block
 }
 
+/// Notes while parsing within [`shared`] that a statement of `node` with the SHACL predicate
+/// `local` breaks a syntax rule. The same note counts once.
+pub(crate) fn note(node: &Term, local: &'static str, message: &'static str) {
+    if counts_text() {
+        NOTES.with_borrow_mut(|notes| {
+            let next = notes.len();
+            notes.entry((node.clone(), local, message)).or_insert(next);
+        });
+    }
+}
+
+/// The notes since the last call, in their order.
+pub(crate) fn take_notes() -> Vec<Note> {
+    let mut notes: Vec<_> = NOTES.take().into_iter().collect();
+    notes.sort_unstable_by_key(|(_, at)| *at);
+    notes.into_iter().map(|(note, _)| note).collect()
+}
+
 /// The subject and predicate of the first value that [`take_text`] refused since the last call.
 pub(crate) fn take_left_out() -> Option<(Term, Term)> {
     LEFT_OUT.take()
 }
+
+/// A node, the local name of a SHACL predicate, and the rule that its statement breaks.
+type Note = (Term, &'static str, &'static str);
 
 /// The prefix declarations for each list of resources.
 type PrefixBlocks = FxHashMap<Vec<Term>, Arc<str>>;
@@ -146,6 +167,8 @@ thread_local! {
     static TEXT_LEFT: Cell<Option<(usize, bool)>> = const { Cell::new(None) };
     /// The graph that [`shared`] runs for, and the results of [`prefixes`] for it.
     static PREFIXES: RefCell<Option<(usize, PrefixBlocks)>> = const { RefCell::new(None) };
+    /// What [`note`] got, with the order.
+    static NOTES: RefCell<FxHashMap<Note, usize>> = RefCell::default();
     static LEFT_OUT: RefCell<Option<(Term, Term)>> = const { RefCell::new(None) };
     static REMAINING: Cell<Option<usize>> = const { Cell::new(None) };
     static EXCEEDED: Cell<bool> = const { Cell::new(false) };
@@ -170,6 +193,7 @@ pub(crate) fn shared<T>(g: &GraphView, f: impl FnOnce() -> T) -> T {
             REMAINING.with(|r| r.set(None));
             TEXT_LEFT.with(|t| t.set(None));
             PREFIXES.take();
+            NOTES.take();
         }
     }
     if REMAINING.with(Cell::get).is_some() {

@@ -91,7 +91,6 @@ struct Rule {
     /// `sh:condition` shape ids (into [`ShapesModel::shapes`]); the rule fires for
     /// a focus node only if it conforms to every one.
     conditions: Vec<usize>,
-    deactivated: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -132,7 +131,7 @@ struct RuleSet {
     /// `(shape_id, rule)` pairs, sorted by `rule.order` ascending so the schedule
     /// is a single left-to-right pass over order groups.
     scheduled: Vec<(usize, Rc<Rule>)>,
-    /// The rules left out because their query breaks the pre-binding rules.
+    /// The rules left out because they are ill-formed or not supported.
     failures: Vec<PreBindingFailure>,
     /// Whether a limit left out a rule or a shape.
     incomplete: bool,
@@ -153,11 +152,21 @@ impl RuleSet {
     fn parse_view(g: GraphView, model: &ShapesModel) -> RuleSet {
         let mut scheduled: Vec<(usize, Rc<Rule>)> = Vec::new();
         let mut failures = Vec::new();
+        // Shapes can share a rule.
+        let mut reported = FxHashSet::default();
         for (sid, parents) in property_parents(model).iter().enumerate() {
             let shape_node = model.shapes[sid].node.clone();
             for rule_node in g.objects(&shape_node, &sh("rule")) {
-                if let Some(rule) = parse_rule(&g, model, &rule_node, &mut failures) {
-                    scheduled.push((sid, Rc::new(rule)));
+                match parse_rule(&g, model, &rule_node) {
+                    Ok(rule) => scheduled.extend(rule.map(|rule| (sid, Rc::new(rule)))),
+                    Err(message) => {
+                        if reported.insert(rule_node.clone()) {
+                            failures.push(PreBindingFailure {
+                                node: rule_node,
+                                message,
+                            });
+                        }
+                    }
                 }
             }
             // `sh:values` value rule (SHACL-AF): directly on a property shape, NOT
@@ -202,22 +211,16 @@ fn parse_order(g: &GraphView, node: &Term) -> f64 {
     .unwrap_or(0.0)
 }
 
-/// Parses one rule node. `None` for a deactivated-irrelevant ill-formed rule
-/// (e.g. a `sh:SPARQLRule` with no `sh:construct`, or a `sh:TripleRule` missing a
-/// node expression) — ill-formed rules are skipped, matching this crate's lenient
-/// handling of ill-formed shapes. A CONSTRUCT that breaks the pre-binding rules is
-/// skipped too, and recorded in `failures`.
-fn parse_rule(
-    g: &GraphView,
-    model: &ShapesModel,
-    node: &Term,
-    failures: &mut Vec<PreBindingFailure>,
-) -> Option<Rule> {
+/// Parses one rule node, or says why it is ill-formed or not supported. `None` for a
+/// deactivated rule, and for one that a limit of [`crate::expansion`] leaves out.
+fn parse_rule(g: &GraphView, model: &ShapesModel, node: &Term) -> Result<Option<Rule>, String> {
     let order = parse_order(g, node);
-    let deactivated = matches!(
+    if matches!(
         g.object(node, &sh("deactivated")),
         Some(Term::Literal(l)) if l.value() == "true"
-    );
+    ) {
+        return Ok(None);
+    }
     // sh:condition shapes → ids into the already-parsed model (a condition that
     // names an unknown shape is dropped; it cannot gate anything meaningfully).
     let conditions: Vec<usize> = g
@@ -227,39 +230,39 @@ fn parse_rule(
         .collect();
 
     // Rule kind: a sh:construct ⇒ SPARQLRule; sh:subject/predicate/object ⇒ TripleRule.
-    let kind = if let Some(Term::Literal(l)) = g.object(node, &sh("construct")) {
+    let queries = g.objects(node, &sh("construct"));
+    let kind = if let [Term::Literal(l)] = queries.as_slice() {
         let prefixes = collect_rule_prefixes(g, node);
         let query = prefixes.len() + l.value().len();
         if !crate::expansion::take_query(g, node, "construct", query, 0) {
-            return None;
+            return Ok(None);
         }
-        let construct = prepare_construct(&format!("{prefixes}\n{}", l.value()))?;
-        match construct {
-            Ok(construct) => RuleKind::Sparql { construct },
-            Err(violation) => {
-                failures.push(PreBindingFailure {
-                    node: node.clone(),
-                    message: violation.message(),
-                });
-                return None;
-            }
+        let construct = prepare_construct(&format!("{prefixes}\n{}", l.value()))
+            .ok_or("the sh:construct of a rule must parse as a SPARQL CONSTRUCT query")?;
+        RuleKind::Sparql {
+            construct: construct.map_err(|violation| violation.message())?,
+        }
+    } else if queries.is_empty() {
+        let operand = |local: &str| {
+            let expr = g
+                .object(node, &sh(local))
+                .ok_or_else(|| format!("a rule needs sh:construct or sh:{local}"))?;
+            parse_node_expr(g, model, &expr)
+                .ok_or_else(|| format!("the sh:{local} of a rule is unsupported or ill-formed"))
+        };
+        RuleKind::Triple {
+            subject: operand("subject")?,
+            predicate: operand("predicate")?,
+            object: operand("object")?,
         }
     } else {
-        let subject = parse_node_expr(g, model, &g.object(node, &sh("subject"))?)?;
-        let predicate = parse_node_expr(g, model, &g.object(node, &sh("predicate"))?)?;
-        let object = parse_node_expr(g, model, &g.object(node, &sh("object"))?)?;
-        RuleKind::Triple {
-            subject,
-            predicate,
-            object,
-        }
+        return Err("a rule has one literal as its sh:construct".into());
     };
-    Some(Rule {
+    Ok(Some(Rule {
         kind,
         order,
         conditions,
-        deactivated,
-    })
+    }))
 }
 
 /// Parses a `sh:values` value rule on property shape `sid` (SHACL-AF property
@@ -274,6 +277,9 @@ fn parse_values_rule(
     sid: usize,
     shape_node: &Term,
 ) -> Option<Rule> {
+    if model.shapes[sid].deactivated {
+        return None;
+    }
     let values_term = g.object(shape_node, &sh("values"))?;
     let predicate = match &model.shapes[sid].path {
         Some(Path::Predicate(p)) => NamedNode::new(p).ok()?,
@@ -290,7 +296,6 @@ fn parse_values_rule(
         kind: RuleKind::Values { predicate, values },
         order,
         conditions,
-        deactivated: model.shapes[sid].deactivated,
     })
 }
 
@@ -316,8 +321,9 @@ pub struct Inference {
     /// before a fixpoint (an ill-behaved, non-terminating rule set), or a limit left out
     /// a part of the shapes graph ([`ShapesModel::is_incomplete`]).
     pub capped: bool,
-    /// The SPARQL rules that did not run because their query breaks the SHACL-SPARQL
-    /// pre-binding rules. The inferred set lacks what they would add.
+    /// The rules that did not run because they are ill-formed or not supported, such as one
+    /// whose query does not parse or breaks the SHACL-SPARQL pre-binding rules. The inferred
+    /// set lacks what they would add. [`ShapesModel::ill_formed`] has the value rules.
     pub failures: Vec<PreBindingFailure>,
 }
 
@@ -381,9 +387,6 @@ fn run_rules(
             let mut pass_new = false;
 
             for (sid, rule) in &ruleset.scheduled {
-                if rule.deactivated {
-                    continue;
-                }
                 for focus in focus_nodes(&view, model, *sid, severity) {
                     if limits.stopped(inferred.len()) {
                         return false;
@@ -729,7 +732,7 @@ pub(crate) fn focus_nodes(
             // node expression SELECTs the focus nodes, with the shape as `$this`.
             Target::Sparql(idx) => {
                 let shape = &model.shapes[sid].node;
-                out.extend(model.select_exprs[*idx].eval(view.graph(), shape));
+                out.extend(model.computed[*idx].eval(view, model, shape, severity));
             }
             // (sq-rnkdh) SHACL 1.2 `sh:targetWhere`: every data-graph node
             // conforming to the inline shape. Conformance is checked through the
