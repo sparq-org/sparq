@@ -6722,6 +6722,7 @@ dependencies = [
  "sparq-engine",
  "sparq-fedclient",
  "sparq-pod-testbed",
+ "sparq-text",
 ]
 
 [[package]]

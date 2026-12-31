@@ -246,10 +246,13 @@ for (pod, why) in &answer.missing {
 - **Rights that end:** before `query` returns, it asks the pods again for the resources behind
   the answer. What the reader may not read any more goes from the copy, and the question is
   answered again. The pod learns the names of these resources and nothing else.
+- **Search by words:** `mirror.search("rain dog", 10)` returns the best passages that have all
+  words, `search_any` those with at least one, and `rain*` stands for any end. A passage is all
+  texts of one subject in one resource, and `hit.key` names both. The scores are those of one
+  index over the whole copy. The hits' resources are asked for again as with `query`.
 - **Other searches:** `graph()` is a normal `Graph` with one named graph for each resource and
-  their union as the default graph, for example for `sparq-text`. `confirm` runs any search
-  over it and asks for its sources again in the same way. An index is out of date when
-  `revision()` has changed.
+  their union as the default graph. `confirm` runs any search over it and asks for its sources
+  again in the same way. An index of your own is out of date when `revision()` has changed.
 - **Out of date:** a new or changed resource that is not behind an answer is unknown until the
   next `load`. `refresh` reads single resources again, for example after a notification.
 - **Failures:** nothing of a pod stays here if a request to it fails. `answer.found` is then

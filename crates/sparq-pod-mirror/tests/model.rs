@@ -3,7 +3,8 @@
 use oxrdf::{NamedNode, Term};
 use sparq_core::Graph;
 use sparq_fedclient::Transport;
-use sparq_pod_mirror::Mirror;
+use sparq_pod_mirror::{Mirror, Passage};
+use sparq_text::Collection;
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::sync::{Arc, Mutex};
 
@@ -101,14 +102,73 @@ impl Rng {
 
     fn triple(&mut self) -> String {
         let nodes = ["<urn:x>", "<urn:y>", "_:a", "_:b"];
-        let objects = ["<urn:x>", "\"1\"", "_:b", "<urn:z>"];
+        let objects = [
+            "<urn:x>",
+            "_:a",
+            "_:b",
+            "\"dog\"",
+            "\"a cat and a dog\"@en",
+            "\"cat\"^^<urn:no-text>",
+        ];
         let predicate = ["<urn:p>", "<urn:q>"][self.below(2)];
         format!(
             "{} {predicate} {}",
             nodes[self.below(4)],
-            objects[self.below(4)]
+            objects[self.below(6)]
         )
     }
+}
+
+/// The texts of all documents by their passage.
+fn collection(documents: &BTreeMap<String, BTreeSet<String>>) -> Collection<Passage> {
+    let mut texts: BTreeMap<Passage, Vec<&str>> = BTreeMap::new();
+    for (resource, triples) in documents {
+        let triples: Vec<(&str, &str)> = triples
+            .iter()
+            .map(|t| {
+                let (s, po) = t.split_once(' ').unwrap();
+                (s, po.split_once(' ').unwrap().1)
+            })
+            .collect();
+        // How far each blank node is from an IRI, and from which.
+        let mut near: BTreeMap<&str, (usize, &str)> = BTreeMap::new();
+        for distance in 1..4 {
+            for &(s, o) in triples.iter().filter(|(_, o)| o.starts_with("_:")) {
+                let owner = match near.get(s) {
+                    _ if !s.starts_with("_:") => Some((1, s)),
+                    Some((d, owner)) if *d + 1 == distance => Some((distance, *owner)),
+                    _ => None,
+                };
+                if let Some(owner) = owner {
+                    let known = near.entry(o).or_insert(owner);
+                    *known = (*known).min(owner);
+                }
+            }
+        }
+        for (s, o) in triples {
+            let Some((text, _)) = o.strip_prefix('"').and_then(|o| o.rsplit_once('"')) else {
+                continue;
+            };
+            let whole = format!("<{resource}>");
+            let subject = match near.get(s) {
+                Some((_, owner)) => owner,
+                None if s.starts_with("_:") => &whole[..],
+                None => s,
+            };
+            let passage = Passage {
+                resource: NamedNode::new(resource).unwrap(),
+                subject: NamedNode::new(&subject[1..subject.len() - 1]).unwrap(),
+            };
+            if !o.ends_with('>') {
+                texts.entry(passage).or_default().push(text);
+            }
+        }
+    }
+    let mut collection = Collection::new();
+    for (passage, texts) in texts {
+        collection.insert(passage, texts);
+    }
+    collection
 }
 
 fn storage(pod: usize) -> String {
@@ -117,7 +177,11 @@ fn storage(pod: usize) -> String {
 
 #[test]
 fn the_mirror_has_what_the_pods_said_last() {
-    let mut unchanged = 0;
+    let lose = |pod: usize, want: &mut BTreeMap<String, _>, missing: &mut BTreeSet<_>| {
+        want.retain(|name, _| !name.starts_with(&storage(pod)));
+        missing.insert(storage(pod));
+    };
+    let (mut unchanged, mut found_some) = (0, 0);
     for seed in 1..=60 {
         let mut rng = Rng(seed);
         let memory = Arc::new(Memory(Mutex::new(vec![BTreeMap::new(); 4])));
@@ -146,13 +210,31 @@ fn the_mirror_has_what_the_pods_said_last() {
             let now = pods.clone();
             drop(pods);
 
+            // What a refresh of these documents changes.
+            let reread = |names: &BTreeSet<String>,
+                          want: &mut BTreeMap<String, BTreeSet<String>>,
+                          missing: &mut BTreeSet<String>| {
+                for (pod, documents) in now.iter().enumerate() {
+                    let held: Vec<_> = (names.iter())
+                        .filter(|name| name.starts_with(&storage(pod)) && want.contains_key(*name))
+                        .cloned()
+                        .collect();
+                    if !held.is_empty() && documents.contains_key("!") {
+                        lose(pod, want, missing);
+                    } else {
+                        for name in held {
+                            match documents.get(&name) {
+                                Some(triples) => want.insert(name, triples.clone()),
+                                None => want.remove(&name),
+                            };
+                        }
+                    }
+                }
+            };
+
             let revision = mirror.revision();
             let before = want.clone();
-            let lose = |pod: usize, want: &mut BTreeMap<String, _>, missing: &mut BTreeSet<_>| {
-                want.retain(|name, _| !name.starts_with(&storage(pod)));
-                missing.insert(storage(pod));
-            };
-            let kind = rng.below(5);
+            let kind = rng.below(6);
             if kind < 2 {
                 let chosen: Vec<_> = (0..4).filter(|_| rng.below(2) == 0).collect();
                 let addresses: Vec<_> = chosen
@@ -173,28 +255,40 @@ fn the_mirror_has_what_the_pods_said_last() {
                 mirror.forget(storage(pod).trim_end_matches('/'));
                 lose(pod, &mut want, &mut missing);
                 missing.remove(&storage(pod));
+            } else if kind == 3 {
+                let limit = 1 + rng.below(4);
+                let words = ["dog", "cat dog", "ca* and", "bird"][rng.below(4)];
+                let any = rng.below(2) == 0;
+                let found = match any {
+                    true => mirror.search_any(words, limit),
+                    false => mirror.search(words, limit),
+                };
+                let mut fresh = BTreeSet::new();
+                loop {
+                    let texts = collection(&want);
+                    let counts = texts.count(words);
+                    let hits = match any {
+                        true => texts.search_any(&counts, limit).unwrap(),
+                        false => texts.search(&counts, limit).unwrap(),
+                    };
+                    let cited = hits.iter().map(|hit| hit.key.resource.as_str().to_owned());
+                    let old: BTreeSet<_> = cited.filter(|name| !fresh.contains(name)).collect();
+                    if old.is_empty() {
+                        assert_eq!(found.hits, hits, "seed {seed}, step {step}: {words}");
+                        found_some += usize::from(!hits.is_empty());
+                        break;
+                    }
+                    reread(&old, &mut want, &mut missing);
+                    fresh.extend(old);
+                }
+                assert_eq!(found.missing, mirror.missing());
             } else {
                 let names: BTreeSet<_> = (0..rng.below(6))
                     .map(|_| format!("{}{}", storage(rng.below(4)), rng.below(4)))
                     .collect();
                 let resources = names.iter().map(|name| NamedNode::new(name).unwrap());
                 mirror.refresh(&resources.collect());
-                for (pod, documents) in now.iter().enumerate() {
-                    let held: Vec<_> = (names.iter())
-                        .filter(|name| name.starts_with(&storage(pod)) && want.contains_key(*name))
-                        .cloned()
-                        .collect();
-                    if !held.is_empty() && documents.contains_key("!") {
-                        lose(pod, &mut want, &mut missing);
-                    } else {
-                        for name in held {
-                            match documents.get(&name) {
-                                Some(triples) => want.insert(name, triples.clone()),
-                                None => want.remove(&name),
-                            };
-                        }
-                    }
-                }
+                reread(&names, &mut want, &mut missing);
             }
             let context = format!("seed {seed}, step {step}");
             assert_same(&mirror, &want, &context);
@@ -205,7 +299,10 @@ fn the_mirror_has_what_the_pods_said_last() {
             unchanged += usize::from(same && kind < 2 && !want.is_empty());
         }
     }
-    assert!(unchanged > 20, "{unchanged}");
+    assert!(
+        unchanged > 20 && found_some > 50,
+        "{unchanged} {found_some}"
+    );
 }
 
 /// Always gives the same answer, except for the endpoint "good".

@@ -12,6 +12,7 @@ description = "A local copy of what one reader may read in many Solid pods, chec
 oxrdf = { workspace = true }
 sparq-core = { path = "../sparq-core" }
 sparq-fedclient = { path = "../sparq-fedclient", features = ["federate"] }
+sparq-text = { path = "../sparq-text", default-features = false }
 
 [dev-dependencies]
 sparq-engine = { path = "../sparq-engine" }

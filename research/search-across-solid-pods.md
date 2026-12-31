@@ -228,6 +228,12 @@ add up to those of the merged data. Across pods a document has to be the text of
 one subject in one resource). Second, blank nodes have no name outside their document, so they
 can't break ties. Their text belongs to the nearest subject with an IRI.
 
+**The sums say something about the other pods.** With two pods, each can subtract its own counts and
+knows those of the other. With 100, a pod still learns whether a rare word occurs anywhere else in
+the reader's view. So the sums need the same permission as values (§6.2, rule 2). Without it, each
+pod returns the counts and the length of every match without its text, and the client scores. That is
+as exact, but the answers are longer. In the mirror nothing leaves the client.
+
 **Reciprocal rank fusion is not a merge across pods.** It adds `1/(60 + rank)` over several
 rankings of the *same* items ([Cormack et al. 2009](https://doi.org/10.1145/1571941.1572114), not read
 in full), which is how `hybrid.rs` uses it. If the lists have no items in common, the first of
@@ -263,7 +269,7 @@ pod needs to return only what beats it. The result stays exact and the answers g
 | --- | --- | --- |
 | Mirror | That the reader copied the view, when, and which of its resources an answer cites | Nothing |
 | Remote SPARQL | Its part of the query, with the constants in it | The question and the schema given to it, if it writes the query |
-| Remote text search | The words of the question | Nothing |
+| Remote text search | The words of the question. In round 2 also how often they occur in the other pods together (§5.3) | Nothing |
 | Remote vector search | In effect the question. Vectors can be turned back: [Morris et al. 2023](https://doi.org/10.18653/v1/2023.emnlp-main.765) (not read in full) recovered 92 % of texts of 32 tokens exactly. | The texts, if it computes the vectors |
 | Bind join | Values found in *other* pods | Nothing |
 | Writing the answer | Nothing | The evidence |

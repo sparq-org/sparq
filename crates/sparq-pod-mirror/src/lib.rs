@@ -1,9 +1,9 @@
 //! A local copy of what one reader may read in many Solid pods.
 //!
 //! [`Mirror::load`] copies the reader's view of each pod with one query. After that, SPARQL and
-//! every other tool for one graph, such as text search, work on [`Mirror::graph`], and the pods
-//! see nothing of the question. Rights can end, so [`Mirror::query`] asks the pods again for the
-//! resources behind an answer before it returns it.
+//! every other tool for one graph work on [`Mirror::graph`], and the pods see nothing of the
+//! question. Rights can end, so [`Mirror::query`] asks the pods again for the resources behind an
+//! answer before it returns it. [`Mirror::search`] does the same for a search by words.
 //!
 //! ```no_run
 //! use sparq_fedclient::{EgressGuard, SignedHttp, Storage};
@@ -34,12 +34,17 @@
 
 #![forbid(unsafe_code)]
 
+mod search;
 mod view;
+
+pub use search::{Found, Passage};
+pub use sparq_text::Ranked;
 
 use oxrdf::{NamedNode, Term};
 use sparq_core::dict::Id;
 use sparq_core::Graph;
 use sparq_fedclient::{cite, more_data_only_adds, Cited, SignedHttp, Transport};
+use sparq_text::Collection;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 use view::{relabel, Triple, View};
@@ -53,6 +58,8 @@ pub struct Mirror {
     graph: Graph,
     /// The number of resources that have a triple of the default graph.
     holders: HashMap<[Id; 3], usize>,
+    /// The words of all resources, from the first search on.
+    texts: Option<Collection<Passage>>,
     /// How many resources were stored, to keep the blank nodes of each apart.
     stored: usize,
     revision: u64,
@@ -99,6 +106,7 @@ impl Mirror {
             pods: Vec::new(),
             graph: Graph::new(),
             holders: HashMap::new(),
+            texts: None,
             stored: 0,
             revision: 0,
         }
@@ -238,9 +246,16 @@ impl Mirror {
         &mut self,
         mut read: impl FnMut(&Graph) -> Result<(T, BTreeSet<NamedNode>), String>,
     ) -> Result<T, String> {
+        self.confirm_here(|mirror| read(&mirror.graph))
+    }
+
+    fn confirm_here<T>(
+        &mut self,
+        mut read: impl FnMut(&Mirror) -> Result<(T, BTreeSet<NamedNode>), String>,
+    ) -> Result<T, String> {
         let mut fresh = BTreeSet::new();
         loop {
-            let (result, sources) = read(&self.graph)?;
+            let (result, sources) = read(self)?;
             if let Some(gone) = sources.iter().find(|s| self.pod_of(s).is_none()) {
                 return Err(format!("{gone} is not in the mirror"));
             }
@@ -375,7 +390,12 @@ impl Mirror {
         self.revision += 1;
         let mut difference: HashMap<Triple, isize> = HashMap::new();
         for (name, new) in &changes {
-            for triple in self.triples_of(name) {
+            let old = self.triples_of(name);
+            if let Some(texts) = &mut self.texts {
+                search::remove(texts, name, &old);
+                new.iter().for_each(|new| search::add(texts, name, new));
+            }
+            for triple in old {
                 *difference.entry(triple).or_default() -= 1;
             }
             for triple in new.iter().flatten() {

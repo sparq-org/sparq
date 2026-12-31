@@ -3,9 +3,10 @@
 
 use oxrdf::NamedNode;
 use sparq_fedclient::{parse_srj, solutions_equal, Relation};
-use sparq_pod_mirror::Mirror;
+use sparq_pod_mirror::{Mirror, Passage};
 use sparq_pod_testbed::{name, person, Exchange, Fault, Readers, Testbed, World};
-use std::collections::BTreeSet;
+use sparq_text::Collection;
+use std::collections::{BTreeMap, BTreeSet};
 use std::time::Duration;
 
 const STRANGER: &str = "https://people.example/stranger#me";
@@ -58,6 +59,41 @@ fn ask(mirror: &mut Mirror, pods: &Testbed, reader: &str, query: &str) -> Vec<BT
     found.rows.iter().map(sources).collect()
 }
 
+/// Searches in the mirror, and compares with one index over all texts that the reader may read.
+fn search(mirror: &mut Mirror, pods: &Testbed, reader: &str, words: &str) -> Vec<Passage> {
+    let mut texts: BTreeMap<Passage, Vec<&str>> = BTreeMap::new();
+    for (i, pod) in pods.world().pods.iter().enumerate() {
+        let readable = |document: &&_| pods.world().may_read(reader, i, document);
+        for document in pod.documents.iter().filter(readable) {
+            for line in document.triples.lines() {
+                let Some((start, text)) = line.trim_end_matches("\" .").split_once('"') else {
+                    continue;
+                };
+                if !text.contains('"') {
+                    let subject = &start[1..start.find('>').unwrap()];
+                    let resource = pods.storage(i) + &document.name;
+                    let passage = Passage {
+                        resource: NamedNode::new(resource).unwrap(),
+                        subject: NamedNode::new(subject).unwrap(),
+                    };
+                    texts.entry(passage).or_default().push(text);
+                }
+            }
+        }
+    }
+    let mut all = Collection::new();
+    for (passage, texts) in texts {
+        all.insert(passage, texts);
+    }
+    let counts = all.count(words);
+    let found = mirror.search(words, 10);
+    assert_eq!(found.hits, all.search(&counts, 10).unwrap(), "{words}");
+    assert_eq!(found.missing, []);
+    let any = mirror.search_any(words, 10);
+    assert_eq!(any.hits, all.search_any(&counts, 10).unwrap(), "{words}");
+    found.hits.into_iter().map(|hit| hit.key).collect()
+}
+
 /// Property B: the answers are those of the reference.
 #[test]
 fn answers_are_exact_for_each_reader() {
@@ -79,6 +115,32 @@ fn answers_are_exact_for_each_reader() {
     }
 }
 
+/// Properties B and D for a search by words: hits and scores are those of one index over the view.
+#[test]
+fn search_is_exact_for_each_reader() {
+    let pods = Testbed::start(World::generate(1, 100));
+    for (reader, own_secret) in [(person(0), 1), (person(1), 1), (STRANGER.to_owned(), 0)] {
+        let mut mirror = load(&pods, &reader);
+        pods.take_exchanges();
+        for words in [
+            "sourdough",
+            "endgame pawns",
+            "the rope*",
+            &name(7),
+            "nowhere",
+        ] {
+            search(&mut mirror, &pods, &reader, words);
+            let exchanges = pods.take_exchanges();
+            // One for each of the two searches.
+            assert!(exchanges.iter().all(|e| e.len() <= 2), "{words}");
+            assert_disclosed_nothing(&pods, &exchanges);
+        }
+        let secrets = search(&mut mirror, &pods, &reader, "secret salary");
+        assert_eq!(secrets.len(), own_secret);
+        pods.take_exchanges();
+    }
+}
+
 /// Property D: a pod gets the names of its own resources and nothing else.
 fn assert_disclosed_nothing(pods: &Testbed, exchanges: &[Vec<Exchange>]) {
     for (pod, exchanges) in exchanges.iter().enumerate() {
@@ -97,6 +159,9 @@ fn unreadable_documents_change_nothing() {
     let mut pods = Testbed::start(World::generate(2, 12));
     let mut mirror = load(&pods, &person(1));
     let (revision, size) = (mirror.revision(), mirror.graph().len());
+    let words = "sourdough rope chess";
+    let hits = mirror.search_any(words, 50).hits;
+    assert!(hits.len() > 1);
     let all: String = (pods.world().pods.iter())
         .flat_map(|pod| &pod.documents)
         .map(|document| document.triples.as_str())
@@ -106,6 +171,8 @@ fn unreadable_documents_change_nothing() {
     }
     load_again(&mut mirror, &pods);
     assert_eq!((mirror.revision(), mirror.graph().len()), (revision, size));
+    let mut mirror = load(&pods, &person(1));
+    assert_eq!(mirror.search_any(words, 50).hits, hits);
 }
 
 /// Property E: a cited resource could be read when the answer was given.
@@ -161,6 +228,33 @@ fn an_answer_forgets_what_the_reader_may_not_read_any_more() {
     );
 }
 
+/// Property E for a search by words. The scores of the others are then as if it had never been
+/// there.
+#[test]
+fn a_search_forgets_what_the_reader_may_not_read_any_more() {
+    let mut pods = Testbed::start(World::generate(1, 30));
+    let reader = person(0);
+    let mut mirror = load(&pods, &reader);
+    let words = "the";
+    let before = search(&mut mirror, &pods, &reader, words);
+    let place = |passage: &Passage| {
+        let (storage, name) = passage.resource.as_str().rsplit_once('/').unwrap();
+        let pod = (0..30).find(|&pod| pods.storage(pod).trim_end_matches('/') == storage);
+        (pod.unwrap(), name.to_owned())
+    };
+    let [closed, deleted, changed] = [0, 1, 2].map(|hit| place(&before[hit]));
+    pods.set_readers(closed.0, &closed.1, Readers::Nobody);
+    pods.delete(deleted.0, &deleted.1);
+    let text = "<urn:n> <https://schema.org/text> \"The the the\" .\n";
+    pods.write(changed.0, &changed.1, text);
+    let after = search(&mut mirror, &pods, &reader, words);
+    assert_eq!(after[0].subject.as_str(), "urn:n");
+    for gone in &before[..2] {
+        assert!(!after.contains(gone));
+        assert_eq!(mirror.storage_of(&gone.resource), None);
+    }
+}
+
 /// Property C: each pod that fails is in the report, and no answer hides it.
 #[test]
 fn a_pod_that_fails_is_missing() {
@@ -202,11 +296,11 @@ fn a_pod_that_fails_is_missing() {
             .all(|s| !s.as_str().starts_with(pod)));
         assert!(mirror.graph().len() < whole);
         assert!(mirror.query(count).unwrap().found.is_none(), "{fault:?}");
-        assert!(mirror
-            .query("ASK { ?s <urn:none> ?o }")
-            .unwrap()
-            .found
-            .is_none());
+        // An empty list says that nothing was found, but "no" says that there is nothing.
+        let mut found = |query| mirror.query(query).unwrap().found.map(|f| f.rows.len());
+        assert_eq!(found("SELECT ?s { ?s <urn:none> ?o }"), Some(0));
+        assert_eq!(found("ASK { ?s <urn:none> ?o }"), None);
+        assert_eq!(found("ASK { ?s ?p ?o }"), Some(1));
 
         load_again(&mut mirror, &pods);
         assert_eq!(mirror.missing().len(), 1);

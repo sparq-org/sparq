@@ -88,7 +88,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   passed.
 - **sparq-pod-mirror:** new internal crate. `Mirror` copies what one reader may read in many
   Solid pods and answers SPARQL from the copy, with the resources behind each solution. It
-  asks the pods for these again first, and drops what the reader may not read any more. The
+  asks the pods for these again first, and drops what the reader may not read any more.
+  `Mirror::search` does the same for a search by words, ranked over all pods together. The
   new function `cite` of `sparq-fedclient` finds the named graphs behind each solution, and
   `SignedHttp::without_default_graphs` lets queries with `GRAPH` work on such pods (#2948).
 - **sparq-fedclient:** `Federation::query_partial` goes on without the sources that fail or
