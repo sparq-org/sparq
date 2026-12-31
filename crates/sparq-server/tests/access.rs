@@ -86,10 +86,12 @@ struct Server {
 
 impl Server {
     async fn start(data: &str, config: ServerConfig) -> Self {
-        let app = router(AppState::with_config(
-            Graph::load_dataset(data, "nquads").unwrap(),
-            config,
-        ));
+        let graph = Graph::load_dataset(data, "nquads").unwrap();
+        Self::serve(AppState::with_config(graph, config)).await
+    }
+
+    async fn serve(state: AppState) -> Self {
+        let app = router(state);
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let base = format!("http://{}", listener.local_addr().unwrap());
         tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
@@ -754,6 +756,44 @@ async fn the_audit_trail_names_the_caller() {
         ("anonymous", "deny"),
     ];
     assert_eq!(records, expected);
+}
+
+/// The record of the graphs that a query read names the caller too, and only graphs that it may read.
+#[cfg(feature = "access-audit")]
+#[tokio::test]
+async fn the_record_of_graphs_names_the_caller() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("audit.jsonl");
+    let audited = ServerConfig {
+        access_audit: Some(sparq_server::access_audit::SinkTarget::File(file.clone())),
+        ..config(&rules_with(&[]))
+    };
+    let graph = Graph::load_dataset(DATA, "nquads").unwrap();
+    let state = AppState::with_config(graph, audited).with_graph_read_audit();
+    let server = Server::serve(state).await;
+    let every = "SELECT * { GRAPH ?g { <http://ex/a> <http://ex/p> ?o } }";
+    let json = "application/sparql-results+json";
+    let mut records = Vec::new();
+    for (who, rows) in [("reader", 3), ("limited", 2)] {
+        assert_eq!(server.answer(who, every, json).await.len(), rows);
+        while records.len() < 1 + usize::from(who == "limited") {
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            let text = std::fs::read_to_string(&file).unwrap_or_default();
+            let lines = text
+                .lines()
+                .map(|l| serde_json::from_str::<Value>(l).unwrap());
+            records = lines.filter(|r| r["event"] == "graph_reads").collect();
+        }
+    }
+    let records: Vec<_> = records.iter().map(|r| (&r["actor"], &r["graphs"])).collect();
+    let (open, own, secret) = ("http://ex/open", "http://ex/own", "http://ex/secret");
+    assert_eq!(
+        records,
+        [
+            (&json!("token:key:reader"), &json!([open, own, secret])),
+            (&json!("token:key:limited"), &json!([open, own])),
+        ]
+    );
 }
 
 #[test]

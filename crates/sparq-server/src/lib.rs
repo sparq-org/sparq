@@ -54,6 +54,8 @@ pub use jsonld::JsonLdDocuments;
 mod small_query;
 
 #[cfg(feature = "server")]
+mod graph_reads;
+#[cfg(feature = "server")]
 mod slow_query;
 
 /// (sq-r5bv, gh-50) **Stable HTTP error/status contract** — the consumer-facing

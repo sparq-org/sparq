@@ -79,7 +79,7 @@ By default: **no auth, loopback-only.** Hardening is opt-in but honest where it 
   story (what a *remote party* learns from a *computation*) — purely operator-log hygiene. <!-- privacy-claims-allow: negated/historical mention — explicitly states this is NOT the ZK/MPC privacy story -->
 - Hardening headers (`nosniff`, CSP, `DENY`, `no-referrer`) are always on; **CORS is OFF by
   default** (opt-in exact first-party allowlist, never `*`); opt-in **access-audit** trails record
-  identities + resources by design but keep query content fingerprinted.
+  identities + resources (`--access-audit-graphs`: the graphs each query reads), with query content fingerprinted.
 
 ## Concurrency contract — N readers, 1 sequenced writer
 
