@@ -98,8 +98,9 @@ assert!(answer.gaps.is_empty());            // nothing is known to be missing
   reading what is already here.
 - `sync` pins the topic it writes to. If somebody else opened the topic first, the broker
   refuses the grant, which `SyncReport::refused` reports.
-- It compiles for `wasm32-unknown-unknown` with the feature `browser` (random numbers and
-  clock), but has no transport or store for a browser and no JavaScript bindings.
+- For `wasm32-unknown-unknown` it needs the feature `browser` (random numbers and clock), better
+  without the default feature `parallel` (threads). The store, the WebSocket and the JavaScript API
+  for a browser are in [`packages/e2ee-sync`](../../packages/e2ee-sync/README.md).
 
 ## 📚 Learn more
 

@@ -21,6 +21,7 @@
 #   - sparq-vectors-wasm (exact vector search)
 #   - sparq-shacl-wasm  (the tier-b "W-shacl" SHACL validation bundle — sq-lfmf)
 #   - sparq-dl-wasm     (the OWL 2 DL reasoner bundle behind the npm `checkOwlDl` — #7031)
+#   - sparq-e2ee-wasm   (the encrypted sync client behind packages/e2ee-sync)
 #   - sparq-policy-wasm (the ODRL evaluator bundle behind the site's usage-control demo)
 # Opt-in features (sparq-wasm's `shacl`, sparq-reason-wasm's `explain`,
 # sparq-shacl-wasm's `shacl-af`) are NOT scanned here: they are off by default so the
@@ -43,6 +44,7 @@ BUNDLES=(
   sparq-wasm
   # Opt-in bundles
   sparq-dl-wasm
+  sparq-e2ee-wasm
   sparq-fedclient-wasm
   sparq-fedplan-wasm
   sparq-forms-wasm

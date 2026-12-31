@@ -1,0 +1,2 @@
+# Built from crates/sparq-e2ee-wasm by `npm run build:wasm`.
+wasm/
