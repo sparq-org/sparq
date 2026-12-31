@@ -1,0 +1,14 @@
+{
+ "pr": 8274,
+ "sha": "7a7c2dcc5d71e1c06832eb5f072d5c196c6ca085",
+ "title": "feat(zk): prove conclusions of OWL 2 RL with the circuits for rules",
+ "message": "",
+ "thread": "cmsg_01SxfworQBfyevnJT75QXMSGHcYeSCgkLUr9C293LwnSnD",
+ "joined": "2026-12-31T02:54:43.960957+00:00",
+ "hold_from": "2026-12-31T02:54:43.960957+00:00",
+ "reruns": 0,
+ "built_with": "",
+ "fixes_main": "",
+ "note": "",
+ "side_check_ok": ""
+}
