@@ -21,6 +21,7 @@ sparq-mcp — serve an RDF dataset as MCP agent tools over stdio (line-delimited
 
 Usage:
   sparq-mcp [--allow-update] [--format FMT] [--query-timeout SECS] [--max-rows N] [DATA_FILE]
+  sparq-mcp --pods FILE [--query-timeout SECS] [--max-rows N]
 
 Arguments:
   DATA_FILE               RDF file to load into the served graph. Omit for an empty graph.
@@ -32,6 +33,8 @@ Options:
   --format FMT            Format of DATA_FILE: turtle | ntriples | nquads | trig.
                           Default: inferred from the file extension (.nt/.nq/.trig/.ttl),
                           else turtle.
+  --pods FILE             Serve a local copy of the Solid pods in this JSON file instead. Needs
+                          a build with the feature `pods`.
   --query-timeout SECS    Per-tool-call wall-clock deadline in seconds; 0 disables. [30]
   --max-rows N            Row cap on any materialised result; 0 disables. [1000000]
   -h, --help              Print this help and exit.
@@ -44,6 +47,8 @@ pub struct Options {
     pub data_file: Option<PathBuf>,
     /// The explicit `--format`, or `None` to infer it from the file extension.
     pub format: Option<String>,
+    /// The file of `--pods`, for `PodsMcpServer::from_file`.
+    pub pods: Option<PathBuf>,
     /// The server configuration the flags built — notably `allow_update`, which is
     /// `false` unless `--allow-update` was passed.
     pub config: ServerConfig,
@@ -56,11 +61,13 @@ pub struct Options {
 /// Read-only is the default: `allow_update` is `true` only when `--allow-update` is
 /// present. An unknown flag, a missing flag value, a non-numeric number or a second
 /// positional argument is an `Err` — the binary refuses to start rather than serving a
-/// dataset the operator did not ask for.
+/// dataset the operator did not ask for. So is `--pods` with an option that only counts for a
+/// DATA_FILE.
 pub fn parse_args<I: IntoIterator<Item = String>>(args: I) -> Result<Options, String> {
     let mut options = Options {
         data_file: None,
         format: None,
+        pods: None,
         config: ServerConfig::default(),
         help: false,
     };
@@ -74,6 +81,9 @@ pub fn parse_args<I: IntoIterator<Item = String>>(args: I) -> Result<Options, St
             "--allow-update" => options.config.allow_update = true,
             "--format" => {
                 options.format = Some(args.next().ok_or("--format requires a value")?);
+            }
+            "--pods" => {
+                options.pods = Some(args.next().ok_or("--pods requires a value")?.into());
             }
             "--query-timeout" => {
                 let secs = parse_number(args.next(), "--query-timeout")?;
@@ -98,6 +108,10 @@ pub fn parse_args<I: IntoIterator<Item = String>>(args: I) -> Result<Options, St
         }
     }
 
+    let own_data = options.data_file.is_some() || options.format.is_some();
+    if options.pods.is_some() && (own_data || options.config.allow_update) {
+        return Err("--pods can't be used with DATA_FILE, --format or --allow-update".into());
+    }
     Ok(options)
 }
 
@@ -187,6 +201,22 @@ mod tests {
         let options = parse(&["--format", "nquads", "/tmp/data.txt"]).unwrap();
         assert_eq!(options.data_file, Some(PathBuf::from("/tmp/data.txt")));
         assert_eq!(options.format.as_deref(), Some("nquads"));
+    }
+
+    #[test]
+    fn pods_replace_the_data_file() {
+        let options = parse(&["--pods", "pods.json", "--max-rows", "5"]).unwrap();
+        assert_eq!(options.pods, Some(PathBuf::from("pods.json")));
+        assert_eq!(options.config.max_rows, Some(5));
+        assert!(parse(&["--pods"]).unwrap_err().contains("requires a value"));
+        for other in [
+            &["data.ttl"][..],
+            &["--format", "turtle"],
+            &["--allow-update"],
+        ] {
+            let error = parse(&[&["--pods", "pods.json"], other].concat()).unwrap_err();
+            assert!(error.contains("--pods can't be used with"), "{error}");
+        }
     }
 
     #[test]

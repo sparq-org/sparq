@@ -181,3 +181,11 @@ fn a_bad_argument_refuses_to_start() {
         );
     }
 }
+
+#[cfg(not(feature = "pods"))]
+#[test]
+fn pods_need_their_feature() {
+    let (responses, ok) = run(&["--pods", "pods.json"], &[]);
+    assert!(!ok, "the binary served something else");
+    assert_eq!(responses, Vec::<Value>::new());
+}
