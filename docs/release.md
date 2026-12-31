@@ -58,6 +58,10 @@ byte for byte. This preserves unrelated edits, including prose in a file updated
 the release. A conflict or mismatch makes the PR stale. When the release is due and
 there is no hold, the train refreshes a stale PR immediately.
 
+The first PR for a version opens even if main moved while it was built. Only an open PR
+can carry the label that makes the queue stand back, so a busy main cannot keep a due
+release from starting. The stale PR has to be refreshed before it can land.
+
 Writers recheck main before writing. If it moves during verification, the job
 waits for the next run. The [GitHub merge API](https://docs.github.com/en/rest/pulls/pulls#merge-a-pull-request)
 pins the PR head SHA. It has no base SHA condition, so the last main check and

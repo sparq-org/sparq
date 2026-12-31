@@ -1495,6 +1495,16 @@ class GitBoundary(Repository):
                 calls["propose"].assert_called_once_with(None, "0.4.9")
             push.reset_mock()
             calls["propose"].reset_mock()
+            # A stale proposal opens unless its version already has a PR, which can hold the queue.
+            for pr in (None, pull_json() | {"title": branch.title("0.4.10")}):
+                calls["proposal"].return_value = pr
+                with mock.patch.object(train, "tip", return_value=changed):
+                    train.run("propose", env, self.repo)
+                push.assert_called_once_with(self.repo, branch.create_commit(self.repo, self.info, tree), "")
+                calls["propose"].assert_called_once_with(pr, "0.4.9")
+                push.reset_mock()
+                calls["propose"].reset_mock()
+            calls["proposal"].return_value = pull_json()
             for tips in ([changed, changed], [self.base, self.base], [self.main, newer]):
                 with mock.patch.object(train, "tip", side_effect=tips), redirect_stdout(io.StringIO()) as log:
                     train.run("propose", env, self.repo)
