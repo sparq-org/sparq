@@ -50,7 +50,7 @@ state access.
 
 ## Structure
 
-```
+```text
 deploy/terraform/
   main.tf          Root module — delegates to ./modules/<target>
   variables.tf     All root variables

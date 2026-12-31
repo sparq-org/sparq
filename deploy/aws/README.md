@@ -242,7 +242,7 @@ host.
 
 ## Architecture
 
-```
+```text
 Internet
   │ HTTPS 443
   ▼
