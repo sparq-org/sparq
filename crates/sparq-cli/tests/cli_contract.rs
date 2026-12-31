@@ -1313,10 +1313,10 @@ fn algebra_rewrite_pass_is_lit_and_fires_on_iri_equality() {
     );
 }
 
-/// The binary is built with the engine's `date-arithmetic`.
+/// The binary is built with the engine's `sep-0002`.
 #[test]
 fn query_subtracts_dates() {
-    let dir = scratch("date-arithmetic");
+    let dir = scratch("sep-0002");
     let data = write(&dir, "data.nt", "");
     let (code, stdout, stderr) = run3(&[
         "query",

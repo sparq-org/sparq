@@ -10,11 +10,11 @@ use sparq_core::civil::{civil_from_days, days_from_civil};
 use sparq_core::temporal::{ClockParts, DurationParts};
 use std::fmt::Write;
 
-type Typed = (String, oxrdf::NamedNodeRef<'static>);
+pub(super) type Typed = (String, oxrdf::NamedNodeRef<'static>);
 
 const DAY: i128 = 86_400;
 
-enum Operand {
+pub(super) enum Operand {
     Number(Num),
     /// Seconds on the local clock, and how far it is ahead of UTC.
     Point(Clock, Dec, Option<i64>),
@@ -22,7 +22,7 @@ enum Operand {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum Clock {
+pub(super) enum Clock {
     DateTime,
     Date,
     Time,
@@ -30,10 +30,10 @@ enum Clock {
 
 /// Months and seconds, both with one sign.
 #[derive(Clone, Copy)]
-struct Length {
-    months: i64,
-    seconds: Dec,
-    datatype: oxrdf::NamedNodeRef<'static>,
+pub(super) struct Length {
+    pub(super) months: i64,
+    pub(super) seconds: Dec,
+    pub(super) datatype: oxrdf::NamedNodeRef<'static>,
 }
 
 /// Whether an operand of this datatype can have a value here.
@@ -77,11 +77,11 @@ pub(super) fn binop(x: &Value, y: &Value, op: ArithOp) -> Result<Value, String> 
     Ok(length.and_then(|l| l.literal()).map_or(Value::Error, typed))
 }
 
-fn typed((lexical, datatype): Typed) -> Value {
+pub(super) fn typed((lexical, datatype): Typed) -> Value {
     Value::Term(Term::Literal(Literal::new_typed_literal(lexical, datatype)))
 }
 
-fn operand(v: &Value) -> Option<Operand> {
+pub(super) fn operand(v: &Value) -> Option<Operand> {
     if let Some(n) = as_numeric(v) {
         return Some(Operand::Number(n));
     }
@@ -119,20 +119,25 @@ fn decimal(whole: i128, fraction: &str, negative: bool) -> Option<Dec> {
     Some(Dec { mant, scale: fraction.len() as u32 })
 }
 
-fn integer(mant: i128) -> Dec {
+pub(super) fn integer(mant: i128) -> Dec {
     Dec { mant, scale: 0 }
 }
 
 /// Whole units of `size` seconds, rounded down, and the seconds that are left.
-fn split(d: Dec, size: i128) -> Option<(i128, Dec)> {
+pub(super) fn split(d: Dec, size: i128) -> Option<(i128, Dec)> {
     let unit = 10i128.checked_pow(d.scale)?.checked_mul(size)?;
     Some((d.mant.div_euclid(unit), Dec { mant: d.mant.rem_euclid(unit), scale: d.scale }))
 }
 
 /// The point `by` later, on a clock with the same offset.
 fn shift(clock: Clock, at: Dec, offset: Option<i64>, by: Option<Length>) -> Result<Value, String> {
-    let moved = by.and_then(|by| Some((by, moved(clock, at, by)?)));
-    if let Some(value) = moved.as_ref().and_then(|(_, at)| write_point(clock, *at, offset)) {
+    point(clock, by.and_then(|by| moved(clock, at, by)), offset)
+}
+
+/// The literal for a point of time: only the time of day or the day of `at` if `clock` shows no
+/// more. `None` stands for a value out of reach.
+pub(super) fn point(clock: Clock, at: Option<Dec>, offset: Option<i64>) -> Result<Value, String> {
+    if let Some(value) = at.and_then(|at| write_point(clock, at, offset)) {
         budget::check_temporal(&value.0, value.1.as_str())?;
         return Ok(typed(value));
     }
@@ -149,8 +154,8 @@ const BEYOND: &str = "99999999999999999999-01-01";
 
 fn moved(clock: Clock, at: Dec, by: Length) -> Option<Dec> {
     if clock == Clock::Time {
-        // A time of day has no month, and goes on after midnight.
-        return (by.months == 0).then(|| split(at.checked_add(by.seconds)?, DAY))?.map(|(_, time)| time);
+        // A time of day has no month.
+        return (by.months == 0).then(|| at.checked_add(by.seconds))?;
     }
     let mut at = at;
     if by.months != 0 {
@@ -164,11 +169,7 @@ fn moved(clock: Clock, at: Dec, by: Length) -> Option<Dec> {
         let days = first + i128::from(day - 1).min(next - first - 1);
         at = integer(days.checked_mul(DAY)?).checked_add(time)?;
     }
-    at = at.checked_add(by.seconds)?;
-    if clock == Clock::Date {
-        at = integer(split(at, DAY)?.0.checked_mul(DAY)?);
-    }
-    Some(at)
+    at.checked_add(by.seconds)
 }
 
 /// The time from `start` to `end`, if both or neither have a time zone.
@@ -243,6 +244,13 @@ impl Length {
             (Num::Dec(self.seconds), Num::Dec(other.seconds))
         };
         numeric_capacity::binop(a, b, ArithOp::Div)
+    }
+
+    /// The part that `datatype` can hold.
+    pub(super) fn only(self, datatype: oxrdf::NamedNodeRef<'static>) -> Option<Typed> {
+        let months = if datatype == xsd::DAY_TIME_DURATION { 0 } else { self.months };
+        let seconds = if datatype == xsd::YEAR_MONTH_DURATION { integer(0) } else { self.seconds };
+        Self { months, seconds, datatype }.literal()
     }
 
     /// The canonical form. `None` if the signs differ (`P1M` minus `P1D` is no duration) or the

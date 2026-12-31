@@ -25,7 +25,7 @@ fn expression(short: &str) -> String {
     short.split(' ').map(operand).collect::<Vec<_>>().join(" ")
 }
 
-#[cfg(not(feature = "date-arithmetic"))]
+#[cfg(not(feature = "sep-0002"))]
 #[test]
 fn without_the_feature_only_numbers_have_arithmetic() {
     let graph = Graph::load_str("", "turtle").unwrap();
@@ -39,7 +39,7 @@ fn without_the_feature_only_numbers_have_arithmetic() {
     }
 }
 
-#[cfg(feature = "date-arithmetic")]
+#[cfg(feature = "sep-0002")]
 mod with_the_feature {
     use super::*;
     use sparq_engine::{QueryBudget, query_with_budget};
@@ -174,6 +174,8 @@ mod with_the_feature {
             ("PT1S^dayTimeDuration / 3", "PT0.333333333333333333S^dayTimeDuration"),
             ("-PT2S^dayTimeDuration / 3", "-PT0.666666666666666667S^dayTimeDuration"),
             ("PT1S^dayTimeDuration / 0.3333333333333333e0", "PT3.0000000000000003S^dayTimeDuration"),
+            ("PT1.0000000001S^dayTimeDuration * 1.000000001", "PT1.0000000011S^dayTimeDuration"),
+            ("-PT1.0000000001S^dayTimeDuration * 0.9999999999", "-PT1S^dayTimeDuration"),
             ("PT1S^dayTimeDuration * 1e-300", "PT0S^dayTimeDuration"),
             ("PT1S^dayTimeDuration / 1e300", "PT0S^dayTimeDuration"),
             ("PT1S^dayTimeDuration / -INF^double", "PT0S^dayTimeDuration"),

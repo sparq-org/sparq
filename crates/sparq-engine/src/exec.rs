@@ -90,8 +90,10 @@ fn filter_reordering_allowed() -> bool {
 mod numeric_capacity;
 mod binary_data;
 use binary_data::Binary;
-#[cfg(feature = "date-arithmetic")]
+#[cfg(feature = "sep-0002")]
 mod date_arithmetic;
+#[cfg(feature = "sep-0002")]
+mod date_functions;
 
 // ---- Cooperative query budget (T15 server hardening) -------------------------
 //

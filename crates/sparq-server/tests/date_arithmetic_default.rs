@@ -1,4 +1,4 @@
-//! The server's default features include the engine's `date-arithmetic`.
+//! The server's default features include the engine's `sep-0002`.
 
 #[test]
 fn a_query_can_subtract_dates() {
@@ -8,5 +8,5 @@ fn a_query_can_subtract_dates() {
     let result = sparq_engine::query(&graph, query).unwrap();
     let days = result.rows[0][0].as_ref().map(ToString::to_string);
     let expected = "\"P2D\"^^<http://www.w3.org/2001/XMLSchema#dayTimeDuration>";
-    assert_eq!(days.as_deref(), cfg!(feature = "date-arithmetic").then_some(expected));
+    assert_eq!(days.as_deref(), cfg!(feature = "sep-0002").then_some(expected));
 }
