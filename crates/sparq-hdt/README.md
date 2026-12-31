@@ -75,8 +75,9 @@ export direction over `save` (sq-8ju74).
   triple ids (`src/encode.rs`) — no temporary N-Triples file, no text re-parse. hdt-java
   and hdt-cpp can read the files (hdt-cpp can't read an empty graph, whoever wrote it). Of
   the files saved by sparq 0.2.0 or older hdt-java refuses all and hdt-cpp some: load such a
-  file with sparq and save it again. HDT carries a single default graph, so named graphs are ignored. HDT can't hold a triple term or
-  the character U+0000: `save` then returns `Error::Term` and leaves an existing file as it was.
+  file with sparq and save it again. HDT carries a single default graph, so named graphs are
+  ignored. HDT can't hold a triple term or the character U+0000: `save` then returns
+  `Error::Term` and leaves an existing file as it was.
 
 ## Validation
 
