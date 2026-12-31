@@ -3049,6 +3049,25 @@ class Together(unittest.TestCase):
                 self.assertEqual(self.gh.landed[:2], [2, 4])
                 self.assertNotIn(5, self.gh.landed)
 
+    def test_a_head_that_was_replaced_does_not_stop_the_drain(self):
+        for n in range(1, 5):
+            self.pr(n, f"crates/a/{n}.rs")
+        self.drain()
+        self.pr(5, "crates/b/5.rs")
+        gone, touched = self.gh.pulls[3]["pull"]["head"]["sha"], self.gh.touched
+
+        def without(sha):
+            """A new clone doesn't have the commit that a force-push replaced."""
+            if sha == gone:
+                raise RuntimeError(f"git merge-base: Not a valid object name {sha}")
+            return touched(sha)
+
+        with patch.object(self.gh, "touched", without):
+            self.assertEqual((self.drain(), self.batches()), ([5], [[2, 3, 4]]))
+            self.gh.finish()
+            self.gh.codes = {3: [1]}
+            self.assertEqual(self.drain()[:1], [2])
+
     def test_an_older_pull_request_waits_for_a_batch_in_its_crate(self):
         for n in range(1, 4):
             self.pr(n, f"crates/a/{n}.rs")
@@ -3104,6 +3123,18 @@ class Together(unittest.TestCase):
             self.drain()
         self.assertEqual((self.gh.pushes, self.gh.reruns), ([], []))
 
+    def test_a_hold_after_the_first_batch_stops_the_second(self):
+        for n in range(1, 6):
+            self.pr(n, f"crates/a/{n}.rs")
+        push = self.gh.push
+
+        def hold(*args):
+            push(*args)
+            self.state.data[q.MAIN_HOLD] = "broken\n"
+
+        with patch.object(batch, "SIZE", 2), patch.object(self.gh, "push", hold):
+            self.assertEqual((self.drain(), self.batches()), ([1], [[2, 3]]))
+
     def test_without_batches_each_one_repeats_its_own_check(self):
         for n in range(1, 4):
             self.pr(n, f"crates/a/{n}.rs")
@@ -3144,6 +3175,17 @@ class Together(unittest.TestCase):
         with patch.object(self.gh, "pages", side_effect=RuntimeError("no answer")):
             self.assertEqual((self.drain(), self.batches()), ([], [[2, 3, 4]]))
         self.assertIn("Cannot look at the batches", self.out)
+        # Without the shared state nobody knows what is being tested, so the drain ends.
+        look, answers = q.Queue.look, [RuntimeError("no state")]
+
+        def fails_once(queue):
+            if answers:
+                raise answers.pop()
+            return look(queue)
+
+        with patch.object(q.Queue, "look", fails_once), self.assertRaisesRegex(RuntimeError, "no state"):
+            self.drain()
+        self.assertEqual(self.batches(), [[2, 3, 4]])
         self.state.data[batch.STORE] = "broken"
         self.drain()
         self.assertEqual((self.batches(), len(self.gh.pushes)), ([[2, 3, 4]], 2))

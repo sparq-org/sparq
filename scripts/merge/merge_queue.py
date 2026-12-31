@@ -1004,8 +1004,6 @@ class Queue:
                 return
             self.updates.find()
             holders = self.batches.settle()
-            for e in holders:
-                self.reserve(e["pr"], e["sha"], self.gh.touched(e["sha"]))
             self.drain_all(holders)
             self.batches.plan(holders)
         finally:
