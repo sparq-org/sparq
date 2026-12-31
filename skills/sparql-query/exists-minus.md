@@ -6,7 +6,7 @@ This page describes the default, the rule of 2013. A query that starts with `VER
 follows [the rule of SPARQL 1.2](#sparql-12) instead.
 
 For EXISTS/NOT EXISTS bodies composed of BGP, Join, UNION, FILTER, MINUS and
-supported projected sets,
+also of paths, BIND, VALUES, GRAPH, SERVICE and supported projected sets,
 the engine applies captured IRI/literal bindings before MINUS observes the child
 solution domains. It checks exact RDF term identity and removes the captured
 columns. Thus, given `ex:a ex:p 1`, this query retains `ex:a`:
@@ -36,9 +36,8 @@ subtraction. Duplicate outer mappings and zero-column inner mappings retain thei
 multiplicity. Reused integer literals are compared as RDF terms, not by numeric
 value (for example, `10` and `"010"^^xsd:integer` differ as terms).
 
-The scoped 2013 rule has the algebra limits above. Correlated bodies containing
-a subquery projection or OPTIONAL also constrain their inputs before those
-operators run. Captured terms remain available to expressions, including
+Correlated bodies containing a subquery projection or OPTIONAL also constrain
+their inputs before those operators run. Captured terms remain available to expressions, including
 OPTIONAL conditions, while their substituted columns are absent from the
 solution domain that operators such as MINUS inspect. A dependent nested EXISTS
 or NOT EXISTS inherits this substitution, including when a MINUS operand reads
@@ -58,11 +57,13 @@ OPTIONAL and paths that can match zero edges require substitution before
 projection. An EXISTS filter over the empty BGP supplies a zero-column test
 and evaluates its own correlation.
 
-Outside these cases, the native evaluator retains its compatibility fallback,
-including for MINUS over basic graph patterns with a captured blank node or
-a captured variable in BOUND. The proof evaluator has its own supported profile.
+The definition gives some groups no meaning, because a term can't stand in the place of the
+variable: a captured blank node in a pattern, also inside a triple term, and `BOUND(?s)`,
+`BIND(1 AS ?s)` and `VALUES ?s` for a captured `?s`. Without a projection or OPTIONAL, the
+engine evaluates such a group alone and then compares the captured values with its
+solutions. The proof evaluator has its own supported profile.
 
-The current implementation evaluates this admitted body per correlated outer row,
+The current implementation evaluates such a body per correlated outer row,
 checks materialized intermediate widths/rows against the query budget, then
 restricts captured values and projects their columns before parent operators run.
 It can scan and allocate more than a future constant-substituted plan; capacity

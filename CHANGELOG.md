@@ -309,6 +309,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `BIND`, `ORDER BY` keys, aggregates, `VALUES`, `MINUS`, `OPTIONAL` conditions, update
   templates and result writing.
 
+- **sparq-engine:** `EXISTS` with a `MINUS` gives the answer of SPARQL 1.1 when the group also has
+  `VALUES`, `BIND`, a path, `GRAPH`, `SERVICE`, a triple term or another `EXISTS`. Before, the
+  terms of the tested solution were compared only after the `MINUS`, so it removed too much.
+
 - **sparq-geo:** set operations and buffers of polygons whose sides nearly coincide and
   cross each other are an ordinary error instead of running without an end.
 
