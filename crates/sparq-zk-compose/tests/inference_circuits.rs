@@ -1,22 +1,26 @@
 //! Real proofs of the circuits that derive a new triple from the hidden facts of a committed
 //! graph: `derivation_*` (the RDFS rules), `sameas_*` (`owl:sameAs`) and `n3_*` (N3 rules).
 //!
-//! No manifest carries these proofs yet, so the tests here build the inputs themselves, from
-//! real terms. They show that the compiled programs work with the commitments and terms of
-//! this repository: a proof verifies, its public inputs are the expected ones, and a wrong
-//! conclusion has no proof. The tests of the single constraints are beside the circuits, in
+//! No manifest carries these proofs yet. Most tests here build the inputs themselves, from
+//! real terms, because they also try inputs that no honest prover makes. They show that the
+//! compiled programs work with the commitments and terms of this repository: a proof
+//! verifies, its public inputs are the expected ones, and a wrong conclusion has no proof.
+//! The last test starts at the reasoner, and `sparq-zk-inference` makes the inputs from what
+//! it says. The tests of the single constraints are beside the circuits, in
 //! `zk/compose/compose_core/src/tests.nr`. Not externally audited (sq-qhy4).
 
 use oxrdf::{vocab::xsd, Literal, NamedNode, Term, Triple};
 use serde_json::{json, Value};
-use sparq_zk::commit::commit_triples;
+use sparq_zk::commit::{commit_triples, GraphCommitment};
 use sparq_zk::encode::encode_term;
 use sparq_zk::field::{field_to_be_bytes_32, field_to_hex, Fr};
 use sparq_zk_compose::driver::{DriverError, ProgramProver};
 use sparq_zk_compose::manifest::FieldHex;
 use sparq_zk_compose::n3::{N3Premise, N3Rule, N3RuleSet, N3Slot, MATH_NS};
 use sparq_zk_compose::sameas::{CanonTable, OWL_SAME_AS};
+use sparq_zk_inference::{encode, n3, rdfs, ProgramInputs};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 mod support;
 
@@ -72,23 +76,27 @@ struct Graph {
     rows: Vec<[Fr; 3]>,
 }
 
+fn commit(facts: &[(&str, &str, Term)]) -> GraphCommitment {
+    let full = |name: &str| {
+        let (prefix, local) = name.split_once(':').unwrap();
+        let namespace = match prefix {
+            "rdf" => RDF,
+            "rdfs" => RDFS,
+            "ex" => EX,
+            _ => return NamedNode::new(name).unwrap(),
+        };
+        NamedNode::new(format!("{namespace}{local}")).unwrap()
+    };
+    let triples: Vec<Triple> = facts
+        .iter()
+        .map(|(s, p, o)| Triple::new(full(s), full(p), o.clone()))
+        .collect();
+    commit_triples(&triples, zero()).unwrap()
+}
+
 impl Graph {
     fn new(facts: &[(&str, &str, Term)]) -> Self {
-        let full = |name: &str| {
-            let (prefix, local) = name.split_once(':').unwrap();
-            let namespace = match prefix {
-                "rdf" => RDF,
-                "rdfs" => RDFS,
-                "ex" => EX,
-                _ => return NamedNode::new(name).unwrap(),
-            };
-            NamedNode::new(format!("{namespace}{local}")).unwrap()
-        };
-        let triples: Vec<Triple> = facts
-            .iter()
-            .map(|(s, p, o)| Triple::new(full(s), full(p), o.clone()))
-            .collect();
-        let committed = commit_triples(&triples, zero()).unwrap();
+        let committed = commit(facts);
         let rows = committed
             .canonical
             .triples
@@ -137,7 +145,10 @@ impl Program {
     fn new(package: &str) -> Self {
         let crates = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
         let workspace = crates.parent().unwrap().join("zk").join("compose");
-        let dir = std::env::temp_dir().join(format!("sparq_{package}_{}", std::process::id()));
+        // Two tests may use one package at the same time, and each removes its directory.
+        static NEXT: AtomicUsize = AtomicUsize::new(0);
+        let (process, next) = (std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed));
+        let dir = std::env::temp_dir().join(format!("sparq_{package}_{process}_{next}"));
         std::fs::create_dir_all(&dir).unwrap();
         Program {
             prover: ProgramProver::new(workspace, package).unwrap(),
@@ -157,6 +168,10 @@ impl Program {
     /// Proves, and checks the proof as somebody who knows only the public inputs. The last
     /// three of them are the derived triple.
     fn proves(&self, inputs: &[(&str, Value)], public: &[Fr]) {
+        self.proves_toml(&Self::toml(inputs), public);
+    }
+
+    fn proves_toml(&self, inputs: &str, public: &[Fr]) {
         let bytes = |fields: &[Fr]| {
             let mut all = field_to_be_bytes_32(&Fr::from(CHALLENGE)).to_vec();
             all.extend(fields.iter().flat_map(field_to_be_bytes_32));
@@ -164,7 +179,7 @@ impl Program {
         };
         let made = self
             .prover
-            .prove(&Self::toml(inputs), &self.dir, "proof")
+            .prove(inputs, &self.dir, "proof")
             .expect("a proof");
         assert_eq!(
             made.public_inputs,
@@ -634,5 +649,99 @@ fn n3_conclusions_have_proofs() {
         &inputs(500, 540, [45, 12, 540, 5000]),
         "builtin operand is not one of the witnessed numbers",
     );
+    support::complete(live);
+}
+
+/// From facts to a proof with nothing written by hand: the reasoner explains a conclusion,
+/// and each compiled program for RDFS and for N3 rules accepts the inputs made from that.
+#[test]
+fn proofs_of_the_reasoner_have_proofs() {
+    let Some(live) = support::gate("proofs_of_the_reasoner_have_proofs", &["nargo", "bb"]) else {
+        return;
+    };
+    let challenge = Fr::from(CHALLENGE);
+    let node = |text: &str| -> Term { NamedNode::new(text).unwrap().into() };
+    let a = node(&format!("{RDF}type"));
+    let prove = |program: &str, inputs: ProgramInputs, expected: Vec<Fr>| {
+        assert_eq!(inputs.program, program);
+        assert_eq!(inputs.public_inputs, expected);
+        Program::new(program).proves_toml(&inputs.prover_toml, &expected[1..]);
+    };
+
+    // Each rule once: who drives a car uses it, and what is driven is a car, so a vehicle.
+    let facts = commit(&[
+        ("ex:alice", "ex:drives", ex("clio")),
+        ("ex:drives", "rdfs:subPropertyOf", ex("uses")),
+        ("ex:uses", "rdfs:subPropertyOf", ex("knows")),
+        ("ex:uses", "rdfs:domain", ex("Person")),
+        ("ex:drives", "rdfs:range", ex("Car")),
+        ("ex:Car", "rdfs:subClassOf", ex("Vehicle")),
+        ("ex:Vehicle", "rdfs:subClassOf", ex("Thing")),
+        ("ex:alice", "ex:age", integer(34)),
+    ]);
+    let sub_property = node(&format!("{RDFS}subPropertyOf"));
+    let mut used = std::collections::BTreeSet::new();
+    for (program, conclusion) in [
+        (
+            "derivation_k1_n16_m4",
+            [ex("drives"), sub_property, ex("knows")],
+        ),
+        (
+            "derivation_k1_n16_m8",
+            [ex("alice"), a.clone(), ex("Person")],
+        ),
+        ("derivation_k1_n16_m8", [ex("clio"), a.clone(), ex("Thing")]),
+    ] {
+        let proof = rdfs::explain(&facts, &conclusion).expect("it follows");
+        used.extend(proof.nodes().iter().map(|node| node.rule.clone()));
+        let inputs = rdfs::inputs(&facts, &proof, challenge).unwrap();
+        let root = encode(&conclusion, &facts.salt).unwrap();
+        prove(
+            program,
+            inputs,
+            rdfs::public_inputs(challenge, facts.commitment, root),
+        );
+    }
+    let rules = [
+        "asserted", "rdfs11", "rdfs2", "rdfs3", "rdfs5", "rdfs7", "rdfs9",
+    ];
+    assert_eq!(used.into_iter().collect::<Vec<_>>(), rules);
+
+    let facts = commit(&[
+        ("ex:rental", "ex:renter", ex("alice")),
+        ("ex:alice", "ex:employer", ex("acme")),
+        ("ex:rental", "ex:dailyRate", integer(45)),
+        ("ex:rental", "ex:days", integer(12)),
+    ]);
+    let payer = "{ ?x ex:renter ?p . ?p ex:employer ?firm } => { ?x ex:payer ?firm } .";
+    let budget =
+        "{ (?r ?d) math:product ?t . ?x ex:dailyRate ?r . ?x ex:days ?d } => { ?x ex:total ?t } .
+                  { ?x ex:total ?t . ?t math:lessThan 1000 } => { ?x a ex:WithinBudget } .";
+    for (program, rules, conclusion) in [
+        (
+            n3::PROGRAMS[0],
+            payer,
+            [ex("rental"), ex("payer"), ex("acme")],
+        ),
+        (
+            n3::PROGRAMS[1],
+            budget,
+            [ex("rental"), a, ex("WithinBudget")],
+        ),
+    ] {
+        let prefixes = format!("@prefix ex: <{EX}> . @prefix math: <{MATH_NS}> .");
+        let rules = n3::Rules::parse(&format!("{prefixes} {rules}")).unwrap();
+        let proof = n3::explain(&facts, &rules, &conclusion)
+            .unwrap()
+            .expect("it follows");
+        let inputs = n3::inputs(&facts, &rules, &proof, challenge).unwrap();
+        let expected = n3::public_inputs(
+            challenge,
+            facts.commitment,
+            rules.commitment(&program).unwrap(),
+            encode(&conclusion, &facts.salt).unwrap(),
+        );
+        prove(program.name, inputs, expected);
+    }
     support::complete(live);
 }

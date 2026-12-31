@@ -7310,6 +7310,7 @@ dependencies = [
  "sha2 0.10.9",
  "sparq-spargebra",
  "sparq-zk",
+ "sparq-zk-inference",
 ]
 
 [[package]]
@@ -7366,6 +7367,18 @@ dependencies = [
  "wasm-bindgen-futures",
  "wasm-bindgen-test",
  "zeroize",
+]
+
+[[package]]
+name = "sparq-zk-inference"
+version = "0.2.0"
+dependencies = [
+ "oxrdf 0.3.3",
+ "serde_json",
+ "sparq-core",
+ "sparq-reason",
+ "sparq-zk",
+ "sparq-zk-compose",
 ]
 
 [[package]]

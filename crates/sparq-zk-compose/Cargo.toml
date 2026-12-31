@@ -69,6 +69,9 @@ libc = { workspace = true }
 # Deterministic temp dirs for prove/verify e2e.
 # Test-only corpus artifact identities; already resolved in the workspace.
 sha2 = "0.10"
+# Makes the inputs for tests/inference_circuits.rs from proofs of sparq-reason. That crate
+# depends on this one. A test may close such a circle, because no build of the library has it.
+sparq-zk-inference = { path = "../sparq-zk-inference" }
 
 # Reuses this opt-in crate and its existing lock; no detached benchmark graph.
 [[example]]
