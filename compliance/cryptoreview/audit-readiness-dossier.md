@@ -362,6 +362,20 @@ resolved here.
 
 ### 5.4 Public-input binding (the recurring failure class)
 
+- **Scan proof and graph commitment.** Check that each scan proof binds to
+  the graph commitments declared in `ProofInputs::Scan`. In `verifier.rs`,
+  `reconstruct_public_inputs` writes the verifier's nonce first. It then
+  writes each `commitments[g]` value in manifest order as a 32-byte
+  big-endian field element.
+  `verify_manifest_impl` returns `PublicInputMismatch` if the rebuilt bytes
+  differ from the proof's public inputs. It uses the rebuilt bytes for verification.
+- **Q6 cross-graph joins.** Review how the flat query check relies on that
+  binding. `global_attributions` maps each scan's local graph indices to
+  shared IDs keyed by the canonical commitment bytes. Equal bytes give the
+  same ID across scans. Different bytes give distinct IDs even when both
+  scans use index zero. If the union of two patterns' graph IDs has more
+  than one member, Q6 requires a declaration that each shared variable
+  excludes blank nodes.
 - The auditor must verify that **no** trust-relevant field (issuer attestation,
   commitments, FILTER op/bound/expected, attributions, join slots, holder digest,
   any value-lane encoding) is checked **only** against the prover JSON without being
