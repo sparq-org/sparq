@@ -51,7 +51,7 @@ The [canonical compact build](../../skills/zk-answers/references/exact-order.md#
 - For [issuer-signed lists](../../skills/zk-answers/references/exact-status.md), set `checks.signed_status` with the maximum age in seconds and ordered summaries. Leave `status` and `input_commitment` absent and use hidden keys. Include revocation for every issuer. For the same query shape, reuse the revocation-only setup as lists grow or new lists open. Replace every signed-status setup from an earlier build and upgrade both endpoints together. **If an issuer signs both revocation and suspension, supply both summaries.** Each selected credential must have a revocation entry. Every entry must be clear at its signed instant. Later revocations count from the next summary. Everyone sees the eligible lists and learns that each selected credential qualifies. The proof hides the index and the choice among lists and issuers. A single named list can identify the cohort, and the holder hides only among its issued clear entries (`Snapshot::clear` gives an upper bound). Show the lists to the holder before selection. Distribute the same whole lists to all holders without per-index requests.
 - `holder_binding: Some(vec![])` covers all issuers. A nonempty list narrows scope by issuer IRI. Every entry must name an issuer in the request, or the request is refused. Require one subject and one Multikey confidence method. For Groth16 use the dedicated holder signature domains once per distinct in-scope key and regenerate holder-binding setup artifacts. Signing can be delegated.
 - [Per-verifier pseudonyms](../../skills/zk-answers/references/exact-pseudonym.md) replace the holder signature with `checks.pseudonym` and wallet opt-in via `Inputs.choose_use`. Repeated uses of the same index, domain, label and holder key are linkable. Issuers must enforce one key per person. A replacement key gives new pseudonyms. **With Baby Jubjub keys this is not post-quantum.** Anyone able to compute the discrete logarithm of the signed public key can recover the holder secret and derive every pseudonym.
-- `Agreement::create(&[&first, &second])` fixes ordered signed messages. Put its commitment in the request. Keep its opening private. Selection never establishes wallet coverage.
+- `Agreement::create(&[&first, &second])` fixes ordered signed messages. Put its commitment in the request. Keep its opening private. Selection never establishes wallet coverage. For issuer-attested query coverage see [the opt-in Groth16 API](../../skills/zk-answers/references/exact-queries.md#signed-query-coverage).
 
 ## Opt-in linkable method
 
@@ -116,37 +116,3 @@ The hidden method’s default disclosure target is request, answer, result kind 
 ## License
 
 MIT
-
-## Signed query coverage
-
-Experimental and externally unaudited. Use `coverage::PolicyV1` when a
-COUNT or NOT EXISTS answer needs an issuer's assurance that the agreed
-collection covers the question. Ordinary exact verification establishes
-the answer over selected inputs only.
-
-1. Agree on a `ScopeV1` with the authority. Pin its Ed25519 verification
-   key and scope independently of the presenter. Each opaque 32-byte ID
-   must identify one agreed registry, subject, claim set or collection
-   procedure. Define their meaning and historical interval out of band.
-2. Put the agreement commitment in the template before creating the
-   `service::StoredRequest`. Keep the opening with the holder. The authority
-   must check that this commitment represents the complete collection
-   needed for the entire query in scope, including exclusions and duplicates.
-   A commitment alone gives the authority no evidence of that fact.
-3. Have that authority sign `policy.signing_bytes(&stored, from, until)?`
-   with Ed25519. Send the signature and its validity interval separately as
-   `AssertionV1`. Both intervals use Unix seconds with exclusive ends. The
-   validity interval must cover the whole request window.
-4. Present normally with `Inputs::agreement`. Call
-   `policy.verify(&stored, &assertion, &verifier, &presentation, domain, &store)?`
-   with the same durable acceptance store as ordinary requests. Retain the
-   returned scope and issuer with the answer. Never fall back to ordinary
-   verification when coverage is required.
-
-V1 signs the existing canonical request digest and commitment. A new
-challenge or changed query requires fresh issuance. This costs an online
-issuer interaction and may reveal the query and commitment to that issuer.
-It avoids inferring that a signature for one filter covers a different
-filter or a nested pattern. No proof, key or service encoding changes.
-The assertion conveys the issuer's statement within scope. It cannot
-establish real-world completeness or cover an unrelated dataset.
