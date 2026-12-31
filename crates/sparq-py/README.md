@@ -59,9 +59,9 @@ g.ask("PREFIX ex: <http://ex/> ASK { ex:alice ex:knows ex:bob }")   # -> True
   data and templates, USING (NAMED), graph management). `update()` / `reason()` /
   `reason_n3_with()` rebuild the immutable store (O(n) per call).
 - **Opt-in reasoning** — `g.reason("rdfs")` / `g.reason("owl")` materialize the
-  closure over the **default graph** in place (named graphs carried across
-  untouched) and return the entailed-triple count; `g.inconsistencies()` reports the
-  OWL 2 RL clash list. Notation3 rules load via `sparq.Graph.load_n3(...)` or apply
+  closure of each graph in place and return the entailed-triple count
+  (`schema_graph="default"` or `schema_graph=<IRI>` lets all graphs use the ontology in
+  that one); `g.inconsistencies()` reports the OWL 2 RL clash list. Notation3 rules load via `sparq.Graph.load_n3(...)` or apply
   to an existing graph with `g.reason_n3_with(rules)` — the graph's blank nodes are
   renamed under a reserved `sparqg` prefix first, so a rule's blank-node label
   cannot alias an existing data node; RDF 1.2 triple terms have no N3 form and are

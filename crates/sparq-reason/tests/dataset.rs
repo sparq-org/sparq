@@ -2,7 +2,9 @@
 
 use oxrdf::{BlankNode, NamedNode, Term};
 use sparq_core::Graph;
-use sparq_reason::dataset::{materialize_dataset, reason_each_graph, GraphOutcome, Schema};
+use sparq_reason::dataset::{
+    graph_inconsistencies, materialize_dataset, reason_each_graph, GraphOutcome, Schema,
+};
 use sparq_reason::{materialize, Profile};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -167,6 +169,43 @@ fn contradictions_are_reported_for_the_graph_that_has_them() {
     assert_eq!(clashes(alone), [0, 0, 0]);
     let shared = materialize_dataset(Profile::OwlRl, &mut ds, Schema::DefaultGraph).unwrap();
     assert_eq!(clashes(shared), [0, 0, 1]);
+}
+
+#[test]
+fn one_graph_is_checked_for_contradictions_with_or_without_the_ontology() {
+    let ds = dataset(
+        ":Cat owl:disjointWith :Dog . :tom a :Cat .
+         :data { :tom a :Dog }
+         :clash { :tom a :Cat, :Dog ; :age 7 }
+         :other { :Cat owl:disjointWith :Dog . :tom a :Cat, :Dog }",
+    );
+    let clashes = |graph: Option<&Term>, schema| -> usize {
+        graph_inconsistencies(&ds, graph, schema).unwrap().len()
+    };
+    let [data, clash, other] = ["data", "clash", "other"].map(iri);
+    use Schema::{DefaultGraph, InEachGraph, NamedGraph};
+    for (graph, alone, with_default, with_other) in [
+        (None, 0, 0, 1),
+        // The ontology's graph says that :tom is a cat.
+        (Some(&data), 0, 1, 1),
+        (Some(&clash), 0, 1, 1),
+        (Some(&other), 1, 1, 1),
+    ] {
+        assert_eq!(clashes(graph, InEachGraph), alone, "{graph:?}");
+        assert_eq!(clashes(graph, DefaultGraph), with_default, "{graph:?}");
+        assert_eq!(clashes(graph, NamedGraph(&other)), with_other, "{graph:?}");
+    }
+
+    let none = iri("none");
+    let missing = |graph, schema| graph_inconsistencies(&ds, graph, schema).unwrap_err();
+    assert_eq!(
+        missing(Some(&none), DefaultGraph),
+        "the dataset has no graph <http://ex/none>"
+    );
+    assert_eq!(
+        missing(None, NamedGraph(&none)),
+        "the dataset has no graph <http://ex/none> to take the schema from"
+    );
 }
 
 #[test]

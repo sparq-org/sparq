@@ -13,7 +13,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `materialize_dataset`, which adds to each graph what follows from that graph, and
   `reason_each_graph`, which does the same with any other reasoner. `Schema` names a graph
   whose ontology all graphs share. In `sparq-cli`, `reason` and `query --reason` have
-  `--schema-graph <default|iri>` for that. (#3202)
+  `--schema-graph <default|iri>` for that, and in Python `Graph.reason` has `schema_graph`.
+  `graph_inconsistencies`, and `Graph.inconsistencies` in Python, look for contradictions in
+  one named graph. (#3202)
 
 ### Changed
 
@@ -22,6 +24,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   conclusions. They used to put the triples of all graphs into the default graph. An exported
   closure has the graph names (N-Quads), and `classify` reports on each graph. Use
   `--schema-graph` when the ontology is in one graph and the data in others. (#3202)
+- **Python: `Graph.reason`** also adds to each named graph what follows from that graph, and
+  counts those triples in its result. It used to leave the named graphs as they were. (#3202)
 
 ## [0.2.1] - 2026-12-31
 

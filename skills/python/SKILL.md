@@ -63,9 +63,9 @@ On the `sparq.Graph` class, except the JSON-LD document functions below. Constru
 - `g.construct(sparql) -> list[(Term, Term, Term)]` — CONSTRUCT; deduplicated, first-production order.
 - `g.describe(sparql) -> list[(Term, Term, Term)]` — DESCRIBE with concise-bounded-description (CBD) semantics.
 - `g.update(sparql) -> None` — SPARQL Update applied IN PLACE (INSERT/DELETE DATA, DELETE/INSERT…WHERE, CLEAR/DROP/CREATE/ADD/COPY/MOVE; GRAPH-scoped data + templates, USING (NAMED)). On error the graph is left unchanged.
-- `g.reason(profile) -> int` — materialise the closure in place for `profile` ∈ `"rdfs"` | `"owl"` (OWL 2 RL subset, includes RDFS); returns number of NEW triples added; idempotent. `"n3"` is rejected here (use `load_n3`/`reason_n3_with`).
+- `g.reason(profile, schema_graph=None) -> int` — materialise the closure in place for `profile` ∈ `"rdfs"` | `"owl"` (OWL 2 RL subset, includes RDFS), in each graph from its own triples; returns the number of NEW triples added to all graphs; idempotent. `schema_graph` (`"default"` or the IRI of a named graph) names one graph whose triples are premises in every other graph too, for a shared ontology; `ValueError` when it does not exist. `"n3"` is rejected here (use `load_n3`/`reason_n3_with`).
 - `g.reason_n3_with(rules) -> int` — forward-chain caller-supplied N3 `rules` over this graph in place; returns triples added.
-- `g.inconsistencies() -> list[str]` — OWL 2 RL clash descriptions over ASSERTED triples (run `reason("owl")` first to surface entailed clashes); `[]` = none detected.
+- `g.inconsistencies(graph=None, schema_graph=None) -> list[str]` — OWL 2 RL clash descriptions over ASSERTED triples (run `reason("owl")` first to surface entailed clashes); `[]` = none detected. `graph` is the IRI of a named graph to check instead of the default graph; `schema_graph` as in `reason`.
 - `g.text_search(query, any=False, limit=None) -> list[(Term, float)]` — BM25 search over the default graph's string literals; best-first `(literal Term, score)`. AND of tokens by default; `any=True` is OR; `*`-suffix token = prefix match; `limit` keeps top-n.
 - `g.query_text(sparql) -> QueryResult` — SELECT that may use `text:` magic predicates (see recipe below).
 - `g.build_text_index() -> int` / `g.drop_text_index() -> None` — eagerly build (returns indexed-literal count) / free the cached full-text index.
@@ -166,6 +166,11 @@ Reasoning (RDFS / OWL-RL / N3) and consistency:
 added = g.reason("rdfs")             # entailed triples added; reason("owl") includes RDFS
 g.inconsistencies()                  # OWL 2 RL clash report (run reason("owl") first for entailed clashes)
 
+# A dataset: each named graph gets its own conclusions, with the ontology of the default graph:
+ds = sparq.Graph.load("data.trig")
+ds.reason("owl", schema_graph="default")
+ds.inconsistencies("http://ex/sales", schema_graph="default")
+
 # N3 rules + facts in one document:
 g2 = sparq.Graph.load_n3("""
     @prefix ex: <http://ex/> .
@@ -213,7 +218,7 @@ g4 = sparq.Graph.open("./mydb")
 - After compaction, a named graph that cannot be opened raises `OSError` when a query, update or dataset writer needs it.
 - A JSON-LD option set to `None` uses its default. Unknown option names still raise `ValueError`.
 - **`load(str)` path-vs-data heuristic:** a `str` is treated as a file path ONLY if a file by that name exists and the string has no newline; otherwise it is parsed as RDF. Pass `pathlib.Path` to force file semantics.
-- **`update()` / `reason()` / `reason_n3_with()` rebuild the immutable store (O(n) per call)** and mutate the `Graph` in place. Reasoning materialises over the **default graph**; named graphs are carried across untouched. `len(g)` counts default-graph triples only.
+- **`update()` / `reason()` / `reason_n3_with()` rebuild the immutable store (O(n) per call)** and mutate the `Graph` in place. `reason()` materialises each graph of a dataset by itself, so `GRAPH` finds its conclusions; pass `schema_graph` when the ontology is in one graph and the data in others. `reason_n3_with()` works on the default graph and leaves named graphs as they are. After `reason()` a graph from `Graph.open` can only be saved to another directory. `len(g)` counts default-graph triples only.
 - **Full-text indexes the default graph's plain + language-tagged string literals only** (typed literals like `42`/`xsd:integer` and named graphs are NOT indexed). The index is built lazily on first `text_search`/`query_text`, cached, and **invalidated by every mutating call** (`update`/`reason`/`reason_n3_with`) — the next text call rebuilds it. `query_text` without any `text:` pattern behaves exactly like `query`.
 - **`reason_n3_with(rules)`:** the graph's blank nodes are renamed under a reserved `sparqg` prefix before composition, so a blank-node label in the rules can NOT alias an existing data node. RDF 1.2 triple terms have no N3 form and are rejected there.
 - **No Cargo feature flags to set as a user** (other than the opt-in `arrow` for `query_arrow`): the wheel already enables `sparq-core` `mmap` (for `save`/`open`), plus `sparq-reason` and `sparq-text`. The ZK / Noir estate is NOT part of the Python surface.

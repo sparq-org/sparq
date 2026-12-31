@@ -12,8 +12,8 @@
 //!   (immutable store, rebuild semantics), which the wrapper swaps in place so
 //!   Python sees an in-place mutation. Named graphs survive every operation
 //!   (GRAPH-scoped data ops, graph templates, USING, CLEAR/DROP/ADD/COPY/MOVE).
-//! * `Graph.reason` materializes the RDFS / OWL-RL closure via `sparq_reason`
-//!   (in place, same swap; named graphs are carried across the rebuild);
+//! * `Graph.reason` materializes the RDFS / OWL-RL closure of each graph via
+//!   `sparq_reason::dataset` (in place, same swap);
 //!   `Graph.inconsistencies` reports OWL 2 RL clashes; `Graph.load_n3` runs the
 //!   Notation3 forward-chainer over an N3 document (facts + `{…} => {…}` rules)
 //!   and `Graph.reason_n3_with(rules)` runs caller-supplied N3 rules over an
@@ -55,6 +55,7 @@ use pyo3::prelude::*;
 use pyo3::types::{PyBytes, PyDict, PyList, PyString};
 use sparq_core::dict::{Dict, Id};
 use sparq_core::Graph as CoreGraph;
+use sparq_reason::dataset::{graph_inconsistencies, materialize_dataset, Schema};
 use sparq_text::TextIndex;
 use spargebra::Query;
 
@@ -312,6 +313,38 @@ fn triple_terms(t: &oxrdf::Triple) -> (Term, Term, Term) {
         Term::from_oxrdf(&oxrdf::Term::from(t.predicate.clone())),
         Term::from_oxrdf(&t.object),
     )
+}
+
+/// The name of a graph, from its IRI.
+fn graph_name(iri: &str) -> PyResult<oxrdf::Term> {
+    oxrdf::NamedNode::new(iri)
+        .map(Into::into)
+        .map_err(|e| PyValueError::new_err(format!("{iri:?} is not the IRI of a graph: {e}")))
+}
+
+/// The argument `schema_graph` of the reasoning methods.
+enum SchemaGraph {
+    None,
+    Default,
+    Named(oxrdf::Term),
+}
+
+impl SchemaGraph {
+    fn parse(name: Option<&str>) -> PyResult<SchemaGraph> {
+        Ok(match name {
+            None => SchemaGraph::None,
+            Some("default") => SchemaGraph::Default,
+            Some(iri) => SchemaGraph::Named(graph_name(iri)?),
+        })
+    }
+
+    fn as_schema(&self) -> Schema<'_> {
+        match self {
+            SchemaGraph::None => Schema::InEachGraph,
+            SchemaGraph::Default => Schema::DefaultGraph,
+            SchemaGraph::Named(name) => Schema::NamedGraph(name),
+        }
+    }
 }
 
 /// An engine SELECT result materialised as a Python [`QueryResult`]
@@ -600,14 +633,27 @@ impl Graph {
     }
 
     /// Materialize the entailed closure for `profile` (`"rdfs"` or `"owl"`)
-    /// in place, returning the number of NEW triples added. Idempotent.
-    /// Reasoning runs over the default graph; named graphs are carried across
-    /// the rebuild untouched.
+    /// in place, returning the number of NEW triples added to all graphs. Idempotent.
+    ///
+    /// Each graph is reasoned over by itself: its conclusions follow from its own triples
+    /// and are added to it. `schema_graph` names one graph whose triples count as premises
+    /// in every other graph too, for an ontology that several graphs of data share:
+    /// `"default"`, or the IRI of a named graph. What follows from the ontology alone stays
+    /// in its own graph. Raises `ValueError` when there is no such graph.
+    ///
+    /// A graph from `Graph.open` whose named graphs reasoning changes is in memory
+    /// afterwards, as a `copy` of it: `save` it to another directory to keep it.
     ///
     /// `"n3"` is not valid here — N3 rules live in an N3 document, so use
     /// `Graph.load_n3(text)` (rules + facts in one document) or
     /// `Graph.reason_n3_with(rules)` (rules applied to this graph) instead.
-    fn reason(&mut self, py: Python<'_>, profile: &str) -> PyResult<usize> {
+    #[pyo3(signature = (profile, schema_graph=None))]
+    fn reason(
+        &mut self,
+        py: Python<'_>,
+        profile: &str,
+        schema_graph: Option<&str>,
+    ) -> PyResult<usize> {
         self.inner.check_writable().map_err(engine_err)?;
         if profile.eq_ignore_ascii_case("n3") {
             return Err(PyValueError::new_err(
@@ -617,13 +663,24 @@ impl Graph {
         let prof = sparq_reason::Profile::parse(profile).ok_or_else(|| {
             PyValueError::new_err(format!("unknown reasoning profile {profile:?} (known: \"rdfs\", \"owl\")"))
         })?;
-        // Rebuild the default graph around its dictionary (a mapped dictionary keeps its
-        // store's lock), materialized; the named graphs, which reasoning does not touch,
-        // stay where they are.
+        let schema_graph = SchemaGraph::parse(schema_graph)?;
+        let schema = schema_graph.as_schema();
         let inner = &mut self.inner;
         let added = py
             .detach(move || {
-                inner.rebuild_default(|dict, triples| sparq_reason::materialize(prof, dict, triples))
+                // The graphs are rebuilt around their dictionaries (a mapped one keeps its
+                // store's lock). The named graphs of a store can't be replaced, those of a
+                // fork can.
+                let graphs = match materialize_dataset(prof, inner, schema) {
+                    Err(_) if !inner.named().is_empty() => {
+                        let mut fork = inner.try_fork().map_err(|e| e.to_string())?;
+                        let graphs = materialize_dataset(prof, &mut fork, schema)?;
+                        *inner = fork;
+                        graphs
+                    }
+                    graphs => graphs?,
+                };
+                Ok::<_, String>(graphs.iter().map(|g| g.after - g.before).sum())
             })
             .map_err(engine_err)?;
         self.text = None; // rebuilt graph: the cached text index is stale
@@ -787,9 +844,22 @@ impl Graph {
     ///
     /// Detection is over ASSERTED triples: run `reason("owl")` first to surface
     /// clashes that only follow by entailment.
-    fn inconsistencies(&self, py: Python<'_>) -> PyResult<Vec<String>> {
+    ///
+    /// `graph` is the IRI of a named graph to look at instead of the default graph.
+    /// `schema_graph` names a graph whose triples count too, as in `reason`. Raises
+    /// `ValueError` when either does not exist.
+    #[pyo3(signature = (graph=None, schema_graph=None))]
+    fn inconsistencies(
+        &self,
+        py: Python<'_>,
+        graph: Option<&str>,
+        schema_graph: Option<&str>,
+    ) -> PyResult<Vec<String>> {
         let inner = self.live()?;
-        Ok(py.detach(|| sparq_reason::inconsistencies(inner.dict(), &all_triples(inner))))
+        let graph = graph.map(graph_name).transpose()?;
+        let schema_graph = SchemaGraph::parse(schema_graph)?;
+        py.detach(|| graph_inconsistencies(inner, graph.as_ref(), schema_graph.as_schema()))
+            .map_err(engine_err)
     }
 
     /// A cheap, logically-INDEPENDENT copy of this graph that can then be

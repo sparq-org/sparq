@@ -4,7 +4,7 @@
 //! entailment for one graph, the active one. So nothing follows from two graphs together, and
 //! a conclusion stays in the graph that it follows from. [`reason_each_graph`] does that with
 //! any reasoner that works on a dictionary and triples, [`materialize_dataset`] with a
-//! [`Profile`].
+//! [`Profile`]. [`graph_inconsistencies`] looks for contradictions in one graph.
 //!
 //! Often one graph holds the ontology and the others hold data. [`Schema`] names that graph:
 //! its triples then also count as premises in every other graph. What follows from the
@@ -79,6 +79,48 @@ pub fn materialize_dataset(
     })
 }
 
+/// The contradictions in one graph of `dataset`, the default graph for `None`, as
+/// [`inconsistencies`] finds them. With a shared [`Schema`] the triples of the ontology's graph
+/// count too, so a contradiction between the graph and the ontology is found.
+///
+/// Only the triples that the graphs hold count. [`materialize_dataset`] adds what follows from
+/// them, and also returns the contradictions of each graph.
+///
+/// `Err` when the graph or the schema's graph does not exist.
+pub fn graph_inconsistencies(
+    dataset: &Graph,
+    graph: Option<&Term>,
+    schema: Schema<'_>,
+) -> Result<Vec<String>, String> {
+    let checked = match graph {
+        None => dataset,
+        Some(name) => dataset
+            .named_graph(name)
+            .ok_or_else(|| format!("the dataset has no graph {name}"))?,
+    };
+    let ontology = match schema {
+        Schema::InEachGraph => checked,
+        Schema::DefaultGraph => dataset,
+        Schema::NamedGraph(name) => dataset
+            .named_graph(name)
+            .ok_or_else(|| no_schema_graph(name))?,
+    };
+    let mut triples: Vec<_> = checked.iter_ids().collect();
+    if std::ptr::eq(checked, ontology) {
+        return Ok(inconsistencies(checked.dict(), &triples));
+    }
+    let mut dict = checked.dict().clone();
+    let ids = dict.merge_remap(ontology.dict());
+    triples.extend(ontology.iter_ids().map(|t| renumbered(&t, &ids)));
+    triples.sort_unstable();
+    triples.dedup();
+    Ok(inconsistencies(&dict, &triples))
+}
+
+fn no_schema_graph(name: &Term) -> String {
+    format!("the dataset has no graph {name} to take the schema from")
+}
+
 /// Runs `reason` on each graph of `dataset` by itself, in place, and returns what it returned:
 /// for the default graph first, then for the named graphs in their order.
 ///
@@ -97,9 +139,7 @@ pub fn reason_each_graph<R: Send>(
 ) -> Result<Vec<GraphOutcome<R>>, String> {
     if let Schema::NamedGraph(name) = schema {
         if dataset.named_graph(name).is_none() {
-            return Err(format!(
-                "the dataset has no graph {name} to take the schema from"
-            ));
+            return Err(no_schema_graph(name));
         }
     }
     let named = dataset.take_named()?;
@@ -219,15 +259,7 @@ fn close<R>(
     };
     let own: FxHashSet<_> = triples.iter().copied().collect();
     let ids = dict.merge_remap(&ontology.dict);
-    let here = |t: &[Id; 3]| {
-        t.map(|id| {
-            if is_inline(id) {
-                id
-            } else {
-                ids[id as usize - 1]
-            }
-        })
-    };
+    let here = |t: &[Id; 3]| renumbered(t, &ids);
     triples.extend(
         ontology
             .asserted
@@ -245,6 +277,17 @@ fn close<R>(
         .collect();
     triples.retain(|t| !from_ontology.contains(t));
     result
+}
+
+/// A triple of another dictionary, `ids` being what [`Dict::merge_remap`] returned for that one.
+fn renumbered(triple: &[Id; 3], ids: &[Id]) -> [Id; 3] {
+    triple.map(|id| {
+        if is_inline(id) {
+            id
+        } else {
+            ids[id as usize - 1]
+        }
+    })
 }
 
 /// Takes out of `dict` the terms that no triple uses, when they are a good part of it. A

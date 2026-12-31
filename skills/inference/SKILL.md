@@ -445,6 +445,7 @@ for g in &graphs {
 
 - **`Schema`** says where the ontology is. `Schema::InEachGraph` uses each graph's own triples only. `Schema::DefaultGraph` and `Schema::NamedGraph(&name)` make one graph's triples premises in all the others. What follows from the ontology alone stays in its graph, so it is not repeated in each data graph.
 - **`reason_each_graph(&mut dataset, schema, |dict, triples| …)`** does the same with any other reasoner that extends a dictionary and triples, such as `sparq_reason_el::classify_graph` or a Datalog program. It returns the closure's result for each graph. Rules with negation are safe with a shared schema: they see the ontology's triples, not its conclusions.
+- **`graph_inconsistencies(&dataset, graph, schema)`** looks for OWL contradictions in one graph (`None`: the default graph), with the ontology's triples when `schema` names its graph.
 - The named graphs of a store opened from a directory change only through its log, so such a dataset is refused, unchanged. Reason over a `Graph::fork` of it.
 - In the CLI: `reason data.trig trig owl out.nq --schema-graph http://ex/ontology`, or the same flag on `query … --reason`.
 - `materialize`, `MaterializedGraph` and the other entry points work on one graph.
