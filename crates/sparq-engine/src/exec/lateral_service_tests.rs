@@ -137,4 +137,18 @@ fn an_answer_agrees_with_the_tested_solution() {
     assert_eq!(ask(&format!("{service} MINUS {{ VALUES ?n {{ 'other' }} }}")), ["s=<b>"]);
     assert_eq!(ask(&format!("{service} MINUS {{ VALUES ?s {{ :b }} }}")), [""; 0]);
     assert_eq!(ask(&format!("VALUES ?x {{ 1 }} OPTIONAL {{ {service} }} FILTER(!BOUND(?n))")), ["s=<a>"]);
+    let optional = "VALUES ?n { 'B1' } OPTIONAL { SERVICE <http://one/> { ?s :name ?n, ?z } }";
+    assert_eq!(ask(&format!("{optional} FILTER(!BOUND(?z))")), ["s=<a>"]);
+    assert_eq!(ask(&format!("{optional} FILTER(BOUND(?z))")), ["s=<b>"]);
+}
+
+#[test]
+fn an_answer_agrees_with_the_left_side() {
+    let find = |inner: &str| run(&format!("VALUES ?s {{ :a :b }} LATERAL {{ {inner} }}")).0.unwrap();
+    let service = "SERVICE <http://one/> { ?s :name ?n, ?z }";
+    let both = ["n=\"B1\" s=<b> z=\"B1\"", "n=\"B1\" s=<b> z=\"B2\""];
+    assert_eq!(find(&format!("VALUES ?n {{ 'B1' }} {service}")), both);
+    let with_a = ["n=\"B1\" s=<a>", both[0], both[1]];
+    assert_eq!(find(&format!("VALUES ?n {{ 'B1' }} OPTIONAL {{ {service} }}")), with_a);
+    assert_eq!(find(&format!("{{ VALUES ?n {{ 'B1' }} {service} }} UNION {{ VALUES ?n {{ 'B1' }} FILTER(?s = :a) }}")), with_a);
 }
