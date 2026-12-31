@@ -27,7 +27,7 @@ use std::net::SocketAddr; // sq-o4qf: bind_posture classifies the listen address
 use std::sync::Arc;
 use std::time::Duration;
 
-#[cfg(any(feature = "tpf", feature = "change-stream"))]
+#[cfg(any(feature = "tpf", feature = "change-stream", feature = "shacl"))]
 use axum::extract::RawQuery;
 use axum::{
     body::Bytes,
@@ -4775,6 +4775,10 @@ async fn tpf_endpoint(
 /// there is no per-request data parse, and the 100k-node case where the JS `rdf-validate-shacl`
 /// OOMs is handled natively. Validation is a READ; the endpoint is gated by the read auth.
 ///
+/// The query parameter `subClassOfInShapesGraph=true` lets the `rdfs:subClassOf` triples of the
+/// shapes graph count too (SHACL 1.2 Core). Without it only those of the store count. A value
+/// other than `true` and `false` is a `400`.
+///
 /// **Response.** Content-negotiated from `Accept`: `text/turtle` yields the W3C SHACL
 /// report-vocabulary graph ([`sparq_shacl::ValidationReport::to_turtle`]); anything else (the
 /// default) yields the JSON projection PSS / the wasm `shacl` binding consume —
@@ -4785,6 +4789,7 @@ async fn tpf_endpoint(
 #[cfg(feature = "shacl")]
 async fn shacl_validate_endpoint(
     State(state): State<AppState>,
+    RawQuery(raw_query): RawQuery,
     headers: HeaderMap,
     body: Bytes,
 ) -> Response {
@@ -4795,6 +4800,17 @@ async fn shacl_validate_endpoint(
     if let Some(resp) = auth_gate(state.config(), &headers, Operation::Read) {
         return resp;
     }
+    let params = parse_form(raw_query.as_deref().unwrap_or(""));
+    let more_classes = match params.get("subClassOfInShapesGraph").map(String::as_str) {
+        None | Some("false") => false,
+        Some("true") => true,
+        Some(_) => {
+            return json_error(
+                StatusCode::BAD_REQUEST,
+                "subClassOfInShapesGraph must be 'true' or 'false'",
+            )
+        }
+    };
     // Decode the (possibly gzip'd) body under the shared decompression-ratio cap.
     let body = match decode_request_body(&body, &headers, state.config()) {
         Ok(b) => b,
@@ -4817,7 +4833,8 @@ async fn shacl_validate_endpoint(
     let budget = make_budget(&config, false);
     let task = tokio::task::spawn_blocking(move || {
         let report = match sparq_shacl::with_query_budget(budget, |_| {
-            let model = sparq_shacl::ShapesModel::parse(&shapes);
+            let model = sparq_shacl::ShapesModel::parse(&shapes)
+                .with_sub_class_of_in_shapes_graph(more_classes);
             (!model.is_incomplete())
                 .then(|| sparq_shacl::validate_with_model(gen.snapshot(), &model))
         }) {

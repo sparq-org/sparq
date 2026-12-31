@@ -60,6 +60,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `profile` of an `Accept: application/ld+json` range (`expanded`, `flattened`,
   `compacted`, `framed`). `--jsonld-document IRI PATH` gives the contexts and frames
   that a `Link` header may name; the server fetches none.
+- **sparq-server:** `POST /shacl/validate?subClassOfInShapesGraph=true` reads the class
+  hierarchy from the posted shapes too, as SHACL 1.2 suggests. It is off by default.
 - **sparq-cli:** `dump` (feature `serialize-rdf`) takes `--frame`, `--jsonld-base` and
   `--rdf-direction`. The opt-in feature `remote-contexts` adds
   `--allow-remote-contexts HOSTS`.
