@@ -1,11 +1,11 @@
 {
  "pr": 8352,
- "sha": "16ed0d10a86da1b1007d171aedab8722b75e41db",
+ "sha": "1213b61725ea61dd7967b5e2ae1088e56542968e",
  "title": "feat(server): compact the --persist store in the background",
  "message": "A server with `--persist` wrote each update to a log that only\n`/admin/compact` or `sparq-cli compact` shortened. So the log grew with every\nupdate, and with it the time that a restart takes.\n\nNow the server writes a new base in the background when the logs reach\n`--persist-compact-bytes` (256 MiB) and a quarter of the size of the rest.\nIt writes it from a fork, while updates go on into the old store. Then the\nwriter thread adds what changed meanwhile to the log of the new base, and\nswaps the directories as every compaction does. A crash at any point leaves a\nstore with every committed update.\n\nNew in sparq-core: `Graph::begin_compaction`, `Compaction::write`,\n`Graph::finish_compaction` and `StoreSize`.\n\nClaude-Session: https://claude.ai/code/session_016VTbNjpTEp5vdu5uJQgNWK\n",
  "thread": "cmsg_01SxfworQBfyevnJT75QXMSGCthMumYdoaqjAXxKFCvoeV",
  "joined": "2026-12-31T04:20:26.817831+00:00",
- "hold_from": "2026-12-31T04:20:26.817831+00:00",
+ "hold_from": "2026-12-31T05:05:06.387418+00:00",
  "reruns": 0,
  "built_with": "",
  "fixes_main": "",
