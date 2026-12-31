@@ -24,6 +24,8 @@ struct Context {
     registry: std::sync::OnceLock<FunctionRegistry>,
     failures: std::sync::Mutex<Vec<Term>>,
     model: std::sync::OnceLock<Arc<crate::ShapesModel>>,
+    #[cfg(feature = "shacl-af")]
+    derived: crate::derived::Memo,
 }
 thread_local! {
     static BINDING_TOKEN: String = oxrdf::BlankNode::default().as_str().to_string();
@@ -98,6 +100,8 @@ pub(crate) fn with_validation<T>(
         registry: std::sync::OnceLock::new(),
         failures: std::sync::Mutex::new(Vec::new()),
         model: std::sync::OnceLock::new(),
+        #[cfg(feature = "shacl-af")]
+        derived: Default::default(),
     });
     let registry = build_registry(Some(&context), functions);
     context.registry.set(registry).ok().unwrap();
@@ -174,6 +178,13 @@ pub(crate) fn messages(node: &Term) -> Vec<Term> {
             .and_then(|ctx| ctx.messages.get(node).cloned())
             .unwrap_or_default()
     })
+}
+
+/// Passes what the enclosing validation has derived so far.
+#[cfg(feature = "shacl-af")]
+pub(crate) fn with_derived<T>(f: impl FnOnce(&crate::derived::Memo) -> T) -> Option<T> {
+    let context = CONTEXT.with(|c| c.borrow().last().cloned());
+    context.map(|ctx| f(&ctx.derived))
 }
 
 pub(crate) fn shapes_graph() -> Option<Term> {

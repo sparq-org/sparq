@@ -4,6 +4,7 @@
 //! run-once rules before iterating rules. Inputs are immutable. Failures are
 //! returned rather than converted into empty inferences.
 
+use crate::derived::Derived;
 use crate::model::{sh, ComponentDef, ShapesModel};
 use crate::node_expr::{parse_node_expr, NodeExpr};
 use crate::parameters::local_name;
@@ -11,7 +12,7 @@ use crate::report::SeverityPolicy;
 use crate::rules::{expand_graph, Inference, MAX_ITERATIONS};
 use crate::view::GraphView;
 use oxrdf::{Literal, NamedNode, NamedOrBlankNode, Term, Triple};
-use rustc_hash::{FxHashMap, FxHashSet};
+use rustc_hash::FxHashSet;
 use sparq_core::Graph;
 use sparq_engine::PreparedQuery;
 use std::cmp::Ordering;
@@ -449,7 +450,16 @@ fn iteration(
                 let foci = if rule.global {
                     vec![None]
                 } else {
-                    let nodes = |&sid| active(&view, model, sid, target_nodes(&view, model, sid));
+                    let derived = Derived {
+                        view: &view,
+                        model,
+                        severity,
+                    };
+                    let nodes = |&sid| {
+                        let mut nodes = derived.target_nodes(sid);
+                        nodes.retain(|node| derived.is_active(sid, node));
+                        nodes
+                    };
                     crate::view::dedup(rule.owners.iter().flat_map(nodes))
                         .into_iter()
                         .map(Some)
@@ -554,172 +564,35 @@ fn fire(
 /// The triples that the rules expect `sh:values` and `sh:defaultValue` to add to `data`.
 fn derive(data: &Graph, model: &ShapesModel, rules: &[Rule]) -> Result<Vec<Triple>, String> {
     let view = GraphView::new(data);
-    let predicates: FxHashSet<_> = rules
-        .iter()
-        .flat_map(|r| r.expected.iter().cloned())
-        .collect();
+    let expected: FxHashSet<&Term> = rules.iter().flat_map(|r| &r.expected).collect();
     let limits = crate::functions::limits();
-    let parents = crate::rules::property_parents(model);
+    let derived = Derived {
+        view: &view,
+        model,
+        severity: SeverityPolicy::Shacl12,
+    };
     let mut out = FxHashSet::default();
-    for (sid, shape) in model.shapes.iter().enumerate() {
-        if shape.deactivated {
-            continue;
-        }
-        let Some(crate::Path::Predicate(path)) = &shape.path else {
+    for predicate in expected {
+        let Term::NamedNode(path) = predicate else {
             continue;
         };
-        if !predicates.contains(&iri(path)) {
-            continue;
-        }
-        for focus in property_foci(&view, model, &parents, sid)? {
-            if limits.stopped(out.len()) {
-                return Err("Rule evaluation stopped".into());
-            }
-            let Ok(subject) = NamedOrBlankNode::try_from(focus.clone()) else {
-                continue;
-            };
-            let values = view.objects(&focus, path);
-            for value in derived_values(&view, model, sid, &focus, &values) {
-                out.insert(Triple::new(
-                    subject.clone(),
-                    NamedNode::new_unchecked(path),
-                    value,
-                ));
+        let shapes = model.derivations.by_predicate.get(path.as_str());
+        for &sid in shapes.into_iter().flatten() {
+            for focus in derived.foci(sid)?.iter() {
+                if limits.stopped(out.len()) {
+                    return Err("Rule evaluation stopped".into());
+                }
+                let Ok(subject) = NamedOrBlankNode::try_from(focus.clone()) else {
+                    continue;
+                };
+                let values = view.objects(focus, path.as_str());
+                for value in derived.added(sid, focus, &values) {
+                    out.insert(Triple::new(subject.clone(), path.clone(), value));
+                }
             }
         }
     }
     Ok(out.into_iter().collect())
-}
-
-/// The values that `sh:values` and `sh:defaultValue` of the property shape `sid` add to
-/// `values`, those at the end of its path. A failure is recorded.
-fn derived_values(
-    view: &GraphView,
-    model: &ShapesModel,
-    sid: usize,
-    focus: &Term,
-    values: &[Term],
-) -> Vec<Term> {
-    let shape = &model.shapes[sid];
-    let nodes = |constant: &Option<Term>, computed: Option<usize>| {
-        let mut nodes: Vec<_> = constant.iter().cloned().collect();
-        if let Some(idx) = computed {
-            nodes.extend(model.computed[idx].eval(view, model, focus, SeverityPolicy::Shacl12));
-        }
-        nodes
-    };
-    let added = nodes(&shape.value_constant, shape.value_expr);
-    if values.is_empty() && added.is_empty() {
-        return nodes(&shape.default_constant, shape.default_expr);
-    }
-    added
-}
-
-/// Those of `nodes` for which the shape `sid` is not deactivated.
-fn active(view: &GraphView, model: &ShapesModel, sid: usize, mut nodes: Vec<Term>) -> Vec<Term> {
-    let shape = &model.shapes[sid];
-    if shape.deactivated {
-        return Vec::new();
-    }
-    if let Some(idx) = shape.deactivated_expr {
-        nodes.retain(|node| {
-            let output = model.computed[idx].eval(view, model, node, SeverityPolicy::Shacl12);
-            !crate::eval::is_deactivating(&output)
-        });
-    }
-    nodes
-}
-
-fn target_nodes(view: &GraphView, model: &ShapesModel, sid: usize) -> Vec<Term> {
-    crate::view::dedup(
-        crate::rules::focus_nodes(view, model, sid, SeverityPolicy::Shacl12)
-            .into_iter()
-            .chain(view.subjects(&sh("shape"), &model.shapes[sid].node)),
-    )
-}
-
-/// The focus nodes that reach a property shape through its own targets and, along
-/// `sh:property`, through those of its ancestors.
-fn property_foci(
-    view: &GraphView,
-    model: &ShapesModel,
-    parents: &[Vec<usize>],
-    sid: usize,
-) -> Result<Vec<Term>, String> {
-    let limits = crate::functions::limits();
-    // The foci of each shape are kept until its last child in `order` has used them.
-    let order = ancestors_first(model, parents, sid)?;
-    let mut uses: FxHashMap<usize, usize> = FxHashMap::default();
-    for parent in order
-        .iter()
-        .flat_map(|&s| active_shapes(model, &parents[s]))
-    {
-        *uses.entry(parent).or_default() += 1;
-    }
-    let mut found: FxHashMap<usize, Vec<Term>> = FxHashMap::default();
-    let mut walked = 0;
-    for shape in order {
-        let mut out = target_nodes(view, model, shape);
-        for parent_id in active_shapes(model, &parents[shape]) {
-            let foci = &found[&parent_id];
-            let parent = &model.shapes[parent_id];
-            if let Some(path) = &parent.path {
-                for focus in foci {
-                    if limits.stopped(walked) {
-                        return Err("Rule evaluation stopped".into());
-                    }
-                    let mut values = path.values(view, focus);
-                    values.extend(derived_values(view, model, parent_id, focus, &values));
-                    walked += values.len();
-                    out.extend(values);
-                }
-            } else {
-                out.extend(foci.iter().cloned());
-            }
-            let left = uses.get_mut(&parent_id).expect("counted above");
-            *left -= 1;
-            if *left == 0 {
-                found.remove(&parent_id);
-            }
-        }
-        found.insert(shape, active(view, model, shape, crate::view::dedup(out)));
-    }
-    Ok(found.remove(&sid).unwrap_or_default())
-}
-
-/// `sid` and its ancestors along `sh:property`, each after its own ancestors.
-fn ancestors_first(
-    model: &ShapesModel,
-    parents: &[Vec<usize>],
-    sid: usize,
-) -> Result<Vec<usize>, String> {
-    let mut order = Vec::new();
-    // A shape is open (`false`) until its ancestors are in `order`.
-    let mut done: FxHashMap<usize, bool> = FxHashMap::default();
-    let mut work = vec![(sid, false)];
-    while let Some((shape, ancestors_done)) = work.pop() {
-        if ancestors_done {
-            done.insert(shape, true);
-            order.push(shape);
-            continue;
-        }
-        match done.get(&shape) {
-            Some(true) => {}
-            Some(false) => return Err("Recursive derived property focus".into()),
-            None => {
-                done.insert(shape, false);
-                work.push((shape, true));
-                work.extend(active_shapes(model, &parents[shape]).map(|parent| (parent, false)));
-            }
-        }
-    }
-    Ok(order)
-}
-
-/// The shapes among `ids` that are not deactivated.
-fn active_shapes<'a>(model: &'a ShapesModel, ids: &'a [usize]) -> impl Iterator<Item = usize> + 'a {
-    let active = |id: &usize| !model.shapes[*id].deactivated;
-    ids.iter().copied().filter(active)
 }
 
 /// The triples with a reifier that `sh:tempTriple true` marks as temporary.

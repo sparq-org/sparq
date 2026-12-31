@@ -187,6 +187,15 @@ impl NodeExpr {
                 if *single && starts.len() > 1 {
                     return Err("Path focus must have at most one node".into());
                 }
+                #[cfg(feature = "shacl-af")]
+                if let (true, [start]) = (*single, &starts[..]) {
+                    let derived = crate::derived::Derived {
+                        view,
+                        model,
+                        severity,
+                    };
+                    return derived.path_values(path, start);
+                }
                 crate::view::dedup(starts.iter().flat_map(|s| path.values(view, s)))
             }
             Self::FilterShape { nodes, shape } => {
@@ -436,7 +445,8 @@ fn parse_nodes_input(g: &GraphView, model: &ShapesModel, node: &Term) -> Option<
 /// Output order and duplicates are preserved, except for set-valued operators.
 /// Returns `None` for an unsupported/ill-formed expression or an evaluation
 /// failure. Use [`eval_node_expression_result`] to retain failure diagnostics.
-/// Available with or without `shacl-af`; rule execution still requires that feature.
+/// Available with or without `shacl-af`. Rule execution still requires that feature, and
+/// so do the values that `shnex:pathValues` takes from `sh:values` and `sh:defaultValue`.
 pub fn eval_node_expression(
     data: &Graph,
     shapes: &Graph,

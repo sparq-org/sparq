@@ -790,6 +790,8 @@ pub struct ShapesModel {
     further_constraints: usize,
     /// The list triples read so far, against [`crate::expansion::list_allowance`].
     list_triples: usize,
+    #[cfg(feature = "shacl-af")]
+    pub(crate) derivations: crate::derived::Derivations,
 }
 
 /// A SHACL-SPARQL processing failure: an admission violation recorded during
@@ -885,6 +887,8 @@ impl ShapesModel {
             incomplete: false,
             further_constraints: 0,
             list_triples: 0,
+            #[cfg(feature = "shacl-af")]
+            derivations: Default::default(),
         }
     }
 
@@ -1008,6 +1012,10 @@ impl ShapesModel {
         m.check_parameter_values(&g);
         m.path_validator_ids = Default::default();
         m.path_checked = Default::default();
+        #[cfg(feature = "shacl-af")]
+        {
+            m.derivations = crate::derived::Derivations::of(&m);
+        }
         m
     }
 

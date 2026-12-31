@@ -373,7 +373,7 @@ fn needs_focus_id_check(term: &Term) -> bool {
     term.is_triple() || matches!(term, Term::Literal(l) if l.language().is_some())
 }
 
-fn has_value_overrides(shape: &Shape) -> bool {
+pub(crate) fn has_value_overrides(shape: &Shape) -> bool {
     shape.value_expr.is_some()
         || shape.value_constant.is_some()
         || shape.default_expr.is_some()

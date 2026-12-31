@@ -4,6 +4,8 @@
 #![doc = include_str!("../README.md")]
 #![forbid(unsafe_code)] // sq-emay: crate has zero `unsafe`
 
+#[cfg(feature = "shacl-af")]
+mod derived;
 mod eval;
 mod expansion;
 mod functions;

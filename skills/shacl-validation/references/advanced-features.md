@@ -201,7 +201,15 @@ SPARQL functions apply SPARQL error/unbound semantics, including `coalesce`,
 evaluates only the selected branch.
 
 `shnex:pathValues` requires at most one start node; the older SHACL-AF
-`sh:path` with `sh:nodes` retains its multiple-start behavior. Dynamic
+`sh:path` with `sh:nodes` retains its multiple-start behavior. With the feature
+`shacl-af` and an IRI as the path, its output also has the values that `sh:values`
+of property shapes derive for the start node, and those of `sh:defaultValue` if
+there are no others. That needs no triple: `sh:values` of one property can use
+the derived values of another. The start node must be a focus node of the property
+shape: a target, or a node that another shape checks against it (`sh:property`,
+`sh:node`, `sh:and`, `sh:or`, `sh:xone`, `sh:not`, `sh:someValue`,
+`sh:qualifiedValueShape`, `sh:memberShape`, `sh:condition`). A value that depends on
+itself, or on a chain of more than about 30 others, is an evaluation failure. Dynamic
 `shnex:instancesOf` inputs may produce several class IRIs and return their
 combined instances without duplicates. Extrema include strings and temporal
 values. `shnex:orderBy` computes the first key value once per input occurrence,
@@ -252,7 +260,7 @@ inferences and the layer's derived values. Only triples absent from the base gra
 are returned.
 
 `sh:expectedPredicate` materializes property `sh:values`/`sh:defaultValue`
-triples once at the start of each layer. They remain visible within that layer
+triples once at the start of each layer, for the same focus nodes as above. They remain visible within that layer
 and are returned only when independently inferred by a rule. Annotations that
 rules infer for the others are dropped with them. Temporary triples
 marked through `sh:tempTriple true` and their annotations are removed after all

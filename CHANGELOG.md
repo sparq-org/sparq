@@ -416,6 +416,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   of a shape in the shapes graph, that is a failure now, as SHACL 1.2 asks. Before, the node was
   skipped, so a misspelled shape accepted everything. Results of `sh:nodeByExpression` name the
   computed shape as their `sh:sourceConstraint`, and those of `sh:expression` the expression.
+- **sparq-shacl (`shacl-af`):** `shnex:pathValues ex:p` also gives the values that `sh:values`
+  and `sh:defaultValue` of property shapes derive for the node, as SHACL 1.2 defines. So one
+  derived value can use another, such as a price class that depends on a computed area. Before,
+  it gave only the triples of the data. `sh:expectedPredicate` of a rule now finds the focus
+  nodes that a shape reaches through `sh:node`, `sh:and` and the like too, not only `sh:property`.
 - **sparq-jsonld:** compaction and framing keep JSON literals as they are, also
   arrays, `null` and those that contain framing keywords, and no longer put another
   value under a `@json` or `@list` term that would read it differently. A term named

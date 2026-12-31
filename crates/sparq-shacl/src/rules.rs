@@ -113,7 +113,7 @@ enum RuleKind {
 }
 
 /// The shapes that have each shape as a `sh:property` child.
-pub(crate) fn property_parents(model: &ShapesModel) -> Vec<Vec<usize>> {
+fn property_parents(model: &ShapesModel) -> Vec<Vec<usize>> {
     let mut parents: Vec<Vec<usize>> = vec![Vec::new(); model.shapes.len()];
     for (parent, shape) in model.shapes.iter().enumerate() {
         for &child in &shape.property_children {

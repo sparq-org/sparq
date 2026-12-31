@@ -40,7 +40,10 @@ columns leave `sparql-rl` disabled; enabling it changes the SPARQL-RL row to
 Core now handles list-valued `sh:rootClass` disjunctively, emits one
 `sh:uniqueValuesFor` result per offending value node without `sh:value`, unions
 path values with computed/constant `sh:values`, and uses `sh:defaultValue` only
-when that union is empty. Both term and dictionary-id node-kind checks support
+when that union is empty. `shnex:pathValues` with an IRI gives the same union for a
+focus node of the property shape (`src/derived.rs`). Not followed on the way to such
+focus nodes are `sh:reifierShape`, `sh:nodeByExpression` and shapes that only an
+expression or `sh:targetWhere` checks. Both term and dictionary-id node-kind checks support
 `sh:TripleTerm`. `sh:reifierShape` emits one result per nonconforming reifier.
 `sh:condition` gates validation of the focus node on node and property shapes.
 It checks shape-class superclasses, applies the validation's severity threshold,
