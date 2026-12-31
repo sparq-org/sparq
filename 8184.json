@@ -1,0 +1,14 @@
+{
+ "pr": 8184,
+ "sha": "5d2e001ff7860ae000a4396287c5df2b94fe181a",
+ "title": "fix(geo): right relations for shapes that cross themselves, and for collections",
+ "message": "",
+ "thread": "cmsg_01SxfworQBfyevnJT75QXMSG8NvQaoVBi7pt9vVBok1HbC",
+ "joined": "2026-12-31T01:26:50.367789+00:00",
+ "hold_from": "2026-12-31T01:26:50.367789+00:00",
+ "reruns": 0,
+ "built_with": "",
+ "fixes_main": "",
+ "note": "",
+ "side_check_ok": ""
+}
