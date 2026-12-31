@@ -167,6 +167,8 @@ mod with_the_feature {
             ("P1M^yearMonthDuration * 0.5", "P1M^yearMonthDuration"),
             ("-P1M^yearMonthDuration * 0.5", "P0M^yearMonthDuration"),
             ("P5M^yearMonthDuration / -2", "-P2M^yearMonthDuration"),
+            ("P14M^yearMonthDuration / -10", "-P1M^yearMonthDuration"),
+            ("P16M^yearMonthDuration / -10", "-P2M^yearMonthDuration"),
             ("P3M^yearMonthDuration / 1e-1", "P2Y6M^yearMonthDuration"),
             // 0.1 is a tenth, although no double is.
             ("P1D^dayTimeDuration * 0.1e0", "PT2H24M^dayTimeDuration"),
@@ -261,12 +263,24 @@ mod with_the_feature {
 
     #[test]
     fn numbers_are_as_before() {
+        check(&[("1^integer + 2.5^decimal", "3.5^decimal"), ("5^integer * 2^integer", "10^integer")]);
         let graph = Graph::load_str("@prefix : <http://ex/> . :s :a 1 ; :b 2.50 ; :c \"x\" .", "turtle").unwrap();
         assert_eq!(first(&graph, "SELECT (?a + ?b AS ?v) { :s :a ?a ; :b ?b }"), "\"3.5\"^^xsd:decimal");
         assert_eq!(first(&graph, "SELECT (?a + ?c AS ?v) { :s :a ?a ; :c ?c }"), ERROR);
         assert_eq!(first(&graph, "SELECT (?c - ?c AS ?v) { :s :c ?c }"), ERROR);
         assert_eq!(first(&graph, "SELECT (?a / 0 AS ?v) { :s :a ?a }"), ERROR);
         assert_eq!(first(&graph, "SELECT (-\"P1D\"^^xsd:dayTimeDuration AS ?v) {}"), ERROR);
+    }
+
+    /// An `EXISTS` shares long terms from outside instead of copying them.
+    #[test]
+    fn a_long_time_moves_inside_exists() {
+        let start = format!("\"2024-05-06T00:00:00.5{}\"^^xsd:dateTime", "0".repeat(2_000));
+        let data = format!("@prefix : <http://ex/> . @prefix xsd: <http://www.w3.org/2001/XMLSchema#> . :s :a {start} .");
+        let graph = Graph::load_str(&data, "turtle").unwrap();
+        let body = "SELECT (EXISTS { :s :a ?x
+            FILTER(STR(?a + \"P1D\"^^xsd:dayTimeDuration) = \"2024-05-07T00:00:00.5\") } AS ?v) { :s :a ?a }";
+        assert_eq!(first(&graph, body), "\"true\"^^xsd:boolean");
     }
 
     #[test]
