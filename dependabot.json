@@ -9,7 +9,7 @@
    "message": "This updates quick-xml.\n",
    "note": "ci-fast ended as failure",
    "reason": "",
-   "rules": "93cf0be8d9e372eb1d8d1b47608a1998beba7d970ec5700d945184f2f8b62c1d",
+   "rules": "d259eeceed25f03b127ff40688cf64f563df113553f962faf216f8ad6f9d4a36",
    "sha": "c10adab30552c49b06ded86e86c4196b8c45088f"
   },
   "7798": {
@@ -21,7 +21,7 @@
    "message": "This updates itertools.\n",
    "note": "ci-fast ended as failure",
    "reason": "",
-   "rules": "93cf0be8d9e372eb1d8d1b47608a1998beba7d970ec5700d945184f2f8b62c1d",
+   "rules": "d259eeceed25f03b127ff40688cf64f563df113553f962faf216f8ad6f9d4a36",
    "sha": "6d2c4b66c2a3f14073371fb32064d0f552dfc562"
   },
   "7799": {
@@ -29,7 +29,7 @@
    "message": "This updates axum-server.\n",
    "note": "it could not be read: cannot verify the docs-quality job",
    "reason": "",
-   "rules": "93cf0be8d9e372eb1d8d1b47608a1998beba7d970ec5700d945184f2f8b62c1d",
+   "rules": "d259eeceed25f03b127ff40688cf64f563df113553f962faf216f8ad6f9d4a36",
    "sha": "8b889fc6d9054654581f467916ce254c02322d0a"
   },
   "7800": {
@@ -37,7 +37,7 @@
    "message": "",
    "note": "held for geo (an earlier update changed GeoSPARQL answers)",
    "reason": "held for geo (an earlier update changed GeoSPARQL answers)",
-   "rules": "93cf0be8d9e372eb1d8d1b47608a1998beba7d970ec5700d945184f2f8b62c1d",
+   "rules": "d259eeceed25f03b127ff40688cf64f563df113553f962faf216f8ad6f9d4a36",
    "sha": "f1db947c40a278c08aee32eb336173e3e60bc4ed"
   },
   "8062": {
@@ -49,7 +49,7 @@
    "message": "This updates smallvec.\n",
    "note": "docs-quality ended as failure, it needs an audit record in supply-chain/, which a thread has to add",
    "reason": "",
-   "rules": "93cf0be8d9e372eb1d8d1b47608a1998beba7d970ec5700d945184f2f8b62c1d",
+   "rules": "d259eeceed25f03b127ff40688cf64f563df113553f962faf216f8ad6f9d4a36",
    "sha": "69b3e8914914cdda6511e012f55453fc503bcc1d"
   },
   "8063": {
@@ -57,7 +57,7 @@
    "message": "",
    "note": "held for .github/actions/zk-exact-setup/ (a job of the release train uses this action); held for bench.yml#bench (a job that publishes, signs or can change something uses this pin)",
    "reason": "held for .github/actions/zk-exact-setup/ (a job of the release train uses this action); held for bench.yml#bench (a job that publishes, signs or can change something uses this pin)",
-   "rules": "93cf0be8d9e372eb1d8d1b47608a1998beba7d970ec5700d945184f2f8b62c1d",
+   "rules": "d259eeceed25f03b127ff40688cf64f563df113553f962faf216f8ad6f9d4a36",
    "sha": "00f74bb62490ee129c33554cf9175d3d3c6f3c58"
   },
   "8072": {
@@ -65,7 +65,7 @@
    "message": "This updates js-yaml.\n",
    "note": "",
    "reason": "",
-   "rules": "93cf0be8d9e372eb1d8d1b47608a1998beba7d970ec5700d945184f2f8b62c1d",
+   "rules": "d259eeceed25f03b127ff40688cf64f563df113553f962faf216f8ad6f9d4a36",
    "sha": "e07b37eb2fcd5c7436167c447ca03a254ea0111f"
   }
  },
