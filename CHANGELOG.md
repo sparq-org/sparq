@@ -9,6 +9,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **sparq-fedclient:** `Federation::query` answers a whole SELECT, ASK or CONSTRUCT over
+  several sources as if their data were one graph: OPTIONAL, UNION, MINUS, EXISTS, VALUES,
+  BIND, subqueries, aggregates and property paths (feature `federate`). Joins on blank
+  nodes work, also where several sources have the pattern. A triple that several sources
+  have now counts once, also in `Select::stream` (#8075).
+  Join plans that cannot match blank nodes across answers now return `FedError::BlankNode`
+  instead of `FedError::Unsupported` (#7985).
+
 - **sparq-server, sparq-cli:** the feature `terse-vectors` resolves `V("phrase")` in a terse
   query to the entity with that label. If no label matches, it takes the entity nearest to a
   vector that the client sends, from the store in `--terse-vectors` (#3231).

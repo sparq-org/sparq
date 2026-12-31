@@ -38,7 +38,7 @@ exec (process startup excluded); jena = process wall including JVM startup.
 
 ```sh
 cargo build --release -p sparq-server --features service,federation-descriptors
-cargo build --release -p sparq-fedclient --features pattern_probe --example federate
+cargo build --release -p sparq-fedclient --features federate --example federate
 bash bench/federation/run.sh --smoke   # acceptance: one query, sparq-vs-Comunica agreement
 bash bench/federation/run.sh           # full panel: 5 queries, timed, explicit + virtual
 ```
