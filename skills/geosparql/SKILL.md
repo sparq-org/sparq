@@ -194,8 +194,11 @@ visit more nodes than there are distinct indexed targets.
 If the rows rule out the index, the engine reuses the evaluated groups.
 Mandatory conjuncts can eliminate rows before the spatial join. The exact
 spatial FILTER checks surviving candidates, including pairs with unindexed bindings.
-An absent function registration, a different dictionary or a filter whose
-evaluation order matters keeps the ordinary plan.
+Those conjuncts may call any registered `geof:` function, for example to keep
+one side within a fixed region. A `BIND` in the same group is evaluated after the
+join, for the pairs that are left.
+An absent function registration, a different dictionary, or a filter or `BIND`
+whose evaluation order matters keeps the ordinary plan.
 
 With `geosparql_rewrite`, write the topology relation as a triple pattern. The
 rewrite combines asserted matches with matches from the corresponding `geof:`
@@ -323,7 +326,7 @@ Line/line and line/polygon **unions** are plain set-unions (not noded/dissolved)
 - **Per-commit HARD gate:** `bench/geo/run.sh` (fixed 100k-point CRS84 corpus; result-set-size +
   compliance counts asserted vs `bench/geo/expected.tsv` — COUNTS-NOT-COORDINATES).
 - **Same-box competitor comparison:** `scripts/bench/geo-same-box.sh` (vs jena-fuseki-geosparql;
-  opt-in `GEO_GEOGRAPHICA=1` adds the Geographica real-world LGD/GeoNames family — pinned recipe
+  opt-in `GEO_GEOGRAPHICA=1` adds the real-world part of Geographica — pinned recipe
   `bench/geo/geographica.sh`, pinned queries `bench/geo/queries-geographica/`). No timing is
   trusted without result-set-size agreement per query; see `bench/geo/README.md`.
 - **Ad-hoc query timing:** `bench_geo query <corpus.nt> <query.rq> [iters]` (the crate example,

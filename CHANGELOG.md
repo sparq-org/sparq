@@ -145,6 +145,10 @@ Only container images were published. Use 0.2.1.
 
 ### Changed
 
+- **Indexed GeoSPARQL joins** also run when the filters call other registered `geof:`
+  functions, for example to keep one side within a fixed region, and when the group has a
+  `BIND`, for example for the intersection of the pair. Both used to switch the spatial
+  index off, and the query built the whole cross product (#3066).
 - **sparq-engine, sparq-server, sparq-mcp:** the triples of a `CONSTRUCT` or `DESCRIBE`
   now count against the row and byte limits. `--max-results`, `--max-query-rows` and
   `--max-query-bytes` can therefore refuse a graph result that passed before.

@@ -202,7 +202,7 @@ jobs:
           # needs: tools crates/sparq-geo/** bench/geo/**
           python3 scripts/tests/test_geosparql_benchmark_report.py
 
-          # needs: tools bench/pss-update-set/**
+          # needs: tools bench/pss-update-set/** bench/geo/**
           python3 scripts/tests/test_same_box.py
 
           # needs: tools bench/sp2b/**

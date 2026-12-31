@@ -124,6 +124,10 @@ fn layers(graph: &Graph) -> std::sync::Arc<sparq_geo::GeoIndexProvider> {
     let predicates = [
         oxrdf::NamedNode::new_unchecked("http://www.geonames.org/ontology#asWKT"),
         oxrdf::NamedNode::new_unchecked("http://linkedgeodata.org/ontology/asWKT"),
+        oxrdf::NamedNode::new_unchecked("http://geo.linkedopendata.gr/gag/ontology/asWKT"),
+        oxrdf::NamedNode::new_unchecked("http://geo.linkedopendata.gr/corine/ontology#asWKT"),
+        oxrdf::NamedNode::new_unchecked("http://dbpedia.org/property/asWKT"),
+        oxrdf::NamedNode::new_unchecked("http://teleios.di.uoa.gr/ontologies/noaOntology.owl#asWKT"),
     ];
     std::sync::Arc::new(sparq_geo::GeoIndexProvider::new(
         GeoIndex::build_with_predicates(graph, &predicates),
