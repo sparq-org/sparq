@@ -155,7 +155,7 @@ watch item).
 | CR-G3 | Public-input empirical anchors missing for `filter_f64_d*` + k=2 scan members | High | `sq-f9tl` (closed) |
 | CR-G4 | No FIPS 140-3 validated module; honest negative posture | Low | `sq-cu32` (P2) |
 | CR-G5 | No constant-time / side-channel analysis of secret-bearing paths (issuer signing, MPC share ops) | P2 | `sq-egx6` |
-| CR-G6 | Residual ZK privacy/binding deferrals (in-circuit salt binding; per-graph salt + list-IRI/version disclosed → linkability; `HolderPop` not credential-bound) — privacy, not soundness re-openings | Medium | `sq-hyhj`, `sq-93h`, `sq-i1dt`, `sq-42e3` (epic `sq-1s2`) |
+| CR-G6 | Residual ZK privacy/binding deferrals (in-circuit salt binding; per-graph salt + list-IRI/version disclosed → linkability) — privacy, not soundness re-openings. The salt on the hidden-only path is an accepted disclosure: `sq-93h` was assessed NO-BUILD ([record](../research/zk-hidden-path-salt-disclosure.md)), and hiding the salt alone is not the remedy. `HolderPop` is credential-bound since `sq-z8s7` / `sq-c2ql` / `sq-i1dt` / `sq-42e3` closed | Medium | `sq-hyhj`, `sq-6qe` (epic `sq-1s2`) |
 | CR-G7 | `sparq-mpc` malicious-security / collaborative-proof deferred (research-only) | High (for any MPC reliance) | `sq-bjl`, `sq-34ml`, `sq-ox16` |
 
 ### CDMC — engine-strong (two 4s), governance-honest (the 2s)

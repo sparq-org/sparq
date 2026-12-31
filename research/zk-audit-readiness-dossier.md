@@ -79,30 +79,42 @@ and gap-severity; this document is the circuit-level index into them.**
 The verifier and its circuit family. Stable identifiers use the prefix `CI-` (this document's
 circuit-component ids) and reference `CircuitId` (the Rust enum in
 `crates/sparq-zk-compose/src/manifest.rs`) where applicable. **Ground truth (`main`,
-verified against the code at authoring time):** the family is **13 circuit KINDS** compiled to
+verified against the code at authoring time):** the family was **13 circuit KINDS** compiled to
 **31 on-disk member packages** under `zk/compose/`.
+
+**The family has grown since; read the current list from its sources, not from this page.** The
+compiled members are the workspace list in [`zk/compose/Nargo.toml`](../zk/compose/Nargo.toml);
+[`gate_count_snapshot.json`](../crates/sparq-zk-compose/tests/gate_count_snapshot.json) has one
+entry, with its `bb gates` baseline, for every circuit among them, and
+`crates/sparq-zk-compose/tests/gate_count.rs` keeps the two in step. The kinds are the variants of
+`CircuitId`. Kinds added after the table in §1.2 was written: `ScanV2Dl`, `JoinEqV2Dl`,
+`FilterValueDlDateTime` and `FilterValueDlBool` (feature `dual-leaf`), `RevokeHiddenRef`
+(fully-hidden revocation), `PathReach` (feature `extended-fragment`). The `result_v*` members
+belong to the separate successful-result statement: they have no `CircuitId` and their own verifier
+(`skills/zk-query-proofs/SKILL.md`).
 
 ### 1.1 Verifier + host-side components (Rust)
 
 | Id | Component | Location | Purpose | Verification status pointer |
 |---|---|---|---|---|
-| **CI-V** | `verify_manifest` | `crates/sparq-zk-compose/src/verifier.rs` (~5.7k LoC) | The relying-party entry point. Runs stage 1 (structural), stage 2 (crypto-HOST: circuit-id re-derivation, binding-edge consistency, query-correctness binding, cross-graph attribution, issuer Schnorr signatures, salt-uniqueness, revocation), then stage 3 (`reconstruct_public_inputs` byte-reconstruction + `bb verify`) per sub-proof. | §2 rows PI-BIND, VK-CANON, ISSUER-SIG, REPLAY, FILTER-BIND, ATTRIB, SALT, REVOKE |
-| **CI-COMMIT** | Commitment scheme | `crates/sparq-zk/src/commit.rs` | `C(G)` = Poseidon2 fold over per-triple leaves. Three `CommitmentMethod`s: `StringCanonicalV1` (default, only method implemented end-to-end; blake3 over canonical N-Triples token), `DualLeafV1` (config-only, leaf encoding `sq-j506` NOT implemented), `ValueOnlyV1` (feature-gated research dial). | §2 row COMMIT-BIND; §3 CR-G8/CR-G9 |
+| **CI-V** | `verify_manifest` | `crates/sparq-zk-compose/src/verifier.rs` | The relying-party entry point. Runs stage 1 (structural), stage 2 (crypto-HOST: circuit-id re-derivation, binding-edge consistency, query-correctness binding, cross-graph attribution, issuer Schnorr signatures, salt-uniqueness, revocation), then stage 3 (`reconstruct_public_inputs` byte-reconstruction + `bb verify`) per sub-proof. | §2 rows PI-BIND, VK-CANON, ISSUER-SIG, REPLAY, FILTER-BIND, ATTRIB, SALT, REVOKE |
+| **CI-COMMIT** | Commitment scheme | `crates/sparq-zk/src/commit.rs` | `C(G)` = Poseidon2 fold over per-triple leaves. `CommitmentMethod`s: `StringCanonicalV1` (default; blake3 over canonical N-Triples token), `DualLeafV2` (opt-in, feature `dual-leaf`: host builder, circuits and flat verification exist), `DualLeafV1` (superseded by V2, not selectable for new issuance; verified for string-lane checks only under a written-down legacy policy), `ValueOnlyV1` (feature-gated research dial with no leaf encoder and no circuit). | §2 row COMMIT-BIND; §3 CR-G8/CR-G9 |
 | **CI-POS2** | Poseidon2 host port | `crates/sparq-zk/src/poseidon2.rs` (+ `poseidon2_constants.rs`) | Bit-compatible Rust port of `noir-lang/poseidon` **v0.3.0** `Poseidon2::hash` (BN254), cross-tested against `nargo`. | §2 row POS2-XVEC |
 | **CI-SIG** | Schnorr-over-Baby-JubJub | `crates/sparq-zk/src/sig.rs` | Issuer / holder signature scheme; verifier checks issuer signatures over `C(G)` against an external trusted key set. | §2 rows ISSUER-SIG, SIG-CT; §3 CR-G5 |
 | **CI-REG** | `<urn:sparq:zk>` registry | `crates/sparq-zk/src/registry.rs` | Per-credential entry (`zk:commitment`, `zk:issuerPublicKey`, `zk:commitmentSignature`, `zk:statusList[Index/Version]`, `zk:rdfc10Salt`, ...) the prover reads; fail-closed loader. | §2 row REG-FAILCLOSED |
-| **CI-DUAL** | Dual-leaf handles | `crates/sparq-zk/src/dual_leaf.rs` | Value-handle + lexical-identity encoding helpers for the `DualLeafV1` method. Config-only today. | §3 CR-G8 |
+| **CI-DUAL** | Dual-leaf handles | `crates/sparq-zk/src/dual_leaf_v2.rs`, `dual_leaf.rs` (V1), `dual_leaf_boolean.rs`, `dual_leaf_datetime.rs` | Value-handle + lexical-identity leaf encoders and whole-graph commitment builders for `DualLeafV2` and, for already-issued credentials, `DualLeafV1`. Behind the OFF-by-default `dual-leaf` feature. | §3 CR-G8 |
+| **CI-DISPATCH** | Method authentication, dispatch, value obligations | `crates/sparq-zk-compose/src/{method_auth,dispatch,value_pin,value_obligation}.rs` | Recovers the commitment method from the issuer signature; refuses a circuit that is not legal for it; derives from the query which value-FILTER sub-proofs must exist and what they must state. | §3 CR-G8/CR-G9 |
 
 ### 1.2 In-circuit relations (Noir; `zk/compose/compose_core/src/*.nr`)
 
-The 13 KINDS (the `CircuitId` variants). Each KIND compiles to one or more members; a proof
-verifies **only** against the member whose const-generic parameters its witnesses fit
-(EXACT-match discipline, `sq-wto`). **I/O convention:** the first public input of every member
-is `challenge: pub Field` (a verifier-supplied tag, byte-bound to the proof by the host-side
-`reconstruct_public_inputs`); the remaining public inputs are the `ProofInputs` variant fields
-in `main` declaration order. **Commitment scheme:** Poseidon2 (`noir-lang/poseidon` v0.3.0) for
-commitment folds and Merkle trees; `blake3` for canonical-token binding on the string-canonical
-FILTER lanes.
+The 13 KINDS (the `CircuitId` variants at authoring time; §1 names the later ones). Each KIND
+compiles to one or more members; a proof verifies **only** against the member whose
+const-generic parameters its witnesses fit (EXACT-match discipline, `sq-wto`). **I/O
+convention:** the first public input of every member is `challenge: pub Field` (a
+verifier-supplied tag, byte-bound to the proof by the host-side `reconstruct_public_inputs`);
+the remaining public inputs are the `ProofInputs` variant fields in `main` declaration order.
+**Commitment scheme:** Poseidon2 (`noir-lang/poseidon` v0.3.0) for commitment folds and Merkle
+trees; `blake3` for canonical-token binding on the string-canonical FILTER lanes.
 
 | Id | KIND (`CircuitId`) | Members on disk | Purpose (in-circuit relation) | Public inputs (beyond `challenge`) |
 |---|---|---|---|---|
@@ -118,11 +130,11 @@ FILTER lanes.
 | **CI-HISS** | `HiddenIssuer { depth }` | `hidden_issuer_d4` (1) | In-circuit Schnorr-over-Baby-JubJub verify + hidden-key set membership over a depth-`depth` Poseidon2 Merkle tree of key set K; proves "signed by SOME key in K" without disclosing which. | commitment message `m`, key-set Merkle root |
 | **CI-HPOK** | `HolderPok` | `holder_pok` (1) | In-circuit holder Proof-of-Possession: `hpk = hsk·G` (Baby-JubJub, one scalar-mul) AND `Poseidon2([ZKSIG_HK, hpk.x, hpk.y]) == holder_pk_digest`; hsk + key PRIVATE. | issuer-attested `holder_pk_digest` |
 | **CI-HSET** | `HolderSet { depth }` | `holder_set_d4` (1) | Hidden-holder SET membership: `hpk = hsk·G` AND depth-`depth` Poseidon2 Merkle membership of the holder-key digest; proves "SOME holder in the set" without disclosing which. | holder-set Merkle root |
-| **CI-JOIN** | `JoinEq { n_a, n_b }` | `join_eq_na{16,64}_nb{16,64}` (4) | Hidden cross-credential JOIN: `row_a[slot_a] == row_b[slot_b]` without disclosing the joined term. **SCHEMA ONLY** — the verifier gate `bind_joins` (step 4, `sq-sfsi`) is NOT wired. | commit_a, commit_b, join_commitment, slot_a, slot_b |
+| **CI-JOIN** | `JoinEq { n_a, n_b }` | `join_eq_na{16,64}_nb{16,64}` (4) | Hidden cross-credential JOIN: `row_a[slot_a] == row_b[slot_b]` without disclosing the joined term. The verifier gate `bind_joins` (step 4, `sq-sfsi`) is wired; see §2 JOIN-BIND. | commit_a, commit_b, join_commitment, slot_a, slot_b |
 
-**Member count check:** 8 + 4 + (4+1) + 2 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 4 = **31 packages**
-(the `dual-leaf` members are compiled but the corresponding `CircuitId` variants are
-feature-gated in Rust). This matches the on-disk `zk/compose/` listing.
+**Member count check (authoring time):** 8 + 4 + (4+1) + 2 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 4 =
+**31 packages** (the `dual-leaf` members are compiled but the corresponding `CircuitId` variants are
+feature-gated in Rust). For the listing of today see §1.
 
 ### 1.3 Externalized Noir dependencies (out-of-tree face repos)
 
@@ -210,8 +222,8 @@ verified**. Legend for the *Status* column:
 | **SIG-CT** | Secret-bearing paths (issuer signing) do not leak via timing. | `sig.rs` scalar-mul | STATIC-ANALYSIS (source-level side-channel review) + KNOWN residual (arkworks scalar-mul not asserted CT) | `compliance/cryptoreview/side-channel-analysis.md`; §3 CR-G5 |
 | **REG-FAILCLOSED** | The registry loader is fail-closed (malformed → dropped; absent → no entries; pre-existing copy stripped); unknown `zk:scheme` IRI rejects, never defaults. | `registry.rs`, `commit.rs from_scheme_iri` | TEST-PINNED (`method_parse_is_fail_closed_on_unknown`, `value_only_iri_is_rejected_without_the_feature`) `default` | `registry.rs`; `commit.rs`; §3 CR-G9 |
 | **INV-VL** | Value↔lexical agreement on the value-FILTER lane ("compared value equals parse(committed lexical)"). | `filter_int.nr` etc. (string-canonical); dual-leaf REMOVES it | RE-AUDIT-noted machine-enforced for `StringCanonicalV1`; **KNOWN-GAP** (downgraded to issuer-honesty) for `DualLeafV1` and `DualLeafV2` | §3 CR-G8; `commit.rs` per-method honesty; `zk-dual-leaf-issuer-desync-review.md` |
-| **JOIN-BIND** | The hidden-join query binding (`bind_joins` / `UnboundJoin`) ties the join proof to the query. | (would live in `verifier.rs`) | **UNVERIFIED / KNOWN-GAP** — `JoinEq` is SCHEMA ONLY; the step-4 gate `bind_joins` (`sq-sfsi`) is NOT wired. Structural forge tests exist but the crypto-chain host gate does not. | `manifest.rs` `JoinEq` doc; `join_forge.rs` (structural only) |
-| **HOLDER-CRED-BIND** | `HolderPoP` is bound to the specific credential (trusted holder A cannot present trusted holder B's credential). | `verifier.rs bind_holder_pop` / `bind_holder_binding` / `bind_holder_pok` | **RE-AUDIT-CLOSED-SINCE + TEST-PINNED** — the credential-binding UPGRADE the re-audit filed as future work (NEW-2a) has LANDED (`sq-c2ql`/`sq-z8s7`/`sq-i1dt`/`sq-42e3`, all CLOSED) and is forge-pinned. **Correction to prior docs:** `zk-verifier-reaudit.md` NEW-2 and `gap-register.md` CR-G6 still describe this as an open deferral — that text is now STALE against code (see §3, doc-sync phase). `default` | `crates/sparq-zk-compose/tests/holder_pop_forge.rs` (A-presents-B → `HolderKeyMismatch`); `verifier.rs bind_holder_pop`; §3 CR-G6 note |
+| **JOIN-BIND** | The hidden-join query binding ties the join proof to the query and to the two scans it joins. | `verifier.rs` `bind_joins`, `bind_join_endpoints` | TEST-PINNED, internal only. Wired since the re-audit (`sq-sfsi`, closed): every declared edge must name the two scans' own commitments (`JoinCommitmentMismatch`) and the slots a shared query variable occupies (`JoinSlotMismatch`), and a join proof no edge covers is refused (`JoinProofNotBoundToAnEdge`). A shared variable without a hidden join falls back to the disclosed-row check. The internal re-audit did not cover this gate. `default`+`toolchain` | `join_gates.rs`; `join_forge.rs`; `e2e.rs` `live_v2_join_verifies_end_to_end` |
+| **HOLDER-CRED-BIND** | `HolderPoP` is bound to the specific credential (trusted holder A cannot present trusted holder B's credential). | `verifier.rs bind_holder_pop` / `bind_holder_binding` / `bind_holder_pok` | **RE-AUDIT-CLOSED-SINCE + TEST-PINNED** — the credential-binding UPGRADE the re-audit filed as future work (NEW-2a) has LANDED (`sq-c2ql`/`sq-z8s7`/`sq-i1dt`/`sq-42e3`, all CLOSED) and is forge-pinned. Limit: a credential issued without a holder binding is a bearer credential and is accepted unless the relying party sets `HolderBindingPolicy::require_binding()`. `default` | `crates/sparq-zk-compose/tests/holder_pop_forge.rs` (A-presents-B → `HolderKeyMismatch`); `verifier.rs bind_holder_pop`; §3 CR-G6 note |
 | **SALT-INCIRCUIT** | Salt binding enforced IN-CIRCUIT (rather than verifier-side-clear). | (deferred) | **KNOWN-GAP** (privacy deferral) | §3 CR-G6 |
 
 ---
@@ -240,36 +252,44 @@ register lists as "explicitly NOT a gap".
   ops not asserted constant-time. Present exposure LOW by architectural placement (signing is
   issuance-side; verify carries no secret), NOT by constant-time primitives.
 - **CR-G6 — residual ZK privacy deferrals (NOT soundness breaks).** In-circuit salt binding not
-  done (salt verified verifier-side-clear); per-graph salt + list-IRI/version disclosed in the
-  clear (linkability handles). GENUINELY-OPEN: `sq-hyhj` (in-circuit salt binding, P3), `sq-93h`
-  (per-graph-salt disclosure on the hidden-only path, P3). A revoked/forged credential still
-  fails; an untrusted holder still fails.
-  **Doc-sync correction (verified against code, do not take the register on faith here):** the
-  register's CR-G6 row and `zk-verifier-reaudit.md` NEW-2 also list "`HolderPop` not yet
-  credential-bound (trusted holder A could present B's credential)" as OPEN — that item is
-  **CLOSED on `main`**: the issuer-attested credential-bound HolderPoP upgrade landed
-  (`sq-c2ql`/`sq-z8s7`/`sq-i1dt`/`sq-42e3`, all CLOSED), the verifier gate `bind_holder_pop` /
-  `bind_holder_binding` is WIRED, and `holder_pop_forge.rs` (`sq-ncz0`) pins the A-presents-B
-  rejection (`HolderKeyMismatch`). The register text predates the landing; syncing it is a phase
-  below. This is a correction of a stale gap-line, not a new soundness claim (see §2
-  HOLDER-CRED-BIND).
+  done (salt verified verifier-side-clear); per-graph salt disclosed in the clear; list-IRI/version
+  disclosed on the clear-index and committed-index revocation paths (linkability handles).
+  GENUINELY-OPEN: `sq-hyhj` (in-circuit salt binding, P3) and `sq-6qe` (list IRI + version). A
+  revoked/forged credential still fails; an untrusted holder still fails.
+  **Known, accepted disclosure:** the per-graph salt on the hidden-only path. `sq-93h` was assessed
+  NO-BUILD ([record](./zk-hidden-path-salt-disclosure.md)): under its issuance assumption the clear
+  `C(G)` already links every pair the salt links, so hiding the salt alone is not the remedy. The
+  same record (§4) notes that `C(G)` is unblinded, so a correct guess of a graph's contents can be
+  confirmed (issue #4502, open).
+  **No longer in this gap:** the credential-bound HolderPoP
+  (`sq-c2ql`/`sq-z8s7`/`sq-i1dt`/`sq-42e3`, all CLOSED; see §2 HOLDER-CRED-BIND for the evidence and
+  the bearer-credential limit). The register's CR-G6 row says the same.
 - **CR-G7 — `sparq-mpc` collaborative path unbuilt / no malicious security.** Out of scope for
   `sq-qhy4`; see §7. The coZK negative result governs this (below).
 - **CR-G8 — dual-leaf value+lexical encoding UNAUDITED and REMOVES INV-VL.** For `DualLeafV1`
-  and `DualLeafV2`, value↔lexical agreement on the value-FILTER lane regresses from machine-enforced to
-  trusted-issuer-honesty; a malicious *trusted* issuer could commit one credential answering a
-  value question as one number and an identity/join question as another (impossible today under
-  `StringCanonicalV1`; no untrusted party can exploit it). Leaf encoding NOT implemented
-  (`sq-j506`, audit-gated). `VALUE_HOOK` is many-to-one for double/decimal → term-identity
-  hazard requiring structural reject-list enforcement.
+  and `DualLeafV2`, value↔lexical agreement on the value-FILTER lane regresses from
+  machine-enforced to trusted-issuer-honesty; a malicious *trusted* issuer could commit one
+  credential answering a value question as one number and an identity/join question as another
+  (impossible today under `StringCanonicalV1`; no untrusted party can exploit it). Implemented
+  behind the OFF-by-default `dual-leaf` feature: host builders, circuits, and flat verification
+  of `DualLeafV2` scans, joins and value FILTERs (`live_v2_*` tests in `e2e.rs`). Not
+  implemented: a general builder for the V2 component witnesses, and more than one compiled
+  size each for the V2 scan and join. `DualLeafV1` is superseded and its value members are
+  refused. `VALUE_HOOK` is many-to-one for double/decimal → term-identity hazard requiring
+  structural reject-list enforcement.
 - **CR-G9 — commitment-method × circuit × signature compatibility matrix.** A new fail-closed
   soundness surface: a verifier MUST refuse any `(zk:scheme, CircuitId)` / `(zk:scheme,
   zk:cryptosuite)` pair outside the legal matrix. The registry half is fail-closed and tested
-  (see REG-FAILCLOSED); the `(method, circuit)` dispatch (`sq-cfmv`) and value-bearing members
-  are NOT fully wired. OPEN obligation.
-- **JOIN-BIND (schema-only join).** `JoinEq` circuits are compiled but the host query-binding
-  gate `bind_joins` (`sq-sfsi`) is NOT wired — the hidden-join path is not end-to-end. Tracked
-  as a distinct build gap, surfaced here because it is at circuit granularity.
+  (see REG-FAILCLOSED). The `(method, circuit)` dispatch (`sq-cfmv`) and the value-bearing
+  members are wired: `verify_manifest` authenticates the method from the issuer signature and
+  resolves each sub-proof's circuit through `dispatch::resolve_circuit` (feature `dual-leaf`; a
+  default build has the string-canonical circuits only). The auxiliary gates (revocation,
+  hidden issuer, holder) are outside it by design. OPEN obligation: no external party has
+  checked the matrix.
+- **JOIN-BIND (hidden join).** The host gate `bind_joins` (`sq-sfsi`) is wired since this dossier
+  was written (§2 JOIN-BIND). Two limits remain: `ProofManifest::revocation` is scalar, so two
+  credentials on distinct status slots are refused (`RevocationReferenceMismatch`), and the
+  extended fragment checks the join's endpoints but not its slots (`sq-1zf94`).
 - **coZK / collaborative-proof negative result.** The multi-prover path (`sparq-mpc/src/proof.rs`)
   returns `NotYetImplemented` for every method; the in-circuit
   distributed-signature-over-secret-shared-witness join ("the join nobody has built") is a
@@ -340,7 +360,7 @@ remains the sole soundness gate.
   (`zk-toolchain.yml`, bead `sq-f9tl`). Closure of those rests on that lane running + code-reading
   + empirical anchors, NOT on default `cargo test`.
 - The forge suites cover the SINGLE-PROVER verifier. There is **no forge suite for the hidden-join
-  end-to-end path** (schema-only, `bind_joins` unwired) and **no adversarial suite for the
+  end-to-end path** beyond `join_forge.rs` and `join_gates.rs`, and **no adversarial suite for the
   collaborative/MPC path** (unbuilt).
 
 ---
@@ -351,12 +371,12 @@ The exact things an accredited cryptographer should scrutinize. These are the au
 items; each maps to a §2 property and/or a §3 gap. **Nothing here is answered by this dossier —
 answering them IS the audit (`sq-qhy4`).**
 
-1. **`reconstruct_public_inputs` ↔ circuit `main` correspondence.** Verify that the ~5.7k-LoC
-   hand-serialized public-input reconstruction in `verifier.rs` produces, for every one of the 31
-   members, the EXACT public-input field vector (field order, endianness, arity, no omitted
-   input) that `bb verify` expects for that member's `main`. A single field-order / endianness /
-   arity slip silently re-opens the whole estate (this was the prior audit's CRITICAL #1). Is a
-   machine-checked correspondence feasible?
+1. **`reconstruct_public_inputs` ↔ circuit `main` correspondence.** Verify that the
+   hand-serialized public-input reconstruction in `verifier.rs` produces, for every member a
+   `CircuitId` can name, the EXACT public-input field vector (field order, endianness, arity,
+   no omitted input) that `bb verify` expects for that member's `main`. A single field-order /
+   endianness / arity slip silently re-opens the whole estate (this was the prior audit's
+   CRITICAL #1). Is a machine-checked correspondence feasible?
 2. **Commitment-scheme binding.** Is `C(G)` = Poseidon2 fold binding (no length/second-preimage
    forgery beyond the signature gate)? Is the `commit_fold` length IV sufficient for
    length-separation? Does the string-canonical blake3 token bind the operand to the committed
@@ -385,18 +405,17 @@ answering them IS the audit (`sq-qhy4`).**
    is fully constrained at proving level, that the two LATENT gaps (`sq-9zofs`) are genuinely
    unreachable for {f16,f32,f64,f128}, and that the in-circuit IEEE canonicalisation
    (−0.0/+0.0/NaN) is total.
-9. **Dual-leaf INV-VL removal (CR-G8).** If/when `DualLeafV1` is implemented (`sq-j506`): confirm
-   the value↔lexical residual is bounded to a malicious *trusted* issuer, that B1
+9. **Dual-leaf INV-VL removal (CR-G8).** For `DualLeafV2` (feature `dual-leaf`): confirm the
+   value↔lexical residual is bounded to a malicious *trusted* issuer, that B1
    range-decomposition + B4 canonical-form bind are IN-CIRCUIT, and that reject-list (v) (no
    identity operator reads `value_component`) is STRUCTURALLY enforced.
 10. **Commitment-method × circuit × signature matrix (CR-G9).** Confirm the `(method, circuit,
     signature)` compatibility matrix is enforced fail-closed end-to-end — no proof verifies under
     a `CircuitId` illegal for its recorded `zk:scheme`; unknown/mismatched IRIs reject rather than
     default.
-11. **Hidden-join binding (JOIN-BIND).** The `JoinEq` circuits are compiled but `bind_joins`
-    (`sq-sfsi`) is unwired. Before any reliance: does the intended host gate soundly bind the join
-    proof to the query, and is the `join_commitment` binding (not disclosing the joined term)
-    sound?
+11. **Hidden-join binding (JOIN-BIND).** `bind_joins` / `bind_join_endpoints` are wired. Before
+    any reliance: do they soundly bind the join proof to the query and to the two scans, and is
+    the `join_commitment` binding (not disclosing the joined term) sound?
 12. **Trusted-setup posture.** UltraHonk (Barretenberg) is the proving backend. Confirm the
     trusted-setup / SRS posture (which universal SRS, its provenance, whether any per-circuit
     setup is needed) and that the deployment's SRS is authentic — this dossier does not establish
@@ -441,17 +460,13 @@ implemented here).
    resulting evidence is still only as good as a **green CI run of that lane** (`nargo test` +
    per-test-function fault injection), which only CI can produce — read the pin and the run, not
    this note. See §1.3.
-2. **Sync `compliance/cryptoreview/gap-register.md` CR-G6 + `research/zk-verifier-reaudit.md`
-   NEW-2** to drop the "`HolderPop` not yet credential-bound" line — that item CLOSED on `main`
-   (`sq-c2ql`/`sq-z8s7`/`sq-i1dt`/`sq-42e3`, forge-pinned by `holder_pop_forge.rs`). Leave the
-   genuinely-open CR-G6 residuals (in-circuit salt binding `sq-hyhj`; salt/list-IRI linkability
-   `sq-93h`). Doc-only; keeps the register from mis-stating the estate to the external auditor.
+2. ~~**Sync `compliance/cryptoreview/gap-register.md` CR-G6 + `research/zk-verifier-reaudit.md`
+   NEW-2**~~ — DONE: the register no longer lists `HolderPop` as an open deferral, NEW-2 has a
+   dated update, and the row states the `sq-93h` NO-BUILD verdict.
 3. **Confirm the `zk-toolchain.yml` forge + anchor lane is required-gated and green** on the
    current `main` (CR-G2/CR-G3 close-verify), and cross-link its run into this dossier's §4.
-4. **Wire the hidden-join host gate `bind_joins` (`sq-sfsi`) OR mark `JoinEq` explicitly
-   NOT-END-TO-END in the crate README** so no consumer mistakes schema-only join circuits for a
-   verifiable path (JOIN-BIND gap).
-5. **Assemble a one-file auditor reproduction bundle** (a script that compiles the 31 members,
+4. ~~**Wire the hidden-join host gate `bind_joins` (`sq-sfsi`)**~~ — DONE (§2 JOIN-BIND).
+5. **Assemble a one-file auditor reproduction bundle** (a script that compiles the members,
    runs the `#[ignore]`d forge lane, and recaptures the empirical public-input anchors) so the
    external auditor reproduces §4 in one command — extends
    `compliance/cryptoreview/audit-readiness-dossier.md` §9.
@@ -470,9 +485,10 @@ implemented here).
 1. **Commission timing.** When does the maintainer intend to commission `sq-qhy4`? The
    audit-readiness work (this dossier, the `compliance/cryptoreview/` package) is assembled;
    phases 1–5 above are the remaining agent-doable prep.
-2. **Dual-leaf go/no-go before audit.** Should `DualLeafV1` (`sq-j506`) be implemented BEFORE the
-   external audit (so the auditor reviews it once) or DEFERRED (audit `StringCanonicalV1` only,
-   re-audit the dual-leaf delta later)? This changes the audit's scope materially (CR-G8/CR-G9).
+2. **Dual-leaf in or out of the audit scope.** `DualLeafV2` is implemented behind the
+   OFF-by-default `dual-leaf` feature. Should the external audit cover it (so the auditor reviews
+   it once), or only `StringCanonicalV1`, with the dual-leaf delta audited later? This changes the
+   audit's scope materially (CR-G8/CR-G9).
 3. **Auditor scope for the MPC boundary.** Should the external cryptographer be asked to review
    the coZK *design* (not code) as part of the engagement, or is that a strictly separate future
    engagement once the collaborative path is built?

@@ -1176,8 +1176,9 @@ sentinel of (a) above: a degenerate `value_component` carries `VALUE_NONE`, whic
 outside the reachable handle band, so the members' `u64` range decomposition and
 `filter_value_dl_bool`'s `{0, 1}` constraint reject the handle it would have to witness;
 and **(b)** the relying party, which must pin `datatype_const` to the lane constant it
-expects. That verifier-side pinning is the sq-j506 wiring and has not shipped, so today it
-is an obligation on the relying party, recorded here rather than claimed as enforced.
+expects. `verify_manifest` does that pinning for the flat fragment since #7220
+(`value_obligation` calls `value_pin`; see the update in §14.5). A caller that checks a
+value-lane proof any other way still has to pin the constant itself.
 
 **(c) The boolean lane gets its own bit-constrained member.** `filter_value_dl_bool`
 (`zk/compose/compose_core/src/filter_value_bool.nr`) has `filter_value_dl_int`'s public
@@ -1228,6 +1229,18 @@ retire a recorded V1 selection; it does make the selection tamper-evident: the r
 every method (the signed message binds the scheme IRI), so an entry whose `zk:scheme`
 changed after signing fails verification. A registry signature over the earlier
 method-independent message does not verify.
+
+> **Update (2026-12-30).** The next paragraph and the two lists below describe the state
+> BEFORE #7220. Since then the flat verifier opens the V2 value-FILTER lane (feature
+> `dual-leaf`): `value_obligation` derives from the query text which value sub-proofs are
+> needed, for every matching scan, active row and slot; each one must be discharged by
+> exactly one sub-proof whose edge names the query conjunct and whose pin (`value_pin`)
+> holds; an orphan or duplicate value proof is refused. So on that path the pin below is
+> enforced, the gate is open for V2, and each pin is tied to an obligation. Unchanged: the
+> INV-VL downgrade, no numeric promotion, the public decimal scale, V1 value members
+> refused, every value member refused by the extended verifier, and no external audit
+> (sq-qhy4). Current contract:
+> [`value-obligations.md`](../skills/zk-query-proofs/references/value-obligations.md).
 
 **PRECONDITION on (a)–(d), as it now stands.** All of (a)–(d) is HOST-side. Two of the four
 things the precondition named have since been built verifier-side, and two have not; the gates
