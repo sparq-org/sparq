@@ -4,6 +4,7 @@ import * as React from "react";
 import { ChevronDown, ExternalLink, Plus, Trash2 } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { FormHints } from "@/components/workbench/form-hints";
+import { IriInput } from "@/components/workbench/form-iri-input";
 import { ComputedValues, CreateNode, ValueAnnotations } from "@/components/workbench/form-value-extras";
 import { languageTag, termKey, termLabel, type FormDescription, type FormField, type FormMode, type FormValue, type TermRef, type TextDirection } from "@/lib/form-description";
 import { hintsForValue, isViolation, withTerm } from "@/lib/form-draft";
@@ -119,11 +120,10 @@ function EditorValue({ field, value, widget, accessible, onChange, onValueChange
   if (kind === "lang-text" || kind === "lang-textarea" || (term.language !== undefined && (kind === "text" || kind === "textarea"))) return <div className="grid gap-1.5 sm:grid-cols-[minmax(0,1fr)_6rem_5.5rem]">{kind === "lang-textarea" || kind === "textarea" ? <textarea className={cn(CONTROL, "h-20 py-1.5")} value={term.value} onChange={(event) => update(event.currentTarget.value)} aria-label={field.label} lang={term.language || undefined} dir={term.direction} {...accessible} /> : <input className={CONTROL} value={term.value} onChange={(event) => update(event.currentTarget.value)} aria-label={field.label} lang={term.language || undefined} dir={term.direction} {...accessible} />}<input className={CONTROL} value={term.language ?? ""} onChange={(event) => onChange(withLanguage(term, event.currentTarget.value, field))} aria-label={`${field.label} language`} placeholder="lang" /><select className={CONTROL} value={term.direction ?? ""} onChange={(event) => onChange(withDirection(term, (event.currentTarget.value || undefined) as TextDirection | undefined))} disabled={!term.language} aria-label={`${field.label} text direction`}><option value="">no dir</option><option value="ltr">ltr</option><option value="rtl">rtl</option></select></div>;
   if (kind === "textarea") return <textarea className={cn(CONTROL, "h-20 py-1.5")} value={term.value} onChange={(event) => update(event.currentTarget.value)} aria-label={field.label} {...accessible} />;
   const type = kind === "date" ? "date" : kind === "datetime" ? "datetime-local" : "text";
-  const change = (next: string) => {
-    if (kind === "iri-ref") onChange({ kind: "iri", value: next });
-    else update(kind === "datetime" ? dateTimeLexical(next, term.value) : next);
-  };
-  const control = <input className={CONTROL} type={type} value={kind === "datetime" ? term.value.replace(/Z$/, "").slice(0, 16) : term.value} onChange={(event) => change(event.currentTarget.value)} aria-label={field.label} placeholder={kind === "iri-ref" ? "https://example.org/resource" : undefined} spellCheck={kind !== "iri-ref"} {...accessible} />;
+  const change = (next: string) => update(kind === "datetime" ? dateTimeLexical(next, term.value) : next);
+  const control = kind === "iri-ref"
+    ? <IriInput className={CONTROL} value={term.value} constraints={field.constraints} label={field.label} accessible={accessible} onChange={(iri) => onChange({ kind: "iri", value: iri })} />
+    : <input className={CONTROL} type={type} value={kind === "datetime" ? term.value.replace(/Z$/, "").slice(0, 16) : term.value} onChange={(event) => change(event.currentTarget.value)} aria-label={field.label} {...accessible} />;
   // Always wrapped: a label that comes or goes while typing must not remount the control.
   return <div className="space-y-1.5">{control}{value.label ? <p className="mt-0.5 truncate text-[11px] text-muted-foreground" data-value-label>{value.label}</p> : null}{creator}</div>;
 }
