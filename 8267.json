@@ -1,0 +1,14 @@
+{
+ "pr": 8267,
+ "sha": "1caa06f1c8d887fb3412518d0bf5327c05fc82e4",
+ "title": "fix(server): answer PATCH, pinned reads and stopped queries as documented",
+ "message": "",
+ "thread": "cmsg_01SxfworQBfyevnJT75QXMSGG78DbmPZBSmit8y7Npk7jP",
+ "joined": "2026-12-31T02:48:08.527295+00:00",
+ "hold_from": "2026-12-31T02:48:08.527295+00:00",
+ "reruns": 0,
+ "built_with": "",
+ "fixes_main": "",
+ "note": "",
+ "side_check_ok": ""
+}
