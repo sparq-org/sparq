@@ -13,7 +13,7 @@ or incompatible labels do not silently select REC 2013.
 
 ## Quickstart
 
-`Cargo.toml`:
+These paths assume an application manifest at `crates/my-app/Cargo.toml`.
 ```toml
 [dependencies]
 sparq-core = { path = "../sparq-core" }
@@ -113,10 +113,14 @@ Magic predicates (`sparq_text::vocab`, namespace `http://sparq.dev/text#`):
 - With `fuzzy`: `?lit text:fuzzy "term"` — typo-tolerant single-token match, default edit distance one; add `?lit text:maxDistance N` on the same subject for `N` in `0..=2`. It is BM25-scored and accepts `text:score ?s`.
 - `?lit text:phrase "foo bar"` — literals where the tokens are **adjacent and in order** (needs a positions-enabled index).
 - `?lit text:near "foo bar"` — proximity/slop generalisation of `text:phrase`: tokens **in order within a bounded gap**, **relevance-ranked**. Needs positions. Gap budget defaults to 0 (== `text:phrase`); set it with a `text:slop N` companion. Takes an optional `text:score ?s` (the proximity score).
-- `?lit text:slop N` — sets the proximity gap budget for the `text:near` on the same subject variable in the same BGP (a non-negative integer; at most one; valid only beside a `text:near`).
-- `?lit text:score ?s` — binds the relevance score as `xsd:double`: the BM25 score for a `text:matches`/`text:matchesAny`, or the proximity score (`1/(1+gap)`) for a `text:near`. Must accompany exactly one such scored match on the same subject variable in the same BGP. **Not** valid with `text:phrase` (boolean adjacency, unscored).
+- `?lit text:slop N` — sets the proximity gap budget for the `text:near` on the same subject variable in the same BGP (a `u32`, at most once, with `text:near` as the only match on that variable).
+- `?lit text:score ?s` — binds the relevance score as `xsd:double`: the BM25 score for `text:matches`, `text:matchesAny` or opt-in `text:fuzzy`, or the proximity score (`1/(1+gap)`) for a `text:near`. Must accompany exactly one such scored match on the same subject variable in the same BGP. **Not** valid with `text:phrase` (boolean adjacency, unscored).
 
 ## Common recipes
+
+For hits in the prefix, fuzzy and prepared query examples, add this line to
+the quickstart input before building the index.
+`<http://ex/post3> <http://ex/title> "Automatic milestones quickly" .`
 
 **Prefix / autocomplete search.** A trailing `*` on a query token matches as a prefix (scored as one pseudo-term):
 ```rust
@@ -188,7 +192,8 @@ g.apply_delta(&inserts, &deletes)?;                     // inserts/deletes: &[[T
 index.apply_delta(&g, &inserts, &deletes);              // new string literals indexed; deletes no-op
 ```
 
-**Compose with ASK / CONSTRUCT via prepared queries.** Hits are frozen at rewrite time:
+**Compose with ASK / CONSTRUCT via prepared queries.** Add `sparq-engine = { path = "../sparq-engine" }`
+to your dependencies and import `sparq_text::prepare_text`. Hits are frozen at rewrite time:
 ```rust
 let prepared = prepare_text(&g,
     r#"PREFIX text: <http://sparq.dev/text#>
@@ -205,7 +210,7 @@ sparq-text = { path = "../sparq-text", default-features = false }   # or default
 
 - **Feature flags.** `engine` (default on) brings in the `rewrite` module + `sparq-engine`/`spargebra` (with NO engine default features) — needed for `query_text`/`prepare_text`/`rewrite_query` and all `text:` magic predicates. `engine-builtins` (default on) turns the engine's `regex` (SPARQL REGEX/REPLACE) + `digest` (hash builtins) back on, so a `text:` rewrite over a query that ALSO uses those builtins works. `parallel` (default on) rayon-shards `TextIndex::build` and forwards the engine's parallel execution. `fuzzy` is default-OFF and adds only the bounded deletion-neighbour index/API plus the `text:fuzzy`/`text:maxDistance` rewrite arms. `highlight` is default-OFF and adds only literal snippet extraction; it has no index, engine, or dependency edge. `rank` is default-OFF and adds `importance` over `sparq-algos`. Disable defaults for the bare index (tokenizer + `TextIndex` + BM25) with no engine in the graph; take `features = ["engine"]` ONLY for the lean wasm shape (engine present, but no rayon/regex/digest/fuzzy/highlight — what the `sparq-text-wasm` bundle does). sq-lsp7k.14 sq-lsp7k.19
 - **Fuzzy constraints.** `TextIndex::fuzzy` and `text:fuzzy` accept exactly one analyzed token (not a phrase or prefix expression); `max_distance`/`text:maxDistance` must be `0..=2`. Each result is admitted iff exact Levenshtein distance is within the bound. When one literal contains several admitted tokens, its best `(distance, -BM25, term)` candidate wins, so each literal appears once.
-- **In-browser ("W-text") bundle.** `crates/sparq-text-wasm` (sq-jbe6) compiles the `engine`-on `sparq-text` (BM25 index + `text:` rewrite + `sparq-engine`) to `wasm32-unknown-unknown` as a SEPARATE, lazy-loaded bundle (NOT in the lean `sparq-wasm` bundle), for the showcase site's `/surface/full-text` page. It exposes a stateless one-shot `TextSearch`: `query(data, format, sparql)` (parse → build a **positions-enabled** index → rewrite + run the `text:` query → SPARQL-1.1-JSON) and `indexStats(data, format)` (a `{docs,tokens,heapBytes,hasPositions}` footprint — the index-build memory is the bundle's risk, so keep the corpus small). Its `TermCompletion` class keeps a `CompletionIndex`: `new TermCompletion(data, format)`, `complete(prefix, limit, languages, maxEdits)` → JSON `[{iri, kind, label?, lang?, edits}]`, most used entities first, and `free()`; the workbench's SPARQL editor uses it. `parallel` is off (no wasm threads); the tokenizer's `unicode-segmentation` is pure-Rust and wasm-portable. Build with `wasm-pack build crates/sparq-text-wasm --target web --release`.
+- **In-browser ("W-text") bundle.** `crates/sparq-text-wasm` (sq-jbe6) compiles the `engine`-on `sparq-text` (BM25 index + `text:` rewrite + `sparq-engine`) to `wasm32-unknown-unknown` as a SEPARATE, lazy-loaded bundle (NOT in the lean `sparq-wasm` bundle), for the showcase site's `/surface/full-text` page. It exposes a stateless one-shot `TextSearch`: `query(data, format, sparql)` (parse → build a **positions-enabled** index → rewrite + run the `text:` query → SPARQL-1.1-JSON) and `indexStats(data, format)` (a `{docs,tokens,heapBytes,hasPositions}` footprint — the index-build memory is the bundle's risk, so keep the corpus small). Its `TermCompletion` class keeps a `CompletionIndex`: `new TermCompletion(data, format)`, `complete(prefix, limit, languages, maxEdits)` → JSON `[{iri, kind, label?, lang?, edits}]`, fewest edits first, then most uses, and `free()`; the workbench's SPARQL editor uses it. `parallel` is off (no wasm threads); the tokenizer's `unicode-segmentation` is pure-Rust and wasm-portable. Build with `wasm-pack build crates/sparq-text-wasm --target web --release`.
 - **What gets indexed.** Only plain/`xsd:string` and language-tagged literals from the graph's dictionary. Typed literals (numbers, dates, `geo:wktLiteral`, ...) are skipped.
 - **Per-graph indexes.** Dictionary ids are local to each graph. Named graphs have their own dictionaries — build one `TextIndex` per graph you want searchable, and pass the matching index to `query_text`. Hits come from the index you pass (typically the default graph's).
 - **`text:phrase` / `text:near` need positions.** Running either against the cheap `TextIndex::build` index is a **hard query error** ("text:phrase/text:near requires a positions-enabled index; build it with TextIndex::build_with_positions"), not a silent empty result. The bare `TextIndex::phrase(...)` / `phrase_near(...)` methods **panic** in the same situation — guard with `has_positions()` if unsure.

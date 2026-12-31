@@ -9,12 +9,13 @@
 //     Build a `PodStore` from the generator's intent table (WAC/ACP policy compiled
 //     to N-Quads, each resource as its own named graph), materialize the auth view, and
 //     run per-resource `GRAPH <R> { ?s ?p ?o }` queries as each agent in the oracle's
-//     `expected_decisions`. The check is FAIL-CLOSED on over-share: if the by-construction
-//     oracle says agent A CANNOT access resource R, then `query_as` must return 0 rows
-//     for that `GRAPH <R>` pattern. Any row returned for an unauthorized graph is an
-//     over-share and immediately fails the lane.
+//     `expected_decisions`, each under the mode of its request. The check is FAIL-CLOSED on
+//     over-share: if the by-construction oracle says agent A CANNOT access resource R, then
+//     `query_as` must return 0 rows for that `GRAPH <R>` pattern. Any row returned for an
+//     unauthorized graph is an over-share and immediately fails the lane.
 //     Under-share: if the oracle says A CAN access R, the query must return > 0 rows
 //     (the store is built so every resource has at least one data triple in its graph).
+//     That fails the WAC and ACP lanes too; for ODRL it is advisory (see below).
 //
 //   W4 concurrent readers:
 //     Wrap the materialized `PodStore` in `Arc<PodStore>` and spawn N threads that each
@@ -23,9 +24,10 @@
 //     concurrency-consistency failure.
 //
 // FAIL-CLOSED (the hard contract):
-//   - Any oracle mismatch (over-share, under-share, decision inconsistency) => nonzero.
+//   - Any oracle mismatch (over-share, decision inconsistency, and for WAC and ACP
+//     under-share) => nonzero.
 //   - No timing is emitted for a failed lane.
-//   - A Skipped lane (ODRL, or a not-yet-implemented generator) is recorded honestly.
+//   - A Skipped lane (one without expected decisions) is recorded honestly.
 //
 // HONESTY: work-box measurements NON-CANONICAL (bench/CATALOG.md QUIET-BOX). The HARD
 // contract is the fail-closed exit code. Every wall-clock line carries an (advisory) label.
@@ -41,7 +43,7 @@ use std::process::ExitCode;
 use std::sync::Arc;
 
 use sparq_acbench::{
-    consortium, financial, personal, project_mgmt, AcModel, Audience, Decision, ExpectedDecision,
+    consortium, financial, personal, project_mgmt, AcModel, AccessMode, Decision, ExpectedDecision,
     GenParams, IntentRow,
 };
 use sparq_core::Graph;
@@ -154,8 +156,7 @@ impl LiveReport {
 //
 //   * group assignees — the generator exports resolved group members independently of
 //     oracle decisions. Name each compiled collection by its group source IRI and
-//     supply explicit `odrl:partOf` evidence on each request. This keeps two groups
-//     on the same resource distinct despite the compiler reusing `#odrl-party`.
+//     supply explicit `odrl:partOf` evidence on each request.
 //
 // WHAT IT DELIBERATELY DOES NOT DO (each shows up as advisory UNDER-share, never as an
 // over-share, and each is reported honestly in the lane's advisory line):
@@ -163,7 +164,7 @@ impl LiveReport {
 //   * `Scope::Subtree` targets the container, so a request on a descendant needs
 //     `asset odrl:partOf container` evidence — same tautology argument, same choice.
 //   * `Condition::Temporal` / `Purpose` / `Count` need context the acbench `Request`
-//     IR does not carry (the oracle supplies pinned constants that are `pub(crate)`).
+//     IR does not carry (the oracle takes it from pinned constants).
 //     No context is supplied, so a constrained rule is unprovable and denies.
 //     `Audience::ClientRestricted` IS covered: the request's own declared client is
 //     supplied as the `odrl:systemDevice` context value.
@@ -241,12 +242,30 @@ fn resource_data_nquads(intents: &[IntentRow]) -> Vec<String> {
     out.into_iter().collect()
 }
 
-/// Build the full N-Quads string for a `PodStore`: per-resource data + per-model policy.
+/// The group documents that `acl:agentGroup` points to: who is in each group, in the graph of
+/// the document that the group is named in.
+fn group_document_nquads(groups: &BTreeMap<String, BTreeSet<String>>) -> Vec<String> {
+    let mut out = Vec::new();
+    for (group, members) in groups {
+        let document = group.split('#').next().unwrap_or(group);
+        for member in members {
+            out.push(format!(
+                "<{group}> <http://www.w3.org/2006/vcard/ns#hasMember> <{member}> <{document}> ."
+            ));
+        }
+    }
+    out
+}
+
+/// Build the full N-Quads string for a `PodStore`: per-resource data + group documents +
+/// per-model policy.
 fn build_store_nquads(
     intents: &[IntentRow],
+    groups: &BTreeMap<String, BTreeSet<String>>,
     policy: &[sparq_acbench::CompiledPolicy],
 ) -> String {
     let mut lines = resource_data_nquads(intents);
+    lines.extend(group_document_nquads(groups));
     lines.extend(policy_to_nquads(policy));
     lines.join("\n")
 }
@@ -258,10 +277,11 @@ fn build_store(
     uc: &str,
     model: &AcModel,
     intents: &[IntentRow],
+    groups: &BTreeMap<String, BTreeSet<String>>,
     policy: &[sparq_acbench::CompiledPolicy],
 ) -> Result<PodStore, String> {
     let ml = model_label(model);
-    let nquads = build_store_nquads(intents, policy);
+    let nquads = build_store_nquads(intents, groups, policy);
     let graph = Graph::load_dataset(&nquads, "nquads")
         .map_err(|e| format!("{uc}/{ml}: PodStore load error: {e}"))?;
     let mut store = PodStore::new(graph);
@@ -540,9 +560,11 @@ fn run_w2_odrl_live(
     expected_decisions: &[ExpectedDecision],
     group_memberships: &BTreeMap<String, BTreeSet<String>>,
 ) -> Outcome {
+    // A query is always presented as `odrl:read`, so a decision on another mode says nothing
+    // about what it may return.
     let filtered: Vec<&ExpectedDecision> = expected_decisions
         .iter()
-        .filter(|e| e.model == AcModel::Odrl)
+        .filter(|e| e.model == AcModel::Odrl && e.request.mode == AccessMode::read_only())
         .collect();
     if filtered.is_empty() {
         return Outcome::Skipped { reason: format!("no expected decisions for {uc}/ODRL") };
@@ -814,62 +836,12 @@ fn run_w4_odrl_live(
 
 // ── W2 live lane ──────────────────────────────────────────────────────────────────────
 
-/// Check whether the ACP oracle's Deny for `(agent, resource)` is a known
-/// Group-expansion false positive: the oracle uses `starts_with` group matching and
-/// the agent IRI does NOT start with the group IRI, so the oracle says Deny even
-/// though `compile_acp` expanded the group to include this agent in the matcher triples
-/// (making the engine correctly grant access).
-///
-/// Returns `true` iff there is a Group-audience ACP intent for a resource that
-/// `resource_uri` starts with (i.e., the intent covers the resource via
-/// `Scope::Subtree` or exact `Scope::Resource`), AND the agent is listed as a
-/// concrete `acp:agent` value in the compiled ACP policy for that intent (i.e., it
-/// was a group member).
-///
-/// This is the EXACT condition under which oracle=Deny / engine=Allow is NOT a real
-/// over-share but an oracle-group divergence. [SONNET-4.6] sq-kvvcl defect-1 fix.
-fn is_acp_group_oracle_fp(
-    agent: &str,
-    resource: &str,
-    intents: &[IntentRow],
-    acp_policy: &[sparq_acbench::CompiledPolicy],
-) -> bool {
-    use sparq_acbench::Scope;
-    // Find any Group-audience intent that covers this resource.
-    for (idx, intent) in intents.iter().enumerate() {
-        if !matches!(&intent.audience, Audience::Group(_)) { continue; }
-        let covers = match intent.scope {
-            Scope::Resource => resource == intent.resource_uri,
-            Scope::Subtree => resource.starts_with(&intent.resource_uri),
-        };
-        if !covers { continue; }
-        // Check if the compiled policy for this intent includes the agent.
-        // The policy at `idx` was compiled from `intents[idx]`.
-        if let Some(policy) = acp_policy.get(idx) {
-            let agent_triple = format!("<http://www.w3.org/ns/solid/acp#agent> <{agent}>");
-            if policy.nquads.iter().any(|t| t.contains(&agent_triple)) {
-                return true;
-            }
-        }
-    }
-    false
-}
-
 /// Run the W2 live `query_as` lane for one (use case, model) pair.
 ///
-/// **Over-share check (HARD, fail-closed):** if oracle says `Deny`, engine must return 0 rows.
-/// A non-empty result for an oracle=Deny agent is an over-share and exits non-zero immediately.
-///
-/// **Under-share check (ADVISORY):** if oracle says `Allow` but engine returns empty, logged
-/// advisory only. The dominant cause (before sq-kvvcl defect-1 fix) was an ACP compile-surface
-/// mismatch (`acp:Read` modes, direct `<resource> acp:accessControl <policy>` chain instead of
-/// the engine's `acr acp:accessControl c; c acp:apply pol` with `acl:Read`). After the fix
-/// ACP under-share should be near-zero. A residual ~5/175 for WAC is expected
-/// (nearest-ACL-document-wins divergence, sq-kvvcl.2). [SONNET-4.6]
-///
-/// **ACP Group-oracle FP (ADVISORY):** oracle=Deny, engine=Allow for compiled group members.
-/// The oracle's group check uses `starts_with`; `compile_acp` correctly expands group members.
-/// These are advisory only — see `is_acp_group_oracle_fp`. [SONNET-4.6]
+/// **Any difference fails (HARD, fail-closed).** Where the oracle says `Deny`, the engine must
+/// return 0 rows: anything else is an over-share. Where it says `Allow`, the rows must be
+/// there, which also rules out an engine that reads no policy and denies everything. Each
+/// query runs under the mode of its request. Only the ODRL lane has advisory differences.
 fn run_w2_live(
     uc: &str,
     model: &AcModel,
@@ -890,125 +862,65 @@ fn run_w2_live(
         };
     }
 
-    let store = match build_store(uc, model, intents, policy) {
+    let store = match build_store(uc, model, intents, group_memberships, policy) {
         Ok(s) => s,
         Err(e) => return Outcome::Failed { mismatch: e },
     };
 
     let start = std::time::Instant::now();
-    let mut checked = 0usize;
-    let mut allowed_with_rows = 0usize;
-    let mut under_share_advisory = 0usize; // oracle=Allow but engine=Deny (not a failure)
-    let mut group_fp_advisory = 0usize; // ACP group-oracle FP (engine=Allow, oracle=Deny but engine is correct)
-
     for ed in &filtered {
+        let ExpectedDecision {
+            request, decision, ..
+        } = ed;
         let session = Session {
-            agent: Some(ed.request.agent.as_str()),
-            client: ed.request.client.as_deref(),
+            agent: Some(request.agent.as_str()),
+            client: request.client.as_deref(),
             issuer: None,
             now: None,
         };
-        let sparql = format!(
-            "SELECT ?s ?p ?o WHERE {{ GRAPH <{}> {{ ?s ?p ?o }} }}",
-            ed.request.resource
-        );
-        let result = match store.query_as(&session, Mode::Read, &sparql) {
+        let mode = queried_mode(&request.mode);
+        let result = match store.query_as(&session, mode, &graph_probe(&request.resource)) {
             Ok(r) => r,
             Err(e) => {
                 return Outcome::Failed {
                     mismatch: format!(
                         "W2 live {uc}/{ml}: query error for {} on {}: {e}",
-                        ed.request.agent, ed.request.resource
+                        request.agent, request.resource
                     ),
                 };
             }
         };
-
-        match ed.decision {
-            Decision::Allow => {
-                // Advisory under-share: oracle=Allow, engine=Deny.
-                // Not a failure — see function-level doc comment for the model divergence.
-                if result.rows.is_empty() {
-                    under_share_advisory += 1;
-                } else {
-                    allowed_with_rows += 1;
-                }
+        let difference = match (decision, result.rows.is_empty()) {
+            (Decision::Deny, false) => {
+                "OVER-SHARE — oracle=Deny (unauthorized data exposed — security failure)"
             }
-            Decision::Deny => {
-                // HARD fail-closed over-share: oracle=Deny, engine must return 0 rows.
-                if !result.rows.is_empty() {
-                    // ACP only: check if this is a known Group-expansion false positive
-                    // (oracle uses starts_with, doesn't resolve group members; engine
-                    // correctly grants to a compiled group member). If so, treat advisory.
-                    // [SONNET-4.6] sq-kvvcl defect-1 fix — see is_acp_group_oracle_fp.
-                    if *model == AcModel::Acp
-                        && is_acp_group_oracle_fp(
-                            &ed.request.agent,
-                            &ed.request.resource,
-                            intents,
-                            policy,
-                        )
-                    {
-                        group_fp_advisory += 1;
-                    } else {
-                        return Outcome::Failed {
-                            mismatch: format!(
-                                "W2 live {uc}/{ml}: OVER-SHARE — oracle=Deny for agent={} \
-                                 resource={} but engine returned {} row(s) \
-                                 (unauthorized data exposed — security failure)",
-                                ed.request.agent, ed.request.resource, result.rows.len()
-                            ),
-                        };
-                    }
-                }
-            }
-        }
-        checked += 1;
-    }
-
-    // HARD anti-vacuity, as in the ODRL lane: an engine that reads no policy denies
-    // everything, and then the over-share check above holds without proving anything.
-    if allowed_with_rows == 0 && under_share_advisory > 0 {
+            (Decision::Allow, true) => "UNDER-SHARE — oracle=Allow",
+            _ => continue,
+        };
         return Outcome::Failed {
             mismatch: format!(
-                "W2 live {uc}/{ml}: VACUOUS — the oracle allows {under_share_advisory} of \
-                 {checked} check(s) and the engine allowed none"
+                "W2 live {uc}/{ml}: {difference} for agent={} resource={} mode={mode:?}, but the \
+                 engine returned {} row(s)",
+                request.agent,
+                request.resource,
+                result.rows.len()
             ),
         };
     }
-
     let wall_us = u64::try_from(start.elapsed().as_micros()).unwrap_or(u64::MAX);
-    if under_share_advisory > 0 {
-        // Advisory under-share count: oracle=Allow but engine=Deny cases.
-        // See function-level doc for the honest rationale (not a security failure).
-        // For WAC: ~5/175 cases are expected from nearest-ACL-document-wins divergence.
-        // For ACP: after the sq-kvvcl defect-1 fix (compile_acp ACR-chain alignment)
-        //          this should be near-zero; a non-zero ACP count signals a residual
-        //          compile-vs-engine surface mismatch (bead sq-kvvcl.2). [SONNET-4.6]
-        let cause = match model {
-            AcModel::Wac =>
-                "WAC nearest-ACL-document-wins divergence (~5/175 expected), sq-kvvcl.2",
-            AcModel::Acp =>
-                "ACP residual compile-vs-engine mismatch (should be near-zero post-fix), sq-kvvcl.2",
-            AcModel::Odrl => "ODRL (skipped)",
-        };
-        println!(
-            "# advisory: {uc}/{ml} W2-live under-share {under_share_advisory}/{checked} \
-             (oracle=Allow, engine=Deny — {cause})"
-        );
+    Outcome::Passed {
+        decisions: filtered.len(),
+        wall_us_indicative: wall_us,
     }
-    if group_fp_advisory > 0 {
-        // ACP group-oracle FP: oracle=Deny but engine=Allow for group-member agents.
-        // The engine is CORRECT (compile_acp expands group members into matchers); the
-        // oracle uses a placeholder `starts_with` check and doesn't resolve members.
-        // These are not real over-shares. Counted separately for transparency.
-        // Full resolution is bead sq-kvvcl.2. [SONNET-4.6]
-        println!(
-            "# advisory: {uc}/{ml} W2-live ACP group-oracle FP {group_fp_advisory}/{checked} \
-             (oracle=Deny, engine=Allow — group-member expansion: engine correct, oracle placeholder, sq-kvvcl.2)"
-        );
+}
+
+/// The engine's mode for a request, which asks for one mode in all four generators.
+fn queried_mode(mode: &AccessMode) -> Mode {
+    match mode {
+        AccessMode { read: true, .. } => Mode::Read,
+        AccessMode { write: true, .. } => Mode::Write,
+        AccessMode { .. } => Mode::Control,
     }
-    Outcome::Passed { decisions: checked, wall_us_indicative: wall_us }
 }
 
 // ── W4 concurrent-reader lane ─────────────────────────────────────────────────────────
@@ -1030,7 +942,7 @@ fn run_w4_concurrent(
     }
     let ml = model_label(model);
 
-    let store = match build_store(uc, model, intents, policy) {
+    let store = match build_store(uc, model, intents, group_memberships, policy) {
         Ok(s) => s,
         Err(e) => return Outcome::Failed { mismatch: e },
     };
@@ -1217,7 +1129,7 @@ impl LiveDataset {
 
     fn from_financial(ds: financial::FinancialDataset) -> Self {
         Self {
-            group_memberships: BTreeMap::new(),
+            group_memberships: ds.group_memberships,
             intents: ds.intents,
             wac_policy: ds.wac_policy,
             acp_policy: ds.acp_policy,
@@ -1448,6 +1360,7 @@ fn fail(msg: &str) -> ! {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use sparq_acbench::Audience;
     use sparq_core::Graph;
 
     /// Harness soundness: anti-vacuity check must pass (`PodStore` with no policy denies all).
@@ -1655,6 +1568,7 @@ mod tests {
             "personal",
             &AcModel::Wac,
             &ds.intents,
+            &ds.group_memberships,
             &ds.wac_policy,
         )
         .expect("build_store");
@@ -1768,7 +1682,7 @@ mod tests {
             effect: Effect::Allow,
             resource_uri: "https://pod.ex/res1".to_string(),
         };
-        let policy = compile_acp(&row, &[]);
+        let policy = compile_acp(&row, &BTreeMap::new());
         assert!(!policy.nquads.is_empty(), "compile_acp must produce triples for Public/Allow");
 
         // Verify the emitted triples use the correct shapes.
@@ -1787,7 +1701,11 @@ mod tests {
         );
 
         // Build the store via the live driver's pipeline (same path as run_w2_live).
-        let nquads_str = build_store_nquads(std::slice::from_ref(&row), std::slice::from_ref(&policy));
+        let nquads_str = build_store_nquads(
+            std::slice::from_ref(&row),
+            &BTreeMap::new(),
+            std::slice::from_ref(&policy),
+        );
         let graph = Graph::load_dataset(&nquads_str, "nquads").expect("load");
         let mut store = PodStore::new(graph);
         store.materialize_acp().expect("materialize_acp");
@@ -1833,9 +1751,13 @@ mod tests {
             effect: Effect::Allow,
             resource_uri: "https://pod.ex/res2".to_string(),
         };
-        let policy = compile_acp(&row, &[]);
+        let policy = compile_acp(&row, &BTreeMap::new());
 
-        let nquads_str = build_store_nquads(std::slice::from_ref(&row), std::slice::from_ref(&policy));
+        let nquads_str = build_store_nquads(
+            std::slice::from_ref(&row),
+            &BTreeMap::new(),
+            std::slice::from_ref(&policy),
+        );
         let graph = Graph::load_dataset(&nquads_str, "nquads").expect("load");
         let mut store = PodStore::new(graph);
         store.materialize_acp().expect("materialize_acp");
@@ -1904,7 +1826,13 @@ mod tests {
             ed.request.agent, ed.request.resource
         );
 
-        let store = build_store("personal", &AcModel::Acp, &ds.intents, &ds.acp_policy)
+        let store = build_store(
+            "personal",
+            &AcModel::Acp,
+            &ds.intents,
+            &ds.group_memberships,
+            &ds.acp_policy,
+        )
             .expect("build_store for ACP");
 
         let session = Session {
@@ -2027,14 +1955,14 @@ mod tests {
             "https://pod.ex/res1",
         );
         // `compile_odrl` puts the target on the rule: move it to the policy.
-        let rule = "<https://pod.ex/res1#odrl-rule> <http://www.w3.org/ns/odrl/2/target>";
-        let on_policy = rule.replace("odrl-rule", "odrl-policy");
+        let on_rule = "-rule> <http://www.w3.org/ns/odrl/2/target>";
+        let on_policy = "-policy> <http://www.w3.org/ns/odrl/2/target>";
         let compiled: Vec<String> = compile_odrl(&row)
             .nquads
             .iter()
-            .map(|line| line.replace(rule, &on_policy))
+            .map(|line| line.replace(on_rule, on_policy))
             .collect();
-        assert!(compiled.iter().any(|line| line.starts_with(&on_policy)));
+        assert!(compiled.iter().any(|line| line.contains(on_policy)));
         let normalized = normalize_odrl_ntriples(&compiled);
 
         let policy = sparq_policy::parse_policy_str(&normalized, "ntriples").expect("parse");
@@ -2273,7 +2201,7 @@ mod tests {
             .expect("seeded U4 member request during embargo");
         assert_eq!(member.decision, Decision::Allow);
         let allowed = |ed: &ExpectedDecision, memberships: &BTreeMap<String, BTreeSet<String>>| {
-            let request = odrl_request_for(ed).at("2026-01-01T00:00:00Z");
+            let request = odrl_request_for(ed).at(sparq_acbench::BENCH_EVAL_INSTANT);
             policies.iter().any(|policy| {
                 let request = with_group_memberships(request.clone(), policy, memberships);
                 sparq_policy::evaluate(policy, &request).allow
@@ -2292,7 +2220,7 @@ mod tests {
     }
 
     #[test]
-    fn group_datasets_odrl_smoke_checks_every_request() {
+    fn group_datasets_odrl_smoke_checks_every_read_request() {
         let params = GenParams::smoke();
         for (name, ds) in [
             (
@@ -2307,7 +2235,7 @@ mod tests {
             let expected = ds
                 .expected_decisions
                 .iter()
-                .filter(|ed| ed.model == AcModel::Odrl)
+                .filter(|ed| ed.model == AcModel::Odrl && ed.request.mode.read)
                 .count();
             match run_w2_odrl_live(
                 name,

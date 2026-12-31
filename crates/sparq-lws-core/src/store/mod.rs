@@ -176,7 +176,7 @@ impl Lifecycle {
     /// Whether the backend has stopped for good: readiness then reports 503, so an operator or
     /// load balancer replaces the instance.
     #[cfg(not(target_arch = "wasm32"))]
-    pub(crate) fn has_stopped(&self) -> bool {
+    pub fn has_stopped(&self) -> bool {
         self.stopped.load(std::sync::atomic::Ordering::Acquire)
     }
 

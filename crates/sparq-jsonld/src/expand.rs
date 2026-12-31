@@ -256,7 +256,9 @@ fn expand_element(
     frame_expansion: bool,
     from_map: bool,
 ) -> Result<Option<Json>, JsonLdError> {
-    let _nested = crate::context::budget::nest()?;
+    // A scalar ends the walk, so it is not a level. The depth limits count arrays and objects.
+    let nested = matches!(element, Json::Arr(_) | Json::Obj(_));
+    let _nested = nested.then(crate::context::budget::nest).transpose()?;
     crate::context::budget::check()?;
     // step 1: null expands to null.
     if element.is_null() {

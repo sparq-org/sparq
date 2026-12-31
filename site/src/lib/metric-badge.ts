@@ -29,7 +29,7 @@ export const METRIC_BADGE_WIDEST_LABEL = `${METRIC_BADGE_MAX_COUNT}+ metrics`;
 
 /** The pill's label: "soon" for a family with no data, else "N metric(s)". */
 export function metricBadgeLabel(count: number): string {
-  if (!Number.isFinite(count) || count <= 0) return "soon";
+  if (!Number.isInteger(count) || count <= 0) return "soon";
   if (count > METRIC_BADGE_MAX_COUNT) return METRIC_BADGE_WIDEST_LABEL;
   return `${count} metric${count === 1 ? "" : "s"}`;
 }

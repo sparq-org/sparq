@@ -256,7 +256,7 @@ export function SolidPairsDemo() {
             accent="muted"
           />
           <div className="md:col-span-2">
-            <Button onClick={() => void run()} disabled={busy}>
+            <Button onClick={() => void run()} disabled={busy} wrap>
               {busy ? (
                 <Loader2 className="size-4 animate-spin" aria-hidden="true" />
               ) : (

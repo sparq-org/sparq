@@ -153,12 +153,28 @@ pub struct Daemon {
     pub ws: Option<SocketAddr>,
 }
 
+/// What the daemon writes to its error output while `use_it` runs.
+pub fn said_during(args: &[&str], use_it: impl FnOnce(&Daemon)) -> String {
+    let mut d = Daemon::start_with(args, Stdio::piped());
+    use_it(&d);
+    d.child.kill().unwrap();
+    let mut said = String::new();
+    let mut errors = d.child.stderr.take().unwrap();
+    errors.read_to_string(&mut said).unwrap();
+    said
+}
+
 impl Daemon {
     pub fn start(args: &[&str]) -> Self {
+        Daemon::start_with(&[args, &["--quiet"]].concat(), Stdio::inherit())
+    }
+
+    fn start_with(args: &[&str], errors: Stdio) -> Self {
         let mut child = Command::new(env!("CARGO_BIN_EXE_sparq-e2ee-ng-brokerd"))
-            .args(["--listen", "127.0.0.1:0", "--quiet"])
+            .args(["--listen", "127.0.0.1:0"])
             .args(args)
             .stdout(Stdio::piped())
+            .stderr(errors)
             .spawn()
             .unwrap();
         let mut out = BufReader::new(child.stdout.take().unwrap());
