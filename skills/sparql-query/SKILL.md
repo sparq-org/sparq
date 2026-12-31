@@ -876,6 +876,10 @@ so numeric keys with equal values compare equal across lexical spellings and num
 datatypes. Other literals, including ill-typed numerics, compare by datatype, language tag,
 and lexical form.
 
+`SUM` and `AVG` over a window calculate as the plain aggregates do: integers and decimals stay
+exact, and a value that can't be added, such as the string `"5"`, leaves the frame without an
+answer. Unbound cells don't count, and `AVG` of a frame without values is unbound.
+
 ```rust
 use sparq_engine::window::{apply_window, SortKey, WindowFunction, WindowSpec};
 use oxrdf::Variable;

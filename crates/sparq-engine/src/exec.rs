@@ -231,6 +231,8 @@ pub(crate) mod local_services;
 // byte-identical.
 #[cfg(feature = "window-functions")]
 pub(crate) mod aggregates;
+#[cfg(feature = "window-functions")]
+pub(crate) mod window_sum;
 
 // ---- MULTIPLICITY() context (sq-v411r, survey §B2) -----------------------------
 //

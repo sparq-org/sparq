@@ -322,6 +322,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - **sparq-engine:** `MIN` and `MAX` over very long values stop at the query's deadline.
 
+- **sparq-engine (`window-functions`):** `SUM` and `AVG` over a window give the same answers as the plain aggregates. They added
+  everything as `xsd:double`, so decimals and integers above 2^53 were not exact, and the string `"5"` counted as a number. A value
+  that is no number now leaves the frame without an answer. A running total no longer adds all earlier rows again for each row.
+
 - **sparq-engine:** durations, `xsd:time` and the Gregorian datatypes such as `xsd:gYear` compare by value in filters, joins,
   `ORDER BY`, `MIN` and `MAX`. They compared by their text, so `"PT60M"^^xsd:duration` was not equal to `"PT1H"^^xsd:duration`
   and came after it. Two values without an order, such as `P1M` and `P30D`, are now an error in `<`.

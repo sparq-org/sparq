@@ -97,10 +97,11 @@
   test: true
 
 # Dates, times and durations in arithmetic, functions and casts. The scalar program
-# evaluates the operators in a place of its own, so it is on too.
+# evaluates the operators in a place of its own, and a window adds durations up in its own
+# way, so both are on too.
 - name: "sparq-engine (sep-0002)"
   crate: "sparq-engine"
-  features: "sep-0002,scalar-program"
+  features: "sep-0002,scalar-program,window-functions"
   test: true
 
 # sq-vya1: SPARQL window functions + the custom-aggregate registry.
