@@ -9,7 +9,7 @@
  "reruns": 0,
  "built_with": "",
  "fixes_main": "",
- "note": "NOT MERGED #8064: main is broken, waiting for release: v0.2.0 can't be built for Windows, main waits for the 0.2.1 version commit (private-fix thread)",
+ "note": "conflicts with main, resolve it and get the new head reviewed",
  "side_check_ok": "",
- "state": "waiting"
+ "state": "stuck"
 }
