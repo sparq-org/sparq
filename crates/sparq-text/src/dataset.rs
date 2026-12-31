@@ -154,12 +154,6 @@ impl DatasetIndex {
         self.named.get(name).map(|indexed| &indexed.index)
     }
 
-    /// The number of named graphs.
-    #[cfg(feature = "engine")]
-    pub(crate) fn graphs(&self) -> usize {
-        self.named.len()
-    }
-
     /// An estimate of the memory that the indexes take, see [`TextIndex::heap_bytes`].
     pub fn heap_bytes(&self) -> usize {
         let all = self.named.values().chain([&self.default]);

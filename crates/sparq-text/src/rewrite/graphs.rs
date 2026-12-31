@@ -58,7 +58,7 @@ impl<'a> Search<'a> {
                 let places = self.places(scope)?;
                 let mut tables = Vec::with_capacity(requests.len());
                 for request in requests {
-                    let found = self.find(&places, &request, occurs(&request.var, &rest))?;
+                    let found = self.find(&places, &request)?;
                     tables.push((request, distinct(found)));
                 }
                 *part = join(rest, tables, false);
@@ -94,14 +94,10 @@ impl<'a> Search<'a> {
         inner: &mut GraphPattern,
     ) -> Result<Option<GraphPattern>, String> {
         let before = self.held.get();
-        let mut requests: Vec<(MatchReq, bool)> = Vec::new();
+        let mut requests: Vec<MatchReq> = Vec::new();
         for_each_part(inner, &mut |part| match part {
-            GraphPattern::Bgp { patterns } if patterns.iter().any(is_magic) => {
-                let (rest, own) = split(patterns.clone())?;
-                requests.extend(own.into_iter().map(|request| {
-                    let joined = occurs(&request.var, &rest);
-                    (request, joined)
-                }));
+            GraphPattern::Bgp { patterns } => {
+                requests.extend(split(patterns.clone())?.1);
                 Ok(())
             }
             // This is about other graphs, and is the same in each copy.
@@ -116,8 +112,8 @@ impl<'a> Search<'a> {
         let (names, places): (Vec<Cow<Term>>, Vec<Place>) =
             self.named_places()?.into_iter().unzip();
         let mut found = Vec::with_capacity(requests.len());
-        for (request, joined) in &requests {
-            found.push(self.find(&places, request, *joined)?);
+        for request in &requests {
+            found.push(self.find(&places, request)?);
         }
 
         let mut parts = Vec::new();
@@ -240,15 +236,14 @@ impl<'a> Search<'a> {
 
     /// The graphs that `GRAPH ?g` goes through.
     fn named_places(&self) -> Result<Vec<(Cow<'a, Term>, Place<'a>)>, String> {
-        let mut seen: FxHashSet<&Term> = FxHashSet::default();
-        let named = self.graph.named();
-        // The index has each name once.
-        let twice = matches!(self.indexes, Indexes::Dataset(index) if index.graphs() < named.len());
         match self.clause {
-            None => (named.iter())
-                .filter(|(name, _)| !twice || seen.insert(name))
-                .map(|(name, graph)| Ok((Cow::Borrowed(name), self.indexed(name, graph)?)))
-                .collect(),
+            None => {
+                let mut seen = FxHashSet::default();
+                (self.graph.named().iter())
+                    .filter(|(name, _)| seen.insert(name))
+                    .map(|(name, graph)| Ok((Cow::Borrowed(name), self.indexed(name, graph)?)))
+                    .collect()
+            }
             Some(clause) => {
                 let mut seen = FxHashSet::default();
                 (clause.named.iter().flatten())
@@ -261,14 +256,8 @@ impl<'a> Search<'a> {
     }
 
     /// What a request matches in each of the graphs, with scores that can be compared. A literal
-    /// stays in the dictionary when its last triple is deleted, so unless other patterns look for
-    /// it anyway (`joined`), it has to be in a triple.
-    fn find(
-        &self,
-        places: &[Place],
-        request: &MatchReq,
-        joined: bool,
-    ) -> Result<Vec<Vec<Match>>, String> {
+    /// stays in the dictionary when its last triple is deleted, so it also has to be in a triple.
+    fn find(&self, places: &[Place], request: &MatchReq) -> Result<Vec<Vec<Match>>, String> {
         let indexes: Vec<&TextIndex> = places.iter().map(|(_, index)| *index).collect();
         let query = &request.query;
         let search = |all| search_in(&indexes, query, all, |rows| self.hold(rows, 8 * rows));
@@ -320,7 +309,7 @@ impl<'a> Search<'a> {
             let mut present = Present::of(graph);
             let mut found = Vec::with_capacity(hits.len());
             for (id, score) in hits {
-                if joined || present.has(id) {
+                if present.has(id) {
                     let Term::Literal(literal) = graph.dict().term(id) else {
                         unreachable!("text index documents are literals");
                     };
@@ -435,14 +424,6 @@ fn distinct(mut found: Vec<Vec<Match>>) -> Vec<Match> {
     let all = found.into_iter().flatten();
     all.filter(|(literal, _)| seen.insert(literal.clone()))
         .collect()
-}
-
-/// Whether one of the patterns has the variable as its subject or object, so that only a term of
-/// the graph can match.
-fn occurs(variable: &Variable, patterns: &[TriplePattern]) -> bool {
-    let is = |term: &TermPattern| matches!(term, TermPattern::Variable(own) if own == variable);
-    let mut patterns = patterns.iter();
-    patterns.any(|pattern| is(&pattern.subject) || is(&pattern.object))
 }
 
 /// Whether a pattern has no solution, whatever is in the graph.

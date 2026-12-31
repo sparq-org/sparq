@@ -387,6 +387,33 @@ fn of_two_graphs_with_one_name_the_first_is_searched() {
     }
 }
 
+/// The graphs without a match are only looked at where the pattern can match without one.
+#[test]
+fn graphs_without_a_match_are_left_out() {
+    let graph = load("<urn:s> <urn:p> \"ant\" <urn:g1> .\n<urn:s> <urn:p> \"bee\" <urn:g2> .\n");
+    let index = DatasetIndex::build(&graph);
+    let ant = "?t text:matches \"ant\"";
+    for (pattern, all_graphs) in [
+        (ant.to_owned(), false),
+        (format!("{{ {ant} }} {{ SELECT * {{ ?s ?p ?o }} }}"), false),
+        (format!("{{ SELECT * {{ ?s ?p ?o }} }} {{ {ant} }}"), false),
+        (format!("{{ {ant} }} UNION {{ {ant} }}"), false),
+        (format!("{{ {ant} }} UNION {{ ?s ?p ?o }}"), true),
+        (format!("{ant} OPTIONAL {{ ?s ?p ?t }}"), false),
+        (format!("?s ?p ?t OPTIONAL {{ {ant} }}"), true),
+        (format!("?s ?p ?t MINUS {{ {ant} }}"), true),
+        (format!("SELECT (COUNT(*) AS ?n) {{ {ant} }}"), true),
+    ] {
+        let text = format!(
+            "PREFIX text: <http://sparq.dev/text#> SELECT * {{ GRAPH ?g {{ {pattern} }} }}"
+        );
+        let query = spargebra::SparqlParser::new().parse_query(&text).unwrap();
+        let rewritten = rewrite_query(query, &graph, &index).unwrap().to_string();
+        assert!(rewritten.contains("GRAPH <urn:g1>"), "{rewritten}");
+        assert_eq!(rewritten.contains("GRAPH ?g"), all_graphs, "{rewritten}");
+    }
+}
+
 #[test]
 fn the_budget_covers_the_search() {
     let data: String = (0..20)
@@ -453,6 +480,32 @@ fn the_budget_covers_the_search() {
     assert_eq!(found.unwrap().len(), 10);
     let found = query_text_with_budget(&graph, query, &index, &rows(9));
     assert_eq!(found.unwrap_err(), "query budget exceeded (max-rows)");
+}
+
+/// New terms are added to an index, until there are as many of them as old ones. Then a new index
+/// takes less time.
+#[test]
+fn with_many_new_terms_an_index_is_built_anew() {
+    let texts = |numbers: std::ops::Range<usize>| -> String {
+        let triple = |i| format!("<urn:s> <urn:p> \"ant {i}\" .\n");
+        numbers.map(triple).collect()
+    };
+    let old = load(&texts(0..48));
+    assert_eq!(old.dict().len(), 50);
+    let grown = |new: usize| {
+        let insert = format!("INSERT DATA {{ {} }}", texts(48..48 + new));
+        let mut graph = old.fork();
+        sparq_engine::update_in_place(&mut graph, &insert).unwrap();
+        assert_eq!(graph.dict().len(), 50 + new);
+        let mut index = DatasetIndex::build(&old);
+        index.update(&graph);
+        let anew = DatasetIndex::build(&graph);
+        assert_eq!(index.default_graph(), anew.default_graph());
+        // Lists that grew have room for more.
+        index.heap_bytes() > anew.heap_bytes()
+    };
+    assert!(grown(49));
+    assert!(!grown(50));
 }
 
 /// Every index equals the one that is built anew.
