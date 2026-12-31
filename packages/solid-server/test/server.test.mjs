@@ -3,13 +3,14 @@ import assert from 'node:assert/strict';
 import { once } from 'node:events';
 import { spawn } from 'node:child_process';
 import { mkdtemp, rm } from 'node:fs/promises';
+import { get as httpGet } from 'node:http';
 import { tmpdir } from 'node:os';
 import { createConnection } from 'node:net';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import test from 'node:test';
 
-import { startSolidServer } from '../src/index.js';
+import { MAX_BODY_BYTES, startSolidServer } from '../src/index.js';
 
 const packageDir = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 const repoRoot = resolve(packageDir, '../..');
@@ -74,6 +75,56 @@ test('startSolidServer boots a loopback listener', { timeout: 30_000 }, async ()
   } finally {
     await server.closeAsync();
   }
+});
+
+test('a new pod has an empty root container, and targets are read as HTTP defines them', { timeout: 30_000 }, async () => {
+  const server = await startSolidServer({ port: 0, baseUrl, ownerWebid });
+  const { port } = server.address();
+  const get = (path) => new Promise((resolve, reject) => {
+    httpGet({ host: '127.0.0.1', port, path }, (response) => {
+      response.resume();
+      response.on('end', () => resolve(response.statusCode));
+    }).on('error', reject);
+  });
+  try {
+    const root = await fetch(listenerUrl(server));
+    assert.equal(root.status, 200);
+    assert.match(await root.text(), /ldp#Container/);
+    assert.equal(await get('http://127.0.0.1/'), 200, 'absolute form');
+    assert.equal(await get('/<card>'), 400);
+    assert.equal(await get('*'), 404);
+  } finally {
+    await server.closeAsync();
+    await server.closeAsync();
+  }
+});
+
+test('an upload above the limit gets its 413 while the client is still sending', { timeout: 30_000 }, async (t) => {
+  const server = await startSolidServer({ port: 0, baseUrl, ownerWebid });
+  t.after(() => server.closeAsync());
+  const socket = createConnection({ host: '127.0.0.1', port: server.address().port });
+  t.after(() => socket.destroy());
+  await once(socket, 'connect');
+  let received = '';
+  let failure;
+  socket.on('data', (chunk) => { received += chunk; });
+  socket.on('error', (error) => { failure = error; });
+  const until = async (pattern) => {
+    while (!pattern.test(received)) {
+      assert.ok(!socket.closed && !failure, `connection closed after ${JSON.stringify(received)}`);
+      await new Promise((resolve) => setTimeout(resolve, 5));
+    }
+  };
+  const rest = 1024 * 1024;
+  socket.write(`PUT /big HTTP/1.1\r\nHost: 127.0.0.1\r\nOrigin: https://app.example\r\nContent-Type: text/plain\r\nContent-Length: ${MAX_BODY_BYTES + 1 + rest}\r\n\r\n`);
+  socket.write(Buffer.alloc(MAX_BODY_BYTES + 1));
+  await until(/request body too large\n$/);
+  assert.match(received, /^HTTP\/1\.1 413 /);
+  assert.match(received, /\r\naccess-control-allow-origin: https:\/\/app\.example\r\n/i);
+  received = '';
+  socket.write(Buffer.alloc(rest));
+  socket.write('GET /missing HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n');
+  await until(/^HTTP\/1\.1 404 /);
 });
 
 test('wasm CLI exits on a second SIGINT while graceful close waits for a request', { skip: process.platform === 'win32', timeout: 15_000 }, async (t) => {

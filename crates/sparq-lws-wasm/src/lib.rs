@@ -174,7 +174,7 @@ mod wasm {
             let base_url = normalize_base_url(base_url)?;
 
             let store = MemoryStore::new(InMemorySparqClient::new(), InMemoryBlobStore::new());
-            futures_executor::block_on(ensure_owner_acl(&store, &base_url, &owner_webid))
+            futures_executor::block_on(ensure_root(&store, &base_url, &owner_webid))
                 .map_err(|error| JsError::new(&error))?;
             let ldp = LdpState::new(store, base_url);
             Ok(Self {
@@ -220,7 +220,7 @@ mod wasm {
                 persist::replay(&store, records)
                     .await
                     .map_err(|error| error.to_string())?;
-                ensure_owner_acl(&store, &base_url, &owner_webid).await
+                ensure_root(&store, &base_url, &owner_webid).await
             })
             .map_err(|error| JsError::new(&error))?;
 
@@ -258,6 +258,8 @@ mod wasm {
         /// `authenticated_webid` is trusted only because the JavaScript host is responsible for OIDC;
         /// omit it for an anonymous request. The returned Promise needs no Tokio reactor.
         ///
+        /// `path` is an origin-form request target. One that is not gets a 400 answer.
+        ///
         /// A request whose projected peak footprint would cross the linear-memory ceiling is
         /// refused with HTTP 507 before the router runs, so sustained memory pressure produces an
         /// HTTP answer instead of an `unreachable` trap. See [`crate::memory`].
@@ -275,7 +277,13 @@ mod wasm {
                 // store-quota refusal the host already handles.
                 return into_lws_response(ServerError::InsufficientStorage.into_response()).await;
             }
-            let request = build_request(method, path, headers, body, authenticated_webid)
+            let uri = match request_target(&path) {
+                Ok(uri) => uri,
+                Err(error) => {
+                    return into_lws_response(ServerError::BadRequest(error).into_response()).await
+                }
+            };
+            let request = build_request(method, uri, headers, body, authenticated_webid)
                 .map_err(|error| JsError::new(&error))?;
             let response = self
                 .router
@@ -301,9 +309,23 @@ mod wasm {
         })
     }
 
+    /// Parse a request target: the origin form, or `*` (`OPTIONS *`), which matches no route.
+    fn request_target(path: &str) -> Result<Uri, String> {
+        let uri: Uri = path
+            .parse()
+            .map_err(|error| format!("invalid request path: {}", error))?;
+        if uri.scheme().is_some()
+            || uri.authority().is_some()
+            || !(uri.path().starts_with('/') || path == "*")
+        {
+            return Err("path must be an origin-form URI beginning with '/'".to_owned());
+        }
+        Ok(uri)
+    }
+
     fn build_request(
         method: String,
-        path: String,
+        uri: Uri,
         headers: Vec<String>,
         body: Vec<u8>,
         authenticated_webid: Option<String>,
@@ -314,13 +336,6 @@ mod wasm {
 
         let method = Method::from_bytes(method.as_bytes())
             .map_err(|error| format!("invalid HTTP method: {}", error))?;
-        let uri: Uri = path
-            .parse()
-            .map_err(|error| format!("invalid request path: {}", error))?;
-        if uri.scheme().is_some() || uri.authority().is_some() || !uri.path().starts_with('/') {
-            return Err("path must be an origin-form URI beginning with '/'".to_owned());
-        }
-
         let mut request = Request::builder()
             .method(method)
             .uri(uri)
@@ -362,6 +377,27 @@ mod wasm {
             return Err(JsError::new("base_url must not be empty"));
         }
         Ok(base_url)
+    }
+
+    /// Provision the storage root: the container itself, which clients read to find the storage
+    /// and its contents, and its ACL.
+    async fn ensure_root<S: Store>(
+        store: &S,
+        base_url: &str,
+        owner_webid: &str,
+    ) -> Result<(), String> {
+        let root = format!("{}/", base_url);
+        let present = store
+            .exists(&root)
+            .await
+            .map_err(|error| format!("could not read the storage root: {}", error))?;
+        if !present {
+            store
+                .write(&root, Bytes::new(), RdfFormat::Turtle.media_type())
+                .await
+                .map_err(|error| format!("could not create the storage root: {}", error))?;
+        }
+        ensure_owner_acl(store, base_url, owner_webid).await
     }
 
     /// Provision the owner ACL unless the pod already carries one.
