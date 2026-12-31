@@ -1,0 +1,14 @@
+{
+ "pr": 8386,
+ "sha": "bf33b31e2473fd7be8684708eb455f60a43c18e4",
+ "title": "fix(scripts): fetching, building, scheduling and cleaning scripts notice failures",
+ "message": "",
+ "thread": "cmsg_01SxfworQBfyevnJT75QXMSGXpCq5KKW83HUzEep3BL37S",
+ "joined": "2026-12-31T04:56:00.657657+00:00",
+ "hold_from": "2026-12-31T04:56:00.657657+00:00",
+ "reruns": 0,
+ "built_with": "",
+ "fixes_main": "",
+ "note": "",
+ "side_check_ok": ""
+}
