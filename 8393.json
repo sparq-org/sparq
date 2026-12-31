@@ -1,0 +1,14 @@
+{
+ "pr": 8393,
+ "sha": "2314e4438e2a0d9cf0afc49638041c6e398b9b97",
+ "title": "test(merkle-suite): check many literals in one Noir execution",
+ "message": "",
+ "thread": "cmsg_01SxfworQBfyevnJT75QXMSGFcdXWassgvMbi3iYi4z9Ni",
+ "joined": "2026-12-31T05:04:03.444973+00:00",
+ "hold_from": "2026-12-31T05:04:03.444973+00:00",
+ "reruns": 0,
+ "built_with": "",
+ "fixes_main": "",
+ "note": "",
+ "side_check_ok": ""
+}
