@@ -326,6 +326,20 @@ Only container images were published. Use 0.2.1.
 - **sparq-solid, sparq-mcp:** a long variable name in a query no longer makes the rewritten
   query many times larger.
 
+- **sparq-mcp:** the `shapes` tool counts only the instances of the class it is asked about,
+  and says `max_count: 1` only where no instance has two values. `text_search` leaves out
+  deleted literals, `stats` also counts the named graphs, and `void` refuses a dataset that is
+  not an IRI. An argument that a tool does not have, or of the wrong type or range, is an
+  error instead of being ignored. For this, `shapes::class_shape` takes the graph, and
+  `shapes::Cardinality` is gone. (#2874)
+- **sparq-mcp:** an invalid request is answered under its own id, and a request with the id
+  `null` is no longer taken for a notification. Text that is not JSON has the error code
+  `-32700`, and a response gets no answer. (#2874)
+- **sparq-mcp, feature `solid`:** `resource_put` and `container_create` refuse names with a
+  fragment or with `.` and `..` segments, and names that differ only in the last slash from an
+  existing resource. Blank nodes with the same label in two documents are no longer one node
+  in a query, and a JSON-LD document with named graphs is refused. (#2874)
+
 - **sparq-engine:** a deadline or a cancelled query also stops expressions with very many
   operands, such as `IN` with a long list, patterns that are built for each row, and results
   with thousands of columns.
