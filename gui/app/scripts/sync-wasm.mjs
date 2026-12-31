@@ -76,9 +76,10 @@ for (const [dir, tool] of [
   ["policy", "Policies"],
   ["prov", "Lineage"],
   ["fedclient", "Federated plan"],
+  ["zk-exact", "ZK proofs"],
 ]) {
   const pkg = join(here, "..", "..", "..", "crates", `sparq-${dir}-wasm`, "pkg");
-  const stem = `sparq_${dir}_wasm`;
+  const stem = `sparq_${dir.replaceAll("-", "_")}_wasm`;
   const out = join(dest, dir);
   // Never serve a previous build when this one lacks an optional bundle.
   await rm(out, { recursive: true, force: true });

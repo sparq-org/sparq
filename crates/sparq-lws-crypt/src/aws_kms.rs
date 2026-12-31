@@ -205,8 +205,8 @@ impl AwsKmsKeyProvider {
     /// The credential source is read from the process environment: static
     /// credentials when `AWS_ACCESS_KEY_ID` and `AWS_SECRET_ACCESS_KEY` are both
     /// set, otherwise the container credential endpoint named by
-    /// `AWS_CONTAINER_CREDENTIALS_FULL_URI` or
-    /// `AWS_CONTAINER_CREDENTIALS_RELATIVE_URI`. Absent both, construction fails
+    /// `AWS_CONTAINER_CREDENTIALS_RELATIVE_URI` or, without that, by
+    /// `AWS_CONTAINER_CREDENTIALS_FULL_URI`. Absent both, construction fails
     /// with [`Error::CredentialsUnavailable`].
     pub fn from_env(options: AwsKmsOptions) -> Result<Self> {
         let source = credential_source_from_env(|key| std::env::var(key).ok())?;
@@ -456,11 +456,10 @@ pub(crate) fn credential_source_from_env(
     };
     // Refuse at boot rather than on the first fetch; the value itself is not kept.
     token.as_ref().map(ContainerToken::read).transpose()?;
-    let url = present(var("AWS_CONTAINER_CREDENTIALS_FULL_URI"))
-        .or_else(|| {
-            present(var("AWS_CONTAINER_CREDENTIALS_RELATIVE_URI"))
-                .map(|path| format!("http://169.254.170.2{}", path))
-        })
+    // AWS's tools use the full URI only if there is no relative one.
+    let url = present(var("AWS_CONTAINER_CREDENTIALS_RELATIVE_URI"))
+        .map(|path| format!("http://169.254.170.2{}", path))
+        .or_else(|| present(var("AWS_CONTAINER_CREDENTIALS_FULL_URI")))
         .filter(|url| full_uri_is_trusted(url))
         .ok_or(Error::CredentialsUnavailable)?;
     Ok(AwsCredentialSource::Container { url, token })
@@ -633,15 +632,10 @@ fn amz_date(now: u64) -> Result<(String, String)> {
 
 /// Parse the `YYYY-MM-DDTHH:MM:SSZ` expiry the credential endpoints return.
 /// Unparseable values disable caching rather than extending a credential, so a
-/// value carrying a numeric UTC offset is refused rather than read as UTC.
+/// value carrying a numeric UTC offset is refused rather than read as UTC, and so
+/// is a date that doesn't exist.
 fn parse_rfc3339(value: &str) -> Option<u64> {
-    let bytes = value.as_bytes();
-    if bytes.len() < 20
-        || bytes[4] != b'-'
-        || bytes[7] != b'-'
-        || bytes[10] != b'T'
-        || !value.ends_with('Z')
-    {
+    if !value.ends_with('Z') {
         return None;
     }
     let number = |range: std::ops::Range<usize>| value.get(range)?.parse::<i64>().ok();
@@ -651,9 +645,6 @@ fn parse_rfc3339(value: &str) -> Option<u64> {
     let hour = number(11..13)?;
     let minute = number(14..16)?;
     let second = number(17..19)?;
-    if !(1..=12).contains(&month) || !(1..=31).contains(&day) {
-        return None;
-    }
     // Civil-to-days, the inverse of the formulation used above.
     let year = year - i64::from(month <= 2);
     let era = year.div_euclid(400);
@@ -662,7 +653,12 @@ fn parse_rfc3339(value: &str) -> Option<u64> {
     let doy = (153 * mp + 2) / 5 + day - 1;
     let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
     let days = era * 146_097 + doe - 719_468;
-    u64::try_from(days * 86_400 + hour * 3600 + minute * 60 + second).ok()
+    let time = u64::try_from(days * 86_400 + hour * 3600 + minute * 60 + second).ok()?;
+    // Written out again, it must be the same: a time that doesn't exist, such as one on
+    // 30 February, was read as a later one.
+    let mut digits = value.get(..19)?.replace(['-', ':'], "");
+    digits.push('Z');
+    (amz_date(time).ok()?.1 == digits).then_some(time)
 }
 
 fn hex(bytes: &[u8]) -> String {

@@ -11,7 +11,7 @@ CARGO_BUILD_JOBS=2 cargo build --locked --offline --release --manifest-path benc
 CARGO_BUILD_JOBS=2 cargo build --locked --offline --release --manifest-path bench/overlay-count/Cargo.toml --features count-alloc,sparq-core/overlay-deleted-projections
 ```
 
-Save each binary before the next build. Each invocation emits the entire fixed
+Save each binary before the next build. With no argument the binary emits the entire fixed
 matrix as JSON lines: 50,000 subjects with four predicates; deletion counts 0, 16,
 1,024, 8,192, and 32,768; an additional insert-only 8,192-triple control; bound
 store scan and ordinary single-pattern SELECT; cold and warm cache states. The
@@ -23,7 +23,7 @@ oracle verification uses a separate fork so it cannot warm measured caches.
 
 Setup, delta construction/application, and correctness checks are outside measured
 windows. Query execution includes parsing, evaluation, result materialization and
-drop. Scan execution also includes two dictionary lookups before the loop. Results
+drop. Both paths include two dictionary lookups before the loop. Results
 must match the generated single-row oracle. No wall-clock assertions are used.
 
 `requested_bytes` includes successful allocation and full new realloc sizes;

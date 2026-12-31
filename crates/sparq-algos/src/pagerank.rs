@@ -21,8 +21,10 @@ pub struct PageRankConfig {
     /// Stop when the L1 change between iterations falls below this. `1e-9` is tight
     /// enough for ranking the top entities on graphs up to millions of nodes.
     pub tolerance: f64,
-    /// Hard cap on iterations so a pathological graph still terminates. `100` is far
-    /// more than the ~50–60 the power method needs at `d = 0.85`.
+    /// Hard cap on iterations so a pathological graph still terminates. The L1 change after
+    /// `k` iterations is at most `2 · d^k`, and graphs with a two-node cycle or with several
+    /// closed groups of nodes come close to it. At `d = 0.85` the default tolerance therefore
+    /// takes up to 132 iterations; the default of `200` leaves room for it.
     pub max_iterations: usize,
 }
 
@@ -31,7 +33,7 @@ impl Default for PageRankConfig {
         PageRankConfig {
             damping: 0.85,
             tolerance: 1e-9,
-            max_iterations: 100,
+            max_iterations: 200,
         }
     }
 }

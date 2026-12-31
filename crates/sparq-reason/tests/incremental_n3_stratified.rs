@@ -194,7 +194,9 @@ fn rule(rng: &mut Rng, level: usize, derived: &[usize]) -> String {
         if rng.one_in(3) {
             inner.push(format!("?w {} ?v", lower(rng)));
         }
-        premise.push(format!("?S{k} log:notIncludes {{ {} }}", inner.join(" . ")));
+        // Two scopes may share their variable.
+        let scope = if rng.one_in(2) { 0 } else { k };
+        premise.push(format!("?S{scope} log:notIncludes {{ {} }}", inner.join(" . ")));
     }
     let computes = rng.one_in(3);
     if computes {
@@ -447,6 +449,29 @@ fn a_guard_inside_a_recursive_component_is_maintained_in_both_directions() {
             ('-', ":n0 :reach :n2 ."),
         ],
     );
+}
+
+/// Two scopes of a rule may share their variable, as long as it names nothing else.
+#[test]
+fn scopes_may_share_their_variable() {
+    let free = "{ ?x :node ?n . ?S log:notIncludes { ?x :cut ?c } . \
+                ?S log:notIncludes { ?y :blocks ?x } } => { ?x :free true } .\n";
+    walk(
+        &format!("{{ ?x :wall ?y }} => {{ ?x :blocks ?y }} .\n{free}"),
+        &[":a :node :a .", ":b :node :b ."],
+        &[
+            ('+', ":a :cut :c ."),
+            ('+', ":b :wall :a ."),
+            ('-', ":a :cut :c ."),
+            ('-', ":b :wall :a ."),
+        ],
+    );
+    for used in ["{ ?S :blocks ?x }", "{ ?x :cut ?c } . ?S :node ?m", "{ ?x :cut ?c } . ?x :in ?S"] {
+        let rule = free.replacen("{ ?y :blocks ?x }", used, 1);
+        let g = MaterializedN3Graph::new(&format!("{PREFIXES}{rule}"), &[]).expect("rules");
+        let reason = g.fallback_reason().unwrap_or_default();
+        assert!(reason.contains("notIncludes subject ?S is used elsewhere"), "{used}: {reason}");
+    }
 }
 
 /// Classes of `rdf:type` are strata of their own; a rule that reads its class from the data

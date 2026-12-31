@@ -456,8 +456,16 @@ four-flatmates pipeline.
    Without the declaration, a truncated / unknown / non-partition summary **declines**;
    falsely declaring completeness can drop answers (lose recall), like authority completeness.
    `route_live_combinations` enumerates the combinations that survive and feeds only those to the
-   Phase-3 routing. The cost win itself still needs an executor that works per combination:
-   `sparq-mpc`'s pipeline takes one routing for the whole query. *(P3, depends Phase 2)*
+   Phase-3 routing. `LiveRouting::holders_to_ask` then names the holders that a surviving
+   combination needs for each pattern, and `sparq_mpc::run_federated_by_pattern` asks only those.
+   **What this saves:** the evaluation and the disclosure of rows that no answer can use. **What it
+   does not save:** any MPC work. The joins of that pipeline are in the clear, and its secure sum
+   and comparison take one input from every holder, whatever the combinations are. The pipeline
+   does not go through the combinations one by one: a single join over the rows of all asked
+   holders gives the same answers, and reads each row once instead of once per combination. The
+   saving that §3 hopes for needs an executor that joins hidden keys, where each pair of sources
+   costs secure comparisons.
+   *(P3, depends Phase 2)*
 7. **Phase 7 — holder-side access control (was: B7 source skipping).** **[NOT STARTED]** An
    adapter that lets an MPC holder evaluate over the authorised view of a `sparq-solid` store for
    an authenticated requester (§9 Q4). It lives outside `sparq-fedplan-mpc`. Tests: the plan, the
@@ -571,8 +579,9 @@ words stay in the statement for the disclosure check.
   operator reads something else, or if a holder on the roster is no candidate for that predicate.
 - *Limits.* The patterns and operators are derived from the query text by
   the caller, and nothing compares them with it.
-- The combinations that `route_live_combinations` selects are not in the commitment. The pipeline
-  does not use them today. Once an executor does, they must be committed or recomputed.
+- The combinations that `route_live_combinations` selects are not in the commitment, which names every
+  candidate of a pattern. `run_federated_by_pattern` uses them, so it has no signed variant. For one,
+  the narrowed selection has to be committed, or recomputed by every party.
 - `bind_plan_to_proof` stays deferred. In 5c it compares the recomputed query word with the
   statement's `query_digest`, instead of adding a word.
 
