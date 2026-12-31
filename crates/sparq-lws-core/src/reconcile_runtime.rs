@@ -36,6 +36,7 @@ impl<T> Clone for SharedStore<T> {
     }
 }
 
+#[deny(clippy::missing_trait_methods)]
 #[async_trait]
 impl<T: SparqClient> SparqClient for SharedStore<T> {
     /// Snapshot of every record IRI and the blob key it names, including retained bodies.
@@ -229,6 +230,15 @@ impl<T: SparqClient> SparqClient for SharedStore<T> {
         self.0.create_child(container, child, meta).await
     }
 
+    async fn replace_child(
+        &self,
+        container: &str,
+        child: &str,
+        meta: ResourceMeta,
+    ) -> Result<Option<ResourceMeta>, SparqError> {
+        self.0.replace_child(container, child, meta).await
+    }
+
     async fn create_child_if_absent(
         &self,
         container: &str,
@@ -292,6 +302,7 @@ impl<T: SparqClient> SparqClient for SharedStore<T> {
     }
 }
 
+#[deny(clippy::missing_trait_methods)]
 #[async_trait]
 impl<T: BlobStore> BlobStore for SharedStore<T> {
     #[cfg(all(feature = "crypt", not(target_arch = "wasm32")))]

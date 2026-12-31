@@ -206,6 +206,7 @@ impl<S> std::ops::Deref for Tracked<S> {
     }
 }
 
+#[deny(clippy::missing_trait_methods)]
 #[async_trait]
 impl<S: Store> Store for Tracked<S> {
     /// Shared encrypted-store administration, absent on plaintext backends.

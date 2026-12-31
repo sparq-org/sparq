@@ -278,6 +278,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   variables differ between blocks of bindings are matched by name, and only the variables of the
   pattern are kept.
 
+- **sparq-lws-core:** with encryption at rest or `SOLID_SERVER_RECONCILE_INTERVAL_SECS` set, a write
+  that puts a document into its folder over an older one deletes the bytes of the older one. They
+  stayed on disk until the search for orphans found them.
 - **sparq-lws-core:** on the Solid surface, `DELETE` removes the access rules of a document or
   container together with it, so they no longer apply to a resource created later at the same
   name. With trash enabled they are kept, inactive, and come back with a restore. Rules left by
