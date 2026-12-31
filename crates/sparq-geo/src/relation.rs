@@ -783,7 +783,8 @@ fn exact(a: &Geometry<f64>, b: &Geometry<f64>) -> Result<Option<IntersectionMatr
 #[cfg(test)]
 mod tests {
     use super::*;
-    use geo_types::Point;
+    use geo::MapCoords;
+    use geo_types::{MultiPoint, Point};
 
     /// Pseudo-random whole numbers below `2^bits`, with a sign.
     fn numbers(bits: u32) -> impl FnMut() -> i64 {
@@ -808,10 +809,11 @@ mod tests {
     }
 
     fn coord([x, y]: [i64; 2]) -> Coord<f64> {
-        Coord {
-            x: x as f64,
-            y: y as f64,
-        }
+        coord_of(x as f64, y as f64)
+    }
+
+    fn coord_of(x: f64, y: f64) -> Coord<f64> {
+        Coord { x, y }
     }
 
     #[test]
@@ -901,47 +903,63 @@ mod tests {
         assert!(matrix.is_equal_topo());
     }
 
-    /// A random surface or curve with small whole coordinates. It need not be valid.
+    /// A random geometry with small whole coordinates, in which each polygon is a triangle.
     fn random_shape(number: &mut impl FnMut() -> i64) -> Geometry<f64> {
-        let kind = number() & 3;
-        let size = 3 + (number() & 1);
+        let kind = number() & 7;
+        let is_polygon = matches!(kind, 2 | 5..);
+        let size = if is_polygon { 3 } else { 4 };
         let path = (0..size).map(|_| coord([number() & 7, number() & 7]));
         let path: LineString<f64> = path.collect();
         match kind {
             0 => path.into(),
-            1 => {
-                let part = random_shape(number);
-                Geometry::GeometryCollection(vec![path.into(), part].into())
-            }
+            1 => MultiPoint::from(path.0).into(),
             2 => Polygon::new(path, vec![]).into(),
             _ => {
-                let part = random_shape(number);
-                let polygon = Polygon::new(path, vec![]).into();
-                Geometry::GeometryCollection(vec![polygon, part].into())
+                let part = if is_polygon {
+                    Polygon::new(path, vec![]).into()
+                } else {
+                    path.into()
+                };
+                Geometry::GeometryCollection(vec![part, random_shape(number)].into())
             }
         }
     }
 
-    /// Far from the origin, an `f64` has no digits left for the places where these shapes
-    /// cross. The matrices must stay the same.
+    /// Maps that keep all relations. The result has no digits left for the places where the
+    /// segments cross, or for the angles between them.
     #[test]
-    fn matrices_do_not_depend_on_the_origin() {
-        use geo::Translate;
+    fn matrices_stay_the_same_in_distorted_shapes() {
+        let far = |x: f64, y: f64| move |c: Coord<f64>| coord_of(c.x + x, c.y + y);
+        let coarse = |c: Coord<f64>| coord_of(c.x * 256.0 + 2f64.powi(60), c.y * 256.0);
+        // These keep areas, but compute them from numbers of up to 2^51 to 2^59.
+        let thin =
+            |k: f64| move |c: Coord<f64>| coord_of(k * (c.x + c.y) + c.x, k * (c.x + c.y) - c.y);
+        let flat = |c: Coord<f64>| coord_of(c.x + 2f64.powi(49) * c.y, c.y);
+        let steep = |c: Coord<f64>| coord_of(c.x, c.y + 2f64.powi(49) * c.x);
+        let maps: [&dyn Fn(Coord<f64>) -> Coord<f64>; 8] = [
+            &far(-(2f64.powi(52)), 2f64.powi(52)),
+            &far(0.0, 2f64.powi(46)),
+            &coarse,
+            &thin(2f64.powi(23)),
+            &thin(2f64.powi(24)),
+            &thin(2f64.powi(26)),
+            &flat,
+            &steep,
+        ];
+        let matrix = |a: &Geometry<f64>, b: &Geometry<f64>| {
+            let matrix = exact(a, b).unwrap().unwrap();
+            format!("{matrix:?}")
+        };
         let mut number = numbers(20);
-        let (far, less) = (2f64.powi(52), 2f64.powi(46));
         let mut matrices = HashMap::new();
-        for _ in 0..800 {
+        for _ in 0..250 {
             let [a, b] = [(); 2].map(|()| random_shape(&mut number));
-            let matrix = |a: &Geometry<f64>, b: &Geometry<f64>| {
-                let matrix = exact(a, b).unwrap().unwrap();
-                format!("{matrix:?}")
-            };
-            let near = matrix(&a, &b);
-            for (x, y) in [(far, 0.0), (-far, far), (0.0, less), (less, -less)] {
-                let [p, q] = [&a, &b].map(|g| g.translate(x, y));
-                assert_eq!(matrix(&p, &q), near, "{a:?} {b:?} {x} {y}");
+            let expected = matrix(&a, &b);
+            for (k, map) in maps.iter().enumerate() {
+                let [p, q] = [&a, &b].map(|g| g.map_coords(map));
+                assert_eq!(matrix(&p, &q), expected, "map {k}: {a:?} {b:?}");
             }
-            *matrices.entry(near).or_insert(0) += 1;
+            *matrices.entry(expected).or_insert(0) += 1;
         }
         assert!(matrices.len() > 50, "{}", matrices.len());
     }

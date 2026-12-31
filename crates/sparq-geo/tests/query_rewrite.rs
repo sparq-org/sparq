@@ -484,6 +484,11 @@ fn new_variables_avoid_names_of_predicates_and_graphs() {
                 format!("ex:a {predicate} ?x . ex:a geo:sfEquals ?b"),
                 predicate,
             ),
+            // The new name must be found in the pattern itself.
+            (
+                format!("ex:a {predicate} ?x . ex:a geo:sfEquals ?b"),
+                "?b",
+            ),
             (
                 format!("ex:a geo:sfEquals ?b OPTIONAL {{ GRAPH {scope} {{ ?b ?p ?o }} }}"),
                 "?b",

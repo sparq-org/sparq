@@ -137,7 +137,7 @@ fn a_line_without_a_part_is_one_line() {
 #[test]
 fn points_that_differ_by_rounding_are_one_point() {
     // The points are kept in cells of 4e-12, and these pairs lie on both sides of a border.
-    let near = [("1e-13", "-1e-13"), ("-1e-13", "1e-13")];
+    let near = [("1e-13", "-1e-13"), ("-1e-13", "1e-13"), ("0", "-0.0")];
     for (a, b) in near {
         for (p, q) in [
             (format!("{a} 5"), format!("{b} 5")),
