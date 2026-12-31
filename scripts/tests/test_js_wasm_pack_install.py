@@ -89,6 +89,9 @@ import tomllib
 import unittest
 from pathlib import Path
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from _yaml_seam import running_in_ci  # noqa: E402
+
 REPO_ROOT = Path(__file__).resolve().parent.parent.parent
 WORKFLOWS = REPO_ROOT / ".github" / "workflows"
 JS_YML = WORKFLOWS / "js.yml"
@@ -906,6 +909,10 @@ class ShippedBuildsPinTheirOptimizer(unittest.TestCase):
         self.assertIsNone(_wasm_opt_flags(manifest, "custom"))
 
 
+@unittest.skipUnless(
+    running_in_ci() or (shutil.which("node") and shutil.which("npm")),
+    "The prepare hooks require Node.js and npm",
+)
 class PrepareHooks(unittest.TestCase):
     """The GUI, pages, release and nightly jobs install with --ignore-scripts because they
     build their own bundles. npm 10 runs a workspace's `prepare` regardless of that flag, so

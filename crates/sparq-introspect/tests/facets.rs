@@ -177,3 +177,43 @@ fn distributions_match_sparql_group_by_on_fixture_and_seeded_graph() {
     assert_eq!(random.len(), 200);
     assert_differential(&random);
 }
+
+#[test]
+fn constraint_requires_exactly_one_term() {
+    let graph = fixture();
+    for (object, expected) in [
+        (r#""red""#, 2),
+        (r#""red" . # extra"#, 0),
+        (
+            r#""red" .
+<urn:sparq:facet:s> <urn:sparq:facet:p> "red""#,
+            0,
+        ),
+    ] {
+        let request = FacetRequest {
+            constraints: vec![("http://e/color".into(), object.into())],
+            ..Default::default()
+        };
+        assert_eq!(facets(&graph, &request).candidates, expected, "{object}");
+    }
+}
+
+#[test]
+fn hash_inside_a_term_is_data() {
+    let graph = Graph::load_str(
+        r#"<urn:s> <urn:p> <http://e/#red> ; <urn:q> "red #1" ."#,
+        "turtle",
+    )
+    .unwrap();
+    let response = facets(
+        &graph,
+        &FacetRequest {
+            constraints: vec![
+                ("urn:p".into(), "<http://e/#red>".into()),
+                ("urn:q".into(), r#""red #1""#.into()),
+            ],
+            ..Default::default()
+        },
+    );
+    assert_eq!(response.candidates, 1);
+}

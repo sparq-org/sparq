@@ -87,7 +87,7 @@
 //! and the re-parse trap are pinned end-to-end in `tests/staleness_contract.rs`. A larger, optional
 //! redesign that would make a *logically*-identical graph queryable at any thread count — re-resolving
 //! neighbours by **term** rather than raw id (a term-keyed store/index/mask) — is tracked as a separate
-//! follow-up (it changes the on-disk format and the `IdMask` mask-cache key; not a doc change).
+//! follow-up (it changes the on-disk format; not a doc change).
 
 use sparq_core::dict::{is_inline, Dict, Id, TermParts, INLINE_BASE};
 use sparq_core::Graph;
@@ -100,10 +100,9 @@ pub const FINGERPRINT_LEN: usize = 24;
 /// term set in a dict-id-order-independent (sorted) order. See the module docs for the exact
 /// inputs and rationale (incl. the sq-xhiv thread-count-stability property).
 ///
-/// (sq-36ol) Derives `Hash` so a fingerprint can key a per-graph cache (the
-/// filtered-ANN `IdMask` cache in `crate::rewrite`): two graphs with the same fingerprint
-/// are treated as the same graph for caching, and any mutation that could change a derived
-/// mask changes the fingerprint (and thus the key), so a stale mask is never served.
+/// It doesn't identify a graph. An update that replaces a triple by another one with the same terms
+/// keeps it, and so does another order of the dictionary ids. Don't use it as the key of a cache of
+/// query answers or ids.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct Fingerprint {
     /// `graph.dict().len()` at build time.

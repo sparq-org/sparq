@@ -18,7 +18,8 @@ import tempfile
 import unittest
 from pathlib import Path
 
-import yaml
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from _yaml_seam import yaml_or_local_skip  # noqa: E402
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(REPO_ROOT / "scripts"))
@@ -78,6 +79,7 @@ _spec.loader.exec_module(checker)
 
 
 def live_jobs() -> dict[tuple[str, str], dict]:
+    yaml = yaml_or_local_skip(whole_file=False)
     return {
         (path.name, job_id): job
         for path in sorted(WORKFLOWS.glob("*.y*ml"))
@@ -107,6 +109,7 @@ class TestGuardWiring(unittest.TestCase):
 
 
     def test_a_change_to_the_guarded_tree_starts_the_workflow(self) -> None:
+        yaml = yaml_or_local_skip(whole_file=False)
         for workflow, trees in TREES.items():
             with self.subTest(workflow=workflow):
                 # PyYAML reads the key `on` as True.
@@ -124,6 +127,7 @@ class TestGuardWiring(unittest.TestCase):
 
     def test_the_desktop_app_is_built_daily(self) -> None:
         """A change to an engine crate starts gui.yml too, but once a day at most."""
+        yaml = yaml_or_local_skip(whole_file=False)
         gui = yaml.safe_load((WORKFLOWS / "gui.yml").read_text(encoding="utf-8"))
         self.assertEqual([entry.hours for entry in post_merge.suites()["gui.yml"]
                           if post_merge.matches(entry.paths, ["crates/sparq-engine/src/lib.rs"])],
@@ -136,6 +140,7 @@ class TestGuardWiring(unittest.TestCase):
                          "github.event_name == 'workflow_dispatch' && inputs.probe_runs")
 
     def test_the_flake_probe_takes_only_a_positive_whole_number(self) -> None:
+        yaml = yaml_or_local_skip(whole_file=False)
         text = (WORKFLOWS / "gui.yml").read_text(encoding="utf-8")
         self.assertEqual(re.findall(r".*\binputs\.probe_runs.*", text),
                          ["    if: github.event_name == 'workflow_dispatch' && inputs.probe_runs",

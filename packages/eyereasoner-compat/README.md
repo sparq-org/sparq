@@ -28,7 +28,7 @@ await n3reasoner(data);          // => all inferred (derivations)
 ```
 
 The wasm engine ships **inside the tarball** and loads with no configuration (Node reads it
-from disk; browsers/CDNs resolve it relative to the module). No network fetch of a hosted asset.
+from disk, and browsers fetch it relative to the module).
 
 ### CDN usage (no bundler)
 

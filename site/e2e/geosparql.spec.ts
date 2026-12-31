@@ -2,7 +2,6 @@ import { capturedDemo, checkPhone } from "./support/dataset-demo";
 import type { Locator } from "@playwright/test";
 import { expect, expectRows, test } from "./support/surface-demo";
 
-test.use({ serviceWorkers: "block" });
 
 const highlighted = (demo: Locator) =>
   demo

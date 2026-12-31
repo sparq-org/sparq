@@ -760,9 +760,10 @@ def render_markdown(pack: dict) -> str:
             )
         add("")
         add(
-            "> The dual-leaf host-leaf encoding is **not yet implemented** and the resolver "
-            "is not wired into `verify_manifest`. This is a circuit-size comparison of two "
-            "designs, not a claim that the value lane is usable end to end today."
+            "> The value lane needs credentials that commit a value handle: the "
+            "`dual-leaf-v2` method, behind the `dual-leaf` feature, which is off by "
+            "default. This compares circuit sizes. It says nothing about the cost or "
+            "the availability of a whole proof."
         )
         add("")
 

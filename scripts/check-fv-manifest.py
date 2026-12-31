@@ -11,7 +11,7 @@
 # running in NO CI lane at all because kani.yml's hard-coded list silently
 # drifted from the source inventory; that class of rot is now diff-visible.
 #
-# FOUR CHECK DIRECTIONS:
+# CHECK DIRECTIONS:
 #   D1 coverage      — every workspace file containing a `#[cfg(kani)]` module or a
 #                      `#[kani::proof]` harness is matched by >= 1 suite's `proves`.
 #   D2 harness drift — per crate, the set of `#[kani::proof]` fn names in source
@@ -21,8 +21,8 @@
 #   D3 kani.yml drift— the kani.yml `matrix.suite` entries EQUAL the manifest's
 #                      `nightly = true` suites: same names, same crate, same
 #                      features, same harness sets.
-#   D4 honesty       — `pr_gate = false` requires `pr_gate_blocked_by` (enforced
-#                      by the shared manifest loader in scripts/fv_select.py).
+#   D4 honesty       — each suite declares a boolean pr_gate. A false value
+#                      requires a nonempty pr_gate_blocked_by.
 #   D5 budget        — sq-ko0jt. In BOTH proof workflows (kani.yml nightly,
 #                      formal-verification.yml PR-gating), the proof step's
 #                      `KANI_STEP_BUDGET` must leave room under the job's
@@ -41,11 +41,7 @@
 # Raising a workflow's `timeout-minutes` without raising the budget is safe (the loop
 # simply stops earlier); raising the budget to or past the backstop is not, and reds.
 #
-# Parsing is COMMENT-AWARE line scanning: an attribute counts only when the
-# (stripped) line starts with it and is not a `//` comment — kani.yml's history
-# includes `#[kani::proof]` mentions inside doc comments (sparq-vectors store.rs)
-# that a naive grep double-counts. Block comments are not tracked (no harness
-# attribute lives inside one; the self-test pins the comment cases we have).
+# Mask Rust comments and literals before reading proof attributes.
 #
 # Usage:
 #   check-fv-manifest.py                 # gate the live tree (repo root = cwd's git root)
@@ -66,7 +62,11 @@ from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 
-_FN_RE = re.compile(r"\bfn\s+(\w+)")
+sys.path.insert(0, str(REPO_ROOT / "scripts"))
+from preflight import mask_rust  # noqa: E402
+
+_KANI_CFG = re.compile(r"#\s*\[\s*cfg\s*\(\s*(?:all\s*\(\s*)?kani\b")
+_PROOF_FN = re.compile(r"#\s*\[\s*kani\s*::\s*proof\s*\][^;{}]*?\bfn\s+(\w+)")
 
 # D5. Minutes of a proof job that are NOT available to the proof step: checkout +
 # `dtolnay/rust-toolchain` + `Swatinem/rust-cache` restore + the cold
@@ -95,31 +95,8 @@ def _load_fv_select():
 # --------------------------------------------------------------------------- #
 def scan_rust_file(text: str) -> tuple[bool, list[str]]:
     """-> (has_kani_cfg_module, [harness fn names]) for one .rs file."""
-    lines = text.splitlines()
-    has_cfg = False
-    harnesses: list[str] = []
-    i = 0
-    n = len(lines)
-    while i < n:
-        s = lines[i].strip()
-        i += 1
-        if s.startswith("//"):
-            continue  # line/doc comment — attribute mentions in prose don't count
-        if s.startswith("#[cfg(kani)") or s.startswith("#[cfg(all(kani"):
-            has_cfg = True
-        if s.startswith("#[kani::proof]"):
-            # Scan forward past interleaved attributes/comments for the fn name.
-            j = i
-            while j < n:
-                t = lines[j].strip()
-                j += 1
-                if t.startswith("//") or t.startswith("#[") or not t:
-                    continue
-                m = _FN_RE.search(t)
-                if m:
-                    harnesses.append(m.group(1))
-                break
-    return has_cfg, harnesses
+    code = mask_rust(text)
+    return bool(_KANI_CFG.search(code)), _PROOF_FN.findall(code)
 
 
 def crate_name(cargo_toml: Path) -> str | None:
@@ -144,10 +121,7 @@ def scan_workspace(root: Path) -> tuple[dict[str, list[str]], set[str], dict[str
     owners: dict[str, str] = {}
     crate_cache: dict[Path, str | None] = {}
     for rs in sorted((root / "crates").rglob("*.rs")):
-        try:
-            text = rs.read_text(encoding="utf-8", errors="replace")
-        except OSError:
-            continue
+        text = rs.read_text(encoding="utf-8", errors="replace")
         if "kani" not in text:
             continue  # cheap pre-filter
         has_cfg, harnesses = scan_rust_file(text)
@@ -289,7 +263,7 @@ def run_checks(
     for rel in sorted(kani_files):
         if not any(path_matches(rel, pat) for _sid, pat in all_proves):
             problems.append(
-                f"D1: {rel} contains a #[cfg(kani)] module but NO manifest suite's "
+                f"D1: {rel} contains a Kani module or proof but NO manifest suite's "
                 f"`proves` covers it — its proofs are invisible to the change-coupled "
                 f"PR selector (add it to a [[suite]].proves in ci/formal-verification.toml)"
             )
@@ -297,6 +271,7 @@ def run_checks(
     # D2 — per-crate harness-set equality, both directions + uniqueness.
     manifest_by_crate: dict[str, list[str]] = {}
     seen: dict[str, str] = {}
+    proof_paths = {}
     for s in suites:
         for h in s["harnesses"]:
             if h in seen:
@@ -304,6 +279,7 @@ def run_checks(
                     f"D2: harness {h!r} listed by two suites ({seen[h]!r} and {s['id']!r})"
                 )
             seen[h] = s["id"]
+            proof_paths[s["crate"], h] = s["proves"]
             manifest_by_crate.setdefault(s["crate"], []).append(h)
     source_by_crate: dict[str, list[str]] = {}
     for rel, names in harness_files.items():
@@ -312,6 +288,10 @@ def run_checks(
             problems.append(f"D2: {rel} has harnesses but no resolvable owning crate")
             continue
         source_by_crate.setdefault(crate, []).extend(names)
+        for name in names:
+            paths = proof_paths.get((crate, name))
+            if paths and not any(path_matches(rel, pat) for pat in paths):
+                problems.append(f"D1: suite {seen[name]!r} lists {name!r} but its proves omit {rel}")
     for crate in sorted(set(manifest_by_crate) | set(source_by_crate)):
         src = set(source_by_crate.get(crate, []))
         man = set(manifest_by_crate.get(crate, []))
@@ -329,6 +309,10 @@ def run_checks(
     # D3 — kani.yml matrix == the nightly = true manifest suites.
     nightly = {s["name"]: s for s in suites if s.get("nightly") is True}
     matrix = {m["name"]: m for m in kani_matrix}
+    if len(nightly) != sum(s.get("nightly") is True for s in suites):
+        problems.append("D3: duplicate nightly suite name in the manifest")
+    if len(matrix) != len(kani_matrix):
+        problems.append("D3: duplicate suite name in the kani.yml matrix")
     for name in sorted(set(nightly) - set(matrix)):
         problems.append(f"D3: nightly suite {name!r} is missing from the kani.yml matrix")
     for name in sorted(set(matrix) - set(nightly)):
@@ -347,6 +331,13 @@ def run_checks(
                 f"vs kani.yml {m['harnesses']})"
             )
 
+    for suite in suites:
+        blocked = suite.get("pr_gate_blocked_by")
+        if not isinstance(suite.get("pr_gate"), bool):
+            problems.append(f"D4: {suite['id']}: pr_gate must be true or false")
+        elif not suite["pr_gate"] and not (isinstance(blocked, str) and blocked.strip()):
+            problems.append(f"D4: {suite['id']}: pr_gate=false requires pr_gate_blocked_by")
+
     return problems
 
 
@@ -356,7 +347,10 @@ def check_tree(root: Path, manifest: Path, kani_yml: Path, fv_yml: Path | None =
         suites = fv.load_manifest(str(manifest))  # raises on shape/D4 problems
     except Exception as exc:  # noqa: BLE001 — any manifest problem is a finding
         return [f"manifest: {exc}"]
-    harness_files, kani_files, owners = scan_workspace(root)
+    try:
+        harness_files, kani_files, owners = scan_workspace(root)
+    except OSError as exc:
+        return [f"D1: cannot scan workspace: {exc}"]
     try:
         matrix = load_kani_matrix(kani_yml)
     except Exception as exc:  # noqa: BLE001
@@ -461,6 +455,40 @@ def self_test() -> int:
         td = Path(s)
         # 0. consistent tree passes (and the comment decoys are NOT counted).
         expect(check_tree(*build(td)), True, "consistent fixture")
+        unreadable = td / "crates/ca/src/missing.rs"
+        unreadable.symlink_to("gone")
+        expect(check_tree(*build(td)), False, "unreadable source", "missing.rs")
+        unreadable.unlink()
+        for proof in ("#[kani::proof] fn h3() {}", "#[kani :: proof]\nfn h3() {}",
+                      "#[kani::proof]\n/* rationale */\nfn h3() {}"):
+            expect(check_tree(*build(td, rs=_FIXTURE_RS + proof)), False, proof, "h3")
+        for decoy in ("/*\n#[kani::proof]\nfn h3() {}\n*/", 'const S: &str = r#"\n#[kani::proof]\nfn h3() {}\n"#;'):
+            expect(check_tree(*build(td, rs=_FIXTURE_RS + decoy)), True, "quoted proof")
+        duplicate = _FIXTURE_KANI_YML.replace(
+            "        suite:\n", '        suite:\n          - name: "crate-a (proofs)"\n')
+        expect(check_tree(*build(td, yml=duplicate)), False, "duplicate matrix row", "D3")
+        duplicate = _FIXTURE_MANIFEST.replace('["h1", "h2"]', '["h1"]')
+        duplicate += _FIXTURE_MANIFEST.split("schema = 1")[1].replace(
+            '["h1", "h2"]', '["h2"]').replace('"a"', '"b"')
+        expect(check_tree(*build(td, man=duplicate, yml=_FIXTURE_KANI_YML.replace("\n              h1", ""))),
+               False, "duplicate nightly suite", "D3")
+        swapped = _FIXTURE_MANIFEST.replace('["h1", "h2"]', '["h1"]').replace(
+            'proves = ["crates/ca/src/x.rs"]', 'proves = ["crates/ca/src/y.rs"]')
+        swapped += _FIXTURE_MANIFEST.split("schema = 1")[1].replace(
+            '["h1", "h2"]', '["h2"]').replace('"a"', '"b"').replace("proofs", "other").replace(
+            "nightly = true", "nightly = false")
+        expect(check_tree(*build(td, man=swapped, yml=_FIXTURE_KANI_YML.replace("\n              h2", ""))),
+               False, "wrong suite covers the file", "h1")
+        expect(check_tree(*build(td, rs=_FIXTURE_RS.replace("#[cfg(kani)]", ""),
+                                 man=_FIXTURE_MANIFEST.replace("x.rs", "y.rs"))),
+               False, "uncovered proof", "Kani module or proof")
+        if not scan_rust_file("#[cfg( kani )]\nmod other {}")[0]:
+            failures.append("missed spaced cfg")
+        for line in ("", 'pr_gate = "false"', 'pr_gate = false\npr_gate_blocked_by = " "'):
+            expect(check_tree(*build(td, man=_FIXTURE_MANIFEST.replace("pr_gate = true", line))),
+                   False, "reviewable gate status", "pr_gate")
+        expect(check_tree(*build(td, yml=_FIXTURE_KANI_YML.replace("70m", "75m").replace("20m", "75m"))),
+               True, "exact budget limits")
         # 1. new source harness not in the manifest.
         expect(check_tree(*build(td, rs=_FIXTURE_RS.replace(
             "fn h2() {}", "fn h2() {}\n    #[kani::proof]\n    fn h3() {}"))),

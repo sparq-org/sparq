@@ -105,6 +105,8 @@
 pub mod compiled;
 #[cfg(any(feature = "compiled-rules", feature = "datalog", feature = "rif-core"))]
 pub(crate) mod kernel;
+#[cfg(feature = "n3-shuttle")]
+pub mod generated;
 mod model;
 pub mod parser;
 // [OPUS-5] sq-xqchl.2 (GH #3143) — the crate's single N3 writer (terms, statements, and
@@ -654,6 +656,8 @@ struct SharedTerm {
     value: OnceCell<Term>,
     hash: OnceCell<u64>,
     parts: OnceCell<Box<[OnceCell<Rc<SharedTerm>>]>>,
+    /// A term-depth allowance that the value is known to be within.
+    fits: std::cell::Cell<Option<usize>>,
 }
 
 impl SharedTerm {
@@ -770,6 +774,30 @@ impl BoundTerm {
             Self::Column(row, i) => row.shared(*i),
             Self::Shared(v) => Some(v),
             Self::Inline(_) => None,
+        }
+    }
+
+    /// The cell that remembers the last depth check of this value, or `None` for a
+    /// value that is as quick to check again.
+    fn fit_cell(&self) -> Option<&std::cell::Cell<Option<usize>>> {
+        match self.term() {
+            Term::List(ms) if ms.len() > 8 || !ms.iter().all(is_atomic) => {}
+            Term::Formula(_) | Term::Triple(_) => {}
+            _ => return None,
+        }
+        self.shared().map(|v| &v.fits)
+    }
+
+    /// Whether an earlier check found this value within an allowance of at most `room`.
+    fn known_to_fit(&self, room: usize) -> bool {
+        self.fit_cell()
+            .and_then(std::cell::Cell::get)
+            .is_some_and(|known| known <= room)
+    }
+
+    fn remember_fit(&self, room: usize) {
+        if let Some(cell) = self.fit_cell() {
+            cell.set(Some(room));
         }
     }
 
@@ -5120,11 +5148,6 @@ impl Binding {
     fn iter(&self) -> impl Iterator<Item = (&str, &Term)> {
         self.map.iter().map(|(k, v)| (&**k, v.term()))
     }
-
-    /// Every bound value.
-    fn values(&self) -> impl Iterator<Item = &Term> {
-        self.map.values().map(BoundTerm::term)
-    }
 }
 
 impl bounded::Subst for Binding {
@@ -5953,8 +5976,18 @@ fn match_premise_admitted(
 ///
 /// A top-level run's own input is admitted by raising the limit to it
 /// ([`bounded::given_terms`]); parsed text is within the parser's nesting limit.
+///
+/// Every row that carries a long list or formula shares it. The first check walks it and
+/// the others read the result ([`BoundTerm::known_to_fit`]), so binding each member of a
+/// list next to the list itself takes time linear in its length.
 fn within_depth(b: &Binding, bw: &BwCtx) -> bool {
-    bw.settle(bounded::generated(&bw.truncated, b.values()))
+    let room = bounded::term_room(&bw.truncated);
+    let unknown = || b.map.values().filter(|v| !v.known_to_fit(room));
+    let fits = bw.settle(bounded::generated(&bw.truncated, unknown().map(BoundTerm::term)));
+    if fits {
+        unknown().for_each(|v| v.remember_fit(room));
+    }
+    fits
 }
 
 /// Whether a premise reads the fact store outside its join atoms, from each relation's
@@ -12937,6 +12970,44 @@ mod tests {
 
     use super::*;
 
+    #[test]
+    fn a_long_term_is_checked_once_for_all_rows_that_carry_it() {
+        let n = 200;
+        let members: String = (0..n).map(|i| format!(":s{i} ")).collect();
+        let cells = |open: &str| {
+            let head = "@prefix : <urn:> . @prefix list: <http://www.w3.org/2000/10/swap/list#> .";
+            let src = format!("{head} :l :items {open} . :x :own :y .\n{{ :l :items ?l .");
+            [
+                format!("{src} ?l list:member ?m }} => {{ ?m a :Item }} ."),
+                format!("{src} ?m list:in ?l }} => {{ ?m a :Item }} ."),
+                format!("{src} ?l list:iterate (?i ?m) }} => {{ ?m :index ?i }} ."),
+            ]
+        };
+        let nested = format!("( {members}( {members}) )");
+        for list in [format!("( {members})"), nested] {
+            for src in cells(&list) {
+                let before = bounded::DEPTH_STEPS.get();
+                let mut dict = Dict::default();
+                assert!(reason_n3(&mut dict, &src).unwrap().len() >= n, "{src}");
+                let steps = bounded::DEPTH_STEPS.get() - before;
+                assert!(steps < 40 * n, "{steps} steps for {n} members: {src}");
+            }
+        }
+
+        // An answer holds for the allowance it was given under and for larger ones.
+        let run = Truncation::top_level();
+        let deep = BoundTerm::new(Term::List(vec![Term::List(vec![Term::List(Vec::new())])]));
+        assert!(!deep.known_to_fit(bounded::term_room(&run)));
+        deep.remember_fit(3);
+        assert!(deep.known_to_fit(3) && deep.known_to_fit(4) && !deep.known_to_fit(2));
+        // Rows of one fact share it, a short list or a leaf is checked again.
+        let row = SharedFact::new([Term::List(vec![]), deep.term().clone(), deep.term().clone()]);
+        row.column(2).remember_fit(3);
+        assert!(row.column(2).known_to_fit(3) && !row.column(1).known_to_fit(3));
+        row.column(0).remember_fit(3);
+        assert!(!row.column(0).known_to_fit(3) && row.0.slots[0].get().is_none());
+    }
+
     thread_local! {
         // Count full hashes of long leaves, including those inside list and triple keys.
         pub(super) static SHARED_HASHES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
@@ -18004,7 +18075,7 @@ mod tests {
                 "step {step}: the whole contents, as `canonical_new_firings` encodes them"
             );
             assert_eq!(
-                sorted(subst.values().map(|t| format!("{t:?}")).collect()),
+                sorted(subst.iter().map(|(_, t)| format!("{t:?}")).collect()),
                 sorted(reference.values().map(|t| format!("{t:?}")).collect()),
                 "step {step}: the values, as `within_depth` reads them"
             );

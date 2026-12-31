@@ -20,6 +20,11 @@ export async function resolve(specifier, context, next) {
   if (specifier === '@sparq/client') {
     return next(new URL('../../packages/sparq-client/src/index.ts', import.meta.url).href, context);
   }
+  // The same for the site's own alias, `@/` = `src/`. Only for specifiers with an extension,
+  // which is how the `src/data` modules import their JSON.
+  if (/^@\/.*\.[^/.]+$/.test(specifier)) {
+    return next(new URL(`../src/${specifier.slice(2)}`, import.meta.url).href, context);
+  }
   if (specifier.endsWith('.js') && (specifier.startsWith('./') || specifier.startsWith('../'))) {
     try {
       const tsUrl = new URL(specifier.slice(0, -'.js'.length) + '.ts', context.parentURL);
@@ -47,6 +52,11 @@ export async function resolve(specifier, context, next) {
 }
 
 export async function load(url, context, next) {
+  // JSON imported from a `.ts` module: the bundler needs no import attribute, Node does.
+  if (url.endsWith('.json') && context.importAttributes?.type !== 'json') {
+    const source = `export default ${await readFile(fileURLToPath(url), 'utf8')}`;
+    return { format: 'module', source, shortCircuit: true };
+  }
   if (url.endsWith('.ts') && !url.endsWith('.d.ts')) {
     const source = await readFile(fileURLToPath(url), 'utf8');
     const { outputText } = ts.transpileModule(source, {

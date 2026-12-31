@@ -14,6 +14,7 @@ import {
   type TripleRef,
   type ValidationHint,
 } from "./form-description.js";
+import { isWritable } from "./form-render-model.js";
 
 /** A hand-off to the resource already on screen leaves even the shape selection alone. */
 export function formLeaveDecision(dirty: boolean, focus?: TermRef, incomingIri?: string) {
@@ -143,6 +144,99 @@ export function withTerm(value: DraftValue | undefined, term: TermRef): FormValu
     delete next.instance_of;
   }
   return term.value === "" ? { ...next, placeholder: true } : next;
+}
+
+/** What one edit did to the rows of a field. */
+interface RowEdit {
+  field: FormField;
+  subject: string;
+  /** The row in `from` became the one in `to`; without one of them, it is new or gone. */
+  rows: { index: number; from?: FormValue; to?: FormValue }[];
+  /** Annotations that were taken off a value, by value and annotation. */
+  dropped: { value: string; annotation: string }[];
+}
+
+/**
+ * `next` with its last edit made in every field that shows the same values as the edited one:
+ * property shapes can share a path, and a node can be shown as a part in two places. Without
+ * this, the other field would keep the old value until the form is derived again.
+ */
+export function mirrorEdit(previous: FormDescription, next: FormDescription): FormDescription {
+  const edits: RowEdit[] = [];
+  collectEdits(previous, next, edits);
+  return edits.length === 0 ? next : withEdits(next, edits);
+}
+
+/** Relies on an edit leaving every object alone that it does not change. */
+function collectEdits(previous: FormDescription, next: FormDescription, edits: RowEdit[]): void {
+  next.groups.forEach((group, g) => group.fields.forEach((field, f) => {
+    const old = previous.groups[g]?.fields[f];
+    if (!old || old === field || old.path !== field.path) return;
+    const edit: RowEdit = { field, subject: termKey(next.focus), rows: [], dropped: [] };
+    const gone = old.values.filter((value) => !field.values.includes(value));
+    const added = field.values.filter((value) => !old.values.includes(value));
+    if (gone.length === 1 && added.length === 1) {
+      const [from] = gone;
+      const [to] = added;
+      if (sameRow(from, to)) {
+        const value = termKey(to.term);
+        if (from.nested && to.nested) collectEdits(from.nested, to.nested, edits);
+        for (const form of from.annotations ?? []) {
+          const annotation = termKey(form.focus);
+          const same = to.annotations?.find((other) => termKey(other.focus) === annotation);
+          if (same) collectEdits(form, same, edits);
+          else edit.dropped.push({ value, annotation });
+        }
+      } else {
+        edit.rows.push({ index: old.values.indexOf(from), from, to });
+      }
+    } else {
+      for (const from of gone) edit.rows.push({ index: old.values.indexOf(from), from });
+      for (const to of added) edit.rows.push({ index: field.values.indexOf(to), to });
+    }
+    if (edit.rows.length + edit.dropped.length > 0) edits.push(edit);
+  }));
+}
+
+function sameRow(a: FormValue, b: FormValue): boolean {
+  return !a.placeholder === !b.placeholder && termKey(a.term) === termKey(b.term);
+}
+
+function withEdits(form: FormDescription, edits: RowEdit[]): FormDescription {
+  const subject = termKey(form.focus);
+  return mapFields(form, (field) => {
+    const values = edits
+      .filter((edit) => edit.field !== field && edit.subject === subject &&
+        edit.field.path === field.path && isWritable(field))
+      .reduce((rows, edit) => withRows(rows, edit), field.values);
+    return { ...field, values: values.map((value) => mapSubForms(value, (sub) => withEdits(sub, edits))) };
+  });
+}
+
+function withRows(values: FormValue[], edit: RowEdit): FormValue[] {
+  const next = values.map((value) => {
+    const dropped = edit.dropped.filter((drop) => drop.value === termKey(value.term));
+    return dropped.length === 0 ? value : {
+      ...value,
+      annotations: value.annotations?.filter((annotation) =>
+        !dropped.some((drop) => drop.annotation === termKey(annotation.focus))),
+    };
+  });
+  for (const { index, from, to } of edit.rows) {
+    const at = !from ? -1
+      : next[index] && sameRow(next[index], from) ? index
+        : next.findIndex((value) => sameRow(value, from));
+    if (at >= 0) next.splice(at, 1, ...(to ? [withTerm(next[at], to.term)] : []));
+    // Only the term: a sub-form or a class belongs to the shape of the edited field. Two rows
+    // of the edited field can hold the same value, and then two do here: the next edit changes
+    // one of them, and the other must stay.
+    else if (to && !to.placeholder && count(next, to) < count(edit.field.values, to)) next.push({ term: to.term });
+  }
+  return next;
+}
+
+function count(values: FormValue[], row: FormValue): number {
+  return values.filter((value) => sameRow(value, row)).length;
 }
 
 /** The draft without rows that have no value: what the host reviews. */
