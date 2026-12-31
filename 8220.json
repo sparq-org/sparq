@@ -1,15 +1,14 @@
 {
  "pr": 8220,
- "sha": "691c8598734d5bba768a275c50db8f4411eab18f",
+ "sha": "a1be1c88fe4aa8e1cc7bb538a592958d3f21b955",
  "title": "feat(sparq-text): one ranking for keyword search over many collections",
  "message": "",
  "thread": "cmsg_01SxfworQBfyevnJT75QXMSGXmLu8YNWAJzbD4GYDE3kNV",
  "joined": "2026-12-31T02:10:50.747966+00:00",
- "hold_from": "2026-12-31T02:21:06.222890+00:00",
+ "hold_from": "2026-12-31T02:36:13.772614+00:00",
  "reruns": 0,
  "built_with": "",
  "fixes_main": "",
- "note": "waiting for ci-fast to finish",
- "side_check_ok": "",
- "state": "waiting"
+ "note": "",
+ "side_check_ok": ""
 }
