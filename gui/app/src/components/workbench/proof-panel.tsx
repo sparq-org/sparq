@@ -270,10 +270,21 @@ function ProofPanelContent({ target, onClose }: { target: ExplainTarget; onClose
         )}
         {state.kind === "unentailed" && (
           <p className="p-3 text-muted-foreground" data-proof-unentailed>
-            The {inferenceMode.toUpperCase()} regime does not entail this triple over the
-            current store (the store or rules may have changed since the result was produced
-            — or, for N3, its derivation concludes a fresh existential blank node, which
-            cannot be matched across runs). Re-run the query and try again.
+            {inferenceMode === "owl-rl" ? (
+              <>
+                The reasoner has no derivation of this triple. OWL RL keeps none for an ontology
+                with lists, restrictions, keys, property chains or equality, although it entails
+                triples there. Or the store has changed since the result was produced: re-run
+                the query and try again.
+              </>
+            ) : (
+              <>
+                The {inferenceMode.toUpperCase()} regime does not entail this triple over the
+                current store (the store or rules may have changed since the result was produced
+                — or, for N3, its derivation concludes a fresh existential blank node, which
+                cannot be matched across runs). Re-run the query and try again.
+              </>
+            )}
           </p>
         )}
         {state.kind === "proof" && display && (

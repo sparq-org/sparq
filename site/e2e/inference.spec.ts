@@ -102,6 +102,21 @@ ex:Ann ex:owns [ a ex:Cat ] , [ a ex:Cat ] .`,
   }
 });
 
+test("OWL 2 RL reads a list, and says so when it keeps no derivation", async ({ page }) => {
+  await reason(page, "Inverse / symmetric (OWL 2 RL)");
+  await page.getByRole("textbox", { name: "Ontology and facts (Turtle)" }).fill(
+    `@prefix owl: <http://www.w3.org/2002/07/owl#> .
+@prefix ex: <http://ex/> .
+ex:Mother owl:intersectionOf ( ex:Woman ex:Parent ) .
+ex:ada a ex:Woman , ex:Parent .`,
+  );
+  await page.getByRole("button", { name: "Reason", exact: true }).click();
+  const mother = page.getByRole("listitem").filter({ hasText: "ex:ada rdf:type ex:Mother" });
+  await expect(mother).toBeVisible();
+  await mother.getByRole("button", { name: "why?", exact: true }).click();
+  await expect(page.getByText(/^This triple is entailed, but the reasoner keeps no/)).toBeVisible();
+});
+
 test.describe("while the engine still loads", () => {
   // The service worker would fetch the engine out of reach of the test.
   test.use({ serviceWorkers: "block" });

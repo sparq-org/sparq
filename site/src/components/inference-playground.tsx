@@ -518,7 +518,9 @@ function ProofView({
         </p>
       ) : proof.tree === null ? (
         <p className="text-xs text-muted-foreground">
-          The reasoner gives no derivation for this triple.
+          This triple is entailed, but the reasoner keeps no derivations for this ontology. It
+          does so for RDFS, and for OWL 2 RL without lists, restrictions, keys, property chains
+          and equality.
         </p>
       ) : (
         <ProofTreeView tree={proof.tree} />

@@ -29,7 +29,7 @@ export interface WasmReasoner {
   reasonN3New(n3: string): string;
   /**
    * One derivation of the triple `(s, p, o)` under `profile` as a proof-tree JSON document,
-   * or the JSON literal `null` if the triple is not entailed. `s`/`p`/`o` are N-Triples term
+   * or the JSON literal `null` if the reasoner has none. `s`/`p`/`o` are N-Triples term
    * strings. Present only when the bundle is built with the `explain` feature (the site's
    * default — see scripts/sync-wasm.mjs).
    */
@@ -131,7 +131,7 @@ export interface ProofNode {
 /**
  * [OPUS-4.8] sq-0po6 — a `why()` derivation: a flat, premises-before-conclusion DAG whose
  * `root` node (always the last) is the explained triple. The JSON shape `Reasoner.why`
- * returns (or `null` when the triple is not entailed).
+ * returns (or `null` when the reasoner has no derivation).
  */
 export interface ProofTree {
   root: number;
