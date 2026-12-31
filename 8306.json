@@ -1,15 +1,14 @@
 {
  "pr": 8306,
- "sha": "85aea80d512ecdec34fdcc8f7378d52f7680b24e",
+ "sha": "08af4011c75ae7c88e521c9c99cbe52aac92705a",
  "title": "fix(ci): repository checks that missed faults or judged wrongly",
  "message": "",
  "thread": "cmsg_01SxfworQBfyevnJT75QXMSGXpCq5KKW83HUzEep3BL37S",
  "joined": "2026-12-31T03:33:21.140727+00:00",
- "hold_from": "2026-12-31T03:33:21.140727+00:00",
+ "hold_from": "2026-12-31T03:36:32.037686+00:00",
  "reruns": 0,
  "built_with": "",
  "fixes_main": "",
- "note": "waiting for ci-fast to finish",
- "side_check_ok": "",
- "state": "waiting"
+ "note": "",
+ "side_check_ok": ""
 }
