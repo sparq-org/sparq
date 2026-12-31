@@ -5,11 +5,19 @@
  "message": "",
  "thread": "cmsg_01SxfworQBfyevnJT75QXMSGXpCq5KKW83HUzEep3BL37S",
  "joined": "2026-12-31T03:33:21.140727+00:00",
- "hold_from": "2026-12-31T14:06:20.424447+00:00",
- "reruns": 0,
+ "hold_from": "2026-12-31T16:38:46.210786+00:00",
+ "reruns": 1,
  "built_with": "",
  "fixes_main": "",
- "note": "waiting for ci-fast to finish",
+ "note": "main changed scripts/check-config-documented.py scripts/preflight.py scripts/tests/test_check_feature_test_execution.py scripts/tests/test_check_pipefail.py scripts/tests/test_gates.py scripts/tests/test_preflight.py scripts/tests/test_raw_commitment_signers.py scripts/tests/test_skill_frontmatter.py since the green run, so ci-fast and docs-quality were started again.",
  "side_check_ok": "",
- "state": "waiting"
+ "state": "waiting",
+ "requested": [
+  52894913207,
+  1
+ ],
+ "requested_docs": [
+  52894913187,
+  1
+ ]
 }
