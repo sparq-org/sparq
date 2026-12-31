@@ -39,13 +39,21 @@ fn iri(s: &str) -> Term {
 
 /// Evaluate the node expression bound to `ex:<decl_pred>` on `ex:Decl` over `data`.
 fn eval(data: &Graph, shapes: &Graph, decl_pred: &str, focus: &Term) -> Vec<Term> {
+    try_eval(data, shapes, decl_pred, focus)
+        .unwrap_or_else(|| panic!("ex:{decl_pred} must be a supported node expression"))
+}
+
+fn fails(data: &Graph, shapes: &Graph, decl_pred: &str, focus: &Term) -> bool {
+    try_eval(data, shapes, decl_pred, focus).is_none()
+}
+
+fn try_eval(data: &Graph, shapes: &Graph, decl_pred: &str, focus: &Term) -> Option<Vec<Term>> {
     let view = GraphView::new(shapes);
     let decl = iri("Decl");
     let e = view
         .object(&decl, &format!("http://example.org/{decl_pred}"))
         .unwrap_or_else(|| panic!("node-expr bnode ex:{decl_pred} present"));
     eval_node_expression(data, shapes, &e, focus)
-        .unwrap_or_else(|| panic!("ex:{decl_pred} must be a supported node expression"))
 }
 
 /// The lexical values of a result set, sorted (set-equality with dups collapsed
@@ -100,8 +108,8 @@ fn sum_integer_decimal_and_empty() {
         one_dt(&eval(&data, &shapes, "withDec", &f)),
         format!("{XSD}decimal")
     );
-    // Non-numeric members ignored: 4 + 6 = 10.
-    assert_eq!(lexes(&eval(&data, &shapes, "withText", &f)), vec!["10"]);
+    // One member that is no number makes the sum an error, as in SPARQL.
+    assert!(fails(&data, &shapes, "withText", &f));
     // Empty input sums to integer 0.
     assert_eq!(lexes(&eval(&data, &shapes, "empty", &f)), vec!["0"]);
 }
@@ -134,7 +142,9 @@ fn sum_keeps_exact_digits_and_promotes_numeric_types() {
           ex:mixed [ shnex:sum ( 9007199254740992 1.0 ) ] ;
           ex:double [ shnex:sum ( 1.0 "2"^^xsd:double ) ] ;
           ex:float [ shnex:sum ( 1 "2"^^xsd:float ) ] ;
-          ex:invalid [ shnex:sum ( "1.5"^^xsd:integer "128"^^xsd:byte " 2"^^xsd:decimal 7 ) ] ;
+          ex:invalidInteger [ shnex:sum ( "1.5"^^xsd:integer 7 ) ] ;
+          ex:invalidByte [ shnex:sum ( "128"^^xsd:byte 7 ) ] ;
+          ex:invalidDecimal [ shnex:sum ( " 2"^^xsd:decimal 7 ) ] ;
           ex:capacity [ shnex:sum ( 340282366920938463463374607431768211456000 1 ) ] .
     "#);
     for (name, value, datatype) in [
@@ -144,13 +154,19 @@ fn sum_keeps_exact_digits_and_promotes_numeric_types() {
         ("mixed", "9007199254740993.0", "decimal"),
         ("double", "3.0E0", "double"),
         ("float", "3.0E0", "float"),
-        ("invalid", "7", "integer"),
     ] {
         let actual = eval(&data, &shapes, name, &iri("a"));
         assert_eq!(lexes(&actual), [value], "{name}");
         assert_eq!(one_dt(&actual), format!("{XSD}{datatype}"), "{name}");
     }
-    assert!(eval(&data, &shapes, "capacity", &iri("a")).is_empty());
+    for name in [
+        "invalidInteger",
+        "invalidByte",
+        "invalidDecimal",
+        "capacity",
+    ] {
+        assert!(fails(&data, &shapes, name, &iri("a")), "{name}");
+    }
 }
 
 #[test]
@@ -813,4 +829,26 @@ fn custom_sparql_function_arity_mismatch_is_none() {
         eval_node_expression(&data, &shapes, &e, &iri("a")).is_none(),
         "arity mismatch must not parse as a function expression"
     );
+}
+
+/// The expression node can have other statements, such as a comment, in any order.
+#[test]
+fn custom_sparql_function_ignores_annotations() {
+    let shapes = |call: &str| {
+        g(&format!(
+            r#"ex:Decl ex:dbl [ {call} ] .
+            ex:double a sh:SPARQLFunction ;
+              sh:parameter [ sh:path ex:arg ] ;
+              sh:select "SELECT ((?arg * 2) AS ?result) WHERE {{ }}" ."#
+        ))
+    };
+    for annotation in ["sh:description", "shnex:note", "rdfs:comment"] {
+        for call in [
+            format!("{annotation} 'twice' ; ex:double (21)"),
+            format!("ex:double (21) ; {annotation} 'twice'"),
+        ] {
+            let result = eval(&g(""), &shapes(&call), "dbl", &iri("a"));
+            assert_eq!(lexes(&result), ["42"], "{call}");
+        }
+    }
 }

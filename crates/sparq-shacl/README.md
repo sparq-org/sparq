@@ -86,8 +86,8 @@ Run `cargo run -p sparq-shacl --example validate -- data.ttl shapes.ttl [--turtl
 - **Full path + target support** — all SHACL path forms (sequence / alternative /
   inverse / `zeroOrMore`·`oneOrMore`·`zeroOrOne`), `sh:targetNode`/`Class`/
   `SubjectsOf`/`ObjectsOf` + implicit class targets, the SHACL-1.2 targets
-  `sh:targetWhere`/`sh:shape`/`sh:ShapeClass` + SPARQL-valued targets & value nodes
-  (`sh:select`/`sh:sparqlExpr`, sq-rnkdh), plus `sh:severity`/`sh:message`/`sh:deactivated`.
+  `sh:targetWhere`/`sh:shape`/`sh:ShapeClass` + targets & value nodes computed by
+  `sh:select`/`sh:sparqlExpr` or, with `shacl-af`, any node expression (sq-rnkdh), plus `sh:severity`/`sh:message`/`sh:deactivated`.
 - **SHACL Compact Syntax parser (opt-in `scs`, deprecated: use [`sparq-shaclc`](../sparq-shaclc/README.md))** — `parse_scs(text, base)` / `parse_scs_to_graph(text, base)` turn a
   [W3C SHACL Compact Syntax](https://w3c.github.io/shacl/shacl-compact-syntax/) document into shapes triples `validate` consumes;
   round-trips **32/32** vendored W3C fixtures graph-isomorphically; zero new deps. Off ⇒ none compiles.
