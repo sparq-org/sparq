@@ -1,5 +1,6 @@
 [[benchmark]]
 id          = "rsp-throughput"
+crates      = ["sparq-rsp"]
 name        = "sparq-rsp continuous-query throughput"
 category    = "query"
 measures    = "triples/s + windows/s pushing synthetic sensor readings through a registered continuous query, per EvalMode"

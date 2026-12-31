@@ -1,0 +1,2 @@
+[crate_exemptions]
+sparq-lws-blob-key = "Checks a short key; part of every operation that the suite sparq-lws-blob-fs times"

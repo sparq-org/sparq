@@ -6,6 +6,7 @@
 # for a research spike); every figure it prints is runtime-only / NON-CANONICAL (RESULTS.md).
 [[benchmark]]
 id          = "pkg-dogfood"
+crates      = ["sparq-kb"]
 name        = "PKG-query token A/B (introspect → ground → ask vs doc-read)"
 category    = "inference"
 measures    = "whether answering a project-knowledge lookup via the pkg-query skill costs fewer cache-discounted effective input tokens than reading the source document(s), at no loss of answer quality (blind paired grade). Real-transcript 3-arm A/B (N=30). NOT a perf/throughput claim — the token figures are runtime-only / NON-CANONICAL"

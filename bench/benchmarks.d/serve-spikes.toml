@@ -1,5 +1,6 @@
 [[benchmark]]
 id          = "serve-spikes"
+crates      = ["sparq-serve"]
 name        = "Concurrent-serving research spikes"
 category    = "serve"
 measures    = "HTTP throughput/latency closed+open loop (loadgen); result-cache hit ceiling (cache_spike); point-BGP->JSON ceiling (point_spike); snapshot cost + RSS/generation (snapshot_spike); update-stream latency+RSS stability (update_stream_spike); TTFC streaming (stream_spike); group-commit writer throughput + reader p50/p99 (writer_spike); single-writer write-throughput on the PSS update set + reference targets + optional QLever-parity gate (pss_update_throughput, sq-b4lo/gh-52)"

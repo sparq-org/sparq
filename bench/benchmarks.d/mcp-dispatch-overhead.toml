@@ -6,6 +6,7 @@
 # NON-CANONICAL (this dev box) and are NOT baked into docs/gates.
 [[benchmark]]
 id          = "mcp-dispatch-overhead"
+crates      = ["sparq-mcp"]
 name        = "sparq-mcp MCP round-trip dispatch overhead"
 category    = "query"
 measures    = "per-call µs for initialize/tools-list/query/stats round-trips (advisory, box-sensitive); deterministic structural counts"

@@ -5,6 +5,7 @@
 # primitives the crate exists for.
 [[benchmark]]
 id          = "serve-core-bench"
+crates      = ["sparq-serve"]
 name        = "sparq-serve generation-ring + scheduler primitives"
 category    = "serve"
 measures    = "lock-free current() reader-pin latency (ns/op), publish() snapshot-swap + epoch-bump latency (ns/op), two-lane Scheduler::run cheap/heavy round-trip (ns/op), and a concurrent arm reporting aggregate reader pins/s while a writer publishes (readers-never-block invariant)"

@@ -1,5 +1,6 @@
 [[benchmark]]
 id          = "owl-sameas"
+crates      = ["sparq-reason"]
 name        = "OWL sameAs equality micro-suite — equality-reasoning closure correctness"
 category    = "inference"
 measures    = "per tier N (default N=8+N=32 per-commit; N=256 EC2/nightly): OWL-RL closure time (sameas_size<N>_closure_s), a class-membership query over the closure (sameas_size<N>_query_us), and the materialized closure triple-count (sameas_size<N>_closure_triples). run.sh carries a SELF-ASSERTING closure-size gate: closure_triples (= K·N·(N+M), K=4 classes, M=3 data triples) AND query rows (= K·N) are asserted vs expected.tsv (deterministic) so a sparq-reason owl:sameAs regression fails LOUDLY. This is the EQUALITY analogue of deep-taxonomy: it gates the union-find sameAs rewriting + expand-back path that no other reasoning suite touches (LUBM is subClassOf/restriction/Transitive/inverseOf; deep-taxonomy is N3 subclass transitivity)"

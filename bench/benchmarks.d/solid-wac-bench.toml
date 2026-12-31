@@ -1,5 +1,6 @@
 [[benchmark]]
 id          = "solid-wac-bench"
+crates      = ["sparq-solid"]
 name        = "sparq-solid WAC/ACP auth-view materialization"
 category    = "inference"
 measures    = "auth-view materialization + re-materialization-after-ACL-change time; per-query cost (zero-copy dataset-view vs FROM-NAMED rewrite vs direct); session graph-set cold vs cached"

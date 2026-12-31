@@ -1,0 +1,14 @@
+[[benchmark]]
+id          = "sparql-features"
+crates      = ["sparq-engine", "sparq-core"]
+name        = "SPARQL constructs without an operator query: named graphs, functions, triple terms, updates"
+category    = "query"
+measures    = "min-of-3 latency (us) of one query or update per construct that bench/operators does not use; HARD row check against expected-rows.tsv, which a test also checks with Oxigraph"
+invoke      = "cargo build --release -p sparq-cli -p sparq-bench && ./target/release/sparq-bench dump-quads 2000 /tmp/features.nq && for d in queries updates; do ./target/release/sparq-cli bench /tmp/features.nq nquads bench/sparql-features/$d 3; done"
+source      = "bench/sparql-features/{queries/*.rq,updates/*.ru,expected-rows.tsv}; crates/sparq-bench/src/dataset.rs; crates/sparq-bench/tests/sparql_features.rs; scripts/ci-bench.sh"
+dataset     = "sparq-bench dump-quads: the synthetic social graph with dates, language tags, ten named graphs and triple terms, 2,000 people"
+quiet_box_sensitive = true  # the row check is not
+pinning     = "the scale and the generator's seed; expected-rows.tsv holds for them alone"
+records_to  = "stdout (TSV); CI emits sparql_<name>_us through scripts/ci-bench.sh (trend only)"
+featured    = false
+status      = "ok"

@@ -1,0 +1,14 @@
+[[benchmark]]
+id          = "sparq-whir"
+crates      = ["sparq-whir"]
+name        = "WHIR proofs of a circuit: prove, verify and size"
+category    = "zk"
+measures    = "median-of-5 milliseconds to prove and to verify, time per verification phase, and proof bytes, for a chain of squarings; every proof must verify"
+invoke      = "cargo run -p sparq-whir --release --example bench -- 65536   # or a circuit file, see the example's header"
+source      = "crates/sparq-whir/examples/bench.rs"
+dataset     = "a chain of N squarings, generated in-process"
+quiet_box_sensitive = true
+pinning     = "pin N and the parameters that the first lines print; REPS sets the repetitions"
+records_to  = "stdout"
+featured    = false
+status      = "ok"

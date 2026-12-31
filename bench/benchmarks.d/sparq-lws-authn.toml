@@ -1,0 +1,2 @@
+[crate_exemptions]
+sparq-lws-authn = "The interface and shared helpers of the authentication suites"

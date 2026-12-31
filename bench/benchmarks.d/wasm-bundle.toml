@@ -9,6 +9,7 @@
 # the wasm crate so the drift-scanner + CATALOG see it.
 [[benchmark]]
 id          = "wasm-bundle"
+crates      = ["sparq-wasm"]
 name        = "sparq-wasm browser bundle size (deterministic byte count)"
 category    = "compression"
 measures    = "release wasm32-unknown-unknown bundle size in bytes (deterministic) — the 'zero wasm bundle impact' gate: any opt-in feature that leaks into the browser build shows up here per commit"

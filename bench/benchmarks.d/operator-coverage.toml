@@ -1,6 +1,7 @@
 # sq-ca4 — one query per SPARQL operator family; trend-only latency coverage.
 [[benchmark]]
 id          = "operator-coverage"
+crates      = ["sparq-engine", "sparq-core"]
 name        = "SPARQL operator-coverage latency suite"
 category    = "query"
 measures    = "per-operator min-of-iters latency (us) across count/materialize/json for one query per operator family (BGP/star/chain/triangle, UNION, OPTIONAL/!bound, MINUS, FILTER {numeric,string,IN,EXISTS}, BIND, VALUES, aggregates+GROUP BY+HAVING, DISTINCT, ORDER BY+LIMIT/OFFSET, property paths {+,*,?,seq,alt,inverse,negated-set}, subquery, ASK/CONSTRUCT/DESCRIBE); each query returns a small stable non-empty result"

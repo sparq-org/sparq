@@ -8,6 +8,7 @@ requests about different suites never touch the same file. The guide to running 
 ```sh
 python3 scripts/lib/bench_registry.py list        # every suite, by category
 python3 scripts/lib/bench_registry.py invoke sp2b # the command of one suite
+python3 scripts/lib/bench_registry.py coverage    # every crate, and what measures it
 ```
 
 ## The files
@@ -15,7 +16,7 @@ python3 scripts/lib/bench_registry.py invoke sp2b # the command of one suite
 - `<suite>.toml` holds one `[[benchmark]]` entry with `id = "<suite>"`.
 - A small family that shares its source is one file named after the common start of the ids:
   `cli.toml` holds `cli-ingest`, `cli-scaling` and the others.
-- A published crate without a live suite needs a reason. It goes in a file of its own,
+- A crate without a live suite needs a reason. It goes in a file of its own,
   `<crate>.toml`, or beside the suite that has the crate's name:
 
   ```toml
@@ -29,12 +30,16 @@ not commit an assembled copy: it would bring the merge conflicts back.
 
 Check an `invoke` command against the script it calls before you change it.
 
+SPARQL constructs have a check of their own: `crates/sparq-bench/tests/sparql_features.rs`
+fails when the parser knows a construct that no query of `bench/operators/`,
+`bench/builtins/` or `bench/sparql-features/` uses.
+
 ## The fields
 
 | field | meaning |
 |---|---|
 | `id` | stable name |
-| `crates` | the workspace packages that this suite measures |
+| `crates` | the workspace packages that this suite measures, not those that only run it |
 | `name` | title for people |
 | `category` | `parse`, `ingest`, `query`, `serve`, `inference`, `zk`, `compression`, `scaling`, `conformance` or `storage` |
 | `measures` | what, and in which units |

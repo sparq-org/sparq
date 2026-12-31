@@ -1,5 +1,6 @@
 [[benchmark]]
 id          = "sparql-conformance"
+crates      = ["sparq-conformance", "sparq-engine"]
 name        = "W3C SPARQL 1.0/1.1/1.2 + syntax conformance scoreboard"
 category    = "conformance"
 measures    = "per-suite pass/fail/skip pass-rate; --strict exits 1 on any FAIL (ratchet)"

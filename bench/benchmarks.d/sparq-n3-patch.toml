@@ -1,0 +1,14 @@
+[[benchmark]]
+id          = "sparq-n3-patch"
+crates      = ["sparq-n3-patch"]
+name        = "N3 Patch: parse and resolve"
+category    = "serve"
+measures    = "min-of-5 microseconds to parse a patch with two conditions, to build the graph's index, and to resolve the patch against it; the deletes and inserts are checked"
+invoke      = "cargo run -p sparq-n3-patch --release --example bench_n3_patch -- 100000"
+source      = "crates/sparq-n3-patch/examples/bench_n3_patch.rs"
+dataset     = "two triples per person, generated in-process; args = [people=100000]"
+quiet_box_sensitive = true
+pinning     = "generator deterministic; pin the number of people"
+records_to  = "stdout (metric_us lines); not a committed regression number"
+featured    = false
+status      = "ok"

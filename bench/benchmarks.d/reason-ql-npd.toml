@@ -1,6 +1,7 @@
 # sq-hmd7l.9 — QL rewriting vs Ontop on NPD + Requiem suites
 [[benchmark]]
 id          = "reason-ql-npd"
+crates      = ["sparq-reason-ql"]
 name        = "OWL 2 QL rewriting comparison vs Ontop (NPD + Requiem suites)"
 category    = "inference"
 measures    = "PerfectRef rewrite wall time + output UCQ size (minimised disjunct count) per query on the NPD benchmark ontology/queries and the Requiem test-suite ontologies (datalog queries translated to SPARQL at gather time) vs Ontop. Regime LABELLED per column: sparq rewrite columns are rewriter-phase; the Ontop CLI column is end-to-end only (its rewriter is not CLI-isolable) and compares only against sparq's e2e column over the same materialized data. UCQ-equivalence (raw-vs-minimised result-set agreement) enforced before any timing row"

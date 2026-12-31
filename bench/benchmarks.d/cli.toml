@@ -1,5 +1,6 @@
 [[benchmark]]
 id          = "cli-bench-suite"
+crates      = ["sparq-engine", "sparq-core", "sparq-cli"]
 name        = "CLI query-suite runner (count/materialize/json)"
 category    = "query"
 measures    = "per-query rows + min-of-iters latency (microseconds); TSV name<TAB>rows<TAB>micros"
@@ -13,6 +14,7 @@ status      = "ok"
 
 [[benchmark]]
 id          = "cli-bench-mmap"
+crates      = ["sparq-engine", "sparq-core", "sparq-cli"]
 name        = "Out-of-core (mmap) query-suite runner"
 category    = "query"
 measures    = "open time, committed heap, per-query min-of-iters latency over a memory-mapped on-disk index"
@@ -26,6 +28,7 @@ status      = "ok"
 
 [[benchmark]]
 id          = "cli-ingest"
+crates      = ["sparq-core", "sparq-cli"]
 name        = "Ingestion throughput probe (parse|intern|full)"
 category    = "ingest"
 measures    = "M triples/s for decompress+parse (parse), +dict intern (intern), +6-permutation build (full); extrapolation to full Wikidata truthy (~8B)"
@@ -39,6 +42,7 @@ status      = "ok"
 
 [[benchmark]]
 id          = "cli-save-build"
+crates      = ["sparq-core", "sparq-cli"]
 name        = "Index persist (save) + external-memory build"
 category    = "ingest"
 measures    = "build/persist wall-clock; external-memory build bounds peak RSS for >RAM datasets (dict-spill optional)"
@@ -52,6 +56,7 @@ status      = "ok"
 
 [[benchmark]]
 id          = "cli-bench-remap"
+crates      = ["sparq-core"]
 name        = "Dict-remap gather micro-benchmark (per-ISA prefetch)"
 category    = "ingest"
 measures    = "M triples/s for the latency-bound dictionary-id remap gather; prefetch on vs off delta"
@@ -65,6 +70,7 @@ status      = "ok"
 
 [[benchmark]]
 id          = "cli-probe-compress"
+crates      = ["sparq-core"]
 name        = "Permutation-index compression probe (measure-first)"
 category    = "compression"
 measures    = "B/triple: raw vs lexicographic-delta+LEB128-varint vs gzip; +block-directory random-access overhead; decode-cost M/s"
@@ -78,6 +84,7 @@ status      = "ok"
 
 [[benchmark]]
 id          = "cli-compare-compress"
+crates      = ["sparq-engine", "sparq-core"]
 name        = "Raw vs block-compressed index footprint + query latency"
 category    = "compression"
 measures    = "in-RAM index footprint raw vs compressed (MB, B/triple, % of raw), encode time; optional query latency raw vs compressed"
@@ -91,6 +98,7 @@ status      = "ok"
 
 [[benchmark]]
 id          = "cli-scaling"
+crates      = ["sparq-engine", "sparq-core"]
 name        = "Per-subsystem parallel scaling sweep"
 category    = "scaling"
 measures    = "best ms, speedup, parallel efficiency (speedup / thread-ratio) per subsystem (load + each query) across a thread-count sweep"

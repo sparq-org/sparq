@@ -6,6 +6,7 @@
 # µs are advisory + box-sensitive + NON-CANONICAL (never baked into docs/gates).
 [[benchmark]]
 id          = "forms-derive-overhead"
+crates      = ["sparq-forms"]
 name        = "sparq-forms shape-to-FormDescription derivation overhead"
 category    = "query"
 measures    = "per-derivation µs for a grouped/enum/nested person form (advisory, box-sensitive); deterministic structural counts"

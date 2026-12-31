@@ -1,5 +1,6 @@
 [[benchmark]]
 id          = "qlever-synthetic-10m"
+crates      = ["sparq-engine", "sparq-core"]
 name        = "sparq vs QLever — 10M synthetic"
 category    = "query"
 measures    = "min-of-N cold compute (QLever query-time-ms vs sparq count us) on 10M synthetic; endtoend + compute passes"
@@ -13,6 +14,7 @@ status      = "ok"
 
 [[benchmark]]
 id          = "qlever-synthetic-100m"
+crates      = ["sparq-engine", "sparq-core"]
 name        = "sparq vs QLever — 100M synthetic (in-mem + mmap)"
 category    = "query"
 measures    = "compute latency in-memory and via bench-mmap; external-build wall + peak RAM + on-disk index size; vs stored QLever baselines"

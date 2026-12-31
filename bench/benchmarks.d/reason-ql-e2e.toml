@@ -1,5 +1,6 @@
 [[benchmark]]
 id          = "reason-ql-e2e"
+crates      = ["sparq-reason-ql"]
 name        = "OWL 2 QL end-to-end query answering — sparq vs Ontop"
 category    = "inference"
 measures    = "per case: complete answer count, sparq rewriter-phase milliseconds, sparq rewrite+execute end-to-end milliseconds, and optional gathered Ontop end-to-end milliseconds; no timing row is emitted until answer counts match expected.tsv"

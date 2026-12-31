@@ -8,6 +8,7 @@
 # `source = … crates/<crate>/`); without it sparq-zk-compose false-flagged bench-missing.
 [[benchmark]]
 id          = "zk-compose-gates"
+crates      = ["sparq-zk-compose"]
 name        = "zk/compose circuit gate counts (bb gates)"
 category    = "zk"
 measures    = "ultra_honk circuit_size (gate count) per circuit-family member; ground-truth per noir-optimisation skill"
@@ -21,6 +22,7 @@ status      = "ok"
 
 [[benchmark]]
 id          = "zk-compose-prove-verify"
+crates      = ["sparq-zk-compose"]
 name        = "zk/compose prove + verify wall-clock"
 category    = "zk"
 measures    = "prove (incl --write_vk) + verify seconds, proof bytes, vk bytes for one circuit member"

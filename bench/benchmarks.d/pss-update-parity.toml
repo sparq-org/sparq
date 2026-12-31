@@ -4,6 +4,7 @@
 # acceptance bar). Differential: fires the SAME updates at both live endpoints on one box.
 [[benchmark]]
 id          = "pss-update-parity"
+crates      = ["sparq-server"]
 name        = "sparq vs QLever — PSS write-path parity (single-writer acceptance bar)"
 category    = "serve"
 measures    = "per-update HTTP commit latency p50/p99/max + sustained writes/s for sparq vs QLever over the SAME PSS LDP-CRUD update set; parity gate exits 1 iff sparq p99 > QLever p99 × tolerance (default 1.0 = parity-or-better, the gh-52 binding criterion)"

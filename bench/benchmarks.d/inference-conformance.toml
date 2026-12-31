@@ -1,5 +1,6 @@
 [[benchmark]]
 id          = "inference-conformance"
+crates      = ["sparq-conformance", "sparq-reason"]
 name        = "RDF-MT / OWL2-RL / N3 / SPARQL-entailment conformance"
 category    = "conformance"
 measures    = "four-bucket pass/fail scoreboard against the reasoning suites; --strict ratchet"

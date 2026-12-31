@@ -1,0 +1,3 @@
+# FROM: the default graph is the merge of two graphs
+PREFIX ex: <http://ex/>
+SELECT ?s ?o FROM ex:g1 FROM ex:g2 WHERE { ?s ex:follows ?o }

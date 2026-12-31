@@ -1,0 +1,14 @@
+[[benchmark]]
+id          = "sparq-vc"
+crates      = ["sparq-vc"]
+name        = "Data Integrity proofs: sign and verify a graph"
+category    = "zk"
+measures    = "min-of-5 microseconds to sign and to verify one graph with Ed25519 (eddsa-rdfc-2022) and ML-DSA-44 (mldsa44-rdfc-2024), by number of triples; includes the RDFC-1.0 canonicalization; a changed graph must be refused"
+invoke      = "cargo run -p sparq-vc --release --example bench_vc -- 10 1000 10000"
+source      = "crates/sparq-vc/examples/bench_vc.rs"
+dataset     = "people with names and friends, one third blank nodes, generated in-process"
+quiet_box_sensitive = true
+pinning     = "generator and keys fixed; pin the numbers of triples"
+records_to  = "stdout (metric_us lines); not a committed regression number"
+featured    = false
+status      = "ok"

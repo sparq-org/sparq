@@ -1,5 +1,6 @@
 [[benchmark]]
 id = "zk-query-assurance"
+crates = ["sparq-zk-query"]
 name = "Query circuit assurance"
 category = "zk"
 measures = "bounded answer agreement, wiring and assertion controls"

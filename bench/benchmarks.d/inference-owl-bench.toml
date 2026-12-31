@@ -1,5 +1,6 @@
 [[benchmark]]
 id          = "inference-owl-bench"
+crates      = ["sparq-reason"]
 name        = "RDFS / OWL-RL materialization throughput"
 category    = "inference"
 measures    = "min-of-3 closure seconds (CLI 'in Xs' timer): rdfs-instances, owl-route-rdfs, owl-transitive, owl-restrictions; <5% regression budget gate"

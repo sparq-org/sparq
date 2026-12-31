@@ -5,6 +5,7 @@
 # perf of RIF-translated rules is the materialization axis (sq-hmd7l.7).
 [[benchmark]]
 id          = "rif-conformance"
+crates      = ["sparq-reason"]
 name        = "RIF conformance — W3C RIF suite pass-rate runner (NOT-COMPARABLE verdict)"
 category    = "conformance"
 measures    = "W3C RIF test-suite pass-rate with per-dialect breakdown (pass/fail/skip counts + the named skip taxonomy — the denominator's honesty; NOT a throughput measure); backs the 'only maintained open-source RIF consumer' claim; failures listed one by one, never rounded up. --smoke HARD self-asserts EXACT per-case verdicts (pinned SKIPs included) vs bench/rif/expected.tsv on the vendored sparq-AUTHORED subset (exit 1 on drift)"

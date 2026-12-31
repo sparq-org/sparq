@@ -1,6 +1,7 @@
 # sq-hmd7l.23 — KGE link-prediction quality comparison vs PyKEEN published numbers
 [[benchmark]]
 id          = "kge-quality-comparison"
+crates      = ["sparq-vectors"]
 name        = "KGE link-prediction quality comparison — sparq vs PyKEEN published reference numbers (FB15k-237 / WN18RR)"
 category    = "query"
 measures    = "filtered link-prediction MRR / Hits@1 / Hits@3 / Hits@10 at MATCHED model (DistMult / ComplEx) vs PyKEEN published reference numbers from two pinned sources: (A) RotatE paper Table 5 (Sun et al., ICLR 2019) and (B) PyKEEN re-evaluation (Ali et al., IEEE TPAMI 2021). Phase 1 (this bead): published-numbers column only, emitted from bench/kge/published-numbers.tsv (no PyKEEN install required). Phase 2 (sq-hmd7l.37): same-box PyKEEN run + real-dataset sparq-kge run at matched budget."

@@ -1,0 +1,4 @@
+# MIN, MAX and DISTINCT aggregates, grouped by an expression
+PREFIX ex: <http://ex/>
+SELECT ?decade (MIN(?age) AS ?low) (MAX(?age) AS ?high) (COUNT(DISTINCT ?city) AS ?cities) (SUM(DISTINCT ?age) AS ?sum)
+WHERE { ?s ex:age ?age ; ex:city ?city } GROUP BY (FLOOR(?age / 10) AS ?decade)

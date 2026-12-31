@@ -1,0 +1,14 @@
+[[benchmark]]
+id          = "metamorph-throughput"
+crates      = ["sparq-metamorph"]
+name        = "Metamorphic query tests: generate and check"
+category    = "query"
+measures    = "Criterion time per case for generating a case and checking it with ternary-logic partitioning and NoREC; every case must get two verdicts"
+invoke      = "cargo bench -p sparq-metamorph --bench metamorph_throughput"
+source      = "crates/sparq-metamorph/benches/metamorph_throughput.rs"
+dataset     = "16 generated cases, seeds 0 to 15"
+quiet_box_sensitive = true
+pinning     = "seeds fixed in the source"
+records_to  = "target/criterion/; compare only with earlier runs of the same bench"
+featured    = false
+status      = "ok"

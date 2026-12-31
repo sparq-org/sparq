@@ -1,6 +1,7 @@
 # sq-13i — WatDiv (Waterloo SPARQL Diversity) at CI scale; query-SHAPE diversity suite.
 [[benchmark]]
 id          = "watdiv"
+crates      = ["sparq-engine", "sparq-core"]
 name        = "WatDiv (Waterloo SPARQL Diversity Benchmark) — query-shape diversity"
 category    = "query"
 measures    = "per-query min-of-iters latency (us) across count/materialize/json for the 16 per-commit Basic-Testing queries grouped by join topology — Linear (L1-L5), Star (S1-S7), Snowflake (F2/F3/F5), Complex (C3); stresses join STRUCTURE across a deliberately wide structurality range. Per-commit subset also carries a HARD expected-rows correctness diff (count mode) on the fixed corpus"

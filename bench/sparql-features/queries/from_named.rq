@@ -1,0 +1,3 @@
+# FROM NAMED: GRAPH sees two graphs
+PREFIX ex: <http://ex/>
+SELECT ?g ?s ?o FROM NAMED ex:g1 FROM NAMED ex:g2 WHERE { GRAPH ?g { ?s ex:follows ?o } }

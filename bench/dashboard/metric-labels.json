@@ -2873,6 +2873,230 @@
       "mode": "materialize",
       "unit": "µs"
     },
+    "sparql_add": {
+      "label": "SPARQL feature — ADD",
+      "suite": "SPARQL features",
+      "dataset": "synthetic social graph with named graphs, 2,000 entities",
+      "query": "ADD",
+      "unit": "µs"
+    },
+    "sparql_aggregates": {
+      "label": "SPARQL feature — MIN, MAX and DISTINCT aggregates, grouped by an expression",
+      "suite": "SPARQL features",
+      "dataset": "synthetic social graph with named graphs, 2,000 entities",
+      "query": "MIN, MAX and DISTINCT aggregates, grouped by an expression",
+      "unit": "µs"
+    },
+    "sparql_arithmetic": {
+      "label": "SPARQL feature — The operators and numeric functions",
+      "suite": "SPARQL features",
+      "dataset": "synthetic social graph with named graphs, 2,000 entities",
+      "query": "The operators and numeric functions",
+      "unit": "µs"
+    },
+    "sparql_casts": {
+      "label": "SPARQL feature — XSD casts",
+      "suite": "SPARQL features",
+      "dataset": "synthetic social graph with named graphs, 2,000 entities",
+      "query": "XSD casts",
+      "unit": "µs"
+    },
+    "sparql_clear_graph": {
+      "label": "SPARQL feature — CLEAR",
+      "suite": "SPARQL features",
+      "dataset": "synthetic social graph with named graphs, 2,000 entities",
+      "query": "CLEAR",
+      "unit": "µs"
+    },
+    "sparql_clear_named": {
+      "label": "SPARQL feature — CLEAR NAMED and CLEAR DEFAULT",
+      "suite": "SPARQL features",
+      "dataset": "synthetic social graph with named graphs, 2,000 entities",
+      "query": "CLEAR NAMED and CLEAR DEFAULT",
+      "unit": "µs"
+    },
+    "sparql_conditions": {
+      "label": "SPARQL feature — IF, COALESCE, BOUND, NOT IN, sameTerm and the comparisons",
+      "suite": "SPARQL features",
+      "dataset": "synthetic social graph with named graphs, 2,000 entities",
+      "query": "IF, COALESCE, BOUND, NOT IN, sameTerm and the comparisons",
+      "unit": "µs"
+    },
+    "sparql_copy": {
+      "label": "SPARQL feature — COPY",
+      "suite": "SPARQL features",
+      "dataset": "synthetic social graph with named graphs, 2,000 entities",
+      "query": "COPY",
+      "unit": "µs"
+    },
+    "sparql_create_drop": {
+      "label": "SPARQL feature — CREATE and DROP",
+      "suite": "SPARQL features",
+      "dataset": "synthetic social graph with named graphs, 2,000 entities",
+      "query": "CREATE and DROP",
+      "unit": "µs"
+    },
+    "sparql_dates": {
+      "label": "SPARQL feature — The date functions",
+      "suite": "SPARQL features",
+      "dataset": "synthetic social graph with named graphs, 2,000 entities",
+      "query": "The date functions",
+      "unit": "µs"
+    },
+    "sparql_delete_data": {
+      "label": "SPARQL feature — DELETE DATA",
+      "suite": "SPARQL features",
+      "dataset": "synthetic social graph with named graphs, 2,000 entities",
+      "query": "DELETE DATA",
+      "unit": "µs"
+    },
+    "sparql_delete_where": {
+      "label": "SPARQL feature — DELETE WHERE",
+      "suite": "SPARQL features",
+      "dataset": "synthetic social graph with named graphs, 2,000 entities",
+      "query": "DELETE WHERE",
+      "unit": "µs"
+    },
+    "sparql_drop_all": {
+      "label": "SPARQL feature — DROP ALL",
+      "suite": "SPARQL features",
+      "dataset": "synthetic social graph with named graphs, 2,000 entities",
+      "query": "DROP ALL",
+      "unit": "µs"
+    },
+    "sparql_from": {
+      "label": "SPARQL feature — FROM: the default graph is the merge of two graphs",
+      "suite": "SPARQL features",
+      "dataset": "synthetic social graph with named graphs, 2,000 entities",
+      "query": "FROM: the default graph is the merge of two graphs",
+      "unit": "µs"
+    },
+    "sparql_from_named": {
+      "label": "SPARQL feature — FROM NAMED: GRAPH sees two graphs",
+      "suite": "SPARQL features",
+      "dataset": "synthetic social graph with named graphs, 2,000 entities",
+      "query": "FROM NAMED: GRAPH sees two graphs",
+      "unit": "µs"
+    },
+    "sparql_graph_fixed": {
+      "label": "SPARQL feature — GRAPH with a name",
+      "suite": "SPARQL features",
+      "dataset": "synthetic social graph with named graphs, 2,000 entities",
+      "query": "GRAPH with a name",
+      "unit": "µs"
+    },
+    "sparql_graph_join": {
+      "label": "SPARQL feature — A join between a named graph and the default graph",
+      "suite": "SPARQL features",
+      "dataset": "synthetic social graph with named graphs, 2,000 entities",
+      "query": "A join between a named graph and the default graph",
+      "unit": "µs"
+    },
+    "sparql_graph_variable": {
+      "label": "SPARQL feature — GRAPH with a variable",
+      "suite": "SPARQL features",
+      "dataset": "synthetic social graph with named graphs, 2,000 entities",
+      "query": "GRAPH with a variable",
+      "unit": "µs"
+    },
+    "sparql_hashes": {
+      "label": "SPARQL feature — The hash functions",
+      "suite": "SPARQL features",
+      "dataset": "synthetic social graph with named graphs, 2,000 entities",
+      "query": "The hash functions",
+      "unit": "µs"
+    },
+    "sparql_insert_data": {
+      "label": "SPARQL feature — INSERT DATA into the default graph and a named graph",
+      "suite": "SPARQL features",
+      "dataset": "synthetic social graph with named graphs, 2,000 entities",
+      "query": "INSERT DATA into the default graph and a named graph",
+      "unit": "µs"
+    },
+    "sparql_insert_where": {
+      "label": "SPARQL feature — INSERT with a pattern",
+      "suite": "SPARQL features",
+      "dataset": "synthetic social graph with named graphs, 2,000 entities",
+      "query": "INSERT with a pattern",
+      "unit": "µs"
+    },
+    "sparql_languages": {
+      "label": "SPARQL feature — Language tags and base directions",
+      "suite": "SPARQL features",
+      "dataset": "synthetic social graph with named graphs, 2,000 entities",
+      "query": "Language tags and base directions",
+      "unit": "µs"
+    },
+    "sparql_modify_using": {
+      "label": "SPARQL feature — USING: the pattern reads two graphs",
+      "suite": "SPARQL features",
+      "dataset": "synthetic social graph with named graphs, 2,000 entities",
+      "query": "USING: the pattern reads two graphs",
+      "unit": "µs"
+    },
+    "sparql_modify_with": {
+      "label": "SPARQL feature — WITH, DELETE and INSERT on a named graph",
+      "suite": "SPARQL features",
+      "dataset": "synthetic social graph with named graphs, 2,000 entities",
+      "query": "WITH, DELETE and INSERT on a named graph",
+      "unit": "µs"
+    },
+    "sparql_move": {
+      "label": "SPARQL feature — MOVE",
+      "suite": "SPARQL features",
+      "dataset": "synthetic social graph with named graphs, 2,000 entities",
+      "query": "MOVE",
+      "unit": "µs"
+    },
+    "sparql_not_exists": {
+      "label": "SPARQL feature — FILTER NOT EXISTS",
+      "suite": "SPARQL features",
+      "dataset": "synthetic social graph with named graphs, 2,000 entities",
+      "query": "FILTER NOT EXISTS",
+      "unit": "µs"
+    },
+    "sparql_optional_filter": {
+      "label": "SPARQL feature — OPTIONAL with a condition on both sides",
+      "suite": "SPARQL features",
+      "dataset": "synthetic social graph with named graphs, 2,000 entities",
+      "query": "OPTIONAL with a condition on both sides",
+      "unit": "µs"
+    },
+    "sparql_path_nested": {
+      "label": "SPARQL feature — A sequence and an inverse inside a repeated path, in a named graph",
+      "suite": "SPARQL features",
+      "dataset": "synthetic social graph with named graphs, 2,000 entities",
+      "query": "A sequence and an inverse inside a repeated path, in a named graph",
+      "unit": "µs"
+    },
+    "sparql_reduced": {
+      "label": "SPARQL feature — REDUCED, inside a DISTINCT so that the number of rows is fixed",
+      "suite": "SPARQL features",
+      "dataset": "synthetic social graph with named graphs, 2,000 entities",
+      "query": "REDUCED, inside a DISTINCT so that the number of rows is fixed",
+      "unit": "µs"
+    },
+    "sparql_strings": {
+      "label": "SPARQL feature — The string functions",
+      "suite": "SPARQL features",
+      "dataset": "synthetic social graph with named graphs, 2,000 entities",
+      "query": "The string functions",
+      "unit": "µs"
+    },
+    "sparql_term_functions": {
+      "label": "SPARQL feature — Functions that make, read and test terms",
+      "suite": "SPARQL features",
+      "dataset": "synthetic social graph with named graphs, 2,000 entities",
+      "query": "Functions that make, read and test terms",
+      "unit": "µs"
+    },
+    "sparql_triple_terms": {
+      "label": "SPARQL feature — Triple terms, matched and built",
+      "suite": "SPARQL features",
+      "dataset": "synthetic social graph with named graphs, 2,000 entities",
+      "query": "Triple terms, matched and built",
+      "unit": "µs"
+    },
     "store_bytes_per_triple": {
       "label": "Store size — bytes per triple",
       "suite": "Memory / Size",

@@ -1,5 +1,6 @@
 [[benchmark]]
 id = "zkrdf-contracts"
+crates = ["sparq-zkrdf"]
 name = "zkRDF selective disclosure contracts"
 category = "zk"
 measures = "BBS draft vectors, positive answers and verification refusals"

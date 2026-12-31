@@ -9,6 +9,7 @@
 # never a gated ratchet. `serve` family = non-capability → no dashboard card required.
 [[benchmark]]
 id          = "serve-throughput"
+crates      = ["sparq-server"]
 name        = "sparq-server loopback HTTP throughput (req/s, p50/p99, peak RSS)"
 category    = "serve"
 measures    = "closed-loop req/s + p50/p99 latency (ms) for a small SELECT + an ASK at concurrency 1/8/32 (server default max_concurrent=32), plus process VmHWM peak RSS while serving one large full-scan SELECT (whole-result materialisation cost)"

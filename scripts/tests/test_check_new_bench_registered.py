@@ -327,7 +327,7 @@ class HelperTest(unittest.TestCase):
 # --------------------------------------------------------------------------- #
 class CrateCoverageTest(unittest.TestCase):
     @staticmethod
-    def suite(crates=("public", "private"), exempt=None, **fields) -> dict:
+    def suite(crates=("public", "private", "internal"), exempt=None, **fields) -> dict:
         crates = list(crates) if isinstance(crates, tuple) else crates
         return {"benchmark": [{"id": "fixture", "status": "ok", "crates": crates, **fields}],
                 "crate_exemptions": exempt or {}}
@@ -349,25 +349,25 @@ class CrateCoverageTest(unittest.TestCase):
             path.mkdir()
             (path / "Cargo.toml").write_text(f'[package]\nname = "{name}"\n{flags}\n')
 
-    def test_package_names_and_publish_flags(self):
+    def test_every_crate_counts_published_or_not(self):
         self.assertEqual(g3.crate_coverage(self.root, self.suite()), [])
-        # A registry allowlist is publishable even if it excludes crates.io.
-        with (self.root / "three" / "Cargo.toml").open("w") as f:
-            f.write('[package]\nname = "internal"\npublish = ["other"]\n')
-        self.assertIn("internal", g3.crate_coverage(self.root, self.suite())[0])
+        for crates, left in ((("public", "private"), "internal"), (("public", "internal"), "private"),
+                             (("private", "internal"), "public")):
+            errors = g3.crate_coverage(self.root, self.suite(crates))
+            self.assertEqual([error.split()[0] for error in errors], [left])
 
     def test_member_globs_and_exclusions(self):
         manifest = self.root / "Cargo.toml"
         manifest.write_text('[workspace]\nmembers = ["o*", "t*"]\nexclude = ["two"]\n')
         self.assertIn("private", g3.crate_coverage(self.root, self.suite())[0])
-        self.assertEqual(g3.crate_coverage(self.root, self.suite(("public",))), [])
-        self.assertIn("public", g3.crate_coverage(self.root, {})[0])
+        self.assertEqual(g3.crate_coverage(self.root, self.suite(("public", "internal"))), [])
+        self.assertEqual(len(g3.crate_coverage(self.root, {})), 2)
 
     def test_prose_and_inactive_suites_do_not_count(self):
         for reg in (self.suite((), source="crates/public"), self.suite("public"), self.suite([7])):
             self.assertIn("public", g3.crate_coverage(self.root, reg)[-1])
         inactive = self.suite(status="broken")
-        self.assertIn("public", g3.crate_coverage(self.root, inactive)[0])
+        self.assertEqual(len(g3.crate_coverage(self.root, inactive)), 3)
 
     def test_removed_member_and_stale_exemption(self):
         for reg in (self.suite(("public", "gone")), self.suite(exempt={"gone": "Thin binding"})):
@@ -375,19 +375,20 @@ class CrateCoverageTest(unittest.TestCase):
 
     def test_exemptions_need_one_reason_and_no_active_suite(self):
         reason = {"public": "Measured through private"}
-        self.assertEqual(g3.crate_coverage(self.root, {"crate_exemptions": reason}), [])
+        self.assertEqual(g3.crate_coverage(
+            self.root, self.suite(("private", "internal"), exempt=reason)), [])
         self.assertIn("both", g3.crate_coverage(self.root, self.suite(exempt=reason))[0])
         for bad in ("  ", "first\nsecond", True):
             self.assertIn("one-line", g3.crate_coverage(
                 self.root, {"crate_exemptions": {"public": bad}})[0])
 
-    def test_new_published_member_fails_main_without_a_bench_diff(self):
+    def test_new_member_fails_main_without_a_bench_diff(self):
         diff = self.root / "changes"
         diff.write_text("A\tfour/Cargo.toml\n")
         registry = self.root / "benchmarks.d"
         registry.mkdir()
         (registry / "fixture.toml").write_text(
-            '[[benchmark]]\nid = "fixture"\nstatus = "ok"\ncrates = ["public", "private"]\n')
+            '[[benchmark]]\nid = "fixture"\nstatus = "ok"\ncrates = ["public", "private", "internal"]\n')
         ids = self.root / "ids"
         ids.write_text("fixture\n")
         args = ["--changed-files", str(diff), "--base-ids", str(ids)]

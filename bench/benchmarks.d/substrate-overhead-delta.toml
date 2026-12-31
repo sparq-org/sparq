@@ -15,6 +15,7 @@
 # `featured = false`: an internal micro-instrument, not a head-to-head dashboard card.
 [[benchmark]]
 id          = "substrate-overhead-delta"
+crates      = ["sparq-substrate"]
 name        = "sparq-substrate zero-overhead delta (substrate.overhead_<kernel>)"
 category    = "query"
 measures    = "per-kernel wall-clock overhead_ratio = (substrate_ns - handrolled_ns)/handrolled_ns, min-of-N reps, for merge_join / hash_probe / num_int_add / num_double_add / compare_terms; the hand-rolled side is the pre-extraction hand-specialised equivalent (same algorithm, generalisation removed); every kernel result-equivalence-checked (agree)"

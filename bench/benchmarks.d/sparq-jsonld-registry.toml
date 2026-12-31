@@ -1,0 +1,2 @@
+[crate_exemptions]
+sparq-jsonld-registry = "A table of context documents; jsonld-context times their processing"

@@ -14,6 +14,17 @@ dashboard with a latest-commit summary table. This record decomposes the genuine
 *remaining* gaps into small, independently-launchable beads, mirroring the sq-bif
 test-coverage decomposition (one bead per crate/family, `area:<crate>` labelled).
 
+## Where the answer is now
+
+The rest of this record is the state of one day. Two checks replaced it:
+
+- `python3 scripts/lib/bench_registry.py coverage` prints every crate, published or not, with
+  its live suites or the reason why it has none. `scripts/check-new-bench-registered.py`
+  refuses a crate with neither.
+- `crates/sparq-bench/tests/sparql_features.rs` compares the benchmark queries with the
+  parser's list of SPARQL constructs. The 28 queries named below did not cover the update
+  operations, named graphs, most functions and triple terms; `bench/sparql-features/` does.
+
 ## Method + correction to the brief's premise
 
 The brief said `scripts/drift-scan.py` "already reports bench-missing + dashboard-row

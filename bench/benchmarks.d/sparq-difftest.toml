@@ -1,0 +1,2 @@
+[crate_exemptions]
+sparq-difftest = "Test support: the terms, stores and comparisons that the differential suites share"

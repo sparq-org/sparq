@@ -1,6 +1,7 @@
 # sq-cu8c — vector store/HNSW throughput behind an #[ignore]d test.
 [[benchmark]]
 id          = "vectors-throughput"
+crates      = ["sparq-vectors"]
 name        = "sparq-vectors store + HNSW build/query throughput"
 category    = "query"
 measures    = "put/finalize/open (mmap) time, HNSW build time, exact vs HNSW top-k query throughput (ms/query, q/s) on a 50k x 32 random workload (same as the recall gate)"

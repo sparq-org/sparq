@@ -1,5 +1,6 @@
 [[benchmark]]
 id          = "qlever-olympics"
+crates      = ["sparq-engine", "sparq-core"]
 name        = "sparq vs QLever — Olympics (real skewed data)"
 category    = "query"
 measures    = "min-of-N COLD per-query time; endtoend (compute+SPARQL-JSON) and compute (count) passes; result-size/count correctness cross-check"

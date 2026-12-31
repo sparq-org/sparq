@@ -8,6 +8,7 @@
 # in-crate micro-benches that are NOT head-to-head dashboard cards.
 [[benchmark]]
 id          = "substrate-join-numeric"
+crates      = ["sparq-substrate"]
 name        = "sparq-substrate join kernels + Num arithmetic micro-bench"
 category    = "query"
 measures    = "criterion min-of-N wall-clock latency (ns/iter) for merge_join, hash build, hash probe-serial over rows of 100/1k/10k elements, and Num::binop (int_add, dec_mul, double_add) over 1k value pairs; all at throughput = Elements(n)"

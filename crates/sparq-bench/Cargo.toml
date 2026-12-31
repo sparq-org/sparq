@@ -6,6 +6,8 @@ license.workspace = true
 publish = false
 
 [dependencies]
+# `diff` reads the form, the order and the LIMIT of the query it is given.
+spargebra = { workspace = true }
 sparq-core = { path = "../sparq-core", features = ["mmap", "dict-spill"] }
 # (sq-7d3dj.30.13) `algebra-rewrite` ON: the nightly differential fuzzer
 # (sparq-vs-oxigraph value-level compare, .github/workflows/differential.yml) must fuzz the
@@ -48,6 +50,11 @@ sparq-difftest = { path = "../sparq-difftest" }
 oxrdf = { workspace = true }
 libc = "0.2"
 serde_json = "1"
+
+[dev-dependencies]
+# tests/sparql_features.rs lists the parser's algebra. `sep-0002` is on so that the list is the
+# same whether or not another workspace member turns it on.
+spargebra = { workspace = true, features = ["sep-0002"] }
 
 [[bin]]
 name = "sparq-bench"

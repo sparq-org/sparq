@@ -5,6 +5,7 @@
 # README states it is never frozen into committed markdown — scripts/check-no-perf-numbers.py).
 [[benchmark]]
 id          = "terse"
+crates      = ["sparq-terse"]
 name        = "sparq-terse Phase-5 token A/B (terse dialect vs plain SPARQL)"
 category    = "query"
 measures    = "whether authoring a PKG query in the terse dialect saves cache-discounted effective tokens at no loss of correctness (every arm's reference query graded through the real transpiler + engine), emitting a per-lever adoption verdict. NOT a perf/throughput claim — every figure is runtime-only / NON-CANONICAL"
