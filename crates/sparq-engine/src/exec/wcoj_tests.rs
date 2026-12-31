@@ -539,6 +539,22 @@ fn scans_bind_every_mix_of_variables() {
     }
 }
 
+#[test]
+fn streamed_merge_limits_apply_to_blocks_instead_of_the_whole_group() {
+    use crate::QueryBudget;
+    use sjoin::Budget;
+
+    let limits = QueryBudget { max_rows: Some(7), ..QueryBudget::unlimited() };
+    budget::with_budget(&limits, || {
+        let blocks = BlockBudget(EngineBudget::new());
+        assert!(blocks.poll_within_group());
+        assert!(!blocks.refuses(sjoin::GROUP_POLL + 1));
+        assert!(!blocks.exhausted(7));
+        assert!(blocks.exhausted(8));
+        assert!(budget::failure().is_some());
+    });
+}
+
 /// The joins read the clock and the cancel flag after some work, but compare caps at each poll.
 #[test]
 fn joins_stop_soon_after_a_limit() {

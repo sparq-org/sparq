@@ -16,18 +16,17 @@ alone is ~18–21× this box's RAM and the build would be effectively all-swap
 **MERGED** to public main (`crates/sparq-core/src/dictspill.rs`; PRs #29/#582/#670).
 Before launching:
 
-1. Set `SPARQ_SHA` in `scripts/config.sh` to a public-main commit at or after the
+1. Export `SPARQ_SHA` for both `launch.sh` and `run.sh`. Set it to a public-main commit at or after the
    dict-spill merge (the module + the sparq-cli default feature must be present).
 2. dict-spill flags/feature RECONCILED against the merged impl (sq-1q3):
    - env gate (`SpillConfig::from_lookup`): `SPARQ_DICT_SPILL=1|on|auto`
      (`0`/`off`/unset keeps the in-RAM consolidation), `SPARQ_DICT_SPILL_BUDGET_MB`,
-     `SPARQ_DICT_SPILL_DISK_FLOOR_MB` (default floor 1024). The BUDGET governs the
+     `SPARQ_DICT_SPILL_DISK_FLOOR_MB` (both in MiB, default floor 1024). The BUDGET governs the
      dedup caches + external-sort run buffers ONLY — it does NOT count the
      `chunk`×12 B triple-run buffer or the ~0.5–1 GiB parse pipeline, so real peak
      RSS ≈ budget + that floor (8192 MB ⇒ ~9–10 GiB on the 15 GiB box).
    - cargo: feature `dict-spill` is now a **DEFAULT** feature of sparq-cli
-     (`crates/sparq-cli/Cargo.toml`: `default = ["mmap","mimalloc","dict-spill"]`,
-     forwarding `sparq-core/dict-spill`), so the build command is simply
+     (`crates/sparq-cli/Cargo.toml` forwards `sparq-core/dict-spill`), so use
      `cargo build --release -p sparq-cli` — no `--features` needed. (`CARGO_FEATURES`
      in `config.sh` is therefore empty by default; the old
      `--features sparq-core/dict-spill` was redundant and reached into the sub-crate.)
@@ -36,8 +35,8 @@ Before launching:
 4. Re-verify the dump headers (`curl -sI`, §3) — the dump rolls weekly and the
    size feeds the disk/duration math.
 
-If dict-spill does NOT merge: the honest largest scale that fits this box is the
-already-measured 1 B (stage 1). The fallback that preserves the 8 B claim is a
+Without spill, the largest scale measured here is 1 B (stage 1). The fallback
+that preserves the 8 B claim is a
 ≥384 GB-RAM machine (e.g. r8g.12xlarge, $1.66/h-class) — a different claim and,
 at ~5–14 h, a $10–25 instance cost on its own. Do not attempt 8 B on 16 GB
 without spill; stage-1 numbers prove it would burn the budget for nothing.
@@ -50,9 +49,9 @@ without spill; stage-1 numbers prove it would burn the budget for nothing.
 | AMI | latest `ubuntu/images/hvm-ssd-gp3/ubuntu-noble-24.04-arm64-server-*` (owner 099720109477), resolved at launch | stage 1 resolved to ami-03018a249a89a9ec1 |
 | EBS root | **gp3 2,200 GB, 4,000 IOPS, 125 MB/s**, DeleteOnTermination=true | disk budget below; >125 MB/s provisioned throughput is wasted money — r8g.large *sustains* only 78.75 MB/s to EBS (burst 1,250 MB/s ≤30 min) |
 | swap | 64 GiB swapfile (script-created) | safety net only; with dict-spill working, sampler should show swap ≲ 2 GiB. Sustained >24 GiB ⇒ spill is broken ⇒ abort |
-| tags | `purpose=sparq-hw-validation` on instance, SG, keypair | account hygiene + terminate-guard match |
+| tags | `purpose=sparq-hw-validation` on instance, volume, SG, keypair | account hygiene + terminate-guard match |
 | network | ephemeral SG, tcp/22 from `$(curl checkip)/32` only; ephemeral ed25519 keypair | copied from stage-1 / `hwrun/launch.sh` pattern |
-| dead-man | user-data `shutdown -P +2400` (40 h) + `--instance-initiated-shutdown-behavior terminate`, re-armed in remote driver | absolute cost ceiling $17.04 even if the supervisor dies |
+| dead-man | user-data `shutdown -P +2400` (40 h) + `--instance-initiated-shutdown-behavior terminate`, re-armed in remote driver | $17.04 assumes shutdown within the planned lifetime |
 
 ### Disk budget (why 2,200 GB)
 
@@ -85,7 +84,7 @@ the OLD budget's 69-B/term row mis-estimated.
 
 2,200 GB leaves ~2–18 % headroom (tighter at 9.4 B than the pre-reconcile estimate —
 the staged triples are real co-peak bytes). The remote driver samples `df` every 30 s
-and kills the build if free space drops below 50 GB (collect partials, terminate). If
+and signals the build job if `df -BG` reports under 50 GiB free (collect partials, terminate). If
 the 9.4-B case runs hot, raise `VOL_GB` to 2,400 (cost: +$0.025/h).
 
 ## 2. Cost model
@@ -107,7 +106,10 @@ throughput >125 MB/s $0.0464/MBps-mo (not purchased). 730 h/mo.
 | expected | 12–16 h | $5.1–6.8 |
 | worst single attempt (slow download, build @0.19 M/s, 9.4 B) | ~20 h | ~$8.5 |
 | + one full build retry | ≤34 h | ≤$14.5 |
-| **hard ceiling (40 h dead-man)** | 40 h | **$17.04** |
+| **planned ceiling (40 h from launch)** | 40 h | **$17.04** |
+
+Track elapsed time from launch. The remote driver requests shutdown again
+relative to its own start. Enforce the launch deadline separately.
 
 Project ledger: $30 cap, $0.78 spent (stage 1) ⇒ $29.22 remaining. Worst-case
 this run: $17.04 ⇒ total ≤ $17.82. **The $10–20 all-in target holds**, with the
@@ -140,39 +142,42 @@ spill overhead worse than stage-1 swap, which is an abort-grade finding in itsel
 Triple count estimate: stage-1 recompression density (9.23 GB gz / B-lines at
 pigz -6; the official dump compresses slightly tighter) puts 70.65 GB at roughly
 **8–9 B triples**; plan for 8.0–9.4 B. The recompress step's `wc -l` gives the
-exact count before the build starts — record it in STATUS.md.
+line count in `~/data/truthy.count`, also logged in `~/r/recompress.txt`.
 
 Decompression plan: fetch `.gz` with 4 ranged-HTTP workers, then ONE streaming
-recompress pass `rapidgzip -P2 | tee >(wc -l)` → `zstd -3 -T2` (stage-1 measured
+recompress pass with `rapidgzip -d -c -P 2` (fallback `pigz -dc`) and `tee` → `zstd -3 -T2` (stage-1 measured
 zst builds 5–7 % faster than gz, and the pass yields the exact line count, which
 is the validation denominator). Then **delete the .gz** (frees 71 GB the disk
-budget needs). Fallback if wall-clock is tight: build directly from `.gz`
-(supported — fused decompress+parse) and skip the ~2–3 h pass, losing the exact
-pre-count and ~5 % build speed.
+budget needs). Building directly from `.gz` would skip the ~2–3 h pass,
+losing the exact pre-count and ~5 % build speed. The driver has no such switch.
 
 ## 4. Launch sequence
 
-All scripts live in `bench/wikidata-8b/scripts/`, share `config.sh`, and
-**default to dry-run** (print every AWS/ssh command, execute nothing). Export
-`EXECUTE=1` to run for real. State (instance id, ip, key, ledger) goes to
-`bench/wikidata-8b/state/` (gitignored).
+The four supervisor scripts in `bench/wikidata-8b/scripts/` use `config.sh`. By default they print a plan
+without contacting AWS or SSH. They create `../state/` and `launch.sh` writes
+`key-name.dryrun` and `udata.txt`. Live runs need the AWS CLI, curl, OpenSSH,
+tar and `bc` for costs. Keep the same profile, region and SHA throughout.
+
+On the instance, `remote-8b.sh` runs live by default. Even
+`DRY_RUN=1 ./remote-8b.sh "$SPARQ_SHA"` appends a simulated build status
+to `~/r/builds.txt`. Use a scratch home for previews. The sampler runs live.
 
 ```sh
 cd bench/wikidata-8b/scripts
 
-# 0. edit config.sh: SPARQ_SHA (post-merge), confirm dict-spill flags reconciled (sq-1q3)
-./launch.sh                  # dry-run: review every command it would run
+export SPARQ_SHA="${SPARQ_SHA:?set a public commit with dict-spill first}"
+EXECUTE=0 ./launch.sh        # preview the launch
 EXECUTE=1 ./launch.sh        # keypair + SG + run-instances + wait + record ip
 EXECUTE=1 ./run.sh           # scp remote-8b.sh + mem-sampler.sh, nohup start, poll
 #   …hours pass; run.sh polls every 60 s and tails progress markers…
-EXECUTE=1 ./collect.sh       # scp ~/results.tgz + ~/r/ → ../results/
+EXECUTE=1 ./collect.sh       # fetch ~/results.tgz or partial logs
 EXECUTE=1 ./terminate.sh     # tag-verified terminate + wait + SG/key delete + ledger
 ```
 
-`run.sh` is restartable: if the supervisor dies, re-running it re-attaches to the
-poll loop (the driver runs under nohup on-box and is not affected). After ANY
-crash: read STATUS.md, check `state/instance-id`, check the console for tagged
-instances — never double-launch.
+After a crash, check `../state/instance-id`, the tagged instances and
+`~/r/driver.log` before retrying. Never double-launch. `run.sh` resumes polling
+if `~/DONE` exists or the PID in `~/driver.pid` is live. Otherwise it starts
+a new driver, which removes `~/idx` before building.
 
 ### The build command (heart of the run)
 
@@ -185,7 +190,8 @@ Executed by `remote-8b.sh`:
 SPARQ_SHARDED_DICT=1 SPARQ_BUILD_TIMING=1 \
 SPARQ_DICT_SPILL=1 SPARQ_DICT_SPILL_BUDGET_MB=8192 \
 timeout 86400 /usr/bin/time -v \
-  sparq-cli build ~/data/truthy.nt.zst ntriples ~/idx 32
+  ~/sparq/target/release/sparq-cli build ~/data/truthy.nt.zst ntriples ~/idx 32 \
+  > ~/r/build-8B.log 2>&1
 ```
 
 - `32` = 32 M-triple chunks, same as stage 1 (~0.5 GB triple-sort cap).
@@ -193,9 +199,8 @@ timeout 86400 /usr/bin/time -v \
   external-sort run buffers under this budget; it EXCLUDES the `chunk`×12 B triple-run
   buffer (32M×12 B ≈ 384 MB at chunk=32) and the ~0.5–1 GiB parse pipeline. So expected
   peak RSS ≈ 8,192 MB + ~1 GiB floor ≈ 9–10 GiB on the 15 GiB-usable box — headroom for
-  page cache. This confirms 8,192 MB is safe; it need NOT be lowered for overhead (the
-  overhead is already outside the budget). The watchdog still aborts on sustained swap
-  >24 GiB as the backstop.
+  page cache. Verify the 8,192 MB estimate against the sampler. The watchdog
+  checks for sustained swap >24 GiB.
 - `timeout 86400` (24 h) is the build-phase hard stop.
 - The build emits the `parse+intern+spill done` phase marker (verified against the
   merged `build_timing::report`); the §9 throughput-floor checkpoint greps for it.
@@ -204,14 +209,17 @@ timeout 86400 /usr/bin/time -v \
 
 - `mem-sampler.sh` (stage-1 pattern + disk): every 30 s appends
   `<UTC> memused=<MiB> swapused=<MiB> diskfree=<GiB>` to `~/r/mem-sampler.log`.
-  The driver also runs the watchdog: kills the build on sustained swap >24 GiB
-  (10 consecutive samples) or disk free <50 GB.
+  The driver also runs the watchdog: signals the build job on sustained swap >24 GiB
+  (10 consecutive samples), disk free <50 GiB or a missed parse checkpoint.
 - `SPARQ_BUILD_TIMING=1` phase markers in `~/r/build-8B.log`. Stage-1 1 B
   baselines to scale by ~8.4×: parse 1,035 s → expect ≤2.4 h (abort checkpoint:
   not done by T+5 h); merge_remap+remap 2,869 s; sibling sorts ∥ dict-save to
   4,026 s.
 - Supervisor side: `run.sh` polls the driver log for `== ` step markers and the
-  `DONE` flag file; prints elapsed + last marker each minute.
+  `DONE` flag file each minute. It exits 2 if unreachable, 3 on an abort
+  marker and 0 on `DONE`, even after a failed build. The 30 h warning needs
+  manual action. Enforce the download deadline and retry policy manually.
+  A size mismatch exits the driver before `DONE` and can leave polling active.
 - What "spill works" looks like: peak RSS ≈ budget + ~2 GiB (NOT the 14.9 GiB
   RAM-clamp of stage 1), swap ≲ 2 GiB transient, CPU util well above the 30 %
   swap-collapse of the 1 B run.
@@ -226,33 +234,35 @@ SELECT (COUNT(*) AS ?c) WHERE { ?s <http://www.wikidata.org/prop/direct/P31> ?o 
 SELECT (COUNT(*) AS ?c) WHERE { ?s <http://www.w3.org/2000/01/rdf-schema#label> ?o }
 ```
 
-Acceptance: opened-triples total == recompress line count minus dedup (stage-1
-dedup was ~0.07 % @1B — record the exact number); open-from-cold O(1)-ish
+Check `~/r/queries-8B.log` manually. The driver neither clears caches between
+build and queries nor checks their answers. Acceptance: opened-triples total == recompress line count minus dedup (stage-1
+dedup was ~0.07 % @1B — record the exact number); check cold open separately
 (stage 1: 0.35 s / ~120 MB RSS at 1 B); all three queries return. Record wall +
 RSS for each.
 
 ## 7. Results collection
 
-`collect.sh` pulls `~/results.tgz` (driver log, build log, query logs,
-mem-sampler, machine spec, sha, df history) into `bench/wikidata-8b/results/`.
-Verify the tarball expands and `build-8B.log` ends with the index-built line
-BEFORE terminating. Then write the numbers into STATUS.md and (post-run) a
-`research/wikidata-lowresource-stage2.md` modeled on stage 1, including the cost
-ledger.
+`collect.sh` fetches and extracts `~/results.tgz` under `../results/<UTC>/`.
+If the transfer fails it tries to copy `~/r/` to `r-partial/`. Inspect the
+files even on exit 0. For a successful run, check `r/builds.txt` for
+`build rc=0`, `r/build-8B.log` for `built on-disk indexes` before the timing
+summary, and the query log for all three results. Keep the sampler, machine
+spec, SHA, disk snapshot and ledger with the report.
 
 ## 8. TERMINATION checklist (never skip, in order)
 
-1. results.tgz on the supervising machine and readable.
+1. Verify the local archive or collect available partial logs on abort.
 2. `EXECUTE=1 ./terminate.sh` — verifies the target instance carries
    `purpose=sparq-hw-validation`, refuses i-090531b4ede8f2d3f, terminates, waits
    for `terminated`.
 3. Confirm zero remaining tagged instances:
-   `aws ec2 describe-instances --filters Name=tag:purpose,Values=sparq-hw-validation Name=instance-state-name,Values=pending,running,stopping,stopped`
+   `aws --profile "${AWS_PROFILE:-pss}" --region "${REGION:-eu-west-2}" ec2 describe-instances --filters Name=tag:purpose,Values=sparq-hw-validation Name=instance-state-name,Values=pending,running,stopping,stopped`
 4. Root volume is DeleteOnTermination=true — confirm no orphan volumes:
-   `aws ec2 describe-volumes --filters Name=tag:purpose,Values=sparq-hw-validation`
-5. SG + keypair deleted (terminate.sh does this; verify).
-6. Ledger updated (`state/cost-ledger.txt` + STATUS.md): launch→terminate wall ×
-   $0.426/h, added to the $0.78 running total.
+   `aws --profile "${AWS_PROFILE:-pss}" --region "${REGION:-eu-west-2}" ec2 describe-volumes --filters Name=tag:purpose,Values=sparq-hw-validation`
+5. Verify SG and keypair deletion. Cleanup is best effort. Local key files
+   stay in `../state/` when the IDs move to `../state/done/`.
+6. Check `../state/cost-ledger.txt`. With a launch epoch the script records
+   elapsed hours × $0.426/h. Add it to the $0.78 running total.
 
 ## 9. Abort criteria (any one ⇒ collect partials, terminate, write up honestly)
 
@@ -262,8 +272,8 @@ ledger.
 | supervisor budget stop | 30 h elapsed and build not yet in sibling-sort/dict-save phase | $12.78 spent; remaining phases would blow 40 h |
 | build wall | `timeout 86400` on the build (24 h) | >24 h ⇒ <0.10 M/s ⇒ thesis failed at this spec |
 | throughput floor | `parse+intern+spill done` marker absent at T+5 h after build start | 1 B parse scaled ×8.4 = 2.4 h; 5 h = >2× allowance |
-| swap | >24 GiB for 10 consecutive 30 s samples | dict-spill not bounding memory — the run's premise is void; stage-1 1 B peaked 20.4 GiB at 1/8 the scale |
-| disk | <50 GB free on / | failure imminent; die with logs intact |
+| swap | >24 GiB for 10 consecutive 30 s samples | dict-spill not bounding memory — the run's premise is void; stage-1 report cites 20.4 GiB at 1/8 the scale |
+| disk | <50 GiB free on / | failure imminent; die with logs intact |
 | download | not complete in 4 h or size ≠ Content-Length | network anomaly; retry once then abort |
 
 A second full attempt is allowed ONLY if (spent so far + worst-case retry) ≤ $20

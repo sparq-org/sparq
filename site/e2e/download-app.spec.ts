@@ -23,9 +23,7 @@
 //      hard navigation replaced the document.
 //
 // HERMETIC-NETWORK INFRASTRUCTURE. The GitHub API is routed via the hermetic-network fixture
-// (github: "release" | "notFound" | "error") — no live network hits. `serviceWorkers: "block"` is
-// required for all /download tests because the coi-serviceworker re-issues fetches from inside the
-// SW, bypassing `context.route`.
+// (github: "release" | "notFound" | "error") — no live network hits.
 //
 // Design of record: research/web-gui-test-program.md §1 (hermetic doctrine) + sq-ymr2e.7 bead.
 import type { Page } from "@playwright/test";
@@ -41,22 +39,17 @@ const FIXTURE_WIN_SHA256 = "1".repeat(64);
 // A local run may have no wasm bundle → optional-wasm fetches 404 benignly; filter that
 // class of resource error while still catching every REAL client-side fault.
 const BENIGN_RESOURCE_404 = /Failed to load resource:.*\b404\b/i;
-// Blocking the service worker makes the coi-serviceworker registration script throw a benign
-// "reading 'scope'" TypeError — a test-only artifact, never a product fault.
-const BENIGN_SW_BLOCK = /reading 'scope'|ServiceWorker.*(register|controller)/i;
 
 function trackConsoleErrors(page: Page): string[] {
   const errors: string[] = [];
   page.on("console", (msg) => {
     if (msg.type() !== "error") return;
     const text = msg.text();
-    if (BENIGN_SW_BLOCK.test(text) || BENIGN_RESOURCE_404.test(text)) return;
+    if (BENIGN_RESOURCE_404.test(text)) return;
     errors.push(text);
   });
   page.on("pageerror", (err) => {
-    const text = String(err);
-    if (BENIGN_SW_BLOCK.test(text)) return;
-    errors.push(text);
+    errors.push(String(err));
   });
   return errors;
 }
@@ -67,7 +60,6 @@ test.describe("/download · release fixture · Windows primary row", () => {
   // Pin a Windows UA: the project default differs per browser (Desktop Safari's is macOS), and
   // this row only renders for Windows. The fixture is the checked-in release payload.
   test.use({
-    serviceWorkers: "block",
     github: "release",
     userAgent:
       "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36",
@@ -104,7 +96,6 @@ test.describe("/download · release fixture · Windows primary row", () => {
 
 test.describe("/download · release fixture · macOS primary row", () => {
   test.use({
-    serviceWorkers: "block",
     github: "release",
     // macOS UA: "mac" substring triggers the macos-arm detection bucket (arm64 is the default for
     // macOS because Apple Silicon vs Intel is not reliably distinguishable from the browser).
@@ -136,7 +127,7 @@ test.describe("/download · release fixture · macOS primary row", () => {
 
 test.describe("/download · release fixture · all platform aliases present", () => {
   // Windows UA is fine — we just need the release state to verify all static hrefs are in the DOM.
-  test.use({ serviceWorkers: "block", github: "release" });
+  test.use({ github: "release" });
 
   test("every platform alias href is present in DOM (static alias-asset scheme)", async ({
     page,
@@ -168,7 +159,7 @@ test.describe("/download · release fixture · all platform aliases present", ()
 // ── §4 — /download · 404 fixture (no release yet) ───────────────────────────────────────────────
 
 test.describe("/download · 404 fixture (no release yet)", () => {
-  test.use({ serviceWorkers: "block", github: "notFound" });
+  test.use({ github: "notFound" });
 
   test("buttons degrade to watch-releases link in the no-release state", async ({ page }) => {
     const consoleErrors = trackConsoleErrors(page);
@@ -216,7 +207,7 @@ test.describe("/download · 404 fixture (no release yet)", () => {
 // ── §5 — /download · error fixture (graceful degradation) ───────────────────────────────────────
 
 test.describe("/download · error fixture (graceful degradation)", () => {
-  test.use({ serviceWorkers: "block", github: "error" });
+  test.use({ github: "error" });
 
   test("buttons stay live with static latest/download hrefs when API fetch fails", async ({
     page,
@@ -237,12 +228,10 @@ test.describe("/download · error fixture (graceful degradation)", () => {
 // ── §6 — /app · hard-document-navigation guard ──────────────────────────────────────────────────
 
 test.describe("/app · hard-document-navigation guard", () => {
-  // Do NOT block serviceWorkers here — gotoAppReady needs the SW to fire the hydration signal.
-
   test("/app nav slot is a plain hard <a> with base-path-prefixed href (soft-nav regression guard)", async ({
     page,
   }) => {
-    // Navigate to home and wait for SW + hydration (no sleep — uses event-based waiters).
+    // Navigate to home and wait for hydration (no sleep — uses event-based waiters).
     await gotoAppReady(page, "");
 
     // Locate the "App" link in the Primary navigation.

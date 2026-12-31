@@ -37,21 +37,23 @@ B5 = **hostile on-disk index file → mmap loader → unsafe code** — an
 | File | Nature of the unsafe |
 |---|---|
 | `lib.rs` | `Graph::open` loader: mmap of permutation + dict + numerics/temporals caches; POD↔bytes reinterprets |
-| `dict.rs` | zero-copy dictionary: `MappedDict::stored` (attacker-controlled `u64` offset), `rd_str` → `from_utf8_unchecked` over the mmap'd blob |
+| `backing.rs` | the mapping itself, shared by the loaders |
+| `dict.rs` | zero-copy dictionary: `MappedDict::slice_u64` and `hashids` reinterpret mapped bytes as integers |
 | `store.rs` | `TripleStore::open` raw-perm reinterpret (`from_raw_parts` over mmap bytes) |
 | `dictspill.rs` | `#[cfg(feature = "dict-spill")]` ingest spill: libc `sysconf`/`statvfs` FFI, `from_utf8_unchecked` on own records, parallel scatter `ptr.add().write` |
 | `extsort.rs` | external-sort buffer reinterprets |
 
-**The sharpest edges (track these — they have beads):**
-- **T-MMAP-UB (sq-znld):** `rd_str` calls `from_utf8_unchecked` on the mmap'd blob
-  with **no UTF-8 check** → immediate UB on a hostile/corrupt store. Fix: checked
-  `from_utf8` + bounds-check every offset (`dict-offs.bin` length `== len*8`,
-  every offset `< dict-terms.bin.len()`) at open time.
-- **T-MMAP-DoS (sq-ed2i):** `CompressedPerm::from_mmap` header arithmetic has no
-  overflow guard + unchecked per-block offsets/varints → panic / OOB-read. Fix:
-  `checked_mul`/`checked_add` + bounds-check directory offsets and every varint.
-- **T-MMAP-FUZZ (sq-ky2a):** the loader isn't fuzzed against corrupt/truncated
-  files. Fix: a fuzz target asserting *error-not-UB* under `--features dict-spill`.
+**The sharpest edges (three closed beads; keep these checks when you change a loader):**
+- **T-MMAP-UB (sq-znld):** `MappedDict::validate` checks the lengths of the offset and hash
+  files, every offset and every record, including UTF-8, before `Dict::open_mmap` returns.
+  The mapped read path parses with `parse_stored_ref_checked` and `rd_str_checked`. Never
+  read a mapped record with `from_utf8_unchecked`.
+- **T-MMAP-DoS (sq-ed2i):** `CompressedPerm::from_mmap` computes the header layout with
+  checked arithmetic, bounds every directory offset and decodes every block once
+  (`validate_blocks`). Only that pass makes the unchecked varint reader of later scans safe.
+- **T-MMAP-FUZZ (sq-ky2a):** `crates/sparq-core/tests/mmap_corruption_oracle.rs` truncates
+  and alters each on-disk section, and `fuzz/fuzz_targets/graph_open.rs` fuzzes
+  `Graph::open`. Add a new on-disk file to both.
 
 The dict-spill unsafe is **NOT** the B5 attack surface (it operates on
 internally-produced spill files, not hostile index files) — say so explicitly so
@@ -62,8 +64,9 @@ the attestation doesn't overstate the threat there.
 | Verifier | Wired in | Reaches | Does NOT reach |
 |---|---|---|---|
 | **Miri** (UB) | `.github/workflows/miri.yml`, nightly | pure-Rust unsafe with default features (`parallel`): the `par_iter_mut` scatter writes in `dict.rs`, POD↔bytes reinterprets, `from_utf8_unchecked` over in-memory buffers, `MaybeUninit`+`set_len` remap | the **mmap-backed** sites — Miri rejects file-backed mappings ("Miri does not support file-backed memory mappings"), so `mmap`/`dict-spill` features are **off** in this lane |
-| **mmap_corruption_oracle** (deterministic) | `ci.yml` under `--features mmap,dict-spill` | the mmap B5 sites Miri can't reach | non-determinism (it's a fixed oracle, not a fuzzer) |
-| **fuzz** lane (cargo-fuzz) | `fuzz.yml`, PR smoke + nightly | hostile-input panics/OOM on the loader | UB detection (panics ≠ UB) |
+| **mmap_corruption_oracle** (deterministic) | `ci-main.yml` under `--features mmap,dict-spill` | the mmap B5 sites Miri can't reach | non-determinism (it's a fixed oracle, not a fuzzer) |
+| **ASan** | `asan.yml`, off the PR path, informational | the same oracle and the `sparq-vectors` open tests, with an instrumented `std` | inputs outside that fixed corpus |
+| **fuzz** lane (cargo-fuzz) | `fuzz.yml` | hostile-input panics/OOM on the loader | UB detection (panics ≠ UB) |
 | **cargo-geiger** | `ci.yml` `geiger` job, **informational** | counts unsafe sites (sparq-core, via `--manifest-path`; can't run the virtual root) | the first-party register check runs separately (GX-5) |
 
 **Miri flags (load-bearing — `miri.yml`):** `-Zmiri-tree-borrows` (rayon's
@@ -73,9 +76,6 @@ outlive `main`), `-Zmiri-disable-isolation` (incidental clock/temp access). It's
 **nightly-only** (Miri ships only on nightly; pinned by date) with **no PR
 trigger**, so it creates no PR check-run —
 the same "nightly safety net, not a per-PR tax" posture as fuzz/zk-toolchain.
-
-The intended future addition is an **ASan lane** (`-Zsanitizer=address`, non-musl
-target) to reach the mmap sites dynamically — deferred (noted in the sq-fo28 PR).
 
 ## First-party unsafe register (GX-5)
 
@@ -95,10 +95,10 @@ ceilings and total. The separate cargo-geiger report is informational.
    reference `miri.yml`, the threat-model §B5, the `geiger` job in `ci.yml`.
 2. Run the register self-test and check the live tree. Review each safety argument.
 3. **Honesty contract.** Don't claim Miri covers the mmap sites (it structurally
-   can't) — attest the *split* coverage (Miri for pure-Rust UB, oracle+fuzz for
-   mmap) honestly. Don't claim "no unsafe" — claim "unsafe concentrated, enumerated,
-   justified, verified". The known UB gaps (sq-znld) are real until fixed — never
-   paper over them in a control table.
+   can't) — attest the *split* coverage (Miri for pure-Rust UB, oracle, ASan and
+   fuzz for mmap) honestly. Don't claim "no unsafe" — claim "unsafe concentrated, enumerated,
+   justified, verified". If you find a new gap, record it as open until it is
+   fixed — never paper over it in a control table.
 
 ## Local commands
 ```

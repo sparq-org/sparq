@@ -70,6 +70,30 @@ _FEATURED = g3.dashboard_featured_text(_DASHBOARD)
 # T2 — a new bench/<suite>/ directory.
 # --------------------------------------------------------------------------- #
 class NewSuiteDirTest(unittest.TestCase):
+    def test_git_paths(self):
+        path = "bench/new/café file"
+        with patch.object(g3.subprocess, "run") as run:
+            run.return_value.stdout = "D\0gone\0R090\0old\0" + path + "\0"
+            self.assertEqual(g3.git_diff("main"), (["gone", path], [path]))
+            self.assertIn("-z", run.call_args.args[0])
+            run.return_value.stdout = path + "\0bench/other/file\0"
+            self.assertEqual(g3.git_base_bench_suites("main"), {"new", "other"})
+            self.assertIn("-z", run.call_args.args[0])
+
+    def test_rename_and_copy_into_new_directory(self):
+        _, added = g3.parse_status_lines([
+            "R100\tbench/old/a file\tbench/new/a file\r\n",
+            "C090\tbench/old/b\tbench/copy/b", "D\tbench/old/c",
+            "R095\tbench/old/x\tbench/old/y",
+        ])
+        self.assertEqual(added[0], "bench/new/a file")
+        self.assertEqual(g3.added_bench_suites(added, {"old"}), ["new", "copy"])
+
+    def test_base_tree_error_is_not_an_empty_tree(self):
+        error = g3.subprocess.CalledProcessError(1, "git ls-tree", stderr="bad ref")
+        with patch.object(g3.subprocess, "run", side_effect=error), self.assertRaises(SystemExit):
+            g3.git_base_bench_suites("missing")
+
     def test_unregistered_unfeatured_capability_suite_fails_both(self):
         # A brand-new capability suite dir with NO registry entry + NO dashboard
         # row → both (a) and (b) are missing. Two files under the same suite dir
@@ -161,6 +185,20 @@ class NewSuiteDirTest(unittest.TestCase):
 # T1 — a new registry id (no new dir).
 # --------------------------------------------------------------------------- #
 class NewRegistryIdTest(unittest.TestCase):
+    def test_unfeatured_entry_does_not_excuse_a_sibling(self):
+        entries = [{"id": "sparkle-one", "source": "bench/sparkle/a", "featured": False},
+                   {"id": "sparkle-two", "source": "bench/sparkle/b"}]
+        for order in (entries, entries[::-1]):
+            with self.subTest(order):
+                v = g3.evaluate([], registry=_registry(order), base_ids=set(), featured_text=_FEATURED)
+                self.assertEqual([key for key, _ in v], ["sparkle"])
+
+    def test_commented_card_does_not_count(self):
+        js = "var FEATURED_SUITES = [\n// { key: 'sparkle' },\n{key:'geo'}\n];"
+        body = g3.dashboard_featured_text(js)
+        self.assertTrue(g3.is_featured(body, "geo", "geo"))
+        self.assertFalse(g3.is_featured(body, "sparkle", "sparkle"))
+
     def test_new_id_capability_unfeatured_fails(self):
         # A new id (present at HEAD, absent at base) for a capability family with
         # no dashboard row → flagged for the dashboard miss (registry is satisfied

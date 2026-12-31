@@ -370,6 +370,22 @@ impl sjoin::Budget for EngineBudget {
     }
 }
 
+/// [`EngineBudget`] for a join whose rows leave in blocks. It never holds a whole group, so the
+/// size of a group is no reason to refuse it.
+struct BlockBudget(EngineBudget);
+
+impl sjoin::Budget for BlockBudget {
+    #[inline]
+    fn exhausted(&self, rows: usize) -> bool {
+        self.0.exhausted(rows)
+    }
+
+    #[inline]
+    fn poll_within_group(&self) -> bool {
+        self.0.poll_within_group()
+    }
+}
+
 /// Ids at or above this base index into the per-query [`LocalVocab`] instead of the graph
 /// dictionary. It sits ABOVE the dictionary range `[1, INLINE_BASE)` and the inline-integer
 /// range `[INLINE_BASE, INLINE_BASE + 2^30)`, i.e. at `INLINE_BASE + 2^30 = 3·2^30`, leaving
@@ -633,6 +649,7 @@ impl Bindings {
 
 mod entry;
 pub use self::entry::*;
+pub(crate) mod answer_part;
 #[path = "stream_pipeline.rs"]
 pub(crate) mod stream_pipeline;
 use self::stream_pipeline::{JoinSink, Sink};
@@ -719,8 +736,12 @@ mod path_group_tests;
 /// Set-at-a-time EXISTS.
 #[cfg(not(target_arch = "wasm32"))]
 mod exists_join;
+#[cfg(not(target_arch = "wasm32"))]
+mod exists_group;
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod exists_join_tests;
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod exists_group_tests;
 
 #[cfg(feature = "parallel")]
 mod worker;

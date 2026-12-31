@@ -281,9 +281,13 @@ fn src_files(root: &str) -> Vec<std::path::PathBuf> {
     files
 }
 
-/// Files that may call the raw N3 parser: the parser itself (its public API) and the
+/// Files that may call the raw N3 parser: the two parsers themselves (public API) and the
 /// bounded module (the one internal route, `bounded::parse_n3`).
-const RAW_PARSE_ALLOWED: &[&str] = &["src/n3/parser.rs", "src/n3/bounded.rs"];
+const RAW_PARSE_ALLOWED: &[&str] = &[
+    "src/n3/parser.rs",
+    "src/n3/generated/mod.rs",
+    "src/n3/bounded.rs",
+];
 
 /// Files whose `parser` is another grammar's (not the N3 parser).
 const OTHER_GRAMMARS: &[&str] = &["src/datalog/mod.rs"];

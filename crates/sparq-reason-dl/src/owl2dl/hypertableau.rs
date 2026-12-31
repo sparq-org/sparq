@@ -48,23 +48,24 @@
 //! filler. A clause takes part when its head is one at-most restriction and disjuncts at
 //! `s` ([`NiShape`]): those disjuncts are further alternatives, since the restriction holds
 //! at `s` unless one of them does. Otherwise the branch is closed and, if no branch gives a
-//! model, the run returns [`Stop::Unconfirmed`], never a verdict. When a plain attempt runs
-//! out or cannot confirm its model, [`Tableau::run`] starts over with the rule also applied
-//! as HermiT applies it, where the at-most restriction at `s` would merge `w` with another
-//! neighbour (`eager_ni`); the first choice among slots not introduced yet is the only one
-//! tried, since they are interchangeable.
+//! model, the run returns [`Stop::Unconfirmed`], never a verdict. [`Tableau::run`] takes
+//! turns between this plain attempt and an eager one, where the rule also applies as HermiT
+//! applies it: where the at-most restriction at `s` would merge `w` with another neighbour
+//! (`eager_ni`). The first choice among slots not introduced yet is the only one tried,
+//! since they are interchangeable.
 //!
 //! **Termination.** HermiT's NI-rule (Motik, Shearer and Horrocks, JAIR 36, 2009) fires on
 //! an annotated equality: an at-most restriction at a root forcing two nodes to merge. This
 //! one fires there in the eager attempt and at completion, on an edge [`Tableau::unravels`]
 //! refuses. The roots it introduces can introduce further roots, so the JAIR termination
-//! argument does not carry over as it stands. Termination is backed by the [`Budget`]: every rule application and
-//! every new node counts against it, and running out is [`Stop::Exhausted`]
-//! (`Unknown(ResourceBudget)`), never a verdict.
+//! argument does not carry over as it stands. Termination is backed by the [`Budget`]: every
+//! rule application and every new node counts against it, and running out is
+//! [`Stop::Exhausted`] (`Unknown(ResourceBudget)`), never a verdict.
 //!
 //! Blocking is pairwise anywhere blocking over full labels, recomputed whenever the `≥`-rule
 //! runs, which makes the calculus terminate in the presence of inverse roles and number
-//! restrictions. Super-role facts are materialised when a role fact is added.
+//! restrictions. Without nominals a node may be blocked by one in another root's tree.
+//! Super-role facts are materialised when a role fact is added.
 //!
 //! Every fact carries the set of branch points it depends on; a clash backjumps to the
 //! latest branch point it depends on (dependency-directed backtracking), and state is
@@ -72,6 +73,19 @@
 //! branch point's own match depends on counts once every alternative but the last has
 //! closed, with what those clashes depended on. Work is bounded by a deterministic step
 //! count; running out is reported as [`Stop::Exhausted`], never as a verdict.
+//!
+//! **Many questions, one graph.** A classification asks the same clauses many times whether
+//! some element can be in `A` and outside `B`. The complete graph of one such question is
+//! where the next one starts: [`Tableau::ask`] adds a root for the new element, and only what
+//! that element causes is left to do. With nominals the first graph is a model of the whole
+//! ontology, without them it is empty. The elements asked for need not all fit into one model
+//! (`{o} ⊑ A ⊔ B` can hold for `x : ∃r.({o} ⊓ ¬A)` and for `y : ∃r.({o} ⊓ ¬B)`, but not for
+//! both), so everything an element causes carries a dependency of its own, next to the branch
+//! points. A clash that depends on no branch point but on an earlier element takes that
+//! element out again ([`Tableau::withdraw`]), and one that depends on the new element alone
+//! is the answer "no". Backtracking to a branch point older than the new element adds the
+//! element again behind it. An element taken out is no loss: what its model showed was read
+//! when its question was answered ([`Tableau::element_labels`]).
 //!
 //! **Data.** Data property edges end in *concrete* nodes: a separate sort that is never
 //! blocked, never the central node of a clause and has no successors. A concrete node's
@@ -112,6 +126,21 @@ type Dep = crate::dependency::Dep<u32>;
 /// on the alternatives after such a close keeps it, and is never read as forced.
 const UNCERTAIN: u32 = u32::MAX;
 
+/// How many steps each of the two attempts of [`Tableau::run`] has the first time.
+const FIRST_ATTEMPT: u64 = 100_000;
+
+/// Dependencies from here up to [`UNCERTAIN`] are no branch points: `ASKED + i` stands for
+/// the `i`-th element [`Tableau::ask`] added to the graph.
+const ASKED: u32 = 1 << 31;
+
+/// The latest branch point `d` depends on.
+fn latest(d: &Dep) -> Option<u32> {
+    let items = d.items();
+    items[..items.partition_point(|&b| b < ASKED)]
+        .last()
+        .copied()
+}
+
 /// Deterministic work bounds of one tableau run. The same input and budget always give the
 /// same answer; how much work an input takes may change between versions.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -126,7 +155,7 @@ pub struct Budget {
 impl Default for Budget {
     fn default() -> Self {
         Budget {
-            max_steps: 2_000_000,
+            max_steps: 20_000_000,
             max_nodes: 100_000,
         }
     }
@@ -314,6 +343,12 @@ impl NiShape {
 }
 
 impl ClauseIndex {
+    /// Whether a run that gets nowhere starts over with the eager NI-rule
+    /// ([`Tableau::run`]).
+    pub(crate) fn two_attempts(&self) -> bool {
+        !self.ni.is_empty()
+    }
+
     pub(crate) fn new(c: &Clauses) -> ClauseIndex {
         let mut idx = ClauseIndex {
             by_x_atom: vec![Vec::new(); c.atoms.len()],
@@ -385,7 +420,7 @@ struct BlockKey {
     parent_label: (u64, usize),
     /// The roles of the edge from the parent, sorted.
     edge: Vec<u32>,
-    /// The parent, when it is a root.
+    /// The parent, when it is a root and there are nominals.
     root: Option<Node>,
 }
 
@@ -412,6 +447,8 @@ struct NodeData {
     label_hash: u64,
     /// A number no other label state (of any node) has had: renewed on every change.
     label_gen: u64,
+    /// Whether the node is in [`Tableau::unread`].
+    unread: bool,
     /// `adj[n]` = the role expressions `r` with `r(self, n)`.
     adj: FxHashMap<Node, Vec<Role>>,
     /// The nodes created with this one as their parent, oldest first.
@@ -449,10 +486,25 @@ enum Undo {
 #[derive(Clone, Debug, Default)]
 struct Scan {
     settled: Node,
-    /// Per node before `settled`: whether it is blocked, and its key when it may block.
-    nodes: Vec<(bool, Option<BlockKey>)>,
+    /// The nodes before `settled`.
+    nodes: Vec<Scanned>,
     /// The nodes that may block, by key, oldest first.
     blockers: FxHashMap<BlockKey, Vec<Node>>,
+    /// How many of `nodes` are blocked directly.
+    blocked: usize,
+}
+
+/// A node the scan has passed.
+#[derive(Clone, Debug, Default)]
+struct Scanned {
+    /// Whether it is blocked, directly or through its parent.
+    blocked: bool,
+    /// The node blocking it directly.
+    by: Option<Node>,
+    /// How many nodes it blocks directly.
+    blocks: u32,
+    /// Its key, when it may block.
+    key: Option<BlockKey>,
 }
 
 /// How many of the counted clauses queued last are compared before one is settled.
@@ -499,6 +551,34 @@ struct Branch {
     nominals: Vec<Node>,
 }
 
+/// The state of the graph at some point: enough to go back to it.
+#[derive(Clone, Debug)]
+struct Back {
+    mark: usize,
+    /// How many branch points were open.
+    level: usize,
+    /// What was queued then (see [`Branch`]).
+    queued: Vec<(Node, Option<Vec<Gain>>)>,
+    nominals: Vec<Node>,
+    /// The choice to open again there, if that is where a branch point was.
+    choice: Option<Choice>,
+}
+
+/// An element [`Tableau::ask`] added to a graph that was complete without it. All it causes
+/// depends on [`Asked::dep`], so it can be taken out again.
+#[derive(Clone, Debug)]
+struct Asked {
+    dep: u32,
+    class: Atom,
+    outside: Option<Atom>,
+    /// Its node, and the length of the trail when that was created.
+    node: Node,
+    mark: usize,
+    /// The state that has nothing which depends on the element: the one before it was added,
+    /// or before the earliest branch point whose alternatives it refuted.
+    back: Back,
+}
+
 /// One tableau run over a fixed clause set.
 #[derive(Clone)]
 pub(crate) struct Tableau<'c> {
@@ -506,6 +586,9 @@ pub(crate) struct Tableau<'c> {
     index: &'c ClauseIndex,
     nodes: Vec<NodeData>,
     roles: FxHashMap<(u32, Node, Node), Dep>,
+    /// The edges that join a root to a blockable node that is not its child, or two blockable
+    /// nodes neither of which is the other's child, oldest first ([`Tableau::unravels`]).
+    off_tree: Vec<(Node, Node)>,
     ineq: FxHashMap<(Node, Node), Dep>,
     /// Per node, the nodes `ineq` keeps it apart from.
     ineq_of: FxHashMap<Node, Vec<Node>>,
@@ -529,7 +612,17 @@ pub(crate) struct Tableau<'c> {
     /// last matched (only clauses that use one of the gains can have new matches).
     only: Vec<Option<Vec<Gain>>>,
     clash: Option<Dep>,
-    forbidden: Option<(Node, Atom)>,
+    /// An atom that is a clash at a node, given what the dependency says.
+    forbidden: Option<(Node, Atom, Dep)>,
+    /// The elements asked for ([`Tableau::ask`]) that may still be in the graph, oldest
+    /// first; while a question is open, the last is the one asked for.
+    asked: Vec<Asked>,
+    /// How many elements were asked for.
+    asks: u32,
+    /// The nodes with a label [`Tableau::element_labels`] has not looked at yet.
+    unread: Vec<Node>,
+    /// Atoms better not chosen for the element asked for, if there is a choice.
+    avoid: FxHashSet<Atom>,
     steps: u64,
     /// The last label generation handed out ([`NodeData::label_gen`]).
     gens: u64,
@@ -621,6 +714,7 @@ impl<'c> Tableau<'c> {
             index,
             nodes: Vec::new(),
             roles: FxHashMap::default(),
+            off_tree: Vec::new(),
             ineq: FxHashMap::default(),
             ineq_of: FxHashMap::default(),
             merges: FxHashMap::default(),
@@ -637,6 +731,10 @@ impl<'c> Tableau<'c> {
             only: Vec::new(),
             clash: None,
             forbidden: None,
+            asked: Vec::new(),
+            asks: 0,
+            unread: Vec::new(),
+            avoid: FxHashSet::default(),
             steps: 0,
             gens: 0,
             same_labels: RefCell::default(),
@@ -664,7 +762,7 @@ impl<'c> Tableau<'c> {
 
     /// Makes deriving `atom` at `node` a clash (the `¬B` of a subsumption test).
     pub(crate) fn forbid(&mut self, node: Node, atom: Atom) {
-        self.forbidden = Some((node, atom));
+        self.forbidden = Some((node, atom, Dep::default()));
     }
 
     pub(crate) fn assert_concept(&mut self, n: Node, a: Atom) {
@@ -730,23 +828,41 @@ impl<'c> Tableau<'c> {
 
     /// After a satisfiable run, the distinct labels of the model's elements: the active
     /// abstract nodes not blocked (a directly blocked node has its blocker's label), each
-    /// sorted.
-    pub(crate) fn element_labels(&self) -> Vec<Vec<Atom>> {
-        let blocked = self.blocked();
-        let mut out: Vec<Vec<Atom>> = (0..self.nodes.len())
-            .filter(|&n| {
-                let node = &self.nodes[n];
-                node.active && !node.concrete && !blocked[n]
-            })
-            .map(|n| {
-                let mut l: Vec<Atom> = self.nodes[n].label.keys().copied().collect();
+    /// sorted. Each label state is reported once, the next time this is called.
+    pub(crate) fn element_labels(&mut self) -> Vec<Vec<Atom>> {
+        let mut out: Vec<Vec<Atom>> = Vec::new();
+        for n in std::mem::take(&mut self.unread) {
+            let n = n as usize;
+            // A node may be in the list twice, or be gone.
+            let new = |node: &mut NodeData| std::mem::take(&mut node.unread);
+            if !self.nodes.get_mut(n).is_some_and(new) {
+                continue;
+            }
+            let node = &self.nodes[n];
+            // The run ended with a scan of every node.
+            if node.active && !node.concrete && !self.scan.nodes[n].blocked {
+                let mut l: Vec<Atom> = node.label.keys().copied().collect();
                 l.sort_unstable();
-                l
-            })
-            .collect();
+                out.push(l);
+            }
+        }
         out.sort_unstable();
         out.dedup();
         out
+    }
+
+    /// The label of `n` is one [`element_labels`](Self::element_labels) has to look at.
+    fn unread(&mut self, n: Node) {
+        let node = &mut self.nodes[n as usize];
+        if !node.unread {
+            node.unread = true;
+            self.unread.push(n);
+        }
+    }
+
+    /// The node of the element asked for last.
+    pub(crate) fn asked_node(&self) -> Node {
+        self.asked.last().expect("a question was asked").node
     }
 
     /// The label of a root node after a satisfiable run: each atom, and whether it holds
@@ -755,10 +871,13 @@ impl<'c> Tableau<'c> {
         // A root a nominal merged into another node has that node's label; its facts hold
         // of `n` only given the merges on the way.
         let (s, dm) = self.canonical_dep(n);
+        // What depends on nothing but the element itself is not a choice.
+        let asked = self.asked.last().filter(|a| a.node == n).map(|a| a.dep);
+        let given = |d: &Dep| d.items().iter().all(|&b| Some(b) == asked);
         let mut out: Vec<(Atom, bool)> = self.nodes[s as usize]
             .label
             .iter()
-            .map(|(&a, d)| (a, dm.is_empty() && d.is_empty()))
+            .map(|(&a, d)| (a, given(&dm) && given(d)))
             .collect();
         out.sort_unstable();
         out
@@ -794,38 +913,201 @@ impl<'c> Tableau<'c> {
         self.scoped = true;
     }
 
+    /// Whether the graph stays a model of the clauses with one more element, in `class` and
+    /// not in `outside`. The graph must be one this returned `Ok` for, or [`run`](Self::run)
+    /// returned `Ok(true)` for (or empty): a complete graph is where the search goes on, so
+    /// that only what the element causes is left to do.
+    ///
+    /// The elements asked for before may stay in the graph, and each is taken out once the
+    /// search shows that something fails because of it: `Ok(false)` depends on the new
+    /// element alone. After `Ok(true)` the element is one of the graph's; after `Ok(false)`
+    /// it is gone. After an error the graph is of no more use, and the question is open: there
+    /// is no second attempt here, and no search for a model that can be confirmed.
+    pub(crate) fn ask(
+        &mut self,
+        class: Atom,
+        outside: Option<Atom>,
+        avoid: FxHashSet<Atom>,
+        max_steps: u64,
+    ) -> Result<bool, Stop> {
+        (self.steps, self.budget.max_steps) = (0, max_steps);
+        self.probes.set(0);
+        self.avoid = avoid;
+        let back = self.here();
+        self.asked.push(Asked {
+            dep: ASKED + self.asks,
+            class,
+            outside,
+            node: 0,
+            mark: 0,
+            back,
+        });
+        self.asks += 1;
+        self.place();
+        let r = self.run_inner();
+        self.forbidden = None;
+        if r == Ok(false) {
+            let gone = self.asked.pop().expect("pushed above");
+            self.go_back(gone.back);
+        }
+        r
+    }
+
+    /// Whether [`ask`](Self::ask) can go on from this graph: not where a branch was closed
+    /// without a clash, since what fails then may fail only because of that.
+    pub(crate) fn askable(&self) -> bool {
+        !self.unconfirmed
+            && self.undecided.is_none()
+            && self.nodes.len() < self.budget.max_nodes / 2
+    }
+
+    /// Adds the element asked for last.
+    fn place(&mut self) {
+        let mark = self.trail.len();
+        let node = self.add_root();
+        let asked = self.asked.last_mut().expect("a question is open");
+        (asked.node, asked.mark) = (node, mark);
+        let (class, dep) = (asked.class, Dep::single(asked.dep));
+        self.forbidden = asked.outside.map(|b| (node, b, dep.clone()));
+        self.add_concept(node, class, &dep);
+    }
+
+    /// Whether the elements asked for that `d` depends on may still be in the graph.
+    fn still_asked(&self, d: &Dep) -> bool {
+        let items = d.items().iter();
+        let mut asked = items.filter(|&&b| (ASKED..UNCERTAIN).contains(&b));
+        asked.all(|&b| self.asked.iter().any(|a| a.dep == b))
+    }
+
+    /// Going back to the branch point `at` removed the element asked for last, and maybe others
+    /// before it: adds it again. `kept` is what the facts added since depend on.
+    fn place_again(&mut self, at: Back, kept: &Dep) {
+        let current = self.asked.pop().expect("a question is open");
+        let gone = |a: &Asked| a.back.mark > at.mark;
+        // Where an element caused some of those facts, only the branch point as it was at first
+        // has nothing that depends on it.
+        self.asked.retain(|a| !gone(a) || kept.contains(a.dep));
+        for a in self.asked.iter_mut().filter(|a| gone(a)) {
+            a.back = at.clone();
+        }
+        let back = match (gone(&current), kept.contains(current.dep)) {
+            (false, _) => current.back,
+            (true, true) => at,
+            (true, false) => self.here(),
+        };
+        self.asked.push(Asked { back, ..current });
+        self.place();
+    }
+
+    /// The state now.
+    fn here(&self) -> Back {
+        Back {
+            mark: self.trail.len(),
+            level: self.branches.len(),
+            queued: self.queued_nodes(),
+            nominals: self.nominal_todo.clone(),
+            choice: None,
+        }
+    }
+
+    /// Restores the state `back`.
+    fn go_back(&mut self, back: Back) {
+        self.branches.truncate(back.level);
+        self.undo_to(back.mark);
+        self.requeue(back.queued, &back.nominals);
+        if let Some(choice) = back.choice {
+            self.open(choice);
+        }
+    }
+
+    /// Takes the latest element out that `clash`, which depends on no branch point, depends
+    /// on, but not the one asked for last; `false` when there is none.
+    fn withdraw(&mut self, clash: &Dep) -> bool {
+        let Some((_, earlier)) = self.asked.split_last() else {
+            return false;
+        };
+        let Some(i) = earlier.iter().rposition(|a| clash.contains(a.dep)) else {
+            let asked = self.asked.last().map(|a| a.dep);
+            debug_assert!(
+                clash
+                    .items()
+                    .iter()
+                    .all(|&b| b == UNCERTAIN || Some(b) == asked),
+                "a clash depends on an element that is gone"
+            );
+            return false;
+        };
+        let gone = self.asked.remove(i);
+        self.asked
+            .retain(|a| a.back.mark < gone.back.mark || a.dep == ASKED + self.asks - 1);
+        let mark = gone.back.mark;
+        self.go_back(gone.back);
+        // The element asked for came later: it is added again to what is left.
+        let here = self.here();
+        let asked = self.asked.last_mut().expect("a question is open");
+        if asked.back.mark >= mark {
+            asked.back = here;
+        }
+        self.place();
+        true
+    }
+
     /// Runs the calculus to completion: `Ok(true)` when a clash-free complete graph was
-    /// built, `Ok(false)` when every branch closed on a clash. With nominals and at-most
-    /// restrictions, a first attempt on a third of the budget merges the neighbours an
-    /// at-most restriction at a root counts as usual; when it runs out or cannot confirm its
-    /// model, the run starts over with the NI-rule applied to those merges too (`eager_ni`,
-    /// as HermiT does), on the rest of the budget. The eager rule settles graphs whose
-    /// merges at a root would otherwise keep joining parts of the tree, but slows some that
-    /// the plain attempt decides. The eager attempt also chooses an at-most filler's
+    /// built, `Ok(false)` when every branch closed on a clash.
+    ///
+    /// With nominals and at-most restrictions there are two ways to go about it. The plain
+    /// attempt merges the neighbours an at-most restriction at a root counts as usual. The
+    /// eager one applies the NI-rule to those merges too (`eager_ni`, as HermiT does), which
+    /// settles graphs whose merges at a root would otherwise keep joining parts of the tree,
+    /// but slows some that the plain attempt decides. It also chooses an at-most filler's
     /// superset atom only where the restriction counts ([`Clause::scoped`]), and tries
     /// disjuncts in clause order, where the plain one tries those refuted least often first
     /// ([`disjuncts`](Self::disjuncts)): each order gets stuck on ontologies the other
-    /// settles.
+    /// settles. So they take turns, each from the start and with more steps than the last
+    /// time, until one has an answer: what the other spends stays in proportion to what the
+    /// answer takes, whatever the budget is.
     pub(crate) fn run(&mut self) -> Result<bool, Stop> {
-        let (full, done) = (self.budget.max_steps, self.work());
-        // A budget already spent (by loading the ABox, say) is left to the run to report;
-        // the plain attempt's limit stays within the budget.
-        if self.index.ni.is_empty() || self.eager_ni || done >= full {
+        let full = self.budget.max_steps;
+        // A budget already spent (by loading the ABox, say) is left to the run to report.
+        if !self.index.two_attempts() || self.eager_ni || self.work() >= full {
             return self.run_inner();
         }
         let start = self.clone();
-        self.budget.max_steps = done + (full - done) / 3;
-        let r = self.run_inner();
-        self.budget.max_steps = full;
-        if !matches!(r, Err(Stop::Exhausted | Stop::Unconfirmed)) {
-            return r;
+        let mut steps = FIRST_ATTEMPT;
+        // An attempt that could not confirm its model would end the same way again.
+        let mut open = [true, true];
+        loop {
+            for eager in [false, true] {
+                if !open[usize::from(eager)] {
+                    continue;
+                }
+                let done = self.work();
+                let left = full.saturating_sub(done);
+                // With two attempts left, the plain one never gets more than a third.
+                let limit = match open {
+                    [true, true] if !eager => steps.min(left / 3),
+                    [true, true] if steps < left / 2 => steps,
+                    _ => left,
+                };
+                *self = start.clone();
+                self.probes.set(self.probes.get() + (done - start.work()));
+                self.budget.max_steps = done + limit;
+                if eager {
+                    self.start_eager();
+                }
+                let r = self.run_inner();
+                self.budget.max_steps = full;
+                match r {
+                    Err(Stop::Unconfirmed) => open[usize::from(eager)] = false,
+                    Err(Stop::Exhausted) if limit < left => {}
+                    _ => return r,
+                }
+                if open == [false, false] {
+                    return r;
+                }
+            }
+            steps *= 4;
         }
-        let spent = self.work() - start.work();
-        *self = start;
-        self.eager_ni = true;
-        self.scoped = true;
-        self.probes.set(self.probes.get() + spent);
-        self.run_inner()
     }
 
     fn run_inner(&mut self) -> Result<bool, Stop> {
@@ -890,7 +1172,7 @@ impl<'c> Tableau<'c> {
             match self.apply_keys() {
                 KeyStep::Merged => continue,
                 KeyStep::Unsure => {
-                    self.close_unconfirmed();
+                    self.close_unconfirmed()?;
                     continue;
                 }
                 KeyStep::Done => {}
@@ -905,18 +1187,22 @@ impl<'c> Tableau<'c> {
                 Err(Some((s, w, ni, deps))) => {
                     self.open(Choice::Ni { s, w, ni, deps });
                 }
-                Err(None) => self.close_unconfirmed(),
+                Err(None) => self.close_unconfirmed()?,
             }
         }
     }
 
     /// Closes a complete branch that is not a verdict either way, on every choice made so
     /// far (chronological backtracking), so the search looks for a branch that is.
-    fn close_unconfirmed(&mut self) {
+    fn close_unconfirmed(&mut self) -> Result<(), Stop> {
+        if !self.asked.is_empty() {
+            return Err(Stop::Unconfirmed);
+        }
         self.unconfirmed = true;
         let mut all: Vec<u32> = (0..self.branches.len() as u32).collect();
         all.push(UNCERTAIN);
         self.set_clash(Dep::from_sorted(all));
+        Ok(())
     }
 
     /// Marks `n` as a named individual's node (keys apply to named individuals only).
@@ -1262,6 +1548,7 @@ impl<'c> Tableau<'c> {
             label: FxHashMap::default(),
             label_hash: 0,
             label_gen: self.gens,
+            unread: false,
             adj: FxHashMap::default(),
             children: Vec::new(),
         });
@@ -1275,6 +1562,8 @@ impl<'c> Tableau<'c> {
         self.mark(n);
         if concrete {
             self.touched.push(n);
+        } else {
+            self.unread(n);
         }
         n
     }
@@ -1315,14 +1604,16 @@ impl<'c> Tableau<'c> {
         node.label_gen = self.gens;
         if node.concrete {
             self.touched.push(n);
+        } else {
+            self.unread(n);
         }
         self.unsettle(n);
         self.trail.push(Undo::Concept(n, a));
         self.steps += 1;
-        if let Some((f, fa)) = self.forbidden {
-            let (cf, df) = self.canonical_dep(f);
-            if fa == a && cf == n {
-                self.set_clash(d.union(&df));
+        if let Some((f, fa, given)) = &self.forbidden {
+            let (cf, df) = self.canonical_dep(*f);
+            if *fa == a && cf == n {
+                self.set_clash(d.union(&df).union(given));
             }
         }
         if matches!(self.c.atoms[a as usize], AtomKind::Nominal(_)) {
@@ -1398,6 +1689,9 @@ impl<'c> Tableau<'c> {
             idx: r.idx,
             inv: false,
         };
+        if self.joins_trees(from, to) && !self.nodes[from as usize].adj.contains_key(&to) {
+            self.off_tree.push((from, to));
+        }
         self.nodes[from as usize]
             .adj
             .entry(to)
@@ -1423,6 +1717,12 @@ impl<'c> Tableau<'c> {
             self.mark_for(from, Gain::Edge(fwd));
             self.mark_for(to, Gain::Edge(fwd.inverse()));
         }
+    }
+
+    /// Whether an edge between `a` and `b` is neither one of a tree nor one between roots.
+    fn joins_trees(&self, a: Node, b: Node) -> bool {
+        let (na, nb) = (&self.nodes[a as usize], &self.nodes[b as usize]);
+        a != b && na.parent != Some(b) && nb.parent != Some(a) && !(na.root && nb.root)
     }
 
     fn add_ineq(&mut self, a: Node, b: Node, d: &Dep) {
@@ -1462,12 +1762,12 @@ impl<'c> Tableau<'c> {
             self.set_clash(clash);
             return;
         }
-        if let Some((f, fa)) = self.forbidden {
+        if let Some((f, fa, given)) = &self.forbidden {
             // The forbidden node becomes `s`: a forbidden atom `s` already has is a clash.
-            let (cf, df) = self.canonical_dep(f);
+            let (cf, df) = self.canonical_dep(*f);
             if cf == t {
-                if let Some(ds) = self.nodes[s as usize].label.get(&fa) {
-                    let clash = d.union(ds).union(&df);
+                if let Some(ds) = self.nodes[s as usize].label.get(fa) {
+                    let clash = d.union(ds).union(&df).union(given);
                     self.set_clash(clash);
                     return;
                 }
@@ -2074,7 +2374,16 @@ impl<'c> Tableau<'c> {
             alts.push(i as u32);
         }
         if !self.eager_ni && self.index.counted[inst.clause as usize].is_none() {
-            alts.sort_by_key(|&i| self.refuted.get(&(inst.clause, i)).copied().unwrap_or(0));
+            let head = &self.c.clauses[inst.clause as usize].head;
+            let asked = self.asked.last().map(|a| a.node);
+            let avoided = |i: u32| match head[i as usize] {
+                Head::Concept(a, v) => {
+                    self.avoid.contains(&a) && asked == Some(Self::var(&inst, v))
+                }
+                _ => false,
+            };
+            let refuted = |i: u32| self.refuted.get(&(inst.clause, i)).copied().unwrap_or(0);
+            alts.sort_by_key(|&i| (avoided(i), refuted(i)));
         }
         Choice::Clause(inst, alts)
     }
@@ -2157,12 +2466,7 @@ impl<'c> Tableau<'c> {
         }
         // Why there is a choice matters once the last alternative is forced (`backtrack`).
         let d = Dep::single(level);
-        let mut queued: Vec<(Node, Option<Vec<Gain>>)> = self
-            .dirty
-            .iter()
-            .map(|&n| (n, self.only[n as usize].clone()))
-            .collect();
-        queued.extend(self.centre.map(|x| (x, None)));
+        let queued = self.queued_nodes();
         self.charge(queued.len() + self.nominal_todo.len());
         self.branches.push(Branch {
             mark: self.trail.len(),
@@ -2175,6 +2479,27 @@ impl<'c> Tableau<'c> {
             nominals: self.nominal_todo.clone(),
         });
         self.choose(&choice, 0, &d);
+    }
+
+    /// The nodes queued for matching, and the one being matched ([`Branch::queued`]).
+    fn queued_nodes(&self) -> Vec<(Node, Option<Vec<Gain>>)> {
+        let queued = self.dirty.iter();
+        let mut queued: Vec<_> = queued
+            .map(|&n| (n, self.only[n as usize].clone()))
+            .collect();
+        queued.extend(self.centre.map(|x| (x, None)));
+        queued
+    }
+
+    /// Queues again what was queued at an earlier state.
+    fn requeue(&mut self, queued: Vec<(Node, Option<Vec<Gain>>)>, nominals: &[Node]) {
+        self.nominal_todo.extend_from_slice(nominals);
+        for (n, only) in queued {
+            match only {
+                None => self.mark(n),
+                Some(gains) => gains.into_iter().for_each(|g| self.mark_for(n, g)),
+            }
+        }
     }
 
     fn alternatives(&self, choice: &Choice) -> usize {
@@ -2215,6 +2540,9 @@ impl<'c> Tableau<'c> {
     }
 
     fn backtrack(&mut self, clash: Dep) -> bool {
+        if latest(&clash).is_none() {
+            return self.withdraw(&clash);
+        }
         // What the branch points passed over refuted, which may not depend on them.
         let mut learned: Vec<Refuted> = Vec::new();
         loop {
@@ -2237,8 +2565,11 @@ impl<'c> Tableau<'c> {
             let nodes = self.nodes.len() as Node;
             self.steps += learned.len() as u64;
             learned.retain(|(u, v, d)| {
-                *u.max(v) < nodes && d.items().last().is_none_or(|&last| last < level)
+                *u.max(v) < nodes
+                    && latest(d).is_none_or(|last| last < level)
+                    && self.still_asked(d)
             });
+            let b = self.branches.last_mut().expect("checked above");
             b.apart.append(&mut learned);
             if let Choice::Clause(inst, alts) = &b.choice {
                 let i = alts[b.alt];
@@ -2250,17 +2581,22 @@ impl<'c> Tableau<'c> {
             }
             let apart = b.apart.clone();
             b.acc = b.acc.union(&refuted);
+            let acc = b.acc.clone();
             b.alt += 1;
             let choice = b.choice.clone();
             let alt = b.alt;
             let queued = b.queued.clone();
-            self.nominal_todo.extend_from_slice(&b.nominals);
-            for (n, only) in queued {
-                match only {
-                    None => self.mark(n),
-                    Some(gains) => gains.into_iter().for_each(|g| self.mark_for(n, g)),
-                }
-            }
+            let nominals = b.nominals.clone();
+            // The element asked for is gone when it came after the branch point.
+            let gone = self.asked.last().is_some_and(|a| a.mark >= mark);
+            let at = gone.then(|| Back {
+                mark,
+                level: level as usize,
+                queued: queued.clone(),
+                nominals: nominals.clone(),
+                choice: Some(choice.clone()),
+            });
+            self.requeue(queued, &nominals);
             let n_alts = self.alternatives(&choice);
             let d = if alt + 1 < n_alts {
                 Dep::single(level)
@@ -2271,10 +2607,17 @@ impl<'c> Tableau<'c> {
                 }
                 Self::choice_deps(&choice).union(&b.acc)
             };
+            let mut kept = acc;
             for (u, v, du) in apart {
                 self.add_ineq(u, v, &du);
+                if at.is_some() {
+                    kept = kept.union(&du);
+                }
             }
             self.choose(&choice, alt, &d);
+            if let Some(at) = at {
+                self.place_again(at, &kept);
+            }
             return true;
         }
     }
@@ -2289,6 +2632,7 @@ impl<'c> Tableau<'c> {
                     node.label.remove(&a);
                     node.label_hash = node.label_hash.wrapping_sub(atom_hash(a));
                     node.label_gen = self.gens;
+                    self.unread(n);
                 }
                 Undo::Role(idx, from, to) => {
                     self.unsettle(from.min(to));
@@ -2296,6 +2640,11 @@ impl<'c> Tableau<'c> {
                     let fwd = Role { idx, inv: false };
                     remove_role(&mut self.nodes[from as usize].adj, to, fwd);
                     remove_role(&mut self.nodes[to as usize].adj, from, fwd.inverse());
+                    if self.joins_trees(from, to)
+                        && !self.nodes[from as usize].adj.contains_key(&to)
+                    {
+                        self.off_tree.pop();
+                    }
                 }
                 Undo::Ineq(a, b) => {
                     self.unsettle_around(a);
@@ -2332,9 +2681,12 @@ impl<'c> Tableau<'c> {
                     }
                     self.in_dirty.pop();
                     self.only.pop();
+                    self.unread.pop_if(|n| *n == self.nodes.len() as Node);
                 }
                 Undo::Deactivate(n) => {
                     self.nodes[n as usize].active = true;
+                    // Nothing looked at its label while it was inactive.
+                    self.unread(n);
                     self.unsettle(n);
                 }
                 Undo::Merge(t) => {
@@ -2387,25 +2739,49 @@ impl<'c> Tableau<'c> {
     fn scan_blocked(&mut self, n: Node) -> bool {
         self.probe();
         let node = &self.nodes[n as usize];
-        let (mut blocked, mut key) = (false, None);
+        let mut new = Scanned::default();
         // Concrete nodes are never blocked and never block.
         if node.active && !node.root && !node.concrete {
             let p = node.parent.expect("blockable nodes have a parent");
-            blocked = self.scan.nodes[p as usize].0;
-            if !blocked {
+            new.blocked = self.scan.nodes[p as usize].blocked;
+            if !new.blocked {
                 let k = self.block_key(n, p);
                 // Building and hashing the key is work proportional to its edge.
                 self.charge(k.edge.len());
                 let cands = self.scan.blockers.get(&k).map_or(&[][..], Vec::as_slice);
-                blocked = self.blocker(n, p, cands).is_some();
-                if !blocked {
-                    self.scan.blockers.entry(k.clone()).or_default().push(n);
-                    key = Some(k);
+                new.by = self.blocker(n, p, cands);
+                match new.by {
+                    Some(m) => {
+                        new.blocked = true;
+                        self.scan.nodes[m as usize].blocks += 1;
+                        self.scan.blocked += 1;
+                    }
+                    None => {
+                        self.scan.blockers.entry(k.clone()).or_default().push(n);
+                        new.key = Some(k);
+                    }
                 }
             }
         }
-        self.scan.nodes.push((blocked, key));
+        let blocked = new.blocked;
+        self.scan.nodes.push(new);
         blocked
+    }
+
+    /// Takes the nodes from `settled` on out of the scan.
+    fn unscan(&mut self) {
+        let scan = &mut self.scan;
+        while scan.nodes.len() > scan.settled as usize {
+            let last = scan.nodes.pop().expect("longer than `settled`");
+            if let Some(m) = last.by {
+                scan.nodes[m as usize].blocks -= 1;
+                scan.blocked -= 1;
+            }
+            if let Some(key) = last.key {
+                let same = scan.blockers.get_mut(&key);
+                same.expect("a list per key in the scan").pop();
+            }
+        }
     }
 
     /// The first of `cands`, nodes with the same key as `n` (a child of `p`), that blocks it.
@@ -2418,44 +2794,34 @@ impl<'c> Tableau<'c> {
         })
     }
 
-    fn blocked(&self) -> Vec<bool> {
-        self.blocking().0
-    }
-
-    /// Per node: whether it is blocked (directly or through its parent), whether it blocks
-    /// some node, and the node blocking it directly.
-    fn blocking(&self) -> (Vec<bool>, Vec<bool>, Vec<Option<Node>>) {
-        let len = self.nodes.len();
-        let mut blocked = vec![false; len];
-        let mut blocker = vec![false; len];
-        let mut blocked_by = vec![None; len];
+    /// Per node: whether it is blocked (directly or through its parent), and the node blocking
+    /// it directly, found from the start. The scan keeps the same from one expansion to the
+    /// next.
+    #[cfg(any(test, debug_assertions))]
+    fn blocking(&self) -> Vec<(bool, Option<Node>)> {
+        let mut out: Vec<(bool, Option<Node>)> = Vec::with_capacity(self.nodes.len());
         // Candidate blockers by key; a key match is confirmed on the labels themselves.
         let mut seen: FxHashMap<BlockKey, Vec<Node>> = FxHashMap::default();
-        for n in 0..len {
-            let node = &self.nodes[n];
+        for (n, node) in self.nodes.iter().enumerate() {
+            let n = n as Node;
             // Concrete nodes are never blocked and never block.
             if !node.active || node.root || node.concrete {
+                out.push((false, None));
                 continue;
             }
-            let p = node.parent.expect("blockable nodes have a parent") as usize;
-            if blocked[p] {
-                blocked[n] = true;
+            let p = node.parent.expect("blockable nodes have a parent");
+            if out[p as usize].0 {
+                out.push((true, None));
                 continue;
             }
-            let key = self.block_key(n as Node, p as Node);
-            // Building and hashing the key is work proportional to its edge.
-            self.charge(1 + key.edge.len());
-            let cands = seen.entry(key).or_default();
-            match self.blocker(n as Node, p as Node, cands) {
-                Some(m) => {
-                    blocked[n] = true;
-                    blocker[m as usize] = true;
-                    blocked_by[n] = Some(m);
-                }
-                None => cands.push(n as Node),
+            let cands = seen.entry(self.block_key(n, p)).or_default();
+            let by = self.blocker(n, p, cands);
+            if by.is_none() {
+                cands.push(n);
             }
+            out.push((by.is_some(), by));
         }
-        (blocked, blocker, blocked_by)
+        out
     }
 
     /// Whether a complete, clash-free graph is known to unravel into a model.
@@ -2483,64 +2849,45 @@ impl<'c> Tableau<'c> {
     /// counts the blockable end ([`ni_clause`](Self::ni_clause)), else unconfirmed
     /// (`Err(None)`). A graph with no blocked node is a finite model as it stands.
     fn unravels(&self) -> Result<(), Option<NiMatch>> {
-        let (blocked, blocker, blocked_by) = self.blocking();
-        if !blocked.contains(&true) {
+        if self.scan.blocked == 0 {
             return Ok(());
         }
         let mut unconfirmed = false;
         // (root, blocked neighbour) edges the unravelling drops.
         let mut dropped: Vec<(Node, Node)> = Vec::new();
-        let len = self.nodes.len();
-        // Copied: a blocker or inside a blocker's subtree (parents have smaller ids).
-        let mut copied = vec![false; len];
-        for n in 0..len {
-            let node = &self.nodes[n];
-            if !node.active || node.root {
+        self.charge(self.off_tree.len());
+        for &(a, b) in &self.off_tree {
+            let (na, nb) = (&self.nodes[a as usize], &self.nodes[b as usize]);
+            if !na.active || !nb.active {
                 continue;
             }
-            copied[n] = blocker[n] || node.parent.is_some_and(|p| copied[p as usize]);
-        }
-        for (u, node) in self.nodes.iter().enumerate() {
-            if !node.active || node.concrete {
+            // Only a root's edge to a blockable node is understood.
+            let (s, w) = match (na.root, nb.root) {
+                (true, _) => (a, b),
+                (_, true) => (b, a),
+                _ => return Err(None),
+            };
+            if self.nodes[w as usize].concrete {
+                return Err(None);
+            }
+            let scanned = &self.scan.nodes[w as usize];
+            if scanned.blocked && !self.same_edge(s, w, scanned.by) {
+                // The unravelling drops the edge: the root must not need it.
+                dropped.push((s, w));
                 continue;
             }
-            self.charge(node.adj.len());
-            for &v in node.adj.keys() {
-                let vn = &self.nodes[v as usize];
-                if v as usize == u || !vn.active {
-                    continue;
-                }
-                let tree = node.parent == Some(v) || vn.parent == Some(u as Node);
-                if tree || (node.root && vn.root) {
-                    continue;
-                }
-                // Only a root's edge to a blockable node is understood (each edge is seen
-                // from both ends; take it from the root's).
-                if vn.concrete || !(node.root || vn.root) {
-                    return Err(None);
-                }
-                if !node.root {
-                    continue;
-                }
-                let w = v as usize;
-                if blocked[w] && !self.same_edge(u as Node, v, blocked_by[w]) {
-                    // The unravelling drops the edge: the root must not need it.
-                    dropped.push((u as Node, v));
-                    continue;
-                }
-                let counted = if blocked[w] {
-                    blocked_by[w].is_some_and(|b| self.counts_copies(u as Node, b))
-                } else {
-                    copied[w] && self.counts_copies(u as Node, v)
-                };
-                if counted {
-                    // An at-most restriction at the root that counts the node makes it one of
-                    // the root's few neighbours: the NI-rule names them.
-                    match self.ni_clause(u as Node, v) {
-                        Some((clause, deps)) => return Err(Some((u as Node, v, clause, deps))),
-                        None if self.index.ni.is_empty() => return Err(None),
-                        None => unconfirmed = true,
-                    }
+            let counted = if scanned.blocked {
+                scanned.by.is_some_and(|b| self.counts_copies(s, b))
+            } else {
+                self.copied(w) && self.counts_copies(s, w)
+            };
+            if counted {
+                // An at-most restriction at the root that counts the node makes it one of the
+                // root's few neighbours: the NI-rule names them.
+                match self.ni_clause(s, w) {
+                    Some((clause, deps)) => return Err(Some((s, w, clause, deps))),
+                    None if self.index.ni.is_empty() => return Err(None),
+                    None => unconfirmed = true,
                 }
             }
         }
@@ -2549,6 +2896,24 @@ impl<'c> Tableau<'c> {
         } else {
             Ok(())
         }
+    }
+
+    /// Whether the unravelling copies `w`, a node that is not blocked: it blocks a node, or is
+    /// in the subtree of one that does.
+    fn copied(&self, w: Node) -> bool {
+        let mut n = Some(w);
+        while let Some(m) = n {
+            self.charge(1);
+            let node = &self.nodes[m as usize];
+            if !node.active || node.root {
+                return false;
+            }
+            if self.scan.nodes[m as usize].blocks > 0 {
+                return true;
+            }
+            n = node.parent;
+        }
+        false
     }
 
     /// Whether every root keeps its at-least restrictions without the blocked neighbours
@@ -2767,8 +3132,8 @@ impl<'c> Tableau<'c> {
             edge,
             // A root parent itself: the copy of a blocker hangs from the blocked node's
             // parent, so a blocker under another root, or joined to this one off the tree,
-            // would gain or merge an edge to a root.
-            root: pd.root.then_some(p),
+            // would gain or merge an edge to a root. Without nominals there are no such edges.
+            root: (pd.root && !self.c.nominals.is_empty()).then_some(p),
         }
     }
 
@@ -2803,12 +3168,7 @@ impl<'c> Tableau<'c> {
     /// neighbours an at-least restriction asks for; `false` when there is none. Only one
     /// node at a time: what its successors derive may merge, block or close the later ones.
     fn expand(&mut self) -> bool {
-        while self.scan.nodes.len() > self.scan.settled as usize {
-            if let Some((_, Some(key))) = self.scan.nodes.pop() {
-                let same = self.scan.blockers.get_mut(&key);
-                same.expect("a list per key in the scan").pop();
-            }
-        }
+        self.unscan();
         for x in self.scan.settled..self.nodes.len() as Node {
             let blocked = self.scan_blocked(x);
             let unmet = if blocked || !self.nodes[x as usize].active {
@@ -2877,12 +3237,13 @@ impl<'c> Tableau<'c> {
     #[cfg(debug_assertions)]
     fn assert_scanned(&self) {
         let (probes, known) = (self.probes.replace(0), self.same_labels.take());
-        let blocked = self.blocked();
+        let blocking = self.blocking();
         for x in 0..self.scan.settled {
-            assert_eq!(self.scan.nodes[x as usize].0, blocked[x as usize], "{x}");
-            let settled = blocked[x as usize]
-                || !self.nodes[x as usize].active
-                || self.unmet_at_least(x).is_empty();
+            let (blocked, by) = blocking[x as usize];
+            let scanned = &self.scan.nodes[x as usize];
+            assert_eq!((scanned.blocked, scanned.by), (blocked, by), "{x}");
+            let settled =
+                blocked || !self.nodes[x as usize].active || self.unmet_at_least(x).is_empty();
             if self.over_budget() {
                 // A cut-off check proves nothing.
                 break;
@@ -3009,7 +3370,9 @@ impl<'c> Tableau<'c> {
     /// values; otherwise, on an undecided component, closes the branch as undecided.
     fn datatype_check(&mut self) {
         let seeds: Vec<Node> = if self.recheck_all {
-            (0..self.nodes.len() as Node)
+            // Without nominals an element asked for is a tree of its own.
+            let asked = self.asked.last().filter(|_| self.c.nominals.is_empty());
+            (asked.map_or(0, |a| a.node)..self.nodes.len() as Node)
                 .filter(|&n| self.nodes[n as usize].concrete)
                 .collect()
         } else {
@@ -3461,12 +3824,14 @@ mod tests {
     /// A blocked child of a root is replaced by a copy of its blocker hung from that root.
     /// A blocker under another root that also joins this one off the tree would give its
     /// copy two edges to the same root collapsed into one, so only children of the same
-    /// root block each other.
+    /// root block each other where a nominal can join nodes off the tree.
     #[test]
     fn children_of_different_roots_do_not_block_each_other() {
         let body = r#"
             @prefix : <http://ex/> . @prefix owl: <http://www.w3.org/2002/07/owl#> .
             :D a owl:Class . :s a owl:ObjectProperty .
+            :E owl:equivalentClass [ owl:oneOf ( :o ) ] . :o a owl:NamedIndividual .
+            :E a owl:Class .
             :D owl:equivalentClass [ a owl:Restriction ; owl:onProperty :s ; owl:someValuesFrom :D ] .
         "#;
         let (d, triples) = Graph::parse_to_triples(body, "turtle").unwrap();
@@ -3488,10 +3853,34 @@ mod tests {
         t.add_role(s, p, b, &Dep::default());
         let w = t.new_node(Some(p));
         t.add_role(s, p, w, &Dep::default());
-        assert!(!t.blocked()[w as usize]);
+        assert!(!t.blocking()[w as usize].0);
         let v = t.new_node(Some(p));
         t.add_role(s, p, v, &Dep::default());
-        assert!(t.blocked()[v as usize], "a sibling still blocks");
+        assert!(t.blocking()[v as usize].0, "a sibling still blocks");
+    }
+
+    /// As above without a nominal: no edge joins nodes off the tree, so a node under one root
+    /// is blocked by its like under another.
+    #[test]
+    fn without_nominals_children_of_different_roots_block_each_other() {
+        let (d, c) = setup(
+            r#"
+            @prefix : <http://ex/> . @prefix owl: <http://www.w3.org/2002/07/owl#> .
+            :D a owl:Class . :s a owl:ObjectProperty .
+            :D owl:equivalentClass [ a owl:Restriction ; owl:onProperty :s ; owl:someValuesFrom :D ] .
+        "#,
+        );
+        let index = ClauseIndex::new(&c);
+        let mut t = Tableau::new(&c, &index, Budget::default());
+        let s = Role { idx: 0, inv: false };
+        let (p, q) = (t.add_root(), t.add_root());
+        let b = t.new_node(Some(q));
+        t.add_role(s, q, b, &Dep::default());
+        let w = t.new_node(Some(p));
+        t.add_role(s, p, w, &Dep::default());
+        assert!(t.blocking()[w as usize].0);
+        t.add_concept(p, class(&d, &c, "D"), &Dep::default());
+        assert!(!t.blocking()[w as usize].0, "the parents' labels differ");
     }
 
     /// The dictionary and clauses of the ontology `body`.
@@ -3539,12 +3928,15 @@ mod tests {
                 t.add_concept(n, x, &Dep::default());
             }
         }
-        assert!(t.blocked()[w as usize], "the same label in another order");
+        assert!(
+            t.blocking()[w as usize].0,
+            "the same label in another order"
+        );
         let mark = t.trail.len();
         t.add_concept(w, cc, &Dep::default());
-        assert!(!t.blocked()[w as usize], "a larger label");
+        assert!(!t.blocking()[w as usize].0, "a larger label");
         t.undo_to(mark);
-        assert!(t.blocked()[w as usize], "the label as it was");
+        assert!(t.blocking()[w as usize].0, "the label as it was");
     }
 
     /// A merge queues only what the surviving node gains: an atom it takes over still

@@ -6,27 +6,7 @@
 // Kept separate from the React component so node --test can exercise it with no DOM.
 
 import type { SparqlResults, SparqlTerm } from "./sparq-wasm";
-
-const XSD_STRING = "http://www.w3.org/2001/XMLSchema#string";
-
-/**
- * [OPUS-4.8] sq-11zy — render a SPARQL-JSON term for display, with a compact
- * datatype/lang suffix. A self-contained copy of the REPL's `formatTerm` so this pure
- * helper carries NO cross-module runtime import (the unit-test ts-loader does not rewrite
- * extensionless specifiers, and a value import would not resolve). An undefined term —
- * an unbound projection variable in a row — renders as the empty string.
- */
-function formatTerm(t: SparqlTerm | undefined): string {
-  if (!t) return "";
-  if (t.type === "uri") return `<${t.value}>`;
-  if (t.type === "bnode") return `_:${t.value}`;
-  if (t["xml:lang"]) return `"${t.value}"@${t["xml:lang"]}`;
-  if (t.datatype && t.datatype !== XSD_STRING) {
-    const short = t.datatype.replace("http://www.w3.org/2001/XMLSchema#", "xsd:");
-    return `"${t.value}"^^${short}`;
-  }
-  return `"${t.value}"`;
-}
+import { resultCells } from "./text-results";
 
 /**
  * [OPUS-4.8] sq-11zy — one CLOSED window the engine fired: the half-open `[start, end)`
@@ -53,11 +33,14 @@ export function parseClosedWindows(json: string): ClosedWindow[] {
   }
   return parsed.map((w, i) => {
     if (
-      typeof w !== "object" ||
-      w === null ||
-      typeof (w as Record<string, unknown>).start !== "number" ||
-      typeof (w as Record<string, unknown>).end !== "number" ||
-      typeof (w as Record<string, unknown>).results !== "object"
+      !Number.isSafeInteger(w?.start) ||
+      !Number.isSafeInteger(w?.end) ||
+      w.start < 0 || w.end <= w.start ||
+      !Array.isArray(w.results?.head?.vars) ||
+      !w.results.head.vars.every((v: unknown) => typeof v === "string") ||
+      !Array.isArray(w.results.results?.bindings) ||
+      !w.results.results.bindings.every((row: unknown) =>
+        row !== null && typeof row === "object" && !Array.isArray(row))
     ) {
       throw new Error(`closed window ${i} is not {start,end,results}`);
     }
@@ -80,7 +63,7 @@ export function windowRows(
 
 /**
  * [OPUS-4.8] sq-11zy — render a window's result table as plain string cells (one row per
- * solution, columns in `windowVars` order), reusing the REPL's {@link formatTerm} so the
+ * solution, columns in `windowVars` order), using the shared table renderer so the
  * datatype/lang suffixes match the rest of the site. An unbound variable in a row renders
  * as the empty string. This is what the playground draws into its per-window table.
  */
@@ -88,11 +71,7 @@ export function windowCells(window: ClosedWindow): {
   vars: string[];
   rows: string[][];
 } {
-  const vars = windowVars(window);
-  const rows = windowRows(window).map((binding) =>
-    vars.map((v) => formatTerm(binding[v])),
-  );
-  return { vars, rows };
+  return resultCells(window.results);
 }
 
 /** A compact `[start, end)` label for a window header. */

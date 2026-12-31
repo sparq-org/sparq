@@ -254,3 +254,24 @@ fn as_of_resolves_timestamps_to_the_generation_current_at_that_time() {
         "still-retained history resolves"
     );
 }
+
+/// `max_age` itself is not over age. A generation that seems to come from the future, because the
+/// clock was set back, is kept too.
+#[test]
+fn max_age_is_exact_and_survives_a_clock_that_is_set_back() {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static CLOCK_SECS: AtomicU64 = AtomicU64::new(1_000);
+    fn clock() -> SystemTime {
+        UNIX_EPOCH + Duration::from_secs(CLOCK_SECS.load(Ordering::SeqCst))
+    }
+    let time_travel = TimeTravelConfig { max_generations: 100, max_age: Some(Duration::from_secs(60)) };
+    let ring = GenerationRing::with_config(
+        0u64,
+        RingConfig { retain: 0, time_travel: Some(time_travel), clock },
+    );
+    for (now, oldest) in [(1_060, 0), (1_061, 1), (900, 1), (1_120, 1), (1_122, 4)] {
+        CLOCK_SECS.store(now, Ordering::SeqCst);
+        ring.publish(now, std::iter::empty());
+        assert_eq!(ring.oldest_retained(), oldest, "at {now}");
+    }
+}
