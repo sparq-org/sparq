@@ -166,7 +166,7 @@ the driver script stops at any substring function in the exports of `noir_XPath`
 harness does not know. Then call the new primitive from the multibyte rows and drop the
 conversion.
 
-**Known differences.** In a few places `noir_XPath` v0.3.0 gives
+**Known differences.** In a few places `noir_XPath` v0.3.1 gives
 another answer than SPARQL and XPath. The test function `known_differences` pins its answers of
 today and fails when one changes, so that a repair is noticed. The rows and reasons are in
 `DIFFERENCES` in `src/temporal.rs` and `src/values.rs`:

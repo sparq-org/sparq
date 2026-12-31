@@ -355,6 +355,7 @@ jobs:
           bash scripts/tests/test_ci_free_disk.sh
           shellcheck scripts/ci-fuzz-replay-guard.sh
           bash scripts/ci-fuzz-replay-guard.sh --self-test
+          shellcheck zk/xpath/scripts/run_differential_harness.sh
           shellcheck scripts/disk-guard.sh scripts/tests/test_disk_guard.sh
           bash scripts/disk-guard.sh --dry-run-self-test
           bash scripts/tests/test_disk_guard.sh
