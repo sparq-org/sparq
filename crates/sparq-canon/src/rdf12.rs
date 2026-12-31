@@ -26,7 +26,10 @@
 //! Because the algorithm is structurally the RDFC-1.0 algorithm, on **any input
 //! without triple terms** it produces byte-identical output to the standard
 //! `rdf-canon`-backed path; that agreement is the strongest correctness anchor
-//! and is asserted in the crate's tests against the W3C suite vectors.
+//! and is asserted in the crate's tests against the W3C suite vectors and random
+//! datasets. It escapes literals as Appendix A says, like
+//! [`crate::canonicalize_quads_appendix_a_with`]: the older standard entry points
+//! write the two characters U+FFFE and U+FFFF without an escape.
 //!
 //! ## Triple terms only appear as objects
 //!
@@ -115,7 +118,7 @@ use crate::CanonError;
 use digest::Digest;
 use oxrdf::{BlankNode, GraphName, NamedOrBlankNode, Quad, Term, Triple};
 use sha2::Sha256;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 
 /// The default HNDQ call limit (matches the standard `rdf-canon` path's guard).
 const DEFAULT_HNDQ_CALL_LIMIT: usize = 4000;
@@ -631,7 +634,12 @@ impl CanonState {
     // ---- §4.4(2) build the bnode→quads map, recursing into triple terms ----
 
     fn build_bnode_to_quads(&mut self, dataset: &[Quad]) {
+        let mut seen = HashSet::new();
         for quad in dataset {
+            // A dataset is a set: a quad that the slice repeats counts once.
+            if !seen.insert(quad) {
+                continue;
+            }
             // Collect every distinct bnode label that is a component of this
             // quad (subject/object/graph + any depth of triple-term nesting),
             // and record the quad once for each.

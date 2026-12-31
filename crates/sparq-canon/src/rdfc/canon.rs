@@ -146,6 +146,11 @@ impl CanonicalizationState {
                     .push(quad.into());
             }
         }
+        // [SPARQ PATCH §4] The map lists each quad once for a blank node, also when that node
+        // is two or three of its components. Those entries stand side by side.
+        for quads in self.blank_node_to_quads_map.values_mut() {
+            quads.dedup();
+        }
     }
 
     fn get_quads_for_blank_node(&self, identifier: &String) -> Option<&Vec<Quad>> {
@@ -580,13 +585,13 @@ pub fn canonicalize_core<D: Digest>(
     Ok(state.canonical_issuer.issued_identifiers_map)
 }
 
-/// Existing identifiers in the order `issuer` issued them (upstream keys this on the
-/// issued identifier string; kept as-is so 4.4.3 (5.3.1) output is unchanged).
+/// [SPARQ PATCH §5] Existing identifiers in the order `issuer` issued them. The issued
+/// ones share a prefix and count up, so a shorter one is older: `b9` comes before `b10`.
 fn issued_in_order(issuer: &IdentifierIssuer) -> Vec<&String> {
     let inverted_map: BTreeMap<_, _> = issuer
         .issued_identifiers_map
         .iter()
-        .map(|(k, v)| (v, k))
+        .map(|(k, v)| ((v.len(), v), k))
         .collect();
     inverted_map.into_values().collect()
 }

@@ -238,6 +238,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **sparq-geo:** set operations and buffers of polygons whose sides nearly coincide and
   cross each other are an ordinary error instead of running without an end.
 
+- **sparq-canon, sparq-vc, sparq-zk, @sparq-org/sparq:** two kinds of datasets get the blank
+  node labels that RDFC-1.0 prescribes and other implementations give: those with a statement
+  that names one blank node twice, and those with more than ten blank nodes that can only be told
+  apart together. Signatures and commitments that an earlier version made over such data no
+  longer match. The `rdf12-triple-terms` profile counts a repeated statement once.
+
 - **sparq-core, sparq-cli, sparq-wasm:** Turtle, TriG, N-Triples and N-Quads with triple
   terms nested more than 128 deep are an ordinary error from every loader. Before, some
   loaders overflowed the stack, which ended the process or broke the WebAssembly instance.
