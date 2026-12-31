@@ -275,7 +275,7 @@ form edits lack per-resource permission checks. See [agent tools](../agent-tools
 _(status: Verified against sparq-forms 0.1.10. Caveats: (1) widget scores follow datashapes.org/forms
 with documented (sparq) auto-selection extensions where DASH is manual-only —
 InstancesSelect on sh:class, SubClass on dash:rootClass, Details on sh:node.
-EnumSelect on sh:in goes before InstancesSelect and the date and boolean widgets.
+EnumSelect on sh:in scores 21, ahead of automatic multiline, instance, date and boolean editors.
 (2) SHACL 1.2 sh:targetWhere and SPARQL-valued targets do not drive form
 applicability (sh:targetSubjectsOf/ObjectsOf now do, ranked below
 dash:applicableToClass — sq-vfcxv). (3) SHACL 1.2 counts

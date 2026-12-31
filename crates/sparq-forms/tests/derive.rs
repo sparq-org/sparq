@@ -456,6 +456,20 @@ fn a_closed_list_of_values_is_chosen_from() {
 }
 
 #[test]
+fn closed_lists_outrank_multiline_editors() {
+    for (choices, value) in [
+        (r#""yes"@en "no"@en"#, r#""yes"@en"#),
+        (r#""yes" "no""#, r#""yes""#),
+    ] {
+        let constraints = format!("sh:in ( {choices} ) ; dash:singleLine false");
+        for data in [String::new(), format!("ex:x ex:p {value} .")] {
+            let field = one_field(&constraints, &data);
+            assert_eq!(editor(&field), "EnumSelectEditor", "{constraints} {data}");
+        }
+    }
+}
+
+#[test]
 fn plain_text_can_get_a_language_where_both_are_allowed() {
     let both = "sh:datatype ( xsd:string rdf:langString )";
     for data in ["", "ex:x ex:p \"hello\" .", "ex:x ex:p \"hello\"@en ."] {

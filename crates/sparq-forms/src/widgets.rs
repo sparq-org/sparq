@@ -24,7 +24,7 @@
 //! | `dash:BooleanSelectEditor` | 10 — `xsd:boolean` value or `sh:datatype xsd:boolean`; manual — literal-shaped field without a datatype |
 //! | `dash:DatePickerEditor` | 10 — `xsd:date` value; 5 — `sh:datatype xsd:date` |
 //! | `dash:DateTimePickerEditor` | 10 — `xsd:dateTime` value; 5 — `sh:datatype xsd:dateTime` |
-//! | `dash:EnumSelectEditor` | 12 *(sparq)* — `sh:in` present (DASH: 10, which ties with the pickers) |
+//! | `dash:EnumSelectEditor` | 21 *(sparq)* — `sh:in` present (DASH: 10, which ties with the pickers) |
 //! | `dash:AutoCompleteEditor` | 1 — IRI value, or empty field shaped IRI (`sh:class`, or an `sh:nodeKind` that allows IRIs and no literals) |
 //! | `dash:InstancesSelectEditor` | 12 *(sparq)* — `sh:class` present (DASH: manual) |
 //! | `dash:URIEditor` | 10 — IRI value or empty field, with `sh:nodeKind sh:IRI` and no `sh:class`; manual — other IRI values |
@@ -414,7 +414,7 @@ fn enum_select(ctx: &WidgetContext) -> Suitability {
     // (sparq) 10 in DASH. The list is closed, so it goes before a widget that also
     // accepts other values of the datatype or the class.
     if !ctx.constraints.in_values.is_empty() {
-        return Suitability::Score(12);
+        return Suitability::Score(21);
     }
     Suitability::Unsuitable
 }
@@ -742,10 +742,10 @@ mod tests {
         let r = WidgetRegistry::dash();
         let mut e = c();
         e.in_values = vec![crate::description::TermRef::from_term(&lit("a"))];
-        // (sparq) 12 — DASH gives 10.
+        // (sparq) 21 — DASH gives 10.
         assert_eq!(
             score(&r, true, "EnumSelectEditor", None, &e),
-            Suitability::Score(12)
+            Suitability::Score(21)
         );
         assert_eq!(
             score(&r, true, "EnumSelectEditor", Some(&lit("a")), &c()),
@@ -858,7 +858,7 @@ mod tests {
     #[test]
     fn resolve_editor_picks_best_and_lists_alternatives() {
         let r = WidgetRegistry::dash();
-        // sh:in on a literal: EnumSelect(12) beats TextField(10).
+        // sh:in on a literal: EnumSelect(21) beats TextField(10).
         let e = Constraints {
             in_values: vec![crate::description::TermRef::from_term(&lit("a"))],
             ..Constraints::default()
@@ -870,7 +870,7 @@ mod tests {
         };
         let res = r.resolve_editor(&ctx);
         assert_eq!(res.selected.as_deref(), Some(&*format!("{DASH}EnumSelectEditor")));
-        assert_eq!(res.score, Some(12));
+        assert_eq!(res.score, Some(21));
         // TextField(10) is the first runner-up; TextArea(5) follows.
         assert_eq!(res.alternatives[0], format!("{DASH}TextFieldEditor"));
         assert!(res.alternatives.contains(&format!("{DASH}TextAreaEditor")));

@@ -35,7 +35,7 @@
           "widget": {
             "editor": "http://datashapes.org/dash#EnumSelectEditor",
             "viewer": "http://datashapes.org/dash#LiteralViewer",
-            "score": 12,
+            "score": 21,
             "editor_alternatives": [
               "http://datashapes.org/dash#TextFieldEditor",
               "http://datashapes.org/dash#TextAreaEditor"
