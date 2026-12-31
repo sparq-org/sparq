@@ -94,16 +94,17 @@ fn iri_id(graph: &Graph, iri: &str) -> Option<Id> {
 fn object_id(graph: &Graph, nt: &str) -> Option<Id> {
     // Parse through sparq-core so constraint syntax has exactly the same
     // RDF 1.2/N-Triples semantics as data loading, including escaped literals.
-    let line = format!("<urn:sparq:facet:s> <urn:sparq:facet:p> {nt} .");
-    let parsed = Graph::load_str(&line, "ntriples").ok()?;
-    if parsed.len() != 1 {
+    if nt.contains(['\r', '\n']) {
         return None;
     }
-    let object = parsed
-        .iter_ids()
-        .next()
-        .map(|row| parsed.dict().term(row[2]))?;
-    graph.id_of(&object)
+    let mut line = format!("<urn:sparq:facet:s> <urn:sparq:facet:p> {nt}");
+    // A complete statement with a trailing comment would hide our final dot.
+    if nt.contains('#') && Graph::parse_to_triples(&line, "ntriples").is_ok() {
+        return None;
+    }
+    line.push_str(" .");
+    let (dict, rows) = Graph::parse_to_triples(&line, "ntriples").ok()?;
+    graph.id_of(&dict.term(rows.first()?[2]))
 }
 
 fn matching_subjects(graph: &Graph, predicate: Id, object: Id) -> Vec<Id> {

@@ -30,7 +30,7 @@ LINK = re.compile(
     rf"close[sd]?|fix(?:e[sd])?|resolve[sd]?):?[ \t]+{REF}", re.I)
 # Match the opening fence's length, so a shorter fence inside an example is harmless.
 EXAMPLES = re.compile(
-    r"^ {0,3}(?P<fence>`{3,}|~{3,})[^`\n]*\n.*?(?:^ {0,3}(?P=fence)[`~]*[ \t]*$|\Z)"
+    r"^ {0,3}(?P<fence>(?P<mark>[~`])(?P=mark){2,})[^`\n]*\n.*?(?:^ {0,3}(?P=fence)(?P=mark)*[ \t]*$|\Z)"
     r"|^(?:[ \t]*>|    |\t)[^\n]*|<!--.*?(?:-->|\Z)"
     r"|<(?P<tag>blockquote|code|pre)\b[^>]*>.*?</(?P=tag)>"
     r"|(?<!`)(?P<ticks>`+)(?!`).*?(?<!`)(?P=ticks)(?!`)"

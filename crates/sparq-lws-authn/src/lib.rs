@@ -220,7 +220,8 @@ pub fn is_uri(v: &str) -> bool {
 }
 
 /// An xsd:dateTime / RFC 3339 timestamp (`YYYY-MM-DDThh:mm:ss[.frac](Z|±hh:mm)`; no zone is UTC)
-/// as seconds since the epoch.
+/// as seconds since the epoch. `None` for a date the calendar doesn't have. `24:00:00` is the end
+/// of the day, as in XML Schema, and second 60 a leap second, as in RFC 3339.
 pub fn parse_datetime(s: &str) -> Option<i64> {
     let s = s.trim();
     let (date, rest) = s.split_once(['T', 't'])?;
@@ -251,7 +252,16 @@ pub fn parse_datetime(s: &str) -> Option<i64> {
         field(t.next()?, 2, 2)?,
         field(t.next()?, 2, 2)?,
     );
-    if !(1..=12).contains(&mo) || !(1..=31).contains(&da) || h > 24 || mi > 59 || se > 60 {
+    let leap_year = y % 4 == 0 && (y % 100 != 0 || y % 400 == 0);
+    let days_in_month = match mo {
+        2 => 28 + i64::from(leap_year),
+        4 | 6 | 9 | 11 => 30,
+        1..=12 => 31,
+        _ => return None,
+    };
+    let end_of_day =
+        h == 24 && mi == 0 && se == 0 && frac.is_none_or(|f| f.bytes().all(|c| c == b'0'));
+    if !(1..=days_in_month).contains(&da) || (h > 23 && !end_of_day) || mi > 59 || se > 60 {
         return None;
     }
     let offset = match zone {
@@ -310,6 +320,80 @@ mod tests {
             "2000-03-01T00:00:00+05",
         ] {
             assert_eq!(parse_datetime(bad), None, "{bad:?}");
+        }
+    }
+
+    /// Every day from before the epoch to past the next century without a leap day, counted up.
+    #[test]
+    fn every_day_of_the_calendar_and_no_other_is_read() {
+        let mut days = -25_567; // 1900-01-01
+        for year in 1900..=2101 {
+            let leap = matches!(year, 1904..=2096 if year % 4 == 0);
+            let february = if leap { 29 } else { 28 };
+            for (month, last) in (1..).zip([31, february, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31]) {
+                let at =
+                    |day: u32| parse_datetime(&format!("{year}-{month:02}-{day:02}T00:00:00Z"));
+                for day in 1..=last {
+                    assert_eq!(at(day), Some(days * 86_400), "{year}-{month}-{day}");
+                    days += 1;
+                }
+                assert_eq!(at(0), None, "{year}-{month}-0");
+                assert_eq!(at(last + 1), None, "{year}-{month}-{}", last + 1);
+            }
+        }
+        for (year, leap) in [(1600, true), (2000, true), (2100, false), (2400, true)] {
+            let last = parse_datetime(&format!("{year}-02-29T00:00:00Z"));
+            assert_eq!(last.is_some(), leap, "{year}");
+        }
+        assert_eq!(
+            parse_datetime("0000-01-01T00:00:00Z"),
+            Some(-62_167_219_200)
+        );
+        for month in ["00", "13"] {
+            assert_eq!(parse_datetime(&format!("2000-{month}-01T00:00:00Z")), None);
+        }
+    }
+
+    #[test]
+    fn times_and_zones_are_read_up_to_their_limits() {
+        let day = 951_868_800; // 2000-03-01
+        for (time, seconds) in [
+            ("00:00:01", 1),
+            ("00:01:00", 60),
+            ("01:02:03", 3723),
+            ("23:59:59", 86_399),
+            ("23:59:60", 86_400),
+            ("24:00:00", 86_400),
+            ("24:00:00.00Z", 86_400),
+            ("12:00:00.999Z", 43_200),
+            ("12:00:00z", 43_200),
+            ("12:00:00+01:30", 37_800),
+            ("12:00:00-01:30", 48_600),
+            ("12:00:00+23:59", -43_140),
+            ("12:00:00.5-00:01", 43_260),
+        ] {
+            for t in ["T", "t"] {
+                let text = format!(" 2000-03-01{t}{time}\n");
+                assert_eq!(parse_datetime(&text), Some(day + seconds), "{text:?}");
+            }
+        }
+        for time in [
+            "24:00:01",
+            "24:01:00",
+            "24:00:00.5",
+            "25:00:00",
+            "12:60:00",
+            "12:00:61",
+            "12:00:00.",
+            "12:00:00.5x",
+            "12:00:00+24:00",
+            "12:00:00+00:60",
+            "12:00:00+0100",
+            "1:00:00",
+            "12:00",
+        ] {
+            let text = format!("2000-03-01T{time}");
+            assert_eq!(parse_datetime(&text), None, "{text:?}");
         }
     }
 

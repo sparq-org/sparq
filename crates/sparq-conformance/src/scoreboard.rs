@@ -1339,8 +1339,9 @@ pub const SUITES: &[Suite] = &[
         // sq-pbz04.2.10 — RAISED 51 → 67: ABox graduation (16 tests pass
         // via realize_graph + augment_equivalent_properties); rbox + cdomain + abox now
         // all on in the el-suite CI lane (full shipped feature set). 67 → 72 with the move
-        // to the W3C-hosted export, which selects more rows (no classifier change).
-        ratchet_floor: 72,
+        // to the W3C-hosted export, which selects more rows (no classifier change). 72 → 74:
+        // owl:equivalentProperty and owl:ReflexiveProperty are applied.
+        ratchet_floor: 74,
         floor_basis: "pass — classifier + ABox realiser compute the expected outcome (sparq \
                       EXTENSION over the EL fragment implemented, NOT a full-OWL-2-EL-conformance \
                       claim)",
@@ -1350,9 +1351,9 @@ pub const SUITES: &[Suite] = &[
                each premise classified through classify_graph (TBox closure) then realize_graph \
                (ABox rows + inconsistency verdict), then consistency / inconsistency / positive- \
                / negative-entailment via the shared bnode-homomorphism check (output-vocabulary \
-               completions: datatypes + equivalentClass + equivalentProperty); the 15 audited \
-               permanent divergences (property-chain ABox / reflexive property / annotation \
-               propagation / equivalentProperty extraction / unionOf / anonymous individuals / \
+               completions: datatypes + equivalentClass + equivalentProperty); the 13 audited \
+               permanent divergences (property assertions from a chain or an equivalent \
+               property / annotation propagation / unionOf / anonymous individuals / \
                bottomDataProperty / \
                FunctionalProperty) are reported separately, never faked as passes",
     },

@@ -278,6 +278,24 @@ fn main(bytes: [u8; {bucket}], len: u32, key: [u8;31], other: Field, expected: u
     )
 }
 
+/// The same check for `count` inputs in one program. Starting `nargo` and
+/// loading the program takes longer than one check, so the live test hands over
+/// many inputs at once. `#[fold]` compiles the check once, as a circuit of its
+/// own that `main` calls for each input: a copy for each input would need more
+/// memory than a runner has.
+#[allow(dead_code)]
+pub fn batch_program(datatype: &str, bucket: usize, count: usize) -> String {
+    let check = program(datatype, bucket).replacen("fn main(", "#[fold]\nfn check(", 1);
+    format!(
+        r#"{check}
+struct Input {{ bytes: [u8; {bucket}], len: u32, key: [u8; 31], other: Field, expected: u8 }}
+fn main(inputs: [Input; {count}]) {{
+ for input in inputs {{ check(input.bytes, input.len, input.key, input.other, input.expected); }}
+}}
+"#
+    )
+}
+
 /// Each pair is executed in both directions. The candidate key is constrained
 /// to its own lexical form, and the peer key is checked in the other execution.
 #[allow(dead_code)]

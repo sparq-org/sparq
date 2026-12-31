@@ -56,7 +56,8 @@ another session was faster, GitHub refuses the push and the script tries again f
   ten minutes. Nobody has to clear it: run the same command again.
 - **Hold.** If `main` is broken, run `merge_queue.py hold "<what is broken, and the PR that fixes it>"`.
   Every merge then waits, in every project. The fix merges with `FIXES_MAIN=1`. Afterwards run
-  `merge_queue.py resume`.
+  `merge_queue.py resume`. During a hold, a drain checks only the fix and the caller's own entry,
+  and no entry expires. `resume` starts each entry's time again but keeps its place.
 
 A session that cannot read or change this state cannot merge.
 
@@ -180,7 +181,7 @@ The full-tier list is: `crates/sparq-core`, `crates/sparq-substrate`; every
 authentication / authorisation / access-control / policy surface (`sparq-lws-authn*`,
 `sparq-policy`, `sparq-trust`, `sparq-wac-oracle`, `sparq-secprop-vocab`, and — **whole,
 with no carve-out** — `sparq-lws-core`, `sparq-solid`, `sparq-server`, every other
-`sparq-lws-*` crate, `sparq-lws-crypt`, `sparq-lws-blob-fs` and `sparq-e2ee-ng`); the
+`sparq-lws-*` crate, `sparq-lws-crypt`, `sparq-lws-blob-fs`, `sparq-attest` and `sparq-e2ee-ng`); the
 format decoders and network transports that parse untrusted bytes (`sparq-hdt`,
 `sparq-parse`, `sparq-jsonld`, `sparq-n3-patch`, `sparq-shaclc`, `sparq-terse`, `sparq-http3`,
 `sparq-fedclient`, `sparq-serve`, `sparq-mcp`); the ZK and proof estate
@@ -391,6 +392,7 @@ table names changed (see "Suites on `main` run once for several merges"):
 | `nightly-full-sweep.yml` (site a11y / full-surface visual / cross-browser, tauri smoke) | daily + `workflow_dispatch`, which runs a short smoke mode unless you pass `-f mode=full` |
 | `datalog-souffle.yml` (stratified-Datalog differential against a pinned Soufflé binary, run with `SPARQ_DATALOG_SOUFFLE_REQUIRED=1` so a missing binary fails instead of skipping) | daily + `workflow_dispatch` |
 | `container-scan.yml`, `vectorized-feature-off.yml` | after merges to `main` that touch their inputs + `workflow_dispatch` (container-scan also nightly) |
+| `lws-container.yml` (the Solid server's image: build, start, scan) | after merges to `main` that touch it + version tags + `workflow_dispatch`. Only a tag, or a run on `main` with `-f publish=true`, publishes it |
 
 `nightly-alerts.yml` takes a runner only for a watched run on `main` that ends in
 `failure`, `timed_out` or `startup_failure`. A failing workflow gets one open
@@ -422,7 +424,7 @@ receipt verifier tests, `js`'s ZK package tests for a change to those packages, 
 the tree run in it on every change; the markdown tools, the suites of the CI scripts and
 `actionlint` only when the change has a path they read (`scripts/side_checks.py`). It also checks
 the title and which issues the merge would close; `pr-title` repeats these two after an edit of
-the pull request. (`codeql` and `lws-container` also still carry the trigger: see
+the pull request. (`codeql` also still carries the trigger: see
 `scripts/tests/test_pr_trigger_policy.py`, which holds the complete list with the reason for
 each entry and fails if any other workflow gains one.) Every other informational suite runs after
 merges to `main` and on `workflow_dispatch`, so an author can run one on a branch before
@@ -446,7 +448,8 @@ push can replace a waiting push because it covers all changes since each suite l
 ran. Separate groups by event and by `all` or `due` protect the hourly failure check
 and manual requests for every suite. Active runs finish. All groups share a job
 queue so starts cannot overlap. One job checks out `main` once, starts
-the suites that are due, updates issues and retries jobs that got no runner. A failed
+the suites that are due, updates issues, retries jobs that got no runner and starts a late
+release train. A failed
 step leaves the job red and the remaining steps still run.
 
 `scripts/post_merge_batch.py` starts the suites listed in
@@ -527,7 +530,8 @@ only runs on `main`: dispatch on `main` and let the run wait its turn.
 A pull request therefore no longer shows what only those suites catch: a crate change that
 breaks the receipt verifier, `proof-methods` or a JavaScript package it feeds, the Solid
 conformance scores, and the Windows, mapped and owned storage backings. Dispatch the suite on
-the branch when a change is likely to affect one.
+the branch when a change is likely to affect one. The `lint` job of `ci-main.yml` also compiles the
+released programs for Windows, on Linux, so that a tag is not the first to do it.
 
 **When main is red.** Branch protection requires only `ci-fast`. The full suites run after merging,
 so main can go red after a merge that passed every pre-merge check. The immediate alert and

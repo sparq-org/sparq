@@ -340,6 +340,7 @@ impl PreparedComponentValidator {
             raw: String::new(),
             prefixes: 0,
             is_ask: self.is_ask,
+            shape_variables: self.shape_variables,
         })
     }
 }
@@ -395,6 +396,9 @@ pub(crate) struct PreparedComponentValidator {
     /// The length of the prefix declarations in `raw`.
     pub prefixes: usize,
     pub is_ask: bool,
+    /// The variables that the query reads about its shape. A parameter with the same
+    /// name takes precedence.
+    pub shape_variables: crate::sparql::ShapeVariables,
 }
 
 /// A `sh:sparql` constraint's components (SHACL §5.2): the `sh:select` query,
@@ -581,6 +585,10 @@ pub struct ShapesModel {
     records: Option<RecordOrder>,
     /// Subjects of the statements that some `rdf:reifies` object names.
     reified: rustc_hash::FxHashSet<oxrdf::NamedOrBlankNode>,
+    /// The SHACL instances of `sh:PropertyShape`.
+    property_shapes: rustc_hash::FxHashSet<Term>,
+    /// The shapes that are also classes, so that the instances of the class are a target.
+    shape_classes: rustc_hash::FxHashSet<Term>,
     /// Nodes [`Self::register_expression_shapes`] has already walked.
     expression_nodes: rustc_hash::FxHashSet<Term>,
     /// Shapes that have at least one target — the validation entry points.
@@ -721,6 +729,8 @@ impl ShapesModel {
             by_node: FxHashMap::default(),
             records: None,
             reified: Default::default(),
+            property_shapes: Default::default(),
+            shape_classes: Default::default(),
             expression_nodes: Default::default(),
             targeted: Vec::new(),
             sparql: Vec::new(),
@@ -790,22 +800,22 @@ impl ShapesModel {
             );
         }
 
-        // Top-level shape discovery: explicitly typed shapes plus anything with a target.
-        // (sq-rnkdh) `sh:ShapeClass` (SHACL 1.2) is "a class that is also a
-        // node shape" — discovered as a root here so its constraints are parsed and
-        // its implicit class target registered (it carries neither `sh:NodeShape` nor
-        // an explicit `sh:target*`).
-        let mut roots: Vec<Term> = Vec::new();
-        for class in ["NodeShape", "PropertyShape", "ShapeClass"] {
-            for t in g.triples(None, Some(RDF_TYPE), Some(&iri(&sh(class)))) {
-                roots.push(t[0].clone());
-            }
-        }
+        // Shape discovery: every node that the definition of a shape in SHACL 1.2 Core names,
+        // except the values of other shapes, which are read with those.
+        let mut roots = g.instances_of(&iri(&sh("NodeShape")));
+        let property_shapes = g.instances_of(&iri(&sh("PropertyShape")));
+        roots.extend(property_shapes.iter().cloned());
+        m.property_shapes = property_shapes.into_iter().collect();
+        let typed_shapes: FxHashSet<Term> = roots.iter().cloned().collect();
+        // `sh:ShapeClass` is a subclass of both `sh:NodeShape` and `rdfs:Class`.
+        let mut shape_classes = g.instances_of(&iri(&sh("ShapeClass")));
+        roots.extend(shape_classes.iter().cloned());
         for pred in [
             "targetNode",
             "targetClass",
             "targetSubjectsOf",
             "targetObjectsOf",
+            "targetWhere",
         ] {
             roots.extend(g.subjects_of(&sh(pred)));
         }
@@ -815,37 +825,33 @@ impl ShapesModel {
                 .into_iter()
                 .filter(|condition| matches!(condition, Term::NamedNode(_) | Term::BlankNode(_))),
         );
-        // Implicit class shapes: a node that is an rdfs:Class with SHACL constraints is
-        // itself a node shape (with an implicit class target) per the SHACL spec. Root discovery
-        // previously only collected explicitly-typed shapes and shapes with sh:target* — so an
-        // implicit class shape with neither was never parsed and its constraints silently ignored.
-        // Include rdfs:Class subjects as root candidates; parse_shape only attaches the implicit
-        // target to nodes actually typed rdfs:Class (and a constraint-free class parses to a
-        // no-op shape, which validates nothing). See review 1616.
-        for t in g.triples(None, Some(RDF_TYPE), Some(&iri(RDFS_CLASS))) {
-            roots.push(t[0].clone());
-        }
-        // Conformance expressions may compute the name of an untyped shape.
-        // Resolve named definitions once, before evaluation needs their ids.
-        if !g
-            .subjects_of("http://www.w3.org/ns/shacl-node-expr#conformsToShape")
-            .is_empty()
-            || !g.subjects_of(&sh("conformsToShape")).is_empty()
-        {
-            let mut parameters: FxHashSet<String> =
-                BUILT_IN_PARAMETERS.iter().map(|name| sh(name)).collect();
-            parameters.extend(
-                m.components
-                    .iter()
-                    .flat_map(|component| component.parameters.iter().map(|p| p.predicate.clone())),
-            );
-            for predicate in parameters {
-                roots.extend(
-                    g.subjects_of(&predicate)
-                        .into_iter()
-                        .filter(|node| matches!(node, Term::NamedNode(_))),
-                );
+        // Implicit class targets: a shape that is also a class. The shapes graph can declare
+        // its type, such as `owl:Class`, to be a subclass of `rdfs:Class`.
+        let (typed, others): (Vec<Term>, Vec<Term>) = g
+            .instances_of(&iri(RDFS_CLASS))
+            .into_iter()
+            .partition(|class| typed_shapes.contains(class));
+        shape_classes.extend(typed);
+        for class in crate::view::dedup(shape_classes.clone()) {
+            if matches!(class, Term::BlankNode(_)) {
+                m.ill_formed.push(IllFormedConstruct {
+                    node: class,
+                    predicate: RDF_TYPE.to_string(),
+                    message: "a shape that is also a class must be an IRI".to_string(),
+                });
             }
+        }
+        // A node with the type `rdfs:Class` itself needs no other type to be read as a shape.
+        shape_classes.extend(others.into_iter().filter(|c| g.has_type(c, RDFS_CLASS)));
+        roots.extend(shape_classes.iter().cloned());
+        m.shape_classes = shape_classes.into_iter().collect();
+        // Whatever has a parameter is a shape. The data can name it with `sh:shape`, and an
+        // expression can compute its name, so nothing in this graph needs to refer to it.
+        let custom = m.components.iter().flat_map(|c| &c.parameters);
+        let parameters = BUILT_IN_PARAMETERS.iter().map(|name| sh(name));
+        for predicate in parameters.chain(custom.map(|p| p.predicate.clone())) {
+            let subjects = g.subjects_of(&predicate).into_iter();
+            roots.extend(subjects.filter(|node| matches!(node, Term::NamedNode(_))));
         }
 
         for root in crate::view::dedup(roots) {
@@ -1763,7 +1769,7 @@ impl ShapesModel {
         // one). Recorded, then parsed as the same degenerate no-path shape as
         // before. The untyped `sh:property [ … ]` spelling is checked at its use
         // site (the `sh:property` loop), which this type guard keeps single-shot.
-        if path_objects.is_empty() && g.has_type(node, &sh("PropertyShape")) {
+        if path_objects.is_empty() && self.property_shapes.contains(node) {
             self.record_ill_formed(
                 node,
                 "path",
@@ -1824,8 +1830,10 @@ impl ShapesModel {
             // (sq-rnkdh) SHACL 1.2: a `sh:targetNode` object that is a
             // SPARQL-based node expression (`[ sh:select … ]` / `[ sh:sparqlExpr … ]`)
             // COMPUTES the target nodes; any other object is a literal target node.
+            // A rejected query selects nothing.
             match self.intern_select_expr(g, &t) {
                 Some(idx) => shape.targets.push(Target::Sparql(idx)),
+                None if is_query_expression(g, &t) => {}
                 None => shape.targets.push(Target::Node(t)),
             }
         }
@@ -1877,12 +1885,8 @@ impl ShapesModel {
             let inner = self.shape_id(g, &t);
             shape.targets.push(Target::Where(inner));
         }
-        // Implicit class target: the shape node is itself an rdfs:Class, OR (SHACL
-        // 1.2) an `sh:ShapeClass` — "a class that is also a node shape", usable as
-        // `rdf:type` in place of the `rdfs:Class` + `sh:NodeShape` combination.
-        if matches!(node, Term::NamedNode(_))
-            && (g.has_type(node, RDFS_CLASS) || g.has_type(node, &sh("ShapeClass")))
-        {
+        // Implicit class target: the shape node is itself a class.
+        if matches!(node, Term::NamedNode(_)) && self.shape_classes.contains(node) {
             shape.targets.push(Target::ImplicitClass(node.clone()));
         }
 
@@ -2099,7 +2103,7 @@ impl ShapesModel {
             // above; an explicitly-typed `sh:PropertyShape` records once in its
             // own parse instead. The degenerate child is still interned as before.
             if !matches!(o, Term::Literal(_))
-                && !g.has_type(&o, &sh("PropertyShape"))
+                && !self.property_shapes.contains(&o)
                 && g.objects(&o, &sh("path")).is_empty()
             {
                 self.record_ill_formed(
@@ -2345,7 +2349,8 @@ impl ShapesModel {
     /// — e.g. a plain `sh:targetNode` IRI), or when the derived query is ill-formed
     /// (dropped leniently, like an ill-formed `sh:sparql` — (sq-ehq4g)
     /// but ALSO recorded for the strict channel, fail-closed relative to this
-    /// engine's SPARQL parser). `sh:select` takes precedence over `sh:sparqlExpr`
+    /// engine's SPARQL parser). A query that breaks the pre-binding rules is recorded
+    /// as a failure and dropped too. `sh:select` takes precedence over `sh:sparqlExpr`
     /// when both are present.
     fn intern_select_expr(&mut self, g: &GraphView, node: &Term) -> Option<usize> {
         // Only blank-node / IRI node-expression resources carry these predicates; a
@@ -2388,6 +2393,13 @@ impl ShapesModel {
                 _ => return None, // not a SPARQL node expression — caller's fallback
             },
         }?;
+        if let Err(violation) = prepared.check(&["this"]) {
+            self.pre_binding_failures.push(PreBindingFailure {
+                node: node.clone(),
+                message: violation.message(),
+            });
+            return None;
+        }
         let idx = self.select_exprs.len();
         self.select_exprs.push(prepared);
         Some(idx)
@@ -2785,18 +2797,21 @@ fn discover_components(
         // Validators parse under the component's own `sh:prefixes` (SHACL §6.3),
         // reusing the `sh:declare`/`owl:imports` chasing of the `sh:sparql` path.
         let prefixes = collect_prefixes_from(g, &g.objects(&node, &sh("prefixes")));
-        // (sq-0mjfd) A validator query pre-binds `$this`, `$value` and
-        // each parameter (§6.3); a pre-binding violation in any of the three
-        // validator slots is a FAILURE for this component (the ASK
-        // `unsupported-sparql-006` re-binds `?value`).
-        let mut pre_bound: Vec<&str> = vec!["this", "value"];
+        // (sq-0mjfd) A validator query pre-binds `$this`, `$value`, `$currentShape`,
+        // `$shapesGraph` and each parameter (§6.3); a pre-binding violation in any of the
+        // three validator slots is a FAILURE for this component (the ASK
+        // `unsupported-sparql-006` re-binds `?value`), which then does not run.
+        let mut pre_bound: Vec<&str> = vec!["this", "value", "currentShape", "shapesGraph"];
         for p in &parameters {
             pre_bound.push(p.var.as_str());
         }
-        check_component_validators(g, &node, &prefixes, &pre_bound, failures);
-        let validator = parse_validator(g, &node, "validator", &prefixes);
-        let node_validator = parse_validator(g, &node, "nodeValidator", &prefixes);
-        let property_validator = parse_validator(g, &node, "propertyValidator", &prefixes);
+        if !check_component_validators(g, &node, &prefixes, &pre_bound, failures) {
+            continue;
+        }
+        let slot = |slot: &str| parse_validator(g, &node, slot, &prefixes, &parameters);
+        let validator = slot("validator");
+        let node_validator = slot("nodeValidator");
+        let property_validator = slot("propertyValidator");
         if validator.is_none() && node_validator.is_none() && property_validator.is_none() {
             continue; // no usable validator — skip (lenient)
         }
@@ -2839,13 +2854,15 @@ fn parse_conformance_disallows(g: &GraphView) -> Option<Vec<String>> {
 /// (sq-0mjfd) Records a [`PreBindingFailure`] for each of a component's
 /// validator slots (`sh:validator` / `sh:nodeValidator` / `sh:propertyValidator`)
 /// whose `sh:ask` / `sh:select` query violates the SHACL-SPARQL pre-binding rules.
+/// Returns whether there is none.
 fn check_component_validators(
     g: &GraphView,
     node: &Term,
     prefixes: &str,
     pre_bound: &[&str],
     failures: &mut Vec<PreBindingFailure>,
-) {
+) -> bool {
+    let before = failures.len();
     for slot in ["validator", "nodeValidator", "propertyValidator"] {
         let Some(v) = g.object(node, &sh(slot)) else {
             continue;
@@ -2864,6 +2881,7 @@ fn check_component_validators(
             });
         }
     }
+    failures.len() == before
 }
 
 /// Parses one validator (`local` = `sh:validator` / `sh:nodeValidator` /
@@ -2876,6 +2894,7 @@ fn parse_validator(
     node: &Term,
     local: &str,
     prefixes: &str,
+    parameters: &[ComponentParameter],
 ) -> Option<PreparedComponentValidator> {
     let v = g.object(node, &sh(local))?;
     let (full, prefixes, is_ask) = validator_query(g, &v, prefixes)?;
@@ -2887,12 +2906,16 @@ fn parse_validator(
     if messages.is_empty() {
         messages = g.objects(node, &sh("message"));
     }
+    let shape_variables = prepared
+        .shape_variables()
+        .without(|name| parameters.iter().any(|p| p.var == name));
     Some(PreparedComponentValidator {
         prepared,
         messages: messages.into(),
         raw: full,
         prefixes,
         is_ask,
+        shape_variables,
     })
 }
 
@@ -2916,6 +2939,14 @@ fn validator_query(g: &GraphView, v: &Term, prefixes: &str) -> Option<(String, u
 fn path_substituted_len(select: &str, pp: &str) -> usize {
     let copies = select.matches("PATH").count();
     copies.saturating_mul(pp.len()).saturating_add(select.len())
+}
+
+/// Whether `node` is a SPARQL-based node expression, well-formed or not.
+fn is_query_expression(g: &GraphView, node: &Term) -> bool {
+    !matches!(node, Term::Literal(_))
+        && ["select", "sparqlExpr"]
+            .iter()
+            .any(|key| matches!(g.object(node, &sh(key)), Some(Term::Literal(_))))
 }
 
 /// Substitutes the `$PATH` / `?PATH` query variable (a SHACL property-shape
