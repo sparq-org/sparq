@@ -1,0 +1,14 @@
+{
+ "pr": 8367,
+ "sha": "8220ec2bdaa961178501a5db0a5d6b9c4e91ca03",
+ "title": "fix(introspect): say how many distinct objects each property has",
+ "message": "",
+ "thread": "cmsg_01SxfworQBfyevnJT75QXMSG3rdtuAK47n6BjZdeiKgfBc",
+ "joined": "2026-12-31T04:38:42.831997+00:00",
+ "hold_from": "2026-12-31T04:38:42.831997+00:00",
+ "reruns": 0,
+ "built_with": "",
+ "fixes_main": "",
+ "note": "",
+ "side_check_ok": ""
+}
