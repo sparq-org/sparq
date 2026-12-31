@@ -5832,6 +5832,7 @@ name = "sparq-acbench"
 version = "0.2.1"
 dependencies = [
  "hex",
+ "oxigraph",
  "oxrdf 0.3.3",
  "oxttl 0.2.3",
  "rand 0.8.6",
