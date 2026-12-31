@@ -25,8 +25,11 @@
 
 use sparq_acbench::{
     compile_acp, compile_odrl, compile_wac, oracle_acp, oracle_odrl, oracle_wac, AcModel,
-    AccessMode, Audience, Condition, Decision, Effect, Expressibility, IntentRow, Request, Scope,
+    AccessMode, Audience, Condition, Decision, Effect, Expressibility, GroupMemberships, IntentRow,
+    Request, Scope,
 };
+
+const NO_GROUPS: GroupMemberships = GroupMemberships::new();
 
 // ── fixtures ─────────────────────────────────────────────────────────────────────────
 
@@ -61,9 +64,9 @@ fn read_request(agent: &str, resource: &str) -> Request {
 /// so a per-model regression names the offending oracle in the assertion message.
 fn all_models(request: &Request, intents: &[IntentRow]) -> Vec<(AcModel, Decision)> {
     vec![
-        (AcModel::Wac, oracle_wac(request, intents)),
-        (AcModel::Acp, oracle_acp(request, intents)),
-        (AcModel::Odrl, oracle_odrl(request, intents)),
+        (AcModel::Wac, oracle_wac(request, intents, &NO_GROUPS)),
+        (AcModel::Acp, oracle_acp(request, intents, &NO_GROUPS)),
+        (AcModel::Odrl, oracle_odrl(request, intents, &NO_GROUPS)),
     ]
 }
 
@@ -134,7 +137,7 @@ fn deny_effect_never_allows_acp_odrl() {
     let request = read_request(ALICE, RES);
 
     // ACP: compile carries acp:deny (not acp:allow) …
-    let acp = compile_acp(&deny_row, &[]);
+    let acp = compile_acp(&deny_row, &NO_GROUPS);
     assert!(
         acp.nquads
             .iter()
@@ -149,7 +152,7 @@ fn deny_effect_never_allows_acp_odrl() {
     );
     // … and the oracle denies.
     assert_eq!(
-        oracle_acp(&request, std::slice::from_ref(&deny_row)),
+        oracle_acp(&request, std::slice::from_ref(&deny_row), &NO_GROUPS),
         Decision::Deny,
         "ACP oracle: a matching Deny intent must deny, never spuriously allow"
     );
@@ -171,7 +174,7 @@ fn deny_effect_never_allows_acp_odrl() {
     );
     // … and the oracle denies (Prohibition without Permission → fail-closed).
     assert_eq!(
-        oracle_odrl(&request, std::slice::from_ref(&deny_row)),
+        oracle_odrl(&request, std::slice::from_ref(&deny_row), &NO_GROUPS),
         Decision::Deny,
         "ODRL oracle: a matching Prohibition without Permission must deny"
     );
@@ -189,7 +192,7 @@ fn deny_effect_never_allows_acp_odrl() {
         "compile_wac(Deny) must emit no triples"
     );
     assert_eq!(
-        oracle_wac(&request, std::slice::from_ref(&deny_row)),
+        oracle_wac(&request, std::slice::from_ref(&deny_row), &NO_GROUPS),
         Decision::Deny,
         "WAC oracle: a Deny intent must not produce Allow (anti-vacuity)"
     );
@@ -202,7 +205,7 @@ fn deny_effect_never_allows_acp_odrl() {
 fn allow_effect_compiles_with_allow_polarity() {
     let allow_row = allow_read(ALICE, RES);
 
-    let acp = compile_acp(&allow_row, &[]);
+    let acp = compile_acp(&allow_row, &NO_GROUPS);
     assert!(
         acp.nquads
             .iter()
@@ -254,7 +257,7 @@ fn odrl_permission_overrides_matching_prohibition() {
     };
     let request = read_request(ALICE, RES);
     assert_eq!(
-        oracle_odrl(&request, &[deny_row, allow_row]),
+        oracle_odrl(&request, &[deny_row, allow_row], &NO_GROUPS),
         Decision::Allow,
         "ODRL oracle: Permission must override a matching Prohibition (documented precedence)"
     );
@@ -287,13 +290,21 @@ fn all_except_membership_controls_acp_and_odrl_effects() {
         for (model, non_excluded_decision, excluded_decision) in [
             (
                 AcModel::Acp,
-                oracle_acp(&non_excluded_request, std::slice::from_ref(&row)),
-                oracle_acp(&excluded_request, std::slice::from_ref(&row)),
+                oracle_acp(
+                    &non_excluded_request,
+                    std::slice::from_ref(&row),
+                    &NO_GROUPS,
+                ),
+                oracle_acp(&excluded_request, std::slice::from_ref(&row), &NO_GROUPS),
             ),
             (
                 AcModel::Odrl,
-                oracle_odrl(&non_excluded_request, std::slice::from_ref(&row)),
-                oracle_odrl(&excluded_request, std::slice::from_ref(&row)),
+                oracle_odrl(
+                    &non_excluded_request,
+                    std::slice::from_ref(&row),
+                    &NO_GROUPS,
+                ),
+                oracle_odrl(&excluded_request, std::slice::from_ref(&row), &NO_GROUPS),
             ),
         ] {
             assert_eq!(
@@ -335,12 +346,12 @@ fn condition_gating_flips_decision() {
         ..allow_read(ALICE, RES)
     };
     assert_eq!(
-        oracle_odrl(&request, std::slice::from_ref(&count_ok)),
+        oracle_odrl(&request, std::slice::from_ref(&count_ok), &NO_GROUPS),
         Decision::Allow,
         "ODRL oracle: satisfied Count(1) condition must admit"
     );
     assert_eq!(
-        oracle_odrl(&request, std::slice::from_ref(&count_zero)),
+        oracle_odrl(&request, std::slice::from_ref(&count_zero), &NO_GROUPS),
         Decision::Deny,
         "ODRL oracle: unsatisfied Count(0) condition must deny (gating is load-bearing)"
     );
@@ -361,12 +372,12 @@ fn condition_gating_flips_decision() {
         ..allow_read(ALICE, RES)
     };
     assert_eq!(
-        oracle_odrl(&request, std::slice::from_ref(&in_window)),
+        oracle_odrl(&request, std::slice::from_ref(&in_window), &NO_GROUPS),
         Decision::Allow,
         "ODRL oracle: in-window temporal condition must admit at the pinned instant"
     );
     assert_eq!(
-        oracle_odrl(&request, std::slice::from_ref(&expired)),
+        oracle_odrl(&request, std::slice::from_ref(&expired), &NO_GROUPS),
         Decision::Deny,
         "ODRL oracle: expired temporal window must deny (retention/embargo ground truth)"
     );
@@ -383,7 +394,7 @@ fn condition_gating_flips_decision() {
         ..allow_read(ALICE, RES)
     };
     assert_eq!(
-        oracle_odrl(&request, std::slice::from_ref(&and_one_bad)),
+        oracle_odrl(&request, std::slice::from_ref(&and_one_bad), &NO_GROUPS),
         Decision::Deny,
         "ODRL oracle: And with one unsatisfied arm must deny"
     );
@@ -392,18 +403,18 @@ fn condition_gating_flips_decision() {
     // (Deny), never evaluated as if unconditioned. `count_ok` would admit if the
     // condition were silently dropped, so a condition-ignoring mutant flips these.
     assert_eq!(
-        oracle_wac(&request, std::slice::from_ref(&count_ok)),
+        oracle_wac(&request, std::slice::from_ref(&count_ok), &NO_GROUPS),
         Decision::Deny,
         "WAC oracle: a conditioned Allow row must be skipped, not silently un-conditioned"
     );
     assert_eq!(
-        oracle_acp(&request, std::slice::from_ref(&count_ok)),
+        oracle_acp(&request, std::slice::from_ref(&count_ok), &NO_GROUPS),
         Decision::Deny,
         "ACP oracle: a conditioned Allow row must be skipped, not silently un-conditioned"
     );
     for (model, compiled) in [
         (AcModel::Wac, compile_wac(&count_ok)),
-        (AcModel::Acp, compile_acp(&count_ok, &[])),
+        (AcModel::Acp, compile_acp(&count_ok, &NO_GROUPS)),
     ] {
         assert_eq!(
             compiled.expressibility,

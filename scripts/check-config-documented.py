@@ -4,7 +4,8 @@
 # PROACTIVE / merge-time half of the maintenance flow-on system
 # (research/maintenance-flow-on-automation-design.md §2.1, gate G6). It is a SUBSET
 # of G2 (scripts/gate-api-skill.py) but covers CONFIG rather than `pub` items: a new
-# `sparq-cli` / `sparq-server` CLI flag or `SPARQ_*` env var must be DOCUMENTED in
+# `sparq-cli` / `sparq-server` CLI flag or `SPARQ_*` env var, or a new
+# `SOLID_SERVER_*` env var of `sparq-lws-core`, must be DOCUMENTED in
 # the same change. G2 only sees `pub`-item signatures, so a flag added inside a
 # hand-rolled arg-parser match arm (a string literal, not a `pub` symbol) slips
 # right past it — that is exactly the gap G6 closes.
@@ -16,11 +17,12 @@
 # what sq-ncvq.10 exists to prevent.
 #
 # RULE (G6): when a PR ADDS a new public config knob — a CLI flag literal
-# (`"--flag"`) or a `SPARQ_*` environment variable token — to a sparq-cli /
-# sparq-server `src/**` file, FAIL unless that knob is DOCUMENTED:
+# (`"--flag"`) or a `SPARQ_*` / `SOLID_SERVER_*` environment variable token — to a
+# sparq-cli / sparq-server / sparq-lws-core `src/**` file, FAIL unless that knob is
+# DOCUMENTED:
 #   * it appears as ADDED text in a docs surface in the SAME diff (the crate's
 #     own README.md, the sibling binding crate's README.md, or ANY
-#     skills/**/SKILL.md), OR
+#     page under skills/), OR
 #   * it is ALREADY documented on disk in one of those surfaces (a knob renamed or
 #     rewired in code whose name was previously written down stays covered), OR
 #   * the PR carries the `config-internal` escape-hatch label (design §2.1).
@@ -38,7 +40,8 @@
 #   * a long CLI flag: a double-quoted `"--xxx"` literal (lower-kebab), matching the
 #     hand-rolled arg matchers in crates/sparq-{cli,server}/src/main.rs. Short flags
 #     (`-h`) and the universal `--help` are NOT user config and are ignored.
-#   * an environment variable: a `SPARQ_[A-Z0-9_]+` token.
+#   * an environment variable: a `SPARQ_[A-Z0-9_]+` or `SOLID_SERVER_[A-Z0-9_]+` token.
+#     A token that ends in `_` is a prefix (`SOLID_SERVER_CRYPT_*`), not a variable.
 #
 # CODE-SIDE vs DOC-SIDE extraction (the formats DIFFER, so the extractor MUST too):
 # Rust source writes a flag as a DOUBLE-QUOTED literal (`"--addr"`) — that is what the
@@ -47,22 +50,24 @@
 # double-quote-only extractor applied to both sides therefore recognises EVERY
 # code-defined flag and ZERO documented flags, so it false-positives even on its own
 # compliant path (add a flag + document it in backticks → still reported undocumented).
-# Env vars don't have this skew — `SPARQ_*` is written the same way (no quotes) on both
+# Env vars don't have this skew — they are written the same way (no quotes) on both
 # sides — so the env half is quote-agnostic on both sides and stays as-is.
 # Fix: code_knob_tokens() recognises double-quoted flags (how code defines them);
 # doc_knob_tokens() recognises backtick-started / double-quoted / bare-prose flags (how
 # docs write them, incl. `--flag <ARG>` / `--flag*` / `--flag N`). Both extract
-# `SPARQ_*` identically. The "documented?" test is then a symmetric token-membership
+# the env vars identically. The "documented?" test is then a symmetric token-membership
 # check across the two format conventions.
 #
-# SCOPE: only crates/sparq-cli/src/** and crates/sparq-server/src/** are config
-# surfaces (per the design's "(sparq-cli, sparq-server)"). A new flag/env added in
+# SCOPE: only crates/sparq-cli/src/**, crates/sparq-server/src/** (the design's
+# "(sparq-cli, sparq-server)") and crates/sparq-lws-core/src/**, the third binary with
+# settings of its own, are config surfaces. A new flag/env added in
 # any OTHER crate, a test, or a non-src file never reaches the knob check, so such a
 # PR always passes — a CI-only / library-internal PR can never trip G6.
 #
 # DOCS SURFACES (where a knob is considered "documented"):
-#   * crates/sparq-cli/README.md, crates/sparq-server/README.md
-#   * any skills/**/SKILL.md
+#   * crates/sparq-cli/README.md, crates/sparq-server/README.md,
+#     crates/sparq-lws-core/README.md
+#   * any page under skills/, a SKILL.md or a reference it links
 # These are exactly the surfaces the design names ("the matching SKILL.md / crate
 # README documents it").
 #
@@ -94,15 +99,15 @@ from pathlib import Path
 REPO_ROOT = Path(__file__).resolve().parent.parent
 
 # Config surfaces: only these crates' src/** define user-facing knobs (design §2.1).
-CONFIG_SRC_RE = re.compile(r"^crates/(sparq-cli|sparq-server)/src/.+")
+CONFIG_SRC_RE = re.compile(r"^crates/(sparq-cli|sparq-server|sparq-lws-core)/src/.+")
 
 # Docs surfaces where a knob counts as "documented".
 DOC_READMES = (
     "crates/sparq-cli/README.md",
     "crates/sparq-server/README.md",
+    "crates/sparq-lws-core/README.md",
 )
-SKILL_PREFIX = "skills/"
-SKILL_SUFFIX = "SKILL.md"
+SKILL_DOC_RE = re.compile(r"^skills/.+\.md$")
 
 # Escape-hatch label (design §2.1).
 CONFIG_INTERNAL_LABEL = "config-internal"
@@ -129,9 +134,10 @@ _DOC_FLAG_RE = re.compile(
     r'|"(--[a-z][a-z0-9-]*)"'  # double-quoted:           "--addr"
     r'|(?<![\w`"-])(--[a-z][a-z0-9-]*)\b'  # bare in prose: --addr
 )
-# An environment variable: SPARQ_ + uppercase/underscore/digits. Written identically
-# (no quoting) in both code and docs, so this half is shared verbatim by both sides.
-_ENV_RE = re.compile(r"\bSPARQ_[A-Z0-9_]+\b")
+# An environment variable: SPARQ_ or SOLID_SERVER_ + uppercase/underscore/digits. Written
+# identically (no quoting) in both code and docs, so this half is shared verbatim by both
+# sides. The last character is no underscore: `SOLID_SERVER_CRYPT_` is only a prefix.
+_ENV_RE = re.compile(r"\b(?:SPARQ|SOLID_SERVER)_[A-Z0-9_]*[A-Z0-9]\b")
 
 # Flags that are NOT user config knobs (universal help; short -h handled elsewhere).
 _FLAG_IGNORE = {"--help"}
@@ -194,7 +200,7 @@ def git_diff(base: str) -> tuple[list[str], list[str]]:
 def code_knob_tokens(text: str) -> set[str]:
     """Extract config-knob tokens as a PR INTRODUCES them in code: double-quoted
     `"--flag"` literals (the form the hand-rolled arg matcher compares against) plus
-    `SPARQ_*` env vars. Used on code-diff lines to find what a PR adds."""
+    env vars. Used on code-diff lines to find what a PR adds."""
     flags = {f for f in _CODE_FLAG_RE.findall(text) if f not in _FLAG_IGNORE}
     envs = set(_ENV_RE.findall(text))
     return flags | envs
@@ -203,7 +209,7 @@ def code_knob_tokens(text: str) -> set[str]:
 def doc_knob_tokens(text: str) -> set[str]:
     """Extract config-knob tokens as the DOCS write them down: a flag at the start of
     a markdown backtick span (`--flag`, `--flag <ARG>`, `--flag*`), in double quotes
-    ("--flag"), or bare in prose (--flag), plus `SPARQ_*` env vars. Used on docs
+    ("--flag"), or bare in prose (--flag), plus env vars. Used on docs
     (READMEs / SKILL.md) to test whether a knob is documented. Recognising the
     backtick form — the dominant convention in the docs — is what makes the gate
     symmetric: a code-defined double-quoted flag and its backtick-documented
@@ -264,8 +270,8 @@ def git_added_knobs(path: str, base: str, extractor=code_knob_tokens) -> set[str
 
 def documented_on_disk() -> set[str]:
     """Every knob token already written down in a docs surface in the worktree
-    (the crate READMEs + all SKILL.md). A knob whose name is already here stays
-    covered even when the PR only rewires it in code."""
+    (the crate READMEs + every page under skills/). A knob whose name is
+    already here stays covered even when the PR only rewires it in code."""
     tokens: set[str] = set()
     for rel in DOC_READMES:
         p = REPO_ROOT / rel
@@ -273,7 +279,7 @@ def documented_on_disk() -> set[str]:
             tokens |= doc_knob_tokens(p.read_text(encoding="utf-8", errors="ignore"))
         except OSError:
             continue
-    for sk in REPO_ROOT.glob("skills/**/SKILL.md"):
+    for sk in REPO_ROOT.glob("skills/**/*.md"):
         try:
             tokens |= doc_knob_tokens(sk.read_text(encoding="utf-8", errors="ignore"))
         except OSError:
@@ -287,8 +293,7 @@ def git_doc_added_knobs(changed: list[str], base: str) -> set[str]:
     docs = [
         p
         for p in changed
-        if p in DOC_READMES
-        or (p.startswith(SKILL_PREFIX) and p.endswith(SKILL_SUFFIX))
+        if p in DOC_READMES or SKILL_DOC_RE.match(p)
     ]
     tokens: set[str] = set()
     for p in docs:
@@ -297,7 +302,7 @@ def git_doc_added_knobs(changed: list[str], base: str) -> set[str]:
 
 
 def config_src_changes(changed: list[str]) -> list[str]:
-    """Changed paths under a config surface (sparq-cli/sparq-server src/**)."""
+    """Changed paths under a config surface (CONFIG_SRC_RE)."""
     return [p for p in changed if CONFIG_SRC_RE.match(p)]
 
 
@@ -397,14 +402,14 @@ def main(argv: list[str] | None = None) -> int:
 
     print("G6 new-config/flag→docs: FAIL")
     print("\n  These new config knobs were added in code but are documented in")
-    print("  no crate README and no skills/**/SKILL.md:")
+    print("  no crate README and no page under skills/:")
     for knob, src in undocumented:
         print(f"    - {knob}   (added in {src})")
     print(
-        "\nA new public config key / CLI flag / SPARQ_* env var must be documented "
+        "\nA new public config key / CLI flag / env var must be documented "
         "in the SAME change (research/maintenance-flow-on-automation-design.md "
         "§2.1, gate G6). Document each knob in the relevant crate README "
-        "(crates/sparq-cli/README.md or crates/sparq-server/README.md) or the "
+        f"({', '.join(DOC_READMES)}) or the "
         "matching skills/<surface>/SKILL.md — or, if it is genuinely internal and "
         f"not user-facing, add the `{CONFIG_INTERNAL_LABEL}` label with a "
         "justification in the PR body."

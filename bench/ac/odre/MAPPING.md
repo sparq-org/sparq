@@ -68,11 +68,9 @@ compiled policy's `PartyCollection` IRI. It supplies the identical set to both s
 plus `odrl:All` and, for a non-empty agent,
 `odrl:AllAuthenticated`.
 
-**Pinned constants.** `EVAL_INSTANT` and `GRANTED_PURPOSE` duplicate `pub(crate)`
-constants in `sparq_acbench::oracle`. The exporter asserts both against the oracle's
-observable behaviour on startup (an in-window intent must be admitted, an expired one
-refused; the granted purpose admitted, any other refused), so drift aborts the export
-instead of silently re-dating the corpus.
+**Pinned constants.** The instant and the granted purpose are the oracle's own
+(`sparq_acbench::BENCH_EVAL_INSTANT` and `BENCH_GRANTED_PURPOSE`), so the exported corpus
+cannot drift from the decisions it is compared with.
 
 ## 4. Harness interventions (each one a declared deviation)
 

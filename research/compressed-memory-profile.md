@@ -4,10 +4,12 @@ child beads; no implementation in this PR. 2026-07-07. -->
 
 # Block-compressed in-RAM store as a first-class native memory profile
 
-**Status:** decomposition design record (design-only; child beads carry the implementation).
-**Date:** 2026-07-07. **Bead:** sq-7d3dj.32.2 (parent sq-7d3dj.32).
-**Feeds:** the D7 row of `research/perf-dominance-gap-2026-07.md`; composes with
-`research/memory-per-triple-2026-07.md` (the canonical measurement record) and
+**Status:** built, except for the canonical measurement that §9 waits for.
+`SPARQ_STORE_PROFILE=compressed` selects the profile in `sparq-cli`, `memstat` reports the memory
+([CLI guide](../skills/cli/SKILL.md)), `scripts/bench/compressed-query-delta.sh` compares the two
+profiles, and `scripts/ci-bench.sh` watches the size. **Date:** 2026-07-07. **Bead:** sq-7d3dj.32.2
+(parent sq-7d3dj.32). **Feeds:** the D7 row of `research/perf-dominance-gap-2026-07.md`; composes
+with `research/memory-per-triple-2026-07.md` (the canonical measurement record) and
 `research/compressed-perms-verdict.md` (the on-disk analogue's adopted format + latency data).
 
 ---

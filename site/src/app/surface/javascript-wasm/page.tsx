@@ -37,15 +37,14 @@ export default function JavascriptWasmSurfacePage() {
           >
             RDF/JS
           </a>{" "}
-          surface that runs unchanged in Node &ge; 18 and the browser; this very site
-          uses it for every live demo, and the panels below run against one seeded store
-          in your tab.
+          surface for Node &ge; 18 and the browser. The demo panels use one seeded
+          wasm store in your tab.
         </p>
       }
       capabilities={[
         {
           title: "SparqStore (RDF/JS)",
-          body: "fromString / fromCompressed, query() yielding Map-like Bindings, idiomatic terms, plus the raw Store class for SPARQL-JSON strings.",
+          body: "fromString / fromCompressed, query() yielding Map-like Bindings, idiomatic terms, plus queryJson() for SPARQL-JSON strings.",
         },
         {
           title: "Dataset — RDF/JS DatasetCore",
@@ -53,18 +52,18 @@ export default function JavascriptWasmSurfacePage() {
         },
         {
           title: "Streaming cursors",
-          body: "Iterate large SELECT results in batches without materialising the whole table.",
+          body: "Read SELECT results in batches in JavaScript. Wasm prepares the full result first.",
         },
         {
           title: "RDF/JS match() / countQuads() / count()",
-          body: "The standard Source interface, plus a solution count read from the index without building every binding.",
+          body: "match() returns an array. Use asSource() for streams and count() for SELECT solution counts.",
         },
         {
           title: "applyDelta / SPARQL Update",
           body: "Apply quad-level deltas or SPARQL Update to mutate the store in place.",
         },
       ]}
-      runsNote="This is the engine — every live demo on this site calls this API; in Node it loads the same wasm binary, and in the browser it streams it on first use, never on import."
+      runsNote="The ESM entry loads the engine on first use. Node reads the wasm file from disk and the browser fetches it."
       reproduce="npm i @sparq-org/sparq"
       caveat={
         <p>
@@ -72,10 +71,9 @@ export default function JavascriptWasmSurfacePage() {
           SELECT/ASK; CONSTRUCT / DESCRIBE come via{" "}
           <code className="font-mono">queryQuads()</code> (RDF/JS quads),{" "}
           <code className="font-mono">queryQuadsString()</code> (N-Triples) and{" "}
-          <code className="font-mono">queryQuadsStream()</code> — drop to the raw{" "}
-          <code className="font-mono">Store</code> only to skip term materialisation. The
-          lean bundle omits REGEX/REPLACE and the wall-clock query budget (see the SPARQL
-          surface), trading a smaller download for those native-only features.
+          <code className="font-mono">queryQuadsStream()</code>. The npm build includes
+          REGEX and REPLACE. The lean build omits them. Wall-clock query deadlines
+          are native-only.
         </p>
       }
       readmeHref="https://github.com/sparq-org/sparq/tree/main/crates/sparq-wasm"

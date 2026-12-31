@@ -12,7 +12,6 @@
 // an Unofficial Proposal Draft with NO W3C standing — the honesty invariant this section MUST
 // preserve.
 import { test, expect, type Page, type ConsoleMessage } from "@playwright/test";
-import { waitForCoiReload } from "./support";
 
 const BENIGN_RESOURCE_404 = /Failed to load resource:.*\b404\b/i;
 
@@ -28,12 +27,9 @@ function trackConsoleErrors(page: Page): string[] {
   return errors;
 }
 
-// The coi-serviceworker shim reloads the tab ONCE on a fresh visit; wait until that is over before
-// asserting.
 async function gotoSettled(page: Page, route: string): Promise<void> {
   await page.goto(route, { waitUntil: "domcontentloaded" });
   await page.waitForLoadState("networkidle").catch(() => {});
-  await waitForCoiReload(page);
 }
 
 test("the /specs index renders the section header and the template draft card", async ({
@@ -86,4 +82,28 @@ test("a per-spec page renders ReSpec conventions and states it has NO W3C standi
   ).toHaveAttribute("href", /\/specs\/proposed-specifications-template\.pdf$/);
 
   expect(consoleErrors, `console errors: ${consoleErrors.join("\n")}`).toEqual([]);
+});
+
+test("the box of a long formula scrolls only sideways and leaves the formula on its line", async ({
+  page,
+}) => {
+  await gotoSettled(page, "specs/zk-signature-algorithms/");
+  // Narrow, but each formula in a sentence still fits.
+  await page.setViewportSize({ width: 600, height: 720 });
+  const boxes = await page.locator(".math-scroll").evaluateAll((elements) =>
+    elements.map((box) => {
+      const top = () => box.querySelector("math")!.getBoundingClientRect().top;
+      const cutOff = box.scrollHeight - box.clientHeight;
+      const withBox = top();
+      (box as HTMLElement).style.display = "contents";
+      const moved = Math.abs(withBox - top());
+      (box as HTMLElement).style.display = "";
+      return { inSentence: box.tagName === "SPAN", cutOff, moved };
+    }),
+  );
+  expect(new Set(boxes.map((box) => box.inSentence))).toEqual(new Set([true, false]));
+  for (const box of boxes) {
+    expect(box.cutOff).toBe(0);
+    expect(box.moved).toBeLessThan(0.5);
+  }
 });
