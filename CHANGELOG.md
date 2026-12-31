@@ -17,6 +17,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   (sparq-core) and `EmbeddedSparqClient::compact_graph` (sparq-lws-core) fold the log of one
   named graph and leave the other graphs alone. (#7189)
 
+### Fixed
+
+- **sparq-engine:** `=` tells literals with different base directions apart: `"a"@en = "a"@en--ltr` was true. `=` on two triple
+  terms has no answer if that is so for their objects, also when the subjects differ, and `NaN` is equal to itself in them,
+  as SPARQL 1.2 has it.
+
+- **sparq-engine, sparq-shacl:** without the flag `s`, a dot in `REGEX`, `REPLACE` and `sh:pattern` no longer matches a carriage
+  return, as in XPath 3.1.
+
+- **sparq-engine:** the cast of a large number to `xsd:float` is written with the digits that identify it (`100000000000000.0`), and
+  not with all digits of its binary value (`100000000376832.0`).
+
 ## [0.2.0] - 2026-12-30
 
 ### Added

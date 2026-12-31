@@ -565,6 +565,9 @@ impl Parser<'_> {
         if name == "concat" && count > 1 {
             return concat(arguments);
         }
+        if name == "codepoints-to-string" && count == 1 {
+            return characters(arguments.remove(0));
+        }
         let texts = arguments.into_iter().map(one).collect::<Result<Vec<_>, _>>()?;
         Ok(computed(match (name, texts.as_slice()) {
             ("true", []) => "true".into(),
@@ -613,6 +616,18 @@ fn concat(items: Vec<Expr>) -> Result<Expr, String> {
         })
         .collect::<Result<Vec<_>, String>>()?;
     Ok(computed(format!("CONCAT({})", texts.join(", "))))
+}
+
+/// `fn:codepoints-to-string` of integers that are written out: the string itself.
+fn characters(codes: Expr) -> Result<Expr, String> {
+    let codes = match codes {
+        Expr::One(e) => vec![e],
+        Expr::Many(items) => items,
+    };
+    let character = |e: &One| e.text.trim_matches(MARK).parse().ok().and_then(char::from_u32);
+    let text: Option<String> = codes.iter().map(character).collect();
+    let text = text.filter(|t| !t.contains('\0')).ok_or("computed characters")?;
+    Ok(term(&quoted(&text), Some(text)))
 }
 
 /// Reads an XPath expression.

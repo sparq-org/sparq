@@ -35,18 +35,22 @@ const NAME: &str = concat!(
     r"\-.0-9\x{B7}\x{300}-\x{36F}\x{203F}-\x{2040}"
 );
 const SPACE: &str = r" \t\n\r";
+const NO_LINE_END: &str = r"[^\n\r]";
 
 /// The text to give to the `regex` crate for an XPath `pattern`.
 ///
-/// Of `flags`, `x` is applied here and must not be passed on. `i` has to be passed on, and
-/// so do `s` and `m`. For the flag `q`, which makes every character literal, use
-/// `regex::escape` instead.
+/// Of `flags`, `x` is applied here and must not be passed on. `i`, `s` and `m` have to be
+/// passed on: with `s`, the dots stay in the pattern. For the flag `q`, which makes every
+/// character literal, use `regex::escape` instead.
 ///
 /// An error says why the pattern can't be used. `Ok` doesn't mean that it is valid: the
 /// `regex` crate reports the mistakes that it understands the same way.
 pub fn pattern<'a>(pattern: &'a str, flags: &str) -> Result<Cow<'a, str>, &'static str> {
     let skip_space = flags.contains('x') && pattern.contains(is_space);
-    if !skip_space && !pattern.contains(['\\', '[']) {
+    // Without the flag `s`, the dot of XPath stops at a carriage return too.
+    let lines = !flags.contains('s');
+    let rewritten = |c| matches!(c, '\\' | '[') || (lines && c == '.');
+    if !skip_space && !pattern.contains(rewritten) {
         return Ok(Cow::Borrowed(pattern));
     }
     let fold = flags.contains('i');
@@ -59,6 +63,7 @@ pub fn pattern<'a>(pattern: &'a str, flags: &str) -> Result<Cow<'a, str>, &'stat
     while let Some(c) = next(&mut rest) {
         match c {
             '[' => class(&mut rest, &mut out)?,
+            '.' if lines => out.push_str(NO_LINE_END),
             '\\' => match next(&mut rest).ok_or(LONE_BACKSLASH)? {
                 e @ ('p' | 'P') => {
                     let mut name = String::new();
@@ -310,6 +315,18 @@ mod tests {
         }
         assert_eq!(matches("[A-Z-[OI]]", "o", "i"), Some(false));
         assert_eq!(matches("[A-Z-[OI]]", "a", "i"), Some(true));
+    }
+
+    #[test]
+    fn a_dot_ends_at_a_line_end() {
+        for (source, text) in [("^a.b$", "a.b"), ("^a.*b$", "a€b"), (r"^a\..b$", "a.xb"), ("^a[.]b$", "a.b")] {
+            assert_eq!(matches(source, text, ""), Some(true), "{source}");
+        }
+        for (source, text) in [("a.b", "a\nb"), ("a.b", "a\rb"), ("^.*$", "a\r"), (r"a\.b", "axb"), ("a[.]b", "a\rb")] {
+            assert_eq!(matches(source, text, ""), Some(false), "{source}");
+        }
+        assert_eq!(pattern("a.b", "s"), Ok("a.b".into()));
+        assert_eq!(pattern("a.b[.]", "s"), Ok("a.b[.]".into()));
     }
 
     /// `&&`, `--` and `~~` are operators in the regex crate, and `[` opens a class.

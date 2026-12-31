@@ -501,21 +501,15 @@ pub(super) fn eval_exists_inner(
     }))
 }
 
-// Num::neg promotes a decimal beyond i128 to double, and in canonical answers
-// an integer beyond i64 too. Decline these images before the tie recheck can negate the original digits. Nearby
-// values sharing an image also take the typed path, which knows their tier.
-// A scaled decimal with an i128::MIN mantissa already misses the cache.
+// Num::neg promotes a number beyond i128 to double. Decline this image before the tie
+// recheck can negate the original digits. Nearby values sharing it also take the typed path.
+// A scaled decimal with an i128::MIN mantissa already misses the cache. Canonical answers,
+// whose integers end at i64, don't take these shortcuts.
 fn cached_negation(value: f64) -> Option<f64> {
-    (value != i64::MIN as f64 && value != i128::MIN as f64).then_some(-value)
+    (value != i128::MIN as f64).then_some(-value)
 }
 
-// The arithmetic shortcut widens integers to Dec, losing the distinction
-// between i64::MIN (its negation is a double in canonical answers) and the
-// same decimal (it fits).
 fn decimal_negation(d: Dec) -> Option<Dec> {
-    if d.scale == 0 && d.mant == i128::from(i64::MIN) {
-        return None;
-    }
     Some(Dec { mant: d.mant.checked_neg()?, scale: d.scale })
 }
 
@@ -1075,8 +1069,8 @@ pub(super) enum LitKind<'a> {
     Binary(Option<Binary<'a>>),
     /// Another XSD datatype (anyURI, token, …): (datatype IRI, lexical).
     OtherXsd(&'a str, &'a str),
-    /// Language-tagged: (lowercased tag, value).
-    Lang(String, &'a str),
+    /// Language-tagged: (lowercased tag, base direction, value).
+    Lang(String, Option<oxrdf::BaseDirection>, &'a str),
     /// A literal of a NON-XSD (unknown) datatype: open-world, never decidable.
     Unknown,
     NotLiteral,
@@ -1091,7 +1085,7 @@ pub(super) fn lit_kind(v: &Value) -> LitKind<'_> {
                 if l.direction().is_some() && budget::canonical_answers() {
                     return LitKind::Unknown;
                 }
-                return LitKind::Lang(tag.to_ascii_lowercase(), l.value());
+                return LitKind::Lang(tag.to_ascii_lowercase(), l.direction(), l.value());
             }
             let dt = l.datatype();
             if is_numeric_dt(l) {
@@ -1165,14 +1159,14 @@ pub(super) fn values_equal(x: &Value, y: &Value) -> Option<bool> {
             return Some(!term_is_nan_literal(p));
         }
         // RDF 1.2 triple terms compare componentwise, with VALUE equality on the
-        // objects (`<<(:a :b 01)>> = <<(:a :b 1)>>` is true, errors propagate).
+        // objects (`<<(:a :b 01)>> = <<(:a :b 1)>>` is true). An undecided component is
+        // an error even when another component differs.
         if let (Term::Triple(a), Term::Triple(b)) = (p, q) {
             let same = a.subject == b.subject && a.predicate == b.predicate;
-            if !same && !budget::canonical_answers() {
-                return Some(false);
+            // Within a triple term `NaN` is the same value as itself (`sameValue` in SPARQL 1.2).
+            if !budget::canonical_answers() && term_is_nan_literal(&a.object) && term_is_nan_literal(&b.object) {
+                return Some(same);
             }
-            // Under the canonical rules an undecided component is an error even
-            // when another component differs.
             return values_equal(&Value::Term(a.object.clone()), &Value::Term(b.object.clone())).map(|o| o && same);
         }
         if !matches!(p, Term::Literal(_)) || !matches!(q, Term::Literal(_)) {
@@ -1204,8 +1198,8 @@ pub(super) fn values_equal(x: &Value, y: &Value) -> Option<bool> {
         | (_, DateTime(None) | Date(None) | OtherTime(None) | Binary(None)) => None,
         (OtherTime(Some(a)), OtherTime(Some(b))) => a.equals(b),
         (Binary(Some(a)), Binary(Some(b))) => a.compare(b).map(|o| o == Ordering::Equal),
-        // A language-tagged literal equals only a literal with the same (ci) tag.
-        (Lang(t1, v1), Lang(t2, v2)) => Some(t1 == t2 && v1 == v2),
+        // A language-tagged literal equals only a literal with the same (ci) tag and direction.
+        (Lang(t1, d1, v1), Lang(t2, d2, v2)) => Some(t1 == t2 && d1 == d2 && v1 == v2),
         (Lang(..), _) | (_, Lang(..)) => Some(false),
         (OtherXsd(d1, l1), OtherXsd(d2, l2)) if d1 == d2 => Some(l1 == l2),
         // Cross-family, unknown datatypes, unknown XSD pairings: open world -> error.
@@ -1226,8 +1220,8 @@ pub(super) fn value_compare_strict(x: &Value, y: &Value) -> Option<Ordering> {
         (DateTime(a), DateTime(b)) | (Date(a), Date(b)) => compare_time(x, y, a, b),
         // SPARQL maps no ordering operator to these kinds.
         (Lang(..), Lang(..)) | (OtherXsd(..), OtherXsd(..)) if budget::canonical_answers() => None,
-        // Same language tag: compare values (the suites' lenient extension).
-        (Lang(t1, v1), Lang(t2, v2)) if t1 == t2 => Some(v1.cmp(v2)),
+        // Same language tag and direction: compare values (the suites' lenient extension).
+        (Lang(t1, d1, v1), Lang(t2, d2, v2)) if t1 == t2 && d1 == d2 => Some(v1.cmp(v2)),
         (OtherTime(Some(a)), OtherTime(Some(b))) => a.compare(b),
         // Same other-XSD datatype: lexical order.
         (OtherXsd(d1, l1), OtherXsd(d2, l2)) if d1 == d2 => Some(l1.cmp(l2)),
@@ -2805,7 +2799,7 @@ pub(super) fn plain_min1(f: f64) -> String {
 /// [`plain_min1`] with the shortest digits that identify the `f32`.
 fn plain_min1_f32(f: f32) -> String {
     if f.fract() == 0.0 && f.abs() < 1e15 {
-        format!("{f:.1}")
+        format!("{f}.0")
     } else {
         format!("{f}")
     }

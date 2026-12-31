@@ -25,6 +25,9 @@ fn/matches.xml cbcl-matches-051
 fn/matches.xml cbcl-matches-052
 fn/matches.xml cbcl-matches-053
 
+# Regular expressions: with the flag `m`, `^` also matches after a line feed that ends the text.
+fn/matches.xml fn-matches-26
+
 # Regular expressions: accepts syntax of Rust's `regex` crate that XPath doesn't have: \b, \x41,
 # (?i), a quantifier after a quantifier, a lone `]`.
 fn/matches.re.xml re00556

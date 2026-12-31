@@ -1066,9 +1066,9 @@ SPARQL Update `USING` identity behavior.
   per-row type error — the failure outcome is memoised, the semantics are unchanged.
 - **`REGEX` and `REPLACE` take XPath's regular expressions**, rewritten for the `regex` crate by
   `sparq_substrate::xpath_regex`. `[a-z-[aeiou]]` takes the vowels away, `\s` is one of four
-  characters (no no-break space), the flag `x` removes white space outside `[…]` and `#` starts no
-  comment. In a replacement, `$1` to `$N` are groups, `$0` is the match, and `\$` and `\\` are the
-  two characters. Any other `$` or `\` is an error, also `${1}`. The rest differs from XPath:
+  characters (no no-break space), a dot matches `\n` and `\r` only with the flag `s`, the flag `x`
+  removes white space outside `[…]` and `#` starts no comment. In a replacement, `$1` to `$N` are
+  groups, `$0` is the match, and `\$` and `\\` are the two characters. Any other `$` or `\` is an error, also `${1}`. The rest differs from XPath:
   - `\w` includes `_`, and no symbols such as `+`. `REPLACE` accepts a pattern that matches the
     empty string. Both are as in Oxigraph.
   - Extra syntax of the `regex` crate works where XPath has none, such as `\b`, `\x41` and `(?i)`.
