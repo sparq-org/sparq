@@ -1,15 +1,14 @@
 {
  "pr": 8313,
- "sha": "45a0e33b087013b768e8dc266ebe943c59c138b3",
+ "sha": "9f9ac58a4e205f8d7102fdf5699007a79aced35a",
  "title": "feat(cli): full-text search in queries",
  "message": "",
  "thread": "cmsg_01SxfworQBfyevnJT75QXMSGNDRnoou2gtdF51g3ZaPv6U",
  "joined": "2026-12-31T03:38:09.284944+00:00",
- "hold_from": "2026-12-31T03:38:09.284944+00:00",
+ "hold_from": "2026-12-31T05:08:55.475812+00:00",
  "reruns": 0,
  "built_with": "",
  "fixes_main": "",
- "note": "waiting for ci-fast to finish",
- "side_check_ok": "",
- "state": "waiting"
+ "note": "",
+ "side_check_ok": ""
 }
