@@ -572,6 +572,103 @@ impl SignedOutcome {
     }
 }
 
+/// Independent issuer endorsements of the signed threshold pipeline's scalar inputs.
+///
+/// This research profile reuses the existing commitment message and strict Ed25519 check.
+/// Role separation relies on dedicated issuer keys that are never used as holder keys.
+/// The verifier pins the holder-to-issuer mapping and key versions out of band. The issuer
+/// learns the nonce and run terms and already knows the value. No external audit.
+pub mod issuer {
+    use super::*;
+    use crate::MpcError;
+    use std::collections::BTreeMap;
+
+    /// Trusted issuer identifier and dedicated public key for each holder.
+    pub type Issuers = BTreeMap<HolderId, (String, HolderPublicKey)>;
+    /// One detached issuer signature per holder. No openings go to the verifier.
+    pub type Endorsements = BTreeMap<HolderId, [u8; 64]>;
+
+    /// Reconstruct the commitment from the issuer's own authoritative scalar and the
+    /// holder's nonce. Authenticate the holder and approve the run terms before calling.
+    /// Use an issuer-only key. Never take the scalar from the holder's opening.
+    ///
+    /// # Errors
+    /// Rejects a holder absent from the run or a signing key on the holder roster.
+    pub fn endorse(
+        terms: &RunTerms,
+        holder: &HolderId,
+        value: u64,
+        nonce: [u8; 32],
+        issuer: &HolderSigningKey,
+    ) -> Result<[u8; 64], MpcError> {
+        if !terms.roster.iter().any(|(id, _)| id == holder) {
+            return Err(BindingError::NotOnRoster {
+                holder: holder.clone(),
+            }
+            .into());
+        }
+        let public = issuer.public_key();
+        if terms.roster.iter().any(|(_, k)| *k == public) {
+            return Err(MpcError::Protocol("expected a dedicated issuer key".into()));
+        }
+        let opening = InputOpening::from_parts(holder.clone(), vec![value], nonce);
+        Ok(sign_commitment(terms, issuer, &opening).signature)
+    }
+
+    /// Check endorsements against the same commitments used in the signed response.
+    /// Returns the canonical issuer set digest. This function only checks the issuer
+    /// layer. Call [crate::verify_signed_response] first with the same terms and outcome
+    /// to spend the challenge and authenticate the response and holder signatures.
+    ///
+    /// # Errors
+    /// Requires exact roster coverage, distinct key roles, an unambiguous mapping between
+    /// issuer identifiers and keys, and a valid issuer signature for every commitment.
+    pub fn verify(
+        terms: &RunTerms,
+        outcome: &SignedOutcome,
+        issuers: &Issuers,
+        signatures: &Endorsements,
+    ) -> Result<FieldWord, MpcError> {
+        let commitments = one_per_holder(terms, &outcome.commitments, |c| &c.holder)?;
+        if issuers.len() != commitments.len() || signatures.len() != commitments.len() {
+            return Err(MpcError::Protocol(
+                "expected issuer coverage of the roster".into(),
+            ));
+        }
+        let digest = terms.digest();
+        let mut by_id = BTreeMap::new();
+        let mut by_key = BTreeMap::new();
+        for signed in commitments {
+            let holder = &signed.holder;
+            let missing = || BindingError::MissingHolder {
+                holder: holder.clone(),
+            };
+            let (id, key) = issuers.get(holder).ok_or_else(missing)?;
+            let signature = signatures.get(holder).ok_or_else(missing)?;
+            if id.trim().is_empty()
+                || terms.roster.iter().any(|(_, k)| k == key)
+                || by_id.insert(id, key).is_some_and(|old| old != key)
+                || by_key.insert(key, id).is_some_and(|old| old != id)
+            {
+                return Err(MpcError::Protocol(
+                    "expected unambiguous dedicated issuer keys".into(),
+                ));
+            }
+            let message = commitment_message(&digest, holder, &signed.commitment);
+            if !key.verifies(COMMITMENT_SIGNATURE_DOMAIN_TAG, &message, signature) {
+                return Err(BindingError::BadSignature {
+                    holder: holder.clone(),
+                    what: "issuer endorsement",
+                }
+                .into());
+            }
+        }
+        Ok(key_set_digest(
+            &by_id.into_keys().cloned().collect::<Vec<_>>(),
+        ))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
