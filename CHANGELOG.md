@@ -219,6 +219,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   such as `@e` is an error, where it used to give Turtle that could not be loaded. Error
   messages differ and still name the line. (#3709)
 
+- **sparq-hdt:** loading an HDT file is faster, because each term goes into the graph's
+  dictionary once instead of twice. The ids stay the same. `StageTimings`, which only
+  benchmarks use, no longer has `dict_merge`. (#3517)
+
 ### Deprecated
 
 - **sparq-shacl:** `parse_scs` and `parse_scs_to_graph` (`scs::parse`,
