@@ -19,9 +19,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   longer waits for the answer of an execution that started before the write; it executes the query
   itself. When an execution is given up, one waiting request takes over instead of all of them.
 
-- **sparq-serve:** `Writer::restore` moves the epoch of every graph on. Before, answers that the
-  optional `result-cache` feature had stored under the epochs of single graphs still counted as
-  fresh after the whole store was replaced.
+- **sparq-serve:** after `Writer::restore`, the optional `result-cache` feature discards answers
+  that read the old store, even for graphs with no recorded epoch. The public graph epochs and
+  backup formats stay unchanged. A waiting request that takes over an abandoned query cannot
+  repopulate a cleared cache or overwrite a newer answer.
 
 ## [0.2.1] - 2026-12-31
 

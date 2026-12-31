@@ -611,6 +611,25 @@ mod tests {
         assert_eq!(decoded.meta.deletes, 0);
     }
 
+    #[test]
+    fn replacement_epochs_round_trip_in_base_and_delta() {
+        let ring = GenerationRing::new(graph_with(""));
+        let base = ring.current();
+        ring.publish(graph_with(""), [PodId::new("http://ex/known")]);
+        let replaced = ring.publish_replacement(graph_with(""));
+        let mut full = Vec::new();
+        export_base(&replaced, &mut full).unwrap();
+        let (_, meta) = import_base(&full[..]).unwrap();
+        let mut delta = Vec::new();
+        export_delta(&base, &replaced, &mut delta).unwrap();
+        let decoded = import_delta(&delta[..]).unwrap();
+        for epochs in [&meta.epochs, &decoded.meta.epochs] {
+            assert_eq!(epochs, replaced.epochs());
+            assert_eq!(epochs.epoch(&PodId::new("http://ex/known")), 1);
+            assert_eq!(epochs.epoch(&PodId::new("http://ex/unknown")), 0);
+        }
+    }
+
     /// A non-forward range is rejected on export AND on import (fail-closed).
     #[test]
     fn rejects_non_forward_range() {

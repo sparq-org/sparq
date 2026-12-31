@@ -1110,10 +1110,12 @@ fn restore_publishes_new_generation_after_preceding_updates() {
     );
 }
 
-/// A restore replaces the whole store, so it moves the epoch of every pod on, also of one that no
-/// write has named: an answer cached before the restore must not count as fresh after it.
+/// A durable restore invalidates cached answers even for pods with no explicit epoch.
+#[cfg(feature = "result-cache")]
 #[test]
-fn restore_advances_the_epoch_of_every_pod() {
+fn restore_invalidates_pod_answers_without_changing_public_epochs() {
+    use sparq_serve::{Bytes, LeaseOutcome, ReadFootprint, ResultCache, ScopeKey};
+
     let ring = Arc::new(GenerationRing::new(Log::new()));
     let writer = Writer::spawn(
         ring.clone(),
@@ -1124,19 +1126,58 @@ fn restore_advances_the_epoch_of_every_pod() {
         ),
         WriterConfig::default(),
     );
-    let epochs = || {
-        let current = ring.current();
-        ["a", "b", "never written"].map(|pod| current.epochs().epoch(&PodId::from(pod)))
-    };
-
     writer.submit("u0".to_string(), pods(&["a"])).unwrap();
-    assert_eq!(epochs(), [1, 0, 0]);
-    writer.restore(Log::new()).unwrap().expect("restore ok");
-    assert_eq!(epochs(), [2, 1, 1]);
-    writer.submit("u1".to_string(), pods(&["a", "b"])).unwrap();
-    assert_eq!(epochs(), [3, 2, 1]);
-    writer.restore(Log::new()).unwrap().expect("restore ok");
-    assert_eq!(epochs(), [4, 3, 2]);
+    let cache = ResultCache::new();
+    let scope = ScopeKey::unrestricted();
+    let footprint = ReadFootprint::Pods(pods(&["never written"]));
+    for _ in 0..2 {
+        let before = ring.current();
+        let request = || {
+            cache.lease(
+                "ASK {}",
+                scope,
+                "json",
+                footprint.clone(),
+                before.epochs(),
+                before.number(),
+            )
+        };
+        let pending = |snapshot: &sparq_serve::Generation<Log>| {
+            cache.lease(
+                "ASK { ?s ?p ?o }",
+                scope,
+                "json",
+                footprint.clone(),
+                snapshot.epochs(),
+                snapshot.number(),
+            )
+        };
+        let LeaseOutcome::Lead(older) = pending(&before) else {
+            panic!("expected an uncached query");
+        };
+        let LeaseOutcome::Lead(leader) = request() else {
+            panic!("expected a miss after restore");
+        };
+        leader.fulfill(
+            Bytes::from(&b"answer"[..]),
+            before.epochs(),
+            before.number(),
+        );
+        writer.submit("u1".to_string(), pods(&["b"])).unwrap();
+        let other = ring.current();
+        assert!(cache
+            .get("ASK {}", scope, "json", other.epochs(), other.number())
+            .is_some());
+        writer.restore(Log::new()).unwrap().expect("restore ok");
+        let after = ring.current();
+        assert!(matches!(pending(&after), LeaseOutcome::Lead(_)));
+        older.fulfill(Bytes::from(&b"old"[..]), before.epochs(), before.number());
+        assert!(cache
+            .get("ASK {}", scope, "json", after.epochs(), after.number())
+            .is_none());
+        assert_eq!(after.epochs(), other.epochs());
+        assert_eq!(after.epochs().epoch(&PodId::from("never written")), 0);
+    }
 }
 
 /// A restore FAILURE is reported to the caller (inner `Err`) WITHOUT tearing down the writer: the

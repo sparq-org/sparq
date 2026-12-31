@@ -17,9 +17,8 @@ use std::sync::Arc;
 use rustc_hash::FxHashMap;
 
 /// A pod's epoch: a monotonically increasing version counter, bumped each time a
-/// published generation touched the pod, or replaced the whole store. `0` means
-/// "never touched since the ring was created". Only equality/ordering against a
-/// recorded value is meaningful.
+/// published generation touched the pod. `0` means "never touched since the ring
+/// was created". Only equality/ordering against a recorded value is meaningful.
 pub type Epoch = u64;
 
 /// Identifies a pod — in sparq-serve's world, a named graph (the graph IRI).
@@ -64,19 +63,27 @@ impl fmt::Display for PodId {
 ///
 /// Immutable once published (it is reachable only through an `Arc<Generation>`);
 /// the ring derives generation N+1's vector by cloning N's and bumping the touched
-/// pods. Pods absent from the map implicitly have epoch `0`, or the number of
-/// times the whole store was replaced ([`Writer::restore`](crate::Writer::restore)).
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+/// pods. Pods absent from the map implicitly have epoch `0`.
+#[derive(Clone, Debug, Default, Eq)]
 pub struct PodEpochs {
     map: FxHashMap<PodId, Epoch>,
-    /// The epoch of every pod that is not in `map`.
-    absent: Epoch,
+    /// Counts replacements in this live ring only. The cache needs to distinguish
+    /// two snapshots even when no pod has an explicit epoch. This counter is
+    /// outside the public epoch vector and neither backup format persists it.
+    #[cfg(feature = "result-cache")]
+    pub(crate) restore_seq: u64,
+}
+
+impl PartialEq for PodEpochs {
+    fn eq(&self, other: &Self) -> bool {
+        self.map == other.map
+    }
 }
 
 impl PodEpochs {
-    /// The pod's current epoch (`0` if nothing has ever touched the pod).
+    /// The pod's current epoch (`0` if the pod has never been touched).
     pub fn epoch(&self, pod: &PodId) -> Epoch {
-        self.map.get(pod).copied().unwrap_or(self.absent)
+        self.map.get(pod).copied().unwrap_or(0)
     }
 
     /// Number of pods that have been touched at least once.
@@ -99,18 +106,9 @@ impl PodEpochs {
     /// which bumps the *next* generation's freshly cloned vector — published
     /// vectors are never mutated.
     pub(crate) fn bump(&mut self, pod: PodId) -> Epoch {
-        let e = self.map.entry(pod).or_insert(self.absent);
+        let e = self.map.entry(pod).or_insert(0);
         *e += 1;
         *e
-    }
-
-    /// Bumps the epoch of every pod, also of those that no write has named so far:
-    /// the whole store was replaced. Crate-private like [`bump`](Self::bump).
-    pub(crate) fn bump_all(&mut self) {
-        self.absent += 1;
-        for e in self.map.values_mut() {
-            *e += 1;
-        }
     }
 
     /// (sq-o5bi) Sets a pod's epoch to an exact value while RECONSTRUCTING the

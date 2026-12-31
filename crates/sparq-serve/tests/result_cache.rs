@@ -458,6 +458,60 @@ fn clear_forgets_bodies_and_running_executions() {
     assert!(cache.is_empty());
 }
 
+/// A promoted waiter can finish its own request, but cannot reclaim a detached slot.
+#[test]
+fn promotion_after_clear_or_replacement_cannot_publish() {
+    for clear in [true, false] {
+        let cache = ResultCache::new();
+        let epochs = PodEpochs::default();
+        let scope = ScopeKey::unrestricted();
+        let q = "ASK {}";
+        let request =
+            |generation| cache.lease(q, scope, FMT, ReadFootprint::Unbounded, &epochs, generation);
+        let old = lead(request(0));
+        let LeaseOutcome::Wait(waiter) = request(0) else {
+            panic!("expected a waiter");
+        };
+        drop(old);
+        if clear {
+            cache.clear();
+        } else {
+            lead(request(1)).fulfill(b("NEW"), &epochs, 1);
+        }
+        let WaitOutcome::Promoted(promoted) = waiter.wait(ReadFootprint::Unbounded) else {
+            panic!("expected a successor");
+        };
+        promoted.fulfill(b("OLD"), &epochs, 0);
+        if clear {
+            assert!(cache.is_empty());
+        } else {
+            assert_eq!(cache.get(q, scope, FMT, &epochs, 1), Some(b("NEW")));
+        }
+    }
+}
+
+#[test]
+fn abandoning_the_last_waiter_releases_the_slot() {
+    let cache = ResultCache::new();
+    let epochs = PodEpochs::default();
+    let request = || {
+        cache.lease(
+            "ASK {}",
+            ScopeKey::unrestricted(),
+            FMT,
+            ReadFootprint::Unbounded,
+            &epochs,
+            0,
+        )
+    };
+    let leader = lead(request());
+    let waiter = request();
+    drop(leader);
+    assert!(matches!(request(), LeaseOutcome::Wait(_)));
+    drop(waiter);
+    assert!(matches!(request(), LeaseOutcome::Lead(_)));
+}
+
 /// When a leader gives up, one of its waiters executes and the others wait for that one,
 /// as do requests that arrive later.
 #[test]

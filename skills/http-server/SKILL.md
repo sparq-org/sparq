@@ -283,9 +283,13 @@ Library surface re-exported from `sparq_server` (behind the default `server` fea
   graph set (`ScopeKey::of_graphs(AuthIndex::accessible(session, mode))`), **never**
   the WebID — bytes cached for one access scope can never be served to another (an
   access-control correctness invariant, *not* a privacy guarantee). Invalidation is
-  per-pod epoch bumps (`ReadFootprint::Pods`; `Writer::restore` bumps every pod) or the
-  global generation (`ReadFootprint::Unbounded`); single-flight leases dedup a stampede
-  among requests that see the same data; a byte-budget
+  per-pod epoch bumps (`ReadFootprint::Pods`) or the global generation
+  (`ReadFootprint::Unbounded`). Each successful `Writer::restore` also advances a private
+  counter so graph-dependent answers expire even for pods without an epoch entry. Public
+  epochs and backup formats stay unchanged. Use a separate cache for each generation ring.
+  A promoted waiter can answer its original group after a flush or replacement, but cannot
+  cache that answer. Single-flight leases share work among requests that see the same data.
+  A byte-budget
   LRU + admission bound keeps it from caching oversize/streaming bodies. Wiring it
   into the axum endpoint and the canonical perf-validation are follow-ups (the perf
   targets need a canonical host).

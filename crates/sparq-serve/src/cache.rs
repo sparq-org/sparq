@@ -33,7 +33,9 @@
 //!   stale miss and evicts the entry. A query whose footprint is *unbounded* (it
 //!   could read graphs we cannot statically enumerate) records the **global
 //!   generation** number and is invalidated by ANY write — the conservative,
-//!   answer-safe choice.
+//!   answer-safe choice. A successful [`Writer::restore`](crate::Writer::restore) invalidates
+//!   all graph-dependent answers using a private counter in the live ring. Use a separate
+//!   cache for each ring, including a new ring seeded from a backup.
 //!
 //! ## Why scope keying is correctness, not privacy (honest boundary)
 //!
@@ -249,8 +251,11 @@ struct CacheKey {
 #[derive(Clone, Debug)]
 enum Validity {
     /// Bounded footprint: each touched pod and the epoch it had when cached. Fresh
-    /// while every recorded epoch equals the live generation's epoch for that pod.
-    Pods(Vec<(PodId, Epoch)>),
+    /// until a recorded epoch changes or a restore replaces the graphs.
+    Pods {
+        recorded: Vec<(PodId, Epoch)>,
+        restore_seq: u64,
+    },
     /// Unbounded footprint: the global generation number when cached. Fresh while
     /// the live generation number is unchanged.
     Generation(u64),
@@ -260,9 +265,14 @@ impl Validity {
     /// Is an entry recorded with this validity still fresh against the live state?
     fn is_fresh(&self, epochs: &PodEpochs, generation: u64) -> bool {
         match self {
-            Validity::Pods(recorded) => recorded
-                .iter()
-                .all(|(pod, e)| epochs.epoch(pod) == *e),
+            Validity::Pods {
+                recorded,
+                restore_seq,
+            } => {
+                recorded.is_empty()
+                    || (*restore_seq == epochs.restore_seq
+                        && recorded.iter().all(|(pod, e)| epochs.epoch(pod) == *e))
+            }
             Validity::Generation(g) => *g == generation,
         }
     }
@@ -337,9 +347,16 @@ pub struct ResultCache {
     admission_rejects: AtomicU64,
 }
 
+/// Keep the slot while any leader or waiter owns it. Promotion transfers a guard
+/// without inserting a slot, so a flush or replacement permanently detaches it.
+struct Slot {
+    lease: Arc<Lease>,
+    guards: usize,
+}
+
 struct Inner {
     map: FxHashMap<CacheKey, Entry>,
-    leases: FxHashMap<CacheKey, Arc<Lease>>,
+    leases: FxHashMap<CacheKey, Slot>,
     /// Sum of `bytes.len()` over `map` — the live byte budget usage.
     bytes_used: usize,
 }
@@ -362,9 +379,7 @@ pub enum LeaseOutcome {
 /// inserted (subject to admission) and all waiters are woken with them. Dropping
 /// without fulfilling abandons the lease (one waiter becomes the new leader).
 pub struct LeadGuard {
-    cache: Arc<ResultCache>,
-    key: CacheKey,
-    lease: Arc<Lease>,
+    guard: WaitGuard,
     footprint: Footprint,
     fulfilled: bool,
 }
@@ -378,8 +393,13 @@ impl LeadGuard {
     /// wakes all waiters. Returns the same `bytes` for the caller's own use (so the
     /// caller writes its response from the shared `Arc`).
     pub fn fulfill(mut self, bytes: Bytes, epochs: &PodEpochs, generation: u64) -> Bytes {
-        let validity = self.cache.validity_for(&self.footprint, epochs, generation);
-        self.cache.complete_lease(&self.key, &self.lease, bytes.clone(), validity);
+        let guard = &self.guard;
+        let validity = guard
+            .cache
+            .validity_for(&self.footprint, epochs, generation);
+        guard
+            .cache
+            .complete_lease(&guard.key, &guard.lease, bytes.clone(), validity);
         self.fulfilled = true;
         bytes
     }
@@ -389,10 +409,7 @@ impl Drop for LeadGuard {
     fn drop(&mut self) {
         if !self.fulfilled {
             // Abandon: wake waiters with no result so one of them re-leads.
-            let mut inner = self.cache.inner.lock().expect("result cache poisoned");
-            ResultCache::release_locked(&mut inner, &self.key, &self.lease);
-            drop(inner);
-            self.lease.finish(LeaseState::Abandoned);
+            self.guard.lease.finish(LeaseState::Abandoned);
         }
     }
 }
@@ -402,6 +419,20 @@ pub struct WaitGuard {
     cache: Arc<ResultCache>,
     key: CacheKey,
     lease: Arc<Lease>,
+}
+
+impl Drop for WaitGuard {
+    fn drop(&mut self) {
+        let mut inner = self.cache.inner.lock().expect("result cache poisoned");
+        if let Some(slot) = inner.leases.get_mut(&self.key) {
+            if Arc::ptr_eq(&slot.lease, &self.lease) {
+                slot.guards -= 1;
+                if slot.guards == 0 {
+                    inner.leases.remove(&self.key);
+                }
+            }
+        }
+    }
 }
 
 /// What a waiter gets when it stops waiting.
@@ -418,7 +449,7 @@ impl WaitGuard {
     /// exactly one waiter gets [`WaitOutcome::Promoted`] and must execute and fulfill; the
     /// others go on waiting, now for that one.
     pub fn wait(self, footprint: Footprint) -> WaitOutcome {
-        // Scope the `state` guard so it is dropped before we move `self.lease` below.
+        // Release the state lock before transferring the guard to the new leader.
         {
             let mut state = self.lease.state.lock().expect("lease poisoned");
             loop {
@@ -432,18 +463,8 @@ impl WaitGuard {
             }
             *state = LeaseState::Running;
         }
-        // Let later requests wait for this execution too, unless one of them already leads.
-        self.cache
-            .inner
-            .lock()
-            .expect("result cache poisoned")
-            .leases
-            .entry(self.key.clone())
-            .or_insert_with(|| Arc::clone(&self.lease));
         WaitOutcome::Promoted(LeadGuard {
-            cache: self.cache,
-            key: self.key,
-            lease: self.lease,
+            guard: self,
             footprint,
             fulfilled: false,
         })
@@ -554,20 +575,29 @@ impl ResultCache {
             return LeaseOutcome::Hit(bytes);
         }
         // Existing lease on the same data ⇒ wait. Otherwise ⇒ lead.
-        let running = inner.leases.get(&key);
-        if let Some(lease) = running.filter(|l| l.validity.is_fresh(epochs, generation)) {
+        let running = inner.leases.get_mut(&key);
+        if let Some(slot) = running.filter(|s| s.lease.validity.is_fresh(epochs, generation)) {
+            slot.guards += 1;
             return LeaseOutcome::Wait(WaitGuard {
                 cache: Arc::clone(self),
-                lease: Arc::clone(lease),
+                lease: Arc::clone(&slot.lease),
                 key,
             });
         }
         let lease = Lease::new(self.validity_for(&footprint, epochs, generation));
-        inner.leases.insert(key.clone(), Arc::clone(&lease));
+        inner.leases.insert(
+            key.clone(),
+            Slot {
+                lease: Arc::clone(&lease),
+                guards: 1,
+            },
+        );
         LeaseOutcome::Lead(LeadGuard {
-            cache: Arc::clone(self),
-            key,
-            lease,
+            guard: WaitGuard {
+                cache: Arc::clone(self),
+                key,
+                lease,
+            },
             footprint,
             fulfilled: false,
         })
@@ -612,11 +642,10 @@ impl ResultCache {
     /// Derives the [`Validity`] record for a footprint against the live state.
     fn validity_for(&self, footprint: &Footprint, epochs: &PodEpochs, generation: u64) -> Validity {
         match footprint {
-            Footprint::Pods(pods) => Validity::Pods(
-                pods.iter()
-                    .map(|p| (p.clone(), epochs.epoch(p)))
-                    .collect(),
-            ),
+            Footprint::Pods(pods) => Validity::Pods {
+                recorded: pods.iter().map(|p| (p.clone(), epochs.epoch(p))).collect(),
+                restore_seq: epochs.restore_seq,
+            },
             Footprint::Unbounded => Validity::Generation(generation),
         }
     }
@@ -641,7 +670,10 @@ impl ResultCache {
     /// Removes `lease` from the slot of `key`, unless another one took its place.
     /// Returns whether it still held the slot.
     fn release_locked(inner: &mut Inner, key: &CacheKey, lease: &Arc<Lease>) -> bool {
-        let held = inner.leases.get(key).is_some_and(|l| Arc::ptr_eq(l, lease));
+        let held = inner
+            .leases
+            .get(key)
+            .is_some_and(|slot| Arc::ptr_eq(&slot.lease, lease));
         if held {
             inner.leases.remove(key);
         }

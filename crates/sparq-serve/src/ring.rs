@@ -260,10 +260,14 @@ impl<S> GenerationRing<S> {
         })
     }
 
-    /// [`publish`](Self::publish) for a `snapshot` that replaces the whole store: it
-    /// touched every pod, also those that nobody can name here.
+    /// A restore replaces the whole snapshot without naming individual pods.
     pub(crate) fn publish_replacement(&self, snapshot: S) -> Arc<Generation<S>> {
-        self.publish_with(snapshot, PodEpochs::bump_all)
+        self.publish_with(snapshot, |_epochs| {
+            #[cfg(feature = "result-cache")]
+            {
+                _epochs.restore_seq += 1;
+            }
+        })
     }
 
     fn publish_with(

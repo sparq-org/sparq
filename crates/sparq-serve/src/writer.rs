@@ -716,7 +716,7 @@ fn run<A: ApplyUpdates, H>(
 /// snapshot as a new generation so the ring serves it. The applier's
 /// [`restore_durable`](ApplyUpdates::restore_durable) performs the crash-safe on-disk swap and
 /// returns the snapshot to publish; on its `Err` nothing is published. A restore replaces the
-/// whole store, so the publish bumps the epoch of every pod.
+/// whole store, so the result cache invalidates answers even for pods with no recorded epoch.
 ///
 /// (sq-bdaw5) A restore publish deliberately does NOT fire the commit hook: the
 /// restored snapshot does not share the predecessor's writer lineage, so a lineage-diffing
