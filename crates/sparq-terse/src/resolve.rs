@@ -20,9 +20,9 @@
 //!    does **not** bind — it returns [`crate::TerseError::Unresolved`] with the candidate
 //!    list. Loud-fail beats silent-wrong.
 //! 4. **Mandatory staleness guard** (§6.5). The vector fallback verifies the store's
-//!    fingerprint against the graph generation (`VectorStore::check_graph`); a store built
-//!    against a different graph generation is a hard [`crate::TerseError::StaleStore`],
-//!    never stale neighbours.
+//!    fingerprint with `VectorStore::check_graph`. A mismatch returns [`crate::TerseError::StaleStore`].
+//!    The fingerprint cannot detect reassigned term ids. Use the exact persisted graph the
+//!    store was built from and rebuild the store after writes, imports or restores.
 //!
 //! The vector fallback needs the query *phrase* embedded into a vector. Embedding free text
 //! requires a model — an explicit opt-in network/dependency cost the design (§3.3, §9 Q5)
@@ -81,7 +81,7 @@ pub struct Resolution {
 }
 
 #[cfg(feature = "vectors")]
-pub use ctx::{ResolveCtx, ResolveGate};
+pub use ctx::{ResolveCtx, ResolveGate, ResolveIndex};
 
 #[cfg(feature = "vectors")]
 mod ctx {
@@ -89,8 +89,9 @@ mod ctx {
     use crate::error::TerseError;
     use oxrdf::{NamedNode, Term};
     use sparq_core::Graph;
-    use sparq_nlq::link::EntityLinker;
+    use sparq_nlq::link::LabelIndex;
     use sparq_vectors::store::VectorStore;
+    use std::sync::{Arc, OnceLock};
 
     /// The confidence/ambiguity gate for `V()` (design §6.3). A resolution binds only if it
     /// clears the floor AND its margin over the runner-up clears the ambiguity bar.
@@ -121,36 +122,71 @@ mod ctx {
     /// Built once over a [`Graph`]; resolves any number of phrases lexical-first, with an
     /// optional staleness-guarded vector fallback when a [`VectorStore`] is attached.
     ///
-    /// The lexical linker is constructed once (one scan per label predicate) and reused;
+    /// The label index is constructed once (one scan per label predicate) and reused;
     /// the vector fallback is engaged per-phrase by supplying a pre-embedded query vector
     /// (this crate never embeds free text itself — the model is the caller's explicit,
     /// opt-in dependency; design §6/§9 Q5).
     pub struct ResolveCtx<'g> {
         graph: &'g Graph,
-        linker: EntityLinker<'g>,
+        labels: Arc<LabelIndex>,
         store: Option<&'g VectorStore>,
+        stale: Stale,
         gate: ResolveGate,
+    }
+
+    /// Why the store doesn't belong to the graph, if it doesn't. Filled by the first check.
+    type Stale = Arc<OnceLock<Option<String>>>;
+
+    /// The parts of a [`ResolveCtx`] that take a scan of the graph, without a borrow of it, to
+    /// keep between requests while the graph stays the same.
+    pub struct ResolveIndex {
+        labels: Arc<LabelIndex>,
+        store: Option<Arc<VectorStore>>,
+        stale: Stale,
+    }
+
+    impl ResolveIndex {
+        /// Scans the labels of `graph`. `store` is checked when a phrase first needs it.
+        pub fn build(graph: &Graph, store: Option<Arc<VectorStore>>) -> Self {
+            ResolveIndex {
+                labels: Arc::new(LabelIndex::build(graph)),
+                store,
+                stale: Stale::default(),
+            }
+        }
     }
 
     impl<'g> ResolveCtx<'g> {
         /// Builds a lexical-only resolution context over `graph` (the no-model,
-        /// deterministic default). `expand_k = 0` and a generous `max_links` keep the linker
-        /// focused on direct label matches for single-phrase resolution.
+        /// deterministic default).
         pub fn lexical(graph: &'g Graph) -> Self {
             ResolveCtx {
                 graph,
-                linker: EntityLinker::build(graph, 0, 16),
+                labels: Arc::new(LabelIndex::build(graph)),
                 store: None,
+                stale: Stale::default(),
+                gate: ResolveGate::default(),
+            }
+        }
+
+        /// A context that uses `index`, which must have been built from the same `graph`.
+        pub fn with_index(graph: &'g Graph, index: &'g ResolveIndex) -> Self {
+            ResolveCtx {
+                graph,
+                labels: index.labels.clone(),
+                store: index.store.as_deref(),
+                stale: index.stale.clone(),
                 gate: ResolveGate::default(),
             }
         }
 
         /// Attaches a [`VectorStore`] so phrases that fail lexical linking can fall back to
         /// the staleness-guarded vector search (design §6.4/§6.5). The store must be keyed
-        /// to `graph`'s generation — a mismatch is caught per-resolution as
-        /// [`TerseError::StaleStore`].
+        /// to `graph`'s term ids. A fingerprint mismatch returns [`TerseError::StaleStore`]
+        /// during vector lookup, but the fingerprint cannot detect reassigned ids.
         pub fn with_vector_store(mut self, store: &'g VectorStore) -> Self {
             self.store = Some(store);
+            self.stale = Stale::default();
             self
         }
 
@@ -172,7 +208,7 @@ mod ctx {
         ///
         /// - [`TerseError::Unresolved`] — no candidates, below the score floor, or ambiguous
         ///   (the candidate list is attached for disambiguation; design §6.3).
-        /// - [`TerseError::StaleStore`] — the vector fallback's store is stale vs the graph
+        /// - [`TerseError::StaleStore`] — the store and graph fingerprints differ
         ///   (design §6.5).
         ///
         /// `query_vec` is the pre-embedded query phrase used *only* for the vector fallback
@@ -195,7 +231,7 @@ mod ctx {
         /// [`crate::terse_to_sparql_with`] uses so its per-phrase embedder contract ("called
         /// only for a phrase that fails lexical linking") holds.
         ///
-        /// Because the staleness guard runs *before* `embed`, a stale store is
+        /// Because the staleness guard runs *before* `embed`, a fingerprint mismatch is
         /// [`TerseError::StaleStore`] regardless of what the embedder would have returned —
         /// the loud, accurate error, and no phrase is disclosed to the model.
         pub(crate) fn resolve_lazy(
@@ -221,58 +257,54 @@ mod ctx {
             Err(TerseError::Unresolved {
                 phrase: phrase.to_string(),
                 why: if self.store.is_some() {
-                    "no lexical match and no embedded query vector supplied for the vector \
-                     fallback"
-                        .to_string()
+                    "no label matches, and the phrase came without a vector".to_string()
                 } else {
-                    "no lexical match (lexical-only context — attach a vector store + \
-                     supply an embedded query for the fuzzy fallback)"
-                        .to_string()
+                    "no label matches, and there is no vector store".to_string()
                 },
                 candidates: Vec::new(),
             })
         }
 
-        /// The deterministic lexical path: the top-two label matches for `phrase` via the
-        /// `sparq-nlq` linker, as a raw (pre-gate) [`Resolution`]. `None` if nothing linked.
+        /// The deterministic lexical path: the two entities whose labels fit `phrase` best,
+        /// as a raw (pre-gate) [`Resolution`]. `None` if no label fits.
         fn resolve_lexical(&self, phrase: &str) -> Option<Resolution> {
-            let linking = self.linker.link(phrase);
-            if linking.entities.is_empty() {
-                return None;
-            }
-            // The linker already ranks entities (exact > substring, then label-predicate
-            // score). Map its rank into a comparable score: an exact full-label match is the
-            // strongest possible lexical signal (1.0), a substring match weaker (0.6).
-            let lexical_score = |exact: bool| if exact { 1.0f32 } else { 0.6f32 };
-            let top = &linking.entities[0];
-            let runner = linking.entities.get(1);
+            // An exact full-label match is the strongest possible lexical signal (1.0), a
+            // substring match weaker (0.6).
+            let mut found = self
+                .labels
+                .candidates(phrase)
+                .into_iter()
+                .map(|(iri, exact)| (iri.into_string(), if exact { 1.0f32 } else { 0.6f32 }));
+            let (iri, score) = found.next()?;
+            let runner = found.next();
             Some(Resolution {
                 phrase: phrase.to_string(),
-                iri: top.iri.as_str().to_string(),
-                score: lexical_score(top.exact),
-                runner_up: runner.map(|r| r.iri.as_str().to_string()),
-                runner_up_score: runner.map(|r| lexical_score(r.exact)),
+                iri,
+                score,
+                runner_up_score: runner.as_ref().map(|r| r.1),
+                runner_up: runner.map(|r| r.0),
                 confidence: 0.0, // filled by gate_resolution
                 method: Method::Lexical,
             })
         }
 
-        /// The §6.5 staleness guard, in one place: a store built against a different graph
-        /// generation is a hard [`TerseError::StaleStore`], never stale neighbours. Probing
-        /// via `check_graph` surfaces a mismatch even though the brute-force search takes a
-        /// raw vector (not a term).
+        /// The §6.5 staleness guard returns [`TerseError::StaleStore`] on a fingerprint
+        /// mismatch even when the caller supplies a raw vector.
         ///
         /// [`Self::resolve_lazy`] runs this *before* the embedder, so the fallback's single
-        /// call site enters [`Self::resolve_vector`] already validated. It is deliberately
-        /// not repeated there: `check_graph` recomputes the graph fingerprint (a scan of the
-        /// dictionary), so a second per-phrase call would be a real, redundant cost.
+        /// call site enters [`Self::resolve_vector`] already validated. `check_graph` scans
+        /// the dictionary, so its answer is kept for the next phrase.
         fn check_store_fresh(&self, phrase: &str, store: &VectorStore) -> Result<(), TerseError> {
-            store
-                .check_graph(self.graph)
-                .map_err(|detail| TerseError::StaleStore {
+            let stale = self
+                .stale
+                .get_or_init(|| store.check_graph(self.graph).err());
+            match stale {
+                None => Ok(()),
+                Some(detail) => Err(TerseError::StaleStore {
                     phrase: phrase.to_string(),
-                    detail,
-                })
+                    detail: detail.clone(),
+                }),
+            }
         }
 
         /// The vector fallback (design §6.4/§6.5). Embeds-via-caller: the supplied `query_vec`
@@ -286,6 +318,18 @@ mod ctx {
             store: &VectorStore,
             query_vec: &[f32],
         ) -> Result<Resolution, TerseError> {
+            // Without a normal length there is no direction to compare.
+            let length: f32 = query_vec.iter().map(|x| x * x).sum();
+            if query_vec.len() != store.dim() || !length.is_normal() {
+                return Err(TerseError::Unresolved {
+                    phrase: phrase.to_string(),
+                    why: format!(
+                        "no label matches, and its vector is not one of {} usable numbers",
+                        store.dim()
+                    ),
+                    candidates: Vec::new(),
+                });
+            }
             // Top-2 nearest by cosine; map ids back to IRIs (skip non-NamedNode terms).
             let hits = sparq_vectors::ann::nearest_exact(store, query_vec, 8);
             let mut candidates: Vec<(NamedNode, f32)> = Vec::new();
