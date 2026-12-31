@@ -1,11 +1,11 @@
 {
  "pr": 8272,
- "sha": "8ac6797813bd3edf0cdb85b2c11dadb05a2dba82",
+ "sha": "cd90cab55afda9fa39d4eed07dc87a0cbeb63e6a",
  "title": "test(jsonld): notice planted faults in from_rdf, JSON, HTML and loading",
  "message": "",
  "thread": "cmsg_01SxfworQBfyevnJT75QXMSGB137HxFwUprtqttjJHRQ6W",
  "joined": "2026-12-31T02:53:39.004120+00:00",
- "hold_from": "2026-12-31T02:55:49.048291+00:00",
+ "hold_from": "2026-12-31T05:07:04.130161+00:00",
  "reruns": 0,
  "built_with": "",
  "fixes_main": "",
