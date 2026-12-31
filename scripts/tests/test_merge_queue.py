@@ -791,7 +791,17 @@ if "--include" in sys.argv:
     if isinstance(result, int):
         print(f"HTTP/2.0 {result} Error\n")
         sys.exit("gh: request failed (HTTP 404)")
-    print("HTTP/2.0 200 OK\n")
+    if isinstance(result, dict) and "headers" in result:
+        print(result.get("status", "HTTP/2.0 200 OK"))
+        for header in result["headers"]:
+            print(header)
+        print()
+        if "raw" in result:
+            print(result["raw"])
+            sys.exit(0)
+        result = result["body"]
+    else:
+        print("HTTP/2.0 200 OK\n")
 if result is not None:
     print(json.dumps(result))
 """
@@ -1278,6 +1288,56 @@ class Guard(unittest.TestCase):
                 "pageInfo": {"hasNextPage": more, "endCursor": cursor}}
         pull = {"number": 7, "headRefOid": self.head, "reviewThreads": page}
         return {"data": {"repository": {"nameWithOwner": "sparq-org/sparq", "pullRequest": pull}}}
+
+    def test_short_ccr_page_advertising_next_is_incomplete(self):
+        self.data[REVIEWS] = {
+            "headers": ['Link: <https://api.github.com/repos/sparq-org/sparq/pulls/7/ccr/'
+                        'review_threads?per_page=100&page=2>; rel="next"'],
+            "body": [{"resolved": True}],
+        }
+        self.assertIn("incomplete CCR", self.invoke(1))
+        self.assertEqual(self.requests[-1][0], f"{REVIEWS}?per_page=100&page=1")
+
+    def test_ccr_rejects_partial_or_ambiguous_success(self):
+        for response in (
+            {"headers": ['lInK: <https://example.invalid/?page=2>; REL=NEXT']},
+            {"headers": ['Link: <url?page=3>; rel="last"']},
+            {"headers": ["Link: malformed"]},
+            {"headers": ["Content-Range: items 0-0/2"]},
+            {"headers": ["X-Total-Count: 2"]},
+            {"status": "HTTP/2.0 206 Partial Content"},
+            {"status": "HTTP/2.0 201 Created"},
+            {"raw": '[{"resolved":false,"resolved":true}]'},
+            {"body": [None]},
+            {"body": [{"resolved": True, "id": 1}] * 2},
+        ):
+            with self.subTest(response=response):
+                self.data[REVIEWS] = {"headers": [], "body": [{"resolved": True}], **response}
+                self.invoke(1)
+                self.assertEqual(self.requests[-1][0], f"{REVIEWS}?per_page=100&page=1")
+
+    def test_ccr_advertised_page_must_exist_and_use_local_path(self):
+        second = f"{REVIEWS}?per_page=100&page=2"
+        self.data[REVIEWS] = {
+            "headers": ['Link: <https://example.invalid/?page=2>; rel="next", '
+                        '<https://example.invalid/?page=2>; rel="last"'],
+            "body": [{"resolved": True, "id": i} for i in range(1, 101)],
+        }
+        self.data[second] = []
+        self.assertIn("incomplete CCR", self.invoke(1))
+        self.assertEqual(self.requests[-1][0], second)
+        self.data[second] = {"headers": ['Link: <url?page=1>; rel="prev"'],
+                             "body": [{"resolved": True, "id": 101}]}
+        self.invoke(0, put=True)
+        self.assertIn(second, [r[0] for r in self.requests])
+
+    def test_ccr_exact_multiple_allows_only_an_unadvertised_empty_probe(self):
+        second = f"{REVIEWS}?per_page=100&page=2"
+        self.data[REVIEWS] = [{"resolved": True} for _ in range(100)]
+        self.data[second] = {"headers": ['Link: <url?page=2>; rel="last"'], "body": []}
+        self.assertIn("incomplete CCR", self.invoke(1))
+        self.data[second] = []
+        self.invoke(0, put=True)
 
     def test_later_ccr_404_cannot_restart_with_empty_graphql(self):
         second = f"{REVIEWS}?per_page=100&page=2"
