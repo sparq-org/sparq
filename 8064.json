@@ -1,15 +1,14 @@
 {
  "pr": 8064,
- "sha": "39e1f5b599da1e2af9e3911cc9f5fafa8a0f8a3e",
+ "sha": "59efc4d9117d40d83318fdf8194b718ddf1898c0",
  "title": "feat(lws-crypt): a sealed stream for bytes of any length",
  "message": "",
  "thread": "cmsg_01SxfworQBfyevnJT75QXMSGNHYNnUxLEctS3Hgm5rL7by",
  "joined": "2026-12-30T19:08:50.795433+00:00",
- "hold_from": "2026-12-31T02:21:06.222890+00:00",
+ "hold_from": "2026-12-31T03:30:20.464120+00:00",
  "reruns": 0,
  "built_with": "",
  "fixes_main": "",
- "note": "conflicts with main, resolve it and get the new head reviewed",
- "side_check_ok": "",
- "state": "stuck"
+ "note": "",
+ "side_check_ok": ""
 }
