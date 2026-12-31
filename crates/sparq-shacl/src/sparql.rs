@@ -15,7 +15,7 @@ use crate::view::{GraphView, PredicateRanges, MIN_RANGE_PROBES, ROWS_PER_FOCUS};
 use oxrdf::{Term, Variable};
 use rustc_hash::{FxHashMap, FxHashSet};
 use spargebra::algebra::{Expression, Function, GraphPattern};
-use spargebra::term::GroundTerm;
+use spargebra::term::{GroundTerm, NamedNodePattern, TermPattern};
 use spargebra::{Query, SparqlParser};
 use sparq_core::{dict::Id, Graph};
 use sparq_engine::PreparedQuery;
@@ -585,6 +585,11 @@ impl PreparedSparql {
         }))
     }
 
+    /// The syntax rule that the query breaks, see [`PreparedValidator::misuse`].
+    pub(crate) fn misuse(&self, names_path: bool) -> Option<&'static str> {
+        select_misuse(&self.query, names_path)
+    }
+
     /// Whether this constraint can share a plan across the whole focus set.
     pub(crate) fn is_batchable(&self) -> bool {
         self.batchable
@@ -1074,20 +1079,49 @@ pub(crate) fn expression_query(
     view: &crate::view::GraphView,
     expr: &Term,
 ) -> Option<PreparedSelectExpr> {
+    use crate::expansion::{note, take_query};
+    let select = crate::model::query_text(view, expr, "select");
+    let part = crate::model::query_text(view, expr, "sparqlExpr");
+    if select.is_some() && part.is_some() {
+        note(
+            expr,
+            "sparqlExpr",
+            "a node expression has sh:select or sh:sparqlExpr, not both",
+        );
+    }
+    let (local, text) = match (select, part) {
+        (Some(text), _) => ("select", text),
+        (None, Some(text)) => ("sparqlExpr", text),
+        (None, None) => return None,
+    };
     let prefixes = crate::model::collect_prefixes_from(
         view,
         &view.objects(expr, &crate::model::sh("prefixes")),
     );
-    let fits = |local, query: &str| {
-        crate::expansion::take_query(view, expr, local, prefixes.len(), query.len())
-    };
-    if let Some(Term::Literal(l)) = view.object(expr, &crate::model::sh("select")) {
-        fits("select", l.value()).then(|| PreparedSelectExpr::build_select(&prefixes, l.value()))?
-    } else if let Some(Term::Literal(l)) = view.object(expr, &crate::model::sh("sparqlExpr")) {
-        fits("sparqlExpr", l.value()).then(|| PreparedSelectExpr::build_expr(&prefixes, l.value()))?
-    } else {
-        None
+    if !take_query(view, expr, local, prefixes.len(), text.len()) {
+        return None;
     }
+    let (built, kind) = if local == "select" {
+        let kind =
+            "the sh:select of a SPARQL-based node expression must parse as a SPARQL SELECT query";
+        (PreparedSelectExpr::build_select(&prefixes, &text), kind)
+    } else {
+        let kind =
+            "the sh:sparqlExpr of a SPARQL-based node expression must parse as a SPARQL expression";
+        (PreparedSelectExpr::build_expr(&prefixes, &text), kind)
+    };
+    match &built {
+        None => note(expr, local, kind),
+        Some(e) if projection(e.query.query()).len() != 1 => {
+            note(
+                expr,
+                local,
+                "the sh:select of a SPARQL-based node expression must project one variable",
+            );
+        }
+        Some(_) => {}
+    }
+    built
 }
 
 pub(crate) fn expression_bindings(
@@ -1188,6 +1222,113 @@ pub(crate) fn reads_local_graphs(pattern: &GraphPattern, default_only: bool) -> 
     // The same walker visits EXISTS and subqueries in binding rewrites.
     scan.pattern(&mut pattern.clone());
     scan.allowed
+}
+
+/// The variables that a SELECT query projects.
+fn projection(query: &Query) -> &[Variable] {
+    let Query::Select { pattern, .. } = query else {
+        return &[];
+    };
+    let mut pattern = pattern;
+    loop {
+        match pattern {
+            GraphPattern::Project { variables, .. } => return variables,
+            GraphPattern::Distinct { inner }
+            | GraphPattern::Reduced { inner }
+            | GraphPattern::Slice { inner, .. } => pattern = inner,
+            _ => return &[],
+        }
+    }
+}
+
+/// The rule for the variable `PATH` in the queries of constraints and validators.
+pub(crate) const PATH_USE: &str = "the variable PATH can only be the predicate of a triple pattern";
+
+/// The rule for the queries of constraints and SELECT-based validators that `query` breaks.
+/// `names_path` says whether its text has the variable `PATH`.
+fn select_misuse(query: &PreparedQuery, names_path: bool) -> Option<&'static str> {
+    let query = query.query();
+    if !projection(query).iter().any(|v| v.as_str() == "this") {
+        return Some("the query must project the variable this");
+    }
+    let Query::Select { pattern, .. } = query else {
+        return None;
+    };
+    let mut other = PathElsewhere(false);
+    if names_path {
+        other.pattern(&mut pattern.clone());
+    }
+    other.0.then_some(PATH_USE)
+}
+
+/// Whether the variable `PATH` is anything else than the predicate of a triple. The
+/// variables of a projection don't count, because `SELECT *` has them all.
+struct PathElsewhere(bool);
+
+impl PathElsewhere {
+    fn variable(&mut self, variable: &Variable) {
+        self.0 |= variable.as_str() == "PATH";
+    }
+
+    fn term(&mut self, term: &TermPattern) {
+        match term {
+            TermPattern::Variable(v) => self.variable(v),
+            TermPattern::Triple(t) => {
+                self.term(&t.subject);
+                self.term(&t.object);
+            }
+            _ => {}
+        }
+    }
+
+    fn name(&mut self, name: &NamedNodePattern) {
+        if let NamedNodePattern::Variable(v) = name {
+            self.variable(v);
+        }
+    }
+}
+
+impl AlgebraVisitor for PathElsewhere {
+    fn expression(&mut self, expr: &mut Expression) {
+        if let Expression::Variable(v) | Expression::Bound(v) = expr {
+            self.variable(v);
+        }
+        walk_expr(expr, self);
+    }
+
+    fn pattern(&mut self, pattern: &mut GraphPattern) {
+        match pattern {
+            GraphPattern::Bgp { patterns } => {
+                for t in patterns {
+                    self.term(&t.subject);
+                    self.term(&t.object);
+                }
+            }
+            GraphPattern::Path {
+                subject, object, ..
+            } => {
+                self.term(subject);
+                self.term(object);
+            }
+            GraphPattern::Graph { name, .. } | GraphPattern::Service { name, .. } => {
+                self.name(name);
+            }
+            GraphPattern::Extend { variable, .. } => self.variable(variable),
+            GraphPattern::Values { variables, .. } => {
+                variables.iter().for_each(|v| self.variable(v));
+            }
+            GraphPattern::Group {
+                variables,
+                aggregates,
+                ..
+            } => {
+                variables.iter().for_each(|v| self.variable(v));
+                aggregates.iter().for_each(|(v, _)| self.variable(v));
+            }
+            _ => {}
+        }
+        walk_pattern(pattern, self);
+    }
 }
 
 /// Check admission rules in the author's algebra, including nested expressions.
@@ -2097,6 +2238,30 @@ impl PreparedValidator {
         }
     }
 
+    /// (sq-0mjfd) Checks the query for a pre-binding violation (§6.3 pre-binds `$this`,
+    /// `$value` and each parameter), when the variables `pre_bound` are pre-bound.
+    pub(crate) fn check(&self, pre_bound: &[&str]) -> Result<(), PreBindingViolation> {
+        let (Self::Ask(query) | Self::Select(query)) = self;
+        match query.query() {
+            Query::Select { pattern, .. } => {
+                // A SELECT-based validator has no `$value`.
+                let names = pre_bound.iter().copied().filter(|n| *n != "value");
+                check_pre_binding(pattern, &names.collect::<Vec<_>>())
+            }
+            Query::Ask { pattern, .. } => check_pre_binding(pattern, pre_bound),
+            _ => Ok(()),
+        }
+    }
+
+    /// The syntax rule that the query breaks. `names_path` says whether its text has the
+    /// variable `PATH`.
+    pub(crate) fn misuse(&self, names_path: bool) -> Option<&'static str> {
+        match self {
+            Self::Ask(_) => None,
+            Self::Select(query) => select_misuse(query, names_path),
+        }
+    }
+
     /// Parses a validator's query text (prefixes already prepended): an ASK form
     /// is an [`Ask`](Self::Ask), a SELECT form a [`Select`](Self::Select), any
     /// other form (or an unparsable query) is `None` (ill-formed → skipped).
@@ -2107,40 +2272,6 @@ impl PreparedValidator {
             (Query::Select { .. }, false) => Some(PreparedValidator::Select(query)),
             _ => None,
         }
-    }
-}
-
-/// (sq-0mjfd) Checks a SPARQL-based constraint-COMPONENT validator's
-/// query text for a pre-binding violation (§6.3 pre-binds `$this`, `$value` and
-/// each parameter `pre_bound`). Returns `Ok(())` when sound or when the text does
-/// not parse / is not an ASK/SELECT (those are handled leniently elsewhere), and
-/// `Err` only for a genuine pre-binding violation — e.g. the ASK
-/// `unsupported-sparql-006` re-binds `?value`.
-pub(crate) fn check_validator_pre_binding(
-    text: &str,
-    pre_bound: &[&str],
-) -> Result<(), PreBindingViolation> {
-    let Some(query) = parse_prepared(text) else {
-        return Ok(());
-    };
-    match query.query() {
-        // An ASK's WHERE is wrapped in a (zero-variable) top-level `Project` — that
-        // is the ASK form itself, NOT an author sub-SELECT, so descend THROUGH it
-        // (else the empty projection would be misread as dropping every pre-bound
-        // variable). The pre-bound names stay in scope inside the ASK body.
-        Query::Ask { pattern, .. } => match pattern {
-            GraphPattern::Project { inner, .. } => check_pre_binding(inner, pre_bound),
-            other => check_pre_binding(other, pre_bound),
-        },
-        Query::Select { pattern, .. } => {
-            let names: Vec<_> = pre_bound
-                .iter()
-                .copied()
-                .filter(|n| *n != "value")
-                .collect();
-            check_pre_binding(pattern, &names)
-        }
-        _ => Ok(()),
     }
 }
 
@@ -2913,6 +3044,7 @@ mod tests {
             message: None,
             severity: None,
             deactivated: false,
+            deactivated_by: None,
             prepared: None,
         };
         // (sq-0mjfd) build now returns Result<Option<_>, _>: a non-SELECT
@@ -2927,6 +3059,7 @@ mod tests {
             message: None,
             severity: None,
             deactivated: false,
+            deactivated_by: None,
             prepared: None,
         };
         assert!(matches!(PreparedSparql::build(&bad), Ok(None)));
@@ -2939,6 +3072,7 @@ mod tests {
             message: None,
             severity: None,
             deactivated: false,
+            deactivated_by: None,
             prepared: None,
         };
         assert!(matches!(PreparedSparql::build(&ok), Ok(Some(_))));
@@ -3211,6 +3345,7 @@ mod tests {
             message: None,
             severity: None,
             deactivated: false,
+            deactivated_by: None,
             prepared: None,
         };
         assert!(matches!(
@@ -3243,6 +3378,7 @@ mod tests {
             message: Some("offender {?value} via {?path}".to_string()),
             severity: None,
             deactivated: false,
+            deactivated_by: None,
             prepared: None,
         };
         let prepared = PreparedSparql::build(&constraint).unwrap().unwrap();
@@ -3302,6 +3438,7 @@ mod tests {
             message: None, // no constraint message -> fall through to ?message
             severity: None,
             deactivated: false,
+            deactivated_by: None,
             prepared: None,
         };
         let prepared = PreparedSparql::build(&constraint).unwrap().unwrap();
@@ -3342,6 +3479,7 @@ mod tests {
             message: None,
             severity: None,
             deactivated: false,
+            deactivated_by: None,
             prepared: None,
         };
         let prepared = PreparedSparql::build(&constraint).unwrap().unwrap();
@@ -3766,21 +3904,16 @@ mod tests {
     fn validator_pre_binding_rejects_value_rebind() {
         // unsupported-sparql-006: an ASK validator that re-binds the pre-bound
         // `?value` is a pre-binding violation in the component-validator path.
+        let check = |ask| {
+            let validator = PreparedValidator::build(ask, true).unwrap();
+            validator.check(&["this", "value", "lang"])
+        };
         assert_eq!(
-            check_validator_pre_binding(
-                "ASK { BIND (true AS ?value) FILTER (isLiteral(?value)) }",
-                &["this", "value", "lang"],
-            ),
+            check("ASK { BIND (true AS ?value) FILTER (isLiteral(?value)) }"),
             Err(PreBindingViolation::RebindsPreBound("value".into()))
         );
         // A validator that merely READS ?value is fine.
-        assert_eq!(
-            check_validator_pre_binding(
-                "ASK { FILTER (isLiteral(?value)) }",
-                &["this", "value", "lang"],
-            ),
-            Ok(())
-        );
+        assert_eq!(check("ASK { FILTER (isLiteral(?value)) }"), Ok(()));
     }
 
     // --- (sq-7d3dj.33.1) focus-node batching ----------------------
@@ -3794,6 +3927,7 @@ mod tests {
             message: None,
             severity: None,
             deactivated: false,
+            deactivated_by: None,
             prepared: None,
         };
         PreparedSparql::build(&constraint)
@@ -4171,6 +4305,7 @@ mod tests {
             message: None,
             severity: None,
             deactivated: false,
+            deactivated_by: None,
             prepared: None,
         };
         let prepared = PreparedSparql::build(&constraint).unwrap().unwrap();
@@ -4240,6 +4375,7 @@ mod version_tests {
                 message: None,
                 severity: None,
                 deactivated: false,
+                deactivated_by: None,
                 prepared: None,
             };
             let prepared = PreparedSparql::build(&constraint).unwrap().unwrap();

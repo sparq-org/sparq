@@ -1,7 +1,7 @@
 //! SHACL 1.2 node-expression constraint validation entries at the suite pin.
 //! With shacl-af enabled, all eight entries compare conforms and result
 //! multisets against full validation. Node-expression evaluation has its own
-//! runner. This runner does not compare sourceConstraint expression structure.
+//! runner. An expression in `sh:sourceConstraint` matches any other blank node.
 //! A missing suite checkout skips the runner.
 
 #![cfg(feature = "shacl-af")]
@@ -43,5 +43,5 @@ fn run_entry(entry: &Entry) -> Result<Outcome, String> {
         data.as_ref().unwrap_or(entry.graph),
         shapes.as_ref().unwrap_or(entry.graph),
     );
-    compare_report(entry, &report, false)
+    compare_report(entry, &report)
 }

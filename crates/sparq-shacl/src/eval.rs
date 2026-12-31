@@ -5,6 +5,7 @@ use crate::model::{
     sh, Component, ComponentDef, ComponentMeta, PreparedComponentValidator, Shape, ShapesModel,
     SparqlConstraint, Target,
 };
+use crate::node_expr::Computed;
 use crate::path::{Path, PathIds};
 use crate::report::{SeverityPolicy, ShapeDiagnostic, ValidationResult};
 use crate::sparql::{PreparedSparql, PreparedValidator, SparqlBatch};
@@ -143,9 +144,8 @@ pub(crate) fn validate_graph(
         if !v.has_shape_conditions(sid) {
             v.prime_sparql_batch(sid, &foci);
             // Batch SPARQL value expressions over the same unconditional focus set.
-            if let Some(idx) = shape.value_expr {
-                let data = v.data.graph();
-                let map = shapes.select_exprs[idx].eval_batch(data, &foci);
+            if let Some(Computed::Query(query)) = shape.value_expr.map(|i| &shapes.computed[i]) {
+                let map = query.eval_batch(v.data.graph(), &foci);
                 v.node_expr_cache = Some((sid, map));
             }
         }
@@ -300,6 +300,13 @@ pub(crate) fn conditions_met(
 ) -> bool {
     conditions.is_empty()
         || Validator::new(data, shapes, severity).meets_conditions(conditions, focus, None)
+}
+
+/// Whether `output`, the nodes of a `sh:deactivated` expression, is `true` alone.
+pub(crate) fn is_deactivating(output: &[Term]) -> bool {
+    matches!(output, [Term::Literal(l)]
+        if l.datatype().as_str() == "http://www.w3.org/2001/XMLSchema#boolean"
+            && matches!(l.value(), "true" | "1"))
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -857,9 +864,8 @@ impl<'a> Validator<'a> {
                     continue;
                 }
                 Target::Sparql(idx) => {
-                    let expression = &self.shapes.select_exprs[*idx];
                     let shape = &self.shapes.shapes[sid].node;
-                    out.extend(expression.eval(self.data.graph(), shape));
+                    out.extend(self.computed(*idx, shape));
                     continue;
                 }
             };
@@ -877,19 +883,9 @@ impl<'a> Validator<'a> {
     /// definition ("all nodes from the data graph that conform to the given
     /// shape"); a node that appears only as a predicate is not a focus candidate.
     fn target_where_nodes(&mut self, inner: usize) -> Vec<Term> {
-        let mut candidates: Vec<Term> = Vec::new();
-        let mut seen: rustc_hash::FxHashSet<Term> = rustc_hash::FxHashSet::default();
-        for [s, _, o] in self.data.triples(None, None, None) {
-            for n in [s, o] {
-                if seen.insert(n.clone()) {
-                    candidates.push(n);
-                }
-            }
-        }
-        candidates
-            .into_iter()
-            .filter(|n| self.conforms(n, inner) == Conformance::Conforms)
-            .collect()
+        let mut nodes = self.data.nodes();
+        nodes.retain(|n| self.conforms(n, inner) == Conformance::Conforms);
+        nodes
     }
 
     /// (sq-rnkdh) SHACL 1.2 `sh:shape` data-graph targets: for every
@@ -1532,13 +1528,11 @@ impl<'a> Validator<'a> {
                 self.data.id_of(focus)
             }
         };
-        if let Some(idx) = shape.deactivated_expr {
-            let deactivated = shapes.select_exprs[idx].eval(self.data.graph(), focus);
-            if matches!(deactivated.as_slice(), [Term::Literal(l)]
-                if l.datatype().as_str() == "http://www.w3.org/2001/XMLSchema#boolean" && matches!(l.value(), "true" | "1"))
-            {
-                return None;
-            }
+        if shape
+            .deactivated_expr
+            .is_some_and(|idx| self.is_true_for(idx, focus))
+        {
+            return None;
         }
         if self.has_shape_conditions(sid)
             && !self.meets_conditions(&shape.conditions, focus, Some(fid))
@@ -1558,21 +1552,36 @@ impl<'a> Validator<'a> {
                 let cached = self.node_expr_cache.as_ref().and_then(|(csid, map)| {
                     (*csid == sid).then(|| map.get(focus).cloned()).flatten()
                 });
-                terms
-                    .extend(cached.unwrap_or_else(|| {
-                        shapes.select_exprs[idx].eval(self.data.graph(), focus)
-                    }));
+                terms.extend(cached.unwrap_or_else(|| self.computed(idx, focus)));
             }
             terms.extend(shape.value_constant.iter().cloned());
             if terms.is_empty() {
                 terms.extend(shape.default_constant.iter().cloned());
                 if let Some(idx) = shape.default_expr {
-                    terms.extend(shapes.select_exprs[idx].eval(self.data.graph(), focus));
+                    terms.extend(self.computed(idx, focus));
                 }
             }
             values = ValueNodes::Terms(crate::view::dedup(terms));
         }
         Some((fid, values))
+    }
+
+    /// The output nodes of the expression at index `idx` of the model. The expression can
+    /// check other shapes, so it runs outside the frame of its caller.
+    #[inline(never)]
+    fn computed(&self, idx: usize, focus: &Term) -> Vec<Term> {
+        self.shapes.computed[idx].eval(&self.data, self.shapes, focus, self.severity)
+    }
+
+    /// Whether the `sh:deactivated` expression at `idx` is true for `focus`.
+    fn is_true_for(&self, idx: usize, focus: &Term) -> bool {
+        is_deactivating(&self.computed(idx, focus))
+    }
+
+    /// Whether the annotation of a constraint deactivates it for `focus`.
+    fn is_deactivated(&self, meta: &ComponentMeta, focus: &Term) -> bool {
+        let mut by = self.shapes.deactivations(&meta.deactivated_by);
+        meta.deactivated || by.any(|idx| self.is_true_for(idx, focus))
     }
 
     /// Evaluates the component at index `i` of shape `sid`.
@@ -1603,7 +1612,7 @@ impl<'a> Validator<'a> {
         // is treated as un-annotated rather than silently skipped (a `zip` would
         // truncate the longer vector and lose the trailing component). (sq-pb0wm)
         let meta = shape.component_meta.get(i);
-        if meta.is_some_and(ComponentMeta::is_deactivated) {
+        if meta.is_some_and(|meta| self.is_deactivated(meta, focus)) {
             return; // this constraint occurrence is deactivated (sq-pb0wm)
         }
         // Set the active per-statement override so `result()` (used by every
@@ -1618,7 +1627,23 @@ impl<'a> Validator<'a> {
             Component::Expression(_) | Component::NodeByExpression(_) => {
                 self.eval_expression(sid, focus, values.materialize(&self.data), comp, out);
             }
-            _ => self.eval_component(sid, Focus::Known(focus, fid), i, values, comp, out),
+            _ => {
+                let first = out.len();
+                self.eval_component(sid, Focus::Known(focus, fid), i, values, comp, out);
+                // The results of a query are not built by `result()`.
+                let query = matches!(comp, Component::Sparql(_) | Component::CustomSparql { .. });
+                if let (true, Some(meta)) = (query, &self.active_meta) {
+                    for result in &mut out[first..] {
+                        if let Some(severity) = &meta.severity {
+                            result.severity.clone_from(severity);
+                        }
+                        if !meta.messages.is_empty() {
+                            self.limits.count(&*meta.messages, 0);
+                            result.messages = meta.messages.to_vec();
+                        }
+                    }
+                }
+            }
         }
         self.active_meta = None;
         // A nested check such as sh:not can discard its results on return.
@@ -1649,7 +1674,7 @@ impl<'a> Validator<'a> {
                 if meta.messages.is_empty() {
                     shape.messages.clone()
                 } else {
-                    meta.messages.clone()
+                    meta.messages.to_vec()
                 },
             ),
             None => (shape.severity.clone(), shape.messages.clone()),
@@ -1659,7 +1684,7 @@ impl<'a> Validator<'a> {
             path: shape.path.clone(),
             value,
             source_shape: shape.node.clone(),
-            // Core components have no `sh:SPARQLConstraint` node (sq-mue75).
+            // Only constraints with an expression have one, and set it themselves.
             source_constraint: None,
             source_component: sh(component),
             severity,
@@ -2551,7 +2576,7 @@ impl<'a> Validator<'a> {
                             .get(comp_idx)
                             .cloned()
                             .unwrap_or_default();
-                        if !meta.is_deactivated() {
+                        if !self.is_deactivated(&meta, focus) {
                             let component_meta = self.active_meta.replace(meta);
                             out.push(self.result(
                                 sid,
@@ -2571,7 +2596,7 @@ impl<'a> Validator<'a> {
                             .get(comp_idx)
                             .cloned()
                             .unwrap_or_default();
-                        if !meta.is_deactivated() {
+                        if !self.is_deactivated(&meta, focus) {
                             let component_meta = self.active_meta.replace(meta);
                             out.push(self.result(
                                 sid,
@@ -2844,7 +2869,7 @@ impl<'a> Validator<'a> {
             // the node expression does NOT evaluate to `{ true }` for that value.
             Component::Expression(idx) => {
                 let data = self.data.graph();
-                let expr = &self.shapes.expressions[*idx];
+                let (node, expr) = &self.shapes.expressions[*idx];
                 for v in values {
                     let result = expr.eval(
                         data,
@@ -2857,13 +2882,15 @@ impl<'a> Validator<'a> {
                         self.severity,
                     );
                     if !crate::rules::is_true_result(&result) {
-                        out.push(self.result(
+                        let mut result = self.result(
                             sid,
                             focus,
                             Some(v.clone()),
                             "ExpressionConstraintComponent",
                             "Value does not satisfy the sh:expression".to_string(),
-                        ));
+                        );
+                        result.source_constraint = Some(node.clone());
+                        out.push(result);
                     }
                 }
             }
@@ -2871,16 +2898,17 @@ impl<'a> Validator<'a> {
             // (`sh:NodeByExpressionConstraintComponent`): for each value node `v`,
             // the node expression is evaluated against `v` as focus to a set of
             // node-shape terms; `v` is violated when it does NOT conform to one of
-            // them. (Per SHACL-AF, `sh:node` is the special case of a constant IRI
-            // node-shape expression.) Result-set evaluation borrows the model
-            // immutably, so the (value → shape ids) work is collected up front and
-            // the recursion-safe `conforms` (which needs `&mut self`) runs after.
+            // them, and a term that names no shape is a failure. (Per SHACL-AF, `sh:node`
+            // is the special case of a constant IRI node-shape expression.) Result-set
+            // evaluation borrows the model immutably, so the (value → shape ids) work is
+            // collected up front and the recursion-safe `conforms` (which needs `&mut self`)
+            // runs after.
             Component::NodeByExpression(idx) => {
                 let kept = self.step.as_mut().and_then(|step| step.computed.take());
                 let (checks, failures) = kept.unwrap_or_else(|| {
                     crate::functions::capture_failures(|| {
                         let data = self.data.graph();
-                        let expr = &self.shapes.expressions[*idx];
+                        let (_, expr) = &self.shapes.expressions[*idx];
                         values
                             .iter()
                             .map(|v| {
@@ -2891,13 +2919,16 @@ impl<'a> Validator<'a> {
                                     v,
                                     self.severity,
                                 );
-                                // Resolve each computed shape term to a parsed shape id. An
-                                // unparsed term (no such shape) is skipped — lenient, per
-                                // this crate's policy.
-                                let sids: Vec<usize> = shape_terms
-                                    .iter()
-                                    .filter_map(|s| self.shapes.by_node(s))
-                                    .collect();
+                                // Each has to be the IRI of a shape. A blank node of the
+                                // data graph is none, whatever its label.
+                                let mut sids = Vec::with_capacity(shape_terms.len());
+                                for s in &shape_terms {
+                                    let named = matches!(s, Term::NamedNode(_));
+                                    match self.shapes.by_node(s).filter(|_| named) {
+                                        Some(id) => sids.push(id),
+                                        None => crate::functions::record_failure(v),
+                                    }
+                                }
                                 (v.clone(), sids)
                             })
                             .collect()
@@ -2912,17 +2943,14 @@ impl<'a> Validator<'a> {
                 for (v, sids) in checks {
                     for s in sids {
                         if self.conforms(&v, s) == Conformance::Nonconforming {
-                            out.push(
-                                self.result(
-                                    sid,
-                                    focus,
-                                    Some(v.clone()),
-                                    "NodeByExpressionConstraintComponent",
-                                    "Value does not conform to the node shape computed by \
-                                 sh:nodeByExpression"
-                                        .to_string(),
-                                ),
-                            );
+                            let message = "Value does not conform to the node shape computed by \
+                                           sh:nodeByExpression";
+                            let component = "NodeByExpressionConstraintComponent";
+                            let value = Some(v.clone());
+                            let mut result =
+                                self.result(sid, focus, value, component, message.to_string());
+                            result.source_constraint = Some(self.shapes.shapes[s].node.clone());
+                            out.push(result);
                         }
                     }
                 }
@@ -2979,7 +3007,7 @@ impl<'a> Validator<'a> {
         if FORCE_NO_BATCH.with(Cell::get) {
             return None;
         }
-        if foci < 2 || constraint.deactivated {
+        if foci < 2 || constraint.deactivated || constraint.deactivated_by.is_some() {
             return None;
         }
         constraint.prepared.as_ref().filter(|p| p.is_batchable())
@@ -3148,7 +3176,8 @@ impl<'a> Validator<'a> {
         }
         // Per-focus fallback: a non-batchable constraint, a focus outside the primed
         // set (a nested / `sh:shape` data-graph validation), or a single-focus shape.
-        if constraint.deactivated {
+        let mut by = shapes.deactivations(&constraint.deactivated_by);
+        if constraint.deactivated || by.any(|idx| self.is_true_for(idx, focus)) {
             return;
         }
         let Some(prepared) = &constraint.prepared else {
@@ -4487,9 +4516,14 @@ mod tests {
                  ex:Item sh:property [ sh:path ex:name ] {extra} ."
             ));
             let model = ShapesModel::parse(&shapes);
-            let before = crate::view::ID_LOOKUPS.with(Cell::get);
+            let count = || crate::view::ID_LOOKUPS.with(Cell::get);
+            let before = count();
+            // Every validation looks up the paths of all shapes once.
+            drop(Validator::new(&data, &model, SeverityPolicy::Shacl12));
+            let paths = count() - before;
+            let before = count();
             let report = crate::validate_with_model(&data, &model);
-            let lookups = crate::view::ID_LOOKUPS.with(Cell::get) - before;
+            let lookups = count() - before - paths;
             assert_eq!(report.results.len(), 1);
             assert_eq!(
                 report.results[0].path,
@@ -4978,7 +5012,7 @@ mod tests {
                ex:x ex:q ex:yes . ex:y ex:q ex:yes . ex:z ex:q ex:no . {padding}"#
         ));
         let second = r#"ex:U sh:targetClass ex:T ;
-            sh:sparql [ sh:select "SELECT ?value WHERE { $this <urn:ex:flag> ?value }" ] ."#;
+            sh:sparql [ sh:select "SELECT $this ?value WHERE { $this <urn:ex:flag> ?value }" ] ."#;
         let class = "sh:targetClass ex:T";
         let small = "sh:targetSubjectsOf ex:p";
         let join = "$this ex:p ?v . ?v ex:q ex:yes";
@@ -4986,7 +5020,7 @@ mod tests {
             (class, "?value", "$this ex:p ?value", "", 11, 5, 11),
             (class, "?path", "$this ex:p ?path", "", 11, 5, 11),
             (class, "?message", "$this ex:p ?message", "", 11, 5, 11),
-            (class, "$this", join, "", 7, 4, 7),
+            (class, "", join, "", 7, 4, 7),
             (class, "?value", "$this ex:q ?value", "", 0, 0, 0),
             (class, "?value", "$this ex:p ?value", second, 16, 9, 16),
             (class, "?failure", "$this ex:flag ?failure", "", 2, 4, 4),
@@ -4996,7 +5030,7 @@ mod tests {
             let shapes = ttl(&format!(
                 r#"ex:S {target} ; sh:sparql ex:Q .
                    ex:Q sh:message "For {{$this}} and {{?value}}"@en ;
-                     sh:select """PREFIX ex: <urn:ex:> SELECT {projection} WHERE {{ {pattern} }}""" .
+                     sh:select """PREFIX ex: <urn:ex:> SELECT $this {projection} WHERE {{ {pattern} }}""" .
                    {extra}"#
             ));
             let model = ShapesModel::parse(&shapes);
@@ -5565,7 +5599,7 @@ mod tests {
             let shapes = ttl(&format!(
                 r#"ex:S sh:targetClass ex:T ; {extra}
                    sh:sparql [ sh:message "focus {{$this}} value {{?value}}"@en ;
-                     sh:select """SELECT ?value (?value = 0 AS ?failure)
+                     sh:select """SELECT $this ?value (?value = 0 AS ?failure)
                        WHERE {{ $this <urn:ex:p> ?value }}""" ] ."#
             ));
             let model = ShapesModel::parse(&shapes);

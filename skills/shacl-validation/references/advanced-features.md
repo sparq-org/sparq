@@ -72,7 +72,9 @@ nest.
 the focus; any other name resolves against a caller-supplied `Scope`, sq-u5rxj) —
 plus a custom `sh:SPARQLFunction` IRI applied to a `sh:list` of arguments
 (dispatched through the SPARQL engine with the ordered `sh:parameter` variables
-pre-bound). An unregistered function IRI is dropped (lenient), inferring nothing. Queries in node
+pre-bound). An unregistered function IRI is dropped (lenient), inferring nothing. So is an
+expression that names two functions (only `limit` and `offset` go together), gives a parameter
+two values, or has a `limit`, `offset` or `desc` of the wrong type. Queries in node
 expressions follow the pre-binding rules too: one that binds `$this`, a scope variable or a
 parameter itself is an error of `eval_node_expression_result`.
 
@@ -92,14 +94,16 @@ violates when its `sh:expression` node expression does NOT evaluate to `{ true }
 (value = focus on a node shape; each path value on a property shape).
 
 Expression constraints evaluate using the original shape focus and bind the
-current value node to the scope variable `value`.
+current value node to the scope variable `value`. The result has the expression as its
+`sh:sourceConstraint`.
 
 **`sh:nodeByExpression` constraint** (`sh:NodeByExpressionConstraintComponent`):
 like `sh:node`, but the node shape is *computed* by a node expression. For each
 value node `v`, the expression is evaluated against `v` as focus to a set of
-node-shape terms; `v` violates when it does NOT conform to one of them. A constant
-IRI expression is the `sh:node` special case; an expression result naming no parsed
-shape is skipped (lenient).
+node-shape terms; `v` violates when it does NOT conform to one of them, and the result
+has that shape as its `sh:sourceConstraint`. A constant IRI expression is the `sh:node`
+special case. An output node that is not the IRI of a shape in the shapes graph is a
+failure: `diagnostics` records it, and `validate_strict` rejects it.
 
 **Explicit graph scopes + dataset-preserving expansion (gh-6614, a capability
 addition — not a conformance fix).** `apply_rules` / `expand` see the DEFAULT graph
@@ -233,7 +237,8 @@ than the legacy SHACL-AF executor; the APIs have different scheduling contracts.
 
 The 1.2 entry point supports global and shape rules, SPARQL rule templates
 with required/optional parameters, `sh:TripleRule` operands defaulting to the
-focus node, `sh:condition` including shape-class superclasses, deactivation,
+focus node, `sh:condition` including shape-class superclasses, deactivation of
+rules, and of shapes also for single focus nodes (`sh:deactivated [ … ]`),
 `sh:layer`, `sh:order` and `sh:runOnce`. Numeric layers/orders use exact decimal
 comparison. Each order group reads one snapshot; its results become visible
 to higher orders. Run-once rules execute before iterating rules in each layer,
@@ -246,13 +251,15 @@ are returned.
 
 `sh:expectedPredicate` materializes property `sh:values`/`sh:defaultValue`
 triples once at the start of each layer. They remain visible within that layer
-and are returned only when independently inferred by a rule. Temporary triples
+and are returned only when independently inferred by a rule. Annotations that
+rules infer for the others are dropped with them. Temporary triples
 marked through `sh:tempTriple true` and their annotations are removed after all
 layers. Input graphs are never modified.
 
-The strict expression subset supports constants, `sh:this`, empty/list
-expressions, path values, `shnex:count`, single-IRI `shnex:instancesOf`,
-`sparql:multiply`, `sh:select` and `sh:sparqlExpr`. Unsupported expressions,
+The operands of triple rules and the derived values take every node expression
+that validation takes, including custom expression functions. A global rule has
+no focus node: an expression that uses it, such as `[ shnex:pathValues ex:p ]`
+without `shnex:focusNode`, is a failure there. Unsupported expressions,
 rule types/processors, invalid queries and expression/query failures return
 `Err`. Processor requirements are checked on every rule and rule set in the
 shapes graph before selection or deactivation, including requirements inherited
@@ -260,10 +267,9 @@ from included sets. No custom processor values are currently supported; omit
 `sh:ruleProcessor` to use the default algorithm. The iteration limit applies
 separately to each layer and returns `Err` when exhausted.
 
-Rule operands retain this strict subset, including an absent focus for global
-rules. Custom expression functions called from rule queries use the shared
-node-expression evaluator described above. The SHACL-AF rule APIs also use that
-shared evaluator through their existing rule-module reexports.
+Rule operands, derived values and custom expression functions called from rule
+queries use the shared node-expression evaluator described above, and so do the
+SHACL-AF rule APIs.
 
 With the feature on, validation automatically runs declared
 `sh:entailment sh:RulesEntailment` or named `sh:RuleSet` regimes. Multiple regimes
