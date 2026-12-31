@@ -9,7 +9,7 @@
  "reruns": 0,
  "built_with": "",
  "fixes_main": "",
- "note": "waits for #7973, which is before it: both change crates/sparq-vectors/",
+ "note": "waits for #8023, which is before it: both change crates/sparq-vectors/",
  "side_check_ok": "",
  "state": "waiting"
 }
