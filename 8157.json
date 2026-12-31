@@ -1,0 +1,14 @@
+{
+ "pr": 8157,
+ "sha": "7d27d7abc3b19cb7a061fa0bcb0f7a96125bcbb4",
+ "title": "feat(zk): compile the hidden issuer circuit for 1,024 keys",
+ "message": "",
+ "thread": "cmsg_01SxfworQBfyevnJT75QXMSGHcYeSCgkLUr9C293LwnSnD",
+ "joined": "2026-12-31T00:41:26.581177+00:00",
+ "hold_from": "2026-12-31T00:41:26.581177+00:00",
+ "reruns": 0,
+ "built_with": "",
+ "fixes_main": "",
+ "note": "",
+ "side_check_ok": ""
+}
