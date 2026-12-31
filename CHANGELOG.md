@@ -335,6 +335,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **sparq-server, sparq-cli:** XML and TSV results keep the base direction of a literal
   (`its:dir` and `@en--rtl`). They dropped it.
 
+- **sparq-shacl:** `sh:datatype` checks dates, times and numbers against the exact XSD forms.
+  Integers of more than 38 digits are valid now. A time without seconds (`12:30`), a year
+  with a needless leading zero, and a date or time with spaces around it are invalid now.
 - **sparq-solid** keeps the full readable union as the default graph when a query
   opts in alongside other dataset clauses. `FROM NAMED` limits only `GRAPH`
   patterns. Even `GRAPH <g> { }` requires read access to `g` with the opt-in.
@@ -377,10 +380,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **sparq-fedclient:** a brTPF binding restricts the position its variable has in the
   pattern, whatever the variable is called, and `BrTpfSource::solutions` returns each match
   once. `encode_bindings_text` takes the pattern as its first argument.
-
-- **sparq-shacl:** `sh:datatype` checks dates, times and numbers against the exact XSD forms.
-  Integers of more than 38 digits are valid now. A time without seconds (`12:30`), a year
-  with a needless leading zero, and a date or time with spaces around it are invalid now.
 
 ### Merged changes
 
