@@ -3,6 +3,7 @@ mod choices;
 mod comparisons;
 mod conditions;
 mod domains;
+mod exists;
 mod few_rows;
 mod inputs;
 mod malformed;
@@ -122,16 +123,9 @@ fn compare_using(
     p: &Relation,
     budget: &sparq_engine::QueryBudget,
 ) {
-    // The method has the rules of SPARQL 1.2, except for a MINUS inside EXISTS: there it
-    // follows the text of 2013. A VERSION label would select the rule of 1.2 for it too.
-    let budget = &sparq_engine::QueryBudget {
-        ebv_semantics: Some(sparq_engine::EbvSemantics::Draft20260912),
-        exists_semantics: Some(sparq_engine::ExistsSemantics::Rec2013),
-        ..budget.clone()
-    };
-    let query = &r.query;
+    let query = labelled(&r.query);
     if let Some(g) = &p.statement.release.graph {
-        let plain = sparq_engine::construct_with_budget(graph, query, budget).unwrap();
+        let plain = sparq_engine::construct(graph, &query).unwrap();
         let expected = sparq_canon::canonicalize_nquads(
             &plain.iter().map(|t| format!("{t} .\n")).collect::<String>(),
         )
@@ -140,7 +134,7 @@ fn compare_using(
         assert_eq!(Construct::read(&g.json()).unwrap(), *g);
         assert_eq!(Construct::from_nquads(&expected).unwrap(), *g);
     } else if let Some(s) = &p.statement.release.select {
-        let plain = sparq_engine::query_with_budget(graph, query, budget).unwrap();
+        let plain = sparq_engine::query_with_budget(graph, &query, budget).unwrap();
         assert_eq!(
             s.variables,
             plain.vars.iter().map(|v| v.as_str()).collect::<Vec<_>>()
@@ -173,7 +167,7 @@ fn compare_using(
     } else {
         assert_eq!(
             p.statement.answer,
-            sparq_engine::ask_with_budget(graph, query, budget).unwrap(),
+            sparq_engine::ask_with_budget(graph, &query, budget).unwrap(),
             "{}",
             r.query
         );
@@ -219,7 +213,7 @@ const CASES: &[&str] = &[
     "SELECT (AVG(?n) AS ?c) { FILTER EXISTS { <urn:s0> :account <urn:a0> }  VALUES ?n { -0.000000000000000001 0 } }",
     "SELECT (AVG(?n) AS ?c) { FILTER EXISTS { <urn:s0> :account <urn:a0> }  VALUES ?n { 0.000000000000000001 0 } }",
     r#"SELECT ?x { VALUES ?x { "2000-02-29"^^<http://www.w3.org/2001/XMLSchema#date> } FILTER (?x < "2001-02-28"^^<http://www.w3.org/2001/XMLSchema#date>) }"#,
-    "SELECT ?s { ?s :amount ?v FILTER EXISTS { ?s :account ?a MINUS { ?s :returned ?r } } }",
+    "SELECT ?s { ?s :amount ?v FILTER EXISTS { ?s :category ?g MINUS { <urn:s0> :category ?g } } }",
     "SELECT ?s { ?s :amount ?v FILTER EXISTS { { SELECT ?a WHERE { ?other :account ?a } } } }",
     "SELECT ?n (COUNT(*) AS ?c) { VALUES ?n { 1 1.0 1.00 } } GROUP BY ?n",
     "SELECT (SUM(?n) AS ?c) { FILTER EXISTS { <urn:s0> :account <urn:a0> }  VALUES ?n { 1.00 1.00 } }",

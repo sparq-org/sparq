@@ -38,6 +38,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   inside starts with the tested solution, so both sides of a `MINUS` there have its variables. In
   Rust, `QueryBudget::exists_semantics` selects the rule too. All other queries keep the rule of
   2013 (#8181).
+- **`sparq-zk-exact` refuses a `MINUS` inside `EXISTS`** if SPARQL 1.1 and the draft of SPARQL 1.2
+  can give different answers. The two sides need a variable that both always bind and that the
+  tested solution doesn't have.
 
 - **OWL 2 QL query rewriting** is available in workspace builds of `sparq-cli` with
   `--features ql`. Use `query <file> <format> --reason ql '<sparql>'` for conjunctive

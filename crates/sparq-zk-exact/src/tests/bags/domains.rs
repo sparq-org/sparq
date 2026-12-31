@@ -462,7 +462,7 @@ fn captured_endpoints_and_minus() {
         assert!(matches!(r.admit(r.verification_key),Err(Error::UnsupportedQuery)), "{q}");
     }
     for q in [
-        "ASK { VALUES ?x { 1 } FILTER EXISTS { VALUES ?x { 1 } MINUS { VALUES ?y { 1 } } } }",
+        "ASK { VALUES ?x { 1 } FILTER EXISTS { VALUES (?x ?y) { (1 1) } MINUS { VALUES ?y { 2 } } } }",
         "ASK { VALUES ?x { <urn:s1> } FILTER EXISTS { ?x :account+ ?y } }",
         "ASK { FILTER EXISTS { <urn:absent> :account* ?y } }",
     ] {

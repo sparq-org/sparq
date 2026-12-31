@@ -143,9 +143,10 @@ UNION, VALUES with UNDEF, subqueries, FILTER, BIND and projection.
 Subqueries in EXISTS or NOT EXISTS must not reference outer variables, even
 in unprojected expressions. Use fixed predicates for ordered comparisons,
 and ORDER BY. Admission checks the whole plan.
-A MINUS inside EXISTS or NOT EXISTS follows [the rule of 2013](../../sparql-query/exists-minus.md),
-although the method applies SPARQL 1.2 otherwise. For a query with `VERSION "1.2"`, the native
-engine follows [the draft](../../sparql-query/exists-minus.md#sparql-12) and can answer differently.
+A MINUS inside EXISTS or NOT EXISTS needs a variable that both of its sides always bind and that
+the tested solution doesn't have. Without one, [SPARQL 1.1 and the draft of SPARQL 1.2](../../sparql-query/exists-minus.md#sparql-12)
+can give different answers, and the request is refused. For the same reason, a VALUES on the right
+side of such a MINUS must not have a column for a variable of the tested solution.
 Path sequences, alternatives and inverses preserve route multiplicity.
 Negated property sets exclude directed predicates. With a fixed endpoint
 the circuit follows all reachable edges up to a public capacity of 32.

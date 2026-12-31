@@ -339,6 +339,25 @@ impl Node {
         count.min(self.bound)
     }
 
+    // Whether a table of the query has a column for the variable.
+    fn tabled(&self, v: Var) -> bool {
+        self.schema.contains(&v)
+            && match &self.op {
+                Op::Values(_) => true,
+                Op::Scan(..) | Op::Closure(..) | Op::Construct(..) => false,
+                Op::Binary(_, a, b) => a.tabled(v) || b.tabled(v),
+                Op::Filter(_, a)
+                | Op::Extend(_, _, a)
+                | Op::Project(a)
+                | Op::Order(_, a)
+                | Op::Distinct(_, a)
+                | Op::Slice(_, _, _, a)
+                | Op::Hide(_, _, a)
+                | Op::Graph(_, a)
+                | Op::Group(_, _, a) => a.tabled(v),
+            }
+    }
+
     // Whether each term that a variable takes is a constant of the query or
     // was computed. Then its identity, kind and value tell the term, which
     // for a signed term only the holder of its credential can do.
@@ -535,6 +554,9 @@ struct Context {
     // Scope alone also includes optional and UNDEF cells.
     guaranteed: Scope,
     basic_minus: bool,
+    // Inside an EXISTS whose tested solution can have a variable. Unlike
+    // `outer` this also holds in a subquery there.
+    tested: bool,
 }
 // A fallback is transparent only if the first arm cannot be missing.
 fn copy_source(e: &E) -> Option<&Variable> {
@@ -991,6 +1013,7 @@ impl<'a> Compiler<'a> {
                     g,
                     &Context {
                         basic_minus,
+                        tested: c.tested || !c.outer.is_empty(),
                         guaranteed: Scope::new(),
                         ..c.clone()
                     },
@@ -1537,6 +1560,20 @@ impl<'a> Compiler<'a> {
                         {
                             return Err(NO);
                         }
+                        // By the text of 2013, the tested solution of an
+                        // EXISTS doesn't count for the overlap of the two
+                        // domains. In the draft of SPARQL 1.2 it does, and it
+                        // also restricts the tables on the right. Admit only
+                        // what has the same answer by both.
+                        if c.tested
+                            && (!l
+                                .schema
+                                .iter()
+                                .any(|v| !c.outer.contains(v) && l.binds(*v) && r.binds(*v))
+                                || c.outer.iter().any(|v| r.tabled(*v)))
+                        {
+                            return Err(NO);
+                        }
                         Binary::Minus
                     }
                     G::LeftJoin { expression, .. } => {
@@ -1961,6 +1998,29 @@ impl Node {
             | Op::Distinct(_, child) => child.guaranteed(),
             _ => Scope::new(),
         }
+    }
+
+    // Whether each solution has a value for the variable. This knows more
+    // operators than `guaranteed`, which decides what the circuit checks.
+    fn binds(&self, v: Var) -> bool {
+        self.schema.contains(&v)
+            && match &self.op {
+                Op::Scan(..) | Op::Closure(..) => true,
+                Op::Binary(Binary::Join, a, b) => a.binds(v) || b.binds(v),
+                Op::Binary(Binary::Union, a, b) => a.binds(v) && b.binds(v),
+                Op::Binary(_, a, _) => a.binds(v),
+                Op::Graph(name, a) => *name == Atom::Var(v) || a.binds(v),
+                Op::Extend(w, _, a) if *w != v => a.binds(v),
+                Op::Extend(..) | Op::Values(_) => self.guaranteed().contains(&v),
+                Op::Group(keys, _, a) => keys.contains(&v) && a.binds(v),
+                Op::Construct(..) => false,
+                Op::Filter(_, a)
+                | Op::Project(a)
+                | Op::Order(_, a)
+                | Op::Distinct(_, a)
+                | Op::Slice(_, _, _, a)
+                | Op::Hide(_, _, a) => a.binds(v),
+            }
     }
 
     // These operators mask or decorate each original occurrence in place.

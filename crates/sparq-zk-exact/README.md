@@ -14,7 +14,7 @@ PREFIX xsd: <http://www.w3.org/2001/XMLSchema#>
 ASK { ?driver schema:birthDate ?dob . FILTER(?dob <= "2009-05-23"^^xsd:date) }
 ```
 
-Use timezone-free, positive four-digit years. Missing dates give false. For every form and schema, omit VERSION or use `VERSION '1.2'`. The method evaluates every query under SPARQL 1.2, where a language-tagged string has no Boolean value. Only MINUS inside EXISTS follows [the rule of 2013](../../skills/sparql-query/exists-minus.md). The production parser receives the original bytes. The parser rejects Unicode codepoint escapes outside strings and IRI references, even in comments. Both delimiter nesting and algebra depth are limited to 96. ADJUST is unsupported.
+Use timezone-free, positive four-digit years. Missing dates give false. For every form and schema, omit VERSION or use `VERSION '1.2'`. The method evaluates every query under SPARQL 1.2, where a language-tagged string has no Boolean value. SPARQL 1.2 reads a MINUS inside EXISTS in another way than SPARQL 1.1 does, so a request whose answer can depend on that is refused, see [the query profile](../../skills/zk-answers/references/exact-queries.md#query-profile). The production parser receives the original bytes. The parser rejects Unicode codepoint escapes outside strings and IRI references, even in comments. Both delimiter nesting and algebra depth are limited to 96. ADJUST is unsupported.
 
 Set `max_results` before setup. The shape reserves `min(live_bound, max_results)` rows, at most 256. Every live occurrence counts and must appear exactly once. Excess rows give the holder `Error::TooManyRows` before consent.
 
