@@ -124,8 +124,6 @@
 use crate::tokenize::{tokenize_query_with, tokenize_with, Analyzer, QueryToken};
 use oxrdf::Term;
 use rustc_hash::FxHashMap;
-#[cfg(feature = "fuzzy")]
-use rustc_hash::FxHashSet;
 use sparq_core::dict::{Id, TermParts};
 use sparq_core::Graph;
 use std::collections::BTreeMap;
@@ -721,20 +719,41 @@ impl TextIndex {
         let query = &tokens[0].token;
         let n = self.docs.len() as f32;
         let avgdl = (self.total_tokens as f32 / n).max(f32::MIN_POSITIVE);
-        let mut hits: Vec<FuzzyHit> = Vec::new();
+        // Many close terms may occur in each literal. Borrow the best term per document
+        // while scanning postings, then allocate and sort only the winning hits.
+        let mut best: FxHashMap<Id, (u8, f32, &str)> = FxHashMap::default();
         for (term, distance) in self.fuzzy.candidates(query, max_distance) {
             let rows = self
                 .postings
                 .get(term)
                 .expect("fuzzy signatures are derived from posting keys");
             let idf = bm25_idf(self.docs.len(), rows.len());
-            hits.extend(rows.iter().map(|&(id, tf)| FuzzyHit {
+            for &(id, tf) in rows {
+                let score = bm25_score(idf, tf, self.docs[&id], avgdl);
+                let candidate = (distance, score, term);
+                best.entry(id)
+                    .and_modify(|known| {
+                        if distance
+                            .cmp(&known.0)
+                            .then_with(|| known.1.total_cmp(&score))
+                            .then_with(|| term.cmp(known.2))
+                            .is_lt()
+                        {
+                            *known = candidate;
+                        }
+                    })
+                    .or_insert(candidate);
+            }
+        }
+        let mut hits: Vec<FuzzyHit> = best
+            .into_iter()
+            .map(|(id, (distance, score, term))| FuzzyHit {
                 id,
                 distance,
-                score: bm25_score(idf, tf, self.docs[&id], avgdl),
+                score,
                 term: term.into(),
-            }));
-        }
+            })
+            .collect();
         hits.sort_unstable_by(|a, b| {
             a.distance
                 .cmp(&b.distance)
@@ -742,9 +761,6 @@ impl TextIndex {
                 .then_with(|| a.term.cmp(&b.term))
                 .then_with(|| a.id.cmp(&b.id))
         });
-        // Several terms of one literal can match: keep the first, which is the best.
-        let mut seen = FxHashSet::default();
-        hits.retain(|hit| seen.insert(hit.id));
         Ok(hits)
     }
 

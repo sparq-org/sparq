@@ -49,6 +49,22 @@ fn bounded_candidates_and_zero_distance_exact_invariant() {
 }
 
 #[test]
+fn many_tied_terms_in_one_literal_keep_one_hit_without_retaining_every_posting() {
+    let words: Vec<_> = ('a'..='z').map(|c| format!("ca{c}")).collect();
+    let data = format!("<urn:s> <urn:p> \"{}\" .\n", words.join(" "));
+    let graph = Graph::load_str(&data, "ntriples").unwrap();
+    let hits = TextIndex::build(&graph).fuzzy("ca", 1).unwrap();
+    assert_eq!(hits.len(), 1);
+    assert_eq!((&*hits[0].term, hits[0].distance), ("caa", 1));
+    // Sorting all matches then retaining only the winner keeps the full allocation.
+    assert!(
+        hits.capacity() < words.len(),
+        "capacity: {}",
+        hits.capacity()
+    );
+}
+
+#[test]
 fn validates_bound_and_single_term_contract() {
     let graph = Graph::load_str(DATA, "ntriples").unwrap();
     let index = TextIndex::build(&graph);
