@@ -18,7 +18,7 @@ import {
   type SparqlJsonTerm,
 } from './sparql.js';
 import { SparqSource, type SparqSourceOptions } from './source.js';
-import { asResultStream, ResultStream, type SparqResultStream } from './result-stream.js';
+import { ResultStream, type SparqResultStream } from './result-stream.js';
 import { DataFactory, Quad, Variable } from './terms.js';
 import { init, WasmStore, WasmStoreLoader } from './wasm.js';
 
@@ -448,7 +448,7 @@ export class SparqStore implements RDF.StringSparqlQueryable<RDF.BindingsResultS
     ) {
       throw new Error('queryBindings context.queryFormat must be unextended SPARQL 1.1');
     }
-    return asResultStream(new ResultStream(() => this.queryBindingsStream(sparql)));
+    return new ResultStream(() => this.queryBindingsStream(sparql));
   }
 
   /**

@@ -37,6 +37,7 @@
 import type * as RDF from '@rdfjs/types';
 import { mapsInto, sameUpToLabels } from './isomorphism.js';
 import { hasBlankNode, isRdfQuad, quadsToNQuads } from './sparql.js';
+import { QuadStream } from './source.js';
 import { SparqStore, type RdfFormat, type SparqStoreOptions } from './store.js';
 import { canonicalizeNQuads } from './wasm.js';
 
@@ -350,12 +351,9 @@ export class Dataset implements RDF.Dataset {
     });
   }
 
-  /** A readable RDF/JS `Stream` over every quad of the dataset. */
-  toStream(): RDF.Stream<RDF.Quad> {
-    // `ArrayQuadStream` implements the EventEmitter SUBSET the RDF/JS stream spec actually
-    // exercises (`on`/`once`/`emit`/`removeListener`/`read`) without pulling in `node:events`
-    // (so it stays browser-safe); the cast bridges to the full `EventEmitter`-typed interface.
-    return new ArrayQuadStream(this.toArray()) as unknown as RDF.Stream<RDF.Quad>;
+  /** A readable RDF/JS `Stream` over every quad that the dataset has now. */
+  toStream(): QuadStream {
+    return new QuadStream(this.toArray());
   }
 
   /**
@@ -439,71 +437,5 @@ class QuadSet {
   /** Whether a quad of a {@link Dataset} is in the set. */
   has(quad: RDF.Quad): boolean {
     return this.#keys.has(quadsToNQuads([quad]));
-  }
-}
-
-/** An event listener registered on {@link ArrayQuadStream}. */
-type StreamListener = (arg?: unknown) => void;
-
-/**
- * A minimal, browser-safe RDF/JS `Stream` over an in-memory array of quads (for {@link
- * Dataset.toStream}). It implements just the `EventEmitter` surface the RDF/JS stream spec needs
- * (`on` / `once` / `emit` / `removeListener`) rather than depending on `node:events`, so it runs
- * unchanged in the browser. Emits `data` for each quad then `end` on the next microtask, so
- * listeners attached synchronously after the call still receive every event. Also `read()`-able
- * per the stream spec.
- */
-class ArrayQuadStream {
-  #quads: RDF.Quad[];
-  #i = 0;
-  #flushed = false;
-  readonly #listeners = new Map<string, Set<StreamListener>>();
-
-  constructor(quads: RDF.Quad[]) {
-    this.#quads = quads;
-    queueMicrotask(() => this.#flush());
-  }
-
-  read(): RDF.Quad | null {
-    return this.#i < this.#quads.length ? this.#quads[this.#i++]! : null;
-  }
-
-  on(event: string | symbol, listener: (...args: never[]) => void): this {
-    const key = String(event);
-    let set = this.#listeners.get(key);
-    if (!set) this.#listeners.set(key, (set = new Set()));
-    set.add(listener as StreamListener);
-    return this;
-  }
-
-  once(event: string | symbol, listener: (...args: never[]) => void): this {
-    const wrapper: StreamListener = (arg) => {
-      this.removeListener(event, wrapper as (...args: never[]) => void);
-      (listener as StreamListener)(arg);
-    };
-    return this.on(event, wrapper as (...args: never[]) => void);
-  }
-
-  removeListener(event: string | symbol, listener: (...args: never[]) => void): this {
-    this.#listeners.get(String(event))?.delete(listener as StreamListener);
-    return this;
-  }
-
-  off(event: string | symbol, listener: (...args: never[]) => void): this {
-    return this.removeListener(event, listener);
-  }
-
-  emit(event: string | symbol, ...args: unknown[]): boolean {
-    const set = this.#listeners.get(String(event));
-    if (!set || set.size === 0) return false;
-    for (const listener of [...set]) listener(args[0]);
-    return true;
-  }
-
-  #flush(): void {
-    if (this.#flushed) return;
-    this.#flushed = true;
-    for (const q of this.#quads) this.emit('data', q);
-    this.emit('end');
   }
 }

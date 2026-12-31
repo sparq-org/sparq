@@ -82,6 +82,8 @@ so they are framework-agnostic in spirit (default: `node:test`):
   so a DatasetCore-only impl (e.g. `@rdfjs/dataset`) still passes the core part.
 - **`runStreamTests({ source, sink, factory, label })`** — the **optional**
   Stream/Source/Sink surface; a no-op-with-skip when no `source`/`sink` is given.
+  The spec does not say how `data` events, `readable` events and `read()` go
+  together, so the suite expects the behaviour of Node's readable streams.
 - **`runAll(impl)`** — runs whichever of the above are wired in `impl`
   (`{ factory, datasetFactory, source, sink, label }`).
 

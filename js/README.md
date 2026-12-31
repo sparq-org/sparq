@@ -292,6 +292,12 @@ a.contains(n3);
 a.equals(n3);
 ```
 
+`toStream()`, the quad streams of `store.asSource().match(…)` and the result streams of
+`queryBindings()` behave like Node's readable streams, in browsers too. They read nothing before
+you attach a `data` listener or call `read()`, so a listener that you attach later misses nothing.
+An `error` that nobody listens for is thrown. Call `destroy()` on a stream that you leave
+half-read, which frees its cursor.
+
 > `toCanonical` returns the **RDFC-1.0** (RDF Dataset Canonicalization) canonical
 > N-Quads — blank nodes relabelled to `_:c14nN`, lines canonically sorted — so two
 > datasets that are RDF-isomorphic (differ only in blank-node labels and/or quad

@@ -263,6 +263,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `query()` recognises `ASK` after a prefix such as `ask.x:`. `DataFactory.blankNode()` no
   longer returns labels such as `b1`, which a loaded document may have. A second `free()` does
   nothing.
+- **@sparq-org/sparq:** the streams of `Source.match()`, `Dataset.toStream()` and
+  `QuadStream` wait for their reader, as Node's readable streams do. Before, they emitted
+  everything at once, so a listener attached a moment later got neither quads nor `end`. They
+  have `readable`, `pause()`, `resume()`, `destroy()` and all methods of an `EventEmitter`. An
+  `error` that nobody listens for, for example of `import()`, is thrown instead of lost.
 
 - **sparq-geo:** set operations and buffers of polygons whose sides nearly coincide and
   cross each other are an ordinary error instead of running without an end.

@@ -38,7 +38,7 @@ confirm, it is marked as such.
 That is a genuinely strong position, and the "N3.js parity" clause of the epic is met in the sense
 that matters most: **one suite, three implementations, no per-implementation forks.**
 
-The harness registers **49 tests — 18 DataFactory, 28 Dataset, 3 Stream** (counted over
+The harness registers **53 tests — 18 DataFactory, 28 Dataset, 7 Stream** (counted over
 `src/index.mjs`; the split is by `describe` boundary at lines 134/345/645). Many are feature-detected
 and skip on implementations that lack the member.
 
@@ -65,37 +65,24 @@ Until that lane exists, "passes the RDF/JS conformance suites" should be stated 
 spec-derived conformance suite shared with N3.js" — which is true, defensible, and less than the
 epic title claims.
 
-### G2 — the Stream spec is the thinnest suite over the least-conformant implementation
+### G2 — closed: the streams and their suite
 
-Three of 49 tests cover Stream/Source/Sink (`src/index.mjs:657,682,699`, the third being the
-skip-when-absent case). Meanwhile the implementation side has three separate emitter classes:
+The first version of this record found three stream classes with three behaviours, of which two had
+only part of the `EventEmitter` methods and none emitted `readable`. Now `QuadStream`
+(`js/src/source.ts`) extends `ResultStream` (`js/src/result-stream.ts`), `Dataset.toStream()` returns
+one, and both implement the `@rdfjs/types` interfaces without a cast.
 
-| class | file | members | `readable` event |
-|---|---|---|---|
-| `QuadStream` | `js/src/source.ts:44` | `read`/`on`/`once`/`removeListener`/`off`/`emit` | not emitted |
-| `ArrayQuadStream` | `js/src/dataset.ts:610` | same six | not emitted |
-| `ResultStream` | `js/src/result-stream.ts:21` | the full emitter surface — `addListener`, `prependListener`, `prependOnceListener`, `removeAllListeners`, `listeners`, `rawListeners`, `listenerCount`, `eventNames`, `setMaxListeners`, `getMaxListeners` (`:61-141`) | not emitted |
+The spec does not say how `data` events and `read()` go together. We follow Node's readable streams,
+because consumers such as asynciterator (Comunica) and N3.js are written for them:
 
-Three consequences follow, and none of them can be caught by the current suite:
+- Nothing is read before there is a `data` listener or a call of `read()` or `resume()`.
+- `read()` returns an item and also gives it to the `data` listeners, so each way of reading gets
+  every item once.
+- An `error` without a listener is thrown.
 
-1. **The type is a promise the runtime does not keep.** Both quad streams reach `RDF.Stream<Quad>`
-   through `as unknown as` (`js/src/source.ts:129-130`, `js/src/dataset.ts:374`) — the double cast is
-   required *precisely because* the classes are not structurally assignable. The repo says as much:
-   the `RDF.Stream` "nominal type extends the whole `node:events` `EventEmitter`"
-   (`js/src/source.ts:120-127`). So a consumer who calls `addListener` or `removeAllListeners` — both
-   typed as present — gets a `TypeError` that TypeScript cannot warn about. `ResultStream` already
-   implements every one of those members, so the fix is a shared emitter base, not new design.
-2. **The two quad streams disagree with each other about `read()`.** `QuadStream.read()` and its
-   microtask `#flush()` pull from *the same iterator* (`js/src/source.ts:61-68` vs `:105-119`), so a
-   synchronous `read()` before the flush removes that quad from the `data` events. `ArrayQuadStream`
-   indexes `#i` while `#flush()` iterates the array independently (`js/src/dataset.ts:621-623` vs
-   `:657-661`), so the same quad is delivered *twice*. Two implementations of one interface, in one
-   package, with opposite behaviour. The spec does not define mode-mixing — which is exactly why a
-   conformance suite should pin whichever answer we choose.
-3. **`readable` is never emitted** by any of the three, though the stream spec lists it.
-
-This is the clearest instance of the general shape of the remaining work: **the suite is thinnest
-exactly where the implementation is weakest**, so green tells us least there.
+`runStreamTests` expects this, and N3.js passes it too (`packages/rdfjs-conformance/test/n3-parity.test.mjs`).
+Not covered yet: the `error` path, and `Store.remove` / `removeMatches` / `deleteGraph`, which only
+`js/test/source-hardening.test.mjs` tests.
 
 ### G3 — the RDF/JS Query spec has an implementation and no suite at all
 
@@ -190,16 +177,8 @@ not estimates in time.
    deliberately-undeclared type import, **and** a fresh-consumer fixture that installs only the
    packed tarball typechecks (with and without `skipLibCheck`), which is also what settles the § G4
    question of how the current state fails.
-2. **One emitter, conformant (M).** Extract the full emitter surface `ResultStream` already
-   implements into a shared internal base; make `QuadStream` and `ArrayQuadStream` use it; delete
-   both `as unknown as RDF.Stream` casts so the assignability is compiler-checked. Settle and
-   document the `read()`-vs-`data` interaction (§ G2.2) — one behaviour, both classes. Acceptance:
-   `implements RDF.Stream<RDF.Quad>` compiles with no cast.
-3. **Thicken `runStreamTests` (M).** Grow the 3-test Stream suite to cover the members phase 2 makes
-   real: `read()` semantics, the `error` path, `Source.match` term filters, `Store.remove` /
-   `removeMatches` / `deleteGraph`, and the emitter members a consumer may legitimately call. This is
-   harness work, so N3.js gets checked by it too — the parity claim strengthens for free. Depends on
-   phase 2 (write the tests against the settled behaviour, not the current one).
+2. **One emitter, conformant (M).** Done, see § G2.
+3. **Thicken `runStreamTests` (M).** Mostly done, see § G2 for what is left.
 4. **Independent oracle (M).** Add a sparq-only CI lane that runs `@rdfjs/data-model`'s upstream
    `runTests({ factory, mocha })` against `js/src/terms.ts`'s `DataFactory`. Mocha stays a private
    devDependency of that lane; the contributable harness keeps its zero-dependency property.
@@ -220,7 +199,7 @@ Phases 1 and 4 are independent of everything else and can run in parallel with 2
 
 The epic reads as if the harness and the bindings are the work and conformance is the outcome. The
 tree shows the harness and bindings largely landed, and the *outcome* under-evidenced: the suite is
-self-derived (§ G1), thinnest where the implementation is weakest (§ G2), silent on a whole spec
+self-derived (§ G1), silent on a whole spec
 (§ G3), and the type claim does not survive `npm install` (§ G4). The remaining work is therefore
 mostly **evidence and packaging**, not new RDF/JS surface — which is a cheaper epic than its title
 suggests, but not a finished one.
@@ -233,10 +212,7 @@ suggests, but not a finished one.
    item blocking phase 1.
 2. **Is a private mocha lane acceptable** (§ G1 / phase 4) to get an independent oracle, given the
    harness's zero-dependency promise is about *consumers* and would be untouched?
-3. **`read()` vs `data` (§ G2.2)** — deliver every quad to both (ArrayQuadStream's behaviour), or
-   treat them as exclusive modes and make the second one throw? The spec is silent; whichever we pick
-   becomes a conformance assertion other implementations would inherit if the harness is accepted
-   upstream.
+3. **`read()` vs `data`**: settled, see § G2.
 4. **Does `runQueryTests` (phase 5) belong in the same package**, or does bundling the least-settled
    spec with three settled ones weaken the upstream proposal?
 

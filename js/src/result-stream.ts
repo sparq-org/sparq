@@ -1,15 +1,19 @@
 /**
- * [GPT-5] sq-7lk — a browser-safe RDF/JS query `ResultStream` over a pull iterator.
+ * [GPT-5] sq-7lk: the RDF/JS event streams of this package, over a pull iterator. {@link ResultStream}
+ * carries query results, and `QuadStream` in `source.ts` quads.
  *
- * The RDF/JS type extends Node's `EventEmitter`, but importing `node:events` at runtime would
- * break the package's browser build. This class implements the interoperable event subset used
- * by the Query and Stream specifications (`on` / `once` / `removeListener` / `off` / `emit`),
- * plus Node-style `pause` / `resume` controls for backpressure.
+ * The RDF/JS types extend Node's `EventEmitter`, but importing `node:events` at runtime would
+ * break the package's browser build. This class implements the same methods, plus Node-style
+ * `pause` / `resume` / `destroy`.
+ *
+ * As in Node, a stream waits for its reader: nothing is read before there is a `data` listener or a
+ * call of `read()` or `resume()`. So a listener that is attached late misses nothing.
  */
 import type * as RDF from '@rdfjs/types';
 
 type EventName = string | symbol;
-type StreamListener = ((...args: unknown[]) => void) & { listener?: StreamListener };
+// `any`, as in the declaration of Node's `EventEmitter`.
+type StreamListener = ((...args: any[]) => void) & { listener?: StreamListener };
 
 /** RDF/JS `ResultStream` with the pull backpressure controls this implementation exposes. */
 export interface SparqResultStream<T> extends RDF.ResultStream<T> {
@@ -18,57 +22,95 @@ export interface SparqResultStream<T> extends RDF.ResultStream<T> {
   destroy(error?: Error): this;
 }
 
-export class ResultStream<T> {
-  readonly #source: () => Iterator<T>;
+export class ResultStream<T> implements SparqResultStream<T> {
+  readonly #source: (() => Iterator<T>) | null;
   readonly #listeners = new Map<EventName, StreamListener[]>();
   #iterator: Iterator<T> | undefined;
   #maxListeners = 10;
-  #flowing = false;
+  /** `undefined` until somebody asks for data or pauses the stream. */
+  #flowing: boolean | undefined;
   #pumpScheduled = false;
+  #readableScheduled = false;
   #completionScheduled = false;
   #terminal = false;
+  /** The stream ended when nobody listened for it. */
+  #endUnheard = false;
 
-  constructor(source: () => Iterator<T>) {
+  /**
+   * @param source opens the iterator, when the first item is asked for. With `null` the stream has
+   *   no items, and its creator reports the outcome with `emit('end')` or `emit('error', …)`.
+   */
+  constructor(source: (() => Iterator<T>) | null) {
     this.#source = source;
   }
 
-  /** Pulls one result, or `null` after exhaustion/error as required by RDF/JS. */
+  /**
+   * Pulls one result, or `null` after exhaustion/error as required by RDF/JS. As in Node, the
+   * `data` listeners get it as well, so that they see every item exactly once.
+   */
   read(): T | null {
-    if (this.#terminal) return null;
+    if (this.#terminal || !this.#source) return null;
+    let item: T;
     try {
-      const next = this.#next();
+      const next = this.#next(this.#source);
       if (next.done) {
         this.#scheduleEnd();
         return null;
       }
-      return next.value;
+      item = next.value;
     } catch (error) {
       this.#scheduleError(error);
       return null;
     }
+    this.emit('data', item);
+    this.#scheduleReadable();
+    return item;
   }
 
   on(event: EventName, listener: StreamListener): this {
-    let listeners = this.#listeners.get(event);
-    if (!listeners) this.#listeners.set(event, (listeners = []));
-    listeners.push(listener);
-    // Like a Node readable, adding a data listener enters flowing mode. Pulling starts in a
-    // later microtask so chained end/error listeners are installed before the first result.
-    if (event === 'data') this.resume();
-    return this;
+    return this.#add(event, listener, false);
   }
 
   addListener(event: EventName, listener: StreamListener): this {
-    return this.on(event, listener);
+    return this.#add(event, listener, false);
   }
 
   once(event: EventName, listener: StreamListener): this {
+    return this.#add(event, this.#onceOnly(event, listener), false);
+  }
+
+  prependListener(event: EventName, listener: StreamListener): this {
+    return this.#add(event, listener, true);
+  }
+
+  prependOnceListener(event: EventName, listener: StreamListener): this {
+    return this.#add(event, this.#onceOnly(event, listener), true);
+  }
+
+  #onceOnly(event: EventName, listener: StreamListener): StreamListener {
     const wrapper: StreamListener = (...args) => {
       this.removeListener(event, wrapper);
-      listener(...args);
+      listener.apply(this, args);
     };
     wrapper.listener = listener;
-    return this.on(event, wrapper);
+    return wrapper;
+  }
+
+  #add(event: EventName, listener: StreamListener, first: boolean): this {
+    let listeners = this.#listeners.get(event);
+    if (!listeners) this.#listeners.set(event, (listeners = []));
+    if (first) listeners.unshift(listener);
+    else listeners.push(listener);
+    // Like a Node readable, adding a data listener enters flowing mode, unless the stream is paused.
+    // Pulling starts in a later microtask so chained end/error listeners are installed before the
+    // first result.
+    if (event === 'data' && this.#flowing !== false) this.resume();
+    if (event === 'readable') this.#scheduleReadable();
+    if (event === 'end' && this.#endUnheard) {
+      this.#endUnheard = false;
+      queueMicrotask(() => this.emit('end'));
+    }
+    return this;
   }
 
   removeListener(event: EventName, listener: StreamListener): this {
@@ -87,23 +129,6 @@ export class ResultStream<T> {
 
   off(event: EventName, listener: StreamListener): this {
     return this.removeListener(event, listener);
-  }
-
-  prependListener(event: EventName, listener: StreamListener): this {
-    let listeners = this.#listeners.get(event);
-    if (!listeners) this.#listeners.set(event, (listeners = []));
-    listeners.unshift(listener);
-    if (event === 'data') this.resume();
-    return this;
-  }
-
-  prependOnceListener(event: EventName, listener: StreamListener): this {
-    const wrapper: StreamListener = (...args) => {
-      this.removeListener(event, wrapper);
-      listener(...args);
-    };
-    wrapper.listener = listener;
-    return this.prependListener(event, wrapper);
   }
 
   removeAllListeners(event?: EventName): this {
@@ -147,10 +172,11 @@ export class ResultStream<T> {
         const error = args[0];
         throw error instanceof Error ? error : new Error(`Unhandled ResultStream error: ${String(error)}`);
       }
+      if (event === 'end') this.#endUnheard = true;
       return false;
     }
     // Snapshot like EventEmitter: listener changes during an emission affect later events only.
-    for (const listener of [...listeners]) listener(...args);
+    for (const listener of [...listeners]) listener.apply(this, args);
     return true;
   }
 
@@ -160,7 +186,7 @@ export class ResultStream<T> {
     return this;
   }
 
-  /** Continues emitting one result per microtask until paused or exhausted. */
+  /** Emits results, from the next microtask on, until paused or exhausted. */
   resume(): this {
     if (!this.#terminal) {
       this.#flowing = true;
@@ -183,33 +209,38 @@ export class ResultStream<T> {
     return this;
   }
 
-  #next(): IteratorResult<T> {
-    this.#iterator ??= this.#source();
+  #next(source: () => Iterator<T>): IteratorResult<T> {
+    this.#iterator ??= source();
     return this.#iterator.next();
   }
 
+  /** Tells `readable` listeners that `read()` has something, once for each time that it is so. */
+  #scheduleReadable(): void {
+    if (!this.#source || this.#terminal || this.#readableScheduled || !this.#listeners.has('readable')) return;
+    this.#readableScheduled = true;
+    queueMicrotask(() => {
+      this.#readableScheduled = false;
+      if (!this.#terminal) this.emit('readable');
+    });
+  }
+
   #schedulePump(): void {
-    if (!this.#flowing || this.#terminal || this.#pumpScheduled) return;
+    const source = this.#source;
+    if (!source || this.#terminal || this.#pumpScheduled) return;
     this.#pumpScheduled = true;
     queueMicrotask(() => {
       this.#pumpScheduled = false;
-      if (!this.#flowing || this.#terminal) return;
-
-      let next: IteratorResult<T>;
-      try {
-        next = this.#next();
-      } catch (error) {
-        this.#fail(error);
-        return;
+      while (this.#flowing && !this.#terminal) {
+        let next: IteratorResult<T>;
+        try {
+          next = this.#next(source);
+        } catch (error) {
+          this.#fail(error);
+          return;
+        }
+        if (next.done) this.#end();
+        else this.emit('data', next.value);
       }
-
-      if (next.done) {
-        this.#end();
-        return;
-      }
-
-      this.emit('data', next.value);
-      this.#schedulePump();
     });
   }
 
@@ -244,13 +275,4 @@ export class ResultStream<T> {
     this.#flowing = false;
     this.emit('error', error instanceof Error ? error : new Error(String(error)));
   }
-}
-
-/**
- * The implementation deliberately remains browser-safe instead of subclassing Node's
- * `EventEmitter`; this bridge exposes its spec-complete runtime subset as the nominal RDF/JS
- * `ResultStream` type (the same pattern used by the package's quad stream adapter).
- */
-export function asResultStream<T>(stream: ResultStream<T>): SparqResultStream<T> {
-  return stream as unknown as SparqResultStream<T>;
 }
