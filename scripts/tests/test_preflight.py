@@ -12,7 +12,9 @@
 
 from __future__ import annotations
 
+import contextlib
 import importlib.util
+import io
 import re
 import shutil
 import subprocess
@@ -994,6 +996,69 @@ class IssueReferencesAtLineStart(unittest.TestCase):
             with mock.patch.object(pf, "DELEGATES", []):
                 rc = pf.main(["--root", str(t.root), "--changed-files", str(cf), "--quiet"])
             self.assertEqual(rc, 1)
+
+
+class ResearchCitations(unittest.TestCase):
+    """scripts/check-research-citations.py, and the note that preflight makes of it (#4525)."""
+
+    RECORD = ("`a.rs:3` and `crates/x/src/a.rs:2-4`, `x/src/a.rs:1,9`\n"
+              "`lib.rs:5` but `y/src/lib.rs:2`, `noir/dfg.rs:700`, host:8080, v1.rs:2.5, see lib.rs:4.\n"
+              "`x/src/lib.rs:4`\n")
+
+    def _tree(self, td: str) -> Path:
+        root = Path(td)
+        for path, text in {
+            "crates/x/src/a.rs": "1\n2\n3\n", "crates/x/src/lib.rs": "1\n",
+            "crates/y/src/lib.rs": "1\n2\n3\n4\n5", "research/r.md": self.RECORD,
+            "research/fine.md": "`a.rs:3`\n", "docs/d.md": "`a.rs:99`\n",
+            "scripts/check-research-citations.py":
+                (REPO_ROOT / "scripts/check-research-citations.py").read_text(),
+        }.items():
+            (root / path).parent.mkdir(parents=True, exist_ok=True)
+            (root / path).write_text(text)
+        subprocess.run(["git", "init", "-q"], cwd=root, check=True)
+        subprocess.run(["git", "add", "-A"], cwd=root, check=True)
+        return root
+
+    def _report(self, root: Path, *args: str) -> list[str]:
+        # `check=True`: the report exits 0 also when it has something to say.
+        return subprocess.run(
+            [sys.executable, "scripts/check-research-citations.py", "--root", str(root), *args],
+            cwd=root, check=True, capture_output=True, text=True).stdout.splitlines()
+
+    def test_it_lists_a_line_that_no_matching_file_has(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = self._tree(td)
+            *stale, summary = self._report(root)
+            # Not `a.rs:3` and `lib.rs:5`, the last lines, and not docs/d.md.
+            self.assertEqual(stale, [
+                "research/r.md:1: `crates/x/src/a.rs:2-4` but crates/x/src/a.rs has 3 lines",
+                "research/r.md:1: `x/src/a.rs:1,9` but crates/x/src/a.rs has 3 lines",
+                "research/r.md:3: `x/src/lib.rs:4` but crates/x/src/lib.rs has 1 lines"])
+            self.assertTrue(summary.startswith("9 citations"), summary)
+            self.assertIn("3 past the end of the file, 1 of a file", summary)
+            self.assertEqual(self._report(root, "--all")[3],
+                             "research/r.md:2: `noir/dfg.rs:700` names no file in this repository")
+
+    def test_a_short_name_means_the_longest_file_it_can_be(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = self._tree(td)
+            (root / "research/r.md").write_text("`lib.rs:5` `lib.rs:6`\n")
+            self.assertEqual(self._report(root, "research/r.md")[:-1], [
+                "research/r.md:1: `lib.rs:6` but the longest of 2, crates/y/src/lib.rs, has 5 lines"])
+
+    def test_preflight_notes_it_for_a_changed_record_and_still_passes(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = self._tree(td)
+            self.assertEqual(len(pf.research_citation_note(["research/r.md"], root)), 4)
+            self.assertEqual(pf.research_citation_note(["research/fine.md", "docs/d.md"], root), [])
+            cf = root / "changed.txt"
+            cf.write_text("research/r.md\n")
+            out = io.StringIO()
+            with mock.patch.object(pf, "DELEGATES", []), contextlib.redirect_stdout(out):
+                rc = pf.main(["--root", str(root), "--changed-files", str(cf), "--quiet"])
+            self.assertEqual(rc, 0)
+            self.assertIn("research/r.md:1: `x/src/a.rs:1,9`", out.getvalue())
 
 
 class NonMechanicalObligationsAreStated(unittest.TestCase):

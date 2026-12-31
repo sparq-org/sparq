@@ -43,9 +43,8 @@
 //!   [`SdCryptosuite::from_token`] rejects the `rdfc` tokens (they never reach a
 //!   delegated path). Neither seam can be entered through the other.
 //! - **RDF-native, like [`crate::vc_bridge`].** The derived proof value arrives as
-//!   raw bytes; this module does not parse the SD suites' `u`/base64url multibase
-//!   envelope, and [`crate::vc_bridge_json`] is unchanged (still `z`/base58-btc
-//!   only, so a real derived-proof document does not round-trip through it yet).
+//!   raw bytes. [`crate::vc_bridge_json::parse_sd_vc_json`] makes a presentation from
+//!   a JSON-LD document whose `proofValue` is `u` (base64url) multibase.
 //! - **NOT externally audited** (sq-qhy4). Research-grade.
 //!
 //! OPT-IN: behind the same OFF-by-default `vc-bridge` cargo feature as the rest of
@@ -226,12 +225,8 @@ impl IngestedSdCredential {
     /// inventing one would put an unattested third-party attribution into
     /// verifier-visible data.
     pub fn registry_entry(&self) -> RegistryEntry {
-        RegistryEntry::new(
-            self.document.clone(),
-            self.commitment.commitment,
-            self.commitment.salt,
-        )
-        .with_source_cryptosuite(self.source_cryptosuite.token())
+        RegistryEntry::from_commitment(self.document.clone(), &self.commitment)
+            .with_source_cryptosuite(self.source_cryptosuite.token())
     }
 }
 

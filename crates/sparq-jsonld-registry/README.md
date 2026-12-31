@@ -2,13 +2,13 @@
 
 <!-- Keep this crate README aligned with the repository template. -->
 
-`sparq-jsonld-registry` bundles minimal profiles of well-known JSON-LD 1.1
-contexts. It implements `sparq_jsonld::DocumentLoader` without filesystem or network
-access. Exact registered IRIs resolve from bytes compiled into the crate; every other IRI
-fails closed with the same error as `NoopLoader`.
+`sparq-jsonld-registry` provides a small, bundled registry of well-known JSON-LD contexts,
+each one complete, as its owner publishes it. It implements `sparq_jsonld::DocumentLoader`
+without filesystem or network access. Exact registered IRIs resolve from bytes compiled into
+the crate; every other IRI fails closed with the same error as `NoopLoader`.
 
 The crate is experimental, unpublished, and opt-in: consumers depend on it explicitly.
-See `contexts/PROVENANCE.md` for the source and licensing record of each bundled context.
+See `contexts/PROVENANCE.md` for the source, checksum and license of each bundled context.
 
 ## 🚀 Quickstart
 
@@ -17,10 +17,11 @@ JSON-LD operation that needs bundled context resolution.
 
 ## ✨ Features
 
-- Exact-match resolution for bundled, well-known JSON-LD 1.1 context IRIs.
+- Exact-match resolution for four context IRIs: schema.org, ActivityStreams 2.0, Verifiable
+  Credentials 1.1 and DID 1.0.
 - No filesystem or network access.
 - Fail-closed handling for every unregistered IRI.
-- Per-context provenance and licensing records.
+- Per-context provenance, checksum and licensing records.
 
 ## 📚 Learn more
 

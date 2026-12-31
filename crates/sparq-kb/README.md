@@ -107,7 +107,7 @@ write/merge/latency/CLI estate buys nothing (`part2_four_criterion_replacement_g
 - **NL-tool envelope** (`query`, `sq-ve5dy`) — `pkg-query --json` returns the **executed SPARQL,
   resolved IRIs, grounding confidence and warnings**, so the caller can verify the answer.
 - **Citation renderer** (`query`, `sq-2489d.11`) — `render_citations` renders `prov:wasDerivedFrom`
-  sources as `[source]` and MEASURES the citation-resolution-rate and the fabricated-count.
+  sources as `[source]` and MEASURES the resolution rate and the fabricated count; `pkg-query --citations`.
 
 ## 📚 Learn more
 - Design records: `research/dogfooding-sparq-knowledge-graph.md` (PR #1063), `research/provenance-driven-genai-kb.md` (§4/§5 literature, `sq-2489d.5`), `research/research-kb-program.md` (`sq-tzars`).

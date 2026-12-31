@@ -149,7 +149,7 @@ const LEGEND_TIERS: { tier: Tier; blurb: string }[] = [
   { tier: "LEAD", blurb: "sparq is ahead of the named competitors on breadth, architecture, or (where measured) perf." },
   { tier: "PARITY", blurb: "a comparable capability exists." },
   { tier: "PARTIAL", blurb: "real machinery exists, but a specific competitor capability is missing or unmeasured — the delta is named." },
-  { tier: "GAP", blurb: "sparq does not have it yet; the worth-building verdict and bead are given." },
+  { tier: "GAP", blurb: "the survey recorded a gap. Tracked items include a link." },
   { tier: "SKIP", blurb: "a deliberate non-goal, with the reason — not a gap we intend to fill." },
 ];
 
@@ -180,14 +180,14 @@ export default function ComparePage() {
           part of the way there (PARTIAL), it labels the research-grade privacy estate
           as unaudited, and it carries{" "}
           <strong className="text-foreground">no performance numbers at all</strong>.
-          Measured, same-box comparative evidence is itself open work — it lives on the{" "}
+          Find available same-machine comparisons on the{" "}
           <Link href="/benchmarks" className="text-primary underline underline-offset-2">
             benchmarks dashboard
           </Link>
-          , never inlined here.
+          .
         </p>
         <p>
-          The matrix is a faithful transcription of the internal five-way competitor
+          The matrix reflects the project&rsquo;s five-way competitor
           analysis (
           <Artifact href={DESIGN_RECORD} label="the design record" />
           ). Competitor marks are their <em>published</em> capabilities as surveyed
@@ -264,12 +264,10 @@ export default function ComparePage() {
         <ul className="space-y-3 text-sm text-muted-foreground">
           <li className="rounded-lg border bg-card px-3 py-2.5">
             <strong className="text-foreground">No performance claims.</strong> There is
-            not a single benchmark figure on this page, by design. Comparative,
-            same-box measured results are open work (beads{" "}
+            not a single benchmark figure on this page. For comparison work see{" "}
             <Artifact href={beadHref("sq-hmd7l")} label="sq-hmd7l" /> and{" "}
-            <Artifact href={beadHref("sq-vw3ax.12")} label="sq-vw3ax.12" />); until they
-            land, the honest answer is &ldquo;unmeasured&rdquo;, and any real numbers
-            appear only on the{" "}
+            <Artifact href={beadHref("sq-vw3ax.12")} label="sq-vw3ax.12" />.
+            Available results appear on the{" "}
             <Link href="/benchmarks" className="text-primary underline underline-offset-2">
               benchmarks dashboard
             </Link>
@@ -315,7 +313,7 @@ export default function ComparePage() {
           href="/capabilities/shacl-forms"
           className="inline-flex items-center rounded-lg border px-3 py-2 font-medium hover:bg-muted/50"
         >
-          SHACL-driven forms — the white-space bet
+          SHACL-driven forms
         </Link>
         <Link
           href="/benchmarks"

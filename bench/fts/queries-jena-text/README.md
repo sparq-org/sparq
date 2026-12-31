@@ -9,7 +9,7 @@ dialect, **pinned in-repo** so the translation is part of the recorded methodolo
 
 | File | Role |
 |---|---|
-| `pairs.tsv` | The FIXED 200 `(a, b)` term pairs — byte-identical to `fixed_queries()` in `crates/sparq-text/examples/bench_text.rs` (independent seed `0xF7501`). Derived by `scripts/bench/fts-corpus-gen queries` and **verified by reproducing `bench/fts/expected.tsv` exactly** via an independent count reference. |
+| `pairs.tsv` | The FIXED 200 `(a, b)` term pairs — byte-identical to `fixed_queries()` in `crates/sparq-text/examples/bench_text.rs` (independent seed `0xF7501`). Derived by `scripts/bench/fts-corpus-gen/target/release/fts-corpus-gen queries` and **verified by reproducing `bench/fts/expected.tsv` exactly** via an independent count reference. |
 | `{and_terms,or_terms,prefix4,phrase}.rq.tmpl` | One pinned SPARQL/`text:query` translation per translated workload (`%%A%%` / `%%B%%` / `%%P4%%` placeholders, instantiated per pair by `scripts/bench/jena-text-fts-driver.py`). |
 | `fuseki-config.ttl` | The pinned Fuseki assembler: mem dataset + mem Lucene index, `StandardAnalyzer`, `<http://example.org/comment>` as the one indexed/default field. |
 
@@ -34,8 +34,8 @@ explicit `10000000` result limit: jena-text's **10000 default would silently tru
   transposition-tolerant (unordered within slop); sparq-text's `text:near` is
   ordered-within-gap. Different result **sets**, so a column would be
   apples-to-oranges — the harness records the absence instead.
-- **Result sets only, never ranking.** Analyzer + BM25 index statistics differ;
-  score order is out of scope.
+- **Total hit counts only.** The driver sums counts across pairs. It does not
+  compare document IDs or ranks. Analyzer and BM25 index statistics differ.
 - **Tokenization parity holds for THIS corpus.** Lucene `StandardAnalyzer` (UAX#29 +
   lowercase) and sparq-text's `unicode-segmentation` tokenizer segment the synthetic
   ASCII `[a-z]+[0-9]+` words identically — that equivalence is what the count

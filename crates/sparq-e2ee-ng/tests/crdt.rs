@@ -270,6 +270,9 @@ fn one_envelope_in_two_commits_is_one_envelope() {
         m.state().state().is_empty(),
         "a repeat does not bring the quad back"
     );
+    let seen = m.state().frontier();
+    assert_eq!(seen.max_counter(first.origin()), 1);
+    assert_eq!(seen.max_counter(removal.origin()), 1);
 
     // The same identity for something else.
     let other = envelope(&DatasetState::new(), (Epoch(0), 1, 1), Some(quad(2)), None);
