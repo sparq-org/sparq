@@ -495,11 +495,10 @@ impl<'g> Sim<'g> {
         }
         // 4. Lexical fallback (opt-in `lexical` feature): after structural and profile
         // fallbacks, fill remaining slots from the sorted IRI local-name index using
-        // trigram-Jaccard similarity. Only fires for `most_similar` (exclude.is_some()).
-        // `lexical_idx.is_some()` is equivalent to `cfg.lexical_fallback` at build time.
-        // sq-181
+        // trigram-Jaccard similarity. Only fills them for `most_similar` (exclude.is_some()),
+        // and if `cfg.lexical_fallback` was on at build time. sq-181
         #[cfg(feature = "lexical")]
-        if self.lexical_idx.is_some() && exclude.is_some() && scored.len() < k {
+        if scored.len() < k {
             self.fill_lexical_fallback(k, exclude, &mut scored);
         }
         scored.into_iter().map(|(c, s)| (self.graph.dict().term(c), s)).collect()
@@ -1086,9 +1085,6 @@ fn lexical_key_of(parts: &dict::TermParts<'_>) -> Option<String> {
 fn trigram_jaccard(a: &str, b: &str) -> f64 {
     if a.is_empty() && b.is_empty() {
         return 1.0;
-    }
-    if a.is_empty() || b.is_empty() {
-        return 0.0;
     }
     let ca: Vec<char> = a.chars().collect();
     let cb: Vec<char> = b.chars().collect();

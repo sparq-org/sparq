@@ -263,7 +263,7 @@ fn undirected_adjacency(g: &NodeGraph) -> Vec<Vec<usize>> {
             let mut neighbors = Vec::with_capacity(outgoing.len() + incoming.len());
             let (mut out, mut inc) = (0, 0);
 
-            while out < outgoing.len() || inc < incoming.len() {
+            loop {
                 let next = match (outgoing.get(out), incoming.get(inc)) {
                     (Some(&a), Some(&b)) if a < b => {
                         out += 1;

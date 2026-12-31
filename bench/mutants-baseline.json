@@ -11,12 +11,22 @@
   ],
   "crates": {
     "sparq-algos": {
-      "caught": 125,
-      "caught_pct": 95.45,
+      "_note": "Measured with --features centrality-extended,topology, as mutants.yml does.",
+      "caught": 286,
+      "caught_pct": 97.63,
       "ceiling": 8,
-      "measured_surviving": 6,
-      "timeout": 1,
-      "unviable": 3
+      "measured_surviving": 7,
+      "timeout": 2,
+      "unviable": 4
+    },
+    "sparq-arrow": {
+      "_note": "Measured with --features arrow,parquet,ipc,csv, as mutants.yml does.",
+      "caught": 121,
+      "caught_pct": 100.0,
+      "ceiling": 2,
+      "measured_surviving": 0,
+      "timeout": 3,
+      "unviable": 31
     },
     "sparq-canon": {
       "_note": "[OPUS-4.8] sq-qcnn.14: measured with --features rdf12-triple-terms (the rdf12.rs NON-STANDARD RDF-1.2 triple-term profile is gated behind this feature; without it, cargo-mutants generates rdf12.rs mutations but they are trivially missed because the module is not compiled). 4 surviving mutations are all comparison-operator variants in CanonState::hash_n_degree_quads path-pruning logic (lines 429, 430, 448, 459) \u2014 a hard-to-distinguish HNDQ optimization boundary guard.",
@@ -126,12 +136,13 @@
       "unviable": 68
     },
     "sparq-sim": {
-      "caught": 71,
-      "caught_pct": 76.04,
-      "ceiling": 25,
-      "measured_surviving": 23,
-      "timeout": 2,
-      "unviable": 14
+      "_note": "Measured with --features multi-hop,explain,sketch,tbox,lexical, as mutants.yml does.",
+      "caught": 323,
+      "caught_pct": 93.7,
+      "ceiling": 24,
+      "measured_surviving": 22,
+      "timeout": 4,
+      "unviable": 26
     },
     "sparq-substrate": {
       "_note": "[SONNET-4.6] sq-qcnn.28: ceiling raised --allow-higher from 130 to 182 \u2014 measured_surviving grew 128 to 180 (52 new survivors) in run 28776460517 (2026-07-06). 535 mutants tested, 180 missed. New code added to sparq-substrate since last seeding lacks proportionate tests. Beaded for test-quality follow-up.",

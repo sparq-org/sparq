@@ -122,6 +122,7 @@ jobs:
           - sparq-introspect
           - sparq-prov
           - sparq-algos
+          - sparq-arrow
           - sparq-core
           # sparq-engine is NOT listed here — it is sub-sharded into 24 include entries below
           # (--shard 0/24 … 23/24). sq-has2g
@@ -155,7 +156,7 @@ jobs:
           - crate: sparq-substrate
             features: numeric,join,compare,rows
           - crate: sparq-sim
-            features: multi-hop,explain,sketch
+            features: multi-hop,explain,sketch,tbox,lexical
           # sq-qcnn.14: sparq-canon QUIRK — the `rdf12-triple-terms` feature
           # gates rdf12.rs (the NON-STANDARD RDF-1.2 triple-term profile). Without it,
           # cargo-mutants mutates rdf12.rs but the tests never compile that module, so all
@@ -174,6 +175,10 @@ jobs:
             features: reason,why-not
           # #2625: the same quirk. Code behind these features is mutated either way, and without
           # them no test build compiles it, so every mutant there would count as missed.
+          - crate: sparq-algos
+            features: centrality-extended,topology
+          - crate: sparq-arrow
+            features: arrow,parquet,ipc,csv
           - crate: sparq-text
             features: fuzzy,highlight,rank
           - crate: sparq-hdt
