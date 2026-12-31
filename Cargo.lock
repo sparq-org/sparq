@@ -5962,6 +5962,7 @@ dependencies = [
 name = "sparq-conformance"
 version = "0.2.1"
 dependencies = [
+ "mimalloc",
  "oxjsonld",
  "oxrdf 0.3.3",
  "oxrdfxml",
