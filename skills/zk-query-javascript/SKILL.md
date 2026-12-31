@@ -272,3 +272,19 @@ completeness value in its credential: its outer tables use the smallest two-row 
 medication scan and filter retain their full list capacity. The pinned plan
 admits up to sixteen exclusion constants. A dataset exceeding
 any table bucket refuses; the query expressions are unchanged.
+
+## Optional local device approval
+
+Research grade and not externally audited. Import the separate Node entry point
+only when the holder has a trusted local P-256 provider.
+
+```js
+import { deviceHolder } from '@sparq-org/zk-query/device-holder';
+const approve = deviceHolder(enrolledPublicKey, bytes => device.sign(bytes));
+const body = await approve(stored, presentation);
+```
+
+Use the stored, checked request and the unmodified presentation from `prove`.
+Send only `body` on success. Stop on rejection. Keep the existing verifier,
+nonce store and holder binding checks. This adds a local signing step only.
+See [provider and privacy assumptions](../../js/zk-query/README.md#local-device-approval).

@@ -9,11 +9,17 @@
     ".": {
       "types": "./index.d.ts",
       "import": "./index.js"
+    },
+    "./device-holder": {
+      "types": "./device-holder.d.ts",
+      "import": "./device-holder.js"
     }
   },
   "files": [
     "index.js",
     "index.d.ts",
+    "device-holder.js",
+    "device-holder.d.ts",
     "assets",
     "wasm",
     "internal",

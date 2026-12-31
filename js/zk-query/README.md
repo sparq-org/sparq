@@ -462,3 +462,32 @@ completeness value in its credential: its outer tables use the smallest two-row 
 medication scan and filter retain their full list capacity. The pinned plan
 admits up to sixteen exclusion constants. A dataset exceeding
 any table bucket refuses; the query expressions are unchanged.
+
+## Local device approval
+
+Research grade and not externally audited. The optional Node subpath
+`@sparq-org/zk-query/device-holder` exports `deviceHolder(publicKey, sign)`.
+Supply a locally enrolled Web Crypto P-256 ECDSA verification key and an async
+callback that signs the provided bytes with ECDSA/SHA-256 and returns a
+64-byte IEEE P1363 Uint8Array. Keep the matching private key inside the
+provider. The provider must enforce device-local, non-exportable custody,
+no synchronization and user confirmation for every operation. Enrollment
+and the trusted local application establish which key to use. A software
+CryptoKey alone cannot demonstrate hardware binding. A WebAuthn assertion
+has different signed bytes and cannot be passed to this raw signing API.
+
+Call the returned function with the checked request and the presentation
+from `prove`. It signs a versioned local domain, a fresh 32-byte random
+challenge for each prompt, the 32-byte request digest and the exact UTF-8
+presentation JSON. Fixed field widths leave only one variable-length tail.
+Local verification returns that same JSON string. Send only this string,
+and stop if approval fails. Neither the key nor the signature travels with
+the presentation, since either could allow visits to be linked. The provider
+sees the presentation and can correlate operations. Keep it local and avoid
+logging prompts or key metadata. Existing disclosed fields can still link visits.
+
+This step assumes trusted application code. It gives a remote verifier no
+evidence of device use or credential ownership. It does not validate proofs,
+replace holder binding, or consume nonces. Continue using the existing
+`verify` flow and challenge store. Run `node --test test/device-holder.test.js`
+here for ephemeral software fixtures only.
