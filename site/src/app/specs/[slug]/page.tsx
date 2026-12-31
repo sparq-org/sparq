@@ -99,7 +99,7 @@ export default async function SpecPage({
         published by the sparq project. It is not a W3C standard, is not on the W3C
         Recommendation track, and carries no official standing. It is a proposal for
         discussion. The in-site render above and the downloadable PDF are built from a single
-        Typst source, so they cannot disagree.
+        Typst source. The site adds navigation to the HTML version.
       </footer>
     </div>
   );

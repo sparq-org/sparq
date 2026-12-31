@@ -29,6 +29,8 @@ oxrdf = { version = "0.3", features = ["rdf-12"] }
 oxttl = { version = "0.2", features = ["rdf-12"] }
 
 [dev-dependencies]
+# An engine that isn't sparq answers the queries of the generators (tests/queries.rs).
+oxigraph = { version = "0.5", default-features = false, features = ["rdf-12"] }
 # Hex hashing for the golden-hash determinism tests.
 sha2 = "0.10"
 hex = "0.4"

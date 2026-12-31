@@ -93,12 +93,13 @@
       "unviable": 46
     },
     "sparq-prov": {
-      "caught": 166,
-      "caught_pct": 76.02,
-      "ceiling": 55,
-      "measured_surviving": 53,
-      "timeout": 2,
-      "unviable": 25
+      "_note": "Measured with --features reason,why-not. Without them reason.rs and why_not.rs are not compiled, and every fault planted there goes unnoticed.",
+      "caught": 63,
+      "caught_pct": 100.0,
+      "ceiling": 2,
+      "measured_surviving": 0,
+      "timeout": 0,
+      "unviable": 36
     },
     "sparq-rsp": {
       "caught": 296,
@@ -109,12 +110,13 @@
       "unviable": 51
     },
     "sparq-serve": {
-      "caught": 108,
-      "caught_pct": 24.7,
-      "ceiling": 377,
-      "measured_surviving": 375,
-      "timeout": 15,
-      "unviable": 61
+      "_note": "Measured with the features backup, change-stream, change-sink, result-cache and params, as in mutants.yml.",
+      "caught": 546,
+      "caught_pct": 98.65,
+      "ceiling": 10,
+      "measured_surviving": 8,
+      "timeout": 39,
+      "unviable": 124
     },
     "sparq-shacl": {
       "_note": "[OPUS-4.8] sq-qcnn.29: 994 surviving mutants on a large crate (1629 viable). 36% catch rate reflects that many SHACL evaluation paths are exercised by W3C conformance tests run via subprocess (sparq-conformance), not in-process assertions inside sparq-shacl itself. Ceiling is the honest measured value; the sq-qcnn coverage-raise program targets adding in-process assertions to reduce survivors.",
@@ -134,13 +136,13 @@
       "unviable": 14
     },
     "sparq-substrate": {
-      "_note": "[SONNET-4.6] sq-qcnn.28: ceiling raised --allow-higher from 130 to 182 \u2014 measured_surviving grew 128 to 180 (52 new survivors) in run 28776460517 (2026-07-06). 535 mutants tested, 180 missed. New code added to sparq-substrate since last seeding lacks proportionate tests. Beaded for test-quality follow-up.",
-      "caught": 312,
-      "caught_pct": 64.77,
-      "ceiling": 182,
-      "measured_surviving": 180,
-      "timeout": 19,
-      "unviable": 24
+      "_note": "Measured with the features numeric, join, compare and rows, as in mutants.yml. The survivors were read one by one (#2625): none of them changes a result, so a further one is a gap in the tests.",
+      "caught": 415,
+      "caught_pct": 96.77,
+      "ceiling": 17,
+      "measured_surviving": 15,
+      "timeout": 35,
+      "unviable": 28
     },
     "sparq-text": {
       "caught": 171,

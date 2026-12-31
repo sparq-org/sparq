@@ -10,7 +10,7 @@ use super::oracle::{Oracle, OracleError, Oxigraph};
 use super::review::DivergenceAllowlist;
 use super::summary::Summary;
 use super::triage::{assess, Verdict};
-use super::{gen_graph, gen_query, sparq_answer, Rng, CATEGORIES};
+use super::{case, sparq_answer, CATEGORIES};
 
 pub(crate) fn run(args: &[String]) -> Result<bool, String> {
     let mut jena = false;
@@ -59,9 +59,7 @@ pub(crate) fn run(args: &[String]) -> Result<bool, String> {
     let mut first = None;
     let mut completed = start;
     for seed in start..end {
-        let mut rng = Rng::new(seed);
-        let data = gen_graph(&mut rng);
-        let query = gen_query(&mut rng, category);
+        let (data, query) = case(seed, category);
         if let Some(detail) = evaluate(seed, &data, &query, &allow, &mut oracles, &mut summary) {
             let repro = format!(
                 "seed={seed} category={category}\n--- query ---\n{query}\n--- graph ---\n{data}\n--- comparison ---\n{detail}"

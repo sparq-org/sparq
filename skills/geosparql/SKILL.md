@@ -35,7 +35,7 @@ or incompatible labels do not silently select REC 2013.
 
 ## Quickstart
 
-`Cargo.toml`:
+These paths assume an application manifest at `crates/my-app/Cargo.toml`.
 ```toml
 [dependencies]
 sparq-geo    = { path = "../sparq-geo" }   # default features include `engine`
@@ -154,7 +154,7 @@ pub fn entries(&self) -> impl Iterator<Item=&Entry>;  // len() / is_empty() / sk
 
 Function IRIs are all under `http://www.opengis.net/def/function/geosparql/`. Result types in SPARQL: `geof:distance` / `metricArea` / `metricLength` / `metricPerimeter` / `maxX` / `minX` / `maxY` / `minY` → `xsd:double`; `isEmpty` and the relation families → `xsd:boolean`; `envelope`/`boundary`/`centroid`/`convexHull`/`simplify`/`buffer`/the four set ops → `geo:wktLiteral`; `getSRID` → `xsd:anyURI`. sq-lc2io
 
-The OPT-IN `geof_accessors` feature (OFF by default; the default `geof_registry()` byte-set is unchanged) adds the GeoSPARQL 1.1 §8.5 non-topological accessor functions — `geof:dimension` / `geof:coordinateDimension` / `geof:spatialDimension` → `xsd:integer`, `geof:isSimple` → `xsd:boolean`, `geof:geometryType` → the OGC Simple-Features geometry-class IRI (`sf:Point` etc.) — each delegating to the pure `sparq_geo::metadata` accessors; undefined cases (an empty geometry's dimensions, an unmapped collection's `sf:` class) return a `GeoError::Unsupported`-mapped per-row expression error rather than a fabricated value. sq-lsp7k
+The OPT-IN `geof_accessors` feature (OFF by default; the default `geof_registry()` byte-set is unchanged) adds the GeoSPARQL 1.1 §8.5 non-topological accessor functions — `geof:dimension` / `geof:coordinateDimension` / `geof:spatialDimension` → `xsd:integer`, `geof:isSimple` → `xsd:boolean`, `geof:geometryType` → an `xsd:anyURI` literal holding the OGC Simple-Features class IRI (e.g. `sf:Point`) — each delegating to the pure `sparq_geo::metadata` accessors; undefined cases (an empty geometry's dimensions, an unmapped collection's `sf:` class) return a `GeoError::Unsupported`-mapped per-row expression error rather than a fabricated value. sq-lsp7k
 
 ## Common recipes
 
@@ -217,9 +217,18 @@ let r = sparq_engine::with_functions(&reg, || sparq_engine::query_prepared(&g, &
 ```
 
 **Chain geometry-producing + relation functions in one expression:** `geof:envelope` / `geof:buffer` return a `geo:wktLiteral` that feeds straight back into another `geof:` call:
+Run this query with the registry above or a server built with `geo`.
 ```sparql
-FILTER(geof:sfWithin(?there, geof:buffer(?here, 400, uom:kilometre)))   # 400 km buffer
-FILTER(geof:sfContains(geof:envelope(?poly), ?pt))
+PREFIX geo: <http://www.opengis.net/ont/geosparql#>
+PREFIX geof: <http://www.opengis.net/def/function/geosparql/>
+PREFIX uom: <http://www.opengis.net/def/uom/OGC/1.0/>
+ASK {
+  BIND("POINT(0 0)"^^geo:wktLiteral AS ?here)
+  BIND("POINT(1 1)"^^geo:wktLiteral AS ?there)
+  BIND("POLYGON((0 0,2 0,2 2,0 2,0 0))"^^geo:wktLiteral AS ?poly)
+  FILTER(geof:sfWithin(?there, geof:buffer(?here, 400, uom:kilometre)))
+  FILTER(geof:sfContains(geof:envelope(?poly), ?there))
+}
 ```
 
 **Build an R-tree index and run k-NN / radius / intersection queries:**
@@ -320,8 +329,9 @@ Line/line and line/polygon **unions** are plain set-unions (not noded/dissolved)
 
 ## Benchmarking the geo surface <!-- sq-hmd7l.29 -->
 
-- **Per-commit HARD gate:** `bench/geo/run.sh` (fixed 100k-point CRS84 corpus; result-set-size +
-  compliance counts asserted vs `bench/geo/expected.tsv` — COUNTS-NOT-COORDINATES).
+- **Local benchmark.** Build with `cargo build -p sparq-geo --example bench_geo`, then run
+  `BENCH_GEO="$PWD/target/debug/examples/bench_geo" bench/geo/run.sh`. It checks result
+  and compliance counts against `bench/geo/expected.tsv` on a fixed CRS84 corpus.
 - **Same-box competitor comparison:** `scripts/bench/geo-same-box.sh` (vs jena-fuseki-geosparql;
   opt-in `GEO_GEOGRAPHICA=1` adds the Geographica real-world LGD/GeoNames family — pinned recipe
   `bench/geo/geographica.sh`, pinned queries `bench/geo/queries-geographica/`). No timing is
@@ -351,7 +361,8 @@ Line/line and line/polygon **unions** are plain set-unions (not noded/dissolved)
   `ogc_compliance_ratchet` remains a separate suite.
 
   `SPARQ_EARL_OUT=/path/outcomes.tsv` writes one query-id and `passed`/`failed`
-  outcome per query. `bash crates/sparq-geo/earl-report.sh [OUT_DIR]` generates
+  outcome per query. Reporting requires the fixtures.
+  `bash crates/sparq-geo/earl-report.sh [OUT_DIR]` generates
   `results.md` (requirement/query pass/fail table) and `sparq-geosparql-earl.ttl`
   via `scripts/earl-report.py`. Its default output is `target/earl/geo`; its
   default suite revision is upstream HEAD, with the same pin/directory overrides.

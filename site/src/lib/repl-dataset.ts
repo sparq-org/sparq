@@ -68,7 +68,7 @@ export function formatFromContentType(
 ): string | undefined {
   if (!contentType) return undefined;
   const mime = contentType.split(";")[0].trim().toLowerCase();
-  return CONTENT_TYPE_FORMATS[mime];
+  return Object.hasOwn(CONTENT_TYPE_FORMATS, mime) ? CONTENT_TYPE_FORMATS[mime] : undefined;
 }
 
 /**
@@ -120,29 +120,25 @@ const UPDATE_KEYWORDS = [
   "WITH",
 ];
 
-/**
- * Strips SPARQL comments (`# … <eol>`) and the leading PREFIX / BASE declarations
- * so the FIRST significant keyword can be read. Returns the remaining query text
- * upper-cased for keyword matching. Comments are stripped line-by-line; a `#` inside
- * an IRI or string literal in the prologue is not a concern because the prologue only
- * contains PREFIX/BASE declarations whose IRIs are angle-bracketed.
- */
+/** Read the first keyword past the prologue. A hash inside an IRI is part of the IRI. */
 function significantHead(sparql: string): string {
-  const noComments = sparql
-    .split("\n")
-    .map((line) => {
-      const hash = line.indexOf("#");
-      return hash === -1 ? line : line.slice(0, hash);
-    })
-    .join("\n");
-  // Drop leading PREFIX / BASE declarations (the prologue) repeatedly.
-  let rest = noComments.trimStart();
-  // PREFIX pfx: <iri>  |  BASE <iri>
-  const prologue = /^(PREFIX\s+[^\s]*\s*<[^>]*>|BASE\s*<[^>]*>)\s*/i;
-  while (prologue.test(rest)) {
-    rest = rest.replace(prologue, "").trimStart();
+  const tokens = /(?:[ \t\r\n]+|#[^\r\n]*|<[^>]*>|[^ \t\r\n#<>{}?$*]+)/y;
+  if (sparql.startsWith("\uFEFF")) tokens.lastIndex = 1;
+  function next(): string {
+    let token: string | undefined;
+    do {
+      token = tokens.exec(sparql)?.[0];
+    } while (token && /^[ \t\r\n#]/.test(token));
+    return token ?? "";
   }
-  return rest.toUpperCase();
+
+  let head = next().toUpperCase();
+  while (head === "PREFIX" || head === "BASE" || head === "VERSION") {
+    if (head === "PREFIX" && !next().endsWith(":")) return "";
+    if (!next().startsWith(head === "VERSION" ? '"' : "<")) return "";
+    head = next().toUpperCase();
+  }
+  return head;
 }
 
 /**
@@ -153,22 +149,10 @@ function significantHead(sparql: string): string {
  */
 export function classifyQueryForm(sparql: string): QueryForm {
   const head = significantHead(sparql);
-  if (head.startsWith("ASK")) return "ask";
-  if (head.startsWith("CONSTRUCT")) return "construct";
-  if (head.startsWith("DESCRIBE")) return "describe";
-  if (head.startsWith("SELECT")) return "select";
-  for (const kw of UPDATE_KEYWORDS) {
-    // Whole-word match: the keyword followed by whitespace, `{`, or end-of-string.
-    if (
-      head === kw ||
-      head.startsWith(`${kw} `) ||
-      head.startsWith(`${kw}\n`) ||
-      head.startsWith(`${kw}{`)
-    ) {
-      return "update";
-    }
-  }
-  return "select";
+  if (head === "ASK") return "ask";
+  if (head === "CONSTRUCT") return "construct";
+  if (head === "DESCRIBE") return "describe";
+  return UPDATE_KEYWORDS.includes(head) ? "update" : "select";
 }
 
 /** True for the graph-valued query forms answered by the wasm `queryQuads` export. */
@@ -245,9 +229,9 @@ export interface SparqlResultsLike {
 /** Parses a COUNT solution's `?c` value to a non-negative integer, or `0` if absent /
  *  unparseable (a robust default so the panel never shows `NaN`). */
 function countFromBinding(value: string | undefined): number {
-  if (value == null) return 0;
-  const n = Number.parseInt(value, 10);
-  return Number.isFinite(n) && n >= 0 ? n : 0;
+  if (value == null || !/^\+?\d+$/.test(value.trim())) return 0;
+  const n = Number(value);
+  return Number.isSafeInteger(n) ? n : 0;
 }
 
 /**

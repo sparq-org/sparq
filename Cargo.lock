@@ -5832,6 +5832,7 @@ name = "sparq-acbench"
 version = "0.2.1"
 dependencies = [
  "hex",
+ "oxigraph",
  "oxrdf 0.3.3",
  "oxttl 0.2.3",
  "rand 0.8.6",
@@ -6379,6 +6380,7 @@ dependencies = [
 name = "sparq-jsonld-registry"
 version = "0.2.1"
 dependencies = [
+ "sha2 0.10.9",
  "sparq-jsonld",
 ]
 
@@ -6447,6 +6449,7 @@ dependencies = [
  "serde_json",
  "sha2 0.10.9",
  "sparq-lws-authn",
+ "tokio",
 ]
 
 [[package]]
@@ -7303,6 +7306,7 @@ dependencies = [
  "ark-ff",
  "ark-serialize",
  "ark-std",
+ "base64 0.22.1",
  "blake3",
  "bs58",
  "ed25519-dalek",

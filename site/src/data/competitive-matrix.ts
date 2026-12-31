@@ -1,11 +1,8 @@
 // [OPUS-4.8] sq-vw3ax.16 — the honest competitive feature matrix, data layer.
 //
-// This is a FAITHFUL transcription of section 1 of
-// research/competitive-feature-analysis-2026-07.md — the five-way competitor
-// research fan-out (RDFox, Stardog, GraphDB, TopBraid EDG, and the enterprise
-// cluster Neptune / AllegroGraph / Virtuoso / Neo4j-n10s / MarkLogic) scored
-// against the sparq self-inventory.
-//
+// Competitor marks come from section 1 of research/competitive-feature-analysis-2026-07.md.
+// The sparq notes describe the repository today.
+
 // HONESTY CONTRACT (the sq-vw3ax.16 invariant, mirrors the design record):
 //   * NO performance numbers live here — measured, same-box comparative evidence is
 //     itself open work (beads sq-hmd7l / sq-vw3ax.12); the page LINKS the benchmark
@@ -28,9 +25,8 @@
 export type Mark = "yes" | "partial" | "no";
 
 /**
- * sparq's honest standing on a feature, bucketed for colour. The precise, nuanced
- * wording from the design record (e.g. "LEAD on breadth", "PARITY-PLUS") lives in
- * `tierLabel`; the note carries the full honest framing.
+ * sparq's honest standing on a feature, bucketed for colour. More specific wording lives in
+ * `tierLabel`. The note explains the rating.
  */
 export type Tier = "LEAD" | "PARITY" | "PARTIAL" | "GAP" | "SKIP";
 
@@ -79,7 +75,7 @@ export const MATRIX: MatrixSection[] = [
         feature: "OWL profile coverage (RL / EL / QL / …)",
         rdfox: "partial", stardog: "yes", graphdb: "partial", topbraid: "partial", ent: "no",
         tier: "LEAD", tierLabel: "LEAD · breadth",
-        note: "RL forward-chaining + a complete EL classifier + a QL CQ-gate, with a Direct-Semantics checker in progress. RDFox has no EL/QL classification.",
+        note: "RL forward-chaining, EL classification and QL query rewriting for supported fragments. The opt-in DirectChecker can return unknown. RDFox has no EL/QL classification.",
         beads: ["sq-6tykl", "sq-pbz04"],
       },
       {
@@ -99,8 +95,8 @@ export const MATRIX: MatrixSection[] = [
       {
         feature: "Stratified negation + aggregation in recursive rules",
         rdfox: "yes", stardog: "partial", graphdb: "partial", topbraid: "no", ent: "no",
-        tier: "GAP",
-        note: "N3/RIF support does not yet cover stratified AGGREGATE()/negation-as-failure in recursive rules with incremental maintenance — the single biggest engine gap versus RDFox (XL, design-record-first).",
+        tier: "PARITY",
+        note: "The opt-in datalog feature maintains recursive rules across inserts and deletes. It recomputes affected strata with negation or aggregation and rejects cycles through either.",
         beads: ["sq-6tykl.3"],
       },
       {
@@ -114,7 +110,7 @@ export const MATRIX: MatrixSection[] = [
         feature: "Explanation / proof trees (engine)",
         rdfox: "yes", stardog: "yes", graphdb: "partial", topbraid: "partial", ent: "no",
         tier: "PARITY",
-        note: "The explain feature and why(triple) proof trees exist in the engine; wiring them into the workbench UI is the remaining gap (see Workbench).",
+        note: "The explain feature supplies proof trees. The workbench shows a witness for inferred facts.",
         beads: ["sq-ixc3.20"],
       },
       {
@@ -132,15 +128,15 @@ export const MATRIX: MatrixSection[] = [
       {
         feature: "Reasoning profiler (per-rule cost)",
         rdfox: "yes", stardog: "partial", graphdb: "no", topbraid: "no", ent: "no",
-        tier: "GAP",
-        note: "What makes a rule engine debuggable; sparq-introspect and the slow-query ring are seeds. Small bead.",
+        tier: "PARITY",
+        note: "The optional profile feature reports per-rule costs during RDFS and OWL RL materialization.",
         beads: ["sq-6tykl.5"],
       },
       {
         feature: "SHACL-AF rules + sh:values node expressions",
         rdfox: "no", stardog: "no", graphdb: "no", topbraid: "yes", ent: "no",
         tier: "LEAD", tierLabel: "LEAD · among engines",
-        note: "A full node-expression algebra + sh:values + a gated W3C SHACL-AF harness landed. TopBraid is the only peer elsewhere, and it is not an engine.",
+        note: "Node expressions, sh:values and opt-in SHACL-AF rules have conformance tests. TopBraid is the only peer elsewhere, and it is not an engine.",
       },
     ],
   },
@@ -152,10 +148,10 @@ export const MATRIX: MatrixSection[] = [
         feature: "SPARQL 1.1 conformance",
         rdfox: "partial", stardog: "yes", graphdb: "yes", topbraid: "yes", ent: "partial",
         tier: "LEAD",
-        note: "A full W3C SPARQL conformance ratchet plus SPARQL 1.2 triple terms; RDFox's SPARQL surface trails its reasoner. Conformance evidence lives on the assurance page, not inlined here.",
+        note: "A W3C SPARQL ratchet counting passes and documented divergences, plus SPARQL 1.2 triple terms; RDFox's SPARQL surface trails its reasoner. Conformance evidence lives on the assurance page, not inlined here.",
       },
       {
-        feature: "RDF-star / RDF 1.2",
+        feature: "RDF 1.2 triple terms",
         rdfox: "partial", stardog: "partial", graphdb: "yes", topbraid: "partial", ent: "partial",
         tier: "LEAD", tierLabel: "LEAD-candidate",
         note: "Native triple terms in the engine and parsers; Stardog's own docs flag known perf problems here, making it a bench wedge once same-box numbers exist.",
@@ -164,15 +160,15 @@ export const MATRIX: MatrixSection[] = [
       {
         feature: "PATHS full-path queries (endpoints + intermediate nodes, VIA)",
         rdfox: "no", stardog: "yes", graphdb: "partial", topbraid: "no", ent: "partial",
-        tier: "GAP",
-        note: "W3C property paths return endpoints only. Full-path queries are a de-facto-standard extension and pure engine work on home turf (L).",
+        tier: "PARITY",
+        note: "The optional paths feature enumerates shortest or bounded paths with intermediate nodes. VIA accepts a predicate or a graph pattern.",
         beads: ["sq-lsp7k.3"],
       },
       {
         feature: "Standing queries with incremental answer deltas",
         rdfox: "yes", stardog: "no", graphdb: "no", topbraid: "no", ent: "no",
         tier: "PARTIAL",
-        note: "/subscriptions streams result deltas over WS/SSE today; the RDFox differentiator is true incremental view maintenance (no re-eval) + retrievable change history (L/XL).",
+        note: "/subscriptions streams WebSocket deltas and /subscriptions/sse streams SSE deltas; the RDFox differentiator is true incremental view maintenance (no re-eval) + retrievable change history (L/XL).",
         beads: ["sq-lsp7k.6"],
       },
       {
@@ -186,14 +182,14 @@ export const MATRIX: MatrixSection[] = [
         feature: "In-query graph analytics (PageRank etc. composable in queries)",
         rdfox: "no", stardog: "no", graphdb: "no", topbraid: "no", ent: "yes",
         tier: "PARTIAL",
-        note: "sparq-algos has the algorithms; the SPARQL-callable surface is designed and was blocked on sign-off. Unblocking the existing bead beats new work.",
+        note: "sparq-algos exposes algorithms such as PageRank in Rust. They are separate from the SPARQL engine.",
         beads: ["sq-mg5hk"],
       },
       {
         feature: "Facet-count fast path (grouped class/predicate/value distributions)",
         rdfox: "no", stardog: "no", graphdb: "no", topbraid: "no", ent: "yes",
-        tier: "GAP",
-        note: "An engine-side aggregate fast path + API; the columnar layout is well-suited, and it feeds the faceted-browse UI (M).",
+        tier: "PARITY",
+        note: "sparq-introspect counts facets over filtered subjects. The server exposes POST /facets when enabled.",
         beads: ["sq-lsp7k.5"],
       },
       {
@@ -207,14 +203,14 @@ export const MATRIX: MatrixSection[] = [
         feature: "ACID + MVCC multi-user serving",
         rdfox: "yes", stardog: "yes", graphdb: "yes", topbraid: "yes", ent: "yes",
         tier: "PARTIAL",
-        note: "Update-in-place, copy-on-write snapshots, and CDC exist; the held serving PRs (ArcSwap swap-in, plan cache, replanner) are the path. Already maintainer-flagged; no new bead.",
+        note: "The optional txn feature provides snapshot isolation and write conflict detection in the engine. The HTTP server publishes updates in generations.",
         beads: ["sq-0g6g"],
       },
       {
         feature: "HA / replication",
         rdfox: "partial", stardog: "yes", graphdb: "yes", topbraid: "no", ent: "yes",
-        tier: "SKIP",
-        note: "A deliberate non-goal for now: single-node dominance first, with the durable CDC stream as the future seed. RDFox's own HA is architecturally modest, so no moat is lost.",
+        tier: "PARTIAL",
+        note: "The opt-in log-shipping feature supports seeding a replica and applying the writer’s log. Automatic failover is outside its scope and deferred. RDFox's own HA is architecturally modest, so no moat is lost.",
       },
       {
         feature: "Persistence / snapshot-restore / encryption at rest",
@@ -233,20 +229,20 @@ export const MATRIX: MatrixSection[] = [
         feature: "SPARQL SERVICE federation",
         rdfox: "partial", stardog: "yes", graphdb: "yes", topbraid: "no", ent: "partial",
         tier: "LEAD",
-        note: "A full streaming federation client: service-description discovery, TPF/brTPF, pushdown, bind-vs-hash planning, adaptive re-planning, and fail-closed egress. RDFox gained federation only recently.",
+        note: "The opt-in sparq-fedclient supports discovery, TPF/brTPF, pushdown and streaming joins. Adaptive replanning requires fedclient-adaptive. RDFox gained federation only recently.",
       },
       {
         feature: "MCP server",
         rdfox: "no", stardog: "no", graphdb: "yes", topbraid: "yes", ent: "no",
         tier: "PARITY", tierLabel: "PARITY-PLUS",
-        note: "sparq-mcp shipped. The extension bead adds shape-aware editing tools, FTS/vector/facet tools, and stored templates.",
+        note: "sparq-mcp exposes facets and shapes. Optional tools include form edits, full-text search and template invocation.",
         beads: ["sq-lsp7k.10"],
       },
       {
         feature: "Tabular→RDF ingest (CSV / R2RML materializing import)",
         rdfox: "yes", stardog: "yes", graphdb: "yes", topbraid: "partial", ent: "yes",
-        tier: "GAP",
-        note: "The #1 enterprise adoption funnel (“my data is in CSV/Postgres”). A CLI-first slice: CSV direct mapping + R2RML materializing import on the sparq-arrow seed (M).",
+        tier: "PARTIAL",
+        note: "The CLI’s optional tabular feature imports CSV by direct mapping or an R2RML subset over CSV tables.",
         beads: ["sq-lsp7k.8"],
       },
       {
@@ -266,7 +262,7 @@ export const MATRIX: MatrixSection[] = [
         feature: "GraphQL over RDF / shapes",
         rdfox: "no", stardog: "yes", graphdb: "yes", topbraid: "yes", ent: "no",
         tier: "GAP",
-        note: "A bounded opt-in crate (shapes→schema, read-only) once forms land; low evidence of demand versus SPARQL/BI. Deferred at P3.",
+        note: "SHACL forms are available. A read-only GraphQL schema derived from shapes is deferred.",
         beads: ["sq-lsp7k.13"],
       },
       {
@@ -293,13 +289,13 @@ export const MATRIX: MatrixSection[] = [
         feature: "JSON-LD 1.1 full pipeline",
         rdfox: "no", stardog: "partial", graphdb: "partial", topbraid: "partial", ent: "partial",
         tier: "LEAD",
-        note: "Native, dependency-free expansion / flattening / compaction / framing, default-on.",
+        note: "Native expansion, flattening, compaction and framing. JSON-LD is enabled by default in the CLI, server and Python package and optional in the lean wasm build.",
       },
       {
         feature: "HDT read + write",
         rdfox: "no", stardog: "no", graphdb: "no", topbraid: "no", ent: "no",
         tier: "LEAD",
-        note: "HDT write support is rare anywhere; sparq reads and writes the archive format.",
+        note: "HDT write support is rare anywhere. sparq-hdt reads archives and offers writing with the write feature.",
       },
       {
         feature: "Arrow columnar results",
@@ -363,34 +359,34 @@ export const MATRIX: MatrixSection[] = [
         feature: "SHACL Core validation",
         rdfox: "yes", stardog: "yes", graphdb: "yes", topbraid: "yes", ent: "partial",
         tier: "PARITY", tierLabel: "PARITY-PLUS",
-        note: "Full Core + SHACL-SPARQL + custom components + the W3C 1.2 suite, plus SHACL-AF that no engine peer offers.",
+        note: "SHACL Core, SHACL-SPARQL and custom components, with W3C suite tests including SHACL 1.2 and optional SHACL-AF rules.",
       },
       {
         feature: "Validation callable in-query (violations as rows)",
         rdfox: "yes", stardog: "yes", graphdb: "no", topbraid: "no", ent: "no",
-        tier: "GAP",
-        note: "Small deltas on existing crates: expose validate as a function/SERVICE returning rows, with an asserted-vs-inferred fact-domain switch once reasoner closure is queryable (M).",
+        tier: "PARITY",
+        note: "The CLI’s shacl feature exposes validation results as query rows via SERVICE <urn:sparq:shacl:validate>.",
         beads: ["sq-lsp7k.2"],
       },
       {
         feature: "Guard mode (transactions rejected on violation)",
         rdfox: "no", stardog: "yes", graphdb: "yes", topbraid: "yes", ent: "no",
-        tier: "GAP",
-        note: "Commit-time enforcement in sparq-server, folded into the validate-in-query bead; also feeds the forms commit path.",
+        tier: "PARITY",
+        note: "With the shacl feature, sparq-server can reject violating updates and Graph Store writes using --shacl-guard and --shacl-shapes.",
         beads: ["sq-lsp7k.2"],
       },
       {
         feature: "SHACL-driven forms (authoring UX)",
         rdfox: "no", stardog: "no", graphdb: "no", topbraid: "yes", ent: "no",
-        tier: "GAP", tierLabel: "GAP · white space",
-        note: "No engine vendor contests it — everyone stops at validation. The headless core, live validation, SPARQL UPDATE commit, and native GUI renderer already land; the MCP agent surface and shape editor are planned. See the SHACL-forms capability page.",
+        tier: "PARITY",
+        note: "The forms engine supports live validation and edits in the workbench. Optional MCP tools describe forms and apply edits.",
         beads: ["sq-lsp7k.1"],
       },
       {
         feature: "DASH suggestions (one-click constraint repair)",
         rdfox: "no", stardog: "no", graphdb: "no", topbraid: "yes", ent: "no",
-        tier: "GAP",
-        note: "Parameterized SPARQL-UPDATE repair actions; small once forms exist, and agent-friendly (M).",
+        tier: "PARITY",
+        note: "With the review feature, sparq-forms offers built-in repairs and supports a subset of dash:suggestionGenerator updates. The workbench can apply the proposed changes to a draft.",
         beads: ["sq-lsp7k.1"],
       },
     ],
@@ -409,57 +405,57 @@ export const MATRIX: MatrixSection[] = [
       {
         feature: "Visual query-plan explorer",
         rdfox: "partial", stardog: "yes", graphdb: "no", topbraid: "no", ent: "no",
-        tier: "GAP", tierLabel: "GAP · cheap",
-        note: "The engine already emits a typed plan tree, per-operator q-error, and EXPLAIN ANALYZE; the GUI panel is rendering work that turns the perf mandate into a demo (M).",
+        tier: "PARITY",
+        note: "The plan explorer displays operator trees and q-error. Native analysis can also show operator timings.",
         beads: ["sq-ixc3.19"],
       },
       {
         feature: "Click-to-explain inferred facts (proof-tree UI)",
         rdfox: "yes", stardog: "yes", graphdb: "no", topbraid: "partial", ent: "no",
-        tier: "GAP", tierLabel: "GAP · cheap",
-        note: "The engine why() already exists; wire it into the Inference tool and results/graph views. No OSS engine offers this (M).",
+        tier: "PARITY",
+        note: "Open a proof tree for an inferred fact in the Inference tool or from an inferred edge in the graph view. No other open-source engine in this survey offers this.",
         beads: ["sq-ixc3.20"],
       },
       {
         feature: "Dataset summary views (class bubble/chord, domain-range)",
         rdfox: "no", stardog: "no", graphdb: "yes", topbraid: "no", ent: "no",
-        tier: "GAP", tierLabel: "GAP · cheap",
-        note: "Two or three aggregate queries plus the sparq-introspect schema card / VoID that is already computed (S/M).",
+        tier: "PARTIAL",
+        note: "The overview shows class hierarchies, links between classes and predicate summaries.",
         beads: ["sq-ixc3.21"],
       },
       {
         feature: "Graph viz of results + expansion",
         rdfox: "yes", stardog: "yes", graphdb: "yes", topbraid: "partial", ent: "yes",
         tier: "PARITY",
-        note: "Parity on the basics. Gap slices: SPARQL-configurable expansion lenses and RDF-star annotation rendering on edges (almost no viz shows the latter).",
+        note: "The graph view supports SPARQL expansion lenses and RDF 1.2 annotations on edges (almost no viz shows the latter).",
         beads: ["sq-ixc3.22"],
       },
       {
         feature: "Faceted browse (search→expand→filter with counts)",
         rdfox: "no", stardog: "partial", graphdb: "no", topbraid: "partial", ent: "yes",
-        tier: "GAP",
-        note: "The UI plus the engine facet API, including an auto map view on geo literals (GeoSPARQL is already in). Depends on the facet fast path (M/L).",
+        tier: "PARITY",
+        note: "The workbench supports filtering with facet counts and a map for supported geographic data.",
         beads: ["sq-ixc3.23", "sq-lsp7k.5"],
       },
       {
         feature: "Visual query builder (diagram→SPARQL)",
         rdfox: "no", stardog: "yes", graphdb: "no", topbraid: "no", ent: "yes",
-        tier: "GAP",
-        note: "Emit honest SPARQL into the editor, with shape-aware suggestions once forms land (L).",
+        tier: "PARITY",
+        note: "Build a pattern on the canvas or edit its SPARQL directly. The builder flags queries it cannot draw.",
         beads: ["sq-ixc3.24"],
       },
       {
         feature: "Autocomplete index + rank-ordered defaults",
         rdfox: "no", stardog: "yes", graphdb: "yes", topbraid: "yes", ent: "partial",
-        tier: "GAP",
-        note: "A dedicated IRI/label autocomplete index that stays snappy at large scale, used workbench-wide, with PageRank-ordered defaults (sparq-algos has PageRank) (M, engine + GUI).",
+        tier: "PARTIAL",
+        note: "The optional /complete endpoint indexes IRIs and labels. With complete-rank, callers can request PageRank ordering via rank=importance.",
         beads: ["sq-lsp7k.9"],
       },
       {
         feature: "Instance editing / authoring",
         rdfox: "no", stardog: "no", graphdb: "partial", topbraid: "yes", ent: "partial",
-        tier: "GAP",
-        note: "The forms program — see the SHACL-driven forms row above.",
+        tier: "PARITY",
+        note: "Edit instances in the workbench’s SHACL forms, review draft changes and commit them.",
         beads: ["sq-lsp7k.1"],
       },
       {
@@ -471,8 +467,8 @@ export const MATRIX: MatrixSection[] = [
       {
         feature: "Server-side parameterized query/update templates",
         rdfox: "no", stardog: "partial", graphdb: "yes", topbraid: "no", ent: "no",
-        tier: "GAP",
-        note: "Prepared/parameterized queries exist in-engine; add named server-side templates over REST + MCP + GUI as a safe update surface for apps and agents (S/M).",
+        tier: "PARITY",
+        note: "The templates feature supports named queries and updates with typed parameters over REST. MCP can list and invoke registered templates.",
         beads: ["sq-lsp7k.10"],
       },
       {
@@ -486,7 +482,7 @@ export const MATRIX: MatrixSection[] = [
         feature: "Admin / monitoring / kill-query",
         rdfox: "yes", stardog: "yes", graphdb: "yes", topbraid: "yes", ent: "yes",
         tier: "PARTIAL", tierLabel: "PARITY-PARTIAL",
-        note: "A health panel, Prometheus metrics, and subscriptions shipped; the kill-query UI is folded into the plan-explorer bead's acceptance.",
+        note: "The server provides health, Prometheus metrics and subscriptions. The plan explorer can request cooperative cancellation through the optional query registry.",
         beads: ["sq-ixc3.19"],
       },
     ],
@@ -499,13 +495,13 @@ export const MATRIX: MatrixSection[] = [
         feature: "Access-control expressiveness",
         rdfox: "yes", stardog: "yes", graphdb: "yes", topbraid: "yes", ent: "yes",
         tier: "LEAD", tierLabel: "LEAD · language",
-        note: "WAC + ACP + ODRL fail-closed evaluation (nobody else has ODRL). The gap is plumbing: OIDC/JWT/API-keys/RBAC is already-flagged open work.",
+        note: "WAC and ACP authorization and ODRL policy evaluation (nobody else has ODRL). sparq-server supports bearer tokens. The separate experimental LWS server supports Solid-OIDC.",
       },
       {
         feature: "ZK / MPC / verifiable queries / canonicalization / VC",
         rdfox: "no", stardog: "no", graphdb: "no", topbraid: "no", ent: "no",
         tier: "LEAD", tierLabel: "LEAD · research-grade",
-        note: "No competitor plays here at all. Honest status: research-grade and unaudited — the v1 verifier is remediated but external accredited-cryptographer sign-off is pending (sq-qhy4), and sparq-mpc is honest-majority semi-honest only. No settled guarantee is claimed.",
+        note: "No competitor plays here at all. The research-grade v1 verifier awaits external cryptographer sign-off (sq-qhy4). The MPC threshold example assumes an honest majority and semi-honest participants. No settled guarantee is claimed.",
         beads: ["sq-qhy4"],
       },
       {
@@ -525,7 +521,7 @@ export const MATRIX: MatrixSection[] = [
         feature: "Edge / embedded / browser",
         rdfox: "yes", stardog: "no", graphdb: "no", topbraid: "no", ent: "no",
         tier: "LEAD",
-        note: "WASM in-page, with reasoning / SHACL / FTS / streaming included, runs where RDFox cannot; a Rust FFI covers on-device. WASM builds stay first-class.",
+        note: "Browser wasm supports SHACL and separate reasoning, full-text and streaming bundles. Native applications can use the Rust crates directly.",
       },
     ],
   },

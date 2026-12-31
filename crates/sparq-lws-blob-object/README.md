@@ -49,7 +49,11 @@ Keys match `($pool$)?(b1|e1)-[0-9a-f]{32}`. Normal objects live under `<prefix>/
 pooled objects under `<prefix>/pool/b1-…`. Writes use atomic create mode. Callers
 must mint a fresh key for every write, including after deletion. Delete is
 unconditional and idempotent. Listings stream backend pages, preserve modification
-times, and skip foreign objects. No conditional-delete generation is advertised.
+times, and skip foreign objects.
+`put_key_list`, `key_list`, `key_list_ids` and `delete_key_list` keep the key lists of
+snapshots at `<prefix>/pins/<id>`, with a decimal id. A list never changes: storing the same
+bytes again succeeds, and different bytes are refused. Blob listings pass over them.
+No conditional-delete generation is advertised.
 The server adapter rejects `delete_if_unchanged` with a backend error; the
 reconciler calls `delete` for entries with no generation.
 

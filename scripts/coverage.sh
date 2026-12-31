@@ -909,6 +909,15 @@ measure() {
     sparq-wrapper)
       cargo_args+=(--features proposed-async-events,proposed-async-node,proposed-codecs,proposed-distinct,proposed-graph-scope-events,proposed-json,proposed-typed-focus)
       features+=("proposed-async-events" "proposed-async-node" "proposed-codecs" "proposed-distinct" "proposed-graph-scope-events" "proposed-json" "proposed-typed-focus") ;;
+    # #3975: the second encoding and its circuits, the longer queries and the W3C bridge are
+    # off by default. `successful-results` of sparq-zk-compose isn't measured: most of its
+    # tests need nargo and bb, which this job doesn't have.
+    sparq-zk)
+      cargo_args+=(--features dual-leaf,commitment-value-only,vc-bridge,secprop-annotations)
+      features+=("dual-leaf" "commitment-value-only" "vc-bridge" "secprop-annotations") ;;
+    sparq-zk-compose)
+      cargo_args+=(--features dual-leaf,extended-fragment)
+      features+=("dual-leaf" "extended-fragment") ;;
     sparq-zk-query)
       cargo_args+=(--features ordered-json,provekit)
       features+=("ordered-json" "provekit") ;;
