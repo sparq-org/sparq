@@ -1,15 +1,14 @@
 {
  "pr": 8212,
- "sha": "b58786b79b38f952f79476146c755a39f7909eb9",
+ "sha": "748934325a5efe97257a03d83f7f25deec08e85c",
  "title": "docs: correct the README files of the crates",
  "message": "",
  "thread": "cmsg_01SxfworQBfyevnJT75QXMSGXpCq5KKW83HUzEep3BL37S",
  "joined": "2026-12-31T02:13:14.388293+00:00",
- "hold_from": "2026-12-31T14:06:20.424447+00:00",
+ "hold_from": "2026-12-31T22:29:00.075060+00:00",
  "reruns": 0,
  "built_with": "",
  "fixes_main": "",
- "note": "conflicts with main, resolve it and get the new head reviewed",
- "side_check_ok": "",
- "state": "stuck"
+ "note": "",
+ "side_check_ok": ""
 }
