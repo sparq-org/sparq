@@ -367,3 +367,27 @@ impl<S> GenerationRing<S> {
         self.retain
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A publish also removes the entries of generations that nobody holds any more, and keeps
+    /// those of pinned ones.
+    #[test]
+    fn a_publish_cleans_up_the_registry() {
+        let ring = GenerationRing::with_config(0, RingConfig { retain: 2, ..RingConfig::default() });
+        let pinned = ring.current();
+        for i in 1..=20 {
+            ring.publish(i, []);
+        }
+        let registered = |ring: &GenerationRing<i32>| {
+            let inner = ring.inner.lock().expect("lock");
+            inner.registry.iter().map(|w| w.upgrade().map(|g| g.number())).collect::<Vec<_>>()
+        };
+        assert_eq!(registered(&ring), [Some(0), Some(18), Some(19), Some(20)]);
+        drop(pinned);
+        ring.publish(21, []);
+        assert_eq!(registered(&ring), [Some(19), Some(20), Some(21)]);
+    }
+}

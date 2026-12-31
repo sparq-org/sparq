@@ -178,7 +178,7 @@ Until step 3, the tier-1 guarantee is **not** in force.
 
 - [`docs/http-wire-contract.md`](http-wire-contract.md) — the HTTP wire counterpart of this
   policy: the v1 served-surface contract for HTTP-only consumers (#1416).
-- [`docs/release.md`](release.md) — how a release is cut (maintainer-triggered).
+- [`docs/release.md`](release.md) — scheduled releases and manual recovery.
 - [`docs/branch-protection.md`](branch-protection.md) — the `main` protection doc-of-record.
 - `crates/sparq-serve/README.md` — the `embed` seam narrative.
 - `crates/sparq-solid/README.md` / the `access-control` skill — the decision surface (and

@@ -420,6 +420,7 @@ pub fn compare_terms<T: CompareTerm>(x: &T, y: &T) -> Option<Ordering> {
 // (nightly lane wiring is bead sq-sqtk2.5; under normal build/clippy/test this module is
 // stripped — the `kani` cfg is registered in this crate's Cargo.toml `[lints.rust]`.)
 #[cfg(kani)]
+#[cfg_attr(test, mutants::skip)]
 mod kani_proofs {
     use super::*;
     use std::cmp::Ordering;

@@ -123,9 +123,9 @@ use sparq_core::Graph;
 use std::collections::BTreeMap;
 
 /// BM25 term-frequency saturation.
-const K1: f32 = 1.2;
+pub(crate) const K1: f32 = 1.2;
 /// BM25 document-length normalisation strength.
-const B: f32 = 0.75;
+pub(crate) const B: f32 = 0.75;
 
 const XSD_STRING: &str = "http://www.w3.org/2001/XMLSchema#string";
 
@@ -155,7 +155,7 @@ pub struct TermStats {
 
 /// The BM25 inverse-document-frequency formula shared by every scoring path.
 /// sq-rviwn
-fn bm25_idf(document_count: usize, document_frequency: usize) -> f32 {
+pub(crate) fn bm25_idf(document_count: usize, document_frequency: usize) -> f32 {
     let n = document_count as f32;
     let df = document_frequency as f32;
     ((n - df + 0.5) / (df + 0.5) + 1.0).ln()

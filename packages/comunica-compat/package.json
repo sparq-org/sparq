@@ -1,0 +1,81 @@
+{
+  "name": "@sparq-org/comunica-compat",
+  "version": "0.2.0",
+  "private": true,
+  "description": "The QueryEngine API of Comunica (queryBindings, queryQuads, queryBoolean, queryVoid over RDF/JS, document and SPARQL endpoint sources), backed by the sparq engine compiled to WebAssembly.",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/sparq-org/sparq.git",
+    "directory": "packages/comunica-compat"
+  },
+  "homepage": "https://github.com/sparq-org/sparq/tree/main/packages/comunica-compat#readme",
+  "bugs": {
+    "url": "https://github.com/sparq-org/sparq/issues"
+  },
+  "type": "module",
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "default": "./dist/index.js"
+    },
+    "./file": {
+      "types": "./dist/file.d.ts",
+      "default": "./dist/file.js"
+    }
+  },
+  "files": [
+    "dist",
+    "README.md"
+  ],
+  "sideEffects": false,
+  "engines": {
+    "node": "^20.19.0 || >=22.12.0"
+  },
+  "scripts": {
+    "build": "tsc",
+    "typecheck": "tsc --noEmit",
+    "test": "node --test test/*.test.mjs",
+    "test:comunica": "node suite/run.mjs",
+    "test:w3c": "node suite/w3c.mjs",
+    "test:types": "node suite/node_modules/typescript/bin/tsc -p suite"
+  },
+  "keywords": [
+    "rdf",
+    "sparql",
+    "comunica",
+    "rdfjs",
+    "wasm"
+  ],
+  "dependencies": {
+    "@rdfjs/types": "^2.0.1",
+    "@sparq-org/sparq": "0.2.0",
+    "@traqula/algebra-sparql-1-2": "^1.8.0",
+    "@traqula/algebra-transformations-1-2": "^1.8.0",
+    "@traqula/core": "^1.8.0",
+    "@traqula/generator-sparql-1-2": "^1.8.0",
+    "@traqula/parser-sparql-1-2": "^1.8.0",
+    "asynciterator": "^3.10.0",
+    "readable-stream": "^4.7.0"
+  },
+  "peerDependencies": {
+    "rdf-parse": "^5.0.0",
+    "shaclc-write": "^1.6.3"
+  },
+  "peerDependenciesMeta": {
+    "rdf-parse": {
+      "optional": true
+    },
+    "shaclc-write": {
+      "optional": true
+    }
+  },
+  "devDependencies": {
+    "@types/node": "^26.6.12",
+    "@types/readable-stream": "^4.0.23",
+    "n3": "^2.13.12",
+    "typescript": "^6.0.3"
+  }
+}

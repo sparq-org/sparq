@@ -114,6 +114,7 @@ use crate::CanonError;
 use digest::Digest;
 use oxrdf::{BlankNode, GraphName, NamedOrBlankNode, Quad, Term, Triple};
 use sha2::Sha256;
+use sparq_jsonld::sort::{sort_by, sort_by_cached_key};
 use std::collections::BTreeMap;
 
 /// The default HNDQ call limit (matches the standard `rdf-canon` path's guard).
@@ -596,7 +597,7 @@ impl CanonState {
                 let result = state.hash_n_degree_quads::<D>(n, &temp, &mut counter)?;
                 hash_path_list.push(result);
             }
-            hash_path_list.sort_by(|a, b| a.hash.cmp(&b.hash));
+            sort_by(&mut hash_path_list, |a, b| a.hash.cmp(&b.hash));
             // Same label-independent tie-break as the standard path (SPARQ PATCH §1):
             // each run of tied hashes is ordered by a structural key, so the two
             // paths keep agreeing on triple-term-free input.
@@ -608,8 +609,9 @@ impl CanonState {
                         .take_while(|r| r.hash == hash_path_list[start].hash)
                         .count();
                 if end - start > 1 {
-                    hash_path_list[start..end]
-                        .sort_by_cached_key(|r| state.canonical_tie_break_key(&r.issuer));
+                    sort_by_cached_key(&mut hash_path_list[start..end], |r| {
+                        state.canonical_tie_break_key(&r.issuer)
+                    });
                 }
                 start = end;
             }
@@ -660,7 +662,7 @@ impl CanonState {
                 serialize_quad_line(&relabelled)
             })
             .collect();
-        nquads.sort();
+        sort_by(&mut nquads, String::cmp);
         Ok(hash_hex::<D>(nquads.concat().as_bytes()))
     }
 
@@ -880,7 +882,7 @@ impl CanonState {
                 lines.push(serialize_quad_line(&map_bnodes_quad(quad, &label)));
             }
         }
-        lines.sort_unstable();
+        sort_by(&mut lines, String::cmp);
         lines.dedup();
         lines.concat()
     }
@@ -1115,7 +1117,7 @@ fn canonical_lines(
             canonical_line_no_newline(&relabelled)
         })
         .collect();
-    lines.sort();
+    sort_by(&mut lines, String::cmp);
     lines.dedup();
     lines
 }

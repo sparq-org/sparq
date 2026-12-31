@@ -5,7 +5,7 @@
 pub mod proposed;
 
 use oxrdf::vocab::{rdf, xsd};
-use oxrdf::{Literal, NamedNode, Term};
+use oxrdf::{BaseDirection, Literal, NamedNode, Term};
 use sparq_core::Graph;
 use std::fmt;
 
@@ -72,9 +72,11 @@ impl<'g> Store<'g> {
         object: impl Into<Term>,
     ) -> Result<(), StoreError> {
         let subject = subject.into();
-        if subject.is_literal() {
-            return Err(StoreError::LiteralSubject);
-        }
+        check_subject(
+            &subject,
+            StoreError::LiteralSubject,
+            StoreError::TripleSubject,
+        )?;
         self.graph_mut()?
             .insert_triple(subject, predicate, object.into())
             .map_err(StoreError::Graph)
@@ -88,9 +90,11 @@ impl<'g> Store<'g> {
         object: impl Into<Term>,
     ) -> Result<(), StoreError> {
         let subject = subject.into();
-        if subject.is_literal() {
-            return Err(StoreError::LiteralSubject);
-        }
+        check_subject(
+            &subject,
+            StoreError::LiteralSubject,
+            StoreError::TripleSubject,
+        )?;
         self.graph_mut()?
             .remove_triple(subject, predicate, object.into())
             .map_err(StoreError::Graph)
@@ -230,15 +234,16 @@ impl<'g> Node<'g> {
         std::iter::once(self.focus.clone())
     }
 
-    /// Returns the lexical form of an `xsd:string` or language-tagged string literal.
+    /// Returns the lexical form of an `xsd:string` or language-tagged string literal, with or
+    /// without a base direction.
     pub fn as_str(&self) -> Result<&str, AccessError> {
         let literal = self.literal()?;
         let datatype = literal.datatype();
-        if datatype == xsd::STRING || datatype == rdf::LANG_STRING {
+        if [xsd::STRING, rdf::LANG_STRING, rdf::DIR_LANG_STRING].contains(&datatype) {
             Ok(literal.value())
         } else {
             Err(AccessError::Datatype {
-                expected: "xsd:string or rdf:langString",
+                expected: "xsd:string, rdf:langString or rdf:dirLangString",
                 found: datatype.into_owned(),
             })
         }
@@ -281,13 +286,14 @@ impl<'g> Node<'g> {
         }
     }
 
-    /// Returns the literal's lexical form, datatype, and optional language tag.
+    /// Returns the literal's lexical form, datatype, and optional language tag and base direction.
     pub fn as_typed_literal(&self) -> Result<TypedLiteral<'_>, AccessError> {
         let literal = self.literal()?;
         Ok(TypedLiteral {
             lexical_form: literal.value(),
             datatype: literal.datatype(),
             language: literal.language(),
+            direction: literal.direction(),
         })
     }
 
@@ -444,6 +450,8 @@ pub struct TypedLiteral<'a> {
     pub datatype: oxrdf::NamedNodeRef<'a>,
     /// The literal's language tag, if present.
     pub language: Option<&'a str>,
+    /// The literal's base direction, if present.
+    pub direction: Option<BaseDirection>,
 }
 
 /// A coarse RDF term kind used in typed access errors.
@@ -527,6 +535,8 @@ pub enum StoreError {
     Borrowed,
     /// RDF literals cannot be triple subjects.
     LiteralSubject,
+    /// RDF 1.2 triple terms cannot be triple subjects.
+    TripleSubject,
     /// The underlying graph rejected the mutation.
     Graph(String),
 }
@@ -536,6 +546,7 @@ impl fmt::Display for StoreError {
         match self {
             Self::Borrowed => f.write_str("operation requires an owned store"),
             Self::LiteralSubject => f.write_str("an RDF literal cannot be a triple subject"),
+            Self::TripleSubject => f.write_str("an RDF triple term cannot be a triple subject"),
             Self::Graph(message) => write!(f, "graph mutation failed: {message}"),
         }
     }
@@ -585,6 +596,18 @@ impl fmt::Display for CardinalityError {
 
 #[cfg(feature = "proposed-cardinality")]
 impl std::error::Error for CardinalityError {}
+
+/// Refuses a term that RDF doesn't allow as a subject, before anything is written.
+///
+/// An in-memory graph would take it, but a graph on disk refuses the record and then every
+/// later write until it is opened again.
+fn check_subject<E>(subject: &Term, literal: E, triple: E) -> Result<(), E> {
+    match subject {
+        Term::NamedNode(_) | Term::BlankNode(_) => Ok(()),
+        Term::Literal(_) => Err(literal),
+        Term::Triple(_) => Err(triple),
+    }
+}
 
 fn is_i64_datatype(datatype: &str) -> bool {
     matches!(

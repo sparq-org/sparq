@@ -30,13 +30,13 @@ by `incremental_n3_prop::ownership_transfer_deltas_stay_incremental_and_match_fr
 ## How it works
 
 ```
-bash bench/reason-deletion/run.sh                       # per-commit tiers (small medium)
-REASONDEL_TIERS="small medium large" bash bench/reason-deletion/run.sh   # + nightly tier
+bash bench/reason-deletion/run.sh                       # default tiers (small medium)
+REASONDEL_TIERS="small medium large" bash bench/reason-deletion/run.sh   # include large
 ```
 
 1. `gen.sh <units>` → a deterministic LUBM-class synthetic ABox (`gen_reason_deletion.py`;
-   1 unit = 1 athlete + 1 result = 8 triples; shared teams/games/events scale
-   sub-linearly, like LUBM's departments-per-university).
+   1 unit = 1 athlete + 1 result = 8 triples; team, game and event pools grow
+   in proportion to the unit count, rounded down with a minimum of one).
 2. The benchmark driver
    `crates/sparq-reason/examples/incremental_olympics_bench.rs` runs on that corpus. The
    driver itself performs the randomized (fixed-seed xorshift) insert/delete batches over

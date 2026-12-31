@@ -890,7 +890,7 @@ fn guard(
         .iter()
         .map(|diagnostic| diagnostic.message.clone())
         .collect();
-    unchecked.sort_unstable();
+    unchecked.sort();
     unchecked.dedup();
     GuardReport {
         passes: new.is_empty(),

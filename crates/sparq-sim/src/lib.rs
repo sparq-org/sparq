@@ -6,12 +6,12 @@
 #![forbid(unsafe_code)] // sq-emay: crate has zero `unsafe`
 
 use oxrdf::{NamedNode, Term};
-use rustc_hash::FxHashMap;
-#[cfg(feature = "multi-hop")]
-use rustc_hash::FxHashSet;
+use rustc_hash::{FxHashMap, FxHashSet};
 use sparq_core::dict::{self, Id, NO_ID};
 use sparq_core::store::Pattern;
 use sparq_core::Graph;
+use std::ops::ControlFlow;
+use std::sync::{PoisonError, RwLock};
 
 /// What a signature element records about each adjacent triple.
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
@@ -50,8 +50,8 @@ struct TboxExpander {
 }
 
 /// Sorted IRI local-name index for the lexical fallback tier (`lexical` feature).
-/// Holds `(local_name, id)` pairs sorted ascending by local name, covering IRI
-/// entities only. Built once in [`Sim::with_config`]. sq-181
+/// Holds `(local_name, id)` pairs sorted ascending by local name, covering the IRIs of the
+/// dictionary. Built once in [`Sim::with_config`]. sq-181
 #[cfg(feature = "lexical")]
 struct LexicalIndex {
     sorted: Vec<(Box<str>, Id)>,
@@ -66,13 +66,16 @@ pub struct SimConfig {
     /// Hop and inference discounts still apply when enabled.
     pub idf: bool,
     /// Predicates to EXCLUDE from signatures entirely (e.g. `rdf:type` when evaluating
-    /// against type ground truth, or noisy provenance predicates).
+    /// against type ground truth, or noisy provenance predicates). An excluded predicate is
+    /// not inferred from its subproperties either; those stay unless they are excluded too.
     pub exclude_predicates: Vec<NamedNode>,
     /// Candidate-generation cap: signature elements matched by more than this many
     /// triples are SKIPPED during `most_similar` candidate generation (they are the
     /// lowest-IDF, least-informative elements, and scanning a hub's full extent would
-    /// dominate the cost). Exact similarity scoring is unaffected; see
-    /// [`Sim::most_similar`] for what this approximates. Default: 10 000.
+    /// dominate the cost). With the `multi-hop` feature and a `depth` above 1, nodes with
+    /// more triples than this in one direction are not searched beyond either, and the number
+    /// of candidates that are re-scored is limited. Exact similarity scoring is unaffected;
+    /// see [`Sim::most_similar`] for what this approximates. Default: 10 000.
     pub max_pair_frequency: usize,
     /// Neighbor-sparse fallback (default `true`): when `most_similar`'s
     /// index-driven `(predicate, neighbor)` candidate generation yields fewer than
@@ -86,7 +89,8 @@ pub struct SimConfig {
     /// Cargo feature): expand `rdf:type` elements with inferred superclass entries
     /// from the graph's own `rdfs:subClassOf` closure, and every predicate element
     /// with its `rdfs:subPropertyOf` superproperties. Inferred entries contribute at
-    /// `original_weight × 0.5`. `most_similar` candidate generation scans the reverse
+    /// `original_weight × 0.5`; an element with several sources, stated or inferred, keeps
+    /// the largest weight. `most_similar` candidate generation scans the reverse
     /// (subclass / subproperty) closure of inferred elements, so entities sharing only
     /// an inferred element — e.g. sibling subproperties of a common superproperty —
     /// are still retrieved. Builds both closures once in [`Sim::with_config`].
@@ -95,7 +99,8 @@ pub struct SimConfig {
     /// Lexical fallback tier (default `true`, available with the `lexical` Cargo
     /// feature): after structural- and profile-fallback candidates are exhausted,
     /// fill remaining slots with entities whose IRI local name has high trigram-Jaccard
-    /// similarity to the query entity's local name. Ranked below all other tiers.
+    /// similarity to the query entity's local name. Ranked below all other tiers. An IRI
+    /// that the graph uses only as a predicate is not an entity and never fills a slot.
     /// Only fires for [`Sim::most_similar`] (not [`Sim::similar_by_signature`]).
     #[cfg(feature = "lexical")]
     pub lexical_fallback: bool,
@@ -180,7 +185,8 @@ impl Signature {
 
 /// Structural similarity over a graph. Cheap to construct ([`Sim::new`] resolves the
 /// excluded predicates and snapshots the triple count; predicate frequencies come from
-/// the store's already-computed planner stats, O(1) per lookup).
+/// the store's already-computed planner stats, O(1) per lookup, or are counted once per
+/// predicate while those stats are out of date).
 pub struct Sim<'g> {
     graph: &'g Graph,
     mode: SignatureMode,
@@ -196,6 +202,10 @@ pub struct Sim<'g> {
     depth: usize,
     /// |G| as f64, the IDF numerator.
     n_triples: f64,
+    /// Counted predicate frequencies. The planner's stats describe the last full build of
+    /// the store, so with pending updates (or a reopened store) they can be wrong, or miss a
+    /// predicate altogether. `None` while the stats are exact.
+    counted: Option<RwLock<FxHashMap<Id, usize>>>,
 }
 
 impl<'g> Sim<'g> {
@@ -227,23 +237,35 @@ impl<'g> Sim<'g> {
             #[cfg(feature = "multi-hop")]
             depth: cfg.depth.max(1),
             n_triples: graph.len().max(1) as f64,
+            counted: (!graph.store().has_exact_pred_stats()).then(RwLock::default),
         }
     }
 
     /// The weight of a signature element with predicate `p`: `1 + ln(|G| / freq(p))`
-    /// when IDF weighting is on (freq from the store's per-predicate planner stats — no
-    /// scan), else 1. Monotonically decreasing in predicate frequency, ≥ 1.
+    /// when IDF weighting is on, else 1. Monotonically decreasing in predicate frequency, ≥ 1.
     #[inline]
     fn weight(&self, p: Id) -> f64 {
         if !self.idf {
             return 1.0;
         }
-        let freq = self
-            .graph
-            .store()
-            .pred_stat(p)
-            .map_or(1, |s| s.count.max(1));
-        1.0 + (self.n_triples / freq as f64).ln().max(0.0)
+        1.0 + (self.n_triples / self.frequency(p) as f64).ln().max(0.0)
+    }
+
+    /// The number of triples with predicate `p`, at least 1.
+    fn frequency(&self, p: Id) -> usize {
+        let store = self.graph.store();
+        let Some(counted) = &self.counted else {
+            return store.pred_stat(p).map_or(1, |s| s.count.max(1));
+        };
+        // Poisoning is harmless: an entry is written whole, after it was counted.
+        let known = counted.read().unwrap_or_else(PoisonError::into_inner);
+        if let Some(&count) = known.get(&p) {
+            return count;
+        }
+        drop(known);
+        let count = store.estimate(&[None, Some(p), None]).max(1);
+        counted.write().unwrap_or_else(PoisonError::into_inner).insert(p, count);
+        count
     }
 
     #[inline]
@@ -260,13 +282,14 @@ impl<'g> Sim<'g> {
     }
 
     fn signature_of_id(&self, id: Id) -> Signature {
-        let sig = self.signature_of_id_mode(id, self.mode == SignatureMode::PredicateNeighbor);
+        self.signature_in_mode(id, self.mode)
+    }
+
+    fn signature_in_mode(&self, id: Id, mode: SignatureMode) -> Signature {
+        let keep_neighbor = mode == SignatureMode::PredicateNeighbor;
+        let sig = self.signature_of_id_mode(id, keep_neighbor);
         #[cfg(feature = "tbox")]
-        let sig = if self.tbox.is_some() {
-            self.tbox_expand_signature(sig, self.mode == SignatureMode::PredicateNeighbor)
-        } else {
-            sig
-        };
+        let sig = self.tbox_expand_signature(sig, keep_neighbor);
         sig
     }
 
@@ -365,13 +388,7 @@ impl<'g> Sim<'g> {
 
         let mut weighted: Vec<((u8, Id, Id), f64)> = element_weights.into_iter().collect();
         weighted.sort_unstable_by_key(|&(elem, _)| elem);
-        let (elems, weights): (Vec<_>, Vec<_>) = weighted.into_iter().unzip();
-        let total = weights.iter().sum();
-        Signature {
-            elems,
-            weights,
-            total,
-        }
+        signature_from(weighted)
     }
 
     /// Weighted Jaccard similarity of two terms' structural signatures, in `[0, 1]`:
@@ -396,24 +413,32 @@ impl<'g> Sim<'g> {
     /// - [`SignatureMode::Predicates`]: the distinct subjects (PSO) / objects (POS) of
     ///   the predicate's whole block.
     ///
-    /// Candidates accumulate the weight of each element they share (an upper bound on
-    /// their intersection weight); the top `max(4k, 64)` accumulated candidates are then
-    /// re-scored EXACTLY with [`similarity`](Self::similarity) semantics.
+    /// Candidates accumulate the weight of each element they share. Together with the
+    /// skipped elements (see below) that bounds their score from above, so they are re-scored
+    /// EXACTLY with [`similarity`](Self::similarity) semantics, strongest bound first, until
+    /// no remaining candidate can reach the best `k`.
     ///
     /// **Complexity** `O( Σ_e min(freq(e), F) )` for generation over the signature's
     /// elements `e` (each a binary search + contiguous range read), plus
-    /// `O( M · (log n + d̄) )` for re-scoring `M = max(4k, 64)` candidates of average
-    /// degree `d̄`.
+    /// `O( M · (log n + d̄) )` for re-scoring `M` candidates of average degree `d̄`. `M` is
+    /// at least `max(k, 64)` where there are that many candidates, and grows with the number
+    /// of candidates whose bound exceeds the `k`-th best score.
     ///
     /// **Approximation:** elements matched by more than `max_pair_frequency` (`F`)
     /// triples are skipped during *generation* (hub elements — the lowest-IDF, least
-    /// informative, and the only unbounded cost). An entity is therefore guaranteed to
-    /// be found iff it shares at least one sub-cap element with `a`; re-scoring is
-    /// always exact over full signatures. Raise the cap (or set it to `usize::MAX`) for
-    /// exact-but-slower candidate generation.
+    /// informative, and the only unbounded cost). The result is therefore the exact best `k`
+    /// among the entities that share at least one sub-cap element with `a`. Raise the cap (or
+    /// set it to `usize::MAX`) for exact-but-slower candidate generation.
+    ///
+    /// **Several hops** (`multi-hop` feature, depth above 1): an entity also holds the elements
+    /// of the nodes around it, so the shared weight is passed on over the remaining hops, except
+    /// from nodes with more than `F` triples in one direction. Signatures can then hold most of
+    /// the graph. Re-scoring therefore ends once `max(k, 64)` candidates are scored and their
+    /// signatures held `F · max(k, 64)` elements, most promising candidates first. With
+    /// `F = usize::MAX` the result is exact.
     ///
     /// **Neighbor-sparse fallback** (on by default, [`SimConfig::profile_fallback`]):
-    /// when generation yields fewer than `k` candidates, the remaining slots are
+    /// when generation yields fewer than `k` entities, the remaining slots are
     /// filled with entities sharing a `(direction, predicate)` ROLE with `a`,
     /// ranked after primary hits by predicate-profile Jaccard. With `lexical` enabled,
     /// lexical fallback can fill remaining slots last. Scores are comparable within a tier.
@@ -425,122 +450,51 @@ impl<'g> Sim<'g> {
         self.similar_by_sig(&sig, k, Some(id))
     }
 
-    /// Like [`most_similar`](Self::most_similar) but for an arbitrary (possibly
-    /// synthetic) signature — e.g. a probe built from a handful of (predicate, neighbor)
-    /// constraints, or a signature carried over from another graph.
+    /// Like [`most_similar`](Self::most_similar) but for a prebuilt signature, for example to
+    /// probe with many entities whose signatures are cached. No entity is left out: the one
+    /// that the signature was built from is usually the best match.
+    ///
+    /// A signature holds the term ids of the graph it was built from. Those mean other terms
+    /// in another graph, also in another named graph of the same dataset, so a signature is
+    /// only useful with that graph and its forks.
     pub fn similar_by_signature(&self, sig: &Signature, k: usize) -> Vec<(Term, f64)> {
         self.similar_by_sig(sig, k, None)
     }
 
     fn similar_by_sig(&self, sig: &Signature, k: usize, exclude: Option<Id>) -> Vec<(Term, f64)> {
-        if k == 0 || sig.is_empty() {
+        if k == 0 {
             return Vec::new();
         }
         // 1. Accumulate, per candidate entity, the total weight of shared elements.
-        let mut acc: FxHashMap<Id, f64> = FxHashMap::default();
-        for (i, &(dir, p, n)) in sig.elems.iter().enumerate() {
-            let w = sig.weights[i];
-            // The candidates sharing this element are one contiguous range; which
-            // pattern (and which row column holds the candidate) depends on the
-            // direction and mode.
-            let pattern_for = |cp: Id, cn: Id| -> (Pattern, usize) {
-                match (self.mode, dir) {
-                    // Who else has (p, n) outgoing? subjects of (?, p, n) — POS range.
-                    (SignatureMode::PredicateNeighbor, OUT) => ([None, Some(cp), Some(cn)], 0),
-                    // Who else has (p, n) incoming? objects of (n, p, ?) — SPO range.
-                    (SignatureMode::PredicateNeighbor, _) => ([Some(cn), Some(cp), None], 2),
-                    // Predicate-profile mode: every subject / object of p's block.
-                    (SignatureMode::Predicates, OUT) => ([None, Some(cp), None], 0),
-                    (SignatureMode::Predicates, _) => ([None, Some(cp), None], 2),
+        let mut shared: FxHashMap<Id, f64> = FxHashMap::default();
+        let mut skipped = 0.0;
+        for (&(dir, p, n), &w) in sig.elems.iter().zip(&sig.weights) {
+            let neighbor = (self.mode == SignatureMode::PredicateNeighbor).then_some(n);
+            let complete = self.for_each_holder(dir, p, neighbor, self.max_pair_frequency, |c| {
+                if self.looks_beyond_one_hop() || (Some(c) != exclude && self.is_entity(c)) {
+                    *shared.entry(c).or_insert(0.0) += w;
                 }
-            };
-            let (pattern, sorted_by) = pattern_for(p, n);
-            // T-box-aware generation: an INFERRED element (superproperty, or a
-            // superclass neighbor of rdf:type) can have zero direct triples — other
-            // entities entail it only via triples under a transitive SUBproperty of
-            // `p` (or typing them with a transitive SUBclass of `n`). Scanning just
-            // the direct pattern would miss those candidates even though re-scoring
-            // gives them a positive similarity, so when the element has a non-empty
-            // down-closure every concrete pattern is scanned, deduping candidates
-            // across scans so each receives this element's weight exactly once.
-            // The hub cap applies per concrete pattern (same documented
-            // approximation as the direct path).
-            #[cfg(feature = "tbox")]
-            if let Some(tbox) = &self.tbox {
-                let sub_preds: &[Id] =
-                    tbox.subprop_down.get(&p).map(Vec::as_slice).unwrap_or_default();
-                let is_type_elem = self.mode == SignatureMode::PredicateNeighbor
-                    && dir == OUT
-                    && p == tbox.rdf_type
-                    && tbox.rdf_type != NO_ID;
-                let sub_classes: &[Id] = if is_type_elem {
-                    tbox.subclass_down.get(&n).map(Vec::as_slice).unwrap_or_default()
-                } else {
-                    &[]
-                };
-                if !sub_preds.is_empty() || !sub_classes.is_empty() {
-                    let mut seen: rustc_hash::FxHashSet<Id> = rustc_hash::FxHashSet::default();
-                    for &cp in std::iter::once(&p).chain(sub_preds) {
-                        for &cn in std::iter::once(&n).chain(sub_classes) {
-                            let (pattern, sorted_by) = pattern_for(cp, cn);
-                            if self.graph.store().estimate(&pattern) > self.max_pair_frequency {
-                                continue; // hub pattern: skipped (documented approximation)
-                            }
-                            let scan = self.graph.store().scan_sorted(&pattern, sorted_by);
-                            for row in scan.rows.iter() {
-                                let cand = scan.to_spo(row)[sorted_by];
-                                if Some(cand) == exclude || !self.is_entity(cand) {
-                                    continue;
-                                }
-                                if seen.insert(cand) {
-                                    *acc.entry(cand).or_insert(0.0) += w;
-                                }
-                            }
-                        }
-                    }
-                    continue;
-                }
-            }
-            if self.graph.store().estimate(&pattern) > self.max_pair_frequency {
-                continue; // hub element: skipped (documented approximation)
-            }
-            // `scan_sorted` orders rows by the candidate column, so duplicates (one
-            // subject with many objects under p, etc.) are consecutive — dedup as we go
-            // so each candidate receives this element's weight exactly once.
-            let scan = self.graph.store().scan_sorted(&pattern, sorted_by);
-            let mut last: Option<Id> = None;
-            for row in scan.rows.iter() {
-                let cand = scan.to_spo(row)[sorted_by];
-                if last == Some(cand) {
-                    continue;
-                }
-                last = Some(cand);
-                if Some(cand) == exclude || !self.is_entity(cand) {
-                    continue;
-                }
-                *acc.entry(cand).or_insert(0.0) += w;
+                ControlFlow::Continue(())
+            });
+            if !complete {
+                skipped += w;
             }
         }
-        // 2. Keep the strongest M candidates by accumulated (upper-bound) weight …
-        let m = k.saturating_mul(4).max(64);
-        let mut cands: Vec<(Id, f64)> = acc.into_iter().collect();
-        cands.sort_unstable_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
-        cands.truncate(m);
-        // 3. … and re-score them exactly against the full signature.
-        let mut scored: Vec<(Id, f64)> = cands
-            .into_iter()
-            .map(|(c, _)| (c, weighted_jaccard(sig, &self.signature_of_id(c))))
-            .collect();
-        scored.sort_unstable_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
-        scored.truncate(k);
-        // 4. Neighbor-sparse fallback: when index-driven generation starves
+        #[cfg(feature = "multi-hop")]
+        if self.looks_beyond_one_hop() {
+            skipped += self.spread_over_hops(&mut shared);
+            shared.retain(|&c, _| Some(c) != exclude && self.is_entity(c));
+        }
+        // 2. Re-score the candidates exactly, as far as they can matter.
+        let mut scored = self.best_candidates(sig, k, shared, skipped);
+        // 3. Neighbor-sparse fallback: when index-driven generation starves
         // (fewer than k candidates), fill the remaining slots with
         // predicate-PROFILE matches (see `profile_fallback`).
         if self.profile_fallback && self.mode == SignatureMode::PredicateNeighbor && scored.len() < k
         {
             self.fill_profile_fallback(sig, k, exclude, &mut scored);
         }
-        // 5. Lexical fallback (opt-in `lexical` feature): after structural and profile
+        // 4. Lexical fallback (opt-in `lexical` feature): after structural and profile
         // fallbacks, fill remaining slots from the sorted IRI local-name index using
         // trigram-Jaccard similarity. Only fires for `most_similar` (exclude.is_some()).
         // `lexical_idx.is_some()` is equivalent to `cfg.lexical_fallback` at build time.
@@ -550,6 +504,212 @@ impl<'g> Sim<'g> {
             self.fill_lexical_fallback(k, exclude, &mut scored);
         }
         scored.into_iter().map(|(c, s)| (self.graph.dict().term(c), s)).collect()
+    }
+
+    /// Whether signatures hold more than the triples around the entity itself.
+    #[inline]
+    fn looks_beyond_one_hop(&self) -> bool {
+        #[cfg(feature = "multi-hop")]
+        return self.depth > 1;
+        #[cfg(not(feature = "multi-hop"))]
+        false
+    }
+
+    /// Calls `found` with every node whose one-hop signature can hold the element
+    /// `(dir, p, neighbor)` (`neighbor` = `None`: with any neighbor), once per node, until
+    /// `found` breaks. Each triple pattern behind it is one contiguous index range:
+    /// - outgoing `(p, n)`: subjects of `(?, p, n)` — a POS range;
+    /// - incoming `(p, n)`: objects of `(n, p, ?)` — an SPO range;
+    /// - any neighbor: the distinct subjects / objects of `p`'s whole block.
+    ///
+    /// A pattern matched by more than `cap` triples is skipped. Returns `false` if anything
+    /// was skipped.
+    fn for_each_holder(
+        &self,
+        dir: u8,
+        p: Id,
+        neighbor: Option<Id>,
+        cap: usize,
+        mut found: impl FnMut(Id) -> ControlFlow<()>,
+    ) -> bool {
+        let store = self.graph.store();
+        let column = if dir == OUT { 0 } else { 2 };
+        // T-box-aware generation: an INFERRED element (superproperty, or a superclass
+        // neighbor of rdf:type) can have zero direct triples — other entities entail it only
+        // via triples under a transitive SUBproperty of `p` (or typing them with a transitive
+        // SUBclass of `n`), so every concrete pattern is scanned.
+        #[cfg(feature = "tbox")]
+        let (sub_properties, sub_classes) = self.tbox_sources(dir, p, neighbor);
+        #[cfg(not(feature = "tbox"))]
+        let (sub_properties, sub_classes): (&[Id], &[Id]) = (&[], &[]);
+        // One range is sorted by the candidate column, so its duplicates (one subject with
+        // many objects under p, etc.) are consecutive. Several need the whole set.
+        let one_range = sub_properties.is_empty() && sub_classes.is_empty();
+        let mut seen: FxHashSet<Id> = FxHashSet::default();
+        let mut complete = true;
+        for &property in std::iter::once(&p).chain(sub_properties) {
+            if self.is_excluded(property) {
+                continue; // no signature holds an element because of it
+            }
+            for n in std::iter::once(neighbor).chain(sub_classes.iter().copied().map(Some)) {
+                let pattern: Pattern = if dir == OUT {
+                    [None, Some(property), n]
+                } else {
+                    [n, Some(property), None]
+                };
+                if store.estimate(&pattern) > cap {
+                    complete = false; // hub element: skipped (documented approximation)
+                    continue;
+                }
+                let scan = store.scan_sorted(&pattern, column);
+                let mut last: Option<Id> = None;
+                for row in scan.rows.iter() {
+                    let node = scan.to_spo(row)[column];
+                    if last.replace(node) == Some(node) || !(one_range || seen.insert(node)) {
+                        continue;
+                    }
+                    if found(node).is_break() {
+                        return complete;
+                    }
+                }
+            }
+        }
+        complete
+    }
+
+    /// Calls `found` with the node at the other end of each triple around `node` that a
+    /// signature can hold, until `found` breaks. If `node` has more than `cap` triples in one
+    /// direction, those are skipped. Returns `false` if anything was skipped.
+    #[cfg(feature = "multi-hop")]
+    fn for_each_neighbor(
+        &self,
+        node: Id,
+        cap: usize,
+        mut found: impl FnMut(Id) -> ControlFlow<()>,
+    ) -> bool {
+        let store = self.graph.store();
+        let mut complete = true;
+        for (pattern, column) in [([Some(node), None, None], 2), ([None, None, Some(node)], 0)] {
+            if store.estimate(&pattern) > cap {
+                complete = false;
+                continue;
+            }
+            let scan = store.scan(&pattern);
+            for row in scan.rows.iter() {
+                let spo = scan.to_spo(row);
+                if !self.is_excluded(spo[1]) && found(spo[column]).is_break() {
+                    return complete;
+                }
+            }
+        }
+        complete
+    }
+
+    /// `shared` holds the weight of the elements that each node states itself. Adds those that
+    /// it holds because of the nodes fewer than `depth` hops away. An element that is found on
+    /// several ways counts more than once, so the sums are upper bounds. Returns the weight
+    /// that was not passed on because a node has too many triples.
+    #[cfg(feature = "multi-hop")]
+    fn spread_over_hops(&self, shared: &mut FxHashMap<Id, f64>) -> f64 {
+        let mut skipped = 0.0;
+        let mut frontier = shared.clone();
+        for _ in 1..self.depth {
+            let mut next: FxHashMap<Id, f64> = FxHashMap::default();
+            for (node, weight) in frontier {
+                let complete = self.for_each_neighbor(node, self.max_pair_frequency, |neighbor| {
+                    *next.entry(neighbor).or_insert(0.0) += weight;
+                    ControlFlow::Continue(())
+                });
+                if !complete {
+                    skipped += weight;
+                }
+            }
+            for (&node, &weight) in &next {
+                *shared.entry(node).or_insert(0.0) += weight;
+            }
+            frontier = next;
+        }
+        skipped
+    }
+
+    /// The `k` candidates with the highest exact scores, best first. `shared` holds the weight
+    /// that each candidate was found to share with `sig`; `skipped` is the weight of the
+    /// elements that generation skipped, which a candidate may share as well.
+    ///
+    /// Signatures over several hops can hold most of the graph. There the re-scoring ends when
+    /// it has read as many elements as `max(k, 64)` hubs of `max_pair_frequency` triples have.
+    fn best_candidates(
+        &self,
+        sig: &Signature,
+        k: usize,
+        shared: FxHashMap<Id, f64>,
+        skipped: f64,
+    ) -> Vec<(Id, f64)> {
+        let strongest_first =
+            |a: &(Id, f64), b: &(Id, f64)| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0));
+        let hops = self.looks_beyond_one_hop();
+        // The intersection with `sig` is at most the shared and the skipped weight, and the
+        // union is at least `sig` and what the candidate has besides.
+        let bound = |c: Id, weight: f64| {
+            (weight + skipped).min(sig.total) / (sig.total + self.least_weight_outside(sig, c))
+        };
+        let mut candidates: Vec<(Id, f64)> = shared.into_iter().collect();
+        if hops {
+            // Not all of them may be re-scored, so the most promising come first, not hubs.
+            for (c, weight) in &mut candidates {
+                *weight = bound(*c, *weight);
+            }
+        }
+        candidates.sort_unstable_by(strongest_first);
+        let batch_size = k.max(64);
+        let mut elements_left = batch_size.saturating_mul(self.max_pair_frequency);
+        let mut best: Vec<(Id, f64)> = Vec::new();
+        for batch in candidates.chunks(batch_size) {
+            // `best` is sorted here, and holds at most `k` entries.
+            let kth_score = best.get(k - 1).map(|&(_, score)| score);
+            let mut finished = false;
+            for &(c, weight) in batch {
+                if let Some(kth) = kth_score {
+                    let at_most = if hops { weight } else { (weight + skipped) / sig.total };
+                    if at_most <= kth {
+                        finished = true; // the bounds only fall from here on
+                        break;
+                    }
+                    if !hops && bound(c, weight) <= kth {
+                        continue;
+                    }
+                }
+                let candidate = self.signature_of_id(c);
+                let score = weighted_jaccard(sig, &candidate);
+                if score > 0.0 {
+                    best.push((c, score));
+                }
+                if hops {
+                    elements_left = elements_left.saturating_sub(candidate.len());
+                }
+            }
+            best.sort_unstable_by(strongest_first);
+            best.truncate(k);
+            if finished || elements_left == 0 {
+                break;
+            }
+        }
+        best
+    }
+
+    /// A lower bound on the weight of the elements that `id` has and `sig` has not, from the
+    /// number of triples around `id` alone: each is an element of its own that weighs at
+    /// least 1. It rules out hubs without reading their triples.
+    fn least_weight_outside(&self, sig: &Signature, id: Id) -> f64 {
+        if self.mode != SignatureMode::PredicateNeighbor {
+            return 0.0; // many triples can be one element
+        }
+        let triples = |p: Option<Id>| {
+            let store = self.graph.store();
+            store.estimate(&[Some(id), p, None]) + store.estimate(&[None, p, Some(id)])
+        };
+        let excluded: usize = self.excluded.iter().map(|&p| triples(Some(p))).sum();
+        triples(None).saturating_sub(excluded).saturating_sub(sig.len()) as f64
     }
 
     /// The neighbor-sparse fallback of [`most_similar`](Self::most_similar):
@@ -576,48 +736,71 @@ impl<'g> Sim<'g> {
         exclude: Option<Id>,
         scored: &mut Vec<(Id, f64)>,
     ) {
-        let have: rustc_hash::FxHashSet<Id> = scored.iter().map(|&(c, _)| c).collect();
+        let have: FxHashSet<Id> = scored.iter().map(|&(c, _)| c).collect();
         // Distinct (direction, predicate) roles of the query's signature,
         // most selective predicate block first.
-        let mut roles: Vec<(u8, Id, usize)> = Vec::new();
-        for &(dir, p, _) in sig.elems.iter() {
-            if roles.iter().all(|&(d, q, _)| (d, q) != (dir, p)) {
-                let est = self.graph.store().estimate(&[None, Some(p), None]);
-                roles.push((dir, p, est));
-            }
-        }
-        roles.sort_unstable_by_key(|&(_, _, est)| est);
+        let probe = self.profile_of(sig);
+        let mut roles: Vec<(usize, u8, Id)> =
+            probe.elems.iter().map(|&(dir, p, _)| (self.role_extent(dir, p), dir, p)).collect();
+        roles.sort_unstable();
         let budget = k.saturating_mul(4).max(64);
-        let mut acc: FxHashMap<Id, f64> = FxHashMap::default();
-        for &(dir, p, _) in &roles {
+        let mut candidates: FxHashSet<Id> = FxHashSet::default();
+        // Takes a node as a candidate if it can be one, and says whether there is room for more.
+        let mut offer = |c: Id| {
+            if Some(c) != exclude && !have.contains(&c) && self.is_entity(c) {
+                candidates.insert(c);
+            }
+            if candidates.len() < budget {
+                ControlFlow::Continue(())
+            } else {
+                ControlFlow::Break(())
+            }
+        };
+        let mut room = ControlFlow::Continue(());
+        #[cfg(feature = "multi-hop")]
+        let mut seen: FxHashSet<Id> = FxHashSet::default();
+        for (_, dir, p) in roles {
             // Who else plays this role? Every subject (OUT) / object (IN) of
             // the predicate's block.
-            let sorted_by = if dir == OUT { 0 } else { 2 };
-            let scan = self.graph.store().scan_sorted(&[None, Some(p), None], sorted_by);
-            let mut last: Option<Id> = None;
-            for row in scan.rows.iter() {
-                let cand = scan.to_spo(row)[sorted_by];
-                if last == Some(cand) {
-                    continue;
-                }
-                last = Some(cand);
-                if Some(cand) == exclude || have.contains(&cand) || !self.is_entity(cand) {
-                    continue;
-                }
-                if !acc.contains_key(&cand) && acc.len() >= budget {
-                    continue; // budget full: existing candidates may still accrue
-                }
-                *acc.entry(cand).or_insert(0.0) += self.weight(p);
-            }
-            if acc.len() >= budget {
+            self.for_each_holder(dir, p, None, usize::MAX, |c| {
+                #[cfg(feature = "multi-hop")]
+                seen.insert(c);
+                room = offer(c);
+                room
+            });
+            if room.is_break() {
                 break;
             }
         }
+        // Over several hops a role is also held by the nodes around those that play it.
+        #[cfg(feature = "multi-hop")]
+        {
+            let mut frontier: Vec<Id> = seen.iter().copied().collect();
+            frontier.sort_unstable();
+            for _ in 1..self.depth {
+                let mut next = Vec::new();
+                for node in frontier {
+                    if room.is_break() {
+                        break;
+                    }
+                    self.for_each_neighbor(node, usize::MAX, |c| {
+                        if seen.insert(c) {
+                            next.push(c);
+                            room = offer(c);
+                        }
+                        room
+                    });
+                }
+                frontier = next;
+            }
+        }
         // Re-score by predicate-profile Jaccard and fill the remaining slots.
-        let probe = self.profile_of(sig);
-        let mut fb: Vec<(Id, f64)> = acc
-            .into_keys()
-            .map(|c| (c, weighted_jaccard(&probe, &self.signature_of_id_mode(c, false))))
+        let mut fb: Vec<(Id, f64)> = candidates
+            .into_iter()
+            .map(|c| {
+                let profile = self.signature_in_mode(c, SignatureMode::Predicates);
+                (c, weighted_jaccard(&probe, &profile))
+            })
             .filter(|&(_, s)| s > 0.0)
             .collect();
         fb.sort_unstable_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
@@ -625,37 +808,34 @@ impl<'g> Sim<'g> {
         scored.extend(fb);
     }
 
-    /// Collapses a signature to its predicate profile: distinct
-    /// `(direction, predicate)` elements (neighbor = [`NO_ID`]), weighted like
-    /// a [`SignatureMode::Predicates`] signature.
-    fn profile_of(&self, sig: &Signature) -> Signature {
-        #[cfg(feature = "multi-hop")]
-        if self.depth > 1 {
-            let mut role_weights: FxHashMap<(u8, Id, Id), f64> = FxHashMap::default();
-            for (&(direction, predicate, _), &weight) in sig.elems.iter().zip(&sig.weights) {
-                role_weights
-                    .entry((direction, predicate, NO_ID))
-                    .and_modify(|current| *current = current.max(weight))
-                    .or_insert(weight);
-            }
-            let mut weighted: Vec<((u8, Id, Id), f64)> = role_weights.into_iter().collect();
-            weighted.sort_unstable_by_key(|&(elem, _)| elem);
-            let (elems, weights): (Vec<_>, Vec<_>) = weighted.into_iter().unzip();
-            let total = weights.iter().sum();
-            return Signature {
-                elems,
-                weights,
-                total,
-            };
-        }
+    /// The number of triples that give their subject (OUT) or object (IN) the role `(dir, p)`.
+    fn role_extent(&self, dir: u8, p: Id) -> usize {
+        #[cfg(feature = "tbox")]
+        let sub_properties = self.tbox_sources(dir, p, None).0;
+        #[cfg(not(feature = "tbox"))]
+        let sub_properties: &[Id] = {
+            let _ = dir;
+            &[]
+        };
+        std::iter::once(&p)
+            .chain(sub_properties)
+            .filter(|&&property| !self.is_excluded(property))
+            .map(|&property| self.graph.store().estimate(&[None, Some(property), None]))
+            .sum()
+    }
 
-        let mut elems: Vec<(u8, Id, Id)> =
-            sig.elems.iter().map(|&(d, p, _)| (d, p, NO_ID)).collect();
-        elems.sort_unstable();
-        elems.dedup();
-        let weights: Vec<f64> = elems.iter().map(|&(_, p, _)| self.weight(p)).collect();
-        let total = weights.iter().sum();
-        Signature { elems, weights, total }
+    /// Collapses a signature to its predicate profile, the signature that the same entity has
+    /// in [`SignatureMode::Predicates`]: distinct `(direction, predicate)` elements (neighbor =
+    /// [`NO_ID`]), each with the largest weight that it has under any neighbor.
+    fn profile_of(&self, sig: &Signature) -> Signature {
+        let mut roles: Vec<((u8, Id, Id), f64)> = sig
+            .elems
+            .iter()
+            .zip(&sig.weights)
+            .map(|(&(dir, p, _), &weight)| ((dir, p, NO_ID), weight))
+            .collect();
+        keep_largest_weights(&mut roles);
+        signature_from(roles)
     }
 
     /// Whether an id names an entity (IRI or blank node) — literals (incl. inline
@@ -695,24 +875,27 @@ impl<'g> Sim<'g> {
         };
         let Some(query_key) = query_key else { return };
 
-        let have: rustc_hash::FxHashSet<Id> = scored.iter().map(|&(c, _)| c).collect();
+        let have: FxHashSet<Id> = scored.iter().map(|&(c, _)| c).collect();
         let remaining = k - scored.len();
 
         let mut fb: Vec<(Id, f64)> = lexical
             .sorted
             .iter()
-            .filter_map(|(key, id)| {
-                if Some(*id) == exclude || have.contains(id) || !self.is_entity(*id) {
-                    return None;
-                }
-                let s = trigram_jaccard(&query_key, key);
-                if s > 0.0 { Some((*id, s)) } else { None }
-            })
+            .filter(|(_, id)| *id != query_id && !have.contains(id))
+            .map(|(key, id)| (*id, trigram_jaccard(&query_key, key)))
+            .filter(|&(_, s)| s > 0.0)
             .collect();
-
         fb.sort_unstable_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
-        fb.truncate(remaining);
-        scored.extend(fb);
+        // The dictionary also holds IRIs that are no entities of the graph: predicates,
+        // datatypes, and terms whose last triple was deleted.
+        scored.extend(fb.into_iter().filter(|&(id, _)| self.is_used_as_node(id)).take(remaining));
+    }
+
+    /// Whether `id` is the subject or object of a triple.
+    #[cfg(feature = "lexical")]
+    fn is_used_as_node(&self, id: Id) -> bool {
+        let store = self.graph.store();
+        store.estimate(&[Some(id), None, None]) > 0 || store.estimate(&[None, None, Some(id)]) > 0
     }
 }
 
@@ -720,80 +903,65 @@ impl<'g> Sim<'g> {
 #[cfg(feature = "tbox")]
 impl<'g> Sim<'g> {
     /// Expand `sig` with elements inferred from the T-box hierarchy:
-    /// - `(OUT, rdf:type, C)` → add `(OUT, rdf:type, Ci)` for each transitive superclass Ci.
-    /// - `(dir, P, N)` → add `(dir, Pi, N)` for each transitive superproperty Pi of P.
+    /// - `(dir, P, N)` → add `(dir, Pi, N)` for each transitive superproperty Pi of P;
+    /// - `(OUT, rdf:type, C)` → add `(OUT, rdf:type, Ci)` for each transitive superclass Ci,
+    ///   also when a subproperty of `rdf:type` gave the element.
     ///
-    /// Inferred elements receive `original_weight × TBOX_ATTENUATION`. When an inferred
-    /// element duplicates a direct element the direct weight (higher) wins. sq-181
+    /// Inferred elements receive `original_weight × TBOX_ATTENUATION`, and excluded
+    /// predicates are not inferred. An element with several sources, stated or inferred,
+    /// keeps the largest weight, so the result does not depend on term ids. sq-181
     fn tbox_expand_signature(&self, sig: Signature, keep_neighbor: bool) -> Signature {
-        let Some(tbox) = &self.tbox else { return sig; };
+        let Some(tbox) = &self.tbox else { return sig };
+        let above = |hierarchy: &FxHashMap<Id, Vec<Id>>, id: Id| -> Vec<Id> {
+            hierarchy.get(&id).cloned().unwrap_or_default()
+        };
 
-        let n_base = sig.elems.len();
-        let mut new_elems: Vec<(u8, Id, Id)> = Vec::new();
-        let mut new_weights: Vec<f64> = Vec::new();
-
-        for i in 0..n_base {
-            let (dir, p, nbr) = sig.elems[i];
-            let base_w = sig.weights[i];
-
-            // Expand via rdfs:subPropertyOf: add (dir, sp, nbr) for each superproperty sp.
-            if let Some(superprops) = tbox.subprop_up.get(&p) {
-                for &sp in superprops {
-                    let e = (dir, sp, nbr);
-                    if sig.elems.binary_search(&e).is_err() && !new_elems.contains(&e) {
-                        new_elems.push(e);
-                        new_weights.push(base_w * TBOX_ATTENUATION);
-                    }
-                }
-            }
-
-            // Expand via rdfs:subClassOf: add (OUT, rdf:type, sc) for each superclass sc.
-            // Only when keep_neighbor = true (PredicateNeighbor mode) and p = rdf:type.
-            if keep_neighbor
-                && dir == OUT
-                && p == tbox.rdf_type
-                && tbox.rdf_type != NO_ID
-            {
-                if let Some(superclasses) = tbox.subclass_up.get(&nbr) {
-                    for &sc in superclasses {
-                        let e = (OUT, tbox.rdf_type, sc);
-                        if sig.elems.binary_search(&e).is_err() && !new_elems.contains(&e) {
-                            new_elems.push(e);
-                            new_weights.push(base_w * TBOX_ATTENUATION);
-                        }
-                    }
+        let stated = sig.elems.iter().copied().zip(sig.weights.iter().copied());
+        let mut inferred: Vec<((u8, Id, Id), f64)> = Vec::new();
+        for ((dir, p, n), weight) in stated.clone() {
+            for superproperty in above(&tbox.subprop_up, p) {
+                if !self.is_excluded(superproperty) {
+                    inferred.push(((dir, superproperty, n), weight * TBOX_ATTENUATION));
                 }
             }
         }
-
-        if new_elems.is_empty() {
+        // In `Predicates` mode every class is the same `(OUT, rdf:type)` element already.
+        if keep_neighbor && tbox.rdf_type != NO_ID {
+            let classes: Vec<(Id, f64)> = stated
+                .map(|(elem, weight)| (elem, weight * TBOX_ATTENUATION))
+                .chain(inferred.iter().copied())
+                .filter(|&((dir, p, _), _)| (dir, p) == (OUT, tbox.rdf_type))
+                .map(|((_, _, class), weight)| (class, weight))
+                .collect();
+            for (class, weight) in classes {
+                for superclass in above(&tbox.subclass_up, class) {
+                    inferred.push(((OUT, tbox.rdf_type, superclass), weight));
+                }
+            }
+        }
+        if inferred.is_empty() {
             return sig;
         }
 
-        // Merge originals + inferred; sort by element key; dedup keeping MAX weight.
-        let mut merged: Vec<((u8, Id, Id), f64)> = sig
-            .elems
-            .iter()
-            .copied()
-            .zip(sig.weights.iter().copied())
-            .chain(new_elems.into_iter().zip(new_weights))
-            .collect();
-        merged.sort_unstable_by_key(|&(e, _)| e);
+        let mut merged = inferred;
+        merged.extend(sig.elems.into_iter().zip(sig.weights));
+        keep_largest_weights(&mut merged);
+        signature_from(merged)
+    }
 
-        let mut deduped: Vec<((u8, Id, Id), f64)> = Vec::with_capacity(merged.len());
-        for (e, w) in merged {
-            if let Some(last) = deduped.last_mut() {
-                if last.0 == e {
-                    last.1 = last.1.max(w);
-                    continue;
-                }
-            }
-            deduped.push((e, w));
-        }
-
-        let (elems, weights): (Vec<_>, Vec<_>) = deduped.into_iter().unzip();
-        let total = weights.iter().sum();
-        Signature { elems, weights, total }
+    /// The predicates and classes through which other entities entail the element
+    /// `(dir, p, neighbor)`: the subproperties of `p`, and for an outgoing `rdf:type` the
+    /// subclasses of the neighbor.
+    fn tbox_sources(&self, dir: u8, p: Id, neighbor: Option<Id>) -> (&[Id], &[Id]) {
+        let Some(tbox) = &self.tbox else {
+            return (&[], &[]);
+        };
+        let sub_properties = tbox.subprop_down.get(&p).map_or(&[][..], Vec::as_slice);
+        let sub_classes = neighbor
+            .filter(|_| (dir, p) == (OUT, tbox.rdf_type))
+            .and_then(|class| tbox.subclass_down.get(&class))
+            .map_or(&[][..], Vec::as_slice);
+        (sub_properties, sub_classes)
     }
 }
 
@@ -878,7 +1046,7 @@ fn tbox_transitive_closure(
 
 // ---- Lexical-tier helpers (`lexical` feature) -------------------------------------
 
-/// Build the sorted `(local_name, id)` lexical index for all IRI entities in
+/// Build the sorted `(local_name, id)` lexical index for all IRIs in the dictionary of
 /// `graph`. sq-181
 #[cfg(feature = "lexical")]
 fn build_lexical_index(graph: &Graph) -> LexicalIndex {
@@ -886,7 +1054,7 @@ fn build_lexical_index(graph: &Graph) -> LexicalIndex {
         .dict()
         .iter()
         .filter_map(|(id, parts)| {
-            if dict::is_inline(id) {
+            if !matches!(parts, dict::TermParts::Iri { .. }) {
                 return None;
             }
             let key = lexical_key_of(&parts)?;
@@ -936,6 +1104,19 @@ fn trigram_jaccard(a: &str, b: &str) -> f64 {
     let inter = ta.iter().filter(|t| tb.contains(*t)).count();
     let union = ta.len() + tb.len() - inter;
     if union == 0 { 1.0 } else { inter as f64 / union as f64 }
+}
+
+/// Sorts weighted elements and keeps the largest weight of each.
+fn keep_largest_weights(elements: &mut Vec<((u8, Id, Id), f64)>) {
+    elements.sort_unstable_by(|a, b| a.0.cmp(&b.0).then(b.1.total_cmp(&a.1)));
+    elements.dedup_by_key(|&mut (elem, _)| elem);
+}
+
+/// A signature from sorted, distinct elements.
+fn signature_from(elements: Vec<((u8, Id, Id), f64)>) -> Signature {
+    let (elems, weights): (Vec<_>, Vec<_>) = elements.into_iter().unzip();
+    let total = weights.iter().sum();
+    Signature { elems, weights, total }
 }
 
 // ---- Signature metric free functions -------------------------------------------

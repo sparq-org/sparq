@@ -10,8 +10,12 @@
 //!
 //! Only **IRI and blank-node** terms become nodes by default: an RDF *literal* in the
 //! object position is data, not a graph vertex, and including literals would let, e.g.,
-//! every entity with `foaf:age 30` share a "neighbour". Pass [`NodeFilter::All`] to
-//! [`NodeGraph::build_with`] to include literal objects as nodes too.
+//! every entity with `foaf:age 30` share a "neighbour". A *triple term* (the object of
+//! `rdf:reifies`) names a statement, not an entity, and is left out in the same way. Pass
+//! [`NodeFilter::All`] to [`NodeGraph::build_with`] to include both as nodes too.
+//!
+//! The view covers the triples of the [`Graph`] it is given: the default graph of a dataset,
+//! or one named graph when it is given the result of [`Graph::named_graph`].
 
 use rustc_hash::FxHashMap;
 use sparq_core::dict::{self, Id};
@@ -22,15 +26,15 @@ use oxrdf::Term;
 /// Which object terms are promoted to graph nodes.
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
 pub enum NodeFilter {
-    /// Only IRIs and blank nodes are nodes; a triple whose object is a literal
-    /// contributes **no** edge, while its subject remains an isolated node unless it has
+    /// Only IRIs and blank nodes are nodes; a triple whose object is a literal or a triple
+    /// term contributes **no** edge, while its subject remains an isolated node unless it has
     /// another entity-valued edge. This is the default — analytics over the *entity*
     /// graph, not its data values.
     #[default]
     EntitiesOnly,
-    /// Every distinct subject/object term — including literals — is a node. A literal
-    /// then becomes a sink that incoming edges point at (it never has out-edges, as a
-    /// literal is never a subject in RDF).
+    /// Every distinct subject/object term — including literals and triple terms — is a node.
+    /// Such a term then becomes a sink that incoming edges point at (it never has out-edges,
+    /// as neither is ever a subject in RDF).
     All,
 }
 
@@ -77,6 +81,11 @@ impl NodeGraph {
     /// [`label_propagation`](crate::label_propagation) would otherwise return a
     /// host-dependent partition for the same graph; canonicalising the node order here pins a
     /// single answer. sq-lqty.
+    ///
+    /// Blank nodes are ordered by their label. Turtle's anonymous nodes (`[]`, collections)
+    /// get a new random label each time a document is parsed, so their order, and with it the
+    /// outcome of a tie-break between them, can differ between two loads of one document.
+    /// Give such nodes labels, or IRIs, when a run has to be repeated exactly.
     pub fn build_with(graph: &Graph, filter: NodeFilter) -> NodeGraph {
         // Map sparq-core dict id -> provisional (first-seen) node index. The final indices
         // are re-derived below in canonical term order, so this first pass only needs to
@@ -102,7 +111,7 @@ impl NodeGraph {
             // always a node, even when the object is excluded. This also preserves
             // data-only entities as isolated nodes in the topology projection.
             let si = intern(s, &mut index_of, &mut dict_ids);
-            if filter == NodeFilter::EntitiesOnly && is_literal(graph, o) {
+            if filter == NodeFilter::EntitiesOnly && !is_entity(graph, o) {
                 continue;
             }
             let oi = intern(o, &mut index_of, &mut dict_ids);
@@ -239,13 +248,14 @@ impl NodeGraph {
     }
 }
 
-/// `true` if dict id `o` resolves to a literal term in `graph`. Inline ids encode
-/// integer/date/etc. literals, so they are always literals; real ids resolve via the dict.
-fn is_literal(graph: &Graph, o: Id) -> bool {
-    if dict::is_inline(o) {
-        return true;
-    }
-    matches!(graph.dict().term(o), Term::Literal(_))
+/// `true` if dict id `o` resolves to an IRI or a blank node in `graph`. Inline ids encode
+/// integer/date/etc. literals, so they never do; real ids resolve via the dict.
+fn is_entity(graph: &Graph, o: Id) -> bool {
+    !dict::is_inline(o)
+        && matches!(
+            graph.dict().term(o),
+            Term::NamedNode(_) | Term::BlankNode(_)
+        )
 }
 
 /// Groups a `(key, value)` edge list (already sorted by `key`) into CSR

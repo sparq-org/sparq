@@ -1,7 +1,7 @@
 <!-- [OPUS-4.8] sq-k0km — sparq-nlq OFFLINE NL->SPARQL feed for the CI bench dashboard. -->
 # sparq-nlq offline NL→SPARQL feed
 
-A small, self-asserting per-commit runner that feeds the dashboard's **GenAI
+A small, self-asserting main-branch runner that feeds the dashboard's **GenAI
 family** card (`similarity · introspection · NL→SPARQL`) so it stops rendering
 "not yet reported". It mirrors the LUBM / SHACL / HDT / RSP / Solid template: a
 crate-example runner wrapped by a `run.sh` built around a **deterministic count
@@ -22,8 +22,8 @@ machines. The per-phase microsecond timings the example prints are
 **NON-CANONICAL** and are **NOT** harvested.
 
 What IS harvested and asserted are the deterministic counts: the synthetic triple
-count, the grounded-prompt **char length** (a token-budget proxy — smaller is a
-leaner prompt), the `ask` loop's result-row count, and its repair-round count.
+count, the grounded-prompt **byte length** (`prompt.len()`, reported as `nlq_prompt_chars`),
+the `ask` loop's result-row count, and its repair-round count.
 
 This is a `featured = false` trend/coverage row, not a head-to-head competitor
 card. **HONESTY:** this is the *offline* deterministic loop only — LIVE
@@ -36,7 +36,8 @@ The other GenAI suites — `sim-olympics-eval` (entity-similarity AUC/precision)
 and `introspect-olympics` (introspection build/output) — depend on the
 **gitignored** `bench/qlever-olympics/olympics.nt` (~1.78M triples), which is
 **not present in CI**. They are therefore **not** wired into this feed; their
-metrics are EC2/dataset-gathered. NL→SPARQL alone lights up the GenAI family row.
+metrics are EC2/dataset-gathered. The separate retrieval example adds allocation counts
+for all three capabilities without the Olympics data.
 
 ## The gate: offline-loop counts (deterministic)
 

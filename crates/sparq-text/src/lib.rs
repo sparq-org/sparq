@@ -4,6 +4,7 @@
 #![doc = include_str!("../README.md")]
 #![forbid(unsafe_code)] // sq-emay: crate has zero `unsafe`
 
+pub mod collections;
 pub mod complete;
 #[cfg(feature = "fuzzy")]
 pub mod fuzzy;
@@ -16,6 +17,7 @@ pub mod rewrite;
 pub mod snippet;
 pub mod tokenize;
 
+pub use collections::{merge_ranked, Collection, OtherWords, Ranked, WordCounts};
 pub use complete::{
     Candidate, CandidateKind, CompletionConfig, CompletionIndex, CompletionQuery,
     CompletionScores, MAX_COMPLETION_EDITS,

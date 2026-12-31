@@ -245,7 +245,16 @@ fn rewrap(original: &Query, ucq: &Ucq, body: GraphPattern) -> Query {
             dataset: None,
             pattern: GraphPattern::Distinct {
                 inner: Box::new(GraphPattern::Project {
-                    inner: Box::new(body),
+                    // An empty projection serialises as SELECT *. Keep witnesses
+                    // local to EXISTS so reparsing cannot expose them as columns.
+                    inner: Box::new(if ucq.distinguished.is_empty() {
+                        GraphPattern::Filter {
+                            expr: spargebra::algebra::Expression::Exists(Box::new(body)),
+                            inner: Box::new(GraphPattern::default()),
+                        }
+                    } else {
+                        body
+                    }),
                     variables: ucq.distinguished.clone(),
                 }),
             },

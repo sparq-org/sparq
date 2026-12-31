@@ -51,7 +51,8 @@
 //!   serialize and restore this exact RecordBatch projection;
 //!   `parquet_variables_from_bytes` reads only its variables from the stored schema,
 //!   while `parquet_row_count_from_bytes` reads only its total row count from metadata.
-//!   Parquet adds a container; it does not define a second RDF-term encoding.
+//!   Parquet adds a container; it does not define a second RDF-term encoding. A file without
+//!   columns has no rows, so `to_parquet_bytes` rejects the rows of a **zero-variable** result.
 //! * With the opt-in `ipc` feature, `to_ipc_bytes` / `from_ipc_bytes` do the same through
 //!   the Arrow IPC streaming format, including preservation of an empty result's schema;
 //!   `ipc_variables_from_bytes` reads that schema without decoding record batches.

@@ -175,7 +175,8 @@ pub struct Window<T = [Term; 3]> {
     /// Time window: inclusive start `t0 + k·step`. Count/session window:
     /// inclusive `ts` of the oldest content triple.
     pub start: u64,
-    /// Time window: EXCLUSIVE end `start + range`. Count/session window:
+    /// Time window: EXCLUSIVE end `start + range`, or `u64::MAX` if that is past every
+    /// timestamp (such a window closes only when flushed). Count/session window:
     /// INCLUSIVE `ts` of the newest content triple.
     pub end: u64,
     /// Content. Time/session windows: timestamp order (arrival order within
@@ -201,8 +202,9 @@ pub struct WindowedStream<T = [Term; 3]> {
     /// Holds everything from the oldest OPEN window's start upwards.
     buffer: BTreeMap<u64, Vec<T>>,
     /// Index `k` of the oldest window not yet closed; `None` until the first
-    /// accepted push fixes the starting window.
-    next_close: Option<u64>,
+    /// accepted push fixes the starting window. There is one after `u64::MAX`, which
+    /// never starts.
+    next_close: Option<u128>,
     /// Maximum timestamp seen (watermark = `max_ts − max_delay`).
     max_ts: u64,
     /// Too-late arrivals dropped (every covering window already closed).
@@ -221,6 +223,12 @@ pub struct WindowedStream<T = [Term; 3]> {
     session_seen_event: bool,
     /// Windows closed/reported but not yet taken.
     closed: Vec<Window<T>>,
+}
+
+/// Where time window `k` starts, unless that is past every timestamp.
+fn window_start(k: u128, step: u64, t0: u64) -> Option<u64> {
+    let k = u64::try_from(k).ok()?;
+    k.checked_mul(step)?.checked_add(t0)
 }
 
 impl WindowedStream<[Term; 3]> {
@@ -287,18 +295,13 @@ impl<T: Clone> WindowedStream<T> {
         }
 
         let watermark = self.max_ts.max(ts);
-        let joins_open_session = self
-            .buffer
-            .range(..=ts)
-            .next_back()
-            .is_some_and(|(&previous, _)| ts - previous < gap)
-            || self
-                .buffer
-                .range(ts..)
-                .next()
-                .is_some_and(|(&next, _)| next - ts < gap);
+        // This is never so for an event after the last one of the open session: that
+        // session would be over, too.
+        let is_over = ts.checked_add(gap).is_some_and(|deadline| deadline <= watermark);
+        let joins_open_session =
+            self.buffer.range(ts..).next().is_some_and(|(&next, _)| next - ts < gap);
 
-        if !joins_open_session && ts.saturating_add(gap) <= watermark {
+        if is_over && !joins_open_session {
             self.late_dropped += 1;
             return;
         }
@@ -322,7 +325,8 @@ impl<T: Clone> WindowedStream<T> {
                 last = ts;
             }
 
-            if !force && watermark < last.saturating_add(gap) {
+            // No watermark reaches a deadline that is no timestamp.
+            if !force && last.checked_add(gap).is_none_or(|deadline| watermark < deadline) {
                 break;
             }
 
@@ -342,6 +346,33 @@ impl<T: Clone> WindowedStream<T> {
     }
 
     fn push_time(&mut self, triple: T, ts: u64, range: u64, step: u64, max_delay: u64, t0: u64) {
+        let next_close = self.anchor(ts, range, step, max_delay, t0);
+        // Window k covers [t0 + k·step, t0 + k·step + range). The LAST window
+        // covering ts is k_max = (ts − t0) / step — valid only if ts actually
+        // falls inside it ((ts − t0) % step < range can fail when step > range:
+        // gap timestamps are covered by no window) and ts ≥ t0 at all (a
+        // pre-origin timestamp belongs to no window — like a gap arrival, it
+        // only advances the watermark).
+        if ts >= t0 {
+            let rel = ts - t0;
+            let k_max = rel / step;
+            if rel - k_max * step < range {
+                if u128::from(k_max) < next_close {
+                    // Every window covering ts already closed: too late.
+                    self.late_dropped += 1;
+                    return;
+                }
+                self.buffer.entry(ts).or_default().push(triple);
+            }
+        }
+        // A gap triple (step > range) enters no window, but it is still
+        // evidence of event time passing: it advances the watermark and can
+        // close (and empty-report) earlier windows, exactly like any arrival.
+        self.move_time(ts, range, step, max_delay, t0);
+    }
+
+    /// Returns the oldest window that is not closed.
+    fn anchor(&mut self, ts: u64, range: u64, step: u64, max_delay: u64, t0: u64) -> u128 {
         // The FIRST arrival fixes the starting window: the oldest window its
         // WATERMARK (ts − max_delay) still holds open, i.e. the first k with
         // t0 + k·step + range > ts − max_delay. Anchoring on the watermark
@@ -353,40 +384,21 @@ impl<T: Clone> WindowedStream<T> {
         // (step > range, see below) anchor too: they advance event time, so
         // the windows their watermark holds open must be tracked — and
         // eventually emitted empty — not silently skipped (roborev 1693).
-        if self.next_close.is_none() {
+        *self.next_close.get_or_insert_with(|| {
             let wm = ts.saturating_sub(max_delay).saturating_sub(t0);
-            let k_min = if wm >= range { (wm - range) / step + 1 } else { 0 };
-            self.next_close = Some(k_min);
-        }
-        // Window k covers [t0 + k·step, t0 + k·step + range). The LAST window
-        // covering ts is k_max = (ts − t0) / step — valid only if ts actually
-        // falls inside it ((ts − t0) % step < range can fail when step > range:
-        // gap timestamps are covered by no window) and ts ≥ t0 at all (a
-        // pre-origin timestamp belongs to no window — like a gap arrival, it
-        // only advances the watermark).
-        if ts >= t0 {
-            let rel = ts - t0;
-            let k_max = rel / step;
-            if rel - k_max * step < range {
-                if k_max < self.next_close.expect("anchored above") {
-                    // Every window covering ts already closed: too late.
-                    self.late_dropped += 1;
-                    return;
-                }
-                self.buffer.entry(ts).or_default().push(triple);
-            }
-        }
-        // A gap triple (step > range) enters no window, but it is still
-        // evidence of event time passing: it advances the watermark and can
-        // close (and empty-report) earlier windows, exactly like any arrival.
-        if ts > self.max_ts {
-            self.max_ts = ts;
-        }
-        // Close every window whose end the watermark has reached.
+            wm.checked_sub(range)
+                .map_or(0, |past| u128::from(past / step) + 1)
+        })
+    }
+
+    /// Closes every window whose end the watermark has reached.
+    fn move_time(&mut self, ts: u64, range: u64, step: u64, max_delay: u64, t0: u64) {
+        self.max_ts = self.max_ts.max(ts);
         let watermark = self.max_ts.saturating_sub(max_delay);
         while let Some(k) = self.next_close {
-            let start = t0 + k * step;
-            if watermark < start + range {
+            // No watermark reaches an end that is no timestamp.
+            let end = window_start(k, step, t0).and_then(|start| start.checked_add(range));
+            if end.is_none_or(|end| watermark < end) {
                 break;
             }
             self.close_time_window(k, range, step, t0);
@@ -410,9 +422,7 @@ impl<T: Clone> WindowedStream<T> {
     pub fn advance(&mut self, ts: u64) {
         #[cfg(feature = "session_windows")]
         if let WindowSpec::Session { gap } = self.spec {
-            if ts > self.max_ts {
-                self.max_ts = ts;
-            }
+            self.max_ts = self.max_ts.max(ts);
             self.close_ready_sessions(gap, self.max_ts, false);
             return;
         }
@@ -420,32 +430,20 @@ impl<T: Clone> WindowedStream<T> {
         let WindowSpec::Time { range, step, max_delay, t0 } = self.spec else {
             return; // count windows have no time axis / watermark
         };
-        if self.next_close.is_none() {
-            let wm = ts.saturating_sub(max_delay).saturating_sub(t0);
-            let k_min = if wm >= range { (wm - range) / step + 1 } else { 0 };
-            self.next_close = Some(k_min);
-        }
-        if ts > self.max_ts {
-            self.max_ts = ts;
-        }
-        let watermark = self.max_ts.saturating_sub(max_delay);
-        while let Some(k) = self.next_close {
-            let start = t0 + k * step;
-            if watermark < start + range {
-                break;
-            }
-            self.close_time_window(k, range, step, t0);
-        }
+        self.anchor(ts, range, step, max_delay, t0);
+        self.move_time(ts, range, step, max_delay, t0);
     }
 
     /// Freezes window `k`'s content, queues it, slides to `k + 1` and evicts
     /// everything older than the new oldest open window.
-    fn close_time_window(&mut self, k: u64, range: u64, step: u64, t0: u64) {
-        let start = t0 + k * step;
-        let end = start + range;
+    fn close_time_window(&mut self, k: u128, range: u64, step: u64, t0: u64) {
+        // A window is only closed when its start has been reached.
+        let start = window_start(k, step, t0).expect("a start that has been reached");
+        let end = start.saturating_add(range);
         let triples = self
             .buffer
-            .range(start..end)
+            .range(start..)
+            .take_while(|(&ts, _)| ts - start < range)
             .flat_map(|(&ts, ts_triples)| {
                 ts_triples.iter().map(move |t| Timestamped { triple: t.clone(), ts })
             })
@@ -453,7 +451,10 @@ impl<T: Clone> WindowedStream<T> {
         self.closed.push(Window { start, end, triples });
         self.next_close = Some(k + 1);
         // Evict: nothing below the next window's start can be read again.
-        self.buffer = self.buffer.split_off(&(t0 + (k + 1) * step));
+        self.buffer = match window_start(k + 1, step, t0) {
+            Some(next) => self.buffer.split_off(&next),
+            None => BTreeMap::new(),
+        };
     }
 
     fn push_count(&mut self, triple: T, ts: u64, rows: usize, slide: usize) {
@@ -489,7 +490,7 @@ impl<T: Clone> WindowedStream<T> {
 
         if let WindowSpec::Time { range, step, t0, .. } = self.spec {
             while let Some(k) = self.next_close {
-                if t0 + k * step > self.max_ts {
+                if window_start(k, step, t0).is_none_or(|start| start > self.max_ts) {
                     break; // window starts after every triple we ever saw
                 }
                 self.close_time_window(k, range, step, t0);

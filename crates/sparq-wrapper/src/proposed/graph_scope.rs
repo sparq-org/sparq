@@ -8,6 +8,7 @@
 
 // sq-1rg2q.6: explicit read projection with a single write target.
 
+use crate::check_subject;
 use oxrdf::{NamedNode, Term};
 use sparq_core::Graph;
 use std::cell::RefCell;
@@ -197,9 +198,11 @@ impl<'graph> GraphScope<'graph> {
         predicate: NamedNode,
         object: Term,
     ) -> Result<(), GraphScopeError> {
-        if subject.is_literal() {
-            return Err(GraphScopeError::LiteralSubject);
-        }
+        check_subject(
+            &subject,
+            GraphScopeError::LiteralSubject,
+            GraphScopeError::TripleSubject,
+        )?;
         if !is_graph_name(&self.write_graph) {
             return Err(GraphScopeError::InvalidGraphName(self.write_graph.clone()));
         }
@@ -364,6 +367,8 @@ impl ExactSizeIterator for Values<'_, '_> {}
 pub enum GraphScopeError {
     /// RDF literals cannot occupy the subject position.
     LiteralSubject,
+    /// RDF 1.2 triple terms cannot occupy the subject position.
+    TripleSubject,
     /// A named graph can only be named by an IRI or a blank node.
     InvalidGraphName(Term),
     /// The backing named graph rejected the mutation.
@@ -374,6 +379,7 @@ impl fmt::Display for GraphScopeError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::LiteralSubject => f.write_str("RDF literals cannot be triple subjects"),
+            Self::TripleSubject => f.write_str("RDF triple terms cannot be triple subjects"),
             Self::InvalidGraphName(name) => write!(f, "{name} cannot name a graph"),
             Self::Graph(message) => write!(f, "graph mutation failed: {message}"),
         }

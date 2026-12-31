@@ -52,6 +52,7 @@
 use oxrdf::{BlankNode, NamedOrBlankNode, Term, Triple};
 use sparq_core::Graph;
 use sparq_jsonld::json::write_string as json_str;
+use sparq_jsonld::sort::sort_by;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt::Write as _;
 
@@ -70,7 +71,8 @@ pub type Prefixes = BTreeMap<String, String>;
 /// convenience wrappers use these). Covers the namespaces that dominate real data
 /// so the common case compacts without the caller declaring anything.
 pub fn default_prefixes() -> Prefixes {
-    [
+    let mut prefixes = Prefixes::new();
+    for (prefix, namespace) in [
         ("rdf", "http://www.w3.org/1999/02/22-rdf-syntax-ns#"),
         ("rdfs", "http://www.w3.org/2000/01/rdf-schema#"),
         ("xsd", "http://www.w3.org/2001/XMLSchema#"),
@@ -80,10 +82,10 @@ pub fn default_prefixes() -> Prefixes {
         ("dc", "http://purl.org/dc/terms/"),
         ("skos", "http://www.w3.org/2004/02/skos/core#"),
         ("sh", "http://www.w3.org/ns/shacl#"),
-    ]
-    .into_iter()
-    .map(|(k, v)| (k.to_string(), v.to_string()))
-    .collect()
+    ] {
+        prefixes.insert(prefix.to_string(), namespace.to_string());
+    }
+    prefixes
 }
 
 /// (sq-l5kr) Builds a [`Prefixes`] map from a caller-supplied list of
@@ -108,10 +110,11 @@ where
     P: Into<String>,
     N: Into<String>,
 {
-    pairs
-        .into_iter()
-        .map(|(p, n)| (p.into(), n.into()))
-        .collect()
+    let mut prefixes = Prefixes::new();
+    for (prefix, namespace) in pairs {
+        prefixes.insert(prefix.into(), namespace.into());
+    }
+    prefixes
 }
 
 // ---------------------------------------------------------------------------
@@ -202,6 +205,15 @@ fn is_simple_pn_local(s: &str) -> bool {
 // Term rendering (Turtle / TriG flavour — prefix-aware).
 // ---------------------------------------------------------------------------
 
+// A nonempty PN_PREFIX follows the blank label grammar with a stricter first
+// character and no colons. The empty label names the default namespace.
+fn turtle_prefix(label: &str) -> bool {
+    label.is_empty()
+        || (!label.starts_with(|c: char| c == '_' || c.is_ascii_digit())
+            && !label.contains(':')
+            && oxrdf::BlankNodeRef::new(label).is_ok())
+}
+
 /// Renders an IRI as a prefixed name if a registered prefix is a proper, splittable
 /// match (longest namespace wins for determinism); otherwise as a full escaped IRIREF.
 /// `rdf:type` in predicate position is handled by the caller (`a`), not here.
@@ -216,7 +228,7 @@ fn write_iri(iri: &str, prefixes: &Prefixes, out: &mut String) {
     let mut best: Option<(&str, &str, usize)> = None;
     for (pfx, ns) in prefixes {
         if let Some(local) = iri.strip_prefix(ns.as_str()) {
-            if is_simple_pn_local(local) {
+            if is_simple_pn_local(local) && turtle_prefix(pfx) {
                 match best {
                     Some((_, _, best_ns_len)) if best_ns_len >= ns.len() => {}
                     _ => best = Some((pfx.as_str(), local, ns.len())),
@@ -245,9 +257,10 @@ struct PrefixTable<'a> {
 
 impl<'a> PrefixTable<'a> {
     fn new(prefixes: &'a Prefixes) -> Self {
+        let prefixes: Vec<_> = prefixes.iter().filter(|(p, _)| turtle_prefix(p)).collect();
         let mut entries: Vec<(&str, &str)> =
             prefixes.iter().map(|(p, n)| (p.as_str(), n.as_str())).collect();
-        entries.sort_by_key(|e| std::cmp::Reverse(e.1.len()));
+        sort_by(&mut entries, |a, b| b.1.len().cmp(&a.1.len()));
         PrefixTable { entries }
     }
 
@@ -304,7 +317,7 @@ impl<'a> PrefixTable<'a> {
             .filter(|(_, u)| **u)
             .map(|(e, _)| *e)
             .collect();
-        labels.sort_unstable_by(|a, b| a.0.cmp(b.0));
+        sort_by(&mut labels, |a, b| a.0.cmp(b.0));
         labels
     }
 
@@ -1097,7 +1110,7 @@ fn turtle_row_order(rows: Vec<[sparq_core::dict::Id; 3]>) -> Vec<[sparq_core::di
         return rows;
     }
     let mut idx: Vec<usize> = (0..rows.len()).collect();
-    idx.sort_by_key(|&i| keys[i]); // stable: objects keep input order
+    sort_by(&mut idx, |&a, &b| keys[a].cmp(&keys[b])); // stable: objects keep input order
     idx.into_iter().map(|i| rows[i]).collect()
 }
 
@@ -1982,7 +1995,7 @@ fn compact_iri(iri: &str, prefixes: &Prefixes) -> Option<String> {
         if let Some(local) = iri.strip_prefix(ns.as_str()) {
             if is_simple_pn_local(local) && !local.is_empty() {
                 match best {
-                    Some((_, bns)) if bns.len() >= ns.len() => {}
+                    Some((_, best_local)) if best_local.len() <= local.len() => {}
                     _ => best = Some((pfx.as_str(), local)),
                 }
             }
@@ -2246,11 +2259,12 @@ pub fn write_jsonld(graphs: &[NamedGraph<'_>], form: JsonLdForm, prefixes: &Pref
     let shared = shared_blank_nodes(graphs);
     let mut out = String::new();
 
-    let default_triples: &[Triple] = graphs
-        .iter()
-        .find(|(n, _)| n.is_none())
-        .map(|(_, ts)| *ts)
-        .unwrap_or(&[]);
+    // Group each subject once even when the default graph spans several slices.
+    let mut defaults = graphs.iter().filter(|(n, _)| n.is_none()).map(|(_, ts)| *ts);
+    let mut default_triples = std::borrow::Cow::Borrowed(defaults.next().unwrap_or(&[]));
+    for more in defaults {
+        default_triples.to_mut().extend_from_slice(more);
+    }
     let named: Vec<&NamedGraph<'_>> = graphs.iter().filter(|(n, _)| n.is_some()).collect();
 
     // A bare array is only valid for the *expanded* form when there are no named graphs.
@@ -2262,7 +2276,7 @@ pub fn write_jsonld(graphs: &[NamedGraph<'_>], form: JsonLdForm, prefixes: &Pref
 
     if !needs_graph_object {
         out.push('[');
-        write_nodes(default_triples, pfx, &shared, &mut out);
+        write_nodes(&default_triples, pfx, &shared, &mut out);
         out.push(']');
         return out;
     }
@@ -2277,7 +2291,7 @@ pub fn write_jsonld(graphs: &[NamedGraph<'_>], form: JsonLdForm, prefixes: &Pref
     }
     out.push_str("\"@graph\":[");
     let start = out.len();
-    write_nodes(default_triples, pfx, &shared, &mut out);
+    write_nodes(&default_triples, pfx, &shared, &mut out);
     let mut wrote = out.len() > start;
     for (name, ts) in named {
         let g = name.as_ref().expect("named graph has a name");
@@ -5843,6 +5857,7 @@ ex:bob
     fn escape_iri_escapes_special_chars() {
         let mut out = String::new();
         escape_iri("http://ex/has>bracket", &mut out);
+        assert_eq!(out, "<http://ex/has\\u003Ebracket>");
         assert!(
             out.contains("\\u003E"),
             "closing angle bracket escaped: {}",
@@ -5856,6 +5871,7 @@ ex:bob
         // A C0 control character (U+0001) hits the same match arm.
         out.clear();
         escape_iri("http://ex/ctrl\u{01}", &mut out);
+        assert_eq!(out, "<http://ex/ctrl\\u0001>");
         assert!(out.contains("\\u0001"), "control char escaped: {}", out);
     }
 

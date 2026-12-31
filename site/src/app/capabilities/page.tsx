@@ -24,7 +24,7 @@ import { CapabilityLane } from "@/components/capabilities/capability-lane";
 export const metadata: Metadata = {
   title: "Capabilities",
   description:
-    "Every sparq capability in one bold, scannable showcase — grouped into five themes. Open a live deep page, expand a demo in place, or open a flagship end-to-end. Each surface runs the real engine and is honestly tier-labelled by how it runs.",
+    "Every sparq capability in one bold, scannable showcase — grouped into five themes. Open a live deep page, expand a demo in place, or open a flagship end-to-end. Tier labels distinguish live demos, simulations, native crates and walkthroughs.",
 };
 
 export default function CapabilitiesPage() {

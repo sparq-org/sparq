@@ -38,39 +38,48 @@ internal representation.
 - **sparq** reports it directly: `examples/reason_el_real_bench` runs `classify_graph`
   (which materialises the *complete* closure as `rdfs:subClassOf` triples) and counts the
   distinct named-endpoint `subClassOf` pairs.
-- **ELK** emits an inferred **direct** taxonomy; the harness transitively closes ELK's
-  named `subClassOf` edges in the count step so both engines are compared on the *same*
-  closure notion.
+- **ELK** emits an inferred **direct** taxonomy; `scripts/bench/el_ontology.py` closes it
+  transitively so both engines are compared on the *same* closure notion.
 
-**ORACLE-BEFORE-TIMING (the sq-hmd7l.8 invariant).** For every ontology both counts are
-recorded and cross-checked **before** any timing row is emitted; a timing row is emitted
-only when a count is present. **Neither engine is ground truth** — a disagreement is
-recorded as `counts_agree=false` and investigated, **never adjusted** to match. A missing
-count (engine error/absent) records `counts_agree=n/a`, and the timing carries no agreement
-flag. This is enforced structurally in `scripts/bench/reason-el-same-box.sh` (§3) and in the
-envelope's `oracle_before_timing` block.
+**ORACLE-BEFORE-TIMING (the sq-hmd7l.8 invariant).** For every ontology the pairs of both
+engines are compared one by one **before** any timing row is emitted: equal counts can hide two
+different sets. A timing row is emitted only when a count is present. **Neither engine is ground
+truth** — a disagreement is recorded as `pairs_agree=false` and investigated, **never adjusted**
+to match. A missing result (engine error/absent) records `pairs_agree=n/a`, and the timing
+carries no agreement flag. This is enforced structurally in
+`scripts/bench/reason-el-same-box.sh` (§3) and in the envelope's `oracle_before_timing` block.
 
 ---
 
 ## 2. Corpora
 
 Real ontologies are **gather-only** (fetched to `/tmp`, NOT committed — large corpora +
-engines stay out of git per AGENTS.md). Both are freely licensed so the numbers are
-publishable:
+engines stay out of git per AGENTS.md). Three come from the repository of the **Gene Ontology**
+(CC-BY 4.0) at one pinned commit (`GO_COMMIT`), as OBO files:
 
-- **Gene Ontology** (`go-basic.owl`, CC-BY 4.0) — the canonical large biomedical EL
-  ontology. `GO_OWL_URL` overridable; the release SHA-256 is recorded into each envelope at
-  gather time (`ontology_sha256`).
-- **OpenGALEN** (OpenGALEN 8, GALEN open-source licence) — a large clinical-terminology EL
-  ontology with deep part-of role structure.
+- `go` — the Gene Ontology itself, the canonical large biomedical EL ontology.
+- `chebi` — the part of **ChEBI** that it imports.
+- `go-imports` — the Gene Ontology with all its imports: also Uberon, the Cell Ontology and the
+  Relation Ontology. This is the one that needs role chains, domains and ranges.
+
+`el_ontology.py` reads the OBO files once and writes the same axioms as N-Triples for sparq and
+as OWL functional syntax for ELK, whose command line reads nothing else. It keeps the class and
+property axioms that OWL 2 EL has and prints how many others it left out.
+
+- **OpenGALEN** (OpenGALEN 8, GALEN open-source licence) is optional (`opengalen`). It is an
+  RDF/XML file, converted with Apache Jena `riot`, so the ELK command line can't read it and only
+  sparq runs.
 - **SNOMED CT is LICENSE-GATED — skipped** (free subsets only, if any).
 - **ORE 2014/2015 EL track** — a stretch goal, not implemented here.
 
-Each OWL is converted to N-Triples offline via Apache Jena `riot` at gather time
-(`Classifier::classify` / `classify_graph` consume RDF triples). The sparq leg is built
-`--features rbox` so real part-of role chains (GO's `part_of` transitivity, SNOMED-style
-right-identity) are classified faithfully; the metric is unchanged in feature-OFF, `rbox`
-only *adds* the edges the ontology's role axioms entail.
+The sparq leg is built `--features rbox` so real part-of role chains (GO's `part_of`
+transitivity, SNOMED-style right-identity) are classified faithfully; `rbox` only *adds* the
+edges the ontology's role axioms entail.
+
+**Result (2026-12-30).** All three agree pair by pair. The first run of `go-imports` did not:
+sparq lacked the subsumptions that follow from a property's domain or range and from the second
+and later chain of one property (#3228). Those axioms are now applied, or counted in
+`skipped_axioms`.
 
 ---
 
@@ -83,9 +92,9 @@ envelope JSON per ontology.
   `examples/reason_el_real_bench --smoke` on the small **vendored** fixture
   `crates/sparq-reason-el/examples/data/el_smoke.ttl`, asserting its pinned subsumption
   count. No network, no JVM, no downloads. This is the CI-runnable gate.
-- **Full mode** — for each ontology: download OWL → `riot` OWL→NT → sparq classify (count +
-  time) and ELK classify (taxonomy → transitively-closed count + time) → record both counts
-  + agreement → emit envelope. ELK/Jena/OWL are gather-only `/tmp` deps. An engine failure
+- **Full mode** — for each ontology: fetch → convert → sparq classify (pairs + time) and ELK
+  classify (taxonomy + time) → compare pair by pair → emit envelope. The ELK archive and the
+  ontologies are gather-only `/tmp` deps. An engine failure
   or timeout degrades to an honest ERROR row, never a fabricated number.
 
 ### 3.1 The vendored acceptance fixture
@@ -116,9 +125,8 @@ number is pinned or asserted anywhere in this bead — only the dimensionless su
 
 ## 5. Follow-ups
 
-- Canonical quiet-box gather (GO + OpenGALEN, both engines) → publish the first
-  sparq-vs-ELK subsumption-count agreement + timing envelope.
+- Canonical quiet-box gather (both engines) → publish the first sparq-vs-ELK timing envelope.
 - ORE 2014/2015 EL-track corpus columns (stretch).
-- If a real ontology's sparq/ELK counts **disagree**, investigate the cause (fragment
+- If a real ontology's sparq/ELK pairs **disagree**, investigate the cause (fragment
   coverage: a construct sparq's extractor skips — `skipped_axioms > 0` is the honest signal —
-  vs an ELK-specific normalisation) and file a bead; never adjust either count to match.
+  vs an ELK-specific normalisation) and file a bead; never adjust either side to match.

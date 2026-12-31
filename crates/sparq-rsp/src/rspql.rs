@@ -11,7 +11,9 @@
 //! # The supported subset
 //!
 //! ```text
+//! PREFIX ... BASE ...
 //! REGISTER [RSTREAM|ISTREAM|DSTREAM] <output-stream-iri> AS
+//! PREFIX ... BASE ...
 //! SELECT ...                       -- any spargebra-parseable SELECT projection
 //! FROM NAMED WINDOW <w1> ON <s1> [RANGE <dur> STEP <dur> [T0 <dur>] [MAXDELAY <dur>]]
 //! FROM NAMED WINDOW <w2> ON <s2> [TUMBLING RANGE <dur> [T0 <dur>] [MAXDELAY <dur>]]
@@ -69,72 +71,21 @@
 //!   — RSP-QL permits a window variable ranging over declared windows; we
 //!   require a concrete window IRI (the common case). A `WINDOW ?w` is rejected
 //!   with a clear error. (The window/stream IRIs may be written as `<…>` IRIs OR
-//!   as prefixed names — `ex:w1`, `:w1` — resolved against the body's `PREFIX` /
-//!   `BASE` declarations, so the compact W3C-example forms parse.)
+//!   as prefixed names — `ex:w1`, `:w1` — resolved as in SPARQL against the `PREFIX` /
+//!   `BASE` declarations, which may stand before `REGISTER` or at the start of the
+//!   body.)
+//! * **Windows that never move**: a `RANGE` or `STEP` of 0, and durations with more seconds
+//!   than there are timestamps, are errors.
 //! * **Stream-graph `GRAPH`** vs **`WINDOW`**: a literal `GRAPH` clause in the
 //!   `WHERE` is passed through to spargebra unchanged (it is ordinary SPARQL).
 //!   Only `WINDOW` is RSP-QL.
 
-use std::collections::HashMap;
-
 use oxrdf::NamedNode;
+use spargebra::term::NamedNodePattern;
+use spargebra::{Query, SparqlParser};
 
 use crate::query::R2S;
 use crate::window::WindowSpec;
-
-/// The `PREFIX p: <iri>` / `BASE <iri>` declarations harvested from the query
-/// body, used to resolve prefixed names (`ex:w1`) and the empty prefix (`:w1`)
-/// in the RSP-QL extension clauses (`FROM NAMED WINDOW`, `REGISTER`). spargebra
-/// resolves them for the embedded SPARQL itself; we mirror them here so the
-/// window/stream IRIs accept the same compact forms.
-#[derive(Debug, Default)]
-struct Prefixes {
-    map: HashMap<String, String>,
-    base: Option<String>,
-}
-
-impl Prefixes {
-    /// Harvests every `PREFIX <pname>: <iri>` and `BASE <iri>` declaration from
-    /// the query text (case-insensitive keywords). Later declarations win, as in
-    /// SPARQL.
-    fn harvest(text: &str) -> Prefixes {
-        let mut p = Prefixes::default();
-        let mut rest = text;
-        while !rest.is_empty() {
-            rest = rest.trim_start();
-            if let Some(after) = keyword_prefix(rest, "PREFIX") {
-                let after = after.trim_start();
-                // `pname:` up to the colon (may be empty for the default prefix).
-                if let Some(colon) = after.find(':') {
-                    let pname = after[..colon].trim().to_owned();
-                    if let Some((iri, tail)) = take_plain_iri(after[colon + 1..].trim_start()) {
-                        p.map.insert(pname, iri);
-                        rest = tail;
-                        continue;
-                    }
-                }
-            } else if let Some(after) = keyword_prefix(rest, "BASE") {
-                if let Some((iri, tail)) = take_plain_iri(after.trim_start()) {
-                    p.base = Some(iri);
-                    rest = tail;
-                    continue;
-                }
-            }
-            // Advance one char and keep scanning for the next declaration.
-            match rest.chars().next() {
-                Some(c) => rest = &rest[c.len_utf8()..],
-                None => break,
-            }
-        }
-        p
-    }
-
-    /// Resolves `prefix:local` against the harvested prefixes. `None` if the
-    /// prefix is undeclared.
-    fn resolve(&self, prefix: &str, local: &str) -> Option<String> {
-        self.map.get(prefix).map(|ns| format!("{ns}{local}"))
-    }
-}
 
 /// One parsed RSP-QL window declaration: its IRI, the stream it reads, and the
 /// [`WindowSpec`] (S2R operator) it applies.
@@ -180,11 +131,17 @@ impl RspqlQuery {
     /// Rejects malformed headers, missing or duplicate window declarations, unsupported
     /// window operators and window variables. Does not validate the embedded SPARQL.
     pub fn parse(text: &str) -> Result<RspqlQuery, String> {
-        // Harvest PREFIX/BASE up front so the RSP-QL clauses can use the same
-        // compact IRI forms (`ex:w1`, `:w1`) the embedded SPARQL does.
-        let prefixes = Prefixes::harvest(text);
-        let (output_stream, r2s, after_register) = parse_register(text, &prefixes)?;
-        let (windows, body) = parse_window_decls(after_register, &prefixes)?;
+        let text = without_comments(text);
+        // Prefixes may be declared before REGISTER and after it.
+        let (prologue, rest) = split_prologue(&text);
+        let (output, r2s, rest) = parse_register(rest)?;
+        let (more, body) = split_prologue(rest);
+        let prologue = format!("{prologue}{more}");
+        let output_stream = match output {
+            Some(name) => Some(resolve(name, &prologue).ok_or(NO_OUTPUT_STREAM)?),
+            None => None,
+        };
+        let (windows, body) = parse_window_decls(body, &prologue)?;
         if windows.is_empty() {
             return Err("RSP-QL query declares no FROM NAMED WINDOW".into());
         }
@@ -198,7 +155,7 @@ impl RspqlQuery {
                 ));
             }
         }
-        let sparql = rewrite_window_to_graph(&body)?;
+        let sparql = prologue + &rewrite_window_to_graph(&body)?;
         Ok(RspqlQuery {
             output_stream,
             r2s,
@@ -208,24 +165,21 @@ impl RspqlQuery {
     }
 }
 
-/// Parses the optional `REGISTER [R2S] <out> AS` header, returning the output
-/// stream, the R2S operator, and the remaining text (the SPARQL body, possibly
-/// still carrying `FROM NAMED WINDOW` clauses). A query with no `REGISTER`
-/// header is accepted (the whole text is the body) with the defaults.
-fn parse_register<'a>(
-    text: &'a str,
-    prefixes: &Prefixes,
-) -> Result<(Option<NamedNode>, R2S, &'a str), String> {
-    let trimmed = text.trim_start();
-    let mut rest = match keyword_prefix(trimmed, "REGISTER") {
-        Some(r) => r,
-        // No REGISTER header: a bare RSP-QL body (the FROM NAMED WINDOW form).
-        None => return Ok((None, R2S::RStream, trimmed)),
+const NO_OUTPUT_STREAM: &str =
+    "REGISTER must name an output stream IRI: `REGISTER [R2S] <iri> AS …`";
+
+/// Parses the optional `REGISTER [R2S] <out> AS` header, returning the name of the output
+/// stream as it is written, the R2S operator, and the remaining text (the SPARQL body,
+/// possibly still carrying `FROM NAMED WINDOW` clauses). A query with no `REGISTER`
+/// header is accepted (the whole text is the body).
+fn parse_register(text: &str) -> Result<(Option<&str>, R2S, &str), String> {
+    let mut r2s = R2S::RStream;
+    let Some(rest) = keyword_prefix(text.trim_start(), "REGISTER") else {
+        return Ok((None, r2s, text));
     };
-    rest = rest.trim_start();
+    let mut rest = rest.trim_start();
     // Optional R2S operator. The W3C-community grammar writes `REGISTER STREAM`
     // (the default RSTREAM); we also accept `REGISTER RSTREAM/ISTREAM/DSTREAM`.
-    let mut r2s = R2S::RStream;
     for (kw, op) in [
         ("STREAM", R2S::RStream),
         ("RSTREAM", R2S::RStream),
@@ -238,22 +192,17 @@ fn parse_register<'a>(
             break;
         }
     }
-    // The output-stream IRI.
-    let (iri, after_iri) = take_iri(rest, prefixes)
-        .ok_or("REGISTER must name an output stream IRI: `REGISTER [R2S] <iri> AS …`")?;
-    rest = after_iri.trim_start();
-    rest = keyword_prefix(rest, "AS").ok_or("expected `AS` after the REGISTER output stream")?;
-    Ok((Some(iri), r2s, rest))
+    let (name, rest) = take_name(rest).ok_or(NO_OUTPUT_STREAM)?;
+    let rest = keyword_prefix(rest.trim_start(), "AS")
+        .ok_or("expected `AS` after the REGISTER output stream")?;
+    Ok((Some(name), r2s, rest))
 }
 
 /// Splits the SELECT/ASK/CONSTRUCT-prefixed body into the `FROM NAMED WINDOW`
 /// declarations and the residual SPARQL (header + WHERE) with those clauses
 /// removed. Window declarations may appear in their SPARQL-standard position
 /// (between the projection and the `WHERE`).
-fn parse_window_decls(
-    body: &str,
-    prefixes: &Prefixes,
-) -> Result<(Vec<WindowDecl>, String), String> {
+fn parse_window_decls(body: &str, prologue: &str) -> Result<(Vec<WindowDecl>, String), String> {
     let mut windows = Vec::new();
     let mut out = String::with_capacity(body.len());
     let mut rest = body;
@@ -271,7 +220,7 @@ fn parse_window_decls(
                         // Emit everything up to the FROM, then consume the clause.
                         out.push_str(&rest[..idx]);
                         out.push(' ');
-                        let (decl, after_decl) = parse_one_window_decl(window_clause, prefixes)?;
+                        let (decl, after_decl) = parse_one_window_decl(window_clause, prologue)?;
                         windows.push(decl);
                         rest = after_decl;
                     }
@@ -297,10 +246,10 @@ fn parse_window_decls(
 /// window/stream IRIs may be `<…>` IRIs or prefixed names (`ex:w1`, `:w1`).
 fn parse_one_window_decl<'a>(
     clause: &'a str,
-    prefixes: &Prefixes,
+    prologue: &str,
 ) -> Result<(WindowDecl, &'a str), String> {
     let clause = clause.trim_start();
-    if clause.starts_with('?') || clause.starts_with('$') {
+    if clause.starts_with(['?', '$']) {
         return Err(
             "window VARIABLES (FROM NAMED WINDOW ?w …) are not supported; \
                     name a concrete window IRI"
@@ -308,10 +257,10 @@ fn parse_one_window_decl<'a>(
         );
     }
     let (window, rest) =
-        take_iri(clause, prefixes).ok_or("FROM NAMED WINDOW must be followed by a window IRI")?;
+        take_iri(clause, prologue).ok_or("FROM NAMED WINDOW must be followed by a window IRI")?;
     let rest = keyword_prefix(rest.trim_start(), "ON")
         .ok_or("expected `ON <stream>` after the window IRI")?;
-    let (stream, rest) = take_iri(rest.trim_start(), prefixes)
+    let (stream, rest) = take_iri(rest.trim_start(), prologue)
         .ok_or("FROM NAMED WINDOW <w> ON must be followed by a stream IRI")?;
     let (spec, rest) = parse_window_spec(rest.trim_start())?;
     Ok((
@@ -406,7 +355,7 @@ fn parse_window_spec(text: &str) -> Result<(WindowSpec, &str), String> {
         "window declaration needs a `[RANGE <dur> [STEP <dur>]]`, \
          `[TUMBLING RANGE <dur>]`, or `[SLIDING RANGE <dur> STEP <dur>]` operator",
     )?;
-    let (range, rest) = take_duration(rest.trim_start())?;
+    let (range, rest) = take_step(rest, "RANGE")?;
     let rest_ws = rest.trim_start();
     let (spec, rest) = if let Some(after_step) = keyword_prefix(rest_ws, "STEP") {
         // TUMBLING with an explicit STEP is contradictory: tumbling
@@ -418,7 +367,7 @@ fn parse_window_spec(text: &str) -> Result<(WindowSpec, &str), String> {
                  use SLIDING RANGE <dur> STEP <dur> for an explicit step"
                 .into());
         }
-        let (step, rest) = take_duration(after_step.trim_start())?;
+        let (step, rest) = take_step(after_step, "STEP")?;
         (WindowSpec::time(range, step), rest)
     } else if explicit_sliding {
         // SLIDING without STEP is a user error — STEP defines the slide interval.
@@ -489,195 +438,198 @@ fn parse_window_origin_clauses(
     Ok((spec, rest))
 }
 
-/// Rewrites every `WINDOW <iri>` token in the SPARQL body to `GRAPH <iri>` so
-/// spargebra parses the per-window pattern as a named-graph pattern. Operates on
-/// whitespace-delimited tokens outside IRIs/strings; a `WINDOW ?var` is
-/// rejected (window variables are out of scope).
+/// Rewrites every `WINDOW <iri>` in the SPARQL body to `GRAPH <iri>` so spargebra parses the
+/// per-window pattern as a named-graph pattern. A `WINDOW ?var` is rejected (window
+/// variables are out of scope).
 fn rewrite_window_to_graph(body: &str) -> Result<String, String> {
     let mut out = String::with_capacity(body.len());
-    let bytes = body.as_bytes();
-    let mut i = 0;
-    while i < bytes.len() {
-        let b = bytes[i];
-        // Copy IRIs (<…>) and quoted strings verbatim — a `WINDOW` substring
-        // inside one is data, not a keyword.
-        if b == b'<' {
-            let end = body[i..]
-                .find('>')
-                .map(|j| i + j + 1)
-                .unwrap_or(bytes.len());
-            out.push_str(&body[i..end]);
-            i = end;
-            continue;
-        }
-        if b == b'"' || b == b'\'' {
-            let end = scan_string(body, i, b as char);
-            out.push_str(&body[i..end]);
-            i = end;
-            continue;
-        }
-        // Try to match the WINDOW keyword at a token boundary.
-        if (b == b'W' || b == b'w') && is_token_start(body, i) {
-            if let Some(after) = keyword_prefix(&body[i..], "WINDOW") {
-                if after.trim_start().starts_with('?') || after.trim_start().starts_with('$') {
-                    return Err("WINDOW variables (WINDOW ?w { … }) are not supported; \
-                                reference a concrete window IRI"
-                        .into());
-                }
-                // Replace just the keyword; `after` keeps the original
-                // whitespace + window IRI, which spargebra parses unchanged.
-                out.push_str("GRAPH");
-                i = body.len() - after.len(); // resume at the byte after WINDOW
-                continue;
+    let mut rest = body;
+    while !rest.is_empty() {
+        let (token, after) = rest.split_at(token_len(rest));
+        if token.eq_ignore_ascii_case("WINDOW") {
+            if after.trim_start().starts_with(['?', '$']) {
+                return Err("WINDOW variables (WINDOW ?w { … }) are not supported; \
+                            reference a concrete window IRI"
+                    .into());
             }
+            out.push_str("GRAPH");
+        } else {
+            out.push_str(token);
         }
-        // Copy one whole UTF-8 char (the body may carry unicode in prefixed
-        // names / local parts outside IRIs and strings) and advance past it.
-        let char_len = utf8_char_len(b);
-        out.push_str(&body[i..i + char_len]);
-        i += char_len;
+        rest = after;
     }
     Ok(out)
 }
 
-/// The byte length of the UTF-8 sequence whose lead byte is `b` (1–4). All other
-/// scan helpers slice by byte ranges, which are char-boundary-safe because they
-/// only cut at ASCII delimiters (`<`, `>`, quotes, whitespace).
-fn utf8_char_len(b: u8) -> usize {
-    match b {
-        0x00..=0x7F => 1,
-        0xC0..=0xDF => 2,
-        0xE0..=0xEF => 3,
-        _ => 4,
-    }
-}
-
 // ----------------------------------------------------------------- tokenizing
 
-/// `true` if byte offset `i` begins a token (start of input or preceded by a
-/// non-identifier byte), so a keyword match is not the tail of a longer word.
-fn is_token_start(s: &str, i: usize) -> bool {
-    if i == 0 {
-        return true;
+/// The length of the first token of `s`: a name, a word, an IRI, a string or a comment as in
+/// SPARQL, or else one character.
+fn token_len(s: &str) -> usize {
+    match s.chars().next() {
+        None => 0,
+        // Otherwise it is a comparison.
+        Some('<') => iri_len(s).unwrap_or(1),
+        Some('"' | '\'') => string_len(s),
+        Some('#') => s.find(['\n', '\r']).unwrap_or(s.len()),
+        // A variable, or a language tag with its hyphens. No keyword follows a minus sign,
+        // so it does no harm after a variable. A `?` can also stand alone, after a path.
+        Some('?' | '$' | '@') => 1 + run_len(&s[1..], |c| is_word_char(c) || c == '-'),
+        Some(c) if c == ':' || is_word_char(c) => {
+            let label = run_len(s, is_name_char);
+            if s[label..].starts_with(':') {
+                label + 1 + local_name_len(&s[label + 1..])
+            } else {
+                run_len(s, is_word_char)
+            }
+        }
+        Some(c) => c.len_utf8(),
     }
-    let prev = s.as_bytes()[i - 1];
-    !(prev.is_ascii_alphanumeric() || prev == b'_')
 }
 
-/// If `s` starts with `kw` (ASCII case-insensitive) at a word boundary, returns
-/// the remainder after the keyword; otherwise `None`. A trailing identifier
-/// byte means it is a longer word, not the keyword.
+fn run_len(s: &str, belongs: impl Fn(char) -> bool) -> usize {
+    s.find(|c| !belongs(c)).unwrap_or(s.len())
+}
+
+/// What a variable or a keyword consists of.
+fn is_word_char(c: char) -> bool {
+    c.is_ascii_alphanumeric() || c == '_' || !c.is_ascii()
+}
+
+/// What a prefix consists of.
+fn is_name_char(c: char) -> bool {
+    is_word_char(c) || matches!(c, '-' | '.')
+}
+
+/// The length of what follows the colon in a prefixed name.
+fn local_name_len(s: &str) -> usize {
+    let mut chars = s.char_indices();
+    while let Some((at, c)) = chars.next() {
+        if c == '\\' {
+            chars.next();
+        } else if !(is_name_char(c) || matches!(c, ':' | '%')) {
+            return at;
+        }
+    }
+    s.len()
+}
+
+/// The length of the `<…>` at the start of `s`, if it is one.
+fn iri_len(s: &str) -> Option<usize> {
+    let ends = |c: char| c <= ' ' || matches!(c, '<' | '>' | '"' | '{' | '}' | '|' | '^' | '`');
+    let end = 1 + s[1..].find(ends)?;
+    s[end..].starts_with('>').then_some(end + 1)
+}
+
+/// The length of the short or long string at the start of `s`.
+fn string_len(s: &str) -> usize {
+    let long = &s[..1].repeat(3);
+    let quotes = if s.starts_with(long) { long } else { &s[..1] };
+    let mut chars = s[quotes.len()..].char_indices();
+    while let Some((at, c)) = chars.next() {
+        if c == '\\' {
+            chars.next();
+        } else if s[quotes.len() + at..].starts_with(quotes) {
+            return at + 2 * quotes.len();
+        }
+    }
+    s.len()
+}
+
+/// Leaves out the comments.
+fn without_comments(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut rest = s;
+    while !rest.is_empty() {
+        let (token, after) = rest.split_at(token_len(rest));
+        if !token.starts_with('#') {
+            out.push_str(token);
+        }
+        rest = after;
+    }
+    out
+}
+
+/// If the first token of `s` is `kw` (ASCII case-insensitive), returns the remainder.
 fn keyword_prefix<'a>(s: &'a str, kw: &str) -> Option<&'a str> {
-    if s.len() < kw.len() || !s.as_bytes()[..kw.len()].eq_ignore_ascii_case(kw.as_bytes()) {
-        return None;
-    }
-    let after = &s[kw.len()..];
-    match after.bytes().next() {
-        Some(b) if b.is_ascii_alphanumeric() || b == b'_' => None,
-        _ => Some(after),
-    }
+    let (token, after) = s.split_at(token_len(s));
+    token.eq_ignore_ascii_case(kw).then_some(after)
 }
 
-/// Finds the byte offset of the next standalone occurrence of `kw` (case
-/// insensitive, word-boundaried) OUTSIDE any `<…>` IRI or quoted string.
+/// Finds the byte offset of the next token that is `kw` (case insensitive).
 fn find_keyword(s: &str, kw: &str) -> Option<usize> {
-    let bytes = s.as_bytes();
-    let mut i = 0;
-    while i < bytes.len() {
-        let b = bytes[i];
-        if b == b'<' {
-            i = s[i..].find('>').map(|j| i + j + 1).unwrap_or(bytes.len());
-            continue;
+    let mut rest = s;
+    while !rest.is_empty() {
+        if keyword_prefix(rest, kw).is_some() {
+            return Some(s.len() - rest.len());
         }
-        if b == b'"' || b == b'\'' {
-            i = scan_string(s, i, b as char);
-            continue;
-        }
-        if is_token_start(s, i) && keyword_prefix(&s[i..], kw).is_some() {
-            return Some(i);
-        }
-        // Advance one whole UTF-8 char so `&s[i..]` always cuts on a boundary.
-        i += utf8_char_len(b);
+        rest = &rest[token_len(rest)..];
     }
     None
 }
 
-/// Returns the offset just past a quoted string starting at `start` (the quote
-/// char `q`), honouring backslash escapes. Used to skip strings while scanning.
-fn scan_string(s: &str, start: usize, q: char) -> usize {
-    let bytes = s.as_bytes();
-    let mut i = start + 1;
-    while i < bytes.len() {
-        let c = bytes[i] as char;
-        if c == '\\' {
-            i += 2;
-            continue;
-        }
-        if c == q {
-            return i + 1;
-        }
-        i += 1;
+/// Splits after the `PREFIX` and `BASE` declarations at the start.
+fn split_prologue(s: &str) -> (&str, &str) {
+    let mut rest = s;
+    while let Some(after) = declaration(rest.trim_start()) {
+        rest = after;
     }
-    bytes.len()
+    s.split_at(s.len() - rest.len())
 }
 
-/// Parses a leading IRI token — either a `<iri>` or a prefixed name
-/// `prefix:local` / `:local` resolved against `prefixes` — returning the
-/// [`NamedNode`] and the remaining text. `None` if neither form is present (or a
-/// prefixed name's prefix is undeclared / the IRI is invalid).
-fn take_iri<'a>(s: &'a str, prefixes: &Prefixes) -> Option<(NamedNode, &'a str)> {
-    let s = s.trim_start();
-    if s.starts_with('<') {
-        let (iri, rest) = take_plain_iri(s)?;
-        // Resolve a relative IRI against BASE if one was declared.
-        let resolved = match &prefixes.base {
-            Some(base) if NamedNode::new(&iri).is_err() => format!("{base}{iri}"),
-            _ => iri,
-        };
-        return Some((NamedNode::new(resolved).ok()?, rest));
-    }
-    // A prefixed name: `pname:local` or `:local` (empty prefix). The local part
-    // runs to the next delimiter (whitespace, `{`, `[`, `]`, or end).
-    let colon = s.find(':')?;
-    // Guard: a `:` only counts as a prefix separator if what precedes it is a
-    // valid (possibly empty) prefix label, not e.g. part of a keyword.
-    let prefix = &s[..colon];
-    if !prefix
-        .chars()
-        .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
-    {
-        return None;
-    }
-    let after = &s[colon + 1..];
-    let end = after
-        .find(|c: char| c.is_whitespace() || c == '{' || c == '[' || c == ']' || c == '<')
-        .unwrap_or(after.len());
-    let local = &after[..end];
-    let iri = prefixes.resolve(prefix, local)?;
-    Some((NamedNode::new(iri).ok()?, &after[end..]))
+/// Returns what follows one `PREFIX` or `BASE` declaration.
+fn declaration(s: &str) -> Option<&str> {
+    let iri = match keyword_prefix(s, "PREFIX") {
+        Some(after) => {
+            let after = after.trim_start();
+            &after[token_len(after)..]
+        }
+        None => keyword_prefix(s, "BASE")?,
+    };
+    let iri = iri.trim_start();
+    iri.starts_with('<').then(|| &iri[token_len(iri)..])
 }
 
-/// Parses a leading `<iri>` token only (no prefixed-name resolution), returning
-/// the raw IRI string and the text after the closing `>`. Used both by
-/// [`take_iri`] and by PREFIX/BASE harvesting.
-fn take_plain_iri(s: &str) -> Option<(String, &str)> {
-    let s = s.trim_start();
-    if !s.starts_with('<') {
+/// Splits a leading `<iri>` or prefixed name from what follows.
+fn take_name(s: &str) -> Option<(&str, &str)> {
+    let (name, rest) = s.split_at(token_len(s));
+    let is_name = name.contains(':') || name.starts_with('<');
+    is_name.then_some((name, rest))
+}
+
+/// What a `<iri>` or prefixed name means after these `PREFIX` and `BASE` declarations. The
+/// SPARQL parser says so: the engine looks for the same name in the patterns.
+fn resolve(name: &str, prologue: &str) -> Option<NamedNode> {
+    let query = format!("{prologue}\nCONSTRUCT {{ [] {name} [] }} {{}}");
+    let query = SparqlParser::new().parse_query(&query).ok()?;
+    let Query::Construct { template, .. } = query else {
         return None;
+    };
+    let NamedNodePattern::NamedNode(iri) = template.into_iter().next()?.predicate else {
+        return None;
+    };
+    Some(iri)
+}
+
+/// Parses a leading `<iri>` or prefixed name, returning what it means and the remaining
+/// text. `None` if there is none, its prefix is undeclared or the IRI is invalid.
+fn take_iri<'a>(s: &'a str, prologue: &str) -> Option<(NamedNode, &'a str)> {
+    let (name, rest) = take_name(s.trim_start())?;
+    Some((resolve(name, prologue)?, rest))
+}
+
+/// Parses the duration after `RANGE` or `STEP`, by which a window has to move on.
+fn take_step<'a>(s: &'a str, clause: &str) -> Result<(u64, &'a str), String> {
+    match take_duration_for(s, clause)? {
+        (0, _) => Err(format!("{clause} must be longer than 0")),
+        found => Ok(found),
     }
-    let close = s.find('>')?;
-    Some((s[1..close].to_owned(), &s[close + 1..]))
 }
 
 /// Parses a leading duration token — ISO-8601 (`PT10S`, `PT1M30S`, `PT2H`,
 /// `P1D`) or a bare unsigned integer (logical ticks) — into a `u64` count on
 /// the stream's timestamp scale (ISO-8601 resolves to SECONDS). Returns the
 /// value and the remaining text.
-fn take_duration(s: &str) -> Result<(u64, &str), String> {
-    take_duration_for(s, "RANGE/STEP")
-}
-
-/// Shared duration-literal lexer for all window clauses.
 fn take_duration_for<'a>(s: &'a str, clause: &str) -> Result<(u64, &'a str), String> {
     let s = s.trim_start();
     let end = s
@@ -699,66 +651,64 @@ fn parse_duration_token(tok: &str) -> Result<u64, String> {
     if let Ok(n) = tok.parse::<u64>() {
         return Ok(n);
     }
+    let no_duration =
+        || format!("not a duration: `{tok}` (want ISO-8601 like PT10S or an integer)");
     let upper = tok.to_ascii_uppercase();
-    let body = upper.strip_prefix('P').ok_or_else(|| {
-        format!("not a duration: `{tok}` (want ISO-8601 like PT10S or an integer)")
-    })?;
-    // Split into the date part (before 'T') and the time part (after).
+    let body = upper.strip_prefix('P').ok_or_else(no_duration)?;
+    // The date part, and the time part after the `T`. At least the last one that is there
+    // has to say something.
     let (date_part, time_part) = match body.split_once('T') {
-        Some((d, t)) => (d, t),
-        None => (body, ""),
+        Some((date, time)) => (date, Some(time)),
+        None => (body, None),
     };
-    let mut total: u64 = 0;
-    let mut num = String::new();
-    // Date part: only whole DAYS are supported (D); Y/M/W are calendar-relative
-    // and have no fixed second count, so they are rejected.
-    for c in date_part.chars() {
-        if c.is_ascii_digit() {
-            num.push(c);
-        } else {
-            let n: u64 = num
-                .parse()
-                .map_err(|_| format!("bad duration component in `{tok}`"))?;
-            num.clear();
-            match c {
-                'D' => total += n * 86_400,
-                'Y' | 'M' | 'W' => {
-                    return Err(format!(
-                        "duration `{tok}`: years/months/weeks have no fixed second \
-                         count — use days (D), hours/minutes/seconds, or a bare integer"
-                    ))
-                }
-                _ => return Err(format!("bad duration unit `{c}` in `{tok}`")),
-            }
-        }
+    if time_part.unwrap_or(date_part).is_empty() {
+        return Err(no_duration());
     }
-    if !num.is_empty() {
-        return Err(format!("dangling number in duration `{tok}`"));
-    }
-    // Time part: H / M / S.
-    for c in time_part.chars() {
-        if c.is_ascii_digit() {
-            num.push(c);
-        } else {
-            let n: u64 = num
-                .parse()
-                .map_err(|_| format!("bad duration component in `{tok}`"))?;
-            num.clear();
-            match c {
-                'H' => total += n * 3_600,
-                'M' => total += n * 60,
-                'S' => total += n,
-                _ => return Err(format!("bad time-duration unit `{c}` in `{tok}`")),
-            }
-        }
-    }
-    if !num.is_empty() {
-        return Err(format!("dangling number in duration `{tok}`"));
+    // Only whole days: years, months and weeks are calendar-relative and have no fixed
+    // second count, so they are rejected.
+    let days = add_components(tok, 0, date_part, |unit| match unit {
+        'D' => Ok(86_400),
+        'Y' | 'M' | 'W' => Err(format!(
+            "duration `{tok}`: years/months/weeks have no fixed second \
+             count — use days (D), hours/minutes/seconds, or a bare integer"
+        )),
+        _ => Err(format!("bad duration unit `{unit}` in `{tok}`")),
+    })?;
+    add_components(tok, days, time_part.unwrap_or(""), |unit| match unit {
+        'H' => Ok(3_600),
+        'M' => Ok(60),
+        'S' => Ok(1),
+        _ => Err(format!("bad time-duration unit `{unit}` in `{tok}`")),
+    })
+}
+
+/// Adds up numbers that are each followed by a unit. `seconds` says how long a unit is.
+fn add_components(
+    tok: &str,
+    mut total: u64,
+    components: &str,
+    seconds: impl Fn(char) -> Result<u64, String>,
+) -> Result<u64, String> {
+    let mut rest = components;
+    while !rest.is_empty() {
+        let (number, unit) = rest.split_at(run_len(rest, |c| c.is_ascii_digit()));
+        let Some(unit_char) = unit.chars().next() else {
+            return Err(format!("dangling number in duration `{tok}`"));
+        };
+        let number: u64 = number
+            .parse()
+            .map_err(|_| format!("bad duration component in `{tok}`"))?;
+        total = number
+            .checked_mul(seconds(unit_char)?)
+            .and_then(|part| total.checked_add(part))
+            .ok_or_else(|| format!("duration `{tok}` is too long"))?;
+        rest = &unit[unit_char.len_utf8()..];
     }
     Ok(total)
 }
 
-#[cfg(all(test, feature = "window-origin"))]
+#[cfg(test)]
+#[cfg(feature = "window-origin")]
 mod window_origin_tests {
     use super::*;
 

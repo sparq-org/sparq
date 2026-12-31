@@ -747,4 +747,100 @@ mod tests {
         let err = err_of(import_delta(art.as_bytes()));
         assert!(matches!(err, BackupError::Format(_)), "{:?}", err);
     }
+
+    /// The artifact, line by line, with its two digests left open. A change here is a new
+    /// format version.
+    const ARTIFACT: &str = "SPARQ-BACKUP-DELTA 1\nfrom-generation 0\nto-generation 1\n\
+         inserts 2\ndeletes 1\ninserts-bytes 86\ninserts-fnv1a64 @ins\n\
+         deletes-bytes 46\ndeletes-fnv1a64 @del\nepoch 1\nepoch-entry 1 http://ex/g\n\n";
+    const INSERTS: &str = "<http://ex/s> <http://ex/p> \"new\" .\n\
+         <http://ex/s> <http://ex/p> \"new\" <http://ex/g> .\n";
+    const DELETES: &str = "<http://ex/s> <http://ex/p> <http://ex/old> .\n";
+
+    fn artifact_of(header: &str, inserts: &[u8], deletes: &[u8]) -> Vec<u8> {
+        let digest = |body| format!("{:016x}", body_digest(body));
+        let header = header.replace("@ins", &digest(inserts)).replace("@del", &digest(deletes));
+        [header.as_bytes(), inserts, deletes].concat()
+    }
+
+    #[test]
+    fn the_format_is_written_and_read_exactly() {
+        let pod = PodId::new("http://ex/g");
+        let kept = "<http://ex/s> <http://ex/p> \"kept\" .\n";
+        let ring: GenerationRing<Graph> =
+            GenerationRing::new(graph_with(&format!("{kept}{DELETES}")));
+        let from = ring.current();
+        let to = ring.publish(graph_with(&format!("{kept}{INSERTS}")), [pod]);
+        let mut written = Vec::new();
+        let meta = export_delta(&from, &to, &mut written).expect("export");
+        let expected = artifact_of(ARTIFACT, INSERTS.as_bytes(), DELETES.as_bytes());
+        assert_eq!(String::from_utf8(written), String::from_utf8(expected.clone()));
+
+        let delta = import_delta(&expected[..]).expect("import");
+        assert_eq!(delta.meta, meta);
+        assert_eq!((meta.inserts, meta.deletes), (2, 1));
+        assert_eq!((&delta.inserts[..], &delta.deletes[..]), (INSERTS, DELETES));
+
+        let mut graph = graph_with(&format!("{kept}{DELETES}"));
+        let base = BackupMeta { generation: 0, epochs: from.epochs().clone(), triples: 2 };
+        let reached = replay(&mut graph, &base, [&delta]).expect("replay");
+        assert_eq!(reached, BackupMeta { generation: 1, epochs: to.epochs().clone(), triples: 3 });
+    }
+
+    /// Every line of the header is needed and checked, and the message names what is wrong.
+    #[test]
+    fn import_names_the_header_line_that_is_wrong() {
+        for (line, wrong, message) in [
+            ("DELTA 1", "DELTA", "missing/invalid delta format version"),
+            ("DELTA 1", "DELTA 2", "unsupported delta format version 2"),
+            ("from-generation 0\n", "", "missing `from-generation` header"),
+            ("to-generation 1\n", "", "missing `to-generation` header"),
+            ("to-generation 1", "to-generation 0", "from-generation 0 >= to-generation 0"),
+            ("inserts 2\n", "", "missing `inserts` header"),
+            ("deletes 1\n", "", "missing `deletes` header"),
+            ("inserts 2", "inserts two", "invalid `inserts` header value \"two\""),
+            ("inserts-bytes 86\n", "", "missing `inserts-bytes` header"),
+            ("deletes-bytes 46\n", "", "missing `deletes-bytes` header"),
+            ("inserts-fnv1a64 @ins\n", "", "missing `inserts-fnv1a64` header"),
+            ("deletes-fnv1a64 @del\n", "", "missing `deletes-fnv1a64` header"),
+            ("@ins", "x", "invalid inserts-fnv1a64 digest"),
+            ("@del", "x", "invalid deletes-fnv1a64 digest"),
+            ("epoch 1", "epoch 2", "epoch count 2 != 1 epoch-entry lines"),
+            ("epoch-entry 1 ", "epoch-entry x ", "invalid epoch-entry epoch"),
+            ("epoch-entry 1 http://ex/g", "epoch-entry 1", "missing epoch-entry pod IRI"),
+            ("epoch 1", "color 1", "unknown delta header key \"color\""),
+        ] {
+            assert!(ARTIFACT.contains(line), "{line}");
+            let header = ARTIFACT.replacen(line, wrong, 1);
+            let artifact = artifact_of(&header, INSERTS.as_bytes(), DELETES.as_bytes());
+            let err = err_of(import_delta(&artifact[..]));
+            assert!(matches!(err, BackupError::Format(_)), "{err:?}");
+            assert!(err.to_string().contains(message), "{err}");
+        }
+    }
+
+    /// Each body is checked on its own, and the message names the one that is wrong.
+    #[test]
+    fn import_names_the_body_that_is_wrong() {
+        let (ins, del) = (INSERTS.as_bytes(), DELETES.as_bytes());
+        let with = |line, wrong| ARTIFACT.replacen(line, wrong, 1);
+        for (artifact, message) in [
+            (artifact_of(&with("@ins", "0"), ins, del), "inserts body digest mismatch"),
+            (artifact_of(&with("@del", "0"), ins, del), "deletes body digest mismatch"),
+            (artifact_of(ARTIFACT, ins, &del[1..]), "deletes body shorter than declared"),
+            (artifact_of(ARTIFACT, &vec![0xff; ins.len()], del), "inserts body is not valid UTF-8"),
+            (
+                artifact_of(&with("inserts 2", "inserts 3"), ins, del),
+                "inserts line count mismatch (header 3, decoded 2)",
+            ),
+            (
+                artifact_of(&with("deletes 1", "deletes 0"), ins, del),
+                "deletes line count mismatch (header 0, decoded 1)",
+            ),
+        ] {
+            let err = err_of(import_delta(&artifact[..]));
+            assert!(matches!(err, BackupError::Corrupt(_)), "{err:?}");
+            assert!(err.to_string().contains(message), "{err}");
+        }
+    }
 }

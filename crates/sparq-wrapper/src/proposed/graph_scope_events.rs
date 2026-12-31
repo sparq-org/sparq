@@ -15,6 +15,7 @@ use super::graph_scope::{is_graph_name, Projection};
 use super::observe::{
     apply, contains, ChangeEvent, ChangeKind, ObserveError, Subscribers, SubscriptionId,
 };
+use crate::check_subject;
 use oxrdf::{NamedNode, Term};
 use sparq_core::Graph;
 
@@ -138,9 +139,11 @@ impl ObservableDataset {
         predicate: NamedNode,
         object: Term,
     ) -> Result<bool, ObserveError> {
-        if subject.is_literal() {
-            return Err(ObserveError::LiteralSubject);
-        }
+        check_subject(
+            &subject,
+            ObserveError::LiteralSubject,
+            ObserveError::TripleSubject,
+        )?;
         if let Some(name) = graph_name.filter(|name| !is_graph_name(name)) {
             return Err(ObserveError::InvalidGraphName(name.clone()));
         }

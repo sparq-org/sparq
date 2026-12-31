@@ -207,9 +207,9 @@ impl Dec {
                 match mode {
                     RoundMode::Floor => q,
                     RoundMode::Ceil => q + i128::from(r > 0),
-                    // Compare against the half threshold without doubling
+                    // Compare against the half threshold (`scale > 0`, so `p` is even) without doubling
                     // a remainder near 10^38, which can overflow signed i128.
-                    RoundMode::HalfUp => q + i128::from(r >= p / 2 + p % 2),
+                    RoundMode::HalfUp => q + i128::from(r >= p / 2),
                 }
             }
             None => match mode {
@@ -570,7 +570,7 @@ impl Num {
     /// Mapping*: if one operand is `xs:double` the other becomes double; OTHERWISE if one
     /// is `xs:float` the other becomes **float**). So:
     ///
-    /// - both `Int`/`Dec` — exact value via [`Dec::cmp`], no floating promotion at all;
+    /// - both `Int`/`Dec` — exact value at every scale, no floating promotion at all;
     /// - either operand `Double` — promote the pair to `f64`;
     /// - otherwise an operand is `Float` — promote the pair to **`f32`**, through
     ///   [`Num::f32`](Self::f32) so the promotion is a SINGLE correctly-rounded conversion.
@@ -597,11 +597,10 @@ impl Num {
     /// sq-v5evr — the value-space equality/relational-compare hoist.
     #[inline]
     pub fn cmp_relational(self, o: Num) -> Option<Ordering> {
-        // Exact tier: both Int/Dec → exact Dec comparison (no f64 promotion).
+        // Exact tier: both Int/Dec → exact Dec comparison (no f64 promotion), by the
+        // lexicals where the common scale does not fit the mantissa.
         if let (Some(x), Some(y)) = (self.to_dec(), o.to_dec()) {
-            if let Some(ord) = x.cmp(y) {
-                return Some(ord);
-            }
+            return x.cmp(y).or_else(|| cmp_plain_decimal(&x.lexical(), &y.lexical()));
         }
         // FLOAT tier: no operand is a Double, but one is a Float, so XPath's least common
         // type is `xs:float` — promote BOTH through `Num::f32` (a single correctly-rounded
@@ -610,7 +609,7 @@ impl Num {
         if self.rank().max(o.rank()) == 2 {
             return self.f32().partial_cmp(&o.f32());
         }
-        // DOUBLE tier (or an exact pair whose `Dec::cmp` overflowed): f64 promotion.
+        // DOUBLE tier: f64 promotion.
         // NaN → None (SPARQL type error).
         self.f64().partial_cmp(&o.f64())
     }
@@ -1406,7 +1405,9 @@ mod tests {
     #[test]
     fn dec_round_to_int_early_return_and_overflow_scale() {
         // Early return: scale 0 is already integer-valued; a zero mantissa is too.
-        assert_eq!(Dec { mant: 5, scale: 0 }.round_to_int(RoundMode::Floor), Dec { mant: 5, scale: 0 });
+        for mode in [RoundMode::Floor, RoundMode::Ceil, RoundMode::HalfUp] {
+            assert_eq!(Dec { mant: 5, scale: 0 }.round_to_int(mode), Dec { mant: 5, scale: 0 });
+        }
         assert_eq!(Dec { mant: 0, scale: 3 }.round_to_int(RoundMode::Ceil), Dec { mant: 0, scale: 0 });
         // Ordinary scale: 2.5 floors to 2, ceils to 3, half-up to 3.
         let two_five = Dec { mant: 25, scale: 1 };
@@ -2487,5 +2488,57 @@ mod tests {
         // The exact fast path: small mantissa and scale.
         assert_eq!(Dec { mant: 15, scale: 1 }.f64(), 1.5);
         assert_eq!(Dec { mant: -1, scale: 22 }.f64(), -1e-22);
+    }
+
+    /// The sum fits although the coarser operand does not at the common scale: both signs,
+    /// either order of the operands, and a coarser operand that has a scale of its own.
+    #[test]
+    fn dec_checked_add_brings_an_overflowing_operand_back() {
+        let e37 = 10i128.pow(37);
+        for sign in [1, -1] {
+            // 2e38 at the common scale is beyond i128; the sum, 0.5e38, is not.
+            for (coarse, sum) in [
+                (Dec { mant: sign * 2 * e37, scale: 0 }, 1),
+                (Dec { mant: sign * 2 * e37, scale: 3 }, 4),
+            ] {
+                let fine = Dec { mant: -sign * 15 * e37, scale: sum };
+                let sum = Some(Dec { mant: sign * 5 * e37, scale: sum });
+                assert_eq!(coarse.checked_add(fine), sum);
+                assert_eq!(fine.checked_add(coarse), sum);
+                // Without the cancellation it stays beyond the mantissa.
+                let away = Dec { mant: sign, scale: fine.scale };
+                assert_eq!(coarse.checked_add(away), None);
+                assert_eq!(away.checked_add(coarse), None);
+            }
+        }
+        // Zero needs no common scale.
+        let tiny = Dec { mant: 7, scale: 60 };
+        assert_eq!(Dec { mant: 0, scale: 0 }.checked_add(tiny), Some(tiny));
+        assert_eq!(tiny.checked_add(Dec { mant: 0, scale: 0 }), Some(tiny));
+    }
+
+    #[test]
+    fn dec_lexical_with_as_many_digits_as_the_scale() {
+        assert_eq!(Dec { mant: 5, scale: 1 }.lexical(), "0.5");
+        assert_eq!(Dec { mant: -123, scale: 3 }.lexical(), "-0.123");
+    }
+
+    /// Two decimals that no common scale fits are compared by their digits, not as doubles.
+    #[test]
+    fn cmp_relational_is_exact_where_the_alignment_overflows() {
+        use Ordering::*;
+        for (a, b, order) in [
+            // One double, two values: only the first one fits at the scale of the first.
+            ("1.70141183460469231731687303715884105727", "1.7014118346046923173168730371588410573", Less),
+            ("-1.70141183460469231731687303715884105727", "-1.7014118346046923173168730371588410573", Greater),
+            ("1.00000000000000000000000000000000000001", "7.0", Less),
+            ("1.00000000000000000000000000000000000001", "-70000000000000000000000000000000000000", Greater),
+        ] {
+            let (x, y) = (Dec::parse_lexical(a).unwrap(), Dec::parse_lexical(b).unwrap());
+            assert_eq!(x.cmp(y), None, "{a} and {b} have no common scale");
+            let (a, b) = (Num::Dec(x), Num::Dec(y));
+            assert_eq!(a.cmp_relational(b), Some(order));
+            assert_eq!(b.cmp_relational(a), Some(order.reverse()));
+        }
     }
 }

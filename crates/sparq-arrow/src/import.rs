@@ -3,6 +3,7 @@
 use arrow_array::{Array, RecordBatch, StringArray, StructArray};
 use arrow_schema::{DataType, Schema};
 use oxrdf::{BaseDirection, BlankNode, Literal, NamedNode, Term, Variable};
+use sparq_core::Graph;
 use sparq_engine::QueryResult;
 
 use crate::{term_struct_type, RDF_TERM_FIELDS};
@@ -188,7 +189,7 @@ pub(crate) fn term_from_parts(
     match kind {
         "uri" => {
             require_no_metadata(column_name, row, datatype, language, direction)?;
-            Ok(Term::NamedNode(NamedNode::new(value).map_err(|error| {
+            Ok(Term::NamedNode(read_iri(value).map_err(|error| {
                 cell_error(column_name, row, format!("invalid IRI: {error}"))
             })?))
         }
@@ -212,26 +213,60 @@ pub(crate) fn term_from_parts(
         )?)),
         "triple" => {
             require_no_metadata(column_name, row, datatype, language, direction)?;
-            match value.parse::<Term>().map_err(|error| {
+            read_triple_term(value).map_err(|error| {
                 cell_error(
                     column_name,
                     row,
                     format!("invalid N-Triples triple term: {error}"),
                 )
-            })? {
-                term @ Term::Triple(_) => Ok(term),
-                _ => Err(cell_error(
-                    column_name,
-                    row,
-                    "kind 'triple' requires an N-Triples triple term",
-                )),
-            }
+            })
         }
         other => Err(cell_error(
             column_name,
             row,
             format!("unknown RDF term kind '{other}'"),
         )),
+    }
+}
+
+/// Reads an IRI. Results can hold IRIs that RFC 3987 does not allow, such as
+/// `http://example.com/a[1]`, because sparq loads them from N-Triples. Those are read as well,
+/// so that an exported result can always be imported again.
+fn read_iri(iri: &str) -> Result<NamedNode, String> {
+    NamedNode::new(iri).or_else(|error| match load_object(&format!("<{iri}>")) {
+        Ok(Term::NamedNode(node)) if node.as_str() == iri => Ok(node),
+        _ => Err(error.to_string()),
+    })
+}
+
+/// Reads an RDF 1.2 triple term in N-Triples syntax.
+fn read_triple_term(text: &str) -> Result<Term, String> {
+    // The parser of `oxrdf` is quick, but it also takes `1` for a literal, and then the rest of
+    // the text for its value. What it reads counts only if it is written the same way.
+    if let Ok(term @ Term::Triple(_)) = text.parse::<Term>() {
+        if term.to_string() == text {
+            return Ok(term);
+        }
+    }
+    // Everything else, such as escapes, deep nesting or an unusual IRI, is for the loader.
+    match load_object(text)? {
+        term @ Term::Triple(_) => Ok(term),
+        _ => Err("kind 'triple' requires an N-Triples triple term".into()),
+    }
+}
+
+/// Reads one term as sparq loads it from the object position of an N-Triples statement.
+fn load_object(text: &str) -> Result<Term, String> {
+    let statement = format!("_:s <x:p> {text}");
+    if Graph::parse_to_triples(&statement, "ntriples").is_ok() {
+        return Err("the text goes on after the term".into()); // it ended the statement itself
+    }
+    let (dict, triples) = Graph::parse_to_triples(&format!("{statement} ."), "ntriples")
+        // The offset in the message counts the statement around the term too.
+        .map_err(|error| error.split(" at byte ").next().unwrap_or_default().to_owned())?;
+    match triples[..] {
+        [[_, _, object]] => Ok(dict.term(object)),
+        _ => Err("the text holds more than one term".into()),
     }
 }
 
@@ -306,7 +341,7 @@ fn read_literal(
 ) -> Result<Literal, ArrowError> {
     match (datatype, language, direction) {
         (Some(datatype), None, None) => {
-            let datatype = NamedNode::new(datatype).map_err(|error| {
+            let datatype = read_iri(datatype).map_err(|error| {
                 cell_error(column, row, format!("invalid datatype IRI: {error}"))
             })?;
             Ok(Literal::new_typed_literal(value, datatype))

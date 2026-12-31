@@ -310,6 +310,19 @@ pub struct PredicateProfile {
     pub declared_ranges: Vec<String>,
 }
 
+impl PredicateProfile {
+    fn object_label(&self) -> String {
+        match self.objects {
+            ObjectKinds { literal, .. } if literal == self.triples => "literals".into(),
+            ObjectKinds { iri, .. } if iri == self.triples => "IRIs".into(),
+            ObjectKinds { blank, .. } if blank == self.triples => "blank nodes".into(),
+            ObjectKinds { triple_term, .. } if triple_term == self.triples => "triple terms".into(),
+            ObjectKinds { literal: 0, .. } => "mixed".into(),
+            _ => format!("{}% literals", (self.literal_fraction * 100.0).round()),
+        }
+    }
+}
+
 /// A namespace in use, with its distinct-term count and (when recognised) the
 /// well-known prefix and title from the bundled vocabulary table.
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -627,7 +640,7 @@ impl Introspection {
                     // IRI object). One object-type lookup per triple; only typed
                     // subjects with typed object reach the inner product.
                     if let Some(ts) = types {
-                        if let Some(os) = subj_types.get(&o3) {
+                        if let Some(os) = subj_types.get(&o3).filter(|_| is_iri(graph, o3)) {
                             for &c in ts {
                                 for &d in os {
                                     *join.entry((c, p, d)).or_default() += 1;
@@ -752,10 +765,8 @@ impl Introspection {
                         TermParts::Triple(_) => acc.kinds.triple_term += n,
                     }
                 }
-                // Sample label — rendered by the shared helper so the global samples and
-                // the per-class samples (sq-3n4) are byte-identical. Distinct
-                // objects are already run-collapsed here, so `keep_min_sample` suffices.
-                keep_min_sample(
+                // Distinct objects can share a label after truncation.
+                keep_min_sample_distinct(
                     &mut acc.samples,
                     opts.samples_per_predicate,
                     render_object_sample(graph, o, opts.max_sample_chars),
@@ -830,15 +841,21 @@ impl Introspection {
             }
         };
         let top_counted = |map: &FxHashMap<Id, u64>, cap: usize| -> Vec<Counted> {
-            let mut v: Vec<(Id, u64)> = map.iter().map(|(&k, &n)| (k, n)).collect();
-            v.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
-            v.truncate(cap);
-            v.into_iter()
-                .map(|(k, n)| Counted {
+            let mut v: Vec<_> = map
+                .iter()
+                .map(|(&k, &count)| Counted {
                     iri: iri_str(k),
-                    count: n,
+                    count,
                 })
-                .collect()
+                .collect();
+            v.sort_by(|a, b| b.count.cmp(&a.count).then_with(|| a.iri.cmp(&b.iri)));
+            v.truncate(cap);
+            v
+        };
+        let declared = |ids: &Vec<Id>| {
+            let mut iris: Vec<_> = ids.iter().map(|&id| iri_str(id)).collect();
+            iris.sort_unstable();
+            iris
         };
 
         let mut classes: Vec<ClassProfile> = class_instances
@@ -900,11 +917,11 @@ impl Introspection {
                     inferred_ranges: top_counted(&oa.ranges, opts.max_classes_per_histogram),
                     declared_domains: declared_domains
                         .get(&p)
-                        .map(|v| v.iter().map(|&c| iri_str(c)).collect())
+                        .map(declared)
                         .unwrap_or_default(),
                     declared_ranges: declared_ranges
                         .get(&p)
-                        .map(|v| v.iter().map(|&c| iri_str(c)).collect())
+                        .map(declared)
                         .unwrap_or_default(),
                 }
             })
@@ -1065,17 +1082,15 @@ impl Introspection {
     ///
     /// It also emits one `void:classPartition` per class (with `void:class` and
     /// `void:entities` = instance count) and one `void:propertyPartition` per predicate
-    /// (with `void:property`, `void:triples`, and `void:distinctSubjects` for that
-    /// predicate). Partitions are blank nodes.
+    /// (with `void:property`, `void:triples`, `void:distinctSubjects` and
+    /// `void:distinctObjects` for that predicate, all exact; VoID counts literals as
+    /// objects too). Partitions are blank nodes. A query planner needs both distinct
+    /// counts: `triples / distinctObjects` is how many matches a pattern with a fixed
+    /// object has.
     ///
-    /// NOT emitted (honest scope): `void:distinctObjects` — the crate tracks distinct
-    /// objects only *per predicate*, never a global de-duplicated count, so a faithful
-    /// global figure is unavailable without an extra union pass; the per-predicate
-    /// partitions carry `void:distinctSubjects` but not a per-predicate
-    /// `void:distinctObjects` either (the per-predicate `distinct_objects` mixes IRIs
-    /// and literals, which VoID's `void:distinctObjects` does not distinguish — left
-    /// out rather than emitted misleadingly). `void:vocabulary`/`void:uriSpace`
-    /// linkset partitions are also out of scope here.
+    /// NOT emitted: `void:distinctObjects` of the whole dataset. The crate counts distinct
+    /// objects per predicate, and one object of two predicates would count twice in their
+    /// sum. `void:vocabulary`/`void:uriSpace` linkset partitions are also out of scope here.
     pub fn to_void(&self, dataset_iri: &str) -> String {
         use std::fmt::Write as _;
         let v = |local: &str| format!("{VOID_NS}{local}");
@@ -1131,6 +1146,12 @@ impl Introspection {
                 "{b} <{}> {} .",
                 v("distinctSubjects"),
                 int(p.distinct_subjects)
+            );
+            let _ = writeln!(
+                out,
+                "{b} <{}> {} .",
+                v("distinctObjects"),
+                int(p.distinct_objects)
             );
         }
         out
@@ -1388,14 +1409,7 @@ impl Introspection {
         if !self.predicates.is_empty() {
             body.push("## Predicates (global)".to_string());
             for p in &self.predicates {
-                let lit_pct = (p.literal_fraction * 100.0).round() as u64;
-                let kinds = if lit_pct == 0 {
-                    "IRIs".to_string()
-                } else if lit_pct == 100 {
-                    "literals".to_string()
-                } else {
-                    format!("{lit_pct}% literals")
-                };
+                let kinds = p.object_label();
                 let sample = p
                     .samples
                     .first()
@@ -1502,12 +1516,10 @@ impl Introspection {
     pub fn schema_summary_for(&self, seeds: &[&str], budget_chars: usize) -> String {
         let mut prefixes = PrefixAssigner::new();
         let mut body: Vec<String> = Vec::new();
-        let mut matched = 0usize;
 
         // ---- Seed classes: profile + join edges touching the class.
         for &seed in seeds {
             if let Some(c) = self.classes.iter().find(|c| c.class == seed) {
-                matched += 1;
                 body.push(format!(
                     "### {} — {} instances",
                     prefixes.compact(&c.class),
@@ -1555,15 +1567,7 @@ impl Introspection {
         // ---- Seed predicates: global profile.
         for &seed in seeds {
             if let Some(p) = self.predicates.iter().find(|p| p.predicate == seed) {
-                matched += 1;
-                let lit_pct = (p.literal_fraction * 100.0).round() as u64;
-                let kinds = if lit_pct == 0 {
-                    "IRIs".to_string()
-                } else if lit_pct == 100 {
-                    "literals".to_string()
-                } else {
-                    format!("{lit_pct}% literals")
-                };
+                let kinds = p.object_label();
                 let sample = p
                     .samples
                     .first()
@@ -1592,6 +1596,8 @@ impl Introspection {
                     && !self.predicates.iter().any(|p| p.predicate == s)
             })
             .collect();
+
+        let matched = seeds.len() - unmatched.len();
 
         // ---- Assemble: header, glossary, body, unmatched note.
         let mut w = BudgetWriter::new(budget_chars);
@@ -1739,7 +1745,7 @@ fn minimalize_type_set(types: &mut Vec<Id>, supers: &FxHashMap<Id, FxHashMap<Id,
 /// byte-for-byte identically (same selection key, same truncation).
 fn render_object_sample(graph: &Graph, o: Id, max_chars: usize) -> String {
     if dict::is_inline(o) {
-        return format!("\"{}\"", o - INLINE_BASE);
+        return truncate_chars(&format!("\"{}\"", o - INLINE_BASE), max_chars);
     }
     match graph.dict().term_parts(o) {
         TermParts::Iri { prefix, suffix } => {
@@ -1750,10 +1756,11 @@ fn render_object_sample(graph: &Graph, o: Id, max_chars: usize) -> String {
             lang,
             datatype: _,
         } => {
-            let rendered = match lang {
-                Some(l) => format!("\"{value}\"@{l}"),
-                None => format!("\"{value}\""),
-            };
+            let mut rendered = oxrdf::LiteralRef::new_simple_literal(value).to_string();
+            if let Some(l) = lang {
+                rendered.push('@');
+                rendered.push_str(l);
+            }
             truncate_chars(&rendered, max_chars)
         }
         TermParts::Blank(b) => truncate_chars(&format!("_:{b}"), max_chars),
@@ -1791,7 +1798,7 @@ impl PrefixAssigner {
     /// Compacts an IRI to `prefix:local`; quoted samples and unsplittable strings
     /// pass through unchanged.
     fn compact(&mut self, s: &str) -> String {
-        if s.starts_with('"') {
+        if s.starts_with(['"', '<']) {
             return s.to_string();
         }
         let cut = match s.rfind(['#', '/']) {
@@ -1806,8 +1813,8 @@ impl PrefixAssigner {
             return format!("{pfx}:{local}");
         }
         let pfx = match WELL_KNOWN.iter().find(|(_, n, _)| *n == ns) {
-            Some((p, _, _)) => p.to_string(),
-            None => {
+            Some((p, _, _)) if !self.assigned.iter().any(|(_, used)| used == p) => p.to_string(),
+            _ => {
                 self.generated += 1;
                 format!("ns{}", self.generated)
             }
@@ -1839,6 +1846,9 @@ impl BudgetWriter {
     /// Appends `s` + newline if it fits (reserving 2 chars for the elision marker);
     /// returns whether it was appended.
     fn line(&mut self, s: &str) -> bool {
+        if self.full() {
+            return false;
+        }
         let cost = s.chars().count() + 1;
         if self.used + cost + 2 > self.limit {
             self.truncated = true;
@@ -2397,6 +2407,46 @@ mod tests {
         );
         // The Person class partition's entity count (2) appears.
         assert!(nt2.contains("http://xmlns.com/foaf/0.1/Person"));
+    }
+
+    /// Each property partition has its exact counts of subjects and of objects, IRIs and
+    /// literals alike. An object that repeats counts once.
+    #[test]
+    fn void_property_partitions_count_subjects_and_objects() {
+        let g = graph(
+            ":a :status \"open\", \"late\" . :b :status \"open\" . :c :status :closed .
+             :a :part :b, :c .",
+        );
+        let nt = Introspection::build(&g).to_void("http://ex.org/dataset");
+        let objects: std::collections::HashMap<(String, String), String> =
+            oxttl::NTriplesParser::new()
+                .for_slice(nt.as_bytes())
+                .map(|t| {
+                    let t = t.expect("valid N-Triples");
+                    let object = match t.object {
+                        oxrdf::Term::Literal(l) => l.value().to_string(),
+                        o => o.to_string(),
+                    };
+                    let predicate = t.predicate.as_str().replace(VOID_NS, "");
+                    ((t.subject.to_string(), predicate), object)
+                })
+                .collect();
+        let mut partitions: Vec<[&str; 4]> = objects
+            .keys()
+            .filter(|(_, p)| p == "property")
+            .map(|(node, _)| {
+                ["property", "triples", "distinctSubjects", "distinctObjects"]
+                    .map(|p| objects[&(node.clone(), p.to_string())].as_str())
+            })
+            .collect();
+        partitions.sort();
+        assert_eq!(
+            partitions,
+            [
+                ["<http://ex.org/part>", "2", "1", "2"],
+                ["<http://ex.org/status>", "4", "3", "3"],
+            ]
+        );
     }
 
     /// sq-mr32 (federation A3/Z2): the VoID+CS export is a strict superset of

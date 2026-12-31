@@ -42,7 +42,7 @@
 //!   The harness does not check this. Only canonical nonnegative integers in range
 //!   are inlined by the dictionary.
 
-use sparq_core::dict::{Dict, Id};
+use sparq_core::dict::{is_inline, Dict, Id, TermParts};
 use sparq_core::Graph;
 use std::path::Path;
 
@@ -57,6 +57,19 @@ pub const W3C_VOCAB_PREFIXES: [&str; 4] = [
 
 const SAME_AS: &str = "<http://www.w3.org/2002/07/owl#sameAs>";
 
+fn has_blank_node(dict: &Dict, triple: [Id; 3]) -> bool {
+    triple.into_iter().any(|id| {
+        if is_inline(id) {
+            return false;
+        }
+        match dict.term_parts(id) {
+            TermParts::Blank(_) => true,
+            TermParts::Triple(inner) => has_blank_node(dict, inner),
+            _ => false,
+        }
+    })
+}
+
 /// Renders interned triples as canonical N-Triples lines (oxrdf term rendering,
 /// `<s> <p> <o> .`), sorted bytewise, duplicates RETAINED (multiset semantics).
 ///
@@ -67,9 +80,8 @@ const SAME_AS: &str = "<http://www.w3.org/2002/07/owl#sameAs>";
 pub fn canonical_lines(dict: &Dict, triples: &[[Id; 3]]) -> Result<Vec<String>, String> {
     let mut lines = Vec::with_capacity(triples.len());
     for &[s, p, o] in triples {
-        let (s, p, o) = (dict.term(s), dict.term(p), dict.term(o));
-        let line = format!("{s} {p} {o} .");
-        if line.contains("_:") {
+        let line = format!("{} {} {} .", dict.term(s), dict.term(p), dict.term(o));
+        if has_blank_node(dict, [s, p, o]) {
             return Err(format!(
                 "blank node in triple `{line}` — the reason-diff corpus is bnode-free \
                  by contract (no stable cross-tool bnode alignment); use named nodes"
@@ -79,6 +91,21 @@ pub fn canonical_lines(dict: &Dict, triples: &[[Id; 3]]) -> Result<Vec<String>, 
     }
     lines.sort_unstable();
     Ok(lines)
+}
+
+fn fixture_triple(path: &Path, line: &str) -> Result<String, String> {
+    if line.is_empty() {
+        return Err(format!("{}: empty triple", path.display()));
+    }
+    // A blank node label can also occur inside a literal or IRI.
+    if line.contains("_:") {
+        let (dict, triples) = Graph::parse_to_triples(line, "ntriples")
+            .map_err(|e| format!("{}: {e}", path.display()))?;
+        if triples.into_iter().any(|t| has_blank_node(&dict, t)) {
+            return Err(format!("{}: blank node in triple `{line}`", path.display()));
+        }
+    }
+    Ok(line.to_string())
 }
 
 /// The documented two-rule normalization (module docs), applied identically to the
@@ -130,12 +157,18 @@ pub fn load_golden(path: &Path) -> Result<Golden, String> {
             continue;
         }
         if let Some(rest) = line.strip_prefix("# tool:") {
+            if tool.is_some() || rest.trim().is_empty() {
+                return Err(format!(
+                    "{}: expected one nonempty `# tool:` header",
+                    path.display()
+                ));
+            }
             tool = Some(rest.trim().to_string());
         }
         if line.starts_with('#') {
             continue;
         }
-        lines.push(line.to_string());
+        lines.push(fixture_triple(path, line)?);
     }
     let tool = tool.ok_or_else(|| {
         format!(
@@ -184,13 +217,19 @@ pub fn load_disposition(path: &Path) -> Result<Disposition, String> {
             continue;
         }
         if let Some(v) = line.strip_prefix("disposition:") {
+            if kind.is_some() {
+                return Err(format!("{}: duplicate `disposition:`", path.display()));
+            }
             kind = Some(v.trim().to_string());
         } else if let Some(v) = line.strip_prefix("reason:") {
+            if reason.is_some() {
+                return Err(format!("{}: duplicate `reason:`", path.display()));
+            }
             reason = Some(v.trim().to_string());
         } else if let Some(v) = line.strip_prefix("oracle-only:") {
-            oracle_only.push(v.trim().to_string());
+            oracle_only.push(fixture_triple(path, v.trim())?);
         } else if let Some(v) = line.strip_prefix("sparq-only:") {
-            sparq_only.push(v.trim().to_string());
+            sparq_only.push(fixture_triple(path, v.trim())?);
         } else {
             return Err(format!("{}: unrecognized line `{line}`", path.display()));
         }

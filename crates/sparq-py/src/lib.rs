@@ -50,9 +50,9 @@
 #![cfg_attr(not(feature = "arrow"), forbid(unsafe_code))]
 #![cfg_attr(feature = "arrow", deny(unsafe_code))]
 
-use pyo3::exceptions::{PyIOError, PyValueError};
+use pyo3::exceptions::{PyIOError, PyTypeError, PyUnicodeDecodeError, PyValueError};
 use pyo3::prelude::*;
-use pyo3::types::{PyDict, PyList, PyString};
+use pyo3::types::{PyBytes, PyDict, PyList, PyString};
 use sparq_core::dict::{Dict, Id};
 use sparq_core::Graph as CoreGraph;
 use sparq_text::TextIndex;
@@ -69,9 +69,13 @@ fn with_named_open(graph: CoreGraph) -> std::io::Result<CoreGraph> {
     graph.open_all_named().map(|()| graph)
 }
 
-/// Map an engine `Err(String)` (parse/eval failure) to a Python `ValueError`.
+/// The engine returns named graph I/O errors as strings alongside query errors.
 fn engine_err(e: String) -> PyErr {
-    PyValueError::new_err(e)
+    if e.starts_with("the named graph in ") && e.contains(" could not be opened: ") {
+        PyIOError::new_err(e)
+    } else {
+        PyValueError::new_err(e)
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -229,6 +233,20 @@ impl QueryResult {
 // Graph
 // ---------------------------------------------------------------------------
 
+/// Python picks the class of the exception, such as `FileNotFoundError`, from the kind.
+fn cannot_open(dir: &std::path::Path, e: std::io::Error) -> PyErr {
+    std::io::Error::new(e.kind(), format!("cannot open {}: {e}", dir.display())).into()
+}
+
+/// A path may be a string or bytes, including the result of __fspath__.
+fn file_path(source: &Bound<'_, PyAny>) -> PyResult<std::path::PathBuf> {
+    source
+        .py()
+        .import("os")?
+        .call_method1("fsdecode", (source,))?
+        .extract()
+}
+
 /// Resolve `(text, format)` for `Graph.load`: `os.PathLike` is always a file;
 /// a `str` is a file iff it names an existing file (no newline in it), else it
 /// is parsed as RDF content. The format defaults from the file extension
@@ -241,8 +259,13 @@ impl QueryResult {
 /// fail-closed error rather than feeding JSON to the Turtle parser.
 fn resolve_source(source: &Bound<'_, PyAny>, format: Option<&str>) -> PyResult<(String, String)> {
     let from_file = |path: &std::path::Path, format: Option<&str>| -> PyResult<(String, String)> {
-        let text = std::fs::read_to_string(path)
-            .map_err(|e| PyIOError::new_err(format!("cannot read {}: {e}", path.display())))?;
+        let py = source.py();
+        let bytes = py.detach(|| std::fs::read(path)).map_err(|e| {
+            PyIOError::new_err((e.raw_os_error(), e.to_string(), path.as_os_str().to_owned()))
+        })?;
+        let text = String::from_utf8(bytes).map_err(|e| {
+            PyUnicodeDecodeError::new_err_from_utf8(py, e.as_bytes(), e.utf8_error())
+        })?;
         let fmt = match format {
             Some(f) => f.to_string(),
             None => match path.extension().and_then(|e| e.to_str()) {
@@ -257,19 +280,21 @@ fn resolve_source(source: &Bound<'_, PyAny>, format: Option<&str>) -> PyResult<(
     };
 
     if source.is_instance_of::<PyString>() {
-        let s: String = source.extract()?;
-        // A multi-line string is never a path; a single-line one is a path only
-        // if that file actually exists — otherwise it is (single-line) RDF data.
-        if !s.contains('\n') && std::path::Path::new(&s).is_file() {
-            return from_file(std::path::Path::new(&s), format);
+        // Filesystem strings can contain surrogate escapes that RDF text cannot.
+        if !source.contains('\n')? && !source.contains('\r')? {
+            let path: std::path::PathBuf = source.extract()?;
+            if path.is_file() {
+                return from_file(&path, format);
+            }
         }
-        Ok((s, format.unwrap_or("turtle").to_string()))
+        Ok((source.extract()?, format.unwrap_or("turtle").to_string()))
+    } else if source.is_instance_of::<PyBytes>() {
+        // Bytes could be RDF data just as well as a path, so nothing is guessed.
+        Err(PyTypeError::new_err(
+            "Graph.load expects a str (RDF data or file path) or an os.PathLike, not bytes",
+        ))
     } else {
-        // pathlib.Path / any os.PathLike.
-        let path: std::path::PathBuf = source.extract().map_err(|_| {
-            PyValueError::new_err("Graph.load expects a str (RDF data or file path) or an os.PathLike")
-        })?;
-        from_file(&path, format)
+        from_file(&file_path(source)?, format)
     }
 }
 
@@ -324,11 +349,12 @@ struct Graph {
 impl Graph {
     /// Builds (and caches) the full-text index if absent — the lazy half of
     /// the lifecycle. The dictionary scan releases the GIL.
-    fn ensure_text_index(&mut self, py: Python<'_>) {
+    fn ensure_text_index(&mut self, py: Python<'_>) -> PyResult<()> {
+        let inner = self.live()?;
         if self.text.is_none() {
-            let inner = &self.inner;
             self.text = Some(py.detach(|| TextIndex::build(inner)));
         }
+        Ok(())
     }
 
     /// The graph, for reading — unless a failed directory swap froze it: what a frozen graph
@@ -410,10 +436,13 @@ impl Graph {
     /// indexes are memory-mapped (paged in on demand), so opening is near-instant
     /// even for datasets larger than RAM.
     #[staticmethod]
-    fn open(py: Python<'_>, dir: std::path::PathBuf) -> PyResult<Graph> {
+    fn open(
+        py: Python<'_>,
+        #[pyo3(from_py_with = file_path)] dir: std::path::PathBuf,
+    ) -> PyResult<Graph> {
         let inner = py
             .detach(|| CoreGraph::open(&dir).and_then(with_named_open))
-            .map_err(|e| PyIOError::new_err(format!("cannot open {}: {e}", dir.display())))?;
+            .map_err(|e| cannot_open(&dir, e))?;
         Ok(Graph { inner, text: None })
     }
 
@@ -422,10 +451,13 @@ impl Graph {
     /// while readers hold it (and they while it does). Updates on the result raise. Refused
     /// while the directory holds updates still to fold in (open it writable and compact).
     #[staticmethod]
-    fn open_read_only(py: Python<'_>, dir: std::path::PathBuf) -> PyResult<Graph> {
+    fn open_read_only(
+        py: Python<'_>,
+        #[pyo3(from_py_with = file_path)] dir: std::path::PathBuf,
+    ) -> PyResult<Graph> {
         let inner = py
             .detach(|| CoreGraph::open_read_only(&dir).and_then(with_named_open))
-            .map_err(|e| PyIOError::new_err(format!("cannot open {}: {e}", dir.display())))?;
+            .map_err(|e| cannot_open(&dir, e))?;
         Ok(Graph { inner, text: None })
     }
 
@@ -440,7 +472,11 @@ impl Graph {
     /// Persist the graph (indexes + dictionary) into `dir` for later `Graph.open`. Into the
     /// directory this graph was opened from, it compacts that directory instead (it already
     /// holds the graph's state, and the graph still maps the files a plain save would rewrite).
-    fn save(&mut self, py: Python<'_>, dir: std::path::PathBuf) -> PyResult<()> {
+    fn save(
+        &mut self,
+        py: Python<'_>,
+        #[pyo3(from_py_with = file_path)] dir: std::path::PathBuf,
+    ) -> PyResult<()> {
         self.live()?;
         let inner = &mut self.inner;
         py.detach(|| {
@@ -678,8 +714,8 @@ impl Graph {
         query: &str,
         any: bool,
         limit: Option<usize>,
-    ) -> Vec<(Term, f64)> {
-        self.ensure_text_index(py);
+    ) -> PyResult<Vec<(Term, f64)>> {
+        self.ensure_text_index(py)?;
         let index = self.text.as_ref().expect("ensure_text_index just built it");
         let inner = &self.inner;
         let mut hits =
@@ -687,14 +723,15 @@ impl Graph {
         if let Some(n) = limit {
             hits.truncate(n);
         }
-        hits.iter()
+        Ok(hits
+            .iter()
             .map(|h| {
                 (
                     Term::from_oxrdf(&inner.dict().term(h.id)),
                     f64::from(h.score),
                 )
             })
-            .collect()
+            .collect())
     }
 
     /// Run a SPARQL SELECT that may use the `text:` full-text magic predicates
@@ -712,9 +749,9 @@ impl Graph {
     /// behaves exactly like `Graph.query`. Uses the same lazily built, cached
     /// index as `text_search` (see there for lifecycle and what is indexed).
     fn query_text(&mut self, py: Python<'_>, sparql: &str) -> PyResult<QueryResult> {
-        self.ensure_text_index(py);
+        self.ensure_text_index(py)?;
         let index = self.text.as_ref().expect("ensure_text_index just built it");
-        let inner = self.live()?;
+        let inner = &self.inner;
         let res = py
             .detach(|| sparq_text::query_text(inner, sparql, index))
             .map_err(engine_err)?;
@@ -725,10 +762,11 @@ impl Graph {
     /// by the first `text_search` / `query_text`), returning the number of
     /// indexed literals — useful to pay the build cost at load time instead of
     /// on the first query.
-    fn build_text_index(&mut self, py: Python<'_>) -> usize {
+    fn build_text_index(&mut self, py: Python<'_>) -> PyResult<usize> {
         self.text = None;
-        self.ensure_text_index(py);
-        self.text.as_ref().expect("ensure_text_index just built it").len()
+        self.ensure_text_index(py)?;
+        let index = self.text.as_ref().expect("ensure_text_index just built it");
+        Ok(index.len())
     }
 
     /// Drop the cached full-text index, freeing its memory. Purely a resource
@@ -750,7 +788,7 @@ impl Graph {
     /// Detection is over ASSERTED triples: run `reason("owl")` first to surface
     /// clashes that only follow by entailment.
     fn inconsistencies(&self, py: Python<'_>) -> PyResult<Vec<String>> {
-        let inner = &self.inner;
+        let inner = self.live()?;
         Ok(py.detach(|| sparq_reason::inconsistencies(inner.dict(), &all_triples(inner))))
     }
 
@@ -774,7 +812,7 @@ impl Graph {
     /// Raises `OSError` when a named graph cannot be opened from its directory: a `save`
     /// that compacted the directory leaves its named graphs to be opened again on first use.
     fn copy(&self, py: Python<'_>) -> PyResult<Graph> {
-        let inner = &self.inner;
+        let inner = self.live()?;
         let copied = py
             .detach(|| inner.try_fork())
             .map_err(|e| PyIOError::new_err(format!("cannot copy the graph: {e}")))?;
@@ -782,12 +820,16 @@ impl Graph {
     }
 
     /// Number of triples in the default graph.
-    fn __len__(&self) -> usize {
-        self.inner.len()
+    fn __len__(&self) -> PyResult<usize> {
+        Ok(self.live()?.len())
     }
 
     fn __repr__(&self) -> String {
-        format!("Graph({} triples)", self.inner.len())
+        if self.frozen() {
+            "Graph(frozen)".into()
+        } else {
+            format!("Graph({} triples)", self.inner.len())
+        }
     }
 
     // sq-f9tu: test-only affordance to exercise the panic SURFACE of

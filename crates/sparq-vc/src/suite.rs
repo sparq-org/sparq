@@ -363,6 +363,9 @@ pub fn sign(
 /// Sign only the default graph of a [`sparq_core::Graph`] under `eddsa-rdfc-2022`.
 /// [`sparq_canon::graph_triples`] omits named graphs.
 ///
+/// Named graphs of `graph` are not signed, and [`verify_graph`] does not notice a change in
+/// them. Sign each one on its own ([`sparq_core::Graph::named_graph`]).
+///
 /// # Errors
 ///
 /// As [`sign`]; the proof options are validated before the graph is materialized.
