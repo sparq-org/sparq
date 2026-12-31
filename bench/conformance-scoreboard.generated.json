@@ -130,7 +130,7 @@
       "is_extension": false,
       "label": "W3C RDF 1.2 RDF/XML",
       "note": "SPARQ_RDF_TESTS_ROOT; rdfxml_ratchets; feature-off XML floor is zero",
-      "ratchet_floor": 29,
+      "ratchet_floor": 31,
       "runner": {
         "crate": "sparq-conformance",
         "feature": "rdfxml",
@@ -146,7 +146,7 @@
       "is_extension": false,
       "label": "W3C RDF 1.1 RDF/XML",
       "note": "SPARQ_RDF_TESTS_ROOT; rdfxml_ratchets and rdf11_ratchets; feature-off XML floor is zero",
-      "ratchet_floor": 164,
+      "ratchet_floor": 166,
       "runner": {
         "crate": "sparq-conformance",
         "feature": "rdfxml",

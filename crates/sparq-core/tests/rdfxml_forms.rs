@@ -31,11 +31,27 @@ const PROPERTIES: &[(&str, &str)] = &[
     ("<e:p rdf:parseType='Literal'>a<!-- b --><?c d?></e:p>", r#"<e:s> <e:p> "a<!-- b --><?c d?>"^^<XML> ."#),
     // Any other value means the same as `Literal`.
     ("<e:p rdf:parseType='literal'>a</e:p>", r#"<e:s> <e:p> "a"^^<XML> ."#),
-    // Only the namespaces that the element doesn't declare are added, and no entity stays.
+    // Elements have the namespaces that they use, those before the attributes, and no entity stays.
     (
-        "<e:p rdf:parseType='Literal'><a xmlns:e='f:' xmlns:its='g:' xmlns:rdf='h:' e:b='\"&#9;&n;' c='&lt;'/></e:p>",
-        "<e:s> <e:p> \"<a xmlns:e=\\\"f:\\\" xmlns:its=\\\"g:\\\" xmlns:rdf=\\\"h:\\\" \
-         e:b=\\\"&quot;&#x9;n:\\\" c=\\\"&lt;\\\"></a>\"^^<XML> .",
+        "<e:p rdf:parseType='Literal'><a c='&lt;' e:b='\"&#9;&n;'/><its:a xmlns:g='g:'/></e:p>",
+        "<e:s> <e:p> \"<a xmlns:e=\\\"e:\\\" c=\\\"&lt;\\\" e:b=\\\"&quot;&#x9;n:\\\"></a>\
+         <its:a xmlns:its=\\\"http://www.w3.org/2005/11/its\\\"></its:a>\"^^<XML> .",
+    ),
+    // Each namespace once, until another one takes its place.
+    (
+        "<e:p rdf:parseType='Literal'><e:a><e:b xmlns:e='e:' e:c=''/><e:b xmlns:e='f:'><e:c/></e:b><e:b/></e:a></e:p>",
+        "<e:s> <e:p> \"<e:a xmlns:e=\\\"e:\\\"><e:b e:c=\\\"\\\"></e:b><e:b xmlns:e=\\\"f:\\\"><e:c></e:c></e:b>\
+         <e:b></e:b></e:a>\"^^<XML> .",
+    ),
+    (
+        "<e:p rdf:parseType='Literal'><a xmlns='a:'><b xmlns=''><c/></b><b/></a><a xmlns=''/></e:p>",
+        "<e:s> <e:p> \"<a xmlns=\\\"a:\\\"><b xmlns=\\\"\\\"><c></c></b><b></b></a><a></a>\"^^<XML> .",
+    ),
+    // Attributes are in the order of their namespaces, not of their prefixes.
+    (
+        "<e:p rdf:parseType='Literal'><a xmlns:y='a:' xmlns:x='b:' xml:lang='' x:a='' y:b='' y:a='' b='' a=''/></e:p>",
+        "<e:s> <e:p> \"<a xmlns:x=\\\"b:\\\" xmlns:y=\\\"a:\\\" a=\\\"\\\" b=\\\"\\\" y:a=\\\"\\\" y:b=\\\"\\\" \
+         x:a=\\\"\\\" xml:lang=\\\"\\\"></a>\"^^<XML> .",
     ),
     // Language and direction go on to all elements inside, until an empty value ends them.
     ("<e:p xml:lang='en' its:dir='ltr'>a</e:p>", r#"<e:s> <e:p> "a"@en--ltr ."#),
@@ -74,6 +90,9 @@ const WRONG_PROPERTIES: &[&str] = &[
     "<e:p rdf:parseType='Literal' rdf:resource='e:o'/>",
     "<e:p rdf:parseType='Collection' rdf:nodeID='a'/>",
     "<e:p rdf:parseType='Literal' rdf:datatype='e:d'>a</e:p>",
+    "<e:p rdf:parseType='Literal'><f:a/></e:p>",
+    "<e:p rdf:parseType='Literal'><a f:b=''/></e:p>",
+    "<e:p rdf:parseType='Literal'><a xmlns:f='e:' e:b='' f:b=''/></e:p>",
     "<e:p rdf:datatype='e:d' rdf:resource='e:o'/>",
     "<e:p rdf:datatype='e:d'><e:D/></e:p>",
     "<e:p rdf:resource='e:o' resource='e:o'/>",

@@ -633,6 +633,10 @@ In the examples, `ex:` and `rdf:` are bound as usual and the property stands ins
 > | `<ex:p rdf:parseType="Literal">a<!-- b --></ex:p>` | the comment is part of the literal | `a` |
 > | `<ex:p rdf:parseType="Resource" its:dir="rtl" xml:lang="ar"><ex:q>a</ex:q></ex:p>` | `"a"@ar--rtl` | `"a"@ar` |
 >
+> An XML literal also repeats every namespace in scope, used or not, in each element directly inside
+> it. Since July 2026 `xml-canon-test001`, `xml-canon-test002`, `rdf12-xml-an-13` and `rdf12-xml-an-14`
+> of the W3C expect the form of [Exclusive XML Canonicalization](https://www.w3.org/TR/xml-exc-c14n/).
+>
 > And these are refused: `<ex:p rdf:parseType="Literal"/>` (an empty XML literal), a relative
 > `xml:base`, `xml:lang=""`, `its:dir=""`, and `<ex:p resource="http://example.org/o"/>`, which
 > § 6.1.4 still requires.

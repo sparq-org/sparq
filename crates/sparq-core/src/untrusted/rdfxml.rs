@@ -96,6 +96,8 @@ fn added_text(bytes: &[u8], base_length: usize) -> Result<u64, &'static str> {
         total: 0,
         comparisons: (bytes.len() as u64).saturating_mul(COMPARISONS_PER_BYTE).saturating_add(COMPARISONS_FLOOR),
         open: Vec::new(),
+        namespaces: Vec::new(),
+        repeated: Vec::new(),
     };
     let mut started = false;
     loop {
@@ -233,6 +235,21 @@ struct Gathered {
     /// Comparisons of names that the parser may still make.
     comparisons: u64,
     open: Vec<Element>,
+    /// The namespace declarations in scope.
+    namespaces: Vec<Namespace>,
+    /// The places in `namespaces` of those that the open elements of an XML literal repeat, with the
+    /// number of elements around the one that does.
+    repeated: Vec<(usize, usize)>,
+}
+
+struct Namespace {
+    /// How many elements are around the one that declares it.
+    depth: usize,
+    /// Empty for the default namespace.
+    prefix: Vec<u8>,
+    length: u64,
+    /// The length of the declaration in an XML literal, with quotation marks and so on escaped.
+    written: u64,
 }
 
 /// An open element.
@@ -240,27 +257,26 @@ struct Gathered {
 struct Element {
     /// The longest attribute value in scope. The terms made inside the element can each repeat it.
     widest: u64,
-    /// The text of all namespace declarations in scope.
-    namespaces: u64,
-    /// How many there are.
-    declared: usize,
     /// How much of the total goes when the element closes.
     gathered: u64,
     /// How many elements around this one, itself included, may be triple terms.
     triple_terms: usize,
-    /// Whether the element may be a collection, or an XML literal.
+    /// Whether the element may be a collection.
     collection: bool,
-    literal: bool,
+    /// The places in `open` of the outermost and the innermost element that may be an XML literal,
+    /// this one included.
+    literals: Option<(usize, usize)>,
 }
 
 impl Gathered {
     fn start(&mut self, tag: &BytesStart, entities: &Entities) -> Result<(), &'static str> {
         let document = Element { widest: self.base, ..Element::default() };
         let outer = self.open.last().copied().unwrap_or(document);
-        let mut element = Element { gathered: 0, collection: false, literal: false, ..outer };
+        let mut element = Element { gathered: 0, collection: false, ..outer };
         let mut names = 1u64;
         let mut ids = 0u64;
         let mut attributes = 0;
+        let mut literal = false;
         for attribute in tag.attributes().with_checks(false).map_while(Result::ok) {
             let key = attribute.key.as_ref();
             let value = (attribute.value.len() as u64).saturating_add(entities.growth(&attribute.value));
@@ -268,11 +284,14 @@ impl Gathered {
             let value = if is_base(&attribute) { outer.widest.saturating_add(value) } else { value };
             element.widest = element.widest.max(value);
             attributes += 1;
-            if key.starts_with(b"xmlns") {
-                element.declared += 1;
-                // A literal repeats the namespace with quotation marks and so on escaped.
-                let written = value.saturating_add((LONGEST_ESCAPE - 1).saturating_mul(special(&attribute.value)));
-                element.namespaces = element.namespaces.saturating_add(key.len() as u64).saturating_add(written);
+            if let Some(prefix) = key.strip_prefix(b"xmlns") {
+                let escaped = (LONGEST_ESCAPE - 1).saturating_mul(special(&attribute.value));
+                self.namespaces.push(Namespace {
+                    depth: self.open.len(),
+                    prefix: prefix.strip_prefix(b":").unwrap_or(prefix).to_vec(),
+                    length: value,
+                    written: value.saturating_add(escaped).saturating_add(key.len() as u64),
+                });
                 continue;
             }
             names += 1;
@@ -284,25 +303,28 @@ impl Gathered {
                 match attribute.value.as_ref() {
                     b"Resource" => {}
                     b"Collection" => element.collection = true,
-                    b"Literal" => element.literal = true,
+                    b"Literal" => literal = true,
                     _ => {
-                        element.literal = true;
+                        literal = true;
                         element.triple_terms += 1;
                     }
                 }
             }
         }
-        if attributes > MAX_NAMES || element.declared > MAX_NAMES {
+        if literal {
+            let here = self.open.len();
+            element.literals = Some((outer.literals.map_or(here, |(outermost, _)| outermost), here));
+        }
+        let declared = self.namespaces.len();
+        if attributes > MAX_NAMES || declared > MAX_NAMES {
             return Err(TOO_MANY_NAMES);
         }
-        // Each attribute with the ones before it, and each name with every namespace. An XML literal
-        // compares the namespaces with each other for each element directly inside it.
+        // Each attribute with the ones before it, and each name with every namespace. For an element
+        // directly inside an XML literal, the published `oxrdfxml` compares the namespaces with each other.
         let square = |n: usize| (n * n / 2) as u64;
-        let literal = self.open.last().is_some_and(|parent| parent.literal);
-        let comparisons = square(attributes)
-            + names.saturating_mul(element.declared as u64 + 2)
-            + if literal { square(element.declared) } else { 0 };
-        self.comparisons = self.comparisons.checked_sub(comparisons).ok_or(TOO_MANY_NAMES)?;
+        let directly_inside = outer.literals.is_some_and(|(_, innermost)| innermost + 1 == self.open.len());
+        let compared = square(attributes) + if directly_inside { square(declared) } else { 0 };
+        self.compare(compared.saturating_add(names.saturating_mul(declared as u64 + 2)))?;
         if element.triple_terms > MAX_TRIPLE_TERM_NESTING {
             return Err(NESTS_TOO_DEEPLY);
         }
@@ -311,18 +333,19 @@ impl Gathered {
         }
         // Its own terms, and the triples that its attributes make at once.
         element.gathered = names.saturating_add(1).saturating_mul(TERMS_PER_NAME).saturating_mul(element.widest);
-        // The parser remembers each `rdf:ID` for good. A collection keeps the subject of each item,
-        // and a literal repeats all namespaces for each element directly inside it.
+        // The parser remembers each `rdf:ID` for good. A collection keeps the subject of each item.
         self.total = self.total.saturating_add(element.gathered).saturating_add(ids.saturating_mul(element.widest));
-        if let Some(parent) = self.open.last_mut() {
-            let mut kept = 0;
-            if parent.collection {
-                kept = element.widest;
+        if let Some(parent) = self.open.last_mut().filter(|parent| parent.collection) {
+            parent.gathered = parent.gathered.saturating_add(element.widest);
+            self.total = self.total.saturating_add(element.widest);
+        }
+        if let Some((outermost, innermost)) = outer.literals {
+            let mut kept = self.repeated_namespaces(tag, innermost)?;
+            if directly_inside {
+                // The published `oxrdfxml` repeats every namespace there.
+                kept = self.namespaces.iter().fold(0, |sum, namespace| sum.saturating_add(namespace.written));
             }
-            if parent.literal {
-                kept = parent.namespaces.saturating_add(kept);
-            }
-            parent.gathered = parent.gathered.saturating_add(kept);
+            self.open[outermost].gathered = self.open[outermost].gathered.saturating_add(kept);
             self.total = self.total.saturating_add(kept);
         }
         self.open.push(element);
@@ -332,8 +355,42 @@ impl Gathered {
         Ok(())
     }
 
+    fn compare(&mut self, comparisons: u64) -> Result<(), &'static str> {
+        self.comparisons = self.comparisons.checked_sub(comparisons).ok_or(TOO_MANY_NAMES)?;
+        Ok(())
+    }
+
+    /// The length of the namespace declarations that an element of an XML literal repeats: those that
+    /// its names use, unless an element of the literal around it has them already. The parser reads
+    /// the namespace of each name to find out. `literal` is the place in `open` of the innermost
+    /// element that may be the literal. If one further out is, this counts too much, never too little.
+    fn repeated_namespaces(&mut self, tag: &BytesStart, literal: usize) -> Result<u64, &'static str> {
+        let mut kept = 0u64;
+        let mut attributes = tag.attributes();
+        let attributes = attributes.with_checks(false).map_while(Result::ok);
+        let attributes = attributes.filter(|attribute| attribute.key.as_namespace_binding().is_none());
+        let attributes = attributes.filter_map(|attribute| attribute.key.prefix());
+        let element = tag.name().prefix().map_or(&b""[..], |prefix| prefix.into_inner());
+        for prefix in std::iter::once(element).chain(attributes.map(|prefix| prefix.into_inner())) {
+            let Some(place) = self.namespaces.iter().rposition(|namespace| namespace.prefix == prefix) else {
+                continue;
+            };
+            self.compare(self.namespaces[place].length.saturating_add(self.repeated.len() as u64))?;
+            let mut around = self.repeated.iter().rev().take_while(|(depth, _)| *depth > literal);
+            let around = around.find(|(_, place)| self.namespaces[*place].prefix == prefix);
+            if around.is_none_or(|(_, around)| *around != place) {
+                self.repeated.push((self.open.len(), place));
+                kept = kept.saturating_add(self.namespaces[place].written);
+            }
+        }
+        Ok(kept)
+    }
+
     fn end(&mut self) {
         let Some(element) = self.open.pop() else { return };
+        let depth = self.open.len();
+        self.namespaces.truncate(self.namespaces.partition_point(|namespace| namespace.depth < depth));
+        self.repeated.truncate(self.repeated.partition_point(|(repeats, _)| *repeats < depth));
         match self.open.last_mut() {
             // A triple term gathers every triple inside it.
             Some(parent) if parent.triple_terms > 0 => {
@@ -573,9 +630,11 @@ mod tests {
             // Each element holds its own copy of the subject.
             node(&format!("<ex:p><rdf:Description rdf:about=\"http://ex/{long}\">{}", nested("<ex:p rdf:parseType=\"Resource\">"))),
             format!("<rdf:Description xml:base=\"http://b/{long}\">{}", nested("<ex:p rdf:parseType=\"Collection\"><ex:C rdf:about=\"\"/>")),
-            // A collection keeps its items, a literal its namespaces and a triple term its triples.
+            // A collection keeps its items, a literal repeats namespaces and a triple term keeps its triples.
             format!("<ex:C xml:base=\"http://b/{long}\"><ex:p rdf:parseType=\"Collection\">{}", many("<ex:C rdf:about=\"\"/>")),
             format!("<ex:C xmlns:q=\"http://b/{long}\"><ex:p rdf:parseType=\"Literal\">{}", many("<b/>")),
+            format!("<ex:C xmlns:q=\"http://b/{long}\"><ex:p rdf:parseType=\"Literal\"><b>{}", many("<b q:a=\"\"/>")),
+            format!("<ex:C xmlns=\"http://b/{long}\"><ex:p rdf:parseType=\"Other\"><ex:b>{}", many("<b/>")),
             format!("<ex:C rdf:about=\"http://b/{long}\"><ex:p rdf:parseType=\"Triple\">{}", many("<ex:C/>")),
             // The parser remembers every rdf:ID, and yields a tag's triples together.
             format!("<ex:C xml:base=\"http://b/{long}\">{}", (0..20_000).map(|i| format!("<ex:p rdf:ID=\"i{i}\"/>")).collect::<String>()),
@@ -627,12 +686,25 @@ mod tests {
         // They go out of scope with their element.
         let siblings = format!("<rdf:Description{}/>", namespaces(600)).repeat(20);
         assert_eq!(check_rdfxml(document("", "", &siblings).as_bytes(), 0), Ok(()));
-        // Fewer than that are too many if a large document uses them throughout.
+        // A large document may use them throughout.
         let children = |n, unit: &str| document("", &namespaces(n), &unit.repeat(200_000));
         assert_eq!(check_rdfxml(children(900, "<ex:C/>").as_bytes(), 0), Ok(()));
         assert_eq!(check_rdfxml(children(100, "<ex:C ex:a='' ex:b=''/>").as_bytes(), 0), Ok(()));
-        let copies = children(900, "<a/>").replace("<a/>", "<ex:p rdf:parseType='Literal'><a/></ex:p>");
-        assert_eq!(check_rdfxml(copies.as_bytes(), 0), Err(TOO_MANY_NAMES));
+        assert_eq!(check_rdfxml(children(900, "<ex:C ex:a='' ex:b=''/>").as_bytes(), 0), Ok(()));
+        // The published `oxrdfxml` compares all of them for each element directly inside an XML literal.
+        let direct = children(900, "<ex:p rdf:parseType='Literal'><a/></ex:p>");
+        assert_eq!(check_rdfxml(direct.as_bytes(), 0), Err(TOO_MANY_NAMES));
+        let triple = direct.replace("<ex:p rdf", "<ex:p rdf:parseType='Triple'><ex:C><ex:p rdf").replace("</ex:p>", "</ex:p></ex:C></ex:p>");
+        assert_eq!(check_rdfxml(triple.as_bytes(), 0), Err(TOO_MANY_NAMES));
+        let nested = document("", &namespaces(900), &node(&format!("<ex:p rdf:parseType='Literal'><a>{}</a></ex:p>", "<a/>".repeat(200_000))));
+        assert_eq!(check_rdfxml(nested.as_bytes(), 0), Ok(()));
+        // The namespace of each name in an XML literal is compared with the one around it.
+        let long = |n: usize| {
+            let literal = format!("<ex:p rdf:parseType='Literal'><q:a>{}</q:a></ex:p>", "<q:a/>".repeat(200_000));
+            document("", &format!(" xmlns:q='u:{}'", "x".repeat(n)), &node(&literal))
+        };
+        assert_eq!(check_rdfxml(long(1_000).as_bytes(), 0), Ok(()));
+        assert_eq!(check_rdfxml(long(100_000).as_bytes(), 0), Err(TOO_MANY_NAMES));
     }
 
     #[test]
@@ -646,6 +718,82 @@ mod tests {
             assert_eq!(check_rdfxml(nested(129, attribute).as_bytes(), 0), Err(NESTS_TOO_DEEPLY), "{attribute}");
         }
         assert_eq!(check_rdfxml(nested(1_000, "rdf:parseType=\"Resource\"").as_bytes(), 0), Ok(()));
+    }
+
+    /// Calls a function with the state of the check after each start tag.
+    fn after_each_tag(text: &str, mut f: impl FnMut(&Gathered)) {
+        let mut gathered = Gathered {
+            limit: u64::MAX,
+            base: 0,
+            total: 0,
+            comparisons: u64::MAX,
+            open: Vec::new(),
+            namespaces: Vec::new(),
+            repeated: Vec::new(),
+        };
+        let mut reader = Reader::from_str(text);
+        reader.config_mut().expand_empty_elements = true;
+        loop {
+            match reader.read_event().unwrap() {
+                Event::Start(tag) => {
+                    gathered.start(&tag, &Entities::default()).unwrap();
+                    f(&gathered);
+                }
+                Event::End(_) => gathered.end(),
+                Event::Eof => break,
+                _ => {}
+            }
+        }
+        assert!(gathered.namespaces.is_empty() && gathered.repeated.is_empty());
+    }
+
+    /// The check counts every namespace that the parser repeats in an XML literal. Only for an element
+    /// directly inside the literal does it count all in scope.
+    #[cfg(feature = "rdfxml")]
+    #[test]
+    fn a_literal_repeats_the_namespaces_that_the_check_counts() {
+        let long = "x".repeat(1_000);
+        let declared = format!(" xmlns=\"u:d{long}\" xmlns:q=\"u:q{long}\" xmlns:r=\"u:r{long}\"");
+        for (literal, repeated) in [
+            ("a", 0),
+            ("<a/>", 1),
+            ("<q:a/><q:a/><r:a/>", 3),
+            ("<q:a><q:a/><r:a/><r:a/></q:a>", 3),
+            ("<q:a r:a='' r:b='' q:a='' a=''><b r:a=''/></q:a>", 3),
+            ("<q:a><q:a xmlns:q='u:'><q:a/></q:a><q:a/></q:a>", 1),
+            ("<a><a xmlns=''><b/></a><b/></a>", 1),
+        ] {
+            let body = format!("<ex:p rdf:parseType=\"Literal\"><z:o xmlns:z=\"z:\">{literal}</z:o></ex:p>");
+            let text = document("", &declared, &format!("<rdf:Description>{body}</rdf:Description>"));
+            let triple = oxrdfxml::RdfXmlParser::new().for_slice(text.as_bytes()).next().unwrap().unwrap();
+            assert_eq!(triple.object.to_string().matches(&long).count(), repeated, "{literal}");
+
+            let mut kept = 0;
+            after_each_tag(&text, |gathered| {
+                let property = gathered.open.iter().find(|element| element.literals.is_some());
+                kept = property.map_or(kept, |element| element.gathered);
+            });
+            // The rest is what the terms of the property itself can take.
+            let own = 3 * TERMS_PER_NAME as usize * (long.len() + 3);
+            assert_eq!((kept as usize - own) / long.len(), 3 + repeated, "{literal}: {kept}");
+        }
+    }
+
+    /// A literal inside a triple term doesn't have the namespaces that are used outside the literal.
+    #[test]
+    fn a_literal_in_a_triple_term_repeats_namespaces_itself() {
+        let long = "x".repeat(1_000);
+        let most = |outer: &str, property: &str| {
+            let literal = format!("<{property}:p rdf:parseType='Literal'><a><q:a/></a></{property}:p>");
+            let inner = format!("<ex:C><ex:p><{outer}:C>{literal}</{outer}:C></ex:p></ex:C>");
+            let term = format!("<ex:p rdf:parseType='Triple'>{inner}</ex:p>");
+            let mut most = 0;
+            let text = document("", &format!(" xmlns:q='u:{long}'"), &node(&term));
+            after_each_tag(&text, |gathered| most = most.max(gathered.total));
+            most as usize
+        };
+        assert_eq!((most("q", "ex") - most("ex", "ex")) / long.len(), 1);
+        assert_eq!((most("ex", "q") - most("ex", "ex")) / long.len(), 1);
     }
 
     /// Whatever the check accepts, the parser turns into a bounded amount of text.

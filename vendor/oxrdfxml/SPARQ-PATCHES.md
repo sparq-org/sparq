@@ -37,9 +37,13 @@ depends on that one and doesn't have the changes.
    them. The same attribute under two names is an error as well.
 9. **Read an unknown `rdf:parseType` as `Literal`,** as the specification says. 0.2.3 dropped the
    triple. An XML literal can be empty.
-10. **Write XML literals in full.** They keep comments and processing instructions, have no
-    reference to an entity of the document, declare no namespace twice, and escape characters as
-    Canonical XML does.
+10. **Write XML literals as [Exclusive XML Canonicalization](https://www.w3.org/TR/xml-exc-c14n/)
+    does,** with comments. The W3C tests expect this form since July 2026. An element declares only
+    the namespaces that its own names use, and none that an element of the literal around it has
+    declared already. Namespaces and attributes have a fixed order, comments and processing
+    instructions stay, and no reference to an entity of the document is left. A prefix without a
+    declaration is an error. 0.2.3 repeated every namespace in scope, used or not, in each element
+    directly inside the literal.
 11. **Read all entities.** A value can stand in single quotes, the first definition of a name counts,
     a definition in a comment is none, and `%name;` is another entity than `&name;`.
 

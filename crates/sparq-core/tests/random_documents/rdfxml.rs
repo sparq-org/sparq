@@ -520,7 +520,12 @@ impl Writer {
                     .pick(&["Literal", "Literal", "literal", "other", ""]);
                 attributes.push((self.rdf_name("parseType"), kind.to_owned()));
                 let depth = depth.min(2);
-                let xml = self.element(&name, attributes, |w| w.xml(Some(&context), depth));
+                let xml = self.element(&name, attributes, |w| {
+                    let namespaces = context
+                        .namespaces
+                        .map(|namespace| namespace.map_or("", |n| NAMESPACES[n].1));
+                    w.xml(namespaces, [""; 4], depth)
+                });
                 Literal::new_typed_literal(xml, rdf::XML_LITERAL).into()
             }
             5 if depth == 0 || !self.version => {
@@ -738,10 +743,9 @@ impl Writer {
         meaning
     }
 
-    /// Writes the content of an XML literal and returns its canonical form. `context` is there for
-    /// the outermost elements. They get all namespaces around them, so they declare all of these
-    /// themselves here.
-    fn xml(&mut self, context: Option<&Context>, depth: usize) -> String {
+    /// Writes the content of an XML literal and returns its canonical form. `namespaces` are those
+    /// of `PREFIXES` in the document, `declared` those in the canonical form, with `rdf:` last.
+    fn xml(&mut self, namespaces: [&str; 3], declared: [&str; 4], depth: usize) -> String {
         let mut canonical = String::new();
         for _ in 0..self.random.pick(&[0, 1, 1, 2, 4]) {
             match self.random.below(if depth == 0 { 4 } else { 6 }) {
@@ -763,29 +767,66 @@ impl Writer {
                     canonical.push_str(&escape(&meaning, false));
                 }
                 _ => {
-                    let name = self.random.pick(&["a", "e:a", "rdf:li"]);
+                    let name = self.random.pick(&["a", "a", "e:a", "f:a", "rdf:li"]);
+                    let (mut namespaces, mut declared) = (namespaces, declared);
                     let mut attributes = Vec::new();
-                    canonical.push_str(&format!("<{name}"));
-                    let mut add = |name: &str, value: String, meaning: &str| {
-                        canonical.push_str(&format!(" {name}=\"{}\"", escape(meaning, true)));
-                        attributes.push((name.to_owned(), value));
+                    for (prefix, namespace) in namespaces.iter_mut().enumerate() {
+                        if self.random.percent(20) {
+                            let (text, meaning) = self.random.pick(&[
+                                ("e:", "e:"),
+                                ("http://example.org/ns#", "http://example.org/ns#"),
+                                ("x:&amp;", "x:&"),
+                                ("x:&#38;", "x:&"),
+                                ("", ""),
+                            ]);
+                            // Only the namespace without a prefix can end.
+                            if prefix == 2 || !text.is_empty() {
+                                *namespace = meaning;
+                                let name = ["xmlns:e", "xmlns:f", "xmlns"][prefix];
+                                attributes.push((name.to_owned(), text.to_owned()));
+                            }
+                        }
+                    }
+                    let place = |name: &str| match name.split_once(':') {
+                        None => Some(2),
+                        Some(("e", _)) => Some(0),
+                        Some(("f", _)) => Some(1),
+                        Some(("rdf", _)) => Some(3),
+                        Some(_) => None,
                     };
-                    if let Some(context) = context {
-                        for name in ["xmlns:rdf", "xmlns:its", "xmlns:e", "xmlns:f"] {
-                            add(name, "x:&amp;".to_owned(), "x:&");
-                        }
-                        if context.namespaces[2].is_some() {
-                            add("xmlns", "x:".to_owned(), "x:");
-                        }
-                    }
-                    for name in ["k", "e:k", "xml:lang"] {
-                        if self.random.percent(30) {
+                    let [e, f, default] = namespaces;
+                    let all = [e, f, default, RDF];
+                    let mut used = vec![place(name)];
+                    // By namespace, then by name.
+                    let mut ordered = std::collections::BTreeMap::new();
+                    for name in ["k", "b", "e:k", "e:b", "f:j", "rdf:c", "xml:lang"] {
+                        if self.random.percent(20) {
                             let (value, meaning) = self.characters(true);
-                            add(name, value, &meaning);
+                            attributes.push((name.to_owned(), value));
+                            let namespace = match place(name) {
+                                Some(2) => "",
+                                Some(place) => all[place],
+                                None => "http://www.w3.org/XML/1998/namespace",
+                            };
+                            if place(name) != Some(2) {
+                                used.push(place(name));
+                            }
+                            let local = name.rsplit(':').next().unwrap();
+                            let attribute = format!(" {name}=\"{}\"", escape(&meaning, true));
+                            ordered.insert((namespace, local), attribute);
                         }
                     }
+                    canonical.push_str(&format!("<{name}"));
+                    for (place, name) in [(2, ""), (0, ":e"), (1, ":f"), (3, ":rdf")] {
+                        if used.contains(&Some(place)) && declared[place] != all[place] {
+                            declared[place] = all[place];
+                            let namespace = escape(all[place], true);
+                            canonical.push_str(&format!(" xmlns{name}=\"{namespace}\""));
+                        }
+                    }
+                    canonical.extend(ordered.into_values());
                     let content =
-                        self.element_in_order(name, &attributes, |w| w.xml(None, depth - 1));
+                        self.element(name, attributes, |w| w.xml(namespaces, declared, depth - 1));
                     canonical.push_str(&format!(">{content}</{name}>"));
                 }
             }

@@ -217,6 +217,7 @@ impl RdfXmlParser {
             text: None,
             has_root: false,
             in_literal_depth: 0,
+            literal_namespaces: Vec::new(),
             known_rdf_id: HashSet::default(),
             is_end: false,
             lenient: self.lenient,
@@ -841,9 +842,19 @@ struct InternalRdfXmlParser<R> {
     text: Option<String>,
     has_root: bool,
     in_literal_depth: usize,
+    /// The namespaces that the open elements of an XML literal declare.
+    literal_namespaces: Vec<LiteralNamespace>,
     known_rdf_id: HashSet<String>,
     is_end: bool,
     lenient: bool,
+}
+
+/// A namespace that an element of an XML literal declares.
+struct LiteralNamespace {
+    depth: usize,
+    /// Empty for the default namespace.
+    prefix: Vec<u8>,
+    value: String,
 }
 
 impl<R> InternalRdfXmlParser<R> {
@@ -984,40 +995,9 @@ impl<R> InternalRdfXmlParser<R> {
 
         // Literal case
         if self.literal_writer().is_some() {
-            let mut clean_event = BytesStart::new(
-                self.reader
-                    .decoder()
-                    .decode(event.name().as_ref())?
-                    .to_string(),
-            );
-            for attr in event.attributes() {
-                let attr = attr.map_err(Error::InvalidAttr)?;
-                // The literal can't use the entities of the document.
-                let value = escape_attribute(&self.convert_attribute(&attr)?);
-                clean_event.push_attribute((attr.key.as_ref(), value.as_bytes()));
-            }
-            if self.in_literal_depth == 0 {
-                for (prefix, namespace) in self.reader.prefixes() {
-                    let mut name = b"xmlns".to_vec();
-                    if let PrefixDeclaration::Named(prefix) = prefix {
-                        name.push(b':');
-                        name.extend_from_slice(prefix);
-                    }
-                    let declared_here = event
-                        .attributes()
-                        .flatten()
-                        .any(|attr| attr.key.as_ref() == name);
-                    if !declared_here {
-                        let value = escape_attribute(&self.convert_attribute(&Attribute {
-                            key: QName(&name),
-                            value: namespace.into_inner().into(),
-                        })?);
-                        clean_event.push_attribute((name.as_slice(), value.as_bytes()));
-                    }
-                }
-            }
+            let element = self.literal_element(event)?;
             if let Some(writer) = self.literal_writer() {
-                writer.write_event(Event::Start(clean_event))?;
+                writer.write_event(Event::Start(element))?;
             }
             self.in_literal_depth += 1;
             return Ok(());
@@ -1564,6 +1544,13 @@ impl<R> InternalRdfXmlParser<R> {
                 self.reader.decoder().decode(event.name().as_ref())?,
             )))?;
             self.in_literal_depth -= 1;
+            while self
+                .literal_namespaces
+                .last()
+                .is_some_and(|namespace| namespace.depth == self.in_literal_depth)
+            {
+                self.literal_namespaces.pop();
+            }
             return Ok(());
         }
 
@@ -1571,6 +1558,112 @@ impl<R> InternalRdfXmlParser<R> {
             self.end_state(current_state, results)?;
         }
         Ok(())
+    }
+
+    /// The start of an element of an XML literal, as [Exclusive XML Canonicalization](https://www.w3.org/TR/xml-exc-c14n/)
+    /// writes it. It declares the namespaces that its own names use, unless an element of the literal
+    /// around it has done so. Namespaces and attributes have a fixed order.
+    fn literal_element(
+        &mut self,
+        event: &BytesStart<'_>,
+    ) -> Result<BytesStart<'static>, RdfXmlParseError> {
+        let name = event.name();
+        let mut prefixes = vec![name.prefix().map_or(&b""[..], |p| p.into_inner())];
+        let mut attributes = Vec::new();
+        for attribute in event.attributes() {
+            let attribute = attribute.map_err(Error::InvalidAttr)?;
+            if attribute.key.as_namespace_binding().is_some() {
+                continue;
+            }
+            // The literal can't use the entities of the document.
+            let value = escape_attribute(&self.convert_attribute(&attribute)?);
+            prefixes.extend(attribute.key.prefix().map(|p| p.into_inner()));
+            attributes.push((attribute.key, value));
+        }
+        prefixes.sort_unstable();
+        prefixes.dedup();
+        let namespaces = prefixes
+            .iter()
+            .map(|prefix| self.literal_namespace(prefix))
+            .collect::<Result<Vec<_>, _>>()?;
+
+        // Attributes are in the order of their namespaces, not of their prefixes.
+        let mut ordered = namespaces.iter().collect::<Vec<_>>();
+        ordered.sort_unstable();
+        let places = namespaces
+            .iter()
+            .map(|namespace| ordered.binary_search(&namespace).ok())
+            .collect::<Vec<_>>();
+        let place = |key: QName<'_>| {
+            let prefix = key.prefix()?.into_inner();
+            places[prefixes.binary_search(&prefix).ok()?]
+        };
+        let mut attributes = attributes
+            .into_iter()
+            .map(|(key, value)| (place(key), key.local_name().into_inner(), key, value))
+            .collect::<Vec<_>>();
+        attributes.sort_unstable_by(|a, b| (a.0, a.1).cmp(&(b.0, b.1)));
+        if attributes
+            .windows(2)
+            .any(|pair| (pair[0].0, pair[0].1) == (pair[1].0, pair[1].1))
+        {
+            return Err(RdfXmlSyntaxError::msg(
+                "An element of an XML literal has an attribute twice",
+            )
+            .into());
+        }
+
+        let decoder = self.reader.decoder();
+        let mut element = BytesStart::new(decoder.decode(name.as_ref())?.into_owned());
+        for (prefix, value) in prefixes.into_iter().zip(namespaces) {
+            // No default namespace is the same as an empty one.
+            let around = self.literal_namespaces.iter().rev();
+            let around = around
+                .filter(|namespace| namespace.prefix == prefix)
+                .map(|namespace| namespace.value.as_str())
+                .next();
+            if prefix == b"xml" || around.unwrap_or_default() == value {
+                continue;
+            }
+            let key = if prefix.is_empty() {
+                b"xmlns".to_vec()
+            } else {
+                [b"xmlns:", prefix].concat()
+            };
+            element.push_attribute((key.as_slice(), escape_attribute(&value).as_bytes()));
+            self.literal_namespaces.push(LiteralNamespace {
+                depth: self.in_literal_depth,
+                prefix: prefix.to_vec(),
+                value,
+            });
+        }
+        for (_, _, key, value) in attributes {
+            element.push_attribute((key.as_ref(), value.as_bytes()));
+        }
+        Ok(element)
+    }
+
+    /// The namespace of a prefix, or the default namespace if the prefix is empty.
+    fn literal_namespace(&self, prefix: &[u8]) -> Result<String, RdfXmlParseError> {
+        let name = if prefix.is_empty() {
+            b"a".to_vec()
+        } else {
+            [prefix, b":a"].concat()
+        };
+        match self.reader.resolve_element(QName(&name)).0 {
+            ResolveResult::Bound(namespace) => Ok(self
+                .convert_attribute(&Attribute {
+                    key: QName(b"xmlns"),
+                    value: namespace.into_inner().into(),
+                })?
+                .into_owned()),
+            ResolveResult::Unbound => Ok(String::new()),
+            ResolveResult::Unknown(prefix) => Err(RdfXmlSyntaxError::msg(format!(
+                "Unknown prefix {}:",
+                self.reader.decoder().decode(&prefix)?
+            ))
+            .into()),
+        }
     }
 
     /// The writer of the innermost element if that is an XML literal.

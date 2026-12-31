@@ -248,6 +248,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   documents with these are no longer refused: comments or CDATA sections in a text, entities
   in single quotes, a relative `xml:base`, an empty `xml:lang` or `its:dir`, an empty XML
   literal, and `about`, `ID`, `resource`, `parseType` or `type` without a prefix.
+- **RDF/XML input:** an XML literal declares only the namespaces that it uses, in a fixed
+  order, as Exclusive XML Canonicalization and the W3C tests of 2026 have it. The same XML
+  gives the same literal now, whatever namespaces the document around it declares. A prefix
+  without a declaration inside such a literal is an error.
 - **RDF/XML output:** types whose IRI doesn't end in an XML name, and blank nodes whose label
   isn't one, are written so that they can be read. A graph with such a predicate, or with a
   character that XML can't hold, is refused. Before, the document was not valid XML.
