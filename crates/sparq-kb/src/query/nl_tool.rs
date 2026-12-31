@@ -43,7 +43,7 @@ use sparq_core::Graph;
 use sparq_engine::QueryResult;
 
 use oxrdf::{NamedNode, Term};
-use spargebra::algebra::{Expression, GraphPattern, PropertyPathExpression};
+use spargebra::algebra::{AggregateExpression, Expression, GraphPattern, OrderExpression, PropertyPathExpression};
 use spargebra::term::{NamedNodePattern, TermPattern, TriplePattern};
 use spargebra::Query;
 
@@ -252,7 +252,8 @@ fn cell(c: &Option<Term>) -> String {
             .as_str()
             .rsplit(['#', '/'])
             .next()
-            .unwrap_or("")
+            .filter(|s| !s.is_empty())
+            .unwrap_or(n.as_str())
             .to_string(),
         Some(Term::Literal(l)) => {
             let v = l.value();
@@ -348,9 +349,22 @@ fn walk_pattern<F: FnMut(&str)>(p: &GraphPattern, f: &mut F) {
         | GraphPattern::Distinct { inner }
         | GraphPattern::Reduced { inner }
         | GraphPattern::Slice { inner, .. }
-        | GraphPattern::OrderBy { inner, .. }
-        | GraphPattern::Project { inner, .. }
-        | GraphPattern::Group { inner, .. } => walk_pattern(inner, f),
+        | GraphPattern::Project { inner, .. } => walk_pattern(inner, f),
+        GraphPattern::OrderBy { inner, expression } => {
+            walk_pattern(inner, f);
+            for order in expression {
+                let (OrderExpression::Asc(e) | OrderExpression::Desc(e)) = order;
+                walk_expr(e, f);
+            }
+        }
+        GraphPattern::Group { inner, aggregates, .. } => {
+            walk_pattern(inner, f);
+            for (_, aggregate) in aggregates {
+                if let AggregateExpression::FunctionCall { expr, .. } = aggregate {
+                    walk_expr(expr, f);
+                }
+            }
+        }
         GraphPattern::Extend {
             inner, expression, ..
         } => {

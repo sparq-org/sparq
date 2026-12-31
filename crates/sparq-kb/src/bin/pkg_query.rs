@@ -304,7 +304,8 @@ fn cell(c: &Option<Term>) -> String {
             .as_str()
             .rsplit(['#', '/'])
             .next()
-            .unwrap_or("")
+            .filter(|s| !s.is_empty())
+            .unwrap_or(n.as_str())
             .to_string(),
         Some(Term::Literal(l)) => {
             let s = l.value();
