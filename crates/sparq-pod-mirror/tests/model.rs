@@ -513,6 +513,36 @@ fn blank_nodes_belong_to_one_resource() {
     assert!(found.rows.iter().all(|row| row.sources.len() == 1));
 }
 
+/// The subject that the text of a blank node counts for.
+#[test]
+fn a_text_belongs_to_the_nearest_iri() {
+    let triples = [
+        "<urn:far> <urn:p> _:a",
+        "_:a <urn:p> _:b",
+        "_:b <urn:p> _:c",
+        "<urn:near> <urn:p> _:b",
+        "<urn:nearer> <urn:p> _:b",
+        "_:a <urn:p> \"one\"",
+        "_:c <urn:p> \"three\"",
+        "_:alone <urn:p> \"none\"",
+        "<urn:near> <urn:p> <<( <urn:x> <urn:p> \"quoted\" )>>",
+    ];
+    let name = format!("{}a", storage(0));
+    let documents = BTreeMap::from([(name.clone(), triples.map(str::to_owned).into())]);
+    let mut mirror = Mirror::with_transport(Arc::new(Memory(Mutex::new(vec![documents]))));
+    mirror.load(&[(&storage(0), "0")]);
+    for (word, subject) in [
+        ("one", "urn:far"),
+        ("three", "urn:near"),
+        ("none", &name[..]),
+        ("quoted", "urn:near"),
+    ] {
+        let hits = mirror.search(word, 10).hits;
+        let subjects: Vec<_> = hits.iter().map(|(p, _)| p.subject.as_str()).collect();
+        assert_eq!(subjects, [subject], "{word}");
+    }
+}
+
 #[test]
 fn a_large_pod_is_left_out() {
     let triples = (0..3).map(|i| format!("<urn:s> <urn:p> \"{i}\"")).collect();
