@@ -36,19 +36,20 @@ impl ReorderCheck<'_> {
     }
 }
 
+/// A decimal fraction written as `.1` can become `-0.1` when interned.
+/// Allow for both extra bytes on stored operands and query constants. Addition
+/// and subtraction take the larger scale, division caps it at 18, and the
+/// integer part fits in an i128. Only multiplication can add the scales.
+fn small_operand(bytes: usize) -> bool {
+    computed_strings::unconditionally_small(bytes.saturating_add(2))
+}
+
 impl crate::algebra_walk::Visitor for ReorderCheck<'_> {
     fn expression(&mut self, e: &Expression) -> bool {
         use spargebra::algebra::Function as F;
         match e {
-            // Multiplication can add decimal scales, growing the interned
-            // lexical form even when both operands are short.
             Expression::Exists(_) | Expression::Multiply(_, _) => false,
-            Expression::Variable(v) if self.available.contains(v) => {
-                computed_strings::unconditionally_small(self.term_bytes)
-            }
-            Expression::Literal(l) => {
-                computed_strings::unconditionally_small(computed_strings::literal_bytes(l))
-            }
+            Expression::Literal(l) => small_operand(computed_strings::literal_bytes(l)),
             Expression::NamedNode(n) => computed_strings::unconditionally_small(n.as_str().len()),
             Expression::FunctionCall(f, args) => match f {
                 F::Str => self.short_string(std::slice::from_ref(e)),
@@ -120,9 +121,13 @@ pub(crate) fn filter_before_bind(graph: &Graph, pattern: &GraphPattern) -> Optio
         available.remove(*variable);
     }
 
+    let term_bytes = graph.dict().term_bytes_upper_bound();
+    if !small_operand(term_bytes) {
+        return None;
+    }
     let mut safe = ReorderCheck {
         available: &available,
-        term_bytes: graph.dict().term_bytes_upper_bound(),
+        term_bytes,
         bind: false,
     };
     if !crate::algebra_walk::all_expr(expr, &mut safe) {
