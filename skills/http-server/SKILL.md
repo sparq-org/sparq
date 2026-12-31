@@ -1747,6 +1747,7 @@ env overrides the default.
 | `--update-where-timeout SECS` | `SPARQ_UPDATE_WHERE_TIMEOUT` | unset (`0`/unset = use `--query-timeout`) | **separate, typically-SHORTER writer-side WHERE deadline for SPARQL UPDATE** — bounds writer-queue **head-of-line blocking** from a slow update (the single sequenced writer is released within this window instead of holding it for the full read timeout); the update WHERE budget is `min(query_timeout, update_where_timeout)` → slow update `503` (`sq-nulp`) |
 | `--no-adaptive-commit` | `SPARQ_ADAPTIVE_COMMIT` (`0` disables) | adaptive **on** | **adaptive group-commit**: a serial interactive client commits in engine-time (µs) instead of paying a fixed group-commit window; concurrent load still batches. Pure latency change — FIFO/atomicity/durability unchanged. `--no-adaptive-commit` restores the always-windowed writer (`sq-p7kk5`) |
 | `--persist-compact-bytes N` | `SPARQ_PERSIST_COMPACT_BYTES` | `268435456` (`0`=never) | with `--persist`: compact the store in the background when its logs have N bytes and a quarter of the size of the rest; see "The store compacts itself" |
+| `--persist-in-files-bytes N` | `SPARQ_PERSIST_IN_FILES_BYTES` | `4294967296` | with `--persist`: a store of N bytes or more stays in its files; updates bring a smaller one into memory; see "A large store stays in its files" |
 | `--max-body-bytes N` | `SPARQ_MAX_BODY_BYTES` | `1048576` | body cap → `413` |
 | `--max-concurrent N` | `SPARQ_MAX_CONCURRENT` | `32` | in-flight cap, load-shed → `429` |
 | `--stale-stream-timeout SECS` | `SPARQ_STALE_STREAM_TIMEOUT` | `60` (`0`=off) | **paused readers during writes**: how long the client of a streamed JSON SELECT too large to buffer may accept no bytes while its stream keeps a superseded store generation in memory; any progress restarts it. Exceeded without a free permit → truncated with reason `snapshot-pressure`; see "Slow readers and old generations" |
@@ -2235,6 +2236,14 @@ identities and resource IRIs by design (see the privacy-boundary note above).
   keeps the logs and tries again after an hour. `0` leaves compaction to `/admin/compact`, and is
   the default on Windows, which doesn't let `DIR` be replaced while its files are served. This
   does not replace `/admin/compact` for erasure: deleted values stay in the dictionary on disk.
+- **A large store stays in its files.** Queries read a `--persist` store from its files, and the
+  operating system keeps in memory what they need. New changes are held in memory. Every few
+  thousand changes the server folds them into the indexes: for a store below
+  `--persist-in-files-bytes` (4 GiB) in memory, which then holds a copy of the whole store, and
+  for a larger one in the files, by the compaction in the background. That one also starts at
+  about a million changes, however short the logs are. A lower limit saves memory, but every
+  compaction writes the whole store anew, and until then each commit copies the changes in
+  memory. Without the compaction (`--persist-compact-bytes 0`) every store gets into memory.
 - **Durable UPDATE journals include named-graph existence.** One committed frame records
   inserts, deletes, creates and drops in order. Recovery supports both the previous data-only
   journal and the current operation format. A failed journal materialization or indeterminate

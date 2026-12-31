@@ -4,7 +4,7 @@
 //! Usage:
 //!   sparq-server --health-probe [--health-probe-addr 127.0.0.1:3030]
 //!   sparq-server [--addr 127.0.0.1:3030] [--allow-remote] [--format turtle]
-//!                [--persist DIR] [--persist-compact-bytes N]
+//!                [--persist DIR] [--persist-compact-bytes N] [--persist-in-files-bytes N]
 //!                [--auth-token TOKEN] [--auth-token-read]
 //!                [--query-timeout SECS] [--update-where-timeout SECS] [--max-body-bytes N] [--max-concurrent N]
 //!                [--max-stale-streams N] [--stale-stream-timeout SECS]
@@ -28,7 +28,9 @@
 //! `--persist` the server is purely in-memory and updates are LOST on restart (the historical
 //! behaviour). When the logs reach `--persist-compact-bytes` (env `SPARQ_PERSIST_COMPACT_BYTES`,
 //! 256 MiB by default, 0 = never, the default on Windows) and a quarter of the size of the rest,
-//! the server compacts the store in the background. See crates/sparq-server/README.md -> "Durable persistence".
+//! the server compacts the store in the background. A store of `--persist-in-files-bytes` (env
+//! `SPARQ_PERSIST_IN_FILES_BYTES`, 4 GiB by default) or more stays in its files, and only new
+//! changes are held in memory; updates bring a smaller one into memory. See crates/sparq-server/README.md -> "Durable persistence".
 //!
 //! SERVICE federation (`service` build feature) is DENY-ALL by default: a `SERVICE <iri>`
 //! clause reaches NOTHING unless its host is allowlisted via `--service-allow` (repeatable;
@@ -479,6 +481,11 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                 config.persist_compact_bytes =
                     n.parse().map_err(|e| format!("--persist-compact-bytes {n}: {e}"))?;
             }
+            "--persist-in-files-bytes" => {
+                let n = args.next().ok_or("--persist-in-files-bytes requires a number of bytes")?;
+                config.persist_in_files_bytes =
+                    n.parse().map_err(|e| format!("--persist-in-files-bytes {n}: {e}"))?;
+            }
             // sq-o5bi: RESTORE-ON-START from a backup artifact (the bootstrap
             // primitive for horizontal-scaling stage-2 + the base of PITR). Off by default
             // (env SPARQ_RESTORE=<file>). Fail-closed: a corrupt artifact aborts startup.
@@ -740,7 +747,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                 };
                 eprintln!(
                     "usage: sparq-server [--addr HOST:PORT] [--allow-remote] [--persist DIR] \
-                     [--persist-compact-bytes N] \
+                     [--persist-compact-bytes N] [--persist-in-files-bytes N] \
                      [--auth-token TOKEN] [--auth-token-read] [--format FMT] \
                      [--query-timeout SECS] [--update-where-timeout SECS] [--no-adaptive-commit] [--header-read-timeout SECS] \
                      [--max-body-bytes N] [--max-concurrent N] [--max-stale-streams N] [--stale-stream-timeout SECS] \
@@ -763,7 +770,10 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                      (updates lost on restart). The server compacts the store in the background \
                      when its logs reach --persist-compact-bytes N (env \
                      SPARQ_PERSIST_COMPACT_BYTES, default 268435456, on Windows 0; 0 = only on POST \
-                     /admin/compact) and a quarter of the size of the rest.\n  \
+                     /admin/compact) and a quarter of the size of the rest. A store of \
+                     --persist-in-files-bytes N (env SPARQ_PERSIST_IN_FILES_BYTES, default \
+                     4294967296) or more stays in its files; updates bring a smaller one into \
+                     memory.\n  \
                      AUTH: --auth-token TOKEN (env SPARQ_AUTH_TOKEN) requires \
                      'Authorization: Bearer TOKEN' on every WRITE (SPARQL Update + GSP \
                      PUT/POST/DELETE) -> 401 + 'WWW-Authenticate: Bearer' otherwise \

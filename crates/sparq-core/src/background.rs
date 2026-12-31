@@ -88,6 +88,16 @@ impl Compaction {
     }
 }
 
+impl WrittenCompaction {
+    /// The size of the new base.
+    ///
+    /// # Errors
+    /// Its directory cannot be read.
+    pub fn size(&self) -> std::io::Result<StoreSize> {
+        StoreSize::of(&self.base.new_dir)
+    }
+}
+
 impl Graph {
     /// Starts to compact a store that goes on to take updates, where [`compact`](Self::compact)
     /// blocks it until the new base is written. [`Compaction::write`] writes that on another

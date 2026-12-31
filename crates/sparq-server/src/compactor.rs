@@ -3,8 +3,8 @@
 //! The writer thread has the store, and commits go on while a thread of the [`Compactor`] writes
 //! the new base: the writer only starts the compaction and puts the finished base in place.
 
-use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{mpsc, Arc, Mutex, MutexGuard, PoisonError, Weak};
 use std::time::{Duration, Instant};
 
@@ -12,6 +12,10 @@ use sparq_core::{Compaction, StoreSize, WrittenCompaction};
 
 /// A compaction writes the whole store anew, so it waits for logs of this part of its size.
 const PART_OF_BASE: u64 = 4;
+
+/// How many changes a graph that is served from the files of the store holds in memory at most
+/// before they go into the files: every commit copies them.
+const MAX_PENDING: usize = if cfg!(test) { 100 } else { 1 << 20 };
 
 /// How often the thread looks at the logs.
 const INTERVAL: Duration = Duration::from_millis(if cfg!(test) { 10 } else { 60_000 });
@@ -39,6 +43,11 @@ pub(crate) struct StoreTasks {
     begun: Mutex<Option<Compaction>>,
     /// Whether something was committed since the thread last looked.
     pub(crate) changed: AtomicBool,
+    /// Whether the store is so large that it is served from its files. If not, the server folds
+    /// the changes that it holds in memory into indexes in memory, and serves those.
+    in_files: AtomicBool,
+    /// The changes that the served graph holds in memory if the store is `in_files`.
+    pending: AtomicUsize,
 }
 
 impl StoreTasks {
@@ -50,6 +59,27 @@ impl StoreTasks {
     /// What the writer is to do now.
     pub(crate) fn take(&self) -> StoreTask {
         lock(&self.task).take().unwrap_or(StoreTask::Vacuum)
+    }
+
+    pub(crate) fn in_files(&self) -> bool {
+        self.in_files.load(Ordering::Relaxed)
+    }
+
+    fn set_in_files(&self, in_files: bool) {
+        self.in_files.store(in_files, Ordering::Relaxed);
+    }
+
+    /// Decides whether the store in `dir`, whose files are being served, stays in them, as it
+    /// does from a size of `in_files` on.
+    pub(crate) fn look_at(&self, dir: &Path, in_files: u64) -> Result<(), String> {
+        let size = StoreSize::of(dir).map_err(|e| format!("the size of {}: {e}", dir.display()))?;
+        self.set_in_files(size.base >= in_files);
+        Ok(())
+    }
+
+    /// The writer reports what the served graph now holds in memory.
+    pub(crate) fn set_pending(&self, changes: usize) {
+        self.pending.store(changes, Ordering::Relaxed);
     }
 
     /// The writer's answer to [`StoreTask::Begin`].
@@ -92,10 +122,12 @@ pub(crate) struct Compactor {
 
 impl Compactor {
     /// Compacts the store in `dir` whenever its logs have at least `bytes`, and a quarter of the
-    /// size of the rest.
+    /// size of the rest. From a size of `in_files` on it is served from its files, and also
+    /// compacted when there are many changes in memory.
     pub(crate) fn spawn<W: Maintain>(
         dir: PathBuf,
         bytes: u64,
+        in_files: u64,
         writer: Weak<W>,
         tasks: Arc<StoreTasks>,
     ) -> std::io::Result<Self> {
@@ -111,12 +143,13 @@ impl Compactor {
                 }
                 let started = Instant::now();
                 let size = StoreSize::of(&dir).map_err(|e| e.to_string());
-                let compacted = match size.and_then(|size| due(&size, bytes)) {
+                let pending = tasks.pending.load(Ordering::Relaxed);
+                let compacted = match size.and_then(|size| due(&size, bytes, pending)) {
                     Ok(false) => {
                         wait = INTERVAL.max(started.elapsed() * REST);
                         continue;
                     }
-                    Ok(true) => compact(&writer, &tasks),
+                    Ok(true) => compact(&writer, &tasks, in_files),
                     Err(e) => Err(e),
                 };
                 match compacted {
@@ -141,10 +174,10 @@ impl Compactor {
     }
 }
 
-/// Whether the logs are long enough. An error if the new base would take the space that updates
-/// need.
-fn due(size: &StoreSize, bytes: u64) -> Result<bool, String> {
-    if size.logs < bytes.max(size.base / PART_OF_BASE) {
+/// Whether the logs are long enough, or enough changes are in memory. An error if the new base
+/// would take the space that updates need.
+fn due(size: &StoreSize, bytes: u64, pending: usize) -> Result<bool, String> {
+    if size.logs < bytes.max(size.base / PART_OF_BASE) && pending < MAX_PENDING {
         return Ok(false);
     }
     match size.free {
@@ -155,7 +188,7 @@ fn due(size: &StoreSize, bytes: u64) -> Result<bool, String> {
     }
 }
 
-fn compact<W: Maintain>(writer: &Weak<W>, tasks: &StoreTasks) -> Result<(), String> {
+fn compact<W: Maintain>(writer: &Weak<W>, tasks: &StoreTasks, in_files: u64) -> Result<(), String> {
     let turn = tasks.turn();
     // The writer must be able to end while the base is written.
     let run = |task| match writer.upgrade() {
@@ -167,7 +200,10 @@ fn compact<W: Maintain>(writer: &Weak<W>, tasks: &StoreTasks) -> Result<(), Stri
         return Ok(()); // nothing was pending
     };
     let written = begun.write().map_err(|e| e.to_string())?;
-    run(StoreTask::Finish(Box::new(written)))
+    let size = written.size().map_err(|e| e.to_string())?;
+    let before = tasks.in_files();
+    tasks.set_in_files(size.base >= in_files);
+    run(StoreTask::Finish(Box::new(written))).inspect_err(|_| tasks.set_in_files(before))
 }
 
 #[cfg(test)]

@@ -28,10 +28,16 @@ impl Drop for Scratch {
     }
 }
 
+/// A server that never serves a store from its files.
 fn server(dir: &Path, compact_bytes: u64) -> AppState {
+    server_in_files(dir, compact_bytes, u64::MAX)
+}
+
+fn server_in_files(dir: &Path, compact_bytes: u64, in_files: u64) -> AppState {
     let config = ServerConfig {
         persist_dir: Some(dir.to_owned()),
         persist_compact_bytes: compact_bytes,
+        persist_in_files_bytes: in_files,
         ..ServerConfig::default()
     };
     // The last server may be writing a base, which holds locks until it is done.
@@ -172,28 +178,197 @@ fn a_vacuum_waits_for_its_turn() {
 #[cfg(all(feature = "backup", not(windows)))]
 #[test]
 fn a_restore_waits_for_its_turn() {
-    let scratch = Scratch::new("restore");
+    for in_files in [0, u64::MAX] {
+        let scratch = Scratch::new("restore");
+        let dir = scratch.store();
+        let state = server_in_files(&dir, 1, in_files);
+        insert(&state, 0);
+        let mut artifact = Vec::new();
+        state.export_backup(&mut artifact).unwrap();
+        let expected = values(&state);
+        for n in 1..40 {
+            insert(&state, n);
+            if n % 4 == 0 {
+                state.restore_from(&artifact[..], true).unwrap();
+                assert_eq!(values(&state), expected);
+            }
+        }
+        state.restore_from(&artifact[..], true).unwrap();
+        drop(state);
+        assert_eq!(values(&server(&dir, 0)), expected);
+    }
+}
+
+/// The size of the restored store counts, not that of the one before.
+#[cfg(all(feature = "backup", not(windows)))]
+#[test]
+fn a_restored_store_can_be_large_enough_for_its_files() {
+    let scratch = Scratch::new("restored");
     let dir = scratch.store();
-    let state = server(&dir, 1);
-    insert(&state, 0);
+    let large = AppState::new(Graph::new());
+    let long = "x".repeat(300_000);
+    large.apply_update(&format!("INSERT DATA {{ <http://e/s> <http://e/p> \"{long}\" }}")).unwrap();
     let mut artifact = Vec::new();
-    state.export_backup(&mut artifact).unwrap();
-    let expected = values(&state);
-    for n in 1..40 {
-        insert(&state, n);
-        if n % 4 == 0 {
-            state.restore_from(&artifact[..], true).unwrap();
-            assert_eq!(values(&state), expected);
+    large.export_backup(&mut artifact).unwrap();
+    let state = server_in_files(&dir, LONG, 300_000);
+    let inserts = |from: usize| {
+        for n in from..from + 2 * MAX_PENDING {
+            insert(&state, n);
+        }
+        std::thread::sleep(INTERVAL * 10);
+        insert(&state, from);
+        pending(&state)
+    };
+    assert!(inserts(0) > MAX_PENDING);
+    state.restore_from(&artifact[..], true).unwrap();
+    inserts(0);
+    until("a compaction", || inserts(1000) < 4 * MAX_PENDING);
+}
+
+/// The names of the graphs that the server has, also of empty ones, sorted.
+fn graphs(state: &AppState) -> Vec<String> {
+    let pin = state.current();
+    let mut names: Vec<_> = pin.snapshot().named().iter().map(|(name, _)| name.to_string()).collect();
+    names.sort();
+    names
+}
+
+/// The changes that the served graph holds in memory.
+fn pending(state: &AppState) -> usize {
+    state.current().snapshot().pending_delta_len()
+}
+
+/// Longer than any log here, so that only the changes in memory lead to a compaction.
+#[cfg(not(windows))]
+const LONG: u64 = 1 << 40;
+
+#[cfg(not(windows))]
+#[test]
+fn a_large_store_is_served_from_its_files() {
+    let scratch = Scratch::new("files");
+    let dir = scratch.store();
+    let state = server_in_files(&dir, LONG, 0);
+    let all_in_memory = AppState::new(Graph::new());
+    let mut moves = 0;
+    let started = Instant::now();
+    for n in 0.. {
+        assert!(started.elapsed() < Duration::from_secs(60), "{moves} moves");
+        let before = pending(&state);
+        let update = match n % 10 {
+            7 => format!("CREATE SILENT GRAPH <http://e/empty{}>", n % 3),
+            8 => format!("DELETE DATA {{ {} }}", data(n / 2)),
+            9 => format!("DROP SILENT GRAPH <http://e/g{}>", n % 5),
+            _ => format!("INSERT DATA {{ {} . {} }}", data(n), data(n + 1000)),
+        };
+        state.apply_update(&update).unwrap();
+        all_in_memory.apply_update(&update).unwrap();
+        // Its files have the changes now, and the changes of this update alone are left, or
+        // also those that came while the files were written.
+        if pending(&state) < before && n % 10 < 7 {
+            moves += 1;
+            assert_eq!(values(&state), values(&all_in_memory), "after {n} updates");
+            assert_eq!(graphs(&state), graphs(&all_in_memory), "after {n} updates");
+        }
+        if moves == 4 {
+            break;
         }
     }
-    state.restore_from(&artifact[..], true).unwrap();
+    let expected = values(&all_in_memory);
     drop(state);
-    assert_eq!(values(&server(&dir, 0)), expected);
+    assert_eq!(values(&server_in_files(&dir, 0, 0)), expected);
+}
+
+#[cfg(not(windows))]
+#[test]
+fn a_small_store_moves_to_its_files_when_it_has_grown() {
+    let scratch = Scratch::new("grown");
+    let dir = scratch.store();
+    // The first log of this length is compacted, and leaves a store that is large enough.
+    let state = server_in_files(&dir, 200_000, 300_000);
+    for n in 0..200 {
+        insert(&state, n);
+    }
+    std::thread::sleep(INTERVAL * 10);
+    assert!(pending(&state) > 200, "too small for its files, and nothing to compact yet");
+    let long = "x".repeat(300_000);
+    state.apply_update(&format!("INSERT DATA {{ <http://e/s> <http://e/p> \"{long}\" }}")).unwrap();
+    until("an empty log", || size(&dir).is_some_and(|size| size.logs == 0));
+    insert(&state, 200);
+    assert!(pending(&state) < 10, "{}", pending(&state));
+    // From now on many changes in memory are enough.
+    let before = values(&state).len();
+    for n in 201..=600 {
+        insert(&state, n);
+    }
+    until("a compaction", || {
+        state.apply_update("INSERT DATA { <http://e/s> <http://e/p> 1 }").unwrap();
+        pending(&state) < MAX_PENDING
+    });
+    assert_eq!(values(&state).len(), before + 401);
+}
+
+/// A vacuum gives the files new contents, so the server must not go on to read the old ones.
+#[cfg(not(windows))]
+#[test]
+fn after_a_vacuum_the_new_files_are_served() {
+    for in_files in [0, u64::MAX] {
+        let scratch = Scratch::new("vacuumed");
+        let dir = scratch.store();
+        let state = server_in_files(&dir, LONG, in_files);
+        for n in 0..20 {
+            insert(&state, n);
+        }
+        state.compact().unwrap();
+        assert!(pending(&state) > 20);
+        insert(&state, 20);
+        assert_eq!(pending(&state) < 10, in_files == 0);
+        assert_eq!(values(&state).len(), 21);
+    }
+}
+
+/// Without compactions the changes could only stay in memory, so they are folded there.
+#[test]
+fn without_compactions_no_store_stays_in_its_files() {
+    let scratch = Scratch::new("never");
+    let dir = scratch.store();
+    let state = server_in_files(&dir, 0, 0);
+    for n in 0..10 {
+        let data: Vec<_> = (n * 1000..(n + 1) * 1000).map(data).collect();
+        state.apply_update(&format!("INSERT DATA {{ {} }}", data.join(" . "))).unwrap();
+    }
+    assert!(pending(&state) < 16_384, "{}", pending(&state));
+    assert_eq!(values(&state).len(), 10_000);
+}
+
+/// A new base that can't be put in place leaves everything as it was.
+#[test]
+fn a_failed_swap_leaves_the_server_as_it_was() {
+    struct Fails(Arc<StoreTasks>, Mutex<Graph>);
+    impl Maintain for Fails {
+        fn run_maintenance(&self) -> Result<(), String> {
+            match self.0.take() {
+                StoreTask::Begin => self.0.begun(lock(&self.1).begin_compaction().unwrap()),
+                _ => {
+                    assert!(self.0.in_files());
+                    return Err("no".to_owned());
+                }
+            }
+            Ok(())
+        }
+    }
+    let scratch = Scratch::new("swap");
+    let mut graph = Graph::open_or_create(&scratch.store(), &Graph::new()).unwrap();
+    sparq_engine::update_in_place(&mut graph, "INSERT DATA { <http://e/s> <http://e/p> 1 }").unwrap();
+    let tasks = Arc::<StoreTasks>::default();
+    let writer = Arc::new(Fails(Arc::clone(&tasks), Mutex::new(graph)));
+    assert_eq!(compact(&Arc::downgrade(&writer), &tasks, 0), Err("no".to_owned()));
+    assert!(!tasks.in_files());
 }
 
 #[test]
 fn short_logs_and_full_volumes_wait() {
     let size = |logs, base, free| StoreSize { logs, base, free };
+    let due = |size: &StoreSize, bytes| due(size, bytes, MAX_PENDING - 1);
     assert_eq!(due(&size(99, 0, None), 100), Ok(false));
     assert_eq!(due(&size(100, 0, None), 100), Ok(true));
     assert_eq!(due(&size(100, 400, None), 100), Ok(true));
@@ -201,6 +376,8 @@ fn short_logs_and_full_volumes_wait() {
     assert_eq!(due(&size(100, 300, Some(500)), 100), Ok(true));
     assert!(due(&size(100, 300, Some(499)), 100).unwrap_err().contains("499"));
     assert_eq!(due(&size(99, 300, Some(0)), 100), Ok(false), "nothing to complain about yet");
+    assert_eq!(super::due(&size(1, 300, None), 100, MAX_PENDING), Ok(true));
+    assert!(super::due(&size(1, 300, Some(0)), 100, MAX_PENDING).is_err());
 }
 
 /// A writer that refuses everything.
@@ -223,7 +400,7 @@ fn a_failure_is_tried_again_after_a_pause() {
     let writer = Arc::new(Refuses(Arc::clone(&tasks), AtomicUsize::new(0)));
     let started = Instant::now();
     let compactor =
-        Compactor::spawn(scratch.store(), 1, Arc::downgrade(&writer), Arc::clone(&tasks)).unwrap();
+        Compactor::spawn(scratch.store(), 1, 0, Arc::downgrade(&writer), Arc::clone(&tasks)).unwrap();
     let tries = || writer.1.load(Ordering::Relaxed);
     until("the first try", || tries() == 1);
     until("the second try", || tries() == 2);
@@ -241,7 +418,7 @@ fn it_looks_only_after_commits() {
     let tasks = Arc::<StoreTasks>::default();
     let writer = Arc::new(Refuses(Arc::clone(&tasks), AtomicUsize::new(0)));
     let _compactor =
-        Compactor::spawn(scratch.store(), 1, Arc::downgrade(&writer), Arc::clone(&tasks)).unwrap();
+        Compactor::spawn(scratch.store(), 1, 0, Arc::downgrade(&writer), Arc::clone(&tasks)).unwrap();
     until("the first look", || !tasks.changed.load(Ordering::Relaxed));
     std::fs::write(&log, "changes").unwrap();
     std::thread::sleep(INTERVAL * 10);

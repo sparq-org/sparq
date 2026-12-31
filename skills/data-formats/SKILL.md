@@ -1100,7 +1100,8 @@ Rules that follow:
   any thread, while the graph is read and changed; `finish_compaction(written)?` then adds the
   changes made meanwhile and swaps the base in. Until then, or until the value is dropped, other
   rewrites of the store fail. `StoreSize::of(dir)?` says how long the logs are (`logs`), the rest
-  (`base`), and what a compaction needs on the volume (`needed()`, `free`).
+  (`base`), and what a compaction needs on the volume (`needed()`, `free`);
+  `WrittenCompaction::size()?` gives the same for the new base.
 - **A failed swap** (`compact`, `vacuum`, `restore_in_place`) leaves the directory old-or-new,
   never lost: it is recovered at once, under the graph's lock. Completed, the call succeeds and
   the graph is the new store; rolled back, the error is returned and the graph keeps logging to

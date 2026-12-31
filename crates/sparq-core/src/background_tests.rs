@@ -224,6 +224,8 @@ fn nothing_else_rewrites_the_store_until_the_compaction_ends() {
         graph.check_writable().unwrap();
     }
     let written = compaction.write().unwrap();
+    let size = written.size().unwrap();
+    assert!(size.logs == 0 && size.base > 100, "{size:?}");
     assert!(graph.compact().is_err());
     // The new base belongs to this store alone.
     let other = tmp.0.join("other");

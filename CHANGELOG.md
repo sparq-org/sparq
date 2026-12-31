@@ -9,6 +9,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **`sparq-server --persist` leaves a large store in its files.** Until now the server held the
+  whole store in memory once it had taken a few thousand changes, however large it was. From
+  4 GiB on it now keeps only the new changes in memory, and the compaction in the background
+  puts them into the files. Set `--persist-in-files-bytes` (`SPARQ_PERSIST_IN_FILES_BYTES`) to
+  another size.
 - **`sparq-server --persist` compacts its store by itself.** Until now only
   `POST /admin/compact` and `sparq-cli compact` shortened its logs, so that they grew with
   every update, and with them the time a restart takes. The server now writes a new base in
