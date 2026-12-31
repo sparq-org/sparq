@@ -1254,10 +1254,12 @@ pub fn apply_effects(graph: &mut Graph, effects: &[UpdateEffect]) -> Result<(), 
 /// Why [`apply_effects_checked`] failed, and whether it changed `graph` first.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ApplyError {
-    /// `false` when the commit point refused the effects unwritten (the journal takes no
-    /// commit after a failed one until the graph is reopened): nothing is applied in memory
-    /// or in the journal. `true` for any other failure: the journal may hold the effects (a
-    /// reopen may replay them), and part of them may be applied in memory.
+    /// `false` when the commit point refused the effects or did not write them in full (the
+    /// journal takes no commit after a failed one until the graph is reopened): nothing is
+    /// applied in memory, and no reopen replays them. `true` for any other failure: the journal
+    /// may hold the effects (a reopen replays them, unless
+    /// [`Graph::has_unsettled_txn`] says that this is not known), and part of them may be
+    /// applied in memory.
     pub applied: bool,
     /// The failure.
     pub message: String,

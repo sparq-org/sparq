@@ -53,7 +53,7 @@
 //! | `415 Unsupported Media Type` | POST query/update with an unsupported `Content-Type` | **permanent** | send a supported content type |
 //! | `429 Too Many Requests` | in-flight concurrency cap (`--max-concurrent`) tripped; the request was **shed, never started** | **TRANSIENT** | back off and retry -- the work was not done |
 //! | `503 Service Unavailable` | query/UPDATE **timeout** (`--query-timeout`); **durable-write** error on the `--persist` mirror (write refused, NOT applied); a subscription registration refused for capacity | **TRANSIENT** | back off and retry; a timeout may also warrant simplifying the query |
-//! | `500 Internal Server Error` | a handler panic (caught, connection kept alive) or an unclassified engine execution error | **treat as permanent** | a `500` is a server bug, not a load signal -- do not hot-retry; surface it |
+//! | `500 Internal Server Error` | a handler panic (caught, connection kept alive) or an unclassified engine execution error; an update that **may or may not be kept**, because the disk failed to sync it or the writer failed | **treat as permanent** | a `500` is a server bug or a failing disk, not a load signal -- do not hot-retry; surface it. Look at the data before you repeat an update |
 //!
 //! ## Transient vs permanent -- the rule a classifier should encode
 //!
@@ -79,7 +79,8 @@
 //! - **`500` is NOT a transient class here.** It is a caught panic or an unclassified internal
 //!     error -- a defect, not back-pressure. A client may surface it, but should not treat it as
 //!     "retry will clear it" the way it treats `503`. (A classifier MAY choose a single bounded
-//!     retry for `500` to ride out a flaky deploy, but it must not loop on it.)
+//!     retry for `500` to ride out a flaky deploy, but it must not loop on it, and must not
+//!     retry an update by itself: a `500` can mean that the update was kept.)
 //!
 //! ## Honest boundaries (do not over-rely)
 //!

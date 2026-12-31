@@ -707,6 +707,11 @@ impl DirLock {
         }
     }
 
+    /// Whether this is the exclusive lock of the store in the resolved `dir`.
+    pub(crate) fn is_writable_holder_of(&self, dir: &Path) -> bool {
+        !self.shared && self.inside.as_ref().is_some_and(|(held, _)| held == dir)
+    }
+
     /// Whether this holder has the outside lock (beside the directory): what renaming the
     /// directory needs.
     pub fn holds_outside(&self) -> bool {

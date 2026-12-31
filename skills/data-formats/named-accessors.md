@@ -49,11 +49,15 @@ ordinary slot removals do not scan those records, and a whole-tree swap prunes t
 With `mmap`, `TxnOp::Insert { slot, triple }`, `Delete { slot, triple }`, `Create(name)` and
 `Drop(name)` are the ordered journal vocabulary. `slot: None` names the default graph;
 `Some(name)` names a named graph. `commit_txn_ops(&ops)` records one frame;
-`commit_txn_ops_checked(&ops)` reports errors as `(possibly_written, message)`. The caller
+`commit_txn_ops_checked(&ops)` reports errors as `(possibly_written, message)`: `false` for a
+frame that was refused or not written in full, which a reopen drops. The caller
 materializes those operations through the durable graph methods, then calls `finish_txn()`.
 Call `clear_txn()` for an immediate checkpoint instead. Named layout changes within a
 frame are published at checkpoint, after dirty WALs and new slot markers are synced.
-If materialization fails, call `poison_txn()` and reopen the store before accepting more writes.
+If materialization fails, call `poison_txn()` and reopen the store before accepting more writes:
+the reopen finishes the frame. `reopen_in_place(dir)` does that under the lock the graph holds,
+also while forks of it are read. Only after a commit that failed to sync a whole frame
+(`has_unsettled_txn()`) does it take the reopen to know whether the frame is kept.
 A frame that creates graphs is refused before it is written when slot ids are nearly exhausted.
 The existing tuple-based `commit_txn` methods remain available for triple-only operations.
 Recovery reads the previous journal format as well as the operation format.

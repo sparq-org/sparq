@@ -2149,6 +2149,11 @@ fn open_or_create_durable(dir: &std::path::Path, seed: Graph) -> Result<Graph, S
 /// default 400 (client error). Never leaves the process — stripped before the message
 /// reaches the client.
 const DURABLE_UNAVAILABLE_PREFIX: &str = "\u{1}durable-unavailable\u{1}";
+/// Marks, inside such an error, a write of which nobody knows yet whether the store kept it. It maps
+/// to HTTP 500: a client that repeats a 503 by itself could apply the update twice.
+const OUTCOME_UNKNOWN: &str = "\u{1}outcome-unknown\u{1}";
+/// Marks a write that found the writer thread gone, or lost it before the answer.
+const WRITER_FAILED: &str = "\u{1}writer-failed\u{1}";
 #[cfg(feature = "shacl")]
 const SHACL_GUARD_REJECTED_PREFIX: &str = "\u{1}shacl-guard-rejected\u{1}";
 /// (PR #1999 security review) Marker for a write the SHACL guard refused because
@@ -2225,8 +2230,16 @@ struct ServerApplier {
 /// `BNODE()`) and could re-fetch different `LOAD <remote>` content, so the durable state could
 /// diverge from the already-acked in-memory state. Replaying the captured delta makes the durable
 /// phase deterministic by construction — the durable graph receives the identical resolved triples.
+///
+/// A store that failed to write takes nothing more until it is opened again, which finishes the
+/// failed write from the journal or drops it. The next write does that ([`recover`](Self::recover)),
+/// and is refused if it fails too, for example because the disk is still full.
 struct DurableStore {
+    dir: std::path::PathBuf,
     graph: Graph,
+    /// The store may have kept a write that its client was not told of, so the next generation
+    /// starts from the store and not from the one being served.
+    ahead: bool,
     batch: Vec<sparq_engine::UpdateEffect>,
     /// A restore replaced the store on disk, but its snapshot could not be built, so the ring
     /// still serves the data from before it. Updates are evaluated on what the ring serves, so
@@ -2247,9 +2260,11 @@ struct DurableStore {
 }
 
 impl DurableStore {
-    fn new(graph: Graph) -> Self {
+    fn new(dir: std::path::PathBuf, graph: Graph) -> Self {
         DurableStore {
+            dir,
             graph,
+            ahead: false,
             batch: Vec::new(),
             restored_unserved: false,
             #[cfg(all(test, feature = "backup"))]
@@ -2272,7 +2287,40 @@ impl DurableStore {
                 return Err(e);
             }
         }
-        sparq_engine::apply_effects(&mut self.graph, &batch)
+        match sparq_engine::apply_effects_checked(&mut self.graph, &batch) {
+            Ok(()) => {}
+            Err(e) if !e.applied => return Err(e.message),
+            Err(e) if self.graph.has_unsettled_txn() => {
+                return Err(format!("{OUTCOME_UNKNOWN}{}", e.message));
+            }
+            Err(e) => {
+                tracing::warn!(target: "sparq_server", detail = %e.message, "the durable store failed after it committed a write; the write is kept, and the next one opens the store again");
+            }
+        }
+        self.ahead = false;
+        Ok(())
+    }
+
+    fn reopen(&mut self) -> Result<(), String> {
+        self.graph
+            .reopen_in_place(&self.dir)
+            .and_then(|()| self.graph.open_all_named())
+            .map_err(|e| format!("opening persist dir {} again: {e}", self.dir.display()))
+    }
+
+    /// Before a batch or maintenance: opens a store again that takes no more writes. If that fails,
+    /// `graph` refuses the batch when it is committed.
+    fn recover(&mut self) {
+        if self.graph.check_writable().is_err() {
+            self.ahead = true;
+            if let Err(e) = self.reopen() {
+                // The root can be writable even though a named slot failed to open. Keep the
+                // published snapshot for reads and refuse this batch at seal (503). Otherwise
+                // forking the incomplete store turns the I/O failure into a bad request (400).
+                self.graph.poison_txn();
+                tracing::warn!(target: "sparq_server", detail = %e, "the durable store takes no writes");
+            }
+        }
     }
 
     /// `Err` while the store on disk is not the one being served (see `restored_unserved`).
@@ -2285,6 +2333,7 @@ impl DurableStore {
 
     /// Replace the store with `fresh`, returning the snapshot to serve.
     fn restore(&mut self, fresh: Graph) -> Result<Graph, String> {
+        self.recover();
         // The swap targets the directory the durable graph is backed by, under the lock it holds:
         // its WAL handle is released first (its `wal.log` is renamed away with the directory),
         // and the graph becomes the restored one, so subsequent updates WAL-append to it.
@@ -2298,6 +2347,7 @@ impl DurableStore {
         // The restored named graphs are unopened, and this opens them all.
         let served = self.graph.try_fork();
         self.restored_unserved = served.is_err();
+        self.ahead = false;
         served.map_err(|e| format!("{RESTORED_UNSERVED}: {e}"))
     }
 
@@ -2329,6 +2379,7 @@ impl DurableStore {
         // GRAPH (e.g. a personal-data literal) is physically purged from the on-disk dict blob,
         // not just from the triple indexes. `compact` keeps the dict for O(triples) folding,
         // which would leave the orphaned bytes on disk — not erasure-complete.
+        self.recover();
         self.graph.vacuum()
     }
 }
@@ -2364,11 +2415,11 @@ impl ServerApplier {
     /// (sq-7cxr, gh-44) An applier whose committed batches are also mirrored to
     /// `graph` — a directory-backed [`Graph`] opened/created at `--persist <DIR>`. Every
     /// committed batch is re-applied to it WAL-durably in [`seal`] before publish.
-    fn with_durable(config: Arc<ServerConfig>, graph: Graph) -> Self {
+    fn with_durable(config: Arc<ServerConfig>, dir: std::path::PathBuf, graph: Graph) -> Self {
         Self {
             inner: GraphApplier::default(),
             config,
-            durable: Some(DurableStore::new(graph)),
+            durable: Some(DurableStore::new(dir, graph)),
             #[cfg(feature = "query-registry")]
             running_queries: Arc::new(QueryRegistry::default()),
             slow_queries: SlowQueries::default(),
@@ -2386,10 +2437,17 @@ impl ApplyUpdates for ServerApplier {
         // (sq-7cxr) A fresh attempt (first fork of a batch OR a re-fork during the
         // writer's failure replay) restarts the durable batch buffer; only the updates that go
         // on to apply cleanly are re-accumulated, so `seal` mirrors exactly the published set.
+        self.slow_batch.clear();
+        let mut base = base;
         if let Some(d) = &mut self.durable {
             d.batch.clear();
+            if !d.restored_unserved {
+                d.recover();
+                if d.ahead && d.graph.check_writable().is_ok() {
+                    base = &d.graph;
+                }
+            }
         }
-        self.slow_batch.clear();
         with_engine_scope(&self.config, || self.inner.fork(base))
     }
 
@@ -2555,8 +2613,8 @@ impl ApplyUpdates for ServerApplier {
     /// FAIL-CLOSED: `fresh` is fully built before this runs. A failure part-way through the swap
     /// is recovered at once: completed (the restore succeeded) or rolled back (an error; the old
     /// store is intact and the durable graph keeps writing to it). When neither works the
-    /// durable graph is frozen and refuses every later update until the server re-opens the
-    /// directory; a crash mid-swap heals to old-or-new on the next open. When the swap succeeds but
+    /// durable graph is frozen until a later write can open the directory again
+    /// ([`DurableStore::recover`]); a crash mid-swap heals to old-or-new on the next open. When the swap succeeds but
     /// a restored named graph cannot be opened for the snapshot, that is an error too: the
     /// directory holds the restored data, readers keep the last published snapshot, and updates
     /// and compaction are refused until a restore succeeds or a restart. An in-memory applier
@@ -3189,7 +3247,7 @@ impl AppState {
                 // Seed the ring from an independent snapshot so the ring's lineage and the
                 // durable graph are distinct objects (the durable graph keeps its WAL; the
                 // ring's published snapshots are pure in-memory forks queried concurrently).
-                (g.snapshot().into_graph(), Some(g))
+                (g.snapshot().into_graph(), Some((dir.clone(), g)))
             }
             None => (graph, None),
         };
@@ -3211,9 +3269,9 @@ impl AppState {
         // sq-7cxr: a durable-mirroring applier when persistence is on, else the
         // historical in-memory applier.
         let applier = match durable {
-            Some(g) => {
+            Some((dir, g)) => {
                 #[allow(unused_mut)]
-                let mut a = ServerApplier::with_durable(config.clone(), g);
+                let mut a = ServerApplier::with_durable(config.clone(), dir, g);
                 // (sq-vpx4) Install the durable-write failure-injection hook, if any
                 // (test-seams only). A no-op in production (the field/parameter do not exist).
                 #[cfg(any(test, feature = "test-seams"))]
@@ -3613,7 +3671,7 @@ impl AppState {
                 Ok(number)
             }
             Err(WriteError::Rejected(e)) => Err(e),
-            Err(WriteError::Shutdown) => Err("update writer has shut down".to_string()),
+            Err(WriteError::Shutdown) => Err(WRITER_FAILED.to_string()),
             // (sq-vpx4) Durable-write failure (e.g. transient ENOSPC on the
             // `--persist` mirror): the write was REFUSED — not durably committed, not
             // published, not acked. It is retryable, so it maps to HTTP 503 (see
@@ -3898,7 +3956,7 @@ impl AppState {
     /// Fail-closed: a corrupt artifact fails the import → the writer is never asked to swap, the
     /// durable store is untouched. A swap I/O error is recovered at once: rolled back, the OLD
     /// durable store is intact and the writer alive; if even that fails the durable graph is
-    /// frozen (every later update refused) until a restart re-opens the directory, which heals
+    /// frozen until a later write can open the directory again, which heals
     /// it to old-or-new. A swap that completed but whose snapshot could not be built is an error
     /// too, with updates refused until a restore succeeds or a restart. Reads keep flowing from
     /// the last published snapshot in every case.
@@ -3927,8 +3985,8 @@ impl AppState {
                 Ok(meta.generation)
             }
             // A durable-swap failure: rolled back (the old store intact, the writer appending to
-            // it) or, when that failed too, the durable graph frozen until a restart re-opens
-            // the directory; or a completed swap whose snapshot could not be built
+            // it) or, when that failed too, the durable graph frozen until a later write opens
+            // the directory again; or a completed swap whose snapshot could not be built
             // ([`RESTORED_UNSERVED`]). The error says which; never claim more here.
             Ok(Err(e)) => {
                 Err(RestoreError::Durable(format!("restore-into-durable failed: {}", e)))
@@ -9475,6 +9533,14 @@ fn update_rejection_response(e: &str, config: &ServerConfig) -> Response {
     // nothing was published or acked, the server is still serving reads, and the client should
     // retry. Sniffed before the budget/parse mapping so it always wins.
     if let Some(detail) = e.strip_prefix(DURABLE_UNAVAILABLE_PREFIX) {
+        if detail.contains(OUTCOME_UNKNOWN) {
+            return sanitized_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "durable-unknown",
+                "the disk failed while the update was written, so it may or may not be kept; reads show the data without it until the next successful write — look again after that write before you repeat this one",
+                detail,
+            );
+        }
         // (sq-cz89/sq-j9zs) `detail` is the underlying I/O error, which carries the
         // server's `--persist` filesystem path (e.g. an ENOSPC on the mirror) — withhold it
         // from the client; the operator sees the path in the server log.
@@ -9483,6 +9549,14 @@ fn update_rejection_response(e: &str, config: &ServerConfig) -> Response {
             "durable-unavailable",
             "update not durably committed (transient durable-write error); the write was refused and NOT applied — retry",
             detail,
+        );
+    }
+    if e == WRITER_FAILED {
+        return sanitized_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "writer-failed",
+            "the server's writer failed, so this update may or may not be kept; the server takes no more updates until it restarts",
+            "the update writer has shut down",
         );
     }
     if e.contains("query budget exceeded") {
@@ -9858,17 +9932,9 @@ async fn apply_gsp_update(state: &AppState, update: String, success: StatusCode)
             with_generation_header(success.into_response(), number)
         }
         UpdateOutcome::Rejected(e) => {
-            // sq-lsp7k.2.4: preserve the shared 422 + report mapping for GSP writes.
-            // (PR #1999 security review) …and the fail-closed unevaluable-guard 500.
-            #[cfg(feature = "shacl")]
-            if e.starts_with(SHACL_GUARD_REJECTED_PREFIX)
-                || e.starts_with(SHACL_GUARD_UNEVALUABLE_PREFIX)
-            {
-                return update_rejection_response(&e, &state.config);
-            }
-            // sq-ebii: a budget hit (timeout / memory cap) inside a GSP write's
-            // WHERE maps to 503/413; a genuine parse/semantic failure stays a 400.
-            if e.contains("query budget exceeded") {
+            // A marked error (the SHACL guard, a disk failure, a writer that is gone) and a budget
+            // hit are answered as for an update; what is left is about the body.
+            if e.starts_with('\u{1}') || e.contains("query budget exceeded") {
                 update_rejection_response(&e, &state.config)
             } else {
                 // (sq-kfel, ASVS-G3) The writer-rejection string `e` is the engine's
@@ -14008,6 +14074,43 @@ mod apply_update_mvcc_tests {
     }
 }
 
+#[cfg(test)]
+mod uncertain_write_tests {
+    use super::*;
+
+    /// The disk failed to sync a write that is in the journal: its client is told that nobody
+    /// knows, and the next generation has it.
+    #[tokio::test]
+    async fn the_next_write_shows_whether_an_uncertain_one_was_kept() {
+        let error = format!("{DURABLE_UNAVAILABLE_PREFIX}{OUTCOME_UNKNOWN}/srv/store: no sync");
+        let answer = update_rejection_response(&error, &ServerConfig::default());
+        assert_eq!(answer.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        let body = axum::body::to_bytes(answer.into_body(), usize::MAX).await.unwrap();
+        let body = String::from_utf8(body.to_vec()).unwrap();
+        assert!(body.contains("may or may not be kept") && !body.contains("/srv"), "{body}");
+
+        let dir = std::env::temp_dir().join(format!("sparq-uncertain-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let durable = open_or_create_durable(&dir, Graph::new()).unwrap();
+        let served = durable.fork();
+        let config = Arc::new(ServerConfig::default());
+        let mut applier = ServerApplier::with_durable(config, dir.clone(), durable);
+        let store = applier.durable.as_mut().unwrap();
+        let term = |t: &str| oxrdf::Term::from(oxrdf::NamedNode::new(format!("http://ex/{t}")).unwrap());
+        store
+            .graph
+            .commit_txn(&[(true, None, [term("s"), term("p"), term("o")])])
+            .unwrap();
+        store.graph.poison_txn();
+        assert_eq!(served.len(), 0);
+        for _ in 0..2 {
+            assert_eq!(applier.fork(&served).unwrap().len(), 1);
+        }
+        drop((applier, served));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+}
+
 /// A durable restore whose swap succeeds but whose restored store cannot be opened for serving.
 #[cfg(all(test, feature = "backup"))]
 mod unserved_restore_tests {
@@ -14046,7 +14149,7 @@ mod unserved_restore_tests {
         state.config = Arc::new(config.clone());
         let durable = open_or_create_durable(&dir, seed).unwrap();
         let ring = Arc::new(GenerationRing::new(durable.fork()));
-        let mut applier = ServerApplier::with_durable(state.config.clone(), durable);
+        let mut applier = ServerApplier::with_durable(state.config.clone(), dir.clone(), durable);
         let slot = dir.join("named").join("1");
         let aside = scratch.join("aside");
         let damage = Arc::new(std::sync::atomic::AtomicBool::new(true));

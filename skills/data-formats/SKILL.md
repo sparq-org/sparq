@@ -963,7 +963,9 @@ files are below) before touching it, all through one ownership check. A store's 
 are crate-internal), and every memory-mapped part of a graph carries the lock: it is held while
 the graph, any mapped `fork()`/`snapshot()`, or a graph rebuilt
 around its dictionary (`Graph::into_dict` + `from_parts`) lives, and by the graphs `compact`,
-`vacuum` and `restore_in_place` swap in. A second holder, in another process or this one, gets
+`vacuum` and `restore_in_place` swap in. A graph that a failed write froze (`is_frozen`) opens
+its directory again under that lock with `reopen_in_place(dir)`, also while forks of it are read.
+A second holder, in another process or this one, gets
 `WouldBlock` at once. When the final graph or mapped view drops, its owning process explicitly
 unlocks the inside and outside files before closing them. Temporary descriptor copies,
 including those inherited by a child between fork and exec, do not extend that lock lifetime.

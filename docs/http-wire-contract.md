@@ -212,7 +212,7 @@ on full message text.
 | `413` | body over cap; result row/byte working-set cap; gzip ratio cap | permanent for the identical request (honest refusal, never truncation) | `row limit` / `byte limit` |
 | `415` | unsupported request `Content-Type` (§1, §3) | permanent | — |
 | `429` | concurrency cap: request shed **before it ran** | **transient** | — |
-| `500` | caught handler panic / unclassified internal error | defect — surface, do not hot-retry | — |
+| `500` | caught handler panic / unclassified internal error; an update that may or may not be kept, because the disk failed to sync it or the writer failed | defect — surface, do not hot-retry; look at the data before you repeat an update | — |
 | `503` | query/update timeout; durable-write refusal (write **not** applied); subscription capacity | **transient** | `timed out` (timeout case) |
 
 **Transient = `429` and `503` only; everything else is permanent.** The full

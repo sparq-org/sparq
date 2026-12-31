@@ -908,8 +908,8 @@ batches** (no race with a concurrent write), preserves the live triple set **exa
 generation published; reads keep flowing throughout). **POST-only**, gated by the **write** token
 (`--auth-token`), like an UPDATE. Responses: `200` ok; `409` if the server is in-memory (no
 `--persist` — there is no on-disk history to purge, so a no-op success would mislead); `503` on a
-durable-write error. Reads continue from the published snapshot. Check the server logs for
-recovery status; a frozen store refuses further writes until it is reopened. **Offline equivalent:** stop the
+durable-write error. Reads continue from the published snapshot. A store that a failure froze is
+opened again by the next write or compaction (see "When a write fails"). **Offline equivalent:** stop the
 server and run `sparq-cli compact <persist-dir>` (see the `cli` skill). **Honest scope:** this
 scrubs the engine's own on-disk segments + dictionary; it cannot reach bytes already copied off-box
 (filesystem snapshots, COW history, external backups) — those are the operator's responsibility
@@ -948,8 +948,8 @@ compaction swap + `recover_compaction` healer). **Fail-closed throughout:** the 
 + validated **before** any on-disk change, so a corrupt artifact is `400` with the durable store
 **untouched** and no swap-sibling leftovers. A swap I/O error is recovered at once under the
 store's lock: rolled back, the OLD store is intact and the writer appends to it; completed, the
-restore succeeded. Only if neither works is the durable graph frozen (every later update refused
-until a restart re-opens the directory, which heals it to old-or-new); the writer stays alive. If
+restore succeeded. Only if neither works is the durable graph frozen, until a later write, compaction
+or restore can open the directory again, which heals it to old-or-new; the writer stays alive. If
 the swap completes but a restored named graph cannot be opened, the directory holds the restored
 data while reads keep the data from before it; updates and `/admin/compact` are then `503` until a
 restore succeeds or the server restarts. Every durable-store failure is `503`, and the server log
@@ -2265,18 +2265,26 @@ identities and resource IRIs by design (see the privacy-boundary note above).
   WAL replayed; any `DATA_FILE` seed ignored — the persisted store wins); an empty `DIR` is
   seeded from `DATA_FILE`. Library callers set `ServerConfig::persist_dir` and build with
   `AppState::try_with_config` (returns the durable-open error). Deferred hardening (beaded):
-  byte-accounted durability metrics, graceful degradation on a *transient* disk error (today a
-  durability failure refuses the write rather than losing it). (sq-7cxr / gh-44.) The fail-closed contract under a
+  byte-accounted durability metrics. (sq-7cxr / gh-44.) The fail-closed contract under a
   durable-write failure is regression-guarded over HTTP by `tests/persist.rs` via the
   `test-seams`-only seal seam (`AppState::with_config_inject_durable_failure`): a refused write
   returns `503` and is NEVER published, the writer thread survives, reads keep serving the last
   published snapshot, and a recovered write is durable across a restart — covered for a transient
   burst, a permanent jam, AND (sq-bif.14) an INTERLEAVED recover→fail→recover sequence whose final
   durable set is exactly the successful writes (no refused write resurrects).
+- **When a write fails (`--persist`, for example on a full disk).** The journal decides. A write
+  that did not get into it is a `503`, NOT applied: send it again. A write that did is answered as
+  usual and kept, even if the disk fails right after. If the disk failed to sync the journal, nobody
+  knows yet: that is a `500` that says the write may or may not be kept, and reads show the data
+  without it until the next successful write; look again after that one. In each case the server goes
+  on without a restart: the next write opens the store again, which finishes or drops the failed one,
+  and is itself a `503` while the disk takes no writes. Free some space first: opening a store may
+  have to write, so a server does not start on a full disk either. This holds for every way to
+  write (SPARQL Update, the Graph Store Protocol, `PATCH`).
 - **Durable UPDATE journals include named-graph existence.** One committed frame records
   inserts, deletes, creates and drops in order. Recovery supports both the previous data-only
   journal and the current operation format. A failed journal materialization or indeterminate
-  log write freezes the tree; later durable writes are refused until recovery.
+  log write freezes the tree; later durable writes are refused until it is opened again.
 - **Named-graph layout recovery is hardened.** The manifest records stable slot ids and the
   next allocation id. Creating a graph adds one manifest entry; dropping one removes only that
   entry. Removing a child from the attached in-memory set does not remove its on-disk manifest
@@ -2354,8 +2362,8 @@ identities and resource IRIs by design (see the privacy-boundary note above).
   may succeed): `429` is a concurrency shed (the request never ran), `503` is a query/UPDATE
   **timeout**, a durable-write refusal (write NOT applied), or a subscription-capacity refusal.
   Everything else is **permanent** for the identical request — `400`/`401`/`404`/`405`/`410`/
-  `413`/`415` — and `500` is a defect (caught panic / unclassified internal error), not
-  back-pressure. The trap a `5xx`-only classifier hits against sparq: a **`413` result/row cap is a
+  `413`/`415` — and `500` is a defect (caught panic / unclassified internal error) or a write of
+  which it is not known whether it was kept, not back-pressure. The trap a `5xx`-only classifier hits against sparq: a **`413` result/row cap is a
   PERMANENT honest refusal** (narrow the query / add `LIMIT`), not a transient signal and not a
   truncation. **Classify on the status code, not the body text** (bodies are sanitised generic
   classes — see the next bullet). There is **no `Retry-After`** header today. Full contract +
