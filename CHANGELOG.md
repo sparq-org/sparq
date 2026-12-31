@@ -460,6 +460,11 @@ Only container images were published. Use 0.2.1.
   Compaction no longer drops a direction that a `@language` container cannot hold, or
   writes a relative IRI that resolves to another IRI. `rdfDirection` no longer converts a
   literal that a value object cannot hold in full.
+
+- **sparq-reason (RIF):** decimals that differ only in a digit beyond the precision of a double are
+  compared exactly also where they have no common scale within 128 bits. Before, such a pair counted
+  as equal. The change is in `Num::cmp_relational` of `sparq-substrate`.
+
 - **sparq-reason:** `MaterializedN3Graph` agreed with a fresh run only for some insert
   orders when a premise joined on the subject of a `log:uri` over a literal that is not a
   plain `xsd:string`, or read a variable written inside a triple term in a builtin
