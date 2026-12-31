@@ -9,7 +9,7 @@
  "reruns": 1,
  "built_with": "",
  "fixes_main": "",
- "note": "main changed scripts/release_train.py scripts/tests/test_release_train.py since the green run, so ci-fast and docs-quality were started again.",
+ "note": "",
  "side_check_ok": "",
  "requested": [
   53018243938,
@@ -18,6 +18,5 @@
  "requested_docs": [
   53018243951,
   1
- ],
- "state": "waiting"
+ ]
 }
