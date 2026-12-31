@@ -415,6 +415,10 @@ Only container images were published. Use 0.2.1.
 - **sparq-shacl (`sparql-rl`):** a rule set whose long declarations would be read again for very many IRIs or expressions is
   refused with a limit error.
 
+- **sparq-lws-wasm:** a pod that is nearly full can be restored from its snapshot. The snapshot
+  kept the body that a resource was created with beside the current one, and a separate record for
+  each insert, so `SolidServer.withSnapshot` could refuse it with "insufficient storage" and the
+  pod did not start again. Snapshots that an earlier version wrote are restored too.
 - **Desktop app:** the preview of the Policy tool refuses `SERVICE`, so a pasted query cannot send data to another server.
 
 - **sparq-policy:** a request that says nothing about party collections leaves membership in a collection the policy declares
