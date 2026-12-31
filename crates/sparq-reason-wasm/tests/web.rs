@@ -17,6 +17,9 @@
 use sparq_reason_wasm::Reasoner;
 use wasm_bindgen_test::*;
 
+#[path = "../../sparq-wasm-alloc/testing/steps.rs"]
+mod steps;
+
 // The Socrates RDFS example the inference page demonstrates: a subclass axiom + an instance,
 // entailing `Socrates a Mortal`.
 const SOCRATES_TTL: &str = r#"@prefix rdfs: <http://www.w3.org/2000/01/rdf-schema#> .

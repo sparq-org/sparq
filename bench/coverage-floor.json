@@ -311,6 +311,9 @@
     "sparq-wasm": {
       "floor": 93
     },
+    "sparq-wasm-alloc": {
+      "floor": 90
+    },
     "sparq-whir": {
       "floor": 0,
       "note": "No line coverage has been measured yet. ci-fast runs the crate's tests on crate changes and the bindings job of zk-exact-engine runs them in release mode. The test count is checked separately."

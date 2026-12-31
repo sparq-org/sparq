@@ -366,6 +366,10 @@
       "had_integration_dir": false,
       "min_tests": 14
     },
+    "sparq-wasm-alloc": {
+      "had_integration_dir": false,
+      "min_tests": 2
+    },
     "sparq-whir": {
       "had_integration_dir": true,
       "min_tests": 34

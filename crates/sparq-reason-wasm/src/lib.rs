@@ -22,6 +22,10 @@
 //! ```
 #![forbid(unsafe_code)] // sq-6qw3: crate has zero `unsafe`
 
+// Memory grows in larger steps: see the crate.
+#[cfg(target_arch = "wasm32")]
+extern crate sparq_wasm_alloc as _;
+
 use sparq_core::Graph;
 use sparq_reason::{materialize, Profile};
 use wasm_bindgen::prelude::*;

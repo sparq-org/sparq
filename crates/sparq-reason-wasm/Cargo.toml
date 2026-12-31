@@ -34,6 +34,7 @@ wasm-bindgen = "0.2"
 # getrandom's browser backend (crypto.getRandomValues). The matching
 # `--cfg getrandom_backend="wasm_js"` is set in the workspace .cargo/config.toml.
 [target.'cfg(target_arch = "wasm32")'.dependencies]
+sparq-wasm-alloc = { path = "../sparq-wasm-alloc" }
 getrandom = { version = "0.3", features = ["wasm_js"] }
 
 [features]
