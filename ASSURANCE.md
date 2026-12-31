@@ -357,6 +357,12 @@ and the public **OpenSSF Scorecard** ([`scorecard.yml`](.github/workflows/scorec
   party. `sparq-mpc` is honest-majority/semi-honest only and **not** maliciously secure. <!-- privacy-claims-allow: negative caveat ("not maliciously secure"), same as README.md; sq-wir9k -->
   The authoritative wording is [`SECURITY.md`](SECURITY.md); §10's gate keeps every doc
   consistent with it.
+- **`sparq-gpu` is not covered.** Its tests pass without running a kernel when the machine has no
+  GPU, which is the case in CI, so green says nothing about it. It has no threat model either.
+  Both are accepted because the crate is a parked prototype that is not published and that nothing
+  depends on; [`tests/deferral_premise.rs`](crates/sparq-gpu/tests/deferral_premise.rs) fails when
+  that changes. The record is
+  [`research/gpu-threat-model-deferral.md`](research/gpu-threat-model-deferral.md).
 - **Kani proofs are bounded** (§6): exhaustive only up to a small input bound, on the
   mmap-free seam, in an informational daily lane.
 - **Daily ≠ per-commit:** Kani, Miri, ASan, long-budget fuzz, the ZK toolchain suite,
