@@ -4,7 +4,6 @@ import { MonitorPlay, PlayCircle, Download } from "lucide-react";
 
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
-import { withBasePath } from "@/lib/base-path";
 import {
   Card,
   CardContent,
@@ -31,7 +30,7 @@ import {
 export const metadata: Metadata = {
   title: "App — the sparq GUI",
   description:
-    "The sparq operational GUI — a workbench over a persistent local store, hosted in your browser at /app. Run a quick query in the live REPL, or install the desktop GUI.",
+    "The sparq operational GUI — a workbench over a persistent local store, hosted in your browser at /app. Run a local query in the workbench, or install the desktop GUI.",
 };
 
 export default function AppPage() {
@@ -64,10 +63,10 @@ export default function AppPage() {
             sparq ships two frontends that do different jobs: this site (which
             persuades and proves with live demos) and the GUI (a workbench you use
             to do real RDF/SPARQL work over your own data). The hosted,
-            run-it-in-your-browser GUI is served here at{" "}
+            run-it-in-your-browser GUI is served on the published site at{" "}
             <code className="font-mono text-[0.9em]">/app/</code> — the same
-            Rust engine compiled to wasm, nothing sent to a server. Want a quick
-            query without leaving this tab, or a native build with no wasm ceiling?
+            Rust engine compiled to wasm for local queries. Want a quick
+            query without leaving this tab, or a desktop build with native import?
             Both paths are below.
           </CardDescription>
           <div className="grid gap-4 sm:grid-cols-2">
@@ -78,13 +77,12 @@ export default function AppPage() {
               </h2>
               <p className="mt-1.5 text-sm text-muted-foreground">
                 Just want to run a query? The web workbench runs real queries
-                against a sample graph right now, in this tab — the same Rust
-                engine compiled to wasm, nothing sent to a server.
+                against a sample graph in a fresh workspace. Local queries run
+                in this tab. You can also connect to a remote endpoint.
               </p>
-              {/* [OPUS-4.8] sq-4hiqe — /app IS the single in-tab workbench (the /try REPL was
-                  removed). Hard anchor: /app is a separate overlaid Next app. */}
+              {/* Local previews have this fallback at /app/, so link to the deployed GUI. */}
               <Button asChild size="sm" className="mt-3">
-                <a href={withBasePath("/app/")}>Open the workbench</a>
+                <a href="https://sparq.jeswr.org/app/">Open the workbench</a>
               </Button>
             </div>
             <div className="rounded-xl border bg-muted/30 p-4">
@@ -93,9 +91,9 @@ export default function AppPage() {
                 The desktop GUI
               </h2>
               <p className="mt-1.5 text-sm text-muted-foreground">
-                A native desktop app (macOS / Windows / Linux) with the engine
-                linked directly — threads, mmap, and persistence with no wasm
-                ceiling. Builds are unsigned developer builds today.
+                A native desktop app (macOS / Windows / Linux) with native
+                file loading and federated queries. The workspace still uses
+                wasm. Builds are unsigned developer builds today.
               </p>
               <Button asChild size="sm" variant="outline" className="mt-3">
                 <Link href="/download">Install the desktop GUI</Link>
