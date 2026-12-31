@@ -1,11 +1,11 @@
 {
  "pr": 8248,
- "sha": "43c4983fbfb27a498b1ca6caede337517d3e70e1",
+ "sha": "5ed18c0c973b39b4cf7941dc7a2fcfae2c887211",
  "title": "feat(pods): search by words and by meaning in the local copy of private pods",
  "message": "",
  "thread": "cmsg_01SxfworQBfyevnJT75QXMSGXmLu8YNWAJzbD4GYDE3kNV",
  "joined": "2026-12-31T02:36:09.261097+00:00",
- "hold_from": "2026-12-31T02:36:09.261097+00:00",
+ "hold_from": "2026-12-31T05:38:48.443657+00:00",
  "reruns": 0,
  "built_with": "",
  "fixes_main": "",
