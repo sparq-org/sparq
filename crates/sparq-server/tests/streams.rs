@@ -37,13 +37,18 @@ fn scratch(tag: &str) -> std::path::PathBuf {
 /// Boots the real server with the change-stream log at `dir` (or no log when `dir` is `None`, the
 /// OFF case), optionally behind a read-auth token. Returns its base URL.
 async fn spawn(dir: Option<std::path::PathBuf>, auth: Option<&str>) -> String {
-    let graph = Graph::load_str("", "turtle").unwrap();
     let config = ServerConfig {
         change_stream_dir: dir,
         auth_token: auth.map(str::to_string),
         auth_token_read: auth.is_some(),
         ..ServerConfig::default()
     };
+    spawn_with("", config).await
+}
+
+/// Boots the server with `turtle` as its data.
+async fn spawn_with(turtle: &str, config: ServerConfig) -> String {
+    let graph = Graph::load_str(turtle, "turtle").unwrap();
     let app = router(AppState::with_config(graph, config));
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
@@ -518,6 +523,114 @@ async fn admin_rebase_non_forward_is_409_unless_new_lineage() {
 }
 
 // ---------------------------------------------------------------------------
+// Where the log misses a change it says so: a start, a restore.
+// ---------------------------------------------------------------------------
+
+/// The log from sequence number 0, as `op` and, for a change, the last segment of its subject.
+async fn story(cl: &reqwest::Client, base: &str) -> Vec<String> {
+    let (status, body) = poll(cl, base, &[]).await;
+    assert_eq!(status, 200, "{body}");
+    let records = body["records"].as_array().unwrap();
+    records
+        .iter()
+        .map(|r| {
+            let subject = r["data"]["stmt"]
+                .as_str()
+                .and_then(|s| s.split(['/', '>']).nth(3));
+            format!(
+                "{} {}",
+                r["op"].as_str().unwrap(),
+                subject.unwrap_or_default()
+            )
+        })
+        .collect()
+}
+
+async fn insert(cl: &reqwest::Client, base: &str, names: &str) {
+    for name in names.split(' ') {
+        post_update(
+            cl,
+            base,
+            &format!("INSERT DATA {{ <http://ex/{name}> <http://ex/p> 1 }}"),
+        )
+        .await;
+    }
+}
+
+/// The generations of a new run count from 0 again. None of its commits is missing from the log.
+#[tokio::test]
+async fn a_restart_is_a_gap_and_every_commit_after_it_is_recorded() {
+    let dir = scratch("restart");
+    let cl = client();
+    let first = spawn(Some(dir.clone()), None).await;
+    insert(&cl, &first, "a b").await;
+    let second = spawn(Some(dir.clone()), None).await;
+    assert_eq!(story(&cl, &second).await, ["ADD a", "ADD b", "REBASE "]);
+    insert(&cl, &second, "c d e").await;
+    assert_eq!(
+        story(&cl, &second).await,
+        ["ADD a", "ADD b", "REBASE ", "ADD c", "ADD d", "ADD e"]
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A reader who starts at the beginning of the log must know that the store was not empty.
+#[tokio::test]
+async fn a_new_log_over_data_starts_with_a_gap() {
+    let dir = scratch("over-data");
+    let cl = client();
+    let config = ServerConfig {
+        change_stream_dir: Some(dir.clone()),
+        ..ServerConfig::default()
+    };
+    let base = spawn_with("<http://ex/a> <http://ex/p> 1 .", config).await;
+    insert(&cl, &base, "b").await;
+    assert_eq!(story(&cl, &base).await, ["REBASE ", "ADD b"]);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[cfg(feature = "backup")]
+#[tokio::test]
+async fn a_restore_is_a_gap_and_every_commit_after_it_is_recorded() {
+    for persist in [false, true] {
+        let dir = scratch("restore");
+        let store = scratch("restore-store");
+        let cl = client();
+        let config = ServerConfig {
+            change_stream_dir: Some(dir.clone()),
+            persist_dir: persist.then(|| store.clone()),
+            ..ServerConfig::default()
+        };
+        let base = spawn_with("", config).await;
+        insert(&cl, &base, "a").await;
+        let backup = cl
+            .post(format!("{base}/admin/backup"))
+            .send()
+            .await
+            .unwrap();
+        let backup = backup.bytes().await.unwrap();
+        insert(&cl, &base, "b c").await;
+        let restored = cl
+            .post(format!("{base}/admin/restore?persist={persist}"))
+            .body(backup)
+            .send()
+            .await
+            .unwrap();
+        assert!(restored.status().is_success(), "{}", restored.status());
+        let before = ["ADD a", "ADD b", "ADD c", "REBASE "];
+        assert_eq!(story(&cl, &base).await, before, "persist: {persist}");
+        insert(&cl, &base, "d e f g").await;
+        assert_eq!(
+            story(&cl, &base).await,
+            [&before[..], &["ADD d", "ADD e", "ADD f", "ADD g"]].concat(),
+            "persist: {persist}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&store);
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Durability: the records persist on disk (a fresh ChangeLog::open on the same dir sees them).
 // ---------------------------------------------------------------------------
 
@@ -685,10 +798,11 @@ async fn trim_horizon_replays_a_trimmed_log_and_a_dropped_offset_is_410() {
     // TRIM_HORIZON: a 200 replaying from the horizon, not a 500 from polling below it.
     let (status, body) = poll(&cl, &base, &[("iteratorType", "TRIM_HORIZON")]).await;
     assert_eq!(status, 200, "{body}");
-    assert_eq!(body["totalRecords"], 3 - horizon, "{body}");
+    // The three commits of the log less the trimmed ones, and the gap record of the start.
+    assert_eq!(body["totalRecords"], 4 - horizon, "{body}");
     assert_eq!(body["records"][0]["eventId"]["commitNum"], horizon, "{body}");
-    assert_eq!(body["lastSequenceNumber"], 2, "{body}");
-    assert_eq!(body["nextSequenceNumber"], 3, "{body}");
+    assert_eq!(body["lastSequenceNumber"], 3, "{body}");
+    assert_eq!(body["nextSequenceNumber"], 4, "{body}");
     assert_eq!(body["hasMoreRecords"], false, "{body}");
 
     // No `iteratorType` at all defaults to TRIM_HORIZON — same answer, still not a 500.
@@ -716,7 +830,7 @@ async fn trim_horizon_replays_a_trimmed_log_and_a_dropped_offset_is_410() {
     let (status, body) = poll(&cl, &base, &[("iteratorType", "LATEST")]).await;
     assert_eq!(status, 200, "{body}");
     assert_eq!(body["totalRecords"], 0, "{body}");
-    assert_eq!(body["nextSequenceNumber"], 3, "{body}");
+    assert_eq!(body["nextSequenceNumber"], 4, "{body}");
 
     let _ = std::fs::remove_dir_all(&dir);
 }

@@ -61,11 +61,11 @@
 //!   "hasMoreRecords": false }
 //! ```
 //!
-//! (gh-2436) An operator **re-base gap record** (`ChangeRecord::rebase`, appended
-//! by `POST /admin/change-stream/rebase` to resync a broken stream) renders as ONE marker
-//! entry with `"op": "REBASE"` and no `data`: the span before its `generation` was NOT
-//! captured, so a consumer needing a complete view re-bootstraps (e.g. from a backup at or
-//! after that generation) before replaying on.
+//! (gh-2436) A **re-base gap record** (`ChangeRecord::rebase`, written when the server starts,
+//! after a restore, after a record that could not be written, and by
+//! `POST /admin/change-stream/rebase`) renders as ONE marker entry with `"op": "REBASE"` and no
+//! `data`: the span before its `generation` was NOT captured, so a consumer needing a complete
+//! view re-bootstraps (e.g. from a backup at or after that generation) before replaying on.
 //!
 //! ## OPT-IN — feature `change-stream` AND a configured log directory, both OFF by default
 //!
