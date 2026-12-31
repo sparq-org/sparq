@@ -5,10 +5,19 @@
  "message": "Closes #4963.\n\nA Solid server built with the new default-off `acp` feature decides requests by\nAccess Control Policy (`.acr`) when `SOLID_SERVER_ACCESS_CONTROL=acp` is set,\nthrough sparq-solid's in-process engine. Web Access Control stays the default\nand keeps its own evaluator.\n\nEvery authorizing path (LDP, `WAC-Allow`, `/sparql`, notifications,\ncollaboration, version history) goes through one seam, `authz/system.rs`. An\nACR that cannot be evaluated withholds what it governs, and a write that would\nstore one is refused. Under ACP an attached ODRL policy can take Read away but\nnot add it, and the trash is open to holders of Control over the storage root\nonly.\n",
  "thread": "cmsg_013ZakhZjfHXV6BnBpD3Dh8pJDDFWTa8YMZFuFz7DoBSA6",
  "joined": "2026-12-30T17:10:44.958166+00:00",
- "hold_from": "2026-12-31T14:06:20.424447+00:00",
- "reruns": 0,
+ "hold_from": "2026-12-31T16:38:46.210786+00:00",
+ "reruns": 1,
  "built_with": "",
  "fixes_main": "",
- "note": "",
- "side_check_ok": ""
+ "note": "main changed crates/sparq-lws-core/ crates/sparq-solid/ scripts/tests/feature-matrix-legnames.golden.txt since the green run, so ci-fast and docs-quality were started again.",
+ "side_check_ok": "",
+ "requested": [
+  52799448176,
+  1
+ ],
+ "requested_docs": [
+  52799448212,
+  1
+ ],
+ "state": "waiting"
 }
