@@ -524,6 +524,34 @@ const store = Store.load('<a> <b> <c> .', 'ntriples');
 - **Errors are JS exceptions.** Every fallible `Store` method (`load*`, `query`, `ask`, `update`, `applyDelta`, `validate`, …) maps a Rust `Err(String)` to a thrown `Error` (wasm-bindgen `JsError`) carrying the engine message (parse error with position, malformed SPARQL, an unrecognised format, a query form routed to the wrong method — e.g. CONSTRUCT through `query`). Wrap calls in `try/catch`; there are no silent failures.
 - **`.free()` — when and on what.** wasm linear memory is NOT GC'd: call `.free()` on every `Store` you create, AND on each cursor object (`QueryChunks` / the `queryCursor` / `queryQuadsChunks` handles) once drained or abandoned. After `.free()` the handle (and any cursor it spawned) must not be touched. In the high-level wrapper use `store.free()` or `using store = await SparqStore.from…()` (`Symbol.dispose`); for the raw `Store`, `break`ing out of a streaming `for…of` over a cursor still requires freeing that cursor. Leaking handles grows the 4 GB wasm heap until the tab/process OOMs.
 
+## Replacing Comunica (`packages/comunica-compat`)
+
+A package with the `QueryEngine` of [Comunica](https://comunica.dev/), for programs that are written
+against it. It is private: built and tested in this repository, not published on npm. Use it also when one
+query has to read several sources, or a source on the web, because `SparqStore` answers only for itself.
+
+```js
+import { QueryEngine } from '@sparq-org/comunica-compat'; // was: '@comunica/query-sparql'
+
+const engine = new QueryEngine();
+const bindings = await engine.queryBindings('SELECT * WHERE { ?s ?p ?o } LIMIT 10', {
+  sources: [store, 'https://example.org/data.ttl', { type: 'sparql', value: 'https://example.org/sparql' }],
+});
+const rows = await bindings.toArray();
+```
+
+- **Same methods and context as Comunica**: `queryBindings`, `queryQuads`, `queryBoolean`, `queryVoid`,
+  `query`, `explain`, `resultToString`; sources and `destination` can be RDF/JS stores, a `SparqStore`,
+  SPARQL endpoints, pattern fragments, documents and text. `@sparq-org/comunica-compat/file` also reads
+  local files.
+- **One source is the fast case.** A single `SparqStore` runs the query itself, and a single endpoint
+  gets it unchanged. Otherwise the quads that the query needs are copied into a store first, so an
+  RDF/JS store that is queried often is better loaded into a `SparqStore` once.
+- **`SERVICE` and JavaScript functions** (`extensionFunctions`, `extensionAggregators`,
+  `serviceExecutors`) work here, though the engine's WebAssembly build has neither.
+- **Tests.** `npm run test:comunica` runs Comunica's own tests at a pinned commit, `npm run test:w3c` the
+  SPARQL tests of the W3C. `suite/expected-failures.json` says what differs and why.
+
 ## Gotchas / feature flags / prerequisites
 
 - **ESM only, Node >= 18.** The package is `"type": "module"`; `init()` is idempotent and runs automatically on the first `SparqStore.from*` call (in Node it reads the wasm bytes from disk; in the browser/Deno it `fetch`es relative to the module). One runtime dep: `fzstd` (~8 KB, dynamically imported only when decoding zstd).
