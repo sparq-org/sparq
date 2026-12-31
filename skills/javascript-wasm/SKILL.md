@@ -64,7 +64,7 @@ npm test        # node --test against the built dist/
 // Construction (all async; each runs wasm init() once, memoised)
 static empty(): Promise<SparqStore>                                        // empty + mutable; grow via update()/addQuads() (named graphs work out of the box)
 static fromString(data: string, format?: RdfFormat, opts?: SparqStoreOptions): Promise<SparqStore>
-static fromBytes(bytes: Uint8Array, format?: RdfFormat, opts?: Pick<SparqStoreOptions, 'baseIri'>): Promise<SparqStore>
+static fromBytes(bytes: Uint8Array, format?: RdfFormat, opts?: SparqStoreOptions): Promise<SparqStore>
 static fromStream(source: ByteChunks, format?: 'turtle' | 'trig' | 'ntriples' | 'nquads', opts?: { baseIri?, dataset? }): Promise<SparqStore> // parse a fetch body as it arrives
 static fromQuads(quads: Iterable<RDF.Quad>, opts?: SparqStoreOptions): Promise<SparqStore>     // serialised to N-Triples or N-Quads internally
 static fromCompressed(bytes: Uint8Array, format?: RdfFormat,
@@ -72,7 +72,7 @@ static fromCompressed(bytes: Uint8Array, format?: RdfFormat,
 // Sync variants (engine must already be initialised — see fromStringSync): emptySync(), fromStringSync(...), fromQuadsSync(...)
 
 type RdfFormat = 'turtle' | 'ntriples' | 'nquads' | 'trig' | 'jsonld'; // jsonld: a JSON-LD @graph is preserved with { dataset: true }
-interface SparqStoreOptions { compressed?: boolean; dataset?: boolean; baseIri?: string; } // compressed/dataset/baseIri NOT mutually combinable
+interface SparqStoreOptions { compressed?: boolean; dataset?: boolean; baseIri?: string; } // which go together: see "Resolve relative IRIs" below
 
 // Reading
 get size(): number                                  // deduped triples in the DEFAULT graph
@@ -360,7 +360,7 @@ await new Promise((resolve, reject) => {
 });
 ```
 
-**Resolve relative IRIs against a base (sq-f66jz / #1115).** Pass `{ baseIri }` to `fromString` (or raw `Store.loadWithBase(text, format, base)`) for a document fetched from a URL (or a shapes graph / manifest) that carries relative IRIs and no `@base`. A document-level `@base` still overrides it; line-based formats ignore it; an invalid base throws. Not combinable with `dataset` / `compressed`.
+**Resolve relative IRIs against a base (sq-f66jz / #1115).** Pass `{ baseIri }` to `fromString` (or raw `Store.loadWithBase(text, format, base)`) for a document fetched from a URL (or a shapes graph / manifest) that carries relative IRIs and no `@base`. A document-level `@base` still overrides it; line-based formats ignore it; an invalid base throws. It goes with `dataset` for TriG and N-Quads but not for JSON-LD, and not with `compressed`. `compressed` goes with `dataset` only for Turtle and N-Triples, which have no graph names. All loaders skip a leading byte order mark and refuse invalid UTF-8.
 
 ```js
 const s = await SparqStore.fromString('<a> <p> <../up/o> .', 'turtle', { baseIri: 'http://ex/dir/' });
@@ -568,7 +568,7 @@ const rows = await bindings.toArray();
 - **`options.dataset` is not combinable with `options.compressed`** — there is no compressed dataset loader yet (the constructor throws). `compact-index` (3 permutations, ~half the memory) is auto-selected for wasm32 regardless; `compressed` adds block compression on top.
 - **`size` / `heapBytes` report the DEFAULT graph only.** For dataset totals use `countQuads()` (its graph wildcard spans named graphs).
 - **Mutation is overlay-based.** `update()` / `applyDelta()` write through an append-only delta overlay: the dictionary only grows, and deletes are tombstones until `compact()` or a reload. `compact()` (feature `compact`, in the published bundle) keeps the solutions of every query (the row order without `ORDER BY` may change) and lowers `heapBytes()`; later writes reuse the space, but WebAssembly memory itself never shrinks. Blank nodes in `applyDelta`/`removeQuads` are matched **by label** (so bnode triples can be retracted — impossible via SPARQL `DELETE DATA`).
-- **Browser gzip truncation.** Browsers silently truncate **multi-member gzip** to the first member; `fromCompressed` uses `node:zlib` in Node (loops members) and `DecompressionStream` in the browser (single-member only). Multi-frame **zstd** decodes fully everywhere via fzstd. fzstd cannot decode zstd **dictionary** frames — for those supply a dict-capable decoder via `SparqDictionaryClient`'s `decodeWithDictionary` hook.
+- **Browser gzip.** Browsers refuse **multi-member gzip**; `fromCompressed` uses `node:zlib` in Node (loops members) and `DecompressionStream` in the browser (single-member only). Multi-frame **zstd** decodes fully everywhere via fzstd, which does not check the checksum of a frame. fzstd cannot decode zstd **dictionary** frames — for those supply a dict-capable decoder via `SparqDictionaryClient`'s `decodeWithDictionary` hook.
 - **Lifetime.** Call `.free()` (or use `using`) to release wasm linear memory; the store and any held cursors must not be used afterward. wasm32 caps linear memory at 4 GB (a real tab is happier under ~2 GB): ~30 M triples raw, ~75 M with `compressed`.
 - **Raw `Store` budget knobs are wasm-portable only.** `askWithMaxRows` bounds the working set by row count; the engine's wall-clock deadline budget is native-only (`std::time::Instant` is unusable on wasm32).
 - **`explainAnalyze` wall times read 0 on wasm32.** There is no monotonic clock in the wasm bundle, so the per-operator trace reports 0 for every wall time; the per-operator **row counts are exact**. `explainAnalyze` executes the query (SELECT/ASK only) — CONSTRUCT/DESCRIBE/UPDATE are rejected; use `explain` (a non-executing dry run that accepts every query form) for those.

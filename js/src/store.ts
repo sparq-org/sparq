@@ -6,7 +6,7 @@
  */
 import type * as RDF from '@rdfjs/types';
 import { Bindings } from './bindings.js';
-import { decompressToString, type CompressionCodec } from './decompress.js';
+import { decodeUtf8, decompress, type CompressionCodec } from './decompress.js';
 import { matchQuery, type MatchQuery, type MatchTerm } from './match.js';
 import { checkOwlDl, normaliseOwlDlOptions, type OwlDlOptions, type OwlDlResult } from './owl-dl.js';
 import {
@@ -136,8 +136,9 @@ export interface SparqStoreOptions {
    * Preserve named graphs from N-Quads / TriG (or `fromQuads`) as separate
    * graphs instead of folding them into the default graph — enables
    * `GRAPH <iri> { … }` / `GRAPH ?g { … }`, `FROM (NAMED)` and updates with
-   * `GRAPH` blocks, and makes `match()` graph-aware. Not combinable with
-   * `compressed` (the engine has no compressed dataset loader yet).
+   * `GRAPH` blocks, and makes `match()` graph-aware. For a document with graph names
+   * it is not combinable with `compressed` (the engine has no compressed dataset
+   * loader yet).
    */
   dataset?: boolean;
   /**
@@ -147,9 +148,8 @@ export interface SparqStoreOptions {
    * `@base` of its own. A document-level `@base` directive still overrides it;
    * the line-based formats (`ntriples` / `nquads`) allow only absolute IRIs, so
    * `baseIri` has no effect on them. An invalid base IRI throws. Not combinable
-   * with `dataset` / `compressed` (there is no dataset/compressed base loader yet);
-   * named graphs are folded into the default graph as with a plain (non-dataset)
-   * load.
+   * with `compressed`, nor with `dataset` for JSON-LD (the engine has no such
+   * loaders yet).
    */
   baseIri?: string;
 }
@@ -180,6 +180,11 @@ async function* byteChunks(source: ByteChunks): AsyncGenerator<Uint8Array> {
   }
 }
 
+/** Throws unless `value` is a `Uint8Array`: the wasm binding reads anything else, an `ArrayBuffer` included, as no bytes. */
+function assertBytes(value: unknown, message: string): void {
+  if (Object.prototype.toString.call(value) !== '[object Uint8Array]') throw new TypeError(message);
+}
+
 /** One SPARQL-JSON solution row as an RDF/JS `Bindings`. */
 function bindingsFromRow(row: Record<string, SparqlJsonTerm>): Bindings {
   const entries: [RDF.Variable, RDF.Term][] = [];
@@ -203,8 +208,12 @@ function documentOf(quads: Iterable<RDF.Quad>): [text: string, format: RdfFormat
   return [text, named ? 'nquads' : 'ntriples'];
 }
 
+/** Whether documents in this format can have graph names. */
+const hasGraphNames = (format: RdfFormat): boolean => format !== 'turtle' && format !== 'ntriples';
+
 export class SparqStore implements RDF.StringSparqlQueryable<RDF.BindingsResultSupport> {
   #inner: WasmStore;
+  #freed = false;
 
   private constructor(inner: WasmStore) {
     this.#inner = inner;
@@ -212,24 +221,40 @@ export class SparqStore implements RDF.StringSparqlQueryable<RDF.BindingsResultS
 
   /**
    * Selects the right wasm `Store` factory for `options` and builds the inner store.
-   * Shared by {@link fromString} (async) and {@link fromStringSync} (sync); both validate
-   * the incompatible-option combinations identically here.
+   * All loaders of whole documents share it, so they refuse the same combinations of options.
    */
   static #buildInner(data: string, format: RdfFormat, options: SparqStoreOptions): WasmStore {
-    if (options.dataset && options.compressed) {
-      throw new Error('options.dataset cannot be combined with options.compressed (no compressed dataset loader yet)');
+    // Text read from a file, unlike that of `Response.text()`, can start with a byte order mark.
+    if (data.startsWith('\ufeff')) data = data.slice(1);
+    const { baseIri, compressed } = options;
+    const dataset = options.dataset && hasGraphNames(format);
+    if (compressed && dataset) {
+      throw new Error(`cannot keep the named graphs of ${format} in a compressed store: pass { dataset: false } to fold them into the default graph`);
     }
-    // [OPUS-4.8] sq-f66jz (#1115): a base IRI threads through to the wasm `loadWithBase`
-    // binding; it has no dataset/compressed variant yet, so reject those combinations.
-    if (options.baseIri !== undefined) {
-      if (options.dataset || options.compressed) {
-        throw new Error('options.baseIri cannot be combined with options.dataset or options.compressed (no base-IRI dataset/compressed loader yet)');
+    if (compressed && baseIri !== undefined) {
+      throw new Error('options.baseIri cannot be combined with options.compressed (no compressed loader with a base IRI yet)');
+    }
+    if (dataset && baseIri !== undefined) {
+      if (format === 'jsonld') {
+        throw new Error('cannot keep the named graphs of JSON-LD when options.baseIri is given: pass { dataset: false } to fold them into the default graph');
       }
-      return WasmStore.loadWithBase(data, format, options.baseIri);
+      return SparqStore.#loadDatasetBytes(new TextEncoder().encode(data), format, baseIri);
     }
-    if (options.dataset) return WasmStore.loadDataset(data, format);
-    if (options.compressed) return WasmStore.loadCompressed(data, format);
+    if (baseIri !== undefined) return WasmStore.loadWithBase(data, format, baseIri);
+    if (dataset) return WasmStore.loadDataset(data, format);
+    if (compressed) return WasmStore.loadCompressed(data, format);
     return WasmStore.load(data, format);
+  }
+
+  /** Loads through the loader for streams, the only one that takes bytes or a base IRI and keeps the named graphs. */
+  static #loadDatasetBytes(bytes: Uint8Array, format: RdfFormat, baseIri: string | undefined): WasmStore {
+    const loader = new WasmStoreLoader(format, baseIri, true);
+    try {
+      loader.push(bytes);
+      return loader.finish();
+    } finally {
+      loader.free();
+    }
   }
 
   /**
@@ -264,7 +289,8 @@ export class SparqStore implements RDF.StringSparqlQueryable<RDF.BindingsResultS
    * Named graphs (N-Quads / TriG / a JSON-LD `@graph`) are folded into the default
    * graph unless `options.dataset` is set, in which case they are preserved as
    * separate graphs. Pass `options.baseIri` to resolve the document's relative IRIs
-   * against a base (e.g. a document fetched from a URL).
+   * against a base (e.g. a document fetched from a URL). A leading byte order mark is
+   * skipped.
    */
   static async fromString(data: string, format: RdfFormat = 'turtle', options: SparqStoreOptions = {}): Promise<SparqStore> {
     await init();
@@ -275,23 +301,22 @@ export class SparqStore implements RDF.StringSparqlQueryable<RDF.BindingsResultS
    * [SONNET-4.6] sq-3ul2n.5: parses UTF-8 RDF bytes without first building a JS string.
    * This is the cheap ingest path for fetch/File sources:
    * `SparqStore.fromBytes(new Uint8Array(await response.arrayBuffer()), format)`.
-   * `options.baseIri` is supported; dataset/compressed storage modes still require their
-   * existing string loaders because wasm has no byte variants for those modes.
+   * Invalid UTF-8 is an error, and a leading byte order mark is skipped. Only
+   * `options.compressed`, and `options.dataset` for JSON-LD, still build the string.
    */
   static async fromBytes(
     bytes: Uint8Array,
     format: RdfFormat = 'turtle',
-    options: Pick<SparqStoreOptions, 'baseIri'> = {},
+    options: SparqStoreOptions = {},
   ): Promise<SparqStore> {
+    assertBytes(bytes, 'fromBytes needs a Uint8Array');
     await init();
-    if (
-      typeof WasmStore.loadBytes !== 'function' ||
-      typeof WasmStore.loadBytesWithBase !== 'function'
-    ) {
-      throw new Error(
-        'SparqStore.fromBytes requires a wasm bundle built with the bytes-ingest feature; use fromString with a lean bundle',
-      );
-    }
+    const dataset = options.dataset && hasGraphNames(format);
+    // A lean bundle, built without the `bytes-ingest` feature, reads only strings.
+    const needsString = options.compressed || (dataset && format === 'jsonld') || typeof WasmStore.loadBytes !== 'function';
+    if (needsString) return SparqStore.fromStringSync(decodeUtf8(bytes), format, options);
+    if (dataset) return new SparqStore(SparqStore.#loadDatasetBytes(bytes, format, options.baseIri));
+    if (bytes[0] === 0xef && bytes[1] === 0xbb && bytes[2] === 0xbf) bytes = bytes.subarray(3); // byte order mark
     const inner = options.baseIri === undefined
       ? WasmStore.loadBytes(bytes, format)
       : WasmStore.loadBytesWithBase(bytes, format, options.baseIri);
@@ -317,10 +342,7 @@ export class SparqStore implements RDF.StringSparqlQueryable<RDF.BindingsResultS
     const loader = new WasmStoreLoader(format, options.baseIri, options.dataset);
     try {
       for await (const chunk of byteChunks(source)) {
-        // The wasm binding reads anything else, an `ArrayBuffer` included, as no bytes.
-        if (Object.prototype.toString.call(chunk) !== '[object Uint8Array]') {
-          throw new TypeError('fromStream needs Uint8Array chunks');
-        }
+        assertBytes(chunk, 'fromStream needs Uint8Array chunks');
         loader.push(chunk);
       }
       return new SparqStore(loader.finish());
@@ -367,7 +389,7 @@ export class SparqStore implements RDF.StringSparqlQueryable<RDF.BindingsResultS
     options: SparqStoreOptions & { codec?: CompressionCodec } = {},
   ): Promise<SparqStore> {
     const { codec, ...rest } = options;
-    return SparqStore.fromString(await decompressToString(bytes, codec), format, rest);
+    return SparqStore.fromBytes(await decompress(bytes, codec), format, rest);
   }
 
   /**
@@ -822,8 +844,10 @@ export class SparqStore implements RDF.StringSparqlQueryable<RDF.BindingsResultS
     return new SparqSource(this, options);
   }
 
-  /** Releases the wasm-side memory. The store must not be used afterwards. */
+  /** Releases the wasm-side memory. The store must not be used afterwards; a second `free()` does nothing. */
   free(): void {
+    if (this.#freed) return;
+    this.#freed = true;
     this.#inner.free();
   }
 

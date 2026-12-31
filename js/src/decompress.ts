@@ -7,11 +7,12 @@
  * - zstd decodes through `fzstd` (pure JS, ~8 kB, dynamically imported so it
  *   never lands in bundles that don't ingest zstd). Verified against
  *   multi-frame streams; zstd *dictionary* frames are NOT supported by fzstd —
- *   use a dict-capable decoder via the dictionary-fetch client's hook.
+ *   use a dict-capable decoder via the dictionary-fetch client's hook. It
+ *   does not check the checksum of a frame. (`zstdDecompressSync` of Node 22
+ *   does, but reads only the first frame.)
  * - gzip decodes through `node:zlib` in Node (which loops multi-member
- *   streams) and `DecompressionStream('gzip')` in the browser. NOTE (measured
- *   in research/custom-parsers-D4 §3): browsers silently truncate MULTI-member
- *   gzip to the first member — only serve browsers single-member gzip.
+ *   streams) and `DecompressionStream('gzip')` in the browser. NOTE: browsers
+ *   refuse MULTI-member gzip, so only serve them single-member gzip.
  */
 
 export type CompressionCodec = 'zstd' | 'gzip';
@@ -45,7 +46,12 @@ async function gunzip(bytes: Uint8Array): Promise<Uint8Array> {
   }
   // Browser: DecompressionStream (single-member gzip only — see module doc).
   const stream = new Blob([bytes as BlobPart]).stream().pipeThrough(new DecompressionStream('gzip'));
-  return new Uint8Array(await new Response(stream).arrayBuffer());
+  try {
+    return new Uint8Array(await new Response(stream).arrayBuffer());
+  } catch (cause) {
+    // The browser's own message is no more than "Failed to fetch".
+    throw new Error('cannot decompress gzip: the data is damaged, or it has several members, which browsers refuse', { cause });
+  }
 }
 
 /**
@@ -66,9 +72,10 @@ export async function decompress(bytes: Uint8Array, codec?: CompressionCodec): P
   }
 }
 
-const utf8 = /* @__PURE__ */ new TextDecoder();
+/** The text of UTF-8 bytes without a byte order mark. Throws for other bytes, as the loaders of the engine do. */
+export const decodeUtf8 = (bytes: Uint8Array): string => new TextDecoder('utf-8', { fatal: true }).decode(bytes);
 
-/** [`decompress`] straight to a UTF-8 string (the shape RDF parsers ingest). */
+/** [`decompress`] straight to a string (the shape RDF parsers ingest). Invalid UTF-8 throws. */
 export async function decompressToString(bytes: Uint8Array, codec?: CompressionCodec): Promise<string> {
-  return utf8.decode(await decompress(bytes, codec));
+  return decodeUtf8(await decompress(bytes, codec));
 }

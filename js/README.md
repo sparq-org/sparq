@@ -434,10 +434,10 @@ verified warm-up from `GET /dictionary/{dict-id}` for the *next* request.
 - `update()` and `applyDelta()` mutate in place through the engine's delta
   overlay (append-only dictionary growth; deletes are overlay tombstones until
   `compact()` or a reload).
-- Browsers silently truncate **multi-member gzip** to the first member —
-  `fromCompressed` uses `node:zlib` in Node (which loops members) and
-  `DecompressionStream` in the browser (single-member only); multi-frame
-  **zstd** decodes fully everywhere via the bundled fzstd.
+- Browsers refuse **multi-member gzip**: `fromCompressed` uses `node:zlib` in
+  Node (which loops members) and `DecompressionStream` in the browser
+  (single-member only); multi-frame **zstd** decodes fully everywhere via the
+  bundled fzstd, which does not check the checksum of a frame.
 - **SPARQL-injection guard.** `match()`/`countQuads()` build a query string and
   `addQuads`/`applyDelta`/`fromQuads` build N-Quads, both embedding RDF/JS terms
   via `termToNT`. Hostile term values cannot break out of their token: IRIs are

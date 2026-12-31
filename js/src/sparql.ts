@@ -606,8 +606,8 @@ const FORMS = new Set(['SELECT', 'ASK', 'CONSTRUCT', 'DESCRIBE']);
 
 /**
  * Finds the query form keyword (the first bare SELECT/ASK/CONSTRUCT/DESCRIBE
- * token after the PREFIX/BASE prologue), skipping comments, IRIs and string
- * literals so e.g. `PREFIX ask: <http://ex/ASK#>` cannot confuse it.
+ * token after the PREFIX/BASE/VERSION prologue), skipping comments, IRIs and
+ * string literals so e.g. `PREFIX ask: <http://ex/ASK#>` cannot confuse it.
  * Returns the form and its character offset, or `undefined` if none is found.
  */
 export function detectQueryForm(sparql: string): { form: QueryForm; index: number; length: number } | undefined {
@@ -616,7 +616,7 @@ export function detectQueryForm(sparql: string): { form: QueryForm; index: numbe
   while (i < n) {
     const c = sparql[i]!;
     if (c === '#') {
-      while (i < n && sparql[i] !== '\n') i++;
+      while (i < n && sparql[i] !== '\n' && sparql[i] !== '\r') i++;
     } else if (c === '<') {
       while (i < n && sparql[i] !== '>') i++;
       i++;
@@ -636,11 +636,11 @@ export function detectQueryForm(sparql: string): { form: QueryForm; index: numbe
       let j = i;
       while (j < n && /[A-Za-z]/.test(sparql[j]!)) j++;
       const word = sparql.slice(i, j).toUpperCase();
-      // Not a keyword if part of a prefixed name (`ask:x`, `ex:ASK`) or a
-      // variable (`?ask`): inspect the adjacent characters.
+      // Not a keyword if part of a prefix (`ask:`, `x.ask:`, `askü:`): look at what may stand
+      // around a keyword.
       const before = i > 0 ? sparql[i - 1]! : ' ';
       const after = j < n ? sparql[j]! : ' ';
-      const isBareToken = !/[:?$@\w.-]/.test(before) && !/[:\w-]/.test(after);
+      const isBareToken = /[\s>"']/.test(before) && /[\s{(*?$<#]/.test(after);
       if (isBareToken && FORMS.has(word)) return { form: word as QueryForm, index: i, length: j - i };
       i = j;
     } else {

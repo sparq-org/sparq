@@ -255,6 +255,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   but has a chain or list of about 20 alike blank nodes, and `Dataset.equals()` no longer fails
   on longer ones or on RDF 1.2 terms next to blank nodes. If blank nodes are too much alike to
   decide, both throw. `Dataset.has()` no longer reads a variable as "any term".
+- **@sparq-org/sparq:** all loaders skip a leading byte order mark and refuse invalid UTF-8.
+  `baseIri` can be combined with `dataset` for TriG and N-Quads, so `Dataset.fromString()`
+  takes it, and `compressed` with `dataset` for Turtle and N-Triples. `fromBytes()` no longer
+  ignores `dataset`, and refuses an `ArrayBuffer`, which it took for an empty document.
+- **@sparq-org/sparq:** `SparqDictionaryClient` works in browsers without a `fetch` option.
+  `query()` recognises `ASK` after a prefix such as `ask.x:`. `DataFactory.blankNode()` no
+  longer returns labels such as `b1`, which a loaded document may have. A second `free()` does
+  nothing.
 
 - **sparq-geo:** set operations and buffers of polygons whose sides nearly coincide and
   cross each other are an ordinary error instead of running without an end.
