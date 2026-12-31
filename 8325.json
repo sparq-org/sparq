@@ -9,6 +9,7 @@
  "reruns": 0,
  "built_with": "",
  "fixes_main": "",
- "note": "",
- "side_check_ok": ""
+ "note": "waits for #8096, which is before it: both change crates/sparq-reason/ crates/sparq-substrate/",
+ "side_check_ok": "",
+ "state": "waiting"
 }
