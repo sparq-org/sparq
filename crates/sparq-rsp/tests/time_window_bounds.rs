@@ -119,6 +119,11 @@ fn windows_at_the_end_of_time() {
     let mut events = stream(WindowSpec::time(1, 1), &[last]);
     assert_eq!(closed(&mut events, true), [(last, last, vec![last])]);
     assert_eq!(closed(&mut events, true), []);
+    // There is no window after that one.
+    events.push(last, last);
+    events.push(3, 3);
+    assert_eq!(closed(&mut events, true), []);
+    assert_eq!(events.late_dropped(), 2);
 
     let whole = WindowSpec::time(last, last).with_t0(7);
     let mut events = stream(whole, &[6, 7, last]);

@@ -203,8 +203,9 @@ pub struct WindowedStream<T = [Term; 3]> {
     /// Holds everything from the oldest OPEN window's start upwards.
     buffer: BTreeMap<u64, Vec<T>>,
     /// Index `k` of the oldest window not yet closed; `None` until the first
-    /// accepted push fixes the starting window.
-    next_close: Option<u64>,
+    /// accepted push fixes the starting window. There is one after `u64::MAX`, which
+    /// never starts.
+    next_close: Option<u128>,
     /// Maximum timestamp seen (watermark = `max_ts − max_delay`).
     max_ts: u64,
     /// Too-late arrivals dropped (every covering window already closed).
@@ -226,7 +227,8 @@ pub struct WindowedStream<T = [Term; 3]> {
 }
 
 /// Where time window `k` starts, unless that is past every timestamp.
-fn window_start(k: u64, step: u64, t0: u64) -> Option<u64> {
+fn window_start(k: u128, step: u64, t0: u64) -> Option<u64> {
+    let k = u64::try_from(k).ok()?;
     k.checked_mul(step)?.checked_add(t0)
 }
 
@@ -356,7 +358,7 @@ impl<T: Clone> WindowedStream<T> {
             let rel = ts - t0;
             let k_max = rel / step;
             if rel - k_max * step < range {
-                if k_max < next_close {
+                if u128::from(k_max) < next_close {
                     // Every window covering ts already closed: too late.
                     self.late_dropped += 1;
                     return;
@@ -371,7 +373,7 @@ impl<T: Clone> WindowedStream<T> {
     }
 
     /// Returns the oldest window that is not closed.
-    fn anchor(&mut self, ts: u64, range: u64, step: u64, max_delay: u64, t0: u64) -> u64 {
+    fn anchor(&mut self, ts: u64, range: u64, step: u64, max_delay: u64, t0: u64) -> u128 {
         // The FIRST arrival fixes the starting window: the oldest window its
         // WATERMARK (ts − max_delay) still holds open, i.e. the first k with
         // t0 + k·step + range > ts − max_delay. Anchoring on the watermark
@@ -385,7 +387,8 @@ impl<T: Clone> WindowedStream<T> {
         // eventually emitted empty — not silently skipped (roborev 1693).
         *self.next_close.get_or_insert_with(|| {
             let wm = ts.saturating_sub(max_delay).saturating_sub(t0);
-            wm.checked_sub(range).map_or(0, |past| past / step + 1)
+            wm.checked_sub(range)
+                .map_or(0, |past| u128::from(past / step) + 1)
         })
     }
 
@@ -435,7 +438,7 @@ impl<T: Clone> WindowedStream<T> {
 
     /// Freezes window `k`'s content, queues it, slides to `k + 1` and evicts
     /// everything older than the new oldest open window.
-    fn close_time_window(&mut self, k: u64, range: u64, step: u64, t0: u64) {
+    fn close_time_window(&mut self, k: u128, range: u64, step: u64, t0: u64) {
         // A window is only closed when its start has been reached.
         let start = window_start(k, step, t0).expect("a start that has been reached");
         let end = start.saturating_add(range);
@@ -448,9 +451,9 @@ impl<T: Clone> WindowedStream<T> {
             })
             .collect();
         self.closed.push(Window { start, end, triples });
-        self.next_close = k.checked_add(1);
+        self.next_close = Some(k + 1);
         // Evict: nothing below the next window's start can be read again.
-        self.buffer = match self.next_close.and_then(|k| window_start(k, step, t0)) {
+        self.buffer = match window_start(k + 1, step, t0) {
             Some(next) => self.buffer.split_off(&next),
             None => BTreeMap::new(),
         };
