@@ -334,6 +334,8 @@ fn range_decimal_and_integer_compare_exactly() {
         ("sh:maxInclusive \"9007199254740993.0\"^^xsd:decimal", "\"9007199254740993\"^^xsd:integer", true),
         // Integer subtypes, and spellings that are equal in value.
         ("sh:minInclusive \"9223372036854775807\"^^xsd:long", "\"9223372036854775806\"^^xsd:unsignedLong", false),
+        ("sh:minInclusive \"9223372036854775806\"^^xsd:long", "\"9223372036854775807\"^^xsd:unsignedLong", true),
+        ("sh:maxExclusive \"8\"^^xsd:byte", "\"+07\"^^xsd:positiveInteger", true),
         ("sh:maxInclusive \"5.0\"^^xsd:decimal", "\"+005\"^^xsd:integer", true),
         ("sh:minInclusive \"-0.0\"^^xsd:decimal", "\"0\"^^xsd:integer", true),
         // Beyond i128, still exact.
