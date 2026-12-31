@@ -37,18 +37,33 @@ records identify GPT-6 and their exact measurement provenance separately.
 | `bb_gates_matrix.json`            | sq-ot3x per-config (commitment-method × circuit) legality + gate-cost matrix |
 | `constraint_counts.json`          | sq-gum8.5 constraint-count evaluation pack (machine-readable) |
 | `CONSTRAINT_COUNTS.md`            | sq-gum8.5 constraint-count evaluation pack (reviewer-facing tables) |
-| `scripts/gate_counts.sh`          | regenerate the gate-count JSON |
+| [gate_files.py](scripts/gate_files.py) | the one command after a circuit change: rebuilds every file with gate counts, here and on the website, and checks them |
+| `scripts/gate_counts.sh`          | count the gates of every member (needs `nargo` and `bb`) |
 | `scripts/prove_verify.sh`         | time prove+verify for one member |
-| `scripts/sparql_catalog.py`       | regenerate the SPARQL feature catalog (joins the snapshot) |
-| `scripts/bb_gates_matrix.py`      | regenerate the per-config bb-gates matrix (joins the snapshot) |
-| `scripts/constraint_pack.py`      | regenerate + verify the constraint-count evaluation pack |
+| `scripts/sparql_catalog.py`       | builds the SPARQL feature catalog (joins the snapshot) |
+| `scripts/bb_gates_matrix.py`      | builds the per-config bb-gates matrix (joins the snapshot) |
+| `scripts/constraint_pack.py`      | builds and verifies the constraint-count evaluation pack |
 | [verify_result_evidence.py](scripts/verify_result_evidence.py) | [GPT-6] default evidence consistency checks and independent fixed-foundation rebuild |
 | [remeasure_result_evidence.py](scripts/remeasure_result_evidence.py) | re-measure the result evidence members in two clean-archive runs and rewrite the four `result_*` evidence files after a `zk/compose` source change (usage in its docstring) |
 
-> The gate-count JSON is also the source the in-crate **regression gate**
-> (`crates/sparq-zk-compose/tests/gate_count.rs`, sq-c5f) baselines against —
-> re-run `scripts/gate_counts.sh` after an intentional circuit change and update
-> both that JSON and `crates/sparq-zk-compose/tests/gate_count_snapshot.json`.
+## After an intentional circuit change
+
+```sh
+# counts the gates (needs nargo and bb), takes them into the snapshot, rebuilds the files
+python3 bench/zk-compose/scripts/gate_files.py --measure
+
+# without the toolchain: rebuild the files from the snapshot, or check them
+python3 bench/zk-compose/scripts/gate_files.py
+python3 bench/zk-compose/scripts/gate_files.py --check
+```
+
+The counts are kept in one place, `crates/sparq-zk-compose/tests/gate_count_snapshot.json`.
+Every other file with a gate count is built from it, and `gate_files.py` lists them all. The
+`result_*` evidence files are the exception: they record their own measurement (next section).
+A new circuit first needs a row in the snapshot, with any number.
+The test `every_file_with_gate_counts_is_current` of `sparq-zk-compose` fails when a file is
+out of date, and also when a new data file here or in `site/src/data` names the snapshot and
+the command doesn't build it.
 
 ## Re-measure result evidence
 
@@ -136,11 +151,7 @@ dispatch binds it*, never *proved secure*.
 
 ### Regenerate
 
-```sh
-bench/zk-compose/scripts/sparql_catalog.py > bench/zk-compose/sparql_feature_catalog.json
-bench/zk-compose/scripts/sparql_catalog.py --check   # committed copy is up to date?
-```
-
+`scripts/gate_files.py` writes it (see "After an intentional circuit change").
 The generator needs **no** `nargo`/`bb` (it reads the committed snapshot), so it
 is deterministic. `--check` fails unless the committed JSON is **byte-identical**
 to a fresh generation *and* self-consistent with the snapshot, so regeneration is
@@ -148,9 +159,7 @@ provably idempotent. The committed JSON is gated by
 `crates/sparq-zk-compose/tests/sparql_catalog.rs`, which fails if a covered query
 names a member absent from the snapshot, if any joined number (headline, per
 member, floor, or value lane) disagrees with the snapshot, or if a gap carries a
-non-null gate number anywhere on the row. After an
-**intentional** circuit change, re-run `scripts/gate_counts.sh` (re-baseline the
-snapshot) and then re-run the catalog generator to re-join the new numbers.
+non-null gate number anywhere on the row.
 
 > This file is the **DATA layer**. The website surface that renders it (the
 > SPARQL → ZK coverage + gate-cost table on `/benchmarks/zk`) landed in sq-1s2.1.3
@@ -214,19 +223,14 @@ configurations are structurally legal and how many gates each circuit costs.
 
 ### Regenerate
 
-```sh
-bench/zk-compose/scripts/bb_gates_matrix.py > bench/zk-compose/bb_gates_matrix.json
-```
-
+`scripts/gate_files.py` writes it (see "After an intentional circuit change").
 The generator needs **no** `nargo`/`bb` (it reads the committed snapshot), so it is
 deterministic. The committed JSON is gated by
 `crates/sparq-zk-compose/tests/bb_gates_matrix.rs`, which fails if a circuit is
 absent from the snapshot, if a `circuit_size` disagrees with it, if a snapshot
 member is missing a matrix row, if a legality cell violates the dispatch rule
 (cross-checked against the real `resolve_circuit` under the `dual-leaf` feature),
-or if an illegal cell carries a fabricated cost. After an **intentional** circuit
-change, re-run `scripts/gate_counts.sh` (re-baseline the snapshot) and then this
-generator to re-join the new numbers.
+or if an illegal cell carries a fabricated cost.
 
 ## sq-gum8.5: the constraint-count evaluation pack
 
@@ -300,10 +304,6 @@ Two guards make the pack non-vacuous:
 snapshot, a hand-edited artefact, or an unclassified new
 snapshot member turns that job red.
 
-After an **intentional** circuit change: re-run `scripts/gate_counts.sh`, re-baseline
-`crates/sparq-zk-compose/tests/gate_count_snapshot.json`, then re-run this generator so the
-pack re-joins the new numbers.
-
 ## sq-pn2: full-family prove/verify cost curve
 
 `family_curve/` is a STANDALONE cargo project (own `[workspace]`, same isolation
@@ -367,7 +367,7 @@ scripts below. Read the JSON for current figures rather than a baked table here.
 Observations (from the committed measurements):
 - **Prove time tracks gate count**: the scan members (largest gate counts) are
   the slowest; the `filter_*` members the fastest. The
-  `filter_int_d{1,2,4}` members are gate-identical (17,416) and prove in the
+  `filter_int_d{1,2,4}` members are gate-identical and prove in the
   same ~1.06 s — `d` does not move cost (see the gate-count notes above).
 - **proof size, vk size, and verify time are CONSTANT across the family**
   (14,656 B / 3,680 B / ~12 ms) — the ultra_honk succinctness property: a
@@ -381,8 +381,8 @@ Observations (from the committed measurements):
 ## Reproduce
 
 ```sh
-# gate counts (compiles the workspace, emits JSON to stdout)
-bench/zk-compose/scripts/gate_counts.sh > bench/zk-compose/gate_counts_latest.json
+# gate counts (compiles the workspace) and every file built from them
+python3 bench/zk-compose/scripts/gate_files.py --measure
 
 # prove/verify timing for one member (needs a Prover.toml; the crate e2e tests
 # leave real ones behind, or write one by hand)
@@ -396,7 +396,7 @@ Toolchain: nargo 1.0.0-beta.21, bb 5.0.0-nightly.20260324.
 ### Gate counts (ultra_honk `circuit_size`)
 
 Per-member gate counts are committed as `bench/zk-compose/gate_counts_latest.json`
-(regenerated by `gate_counts.sh`, above) and regression-gated by
+(written by `gate_files.py`, above) and regression-gated by
 `crates/sparq-zk-compose/tests/gate_count_snapshot.json`. Read those for current
 figures. The qualitative shape:
 
@@ -404,7 +404,7 @@ Notes:
 - The scan members scale roughly linearly in `k * n` (the commitment-recompute
   sweep + the completeness double-loop dominate); `r` adds the row-soundness
   pass.
-- `filter_int_d{1,2,4}` are **identical in gate count** (17,416): the blake3
+- `filter_int_d{1,2,4}` are **identical in gate count**: the blake3
   blackbox over the canonical token is the cost driver, and the token fits one
   64-byte blake3 block for all `d <= 19`, so digit count does not move the
   circuit size. The `d` family parameter exists only because the blackbox
