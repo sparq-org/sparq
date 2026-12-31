@@ -7395,6 +7395,7 @@ pub(crate) fn make_budget(config: &ServerConfig, apply_max_results: bool) -> Que
         canonical_answers: false,
         ebv_semantics: None, // Retain an announced version, otherwise REC 2013.
         exists_semantics: None, // As above.
+        equality_semantics: None, // As above.
         cancel: None,
     }
 }
@@ -7423,6 +7424,7 @@ fn update_budget(config: &ServerConfig) -> QueryBudget {
         canonical_answers: false,
         ebv_semantics: None, // Retain an announced version, otherwise REC 2013.
         exists_semantics: None, // As above.
+        equality_semantics: None, // As above.
         cancel: None,
     }
 }

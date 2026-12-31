@@ -212,7 +212,7 @@ pub fn run_syntax_test(entry: &TestEntry, positive: bool, update: bool) -> Statu
     }
 }
 
-// The downloaded suite determines the rules for boolean values and EXISTS. This does not
+// The downloaded suite determines the rules for boolean values, EXISTS and `=`. This does not
 // claim complete 1.2 support and never changes expected RDF terms or ratchets.
 fn suite_budget(suite: &str) -> sparq_engine::QueryBudget {
     let draft = suite == "sparql12" || suite.starts_with("sparql12/");
@@ -227,6 +227,11 @@ fn suite_budget(suite: &str) -> sparq_engine::QueryBudget {
         } else {
             sparq_engine::ExistsSemantics::Rec2013
         }),
+        equality_semantics: Some(if draft {
+            sparq_engine::EqualitySemantics::Draft20261222
+        } else {
+            sparq_engine::EqualitySemantics::Rec2013
+        }),
         ..Default::default()
     }
 }
@@ -238,10 +243,12 @@ fn root_and_nested_suite_labels_select_only_the_pinned_rules() {
     for suite in ["sparql12", "sparql12/ebv", "sparql12/syntax"] {
         assert_eq!(suite_budget(suite).ebv_semantics, Some(sparq_engine::EbvSemantics::Draft20260912));
         assert_eq!(suite_budget(suite).exists_semantics, Some(sparq_engine::ExistsSemantics::Draft20261222));
+        assert_eq!(suite_budget(suite).equality_semantics, Some(sparq_engine::EqualitySemantics::Draft20261222));
     }
     for suite in ["sparql11", "sparql11/ebv", "sparql12-other", "other/sparql12"] {
         assert_eq!(suite_budget(suite).ebv_semantics, Some(sparq_engine::EbvSemantics::Rec2013));
         assert_eq!(suite_budget(suite).exists_semantics, Some(sparq_engine::ExistsSemantics::Rec2013));
+        assert_eq!(suite_budget(suite).equality_semantics, Some(sparq_engine::EqualitySemantics::Rec2013));
     }
 }
 

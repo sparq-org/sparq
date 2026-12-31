@@ -360,11 +360,26 @@ pub enum ExistsSemantics {
     Draft20261222,
 }
 
+/// What `=`, `!=` and `IN` say about literals whose datatypes have no value in common, not a
+/// full dialect claim.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+pub enum EqualitySemantics {
+    /// Published SPARQL 1.1 Recommendation, 21 March 2013, section 17.4.1.7: an error. So
+    /// `FILTER(?x != 1)` drops a string.
+    #[default]
+    Rec2013,
+    /// SPARQL 1.2 Working Draft, 22 December 2026, "sameValue": such literals are not equal if
+    /// both are well-formed, and the engine knows both datatypes. So `FILTER(?x != 1)` keeps a
+    /// string. An ill-formed literal or an unknown datatype is still an error.
+    Draft20261222,
+}
+
 /// The rules that a VERSION announcement selects.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
 pub(crate) struct Dialect {
     pub(crate) ebv: EbvSemantics,
     pub(crate) exists: ExistsSemantics,
+    pub(crate) equality: EqualitySemantics,
 }
 
 impl Dialect {
@@ -373,6 +388,7 @@ impl Dialect {
         Self {
             ebv: budget.ebv_semantics.unwrap_or_default(),
             exists: budget.exists_semantics.unwrap_or_default(),
+            equality: budget.equality_semantics.unwrap_or_default(),
         }
     }
 
@@ -385,6 +401,7 @@ impl Dialect {
                 "1.2" | "1.2-basic" => Self {
                     ebv: EbvSemantics::Draft20260912,
                     exists: ExistsSemantics::Draft20261222,
+                    equality: EqualitySemantics::Draft20261222,
                 },
                 _ => return Err("unsupported SPARQL VERSION announcement".into()),
             };
@@ -402,6 +419,7 @@ impl Dialect {
         Ok(Self {
             ebv: settle("EBV", budget.ebv_semantics, announced.map(|rules| rules.ebv))?,
             exists: settle("EXISTS", budget.exists_semantics, announced.map(|rules| rules.exists))?,
+            equality: settle("equality", budget.equality_semantics, announced.map(|rules| rules.equality))?,
         })
     }
 }
@@ -441,6 +459,10 @@ pub struct QueryBudget {
     /// The rule for `EXISTS`. `None` uses a query VERSION announcement, or REC 2013 when
     /// absent. A conflicting announcement is rejected, as for [`Self::ebv_semantics`].
     pub exists_semantics: Option<ExistsSemantics>,
+    /// What `=`, `!=` and `IN` say about literals of two datatypes. `None` uses a query VERSION
+    /// announcement, or REC 2013 when absent. A conflicting announcement is rejected, as for
+    /// [`Self::ebv_semantics`].
+    pub equality_semantics: Option<EqualitySemantics>,
     /// Wall-clock deadline. Native only: `std::time::Instant` is unusable on
     /// `wasm32-unknown-unknown` (it panics), so the field does not exist there —
     /// the row budget below stays fully portable.
@@ -547,6 +569,7 @@ impl QueryBudget {
         let rules = Dialect::resolve(versions, &self)?;
         self.ebv_semantics = Some(rules.ebv);
         self.exists_semantics = Some(rules.exists);
+        self.equality_semantics = Some(rules.equality);
         Ok(self)
     }
 }
@@ -1274,6 +1297,15 @@ impl PreparedQuery {
     /// Rejects what [`Self::resolve_ebv_semantics`] rejects, and explicit-option conflicts.
     pub fn resolve_exists_semantics(&self, explicit: Option<ExistsSemantics>) -> Result<ExistsSemantics, String> {
         settle("EXISTS", explicit, Dialect::announced(&self.versions)?.map(|rules| rules.exists))
+    }
+
+    /// Resolves the rule for `=`, rejecting unsupported labels and explicit conflicts.
+    /// Programmatic algebra without metadata uses the supplied option or REC 2013.
+    ///
+    /// # Errors
+    /// Rejects what [`Self::resolve_ebv_semantics`] rejects, and explicit-option conflicts.
+    pub fn resolve_equality_semantics(&self, explicit: Option<EqualitySemantics>) -> Result<EqualitySemantics, String> {
+        settle("equality", explicit, Dialect::announced(&self.versions)?.map(|rules| rules.equality))
     }
 
     pub(crate) fn resolve_dialect(&self, budget: &QueryBudget) -> Result<Dialect, String> {

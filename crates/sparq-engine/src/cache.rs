@@ -129,8 +129,7 @@ fn function_is_deterministic(f: &Function) -> bool {
 struct Key {
     version: u64,
     query: Query,
-    ebv_semantics: crate::EbvSemantics,
-    exists_semantics: crate::ExistsSemantics,
+    dialect: crate::Dialect,
     canonical_answers: bool,
     // Semantic capacity limits change the result (a capacity error versus a value),
     // so a result cached under one setting must never answer another.
@@ -217,8 +216,7 @@ impl ResultCache {
         let key = Key {
             version,
             query: query.clone(),
-            ebv_semantics: budget.ebv_semantics.unwrap_or_default(),
-            exists_semantics: budget.exists_semantics.unwrap_or_default(),
+            dialect: crate::Dialect::of(budget),
             canonical_answers: budget.wants_canonical_answers(),
             temporal_year_range: budget.temporal_year_range,
             strict_numeric_capacity: budget.strict_numeric_capacity,

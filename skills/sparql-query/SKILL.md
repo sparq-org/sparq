@@ -63,7 +63,8 @@ affect solution domains, including those of eligible `SELECT DISTINCT` projectio
 A query or an update with `VERSION "1.2"` follows [the rule of SPARQL 1.2](exists-minus.md#sparql-12):
 each group inside EXISTS starts with the tested solution.
 
-Query options can pin [the rules for EBV and EXISTS](ebv-dialects.md) to REC 2013 or the
+There, `1 = "a"` is also false and no error, so `FILTER(?x != 1)` keeps strings.
+Query options can pin [the rules for EBV, EXISTS and equality](ebv-dialects.md) to REC 2013 or the
 SPARQL 1.2 drafts of 12 September and 22 December 2026. VERSION announcements are retained and
 explicit contradictions reject evaluation; this is not full 1.2 conformance.
 With your own `SparqlParser`, keep them via
@@ -188,7 +189,7 @@ The ordinary text-query entry points take `&Graph` + `&str` and return `Result<_
 - A blank node label belongs to one basic graph pattern. `BIND` and `VALUES` end the
   pattern. A `FILTER` retains it, with a separate pattern inside `EXISTS` or `NOT EXISTS`.
   This also applies to UPDATE, where separate `WHERE` clauses cannot share labels.
-- `pub struct QueryBudget { pub ebv_semantics: Option<EbvSemantics>, pub exists_semantics: Option<ExistsSemantics>, pub deadline: Option<Instant> /*native only*/, pub max_rows: Option<usize>, pub max_bytes: Option<usize>, pub temporal_year_range: Option<(i64, i64)>, pub strict_numeric_capacity: bool, pub canonical_answers: bool, pub cancel: Option<Arc<AtomicBool>> }`
+- `pub struct QueryBudget { pub ebv_semantics: Option<EbvSemantics>, pub exists_semantics: Option<ExistsSemantics>, pub equality_semantics: Option<EqualitySemantics>, pub deadline: Option<Instant> /*native only*/, pub max_rows: Option<usize>, pub max_bytes: Option<usize>, pub temporal_year_range: Option<(i64, i64)>, pub strict_numeric_capacity: bool, pub canonical_answers: bool, pub cancel: Option<Arc<AtomicBool>> }`
   — `QueryBudget::unlimited()` is the no-op default. `max_rows` caps the working-set ROW count;
   `max_bytes` (`sq-s5is`) is the byte-accounted companion — it prices row WIDTH
   (`rows × vars × size_of::<Id>()`) plus the bytes of query-computed (BIND/aggregate/CONSTRUCT)

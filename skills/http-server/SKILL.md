@@ -24,7 +24,7 @@ curl --compressed -G http://127.0.0.1:3030/sparql \
 ```
 
 The `VERSION` announcement of a query or an update survives protocol dataset overrides and
-prepared execution. The query engine resolves its [scoped rules for EBV and EXISTS](../sparql-query/ebv-dialects.md);
+prepared execution. The query engine resolves its [scoped rules for EBV, EXISTS and equality](../sparql-query/ebv-dialects.md);
 this is not a full SPARQL 1.2 protocol or language conformance claim.
 
 ## Quickstart
@@ -1207,8 +1207,8 @@ advertise itself as a discoverable federation node by serving two read-only RDF 
       1.2 SD moves version negotiation off `sd:Language` onto `sd:supportedVersion`, so a
       1.2-aware federation client can discover triple-term / `dir`-lang support without probing.
       sparq advertises `version-1.0` and `version-1.1` only. `VERSION "1.2"` (or
-      `1.2-basic`) in a query or an update selects just the pinned draft rules for EBV and
-      `EXISTS`; unannounced requests use REC 2013. Because
+      `1.2-basic`) in a query or an update selects just the pinned draft rules for EBV,
+      `EXISTS` and `=`; unannounced requests use REC 2013. Because
       `sd:supportedVersion` claims the whole language version, `version-1.2` stays unadvertised
       until the other semantics follow the announcement (#8252). See the
       [version-pinned contract](../sparql-query/ebv-dialects.md) and generated

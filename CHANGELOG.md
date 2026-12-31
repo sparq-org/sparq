@@ -57,6 +57,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   before a later operation of the request. In Rust, `update_with_budget` takes the rules without a
   label, and `parse_update` and `QueryBudget::with_versions` serve callers with their own parser.
   Rendered templates now keep their `VERSION` (#8252).
+- **`=` between values of different kinds is false in SPARQL 1.2.** After `VERSION "1.2"`,
+  `1 = "a"` is false and no longer an error, so `FILTER(?x != 1)` and `NOT IN` keep strings, dates
+  and booleans. In Rust, `QueryBudget::equality_semantics` selects the rule too. All other requests
+  keep the error, as SPARQL 1.1 says (#8252).
 - **`LOAD <http://…>`** and `https://` in updates, for builds with the feature `load-http` of
   `sparq-engine` or `sparq-server`, which is off by default. Only hosts that the caller names can
   be reached (`with_load_http` in Rust, `--load-allow` for the server), with the address checks of
@@ -363,6 +367,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - **sparq-engine:** `=` and `<` compare `xsd:hexBinary` and `xsd:base64Binary` values by their bytes. They compared the
   text, so `"FF"^^xsd:hexBinary` was not equal to `"ff"^^xsd:hexBinary`.
+- **sparq-engine:** `=` of two texts with the same language but different base directions is false, as
+  their terms differ. `=` of a triple term that contains `NaN` with itself is false too, as for
+  `NaN` alone (#8252).
 
 - **sparq-lws-core (`odrl-authz`):** an attached policy that prohibits reading a document also closes its old versions and its
   trashed copy.

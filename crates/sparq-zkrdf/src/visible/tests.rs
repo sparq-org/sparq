@@ -1018,7 +1018,8 @@ fn a_failed_bind_refuses_its_row_even_if_a_join_supplies_a_value() {
 #[test]
 fn only_literals_of_some_kinds_have_no_equality() {
     // The first four differ in kind, and the engine has no value for a pair of
-    // them. It has one for every other pair of different kinds.
+    // them, unless the query asks for SPARQL 1.2. It has one for every other
+    // pair of different kinds.
     let kinds = [
         "1",
         "'a'",
@@ -1033,11 +1034,15 @@ fn only_literals_of_some_kinds_have_no_equality() {
             let (low, high) = (i.min(j), i.max(j));
             let error = high < 4 || low < 3 && high == 4;
             let body = format!(":s :p {x} ; :q {y} .");
-            for (operator, holds) in [("=", false), ("!=", true)] {
-                let query = format!("SELECT * {{ ?s :p ?x ; :q ?y FILTER(?x {operator} ?y) }}");
-                let (request, wallet) = setup(&query, &[&body]);
-                let found = exchange(prove, &request, &wallet).is_ok();
-                assert_eq!(found, holds && !error, "{x} {operator} {y}");
+            for (version, error) in [("", error), ("VERSION '1.2' ", false)] {
+                for (operator, holds) in [("=", false), ("!=", true)] {
+                    let query = format!(
+                        "{version}SELECT * {{ ?s :p ?x ; :q ?y FILTER(?x {operator} ?y) }}"
+                    );
+                    let (request, wallet) = setup(&query, &[&body]);
+                    let found = exchange(prove, &request, &wallet).is_ok();
+                    assert_eq!(found, holds && !error, "{version}{x} {operator} {y}");
+                }
             }
         }
     }

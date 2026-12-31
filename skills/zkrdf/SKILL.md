@@ -392,8 +392,9 @@ appears.
   timezone as UTC. Give all times a timezone to avoid this.
 - The operands of `=` or `!=` are two literals of different kinds, for example
   `1 != "a"`. The kinds are numbers, texts without a language tag, booleans and
-  times. The specification finds them unequal. Compare `STR(?x)` or
-  `DATATYPE(?x)` if the data mixes kinds.
+  times. The specification finds them unequal, and so does a query that starts
+  with `VERSION "1.2"`. Without it, compare `STR(?x)` or `DATATYPE(?x)` if the
+  data mixes kinds.
 - A cast of an `xsd:date` to `xsd:dateTime`. The specification gives midnight.
 
 ## Shared answer verifier

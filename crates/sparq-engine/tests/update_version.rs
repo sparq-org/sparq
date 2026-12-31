@@ -1,13 +1,15 @@
 //! `VERSION "1.2"` in an update selects the rules that it selects in a query (#8252).
 
 use sparq_core::Graph;
-use sparq_engine::{EbvSemantics, ExistsSemantics, QueryBudget};
+use sparq_engine::{EbvSemantics, EqualitySemantics, ExistsSemantics, QueryBudget};
 
 const PREFIXES: &str = "PREFIX : <http://e/> PREFIX xsd: <http://www.w3.org/2001/XMLSchema#> ";
 
 /// `WHERE` groups with other solutions under SPARQL 1.2: a boolean that is none, for `!`, `||`,
-/// `IF` and `FILTER`, and a `MINUS` inside `EXISTS`. The last ones have the same solutions.
-const GROUPS: [&str; 8] = [
+/// `IF` and `FILTER`, a number compared with text, and a `MINUS` inside `EXISTS`. The last ones
+/// have the same solutions.
+const GROUPS: [&str; 9] = [
+    "?s :p ?o FILTER(?o != 'x') BIND(1 AS ?v)",
     "?s :p ?o BIND(!!'z'^^xsd:boolean AS ?v)",
     "?s :p ?o BIND(false || 'z'^^xsd:boolean AS ?v)",
     "?s :p ?o BIND(IF('z'^^xsd:boolean, 1, 2) AS ?v)",
@@ -17,7 +19,7 @@ const GROUPS: [&str; 8] = [
     "?s :p ?o BIND(EXISTS { ?s :p ?x MINUS { ?x :q ?z } } AS ?v)",
     "?s :p ?o OPTIONAL { ?s :q ?v }",
 ];
-const DIFFERENT: usize = 6;
+const DIFFERENT: usize = 7;
 
 const DATA: &str = "@prefix : <http://e/> . :a :p 1 ; :q 2 . :b :p :a . :c :p :b . ";
 
@@ -37,6 +39,7 @@ fn draft() -> QueryBudget {
     QueryBudget {
         ebv_semantics: Some(EbvSemantics::Draft20260912),
         exists_semantics: Some(ExistsSemantics::Draft20261222),
+        equality_semantics: Some(EqualitySemantics::Draft20261222),
         ..Default::default()
     }
 }

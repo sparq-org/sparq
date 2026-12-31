@@ -78,8 +78,8 @@ const SPARQL_VERSION_1_1: &str = "http://www.w3.org/ns/sparql#version-1.1";
 /// The SPARQL language versions advertised via `sd:supportedVersion`, in ascending order.
 ///
 /// `sparql:version-1.2` is not advertised: `sd:supportedVersion` claims the whole language
-/// version, but `VERSION "1.2"` selects only the pinned drafts' rules for EBV and `EXISTS`.
-/// Advertise 1.2 again only once the other semantics follow the announced version (#8252).
+/// version, but the `version` parameter of the SPARQL 1.2 Protocol is still ignored.
+/// Advertise 1.2 again only once a request can use it (#8252).
 pub const CONFORMANCE_VERIFIED_VERSIONS: &[&str] = &[SPARQL_VERSION_1_0, SPARQL_VERSION_1_1];
 
 /// sq-qfcb: `sd:BasicFederatedQuery` — the SPARQL 1.1 Federated Query feature
@@ -918,12 +918,8 @@ mod tests {
             r.expect("SD with sd:supportedVersion must be valid N-Triples");
         }
 
-        // Tripwire: once `=` of two datatypes is false under 1.2, revisit
-        // CONFORMANCE_VERIFIED_VERSIONS. Year 0000 (XSD 1.1) is already admitted, under every
-        // VERSION.
+        // Year 0000 (XSD 1.1) is already admitted, under every VERSION.
         let empty = sparq_core::Graph::load_str("", "turtle").unwrap();
-        let equal = "VERSION \"1.2\" SELECT (1 = \"a\" AS ?equal) WHERE {}";
-        assert_eq!(sparq_engine::query(&empty, equal).unwrap().rows, [[None]]);
         let year_zero = sparq_engine::query(
             &empty,
             "VERSION \"1.2\" PREFIX xsd: <http://www.w3.org/2001/XMLSchema#> \

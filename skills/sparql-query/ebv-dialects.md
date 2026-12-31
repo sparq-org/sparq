@@ -1,4 +1,4 @@
-# Version-pinned EBV rules
+# Version-pinned rules for EBV, EXISTS and equality
 
 `QueryBudget.ebv_semantics` selects effective boolean value rules only.
 `None` uses a recognized `VERSION` announcement of the query or update, otherwise
@@ -9,8 +9,9 @@
 Neither option certifies full SPARQL 1.2 syntax or semantics.
 
 `QueryBudget.exists_semantics` does the same for EXISTS: `Rec2013`, or `Draft20261222` for
-[the rule of SPARQL 1.2](exists-minus.md#sparql-12). What follows holds for both options:
-the announcement selects both rules, and each option has to agree with it.
+[the rule of SPARQL 1.2](exists-minus.md#sparql-12). `QueryBudget.equality_semantics` does it
+for [equality](#equality). What follows holds for all three options: the announcement selects
+all three rules, and each option has to agree with it.
 
 Invalid raw numeric or boolean literals have false EBV in REC 2013, and an
 ordinary expression error in the pinned draft. Thus `!!"z"^^xsd:boolean`
@@ -20,16 +21,49 @@ rules. Numeric lexical validity, exact zero/NaN classification, term identity
 and whole-query numeric/temporal capacity are separate unchanged contracts.
 
 `PreparedQuery::parse` retains all announcements in source order. Labels `1.1`, `1.2`
-and `1.2-basic` select the corresponding rules for EBV and EXISTS; unsupported labels and
+and `1.2-basic` select the corresponding rules for EBV, EXISTS and equality; unsupported labels and
 announcements requiring incompatible rules are rejected. Repeated `1.2`
 and `1.2-basic` labels are compatible. An explicit API option that
 contradicts the announcement is rejected before evaluation. The draft
 [version-label definitions](https://www.w3.org/TR/2026/WD-sparql12-query-20260912/#syntaxVersionAnnouncement)
-cover more than these two rules; this engine setting does not enforce every restriction
+cover more than these rules; this engine setting does not enforce every restriction
 attached to a label. `PreparedQuery::from_query_with_versions` preserves metadata
 when an integration first wraps parsed algebra. `PreparedQuery::with_query`
 retains that metadata across a structural rewrite. Bare `From<Query>`/`into_query` carry
 algebra alone; callers must retain announcement metadata separately.
+
+## Equality
+
+`=`, `!=` and `IN` compare two different literals by value. If their datatypes have no
+operator in common, the result depends on `EqualitySemantics`:
+
+| | `Rec2013` | `Draft20261222` |
+|---|---|---|
+| both well-formed, in different value spaces: `1 = "a"` | error | false |
+| one ill-formed: `1 = "x"^^xsd:integer` | error | error |
+| an unknown datatype: `1 = "x"^^:my` | error | error |
+
+An error drops the row in a FILTER, and so does false. The rules show after a negation:
+`FILTER(?x != 1)` and `FILTER(?x NOT IN (1, 2))` keep strings, dates and booleans only
+with `VERSION "1.2"`.
+
+These are value spaces of their own: all numbers, `xsd:string`, `xsd:boolean`,
+`xsd:dateTime`, `xsd:date`, `xsd:time`, all durations, each of the five types such as
+`xsd:gYear`, `xsd:hexBinary`, `xsd:base64Binary`, `xsd:anyURI`, and text with a language.
+Every other datatype counts as unknown.
+
+Some pairs have a result under both rules:
+
+- A date is never equal to an `xsd:dateTime`.
+- Text with a language differs from every well-formed literal of another kind, and from one of
+  an unknown datatype. Two texts with a language are equal if the text, the tag (in any case)
+  and the base direction are the same.
+- Two literals of the same datatype of XSD that is not listed above, such as `xsd:token`, are
+  compared by their text.
+- Triple terms are equal if their components are, so one that contains `NaN` is not even
+  equal to itself.
+
+`sameTerm` and `DISTINCT` compare terms, under both rules.
 
 ## Updates
 

@@ -83,6 +83,7 @@ const OFF: Limits = Limits {
     dialect: crate::Dialect {
         ebv: crate::EbvSemantics::Rec2013,
         exists: crate::ExistsSemantics::Rec2013,
+        equality: crate::EqualitySemantics::Rec2013,
     },
     cancel: None,
     restartable: false,
