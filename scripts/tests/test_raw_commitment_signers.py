@@ -86,6 +86,11 @@ class TestTokenizer(unittest.TestCase):
                     f"#[{attr}] fn shared() {{ key.sign_commitment(&c); }}"
                 ).calls, [(1, "sign_commitment", "& c")])
 
+    def test_raw_identifiers(self):
+        for receiver in ("key.", "SecretKey::"):
+            self.assertEqual(inventory.scan(receiver + "r#sign_commitment(&c)").calls,
+                             [(1, "sign_commitment", "& c")])
+
     def test_unclosed_call_fails(self):
         with self.assertRaisesRegex(ValueError, "unclosed"):
             inventory.scan("key.sign_commitment(&c;")
@@ -174,6 +179,14 @@ class TestInventory(unittest.TestCase):
                 result = self.run_script()
                 self.assertEqual(result.returncode, 0, result.stderr)
                 self.write(path, "")
+
+    def test_nested_module_does_not_exempt_a_sibling(self):
+        self.write("fixture/src/helper.rs", "#[cfg(test)] mod local;")
+        self.write("fixture/src/local.rs", "fn f() { key.sign_commitment(&c); }")
+        self.assertIn("fixture/src/local.rs:1:", self.run_script().stderr)
+        self.write("fixture/src/local.rs", "")
+        self.write("fixture/src/helper/local.rs", "fn f() { key.sign_commitment(&c); }")
+        self.assertEqual(self.run_script().returncode, 0)
 
     def test_real_tree_passes(self):
         result = subprocess.run([sys.executable, str(SCRIPT)], capture_output=True,

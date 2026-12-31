@@ -152,6 +152,23 @@ class SuppressionRequiresAReason(unittest.TestCase):
 
 
 class AddedLineParsing(unittest.TestCase):
+    def test_space_in_path(self):
+        path = "scripts/check thing.py"
+        with mock.patch.object(pf.subprocess, "run", side_effect=[
+            mock.Mock(stdout="base"), mock.Mock(stdout=path + "\0"),
+            mock.Mock(stdout=f"+++ b/{path}\t\n@@ -0,0 +1 @@\n+def check_it():\n"),
+        ]) as run:
+            names, added = pf.collect_diff("HEAD", REPO_ROOT)
+        self.assertIn("-z", run.call_args_list[1].args[0])
+        self.assertEqual(names, [path])
+        self.assertEqual(pf.added_symbols(added), [(path, "check_it")])
+
+    def test_marker_cannot_cross_hunks(self):
+        diff = ("+++ b/scripts/a.py\n@@ -0,0 +1 @@\n"
+                "+# preflight-allow: guard-untested — other check\n"
+                "@@ -20,0 +22 @@\n+def check_it():\n")
+        self.assertEqual(pf.added_symbols(pf.parse_added(diff)), [("scripts/a.py", "check_it")])
+
     def test_only_added_lines_are_read(self) -> None:
         # Kills: reading removed or context lines — a guard DELETED by the diff
         # would otherwise be reported as newly untested.
@@ -722,6 +739,40 @@ class TheDelegateRegistryIsPinned(unittest.TestCase):
     def _by_script(self) -> dict[str, object]:
         return {d.script: d for d in pf.DELEGATES}
 
+    def test_perf_files_and_fences(self):
+        checker = REPO_ROOT / "scripts/check-no-perf-numbers.py"
+        claim = "Throughput was 7 MB/s.\n"
+        with tempfile.TemporaryDirectory() as td:
+            for path, body, rc in (
+                ("CHANGELOG.md", claim, 0),
+                ("CHANGELOG.md.notes.md", claim, 1),
+                ("guide.md", "~~~~\n~~~\n" + claim + "~~~~\n", 0),
+                ("guide.md", "~~~~\n~~~\n~~~~\n" + claim, 1),
+                ("guide.md", "~~~\n~~~example\n" + claim + "~~~\n", 0),
+                ("paper.typ", "/* notes\n*/ // perf-ok: example\n" + claim, 1),
+                ("paper.typ", "/* perf-ok: example\n" + claim + "*/\n", 0),
+                ("paper.typ", '#ev(\n "7 MB/s"\n)\n', 0),
+                ("paper.typ", "// #ev(\n" + claim + ")\n", 1),
+                ("guide.md", "Queries ran 3× faster.\n", 1),
+                ("guide.md", "Queries reached 3× the throughput.\n", 1),
+                ("guide.md", "Costs scale by 3× at the default latency_weight.\n", 0),
+                ("guide.md", "Queries ran at 4 GB/s.\n", 1),
+            ):
+                with self.subTest(path=path, body=body):
+                    (Path(td) / path).write_text(body)
+                    result = subprocess.run(
+                        [sys.executable, str(checker), "--enforce", "--honour-allowlist", path],
+                        cwd=td, capture_output=True, text=True,
+                    )
+                    self.assertEqual(result.returncode, rc, result.stdout + result.stderr)
+
+    def test_perf_paths_keep_non_ascii_names(self):
+        gate = _load("perf_docs", "check-no-perf-numbers.py")
+        with mock.patch.object(gate.subprocess, "run") as run:
+            run.return_value.stdout = "docs/café.md\0site/specs/a b.typ\0"
+            self.assertEqual(gate.tracked_sources(), ["docs/café.md", "site/specs/a b.typ"])
+            self.assertIn("-z", run.call_args.args[0])
+
     def test_every_required_repo_gate_is_delegated(self) -> None:
         # Kills: `DELEGATES = []`, and dropping ANY single delegate (e.g. G1).
         have = self._by_script()
@@ -979,6 +1030,12 @@ class ExitCodeContract(unittest.TestCase):
 
 class IssueReferencesAtLineStart(unittest.TestCase):
     """markdownlint MD018 reads a wrapped `#1234` as a malformed heading."""
+
+    def test_fence_kind_and_length(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            (root / "a.md").write_text("~~~~\n~~~\n#1\n```\n#2\n~~~~\n#3\n")
+            self.assertEqual([f.path for f in pf.check_issue_ref_headings(["a.md"], root)], ["a.md:7"])
 
     def test_only_an_unfenced_line_initial_reference_is_reported(self) -> None:
         with tempfile.TemporaryDirectory() as td:

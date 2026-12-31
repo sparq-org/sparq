@@ -174,6 +174,56 @@ class G2Test(unittest.TestCase):
     # so they stay hermetic (no live git); the _scan_pub_diff tests exercise the
     # added/removed-multiset logic directly.
 
+    def test_skill_basename_and_status(self):
+        self.assertFalse(g2.skill_touched(["skills/cli/OLD_SKILL.md"]))
+        for line in ("D\tskills/cli/SKILL.md", "R100\tskills/cli/SKILL.md\tarchive/SKILL.md"):
+            self.assertFalse(g2.skill_touched(g2.parse_paths([line])))
+        self.assertTrue(g2.skill_touched(g2.parse_paths(["M\tskills/cli/SKILL.md"])))
+
+    def test_renamed_out_of_src(self):
+        old = "crates/example/src/public api.rs"
+        self.assertIn(old, g2.parse_paths([f"R100\t{old}\tarchive/api.rs"]))
+        self.assertNotIn(old, g2.parse_paths([f"C100\t{old}\tarchive/api.rs"]))
+
+    def test_live_deletion_and_literal_path(self):
+        path = "crates/example/src/space name.rs"
+        result = g2.subprocess.CompletedProcess([], 0, stdout=f"D\0{path}\0D\0skills/a/SKILL.md\0")
+        with patch.object(g2.subprocess, "run", return_value=result) as run:
+            self.assertEqual(g2.git_changed("main"), [path])
+            self.assertIn("-z", run.call_args.args[0])
+            self.assertIn("--no-renames", run.call_args.args[0])
+            g2.pub_diff_lines(path, "main")
+            self.assertIn("--literal-pathspecs", run.call_args.args[0])
+
+    def test_live_diff_uses_head_manifest(self):
+        path = "crates/example/src/lib.rs"
+        with patch.object(g2, "git_changed", return_value=[path]), \
+             patch.object(g2, "pub_api_changed", return_value=True), \
+             patch.object(g2.subprocess, "run", return_value=g2.subprocess.CompletedProcess(
+                 [], 0, stdout="[package]\npublish = false\n")) as run:
+            self.assertEqual(g2.main(["--base", "HEAD"]), 0)
+        self.assertIn("HEAD:crates/example/Cargo.toml", run.call_args.args[0])
+
+    def test_publish_setting_belongs_to_package(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.object(g2, "REPO_ROOT", Path(tmp)):
+            cargo = Path(tmp) / "crates/example/Cargo.toml"
+            cargo.parent.mkdir(parents=True)
+            cargo.write_text('[package]\nname = "example"\n[package.metadata]\npublish = false\n')
+            self.assertTrue(g2.crate_is_published("example"))
+            cargo.write_text('[package]\npublish = false\n')
+            self.assertFalse(g2.crate_is_published("example"))
+
+    def test_unpublished_crate(self):
+        path = "crates/example/src/lib.rs"
+        with patch.object(g2, "crate_is_published", return_value=False):
+            self.assertEqual(g2.evaluate([path], [], "main", pub_overrides={path: True}), (True, []))
+
+    def test_failed_diff_is_an_error(self):
+        error = g2.subprocess.CalledProcessError(1, "git", stderr="bad ref")
+        with patch.object(g2.subprocess, "run", side_effect=error), self.assertRaises(SystemExit) as caught:
+            g2.pub_diff_lines("crates/example/src/lib.rs", "main")
+        self.assertEqual(caught.exception.code, 2)
+
     def test_server_pub_change_without_skill_fails(self):
         # A real pub-item change in a binding crate's src, no SKILL → FAIL.
         path = "crates/sparq-server/src/routes.rs"
@@ -440,6 +490,25 @@ class G6Test(unittest.TestCase):
     SERVER_MAIN = "crates/sparq-server/src/main.rs"
     CLI_MAIN = "crates/sparq-cli/src/main.rs"
 
+    def test_git_paths(self):
+        path = "crates/sparq-cli/src/café file.rs"
+        with patch.object(g6.subprocess, "run") as run:
+            run.return_value.stdout = "D\0gone\0R090\0old\0" + path + "\0"
+            self.assertEqual(g6.git_diff("main"), (["gone", path], []))
+            self.assertIn("-z", run.call_args.args[0])
+
+    def test_diff_failure_is_not_a_clean_diff(self):
+        error = g6.subprocess.CalledProcessError(1, "git diff", stderr="bad ref")
+        with patch.object(g6.subprocess, "run", side_effect=error), self.assertRaises(SystemExit) as e:
+            g6.git_added_knobs(self.CLI_MAIN, "missing")
+        self.assertEqual(e.exception.code, 2)
+
+    def test_deleted_and_renamed_code(self):
+        changed, _ = g6.parse_status_lines(["D\t" + self.CLI_MAIN, "R099\told\t" + self.SERVER_MAIN])
+        self.assertEqual(g6.config_src_changes(changed), [self.CLI_MAIN, self.SERVER_MAIN])
+        self.assertEqual(g6.scan_added_knobs(['--- a/SPARQ_PATH', '+++ b/SPARQ_PATH',
+                                            '-"--gone"', '+"--new"']), {"--new"})
+
     def test_new_flag_without_docs_fails(self):
         ok, undoc = g6.evaluate(
             [self.SERVER_MAIN],
@@ -697,6 +766,66 @@ unsafe = _load("unsafe_gate", "unsafe-gate.py")
 evidence = _load("paper_evidence", "verify-paper-evidence.py")
 perf_gate = _load("perf_gate", "perf-gate.py")
 ratchet = coverage.ratchet
+
+
+class WasmFeaturesTest(unittest.TestCase):
+    def test_required_feature(self):
+        wasm = _load("check_wasm_features", "check-wasm-features.py")
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "tiny module.wasm"
+            for entry, result in ((b"+\x07simd128", 0), (b"=\x07simd128", 0),
+                                  (b"-\x07simd128", 1), (b"+\x08simd128", 1),
+                                  (b"+\x07simd128x", 1)):
+                with self.subTest(entry):
+                    section = b"\x0ftarget_features\x01" + entry
+                    path.write_bytes(b"\0asm\x01\0\0\0\0" + bytes([len(section)]) + section)
+                    self.assertEqual(wasm.main([str(path), "--require", "simd128"]), result)
+
+    def test_u32_lengths(self):
+        wasm = _load("check_wasm_features", "check-wasm-features.py")
+        self.assertEqual(wasm.read_uleb128(b"\xff\xff\xff\xff\x0f", 0), (2**32 - 1, 5))
+        for value in (b"\x80\x80\x80\x80\x10", b"\x80\x80\x80\x80\x80\0"):
+            with self.subTest(value), self.assertRaises(ValueError):
+                wasm.read_uleb128(value, 0)
+
+    def test_truncated_custom_section(self):
+        wasm = _load("check_wasm_features", "check-wasm-features.py")
+        header = b"\0asm\x01\0\0\0"
+        valid = b"\0\x1a\x0ftarget_features\x01+\x07simd128"
+        for sections in (b"\0\x02\x05x" + valid, valid + b"\0\x03x"):
+            with self.subTest(sections), self.assertRaises(ValueError):
+                wasm.find_target_features(header + sections)
+
+
+class DynamicDispatchTest(unittest.TestCase):
+    def test_allow_requires_a_real_comment(self):
+        gate = _load("check_no_dyn_dispatch", "check-no-dyn-dispatch.py")
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "hot.rs"
+            path.write_text('let f: &dyn T; /* // perf-neutrality-allow: cold */\n'
+                            'let f: &dyn T; // perf-neutrality-allow:\n')
+            hits, _ = gate.scan_file(str(path))
+            self.assertEqual(len(hits), 2)
+            self.assertIn("reason required", hits[1][1])
+
+    def test_comments_and_exceptions(self):
+        gate = _load("check_no_dyn_dispatch", "check-no-dyn-dispatch.py")
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "hot.rs"
+            path.write_text(
+                '/* outer /* inner */ &dyn Comment */\n'
+                'let url = "https://example.org"; let f: &dyn Fn();\n'
+                'let s = r#"/*"#; let f: Box<dyn Fn()>;\n'
+                'let f: Arc<dyn Trait>;\n'
+                'let f: &dyn Trait; // perf-neutrality-allow: cold setup\n'
+                'let f: &dyn Trait; // perf-neutrality-allow:   \n'
+                'let s = "// perf-neutrality-allow: cold"; let f: &dyn Trait;\n'
+                'fn generic<T: Trait>() {} // dyn Trait\n'
+            )
+            hits, errors = gate.scan_file(str(path))
+            self.assertFalse(errors)
+            self.assertEqual([n for n, _, _ in hits], [2, 3, 4, 6, 7])
+            self.assertIn("reason required", hits[3][1])
 
 
 class PaperEvidenceTest(unittest.TestCase):

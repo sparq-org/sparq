@@ -223,9 +223,7 @@ def load_fragment_executors(
 def _parse_coverage_case_extras(coverage_sh_path: Path) -> dict[str, frozenset[str]]:
     """Parse extra features from the measure() case block in coverage.sh.
 
-    Uses a line-by-line FSM keyed on ``^    <crate-name>)$`` (the 4-space-indented
-    case arm header pattern used throughout coverage.sh) to avoid false matches from
-    comment text that also contains ``sparq-XXX)`` literals.
+    Read each case arm after stripping shell comments.
 
     Returns ``{crate: frozenset(extra_features)}`` — only the features the arm adds
     (callers combine with the crate's default features via executor_feature_set).
@@ -238,7 +236,7 @@ def _parse_coverage_case_extras(coverage_sh_path: Path) -> dict[str, frozenset[s
     case_extras: dict[str, frozenset[str]] = {}
 
     for line in text.splitlines():
-        stripped = line.strip()
+        stripped = _advisory._strip_shell_comments(line).strip()
 
         # Case block start/end
         if stripped == 'case "$crate" in':
@@ -254,9 +252,7 @@ def _parse_coverage_case_extras(coverage_sh_path: Path) -> dict[str, frozenset[s
         if not in_case:
             continue
 
-        # Case arm header: exactly 4-space indent + crate name + ) + end-of-line.
-        # This precise pattern avoids matching sparq-XXX) in comment text.
-        header_m = re.match(r"^    (sparq-[a-z0-9-]+)\)$", line)
+        header_m = re.fullmatch(r"(sparq-[a-z0-9-]+)\)", stripped)
         if header_m:
             if current_crate is not None:
                 case_extras[current_crate] = frozenset(current_features)
@@ -266,7 +262,7 @@ def _parse_coverage_case_extras(coverage_sh_path: Path) -> dict[str, frozenset[s
 
         # Arm terminator: any line whose stripped form ends with ``;;``
         if stripped.endswith(";;"):
-            feat_m = re.search(r"--features\s+([^\s)'\"]+)", line)
+            feat_m = re.search(r"--features\s+([^\s)'\"]+)", stripped)
             if feat_m:
                 current_features.update(
                     f.strip() for f in feat_m.group(1).split(",") if f.strip()
@@ -279,7 +275,7 @@ def _parse_coverage_case_extras(coverage_sh_path: Path) -> dict[str, frozenset[s
 
         # Non-terminator line within an arm: accumulate any --features flag
         if current_crate is not None:
-            feat_m = re.search(r"--features\s+([^\s)'\"]+)", line)
+            feat_m = re.search(r"--features\s+([^\s)'\"]+)", stripped)
             if feat_m:
                 current_features.update(
                     f.strip() for f in feat_m.group(1).split(",") if f.strip()
@@ -346,7 +342,7 @@ def workflow_commands(workflow_dir: Path, registry: dict) -> list[tuple[str, str
     table = workflow_dir.parents[1] / "ci" / "post-merge.toml"
     started = post_merge.read_entries(table.read_text(encoding="utf-8"))[0] if table.exists() else {}
     commands: list[tuple[str, str]] = []
-    for path in sorted(workflow_dir.glob("*.yml")):
+    for path in sorted([*workflow_dir.glob("*.yml"), *workflow_dir.glob("*.yaml")]):
         doc = yaml.load(path.read_text(encoding="utf-8"), Loader=YAML_LOADER)
         triggers = doc.get(True, doc.get("on"))  # YAML 1.1 reads a bare `on` as true
         by_hand = set([triggers] if isinstance(triggers, str) else triggers) <= {"workflow_dispatch"}
@@ -374,10 +370,10 @@ def workflow_commands(workflow_dir: Path, registry: dict) -> list[tuple[str, str
                     r"\$\{?(\w+)\}?", lambda m: str(env.get(m.group(1), m.group(0))), run
                 )
                 commands += [
-                    (cwd, line.strip())
-                    for line in run.splitlines()
-                    if line.strip()
-                    and not re.match(r"\s*(#|echo\b)", line)
+                    (cwd, line)
+                    for raw in run.splitlines()
+                    if (line := _advisory._strip_shell_comments(raw).strip())
+                    and not re.match(r"(?:echo|printf)\b", line)
                     and not _advisory.discards_failure(line)
                 ]
     return commands
@@ -391,7 +387,8 @@ class _CargoArgs(argparse.ArgumentParser):
 def _cargo_args_parser() -> _CargoArgs:
     parser = _CargoArgs(add_help=False, allow_abbrev=False)
     parser.add_argument("-E", dest="filterset", default="")
-    for flags in (("-p", "--package"), ("-F", "--features"), ("--test",), ("--bin",), ("--example",), ("--exclude",)):
+    for flags in (("-p", "--package"), ("-F", "--features"), ("--test",), ("--bench",),
+                  ("--bin",), ("--example",), ("--exclude",)):
         parser.add_argument(*flags, action="append", default=[], dest=flags[-1][2:])
     for flag in ("--lib", "--bins", "--doc", "--no-run", "--workspace", "--no-default-features",
                  "--all-features"):
@@ -449,7 +446,7 @@ def load_workflow_executors(
 ) -> dict[str, list[tuple[frozenset[str], frozenset[str]]]]:
     """Return ``{crate: [(activated_features, targets), ...]}`` from ``cargo test`` lines.
 
-    ``targets`` holds ``lib``, ``bin`` and ``test:<name>``; empty means every target.
+    Targets are named by kind and name. An empty set means every target.
     """
     executors: dict[str, list[tuple[frozenset[str], frozenset[str]]]] = {}
     for _cwd, line in commands:
@@ -457,8 +454,8 @@ def load_workflow_executors(
         if args is None:
             continue
         features = [f for csv in args.features for f in re.split(r"[ ,]+", csv) if f]
-        targets = {"test:" + t for t in args.test}
-        targets |= {name for name in ("lib", "bin", "example") if getattr(args, name)}
+        targets = {kind + ":" + t for kind in ("test", "bench", "bin") for t in getattr(args, kind)}
+        targets |= {name for name in ("lib", "example") if getattr(args, name)}
         targets |= {"bin"} if args.bins else set()
         crates = sorted(os.listdir(crates_dir)) if args.workspace else args.package
         for crate in crates:
@@ -539,7 +536,7 @@ _NON_CODE_RE = re.compile(
     r"""//[^\n]*|/\*.*?\*/|\b[bc]?r(\#*)".*?"\1|"(?:\\.|[^"\\])*"|'(?:\\[^\n]+?|[^\\'\n])'""",
     re.S,
 )
-_TOKEN_RE = re.compile(r"#!?\[|[{};]|\bmod\s+(\w+)\s*(?=[;{])")
+_TOKEN_RE = re.compile(r"#!?\s*\[|[{};]|\bmod\s+(\w+)\s*(?=[;{])")
 _TEST_ATTR_RE = re.compile(r"(?:\w+::)*(?:test|rstest|test_case)\b")
 
 
@@ -593,11 +590,13 @@ def scan_module_tree(path: Path, module_dir: Path, cfgs: list) -> list[tuple[Pat
             while depth and pos < len(code):
                 depth += {"[": 1, "]": -1}.get(code[pos], 0)
                 pos += 1
-            attr = text[match.end() : pos - 1].strip()
-            if attr.startswith("cfg("):
-                source = " ".join(re.sub(r"//[^\n]*", "", attr[4 : attr.rindex(")")]).split())
+            attr = _NON_CODE_RE.sub(
+                lambda m: " " if m[0].startswith("/") else m[0], text[match.end() : pos - 1]
+            ).strip()
+            if cfg := re.fullmatch(r"cfg\s*\((.*)\)", attr, re.S):
+                source = " ".join(cfg[1].split())
                 gate = (source, _cfg.parse_cfg(source))
-                (scopes[-1][0] if token == "#![" else pending).append(gate)
+                (scopes[-1][0] if token.startswith("#!") else pending).append(gate)
             elif _TEST_ATTR_RE.match(attr):
                 is_test = True
             elif attr.startswith("path"):
@@ -634,17 +633,18 @@ def crate_test_roots(crate_dir: Path) -> list[tuple[Path, str, list[str]]]:
     manifest = tomllib.loads((crate_dir / "Cargo.toml").read_text(encoding="utf-8"))
     roots: dict[Path, tuple[str, list[str]]] = {
         crate_dir / manifest.get("lib", {}).get("path", "src/lib.rs"): ("lib", []),
-        crate_dir / "src/main.rs": ("bin", []),
+        crate_dir / "src/main.rs": ("bin:" + manifest.get("package", {}).get("name", crate_dir.name), []),
     }
     for path in (*crate_dir.glob("src/bin/*.rs"), *crate_dir.glob("src/bin/*/main.rs")):
-        roots[path] = ("bin", [])
+        name = path.parent.name if path.name == "main.rs" else path.stem
+        roots[path] = ("bin:" + name, [])
     for path in (*crate_dir.glob("tests/*.rs"), *crate_dir.glob("tests/*/main.rs")):
         name = path.parent.name if path.name == "main.rs" else path.stem
         roots[path] = ("test:" + name, [])
     for entry in manifest.get("bin", []) + manifest.get("test", []):
         is_bin = entry in manifest.get("bin", [])
-        target = "bin" if is_bin else "test:" + entry["name"]
-        default = next((p for p, (t, _) in roots.items() if t == target and not is_bin), None)
+        target = ("bin:" if is_bin else "test:") + entry["name"]
+        default = next((p for p, (t, _) in roots.items() if t == target), None)
         path = crate_dir / entry["path"] if "path" in entry else default
         if path:
             roots[path] = (target, entry.get("required-features", []))
@@ -665,7 +665,10 @@ def simple_commands(commands: list[tuple[str, str]]) -> list[tuple[str, list[str
     simple: list[tuple[str, list[str]]] = []
     for cwd, line in commands:
         for part in re.split(r"&&|\|\|?|;", line):
-            words = [w.strip("'\"()") for w in part.split()]
+            try:
+                words = [w.strip("()") for w in shlex.split(part)]
+            except ValueError:
+                continue  # incomplete shell fragment
             while words and (words[0] in ("if", "then", "else", "!") or "=" in words[0]):
                 del words[0]
             if words[:1] == ["cd"] and len(words) > 1:
@@ -812,7 +815,7 @@ scripts/tests/feature-matrix-legnames.golden.txt""".format(
             ),
             crate, ", ".join(extra), crate, csv,
         )
-    flag = {"lib": "--lib", "bin": "--bins"}.get(target, target.replace("test:", "--test "))
+    flag = "--bins" if target.startswith("bin:") else "--" + target.replace(":", " ")
     command = ["cargo test -p", crate, *["--no-default-features"] * (not defaults)]
     command += ["--features " + csv] * bool(extra) + [flag]
     return """\
@@ -852,7 +855,7 @@ def check(
         return any(_holds(chain, on) for on in all_executors.get(crate, [])) or any(
             _holds(chain, on)
             for on, targets in workflow_execs.get(crate, [])
-            if not targets or target in targets
+            if not targets or target in targets or (target.startswith("bin:") and "bin" in targets)
         )
 
     # {(crate, target, test_id, gate text): (cfg chain, number of tests)}
@@ -868,8 +871,9 @@ def check(
 
     for crate, section, name, required in scan_required_features(crates_dir):
         chain = required_gate(required)
-        if not is_run(crate, "test:" + name, chain):
-            record(crate, "test:" + name, "[[{}]] {}".format(section, name), chain)
+        target = section + ":" + name
+        if not is_run(crate, target, chain):
+            record(crate, target, "[[{}]] {}".format(section, name), chain)
     for cargo_toml in sorted(crates_dir.glob("*/Cargo.toml")):
         crate = cargo_toml.parent.name
         for path, target, required in crate_test_roots(cargo_toml.parent):
@@ -892,7 +896,7 @@ def check(
             fix = remedy(crate, target, chain, crates_dir, fragment_dir)
             by_remedy.setdefault(fix, []).append(
                 "UNMAPPED: {}/{}: no CI lane runs {} test(s) behind cfg({}){}".format(
-                    crate, test_id, count, gate, " in a bin target" if target == "bin" else ""
+                    crate, test_id, count, gate, " in a bin target" if target.startswith("bin:") else ""
                 )
             )
     findings = ["\n  - ".join(tests) + "\n    " + fix for fix, tests in by_remedy.items()]
@@ -901,7 +905,7 @@ def check(
         not_run.format(
             suite,
             "the quick-gates job in .github/workflows/docs-quality.yml",
-            "run: {} {}".format("bash" if suite.endswith(".sh") else "python3", suite),
+            "run: {} {}".format("bash" if suite.endswith(".sh") else "python3", shlex.quote(suite)),
         )
         for suite in unrun_suites(root, commands)
     ]
