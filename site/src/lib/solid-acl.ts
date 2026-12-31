@@ -15,7 +15,7 @@ export const NOTHING_SENTINEL = "urn:sparq:nothing";
  * Add `allowed` named graphs to the demo query's dataset with `FROM NAMED` clauses.
  * Existing FROM / FROM NAMED clauses are preserved, unlike sparq-solid's `rewrite_for`.
  *
- * The clause is inserted before WHERE (or an ASK's opening group when WHERE is omitted),
+ * The clause is inserted before WHERE or the opening group when WHERE is omitted,
  * where SPARQL 1.1 expects dataset clauses. An empty `allowed` set injects the
  * sentinel graph. Each supplied graph IRI goes through the shared `termToNTriples`
  * writer, which throws on a character an IRIREF cannot
@@ -27,7 +27,7 @@ export function rewriteForGraphs(sparql: string, allowed: string[]): string {
     .map((g) => `FROM NAMED ${termToNTriples({ type: "uri", value: g })}`)
     .join("\n");
 
-  // Find the pattern boundary, including ASK's legal omission of WHERE.
+  // Find the pattern boundary, even without WHERE.
   const whereIdx = findWhereIndex(sparql);
   if (whereIdx === -1) {
     // Leave unsupported or incomplete forms for the engine to diagnose.
@@ -37,14 +37,15 @@ export function rewriteForGraphs(sparql: string, allowed: string[]): string {
   return `${prefix}${/[ \t\r\n]$/.test(prefix) ? "" : "\n"}${fromNamed}\n${sparql.slice(whereIdx)}`;
 }
 
-/** Locate WHERE or ASK's group, ignoring comments, IRIs, literals and nested expressions. */
+/** Locate WHERE or the outer pattern, ignoring comments, IRIs, literals and nested expressions. */
 function findWhereIndex(sparql: string): number {
   // Match IRIREF greedily, as the engine does, before scanning for boundary words.
   // Escaped punctuation in prefixed names must not open strings or comments.
   const iri = /<(?:[^\u0000-\u0020<>"{}|^`\\]|\\u[\da-fA-F]{4}|\\U[\da-fA-F]{8})*>/y;
   const word = /[?$]?(?:\\[^\r\n]|[^ \t\r\n{}()[\]<>"';,=!?$+*/|&^#\\])+/y;
   let depth = 0;
-  let ask = false;
+  let groupAllowed = false;
+  let template = false;
   for (let offset = 0; offset < sparql.length;) {
     const char = sparql[offset];
     if (char === "#") {
@@ -73,13 +74,18 @@ function findWhereIndex(sparql: string): number {
     if (token) {
       if (depth === 0) {
         const keyword = token[0].toUpperCase();
-        if (keyword === "ASK") ask = true;
+        if (keyword === "ASK" || keyword === "SELECT" || keyword === "DESCRIBE") groupAllowed = true;
+        if (keyword === "CONSTRUCT") template = true;
         if (keyword === "WHERE") return offset;
       }
       offset = word.lastIndex;
       continue;
     }
-    if (char === "{" && depth === 0 && ask) return offset;
+    if (char === "{" && depth === 0) {
+      if (groupAllowed) return offset;
+      // The first CONSTRUCT group is its template.
+      if (template) groupAllowed = true;
+    }
     if (char === "{" || char === "(") depth += 1;
     if (char === "}" || char === ")") depth -= 1;
     offset += 1;

@@ -170,3 +170,13 @@ test("reportToTurtle: an IRI that cannot be written as-is is refused", () => {
     );
   }
 });
+
+test("an empty result message survives alongside a result with no message", () => {
+  const result = DATATYPE_VIOLATION.results[0];
+  const ttl = reportToTurtle({ conforms: false, results: [
+    { ...result, message: "" }, { ...result, message: null, path: null, value: null },
+  ] });
+  assert.match(ttl, /sh:resultMessage ""\n  \] ;\n  sh:result \[/);
+  assert.equal(ttl.match(/sh:resultMessage/g).length, 1);
+  assert.match(ttl, /sh:sourceShape _:b0\n  \] \.\n$/);
+});
