@@ -2255,48 +2255,38 @@ impl<'a> Validator<'a> {
             // One result per FAILING PAIR (value, other) — the suite expects e.g.
             // `1 < "a"` and `1 < "b"` to report `sh:value 1` twice.
             // (sq-sx15d) the comparand is a PATH (SHACL 1.2).
-            Component::LessThan(p) => {
+            Component::LessThan(p) | Component::LessThanOrEquals(p) => {
+                let or_equal = matches!(comp, Component::LessThanOrEquals(_));
+                let (kind, relation) = match or_equal {
+                    false => ("LessThanConstraintComponent", "less than"),
+                    true => (
+                        "LessThanOrEqualsConstraintComponent",
+                        "less than or equal to",
+                    ),
+                };
+                let holds = |v: &Term, o: &Term| {
+                    cmp_terms(v, o).is_some_and(|c| c.is_lt() || or_equal && c.is_eq())
+                };
                 // (sq-j9hls) The pair comparison needs terms either
                 // way, so only the comparand WALK is id-level here.
                 let others = self.comparand_terms(sid, comp_idx, fid, p, focus);
+                let least = least(&others);
                 for v in values {
                     // The pairs can far outnumber the values.
                     if self.limits.stopped(out.len()) {
                         break;
                     }
-                    for o in &others {
-                        if !matches!(cmp_terms(v, o), Some(Ordering::Less)) {
-                            out.push(self.result(
-                                sid,
-                                focus,
-                                Some(v.clone()),
-                                "LessThanConstraintComponent",
-                                format!("Value is not less than {o} (via {})", p.to_turtle()),
-                            ));
-                        }
+                    if least.is_some_and(|least| holds(v, least)) {
+                        continue;
                     }
-                }
-            }
-            Component::LessThanOrEquals(p) => {
-                let others = self.comparand_terms(sid, comp_idx, fid, p, focus);
-                for v in values {
-                    // The pairs can far outnumber the values.
-                    if self.limits.stopped(out.len()) {
-                        break;
-                    }
-                    for o in &others {
-                        if !matches!(cmp_terms(v, o), Some(Ordering::Less | Ordering::Equal)) {
-                            out.push(self.result(
-                                sid,
-                                focus,
-                                Some(v.clone()),
-                                "LessThanOrEqualsConstraintComponent",
-                                format!(
-                                    "Value is not less than or equal to {o} (via {})",
-                                    p.to_turtle()
-                                ),
-                            ));
-                        }
+                    for o in others.iter().filter(|o| !holds(v, o)) {
+                        out.push(self.result(
+                            sid,
+                            focus,
+                            Some(v.clone()),
+                            kind,
+                            format!("Value is not {relation} {o} (via {})", p.to_turtle()),
+                        ));
                     }
                 }
             }
@@ -3750,6 +3740,26 @@ fn cmp_literals(a: &Literal, b: &Literal) -> Option<Ordering> {
         return cmp_temporal(a.value(), da, b.value(), db);
     }
     None
+}
+
+/// The least of several terms that are all comparable, or `None`. A value that is less than
+/// it is less than all of them.
+fn least(terms: &[Term]) -> Option<&Term> {
+    // Exact numbers are rounded to compare them with one of these. Then the least one can be
+    // less than another, but not the value that is less than the least one.
+    let rounds = |t: &Term| match t {
+        Term::Literal(l) => num_kind(l.datatype().as_str()) >= Some(NumKind::Float),
+        _ => false,
+    };
+    let (first, rest) = terms.split_first().filter(|(_, rest)| !rest.is_empty())?;
+    let least = rest.iter().try_fold(first, |least, t| {
+        Some(if cmp_terms(t, least)?.is_lt() {
+            t
+        } else {
+            least
+        })
+    })?;
+    (!terms.iter().any(rounds)).then_some(least)
 }
 
 /// The one numeric comparison every SHACL constraint uses (`sh:lessThan`,
