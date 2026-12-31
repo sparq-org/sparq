@@ -58,14 +58,14 @@ query-policy = []
 # (required to publish — crates.io strips `path`).
 # Without default features, so that the browser gets no thread pool. Native builds get them
 # back below.
-sparq-core = { path = "../sparq-core", version = "0.2.0", default-features = false }
-sparq-engine = { path = "../sparq-engine", version = "0.2.0", default-features = false }
-sparq-introspect = { path = "../sparq-introspect", version = "0.2.0" }
+sparq-core = { path = "../sparq-core", version = "0.2.1", default-features = false }
+sparq-engine = { path = "../sparq-engine", version = "0.2.1", default-features = false }
+sparq-introspect = { path = "../sparq-introspect", version = "0.2.1" }
 # Structural entity/relation linking (T7, GenAI phase 3 — research/genai-nl-to-sparql.md
 # §2.6/§8.3): maps question mentions to concrete IRIs in the store's dictionary, then
 # expands each linked entity with its structurally-similar siblings via the store's
 # permutation indexes. Read-only over the public sparq-core API; no model, no network.
-sparq-sim = { path = "../sparq-sim", version = "0.2.0" }
+sparq-sim = { path = "../sparq-sim", version = "0.2.1" }
 # Term types for two surfaces: the entity/relation linking surface (entities/relations
 # are oxrdf NamedNodes/Terms, sq-uw40) and the N2 dictionary-grounded constraint
 # (`constrain.rs`, sq-9yjp — build oxrdf NamedNode/Term to probe the live dictionary via
@@ -83,8 +83,8 @@ serde_json = "1"
 reqwest = { version = "0.12", default-features = false, features = ["blocking", "json", "rustls-tls"], optional = true }
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
-sparq-core = { path = "../sparq-core", version = "0.2.0" }
-sparq-engine = { path = "../sparq-engine", version = "0.2.0" }
+sparq-core = { path = "../sparq-core", version = "0.2.1" }
+sparq-engine = { path = "../sparq-engine", version = "0.2.1" }
 
 [dev-dependencies]
 # sq-lxw27: metric-law coverage for deterministic dictionary ranking.

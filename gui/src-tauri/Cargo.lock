@@ -3637,7 +3637,7 @@ dependencies = [
 
 [[package]]
 name = "sparq-codec"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "bzip2",
  "flate2",
@@ -3650,7 +3650,7 @@ version = "0.1.0"
 
 [[package]]
 name = "sparq-core"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "hashbrown 0.17.1",
  "memchr",
@@ -3666,7 +3666,7 @@ dependencies = [
 
 [[package]]
 name = "sparq-engine"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "md-5",
  "oxiri",
@@ -3687,7 +3687,7 @@ dependencies = [
 
 [[package]]
 name = "sparq-engine-serialize"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "oxrdf",
  "rustc-hash",
@@ -3697,7 +3697,7 @@ dependencies = [
 
 [[package]]
 name = "sparq-engine-service"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "oxrdf",
  "quick-xml 0.41.0",
@@ -3709,7 +3709,7 @@ dependencies = [
 
 [[package]]
 name = "sparq-forms"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "getrandom 0.3.4",
  "oxrdf",
@@ -3722,7 +3722,7 @@ dependencies = [
 
 [[package]]
 name = "sparq-gui"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "bzip2",
  "flate2",
@@ -3747,7 +3747,7 @@ dependencies = [
 
 [[package]]
 name = "sparq-hdt"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "crc",
  "hdt",
@@ -3758,11 +3758,11 @@ dependencies = [
 
 [[package]]
 name = "sparq-jsonld"
-version = "0.2.0"
+version = "0.2.1"
 
 [[package]]
 name = "sparq-policy"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "oxrdf",
  "sparq-core",
@@ -3771,7 +3771,7 @@ dependencies = [
 
 [[package]]
 name = "sparq-reason"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "oxiri",
  "oxrdf",
@@ -3786,7 +3786,7 @@ dependencies = [
 
 [[package]]
 name = "sparq-shacl"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "oxrdf",
  "oxttl",
@@ -3800,7 +3800,7 @@ dependencies = [
 
 [[package]]
 name = "sparq-solid"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "oxrdf",
  "rustc-hash",
@@ -3825,7 +3825,7 @@ dependencies = [
 
 [[package]]
 name = "sparq-substrate"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "hashbrown 0.17.1",
  "oxrdf",
