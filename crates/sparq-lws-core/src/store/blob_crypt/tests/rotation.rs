@@ -114,6 +114,7 @@ async fn reencrypt_follows_a_plaintext_body_into_history_records_made_during_the
                 trashed_at: crate::clock::now(),
                 deleted_by: None,
                 deleter_could_read: true,
+                rules: None,
             };
             store.trash_resource(ALICE, None, fields).await.unwrap()
         } else {
@@ -367,6 +368,7 @@ async fn an_unknown_pod_is_refused_without_a_key_a_pass_or_a_scan() {
         trashed_at: crate::clock::now(),
         deleted_by: None,
         deleter_could_read: true,
+        rules: None,
     };
     let binned = "https://pod.example/binned/file";
     plain

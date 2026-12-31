@@ -328,7 +328,12 @@ fn registry_admission() {
     assert_eq!(need(&total), [crate::Condition::TotalRange]);
     assert!(total.admit(r.verification_key).is_err());
     total.checks.conditions = need(&total);
-    for bad in [pseudonym, listed, conditioned, unnamed, named, total] {
+    let mut dates = two(columns::NUMERIC_SCHEMA);
+    dates.query = "ASK { ?s <https://schema.org/birthDate> ?d }".into();
+    assert_eq!(need(&dates), [crate::Condition::FewRows]);
+    assert_eq!(dates.admit(r.verification_key).err(), None);
+    dates.checks.conditions = need(&dates);
+    for bad in [pseudonym, listed, conditioned, unnamed, named, total, dates] {
         assert!(bad.admit(r.verification_key).is_err());
         assert!(bad.explain().first_failure.is_some());
         assert!(crate::pq::prove(

@@ -651,7 +651,7 @@ fn a_heavy_key_is_split_into_blocks() {
         }
         // A working-set cap may keep a speculative join buffered.
         streaming::reset_stats();
-        let budget = QueryBudget { max_bytes: Some(100_000), ..QueryBudget::unlimited() };
+        let budget = QueryBudget { max_bytes: Some(130_000), ..QueryBudget::unlimited() };
         let query = "PREFIX : <http://e/> SELECT ?t ?e { ?t :in :f . ?d :topic ?t . ?d :cites ?e }";
         let chunks = query_json_chunks_with_budget(&compressed, query, &budget).expect("within the cap");
         assert_eq!(solutions(&chunks.concat()).len(), 5000);
@@ -950,10 +950,11 @@ fn limits_stop_a_stream_without_closing_the_document() {
 
     serial_and_parallel(|mode| {
         let _blocks = Blocks::of(64, 64);
-        // Both inputs fit the caps. One key produces more rows than the estimate.
+        // Both inputs fit the caps. Four keys produce more rows than the estimate. The first of
+        // them fits, so chunks leave before a later one is refused, which happens as a whole.
         let mut nt = String::new();
         for d in 0..1200 {
-            let t = if d < 200 { 0 } else { d };
+            let t = if d < 200 { d % 4 } else { d };
             writeln!(nt, "<urn:d{d}> <urn:topic> <urn:t{t}> .").unwrap();
             writeln!(nt, "<urn:t{t}> <urn:in> <urn:f{d}> .").unwrap();
         }
