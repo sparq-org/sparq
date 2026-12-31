@@ -1,0 +1,14 @@
+{
+ "pr": 8275,
+ "sha": "763d8481f5713d12df9e3e79a6ed753f2a5beee3",
+ "title": "fix(reason-el): emit every equivalent pair and use inferred values",
+ "message": "",
+ "thread": "cmsg_01SxfworQBfyevnJT75QXMSGXpCq5KKW83HUzEep3BL37S",
+ "joined": "2026-12-31T02:55:46.301047+00:00",
+ "hold_from": "2026-12-31T02:55:46.301047+00:00",
+ "reruns": 0,
+ "built_with": "",
+ "fixes_main": "",
+ "note": "",
+ "side_check_ok": ""
+}
