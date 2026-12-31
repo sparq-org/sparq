@@ -112,7 +112,8 @@ export class SparqDictionaryClient {
   #warmups = new Map<string, Promise<void>>();
 
   constructor(options: SparqDictionaryClientOptions = {}) {
-    this.#fetch = options.fetch ?? fetch;
+    // Called as a plain function: browsers refuse their `fetch` as a method of another object.
+    this.#fetch = (input, init) => (options.fetch ?? fetch)(input, init);
     this.#decodeWithDictionary = options.decodeWithDictionary;
     this.#dictionaryUrl = options.dictionaryUrl ?? ((origin, id) => `${origin}/dictionary/${encodeURIComponent(id)}`);
   }

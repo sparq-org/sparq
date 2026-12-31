@@ -106,6 +106,16 @@ export class Quad implements RDF.Quad {
 }
 
 let blankNodeCounter = 0;
+let blankNodePrefix: string | undefined;
+
+/**
+ * A label that no other call returns. The random part keeps it apart from the labels of documents
+ * and of other copies of this module: a store merges blank nodes with equal labels.
+ */
+function freshLabel(): string {
+  blankNodePrefix ??= `b${Math.random().toString(36).slice(2)}n`;
+  return blankNodePrefix + ++blankNodeCounter;
+}
 
 function fromTerm(original: RDF.NamedNode): NamedNode;
 function fromTerm(original: RDF.BlankNode): BlankNode;
@@ -148,7 +158,7 @@ function fromQuad(original: RDF.BaseQuad): Quad {
 /** A spec-compliant RDF/JS DataFactory over the term classes above. */
 export const DataFactory: RDF.DataFactory & { variable(value: string): Variable } = {
   namedNode: <Iri extends string = string>(value: Iri) => new NamedNode(value),
-  blankNode: (value?: string) => new BlankNode(value ?? `b${++blankNodeCounter}`),
+  blankNode: (value?: string) => new BlankNode(value ?? freshLabel()),
   literal: (value: string, languageOrDatatype?: string | RDF.NamedNode | { language: string; direction?: 'ltr' | 'rtl' | '' | null }) =>
     new Literal(value, languageOrDatatype),
   variable: (value: string) => new Variable(value),

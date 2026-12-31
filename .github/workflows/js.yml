@@ -300,3 +300,45 @@ jobs:
         run: node js/zk-query/scripts/build.mjs
       - name: Exercise the bundled package without network access
         run: python3 js/zk-query/scripts/offline.py node --test --test-concurrency=1 js/zk-query/test/*.test.js
+
+  comunica-compat:
+    name: package with the API of Comunica
+    if: github.event_name != 'pull_request'
+    runs-on: ubuntu-latest
+    concurrency:
+      group: ${{ github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && 'post-merge-lane-7' || format('{0}-comunica-compat', github.run_id) }}
+      queue: max
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: |
+            package-lock.json
+            packages/comunica-compat/suite/package-lock.json
+      - uses: ./.github/actions/wasm-bundle
+        with:
+          bundle: web
+      # js/ has types from this bundle too.
+      - uses: ./.github/actions/wasm-bundle
+        with:
+          bundle: dl
+      - name: Install the package's dependencies
+        run: npm ci --ignore-scripts --workspace js --workspace packages/comunica-compat
+      - name: Install the pinned test suites
+        run: npm ci --ignore-scripts --prefix packages/comunica-compat/suite
+      - name: Build
+        run: npm run build:ts --workspace js && npm run build --workspace packages/comunica-compat
+      - name: Test, also with random queries over several sources
+        working-directory: packages/comunica-compat
+        run: npm test && npm run test:types
+      # The tests come from Comunica's repository at a pinned commit.
+      - name: Comunica's own tests
+        working-directory: packages/comunica-compat
+        run: npm run test:comunica
+      - name: The SPARQL tests of the W3C
+        run: bash scripts/fetch-conformance.sh && npm run test:w3c --workspace packages/comunica-compat
