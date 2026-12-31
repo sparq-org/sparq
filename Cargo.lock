@@ -6718,6 +6718,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "sparq-n3js-wasm"
+version = "0.2.1"
+dependencies = [
+ "wasm-bindgen",
+]
+
+[[package]]
 name = "sparq-nlq"
 version = "0.2.1"
 dependencies = [

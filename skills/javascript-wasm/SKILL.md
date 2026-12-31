@@ -577,6 +577,26 @@ const rows = await bindings.toArray();
 - **Bundle size.** `build:wasm` and `build:wasm:node` use the workspace `release-wasm` profile with `crates/sparq-wasm/npm.toml` to optimise the query engine, JSON-LD, SHACL and pattern parsing for size. Storage and join kernels keep their workspace settings. The `wasm-opt` level comes from `[package.metadata.wasm-pack.profile.custom]` in the crate's `Cargo.toml`; wasm-pack ignores the `release` block for `--profile release-wasm`. Run `node --test test/wasm-budget.test.mjs` from `js/` after `npm run build` to check both shipped engines against the Solid Suite SDK budget, raw and gzipped. The separate `wasm_bundle_bytes` ratchet measures the lean Cargo artifact before wasm-bindgen and wasm-opt.
 - **Benchmarking the bundle vs the JS/WASM ecosystem (sq-hmd7l.17).** `bench/wasm-compare/run.sh --bundle-only` is the DETERMINISTIC shipped-bundle-bytes comparison vs the pinned `oxigraph` npm artifact (the one wasm metric that can be canonical without a quiet box); `bench/wasm-compare/browser/` holds the per-phase browser harness (sq-3ul2n.1: Chromium/Firefox/WebKit + Node, shipped bundle only) and `compare.mjs`, the cross-library latency comparison (sparq vs oxigraph-npm vs N3.js+quadstore) on the same oracle-checked workload — no latency row without row-count agreement. Competitor packages are gather-only installs; first-read gap record `research/gap-wasm-2026-07.md`.
 
+## Replacing N3.js (`packages/n3-compat`)
+
+A package with the API of [N3.js](https://github.com/rdfjs/N3.js), for programs that are written
+against it. It is private: built and tested in this repository, not published on npm. Import it where
+the program imports `n3`; module paths (`lib/…`) and types are the same.
+
+- **What sparq does.** The lexer and parser are the bundle `crates/sparq-n3js-wasm`, a port of those of
+  N3.js, so quads, tokens and errors are the same. The store and the rule engine are rewritten in
+  JavaScript on typed arrays, for the same results in the same order. Terms, writer and stream classes
+  are N3.js as it is.
+- **Nothing to load first.** The WebAssembly module is part of the JavaScript and is compiled at the
+  first use of a parser. That needs Chrome or Edge 115 or later, any Firefox or Safari with
+  WebAssembly, and `'wasm-unsafe-eval'` if the page has a content security policy.
+- **Results differ** where N3.js's rule engine misses conclusions, and in a few rare cases that the
+  README lists.
+- **Size.** A program that uses only `Parser` gets a larger bundle than with N3.js, and one that uses
+  only `Store` a smaller one. Measure your own bundle if size decides.
+- **Tests.** `npm run test:upstream` runs N3.js's own suite at a pinned commit, and `npm test` compares
+  random documents, stores, rules and streams with N3.js.
+
 ## See also
 
 - `fused-decompress-parse`, `rust-parallel-parsing` — server/native ingest internals behind the codecs you feed `fromCompressed`.
