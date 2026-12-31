@@ -484,13 +484,15 @@ impl Compiler {
 
     /// A builtin argument: a constant symbol or an ALREADY-BOUND variable. Unbound
     /// inputs are a loud error — after the engine's own premise ordering, an input no
-    /// preceding atom can bind means the rule could never fire through this builtin.
+    /// preceding atom can bind means that the rule could never fire through this builtin.
+    /// `log:equalTo` can give a variable the value of its other side in the text engine; here
+    /// it only compares.
     fn input(&mut self, t: &Term, ctx: &RuleCtx, what: &str) -> Result<CTerm, String> {
         match t {
             Term::Var(v) => match ctx.slots.get(v) {
                 Some(&s) if ctx.bound.contains(&s) => Ok(CTerm::Var(s)),
                 _ => Err(format!(
-                    "compiled-rules: {what} input {} is not bound by any preceding pattern (the rule could never fire)",
+                    "compiled-rules: {what} input {} is not bound by any preceding pattern",
                     super::serialize::display_lossy(&Term::Var(v.clone()))
                 )),
             },

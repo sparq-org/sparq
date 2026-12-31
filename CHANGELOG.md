@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- **More built-ins in N3 rules**, as in the EYE reasoner. `log:equalTo` gives a variable its
+  value from the other side, `( ?x ?y ) list:append ( 1 2 3 )` gives every way to cut the
+  list, and `list:memberAt` and `list:remove` are new. (#2874)
+
 ### Changed
 
 - **Native Solid server:** a running server now folds the logs of its index one graph at a

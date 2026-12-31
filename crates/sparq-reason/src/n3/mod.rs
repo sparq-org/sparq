@@ -33,11 +33,13 @@
 //!     directives fail the premise rather than mis-format), `encodeForUri`
 //!     (XPath fn:encode-for-uri, see [`encode_for_uri`]) plus cwm's
 //!     `encodeForURI`/`encodeForFragID` quoting pairs;
-//!   * `list:` length/first/last/append, the member/in/iterate generators, and
-//!     virtual `rdf:first`/`rdf:rest` access over list terms;
+//!   * `list:` length/first/last/append/remove, the member/in/iterate/memberAt
+//!     generators, and virtual `rdf:first`/`rdf:rest` access over list terms.
+//!     `( ?x ?y ) list:append ( … )` gives every way to cut the list;
 //!   * `time:` year/month/day/hour(s)/minute(s)/second(s)/dayOfWeek/timeZone
 //!     and bidirectional inSeconds (epoch, deterministic — no wall-clock);
-//!   * `log:` equalTo/notEqualTo, includes/notIncludes/supports (see below),
+//!   * `log:` equalTo (which also binds the variables of one side from the
+//!     other)/notEqualTo, includes/notIncludes/supports (see below),
 //!     conjunction (true = empty formula), conclusion (a formula's own
 //!     closure), parsedAsN3, langlit, uri and dtlit (both directions),
 //!     collectAllIn (scoped aggregation — findall over a clause's solutions)
@@ -122,6 +124,7 @@ pub use model::{Rule, Term};
 pub use serialize::{RuleKind, RuleVars};
 use rustc_hash::{FxHashMap, FxHashSet};
 use sparq_core::dict::{Dict, Id};
+use std::borrow::Cow;
 use std::cell::OnceCell;
 use std::collections::HashMap;
 use std::rc::Rc;
@@ -5749,20 +5752,28 @@ fn match_premise_admitted(
             continue;
         }
         if let Some(gen) = list_generator(&pat[1]) {
-            // list:member / list:in / list:iterate — one binding per member.
-            let (list_pos, var_pos) = match gen {
-                ListGen::Member | ListGen::Iterate => (&pat[0], &pat[2]),
-                ListGen::In => (&pat[2], &pat[0]),
+            // list:member / list:in / list:iterate / list:memberAt — one binding per member.
+            let written = match gen {
+                ListGen::Member | ListGen::Iterate => Some((&pat[0], Cow::Borrowed(&pat[2]))),
+                ListGen::In => Some((&pat[2], Cow::Borrowed(&pat[0]))),
+                ListGen::MemberAt => member_at(&pat[0], &pat[2]),
             };
             let mut next = Vec::new();
             for b in &bindings {
+                // `?pair list:memberAt ?value`: the pair is a value of the row.
+                let bound = match &written {
+                    Some(_) => None,
+                    None => bounded::substitute(&pat[0], b, &bw.truncated),
+                };
+                let from_row = bound.as_ref().and_then(|pair| member_at(pair, &pat[2]));
+                let Some((list_pos, var_pos)) = written.as_ref().or(from_row.as_ref()) else { continue };
                 let Some(head) = bounded::substitute(list_pos, b, &bw.truncated) else { continue };
                 // A first-class `( … )` list value, hand-written rdf:first/rest
                 // rule structure, or a data list reached through a bound
                 // variable (walked from the fact store).
-                let members: Option<std::borrow::Cow<'_, [Term]>> = match &head {
-                    Term::List(ms) => Some(std::borrow::Cow::Borrowed(&ms[..])),
-                    _ => bw.settle(fact_list(&head, facts, &bw.truncated)).map(std::borrow::Cow::Owned),
+                let members: Option<Cow<'_, [Term]>> = match &head {
+                    Term::List(ms) => Some(Cow::Borrowed(&ms[..])),
+                    _ => bw.settle(fact_list(&head, facts, &bw.truncated)).map(Cow::Owned),
                 };
                 if let Some(members) = members {
                     // Only a bound list supplies stable members. An inline list can
@@ -5777,7 +5788,7 @@ fn match_premise_admitted(
                         // The term this binds, sized from the borrowed member first: the
                         // member, or for list:iterate an (index member) pair.
                         let mut bytes = bounded::resolved_bytes(m, b, false);
-                        if let ListGen::Iterate = gen {
+                        if let ListGen::Iterate | ListGen::MemberAt = gen {
                             let index = Numeral::count(ix).term_bytes();
                             bytes = bytes.saturating_add(bounded::TERM_NODE_BYTES).saturating_add(index);
                         }
@@ -5788,7 +5799,7 @@ fn match_premise_admitted(
                         let target = match gen {
                             ListGen::Member | ListGen::In => mv,
                             // (?index ?value) pairs, 0-based (EYE list:iterate).
-                            ListGen::Iterate => Term::List(vec![
+                            ListGen::Iterate | ListGen::MemberAt => Term::List(vec![
                                 Term::Lit(ix.to_string(), parser::XSD_INTEGER.into(), None),
                                 mv,
                             ]),
@@ -5809,6 +5820,19 @@ fn match_premise_admitted(
                 }
             }
             bindings = next;
+        } else if let Some(parts) = append_parts(pat) {
+            let mut next = Vec::new();
+            for b in bindings {
+                if parts.iter().any(|part| EqualitySide::read(part, &b).free) {
+                    if !split_list(parts, &pat[2], b, facts, bw, &mut next) {
+                        return Vec::new();
+                    }
+                } else if let Some(nb) = bw.settle(eval_functional(Func::Append, &pat[0], &pat[2], facts, bw, b)) {
+                    next.push(nb);
+                }
+            }
+            next.retain(|nb| within_depth(nb, bw));
+            bindings = next;
         } else if let Some(f) = functional_builtin(&pat[1]) {
             bindings = bindings
                 .into_iter()
@@ -5822,9 +5846,9 @@ fn match_premise_admitted(
                 .filter(|nb| within_depth(nb, bw))
                 .collect();
         } else if let Some(op) = builtin(&pat[1]) {
-            bindings.retain(|b| {
+            bindings.retain_mut(|b| {
                 match bw.settle(eval_builtin(op, &pat[0], &pat[2], b, &bw.truncated)) {
-                    Verdict::Holds => true,
+                    Verdict::Holds => within_depth(b, bw),
                     Verdict::Fails => false,
                     Verdict::Undecided => {
                         bw.undecided.set(bw.undecided.get() + 1);
@@ -5971,7 +5995,8 @@ pub(crate) fn reads_outside_joins(p: &[Term; 3]) -> bool {
 /// Stable-reorder a premise so each builtin atom comes after the atoms that
 /// can produce its input variables. Join atoms are always "ready" and keep
 /// their relative order; a builtin whose inputs are not yet available is
-/// deferred. If nothing is ready (e.g. the unbound-scope negation idiom) the
+/// deferred. If nothing is ready, a `log:equalTo` or a `list:append` runs that can give
+/// its variables their values. If there is none (e.g. the unbound-scope negation idiom) the
 /// first remaining atom runs, preserving the legacy order.
 fn order_premise(premise: &[[Term; 3]]) -> Vec<[Term; 3]> {
     fn term_vars(t: &Term, out: &mut FxHashSet<String>) {
@@ -6010,6 +6035,11 @@ fn order_premise(premise: &[[Term; 3]]) -> Vec<[Term; 3]> {
                 return match gen {
                     ListGen::Member | ListGen::Iterate => subj_ready,
                     ListGen::In => obj_ready,
+                    // The index may be an output.
+                    ListGen::MemberAt => match member_at(&pat[0], &pat[2]) {
+                        Some((list, _)) => vars_of(list).is_subset(&produced),
+                        None => subj_ready,
+                    },
                 };
             }
             // functional / binder / scope op: bidirectional ops accept either
@@ -6024,7 +6054,19 @@ fn order_premise(premise: &[[Term; 3]]) -> Vec<[Term; 3]> {
                 subj_ready
             }
         };
-        let pos = remaining.iter().position(|&i| ready(i)).unwrap_or(0);
+        // What may also bind a variable from its other side, but only once nothing else can:
+        // where another atom gives the variable its value, these stay the filters they were.
+        let can_bind = |i: usize| -> bool {
+            let pat = &premise[i];
+            let known = |t: &Term| vars_of(t).is_subset(&produced);
+            match relation(&pat[1]) {
+                Relation::Builtin(Builtin::LogEq) => known(&pat[0]) || known(&pat[2]),
+                Relation::Func(Func::Append) => known(&pat[2]),
+                _ => false,
+            }
+        };
+        let pos = remaining.iter().position(|&i| ready(i));
+        let pos = pos.or_else(|| remaining.iter().position(|&i| can_bind(i))).unwrap_or(0);
         let i = remaining.remove(pos);
         for t in &premise[i] {
             term_vars(t, &mut produced); // its outputs are now available
@@ -8311,6 +8353,7 @@ impl ListGen {
         match self {
             ListGen::Member | ListGen::Iterate => StoreRead::ListCells(Operand::Subject),
             ListGen::In => StoreRead::ListCells(Operand::Object),
+            ListGen::MemberAt => StoreRead::MemberListCells,
         }
     }
 }
@@ -8336,7 +8379,7 @@ impl Func {
         match self {
             // Reads its two literal members before any list walk.
             Func::Dtlit => StoreRead::Nothing,
-            Func::Append => StoreRead::MemberListCells,
+            Func::Append | Func::Remove => StoreRead::MemberListCells,
             Func::LogConclusion => StoreRead::Nested,
             // Every other functional builtin resolves a subject that is not a `( … )`
             // term as a stored data list (or a single value when it is not a list).
@@ -8576,7 +8619,67 @@ fn could_be_equal(a: &Term, b: &Term, run: &Truncation) -> bool {
 
 /// Evaluate a filter builtin. Every fallible step inside settles into a local
 /// [`bounded::Pending`], so the caller gets a [`Bounded`] it must settle on the run.
-fn eval_builtin(op: Builtin, s: &Term, o: &Term, b: &Binding, run: &Truncation) -> Bounded<Verdict> {
+/// The variables of one side of a `log:equalTo`, as the rule writes it.
+#[derive(Default)]
+struct EqualitySide {
+    /// One outside of a quoted formula has no value yet.
+    free: bool,
+    /// One inside a quoted formula has no value yet.
+    quoted: bool,
+    /// One has a value that mentions a universal, which stands for every value.
+    open: bool,
+}
+
+impl EqualitySide {
+    fn read(t: &Term, b: &Binding) -> Self {
+        fn go(t: &Term, b: &Binding, quoted: bool, side: &mut EqualitySide) {
+            match t {
+                Term::Var(v) => match b.get(v) {
+                    Some(value) => side.open |= mentions_var(value, &|v: &str| !quoted_universal(v)),
+                    None if unbindable_var(v) => {}
+                    None if quoted => side.quoted = true,
+                    None => side.free = true,
+                },
+                Term::List(ms) => ms.iter().for_each(|m| go(m, b, quoted, side)),
+                Term::Triple(tr) => tr.iter().for_each(|m| go(m, b, quoted, side)),
+                Term::Formula(ts) => ts.iter().flatten().for_each(|m| go(m, b, true, side)),
+                Term::Iri(_) | Term::Lit(..) | Term::Blank(_) => {}
+            }
+        }
+        let mut side = EqualitySide::default();
+        go(t, b, false, &mut side);
+        side
+    }
+}
+
+/// `log:equalTo` where the rule's variables on one side have no value yet: they get theirs
+/// from the other side, whose variables all have one. `None` when that is not the case.
+///
+/// A formula's statements have no order, so that a variable inside a formula could get
+/// several values from one other formula. Such a formula is compared and binds nothing.
+fn bind_equal(written: [&Term; 2], values: [&Term; 2], b: &mut Binding, run: &Truncation) -> Option<Verdict> {
+    let sides = written.map(|t| EqualitySide::read(t, b));
+    if sides.iter().any(|side| side.quoted) {
+        return None;
+    }
+    let (pattern, value) = match (sides[0].free, sides[1].free) {
+        (true, false) => (written[0], values[1]),
+        (false, true) => (written[1], values[0]),
+        _ => return None,
+    };
+    let mut bound = b.clone();
+    if unify_term(pattern, value, &mut bound, run) {
+        *b = bound;
+        return Some(Verdict::Holds);
+    }
+    // Two terms that differ may be one term for some value of a universal.
+    let decided = !sides.iter().any(|side| side.open);
+    decided.then_some(Verdict::Fails)
+}
+
+/// Evaluates the filter `op`. `log:equalTo` also binds the variables of one side that have
+/// no value yet; every other filter leaves `b` as it is.
+fn eval_builtin(op: Builtin, s: &Term, o: &Term, b: &mut Binding, run: &Truncation) -> Bounded<Verdict> {
     let pending = bounded::Pending::default();
     let v = eval_builtin_inner(op, s, o, b, run, &pending);
     pending.finish(v)
@@ -8586,13 +8689,19 @@ fn eval_builtin_inner(
     op: Builtin,
     s: &Term,
     o: &Term,
-    b: &Binding,
+    b: &mut Binding,
     run: &Truncation,
     pending: &bounded::Pending,
 ) -> Verdict {
+    let written = [s, o];
     let (Some(s), Some(o)) = (bounded::substitute(s, b, run), bounded::substitute(o, b, run)) else {
         return Verdict::Fails;
     };
+    if op == Builtin::LogEq && s != o {
+        if let Some(verdict) = bind_equal(written, [&s, &o], b, run) {
+            return verdict;
+        }
+    }
     if matches!(op, Builtin::LogEq | Builtin::LogNe) {
         return if s == o {
             Verdict::from(op == Builtin::LogEq)
@@ -8744,7 +8853,102 @@ registry_enum! {
         Member,  // ?list list:member ?x
         In,      // ?x list:in ?list
         Iterate, // ?list list:iterate (?index ?value) — 0-based, one binding per member
+        MemberAt, // (?list ?index) list:memberAt ?value — the same pairs, written otherwise
     }
+}
+
+/// `(list index) list:memberAt value` is `list list:iterate (index value)`: the list and
+/// the pair its members are matched with. `None` when `subject` is not written as a pair.
+fn member_at<'t>(subject: &'t Term, value: &Term) -> Option<(&'t Term, Cow<'t, Term>)> {
+    let Term::List(pair) = subject else { return None };
+    let [list, index] = &pair[..] else { return None };
+    Some((list, Cow::Owned(Term::List(vec![index.clone(), value.clone()]))))
+}
+
+/// The lists that `( … ) list:append ?whole` joins, when the atom `pat` is one that lists
+/// them in the rule.
+fn append_parts(pat: &[Term; 3]) -> Option<&[Term]> {
+    match (&pat[0], functional_builtin(&pat[1])) {
+        (Term::List(parts), Some(Func::Append)) => Some(parts),
+        _ => None,
+    }
+}
+
+/// `( … ) list:append whole` with variables in the parts that have no value yet: one row in `rows` for each
+/// way to cut the list `whole` into the parts. `false` when the run was refused.
+///
+/// The parts together grow with the square of the list. They count as one derived term
+/// ([`bounded::ClosureLimits::max_term_bytes`]), so that a long list is refused before the
+/// parts fill the memory.
+fn split_list(
+    parts: &[Term],
+    whole: &Term,
+    b: Binding,
+    facts: &FactIndex,
+    bw: &BwCtx,
+    rows: &mut Vec<Binding>,
+) -> bool {
+    /// The members of a value that is a list, written as a term or stored as cells.
+    fn members(value: Term, facts: &FactIndex, bw: &BwCtx) -> Option<Vec<Term>> {
+        match value {
+            Term::List(ms) => Some(ms),
+            other => bw.settle(fact_list(&other, facts, &bw.truncated)),
+        }
+    }
+    let run = &bw.truncated;
+    let Some(whole) = bounded::substitute(whole, &b, run).and_then(|w| members(w, facts, bw)) else {
+        return true;
+    };
+    let mut built = 0usize;
+    // The cuts still to be continued: how many parts are done, how many members are used.
+    let mut open = vec![(0usize, 0usize, b)];
+    while let Some((done, used, b)) = open.pop() {
+        let rest = &whole[used..];
+        let Some(part) = parts.get(done) else {
+            if rest.is_empty() {
+                rows.push(b);
+            }
+            continue;
+        };
+        let last = done + 1 == parts.len();
+        match part {
+            Term::Var(v) if b.get(v).is_none() => {
+                // The last part takes all that is left. The shortest cut comes out first.
+                let shortest = if last { rest.len() } else { 0 };
+                for taken in (shortest..=rest.len()).rev() {
+                    built = rest[..taken]
+                        .iter()
+                        .map(bounded::term_bytes)
+                        .fold(built.saturating_add(bounded::TERM_NODE_BYTES), usize::saturating_add);
+                    if refused_term(run, run, Derived::Result(Func::Append), built, || built)
+                        || !bw.work.charge(1, run)
+                    {
+                        return false;
+                    }
+                    let mut nb = b.clone();
+                    if unify_term(part, &Term::List(rest[..taken].to_vec()), &mut nb, run) {
+                        open.push((done + 1, used + taken, nb));
+                    }
+                }
+            }
+            _ => {
+                let Some(known) = bounded::substitute(part, &b, run).and_then(|p| members(p, facts, bw)) else {
+                    continue;
+                };
+                if known.len() > rest.len() {
+                    continue;
+                }
+                if !bw.work.charge(1, run) {
+                    return false;
+                }
+                let mut nb = b;
+                if known.iter().zip(rest).all(|(item, value)| unify_term(item, value, &mut nb, run)) {
+                    open.push((done + 1, used + known.len(), nb));
+                }
+            }
+        }
+    }
+    true
 }
 
 fn list_generator(p: &Term) -> Option<ListGen> {
@@ -8753,6 +8957,7 @@ fn list_generator(p: &Term) -> Option<ListGen> {
         Some("member") => Some(ListGen::Member),
         Some("in") => Some(ListGen::In),
         Some("iterate") => Some(ListGen::Iterate),
+        Some("memberAt") => Some(ListGen::MemberAt),
         _ => None,
     }
 }
@@ -10033,6 +10238,7 @@ registry_enum! {
         First,       // list:first
         Last,        // list:last
         Append,      // list:append — ( list… ) list:append ?out (first-class list result)
+        Remove,      // list:remove — ( list item ) list:remove ?out
         Conjunction, // log:conjunction — merge a list of formulae into one formula
         Dtlit,       // log:dtlit — ( "lex" xsd:dt ) ↔ "lex"^^xsd:dt (both directions)
         LogConclusion, // log:conclusion — a formula's forward closure, as a formula
@@ -10160,6 +10366,7 @@ fn functional_builtin(p: &Term) -> Option<Func> {
         (_, Some("first")) => Some(Func::First),
         (_, Some("last")) => Some(Func::Last),
         (_, Some("append")) => Some(Func::Append),
+        (_, Some("remove")) => Some(Func::Remove),
         _ => None,
     }
 }
@@ -10309,6 +10516,22 @@ fn list_member_bytes(
     }
 }
 
+/// The members of `list` (first-class, or a data list walked from the store) that are not
+/// `item`; `None` when it is no list.
+fn list_without<'a>(
+    list: &'a Term,
+    item: &Term,
+    facts: &'a FactIndex,
+    (run, pending): (&Truncation, &bounded::Pending),
+) -> Option<Vec<&'a Term>> {
+    let mut members: Vec<&Term> = match list {
+        Term::List(ms) => ms.iter().collect(),
+        other => settle(pending, fact_list_refs(other, facts, run))?,
+    };
+    members.retain(|m| *m != item);
+    Some(members)
+}
+
 /// A sink for the text a string builtin writes: the string itself, or (to size the
 /// result without building it) a byte count.
 trait TextOut {
@@ -10435,6 +10658,15 @@ fn output_bytes(
         // A merge of its members' lists (first-class, or data lists walked from the store).
         Func::Append => sum(&mut args.iter().map(|a| list_member_bytes(a, facts, (run, pending))))
             .saturating_add(TERM_NODE_BYTES),
+        // At most the list it is given.
+        Func::Remove => match args {
+            [list, _] if !exact => {
+                list_member_bytes(list, facts, (run, pending)).saturating_add(TERM_NODE_BYTES)
+            }
+            [list, item] => list_without(list, item, facts, (run, pending))
+                .map_or(0, |kept| sum(&mut kept.iter().map(|m| term_bytes(m))).saturating_add(TERM_NODE_BYTES)),
+            _ => 0,
+        },
         // The distinct triples of its member formulae, or the literal `true` when there are
         // none (the empty formula).
         Func::Conjunction if exact => {
@@ -10938,7 +11170,7 @@ fn eval_functional_inner(
         }
     };
     // The list:-namespace ops are only defined ON lists.
-    if matches!(f, Func::Length | Func::First | Func::Last | Func::Append) && !was_list {
+    if matches!(f, Func::Length | Func::First | Func::Last | Func::Append | Func::Remove) && !was_list {
         return None;
     }
     if args.is_empty()
@@ -11104,6 +11336,14 @@ fn eval_functional_inner(
             }
             Term::List(merged)
         }
+        Func::Remove => match &args[..] {
+            // ( list item ) list:remove ?out — the list without that item, wherever it is.
+            [list, item] => {
+                let kept = list_without(list, item, facts, (run, pending))?;
+                Term::List(kept.into_iter().cloned().collect())
+            }
+            _ => return None,
+        },
         Func::Replace => {
             // ( str pattern replacement ) string:replace ?out — regex replace-all.
             if args.len() != 3 {
@@ -12860,10 +13100,12 @@ mod tests {
             ("ListGen::Member", "ListCells(Subject)"),
             ("ListGen::Iterate", "ListCells(Subject)"),
             ("ListGen::In", "ListCells(Object)"),
+            ("ListGen::MemberAt", "MemberListCells"),
             ("ScopeOp", "Scoped"),
             ("CollectOp", "Scoped"),
             ("Func::Dtlit", "Nothing"),
             ("Func::Append", "MemberListCells"),
+            ("Func::Remove", "MemberListCells"),
             ("Func::LogConclusion", "Nested"),
             ("Func", "ListCells(Subject)"),
             ("VirtualRel", "VirtualList"),

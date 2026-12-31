@@ -1375,7 +1375,16 @@ the profile.
   this reason. `log:equalTo` and `log:notEqualTo` are undecided when some values make
   the two terms equal and they are not the same term already: `( ?y :a )` and
   `( :m :b )` always differ. The `math:` and `string:` filters are undecided when an
-  operand is such a universal. The same holds for a rule variable that nothing bound.
+  operand is such a universal. The same holds for a rule variable that nothing bound,
+  except in `log:equalTo` with a value on the other side (next item).
+- **N3 built-ins that bind their inputs.** `log:equalTo` gives the variables of one side
+  their values from the other: `( ?x 2 ) log:equalTo ( 1 2 )`. It binds nothing where both
+  sides lack a value, or inside a quoted formula. `( ?x ( 2 ) ?y ) list:append ( 1 2 3 )`
+  gives a row for each way to cut the list. All parts of the cuts of one list together have
+  to fit in `ClosureLimits::max_term_bytes`. `( ( :a :b ) ?i ) list:memberAt ?v` counts from
+  0. These atoms run after the others that can bind the same variables, so that they are
+  filters there. Compiled rules only compare with `log:equalTo`, and `MaterializedN3Graph`
+  uses its fallback for a rule in which it binds.
 - **Quoted universals are rigid.** In a value or inline `log:includes`,
   `log:notIncludes` or `log:supports` pattern, the formula's own universal matches
   only itself. A ground instance cannot satisfy that pattern. A pattern blank can
