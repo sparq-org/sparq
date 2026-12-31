@@ -3,36 +3,84 @@
 
 use super::*;
 
-/// A computed regular expression has a hard size limit even without an
-/// explicit budget. Moving it out of a short-circuit arm can introduce a
-/// failure, or discarding its row first can hide one. Also avoid expanding
-/// text inside a FILTER that could previously have short-circuited.
-fn can_reorder(expr: &Expression, bind: bool) -> bool {
-    struct Safe {
-        bind: bool,
-    }
-    impl crate::algebra_walk::Visitor for Safe {
-        fn expression(&mut self, e: &Expression) -> bool {
-            use spargebra::algebra::Function as F;
-            match e {
-                Expression::Exists(_) => false,
-                Expression::FunctionCall(f, _) => match f {
-                    F::Regex | F::Replace | F::UCase | F::LCase | F::EncodeForUri => false,
-                    F::Concat if !self.bind => false,
-                    _ => can_skip_call(f),
-                },
-                _ => true,
-            }
+/// The default limits on one computed string and all retained strings apply
+/// even without a query budget. A BIND can intern one result per skipped row.
+/// Only move simple strings small enough that none of them are counted.
+struct ReorderCheck<'a> {
+    available: &'a FxHashSet<Variable>,
+    term_bytes: usize,
+    bind: bool,
+}
+
+impl ReorderCheck<'_> {
+    /// Bound the lexical bytes of plain string arguments. A previous BIND can
+    /// grow its input, so the dictionary bound only covers variables of the BGP.
+    fn plain_bytes(&self, arg: &Expression) -> Option<usize> {
+        use spargebra::algebra::Function;
+        match arg {
+            Expression::Literal(l) if l.datatype() == xsd::STRING => Some(l.value().len()),
+            Expression::FunctionCall(Function::Str, args) => match args.as_slice() {
+                [Expression::Variable(v)] if self.available.contains(v) => Some(self.term_bytes),
+                _ => None,
+            },
+            _ => None,
         }
     }
-    crate::algebra_walk::all_expr(expr, &mut Safe { bind })
+
+    fn short_string(&self, args: &[Expression]) -> bool {
+        args.iter()
+            .try_fold(xsd::STRING.as_str().len(), |bytes, arg| {
+                bytes.checked_add(self.plain_bytes(arg)?)
+            })
+            .is_some_and(computed_strings::unconditionally_small)
+    }
+}
+
+impl crate::algebra_walk::Visitor for ReorderCheck<'_> {
+    fn expression(&mut self, e: &Expression) -> bool {
+        use spargebra::algebra::Function as F;
+        match e {
+            // Multiplication can add decimal scales, growing the interned
+            // lexical form even when both operands are short.
+            Expression::Exists(_) | Expression::Multiply(_, _) => false,
+            Expression::Variable(v) if self.available.contains(v) => {
+                computed_strings::unconditionally_small(self.term_bytes)
+            }
+            Expression::Literal(l) => {
+                computed_strings::unconditionally_small(computed_strings::literal_bytes(l))
+            }
+            Expression::NamedNode(n) => computed_strings::unconditionally_small(n.as_str().len()),
+            Expression::FunctionCall(f, args) => match f {
+                F::Str => self.short_string(std::slice::from_ref(e)),
+                F::Concat => self.bind && self.short_string(args),
+                F::IsIri
+                | F::IsBlank
+                | F::IsLiteral
+                | F::IsNumeric
+                | F::IsTriple
+                | F::Abs
+                | F::Ceil
+                | F::Floor
+                | F::Round
+                | F::StrLen
+                | F::Contains
+                | F::StrStarts
+                | F::StrEnds
+                | F::LangMatches => true,
+                // Includes custom and volatile calls and computed regular
+                // expressions, which have their own smaller pattern limit.
+                _ => false,
+            },
+            _ => true,
+        }
+    }
 }
 
 /// A FILTER accepts a row exactly when every top-level conjunct has true EBV.
 /// False and expression errors both drop the row. Whole-query failures are
 /// different: skipping a BIND or changing short-circuit order could hide one.
 /// Check every expression, including the ones that will stay above BIND.
-pub(crate) fn filter_before_bind(pattern: &GraphPattern) -> Option<GraphPattern> {
+pub(crate) fn filter_before_bind(graph: &Graph, pattern: &GraphPattern) -> Option<GraphPattern> {
     use GraphPattern::{Bgp, Extend, Filter};
 
     let Filter { expr, inner } = pattern else {
@@ -42,7 +90,6 @@ pub(crate) fn filter_before_bind(pattern: &GraphPattern) -> Option<GraphPattern>
         || trace::enabled()
         || !filter_reordering_allowed()
         || budget::working_set_limited()
-        || !can_reorder(expr, false)
     {
         return None;
     }
@@ -59,9 +106,6 @@ pub(crate) fn filter_before_bind(pattern: &GraphPattern) -> Option<GraphPattern>
         expression,
     } = base
     {
-        if !can_reorder(expression, true) {
-            return None;
-        }
         binds.push((variable, expression));
         base = inner;
     }
@@ -74,6 +118,21 @@ pub(crate) fn filter_before_bind(pattern: &GraphPattern) -> Option<GraphPattern>
     collect_pattern_vars(base, &mut available);
     for (variable, _) in &binds {
         available.remove(*variable);
+    }
+
+    let mut safe = ReorderCheck {
+        available: &available,
+        term_bytes: graph.dict().term_bytes_upper_bound(),
+        bind: false,
+    };
+    if !crate::algebra_walk::all_expr(expr, &mut safe) {
+        return None;
+    }
+    safe.bind = true;
+    for (_, expression) in &binds {
+        if !crate::algebra_walk::all_expr(expression, &mut safe) {
+            return None;
+        }
     }
 
     let conjuncts = split_and(expr);
@@ -179,6 +238,20 @@ mod tests {
         let analyzed = crate::explain_plan_analyze(&data(), QUERY).unwrap();
         assert_eq!(analyzed.operator, "Filter");
         assert_eq!(analyzed.children[0].actual, Some(3));
+    }
+
+    #[test]
+    fn computed_arguments_do_not_use_the_stored_term_bound() {
+        for body in [
+            "BIND(CONCAT(STR(?s), 'x') AS ?m) BIND(CONCAT(STR(?m), 'y') AS ?k)",
+            "BIND(CONCAT(CONCAT(STR(?s), 'x'), 'y') AS ?m)",
+            "BIND(CONCAT(STR(?s), 'x'@en) AS ?m)",
+            "BIND(?n * ?n AS ?m)",
+        ] {
+            let text = format!("SELECT * {{ ?s <urn:v> ?n {body} FILTER(?n = 5) }}");
+            let plan = explain(&data(), &text).unwrap();
+            assert!(!plan.contains("pushed into scan"), "{plan}");
+        }
     }
 
     #[test]

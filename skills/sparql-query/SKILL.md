@@ -429,7 +429,9 @@ When a basic graph pattern feeds one or more `BIND`s, the dry plan can show a
 `?s <urn:v> ?n BIND(?n + 1 AS ?m) FILTER(?n = 5 && ?m > 0)`, only `?n = 5`
 can run before the binding. The engine keeps the original order for calls it cannot
 safely skip, including `EXISTS` and custom functions, and while tracing or checking
-capacity. In particular, ANALYZE records the full intermediate rows of the original plan.
+capacity. A string binding such as `CONCAT(STR(?s), "x")` can move only if the
+dictionary bounds every result below the default string limits, including the
+allowance for retained strings. ANALYZE records the original intermediate rows.
 
 Structured EXPLAIN *(opt-in `explain-json` feature, OFF by default)* — a MACHINE-READABLE plan:
 `explain_plan(&Graph, &str)` and `explain_plan_analyze(&Graph, &str)` return a typed `PlanNode` tree

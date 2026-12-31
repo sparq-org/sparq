@@ -84,6 +84,20 @@ fn each_growing_function_is_refused_just_above_the_bound() {
     at_the_bound(&format!("ENCODE_FOR_URI('{}')", "-".repeat(700)), 700);
 }
 
+/// A discarded BIND can still abort the whole query, even without a byte budget.
+#[test]
+fn filter_before_bind_preserves_computed_string_limits() {
+    let q = "SELECT * WHERE { ?s <urn:v> ?n BIND(CONCAT(STR(?s), 'x') AS ?m) FILTER(?n = 5) }";
+    for (len, string, held) in [(60, 60, MAX_HELD_BYTES), (100, MAX_STRING_BYTES, 1)] {
+        let iri = format!("urn:{}", "a".repeat(len - 4));
+        let g = Graph::load_str(&format!("<{iri}> <urn:v> 4 . <urn:b> <urn:v> 5 ."), "turtle").unwrap();
+        let result = with_bounds(string, held, || run(&g, q, &QueryBudget::unlimited()));
+        assert_eq!(result.unwrap_err(), REFUSED);
+        let rows = run(&g, q, &QueryBudget::unlimited()).unwrap();
+        assert_eq!(rows.rows.len(), 1);
+    }
+}
+
 /// CONCAT takes over its first argument, also a stored one, only once its size is checked.
 #[test]
 fn a_first_argument_above_the_bound_is_refused() {

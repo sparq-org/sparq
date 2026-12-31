@@ -299,7 +299,7 @@ pub(crate) fn capped_inputs(
 /// BGP planner) are rendered as one planned BGP node; everything else mirrors
 /// the evaluator's operator dispatch.
 fn render_pattern(graphs: PlanGraphs<'_>, p: &GraphPattern, out: &mut String, d: usize, cap: Option<usize>) -> Result<(), String> {
-    if let Some(plan) = exec::filter_before_bind(p) {
+    if let Some(plan) = graphs.active.and_then(|graph| exec::filter_before_bind(graph, p)) {
         return render_pattern(graphs, &plan, out, d, None);
     }
     if exec::is_conjunctive(p) {
