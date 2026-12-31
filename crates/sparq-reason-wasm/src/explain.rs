@@ -150,7 +150,8 @@ impl Reasoner {
     /// sq-ixc3.20: returns ONE derivation of the triple `(s, p, o)` under the N3
     /// RULES + facts document `n3` (the same combined `rules + base facts` document
     /// [`Reasoner::reason_n3`](crate::Reasoner::reason_n3) consumes), as a proof-tree JSON
-    /// document — or the JSON literal `null` if the triple is not in the N3 closure.
+    /// document — or the JSON literal `null` if the triple is not in the N3 closure (or its
+    /// proof has more than 65,536 nodes).
     /// `s`/`p`/`o` are N-Triples term strings, matching the derived-triple lines `reasonN3`
     /// emits, so a UI can let the user click a derived triple and ask "why?".
     ///

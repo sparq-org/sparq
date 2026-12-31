@@ -60,7 +60,8 @@ pub struct ProofTree {
 /// and siblings): construction aborts (returns `None`) rather than exceed them.
 #[derive(Clone, Copy, Debug)]
 pub struct ExplainOpts {
-    /// Maximum recursion depth while expanding premises (default 128).
+    /// Maximum recursion depth while expanding the premises of an RDFS or OWL RL proof
+    /// (default 128). N3 proofs are built without recursion and have no maximum depth.
     pub max_depth: usize,
     /// Maximum number of nodes in the proof (default 65 536).
     pub max_nodes: usize,
@@ -372,57 +373,70 @@ pub fn n3_proof_tree_for_key(
     for s in steps {
         step_map.entry(&s.conclusion_key).or_insert(s);
     }
-    let (target, root_key) = {
-        let root = step_map.get(key)?;
-        (root.conclusion, root.conclusion_key.clone())
-    };
-    struct P<'a> {
-        dict: &'a sparq_core::dict::Dict,
-        step_map: FxHashMap<&'a [String; 3], &'a crate::n3::ProofStep>,
-        b: ProofBuilder,
-        memo: FxHashMap<[String; 3], u32>,
-        stack: rustc_hash::FxHashSet<[String; 3]>,
+    let target = step_map.get(key)?.conclusion;
+    let mut b = ProofBuilder::new(opts);
+    let root = prove_without_recursion(
+        (key, target),
+        |(key, _)| {
+            Some(match step_map.get(key) {
+                Some(step) => step.premise_keys.iter().zip(step.premises.iter().copied()).collect(),
+                None => vec![],
+            })
+        },
+        |(key, t), premises| {
+            let rule = match step_map.get(key) {
+                Some(step) => format!("n3-rule-{}", step.rule),
+                None => "asserted".to_owned(),
+            };
+            b.push_keyed(id_triple_strings(dict, t), key.clone(), &rule, premises)
+        },
+    )?;
+    Some(b.finish(root))
+}
+
+/// The node of `root`, after the nodes of all facts that it rests on, each fact once. A fact
+/// is an identity and what else the callbacks need. `premises` names the facts that a fact
+/// rests on (`None`: it has no evidence), `push` adds a node to the proof. `None` if a
+/// callback returns it, or if a fact would rest on itself.
+///
+/// The facts that wait for their premises are on the heap, so a proof may be as deep as the
+/// closure makes it: only [`ExplainOpts::max_nodes`] bounds it.
+pub(crate) fn prove_without_recursion<K: Copy + Eq + std::hash::Hash, T: Copy>(
+    root: (K, T),
+    mut premises: impl FnMut((K, T)) -> Option<Vec<(K, T)>>,
+    mut push: impl FnMut((K, T), Vec<u32>) -> Option<u32>,
+) -> Option<u32> {
+    struct Open<K, T> {
+        fact: (K, T),
+        premises: std::vec::IntoIter<(K, T)>,
+        nodes: Vec<u32>,
     }
-    impl P<'_> {
-        fn prove(&mut self, t: [sparq_core::dict::Id; 3], key: &[String; 3], depth: usize) -> Option<u32> {
-            if let Some(&ix) = self.memo.get(key) {
-                return Some(ix);
+    // `None` while the fact waits for its premises.
+    let mut known: FxHashMap<K, Option<u32>> = FxHashMap::default();
+    let mut open: Vec<Open<K, T>> = Vec::new();
+    let mut fact = root;
+    loop {
+        let mut node = match known.get(&fact.0) {
+            Some(&Some(ix)) => Some(ix),
+            Some(None) => return None,
+            None => {
+                let premises = premises(fact)?.into_iter();
+                known.insert(fact.0, None);
+                open.push(Open { fact, nodes: Vec::with_capacity(premises.len()), premises });
+                None
             }
-            if depth > self.b.opts.max_depth || !self.stack.insert(key.clone()) {
-                return None;
+        };
+        fact = loop {
+            let Some(top) = open.last_mut() else { return node };
+            top.nodes.extend(node);
+            if let Some(next) = top.premises.next() {
+                break next;
             }
-            let r = (|| {
-                let Some(&step) = self.step_map.get(key) else {
-                    let ix = self.b.push_keyed(id_triple_strings(self.dict, t), key.clone(), "asserted", vec![])?;
-                    self.memo.insert(key.clone(), ix);
-                    return Some(ix);
-                };
-                let mut prem = Vec::with_capacity(step.premises.len());
-                for (&p, pk) in step.premises.iter().zip(&step.premise_keys) {
-                    prem.push(self.prove(p, pk, depth + 1)?);
-                }
-                let ix = self.b.push_keyed(
-                    id_triple_strings(self.dict, t),
-                    key.clone(),
-                    &format!("n3-rule-{}", step.rule),
-                    prem,
-                )?;
-                self.memo.insert(key.clone(), ix);
-                Some(ix)
-            })();
-            self.stack.remove(key);
-            r
-        }
+            let done = open.pop()?;
+            node = Some(push(done.fact, done.nodes)?);
+            known.insert(done.fact.0, node);
+        };
     }
-    let mut p = P {
-        dict,
-        step_map,
-        b: ProofBuilder::new(opts),
-        memo: FxHashMap::default(),
-        stack: rustc_hash::FxHashSet::default(),
-    };
-    let root = p.prove(target, &root_key, 0)?;
-    Some(p.b.finish(root))
 }
 
 // Test module kept LAST in the file (clippy::items_after_test_module):

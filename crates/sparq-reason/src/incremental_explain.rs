@@ -1264,68 +1264,36 @@ fn prove_n3(
         step_map.entry(conclusion).or_insert((*rule, premises.as_slice()));
     }
     let goal = Evidence::Fact(fact.clone());
-    let mut p = N3Prover {
-        show,
-        base,
-        step_map,
-        b,
-        memo: FxHashMap::default(),
-        stack: FxHashSet::default(),
-    };
-    let root = p.prove(&goal, 0)?;
-    Some(p.b.finish(root))
-}
-
-struct N3Prover<'a> {
-    show: &'a dyn Fn(&[N3Term; 3]) -> [N3Term; 3],
-    base: &'a FxHashSet<[N3Term; 3]>,
-    step_map: FxHashMap<&'a [N3Term; 3], (usize, &'a [Evidence])>,
-    b: ProofBuilder,
-    memo: FxHashMap<&'a Evidence, u32>,
-    stack: FxHashSet<&'a Evidence>,
-}
-
-impl<'a> N3Prover<'a> {
-    fn prove(&mut self, edge: &'a Evidence, depth: usize) -> Option<u32> {
-        if let Some(&ix) = self.memo.get(edge) {
-            return Some(ix);
-        }
-        if depth > self.b.opts.max_depth || !self.stack.insert(edge) {
-            return None;
-        }
-        let result = self.prove_inner(edge, depth);
-        self.stack.remove(edge);
-        let ix = result?;
-        self.memo.insert(edge, ix);
-        Some(ix)
-    }
-
-    fn prove_inner(&mut self, edge: &Evidence, depth: usize) -> Option<u32> {
-        // Display strings for reading, and a lossless key per fact for identity: two
-        // different facts can render alike, and `sparq-prov` addresses facts by `key`
-        // (GH #6701 review round 6).
-        let f = edge.statement();
-        let shown = (self.show)(f);
-        let rendered = crate::n3::serialize::statement_display_lossy(&shown);
-        let key = crate::n3::serialize::statement_keys(&shown);
+    // `None`: an asserted leaf.
+    let step_of = |edge: &Evidence| match edge {
         // A caller-supplied rule can still be in the graph's raw base.
         // The chainer records a step only for facts absent after parsing.
-        let step = match edge {
-            Evidence::Rule(_) => None,
-            Evidence::Fact(_) => match self.step_map.get(f) {
-                Some(step) => Some(*step),
-                None if self.base.contains(f) => None,
-                None => return None,
-            },
-        };
-        let Some((rule, premises)) = step else {
-            return self.b.push_keyed(rendered, key, "asserted", vec![]);
-        };
-        let mut prem_nodes = Vec::with_capacity(premises.len());
-        for p in premises {
-            prem_nodes.push(self.prove(p, depth + 1)?);
-        }
-        self.b
-            .push_keyed(rendered, key, &format!("n3-rule-{rule}"), prem_nodes)
-    }
+        Evidence::Rule(_) => None,
+        Evidence::Fact(f) => step_map.get(f).copied(),
+    };
+    let root = crate::explain::prove_without_recursion(
+        (&goal, ()),
+        |(edge, ())| match step_of(edge) {
+            Some((_, premises)) => Some(premises.iter().map(|p| (p, ())).collect()),
+            None if matches!(edge, Evidence::Rule(_)) || base.contains(edge.statement()) => Some(vec![]),
+            None => None,
+        },
+        |(edge, ()), premises| {
+            // Display strings for reading, and a lossless key per fact for identity: two
+            // different facts can render alike, and `sparq-prov` addresses facts by `key`
+            // (GH #6701 review round 6).
+            let shown = show(edge.statement());
+            let rule = match step_of(edge) {
+                Some((rule, _)) => format!("n3-rule-{rule}"),
+                None => "asserted".to_owned(),
+            };
+            b.push_keyed(
+                crate::n3::serialize::statement_display_lossy(&shown),
+                crate::n3::serialize::statement_keys(&shown),
+                &rule,
+                premises,
+            )
+        },
+    )?;
+    Some(b.finish(root))
 }

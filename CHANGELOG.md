@@ -44,6 +44,13 @@ is not on npm or PyPI. 0.2.1 is the first complete release with the changes list
   `sparq-server --access-audit-graphs` (feature `access-audit`) writes them to the
   access-audit sink for each query on `/sparql` (#3376).
 
+### Fixed
+
+- **sparq-reason, sparq-reason-wasm, app:** `whyN3`, `why_n3_document`, `MaterializedN3Graph::why`
+  and `n3_proof_tree` explain N3 conclusions that need more than 128 steps. They answered as if
+  the triple did not follow. `ExplainOpts::max_depth` no longer applies to N3 proofs, `max_nodes`
+  does. The app shows a long derivation in parts, one below the other. (#2874)
+
 ### Merged changes
 
 - fix(lws): compile on Windows

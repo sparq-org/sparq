@@ -522,3 +522,42 @@ fn a_deleted_rules_document_fact_is_not_a_premise() {
         tree.to_text()
     );
 }
+
+/// The depth of a proof is that of the closure: a fact 5,000 rule firings away from its
+/// data is explained, by all three entry points.
+#[test]
+fn a_long_chain_of_rule_firings_is_explained() {
+    use sparq_reason::why_n3_document;
+    const STEPS: usize = 5_000;
+    let mut src = String::from("@prefix : <http://ex/> .\n:n0 a :Reached .\n");
+    for i in 0..STEPS {
+        src.push_str(&format!(":n{i} :next :n{} .\n", i + 1));
+    }
+    src.push_str("{ ?a a :Reached ; :next ?b } => { ?b a :Reached } .");
+    let ty = iri("http://www.w3.org/1999/02/22-rdf-syntax-ns#type");
+    let last = [ex(&format!("n{STEPS}")), ty.clone(), ex("Reached")];
+
+    let check = |tree: &ProofTree| {
+        assert_eq!(tree.conclusion(), &render(&last));
+        // Each step rests on the step before it and one `:next` fact.
+        assert_eq!(tree.nodes().len(), 2 * STEPS + 1);
+        assert_eq!(proof_leaves(tree).len(), STEPS + 1);
+    };
+    let opts = ExplainOpts::default();
+    check(&why_n3_document(&src, &last, opts).expect("parses").expect("entailed"));
+    let g = MaterializedN3Graph::new(&src, &[]).expect("parses");
+    check(&g.why(&last).expect("entailed"));
+
+    let mut dict = sparq_core::dict::Dict::new();
+    let run = reason_n3_proof_run(&mut dict, &src).expect("reasoning succeeds");
+    let ids = render(&last).map(|t| {
+        let t = t.trim_matches(['<', '>']);
+        dict.lookup(&oxrdf::Term::NamedNode(oxrdf::NamedNode::new_unchecked(t)))
+    });
+    check(&n3_proof_tree(&dict, &run, ids, opts).expect("unambiguous").expect("derived"));
+
+    // `max_nodes` still bounds it.
+    let capped = ExplainOpts { max_nodes: 2 * STEPS, ..opts };
+    assert!(g.why_with(&last, capped).is_none());
+    assert!(n3_proof_tree(&dict, &run, ids, capped).expect("unambiguous").is_none());
+}
