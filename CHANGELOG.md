@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- **`sparq-server --persist` and stores in a directory** no longer slow down with the number of
+  changes since the last compaction. Each new triple moved all pending triples, during updates
+  and again when the store was opened, so that a restart with a long log took very long. Now
+  a batch moves them once, and opening a store applies its log as one batch.
+
 ### Changed
 
 - **Native Solid server:** a running server now folds the logs of its index one graph at a
@@ -133,6 +140,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   beginning with `=` pass through the N3 parser. Datalog `NOT` groups stop at
   the first match for each distinct outer key. The public APIs and compiled N3
   limits are unchanged.
+- **sparq-jsonld:** documents that name the same context by URL share the parsed and processed
+  context, as long as the loader returns the same text. The loader is still asked for each
+  document. Many small documents with a large context, such as the one of schema.org, load
+  much faster. (#7991)
 - **zk/sparql-evaluator:** the RISC Zero SDK moves to 3.2.0, with `risc0-build` 3.0.8 and the
   matching circuit crates. Some of the versions used before are yanked from crates.io. The guest images
   have new identities, the backend identifiers of the zkVM methods name 3.2.0, and `r0vm` 3.2.0 is
