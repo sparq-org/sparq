@@ -59,7 +59,7 @@
         "n3_join",
         "n3_math"
       ],
-      "members": 6
+      "members": 7
     },
     "credential": {
       "families": [
@@ -2488,10 +2488,23 @@
             "v": 4
           },
           "circuit_size": 10630
+        },
+        {
+          "member": "n3_k1_n16_r4_p3_c1_m8_v4",
+          "params": {
+            "k": 1,
+            "n": 16,
+            "r": 4,
+            "p": 3,
+            "c": 1,
+            "m": 8,
+            "v": 4
+          },
+          "circuit_size": 22629
         }
       ],
       "min_circuit_size": 10630,
-      "max_circuit_size": 10630,
+      "max_circuit_size": 22629,
       "scaling": [],
       "invariances": []
     },
@@ -3165,8 +3178,8 @@
   },
   "summary": {
     "families": 29,
-    "members": 93,
-    "snapshot_members": 93,
+    "members": 94,
+    "snapshot_members": 94,
     "scaling_pairs": 93,
     "invariance_facts": 3
   }

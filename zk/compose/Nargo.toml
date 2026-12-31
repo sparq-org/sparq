@@ -149,6 +149,7 @@ members = [
     "sameas_k1_n16_u8",
     "n3_k1_n16_r2_p2_c1_m4_v4",
     "n3_k1_n16_r2_p3_c1_m4_v4_o4",
+    "n3_k1_n16_r4_p3_c1_m8_v4",
     "result_v3_k1_n16_p3_r4_f0_s0_d10",
     "result_v3_k1_n16_p3_r4_f0_s0_d17",
     "result_v3_k1_n16_p3_r4_f0_s0_d20",

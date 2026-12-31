@@ -100,6 +100,9 @@
     "n3_k1_n16_r2_p3_c1_m4_v4_o4": {
       "circuit_size": 39014
     },
+    "n3_k1_n16_r4_p3_c1_m8_v4": {
+      "circuit_size": 22629
+    },
     "path_reach_d2_k1_n16": {
       "circuit_size": 5156
     },

@@ -3,9 +3,9 @@
 //!
 //! The reasoner says why a triple follows: a [`ProofTree`] with the facts, the rules and the
 //! conclusions between them. The circuits of `zk/compose` check such a derivation without
-//! showing it: `derivation_*` for the rules of RDFS, `n3_*` for rules in Notation3. This
-//! crate translates the one into the other, picks the smallest compiled circuit that has
-//! room, and writes its `Prover.toml`.
+//! showing it: `derivation_*` for the rules of RDFS, `n3_*` for rules in Notation3, also
+//! those of OWL 2 RL. This crate translates the one into the other, picks the smallest
+//! compiled circuit that has room, and writes its `Prover.toml`.
 //!
 //! ```
 //! use oxrdf::{NamedNode, Triple};
@@ -29,7 +29,7 @@
 //!
 //! # What a proof made from these inputs says
 //! The triple follows from the committed graph by the rules of RDFS, or by the committed
-//! rules. Not that every triple that follows was shown, and nothing about `owl:sameAs`,
+//! or named rules. Not that every triple that follows was shown, and nothing about `owl:sameAs`,
 //! which has circuits of its own. Nothing here has to be trusted by the party that checks a
 //! proof: the circuit repeats every check. The circuits are not externally audited (sq-qhy4).
 
@@ -47,6 +47,7 @@ use sparq_zk::field::{field_to_hex, Fr};
 use sparq_zk_compose::n3::N3SubsetError;
 
 pub mod n3;
+pub mod owl;
 pub mod rdfs;
 
 /// The number of facts that the compiled circuits have room for.

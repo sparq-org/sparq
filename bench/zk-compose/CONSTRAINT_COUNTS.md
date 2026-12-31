@@ -441,6 +441,7 @@ Conclusion from hidden facts by r hidden but committed N3 rules with up to p pre
 | member | parameters | `circuit_size` |
 | --- | --- | --- |
 | `n3_k1_n16_r2_p2_c1_m4_v4` | k=1, n=16, r=2, p=2, c=1, m=4, v=4 | 10,630 |
+| `n3_k1_n16_r4_p3_c1_m8_v4` | k=1, n=16, r=4, p=3, c=1, m=8, v=4 | 22,629 |
 
 ### `n3_math`
 
@@ -554,4 +555,4 @@ bench/zk-compose/scripts/constraint_pack.py --write
 bench/zk-compose/scripts/constraint_pack.py --check
 ```
 
-Coverage: 93 of 93 snapshot members across 29 families, 93 single-parameter scaling pairs, 3 invariance facts. The generator **fails** on a snapshot member it cannot classify, so a new circuit family cannot silently drop out of this evaluation.
+Coverage: 94 of 94 snapshot members across 29 families, 93 single-parameter scaling pairs, 3 invariance facts. The generator **fails** on a snapshot member it cannot classify, so a new circuit family cannot silently drop out of this evaluation.

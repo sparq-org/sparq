@@ -37,14 +37,30 @@ pub struct Program {
     pub numbers: usize,
 }
 
+impl Program {
+    /// The circuit of a proof, by the name of its package.
+    pub fn named(name: &str) -> Option<&'static Program> {
+        PROGRAMS.iter().find(|program| program.name == name)
+    }
+}
+
 /// The compiled circuits, smallest first.
-pub const PROGRAMS: [Program; 2] = [
+pub const PROGRAMS: [Program; 3] = [
     Program {
         name: "n3_k1_n16_r2_p2_c1_m4_v4",
         rules: 2,
         premises: 2,
         conclusions: 1,
         steps: 4,
+        variables: 4,
+        numbers: 0,
+    },
+    Program {
+        name: "n3_k1_n16_r4_p3_c1_m8_v4",
+        rules: 4,
+        premises: 3,
+        conclusions: 1,
+        steps: 8,
         variables: 4,
         numbers: 0,
     },
@@ -149,6 +165,11 @@ impl Rules {
         Ok(self.set.commit(program.premises, program.conclusions)?)
     }
 
+    /// Whether the rule at this place gives the conclusion of the step.
+    pub(crate) fn fires(&self, place: usize, step: &Step, steps: &[Step]) -> bool {
+        self.shapes[place].fires(step, steps).is_some()
+    }
+
     /// The smallest circuit with room for the rules and for a derivation of this size.
     fn program(&self, steps: usize, numbers: usize) -> Result<&'static Program, Error> {
         let largest = |of: fn(&Shape) -> usize| self.shapes.iter().map(of).max().unwrap_or(0);
@@ -176,10 +197,14 @@ impl Rules {
         {
             return Ok(fits);
         }
-        for (what, count, limit) in needs(&PROGRAMS[PROGRAMS.len() - 1]) {
+        // The largest circuit of its kind says what there is too much of: the ones that
+        // calculate have less room for everything else.
+        let kind = |p: &&Program| (p.numbers > 0) == (numbers > 0);
+        let largest = PROGRAMS.iter().rfind(kind).expect("a circuit of each kind");
+        for (what, count, limit) in needs(largest) {
             at_most(what, count, limit)?;
         }
-        unreachable!("the last circuit has the most room for everything")
+        unreachable!("the largest circuit has room for what fits into any of its kind")
     }
 }
 
@@ -359,21 +384,42 @@ pub fn inputs(
     challenge: Fr,
 ) -> Result<ProgramInputs, Error> {
     let steps = steps(graph, proof)?;
+    let mut places = Vec::with_capacity(steps.len());
+    for step in &steps {
+        let place = |name: &str| {
+            place(name)
+                .filter(|&place| place < rules.shapes.len())
+                .ok_or_else(|| Error::UnknownRule(name.to_owned()))
+        };
+        places.push(step.rule.map(place).transpose()?);
+    }
+    inputs_for(graph, rules, &steps, &places, challenge)
+}
+
+/// The place of a rule in its document, from the name that the reasoner gives it.
+pub(crate) fn place(name: &str) -> Option<usize> {
+    name.strip_prefix("n3-rule-")?.parse().ok()
+}
+
+/// [`inputs`] for the steps of a proof, with the place of the rule that each of them uses.
+pub(crate) fn inputs_for(
+    graph: &GraphCommitment,
+    rules: &Rules,
+    steps: &[Step],
+    places: &[Option<usize>],
+    challenge: Fr,
+) -> Result<ProgramInputs, Error> {
     // Before the search, which is only quick for small rules.
     rules.program(steps.len(), 0)?;
     let mut firings = Vec::with_capacity(steps.len());
     let mut numbers: Vec<i128> = Vec::new();
-    for step in &steps {
-        let Some(name) = step.rule else {
+    for (step, place) in steps.iter().zip(places) {
+        let Some(index) = *place else {
             firings.push(None);
             continue;
         };
-        let (index, shape) = name
-            .strip_prefix("n3-rule-")
-            .and_then(|index| index.parse().ok())
-            .and_then(|index: usize| Some((index, rules.shapes.get(index)?)))
-            .ok_or_else(|| Error::UnknownRule(name.to_owned()))?;
-        let (conclusion, values) = shape.fires(step, &steps).ok_or_else(|| step.fails())?;
+        let shape = &rules.shapes[index];
+        let (conclusion, values) = shape.fires(step, steps).ok_or_else(|| step.fails())?;
         for slot in shape.premises.iter().flat_map(|p| match p.builtin {
             N3Builtin::None => &[][..],
             _ => &p.slots,

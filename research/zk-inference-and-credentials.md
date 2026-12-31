@@ -105,14 +105,13 @@ re-check over DISCLOSED scan rows** — an antecedent must equal a disclosed sca
 row or an earlier derived triple (`derivation.rs:18-29`,
 `verifier.rs:4470-4475`). It buys **verifiable correctness with ZERO privacy over
 antecedents** and **is not a zero-knowledge proof.** The actual ZK soundness
-deliverable — an in-circuit `derivation_step` member proving *hidden*
-committed-graph membership chained by encoding-equality — **does not exist** in
-`zk/compose/compose_core/src/` (verified: that directory ships `scan.nr`,
-`filter_int.nr`, `filter_signed.nr`, `filter_float.nr`, `join.nr`, `issuer.nr`,
-`holder.nr`, `revoke.nr`, `hashes.nr` — and no derivation/entailment member). So
-the thesis "three of the four features are not greenfield" is true only of the
-*host-side scaffolding and witness source*; the **in-circuit relation is brand-new
-Noir**, the hard and unbuilt part.
+deliverable is an in-circuit `derivation_step` member that proves *hidden*
+committed-graph membership chained by encoding-equality. It did not exist when
+this record was written. `derivation.nr`, `n3.nr` and `sameas.nr` have it since
+(rows A1, A2 and A6), with compiled members, and no verifier in the repository
+accepts their proofs yet. So the thesis "three of the four features are not
+greenfield" was true only of the *host-side scaffolding and witness source*; the
+**in-circuit relation was brand-new Noir**.
 
 ---
 
@@ -256,7 +255,14 @@ greenfield part.**
   (domain), `rdfs3` (range), `rdfs5`/`rdfs11` (transitivity) — all the same fixed
   variable-sharing shape.
 - **v2 (OWL-RL-minus-sameAs):** the OWL-RL rules whose antecedents are
-  fixed-shape Datalog over ids.
+  fixed-shape Datalog over ids. For hidden antecedents **built without a new relation**:
+  such a rule is a Notation3 rule, so `sparq_zk_inference::owl` writes the ones that fit
+  into three premises and four variables as text, and the circuits of §4 check them. The
+  holder tells the verifier which rules the derivation used, and the verifier builds the
+  root of exactly those rules. A fixed table in the circuit would hide the choice as well,
+  but every step would pay for every rule of the table. Still open: the rules that read an
+  RDF list or have four premises, and `EntailmentRule` for disclosed antecedents, which
+  knows the RDFS rules only.
 - **`owl:sameAs` is gated SEPARATELY behind its own bead (`sq-rsd3v.6`)** because
   encoding-equality re-checks are **UNSOUND under equality reasoning**: `sameAs`
   needs in-circuit union-find `canon(s) == canon(s')` with representative-

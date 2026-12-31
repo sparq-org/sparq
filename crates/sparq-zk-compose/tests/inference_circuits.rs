@@ -18,7 +18,7 @@ use sparq_zk_compose::driver::{DriverError, ProgramProver};
 use sparq_zk_compose::manifest::FieldHex;
 use sparq_zk_compose::n3::{N3Premise, N3Rule, N3RuleSet, N3Slot, MATH_NS};
 use sparq_zk_compose::sameas::{CanonTable, OWL_SAME_AS};
-use sparq_zk_inference::{encode, n3, rdfs, ProgramInputs};
+use sparq_zk_inference::{encode, n3, owl, rdfs, ProgramInputs};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -26,6 +26,7 @@ mod support;
 
 const RDF: &str = "http://www.w3.org/1999/02/22-rdf-syntax-ns#";
 const RDFS: &str = "http://www.w3.org/2000/01/rdf-schema#";
+const OWL: &str = "http://www.w3.org/2002/07/owl#";
 const EX: &str = "https://example.org/";
 
 /// The number of facts that fit into each program here.
@@ -82,6 +83,7 @@ fn commit(facts: &[(&str, &str, Term)]) -> GraphCommitment {
         let namespace = match prefix {
             "rdf" => RDF,
             "rdfs" => RDFS,
+            "owl" => OWL,
             "ex" => EX,
             _ => return NamedNode::new(name).unwrap(),
         };
@@ -724,9 +726,9 @@ fn proofs_of_the_reasoner_have_proofs() {
             [ex("rental"), ex("payer"), ex("acme")],
         ),
         (
-            n3::PROGRAMS[1],
+            n3::PROGRAMS[2],
             budget,
-            [ex("rental"), a, ex("WithinBudget")],
+            [ex("rental"), a.clone(), ex("WithinBudget")],
         ),
     ] {
         let prefixes = format!("@prefix ex: <{EX}> . @prefix math: <{MATH_NS}> .");
@@ -743,5 +745,29 @@ fn proofs_of_the_reasoner_have_proofs() {
         );
         prove(program.name, inputs, expected);
     }
+
+    // The rules of OWL are N3 rules too. The verifier learns which ones were used, and
+    // builds their commitment from the names.
+    let facts = commit(&[
+        ("ex:axle", "ex:hasPart", ex("wheel")),
+        ("ex:hasPart", "owl:inverseOf", ex("partOf")),
+        ("ex:partOf", "rdfs:subPropertyOf", ex("fixedTo")),
+        ("ex:fixedTo", "rdfs:domain", ex("Component")),
+        ("ex:axle", "ex:weight", integer(18)),
+    ]);
+    let conclusion = [ex("wheel"), a, ex("Component")];
+    let proof = owl::explain(&facts, &conclusion).unwrap();
+    let (inputs, names) = owl::inputs(&facts, &proof.expect("it follows"), challenge).unwrap();
+    assert_eq!(names, ["prp-dom", "prp-inv1", "scm-dom2"]);
+    let expected = n3::public_inputs(
+        challenge,
+        facts.commitment,
+        owl::rules(&names)
+            .unwrap()
+            .commitment(&n3::PROGRAMS[1])
+            .unwrap(),
+        encode(&conclusion, &facts.salt).unwrap(),
+    );
+    prove("n3_k1_n16_r4_p3_c1_m8_v4", inputs, expected);
     support::complete(live);
 }

@@ -660,6 +660,26 @@
         }
       }
     },
+    "n3_k1_n16_r4_p3_c1_m8_v4": {
+      "circuit_size": 22629,
+      "lane": "string",
+      "configs": {
+        "string-canonical": {
+          "legal": true
+        },
+        "dual-leaf": {
+          "legal": true
+        },
+        "dual-leaf-v2": {
+          "legal": false,
+          "reason": "IllegalPair"
+        },
+        "value-only": {
+          "legal": false,
+          "reason": "IllegalPair"
+        }
+      }
+    },
     "path_reach_d2_k1_n16": {
       "circuit_size": 5156,
       "lane": "string",
@@ -1956,10 +1976,10 @@
     }
   },
   "summary": {
-    "circuits": 93,
+    "circuits": 94,
     "methods": 4,
-    "configs": 372,
-    "legal_configs": 164,
-    "illegal_configs": 208
+    "configs": 376,
+    "legal_configs": 166,
+    "illegal_configs": 210
   }
 }

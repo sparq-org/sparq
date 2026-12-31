@@ -3,12 +3,12 @@
 
 use oxrdf::{vocab::xsd, BlankNode, Literal, NamedNode, NamedOrBlankNode, Term, Triple};
 use sparq_core::dict::Dict;
-use sparq_reason::MaterializedOwlGraph;
+use sparq_reason::{materialize_owl_rl, MaterializedOwlGraph, ProofTree};
 use sparq_zk::commit::{commit_triples, GraphCommitment};
 use sparq_zk::field::{field_to_hex, Fr};
 use sparq_zk_compose::n3::N3SubsetError;
 use sparq_zk_inference::n3::{self, Rules};
-use sparq_zk_inference::{encode, rdfs, Error, ProgramInputs, FACTS};
+use sparq_zk_inference::{encode, owl, rdfs, Error, ProgramInputs, FACTS};
 
 const PREFIXES: &str = "@prefix : <https://example.org/> .
 @prefix math: <http://www.w3.org/2000/10/swap/math#> .
@@ -493,8 +493,14 @@ fn rules_that_are_too_large_say_so() {
     };
     let rule = "{ ?x :days ?d } => { ?x :length ?d } .";
     let conclusion = ":rental :length 12";
-    assert!(by_rules(&RENTAL, &rule.repeat(2), conclusion).is_ok());
-    assert_eq!(limit(&rule.repeat(3), conclusion), ("rules", 3, 2));
+    let program = |count| by_rules(&RENTAL, &rule.repeat(count), conclusion).map(|i| i.program);
+    assert_eq!(program(2), Ok("n3_k1_n16_r2_p2_c1_m4_v4"));
+    assert_eq!(program(4), Ok("n3_k1_n16_r4_p3_c1_m8_v4"));
+    assert_eq!(limit(&rule.repeat(5), conclusion), ("rules", 5, 4));
+    // The circuits that calculate have less room for rules.
+    let long = "{ ?x :days ?d . ?d math:greaterThan 1 } => { ?x a :Long } .";
+    let rules = format!("{long} {}", rule.repeat(2));
+    assert_eq!(limit(&rules, ":rental rdf:type :Long"), ("rules", 3, 2));
     assert_eq!(
         limit(
             "{ ?x :days ?d } => { ?x :length ?d . ?x a :Rental } .",
@@ -543,5 +549,364 @@ fn a_step_is_explained_even_if_the_first_match_fails() {
     assert_eq!(
         n3::explain(&graph, &rules, &triple(":b :around :paris")),
         Ok(None)
+    );
+}
+
+/// Facts, the conclusion and the only rule of OWL that leads from one to the other.
+const OWL: [(&str, &[&str], &str); 28] = [
+    (
+        "prp-dom",
+        &[":drives rdfs:domain :Driver", ":alice :drives :clio"],
+        ":alice rdf:type :Driver",
+    ),
+    (
+        "prp-rng",
+        &[":drives rdfs:range :Car", ":alice :drives :clio"],
+        ":clio rdf:type :Car",
+    ),
+    (
+        "prp-symp",
+        &[":near rdf:type owl:SymmetricProperty", ":a :near :b"],
+        ":b :near :a",
+    ),
+    (
+        "prp-trp",
+        &[
+            ":in rdf:type owl:TransitiveProperty",
+            ":a :in :b",
+            ":b :in :c",
+        ],
+        ":a :in :c",
+    ),
+    (
+        "prp-spo1",
+        &[":drives rdfs:subPropertyOf :uses", ":alice :drives :clio"],
+        ":alice :uses :clio",
+    ),
+    (
+        "prp-eqp1",
+        &[
+            ":drives owl:equivalentProperty :steers",
+            ":alice :drives :clio",
+        ],
+        ":alice :steers :clio",
+    ),
+    (
+        "prp-eqp2",
+        &[
+            ":drives owl:equivalentProperty :steers",
+            ":alice :steers :clio",
+        ],
+        ":alice :drives :clio",
+    ),
+    (
+        "prp-inv1",
+        &[":owns owl:inverseOf :ownedBy", ":alice :owns :clio"],
+        ":clio :ownedBy :alice",
+    ),
+    (
+        "prp-inv2",
+        &[":owns owl:inverseOf :ownedBy", ":clio :ownedBy :alice"],
+        ":alice :owns :clio",
+    ),
+    (
+        "cls-svf2",
+        &[
+            ":Owner owl:someValuesFrom owl:Thing",
+            ":Owner owl:onProperty :owns",
+            ":alice :owns :clio",
+        ],
+        ":alice rdf:type :Owner",
+    ),
+    (
+        "cls-hv1",
+        &[
+            ":French owl:hasValue :france",
+            ":French owl:onProperty :from",
+            ":clio rdf:type :French",
+        ],
+        ":clio :from :france",
+    ),
+    (
+        "cls-hv2",
+        &[
+            ":French owl:hasValue :france",
+            ":French owl:onProperty :from",
+            ":clio :from :france",
+        ],
+        ":clio rdf:type :French",
+    ),
+    (
+        "cax-sco",
+        &[":Car rdfs:subClassOf :Vehicle", ":clio rdf:type :Car"],
+        ":clio rdf:type :Vehicle",
+    ),
+    (
+        "cax-eqc1",
+        &[":Car owl:equivalentClass :Auto", ":clio rdf:type :Car"],
+        ":clio rdf:type :Auto",
+    ),
+    (
+        "cax-eqc2",
+        &[":Car owl:equivalentClass :Auto", ":clio rdf:type :Auto"],
+        ":clio rdf:type :Car",
+    ),
+    (
+        "scm-sco",
+        &[
+            ":Car rdfs:subClassOf :Vehicle",
+            ":Vehicle rdfs:subClassOf :Thing",
+        ],
+        ":Car rdfs:subClassOf :Thing",
+    ),
+    (
+        "scm-eqc1",
+        &[":Car owl:equivalentClass :Auto"],
+        ":Car rdfs:subClassOf :Auto",
+    ),
+    (
+        "scm-eqc1",
+        &[":Car owl:equivalentClass :Auto"],
+        ":Auto rdfs:subClassOf :Car",
+    ),
+    (
+        "scm-eqc2",
+        &[":Car rdfs:subClassOf :Auto", ":Auto rdfs:subClassOf :Car"],
+        ":Car owl:equivalentClass :Auto",
+    ),
+    (
+        "scm-spo",
+        &[
+            ":drives rdfs:subPropertyOf :uses",
+            ":uses rdfs:subPropertyOf :knows",
+        ],
+        ":drives rdfs:subPropertyOf :knows",
+    ),
+    (
+        "scm-eqp1",
+        &[":drives owl:equivalentProperty :steers"],
+        ":drives rdfs:subPropertyOf :steers",
+    ),
+    (
+        "scm-eqp1",
+        &[":drives owl:equivalentProperty :steers"],
+        ":steers rdfs:subPropertyOf :drives",
+    ),
+    (
+        "scm-eqp2",
+        &[
+            ":drives rdfs:subPropertyOf :steers",
+            ":steers rdfs:subPropertyOf :drives",
+        ],
+        ":drives owl:equivalentProperty :steers",
+    ),
+    (
+        "scm-dom1",
+        &[
+            ":drives rdfs:domain :Driver",
+            ":Driver rdfs:subClassOf :Person",
+        ],
+        ":drives rdfs:domain :Person",
+    ),
+    (
+        "scm-dom2",
+        &[
+            ":uses rdfs:domain :Person",
+            ":drives rdfs:subPropertyOf :uses",
+        ],
+        ":drives rdfs:domain :Person",
+    ),
+    (
+        "scm-rng1",
+        &[":drives rdfs:range :Car", ":Car rdfs:subClassOf :Vehicle"],
+        ":drives rdfs:range :Vehicle",
+    ),
+    (
+        "scm-rng2",
+        &[
+            ":uses rdfs:range :Thing",
+            ":drives rdfs:subPropertyOf :uses",
+        ],
+        ":drives rdfs:range :Thing",
+    ),
+    (
+        "sym-dif",
+        &[":clio owl:differentFrom :twingo"],
+        ":twingo owl:differentFrom :clio",
+    ),
+];
+
+fn interned(dict: &mut Dict, facts: &[&str]) -> Vec<[sparq_core::dict::Id; 3]> {
+    let intern = |fact: &&str| triple(fact).each_ref().map(|term| dict.intern(term));
+    facts.iter().map(intern).collect()
+}
+
+/// `why` of the reasoner that keeps the conclusions of OWL up to date.
+fn why_owl(facts: &[&str], conclusion: &str) -> Option<ProofTree> {
+    let mut dict = Dict::default();
+    let facts = interned(&mut dict, facts);
+    let closure = MaterializedOwlGraph::new(&mut dict, &facts);
+    let conclusion = triple(conclusion).each_ref().map(|term| dict.lookup(term));
+    closure.why(&dict, conclusion)
+}
+
+#[test]
+fn each_rule_of_owl_needs_all_its_facts() {
+    let names = OWL.map(|(name, _, _)| name);
+    assert_eq!(names, owl::RULES.map(|(name, _)| name));
+    for (name, facts, conclusion) in OWL {
+        let graph = commit(facts);
+        let triple = triple(conclusion);
+        let proof = owl::explain(&graph, &triple).unwrap().expect(conclusion);
+        let (inputs, used) = owl::inputs(&graph, &proof, challenge()).unwrap();
+        assert_eq!(used, [name], "{conclusion}");
+        assert_eq!(input(&inputs, "node_count"), (facts.len() + 1).to_string());
+
+        // What the verifier expects, who has the names of the rules.
+        let program = n3::Program::named(inputs.program).unwrap();
+        let root = owl::rules(&used).unwrap().commitment(program).unwrap();
+        let encoded = encode(&triple, &graph.salt).unwrap();
+        let expected = n3::public_inputs(challenge(), graph.commitment, root, encoded);
+        assert_eq!(inputs.public_inputs, expected);
+
+        for left_out in 0..facts.len() {
+            let mut fewer = facts.to_vec();
+            fewer.remove(left_out);
+            let proof = owl::explain(&commit(&fewer), &triple).unwrap();
+            assert_eq!(proof, None, "{conclusion} from {fewer:?}");
+        }
+    }
+}
+
+#[test]
+fn the_reasoner_agrees_with_each_rule_of_owl() {
+    let mut with_a_proof = 0;
+    for (name, facts, conclusion) in OWL {
+        let mut dict = Dict::default();
+        let mut closure = interned(&mut dict, facts);
+        materialize_owl_rl(&mut dict, &mut closure);
+        let expected = interned(&mut dict, &[conclusion]);
+        assert!(closure.contains(&expected[0]), "{name}: {conclusion}");
+
+        // Its own proof gives the same inputs, if it has one.
+        let Some(proof) = why_owl(facts, conclusion) else {
+            continue;
+        };
+        with_a_proof += 1;
+        let graph = commit(facts);
+        let ours = owl::explain(&graph, &triple(conclusion)).unwrap().unwrap();
+        let (theirs, _) = owl::inputs(&graph, &proof, challenge()).expect(conclusion);
+        let (ours, _) = owl::inputs(&graph, &ours, challenge()).unwrap();
+        // It can take another way, with other rules: `prp-spo1` after `scm-eqp1`, say.
+        assert_eq!(theirs.public_inputs[..2], ours.public_inputs[..2]);
+        assert_eq!(theirs.public_inputs[3..], ours.public_inputs[3..]);
+    }
+    assert!(with_a_proof >= 20, "{with_a_proof}");
+}
+
+#[test]
+fn a_longer_derivation_names_the_rules_that_it_needs() {
+    let facts = [
+        ":wheel :partOf :axle",
+        ":car :hasPart :axle",
+        ":partOf rdf:type owl:TransitiveProperty",
+        ":partOf owl:inverseOf :hasPart",
+        ":partOf rdfs:range :Whole",
+        ":clio :owner :alice",
+    ];
+    let graph = commit(&facts);
+    let conclusion = triple(":wheel :partOf :car");
+    let by_owl = owl::explain(&graph, &conclusion).unwrap().unwrap();
+    for proof in [by_owl, why_owl(&facts, ":wheel :partOf :car").unwrap()] {
+        let (inputs, names) = owl::inputs(&graph, &proof, challenge()).unwrap();
+        assert_eq!(names, ["prp-trp", "prp-inv2"]);
+        assert_eq!(inputs.program, "n3_k1_n16_r4_p3_c1_m8_v4");
+        // Four facts, the axle in the car, and the conclusion.
+        assert_eq!(input(&inputs, "node_count"), "6");
+        assert_eq!(input(&inputs, "rule_count"), "2");
+    }
+    let whole = triple(":car rdf:type :Whole");
+    let proof = owl::explain(&graph, &whole).unwrap().unwrap();
+    let (_, names) = owl::inputs(&graph, &proof, challenge()).unwrap();
+    assert_eq!(names, ["prp-rng", "prp-inv2"]);
+}
+
+#[test]
+fn rdfs_has_the_same_rules_under_other_names() {
+    for (rdfs, name) in [
+        ("rdfs2", "prp-dom"),
+        ("rdfs3", "prp-rng"),
+        ("rdfs5", "scm-spo"),
+        ("rdfs7", "prp-spo1"),
+        ("rdfs9", "cax-sco"),
+        ("rdfs11", "scm-sco"),
+    ] {
+        let (_, facts, conclusion) = OWL.into_iter().find(|(n, _, _)| *n == name).unwrap();
+        let graph = commit(facts);
+        let proof = rdfs::explain(&graph, &triple(conclusion)).unwrap();
+        assert_eq!(proof.nodes().last().unwrap().rule, rdfs);
+        let (_, names) = owl::inputs(&graph, &proof, challenge()).unwrap();
+        assert_eq!(names, [name]);
+    }
+}
+
+#[test]
+fn the_names_of_the_rules_say_which_rules_were_signed() {
+    let root = |names: &[&str]| owl::rules(names).map(|r| r.commitment(&n3::PROGRAMS[1]).unwrap());
+    let both = root(&["prp-trp", "prp-inv1"]).unwrap();
+    assert_eq!(root(&["prp-inv1", "prp-trp", "prp-inv1"]).unwrap(), both);
+    assert_ne!(root(&["prp-trp"]).unwrap(), both);
+    assert_ne!(root(&["prp-trp", "prp-inv2"]).unwrap(), both);
+    assert_eq!(
+        root(&["prp-key"]),
+        Err(Error::UnknownRule("prp-key".into()))
+    );
+
+    // A fact needs no rule, but the list can't be empty.
+    let graph = commit(&[":a :near :b"]);
+    let fact = triple(":a :near :b");
+    let proof = owl::explain(&graph, &fact).unwrap().unwrap();
+    let (inputs, names) = owl::inputs(&graph, &proof, challenge()).unwrap();
+    assert_eq!(names, ["prp-dom"]);
+    assert_eq!(input(&inputs, "node_count"), "1");
+}
+
+#[test]
+fn a_proof_by_other_rules_is_no_proof_by_owl() {
+    let graph = commit(&[":a :near :b"]);
+    let conclusion = triple(":b :near :a");
+    let by_others = |count: usize| {
+        let unused = "{ ?x :far ?y } => { ?y :far ?x } . ".repeat(count);
+        let rules = rules(&format!(
+            "{unused} {{ ?x :near ?y }} => {{ ?y :near ?x }} ."
+        ))
+        .unwrap();
+        let proof = n3::explain(&graph, &rules, &conclusion).unwrap().unwrap();
+        owl::inputs(&graph, &proof, challenge()).map(|_| ())
+    };
+    // The rule has the place of a rule of OWL, and says something else.
+    let refused = by_others(0).unwrap_err();
+    assert!(matches!(refused, Error::Step { .. }), "{refused}");
+    let last = owl::RULES.len();
+    assert!(matches!(by_others(last - 1), Err(Error::Step { .. })));
+    let none = Error::UnknownRule(format!("n3-rule-{last}"));
+    assert_eq!(by_others(last), Err(none));
+
+    // One rule of the document is no rule of a shorter document either.
+    let conclusion = triple(":b :near :a");
+    let one = rules("{ ?x :near ?y } => { ?y :near ?x } .").unwrap();
+    let two = rules("{ ?x :far ?y } => { ?y :far ?x } . { ?x :near ?y } => { ?y :near ?x } .");
+    let proof = n3::explain(&graph, &two.unwrap(), &conclusion).unwrap();
+    assert_eq!(
+        n3::inputs(&graph, &one, &proof.unwrap(), challenge()),
+        Err(Error::UnknownRule("n3-rule-1".into()))
+    );
+
+    // The reasoner starts from axioms too, and no circuit has a rule without premises.
+    let facts = [":clio rdf:type owl:Thing"];
+    let axiom = why_owl(&facts, "owl:Thing rdf:type owl:Class").unwrap();
+    assert_eq!(
+        owl::inputs(&commit(&facts), &axiom, challenge()),
+        Err(Error::UnknownRule("axiom-owl".into()))
     );
 }
