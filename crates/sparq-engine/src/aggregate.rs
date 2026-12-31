@@ -44,6 +44,9 @@ use crate::{PreparedQuery, QueryBudget, QueryResult};
 /// query failure (matching the builtin aggregates' error discipline). The
 /// message is only for a human debugging the extension.
 ///
+/// When the query is stopped by a limit, the closure can see only some of a group's
+/// members. The query then ends with an error and drops the result.
+///
 /// `Arc`-shared so a registry clones cheaply and is `Send + Sync` for the
 /// engine's parallel group-evaluation path.
 pub type AggFn = Arc<dyn Fn(&[Option<Term>]) -> Result<Option<Term>, String> + Send + Sync>;

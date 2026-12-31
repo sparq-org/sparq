@@ -73,6 +73,7 @@ pub mod node_map;
 pub mod quads;
 pub mod to_rdf;
 
+pub use context::budget::stop_when;
 pub use context::inverse::{compact_iri, InverseContext};
 pub use context::{ActiveContext, Direction, Override, TermDefinition};
 pub use error::{JsonLdError, JsonLdErrorCode};

@@ -2,14 +2,14 @@
 //! sq-wn788
 
 use crate::changes::{render_update, Changes};
-pub(crate) use crate::derive::{bare_predicate, writable_predicate};
 use crate::derive::RDF_REIFIES;
+pub(crate) use crate::derive::{bare_predicate, writable_predicate};
 use crate::field_path::parse_field_path;
 use crate::{FormDescription, FormField, FormValue, Refusal, RefusalReason, TermRef};
 use oxrdf::{BlankNode, NamedNode, NamedOrBlankNode, Term, Triple};
 use serde::{Deserialize, Serialize};
 use sparq_core::Graph;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 
 const RDF_TYPE: &str = "http://www.w3.org/1999/02/22-rdf-syntax-ns#type";
 
@@ -65,7 +65,7 @@ impl FormDiff {
                 value: value.clone(),
                 subject: subject.cloned(),
             };
-            let before_values = || values_at(before, &after_field.path);
+            let before_values = || prior_values(after, after_field, before);
             let predicate = writable_predicate(after_field);
             if let Some(predicate) = predicate {
                 let before_values = before
@@ -97,10 +97,9 @@ impl FormDiff {
                     self.compare(prior, nested, Some(&value.term));
                 }
                 let annotated = prior.map_or(&[][..], |old| &old.annotations);
-                let reifies = |reifier: &FormDescription| FieldValueDiff {
-                    path: format!("<{RDF_REIFIES}>"),
-                    value: triple_ref(&after.focus, predicate.unwrap_or_default(), &value.term),
-                    subject: Some(reifier.focus.clone()),
+                let reifies = |reifier: &FormDescription| {
+                    let predicate = predicate.unwrap_or_default();
+                    reifies(reifier, &after.focus, predicate, &value.term)
                 };
                 for annotation in &value.annotations {
                     // Found by its reifier alone: it moves along with a replaced value.
@@ -138,6 +137,54 @@ fn values_at<'a>(
         .flat_map(fields)
         .filter(move |field| field.path == path)
         .flat_map(|field| &field.values)
+}
+
+/// The field of `form` that `field` of `own` stands for: the one with its path and its
+/// property shape. A property shape without a name has another label when its shapes are
+/// loaded again, so the fields of a path that find no such partner are paired in order.
+fn partner<'a>(
+    own: &FormDescription,
+    field: &FormField,
+    form: &'a FormDescription,
+) -> Option<&'a FormField> {
+    let same = |a: &FormField, b: &FormField| a.property_shape == b.property_shape;
+    let here = || fields(own).filter(|other| other.path == field.path);
+    let there = || fields(form).filter(|other| other.path == field.path);
+    there().find(|other| same(other, field)).or_else(|| {
+        let place = here()
+            .filter(|own| !there().any(|other| same(own, other)))
+            .position(|own| same(own, field))?;
+        there()
+            .filter(|other| !here().any(|own| same(own, other)))
+            .nth(place)
+    })
+}
+
+/// The values `form` has for `field` of `own`. Those of its partner come first: another
+/// field with the same path shows the same values, but maybe not their sub-forms.
+fn prior_values<'a>(
+    own: &FormDescription,
+    field: &'a FormField,
+    form: Option<&'a FormDescription>,
+) -> impl Iterator<Item = &'a FormValue> {
+    form.and_then(|form| partner(own, field, form))
+        .into_iter()
+        .flat_map(|partner| &partner.values)
+        .chain(values_at(form, &field.path))
+}
+
+/// The change that makes `reifier` annotate a value.
+fn reifies(
+    reifier: &FormDescription,
+    focus: &TermRef,
+    predicate: &str,
+    value: &TermRef,
+) -> FieldValueDiff {
+    FieldValueDiff {
+        path: format!("<{RDF_REIFIES}>"),
+        value: triple_ref(focus, predicate, value),
+        subject: Some(reifier.focus.clone()),
+    }
 }
 
 fn has_reifier(annotations: &[FormDescription], annotation: &FormDescription) -> bool {
@@ -337,82 +384,238 @@ pub(crate) fn new_resource(data: &Graph, term: &TermRef) -> bool {
         && term.to_term().is_ok_and(|node| data.id_of(&node).is_none())
 }
 
-/// A draft edit whose field has disappeared from the fresh form.
+/// A draft edit that cannot be made any more, because its field or the value it is about
+/// has disappeared from the fresh form.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct UnavailableEdit {
     pub label: String,
-    /// The typed text. Absent for a removal.
+    /// The typed text. Absent when there is none: for a removal, and for a new unnamed
+    /// part or annotation with empty fields.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub value: Option<String>,
 }
 
-/// Leave missing fields out of both the writability check and the diff.
-/// A path shown only in the implicit Other group has lost its declared field.
-pub(crate) fn retain_available(
+/// Takes the edits that `fresh` has no place for out of `edited`, before the writability
+/// check and the diff, and returns them. An edit that shows in several fields is listed
+/// once, and not at all if one of them is still there to make it.
+pub(crate) fn take_unavailable(
     before: &FormDescription,
     edited: &mut FormDescription,
-    fresh: Option<&FormDescription>,
-    unavailable: &mut Vec<UnavailableEdit>,
-) {
-    for group in &mut edited.groups {
-        group.fields.retain_mut(|field| {
-            let Some(old) = fields(before).find(|old| old.path == field.path) else {
-                return true;
-            };
-            let current = fresh.into_iter().flat_map(fields).find(|new| {
-                new.path == field.path
-                    && (old.property_shape.is_none() || new.property_shape.is_some())
-            });
-            let prior = |term: &TermRef| old.values.iter().find(|v| v.term == *term);
-            if current.is_none() && old.editable {
-                let mut added = 0;
-                for value in &field.values {
-                    if prior(&value.term).is_none() {
-                        unavailable.push(UnavailableEdit {
-                            label: old.label.clone(),
-                            value: Some(value.term.value.clone()),
-                        });
-                        added += 1;
-                    }
+    fresh: &FormDescription,
+) -> Vec<UnavailableEdit> {
+    let mut lost = Lost(Vec::new());
+    lost.take(before, edited, Some(fresh));
+    let kept = FormDiff::between(before, edited);
+    let key = |added: bool, change: &FieldValueDiff| {
+        let subject = change.subject.as_ref().unwrap_or(&edited.focus);
+        (
+            added,
+            subject.clone(),
+            change.path.clone(),
+            change.value.clone(),
+        )
+    };
+    let added = kept.added.iter().map(|change| key(true, change));
+    let removed = kept.removed.iter().map(|change| key(false, change));
+    let mut seen: BTreeSet<_> = added.chain(removed).collect();
+    lost.0
+        .into_iter()
+        .filter(|(added, change, _)| seen.insert(key(*added, change)))
+        .map(|(_, _, row)| row)
+        .collect()
+}
+
+/// Edits without a place: whether each adds something, what it changes, and its row.
+struct Lost(Vec<(bool, FieldValueDiff, UnavailableEdit)>);
+
+impl Lost {
+    fn push(&mut self, added: bool, change: FieldValueDiff, label: &str, value: Option<String>) {
+        let label = label.to_string();
+        let row = UnavailableEdit { label, value };
+        self.0.push((added, change, row));
+    }
+
+    fn take(
+        &mut self,
+        before: &FormDescription,
+        edited: &mut FormDescription,
+        fresh: Option<&FormDescription>,
+    ) {
+        let focus = edited.focus.clone();
+        // A path shown only in the implicit Other group has lost its declared field.
+        let current = |old: &FormField| {
+            fresh
+                .and_then(|fresh| partner(before, old, fresh))
+                .filter(|new| old.property_shape.is_none() || new.property_shape.is_some())
+        };
+        let gone = |old: &FormField| old.editable && current(old).is_none();
+        let partners: Vec<_> = fields(edited)
+            .map(|field| {
+                let old = partner(edited, field, before)?;
+                // A read-only field repeats what was typed into another one with its path.
+                let repeats = !old.editable
+                    && fields(edited).any(|twin| {
+                        twin.path == field.path
+                            && partner(edited, twin, before)
+                                .is_some_and(|old| gone(old) && rows(old) != rows(twin))
+                    });
+                Some((old, repeats))
+            })
+            .collect();
+        let mut partners = partners.into_iter();
+        for group in &mut edited.groups {
+            group.fields.retain_mut(|field| {
+                let Some((old, repeats)) = partners.next().flatten() else {
+                    return true;
+                };
+                if repeats {
+                    field.values.clone_from(&old.values);
                 }
-                // Pair replacements with their old values. Only unpaired removals need a row.
-                let removed = old
+                self.take_values(&focus, old, field, current(old));
+                !gone(old)
+            });
+        }
+    }
+
+    fn take_values(
+        &mut self,
+        focus: &TermRef,
+        old: &FormField,
+        field: &mut FormField,
+        current: Option<&FormField>,
+    ) {
+        let prior = |term: &TermRef| old.values.iter().find(|v| v.term == *term);
+        if current.is_none() && old.editable {
+            let mut added = 0;
+            for value in &field.values {
+                if prior(&value.term).is_none() {
+                    // An annotation it already had is compared with that one below.
+                    let mut value = value.clone();
+                    value.annotations.retain(|annotation| {
+                        !old.values
+                            .iter()
+                            .any(|old| has_reifier(&old.annotations, annotation))
+                    });
+                    self.list_value(focus, old, &value);
+                    added += 1;
+                }
+            }
+            // Pair replacements with their old values. Only unpaired removals need a row.
+            let removed = old
+                .values
+                .iter()
+                .filter(|v| !field.values.iter().any(|new| new.term == v.term));
+            for value in removed.skip(added) {
+                let change = value_change(focus, old, value);
+                self.push(false, change, &old.label, None);
+            }
+        }
+        for value in &mut field.values {
+            let was = prior(&value.term);
+            let now = current.and_then(|f| f.values.iter().find(|v| v.term == value.term));
+            if let Some(nested) = &mut value.nested {
+                if let Some(previous) = was.and_then(|v| v.nested.as_deref()) {
+                    self.take(previous, nested, now.and_then(|v| v.nested.as_deref()));
+                }
+            }
+            for annotation in &mut value.annotations {
+                let same = |a: &&FormDescription| a.focus == annotation.focus;
+                if let Some(previous) = old.values.iter().flat_map(|v| &v.annotations).find(same) {
+                    let now = current
+                        .into_iter()
+                        .flat_map(|f| &f.values)
+                        .flat_map(|v| &v.annotations)
+                        .find(same);
+                    self.take(previous, annotation, now);
+                }
+            }
+            if let (Some(was), None, Some(predicate)) = (was, now, writable_predicate(old)) {
+                self.take_annotations(focus, predicate, old, was, value, current);
+            }
+        }
+    }
+
+    /// An annotation is about one value: without it, none can be added or removed.
+    fn take_annotations(
+        &mut self,
+        focus: &TermRef,
+        predicate: &str,
+        old: &FormField,
+        was: &FormValue,
+        value: &mut FormValue,
+        current: Option<&FormField>,
+    ) {
+        for annotation in &was.annotations {
+            // One that is gone from the data as well needs no removal.
+            let remains = current.is_none_or(|field| {
+                field
                     .values
                     .iter()
-                    .filter(|v| !field.values.iter().any(|new| new.term == v.term));
-                for _ in removed.skip(added) {
-                    unavailable.push(UnavailableEdit {
-                        label: old.label.clone(),
-                        value: None,
-                    });
+                    .any(|value| has_reifier(&value.annotations, annotation))
+            });
+            if remains && !has_reifier(&value.annotations, annotation) {
+                let change = reifies(annotation, focus, predicate, &value.term);
+                self.push(false, change, &old.label, None);
+                value.annotations.push(annotation.clone());
+            }
+        }
+        value.annotations.retain(|annotation| {
+            let known = has_reifier(&was.annotations, annotation);
+            if !known {
+                let listed = self.0.len();
+                self.list_fields(annotation);
+                if self.0.len() == listed {
+                    let change = reifies(annotation, focus, predicate, &was.term);
+                    self.push(true, change, &old.label, None);
                 }
             }
-            for value in &mut field.values {
-                if let Some(nested) = &mut value.nested {
-                    if let Some(previous) = prior(&value.term).and_then(|v| v.nested.as_deref()) {
-                        let now = current
-                            .and_then(|f| f.values.iter().find(|v| v.term == value.term))
-                            .and_then(|v| v.nested.as_deref());
-                        retain_available(previous, nested, now, unavailable);
-                    }
-                }
-                for annotation in &mut value.annotations {
-                    let same = |a: &&FormDescription| a.focus == annotation.focus;
-                    if let Some(previous) =
-                        old.values.iter().flat_map(|v| &v.annotations).find(same)
-                    {
-                        let now = current
-                            .into_iter()
-                            .flat_map(|f| &f.values)
-                            .flat_map(|v| &v.annotations)
-                            .find(same);
-                        retain_available(previous, annotation, now, unavailable);
-                    }
-                }
-            }
-            current.is_some() || !old.editable
+            known
         });
     }
+
+    /// Lists a new value by its text and by what its own fields hold. The label of an
+    /// unnamed part says nothing to a person, so its fields stand for it.
+    fn list_value(&mut self, focus: &TermRef, field: &FormField, value: &FormValue) {
+        let change = value_change(focus, field, value);
+        let listed = self.0.len();
+        if value.term.kind != "bnode" {
+            let text = Some(value.term.value.clone());
+            self.push(true, change.clone(), &field.label, text);
+        }
+        for form in value.sub_forms() {
+            self.list_fields(form);
+        }
+        if self.0.len() == listed {
+            self.push(true, change, &field.label, value.label.clone());
+        }
+    }
+
+    fn list_fields(&mut self, form: &FormDescription) {
+        for field in fields(form).filter(|field| writable_predicate(field).is_some()) {
+            for value in &field.values {
+                self.list_value(&form.focus, field, value);
+            }
+        }
+    }
+}
+
+fn value_change(focus: &TermRef, field: &FormField, value: &FormValue) -> FieldValueDiff {
+    FieldValueDiff {
+        path: field.path.clone(),
+        value: value.term.clone(),
+        subject: Some(focus.clone()),
+    }
+}
+
+/// What a field holds: its values and the reifiers that annotate each of them.
+fn rows(field: &FormField) -> BTreeSet<(&TermRef, BTreeSet<&TermRef>)> {
+    let values = field.values.iter();
+    values
+        .map(|value| {
+            let reifiers = value.annotations.iter().map(|annotation| &annotation.focus);
+            (&value.term, reifiers.collect())
+        })
+        .collect()
 }
 
 /// When reviewing with the data, the freshly derived fields are authoritative.
@@ -426,37 +629,27 @@ pub(crate) fn unwritable_edits(
     let mut out = Vec::new();
     for field in fields(after) {
         let same_path = |old: &&FormField| old.path == field.path;
-        let writable = writable_predicate(field).is_some()
-            && (data.is_none() || fields(before).filter(same_path).any(|old| old.editable))
-            && (data.is_none()
-                || fresh
-                    .into_iter()
-                    .flat_map(fields)
-                    .filter(same_path)
-                    .any(|current| writable_predicate(current).is_some()));
-        let before_values = || {
-            fields(before)
-                .filter(same_path)
-                .flat_map(|old| &old.values)
-                .map(|value| &value.term)
+        let writable = |field: &FormField| {
+            writable_predicate(field).is_some()
+                && (data.is_none()
+                    || (fields(before).filter(same_path).any(|old| old.editable)
+                        && fresh
+                            .into_iter()
+                            .flat_map(fields)
+                            .filter(same_path)
+                            .any(|current| writable_predicate(current).is_some())))
         };
-        if !writable {
-            let changed = field
-                .values
-                .iter()
-                .any(|value| !before_values().any(|old| *old == value.term))
-                || before_values().any(|old| !field.values.iter().any(|new| new.term == *old))
-                || values_at(Some(before), &field.path).any(|old| {
-                    let new = field.values.iter().find(|new| new.term == old.term);
-                    new.is_some_and(|new| {
-                        old.annotations.len() != new.annotations.len()
-                            || !old
-                                .annotations
-                                .iter()
-                                .all(|a| has_reifier(&new.annotations, a))
-                    })
-                });
-            if changed {
+        let changed = |field: &FormField| {
+            rows(field) != partner(after, field, before).map(rows).unwrap_or_default()
+        };
+        if !writable(field) {
+            // A read-only field repeats what was typed into another one with its path.
+            let repeats = || {
+                fields(after)
+                    .filter(same_path)
+                    .any(|twin| writable(twin) && changed(twin))
+            };
+            if changed(field) && !repeats() {
                 out.push(Refusal {
                     path: Some(field.path.clone()),
                     subject: Some(after.focus.clone()),
@@ -468,7 +661,7 @@ pub(crate) fn unwritable_edits(
             }
         }
         for value in &field.values {
-            let prior = values_at(Some(before), &field.path).find(|old| old.term == value.term);
+            let prior = prior_values(after, field, Some(before)).find(|old| old.term == value.term);
             if value.instance_of.as_ref().is_some_and(|class| {
                 prior.is_some()
                     || data.is_some_and(|data| !new_resource(data, &value.term))
@@ -497,17 +690,17 @@ pub(crate) fn unwritable_edits(
             }
             let nested = prior.and_then(|old| old.nested.as_deref());
             if let (Some(prior), Some(nested)) = (nested, value.nested.as_deref()) {
-                let current = values_at(fresh, &field.path)
+                let current = prior_values(after, field, fresh)
                     .find(|old| old.term == value.term)
                     .and_then(|old| old.nested.as_deref());
                 out.extend(unwritable_edits(prior, nested, data, current));
             }
             for annotation in &value.annotations {
-                let prior = values_at(Some(before), &field.path)
+                let prior = prior_values(after, field, Some(before))
                     .flat_map(|old| &old.annotations)
                     .find(|old| old.focus == annotation.focus);
                 if let Some(prior) = prior {
-                    let current = values_at(fresh, &field.path)
+                    let current = prior_values(after, field, fresh)
                         .flat_map(|old| &old.annotations)
                         .find(|old| old.focus == annotation.focus);
                     out.extend(unwritable_edits(prior, annotation, data, current));

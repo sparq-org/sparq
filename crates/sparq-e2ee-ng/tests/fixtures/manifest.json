@@ -1,0 +1,58 @@
+{
+  "format": "sparq-e2ee-fixtures/1",
+  "specification": "site/specs/e2ee-sparql.typ",
+  "classes": {
+    "objects": [
+      "objects/layouts.json",
+      "objects/refused-trees.json",
+      "objects/refused-blocks.json",
+      "objects/opened-elsewhere.json",
+      "objects/missing-blocks.json",
+      "objects/not-a-block.json",
+      "objects/fixed-limits.json",
+      "objects/local-limits.json",
+      "objects/sealing.json"
+    ],
+    "capabilities": [
+      "capabilities/accepted.json",
+      "capabilities/read-secrets.json",
+      "capabilities/keys.json",
+      "capabilities/signatures.json",
+      "capabilities/form.json",
+      "capabilities/public-grant.json",
+      "capabilities/wrapping.json",
+      "capabilities/delegation.json"
+    ],
+    "replay": [
+      "replay/one-history-in-every-order.json",
+      "replay/concurrent-add-and-remove.json",
+      "replay/waits-for-parents-and-blocks.json",
+      "replay/a-transition-closes-its-epoch.json",
+      "replay/a-transition-without-parents.json",
+      "replay/the-read-secret-comes-later.json",
+      "replay/competing-transitions.json",
+      "replay/the-oldest-epoch-is-decided-first.json",
+      "replay/joining-at-a-snapshot.json",
+      "replay/refused-authors.json",
+      "replay/refused-transitions.json",
+      "replay/refused-records.json",
+      "replay/skipped-operations.json",
+      "replay/sealed-again.json",
+      "replay/one-identity-two-commits.json",
+      "replay/commit-records.json",
+      "replay/transition-records.json",
+      "replay/snapshot-records.json"
+    ],
+    "relay": [
+      "relay/stored-blocks.json",
+      "relay/who-may-announce.json",
+      "relay/an-admission-has-limits.json",
+      "relay/subscribers.json",
+      "relay/the-end-of-an-epoch.json"
+    ],
+    "requests": [
+      "requests/other-endpoints.json",
+      "requests/local-requests.json"
+    ]
+  }
+}

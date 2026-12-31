@@ -89,7 +89,7 @@ spqcprm2 = ["mmap"]
 # NOT link a JSON-LD parser and stays under the wasm_bundle_bytes floor. JSON-LD is a
 # whole-document JSON parse (not chunkable), so it has no parallel/streaming variant to
 # gate further. Consumers that want JSON-LD (the site REPL upload/URL path) enable this.
-jsonld = ["dep:sparq-jsonld"]
+jsonld = []
 # sq-f47w1 (survey §B1): RDF/XML ingest for the in-memory loaders
 # (`load_str` / `load_str_with_base` / `parse_to_triples`). OPT-IN and OFF by default,
 # mirroring `jsonld`, so the DEFAULT lean wasm bundle (which the perf-gate tracks via
@@ -101,7 +101,7 @@ rdfxml = ["dep:oxrdfxml", "untrusted-rdf"]
 # The `untrusted` module: bounds on the memory and stack that a document takes to read, run before a
 # parser sees untrusted input. Its own feature so that sparq-server, which calls `oxrdfxml`
 # directly, can use it without turning on the RDF/XML loaders.
-untrusted-rdf = ["dep:quick-xml", "dep:sparq-jsonld"]
+untrusted-rdf = ["dep:quick-xml"]
 # Spillable BUILD-time term dictionary (native only, off by default): bound the peak
 # build RSS by a configurable memory budget — term occurrences spill to disk and are
 # externally sorted/deduplicated into the SAME ids (byte-identical output) as the
@@ -142,11 +142,10 @@ spargebra = { workspace = true, optional = true }
 # The parser and SPARQL resolution features share this optional dependency.
 # Pin the version used for signed reference projections and ordinary queries.
 oxiri = { version = "=0.2.11", optional = true }
-# sq-dvyi: JSON-LD ingest for the in-memory loaders (`load_str` /
-# `load_dataset` / `load_reader`). Pure-Rust + wasm-portable, but OPT-IN behind the
-# `jsonld` feature (OFF by default) so the tracked lean wasm bundle never links it and
-# stays under the wasm_bundle_bytes perf floor — the site REPL enables the feature.
-sparq-jsonld = { path = "../sparq-jsonld", version = "0.1.10", optional = true, default-features = false }
+# The dependency-free JSON-LD crate. Every build uses its iterative nesting check, because
+# dropping an `oxttl` triple term recurses per level, so loaders bound the depth first. The
+# JSON-LD processor itself is only used, and linked, with the `jsonld` feature.
+sparq-jsonld = { path = "../sparq-jsonld", version = "0.2.0", default-features = false }
 # sq-f47w1 (survey §B1): RDF/XML ingest for the in-memory loaders. Same
 # oxigraph family as oxrdf/oxttl, OPT-IN behind the `rdfxml` feature (OFF by default) so
 # the tracked lean wasm bundle never links it (it pulls `quick-xml`) and stays under the

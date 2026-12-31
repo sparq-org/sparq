@@ -57,7 +57,8 @@ use `temporal::ExactTimeline`, `ExactTemporal`, or `Graph::exact_temporal_value(
 These borrow the original fraction and compare integer seconds plus lexical digits,
 without allocation; work is linear in literal length. `ExactTimeline::whole_micros()`
 gives an integer that never contradicts `compare_total`, for abbreviated sort keys; values
-in the same microsecond still need the full comparison. Legacy `Timeline`/`Temporal`
+in the same microsecond still need the full comparison. `ExactTimeline::fraction()` is the
+borrowed digits, whose length bounds the cost of a comparison. Legacy `Timeline`/`Temporal`
 and `Graph::temporal_value` contain approximate floating values; vector/cache consumers
 retain them, but query equality/order must use the exact keys. `year_within_capacity`
 checks an explicit year range separately from ordinary datatype validity.
@@ -120,6 +121,13 @@ to open every slot now, and before `snapshot` or a `TransactionManager`, which r
 and cannot return an error; `graph.try_fork()?` is `fork` with that error. `compact`, `vacuum` and `save` open every slot
 themselves and return the error. A store with no unopened slot removes undeclared slot
 residue as it opens; otherwise `compact` or `vacuum` removes it.
+
+`graph.compact_named_slot(slot)?` folds the log of one named graph into its base and leaves
+the other graphs unopened and unchanged, so its time depends on that graph and not on how
+many there are. `slot` is the number in `named/<slot>`. It returns `false` when no graph has
+this slot or its log is empty. Use it to keep the logs of a serving store small, between
+requests. Only `compact` folds the default graph's log, and it can give a graph another slot.
+
 Exact lookups use an in-memory side index;
 `graph.named_graph_index(&name)` returns the first matching Vec position for
 `apply_delta_to_named`. Positions can change after removal and are not durable slot IDs.
@@ -271,11 +279,12 @@ use sparq_core::Graph;
 //   namespace or value used many times) or that nests triple terms more than 128 or elements
 //   more than 2,048 deep, or has more than 1,000 attributes on an element or 1,000 namespace
 //   declarations in scope, is refused with an `Err`. Namespace entities such as `&owl;` are unaffected.
-//   Turtle, TriG, N-Triples and N-Quads loaders have no such limit, since bulk loads trust their
-//   input. For an untrusted document call `sparq_core::untrusted::check_untrusted(bytes, format,
-//   base)` first (feature `untrusted-rdf`, implied by `rdfxml`). Code that calls `oxttl` or
-//   `oxrdfxml` itself has the same checks in `sparq_jsonld::rdf_text` and
-//   `sparq_core::untrusted::rdfxml`.
+//   Turtle and TriG that a loader holds whole are refused in the same way when names of more than
+//   256 bytes, or triples with many reifiers or annotations, repeat too much text. `load_reader`
+//   and the disk builders have no such limit, since bulk loads trust their input. For documents
+//   that other people send to a server, call `sparq_core::untrusted::check_untrusted(bytes,
+//   format, base)` first (feature `untrusted-rdf`, implied by `rdfxml`). Code that calls `oxttl` or `oxrdfxml` itself has the same checks in
+//   `sparq_jsonld::rdf_text` and `sparq_core::untrusted::rdfxml`.
 let ttl = r#"@prefix ex: <http://ex/> .
 ex:alice ex:knows ex:bob ."#;
 let g = Graph::load_str(ttl, "turtle").expect("parse");
@@ -971,7 +980,8 @@ Rules that follow:
   from (compared by file identity, so `dir/`, `x/../dir` or a link to it count) is refused
   with `InvalidInput`: `g` still maps and logs into the files a save would truncate. That
   directory already holds `g`'s state: `g.restore_in_place(other)` replaces it with another
-  image (the supported in-place rewrite), `g.compact()` folds the log into its base, and
+  image (the supported in-place rewrite), `g.compact()` folds the log into its base,
+  `g.compact_named_slot(i)` folds only the log of the named graph in `named/<i>`, and
   `g.is_backed_by(dir)` tells the case apart. A fork of `g` cannot save over `g`'s directory
   either. A save or external build over another store's directory replaces it, write-ahead
   log included; an unreplayed transaction journal there still refuses it.
