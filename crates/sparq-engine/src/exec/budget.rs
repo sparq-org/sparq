@@ -1047,6 +1047,15 @@ pub(in crate::exec) fn evaluation_capacity_active() -> bool {
     ACTIVE.with(|a| a.get().temporal_year_range.is_some() || a.get().strict_numeric_capacity)
 }
 
+/// Whether this many rows break the cap on rows or bytes, without a look at the clock.
+#[inline(never)]
+pub(in crate::exec) fn too_many(rows: usize) -> bool {
+    ACTIVE.with(|a| {
+        let limits = a.get();
+        limits.on && (rows > limits.max_rows || limits.bytes(rows) > limits.max_bytes)
+    })
+}
+
 pub(in crate::exec) fn working_set_limited() -> bool {
     ACTIVE.with(|a| {
         let limits = a.get();

@@ -227,7 +227,7 @@ pub(super) fn eval_bgp_wcoj(
 
     // Choose once so the uncapped recursion pays only its usual budget poll.
     let rows = if cap == usize::MAX {
-        lftj_rows(&tries, &parts_at_level, &EngineBudget)
+        lftj_rows(&tries, &parts_at_level, &EngineBudget::new())
     } else {
         lftj_rows(&tries, &parts_at_level, &LftjLimit(cap))
     };
@@ -431,17 +431,20 @@ pub(super) fn scan_to_bindings_from(
     #[cfg(feature = "semijoin-bitmap")] prefilter: Option<(usize, &crate::semijoin::KeyFilter)>,
 ) -> Bindings {
     let mut vars: Vec<Variable> = Vec::new();
-    let mut var_positions: Vec<Vec<usize>> = Vec::new();
+    // Where each column comes from, and the positions that repeat a column's variable.
+    let mut from = [0; 3];
+    let mut repeats: Vec<(usize, usize)> = Vec::new();
     for (pos, v) in pos_vars.iter().enumerate() {
         if let Some(v) = v {
             if let Some(idx) = vars.iter().position(|x| x == v) {
-                var_positions[idx].push(pos);
+                repeats.push((from[idx], pos));
             } else {
+                from[vars.len()] = pos;
                 vars.push(v.clone());
-                var_positions.push(vec![pos]);
             }
         }
     }
+    let width = vars.len();
     let scan = match sort_col {
         Some(c) => store.scan_sorted(id_pat, c),
         None => store.scan(id_pat),
@@ -474,15 +477,11 @@ pub(super) fn scan_to_bindings_from(
                 return None;
             }
         }
-        let mut out = Row::with_capacity(vars.len());
-        for positions in &var_positions {
-            let v0 = spo[positions[0]];
-            if positions.iter().any(|&p| spo[p] != v0) {
-                return None;
-            }
-            out.push(v0);
+        if repeats.iter().any(|&(first, again)| spo[first] != spo[again]) {
+            return None;
         }
-        Some(out)
+        // The cells behind the last column don't count.
+        Some(Row::from_buf_and_len([spo[from[0]], spo[from[1]], spo[from[2]], NO_ID], width))
     };
 
     // zk-trace hook (feature `zk`, armed recorder only): record the matched
@@ -559,18 +558,20 @@ pub(super) fn merge_join_to(
     }
     // The sorted-merge probe loop lives in the shared substrate (sq-hknqs); the engine supplies
     // the `Bindings`-derived key columns + its thread-local query budget, monomorphically.
-    let mut rows = Vec::new();
+    // Most merges find about one match for each row of the smaller side.
+    let expected = if sink.is_some() { 0 } else { left.rows.len().min(right.rows.len()) };
+    let mut rows = Vec::with_capacity(budget::cap_alloc(expected));
     // The residual filters of a sink hold no pattern, and there are none under a row or byte limit.
     budget::with_width(out_vars.len(), || {
         if let Some(sink) = sink {
             let mut blocks = sink.begin(stream_pipeline::Join::Merge, &out_vars);
             sjoin::merge_join_blocks(
-                &left.rows, lk, &right.rows, rk, &extra_shared, &right_only, &EngineBudget, &mut rows,
+                &left.rows, lk, &right.rows, rk, &extra_shared, &right_only, &EngineBudget::new(), &mut rows,
                 |rows| blocks.full(rows),
             );
             blocks.flush(&mut rows);
         } else {
-            sjoin::merge_join(&left.rows, lk, &right.rows, rk, &extra_shared, &right_only, &EngineBudget, &mut rows);
+            sjoin::merge_join(&left.rows, lk, &right.rows, rk, &extra_shared, &right_only, &EngineBudget::new(), &mut rows);
         }
     });
     Bindings::new(out_vars, rows, Some(jv.clone()))
@@ -929,7 +930,7 @@ fn hash_join_at_width(
         &build.rows,
         &tables,
         &keys.right_only,
-        &EngineBudget,
+        &EngineBudget::new(),
         &mut rows,
     );
     Bindings::unsorted(out_vars, rows)

@@ -321,19 +321,41 @@ type Key = SmallVec<[Id; 2]>;
 /// build allocates nothing per bucket in the common case.
 type Posting = SmallVec<[usize; 2]>;
 
-/// sq-hknqs (epic sq-qonbz, Phase 3): the engine's cooperative-cancel hook for the
-/// shared substrate join kernels. A zero-sized type whose [`exhausted`](sjoin::Budget::exhausted)
-/// reads the engine's thread-local [`budget`] (the per-WHERE-solution `QueryBudget`), so a
-/// capped/timed-out query truncates a join cleanly at a key-group / probe-row boundary — exactly
-/// the engine's pre-move per-group `budget::exhausted(...)` check. Generic, not a trait object,
-/// so the substrate kernel monomorphises the call into the same direct check it was before the
-/// move (no vtable on the probe loop).
-struct EngineBudget;
+/// The query's limits for the shared substrate join kernels (sq-hknqs, epic sq-qonbz), which
+/// poll them once per key group or probe row. A capped or timed-out query stops the join at such
+/// a boundary. Reading the clock takes longer than a small group, so that happens only after
+/// some work. A cap on rows or bytes is compared at each poll.
+struct EngineBudget {
+    capped: bool,
+    /// Polls and new rows since the clock was read, and the rows at the last poll.
+    work: std::cell::Cell<usize>,
+    rows: std::cell::Cell<usize>,
+}
+
+impl EngineBudget {
+    const WORK: usize = 256;
+
+    fn new() -> Self {
+        EngineBudget {
+            capped: budget::working_set_limited(),
+            work: std::cell::Cell::new(Self::WORK),
+            rows: std::cell::Cell::new(0),
+        }
+    }
+}
 
 impl sjoin::Budget for EngineBudget {
     #[inline]
     fn exhausted(&self, rows: usize) -> bool {
-        budget::exhausted(rows)
+        let work = self.work.get() + 1 + rows.abs_diff(self.rows.replace(rows));
+        if work <= Self::WORK && !(self.capped && budget::too_many(rows)) {
+            self.work.set(work);
+            return false;
+        }
+        let stop = budget::exhausted(rows);
+        // A join that is nested in others stops at each level with a poll of its own.
+        self.work.set(if stop { Self::WORK } else { 0 });
+        stop
     }
 
     #[inline]
@@ -344,7 +366,7 @@ impl sjoin::Budget for EngineBudget {
     /// A row or byte cap would refuse the finished group anyway.
     #[inline]
     fn refuses(&self, rows: usize) -> bool {
-        budget::working_set_limited() && budget::exhausted(rows)
+        self.capped && budget::too_many(rows) && budget::exhausted(rows)
     }
 }
 
