@@ -235,6 +235,8 @@ class Result:
     findings: list[Finding] = field(default_factory=list)
     ran: list[str] = field(default_factory=list)
     skipped: list[str] = field(default_factory=list)
+    #  Printed, but never part of the verdict.
+    notes: list[str] = field(default_factory=list)
 
     @property
     def ok(self) -> bool:
@@ -726,11 +728,14 @@ def check_issue_ref_headings(changed: list[str], root: Path) -> list[Finding]:
         path = root / rel
         if path.suffix != ".md" or not path.is_file():
             continue
-        in_fence = False
+        fence = ""
         for number, line in enumerate(path.read_text(encoding="utf-8").splitlines(), 1):
-            if line.lstrip().startswith(("```", "~~~")):
-                in_fence = not in_fence
-            elif not in_fence and re.match(r"#+\d", line):
+            if fence:
+                if line.strip().startswith(fence) and not line.strip().strip(fence[0]):
+                    fence = ""
+            elif opening := re.match(r"^ {0,3}(`{3,}|~{3,})", line):
+                fence = opening[1]
+            elif re.match(r"#+\d", line):
                 findings.append(
                     Finding(
                         check="md018-issue-ref",
@@ -831,6 +836,21 @@ def run_delegates(changed: list[str], root: Path, changed_files_path: Path | Non
     return res
 
 
+def research_citation_note(changed: list[str], root: Path) -> list[str]:
+    """Source lines that a changed research record cites and that are gone (#4525).
+
+    A note and not a finding: the line may have been gone for months, and the author of a
+    diff doesn't owe the repair of the whole record.
+    """
+    records = [p for p in changed if re.match(r"research/.*\.md$", p) and (root / p).is_file()]
+    script = "scripts/check-research-citations.py"
+    if not records or not (root / script).is_file():
+        return []
+    out = subprocess.run(["python3", script, *records], cwd=root, capture_output=True, text=True)
+    lines = (out.stdout + out.stderr).strip().splitlines()
+    return lines if len(lines) > 1 else []
+
+
 # ---------------------------------------------------------------------------
 # The obligations no script can decide. Printed, never auto-passed.
 # ---------------------------------------------------------------------------
@@ -862,9 +882,9 @@ def collect_diff(base: str, root: Path) -> tuple[list[str], dict[str, list[str]]
         ["git", "merge-base", base, "HEAD"], cwd=root, capture_output=True, text=True
     ).stdout.strip() or base
     names = subprocess.run(
-        ["git", "diff", "--name-only", "--diff-filter=d", f"{merge_base}...HEAD"],
+        ["git", "diff", "--name-only", "-z", "--diff-filter=d", f"{merge_base}...HEAD"],
         cwd=root, capture_output=True, text=True, check=True,
-    ).stdout.split()
+    ).stdout.split("\0")[:-1]
     raw = subprocess.run(
         ["git", "diff", "-U0", f"{merge_base}...HEAD"],
         cwd=root, capture_output=True, text=True, check=True,
@@ -878,10 +898,13 @@ def parse_added(unified: str) -> dict[str, list[str]]:
     path: str | None = None
     for line in unified.splitlines():
         if line.startswith("+++ b/"):
-            path = line[6:]
+            path = line[6:].removesuffix("\t")
             added.setdefault(path, [])
         elif line.startswith("+++ "):
             path = None
+        elif path is not None and line.startswith("@@ ") and added[path]:
+            # Keep a waiver in one hunk from reaching the next.
+            added[path].append("")
         elif path is not None and line.startswith("+") and not line.startswith("+++"):
             added[path].append(line[1:])
     return {k: v for k, v in added.items() if v}
@@ -892,6 +915,10 @@ def report(res: Result, quiet: bool) -> int:
         print("preflight: ran  " + ", ".join(res.ran))
     if res.skipped and not quiet:
         print("preflight: skip " + "; ".join(res.skipped))
+    if res.notes:
+        print("\nNOTE, not a failure — this diff touches research records that cite source lines "
+              "which no longer exist. Cite the function, type or test by name instead:\n  "
+              + "\n  ".join(res.notes))
     if res.ok:
         print("\npreflight: PASS — every mechanical pre-submit gate is green on this diff.")
     else:
@@ -942,6 +969,7 @@ def main(argv: list[str] | None = None) -> int:
     if args.only != "guard-untested":
         res.findings += check_issue_ref_headings(changed, root)
         res.ran.append("md018-issue-ref")
+        res.notes += research_citation_note(changed, root)
         sub = run_delegates(changed, root, changed_files_path)
         res.findings += sub.findings
         res.ran += sub.ran

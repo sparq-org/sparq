@@ -45,14 +45,14 @@ capped at the maturity of sparq's *enabling hooks*, not the (absent) governed ou
 | 2 | Cataloguing & Classification | 2.1 Data catalogues are implemented, used & interoperable | **3** | VoID + SPARQL Service-Description endpoints (#219), `sparq-introspect` effective-schema mining — a genuine, tested machine-readable catalogue surface. Still **opt-in / default-OFF** (behind the `federation-descriptors` cargo feature; `GET /.well-known/void` returns `404` in a stock build), and the `feature-matrix.yml` lane (#244, bead **sq-kzfi**) **builds + tests + clippies** `federation-descriptors` — but nightly only since the lean-CI change (no PR trigger, `ci-summary` aggregator deleted), so a regression is detected post-merge rather than breaking the merge. Re-scored 4 → 3: the level-4 "gated" condition no longer holds. |
 | 2 | Cataloguing & Classification | 2.2 Data classifications are defined & used | **3** | SHACL (100% W3C core suite) + RDFS/OWL/N3 reasoning let an operator *declare & validate* classification; sparq does not impose a sensitivity taxonomy (operator-owned). |
 | 3 | Accessibility & Usage | 3.1 Data entitlements are managed, enforced & tracked | **3** | `sparq-solid` WAC/ACP fail-closed per-session enforcement + an optional constant-time bearer-token write gate; ODRL usage-control is roadmap only. |
-| 3 | Accessibility & Usage | 3.2 Data access is tracked, with audit trails | **2** | Prometheus request metrics + WAL of mutations exist; there is no per-subject/per-query access **audit log** with identity. Operator must front-log. |
+| 3 | Accessibility & Usage | 3.2 Data access is tracked, with audit trails | **3** | Two opt-in trails per request, both off by default: `--audit-log` (fingerprints, op class, decision, status) and `--access-audit` (JSON lines with actor, action, graph IRI, decision and its basis). Prometheus metrics + WAL of mutations besides. Re-scored 2 → 3 with `sq-0bxp` and `sq-gos8`, as in `controls.md`. |
 | 4 | Protection & Privacy | 4.1 Data is secured & controls are evidenced | **4** | Deep, CI-gated security estate: `#![forbid(unsafe_code)]` ([MS-1](../memsafety/evidence.md#ms-1--confined-unsafe-surface)), Miri/fuzz, CodeQL, supply-chain attestation, DoS limits, distroless image. |
 | 4 | Protection & Privacy | 4.2 A data privacy framework is defined & operational | **2** | sparq processes no personal data of its own (operator is controller); the ZK/MPC privacy story is **remediated but NOT externally audited** (no production guarantee — external sign-off `sq-qhy4` PENDING) and excluded from any crypto-protection score. |
 | 4 | Protection & Privacy | 4.3 Sensitive data is protected (incl. encryption) | **2** | At-rest/in-transit encryption is **operator-deployment** (no built-in TLS; mmap files are plaintext). SHACL/classification gives the hook; sparq adds no crypto protection. |
 | 5 | Data Lifecycle | 5.1 The data lifecycle is planned & managed | **3** | Full SPARQL 1.1 UPDATE (INSERT/DELETE/CLEAR/DROP/CREATE/LOAD) over the whole dataset, conformance-tested; lifecycle *policy* is the operator's. |
 | 5 | Data Lifecycle | 5.2 Data quality is managed | **3** | SHACL Core/SPARQL validation (differential-fuzzed) + reasoning give the operator a real quality-rule engine; sparq runs no standing quality program. |
 | 6 | Technical Architecture | 6.1 Technical design supports the data platform | **4** | Mature engine: sorted-permutation indexes, generation-ring MVCC snapshots, WAL durability, time-travel, zero-copy dataset views, HDT/compressed ingest. |
-| 6 | Technical Architecture | 6.2 Data lineage is documented & auditable | **2** | Named-graph quad model + WAL/journal + reasoning `explain` give *partial* provenance; no first-class W3C-PROV lineage capture across ingest→index→result. |
+| 6 | Technical Architecture | 6.2 Data lineage is documented & auditable | **2** | Named-graph quad model + WAL/journal + reasoning `explain`, and the opt-in `sparq-prov` crate, which records W3C PROV-O for CONSTRUCT/DESCRIBE, SPARQL UPDATE and reasoner results. Still partial: loading a file and a server request are not captured, so no lineage runs from ingest to result. |
 
 **Key-control posture (the 14 CDMC key controls):** of the 14, the ones sparq can technically
 *own* — **classification (KC trigger via SHACL)**, **entitlements (WAC/ACP + write-token)**,
@@ -69,7 +69,7 @@ the governed outcome. **No key control is rated above its real evidence.**
 |---|---|---|
 | 1 — Governance & Accountability | ~2.7 | Engine governance strong; data-ownership/sourcing is operator-accountable. |
 | 2 — Cataloguing & Classification | ~3.0 | VoID/SD catalogue + SHACL classification hooks are real; the catalogue (2.1) is regression-tested **nightly** (`feature-matrix.yml`, #244 / bead `sq-kzfi`) but no longer merge-gated → level 3 (2.1 = 3, 2.2 = 3). |
-| 3 — Accessibility & Usage | ~2.5 | Access *control* is real (WAC/ACP, token); access *audit* and ODRL usage-control are gaps. |
+| 3 — Accessibility & Usage | ~3.0 | Access *control* is real (WAC/ACP, token) and access *audit* is an opt-in trail; ODRL usage-control is a gap. |
 | 4 — Protection & Privacy | ~2.7 | Security is **excellent (4)**; privacy/crypto-protection is **deliberately low (2)** — ZK/MPC remediated but NOT externally audited (no production guarantee), encryption is operator-deployment. |
 | 5 — Data Lifecycle | ~3.0 | Solid lifecycle *mechanism* (UPDATE/WAL/retention); lifecycle *policy* is operator-owned. |
 | 6 — Technical Architecture | ~3.0 | **Engine architecture is a strength (4)**; lineage capture is the weak axis (2). |
@@ -92,12 +92,11 @@ See `recommendations.md` (same directory) for the prioritised, evidence-linked r
 that maps each sub-4 capability to a concrete remediation and its tracking bead under epic
 `sq-toze`. Top three by leverage:
 
-1. **Lineage (6.2 → 3):** ship a W3C-PROV (or VoID-linked) capture of *which named graph / load
-   event* produced a binding, surfaced via the existing `explain` + descriptor endpoints. Lowest
+1. **Lineage (6.2 → 3):** `sparq-prov` covers derived graphs, updates and reasoner results. Add the
+   *load event*, and surface the result via the existing `explain` + descriptor endpoints. Lowest
    effort for the highest CDMC-credibility gain (lineage is a CDMC key-control theme).
-2. **Access audit trail (3.2 → 3):** add a structured, opt-in per-query access log (identity from
-   the WAC session / token, query digest, graphs touched, decision) — sparq already computes the
-   authorised graph set; emit it.
+2. **Access audit trail (3.2 = 3, done):** the structured access log exists (`--access-audit`). What
+   is left is the WebID of a `sparq-solid` session as its actor.
 3. **Classification & residency hooks (2.2/4.3):** document the operator-owned classification +
    encryption-at-rest pattern (SHACL sensitivity shapes → operator KMS/TLS termination) as a
    first-class deployment guide so the "operator-owned" 2s are *explicitly* handed off, not silently

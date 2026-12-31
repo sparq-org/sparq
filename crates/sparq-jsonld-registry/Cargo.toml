@@ -13,3 +13,5 @@ readme = "README.md"
 [dependencies]
 sparq-jsonld = { path = "../sparq-jsonld" }
 
+[dev-dependencies]
+sha2 = "0.10"

@@ -6,6 +6,9 @@ test/benchmark/doc evidence. Completion semantics: feature threads =
 implemented + tested + documented; optimization threads = wins landed or
 measured-and-rejected with recorded evidence.
 
+This page shows the state of 12 June 2026. Counts, versions and the "remaining gates" at the end
+are those of that day; releases since then are in the [changelog](../CHANGELOG.md).
+
 Workspace state at audit: `ac905b0` — 506 workspace tests / 0 failures;
 conformance **1229/1229** (1225 pass + 4 documented divergences, 0 skips,
 CI-ratcheted); wasm cargo-artifact baseline 1,573,887 B (tracked); 19 crates.

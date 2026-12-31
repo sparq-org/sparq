@@ -44,6 +44,9 @@ import subprocess
 import sys
 import tempfile
 
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from preflight import mask_rust  # noqa: E402
+
 # ---------------------------------------------------------------------------
 # Constants — the source files leg 3 audits.
 # ---------------------------------------------------------------------------
@@ -65,9 +68,8 @@ _CHUNK_RS = "crates/sparq-engine/src/chunk.rs"
 
 # Patterns that, when appearing OUTSIDE chunk.rs, must be inside a
 # `#[cfg(feature = "vectorized")]` guard.
-_CHUNK_IMPORT_PATTERN = re.compile(r'\bchunk::|DataChunk\b|SelVec\b|VecCmp\b|apply_filter_columnar\b')
-_MOD_CHUNK_PATTERN = re.compile(r'\b(?:mod|pub use)\s+chunk\b')
-_CFG_VECTORIZED = re.compile(r'#\[cfg\(feature\s*=\s*"vectorized"\)\]')
+_CHUNK_IMPORT_PATTERN = re.compile(r'\bchunk\s*::|\b(?:DataChunk|SelVec|VecCmp|apply_filter_columnar)\b')
+_MOD_CHUNK_PATTERN = re.compile(r'\b(?:mod|pub\s+use)\s+chunk\b')
 # Out-of-line module declaration, after any same-line attributes are removed.
 _MOD_DECL = re.compile(
     r'^(?:pub(?:\s*\([^)]*\))?\s+)?mod\s+((?:r#)?[A-Za-z_][A-Za-z0-9_]*)\s*;')
@@ -115,31 +117,29 @@ def check_leg1(metadata_path: str) -> int:
 
     violations: list[str] = []
 
-    # (a) + (b): check resolve nodes
-    nodes = meta.get("resolve", {}).get("nodes", [])
-    for node in nodes:
-        node_id: str = node.get("id", "")
-        features: list[str] = node.get("features", [])
-        if "sparq-engine" in node_id:
-            if "vectorized" in features:
-                violations.append(
-                    f"[leg1] VIOLATION: sparq-engine node {node_id!r} has 'vectorized' "
-                    f"in resolved features: {features}"
-                )
-        if "sparq-wasm" in node_id:
-            if "vectorized" in features:
-                violations.append(
-                    f"[leg1] VIOLATION: sparq-wasm node {node_id!r} has 'vectorized' "
-                    f"in resolved features: {features} — wasm must never enable vectorized"
-                )
-
-    # (c): package definitions — default feature list
+    # Cargo package IDs are opaque. Join the two tables by ID.
+    nodes = (meta.get("resolve") or {}).get("nodes") or []
+    by_id = {node["id"]: node for node in nodes}
     packages = meta.get("packages", [])
+    if not any(pkg.get("name") == "sparq-engine" for pkg in packages):
+        violations.append("[leg1] VIOLATION: no sparq-engine package in metadata")
     for pkg in packages:
-        name: str = pkg.get("name", "")
-        if "sparq-engine" in name:
-            pkg_features: dict = pkg.get("features", {})
-            default_features: list[str] = pkg_features.get("default", [])
+        name = pkg.get("name")
+        if name not in ("sparq-engine", "sparq-wasm"):
+            continue
+        node = by_id.get(pkg.get("id"))
+        if "id" not in pkg:
+            # Older metadata spells the name first in a space-separated ID.
+            node = next((n for n in nodes if n["id"].split(" ")[0] == name), None)
+        if node is None or not isinstance(node.get("features"), list):
+            violations.append(f"[leg1] VIOLATION: missing resolved features for {name}")
+        elif "vectorized" in node["features"]:
+            violations.append(
+                f"[leg1] VIOLATION: {name} node {node['id']!r} has 'vectorized' "
+                f"in resolved features: {node['features']}"
+            )
+        if name == "sparq-engine":
+            default_features = pkg.get("features", {}).get("default", [])
             if "vectorized" in default_features:
                 violations.append(
                     f"[leg1] VIOLATION: sparq-engine package {name!r} lists 'vectorized' "
@@ -166,7 +166,7 @@ _POISON = "vectorized code reached the default build"
 # The one line that makes a file belong to the feature.
 _MARKER = "//! Only compiled with the `vectorized` feature."
 _NAMES_FEATURE = re.compile(r'\bfeature\s*=\s*"vectorized"')
-_INNER_CFG = re.compile(r"^#!\s*(\[\s*cfg\b.*\])\s*$")
+_INNER_CFG = re.compile(r"^\s*#!\s*(\[\s*cfg\b[^\]]*\])", re.M)
 _INCLUDE = re.compile(r"\binclude!\s*[(\[{]")
 _CARGO_CHECK = ["cargo", "check", "--lib", "--target", "wasm32-unknown-unknown"]
 _FEATURE_ON = ("crates/sparq-wasm",
@@ -184,11 +184,13 @@ def vectorized_files(root: str) -> tuple[list[str], list[str]]:
     problems: list[str] = []
     for rel, lines in sources.items():
         # Only a file of the feature, or one with a gate for it, has declarations to follow.
-        if rel not in marked and not any(_NAMES_FEATURE.search(_strip_line_comment(line))
-                                         for line in lines if "vectorized" in line):
+        if rel not in marked and not any("vectorized" in line for line in lines):
             continue
-        if rel not in marked and any((m := _INNER_CFG.match(line))
-                                     and _attr_gates_vectorized("#" + m.group(1)) for line in lines):
+        code = "\n".join(_strip_line_comment(line) for line in lines)
+        if rel not in marked and not _NAMES_FEATURE.search(code):
+            continue
+        if rel not in marked and any(_attr_gates_vectorized("#" + m[1])
+                                     for m in _INNER_CFG.finditer(code)):
             problems.append(f"{rel}: gates itself on `vectorized`, but lacks the marker")
         if rel in marked:
             problems += [f"{rel}:{n}: `include!` cannot be read here; use a module"
@@ -278,7 +280,8 @@ def check_leg2(repo_root: str = ".") -> int:
                       "poison. Gated code may have lost its gate, or this is an ordinary compile "
                       "error; see the errors above.")
         rc, hits, output = _compile_bundle(tree, *_FEATURE_ON)
-        if missed := sorted(set(files) - hits):
+        missed = sorted(set(files) - hits)
+        if rc == 0 or missed:
             failed = True
             print(output)
             print("[leg2] FAIL: the poison does not work: the build with the feature ON did not "
@@ -296,34 +299,31 @@ def check_leg2(repo_root: str = ".") -> int:
 # Leg 3: cfg-audit — every vectorized registration and call site is gated
 # ---------------------------------------------------------------------------
 
-def _lines_have_cfg_guard(lines: list[str], target_lineno: int, window: int = 3) -> bool:
-    """Return True if any of the `window` lines BEFORE target_lineno (1-indexed) match
-    the `#[cfg(feature = "vectorized")]` pattern."""
-    start = max(0, target_lineno - 1 - window)
-    end = target_lineno - 1  # exclusive (line itself not checked)
-    for i in range(start, end):
-        if _CFG_VECTORIZED.search(lines[i]):
-            return True
-    return False
-
-
-def _is_inside_cfg_vectorized_block(lines: list[str], target_lineno: int) -> bool:
-    """
-    Heuristic: scan backwards from target_lineno for an OPEN `#[cfg(feature = "vectorized")]`
-    that hasn't been balanced by a closing `}`. Used for multi-line blocks in exec.rs.
-    We track brace depth: when we see the cfg attribute and depth==0 at that point, we're in.
-    """
-    # Walk backwards from the line before target
-    depth = 0
-    for i in range(target_lineno - 2, -1, -1):
-        line = lines[i]
-        depth += line.count('}') - line.count('{')
-        if _CFG_VECTORIZED.search(line) and depth <= 0:
-            return True
-        # If we went very far up or hit a module boundary, stop
-        if i < max(0, target_lineno - 200):
-            break
-    return False
+def _guarded_references(lines: list[str], pattern: re.Pattern):
+    """Yield each reference line and whether its item or an enclosing block is gated."""
+    text = "".join(lines)
+    code = mask_rust(text)
+    tokens = re.compile(r"#\s*\[[^\]]*\]|[][{};]|" + pattern.pattern)
+    brackets = 0
+    scopes = [False]
+    pending = False
+    for token in tokens.finditer(code):
+        if token[0].startswith("#"):
+            attr = text[token.start():token.end()]
+            pending |= _attr_gates_vectorized(" ".join(_strip_line_comment(s) for s in attr.splitlines()))
+        elif token[0] in ("[", "]"):
+            brackets += 1 if token[0] == "[" else -1
+        elif token[0] == "{":
+            scopes.append(pending or scopes[-1])
+            pending = False
+        elif token[0] in ("}", ";"):
+            if token[0] == ";" and brackets:
+                continue
+            if token[0] == "}" and len(scopes) > 1:
+                scopes.pop()
+            pending = False
+        else:
+            yield code.count("\n", 0, token.start()) + 1, pending or scopes[-1]
 
 
 def _exec_audit_files(repo_root: str) -> list[str]:
@@ -611,12 +611,11 @@ def check_leg3(repo_root: str = ".") -> int:
     properly gated by `#[cfg(feature = "vectorized")]`.
 
     Checks:
-    1. In lib.rs: every `mod chunk` or `pub use chunk` line has the cfg guard
-       within 3 preceding lines.
+    1. In lib.rs: every `mod chunk` or `pub use chunk` line has the cfg guard.
     2. In exec.rs, every .rs file under exec/ and each #[path] child in
        _EXEC_PATH_CHILDREN: every line referencing vectorized call sites (chunk::,
        DataChunk, SelVec, VecCmp, apply_filter_columnar) is inside a
-       #[cfg(feature="vectorized")] block, has the guard within 3 preceding lines, or
+       #[cfg(feature="vectorized")] item or block, or
        sits in a module whose every `mod` declaration (or a gated ancestor) is
        gated on `vectorized`.
     3. Tripwire: every `mod x;` declared by exec.rs (or by a scanned child) resolves
@@ -633,26 +632,19 @@ def check_leg3(repo_root: str = ".") -> int:
     try:
         with open(lib_rs_path) as fh:
             lib_lines = fh.readlines()
-    except FileNotFoundError:
-        print(f"[leg3] WARNING: {lib_rs_path!r} not found — skipping lib.rs check")
+    except OSError as exc:
+        violations.append(f"[leg3] VIOLATION: cannot read {lib_rs_path}: {exc}")
         lib_lines = []
 
-    for lineno, line in enumerate(lib_lines, start=1):
-        # Skip comment lines
-        stripped = line.lstrip()
-        if stripped.startswith("//"):
-            continue
-        if _MOD_CHUNK_PATTERN.search(line):
-            if _lines_have_cfg_guard(lib_lines, lineno, window=3):
-                findings.append(
-                    f"[leg3] OK  {_LIB_RS}:{lineno}: 'mod/use chunk' is cfg-guarded"
-                )
-            else:
-                violations.append(
-                    f"[leg3] VIOLATION: {_LIB_RS}:{lineno}: 'mod/use chunk' reference "
-                    f"lacks #[cfg(feature = \"vectorized\")] within 3 preceding lines:\n"
-                    f"       {line.rstrip()}"
-                )
+    for lineno, guarded in dict.fromkeys(_guarded_references(lib_lines, _MOD_CHUNK_PATTERN)):
+        if guarded:
+            findings.append(f"[leg3] OK  {_LIB_RS}:{lineno}: 'mod/use chunk' is cfg-guarded")
+        else:
+            violations.append(
+                f"[leg3] VIOLATION: {_LIB_RS}:{lineno}: 'mod/use chunk' reference "
+                f"lacks #[cfg(feature = \"vectorized\")] guard:\n"
+                f"       {lib_lines[lineno - 1].rstrip()}"
+            )
 
     # --- exec.rs and every child module of `exec`: vectorized call sites ---
     audited = _exec_audit_files(repo_root)
@@ -662,9 +654,8 @@ def check_leg3(repo_root: str = ".") -> int:
         try:
             with open(os.path.join(repo_root, rel)) as fh:
                 texts[rel] = fh.readlines()
-        except FileNotFoundError:
-            if rel == _EXEC_RS:
-                print(f"[leg3] WARNING: {rel!r} not found — skipping exec check")
+        except OSError as exc:
+            violations.append(f"[leg3] VIOLATION: cannot read {rel}: {exc}")
             texts[rel] = []
 
     # Tripwire: every `mod x;` that exec.rs (or a child) declares must resolve to a
@@ -715,33 +706,22 @@ def check_leg3(repo_root: str = ".") -> int:
 
     for rel in audited:
         lines = texts[rel]
-        for lineno, line in enumerate(lines, start=1):
-            stripped = line.lstrip()
-            # Skip comment lines (single-line)
-            if stripped.startswith("//"):
-                continue
-            # Skip the cfg attribute line itself
-            if _CFG_VECTORIZED.search(line):
-                continue
-            if _CHUNK_IMPORT_PATTERN.search(line):
-                # Accept if guarded by nearby preceding cfg, inside a cfg block, or the
-                # whole file is a module gated on `vectorized`.
-                if rel in gated:
-                    findings.append(
-                        f"[leg3] OK  {rel}:{lineno}: vectorized reference is in a module "
-                        f"gated at {gated[rel]}"
-                    )
-                elif (_lines_have_cfg_guard(lines, lineno, window=3) or
-                        _is_inside_cfg_vectorized_block(lines, lineno)):
-                    findings.append(
-                        f"[leg3] OK  {rel}:{lineno}: vectorized reference is cfg-guarded"
-                    )
-                else:
-                    violations.append(
-                        f"[leg3] VIOLATION: {rel}:{lineno}: vectorized reference "
-                        f"lacks #[cfg(feature = \"vectorized\")] guard:\n"
-                        f"       {line.rstrip()}"
-                    )
+        for lineno, guarded in dict.fromkeys(_guarded_references(lines, _CHUNK_IMPORT_PATTERN)):
+            if rel in gated:
+                findings.append(
+                    f"[leg3] OK  {rel}:{lineno}: vectorized reference is in a module "
+                    f"gated at {gated[rel]}"
+                )
+            elif guarded:
+                findings.append(
+                    f"[leg3] OK  {rel}:{lineno}: vectorized reference is cfg-guarded"
+                )
+            else:
+                violations.append(
+                    f"[leg3] VIOLATION: {rel}:{lineno}: vectorized reference "
+                    f"lacks #[cfg(feature = \"vectorized\")] guard:\n"
+                    f"       {lines[lineno - 1].rstrip()}"
+                )
 
     print(f"[leg3] scanned {len(audited)} exec file(s): {_EXEC_RS}, "
           f"{len(audited) - 1 - len([p for p in audited if p in _EXEC_PATH_CHILDREN])} "
@@ -786,7 +766,7 @@ def _leg3_on_tree(files: dict[str, str]) -> int:
     """Run check_leg3 on a synthetic repo tree of {repo-relative path: content}."""
     root = tempfile.mkdtemp(prefix="leg3-")
     try:
-        for rel, content in files.items():
+        for rel, content in {_LIB_RS: "", **files}.items():
             full = os.path.join(root, rel)
             os.makedirs(os.path.dirname(full), exist_ok=True)
             with open(full, "w") as fh:
@@ -949,6 +929,52 @@ def run_self_test() -> int:
     Returns 0 only if every tripwire gave the right answer.
     """
     all_passed = True
+
+    engine = {"name": "sparq-engine", "id": "engine", "features": {"default": []}}
+    wasm = {"name": "sparq-wasm", "id": "wasm"}
+    nodes = [{"id": "engine", "features": []}, {"id": "wasm", "features": []}]
+    if _leg1_on_dict({}) != 1:
+        print("FAIL: empty metadata passed")
+        all_passed = False
+    for resolved, expected in (
+        ([], 1), (nodes[:1], 1), ([{"id": "engine"}, nodes[1]], 1),
+        (nodes, 0), ([nodes[0], {"id": "wasm", "features": ["vectorized"]}], 1),
+        (nodes + [{"id": "sparq-engine-extra", "features": ["vectorized"]}], 0),
+    ):
+        meta = {"packages": [engine, wasm], "resolve": {"nodes": resolved}}
+        if _leg1_on_dict(meta) != expected:
+            print(f"FAIL: unexpected metadata verdict for {resolved}")
+            all_passed = False
+
+    gate = '#[cfg(feature = "vectorized")]\n'
+    for source, expected in (
+        ("// " + gate + _LEG3_UNGATED, 1),
+        (gate + "fn previous() {}\n" + _LEG3_UNGATED, 1),
+        (_LEG3_UNGATED.strip() + " // " + gate, 1),
+        ('#[cfg(all(test,\n feature = "vectorized"))]\n' + _LEG3_UNGATED, 0),
+        ('fn f() {} // DataChunk\n', 0),
+        (gate + 'fn f(_: [u8; 4]) { let _: DataChunk; }\n', 0),
+        ('type MyDataChunk = ();\n', 0),
+        ('use crate::chunk ::other;\n', 1),
+    ):
+        if _leg3_on_tree({_EXEC_RS: source, _LIB_RS: ""}) != expected:
+            print(f"FAIL: unexpected guard verdict for {source!r}")
+            all_passed = False
+    for present in (_LIB_RS, _EXEC_RS):
+        with tempfile.TemporaryDirectory() as root:
+            path = os.path.join(root, present)
+            os.makedirs(os.path.dirname(path))
+            with open(path, "w") as fh:
+                fh.write("// ordinary code\n")
+            if check_leg3(root) != 1:
+                print(f"FAIL: only {present} exists but the audit passed")
+                all_passed = False
+    for lib, expected in ((gate + 'mod chunk;\npub use chunk::DataChunk;\n', 1),
+                          (gate + 'mod chunk;\n' + gate + 'pub use chunk::DataChunk;\n', 0),
+                          ('pub   use chunk::DataChunk;\n', 1)):
+        if _leg3_on_tree({_EXEC_RS: "", _LIB_RS: lib}) != expected:
+            print(f"FAIL: unexpected registration verdict for {lib!r}")
+            all_passed = False
 
     # ----- Tripwire 1: Leg 1 must reject a metadata fixture with vectorized enabled -----
     bad_meta = {
