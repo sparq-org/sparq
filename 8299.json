@@ -1,0 +1,14 @@
+{
+ "pr": 8299,
+ "sha": "99ac23c9e3a61d9eb57088631e13cd7563dfafc5",
+ "title": "fix(eyereasoner-compat): take and return rules, formulas and lists as EYE does",
+ "message": "",
+ "thread": "cmsg_01SxfworQBfyevnJT75QXMSGX6rERL2sndo3byws5Axapj",
+ "joined": "2026-12-31T03:21:40.942438+00:00",
+ "hold_from": "2026-12-31T03:21:40.942438+00:00",
+ "reruns": 0,
+ "built_with": "",
+ "fixes_main": "",
+ "note": "",
+ "side_check_ok": ""
+}
