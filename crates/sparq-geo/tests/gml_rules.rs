@@ -177,6 +177,41 @@ fn an_arc_through_three_points_has_the_right_vertices() {
 }
 
 #[test]
+fn arcs_keep_their_shape_at_every_size() {
+    // A few centimetres in degrees, and a few metres in a projected system.
+    for (centre, radius, tolerance) in [
+        ([3.0, -2.0], 5e-7, 1e-14),
+        ([500_003.0, 4_649_998.0], 5.0, 1e-8),
+    ] {
+        let expected = arc(centre, radius, 20.0, 101.0);
+        let control = [20.0, 60.0, 121.0].map(|angle| arc(centre, radius, angle, 1.0)[0]);
+        let found = curve(&format!("<Arc>{}</Arc>", pos_list(&control))).unwrap();
+        assert_eq!(found.len(), expected.len());
+        for (a, b) in found.iter().zip(&expected) {
+            assert!(
+                (a.x - b.x).hypot(a.y - b.y) < tolerance,
+                "{a:?} is not {b:?}"
+            );
+        }
+    }
+    // Rounded ordinates of a straight line are on a huge circle, or on none.
+    let on_line = |t: f64| Coord::from((500_000.1 + 0.7 * t, 4_649_776.3 + 0.1 * t));
+    let found = curve(&format!(
+        "<Arc>{}</Arc>",
+        pos_list(&[0.0, 1.0, 3.0].map(on_line))
+    ))
+    .unwrap();
+    assert!(
+        found[0] == on_line(0.0) && found[found.len() - 1] == on_line(3.0),
+        "{found:?}"
+    );
+    assert!(
+        found.len() == 2 || found[1] == on_line(1.0) && found.len() == 3,
+        "{found:?}"
+    );
+}
+
+#[test]
 fn arcs_and_lines_share_the_point_where_they_meet() {
     // Three arcs, each from the end of the one before.
     let corner = |centre: [f64; 2], angle: f64| arc(centre, 2.0, angle, 1.0)[0];
