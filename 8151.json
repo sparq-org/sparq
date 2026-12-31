@@ -1,0 +1,14 @@
+{
+ "pr": 8151,
+ "sha": "00bc2f48f9a16b09e29eee1592c3f5089cb9b0d7",
+ "title": "fix(sim): return the most similar entities, with the documented scores",
+ "message": "",
+ "thread": "cmsg_01SxfworQBfyevnJT75QXMSGB137HxFwUprtqttjJHRQ6W",
+ "joined": "2026-12-31T00:29:35.389815+00:00",
+ "hold_from": "2026-12-31T00:29:35.389815+00:00",
+ "reruns": 0,
+ "built_with": "",
+ "fixes_main": "",
+ "note": "",
+ "side_check_ok": ""
+}
