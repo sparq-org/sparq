@@ -2,6 +2,7 @@
 
 import json
 import shlex
+import subprocess
 import sys
 import unittest
 from pathlib import Path
@@ -64,7 +65,7 @@ class ReleaseWorkflows(unittest.TestCase):
         )
         self.assertEqual(self.train["concurrency"], {"group": "release-train", "cancel-in-progress": False})
         self.assertEqual(self.train["permissions"], {"contents": "read"})
-        self.assertEqual(set(self.train["jobs"]), {"decide", "build", "propose", "merge"})
+        self.assertEqual(set(self.train["jobs"]), {"decide", "build", "propose", "merge", "again"})
         job = self.train["jobs"]["decide"]
         self.assertEqual(
             job["if"], "github.repository == 'sparq-org/sparq' && github.ref == 'refs/heads/main'"
@@ -85,7 +86,7 @@ class ReleaseWorkflows(unittest.TestCase):
         )
         for key in ("RELEASE_TRAIN", "RELEASE_MAINTAINER"):
             self.assertEqual(decision["env"][key], "${{ vars." + key + " }}")
-        for key in ("action", "dry_run", "base", "previous", "act", "stamp", "version"):
+        for key in ("action", "dry_run", "base", "previous", "act", "again", "stamp", "version"):
             self.assertEqual(job["outputs"][key], "${{ steps.decision.outputs." + key + " }}")
 
     def test_build_is_unprivileged_and_exports_one_patch_from_bumped_workspace(self):
@@ -163,6 +164,27 @@ class ReleaseWorkflows(unittest.TestCase):
                     cond += " && env.ORCHESTRATOR_APP_ID != ''"
                 self.assertEqual(item["if"], cond)
         self.assertEqual(proposal["steps"][2]["with"]["name"], "${{ needs.build.outputs.artifact }}")
+
+    def test_the_next_look_needs_a_live_release_and_can_only_start_workflows(self):
+        job = self.train["jobs"]["again"]
+        self.assertEqual(job["needs"], ["decide", "build", "merge", "propose"])
+        self.assertEqual(
+            " ".join(job["if"].split()),
+            "!cancelled() && needs.decide.outputs.again == 'true' && needs.decide.outputs.dry_run == 'false' "
+            "&& (needs.decide.outputs.action != 'REFRESH' || !failure())",
+        )
+        self.assertEqual(job["permissions"], {"actions": "write"})
+        (item,) = job["steps"]
+        self.assertEqual(item["env"], {"GH_TOKEN": "${{ github.token }}"})
+        script = "sleep() { :; }\ngh() { echo \"$@\"; }\n" + item["run"]
+        result = subprocess.run(
+            ["bash", "-ec", script], env={"GITHUB_REPOSITORY": "o/r"}, capture_output=True, text=True, check=True
+        )
+        call = "api -X POST repos/o/r/actions/workflows/{}/dispatches -f ref=main"
+        self.assertEqual(
+            result.stdout.splitlines(),
+            [call.format("release-train.yml") + " -f inputs[dry_run]=false", call.format("post-merge.yml")],
+        )
 
     def test_new_actions_are_pinned_and_no_train_step_can_swallow_failure(self):
         for doc in (self.train, self.publish, {"jobs": {"publish": self.release["jobs"]["publish"]}}):

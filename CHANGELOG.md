@@ -9,9 +9,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- HDT files (`sparq-hdt`): `header()` failed for the whole header as soon as one text in it
+  contained a quotation mark, a backslash or a line break; it now reads them. `save` wrote
+  the classes of the dataset and the formats of its parts as text, so that a search for
+  `void:Dataset` in the header found nothing; they are IRIs now, as hdt-cpp writes them.
+  `save` also emptied an existing file before it refused a graph that HDT can't hold; the
+  file now stays as it was.
+
 - **sparq-prov:** with a clock, `prov_from_proof` puts `prov:generatedAtTime` on each fact that a
   rule generated. Before, it stood on the rule's activity, which made that activity a
   `prov:Entity` as well, and PROV allows nothing to be both.
+
+- **sparq-fedplan:** two `StreamJoin`s that run at the same time no longer use the same
+  temporary files, so none reads or deletes rows of the other. Values with line breaks or
+  control characters come back from such a file as they were, and never make two different
+  join keys equal.
 
 ### Added
 
@@ -128,8 +140,17 @@ Only container images were published. Use 0.2.1.
 - **sparq-cli:** `dump` (feature `serialize-rdf`) takes `--frame`, `--jsonld-base` and
   `--rdf-direction`. The opt-in feature `remote-contexts` adds
   `--allow-remote-contexts HOSTS`.
+- **sparq-text:** `Collection` indexes documents under keys of the caller's choice and can
+  replace and delete them. Many collections can rank their documents with the scores of one
+  common index: they add up their `WordCounts` first, and `merge_ranked` joins their results
+  (#2948).
 - **sparq-py:** `expand`, `compact`, `flatten` and `frame`, and `context`, `frame` and
   `options` for `Graph.serialize`.
+- **JavaScript:** `packages/comunica-compat`, a package in this repository that is not published
+  yet, has the API of Comunica's `QueryEngine` on top of `@sparq-org/sparq`: queries and updates over
+  any number of RDF/JS stores, documents, SPARQL endpoints and pattern fragments at once. It runs
+  Comunica's own tests and the SPARQL tests of the W3C, with a list of the ones that fail and why
+  (#1576).
 - **sparq-wasm, @sparq-org/sparq:** `SparqStore.fromStream` loads a document from the
   chunks of a stream, `compact()` frees the space of deleted triples and unused terms,
   and `serializeFramed` writes framed JSON-LD.
@@ -170,6 +191,11 @@ Only container images were published. Use 0.2.1.
 
 ### Changed
 
+- **Indexed GeoSPARQL joins** choose between the spatial index and direct checks by
+  the size of the geometries. Up to four rows against a large layer always skipped the
+  index before. Now they use it when the checks would be expensive, for example to find
+  what lies in one detailed region. One row that covers the whole layer no longer
+  switches the index off for the other rows (#7964).
 - **sparq-engine, sparq-server, sparq-mcp:** the triples of a `CONSTRUCT` or `DESCRIBE`
   now count against the row and byte limits. `--max-results`, `--max-query-rows` and
   `--max-query-bytes` can therefore refuse a graph result that passed before.
@@ -312,6 +338,12 @@ Only container images were published. Use 0.2.1.
   such as `@e` is an error, where it used to give Turtle that could not be loaded. Error
   messages differ and still name the line. (#3709)
 
+- **sparq-reason-dl, sparq-dl-wasm:** classification of an OWL 2 DL ontology goes on from one
+  growing model instead of starting afresh for every class, and `owl2dl::Budget::default()`
+  allows ten times as many steps. Ontologies such as the OWL guide's wine ontology and DOLCE,
+  which ended in `ResourceBudget`, are classified. An ontology that is still too hard takes
+  longer to say so: pass a smaller `max_steps` (`maxSteps`) to keep the old limit. (#7172)
+
 ### Deprecated
 
 - **sparq-shacl:** `parse_scs` and `parse_scs_to_graph` (`scs::parse`,
@@ -323,6 +355,9 @@ Only container images were published. Use 0.2.1.
 - **sparq-engine:** row, byte and time limits now stop a join inside one group of equal
   keys. Before, a limit was checked only after the whole group had been expanded, so a
   short query over one very common value could use far more memory than its limit allows.
+
+- **@sparq-org/sparq:** `SparqlJsonRowsParser` reads SPARQL JSON results with spaces or line
+  breaks before the first row, as many endpoints write them. It found no rows in them. (#1576)
 
 - **sparq-engine:** a deadline or a cancelled query now also stops the loops of `FILTER`,
   `BIND`, `ORDER BY` keys, aggregates, `VALUES`, `MINUS`, `OPTIONAL` conditions, update
@@ -400,6 +435,12 @@ Only container images were published. Use 0.2.1.
   is recorded as ill-formed, and the report then never conforms (`POST /shacl/validate` answers 413, the MCP tool with an error). Long messages, paths and values in results count against a byte limit. `POST /shacl/validate` runs
   under the time, row and byte limits of a query.
 
+- **sparq-shacl:** three kinds of shapes are no longer skipped without a word: a shape whose
+  only target is `sh:targetWhere`, a shape without a type that `sh:shape` names in the data,
+  and a shape that is a class through a subclass of `rdfs:Class` or `sh:NodeShape` in the
+  shapes graph, such as `owl:Class`. Strict validation also checks named shapes that nothing
+  refers to, and refuses a blank node that is both a shape and a class.
+
 - **sparq-engine:** a deadline or a cancelled query also stops `DISTINCT`, property path and
   counting scans that read many rows and find few values. The limits also apply while a chain of
   property paths is joined through a node with very many edges.
@@ -441,6 +482,11 @@ Only container images were published. Use 0.2.1.
 
 - **sparq-lws-core (`odrl-authz`):** an attached policy that prohibits reading a document also closes its old versions and its
   trashed copy.
+- **sparq-lws-crypt:** the AWS provider asks the address in
+  `AWS_CONTAINER_CREDENTIALS_RELATIVE_URI` if a full address is set too, as AWS's own tools do. The
+  Azure provider asks again, instead of failing, while the instance metadata service is updated.
+  AWS credentials that end on a day that doesn't exist, such as 30 February, are used once and not
+  kept.
 
 - **sparq-zk-answers:** a sorted range opening that fixes or bounds the object now returns `Rejection::IndexedRangeObjectKeys`
   before compilation, because its circuit can be too large to prove reliably (#7995).
@@ -475,6 +521,10 @@ Only container images were published. Use 0.2.1.
 - **sparq-server, sparq-cli:** XML and TSV results keep the base direction of a literal
   (`its:dir` and `@en--rtl`). They dropped it.
 
+- **VoID descriptions** from `sparq-introspect`, `sparq-server` and `sparq-mcp` now say how
+  many distinct objects each property has (`void:distinctObjects`). Without that number the
+  federated planner took a pattern with a fixed object, such as `?s :status "open"`, for as
+  large as the whole property, and often started a query with the wrong pattern. (#2874)
 - **sparq-solid** keeps the full readable union as the default graph when a query
   opts in alongside other dataset clauses. `FROM NAMED` limits only `GRAPH`
   patterns. Even `GRAPH <g> { }` requires read access to `g` with the opt-in.

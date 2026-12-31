@@ -11,6 +11,11 @@ describing the security/privacy properties of zero-knowledge-proof-of-SPARQL
 systems and the signature implementations + regulatory requirements that pull on
 them. It is the companion ontology to the **ISWC 2025** ZKP-SPARQL paper.
 
+Use the public namespace IRIs below when citing or extending these terms.
+The placeholder comment in `vocab/sec-prop.yaml.ld` describes the private
+upstream copy. The [edit policy](#vendored-copy-edit-policy--and-the-known-stale-upstream-comments)
+preserves that comment for comparison with the original.
+
 | Sub-vocabulary | Namespace | Scope |
 |----------------|-----------|-------|
 | `sec-prop:` | `https://w3id.org/zkp-sparql/sec-prop#` | The eight security properties from paper §7.7 (unlinkability, source-credential disclosure, PQ forgery, PQ snooping, signature-type leakage, proof-size leakage, circuit audit, validity-period leakage). |
@@ -36,6 +41,44 @@ no vendored file — `vocab/*.yaml.ld` and `shapes/*.shapes.ttl` remain byte-for
 `0fe80ea7d858de9f02bd29df29f6e50cdada14a0`, so the verbatim-diff guarantee below is intact.
 See [`crates/sparq-secprop-vocab/ontologies/PROVENANCE.md`](../../../sparq-secprop-vocab/ontologies/PROVENANCE.md),
 which points back here.
+
+## Integrity profiles
+
+The paper's [security properties](vocab/sec-prop.yaml.ld) deliberately leave
+six base properties to the application's integrity vocabulary. Define
+tamper-evidence, authorship-binding, offline-verifiability, content-binding,
+revocation-freshness and transport-origin-auth in your own namespace as
+instances of `sec-prop:SecurityProperty`.
+
+For a named, non-regulatory profile, define
+`ex:IntegrityProfile rdfs:subClassOf sec-req:Requirement` in that vocabulary.
+Give each profile its own IRI and use [`sec-req:pulls`](vocab/sec-req.yaml.ld)
+for each required property. For example, an author-bound, fresh profile
+pulls on authorship-binding and revocation-freshness. The subclass lets
+consumers distinguish profiles from regulatory requirements.
+
+The [requirement shape](shapes/sec-req.shapes.ttl) also requires a label,
+jurisdiction, rationale, a dated obligation and a provenance source.
+Reusing `sec-req:pulls` alone does not satisfy that shape.
+
+## Post-quantum signatures
+
+The four [original implementations](vocab/sig-impl.yaml.ld) all set
+`sig-impl:postQuantum` to false. Load [`sigimpl-ext.ttl`](sigimpl-ext.ttl)
+for `sig-impl:MlDsa` (ML-DSA, FIPS 204). The extension uses `sigx:` as an
+alias for `sig-impl:`. It declares `sig-impl:MlDsa` a
+`sig-impl:SignatureImplementation` in the `sig-impl:lattice` family with
+`sig-impl:postQuantum true`.
+
+| Property | Verdict in the ML-DSA extension |
+|---|---|
+| `sec-prop:PostQuantumForgery` | `sig-impl:yes` |
+| `sec-prop:PostQuantumSnooping` | `sig-impl:no` |
+| `sec-prop:Unlinkability` | `sig-impl:no` |
+| `sec-prop:SignatureTypeLeakage` | `sig-impl:no` |
+
+[`sec-req:NistPqc`](vocab/sec-req.yaml.ld) pulls on both forgery and snooping.
+The signature entry addresses only the first of those two properties.
 
 ## Origin
 

@@ -5835,7 +5835,6 @@ dependencies = [
  "oxigraph",
  "oxrdf 0.3.3",
  "oxttl 0.2.3",
- "rand 0.8.6",
  "sha2 0.10.9",
 ]
 
@@ -6716,6 +6715,13 @@ dependencies = [
  "oxrdf 0.3.3",
  "oxttl 0.2.3",
  "sparq-jsonld",
+]
+
+[[package]]
+name = "sparq-n3js-wasm"
+version = "0.2.1"
+dependencies = [
+ "wasm-bindgen",
 ]
 
 [[package]]

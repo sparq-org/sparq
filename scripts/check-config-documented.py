@@ -185,7 +185,7 @@ def git_diff(base: str) -> tuple[list[str], list[str]]:
     ref = _normalize_base(base)
     try:
         out = subprocess.run(
-            ["git", "diff", "--name-status", f"{ref}...HEAD"],
+            ["git", "diff", "--name-status", "-z", f"{ref}...HEAD"],
             cwd=REPO_ROOT,
             capture_output=True,
             text=True,
@@ -194,7 +194,17 @@ def git_diff(base: str) -> tuple[list[str], list[str]]:
     except subprocess.CalledProcessError as e:  # pragma: no cover - CI-only
         sys.stderr.write(f"error: git diff failed: {e.stderr}\n")
         sys.exit(2)
-    return parse_status_lines(out.splitlines())
+    # With -z, a rename or copy has two path fields. Keep the destination.
+    fields = iter(out.rstrip("\0").split("\0") if out else [])
+    changed, added = [], []
+    for status in fields:
+        if status[0] in ("C", "R"):
+            next(fields)
+        path = next(fields)
+        changed.append(path)
+        if status[0] in ("A", "C"):
+            added.append(path)
+    return changed, added
 
 
 def code_knob_tokens(text: str) -> set[str]:
@@ -252,8 +262,7 @@ def scan_added_knobs(diff_lines: list[str], extractor=code_knob_tokens) -> set[s
 
 def git_added_knobs(path: str, base: str, extractor=code_knob_tokens) -> set[str]:
     """Net-added knob tokens for `path` read from git, using `extractor` for the
-    path's side (code vs docs). Conservative on error (returns empty set — never a
-    CI-only crash)."""
+    path's side (code vs docs). A failed diff cannot certify the change."""
     ref = _normalize_base(base)
     try:
         out = subprocess.run(
@@ -263,8 +272,9 @@ def git_added_knobs(path: str, base: str, extractor=code_knob_tokens) -> set[str
             text=True,
             check=True,
         ).stdout
-    except subprocess.CalledProcessError:  # pragma: no cover - CI-only
-        return set()
+    except subprocess.CalledProcessError as e:
+        sys.stderr.write(f"error: git diff failed for {path}: {e.stderr}\n")
+        sys.exit(2)
     return scan_added_knobs(out.splitlines(), extractor)
 
 
