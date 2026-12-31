@@ -60,7 +60,7 @@ for r in &exp.resolutions {
 ## ✨ Features
 
 - **Always canonical, verifiable.** `terse_to_sparql` returns `Expansion {
-  canonical_sparql, resolutions, warnings }`. `canonical_sparql` is standard SPARQL,
+  canonical_sparql, resolutions, keywords, warnings }`. `canonical_sparql` is standard SPARQL,
   is what runs, and is what the agent sees — there is no hidden rewrite path.
 - **Silent-rewrite canary** (design §6.7). Every emission is re-parsed under the
   unmodified `spargebra` parser; a non-parsing output is `TerseError::CanaryFailed`,
@@ -100,7 +100,7 @@ for r in &exp.resolutions {
   fan-out (`sq-bmpzd`). **Lever 3 (`V()`) is do-NOT-adopt on quality** — it is **not** a
   drop-in for an explicit IRI; in the A/B it (correctly) loud-failed on a punctuation-heavy
   verbatim `prefLabel`, dropping resolution-correctness below 1.0 (the envelope working as
-  specified). Resolver-coverage fix tracked in `sq-26fdp`.
+  specified). The lexical linker now checks whole labels with punctuation first.
 - The reused machinery: `crates/sparq-nlq/src/link.rs` (lexical entity linking),
   `crates/sparq-vectors/src/ann.rs` (`nearest_exact`, the staleness-guarded
   `nearest_term_exact_checked`), `crates/sparq-vectors/src/store.rs`

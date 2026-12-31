@@ -13,7 +13,7 @@ graph depends on it. Design authority:
 ```rust
 use sparq_acbench::{oracle_wac, AccessMode, Decision, GenParams, GroupMemberships, Request};
 
-// Same seed → byte-identical corpus, forever.
+// Start with a small, seeded configuration.
 let params = GenParams::smoke();
 params.validate().unwrap();
 
