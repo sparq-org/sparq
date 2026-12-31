@@ -43,6 +43,7 @@ use crate::error::{JsonLdError, JsonLdErrorCode as E};
 use crate::expand::{expand, expand_value};
 use crate::fx::FxMap;
 use crate::json::{Json, MAX_DEPTH};
+use crate::keys::{Positions, SHORT};
 use crate::loader::DocumentLoader;
 use crate::options::{JsonLdOptions, ProcessingMode};
 use std::cell::{Cell, RefCell};
@@ -923,6 +924,7 @@ fn compact_element(
             Json::Arr(a) => a.as_slice(),
             other => std::slice::from_ref(other),
         };
+        let mut maps = Maps::default();
         for item in items.iter().flat_map(preserved) {
             // 12.8.1: the item's own term selection (container/type/language aware).
             let iap = cur.ciri(key, Some(item), true, inside_reverse);
@@ -1071,14 +1073,16 @@ fn compact_element(
                     check_read(cur, &wrapper, item)?;
                     add_value(&mut result, key, wrapper, !env.options.compact_arrays);
                 } else {
-                    place_wrapper(&mut result, cur, &iap, container, item, wrapper, as_array)?;
+                    place_wrapper(&mut result, &mut maps, cur, &iap, container, item, wrapper, as_array)?;
                 }
                 continue;
             }
 
             // 12.8.7: graph objects — the four @graph container forms.
             if item_is_graph {
-                compact_graph_item(&mut result, cur, wctx, &iap, container, item, compacted_item, as_array)?;
+                compact_graph_item(
+                    &mut result, &mut maps, cur, wctx, &iap, container, item, compacted_item, as_array,
+                )?;
                 continue;
             }
 
@@ -1093,6 +1097,7 @@ fn compact_element(
                 if !container.iter().any(|c| c == "@graph") {
                     add_to_container_map(
                         &mut result,
+                        &mut maps,
                         cur,
                         &iap,
                         kind,
@@ -1126,6 +1131,7 @@ fn compact_element(
 #[allow(clippy::too_many_arguments)]
 fn compact_graph_item(
     result: &mut Json,
+    maps: &mut Maps,
     cur: &Ctx,
     wctx: &Ctx,
     iap: &str,
@@ -1148,8 +1154,7 @@ fn compact_graph_item(
             None => cur.ciri("@none", None, true, false),
         };
         let nest = nest_target(result, cur, iap)?;
-        let map_obj = get_or_create_map(nest, iap);
-        add_value(map_obj, &map_key, compacted_item, as_array);
+        maps.add(nest, iap, &map_key, compacted_item, as_array);
         return Ok(());
     }
     let plain_index = cur.active.term_definition(iap).is_some_and(|d| d.index().is_none());
@@ -1164,8 +1169,7 @@ fn compact_graph_item(
             .map(str::to_string)
             .unwrap_or_else(|| cur.ciri("@none", None, true, false));
         let nest = nest_target(result, cur, iap)?;
-        let map_obj = get_or_create_map(nest, iap);
-        add_value(map_obj, &map_key, compacted_item, as_array);
+        maps.add(nest, iap, &map_key, compacted_item, as_array);
         return Ok(());
     }
     // Expansion reads a wrapper's keys under `wctx`, the context it gives the
@@ -1212,14 +1216,16 @@ fn compact_graph_item(
         add_value(nest, iap, wrapper, as_array);
         return Ok(());
     }
-    place_wrapper(result, cur, iap, container, item, wrapper, as_array)
+    place_wrapper(result, maps, cur, iap, container, item, wrapper, as_array)
 }
 
 /// Adds the list or graph object `wrapper` (for `item`) under `iap`. A map container
 /// would read the wrapper's own keys as map keys, so there it goes under the map's
 /// `@none` key, which expansion adds nothing for.
+#[allow(clippy::too_many_arguments)]
 fn place_wrapper(
     result: &mut Json,
+    maps: &mut Maps,
     cur: &Ctx,
     iap: &str,
     container: &[String],
@@ -1240,7 +1246,7 @@ fn place_wrapper(
         add_value(nest, iap, wrapper, as_array);
     } else {
         let none = cur.ciri("@none", None, true, false);
-        add_value(get_or_create_map(nest, iap), &none, wrapper, as_array);
+        maps.add(nest, iap, &none, wrapper, as_array);
     }
     Ok(())
 }
@@ -1498,6 +1504,7 @@ fn type_ctx(
 #[allow(clippy::too_many_arguments)]
 fn add_to_container_map(
     result: &mut Json,
+    maps: &mut Maps,
     cur: &Ctx,
     iap: &str,
     kind: &str,
@@ -1660,8 +1667,7 @@ fn add_to_container_map(
     // 12.8.9.9: an absent key files under (a possibly aliased) @none.
     let map_key = map_key.unwrap_or_else(|| cur.ciri("@none", None, true, false));
     let nest = nest_target(result, cur, iap)?;
-    let map_obj = get_or_create_map(nest, iap);
-    add_value(map_obj, &map_key, compacted_item, as_array);
+    maps.add(nest, iap, &map_key, compacted_item, as_array);
     Ok(())
 }
 
@@ -1769,10 +1775,37 @@ fn value_compact(cur: &Ctx, active_property: Option<&str>, value: &Json, index_k
 // Helpers
 // ---------------------------------------------------------------------------
 
+/// The container maps that one property's values go into: by term, where their keys are.
+#[derive(Default)]
+struct Maps(FxMap<String, Positions>);
+
+impl Maps {
+    /// Adds `value` under `key` to the map that `parent` has for `term`, created when absent.
+    fn add(&mut self, parent: &mut Json, term: &str, key: &str, value: Json, as_array: bool) {
+        let Json::Obj(members) = get_or_create_map(parent, term) else { return };
+        let at = if members.len() <= SHORT {
+            members.iter().position(|(k, _)| k == key)
+        } else {
+            if !self.0.contains_key(term) {
+                self.0.insert(term.to_string(), Positions::default());
+            }
+            self.0.get_mut(term).expect("just ensured").find(members, key)
+        };
+        add_value_at(members, at, key, value, as_array);
+    }
+}
+
 /// The spec's **add value** helper: adds `value` to `obj[key]`, promoting to (or
 /// creating) an array per `as_array`, and flattening array values element-wise. It looks `key` up
 /// once, however many values there are.
 fn add_value(obj: &mut Json, key: &str, value: Json, as_array: bool) {
+    let Json::Obj(members) = obj else { return };
+    let at = members.iter().position(|(k, _)| k == key);
+    add_value_at(members, at, key, value, as_array);
+}
+
+/// [`add_value`] with `at`, the position of `key` among `members`, if it is there.
+fn add_value_at(members: &mut Vec<(String, Json)>, at: Option<usize>, key: &str, value: Json, as_array: bool) {
     fn add(slot: &mut Option<Json>, value: Json) {
         if let Json::Arr(items) = value {
             return items.into_iter().for_each(|v| add(slot, v));
@@ -1786,8 +1819,6 @@ fn add_value(obj: &mut Json, key: &str, value: Json, as_array: bool) {
             Some(existing) => Json::Arr(vec![existing, value]),
         });
     }
-    let Json::Obj(members) = obj else { return };
-    let at = members.iter().position(|(k, _)| k == key);
     let mut slot = at.map(|at| std::mem::take(&mut members[at].1));
     if as_array {
         slot = Some(match slot {

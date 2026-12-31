@@ -233,9 +233,9 @@ fn expand_document(
 
     // §5.1 top-level post-processing.
     let mut result = expanded.unwrap_or_else(|| Json::Arr(Vec::new()));
-    if let Json::Obj(members) = &result {
+    if let Json::Obj(members) = &mut result {
         if members.len() == 1 && members[0].0 == "@graph" {
-            result = members[0].1.clone();
+            result = members.swap_remove(0).1;
         }
     }
     if !matches!(result, Json::Arr(_)) {

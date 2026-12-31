@@ -65,6 +65,7 @@ use std::hash::Hash;
 use crate::context::Direction;
 use crate::error::{JsonLdError, JsonLdErrorCode};
 use crate::json::Json;
+use crate::keys::{Positions, Values, SHORT};
 use crate::options::{JsonLdOptions, ProcessingMode, RdfDirection};
 
 const RDF_TYPE: &str = "http://www.w3.org/1999/02/22-rdf-syntax-ns#type";
@@ -257,6 +258,16 @@ impl FromRdfOptions {
 struct Node {
     types: Vec<String>,
     props: Vec<(String, Vec<Json>)>,
+    /// How to find things in a long node.
+    long: Option<Box<Long>>,
+}
+
+#[derive(Default)]
+struct Long {
+    /// Where its properties are.
+    props: Positions,
+    /// By position of the property, the values of one that has [`SHORT`] or more.
+    values: FxMap<usize, Values>,
 }
 
 impl Node {
@@ -270,17 +281,25 @@ impl Node {
     /// Append `value` under `property` unless an equal value object is already
     /// there. Returns the value's index, or `None` when it was already present.
     fn push_value(&mut self, property: &str, value: Json) -> Option<usize> {
-        if let Some(pos) = self.props.iter().position(|(p, _)| p == property) {
-            let values = &mut self.props[pos].1;
-            if values.contains(&value) {
-                return None;
-            }
-            values.push(value);
-            Some(values.len() - 1)
+        let found = if self.props.len() <= SHORT {
+            self.props.iter().position(|(p, _)| p == property)
         } else {
+            self.long.get_or_insert_default().props.find(&self.props, property)
+        };
+        let Some(pos) = found else {
             self.props.push((property.to_string(), vec![value]));
-            Some(0)
-        }
+            return Some(0);
+        };
+        let values = &mut self.props[pos].1;
+        let new = if values.len() < SHORT {
+            !values.contains(&value)
+        } else {
+            self.long.get_or_insert_default().values.entry(pos).or_default().is_new(values, &value)
+        };
+        new.then(|| {
+            values.push(value);
+            values.len() - 1
+        })
     }
 }
 

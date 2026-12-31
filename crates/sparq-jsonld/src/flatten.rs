@@ -19,6 +19,7 @@
 
 use crate::error::JsonLdError;
 use crate::expand::expand;
+use crate::fx::FxMap;
 use crate::json::Json;
 use crate::loader::DocumentLoader;
 use crate::node_map::generate_node_map;
@@ -44,7 +45,7 @@ pub fn flatten(
     loader: &dyn DocumentLoader,
 ) -> Result<Json, JsonLdError> {
     let expanded = expand(input, options, loader)?;
-    Ok(flatten_node_map(crate::node_map::try_generate_node_map(&expanded)?))
+    Ok(flatten_node_map(crate::node_map::try_build(expanded)?))
 }
 
 /// Flatten and optionally compact against `context`, retaining the API's graph envelope.
@@ -59,8 +60,7 @@ pub fn flatten_with_context(
         if crate::context::iri::is_absolute_iri(url) {
             return crate::context::budget::with_budget(|| {
                 let (expanded, document_url) = crate::expand::expand_remote(url, options, loader)?;
-                let flattened =
-                    flatten_node_map(crate::node_map::try_generate_node_map(&expanded)?);
+                let flattened = flatten_node_map(crate::node_map::try_build(expanded)?);
                 let mut options = options.clone();
                 if options.base.is_none() && options.compact_to_relative {
                     options.base = Some(document_url);
@@ -92,65 +92,36 @@ pub fn flatten_expanded(expanded: &Json) -> Json {
 }
 
 fn flatten_node_map(node_map: crate::NodeMap) -> Json {
-
-    // §7.1 step 3: fold every NON-default graph into its node in the default graph, under an
-    // `@graph` member holding that graph's nodes sorted by @id (empty nodes dropped).
-    // Collect the folds first (immutable borrow), then apply.
-    let mut graph_folds: Vec<(String, Vec<Json>)> = Vec::new();
-    for name in node_map.graph_names() {
+    // §7.1 step 3: every other graph is folded into its node in the default graph, under an
+    // `@graph` member with that graph's nodes sorted by @id.
+    let mut nodes = Vec::new();
+    let mut named = FxMap::default();
+    for (name, graph) in node_map.into_graphs() {
         if name == "@default" {
-            continue;
-        }
-        let Some(graph) = node_map.graph(name) else {
-            continue;
-        };
-        let mut subjects: Vec<&str> = graph.subjects().collect();
-        subjects.sort_unstable();
-        let mut graph_nodes = Vec::new();
-        for sub in subjects {
-            if let Some(node) = graph.get(sub) {
-                if !is_id_only(node) {
-                    graph_nodes.push(node.clone());
-                }
-            }
-        }
-        graph_folds.push((name.to_string(), graph_nodes));
-    }
-
-    // Materialise the default graph's nodes, sorted by @id, then attach the folded @graph
-    // arrays to the matching default-graph node (creating a bare node if the graph name has
-    // no default-graph entry).
-    let default = node_map.graph("@default");
-    let mut default_subjects: Vec<String> = default
-        .map(|g| g.subjects().map(str::to_string).collect())
-        .unwrap_or_default();
-    // Ensure every graph name that folds into the default graph has a node there.
-    for (name, _) in &graph_folds {
-        if !default_subjects.iter().any(|s| s == name) {
-            default_subjects.push(name.clone());
+            nodes = graph;
+        } else {
+            named.insert(name, sorted_nodes(graph));
         }
     }
-    default_subjects.sort_unstable();
-
-    let mut result = Vec::new();
-    for sub in &default_subjects {
-        // Start from the default-graph node object, or a bare `{ "@id": sub }`.
-        let mut node = default
-            .and_then(|g| g.get(sub))
-            .cloned()
-            .unwrap_or_else(|| Json::Obj(vec![("@id".to_string(), Json::Str(sub.clone()))]));
-        // Attach this subject's folded named graph, if any.
-        if let Some((_, graph_nodes)) = graph_folds.iter().find(|(n, _)| n == sub) {
-            node.set("@graph", Json::Arr(graph_nodes.clone()));
+    for (id, node) in &mut nodes {
+        if let Some(graph) = named.remove(id) {
+            node.set("@graph", graph);
         }
-        // §7.1 step 4: drop nodes that carry only an @id (and no @graph fold).
-        if is_id_only(&node) {
-            continue;
-        }
-        result.push(node);
     }
+    // A graph named inside another one has no node in the default graph yet.
+    nodes.extend(named.into_iter().map(|(name, graph)| {
+        let id = ("@id".to_string(), Json::Str(name.clone()));
+        (name, Json::Obj(vec![id, ("@graph".to_string(), graph)]))
+    }));
+    sorted_nodes(nodes)
+}
 
-    Json::Arr(result)
+/// The node objects of a graph as an array sorted by `@id`, without those that have nothing else
+/// (§7.1 step 4).
+fn sorted_nodes(mut nodes: Vec<(String, Json)>) -> Json {
+    nodes.retain(|(_, node)| !is_id_only(node));
+    nodes.sort_unstable_by(|(a, _), (b, _)| a.cmp(b));
+    Json::Arr(nodes.into_iter().map(|(_, node)| node).collect())
 }
 
 /// True iff `node` is a node object whose ONLY member is `@id` (the "empty node" the

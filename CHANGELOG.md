@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- **sparq-jsonld:** expansion and flattening no longer copy the whole document, so they are faster
+  on large ones. The time for a document in which one thing holds very many others now grows with
+  its size, not with its square: many named graphs (flattening), many graphs that describe the same
+  node (framing), index, id, type and language maps with many keys (compaction), many values of one
+  property (`from_rdf`) and nodes with many properties. (#2874)
+
 ## [0.2.0] - 2026-12-30
 
 ### Added
