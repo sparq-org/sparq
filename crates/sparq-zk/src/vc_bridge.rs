@@ -888,6 +888,7 @@ mod tests {
             let sig: Signature = sk.sign(&hd);
             let sig = sig.to_bytes();
             sparq_vc::verify_ecdsa_hash_data(pk.as_bytes(), &hd, &sig).unwrap();
+            assert!(check_proof_config(&cred, &cfg, suite.token()).is_err());
             assert!(matches!(
                 verify_source_proof(&cred, &cfg, suite, pk.as_bytes(), &sig),
                 Err(VcBridgeError::VerificationFailed)
