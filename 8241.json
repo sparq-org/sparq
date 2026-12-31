@@ -1,11 +1,11 @@
 {
  "pr": 8241,
- "sha": "2849d234fd91c51581cdd713c61bddc3abab6503",
+ "sha": "3b047f0a60a89d66c54919fbca01dbba32b77adf",
  "title": "feat(engine): EXISTS by the rule of SPARQL 1.2 for VERSION \"1.2\"",
  "message": "",
  "thread": "cmsg_01SxfworQBfyevnJT75QXMSGYKgvZMFGGRm4EsQyYrRpTu",
  "joined": "2026-12-31T02:33:39.308436+00:00",
- "hold_from": "2026-12-31T04:24:08.242716+00:00",
+ "hold_from": "2026-12-31T05:56:13.723501+00:00",
  "reruns": 0,
  "built_with": "",
  "fixes_main": "",
