@@ -9,7 +9,6 @@
  "reruns": 0,
  "built_with": "",
  "fixes_main": "",
- "note": "NOT MERGED #8012: main is broken, waiting for main is not broken: version 0.2.0 needs one more fix in the site first, wait for it",
- "side_check_ok": "",
- "state": "waiting"
+ "note": "",
+ "side_check_ok": ""
 }
