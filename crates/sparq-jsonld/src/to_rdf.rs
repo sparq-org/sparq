@@ -163,7 +163,7 @@ fn convert_expanded<S: RdfSink>(
     let mut bytes = limits.max_bytes;
     // Expansion adds array wrappers around properties and an outer array.
     // Bound the resulting tree separately before the recursive walk.
-    limits::check_tree(&expanded, crate::json::MAX_DEPTH, &mut bytes)?;
+    limits::check_tree(&expanded, limits::MAX_EXPANDED_DEPTH, &mut bytes)?;
     Converter::new(options, limits, sink).nodes(expanded, &Graph::Default)
 }
 

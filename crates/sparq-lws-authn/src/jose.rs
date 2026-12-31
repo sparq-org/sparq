@@ -439,10 +439,10 @@ impl Jws {
     }
 }
 
-/// Seconds since the Unix epoch.
 /// The latest time [`Jws::claim_time`] reads: 9999-12-31T23:59:59Z.
 pub const MAX_TIME: i64 = 253_402_300_799;
 
+/// Seconds since the Unix epoch.
 pub fn now_secs() -> i64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)

@@ -54,9 +54,15 @@ The [form](../shacl-forms/SKILL.md) includes RDF 1.2 annotations, computed value
 direction and class choices. Set `validate: true` for repairs.
 
 With writes enabled, send a repair's `changes` with the same `focus`, `shapes` and optional
-`format` and `shape`. Here `call` returns the JSON parsed from the MCP text content.
+`format` and `shape`. Here `call` sends `tools/call` and parses `result.content[0].text` as JSON.
+Use the stdio command below with `--features stdio,shacl`. After `--`, pass
+`--allow-update` and the path to a Turtle file containing `<urn:a> <urn:name> "Ann" .`.
 
 ```js
+const focus = "urn:a";
+const shapes = `@prefix sh: <http://www.w3.org/ns/shacl#> .
+  <urn:S> a sh:NodeShape ; sh:targetNode <urn:a> ;
+    sh:property [ sh:path <urn:name> ; sh:in ("Anne") ] .`;
 const args = { focus, shapes };
 const before = await call("describe_form", { ...args, validate: true });
 const repair = before.groups[0]?.fields[0]?.validation?.[0]?.suggestions?.[0];
@@ -122,10 +128,10 @@ autocomplete-style discovery. The HTTP server exposes the same template layer at
 
 Every argument is optional. `class` and `constraints` are AND-combined. An `object` is an
 N-Triples term, the form in which the answer lists values, so a returned value can be the
-next constraint. `top_k` (default 10, at most 50) bounds every list. Without `predicates`
-(at most 50) the answer has the values of the `top_k` most frequent predicates. It covers the
-default graph, and a call without a filter scans all of it. A malformed IRI or term is a tool error, never an
-empty answer.
+next constraint. `top_k` (1–50, default 10) limits types, predicates and values per predicate.
+Request values for up to 50 explicit `predicates`, or omit the list for the `top_k` most
+frequent predicates. A call without a filter scans the entire default graph.
+A malformed IRI or term is a tool error, never an empty answer.
 
 With the `text` feature, call `complete` with a nonempty prefix, for example
 `{"prefix": "ali", "limit": 20}`. It searches IRIs used in default graph triples, excluding blank
@@ -229,8 +235,8 @@ takes an optional `accept` and serves either `application/n-triples` (the defaul
 `accept` is absent, so existing callers are unchanged) or `text/turtle` — the SAME
 triples from the SAME read gate, written by `oxttl`'s `TurtleSerializer` with the pod
 vocabularies (`ldp`/`acl`/`acp`/`solid`/…) registered for compaction. It is ONE media
-type, not an HTTP `Accept` list; `;`-parameters (`q=`) are ignored; anything else is a
-tool error naming what IS served, never a silent coercion. Negotiation is a pure
+type. Parameters are ignored. The aliases `ttl`, `turtle`, `nt`, `n-triples`, `ntriples`
+also work. An unknown type is a tool error naming what is served. Negotiation is a pure
 function of the `accept` string evaluated BEFORE the read gate, so it cannot become an
 existence oracle. Resource and container writes check the store's
 `AuthBudget::max_resource_iri_bytes` and `max_resource_path_depth` before parsing content
@@ -315,9 +321,8 @@ and retry.
 
 ### Grounding tools (2026-06-23 design call — `shapes` + `ask`; later `nl_query`)
 
-Complementary ways to turn a natural-language question into SPARQL. `shapes` and `ask`
-were chosen **both, opt-in** on the 2026-06-23 call; `nl_query` was added later under the
-same `nlq` feature:
+Complementary ways to turn a natural-language question into SPARQL. The default build
+includes `shapes`. Enable `nlq` for `ask` and `nl_query`.
 
 - **`shapes`** (structured, **no LLM**, default build) — give it a **class IRI** and it
   returns the predicates instances of that class actually use, each with coverage,
@@ -331,7 +336,7 @@ same `nlq` feature:
   result rows** (+ in-graph citations). It embeds a **configurable** LLM call: cost and
   quality depend on the model **you** configure — `ANTHROPIC_API_KEY`, or an
   OpenAI-compatible `SPARQ_NLQ_ENDPOINT_URL` + `SPARQ_NLQ_ENDPOINT_MODEL` (+ optional
-  `_KEY`). **No model is bundled**, nothing phones home. With the feature ON but **no**
+  `SPARQ_NLQ_ENDPOINT_KEY`). **No model is bundled**, nothing phones home. With the feature ON but **no**
   backend configured, `ask` is unadvertised and a direct call returns a clear *"not
   configured"* error — **never** a fabricated answer, never a panic. The answer is the
   query's real rows, not a free-form paragraph.
@@ -416,7 +421,7 @@ Both are **result-equivalent** — they change which plan runs, never the answer
 **zero** new dependencies, so the default dependency graph is unchanged. The point is that
 an agent's `query` / `construct` call executes the same plans the CLI and the canonical
 benchmarks measure, rather than a rewrite-dark, greedy-GOO variant of the same engine.
-Build `sparq-mcp` with `--no-default-features` for the unoptimised engine.
+Build `sparq-mcp` with `--no-default-features` to disable both planner features.
 
 This is a **per-surface** decision, not a blanket one: `sparq-wasm` deliberately keeps both
 off, because that surface has a bundle-size floor the native ones do not.
@@ -446,11 +451,10 @@ The `stdio` feature ships a server that an MCP client can launch as a subprocess
 For form edits, use `--features stdio,shacl` and pass `--allow-update` after `--`.
 
 ```bash
-cargo run -p sparq-mcp --features stdio -- [--allow-update] [--format FMT] \
-    [--query-timeout SECS] [--max-rows N] [DATA_FILE]
+cargo run -p sparq-mcp --features stdio -- --query-timeout 30 --max-rows 1000000
 ```
 
-- `DATA_FILE` is loaded into the served graph (omit it for an empty graph); the format is
+- A final `DATA_FILE` argument is loaded into the served graph (omit it for an empty graph); the format is
   taken from `--format`, else inferred from the extension (`.nt` → ntriples, `.nq` →
   nquads, `.trig` → trig, anything else turtle). N-Quads/TriG keep their named graphs.
 - `--allow-update` is the write switch — **without it the process is read-only** and

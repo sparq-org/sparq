@@ -6,12 +6,16 @@
 > answers the six design questions the directive poses, and decomposes the program into
 > file-disjoint child beads the fleet can implement in parallel.
 
-**Status:** DESIGN / decomposition. **Epic:** `sq-i6du2` (issue #1613).
-**Maintainer directive (verbatim, from #1613):** *"could you make one of the papers a
-benchmark for access controlled queries (which can benchmark WAC, ACP and ODRL by having
-benchmarks for each) on datasets that effectively represent different use cases (e.g.
-personal data storage, commercial project management like graph metrix, financial
-services usage, other ...) and an evaluation of sparq against that benchmark."*
+**Status:** built, except for the paper (B10). The generators and the oracle are
+[`crates/sparq-acbench`](../crates/sparq-acbench/README.md), the runner and the comparison with ODRE
+are in [`bench/ac`](../bench/ac/README.md), and [`bench/ac/RESULTS.md`](../bench/ac/RESULTS.md) has
+the provisional results. **Epic:** `sq-i6du2` (issue 1613).
+
+**Maintainer directive (verbatim, from the issue):** *"could you make one of the papers a benchmark
+for access controlled queries (which can benchmark WAC, ACP and ODRL by having benchmarks for each)
+on datasets that effectively represent different use cases (e.g. personal data storage, commercial
+project management like graph metrix, financial services usage, other ...) and an evaluation of
+sparq against that benchmark."*
 
 ---
 
@@ -194,12 +198,12 @@ same" in all three would be dishonest. Design:
   `scope ∈ {resource, subtree}`, `condition ∈ {none, until(t), purpose(p), count(n)}`.
 - Three **compilers** lower each intent to concrete policy triples where the model can
   express it: WAC (`acl:Authorization`; `acl:default` placement for subtree),
-  ACP (`acp:Policy` + matchers; `acp:memberAccessControl` for subtree; `acp:deny` for
+  ACP (`acp:Policy` + matchers; `acp:memberAccessControl` for subtree; `acp:noneOf` for
   all-except), ODRL (Permission/Prohibition, `odrl:PartyCollection` for groups,
   constraints for conditions).
 - **Documented, deliberate asymmetries** (each an expected finding, not a bug):
-  WAC has **no deny** ⇒ `all-except` compiles to enumerated allows (policy-size blowup
-  measured) — and where enumeration would be unbounded, the intent is UNSUPPORTED in WAC;
+  WAC has **no deny** ⇒ `all-except` would need an enumeration of everybody else, which
+  is unbounded here, so the intent is UNSUPPORTED in WAC;
   ACP has **no group matcher** (`acp:agent`/`acp:client`/`acp:issuer`/`acp:vc` only) ⇒
   `group(g)` expands to per-member matchers (blowup measured) while WAC uses
   `acl:agentGroup` natively; WAC `acl:origin` only approximates ACP's

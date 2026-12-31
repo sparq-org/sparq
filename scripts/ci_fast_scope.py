@@ -170,6 +170,7 @@ _FULL_TIER: list[tuple[str, str]] = [
     # the blob planes and their key grammar, the e1 envelope's key providers, the wasm
     # surface and the room relay. Every one of them is auth, crypto, storage or network.
     ("crates/sparq-lws-*/**", "the Linked Web Storage estate: authn, blob storage, keys"),
+    ("crates/sparq-attest/**", "the attestation verifiers that key release and TEE proofs rely on"),
     ("crates/sparq-e2ee-ng/**", "the opt-in end-to-end-encryption profile's primitives"),
     ("crates/sparq-e2ee-ng-broker/**", "the encrypted-block broker: its network protocol and store"),
     ("crates/sparq-e2ee-sync/**", "the encrypted sync client: keys, stored bytes and its broker link"),
@@ -192,6 +193,7 @@ _FULL_TIER: list[tuple[str, str]] = [
     ("crates/sparq-canon/**", "RDF canonicalisation — every commitment is taken over its output"),
     ("crates/sparq-query-protocol/**", "the query/proof wire protocol"),
     ("crates/sparq-mpc/**", "the multi-party computation protocols"),
+    ("crates/sparq-mpc-wasm/**", "the multi-party computation protocols as a browser module"),
     # -- what decodes bytes nobody in this repo wrote --------------------------
     ("crates/sparq-fedclient-wasm/**", "the workbench parser for endpoint descriptors"),
     ("crates/sparq-prov-wasm/**", "the workbench reader of stored RDF for lineage"),

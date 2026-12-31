@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import importlib.util
 import json
+import re
 import shutil
 import subprocess
 import sys
@@ -242,6 +243,10 @@ class TestDetachedSuppliers(unittest.TestCase):
             ("smallstr", "vendor/smallstr-upstream", "crates.io"),
             ("unrelated", "zk/sparql-evaluator/model", None),
             ("sparq-proved-evaluator-model", "elsewhere/model", None),
+            ("sparq-gui", "gui/src-tauri", "Jesse Wright"),
+            ("sparq_gui_lib", "gui/src-tauri", "Jesse Wright"),
+            ("sparq-gui", "elsewhere/src-tauri", None),
+            ("unrelated", "gui/src-tauri", None),
             # The detached proof-methods workspace: members and binary targets.
             ("sparq-verifiable-aggregate", "proof-methods/aggregate", "Jesse Wright"),
             ("sparq_verifiable_aggregate", "proof-methods/aggregate", "Jesse Wright"),
@@ -260,6 +265,9 @@ class TestDetachedSuppliers(unittest.TestCase):
             ("sparq-zk-answers", "proof-methods/tee", None),
             ("sparq-vcq-tee-holder", "proof-methods/answers", None),
             ("sparq-vcq-tee", "proof-methods/other", None),
+            ("sparq-vcq-tee-vbs", "proof-methods/tee/vbs/host", "Jesse Wright"),
+            ("sparq_vcq_tee_vbs_request", "proof-methods/tee/vbs/request", "Jesse Wright"),
+            ("sparq-vcq-tee-vbs", "proof-methods/tee", None),
             ("sparq-vcq-other", "proof-methods/tee", None),
         ]
         raw = {"components": [{"name": name, "bom-ref": f"path+file:///build/{path}#0.1.0"}
@@ -275,6 +283,28 @@ class TestDetachedSuppliers(unittest.TestCase):
             ["jq", "-f", str(REPO_ROOT / "scripts/sbom-normalize.jq")], input=output,
         )
         self.assertEqual(output, twice)
+
+    def test_every_package_of_the_detached_workspaces_has_a_supplier(self):
+        """A new package there fails here, not in the supply-chain run after the merge."""
+        if not shutil.which("jq"):
+            self.skipTest("jq not available")
+        workspaces = [REPO_ROOT / "proof-methods", REPO_ROOT / "zk/sparql-evaluator"]
+        directories = []
+        for root in workspaces:
+            members = tomllib.loads((root / "Cargo.toml").read_text())["workspace"]["members"]
+            directories += [root / member for member in members]
+        directories += [m.parent for m in REPO_ROOT.glob("zk/sparql-evaluator/methods/guest*/Cargo.toml")]
+        raw = {"components": [
+            {"name": tomllib.loads((d / "Cargo.toml").read_text())["package"]["name"],
+             "bom-ref": f"path+file:///build/{d.relative_to(REPO_ROOT)}#0.1.0"}
+            for d in directories]}
+        normalized = json.loads(subprocess.check_output(
+            ["jq", "-f", str(REPO_ROOT / "scripts/sbom-normalize.jq")],
+            input=json.dumps(raw).encode(),
+        ))
+        self.assertGreater(len(directories), 10)
+        self.assertEqual(
+            [c["name"] for c in normalized["components"] if "supplier" not in c], [])
 
     @staticmethod
     def _git_suppliers(urls):
@@ -312,6 +342,29 @@ class TestDetachedSuppliers(unittest.TestCase):
         for url, supplier in zip(allowed, self._git_suppliers(allowed)):
             self.assertIsNotNone(supplier, f"no supplier for {url}")
             self.assertEqual(supplier["url"], [url])
+
+
+class TestEveryReleasedBinaryHasAnSbom(unittest.TestCase):
+    """The archives of a release hold the binaries that build-matrix.yml builds. The generator
+    needs an SBOM for each, resolved with the same features."""
+
+    FEATURES = r"(?:.*?--features[= ](?P<features>[\w,-]+))?"
+
+    def test_same_binaries_and_features_as_the_release_build(self):
+        workflow = (REPO_ROOT / ".github/workflows/build-matrix.yml").read_text()
+        built = {
+            m["crate"]: m["features"]
+            for m in re.finditer(rf"cargo auditable build .*?-p (?P<crate>[\w-]+){self.FEATURES}", workflow)
+        }
+        script = (REPO_ROOT / "scripts/gen-sbom-vex.sh").read_text().replace("\\\n", " ")
+        [collected] = re.findall(r"^for crate in (.*); do$", script, re.M)
+        listed = dict.fromkeys(collected.split())
+        for m in re.finditer(
+                rf"^retry_cargo_cyclonedx --manifest-path crates/(?P<crate>[\w-]+)/Cargo.toml{self.FEATURES}",
+                script, re.M):
+            listed[m["crate"]] = m["features"]
+        self.assertGreater(len(built), 1, "no build command found")
+        self.assertEqual(listed, built)
 
 
 if __name__ == "__main__":
