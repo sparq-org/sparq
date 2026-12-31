@@ -417,7 +417,8 @@ shadow the required `ci-fast` check.
 
 On a pull request only `ci-fast`, `docs-quality` and `site-preview` run, plus `bench` when the
 pull request carries the `bench` label, `zk-toolchain`'s forge
-suite for a change to the ZK verifier or circuits, `zk-exact-evaluator`'s harness guards and
+suite for a change to the ZK verifier or circuits (at most three at once, the others wait),
+`zk-exact-evaluator`'s harness guards and
 receipt verifier tests, `js`'s ZK package tests for a change to those packages, and
 `proof-methods` for a change to its own workspace. `docs-quality` is one job. The gates over
 the tree run in it on every change; the markdown tools, the suites of the CI scripts and

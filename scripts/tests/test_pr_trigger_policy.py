@@ -19,7 +19,8 @@ this file is the policy that stops that queue growing back unnoticed:
     of a merge cannot hold the runners the next pull request needs. OUTSIDE_THE_LANES is
     the complete list of exceptions. ci-main's short jobs take turns the same way, in
     groups of their own. The daily checks have DAILY_LANES to themselves.
-  * No job of a pull request may wait in a concurrency group that anything else uses.
+  * No job of a pull request may wait in a concurrency group that anything else uses, except
+    that the long suites in PULL_REQUEST_LANES wait for the same job of other pull requests.
 
 Run: python3 scripts/tests/test_pr_trigger_policy.py
 """
@@ -159,6 +160,10 @@ CI_MAIN_SHORT_COUNT = 2
 CI_MAIN_SHORT = "ci-main-short-"
 CI_MAIN_SHORTS = frozenset(
     f"{CI_MAIN_SHORT}{number}" for number in range(1, CI_MAIN_SHORT_COUNT + 1))
+
+# A long suite that no merge waits for, as `<file>:<job>`: on pull requests its runs take turns,
+# so that together they hold this many runners and `ci-fast` has the rest.
+PULL_REQUEST_LANES = {"zk-toolchain.yml:forge-suite": 3}
 
 # What runs after a merge without waiting for a lane, as `<file>:<job>`, and why. A new job
 # in one of these files is not covered by its neighbours' entries.
@@ -516,7 +521,22 @@ def lane_group(name: str, lane: str, job_id: str, matrix: bool) -> str:
            else f"format('{{0}}-{job_id}', github.run_id)")
     on_main = ("github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main'"
                if name in TABLE else "github.event_name == 'push'")
-    return f"${{{{ {on_main} && {lane} || {own} }}}}"
+    turns = pull_request_turns(name, PULL_REQUEST_LANES.get(f"{name}:{job_id}", 0))
+    return f"${{{{ {on_main} && {lane} || {turns}{own} }}}}"
+
+
+def pull_request_turns(name: str, lanes: int) -> str:
+    """The part of a group that spreads the runs of pull requests over `lanes` groups.
+
+    Expressions have no arithmetic, so the last digit of the run number picks the group: one
+    condition for each group but the last."""
+    if not lanes:
+        return ""
+    picks = [" || ".join(f"endsWith(github.run_number, '{digit}')"
+                         for digit in range(lane, 10, lanes)) for lane in range(lanes - 1)]
+    places = "-".join(f"{{{place}}}" for place in range(lanes - 1))
+    return (f"github.event_name == 'pull_request' && format('{Path(name).stem}-pull-requests-"
+            f"{places}', {', '.join(picks)}) || ")
 
 
 def lanes_open_to(name: str) -> tuple[str, frozenset[str]]:
@@ -691,6 +711,21 @@ class RunnerLanes(unittest.TestCase):
                     inputs = triggers(self.docs[name])["workflow_dispatch"]["inputs"]
                     self.assertTrue({f"inputs.{field}" for field in inputs} & set(terms))
 
+    def test_the_runs_of_pull_requests_take_turns(self):
+        def group(number: int) -> str:
+            """Evaluate the part of the expression that pull requests use."""
+            text = pull_request_turns("suite.yml", lanes).split(" && ", 1)[1].removesuffix(" || ")
+            text = re.sub(r"endsWith\(github\.run_number, '(\d)'\)",
+                          lambda digit: str(str(number).endswith(digit[1])), text)
+            return eval(text.replace("||", "or"), {"format": lambda form, *a: form.format(*a)})
+
+        for lanes in {2, 3, *PULL_REQUEST_LANES.values()}:
+            groups = [group(number) for number in range(100, 120)]
+            self.assertEqual(len(set(groups)), lanes)
+            # Runs that start together wait in different groups.
+            self.assertEqual({len(set(groups[i:i + 2])) for i in range(9)}, {2})
+        self.assertEqual(pull_request_turns("suite.yml", 0), "")
+
     def test_each_way_to_break_a_lane_is_reported(self):
         def store(docs):
             return docs["windows-store.yml"]["jobs"]["store-tests"]
@@ -735,6 +770,10 @@ class RunnerLanes(unittest.TestCase):
              lambda docs: regroup(store(docs), r"format\(.*\)", "github.job")),
             ("tauri-build: the group is",
              lambda docs: regroup(rows(docs), r"strategy\.job-index", "github.ref")),
+            # The runs of pull requests would not take turns.
+            ("forge-suite: the group is", lambda docs: regroup(
+                docs["zk-toolchain.yml"]["jobs"]["forge-suite"],
+                r"github\.event_name == 'pull_request' && format\(.*?'7'\)\) \|\| ", "")),
             ("waits for its own jobs", lambda docs: docs["gui.yml"].update(concurrency=a_lane)),
             ("no workflow-level group", lambda docs: docs["gui.yml"].pop("concurrency")),
             ("slsa-builder-pin-review.yml", lambda docs: docs["slsa-builder-pin-review.yml"].update({"on": {"push": None}})),

@@ -29,9 +29,10 @@
 # real proving is slow):
 #   • workflow_dispatch — on demand, and on main after merges that touch its inputs or any
 #     crate it builds, once a day at most (ci/post-merge.toml).
-#   • pull_request RESTRICTED by a path filter to ZK-touching paths (crates/sparq-zk*/**,
-#     zk/compose/**, this workflow) — so a ZK change DOES get the forge suite run before it
-#     merges, while a non-ZK PR never triggers this workflow at all.
+#   • pull_request RESTRICTED by a path filter to what the forge suite reads (sparq-zk,
+#     sparq-zk-compose, sparq-merkle-suite, their circuits, this workflow) — so a change of
+#     the verifier DOES get the forge suite run before it merges, while any other PR never
+#     triggers this workflow at all. All pull requests together hold three runners at most.
 #
 # TOOLCHAIN PINNING (supply-chain): the Noir/Barretenberg toolchain is version-managed
 # by `noirup` / `bbup` (there is no published GitHub Action for it). The bootstrappers
@@ -63,7 +64,9 @@ on:
   # no post-merge revert un-publishes a soundness claim. `forge-suite` is the only job that
   # runs here (see its `if:` and the two query jobs' `if:`), and the paths below are narrowed
   # to the verifier crates and the in-tree Noir trees. ci/post-merge.toml keeps the FULL input
-  # set, so every input this filter drops is still covered on main. There is no `merge_group`
+  # set, so every input this filter drops is still covered on main. sparq-zk-acir and
+  # sparq-zk-query* are not here: only the query jobs build them, and those never run on a
+  # pull request. There is no `merge_group`
   # leg; the `detect zk changes` step in `forge-suite` still has the branch for one.
   pull_request:
     # + ready_for_review so the un-draft moment re-runs this lane.
@@ -72,9 +75,6 @@ on:
       - "crates/sparq-merkle-suite/**"
       - "crates/sparq-zk/**"
       - "crates/sparq-zk-compose/**"
-      - "crates/sparq-zk-acir/**"
-      - "crates/sparq-zk-query/**"
-      - "crates/sparq-zk-query-wasm/**"
       # sq-5reoy: zk/compose is the only in-tree Noir tree that PROVES anything; the
       # zk/ieee754 and zk/xpath trees moved to their face repos (#1599). zk/noir-query holds
       # the credential suite library and ABI fixtures, zk/dual-leaf-v2 the constants library.
@@ -294,8 +294,16 @@ jobs:
     if: github.event_name != 'pull_request' || github.event.pull_request.draft != true
     name: zk forge + anchor suite (nargo/bb)
     runs-on: ubuntu-latest
+    # On pull requests it takes most of an hour and holds back no merge, so runs take turns in
+    # three groups, by the last digit of the run number. Seven at once left the required
+    # check waiting for a runner.
     concurrency:
-      group: ${{ github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && 'post-merge-lane-3' || format('{0}-forge-suite', github.run_id) }}
+      group: >-
+        ${{ github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && 'post-merge-lane-3'
+        || github.event_name == 'pull_request' && format('zk-toolchain-pull-requests-{0}-{1}',
+        endsWith(github.run_number, '0') || endsWith(github.run_number, '3') || endsWith(github.run_number, '6') || endsWith(github.run_number, '9'),
+        endsWith(github.run_number, '1') || endsWith(github.run_number, '4') || endsWith(github.run_number, '7'))
+        || format('{0}-forge-suite', github.run_id) }}
       queue: max
     # The estate proof sweep retains its independent timeout.
     timeout-minutes: 360
