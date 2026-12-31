@@ -91,8 +91,8 @@ jobs:
     # has the largest generated mutant set in the workspace and a high per-mutant test cost, and
     # the single 360min job it used to be never finished, which is why it is still unseeded. See
     # the sparq-engine SUB-SHARDS include block for the sizing rationale.
-    # #5892, #2625: sparq-mpc (--shard k/10), sparq-reason (--shard k/20) and sparq-shacl
-    # (--shard k/8) are sub-sharded for the same reason.
+    # #5892, #2625: sparq-mpc (--shard k/10), sparq-reason (--shard k/20), sparq-shacl
+    # (--shard k/8) and sparq-server (--shard k/16) are sub-sharded for the same reason.
     timeout-minutes: ${{ fromJSON(matrix.timeout_minutes || '120') }}
     continue-on-error: true # advisory while the baseline seeds; remove when promoted to gating
     strategy:
@@ -125,8 +125,8 @@ jobs:
           - sparq-core
           # sparq-engine is NOT listed here — it is sub-sharded into 24 include entries below
           # (--shard 0/24 … 23/24). sq-has2g
-          # sparq-reason (20), sparq-mpc (10) and sparq-shacl (8) are NOT listed here either, for the
-          # same reason. #5892 #2625
+          # sparq-reason (20), sparq-server (16), sparq-mpc (10) and sparq-shacl (8) are NOT listed
+          # here either, for the same reason. #5892 #2625
           - sparq-geo
           - sparq-text
           - sparq-hdt
@@ -135,7 +135,6 @@ jobs:
           - sparq-solid
           - sparq-nlq
           - sparq-serve
-          - sparq-server
           - sparq-zk
           - sparq-zk-compose
           - sparq-vectors
@@ -178,6 +177,8 @@ jobs:
             features: fuzzy,highlight,rank
           - crate: sparq-hdt
             features: write,load-filter
+          - crate: sparq-rsp
+            features: session_windows,window-origin,window-aggregate
           # Its suite builds sparq-engine, so a mutant is built incrementally (see sparq-reason),
           # and the features double the number of mutants that are worth a test run.
           - crate: sparq-serve
@@ -208,8 +209,6 @@ jobs:
           # sq-qcnn.28: HEAVY-CRATE TIMEOUT OVERRIDES.
           # Run 28776460517 (2026-07-06): sparq-engine, sparq-solid, sparq-zk-compose,
           # sparq-vectors all cancelled at the old 120min ceiling. Raise to 360min.
-          # sparq-server was killed by runner shutdown at 108min; 360min gives it enough
-          # headroom and eliminates the race with the job-level timeout.
           # sq-has2g: sparq-engine no longer has an entry HERE — raising it to
           # 360min was not enough (it still never finished), so it moved to the SUB-SHARDS
           # block below, where each of its shards carries the 360min override.
@@ -240,20 +239,94 @@ jobs:
           # UNMUTATED baseline first and aborts the whole sweep if it fails — a feature set
           # nobody has ever executed could cost the crate its run.
           # DELIBERATELY OUT, each with a reason. The ceiling therefore still carries
-          # trivially-surviving mutants from these, and must be re-tightened as they are added:
-          #   • shacl / backup / n3-patch — their legs are newer than this set. Add them once
-          #     the legs have a record of passing: this lane cannot risk the baseline run.
+          # trivially-surviving mutants from these:
           #   • http2 / http3 — transport plumbing (TLS / a second UDP listener) with few
           #     mutable lines, whose socket + TLS test cost every mutant would then pay.
           #   • zlib-ng — a flate2 backend swap; no leg, and no sparq-server code of its own.
           #   • test-seams — a TEST seam, not product surface.
-          # COST, stated plainly: a feature-ON sweep compiles and runs strictly more per mutant
-          # than today's feature-OFF one, and this crate has no seedable run on record (the last
-          # one noted above was killed by runner shutdown). No timing is guessed here — RE-TUNE
-          # this entry from the first run that completes (raise timeout_minutes, or move it to the
-          # SUB-SHARDS idiom below), using that run's own timings as the evidence of record.
+          # #2625: SUB-SHARDS. The single job never finished, and each mutant builds all test
+          # binaries of the crate. The sizing rule is the one described for sparq-engine below; 16 is
+          # likewise an initial value to RE-TUNE.
+          # SEEDING: pass all 16 shard artifacts to ONE `scripts/mutants-gate.py --seed`.
           - crate: sparq-server
-            features: audit-log,access-audit,change-stream,federation-descriptors,solid-authz,odrl-authz,solid-authz-trust,templates,tpf,brtpf,query-registry,facets,complete,service,time-travel,geo,terse,response-compression
+            shard: "0/16"
+            features: audit-log,access-audit,change-stream,federation-descriptors,solid-authz,odrl-authz,solid-authz-trust,templates,tpf,brtpf,query-registry,facets-numeric,complete-rank,service,time-travel,geo,terse,response-compression,n3-patch,shacl,backup
+            incremental: "1"
+            timeout_minutes: 360
+          - crate: sparq-server
+            shard: "1/16"
+            features: audit-log,access-audit,change-stream,federation-descriptors,solid-authz,odrl-authz,solid-authz-trust,templates,tpf,brtpf,query-registry,facets-numeric,complete-rank,service,time-travel,geo,terse,response-compression,n3-patch,shacl,backup
+            incremental: "1"
+            timeout_minutes: 360
+          - crate: sparq-server
+            shard: "2/16"
+            features: audit-log,access-audit,change-stream,federation-descriptors,solid-authz,odrl-authz,solid-authz-trust,templates,tpf,brtpf,query-registry,facets-numeric,complete-rank,service,time-travel,geo,terse,response-compression,n3-patch,shacl,backup
+            incremental: "1"
+            timeout_minutes: 360
+          - crate: sparq-server
+            shard: "3/16"
+            features: audit-log,access-audit,change-stream,federation-descriptors,solid-authz,odrl-authz,solid-authz-trust,templates,tpf,brtpf,query-registry,facets-numeric,complete-rank,service,time-travel,geo,terse,response-compression,n3-patch,shacl,backup
+            incremental: "1"
+            timeout_minutes: 360
+          - crate: sparq-server
+            shard: "4/16"
+            features: audit-log,access-audit,change-stream,federation-descriptors,solid-authz,odrl-authz,solid-authz-trust,templates,tpf,brtpf,query-registry,facets-numeric,complete-rank,service,time-travel,geo,terse,response-compression,n3-patch,shacl,backup
+            incremental: "1"
+            timeout_minutes: 360
+          - crate: sparq-server
+            shard: "5/16"
+            features: audit-log,access-audit,change-stream,federation-descriptors,solid-authz,odrl-authz,solid-authz-trust,templates,tpf,brtpf,query-registry,facets-numeric,complete-rank,service,time-travel,geo,terse,response-compression,n3-patch,shacl,backup
+            incremental: "1"
+            timeout_minutes: 360
+          - crate: sparq-server
+            shard: "6/16"
+            features: audit-log,access-audit,change-stream,federation-descriptors,solid-authz,odrl-authz,solid-authz-trust,templates,tpf,brtpf,query-registry,facets-numeric,complete-rank,service,time-travel,geo,terse,response-compression,n3-patch,shacl,backup
+            incremental: "1"
+            timeout_minutes: 360
+          - crate: sparq-server
+            shard: "7/16"
+            features: audit-log,access-audit,change-stream,federation-descriptors,solid-authz,odrl-authz,solid-authz-trust,templates,tpf,brtpf,query-registry,facets-numeric,complete-rank,service,time-travel,geo,terse,response-compression,n3-patch,shacl,backup
+            incremental: "1"
+            timeout_minutes: 360
+          - crate: sparq-server
+            shard: "8/16"
+            features: audit-log,access-audit,change-stream,federation-descriptors,solid-authz,odrl-authz,solid-authz-trust,templates,tpf,brtpf,query-registry,facets-numeric,complete-rank,service,time-travel,geo,terse,response-compression,n3-patch,shacl,backup
+            incremental: "1"
+            timeout_minutes: 360
+          - crate: sparq-server
+            shard: "9/16"
+            features: audit-log,access-audit,change-stream,federation-descriptors,solid-authz,odrl-authz,solid-authz-trust,templates,tpf,brtpf,query-registry,facets-numeric,complete-rank,service,time-travel,geo,terse,response-compression,n3-patch,shacl,backup
+            incremental: "1"
+            timeout_minutes: 360
+          - crate: sparq-server
+            shard: "10/16"
+            features: audit-log,access-audit,change-stream,federation-descriptors,solid-authz,odrl-authz,solid-authz-trust,templates,tpf,brtpf,query-registry,facets-numeric,complete-rank,service,time-travel,geo,terse,response-compression,n3-patch,shacl,backup
+            incremental: "1"
+            timeout_minutes: 360
+          - crate: sparq-server
+            shard: "11/16"
+            features: audit-log,access-audit,change-stream,federation-descriptors,solid-authz,odrl-authz,solid-authz-trust,templates,tpf,brtpf,query-registry,facets-numeric,complete-rank,service,time-travel,geo,terse,response-compression,n3-patch,shacl,backup
+            incremental: "1"
+            timeout_minutes: 360
+          - crate: sparq-server
+            shard: "12/16"
+            features: audit-log,access-audit,change-stream,federation-descriptors,solid-authz,odrl-authz,solid-authz-trust,templates,tpf,brtpf,query-registry,facets-numeric,complete-rank,service,time-travel,geo,terse,response-compression,n3-patch,shacl,backup
+            incremental: "1"
+            timeout_minutes: 360
+          - crate: sparq-server
+            shard: "13/16"
+            features: audit-log,access-audit,change-stream,federation-descriptors,solid-authz,odrl-authz,solid-authz-trust,templates,tpf,brtpf,query-registry,facets-numeric,complete-rank,service,time-travel,geo,terse,response-compression,n3-patch,shacl,backup
+            incremental: "1"
+            timeout_minutes: 360
+          - crate: sparq-server
+            shard: "14/16"
+            features: audit-log,access-audit,change-stream,federation-descriptors,solid-authz,odrl-authz,solid-authz-trust,templates,tpf,brtpf,query-registry,facets-numeric,complete-rank,service,time-travel,geo,terse,response-compression,n3-patch,shacl,backup
+            incremental: "1"
+            timeout_minutes: 360
+          - crate: sparq-server
+            shard: "15/16"
+            features: audit-log,access-audit,change-stream,federation-descriptors,solid-authz,odrl-authz,solid-authz-trust,templates,tpf,brtpf,query-registry,facets-numeric,complete-rank,service,time-travel,geo,terse,response-compression,n3-patch,shacl,backup
+            incremental: "1"
             timeout_minutes: 360
           # #5892: sparq-mpc SUB-SHARDS. The single job never produced an artifact: one sweep was
           # cancelled at the 360min cap, and others lost their runner part-way. The split and the
