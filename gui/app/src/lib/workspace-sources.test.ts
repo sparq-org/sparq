@@ -10,7 +10,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 
-import { upsertSource } from "./workspace-sources.js";
+import { appendRulesDocs, upsertSource } from "./workspace-sources.js";
 import type { WorkspaceSourceMeta } from "@sparq/client";
 
 function url(u: string, at: number, bytes = 10): WorkspaceSourceMeta {
@@ -83,4 +83,12 @@ test("upsertSource: a file read again replaces its entry, whatever it is called 
   const after = upsertSource(before, file("renamed.ttl", "1", 9));
   assert.deepEqual(after, [file("renamed.ttl", "1", 9), before[1]]);
   assert.equal(upsertSource(after, file("a.ttl", "2", 10)).length, 3);
+});
+
+test("removing a rule from a second quick import leaves the first batch intact", (t) => {
+  t.mock.method(Date, "now", () => 100);
+  const first = appendRulesDocs([], [{ name: "a", text: "a" }, { name: "b", text: "b" }]);
+  const next = appendRulesDocs(first, [{ name: "c", text: "c" }]);
+  assert.deepEqual(next.map((d) => d.name), ["a", "b", "c"]);
+  assert.deepEqual(next.filter((d) => d.addedAt !== next[2].addedAt), first);
 });
