@@ -32,7 +32,7 @@
 // the ELK-derived closure oracle and against `Classifier::classify`).
 
 use crate::extract::{self, ExtractOpts};
-use crate::normal::{Concept, Normal, Role};
+use crate::normal::{Concept, Normal, Role, BOTTOM, TOP};
 use crate::{classify, ClassHierarchy, Report};
 use rustc_hash::{FxHashMap, FxHashSet};
 use sparq_core::dict::{Dict, Id};
@@ -185,11 +185,13 @@ impl IncrementalClassifier {
 
     /// The full classify-from-scratch build shared by [`IncrementalClassifier::new`] and every
     /// full-re-classification fallback, so the two cannot drift.
-    fn from_scratch(dict: &Dict, triples: Vec<[Id; 3]>) -> IncrementalClassifier {
+    fn from_scratch(dict: &Dict, mut triples: Vec<[Id; 3]>) -> IncrementalClassifier {
+        let mut present = FxHashSet::default();
+        triples.retain(|&t| present.insert(t));
         let ex = extract::extract(dict, &triples, ExtractOpts::default());
         let sat = crate::saturate_extracted(&ex);
-        IncrementalClassifier {
-            present: triples.iter().copied().collect(),
+        let mut classifier = IncrementalClassifier {
+            present,
             mentioned: triples.iter().flatten().copied().collect(),
             #[cfg(feature = "cdomain")]
             concrete_domain: extract::has_concrete_domain_vocab(dict, &triples),
@@ -197,7 +199,24 @@ impl IncrementalClassifier {
             built_concepts: ex.names.concept_count(),
             ex,
             sat,
-        }
+        };
+        classifier.update_report();
+        classifier
+    }
+
+    /// Keep the report available for no-op edits without building the whole hierarchy.
+    fn update_report(&mut self) {
+        self.ex.report.named_classes = self.ex.names.concept_count();
+        self.ex.report.thing_unsatisfiable = self.sat.s[TOP as usize].contains(&BOTTOM);
+        self.ex.report.unsatisfiable_classes = self
+            .sat
+            .s
+            .iter()
+            .enumerate()
+            .filter(|(c, row)| {
+                row.contains(&BOTTOM) && self.ex.names.dict_of(*c as Concept).is_some()
+            })
+            .count();
     }
 
     /// Applies a TBox edit — add `added`, remove `removed` — and re-classifies, repairing the live
@@ -274,7 +293,6 @@ impl IncrementalClassifier {
                 EditDisposition::Full(reason)
             }
         };
-        self.ex.report.named_classes = self.ex.names.concept_count();
         report.report = self.ex.report;
         report
     }
@@ -362,6 +380,7 @@ impl IncrementalClassifier {
         report.removed_axioms = delta.removed.len();
         report.reset_concepts = resumed.reset;
         report.reseeded_memberships = resumed.reseeded;
+        self.update_report();
     }
 
     /// Folds the effective delta into the live triple set and its derived views.

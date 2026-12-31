@@ -425,3 +425,18 @@ fn accessor_fallbacks_for_non_equivalent_unknown_and_clique_member() {
         "the representative's only equivalent is the other member"
     );
 }
+
+#[test]
+fn materializes_every_equivalent_pair_once_in_id_order() {
+    let ttl =
+        format!("{PRE} :A rdfs:subClassOf :B . :B rdfs:subClassOf :C . :C rdfs:subClassOf :A .");
+    let (mut dict, mut triples) = Graph::parse_to_triples(&ttl, "turtle").unwrap();
+    let eq = dict.intern_iri("http://www.w3.org/2002/07/owl#equivalentClass");
+    let mut ids = ["A", "B", "C"].map(|name| iri(&dict, name));
+    ids.sort_unstable();
+    let [a, b, c] = ids;
+    let before = triples.len();
+    assert_eq!(classify_hasse_graph(&mut dict, &mut triples), (0, 3));
+    assert_eq!(&triples[before..], &[[a, eq, b], [a, eq, c], [b, eq, c]]);
+    assert_eq!(classify_hasse_graph(&mut dict, &mut triples), (0, 0));
+}

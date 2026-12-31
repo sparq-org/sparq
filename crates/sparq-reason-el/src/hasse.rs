@@ -231,12 +231,17 @@ pub fn classify_hasse_graph(dict: &mut Dict, triples: &mut Vec<[Id; 3]>) -> (usi
     let mut equiv_reps: Vec<Id> = direct.equivalents.keys().copied().collect();
     equiv_reps.sort_unstable();
     for rep in equiv_reps {
-        for &m in &direct.equivalents[&rep] {
-            let (a, b) = if rep < m { (rep, m) } else { (m, rep) };
-            let t = [a, equivalent_class, b];
-            if present.insert(t) {
-                triples.push(t);
-                equiv_emitted += 1;
+        let others = &direct.equivalents[&rep];
+        for (i, a) in std::iter::once(rep)
+            .chain(others.iter().copied())
+            .enumerate()
+        {
+            for &b in &others[i..] {
+                let t = [a, equivalent_class, b];
+                if present.insert(t) {
+                    triples.push(t);
+                    equiv_emitted += 1;
+                }
             }
         }
     }

@@ -316,3 +316,18 @@ fn random_aboxes_agree_with_a_brute_force_check_of_the_key_condition() {
         "{merged} merged, {kept_apart} kept apart"
     );
 }
+
+#[test]
+fn decimal_intervals_only_merge_at_a_single_value() {
+    for (high, shared) in [("5.50", true), ("5.51", false)] {
+        let ttl = format!(
+            ":C owl:hasKey (:p) .
+             :C rdfs:subClassOf [ owl:onProperty :p ; owl:someValuesFrom [
+                owl:onDatatype xsd:decimal ;
+                owl:withRestrictions ([ xsd:minInclusive 5.5 ] [ xsd:maxInclusive {high} ])
+             ] ] .
+             :i0 a :C . :i1 a :C ."
+        );
+        assert_eq!(merges(&ttl, 2), pairs(2, |_, _| shared), "{high}");
+    }
+}

@@ -1146,3 +1146,32 @@ fn random_tboxes_survive_every_order_of_retraction() {
         "no retraction ever reached a derived subsumption"
     );
 }
+
+#[test]
+fn edit_report_tracks_clashes_even_on_no_op() {
+    let (dict, all) = parse(&format!(
+        "{PRE} :A rdfs:subClassOf owl:Nothing . owl:Thing rdfs:subClassOf :A ."
+    ));
+    let mut inc = IncrementalClassifier::new(&dict, &all[..1]);
+    for (added, removed) in [
+        (&[][..], &[][..]),
+        (&all[1..], &[]),
+        (&[], &all[1..]),
+        (&[], &all),
+    ] {
+        let edit = inc.apply_edits(&dict, added, removed);
+        assert_eq!(edit.report, inc.hierarchy().report());
+    }
+}
+
+#[test]
+fn initial_triples_keep_first_occurrences_only() {
+    let (dict, all) = parse(&format!(
+        "{PRE} :A rdfs:subClassOf :B . :B rdfs:subClassOf :C ."
+    ));
+    let mut inc = IncrementalClassifier::new(&dict, &[all[1], all[0], all[1]]);
+    assert_eq!(inc.triples(), &[all[1], all[0]]);
+    let edit = inc.apply_edits(&dict, &[], &[all[1], all[1]]);
+    assert_eq!(edit.removed_triples, 1);
+    assert_eq!(inc.triples(), &all[..1]);
+}

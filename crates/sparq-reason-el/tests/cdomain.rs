@@ -544,3 +544,115 @@ fn data_one_of_marked_node_is_refused_not_strengthened() {
     );
     assert_closure(&ttl, &["C", "D", "E", "F", "G"], &[("F", "G")]);
 }
+
+#[test]
+fn conflicting_range_fields_are_skipped() {
+    for fields in [
+        "owl:onDatatype xsd:integer, xsd:decimal ; owl:withRestrictions ([ xsd:minInclusive 1 ])",
+        "owl:onDatatype xsd:integer ; owl:withRestrictions ([ xsd:minInclusive 1 ]), ([ xsd:maxInclusive 0 ])",
+    ] {
+        let ttl = format!(
+            "{PRE} :A rdfs:subClassOf [ owl:onProperty :p ; owl:someValuesFrom [ {fields} ] ] ."
+        );
+        let (dict, triples) = classify(&ttl);
+        assert_eq!(Classifier::classify(&dict, &triples).report().skipped_axioms, 1, "{fields}");
+    }
+}
+
+#[test]
+fn decimal_containment_respects_both_shared_endpoints() {
+    for (lower, upper) in [
+        ("minInclusive", "maxInclusive"),
+        ("minExclusive", "maxExclusive"),
+    ] {
+        let ttl = format!(
+            "{PRE}
+             :A rdfs:subClassOf [ owl:onProperty :p ; owl:someValuesFrom [
+                 owl:onDatatype xsd:decimal ;
+                 owl:withRestrictions ([ xsd:{lower} 1.5 ] [ xsd:{upper} 2.5 ])
+             ] ] .
+             [ owl:onProperty :p ; owl:someValuesFrom [
+                 owl:onDatatype xsd:decimal ; owl:withRestrictions ([ xsd:{lower} 1.50 ])
+             ] ] rdfs:subClassOf :Above .
+             [ owl:onProperty :p ; owl:someValuesFrom [
+                 owl:onDatatype xsd:decimal ; owl:withRestrictions ([ xsd:{upper} 2.50 ])
+             ] ] rdfs:subClassOf :Below ."
+        );
+        assert_closure(
+            &ttl,
+            &["A", "Above", "Below"],
+            &[("A", "Above"), ("A", "Below")],
+        );
+    }
+}
+
+#[test]
+fn integer_subtypes_include_their_last_allowed_value() {
+    for (datatype, facet, boundary) in [
+        ("long", "max", "-9223372036854775808"),
+        ("int", "min", "2147483647"),
+        ("short", "max", "-32768"),
+        ("positiveInteger", "max", "1"),
+        ("nonPositiveInteger", "min", "0"),
+        ("unsignedInt", "min", "4294967295"),
+        ("unsignedShort", "min", "65535"),
+        ("unsignedByte", "min", "255"),
+    ] {
+        let ttl = format!(
+            "{PRE}
+             :At rdfs:subClassOf [ owl:onProperty :p ; owl:someValuesFrom [
+                 owl:onDatatype xsd:{datatype} ;
+                 owl:withRestrictions ([ xsd:{facet}Inclusive {boundary} ])
+             ] ] .
+             :Past rdfs:subClassOf [ owl:onProperty :p ; owl:someValuesFrom [
+                 owl:onDatatype xsd:{datatype} ;
+                 owl:withRestrictions ([ xsd:{facet}Exclusive {boundary} ])
+             ] ] ."
+        );
+        let (dict, triples) = classify(&ttl);
+        let h = Classifier::classify(&dict, &triples);
+        assert_eq!(h.report().skipped_axioms, 0, "{datatype}");
+        assert_eq!(
+            h.unsatisfiable_classes(),
+            &[iri(&dict, "Past")],
+            "{datatype}"
+        );
+    }
+}
+
+#[test]
+fn byte_values_at_and_beyond_each_limit() {
+    for (value, skips) in [(-129, 1), (-128, 0), (0, 0), (127, 0), (128, 1)] {
+        let (dict, triples) = classify(&format!(
+            r#"{PRE} :A rdfs:subClassOf [ owl:onProperty :p ; owl:hasValue "{value}"^^xsd:byte ] ."#
+        ));
+        assert_eq!(
+            Classifier::classify(&dict, &triples)
+                .report()
+                .skipped_axioms,
+            skips,
+            "{value}"
+        );
+    }
+}
+
+#[test]
+fn datatype_ranges_with_object_restriction_fields_are_skipped() {
+    for field in [
+        "owl:onProperty :p",
+        "owl:someValuesFrom :C",
+        "owl:hasValue :b",
+    ] {
+        let (dict, triples) = classify(&format!(
+            "{PRE} :A rdfs:subClassOf [ owl:onDatatype xsd:integer ;
+             owl:withRestrictions ([ xsd:minInclusive 0 ]) ; {field} ] ."
+        ));
+        assert_eq!(
+            Classifier::classify(&dict, &triples)
+                .report()
+                .skipped_axioms,
+            1,
+            "{field}"
+        );
+    }
+}

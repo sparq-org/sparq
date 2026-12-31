@@ -538,3 +538,12 @@ fn empty_graph_par_is_safe() {
         assert!(h.unsatisfiable_classes().is_empty());
     }
 }
+
+#[test]
+fn both_phases_record_elapsed_time_for_a_busy_frontier() {
+    let ttl = synthetic_ontology(8, 40);
+    let (mut dict, mut triples) = Graph::parse_to_triples(&ttl, "turtle").unwrap();
+    let (_, stats) = classify_graph_par_stats(&mut dict, &mut triples, nz(2));
+    assert!(stats.compute_nanos > stats.rounds, "{stats:?}");
+    assert!(stats.apply_nanos > stats.rounds, "{stats:?}");
+}

@@ -371,7 +371,8 @@ pub(crate) fn hierarchy_from(
         let Some(cid) = names.dict_of(c) else {
             continue;
         };
-        let row: Vec<Id> = sups.iter().filter_map(|&d| names.dict_of(d)).collect();
+        let mut row: Vec<Id> = sups.iter().filter_map(|&d| names.dict_of(d)).collect();
+        row.sort_unstable();
         if !row.is_empty() {
             subsumers.insert(cid, row);
         }
@@ -478,9 +479,7 @@ fn materialize_lattice(
     let mut subs: Vec<(&Id, &Vec<Id>)> = hierarchy.subsumers.iter().collect();
     subs.sort_unstable_by_key(|(c, _)| **c);
     for (&c, sups) in subs {
-        let mut sups = sups.clone();
-        sups.sort_unstable();
-        for d in sups {
+        for &d in sups {
             let t = [c, sub_class_of, d];
             if present.insert(t) {
                 triples.push(t);

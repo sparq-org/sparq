@@ -848,12 +848,11 @@ pub fn classify(sat: &Saturation, names: &Names) -> Classification {
         if s.contains(&BOTTOM) {
             unsatisfiable.push(c);
         }
-        let mut sup: Vec<Concept> = s
+        let sup: Vec<Concept> = s
             .iter()
             .copied()
             .filter(|&d| d != c && d != TOP && d != BOTTOM && names.dict_of(d).is_some())
             .collect();
-        sup.sort_unstable();
         if !sup.is_empty() {
             subsumers.insert(c, sup);
         }

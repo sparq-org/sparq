@@ -545,3 +545,133 @@ fn equivalent_class_to_existential_applies_both_directions() {
         "the ∃r.B ⊑ A direction of the equivalence derives C ⊑ A"
     );
 }
+
+#[test]
+fn super_classes_follow_dictionary_order_even_when_axioms_are_reversed() {
+    let (dict, mut triples) =
+        Graph::parse_to_triples(&format!("{PRE} :A rdfs:subClassOf :B, :C ."), "turtle").unwrap();
+    let mut expected = [iri(&dict, "B"), iri(&dict, "C")];
+    expected.sort_unstable();
+    for _ in 0..2 {
+        triples.reverse();
+        let h = Classifier::classify(&dict, &triples);
+        assert_eq!(h.super_classes(iri(&dict, "A")), &expected);
+    }
+}
+
+#[test]
+fn conflicting_expression_fields_are_counted_skips() {
+    for fields in [
+        "owl:onProperty :p, :q ; owl:someValuesFrom :C",
+        "owl:onProperty :p ; owl:someValuesFrom :C, :D",
+        "owl:onProperty :p ; owl:hasValue :a, :b",
+        "owl:oneOf (:a), (:b)",
+        "owl:intersectionOf (:B :C), (:D :E)",
+        "owl:onProperty :p ; owl:hasSelf true ; owl:oneOf (:a)",
+        "owl:onProperty :p ; owl:someValuesFrom :C ; owl:intersectionOf (:B :C)",
+        "owl:oneOf (:a) ; owl:intersectionOf (:B :C)",
+        "owl:onProperty :p ; owl:hasValue 1, 2",
+        "owl:onProperty :p ; owl:hasValue 1 ; owl:hasSelf false",
+    ] {
+        let ttl = format!("{PRE} :A rdfs:subClassOf [ {fields} ] .");
+        let (dict, mut triples) = Graph::parse_to_triples(&ttl, "turtle").unwrap();
+        for _ in 0..2 {
+            assert_eq!(
+                Classifier::classify(&dict, &triples)
+                    .report()
+                    .skipped_axioms,
+                1,
+                "{fields}"
+            );
+            triples.reverse();
+        }
+    }
+}
+
+#[test]
+fn literals_cannot_name_classes_or_properties() {
+    for target in [
+        "5",
+        "[ owl:intersectionOf (:B \"C\") ]",
+        "[ owl:onProperty :p ; owl:someValuesFrom 5 ]",
+        "[ owl:onProperty \"p\" ; owl:someValuesFrom :B ]",
+    ] {
+        let ttl = format!("{PRE} :A rdfs:subClassOf {target} .");
+        let (dict, triples) = Graph::parse_to_triples(&ttl, "turtle").unwrap();
+        let h = Classifier::classify(&dict, &triples);
+        assert_eq!(h.report().skipped_axioms, 1, "{target}");
+        assert!(h.super_classes(iri(&dict, "A")).is_empty());
+    }
+}
+
+#[test]
+fn a_nested_intersection_requires_every_conjunct() {
+    let ttl = format!(
+        "{PRE}
+         :X rdfs:subClassOf :A, :B .
+         :Y rdfs:subClassOf :A, :B, :C .
+         [ owl:intersectionOf (:A [ owl:intersectionOf (:B :C) ]) ] rdfs:subClassOf :D ."
+    );
+    assert_closure(&ttl, &["X", "Y", "D"], &[("Y", "D")]);
+}
+
+#[test]
+fn incomplete_restrictions_are_not_named_classes() {
+    for field in [
+        "a owl:Restriction",
+        "owl:onProperty :r",
+        "owl:someValuesFrom :B",
+        "owl:hasValue :i",
+        "owl:hasSelf true",
+    ] {
+        let ttl = format!("{PRE} :A owl:equivalentClass [ {field} ] .");
+        let (dict, triples) = Graph::parse_to_triples(&ttl, "turtle").unwrap();
+        let h = Classifier::classify(&dict, &triples);
+        assert_eq!(h.report().skipped_axioms, 1, "{field}");
+        assert!(h.super_classes(iri(&dict, "A")).is_empty());
+    }
+}
+
+#[test]
+fn nested_expressions_stop_at_the_depth_limit() {
+    use std::fmt::Write;
+    for intersection in [false, true] {
+        let mut ttl = format!("{PRE} :A rdfs:subClassOf :T0 .");
+        for i in 0..257 {
+            if intersection {
+                writeln!(ttl, ":T{i} owl:intersectionOf (:T{}) .", i + 1).unwrap();
+            } else {
+                writeln!(
+                    ttl,
+                    ":T{i} owl:onProperty :p ; owl:someValuesFrom :T{} .",
+                    i + 1
+                )
+                .unwrap();
+            }
+            if i >= 255 {
+                let (dict, triples) = Graph::parse_to_triples(&ttl, "turtle").unwrap();
+                let report = Classifier::classify(&dict, &triples).report();
+                assert_eq!(report.skipped_axioms, i - 255);
+            }
+        }
+    }
+}
+
+#[test]
+fn self_restrictions_require_true_and_no_other_filler() {
+    for body in [
+        "owl:hasSelf false",
+        "owl:hasSelf true ; owl:someValuesFrom :C",
+        "owl:hasSelf true ; owl:hasValue :b",
+    ] {
+        let ttl = format!("{PRE} :A rdfs:subClassOf [ owl:onProperty :r ; {body} ] .");
+        let (dict, triples) = Graph::parse_to_triples(&ttl, "turtle").unwrap();
+        assert_eq!(
+            Classifier::classify(&dict, &triples)
+                .report()
+                .skipped_axioms,
+            1,
+            "{body}"
+        );
+    }
+}
