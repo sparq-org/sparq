@@ -17,6 +17,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   (sparq-core) and `EmbeddedSparqClient::compact_graph` (sparq-lws-core) fold the log of one
   named graph and leave the other graphs alone. (#7189)
 
+### Fixed
+
+- **`sparq-server --persist` goes on after a full disk.** One failed write used to stop all
+  later ones until a restart; now the next write opens the store again. A write that failed on
+  the disk after it was committed is answered as kept instead of refused, one of which it is
+  not known is a `500` that says so, and a write by the Graph Store Protocol that failed on the
+  disk is a `503` and no longer a `400`. In Rust, `Graph::reopen_in_place` (sparq-core) opens a
+  frozen store again under its lock, and `Graph::has_unsettled_txn` tells whether a failed
+  commit may have been kept. (#2874)
+
 ## [0.2.0] - 2026-12-30
 
 ### Added

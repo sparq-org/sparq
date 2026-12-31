@@ -4314,8 +4314,8 @@ impl Graph {
         self.commit_txn_checked(records).map_err(|(_, e)| e)
     }
 
-    /// [`Graph::commit_txn`], saying on failure whether the journal may hold any of the frame.
-    /// `false` means this frame was refused before appending.
+    /// [`Graph::commit_txn`], saying on failure whether the journal may hold the frame.
+    /// `false` means this frame was refused, or not written in full: a reopen drops it.
     pub fn commit_txn_checked(
         &mut self,
         records: &[(bool, Option<Term>, [Term; 3])],
@@ -4357,8 +4357,8 @@ impl Graph {
         self.commit_txn_ops_checked(ops).map_err(|(_, e)| e)
     }
 
-    /// Commits operations, reporting on failure whether any frame bytes may have been written.
-    /// A `false` error flag means the commit was refused before appending.
+    /// Commits operations, reporting on failure whether the journal may hold the frame.
+    /// A `false` error flag means the frame was refused, or not written in full: a reopen drops it.
     pub fn commit_txn_ops_checked(&mut self, ops: &[TxnOp]) -> Result<(), (bool, String)> {
         #[cfg(feature = "log-shipping")]
         if self.tree.shipping.get().is_some() {
@@ -4434,6 +4434,16 @@ impl Graph {
             self.publish_shipping()?;
         }
         Ok(())
+    }
+
+    /// Whether a commit wrote its whole frame but failed to sync it, so that only a reopen tells
+    /// whether the frame is kept. After any other failure that is known: a reopen drops a frame
+    /// whose commit failed, and keeps one whose materialization failed.
+    pub fn has_unsettled_txn(&self) -> bool {
+        #[cfg(feature = "mmap")]
+        return self.txn.as_ref().is_some_and(|journal| journal.unsettled);
+        #[cfg(not(feature = "mmap"))]
+        false
     }
 
     /// Finishes materialization, checkpointing only when the retained journal reaches
@@ -5529,6 +5539,54 @@ impl Graph {
         }
         let reopened = Graph::open_dir(dir, lock.clone(), true, role)?;
         Ok((reopened, recovered))
+    }
+
+    /// [`open`](Self::open) for `dir`, the directory this graph was opened from, under the lock it
+    /// holds: this graph becomes the one opened. A graph that a failed write or swap froze
+    /// ([`is_frozen`](Self::is_frozen)) takes writes again, and holds that write as a whole or
+    /// not at all, as after every open. Unlike dropping the graph and opening `dir`, this works
+    /// while forks and snapshots of it, which share its lock, are being read.
+    ///
+    /// # Errors
+    ///
+    /// When `dir` cannot be opened, this graph is left empty and frozen, still holding the lock:
+    /// call this again once the cause is gone. A graph that was not opened from `dir` for
+    /// writing, or whose store ships its log, is refused and stays as it is.
+    #[cfg(feature = "mmap")]
+    pub fn reopen_in_place(&mut self, dir: &std::path::Path) -> std::io::Result<()> {
+        let dir = dir_lock::resolve_store_dir(dir)?;
+        let refused = |why: &str| {
+            Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!("cannot open {} again in place: {why}", dir.display()),
+            ))
+        };
+        let lock = self.lock.clone();
+        if !self.persist_dir().map_or(self.is_frozen(), |own| own == dir)
+            || !lock.as_ref().is_some_and(|lock| lock.is_writable_holder_of(&dir))
+        {
+            return refused("this graph was not opened from it for writing");
+        }
+        if !matches!(read_store_marker(&dir)?, None | Some(Role::Root)) {
+            return refused("it ships its log or is a replica");
+        }
+        if self.check_writable().is_ok() {
+            self.tree.checkpoint()?;
+        }
+        self.tree.removal.wait();
+        // A named graph taken out of this one writes no more to the files opened below.
+        self.tree.poison();
+        *self = Graph::frozen_placeholder(lock.clone(), format!("opening {} again", dir.display()));
+        match Graph::reopen_after_failed_swap(&dir, &lock, Role::Root) {
+            Ok((reopened, _)) => {
+                *self = reopened;
+                Ok(())
+            }
+            Err(e) => {
+                self.detach(&format!("opening {} again failed: {e}", dir.display()));
+                Err(e)
+            }
+        }
     }
 
     /// An empty graph that holds `lock` and refuses every write, saying `why`: what a graph is
@@ -9455,10 +9513,38 @@ struct TxnJournal {
     /// hold a frame reported as failed, so it takes no further frame, and keeps what it holds,
     /// until reopened.
     poisoned: bool,
+    /// The failed append wrote its whole frame ([`Graph::has_unsettled_txn`]).
+    unsettled: bool,
     /// Whether this handle has already confirmed the store's format marker covers `WTX2`
     /// frames, so the check costs one read per handle rather than one per commit.
     format_marked: bool,
 }
+
+/// Why a journal append left its frame out or incomplete, so that no recovery replays it.
+#[cfg(feature = "mmap")]
+#[derive(Debug)]
+struct TornFrame(std::io::Error);
+
+#[cfg(feature = "mmap")]
+impl TornFrame {
+    fn error(cause: std::io::Error) -> std::io::Error {
+        std::io::Error::new(cause.kind(), TornFrame(cause))
+    }
+
+    fn caused(error: &std::io::Error) -> bool {
+        error.get_ref().is_some_and(|e| e.is::<TornFrame>())
+    }
+}
+
+#[cfg(feature = "mmap")]
+impl std::fmt::Display for TornFrame {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.0.fmt(f)
+    }
+}
+
+#[cfg(feature = "mmap")]
+impl std::error::Error for TornFrame {}
 
 #[cfg(feature = "mmap")]
 impl TxnJournal {
@@ -9489,6 +9575,7 @@ impl TxnJournal {
             needs_entry_sync: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true)),
             dir: dir.to_path_buf(),
             poisoned: false,
+            unsettled: false,
             format_marked,
         }
     }
@@ -9628,7 +9715,7 @@ impl TxnJournal {
         if buf.is_empty() {
             return Ok(());
         }
-        let mut file = open_log(path)?;
+        let mut file = open_log(path).map_err(TornFrame::error)?;
         // Test-only partial-frame append failure.
         #[cfg(test)]
         if let Some(drop_tail) = io_fault::take(&io_fault::JOURNAL_DROP_TAIL) {
@@ -9637,11 +9724,11 @@ impl TxnJournal {
                 .write_all(&buf[..keep])
                 .and_then(|()| file.sync_data());
             partial?;
-            return Err(std::io::Error::other(
-                "injected txn journal append fault: a partial frame is on disk",
-            ));
+            let fault =
+                std::io::Error::other("injected txn journal append fault: a partial frame is on disk");
+            return Err(if keep < buf.len() { TornFrame::error(fault) } else { fault });
         }
-        file.write_all(buf)?;
+        file.write_all(buf).map_err(TornFrame::error)?;
         sync_log_data(&file, path)?;
         sync_log_entry(&file, path, needs_entry_sync)
     }
@@ -19835,10 +19922,7 @@ mod tests {
                 triple: tr("torn-c"),
             }])
             .expect_err("the injected frame append reports its failure");
-        assert!(
-            applied,
-            "part of the frame may be on disk, so the commit is reported as possibly applied"
-        );
+        assert!(!applied, "no reopen replays a frame that is not whole");
         assert!(
             failed.contains("txn journal commit failed"),
             "and it says the journal commit failed: {}",

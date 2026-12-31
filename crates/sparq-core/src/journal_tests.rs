@@ -1837,3 +1837,85 @@ fn shipping_guards_follow_the_journal_and_directory_role() {
     assert!(replica.refuse_unframed_replacement().is_err());
     assert!(replica.require_frame(None).is_err());
 }
+
+#[test]
+fn a_failed_store_opens_again_in_place_while_a_fork_is_read() {
+    // The frame is torn, whole but not synced, and synced but not materialized.
+    for (failure, written, unsettled) in
+        [("torn", false, false), ("unsynced", true, true), ("unfinished", true, false)]
+    {
+        let tmp = TempDir::new();
+        let (mut graph, mut model) = seed(&tmp.0);
+        let before = state(&graph);
+        let served = graph.fork();
+        let mut next = model.clone();
+        let ops = resolve(&mut next, &[(0, 0, 1), (5, 2, 3), (4, 4, 0), (3, 1, 0)]);
+        match failure {
+            "torn" => io_fault::JOURNAL_DROP_TAIL.with(|tail| tail.set(1)),
+            "unsynced" => {
+                let journal = TxnJournal::path(&tmp.0);
+                fault::fail_when(move |step, path| step == "sync-data" && path == journal);
+            }
+            _ => {}
+        }
+        let committed = graph.commit_txn_ops_checked(&ops).map_err(|(written, _)| written);
+        assert_eq!(committed, if failure == "unfinished" { Ok(()) } else { Err(written) }, "{failure}");
+        fault::disarm();
+        graph.poison_txn();
+        assert_eq!(graph.has_unsettled_txn(), unsettled, "{failure}");
+        if written {
+            model = next;
+        }
+
+        fault::fail_every(|step, _| step == "replay-log-open-write");
+        assert!(graph.reopen_in_place(&tmp.0).is_err(), "{failure}");
+        assert_ne!(fault::disarm(), 0);
+        assert!(graph.is_frozen() && graph.commit_txn_ops(&ops).is_err());
+        assert_eq!(Graph::open(&tmp.0).err().unwrap().kind(), std::io::ErrorKind::WouldBlock);
+
+        graph.reopen_in_place(&tmp.0).unwrap();
+        assert!(!graph.has_unsettled_txn());
+        assert_eq!(state(&graph), expected(&model), "{failure}");
+        assert_eq!(state(&served), before);
+        commit(&mut graph, &resolve(&mut model, &[(0, 0, 4), (0, 2, 4)]));
+        graph.reopen_in_place(&tmp.0).unwrap();
+        assert_eq!(state(&graph), expected(&model), "{failure}");
+        drop((graph, served));
+        assert_eq!(state(&Graph::open(&tmp.0).unwrap()), expected(&model));
+    }
+}
+
+#[test]
+fn only_the_graph_that_holds_a_directory_opens_it_again() {
+    let tmp = TempDir::new();
+    let (dir, other) = (tmp.0.join("index"), tmp.0.join("other"));
+    for dir in [&dir, &other] {
+        std::fs::create_dir(dir).unwrap();
+        drop(seed(dir));
+    }
+    let refused = |graph: &mut Graph, dir: &Path| {
+        let before = state(graph);
+        let error = graph.reopen_in_place(dir).unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::InvalidInput, "{error}");
+        assert_eq!(state(graph), before);
+    };
+    let mut graph = Graph::open_with_slots(&dir).unwrap();
+    refused(&mut Graph::new(), &dir);
+    refused(&mut graph.fork(), &dir);
+    refused(&mut graph, &other);
+    refused(&mut graph.named[0].1, &dir);
+    refused(&mut Graph::frozen_placeholder(graph.lock.clone(), String::new()), &other);
+    let mut shared = Graph::open_read_only(&other).unwrap();
+    refused(&mut shared, &other);
+    shared.freeze_for_test("");
+    refused(&mut shared, &other);
+    let mut child = std::mem::replace(&mut graph.named[0].1, NamedGraph::new(Graph::new()));
+    graph.reopen_in_place(&dir).unwrap();
+    assert!(child.apply_delta(&[triple(7)], &[]).is_err(), "an old handle must not write");
+    #[cfg(feature = "log-shipping")]
+    {
+        drop((graph, child));
+        let config = shipping::ShipConfig::default();
+        refused(&mut Graph::open_writer(&dir, config).unwrap(), &dir);
+    }
+}

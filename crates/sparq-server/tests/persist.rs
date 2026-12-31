@@ -941,3 +941,142 @@ async fn a_damaged_named_graph_is_a_startup_error() {
     );
     s.stop().await;
 }
+
+/// A directory in the place of a store's log: an append to the log fails, as on a full disk.
+struct BlockedLog {
+    log: std::path::PathBuf,
+    aside: std::path::PathBuf,
+}
+
+impl BlockedLog {
+    fn new(scratch: &ScratchDir, log: &str) -> Self {
+        let blocked = Self {
+            log: scratch.path().join(log),
+            aside: scratch.path().join(format!("{log}.aside")),
+        };
+        std::fs::rename(&blocked.log, &blocked.aside).unwrap();
+        std::fs::create_dir(&blocked.log).unwrap();
+        blocked
+    }
+
+    fn free(self) {
+        std::fs::remove_dir(&self.log).unwrap();
+        std::fs::rename(&self.aside, &self.log).unwrap();
+    }
+}
+
+/// Sends `body` to the graph `<http://ex/g>` and returns the status and the answer.
+async fn write_graph(
+    cl: &reqwest::Client,
+    base: &str,
+    method: reqwest::Method,
+    body: &str,
+) -> (u16, String) {
+    let answer = cl
+        .request(method, format!("{base}/sparql/graph?graph=http://ex/g"))
+        .header("content-type", "text/turtle")
+        .body(body.to_string())
+        .send()
+        .await
+        .unwrap();
+    (answer.status().as_u16(), answer.text().await.unwrap())
+}
+
+const ALL: &str = "SELECT * WHERE { { ?s ?p ?o } UNION { GRAPH ?g { ?s ?p ?o } } }";
+
+/// A write that the disk refuses changes nothing, whichever way it came, and once the disk takes
+/// writes again so does the server, without a restart.
+#[tokio::test]
+async fn writes_work_again_after_the_disk_refused_some() {
+    use reqwest::Method;
+    let scratch = ScratchDir::new();
+    let cl = reqwest::Client::new();
+    let s = Server::start(persist_config(scratch.path())).await;
+    let update = |n: u8| format!("INSERT DATA {{ <http://ex/{n}> <http://ex/p> {n} }}");
+    assert_eq!(write_graph(&cl, &s.base, Method::PUT, "<http://ex/s> <http://ex/p> 0 .").await.0, 201);
+    assert_eq!(post_update(&cl, &s.base, &update(1)).await, 204);
+
+    let blocked = BlockedLog::new(&scratch, "txn.log");
+    for _ in 0..2 {
+        assert_eq!(post_update(&cl, &s.base, &update(2)).await, 503);
+        for (method, body) in [
+            (Method::PUT, "<http://ex/s> <http://ex/p> 9 ."),
+            (Method::POST, "<http://ex/s> <http://ex/p> 9 ."),
+            (Method::DELETE, ""),
+        ] {
+            let (status, answer) = write_graph(&cl, &s.base, method.clone(), body).await;
+            assert_eq!(status, 503, "{method}: {answer}");
+            assert!(answer.contains("NOT applied"), "{method}: {answer}");
+        }
+        assert_eq!(count_rows(&cl, &s.base, ALL).await, 2);
+    }
+    blocked.free();
+    assert_eq!(post_update(&cl, &s.base, &update(2)).await, 204);
+    assert_eq!(count_rows(&cl, &s.base, ALL).await, 3);
+    s.stop().await;
+
+    let s = Server::start(persist_config(scratch.path())).await;
+    assert_eq!(count_rows(&cl, &s.base, ALL).await, 3);
+    s.stop().await;
+}
+
+/// The journal decides about a write: if the disk fails after that, the write is there, for its
+/// client, for later reads and after a restart; the writes after it are refused until the store
+/// can be opened again.
+#[tokio::test]
+async fn a_committed_write_is_kept_when_the_disk_fails_after_it() {
+    for restart in [false, true] {
+        let scratch = ScratchDir::new();
+        let cl = reqwest::Client::new();
+        let mut s = Server::start(persist_config(scratch.path())).await;
+        let update = |n: u8| format!("INSERT DATA {{ <http://ex/{n}> <http://ex/p> {n} }}");
+        assert_eq!(post_update(&cl, &s.base, &update(1)).await, 204);
+
+        let blocked = BlockedLog::new(&scratch, "wal.log");
+        assert_eq!(post_update(&cl, &s.base, &update(2)).await, 204);
+        assert_eq!(count_rows(&cl, &s.base, ALL).await, 2);
+        assert_eq!(post_update(&cl, &s.base, &update(3)).await, 503);
+        assert_eq!(post_compact(&cl, &s.base, None).await, 503);
+        assert_eq!(count_rows(&cl, &s.base, ALL).await, 2);
+        blocked.free();
+        if restart {
+            s.stop().await;
+            s = Server::start(persist_config(scratch.path())).await;
+            assert_eq!(count_rows(&cl, &s.base, ALL).await, 2);
+        }
+        let delete = "DELETE DATA { <http://ex/1> <http://ex/p> 1 }";
+        assert_eq!(post_update(&cl, &s.base, delete).await, 204);
+        assert!(ask(&cl, &s.base, "ASK { <http://ex/2> ?p 2 }").await);
+        assert_eq!(count_rows(&cl, &s.base, ALL).await, 1);
+        assert_eq!(post_compact(&cl, &s.base, None).await, 200);
+        s.stop().await;
+        let s = Server::start(persist_config(scratch.path())).await;
+        assert_eq!(count_rows(&cl, &s.base, ALL).await, 1);
+        s.stop().await;
+    }
+}
+
+/// A writer that is gone is a fault of the server, not of the request.
+#[cfg(feature = "test-seams")]
+#[tokio::test]
+async fn a_failed_writer_is_answered_with_500() {
+    let scratch = ScratchDir::new();
+    let cl = reqwest::Client::new();
+    let state = AppState::with_config_inject_durable_failure(
+        Graph::new(),
+        persist_config(scratch.path()),
+        Box::new(|| panic!("the writer fails")),
+    )
+    .unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(listener, router(state)).await.unwrap() });
+    for _ in 0..2 {
+        assert_eq!(post_update(&cl, &base, "INSERT DATA { <a:s> <a:p> 1 }").await, 500);
+        let (status, answer) =
+            write_graph(&cl, &base, reqwest::Method::PUT, "<a:s> <a:p> 1 .").await;
+        assert_eq!(status, 500, "{answer}");
+        assert!(answer.contains("until it restarts"), "{answer}");
+        assert_eq!(count_rows(&cl, &base, ALL).await, 0);
+    }
+}

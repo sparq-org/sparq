@@ -127,6 +127,7 @@ impl Graph {
         let tree = std::sync::Arc::clone(&self.tree);
         let _permit = tree.write_permit();
         if self.txn.is_none() {
+            self.refuse_if_detached().map_err(|e| (false, e))?;
             return Ok(Vec::new());
         }
         self.begin_durable_write()
@@ -159,12 +160,16 @@ impl Graph {
                 return Err((false, error.to_string()));
             }
         }
-        let appended = encoded.and_then(|frame| tree.append_journal(journal, frame));
+        let appended = encoded
+            .map_err(TornFrame::error)
+            .and_then(|frame| tree.append_journal(journal, frame));
         let frame = match appended {
             Ok(frame) => frame,
             Err(e) => {
                 self.poison_txn();
-                return Err((true, format!("txn journal commit failed: {e}")));
+                let whole = !TornFrame::caused(&e);
+                self.txn.as_mut().expect("attached journal").unsettled = whole;
+                return Err((whole, format!("txn journal commit failed: {e}")));
             }
         };
         tree.retain_journal(journal);
