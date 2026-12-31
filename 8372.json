@@ -1,0 +1,14 @@
+{
+ "pr": 8372,
+ "sha": "a356774449db2d33e98a0cf6115bd9118efdc8ee",
+ "title": "feat(bench): full DBPSB tier, a counting q04 over HTTP, and rates for incremental reasoning",
+ "message": "",
+ "thread": "cmsg_01SxfworQBfyevnJT75QXMSGXpCq5KKW83HUzEep3BL37S",
+ "joined": "2026-12-31T04:40:51.680069+00:00",
+ "hold_from": "2026-12-31T04:40:51.680069+00:00",
+ "reruns": 0,
+ "built_with": "",
+ "fixes_main": "",
+ "note": "",
+ "side_check_ok": ""
+}
