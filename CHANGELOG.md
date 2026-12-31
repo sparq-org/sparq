@@ -325,6 +325,16 @@ Only container images were published. Use 0.2.1.
   variables differ between blocks of bindings are matched by name, and only the variables of the
   pattern are kept.
 
+- **sparq-engine:** `SERVICE` gives the answers of the specification in more cases. Blank nodes of an
+  answer no longer count as local nodes with the same label. `OPTIONAL`, `MINUS`, `BIND` and
+  `FILTER` inside `SERVICE` keep their meaning when bindings are sent along. Inside `EXISTS` the
+  endpoint gets the values of the solution under test. `SERVICE ?endpoint` also works when no other
+  variable is shared, when the endpoint is bound later in the group, and inside `EXISTS`. No request
+  is sent when there is nothing to join.
+
+- **sparq-engine-service:** a redirect no longer loses the query: it is sent again to the new address,
+  which passes the same egress filter.
+
 - **sparq-lws-core:** on the Solid surface, `DELETE` removes the access rules of a document or
   container together with it, so they no longer apply to a resource created later at the same
   name. With trash enabled they are kept, inactive, and come back with a restore. Rules left by

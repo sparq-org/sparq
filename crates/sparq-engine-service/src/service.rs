@@ -506,12 +506,17 @@ pub fn render_values_block(vars: &[Variable], tuples: &[Vec<Term>]) -> String {
 /// to a single result document, so a local bnode label is meaningless to the remote
 /// endpoint — pushing it would silently change semantics. A **triple term** (RDF 1.2
 /// `<<( … )>>`) is conservatively excluded too: not every endpoint accepts it in
-/// VALUES, and a join key is rarely a triple term. When a join-key tuple contains
+/// VALUES, and a join key is rarely a triple term. The same goes for a literal with a
+/// base direction. When a join-key tuple contains
 /// any non-pushable term the caller abandons the bound-join for the verbatim path,
 /// preserving exact semantics.
 #[cfg(feature = "service")]
 pub fn pushable_term(t: &Term) -> bool {
-    matches!(t, Term::NamedNode(_) | Term::Literal(_))
+    match t {
+        Term::NamedNode(_) => true,
+        Term::Literal(l) => l.direction().is_none(),
+        _ => false,
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -2052,6 +2057,9 @@ const RESOLVED_ADDRS_CAP: usize = 16;
 impl HttpTransport {
     /// POST `query` to `endpoint` through the SSRF-guarded agent and return the response, or
     /// the SERVICE error text for a transport failure or a non-2xx status.
+    ///
+    /// Redirects are followed here, because ureq repeats a POST as a GET, which loses the query.
+    /// Every new address passes the same resolver.
     fn post(
         &self,
         endpoint: &str,
@@ -2061,7 +2069,7 @@ impl HttpTransport {
         // `Agent::with_parts`; the resolver carries the default-deny SSRF policy exactly as in
         // ureq 2 (the resolved-and-vetted IP is the dialled IP — no DNS-rebinding re-resolve).
         let config = ureq::Agent::config_builder()
-            .timeout_global(Some(self.timeout))
+            .max_redirects(0)
             .user_agent(concat!("sparq-engine/", env!("CARGO_PKG_VERSION")))
             // No proxy from the environment: through a proxy, the proxy resolves and dials the
             // destination, so the resolver below would vet the proxy's address instead of it.
@@ -2072,27 +2080,66 @@ impl HttpTransport {
             ureq::unversioned::transport::DefaultConnector::new(),
             EgressFilterResolver,
         );
-        // POST with the query in an `application/x-www-form-urlencoded` `query=` field
-        // (SPARQL Protocol §2.1.2 "query via POST with URL-encoded parameters") — the
-        // most broadly supported method and not subject to URL-length limits.
-        agent
-            .post(endpoint)
+        let started = std::time::Instant::now();
+        let mut target = endpoint.to_owned();
+        let mut with_query = true;
+        for _ in 0..=MAX_REDIRECTS {
+            let time_left = Some(self.timeout.saturating_sub(started.elapsed()));
             // Prefer JSON, but accept XML — some endpoints ignore `Accept` and only emit
             // SPARQL-Results-XML, which `parse_results` now handles (bead sq-ycu).
-            .header(
-                "Accept",
-                "application/sparql-results+json, application/sparql-results+xml;q=0.9",
-            )
-            .send_form([("query", query)])
-            .map_err(|e| match e {
+            let accept = "application/sparql-results+json, application/sparql-results+xml;q=0.9";
+            // POST with the query in an `application/x-www-form-urlencoded` `query=` field
+            // (SPARQL Protocol §2.1.2 "query via POST with URL-encoded parameters") — the
+            // most broadly supported method and not subject to URL-length limits.
+            let sent = if with_query {
+                let request = agent.post(&target).header("Accept", accept);
+                request
+                    .config()
+                    .timeout_global(time_left)
+                    .build()
+                    .send_form([("query", query)])
+            } else {
+                let request = agent.get(&target).header("Accept", accept);
+                request.config().timeout_global(time_left).build().call()
+            };
+            let response = sent.map_err(|e| match e {
                 // ureq-3 surfaces non-2xx as `Error::StatusCode`; treat both transport and HTTP
                 // errors uniformly (the caller decides SILENT vs propagate).
                 ureq::Error::StatusCode(code) => {
-                    format!("SERVICE: endpoint {endpoint} returned HTTP {code}")
+                    format!("SERVICE: endpoint {target} returned HTTP {code}")
                 }
-                e => format!("SERVICE: request to {endpoint} failed: {e}"),
-            })
+                e => format!("SERVICE: request to {target} failed: {e}"),
+            })?;
+            let status = response.status().as_u16();
+            if !response.status().is_redirection() {
+                return Ok(response);
+            }
+            target = response
+                .headers()
+                .get("location")
+                .and_then(|location| redirect_target(&target, location.to_str().ok()?))
+                .ok_or_else(|| format!("SERVICE: endpoint {target} returned HTTP {status}"))?;
+            // 303 names a page that already holds the answer.
+            with_query &= status != 303;
+        }
+        Err(format!(
+            "SERVICE: endpoint {endpoint} redirects more than {MAX_REDIRECTS} times"
+        ))
     }
+}
+
+#[cfg(all(feature = "service", not(target_arch = "wasm32")))]
+const MAX_REDIRECTS: usize = 5;
+
+/// The absolute form of a `Location`, which may leave out the scheme and the host.
+#[cfg(all(feature = "service", not(target_arch = "wasm32")))]
+fn redirect_target(from: &str, location: &str) -> Option<String> {
+    let mut to = location.parse::<ureq::http::Uri>().ok()?.into_parts();
+    if to.scheme.is_none() {
+        let from = from.parse::<ureq::http::Uri>().ok()?.into_parts();
+        (to.scheme, to.authority) = (from.scheme, from.authority);
+    }
+    Some(ureq::http::Uri::from_parts(to).ok()?.to_string())
 }
 
 #[cfg(all(feature = "service", not(target_arch = "wasm32")))]
@@ -4563,6 +4610,95 @@ mod tests {
             )
             .unwrap_or_else(|e| panic!("fetch_reader must succeed: {e}"));
             assert!(body.contains("streamed"), "body must contain the literal: {body}");
+        }
+
+        /// Answers one request per entry of `answers` and returns the request lines with the bodies.
+        fn serve(answers: Vec<String>) -> (u16, std::thread::JoinHandle<Vec<String>>) {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let served = std::thread::spawn(move || {
+                let answer_next = |answer: String| {
+                    let mut reader = BufReader::new(listener.accept().unwrap().0);
+                    let (mut request, mut length) = (String::new(), 0);
+                    reader.read_line(&mut request).unwrap();
+                    loop {
+                        let mut line = String::new();
+                        reader.read_line(&mut line).unwrap();
+                        if line.trim().is_empty() {
+                            break;
+                        }
+                        if let Some(n) = line.to_lowercase().strip_prefix("content-length:") {
+                            length = n.trim().parse().unwrap();
+                        }
+                    }
+                    let mut body = vec![0; length];
+                    std::io::Read::read_exact(&mut reader, &mut body).unwrap();
+                    reader.get_mut().write_all(answer.as_bytes()).unwrap();
+                    format!("{} {}", request.trim(), String::from_utf8(body).unwrap())
+                };
+                answers.into_iter().map(answer_next).collect()
+            });
+            (port, served)
+        }
+
+        fn answer(status: u16, location: &str) -> String {
+            let body = r#"{"head":{"vars":[]},"results":{"bindings":[]}}"#;
+            format!(
+                "HTTP/1.1 {status} X\r\n{location}Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            )
+        }
+
+        #[test]
+        fn a_redirect_keeps_the_query() {
+            for status in [301, 302, 303, 307, 308] {
+                let (port, served) = serve(vec![
+                    answer(status, "Location: /new?graph=a\r\n"),
+                    answer(200, ""),
+                ]);
+                let fetched = with_service_egress_allow([format!("127.0.0.1:{port}")], || {
+                    let endpoint = format!("http://127.0.0.1:{port}/old");
+                    HttpTransport::with_budget(None).fetch(&endpoint, "ASK {}")
+                });
+                assert!(fetched.unwrap().contains("bindings"), "{status}");
+                let repeated = if status == 303 {
+                    "GET /new?graph=a HTTP/1.1 "
+                } else {
+                    "POST /new?graph=a HTTP/1.1 query=ASK+%7B%7D"
+                };
+                assert_eq!(served.join().unwrap()[1], repeated, "{status}");
+            }
+        }
+
+        #[test]
+        fn a_redirect_meets_the_egress_policy() {
+            let (port, served) = serve(vec![answer(302, "Location: http://127.0.0.1:9/\r\n")]);
+            let fetched = with_service_egress_allow([format!("127.0.0.1:{port}")], || {
+                HttpTransport::with_budget(None)
+                    .fetch(&format!("http://127.0.0.1:{port}/"), "ASK {}")
+            });
+            assert!(fetched.unwrap_err().contains(SERVICE_EGRESS_REFUSED_MARKER));
+            served.join().unwrap();
+        }
+
+        #[test]
+        fn a_redirect_without_an_end_or_a_target_fails() {
+            let again = || answer(302, "Location: /\r\n");
+            for (answers, message) in [
+                (
+                    vec![again(), again(), again(), again(), again(), again()],
+                    "more than 5 times",
+                ),
+                (vec![answer(302, "")], "returned HTTP 302"),
+            ] {
+                let (port, served) = serve(answers);
+                let fetched = with_service_egress_allow([format!("127.0.0.1:{port}")], || {
+                    HttpTransport::with_budget(None)
+                        .fetch(&format!("http://127.0.0.1:{port}/"), "ASK {}")
+                });
+                assert!(fetched.unwrap_err().contains(message));
+                served.join().unwrap();
+            }
         }
     }
 }

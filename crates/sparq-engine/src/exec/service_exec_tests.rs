@@ -403,14 +403,12 @@ fn bound_join_unbound_join_var_falls_back_to_verbatim() {
 
 #[test]
 fn variable_endpoint_unbound_top_level_errors() {
-    // A variable endpoint with NOTHING to bind it (the surrounding pattern produces
-    // no row binding `?e`) has no endpoint to call: the verbatim path errors
-    // (non-SILENT) / yields the identity (SILENT). (sq-d4p)
+    // A variable endpoint with NOTHING to bind it has no endpoint to call: the verbatim
+    // path errors (non-SILENT) / yields the identity (SILENT). (sq-d4p)
     let g = Graph::load_str("@prefix ex: <http://ex/> . ex:a a ex:T .", "turtle").unwrap();
-    // No `ex:ep` data => `?s ex:ep ?e` yields 0 rows => empty left => verbatim path.
     let p = pattern(
         "PREFIX ex: <http://ex/> SELECT ?s WHERE \
-             { ?s a ex:T . ?s ex:ep ?e . SERVICE ?e { ?s ex:p ?o } }",
+             { ?s a ex:T . SERVICE ?e { ?s ex:p ?o } }",
     );
     let err = eval_select(&g, &p).unwrap_err();
     assert!(err.contains("variable endpoint"), "got: {err}");
@@ -418,9 +416,9 @@ fn variable_endpoint_unbound_top_level_errors() {
     // SILENT variable endpoint -> identity, no error.
     let p2 = pattern(
         "PREFIX ex: <http://ex/> SELECT ?s WHERE \
-             { ?s a ex:T . ?s ex:ep ?e . SERVICE SILENT ?e { ?s ex:p ?o } }",
+             { ?s a ex:T . SERVICE SILENT ?e { ?s ex:p ?o } }",
     );
-    assert!(eval_select(&g, &p2).is_ok());
+    assert_eq!(eval_select(&g, &p2).unwrap().rows.len(), 1);
 }
 
 // ---------------------------------------------------------------------
@@ -760,4 +758,296 @@ fn budget_remaining_timeout_reflects_deadline() {
             assert_eq!(budget::remaining_timeout(), Some(Duration::ZERO));
         })
     })
+}
+
+/// `SERVICE <graph>` over two endpoints means what `GRAPH <graph>` means in a dataset that holds
+/// their data.
+/// Runs `run` with `<http://r1/>` answering from `remote`; returns the queries it was sent too.
+fn with_remote<R>(remote: &str, run: impl FnOnce() -> R) -> (R, Vec<String>) {
+    let seen = Rc::new(RefCell::new(Vec::new()));
+    let graph = Graph::load_str(remote, "turtle").unwrap();
+    let _guard = service_transport::install(Box::new(RemoteByEndpoint {
+        graphs: [("http://r1/".to_owned(), graph)].into(),
+        seen: Rc::clone(&seen),
+    }));
+    let result = run();
+    let sent = seen
+        .borrow()
+        .iter()
+        .map(|(_, query)| query.clone())
+        .collect();
+    (result, sent)
+}
+
+#[test]
+fn nothing_to_join_sends_no_request() {
+    let local = Graph::load_str("<e:a> <e:ep> <http://r1/> ; <e:p> _:b .", "turtle").unwrap();
+    for query in [
+        "SELECT * { ?s <e:none> ?o . SERVICE <http://r1/> { ?x <e:p> ?y } }",
+        "SELECT * { ?s <e:none> ?o . SERVICE <http://r1/> { ?s <e:p> ?y } }",
+        "SELECT * { ?s <e:none> ?e . SERVICE ?e { ?s <e:p> ?y } }",
+        // The endpoint cannot know a local blank node.
+        "SELECT * { ?s <e:p> ?b . SERVICE <http://r1/> { ?b <e:p> ?y } }",
+    ] {
+        let (result, sent) = with_remote("_:b <e:p> 1 .", || crate::query(&local, query));
+        assert_eq!((result.unwrap().rows.len(), sent), (0, vec![]), "{query}");
+    }
+}
+
+#[test]
+fn silent_keeps_solutions_whose_endpoint_is_no_iri() {
+    let local = Graph::load_str("<e:a> <e:ep> <http://r1/>, \"r1\", 1 .", "turtle").unwrap();
+    let query = "SELECT * { <e:a> <e:ep> ?e . SERVICE SILENT ?e { <e:a> <e:p> ?x } }";
+    let (result, sent) = with_remote("<e:a> <e:p> 1, 2 .", || crate::query(&local, query));
+    assert_eq!((result.unwrap().rows.len(), sent.len()), (4, 1));
+}
+
+#[test]
+fn remote_blank_nodes_stay_apart_from_local_ones() {
+    let local = Graph::load_str("_:b0 <e:local> 1 .", "turtle").unwrap();
+    let insert = "INSERT { ?s <e:p> ?o } WHERE { SERVICE <http://r1/> { ?s <e:p> ?o } }";
+    let (updated, _) = with_remote("_:b0 <e:p> 1, 2 .", || crate::update(&local, insert));
+    let updated = updated.unwrap();
+    let count = |query| crate::query(&updated, query).unwrap().rows.len();
+    assert_eq!(count("SELECT DISTINCT ?s { ?s ?p ?o }"), 2);
+    assert_eq!(count("SELECT * { ?s <e:p> 1, 2 }"), 1);
+}
+
+#[test]
+fn literals_with_a_direction_are_compared_here() {
+    let data = "<e:a> <e:p> \"x\"@en--ltr . <e:b> <e:p> \"y\"@en--ltr .";
+    let local = Graph::load_str("<e:l> <e:p> \"x\"@en--ltr .", "turtle").unwrap();
+    for query in [
+        "SELECT * { <e:l> <e:p> ?x . SERVICE <http://r1/> { ?s <e:p> ?x } }",
+        "SELECT * { <e:l> <e:p> ?x . BIND(<e:a> AS ?s) FILTER EXISTS { SERVICE <http://r1/> { ?s <e:p> ?x } } }",
+    ] {
+        let (result, sent) = with_remote(data, || crate::query(&local, query));
+        assert_eq!(result.unwrap().rows.len(), 1, "{query}");
+        assert!(sent.iter().all(|query| !query.contains("ltr")), "{sent:?}");
+    }
+}
+
+#[test]
+fn a_limit_on_endpoints_refuses_them_in_exists() {
+    let local = Graph::load_str("<e:a> <e:ep> <http://r1/> .", "turtle").unwrap();
+    let query = "SELECT * { ?s <e:ep> ?e . FILTER EXISTS { SERVICE ?e { ?s <e:p> 1 } } }";
+    let ask = || crate::query(&local, query);
+    let (result, sent) = with_remote("<e:a> <e:p> 1 .", ask);
+    assert_eq!((result.unwrap().rows.len(), sent.len()), (1, 1));
+    let (result, sent) = with_remote("<e:a> <e:p> 1 .", || {
+        sparq_engine_service::service::with_service_remote_request_cap(1, ask)
+    });
+    assert!(result.unwrap_err().contains("variable endpoint"));
+    assert!(sent.is_empty());
+}
+
+/// `SERVICE <iri> { P }` over some data equals `GRAPH <iri> { P }` over a dataset that holds it.
+mod like_named_graphs {
+    use super::*;
+
+    const LOCAL: &str = "
+        <e:1> <e:p> <e:2>, 1 ; <e:q> 2 ; <e:ep> <http://r1/> .
+        <e:2> <e:p> <e:3> ; <e:q> 1, \"a\"@en ; <e:ep> <http://r2/> .
+        <e:3> <e:q> _:b0 ; <e:ep> <http://r1/>, <http://r2/> .
+        _:b0 <e:p> <e:1> ; <e:q> 3 .";
+    const FIRST: &str = "
+        <e:1> <e:p> 1 ; <e:q> 2 .
+        <e:2> <e:p> <e:1>, 2 ; <e:q> _:b0 .
+        _:b0 <e:q> 3 ; <e:p> <e:3> .
+        <e:4> <e:p> <e:2> .";
+    const SECOND: &str = "
+        <e:1> <e:p> <e:2> ; <e:q> 1 .
+        <e:3> <e:p> \"a\"@en ; <e:q> 2, 3 .
+        _:b0 <e:q> 3 ; <e:p> <e:3> .";
+
+    struct Random {
+        state: u64,
+        /// Whether groups may give variables values, which has no agreed meaning in `EXISTS`.
+        assigns: bool,
+    }
+    impl Random {
+        fn below(&mut self, n: u64) -> u64 {
+            self.state = self
+                .state
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            (self.state >> 33) % n
+        }
+        fn pick<'a>(&mut self, from: &[&'a str]) -> &'a str {
+            from[self.below(from.len() as u64) as usize]
+        }
+        fn var(&mut self) -> &'static str {
+            self.pick(&["?x", "?y", "?z", "?w"])
+        }
+        fn triple(&mut self) -> String {
+            let s = self.pick(&["?x", "?x", "?y", "?z", "<e:1>", "<e:2>"]);
+            let p = [
+                "<e:p>",
+                "<e:q>",
+                "<e:p>|<e:q>",
+                "<e:p>+",
+                "<e:p>/<e:q>",
+                "^<e:p>",
+                "?v",
+                "<e:p>?",
+            ];
+            let p = self.pick(&p[..if self.assigns { 8 } else { 7 }]);
+            let o = self.pick(&["?y", "?y", "?z", "?w", "?x", "1", "<e:2>", "[]"]);
+            format!("{s} {p} {o} .")
+        }
+        fn condition(&mut self, depth: u64) -> String {
+            let (a, b) = (self.var(), self.var());
+            match self.below(if depth > 0 { 8 } else { 6 }) {
+                0 => format!("BOUND({a})"),
+                1 => format!("!BOUND({a})"),
+                2 => format!("{a} = {b}"),
+                3 => format!("{a} != {b}"),
+                4 => format!("isLiteral({a}) || {b} < 3"),
+                5 => format!("COALESCE({a}, 2) = 2"),
+                6 => format!("EXISTS {{ {} }}", self.group(depth - 1)),
+                _ => format!("NOT EXISTS {{ {} }}", self.group(depth - 1)),
+            }
+        }
+        fn group(&mut self, depth: u64) -> String {
+            let mut out = String::new();
+            for _ in 0..=self.below(2) {
+                let kind = match (depth, self.assigns) {
+                    (0, true) => self.below(5),
+                    (0, false) => self.below(4),
+                    (_, true) => self.below(13),
+                    (_, false) => [0, 1, 2, 3, 5, 6, 7, 9][self.below(8) as usize],
+                };
+                out += &match kind {
+                    0..=2 => self.triple(),
+                    3 => format!("FILTER({})", self.condition(depth)),
+                    4 => match self.below(3) {
+                        0 => format!("VALUES {} {{ 1 <e:1> UNDEF }}", self.var()),
+                        1 => format!("BIND({} AS {})", self.var(), self.var()),
+                        _ => format!("BIND(1 AS {})", self.var()),
+                    },
+                    5 | 6 => format!("OPTIONAL {{ {} }}", self.group(depth - 1)),
+                    7 => format!(
+                        "{{ {} }} UNION {{ {} }}",
+                        self.group(depth - 1),
+                        self.group(depth - 1)
+                    ),
+                    8 => format!("MINUS {{ {} }}", self.group(depth - 1)),
+                    9 => format!("{{ {} }}", self.group(depth - 1)),
+                    10 => format!(
+                        "{{ SELECT {} {} {{ {} }} }}",
+                        self.pick(&["", "DISTINCT"]),
+                        self.var(),
+                        self.group(depth - 1)
+                    ),
+                    11 => format!(
+                        "{{ SELECT {0} (COUNT(*) AS ?n) {{ {1} }} GROUP BY {0} }}",
+                        self.var(),
+                        self.group(depth - 1)
+                    ),
+                    _ => format!("{} {}", self.triple(), self.triple()),
+                };
+                out.push(' ');
+            }
+            out
+        }
+        fn service(&mut self, depth: u64) -> String {
+            let endpoint = self.pick(&["<http://r1/>", "<http://r1/>", "<http://r2/>", "?e"]);
+            format!("SERVICE {endpoint} {{ {} }}", self.group(depth))
+        }
+        fn query(&mut self) -> String {
+            let left = format!("{} {}", self.pick(&["", "?x <e:ep> ?e ."]), self.triple());
+            let shape = self.below(12);
+            self.assigns = shape != 10;
+            let service = self.service(2);
+            let body = match shape {
+                0..=3 => format!("{left} {service}"),
+                4 => format!("{service} {left}"),
+                5 | 6 => format!("{left} OPTIONAL {{ {service} }}"),
+                7 => format!(
+                    "{left} OPTIONAL {{ {service} FILTER({}) }}",
+                    self.condition(0)
+                ),
+                8 => format!("{left} MINUS {{ {service} }}"),
+                9 => format!(
+                    "{left} SERVICE <http://r1/> {{ {} }} SERVICE <http://r2/> {{ {} }}",
+                    self.group(1),
+                    self.group(1)
+                ),
+                10 => format!(
+                    "{left} FILTER({}EXISTS {{ {service} }})",
+                    self.pick(&["", "NOT "])
+                ),
+                _ => format!(
+                    "{{ {left} }} UNION {{ {left} {service} }} {}",
+                    self.triple()
+                ),
+            };
+            format!("SELECT * WHERE {{ {body} }}")
+        }
+    }
+
+    fn rows(result: &QueryResult) -> Vec<String> {
+        let mut order: Vec<_> = (0..result.vars.len()).collect();
+        order.sort_by_key(|&i| result.vars[i].as_str().to_owned());
+        let cell = |t: &Option<Term>| match t {
+            None => "-".into(),
+            Some(Term::BlankNode(_)) => "[]".into(),
+            Some(t) => t.to_string(),
+        };
+        let mut rows: Vec<String> = result
+            .rows
+            .iter()
+            .map(|row| {
+                order
+                    .iter()
+                    .map(|&i| format!("{}={}", result.vars[i], cell(&row[i])))
+                    .collect::<Vec<_>>()
+                    .join(" ")
+            })
+            .collect();
+        rows.sort();
+        rows
+    }
+
+    #[test]
+    fn a_service_answers_like_a_named_graph() {
+        let local = Graph::load_str(LOCAL, "turtle").unwrap();
+        let named = |iri: &str, text: &str, label: &str| {
+            format!("GRAPH <{iri}> {{ {} }}\n", text.replace("_:b0", label))
+        };
+        let (first, second) = (
+            named("http://r1/", FIRST, "_:one"),
+            named("http://r2/", SECOND, "_:two"),
+        );
+        let dataset = Graph::load_dataset(&format!("{LOCAL}\n{first}{second}"), "trig").unwrap();
+        let graphs = [("http://r1/", FIRST), ("http://r2/", SECOND)]
+            .map(|(iri, text)| (iri.to_owned(), Graph::load_str(text, "turtle").unwrap()));
+        let _guard = service_transport::install(Box::new(RemoteByEndpoint {
+            graphs: graphs.into(),
+            seen: Rc::default(),
+        }));
+        let mut with_rows = 0;
+        for seed in 0..2000_u64 {
+            let mut random = Random {
+                state: seed.wrapping_mul(0x9e37_79b9_7f4a_7c15),
+                assigns: true,
+            };
+            let query = random.query();
+            // The endpoint of `SERVICE ?e` must have a value where it stands.
+            let unbound = query.contains("SERVICE ?e")
+                && (!query.contains("<e:ep>") || query.contains("MINUS { SERVICE ?e"));
+            if unbound || spargebra::SparqlParser::new().parse_query(&query).is_err() {
+                continue;
+            }
+            let expected = crate::query(&dataset, &query.replace("SERVICE", "GRAPH")).unwrap();
+            let block = 1 + random.below(3) as usize;
+            let found =
+                sparq_engine_service::service::with_service_bound_join_block_size(block, || {
+                    crate::query(&local, &query).unwrap_or_else(|e| panic!("{e}: {query}"))
+                });
+            with_rows += usize::from(!expected.rows.is_empty());
+            assert_eq!(rows(&found), rows(&expected), "{query}");
+        }
+        assert!(with_rows > 500, "{with_rows}");
+    }
 }
