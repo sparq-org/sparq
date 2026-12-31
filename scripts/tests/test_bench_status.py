@@ -58,8 +58,11 @@ fi''')
         cli = self.stub("cli", 'printf "%s" "$native" > "${!#}"')
         out = self.root / "bench/competitor-results"
 
-        def document(names):
-            return json.dumps({"queries": [{"name": n, "rows": 0, "min_micros": 1} for n in names]})
+        def document(engine, names):
+            rows = None if names == "null" else 0
+            results = {"queries": [{"name": n, "rows": rows, "min_micros": 1}
+                                   for n in ("ab" if names == "null" else names)]}
+            return json.dumps(results if engine == "native" else {"engine": engine, "results": results})
 
         for engine, names, rc in (("pyoxigraph", "a", "0"), ("native", "a", "0"),
                                   ("sparq", "aa", "0"), ("sparq", "ac", "0"), ("native", "null", "0"), ("sparq", "ab", "1"), ("sparq", "ab", "0")):
@@ -67,8 +70,8 @@ fi''')
                 if out.is_dir():
                     for path in out.glob("*.json"):
                         path.unlink()
-                docs = dict.fromkeys(("sparq", "pyoxigraph", "native"), document("ab"))
-                docs[engine] = document("ab").replace('"rows": 0', '"rows": null') if names == "null" else document(names)
+                docs = {e: document(e, names if engine == e else "ab")
+                        for e in ("sparq", "pyoxigraph", "native")}
                 proc = self.invoke(runner, "--smoke", PYBENCH_PYTHON=py, CLI=cli,
                                    QUERIES="a b", COMPARE_RC=rc, **docs)
                 if names == "ab" and rc == "0":
@@ -114,6 +117,24 @@ exit "$RC"''')
 esac''')
         result = self.invoke(self.copy("wikidata-8b/scripts/run.sh"), EXECUTE="1", SPARQ_SHA="rev")
         self.assertEqual(result.returncode, 3, result.stdout)
+
+    def test_validation_exit(self):
+        source = (BENCH / "wikidata-8b/scripts/remote-8b.sh").read_text()
+        header = source[:source.index('step "re-arm')]
+        queries = source[source.index('if [ "$RC" -eq 0 ]; then'):source.index('[ "$DRY" = 1 ] || kill')]
+        package = source[source.index('step "package results"'):]
+        driver = self.write("validate", header + queries.replace("/usr/bin/time -v ", "") + "\n" + package)
+        cli = self.stub("cli", '[[ "$3" != *P31* ]] || exit "$QUERY_RC"')
+        for rc in (0, 7):
+            with self.subTest(rc=rc):
+                home = self.root / str(rc)
+                proc = self.invoke(driver, "rev", HOME=str(home), CLI=cli, RC="0",
+                                   QUERY_RC=str(rc), DRY_RUN="0")
+                self.assertEqual(proc.returncode, rc, proc.stdout)
+                self.assertTrue((home / "results.tgz").is_file())
+                self.assertEqual((home / "r/queries-8B.log").read_text().count("Q[8B]"), 3)
+                self.assertTrue((home / "DONE").exists())
+                self.assertEqual((home / "r/abort.txt").exists(), rc != 0)
 
     def test_remote_exit(self):
         source = (BENCH / "wikidata-8b/scripts/remote-8b.sh").read_text()

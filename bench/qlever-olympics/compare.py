@@ -82,7 +82,7 @@ def qlever_run(sparql):
 
 
 def sparq_bench(queries_dir, mode):
-    """Runs sparq-cli bench; returns ({name:(rows,micros)}, load_line). Fails hard."""
+    """Return the result size and time per query. JSON mode measures size in bytes."""
     proc = subprocess.run(
         [str(SPARQ_CLI), "bench", str(DATA), "ntriples", str(queries_dir), str(ITERS), mode],
         capture_output=True, text=True,
@@ -136,11 +136,12 @@ def report(rows):
 def run_endtoend():
     print(f"# end-to-end (both serialise full SPARQL JSON) — min of {ITERS} cold runs\n")
     sparq, load = sparq_bench(HERE / "queries", "json")
+    counts, _ = sparq_bench(HERE / "queries", "count")
     print(f"sparq:  {load}\nqlever: Docker server on :{PORT}\n")
     rows = []
     for path in sorted((HERE / "queries").glob("*.rq")):
         name = path.stem
-        srows, smicros = sparq.get(name, ("MISSING", "nan"))
+        srows, smicros = counts[name][0], sparq[name][1]
         qsize, _, qms = qlever_run(path.read_text())
         sms = float(smicros) / 1000.0 if smicros not in ("nan", "ERROR", "MISSING") else float("nan")
         ok = str(srows) == str(qsize)

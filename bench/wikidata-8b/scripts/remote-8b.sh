@@ -176,7 +176,7 @@ if [ "$RC" -eq 0 ]; then
     'SELECT (COUNT(*) AS ?c) WHERE { ?s <http://www.w3.org/2000/01/rdf-schema#label> ?o }'; do
     if [ "$DRY" = 1 ]; then echo "DRY+ /usr/bin/time -v $CLI query-mmap ~/idx \"$q\""; else
       echo "Q[8B]: $q" >> "$R/queries-8B.log"
-      /usr/bin/time -v "$CLI" query-mmap "$HOME/idx" "$q" >> "$R/queries-8B.log" 2>&1
+      /usr/bin/time -v "$CLI" query-mmap "$HOME/idx" "$q" >> "$R/queries-8B.log" 2>&1 || RC=$?
     fi
   done
   X "tail -60 '$R/queries-8B.log' | tee -a '$R/builds.txt'"

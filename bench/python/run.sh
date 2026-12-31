@@ -101,7 +101,8 @@ import sys
 
 expected = sorted(p.stem for p in Path(sys.argv[1]).glob("*.rq"))
 for path in sys.argv[2:]:
-    queries = json.loads(Path(path).read_text())["queries"]
+    doc = json.loads(Path(path).read_text())
+    queries = (doc if Path(path).name == "cli.json" else doc["results"])["queries"]
     if sorted(q["name"] for q in queries) != expected or any(q.get("rows") is None for q in queries):
         sys.exit(f"{path}: missing, duplicate or unexpected query results")
 PY

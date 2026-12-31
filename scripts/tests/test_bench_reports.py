@@ -81,6 +81,20 @@ class QLeverTests(unittest.TestCase):
             mod = importlib.util.module_from_spec(spec)
             with patch.object(sys, "argv", ["compare.py", "1"]):
                 spec.loader.exec_module(mod)
+            with self.subTest(suite=suite, case="endtoend"), tempfile.TemporaryDirectory() as tmp:
+                queries = Path(tmp) / "queries"
+                queries.mkdir()
+                (queries / "q.rq").write_text("SELECT (COUNT(*) AS ?c) WHERE { ?s ?p ?o }")
+
+                def bench(path, mode):
+                    self.assertEqual(path, queries)
+                    return {"q": {"json": ("128", "5000"), "count": ("1", "10")}[mode]}, ""
+
+                with (patch.object(mod, "HERE", Path(tmp)), patch.object(mod, "sparq_bench", bench),
+                      patch.object(mod, "qlever_run", return_value=(1, "42", 3)),
+                      patch.object(mod, "report") as report, contextlib.redirect_stdout(io.StringIO())):
+                    mod.run_endtoend()
+                    report.assert_called_once_with([("q", "1", 1, True, 5, 3)])
             for meta in ({"result-size-total": 0}, {"query-time-ms": 1},
                          {"query-time-ms": "NaN", "result-size-total": 0}):
                 with self.subTest(suite=suite, meta=meta):
