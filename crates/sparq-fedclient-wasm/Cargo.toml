@@ -10,7 +10,7 @@ publish = false
 crate-type = ["cdylib", "rlib"]
 
 [dependencies]
-sparq-fedclient = { path = "../sparq-fedclient", features = ["fedclient"] }
+sparq-fedclient = { path = "../sparq-fedclient", features = ["federate"] }
 sparq-fedplan = { path = "../sparq-fedplan", features = ["fedplan"] }
 oxttl.workspace = true
 sparq-core = { path = "../sparq-core", default-features = false, features = ["untrusted-rdf"] }
