@@ -29,7 +29,7 @@ use crate::error::{JsonLdError, JsonLdErrorCode as E};
 use crate::fx::FxMap;
 use crate::json::{position, Json};
 use crate::loader::DocumentLoader;
-use crate::options::JsonLdOptions;
+use crate::options::{JsonLdOptions, ProcessingMode};
 use crate::to_rdf::limits;
 use std::borrow::Cow;
 use std::cell::LazyCell;
@@ -506,11 +506,17 @@ fn expand_object(
             if active_property == Some("@reverse") {
                 return Err(JsonLdError::new(E::InvalidReversePropertyMap));
             }
+            // JSON-LD 1.0 has neither keyword.
+            let legacy = ctx.options.processing_mode == ProcessingMode::JsonLd10;
+            if legacy && matches!(&*expanded_property, "@included" | "@direction") {
+                continue;
+            }
             // step 13.4.2: colliding keywords (except the mergeable @included / @type). A
             // @reverse map collides with another one only, not with entries of reverse terms, or
             // the order of the members would decide.
             let collides = match &*expanded_property {
-                "@included" | "@type" => false,
+                "@included" => false,
+                "@type" if !legacy => false,
                 "@reverse" => std::mem::replace(&mut node_fields.explicit_reverse, true),
                 keyword => obj_get(result, keyword).is_some(),
             };
@@ -802,6 +808,9 @@ fn expand_keyword(
         "@value" => {
             // step 13.4.7: a @json-typed node keeps its value verbatim.
             if input_is_json {
+                if ctx.options.processing_mode == ProcessingMode::JsonLd10 {
+                    return Err(JsonLdError::new(E::InvalidValueObjectValue));
+                }
                 set_obj(result, "@value", value.clone());
             } else if value.is_null() {
                 set_obj(result, "@value", Json::null());

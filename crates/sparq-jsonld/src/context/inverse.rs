@@ -639,7 +639,8 @@ pub(crate) fn try_compact_iri(
         containers.push("@none");
         // steps 2.10-2.11 (JSON-LD 1.1): an un-indexed value may still live in an
         // @index container; a lone-@value map may still live in a @language container.
-        if !is_map || !has_index {
+        let current = mode != ProcessingMode::JsonLd10;
+        if current && (!is_map || !has_index) {
             containers.push("@index");
             containers.push("@index@set");
         }
@@ -648,7 +649,7 @@ pub(crate) fn try_compact_iri(
         // boolean must not be offered the @language containers.
         let lone_value_map = matches!(value, Some(Json::Obj(m)) if m.len() == 1)
             && matches!(value.and_then(|v| v.get("@value")), Some(Json::Str(_)));
-        if lone_value_map {
+        if current && lone_value_map {
             containers.push("@language");
             containers.push("@language@set");
         }

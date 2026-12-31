@@ -14,7 +14,7 @@
 //! the options (`compactArrays`, `compactToRelative`, `ordered`).
 
 use sparq_jsonld::compact::{compact, compact_expanded};
-use sparq_jsonld::{Json, JsonLdError, JsonLdErrorCode, JsonLdOptions, NoopLoader};
+use sparq_jsonld::{Json, JsonLdError, JsonLdErrorCode, JsonLdOptions, NoopLoader, ProcessingMode};
 
 mod common;
 
@@ -945,4 +945,15 @@ fn a_lone_node_stays_below_a_context_that_does_not_propagate() {
     let got = run_default(input, context);
     let nodes = r#"[{"@id":"http://ex/a","http://ex/p":"v"}]"#;
     assert_eq!(got, format!(r#"{{"@context":{context},"@graph":{nodes}}}"#));
+}
+
+#[test]
+fn only_1_1_writes_values_without_a_key_in_a_map() {
+    let context = r#"{"i":{"@id":"http://ex/i","@container":"@index"},"l":{"@id":"http://ex/l","@container":"@language"}}"#;
+    let input = r#"[{"http://ex/i":[{"@value":"x"}],"http://ex/l":[{"@value":"y"}]}]"#;
+    let mut opts = JsonLdOptions::default();
+    let written = |opts: &JsonLdOptions| run(input, context, opts).replace(&format!(r#""@context":{context},"#), "");
+    assert_eq!(written(&opts), r#"{"i":{"@none":"x"},"l":{"@none":"y"}}"#);
+    opts.processing_mode = ProcessingMode::JsonLd10;
+    assert_eq!(written(&opts), r#"{"http://ex/i":"x","http://ex/l":"y"}"#);
 }

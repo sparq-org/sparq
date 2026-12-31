@@ -966,6 +966,32 @@ fn language_maps_are_valid_in_1_0_mode() {
 }
 
 #[test]
+fn keywords_of_1_1_are_left_out_in_1_0_mode() {
+    let mut opts = JsonLdOptions::default();
+    opts.processing_mode = ProcessingMode::JsonLd10;
+    for (input, expected) in [
+        (r#"{"http://ex/p": {"@value": "x", "@direction": "rtl"}}"#, r#"[{"http://ex/p": [{"@value": "x"}]}]"#),
+        // What is left out is not read either.
+        (r#"{"http://ex/p": {"@value": "x", "@direction": 1}}"#, r#"[{"http://ex/p": [{"@value": "x"}]}]"#),
+        (r#"{"@id": "http://ex/s", "@included": 1, "http://ex/p": 1}"#, r#"[{"@id": "http://ex/s", "http://ex/p": [{"@value": 1}]}]"#),
+    ] {
+        let got = expand(&json(input), &opts, &NoopLoader).expect(input);
+        assert_eq!(canon(&got), canon(&json(expected)), "{input}");
+    }
+}
+
+#[test]
+fn only_1_1_merges_types_and_reads_json_literals() {
+    let types = r#"{"@context": {"a": "@type", "b": "@type"}, "a": "http://ex/A", "b": "http://ex/B"}"#;
+    assert_error_1_0(types, JsonLdErrorCode::CollidingKeywords);
+    let literal = r#"{"http://ex/p": {"@value": {}, "@type": "@json"}}"#;
+    assert_error_1_0(literal, JsonLdErrorCode::InvalidValueObjectValue);
+    for input in [types, literal] {
+        expand(&json(input), &JsonLdOptions::default(), &NoopLoader).expect(input);
+    }
+}
+
+#[test]
 fn relative_vocab_is_invalid_in_1_0_mode() {
     // §4.1.2 step 5.8 tests the RAW value: "if value is neither an IRI nor a blank node
     // identifier, an invalid vocab mapping error". Resolving a relative reference (the

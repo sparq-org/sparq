@@ -31,6 +31,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     IRI that the context defines as a term with another meaning.
   - A frame with `@reverse` lists every node that refers to the framed one. Those already embedded
     elsewhere, and the node itself, were left out, and `@embed` had no effect there.
+- **sparq-jsonld:** the mode `json-ld-1.0` follows the algorithms in every place where they name
+  it. It reads language maps, which it refused, and leaves out `@direction` and `@included`. A JSON
+  literal or a second entry for `@type` is an error there, and compaction puts no value without a
+  language tag or an index into a map.
 
 ## [0.2.0] - 2026-12-30
 
