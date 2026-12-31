@@ -87,14 +87,14 @@ Validation scans lexicals on decode. Cached values avoid per-row parsing. [Numer
   over a model impl — `cargo kani -p sparq-substrate --features compare` (sq-sqtk2.4 + sq-wjl8i).
   Boundaries: they cover the shared ALGORITHM over the bounded model, not the engine's `Value`
   impl, and assume `strict_cmp`'s sq-2k5py TOTALITY contract within the dateTime/date kinds.
+- **`xpath-regex`** — `xpath_regex` rewrites XPath's patterns and replacements for the `regex` crate.
 - **`overhead`** — the **zero-overhead DELTA harness** (the substrate half of the
   sparq-engine-systems paper §8): `overhead::OverheadReport::run` measures each shared kernel
   against a hand-SPECIALISED pre-extraction equivalent (SAME algorithm + data structure,
   generalisation removed) and emits the house JSON envelope with `substrate.overhead_<kernel>`
   records. It MEASURES the "zero measured marginal overhead" claim; a non-zero delta carries an
-  honest `root_cause`, never bent to the claim. Implies `join`+`numeric`+`compare`; links no new
-  dep. Run: `cargo run -p sparq-substrate --example substrate_overhead --features overhead
-  --release -- --json` (add `--canonical` only on a dedicated quiet host). sq-atjue
+  honest `root_cause`. Implies `join`+`numeric`+`compare`. Run: `cargo run -p sparq-substrate
+  --example substrate_overhead --features overhead --release -- --json` (`--canonical` on a quiet host).
 
 All features are **off by default**. The crate is `forbid(unsafe_code)`.
 
