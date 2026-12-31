@@ -1,15 +1,14 @@
 {
  "pr": 8178,
- "sha": "cd1b573e46cc173861db830b0f4da77bea120142",
+ "sha": "9e312aafb033fc97d0c22df0a7085489db0b3f4e",
  "title": "perf(core,engine): apply large updates in linear time",
  "message": "",
  "thread": "cmsg_01SxfworQBfyevnJT75QXMSGYKgvZMFGGRm4EsQyYrRpTu",
  "joined": "2026-12-31T01:17:55.125031+00:00",
- "hold_from": "2026-12-31T02:21:06.222890+00:00",
+ "hold_from": "2026-12-31T05:55:56.715672+00:00",
  "reruns": 0,
  "built_with": "",
  "fixes_main": "",
- "note": "waits for #7953, which is before it: both change crates/sparq-core/",
- "side_check_ok": "",
- "state": "waiting"
+ "note": "",
+ "side_check_ok": ""
 }
