@@ -9,7 +9,7 @@
  "reruns": 1,
  "built_with": "",
  "fixes_main": "",
- "note": "waiting for ci-fast to finish",
+ "note": "conflicts with main, resolve it and get the new head reviewed",
  "side_check_ok": "",
  "requested": [
   53051926384,
@@ -19,5 +19,5 @@
   53051926447,
   1
  ],
- "state": "waiting"
+ "state": "stuck"
 }
