@@ -1816,3 +1816,136 @@ fn flatten_or(c: Nnf, out: &mut Vec<Nnf>) {
         c => out.push(c),
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::owl2dl::extract;
+    use sparq_core::Graph;
+
+    fn read(body: &str) -> (Dict, Ontology) {
+        let body = format!(
+            "@prefix : <http://ex/> . @prefix owl: <http://www.w3.org/2002/07/owl#> .
+             @prefix rdfs: <http://www.w3.org/2000/01/rdf-schema#> .
+             :A a owl:Class . :B a owl:Class . {body}"
+        );
+        let (dict, triples) = Graph::parse_to_triples(&body, "turtle").unwrap();
+        let onto = extract(&dict, &triples).unwrap();
+        (dict, onto)
+    }
+
+    fn clauses(body: &str) -> Result<Clauses, Unsupported> {
+        let (dict, onto) = read(body);
+        let work = Cell::new(0);
+        clausify(&dict, &onto, u64::MAX, DatatypeMap::Owl2, &work)
+    }
+
+    /// `:A ⊑ …`, a union of restrictions, each on a property of its own.
+    fn union(class: &str, restrictions: &[String]) -> String {
+        let mut body = String::new();
+        for i in 0..restrictions.len() {
+            body += &format!(":p{i} a owl:{class}Property .\n");
+        }
+        body += ":A rdfs:subClassOf [ a owl:Class ; owl:unionOf (";
+        for (i, r) in restrictions.iter().enumerate() {
+            body += &format!(" [ a owl:Restriction ; owl:onProperty :p{i} ; {r} ]\n");
+        }
+        body + ") ] ."
+    }
+
+    /// `≤n p` needs `n + 1` successors in its clause and `∀p.C` one, and the axiom that has
+    /// more than fit is the one refused.
+    #[test]
+    fn a_clause_has_at_most_so_many_successors() {
+        let most = |n: u32| format!("owl:maxCardinality {n}");
+        let mut full = vec![most(MAX_CARDINALITY); 15];
+        full.push(most(MAX_CLAUSE_VARS - 15 * (MAX_CARDINALITY + 1) - 1));
+        for class in ["Object", "Datatype"] {
+            let c = clauses(&union(class, &full)).unwrap();
+            let widest = c.clauses.iter().max_by_key(|c| c.n_y).unwrap();
+            assert_eq!(u32::from(widest.n_y), MAX_CLAUSE_VARS);
+            // Successors of one restriction are matched in one order only.
+            let first = |y: &u16| y.is_multiple_of(MAX_CARDINALITY as u16 + 1);
+            let ordered: Vec<u16> = (0..widest.n_y).filter(|y| !first(y)).collect();
+            assert_eq!(widest.ordered, ordered);
+            for more in [1, 2, 9] {
+                let mut wide = full.clone();
+                wide[15] = most(MAX_CLAUSE_VARS - 15 * (MAX_CARDINALITY + 1) - 1 + more);
+                let body = format!(":B rdfs:subClassOf :A . {}", union(class, &wide));
+                let refused = clauses(&body).unwrap_err();
+                assert_eq!(refused.kind, Refusal::Fragment);
+                let (_, onto) = read(&body);
+                assert!(matches!(
+                    onto.axioms[refused.axiom].axiom,
+                    Axiom::SubClassOf(_, ClassExpression::UnionOf(_))
+                ));
+            }
+        }
+        let all = |n: u32| vec!["owl:allValuesFrom :B".to_owned(); n as usize];
+        let c = clauses(&union("Object", &all(MAX_CLAUSE_VARS))).unwrap();
+        let widest = c.clauses.iter().map(|c| c.n_y).max().unwrap();
+        assert_eq!(u32::from(widest), MAX_CLAUSE_VARS);
+        for more in [1, 2, 9] {
+            let refused = clauses(&union("Object", &all(MAX_CLAUSE_VARS + more))).unwrap_err();
+            assert_eq!(refused.kind, Refusal::Fragment);
+        }
+    }
+
+    #[test]
+    fn a_cardinality_up_to_the_limit_is_translated() {
+        for (n, fits) in [
+            (1, true),
+            (MAX_CARDINALITY, true),
+            (MAX_CARDINALITY + 1, false),
+        ] {
+            for kind in ["min", "max"] {
+                let body = union("Object", &[format!("owl:{kind}Cardinality {n}")]);
+                assert_eq!(clauses(&body).is_ok(), fits, "{kind} {n}");
+            }
+        }
+    }
+
+    #[test]
+    fn an_automaton_is_too_big_past_its_limits() {
+        let nfa = |states, trans, eps| Nfa {
+            states,
+            trans: vec![(0, Role { idx: 0, inv: false }, 1); trans],
+            eps: vec![(0, 1); eps],
+        };
+        let most = 4 * MAX_AUTOMATON_STATES as usize;
+        assert!(!nfa(MAX_AUTOMATON_STATES, most, 0).too_big());
+        assert!(!nfa(2, most - 9, 9).too_big());
+        for a in [
+            nfa(MAX_AUTOMATON_STATES + 1, 0, 0),
+            nfa(MAX_AUTOMATON_STATES + 2, 0, 0),
+            nfa(2, most - 9, 10),
+            nfa(2, 10, most),
+            nfa(2, most + 5, 0),
+        ] {
+            assert!(a.too_big());
+        }
+    }
+
+    /// `R ∘ S ∘ R ⊑ R` is no transitivity. The profile check refuses it before, but the
+    /// translation doesn't rely on that.
+    #[test]
+    fn a_chain_between_two_uses_of_its_own_property_is_refused() {
+        let chain = |parts: &str| {
+            clauses(&format!(
+                ":r a owl:ObjectProperty . :s a owl:ObjectProperty .
+                 :r owl:propertyChainAxiom ( {parts} ) .
+                 :A rdfs:subClassOf [ a owl:Restriction ; owl:onProperty :r ; owl:allValuesFrom :B ] ."
+            ))
+        };
+        for parts in [":r :r", ":r :s", ":s :r", ":s :s", ":r :s :s"] {
+            assert!(chain(parts).is_ok(), "{parts}");
+        }
+        for parts in [":r :s :r", ":r :r :r", ":s :r :s"] {
+            let refused = chain(parts).unwrap_err();
+            assert_eq!(
+                refused.construct, "an irregular property hierarchy",
+                "{parts}"
+            );
+        }
+    }
+}

@@ -1008,4 +1008,28 @@ mod tests {
             Some(true)
         );
     }
+
+    /// The automata kept for later stay within their limits, and the size on record is theirs.
+    #[test]
+    fn kept_automata_are_counted() {
+        DFAS.with(|m| *m.borrow_mut() = (HashMap::new(), 0));
+        let mut fullest = 0;
+        for i in 0..600 {
+            assert_eq!(all(&plain().and(pat(&format!("a{i}|b{i}")))), Some(2));
+            DFAS.with(|m| {
+                let (m, total) = &*m.borrow();
+                let size = |(key, built): (&Key, &Built)| {
+                    let key = match key {
+                        Key::Atom(Atom::Pattern(p) | Atom::Lang(p)) => p.len(),
+                        _ => 0,
+                    };
+                    key + built.as_ref().map_or(0, |d| d.0.memory_usage())
+                };
+                assert_eq!(*total, m.iter().map(size).sum::<usize>());
+                assert!(*total <= TOTAL_DFA_BYTES);
+                fullest = fullest.max(m.len());
+            });
+        }
+        assert_eq!(fullest, 256);
+    }
 }

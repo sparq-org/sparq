@@ -271,3 +271,89 @@ pub(crate) fn render_triple(dict: &Dict, t: [Id; 3]) -> String {
         render_term(dict, t[2])
     )
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use sparq_core::Graph;
+
+    /// Each kind of term is told from the others and written as in N-Triples.
+    #[test]
+    fn terms_are_told_apart_and_rendered() {
+        let ttl = r#"@prefix : <http://ex/> . @prefix xsd: <http://www.w3.org/2001/XMLSchema#> .
+            :s :p :iri , _:b , 7 , "07"^^xsd:integer , "plain" , "tagged"@en-gb ,
+                "q\"b\\n\nr\rt\t." , <<( :s :p "x" )>> ."#;
+        let (dict, triples) = Graph::parse_to_triples(ttl, "turtle").unwrap();
+        let mut found: Vec<_> = triples
+            .iter()
+            .map(|&[_, _, o]| {
+                let kinds = [
+                    is_iri(&dict, o),
+                    is_blank(&dict, o),
+                    is_literal(&dict, o),
+                    is_triple_term(&dict, o),
+                ];
+                assert_eq!(iri_of(&dict, o).is_some(), kinds[0]);
+                assert_eq!(literal_of(&dict, o).is_some(), kinds[2]);
+                assert_eq!(kinds.iter().filter(|&&k| k).count(), 1);
+                let kind = kinds.iter().position(|&k| k).unwrap();
+                let text = render_term(&dict, o);
+                (
+                    kind,
+                    if kind == 1 {
+                        text[..2].to_owned()
+                    } else {
+                        text
+                    },
+                )
+            })
+            .collect();
+        found.sort();
+        let mut expected = [
+            (0, "<http://ex/iri>"),
+            (1, "_:"),
+            (2, "\"7\"^^<http://www.w3.org/2001/XMLSchema#integer>"),
+            (2, "\"07\"^^<http://www.w3.org/2001/XMLSchema#integer>"),
+            (2, "\"plain\""),
+            (2, "\"tagged\"@en-gb"),
+            (2, "\"q\\\"b\\\\n\\nr\\rt\t.\""),
+            (3, "<<( <http://ex/s> <http://ex/p> \"x\" )>>"),
+        ]
+        .map(|(k, t)| (k, t.to_owned()));
+        expected.sort();
+        assert_eq!(found, expected);
+        // A literal reads back as the term it was.
+        for &[_, _, o] in triples.iter().filter(|t| is_literal(&dict, t[2])) {
+            let line = format!("<http://ex/s> <http://ex/p> {} .", render_term(&dict, o));
+            let (again, read) = Graph::parse_to_triples(&line, "ntriples").unwrap();
+            assert_eq!(
+                literal_of(&again, read[0][2]),
+                literal_of(&dict, o),
+                "{line}"
+            );
+        }
+        assert_eq!(
+            render_triple(&dict, [triples[0][0], triples[0][1], triples[0][0]]),
+            "<http://ex/s> <http://ex/p> <http://ex/s>"
+        );
+    }
+
+    #[test]
+    fn a_term_outside_the_dictionary_is_no_term() {
+        let dict = Dict::new();
+        assert_eq!(render_term(&dict, NO_ID), "<?>");
+        assert!(!is_iri(&dict, NO_ID) && !is_blank(&dict, NO_ID));
+        assert!(!is_literal(&dict, NO_ID) && !is_triple_term(&dict, NO_ID));
+        assert_eq!(
+            (iri_of(&dict, NO_ID), literal_of(&dict, NO_ID)),
+            (None, None)
+        );
+        // A small integer is its own id.
+        let seven = INLINE_BASE + 7;
+        assert!(is_literal(&dict, seven) && !is_iri(&dict, seven));
+        assert!(!is_blank(&dict, seven) && !is_triple_term(&dict, seven));
+        assert_eq!(iri_of(&dict, seven), None);
+        assert_eq!(literal_of(&dict, seven).unwrap().lexical, "7");
+        assert_eq!(lookup_iri(&dict, "http://ex/none"), NO_ID);
+    }
+}

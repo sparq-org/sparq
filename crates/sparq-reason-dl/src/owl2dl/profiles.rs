@@ -798,3 +798,45 @@ mod chain_tests {
         assert_eq!(run(&body, 3).verdict(), Some(true));
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Text up to the limit stays, longer text is cut between two characters.
+    #[test]
+    fn long_text_is_cut_at_the_limit() {
+        for (unit, n) in [("a", 1), ("é", 2), ("漢", 3), ("😀", 4)] {
+            for bytes in 100..160 {
+                let text = unit.repeat(bytes / n);
+                let short = shorten(&text, TERM_LIMIT);
+                if text.len() <= TERM_LIMIT {
+                    assert_eq!(short, text);
+                    continue;
+                }
+                let kept = short.strip_suffix('…').expect("a mark");
+                assert!(text.starts_with(kept));
+                assert!(
+                    short.len() <= TERM_LIMIT && short.len() + n > TERM_LIMIT,
+                    "{short}"
+                );
+            }
+            for bytes in [200, 255, 256, 257, 258, 259, 260, 300, 400] {
+                // An ASCII start moves the cut against the characters.
+                for start in ["", "x", "xy", "xyz"] {
+                    let text = format!("{start}{}", unit.repeat((bytes - start.len()) / n));
+                    let short = dl_message(&text);
+                    if text.len() <= 2 * TERM_LIMIT {
+                        assert_eq!(*short, text);
+                        continue;
+                    }
+                    let (head, tail) = short.split_once('…').expect("a mark");
+                    assert!(text.starts_with(head) && text.ends_with(tail));
+                    for part in [head.len() + '…'.len_utf8(), tail.len()] {
+                        assert!(part <= TERM_LIMIT && part + n > TERM_LIMIT, "{short}");
+                    }
+                }
+            }
+        }
+    }
+}

@@ -381,10 +381,48 @@ mod tests {
         assert!(full(r"(ab|c){2}", "abc"));
     }
 
+    /// XSD 1.1 Part 2 §G.4.2: each class escape and its complement.
+    #[test]
+    fn class_escapes_divide_the_characters() {
+        // (escape, some characters of its class, some outside it)
+        for (escape, inside, outside) in [
+            ('s', " \t\n\r", "a\u{A0}\u{B}"),
+            ('i', "a:_Zé", "1-. ·"),
+            ('c', "a:_Zé1-.·", " +/\u{37E}"),
+            ('d', "09٣", "aⅣ½"),
+            ('w', "aé1+$ⅣΩ", " .-_\u{0}\u{A0}«"),
+        ] {
+            let (class, complement) = (
+                format!(r"\{escape}"),
+                format!(r"\{}", escape.to_ascii_uppercase()),
+            );
+            for (chars, inside) in [(inside, true), (outside, false)] {
+                for c in chars.chars() {
+                    let c = c.to_string();
+                    assert_eq!(full(&class, &c), inside, "{class} {c:?}");
+                    assert_eq!(full(&complement, &c), !inside, "{complement} {c:?}");
+                    assert_eq!(full(&format!("[{class}]"), &c), inside, "[{class}] {c:?}");
+                    assert_eq!(
+                        full(&format!("[^{class}]"), &c),
+                        !inside,
+                        "[^{class}] {c:?}"
+                    );
+                }
+            }
+        }
+        // Single characters, and ranges of one.
+        for c in "\\|.?*+(){}-[]^".chars() {
+            assert!(full(&format!(r"\{c}"), &c.to_string()), "{c}");
+        }
+        assert!(full(r"\n\r\t", "\n\r\t"));
+        assert!(full("[a-a]", "a") && !full("[a-a]", "b"));
+    }
+
     #[test]
     fn rejects_non_xsd_syntax_and_reports_blocks() {
         for bad in [
-            "a{2,1}", "(a", "a)", "[a", r"\b", "*a", "[z-a]", r"\p{Foo}", "[]]", "[]", "[^]a]",
+            "a{2,1}", "(a", "a)", "[a", r"\b", "*a", "[z-a]", r"\p{Foo}", r"\p{Is}", r"\p",
+            r"\p{L", "[]]", "[]", "[^]a]",
         ] {
             assert_eq!(parse(bad).err(), Some(PatternError::Invalid), "{bad}");
         }
@@ -404,6 +442,8 @@ mod tests {
             Some(PatternError::Unsupported)
         );
         assert_eq!(parse(&deep(100_000)).err(), Some(PatternError::Unsupported));
+        // Side by side is not nested.
+        assert!(parse(&"(a)[b-[c]]".repeat(3 * MAX_DEPTH)).is_ok());
         let classes = format!("[a{}]", "-[a".repeat(10_000) + &"]".repeat(10_000));
         assert_eq!(parse(&classes).err(), Some(PatternError::Unsupported));
     }
