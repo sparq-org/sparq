@@ -1,15 +1,14 @@
 {
  "pr": 8354,
- "sha": "66712a02480af071d36ecbe6220633f02fda3825",
+ "sha": "c46d42abf20a015e7e3ed76f5cb1d26c40ea06b7",
  "title": "fix(gui): importing by address resolves short IRIs and asks for RDF",
  "message": "",
  "thread": "cmsg_01SxfworQBfyevnJT75QXMSGQgwnDCRQ5XWC68w4ZypPqX",
  "joined": "2026-12-31T04:21:30.518187+00:00",
- "hold_from": "2026-12-31T14:06:20.424447+00:00",
+ "hold_from": "2026-12-31T22:32:39.778737+00:00",
  "reruns": 0,
  "built_with": "",
  "fixes_main": "",
- "note": "head moved, get the new head reviewed and add it again",
- "side_check_ok": "",
- "state": "stuck"
+ "note": "",
+ "side_check_ok": ""
 }
