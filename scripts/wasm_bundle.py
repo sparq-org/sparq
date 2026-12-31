@@ -32,6 +32,7 @@ BUNDLES = {
     "fedplan": ("sparq-fedplan-wasm", "release-wasm", "js", "build:fedplan-wasm", ("crates/sparq-fedplan-wasm/pkg",)),
     "fedclient": ("sparq-fedclient-wasm", "release-wasm", "js", "build:fedclient-wasm", ("crates/sparq-fedclient-wasm/pkg",)),
     "prov": ("sparq-prov-wasm", "release-wasm", "js", "build:prov-wasm", ("crates/sparq-prov-wasm/pkg",)),
+    "zk-exact": ("sparq-zk-exact-wasm", "release-wasm", "js", "build:zk-exact-wasm", ("crates/sparq-zk-exact-wasm/pkg",)),
     "forms": ("sparq-forms-wasm", "release-wasm", "js", "build:forms-wasm", ("crates/sparq-forms-wasm/pkg",)),
     "geo": ("sparq-geo-wasm", "release-wasm", "js", "build:geo-wasm", ("crates/sparq-geo-wasm/pkg",)),
     "vectors": ("sparq-vectors-wasm", "release-wasm", "js", "build:vectors-wasm", ("crates/sparq-vectors-wasm/pkg",)),
