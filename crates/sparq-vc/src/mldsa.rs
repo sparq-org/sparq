@@ -22,3 +22,21 @@ pub fn verify(key: &[u8], message: &[u8], signature: &[u8]) -> bool {
     VerifyingKey::<MlDsa44>::new_from_slice(key)
         .is_ok_and(|key| key.verify(message, &signature).is_ok())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ml_dsa::{Keypair, Signer, SigningKey};
+
+    // Each signature is valid for its message, but only the pair of hashes is signed data.
+    #[test]
+    fn only_a_message_of_two_hashes_verifies() {
+        let signing = SigningKey::<MlDsa44>::from_seed(&[7; 32].into());
+        let key = signing.verifying_key().encode();
+        for length in [0, 32, 63, 64, 65, 128] {
+            let message = vec![9; length];
+            let signature = signing.sign(&message).encode();
+            assert_eq!(verify(&key, &message, &signature), length == 64, "{length}");
+        }
+    }
+}

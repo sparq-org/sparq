@@ -695,18 +695,20 @@ mod tests {
 
     #[test]
     fn contexts_that_set_propagation_are_refused() {
-        let context = json!({"@propagate": false, "name": "urn:name"});
-        let inline = json!({"@context": context.clone(), "name": "a"});
-        assert!(matches!(
-            check(&inline, &[]),
-            Err(JsonLdRefusal::Dropped(_))
-        ));
-        let url = "https://example.org/context";
-        let remote = json!({ "@context": context }).to_string();
-        assert!(matches!(
-            check(&json!({"@context": url, "name": "a"}), &[(url, &remote)]),
-            Err(JsonLdRefusal::Expansion(_))
-        ));
+        let one = json!({"@propagate": false, "name": "urn:name"});
+        for context in [one.clone(), json!([{"id": "@id"}, [one]])] {
+            let inline = json!({"@context": context.clone(), "name": "a"});
+            assert!(matches!(
+                check(&inline, &[]),
+                Err(JsonLdRefusal::Dropped(_))
+            ));
+            let url = "https://example.org/context";
+            let remote = json!({ "@context": context }).to_string();
+            assert!(matches!(
+                check(&json!({"@context": url, "name": "a"}), &[(url, &remote)]),
+                Err(JsonLdRefusal::Expansion(_))
+            ));
+        }
     }
 
     #[test]
@@ -716,6 +718,65 @@ mod tests {
         let context = r#"{"@context": {"name": "urn:name"}}"#;
         assert_eq!(check(&vc, &[(url, context)]), Ok(()));
         assert!(matches!(check(&vc, &[]), Err(JsonLdRefusal::Expansion(e)) if e.contains(url)));
+    }
+
+    #[test]
+    fn the_expanded_form_holds_the_whole_document_and_no_context() {
+        let url = "https://example.org/context";
+        let context = r#"{"@context": {"name": "urn:name", "Kind": "urn:Kind"}}"#;
+        let vc = json!({"@context": url, "@id": "urn:a", "@type": "Kind", "name": "a"});
+        let expanded = expand(&vc, &[(url, context)]).unwrap();
+        assert_eq!(
+            serde_json::from_str::<Value>(&expanded).unwrap(),
+            json!([{"@id": "urn:a", "@type": ["urn:Kind"], "urn:name": [{"@value": "a"}]}])
+        );
+        let unmapped = json!({"@context": url, "name": "a", "other": "b"});
+        for (document, contexts) in [(&vc, &[][..]), (&unmapped, &[(url, context)])] {
+            let refusal = check(document, contexts).unwrap_err();
+            assert_eq!(expand(document, contexts), Err(refusal));
+        }
+    }
+
+    // The reader has to find the member in the document.
+    #[test]
+    fn a_refusal_names_the_reason_and_the_member() {
+        for (members, message) in [
+            (json!({"other": 1}), r#"unmapped JSON-LD property: "other""#),
+            (
+                json!({"name": {"@value": "a", "@index": "b"}}),
+                r#"JSON-LD index is not RDF: "\"b\"""#,
+            ),
+            (
+                json!({"parts": "a"}),
+                r#"JSON-LD graph item is not a node: "{\"@value\":\"a\"}""#,
+            ),
+            (
+                json!({"name": "a", "@included": [{"name": "b"}]}),
+                r#"JSON-LD keyword is not followed: "@included""#,
+            ),
+        ] {
+            let refusal = check(&document(json!({}), members), &[]).unwrap_err();
+            assert_eq!(refusal.to_string(), message);
+        }
+    }
+
+    // Expansion keeps such a member, but RDF has no property without a valid IRI.
+    #[test]
+    fn a_property_that_is_no_iri_is_refused() {
+        let members = json!({"ex:not valid": "a"});
+        let refusal = check(&document(json!({}), members), &[]).unwrap_err();
+        assert_eq!(
+            refusal.to_string(),
+            r#"unmapped JSON-LD property: "urn:ex:not valid""#
+        );
+    }
+
+    #[test]
+    fn a_node_with_a_property_and_a_graph_is_kept() {
+        // Members are read in the order of their names, and this one is before `@graph`.
+        let context = json!({"1st": "ex:first"});
+        let members = json!({"1st": "a", "@graph": [{"name": "b"}]});
+        assert_eq!(check(&document(context, members), &[]), Ok(()));
     }
 
     #[test]
@@ -740,6 +801,51 @@ mod tests {
         assert!(matches!(
             check(&uses(2_000), &[]),
             Err(JsonLdRefusal::Expansion(why)) if why.contains("too much text")
+        ));
+    }
+
+    #[test]
+    fn a_document_may_reach_each_limit() {
+        let object =
+            |members: usize| -> Value { (0..members).map(|i| (i.to_string(), json!(1))).collect() };
+        let arrays = |depth| (0..depth).fold(json!(1), |value, _| json!([value]));
+        let context = |bytes| json!({"@context": "x".repeat(bytes - 2)});
+        // The objects below have 2 * side * side = MAX_MEMBER_COMPARISONS.
+        let side = 4096;
+        for (largest, over, limit) in [
+            (
+                json!(vec![1; MAX_VALUES - 1]),
+                json!(vec![1; MAX_VALUES]),
+                "number of values",
+            ),
+            (arrays(MAX_DEPTH), arrays(MAX_DEPTH + 1), "nesting depth"),
+            (
+                context(MAX_INLINE_CONTEXT_BYTES),
+                context(MAX_INLINE_CONTEXT_BYTES + 1),
+                "inline context size",
+            ),
+            (
+                json!([object(side), object(side)]),
+                json!([object(side), object(side), object(1)]),
+                "members in one object",
+            ),
+        ] {
+            assert_eq!(check_limits(&largest), Ok(()), "{limit}");
+            assert_eq!(check_limits(&over), Err(JsonLdRefusal::Limit(limit)));
+        }
+    }
+
+    // The contexts and the document could each nest a little less than what is allowed for one.
+    #[test]
+    fn the_nesting_of_all_contexts_counts_together() {
+        let text = |depth: usize| "[".repeat(depth) + &"]".repeat(depth);
+        let (full, less) = (text(MAX_UNTRUSTED_NESTING), text(MAX_UNTRUSTED_NESTING - 1));
+        let document = json!([]);
+        let cost = |second: &str| check_cost(&document, &[("urn:a", &full), ("urn:b", second)]);
+        assert_eq!(cost(&less), Ok(()));
+        assert!(matches!(
+            cost(&full),
+            Err(JsonLdRefusal::Expansion(why)) if why.contains("chained too deeply")
         ));
     }
 }

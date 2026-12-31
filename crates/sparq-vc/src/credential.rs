@@ -67,12 +67,15 @@ mod tests {
         let mut graph = vec![
             triple("urn:claim", &issuer_property, "urn:other"),
             triple("urn:vc", rdf::TYPE.as_str(), &kind),
+            // Neither another type nor another link to the class makes a credential.
+            triple("urn:claim", rdf::TYPE.as_str(), "urn:Kind"),
+            triple("urn:claim", "urn:about", &kind),
         ];
         assert_eq!(issuer(&graph), None);
         graph.push(triple("urn:vc", &issuer_property, "urn:issuer"));
         assert_eq!(issuer(&graph), Some("urn:issuer"));
         // Repeating a triple adds nothing to the graph.
-        graph.push(graph[2].clone());
+        graph.push(graph[4].clone());
         assert_eq!(issuer(&graph), Some("urn:issuer"));
         let mut two = graph.clone();
         two.push(triple("urn:vc", &issuer_property, "urn:other"));

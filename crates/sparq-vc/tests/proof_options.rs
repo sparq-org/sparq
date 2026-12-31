@@ -589,6 +589,53 @@ fn invalid_options_fail_before_canonicalization_and_resolution() {
 }
 
 #[test]
+fn a_config_gives_the_compact_term_of_its_purpose() {
+    let base = ProofConfig::new("did:key:z6Mk");
+    assert_eq!(base.purpose_term(), Some("assertionMethod"));
+    for (purpose, term) in [
+        ("authentication", Some("authentication")),
+        (
+            "https://w3id.org/security#authenticationMethod",
+            Some("authentication"),
+        ),
+        ("https://w3id.org/security#other", None),
+        ("other", None),
+    ] {
+        assert_eq!(
+            with_purpose(purpose, &base).purpose_term(),
+            term,
+            "{purpose}"
+        );
+    }
+}
+
+#[test]
+fn a_validity_error_says_which_bound_failed() {
+    use sparq_vc::check_validity;
+    let now = "2026-01-01T00:00:00Z";
+    for (from, until, message) in [
+        (
+            Some("2027-01-01T00:00:00Z"),
+            None,
+            "the validity period has not started",
+        ),
+        (
+            None,
+            Some("2025-01-01T00:00:00Z"),
+            "the validity period has ended",
+        ),
+        (
+            Some("2025-01-01"),
+            None,
+            "a time is not a comparable xsd:dateTimeStamp",
+        ),
+    ] {
+        let error = check_validity(now, from, until).unwrap_err();
+        assert_eq!(error.to_string(), message);
+    }
+}
+
+#[test]
 fn error_display_names_the_option_without_echoing_the_value() {
     let cases = [
         (

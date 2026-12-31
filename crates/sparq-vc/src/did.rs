@@ -743,9 +743,51 @@ mod tests {
             assert!(resolve_web(&later, &format!("{WEB}#k"), "assertionMethod").is_ok());
         }
         // Without an explicit time the system clock applies.
-        let mut past = web_document();
-        past["verificationMethod"][1]["expires"] = "2020-01-01T00:00:00Z".into();
-        let resolver = DidWebResolver::new(DummyFetcher(past.to_string()));
-        assert!(resolver.resolve_str(&format!("{WEB}#k")).is_err());
+        for (expires, usable) in [
+            ("2020-01-01T00:00:00Z", false),
+            ("9999-12-31T00:00:00Z", true),
+        ] {
+            let mut document = web_document();
+            document["verificationMethod"][1]["expires"] = expires.into();
+            let resolver = DidWebResolver::new(DummyFetcher(document.to_string()));
+            let resolved = resolver.resolve_str(&format!("{WEB}#k"));
+            assert_eq!(resolved.is_ok(), usable, "{expires}");
+        }
+    }
+
+    // A document may write every id relative to itself. Each still names one method only.
+    #[cfg(feature = "did-web")]
+    #[test]
+    fn a_relative_reference_authorizes_no_other_method() {
+        let mut doc = web_document();
+        doc["verificationMethod"][0]["id"] = "#other".into();
+        doc["verificationMethod"][1]["id"] = "#k".into();
+        doc["authentication"][0] = "#other".into();
+        doc["assertionMethod"][0] = "#k".into();
+        let resolve = |id: &str| resolve_web(&doc, &format!("{WEB}{id}"), "assertionMethod");
+        assert_eq!(resolve("#k").unwrap(), test_vk());
+        assert!(matches!(resolve("#other"), Err(DidError::NoIssuerKey(_))));
+    }
+
+    #[test]
+    fn an_error_names_its_kind_and_the_did() {
+        for (error, message) in [
+            (DidError::Malformed("a".into()), "malformed DID: a"),
+            (
+                DidError::UnsupportedMethod("a".into()),
+                "unsupported DID method: a",
+            ),
+            (DidError::BadKeyMaterial("a".into()), "bad key material: a"),
+            (
+                DidError::FetchFailed("a".into()),
+                "did:web document fetch failed: a",
+            ),
+            (
+                DidError::NoIssuerKey("a".into()),
+                "no usable verification method: a",
+            ),
+        ] {
+            assert_eq!(error.to_string(), message);
+        }
     }
 }

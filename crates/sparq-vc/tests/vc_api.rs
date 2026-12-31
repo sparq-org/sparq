@@ -21,7 +21,11 @@ use sparq_vc::{
 use tower::ServiceExt as _;
 
 fn contexts() -> OfflineContexts {
-    let documents = CONTEXT_FILES
+    OfflineContexts::from_documents(context_documents()).unwrap()
+}
+
+fn context_documents() -> BTreeMap<String, String> {
+    CONTEXT_FILES
         .iter()
         .map(|(url, _)| {
             let text = if url.contains("examples") {
@@ -50,8 +54,7 @@ fn contexts() -> OfflineContexts {
             };
             ((*url).into(), text)
         })
-        .collect::<BTreeMap<_, _>>();
-    OfflineContexts::from_documents(documents).unwrap()
+        .collect()
 }
 
 fn app() -> Router {
@@ -318,6 +321,40 @@ async fn data_model_suite_fixtures_on_issue_and_verify() {
     }
 }
 
+/// The statements of a small request can take a few megabytes as N-Quads.
+#[tokio::test]
+async fn a_credential_with_many_values_is_issued_and_verified() {
+    let app = app();
+    let mut vc = credential();
+    let names: Vec<_> = (0..3_000).map(|n| n.to_string()).collect();
+    vc["credentialSubject"] = json!({
+        "id": format!("did:example:{}", "a".repeat(700)), "name": names
+    });
+    let vc = issue(&app, vc).await;
+    let request = json!({"verifiableCredential": vc});
+    let (status, body) = post(&app, "/credentials/verify", request).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+}
+
+/// The proof is hashed with the context of the credential, so its own must be the same.
+#[tokio::test]
+async fn a_proof_may_repeat_the_context_of_its_credential() {
+    let app = app();
+    let mut vc = issue(&app, credential()).await;
+    vc["proof"]["@context"] = vc["@context"].clone();
+    let request = json!({"verifiableCredential": vc});
+    let (status, body) = post(&app, "/credentials/verify", request).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    vc["proof"]["@context"] = json!("https://www.w3.org/ns/credentials/v2");
+    let request = json!({"verifiableCredential": vc});
+    let (status, body) = post(&app, "/credentials/verify", request).await;
+    rejected(status, &body);
+    assert_eq!(
+        body["message"],
+        "proof context differs from credential context"
+    );
+}
+
 #[tokio::test]
 async fn proof_errors_and_requested_options() {
     let app = app();
@@ -460,6 +497,8 @@ async fn related_resource_shape_and_digest_encodings() {
         json!({"id":"urn:resource:multibase", "digestMultibase":"uWZVc7WaX1h4D8rJVb-vlMIqxaEKEb1tYbX8fet7JJzQ"}),
         json!([{"id":"https://unavailable.example/resource", "mediaType":"application/ld+json", "digestSRI":resource["digestSRI"]}]),
         json!({"id":"urn:resource:sha512", "digestSRI":format!("sha512-{}",STANDARD.encode(Sha512::digest(bytes)))}),
+        json!({"id":"urn:resource:multihash", "digestMultibase":format!("u{}",URL_SAFE_NO_PAD.encode(
+            [&[0x13, 64][..], &Sha512::digest(bytes)].concat()))}),
     ] {
         let mut vc = credential();
         vc["relatedResource"] = resources.clone();
@@ -485,6 +524,8 @@ async fn related_resource_shape_and_digest_encodings() {
         json!({"id":resource["id"],"digestSRI":resource["digestSRI"],"mediaType":null}),
         json!({"id":resource["id"],"digestSRI":resource["digestSRI"],"mediaType":""}),
         json!({"id":resource["id"],"digestSRI":format!("md5-{}",STANDARD.encode([0;32]))}),
+        json!({"id":resource["id"],"digestSRI":format!("sha3-512-{}",STANDARD.encode([0;64]))}),
+        json!({"id":resource["id"],"digestSRI":format!("whirlpool-{}",STANDARD.encode([0;64]))}),
         json!({"id":resource["id"],"digestMultibase":format!("x{}",URL_SAFE_NO_PAD.encode([0;32]))}),
         json!({"id":resource["id"],"digestSRI":null}),
         json!({"id":resource["id"],"digestMultibase":false}),
@@ -659,6 +700,93 @@ async fn a_context_that_expands_too_far_is_refused_before_expansion() {
     rejected(status, &body);
     assert_eq!(body["detail"], limit);
     issue(&app, grow(credential(), 10)).await;
+}
+
+/// A held context is part of what a document that names it can cost.
+#[tokio::test]
+async fn a_held_context_counts_towards_what_a_document_expands_to() {
+    let url = "https://example.org/long";
+    let app = |length: usize| {
+        let mut documents = context_documents();
+        let term = format!("urn:{}", "a".repeat(length));
+        documents.insert(url.into(), json!({"@context": {"k": term}}).to_string());
+        let contexts = OfflineContexts::from_documents(documents).unwrap();
+        router(Service::new(&[7; 32], contexts))
+    };
+    let mut vc = credential();
+    vc["@context"].as_array_mut().unwrap().push(url.into());
+    let subject = |n| json!({"id": format!("did:example:{n}"), "k": 1});
+    vc["credentialSubject"] = (0..2_000).map(subject).collect();
+    issue(&app(10), vc.clone()).await;
+    let (status, body) = post(
+        &app(60_000),
+        "/credentials/issue",
+        json!({"credential": vc}),
+    )
+    .await;
+    rejected(status, &body);
+    let limit = "the terms in the RDF document expand to too much text for its size";
+    assert_eq!(body["detail"], limit);
+}
+
+#[test]
+fn a_context_cache_needs_every_document_and_its_context() {
+    let refused = |change: &dyn Fn(&mut BTreeMap<String, String>)| {
+        let mut documents = context_documents();
+        change(&mut documents);
+        let error = OfflineContexts::from_documents(documents).err();
+        error.expect("the cache is incomplete").to_string()
+    };
+    let url = CONTEXT_FILES[0].0;
+    let incomplete = "incomplete offline context cache";
+    assert_eq!(refused(&|held| drop(held.remove(url))), incomplete);
+    for (text, message) in [
+        ("{", "invalid JSON in offline context cache"),
+        ("{}", "offline context must contain @context"),
+        (r#"["@context"]"#, "offline context must contain @context"),
+    ] {
+        assert_eq!(
+            refused(&|held| drop(held.insert(url.into(), text.into()))),
+            message
+        );
+    }
+}
+
+/// JSON-LD allows both. The credentials data model does not.
+#[tokio::test]
+async fn blank_types_and_typed_names_are_refused() {
+    let app = app();
+    let typed = json!({"@value": "a", "@type": "http://www.w3.org/2001/XMLSchema#string"});
+    for (field, value, message) in [
+        (
+            "credentialSubject",
+            json!([{"id": "did:example:a", "type": "_:b", "name": "Alice"}]),
+            "identifier must be a single absolute IRI",
+        ),
+        ("name", typed, "invalid language value object"),
+    ] {
+        let mut vc = credential();
+        vc[field] = value;
+        let (status, body) = post(&app, "/credentials/issue", json!({"credential": vc})).await;
+        rejected(status, &body);
+        assert_eq!(body["message"], message);
+    }
+}
+
+/// The nodes of an array are read like a single one.
+#[tokio::test]
+async fn wrapped_contexts_are_unwrapped_in_every_item_of_an_array() {
+    let app = app();
+    let subject = |context: Value| json!({"@context": context, "nick": "Al"});
+    let terms = json!({"nick": "https://example.org/nick"});
+    let mut vc = credential();
+    vc["credentialSubject"] = json!([subject(terms.clone()), subject(json!({"@context": terms}))]);
+    let mut issued = issue(&app, vc.clone()).await;
+    // The proof covers the meaning, which is the same without the wrapper.
+    issued["credentialSubject"][1] = vc["credentialSubject"][0].clone();
+    let request = json!({"verifiableCredential": issued});
+    let (status, body) = post(&app, "/credentials/verify", request).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
 }
 
 mod api_cases;

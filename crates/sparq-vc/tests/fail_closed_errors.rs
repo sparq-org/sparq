@@ -182,3 +182,39 @@ fn compressed_p256_key_distinguishes_encodings_of_the_same_point() {
     bytes[1..].fill(0xff);
     assert_eq!(compressed_p256_key(&bytes), Err(Error::MalformedPublicKey));
 }
+
+#[test]
+fn a_p384_key_has_one_of_the_two_sec1_encodings() {
+    use p384::ecdsa::{signature::Signer, Signature, SigningKey, VerifyingKey};
+    use sparq_vc::{ecdsa::Error, verify_ecdsa_hash_data};
+
+    let signing = SigningKey::from_slice(&[17; 48]).unwrap();
+    let key = signing.verifying_key();
+    let message = [9; 96];
+    let signature: Signature = signing.sign(&message);
+    let verify = |key: &[u8]| verify_ecdsa_hash_data(key, &message, &signature.to_bytes());
+    let mut compressed = key.to_sec1_point(true).as_bytes().to_vec();
+    assert_eq!(verify(&compressed), Ok(()));
+    assert_eq!(verify(key.to_sec1_point(false).as_bytes()), Ok(()));
+    // The compact encoding leaves out the sign of y. The library reads it, Multikey has none.
+    compressed[0] = 5;
+    assert!(VerifyingKey::from_sec1_bytes(&compressed).is_ok());
+    assert_eq!(verify(&compressed), Err(Error::MalformedPublicKey));
+}
+
+/// Zero is not a value that `r` or `s` can have, so the proof is malformed, not just wrong.
+#[test]
+fn verification_tells_a_malformed_ecdsa_signature_from_a_wrong_one() {
+    use sparq_vc::{verify_ecdsa, ECDSA_RDFC_2019};
+
+    let signing = p256::ecdsa::SigningKey::from_slice(&[17; 32]).unwrap();
+    let point = signing.verifying_key().to_sec1_point(true);
+    let (triples, mut proof) = signed_fixture();
+    proof.cryptosuite = ECDSA_RDFC_2019.into();
+    let mut verify = |signature: [u8; 64]| {
+        proof.proof_value = format!("z{}", bs58::encode(signature).into_string());
+        verify_ecdsa(&triples, &proof, point.as_bytes())
+    };
+    assert_bad_proof_value(verify([0; 64]), "invalid r || s");
+    assert!(matches!(verify([1; 64]), Err(VcError::SignatureInvalid)));
+}
