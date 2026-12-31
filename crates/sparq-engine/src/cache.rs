@@ -130,6 +130,7 @@ struct Key {
     version: u64,
     query: Query,
     ebv_semantics: crate::EbvSemantics,
+    exists_semantics: crate::ExistsSemantics,
     canonical_answers: bool,
     // Semantic capacity limits change the result (a capacity error versus a value),
     // so a result cached under one setting must never answer another.
@@ -217,6 +218,7 @@ impl ResultCache {
             version,
             query: query.clone(),
             ebv_semantics: budget.ebv_semantics.unwrap_or_default(),
+            exists_semantics: budget.exists_semantics.unwrap_or_default(),
             canonical_answers: budget.wants_canonical_answers(),
             temporal_year_range: budget.temporal_year_range,
             strict_numeric_capacity: budget.strict_numeric_capacity,
@@ -278,9 +280,7 @@ impl ResultCache {
         version: u64,
         budget: &QueryBudget,
     ) -> Result<Arc<QueryResult>, String> {
-        let semantics = query.resolve_ebv_semantics(budget.ebv_semantics)?;
-        let mut resolved = budget.clone();
-        resolved.ebv_semantics = Some(semantics);
+        let resolved = budget.clone().with_versions(query.versions())?;
         self.get_or_eval(graph, query.query_for_budget(&resolved), version, &resolved)
     }
 

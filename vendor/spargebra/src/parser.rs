@@ -180,7 +180,8 @@ impl SparqlParser {
         self.parse_update_with_versions(update).map(|(update, _)| update)
     }
 
-    /// Parses update algebra and retains every VERSION announcement.
+    /// Parses update algebra and retains every VERSION announcement, also those between
+    /// two operations and after the last one.
     /// Execution support is checked by the caller; the legacy AST is unchanged.
     #[cfg_attr(not(feature = "standard-unicode-escaping"), expect(clippy::needless_borrow))]
     pub fn parse_update_with_versions(self, update: &str) -> Result<(Update, Vec<String>), SparqlSyntaxError> {
@@ -2109,7 +2110,7 @@ parser! {
         rule VersionDecl() = i("VERSION") _ version:VersionSpecifier() {?
             if cfg!(feature = "sparql-12") {
                 // Retain every label; semantic compatibility belongs
-                // to the consumer, not the syntax grammar. UPDATE discards these.
+                // to the consumer, not the syntax grammar.
                 state.versions.push(version);
                 Ok(())
             } else {
@@ -2286,8 +2287,7 @@ parser! {
 
         rule Update() -> Vec<GraphUpdateOperation> = _ Prologue() _ u:Update_element()* { u.into_iter().flatten().collect() }
         rule Update_element() -> Vec<GraphUpdateOperation> = u:Update_item() (Update_separator() / ![_]) { u }
-        // VERSION stays an error here: the engine reads labels from the first prologue only.
-        rule Update_separator() = ";" _ (BaseDecl() _ / PrefixDecl() _)* {}
+        rule Update_separator() = ";" _ Prologue() {}
         rule Update_item() -> Vec<GraphUpdateOperation> = u:Update1() _ {
             state.operation_count += u.len();
             u

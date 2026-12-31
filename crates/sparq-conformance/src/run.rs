@@ -212,28 +212,36 @@ pub fn run_syntax_test(entry: &TestEntry, positive: bool, update: bool) -> Statu
     }
 }
 
-// The downloaded suite determines EBV expectations. This does not
+// The downloaded suite determines the rules for boolean values and EXISTS. This does not
 // claim complete 1.2 support and never changes expected RDF terms or ratchets.
 fn suite_budget(suite: &str) -> sparq_engine::QueryBudget {
+    let draft = suite == "sparql12" || suite.starts_with("sparql12/");
     sparq_engine::QueryBudget {
-        ebv_semantics: Some(if suite == "sparql12" || suite.starts_with("sparql12/") {
+        ebv_semantics: Some(if draft {
             sparq_engine::EbvSemantics::Draft20260912
         } else {
             sparq_engine::EbvSemantics::Rec2013
+        }),
+        exists_semantics: Some(if draft {
+            sparq_engine::ExistsSemantics::Draft20261222
+        } else {
+            sparq_engine::ExistsSemantics::Rec2013
         }),
         ..Default::default()
     }
 }
 
 #[test]
-fn root_and_nested_suite_labels_select_only_the_pinned_ebv_dialect() {
+fn root_and_nested_suite_labels_select_only_the_pinned_rules() {
     // Root manifests and their descendants share the suite dialect;
     // similarly named directories must not acquire it accidentally.
     for suite in ["sparql12", "sparql12/ebv", "sparql12/syntax"] {
         assert_eq!(suite_budget(suite).ebv_semantics, Some(sparq_engine::EbvSemantics::Draft20260912));
+        assert_eq!(suite_budget(suite).exists_semantics, Some(sparq_engine::ExistsSemantics::Draft20261222));
     }
     for suite in ["sparql11", "sparql11/ebv", "sparql12-other", "other/sparql12"] {
         assert_eq!(suite_budget(suite).ebv_semantics, Some(sparq_engine::EbvSemantics::Rec2013));
+        assert_eq!(suite_budget(suite).exists_semantics, Some(sparq_engine::ExistsSemantics::Rec2013));
     }
 }
 
@@ -680,12 +688,15 @@ pub fn run_update_test(entry: &TestEntry) -> Status {
         .parent()
         .map(|p| p.to_path_buf())
         .unwrap_or_else(|| PathBuf::from("."));
+    let budget = suite_budget(&entry.suite);
     let (tx, rx) = mpsc::channel();
     std::thread::spawn(move || {
         let result = (|| {
             let graph = load_dataset_with_graphs(&nquads, &graph_names)?;
             let updated =
-                sparq_engine::with_load_base(load_base, || sparq_engine::update(&graph, &request))?;
+                sparq_engine::with_load_base(load_base, || {
+                    sparq_engine::update_with_budget(&graph, &request, &budget)
+                })?;
             // Dump the resulting dataset: default graph + every named graph.
             let mut rows: Vec<Row> = Vec::new();
             let mut dump = |g: &sparq_core::Graph, name: Option<&Term>| {

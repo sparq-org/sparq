@@ -131,10 +131,10 @@ pub use sparq_engine_service::service::{with_service_remote_request_cap, SERVICE
 #[cfg(feature = "serialize-rdf")]
 pub use sparq_engine_serialize::serialize;
 mod update;
-// Stable-parser VERSION metadata: the published crate resolves upstream
-// spargebra 0.4.6, which has no label-retaining parse methods.
 mod versioned_parse;
-pub use versioned_parse::{parse_versioned_query, parse_versioned_update, VersionedParseError};
+pub use versioned_parse::{
+    parse_versioned_query, parse_versioned_update, versioned_text, VersionedParseError,
+};
 // zk-trace seam (NON-DEFAULT `zk` feature; consumed only by `sparq-zk`).
 // When off, zero zk code is compiled — default builds and wasm are untouched.
 #[cfg(feature = "zk")]
@@ -174,12 +174,18 @@ pub use explain_json::{
 mod algebra_walk;
 
 pub use update::{
-    apply_effects, apply_effects_checked, data_update_effects, parse_update_rec2013, update, update_graph_scope,
-    update_in_place, update_in_place_algebra_capturing, update_in_place_algebra_with_budget,
-    update_in_place_atomic, update_in_place_atomic_with_budget, update_in_place_capturing,
-    update_in_place_with_budget, where_update_effects, where_update_effects_over, with_load_base,
+    apply_effects, apply_effects_checked, data_update_effects, parse_update, parse_update_rec2013,
+    update, update_graph_scope, update_in_place, update_in_place_algebra_capturing,
+    update_in_place_algebra_with_budget, update_in_place_atomic,
+    update_in_place_atomic_with_budget, update_in_place_capturing, update_in_place_with_budget,
+    update_with_budget, where_update_effects, where_update_effects_over, with_load_base,
     ApplyError, UpdateEffect, WriteAuthorizer,
 };
+
+#[cfg(all(feature = "load-http", not(target_arch = "wasm32")))]
+mod load_http;
+#[cfg(all(feature = "load-http", not(target_arch = "wasm32")))]
+pub use load_http::{with_load_http, with_loaded_documents, DocumentError, LoadHttp, LoadedDocuments};
 
 /// Test/measurement hooks for sideways information passing (SIP) — the correlated
 /// graph-pattern join optimisation (bead sq-7d3dj.30.3). SIP is a semantics-preserving
@@ -339,6 +345,79 @@ pub enum EbvSemantics {
     Draft20260912,
 }
 
+/// What a variable of the tested solution means inside `EXISTS`, not a full dialect claim.
+///
+/// The two rules differ in a few patterns only: a `MINUS` inside `EXISTS`, and a path of
+/// length zero from a term that the graph does not contain.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+pub enum ExistsSemantics {
+    /// Published SPARQL 1.1 Recommendation, 21 March 2013, section 18.6: the variable is
+    /// replaced by its value. So it is no variable that the two sides of a `MINUS` share.
+    #[default]
+    Rec2013,
+    /// SPARQL 1.2 Working Draft, 22 December 2026, "Evaluation Semantics": each group inside
+    /// `EXISTS` starts with the tested solution. So both sides of a `MINUS` have its variables.
+    Draft20261222,
+}
+
+/// The rules that a VERSION announcement selects.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct Dialect {
+    pub(crate) ebv: EbvSemantics,
+    pub(crate) exists: ExistsSemantics,
+}
+
+impl Dialect {
+    /// The rules for algebra without any announcement.
+    pub(crate) fn of(budget: &QueryBudget) -> Self {
+        Self {
+            ebv: budget.ebv_semantics.unwrap_or_default(),
+            exists: budget.exists_semantics.unwrap_or_default(),
+        }
+    }
+
+    /// The rules of the labels, or `None` without any label.
+    fn announced(versions: &[String]) -> Result<Option<Self>, String> {
+        let mut announced = None;
+        for version in versions {
+            let rules = match version.as_str() {
+                "1.1" => Self::default(),
+                "1.2" | "1.2-basic" => Self {
+                    ebv: EbvSemantics::Draft20260912,
+                    exists: ExistsSemantics::Draft20261222,
+                },
+                _ => return Err("unsupported SPARQL VERSION announcement".into()),
+            };
+            if announced.is_some_and(|prior| prior != rules) {
+                return Err("SPARQL VERSION announcements require incompatible EBV semantics".into());
+            }
+            announced = Some(rules);
+        }
+        Ok(announced)
+    }
+
+    /// The rules for a request with these labels, evaluated under `budget`.
+    pub(crate) fn resolve(versions: &[String], budget: &QueryBudget) -> Result<Self, String> {
+        let announced = Self::announced(versions)?;
+        Ok(Self {
+            ebv: settle("EBV", budget.ebv_semantics, announced.map(|rules| rules.ebv))?,
+            exists: settle("EXISTS", budget.exists_semantics, announced.map(|rules| rules.exists))?,
+        })
+    }
+}
+
+/// The rule that the caller and the request agree on.
+fn settle<T: Copy + Default + PartialEq>(
+    name: &str,
+    explicit: Option<T>,
+    announced: Option<T>,
+) -> Result<T, String> {
+    if explicit.zip(announced).is_some_and(|(a, b)| a != b) {
+        return Err(format!("SPARQL VERSION contradicts explicit {name} semantics"));
+    }
+    Ok(explicit.or(announced).unwrap_or_default())
+}
+
 /// A cooperative resource budget for one query evaluation (T15 server hardening).
 ///
 /// The executor checks it at coarse sites only (operator entry, once per outer
@@ -359,6 +438,9 @@ pub struct QueryBudget {
     /// or REC 2013 when absent. A conflicting announcement is rejected.
     /// This selects EBV behavior only, not full SPARQL version conformance.
     pub ebv_semantics: Option<EbvSemantics>,
+    /// The rule for `EXISTS`. `None` uses a query VERSION announcement, or REC 2013 when
+    /// absent. A conflicting announcement is rejected, as for [`Self::ebv_semantics`].
+    pub exists_semantics: Option<ExistsSemantics>,
     /// Wall-clock deadline. Native only: `std::time::Instant` is unusable on
     /// `wasm32-unknown-unknown` (it panics), so the field does not exist there —
     /// the row budget below stays fully portable.
@@ -452,6 +534,20 @@ impl QueryBudget {
     pub fn with_cancel(mut self, flag: std::sync::Arc<std::sync::atomic::AtomicBool>) -> Self {
         self.cancel = Some(flag);
         self
+    }
+
+    /// Selects the rules that the VERSION labels of a request ask for, as every function that
+    /// takes the request's text does. For a caller that evaluates parsed algebra, which has
+    /// lost its labels. [`parse_versioned_query`] and [`parse_versioned_update`] return them.
+    ///
+    /// # Errors
+    /// Rejects unsupported labels, labels that ask for different rules, and labels that
+    /// contradict a rule set in this budget.
+    pub fn with_versions(mut self, versions: &[String]) -> Result<Self, String> {
+        let rules = Dialect::resolve(versions, &self)?;
+        self.ebv_semantics = Some(rules.ebv);
+        self.exists_semantics = Some(rules.exists);
+        Ok(self)
     }
 }
 
@@ -1168,22 +1264,20 @@ impl PreparedQuery {
     /// # Errors
     /// Rejects unsupported or incompatible announcements and explicit-option conflicts.
     pub fn resolve_ebv_semantics(&self, explicit: Option<EbvSemantics>) -> Result<EbvSemantics, String> {
-        let mut announced = None;
-        for version in &self.versions {
-            let rule = match version.as_str() {
-                "1.1" => EbvSemantics::Rec2013,
-                "1.2" | "1.2-basic" => EbvSemantics::Draft20260912,
-                _ => return Err("unsupported SPARQL VERSION announcement".into()),
-            };
-            if announced.is_some_and(|prior| prior != rule) {
-                return Err("SPARQL VERSION announcements require incompatible EBV semantics".into());
-            }
-            announced = Some(rule);
-        }
-        if explicit.zip(announced).is_some_and(|(a, b)| a != b) {
-            return Err("SPARQL VERSION contradicts explicit EBV semantics".into());
-        }
-        Ok(explicit.or(announced).unwrap_or_default())
+        settle("EBV", explicit, Dialect::announced(&self.versions)?.map(|rules| rules.ebv))
+    }
+
+    /// Resolves the rule for `EXISTS`, rejecting unsupported labels and explicit conflicts.
+    /// Programmatic algebra without metadata uses the supplied option or REC 2013.
+    ///
+    /// # Errors
+    /// Rejects what [`Self::resolve_ebv_semantics`] rejects, and explicit-option conflicts.
+    pub fn resolve_exists_semantics(&self, explicit: Option<ExistsSemantics>) -> Result<ExistsSemantics, String> {
+        settle("EXISTS", explicit, Dialect::announced(&self.versions)?.map(|rules| rules.exists))
+    }
+
+    pub(crate) fn resolve_dialect(&self, budget: &QueryBudget) -> Result<Dialect, String> {
+        Dialect::resolve(&self.versions, budget)
     }
 
     /// The wrapped `spargebra` algebra (e.g. to inspect the query form or dataset
@@ -1326,20 +1420,30 @@ impl std::str::FromStr for PreparedQuery {
 #[derive(Debug, Clone)]
 pub struct PreparedUpdate {
     update: spargebra::Update,
+    versions: Vec<String>,
 }
 
 #[cfg(feature = "params")]
 impl PreparedUpdate {
     /// Parses a SPARQL UPDATE string into its reusable algebra form.
+    ///
+    /// # Errors
+    /// Returns a parse error, or rejects unsupported or incompatible VERSION announcements.
     pub fn parse(sparql: &str) -> Result<PreparedUpdate, String> {
-        Ok(PreparedUpdate {
-            update: parse_update_rec2013(sparql)?,
-        })
+        let (update, versions) =
+            parse_versioned_update(SparqlParser::new(), sparql).map_err(|e| e.to_string())?;
+        Dialect::announced(&versions)?;
+        Ok(PreparedUpdate { update, versions })
     }
 
     /// Wraps already-parsed (or programmatically rewritten) UPDATE algebra.
     pub(crate) fn from_algebra(update: spargebra::Update) -> PreparedUpdate {
-        PreparedUpdate { update }
+        PreparedUpdate { update, versions: Vec::new() }
+    }
+
+    /// All VERSION announcements, in source order.
+    pub fn versions(&self) -> &[String] {
+        &self.versions
     }
 
     /// The wrapped `spargebra` UPDATE algebra.
@@ -1358,7 +1462,9 @@ impl PreparedUpdate {
     /// output of the WHERE clause, or a blank node is bound into a predicate /
     /// graph-name / ground-`DELETE` slot.
     pub fn bind(&self, name: &str, value: oxrdf::Term) -> Result<PreparedUpdate, String> {
-        params::bind_update(&self.update, name, value).map_err(|e| e.to_string())
+        let mut bound = params::bind_update(&self.update, name, value).map_err(|e| e.to_string())?;
+        bound.versions.clone_from(&self.versions);
+        Ok(bound)
     }
 }
 
@@ -1376,7 +1482,8 @@ impl std::str::FromStr for PreparedUpdate {
 /// opt-in `params` feature.
 #[cfg(feature = "params")]
 pub fn update_prepared(graph: &Graph, prepared: &PreparedUpdate) -> Result<Graph, String> {
-    update::update_prepared_impl(graph, &prepared.update)
+    let budget = QueryBudget::unlimited().with_versions(&prepared.versions)?;
+    update::apply_update_rebuild(graph, &prepared.update, &budget)
 }
 
 /// [OPUS-4.8] (sq-rp3um) Apply a parameterized [`PreparedUpdate`] IN PLACE through the
@@ -1394,7 +1501,8 @@ pub fn update_in_place_prepared_with_budget(
     prepared: &PreparedUpdate,
     budget: &QueryBudget,
 ) -> Result<(), String> {
-    update::update_in_place_algebra_with_budget(graph, &prepared.update, None, None, budget)
+    let budget = budget.clone().with_versions(&prepared.versions)?;
+    update::update_in_place_algebra_with_budget(graph, &prepared.update, None, None, &budget)
 }
 
 /// Sets the stack of the threads that share the work of a large query, for a program that answers
@@ -1448,13 +1556,13 @@ pub fn query_prepared_with_budget_detailed(
     prepared: &PreparedQuery,
     budget: &QueryBudget,
 ) -> Result<QueryResult, QueryFailure> {
-    let semantics = prepared.resolve_ebv_semantics(budget.ebv_semantics).map_err(QueryFailure::Evaluation)?;
+    let dialect = prepared.resolve_dialect(budget).map_err(QueryFailure::Evaluation)?;
     let q = prepared.query_for_budget(budget);
     let active = active_dataset(graph, q).map_err(QueryFailure::Evaluation)?;
     let graph = active.as_deref().unwrap_or(graph);
     let _view_scope = view_scope(&active);
     let repeatable = exec::budget::repeatable(budget, q);
-    exec::budget::with_query_budget(budget, semantics, repeatable, || {
+    exec::budget::with_dialect(budget, dialect, repeatable, || {
         let _query_base = exec::set_query_base(q.base_iri().map(|b| b.as_str()));
         let result = (|| match q {
             Query::Select { pattern, .. } => exec::eval_select(graph, pattern),
@@ -1497,9 +1605,9 @@ pub fn query_bgp_with_pattern_source(
             "Alternate BGP indexes are unavailable during query tracing".into(),
         ));
     }
-    let semantics = budget.ebv_semantics.unwrap_or_default();
+    let dialect = Dialect::of(budget);
     let repeatable = input.is_none_or(|p| exec::budget::repeatable_pattern(budget, p));
-    exec::budget::with_query_budget(budget, semantics, repeatable, || {
+    exec::budget::with_dialect(budget, dialect, repeatable, || {
         let _query_base = exec::set_query_base(None);
         exec::eval_select_with_pattern_source(graph, patterns, alternate, input)
             .map_err(|message| exec::budget::failure().unwrap_or(QueryFailure::Evaluation(message)))
@@ -1525,13 +1633,13 @@ pub fn ask_prepared(graph: &Graph, prepared: &PreparedQuery) -> Result<bool, Str
 
 /// [`ask_prepared`] under a cooperative [`QueryBudget`] (deadline / max result rows).
 pub fn ask_prepared_with_budget(graph: &Graph, prepared: &PreparedQuery, budget: &QueryBudget) -> Result<bool, String> {
-    let semantics = prepared.resolve_ebv_semantics(budget.ebv_semantics)?;
+    let dialect = prepared.resolve_dialect(budget)?;
     let q = prepared.query_for_budget(budget);
     let active = active_dataset(graph, q)?;
     let graph = active.as_deref().unwrap_or(graph);
     let _view_scope = view_scope(&active);
     let repeatable = exec::budget::repeatable(budget, q);
-    exec::budget::with_query_budget(budget, semantics, repeatable, || {
+    exec::budget::with_dialect(budget, dialect, repeatable, || {
         let _query_base = exec::set_query_base(q.base_iri().map(|b| b.as_str()));
         match q {
             Query::Ask { pattern, .. } => exec::eval_ask(graph, pattern),
@@ -1564,13 +1672,13 @@ pub fn query_json_prepared_with_budget(
     prepared: &PreparedQuery,
     budget: &QueryBudget,
 ) -> Result<String, String> {
-    let semantics = prepared.resolve_ebv_semantics(budget.ebv_semantics)?;
+    let dialect = prepared.resolve_dialect(budget)?;
     let q = prepared.query_for_budget(budget);
     let active = active_dataset(graph, q)?;
     let graph = active.as_deref().unwrap_or(graph);
     let _view_scope = view_scope(&active);
     let repeatable = exec::budget::repeatable(budget, q);
-    exec::budget::with_query_budget(budget, semantics, repeatable, || {
+    exec::budget::with_dialect(budget, dialect, repeatable, || {
         let _query_base = exec::set_query_base(q.base_iri().map(|b| b.as_str()));
         match q {
             Query::Select { pattern, .. } => exec::eval_select_json(graph, pattern),
@@ -1592,13 +1700,13 @@ const JSON_CHUNK_BYTES: usize = 64 * 1024;
 /// document of [`query_json_stream_with_budget`], including its order of solutions.
 pub fn query_json_chunks_with_budget(graph: &Graph, sparql: &str, budget: &QueryBudget) -> Result<Vec<String>, String> {
     let prepared = PreparedQuery::parse(sparql)?;
-    let semantics = prepared.resolve_ebv_semantics(budget.ebv_semantics)?;
+    let dialect = prepared.resolve_dialect(budget)?;
     let q = prepared.query_for_budget(budget);
     let active = active_dataset(graph, q)?;
     let graph = active.as_deref().unwrap_or(graph);
     let _view_scope = view_scope(&active);
     let repeatable = exec::budget::repeatable(budget, q);
-    exec::budget::with_query_budget(budget, semantics, repeatable, || {
+    exec::budget::with_dialect(budget, dialect, repeatable, || {
         let _query_base = exec::set_query_base(q.base_iri().map(|b| b.as_str()));
         match q {
             Query::Select { pattern, .. } => exec::eval_select_json_chunks(graph, pattern, Some(JSON_CHUNK_BYTES)),
@@ -1647,7 +1755,7 @@ pub fn query_json_stream_prepared_with_budget(
     budget: &QueryBudget,
     mut sink: impl FnMut(String) -> std::ops::ControlFlow<()>,
 ) -> Result<(), String> {
-    let semantics = prepared.resolve_ebv_semantics(budget.ebv_semantics)?;
+    let dialect = prepared.resolve_dialect(budget)?;
     let q = prepared.query_for_budget(budget);
     let active = active_dataset(graph, q)?;
     let graph = active.as_deref().unwrap_or(graph);
@@ -1657,7 +1765,7 @@ pub fn query_json_stream_prepared_with_budget(
         sink(chunk)
     };
     let repeatable = exec::budget::repeatable(budget, q);
-    exec::budget::with_query_budget(budget, semantics, repeatable, || {
+    exec::budget::with_dialect(budget, dialect, repeatable, || {
         let _query_base = exec::set_query_base(q.base_iri().map(|b| b.as_str()));
         match q {
             Query::Select { pattern, .. } => {
@@ -1692,13 +1800,13 @@ pub fn count_prepared(graph: &Graph, prepared: &PreparedQuery) -> Result<usize, 
 
 /// [`count_prepared`] under a cooperative [`QueryBudget`].
 pub fn count_prepared_with_budget(graph: &Graph, prepared: &PreparedQuery, budget: &QueryBudget) -> Result<usize, String> {
-    let semantics = prepared.resolve_ebv_semantics(budget.ebv_semantics)?;
+    let dialect = prepared.resolve_dialect(budget)?;
     let q = prepared.query_for_budget(budget);
     let active = active_dataset(graph, q)?;
     let graph = active.as_deref().unwrap_or(graph);
     let _view_scope = view_scope(&active);
     let repeatable = exec::budget::repeatable(budget, q);
-    exec::budget::with_query_budget(budget, semantics, repeatable, || {
+    exec::budget::with_dialect(budget, dialect, repeatable, || {
         let _query_base = exec::set_query_base(q.base_iri().map(|b| b.as_str()));
         match q {
             Query::Select { pattern, .. } => exec::count_select(graph, pattern),

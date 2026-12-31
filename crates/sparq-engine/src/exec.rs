@@ -385,6 +385,7 @@ pub(crate) fn local_term_bytes(t: &Term) -> usize {
 #[derive(Default)]
 pub struct LocalVocab<'dataset> {
     ebv_semantics: crate::EbvSemantics,
+    exists_semantics: crate::ExistsSemantics,
     /// Bounds the strings this evaluation computes, on every thread it uses.
     strings: computed_strings::ComputedStrings,
     terms: Vec<Term>,
@@ -409,6 +410,9 @@ pub struct LocalVocab<'dataset> {
     /// A surrounding projection or OPTIONAL also governs nested tests,
     /// even if this level has no bound captures to substitute.
     substitute_nested_exists: bool,
+    /// Set where captures keep their columns: in the right side of a LATERAL, and in EXISTS
+    /// by the rule of SPARQL 1.2.
+    scope: Option<std::sync::Arc<context::Scope>>,
     /// All descendants must respect non-repeatable calls in the enclosing query.
     #[cfg(not(target_arch = "wasm32"))]
     path_groups: bool,
@@ -427,7 +431,8 @@ impl<'dataset> LocalVocab<'dataset> {
             None => view::BlankNodes::new(dataset, view::snapshot()),
         };
         Self {
-            ebv_semantics: budget::ebv_semantics(),
+            ebv_semantics: budget::dialect().ebv,
+            exists_semantics: budget::dialect().exists,
             strings: computed_strings::ComputedStrings::new(budget::max_bytes()),
             dataset: Some(dataset),
             blank_nodes: Some(blank_nodes),
@@ -439,6 +444,7 @@ impl<'dataset> LocalVocab<'dataset> {
     fn nested(&self) -> Self {
         Self {
             ebv_semantics: self.ebv_semantics,
+            exists_semantics: self.exists_semantics,
             strings: self.strings.nested(),
             dataset: self.dataset,
             blank_nodes: self.blank_nodes.clone(),
@@ -685,6 +691,10 @@ use self::compose::*;
 mod antijoin;
 use self::antijoin::*;
 
+mod context;
+#[cfg(feature = "lateral")]
+pub(crate) mod lateral;
+
 /// Evaluation seeded from the keys of an already known operand.
 #[cfg(not(target_arch = "wasm32"))]
 mod restrict;
@@ -877,6 +887,8 @@ mod path_pushdown_tests;
 /// the SILENT/variable-endpoint branches with a mocked transport.
 #[cfg(all(test, feature = "service"))]
 mod service_exec_tests;
+#[cfg(all(test, feature = "service", feature = "lateral"))]
+mod lateral_service_tests;
 /// sq-53ti (gh-49) — SPARQL 1.1 aggregate-over-EMPTY-multiset semantics.
 ///
 /// Pins the §18.5.1 "Set Functions over an empty group" contract that downstream
