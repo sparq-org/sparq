@@ -9,7 +9,7 @@
  "reruns": 1,
  "built_with": "",
  "fixes_main": "",
- "note": "main changed crates/sparq-cli/ crates/sparq-nlq/ scripts/tests/feature-matrix-legnames.golden.txt since the green run, so ci-fast and docs-quality were started again.",
+ "note": "waits for #7981, which is before it: both change crates/sparq-cli/",
  "side_check_ok": "",
  "state": "waiting",
  "requested": [
