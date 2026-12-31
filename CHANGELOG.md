@@ -439,6 +439,11 @@ Only container images were published. Use 0.2.1.
   pattern, whatever the variable is called, and `BrTpfSource::solutions` returns each match
   once. `encode_bindings_text` takes the pattern as its first argument.
 
+- **sparq-fedclient:** the functions that run a join plan (`materialize_*`, `stream_*` and
+  `execute_adaptive_*`, for one source or several) no longer join blank nodes of different
+  answers because they have the same label. Nodes of different sources never join. A join on
+  a blank node between two answers of one source is refused with `FedError::Unsupported`
+  (#7985).
 ### Merged changes
 
 - **BREAKING** feat(jsonld): read JSON\-LD in the Solid server and credential code with sparq\-jsonld \(\#7889\) (#7889)
