@@ -289,6 +289,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   shapes graph, such as `owl:Class`. Strict validation also checks named shapes that nothing
   refers to, and refuses a blank node that is both a shape and a class.
 
+- **sparq-shacl:** a constraint component whose query doesn't parse, or that has none, no longer
+  goes missing without a word: strict validation refuses the shapes graph, and `validate` has a
+  diagnostic. The same now holds for the other rules that SHACL 1.2 has for queries: one plain
+  string for each, `?this` in the projection, `?PATH` as a predicate only, one variable in a node
+  expression, and one namespace for each prefix. A component is used when any of its validators
+  can run, not only when the first one can. A component whose query can't take the path of a
+  property shape skips that shape. Before, it asked about every predicate.
+
 - **sparq-engine:** a deadline or a cancelled query also stops `DISTINCT`, property path and
   counting scans that read many rows and find few values. The limits also apply while a chain of
   property paths is joined through a node with very many edges.

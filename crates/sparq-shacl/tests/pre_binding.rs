@@ -179,10 +179,8 @@ fn a_validator_reads_its_shape_and_the_shapes_graph() {
         ("EXISTS { $currentShape ex:mark ex:Mark }", false),
         ("EXISTS { GRAPH $shapesGraph { ?s ex:k $k } }", true),
     ] {
-        for slot in ["sh:validator", "sh:nodeValidator"] {
-            let shapes = component(slot, &format!("ASK {{ FILTER ({test}) }}"));
-            assert_eq!(report(DATA, &shapes).conforms, holds, "{slot} {test}");
-        }
+        let shapes = component("sh:validator", &format!("ASK {{ FILTER ({test}) }}"));
+        assert_eq!(report(DATA, &shapes).conforms, holds, "{test}");
         let shapes = component(
             "sh:nodeValidator",
             &format!("SELECT $this {{ FILTER ({test}) }}"),

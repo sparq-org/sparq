@@ -108,6 +108,9 @@
   ground triple terms are accepted in VALUES. Each `sh:sparql`
   result carries `sh:sourceConstraint` (the `sh:SPARQLConstraint` node).  `sh:prefixes`
   chases `sh:declare`(`sh:prefix`/`sh:namespace`) transitively through `owl:imports`.
+  Without `sh:prefixes`, a query gets the declarations of every `owl:Ontology`, `sh:ShapesGraph`,
+  `sh:DataGraph` and `sh:RulesGraph` in the shapes graph. A prefix with two namespaces in that
+  set is on record as ill-formed, and the later declaration counts.
 - **§6 limits:** the W3C `sparql/component/*` suite `owl:imports` the external
   `http://datashapes.org/dash` vocabulary; it is run offline (`tests/w3c_sparql_component.rs`)
   by resolving that import against a vendored, minimal pinned excerpt at

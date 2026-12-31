@@ -153,7 +153,12 @@ pub fn is_well_formed_literal(literal: &Literal) -> bool;
 // sh:sparqlExpr (on sh:sparql constraints AND on the SPARQL-based node expressions
 // of sh:targetNode/sh:values) whose text does not parse as the required query form
 // — FAIL-CLOSED relative to this engine's vendored SPARQL parser: a valid query
-// beyond the parser's coverage is also rejected strictly. (sq-c1v3e) adds: a non-IRI
+// beyond the parser's coverage is also rejected strictly. The other SPARQL rules: a query is ONE
+// xsd:string; a constraint or SELECT-based validator projects ?this and has ?PATH only as the
+// predicate of a triple pattern; a node expression projects one variable; an
+// sh:validator has an ASK query, an sh:nodeValidator / sh:propertyValidator a SELECT query;
+// an sh:declare value has one sh:prefix and one sh:namespace, and a query gets no
+// prefix with two namespaces. (sq-c1v3e) adds: a non-IRI
 // sh:severity (shape-level AND on an sh:SPARQLConstraint node), the count/length
 // DATATYPE check (integer-lexical but non-xsd:integer-typed, e.g. "3"^^xsd:string —
 // bare Turtle 3 types as xsd:integer, so ordinary graphs are unaffected), a
@@ -602,6 +607,11 @@ let shapes = Graph::load_str(r#"
 // source_component is the component IRI; ASK=false → violation. sh:nodeValidator /
 // sh:propertyValidator are preferred over the generic sh:validator by shape kind (§6.2.2).
 ```
+
+A component of which no validator can run (no query, a query that doesn't parse) checks
+nothing. `validate` says so in `report.diagnostics`, with the component as `source_shape`.
+A validator with `sh:prefixes`, on itself or on its component, does not get the
+default prefixes.
 
 On a PROPERTY shape, a validator that references the `$PATH` variable gets it
 pre-bound to the shape's property path (SHACL §6.3). Because `$PATH` is a SPARQL

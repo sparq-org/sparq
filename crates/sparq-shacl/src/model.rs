@@ -6,7 +6,7 @@ use crate::parameters::{parse_declaration, ComponentParameter};
 use crate::path::Path;
 use crate::report::SeverityPolicy;
 use crate::view::{GraphView, RDFS_SUBCLASS_OF, RDF_TYPE};
-use oxrdf::Term;
+use oxrdf::{Literal, Term};
 use rustc_hash::{FxHashMap, FxHashSet};
 use sparq_core::dict::Id;
 use sparq_core::Graph;
@@ -76,6 +76,8 @@ const EXPRESSION_PREDICATES: &[&str] = &[
     "nodeByExpression",
 ];
 const RDFS_CLASS: &str = "http://www.w3.org/2000/01/rdf-schema#Class";
+const XSD_STRING: &str = "http://www.w3.org/2001/XMLSchema#string";
+const XSD_ANY_URI: &str = "http://www.w3.org/2001/XMLSchema#anyURI";
 /// (sq-c1v3e) The datatype the SHACL syntax rules give every
 /// count/length parameter (`sh:minCount`, `sh:maxLength`, …).
 const XSD_INTEGER: &str = "http://www.w3.org/2001/XMLSchema#integer";
@@ -734,6 +736,8 @@ pub struct ShapesModel {
     pub(crate) path_validators: Vec<PreparedComponentValidator>,
     /// The `path_validators` index for each component and path, while parsing.
     path_validator_ids: FxHashMap<usize, FxHashMap<String, Option<usize>>>,
+    /// The `sh:sparql` constraints that [`check_path_use`] has seen, while parsing.
+    path_checked: FxHashSet<Term>,
     /// The results of [`Self::by_types_nodes`] so far.
     by_types_nodes: std::sync::Mutex<FxHashMap<String, Arc<FxHashSet<Term>>>>,
     /// (sq-mk9n, `shacl-af`) The node and the parsed form of each `sh:expression` and
@@ -812,7 +816,13 @@ impl ShapesModel {
         let g = GraphView::new(shapes_graph);
         crate::expansion::take_exceeded();
         crate::expansion::take_left_out();
-        let mut m = crate::expansion::shared(&g, || Self::parse_graph(shapes_graph, version));
+        let mut m = crate::expansion::shared(&g, || {
+            let mut m = Self::parse_graph(shapes_graph, version);
+            for (node, predicate, message) in crate::expansion::take_notes() {
+                m.record_ill_formed(&node, predicate, message.into());
+            }
+            m
+        });
         m.note_limits();
         m
     }
@@ -859,6 +869,7 @@ impl ShapesModel {
             parameter_index: FxHashMap::default(),
             path_validators: Vec::new(),
             path_validator_ids: Default::default(),
+            path_checked: Default::default(),
             by_types_nodes: Default::default(),
             #[cfg(feature = "shacl-af")]
             expressions: Vec::new(),
@@ -991,6 +1002,7 @@ impl ShapesModel {
             .collect();
         m.check_parameter_values(&g);
         m.path_validator_ids = Default::default();
+        m.path_checked = Default::default();
         m
     }
 
@@ -2382,10 +2394,10 @@ impl ShapesModel {
             // expression substituted for the `$PATH` query variable. `$PATH`
             // is a property PATH (not a term), so — like the §5.2 `sh:sparql`
             // path — it is a textual substitution rather than a VALUES row.
-            let path_validator = path_pp
-                .as_deref()
-                .and_then(|pp| {
-                    let validator = comp.validator_for(true).filter(|v| v.references_path())?;
+            let mut path_validator = None;
+            let validator = shape_path.as_ref().and_then(|_| comp.validator_for(true));
+            if let Some(validator) = validator.filter(|v| v.references_path()) {
+                path_validator = path_pp.as_deref().and_then(|pp| {
                     let known = self.path_validator_ids.entry(component).or_default();
                     if let Some(&id) = known.get(pp) {
                         return id;
@@ -2397,6 +2409,13 @@ impl ShapesModel {
                     known.insert(pp.to_owned(), id);
                     id
                 });
+                if path_validator.is_none() {
+                    // With `$PATH` unbound, the query would ask about every predicate.
+                    let message = "a constraint component cannot use this path in its query";
+                    crate::expansion::note(node, "path", message);
+                    continue;
+                }
+            }
             let mut occurrence = |args: Vec<(usize, Term)>| {
                 // Many components can share a parameter, and each gets a copy of its value.
                 let bytes = args.iter().map(|(_, value)| crate::expansion::long_text(value));
@@ -2453,52 +2472,16 @@ impl ShapesModel {
     /// `sh:prefixes`) into [`Self::computed`], returning its index. `None` when
     /// `node` carries neither (so the caller falls back to the literal/term reading
     /// — e.g. a plain `sh:targetNode` IRI), or when the derived query is ill-formed
-    /// (dropped leniently, like an ill-formed `sh:sparql` — (sq-ehq4g)
-    /// but ALSO recorded for the strict channel, fail-closed relative to this
-    /// engine's SPARQL parser). A query that breaks the pre-binding rules is recorded
-    /// as a failure and dropped too. `sh:select` takes precedence over `sh:sparqlExpr`
-    /// when both are present.
+    /// (dropped leniently, like an ill-formed `sh:sparql`, but also recorded for the strict
+    /// channel). A query that breaks the pre-binding rules is recorded
+    /// as a failure and dropped too.
     fn intern_select_expr(&mut self, g: &GraphView, node: &Term) -> Option<usize> {
         // Only blank-node / IRI node-expression resources carry these predicates; a
         // literal `sh:targetNode` is a target node, never an expression.
         if matches!(node, Term::Literal(_)) {
             return None;
         }
-        let prefixes = collect_prefixes_from(g, &g.objects(node, &sh("prefixes")));
-        let fits = |local, query: &str| {
-            crate::expansion::take_query(g, node, local, prefixes.len(), query.len())
-        };
-        let prepared = match g.object(node, &sh("select")) {
-            Some(Term::Literal(l)) if !fits("select", l.value()) => None,
-            Some(Term::Literal(l)) => {
-                let built = crate::sparql::PreparedSelectExpr::build_select(&prefixes, l.value());
-                if built.is_none() {
-                    self.record_ill_formed(
-                        node,
-                        "select",
-                        "the sh:select of a SPARQL-based node expression must parse as a SPARQL SELECT query"
-                            .to_string(),
-                    );
-                }
-                built
-            }
-            _ => match g.object(node, &sh("sparqlExpr")) {
-                Some(Term::Literal(l)) if !fits("sparqlExpr", l.value()) => None,
-                Some(Term::Literal(l)) => {
-                    let built = crate::sparql::PreparedSelectExpr::build_expr(&prefixes, l.value());
-                    if built.is_none() {
-                        self.record_ill_formed(
-                            node,
-                            "sparqlExpr",
-                            "the sh:sparqlExpr of a SPARQL-based node expression must parse as a SPARQL expression"
-                                .to_string(),
-                        );
-                    }
-                    built
-                }
-                _ => return None, // not a SPARQL node expression — caller's fallback
-            },
-        }?;
+        let prepared = crate::sparql::expression_query(g, node)?;
         if let Err(violation) = prepared.check(&["this"]) {
             self.pre_binding_failures.push(PreBindingFailure {
                 node: node.clone(),
@@ -2522,10 +2505,7 @@ impl ShapesModel {
         node: &Term,
         shape_path: Option<&Path>,
     ) -> Option<usize> {
-        let raw_select = match g.object(node, &sh("select")) {
-            Some(Term::Literal(l)) => l.value().to_string(),
-            _ => return None,
-        };
+        let raw_select = query_text(g, node, "select")?;
         // $PATH pre-binding: substitute the property path's SPARQL property-path
         // form for $PATH / ?PATH in the query text (a property-shape feature).
         let prefixes = self.collect_prefixes(g, node);
@@ -2535,9 +2515,10 @@ impl ShapesModel {
             None => raw_select.len(),
         };
         let fits = crate::expansion::take_query(g, node, "select", prefixes.len(), length);
-        let select = match pp {
-            Some(pp) if fits => substitute_path_var(&raw_select, &pp),
-            _ => raw_select,
+        let names_path = raw_select.contains("PATH");
+        let select = match &pp {
+            Some(pp) if fits => substitute_path_var(&raw_select, pp),
+            _ => raw_select.clone(),
         };
         let message = match g.object(node, &sh("message")) {
             Some(Term::Literal(l)) => Some(l.value().to_string()),
@@ -2593,6 +2574,14 @@ impl ShapesModel {
                             .to_string(),
                     );
                 }
+                if let Some(query) = &prepared {
+                    if let Some(message) = query.misuse(names_path) {
+                        crate::expansion::note(node, "select", message);
+                    }
+                    if names_path && pp.is_some() && self.path_checked.insert(node.clone()) {
+                        check_path_use(g, node, &constraint.prefixes, &raw_select);
+                    }
+                }
                 prepared
             }
             Err(violation) => {
@@ -2643,6 +2632,7 @@ fn assemble_prefixes(g: &GraphView, prefix_roots: &[Term]) -> String {
     const DECLARATION: usize = 128;
     const OWL_IMPORTS: &str = "http://www.w3.org/2002/07/owl#imports";
     let mut out = String::new();
+    let mut known: FxHashMap<String, String> = FxHashMap::default();
     let mut seen_decls: rustc_hash::FxHashSet<Term> = rustc_hash::FxHashSet::default();
     let mut roots: Vec<Term> = prefix_roots.to_vec();
     if roots.is_empty() {
@@ -2680,11 +2670,23 @@ fn assemble_prefixes(g: &GraphView, prefix_roots: &[Term]) -> String {
             if !seen_decls.insert(decl.clone()) {
                 continue;
             }
-            let prefix = match g.object(&decl, &sh("prefix")) {
+            let (prefixes, namespaces) = (
+                g.objects(&decl, &sh("prefix")),
+                g.objects(&decl, &sh("namespace")),
+            );
+            let is_string = |l: &Literal| l.datatype().as_str() == XSD_STRING;
+            let is_iri = |l: &Literal| l.datatype().as_str() == XSD_ANY_URI;
+            if !matches!((prefixes.as_slice(), namespaces.as_slice()),
+                ([Term::Literal(p)], [Term::Literal(n)]) if is_string(p) && (is_string(n) || is_iri(n)))
+            {
+                let message = "a prefix declaration must have one sh:prefix string and one sh:namespace string or xsd:anyURI";
+                crate::expansion::note(&decl, "declare", message);
+            }
+            let prefix = match prefixes.into_iter().next() {
                 Some(Term::Literal(l)) => l.value().to_string(),
                 _ => continue,
             };
-            let ns = match g.object(&decl, &sh("namespace")) {
+            let ns = match namespaces.into_iter().next() {
                 Some(Term::Literal(l)) => l.value().to_string(),
                 Some(Term::NamedNode(n)) => n.as_str().to_string(),
                 _ => continue,
@@ -2694,6 +2696,10 @@ fn assemble_prefixes(g: &GraphView, prefix_roots: &[Term]) -> String {
                 return out;
             }
             out.push_str(&format!("PREFIX {prefix}: <{ns}>\n"));
+            if known.entry(prefix).or_insert_with(|| ns.clone()) != &ns {
+                let message = "the prefix of this declaration also has another namespace";
+                crate::expansion::note(&decl, "prefix", message);
+            }
         }
     }
     out
@@ -2881,24 +2887,18 @@ fn discover_components(
         if parameters.is_empty() {
             continue; // a parameter-less component cannot activate by predicate use
         }
-        // Validators parse under the component's own `sh:prefixes` (SHACL §6.3),
-        // reusing the `sh:declare`/`owl:imports` chasing of the `sh:sparql` path.
-        let prefixes = collect_prefixes_from(g, &g.objects(&node, &sh("prefixes")));
         // (sq-0mjfd) A validator query pre-binds `$this`, `$value`, `$currentShape`,
-        // `$shapesGraph` and each parameter (§6.3); a pre-binding violation in any of the
-        // three validator slots is a FAILURE for this component (the ASK
+        // `$shapesGraph` and each parameter (§6.3); a pre-binding violation in any
+        // validator is a FAILURE for this component (the ASK
         // `unsupported-sparql-006` re-binds `?value`), which then does not run.
-        let mut pre_bound: Vec<&str> = vec!["this", "value", "currentShape", "shapesGraph"];
-        for p in &parameters {
-            pre_bound.push(p.var.as_str());
-        }
-        if !check_component_validators(g, &node, &prefixes, &pre_bound, failures) {
-            continue;
-        }
-        let slot = |slot: &str| parse_validator(g, &node, slot, &prefixes, &parameters);
+        let before = failures.len();
+        let mut slot = |slot| parse_validator(g, &node, slot, &parameters, failures);
         let validator = slot("validator");
         let node_validator = slot("nodeValidator");
         let property_validator = slot("propertyValidator");
+        if failures.len() > before {
+            continue;
+        }
         if validator.is_none() && node_validator.is_none() && property_validator.is_none() {
             continue; // no usable validator — skip (lenient)
         }
@@ -2938,88 +2938,116 @@ fn parse_conformance_disallows(g: &GraphView) -> Option<Vec<String>> {
     }
 }
 
-/// (sq-0mjfd) Records a [`PreBindingFailure`] for each of a component's
-/// validator slots (`sh:validator` / `sh:nodeValidator` / `sh:propertyValidator`)
-/// whose `sh:ask` / `sh:select` query violates the SHACL-SPARQL pre-binding rules.
-/// Returns whether there is none.
-fn check_component_validators(
+/// The first usable value of `slot` (`sh:validator` / `sh:nodeValidator` /
+/// `sh:propertyValidator`) of the component `node`. (sq-0mjfd) A query that breaks the
+/// pre-binding rules goes to `failures`, and what breaks a syntax rule is noted.
+fn parse_validator(
     g: &GraphView,
     node: &Term,
-    prefixes: &str,
-    pre_bound: &[&str],
+    slot: &'static str,
+    parameters: &[ComponentParameter],
     failures: &mut Vec<PreBindingFailure>,
-) -> bool {
-    let before = failures.len();
-    for slot in ["validator", "nodeValidator", "propertyValidator"] {
-        let Some(v) = g.object(node, &sh(slot)) else {
+) -> Option<PreparedComponentValidator> {
+    let mut pre_bound = vec!["this", "value", "currentShape", "shapesGraph"];
+    pre_bound.extend(parameters.iter().map(|p| p.var.as_str()));
+    let mut usable = None;
+    for v in g.objects(node, &sh(slot)) {
+        // The kind of validator that the slot is for comes first.
+        let kinds = match slot {
+            "validator" => ["ask", "select"],
+            _ => ["select", "ask"],
+        };
+        let Some((kind, text)) = kinds
+            .into_iter()
+            .find_map(|kind| Some((kind, query_text(g, &v, kind)?)))
+        else {
+            crate::expansion::note(
+                node,
+                slot,
+                "a validator must have an sh:ask or sh:select query",
+            );
             continue;
         };
-        let Some((full, own_prefixes, _)) = validator_query(g, &v, prefixes) else {
-            continue;
-        };
-        let query = full.len() - own_prefixes;
-        if !crate::expansion::take_query(g, node, slot, own_prefixes, query) {
+        // A validator without prefixes of its own uses those of the component (SHACL §6.3),
+        // with the `sh:declare`/`owl:imports` chasing of the `sh:sparql` path.
+        let mut roots = g.objects(node, &sh("prefixes"));
+        roots.extend(g.objects(&v, &sh("prefixes")));
+        let prefixes = collect_prefixes_from(g, &roots);
+        if !crate::expansion::take_query(g, node, slot, prefixes.len(), text.len()) {
             continue;
         }
-        if let Err(violation) = crate::sparql::check_validator_pre_binding(&full, pre_bound) {
+        let raw = format!("{prefixes}\n{text}");
+        let is_ask = kind == "ask";
+        let Some(prepared) = crate::sparql::PreparedValidator::build(&raw, is_ask) else {
+            let message =
+                "the query of a validator must parse as the ASK or SELECT query it is given as";
+            crate::expansion::note(node, slot, message);
+            continue;
+        };
+        if let Err(violation) = prepared.check(&pre_bound) {
             failures.push(PreBindingFailure {
                 node: node.clone(),
                 message: violation.message(),
             });
+            continue;
         }
+        if kind != kinds[0] {
+            let message = "sh:validator is for ASK queries, sh:nodeValidator and sh:propertyValidator are for SELECT queries";
+            crate::expansion::note(node, slot, message);
+        }
+        if let Some(message) = prepared.misuse(text.contains("PATH")) {
+            crate::expansion::note(node, slot, message);
+        }
+        if usable.is_some() {
+            continue;
+        }
+        let mut messages = g.objects(&v, &sh("message"));
+        if messages.is_empty() {
+            messages = g.objects(node, &sh("message"));
+        }
+        let shape_variables = prepared
+            .shape_variables()
+            .without(|name| parameters.iter().any(|p| p.var == name));
+        usable = Some(PreparedComponentValidator {
+            prepared,
+            messages: messages.into(),
+            raw,
+            prefixes: prefixes.len(),
+            is_ask,
+            shape_variables,
+        });
     }
-    failures.len() == before
+    usable
 }
 
-/// Parses one validator (`local` = `sh:validator` / `sh:nodeValidator` /
-/// `sh:propertyValidator`) of a component: its `sh:ask` (ASK validator) or
-/// `sh:select` (SELECT validator), with `prefixes` prepended and an optional
-/// `sh:message`. Returns `None` if the validator carries neither query or the
-/// query is unparsable / of the wrong form (ill-formed → skipped).
-fn parse_validator(
-    g: &GraphView,
-    node: &Term,
-    local: &str,
-    prefixes: &str,
-    parameters: &[ComponentParameter],
-) -> Option<PreparedComponentValidator> {
-    let v = g.object(node, &sh(local))?;
-    let (full, prefixes, is_ask) = validator_query(g, &v, prefixes)?;
-    if !crate::expansion::take_query(g, node, local, prefixes, full.len() - prefixes) {
-        return None;
+/// Notes when the `sh:select` query of `node`, before a path takes the place of `$PATH`, has
+/// that variable where SHACL 1.2 SPARQL §4.1 does not allow it.
+fn check_path_use(g: &GraphView, node: &Term, prefixes: &str, select: &str) {
+    if !crate::expansion::take_query(g, node, "select", prefixes.len(), select.len()) {
+        return;
     }
-    let prepared = crate::sparql::PreparedValidator::build(&full, is_ask)?;
-    let mut messages = g.objects(&v, &sh("message"));
-    if messages.is_empty() {
-        messages = g.objects(node, &sh("message"));
-    }
-    let shape_variables = prepared
-        .shape_variables()
-        .without(|name| parameters.iter().any(|p| p.var == name));
-    Some(PreparedComponentValidator {
-        prepared,
-        messages: messages.into(),
-        raw: full,
-        prefixes,
-        is_ask,
-        shape_variables,
-    })
-}
-
-// Admission checking and execution parse exactly the same prefixed query. Also returns the
-// length of its prefix declarations, and whether it is an ASK.
-fn validator_query(g: &GraphView, v: &Term, prefixes: &str) -> Option<(String, usize, bool)> {
-    // sh:ask takes precedence; fall back to sh:select.
-    let (text, is_ask) = match g.object(v, &sh("ask")) {
-        Some(Term::Literal(l)) => (l.value().to_string(), true),
-        _ => match g.object(v, &sh("select")) {
-            Some(Term::Literal(l)) => (l.value().to_string(), false),
-            _ => return None,
-        },
+    let query = crate::sparql::PreparedValidator::build(&format!("{prefixes}\n{select}"), false);
+    let message = match &query {
+        Some(query) => query.misuse(true),
+        None => Some(crate::sparql::PATH_USE),
     };
-    let own_prefixes = collect_prefixes_from(g, &g.objects(v, &sh("prefixes")));
-    let full = format!("{prefixes}\n{own_prefixes}\n{text}");
-    Some((full, prefixes.len() + own_prefixes.len(), is_ask))
+    if let Some(message) = message {
+        crate::expansion::note(node, "select", message);
+    }
+}
+
+/// The query, or a part of one, that `node` gives with the SHACL predicate `local`.
+pub(crate) fn query_text(g: &GraphView, node: &Term, local: &'static str) -> Option<String> {
+    let values = g.objects(node, &sh(local));
+    let text = values.iter().find_map(|value| match value {
+        Term::Literal(l) => Some(l),
+        _ => None,
+    })?;
+    if values.len() > 1 || text.datatype().as_str() != XSD_STRING {
+        let message = "a query must be given as one string without a language tag";
+        crate::expansion::note(node, local, message);
+    }
+    Some(text.value().to_string())
 }
 
 /// The most bytes that [`substitute_path_var`] returns.

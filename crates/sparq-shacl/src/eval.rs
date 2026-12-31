@@ -4995,7 +4995,7 @@ mod tests {
                ex:x ex:q ex:yes . ex:y ex:q ex:yes . ex:z ex:q ex:no . {padding}"#
         ));
         let second = r#"ex:U sh:targetClass ex:T ;
-            sh:sparql [ sh:select "SELECT ?value WHERE { $this <urn:ex:flag> ?value }" ] ."#;
+            sh:sparql [ sh:select "SELECT $this ?value WHERE { $this <urn:ex:flag> ?value }" ] ."#;
         let class = "sh:targetClass ex:T";
         let small = "sh:targetSubjectsOf ex:p";
         let join = "$this ex:p ?v . ?v ex:q ex:yes";
@@ -5003,7 +5003,7 @@ mod tests {
             (class, "?value", "$this ex:p ?value", "", 11, 5, 11),
             (class, "?path", "$this ex:p ?path", "", 11, 5, 11),
             (class, "?message", "$this ex:p ?message", "", 11, 5, 11),
-            (class, "$this", join, "", 7, 4, 7),
+            (class, "", join, "", 7, 4, 7),
             (class, "?value", "$this ex:q ?value", "", 0, 0, 0),
             (class, "?value", "$this ex:p ?value", second, 16, 9, 16),
             (class, "?failure", "$this ex:flag ?failure", "", 2, 4, 4),
@@ -5013,7 +5013,7 @@ mod tests {
             let shapes = ttl(&format!(
                 r#"ex:S {target} ; sh:sparql ex:Q .
                    ex:Q sh:message "For {{$this}} and {{?value}}"@en ;
-                     sh:select """PREFIX ex: <urn:ex:> SELECT {projection} WHERE {{ {pattern} }}""" .
+                     sh:select """PREFIX ex: <urn:ex:> SELECT $this {projection} WHERE {{ {pattern} }}""" .
                    {extra}"#
             ));
             let model = ShapesModel::parse(&shapes);
@@ -5582,7 +5582,7 @@ mod tests {
             let shapes = ttl(&format!(
                 r#"ex:S sh:targetClass ex:T ; {extra}
                    sh:sparql [ sh:message "focus {{$this}} value {{?value}}"@en ;
-                     sh:select """SELECT ?value (?value = 0 AS ?failure)
+                     sh:select """SELECT $this ?value (?value = 0 AS ?failure)
                        WHERE {{ $this <urn:ex:p> ?value }}""" ] ."#
             ));
             let model = ShapesModel::parse(&shapes);
