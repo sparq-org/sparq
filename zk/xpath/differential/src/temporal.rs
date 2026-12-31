@@ -4,14 +4,14 @@
 //! sides can read: a duration as its microseconds or months, a dateTime as microseconds since
 //! 1970 and the minutes of its time zone. [`Kind::reads`] has them.
 
-use super::{input, oracle_term, Counts, Faults, XSD};
+use super::table::{op, Check, Difference, Operand, Section};
+use super::{input, oracle_number};
 use sparq_core::Graph;
-use std::fmt::Write as FmtWrite;
 
 /// A value of the corpus. A zone is a number of minutes. Without one, `noir_XPath` takes UTC,
 /// where SPARQL has an error or no answer, so every value here has a zone.
 #[derive(Clone, Copy, Debug, PartialEq)]
-enum Value {
+pub(super) enum Value {
     /// Year, month, day; hours, minutes, seconds, microseconds; zone.
     DateTime((i32, u8, u8), (u8, u8, u8, u32), i16),
     Date((i32, u8, u8), i16),
@@ -48,7 +48,7 @@ fn day((y, m, d): (i32, u8, u8)) -> String {
     format!("{sign}{:04}-{m:02}-{d:02}", y.unsigned_abs())
 }
 
-impl Value {
+impl Operand for Value {
     fn sparql(self) -> String {
         let (text, datatype) = match self {
             DateTime(d, t, z) => (format!("{}T{}{}", day(d), clock(t), zone(z)), "dateTime"),
@@ -73,7 +73,6 @@ impl Value {
         format!("\"{text}\"^^xsd:{datatype}")
     }
 
-    /// The call that makes the value from inputs of the circuit.
     fn noir(self) -> String {
         let numbers = |numbers: &[i64]| {
             numbers.iter().map(input).collect::<Vec<_>>().join(", ")
@@ -106,7 +105,7 @@ impl Value {
 
 /// What an operation returns.
 #[derive(Clone, Copy, Debug)]
-enum Kind {
+pub(super) enum Kind {
     Boolean,
     /// Read as it stands.
     Integer,
@@ -153,29 +152,20 @@ impl Kind {
     }
 }
 
-/// A function of `noir_XPath` and the SPARQL expression for it, over `{a}` and `{b}`.
-struct Operation {
-    noir: &'static str,
-    sparql: &'static str,
-    kind: Kind,
+impl super::table::Kind<Value> for Kind {
+    fn checks(self, g: &Graph, expr: &str, _: (Value, Value)) -> Vec<Check> {
+        let checks = self.reads().iter().map(|(noir, sparql)| {
+            let number = oracle_number(g, &sparql.replace("{}", &format!("({expr})")));
+            match self {
+                Kind::Boolean => Check::boolean(noir, number == 1),
+                _ => Check::integer(noir, number),
+            }
+        });
+        checks.collect()
+    }
 }
 
-const fn op(noir: &'static str, sparql: &'static str, kind: Kind) -> Operation {
-    Operation { noir, sparql, kind }
-}
-
-/// One generated test function: every operation on every row.
-struct Section {
-    /// Names the test function and its variables.
-    name: &'static str,
-    title: &'static str,
-    operations: &'static [Operation],
-    rows: &'static [(Value, Value)],
-    /// Every row in the other order too.
-    both: bool,
-}
-
-const SECTIONS: &[Section] = &[
+pub(super) const SECTIONS: &[Section<Value, Kind>] = &[
     Section {
         name: "datetime",
         title: "xs:dateTime with a time zone: its parts, order and difference.",
@@ -472,143 +462,41 @@ const SECTIONS: &[Section] = &[
     },
 ];
 
-/// What `noir_XPath` answers wrongly, with its answer. If it agrees some day, the test
-/// `known_differences` fails: then the row belongs into its [`Section`].
-struct Difference {
-    reason: &'static str,
-    operation: Operation,
-    row: (Value, Value),
-    /// The answer of the circuit, as [`Kind::reads`] reads it.
-    noir: &'static [i64],
-}
-
-const DIFFERENCES: &[Difference] = &[
+pub(super) const DIFFERENCES: &[Difference<Value, Kind>] = &[
     Difference {
         reason: "The time zone is lost, and with it the hour that the clock shows.",
         operation: op("datetime_add_duration({a}, {b})", "{a} + {b}", Kind::DateTime),
         row: (DateTime((2024, 6, 15), (8, 0, 0, 0), 300), DayTime(HOUR)),
-        noir: &[1_718_424_000_000_000, 0],
+        noir: &["1718424000000000", "0"],
     },
     Difference {
         reason: "The same for the difference.",
         operation: op("datetime_subtract_duration({a}, {b})", "{a} - {b}", Kind::DateTime),
         row: (DateTime((2024, 6, 15), (8, 0, 0, 0), 300), DayTime(HOUR)),
-        noir: &[1_718_416_800_000_000, 0],
+        noir: &["1718416800000000", "0"],
     },
     Difference {
         reason: "The days before 0000-03-01 are off by one: this answer is -0292-02-30.",
         operation: op("date_add_duration({a}, {b})", "{a} + {b}", Kind::Date),
         row: (Date((-292, 3, 1), 0), DayTime(0)),
-        noir: &[-292, 2, 30, 0],
+        noir: &["-292", "2", "30", "0"],
     },
     Difference {
         reason: "The same for xs:dateTime.",
         operation: op("day_from_datetime({a})", "DAY({a})", Kind::Integer),
         row: (DateTime((-1, 6, 30), (0, 0, 0, 0), 0), Integer(0)),
-        noir: &[1],
+        noir: &["1"],
     },
     Difference {
         reason: "The time zone is passed over. The year starts five hours earlier there.",
         operation: op("gyear_equal({a}, {b})", "{a} = {b}", Kind::Boolean),
         row: (GYear(2024, 0), GYear(2024, 300)),
-        noir: &[1],
+        noir: &["true"],
     },
     Difference {
         reason: "Half a month is cut off. XPath rounds it up.",
         operation: op("ym_duration_divide({a}, {b})", "{a} / {b}", Kind::YearMonth),
         row: (YearMonth(11), Integer(2)),
-        noir: &[5],
+        noir: &["5"],
     },
 ];
-
-fn place(template: &str, a: &str, b: &str) -> String {
-    template.replace("{a}", a).replace("{b}", b)
-}
-
-/// The engine's answer in text for a comment, and as integers.
-fn answer(g: &Graph, operation: &Operation, (a, b): (Value, Value)) -> (String, Vec<i64>) {
-    let whole = place(operation.sparql, &a.sparql(), &b.sparql());
-    let ask = |expr: &str| oracle_term(g, expr).unwrap_or_else(|| panic!("oracle `{expr}` errored"));
-    let shown = ask(&whole).replace(&format!("^^<{XSD}"), "^^xsd:").replace('>', "");
-    let reads = operation.kind.reads().iter().map(|(_, read)| {
-        let expr = read.replace("{}", &format!("({whole})"));
-        let term = ask(&expr);
-        let lexical = [format!("\"^^<{XSD}integer>"), format!("\"^^<{XSD}decimal>")]
-            .iter()
-            .find_map(|end| term.strip_prefix('"')?.strip_suffix(end.as_str()))
-            .unwrap_or_else(|| panic!("oracle `{expr}` returned {term}, wanted a number"));
-        let whole = lexical.strip_suffix(".0").unwrap_or(lexical);
-        whole.parse().unwrap_or_else(|_| panic!("the circuit can't return {term}, the answer to `{expr}`"))
-    });
-    (format!("{whole} -> {shown}"), reads.collect())
-}
-
-/// Writes a call on one row and the assertions about its answer. `n` makes its names unique.
-fn call(
-    (out, c, f): (&mut String, &mut Counts, &mut Faults),
-    (test_fn, name, n): (&str, &str, usize),
-    operation: &Operation,
-    (a, b): (&str, &str),
-    expected: &[i64],
-) {
-    let result = format!("{name}_{n}");
-    writeln!(out, "    let {result} = {};", place(operation.noir, a, b)).unwrap();
-    for ((read, _), &expected) in operation.kind.reads().iter().zip(expected) {
-        let read = read.replace("{}", &result);
-        let (right, wrong) = match operation.kind {
-            Kind::Boolean => ((expected == 1).to_string(), (expected != 1).to_string()),
-            _ => (expected.to_string(), (expected + 1).to_string()),
-        };
-        let line = format!("    assert({read} == {right});");
-        f.offer(test_fn, &line, format!("    assert({read} == {wrong});"));
-        writeln!(out, "{line}").unwrap();
-        c.assertions += 1;
-    }
-}
-
-pub(super) fn generate(out: &mut String, g: &Graph, c: &mut Counts, f: &mut Faults) {
-    for section in SECTIONS {
-        let test_fn = format!("differential_oracle_{}", section.name);
-        writeln!(out, "/// {}", section.title).unwrap();
-        writeln!(out, "#[test]").unwrap();
-        writeln!(out, "fn {test_fn}() {{").unwrap();
-        let mut n = 0;
-        for (row, &(a, b)) in section.rows.iter().enumerate() {
-            let names = (format!("a{row}"), format!("b{row}"));
-            writeln!(out, "    let {} = {};", names.0, a.noir()).unwrap();
-            writeln!(out, "    let {} = {};", names.1, b.noir()).unwrap();
-            let orders = [((a, b), (&names.0, &names.1)), ((b, a), (&names.1, &names.0))];
-            for (values, (x, y)) in orders.into_iter().take(1 + usize::from(section.both)) {
-                for operation in section.operations {
-                    let (shown, expected) = answer(g, operation, values);
-                    writeln!(out, "    // {shown}").unwrap();
-                    let at = (test_fn.as_str(), section.name, n);
-                    call((&mut *out, &mut *c, &mut *f), at, operation, (x, y), &expected);
-                    n += 1;
-                }
-            }
-        }
-        writeln!(out, "}}\n").unwrap();
-    }
-
-    let test_fn = "known_differences";
-    writeln!(out, "/// NOT oracle rows: here noir_XPath gives another answer than SPARQL and XPath. If this test").unwrap();
-    writeln!(out, "/// fails, it may have been repaired. Then move the row in the generator (temporal.rs) from").unwrap();
-    writeln!(out, "/// DIFFERENCES to its section.").unwrap();
-    writeln!(out, "#[test]").unwrap();
-    writeln!(out, "fn {test_fn}() {{").unwrap();
-    for (n, difference) in DIFFERENCES.iter().enumerate() {
-        let (a, b) = difference.row;
-        let (shown, right) = answer(g, &difference.operation, difference.row);
-        assert_ne!(right, difference.noir, "{shown}: no difference");
-        writeln!(out, "    // {}\n    // {shown}", difference.reason).unwrap();
-        writeln!(out, "    let c{n} = {};", a.noir()).unwrap();
-        if difference.operation.noir.contains("{b}") {
-            writeln!(out, "    let d{n} = {};", b.noir()).unwrap();
-        }
-        let names = (format!("c{n}"), format!("d{n}"));
-        let at = (test_fn, "difference", n);
-        call((&mut *out, &mut *c, &mut *f), at, &difference.operation, (&names.0, &names.1), difference.noir);
-    }
-    writeln!(out, "}}\n").unwrap();
-}

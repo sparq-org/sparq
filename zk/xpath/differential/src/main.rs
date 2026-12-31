@@ -13,8 +13,8 @@
 //! answer and HARD-FAIL generation on disagreement, so a lossy or wrong oracle answer can
 //! never be silently pinned into the circuit's test suite:
 //!
-//! * **IEEE cross-check** — every `xs:double` result is recomputed with native Rust `f64`
-//!   (the hardware IEEE-754 reference) and compared BIT-for-BIT.
+//! * **IEEE cross-check** — every `xs:double` and `xs:float` result is recomputed with native
+//!   Rust (the hardware IEEE-754 reference) and compared BIT-for-BIT.
 //! * **F&O cross-check** — every `fn:substring` result is recomputed with an explicit
 //!   XPath F&O 3.1 §5.4.3 `fn:substring` window reference implemented here.
 //!
@@ -61,7 +61,9 @@
 //! [`check_circuit`] covers what that can't see: a call that the compiler already worked out
 //! fails on a wrong value too, but no circuit was involved.
 
+mod table;
 mod temporal;
+mod values;
 
 use sparq_core::Graph;
 use std::fmt::Write as FmtWrite;
@@ -118,6 +120,20 @@ fn oracle_int(g: &Graph, expr: &str) -> i64 {
     lexical(&t, "integer", expr).parse().unwrap_or_else(|e| panic!("oracle `{expr}`: {e}"))
 }
 
+/// An integer, or a decimal without a fraction. SPARQL often returns the second for the first.
+fn oracle_number(g: &Graph, expr: &str) -> i128 {
+    number(&oracle_term(g, expr).unwrap_or_else(|| panic!("oracle `{expr}` errored, wanted a number")), expr)
+}
+
+fn number(term: &str, expr: &str) -> i128 {
+    let lexical = [format!("\"^^<{XSD}integer>"), format!("\"^^<{XSD}decimal>")]
+        .iter()
+        .find_map(|end| term.strip_prefix('"')?.strip_suffix(end.as_str()))
+        .unwrap_or_else(|| panic!("oracle `{expr}` returned {term}, wanted a number"));
+    let whole = lexical.strip_suffix(".0").unwrap_or(lexical);
+    whole.parse().unwrap_or_else(|_| panic!("the circuit can't return {term}, the answer to `{expr}`"))
+}
+
 fn oracle_plain_string(g: &Graph, expr: &str) -> String {
     let t = oracle_term(g, expr).unwrap_or_else(|| panic!("oracle `{expr}` errored, wanted a string"));
     lexical(&t, "", expr)
@@ -158,16 +174,16 @@ fn oracle_float_bits(g: &Graph, expr: &str, expect_ieee: f32) -> u32 {
     parsed.to_bits()
 }
 
-/// Evaluate `<aggregate>(?x)` over a group of integers. `None` is the unbound answer that
-/// SPARQL gives for the `MIN` and `MAX` of an empty group.
+/// Evaluate an aggregate such as `MIN(?x)` over a group of integers. `None` is the unbound
+/// answer that SPARQL gives for the `MIN` and `MAX` of an empty group.
 fn oracle_aggregate(g: &Graph, aggregate: &str, group: &[i64]) -> Option<i64> {
     let values: Vec<String> = group.iter().map(i64::to_string).collect();
     let values = values.join(" ");
-    let q = format!("SELECT ({aggregate}(?x) AS ?out) WHERE {{ VALUES ?x {{ {values} }} }}");
+    let q = format!("SELECT ({aggregate} AS ?out) WHERE {{ VALUES ?x {{ {values} }} }}");
     let r = sparq_engine::query(g, &q).unwrap_or_else(|e| panic!("oracle query failed for `{q}`: {e}"));
     assert_eq!(r.rows.len(), 1, "an aggregate without GROUP BY has one row: `{q}`");
     let term = r.rows[0][0].as_ref()?.to_string();
-    Some(lexical(&term, "integer", &q).parse().unwrap_or_else(|e| panic!("oracle `{q}`: {e}")))
+    Some(number(&term, &q).try_into().unwrap_or_else(|_| panic!("`{q}` returned {term}")))
 }
 
 // ---------------------------------------------------------------------------
@@ -238,7 +254,8 @@ fn fo_round_double(v: f64) -> f64 {
     if v.is_nan() || v.is_infinite() || v == 0.0 {
         return v;
     }
-    let r = (v + 0.5).floor();
+    // Not `(v + 0.5).floor()`: that sum rounds the number just below 0.5 up to 1.
+    let r = if v - v.floor() < 0.5 { v.floor() } else { v.ceil() };
     // A negative input rounding to zero yields NEGATIVE zero per F&O.
     if r == 0.0 && v.is_sign_negative() {
         -0.0
@@ -588,6 +605,17 @@ const MIN_MAX_CORPUS: &[&[i64]] = &[
     &[0, i64::MIN, i64::MAX],
 ];
 
+/// Integer groups for `SUM`, `AVG` and `COUNT(DISTINCT …)`. Their averages are whole numbers,
+/// because `noir_XPath` cuts any other to one.
+const SUM_CORPUS: &[&[i64]] = &[
+    &[],
+    &[-5],
+    &[3, -7, 10],
+    &[4, 4, 4],
+    &[2, 1, 2, 1, 4],
+    &[i64::MAX, i64::MIN + 1],
+];
+
 /// `xs:dayTimeDuration` pairs in microseconds, with their lexical forms.
 const DAY_TIME_RATIO_CORPUS: &[(&str, i64, &str, i64)] = &[
     // sq-3x7dl.9: the circuit once answered 1 here instead of 1.5.
@@ -820,8 +848,12 @@ struct Counts {
 
 /// What the generated file imports from `noir_XPath`.
 const IMPORTS: &[&str] = &[
-    "adjust_date_to_timezone, adjust_datetime_to_timezone, adjust_time_to_timezone,",
-    "cast_double_to_integer, compare_double_float_eq, compare_double_float_ge,",
+    "abs_double, abs_float, abs_int, adjust_date_to_timezone, adjust_datetime_to_timezone,",
+    "adjust_time_to_timezone, anyuri_equal, anyuri_greater_than, anyuri_less_than, avg_int,",
+    "avg_int_partial, boolean_equal, boolean_ge, boolean_greater_than, boolean_le,",
+    "boolean_less_than, boolean_to_string, cast_double_to_float, cast_double_to_integer,",
+    "cast_float_to_integer, cast_integer_to_double, cast_integer_to_float, ceil_double, ceil_float,",
+    "ceil_int, codepoint_equal, compare, compare_double_float_eq, compare_double_float_ge,",
     "compare_double_float_gt, compare_double_float_le, compare_double_float_lt,",
     "compare_double_int_eq, compare_double_int_ge, compare_double_int_gt, compare_double_int_le,",
     "compare_double_int_lt, compare_float_double_eq, compare_float_double_ge,",
@@ -829,25 +861,40 @@ const IMPORTS: &[&str] = &[
     "compare_float_int_eq, compare_float_int_ge, compare_float_int_gt, compare_float_int_le,",
     "compare_float_int_lt, compare_int_double_eq, compare_int_double_ge, compare_int_double_gt,",
     "compare_int_double_le, compare_int_double_lt, compare_int_float_eq, compare_int_float_ge,",
-    "compare_int_float_gt, compare_int_float_le, compare_int_float_lt, contains, date_add_duration,",
-    "date_add_ym_duration, date_equal, date_from_components_with_tz, date_ge, date_greater_than,",
-    "date_le, date_less_than, date_subtract_duration, date_subtract_ym_duration,",
+    "compare_int_float_gt, compare_int_float_le, compare_int_float_lt, concat_bytes, contains,",
+    "date_add_duration, date_add_ym_duration, date_equal, date_from_components_with_tz, date_ge,",
+    "date_greater_than, date_le, date_less_than, date_subtract_duration, date_subtract_ym_duration,",
     "datetime_add_duration, datetime_add_ym_duration, datetime_difference, datetime_equal,",
     "datetime_from_components, datetime_from_components_with_tz, datetime_ge,",
     "datetime_greater_than, datetime_le, datetime_less_than, datetime_subtract_duration,",
     "datetime_subtract_ym_duration, datetime_timezone_offset, datetime_to_epoch_microseconds,",
-    "day_from_date, day_from_datetime, duration_add, duration_divide, duration_divide_by_duration,",
-    "duration_equal, duration_from_microseconds, duration_ge, duration_greater_than, duration_le,",
-    "duration_less_than, duration_multiply, duration_negate, duration_subtract,",
-    "duration_to_microseconds, ends_with, gyear_equal, hours_from_datetime, hours_from_time,",
-    "max_int_partial, max_int_seq, microseconds_from_datetime, microseconds_from_time,",
+    "day_from_date, day_from_datetime, distinct_values, duration_add, duration_divide,",
+    "duration_divide_by_duration, duration_equal, duration_from_microseconds, duration_ge,",
+    "duration_greater_than, duration_le, duration_less_than, duration_multiply, duration_negate,",
+    "duration_subtract, duration_to_microseconds, encode_for_uri, ends_with, floor_double,",
+    "floor_float, floor_int, fn_boolean_from_integer, fn_boolean_from_string, fn_not,",
+    "fn_number_from_bool, fn_number_from_string, fn_string_from_integer, gyear_equal,",
+    "hours_from_datetime, hours_from_time, integer_to_string, lang_matches, logical_and,",
+    "logical_or, lower_case, matches_anchored, matches_literal, matches_prefix, max_int,",
+    "max_int_partial, max_int_seq, microseconds_from_datetime, microseconds_from_time, min_int,",
     "min_int_partial, min_int_seq, minutes_from_datetime, minutes_from_time, month_from_date,",
-    "month_from_datetime, numeric_divide_int, numeric_divide_int_as_double, round_double,",
-    "seconds_from_datetime, seconds_from_time, starts_with, string_length, substring,",
-    "subtract_dates, subtract_times, time_add_duration, time_equal, time_from_microseconds_with_tz,",
-    "time_ge, time_greater_than, time_le, time_less_than, time_subtract_duration,",
-    "timezone_from_date, timezone_from_datetime, timezone_from_time, XsdDouble, XsdFloat, XsdGYear,",
-    "XsdYearMonthDuration, year_from_date, year_from_datetime, ym_duration_add, ym_duration_divide,",
+    "month_from_datetime, normalize_space, numeric_add_double, numeric_add_float, numeric_add_int,",
+    "numeric_divide_double, numeric_divide_float, numeric_divide_int, numeric_divide_int_as_double,",
+    "numeric_equal_double, numeric_equal_float, numeric_equal_int, numeric_ge_double,",
+    "numeric_ge_float, numeric_ge_int, numeric_greater_than_double, numeric_greater_than_float,",
+    "numeric_greater_than_int, numeric_le_double, numeric_le_float, numeric_le_int,",
+    "numeric_less_than_double, numeric_less_than_float, numeric_less_than_int,",
+    "numeric_multiply_double, numeric_multiply_float, numeric_multiply_int,",
+    "numeric_subtract_double, numeric_subtract_float, numeric_subtract_int,",
+    "numeric_unary_minus_int, numeric_unary_plus_int, replace_literal, round_double, round_float,",
+    "round_int, seconds_from_datetime, seconds_from_time, sha256_hex, sha384_hex, sha512_hex,",
+    "starts_with, string_equal, string_ge, string_greater_than, string_le, string_length,",
+    "string_less_than, string_to_boolean, string_to_integer, substring, substring_after,",
+    "substring_before, subtract_dates, subtract_times, sum_int, sum_int_partial, time_add_duration,",
+    "time_equal, time_from_microseconds_with_tz, time_ge, time_greater_than, time_le,",
+    "time_less_than, time_subtract_duration, timezone_from_date, timezone_from_datetime,",
+    "timezone_from_time, upper_case, XsdDouble, XsdFloat, XsdGYear, XsdYearMonthDuration,",
+    "year_from_date, year_from_datetime, ym_duration_add, ym_duration_divide,",
     "ym_duration_divide_by_duration, ym_duration_equal, ym_duration_ge, ym_duration_greater_than,",
     "ym_duration_le, ym_duration_less_than, ym_duration_multiply, ym_duration_negate,",
     "ym_duration_subtract,",
@@ -1269,7 +1316,7 @@ fn gen_min_max(out: &mut String, g: &Graph, c: &mut Counts, f: &mut Faults) {
         writeln!(out, "#[test]").unwrap();
         writeln!(out, "fn {test_fn}() {{").unwrap();
         for (row, group) in MIN_MAX_CORPUS.iter().enumerate() {
-            let expected = oracle_aggregate(g, aggregate, group);
+            let expected = oracle_aggregate(g, &format!("{aggregate}(?x)"), group);
             assert_eq!(expected.is_none(), group.is_empty(), "{aggregate} over {group:?} is {expected:?}");
             let shown = expected.map_or("unbound".to_string(), |v| v.to_string());
             writeln!(out, "    // {aggregate} over {group:?} -> {shown}").unwrap();
@@ -1303,6 +1350,40 @@ fn gen_min_max(out: &mut String, g: &Graph, c: &mut Counts, f: &mut Faults) {
         writeln!(out, "}}").unwrap();
         writeln!(out).unwrap();
     }
+}
+
+fn gen_sum(out: &mut String, g: &Graph, c: &mut Counts, f: &mut Faults) {
+    let test_fn = "differential_oracle_sum";
+    writeln!(out, "/// fn:sum, fn:avg and the number of fn:distinct-values over integers. Oracle: SPARQL `SUM`,").unwrap();
+    writeln!(out, "/// `AVG` and `COUNT(DISTINCT ...)`. The averages are whole numbers. noir_XPath has none for").unwrap();
+    writeln!(out, "/// an empty sequence, where SPARQL answers 0.").unwrap();
+    writeln!(out, "#[test]").unwrap();
+    writeln!(out, "fn {test_fn}() {{").unwrap();
+    for (row, group) in SUM_CORPUS.iter().enumerate() {
+        let len = group.len();
+        let mut padded = group.to_vec();
+        padded.resize(len + 2, 999);
+        writeln!(out, "    let whole{row}: [i64; {len}] = {};", input(format!("{group:?}"))).unwrap();
+        writeln!(out, "    let padded{row}: [i64; {}] = {};", len + 2, input(format!("{padded:?}"))).unwrap();
+        for (aggregate, calls) in [
+            ("SUM(?x)", [format!("sum_int(whole{row})"), format!("sum_int_partial(padded{row}, {})", input(len))]),
+            ("AVG(?x)", [format!("avg_int(whole{row})"), format!("avg_int_partial(padded{row}, {})", input(len))]),
+            ("COUNT(DISTINCT ?x)", [format!("distinct_values(whole{row}).1"), String::new()]),
+        ] {
+            if group.is_empty() && aggregate == "AVG(?x)" {
+                continue;
+            }
+            let expected = oracle_aggregate(g, aggregate, group).expect("an answer for every group");
+            writeln!(out, "    // {aggregate} over {group:?} -> {expected}").unwrap();
+            for call in calls.iter().filter(|call| !call.is_empty()) {
+                let line = format!("    assert({call} == {expected});");
+                f.offer(test_fn, &line, format!("    assert({call} == {});", expected ^ 1));
+                writeln!(out, "{line}").unwrap();
+                c.assertions += 1;
+            }
+        }
+    }
+    writeln!(out, "}}\n").unwrap();
 }
 
 /// The ratio of two durations.
@@ -1467,8 +1548,18 @@ fn generate_noir_file(inject_fault: bool) -> Generated {
     gen_cast(&mut out, &g, &mut counts, &mut faults);
     gen_datetime(&mut out, &g, &mut counts, &mut faults);
     gen_min_max(&mut out, &g, &mut counts, &mut faults);
+    gen_sum(&mut out, &g, &mut counts, &mut faults);
     gen_duration_ratio(&mut out, &g, &mut counts, &mut faults);
-    temporal::generate(&mut out, &g, &mut counts, &mut faults);
+    table::sections((&mut out, &g, &mut counts, &mut faults), temporal::SECTIONS);
+    table::sections((&mut out, &g, &mut counts, &mut faults), values::SECTIONS);
+    writeln!(out, "/// NOT oracle rows: here noir_XPath gives another answer than SPARQL and XPath. If this test").unwrap();
+    writeln!(out, "/// fails, it may have been repaired. Then move the row in the generator from DIFFERENCES to").unwrap();
+    writeln!(out, "/// its section.").unwrap();
+    writeln!(out, "#[test]").unwrap();
+    writeln!(out, "fn {}() {{", table::KNOWN_DIFFERENCES).unwrap();
+    table::differences((&mut out, &g, &mut counts, &mut faults), "temporal", temporal::DIFFERENCES);
+    table::differences((&mut out, &g, &mut counts, &mut faults), "value", values::DIFFERENCES);
+    writeln!(out, "}}\n").unwrap();
 
     writeln!(out, "// Coverage: {} live assertions (0 commented out).", counts.assertions).unwrap();
 
@@ -1799,6 +1890,8 @@ mod tests {
         assert_eq!(fo_round_double(0.5), 1.0);
         assert_eq!(fo_round_double(-1.5), -1.0);
         assert_eq!(fo_round_double(2.4999), 2.0);
+        // The largest double below one half, which `(v + 0.5).floor()` rounds up.
+        assert_eq!(fo_round_double(0.49999999999999994), 0.0);
         assert!(fo_round_double(-0.5).is_sign_negative() && fo_round_double(-0.5) == 0.0);
         assert!(fo_round_double(f64::NAN).is_nan());
     }
@@ -1969,7 +2062,7 @@ mod tests {
         let clean = generate_noir_file(false);
         let faulty = generate_noir_file(true);
         let (a, b) = (live_assertions_by_test(&clean.src), live_assertions_by_test(&faulty.src));
-        assert_eq!(a.len(), 35, "the generated file must still carry 35 test functions");
+        assert_eq!(a.len(), 53, "the generated file must still carry 53 test functions");
         assert_eq!(a.iter().map(|(_, l)| l.len()).sum::<usize>(), clean.assertions);
 
         for ((name, before), (faulty_name, after)) in a.iter().zip(&b) {
@@ -1979,7 +2072,7 @@ mod tests {
             assert_eq!(changed.len(), 1, "wanted one corrupted assertion in {name}: {changed:?}");
             assert!(changed[0].contains(FAULT_MESSAGE));
         }
-        assert_eq!(b.len(), 35);
+        assert_eq!(b.len(), 53);
         assert_eq!(clean.src.matches(FAULT_MESSAGE).count(), 0);
     }
 
@@ -2070,7 +2163,7 @@ mod tests {
         let unknown = run(&|name| {
             (name == names[0]).then(|| event(name, "failed", &failure) + &event("other", "failed", &failure))
         });
-        assert_eq!(unknown, Err("36 tests ran, 35 were generated\n".to_string()));
+        assert_eq!(unknown, Err("54 tests ran, 53 were generated\n".to_string()));
     }
 
     /// A test counts as a circuit only if the compiler left something to check for each of
