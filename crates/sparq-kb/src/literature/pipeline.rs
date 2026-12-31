@@ -545,7 +545,7 @@ fn write_finding_node(
          <{act}> a prov:Activity ;\n  \
          prov:used <{src}> ;\n  \
          prov:wasAssociatedWith <{agent}> ;\n  \
-         prov:generatedAtTime \"{generated_at_time}\"^^xsd:dateTime .\n",
+         prov:endedAtTime \"{generated_at_time}\"^^xsd:dateTime .\n",
         f = f,
         verdict = ttl_escape(&c.verdict),
         just = ttl_escape(&c.justification),
@@ -861,7 +861,7 @@ mod tests {
         assert!(out.turtle.contains("prov:wasAttributedTo"));
         assert!(out.turtle.contains("prov:wasGeneratedBy"));
         assert!(out.turtle.contains("a pkg:MachineAgent"));
-        // sq-tzars.2: prov:generatedAtTime stamped on Findings + Activities.
+        // sq-tzars.2: prov:generatedAtTime stamped on Findings.
         assert!(
             out.turtle.contains("prov:generatedAtTime"),
             "emitted Findings must carry prov:generatedAtTime for SHACL conformance"
