@@ -414,3 +414,85 @@ fn an_overflowing_estimate_is_an_error_not_a_null() {
     let error = explain(&request).unwrap_err();
     assert!(error.contains("an estimate overflowed"), "{error}");
 }
+
+#[test]
+fn pattern_variables_follow_sparql_syntax() {
+    let mut request = minimal();
+    for var in ["?cafe\u{301}", "?a·b", "?9", "?_"] {
+        request["patterns"][0][0] = json!(var);
+        assert!(explain(&request).is_ok(), "{var}");
+    }
+    for var in ["?²", "?:x", "?a-b"] {
+        request["patterns"][0][0] = json!(var);
+        assert!(explain(&request).is_err(), "{var}");
+    }
+}
+
+#[test]
+fn objects_must_use_ntriples_syntax() {
+    let mut request = minimal();
+    for term in ["42", "true", "\"a\nb\"", "\"a\rb\""] {
+        request["patterns"][0][2] = json!(term);
+        assert!(explain(&request).unwrap_err().contains("patterns[0]"));
+    }
+    for term in [r#""a\nb"@en--ltr"#, r#""\u0061\"b"@fr"#] {
+        request["patterns"][0][2] = json!(term);
+        explain(&request).unwrap();
+    }
+}
+
+#[test]
+fn null_is_not_an_omitted_option() {
+    for key in ["requestCost", "streamThreshold", "usePredicateSelectivity"] {
+        let request = with_options(&minimal(), json!({key: null}));
+        assert!(explain(&request).is_err(), "{key}");
+    }
+}
+
+#[test]
+fn named_fields_cannot_be_supplied_positionally() {
+    let request = minimal();
+    let positional = json!([request["sources"], request["patterns"], {}]);
+    assert!(explain(&positional).unwrap_err().contains("named fields"));
+    assert!(explain(&with_options(&request, json!([1, 2, true]))).is_err());
+    let mut nested = request;
+    nested["sources"][0]["predicates"][0] = json!([NAME, 1, 1, 1]);
+    assert!(explain(&nested).is_err());
+}
+
+#[test]
+fn public_explain_accepts_the_last_byte_of_a_term() {
+    let mut request = minimal();
+    let literal = format!("\"{}\"", "é".repeat(1023));
+    request["patterns"][0][2] = json!(literal);
+    explain(&request).unwrap();
+    let response = sparq_fedplan_wasm::FederationPlanner::explain(&request.to_string()).unwrap();
+    let answer: Value = serde_json::from_str(&response).unwrap();
+    assert_eq!(answer["selection"][0]["total"], 1.0);
+    request["patterns"][0][2] = json!(format!("\"{}x\"", "é".repeat(1023)));
+    assert!(explain(&request).unwrap_err().contains("2049 bytes"));
+}
+
+#[test]
+fn total_cost_can_overflow_with_finite_step_cardinalities() {
+    // Each join has a finite cost but their sum overflows.
+    let mut request = minimal();
+    let mut partitions = Vec::new();
+    let mut set = Vec::new();
+    let mut arms = Vec::new();
+    for (i, predicate) in [NAME, KNOWS, LAT, LONG].iter().enumerate() {
+        partitions.push(json!({
+            "predicate": predicate, "triples": 5, "distinctSubjects": 5, "distinctObjects": 5
+        }));
+        set.push(json!({
+            "predicate": predicate, "avgMultiplicity": if i == 0 { 2e307 } else { 1.0 }
+        }));
+        arms.push(json!(["?s", format!("<{predicate}>"), format!("?v{i}")]));
+    }
+    request["sources"][0]["predicates"] = json!(partitions);
+    request["sources"][0]["characteristicSets"][0]["predicates"] = json!(set);
+    request["patterns"] = json!(arms);
+    assert!(explain(&request)
+        .unwrap_err()
+        .contains("estimate overflowed"));
+}
