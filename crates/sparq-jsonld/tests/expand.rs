@@ -1004,3 +1004,76 @@ fn a_property_scoped_context_may_redefine_protected_terms_around_a_scalar() {
         json(r#"[{"http://ex/p":[{"@value":"v","@language":"en"}]}]"#)
     );
 }
+
+/// JSON-LD 1.1 API, IRI Expansion step 6.4: any term with the prefix flag is a prefix, also one
+/// whose name is no URI scheme.
+#[test]
+fn a_prefix_may_have_a_name_that_is_no_uri_scheme() {
+    for prefix in ["my_terms", "1st", "é", "a b"] {
+        let doc = format!(
+            r#"{{"@context":{{"{prefix}":"http://ex/"}},"@id":"{prefix}:s","@type":"{prefix}:T","{prefix}:p":1}}"#
+        );
+        assert_eq!(
+            exp_base(&doc, "http://base/"),
+            json(r#"[{"@id":"http://ex/s","@type":["http://ex/T"],"http://ex/p":[{"@value":1}]}]"#),
+            "{prefix}"
+        );
+    }
+    // Without such a term it is a relative reference.
+    assert_eq!(
+        exp_base(r#"{"@id":"my_terms:s","http://ex/p":1}"#, "http://base/"),
+        json(r#"[{"@id":"http://base/my_terms:s","http://ex/p":[{"@value":1}]}]"#)
+    );
+}
+
+#[test]
+fn an_empty_included_block_keeps_its_node() {
+    for included in ["[]", "[[]]"] {
+        assert_eq!(
+            exp(&format!(r#"{{"@id":"http://ex/s","@included":{included}}}"#)),
+            json(r#"[{"@id":"http://ex/s","@included":[]}]"#)
+        );
+    }
+    assert_eq!(
+        exp(r#"{"@context":{"i":"@included"},"@included":[],"i":[{"@id":"http://ex/a","http://ex/p":1}]}"#),
+        json(r#"[{"@included":[{"@id":"http://ex/a","http://ex/p":[{"@value":1}]}]}]"#)
+    );
+}
+
+/// An invalid value object is an error also where a valid one would be dropped.
+#[test]
+fn an_invalid_value_object_without_a_property_is_an_error() {
+    for value in [
+        r#"{"@value":"x","@id":"http://ex/a"}"#,
+        r#"{"@value":"x","http://ex/p":1}"#,
+        r#"{"@value":"x","@type":"http://ex/T","@language":"en"}"#,
+        r#"{"@value":["x"]}"#,
+    ] {
+        for doc in [value.to_string(), format!(r#"{{"@graph":[{value}]}}"#)] {
+            let error = expand(&json(&doc), &JsonLdOptions::default(), &NoopLoader).unwrap_err();
+            assert!(
+                [JsonLdErrorCode::InvalidValueObject, JsonLdErrorCode::InvalidValueObjectValue].contains(&error.code()),
+                "{doc}: {error:?}"
+            );
+        }
+    }
+    for value in [r#"{"@value":"x"}"#, r#"{"@value":"x","@index":"i"}"#, r#"{"@list":["x"]}"#] {
+        assert_eq!(exp(value), json("[]"), "{value}");
+    }
+}
+
+/// JSON-LD 1.1 API, Create Term Definition (corrected in 2023): the steps after 13 hold for
+/// `@reverse` definitions too.
+#[test]
+fn a_reverse_term_can_have_a_scoped_context() {
+    let doc = r#"{"@context":{"@version":1.1,
+            "madeBy":{"@reverse":"http://ex/made","@context":{"name":"http://ex/name"}}},
+        "@id":"http://ex/thing","madeBy":{"@id":"http://ex/maker","name":"Ada"}}"#;
+    assert_eq!(
+        exp(doc),
+        json(
+            r#"[{"@id":"http://ex/thing","@reverse":{"http://ex/made":[
+                {"@id":"http://ex/maker","http://ex/name":[{"@value":"Ada"}]}]}}]"#
+        )
+    );
+}

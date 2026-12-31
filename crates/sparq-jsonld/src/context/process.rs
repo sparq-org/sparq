@@ -665,11 +665,15 @@ pub(crate) fn create_term_definition(
         def.type_mapping = Some(expanded);
     }
 
-    // step 13: @reverse — a self-contained branch that stores and returns.
+    // step 13: @reverse. The rest of the definition is processed as for any other term.
     if let Some(rev) = value.get("@reverse") {
-        return create_reverse_definition(active, local, index, env, &value, rev, def, previous_definition);
+        match reverse_mapping(active, local, env, &value, rev)? {
+            Some((iri, container)) => (def.iri, def.container) = (Some(iri), container),
+            None => return ignore_definition(active, local, index, previous_definition),
+        }
+        def.reverse = true;
+        return finish_definition(active, local, index, env, &value, def, previous_definition);
     }
-    def.reverse = false;
 
     // step 14: derive the IRI mapping.
     let id_entry = value.get("@id");
@@ -801,18 +805,15 @@ fn derive_iri(
     }
 }
 
-/// Builds and stores a reverse-property definition (§4.2.2 step 13).
-#[allow(clippy::too_many_arguments)]
-fn create_reverse_definition(
+/// The IRI and the container mapping of a `@reverse` definition (Create Term Definition, step
+/// 13), or `None` if its value only looks like a keyword.
+fn reverse_mapping(
     active: &mut ActiveContext,
     local: &mut LocalContext,
-    index: usize,
     env: &mut Env,
     value: &Json,
     rev: &Json,
-    mut def: TermDefinition,
-    previous_definition: Option<TermDefinition>,
-) -> Result<(), JsonLdError> {
+) -> Result<Option<(String, Vec<String>)>, JsonLdError> {
     if value.get("@id").is_some() || value.get("@nest").is_some() {
         return Err(JsonLdError::new(E::InvalidReverseProperty));
     }
@@ -820,39 +821,18 @@ fn create_reverse_definition(
         return Err(JsonLdError::new(E::InvalidIriMapping));
     };
     if has_keyword_form(rs) && !is_keyword(rs) {
-        return ignore_definition(active, local, index, previous_definition);
+        return Ok(None);
     }
-    match expand_iri_in_context(active, rs, false, true, local, env)? {
-        Some(e) if is_absolute_iri(&e) || is_blank_node(&e) => def.iri = Some(e),
+    let iri = match expand_iri_in_context(active, rs, false, true, local, env)? {
+        Some(e) if is_absolute_iri(&e) || is_blank_node(&e) => e,
         _ => return Err(JsonLdError::new(E::InvalidIriMapping)),
-    }
-    if let Some(c) = value.get("@container") {
-        def.container = match c {
-            Json::Str(s) if s == "@set" || s == "@index" => vec![s.clone()],
-            j if j.is_null() => vec![],
-            _ => return Err(JsonLdError::new(E::InvalidReverseProperty)),
-        };
-    }
-    // sq-oy1f.45 — §4.2.2 step 18: `@index` applies to `@container @index`
-    // terms including reverse properties (W3C expand/0131: a `@reverse` + `@container @index`
-    // + `@index "predicate"` combination).  The non-reverse path processes `@index` inside
-    // `finish_definition`, but `create_reverse_definition` returns early before reaching
-    // `finish_definition`.  Apply it here so the property-valued-index key is stored.
-    if let Some(idx) = value.get("@index") {
-        if env.mode == ProcessingMode::JsonLd10 || !def.container.iter().any(|m| m == "@index") {
-            return Err(JsonLdError::new(E::InvalidTermDefinition));
-        }
-        let Json::Str(is) = idx else {
-            return Err(JsonLdError::new(E::InvalidTermDefinition));
-        };
-        match expand_iri_in_context(active, is, false, true, local, env)? {
-            Some(e) if is_absolute_iri(&e) => {}
-            _ => return Err(JsonLdError::new(E::InvalidTermDefinition)),
-        }
-        def.index = Some(is.clone());
-    }
-    def.reverse = true;
-    store_definition(active, local, index, def, previous_definition)
+    };
+    let container = match value.get("@container") {
+        Some(Json::Str(s)) if s == "@set" || s == "@index" => vec![s.clone()],
+        Some(j) if !j.is_null() => return Err(JsonLdError::new(E::InvalidReverseProperty)),
+        _ => vec![],
+    };
+    Ok(Some((iri, container)))
 }
 
 /// Leaves the term at `index` without a definition, unless it has a protected one: that stays.
@@ -907,8 +887,8 @@ fn finish_definition(
     previous_definition: Option<TermDefinition>,
 ) -> Result<(), JsonLdError> {
     let term = &local.members[index].0;
-    // @container.
-    if let Some(c) = value.get("@container") {
+    // @container. That of a reverse term is already set.
+    if let Some(c) = value.get("@container").filter(|_| !def.reverse) {
         let members = normalize_container(c).ok_or_else(|| JsonLdError::new(E::InvalidContainerMapping))?;
         if !valid_container(&members, env.mode, matches!(c, Json::Str(_))) {
             return Err(JsonLdError::new(E::InvalidContainerMapping));
