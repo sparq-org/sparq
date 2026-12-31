@@ -85,6 +85,8 @@ for r in &exp.resolutions {
   that pulls `sparq-core`/`sparq-nlq`/`sparq-vectors`. **Zero edits** to `sparq-core`,
   `sparq-engine`, or the vendored parser. The embedding model is the *caller's*
   explicit dependency (this crate never embeds free text itself; design §6/§9 Q5).
+- **`ResolveIndex`** keeps the labels and the checked store for the next query over the same
+  graph. `sparq-server` and `sparq-cli` use it with their feature `terse-vectors`.
 
 ## 📚 Learn more
 
@@ -104,8 +106,7 @@ for r in &exp.resolutions {
 - Epic `sq-2m6zm` (dogfood sparq as a Project Knowledge Graph): this surface is
   `sq-leg8n` (Phase 1 skeleton + Phase 2 `V()`) and `sq-vfeme` (Phase 3 keyword layer);
   Phase 5 (the A/B verdict) landed in `sq-bzign` (above). Remaining follow-ups: the
-  full-session transcript fan-out (`sq-bmpzd`), the `V()` resolver-coverage fix (`sq-26fdp`),
-  and server/CLI exposure of the transpiler (`sq-vczh2`). The keyword set is **frozen at v1**.
+  full-session transcript fan-out (`sq-bmpzd`). The keyword set is **frozen at v1**.
 
 ## License
 

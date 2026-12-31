@@ -13,6 +13,8 @@ mod reason_profile;
 // opt-in `tabular` feature; the default CLI build carries none of it.
 #[cfg(feature = "tabular")]
 mod tabular;
+#[cfg(feature = "terse-vectors")]
+mod terse_phrases;
 #[cfg(feature = "serialize-rdf")]
 mod jsonld_dump;
 
@@ -2624,8 +2626,7 @@ fn cmd_to_hdt(args: &[String]) {
 /// The terse query is read from the positional argument, or — when that argument is `-` — from
 /// stdin (so a query with shell-hostile characters can be piped). It is the LEAN `sparq-terse`
 /// build: the `K:<name>` keyword layer is fully on; a `V("phrase")` construct loud-FAILS (exit 2)
-/// rather than being guessed (concept resolution is a future `vectors`-gated extension; the V()
-/// ambiguity caveat is tracked by sq-26fdp). It NEVER executes the query — pipe the printed
+/// unless `terse-vectors` is compiled in. It NEVER executes the query — pipe the printed
 /// `canonical_sparql` into `query`/`query-mmap` to run it. Behind the opt-in `terse` cargo feature.
 #[cfg(feature = "terse")]
 fn cmd_terse(args: &[String]) {
@@ -2640,19 +2641,30 @@ fn cmd_terse(args: &[String]) {
         }
         Some(q) => q.to_string(),
         None => {
+            #[cfg(feature = "terse-vectors")]
+            let (data, more) = (
+                " [<data-file> <format> | <index-dir> [--vectors <store.spqv> <vectors.json>]]",
+                terse_phrases::USAGE,
+            );
+            #[cfg(not(feature = "terse-vectors"))]
+            let (data, more) = ("", "");
             eprintln!(
-                "usage: sparq-cli terse <terse-query | ->\n  \
+                "usage: sparq-cli terse <terse-query | ->{data}\n  \
                  Transpiles a terse query (the `K:<name>` keyword layer over canonical SPARQL) and\n  \
                  prints the canonical SPARQL it expands to, as JSON. Pass `-` to read the query from\n  \
-                 stdin. It does NOT execute the query — pipe the canonical_sparql into `query`."
+                 stdin. It does NOT execute the query — pipe the canonical_sparql into `query`.{more}"
             );
             std::process::exit(2);
         }
     };
-    match sparq_terse::terse_to_sparql(&src) {
+    #[cfg(feature = "terse-vectors")]
+    let expansion = terse_phrases::expand(&src, &args[3..]);
+    #[cfg(not(feature = "terse-vectors"))]
+    let expansion = sparq_terse::terse_to_sparql(&src);
+    match expansion {
         Ok(expansion) => println!("{}", terse_expansion_to_json(&expansion)),
         // Every terse failure is a loud, deterministic input error (unknown keyword, `PREFIX K:`
-        // collision, an un-resolvable `V(...)` in this lean build, or the conformance canary): it
+        // collision, an un-resolvable `V(...)`, or the conformance canary): it
         // goes to stderr with the transpiler's own message and a non-zero exit, never a guess.
         Err(e) => {
             eprintln!("terse: {e}");
@@ -2690,8 +2702,6 @@ fn terse_expansion_to_json(expansion: &sparq_terse::Expansion) -> String {
         esc(&mut out, &k.legend_version);
         out.push('}');
     }
-    // `resolutions` is always empty in this lean (no-`vectors`) CLI build, but the field is in the
-    // contract so a future `vectors`-enabled build can populate it without a shape change.
     out.push_str("],\"resolutions\":[");
     for (i, r) in expansion.resolutions.iter().enumerate() {
         if i > 0 {

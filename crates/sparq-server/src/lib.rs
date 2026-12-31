@@ -69,6 +69,11 @@ pub mod status_contract;
 #[cfg(feature = "complete")]
 mod complete;
 
+/// OPT-IN terse queries (`POST /terse/transpile`). Compiled only behind the `terse` feature and
+/// served only when [`ServerConfig::terse`] is also set.
+#[cfg(feature = "terse")]
+mod terse;
+
 /// (sq-0bxp) OPT-IN per-query access audit log (CDMC CD-2 / ISO 27001 A.8.15 /
 /// EU CRA logging). Compiled only behind the `audit-log` feature, and emitted only when
 /// [`ServerConfig::audit_log`] (`--audit-log` / `SPARQ_AUDIT_LOG=1`) is also set. Emits a

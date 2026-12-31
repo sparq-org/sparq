@@ -45,6 +45,7 @@
 
 use std::collections::BTreeMap;
 
+use aho_corasick::AhoCorasick;
 use oxrdf::{Literal, NamedNode, Term};
 use sparq_core::dict::Id;
 use sparq_core::Graph;
@@ -75,6 +76,9 @@ const STOP_WORDS: &[&str] = &[
 /// three-word span, so anything longer can never be matched exactly — excluding it keeps
 /// the index off free-text bodies (abstracts, descriptions) that would dominate memory.
 const MAX_VALUE_CHARS: usize = 96;
+
+/// Shorter mentions only match a whole label.
+const MIN_PART: usize = 4;
 
 /// How many distinct literals the value index holds at most. A hard memory bound: on a
 /// store with more short literals than this, the index covers the first
@@ -233,20 +237,11 @@ impl Linking {
 /// against them. Construction cost is one scan per present label predicate; `link` is
 /// then string work plus one [`sparq_sim::Sim::most_similar`] call per linked entity.
 pub struct EntityLinker<'g> {
+    index: LabelIndex,
     /// The store itself — used by the EXACT dictionary probes (`sq-na0q`): the verbatim
     /// IRI lookup and the label read-back for an IRI that linked without a mention.
     graph: &'g Graph,
     sim: Sim<'g>,
-    /// lowercased label -> the best (entity, original-label, score) for it.
-    labels: BTreeMap<String, (NamedNode, String, f64)>,
-    /// **Whitespace-collapsed**, lowercased full label -> the best (entity, original-label,
-    /// score) for it. Used by the verbatim-phrase exact match (`sq-26fdp`) so a phrase that
-    /// IS an entire label — punctuation and all, e.g. `"ZK/MPC claim + circuit discipline"` —
-    /// resolves at the strongest signal BEFORE the token n-gram path can split it into
-    /// shared tokens and (correctly) loud-fail as ambiguous. A separate index keeps the
-    /// per-mention `labels.get` lookups untouched; this one only normalises interior
-    /// whitespace (it preserves punctuation, so distinct labels never collapse together).
-    norm_labels: BTreeMap<String, (NamedNode, String, f64)>,
     /// lowercased predicate local-name -> (predicate IRI, triple count).
     predicates: BTreeMap<String, (NamedNode, u64)>,
     /// lower-cased literal lexical form -> the dictionary literals with that form (each
@@ -267,20 +262,93 @@ pub struct EntityLinker<'g> {
     max_links: usize,
 }
 
+/// The labels in a graph, without a borrow of the graph. Building it takes one scan for each
+/// label predicate, so keep it while the graph stays the same.
+pub struct LabelIndex {
+    /// lowercased label -> the best (entity, original-label, score) for it.
+    labels: BTreeMap<String, (NamedNode, String, f64)>,
+    /// **Whitespace-collapsed**, lowercased full label -> the best (entity, original-label,
+    /// score) for it. Used by the verbatim-phrase exact match (`sq-26fdp`) so a phrase that
+    /// IS an entire label — punctuation and all, e.g. `"ZK/MPC claim + circuit discipline"` —
+    /// resolves at the strongest signal BEFORE the token n-gram path can split it into
+    /// shared tokens and (correctly) loud-fail as ambiguous. A separate index keeps the
+    /// per-mention `labels.get` lookups untouched; this one only normalises interior
+    /// whitespace (it preserves punctuation, so distinct labels never collapse together).
+    norm_labels: BTreeMap<String, (NamedNode, String, f64)>,
+    /// A label of `norm_labels` that other entities have too -> one of the others.
+    shared: BTreeMap<String, NamedNode>,
+}
+
+impl LabelIndex {
+    pub fn build(graph: &Graph) -> Self {
+        let mut shared = BTreeMap::new();
+        let labels = build_label_index(graph, &mut shared);
+        let norm_labels = build_norm_label_index(&labels, &mut shared);
+        LabelIndex {
+            labels,
+            norm_labels,
+            shared,
+        }
+    }
+
+    /// The two entities that fit `phrase` best, and whether a whole label did, not only a part.
+    /// Two entities with the same flag fit equally well: the phrase doesn't tell them apart.
+    pub fn candidates(&self, phrase: &str) -> Vec<(NamedNode, bool)> {
+        let whole = normalise_label(phrase);
+        if let Some((iri, ..)) = self.norm_labels.get(&whole) {
+            let all = std::iter::once(iri).chain(self.shared.get(&whole));
+            return all.map(|iri| (iri.clone(), true)).collect();
+        }
+        // Whole labels are added first, so the first match of an entity is its best one.
+        let mut best: Vec<(NamedNode, bool)> = Vec::new();
+        let mut add = |label: &str, exact: bool| {
+            let shared = self.shared.get(&normalise_label(label));
+            for iri in std::iter::once(&self.labels[label].0).chain(shared) {
+                if !best.iter().any(|known| known.0 == *iri) {
+                    best.push((iri.clone(), exact));
+                }
+            }
+            best.sort_by(|a, b| (b.1, a.0.as_str()).cmp(&(a.1, b.0.as_str())));
+            best.truncate(2);
+        };
+        let mut parts = mentions(phrase);
+        parts.retain(|mention| {
+            let whole = self.labels.contains_key(mention);
+            if whole {
+                add(mention, true);
+            }
+            !whole && mention.len() >= MIN_PART
+        });
+        // One pass over the labels for all parts. The labels inside a part are few, so those
+        // are looked up.
+        if let (false, Ok(any_part)) = (parts.is_empty(), AhoCorasick::new(&parts)) {
+            let labels = self.labels.keys().filter(|label| any_part.is_match(*label));
+            labels.for_each(|label| add(label, false));
+        }
+        for part in &parts {
+            let ends = || part.char_indices().map(|(at, _)| at).chain([part.len()]);
+            for start in ends() {
+                for end in ends().filter(|end| *end >= start + MIN_PART) {
+                    if self.labels.contains_key(&part[start..end]) {
+                        add(&part[start..end], false);
+                    }
+                }
+            }
+        }
+        best
+    }
+}
+
 impl<'g> EntityLinker<'g> {
     /// Builds a linker over `graph`. `expand_k` is the number of structurally-similar
     /// siblings attached to each linked entity (0 disables the sparq-sim expansion);
     /// `max_links` bounds the entities and relations rendered into the prompt.
     pub fn build(graph: &'g Graph, expand_k: usize, max_links: usize) -> Self {
-        let labels = build_label_index(graph);
-        let norm_labels = build_norm_label_index(&labels);
-        let predicates = build_predicate_index(graph);
         EntityLinker {
+            index: LabelIndex::build(graph),
             graph,
             sim: Sim::new(graph),
-            labels,
-            norm_labels,
-            predicates,
+            predicates: build_predicate_index(graph),
             values: BTreeMap::new(),
             exact_dict: false,
             expand_k,
@@ -542,7 +610,7 @@ impl<'g> EntityLinker<'g> {
         if key.is_empty() {
             return None;
         }
-        let (iri, label, _score) = self.norm_labels.get(&key)?;
+        let (iri, label, _score) = self.index.norm_labels.get(&key)?;
         Some(LinkedEntity {
             mention: phrase.trim().to_lowercase(),
             iri: iri.clone(),
@@ -556,16 +624,16 @@ impl<'g> EntityLinker<'g> {
     /// ties, the higher label-predicate score; returns `(iri, label, exact, score)`.
     fn best_entity_for(&self, mention: &str) -> Option<(NamedNode, String, bool, f64)> {
         // Exact match on the full label.
-        if let Some((iri, label, score)) = self.labels.get(mention) {
+        if let Some((iri, label, score)) = self.index.labels.get(mention) {
             return Some((iri.clone(), label.clone(), true, *score));
         }
         // Substring: the mention is contained in a label, or a label in the mention.
         // Only for mentions long enough to be discriminating (avoid "ed" matching).
-        if mention.len() < 4 {
+        if mention.len() < MIN_PART {
             return None;
         }
         let mut best: Option<(NamedNode, String, f64)> = None;
-        for (lbl, (iri, orig, score)) in &self.labels {
+        for (lbl, (iri, orig, score)) in &self.index.labels {
             if lbl.contains(mention) || mention.contains(lbl.as_str()) {
                 let s = *score;
                 if best.as_ref().map(|b| s > b.2).unwrap_or(true) {
@@ -741,8 +809,11 @@ fn finish_value_index(
 
 /// One scan per present label predicate, building the lowercased-label index. When two
 /// entities share a label, the higher-scoring predicate (else the lexicographically
-/// smaller IRI) wins, so the index is deterministic.
-fn build_label_index(graph: &Graph) -> BTreeMap<String, (NamedNode, String, f64)> {
+/// smaller IRI) wins, so the index is deterministic. `shared` gets the other one.
+fn build_label_index(
+    graph: &Graph,
+    shared: &mut BTreeMap<String, NamedNode>,
+) -> BTreeMap<String, (NamedNode, String, f64)> {
     let mut idx: BTreeMap<String, (NamedNode, String, f64)> = BTreeMap::new();
     for &(pred_iri, score) in LABEL_PREDICATES {
         let Ok(pred) = NamedNode::new(pred_iri) else {
@@ -766,18 +837,29 @@ fn build_label_index(graph: &Graph) -> BTreeMap<String, (NamedNode, String, f64)
             if key.is_empty() {
                 continue;
             }
-            let candidate = (subj, label, score);
-            match idx.get(&key) {
-                Some((existing_iri, _, existing_score))
-                    if (*existing_score, existing_iri.as_str())
-                        >= (score, candidate.0.as_str()) => {}
-                _ => {
-                    idx.insert(key, candidate);
-                }
-            }
+            insert_label(&mut idx, shared, key, (subj, label, score));
         }
     }
     idx
+}
+
+fn insert_label(
+    idx: &mut BTreeMap<String, (NamedNode, String, f64)>,
+    shared: &mut BTreeMap<String, NamedNode>,
+    key: String,
+    candidate: (NamedNode, String, f64),
+) {
+    let Some(best) = idx.get_mut(&key) else {
+        idx.insert(key, candidate);
+        return;
+    };
+    let mut other = candidate;
+    if (best.2, best.0.as_str()) < (other.2, other.0.as_str()) {
+        std::mem::swap(best, &mut other);
+    }
+    if best.0 != other.0 {
+        shared.insert(normalise_label(&key), other.0);
+    }
 }
 
 /// Case/space-normalised form of a label or candidate phrase used for the verbatim-phrase
@@ -798,6 +880,7 @@ fn normalise_label(s: &str) -> String {
 /// lexicographically smaller IRI, keeping it deterministic and order-independent.
 fn build_norm_label_index(
     labels: &BTreeMap<String, (NamedNode, String, f64)>,
+    shared: &mut BTreeMap<String, NamedNode>,
 ) -> BTreeMap<String, (NamedNode, String, f64)> {
     let mut idx: BTreeMap<String, (NamedNode, String, f64)> = BTreeMap::new();
     for (iri, orig, score) in labels.values() {
@@ -805,13 +888,7 @@ fn build_norm_label_index(
         if key.is_empty() {
             continue;
         }
-        match idx.get(&key) {
-            Some((existing_iri, _, existing_score))
-                if (*existing_score, existing_iri.as_str()) >= (*score, iri.as_str()) => {}
-            _ => {
-                idx.insert(key, (iri.clone(), orig.clone(), *score));
-            }
-        }
+        insert_label(&mut idx, shared, key, (iri.clone(), orig.clone(), *score));
     }
     idx
 }
@@ -1462,5 +1539,139 @@ mod tests {
         // Stable across repeated builds (deterministic indexes + sorts).
         let l2 = EntityLinker::build(&g, 2, 8).link("What did Quentin Tarantino direct?");
         assert_eq!(s, l2.to_prompt_section().unwrap());
+    }
+
+    #[test]
+    fn candidates_show_every_entity_that_fits_equally_well() {
+        let g = Graph::load_str(
+            r#"@prefix : <http://e/> .
+            @prefix rdfs: <http://www.w3.org/2000/01/rdf-schema#> .
+            @prefix skos: <http://www.w3.org/2004/02/skos/core#> .
+            :mercury-planet rdfs:label "Mercury" . :mercury-metal rdfs:label "mercury" .
+            :merge rdfs:label "Merge discipline" ; <http://schema.org/name> "Merge rules" .
+            :zk rdfs:label "Proof discipline" . :spaced rdfs:label "Merge  Discipline" .
+            :go rdfs:label "Go" . :chain rdfs:label "chain" .
+            :one skos:prefLabel "Solar wind" . :two rdfs:label "Wind power" .
+            :both rdfs:label "Red kite" , "Kite" . :c1 rdfs:label "Coral reef" . :c2 rdfs:label "coral reef" ."#,
+            "turtle",
+        )
+        .expect("graph parses");
+        let index = LabelIndex::build(&g);
+        let found = |phrase: &str| {
+            let mut found: Vec<_> = index
+                .candidates(phrase)
+                .into_iter()
+                .map(|(iri, exact)| (iri.into_string().replace("http://e/", ""), exact))
+                .collect();
+            found.sort();
+            found
+        };
+        let own = |list: &[(&str, bool)]| -> Vec<(String, bool)> {
+            list.iter().map(|(i, e)| (i.to_string(), *e)).collect()
+        };
+        for (phrase, expected) in [
+            // One label for two entities, also with other spaces and inside a longer phrase.
+            (
+                "Mercury",
+                own(&[("mercury-metal", true), ("mercury-planet", true)]),
+            ),
+            (
+                "orbit of Mercury",
+                own(&[("mercury-metal", true), ("mercury-planet", true)]),
+            ),
+            (
+                "merge discipline",
+                own(&[("merge", true), ("spaced", true)]),
+            ),
+            ("reef", own(&[("c1", false), ("c2", false)])),
+            // Parts of labels.
+            ("rules", own(&[("merge", false)])),
+            ("wind", own(&[("one", false), ("two", false)])),
+            ("proof", own(&[("zk", false)])),
+            // A whole label comes before a part of another one.
+            ("proof discipline", own(&[("zk", true)])),
+            // Two labels of the same entity, and a label inside a longer word.
+            ("kite", own(&[("both", true)])),
+            ("kites", own(&[("both", false)])),
+            ("blockchains", own(&[("chain", false)])),
+            // Short labels only match as a whole.
+            ("Go", own(&[("go", true)])),
+            ("gopher", own(&[])),
+            ("nothing here", own(&[])),
+            ("", own(&[])),
+        ] {
+            assert_eq!(found(phrase), expected, "{phrase}");
+        }
+    }
+
+    #[test]
+    fn candidates_are_the_best_two_of_all_matches() {
+        const WORDS: &[&str] = &[
+            "red", "bird", "birds", "song", "ong", "sing", "ingr", "reds",
+        ];
+        let mut state = 7u64;
+        let mut next = |n: usize| {
+            state = state
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            (state >> 33) as usize % n
+        };
+        let mut two = 0;
+        for _ in 0..200 {
+            let mut some_words = |max: usize| -> String {
+                let words: Vec<_> = (0..=next(max)).map(|_| WORDS[next(WORDS.len())]).collect();
+                words.join(" ")
+            };
+            let labels: Vec<_> = (0..6)
+                .map(|i| (format!("http://e/{}", i % 5), some_words(2)))
+                .collect();
+            let phrase = some_words(4);
+            let nt: String = labels
+                .iter()
+                .map(|(iri, label)| {
+                    format!("<{iri}> <http://www.w3.org/2000/01/rdf-schema#label> \"{label}\" .\n")
+                })
+                .collect();
+            let index = LabelIndex::build(&Graph::load_str(&nt, "nt").expect("graph parses"));
+
+            let whole = labels.iter().any(|(_, label)| *label == phrase);
+            let known = |mention: &str| labels.iter().any(|(_, label)| label == mention);
+            let parts = mentions(&phrase);
+            let fits = |label: &str| {
+                if whole {
+                    return (label == phrase).then_some(true);
+                }
+                let part = |m: &String| {
+                    !known(m)
+                        && (label.contains(m.as_str()) || label.len() >= 4 && m.contains(label))
+                };
+                let exact = parts.iter().any(|m| m == label);
+                (exact || parts.iter().any(|m| m.len() >= 4 && part(m))).then_some(exact)
+            };
+            let mut expected: BTreeMap<&str, bool> = BTreeMap::new();
+            for (iri, label) in &labels {
+                if let Some(exact) = fits(label) {
+                    *expected.entry(iri).or_default() |= exact;
+                }
+            }
+            let found = index.candidates(&phrase);
+            let wanted = expected.len().min(2);
+            assert_eq!(found.len(), wanted, "{phrase:?} in {labels:?}: {found:?}");
+            for (iri, exact) in &found {
+                assert_eq!(
+                    expected.get(iri.as_str()),
+                    Some(exact),
+                    "{phrase:?} in {labels:?}"
+                );
+            }
+            let best = expected.values().filter(|exact| **exact).count().min(2);
+            assert_eq!(
+                found.iter().filter(|f| f.1).count(),
+                best,
+                "{phrase:?} in {labels:?}"
+            );
+            two += usize::from(best == 2);
+        }
+        assert!(two > 20, "{two}");
     }
 }

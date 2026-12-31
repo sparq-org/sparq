@@ -393,6 +393,13 @@ pub(crate) fn v_spans(src: &str) -> Vec<VSpan> {
     })
 }
 
+/// The phrase of every `V("phrase")` in `src`, in source order, to check or embed them before
+/// [`terse_to_sparql_with`].
+#[cfg(feature = "vectors")]
+pub fn phrases(src: &str) -> Vec<String> {
+    v_spans(src).into_iter().map(|span| span.phrase).collect()
+}
+
 /// Collect complete phrase calls in source order.
 fn scan_v_constructs<T>(src: &str, mut f: impl FnMut(&str, usize, usize) -> Option<T>) -> Vec<T> {
     words(src)
