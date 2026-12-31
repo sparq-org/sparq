@@ -1,0 +1,14 @@
+{
+ "pr": 8364,
+ "sha": "c7f795c50015d0e6a6aa551847a46c97bbd7e316",
+ "title": "fix(gui): keep a fault in one tool from closing the workbench",
+ "message": "",
+ "thread": "cmsg_01SxfworQBfyevnJT75QXMSGX6rERL2sndo3byws5Axapj",
+ "joined": "2026-12-31T04:27:23.081138+00:00",
+ "hold_from": "2026-12-31T04:27:23.081138+00:00",
+ "reruns": 0,
+ "built_with": "",
+ "fixes_main": "",
+ "note": "",
+ "side_check_ok": ""
+}
