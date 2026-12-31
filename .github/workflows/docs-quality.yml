@@ -305,6 +305,10 @@ jobs:
           python3 scripts/tests/test_bench_registry.py
           python3 scripts/tests/test_check_new_bench_registered.py
           python3 scripts/tests/test_ratchet.py
+          python3 scripts/tests/test_compare.py
+          python3 scripts/tests/test_gx.py
+          python3 scripts/tests/test_terse.py
+          python3 bench/pgo/test_report.py
           python3 scripts/tests/test_yaml_seam.py
           python3 scripts/tests/test_export_kb_dump_rdflib_required.py
           python3 scripts/tests/test_wasm_deps_guard_loud.py
