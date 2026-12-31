@@ -75,9 +75,10 @@
 //! (every row is a peer) and is still well-defined for `ROWS` (input order within
 //! the partition).
 
-use oxrdf::{Literal, NamedNode, Term, Variable};
+use oxrdf::{Literal, Term, Variable};
 use std::cmp::Ordering;
 
+use crate::exec::window_sum::WindowSum;
 use crate::QueryResult;
 
 /// A caller-supplied windowed-aggregate fold: maps a partition's per-row cells
@@ -103,15 +104,15 @@ impl SortKey {
 }
 
 /// The aggregate a windowed [`WindowFunction::Aggregate`] computes over a
-/// partition. The numeric ones operate on the numeric VALUE of each bound,
-/// non-null cell; `Count` counts bound cells (`Count`-of-`*` semantics for the
-/// chosen column); a fully custom fold is [`Self::Custom`].
+/// partition. SUM and AVG calculate as the plain aggregates do, and a bound cell that
+/// they can't add leaves them unbound. No aggregate counts unbound cells. `Count` counts
+/// the bound cells of the chosen column. A fully custom fold is [`Self::Custom`].
 pub enum WindowAggregate {
     /// COUNT of bound (non-null) values of the column.
     Count,
-    /// SUM of the numeric values; an empty/all-unbound partition is `0`.
+    /// SUM of the bound values. An empty/all-unbound partition is `0`.
     Sum,
-    /// AVG of the numeric values; an empty partition yields an unbound result.
+    /// AVG of the bound values. An empty partition yields an unbound result.
     Avg,
     /// MIN by the [`cmp_terms`] order over bound cells (unbound for empty).
     Min,
@@ -358,12 +359,16 @@ fn compute_partition<const CANONICAL: bool>(
                 .iter()
                 .map(|&ri| of_col.and_then(|c| result.rows[ri][c].clone()))
                 .collect();
+            // SUM and AVG read each cell once for all frames.
+            let summed = matches!(agg, WindowAggregate::Sum | WindowAggregate::Avg);
+            let mut sums = WindowSum::new(if summed { &ordered_cells } else { &[] }, CANONICAL);
+            let mut fold = |frame| eval_window_aggregate::<CANONICAL>(agg, &ordered_cells, frame, &mut sums);
             match &spec.frame {
                 // No explicit frame ⇒ the whole partition (SQL default): one fold,
                 // every row gets the same value. (Cheap path; preserves prior
                 // behaviour exactly.)
                 None => {
-                    let v = eval_window_aggregate::<CANONICAL>(agg, &ordered_cells);
+                    let v = fold(0..ordered_cells.len());
                     for &ri in part {
                         values[ri] = v.clone();
                     }
@@ -375,9 +380,7 @@ fn compute_partition<const CANONICAL: bool>(
                         let (lo, hi) = frame_bounds::<CANONICAL>(frame, pos, ordered, result, order_cols)?;
                         // An empty frame (`hi < lo`) yields the aggregate of the
                         // empty multiset (e.g. COUNT 0, SUM 0, AVG/MIN/MAX unbound).
-                        let slice: &[Option<Term>] =
-                            if lo <= hi { &ordered_cells[lo..=hi] } else { &[] };
-                        values[ri] = eval_window_aggregate::<CANONICAL>(agg, slice);
+                        values[ri] = fold(if lo <= hi { lo..hi + 1 } else { 0..0 });
                     }
                 }
             }
@@ -565,7 +568,14 @@ fn order_rows<const CANONICAL: bool>(result: &QueryResult, order_cols: &[(usize,
     Ordering::Equal
 }
 
-fn eval_window_aggregate<const CANONICAL: bool>(agg: &WindowAggregate, cells: &[Option<Term>]) -> Option<Term> {
+/// The aggregate of the cells in `frame`. `sums` holds the same cells for SUM and AVG.
+fn eval_window_aggregate<const CANONICAL: bool>(
+    agg: &WindowAggregate,
+    cells: &[Option<Term>],
+    frame: std::ops::Range<usize>,
+    sums: &mut WindowSum,
+) -> Option<Term> {
+    let cells = &cells[frame.clone()];
     let compare = |a: &&Term, b: &&Term| {
         if CANONICAL {
             crate::canonical::minmax_order(a, b)
@@ -575,26 +585,8 @@ fn eval_window_aggregate<const CANONICAL: bool>(agg: &WindowAggregate, cells: &[
     };
     match agg {
         WindowAggregate::Count => Some(int_term(cells.iter().filter(|c| c.is_some()).count() as i64)),
-        WindowAggregate::Sum => {
-            let sum: f64 = cells
-                .iter()
-                .filter_map(|c| c.as_ref())
-                .filter_map(aggregate_numeric_value)
-                .sum();
-            Some(num_term(sum))
-        }
-        WindowAggregate::Avg => {
-            let vals: Vec<f64> = cells
-                .iter()
-                .filter_map(|c| c.as_ref())
-                .filter_map(aggregate_numeric_value)
-                .collect();
-            if vals.is_empty() {
-                None
-            } else {
-                Some(num_term(vals.iter().sum::<f64>() / vals.len() as f64))
-            }
-        }
+        WindowAggregate::Sum => sums.sum(frame),
+        WindowAggregate::Avg => sums.mean(frame),
         WindowAggregate::Min => cells
             .iter()
             .filter_map(|c| c.as_ref())
@@ -606,14 +598,6 @@ fn eval_window_aggregate<const CANONICAL: bool>(agg: &WindowAggregate, cells: &[
             .max_by(compare)
             .cloned(),
         WindowAggregate::Custom(f) => f(cells),
-    }
-}
-
-/// The floating-point input for window SUM and AVG, parsed from the literal's lexical form.
-fn aggregate_numeric_value(t: &Term) -> Option<f64> {
-    match t {
-        Term::Literal(l) => l.value().parse::<f64>().ok(),
-        _ => None,
     }
 }
 
@@ -668,26 +652,6 @@ fn cmp_bound(x: &Term, y: &Term) -> Ordering {
 /// An `xsd:integer` term for a rank / count.
 fn int_term(n: i64) -> Term {
     Term::Literal(Literal::from(n))
-}
-
-/// A numeric term: an `xsd:integer` if the value is integral, else an
-/// `xsd:double`. (Window SUM/AVG over integer inputs commonly want an integer
-/// back when exact; AVG of an odd sum stays a double.)
-fn num_term(v: f64) -> Term {
-    if v.fract() == 0.0 && v.is_finite() && v.abs() < 9.007_199_254_740_992e15 {
-        int_term(v as i64)
-    } else {
-        Term::Literal(Literal::new_typed_literal(
-            {
-                let mut s = v.to_string();
-                if !s.contains(['.', 'e', 'E', 'N', 'i']) {
-                    s.push_str(".0");
-                }
-                s
-            },
-            NamedNode::new_unchecked("http://www.w3.org/2001/XMLSchema#double"),
-        ))
-    }
 }
 
 #[cfg(test)]

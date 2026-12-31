@@ -318,6 +318,10 @@ sparq-canon = { path = "../sparq-canon", optional = true }
 oxjsonld = { workspace = true, optional = true }
 sparq-jsonld = { path = "../sparq-jsonld", optional = true, default-features = false }
 
+[dev-dependencies]
+# The W3C XPath tests cover arithmetic with dates, times and durations.
+sparq-engine = { path = "../sparq-engine", features = ["sep-0002"] }
+
 # sq-hmd7l.15 — the bench/jsonld comparative-harness runner (expand /
 # flatten / compact / toRdf + the output-equality gate + advisory timing).
 # `required-features` keeps it OUT of the default `--all-targets` build: it only

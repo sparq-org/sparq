@@ -1,0 +1,324 @@
+# Tests of the W3C suite for XPath that the engine answers differently on purpose.
+# A comment gives the reason for the tests below it: file, then name.
+
+# Regular expressions: no back-references, because the engine matches in linear time.
+fn/matches.re.xml re00972
+fn/matches.re.xml re00973
+fn/matches.re.xml re00974
+fn/matches.re.xml re00975
+fn/matches.re.xml re00976
+fn/matches.re.xml re00976a
+fn/matches.re.xml re00976b
+fn/matches.re.xml re00992
+fn/matches.re.xml re00993
+fn/matches.re.xml re00994
+fn/matches.xml fn-matches-29
+fn/matches.xml fn-matches-30
+fn/matches.xml fn-matches-36
+fn/matches.xml fn-matches-51
+fn/matches.xml fn-matches-53
+fn/matches.xml K2-MatchesFunc-17
+fn/matches.xml cbcl-matches-003
+fn/matches.xml cbcl-matches-039
+fn/matches.xml cbcl-matches-050
+fn/matches.xml cbcl-matches-051
+fn/matches.xml cbcl-matches-052
+fn/matches.xml cbcl-matches-053
+
+# Regular expressions: accepts syntax of Rust's `regex` crate that XPath doesn't have: \b, \x41,
+# (?i), a quantifier after a quantifier, a lone `]`.
+fn/matches.re.xml re00556
+fn/matches.re.xml re00558
+fn/matches.re.xml re00561
+fn/matches.re.xml re00562
+fn/matches.re.xml re00563
+fn/matches.re.xml re00564
+fn/matches.re.xml re00597
+fn/matches.re.xml re00598
+fn/matches.re.xml re00627
+fn/matches.re.xml re00628
+fn/matches.re.xml re00629
+fn/matches.re.xml re00630
+fn/matches.re.xml re00631
+fn/matches.re.xml re00632
+fn/matches.re.xml re00633
+fn/matches.re.xml re00634
+fn/matches.re.xml re00635
+fn/matches.re.xml re00636
+fn/matches.re.xml re00637
+fn/matches.re.xml re00638
+fn/matches.re.xml re00642
+fn/matches.re.xml re00646
+fn/matches.re.xml re00648
+fn/matches.re.xml re00649
+fn/matches.re.xml re00650
+fn/matches.re.xml re00651
+fn/matches.re.xml re00652
+fn/matches.re.xml re00653
+fn/matches.re.xml re00654
+fn/matches.re.xml re00674
+fn/matches.re.xml re00675
+fn/matches.re.xml re00676
+fn/matches.re.xml re00677
+fn/matches.re.xml re00678
+fn/matches.re.xml re00679
+fn/matches.re.xml re00680
+fn/matches.re.xml re00681
+fn/matches.re.xml re00682
+fn/matches.re.xml re00683
+fn/matches.re.xml re00684
+fn/matches.re.xml re00685
+fn/matches.re.xml re00686
+fn/matches.re.xml re00687
+fn/matches.re.xml re00688
+fn/matches.re.xml re00741
+fn/matches.re.xml re00765
+fn/matches.re.xml re00784
+fn/matches.re.xml re00786
+fn/matches.re.xml re00787
+fn/matches.re.xml re00792
+fn/matches.re.xml re00804
+fn/matches.re.xml re00807
+fn/matches.re.xml re00808
+fn/matches.re.xml re00809
+fn/matches.re.xml re00810
+fn/matches.re.xml re00811
+fn/matches.re.xml re00812
+fn/matches.re.xml re00817
+fn/matches.re.xml re00867
+fn/matches.re.xml re00868
+fn/matches.re.xml re00869
+fn/matches.re.xml re00870
+fn/matches.re.xml re00871
+fn/matches.re.xml re00872
+fn/matches.re.xml re00873
+fn/matches.re.xml re00874
+fn/matches.re.xml re00875
+fn/matches.re.xml re00876
+fn/matches.re.xml re00884
+fn/matches.re.xml re00885
+fn/matches.re.xml re00886
+fn/matches.re.xml re00887
+fn/matches.re.xml re00888
+fn/matches.re.xml re00889
+fn/matches.re.xml re00918
+
+# Regular expressions: a pattern with a repetition this large is refused.
+fn/matches.xml cbcl-matches-038
+
+# Regular expressions: no blocks such as \p{IsBasicLatin}.
+fn/matches.xml K2-MatchesFunc-5
+fn/matches.xml K2-MatchesFunc-6
+
+# REPLACE accepts a pattern that matches the empty string.
+fn/replace.xml fn-replace-6
+fn/replace.xml cbcl-fn-replace-002
+
+# SUBSTR takes only integers, as SPARQL 1.1 §17.4.3.3 declares it.
+fn/substring.xml fn-substring-3
+fn/substring.xml fn-substring-7
+fn/substring.xml fn-substring-8
+fn/substring.xml fn-substring-10
+fn/substring.xml fn-substring-11
+fn/substring.xml fn-substring-20
+fn/substring.xml fn-substring-31
+fn/substring.xml K-SubstringFunc-5
+fn/substring.xml K-SubstringFunc-10
+fn/substring.xml K-SubstringFunc-11
+fn/substring.xml K-SubstringFunc-13
+fn/substring.xml K-SubstringFunc-14
+
+# AVG of nothing is 0 (SPARQL 1.1 §18.5.1).
+fn/avg.xml fn-avg-mix-args-003
+fn/avg.xml fn-avg-2
+
+# So many years are out of range, and AVG passes over a member without a value.
+fn/avg.xml cbcl-avg-003
+
+# MIN and MAX compare values of different types by the order of ORDER BY (SPARQL 1.1 §18.5.1.5).
+fn/max.xml K-SeqMAXFunc-21
+fn/max.xml K-SeqMAXFunc-22
+fn/max.xml K-SeqMAXFunc-58
+fn/max.xml fn-max-1
+fn/max.xml fn-max-8
+fn/max.xml fn-max-9
+fn/min.xml K-SeqMINFunc-21
+fn/min.xml K-SeqMINFunc-22
+fn/min.xml K-SeqMINFunc-50
+fn/min.xml fn-min-1
+fn/min.xml fn-min-8
+fn/min.xml fn-min-9
+misc/CombinedErrorCodes.xml FORG0006_03
+misc/CombinedErrorCodes.xml FORG0006_04
+
+# Dates and times with and without a time zone are not compared if the answer depends on it.
+# XPath takes a time zone from its context, SPARQL has none.
+op/date-equal.xml cbcl-date-equal-004
+op/date-equal.xml cbcl-date-equal-005
+op/date-equal.xml cbcl-date-equal-009
+op/date-equal.xml cbcl-date-equal-010
+op/date-greater-than.xml cbcl-date-greater-equal-004
+op/date-greater-than.xml cbcl-date-greater-equal-005
+op/date-greater-than.xml cbcl-date-greater-equal-009
+op/date-greater-than.xml cbcl-date-greater-equal-010
+op/date-less-than.xml cbcl-date-less-than-004
+op/date-less-than.xml cbcl-date-less-than-005
+op/date-less-than.xml cbcl-date-less-than-009
+op/date-less-than.xml cbcl-date-less-than-010
+op/dateTime-equal.xml cbcl-dateTime-equal-004
+op/dateTime-equal.xml cbcl-dateTime-equal-005
+op/dateTime-equal.xml cbcl-dateTime-equal-009
+op/dateTime-equal.xml cbcl-dateTime-equal-010
+op/dateTime-equal.xml cbcl-dateTime-equal-017
+op/dateTime-equal.xml cbcl-dateTime-equal-018
+op/dateTime-greater-than.xml cbcl-dateTime-greater-than-004
+op/dateTime-greater-than.xml cbcl-dateTime-greater-than-005
+op/dateTime-greater-than.xml cbcl-dateTime-greater-than-009
+op/dateTime-greater-than.xml cbcl-dateTime-greater-than-010
+op/dateTime-less-than.xml cbcl-dateTime-less-than-004
+op/dateTime-less-than.xml cbcl-dateTime-less-than-005
+op/dateTime-less-than.xml cbcl-dateTime-less-than-009
+op/dateTime-less-than.xml cbcl-dateTime-less-than-010
+op/time-equal.xml cbcl-time-equal-004
+op/time-equal.xml cbcl-time-equal-005
+op/time-equal.xml cbcl-time-equal-009
+op/time-equal.xml cbcl-time-equal-010
+op/time-equal.xml cbcl-time-equal-017
+op/time-equal.xml cbcl-time-equal-018
+
+# A date and a dateTime are different values. XPath has a type error.
+op/dateTime-equal.xml K-DateTimeEQ-9
+op/dateTime-equal.xml K-DateTimeEQ-10
+op/dateTime-equal.xml K-DateTimeEQ-15
+op/dateTime-equal.xml K-DateTimeEQ-16
+
+# Any two durations are ordered. XPath has no order for xs:duration.
+op/duration-equal.xml K-DurationEQ-11
+op/duration-equal.xml K-DurationEQ-12
+op/duration-equal.xml K-DurationEQ-13
+op/duration-equal.xml K-DurationEQ-14
+op/duration-equal.xml K-DurationEQ-33
+op/duration-equal.xml K-DurationEQ-34
+op/duration-equal.xml K-DurationEQ-35
+op/duration-equal.xml K-DurationEQ-36
+op/duration-equal.xml K-DurationEQ-37
+op/duration-equal.xml K-DurationEQ-38
+op/duration-equal.xml K-DurationEQ-39
+op/duration-equal.xml K-DurationEQ-40
+op/duration-equal.xml K-DurationEQ-41
+op/duration-equal.xml K-DurationEQ-42
+op/duration-equal.xml K-DurationEQ-43
+op/duration-equal.xml K-DurationEQ-44
+op/duration-equal.xml K-DurationEQ-45
+op/duration-equal.xml K-DurationEQ-46
+op/duration-equal.xml K-DurationEQ-47
+op/duration-equal.xml K-DurationEQ-48
+op/duration-equal.xml K-DurationEQ-49
+op/duration-equal.xml K-DurationEQ-50
+op/duration-equal.xml K-DurationEQ-51
+op/duration-equal.xml K-DurationEQ-52
+op/duration-equal.xml K-DurationEQ-53
+op/duration-equal.xml K-DurationEQ-54
+op/duration-equal.xml K-DurationEQ-55
+op/duration-equal.xml K-DurationEQ-56
+op/duration-equal.xml K-DurationEQ-57
+op/duration-equal.xml K-DurationEQ-58
+op/duration-equal.xml K-DurationEQ-59
+op/duration-equal.xml K-DurationEQ-60
+
+# A sum of durations with months and with days is an xsd:duration. XPath has a type error.
+fn/sum.xml fn-sum-7
+fn/sum.xml fn-sum-9
+op/subtract-yearMonthDurations.xml K-YearMonthDurationSubtract-4
+op/subtract-yearMonthDurations.xml K-YearMonthDurationSubtract-5
+op/subtract-yearMonthDurations.xml K-YearMonthDurationSubtract-6
+op/subtract-yearMonthDurations.xml K-YearMonthDurationSubtract-7
+op/subtract-yearMonthDurations.xml K-YearMonthDurationSubtract-8
+op/subtract-yearMonthDurations.xml K-YearMonthDurationSubtract-9
+
+# A literal with white space around it is ill-typed (RDF 1.1 Concepts §3.3).
+op/gDay-equal.xml K-gDayEQ-1
+op/gMonth-equal.xml K-gMonthEQ-1
+op/gMonthDay-equal.xml K-gMonthDayEQ-1
+op/gYear-equal.xml K-gYearEQ-1
+op/gYearMonth-equal.xml K-gYearMonthEQ-1
+
+# xsd:string keeps the form of a date, time, duration or binary literal. XPath writes the canonical form.
+fn/string.xml fn-string-5
+fn/string.xml fn-string-7
+prod/CastExpr.xml CastAs328
+prod/CastExpr.xml K-SeqExprCast-102
+prod/CastExpr.xml K-SeqExprCast-103
+prod/CastExpr.xml K-SeqExprCast-104
+prod/CastExpr.xml K-SeqExprCast-105
+prod/CastExpr.xml K-SeqExprCast-106
+prod/CastExpr.xml K-SeqExprCast-107
+prod/CastExpr.xml K-SeqExprCast-109
+prod/CastExpr.xml K-SeqExprCast-111
+prod/CastExpr.xml K-SeqExprCast-112
+prod/CastExpr.xml K-SeqExprCast-113
+prod/CastExpr.xml K-SeqExprCast-115
+prod/CastExpr.xml K-SeqExprCast-116
+prod/CastExpr.xml K-SeqExprCast-117
+prod/CastExpr.xml K-SeqExprCast-118
+prod/CastExpr.xml K-SeqExprCast-119
+prod/CastExpr.xml K-SeqExprCast-120
+prod/CastExpr.xml K-SeqExprCast-121
+prod/CastExpr.xml K-SeqExprCast-122
+prod/CastExpr.xml K-SeqExprCast-123
+prod/CastExpr.xml K-SeqExprCast-124
+prod/CastExpr.xml K-SeqExprCast-125
+prod/CastExpr.xml K-SeqExprCast-127
+prod/CastExpr.xml K-SeqExprCast-154
+prod/CastExpr.xml K-SeqExprCast-155
+prod/CastExpr.xml K-SeqExprCast-156
+prod/CastExpr.xml K-SeqExprCast-157
+prod/CastExpr.xml K-SeqExprCast-158
+prod/CastExpr.xml K-SeqExprCast-160
+prod/CastExpr.xml K-SeqExprCast-162
+prod/CastExpr.xml K-SeqExprCast-164
+prod/CastExpr.xml K-SeqExprCast-175
+prod/CastExpr.xml K-SeqExprCast-179
+prod/CastExpr.xml K-SeqExprCast-180
+prod/CastExpr.xml K-SeqExprCast-181
+prod/CastExpr.xml K-SeqExprCast-182
+prod/CastExpr.xml K-SeqExprCast-184
+prod/CastExpr.xml K-SeqExprCast-185
+prod/CastExpr.xml K-SeqExprCast-186
+prod/CastExpr.xml K-SeqExprCast-188
+prod/CastExpr.xml K-SeqExprCast-202
+prod/CastExpr.xml K-SeqExprCast-203
+prod/CastExpr.xml K-SeqExprCast-204
+prod/CastExpr.xml K-SeqExprCast-205
+prod/CastExpr.xml K-SeqExprCast-206
+prod/CastExpr.xml K-SeqExprCast-207
+prod/CastExpr.xml K-SeqExprCast-231
+prod/CastExpr.xml K-SeqExprCast-232
+prod/CastExpr.xml K-SeqExprCast-253
+prod/CastExpr.xml K-SeqExprCast-254
+prod/CastExpr.xml K-SeqExprCast-268
+prod/CastExpr.xml K-SeqExprCast-269
+prod/CastExpr.xml K-SeqExprCast-283
+prod/CastExpr.xml K-SeqExprCast-284
+prod/CastExpr.xml K-SeqExprCast-304
+prod/CastExpr.xml K-SeqExprCast-305
+prod/CastExpr.xml K-SeqExprCast-340
+prod/CastExpr.xml K-SeqExprCast-341
+prod/CastExpr.xml K-SeqExprCast-342
+prod/CastExpr.xml K-SeqExprCast-343
+prod/CastExpr.xml K-SeqExprCast-345
+prod/CastExpr.xml K-SeqExprCast-348
+prod/CastExpr.xml K-SeqExprCast-350
+prod/CastExpr.xml K-SeqExprCast-365
+prod/CastExpr.xml K-SeqExprCast-366
+prod/CastExpr.xml K-SeqExprCast-367
+prod/CastExpr.xml K-SeqExprCast-368
+prod/CastExpr.xml K-SeqExprCast-370
+prod/CastExpr.xml K-SeqExprCast-373
+prod/CastExpr.xml K-SeqExprCast-374
+prod/CastExpr.xml K-SeqExprCast-401
+prod/CastExpr.xml K-SeqExprCast-402
+
+# COALESCE, which stands for `castable` here, hides an error in the operand.
+prod/CastableExpr.xml K2-SeqExprCastable-3
+prod/CastableExpr.xml K2-SeqExprCastable-4

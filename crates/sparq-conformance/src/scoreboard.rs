@@ -1557,6 +1557,19 @@ pub const SUITES: &[Suite] = &[
                to the N-Quads expectation, graph names included) through the with-base \
                TriG dataset loader — all 356 manifest entries pass",
     },
+    // The W3C test suite for XPath and XQuery, as far as SPARQL has the same functions,
+    // operators and casts. Expressions are translated, so this is no claim about XPath.
+    Suite {
+        label: "XPath functions, operators and casts (W3C QT3, translated)",
+        family: "sparq extension",
+        runner: Runner::CrateTest { krate: "sparq-conformance", target: "xpath_suite" },
+        ci_job: "conformance",
+        ratchet_floor: 6543,
+        floor_basis: "pass",
+        note: "expressions of w3c/qt3tests that SPARQL can write, checked against the suite's \
+               own assertions; `tests/xpath_suite/differences.txt` lists the tests that differ \
+               on purpose, with reasons",
+    },
 ];
 
 /// Render the registry as one markdown scoreboard. This is a STATIC view of what

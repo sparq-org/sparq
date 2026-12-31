@@ -75,6 +75,10 @@ pub mod join;
 #[cfg(feature = "compare")]
 pub mod compare;
 
+// The patterns of REGEX, REPLACE and sh:pattern, for the engine and the SHACL validator.
+#[cfg(feature = "xpath-regex")]
+pub mod xpath_regex;
+
 // sq-atjue — the zero-overhead DELTA harness. This is the substrate half of the
 // sparq-engine-systems paper's §8 protocol (`site/papers/sparq-engine-systems.typ`): it
 // measures each shared kernel (`join` / `numeric` / `compare`) against a hand-rolled

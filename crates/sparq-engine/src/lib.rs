@@ -414,6 +414,8 @@ pub struct QueryBudget {
     /// recognize numbers, strings, booleans, dateTime, date and language-tagged
     /// strings. Well-typed literals of two of these kinds are unequal. Distinct
     /// literals of any other datatype cannot be compared. Defaults to false.
+    /// Integer arithmetic ends at `i64`, as in proofs of query answers: a larger operand counts
+    /// as a decimal, a larger result is a double, and a cast to a larger integer fails.
     /// RDF term identity and the lexical forms of results are unchanged.
     /// Needs the default feature `canonical-answers`.
     #[cfg(feature = "canonical-answers")]
@@ -1963,10 +1965,9 @@ mod temporal_cache_tests {
         assert!(max.contains("08:00:00-05:00"), "MAX must keep the last of equal members, got {max}");
     }
 
-    /// xsd:time must stay on the lexical (OtherXsd) comparison path — the cache must
-    /// not pull it onto the timeline.
+    /// xsd:time is outside the date cache and compares with other times of day.
     #[test]
-    fn time_stays_lexical() {
+    fn time_compares_without_the_date_cache() {
         let data = r#"@prefix ex: <http://ex/> . @prefix xsd: <http://www.w3.org/2001/XMLSchema#> .
             ex:a ex:t "09:00:00"^^xsd:time . ex:b ex:t "13:00:00"^^xsd:time .
         "#;
@@ -1977,7 +1978,7 @@ mod temporal_cache_tests {
                SELECT ?s WHERE { ?s ex:t ?v . FILTER(?v < "12:00:00"^^xsd:time) }"#,
         )
         .unwrap();
-        assert_eq!(r.rows.len(), 1); // lexical "09:..." < "12:..." — same answer as before
+        assert_eq!(r.rows.len(), 1);
     }
 
     /// Computed (BIND) integers in the inline range resolve to inline ids without a

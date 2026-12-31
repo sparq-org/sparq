@@ -921,6 +921,21 @@
         "kind": "crate-test",
         "target": "rdf_line_syntax_ratchet"
       }
+    },
+    {
+      "ci_job": "conformance",
+      "command": "cargo test -p sparq-conformance --test xpath_suite",
+      "family": "sparq extension",
+      "floor_basis": "pass",
+      "is_extension": true,
+      "label": "XPath functions, operators and casts (W3C QT3, translated)",
+      "note": "expressions of w3c/qt3tests that SPARQL can write, checked against the suite's own assertions; `tests/xpath_suite/differences.txt` lists the tests that differ on purpose, with reasons",
+      "ratchet_floor": 6543,
+      "runner": {
+        "crate": "sparq-conformance",
+        "kind": "crate-test",
+        "target": "xpath_suite"
+      }
     }
   ],
   "title": "sparq conformance scoreboard"

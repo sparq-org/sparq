@@ -87,7 +87,7 @@ impl Product {
         let y = self
             .factor
             .map_or(x, |bits| Num::Double(f64::from_bits(bits)));
-        let n = x.binop(y, ArithOp::Mul).ok_or(Error::Encoding)?;
+        let n = x.narrow_binop(y, ArithOp::Mul).ok_or(Error::Encoding)?;
         let mut lexical = n.lexical();
         if let Num::Dec(_) = n {
             if let Some(point) = lexical.find('.') {

@@ -243,8 +243,13 @@ fn inline_moving_average_rows_n_preceding() {
             (AVG(?sales) OVER (ORDER BY ?sales ROWS 1 PRECEDING) AS ?mavg) \
         WHERE { ?emp ex:dept ?dept ; ex:sales ?sales }";
     let r = query_over(&g(), q).unwrap();
-    // d is the smallest (sales=10), its trailing 1-row frame is itself → avg 10.
-    assert_eq!(for_emp(&r, "d", 2), 10);
+    // d is the smallest (sales=10), its trailing 1-row frame is itself → avg 10. The
+    // average of integers is a decimal, as for the plain AVG.
+    for (emp, average) in [("d", "10.0"), ("c", "15.0"), ("e", "35.0")] {
+        let row = r.rows.iter().find(|row| name(&row[0]) == emp).unwrap();
+        let expected = format!("\"{average}\"^^<http://www.w3.org/2001/XMLSchema#decimal>");
+        assert_eq!(row[2].as_ref().unwrap().to_string(), expected, "{emp}");
+    }
 }
 
 #[test]
