@@ -196,7 +196,8 @@ proofs. The circuit keeps its own row order and blank numbering.
   proof-scoped key and order views by hash, then by key bytes. For direct
   bridge use, pass `&sd::EcdsaSd2023` to
   `sparq_zk::vc_bridge_sd::verify_disclosed_proof` with decoded derived CBOR
-  bytes, expanded RDF and the independently resolved issuer key.
+  bytes, expanded RDF and the independently resolved issuer key. For a derived
+  JSON-LD credential, `sparq_zk::vc_bridge_json::parse_sd_vc_json` makes both.
 - `SelectiveDisclosureBbs` reads `Wallet::bbs`. Use
   `sd::issue_bbs(&triples, method, None, &secret)?` with a
   `sparq_zkrdf::bbs::SecretKey` and trust `Key::Bbs2023(secret.public_key())`.

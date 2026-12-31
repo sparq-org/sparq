@@ -260,7 +260,8 @@ register lists as "explicitly NOT a gap".
   NO-BUILD ([record](./zk-hidden-path-salt-disclosure.md)): under its issuance assumption the clear
   `C(G)` already links every pair the salt links, so hiding the salt alone is not the remedy. The
   same record (§4) notes that `C(G)` is unblinded, so a correct guess of a graph's contents can be
-  confirmed (issue #4502, open).
+  confirmed. This is accepted for the composed method (decided in issue #4502). That no salt is
+  issued twice stays a trust assumption on the issuer (§3, issue #4507).
   **No longer in this gap:** the credential-bound HolderPoP
   (`sq-c2ql`/`sq-z8s7`/`sq-i1dt`/`sq-42e3`, all CLOSED; see §2 HOLDER-CRED-BIND for the evidence and
   the bearer-credential limit). The register's CR-G6 row says the same.

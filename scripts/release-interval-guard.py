@@ -11,7 +11,7 @@ The **belt** to the Release-PR arming exclusion's braces (scripts/release_pr_gua
 That exclusion stops the Release PR being merged automatically. This guard sits in the
 release path ITSELF, so even a mistaken merge — by a human, by a future automation, by a
 path nobody enumerated — cannot cut a release more often than ``MIN_RELEASE_INTERVAL``,
-except for the fixed maintainer-authorized v0.1.3 and v0.2.1 recovery predicates below.
+except for the fixed maintainer-authorized v0.1.3 recovery predicate below.
 
 It runs at BOTH points where a release can begin:
 
@@ -87,10 +87,6 @@ PR #6573 carries one maintainer-authorized exception: v0.1.3 may recover the
 exact incomplete v0.1.2 predecessor while every public crate remains absent. The
 fixed local/remote tag evidence is re-read on both pre-tag and tag-push paths. No
 other version inherits this exception; MIN_RELEASE_INTERVAL remains 24 hours.
-A second, equally fixed one lets v0.2.1 follow the exact v0.2.0 tag inside the
-interval (the v0.2.0 release build failed, so no package came out), while every
-public crate remains absent from crates.io. The maintainer authorized it for that
-one release only.
 
 MODES
 =====
@@ -162,16 +158,6 @@ V013_PREDECESSOR_REFS = {
     "refs/tags/v0.1.1^{}": "1a63aa7c638bd80da55f1811d5fb97e8d014f631",
     "refs/tags/v0.1.2": "05efded769a745d5b0e8d6d076425c171732ab1d",
     "refs/tags/v0.1.2^{}": "4b37254efe502f8a0aeba36076130ed9b44853ef",
-}
-
-# Maintainer-authorized v0.2.1 recovery only: the v0.2.0 release build failed on Windows, and
-# the maintainer asked for v0.2.1 inside the interval, for this release only. Evidence, not
-# configuration: the exact predecessor tag, its object and commit, locally and on the remote,
-# and no crate ever on crates.io.
-V021_PREDECESSOR = ("v0.2.0", dt.datetime(2026, 12, 31, 2, 20, 39, tzinfo=dt.timezone.utc))
-V021_PREDECESSOR_REFS = {
-    "refs/tags/v0.2.0": "8108c246c46aab162bea85b9fd9d7354e828564a",
-    "refs/tags/v0.2.0^{}": "81173eef5b47cf318dcd6b0b5faf33b80b417bba",
 }
 
 CRATES_IO_API = "https://crates.io/api/v1/crates/{name}"
@@ -549,7 +535,7 @@ def crates_io_last_publish(
             continue  # definitive 404: never published
         if require_absent:
             raise GuardRefusal(
-                f"a maintainer-authorized recovery requires a definitive crates.io 404 for {name!r}; "
+                f"v0.1.3 recovery requires a definitive crates.io 404 for {name!r}; "
                 "an existing registry response is unexpected — refusing"
             )
         versions = payload.get("versions")
@@ -611,30 +597,6 @@ def verify_v013_recovery(
     # Exact record comparison rejects missing, changed, extra or malformed refs.
     if sorted(remote.splitlines()) != sorted(f"{oid}\t{ref}" for ref, oid in expected_refs.items()):
         raise GuardRefusal("v0.1.3 recovery remote tag inventory/identity changed or is indeterminate")
-
-
-def verify_v021_recovery(
-    repo_root: Path, tags: list[tuple[str, dt.datetime]], now: dt.datetime,
-    released_tag: str | None, run_git,
-) -> None:
-    """Verify the fixed v0.2.1 evidence; never replace unknowns with defaults."""
-    if released_tag not in (None, "v0.2.1"):
-        raise GuardRefusal("v0.2.1 recovery applies only to the v0.2.1 tag")
-    predecessors = [(name, when) for name, when in tags if name != "v0.2.1"]
-    if (not predecessors or predecessors[0] != V021_PREDECESSOR
-            or any(when > now for _, when in tags)):
-        raise GuardRefusal("v0.2.1 recovery predecessor tag/timestamp is not the authorized state")
-    for ref, expected in (
-        ("refs/tags/v0.2.0", V021_PREDECESSOR_REFS["refs/tags/v0.2.0"]),
-        ("refs/tags/v0.2.0^{commit}", V021_PREDECESSOR_REFS["refs/tags/v0.2.0^{}"]),
-    ):
-        if run_git(repo_root, ["rev-parse", "--verify", ref]).strip() != expected:
-            raise GuardRefusal("v0.2.1 recovery predecessor object/commit changed")
-    remote = run_git(repo_root, ["ls-remote", "--tags",
-                               "https://github.com/sparq-org/sparq.git", "refs/tags/v0.2.0*"])
-    if sorted(remote.splitlines()) != sorted(
-            f"{oid}\t{ref}" for ref, oid in V021_PREDECESSOR_REFS.items()):
-        raise GuardRefusal("v0.2.1 recovery remote predecessor tag changed or is indeterminate")
 
 
 def decide(
@@ -836,21 +798,15 @@ def run(
         recovery = workspace_version == "0.1.3" and (
             released_tag is not None or not any(name == "v0.1.3" for name, _ in tags)
         )
-        recovery_021 = workspace_version == "0.2.1" and (
-            released_tag is not None or not any(name == "v0.2.1" for name, _ in tags)
-        )
         if released_tag is not None or not any(
             name == f"v{workspace_version}" for name, _ in tags
         ):
             crates_io_at = crates_io_last_publish(
-                [c.name for c in crates], fetch=fetch,
-                require_absent=recovery or recovery_021,
+                [c.name for c in crates], fetch=fetch, require_absent=recovery,
                 exclude_version=released_tag[1:] if released_tag else None,
             )
         if recovery:
             verify_v013_recovery(repo_root, tags, now, released_tag, git_runner)
-        if recovery_021:
-            verify_v021_recovery(repo_root, tags, now, released_tag, git_runner)
         verdict = decide(
             now=now,
             workspace_version=workspace_version,
@@ -867,15 +823,6 @@ def run(
                 "(PR #6573); pinned tag evidence verified and every public crate absent",
                 last_tag="v0.1.2", last_release_at=V013_PREDECESSOR_AT,
                 source="v0.1.3 recovery exception",
-            )
-        if recovery_021 and not verdict.allowed:
-            # As above: the fixed evidence excludes future dates and any crates.io
-            # publication, so only the elapsed interval can still refuse this target.
-            verdict = Verdict(
-                True, "maintainer-authorized v0.2.1 recovery of v0.2.0; "
-                "pinned tag evidence verified and every public crate absent",
-                last_tag="v0.2.0", last_release_at=V021_PREDECESSOR[1],
-                source="v0.2.1 recovery exception",
             )
     except GuardRefusal as refusal:
         log(f"::error title={PROGRAM} REFUSED to publish::{refusal}")
