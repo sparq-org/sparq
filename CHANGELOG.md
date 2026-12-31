@@ -416,6 +416,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   orders when a premise joined on the subject of a `log:uri` over a literal that is not a
   plain `xsd:string`, or read a variable written inside a triple term in a builtin
   operand. (#2895)
+- **sparq-shacl:** `sh:shape` triples in the data add to the target of a shape. A node that is
+  also a target in another way no longer gets each result twice, `sh:uniqueValuesFor` compares
+  with these nodes too, and SHACL-AF rules run for them.
+
 - **sparq-shacl:** `validate_strict` refuses shapes with two values where SHACL 1.2 allows one,
   such as two `sh:datatype`, `sh:in`, `sh:pattern` or `sh:severity`. It also refuses
   `sh:minCount`, `sh:maxCount`, `sh:uniqueLang`, `sh:lessThan`, `sh:lessThanOrEquals` and

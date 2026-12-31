@@ -229,12 +229,7 @@ impl Derived<'_> {
     }
 
     pub(crate) fn target_nodes(&self, sid: usize) -> Vec<Term> {
-        let node = &self.model.shapes[sid].node;
-        crate::view::dedup(
-            crate::rules::focus_nodes(self.view, self.model, sid, self.severity)
-                .into_iter()
-                .chain(self.view.subjects(&sh("shape"), node)),
-        )
+        crate::rules::focus_nodes(self.view, self.model, sid, self.severity)
     }
 
     /// Whether `node` is a focus node of the shape `sid`.
@@ -249,7 +244,7 @@ impl Derived<'_> {
                 continue;
             }
             let shape = &self.model.shapes[id];
-            if self.view.contains(node, &sh("shape"), &shape.node) {
+            if shape.node.is_named_node() && self.view.contains(node, &sh("shape"), &shape.node) {
                 return Ok(true);
             }
             for target in &shape.targets {

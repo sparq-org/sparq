@@ -2,7 +2,7 @@
 //! of "shape", "implicit class target" and "explicit shape target" in SHACL 1.2 Core.
 
 use sparq_core::Graph;
-use sparq_shacl::{validate, validate_strict};
+use sparq_shacl::{count_focus_nodes, validate, validate_strict, ShapesModel};
 
 const PREFIXES: &str = "@prefix sh: <http://www.w3.org/ns/shacl#> .
     @prefix ex: <http://example.org/> .
@@ -80,6 +80,89 @@ fn the_data_can_name_a_shape_without_a_type() {
         let shapes = format!("ex:S {shape} . {component}");
         assert_eq!(failing(data, &shapes), focus, "{shape}");
     }
+}
+
+/// The target of a shape is the union of all its targets. A node that `sh:shape` names too
+/// gets each result once.
+#[test]
+fn a_node_with_two_targets_is_validated_once() {
+    let data = "ex:a a ex:C ; ex:p ex:o ; sh:shape ex:S . ex:o ex:q ex:a .
+        ex:b sh:shape ex:S . ex:c a ex:C ; sh:shape ex:Other .";
+    for (target, focus) in [
+        ("", "ab"),
+        ("sh:targetNode ex:a", "ab"),
+        ("sh:targetNode ex:a, ex:b", "ab"),
+        ("sh:targetClass ex:C", "abc"),
+        ("sh:targetSubjectsOf ex:p", "ab"),
+        ("sh:targetObjectsOf ex:q", "ab"),
+        ("sh:targetWhere [ sh:class ex:C ]", "abc"),
+        (
+            "sh:targetNode [ sh:select 'SELECT ?x { ?x a ?type }' ]",
+            "abc",
+        ),
+        ("sh:targetClass ex:C ; sh:targetNode ex:c", "abc"),
+    ] {
+        let focus: Vec<_> = focus.chars().map(|c| format!("<{c}>")).collect();
+        for constraint in [
+            "sh:nodeKind sh:Literal",
+            "sh:sparql [ sh:select 'SELECT $this { $this ?p ?o } GROUP BY $this' ]",
+        ] {
+            let shapes = format!("ex:S a sh:NodeShape ; {constraint} ; {target} .");
+            assert_eq!(failing(data, &shapes), focus, "{shapes}");
+        }
+        let shapes = graph(&format!("ex:S a sh:NodeShape ; {target} ."));
+        let model = ShapesModel::parse(&shapes);
+        assert_eq!(count_focus_nodes(&graph(data), &model), focus.len());
+        #[cfg(feature = "shacl-af")]
+        {
+            let rule = "sh:rule [ a sh:TripleRule ; sh:subject sh:this ; sh:predicate ex:r ;
+                sh:object ex:x ]";
+            let shapes = graph(&format!("ex:S a sh:NodeShape ; {rule} ; {target} ."));
+            let inferred = sparq_shacl::apply_rules(&graph(data), &shapes).triples;
+            assert_eq!(inferred.len(), focus.len(), "{target}");
+        }
+    }
+}
+
+/// `sh:uniqueValuesFor` compares with all targets of the shape, also those by `sh:shape`.
+#[test]
+fn unique_values_are_compared_with_the_nodes_that_name_the_shape() {
+    let shapes = "ex:S sh:targetNode ex:a ; sh:uniqueValuesFor ex:id .
+        ex:T sh:uniqueValuesFor ex:id .";
+    for (links, focus) in [
+        ("", vec![]),
+        ("ex:b sh:shape ex:S .", vec!["<a>", "<b>"]),
+        ("ex:b sh:shape ex:T .", vec![]),
+        (
+            "ex:a sh:shape ex:T . ex:b sh:shape ex:T .",
+            vec!["<a>", "<b>"],
+        ),
+    ] {
+        let data = format!("ex:a ex:id 1 . ex:b ex:id 1 . {links}");
+        assert_eq!(failing(&data, shapes), focus, "{links}");
+    }
+}
+
+/// Each value of `sh:shape` is an IRI. A blank node of the data graph is none of the
+/// shapes graph, even if both have the same label.
+#[test]
+fn a_blank_node_of_the_data_names_no_shape() {
+    use oxrdf::{BlankNode, NamedNode, Term};
+    let sh = |name: &str| NamedNode::new(format!("http://www.w3.org/ns/shacl#{name}")).unwrap();
+    let focus = Term::from(NamedNode::new("http://example.org/a").unwrap());
+    let shape = Term::from(BlankNode::new("s").unwrap());
+    let (mut data, mut shapes) = (Graph::new(), Graph::new());
+    data.insert_triple(focus.clone(), sh("shape"), shape.clone())
+        .unwrap();
+    let rdf_type = NamedNode::from(oxrdf::vocab::rdf::TYPE);
+    for (p, o) in [(rdf_type, "NodeShape"), (sh("nodeKind"), "Literal")] {
+        shapes.insert_triple(shape.clone(), p, sh(o)).unwrap();
+    }
+    let model = ShapesModel::parse(&shapes);
+    assert!(model.by_node(&shape).is_some());
+    assert_eq!(count_focus_nodes(&data, &model), 0);
+    assert!(validate(&data, &shapes).conforms);
+    assert!(sparq_shacl::validate_focus_nodes(&data, &model, &[focus], &[]).conforms);
 }
 
 /// The types of a shape can be subclasses, as long as the shapes graph says so.

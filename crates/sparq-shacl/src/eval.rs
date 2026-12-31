@@ -159,11 +159,7 @@ pub(crate) fn validate_graph(
         v.sparql_batch.clear();
         v.node_expr_cache = None;
     }
-    // (sq-rnkdh) SHACL 1.2 `sh:shape` data-graph targets: a triple
-    // `?n sh:shape ?S` in the DATA graph makes `?n` a focus node of shape `?S`.
-    // Unlike the shapes-graph targets above this is discovered per-data-graph, so
-    // it is handled here rather than as a per-shape `Target`.
-    v.validate_data_shape_targets(shapes, &mut out);
+    v.validate_untargeted_shapes(&mut out);
     // The last focus node can exceed the result cap.
     v.limits.stopped(out.len());
     #[cfg(test)]
@@ -199,10 +195,8 @@ pub(crate) fn validate_nodes(
         }
     }
     for node in nodes {
-        for shape in v.data.objects(node, &sh("shape")) {
-            if let Some(sid) = shapes.by_node(&shape) {
-                push((sid, node.clone()));
-            }
+        for (_, sid) in v.shape_links(Some(node)) {
+            push((sid, node.clone()));
         }
     }
     extra.iter().cloned().for_each(&mut push);
@@ -234,11 +228,7 @@ pub(crate) fn count_focus_nodes(
     }
     // `sh:shape` data-graph targets contribute their linked subjects as focus nodes
     // (only when the linked shape is in the model — matching the validation walk).
-    for [focus, _, shape_node] in v.data.triples(None, Some(&sh("shape")), None) {
-        if shapes.by_node(&shape_node).is_some() {
-            all.push(focus);
-        }
-    }
+    all.extend(v.shape_links(None).into_iter().map(|(focus, _)| focus));
     crate::view::dedup(all).len()
 }
 
@@ -823,7 +813,9 @@ impl<'a> Validator<'a> {
     /// target evaluates conformance through the validator (which mutates the
     /// conformance memo/stack), and the SPARQL-valued target runs a query.
     fn select_targets(&mut self, sid: usize) -> Targets {
-        let targets = &self.shapes.shapes[sid].targets;
+        let shape = &self.shapes.shapes[sid];
+        let targets = &shape.targets;
+        let linked = self.data.linked_to_shape(&shape.node);
         let mut out = Vec::new();
         for t in targets {
             let ids = match t {
@@ -864,16 +856,16 @@ impl<'a> Validator<'a> {
                     continue;
                 }
                 Target::Sparql(idx) => {
-                    let shape = &self.shapes.shapes[sid].node;
-                    out.extend(self.computed(*idx, shape));
+                    out.extend(self.computed(*idx, &shape.node));
                     continue;
                 }
             };
-            if targets.len() == 1 {
+            if targets.len() == 1 && linked.is_empty() {
                 return Targets::Indexed(ids);
             }
             out.extend(ids.into_iter().map(|id| self.data.term_of(id)));
         }
+        out.extend(linked);
         Targets::Terms(crate::view::dedup(out))
     }
 
@@ -888,21 +880,25 @@ impl<'a> Validator<'a> {
         nodes
     }
 
-    /// (sq-rnkdh) SHACL 1.2 `sh:shape` data-graph targets: for every
-    /// triple `?n sh:shape ?S` in the DATA graph, `?n` is validated against the
-    /// shape `?S` (resolved in the shapes model — a shape not present in the model
-    /// is skipped). This is the data-driven dual of `sh:targetNode`: the link lives
-    /// in the data graph, so it is discovered here (not as a per-shape `Target`).
-    fn validate_data_shape_targets(
-        &mut self,
-        shapes: &ShapesModel,
-        out: &mut Vec<ValidationResult>,
-    ) {
-        for [focus, _, shape_node] in self.data.triples(None, Some(&sh("shape")), None) {
-            if let Some(sid) = shapes.by_node(&shape_node) {
+    /// The shapes without a target of their own can still have focus nodes, by the
+    /// `sh:shape` triples of the data graph (SHACL 1.2 Core, "Explicit shape targets").
+    /// For the others, [`Self::select_targets`] adds these nodes to the target.
+    fn validate_untargeted_shapes(&mut self, out: &mut Vec<ValidationResult>) {
+        for (focus, sid) in self.shape_links(None) {
+            if self.shapes.shapes[sid].targets.is_empty() {
                 self.validate_shape(sid, &focus, out);
             }
         }
+    }
+
+    /// The `sh:shape` triples of the data graph, of `node` or of all nodes, whose shape
+    /// the shapes graph has. See also [`GraphView::linked_to_shape`].
+    fn shape_links(&self, node: Option<&Term>) -> Vec<(Term, usize)> {
+        let links = self.data.triples(node, Some(&sh("shape")), None);
+        let named = links.into_iter().filter(|[_, _, s]| s.is_named_node());
+        named
+            .filter_map(|[focus, _, shape]| Some((focus, self.shapes.by_node(&shape)?)))
+            .collect()
     }
 
     /// Checks `node` against `shape` under the validator's severity policy.
@@ -3170,7 +3166,7 @@ impl<'a> Validator<'a> {
             return;
         }
         // Per-focus fallback: a non-batchable constraint, a focus outside the primed
-        // set (a nested / `sh:shape` data-graph validation), or a single-focus shape.
+        // set (a nested validation, a shape without targets), or a single-focus shape.
         let mut by = shapes.deactivations(&constraint.deactivated_by);
         if constraint.deactivated || by.any(|idx| self.is_true_for(idx, focus)) {
             return;

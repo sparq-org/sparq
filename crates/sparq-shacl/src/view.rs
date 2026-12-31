@@ -177,6 +177,15 @@ impl<'g> GraphView<'g> {
             .collect()
     }
 
+    /// The nodes that a `sh:shape` triple of the data graph links to the shape `node`.
+    pub(crate) fn linked_to_shape(&self, node: &Term) -> Vec<Term> {
+        // Each value of `sh:shape` is an IRI. A blank node here is not that of the shapes graph.
+        if !node.is_named_node() {
+            return Vec::new();
+        }
+        self.subjects("http://www.w3.org/ns/shacl#shape", node)
+    }
+
     /// The nodes of the graph: every distinct subject and object of a triple.
     pub(crate) fn nodes(&self) -> Vec<Term> {
         let triples = self.triples(None, None, None);

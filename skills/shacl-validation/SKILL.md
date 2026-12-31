@@ -570,8 +570,9 @@ an `rdfs:subClassOf` of `rdfs:Class`):
 - **`sh:targetWhere [ <inline shape> ]`** — focus nodes are every data-graph node that
   CONFORMS to the inline (object) shape (conformance is checked through the validator).
 - **`sh:shape`** — a DATA-graph triple `?n sh:shape ?S` makes `?n` a focus node of
-  shape `?S` (the data-driven dual of `sh:targetNode`). `?S` needs no type in the shapes
-  graph: a node with any SHACL parameter is a shape.
+  shape `?S` (the data-driven dual of `sh:targetNode`), in addition to the targets that the
+  shapes graph declares. `?S` is an IRI and needs no type in the shapes graph: a node with
+  any SHACL parameter is a shape.
 - **`sh:ShapeClass`** — a class that is ALSO a node shape; its instances (via the
   subclass closure) are implicit-class-targeted, no `rdfs:Class`+`sh:NodeShape` pair.
 - **Computed targets / value nodes** — `sh:targetNode`, `sh:values`, `sh:defaultValue` and

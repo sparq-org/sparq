@@ -752,6 +752,7 @@ pub(crate) fn focus_nodes(
             }
         }
     }
+    out.extend(view.linked_to_shape(&model.shapes[sid].node));
     crate::view::dedup(out)
 }
 
