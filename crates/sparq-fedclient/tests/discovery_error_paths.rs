@@ -166,8 +166,9 @@ fn discover_ask_response_without_boolean_is_unreachable() {
 #[test]
 fn sd_with_service_but_no_language_is_recall_safe_unknown_version() {
     // An sd:Service typed node with NO sd:supportedLanguage: version is unknown (None), and the
-    // recall-safe capability keeps FILTER pushable (Full) but does NOT claim aggregate / path /
-    // order-limit push (those are only granted to a declared SPARQL 1.1 service).
+    // recall-safe capability keeps FILTER, ORDER BY and LIMIT pushable, which SPARQL 1.0 has
+    // already, but does NOT claim aggregate / path push (those are only granted to a declared
+    // SPARQL 1.1 service).
     let nt = "<http://h/s> <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <http://www.w3.org/ns/sparql-service-description#Service> .\n";
     let cap = parse_service_description(nt)
         .expect("well-formed N-Triples")
@@ -176,8 +177,8 @@ fn sd_with_service_but_no_language_is_recall_safe_unknown_version() {
     assert_eq!(cap.sparql_version, None, "no supportedLanguage ⇒ unknown version");
     assert_eq!(cap.pushable_filters, FilterClass::Full);
     assert!(
-        !cap.aggregates && !cap.property_paths && !cap.order_limit,
-        "unknown version ⇒ no aggregate/path/order-limit push claim (recall-safe)"
+        !cap.aggregates && !cap.property_paths && cap.order_limit,
+        "unknown version ⇒ no aggregate/path push claim (recall-safe)"
     );
 }
 
@@ -259,16 +260,16 @@ fn well_known_void_url_handles_authority_edge_cases() {
 
 #[test]
 fn ask_fallback_capability_is_conservative() {
-    // The FedX-style fallback: full SPARQL 1.1 + VALUES bind-join + SRJ, but NO aggregate /
-    // path / order-limit / update / federated-query / provenance push claim (recall-safe — an
-    // ASK-only endpoint published no SD).
+    // The FedX-style fallback: FILTER, ORDER BY and LIMIT as in SPARQL 1.0 + VALUES bind-join +
+    // SRJ, but NO aggregate / path / update / federated-query / provenance push claim
+    // (recall-safe — an ASK-only endpoint published no SD).
     let c = Capability::ask_fallback();
     assert_eq!(c.interface, Interface::Endpoint);
     assert_eq!(c.sparql_version, Some(SparqlVersion::Sparql11));
     assert_eq!(c.pushable_filters, FilterClass::Full);
     assert!(c.returns_sparql_results_json(), "SRJ is the mandatory format");
     assert!(
-        !c.aggregates && !c.property_paths && !c.order_limit,
+        !c.aggregates && !c.property_paths && c.order_limit,
         "the ASK fallback makes NO push claim beyond core evaluation"
     );
     assert!(!c.update && !c.federated_query && !c.provenance_lineage);

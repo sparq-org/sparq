@@ -72,9 +72,13 @@
 // bind-join block primitive. Phase 4 owns this module; Phase 5 owns operators.rs/stream.rs.
 // Flagged for Fable re-review when available.
 
+use crate::execute::Kept;
 use crate::planner::{is_varname, pattern_vars, render_pattern_clause, render_term, RenderError};
 use crate::source::{BindJoin, Capability, FilterClass, Interface, SubQuery};
+use spargebra::term::NamedNodePattern;
 use sparq_fedplan::{Bgp, PatternSources, Term, TriplePattern};
+use std::collections::BTreeSet;
+use std::sync::{Arc, Mutex};
 
 // ─── Bind-join block size policy (mirrors sparq-engine service.rs, `pub(crate)` there) ──
 
@@ -303,7 +307,11 @@ fn collect_vars(e: &spargebra::algebra::Expression, out: &mut Vec<String>, pushi
         E::UnaryPlus(a) | E::UnaryMinus(a) | E::Not(a) => visit(a),
         E::In(a, list) => visit(a) && list.iter().all(visit),
         E::If(a, b, c) => visit(a) && visit(b) && visit(c),
-        E::FunctionCall(F::Rand | F::Uuid | F::StrUuid | F::BNode | F::Now, _) if pushing => false,
+        // IRI() resolves against the BASE of the query, which a request doesn't have.
+        E::FunctionCall(
+            F::Rand | F::Uuid | F::StrUuid | F::BNode | F::Now | F::Iri,
+            _,
+        ) if pushing => false,
         E::Coalesce(list) | E::FunctionCall(_, list) => list.iter().all(visit),
         E::Exists(_) => false,
     }
@@ -479,7 +487,7 @@ pub struct PushedGroup {
 /// [`common_variable_check`] — otherwise it is recorded in `local_filters` for the residual.
 /// A conjunct whose expression is not exactly one SPARQL expression over its declared
 /// variables (see [`Filter::expr`]) is kept local too. A constant or an expression using
-/// RAND, UUID, STRUUID, BNODE or NOW always stays local.
+/// RAND, UUID, STRUUID, BNODE, NOW or IRI (which depends on the BASE) always stays local.
 /// `order_keys` and `limit` are pushed only when the capability's `order_limit` is set.
 ///
 /// The pushed shape depends on the interface:
@@ -508,6 +516,62 @@ pub fn push_group(
     order_keys: &[OrderKey],
     limit: Option<u64>,
 ) -> Option<PushedGroup> {
+    let scope = Scope::default();
+    push_group_in(&scope, group, bgp, cap, output_vars, filters, order_keys, limit)
+}
+
+/// Which graphs of a source the patterns of a group read.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct Scope {
+    /// The `GRAPH` around the patterns. Its variable is one of the group.
+    pub graph: Option<NamedNodePattern>,
+    /// The FROM and FROM NAMED clauses, each with a space at the end.
+    pub from: String,
+    /// The sources whose triple terms are treated like their blank nodes: the source in this
+    /// process has all triples with one.
+    pub terms: BTreeSet<usize>,
+    /// Gets the sources that send a triple term with a blank node.
+    pub nested: Nested,
+    /// Gets the variables for which the solutions end with [`FedError::BlankNode`].
+    ///
+    /// [`FedError::BlankNode`]: crate::FedError::BlankNode
+    pub joined: Arc<Mutex<BTreeSet<String>>>,
+    /// The answers that are at hand, if they can be used again.
+    pub kept: Option<Arc<Kept>>,
+}
+
+/// Sources by their index.
+pub(crate) type Nested = Arc<Mutex<BTreeSet<usize>>>;
+
+impl Scope {
+    /// The variable in `GRAPH ?variable`.
+    pub fn var(&self) -> Option<&str> {
+        match &self.graph {
+            Some(NamedNodePattern::Variable(v)) => Some(v.as_str()),
+            _ => None,
+        }
+    }
+
+    /// `vars` with the variable of the graph.
+    pub fn and(&self, mut vars: Vec<String>) -> Vec<String> {
+        let new = self.var().filter(|v| !vars.iter().any(|w| w == v));
+        vars.extend(new.map(str::to_owned));
+        vars
+    }
+}
+
+/// [`push_group`] for patterns that read these graphs. A fragment server has none.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn push_group_in(
+    scope: &Scope,
+    group: &ExclusiveGroup,
+    bgp: &Bgp,
+    cap: &Capability,
+    output_vars: &[String],
+    filters: &[Filter],
+    order_keys: &[OrderKey],
+    limit: Option<u64>,
+) -> Option<PushedGroup> {
     if group.patterns.is_empty() {
         return None;
     }
@@ -517,7 +581,7 @@ pub fn push_group(
         pats.push(bgp.patterns.get(pi)?);
     }
 
-    let gvars = group_vars(group, bgp);
+    let gvars = scope.and(group_vars(group, bgp));
 
     // Fragment sources answer ONE pattern; do not collapse a multi-pattern group, and push
     // no filter/order/limit (a fragment server evaluates none of them).
@@ -585,12 +649,16 @@ pub fn push_group(
     };
 
     // --- FILTER clause(s) for the pushed conjuncts.
-    let mut where_clause = body;
+    let mut where_clause = match &scope.graph {
+        Some(name) => format!("GRAPH {name} {{ {body} }}"),
+        None => body,
+    };
     for &i in &pushed_filters {
         where_clause.push_str(&format!(" FILTER({})", filters[i].expr));
     }
 
-    let mut sparql = format!("SELECT {} WHERE {{ {} }}", proj_clause, where_clause);
+    let from = &scope.from;
+    let mut sparql = format!("SELECT {proj_clause} {from}WHERE {{ {where_clause} }}");
 
     // --- ORDER BY / LIMIT only when the capability covers them (never for a fragment source).
     if !fragment && cap.order_limit {
