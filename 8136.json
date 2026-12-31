@@ -1,15 +1,14 @@
 {
  "pr": 8136,
- "sha": "7bd667a2709aec3e09ec7f6593098dbd11b1451c",
+ "sha": "ce5899ee16a7dce3b13604887652f9e533718267",
  "title": "fix(server): pass the W3C protocol tests",
  "message": "",
  "thread": "cmsg_01SxfworQBfyevnJT75QXMSGG78DbmPZBSmit8y7Npk7jP",
  "joined": "2026-12-31T00:11:41.486481+00:00",
- "hold_from": "2026-12-31T14:06:20.424447+00:00",
+ "hold_from": "2026-12-31T22:28:55.273011+00:00",
  "reruns": 0,
  "built_with": "",
  "fixes_main": "",
- "note": "conflicts with main, resolve it and get the new head reviewed",
- "side_check_ok": "",
- "state": "stuck"
+ "note": "",
+ "side_check_ok": ""
 }
