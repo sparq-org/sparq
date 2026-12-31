@@ -25,9 +25,12 @@ import { Search, Loader2, Gauge } from "lucide-react";
 
 import { Button } from "@/components/ui/button";
 import { cn } from "@/lib/utils";
+import { termValue, type SparqlResults } from "@sparq/client";
+
+import { literalNote } from "@/components/workbench/browse-terms";
 import { useEngine } from "@/lib/engine-context";
 import { loadTextSearch } from "@/lib/text-wasm";
-import { buildSearchQuery } from "@/lib/full-text-query";
+import { buildSearchQuery, MAX_HITS } from "@/lib/full-text-query";
 import { TIER_META, toolById } from "@/data/tools";
 
 // [FABLE-5] sq-qgkwy.2 — the override lives in the sibling `.meta.ts` (eagerly bundled for the
@@ -53,21 +56,16 @@ interface HitRow {
   subject: string;
   property: string;
   literal: string;
+  /** The language or datatype, which can be all that sets two hits apart. */
+  note: string | null;
   score: string;
 }
 
 type SearchState =
   | { kind: "idle" }
   | { kind: "running" }
-  | { kind: "results"; hits: HitRow[]; ms: number; storeQuads: number }
+  | { kind: "results"; term: string; hits: HitRow[]; more: boolean; ms: number; storeQuads: number }
   | { kind: "error"; message: string };
-
-interface SparqlJsonResult {
-  head: { vars: string[] };
-  results: {
-    bindings: Record<string, { type: string; value: string; datatype?: string }>[];
-  };
-}
 
 /** Compact a full IRI to a short form if it's long; strip angle brackets if present. */
 function shortenIri(s: string): string {
@@ -91,7 +89,12 @@ function HitItem({ hit }: { hit: HitRow }) {
           score {parseFloat(hit.score).toFixed(3)}
         </span>
       </div>
-      <p className="mt-0.5 break-words">{hit.literal}</p>
+      <p className="mt-0.5 break-words">
+        {hit.literal}
+        {hit.note !== null ? (
+          <span className="ml-1.5 text-[10px] text-muted-foreground">{hit.note}</span>
+        ) : null}
+      </p>
     </div>
   );
 }
@@ -157,16 +160,20 @@ export function FullTextTool() {
     try {
       const sparql = buildSearchQuery(term);
       const jsonStr = textSearch.query(data, "trig", sparql);
-      const result = JSON.parse(jsonStr) as SparqlJsonResult;
-      const hits: HitRow[] = result.results.bindings.map((b) => ({
-        subject: b["s"]?.value ?? "",
-        property: b["prop"]?.value ?? "",
-        literal: b["lit"]?.value ?? "",
-        score: b["score"]?.value ?? "0",
+      const result = JSON.parse(jsonStr) as SparqlResults;
+      const bindings = result.results?.bindings ?? [];
+      const hits: HitRow[] = bindings.slice(0, MAX_HITS).map(({ s, prop, lit, score }) => ({
+        subject: termValue(s) ?? "",
+        property: termValue(prop) ?? "",
+        literal: termValue(lit) ?? "",
+        note: lit?.type === "literal" ? literalNote(lit) : null,
+        score: termValue(score) ?? "0",
       }));
       setState({
         kind: "results",
+        term,
         hits,
+        more: bindings.length > MAX_HITS,
         ms: performance.now() - t0,
         storeQuads: storeSize,
       });
@@ -334,14 +341,16 @@ export function FullTextTool() {
           </pre>
         ) : state.hits.length === 0 ? (
           <p className="p-3 text-sm text-muted-foreground">
-            No results found for &ldquo;{term}&rdquo; in{" "}
+            No results found for &ldquo;{state.term}&rdquo; in{" "}
             {state.storeQuads.toLocaleString()} quads ({state.ms.toFixed(1)} ms).
           </p>
         ) : (
           <>
             <div className="flex items-center gap-2 border-b bg-card px-3 py-1 text-[11px] text-muted-foreground">
-              <span>
-                {state.hits.length} {state.hits.length === 1 ? "result" : "results"}
+              <span data-text-count>
+                {state.more
+                  ? `The best ${state.hits.length} results; there are more`
+                  : `${state.hits.length} ${state.hits.length === 1 ? "result" : "results"}`}
               </span>
               <span className="ml-auto tabular">
                 {state.ms.toFixed(1)} ms over {state.storeQuads.toLocaleString()} quads

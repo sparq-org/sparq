@@ -71,8 +71,8 @@ function isTermRef(value: unknown): value is TermRef {
   return isRecord(value) &&
     (value.kind === "iri" || value.kind === "bnode" || value.kind === "literal" || value.kind === "triple") &&
     typeof value.value === "string" &&
-    (value.datatype === undefined || typeof value.datatype === "string") &&
-    (value.language === undefined || typeof value.language === "string") &&
+    (value.datatype === undefined || (value.kind === "literal" && typeof value.datatype === "string")) &&
+    (value.language === undefined || (value.kind === "literal" && typeof value.language === "string")) &&
     (value.direction === undefined || (value.kind === "literal" && !!value.language &&
       (value.direction === "ltr" || value.direction === "rtl")));
 }
@@ -114,7 +114,10 @@ function assertConstraints(value: unknown, path: string): asserts value is Const
     if (value[key] !== undefined) assertTerm(value[key], `${path}.${key}`);
   }
   for (const key of ["min_count", "max_count", "min_length", "max_length"] as const) {
-    assertOptionalNumber(value[key], `${path}.${key}`);
+    const count = value[key];
+    if (count !== undefined && (typeof count !== "number" || !Number.isInteger(count) || count < 0)) {
+      invalid(`${path}.${key}`, "must be a whole number, zero or more");
+    }
   }
   for (const key of ["pattern", "pattern_flags"] as const) {
     assertOptionalString(value[key], `${path}.${key}`);
@@ -185,6 +188,7 @@ function assertValues(values: unknown, path: string): asserts values is FormValu
     const valuePath = `${path}[${index}]`;
     if (!isRecord(value)) invalid(valuePath, "must be an object");
     assertTerm(value.term, `${valuePath}.term`);
+    assertOptionalBoolean(value.placeholder, `${valuePath}.placeholder`);
     assertOptionalString(value.label, `${valuePath}.label`);
     if (value.nested !== undefined) assertDescription(value.nested, `${valuePath}.nested`);
     if (value.instance_of !== undefined) assertTerm(value.instance_of, `${valuePath}.instance_of`);
@@ -200,6 +204,7 @@ export function assertDescription(value: unknown, path: string): asserts value i
   if (value.mode !== "view" && value.mode !== "edit") {
     invalid(`${path}.mode`, 'must be "view" or "edit"');
   }
+  assertOptionalBoolean(value.sub_forms_cut, `${path}.sub_forms_cut`);
   assertOptionalString(value.role, `${path}.role`);
   assertOptionalString(value.label, `${path}.label`);
   if (!Array.isArray(value.shapes)) invalid(`${path}.shapes`, "must be an array");
@@ -281,8 +286,12 @@ export function parseFormDescription(json: string): FormDescription {
 }
 
 export function termKey(term: TermRef): string {
+  const implied = term.language
+    ? "http://www.w3.org/1999/02/22-rdf-syntax-ns#" + (term.direction ? "dirLangString" : "langString")
+    : "http://www.w3.org/2001/XMLSchema#string";
+  const datatype = term.datatype === implied ? null : term.datatype;
   return JSON.stringify([
-    term.kind, term.value, term.datatype ?? null, term.language ?? null,
+    term.kind, term.value, datatype ?? null, term.language?.toLowerCase() ?? null,
     ...(term.direction ? [term.direction] : []),
   ]);
 }

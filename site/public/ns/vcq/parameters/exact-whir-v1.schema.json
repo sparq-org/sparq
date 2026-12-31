@@ -26,6 +26,43 @@
     "allowedTypes": {
       "const": ["https://licensing.example/vocab#DrivingLicence"]
     },
+    "dataConditions": {
+      "description": "The exact list required by the plan, in wire-name order. Omit when empty.",
+      "type": "array",
+      "enum": [
+        ["few-rows"],
+        ["no-blank-key"],
+        ["short-iri"],
+        ["short-text"],
+        ["total-range"],
+        ["few-rows", "no-blank-key"],
+        ["few-rows", "short-iri"],
+        ["few-rows", "short-text"],
+        ["few-rows", "total-range"],
+        ["no-blank-key", "short-iri"],
+        ["no-blank-key", "short-text"],
+        ["no-blank-key", "total-range"],
+        ["short-iri", "short-text"],
+        ["short-iri", "total-range"],
+        ["short-text", "total-range"],
+        ["few-rows", "no-blank-key", "short-iri"],
+        ["few-rows", "no-blank-key", "short-text"],
+        ["few-rows", "no-blank-key", "total-range"],
+        ["few-rows", "short-iri", "short-text"],
+        ["few-rows", "short-iri", "total-range"],
+        ["few-rows", "short-text", "total-range"],
+        ["no-blank-key", "short-iri", "short-text"],
+        ["no-blank-key", "short-iri", "total-range"],
+        ["no-blank-key", "short-text", "total-range"],
+        ["short-iri", "short-text", "total-range"],
+        ["few-rows", "no-blank-key", "short-iri", "short-text"],
+        ["few-rows", "no-blank-key", "short-iri", "total-range"],
+        ["few-rows", "no-blank-key", "short-text", "total-range"],
+        ["few-rows", "short-iri", "short-text", "total-range"],
+        ["no-blank-key", "short-iri", "short-text", "total-range"],
+        ["few-rows", "no-blank-key", "short-iri", "short-text", "total-range"]
+      ]
+    },
     "maxCredentials": {
       "type": "integer",
       "minimum": 1,
@@ -35,6 +72,78 @@
       "type": "integer",
       "minimum": 0,
       "maximum": 4
+    },
+    "pseudonym": {
+      "type": "object",
+      "required": ["label", "uses"],
+      "additionalProperties": false,
+      "properties": {
+        "label": {
+          "type": "string",
+          "pattern": "^[ -~]{1,128}$"
+        },
+        "uses": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 255
+        }
+      }
+    },
+    "signedStatus": {
+      "type": "object",
+      "required": ["maxAgeSeconds", "lists"],
+      "additionalProperties": false,
+      "properties": {
+        "maxAgeSeconds": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 4294967295
+        },
+        "lists": {
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 8,
+          "items": {
+            "type": "object",
+            "required": ["issuer", "url", "purpose", "bits", "asOf", "expires", "roots", "signature"],
+            "additionalProperties": false,
+            "properties": {
+              "issuer": {
+                "type": "integer",
+                "minimum": 0,
+                "maximum": 15
+              },
+              "url": {
+                "type": "string"
+              },
+              "purpose": {
+                "enum": ["revocation", "suspension"]
+              },
+              "bits": {
+                "type": "integer",
+                "minimum": 131072,
+                "maximum": 1048576
+              },
+              "asOf": {
+                "type": "integer",
+                "minimum": 0
+              },
+              "expires": {
+                "type": "integer",
+                "minimum": 0
+              },
+              "roots": {
+                "type": "string",
+                "pattern": "^[A-Za-z0-9_-]+$"
+              },
+              "signature": {
+                "type": "string",
+                "pattern": "^u[A-Za-z0-9_-]{3227}$"
+              }
+            }
+          }
+        }
+      }
     }
   },
   "allOf": [

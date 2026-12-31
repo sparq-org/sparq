@@ -46,8 +46,10 @@ export const WEB_FEDERATION_MESSAGE =
  * native engine (which evaluates it identically), never to a wrong answer.
  */
 export function queryUsesService(sparql: string): boolean {
-  // Not a variable or part of a prefixed name.
-  return /(?<![?$:\w-])SERVICE(?![:\w-])/i.test(blankLiteralsCommentsAndIris(sparql));
+  // Dots can be part of a prefixed name or end the triple before SERVICE.
+  const text = blankLiteralsCommentsAndIris(sparql)
+    .replace(/:[\w\u00B7-\uFFFF.:%-]+/g, ":");
+  return /(?<![?$:@\w\u00B7-\uFFFF-])SERVICE(?![:\w\u00B7-\uFFFF-]|\.[\w\u00B7-\uFFFF.-]*:)/i.test(text);
 }
 
 /**
@@ -140,13 +142,22 @@ export function parseServiceResults(json: string, rowCap: number): ServiceResult
       message: "The native engine returned an unparseable result document.",
     };
   }
+  const invalid = { kind: "error", message: "The native engine returned an invalid result document." } as const;
+  if (!parsed || typeof parsed !== "object" || !parsed.head || typeof parsed.head !== "object" ||
+      Array.isArray(parsed.head)) return invalid;
   if (isAskResult(parsed)) {
+    if (parsed.results !== undefined) return invalid;
     return { kind: "ask", value: askValue(parsed) ?? false, rawJson: formatSparqlJson(parsed) };
   }
-  const bindings = parsed.results?.bindings ?? [];
+  const bindings = parsed.results?.bindings;
+  if (parsed.boolean !== undefined || !Array.isArray(parsed.head.vars) ||
+      parsed.head.vars.some((v) => typeof v !== "string") || !Array.isArray(bindings) ||
+      bindings.some((row) => !row || typeof row !== "object" || Array.isArray(row))) {
+    return invalid;
+  }
   const kept = bindings.slice(0, rowCap);
   const capped: SparqlResults = {
-    head: { vars: parsed.head?.vars ?? [] },
+    head: parsed.head,
     results: { bindings: kept },
   };
   return {

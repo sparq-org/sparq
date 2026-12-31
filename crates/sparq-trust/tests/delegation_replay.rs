@@ -575,3 +575,44 @@ fn hop_message_differs_from_holder_pop_message() {
         "domain separation: a delegation-hop message is never a holder-PoP message"
     );
 }
+
+#[test]
+fn intersection_returns_each_common_action_once() {
+    let broad = cap(vec![read(), write(), read()], DOCS);
+    let narrow = cap(vec![read()], DOC_X);
+    assert_eq!(broad.intersect(&narrow), Some(narrow.clone()));
+    assert_eq!(narrow.intersect(&broad), Some(narrow));
+}
+
+#[test]
+fn child_may_share_its_parents_expiry_and_use_the_last_second() {
+    let (mut chain, roots, agent) = canonical_chain();
+    let parent = &mut chain.hops[0];
+    parent.expires_at_unix_secs = SOON;
+    parent.signature_hex = key(0x1001).0.sign_commitment(&hop_message(parent));
+    let inv = invocation(AGENT, &agent, CHALLENGE, SOON);
+    let grant = invoke(&chain, &roots, &inv, &iri(DOC_X)).unwrap();
+    assert_eq!(grant.capability, cap(vec![read()], DOC_X));
+}
+
+#[test]
+fn broken_link_identifies_the_two_hops_when_only_the_name_differs() {
+    let (mut chain, roots, agent) = canonical_chain();
+    let child = &mut chain.hops[1];
+    child.delegator = iri("https://alice.ex/other#me");
+    child.signature_hex = key(0x1002).0.sign_commitment(&hop_message(child));
+    let inv = invocation(AGENT, &agent, CHALLENGE, NOW);
+    let err = invoke(&chain, &roots, &inv, &iri(DOC_X)).unwrap_err();
+    assert_eq!(err, InvocationDenied::BrokenLink { hop: 0 });
+    let message = err.to_string();
+    assert!(message.contains("hop 0") && message.contains("hop 1"));
+}
+
+#[test]
+fn hop_message_distinguishes_read_from_write() {
+    let (mut chain, _, _) = canonical_chain();
+    let hop = &mut chain.hops[1];
+    let original = hop_message(hop);
+    hop.capability.actions = vec![write()];
+    assert_ne!(original, hop_message(hop));
+}

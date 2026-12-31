@@ -28,9 +28,10 @@ export function createFormCache(load = loadForms) {
   let loading: Promise<Constructor> | undefined;
   let current: { data: string; format: string; workspace: Workspace } | undefined;
   let generation = 0;
+  let opening = false;
   // Only a derivation opens the tool's workspace. A review can still be queued when the tool
   // closes, and nobody would free what it opened then.
-  let closed = true;
+  let snapshot: string | undefined;
 
   function invalidate() {
     current = undefined;
@@ -64,7 +65,13 @@ export function createFormCache(load = loadForms) {
       loading = undefined;
       throw cause;
     });
-    const FormWorkspace = await loading;
+    opening = true;
+    let FormWorkspace: Constructor;
+    try {
+      FormWorkspace = await loading;
+    } finally {
+      if (ticket === generation) opening = false;
+    }
     if (ticket !== generation) throw new Error("Form request superseded.");
     return invoke(() => {
       current ??= { data, format, workspace: new FormWorkspace(data, format) };
@@ -74,20 +81,22 @@ export function createFormCache(load = loadForms) {
 
   return {
     derive(data: string, shapes: string, focus: string, format: string, options: string) {
-      closed = false;
+      snapshot = data;
       return open(data, format, (workspace) =>
         workspace.deriveForm(focus, options, shapes === data ? undefined : shapes));
     },
     review(request: string, data: string) {
-      if (closed) throw new Error("The form workspace is closed.");
+      if (snapshot === undefined) throw new Error("The form workspace is closed.");
+      if (snapshot !== data) throw new Error("The form workspace changed.");
+      if (!current && opening) throw new Error("The form workspace is opening.");
       // Reviews use the workspace N-Quads for both data and shapes.
       if (!current) return open(data, "nquads", (workspace) => workspace.reviewForm(request));
-      if (current.data !== data) throw new Error("The form workspace changed.");
       const { workspace } = current;
       return invoke(() => workspace.reviewForm(request));
     },
     free() {
-      closed = true;
+      snapshot = undefined;
+      opening = false;
       generation++;
       release();
     },

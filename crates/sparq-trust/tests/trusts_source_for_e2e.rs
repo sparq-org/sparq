@@ -290,3 +290,69 @@ fn claim_level_out_of_scope_resource_is_not_covered() {
         "a source scoped to resourceX does not cover a request for resourceY"
     );
 }
+
+#[test]
+fn only_the_named_node_shape_carries_its_defining_triples() {
+    let mut policy = claim_level_policy(GOV_ISSUER, &gov_key().1);
+    let shape = iri("urn:AgeShape");
+    let prop = oxrdf::BlankNode::default();
+    let definition = [
+        Triple::new(
+            shape.clone(),
+            iri(vocab::RDF_TYPE),
+            iri(vocab::SH_NODE_SHAPE),
+        ),
+        Triple::new(shape.clone(), iri(vocab::SH_PROPERTY), prop.clone()),
+        Triple::new(prop, iri(vocab::SH_PATH), iri("urn:age")),
+    ];
+    policy.extend(definition.clone());
+    policy.push(Triple::new(
+        iri(SCHEMA_AGE),
+        iri(vocab::RDF_TYPE),
+        iri("urn:Property"),
+    ));
+    assert!(matches!(parse(&policy)[0].shape.root, Term::BlankNode(_)));
+
+    policy
+        .iter_mut()
+        .find(|t| t.predicate.as_str() == vocab::TRUSTS_SOURCE_FOR)
+        .unwrap()
+        .object = shape.clone().into();
+    let rules = parse(&policy);
+    let parsed = &rules[0].shape;
+    assert_eq!(parsed.root, Term::NamedNode(shape));
+    assert_eq!(parsed.triples.len(), definition.len());
+    assert!(definition.iter().all(|t| parsed.triples.contains(t)));
+}
+
+#[test]
+fn incomplete_policy_reports_which_rule_needs_a_scope() {
+    let mut policy = reified_policy(GOV_ISSUER, &gov_key().1);
+    policy.retain(|t| t.predicate.as_str() != vocab::SCOPE);
+    let error = parse_policy(&policy, ControlGate::assert_control_gated())
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("https://pod.ex/.acr#trustrule") && error.contains("scope"));
+}
+
+#[test]
+fn derived_triples_can_have_blank_node_subjects() {
+    let item = oxrdf::BlankNode::new("item").unwrap();
+    let fact = sparq_trust::admit::AdmittedFact {
+        triple: Triple::new(iri(JESSE), iri("urn:mentions"), item.clone()),
+        issuer: iri(GOV_ISSUER),
+    };
+    let grants = derive_grants(
+        &[fact],
+        "{ ?s <urn:mentions> ?item } => { ?item <https://sparq.dev/ns/auth#read> <urn:x> } .",
+    )
+    .unwrap();
+    assert_eq!(
+        grants,
+        vec![Triple::new(
+            item,
+            iri("https://sparq.dev/ns/auth#read"),
+            iri("urn:x")
+        )]
+    );
+}
