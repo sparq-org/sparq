@@ -1,0 +1,17 @@
+# Geographica statistics scenario, "QUERY 0 - Count_CLC_categories" (macro_computestatistics.lst,
+# geographica2.di.uoa.gr).
+# Changed from upstream (bench/geo/README.md): no GRAPH wrapper, a count instead of the rows.
+# The count is the sum over all groups.
+PREFIX geof: <http://www.opengis.net/def/function/geosparql/>
+PREFIX geo: <http://www.opengis.net/ont/geosparql#>
+PREFIX clc: <http://geo.linkedopendata.gr/corine/ontology#>
+PREFIX rdf: <http://www.w3.org/1999/02/22-rdf-syntax-ns#>
+SELECT (SUM(?count) AS ?n) WHERE {
+  SELECT ?clcLandUse (COUNT(DISTINCT ?clc) AS ?count) WHERE {
+    ?clc rdf:type clc:Area .
+    ?clc clc:hasLandUse ?clcLandUse .
+    ?clc clc:hasGeometry ?clcGeo .
+    ?clcGeo clc:asWKT ?clcWkt .
+    FILTER(geof:sfIntersects(?clcWkt, "POLYGON ((23.5669247401051 37.9893271592633, 23.5669247401051 38.0366287295546, 23.6743333558464 38.0366287295546, 23.6743333558464 37.9893271592633, 23.5669247401051 37.9893271592633))"^^geo:wktLiteral))
+  } GROUP BY ?clcLandUse
+}

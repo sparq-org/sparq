@@ -1,0 +1,10 @@
+# Geographica micro aggregations, "QUERY 29 - Union_GAG" (micro_aggregations.lst,
+# geographica2.di.uoa.gr).
+# Changed from upstream (bench/geo/README.md): no GRAPH wrapper, a count instead of the rows.
+# geof:union with one argument, an extension of Strabon, is geof:aggUnion in GeoSPARQL 1.1.
+PREFIX geof: <http://www.opengis.net/def/function/geosparql/>
+SELECT (COUNT(?ret) AS ?n) WHERE {
+  SELECT (geof:aggUnion(?o1) AS ?ret) WHERE {
+    ?s1 <http://geo.linkedopendata.gr/gag/ontology/asWKT> ?o1 .
+  }
+}

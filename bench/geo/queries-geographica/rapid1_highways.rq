@@ -1,0 +1,15 @@
+# Geographica rapid mapping scenario, "QUERY 1 - Get_highways" (macro_rapidmapping.lst,
+# geographica2.di.uoa.gr).
+# Changed from upstream (bench/geo/README.md): no GRAPH wrapper, a count instead of the rows.
+PREFIX geof: <http://www.opengis.net/def/function/geosparql/>
+PREFIX geo: <http://www.opengis.net/ont/geosparql#>
+PREFIX lgdo: <http://linkedgeodata.org/ontology/>
+PREFIX rdf: <http://www.w3.org/1999/02/22-rdf-syntax-ns#>
+PREFIX rdfs: <http://www.w3.org/2000/01/rdf-schema#>
+SELECT (COUNT(*) AS ?n) WHERE {
+  ?r rdf:type lgdo:HighwayThing ;
+     rdfs:label ?rName ;
+     lgdo:hasGeometry ?rGeo .
+  ?rGeo lgdo:asWKT ?rGeoWKT .
+  FILTER(geof:sfIntersects(?rGeoWKT, "POLYGON((20.7858013633644 36.9947301001973,20.6070018260972 40.8452031365591,26.111857027467 40.875795540161,26.0004221014641 37.02141161985,20.7858013633644 36.9947301001973))"^^geo:wktLiteral))
+}

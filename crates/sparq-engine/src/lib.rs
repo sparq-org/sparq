@@ -812,6 +812,7 @@ pub trait SpatialProvider: Send + Sync {
     /// Real batches start at zero and run in order. Decline on a stale or different
     /// dictionary, unsupported relation, or any doubt. Serving a join assumes
     /// the registered functions are deterministic and agree with this index.
+    /// That includes any other `geof:` function in the same filters.
     /// Only called with the default feature `spatial-join`.
     fn join_candidates(
         &self,

@@ -399,6 +399,28 @@ pub(crate) fn check_overlay(lines: Vec<Line<f64>>) -> Result<(), GeoError> {
     check_up_to(MAX_CROSSINGS.saturating_add(lines.len()), lines)
 }
 
+/// Which of `points` are within `reach` of one of `lines`.
+pub(crate) fn near_lines(
+    points: &[Coord<f64>],
+    lines: &[Line<f64>],
+    reach: f64,
+) -> Result<Vec<bool>, GeoError> {
+    let mut near = vec![false; points.len()];
+    if points.is_empty() || lines.is_empty() {
+        return Ok(near);
+    }
+    let mut all: Vec<_> = points.iter().map(|c| Line::new(*c, *c)).collect();
+    all.extend(lines);
+    let max = MAX_CROSSINGS.saturating_add(all.len());
+    sweep_up_to(max, Near::Within(reach), &all, |i, j| {
+        if i < points.len() && j >= points.len() && !near[i] {
+            near[i] = Euclidean.distance(points[i], &all[j]) <= reach;
+        }
+        false
+    })?;
+    Ok(near)
+}
+
 /// Checks that `polygons` can be overlaid with `lines`, one line at a time.
 pub(crate) fn check_clip(
     lines: &[LineString<f64>],
@@ -492,17 +514,24 @@ const REACH: f64 = 2.0;
 /// It makes edges that almost coincide share their vertices. An overlay would otherwise
 /// round the many crossings of such edges to cells that cross again, and return a result
 /// many times larger than its operands.
-pub(crate) fn share_near_vertices(operands: &mut [GridRings; 2]) -> Result<(), GeoError> {
-    fn edges(ring: &[Coord<f64>]) -> impl Iterator<Item = (Coord<f64>, Coord<f64>)> + '_ {
-        let next = ring.iter().cycle().skip(1);
-        ring.iter().zip(next).map(|(a, b)| (*a, *b))
+pub(crate) fn share_near_vertices(
+    operands: &mut [GridRings; 2],
+    closed: [bool; 2],
+) -> Result<(), GeoError> {
+    fn edges(
+        path: &[Coord<f64>],
+        closed: bool,
+    ) -> impl Iterator<Item = (Coord<f64>, Coord<f64>)> + '_ {
+        let count = path.len().saturating_sub(usize::from(!closed));
+        let next = path.iter().cycle().skip(1);
+        path.iter().zip(next).take(count).map(|(a, b)| (*a, *b))
     }
     let max = MAX_CROSSINGS + operands.iter().flatten().map(Vec::len).sum::<usize>();
     let mut tagged = Vec::with_capacity(max - MAX_CROSSINGS);
     for (operand, rings) in operands.iter().enumerate() {
         let edges = rings
             .iter()
-            .flat_map(|ring| edges(ring))
+            .flat_map(|ring| edges(ring, closed[operand]))
             .filter(|(a, b)| a != b);
         tagged.extend(edges.map(|(a, b)| (ordered(a, b), operand)));
     }
@@ -558,9 +587,12 @@ pub(crate) fn share_near_vertices(operands: &mut [GridRings; 2]) -> Result<(), G
     // inside an operand, an edge occurs at most twice.
     let most = max.max(2 * near.len());
     let mut added = 0;
-    for ring in operands.iter_mut().flatten() {
+    let rings = operands.iter_mut().zip(closed);
+    for (ring, closed) in
+        rings.flat_map(|(rings, closed)| rings.iter_mut().map(move |r| (r, closed)))
+    {
         let mut path = Vec::with_capacity(ring.len());
-        for (a, b) in edges(ring) {
+        for (a, b) in edges(ring, closed) {
             path.push(a);
             let line = ordered(a, b);
             let Ok(i) = lines.binary_search_by_key(&grid_key(&line), grid_key) else {
@@ -578,9 +610,11 @@ pub(crate) fn share_near_vertices(operands: &mut [GridRings; 2]) -> Result<(), G
                 path.extend(through.rev());
             }
         }
+        path.extend(ring.last().filter(|_| !closed));
         *ring = path;
     }
-    let edges = operands.iter().flatten().flat_map(|ring| edges(ring));
+    let rings = operands.iter().zip(closed);
+    let edges = rings.flat_map(|(rings, closed)| rings.iter().flat_map(move |r| edges(r, closed)));
     check_up_to(max, edges.map(|(a, b)| Line::new(a, b)).collect())
 }
 
@@ -950,19 +984,19 @@ mod tests {
         ]);
         let b = ring(&[(0., 1000.), (9000., 1000.), (9000., 5000.)]);
         let mut both = [vec![a.clone()], vec![b.clone()]];
-        share_near_vertices(&mut both).unwrap();
+        share_near_vertices(&mut both, [true; 2]).unwrap();
         assert_eq!(both[0][0], a);
         let through = [b[0], a[3], b[1], b[2]];
         assert_eq!(both[1], [through.to_vec()]);
         // The path does not depend on the direction.
         let reversed: Vec<_> = b.iter().rev().copied().collect();
         let mut both = [vec![a.clone()], vec![reversed]];
-        share_near_vertices(&mut both).unwrap();
+        share_near_vertices(&mut both, [true; 2]).unwrap();
         assert_eq!(both[1], [through.iter().rev().copied().collect::<Vec<_>>()]);
         // An operand on its own keeps parts of any thickness.
         let thin = ring(&[(0., 0.), (9000., 0.), (4000., 1.)]);
         let mut apart = [vec![thin.clone()], vec![b]];
-        share_near_vertices(&mut apart).unwrap();
+        share_near_vertices(&mut apart, [true; 2]).unwrap();
         assert_eq!(apart[0][0], thin);
     }
 
@@ -974,7 +1008,10 @@ mod tests {
             let strokes = (0..n).map(|i| (f64::from(i % 2) * 1e9 + f64::from(i), 0.));
             let along = (0..n).map(|i| (1e6 + f64::from(i) * 1e3, f64::from(i % 2)));
             let rings = |path: Vec<(f64, f64)>| vec![path.into_iter().map(Coord::from).collect()];
-            share_near_vertices(&mut [rings(strokes.collect()), rings(along.collect())])
+            share_near_vertices(
+                &mut [rings(strokes.collect()), rings(along.collect())],
+                [true; 2],
+            )
         };
         assert!(shared(50).is_ok());
         assert!(shared(600).is_err());
@@ -984,7 +1021,7 @@ mod tests {
             let along = (1..=n).map(|i| (f64::from(i) * 1e5, f64::from(i % 2)));
             let a = there_and_back.chain([(5e8, -1e9)]).map(Coord::from);
             let b = along.chain([(5e8, 1e9)]).map(Coord::from);
-            share_near_vertices(&mut [vec![a.collect()], vec![b.collect()]])
+            share_near_vertices(&mut [vec![a.collect()], vec![b.collect()]], [true; 2])
         };
         assert!(repeated(50).is_ok());
         assert!(repeated(1_000).is_err());

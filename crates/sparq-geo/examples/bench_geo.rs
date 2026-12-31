@@ -51,7 +51,8 @@
 //! The generic SPARQL runner for the Geographica real-world family
 //! (`bench/geo/queries-geographica/`, driven by `scripts/bench/geo-same-box.sh`
 //! under `GEO_GEOGRAPHICA=1`): load the corpus, run the pinned query file
-//! through `sparq_engine::query_with_functions` with the full `geof:` registry,
+//! through `sparq_engine::query_with_functions` with the full `geof:` registry (and the
+//! spatial aggregates with the `geof_aggregates` feature, which `q28` and `q29` need),
 //! and emit the same `name\tcount\tus` line (name = the query-file stem;
 //! `count` = the COUNT scalar of a COUNT-wrapped query, else the row count —
 //! the identical comparable-size convention as
@@ -124,6 +125,10 @@ fn layers(graph: &Graph) -> std::sync::Arc<sparq_geo::GeoIndexProvider> {
     let predicates = [
         oxrdf::NamedNode::new_unchecked("http://www.geonames.org/ontology#asWKT"),
         oxrdf::NamedNode::new_unchecked("http://linkedgeodata.org/ontology/asWKT"),
+        oxrdf::NamedNode::new_unchecked("http://geo.linkedopendata.gr/gag/ontology/asWKT"),
+        oxrdf::NamedNode::new_unchecked("http://geo.linkedopendata.gr/corine/ontology#asWKT"),
+        oxrdf::NamedNode::new_unchecked("http://dbpedia.org/property/asWKT"),
+        oxrdf::NamedNode::new_unchecked("http://teleios.di.uoa.gr/ontologies/noaOntology.owl#asWKT"),
     ];
     std::sync::Arc::new(sparq_geo::GeoIndexProvider::new(
         GeoIndex::build_with_predicates(graph, &predicates),
@@ -249,7 +254,7 @@ fn query_mode(args: &[String]) {
     for _ in 0..iters {
         let t = Instant::now();
         let r = sparq_engine::with_spatial_index(index.clone(), || {
-            sparq_engine::query_with_functions(&graph, &sparql, &reg)
+            run_query(&graph, &sparql, &reg)
         })
         .unwrap_or_else(|e| panic!("query {query_path}: {e}"));
         us = us.min(t.elapsed().as_secs_f64() * 1e6);
@@ -265,6 +270,22 @@ fn query_mode(args: &[String]) {
         .and_then(|s| s.to_str())
         .unwrap_or("query");
     emit(stem, count.expect("iters >= 1"), us);
+}
+
+/// Runs a query with the `geof:` functions, and with the spatial aggregates if they are built in.
+#[cfg(feature = "engine")]
+fn run_query(
+    graph: &Graph,
+    sparql: &str,
+    functions: &sparq_engine::FunctionRegistry,
+) -> Result<sparq_engine::QueryResult, String> {
+    #[cfg(feature = "geof_aggregates")]
+    return sparq_engine::with_functions(functions, || {
+        let aggregates = sparq_geo::geof_aggregate_registry();
+        sparq_engine::query_with_aggregates(graph, sparql, &aggregates)
+    });
+    #[cfg(not(feature = "geof_aggregates"))]
+    sparq_engine::query_with_functions(graph, sparql, functions)
 }
 
 /// The comparable result-set size of a query result: a single-row single-var

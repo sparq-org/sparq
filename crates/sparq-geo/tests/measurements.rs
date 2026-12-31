@@ -49,6 +49,32 @@ fn line_length_matches_haversine_oracle() {
 }
 
 #[test]
+fn measurements_of_a_collection_are_sums_over_its_parts() {
+    let of = |g: &str| {
+        let g = parse_wkt_literal(g).unwrap();
+        [
+            geof::metric_area,
+            geof::metric_length,
+            geof::metric_perimeter,
+        ]
+        .map(|f| f(&g).ok())
+    };
+    let [area, length, perimeter] = of("POLYGON((0 0,1 0,1 1,0 1,0 0))");
+    let [_, side, _] = of("LINESTRING(0 0,0 1)");
+    let near = |a: Option<f64>, b: f64| relative_error(a.unwrap(), b) < 1e-12;
+    let [a, l, p] = of(
+        "GEOMETRYCOLLECTION(POINT(1 1),GEOMETRYCOLLECTION(LINESTRING(0 0,0 1)),\
+         POLYGON((0 0,1 0,1 1,0 1,0 0)))",
+    );
+    assert_eq!(a, area);
+    assert!(near(l, length.unwrap() + side.unwrap()), "{l:?}");
+    assert!(near(p, perimeter.unwrap() + side.unwrap()), "{p:?}");
+    let [a, l, _] = of("GEOMETRYCOLLECTION(POINT(1 1),LINESTRING(0 0,0 1))");
+    assert_eq!((a, l), (None, side));
+    assert_eq!(of("GEOMETRYCOLLECTION(POINT(1 1))"), [None; 3]);
+}
+
+#[test]
 fn square_centroid_and_perimeter_are_orientation_invariant() {
     let counter_clockwise = parse_wkt_literal("POLYGON((0 0, 1 0, 1 1, 0 1, 0 0))").unwrap();
     // Same ring, reversed and cyclically shifted.
