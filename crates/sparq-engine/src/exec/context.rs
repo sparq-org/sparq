@@ -348,7 +348,8 @@ pub(super) fn eval(
 ) -> Result<Bindings, String> {
     use GraphPattern as G;
     if !uses_capture(local, p) {
-        return without(local, |local| eval_graph_pattern_inner(graph, local, p, false));
+        let b = without(local, |local| eval_graph_pattern_inner(graph, local, p, false))?;
+        return Ok(restrict(graph, local, b));
     }
     let b = match p {
         G::Bgp { patterns } => bgp(graph, local, patterns)?,
@@ -383,8 +384,9 @@ fn path(
     Ok(b)
 }
 
-/// Drop rows that contradict a capture. Captures of an EXISTS around the LATERAL lose their
-/// column, if they do outside of it.
+/// Drop rows that contradict a capture. One of an EXISTS around the LATERAL can be left to
+/// compare in a part that uses no other, and the first rows of that part need not agree with it.
+/// Such captures lose their column, if they do outside of the LATERAL.
 #[inline(never)]
 fn restrict(graph: &Graph, local: &LocalVocab, mut b: Bindings) -> Bindings {
     let checks: Vec<_> = b
@@ -531,12 +533,13 @@ pub(super) fn operand(
 ) -> Result<Bindings, String> {
     #[cfg(not(target_arch = "wasm32"))]
     if !uses_capture(local, p) {
-        return without(local, |local| {
+        let b = without(local, |local| {
             if local.substitute_exists_domains {
                 return eval_graph_pattern(graph, local, p);
             }
             restrict::eval_restricted(graph, local, p, _other, None)
-        });
+        })?;
+        return Ok(restrict(graph, local, b));
     }
     eval_graph_pattern(graph, local, p)
 }
