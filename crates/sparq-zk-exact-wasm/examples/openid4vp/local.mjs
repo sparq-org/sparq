@@ -18,6 +18,30 @@ const clock = {
   },
 };
 
+// One synthetic issuer and four registry members retain the same wallet
+// floor as the cross fixtures. Only the first two enter this presentation.
+function pair(api, base) {
+  const documents = [5, 7, 11, 13].map(amount => {
+    const root = `<urn:licence:${amount}>`;
+    const driver = `<urn:driver:${amount}>`;
+    return `${root} <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <https://www.w3.org/2018/credentials#VerifiableCredential> .
+${root} <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <https://licensing.example/vocab#DrivingLicence> .
+${root} <https://www.w3.org/2018/credentials#issuer> <urn:authority:pair> .
+${root} <https://www.w3.org/2018/credentials#credentialSubject> ${driver} .
+${driver} <urn:payments:amount> "${amount}"^^<http://www.w3.org/2001/XMLSchema#integer> .
+`;
+  });
+  const { issuers, credentials } = JSON.parse(
+    api.issueCredentials('LICENCE3', 'urn:key:pair', randomBytes(32), documents));
+  return {
+    issuers, credentials: credentials.slice(0, 2),
+    template: {
+      ...base, issuers: JSON.parse(issuers), minCredentials: 2, maxCredentials: 2,
+      query: 'SELECT ?amount WHERE { ?driver <urn:payments:amount> ?amount }', maxResults: 2,
+    },
+  };
+}
+
 function present(api, input, fields, uri, consent) {
   const carrier = readRequest(fields, domain, uri);
   const qr = JSON.parse(carrier);
@@ -25,16 +49,17 @@ function present(api, input, fields, uri, consent) {
   const wallet = new api.Wallet();
   try {
     if (JSON.parse(holder.explain()).firstFailure !== null) throw Error('request does not fit');
-    const index = wallet.importCredential(input.credential, input.registration);
+    const indices = (input.credentials ?? [input]).map(({ credential, registration }) =>
+      wallet.importCredential(credential, registration));
     if (input.seed) wallet.addHolderSecret(new Uint8Array(input.seed));
     if (input.status) {
       const { url, purposes, list, bits } = input.status;
       wallet.addStatusSnapshot(url, purposes, new Uint8Array(list), bits);
     }
-    const at = now() + 20;
-    const bytes = holder.present(domain, wallet, new Uint32Array([index]), 4, at, clock,
+    const at = now() + (input.template.maxCredentials === 2 ? 40 : 20);
+    const bytes = holder.present(domain, wallet, new Uint32Array(indices), 4, at, clock,
       answer => consent({
-        query: qr.query, issuers: qr.trustedIssuers,
+        query: qr.query, issuers: qr.trustedIssuers, credentialCount: indices.length,
         holderBinding: Object.hasOwn(qr, 'holderBinding'), ...JSON.parse(answer),
       }));
     return directPost(bytes, fields.get('state'));
@@ -61,9 +86,9 @@ async function form(req, limit) {
 export async function exchange(dir, consent, flow = 'ask') {
   const module = pathToFileURL(resolve(dir, 'pkg/sparq_zk_exact_wasm.js'));
   const { default: api } = await import(module.href);
-  if (!['ask', 'bound-select'].includes(flow)) throw Error('expected ask or bound-select');
+  if (!['ask', 'bound-select', 'pair-select'].includes(flow)) throw Error('expected ask, bound-select or pair-select');
   const cases = JSON.parse(await readFile(join(dir, 'cases.json'), 'utf8'));
-  const input = cases[flow === 'ask' ? 0 : 1];
+  const input = flow === 'pair-select' ? pair(api, cases[0].template) : cases[flow === 'ask' ? 0 : 1];
   const template = { ...input.template, domain, from: now() - 1, until: now() + 600 };
   if (flow === 'bound-select') {
     const { url, purposes, list, bits } = input.status;
@@ -132,9 +157,10 @@ export async function exchange(dir, consent, flow = 'ask') {
 
 if (import.meta.main) {
   const flow = process.argv[3] ?? 'ask';
-  console.dir(await exchange(process.argv[2], ({ query, issuers, answer, select, holderBinding }) => {
-    console.dir({ query, issuers: issuers.map(entry => entry.issuer), holderBinding,
+  console.dir(await exchange(process.argv[2], ({ query, issuers, answer, select, holderBinding, credentialCount }) => {
+    console.dir({ query, issuers: issuers.map(entry => entry.issuer), holderBinding, credentialCount,
       result: select ?? answer }, { depth: null });
+    if (flow === 'pair-select') return credentialCount === 2 && Boolean(select);
     return flow === 'ask' ? answer === true : holderBinding && Boolean(select);
   }, flow), { depth: null });
 }
