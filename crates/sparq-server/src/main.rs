@@ -598,8 +598,8 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
             "--solid-authz" => config.solid_authz = true,
             // (sq-kqofk, gh-906): OPT-IN durable CDC change-stream at DIR. Records each
             // published group-commit generation on the writer thread to the segmented, fsync'd log
-            // and serves the Neptune-GetRecords-shaped GET /streams endpoint. Resumes gaplessly
-            // when DIR already holds segments. Off by default (env SPARQ_CHANGE_STREAM=DIR).
+            // and serves the Neptune-GetRecords-shaped GET /streams endpoint. A log that DIR
+            // already holds goes on, after a gap record. Off by default (env SPARQ_CHANGE_STREAM=DIR).
             #[cfg(feature = "change-stream")]
             "--change-stream" => {
                 let dir = args.next().ok_or("--change-stream requires a directory path")?;
@@ -779,8 +779,9 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                      Neptune-GetRecords-shaped poll endpoint GET /streams over it \
                      (?iteratorType=TRIM_HORIZON|AT_SEQUENCE_NUMBER|AFTER_SEQUENCE_NUMBER|LATEST, \
                      ?at=N / ?after=N, ?limit=N) returning the records + a nextSequenceNumber \
-                     continuation token. Resumes the same stream gaplessly across a restart. Off by \
-                     default; reading is gated by the read auth.\n  \
+                     continuation token. A restart continues the log after a gap record \
+                     (\"op\": \"REBASE\"): read the whole data again from there. Off by default; \
+                     reading is gated by the read auth.\n  \
                      HTTP/2 (the `http2` build feature): the TCP listener accepts h1 and h2c. \
                      Supply both --tls-cert and --tls-key PEM files to enable TLS with ALPN \
                      h2/http/1.1; omitting both keeps cleartext compatibility. WebSocket \

@@ -156,10 +156,11 @@
 # sparq-engine's `serialize-rdf` N-Quads diff + the backup family's FNV-1a digest + the already-
 # present axum/serde_json), so the full async server compiles under it. Verified locally: `cargo
 # test -p sparq-server --features change-stream` runs both suites; `clippy --all-targets -D
-# warnings` is clean in the default, change-stream, and all-features states.
+# warnings` is clean in the default, change-stream, and all-features states. `backup` is on for the
+# test that a restore leaves a gap record in the log.
 - name: "sparq-server (change-stream — GET /streams CDC poll endpoint)"
   crate: "sparq-server"
-  features: "change-stream"
+  features: "change-stream,backup"
   test: true
 
 # sq-snopa.6 (issue #992 FR-4): the OPT-IN Solid WAC/ACP HTTP authorization surface

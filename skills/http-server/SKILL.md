@@ -1033,15 +1033,22 @@ that runs the resync on the LIVE log (serialized with the hook — no stop/re-op
 `rebase_to_new_lineage` is the post-restore variant for a REPLACED lineage whose generation
 numbering restarted (gh-2436).
 
-**`POST /admin/change-stream/rebase` — operator resync of the running server's tracked log
-(`sparq-server` feature `change-stream`; gh-2436).** WRITE/admin-gated, POST-only, same
-double-opt-in `404` as `/streams`. Empty body = re-baseline to the writer's CURRENT generation
-(the dropped-record resync); JSON fields `generation` (explicit target) and `newLineage: true`
-(AFTER `/admin/restore` — the restored ring restarts at generation 0, so the same-lineage
-forward-only check would reject it forever). `200` returns the gap record (`seq`/`generation`/
-`rebase` + `nextSequenceNumber`); a non-forward same-lineage target is a `409`; an unknown body
-field is a fail-closed `400`. `GET /streams` renders the gap as ONE explicit `"op": "REBASE"`
-marker entry (no `data`) — never silently flattened away.
+**Gaps in the server's change log (`sparq-server` feature `change-stream`).** An entry with
+`"op": "REBASE"` and no `data` says that the log misses something before it. Read the whole data
+again there, for example from `POST /admin/backup`, then go on with the entries after it. The
+server writes one
+
+- when it starts, unless the log is new and the store is empty: generations count from 0 again in
+  every run, and the last commit before a crash can be in the store but not in the log;
+- after `POST /admin/restore`;
+- with the next commit after a record that could not be written.
+
+**`POST /admin/change-stream/rebase` — a gap record of your own (`sparq-server` feature
+`change-stream`; gh-2436).** Tells every consumer to read the whole data again. WRITE/admin-gated,
+POST-only, same double-opt-in `404` as `/streams`. Empty body = at the writer's CURRENT generation;
+JSON fields `generation` (another target) and `newLineage: true` (accept a target that the log has
+reached or passed already, otherwise a `409`). `200` returns the gap record (`seq`/`generation`/
+`rebase` + `nextSequenceNumber`); an unknown body field is a fail-closed `400`.
 
 **`GET /streams` — CDC poll endpoint (`sparq-server` feature `change-stream`, default OFF;
 `sq-2999l`, gh-906).** The HTTP poll surface over that durable log, in the Amazon-Neptune-Streams
