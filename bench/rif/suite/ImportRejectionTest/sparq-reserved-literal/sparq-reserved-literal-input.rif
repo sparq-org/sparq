@@ -1,0 +1,15 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- sparq-AUTHORED case (NOT a W3C file). A graph that is imported may not
+     have a literal of type rif:iri. -->
+<Document xmlns="http://www.w3.org/2007/rif#">
+  <directive>
+    <Import>
+      <location>http://example.org/graph</location>
+      <profile>http://www.w3.org/ns/entailment/RDF</profile>
+    </Import>
+  </directive>
+  <payload>
+    <Group>
+    </Group>
+  </payload>
+</Document>

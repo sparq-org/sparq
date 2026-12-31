@@ -1,0 +1,6 @@
+@prefix : <http://example.org/> .
+@prefix rdfs: <http://www.w3.org/2000/01/rdf-schema#> .
+
+:Philosopher rdfs:subClassOf :Person .
+:teaches rdfs:domain :Philosopher .
+:socrates :teaches [ :name "Plato" ] .

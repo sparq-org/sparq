@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- sparq-AUTHORED case (NOT a W3C file). Valid on its own. -->
+<Document xmlns="http://www.w3.org/2007/rif#">
+  <payload>
+    <Group>
+      <sentence>
+        <Atom><op><Const type="http://www.w3.org/2007/rif#iri">http://example.org/mortal</Const></op><args ordered="yes"><Const type="http://www.w3.org/2007/rif#iri">http://example.org/socrates</Const></args></Atom>
+      </sentence>
+    </Group>
+  </payload>
+</Document>

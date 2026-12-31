@@ -82,8 +82,8 @@ let g = Graph::from_parts(dict, triples);
   deliberate, non-normative extension; plain `Profile::OwlRl` closures are unchanged.
 - **Proof trees** (`explain` feature) — `why(triple)` returns which rule fired from which
   premises, recursively down to asserted facts (a flat, ZK-witness-friendly shape). **Rule costs** (`profile` feature) — `materialize_profiled` reports the time, conclusions and new facts of each RDFS / OWL-RL rule.
-- **RIF/XML importer** (opt-in `rif-xml`) — read the W3C XML syntax of RIF-Core documents and
-  conditions. What is outside it, such as `Import` directives, elements of other dialects,
+- **RIF/XML importer** (opt-in `rif-xml`) — read the W3C XML syntax of RIF-Core, with the rules and
+  RDF graphs that a document imports. What is outside it, such as elements of other dialects,
   unknown builtins and undeclared variables, is refused with a named error. See `rif_xml`.
 - **Shared join kernels** (opt-in `substrate-join`) — the RDFS predicate join (rdfs2/3/7)
   and the rdfs9 type join drive the *same* `sparq-substrate::join` hash-join body the SPARQL

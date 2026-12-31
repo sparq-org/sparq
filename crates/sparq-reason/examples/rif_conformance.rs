@@ -40,7 +40,7 @@ fn main() {
 }
 
 mod runner {
-    use sparq_reason::rif::{Document, RifError};
+    use sparq_reason::rif::{Combination, GraphError, RifError};
     use sparq_reason::rif_xml::{self, ImportError};
     use std::collections::BTreeMap;
     use std::path::{Path, PathBuf};
@@ -99,9 +99,11 @@ mod runner {
     /// `rif-wg-core` lane's `skip_bucket` — the denominator's honesty).
     fn skip_bucket(e: &ImportError) -> &'static str {
         match e {
-            ImportError::ImportDirective { .. } | ImportError::InconsistentImport { .. } => {
-                "skip:imports"
-            }
+            ImportError::ImportDirective { .. }
+            | ImportError::InconsistentImport { .. }
+            | ImportError::MalformedGraph { .. }
+            | ImportError::Graph { .. } => "skip:imports",
+            ImportError::UnsupportedProfile { .. } => "skip:profile",
             ImportError::NonCoreElement { .. } => "skip:non-core",
             ImportError::UnknownExternal { .. } => "skip:unsupported-builtin",
             ImportError::NamedArgUniterm { .. }
@@ -181,8 +183,33 @@ mod runner {
 
     // ----------------------------------------------------------- per-test drivers
 
-    fn import_or_skip(src: &str) -> Result<Document, &'static str> {
-        rif_xml::import(src.as_bytes()).map_err(|e| skip_bucket(&e))
+    /// The document at `location`, from the directory of the test that imports it: the file
+    /// with the last part of the location as its name, with or without the extension, or the
+    /// only `<id>-import<NNN>` file (mirrors the `rif-wg-core` lane).
+    fn imported(dir: &Path, location: &str) -> Option<Vec<u8>> {
+        let wanted = Path::new(location.rsplit(['/', '#']).next()?);
+        let files = std::fs::read_dir(dir).ok()?.flatten().map(|entry| entry.path());
+        let imports: Vec<PathBuf> = files
+            .filter(|file| {
+                let name = file.file_name().unwrap_or_default().to_string_lossy();
+                name.rsplit_once("-import").is_some_and(|(_, n)| n.starts_with(|c: char| c.is_ascii_digit()))
+            })
+            .collect();
+        let named = |f: &&PathBuf| f.file_name() == Some(wanted.as_os_str()) || f.file_stem() == Some(wanted.as_os_str());
+        let file = match imports.as_slice() {
+            [only] => only,
+            all => all.iter().find(named)?,
+        };
+        let text = std::fs::read_to_string(file).ok()?;
+        Some(resolve_internal_entities(&text).into_bytes())
+    }
+
+    fn import_from(dir: &Path, src: &str) -> Result<Combination, ImportError> {
+        rif_xml::import_with_closure(src.as_bytes(), |location| imported(dir, location))
+    }
+
+    fn import_or_skip(dir: &Path, src: &str) -> Result<Combination, &'static str> {
+        import_from(dir, src).map_err(|e| skip_bucket(&e))
     }
 
     /// (Positive|Negative)EntailmentTest. The NET vacuity rule lives here: a premise that
@@ -195,7 +222,7 @@ mod runner {
         else {
             return Outcome::Skip("skip:condition-shape");
         };
-        let premise = match import_or_skip(&premise) {
+        let premise = match import_or_skip(dir, &premise) {
             Ok(premise) => premise,
             Err(bucket) => return Outcome::Skip(bucket),
         };
@@ -219,7 +246,7 @@ mod runner {
             Some(s) => s,
             None => return Outcome::Skip("skip:condition-shape"),
         };
-        match import_or_skip(&src) {
+        match import_or_skip(dir, &src) {
             Ok(_) => Outcome::Pass,
             Err(bucket) => Outcome::Skip(bucket),
         }
@@ -227,19 +254,21 @@ mod runner {
 
     /// NegativeSyntaxTest / ImportRejectionTest: the input SHOULD be rejected. PASS
     /// only on a GENUINE detection of a modelled Core violation (or a genuine
-    /// `InconsistentImport`); an unsupported-construct / blanket-import rejection is
-    /// VACUOUS and stays a named SKIP — the syntax-polarity vacuity guard.
+    /// `InconsistentImport` or `ReservedDatatype`); a rejection of an unsupported construct
+    /// or of an import that was not found is VACUOUS and stays a named SKIP — the
+    /// syntax-polarity vacuity guard.
     fn run_negative_syntax(dir: &Path, id: &str) -> Outcome {
         let src = match read_rif(dir, &rif_name(id, "input")) {
             Some(s) => s,
             None => return Outcome::Skip("skip:condition-shape"),
         };
-        match rif_xml::import(src.as_bytes()) {
+        match import_from(dir, &src) {
             Ok(_) => Outcome::Fail(format!("{}: importer ACCEPTED a should-reject input", id)),
             Err(e) => {
                 let genuinely_modelled = match &e {
                     ImportError::ValidationFailed(re) => is_genuine_core_violation(re),
                     ImportError::InconsistentImport { .. }
+                    | ImportError::Graph { error: GraphError::ReservedDatatype { .. }, .. }
                     | ImportError::UndeclaredVariable { .. }
                     | ImportError::TwoContexts { .. } => true,
                     _ => false,

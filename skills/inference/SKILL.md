@@ -515,10 +515,18 @@ assert_eq!(doc.entails(&Condition { any: vec![vec![uncle]] })?, Some(true));
     elements outside RIF-Core, unknown `<External>` functions, arguments with names, and elements in another
     place than the schema allows. Malformed XML, elements in another namespace (#3360) and nesting deeper than
     256 levels (#3359) are `MalformedXml`.
-  - `import` refuses every `<Import>` directive (`ImportDirective`). `import_with_closure(xml, resolver)` asks
-    `resolver: impl Fn(&str) -> Option<Vec<u8>>` for the document at each location, which has to be RIF-Core
-    without imports of its own, and adds its rules with their local constants renamed apart. A profile other
-    than RIF-Core is an `InconsistentImport`.
+  - `import` refuses every `<Import>` directive (`ImportDirective`). `import_with_closure(xml, resolver)` follows
+    them, also those of imported documents, and returns a `rif::Combination`. It asks
+    `resolver: impl Fn(&str) -> Option<Vec<u8>>` for the document at each location and never fetches one itself.
+    An import without a `<profile>` is a RIF document. One with a profile is an RDF graph in Turtle, N-Triples or
+    RDF/XML: `Simple`, `RDF` and `RDFS` under `http://www.w3.org/ns/entailment/` (or the older
+    `http://www.w3.org/2007/rif-import-profile#`), and the strongest of a document holds for all its graphs.
+    Datatypes (`D`) and OWL are an `UnsupportedProfile`, other profiles an `InconsistentImport`.
+- **Rules with RDF graphs.** `rif::Combination::from(document)` and `add_graph(Regime::Rdfs, &dict, &triples)` join
+  rules with graphs as [RIF RDF and OWL Compatibility](https://www.w3.org/TR/rif-rdf-owl/) says; `entails` and
+  `closure` are those of `Document`. A triple is a frame, `rdf:type` is `#`, `c ## d` gives `c rdfs:subClassOf d`
+  but not the reverse, and an RDF list is a RIF list. `entails` also gives `None` where the answer depends on
+  things that nothing names, for example a question that every `rdfs:Resource` answers.
 
 ## Stratified Datalog rules (opt-in `datalog` feature, `sparq_reason::datalog`)
 

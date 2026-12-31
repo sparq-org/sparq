@@ -1,7 +1,7 @@
 //! RIF-Core documents in XML: every form of the dialect, and what is refused.
 #![cfg(feature = "rif-xml")]
 
-use sparq_reason::rif::{Atom, Builtin, Document, RifError, Rule, Term};
+use sparq_reason::rif::{Atom, Builtin, Combination, Document, GraphError, Regime, RifError, Rule, Term};
 use sparq_reason::rif_xml::{import, import_condition, import_with_closure, ImportError};
 
 /// `iri:x` for a constant, `?x` for a variable; anything else is XML already.
@@ -462,7 +462,8 @@ fn imported_rules_come_along_with_their_own_local_constants() {
     ];
     for directive in &written {
         let doc = import_with_closure(document(directive, &[&fact]).as_bytes(), load).unwrap();
-        let [one, other] = doc.rules.as_slice() else { panic!("{doc:?}") };
+        assert_eq!(doc.regime(), None);
+        let [one, other] = doc.rules().rules.as_slice() else { panic!("{doc:?}") };
         assert_eq!(*one, Rule::fact(relation("p", &[Term::local("x")])));
         assert_eq!(*other, Rule::fact(relation("p", &[Term::local("x~1")])));
     }
@@ -470,12 +471,125 @@ fn imported_rules_come_along_with_their_own_local_constants() {
     let two = document(&[import_of("http://ex/1", ""), import_of("http://ex/2", "")].concat(), &[&fact]);
     let doc = import_with_closure(two.as_bytes(), load).unwrap();
     let names: Vec<Rule> = ["x", "x~1", "x~2"].iter().map(|n| Rule::fact(relation("p", &[Term::local(*n)]))).collect();
-    assert_eq!(doc, Document { rules: names });
+    assert_eq!(*doc.rules(), Document { rules: names });
 
     let missing = document(&import_of("http://other/1", ""), &[]);
-    for refused in [import_with_closure(missing.as_bytes(), load), import(missing.as_bytes())] {
+    let read = import_with_closure(missing.as_bytes(), load);
+    for refused in [read.map(|read| read.rules().clone()), import(missing.as_bytes())] {
         assert!(matches!(refused, Err(ImportError::ImportDirective { location }) if location == "http://other/1"));
     }
     let bld = document(&import_of("http://ex/1", "<profile>http://www.w3.org/2007/rif#BLD</profile>"), &[]);
     assert!(matches!(import_with_closure(bld.as_bytes(), load), Err(ImportError::InconsistentImport { .. })));
+}
+
+/// Each document comes once, also where two import each other.
+#[test]
+fn imports_of_imports() {
+    let of = |names: &[&str], fact: &str| {
+        let directives: String = names.iter().map(|n| import_of(&format!("http://ex/{n}"), "")).collect();
+        document(&directives, &[&atom(fact, &[])])
+    };
+    let load = |at: &str| {
+        let text = match at {
+            "http://ex/a" => of(&["b", "c"], "iri:a"),
+            "http://ex/b" => of(&["c", "a"], "iri:b"),
+            "http://ex/c" => of(&[], "iri:c"),
+            _ => return None,
+        };
+        Some(text.into_bytes())
+    };
+    let read = import_with_closure(of(&["a"], "iri:start").as_bytes(), load).unwrap();
+    let facts = ["start", "a", "b", "c"].map(|n| Rule::fact(relation(n, &[])));
+    assert_eq!(read.rules().rules, facts);
+    // A predicate of one document is an individual in another.
+    let load_p = |_: &str| Some(of(&[], "iri:start").into_bytes());
+    let start = document(&import_of("http://ex/p", ""), &[&atom("iri:q", &["iri:start"])]);
+    let mixed = import_with_closure(start.as_bytes(), load_p);
+    assert!(matches!(mixed, Err(ImportError::TwoContexts { constant }) if constant == iri("start")));
+    let missing = import_with_closure(of(&["b", "d"], "iri:start").as_bytes(), load);
+    assert!(matches!(missing, Err(ImportError::ImportDirective { location }) if location == "http://ex/d"));
+}
+
+const NOW: &str = "http://www.w3.org/ns/entailment/";
+const DRAFT: &str = "http://www.w3.org/2007/rif-import-profile#";
+
+/// Imports of the graphs at `http://ex/dir/0`, `http://ex/dir/1` … with these profiles.
+fn graphs(profiles: &[&str], graph: &str) -> Result<Combination, ImportError> {
+    let directive = |(i, p): (usize, &&str)| import_of(&format!("http://ex/dir/{i}"), &format!("<profile>{p}</profile>"));
+    let directives: String = profiles.iter().enumerate().map(directive).collect();
+    import_with_closure(document(&directives, &[]).as_bytes(), |at| at.starts_with("http://ex/dir/").then(|| graph.into()))
+}
+
+#[test]
+fn graphs_in_every_syntax() {
+    let turtle = "@prefix : <http://ex/> . <> :p <b> . :a :q _:b . _:b :n 1 .";
+    let xml = "<rdf:RDF xmlns:rdf=\"http://www.w3.org/1999/02/22-rdf-syntax-ns#\" xmlns:x=\"http://ex/\">
+        <rdf:Description rdf:about=\"\"><x:p rdf:resource=\"b\"/></rdf:Description>
+        <rdf:Description rdf:about=\"http://ex/a\"><x:q rdf:parseType=\"Resource\">
+          <x:n rdf:datatype=\"http://www.w3.org/2001/XMLSchema#integer\">1</x:n>
+        </x:q></rdf:Description></rdf:RDF>";
+    let lines = "<http://ex/dir/0> <http://ex/p> <http://ex/dir/b> .
+        <http://ex/a> <http://ex/q> _:x . _:x <http://ex/n> \"1\"^^<http://www.w3.org/2001/XMLSchema#integer> .";
+    let frame = |o: &str, p: &str, v: &str| {
+        let slot = format!("<slot>{}{v}</slot>", t(p));
+        format!("<Frame><object>{o}</object>{slot}</Frame>")
+    };
+    let both = all("And", &[&frame(&t("iri:a"), "iri:q", &t("?x")), &frame(&t("?x"), "iri:n", &int(1))]);
+    let links = frame(&t("iri:dir/0"), "iri:p", &t("iri:dir/b"));
+    for start in ["", "\u{feff}", "  \n", "<?xml version=\"1.0\"?>\n", "<!-- made by hand -->"] {
+        for graph in [turtle, xml, lines] {
+            if start.starts_with('<') && graph != xml {
+                continue;
+            }
+            let read = graphs(&[&format!("{NOW}Simple")], &format!("{start}{graph}")).unwrap();
+            for question in [&links, &quantified("Exists", &["x"], &both)] {
+                let question = question.replacen('>', " xmlns=\"http://www.w3.org/2007/rif#\">", 1);
+                let question = import_condition(question.as_bytes()).unwrap();
+                assert_eq!(read.entails(&question), Ok(Some(true)), "{start}{graph}");
+            }
+        }
+    }
+    for broken in ["<http://ex/a> <http://ex/p> .", "<rdf:RDF xmlns:rdf=\"http://www.w3.org/1999/02/22-rdf-syntax-ns#\"></rdf:Rdf>"] {
+        let refused = graphs(&[&format!("{NOW}Simple")], broken);
+        assert!(matches!(&refused, Err(ImportError::MalformedGraph { location, .. }) if location == "http://ex/dir/0"), "{refused:?}");
+    }
+    let reserved = graphs(&[&format!("{NOW}Simple")], "<a> <b> \"c\"^^<http://www.w3.org/2007/rif#iri> .");
+    assert!(matches!(reserved, Err(ImportError::Graph { error: GraphError::ReservedDatatype { .. }, .. })));
+}
+
+#[test]
+fn the_strongest_profile_counts() {
+    use Regime::{Rdf, Rdfs, Simple};
+    for ns in [NOW, DRAFT] {
+        let regime = |names: &[&str]| {
+            let profiles: Vec<String> = names.iter().map(|n| format!("{ns}{n}")).collect();
+            graphs(&profiles.iter().map(String::as_str).collect::<Vec<_>>(), "<a> <b> <c> .").map(|read| read.regime())
+        };
+        let (direct, full) = if ns == NOW { ("OWL-Direct", "OWL-RDF-Based") } else { ("OWL-DL", "OWL-Full") };
+        for (names, want) in [
+            (&["Simple"][..], Simple),
+            (&["Generic"], Simple),
+            (&["RDF"], Rdf),
+            (&["RDFS"], Rdfs),
+            (&["RDF", "Simple"], Rdf),
+            (&["Simple", "RDFS", "RDF"], Rdfs),
+            (&["Generic", "RDF"], Rdf),
+        ] {
+            assert_eq!(regime(names).unwrap(), Some(want), "{names:?}");
+        }
+        for names in [&["D"][..], &[direct], &[full], &["RDFS", "D"], &["Generic", direct], &["Simple", full], &["Simple", direct, full]] {
+            let at = format!("http://ex/dir/{}", names.len() - 1);
+            assert!(matches!(regime(names), Err(ImportError::UnsupportedProfile { location }) if location == at), "{names:?}");
+        }
+        for names in [["Simple", direct], [direct, "RDF"], ["RDFS", direct], [direct, "D"], ["Other", "Simple"]] {
+            assert!(matches!(regime(&names), Err(ImportError::InconsistentImport { .. })), "{names:?}");
+        }
+    }
+    // A graph that two documents import is there once.
+    let twice = [import_of("http://ex/g", &format!("<profile>{NOW}Simple</profile>")), import_of("http://ex/g", &format!("<profile>{NOW}RDF</profile>"))];
+    let read = import_with_closure(document(&twice.concat(), &[]).as_bytes(), |_| Some("[] <http://ex/p> 1 .".into())).unwrap();
+    let ones = read.document().rules.iter().filter(|r| format!("{r:?}").contains("http://ex/p")).count();
+    assert_eq!((read.regime(), ones), (Some(Rdf), 1));
+    let missing = import_with_closure(document(&twice[0], &[]).as_bytes(), |_| None);
+    assert!(matches!(missing, Err(ImportError::ImportDirective { .. })));
 }

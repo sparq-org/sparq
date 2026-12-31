@@ -28,7 +28,8 @@ build carries zero RIF code).
   verdict EXACTLY against the pinned [`expected.tsv`](./expected.tsv) — pinned
   SKIPs included (they pin the vacuity guards). **The vendored cases are
   sparq-AUTHORED**, in the W3C archive's directory taxonomy
-  (`<TestType>/<id>/<id>-{premise,conclusion,nonconclusion,input}.rif`): the real
+  (`<TestType>/<id>/<id>-{premise,conclusion,nonconclusion,input}.rif`, and
+  `<id>-import<NNN>.*` for what a case imports): the real
   W3C RIF files carry no redistribution license — even a subset is a prohibited
   derivative (license gate in `scripts/fetch-inference-suites.sh`).
 - **Full mode** walks the fetched archive under `tests/w3c/rif-core/`

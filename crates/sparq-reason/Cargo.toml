@@ -63,10 +63,10 @@ rif-core = ["rif-builtins", "sparq-substrate/rows", "sparq-substrate/join"]
 # presentation syntax into `rif::Document` with Or-split / Exists-flatten desugaring
 # and a fail-closed taxonomy (ImportDirective / NonCoreElement / UnknownExternal /
 # NamedArgUniterm / UnrecognizedElement / MalformedXml / ValidationFailed variants).
-# Wires `rif-core` (the AST + validator the importer targets) and `quick-xml` for XML
-# parsing. NON-DEFAULT — when off the `rif_xml` module is cfg'd out entirely; the lean
+# Wires `rif-core` (the AST + validator the importer targets), `quick-xml` for XML
+# parsing, and `sparq-core/rdfxml` for the RDF graphs that a document imports. NON-DEFAULT — when off the `rif_xml` module is cfg'd out entirely; the lean
 # default / wasm build carries zero RIF/XML code. Unblocks sq-pbz04.5.5 (W3C RIF test-suite arm).
-rif-xml = ["rif-core", "dep:quick-xml"]
+rif-xml = ["rif-core", "dep:quick-xml", "sparq-core/rdfxml"]
 # sq-yk6or (epic sq-pbz04, THE SUBSTRATE PAYOFF) — OPT-IN: drive the SHARED
 # `sparq-substrate::join` hash-join kernels (the same `JoinKeys` + `build_table` + `probe_emit`
 # + generic `Budget` the SPARQL engine drives) for the RDFS single-pass predicate join

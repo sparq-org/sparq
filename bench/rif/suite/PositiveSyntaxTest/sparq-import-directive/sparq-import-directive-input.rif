@@ -1,8 +1,7 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <!-- [FABLE-5] sq-hmd7l.24 — sparq-AUTHORED vendored case (NOT a W3C file). A valid
-     document carrying an <Import> directive. The importer fail-closes on remote
-     imports, so the PINNED verdict is skip:imports — a completeness gap surfaced
-     honestly in the taxonomy, never laundered into a pass or a fail. -->
+     document whose import is not in its directory. The importer never fetches one, so
+     the PINNED verdict is skip:imports, neither a pass nor a fail. -->
 <Document xmlns="http://www.w3.org/2007/rif#">
   <directive>
     <Import>

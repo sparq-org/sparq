@@ -47,11 +47,15 @@
 //! elements where one is allowed, and a variable that nothing declares are all errors. So is
 //! a constant that names a predicate and is an individual as well.
 
-use crate::rif::{relation_iri, Atom, Builtin, Condition, Document, RifError, Rule, Term};
+use crate::rif::{
+    relation_iri, Atom, Builtin, Combination, Condition, Document, GraphError, Regime, RifError, Rule, Term,
+};
 use quick_xml::events::Event;
 use quick_xml::name::ResolveResult;
 use quick_xml::reader::NsReader;
-use std::collections::{BTreeSet, HashSet};
+use sparq_core::dict::{Dict, Id};
+use sparq_core::Graph;
+use std::collections::{BTreeSet, HashSet, VecDeque};
 
 // ---------------------------------------------------------------------------
 // Error type
@@ -67,22 +71,38 @@ pub enum ImportError {
     /// Malformed or invalid XML that quick-xml could not parse, or structural
     /// violations (duplicate single-cardinality wrappers, missing required children).
     MalformedXml(String),
-    /// An `Import` directive was found — remote imports are not supported (fail-closed).
+    /// An `<Import>` of a document that nothing provides. [`import`] never does.
     ImportDirective {
         /// The location IRI of the import.
         location: String,
     },
-    /// sq-wbql1 — the imports-closure consistency check detected a
-    /// GENUINE incompatibility in an `<Import>` directive: the imported document's
-    /// `profile` designates a non-Core dialect, or the combined imports-closure fails
-    /// RIF-Core validation. This is a NON-VACUOUS rejection: it demonstrates detecting
-    /// the specific import invalidity (a profile mismatch or rule-set inconsistency)
-    /// rather than blanket-refusing any `<Import>`.
+    /// The profiles of the imports contradict the standard: one of them is not the profile of
+    /// an RDF graph, or none is stronger than all others.
     InconsistentImport {
         /// The location IRI of the offending import.
         location: String,
         /// A human-readable description of why the import is inconsistent.
         reason: String,
+    },
+    /// The graphs mean what their strongest profile says, and `sparq` has no rules for this
+    /// one: the datatypes of RDFS (`D`) and the semantics of OWL.
+    UnsupportedProfile {
+        /// The location of a graph with that profile.
+        location: String,
+    },
+    /// An imported RDF graph that cannot be read.
+    MalformedGraph {
+        /// Its location.
+        location: String,
+        /// What the parser says.
+        reason: String,
+    },
+    /// An imported RDF graph that cannot be combined with rules.
+    Graph {
+        /// Its location.
+        location: String,
+        /// Why.
+        error: GraphError,
     },
     /// A non-Core dialect element was found (e.g. RIF-BLD-only constructs, PRD actions).
     NonCoreElement {
@@ -129,11 +149,7 @@ impl std::fmt::Display for ImportError {
                 write!(f, "RIF/XML: malformed XML: {}", msg)
             }
             ImportError::ImportDirective { location } => {
-                write!(
-                    f,
-                    "RIF/XML: Import directives are not supported (fail-closed): {}",
-                    location
-                )
+                write!(f, "RIF/XML: the imported document <{}> is not available", location)
             }
             ImportError::InconsistentImport { location, reason } => {
                 write!(
@@ -141,6 +157,15 @@ impl std::fmt::Display for ImportError {
                     "RIF/XML: imports-closure inconsistency detected at <{}>: {}",
                     location, reason
                 )
+            }
+            ImportError::UnsupportedProfile { location } => {
+                write!(f, "RIF/XML: the profile of the import <{}> is not supported", location)
+            }
+            ImportError::MalformedGraph { location, reason } => {
+                write!(f, "RIF/XML: the RDF graph <{}> cannot be read: {}", location, reason)
+            }
+            ImportError::Graph { location, error } => {
+                write!(f, "RIF/XML: the RDF graph <{}> cannot be imported: {}", location, error)
             }
             ImportError::NonCoreElement { element, reason } => {
                 write!(
@@ -851,13 +876,58 @@ fn product(a: &[Vec<Atom>], b: &[Vec<Atom>]) -> Vec<Vec<Atom>> {
 // Documents
 // ---------------------------------------------------------------------------
 
-/// The profile of an imported RIF-Core document.
-const RIF_CORE_PROFILE_IRI: &str = "http://www.w3.org/2007/rif#Core";
+/// An `<Import>`.
+struct Import {
+    location: String,
+    /// What an imported graph means, or `None` for a RIF document.
+    profile: Option<Profile>,
+}
 
-/// Loads the document at a location.
-type Load<'a> = &'a dyn Fn(&str) -> Option<Vec<u8>>;
+/// What the RDF graphs of a document mean, in the order of the standard, except that
+/// `OwlDirect` is only below `OwlRdfBased`. `Generic` leaves the meaning open.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Profile {
+    Generic,
+    Simple,
+    Rdf,
+    Rdfs,
+    D,
+    OwlDirect,
+    OwlRdfBased,
+}
 
-fn interpret_document(root: &XmlNode, load: Option<Load<'_>>) -> Result<Document, ImportError> {
+impl Profile {
+    /// The profile with an IRI of today or one of those in the W3C test cases, which are from
+    /// an earlier draft.
+    fn from_iri(iri: &str) -> Option<Profile> {
+        let name = iri
+            .strip_prefix("http://www.w3.org/ns/entailment/")
+            .or_else(|| iri.strip_prefix("http://www.w3.org/2007/rif-import-profile#"))?;
+        Some(match name {
+            "Generic" => Profile::Generic,
+            "Simple" => Profile::Simple,
+            "RDF" => Profile::Rdf,
+            "RDFS" => Profile::Rdfs,
+            "D" => Profile::D,
+            "OWL-Direct" | "OWL-DL" => Profile::OwlDirect,
+            "OWL-RDF-Based" | "OWL-Full" => Profile::OwlRdfBased,
+            _ => return None,
+        })
+    }
+
+    /// The semantics that `sparq` has for the profile.
+    fn regime(self) -> Option<Regime> {
+        match self {
+            Profile::Generic | Profile::Simple => Some(Regime::Simple),
+            Profile::Rdf => Some(Regime::Rdf),
+            Profile::Rdfs => Some(Regime::Rdfs),
+            Profile::D | Profile::OwlDirect | Profile::OwlRdfBased => None,
+        }
+    }
+}
+
+/// The rules of one document and its imports.
+fn interpret_document(root: &XmlNode) -> Result<(Document, Vec<Import>), ImportError> {
     if root.tag != "Document" {
         return Err(unknown(&root.tag));
     }
@@ -869,21 +939,17 @@ fn interpret_document(root: &XmlNode, load: Option<Load<'_>>) -> Result<Document
             interpret_group(group, &mut doc)?;
         }
     }
-    let mut taken = doc.locals();
+    let mut imports = Vec::new();
     for directive in root.children_named("directive") {
         directive.only_roles(&["Import"])?;
         for import in &directive.children {
-            let mut imported = interpret_import(import, load)?;
-            // Two documents that use one name for a local constant mean two things.
-            imported.rename_locals(&mut taken);
-            doc.rules.append(&mut imported.rules);
+            imports.push(interpret_import(import)?);
         }
     }
-    Ok(doc)
+    Ok((doc, imports))
 }
 
-/// The rules of an imported document, which may have no imports of its own.
-fn interpret_import(node: &XmlNode, load: Option<Load<'_>>) -> Result<Document, ImportError> {
+fn interpret_import(node: &XmlNode) -> Result<Import, ImportError> {
     node.only_roles(&["location", "profile"])?;
     // The text itself, or a constant.
     let iri = |wrapper: &XmlNode| match wrapper.children.is_empty() {
@@ -891,16 +957,78 @@ fn interpret_import(node: &XmlNode, load: Option<Load<'_>>) -> Result<Document, 
         false => iri_in(wrapper),
     };
     let location = iri(node.required("location")?)?;
-    let profile = node.role("profile")?.map(iri).transpose()?;
-    if let Some(profile) = profile.filter(|p| !p.is_empty() && p != RIF_CORE_PROFILE_IRI) {
-        return Err(ImportError::InconsistentImport {
-            location,
-            reason: format!("the profile <{profile}> is not RIF-Core (<{RIF_CORE_PROFILE_IRI}>)"),
-        });
+    // Some documents name the dialect of the imported rules.
+    let profile = match node.role("profile")?.map(iri).transpose()?.as_deref() {
+        None | Some("" | "http://www.w3.org/2007/rif#Core") => None,
+        Some(profile) => Some(Profile::from_iri(profile).ok_or_else(|| ImportError::InconsistentImport {
+            location: location.clone(),
+            reason: format!("<{profile}> is not the profile of an RDF graph"),
+        })?),
+    };
+    Ok(Import { location, profile })
+}
+
+/// The document of `xml_bytes` with all that it imports.
+fn interpret_closure(
+    xml_bytes: &[u8],
+    load: &dyn Fn(&str) -> Option<Vec<u8>>,
+) -> Result<Combination, ImportError> {
+    let loaded = |location: &str| {
+        load(location).ok_or_else(|| ImportError::ImportDirective { location: location.to_string() })
+    };
+    let (mut rules, mut taken) = (Document::new(), BTreeSet::new());
+    let mut graphs: Vec<(String, Profile)> = Vec::new();
+    let mut seen = BTreeSet::new();
+    let mut waiting = VecDeque::from([parse_xml_tree(xml_bytes)?]);
+    while let Some(root) = waiting.pop_front() {
+        let (mut doc, imports) = interpret_document(&root)?;
+        // Two documents that use one name for a local constant mean two things.
+        doc.rename_locals(&mut taken);
+        rules.rules.append(&mut doc.rules);
+        for Import { location, profile } in imports {
+            match profile {
+                Some(profile) => graphs.push((location, profile)),
+                None if seen.insert(location.clone()) => waiting.push_back(parse_xml_tree(&loaded(&location)?)?),
+                None => {}
+            }
+        }
     }
-    match load.and_then(|load| load(&location)) {
-        Some(bytes) => interpret_document(&parse_xml_tree(&bytes)?, None),
-        None => Err(ImportError::ImportDirective { location }),
+    let mut all = Combination::from(rules);
+    let Some((location, highest)) = graphs.iter().max_by_key(|(_, p)| *p).cloned() else { return Ok(all) };
+    // The strongest profile holds for all graphs.
+    if highest == Profile::OwlDirect {
+        if let Some((location, _)) = graphs.iter().find(|(_, p)| (Profile::Simple..=Profile::D).contains(p)) {
+            return Err(ImportError::InconsistentImport {
+                location: location.clone(),
+                reason: "no profile is stronger than this one and OWL-Direct".to_string(),
+            });
+        }
+    }
+    let Some(regime) = highest.regime() else { return Err(ImportError::UnsupportedProfile { location }) };
+    graphs.sort();
+    graphs.dedup_by(|a, b| a.0 == b.0);
+    for (location, _) in graphs {
+        let (dict, triples) = parse_graph(&location, &loaded(&location)?)
+            .map_err(|reason| ImportError::MalformedGraph { location: location.clone(), reason })?;
+        all.add_graph(regime, &dict, &triples).map_err(|error| ImportError::Graph { location, error })?;
+    }
+    Ok(all)
+}
+
+/// Parses RDF/XML or Turtle, of which N-Triples is a part.
+fn parse_graph(location: &str, bytes: &[u8]) -> Result<(Dict, Vec<[Id; 3]>), String> {
+    let text = std::str::from_utf8(bytes).map_err(|e| e.to_string())?;
+    let text = text.strip_prefix('\u{feff}').unwrap_or(text);
+    // XML starts with a declaration, a comment or an element with a namespace. The first thing
+    // in angle brackets in Turtle is an IRI, which has no space.
+    let start = text.trim_start();
+    let tag = start.strip_prefix('<').and_then(|rest| rest.split('>').next());
+    let xml = tag.is_some_and(|tag| tag.starts_with(['?', '!']) || tag.contains(char::is_whitespace));
+    let format = if xml { "rdfxml" } else { "turtle" };
+    if oxrdf::NamedNode::new(location).is_ok() {
+        Graph::parse_to_triples_with_base(text, format, location)
+    } else {
+        Graph::parse_to_triples(text, format)
     }
 }
 
@@ -929,38 +1057,63 @@ fn interpret_group(group: &XmlNode, doc: &mut Document) -> Result<(), ImportErro
 /// An `<Import>` is refused with [`ImportError::ImportDirective`]; [`import_with_closure`]
 /// can follow it. The module documentation says what else is refused.
 pub fn import(xml_bytes: &[u8]) -> Result<Document, ImportError> {
-    checked(interpret_document(&parse_xml_tree(xml_bytes)?, None)?)
+    let (doc, mut imports) = interpret_document(&parse_xml_tree(xml_bytes)?)?;
+    if !imports.is_empty() {
+        return Err(ImportError::ImportDirective { location: imports.swap_remove(0).location });
+    }
+    one_context_each(doc.atoms())?;
+    doc.validate().map_err(ImportError::ValidationFailed)?;
+    Ok(doc)
 }
 
-/// Reads a RIF-Core document together with the documents that it imports.
+/// Reads a RIF-Core document together with the documents and the RDF graphs that it imports,
+/// directly or through others.
 ///
-/// `resolver` returns the document at a location. The result holds the rules of all of
-/// them. Local constants of different documents stay apart. An import is refused
+/// `resolver` returns the document at a location. An `<Import>` with a `<profile>` is that
+/// of an RDF graph, in Turtle, N-Triples or RDF/XML, and the profile says what the graph
+/// means. These are the profiles `Simple`, `RDF` and `RDFS` under
+/// `http://www.w3.org/ns/entailment/`; the strongest one of all imports holds for all graphs.
+/// The profile `Generic`, which leaves the meaning open, is read as `Simple`.
 ///
-/// * with [`ImportError::InconsistentImport`] when it has a profile other than RIF-Core, and
-/// * with [`ImportError::ImportDirective`] when `resolver` doesn't have the document, or when
-///   an imported document has imports of its own.
+/// Local constants and blank nodes of different documents stay apart. An import is refused
+///
+/// * with [`ImportError::ImportDirective`] when `resolver` doesn't have the document,
+/// * with [`ImportError::UnsupportedProfile`] when the strongest profile is one of the
+///   datatypes or of OWL,
+/// * with [`ImportError::InconsistentImport`] when a profile is not that of an RDF graph, or
+///   no profile is the strongest, and
+/// * with [`ImportError::Graph`] or [`ImportError::MalformedGraph`] for a graph that
+///   cannot be combined with rules or not be read.
 ///
 /// ```rust
 /// # #[cfg(feature = "rif-xml")] {
-/// use sparq_reason::rif_xml::{import_with_closure, ImportError};
+/// use sparq_reason::rif_xml::{import_condition, import_with_closure};
 ///
-/// let importing = br#"<Document xmlns="http://www.w3.org/2007/rif#">
+/// let document = br#"<Document xmlns="http://www.w3.org/2007/rif#">
 ///   <directive><Import>
-///     <location>http://ex/rules</location>
-///     <profile>http://www.w3.org/2007/rif#BLD</profile>
+///     <location>http://ex/graph</location>
+///     <profile>http://www.w3.org/ns/entailment/RDFS</profile>
 ///   </Import></directive>
-///   <payload><Group></Group></payload>
 /// </Document>"#;
-/// let result = import_with_closure(importing, |_location| None);
-/// assert!(matches!(result, Err(ImportError::InconsistentImport { .. })));
+/// let graph = "@prefix rdfs: <http://www.w3.org/2000/01/rdf-schema#> .
+///              <http://ex/Woman> rdfs:subClassOf <http://ex/Person> .
+///              <http://ex/ann> a <http://ex/Woman> .";
+/// let all = import_with_closure(document, |_location| Some(graph.into())).unwrap();
+/// let person = br#"<Member xmlns="http://www.w3.org/2007/rif#">
+///   <instance><Const type="http://www.w3.org/2007/rif#iri">http://ex/ann</Const></instance>
+///   <class><Const type="http://www.w3.org/2007/rif#iri">http://ex/Person</Const></class>
+/// </Member>"#;
+/// assert_eq!(all.entails(&import_condition(person).unwrap()), Ok(Some(true)));
 /// # }
 /// ```
-pub fn import_with_closure<F>(xml_bytes: &[u8], resolver: F) -> Result<Document, ImportError>
+pub fn import_with_closure<F>(xml_bytes: &[u8], resolver: F) -> Result<Combination, ImportError>
 where
     F: Fn(&str) -> Option<Vec<u8>>,
 {
-    checked(interpret_document(&parse_xml_tree(xml_bytes)?, Some(&resolver))?)
+    let all = interpret_closure(xml_bytes, &resolver)?;
+    one_context_each(all.rules().atoms())?;
+    all.document().validate().map_err(ImportError::ValidationFailed)?;
+    Ok(all)
 }
 
 /// Reads a condition, such as the conclusion of a W3C entailment test, to ask it of a
@@ -1019,12 +1172,6 @@ fn one_context_each<'a>(atoms: impl Iterator<Item = &'a Atom>) -> Result<(), Imp
         Some(constant) => Err(ImportError::TwoContexts { constant: constant.clone() }),
         None => Ok(()),
     }
-}
-
-fn checked(doc: Document) -> Result<Document, ImportError> {
-    one_context_each(doc.atoms())?;
-    doc.validate().map_err(ImportError::ValidationFailed)?;
-    Ok(doc)
 }
 
 // ---------------------------------------------------------------------------

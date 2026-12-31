@@ -1,0 +1,30 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- sparq-AUTHORED case (NOT a W3C file). A rule applies to what RDFS
+     concludes from the imported graph. -->
+<Document xmlns="http://www.w3.org/2007/rif#">
+  <directive>
+    <Import>
+      <location>http://example.org/graph</location>
+      <profile>http://www.w3.org/ns/entailment/RDFS</profile>
+    </Import>
+  </directive>
+  <payload>
+    <Group>
+      <sentence>
+        <Forall>
+          <declare><Var>x</Var></declare>
+          <formula>
+            <Implies>
+              <if>
+                <Member><instance><Var>x</Var></instance><class><Const type="http://www.w3.org/2007/rif#iri">http://example.org/Person</Const></class></Member>
+              </if>
+              <then>
+                <Atom><op><Const type="http://www.w3.org/2007/rif#iri">http://example.org/mortal</Const></op><args ordered="yes"><Var>x</Var></args></Atom>
+              </then>
+            </Implies>
+          </formula>
+        </Forall>
+      </sentence>
+    </Group>
+  </payload>
+</Document>

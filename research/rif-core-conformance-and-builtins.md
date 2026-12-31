@@ -11,7 +11,8 @@
 > atoms of any arity, calls inside terms, `rif:local` constants, conditions in any order and
 > equality by value for every datatype. The conclusion matching of §4 is gone:
 > `rif::Document::entails` decides a conclusion, and `rif_xml::import_condition` reads it.
-> `Import` of RDF graphs and of documents with imports is what RIF-Core still lacks here.
+> Imports are followed, and `rif::Combination` joins rules with RDF graphs under the profiles
+> Simple, RDF and RDFS. The profiles D and OWL are what is still missing.
 
 ## 1. Ground truth — what is actually BUILT (verified against `origin/main`)
 

@@ -1,6 +1,6 @@
 # [FABLE-5] sq-hmd7l.24 — PINNED per-case verdicts for the vendored sparq-authored
 # RIF subset (bench/rif/suite). Format: <TestType-dir>\t<case-id>\t<verdict>, where
-# verdict is `pass` or a named skip bucket (`skip:imports`, `skip:condition-shape`,
+# verdict is `pass` or a named skip bucket (`skip:imports`, `skip:profile`, `skip:condition-shape`,
 # `skip:non-core`, `skip:unsupported-builtin`, `skip:undecided`). The smoke lane asserts EXACT equality:
 # a case drifting in EITHER direction (pass->skip regression OR skip->pass graduation)
 # fails until re-pinned — pinned means pinned. Pinned SKIPs are deliberate: they pin
@@ -9,9 +9,14 @@ PositiveEntailmentTest	sparq-frame-chain	pass
 PositiveEntailmentTest	sparq-member-class	pass
 PositiveEntailmentTest	sparq-arity3-atom	pass
 PositiveEntailmentTest	sparq-disjunction	pass
+PositiveEntailmentTest	sparq-rdfs-graph	pass
 NegativeEntailmentTest	sparq-no-converse	pass
 NegativeEntailmentTest	sparq-open-value	skip:undecided
+NegativeEntailmentTest	sparq-simple-graph	pass
 PositiveSyntaxTest	sparq-valid-rule	pass
 PositiveSyntaxTest	sparq-import-directive	skip:imports
+PositiveSyntaxTest	sparq-owl-graph	skip:profile
 NegativeSyntaxTest	sparq-unsafe-head	pass
 NegativeSyntaxTest	sparq-unknown-function	skip:unsupported-builtin
+ImportRejectionTest	sparq-two-contexts	pass
+ImportRejectionTest	sparq-reserved-literal	pass

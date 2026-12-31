@@ -79,7 +79,7 @@ pub(crate) enum Output {
 macro_rules! datatypes {
     ($($(#[$m:meta])* $variant:ident = $ns:ident $name:literal,)*) => {
         /// A datatype RIF-DTB requires, as the target of a cast or a guard predicate.
-        #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+        #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
         #[non_exhaustive]
         pub enum Datatype { $($(#[$m])* $variant,)* }
 
@@ -206,7 +206,7 @@ macro_rules! builtins {
         /// A **predicate** ([`Builtin::is_filter`]) only has inputs. A **function**
         /// computes one value from its inputs, which [`crate::rif::Atom::Builtin`] keeps
         /// as its last argument.
-        #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+        #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
         #[non_exhaustive]
         pub enum Builtin {
             $(#[doc = concat!("`", builtins!(@prefix $ns), $name, "`.")] $(#[$m])* $variant,)*

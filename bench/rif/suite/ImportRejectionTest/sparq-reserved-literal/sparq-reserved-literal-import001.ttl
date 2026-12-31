@@ -1,0 +1,3 @@
+@prefix : <http://example.org/> .
+
+:socrates :name "http://example.org/socrates"^^<http://www.w3.org/2007/rif#iri> .

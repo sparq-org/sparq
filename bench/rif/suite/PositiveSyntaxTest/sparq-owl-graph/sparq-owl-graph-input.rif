@@ -1,0 +1,15 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- sparq-AUTHORED case (NOT a W3C file). A graph under OWL is valid, but
+     not supported. -->
+<Document xmlns="http://www.w3.org/2007/rif#">
+  <directive>
+    <Import>
+      <location>http://example.org/graph</location>
+      <profile>http://www.w3.org/ns/entailment/OWL-RDF-Based</profile>
+    </Import>
+  </directive>
+  <payload>
+    <Group>
+    </Group>
+  </payload>
+</Document>

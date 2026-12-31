@@ -1,0 +1,17 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- sparq-AUTHORED case (NOT a W3C file). One constant is an individual
+     here and a predicate in the imported document. -->
+<Document xmlns="http://www.w3.org/2007/rif#">
+  <directive>
+    <Import>
+      <location>http://example.org/rules</location>
+    </Import>
+  </directive>
+  <payload>
+    <Group>
+      <sentence>
+        <Atom><op><Const type="http://www.w3.org/2007/rif#iri">http://example.org/known</Const></op><args ordered="yes"><Const type="http://www.w3.org/2007/rif#iri">http://example.org/mortal</Const></args></Atom>
+      </sentence>
+    </Group>
+  </payload>
+</Document>

@@ -19,6 +19,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `rif:local` constants, conditions in any order, and equality of constants of every datatype.
 - **`rif::Document::entails`** tells whether a condition follows from a RIF document, does not
   follow, or is not decided. `rif_xml::import_condition` reads such a condition from RIF/XML.
+- **RDF graphs in RIF documents**: `rif::Combination` joins rules with RDF graphs under simple,
+  RDF or RDFS entailment. `rif_xml::import_with_closure` follows every `<Import>`, of rules and
+  of graphs in Turtle, N-Triples or RDF/XML.
 
 ### Changed
 
@@ -28,6 +31,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **BREAKING** a positional atom in RIF/XML is an `Atom::Relation`. Before, `p(a)` was read as
   the membership `a # p` and `p(a b)` as the frame `a[p -> b]`, which RIF keeps apart. In the
   closure of a RIF document these atoms have a predicate of their own, `rif::relation_iri`.
+- **BREAKING** `rif_xml::import_with_closure` returns a `rif::Combination`; its `rules()` are the
+  `rif::Document` of before.
 - **BREAKING** RIF equality compares values of one datatype family only: `1 = 1.0E0` no longer
   holds. `rif::RifError` and `rif_xml::ImportError` have new variants, among them for variables
   that nothing declares or binds, and for a constant that is a predicate and an individual.

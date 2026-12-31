@@ -5,7 +5,8 @@
 //! [`Document::to_n3_source`] exports the same facts, implications and builtin
 //! calls as N3. Both entry points run the checks in [`Document::validate`].
 //!
-//! [`Document::entails`] asks whether a condition follows from the document.
+//! [`Document::entails`] asks whether a condition follows from the document, and
+//! [`Combination::entails`] whether it follows from a document and RDF graphs.
 //!
 //! # Rule forms
 //!
@@ -67,7 +68,9 @@ use sparq_core::dict::{Dict, Id};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 
+mod combination;
 mod resolve;
+pub use combination::{Combination, GraphError, Regime};
 use resolve::{resolve, Resolved};
 
 /// RIF datatype / standard-vocabulary IRIs used when lowering.
@@ -97,6 +100,7 @@ pub const UNIMPLEMENTED: &[&str] = &[
     "aggregation (min/max/count/sum over a group)",
     // LARGER-DIALECT logic surface, tracked-not-implemented:
     "uninterpreted function symbols (RIF-BLD); the functions of RIF-DTB can stand in terms",
+    "RDF graphs with the profiles D, OWL-Direct and OWL-RDF-Based; Simple, RDF and RDFS are there",
     "an equality with a literal whose value is not known, because it is ill-typed or its \
      datatype is outside RIF: refused with DistinctGroundEqual",
     // Built-ins: all of RIF-DTB is there; what a call cannot decide has no value.
@@ -109,7 +113,7 @@ pub const UNIMPLEMENTED: &[&str] = &[
 
 /// A RIF-Core term: a constant (IRI or typed literal), a universally-quantified
 /// variable, or a `List` (RIF's `List(…)` term, used by the list builtins).
-#[derive(Clone, PartialEq, Eq, Hash, Debug)]
+#[derive(Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
 pub enum Term {
     /// An IRI constant (RIF `Const` of type `rif:iri`).
     Iri(String),
@@ -679,16 +683,21 @@ impl Document {
     pub fn entails(&self, condition: &Condition) -> Result<Option<bool>, RifError> {
         let (asked, goal) = condition.as_rules(&mut self.locals());
         let document = Document { rules: self.rules.iter().cloned().chain(asked).collect() };
-        document.concludes(&goal)
+        Ok(document.concludes(&goal, false, &mut Dict::new())?.0)
     }
 
-    /// Whether this document concludes `goal()`.
-    fn concludes(&self, goal: &Term) -> Result<Option<bool>, RifError> {
+    /// Whether this document concludes `goal()`, and its closure in `dict` as far as that is
+    /// known. `lists` says whether `rdf:first`, `rdf:rest` and `rdf:nil` are about lists.
+    fn concludes(
+        &self,
+        goal: &Term,
+        lists: bool,
+        dict: &mut Dict,
+    ) -> Result<(Option<bool>, Vec<[Id; 3]>), RifError> {
         self.validate()?;
         let run = Truncation::top_level();
-        let Plain { document, names, computed } = self.plain()?;
-        let mut dict = Dict::new();
-        let closure = document.lower()?.evaluate(&document, &mut dict, &run)?;
+        let Plain { document, names, computed } = self.plain(lists)?;
+        let closure = document.lower()?.evaluate(&document, dict, &run)?;
         let id = |name: &Term, arity| {
             let name = relation_iri(name, arity).expect("the name of a relation");
             dict.lookup(&oxrdf::NamedNode::new_unchecked(name).into())
@@ -696,33 +705,46 @@ impl Document {
         let (goal, computed) = (id(goal, 0), id(&computed, 1));
         let taken = |t: &[Id; 3]| {
             t[1] == computed
-                && matches!(dict.term(t[0]), oxrdf::Term::NamedNode(n) if names.contains(n.as_str()))
+                && matches!(dict.term(t[0]), oxrdf::Term::NamedNode(n) if names.contains_key(n.as_str()))
         };
-        Ok(match &closure {
+        let answer = match &closure {
             Ok(triples) if triples.iter().any(taken) => None,
             Ok(triples) if triples.iter().any(|t| t[1] == goal) => Some(true),
             Ok(_) if run.exhaustive() => Some(false),
             _ => None,
-        })
+        };
+        let mut closure = closure.unwrap_or_default();
+        closure.retain(|t| t[1] != computed);
+        for (name, new) in names {
+            let N3Term::Iri(new) = lower_term(&new) else { unreachable!("a local constant") };
+            let (name, new) = (dict.intern_iri(&name), dict.lookup_iri(&new));
+            for id in closure.iter_mut().flatten().filter(|id| **id == new) {
+                *id = name;
+            }
+        }
+        Ok((answer, closure))
     }
 
     /// This document with new names for the IRIs that N3 rules, which evaluate it, read in
     /// ways of their own: `rdf:first`, `rdf:rest` and `rdf:nil` are about lists there, and
-    /// predicates such as `math:sum` are calls.
-    fn plain(&self) -> Result<Plain, RifError> {
+    /// predicates such as `math:sum` are calls. With `lists` the first three keep their names.
+    fn plain(&self, lists: bool) -> Result<Plain, RifError> {
         let mut rules = Vec::with_capacity(self.rules.len());
         for rule in &self.rules {
             let Resolved { rule, satisfiable } = resolve(rule)?;
             rules.extend(satisfiable.then_some(rule));
         }
         let mut document = Document { rules };
-        let mut names = BTreeSet::from([parser::RDF_FIRST, parser::RDF_REST, parser::RDF_NIL].map(String::from));
-        for atom in document.atoms() {
-            if let Atom::Frame { pred: Term::Iri(p), .. } = atom {
-                if n3::is_computed(p) {
-                    names.insert(p.clone());
-                }
-            }
+        let about_lists = [parser::RDF_FIRST, parser::RDF_REST, parser::RDF_NIL].map(String::from);
+        let predicates = document.atoms().filter_map(|atom| match atom {
+            Atom::Frame { pred: Term::Iri(p), .. } if n3::is_computed(p) => Some(p.clone()),
+            _ => None,
+        });
+        let mut own: BTreeSet<String> = predicates.collect();
+        if lists {
+            own.retain(|name| !about_lists.contains(name));
+        } else {
+            own.extend(about_lists);
         }
         let mut taken = self.locals();
         let mut fresh = |name: &str| {
@@ -730,10 +752,11 @@ impl Document {
             taken.insert(new.clone());
             Term::local(new)
         };
-        let renamed: BTreeMap<&String, Term> = names.iter().map(|name| (name, fresh(name))).collect();
+        let names: BTreeMap<String, Term> =
+            own.into_iter().map(|name| (name.clone(), fresh(&name))).collect();
         let mut rename = |t: &Term| {
             t.map_leaves(&mut |leaf| match leaf {
-                Term::Iri(i) => renamed.get(i).unwrap_or(leaf).clone(),
+                Term::Iri(i) => names.get(i).unwrap_or(leaf).clone(),
                 other => other.clone(),
             })
         };
@@ -900,9 +923,9 @@ fn frames_only(body: Vec<Atom>, relations: &[Term]) -> Vec<Atom> {
 /// See [`Document::plain`].
 struct Plain {
     document: Document,
-    /// The IRIs that the document has other names for. An answer is not known if a built-in
-    /// computes one of them.
-    names: BTreeSet<String>,
+    /// The IRIs that the document has other names for, and those names. An answer is not
+    /// known if a built-in computes one of the IRIs.
+    names: BTreeMap<String, Term>,
     /// The name of the relation that holds every IRI which is computed from a string.
     computed: Term,
 }

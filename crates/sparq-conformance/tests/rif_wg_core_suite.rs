@@ -41,14 +41,14 @@
 //! * **NegativeSyntaxTest / ImportRejectionTest** — the input SHOULD be rejected;
 //!   PASS iff the importer rejects it FOR A REASON WITHIN THE SUPPORTED SUBSET (a
 //!   genuine RIF-Core violation the importer models — e.g. an unsafe/non-range-
-//!   restricted rule, an Import directive). A rejection merely because the construct
+//!   restricted rule, an imported graph with a literal that RIF reserves). A rejection merely because the construct
 //!   is unsupported is a SKIP, not a pass — the same vacuity guard as NET, applied to
 //!   the syntax polarity: an unsupported-construct rejection must not launder into a
 //!   spurious "correctly rejected".
 //!
 //! ### Named skip taxonomy (printed per run — incompleteness stays legible)
 //!
-//! `skip:non-core`, `skip:imports`, `skip:unsupported-builtin`,
+//! `skip:non-core`, `skip:imports`, `skip:profile`, `skip:unsupported-builtin`,
 //! `skip:condition-shape`, `skip:undecided`. Every import failure maps to exactly one,
 //! derived from the `ImportError` variant, so the denominator's honesty is visible each run.
 //!
@@ -70,9 +70,7 @@
 //! * **Positive Entailment** (3) — `Frames`, `Frame_slots_are_independent`,
 //!   `Positional_Arguments`. Binary/unary positional atoms import (sq-n7y15) and
 //!   multi-slot frames import (sq-jsgyn), so these premises now reach the closure and
-//!   their ground conclusions are genuinely checked. Premises carrying `Import`
-//!   directives still do not import; under the NET vacuity rule such a premise is a
-//!   SKIP, never a vacuous pass.
+//!   their ground conclusions are genuinely checked.
 //! * **Positive Syntax** (1) — `Core_Safeness_2`. Inputs using constructs beyond
 //!   arity-1/arity-2 positional atoms and multi-slot frames (arity-3+ atoms, local
 //!   constants) still do not import and remain SKIPs.
@@ -87,7 +85,8 @@
 //! archive. #3469: that re-run was performed — floor raised 3 → the
 //! MEASURED 5. Since then positional atoms of any arity, local constants, function calls
 //! inside terms and conclusions with `<Or>` or `<Exists>` are read, so the next measured
-//! run raises it. Remaining blocker: the closure of `<Import>` directives. The
+//! run raises it. The files that a case imports are read from its directory, rules as well
+//! as RDF graphs; graphs under datatypes (D) or OWL are what is left. The
 //! honest denominator with a legible skip taxonomy is more informative than an inflated
 //! count from vacuous rejections.
 //!
@@ -118,7 +117,7 @@ fn rif_wg_core_suite_skipped_without_feature() {
 
 #[cfg(feature = "rif-wg-core")]
 mod gated {
-    use sparq_reason::rif::Document;
+    use sparq_reason::rif::{Combination, GraphError};
     use sparq_reason::rif_xml::{self, ImportError};
     use std::path::PathBuf;
 
@@ -214,6 +213,11 @@ mod gated {
             // it lands in the "skip:imports" bucket — same family as ImportDirective, since
             // both arise from the <Import> directive path.
             ImportError::InconsistentImport { .. } => "skip:imports",
+            // An RDF graph that cannot be used: absent, malformed, or with a literal that RIF
+            // reserves.
+            ImportError::MalformedGraph { .. } | ImportError::Graph { .. } => "skip:imports",
+            // An RDF graph under datatypes (D) or OWL, which the importer does not implement.
+            ImportError::UnsupportedProfile { .. } => "skip:profile",
             ImportError::NonCoreElement { .. } => "skip:non-core",
             ImportError::UnknownExternal { .. } => "skip:unsupported-builtin",
             // A named-arg uniterm, an unrecognized element, or a validation failure
@@ -286,10 +290,38 @@ mod gated {
 
     // ----------------------------------------------------------- per-test drivers
 
-    /// Import a premise/input document, returning the validated `Document` OR the named
-    /// skip bucket for its `ImportError`.
-    fn import_or_skip(src: &str) -> Result<Document, &'static str> {
-        rif_xml::import(src.as_bytes()).map_err(|e| skip_bucket(&e))
+    /// The document at `location`, from the directory of the test that imports it.
+    ///
+    /// The archive names the files `<id>-import<NNN>.<extension>`. Most locations end in such a
+    /// name, some without the extension. Others are IRIs of their own, such as
+    /// `http://example.org/mygraph`: then the file is known only if the test has just one.
+    fn imported(dir: &std::path::Path, location: &str) -> Option<Vec<u8>> {
+        let wanted = std::path::Path::new(location.rsplit(['/', '#']).next()?);
+        let files = std::fs::read_dir(dir).ok()?.flatten().map(|entry| entry.path());
+        let imports: Vec<PathBuf> = files
+            .filter(|file| {
+                let name = file.file_name().unwrap_or_default().to_string_lossy();
+                name.rsplit_once("-import").is_some_and(|(_, n)| n.starts_with(|c: char| c.is_ascii_digit()))
+            })
+            .collect();
+        let named = |f: &&PathBuf| f.file_name() == Some(wanted.as_os_str()) || f.file_stem() == Some(wanted.as_os_str());
+        let file = match imports.as_slice() {
+            [only] => only,
+            all => all.iter().find(named)?,
+        };
+        let text = std::fs::read_to_string(file).ok()?;
+        Some(resolve_internal_entities(&text).into_bytes())
+    }
+
+    /// Import a premise/input document with everything that it imports.
+    fn import_from(dir: &std::path::Path, src: &str) -> Result<Combination, ImportError> {
+        rif_xml::import_with_closure(src.as_bytes(), |location| imported(dir, location))
+    }
+
+    /// Import a premise/input document, returning the validated rules and graphs OR the named
+    /// skip bucket for the `ImportError`.
+    fn import_or_skip(dir: &std::path::Path, src: &str) -> Result<Combination, &'static str> {
+        import_from(dir, src).map_err(|e| skip_bucket(&e))
     }
 
     /// Drive a (Positive|Negative)EntailmentTest. The NET vacuity rule lives here: a
@@ -303,7 +335,7 @@ mod gated {
         else {
             return Outcome::Skip("skip:condition-shape");
         };
-        let premise = match import_or_skip(&premise) {
+        let premise = match import_or_skip(dir, &premise) {
             Ok(premise) => premise,
             // NET VACUITY: an un-importable premise NEVER passes, in EITHER polarity.
             Err(bucket) => return Outcome::Skip(bucket),
@@ -329,7 +361,7 @@ mod gated {
             Some(s) => s,
             None => return Outcome::Skip("skip:condition-shape"),
         };
-        match import_or_skip(&src) {
+        match import_or_skip(dir, &src) {
             Ok(_) => Outcome::Pass,
             Err(bucket) => Outcome::Skip(bucket),
         }
@@ -355,6 +387,8 @@ mod gated {
     ///   targets (a non-Core profile, or combined rules that fail validation). This is
     ///   a NON-VACUOUS detection: the importer examined the import and found it
     ///   incompatible, rather than blanket-refusing any `<Import>`.
+    /// - A `GraphError::ReservedDatatype`: an imported RDF graph has a literal of type
+    ///   `rif:iri` or `rdf:PlainLiteral`, which RIF-RDF forbids.
     ///
     /// Every OTHER rejection is VACUOUS and is a named SKIP, never a pass:
     ///
@@ -362,13 +396,10 @@ mod gated {
     ///   because the construct (an unsupported builtin, …) is
     ///   outside the importer's supported subset; it would reject a VALID such document
     ///   too, so the rejection does not demonstrate detecting the targeted violation.
-    /// * `ImportDirective` (an `ImportRejectionTest`) — the importer fail-closes on ANY
-    ///   `<Import>` WITHOUT dereferencing or checking the imports closure, so it rejects
-    ///   a VALID import identically. It therefore cannot genuinely demonstrate detecting
-    ///   the SPECIFIC import invalidity the test targets (a multi-context constant, an
-    ///   invalid DL/RDF combination, …). Counting it would launder the blanket
-    ///   import-refusal into a spurious "correctly rejected" — the exact vacuity the NET
-    ///   rule forbids. → `skip:imports`.
+    /// * `ImportDirective` (an `ImportRejectionTest`) — the imported document was not found,
+    ///   so nothing was checked. → `skip:imports`.
+    /// * `UnsupportedProfile` — a graph under datatypes or OWL is refused whether it is valid
+    ///   or not. → `skip:profile`.
     /// * `ValidationFailed(DistinctGroundEqual | RelationName | ReservedIri | Nonmonotonic)`
     ///   — these are NOT violation-detections but UNSUPPORTED-CAPABILITY fail-closes: they
     ///   refuse valid RIF-Core documents too (an equality with a literal of an unknown
@@ -380,7 +411,7 @@ mod gated {
             Some(s) => s,
             None => return Outcome::Skip("skip:condition-shape"),
         };
-        match rif_xml::import(src.as_bytes()) {
+        match import_from(dir, &src) {
             // The importer ACCEPTED an input that SHOULD be rejected → genuine wrong
             // answer on the supported subset (reds the lane).
             Ok(_) => Outcome::Fail(format!("{}: importer ACCEPTED a should-reject input", id)),
@@ -402,14 +433,15 @@ mod gated {
                     // sq-wbql1: InconsistentImport is a genuine detection.
                     ImportError::InconsistentImport { .. } => true,
                     ImportError::UndeclaredVariable { .. } | ImportError::TwoContexts { .. } => true,
+                    ImportError::Graph { error: GraphError::ReservedDatatype { .. }, .. } => true,
                     _ => false,
                 };
                 let _ = kind; // both reject kinds share the same non-vacuous criterion
                 if genuinely_modelled {
                     Outcome::Pass
                 } else {
-                    // Rejected only because the construct is unsupported / imports are
-                    // blanket-refused / a capability is unsupported — VACUOUS. Bucket by
+                    // Rejected only because the construct is unsupported / an import was not
+                    // found / a capability is unsupported — VACUOUS. Bucket by
                     // the actual error so the taxonomy stays honest.
                     Outcome::Skip(skip_bucket(&e))
                 }
@@ -725,6 +757,17 @@ mod gated {
             "skip:imports"
         );
         assert_eq!(
+            skip_bucket(&ImportError::UnsupportedProfile { location: "http://ex/graph".into() }),
+            "skip:profile"
+        );
+        let reserved = GraphError::ReservedDatatype { literal: "\"a\"^^rif:iri".into() };
+        for unusable in [
+            ImportError::Graph { location: "http://ex/graph".into(), error: reserved },
+            ImportError::MalformedGraph { location: "http://ex/graph".into(), reason: "y".into() },
+        ] {
+            assert_eq!(skip_bucket(&unusable), "skip:imports");
+        }
+        assert_eq!(
             skip_bucket(&ImportError::NonCoreElement {
                 element: "x".into(),
                 reason: "y".into()
@@ -812,9 +855,8 @@ mod gated {
         );
     }
 
-    /// The verdict on a case whose premise holds `sentences` and whose (non-)conclusion is
-    /// `asked`, through the same files as a real case.
-    fn verdict(kind: TestKind, sentences: &str, asked: &str) -> Outcome {
+    /// What `run` gives for a directory with these files.
+    fn in_directory(files: &[(&str, &str)], run: impl Fn(&std::path::Path) -> Outcome) -> Outcome {
         use std::sync::atomic::{AtomicUsize, Ordering};
         static CASES: AtomicUsize = AtomicUsize::new(0);
         let dir = std::env::temp_dir().join(format!(
@@ -823,17 +865,36 @@ mod gated {
             CASES.fetch_add(1, Ordering::Relaxed)
         ));
         std::fs::create_dir_all(&dir).unwrap();
-        let premise = format!(
-            "<Document xmlns=\"http://www.w3.org/2007/rif#\"><payload><Group>{sentences}\
-             </Group></payload></Document>"
-        );
-        let asked = asked.replacen('>', " xmlns=\"http://www.w3.org/2007/rif#\">", 1);
-        std::fs::write(dir.join(rif_name("c", "premise")), premise).unwrap();
-        std::fs::write(dir.join(rif_name("c", "conclusion")), &asked).unwrap();
-        std::fs::write(dir.join(rif_name("c", "nonconclusion")), &asked).unwrap();
-        let outcome = run_entailment(kind, &dir, "c");
+        for (name, text) in files {
+            std::fs::write(dir.join(name), text).unwrap();
+        }
+        let outcome = run(&dir);
         let _ = std::fs::remove_dir_all(&dir);
         outcome
+    }
+
+    /// A document with these directives and sentences.
+    fn document(directives: &str, sentences: &str) -> String {
+        format!(
+            "<Document xmlns=\"http://www.w3.org/2007/rif#\">{directives}<payload><Group>{sentences}\
+             </Group></payload></Document>"
+        )
+    }
+
+    /// The verdict on a case with this premise, whose (non-)conclusion is `asked` and that has
+    /// these files besides.
+    fn verdict_with(kind: TestKind, premise: &str, asked: &str, files: &[(&str, &str)]) -> Outcome {
+        let asked = asked.replacen('>', " xmlns=\"http://www.w3.org/2007/rif#\">", 1);
+        let mut all =
+            vec![("c-premise.rif", premise), ("c-conclusion.rif", &asked), ("c-nonconclusion.rif", &asked)];
+        all.extend(files);
+        in_directory(&all, |dir| run_entailment(kind, dir, "c"))
+    }
+
+    /// The verdict on a case whose premise holds `sentences` and whose (non-)conclusion is
+    /// `asked`, through the same files as a real case.
+    fn verdict(kind: TestKind, sentences: &str, asked: &str) -> Outcome {
+        verdict_with(kind, &document("", sentences), asked, &[])
     }
 
     /// `<Atom>` for `http://example.org/{name}` with string constants as arguments.
@@ -998,7 +1059,7 @@ mod gated {
         // The returned Document contains both the importing and imported rules.
         let doc = result.unwrap();
         assert_eq!(
-            doc.rules.len(),
+            doc.rules().rules.len(),
             2,
             "combined document must contain both rules (importing + imported)"
         );
@@ -1032,30 +1093,10 @@ mod gated {
             result
         );
 
-        // End-to-end: confirm `run_negative_syntax` over a synthetic fixture dir records
-        // this as Outcome::Pass (genuine detection, not a vacuous skip).
-        let tmp =
-            std::env::temp_dir().join(format!("rif_wg_import_rejection_{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&tmp);
-        std::fs::create_dir_all(&tmp).unwrap();
-        std::fs::write(tmp.join(rif_name("ir", "input")), importing).unwrap();
-        let outcome = run_negative_syntax(TestKind::ImportRejection, &tmp, "ir");
-        let _ = std::fs::remove_dir_all(&tmp);
-
-        // The lane uses `rif_xml::import` (not `import_with_closure`) for the W3C
-        // fixture runner — so an ImportDirective (blanket refusal) is still a skip
-        // for the LIVE fixture runner (the W3C tests use the resolver path). But the
-        // UNIT TEST here exercises `run_negative_syntax` which calls `rif_xml::import`,
-        // confirming the existing lane does not regress. The InconsistentImport detection
-        // is verified via `import_with_closure` in the import test above.
-        //
-        // The lane outcome here is Skip (ImportDirective — blanket refusal with the
-        // no-resolver path) which is correct for the current live suite. The graduation
-        // of the W3C ImportRejectionTests requires the live suite to be re-run with
-        // scripts/fetch-inference-suites.sh AND the `run_negative_syntax` driver updated
-        // to use `import_with_closure` with a file-system resolver — tracked as a
-        // follow-up in the bead notes (sq-wbql1 re-measure).
-        let _ = outcome; // outcome is Skip:imports here — confirmed by inspection
+        // The lane counts this as a genuine detection, although the file is there.
+        let ok = "<Document xmlns=\"http://www.w3.org/2007/rif#\"/>";
+        let files = [("c-input.rif", std::str::from_utf8(importing).unwrap()), ("c-import001.rif", ok)];
+        assert_eq!(in_directory(&files, |dir| run_negative_syntax(TestKind::ImportRejection, dir, "c")), Outcome::Pass);
     }
 
     /// MUTATION check for the imports-closure consistency check (sq-wbql1): verifying
@@ -1119,5 +1160,86 @@ mod gated {
              (mutation proof: accepting Core ≠ accepting BLD). Got: {:?}",
             result_core.err()
         );
+    }
+
+    /// `<Import>` of `location`, of a graph if there is a profile.
+    fn import_of(location: &str, profile: Option<&str>) -> String {
+        let profile = profile.map(|p| {
+            format!("<profile>http://www.w3.org/2007/rif-import-profile#{p}</profile>")
+        });
+        format!(
+            "<directive><Import><location>{location}</location>{}</Import></directive>",
+            profile.unwrap_or_default()
+        )
+    }
+
+    /// The lane finds the imported files, and imported rules and graphs count for the verdict.
+    #[test]
+    fn imported_files_count_in_every_kind_of_test() {
+        use TestKind::{ImportRejection, NegativeEntailment, PositiveEntailment, PositiveSyntax};
+        const PLACE: &str = "http://www.w3.org/2005/rules/test/repository/tc/c/";
+        let asked = "<Member><instance><Const type=\"http://www.w3.org/2007/rif#iri\">http://example.org/a\
+                     </Const></instance><class><Const type=\"http://www.w3.org/2007/rif#iri\">\
+                     http://example.org/C</Const></class></Member>";
+        let graph = "<http://example.org/a> <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <http://example.org/B> .
+            <http://example.org/B> <http://www.w3.org/2000/01/rdf-schema#subClassOf> <http://example.org/C> .";
+        let of = |location: &str, profile: &str| document(&import_of(location, Some(profile)), "");
+        let named = format!("{PLACE}c-import001");
+        for (location, file) in [
+            (named.as_str(), "c-import001.nt"),
+            (named.as_str(), "c-import001"),
+            (&format!("{named}.nt"), "c-import001.nt"),
+            ("http://example.org/mygraph", "c-import001.nt"),
+        ] {
+            for (profile, entailed) in [("RDFS", true), ("RDF", false), ("Simple", false)] {
+                let verdict = |kind| verdict_with(kind, &of(location, profile), asked, &[(file, graph)]);
+                assert_eq!(verdict(PositiveEntailment) == Outcome::Pass, entailed, "{location} {profile}");
+                assert_eq!(verdict(NegativeEntailment) == Outcome::Pass, !entailed, "{location} {profile}");
+            }
+        }
+        // Two files, and a location that names neither of them.
+        let unknown = of("http://example.org/mygraph", "RDFS");
+        let two = [("c-import001.nt", graph), ("c-import002.nt", graph)];
+        for kind in [PositiveEntailment, NegativeEntailment] {
+            assert_eq!(verdict_with(kind, &unknown, asked, &two), Outcome::Skip("skip:imports"));
+            assert_eq!(verdict_with(kind, &unknown, asked, &[]), Outcome::Skip("skip:imports"));
+            let owl = of(&named, "OWL-Full");
+            assert_eq!(verdict_with(kind, &owl, asked, &two), Outcome::Skip("skip:profile"));
+        }
+        // Rules, with the entities of the files in the archive.
+        let sentence = |name, arg: &str| format!("<sentence>{}</sentence>", atom(name, &[arg]));
+        let rules = document("", &sentence("p", "1")).replacen(
+            "<Document xmlns=\"http://www.w3.org/2007/rif#\">",
+            "<!DOCTYPE Document [ <!ENTITY rif \"http://www.w3.org/2007/rif#\"> ]>\n<Document xmlns=\"&rif;\">",
+            1,
+        );
+        let premise = document(&import_of(&named, None), "");
+        let files = [("c-import001.rif", rules.as_str())];
+        assert_eq!(verdict_with(PositiveEntailment, &premise, &atom("p", &["1"]), &files), Outcome::Pass);
+        assert_eq!(verdict_with(NegativeEntailment, &premise, &atom("p", &["2"]), &files), Outcome::Pass);
+        // Syntax tests: a graph with a literal that RIF reserves is refused for what it says,
+        // one under OWL or one that is missing is not.
+        let reserved = "<http://example.org/a> <http://example.org/p> \"http://example.org/b\"^^<http://www.w3.org/2007/rif#iri> .";
+        let syntax = |kind, profile, graph: &str| {
+            let input = of(&named, profile);
+            let mut files = vec![("c-input.rif", input.as_str())];
+            if !graph.is_empty() {
+                files.push(("c-import001.nt", graph));
+            }
+            in_directory(&files, |dir| run_one(kind, dir, "c"))
+        };
+        assert_eq!(syntax(PositiveSyntax, "RDF", graph), Outcome::Pass);
+        assert_eq!(syntax(PositiveSyntax, "RDF", reserved), Outcome::Skip("skip:imports"));
+        assert_eq!(syntax(ImportRejection, "Simple", reserved), Outcome::Pass);
+        assert!(matches!(syntax(ImportRejection, "Simple", graph), Outcome::Fail(_)));
+        assert_eq!(syntax(ImportRejection, "Simple", ""), Outcome::Skip("skip:imports"));
+        assert_eq!(syntax(ImportRejection, "OWL-Full", graph), Outcome::Skip("skip:profile"));
+        // One constant is an individual in one document and a predicate in the other.
+        let both = document(&import_of(&named, None), &sentence("q", "1").replace(
+            "<Const>1</Const>",
+            "<Const type=\"http://www.w3.org/2007/rif#iri\">http://example.org/p</Const>",
+        ));
+        let files = [("c-input.rif", both.as_str()), ("c-import001.rif", rules.as_str())];
+        assert_eq!(in_directory(&files, |dir| run_one(ImportRejection, dir, "c")), Outcome::Pass);
     }
 }

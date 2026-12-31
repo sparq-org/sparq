@@ -900,8 +900,9 @@ pub const SUITES: &[Suite] = &[
     // taxonomy IS the denominator's honesty. The FLOOR is the ACTUAL MEASURED pass count
     // at the pinned archive — MEASURED 5 (3 PositiveEntailment + 1 PositiveSyntax +
     // 1 NegativeSyntax) after sq-n7y15 positional-Atom import and sq-jsgyn multi-slot
-    // frame import. Atoms of any arity and local constants are read since #2899, which the
-    // next measured run counts; the closure of `<Import>` directives still skips.
+    // frame import. Since #2899 atoms of any arity, local constants, and imports of rules and
+    // of RDF graphs are read, which the next measured run counts; graphs under datatypes or
+    // OWL still skip.
     // The load-bearing NET vacuity rule (un-importable premise = SKIP, never a vacuous
     // "not entailed") is enforced + tested. RISE-READY: the floor ratchets up as importer
     // Core coverage grows. The SPARQL RIF entailment regime (sparql11/entailment rif01..rif06)
