@@ -8,18 +8,20 @@ use std::time::{Duration, Instant};
 /// Progress lines are at least this far apart, so that a long fixpoint stays readable.
 const PROGRESS_INTERVAL: Duration = Duration::from_secs(1);
 
-/// `sparq_reason::materialize`, printing progress while it runs and then the `top` rules.
+/// `sparq_reason::materialize`, with a table of the `top` rules. Prints its progress while it
+/// runs when `progress` is true.
 pub(crate) fn materialize(
     top: usize,
+    progress: bool,
     profile: Profile,
     dict: &mut Dict,
     triples: &mut Vec<[Id; 3]>,
-) -> usize {
+) -> (usize, String) {
     let mut total = 0;
     let mut last: Option<Instant> = None;
     let profiler = Profiler::with_progress(move |p| {
         total += p.derived_count;
-        if last.is_none_or(|t| t.elapsed() >= PROGRESS_INTERVAL) {
+        if progress && last.is_none_or(|t| t.elapsed() >= PROGRESS_INTERVAL) {
             eprintln!(
                 "  round {}: +{} facts ({total} so far)",
                 p.round, p.derived_count
@@ -29,8 +31,7 @@ pub(crate) fn materialize(
     });
     let started = Instant::now();
     let (added, report) = materialize_profiled_with(profiler, profile, dict, triples);
-    eprint!("{}", render(&report, top, started.elapsed()));
-    added
+    (added, render(&report, top, started.elapsed()))
 }
 
 fn render(report: &Report, top: usize, elapsed: Duration) -> String {

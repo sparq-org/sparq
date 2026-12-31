@@ -60,6 +60,8 @@ let g = Graph::from_parts(dict, triples);
   Body equality resolves by substitution and numeric value comparison. Builtins use
   the N3 term evaluator. The term chainer handles list-valued facts, structural
   matching and documents with transitivity rules. `to_n3_source()` remains available for export.
+- **Datasets** — `dataset::materialize_dataset` reasons over each graph by itself, or with one
+  graph's ontology in all of them. `dataset::reason_each_graph` does it with any reasoner.
 - **Incremental maintenance** — `MaterializedGraph` (and `MaterializedN3Graph` for stratified
   N3 rules, negation included) follows inserts/deletes; cost scales with the change.
 - **Stratified Datalog** (opt-in `datalog`) — a small native rule dialect (RDFox-parity
@@ -91,16 +93,14 @@ let g = Graph::from_parts(dict, triples);
   engine drives, supplying the reasoner's own key projection + budget monomorphically.
   Also covers the OWL-RL semi-naive Δ⋈full adjacency (`prp-fp`, `prp-ifp`, `prp-trp`): a
   persistent `DeltaAdj` (two `DeltaTable`s, `sq-qonbz.2`) replaces the per-round `FxHashMap`
-  probes — same closure output, only the join machinery changes.
-  Off by default; byte/bundle ratchets unchanged.
+  probes — same closure output, only the join machinery changes. Off by default.
 - **Shared term total order** (opt-in `substrate-compare`) — `compare::IdTerm` implements the
   substrate's `CompareTerm` for dictionary ids, so ordering entailed solutions
   (`compare::sort_ids` / `compare::compare_ids`) is parity-identical to the SPARQL engine's `ORDER BY`
   total order (pinned byte-for-byte against a real engine query by `tests/compare_parity.rs`).
   Since sq-wjl8i this is a genuine TOTAL order across mixed literal kinds — kind-first rank,
   exact mixed-tier numeric ties, NaN totalised first (see the substrate `compare` docs).
-  Monomorphic (no trait object on the sort loop) and purely additive — no materialiser calls
-  it, so the entailed closure and its emission order are unchanged. Off by default.
+  Monomorphic and purely additive: no materialiser calls it. Off by default.
 - **Compiled rules** (opt-in `compiled-rules`) — `n3::compiled` evaluates rules over
   `[Id; 3]` facts on the same kernel with N3 limits. Supports store-scoped `log:includes` and
   `log:notIncludes`, selected `log:` and `string:` builtins and RDF 1.2 triple terms

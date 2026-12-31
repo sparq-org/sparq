@@ -2,11 +2,13 @@
 // MS-G2 (sq-8wbn): make `// SAFETY:` mandatory on every first-party unsafe block.
 #![warn(clippy::undocumented_unsafe_blocks)]
 
+use closure::{place, Closure, SchemaGraph};
 use sparq_core::dict::{Dict, Id};
 use std::io::Read;
 use std::time::Instant;
 
 mod args;
+mod closure;
 mod input;
 #[cfg(feature = "reason-profile")]
 mod reason_profile;
@@ -1175,53 +1177,50 @@ fn cmd_compare_compress(args: &[String]) {
     }
 }
 
-/// All reasoning profiles produce dictionary IDs before any query indexes are built.
-struct Closure {
-    dict: Dict,
-    triples: Vec<[Id; 3]>,
-}
-
-impl Closure {
-    /// An unbound graph scan visits distinct rows in SPO ID order.
-    fn sort_for_scan(&mut self) {
-        self.triples.sort_unstable();
-        self.triples.dedup();
-    }
-
-    fn into_graph(self, profile: StoreProfile) -> sparq_core::Graph {
-        let graph = sparq_core::Graph::from_parts(self.dict, self.triples);
-        apply_store_profile(graph, profile)
-    }
-}
-
-/// Parse the input, run `materialize` for `profile` and report the expansion.
+/// Load the input, run `materialize` for `profile` and report the expansion. `materialize`
+/// returns the number of new triples and a text to print for the graph.
 fn load_reasoned(
     path: &str,
     format: &str,
+    schema: &SchemaGraph,
     profile: sparq_reason::Profile,
-    materialize: impl FnOnce(sparq_reason::Profile, &mut Dict, &mut Vec<[Id; 3]>) -> usize,
+    materialize: impl Fn(sparq_reason::Profile, &mut Dict, &mut Vec<[Id; 3]>) -> (usize, String) + Sync,
 ) -> Closure {
-    let (mut dict, mut triples) = input::parse_triples(path, format);
-    let base = triples.len();
-    let t = Instant::now();
-    let added = materialize(profile, &mut dict, &mut triples);
+    let reasoned = closure::reason(path, format, schema, |dict, triples| {
+        let (added, text) = materialize(profile, dict, triples);
+        // OWL: report any detected inconsistency (cax-dw/cls-com/eq-diff/cls-nothing clashes).
+        let clashes = match profile {
+            sparq_reason::Profile::OwlRl => sparq_reason::inconsistencies(dict, triples),
+            _ => Vec::new(),
+        };
+        (added, text, clashes)
+    });
+    let (base, total) = reasoned.sizes();
+    let graphs = &reasoned.graphs;
+    let added = match &graphs[..] {
+        // The document can state a triple twice, so its length is no measure.
+        [one] => one.result.0,
+        _ => total - base,
+    };
     eprintln!(
-        "reasoned [{:?}]: {base} -> {} triples (+{added} entailed) in {:.3}s",
-        profile,
-        triples.len(),
-        t.elapsed().as_secs_f64()
+        "reasoned [{profile:?}]: {base} -> {total} triples (+{added} entailed) in {:.3}s{}",
+        reasoned.seconds,
+        reasoned.note(schema),
     );
-    // OWL: report any detected inconsistency (cax-dw/cls-com/eq-diff/cls-nothing clashes).
-    if profile == sparq_reason::Profile::OwlRl {
-        let clashes = sparq_reason::inconsistencies(&dict, &triples);
+    for graph in graphs {
+        let (_, text, clashes) = &graph.result;
+        let place = place(graph, graphs.len());
+        if !text.is_empty() {
+            eprint!("{}{text}", if place.is_empty() { String::new() } else { format!("{}: ", place.trim_start()) });
+        }
         if !clashes.is_empty() {
-            eprintln!("INCONSISTENT — {} clash(es) detected:", clashes.len());
-            for c in &clashes {
+            eprintln!("INCONSISTENT — {} clash(es) detected{place}:", clashes.len());
+            for c in clashes {
                 eprintln!("  - {c}");
             }
         }
     }
-    Closure { dict, triples }
+    reasoned.closure
 }
 
 /// The query-only QL profile never enters the closure loader.
@@ -1241,8 +1240,11 @@ fn reason_flag(args: &[String]) -> Option<&str> {
 /// without the feature); `datalog:<rules.dlog>` runs a stratified-Datalog program over the
 /// parsed triples (opt-in `datalog` feature — see `load_datalog`, a code span for the same
 /// reason).
-fn load_with_reasoning(path: &str, format: &str, profile: &str) -> Closure {
+///
+/// `schema` names the graph of a dataset whose triples count as premises in all its graphs.
+fn load_with_reasoning(path: &str, format: &str, profile: &str, schema: &SchemaGraph) -> Closure {
     if profile.eq_ignore_ascii_case("n3") {
+        schema.refuse_for("the n3 profile");
         return load_n3(path);
     }
     // (sq-p4zci, design record research/stratified-datalog-rules.md §6 item 6)
@@ -1252,7 +1254,7 @@ fn load_with_reasoning(path: &str, format: &str, profile: &str) -> Closure {
     // different rule language in a different module, and there is no profile to fall back to.
     if let Some(rules) = datalog_rules_arg(profile) {
         #[cfg(feature = "datalog")]
-        return load_datalog(path, format, rules);
+        return load_datalog(path, format, rules, schema);
         #[cfg(not(feature = "datalog"))]
         {
             eprintln!(
@@ -1271,7 +1273,7 @@ fn load_with_reasoning(path: &str, format: &str, profile: &str) -> Closure {
     // falling back to `owl` would silently hand back an INCOMPLETE class hierarchy.
     if profile.eq_ignore_ascii_case("el") {
         #[cfg(feature = "el")]
-        return load_el_classified(path, format);
+        return el_classify(path, format, schema).closure;
         #[cfg(not(feature = "el"))]
         {
             eprintln!(
@@ -1288,7 +1290,9 @@ fn load_with_reasoning(path: &str, format: &str, profile: &str) -> Closure {
         );
         std::process::exit(2);
     });
-    load_reasoned(path, format, prof, sparq_reason::materialize)
+    load_reasoned(path, format, schema, prof, |profile, dict, triples| {
+        (sparq_reason::materialize(profile, dict, triples), String::new())
+    })
 }
 
 /// Take `reason`'s `--profile[=N]` flag (print the costliest N rules, default 10) out of `args`.
@@ -1313,12 +1317,22 @@ fn take_profile_flag(args: &mut Vec<String>) -> Option<usize> {
 
 /// [`load_with_reasoning`] with `--profile`: also print the `top` costliest rules.
 #[cfg_attr(not(feature = "reason-profile"), allow(unused_variables))]
-fn load_with_rule_costs(path: &str, format: &str, profile: &str, top: usize) -> Closure {
+fn load_with_rule_costs(
+    path: &str,
+    format: &str,
+    profile: &str,
+    schema: &SchemaGraph,
+    top: usize,
+) -> Closure {
     #[cfg(feature = "reason-profile")]
     match sparq_reason::Profile::parse(profile) {
-        Some(prof) => load_reasoned(path, format, prof, |p, dict, triples| {
-            reason_profile::materialize(top, p, dict, triples)
-        }),
+        Some(prof) => {
+            // The graphs of a dataset run at the same time, which would mix up their progress.
+            let progress = !input::may_have_named_graphs(path, format);
+            load_reasoned(path, format, schema, prof, |p, dict, triples| {
+                reason_profile::materialize(top, progress, p, dict, triples)
+            })
+        }
         None => {
             eprintln!("--profile covers the rdfs and owl profiles, not '{profile}'");
             std::process::exit(2);
@@ -1370,50 +1384,54 @@ fn datalog_rules_arg(profile: &str) -> Option<&str> {
 /// stratification checker naming a predicate on the cycle — never a silently mis-evaluated
 /// program. Both messages carry the RULES path, which the data-file path would not identify.
 #[cfg(feature = "datalog")]
-fn load_datalog(path: &str, format: &str, rules_path: &str) -> Closure {
+fn load_datalog(path: &str, format: &str, rules_path: &str, schema: &SchemaGraph) -> Closure {
     use sparq_reason::datalog;
     let rules_src = std::fs::read_to_string(rules_path).unwrap_or_else(|e| {
         eprintln!("error reading datalog rules {}: {}", rules_path, e);
         std::process::exit(1);
     });
-    let (mut dict, triples) = input::parse_triples(path, format);
-    let program = datalog::parse_program(&mut dict, &rules_src).unwrap_or_else(|e| {
-        eprintln!("datalog rule error in {}: {}", rules_path, e);
-        std::process::exit(1);
+    let reasoned = closure::reason(path, format, schema, |dict, triples| {
+        let program = datalog::parse_program(dict, &rules_src)
+            .map_err(|e| format!("datalog rule error in {rules_path}: {e}"))?;
+        // Check stratifiability BEFORE evaluating so a non-stratifiable program is rejected by
+        // the checker rather than after the data has been walked; `n_strata` is also what we
+        // report. (`eval` re-checks — the duplicate is over the RULES, not the data, so it is
+        // negligible.)
+        let strat = datalog::stratify(dict, &program)
+            .map_err(|e| format!("datalog stratification error in {rules_path}: {e}"))?;
+        // `eval` seeds its fact store with every input fact and only ever inserts, so the closure
+        // is a de-duplicated SUPERSET of the parsed facts. The derived count is therefore exact
+        // against the DISTINCT input: a document can state a triple twice.
+        triples.sort_unstable();
+        triples.dedup();
+        let distinct = triples.len();
+        *triples = datalog::eval(dict, triples, &program)
+            .map_err(|e| format!("datalog reasoning error: {e}"))?;
+        Ok::<_, String>((program.n_rules(), strat.n_strata(), distinct))
     });
-    // Check stratifiability BEFORE evaluating so a non-stratifiable program is rejected by the
-    // checker rather than after the data has been walked; `n_strata` is also what we report.
-    // (`eval` re-checks — the duplicate is over the RULES, not the data, so it is negligible.)
-    let strat = datalog::stratify(&dict, &program).unwrap_or_else(|e| {
-        eprintln!("datalog stratification error in {}: {}", rules_path, e);
-        std::process::exit(1);
-    });
-    // `eval` seeds its fact store with every input fact and only ever inserts, so the closure is
-    // a de-duplicated SUPERSET of the parsed facts. The derived count is therefore exact against
-    // the DISTINCT input (and the subtraction below cannot underflow) — `triples` may carry
-    // duplicates the closure collapses, and subtracting the raw parsed length would under-report
-    // the derivations by that many.
-    let distinct_in: std::collections::HashSet<[sparq_core::dict::Id; 3]> = triples.iter().copied().collect();
-    let base = distinct_in.len();
-    let t = Instant::now();
-    let closure = datalog::eval(&mut dict, &triples, &program).unwrap_or_else(|e| {
-        eprintln!("datalog reasoning error: {}", e);
-        std::process::exit(1);
-    });
-    eprintln!(
-        "reasoned [datalog {}]: {} rule(s) in {} stratum/strata; {} -> {} distinct triples (+{} derived) in {:.3}s",
-        rules_path,
-        program.n_rules(),
-        strat.n_strata(),
-        base,
-        closure.len(),
-        closure.len() - base,
-        t.elapsed().as_secs_f64()
-    );
-    Closure {
-        dict,
-        triples: closure,
+    let mut of_program = (0, 0, 0);
+    for graph in &reasoned.graphs {
+        of_program = *graph.result.as_ref().unwrap_or_else(|e| {
+            eprintln!("{e}{}", place(graph, reasoned.graphs.len()));
+            std::process::exit(1);
+        });
     }
+    let (rules, strata, distinct) = of_program;
+    let (before, total) = reasoned.sizes();
+    // The graphs of a dataset have no triple twice.
+    let base = if reasoned.graphs.len() == 1 { distinct } else { before };
+    eprintln!(
+        "reasoned [datalog {}]: {} rule(s) in {} stratum/strata; {} -> {} distinct triples (+{} derived) in {:.3}s{}",
+        rules_path,
+        rules,
+        strata,
+        base,
+        total,
+        total - base,
+        reasoned.seconds,
+        reasoned.note(schema),
+    );
+    reasoned.closure
 }
 
 /// Parse a Notation3 document (facts + `{…}=>{…}` rules) and run the rule closure.
@@ -1426,13 +1444,15 @@ fn load_n3(path: &str) -> Closure {
         std::process::exit(1);
     });
     eprintln!("reasoned [N3]: {} ground triples in closure in {:.3}s", triples.len(), t.elapsed().as_secs_f64());
-    Closure { dict, triples }
+    Closure::One { dict, triples }
 }
 
-/// (sq-2ch27, Phase E6) Parse `path` and materialize the OWL 2 EL subsumption lattice
-/// into the parsed triples via `sparq_reason_el::classify_graph`, returning the `(Dict, triples)`
-/// pair plus the classifier's [`sparq_reason_el::Report`]. Shared by the `--reason el` load path
-/// and the `classify` subcommand so the two cannot drift.
+/// (sq-2ch27, Phase E6) Load `path` and materialize the OWL 2 EL subsumption lattice of each of
+/// its graphs via `sparq_reason_el::classify_graph`, with the classifier's
+/// [`sparq_reason_el::Report`] for each. Shared by the `--reason el` load path and the `classify`
+/// subcommand so the two cannot drift. The derived `rdfs:subClassOf` / `rdfs:subPropertyOf` edges
+/// are ordinary triples, so a query over them is plain BGP evaluation — exactly like the RL
+/// `scm-*` output.
 ///
 /// SCOPE: the CLI pulls `sparq-reason-el` with `rbox` but WITHOUT `cdomain`, so the lattice is
 /// complete for the E1+E2 fragment (CR1–CR6 class saturation + the CR10/CR11 role automaton),
@@ -1442,24 +1462,43 @@ fn load_n3(path: &str) -> Closure {
 /// EL is SOUND but complete only for the fragment it recognises, so a non-zero `skipped_axioms`
 /// (or a non-regular RBox) means the emitted lattice may be incomplete for those axioms.
 #[cfg(feature = "el")]
-fn el_classify_parts(
+fn el_classify(
     path: &str,
     format: &str,
-) -> (sparq_core::dict::Dict, Vec<[sparq_core::dict::Id; 3]>, sparq_reason_el::Report) {
-    let (mut dict, mut triples) = input::parse_triples(path, format);
-    let base = triples.len();
-    let t = Instant::now();
-    let report = sparq_reason_el::classify_graph(&mut dict, &mut triples);
+    schema: &SchemaGraph,
+) -> closure::Reasoned<sparq_reason_el::Report> {
+    let reasoned = closure::reason(path, format, schema, sparq_reason_el::classify_graph);
+    let graphs = &reasoned.graphs;
+    let sum = |of: fn(&sparq_reason_el::Report) -> usize| -> usize {
+        graphs.iter().map(|graph| of(&graph.result)).sum()
+    };
+    let (base, total) = reasoned.sizes();
+    let added = match schema {
+        SchemaGraph::None => format!(
+            "+{} rdfs:subClassOf, +{} rdfs:subPropertyOf",
+            sum(|report| report.emitted_subsumptions),
+            sum(|report| report.emitted_role_subsumptions),
+        ),
+        // A report also counts what follows from the shared graph alone, which is not repeated.
+        _ => format!("+{} entailed", total - base),
+    };
     eprintln!(
-        "classified [OWL 2 EL]: {base} -> {} triples (+{} rdfs:subClassOf, +{} rdfs:subPropertyOf) in {:.3}s",
-        triples.len(),
-        report.emitted_subsumptions,
-        report.emitted_role_subsumptions,
-        t.elapsed().as_secs_f64()
+        "classified [OWL 2 EL]: {base} -> {total} triples ({added}) in {:.3}s{}",
+        reasoned.seconds,
+        reasoned.note(schema),
     );
+    for graph in graphs {
+        el_notes(&graph.result, &place(graph, graphs.len()));
+    }
+    reasoned
+}
+
+/// What the classifier could not do, and the contradictions it found, on stderr.
+#[cfg(feature = "el")]
+fn el_notes(report: &sparq_reason_el::Report, place: &str) {
     if report.skipped_axioms > 0 {
         eprintln!(
-            "  NOTE: {} class axiom(s) used a construct this build does NOT reason over and were NOT applied\n\
+            "  NOTE: {} class axiom(s){place} used a construct this build does NOT reason over and were NOT applied\n\
              \x20       — either outside EL entirely (union / complement / allValuesFrom / cardinality /\n\
              \x20         multi-individual oneOf, which need a different calculus), or IN OWL 2 EL but\n\
              \x20         deferred here: this CLI enables `rbox` and NOT `cdomain`, so every concrete-domain\n\
@@ -1470,32 +1509,20 @@ fn el_classify_parts(
     }
     if report.rbox_non_regular {
         eprintln!(
-            "  NOTE: the told RBox is NOT regular (a property-chain cycle, which OWL 2's global\n\
+            "  NOTE: the told RBox{place} is NOT regular (a property-chain cycle, which OWL 2's global\n\
              \x20       restrictions forbid). Every derived subsumption is still sound, but the EL+\n\
              \x20       completeness argument assumes regularity — this classification may be INCOMPLETE."
         );
     }
     if report.unsatisfiable_classes > 0 {
         eprintln!(
-            "  {} named class(es) are UNSATISFIABLE (⊑ owl:Nothing).",
+            "  {} named class(es){place} are UNSATISFIABLE (⊑ owl:Nothing).",
             report.unsatisfiable_classes
         );
     }
     if report.thing_unsatisfiable {
-        eprintln!("  owl:Thing ⊑ owl:Nothing — the TBox forces EVERY class to be empty.");
+        eprintln!("  owl:Thing ⊑ owl:Nothing{place} — the TBox forces EVERY class to be empty.");
     }
-    (dict, triples, report)
-}
-
-/// (sq-2ch27, Phase E6) The `--reason el` load path returns the lattice-augmented
-/// triples. The derived `rdfs:subClassOf` / `rdfs:subPropertyOf`
-/// edges are ordinary triples, so the subsequent query is plain BGP evaluation — exactly like
-/// the RL `scm-*` output, just complete for the E1+E2 fragment (see `el_classify_parts` for the
-/// `cdomain` deferral that keeps this short of full OWL 2 EL).
-#[cfg(feature = "el")]
-fn load_el_classified(path: &str, format: &str) -> Closure {
-    let (dict, triples, _) = el_classify_parts(path, format);
-    Closure { dict, triples }
 }
 
 /// (sq-2ch27, Phase E6) `classify <data-file> <format> [out.nt]` — run the OWL 2 EL
@@ -1518,32 +1545,43 @@ fn cmd_classify(args: &[String]) {
     if let Some(out) = args.get(4) {
         refuse_output_in_store(out);
     }
-    let (dict, triples, report) = el_classify_parts(path, format);
-    println!("triples\t{}", triples.len());
-    println!("named_classes\t{}", report.named_classes);
-    println!("emitted_subclassof\t{}", report.emitted_subsumptions);
-    println!("emitted_subpropertyof\t{}", report.emitted_role_subsumptions);
-    println!("skipped_axioms\t{}", report.skipped_axioms);
-    println!("unsatisfiable_classes\t{}", report.unsatisfiable_classes);
-    println!("thing_unsatisfiable\t{}", report.thing_unsatisfiable);
-    println!("rbox_non_regular\t{}", report.rbox_non_regular);
+    let reasoned = el_classify(path, format, &SchemaGraph::None);
+    for graph in &reasoned.graphs {
+        // Several graphs: one report each, headed by the graph's name.
+        if reasoned.graphs.len() > 1 {
+            match &graph.graph {
+                None => println!("graph\tdefault"),
+                Some(name) => println!("graph\t{name}"),
+            }
+        }
+        let report = &graph.result;
+        println!("triples\t{}", graph.after);
+        println!("named_classes\t{}", report.named_classes);
+        println!("emitted_subclassof\t{}", report.emitted_subsumptions);
+        println!("emitted_subpropertyof\t{}", report.emitted_role_subsumptions);
+        println!("skipped_axioms\t{}", report.skipped_axioms);
+        println!("unsatisfiable_classes\t{}", report.unsatisfiable_classes);
+        println!("thing_unsatisfiable\t{}", report.thing_unsatisfiable);
+        println!("rbox_non_regular\t{}", report.rbox_non_regular);
+    }
     if let Some(out) = args.get(4) {
-        write_closure(out, &dict, triples);
+        write_closure(out, &reasoned.closure);
         eprintln!("wrote classified graph to {out}");
     }
 }
 
 /// `reason <data-file> <format> <profile> [out.nt]` — materialize the entailed closure and
-/// report the expansion; with `out.nt`, write the full closure as N-Triples. `--profile[=N]`
-/// also reports what each rule cost.
+/// report the expansion; with `out.nt`, write the full closure as N-Triples, or as N-Quads when
+/// the input has named graphs. `--profile[=N]` also reports what each rule cost.
 fn cmd_reason(args: &[String]) {
     let mut args = args.to_vec();
     let rule_costs = take_profile_flag(&mut args);
+    let schema = SchemaGraph::take(&mut args);
     let (path, format, profile) = match (args.get(2), args.get(3), args.get(4)) {
         (Some(p), Some(f), Some(pr)) => (p.as_str(), f.as_str(), pr.as_str()),
         _ => {
             eprintln!(
-                "usage: sparq-cli reason <data-file> <format> <rdfs|owl|n3|el|datalog:<rules.dlog>> [out.nt] [--profile[=N]]\nFor OWL 2 QL use query --reason ql (no closure)."
+                "usage: sparq-cli reason <data-file> <format> <rdfs|owl|n3|el|datalog:<rules.dlog>> [out.nt] [--schema-graph <default|iri>] [--profile[=N]]\nFor OWL 2 QL use query --reason ql (no closure)."
             );
             std::process::exit(2);
         }
@@ -1582,8 +1620,8 @@ fn cmd_reason(args: &[String]) {
         refuse_output_in_store(out);
     }
     let mut closure = match rule_costs {
-        Some(top) => load_with_rule_costs(path, format, profile, top),
-        None => load_with_reasoning(path, format, profile),
+        Some(top) => load_with_rule_costs(path, format, profile, &schema, top),
+        None => load_with_reasoning(path, format, profile, &schema),
     };
     // With an output path the closure may itself go to stdout (#6466).
     let report = |count: usize| {
@@ -1598,31 +1636,27 @@ fn cmd_reason(args: &[String]) {
         StoreProfile::Raw => {
             closure.sort_for_scan();
             collect_after_load();
-            report(closure.triples.len());
-            if let Some(out) = out {
-                write_closure(out, &closure.dict, closure.triples);
-            }
         }
         StoreProfile::Compressed => {
-            let graph = closure.into_graph(store);
-            report(graph.len());
-            if let Some(out) = out {
-                write_closure(out, graph.dict(), graph.iter_ids());
-            }
+            closure = Closure::Dataset(apply_store_profile(closure.into_graph(), store));
         }
     }
+    report(closure.len());
     if let Some(out) = out {
+        write_closure(out, &closure);
         eprintln!("wrote closure to {out}");
     }
 }
 
-fn write_closure(out: &str, dict: &Dict, rows: impl IntoIterator<Item = [Id; 3]>) {
+/// Writes the triples of all graphs, those of named graphs as N-Quads lines.
+fn write_closure(out: &str, closure: &Closure) {
     let mut w = std::io::BufWriter::new(OutFile::create(out).unwrap_or_else(|e| {
         eprintln!("create {out}: {e}");
         std::process::exit(1);
     }));
     // On a write error the output is dropped (its fresh file removed) before exiting.
-    write_closure_rows(&mut w, dict, rows)
+    closure
+        .for_each_graph(|name, dict, rows| write_closure_rows(&mut w, name, dict, rows))
         .and_then(|()| finish_out(w))
         .unwrap_or_else(|e| {
             eprintln!("write {out}: {e}");
@@ -1632,10 +1666,12 @@ fn write_closure(out: &str, dict: &Dict, rows: impl IntoIterator<Item = [Id; 3]>
 
 fn write_closure_rows(
     w: &mut impl std::io::Write,
+    graph: Option<&oxrdf::Term>,
     dict: &Dict,
     rows: impl IntoIterator<Item = [Id; 3]>,
 ) -> std::io::Result<()> {
     use sparq_core::dict::{is_inline, TermParts};
+    let end = graph.map_or(".\n".to_owned(), |name| format!("{name} .\n"));
     for row in rows {
         for id in row {
             // NamedNode's Display encloses the verbatim IRI in angle brackets.
@@ -1651,7 +1687,7 @@ fn write_closure_rows(
             }
             write!(w, "{} ", dict.term(id))?;
         }
-        w.write_all(b".\n")?;
+        w.write_all(end.as_bytes())?;
     }
     Ok(())
 }
@@ -2211,10 +2247,13 @@ mod post_load_tests {
         triples.reverse();
         triples.extend_from_within(..);
         let oracle = sparq_core::Graph::from_parts(dict.clone(), triples.clone());
-        let mut closure = Closure { dict, triples };
+        let mut closure = Closure::One { dict, triples };
         closure.sort_for_scan();
-        let id = closure.dict.intern_iri("http://ex/é");
-        let sparq_core::dict::TermParts::Iri { suffix, .. } = closure.dict.term_parts(id) else {
+        let Closure::One { mut dict, triples } = closure else {
+            unreachable!()
+        };
+        let id = dict.intern_iri("http://ex/é");
+        let sparq_core::dict::TermParts::Iri { suffix, .. } = dict.term_parts(id) else {
             unreachable!()
         };
         let mut out = Capture {
@@ -2222,7 +2261,7 @@ mod post_load_tests {
             borrowed: false,
             bytes: Vec::new(),
         };
-        write_closure_rows(&mut out, &closure.dict, closure.triples).unwrap();
+        write_closure_rows(&mut out, None, &dict, triples).unwrap();
         assert_eq!(out.bytes, scan_bytes(&oracle));
         assert!(out.borrowed, "the IRI suffix was copied before writing");
     }
@@ -2776,7 +2815,7 @@ mod ql;
 
 const QUERY_USAGE: &str = "sparq-cli query <data-file> <format> <sparql> \
     [--format <table|tsv|csv|xml|json|ntriples>] [--count] [--shapes <shapes-file>] \
-    [--reason <rdfs|owl|n3|el|ql|datalog:<rules.dlog>>]\n    \
+    [--reason <rdfs|owl|n3|el|ql|datalog:<rules.dlog>>] [--schema-graph <default|iri>]\n    \
     --reason ql rewrites conjunctive SELECT/ASK queries (workspace build with --features ql)\n    \
     QL requires another atom on each owl:Thing subject and permits up to 100,000 distinct CQs.";
 
@@ -2789,7 +2828,13 @@ const QUERY_FLAGS: [(&str, bool); 4] = [
 ];
 
 fn cmd_query(args: &[String]) {
+    let mut args = args.to_vec();
+    let schema = SchemaGraph::take(&mut args);
+    let args = &args[..];
     let profile = reason_flag(args);
+    if profile.is_none() {
+        schema.refuse_for("a query without --reason");
+    }
     let count_only = args.iter().any(|a| a == "--count");
     let out_fmt = out_format_flag(args);
     let shapes = shapes_flag(args);
@@ -2800,6 +2845,7 @@ fn cmd_query(args: &[String]) {
     };
     let g = match profile {
         Some(p) if p.eq_ignore_ascii_case("ql") => {
+            schema.refuse_for("the ql profile");
             #[cfg(feature = "ql")]
             {
                 if shapes.is_some() {
@@ -2819,7 +2865,10 @@ fn cmd_query(args: &[String]) {
                 std::process::exit(2);
             }
         }
-        Some(p) => load_with_reasoning(path, format, p).into_graph(store_profile_from_env()),
+        Some(p) => {
+            let closure = load_with_reasoning(path, format, p, &schema);
+            apply_store_profile(closure.into_graph(), store_profile_from_env())
+        }
         None => load(path, format),
     };
 

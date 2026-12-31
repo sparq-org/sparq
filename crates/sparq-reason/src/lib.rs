@@ -4,6 +4,7 @@
 use rustc_hash::{FxHashMap, FxHashSet};
 use sparq_core::dict::{Dict, Id};
 
+pub mod dataset;
 mod incremental;
 // sq-pbz04.1.2 (epic sq-pbz04.1) — the opt-in substrate seam-3 adoption: the
 // SHARED SPARQL term total order (`sparq_substrate::compare`) implemented for the

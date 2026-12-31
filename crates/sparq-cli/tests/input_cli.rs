@@ -200,11 +200,12 @@ fn reasoning_reads_what_a_plain_query_reads() {
     assert_eq!(dir.ok(&args).0, "c http://ex/A http://ex/B");
 
     dir.file("d.nq", DATASET);
-    let (found, err) = dir.ok(&[
-        "query", "d.nq", "nq", OBJECTS, "--reason", "rdfs", "--format", "csv",
-    ]);
-    assert_eq!(found, "o default one");
-    assert!(err.contains("works on one graph"), "{err}");
+    for (query, found) in [(OBJECTS, "o default"), (GRAPHS, "g,o http://ex/g,one")] {
+        let args = [
+            "query", "d.nq", "nq", query, "--reason", "rdfs", "--format", "csv",
+        ];
+        assert_eq!(dir.ok(&args).0, found);
+    }
 }
 
 #[test]

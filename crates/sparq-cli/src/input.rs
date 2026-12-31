@@ -96,24 +96,32 @@ pub(crate) fn with_base<T>(
     })
 }
 
-/// The triples of a document for a reasoner, which works on one graph. Exits on an error.
+/// The document as a dataset, or `None` when its format holds one graph only. Exits on an error.
+pub(crate) fn dataset(path: &str, format: &str) -> Option<Graph> {
+    may_have_named_graphs(path, format).then(|| load_quiet_raw(path, format))
+}
+
+/// Whether the document can hold named graphs, by its format and its name.
+pub(crate) fn may_have_named_graphs(path: &str, format: &str) -> bool {
+    !is_hdt(path, format) && has_named_graphs(rdf_format(format))
+}
+
+/// Whether the document is an HDT archive, by its format or its name.
+fn is_hdt(path: &str, format: &str) -> bool {
+    format == "hdt" || path.ends_with(".hdt") || path.ends_with(".hdt.gz")
+}
+
+/// The triples of a document that holds one graph, for a reasoner. Exits on an error.
 pub(crate) fn parse_triples(path: &str, format: &str) -> (Dict, Vec<[Id; 3]>) {
-    let format = if path.ends_with(".hdt") || path.ends_with(".hdt.gz") {
-        "hdt"
-    } else {
-        rdf_format(format)
-    };
-    if format == "hdt" {
-        let graph = load_quiet_raw(path, format);
+    if is_hdt(path, format) {
+        let graph = load_quiet_raw(path, "hdt");
         return (graph.dict().clone(), graph.iter_ids().collect());
     }
+    let format = rdf_format(format);
     let text = read_text(path).unwrap_or_else(|e| {
         eprintln!("error reading {path}: {e}");
         std::process::exit(1);
     });
-    if has_named_graphs(format) {
-        eprintln!("note: reasoning works on one graph; triples in named graphs of {path} count as part of it");
-    }
     with_base(path, format, |base| match base {
         Some(base) => Graph::parse_to_triples_with_base(&text, format, base),
         None => Graph::parse_to_triples(&text, format),

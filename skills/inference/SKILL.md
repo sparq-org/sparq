@@ -425,6 +425,30 @@ error on expiry. Caller count and size caps still apply.
 
 **Compiled-rules triple terms (`sq-6d43t`).** A GROUND `<< s p o >>` is an ordinary symbol-table constant anywhere (fact, pattern position, builtin argument, conclusion): `bind` interns it through the Dict's content-addressed RDF 1.2 triple-term path, so it resolves to the SAME id a store-loaded `<<( s p o )>>` carries. A quotation that still contains VARIABLES is admitted in PREMISE positions and compiles to a component-indexed unpack step — the enclosing join binds the candidate's triple-term id, then the unpack reads its three component ids straight out of the dictionary record (no term reconstruction, no allocation) and binds first occurrences / filters already-bound variables and constants, left to right, nesting through the OBJECT. Three shapes are deliberately loud `compile` errors instead: a quotation with variables inside a `log:notIncludes` body (the anti-join runs a flat list of plain patterns), a quotation with variables in a CONCLUSION (minting a triple term from bound components can violate RDF 1.2's structural constraints at derivation time, which `eval` has no channel to report), and a nested quotation in SUBJECT position (no dictionary triple term can have a triple-term subject, so such a pattern could only ever fire zero times). Each falls back to `reason_n3`, which handles all three.
 
+## Datasets: each graph by itself (`sparq_reason::dataset`)
+
+Entailment is defined for one graph, so in a dataset nothing follows from two graphs together, and a conclusion belongs to the graph that has its premises ([SPARQL 1.1 Entailment Regimes](https://www.w3.org/TR/sparql11-entailment/)). `materialize_dataset` expands each graph of a `sparq_core::Graph` in place that way:
+
+```rust
+use sparq_core::Graph;
+use sparq_reason::dataset::{materialize_dataset, Schema};
+use sparq_reason::Profile;
+
+let mut dataset = Graph::load_dataset(trig_text, "trig")?;
+let graphs = materialize_dataset(Profile::OwlRl, &mut dataset, Schema::DefaultGraph)?;
+for g in &graphs {
+    // `graph` is `None` for the default graph; `result` has its OWL RL contradictions.
+    eprintln!("{:?}: {} -> {} triples, {:?}", g.graph, g.before, g.after, g.result);
+}
+# Ok::<(), String>(())
+```
+
+- **`Schema`** says where the ontology is. `Schema::InEachGraph` uses each graph's own triples only. `Schema::DefaultGraph` and `Schema::NamedGraph(&name)` make one graph's triples premises in all the others. What follows from the ontology alone stays in its graph, so it is not repeated in each data graph.
+- **`reason_each_graph(&mut dataset, schema, |dict, triples| …)`** does the same with any other reasoner that extends a dictionary and triples, such as `sparq_reason_el::classify_graph` or a Datalog program. It returns the closure's result for each graph. Rules with negation are safe with a shared schema: they see the ontology's triples, not its conclusions.
+- The named graphs of a store opened from a directory change only through its log, so such a dataset is refused, unchanged. Reason over a `Graph::fork` of it.
+- In the CLI: `reason data.trig trig owl out.nq --schema-graph http://ex/ontology`, or the same flag on `query … --reason`.
+- `materialize`, `MaterializedGraph` and the other entry points work on one graph.
+
 ## RIF-Core rule front-end (opt-in `rif-core` feature, `sparq_reason::rif`)
 
 Enable `features = ["rif-core"]` for the [W3C RIF-Core](https://www.w3.org/TR/rif-core/)
