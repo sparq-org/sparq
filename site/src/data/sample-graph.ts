@@ -98,7 +98,7 @@ export const BUILTIN_DATASETS: BuiltinDataset[] = [
   {
     id: "social",
     label: "Social graph (default)",
-    description: "People, ages, cities and foaf:knows links — the REPL's default.",
+    description: "People, ages, cities and foaf:knows links — the sample for these queries.",
     text: SAMPLE_TURTLE,
     format: "turtle",
   },
@@ -129,7 +129,7 @@ export interface ExampleQuery {
 // Each query is real and runs against the default social graph (ex:alice & friends).
 export const EXAMPLE_QUERIES: ExampleQuery[] = [
   {
-    // The prefilled default: a focused look at ex:alice — name, age, and who she knows.
+    // The Capabilities example takes a focused look at ex:alice — name, age, and who she knows.
     label: "ex:alice profile",
     sparql: `PREFIX ex:   <http://example.org/>
 PREFIX foaf: <http://xmlns.com/foaf/0.1/>
@@ -186,7 +186,7 @@ SELECT ?name WHERE {
 ASK { ?s foaf:age ?age . FILTER(?age > 40) }`,
   },
   {
-    // CONSTRUCT: derive a symmetric :friendOf graph from the directed foaf:knows links.
+    // CONSTRUCT: copy the directed foaf:knows links as ex:friendOf.
     label: "CONSTRUCT friend-of graph",
     sparql: `PREFIX ex:   <http://example.org/>
 PREFIX foaf: <http://xmlns.com/foaf/0.1/>

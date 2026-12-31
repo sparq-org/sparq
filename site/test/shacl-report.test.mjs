@@ -27,7 +27,7 @@ const DATATYPE_VIOLATION = {
       sourceConstraintComponent:
         "http://www.w3.org/ns/shacl#DatatypeConstraintComponent",
       severity: "http://www.w3.org/ns/shacl#Violation",
-      message: "ex:age must be exactly one xsd:integer",
+      message: "ex:age is required and each value must be an xsd:integer",
     },
   ],
 };
@@ -93,7 +93,7 @@ test("reportToTurtle emits the per-violation W3C vocabulary", () => {
   );
   assert.match(
     ttl,
-    /sh:resultMessage "ex:age must be exactly one xsd:integer"/,
+    /sh:resultMessage "ex:age is required and each value must be an xsd:integer"/,
   );
   // The blank-node and the report both terminate correctly.
   assert.match(ttl, /\] \./);
