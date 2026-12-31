@@ -9,9 +9,9 @@
  "reruns": 2,
  "built_with": "",
  "fixes_main": "",
- "note": "waits for #7993, which is before it: they conflict",
+ "note": "conflicts with main, resolve it and get the new head reviewed",
  "side_check_ok": "",
- "state": "waiting",
+ "state": "stuck",
  "requested": [
   52666579564,
   2
