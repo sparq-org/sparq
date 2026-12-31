@@ -6,9 +6,10 @@
 //! authenticated-agent-wide grants.
 //!
 //! # AC shape stressed
-//! - **Temporal ODRL constraints** (`odrl:dateTime` embargo-until): every dataset resource
-//!   carries an embargo window that gates read access. WAC and ACP cannot express these
-//!   constraints; all embargo intents are ODRL-only in the expressibility matrix.
+//! - **Temporal ODRL constraints** (`odrl:dateTime` embargo-until): about half of the
+//!   datasets have an embargo window that gates read access, the others are public. WAC
+//!   and ACP cannot express these constraints; all embargo intents are ODRL-only in the
+//!   expressibility matrix.
 //! - **Very large flat groups**: `members_per_group` drives consortium membership roll size
 //!   (no nesting depth needed — flat consortium list).
 //! - **Authenticated-agent-wide grants**: instruments and membership rolls are visible to
@@ -30,15 +31,13 @@
 //! table ([`crate::oracle`]). It never calls sparq's N3 rule engine, `AclIndex`, or
 //! `sparq-policy` evaluator.
 
-use rand::prelude::SmallRng;
-use rand::{Rng, SeedableRng};
-
 use crate::oracle::evaluate;
 use crate::project_mgmt::ChurnStep;
+use crate::rng::SplitMix64;
 use crate::workload::AclWrite;
 use crate::{
     compile_acp, compile_odrl, compile_wac, statement, AcModel, AccessMode, Audience,
-    CompiledPolicy, Condition, Decision, Effect, ExpectedDecision, Expressibility, GenParams,
+    CompiledPolicy, Condition, Effect, ExpectedDecision, Expressibility, GenParams,
     GroupMemberships, IntentRow, QueryClass, QueryFixture, QuerySolution, Request, Scope, RDF_TYPE,
 };
 
@@ -71,7 +70,7 @@ struct DatasetResource {
     institution_idx: usize,
     /// Embargo end time (epoch seconds, pinned clock). `None` = no embargo (public).
     embargo_end_secs: Option<i64>,
-    /// The consortium membership group IRI that may read this after embargo.
+    /// The consortium membership group IRI that may read this during the embargo.
     group_uri: String,
 }
 
@@ -132,7 +131,7 @@ pub struct ConsortiumDataset {
 ///
 /// # Invariants
 /// - **Determinism**: same `params` → same output on every call, platform, and rustc
-///   version. Only `SmallRng::seed_from_u64(params.seed)` is used for randomness; no
+///   version. Only `SplitMix64::new(params.seed)` is used for randomness; no
 ///   wall-clock, thread ID, or OS entropy enters the output path.
 /// - **Pinned clock**: embargo windows use the pinned epoch constant (`PINNED_EPOCH_SECS`,
 ///   the instant at which the oracle evaluates every condition) as the reference, not `SystemTime::now()`. This guarantees
@@ -156,39 +155,30 @@ pub struct ConsortiumDataset {
 pub fn generate(params: &GenParams) -> ConsortiumDataset {
     params.validate().expect("GenParams must be valid");
 
-    let mut rng = SmallRng::seed_from_u64(params.seed);
+    let mut rng = SplitMix64::new(params.seed);
 
     // ── 1. Derive counts from scale factor ────────────────────────────────────────────
-    let n_institutions = (2 + params.sf as usize).min(16);
-    let datasets_per_institution = (4 * params.sf as usize).max(4);
-    let papers_per_institution = (2 * params.sf as usize).max(2);
-    let n_instruments = (2 + params.sf as usize).max(2);
+    let n_institutions = 2 + params.sf as usize;
+    let datasets_per_institution = 4;
+    let papers_per_institution = 2;
+    let n_instruments = 2 + params.sf as usize;
     let members_per_group = (params.members_per_group as usize).max(2);
-    let n_agents = (params.n_agents as usize).max(4);
 
     let base = "https://consortium.example/";
 
     // ── 2. Build membership rolls (flat groups, one per institution) ───────────────────
     let mut rolls: Vec<MembershipRoll> = Vec::with_capacity(n_institutions);
-    let mut all_agents: Vec<String> = Vec::with_capacity(n_agents);
 
     for inst_idx in 0..n_institutions {
         let group_uri = format!("{base}inst{inst_idx}/members");
         let mut members: Vec<String> = Vec::with_capacity(members_per_group);
         for m_idx in 0..members_per_group {
-            let agent = format!("{base}agents/inst{inst_idx}-m{m_idx}");
-            members.push(agent.clone());
-            if all_agents.len() < n_agents {
-                all_agents.push(agent);
-            }
+            members.push(format!("{base}agents/inst{inst_idx}-m{m_idx}"));
         }
         rolls.push(MembershipRoll { group_uri, members });
     }
-    // Pad all_agents to n_agents with cross-institution agents.
-    while all_agents.len() < n_agents {
-        let idx = all_agents.len();
-        all_agents.push(format!("{base}agents/extra{idx}"));
-    }
+    // Members belong to a group and are logged in, which is all that instruments ask for.
+    let member = rolls[0].members[0].clone();
 
     let group_memberships: GroupMemberships = rolls
         .iter()
@@ -206,16 +196,11 @@ pub fn generate(params: &GenParams) -> ConsortiumDataset {
         let group_uri = roll.group_uri.clone();
         for ds_idx in 0..datasets_per_institution {
             let uri = format!("{base}inst{inst_idx}/datasets/ds{ds_idx}");
-            // Deterministically decide embargo: ~60% have embargo.
-            let has_embargo = rng.gen_bool(0.6);
-            let embargo_end_secs = if has_embargo {
-                // Embargo windows: some already expired (before pinned epoch),
-                // some in the future (after). The churn workload flips future ones.
-                let offset_days: i64 = rng.gen_range(-30_i64..180_i64);
-                Some(PINNED_EPOCH_SECS + offset_days * DAY_SECS)
-            } else {
-                None // No embargo — public data.
-            };
+            // About half of them are public, the others will be when their embargo ends. The
+            // first has one always, for the churn workload to end.
+            let embargoed = datasets.is_empty() || rng.chance(0.5);
+            let embargo_end_secs =
+                embargoed.then(|| PINNED_EPOCH_SECS + i64::from(1 + rng.below(180)) * DAY_SECS);
             datasets.push(DatasetResource {
                 uri,
                 institution_idx: inst_idx,
@@ -437,20 +422,18 @@ pub fn generate(params: &GenParams) -> ConsortiumDataset {
 
     // For instruments: authenticated agents should be allowed.
     for instr in &instruments {
-        if let Some(agent) = all_agents.first() {
-            let req = Request {
-                agent: agent.clone(),
-                client: None,
-                resource: instr.uri.clone(),
-                mode: AccessMode::read_only(),
-            };
-            for model in [AcModel::Wac, AcModel::Acp, AcModel::Odrl] {
-                expected_decisions.push(ExpectedDecision {
-                    request: req.clone(),
-                    model: model.clone(),
-                    decision: evaluate(&model, &req, &intents, &group_memberships),
-                });
-            }
+        let req = Request {
+            agent: member.clone(),
+            client: None,
+            resource: instr.uri.clone(),
+            mode: AccessMode::read_only(),
+        };
+        for model in [AcModel::Wac, AcModel::Acp, AcModel::Odrl] {
+            expected_decisions.push(ExpectedDecision {
+                request: req.clone(),
+                model: model.clone(),
+                decision: evaluate(&model, &req, &intents, &group_memberships),
+            });
         }
     }
 
@@ -459,15 +442,14 @@ pub fn generate(params: &GenParams) -> ConsortiumDataset {
         &datasets,
         &papers,
         &instruments,
-        &all_agents[0],
+        &member,
         &intents,
         &group_memberships,
     );
 
     // ── 11. Build embargo-flip churn steps (W3) ───────────────────────────────────────
     //
-    // For each embargoed dataset whose embargo has NOT yet expired
-    // (embargo_end > PINNED_EPOCH), generate one flip step that:
+    // For each embargoed dataset, generate one flip step that:
     //  - removes the temporal ODRL policy triples
     //  - adds a new unconditional public-read permission across all models
     //  - records exact decision deltas (agents that change from Deny to Allow).
@@ -475,11 +457,6 @@ pub fn generate(params: &GenParams) -> ConsortiumDataset {
 
     for ds in &datasets {
         if let Some(embargo_end) = ds.embargo_end_secs {
-            if embargo_end <= PINNED_EPOCH_SECS {
-                // Already expired — not a meaningful churn (would produce no delta).
-                continue;
-            }
-
             // The ODRL permission row that will be removed (the temporal-conditioned one).
             let old_row = IntentRow {
                 audience: Audience::Group(ds.group_uri.clone()),
@@ -565,20 +542,6 @@ pub fn generate(params: &GenParams) -> ConsortiumDataset {
                 }
             }
 
-            // Always record at least one delta (post-flip external-agent ODRL state).
-            if expected_deltas.is_empty() {
-                expected_deltas.push(ExpectedDecision {
-                    request: ext_req.clone(),
-                    model: AcModel::Odrl,
-                    decision: evaluate(
-                        &AcModel::Odrl,
-                        &ext_req,
-                        &post_flip_intents,
-                        &group_memberships,
-                    ),
-                });
-            }
-
             embargo_flips.push(ChurnStep {
                 description: format!("Embargo lifted on <{}>", ds.uri),
                 writes: vec![AclWrite::Revoke(old_row), AclWrite::Grant(new_row)],
@@ -587,63 +550,6 @@ pub fn generate(params: &GenParams) -> ConsortiumDataset {
                 expected_deltas,
             });
         }
-    }
-
-    // Guarantee at least one embargo flip exists (design record §3, B5 invariant).
-    // If the RNG produced no future-embargo datasets, synthesise one deterministically.
-    if embargo_flips.is_empty() {
-        let synth_uri = format!("{base}synthetic/embargoed-ds");
-        let synth_end = PINNED_EPOCH_SECS + 90 * DAY_SECS; // 90 days in the future
-        let synth_group = format!("{base}synthetic/group");
-
-        let old_row = IntentRow {
-            audience: Audience::Group(synth_group.clone()),
-            scope: Scope::Resource,
-            mode: AccessMode::read_only(),
-            condition: Condition::Temporal {
-                start: epoch_secs_to_iso(PINNED_EPOCH_SECS),
-                end: epoch_secs_to_iso(synth_end),
-            },
-            effect: Effect::Allow,
-            resource_uri: synth_uri.clone(),
-        };
-        let old_odrl = compile_odrl(&old_row);
-
-        let new_row = IntentRow {
-            audience: Audience::Public,
-            scope: Scope::Resource,
-            mode: AccessMode::read_only(),
-            condition: Condition::None,
-            effect: Effect::Allow,
-            resource_uri: synth_uri.clone(),
-        };
-        let new_wac = compile_wac(&new_row);
-        let new_acp = compile_acp(&new_row, &group_memberships);
-        let new_odrl = compile_odrl(&new_row);
-
-        let ext_req = Request {
-            agent: format!("{base}external/stranger"),
-            client: None,
-            resource: synth_uri.clone(),
-            mode: AccessMode::read_only(),
-        };
-        let expected_deltas = vec![ExpectedDecision {
-            request: ext_req.clone(),
-            model: AcModel::Odrl,
-            decision: Decision::Allow,
-        }];
-
-        let mut delta_add = new_wac.nquads;
-        delta_add.extend(new_acp.nquads);
-        delta_add.extend(new_odrl.nquads);
-
-        embargo_flips.push(ChurnStep {
-            description: format!("Embargo lifted on <{synth_uri}> (synthetic)"),
-            writes: vec![AclWrite::Revoke(old_row), AclWrite::Grant(new_row)],
-            delta_add,
-            delta_remove: old_odrl.nquads,
-            expected_deltas,
-        });
     }
 
     ConsortiumDataset {
@@ -675,11 +581,8 @@ fn build_queries(
     intents: &[IntentRow],
     groups: &GroupMemberships,
 ) -> Vec<QueryFixture> {
-    // The first dataset under embargo, or the first one if none is.
-    let known = datasets
-        .iter()
-        .find(|d| d.embargo_end_secs.is_some())
-        .unwrap_or(&datasets[0]);
+    // The first dataset is always under embargo.
+    let known = &datasets[0];
     let title = known.title();
     let point = [(RDF_TYPE, SCHEMA_DATASET), (DCTERMS_TITLE, &title)].map(|(predicate, object)| {
         QuerySolution::new([&format!("<{predicate}>"), object], [&known.uri])

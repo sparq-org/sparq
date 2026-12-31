@@ -35,14 +35,12 @@
 //! **Only bead `sq-i6du2.2` edits this file.**
 //! All other beads in the `sq-i6du2` family leave it untouched.
 
-use rand::rngs::SmallRng;
-use rand::{Rng, SeedableRng};
-
+use crate::rng::SplitMix64;
 use crate::{
     compile_acp, compile_odrl, compile_wac, oracle_acp, oracle_odrl, oracle_wac, statement,
     AcModel, AccessMode, Audience, CompiledPolicy, Condition, Decision, Effect, ExpectedDecision,
-    Expressibility, GenParams, GroupMemberships, IntentRow, QueryClass, QueryFixture,
-    QuerySolution, Request, Scope, LDP_CONTAINS, RDF_TYPE,
+    Expressibility, GenParams, GroupMemberships, IntentRow, MixedAudience, QueryClass,
+    QueryFixture, QuerySolution, Request, Scope, LDP_CONTAINS, RDF_TYPE,
 };
 
 // ── Pod resource categories ─────────────────────────────────────────────────────────
@@ -63,8 +61,8 @@ struct PodResource {
 enum ResourceCategory {
     /// Public subset of the profile (foaf:Person metadata).
     PublicProfile,
-    /// Private resource (owner-only access).
-    Private,
+    /// Private resource (owner-only access), with a policy of its own or that of the pod.
+    Private { inherits: bool },
     /// Shared with a named group or specific agents.
     Shared,
     /// App-restricted: shared but only via a specific client app.
@@ -136,7 +134,7 @@ pub fn generate(params: &GenParams) -> PersonalDataset {
     params.validate().expect("GenParams validation failed");
 
     // Deterministic PRNG seeded from params.seed.
-    let mut rng = SmallRng::seed_from_u64(params.seed);
+    let mut rng = SplitMix64::new(params.seed);
 
     // ── Pod and agent URIs ────────────────────────────────────────────────────────
     let pod_base = format!("https://pod.example/user{}/", params.seed % 1000);
@@ -159,7 +157,6 @@ pub fn generate(params: &GenParams) -> PersonalDataset {
         params.group_nesting_depth,
         params.members_per_group,
         &agents,
-        &mut rng,
     );
 
     // ── Container tree ────────────────────────────────────────────────────────────
@@ -173,19 +170,15 @@ pub fn generate(params: &GenParams) -> PersonalDataset {
     let resources: Vec<PodResource> = (0..total_resources)
         .map(|i| {
             let container_idx = i / resources_per_container;
-            let roll: f32 = rng.gen();
-            let category = if roll < mix.public {
-                ResourceCategory::PublicProfile
-            } else if roll < mix.public + mix.private {
-                ResourceCategory::Private
-            } else {
-                // shared bucket: sub-divide into app-restricted and plain shared
-                let roll2: f32 = rng.gen();
-                if roll2 < app_restricted_fraction {
+            let category = match mix.draw(&mut rng) {
+                MixedAudience::Public => ResourceCategory::PublicProfile,
+                MixedAudience::Private => ResourceCategory::Private {
+                    inherits: !rng.chance(params.acl_coverage),
+                },
+                MixedAudience::Shared if rng.chance(app_restricted_fraction) => {
                     ResourceCategory::AppRestricted
-                } else {
-                    ResourceCategory::Shared
                 }
+                MixedAudience::Shared => ResourceCategory::Shared,
             };
 
             let container_uri = &containers[container_idx];
@@ -245,9 +238,10 @@ pub fn generate(params: &GenParams) -> PersonalDataset {
                     resource_uri: resource.uri.clone(),
                 });
             }
-            ResourceCategory::Private => {
-                // Private: owner-only (covered by pod-root subtree intent above;
-                // emit explicit resource-level for precision in the oracle).
+            // The pod-root subtree intent above lets only the owner in.
+            ResourceCategory::Private { inherits: true } => {}
+            ResourceCategory::Private { inherits: false } => {
+                // The same once more, in a policy of the resource itself.
                 intents.push(IntentRow {
                     audience: Audience::Agent(owner_uri.clone()),
                     scope: Scope::Resource,
@@ -448,15 +442,12 @@ fn build_containers(pod_base: &str, depth: u8) -> Vec<String> {
 /// Each parent group contains the child group's members (flattened for oracle use).
 ///
 /// # Determinism
-/// All agent indices are computed arithmetically from group index × `members_per_group`;
-/// `_rng` is accepted to reserve the parameter slot for future shape randomisation
-/// without breaking the function signature.
+/// All agent indices are computed arithmetically from group index × `members_per_group`.
 fn build_groups(
     pod_base: &str,
     nesting_depth: u8,
     members_per_group: u32,
     agents: &[String],
-    _rng: &mut SmallRng,
 ) -> Vec<Group> {
     let depth = (nesting_depth as usize).max(1);
     let mpg = (members_per_group as usize).max(1);
@@ -562,7 +553,7 @@ impl PodResource {
     fn describe(&self) -> [(&'static str, &'static str); 2] {
         let category = match self.category {
             ResourceCategory::PublicProfile => "<https://sparq.dev/vocab/bench#PublicProfile>",
-            ResourceCategory::Private => "<https://sparq.dev/vocab/bench#Private>",
+            ResourceCategory::Private { .. } => "<https://sparq.dev/vocab/bench#Private>",
             ResourceCategory::Shared => "<https://sparq.dev/vocab/bench#Shared>",
             ResourceCategory::AppRestricted => "<https://sparq.dev/vocab/bench#AppRestricted>",
         };

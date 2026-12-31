@@ -8,9 +8,8 @@ use sparq_core::dict::{split_lang_dir, Dict, Id};
 use sparq_core::Graph;
 
 use hdt::containers::ControlInfo;
-use hdt::header::Header;
 use hdt::{Hdt, IdKind};
-use std::io::BufRead;
+use std::io::{BufRead, Read};
 use std::path::Path;
 
 // Direct sparq-side decoder (plan levers H1–H4): one-shot SPO scan that
@@ -29,7 +28,7 @@ pub use decode::{graph_from_reader_timed, StageTimings};
 // via the `write` feature (it pulls the wrapped crate's `sophia` feature for the
 // section builders/writers). `save` (write.rs) encodes the FourSectDict PFC +
 // BitmapTriples sections DIRECTLY from sparq's in-memory dict + triples via
-// `encode::write_hdt` (the inverse of `decode`) — skipping the previous temporary
+// `encode::Archive` (the inverse of `decode`) — skipping the previous temporary
 // N-Triples round-trip entirely.
 #[cfg(feature = "write")]
 mod encode;
@@ -173,6 +172,9 @@ pub fn load_reader_via_upstream<R: BufRead>(reader: R) -> Result<Graph, Error> {
 ///
 /// (The wrapped `hdt` crate decodes the header during `Hdt::read` but keeps it
 /// private, so this re-reads the head of the stream — it is a few KB.)
+///
+/// Some writers put a file name into an IRI as it is, spaces included. A line that is not
+/// N-Triples for that or another reason is left out; the other lines are kept.
 pub fn header(path: impl AsRef<Path>) -> Result<Graph, Error> {
     let file = std::fs::File::open(path)?;
     header_reader(std::io::BufReader::new(file))
@@ -182,17 +184,40 @@ pub fn header(path: impl AsRef<Path>) -> Result<Graph, Error> {
 pub fn header_reader<R: BufRead>(reader: R) -> Result<Graph, Error> {
     with_hdt_stream(reader, |mut r| {
         ControlInfo::read(&mut r).map_err(hdt::hdt::Error::from)?;
-        let header = Header::read(&mut r).map_err(hdt::hdt::Error::from)?;
-        // The in-crate Header stores parsed triples whose Display is their
-        // N-Triples line (Header::write round-trips through it): render and
-        // hand them to sparq's own N-Triples loader.
-        let mut nt = String::new();
-        for triple in &header.body {
-            nt.push_str(&triple.to_string());
-            nt.push('\n');
+        // Not `Header::read`: it keeps the triples in a form that no longer says which
+        // quotes, backslashes and line breaks of a literal were escaped.
+        let info = ControlInfo::read(&mut r).map_err(hdt::hdt::Error::from)?;
+        let length = header_length(&info).map_err(hdt::hdt::Error::from)?;
+        let mut body = String::new();
+        let read = r.take(length).read_to_string(&mut body)?;
+        if read as u64 != length {
+            return Err(Error::Io(std::io::Error::new(
+                std::io::ErrorKind::UnexpectedEof,
+                format!("HDT header truncated: declared {length} bytes, got {read}"),
+            )));
         }
-        Graph::load_str(&nt, "ntriples").map_err(Error::Term)
+        Graph::load_str(&body, "ntriples")
+            .or_else(|_| {
+                let readable: String = body
+                    .split_inclusive('\n')
+                    .filter(|line| Graph::load_str(line, "ntriples").is_ok())
+                    .collect();
+                Graph::load_str(&readable, "ntriples")
+            })
+            .map_err(Error::Term)
     })
+}
+
+/// The number of bytes in the body of the header that `info` introduces.
+fn header_length(info: &ControlInfo) -> Result<u64, hdt::header::Error> {
+    use hdt::header::Error;
+    if info.format != "ntriples" {
+        return Err(Error::InvalidHeaderFormat(info.format.clone()));
+    }
+    let length = info.get("length").ok_or(Error::MissingHeaderLength)?;
+    length
+        .parse()
+        .map_err(|_| Error::InvalidHeaderLength(length))
 }
 
 /// Cardinalities stored in an HDT archive's dictionary and triples sections.

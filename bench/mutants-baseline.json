@@ -37,12 +37,12 @@
       "unviable": 197
     },
     "sparq-fedplan": {
-      "caught": 415,
-      "caught_pct": 89.14,
-      "ceiling": 54,
-      "measured_surviving": 52,
-      "timeout": 12,
-      "unviable": 55
+      "caught": 483,
+      "caught_pct": 99.8,
+      "ceiling": 3,
+      "measured_surviving": 1,
+      "timeout": 5,
+      "unviable": 61
     },
     "sparq-geo": {
       "caught": 499,
@@ -53,12 +53,13 @@
       "unviable": 468
     },
     "sparq-hdt": {
-      "caught": 179,
-      "caught_pct": 82.27,
-      "ceiling": 41,
-      "measured_surviving": 39,
-      "timeout": 2,
-      "unviable": 10
+      "_note": "Measured with --features write,load-filter. Without them encode.rs, write.rs and the filtered loaders are not compiled. The 9 that are left change nothing that a test could see: |= against ^= on bits that never overlap (5), one thread or several for the four sections (1), and a loop condition that both of its halves reach at the same step (3).",
+      "caught": 209,
+      "caught_pct": 95.89,
+      "ceiling": 11,
+      "measured_surviving": 9,
+      "timeout": 1,
+      "unviable": 19
     },
     "sparq-introspect": {
       "caught": 179,

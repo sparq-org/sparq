@@ -231,10 +231,10 @@ class Wiring(unittest.TestCase):
         steps = yaml.safe_load((ROOT / ".github/workflows/js.yml").read_text())["jobs"]["js"]["steps"]
         web = next(i for i, step in enumerate(steps) if step.get("with") == {"bundle": "web"})
         self.assertIn("npm run check:wasm-types", [step.get("run") for step in steps[web:]])
-        self.assertEqual(used["js.yml"], {"web", "node", "dl", "eye", "lws"})
+        self.assertEqual(used["js.yml"], {"web", "node", "dl", "eye", "lws", "n3js"})
         for workflow in ("gui.yml", "pages.yml"):
             with self.subTest(workflow=workflow):
-                self.assertLessEqual({"geo", "vectors", "policy", "prov", "fedclient"}, used[workflow])
+                self.assertLessEqual({"geo", "vectors", "policy", "prov", "fedclient", "zk-exact"}, used[workflow])
         for workflow in ("pages.yml", "site-e2e.yml", "nightly-full-sweep.yml"):
             self.assertIn("policy", used[workflow], workflow)
         # A package published or released is always built from source in that run.

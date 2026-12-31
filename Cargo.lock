@@ -5835,7 +5835,6 @@ dependencies = [
  "oxigraph",
  "oxrdf 0.3.3",
  "oxttl 0.2.3",
- "rand 0.8.6",
  "sha2 0.10.9",
 ]
 
@@ -5945,6 +5944,7 @@ dependencies = [
  "sparq-shacl",
  "sparq-spargebra",
  "sparq-terse",
+ "sparq-vectors",
  "ureq",
  "zstd",
 ]
@@ -5963,6 +5963,7 @@ dependencies = [
 name = "sparq-conformance"
 version = "0.2.1"
 dependencies = [
+ "mimalloc",
  "oxjsonld",
  "oxrdf 0.3.3",
  "oxrdfxml",
@@ -6720,9 +6721,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "sparq-n3js-wasm"
+version = "0.2.1"
+dependencies = [
+ "wasm-bindgen",
+]
+
+[[package]]
 name = "sparq-nlq"
 version = "0.2.1"
 dependencies = [
+ "aho-corasick",
  "oxrdf 0.3.3",
  "proptest",
  "reqwest 0.12.28",
@@ -6887,6 +6896,7 @@ dependencies = [
  "oxrdf 0.3.3",
  "rustc-hash 2.1.5",
  "sparq-core",
+ "sparq-reason-dl",
  "sparq-substrate",
 ]
 
@@ -7001,6 +7011,7 @@ dependencies = [
  "sparq-terse",
  "sparq-text",
  "sparq-trust",
+ "sparq-vectors",
  "sparq-zk",
  "tokio",
  "tokio-rustls",

@@ -1,0 +1,31 @@
+{
+  "name": "@sparq-org/comunica-compat-suite",
+  "private": true,
+  "description": "What Comunica's own tests and the W3C tests need to run against @sparq-org/comunica-compat. Not a workspace: none of this belongs in the lock file of the packages.",
+  "license": "MIT",
+  "dependencies": {
+    "@comunica/actor-query-source-identify-rdfjs": "5.6.2",
+    "@comunica/context-entries": "5.6.2",
+    "@comunica/types": "5.6.2",
+    "@comunica/utils-algebra": "5.6.2",
+    "@comunica/utils-bindings-factory": "5.6.2",
+    "@comunica/utils-data-factory": "5.6.0",
+    "@comunica/utils-jest": "5.6.2",
+    "@comunica/utils-query-operation": "5.6.2",
+    "@jeswr/stream-to-string": "2.0.0",
+    "@types/node": "26.6.12",
+    "arrayify-stream": "2.0.1",
+    "asynciterator": "3.12.3",
+    "jest": "30.5.2",
+    "jest-environment-node": "30.5.2",
+    "jest-rdf": "2.0.0",
+    "n3": "2.13.12",
+    "rdf-data-factory": "2.1.0",
+    "rdf-parse": "5.0.0",
+    "rdf-stores": "2.11.1",
+    "rdf-test-suite": "2.10.0",
+    "shaclc-write": "1.6.3",
+    "ts-jest": "29.4.16",
+    "typescript": "6.0.3"
+  }
+}

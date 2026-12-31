@@ -686,9 +686,10 @@ that continues after two handovers and still equals a writer that never moved.
 **The shared log is the commit point.** For each group, the writer creates one object with
 create-only semantics. Its content is a segment of §6.3 with the lease epoch in its header. The
 writer publishes the position and releases replies only after the create succeeds. It has **at
-most one create outstanding**. A write to the local journal may happen in parallel, but the
-shared log wins: at start, an instance whose own position is not on the log's chain discards
-its index.
+most one create outstanding**. **The object comes first and the local journal second.** So an index
+never has an entry that the log lacks, whenever its process stops, and it can always go on from its
+own position. A write to both at once would save a local sync per group, which is small beside a
+request to an object store, and would make every index that stopped in between useless.
 
 **The lease only decides who tries.** One object holds an epoch, an owner and a renewal
 counter, and is changed only by ETag compare and swap. A candidate takes over after it has seen
@@ -711,6 +712,16 @@ log/<epoch, 20 digits>/<slot, 20 digits>    one group of entries, or one seal
 seal: magic "SPQSEAL1", this epoch, next epoch, checksum
 ```
 
+**The slot is the sequence number of the first entry in it** (§6.1), and the timeline of a writer has
+its epoch in the upper half. So the position of an index says where the log goes on after it, and
+nothing else has to be stored with an index. A seal uses up no number: the next stream begins in the
+slot where the last one ended.
+
+**An index can end inside a group.** A crash can leave the first commits of a group in the local
+journal without the rest. Then no object begins where the index goes on, and that slot looks like the
+end of the log, although the object before it has more. Whoever goes on from an index therefore
+finds the object with its last entry before it takes an empty slot for the end (§7.2, step 2).
+
 A writer creates only in its own epoch's stream, at the slot after its last one. A seal has no
 position and no entry; it says which epoch continues the log. The chain of streams joined by
 seals **is** the history. A paused writer finds either its own entry or the seal in its slot,
@@ -725,20 +736,31 @@ before deletion (safety would rest on clocks).
 
 1. Raise the epoch by compare and swap. Call it `e`. Then read the retained snapshots' key lists
    (§6.9), and stop if one cannot be read.
-2. Read the snapshot pointer: the image, and the epoch and slot from which the log continues.
-   If its epoch is above `e`, stop. The candidate's own index may take the place of the image
-   if its position is on the chain at or after the pointer.
-3. Read the chain from there, applying entries. At a seal that names a higher epoch than `e`,
-   **stop**: another candidate has the lease. At a seal that names `e`, the end is sealed
-   already, by an earlier pass: go to step 4. At a seal that names a lower epoch, continue in
-   that stream at slot zero. At an empty slot, create a seal that names `e`. If that fails,
-   read the slot and go on.
-4. Read the snapshot pointer again. If it has moved past the place where step 3 began,
-   retention may have emptied the slot that was sealed, so go back to step 2. The useless seal
-   harms nobody: the pointer is already past it.
-5. Start a timeline as slot zero of the stream for `e`, begin a lifecycle epoch, and retire the
-   encryption write keys. Create that slot like any other; if it is taken, stop.
+2. Go on from the own index. Without one, read the snapshot pointer: the image, and the epoch
+   and slot from which the log continues. If its epoch is above `e`, stop. Load the image.
+   If no object begins where the own index ends, read the pointer too. If it is past that place, load
+   the image. If it is at that place, the index ends with a whole group. Otherwise look for the
+   object that has the last entry of the index: at the number of that entry, then at the
+   numbers below. Apply what the index lacks of it. If it is gone, begin this step again.
+3. Read the log from there, applying entries. At an empty slot, create a seal that names `e`,
+   and read the slot again.
+4. At a seal that names a higher epoch than `e`, **stop**: another candidate has the lease. At
+   any other seal, read the snapshot pointer, **before following it**. If it has moved past the
+   seal, retention may have emptied that slot before the seal came: load the image, as in step 2,
+   and go on with step 3. The useless seal harms nobody, because the pointer is already past it.
+   Otherwise, if the seal names a lower epoch, continue in that stream with step 3. If it
+   names `e`, the end is sealed. Go to step 5.
+5. Start a timeline as the first object of the stream for `e`, begin a lifecycle epoch, and retire
+   the encryption write keys. Create that object like any other; if the slot is taken, stop.
 6. Only now accept writes, answer head calls and start the reconciler.
+
+An earlier form of this record read the pointer again only at the seal that names `e`. A candidate
+could then follow a useless seal of somebody else, past entries that it never read. It noticed that at
+the end and started again, but its own index was wrong by then. The model of §7.5 found that a
+confirmed write was lost this way. With the pointer read at every seal, an index is right after
+every entry, so a process that stops in the middle can use its index later. Another form had no look
+back in step 2. A crash test of the engine found that such a candidate sealed the log inside a
+confirmed group, and lost the rest of it.
 
 A candidate that stalls after step 1 can do nothing later: either its seal comes first and the
 next candidate reads its entries, or it finds a seal with a higher epoch.
@@ -753,7 +775,7 @@ pass removes it.
 
 **A follower** that finds an empty slot below the pointer has fallen behind retention, as with
 `410`. It must read the pointer before it treats an empty slot as the end, and before it follows
-a seal, which may be a useless one.
+a seal, as a candidate does. When it starts again from its own index, it looks back as in step 2.
 
 ### 7.3 Reads
 
@@ -771,7 +793,7 @@ must say so.
 
 | Failure | Result |
 |---|---|
-| Paused former writer resumes in a commit | Its slot holds the seal. The create fails, it answers no one, stops, and discards its state |
+| Paused former writer resumes in a commit | Its slot holds the seal. The create fails, it answers no one and stops. Its own journal never had the entry |
 | Create times out | Read the slot. Own entry: committed. Seal: stop. Empty: send the same create again. If the entry had been stored and then deleted by retention, it was committed, and the copy is garbage before the pointer |
 | Two candidates | One wins each seal. The one with the lower epoch stops, or its entries are read by the other |
 | Paused former writer answers a read or a head call | The lease check of §7.3 fails |
@@ -791,20 +813,32 @@ requests grow with groups. This is why stage 2 is a separate mode. A quorum of l
 
 ### 7.5 Checking the protocol
 
-A throwaway state explorer was run over §7.1 to §7.3 while this record was written: one writer,
-two candidates, creates that arrive late or twice, unknown outcomes, snapshots, pointer moves,
-deletion at any allowed moment, and head calls. Small histories were explored completely, larger
-ones up to a limit and with random schedules. Every acknowledged write was in the history of each
-later writer, histories never forked, and no head answer missed an acknowledged write. Each of
-these produced a violation: a single stream, deletable seals, no second pointer read, a candidate
-that passes a higher epoch, a pointer written without compare and swap, and head answers without
-the lease check. **Not modelled:** clocks, blob contents, snapshot lists, a store that breaks its
-contract, restarts of a writer, a follower, and a candidate that starts from its own index.
+`crates/sparq-lws-blob-object/tests/failover_model/` is the protocol of §7.1 to §7.3 as a small
+program. It goes through **every** order of events for small cases: a writer and one or two
+candidates that may stop for ever or go on much later, creates that arrive late, twice or never,
+groups of commits and a crash inside one, images, pointer moves, deletion at any allowed moment, head calls, a follower, processes that start
+again with their own index, and the key lists of operator snapshots with the deletion of bodies.
 
-Task 13 starts by committing such a model. Further tests: the same steps run on the real code
-with a scripted store that returns `409`, `412`, timeouts after success and delayed writes; a
-writer paused at every step of commit, head call, snapshot and reclaim; and a history checker
-for C1 to C5 while writers are killed.
+In each state it checks that every confirmed write is in the history and in the index of the current
+writer, that no writer, image or follower has another history, that no answered position lacks a
+write confirmed before the call, and that no body is deleted that the current index or a confirmed
+snapshot names. It also checks that a process which nobody disturbs can always take over, and that a
+follower can always read the whole log.
+
+Each rule can be switched off, and a test shows that something breaks without it: seals that are
+never deleted, the pointer read at a seal, the stop at a higher epoch, the pointer replaced by
+version, deletion only behind a moved pointer, no answer before the entry is stored, the object before
+the local journal, the lease check and its start after the call, and the order of lease, key lists and
+answer for a snapshot.
+
+**Not in the model:** clocks, because no rule depends on one, a store that breaks its contract, and
+turning stage 2 on. A change of the protocol starts in the model. Run its larger cases too, with
+`--release -- --ignored`.
+
+Further tests come with the code: the same steps on the real code with a scripted store that
+returns `409`, `412`, timeouts after success and delayed writes; a writer paused at every step of
+commit, head call, snapshot and reclaim; and a history checker for C1 to C5 while writers are
+killed.
 
 ## 8. Stage 3, one writer per pod
 
@@ -856,7 +890,8 @@ journal is shipped instead of a separate change format.
    helpers, so it should.
 3. What reclaim delay and query deadline suit real storages? Dropped bytes stay for the delay,
    and a query over a large storage needs time.
-4. Which object stores pass the startup probe of §7?
+4. Which object stores pass the startup probe of §7? MinIO does, in the release that
+   `lws-conformance.yml` pins. No other store has been tried.
 
 ## 12. Follow-up tasks
 
@@ -876,9 +911,9 @@ others and may start at any time, but must be merged before task 5.
 | 8 | `sparq-lws-core` | Snapshot download route, and a bootstrap into a new directory while the process runs | 6 |
 | 9 | `sparq-lws-core` | Bounded mode and position tokens. Tests: refusal at the limit, a suspended clock, a wall clock that jumps, and a token from before a writer restart, a restore and a bootstrap | 6 |
 | 10 | `sparq-lws-core` | Notifications from applied frames; list the multi-commit LWS operations, then replicas in LWS mode | 6 |
-| 11 | `sparq-lws-blob-object`, `sparq-lws-core` | Conditional put, conditional update and the startup probe, tested against a scripted store and one real compatible server. First use: an owner object that a writer claims at open and reads before each batch of deletes | 4 |
+| 11 | `sparq-lws-blob-object`, `sparq-lws-core` | Conditional put, conditional update and the startup probe, tested against a scripted store and one real compatible server **first** (built: `Records` in `sparq-lws-blob-object`). Then the first use: an owner object that a writer claims at open and reads before each batch of deletes | 4 |
 | 12 | `sparq-bench` | Commit cost with shipping on, replica apply rate, strict read cost. Results go to the benchmark store, not to markdown | 6 |
-| 13 | `sparq-lws-core` | Stage 2: committed model first, then lease, epoch streams, snapshot pointer, takeover and promotion | 7, 11 |
+| 13 | `sparq-lws-core` | Stage 2: committed model first (built, §7.5), then lease, epoch streams, snapshot pointer, takeover and promotion | 7, 11 |
 
 ## 13. Sources
 

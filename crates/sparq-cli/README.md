@@ -95,7 +95,7 @@ cargo run --release -p sparq-cli --features ql -- query data.ttl turtle --reason
   printing the verifiable JSON `{ canonical_sparql, keywords, resolutions, warnings, legendVersion }`
   (the same contract the server's `POST /terse/transpile` returns). It never executes the query —
   pipe `canonical_sparql` into `query`. Loud-fails (exit 2) on an unknown keyword or a `V(...)`
-  construct rather than guessing. Lean build — depends only on `spargebra`. `--features terse`. (`terse` and `el` reach unpublished crates, so the crates.io package omits both; build from git.)
+  construct rather than guessing; `--features terse-vectors` resolves `V(...)` from given data. Lean build — depends only on `spargebra`. `--features terse`. (`terse`, `terse-vectors` and `el` reach unpublished crates, so the crates.io package omits them; build from git.)
 - **Engine features the default CLI build lights** — the CLI's `sparq-engine` dependency enables
   `dp-planner` (DPccp cost-optimal join ordering, sq-7d3dj.30.5) and `algebra-rewrite` (the
   result-equivalent pre-execution rewrite of #1735 — `FILTER(?v = <iri>)` constant folding +

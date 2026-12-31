@@ -569,7 +569,14 @@ pub(super) fn merge_join_to(
         if let Some(sink) = sink {
             let mut blocks = sink.begin(stream_pipeline::Join::Merge, &out_vars);
             sjoin::merge_join_blocks(
-                &left.rows, lk, &right.rows, rk, &extra_shared, &right_only, &EngineBudget, &mut rows,
+                &left.rows,
+                lk,
+                &right.rows,
+                rk,
+                &extra_shared,
+                &right_only,
+                &BlockBudget,
+                &mut rows,
                 |rows| blocks.full(rows),
             );
             blocks.flush(&mut rows);
@@ -1327,10 +1334,10 @@ fn bind_join_inner<const TRIAL: bool>(
             }
         }
         // Without a test per match the size of the run is known. Refuse it
-        // before it is expanded, not after.
+        // before it is expanded, not after. Blocks never hold the whole run.
         let exact = !TRIAL && filt.is_none();
         let product = run.len().saturating_mul(scan.rows.len());
-        if limited && exact && product > POLL_INTERVAL {
+        if limited && exact && blocks.is_none() && product > POLL_INTERVAL {
             budget::check_with_width(run_start.saturating_add(product), out_vars.len())?;
         }
         // Bound both dimensions of the product, even for a single key.

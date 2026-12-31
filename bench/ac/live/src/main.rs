@@ -237,17 +237,26 @@ fn policy_to_nquads(policies: &[sparq_acbench::CompiledPolicy]) -> Vec<String> {
 
 /// Build per-resource data N-Quads: one sentinel triple per resource in its own named
 /// graph, so `GRAPH <resource>` queries return non-empty for that resource.
-/// The generated data doesn't describe every resource that a request asks for.
-fn resource_data_nquads(intents: &[IntentRow]) -> Vec<String> {
-    let mut out: BTreeSet<String> = BTreeSet::new();
-    for intent in intents {
-        // Place one sentinel triple in each resource's named graph.
-        out.insert(format!(
-            "<{}> <https://sparq.dev/vocab/bench#exists> <https://sparq.dev/vocab/bench#true> <{}> .",
-            intent.resource_uri, intent.resource_uri
-        ));
-    }
-    out.into_iter().collect()
+/// The generated data doesn't describe every resource that a request asks for, and a resource
+/// that inherits its policy is in no intent.
+fn resource_data_nquads(intents: &[IntentRow], decisions: &[ExpectedDecision]) -> Vec<String> {
+    let resources: BTreeSet<&str> = intents
+        .iter()
+        .map(|intent| intent.resource_uri.as_str())
+        .chain(
+            decisions
+                .iter()
+                .map(|decision| decision.request.resource.as_str()),
+        )
+        .collect();
+    resources
+        .into_iter()
+        .map(|resource| {
+            format!(
+                "<{resource}> <https://sparq.dev/vocab/bench#exists> <https://sparq.dev/vocab/bench#true> <{resource}> ."
+            )
+        })
+        .collect()
 }
 
 /// The group documents that `acl:agentGroup` points to: who is in each group, in the graph of
@@ -617,7 +626,7 @@ fn run_w2_odrl_live(
         };
     }
 
-    let data_nquads = resource_data_nquads(intents).join("\n");
+    let data_nquads = resource_data_nquads(intents, expected_decisions).join("\n");
     let start = std::time::Instant::now();
     let mut checked = 0usize;
     let mut allowed_with_rows = 0usize;
@@ -736,7 +745,10 @@ fn run_w4_odrl_live(
     }
 
     // One store, every sampled request's grants materialized into it.
-    let graph = match Graph::load_dataset(&resource_data_nquads(intents).join("\n"), "nquads") {
+    let graph = match Graph::load_dataset(
+        &resource_data_nquads(intents, expected_decisions).join("\n"),
+        "nquads",
+    ) {
         Ok(g) => g,
         Err(e) => {
             return Outcome::Failed {
@@ -889,7 +901,7 @@ fn run_w2_live(
     let store = match build_store(
         uc,
         model,
-        &resource_data_nquads(intents),
+        &resource_data_nquads(intents, expected_decisions),
         group_memberships,
         policy,
     ) {
@@ -1132,7 +1144,7 @@ fn run_w4_concurrent(
     let store = match build_store(
         uc,
         model,
-        &resource_data_nquads(intents),
+        &resource_data_nquads(intents, expected_decisions),
         group_memberships,
         policy,
     ) {
@@ -1806,7 +1818,7 @@ mod tests {
         let store = build_store(
             "personal",
             &AcModel::Wac,
-            &resource_data_nquads(&ds.intents),
+            &resource_data_nquads(&ds.intents, &ds.expected_decisions),
             &ds.group_memberships,
             &ds.wac_policy,
         )
@@ -1941,7 +1953,7 @@ mod tests {
 
         // Build the store via the live driver's pipeline (same path as run_w2_live).
         let nquads_str = build_store_nquads(
-            &resource_data_nquads(std::slice::from_ref(&row)),
+            &resource_data_nquads(std::slice::from_ref(&row), &[]),
             &BTreeMap::new(),
             std::slice::from_ref(&policy),
         );
@@ -1993,7 +2005,7 @@ mod tests {
         let policy = compile_acp(&row, &BTreeMap::new());
 
         let nquads_str = build_store_nquads(
-            &resource_data_nquads(std::slice::from_ref(&row)),
+            &resource_data_nquads(std::slice::from_ref(&row), &[]),
             &BTreeMap::new(),
             std::slice::from_ref(&policy),
         );
@@ -2068,7 +2080,7 @@ mod tests {
         let store = build_store(
             "personal",
             &AcModel::Acp,
-            &resource_data_nquads(&ds.intents),
+            &resource_data_nquads(&ds.intents, &ds.expected_decisions),
             &ds.group_memberships,
             &ds.acp_policy,
         )
@@ -2255,7 +2267,7 @@ mod tests {
         assert_eq!(unparseable, 0, "the compiled ODRL policy must translate");
         assert!(!policies.is_empty());
 
-        let data = resource_data_nquads(&intents).join("\n");
+        let data = resource_data_nquads(&intents, &[]).join("\n");
 
         // alice is the assignee -> the bridge must materialize a grant and she sees rows.
         let alice = odrl_test_decision("https://alice.ex/card#me", "https://pod.ex/res2", Decision::Allow);
@@ -2296,7 +2308,7 @@ mod tests {
             Audience::Agent("https://alice.ex/card#me".to_string()),
             "https://pod.ex/res3",
         );
-        let data = resource_data_nquads(&[row]).join("\n");
+        let data = resource_data_nquads(&[row], &[]).join("\n");
         let alice = odrl_test_decision("https://alice.ex/card#me", "https://pod.ex/res3", Decision::Deny);
         // Zero policies -> zero bridged grants.
         let (store, granted) = odrl_store_for_request(&data, &[], &odrl_request_for(&alice), &BTreeMap::new()).expect("store");
@@ -2323,7 +2335,7 @@ mod tests {
         row.mode = AccessMode { read: false, write: true, control: false };
         let compiled = [compile_odrl(&row)];
         let (policies, _) = odrl_policies_for(&compiled);
-        let data = resource_data_nquads(&[row]).join("\n");
+        let data = resource_data_nquads(&[row], &[]).join("\n");
         let alice = odrl_test_decision("https://alice.ex/card#me", "https://pod.ex/res4", Decision::Deny);
         let (_, granted) =
             odrl_store_for_request(&data, &policies, &odrl_request_for(&alice), &BTreeMap::new()).expect("store");
@@ -2343,7 +2355,7 @@ mod tests {
         let ds = personal::generate(&params);
         let (policies, unparseable) = odrl_policies_for(&ds.odrl_policy);
         assert_eq!(unparseable, 0, "every personal ODRL policy must translate");
-        let data = resource_data_nquads(&ds.intents).join("\n");
+        let data = resource_data_nquads(&ds.intents, &ds.expected_decisions).join("\n");
 
         let allows: Vec<&ExpectedDecision> = ds
             .expected_decisions
@@ -2429,16 +2441,23 @@ mod tests {
         assert_eq!(unparseable, 0);
         // This seeded embargo request was an under-share advisory. Supply the U4
         // clock to isolate membership from the separate temporal evidence gap.
+        let embargoed = |resource: &str| {
+            resource.contains("/inst0/datasets/")
+                && ds
+                    .intents
+                    .iter()
+                    .all(|row| row.resource_uri != resource || row.audience != Audience::Public)
+        };
         let member = ds
             .expected_decisions
             .iter()
             .find(|ed| {
                 ed.model == AcModel::Odrl
+                    && ed.decision == Decision::Allow
                     && ed.request.agent == "https://consortium.example/agents/inst0-m0"
-                    && ed.request.resource == "https://consortium.example/inst0/datasets/ds0"
+                    && embargoed(&ed.request.resource)
             })
             .expect("seeded U4 member request during embargo");
-        assert_eq!(member.decision, Decision::Allow);
         let allowed = |ed: &ExpectedDecision, memberships: &BTreeMap<String, BTreeSet<String>>| {
             let request = odrl_request_for(ed).at(sparq_acbench::BENCH_EVAL_INSTANT);
             policies.iter().any(|policy| {
