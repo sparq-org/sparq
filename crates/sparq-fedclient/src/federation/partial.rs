@@ -232,12 +232,12 @@ fn open(g: &G) -> Option<Vars> {
         G::Bgp { .. } | G::Path { .. } | G::Values { .. } | G::Service { .. } => Vars::new(),
         G::Union { left, right } => &open(left)? | &open(right)?,
         G::Join { left, right } | G::LeftJoin { left, right, .. } => {
-            let (in_left, in_right) = (open(left)?, open(right)?);
+            let (mut all, in_right) = (open(left)?, open(right)?);
             // Such a variable joins with everything, but its value would not.
-            if !in_left.is_disjoint(&vars(right)) || !in_right.is_disjoint(&vars(left)) {
+            if !all.is_disjoint(&vars(right)) || !in_right.is_disjoint(&vars(left)) {
                 return None;
             }
-            let mut all = &in_left | &in_right;
+            all.extend(in_right);
             if let G::LeftJoin { expression, .. } = g {
                 if !expression.iter().all(|e| stays(e, &all)) {
                     return None;
