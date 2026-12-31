@@ -91,12 +91,12 @@ This is the load-bearing table. Each feature below cites which row it stands on.
 | P4 | Entailment-regime gate (`bind_entailment`) | **structural re-check, sound-as-landed; NOT ZK, NOT in-circuit, antecedents DISCLOSED** | `verifier.rs:4401`; `derivation.rs` |
 | P5 | Hidden-issuer set-membership (`pk_i ∈ K`) | **wired, NOT-yet-sound** (`sq-qhy4`) | `issuer.rs`; `issuer.nr`; `verifier.rs:3002` |
 | P6 | Hidden-holder PoK (`hpk = hsk·G`, digest match) | **wired, NOT-yet-sound** (`sq-qhy4`) | `holder.nr`; `verifier.rs:3158` |
-| A1 | In-circuit ZK-over-hidden-antecedent derivation (`sq-rsd3v.2`) | **relation landed, NOT-yet-sound (`sq-qhy4`); no zk-trace mapper, no compiled member, no dispatch** (§3.3 Status) | `derivation.nr` |
+| A1 | In-circuit ZK-over-hidden-antecedent derivation (`sq-rsd3v.2`) | **relation landed, NOT-yet-sound (`sq-qhy4`); compiled members with gate counts; no zk-trace mapper, no dispatch** (§3.3 Status) | `derivation.nr` |
 | A2 | Witnessed-rule-shape N3 derivation step (`sq-rsd3v.3`) | **relation + host mirror landed; NOT-yet-sound (`sq-qhy4`), NOT `bb`-measured, NOT manifest-dispatched, no `ProofStep`→slot mapper** (§4.4) | `n3.nr`; `n3.rs` |
 | A3 | Single-use nullifier (computed in-circuit) (`sq-rsd3v.1`) | **ABSENT — new circuit-soundness surface** | — (§6 deliverable) |
 | A4 | Delegation chain-carry + per-request key-proof (`sq-rsd3v.4`) | **ZERO substrate today** | — (§5 deliverable) |
 | A5 | `sparq-trust` admission gate (`admit`) (`sq-rsd3v.8`) | **PoC only** (`sq-pfae.10`, PR #966); not the generalised gate | `crates/sparq-trust` (PoC) |
-| A6 | `owl:sameAs` in-circuit canonicalisation + representative-membership (`sq-rsd3v.6`) | **relation + host mirror landed; NOT-yet-sound (`sq-qhy4`), NOT `bb`-measured, NOT manifest-dispatched** | `sameas.nr`; `sameas.rs` (§3.5.1) |
+| A6 | `owl:sameAs` in-circuit canonicalisation + representative-membership (`sq-rsd3v.6`) | **relation + host mirror landed; NOT-yet-sound (`sq-qhy4`); compiled members with gate counts, NOT manifest-dispatched** | `sameas.nr`; `sameas.rs` (§3.5.1) |
 | X1 | Completeness-under-entailment (saturation proof) (`sq-rsd3v.7`) | **UNBUILT anywhere; NOT claimed** | — |
 
 **The crux honesty correction (per the SOUNDNESS lens):** rows P4 vs A1. What
@@ -164,10 +164,8 @@ has a HIDDEN committed-graph membership proof."* Concretely, a **new in-circuit
 
 1. one in-circuit `derivation_step` relation per `ProofNode`, with the rule's
    fixed variable-sharing equalities over term encodings (a few field equalities +
-   array lookups per node — order ~10² gates/node by judgement, consistent with
-   the measured `filter_eq=132`-gate / `bgp_match=1410`-gate anchors of
-   `zkp-query-proofs-plan.md §4B`; **to be confirmed by `bb gates` before any cost
-   claim**, per the `noir-optimisation` skill);
+   array lookups per node — order ~10² gates/node by judgement; the measured cost
+   is below);
 2. **premise/conclusion term-encodings chained by encoding-equality** for internal
    DAG nodes;
 3. **DAG-leaf antecedents anchored to membership-against-`commitments[g]`** — i.e.
@@ -184,12 +182,23 @@ per-node rule variable-sharing equalities (1), premise-chaining by
 encoding-equality for internal DAG nodes (2), and DAG-leaf anchoring via the
 `scan.nr` whole-graph-in-circuit membership accumulator against `commitments[g]`
 (3), with a forge-and-verify Noir test (an ungrounded/forged antecedent fails
-closed). It is **research-grade, NOT externally audited (`sq-qhy4`), and NOT yet
-`bb`-compiled** in this tree — **no cost claim is made** (the per-node `~10²`
-figure remains a judgement to be confirmed by `bb gates`). Still to land: the
-off-circuit **zk-trace mapper** (`sparq-reason explain` `ProofTree` → witness
-slot indices), a compiled **bin-package monomorphisation**, and the verifier
-dispatch that binds a `derivation_check` proof into `verify_manifest`.
+closed). It is **research-grade and NOT externally audited (`sq-qhy4`)**. Compiled
+members `derivation_k{K}_n{N}_m{M}` exist; their gate counts are in
+`bench/zk-compose/CONSTRAINT_COUNTS.md`, and
+`crates/sparq-zk-compose/tests/inference_circuits.rs` makes real proofs with them. Still
+to land: the off-circuit **zk-trace mapper** (`sparq-reason explain` `ProofTree` →
+witness slot indices), and the verifier dispatch that binds a `derivation_check` proof
+into `verify_manifest`.
+
+**One RDFS circuit, not two.** A second relation, `entail.nr` (one application of `rdfs7`
+or `rdfs9`, with the rule and the source graphs public), was removed before it got a
+compiled member. `derivation_check` with three nodes proves the same statement, shows
+less, covers all six rules and chains of them, and was only about an eighth larger when
+both were measured.
+
+**What a node costs.** More than the `~10²` judgement: every node is compared with every
+slot of the graph (it may be a leaf) and its premises with every earlier node. The
+counts of `m=4` and `m=8` show it.
 
 **The C(G)-membership story and its cost (the SOUNDNESS-lens correction — read
 carefully).** Step (3) must NOT be misread as "reuse the hidden-issuer / holder-set
@@ -210,8 +219,7 @@ not glossed:
 >   shipped, sound-by-recheck — with **zero** antecedent privacy.
 > - **Hidden-antecedent inference** (row A1) via the `scan.nr` accumulator = cost
 >   proportional to **|C(G)|** (the whole graph is in-circuit), **not** proof-tree-sized.
->   The per-node `~10²`-gate figure above is for the rule-shape equalities only; the
->   leaf-grounding term scales with the committed graph and dominates.
+>   The leaf-grounding term scales with the committed graph and dominates.
 
 To make the *hidden* path proof-tree-sized (one Poseidon2-Merkle path per hidden
 antecedent), the commitment to `C(G)` must itself be a **per-graph Merkle tree with
@@ -316,15 +324,15 @@ encodings are salt-dependent, so a `sameAs` edge touching a bnode is per-graph; 
 estate's cross-graph non-bnode (Q6) obligation is **unchanged and not discharged here**.
 The gadget is research-grade and **NOT externally audited** (`sq-qhy4`).
 
-**Cost — measured before claimed, and it has NOT been measured.** The dominant terms
-are `U·K·N` (each table edge looked up against the whole in-circuit graph — `C(G)` is a
+**Cost.** The gate counts of the compiled `sameas_k{K}_n{N}_u{U}` members are in
+`bench/zk-compose/CONSTRAINT_COUNTS.md`. The dominant terms are `U·K·N` (each table edge looked up against the whole in-circuit graph — `C(G)` is a
 flat Poseidon2 sponge with no per-leaf authentication paths, so the `scan.nr`
 whole-graph discipline applies until the deferred `commit.rs` "shape-2" per-graph Merkle
 tree lands), `U²` (distinct members), and `K·N + U` for the row anchor. Naming the base
 triple by a witnessed private `(src_graph, src_slot)` — rather than canonicalising every
 slot of every graph — is what keeps the row anchor at `K·N + U` instead of `K·N·U`.
-**No gate figure is stated anywhere**: `bb gates` over a compiled monomorphisation MUST
-be run first, and it has not been.
+Measured, the feared cost cliff is not there for small tables: with sixteen facts, a
+table of eight terms costs about as much as an RDFS derivation of eight nodes.
 
 **Fail-closed: `owl:sameAs` cannot ride the v1/v2 path.** The refusal is enforced, not
 merely documented. `DerivationStep::mentions_equality_predicate` rejects any step whose
@@ -336,8 +344,7 @@ are shape-VALID: `rdfs7` with `p1 = owl:sameAs` **consumes** an equality
 **introduces** one. Both are legitimate *RDFS* entailments, so refusing them costs only
 provability — the conservative direction — while making a silent ride impossible.
 
-**Still to land (follow-ups, not claimed here).** A compiled `sameas_k{K}_n{N}_u{U}` bin
-package and its `bb gates` measurement; the `CircuitId` / `ProofInputs` / `verify_manifest`
+**Still to land (follow-ups, not claimed here).** The `CircuitId` / `ProofInputs` / `verify_manifest`
 dispatch that would bind such a proof into a manifest; and composition with
 `derivation_check` (running the §3.5 rule shapes over canonical representatives), whose
 statement is licensed by the THEOREM above but whose *cost* is the open question.
@@ -496,16 +503,21 @@ The in-circuit RELATION landed as `zk/compose/compose_core/src/n3.nr`
 
 **What is NOT built (do not read the above as more than it says):** the
 off-circuit witness generator that maps `sparq-reason`'s `reason_n3_proof` /
-`n3_proof_tree` `ProofStep`s onto these slots; a compiled
-`n3_k{K}_n{N}_r{R}_m{M}` bin package; its `bb gates` cost measurement (so **NO**
-cost figure is claimed — repo policy forbids an unmeasured one); and any
-`ProofManifest` / `CircuitId` / `verify_manifest` dispatch that would bind such a
+`n3_proof_tree` `ProofStep`s onto these slots; and any `ProofManifest` / `CircuitId` / `verify_manifest` dispatch that would bind such a
 proof. Nothing here makes the composition verifier sound, and the whole member
 inherits §3's caveats — research-grade, **NOT externally audited (`sq-qhy4`)**.
-As with `derivation.nr` (§3.3) and `sameas.nr` (§3.5.1), the Noir `#[test]`
-accept/forge suite in `compose_core/src/tests.nr` is compiled by the zk lane but
-**executed by no CI lane** (nothing runs `nargo test`), so it is a
-maintainer-run suite, not a standing gate. The soundness obligation this member
+As with `derivation.nr` (§3.3) and `sameas.nr` (§3.5.1), `zk-toolchain.yml` runs the
+Noir `#[test]` accept/forge suite in `compose_core/src/tests.nr` and the real proofs in
+`crates/sparq-zk-compose/tests/inference_circuits.rs`.
+
+**Cost.** Two members are compiled, with and without the `math:` builtins
+(`bench/zk-compose/CONSTRAINT_COUNTS.md`). Hashing a number into its term dominates a
+calculation, so a proof lists its different numbers once, each is hashed once, and every
+operand is looked up in that list by its term. The first version hashed three operands
+for every premise of every node, used or not. That made the program several times as
+large, and it took only integers of one fixed number of digits.
+
+The soundness obligation this member
 discharges is derivation-SOUNDNESS only; COMPLETENESS under entailment remains
 §3.7 / `sq-rsd3v.7`, unbuilt and not claimed.
 
@@ -701,9 +713,8 @@ Build order honours the dependency DAG: **(4) nullifier → (1) inference →
 (2) N3**, with **(3) delegation** and **(5) unlinkability** after (4), and
 **(6) integration** last (it consumes the rest and must FIRST generalise the PoC
 gate). Separately gated: `owl:sameAs` (`sq-rsd3v.6`) — its canonicalisation
-relation + host mirror have now landed (§3.5.1), but with NO compiled member, NO
-`bb gates` measurement, and NO manifest dispatch, so nothing composes it yet and
-no cost or soundness property is claimed — and completeness-under-entailment
+relation + host mirror + compiled members have now landed (§3.5.1), but with NO manifest
+dispatch, so nothing composes it yet and no soundness property is claimed — and completeness-under-entailment
 (`sq-rsd3v.7`), still deferred and NOT claimed.
 
 ---
@@ -715,7 +726,8 @@ no cost or soundness property is claimed — and completeness-under-entailment
   feature here is "proven" or "sound" end-to-end.** (§1)
 - The in-circuit derivation/N3 relations (rows A1, A2) and the nullifier (A3) are
   **greenfield Noir / new circuit-soundness surface**, not tweaks to a skeleton.
-  Every cost figure is a **judgement pending `bb gates`** measurement. (§2)
+  A cost figure in this record is a judgement; the measured gate counts of the compiled
+  members are in `bench/zk-compose/CONSTRAINT_COUNTS.md`. (§2)
 - **Completeness-under-entailment (X1, `sq-rsd3v.7`) is unbuilt and NOT claimed.**
   (§3.7)
 - The nullifier is **per-holder-per-epoch**, NOT per-presentation single-use, and

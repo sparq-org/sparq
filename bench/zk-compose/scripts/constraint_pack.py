@@ -97,11 +97,20 @@ TOOL = "bb gates -s ultra_honk"
 # member none of them matches — so adding a circuit family to the estate without describing
 # it here is a hard error, never a silent omission from the evaluation.
 #
-# `layer` separates the proof contracts represented by the compiled members:
-#   query      — the SPARQL-algebra members (section 7.3 of the spec draft)
-#   credential — the credential-layer members (possession, revocation, issuer attestation)
-#   result     — integrated support for released mappings, without result completeness
+# `layer` separates the proof contracts represented by the compiled members. LAYERS holds
+# the headings of the Markdown file, in their order.
 # ---------------------------------------------------------------------------------------
+LAYERS = {
+    # Integrated support for released mappings, without result completeness.
+    "result": "Successful-result circuits (released mapping support)",
+    # The SPARQL-algebra members (section 7.3 of the spec draft).
+    "query": "Query-layer circuits (SPARQL algebra fragment)",
+    # Conclusions from hidden facts. The verifier does not accept them yet.
+    "inference": "Inference circuits (conclusions from hidden facts; not part of a query proof yet)",
+    # Possession, revocation, issuer attestation.
+    "credential": "Credential-layer circuits",
+}
+
 FAMILIES: list[dict] = [
     {
         "key": "result_v5_integer",
@@ -239,6 +248,39 @@ FAMILIES: list[dict] = [
         "role": "BOUNDED-EXISTENCE property path: there exists a chain of at most d "
         "committed triples (d is a PUBLIC input). Strictly weaker than the SPARQL path "
         "operator — never completeness, never a 'no path exists' claim.",
+    },
+    {
+        "key": "derivation",
+        "pattern": r"derivation_k(?P<k>\d+)_n(?P<n>\d+)_m(?P<m>\d+)",
+        "params": ["k", "n", "m"],
+        "layer": "inference",
+        "role": "RDFS conclusion from hidden facts of k committed graphs with up to n triples "
+        "each; m is the number of facts and rule applications together. Says that the "
+        "conclusion follows, never that no other one does.",
+    },
+    {
+        "key": "sameas",
+        "pattern": r"sameas_k(?P<k>\d+)_n(?P<n>\d+)_u(?P<u>\d+)",
+        "params": ["k", "n", "u"],
+        "layer": "inference",
+        "role": "A hidden fact with terms replaced along committed owl:sameAs links; u is the "
+        "number of terms in the table of equal terms.",
+    },
+    {
+        "key": "n3_join",
+        "pattern": r"n3_k(?P<k>\d+)_n(?P<n>\d+)_r(?P<r>\d+)_p(?P<p>\d+)_c(?P<c>\d+)_m(?P<m>\d+)_v(?P<v>\d+)",
+        "params": ["k", "n", "r", "p", "c", "m", "v"],
+        "layer": "inference",
+        "role": "Conclusion from hidden facts by r hidden but committed N3 rules with up to p "
+        "premises, c conclusions and v variables, without calculations.",
+    },
+    {
+        "key": "n3_math",
+        "pattern": r"n3_k(?P<k>\d+)_n(?P<n>\d+)_r(?P<r>\d+)_p(?P<p>\d+)_c(?P<c>\d+)_m(?P<m>\d+)_v(?P<v>\d+)_o(?P<o>\d+)",
+        "params": ["k", "n", "r", "p", "c", "m", "v", "o"],
+        "layer": "inference",
+        "role": "The same with the math: calculations and comparisons over 64-bit integers; o is "
+        "how many different numbers they use. Each number is hashed once.",
     },
     {
         "key": "filter_int",
@@ -577,6 +619,8 @@ def build_pack(snapshot: dict, gate_counts: dict) -> dict:
 
     by_layer: dict[str, dict] = {}
     for key, fam in families.items():
+        if fam["layer"] not in LAYERS:
+            raise SystemExit(f"constraint_pack: family {key} has the unknown layer {fam['layer']}")
         bucket = by_layer.setdefault(fam["layer"], {"families": [], "members": 0})
         bucket["families"].append(key)
         bucket["members"] += len(fam["members"])
@@ -690,11 +734,7 @@ def render_markdown(pack: dict) -> str:
     )
     add("")
 
-    for layer_name, layer_title in (
-        ("result", "Successful-result circuits (released mapping support)"),
-        ("query", "Query-layer circuits (SPARQL algebra fragment)"),
-        ("credential", "Credential-layer circuits"),
-    ):
+    for layer_name, layer_title in LAYERS.items():
         add(f"## {layer_title}")
         add("")
         for key, fam in pack["families"].items():

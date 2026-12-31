@@ -52,6 +52,15 @@
       ],
       "members": 35
     },
+    "inference": {
+      "families": [
+        "derivation",
+        "sameas",
+        "n3_join",
+        "n3_math"
+      ],
+      "members": 6
+    },
     "credential": {
       "families": [
         "holder_pok",
@@ -2355,6 +2364,170 @@
       ],
       "invariances": []
     },
+    "derivation": {
+      "layer": "inference",
+      "role": "RDFS conclusion from hidden facts of k committed graphs with up to n triples each; m is the number of facts and rule applications together. Says that the conclusion follows, never that no other one does.",
+      "parameters": [
+        "k",
+        "n",
+        "m"
+      ],
+      "members": [
+        {
+          "member": "derivation_k1_n16_m4",
+          "params": {
+            "k": 1,
+            "n": 16,
+            "m": 4
+          },
+          "circuit_size": 6159
+        },
+        {
+          "member": "derivation_k1_n16_m8",
+          "params": {
+            "k": 1,
+            "n": 16,
+            "m": 8
+          },
+          "circuit_size": 8033
+        }
+      ],
+      "min_circuit_size": 6159,
+      "max_circuit_size": 8033,
+      "scaling": [
+        {
+          "parameter": "m",
+          "from_member": "derivation_k1_n16_m4",
+          "from_value": 4,
+          "from_circuit_size": 6159,
+          "to_member": "derivation_k1_n16_m8",
+          "to_value": 8,
+          "to_circuit_size": 8033,
+          "delta_gates": 1874,
+          "ratio": 1.3043,
+          "held_fixed": {
+            "k": 1,
+            "n": 16
+          }
+        }
+      ],
+      "invariances": []
+    },
+    "sameas": {
+      "layer": "inference",
+      "role": "A hidden fact with terms replaced along committed owl:sameAs links; u is the number of terms in the table of equal terms.",
+      "parameters": [
+        "k",
+        "n",
+        "u"
+      ],
+      "members": [
+        {
+          "member": "sameas_k1_n16_u4",
+          "params": {
+            "k": 1,
+            "n": 16,
+            "u": 4
+          },
+          "circuit_size": 6170
+        },
+        {
+          "member": "sameas_k1_n16_u8",
+          "params": {
+            "k": 1,
+            "n": 16,
+            "u": 8
+          },
+          "circuit_size": 7933
+        }
+      ],
+      "min_circuit_size": 6170,
+      "max_circuit_size": 7933,
+      "scaling": [
+        {
+          "parameter": "u",
+          "from_member": "sameas_k1_n16_u4",
+          "from_value": 4,
+          "from_circuit_size": 6170,
+          "to_member": "sameas_k1_n16_u8",
+          "to_value": 8,
+          "to_circuit_size": 7933,
+          "delta_gates": 1763,
+          "ratio": 1.2857,
+          "held_fixed": {
+            "k": 1,
+            "n": 16
+          }
+        }
+      ],
+      "invariances": []
+    },
+    "n3_join": {
+      "layer": "inference",
+      "role": "Conclusion from hidden facts by r hidden but committed N3 rules with up to p premises, c conclusions and v variables, without calculations.",
+      "parameters": [
+        "k",
+        "n",
+        "r",
+        "p",
+        "c",
+        "m",
+        "v"
+      ],
+      "members": [
+        {
+          "member": "n3_k1_n16_r2_p2_c1_m4_v4",
+          "params": {
+            "k": 1,
+            "n": 16,
+            "r": 2,
+            "p": 2,
+            "c": 1,
+            "m": 4,
+            "v": 4
+          },
+          "circuit_size": 10630
+        }
+      ],
+      "min_circuit_size": 10630,
+      "max_circuit_size": 10630,
+      "scaling": [],
+      "invariances": []
+    },
+    "n3_math": {
+      "layer": "inference",
+      "role": "The same with the math: calculations and comparisons over 64-bit integers; o is how many different numbers they use. Each number is hashed once.",
+      "parameters": [
+        "k",
+        "n",
+        "r",
+        "p",
+        "c",
+        "m",
+        "v",
+        "o"
+      ],
+      "members": [
+        {
+          "member": "n3_k1_n16_r2_p3_c1_m4_v4_o4",
+          "params": {
+            "k": 1,
+            "n": 16,
+            "r": 2,
+            "p": 3,
+            "c": 1,
+            "m": 4,
+            "v": 4,
+            "o": 4
+          },
+          "circuit_size": 39014
+        }
+      ],
+      "min_circuit_size": 39014,
+      "max_circuit_size": 39014,
+      "scaling": [],
+      "invariances": []
+    },
     "filter_int": {
       "layer": "query",
       "role": "xsd:integer FILTER, string lane: operand bound via the canonical decimal-digit token under a blake3 blackbox (d = digit count).",
@@ -2930,10 +3103,10 @@
     ]
   },
   "summary": {
-    "families": 24,
-    "members": 84,
-    "snapshot_members": 84,
-    "scaling_pairs": 89,
+    "families": 28,
+    "members": 90,
+    "snapshot_members": 90,
+    "scaling_pairs": 91,
     "invariance_facts": 3
   }
 }

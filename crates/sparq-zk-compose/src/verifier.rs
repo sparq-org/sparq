@@ -647,7 +647,7 @@ impl HolderBindingPolicy {
 /// # Honest scope
 /// Accepting `Rdfs`/`Owl` here means "I accept a derivation re-checked against the
 /// disclosed base"; it does NOT (yet) mean an in-circuit closure proof. The
-/// in-circuit single-step relation exists (`compose_core::entail`, sq-g91d,
+/// in-circuit relation exists (`compose_core::derivation`, sq-rsd3v.2,
 /// research-grade / NOT-yet-sound sq-qhy4) but is not yet wired into this policy —
 /// see the `derivation` module docs. A relying party that requires
 /// cryptographic-strength inference keeps the `Simple`-only default. Accepting a
@@ -7599,11 +7599,11 @@ fn encode_iri_hex(iri: &str) -> Option<FieldHex> {
 /// disclosed triple is REJECTED (not assumed). This stage makes the regime claim
 /// non-vacuous and auditable over the disclosed-base fragment, fail-closed.
 ///
-/// The in-circuit single-step privacy upgrade now exists as a research-grade Noir
-/// relation (`zk/compose/compose_core::entail`, sq-g91d — undisclosed antecedents
+/// The in-circuit privacy upgrade exists as a research-grade Noir relation
+/// (`zk/compose/compose_core::derivation`, sq-rsd3v.2 — undisclosed antecedents
 /// proven members of the committed graph); it is NOT-yet-sound (sq-qhy4) and NOT
-/// yet wired into this verifier (no compiled member / manifest variant / dispatch
-/// arm), so until that follow-up lands this path stays disclosed-base only. See
+/// yet wired into this verifier (no manifest variant / dispatch arm), so until that
+/// follow-up lands this path stays disclosed-base only. See
 /// the `crate::derivation` module docs.
 ///
 /// Everything above is SOUNDNESS of derivation ("every derived triple IS

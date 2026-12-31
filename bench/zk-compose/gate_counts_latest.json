@@ -1,9 +1,15 @@
 {
-  "timestamp": "2026-11-13T13:13:52Z",
+  "timestamp": "2026-12-30T23:57:24Z",
   "tool": "bb gates -s ultra_honk",
   "bb_version": "5.0.0-nightly.20260324",
   "nargo_version": "nargo version = 1.0.0-beta.21",
   "benchmarks": {
+    "derivation_k1_n16_m4": {
+      "circuit_size": 6159
+    },
+    "derivation_k1_n16_m8": {
+      "circuit_size": 8033
+    },
     "filter_decimal_i3_f2": {
       "circuit_size": 17416
     },
@@ -78,6 +84,12 @@
     },
     "join_eq_v2dl_na16_nb16": {
       "circuit_size": 45233
+    },
+    "n3_k1_n16_r2_p2_c1_m4_v4": {
+      "circuit_size": 10630
+    },
+    "n3_k1_n16_r2_p3_c1_m4_v4_o4": {
+      "circuit_size": 39014
     },
     "path_reach_d2_k1_n16": {
       "circuit_size": 5156
@@ -228,6 +240,12 @@
     },
     "revoke_unset_d10": {
       "circuit_size": 899
+    },
+    "sameas_k1_n16_u4": {
+      "circuit_size": 6170
+    },
+    "sameas_k1_n16_u8": {
+      "circuit_size": 7933
     },
     "scan_k1_n16_r4": {
       "circuit_size": 5991

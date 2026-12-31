@@ -134,6 +134,16 @@ members = [
     "path_reach_d4_k1_n16",
     "path_reach_d8_k1_n16",
     "path_reach_d4_k2_n16",
+    # Conclusions from committed facts, with the facts hidden: by the RDFS rules, along
+    # owl:sameAs, and by committed N3 rules (with and without calculations). Programs with
+    # gate counts and tests only: no manifest carries their proofs yet, and the verifier
+    # does not accept them. Not externally audited (sq-qhy4).
+    "derivation_k1_n16_m4",
+    "derivation_k1_n16_m8",
+    "sameas_k1_n16_u4",
+    "sameas_k1_n16_u8",
+    "n3_k1_n16_r2_p2_c1_m4_v4",
+    "n3_k1_n16_r2_p3_c1_m4_v4_o4",
     "result_v3_k1_n16_p3_r4_f0_s0_d10",
     "result_v3_k1_n16_p3_r4_f0_s0_d17",
     "result_v3_k1_n16_p3_r4_f0_s0_d20",

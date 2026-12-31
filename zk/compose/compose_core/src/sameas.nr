@@ -97,7 +97,7 @@
 //!            rewritten). So neither the base fact nor the equality chain that
 //!            justified the rewrite is disclosed.
 //!
-//! # Cost (the "cost cliff" -- NO number is claimed here)
+//! # Cost (the "cost cliff")
 //! The dominant terms are `U*K*N` (constraint 3c: each table edge is looked up
 //! against the whole in-circuit graph, the `scan.nr` whole-graph membership
 //! discipline -- `C(G)` is a flat Poseidon2 sponge with no per-leaf
@@ -106,26 +106,20 @@
 //! `K*N + U` for the row anchor. Naming the committed base triple by witnessed
 //! `(src_graph, src_slot)` -- rather than canonicalising every slot of every
 //! graph -- is what keeps the row anchor at `K*N + U` instead of `K*N*U`.
-//! Repo policy FORBIDS an unmeasured cost figure: `bb gates` over a compiled
-//! monomorphisation MUST be run before ANY cost claim is made, and it has NOT
-//! been run for this module.
+//! The measured gate counts of the compiled `sameas_k{K}_n{N}_u{U}` members are
+//! in `bench/zk-compose/CONSTRAINT_COUNTS.md`.
 //!
 //! # HONEST STATUS (sq-qhy4)
 //! Research-grade, NOT externally audited; the composition seam it would plug
 //! into is the maintainer's own not-yet-sound position. This is the in-circuit
 //! RELATION only -- the off-circuit witness generator lives host-side in
 //! `crates/sparq-zk-compose/src/sameas.rs` (which mirrors these constraints
-//! 1:1), and a compiled `sameas_k{K}_n{N}_u{U}` bin package, its `bb gates`
-//! measurement, and the `verify_manifest` dispatch that would bind such a proof
-//! are follow-ups. Nothing here makes the composition verifier sound.
+//! 1:1) and `crates/sparq-zk-compose/tests/inference_circuits.rs` makes real
+//! proofs with it. The `verify_manifest` dispatch that would bind such a proof
+//! is a follow-up. Nothing here makes the composition verifier sound.
 
+use crate::derivation::triple_eq;
 use crate::hashes::{commit_fold, h3};
-
-/// Term-encoding-triple equality (an encoding equality IS a term equality over
-/// the salt-independent encoding -- the same primitive `derivation.nr` uses).
-fn triple_eq(a: [Field; 3], b: [Field; 3]) -> bool {
-    (a[0] == b[0]) & (a[1] == b[1]) & (a[2] == b[2])
-}
 
 /// `row` occurs in some ACTIVE slot of some committed graph -- the `scan.nr` /
 /// `join.nr` / `derivation.nr` whole-graph-in-circuit membership discipline
@@ -271,8 +265,7 @@ pub fn canon_table_check<let K: u32, let N: u32, let U: u32>(
 ///    module-doc COROLLARY the row is then entailed.
 ///
 /// `src_graph`/`src_slot` are PRIVATE: which committed triple was rewritten is
-/// not disclosed. NO cost claim -- see the module-doc cost note (`bb gates` has
-/// not been run). NOT externally audited (sq-qhy4).
+/// not disclosed. NOT externally audited (sq-qhy4).
 pub fn sameas_entails_row<let K: u32, let N: u32, let U: u32>(
     commitments: [Field; K],
     sameas_enc: Field,

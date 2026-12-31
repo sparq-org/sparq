@@ -402,6 +402,54 @@ VALUE lane: FILTER against the committed value handle of the dual-leaf commitmen
 | `filter_value_dl_f64` | datatype=f64 | 4,502 |
 | `filter_value_dl_int` | datatype=int | 3,033 |
 
+## Inference circuits (conclusions from hidden facts; not part of a query proof yet)
+
+### `derivation`
+
+RDFS conclusion from hidden facts of k committed graphs with up to n triples each; m is the number of facts and rule applications together. Says that the conclusion follows, never that no other one does.
+
+| member | parameters | `circuit_size` |
+| --- | --- | --- |
+| `derivation_k1_n16_m4` | k=1, n=16, m=4 | 6,159 |
+| `derivation_k1_n16_m8` | k=1, n=16, m=8 | 8,033 |
+
+Scaling — pairs differing in exactly one parameter:
+
+| parameter | from | to | held fixed | Δ gates | ratio |
+| --- | --- | --- | --- | --- | --- |
+| `m` | 4 (6,159) | 8 (8,033) | k=1, n=16 | +1,874 | 1.3043 |
+
+### `sameas`
+
+A hidden fact with terms replaced along committed owl:sameAs links; u is the number of terms in the table of equal terms.
+
+| member | parameters | `circuit_size` |
+| --- | --- | --- |
+| `sameas_k1_n16_u4` | k=1, n=16, u=4 | 6,170 |
+| `sameas_k1_n16_u8` | k=1, n=16, u=8 | 7,933 |
+
+Scaling — pairs differing in exactly one parameter:
+
+| parameter | from | to | held fixed | Δ gates | ratio |
+| --- | --- | --- | --- | --- | --- |
+| `u` | 4 (6,170) | 8 (7,933) | k=1, n=16 | +1,763 | 1.2857 |
+
+### `n3_join`
+
+Conclusion from hidden facts by r hidden but committed N3 rules with up to p premises, c conclusions and v variables, without calculations.
+
+| member | parameters | `circuit_size` |
+| --- | --- | --- |
+| `n3_k1_n16_r2_p2_c1_m4_v4` | k=1, n=16, r=2, p=2, c=1, m=4, v=4 | 10,630 |
+
+### `n3_math`
+
+The same with the math: calculations and comparisons over 64-bit integers; o is how many different numbers they use. Each number is hashed once.
+
+| member | parameters | `circuit_size` |
+| --- | --- | --- |
+| `n3_k1_n16_r2_p3_c1_m4_v4_o4` | k=1, n=16, r=2, p=3, c=1, m=4, v=4, o=4 | 39,014 |
+
 ## Credential-layer circuits
 
 ### `holder_pok`
@@ -484,4 +532,4 @@ bench/zk-compose/scripts/constraint_pack.py --write
 bench/zk-compose/scripts/constraint_pack.py --check
 ```
 
-Coverage: 84 of 84 snapshot members across 24 families, 89 single-parameter scaling pairs, 3 invariance facts. The generator **fails** on a snapshot member it cannot classify, so a new circuit family cannot silently drop out of this evaluation.
+Coverage: 90 of 90 snapshot members across 28 families, 91 single-parameter scaling pairs, 3 invariance facts. The generator **fails** on a snapshot member it cannot classify, so a new circuit family cannot silently drop out of this evaluation.
