@@ -13,7 +13,7 @@ import re
 import subprocess
 import sys
 from dataclasses import dataclass, replace
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 import tomllib
@@ -28,6 +28,7 @@ from lib.release_files import guard
 INTERVAL = guard.MIN_RELEASE_INTERVAL
 CONTROL = "ci/release-train.toml"
 ATTEMPTS = 3
+FOLLOW = timedelta(hours=12)  # then the ordinary schedule takes over
 ADVANCED = "main advanced, the next run continues"
 VETO = "The release maintainer requested changes on this PR. The scheduled release is on hold."
 ROOT = Path(__file__).resolve().parents[1]
@@ -164,6 +165,22 @@ def decide(state: State) -> Decision:
     if not state.interval_ok:
         return Decision("NOTHING", "The 24-hour release interval guard has not passed.", landing=True)
     return Decision("MERGE", "Regenerated content, checks and cadence verified.", landing=True)
+
+
+def again(state: State, decision: Decision) -> bool:
+    """Whether to look again within minutes, because a release is on its way."""
+    if state.settings is None:
+        return False
+    if state.pending_at is not None:
+        return state.now - state.pending_at < FOLLOW
+    if decision.action == "REFRESH":
+        return (
+            state.settings.train in ("", "on")
+            and state.health != main_health.RED
+            and state.last_tag_at is not None
+            and state.now - state.last_tag_at >= INTERVAL
+        )
+    return bool(decision.landing and state.pr and state.now - state.pr.generated_at < FOLLOW)
 
 
 def local_ref(repo, name):
@@ -494,7 +511,7 @@ def restart(repo, attempt):
     )
 
 
-def record(env, main, state, previous, decision):
+def record(env, main, state, previous, decision, follow):
     line = f"{decision.action} — {decision.reason}"
     print(line)
     with open(env["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as stream:
@@ -517,6 +534,7 @@ def record(env, main, state, previous, decision):
         base=main,
         dry_run=env["DRY_RUN"],
         act=str(bool(act_needed)).lower(),
+        again=str(follow).lower(),
     )
 
 
@@ -580,6 +598,7 @@ def execute(job, env, repo, base):
     )
     decision = decide(state)
     if job == "decide":
+        follow = again(state, decision)
         if tip() != main:
             attempt = int(env.get("DECISION_ATTEMPT", "1"))
             if attempt < ATTEMPTS:
@@ -591,7 +610,7 @@ def execute(job, env, repo, base):
                 f"main advanced during {ATTEMPTS} attempts. The next run continues.",
                 landing=decision.landing,
             )
-        record(env, main, state, previous, decision)
+        record(env, main, state, previous, decision, follow)
         return
 
     same_pr = previous == env["PREVIOUS"] and (state.target or "") == env["VERSION"]
