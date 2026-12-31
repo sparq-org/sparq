@@ -301,8 +301,7 @@ Only container images were published. Use 0.2.1.
 - **sparq-cli:** relative IRIs resolve against the `file:` URL of the document. Before,
   Turtle, TriG and RDF/XML were refused, JSON-LD lost those triples, and N3 rules wrote
   relative IRIs into N-Triples. A byte order mark is skipped.
-- **sparq-cli:** `reason`, `classify` and `--reason` read compressed files and HDT, and
-  say that named graphs count as part of the one graph they work on.
+- **sparq-cli:** `reason`, `classify` and `--reason` read compressed files and HDT.
 - **sparq-cli:** an unknown option, a surplus argument, an unknown mode and a count of
   zero exit 2 instead of being ignored. `| head` no longer ends in a panic. `dump`
   warns about named graphs that Turtle and N-Triples cannot hold, and the messages of
