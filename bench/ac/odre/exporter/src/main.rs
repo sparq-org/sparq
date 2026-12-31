@@ -24,26 +24,11 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use sparq_acbench::{
-    AcModel, AccessMode, Audience, CompiledPolicy, Condition, ConstraintComplexity, Decision,
-    Effect, ExpectedDecision, GenParams, IntentRow, Scope, compile_odrl, consortium, financial,
-    oracle_odrl,
+    compile_odrl, consortium, financial, oracle_odrl, AcModel, AccessMode, Audience,
+    CompiledPolicy, Condition, ConstraintComplexity, Decision, Effect, ExpectedDecision, GenParams,
+    IntentRow, Scope, BENCH_EVAL_INSTANT, BENCH_GRANTED_PURPOSE,
 };
 use sparq_policy::{Value, evaluate, matched_prohibition, parse_policy_str};
-
-/// The pinned benchmark evaluation instant every temporal constraint is decided against.
-///
-/// This MUST stay identical to `sparq_acbench::oracle::BENCH_EVAL_INSTANT`, which is
-/// `pub(crate)` and therefore not importable from outside the crate (a follow-up asks for
-/// it to be exported so this duplication can go away). A drift here would silently
-/// mis-date every temporal case, so `assert_eval_instant_matches_oracle` below pins the
-/// constant against the oracle's OBSERVABLE behaviour at startup rather than trusting the
-/// comment: it constructs an intent whose window straddles the instant and checks the
-/// oracle admits it, plus one that closes before it and checks the oracle refuses.
-const EVAL_INSTANT: &str = "2026-07-06T00:00:00Z";
-
-/// The purpose the corpus grants for — mirrors `sparq_acbench::oracle::BENCH_GRANTED_PURPOSE`
-/// (also `pub(crate)`), and pinned the same way by `assert_granted_purpose_matches_oracle`.
-const GRANTED_PURPOSE: &str = "https://sparq.dev/vocab/purpose#reporting";
 
 /// The count the request declares for an `odrl:count` constraint (a first use).
 const DECLARED_COUNT: f64 = 1.0;
@@ -93,11 +78,6 @@ fn main() {
         i += 1;
     }
 
-    // Anti-drift: the two pinned constants are duplicated from a `pub(crate)` oracle
-    // surface, so verify them against the oracle's behaviour before exporting anything.
-    assert_eval_instant_matches_oracle();
-    assert_granted_purpose_matches_oracle();
-
     if smoke {
         sf = 1;
         max_cases = max_cases.min(24);
@@ -118,7 +98,7 @@ fn main() {
         "u3",
         &fin.intents,
         &fin.expected_decisions,
-        &BTreeMap::new(),
+        &fin.group_memberships,
         max_cases,
     ));
     cases.extend(build_cases(
@@ -289,8 +269,8 @@ fn build_case(
     let mut req = sparq_policy::Request::new(action)
         .on(ed.request.resource.clone())
         .by(ed.request.agent.clone())
-        .at(EVAL_INSTANT)
-        .for_purpose(Value::Iri(GRANTED_PURPOSE.to_owned()))
+        .at(BENCH_EVAL_INSTANT)
+        .for_purpose(Value::Iri(BENCH_GRANTED_PURPOSE.to_owned()))
         .with(format!("{}count", ODRL_NS), Value::Num(DECLARED_COUNT));
     if let Some(client) = &ed.request.client {
         req = req.with(format!("{}systemDevice", ODRL_NS), Value::Iri(client.clone()));
@@ -303,10 +283,10 @@ fn build_case(
     if !ed.request.agent.is_empty() {
         party_collections.push(format!("{}AllAuthenticated", ODRL_NS));
     }
-    for (idx, it) in relevant.iter().enumerate() {
+    for it in relevant {
         if let Audience::Group(g) = &it.audience {
             if group_memberships.get(g).is_some_and(|members| members.contains(&ed.request.agent)) {
-                party_collections.push(party_iri(&it.resource_uri, idx));
+                party_collections.push(party_iri(it));
             }
         }
     }
@@ -318,7 +298,7 @@ fn build_case(
         .map(|it| (ed.request.resource.clone(), it.resource_uri.clone())));
 
     let owned: Vec<IntentRow> = relevant.iter().map(|r| (*r).clone()).collect();
-    let oracle_allow = oracle_odrl(&ed.request, &owned) == Decision::Allow;
+    let oracle_allow = oracle_odrl(&ed.request, &owned, group_memberships) == Decision::Allow;
 
     let (sparq_allow, matched_rules, reasons, deny_kinds, parse_error) =
         match parse_policy_str(&policy_nt, "ntriples") {
@@ -359,48 +339,38 @@ fn build_case(
     }
 }
 
-/// The `odrl:PartyCollection` IRI `compile_case_policy` gives intent `idx`'s group.
-fn party_iri(resource_uri: &str, idx: usize) -> String {
-    format!("{}#i{}-odrl-party", resource_uri, idx)
+/// The `odrl:PartyCollection` IRI that `compile_odrl` gives the group of an intent.
+fn party_iri(intent: &IntentRow) -> String {
+    let source = format!("<{ODRL_NS}source>");
+    let compiled = compile_odrl(intent).nquads;
+    let mut terms = compiled
+        .iter()
+        .map(|line| line.split(' ').collect::<Vec<_>>());
+    let party = terms
+        .find(|t| t[1] == source)
+        .expect("a group intent has a party collection");
+    party[0].trim_matches(['<', '>']).to_owned()
 }
 
 /// Lower the relevant intents into ONE ODRL policy graph (N-Triples).
 ///
-/// `sparq_acbench::compile_odrl` names every node after the intent's resource
-/// (`<res#odrl-rule>`, `<res#odrl-cst-start>`, …), so two intents on the SAME resource —
-/// which is the normal case for the high-fan-in U3 corpus — would collapse onto one rule
-/// node and silently merge their assignees, actions and constraints. This function
-/// re-fragments each intent's nodes with a per-intent `#i{idx}-` prefix and re-points
-/// every intent's policy node at a single case policy IRI, so the case is exactly one
-/// `odrl:Set` carrying N independent rules — the graph a real deployment would hold.
+/// `sparq_acbench::compile_odrl` gives every intent a policy of its own, with its own rule,
+/// party and constraint nodes. This function re-points every policy node at a single case
+/// policy IRI, so the case is exactly one `odrl:Set` carrying N independent rules — the
+/// graph a real deployment would hold.
 fn compile_case_policy(policy_iri: &str, relevant: &[&IntentRow]) -> String {
     let mut lines: Vec<String> = Vec::new();
-    let policy_token = format!("<{}>", policy_iri);
-    let mut emitted_policy_type = false;
-
-    for (idx, it) in relevant.iter().enumerate() {
+    for it in relevant {
         let CompiledPolicy { nquads, .. } = compile_odrl(it);
-        let intent_policy_token = format!("<{}#odrl-policy>", it.resource_uri);
+        // The first triple gives the type of the policy.
+        let policy = nquads[0].split(' ').next().unwrap_or_default().to_owned();
         for line in nquads {
-            // Per-intent node renaming FIRST is wrong: `#odrl-policy` would become
-            // `#i0-odrl-policy` and no longer match the policy token. Re-point the policy
-            // node first, then re-fragment whatever `#odrl-` nodes remain (rule, party,
-            // constraints).
-            let line = line.replace(&intent_policy_token, &policy_token);
-            let line = line.replace("#odrl-", &format!("#i{}-odrl-", idx));
-            // `odrl:uid`/`rdf:type` are policy-level and identical for every intent;
-            // emit them once so the graph has no duplicate triples.
-            let is_policy_header = line
-                .contains("22-rdf-syntax-ns#type> <http://www.w3.org/ns/odrl/2/Set>")
-                || line.contains(&format!("{} <{}uid>", policy_token, ODRL_NS));
-            if is_policy_header && emitted_policy_type {
-                continue;
-            }
+            let line = line.replace(&policy, &format!("<{policy_iri}>"));
+            // `odrl:uid` and `rdf:type` of the policy are the same for every intent.
             if !lines.contains(&line) {
                 lines.push(line);
             }
         }
-        emitted_policy_type = true;
     }
     lines.join("\n") + "\n"
 }
@@ -505,84 +475,6 @@ fn primary_action(mode: &AccessMode) -> &'static str {
     }
 }
 
-// ── Pinned-constant anti-drift checks ────────────────────────────────────────────────
-
-/// Prove [`EVAL_INSTANT`] is the instant the acbench oracle actually evaluates at.
-///
-/// Constructs two single-intent tables whose temporal windows straddle / precede the
-/// constant and asserts the oracle admits the first and refuses the second. If the
-/// oracle's own pinned instant ever moves, this aborts the export instead of silently
-/// dating every temporal case wrongly.
-fn assert_eval_instant_matches_oracle() {
-    let resource = "urn:sparq:acbench:odre:probe";
-    let agent = "urn:sparq:acbench:odre:probe-agent";
-    let request = sparq_acbench::Request {
-        agent: agent.to_owned(),
-        client: None,
-        resource: resource.to_owned(),
-        mode: AccessMode::read_only(),
-    };
-    let intent = |start: &str, end: &str| IntentRow {
-        audience: Audience::Agent(agent.to_owned()),
-        scope: Scope::Resource,
-        mode: AccessMode::read_only(),
-        condition: Condition::Temporal { start: start.to_owned(), end: end.to_owned() },
-        effect: Effect::Allow,
-        resource_uri: resource.to_owned(),
-    };
-    let open = [intent("2026-07-05T00:00:00Z", "2026-07-07T00:00:00Z")];
-    let closed = [intent("2026-07-01T00:00:00Z", "2026-07-06T00:00:00Z")];
-    assert_eq!(
-        oracle_odrl(&request, &open),
-        Decision::Allow,
-        "EVAL_INSTANT {} is not inside a window the acbench oracle admits — the pinned \
-         instant has drifted from sparq_acbench::oracle::BENCH_EVAL_INSTANT",
-        EVAL_INSTANT
-    );
-    assert_eq!(
-        oracle_odrl(&request, &closed),
-        Decision::Deny,
-        "a window closing at {} is still admitted by the acbench oracle — the pinned \
-         instant has drifted from sparq_acbench::oracle::BENCH_EVAL_INSTANT",
-        EVAL_INSTANT
-    );
-}
-
-/// Prove [`GRANTED_PURPOSE`] is the purpose the acbench oracle grants for.
-fn assert_granted_purpose_matches_oracle() {
-    let resource = "urn:sparq:acbench:odre:probe";
-    let agent = "urn:sparq:acbench:odre:probe-agent";
-    let request = sparq_acbench::Request {
-        agent: agent.to_owned(),
-        client: None,
-        resource: resource.to_owned(),
-        mode: AccessMode::read_only(),
-    };
-    let intent = |purpose: &str| IntentRow {
-        audience: Audience::Agent(agent.to_owned()),
-        scope: Scope::Resource,
-        mode: AccessMode::read_only(),
-        condition: Condition::Purpose(purpose.to_owned()),
-        effect: Effect::Allow,
-        resource_uri: resource.to_owned(),
-    };
-    let granted = [intent(GRANTED_PURPOSE)];
-    let other = [intent("urn:sparq:acbench:odre:some-other-purpose")];
-    assert_eq!(
-        oracle_odrl(&request, &granted),
-        Decision::Allow,
-        "GRANTED_PURPOSE {} is not the purpose the acbench oracle grants for — it has \
-         drifted from sparq_acbench::oracle::BENCH_GRANTED_PURPOSE",
-        GRANTED_PURPOSE
-    );
-    assert_eq!(
-        oracle_odrl(&request, &other),
-        Decision::Deny,
-        "the acbench oracle admits an unrelated purpose — BENCH_GRANTED_PURPOSE is no \
-         longer a discriminating constant"
-    );
-}
-
 // ── JSON rendering (hand-rolled: this driver takes no serde dependency) ──────────────
 
 fn render_json(params: &GenParams, cases: &[Case]) -> String {
@@ -591,8 +483,14 @@ fn render_json(params: &GenParams, cases: &[Case]) -> String {
     s.push_str("  \"schema\": \"sparq.acbench.odre.cases/1\",\n");
     s.push_str("  \"producer\": \"bench/ac/odre/exporter (ac-odre-export)\",\n");
     s.push_str("  \"sparq_decision_path\": \"sparq_policy::parse_policy_str + sparq_policy::evaluate (the ODRL evaluator the sparq-solid odrl-bridge materializes from)\",\n");
-    s.push_str(&format!("  \"eval_instant\": {},\n", jstr(EVAL_INSTANT)));
-    s.push_str(&format!("  \"granted_purpose\": {},\n", jstr(GRANTED_PURPOSE)));
+    s.push_str(&format!(
+        "  \"eval_instant\": {},\n",
+        jstr(BENCH_EVAL_INSTANT)
+    ));
+    s.push_str(&format!(
+        "  \"granted_purpose\": {},\n",
+        jstr(BENCH_GRANTED_PURPOSE)
+    ));
     s.push_str(&format!("  \"declared_count\": {},\n", DECLARED_COUNT));
     s.push_str("  \"params\": {\n");
     s.push_str(&format!("    \"seed\": {},\n", params.seed));
@@ -610,8 +508,14 @@ fn render_json(params: &GenParams, cases: &[Case]) -> String {
         s.push_str(&format!("        \"party_collections\": {},\n", jarr(c.party_collections.iter())));
         s.push_str(&format!("        \"action\": {},\n", jstr(c.action)));
         s.push_str(&format!("        \"target\": {},\n", jstr(&c.resource)));
-        s.push_str(&format!("        \"purpose\": {},\n", jstr(GRANTED_PURPOSE)));
-        s.push_str(&format!("        \"instant\": {},\n", jstr(EVAL_INSTANT)));
+        s.push_str(&format!(
+            "        \"purpose\": {},\n",
+            jstr(BENCH_GRANTED_PURPOSE)
+        ));
+        s.push_str(&format!(
+            "        \"instant\": {},\n",
+            jstr(BENCH_EVAL_INSTANT)
+        ));
         s.push_str(&format!("        \"count\": {},\n", DECLARED_COUNT));
         s.push_str(&format!(
             "        \"device\": {}\n",
@@ -688,10 +592,10 @@ mod tests {
         assert!(!missing.sparq_allow);
         let member = build_case("member".into(), "consortium", &ed, &relevant, &ds.group_memberships);
         assert!(member.sparq_allow);
-        assert!(member.party_collections.contains(&party_iri(&ed.request.resource, 1)));
+        assert!(member.party_collections.contains(&party_iri(relevant[1])));
         ed.request.agent = "https://consortium.example/agents/inst0-m999".to_owned();
         let outsider = build_case("outsider".into(), "consortium", &ed, &relevant, &ds.group_memberships);
         assert!(!outsider.sparq_allow);
-        assert!(!outsider.party_collections.contains(&party_iri(&ed.request.resource, 1)));
+        assert!(!outsider.party_collections.contains(&party_iri(relevant[1])));
     }
 }

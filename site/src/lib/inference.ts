@@ -36,17 +36,14 @@ export function outputTriples(nt: string): Triple[] {
  * if the document is not the expected `{profile, baseTriples, closureTriples, entailed}`.
  */
 export function parseStats(json: string): MaterializeStats {
-  const v = JSON.parse(json) as unknown;
+  const v = JSON.parse(json) as MaterializeStats;
   if (
-    typeof v !== "object" ||
-    v === null ||
-    typeof (v as MaterializeStats).baseTriples !== "number" ||
-    typeof (v as MaterializeStats).closureTriples !== "number" ||
-    typeof (v as MaterializeStats).entailed !== "number"
+    typeof v?.profile !== "string" ||
+    ![v.baseTriples, v.closureTriples, v.entailed].every((n) => Number.isSafeInteger(n) && n >= 0)
   ) {
     throw new Error(`unexpected materializeStats JSON: ${json}`);
   }
-  return v as MaterializeStats;
+  return v;
 }
 
 /**
@@ -54,16 +51,19 @@ export function parseStats(json: string): MaterializeStats {
  * entailed (the bundle returns the JSON literal `null`). Throws if the JSON is malformed.
  */
 export function parseProof(json: string): ProofTree | null {
-  const v = JSON.parse(json) as unknown;
+  const v = JSON.parse(json) as ProofTree | null;
   if (v === null) return null;
   if (
-    typeof v !== "object" ||
-    typeof (v as ProofTree).root !== "number" ||
-    !Array.isArray((v as ProofTree).nodes)
+    !Array.isArray(v.nodes) || !Number.isInteger(v.root) || !v.nodes[v.root] ||
+    !v.nodes.every((node, id) =>
+      node?.id === id && typeof node.rule === "string" &&
+      Array.isArray(node.conclusion) && node.conclusion.length === 3 &&
+      node.conclusion.every((term) => typeof term === "string") &&
+      Array.isArray(node.premises) && node.premises.every(Number.isInteger))
   ) {
     throw new Error(`unexpected why() JSON: ${json}`);
   }
-  return v as ProofTree;
+  return v;
 }
 
 // ---- term display ----

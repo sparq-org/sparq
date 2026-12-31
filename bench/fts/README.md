@@ -3,8 +3,8 @@
 
 The FTS analogue of the LUBM / SHACL template: an **overview** dashboard row, a
 **self-asserting deterministic gate** (regression alerts), and a **competitor** comparison
-surface. It exercises `sparq-text` — the opt-in BM25 inverted index + `text:` magic
-predicates (`text:matches` AND, `text:matchesAny` OR, prefix `foo*`, `text:phrase`,
+surface. It times the `sparq-text` index methods behind the `text:` predicates
+(`text:matches` AND, `text:matchesAny` OR, prefix `foo*`, `text:phrase`,
 `text:near` proximity/slop).
 
 ## Two axes (design §3.4)
@@ -18,8 +18,8 @@ predicates (`text:matches` AND, `text:matchesAny` OR, prefix `foo*`, `text:phras
    TREC-COVID) loaded as RDF literals vs qrels, emitted as **deficits** (`1 - metric`,
    G4). **Status: WIRED as a GATHER/DOWNLOAD step** (sq-1fz0) — see *BEIR IR-quality
    axis* below. The BEIR corpus is not redistributable in-repo, so it is a download-step
-   (gather / nightly), **not** a committed per-PR gate. The per-PR gate stays the
-   deterministic latency-axis structure below.
+   (gather / nightly), **not** a committed per-PR gate. `scripts/ci-bench.sh` runs the synthetic suite on main
+   or when `GITHUB_REF` is unset.
 
 ## Data substrate
 
@@ -33,9 +33,9 @@ Per-commit tier: `N=100000, seed=0`. Heavy/latency tier: `N=1000000` (the design
 
 ## Workloads
 
-The FIXED 200-query set is drawn from an **independent** seed inside `bench_text`, so the
-asserted hit counts shift only when search **semantics** change — never as an artefact of
-how many RNG draws corpus generation happened to consume. Each query is a two-term pair:
+`bench_text` draws the fixed 200-query set from a separate seed. Each workload
+uses the same term pairs. Query time is the best batch time divided by the
+number of pairs. Build time is the fastest index build across the iterations.
 
 | Workload | Predicate | Count meaning |
 |---|---|---|
@@ -58,8 +58,7 @@ pinned corpus and **asserts, per workload, the `count` column vs `expected.tsv`,
 any drift**:
 
 - **the query hit counts** (`and_terms` / `or_terms` / `prefix4` / `phrase` / `near_slop2`)
-  — the TOTAL hits summed over the fixed query set (the FTS `expected-rows.tsv`; the primary
-  semantic gate, integer-exact).
+  — total hits summed over the fixed query set in `expected.tsv`.
 - **`bytes_per_doc`** — the integer index footprint per document (the FTS analogue of
   `store_bytes_per_triple`; runner-noise-immune, integer-exact).
 
@@ -67,16 +66,13 @@ The constants in `expected.tsv` were **derived by running `sparq-text`** on the 
 corpus (not guessed); the header records the monotonicity cross-checks
 (`phrase <= near_slop2 <= and_terms`, `or_terms >= and_terms`, `prefix4 >> or_terms`).
 
-These deterministic metrics also have `mode:"auto"` entries in
-`bench/perf-baseline.json` (`fts_bytes_per_doc`) so a footprint regression cross-commit is
-ratcheted in addition to the per-commit `expected.tsv` diff.
+Only `fts_bytes_per_doc` also has a `mode:"auto"` entry in `bench/perf-baseline.json`.
 
-**Timing is ADVISORY** (`mode:noise`, trend-only, **never hard-gated** — and this dev box is
-non-canonical, so its timings are advisory only): the ci-bench hook harvests one
+The ci-bench hook harvests one
 `text_<workload>_us` per query workload (`text_and_terms_us` / `text_or_terms_us` /
 `text_prefix4_us` / `text_phrase_us` / `text_near_slop2_us`) plus `text_build_s` into the
-dashboard; they are **not** in `scripts/perf-gate.py`. The hard gate lives in `run.sh`'s
-`expected.tsv` diff.
+dashboard. They have no floor in `scripts/perf-gate.py`. On main,
+`scripts/bench_hardzone.py` separately checks timings against published history.
 
 ## Running it
 
@@ -84,8 +80,11 @@ dashboard; they are **not** in `scripts/perf-gate.py`. The hard gate lives in `r
 cargo build --release -p sparq-text --example bench_text
 bench/fts/run.sh                       # self-asserting: exit 1 on any count drift
 # heavy/latency tier (advisory timing, 1M literals):
-FTS_N=1000000 bench/fts/run.sh
+target/release/examples/bench_text 1000000 0 3
 ```
+
+`run.sh` accepts `FTS_N`, `FTS_SEED`, `ITERS` (default 3) and `BENCH_TEXT`.
+It always checks the pinned corpus counts, so use the binary directly for other sizes.
 
 `bench_text` emits, per workload, the same `name<TAB>count<TAB>us` 3-column contract the
 ci-bench hook consumes (`sparq-text` is the *isolated* FTS crate — not a `sparq-cli`
@@ -103,8 +102,7 @@ cargo run --release -p sparq-text --example bench_text -- 100000 0 3 --json fts-
 
 **Be honest: Solr / Elasticsearch are NOT SPARQL competitors** (no RDF/SPARQL surface; RDF4J
 deprecated its Solr backend) — they are **kept OFF the dashboard**. Two legitimate
-references are registered in `bench/competitors.json` (with the `engines`/`values` dashboard
-seam **empty** in git per AGENTS.md — no hard-coded perf):
+references are registered in `bench/competitors.json`.
 
 | Engine | Lang | License | Adapter kind | Role |
 |---|---|---|---|---|
@@ -121,7 +119,7 @@ The **same-box jena-text comparison harness** is `scripts/bench/fts-same-box.sh`
 ([FABLE-5] sq-hmd7l.2, the `shacl-same-box.sh` template): it provisions a local Fuseki +
 jena-text (mem Lucene) over the SAME synthetic corpus, runs the **pinned** `text:query`
 translations in [`queries-jena-text/`](./queries-jena-text/README.md) (AND/OR/prefix/phrase
-result **sets** only; `near_slop2` is honestly untranslatable), cross-checks per-workload
+totals only, with no equivalent for `near_slop2`), cross-checks per-workload
 hit counts engine-vs-engine BEFORE any timing is trusted (`count_crosscheck` — mismatches
 recorded, never adjusted), and emits a canonical-competitor-results envelope
 (`canonical:false` off a quiet box). Gap record: `research/gap-fts-2026-07.md`.
@@ -163,6 +161,3 @@ gather run writes a git-ignored `bench/competitor-results/<engine>-beir-ir-<cut>
 never land in git automatically (AGENTS.md: no hard-coded perf). These deficits are NOT a
 committed per-PR ratchet in `bench/perf-baseline.json` because the corpus is not present in
 CI to derive an honest floor.
-
-The per-PR gate remains the deterministic latency-axis structure (hit counts +
-`bytes_per_doc`) above.

@@ -51,16 +51,15 @@ Safeguard honestly into one of:
   thin residual that *is* a sparq property (e.g. the source-code/dependency *inventory*, CI access
   control, the published disclosure channel) is mapped PASS/AUDIT-READY in the control table.
 
-## The one real technical gap (honest headline)
+## No open technical gap
 
-The `Dockerfile` hardening is genuinely strong and *verified against the actual file* (distroless
+The `Dockerfile` hardening is *verified against the actual file* (distroless
 `cc-debian13:nonroot`, both stages SHA-pinned by digest, `cargo auditable build --locked`,
 no shell/package-manager in the runtime layer, minimal labels-only metadata, `.dockerignore`
-scoping the context). A `docker-smoke` job (`ci.yml`, nightly) builds + runs the image and curls it. **But
-there is no automated container-image vulnerability scan (Trivy/Grype) and no Dockerfile linter
-(Dockle/Hadolint) lane in CI** — verified by `grep -rIl -E 'trivy|grype|dockle|hadolint' .github/`
-returning only false-positive comment matches. That is gap **GX-12** (bead **sq-toze.31**); see
-[`gap-register.md`](./gap-register.md). Everything else in this slice is PASS or honestly N/A.
+scoping the context). A `docker-smoke` job (`ci.yml`, nightly) builds + runs the image and curls it.
+`container-scan.yml` lints the `Dockerfile` with Hadolint and scans the built image with Trivy,
+nightly and after a merge that changes the Dockerfile (gap **GX-12**, closed by bead
+**sq-toze.31**). Neither runs on pull requests. See [`gap-register.md`](./gap-register.md).
 
 ## Files in this slice
 

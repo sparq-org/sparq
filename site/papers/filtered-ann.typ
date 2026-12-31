@@ -22,7 +22,7 @@
 //  (5) THE 0.90 FILTERED RECALL FLOOR MEASURES A DIFFERENT PATH than the one the paper
 //      describes — DiskAnnIndex::nearest_filtered, not the `vec:` rewrite. backend.rs's own
 //      docs say to keep that distinction; the paper now keeps it.
-//  (6) TWO CROSSOVERS, not one: FilterConfig (1% / 256-node floor) governs the approximate
+//  (6) TWO CROSSOVERS, not one: FilterConfig (1% / a node floor) governs the approximate
 //      traversal; CostModel (scatter_penalty 2.0 → 50%) governs the exact path. Only the
 //      second was described; both are now.
 //  (7) SIDEWAYS-INFORMATION-PASSING lineage cited (magic sets, semi-joins, RDF-3X SIP) — the
@@ -37,10 +37,8 @@
 //
 // Honest scope (mirrored in the text, never as draft-note scaffolding): this is a
 // correctness/architecture contribution; the performance evaluation is specified in the
-// Evaluation section and BLOCKED on the canonical bare-metal runner. Remaining code-level open
-// items are stated as limitations in the text and tracked as beads:
-//   - an equivalence fixture for a filtered APPROXIMATE path (none is wired into `vec:` today);
-//   - intra-query snapshot semantics of a derived IdMask under concurrent writes.
+// Evaluation section and BLOCKED on the canonical bare-metal runner. No approximate backend is
+// wired into the filtered `vec:` path today; the text says so.
 // The SPARQL surface (vec:nearest / vec:search) and the recomposition pipeline are documented
 // from skills/vector-search/SKILL.md (the crate's public-API doc).
 
@@ -495,9 +493,8 @@ because the filter _is_ a query.
 The honest converse: deriving $M$ costs an exact BGP evaluation, which for an expensive
 constraint (a large transitive component over a big graph) may dominate the vector search
 itself. We treat mask-derivation cost as a first-class open measurement in the deferred
-evaluation (@evaluation), not as a solved problem; a memoising mask cache (keyed by the
-constraining sub-BGP and a graph fingerprint, so any genuine graph change invalidates it)
-exists in the implementation but is an optimisation, not a contribution. We also note that
+evaluation (@evaluation), not as a solved problem; the implementation derives the mask anew
+for each query. We also note that
 engine-integrated systems achieve closely related properties inside their own stores —
 NaviX keys vectors by DBMS-internal node ids @navix — so the claim here is the RDF
 instantiation and its enforced contract, not exclusivity of the idea; whether the shared
@@ -527,19 +524,19 @@ the post-filter branch ranks all of $"dom"("V")$ and then drops non-members. Nei
 is a bounded traversal, so neither can under-fill, and the equivalence is unconditional on
 the path a SPARQL user reaches.
 
-_Why we claim nothing for the approximate path._ The crate also implements an approximate
-filtered traversal (the graph index's own mask-aware search), and it is that traversal —
-not the `vec:` path above — which the filtered recall floor of @tab-recall measures. For it
-we claim no pre≡post equivalence, and we want to be precise about why, because a weaker
-statement would be easy to write and would be wrong. It is tempting to say the equivalence
-holds whenever at least $k$ mask-admissible candidates are surfaced within the traversal's
-explored frontier. That condition is _necessary but not sufficient_: pre-filtered and
-post-filtered traversals explore _different_ frontiers, so surfacing $k$ admissible
-candidates does not make them the same $k$ that post-filtering the unfiltered traversal
-would have yielded. A sufficient condition would have to quantify over the true admitted
-top-$k$, which is exactly what an approximate index does not guarantee it visits. We
-therefore state the honest contract for that path as a measured recall floor (@tab-recall)
-and nothing stronger.
+_What we claim for the approximate path._ The crate also implements an approximate filtered
+search over the graph index, and it is that search — not the `vec:` path above — which the
+filtered recall floor of @tab-recall measures. Collecting the first $k$ admissible nodes that
+a traversal happens to meet would be wrong: when the admissible nodes lie away from the
+query, the walk meets few of them on its way, or only distant ones. The implementation
+therefore walks as the unfiltered search does, with a wider beam, and answers from the final
+beam only if that holds $k$ admissible nodes. The beam is the index's own list of nearest
+nodes, so those $k$ are what post-filtering this list yields. If it holds fewer, the
+admissible set is scanned exactly. Hence the answer has $k$ members whenever $M$ admits $k$
+stored vectors, and it can miss a nearer one only where the index itself misses it. How often
+that happens we state as a measured recall floor (@tab-recall) and nothing stronger. A
+fixture compares this search with the exact scan for small masks near the query, at a middle
+distance, far away and scattered.
 
 The engine does carry an iterative over-fetch loop — size the initial fetch by the mask's
 selectivity, post-filter, and grow the fetch until $k$ admissible survivors are found or
@@ -565,8 +562,8 @@ than a cross-product: the constraint-shape fixtures run whichever plan their mas
 selectivity elects (at their 50% selectivity, the pre-filter branch), and it is the cost
 layer that establishes the plan choice is not observable in the answer. A regression in
 either layer fails the build rather than skewing an experiment.
-The evidence table is in @evaluation; its scope (unconditional on the SPARQL-level filtered
-path; nothing claimed for the approximate traversal) is stated in the proposition above.
+The evidence table is in @evaluation; its scope (the SPARQL-level filtered path, not the
+approximate search) is stated with the proposition above.
 The property itself is not ours to claim as novel: narrowing a search by the exact
 projection of a sub-query, without falsifying its result, is the defining property of a
 semi-join (@related). What we contribute is that the property is _held_ across the whole
@@ -650,8 +647,8 @@ commit.
     filtered path, which is answer-exact, so the equivalence is unconditional there
     (@safety); each runs the plan its mask selectivity elects under the default cost model
     (here the pre-filter branch), the plan choice itself being pinned as unobservable by the
-    separate cost-layer assertion of @cost; and no equivalence is
-    claimed, or tested, for the approximate traversal of @tab-recall. A cell cannot silently
+    separate cost-layer assertion of @cost; the approximate search of @tab-recall is
+    approximate, and no equality is claimed for it (@safety). A cell cannot silently
     render empty: a canonical record that ceased to be true fails the build, which is the
     property @safety-scope claims. Per @safety-scope, read this as an _enforcement_ result
     (the invariant is CI-pinned end-to-end), not a deep one.
@@ -727,17 +724,17 @@ falsifiable rather than aspirational, we specify its design:
   contract deltas at equal expressivity, not an expressivity gap.)
 - *Metrics.* Recall\@10 versus queries-per-second Pareto frontiers per selectivity band;
   mask-derivation time reported _separately_ and end-to-end (the integration's honest
-  overhead, amortised and unamortised — the mask cache disabled and enabled); index memory
+  overhead); index memory
   including any metadata mirroring the baselines require and we avoid — the direct test of
   whether the shared-id-space delta has measurable value.
 - *Selectivity sweep.* Mask fractions from highly selective through the cost-model
   crossover to near-unfiltered, run against an approximate backend wired into the `vec:`
-  path, so that the under-fill regime @safety leaves unclaimed is actually exercised.
+  path, so that the fallback of @safety is exercised under a real workload.
 - *Environment.* The canonical bare-metal runner, with every number environment-labelled
   under the discipline of @methodology; nothing measured on shared development hardware
   will be reported as evidence.
 - *Falsification criteria.* The integration thesis _fails_ if (a) mask derivation dominates
-  end-to-end latency at realistic selectivities on the KG-native workload even amortised,
+  end-to-end latency at realistic selectivities on the KG-native workload,
   or (b) the shared-id-space design shows no measurable cost advantage (memory or
   freshness/update overhead) over mirrored-metadata baselines at equal recall, or (c)
   filtered-traversal recall collapses at selective masks with no viable fallback crossover.
@@ -760,21 +757,21 @@ falsifiable rather than aspirational, we specify its design:
   low-dimensional vectors, and modest scale — floors chosen to be deterministic in CI, not
   to characterise the index. They bound nothing about behaviour at high selectivity or at
   realistic embedding dimensionality.
-- *The approximate filtered path is unclaimed, and its over-fetch is unwired.* The
-  answer-safety result covers the SPARQL-level path only, which is answer-exact. The crate's
-  approximate filtered traversal has no equivalence claim (@safety) and no equivalence
-  fixture. The iterative over-fetch that would repair under-fill for such a path exists
-  behind the backend seam but has no caller outside its own tests: it is not a mitigation
-  operating beneath any result reported here, and we would be overclaiming to present it as
-  one. Wiring an approximate backend into `vec:` — and pinning its selective-mask behaviour
-  — is future work, probed by the selectivity sweep of @eval-plan.
+- *The approximate filtered path is not the one a query takes.* The answer-safety result
+  covers the SPARQL-level path only, which is answer-exact. The crate's approximate filtered
+  search returns $k$ results whenever they exist, but it is only as good as its index
+  (@safety). The iterative over-fetch behind the backend seam has no caller outside its own
+  tests. Wiring an approximate backend into `vec:` is future work, probed by the selectivity
+  sweep of @eval-plan.
 - *Mask-derivation cost is unmeasured.* An expensive constraint component may cost more
   than the search it narrows; the crossover between "derive the mask" and "post-filter
   without one" is precisely the kind of question only the deferred evaluation can answer.
-- *Updates and concurrency.* The mask cache is invalidated soundly (keyed by a graph
-  fingerprint, so any genuine graph change forces re-derivation), but the intra-query
-  snapshot semantics of a derived `IdMask` under concurrent writes — the mask versus the
-  store state the traversal reads — are not formally treated in this paper.
+- *Updates and concurrency.* A query reads one immutable generation of the graph: the mask is
+  derived from it, and the outer pattern is joined with it. Writers publish new generations
+  and don't change the one in use; a fixture runs readers beside a writer and checks each
+  answer against its own generation. The vector store is a separate object. If it
+  carries the fingerprint of its graph, a query against a graph with other terms or another
+  number of triples is refused. An embedding that no longer fits its term is not detected.
 - *Single node.* The integration is single-node; interaction with federation is out of
   scope.
 - *Related-work basis.* The feature table (@tab-delta) is qualitative and compiled from

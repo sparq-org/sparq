@@ -40,9 +40,9 @@ After the N3 forward closure, `:i` is a member of **every** class `:n0 … :nN`.
 therefore fully determined by the depth:
 
 - **closure triple-count** `= 2·N + 1` — the `N` chain edges + the `N` derived `:i a :nK` + the
-  seed `:i a :n0`. (dt1k → 2,001; dt10k → 20,001; dt100k → 200,001 — these match the closure
-  cross-check table in [`bench/inference/eye-comparison.md`](../inference/eye-comparison.md), where
-  sparq and EYE agree.)
+  seed `:i a :n0`. (dt1k → 2,001; dt10k → 20,001; dt100k → 200,001 — see the closure
+  counts in [`bench/inference/eye-comparison.md`](../inference/eye-comparison.md).
+  Only the two smaller depths have measured EYE runs.)
 - **`query.rq` rows** `= N + 1` — `:i` is now a member of `:n0 … :nN`.
 
 ## Self-asserting closure-size gate
@@ -50,11 +50,7 @@ therefore fully determined by the depth:
 `run.sh` is the point of the suite. For each depth tier it materializes the closure with
 `sparq-cli reason <corpus> n3 n3 <out.nt>`, runs `query.rq` over the closure, and asserts BOTH the
 materialized closure triple-count AND the query row-count against the deterministic values in
-`expected.tsv`. Any divergence is a `sparq-reason` correctness regression (a missing/extra
-entailment, a broken fixpoint) and **exits non-zero** — the metric latencies are trend-only, but
-this structural gate is a hard correctness check (deterministic + load-robust, so it never flakes
-on a noisy runner). The closure-size cross-check matches EYE's (cited above), so a regression that
-keeps the timings green but changes the closure is still caught.
+`expected.tsv`. Any divergence exits non-zero, even if the timings look good.
 
 ## Run it
 
@@ -64,7 +60,9 @@ bench/deep-taxonomy/run.sh                       # default per-commit tiers: dt1
 DEEPTAX_DEPTHS="1000 10000 100000" bench/deep-taxonomy/run.sh   # add dt100k (EC2/nightly)
 ```
 
-`run.sh` prints one metric TSV line per tier-metric on stdout
+`run.sh` requires a row in `expected.tsv` for every selected depth. It uses `CLI`
+for the executable, `ITERS` (default 3) for the query and `DEEPTAX_CACHE`
+(default `/tmp/deep-taxonomy`) for the generated files. It prints one metric TSV line per tier-metric on stdout
 (`<metric>\t<value>\t<unit>`) and the assertion diagnostics on stderr.
 
 CI wires the per-commit subset through [`scripts/ci-bench.sh`](../../scripts/ci-bench.sh) (the
@@ -75,9 +73,9 @@ TSV) as metrics:
 - `deeptax_d<DEPTH>_query_us` — `query.rq` min-of-iters latency (µs), count mode
 - `deeptax_d<DEPTH>_closure_triples` — materialized closure triple-count (deterministic structural)
 
-All three are **trend-only** (NOT in the deterministic hard perf-gate
-`scripts/perf-gate.py`); the closure-size + query-row assertions inside `run.sh` are the hard
-correctness gate. `run.sh` failing fails the whole `ci-bench` run.
+These metrics have no floor in `scripts/perf-gate.py`. The count checks in
+`run.sh` can fail `ci-bench`. On main, `scripts/bench_hardzone.py` also
+checks metrics against published history.
 
 ## Tiering — per-commit vs EC2/nightly
 

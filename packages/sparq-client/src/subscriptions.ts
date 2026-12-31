@@ -270,7 +270,10 @@ export interface SubscriptionHandlers {
 
 /** A handle to an open subscription stream — call {@link close} to unsubscribe. */
 export interface SubscriptionHandle {
-  /** Abort the stream (drops the server-side subscription, releasing its slot). */
+  /**
+   * Abort the stream (drops the server-side subscription, releasing its slot). No event
+   * arrives afterwards. `onClose` is called once, whoever ends the subscription.
+   */
   close: () => void;
 }
 
@@ -340,6 +343,7 @@ export function openSubscription(
 ): SubscriptionHandle {
   const fetchImpl = options.fetchImpl ?? fetch;
   const controller = new AbortController();
+  const { signal } = controller;
   const url = buildSubscriptionUrl(config, query, options.alias);
 
   if (url === null) {
@@ -356,10 +360,10 @@ export function openSubscription(
       resp = await fetchImpl(url, {
         method: "GET",
         headers: authHeaders(config.token),
-        signal: controller.signal,
+        signal,
       });
     } catch (e) {
-      if (controller.signal.aborted) {
+      if (signal.aborted) {
         handlers.onClose?.();
         return;
       }
@@ -383,29 +387,36 @@ export function openSubscription(
 
     const reader = resp.body.getReader();
     const decoder = new TextDecoder();
-    let buffer = "";
+    // The text after the last complete frame, in pieces. A large snapshot is one frame in many
+    // reads: it is joined once, when the blank line that ends it arrives.
+    let unread: string[] = [];
+    let tail = "";
+    let error: string | undefined;
     try {
-      for (;;) {
+      while (!signal.aborted) {
         const { value, done } = await reader.read();
-        if (done) break;
-        buffer += decoder.decode(value, { stream: true });
-        const { frames, rest } = splitSseFrames(buffer);
-        buffer = rest;
+        if (done || signal.aborted) break;
+        const text = decoder.decode(value, { stream: true });
+        unread.push(text);
+        const recent = tail + text;
+        tail = recent.slice(-2);
+        if (!/\n\r?\n/.test(recent)) continue;
+        const { frames, rest } = splitSseFrames(unread.join(""));
+        unread = [rest];
         for (const frame of frames) {
           const data = frameData(frame);
           if (data === null) continue; // keep-alive ping / dataless frame
           handlers.onEvent(parseSubscriptionData(data));
+          if (signal.aborted) break; // closed by the handler: the rest is not wanted
         }
       }
-      handlers.onClose?.();
     } catch (e) {
-      if (controller.signal.aborted) {
-        handlers.onClose?.();
-        return;
-      }
       const base = e instanceof Error ? e.message : String(e);
-      handlers.onClose?.(`The subscription stream was interrupted (${base}).`);
+      if (!signal.aborted) error = `The subscription stream was interrupted (${base}).`;
+    } finally {
+      controller.abort(); // also when a handler threw: the server keeps no unread subscription
     }
+    handlers.onClose?.(error);
   })();
 
   return {
