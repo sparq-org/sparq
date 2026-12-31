@@ -1,15 +1,14 @@
 {
  "pr": 8346,
- "sha": "115610e3662f6012c56c1c1df50db1a93a527662",
+ "sha": "c0fcab91e71b5adf09431a5ecf6a656296414178",
  "title": "fix(reason): prove the fact that was asked for",
  "message": "",
  "thread": "cmsg_01SxfworQBfyevnJT75QXMSGNDRnoou2gtdF51g3ZaPv6U",
  "joined": "2026-12-31T04:15:51.445681+00:00",
- "hold_from": "2026-12-31T04:15:51.445681+00:00",
+ "hold_from": "2026-12-31T05:09:19.448727+00:00",
  "reruns": 0,
  "built_with": "",
  "fixes_main": "",
- "note": "waiting for ci-fast to finish",
- "side_check_ok": "",
- "state": "waiting"
+ "note": "",
+ "side_check_ok": ""
 }
