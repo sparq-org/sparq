@@ -9,7 +9,7 @@
  "reruns": 0,
  "built_with": "",
  "fixes_main": "",
- "note": "waits for #8026, which is before it: both change crates/sparq-dl-wasm/",
+ "note": "waits for #8242, which is before it: both change crates/sparq-dl-wasm/",
  "side_check_ok": "",
  "state": "waiting"
 }
