@@ -2012,9 +2012,11 @@ reconstructed from the code and cites it line by line; it also maps the source-r
   default-off `redis-replay` feature and
   `SOLID_SERVER_REPLAY_REDIS_URL`; otherwise DPoP replay state is
   per-instance.
-- Use `crates/sparq-lws-core/README.md` and `src/main.rs` as the authoritative
-  inventory for advanced cache, transport, identity-host, reconciliation, and
-  proof-of-possession environment variables.
+- Before exposing the server, read [limits, timeouts and caches](references/limits-and-tuning.md):
+  concurrency, request size and time, rate per client address, connections, TLS resumption and
+  proof of possession, each with its default. Two of them depend on the deployment. The rate limit
+  does nothing behind a proxy until `SOLID_SERVER_TRUSTED_PROXY` is set, and the limits on
+  connections need in-process TLS.
 - Use `skills/usage-control-policy/SKILL.md` for the default-off
   `odrl-authz` read/query gate.
 - Use `skills/access-control/SKILL.md` § *LWS-server admission seam* for the
