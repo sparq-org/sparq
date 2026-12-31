@@ -79,6 +79,10 @@ default-OFF `pattern_probe` feature):
   `MultiSource` guard — union-arm leaves with LIVE per-arm latency observations feeding
   the planner's per-source EWMA.
 
+* **Whole queries** (the `federation` module, extra default-OFF `federate` feature):
+  `Federation::query` answers a SELECT, ASK or CONSTRUCT over several sources as if their data
+  were one graph. What no source can evaluate, `sparq-engine` evaluates in this process.
+
 With Phase 7 the **8-phase streaming federation client is feature-complete** (Phases 0–7
 all landed; epic sq-dnko closed). The public surface and the dependency boundary were made
 visible before the logic landed.
@@ -181,6 +185,11 @@ pub use source::HttpTransport;
 #[cfg(all(feature = "fedclient", not(target_arch = "wasm32")))]
 pub use source::HttpFragmentTransport;
 
+#[cfg(all(feature = "fedclient", not(target_arch = "wasm32")))]
+pub mod signed;
+#[cfg(all(feature = "fedclient", not(target_arch = "wasm32")))]
+pub use signed::{SignedHttp, Storage, UNION_DEFAULT_GRAPH};
+
 /// brTPF binding-block **transport encodings** (bead `sq-6ihg`, follow-up to the server's
 /// `sq-dxhb`): a COMPACT, self-describing BINARY mapping wire ([`wire::encode_bindings`] /
 /// [`wire::decode_bindings`]) alongside the line-oriented TEXT wire the server already parses
@@ -231,6 +240,12 @@ pub mod select;
 pub use planner::{lower_leaf, lower_leaf_fragment, pattern_vars, ResolveError, SourceResolver};
 #[cfg(feature = "pattern_probe")]
 pub use planner::{select_sources_with_pattern_probes, ProbeSource};
+
+// Whole queries over several sources.
+#[cfg(feature = "federate")]
+pub mod federation;
+#[cfg(feature = "federate")]
+pub use federation::{Answer, Federation, Member, QueryError};
 
 /// §4.3 — **capability-aware pushdown**: per leaf / FedX exclusive group, build the
 /// MOST PRECISE sub-query a source can answer (projection + common-variable-checked

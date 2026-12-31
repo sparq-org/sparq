@@ -2,19 +2,18 @@
 # sparq-fedclient
 
 A streaming federation **client** for SPARQL endpoints, brTPF, TPF and the local engine.
-It discovers capabilities and uses `sparq-fedplan` to plan cost-based joins.
-It sends exclusive groups with filters on group variables and streams answers
-through non-blocking operators behind a default-deny SSRF egress guard.
-Variable-free filters and expressions using `RAND`, `UUID`, `STRUUID`, `BNODE` or
-`NOW` stay local so they run in the original query context.
+`Federation` (feature `federate`) answers a whole SELECT, ASK or CONSTRUCT over several
+endpoints as if their data were one graph. The [`federate`](examples/federate.rs) example runs
+one query on the command line.
 
-`select::Select::parse` lowers a SELECT basic graph pattern, FILTERs, ORDER BY and
-LIMIT. `select` and `requests` power the [workbench planner](../sparq-fedclient-wasm/README.md)
-with pasted descriptors. HTTP execution is native: `Select::stream` sends the requests. The
-[`federate`](examples/federate/main.rs) example answers a whole SELECT over several endpoints.
+Below it, `select::Select` plans one basic graph pattern with FILTER, ORDER BY and LIMIT for
+`sparq-fedplan`, also in the [workbench planner](../sparq-fedclient-wasm/README.md), and
+`Select::stream` sends the requests behind a default-deny SSRF egress guard. `SignedHttp` sends
+a bearer token, or header fields such as a DPoP proof, to the private sources they belong to and
+to no other URL.
 
 > **Internal crate — not published** to crates.io (`publish = false`). Opt-in and
-> OFF by default (`fedclient` / `fedclient-adaptive` / `pattern_probe` cargo features), native-only
+> OFF by default (`fedclient`, `fedclient-adaptive`, `pattern_probe`, `federate`), native-only
 > HTTP transport (never enters the wasm bundle). Early/research: no performance
 > claim is asserted here — any "better than Comunica" prediction in the design
 > record must be validated head-to-head before being stated as fact.
