@@ -757,12 +757,9 @@ def event_condition(expression, event: str) -> bool:
 class Wiring(unittest.TestCase):
     """Facts about the real workflow files that the release rule leans on."""
 
-    def setUp(self):
-        self.yaml = yaml_or_local_skip()
-
     def doc(self, workflow: str) -> dict:
-        document = self.yaml.safe_load((WORKFLOWS / workflow).read_text(encoding="utf-8"))
-        return document
+        yaml = yaml_or_local_skip(whole_file=False)
+        return yaml.safe_load((WORKFLOWS / workflow).read_text(encoding="utf-8"))
 
     def test_every_suite_exists_and_runs_on_main_after_merges(self):
         self.assertGreater(len(main_health.SUITES), 10)

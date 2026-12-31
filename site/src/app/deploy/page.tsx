@@ -71,8 +71,8 @@ export default function DeployPage() {
           </h1>
           <p className="text-lg leading-relaxed text-muted-foreground">
             Pick a managed cloud, a fast PaaS, or portable infrastructure as
-            code. Every link below points at the provider-owned template in this
-            repository; the site does not generate or rewrite deployment assets.
+            code. The templates live in this repository. The site links to them
+            and their deployment guides.
           </p>
         </div>
 
@@ -101,10 +101,9 @@ export default function DeployPage() {
             Choose a deployment path
           </h2>
           <p className="max-w-3xl text-muted-foreground">
-            Buttons are shown only where the checked-in provider asset supports a
-            real one-click flow. The Solid/LWS templates require a trusted OIDC
-            issuer and public HTTPS base URL; confirm the selected container tag
-            is published before launch.
+            Buttons open provider setup pages. The Solid/LWS templates need a
+            trusted OIDC issuer and a public HTTPS base URL. Confirm the
+            selected container tag is published before launch.
           </p>
         </div>
 
@@ -202,11 +201,10 @@ export default function DeployPage() {
           </div>
           <p className="max-w-3xl text-muted-foreground">
             The demo templates stand up a deliberately different Cloud Run
-            posture: two scale-to-zero services — the experimental Solid/LWS
-            server plus a bundled Community Solid Server acting as a throwaway
-            identity provider — that keep everything in memory, so an idle
-            scale-down wipes the environment. This page links no sparq-hosted
-            instance; the manifests deploy one into your own project.
+            posture. The experimental Solid/LWS server uses in-memory storage.
+            Community Solid Server acts as a throwaway identity provider.
+            Both can scale to zero independently. Deploy the manifests in
+            your own project.
           </p>
         </div>
 
@@ -235,7 +233,7 @@ export default function DeployPage() {
         </div>
 
         <div className="flex flex-wrap items-center gap-4">
-          <Button variant="outline" asChild>
+          <Button variant="outline" asChild wrap>
             <a
               href={DEMO_ENVIRONMENT.manifestsHref}
               target="_blank"

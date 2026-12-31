@@ -48,6 +48,8 @@ fedclient = [
     # already in the tree (sparq-engine's `service` transport pulls the same crate), and is
     # native-only — the discovery module `#[cfg]`-excludes it from the wasm build.
     "dep:ureq",
+    # Resolves the target of a redirect. Already in the tree via oxrdf.
+    "dep:oxiri",
     # serde_json reads the endpoint list in a discovery response. Already in the tree —
     # `fedclient` enables `sparq-engine/service`, which pulls the SAME serde_json — so this
     # adds NO new crate to the resolved dependency graph.
@@ -101,6 +103,7 @@ sparq-engine = { path = "../sparq-engine", optional = true }
 # OS-trust-store cert validation). Mirrors sparq-engine's `service` ureq config so the resolved
 # dependency is the SAME crate/version (no new tree growth on a default build).
 ureq = { version = "3", default-features = false, features = ["rustls", "platform-verifier"], optional = true }
+oxiri = { version = "0.2", optional = true }
 
 # sq-j27p: the Phase-3 result-equivalence test
 # (`tests/planner_result_equals_local_eval.rs`, gated on `fedclient`) builds an in-process
@@ -124,6 +127,8 @@ sparq-engine = { path = "../sparq-engine", features = ["service", "service-local
 # does its own outbound HTTP. `tokio` runs the loopback accept loop on a background thread.
 sparq-server = { path = "../sparq-server", default-features = false, features = ["server", "brtpf", "federation-descriptors"] }
 tokio = { version = "1", default-features = false, features = ["rt-multi-thread", "net", "time", "sync"] }
+# The private Solid pods of `tests/private_pods.rs`. Test-only, like sparq-server above.
+sparq-lws-core = { path = "../sparq-lws-core", default-features = false, features = ["sparql-endpoint"] }
 
 # Runs one query over several endpoints: the sparq column of `bench/federation`.
 [[example]]

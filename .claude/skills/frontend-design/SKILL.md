@@ -31,11 +31,12 @@ Design records (read these for the full spec — this skill is the reusable *met
 
 ## 1. Information architecture + content reduction (fight "too much text")
 
-The overwhelm is structural, not verbal. Audited, the *same* ~16 surfaces appear in **up
-to three places at once** (`site/src/components/layout/app-shell.tsx`): a persistent
-`w-64` sidebar rendering the full 6-group/16-surface tree (`sidebar-nav.tsx`) **and** a
-top-tab bar (Showcase/Benchmarks/About) **and** the landing page re-renders all surfaces as
-cards. Cutting prose does not fix a tripled nav. **Cut structure first.**
+The overwhelm was structural, not verbal. In the audit, the *same* ~16 surfaces appeared in
+**up to three places at once**: a persistent `w-64` sidebar rendering the full
+6-group/16-surface tree, a top-tab bar (Showcase/Benchmarks/About) **and** cards for all
+surfaces on the landing page. Cutting prose does not fix a tripled nav. **Cut structure
+first.** `site/src/components/layout/app-shell.tsx` now has one slim top bar plus Cmd-K, and
+the sidebar is gone. Do not bring a second nav back.
 
 Principles (apply in this order):
 
@@ -77,8 +78,9 @@ collapse, and what to move** (see `research/website-redesign.md` §"content-redu
 
 ## 2. Explanatory-site patterns (the website)
 
-The website's strongest asset is the **live REPL** (`site/src/components/repl.tsx`) — a
-real in-tab SPARQL engine, no mocks. Build every page around that energy.
+The website's strongest asset is the **live query runner** on the home page
+(`site/src/components/home/hero-runner.tsx`) — a real in-tab SPARQL engine, no mocks. Build
+every page around that energy. The full workbench is the GUI at `/app`; `/try` redirects there.
 
 - **ONE killer artifact beats ten paragraphs.** A developer trusts a runnable result far
   more than prose claiming it works. Lead with the demo/result; prose is the **caption**,
@@ -122,8 +124,8 @@ you delete a route.
 **Lazy-mount heavy demos (load-bearing).** A consolidated gallery that mounts many
 interactive components (ZK prover via `bb.js`/`noir_js` ~MB, MPC sim, geo/vector
 walkthroughs) on one route MUST `next/dynamic`/`React.lazy` each demo so its chunk loads
-**only on expand** — preserving the route-scoping `sidebar-nav.tsx` already enforces for the
-ZK prover. Otherwise the "lighter" gallery is heavier than the pages it replaced.
+**only on expand**, as `site/src/components/capabilities/lazy-demo.tsx` does. Otherwise the
+"lighter" gallery is heavier than the pages it replaced.
 
 **Optional code loads on invocation, never on initial load (standing policy).**
 When a site/GUI capability is all three of (1) not already part of the product's core path,
@@ -248,7 +250,7 @@ When you have a piece of content, route it by **intent**, not by convenience:
 
 | Content | Home |
 |---|---|
-| "What is sparq, why care" (one line) + one live proof | Website home + `/try` |
+| "What is sparq, why care" (one line) + one live proof | Website home; its runner links to the workbench at `/app` |
 | A curated runnable demo ("show me it working") | Website `/examples` + `/showcase/*` detail |
 | Compact per-surface blurb + tier + expand-in-place demo | Website `/capabilities` (one gallery) |
 | The full capability matrix, every flag, edge cases, repro commands | `crates/<x>/README.md` + `skills/<x>/SKILL.md` |
@@ -270,14 +272,14 @@ overwhelming and *how* the GUI stays a tool.
   `research/feature-showcase-site-design.md`.
 - Single IA source: `site/src/data/surfaces.ts` (`Tier`, `GROUPS`, `FLAGSHIPS`,
   `TIER_LABEL`, `TIER_VARIANT`).
-- Website shell + nav (the audited overwhelm): `site/src/components/layout/app-shell.tsx`,
-  `site/src/components/layout/sidebar-nav.tsx`.
-- The rigid template to make optional: `site/src/components/surface-content.tsx`.
-- The killer artifact: `site/src/components/repl.tsx`; reusable logic:
+- Website shell + nav: `site/src/components/layout/app-shell.tsx`,
+  `site/src/components/command-palette.tsx`.
+- The template of a surface page: `site/src/components/surface-content.tsx`.
+- The killer artifact: `site/src/components/home/hero-runner.tsx`; reusable logic:
   `site/src/components/sparql-editor.tsx`, `site/src/components/rdf-highlight.tsx`,
   the per-surface playgrounds/walkthroughs, `@sparq/client` (`packages/sparq-client`).
-- GUI panels to migrate (net-new host): `site/src/components/connect-panel.tsx`,
-  `server-health-panel.tsx`, `subscriptions-view.tsx`.
+- GUI shell and tools: `gui/app/src/components/workbench/` (`server-tool.tsx` connects to a
+  server and shows its health, `streaming-tool.tsx` shows live results).
 - Static-export config (don't break): `site/next.config.ts`.
 - Honesty gates: `scripts/check-privacy-claims.sh`, the terminology + no-perf gates in
   `.github/workflows/docs-quality.yml`.

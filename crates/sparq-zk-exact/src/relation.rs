@@ -352,11 +352,15 @@ impl ConstraintSynthesizer<Fr> for Relation {
             }
             None => Bit::FALSE,
         };
-        let shared_key = public
-            .pseudonym
-            .as_ref()
-            .map(|words| self.pseudonym.enforce(&cs, words))
-            .transpose()?;
+        // The holder that made the pseudonym must hold every credential.
+        let (mut shared_key, mut shared_value) = (None, None);
+        if let Some(words) = &public.pseudonym {
+            if x.shape.pq {
+                shared_value = Some(self.pseudonym.enforce_registry(&cs, words)?);
+            } else {
+                shared_key = Some(self.pseudonym.enforce(&cs, words)?);
+            }
+        }
         let mut db = crate::plan::Database::default();
         let mut prior: Vec<Prior> = vec![];
         let mut messages = vec![];
@@ -374,8 +378,10 @@ impl ConstraintSynthesizer<Fr> for Relation {
             n += Wire::from(live.clone());
             if x.shape.pq {
                 let flags = [&allow, &issuer_only];
-                let opened =
-                    credential::open(&cs, &self, &public, slot, live, &prior, flags, &mut db)?;
+                let shared = shared_value.as_ref();
+                let opened = credential::open(
+                    &cs, &self, &public, slot, live, &prior, flags, shared, &mut db,
+                )?;
                 answer |= opened.answer;
                 messages.push(opened.message);
                 prior.push(opened.prior);
