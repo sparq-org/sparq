@@ -387,3 +387,25 @@ fn the_index_finds_places_with_coordinates_out_of_range() {
     assert_eq!(near(-170.0, 85.0), ["<urn:over>"]);
     assert_eq!(near(10.0, 95.0), ["<urn:over>"]);
 }
+
+#[test]
+fn the_index_finds_places_near_a_line_over_the_date_line() {
+    // Neither place is near an end of the line, and the second is also north of the box
+    // around both ends.
+    for (line, place, radius) in [
+        ("LINESTRING(160 0,-160 0)", Point::new(180.0, 5.0), 600e3),
+        ("LINESTRING(170 60,-170 60)", Point::new(180.0, 62.0), 200e3),
+    ] {
+        let turtle = format!(
+            "<urn:a> <http://www.opengis.net/ont/geosparql#asWKT> \
+             \"{line}\"^^<http://www.opengis.net/ont/geosparql#wktLiteral> ."
+        );
+        let index = GeoIndex::build(&Graph::load_str(&turtle, "turtle").unwrap());
+        assert!(geof::distance_meters(&place.into(), &wkt(line)).unwrap() < radius);
+        assert_eq!(
+            index.within_distance(place, radius, None).len(),
+            1,
+            "{line}"
+        );
+    }
+}
