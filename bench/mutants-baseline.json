@@ -94,12 +94,12 @@
     },
     "sparq-prov": {
       "_note": "Measured with --features reason,why-not. Without them reason.rs, why_not.rs, explain_missing.rs and answer.rs are not compiled, and every fault planted there goes unnoticed. The one that is left counts brackets with the signs swapped, which gives the same answer.",
-      "caught": 238,
-      "caught_pct": 99.58,
+      "caught": 260,
+      "caught_pct": 99.62,
       "ceiling": 2,
       "measured_surviving": 1,
       "timeout": 1,
-      "unviable": 71
+      "unviable": 80
     },
     "sparq-rsp": {
       "caught": 296,
