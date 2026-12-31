@@ -1,0 +1,14 @@
+{
+ "pr": 8408,
+ "sha": "b6f9641238e7416d475eb18b3343bef4ca3e0588",
+ "title": "fix(core): write XML literals of RDF/XML in exclusive canonical form",
+ "message": "",
+ "thread": "cmsg_01SxfworQBfyevnJT75QXMSGC1w4MnhD8pu33AoSaq7Mke",
+ "joined": "2026-12-31T05:19:04.448136+00:00",
+ "hold_from": "2026-12-31T05:19:04.448136+00:00",
+ "reruns": 0,
+ "built_with": "",
+ "fixes_main": "",
+ "note": "",
+ "side_check_ok": ""
+}
