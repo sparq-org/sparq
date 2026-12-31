@@ -314,10 +314,11 @@ impl Writer {
                 match self.rng.below(3) {
                     0 => {
                         self.gap();
-                        let tag = self.rng.of(&["en", "en-GB", "DE-1a", "is", "prefix"]);
+                        let tag = self.rng.of(&["en", "en-GB", "DE-1a", "is", "prefix", "ar--rtl", "is--ltr", "AR-eg--rtl"]);
                         self.text.push('@');
                         self.text.push_str(tag);
-                        Literal(value, format!("{RDF}langString"), Some(tag.to_lowercase()))
+                        let datatype = if tag.contains("--") { "dirLangString" } else { "langString" };
+                        Literal(value, format!("{RDF}{datatype}"), Some(tag.to_lowercase()))
                     }
                     1 => {
                         self.gap();

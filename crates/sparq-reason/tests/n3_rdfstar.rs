@@ -320,6 +320,37 @@ fn id_level_closure_interns_quoted_triples_content_addressed() {
     );
 }
 
+/// A literal with a base direction is the same term as in a Turtle document: as an object, inside
+/// of a triple term, and made by `log:langlit`.
+#[test]
+fn id_level_closure_interns_base_directions() {
+    let mut dict = Dict::new();
+    let closure = reason_n3(
+        &mut dict,
+        "@prefix : <http://ex/> .
+         @prefix log: <http://www.w3.org/2000/10/swap/log#> .
+         :s :p \"x\"@ar--rtl, \"x\"@ar .
+         { :s :p ?x. ?x log:equalTo \"x\"@ar--rtl } => { :s :q ?x, << :s :p ?x >> } .
+         { (\"x\" \"ar--rtl\") log:langlit ?x } => { :s :r ?x } .",
+    )
+    .expect("closure");
+    let literal = oxrdf::Literal::new_directional_language_tagged_literal_unchecked("x", "ar", oxrdf::BaseDirection::Rtl);
+    let node = |local: &str| oxrdf::NamedNode::new_unchecked(format!("http://ex/{local}"));
+    let quoted = oxrdf::Triple::new(node("s"), node("p"), literal.clone());
+    let plain = oxrdf::Literal::new_language_tagged_literal_unchecked("x", "ar");
+    for (property, objects) in [
+        ("p", vec![oxrdf::Term::from(literal.clone()), plain.into()]),
+        ("q", vec![literal.clone().into(), quoted.into()]),
+        ("r", vec![literal.into()]),
+    ] {
+        let expected: HashSet<_> = objects.iter().map(|object| dict.lookup(object)).collect();
+        assert!(!expected.contains(&sparq_core::dict::NO_ID), "{property}");
+        let property = dict.lookup(&node(property).into());
+        let found: HashSet<_> = closure.iter().filter(|row| row[1] == property).map(|row| row[2]).collect();
+        assert_eq!(found, expected);
+    }
+}
+
 #[test]
 fn id_level_closure_rejects_non_rdf12_quoted_shapes_loudly() {
     // N3 admits a literal subject inside a quotation; RDF 1.2 triple terms do

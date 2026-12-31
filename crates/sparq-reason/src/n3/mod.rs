@@ -123,7 +123,7 @@ pub use strata::NegationCycles;
 pub use model::{Rule, Term};
 pub use serialize::{RuleKind, RuleVars};
 use rustc_hash::{FxHashMap, FxHashSet};
-use sparq_core::dict::{Dict, Id};
+use sparq_core::dict::{parse_base_direction, split_lang_dir, Dict, Id};
 use std::cell::OnceCell;
 use std::collections::HashMap;
 use std::rc::Rc;
@@ -10193,9 +10193,6 @@ fn functional_builtin(p: &Term) -> Option<Func> {
 /// bytes (`1e308`, or the smallest subnormal), an `i128` 40.
 const NUMERAL_TEXT_BYTES: usize = 400;
 
-/// The datatype of a language-tagged literal.
-const RDF_LANG_STRING: &str = "http://www.w3.org/1999/02/22-rdf-syntax-ns#langString";
-
 /// The formula a builtin parses N3 text into (`log:parsedAsN3`, `log:semantics`), sized
 /// before it is kept: `None` when the text is not N3 (a no-match; a parser limit is a
 /// cut) or when the formula is past the run's term-size limit (a cut, and the run
@@ -10466,7 +10463,7 @@ fn output_bytes(
         Func::Langlit => match args {
             [Term::Lit(lex, _, _), Term::Lit(lang, _, _)] => TERM_NODE_BYTES
                 .saturating_add(lex.len())
-                .saturating_add(RDF_LANG_STRING.len())
+                .saturating_add(parser::language_datatype(lang).len())
                 .saturating_add(lang.len()),
             _ => 0,
         },
@@ -11092,7 +11089,7 @@ fn eval_functional_inner(
         Func::Langlit => match &args[..] {
             [Term::Lit(lex, _, _), Term::Lit(lang, _, _)] => Term::Lit(
                 lex.clone(),
-                "http://www.w3.org/1999/02/22-rdf-syntax-ns#langString".into(),
+                parser::language_datatype(lang).into(),
                 Some(lang.clone()),
             ),
             _ => return None,
@@ -11740,7 +11737,16 @@ fn n3_term_to_oxrdf(t: &Term) -> Result<oxrdf::Term, String> {
     Ok(match t {
         Term::Iri(i) => oxrdf::NamedNode::new_unchecked(i).into(),
         Term::Lit(v, dt, lang) => match lang {
-            Some(l) => oxrdf::Literal::new_language_tagged_literal_unchecked(v, l).into(),
+            Some(l) => {
+                let (tag, direction) = split_lang_dir(l);
+                match direction.and_then(parse_base_direction) {
+                    Some(direction) => {
+                        oxrdf::Literal::new_directional_language_tagged_literal_unchecked(v, tag, direction)
+                    }
+                    None => oxrdf::Literal::new_language_tagged_literal_unchecked(v, tag),
+                }
+                .into()
+            }
             None => {
                 oxrdf::Literal::new_typed_literal(v, oxrdf::NamedNode::new_unchecked(dt)).into()
             }
@@ -15144,7 +15150,7 @@ mod tests {
                     1 => row[0] = Term::Blank("urn:p".into()),
                     2 => row[1] = Term::Blank("urn:p".into()),
                     3 => row[2] = Term::Lit("7".into(), parser::XSD_INTEGER.into(), None),
-                    4 => row[2] = Term::Lit("α".into(), RDF_LANG_STRING.into(), Some("el".into())),
+                    4 => row[2] = Term::Lit("α".into(), parser::language_datatype("el").into(), Some("el".into())),
                     _ => {}
                 }
                 row

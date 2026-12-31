@@ -464,7 +464,10 @@ fn oxrdf_to_n3(t: &oxrdf::Term) -> NTerm {
         oxrdf::Term::Literal(l) => NTerm::Lit(
             l.value().to_string(),
             l.datatype().as_str().to_string(),
-            l.language().map(|s| s.to_string()),
+            l.language().map(|tag| match l.direction() {
+                Some(direction) => format!("{tag}--{direction}"),
+                None => tag.to_string(),
+            }),
         ),
         // RDF 1.2 quoted-triple term: convert faithfully now the N3 model has
         // a first-class `NTerm::Triple` (GH #2012).

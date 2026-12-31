@@ -7,7 +7,7 @@
 #[derive(Clone, PartialEq, Eq, Hash, Debug)]
 pub enum Term {
     Iri(String),
-    /// lexical value, datatype IRI, optional language tag.
+    /// lexical value, datatype IRI, optional language tag with its base direction (`ar--rtl`).
     Lit(String, String, Option<String>),
     Blank(String),
     Var(String),

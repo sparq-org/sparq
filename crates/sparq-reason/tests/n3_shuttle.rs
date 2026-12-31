@@ -112,7 +112,7 @@ impl Writer {
             "'''m'n'''",
         ]);
         match self.rng.below(5) {
-            0 => self.put(&["@en", "@en-GB", "@DE-1a", "@a", "@is", "@true", "@prefix"]),
+            0 => self.put(&["@en", "@en-GB", "@DE-1a", "@ar--rtl", "@is--ltr", "@a", "@is", "@true", "@prefix"]),
             1 => {
                 self.put(&["^^"]);
                 self.iri();
@@ -361,6 +361,20 @@ fn no_document_has_two_readings() {
         read[0] > 4_000 && read[1] > 1_500,
         "{read:?} documents were read"
     );
+}
+
+/// The base direction of RDF 1.2 has two values, in lower case.
+#[test]
+fn both_parsers_read_the_same_directions() {
+    for tag in ["ar--rtl", "AR-eg--rtl", "en--ltr", "a--ltr", "prefix--rtl"] {
+        let [hand, generated] = both(&format!("<s> <p> \"x\"@{tag} ."));
+        assert_eq!(hand.unwrap(), generated.unwrap(), "{tag}");
+    }
+    for tag in ["en--", "en--x", "en--LTR", "en--ltrs", "en--ltr-a", "en--ltr--rtl", "en---ltr", "--ltr"] {
+        for parsed in both(&format!("<s> <p> \"x\"@{tag} .")) {
+            parsed.expect_err(tag);
+        }
+    }
 }
 
 #[test]

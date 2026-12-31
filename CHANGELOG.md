@@ -414,6 +414,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   comment also ends at a lone carriage return; before, the next line was lost. These are errors now: a `[`
   that is never closed, a line break in a short string, a sign in `\u+123`, `?` without a name and
   `_a:b`. Only the boolean `true` stands for an empty formula, not the string `"true"`. (#2874)
+- **sparq-reason (N3):** the parser reads a literal with a base direction, `"x"@ar--rtl`, as the
+  Turtle loader does. Before, one such literal made the whole document an error. `log:langlit` makes
+  one from the language `"ar--rtl"`. (#2874)
 - **sparq-reason (OWL 2 RL):** the rules and the consistency check use an RDF list only
   when it is whole, that is, when it ends in `rdf:nil`. A list that broke off gave an
   `owl:intersectionOf` too many instances, and a circular one made an `owl:AllDifferent` or

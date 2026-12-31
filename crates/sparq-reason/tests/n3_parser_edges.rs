@@ -230,6 +230,19 @@ fn language_tag_is_lowercased_and_carries_lang_string() {
 }
 
 #[test]
+fn a_language_tag_may_end_with_a_base_direction() {
+    let datatype = "http://www.w3.org/1999/02/22-rdf-syntax-ns#dirLangString";
+    for parse in [parse_with_base, parse_turtle_with_base] {
+        let p = parse("<http://ex/s> <http://ex/p> \"txt\"@AR-eg--rtl .", "").expect("direction");
+        let expected = Term::Lit("txt".into(), datatype.into(), Some("ar-eg--rtl".into()));
+        assert_eq!(p.facts[0][2], expected);
+        for tag in ["ar--", "ar--up", "ar--RTL", "ar--rtl--ltr", "--rtl"] {
+            assert!(parse(&format!("<http://ex/s> <http://ex/p> \"txt\"@{tag} ."), "").is_err(), "{tag}");
+        }
+    }
+}
+
+#[test]
 fn digit_leading_language_tag_is_an_error() {
     assert!(
         parse("<http://ex/s> <http://ex/p> \"txt\"@1bad .").is_err(),
