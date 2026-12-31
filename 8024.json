@@ -9,9 +9,9 @@
  "reruns": 3,
  "built_with": "",
  "fixes_main": "",
- "note": "main changed scripts/tests/feature-matrix-legnames.golden.txt since the green run, so ci-fast and docs-quality were started again.",
+ "note": "NOT MERGED #8024: main changed scripts/coverage.sh since the green run. Test with current main and pass BUILT_WITH=<that main sha>, or update and review the head. The three retries are used up. Update and review the head.",
  "side_check_ok": "",
- "state": "waiting",
+ "state": "stuck",
  "requested": [
   52671787939,
   3
