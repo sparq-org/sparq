@@ -411,13 +411,8 @@ fn prepare<E: Extractor>(connector_json: &str, extractor: &E) -> Result<Prepared
     }
 
     // exploredStatus per source: Explored iff it produced >=1 grounded Finding, else DeadEnd.
-    for stub in &stubs {
-        if grounded_by_doi.get(&stub.doi).is_some_and(|v| !v.is_empty()) {
-            sidecar.sources_explored += 1;
-        } else {
-            sidecar.sources_dead_end += 1;
-        }
-    }
+    sidecar.sources_explored = grounded_by_doi.len();
+    sidecar.sources_dead_end = source_dois.len() - sidecar.sources_explored;
 
     Ok(Prepared {
         stubs,
@@ -573,7 +568,11 @@ fn emit_turtle(
     write_agent_node(&mut t)?;
 
     let mut finding_n = 0usize;
+    let mut seen = HashSet::new();
     for stub in stubs {
+        if !seen.insert(&stub.doi) {
+            continue;
+        }
         let grounded = grounded_by_doi.get(&stub.doi);
         let explored = grounded.is_some_and(|v| !v.is_empty());
         write_source_node(&mut t, stub, explored)?;
@@ -794,6 +793,8 @@ mod tests {
         // the current epoch to year -4656. Expected values are independent calendar
         // facts (days since 1970-01-01), including leap days + a century leap year.
         assert_eq!(civil_from_epoch_days(0), (1970, 1, 1));
+        assert_eq!(civil_from_epoch_days(59), (1970, 3, 1));
+        assert_eq!(civil_from_epoch_days(47_541), (2100, 3, 1));
         assert_eq!(civil_from_epoch_days(20_640), (2026, 7, 6));
         assert_eq!(civil_from_epoch_days(11_016), (2000, 2, 29));
         assert_eq!(civil_from_epoch_days(11_017), (2000, 3, 1));

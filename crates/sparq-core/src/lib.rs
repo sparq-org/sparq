@@ -1547,7 +1547,7 @@ impl Graph {
             .par_iter()
             .map(|&(start, end)| nt::parse_quads_chunk(&bytes[start..end]))
             .collect::<Result<Vec<_>, String>>()?;
-        Ok(Self::from_nquads_chunks(chunks))
+        Ok(Self::from_quad_chunks(chunks))
     }
 
     #[cfg(feature = "parallel")]
@@ -1573,7 +1573,8 @@ impl Graph {
     }
 
     #[cfg(feature = "parallel")]
-    fn from_nquads_chunks(per_chunk: impl IntoIterator<Item = nt::QuadBuckets>) -> Graph {
+    fn from_quad_chunks(per_chunk: impl IntoIterator<Item = nt::QuadBuckets>) -> Graph {
+        use rayon::prelude::*;
         use std::collections::HashMap;
         // Regroup the per-chunk buckets BY GRAPH, in first-occurrence document order (chunks are in
         // document order, and within a chunk buckets are already first-occurrence). For each graph
@@ -1590,12 +1591,25 @@ impl Graph {
                 per_graph[slot].1.push((dict, triples));
             }
         }
-        // Merge each graph's partials into one (Dict, triples) and build its sub-graph.
+        // Small graphs are merged and built one per thread. A large one uses all threads itself,
+        // and no two of them need their working memory at the same time.
+        let rows = |partials: &ChunkPartials| partials.iter().map(|(_, ids)| ids.len()).sum::<usize>();
+        let build = |partials: ChunkPartials| {
+            let (dict, ids) = if rows(&partials) < SHARDED_ROWS {
+                merge_in_order(partials)
+            } else {
+                merge_partials(partials)
+            };
+            Self::build(dict, ids)
+        };
+        let built: Vec<Option<Graph>> = per_graph
+            .par_iter_mut()
+            .map(|(_, partials)| (rows(partials) < SMALL_GRAPH).then(|| build(std::mem::take(partials))))
+            .collect();
         let mut main: Option<Graph> = None;
         let mut named: Vec<(Term, Graph)> = Vec::new();
-        for (key, partials) in per_graph {
-            let (dict, ids) = merge_partials(partials);
-            let sub = Self::build(dict, ids);
+        for ((key, partials), sub) in per_graph.into_iter().zip(built) {
+            let sub = sub.unwrap_or_else(|| build(partials));
             match key {
                 None => main = Some(sub),
                 Some(k) => named.push((k.to_term(), sub)),
@@ -1632,7 +1646,6 @@ impl Graph {
     #[cfg(feature = "parallel")]
     fn load_trig_chunked(bytes: &[u8], target: usize) -> Result<Graph, String> {
         use rayon::prelude::*;
-        use std::collections::HashMap;
         let serial = || {
             Self::load_dataset_serial(
                 std::str::from_utf8(bytes).map_err(|e| e.to_string())?,
@@ -1644,8 +1657,7 @@ impl Graph {
             // Not safely splittable (or only one chunk): the serial path is the reference anyway.
             _ => return serial(),
         };
-        type ChunkBuckets = Vec<(Option<nt::GraphKey>, Dict, Vec<[Id; 3]>)>;
-        let per_chunk: Result<Vec<ChunkBuckets>, String> =
+        let per_chunk: Result<Vec<nt::QuadBuckets>, String> =
             chunks.par_iter().map(|chunk| parse_trig_chunk(chunk)).collect();
         let per_chunk = match per_chunk {
             Ok(p) => p,
@@ -1653,34 +1665,7 @@ impl Graph {
             // the safety net that makes any clean-but-wrong split observationally impossible.
             Err(_) => return serial(),
         };
-        // Regroup per-chunk buckets BY GRAPH in first-occurrence document order (chunks are in
-        // document order; within a chunk buckets are already first-occurrence) — the exact input
-        // shape the per-graph merge consumes. Identical to the N-Quads loader's regroup.
-        let mut index: HashMap<Option<nt::GraphKey>, usize> = HashMap::new();
-        let mut per_graph: Vec<(Option<nt::GraphKey>, ChunkPartials)> = Vec::new();
-        for chunk in per_chunk {
-            for (key, dict, triples) in chunk {
-                let slot = *index.entry(key.clone()).or_insert_with(|| {
-                    per_graph.push((key.clone(), Vec::new()));
-                    per_graph.len() - 1
-                });
-                per_graph[slot].1.push((dict, triples));
-            }
-        }
-        let mut main: Option<Graph> = None;
-        let mut named: Vec<(Term, Graph)> = Vec::new();
-        for (key, partials) in per_graph {
-            let (dict, ids) = merge_partials(partials);
-            let sub = Self::build(dict, ids);
-            match key {
-                None => main = Some(sub),
-                Some(k) => named.push((k.to_term(), sub)),
-            }
-        }
-        let mut g = main.unwrap_or_else(|| Self::build(Dict::new(), Vec::new()));
-        g.named = wrap_named(named);
-        g.named_changed();
-        Ok(g)
+        Ok(Self::from_quad_chunks(per_chunk))
     }
 
     /// Builds a graph from an already-interned dictionary + triple set (e.g. after opt-in
@@ -1781,46 +1766,49 @@ impl Graph {
             }
             return;
         }
-        // Collect the matching `named` indices UNDER the lock, then drop the guard BEFORE
-        // invoking the caller-provided `f`. Holding the mutex across `f` would needlessly
-        // serialize concurrent readers and could deadlock if `f` (directly or indirectly)
-        // re-entered a path that locks the same mutex. The snapshot of matches is taken
-        // while the lock is held, so correctness is preserved.
-        let matches: Vec<u32> = {
-            let mut guard = self.graph_prefix_index.lock().unwrap_or_else(|e| e.into_inner());
-            let order: &Vec<u32> = match guard.as_ref() {
-                Some((len, idx)) if *len == n => idx,
-                _ => {
-                    // (Re)build: a permutation of `named` indices sorted by `STR(name)` bytes.
-                    let mut idx: Vec<u32> = (0..n as u32).collect();
-                    idx.sort_by(|&a, &b| {
-                        Self::graph_name_str(&self.named[a as usize].0)
-                            .cmp(Self::graph_name_str(&self.named[b as usize].0))
-                    });
-                    *guard = Some((n, idx));
-                    &guard.as_ref().unwrap().1
-                }
-            };
-            // Range scan: STRSTARTS(s, prefix) holds for a CONTIGUOUS block of the sorted order
-            // (all strings >= prefix and < the prefix's successor). `partition_point` gives the
-            // lower bound; we then walk while the name still starts with `prefix`.
-            let key = |i: u32| Self::graph_name_str(&self.named[i as usize].0);
-            let lo = order.partition_point(|&i| key(i) < prefix);
-            let mut matches = Vec::new();
-            for &i in &order[lo..] {
-                let s = key(i);
-                if !s.starts_with(prefix) {
-                    break; // sorted: once a name no longer starts with prefix, none after it does
-                }
-                matches.push(i);
-            }
-            matches
-            // `guard` dropped here, before `f` is invoked below.
-        };
-        for i in matches {
+        for i in self.graphs_with_prefix(prefix) {
             let (name, sub) = &self.named[i as usize];
             f(name, sub);
         }
+    }
+
+    /// The `named` indices behind [`for_named_graphs_with_prefix`](Self::for_named_graphs_with_prefix).
+    /// Not generic, so that the sort that builds the index is compiled once, not per caller.
+    fn graphs_with_prefix(&self, prefix: &str) -> Vec<u32> {
+        let n = self.named.len();
+        // Collect the matches UNDER the lock and drop the guard on return, BEFORE the caller
+        // invokes its `f`. Holding the mutex across `f` would needlessly
+        // serialize concurrent readers and could deadlock if `f` (directly or indirectly)
+        // re-entered a path that locks the same mutex. The snapshot of matches is taken
+        // while the lock is held, so correctness is preserved.
+        let mut guard = self.graph_prefix_index.lock().unwrap_or_else(|e| e.into_inner());
+        let order: &Vec<u32> = match guard.as_ref() {
+            Some((len, idx)) if *len == n => idx,
+            _ => {
+                // (Re)build: a permutation of `named` indices sorted by `STR(name)` bytes.
+                let mut idx: Vec<u32> = (0..n as u32).collect();
+                idx.sort_by(|&a, &b| {
+                    Self::graph_name_str(&self.named[a as usize].0)
+                        .cmp(Self::graph_name_str(&self.named[b as usize].0))
+                });
+                *guard = Some((n, idx));
+                &guard.as_ref().unwrap().1
+            }
+        };
+        // Range scan: STRSTARTS(s, prefix) holds for a CONTIGUOUS block of the sorted order
+        // (all strings >= prefix and < the prefix's successor). `partition_point` gives the
+        // lower bound; we then walk while the name still starts with `prefix`.
+        let key = |i: u32| Self::graph_name_str(&self.named[i as usize].0);
+        let lo = order.partition_point(|&i| key(i) < prefix);
+        let mut matches = Vec::new();
+        for &i in &order[lo..] {
+            let s = key(i);
+            if !s.starts_with(prefix) {
+                break; // sorted: once a name no longer starts with prefix, none after it does
+            }
+            matches.push(i);
+        }
+        matches
     }
 
     /// (sq-quuu) Returns the named graph whose name term is exactly `name`, or
@@ -10270,6 +10258,14 @@ fn parse_ntriples_parallel(input: impl AsRef<[u8]>) -> Result<(Dict, Vec<[Id; 3]
     Ok(merge_partials(partials))
 }
 
+/// Graphs with fewer rows than this are built side by side.
+#[cfg(feature = "parallel")]
+const SMALL_GRAPH: usize = 50_000;
+
+/// From this many rows on, the parts of a graph are merged on all threads.
+#[cfg(feature = "parallel")]
+const SHARDED_ROWS: usize = 8192;
+
 /// (sq-25r3) Consolidates a set of per-chunk partial dicts + local-id triples into one
 /// global `Dict` + remapped triples — the merge stage shared by the in-memory N-Triples loader
 /// ([`parse_ntriples_parallel`]) and the per-graph N-Quads loader ([`Graph::load_nquads_parallel`],
@@ -10277,7 +10273,6 @@ fn parse_ntriples_parallel(input: impl AsRef<[u8]>) -> Result<(Dict, Vec<[Id; 3]
 /// breaks the measured serial-`merge_remap` ceiling); serial `merge_remap` on one thread.
 #[cfg(feature = "parallel")]
 fn merge_partials(partials: ChunkPartials) -> (Dict, Vec<[Id; 3]>) {
-    let total: usize = partials.iter().map(|(_, t)| t.len()).sum();
     // (sq-87bq) RDF 1.2 triple terms are now consolidated by the SHARDED merge
     // too: `ShardedDict::intern_partials` interns them structurally into a dedicated triple
     // shard (a serial second pass keyed on their components' already-routed temp ids — see
@@ -10289,21 +10284,12 @@ fn merge_partials(partials: ChunkPartials) -> (Dict, Vec<[Id; 3]>) {
     // One rayon thread: the sharded merge would only add routing/consolidation overhead —
     // keep the proven serial merge (also the byte-reference the differential tests pin).
     if rayon::current_num_threads() <= 1 {
-        let cap = partials.iter().map(|(d, _)| d.len()).max().unwrap_or(0);
-        let mut global = Dict::with_capacity(cap);
-        let mut all = Vec::with_capacity(total);
-        for (pd, ptriples) in partials {
-            let remap = global.merge_remap(&pd);
-            // Dictionary ids are 1-based and below INLINE_BASE; inline-integer ids carry
-            // their value and pass through unchanged. Prefetches the gather (remap_extend).
-            remap_extend(&mut all, ptriples, &remap);
-        }
-        return (global, all);
+        return merge_in_order(partials);
     }
     // ≥2 threads: SHARDED parallel dict consolidation (the measured serial `merge_remap`
     // ceiling — load plateaued at ~1.8× on 4 identical cores — was exactly this stage).
     let mut sd = dict::ShardedDict::new(default_shards());
-    let mut all: Vec<[Id; 3]> = Vec::with_capacity(total);
+    let mut all: Vec<[Id; 3]> = Vec::with_capacity(partials.iter().map(|(_, t)| t.len()).sum());
     // (sq-87bq) `sharded_extend` (well-formed input, incl. RDF 1.2 triple terms)
     // only `Err`s on a MALFORMED triple term — a component id out of the partial's range or
     // referencing an unpopulated slot. `parse_block` produces well-formed partials (children
@@ -10312,6 +10298,21 @@ fn merge_partials(partials: ChunkPartials) -> (Dict, Vec<[Id; 3]>) {
     sharded_extend(&mut sd, partials, &mut all)
         .expect("sharded merge: well-formed partials must not error");
     finish_sharded(sd, all)
+}
+
+/// [`merge_partials`] on one thread. For a few rows the shards alone cost more than this.
+#[cfg(feature = "parallel")]
+fn merge_in_order(partials: ChunkPartials) -> (Dict, Vec<[Id; 3]>) {
+    let cap = partials.iter().map(|(d, _)| d.len()).max().unwrap_or(0);
+    let mut global = Dict::with_capacity(cap);
+    let mut all = Vec::with_capacity(partials.iter().map(|(_, t)| t.len()).sum());
+    for (pd, ptriples) in partials {
+        let remap = global.merge_remap(&pd);
+        // Dictionary ids are 1-based and below INLINE_BASE; inline-integer ids carry
+        // their value and pass through unchanged. Prefetches the gather (remap_extend).
+        remap_extend(&mut all, ptriples, &remap);
+    }
+    (global, all)
 }
 
 /// The shard count for the parallel in-memory/streaming dict consolidation (2 shards per
@@ -13961,6 +13962,61 @@ mod tests {
             let public_err = Graph::load_dataset(src, "trig").is_err();
             assert_eq!(public_err, serial_err, "rejection parity differs for {src:?}");
             assert!(serial_err, "case was expected to be invalid TriG: {src:?}");
+        }
+    }
+
+    /// Small graphs are built side by side and large ones after each other. Each must end up under
+    /// its name and at its place.
+    #[cfg(feature = "parallel")]
+    #[test]
+    fn small_and_large_graphs_keep_their_names_and_order() {
+        let graphs = |sizes: &[usize]| {
+            let mut quads = String::new();
+            // In turns, so that every part of the document has rows of most graphs.
+            for row in 0..*sizes.iter().max().unwrap() {
+                for (graph, _) in sizes.iter().enumerate().filter(|(_, &size)| row < size) {
+                    let name = match graph {
+                        2 => String::new(),
+                        _ if graph % 2 == 0 => format!(" _:g{graph}"),
+                        _ => format!(" <http://g/{graph}>"),
+                    };
+                    quads.push_str(&format!("<http://s/{row}> <http://p/{graph}> _:o{}{name} .\n", row / 2));
+                }
+            }
+            quads
+        };
+        let (large, medium) = if cfg!(miri) { (40, 20) } else { (SMALL_GRAPH, SHARDED_ROWS) };
+        let pool = rayon::ThreadPoolBuilder::new().num_threads(4).build().unwrap();
+        let mut sizes = vec![3; 40];
+        for large_ones in [vec![], vec![(0, large)], vec![(2, large - 1), (7, large + 1), (20, medium - 1), (39, medium)]] {
+            for (graph, size) in large_ones {
+                sizes[graph] = size;
+            }
+            let quads = graphs(&sizes);
+            let loaded = pool.install(|| Graph::load_nquads_chunked(quads.as_bytes(), 8)).unwrap();
+            let serial = Graph::load_dataset_serial(&quads, "nquads").unwrap();
+            let names = |graph: &Graph| -> Vec<_> { graph.named.iter().map(|(name, _)| name.clone()).collect() };
+            assert_eq!(names(&loaded), names(&serial));
+            assert_eq!(names(&loaded).len(), sizes.len() - 1);
+            assert_eq!(canon_dataset(&loaded), canon_dataset(&serial));
+        }
+    }
+
+    /// The terms of a small graph are numbered as in the document, and not shard by shard: with a
+    /// table for each shard, a small graph took far longer than its rows.
+    #[cfg(feature = "parallel")]
+    #[test]
+    fn small_graphs_are_merged_on_one_thread() {
+        let quads: String = (0..60)
+            .map(|i| format!("<http://s/{i}> <http://p/{i}> <http://o/{i}> <http://g/{}> .\n", i / 20))
+            .collect();
+        let pool = rayon::ThreadPoolBuilder::new().num_threads(4).build().unwrap();
+        let loaded = pool.install(|| Graph::load_nquads_chunked(quads.as_bytes(), 8)).unwrap();
+        assert_eq!(loaded.named.len(), 3);
+        for (n, (_, graph)) in loaded.named.iter().enumerate() {
+            let subjects: Vec<_> = (1..=60).step_by(3).map(|id| graph.dict.term(id).to_string()).collect();
+            let expected: Vec<_> = (20 * n..20 * n + 20).map(|i| format!("<http://s/{i}>")).collect();
+            assert_eq!(subjects, expected);
         }
     }
 
