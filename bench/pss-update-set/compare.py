@@ -55,6 +55,14 @@ import urllib.parse
 import urllib.request
 
 
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+_http = urllib.request.build_opener(_NoRedirect)
+
+
 def parse_args(argv):
     iters = int(argv[1]) if len(argv) > 1 and not argv[1].startswith("-") else 200
     opts = {
@@ -168,7 +176,7 @@ def sparq_update(url, sparql):
         headers={"content-type": "application/sparql-update"},
         method="POST",
     )
-    with urllib.request.urlopen(req, timeout=60) as r:
+    with _http.open(req, timeout=60) as r:
         r.read()
         if r.status not in (200, 204):
             raise RuntimeError(f"sparq update HTTP {r.status}")
@@ -183,7 +191,7 @@ def qlever_update(base, token, sparql):
         data=urllib.parse.urlencode(data).encode(),
         method="POST",
     )
-    with urllib.request.urlopen(req, timeout=60) as r:
+    with _http.open(req, timeout=60) as r:
         r.read()
         if r.status not in (200, 204):
             raise RuntimeError(f"qlever update HTTP {r.status}")
@@ -198,7 +206,7 @@ def fuseki_update(base, sparql):
         headers={"content-type": "application/sparql-update"},
         method="POST",
     )
-    with urllib.request.urlopen(req, timeout=60) as r:
+    with _http.open(req, timeout=60) as r:
         r.read()
         if r.status not in (200, 204):
             raise RuntimeError(f"fuseki update HTTP {r.status}")
@@ -213,7 +221,7 @@ def oxigraph_update(base, sparql):
         headers={"content-type": "application/sparql-update"},
         method="POST",
     )
-    with urllib.request.urlopen(req, timeout=60) as r:
+    with _http.open(req, timeout=60) as r:
         r.read()
         if r.status not in (200, 204):
             raise RuntimeError(f"oxigraph update HTTP {r.status}")
@@ -277,7 +285,7 @@ def state_count(query_url):
         method="POST",
     )
     try:
-        with urllib.request.urlopen(req, timeout=30) as r:
+        with _http.open(req, timeout=30) as r:
             return _parse_sparql_count_json(r.read())
     except Exception as exc:  # noqa: BLE001
         return f"ERROR:{exc}"
@@ -295,7 +303,7 @@ def state_count_qlever(base, token=None):
         method="POST",
     )
     try:
-        with urllib.request.urlopen(req, timeout=30) as r:
+        with _http.open(req, timeout=30) as r:
             return _parse_sparql_count_json(r.read())
     except Exception as exc:  # noqa: BLE001
         return f"ERROR:{exc}"

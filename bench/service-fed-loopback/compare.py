@@ -134,11 +134,12 @@ def compare(raw: dict) -> tuple[dict, bool]:
         )
 
     manifest = json.loads((Path(__file__).parent / "fixtures/manifest.json").read_text())
-    if raw.get("suite_id") == manifest["suite_id"]:
-        expected = {f["id"]: (f["query"], f["expected_rows"]) for f in manifest["fixtures"]}
-        actual = {f["id"]: (f.get("query_file"), f["expected_rows"]) for f in fixtures}
-        if actual != expected:
-            raise ValueError("driver fixtures differ from the committed manifest")
+    if raw.get("suite_id") != manifest["suite_id"]:
+        raise ValueError("driver suite_id differs from the committed manifest")
+    expected = {f["id"]: (f["query"], f["expected_rows"]) for f in manifest["fixtures"]}
+    actual = {f["id"]: (f.get("query_file"), f["expected_rows"]) for f in fixtures}
+    if actual != expected:
+        raise ValueError("driver fixtures differ from the committed manifest")
 
     envelope = {
         "schema_version": 1,
@@ -184,45 +185,33 @@ def self_test() -> None:
         [{"x": iri_b, "label": plain}]
     ), "same-cardinality term mutation must affect equality"
 
-    mutant = {
-        "schema_version": 1,
-        "suite_id": "self-test",
-        "bead": "sq-139od",
-        "endpoint_count": 2,
-        "driver": "self-test",
-        "fixtures": [
-            {
-                "id": "mutation-witness",
-                "query_file": "self-test.rq",
-                "expected_rows": 1,
-                "sparq": [{"x": iri_a}],
-                "comunica": [{"x": iri_b}],
-            }
-        ],
-    }
-    envelope, equal = compare(mutant)
-    assert not equal and envelope["overall_verdict"] == "behind", (
-        "mutation witness must turn the differential red"
-    )
-    mutant["fixtures"].append(dict(mutant["fixtures"][0], id="match", comunica=[{"x": iri_a}]))
-    envelope, equal = compare(mutant)
-    assert not equal and envelope["overall_verdict"] == "behind"
-    assert [row["verdict"] for row in envelope["comparisons"]] == ["behind", "parity"]
     manifest = json.loads((Path(__file__).parent / "fixtures/manifest.json").read_text())
     cases = []
     for fixture in manifest["fixtures"]:
         rows = [row_a] * fixture["expected_rows"]
         cases.append(dict(fixture, query_file=fixture["query"], sparq=rows, comunica=rows))
-    panel = dict(mutant, suite_id=manifest["suite_id"], fixtures=cases)
+    panel = dict(schema_version=1, endpoint_count=2, suite_id=manifest["suite_id"], fixtures=cases)
     assert compare(panel)[1]
+    mutants = [dict(case, comunica=[row_b, *case["comunica"][1:]]) for case in cases]
+    envelope, equal = compare(dict(panel, fixtures=mutants))
+    assert not equal and envelope["overall_verdict"] == "behind", (
+        "mutation witness must turn the differential red"
+    )
+    envelope, equal = compare(dict(panel, fixtures=[mutants[0], *cases[1:]]))
+    assert not equal and envelope["overall_verdict"] == "behind"
+    verdicts = [row["verdict"] for row in envelope["comparisons"]]
+    assert verdicts == ["behind"] + ["parity"] * (len(cases) - 1)
+    unidentified = dict(panel, fixtures=cases[:1])
+    del unidentified["suite_id"]
     short = dict(cases[0], sparq=[row_a], comunica=[row_a], expected_rows=1)
-    for incomplete in (cases[:-1], [short, *cases[1:]]):
+    for invalid in (unidentified, dict(panel, suite_id="other"),
+                    dict(panel, fixtures=cases[:-1]), dict(panel, fixtures=[short, *cases[1:]])):
         try:
-            compare(dict(panel, fixtures=incomplete))
+            compare(invalid)
         except ValueError:
             pass
         else:
-            raise AssertionError("incomplete fixture corpus passed")
+            raise AssertionError("wrong suite or incomplete fixture corpus passed")
     assert canonical_term(dict(plain, **{"xml:lang": "EN"})) == canonical_term(
         dict(plain, **{"xml:lang": "en"})
     )

@@ -83,6 +83,14 @@ import urllib.error
 import urllib.parse
 import urllib.request
 
+
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+_http = urllib.request.build_opener(_NoRedirect)
+
 DEFAULT_SIZES = "1024,10240,102400,1048576,10485760"  # 1 KB .. 10 MB
 SMOKE_SIZES = "1024,10240"
 LOOPBACK_HOSTS = {"127.0.0.1", "localhost", "::1"}
@@ -171,7 +179,7 @@ class GspEngine:
             self._url(graph_iri), data=body, headers=headers or {}, method=method
         )
         try:
-            with urllib.request.urlopen(req, timeout=120) as r:
+            with _http.open(req, timeout=120) as r:
                 return r.status, r.read()
         except urllib.error.HTTPError as e:
             return e.code, e.read()

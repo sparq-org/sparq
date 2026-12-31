@@ -75,6 +75,14 @@ import time
 import urllib.parse
 import urllib.request
 
+
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+_http = urllib.request.build_opener(_NoRedirect)
+
 FS = "http://sparq.dev/fedshop#"
 PREFIXES = (
     "PREFIX fs: <http://sparq.dev/fedshop#>\n"
@@ -381,7 +389,7 @@ def sparql_json_request(endpoint: str, query: str, timeout: float = 120.0) -> di
             "Accept": "application/sparql-results+json",
         },
     )
-    with urllib.request.urlopen(req, timeout=timeout) as resp:
+    with _http.open(req, timeout=timeout) as resp:
         return json.loads(resp.read().decode("utf-8"))
 
 

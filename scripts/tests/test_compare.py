@@ -7,8 +7,12 @@ import json
 import sys
 import tempfile
 import unittest
+import urllib.error
+import urllib.request
+from email.message import Message
 from pathlib import Path
 from unittest.mock import patch
+from urllib.response import addinfourl
 
 
 def driver(folder):
@@ -78,6 +82,32 @@ class UpdateTests(unittest.TestCase):
 
 
 class PanelTests(unittest.TestCase):
+    def test_redirects(self):
+        url = "http://localhost/endpoint"
+        engine = gsp.GspEngine("test", url)
+        triples = gsp.gen_ntriples(100, "t100").encode()
+
+        def respond(handler, req):
+            headers = Message()
+            if req.full_url.startswith("http://localhost/other"):
+                status, body = 200, triples if req.full_url.endswith("GET") else b"{}"
+            elif req.get_method() in ("PUT", "DELETE"):
+                status, body = 204, b""
+            else:
+                headers["Location"] = "http://localhost/other/" + req.get_method()
+                status, body = 302, b""
+            response = addinfourl(io.BytesIO(body), headers, req.full_url, status)
+            response.msg = "test"
+            return response
+
+        with patch.object(urllib.request.HTTPHandler, "http_open", respond):
+            with self.subTest("GSP"), self.assertRaisesRegex(RuntimeError, "HTTP 302"):
+                gsp.time_sweep(engine, 100, 1)
+            with self.subTest("update"), self.assertRaises(urllib.error.HTTPError):
+                pss.sparq_update(url, "INSERT DATA {}")
+            with self.subTest("federation"), self.assertRaises(urllib.error.HTTPError):
+                fed.sparql_json_request(url, "SELECT * WHERE {}")
+
     def test_empty_workloads(self):
         for module, args in (
             (fed, ["--scale", "0"]), (fed, ["--iters", "0"]),
