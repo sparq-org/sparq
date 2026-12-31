@@ -211,6 +211,12 @@ pub(crate) fn scan_registry(cs: &Cs, dates: &[u32], cutoff: &Wire) -> Result<(Wi
             if let Some(&code) = block.get(i) {
                 // A code passes when `cutoff - code` is not negative.
                 let shifted = cutoff + Fr::from(top);
+                #[cfg(feature = "fast-age-scan")]
+                if let Some((date, last)) = hints::age_row(cs, &shifted, code)? {
+                    passing += Wire::from(last);
+                    word += date;
+                    continue;
+                }
                 let value = shifted.value().ok().map(|s| s - Fr::from(code));
                 let mut rest = constant(0);
                 let mut last = Bit::FALSE;

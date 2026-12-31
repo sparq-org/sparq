@@ -1432,6 +1432,34 @@ fn pq_sizes() {
     }
 }
 
+#[cfg(feature = "fast-age-scan")]
+#[test]
+fn registry_age_assignments_match() {
+    for (schema, dates) in [
+        (columns::SCHEMA, vec!["2010-01-01"]),
+        (columns::SCHEMA, vec!["2009-05-23"]),
+        (columns::WIDE_SCHEMA, vec!["2008-02-29", "2010-01-01"]),
+    ] {
+        let (issuers, wallet) = wallet(schema, &[(1, age(1, &dates))]);
+        let r = pq_request(issuers, QUERY);
+        let plan = r.admit(r.verification_key).unwrap();
+        let relation = Relation::prepare(&r, &plan, &wallet[0]).unwrap();
+        let (_, template) = pq_template(&relation.statement.shape).unwrap();
+        let reference = relation
+            .clone()
+            .assign_with(template.variables, false)
+            .unwrap();
+        assert_eq!(crate::witness::LAST_HINTS.take().unwrap().age_rows, 0);
+        let actual = relation.assign(template.variables).unwrap();
+        assert_eq!(
+            crate::witness::LAST_HINTS.take().unwrap().age_rows,
+            columns::capacity(schema).unwrap()
+        );
+        assert!(actual == reference);
+        template.check(&actual).unwrap();
+    }
+}
+
 #[test]
 fn registry_column_scan_is_exact() {
     use crate::{r1cs::Wire, relation::scan_registry};

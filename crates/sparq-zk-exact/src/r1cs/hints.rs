@@ -16,6 +16,8 @@ struct Hints;
 #[derive(Default, Clone, Copy, Debug, PartialEq)]
 pub(crate) struct Hits {
     pub sponge: usize,
+    #[cfg(feature = "fast-age-scan")]
+    pub age_rows: usize,
 }
 
 #[cfg(test)]
@@ -107,6 +109,29 @@ fn permute(cs: &Cs, mut x: [Fr; 4], active: bool, last: bool) -> Result<([Fr; 4]
         }
     }
     Ok((x, None))
+}
+
+/// Assignment only. Setup and matrix synthesis always use the original scan.
+/// Keep every Boolean witness in low-to-high order. The weighted sum in the
+/// gadget is a linear expression with no witness of its own, so its value is
+/// exactly the low 28 bits of the same canonical representative. Retain the
+/// shifted wire in the result so the packed column still drives the sponge.
+#[cfg(feature = "fast-age-scan")]
+pub(crate) fn age_row(cs: &Cs, shifted: &Wire, code: u32) -> Result<Option<(Wire, Bit)>> {
+    if !enabled(cs) {
+        return Ok(None);
+    }
+    #[cfg(test)]
+    record(cs, |hits| hits.age_rows += 1);
+    let difference = (shifted.value()? - Fr::from(code)).into_bigint();
+    let mut low = 0u32;
+    let mut last = Bit::FALSE;
+    for k in 0..28 {
+        let bit = difference.get_bit(k);
+        last = Bit::new_witness(cs.clone(), || Ok(bit))?;
+        low |= u32::from(bit) << k;
+    }
+    Ok(Some((shifted - Fr::from(low), last)))
 }
 
 pub(super) fn sponge(cs: &Cs, words: &[Wire]) -> Result<Wire> {
