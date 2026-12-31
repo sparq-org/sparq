@@ -1,0 +1,14 @@
+{
+ "pr": 8341,
+ "sha": "7115afa10fafb29adc9bf946152457901c8c8ebb",
+ "title": "fix(gui): repair faults that unusual data shows in the workbench",
+ "message": "",
+ "thread": "cmsg_01SxfworQBfyevnJT75QXMSGX6rERL2sndo3byws5Axapj",
+ "joined": "2026-12-31T04:12:23.792653+00:00",
+ "hold_from": "2026-12-31T04:12:23.792653+00:00",
+ "reruns": 0,
+ "built_with": "",
+ "fixes_main": "",
+ "note": "",
+ "side_check_ok": ""
+}
