@@ -426,6 +426,21 @@ fn a_deadline_interrupts_deeply_nested_shapes() {
     );
 }
 
+/// The parameter `subClassOfInShapesGraph` of SHACL 1.2 Core.
+#[test]
+fn classes_of_the_shapes_graph_count_on_request() {
+    let data = ttl("ex:a a ex:Sub . ex:b a ex:T .");
+    let shapes = ttl(
+        "ex:Sub <http://www.w3.org/2000/01/rdf-schema#subClassOf> ex:T .
+         ex:S sh:targetClass ex:T ; sh:property [ sh:path ex:p ; sh:minCount 1 ] .",
+    );
+    let select = "SELECT ?f { SERVICE <urn:sparq:shacl:validate> { ?v sh:focusNode ?f } }";
+    let service = || ValidateService::new(data.clone()).with_shapes(shapes.clone());
+    assert_eq!(run(&data, service(), select).unwrap(), ["<b>"]);
+    let service = service().with_sub_class_of_in_shapes_graph(true);
+    assert_eq!(run(&data, service, select).unwrap(), ["<a>", "<b>"]);
+}
+
 #[cfg(feature = "shacl-af")]
 #[test]
 fn rules_apply_in_the_inferred_domain_and_under_the_budget() {
@@ -476,5 +491,43 @@ fn rules_apply_in_the_inferred_domain_and_under_the_budget() {
     assert_eq!(
         rows(entailment, asserted, expired()).unwrap_err(),
         "query budget exceeded (timeout)"
+    );
+}
+
+/// Every blank node of the group stands for a value of its own.
+#[test]
+fn several_blank_nodes_are_separate_tests() {
+    let rows = ask("SELECT ?f { SERVICE <urn:sparq:shacl:validate> {
+        ?v sh:focusNode ?f ; sh:resultPath [] ; sh:value [] } }");
+    assert_eq!(rows, ["<bob>", "<cat>"]);
+    let rows = ask("SELECT ?s { SERVICE <urn:sparq:shacl:validate> {
+        [] sh:focusNode _:f ; sh:value _:value ; sh:resultPath _:path ; sh:sourceShape ?s } }");
+    assert_eq!(rows, ["<AgeShape>", "<AgeShape>"]);
+    let rows = ask("SELECT ?f { SERVICE <urn:sparq:shacl:validate> {
+        ?v sh:focusNode ?f ; sh:value _:same ; sh:focusNode _:same } }");
+    assert_eq!(rows, ["<dan>"]);
+}
+
+#[test]
+fn the_query_behind_a_result_is_named() {
+    let data = ttl(DATA);
+    let shapes = ttl(
+        "ex:S sh:targetNode ex:ann ; sh:class ex:Robot ; sh:sparql ex:Constraint .
+        ex:Constraint sh:select 'SELECT $this { $this ?p ?o } LIMIT 1' .",
+    );
+    let service = ValidateService::new(data.clone()).with_shapes(shapes);
+    let rows = run(
+        &data,
+        service,
+        "SELECT ?c ?component { SERVICE <urn:sparq:shacl:validate> {
+        ?v sh:sourceConstraint ?c ; sh:sourceConstraintComponent ?component } }",
+    );
+    let sh = |c: &str| format!("<http://www.w3.org/ns/shacl#{c}ConstraintComponent>");
+    assert_eq!(
+        rows.unwrap(),
+        [
+            format!("- {}", sh("Class")),
+            format!("<Constraint> {}", sh("SPARQL"))
+        ]
     );
 }

@@ -5,6 +5,7 @@ use crate::model::{
     sh, Component, ComponentDef, ComponentMeta, PreparedComponentValidator, Shape, ShapesModel,
     SparqlConstraint, Target,
 };
+use crate::node_expr::Computed;
 use crate::path::{Path, PathIds};
 use crate::report::{SeverityPolicy, ShapeDiagnostic, ValidationResult};
 use crate::sparql::{PreparedSparql, PreparedValidator, SparqlBatch};
@@ -12,9 +13,8 @@ use crate::view::{GraphView, PredicateRanges};
 use oxrdf::{Literal, Term};
 use rustc_hash::{FxHashMap, FxHashSet};
 use sparq_core::dict::{is_inline, split_lang_dir, Id, TermParts};
-use sparq_core::parse_xsd_f64;
 use sparq_core::temporal::ExactTemporal;
-use sparq_core::Graph;
+use sparq_core::{numeric_literal_valid, parse_xsd_f64, Graph};
 use sparq_substrate::numeric::{cmp_decimal_parts, parse_xsd_f32};
 use std::borrow::Cow;
 use std::cell::{Cell, OnceCell};
@@ -25,6 +25,7 @@ const RDF_LANG_STRING: &str = "http://www.w3.org/1999/02/22-rdf-syntax-ns#langSt
 const XSD: &str = "http://www.w3.org/2001/XMLSchema#";
 /// The datatype of every dictionary inline id (sq-7d3dj.33.4).
 const XSD_INTEGER: &str = "http://www.w3.org/2001/XMLSchema#integer";
+const XSD_DATE_TIME: &str = "http://www.w3.org/2001/XMLSchema#dateTime";
 /// (sq-0mjfd) The RDF-1.2 reification predicate: a reifier `?r` reifies
 /// a triple-term via `?r rdf:reifies <<( s p o )>>`. Used by `sh:reifierShape`.
 const RDF_REIFIES: &str = "http://www.w3.org/1999/02/22-rdf-syntax-ns#reifies";
@@ -143,9 +144,8 @@ pub(crate) fn validate_graph(
         if !v.has_shape_conditions(sid) {
             v.prime_sparql_batch(sid, &foci);
             // Batch SPARQL value expressions over the same unconditional focus set.
-            if let Some(idx) = shape.value_expr {
-                let data = v.data.graph();
-                let map = shapes.select_exprs[idx].eval_batch(data, &foci);
+            if let Some(Computed::Query(query)) = shape.value_expr.map(|i| &shapes.computed[i]) {
+                let map = query.eval_batch(v.data.graph(), &foci);
                 v.node_expr_cache = Some((sid, map));
             }
         }
@@ -159,11 +159,7 @@ pub(crate) fn validate_graph(
         v.sparql_batch.clear();
         v.node_expr_cache = None;
     }
-    // (sq-rnkdh) SHACL 1.2 `sh:shape` data-graph targets: a triple
-    // `?n sh:shape ?S` in the DATA graph makes `?n` a focus node of shape `?S`.
-    // Unlike the shapes-graph targets above this is discovered per-data-graph, so
-    // it is handled here rather than as a per-shape `Target`.
-    v.validate_data_shape_targets(shapes, &mut out);
+    v.validate_untargeted_shapes(&mut out);
     // The last focus node can exceed the result cap.
     v.limits.stopped(out.len());
     #[cfg(test)]
@@ -199,10 +195,8 @@ pub(crate) fn validate_nodes(
         }
     }
     for node in nodes {
-        for shape in v.data.objects(node, &sh("shape")) {
-            if let Some(sid) = shapes.by_node(&shape) {
-                push((sid, node.clone()));
-            }
+        for (_, sid) in v.shape_links(Some(node)) {
+            push((sid, node.clone()));
         }
     }
     extra.iter().cloned().for_each(&mut push);
@@ -234,11 +228,7 @@ pub(crate) fn count_focus_nodes(
     }
     // `sh:shape` data-graph targets contribute their linked subjects as focus nodes
     // (only when the linked shape is in the model — matching the validation walk).
-    for [focus, _, shape_node] in v.data.triples(None, Some(&sh("shape")), None) {
-        if shapes.by_node(&shape_node).is_some() {
-            all.push(focus);
-        }
-    }
+    all.extend(v.shape_links(None).into_iter().map(|(focus, _)| focus));
     crate::view::dedup(all).len()
 }
 
@@ -300,6 +290,13 @@ pub(crate) fn conditions_met(
 ) -> bool {
     conditions.is_empty()
         || Validator::new(data, shapes, severity).meets_conditions(conditions, focus, None)
+}
+
+/// Whether `output`, the nodes of a `sh:deactivated` expression, is `true` alone.
+pub(crate) fn is_deactivating(output: &[Term]) -> bool {
+    matches!(output, [Term::Literal(l)]
+        if l.datatype().as_str() == "http://www.w3.org/2001/XMLSchema#boolean"
+            && matches!(l.value(), "true" | "1"))
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -366,7 +363,7 @@ fn needs_focus_id_check(term: &Term) -> bool {
     term.is_triple() || matches!(term, Term::Literal(l) if l.language().is_some())
 }
 
-fn has_value_overrides(shape: &Shape) -> bool {
+pub(crate) fn has_value_overrides(shape: &Shape) -> bool {
     shape.value_expr.is_some()
         || shape.value_constant.is_some()
         || shape.default_expr.is_some()
@@ -745,7 +742,7 @@ impl<'a> Validator<'a> {
     /// caches and eagerly compiles every shape's `sh:path` to its id-level form
     /// (cheap — shapes graphs are small; the data graph never mutates under `'a`).
     fn new(data: &'a Graph, shapes: &'a ShapesModel, severity: SeverityPolicy) -> Self {
-        let view = GraphView::new(data);
+        let view = shapes.view(data);
         let compiled_paths = shapes
             .shapes
             .iter()
@@ -816,7 +813,9 @@ impl<'a> Validator<'a> {
     /// target evaluates conformance through the validator (which mutates the
     /// conformance memo/stack), and the SPARQL-valued target runs a query.
     fn select_targets(&mut self, sid: usize) -> Targets {
-        let targets = &self.shapes.shapes[sid].targets;
+        let shape = &self.shapes.shapes[sid];
+        let targets = &shape.targets;
+        let linked = self.data.linked_to_shape(&shape.node);
         let mut out = Vec::new();
         for t in targets {
             let ids = match t {
@@ -857,17 +856,16 @@ impl<'a> Validator<'a> {
                     continue;
                 }
                 Target::Sparql(idx) => {
-                    let expression = &self.shapes.select_exprs[*idx];
-                    let shape = &self.shapes.shapes[sid].node;
-                    out.extend(expression.eval(self.data.graph(), shape));
+                    out.extend(self.computed(*idx, &shape.node));
                     continue;
                 }
             };
-            if targets.len() == 1 {
+            if targets.len() == 1 && linked.is_empty() {
                 return Targets::Indexed(ids);
             }
             out.extend(ids.into_iter().map(|id| self.data.term_of(id)));
         }
+        out.extend(linked);
         Targets::Terms(crate::view::dedup(out))
     }
 
@@ -877,36 +875,30 @@ impl<'a> Validator<'a> {
     /// definition ("all nodes from the data graph that conform to the given
     /// shape"); a node that appears only as a predicate is not a focus candidate.
     fn target_where_nodes(&mut self, inner: usize) -> Vec<Term> {
-        let mut candidates: Vec<Term> = Vec::new();
-        let mut seen: rustc_hash::FxHashSet<Term> = rustc_hash::FxHashSet::default();
-        for [s, _, o] in self.data.triples(None, None, None) {
-            for n in [s, o] {
-                if seen.insert(n.clone()) {
-                    candidates.push(n);
-                }
-            }
-        }
-        candidates
-            .into_iter()
-            .filter(|n| self.conforms(n, inner) == Conformance::Conforms)
-            .collect()
+        let mut nodes = self.data.nodes();
+        nodes.retain(|n| self.conforms(n, inner) == Conformance::Conforms);
+        nodes
     }
 
-    /// (sq-rnkdh) SHACL 1.2 `sh:shape` data-graph targets: for every
-    /// triple `?n sh:shape ?S` in the DATA graph, `?n` is validated against the
-    /// shape `?S` (resolved in the shapes model — a shape not present in the model
-    /// is skipped). This is the data-driven dual of `sh:targetNode`: the link lives
-    /// in the data graph, so it is discovered here (not as a per-shape `Target`).
-    fn validate_data_shape_targets(
-        &mut self,
-        shapes: &ShapesModel,
-        out: &mut Vec<ValidationResult>,
-    ) {
-        for [focus, _, shape_node] in self.data.triples(None, Some(&sh("shape")), None) {
-            if let Some(sid) = shapes.by_node(&shape_node) {
+    /// The shapes without a target of their own can still have focus nodes, by the
+    /// `sh:shape` triples of the data graph (SHACL 1.2 Core, "Explicit shape targets").
+    /// For the others, [`Self::select_targets`] adds these nodes to the target.
+    fn validate_untargeted_shapes(&mut self, out: &mut Vec<ValidationResult>) {
+        for (focus, sid) in self.shape_links(None) {
+            if self.shapes.shapes[sid].targets.is_empty() {
                 self.validate_shape(sid, &focus, out);
             }
         }
+    }
+
+    /// The `sh:shape` triples of the data graph, of `node` or of all nodes, whose shape
+    /// the shapes graph has. See also [`GraphView::linked_to_shape`].
+    fn shape_links(&self, node: Option<&Term>) -> Vec<(Term, usize)> {
+        let links = self.data.triples(node, Some(&sh("shape")), None);
+        let named = links.into_iter().filter(|[_, _, s]| s.is_named_node());
+        named
+            .filter_map(|[focus, _, shape]| Some((focus, self.shapes.by_node(&shape)?)))
+            .collect()
     }
 
     /// Checks `node` against `shape` under the validator's severity policy.
@@ -1039,7 +1031,12 @@ impl<'a> Validator<'a> {
         }
         let mut order = Vec::new();
         let mut set = FxHashSet::default();
-        if let Some(cid) = self.data.id_of(class) {
+        if self.shapes.sub_class_of_in_shapes_graph {
+            // Here a class that the data doesn't mention can have subclasses that it does.
+            let classes = self.data.subclass_closure(class);
+            order.extend(classes.iter().filter_map(|c| self.data.id_of(c)));
+            set.extend(&order);
+        } else if let Some(cid) = self.data.id_of(class) {
             order.push(cid);
             set.insert(cid);
             if let Some(sub_p) = self.subclass_of_id {
@@ -1532,13 +1529,11 @@ impl<'a> Validator<'a> {
                 self.data.id_of(focus)
             }
         };
-        if let Some(idx) = shape.deactivated_expr {
-            let deactivated = shapes.select_exprs[idx].eval(self.data.graph(), focus);
-            if matches!(deactivated.as_slice(), [Term::Literal(l)]
-                if l.datatype().as_str() == "http://www.w3.org/2001/XMLSchema#boolean" && matches!(l.value(), "true" | "1"))
-            {
-                return None;
-            }
+        if shape
+            .deactivated_expr
+            .is_some_and(|idx| self.is_true_for(idx, focus))
+        {
+            return None;
         }
         if self.has_shape_conditions(sid)
             && !self.meets_conditions(&shape.conditions, focus, Some(fid))
@@ -1558,21 +1553,36 @@ impl<'a> Validator<'a> {
                 let cached = self.node_expr_cache.as_ref().and_then(|(csid, map)| {
                     (*csid == sid).then(|| map.get(focus).cloned()).flatten()
                 });
-                terms
-                    .extend(cached.unwrap_or_else(|| {
-                        shapes.select_exprs[idx].eval(self.data.graph(), focus)
-                    }));
+                terms.extend(cached.unwrap_or_else(|| self.computed(idx, focus)));
             }
             terms.extend(shape.value_constant.iter().cloned());
             if terms.is_empty() {
                 terms.extend(shape.default_constant.iter().cloned());
                 if let Some(idx) = shape.default_expr {
-                    terms.extend(shapes.select_exprs[idx].eval(self.data.graph(), focus));
+                    terms.extend(self.computed(idx, focus));
                 }
             }
             values = ValueNodes::Terms(crate::view::dedup(terms));
         }
         Some((fid, values))
+    }
+
+    /// The output nodes of the expression at index `idx` of the model. The expression can
+    /// check other shapes, so it runs outside the frame of its caller.
+    #[inline(never)]
+    fn computed(&self, idx: usize, focus: &Term) -> Vec<Term> {
+        self.shapes.computed[idx].eval(&self.data, self.shapes, focus, self.severity)
+    }
+
+    /// Whether the `sh:deactivated` expression at `idx` is true for `focus`.
+    fn is_true_for(&self, idx: usize, focus: &Term) -> bool {
+        is_deactivating(&self.computed(idx, focus))
+    }
+
+    /// Whether the annotation of a constraint deactivates it for `focus`.
+    fn is_deactivated(&self, meta: &ComponentMeta, focus: &Term) -> bool {
+        let mut by = self.shapes.deactivations(&meta.deactivated_by);
+        meta.deactivated || by.any(|idx| self.is_true_for(idx, focus))
     }
 
     /// Evaluates the component at index `i` of shape `sid`.
@@ -1603,7 +1613,7 @@ impl<'a> Validator<'a> {
         // is treated as un-annotated rather than silently skipped (a `zip` would
         // truncate the longer vector and lose the trailing component). (sq-pb0wm)
         let meta = shape.component_meta.get(i);
-        if meta.is_some_and(ComponentMeta::is_deactivated) {
+        if meta.is_some_and(|meta| self.is_deactivated(meta, focus)) {
             return; // this constraint occurrence is deactivated (sq-pb0wm)
         }
         // Set the active per-statement override so `result()` (used by every
@@ -1618,7 +1628,23 @@ impl<'a> Validator<'a> {
             Component::Expression(_) | Component::NodeByExpression(_) => {
                 self.eval_expression(sid, focus, values.materialize(&self.data), comp, out);
             }
-            _ => self.eval_component(sid, Focus::Known(focus, fid), i, values, comp, out),
+            _ => {
+                let first = out.len();
+                self.eval_component(sid, Focus::Known(focus, fid), i, values, comp, out);
+                // The results of a query are not built by `result()`.
+                let query = matches!(comp, Component::Sparql(_) | Component::CustomSparql { .. });
+                if let (true, Some(meta)) = (query, &self.active_meta) {
+                    for result in &mut out[first..] {
+                        if let Some(severity) = &meta.severity {
+                            result.severity.clone_from(severity);
+                        }
+                        if !meta.messages.is_empty() {
+                            self.limits.count(&*meta.messages, 0);
+                            result.messages = meta.messages.to_vec();
+                        }
+                    }
+                }
+            }
         }
         self.active_meta = None;
         // A nested check such as sh:not can discard its results on return.
@@ -1649,7 +1675,7 @@ impl<'a> Validator<'a> {
                 if meta.messages.is_empty() {
                     shape.messages.clone()
                 } else {
-                    meta.messages.clone()
+                    meta.messages.to_vec()
                 },
             ),
             None => (shape.severity.clone(), shape.messages.clone()),
@@ -1659,7 +1685,7 @@ impl<'a> Validator<'a> {
             path: shape.path.clone(),
             value,
             source_shape: shape.node.clone(),
-            // Core components have no `sh:SPARQLConstraint` node (sq-mue75).
+            // Only constraints with an expression have one, and set it themselves.
             source_constraint: None,
             source_component: sh(component),
             severity,
@@ -2541,7 +2567,7 @@ impl<'a> Validator<'a> {
                             .get(comp_idx)
                             .cloned()
                             .unwrap_or_default();
-                        if !meta.is_deactivated() {
+                        if !self.is_deactivated(&meta, focus) {
                             let component_meta = self.active_meta.replace(meta);
                             out.push(self.result(
                                 sid,
@@ -2561,7 +2587,7 @@ impl<'a> Validator<'a> {
                             .get(comp_idx)
                             .cloned()
                             .unwrap_or_default();
-                        if !meta.is_deactivated() {
+                        if !self.is_deactivated(&meta, focus) {
                             let component_meta = self.active_meta.replace(meta);
                             out.push(self.result(
                                 sid,
@@ -2834,7 +2860,7 @@ impl<'a> Validator<'a> {
             // the node expression does NOT evaluate to `{ true }` for that value.
             Component::Expression(idx) => {
                 let data = self.data.graph();
-                let expr = &self.shapes.expressions[*idx];
+                let (node, expr) = &self.shapes.expressions[*idx];
                 for v in values {
                     let result = expr.eval(
                         data,
@@ -2847,13 +2873,15 @@ impl<'a> Validator<'a> {
                         self.severity,
                     );
                     if !crate::rules::is_true_result(&result) {
-                        out.push(self.result(
+                        let mut result = self.result(
                             sid,
                             focus,
                             Some(v.clone()),
                             "ExpressionConstraintComponent",
                             "Value does not satisfy the sh:expression".to_string(),
-                        ));
+                        );
+                        result.source_constraint = Some(node.clone());
+                        out.push(result);
                     }
                 }
             }
@@ -2861,16 +2889,17 @@ impl<'a> Validator<'a> {
             // (`sh:NodeByExpressionConstraintComponent`): for each value node `v`,
             // the node expression is evaluated against `v` as focus to a set of
             // node-shape terms; `v` is violated when it does NOT conform to one of
-            // them. (Per SHACL-AF, `sh:node` is the special case of a constant IRI
-            // node-shape expression.) Result-set evaluation borrows the model
-            // immutably, so the (value → shape ids) work is collected up front and
-            // the recursion-safe `conforms` (which needs `&mut self`) runs after.
+            // them, and a term that names no shape is a failure. (Per SHACL-AF, `sh:node`
+            // is the special case of a constant IRI node-shape expression.) Result-set
+            // evaluation borrows the model immutably, so the (value → shape ids) work is
+            // collected up front and the recursion-safe `conforms` (which needs `&mut self`)
+            // runs after.
             Component::NodeByExpression(idx) => {
                 let kept = self.step.as_mut().and_then(|step| step.computed.take());
                 let (checks, failures) = kept.unwrap_or_else(|| {
                     crate::functions::capture_failures(|| {
                         let data = self.data.graph();
-                        let expr = &self.shapes.expressions[*idx];
+                        let (_, expr) = &self.shapes.expressions[*idx];
                         values
                             .iter()
                             .map(|v| {
@@ -2881,13 +2910,16 @@ impl<'a> Validator<'a> {
                                     v,
                                     self.severity,
                                 );
-                                // Resolve each computed shape term to a parsed shape id. An
-                                // unparsed term (no such shape) is skipped — lenient, per
-                                // this crate's policy.
-                                let sids: Vec<usize> = shape_terms
-                                    .iter()
-                                    .filter_map(|s| self.shapes.by_node(s))
-                                    .collect();
+                                // Each has to be the IRI of a shape. A blank node of the
+                                // data graph is none, whatever its label.
+                                let mut sids = Vec::with_capacity(shape_terms.len());
+                                for s in &shape_terms {
+                                    let named = matches!(s, Term::NamedNode(_));
+                                    match self.shapes.by_node(s).filter(|_| named) {
+                                        Some(id) => sids.push(id),
+                                        None => crate::functions::record_failure(v),
+                                    }
+                                }
                                 (v.clone(), sids)
                             })
                             .collect()
@@ -2902,17 +2934,14 @@ impl<'a> Validator<'a> {
                 for (v, sids) in checks {
                     for s in sids {
                         if self.conforms(&v, s) == Conformance::Nonconforming {
-                            out.push(
-                                self.result(
-                                    sid,
-                                    focus,
-                                    Some(v.clone()),
-                                    "NodeByExpressionConstraintComponent",
-                                    "Value does not conform to the node shape computed by \
-                                 sh:nodeByExpression"
-                                        .to_string(),
-                                ),
-                            );
+                            let message = "Value does not conform to the node shape computed by \
+                                           sh:nodeByExpression";
+                            let component = "NodeByExpressionConstraintComponent";
+                            let value = Some(v.clone());
+                            let mut result =
+                                self.result(sid, focus, value, component, message.to_string());
+                            result.source_constraint = Some(self.shapes.shapes[s].node.clone());
+                            out.push(result);
                         }
                     }
                 }
@@ -2931,7 +2960,7 @@ impl<'a> Validator<'a> {
         sid: usize,
         idx: usize,
         focus: Term,
-        fields: crate::sparql::ResultFields,
+        mut fields: crate::sparql::ResultFields,
     ) -> ValidationResult {
         let shape = &shapes.shapes[sid];
         let constraint = &shapes.sparql[idx];
@@ -2943,11 +2972,11 @@ impl<'a> Validator<'a> {
             .clone()
             .unwrap_or_else(|| shape.severity.clone());
         crate::limits::Limits::current().counted(ValidationResult {
+            value: fields.take_value(shape, &focus),
             focus_node: focus,
             // A bound ?path overrides the shape's path; otherwise inherit the
             // (property-shape) path, if any.
             path: fields.path.or_else(|| shape.path.clone()),
-            value: fields.value,
             source_shape: shape.node.clone(),
             // (sq-mue75) stamp the originating `sh:SPARQLConstraint` node
             // onto each result as `sh:sourceConstraint` (SHACL §5.2.2).
@@ -2969,7 +2998,7 @@ impl<'a> Validator<'a> {
         if FORCE_NO_BATCH.with(Cell::get) {
             return None;
         }
-        if foci < 2 || constraint.deactivated {
+        if foci < 2 || constraint.deactivated || constraint.deactivated_by.is_some() {
             return None;
         }
         constraint.prepared.as_ref().filter(|p| p.is_batchable())
@@ -3137,8 +3166,9 @@ impl<'a> Validator<'a> {
             return;
         }
         // Per-focus fallback: a non-batchable constraint, a focus outside the primed
-        // set (a nested / `sh:shape` data-graph validation), or a single-focus shape.
-        if constraint.deactivated {
+        // set (a nested validation, a shape without targets), or a single-focus shape.
+        let mut by = shapes.deactivations(&constraint.deactivated_by);
+        if constraint.deactivated || by.any(|idx| self.is_true_for(idx, focus)) {
             return;
         }
         let Some(prepared) = &constraint.prepared else {
@@ -3263,11 +3293,11 @@ impl<'a> Validator<'a> {
                     &bindings,
                     variables.shapes_graph,
                     messages,
-                    |fields| {
+                    |mut fields| {
                         limits.counted(ValidationResult {
                         focus_node: focus.clone(),
+                        value: fields.take_value(shape, focus),
                         path: fields.path.or_else(|| shape_path.clone()),
-                        value: fields.value,
                         source_shape: shape_node.clone(),
                         // A SPARQL-based constraint COMPONENT has no single
                         // `sh:SPARQLConstraint` node (sq-mue75).
@@ -3822,7 +3852,7 @@ fn exact_parts<'a>(v: &'a str, kind: NumKind, dt: &str) -> Option<(bool, &'a str
     if n - start == usize::from(point != n) {
         return None; // no digit at all
     }
-    if kind == NumKind::IntegerSubtype && !sparq_core::numeric_literal_valid(v, dt) {
+    if kind == NumKind::IntegerSubtype && !numeric_literal_valid(v, dt) {
         return None;
     }
     let mut int_start = start;
@@ -3934,22 +3964,27 @@ fn cmp_temporal(a: &str, da: &str, b: &str, db: &str) -> Option<Ordering> {
         // dateTime parser checks the whole lexical first (fields, hour 24 only as
         // 24:00:00 with a zero fraction, timezone); a value it rejects compares with
         // nothing. Only then is a valid hour 24 read as midnight of the same day.
-        let dt = xsd("dateTime");
+        let dt = XSD_DATE_TIME;
         let on_ref = |v: &str| -> Option<String> {
-            let anchored = format!("1972-12-31T{v}");
-            ExactTemporal::of_lit(&anchored, &dt)?;
+            let anchored = on_reference_date(v);
+            ExactTemporal::of_lit(&anchored, dt)?;
             Some(match v.strip_prefix("24:00:00") {
                 Some(rest) => format!("1972-12-31T00:00:00{}", rest.trim_start_matches(['.', '0'])),
                 None => anchored,
             })
         };
         let (a, b) = (on_ref(a)?, on_ref(b)?);
-        return ExactTemporal::of_lit(&a, &dt)?.compare(ExactTemporal::of_lit(&b, &dt)?);
+        return ExactTemporal::of_lit(&a, dt)?.compare(ExactTemporal::of_lit(&b, dt)?);
     }
     if !(is_exact_temporal(da) && is_exact_temporal(db)) {
         return None;
     }
     ExactTemporal::of_lit(a, da)?.compare(ExactTemporal::of_lit(b, db)?)
+}
+
+/// An `xsd:time` as the dateTime on the XSD reference date.
+fn on_reference_date(time: &str) -> String {
+    format!("1972-12-31T{time}")
 }
 
 fn xsd(local: &str) -> String {
@@ -3991,176 +4026,6 @@ fn parse_bool(v: &str) -> Option<bool> {
     }
 }
 
-/// Seconds-since-epoch of an XSD date/time lexical value plus whether it
-/// carries an explicit timezone (an untimezoned value is normalised AS IF UTC;
-/// against a timezoned value it is ordered via the ±14h determinate window —
-/// see `cmp_literals`).
-fn timestamp(value: &str, dt: &str) -> Option<(f64, bool)> {
-    let local = dt.strip_prefix(XSD)?;
-    let v = value.trim();
-    let (date_part, rest) = match local {
-        "time" => ("2000-01-01", v),
-        "date" => {
-            // The date may carry a timezone suffix directly.
-            let split = date_tz_split(v);
-            (&v[..split], &v[split..])
-        }
-        _ => {
-            let i = v.find('T')?;
-            (&v[..i], &v[i + 1..])
-        }
-    };
-    let (y, m, d) = parse_date(date_part)?;
-    let (mut rest, mut secs) = (rest, 0.0f64);
-    if local != "date" {
-        let tz_at = rest
-            .char_indices()
-            .find(|(i, c)| *c == 'Z' || ((*c == '+' || *c == '-') && *i > 0))
-            .map(|(i, _)| i)
-            .unwrap_or(rest.len());
-        let time_part = &rest[..tz_at];
-        rest = &rest[tz_at..];
-        // xsd:dateTime / dateTimeStamp REQUIRE a time after the 'T'; the old code left
-        // secs=0 for an empty time part, accepting "2024-01-01T" / "2024-01-01TZ". Reject it. 1616.
-        if time_part.is_empty() {
-            return None;
-        }
-        let mut it = time_part.split(':');
-        let h: f64 = parse_time_field(it.next()?, 2)?;
-        let mi: f64 = parse_time_field(it.next()?, 2)?;
-        // Seconds may carry a fractional part (ss.sss…); validate the integral part shape.
-        let s = parse_seconds_field(it.next().unwrap_or("00"))?;
-        if it.next().is_some() {
-            return None;
-        }
-        // Range-check the fields: hour 0..=24 (24 only as 24:00:00), minute/second
-        // 0..=59. The old code accepted out-of-range values like 99:99:99. 1616.
-        if h > 24.0 || mi > 59.0 || s >= 60.0 || (h == 24.0 && (mi != 0.0 || s != 0.0)) {
-            return None;
-        }
-        secs = h * 3600.0 + mi * 60.0 + s;
-    }
-    let tz_offset_secs = parse_tz(rest)?;
-    let has_tz = !rest.is_empty();
-    // xsd:dateTimeStamp requires an explicit timezone; a timezone-less value is NOT in
-    // its lexical space (this is the sole lexical difference from xsd:dateTime). See review 1616.
-    if local == "dateTimeStamp" && !has_tz {
-        return None;
-    }
-    Some((
-        days_from_civil(y, m, d) as f64 * 86_400.0 + secs - tz_offset_secs,
-        has_tz,
-    ))
-}
-
-/// The byte index where a date lexical's optional timezone suffix starts.
-fn date_tz_split(v: &str) -> usize {
-    if v.ends_with('Z') {
-        return v.len() - 1;
-    }
-    // ±hh:mm — but the leading sign of a negative year is not a timezone.
-    if v.len() > 6 {
-        let tail = &v[v.len() - 6..];
-        if (tail.starts_with('+') || tail.starts_with('-')) && tail.as_bytes()[3] == b':' {
-            return v.len() - 6;
-        }
-    }
-    v.len()
-}
-
-fn parse_tz(s: &str) -> Option<f64> {
-    if s.is_empty() || s == "Z" {
-        return Some(0.0);
-    }
-    let (sign, rest) = match s.as_bytes()[0] {
-        b'+' => (1.0, &s[1..]),
-        b'-' => (-1.0, &s[1..]),
-        _ => return None,
-    };
-    let mut it = rest.split(':');
-    // Enforce the fixed ±hh:mm shape and the XSD timezone range (≤ ±14:00). The old
-    // bare f64 parse accepted "+9:5", "+99:99", etc. 1616.
-    let h = parse_time_field(it.next()?, 2)?;
-    let m = parse_time_field(it.next()?, 2)?;
-    if it.next().is_some() || h > 14.0 || m > 59.0 || (h == 14.0 && m != 0.0) {
-        return None;
-    }
-    Some(sign * (h * 3600.0 + m * 60.0))
-}
-
-/// Parse a fixed-width all-digit time field (hh / mm) of exactly `width` digits.
-/// Rejects signs, whitespace, and wrong widths the bare f64 parse would otherwise accept. 1616.
-fn parse_time_field(s: &str, width: usize) -> Option<f64> {
-    if s.len() != width || !s.bytes().all(|b| b.is_ascii_digit()) {
-        return None;
-    }
-    s.parse().ok()
-}
-
-/// Parse the seconds field `ss` or `ss.sss…`: two leading digits, an optional fraction
-/// of one-or-more digits. Returns the numeric value (range-checked by the caller). 1616.
-fn parse_seconds_field(s: &str) -> Option<f64> {
-    let (int_part, frac_ok) = match s.split_once('.') {
-        Some((i, f)) => (i, !f.is_empty() && f.bytes().all(|b| b.is_ascii_digit())),
-        None => (s, true),
-    };
-    if !frac_ok || int_part.len() != 2 || !int_part.bytes().all(|b| b.is_ascii_digit()) {
-        return None;
-    }
-    s.parse().ok()
-}
-
-fn parse_date(s: &str) -> Option<(i64, u32, u32)> {
-    let (neg, s) = match s.strip_prefix('-') {
-        Some(rest) => (true, rest),
-        None => (false, s),
-    };
-    let mut it = s.split('-');
-    let ys = it.next()?;
-    let ms = it.next()?;
-    let ds = it.next()?;
-    // XSD lexical space is fixed-width: yyyy (≥4 digits), mm, dd, all ASCII digits.
-    // The plain f64/u32 parse below accepts e.g. "+04" or whitespace; enforce the shape. 1616.
-    if ys.len() < 4
-        || !ys.bytes().all(|b| b.is_ascii_digit())
-        || ms.len() != 2
-        || !ms.bytes().all(|b| b.is_ascii_digit())
-        || ds.len() != 2
-        || !ds.bytes().all(|b| b.is_ascii_digit())
-    {
-        return None;
-    }
-    let y: i64 = ys.parse().ok()?;
-    let m: u32 = ms.parse().ok()?;
-    let d: u32 = ds.parse().ok()?;
-    // Reject impossible calendar days (e.g. 2024-02-30, 2023-02-29, 2024-04-31): the
-    // old check only rejected d>31, so February 30th and April 31st passed as well-formed. 1616.
-    if it.next().is_some() || m == 0 || m > 12 || d == 0 || d > days_in_month(y, m) {
-        return None;
-    }
-    Some((if neg { -y } else { y }, m, d))
-}
-
-/// Days in a (proleptic-Gregorian) month, accounting for leap years. The `y` is the
-/// signed calendar year as written (sign applied by the caller); leap rules are sign-symmetric for
-/// the purpose of day-count here. See review 1616.
-fn days_in_month(y: i64, m: u32) -> u32 {
-    match m {
-        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
-        4 | 6 | 9 | 11 => 30,
-        2 => {
-            if (y % 4 == 0 && y % 100 != 0) || y % 400 == 0 {
-                29
-            } else {
-                28
-            }
-        }
-        _ => 0,
-    }
-}
-
-use sparq_core::civil::days_from_civil;
-
 /// Is the literal's lexical form in the lexical space of its (known XSD)
 /// datatype? Unknown datatypes are accepted (no lexical check possible).
 pub(crate) fn well_formed(l: &Literal) -> bool {
@@ -4177,72 +4042,29 @@ fn well_formed_parts(v: &str, dt: &str, has_lang: bool) -> bool {
         return dt != RDF_LANG_STRING || has_lang;
     };
     match local {
-        "integer" => parse_integer(v).is_some(),
-        "long" => in_range(v, i64::MIN as i128, i64::MAX as i128),
-        "int" => in_range(v, i32::MIN as i128, i32::MAX as i128),
-        "short" => in_range(v, i16::MIN as i128, i16::MAX as i128),
-        "byte" => in_range(v, i8::MIN as i128, i8::MAX as i128),
-        "nonNegativeInteger" => parse_integer(v).map(|n| n >= 0).unwrap_or(false),
-        "positiveInteger" => parse_integer(v).map(|n| n > 0).unwrap_or(false),
-        "nonPositiveInteger" => parse_integer(v).map(|n| n <= 0).unwrap_or(false),
-        "negativeInteger" => parse_integer(v).map(|n| n < 0).unwrap_or(false),
-        "unsignedLong" => in_range(v, 0, u64::MAX as i128),
-        "unsignedInt" => in_range(v, 0, u32::MAX as i128),
-        "unsignedShort" => in_range(v, 0, u16::MAX as i128),
-        "unsignedByte" => in_range(v, 0, u8::MAX as i128),
-        "decimal" => is_decimal(v),
-        "float" | "double" => is_float(v),
         "boolean" => parse_bool(v).is_some(),
-        "dateTime" | "dateTimeStamp" | "date" | "time" => timestamp(v, dt).is_some(),
-        _ => true,
+        "dateTime" | "dateTimeStamp" | "date" => is_temporal(v, dt),
+        "time" => is_temporal(&on_reference_date(v), XSD_DATE_TIME),
+        _ => num_kind(dt).is_none() || numeric_literal_valid(v, dt),
     }
 }
 
-fn parse_integer(v: &str) -> Option<i128> {
-    let body = v.strip_prefix(['+', '-']).unwrap_or(v);
-    if body.is_empty() || !body.bytes().all(|b| b.is_ascii_digit()) {
-        return None;
-    }
-    v.parse().ok()
-}
-
-fn in_range(v: &str, lo: i128, hi: i128) -> bool {
-    parse_integer(v)
-        .map(|n| n >= lo && n <= hi)
-        .unwrap_or(false)
-}
-
-fn is_decimal(v: &str) -> bool {
-    let body = v.strip_prefix(['+', '-']).unwrap_or(v);
-    if body.is_empty() {
-        return false;
-    }
-    let mut dots = 0;
-    let mut digits = 0;
-    for b in body.bytes() {
-        match b {
-            b'.' => dots += 1,
-            b'0'..=b'9' => digits += 1,
-            _ => return false,
+/// Is `v` a date, dateTime or dateTimeStamp of XSD, whatever its year?
+fn is_temporal(v: &str, dt: &str) -> bool {
+    // `ExactTemporal` has a greatest year, XSD has none. The calendar repeats every 10,000
+    // years, so the last four digits of a long year decide which days it has.
+    const YEAR_DIGITS: usize = 9;
+    let (sign, rest) = v.strip_prefix('-').map_or(("", v), |rest| ("-", rest));
+    match rest.split_once('-') {
+        Some((year, rest))
+            if year.len() > YEAR_DIGITS
+                && !year.starts_with('0')
+                && year.bytes().all(|b| b.is_ascii_digit()) =>
+        {
+            let year = &year[year.len() - 4..];
+            ExactTemporal::of_lit(&format!("{sign}1{year}-{rest}"), dt).is_some()
         }
-    }
-    dots <= 1 && digits > 0
-}
-
-fn is_float(v: &str) -> bool {
-    if matches!(v, "NaN" | "INF" | "-INF" | "+INF") {
-        return true;
-    }
-    let (mantissa, exp) = match v.find(['e', 'E']) {
-        Some(i) => (&v[..i], Some(&v[i + 1..])),
-        None => (v, None),
-    };
-    if !is_decimal(mantissa) {
-        return false;
-    }
-    match exp {
-        None => true,
-        Some(e) => parse_integer(e).is_some(),
+        _ => ExactTemporal::of_lit(v, dt).is_some(),
     }
 }
 
@@ -4497,9 +4319,14 @@ mod tests {
                  ex:Item sh:property [ sh:path ex:name ] {extra} ."
             ));
             let model = ShapesModel::parse(&shapes);
-            let before = crate::view::ID_LOOKUPS.with(Cell::get);
+            let count = || crate::view::ID_LOOKUPS.with(Cell::get);
+            let before = count();
+            // Every validation looks up the paths of all shapes once.
+            drop(Validator::new(&data, &model, SeverityPolicy::Shacl12));
+            let paths = count() - before;
+            let before = count();
             let report = crate::validate_with_model(&data, &model);
-            let lookups = crate::view::ID_LOOKUPS.with(Cell::get) - before;
+            let lookups = count() - before - paths;
             assert_eq!(report.results.len(), 1);
             assert_eq!(
                 report.results[0].path,
@@ -4736,6 +4563,30 @@ mod tests {
         }
         let literals = "ex:S sh:targetObjectsOf ex:k ; sh:uniqueValuesFor ex:absent .";
         assert_indexed_report(&data, literals, 0, 4);
+    }
+
+    /// Values are compared with one term instead of all, where that gives the same answer.
+    #[test]
+    fn the_least_of_several_terms() {
+        let least = |terms: &str| {
+            let g = ttl(&format!("ex:s ex:p ({terms}) ."));
+            let view = GraphView::new(&g);
+            let subject = oxrdf::NamedNode::new_unchecked("urn:ex:s").into();
+            let list = view.objects(&subject, "urn:ex:p").remove(0);
+            super::least(&view.list(&list)).map(|t| match t {
+                Term::Literal(l) => l.value().to_string(),
+                other => other.to_string(),
+            })
+        };
+        for terms in ["3 1.0 2", "1.0 2 3", "3 2 1.0", "1.0 1 2"] {
+            assert_eq!(least(terms).as_deref(), Some("1.0"), "{terms}");
+        }
+        assert_eq!(least("'b' 'a' 'c'").as_deref(), Some("a"));
+        // One term, terms that can't be compared, and numbers that are rounded.
+        let float = "3 '1'^^<http://www.w3.org/2001/XMLSchema#float> 2";
+        for terms in ["1", "1 'a'", "1 2 ex:a", "1 2e0", "2e0 1", float] {
+            assert_eq!(least(terms), None, "{terms}");
+        }
     }
 
     #[test]
@@ -4988,7 +4839,7 @@ mod tests {
                ex:x ex:q ex:yes . ex:y ex:q ex:yes . ex:z ex:q ex:no . {padding}"#
         ));
         let second = r#"ex:U sh:targetClass ex:T ;
-            sh:sparql [ sh:select "SELECT ?value WHERE { $this <urn:ex:flag> ?value }" ] ."#;
+            sh:sparql [ sh:select "SELECT $this ?value WHERE { $this <urn:ex:flag> ?value }" ] ."#;
         let class = "sh:targetClass ex:T";
         let small = "sh:targetSubjectsOf ex:p";
         let join = "$this ex:p ?v . ?v ex:q ex:yes";
@@ -4996,7 +4847,7 @@ mod tests {
             (class, "?value", "$this ex:p ?value", "", 11, 5, 11),
             (class, "?path", "$this ex:p ?path", "", 11, 5, 11),
             (class, "?message", "$this ex:p ?message", "", 11, 5, 11),
-            (class, "$this", join, "", 7, 4, 7),
+            (class, "", join, "", 7, 4, 7),
             (class, "?value", "$this ex:q ?value", "", 0, 0, 0),
             (class, "?value", "$this ex:p ?value", second, 16, 9, 16),
             (class, "?failure", "$this ex:flag ?failure", "", 2, 4, 4),
@@ -5006,7 +4857,7 @@ mod tests {
             let shapes = ttl(&format!(
                 r#"ex:S {target} ; sh:sparql ex:Q .
                    ex:Q sh:message "For {{$this}} and {{?value}}"@en ;
-                     sh:select """PREFIX ex: <urn:ex:> SELECT {projection} WHERE {{ {pattern} }}""" .
+                     sh:select """PREFIX ex: <urn:ex:> SELECT $this {projection} WHERE {{ {pattern} }}""" .
                    {extra}"#
             ));
             let model = ShapesModel::parse(&shapes);
@@ -5575,7 +5426,7 @@ mod tests {
             let shapes = ttl(&format!(
                 r#"ex:S sh:targetClass ex:T ; {extra}
                    sh:sparql [ sh:message "focus {{$this}} value {{?value}}"@en ;
-                     sh:select """SELECT ?value (?value = 0 AS ?failure)
+                     sh:select """SELECT $this ?value (?value = 0 AS ?failure)
                        WHERE {{ $this <urn:ex:p> ?value }}""" ] ."#
             ));
             let model = ShapesModel::parse(&shapes);
@@ -5726,13 +5577,10 @@ mod tests {
 
     #[test]
     fn date_time_ordering() {
-        let cmp = |a: &str, b: &str, dt: &str| {
-            timestamp(a, &xsd(dt))
-                .unwrap()
-                .0
-                .partial_cmp(&timestamp(b, &xsd(dt)).unwrap().0)
-                .unwrap()
+        let typed = |v: &str, dt: &str| {
+            Literal::new_typed_literal(v, oxrdf::NamedNode::new(xsd(dt)).unwrap())
         };
+        let cmp = |a: &str, b: &str, dt: &str| cmp_literals(&typed(a, dt), &typed(b, dt)).unwrap();
         assert_eq!(cmp("2024-01-01", "2024-01-02", "date"), Ordering::Less);
         assert_eq!(
             cmp(
@@ -5803,9 +5651,6 @@ mod tests {
             "a fraction past the window edge is determinate"
         );
         // date and dateTime are disjoint XSD types: incomparable, as in SPARQL.
-        let typed = |v: &str, dt: &str| {
-            Literal::new_typed_literal(v, oxrdf::NamedNode::new(xsd(dt)).unwrap())
-        };
         let date = typed("2000-01-01", "date");
         assert_eq!(cmp_literals(&date, &lit("2000-01-05T00:00:00Z")), None);
         // A timezone-free dateTimeStamp is ill-formed, so it compares as nothing.

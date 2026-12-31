@@ -94,7 +94,7 @@ fn run_entry(entry: &Entry) -> Result<Outcome, String> {
         data.as_ref().unwrap_or(entry.graph),
         shapes.as_ref().unwrap_or(entry.graph),
     );
-    let outcome = compare_report(entry, &report, false)?;
+    let outcome = compare_report(entry, &report)?;
     // Only ASSERT on approved entries: a proposed entry that fails is a SKIP.
     let approved = entry.object(MF, "status").ok() == Some(iri(&format!("{SHT}approved")));
     Ok(match outcome {

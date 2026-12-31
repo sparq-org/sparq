@@ -71,7 +71,7 @@ pub fn prebound_update_changes(
     **pattern = inject_values(pattern, values, names.into_iter());
 
     let preview = |effective: &QueryBudget| {
-        crate::functions::with_validation(data, &model.source, SeverityPolicy::Shacl12, || {
+        crate::functions::with_validation(data, model, SeverityPolicy::Shacl12, || {
             sparq_engine::where_update_effects(data, &update, None, effective)
         })
         .0

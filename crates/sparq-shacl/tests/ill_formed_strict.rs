@@ -699,12 +699,20 @@ fn qualified_value_shape_with_one_count_is_not_flagged() {
 }
 
 #[test]
-fn all_six_node_kinds_are_not_flagged() {
-    assert_well_formed(
-        r#"ex:S a sh:NodeShape ; sh:targetNode ex:n ;
-             sh:nodeKind ( sh:BlankNode sh:IRI sh:Literal sh:BlankNodeOrIRI
-                           sh:BlankNodeOrLiteral sh:IRIOrLiteral ) ."#,
-    );
+fn all_node_kinds_are_not_flagged() {
+    for kinds in [
+        "( sh:BlankNode sh:IRI sh:Literal sh:TripleTerm )",
+        "sh:BlankNode",
+        "sh:IRI",
+        "sh:Literal",
+        "sh:TripleTerm",
+        "sh:BlankNodeOrIRI",
+        "sh:BlankNodeOrLiteral",
+        "sh:IRIOrLiteral",
+    ] {
+        let shape = format!("ex:S a sh:NodeShape ; sh:targetNode ex:n ; sh:nodeKind {kinds} .");
+        assert_well_formed(&shape);
+    }
 }
 
 #[test]
