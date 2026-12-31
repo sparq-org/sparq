@@ -83,11 +83,42 @@ def piped_quiet_grep(command):
         return False
 
 
+SHELL_QUOTES = re.compile(r"""\\.|(?<![^\s|;&()])#|['"]""")
+
+
+def _quoted_lines(lines):
+    """Keep the first line number of a multiline shell word."""
+    pending = []
+    quote = None
+    for index, line in enumerate(lines):
+        if not pending:
+            start = index
+        pending.append(line)
+        for match in SHELL_QUOTES.finditer(line):
+            token = match[0]
+            if quote:
+                if token == quote:
+                    quote = None
+                elif quote == "'" and token == "\\'":
+                    quote = None
+            elif token.startswith("#"):
+                break
+            elif token in ("'", '"') and (not match.start() or line[match.start() - 1] in " \t=("):
+                quote = token
+        if not quote:
+            yield start, "\n".join(pending)
+            pending.clear()
+    # A stray quote in non-shell text must not hide the rest of a script.
+    if pending:
+        yield from enumerate(pending, start)
+
+
 def findings(first, script):
     """Join escaped newlines and pipelines continued after a bare pipe."""
     pending = ""
     lines = script.splitlines()
-    for number, line in enumerate(lines, first):
+    for index, line in _quoted_lines(lines):
+        number = first + index
         if not line.strip() or line.lstrip().startswith("#"):
             continue
         if not pending:

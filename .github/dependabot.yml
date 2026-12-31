@@ -61,7 +61,6 @@ updates:
           - "hash2curve"
           - "hashbrown"
           - "hmac"
-          - "i_overlay"
           - "jsonwebtoken"
           - "keccak"
           - "memchr"
@@ -237,7 +236,7 @@ updates:
   # the only tracked lock FOR THE WORKSPACE and it spans all nine members. (The
   # other tracked locks in the repo — bench/wasm-compare/browser,
   # crates/sparq-shacl/tests/diff_fuzz, the crdt-interop fixture of
-  # crates/sparq-lws-core, js/zk-query, js/zk-result and
+  # crates/sparq-lws-core, js/zk-query, js/zk-result, packages/comunica-compat/suite and
   # zk/noir-query/compiler-agreement — stand alone outside the workspace; see
   # scripts/tests/test_dependabot_coverage.py for why they are deliberately
   # excluded. scripts/js-sbom has an entry of its own below.) So the member-directory entry had no lock to resolve against, and

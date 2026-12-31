@@ -9,9 +9,12 @@ use std::time::SystemTime;
 
 use bytes::Bytes;
 use futures_util::stream::BoxStream;
-use futures_util::StreamExt;
+use futures_util::{StreamExt, TryStreamExt};
 use object_store::path::Path;
 use object_store::{ObjectMeta, ObjectStore, ObjectStoreExt, PutMode};
+
+mod records;
+pub use records::{Record, Records, Version, Written};
 
 /// An opaque error: backend diagnostic strings can contain configuration and URLs.
 #[derive(Debug, thiserror::Error, PartialEq, Eq)]
@@ -31,6 +34,9 @@ pub enum Error {
     /// An object-store operation failed.
     #[error("object-store operation failed")]
     Backend,
+    /// The object store cannot do a conditional write, or does not check the condition.
+    #[error("the object store does not support conditional writes")]
+    Unconditional,
 }
 
 fn opaque_error(error: object_store::Error) -> Error {
@@ -39,12 +45,20 @@ fn opaque_error(error: object_store::Error) -> Error {
         object_store::Error::AlreadyExists { .. } | object_store::Error::Precondition { .. } => {
             Error::AlreadyExists
         }
+        object_store::Error::NotImplemented { .. } | object_store::Error::NotSupported { .. } => {
+            Error::Unconditional
+        }
         _ => Error::Backend,
     }
 }
 
 fn validate_key(key: &str) -> Result<(&str, bool), Error> {
     sparq_lws_blob_key::parse(key).ok_or(Error::InvalidKey)
+}
+
+/// Whether `id` can name a key list. Snapshots are named by decimal timestamps.
+fn decimal(id: &str) -> bool {
+    !id.is_empty() && id.bytes().all(|byte| byte.is_ascii_digit())
 }
 
 /// A listed key and its backend-recorded modification time. No delete generation is advertised.
@@ -149,14 +163,7 @@ impl ObjectBlobStore {
 
     /// Read a blob's bytes.
     pub async fn get(&self, key: &str) -> Result<Bytes, Error> {
-        let path = self.path(key)?;
-        self.store
-            .get(&path)
-            .await
-            .map_err(opaque_error)?
-            .bytes()
-            .await
-            .map_err(opaque_error)
+        self.read(&self.path(key)?).await
     }
 
     /// Test existence through HEAD, mapping only NotFound to false.
@@ -166,11 +173,7 @@ impl ObjectBlobStore {
 
     /// Unconditionally remove a key, succeeding when it is already absent.
     pub async fn delete(&self, key: &str) -> Result<(), Error> {
-        let path = self.path(key)?;
-        match self.store.delete(&path).await {
-            Ok(()) | Err(object_store::Error::NotFound { .. }) => Ok(()),
-            Err(e) => Err(opaque_error(e)),
-        }
+        self.remove(&self.path(key)?).await
     }
 
     /// Return one object's current metadata through HEAD.
@@ -201,11 +204,89 @@ impl ObjectBlobStore {
             .boxed()
     }
 
+    /// Where the key list `id` is stored. Blob listings pass over this directory.
+    fn key_list_path(&self, id: &str) -> Result<Path, Error> {
+        if !decimal(id) {
+            return Err(Error::InvalidKey);
+        }
+        Ok(self.key_lists().join(id))
+    }
+
+    fn key_lists(&self) -> Path {
+        self.prefix.clone().join("pins")
+    }
+
+    /// Store the key list `id` as `pins/<id>`. A key list says which blobs a snapshot needs. It
+    /// never changes: storing the same bytes again succeeds, and different bytes are refused with
+    /// [`Error::AlreadyExists`].
+    pub async fn put_key_list(&self, id: &str, body: Bytes) -> Result<(), Error> {
+        let path = self.key_list_path(id)?;
+        let created = self
+            .store
+            .put_opts(&path, body.clone().into(), PutMode::Create.into())
+            .await;
+        match created.map_err(opaque_error) {
+            Ok(_) => Ok(()),
+            // The answer to an earlier attempt may have been lost.
+            Err(Error::AlreadyExists) if self.key_list(id).await? == body => Ok(()),
+            Err(error) => Err(error),
+        }
+    }
+
+    /// Read the key list `id`.
+    pub async fn key_list(&self, id: &str) -> Result<Bytes, Error> {
+        self.read(&self.key_list_path(id)?).await
+    }
+
+    /// The ids of all key lists, in no particular order. Objects with other names are passed over.
+    pub async fn key_list_ids(&self) -> Result<Vec<String>, Error> {
+        let root = self.key_lists();
+        self.store
+            .list(Some(&root))
+            .try_filter_map(|meta| {
+                let mut parts = meta.location.prefix_match(&root).into_iter().flatten();
+                let id = match (parts.next(), parts.next()) {
+                    (Some(id), None) if decimal(id.as_ref()) => Some(id.as_ref().to_owned()),
+                    _ => None,
+                };
+                std::future::ready(Ok(id))
+            })
+            .try_collect()
+            .await
+            .map_err(opaque_error)
+    }
+
+    /// Remove the key list `id`, succeeding when it is already absent.
+    pub async fn delete_key_list(&self, id: &str) -> Result<(), Error> {
+        self.remove(&self.key_list_path(id)?).await
+    }
+
+    async fn read(&self, path: &Path) -> Result<Bytes, Error> {
+        self.store
+            .get(path)
+            .await
+            .map_err(opaque_error)?
+            .bytes()
+            .await
+            .map_err(opaque_error)
+    }
+
+    async fn remove(&self, path: &Path) -> Result<(), Error> {
+        match self.store.delete(path).await {
+            Ok(()) | Err(object_store::Error::NotFound { .. }) => Ok(()),
+            Err(e) => Err(opaque_error(e)),
+        }
+    }
+
     fn entry(&self, meta: ObjectMeta) -> Option<Entry> {
         let mut parts = meta.location.prefix_match(&self.prefix)?;
         let first = parts.next()?;
         let key = if first.as_ref() == "pool" {
-            format!("{}{}", sparq_lws_blob_key::POOL_MARK, parts.next()?.as_ref())
+            format!(
+                "{}{}",
+                sparq_lws_blob_key::POOL_MARK,
+                parts.next()?.as_ref()
+            )
         } else {
             first.as_ref().to_string()
         };

@@ -140,6 +140,7 @@ paths = [
   "proof-methods/answers/**",
   "proof-methods/disclosed/**",
   "proof-methods/tee/**",
+  "crates/sparq-attest/**",
   "proof-methods/Cargo.toml",
   "proof-methods/Cargo.lock",
   "proof-methods/bench-routing.sh",
@@ -192,6 +193,7 @@ paths = [
   "crates/sparq-engine/**",
   "crates/sparq-substrate/**",
   "proof-methods/**",
+  "crates/sparq-attest/**",
   "crates/sparq-zk-exact/**",
   "crates/sparq-whir/**",
   "crates/sparq-merkle-suite/**",
@@ -289,8 +291,10 @@ paths = [
 workflow = "windows-store.yml"
 hours = 3
 paths = [
-  "crates/sparq-core/**",
+  "crates/**",
+  "vendor/**",
   ".github/workflows/windows-store.yml",
+  "Cargo.toml",
   "Cargo.lock",
   "rust-toolchain.toml",
 ]
@@ -426,6 +430,24 @@ paths = [
   ".hadolint.yaml",
   ".github/workflows/container-scan.yml",
 ]
+
+# The image of the Solid server: what it is built, started and scanned with.
+[[suite]]
+workflow = "lws-container.yml"
+hours = 3
+paths = [
+  "crates/sparq-lws-core/Dockerfile",
+  "crates/sparq-lws-core/tests/container-smoke.sh",
+  ".dockerignore",
+  ".trivyignore",
+  ".github/workflows/lws-container.yml",
+]
+
+# The server inside it. A library that the small base image lacks shows only when it starts there.
+[[suite]]
+workflow = "lws-container.yml"
+hours = 24
+paths = ["crates/sparq-lws-core/**", "Cargo.lock"]
 
 [[suite]]
 workflow = "pkg-ingest.yml"

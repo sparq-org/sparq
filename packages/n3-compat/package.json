@@ -1,0 +1,50 @@
+{
+  "name": "@sparq-org/n3-compat",
+  "version": "0.1.0",
+  "private": true,
+  "description": "The API of N3.js with a parser in WebAssembly, and a store and rule engine on sorted typed arrays.",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/sparq-org/sparq.git",
+    "directory": "packages/n3-compat"
+  },
+  "homepage": "https://github.com/sparq-org/sparq/tree/main/packages/n3-compat#readme",
+  "bugs": {
+    "url": "https://github.com/sparq-org/sparq/issues"
+  },
+  "main": "./lib/index.js",
+  "module": "./esm/index.js",
+  "browser": {
+    "readable-stream": "./esm/streams.js"
+  },
+  "types": "./index.d.ts",
+  "sideEffects": false,
+  "files": [
+    "lib",
+    "esm",
+    "browser",
+    "index.d.ts",
+    "README.md",
+    "LICENSE-N3.js",
+    "LICENSE-readable-stream"
+  ],
+  "engines": {
+    "node": ">=18"
+  },
+  "scripts": {
+    "build:wasm": "wasm-pack build ../../crates/sparq-n3js-wasm --target bundler --profile release-wasm --out-dir pkg-n3-compat --config profile.release-wasm.strip=false && node scripts/copy-wasm.mjs",
+    "build:js": "node scripts/build.mjs",
+    "build": "npm run build:wasm && npm run build:js",
+    "test": "node --test test/*.test.mjs",
+    "test:upstream": "node scripts/upstream.mjs"
+  },
+  "dependencies": {
+    "@types/n3": "^1.26.0",
+    "readable-stream": "^4.0.0"
+  },
+  "devDependencies": {
+    "esbuild": "^0.28.2",
+    "n3": "2.13.12"
+  }
+}

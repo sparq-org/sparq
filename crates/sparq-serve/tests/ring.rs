@@ -93,6 +93,8 @@ fn retention_bound_drops_ring_references_but_not_reader_pins() {
         },
     );
 
+    assert_eq!(ring.retain_bound(), 3);
+
     // No readers: beyond current + K, forgotten generations are freed promptly.
     for i in 1..=10u64 {
         ring.publish(MockSnapshot::new(i, &live), std::iter::empty());
@@ -143,6 +145,10 @@ fn epoch_bumps_only_for_touched_pods() {
     assert_eq!(g1.epochs().epoch(&b), 1);
     assert_eq!(g1.epochs().epoch(&c), 0, "untouched pod stays at 0");
     assert_eq!(g1.epochs().len(), 2);
+    assert!(!g1.epochs().is_empty());
+    let mut listed: Vec<_> = g1.epochs().iter().collect();
+    listed.sort();
+    assert_eq!(listed, [(&a, 1), (&b, 1)]);
 
     let g2 = ring.publish(MockSnapshot::new(2, &live), pods(&["pod:b"]));
     assert_eq!(

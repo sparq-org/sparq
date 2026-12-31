@@ -14,7 +14,8 @@
 //! Encoding rules enforced on **both** encode and decode:
 //! * integers use the shortest form (`0..=23` inline, then `u8`/`u16`/`u32`/`u64`);
 //! * only definite lengths (indefinite `0x_f` is rejected);
-//! * map keys are strictly ascending by encoded key bytes, with no duplicates.
+//! * map keys are strictly ascending, shorter encodings first and then by their
+//!   bytes (RFC 8949 §4.2.3), with no duplicates.
 //!
 //! The reader additionally enforces caller-supplied [`Limits`] and rejects any
 //! trailing bytes at the top level.
@@ -459,8 +460,8 @@ fn int_key_len(arg: u64) -> usize {
     }
 }
 
-/// Helper for decoding an integer-keyed struct-map: enforces the RFC 8949 core
-/// deterministic key order over **all** keys (extension keys included), rejects
+/// Helper for decoding an integer-keyed struct-map: enforces the key order of
+/// RFC 8949 §4.2.3 over **all** keys (extension keys included), rejects
 /// duplicates, skips negative extension keys, and rejects unknown mandatory
 /// (positive) keys.
 ///
@@ -526,6 +527,95 @@ mod tests {
             assert_eq!(within(declared, 5usize, "x"), Err(Error::LimitExceeded("x")));
         }
         assert_eq!(within(1 << 32, u32::MAX, "x"), Err(Error::LimitExceeded("x")));
+    }
+
+    /// Shorter keys come first, and of the same length the positive ones.
+    #[test]
+    fn map_keys_ascend_by_length_then_sign_then_value() {
+        let head = |major, arg| {
+            let mut b = Vec::new();
+            push_head(&mut b, major, arg);
+            b
+        };
+        let of_one_length = [
+            (0, 23),
+            (24, u8::MAX.into()),
+            (1 << 8, u16::MAX.into()),
+            (1 << 16, u32::MAX.into()),
+            (1 << 32, u64::MAX),
+        ];
+        let keys: Vec<_> = of_one_length
+            .into_iter()
+            .flat_map(|(least, most)| {
+                [
+                    (MAJOR_UINT, least),
+                    (MAJOR_UINT, most),
+                    (MAJOR_NINT, least),
+                    (MAJOR_NINT, most),
+                ]
+            })
+            .map(|(major, arg)| head(major, arg))
+            .collect();
+        assert!(keys.is_sorted_by_key(|k| (k.len(), k.clone())));
+        for (i, first) in keys.iter().enumerate() {
+            for (j, second) in keys.iter().enumerate() {
+                let map = [&head(MAJOR_MAP, 2)[..], first, &[0], second, &[0]].concat();
+                let mut r = Reader::new(&map, Limits::default());
+                let skipped = r.skip_value();
+                assert_eq!(skipped.is_ok(), i < j, "{map:x?}");
+                let mut r = Reader::new(&map, Limits::default());
+                let read = read_struct_map(&mut r, |r, _| r.uint().map(|_| true));
+                assert_eq!(read, skipped);
+            }
+        }
+    }
+
+    /// The value itself has depth 0, and each array or map around it adds one.
+    #[test]
+    fn skipped_values_are_nested_only_so_deep() {
+        for around in [&[0x81][..], &[0xa1, 1]] {
+            for levels in 0..4 {
+                let value = [around.repeat(levels), vec![0]].concat();
+                for max_depth in 0..4 {
+                    let limits = Limits {
+                        max_depth,
+                        ..Limits::default()
+                    };
+                    let skipped = Reader::new(&value, limits).skip_value();
+                    assert_eq!(skipped.is_ok(), levels <= max_depth, "{value:x?}");
+                }
+            }
+        }
+    }
+
+    /// Of the last five bits of a head, 28 to 30 have no meaning and 31 is for an
+    /// indefinite length.
+    #[test]
+    fn unassigned_heads_are_refused() {
+        for major in [
+            MAJOR_UINT,
+            MAJOR_NINT,
+            MAJOR_BYTES,
+            MAJOR_TEXT,
+            MAJOR_ARRAY,
+            MAJOR_MAP,
+        ] {
+            for info in 28..=31 {
+                let refused = Reader::new(&[major << 5 | info, 0], Limits::default()).skip_value();
+                match info {
+                    31 => assert!(matches!(refused, Err(Error::NonCanonical(_)))),
+                    _ => assert!(matches!(refused, Err(Error::Malformed(_)))),
+                }
+            }
+        }
+    }
+
+    /// The headers can be followed by their items in the same expression.
+    #[test]
+    fn a_header_and_its_items_make_one_value() {
+        let mut w = Writer::new();
+        w.array_header(2).uint(1).map_header(1).uint(2).uint(3);
+        assert_eq!(w.into_bytes(), [0x82, 1, 0xa1, 2, 3]);
     }
 
     /// Every length-bearing read goes through that check.

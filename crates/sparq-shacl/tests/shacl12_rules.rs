@@ -120,6 +120,23 @@ fn rule_select_uses_shared_custom_bodies_and_named_sparql_results() {
 }
 
 #[test]
+fn a_query_that_binds_this_is_refused() {
+    let query = "SELECT ?x { VALUES ?this { <urn:ex:b> } BIND (1 AS ?x) }";
+    let object = format!(r#"sh:predicate ex:p ; sh:object [ sh:select "{query}" ]"#);
+    let shapes = graph(&format!(
+        "ex:S sh:targetNode ex:a ; sh:rule [ a sh:TripleRule ; {object} ] ."
+    ));
+    let error = rules12::apply_rules(&graph(""), &shapes, None).unwrap_err();
+    assert!(error.contains("VALUES"), "{error}");
+    // Without a shape, the rule has no focus node, so `?this` is a variable like any other.
+    let shapes = graph(&format!(
+        "ex:R a sh:TripleRule ; sh:subject ex:a ; {object} ."
+    ));
+    let out = rules12::apply_rules(&graph(""), &shapes, None).unwrap();
+    assert_eq!(out.triples.len(), 1);
+}
+
+#[test]
 fn omitted_triple_operands_default_to_focus_and_global_empty() {
     let out = run(
         "",
