@@ -37,12 +37,12 @@
       "unviable": 73
     },
     "sparq-fedplan": {
-      "caught": 415,
-      "caught_pct": 89.14,
-      "ceiling": 54,
-      "measured_surviving": 52,
-      "timeout": 12,
-      "unviable": 55
+      "caught": 483,
+      "caught_pct": 99.8,
+      "ceiling": 3,
+      "measured_surviving": 1,
+      "timeout": 5,
+      "unviable": 61
     },
     "sparq-geo": {
       "caught": 499,
@@ -53,12 +53,13 @@
       "unviable": 468
     },
     "sparq-hdt": {
-      "caught": 179,
-      "caught_pct": 82.27,
-      "ceiling": 41,
-      "measured_surviving": 39,
-      "timeout": 2,
-      "unviable": 10
+      "_note": "Measured with --features write,load-filter. Without them encode.rs, write.rs and the filtered loaders are not compiled. The 9 that are left change nothing that a test could see: |= against ^= on bits that never overlap (5), one thread or several for the four sections (1), and a loop condition that both of its halves reach at the same step (3).",
+      "caught": 209,
+      "caught_pct": 95.89,
+      "ceiling": 11,
+      "measured_surviving": 9,
+      "timeout": 1,
+      "unviable": 19
     },
     "sparq-introspect": {
       "caught": 179,
@@ -93,12 +94,13 @@
       "unviable": 46
     },
     "sparq-prov": {
-      "caught": 166,
-      "caught_pct": 76.02,
-      "ceiling": 55,
-      "measured_surviving": 53,
-      "timeout": 2,
-      "unviable": 25
+      "_note": "Measured with --features reason,why-not. Without them reason.rs and why_not.rs are not compiled, and every fault planted there goes unnoticed.",
+      "caught": 63,
+      "caught_pct": 100.0,
+      "ceiling": 2,
+      "measured_surviving": 0,
+      "timeout": 0,
+      "unviable": 36
     },
     "sparq-rsp": {
       "caught": 296,
@@ -135,13 +137,13 @@
       "unviable": 14
     },
     "sparq-substrate": {
-      "_note": "[SONNET-4.6] sq-qcnn.28: ceiling raised --allow-higher from 130 to 182 \u2014 measured_surviving grew 128 to 180 (52 new survivors) in run 28776460517 (2026-07-06). 535 mutants tested, 180 missed. New code added to sparq-substrate since last seeding lacks proportionate tests. Beaded for test-quality follow-up.",
-      "caught": 312,
-      "caught_pct": 64.77,
-      "ceiling": 182,
-      "measured_surviving": 180,
-      "timeout": 19,
-      "unviable": 24
+      "_note": "Measured with the features numeric, join, compare and rows, as in mutants.yml. The survivors were read one by one (#2625): none of them changes a result, so a further one is a gap in the tests.",
+      "caught": 415,
+      "caught_pct": 96.77,
+      "ceiling": 17,
+      "measured_surviving": 15,
+      "timeout": 35,
+      "unviable": 28
     },
     "sparq-text": {
       "caught": 171,

@@ -39,6 +39,10 @@ mod superseded;
 #[cfg(feature = "mmap")]
 mod named_append;
 #[cfg(feature = "mmap")]
+mod named_fold;
+#[cfg(all(test, feature = "mmap"))]
+mod named_fold_tests;
+#[cfg(feature = "mmap")]
 mod group;
 #[cfg(feature = "mmap")]
 mod store_role;
@@ -1684,7 +1688,7 @@ impl Graph {
     /// Builds a graph from an already-interned dictionary + triple set (e.g. after opt-in
     /// reasoning materialized additional triples). Public counterpart of the internal
     /// `build`. A memory-mapped dictionary brings its store's lock: the graph holds it as its
-    /// own, so a [`save`](Self::save) into that directory is refused with the reason (it would
+    /// own, so a `save` into that directory is refused with the reason (it would
     /// rewrite the files the dictionary maps) instead of waiting on a lock it already holds.
     pub fn from_parts(dict: Dict, triples: Vec<[Id; 3]>) -> Graph {
         #[cfg(feature = "mmap")]
@@ -5161,33 +5165,9 @@ impl Graph {
         // No-ops on a never-forked graph.
         for i in 0..self.named.len() {
             #[cfg(feature = "mmap")]
-            let compacted = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                self.named[i].1.compact()
-            })) {
-                Ok(compacted) => compacted,
-                Err(panic) => {
-                    if self.named[i].1.is_frozen() {
-                        self.detach("a named graph's directory swap panicked: drop this graph and re-open the directory");
-                    }
-                    std::panic::resume_unwind(panic);
-                }
-            };
+            self.compact_named_at(i)?;
             #[cfg(not(feature = "mmap"))]
-            let compacted = self.named[i].1.compact();
-            // A named graph whose swap froze it has lost its log: the root must not go on
-            // writing (a named-graph drop would re-save the frozen graph's view and lose its
-            // data), so it is frozen too.
-            #[cfg(feature = "mmap")]
-            if let Err(e) = &compacted {
-                if self.named[i].1.is_frozen() {
-                    self.detach(&format!(
-                        "the swap of a named graph ({}) failed: {e}; drop this graph and re-open \
-                         the directory",
-                        self.named[i].0
-                    ));
-                }
-            }
-            compacted?;
+            self.named[i].1.compact()?;
         }
         if self.dict.is_forked() {
             self.dict = self.dict.compacted();
@@ -5470,7 +5450,12 @@ impl Graph {
         };
         let role = staged.role;
         let tree = std::sync::Arc::clone(&self.tree);
-        tree.record_tree_replacement(&dir);
+        if role.is_root() || !self.named.is_empty() {
+            tree.record_tree_replacement(&dir);
+        } else {
+            // Nothing below it to forget, so no walk of what was replaced elsewhere.
+            tree.record_replacement(&dir);
+        }
         // Release every file this graph has in the directory; the placeholder keeps the lock.
         *self = Graph::frozen_placeholder(
             lock.clone(),
@@ -5633,7 +5618,7 @@ impl Graph {
 
     /// Whether a failed or panicking directory swap froze this graph (a compaction, vacuum or restore whose
     /// swap failed and could not be recovered at once; see
-    /// [`restore_in_place`](Self::restore_in_place)): it refuses every write, and what it reads
+    /// `restore_in_place`): it refuses every write, and what it reads
     /// is what the directory held when it froze (its logs applied in memory), or an empty
     /// placeholder when that could not be opened or a panic interrupted the swap. A caller serving it should report it as failed rather than go
     /// on serving it: drop it and re-open the directory. `false` for a graph opened read-only
@@ -5702,7 +5687,7 @@ impl Graph {
 
     /// (sq-ft7u) The directory this graph is durably backed by (its `--persist` dir),
     /// or `None` for an in-memory graph. To restore that directory while this graph is open
-    /// from it, use [`restore_in_place`](Self::restore_in_place), which swaps it under the lock
+    /// from it, use `restore_in_place`, which swaps it under the lock
     /// this graph holds and releases the graph's files itself. Always `None` without the
     /// `mmap` feature.
     pub fn persist_dir(&self) -> Option<std::path::PathBuf> {
@@ -6160,7 +6145,10 @@ fn fault_point(step: &str, path: &std::path::Path) -> std::io::Result<()> {
 #[cfg(all(feature = "mmap", not(windows)))]
 fn publish_rename(from: &std::path::Path, to: &std::path::Path) -> std::io::Result<()> {
     fault_point("rename", from)?;
-    std::fs::rename(from, to)
+    std::fs::rename(from, to)?;
+    #[cfg(test)]
+    crash::renamed(from, to);
+    Ok(())
 }
 
 /// See the other variant.
@@ -6201,6 +6189,8 @@ fn publish_rename(from: &std::path::Path, to: &std::path::Path) -> std::io::Resu
             )
         };
         if moved != 0 {
+            #[cfg(test)]
+            crash::renamed(from, to);
             return Ok(());
         }
         let e = std::io::Error::last_os_error();
@@ -7731,7 +7721,7 @@ where
         // From here to `finish`, every sync below `new_dir` is left to one barrier
         // (`staged_sync`), which knows only the files written as a `FreshFile`:
         // `write_new_base` may put no others there, save empty ones.
-        let sync = staged_sync::StagedSync::begin(&new_dir)?;
+        let sync = staged_sync::StagedSync::begin(&new_dir, role)?;
         write_marker(&new_dir, role, &id)?;
         write_new_base(&new_dir, role)?;
         verify_new_base(&new_dir, role)?;

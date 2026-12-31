@@ -58,10 +58,10 @@ def extract_frontmatter(text: str) -> tuple[str | None, str | None]:
     `---`. The opening `---` must be the very first line of the file.
     """
     lines = text.splitlines()
-    if not lines or lines[0].strip() != "---":
+    if not lines or lines[0].rstrip() != "---":
         return None, "no YAML frontmatter: file does not start with a '---' line"
     for i in range(1, len(lines)):
-        if lines[i].strip() == "---":
+        if lines[i].rstrip() == "---":
             return "\n".join(lines[1:i]), None
     return None, "unterminated frontmatter: no closing '---' line found"
 
@@ -150,7 +150,7 @@ def main() -> int:
         print(
             "check-skill-frontmatter: no SKILL.md / .claude/agents/*.md files found."
         )
-        return 0
+        return 1
 
     n_bad = 0
     n_warn = 0

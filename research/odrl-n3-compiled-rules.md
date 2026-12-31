@@ -6,9 +6,11 @@
 > actual code, states the feasibility envelope honestly, and decomposes the work into
 > measurement-gated child beads (`sq-zgbso.1`–`.6`).
 
-**Status:** DESIGN / measurement-first plan. **Epic:** `sq-zgbso` (issue #1582).
-**Gate:** everything past the first bead is blocked on the `sq-zgbso.1` spike verdict —
-no architectural commitment before the numbers exist.
+**Status:** built. The ODRL rules are `crates/sparq-solid/rules/odrl-*.n3`, behind the feature
+`odrl-bridge` that is off by default. The evaluator for compiled rules is
+`crates/sparq-reason/src/n3/compiled.rs`. `sparq-solid` compiles its rules once per process, not in
+a `build.rs` as §5 planned. RDFS as compiled rules is an example only (`rdfs_n3_spike.rs`).
+**Epic:** `sq-zgbso` (issue #1582).
 
 **The ask, condensed (issue #1582):** (1) move ODRL evaluation out of hand-written Rust
 into Notation3 inference rules, the way WAC and ACP evaluation are done; (2) HARD

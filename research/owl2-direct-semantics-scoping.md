@@ -7,10 +7,11 @@
 > record but are **dependency-gated behind wave order**; a steering issue lets the maintainer
 > amend or veto before wave 1 starts.
 
-**Status:** DESIGN — to be ratified. **Honest starting point:** GREENFIELD. No tableau, no
-OWL structural-axiom model, no profile-membership checker, and no OWL functional-syntax
-parser exists anywhere in the workspace (verified against the code, not taken on faith —
-see §1). Every Direct-Semantics conformance test is `OutOfScope` today.
+**Status:** built, and since then extended beyond this scope.
+[`crates/sparq-reason-dl`](../crates/sparq-reason-dl/README.md) has the ALCH checker of this record
+and, in `owl2dl`, a larger structural model with a hypertableau, profile checks and datatypes. The
+README says which constructs it covers. The conformance runner is `dl_suite.rs` in
+`sparq-conformance`. When this record was written, none of this existed; §1 describes that state.
 
 **Decision in one line:** do **not** attempt a SROIQ(D) tableau. Ship a **layered,
 fail-closed Direct-Semantics checker** in a new opt-in crate `sparq-reason-dl`: a structural
