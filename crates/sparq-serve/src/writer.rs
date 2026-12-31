@@ -931,3 +931,179 @@ fn fail_batch_after_seal_error<U>(batch: Vec<Msg<U>>, mut errs: Vec<Option<Strin
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    type Log = Vec<&'static str>;
+
+    /// Keeps a log of what it applied. `bad` fails after it changed the working copy, `once`
+    /// fails from the second time on, and `+a`, `-a` stand for data written to and deleted from
+    /// graph `a`.
+    #[derive(Default)]
+    struct Scripted {
+        /// The number of the fork that fails, counted from 1.
+        failing_fork: usize,
+        forks: usize,
+        once: usize,
+    }
+
+    impl ApplyUpdates for Scripted {
+        type Snapshot = Log;
+        type Working = Log;
+        type Update = &'static str;
+
+        fn fork(&mut self, base: &Log) -> Result<Log, String> {
+            self.forks += 1;
+            if self.forks == self.failing_fork {
+                return Err("out of space".to_string());
+            }
+            Ok(base.clone())
+        }
+
+        fn apply(&mut self, working: &mut Log, update: &&'static str) -> Result<(), String> {
+            working.push(update);
+            self.once += usize::from(*update == "once");
+            match *update {
+                "bad" => Err("syntax error".to_string()),
+                "once" if self.once > 1 => Err("gone".to_string()),
+                _ => Ok(()),
+            }
+        }
+
+        fn seal(&mut self, working: Log) -> Result<Log, String> {
+            Ok(working)
+        }
+
+        fn footprint(&self, update: &&'static str) -> Footprint {
+            let graph = |sign| {
+                update.strip_prefix(sign).map(|name| TargetGraph::Named(name.into())).into_iter().collect()
+            };
+            let (inserts, deletes): (FxHashSet<_>, FxHashSet<_>) = (graph('+'), graph('-'));
+            if inserts.is_empty() && deletes.is_empty() {
+                return Footprint::Barrier;
+            }
+            Footprint::Data { inserts, deletes }
+        }
+    }
+
+    type Answer = Result<u64, WriteError>;
+
+    /// Every update touches the pod that has its name.
+    fn messages(updates: &[&'static str]) -> (Vec<Msg<&'static str>>, Vec<Receiver<Answer>>) {
+        updates
+            .iter()
+            .map(|&update| {
+                let (ack, answer) = mpsc::sync_channel(1);
+                (Msg { update, touched: vec![PodId::from(update)], ack: Some(ack) }, answer)
+            })
+            .unzip()
+    }
+
+    fn commit_batch(applier: &mut Scripted, updates: &[&'static str]) -> (Arc<Generation<Log>>, Vec<Answer>) {
+        let ring = GenerationRing::new(vec!["base"]);
+        let (batch, answers) = messages(updates);
+        commit(&ring, applier, batch, &mut None::<fn(&Generation<Log>, &Generation<Log>)>);
+        (ring.current(), answers.iter().map(|a| a.recv().expect("an answer")).collect())
+    }
+
+    /// Without a working copy nothing can be applied, whether the first copy fails or the one
+    /// that replaces a spoilt copy.
+    #[test]
+    fn a_failed_fork_refuses_every_update_of_the_batch() {
+        for failing_fork in [1, 2] {
+            let mut applier = Scripted { failing_fork, ..Default::default() };
+            let (current, answers) = commit_batch(&mut applier, &["a", "bad", "b"]);
+            assert_eq!(current.number(), 0);
+            let refused = Err(WriteError::Rejected("snapshot fork failed: out of space".to_string()));
+            assert_eq!(answers, [refused.clone(), refused.clone(), refused]);
+        }
+    }
+
+    /// The working copy is built again without a failed update. An update that then fails too is
+    /// refused, and the others still land.
+    #[test]
+    fn an_update_that_fails_when_it_is_repeated_is_refused() {
+        let mut applier = Scripted::default();
+        let (current, answers) = commit_batch(&mut applier, &["a", "once", "b", "bad", "c"]);
+        assert_eq!(*current.snapshot(), ["base", "a", "b", "c"]);
+        assert_eq!(applier.forks, 3);
+        let Err(WriteError::Rejected(reason)) = &answers[1] else { panic!("{:?}", answers[1]) };
+        assert!(reason.contains("replay") && reason.ends_with(": gone"), "{reason}");
+        assert_eq!(answers[3], Err(WriteError::Rejected("syntax error".to_string())));
+        for (landed, pod) in [(0, "a"), (2, "b"), (4, "c")] {
+            assert_eq!(answers[landed], Ok(1));
+            assert_eq!(current.epochs().epoch(&PodId::from(pod)), 1);
+        }
+        for pod in ["once", "bad"] {
+            assert_eq!(current.epochs().epoch(&PodId::from(pod)), 0);
+        }
+    }
+
+    /// Runs the writer over a queue that is already full and closed, and returns the size of
+    /// each generation.
+    fn generation_sizes(updates: &[&'static str], config: WriterConfig) -> Vec<usize> {
+        let ring = Arc::new(GenerationRing::new(Log::new()));
+        let (tx, rx) = mpsc::channel();
+        for msg in messages(updates).0 {
+            assert!(tx.send(Cmd::Update(msg)).is_ok());
+        }
+        drop(tx);
+        let mut sizes = Vec::new();
+        let hook = |from: &Generation<Log>, to: &Generation<Log>| {
+            assert_eq!(to.number(), from.number() + 1);
+            sizes.push(to.snapshot().len() - from.snapshot().len());
+        };
+        run(ring.clone(), Scripted::default(), config, rx, Some(hook));
+        assert_eq!(*ring.current().snapshot(), updates);
+        sizes
+    }
+
+    /// A batch ends when it is full, when the queue is empty, or when the window is over. This
+    /// window never is, so the clock plays no part.
+    #[test]
+    fn a_batch_takes_what_is_queued_up_to_its_maximum() {
+        let updates = ["+a", "+b", "+c", "+d", "+e"];
+        for adaptive_commit in [false, true] {
+            for (max_batch, sizes) in
+                [(0, vec![1; 5]), (1, vec![1; 5]), (2, vec![2, 2, 1]), (5, vec![5]), (6, vec![5])]
+            {
+                let config = WriterConfig {
+                    window: Duration::from_secs(3600),
+                    max_batch,
+                    adaptive_commit,
+                    ..Default::default()
+                };
+                assert_eq!(generation_sizes(&updates, config), sizes, "{max_batch} {adaptive_commit}");
+            }
+        }
+    }
+
+    /// A group ends before an update that deletes from a graph the group writes to, or the
+    /// other way round. Any other kind of update stands alone.
+    #[test]
+    fn commuting_updates_stay_together() {
+        let cases: [(&[&'static str], &[&[&'static str]]); 7] = [
+            (&[], &[]),
+            (&["+a", "+a", "-b", "+c"], &[&["+a", "+a", "-b", "+c"]]),
+            (&["+a", "-a", "-a", "+b"], &[&["+a"], &["-a", "-a", "+b"]]),
+            (&["-a", "+a", "+a", "-b"], &[&["-a"], &["+a", "+a", "-b"]]),
+            (&["x", "x"], &[&["x"], &["x"]]),
+            (&["+a", "x", "-a", "+b"], &[&["+a"], &["x"], &["-a", "+b"]]),
+            (&["-a", "x", "+a", "-b"], &[&["-a"], &["x"], &["+a", "-b"]]),
+        ];
+        for (updates, expected) in cases {
+            let groups = split_commute_groups(&Scripted::default(), messages(updates).0);
+            let groups: Vec<Vec<_>> =
+                groups.iter().map(|group| group.iter().map(|msg| msg.update).collect()).collect();
+            assert_eq!(groups, expected, "{updates:?}");
+        }
+        let config = WriterConfig {
+            window: Duration::from_secs(3600),
+            granularity: CommitGranularity::CommuteGroup,
+            ..Default::default()
+        };
+        assert_eq!(generation_sizes(&["+a", "+b", "-a", "x"], config), [2, 1, 1]);
+    }
+}

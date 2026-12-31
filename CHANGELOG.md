@@ -218,6 +218,10 @@ Only container images were published. Use 0.2.1.
   `ServerConfig::max_stale_streams` permits (`--max-stale-streams`, `SPARQ_MAX_STALE_STREAMS`,
   default 4) or is truncated with reason `snapshot-pressure`. A client that keeps accepting
   bytes is not cut off by this, however slow.
+- **sparq-serve, sparq-server:** a commit with the change log on (feature `change-stream`), and an
+  incremental backup, no longer write both states of the dataset out as text to find what changed.
+  They compare the pending changes, or the triples as numbers after a compaction. In Rust,
+  `Graph::changes_since` of `sparq-core` gives the changes.
 
 - **sparq-cli, sparq-server:** default builds read RDF/XML files. The streaming and external
   loaders of `sparq-core` read it too, where they took such a file for N-Triples.
@@ -397,6 +401,15 @@ Only container images were published. Use 0.2.1.
   agree or a projected variable to equal a constant. Branch filters and VALUES see
   the restored bindings. SELECT counts each projected tuple once. Inverse and range
   rewrites preserve the RDF subject restriction on literals.
+- **sparq-serve, sparq-server:** the change log (feature `change-stream`) no longer loses the
+  records that follow a failed write, such as one on a full disk, after it was rebased. It also
+  opens again after a crash in the moment when a new segment file was created, and the name of a
+  new segment file now survives a power failure.
+
+- **sparq-serve:** `NatsSink` (feature `change-sink`) stops using a connection after an error.
+  Before, a late answer of the broker could confirm messages that it had never received, and a
+  message that was sent only in part could damage the next one.
+
 - **sparq-server, sparq-cli:** XML and TSV results keep the base direction of a literal
   (`its:dir` and `@en--rtl`). They dropped it.
 

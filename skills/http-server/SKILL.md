@@ -968,7 +968,8 @@ entry, never as an empty commit. The relay runs **off the writer thread** (a bro
 the relay, never commits), and feeding `delivered_through_seq()` into
 `RetentionPolicy::acked_through_seq` keeps retention from trimming past it (a trimmed watermark
 fails the pump closed). One in-tree sink ships — `NatsSink` (core NATS over plain TCP, std-only,
-**no TLS**). There is deliberately **no in-tree Kafka client**: Kafka (and TLS/SASL/retries) is
+**no TLS**). After an error it sends nothing more: connect again and replace it through
+`BrokerRelay::sink_mut`. There is deliberately **no in-tree Kafka client**: Kafka (and TLS/SASL/retries) is
 reached by implementing `ChangeSink` over the host's own client, so no broker client and no async
 runtime enter the library-first crate. Payloads are plaintext, unsigned JSON — same boundary as the
 backup family — so pointing a relay at a broker is a data-egress decision.
