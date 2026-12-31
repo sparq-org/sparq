@@ -5,7 +5,7 @@
  "message": "With the change log on, every commit wrote the dataset before and after it out as\nN-Quads and compared the two texts, and an incremental backup did the same. They now\ncompare the pending changes of the two states, or after a compaction their triples as\nnumbers. Graph::changes_since in sparq-core gives the changes.\n\nClaude-Session: https://claude.ai/code/session_016VTbNjpTEp5vdu5uJQgNWK\n",
  "thread": "cmsg_01SxfworQBfyevnJT75QXMSGCthMumYdoaqjAXxKFCvoeV",
  "joined": "2026-12-31T01:28:57.513734+00:00",
- "hold_from": "2026-12-31T01:28:57.513734+00:00",
+ "hold_from": "2026-12-31T02:21:06.222890+00:00",
  "reruns": 0,
  "built_with": "",
  "fixes_main": "",
