@@ -320,3 +320,154 @@ fn ambiguous_text_slop_over_two_matches_errors() {
     .unwrap_err();
     assert!(err.contains("ambiguous"), "error {err:?} should flag the ambiguity");
 }
+
+/// `EXISTS` holds a pattern inside an expression. A magic pattern left there matches no
+/// triple, so `EXISTS` would always be false and `NOT EXISTS` always true.
+#[test]
+fn exists_rewrites_its_pattern_wherever_an_expression_stands() {
+    let (g, idx) = setup();
+    let ask = |query: &str| -> Vec<String> {
+        let result = query_text(&g, &format!("{PREFIX} {query}"), &idx).unwrap();
+        let post = |row: &Vec<Option<Term>>| iri(&row[0]).replace("http://ex/", "");
+        result.rows.iter().map(post).collect()
+    };
+    let author = "?post <http://ex/author> ?who";
+    let fox = "EXISTS { ?post <http://ex/title> ?t . ?t text:matches \"fox\" }";
+    let yes = ["post1", "post2"];
+    let no = ["post3"];
+
+    for (filter, expected) in [
+        (fox.to_owned(), &yes[..]),
+        (format!("NOT {fox}"), &no),
+        (format!("!(NOT {fox})"), &yes),
+        (
+            format!("?who = <http://ex/bob> || NOT {fox}"),
+            &["post2", "post3"],
+        ),
+        (format!("NOT {fox} && isIRI(?who)"), &no),
+        (format!("{fox} = true"), &yes),
+        (format!("sameTerm({fox}, false)"), &no),
+        (format!("{fox} > false"), &yes),
+        (format!("{fox} >= true"), &yes),
+        (format!("{fox} < true"), &no),
+        (format!("{fox} <= false"), &no),
+        (format!("{fox} IN (1, true)"), &yes),
+        (format!("true IN (1, {fox})"), &yes),
+        (format!("IF({fox}, false, true)"), &no),
+        (format!("IF(isIRI(?who), {fox}, true)"), &yes),
+        (format!("IF(isBlank(?who), true, {fox})"), &yes),
+        (format!("COALESCE(?unbound, {fox})"), &yes),
+        (format!("STR({fox}) = \"true\""), &yes),
+        (
+            format!("<http://www.w3.org/2001/XMLSchema#integer>({fox}) + 1 = 2"),
+            &yes,
+        ),
+        (
+            format!("1 - <http://www.w3.org/2001/XMLSchema#integer>({fox}) = 0"),
+            &yes,
+        ),
+        (
+            format!("2 * <http://www.w3.org/2001/XMLSchema#integer>({fox}) = 2"),
+            &yes,
+        ),
+        (
+            format!("<http://www.w3.org/2001/XMLSchema#integer>({fox}) / 1 = 1"),
+            &yes,
+        ),
+        (
+            format!("-<http://www.w3.org/2001/XMLSchema#integer>({fox}) = -1"),
+            &yes,
+        ),
+        (
+            format!("+<http://www.w3.org/2001/XMLSchema#integer>({fox}) = 1"),
+            &yes,
+        ),
+        // The variable of the match can come from outside.
+        ("EXISTS { ?t text:matches \"fox\" }".to_owned(), &yes),
+        // One EXISTS inside another.
+        (
+            format!("NOT EXISTS {{ ?post <http://ex/title> ?any FILTER {fox} }}"),
+            &no,
+        ),
+    ] {
+        let query = format!(
+            "SELECT ?post WHERE {{ {author} . ?post <http://ex/title> ?t FILTER({filter}) }} \
+             ORDER BY ?post"
+        );
+        assert_eq!(ask(&query), expected, "{filter}");
+    }
+
+    let bind = format!("SELECT ?post WHERE {{ {author} BIND({fox} AS ?f) FILTER(!?f) }}");
+    assert_eq!(ask(&bind), no);
+    let order = format!("SELECT ?post WHERE {{ {author} }} ORDER BY {fox} ?post");
+    assert_eq!(ask(&order), ["post3", "post1", "post2"]);
+    let order = format!("SELECT ?post WHERE {{ {author} }} ORDER BY DESC({fox}) ?post");
+    assert_eq!(ask(&order), ["post1", "post2", "post3"]);
+    let having = format!(
+        "SELECT ?post WHERE {{ {author} }} GROUP BY ?post HAVING(MAX(STR({fox})) = \"false\")"
+    );
+    assert_eq!(ask(&having), no);
+    let optional = format!(
+        "SELECT ?post WHERE {{ {author} OPTIONAL {{ ?post <http://ex/title> ?title FILTER {fox} }} \
+         FILTER(!BOUND(?title)) }}"
+    );
+    assert_eq!(ask(&optional), no);
+}
+
+/// A path over a magic predicate would match no triple, so it is refused.
+#[test]
+fn a_property_path_can_not_follow_a_magic_predicate() {
+    let (g, idx) = setup();
+    let run = |path: &str| {
+        let query = format!("{PREFIX} SELECT ?t WHERE {{ ?t {path} ?o }}");
+        query_text(&g, &query, &idx)
+    };
+    for path in [
+        "text:matches*",
+        "text:matches+",
+        "text:matches?",
+        "(^text:matches)+",
+        "(<http://ex/title>|text:matches)",
+        "(text:matches|<http://ex/title>)",
+        "(<http://ex/title>/text:matches)*",
+        "(text:matches/<http://ex/title>)*",
+    ] {
+        let error = run(path).expect_err(path);
+        assert!(error.contains("text#matches"), "{path}: {error}");
+        assert!(error.contains("property path"), "{path}: {error}");
+    }
+    // One step backwards is only another way to write a triple pattern.
+    let query = |pattern: &str| format!("{PREFIX} SELECT ?t WHERE {{ {pattern} }}");
+    let found = |pattern: &str| query_text(&g, &query(pattern), &idx).unwrap().rows;
+    let direct = found("?t text:matches \"fox\"");
+    assert!(!direct.is_empty());
+    assert_eq!(found("\"fox\" ^text:matches ?t"), direct);
+    // Leaving out a predicate that no triple has changes nothing.
+    assert_eq!(run("!text:matches").unwrap().rows.len(), 6);
+    assert_eq!(
+        run("!(text:matches|<http://ex/title>)").unwrap().rows.len(),
+        3
+    );
+}
+
+/// A pattern that holds only magic triples becomes the table of its hits, with no empty
+/// pattern joined to it.
+#[test]
+fn a_purely_magic_pattern_becomes_the_table_of_its_hits() {
+    use spargebra::algebra::GraphPattern;
+    use spargebra::Query;
+
+    let (g, idx) = setup();
+    let query = format!("{PREFIX} SELECT ?t WHERE {{ ?t text:matches \"fox\" }}");
+    let prepared = prepare_text(&g, &query, &idx).unwrap();
+    let Query::Select { pattern, .. } = prepared.query() else {
+        panic!("a SELECT stays a SELECT");
+    };
+    let GraphPattern::Project { inner, .. } = pattern else {
+        panic!("{pattern:?}");
+    };
+    let GraphPattern::Values { bindings, .. } = &**inner else {
+        panic!("{inner:?}");
+    };
+    assert_eq!(bindings.len(), 2);
+}

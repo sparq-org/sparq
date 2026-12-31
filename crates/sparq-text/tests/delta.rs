@@ -5,7 +5,7 @@
 //! deleted terms, so rebuild and incremental agree EXACTLY (full-state
 //! `PartialEq`, not just query equivalence).
 
-use oxrdf::{Literal, NamedNode, Term};
+use oxrdf::{Literal, NamedNode, Term, Triple};
 use rand::rngs::StdRng;
 // sq-8xug: `random_range` moved from `Rng` to `RngExt` in rand 0.10.
 use rand::{RngExt, SeedableRng};
@@ -97,4 +97,30 @@ fn delta_ignores_non_text_inserts() {
     index.apply_delta(&graph, &batch, &[]);
     assert!(index.is_empty());
     assert_eq!(index, TextIndex::build(&graph));
+}
+
+/// A triple term brings the literal inside it into the dictionary, so a fresh build finds that
+/// literal. The delta must find it too, at any depth.
+#[test]
+fn literals_inside_triple_terms_are_indexed() {
+    let node = |name: &str| NamedNode::new_unchecked(format!("http://ex/{name}"));
+    let quoted = |object: Term| Term::from(Triple::new(node("a"), node("says"), object));
+    let row = |object: Term| [Term::from(node("r")), node("reifies").into(), object];
+    let text = |value: &str| Term::from(Literal::new_simple_literal(value));
+
+    let mut graph = Graph::load_str("", "ntriples").unwrap();
+    let mut index = TextIndex::build(&graph);
+    let batch = [
+        row(quoted(text("a quick fox"))),
+        row(quoted(quoted(text("a lazy dog")))),
+        row(quoted(node("fox").into())),
+        row(quoted(Literal::from(7).into())),
+    ];
+    graph.apply_delta(&batch, &[]).unwrap();
+    index.apply_delta(&graph, &batch, &[]);
+
+    assert_eq!(index, TextIndex::build(&graph));
+    for word in ["fox", "dog"] {
+        assert_eq!(index.search(word).len(), 1, "{word}");
+    }
 }
