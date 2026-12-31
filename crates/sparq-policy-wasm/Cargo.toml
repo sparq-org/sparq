@@ -1,6 +1,6 @@
-# The browser bundle for sparq-policy: the ODRL usage-control evaluator behind the site's
-# /capabilities policy playground. It is separate from the lean `sparq-wasm` bundle, which carries
-# no policy code, and loads only when a visitor opens that demo. Same shape as `sparq-text-wasm`.
+# The browser bundle for sparq-policy: the ODRL usage-control evaluator behind `openOdrlPolicy` of
+# the npm package, the site's /capabilities policy playground and the workbench. It is separate
+# from the lean `sparq-wasm` bundle, which carries no policy code, and loads on first use.
 [package]
 name = "sparq-policy-wasm"
 version.workspace = true

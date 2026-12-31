@@ -26,13 +26,15 @@
       "default": "./wasm-node/sparq_wasm.js"
     },
     "./wasm/*": "./wasm/*",
-    "./wasm-dl/*": "./wasm-dl/*"
+    "./wasm-dl/*": "./wasm-dl/*",
+    "./wasm-policy/*": "./wasm-policy/*"
   },
   "files": [
     "dist",
     "wasm",
     "wasm-node",
     "wasm-dl",
+    "wasm-policy",
     "README.md",
     "AGENTS.md",
     "skills"
@@ -51,8 +53,9 @@
     "build:wasm:lean": "wasm-pack build ../crates/sparq-wasm --target web --profile release-wasm --config profile.release-wasm.strip=false && npm run _copy:wasm",
     "_copy:wasm:node": "node scripts/copy-wasm-node.mjs",
     "build:wasm:node": "wasm-pack build ../crates/sparq-wasm --target nodejs --out-dir pkg-node --profile release-wasm --features shacl,jsonld,jsonld-contexts,serialize-rdf,scs,canon,explain-json,native-ttl,bytes-ingest,forms,regex,digest,volatile-builtins,compact,stream-ingest --config npm.toml && npm run _copy:wasm:node",
-    "_copy:wasm:dl": "node scripts/copy-wasm-dl.mjs",
+    "_copy:wasm:dl": "node scripts/copy-wasm-lazy.mjs dl",
     "build:wasm:dl": "wasm-pack build ../crates/sparq-dl-wasm --target web --profile release-wasm --config profile.release-wasm.strip=false && npm run _copy:wasm:dl",
+    "_copy:wasm:policy": "node scripts/copy-wasm-lazy.mjs policy",
     "build:reason-wasm": "wasm-pack build ../crates/sparq-reason-wasm --target web --profile release-wasm --features explain --config profile.release-wasm.strip=false",
     "build:rsp-wasm": "wasm-pack build ../crates/sparq-rsp-wasm --target web --profile release-wasm --config profile.release-wasm.strip=false",
     "build:fedplan-wasm": "wasm-pack build ../crates/sparq-fedplan-wasm --target web --profile release-wasm --config profile.release-wasm.strip=false",
@@ -62,9 +65,9 @@
     "build:vectors-wasm": "wasm-pack build ../crates/sparq-vectors-wasm --target web --profile release-wasm --config profile.release-wasm.strip=false",
     "build:text-wasm": "wasm-pack build ../crates/sparq-text-wasm --target web --profile release-wasm --config profile.release-wasm.strip=false",
     "build:forms-wasm": "wasm-pack build ../crates/sparq-forms-wasm --target web --profile release-wasm --config profile.release-wasm.strip=false",
-    "build:policy-wasm": "wasm-pack build ../crates/sparq-policy-wasm --target web --profile release-wasm --config profile.release-wasm.strip=false",
+    "build:policy-wasm": "wasm-pack build ../crates/sparq-policy-wasm --target web --profile release-wasm --config profile.release-wasm.strip=false && npm run _copy:wasm:policy",
     "build:ts": "tsc",
-    "build": "npm run build:wasm && npm run build:wasm:node && npm run build:wasm:dl && npm run build:ts",
+    "build": "npm run build:wasm && npm run build:wasm:node && npm run build:wasm:dl && npm run build:policy-wasm && npm run build:ts",
     "typecheck": "tsc --noEmit",
     "typecheck:conformance": "tsc --noEmit -p tsconfig.conformance.json",
     "pretest": "node guardrails/check-test-deps.mjs",

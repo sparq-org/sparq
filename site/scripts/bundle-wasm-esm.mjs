@@ -66,6 +66,12 @@ const externaliseGlue = {
       path: "./sparq_dl_wasm.js",
       external: true,
     }));
+    // Likewise the ODRL bundle (`openOdrlPolicy`), which the usage-control demo already has in
+    // its own directory.
+    b.onResolve({ filter: /(^|\/)sparq_policy_wasm\.js$/ }, () => ({
+      path: "./policy/sparq_policy_wasm.js",
+      external: true,
+    }));
   },
 };
 

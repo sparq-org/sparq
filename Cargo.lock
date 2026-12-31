@@ -7245,7 +7245,6 @@ dependencies = [
  "sparq-engine",
  "sparq-forms",
  "sparq-jsonld",
- "sparq-policy",
  "sparq-shacl",
  "sparq-shaclc",
  "wasm-bindgen",

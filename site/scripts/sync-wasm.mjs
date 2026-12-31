@@ -162,7 +162,8 @@ for (const { label, crate, dir, page, build } of demoBundles) {
 }
 
 // The ODRL evaluator behind the usage-control demo on /capabilities (crates/sparq-policy-wasm,
-// built by `js/`'s `build:policy-wasm`) → public/wasm/policy/. Optional like the two above: without
+// built by `js/`'s `build:policy-wasm`) → public/wasm/policy/, from where `openOdrlPolicy` of the
+// self-hosted ESM entry /wasm/sparq.js loads it too. Optional like the two above: without
 // it the demo shows its captured decisions.
 const policySrc = join(here, "..", "..", "crates", "sparq-policy-wasm", "pkg");
 const policyDest = join(dest, "policy");

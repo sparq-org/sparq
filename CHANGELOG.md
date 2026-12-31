@@ -45,6 +45,10 @@ is not on npm or PyPI. 0.2.1 is the first complete release with the changes list
 
 ### Added
 
+- **ODRL usage control in the npm package:** `openOdrlPolicy` of `@sparq-org/sparq` parses an
+  ODRL 2.2 policy and decides, explains and analyses requests with `sparq-policy`. The
+  evaluator is a separate bundle, `wasm-policy/`, loaded on first use. The experimental
+  `policy` feature of `sparq-wasm` (`policyEvaluate`, `policyConflicts`) is removed. (#1974)
 - **Which graphs a query reads.** `sparq_engine::with_read_trace` (feature `read-trace`)
   reports the graphs that queries read, across worker threads and under a `DatasetView`.
   `sparq-server --access-audit-graphs` (feature `access-audit`) writes them to the

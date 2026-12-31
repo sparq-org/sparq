@@ -54,6 +54,22 @@ export {
   type OwlDlRefusalKind,
   type OwlDlTriple,
 } from './owl-dl.js';
+// #1974 — ODRL usage control; its wasm bundle (wasm-policy/) loads lazily on the first call.
+export {
+  openOdrlPolicy,
+  type OdrlPolicy,
+  type OdrlRequest,
+  type OdrlDecision,
+  type OdrlAudit,
+  type OdrlRuleAudit,
+  type OdrlConstraintState,
+  type OdrlRule,
+  type OdrlConflict,
+  type OdrlConflicts,
+  type OdrlFormat,
+  type OdrlMembership,
+  type OdrlValue,
+} from './odrl-policy.js';
 export { decompress, decompressToString, sniffCodec, type CompressionCodec } from './decompress.js';
 export {
   SparqDictionaryClient,

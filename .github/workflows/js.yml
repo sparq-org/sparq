@@ -147,6 +147,9 @@ jobs:
           bundle: dl
       - uses: ./.github/actions/wasm-bundle
         with:
+          bundle: policy
+      - uses: ./.github/actions/wasm-bundle
+        with:
           bundle: eye
       - uses: ./.github/actions/wasm-bundle
         with:
@@ -245,7 +248,7 @@ jobs:
       # so the two byte counts are close but not identical) — printing both makes a
       # feature-set drift between them visible in the log.
       - name: Report wasm size
-        run: ls -l wasm/sparq_wasm_bg.wasm wasm-node/sparq_wasm_bg.wasm wasm-dl/sparq_dl_wasm_bg.wasm
+        run: ls -l wasm*/*_bg.wasm
 
   zk-result:
     name: successful-result Node package
