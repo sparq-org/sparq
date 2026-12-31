@@ -9,7 +9,7 @@
  "reruns": 2,
  "built_with": "",
  "fixes_main": "",
- "note": "main changed .github/workflows/docs-quality.yml since the green run, so ci-fast and docs-quality were started again.",
+ "note": "waits for #7993, which is before it: they conflict",
  "side_check_ok": "",
  "state": "waiting",
  "requested": [
