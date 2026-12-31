@@ -18,7 +18,7 @@ import {
   HelpCircle,
 } from "lucide-react";
 import { toast } from "sonner";
-import { onTablistKeyDown, rovingTabIndex } from "@sparq/client";
+import { onRadioGroupKeyDown, onTablistKeyDown, rovingTabIndex } from "@sparq/client";
 
 import { Button } from "@/components/ui/button";
 import { Badge } from "@/components/ui/badge";
@@ -224,6 +224,7 @@ export function InferencePlayground() {
             <div
               role="radiogroup"
               aria-label="Reasoning profile"
+              onKeyDown={onRadioGroupKeyDown}
               className="inline-flex rounded-lg border bg-muted/40 p-0.5"
             >
               {PROFILES.map((p) => (
@@ -232,6 +233,7 @@ export function InferencePlayground() {
                   type="button"
                   role="radio"
                   aria-checked={profile === p}
+                  tabIndex={rovingTabIndex(profile === p)}
                   onClick={() => setProfile(p)}
                   className={cn(
                     "rounded-md px-2.5 py-1 text-xs font-medium transition-colors outline-none focus-visible:ring-3 focus-visible:ring-ring/40",

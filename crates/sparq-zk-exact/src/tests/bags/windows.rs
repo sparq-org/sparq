@@ -348,6 +348,7 @@ fn prove_window(suffix: &str, other: &str, alternate: i64) {
         "algebra-bn254-v7",
         "algebra-bn254-v13",
         "algebra-bn254-v14",
+        "algebra-bn254-v15",
     ] {
         let legacy = current.replace(crate::PROFILE, old);
         assert_ne!(legacy, current);

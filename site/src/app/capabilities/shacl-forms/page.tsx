@@ -3,10 +3,15 @@ import type { Metadata } from "next";
 export const metadata: Metadata = {
   title: "SHACL-driven forms",
   description:
-    "See how sparq derives open, DASH-compatible forms from SHACL shapes — live validation, SPARQL UPDATE commits, and native GUI rendering are available today; the MCP agent surface and shape editor are planned.",
+    "See how sparq derives open, DASH-compatible forms from SHACL shapes — live validation, SPARQL UPDATE commits, native GUI rendering and opt-in MCP tools are available today. The shape editor is planned.",
 };
 
-const shape = `ex:PersonShape a sh:NodeShape ;
+const shape = `@prefix ex: <https://example.org/> .
+@prefix sh: <http://www.w3.org/ns/shacl#> .
+@prefix schema: <https://schema.org/> .
+@prefix xsd: <http://www.w3.org/2001/XMLSchema#> .
+
+ex:PersonShape a sh:NodeShape ;
   sh:targetClass schema:Person ;
   sh:property [
     sh:path schema:name ;
@@ -20,11 +25,6 @@ const shape = `ex:PersonShape a sh:NodeShape ;
     sh:order 2
   ] .`;
 
-// [claude] sq-lsp7k: updated statuses to reflect shipped capabilities:
-// - Live field validation landed in PR #2364 (sq-lsp7k.1.3)
-// - Form-diff to SPARQL UPDATE landed in PR #2022 (sparq_forms::to_sparql_update)
-// - Native GUI forms IPC bridge landed in PRs #2308/#2300 (sq-1cnox/sq-3eukz)
-// Still designed-only: F5 role/hidden/readOnly filtering, F6 MCP describe_form, Phase-2 shape editor.
 const architecture = [
   {
     label: "Headless core",
@@ -35,25 +35,23 @@ const architecture = [
   {
     label: "Native desktop renderer",
     status: "Available today",
-    detail: "The native GUI exposes a forms IPC bridge and derives forms from the active workspace without GUI code in the headless core.",
+    detail: "With the forms feature, the native GUI exposes an IPC bridge and derives forms from the active workspace without GUI code in the headless core.",
     active: true,
   },
   {
     label: "Edit + commit",
     status: "Available today",
-    detail: "Term-level edits produce a reviewable SPARQL 1.1 UPDATE (via sparq_forms::to_sparql_update); live per-field validation runs before commit.",
+    detail: "Review the SPARQL Update and live field validation results before committing your edits.",
     active: true,
   },
   {
     label: "Agent surface",
-    status: "Designed, not shipped",
-    detail: "MCP tools to expose the shape-aware description and guarded edit path (F6 describe_form) remain planned.",
-    active: false,
+    status: "Available with shacl",
+    detail: "Build sparq-mcp with --features stdio,shacl for describe_form. Pass --allow-update to also expose apply_form_edit.",
+    active: true,
   },
 ] as const;
 
-// [GPT-5.6] sq-aocxa — a static, dependency-free capability explainer. The artifact is
-// intentionally illustrative: only the headless derivation is labelled as implemented.
 export default function ShaclFormsPage() {
   return (
     <main className="mx-auto max-w-6xl space-y-16 py-8 sm:py-14">
@@ -67,8 +65,8 @@ export default function ShaclFormsPage() {
         <p className="text-pretty text-lg leading-8 text-muted-foreground">
           sparq turns SHACL shapes into an open form description instead of making people
           edit raw triples. The headless core, live validation, SPARQL UPDATE commit, and
-          native desktop renderer are available today; the MCP agent surface and the
-          meta-circular shape editor remain planned.
+          native desktop renderer are available today, along with opt-in MCP tools.
+          The meta-circular shape editor remains planned.
         </p>
         <div className="flex flex-wrap gap-2 text-sm" aria-label="Implementation status">
           <span className="rounded-full border border-primary/40 bg-primary/10 px-3 py-1 font-medium text-primary">
@@ -81,7 +79,7 @@ export default function ShaclFormsPage() {
             Native GUI forms bridge: available
           </span>
           <span className="rounded-full border px-3 py-1 text-muted-foreground">
-            MCP agent surface + shape editor: planned
+            MCP tools available · shape editor planned
           </span>
         </div>
       </header>
@@ -178,11 +176,10 @@ export default function ShaclFormsPage() {
             constraints, and editability. Web and desktop hosts can render that same result.
           </p>
           <p>
-            Live per-field validation, guarded SPARQL UPDATE commits (via{" "}
-            <code>sparq_forms::to_sparql_update</code>), and the native GUI forms bridge
-            are available today. What remains planned: role-based and hidden/readOnly field
-            filtering (F5), the MCP <code>describe_form</code> agent tool (F6), and the
-            Phase-2 meta-circular shape editor.
+            The core records <code>dash:hidden</code> and respects <code>dash:readOnly</code>
+            in edit mode. It passes the role through without filtering fields by role.
+            The GUI lets you block commits that add violations. The{" "}
+            <code>sparq_forms::to_sparql_update</code> helper generates update text.
           </p>
           <a
             href="https://datashapes.org/forms.html"

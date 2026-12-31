@@ -5,12 +5,11 @@
 > **jen3** (`java -jar jen3.jar -n3 <f> -conclusion`; a Java/Apache-Jena fork
 > with N3 support, GitHub release v0.0.1 — *not* an npm library). Absent tool ⇒
 > the column prints `absent` and the run stays green; EYE remains the pinned,
-> required reference. Before any competitor cell is timed, its closure count is
-> now cross-checked in-run against the deterministic expected sizes below
-> (sparq's own count is asserted too, mirroring `bench/deep-taxonomy`); jen3 is
+> required reference. EYE is timed only. The runner checks the closure counts
+> for sparq, cwm and jen3 against the expected sizes before timing. jen3 is
 > gated via its rule-free `-inferences` output (ground + derived = closure),
-> cwm via its rule-stripped `--data` closure. cwm defaults to the small cells
-> only (`CWM_HEAVY=1` opts into the rest) — it is the honest *slow* column.
+> cwm via its rule-stripped `--data` closure. cwm needs `CWM_HEAVY=1` for anc500
+> and grid30 and `CWM_DT100K=1` for dt100k.
 > No numbers in this file were re-measured; the tables below remain the 2026-06
 > EYE-only record. Method + caveats: `research/gap-n3-2026-07.md`.
 
@@ -21,8 +20,8 @@
 saved-state install per eyereasoner/eye `install.sh`), invoked
 `eye --quiet --nope <f> --pass > /dev/null` (same pipeline: parse → closure →
 serialize). Wall-clock seconds. Runner: `bench/inference/eye-comparison.sh`
-(NOTE: as written it runs EYE on dt100k once — that single run is hours; skip
-that cell unless you mean it).
+skips dt100k for EYE and jen3 unless `EYE_DT100K` and `JEN3_DT100K`, respectively,
+are nonempty.
 
 EYE could not come from Homebrew (no formula); installed from the official
 repo at commit `e909c5b22d4edf7b86d366b08274eea31a6f82e5` via the install.sh
@@ -47,17 +46,15 @@ min of 3. EYE: min of 3 on socrates/dt1k, single run on dt10k/anc500/grid30
 (minutes per run), dt100k not run (extrapolated ≈9 h at EYE's observed ≈N^1.95
 DT scaling even on an idle machine).
 
-The same-session head-to-head (sparq vs EYE wall-clock and the EYE/sparq ratio per
-workload) is produced by the runner `bench/inference/eye-comparison.sh`; run it for the
-numbers (the EYE column is a CITED third-party measurement of EYE v11.24.4). The
-load-bearing finding: sparq is orders of magnitude faster than EYE on the DeepTaxonomy
+`bench/inference/eye-comparison.sh` prints wall times. Divide the EYE time
+by the sparq time for each workload with both measurements. The historical
+finding was that sparq was orders of magnitude faster than EYE on the DeepTaxonomy
 chains (the gap widens with N — EYE scales ≈N^1.95, so dt100k was extrapolated, not run)
 and faster on the quadratic-closure anc500 / grid30 cases, while computing identical
 closures (cross-checked below).
 
-Closure-size cross-checks (engines agree, and identical to the
-pre-optimization sparq closures): dt1k 2,001; dt10k 20,001; dt100k 200,001;
-anc500 125,250 (= 501·500/2 pairs + originals); grid30 217,065.
+Only sparq ran at dt100k. The closure sizes were dt1k 2,001, dt10k 20,001, dt100k 200,001,
+anc500 125,250 (= 501·500/2 pairs including originals); grid30 217,065.
 
 ## What the fixpoint-opt thread changed (before/after, same session)
 

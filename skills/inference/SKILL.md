@@ -9,7 +9,7 @@ description: Use when you need RDFS, OWL 2 RL, or Notation3/EYE-rule entailment 
 
 ## Quickstart
 
-Add the dep (native targets only — see Gotchas):
+Add the dependency. For wasm, disable default features on both crates (see Gotchas).
 
 ```toml
 [dependencies]
@@ -36,20 +36,26 @@ let g = Graph::from_parts(dict, triples);
 # Ok::<(), String>(())
 ```
 
-CLI equivalent (materialize and optionally dump the closure as N-Triples):
+From the workspace root, materialize and optionally dump the closure as N-Triples.
+The examples below create or replace the named files.
 
 ```bash
+printf '%s\n' '@prefix : <urn:ex:> .' '@prefix rdfs: <http://www.w3.org/2000/01/rdf-schema#> .' \
+  '@prefix owl: <http://www.w3.org/2002/07/owl#> .' ':a a :A .' ':A rdfs:subClassOf :B .' \
+  ':B rdfs:subClassOf :D .' \
+  ':A rdfs:subClassOf [ owl:onProperty :p ; owl:someValuesFrom owl:Thing ] .' > ontology.ttl
 cargo run --release -p sparq-cli -- reason ontology.ttl turtle rdfs            # rdfs | owl | n3
 cargo run --release -p sparq-cli -- reason ontology.ttl turtle owl out.nt      # write full closure
-cargo run --release -p sparq-cli -- query data.ttl turtle 'SELECT ...' --reason rdfs  # reason then query
+cargo run --release -p sparq-cli -- query ontology.ttl turtle 'SELECT ?x { ?x a <urn:ex:D> }' --reason rdfs
 
 # OWL 2 EL classification — the class hierarchy RL cannot reach (opt-in `el` feature). Complete
 # for E1+E2 only: the CLI omits `cdomain`, so concrete-domain axioms land in `skipped_axioms`.
 cargo run --release -p sparq-cli --features el -- classify ontology.ttl turtle lattice.nt
-cargo run --release -p sparq-cli --features el -- query ontology.ttl turtle 'SELECT ...' --reason el
+cargo run --release -p sparq-cli --features el -- query ontology.ttl turtle --reason el \
+  'SELECT ?c { <urn:ex:A> <http://www.w3.org/2000/01/rdf-schema#subClassOf> ?c }'
 
 # OWL 2 QL uses the ontology and assertions in the same default graph.
-cargo run --release -p sparq-cli --features ql -- query data.ttl turtle --reason ql \
+cargo run --release -p sparq-cli --features ql -- query ontology.ttl turtle --reason ql \
   'PREFIX : <urn:ex:> SELECT ?x ?y { ?x :p ?z . ?y :p ?z }' --format tsv
 ```
 
@@ -96,6 +102,8 @@ pub fn reason_n3_proof(dict: &mut Dict, src: &str)
     -> Result<(Vec<[Id;3]>, Vec<ProofStep>), String>;          // EYE --proof analogue; each step also carries conclusion_key / premise_keys (N3 statement_keys, taken before list expansion + interning)
 pub fn reason_n3_proof_run(dict: &mut Dict, src: &str) -> Result<N3ProofRun, String>; // { closure, closure_keys (every fact, asserted too), steps } — for explain::n3_proof_tree
 pub fn reason_n3_terms(src: &str, base: Option<&str>) -> Result<N3Closure, String>; // term-level, no Dict
+#[cfg(feature = "n3-shuttle")] // a second parser, generated from grammar/n3.shuttle, to check n3::parser
+pub fn n3::generated::parse_with_base(src: &str, base: &str) -> Result<n3::parser::Parsed, String>; // no @keywords
 // N3Closure { facts, derived, n_rules, n_backward_rules, warnings: Vec<String> } — `warnings`
 // carries the stratification diagnostic of an opted-in negation cycle (see below).
 // Every N3 entry point STRATIFIES store-scoped negation automatically (GH #6201): a rule whose
@@ -577,15 +585,18 @@ change; its per-update set/index bookkeeping is O(affected visible input) — th
 incrementality win is delta-driven RULE-FIRING work (deterministic counters), not set
 ops. <!-- sq-citho / sq-a7bmo --> <!-- sq-4foq0 -->
 
-**CLI surface** (`sparq-cli --features datalog`; sq-p4zci). The rules live in a file,
+**CLI surface** (enable the `datalog` Cargo feature on `sparq-cli`). The rules live in a file,
 because unlike `rdfs`/`owl` a Datalog program is user-supplied, so the reasoning profile carries an
 argument — `datalog:<rules.dlog>`, split on the first `:`:
 
 ```bash
+printf '%s\n' '<http://ex/a> <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <http://ex/Node> .' > graph.nt
+printf '%s\n' '@prefix ex: <http://ex/> .' \
+  '[?x, a, ex:Leaf] :- [?x, a, ex:Node], NOT [?x, ex:edge, ?y] .' > rules.dlog
 # Materialize the closure to N-Triples...
-sparq-cli reason graph.nt ntriples datalog:rules.dlog closure.nt
+cargo run -p sparq-cli --features datalog -- reason graph.nt ntriples datalog:rules.dlog closure.nt
 # ...or reason-then-query in one shot; derived facts are ordinary triples, so this is plain BGP
-sparq-cli query graph.nt ntriples 'SELECT ?x WHERE { ?x a <http://ex/Leaf> }' \
+cargo run -p sparq-cli --features datalog -- query graph.nt ntriples 'SELECT ?x WHERE { ?x a <http://ex/Leaf> }' \
   --reason datalog:rules.dlog
 ```
 
@@ -732,6 +743,7 @@ let rows = sparq_engine::query_prepared(&graph, &prepared)?;
   outside the answer tuple. Reduction can equate projected columns or bind them to
   constants. BIND restores each column before its branch's VALUES and FILTER. Original
   subjects cannot become literals. SELECT deduplicates after projection.
+  With no visible variables, a matching `SELECT *` returns one empty row.
 - **Size limit.** Each rewriting allows `MAX_REWRITING_CQS` (100,000 distinct CQs)
   across all branches before minimisation or pruning. Branches with identical filters
   and VALUES share saturation. An overflow returns `CqError::TooLarge` without answers.
@@ -752,7 +764,8 @@ let rows = sparq_engine::query_prepared(&graph, &prepared)?;
   `pruned_inclusion`, `pruned_disjoint` and `skipped_axioms`.
 - **Extraction.** Ignore domain and range declarations on an `owl:AnnotationProperty`
   and subproperty axioms with one on either side, unless the property also has an
-  object or datatype property declaration. If a declared object or datatype property
+  object or datatype property declaration. Built-in annotations such as `rdfs:label`
+  need no declaration. If a declared object or datatype property
   is a subproperty of an annotation-only property, the ignored axiom counts once
   toward `skipped_axioms`. Multiple distinct `owl:onProperty` values
   or fillers of the same kind make each axiom using the restriction a counted skip.
@@ -761,7 +774,9 @@ let rows = sparq_engine::query_prepared(&graph, &prepared)?;
   such as `owl:FunctionalProperty`. The checker also requires no unchecked literals or
   uncaptured negative axioms. `consistency_relevant == neg_incl.len() + consistency_uncaptured`.
   The captured negatives include class and property disjointness, subclass-of-complement
-  and the emptiness of `owl:Nothing` and bottom properties. A named subject of
+  and the emptiness of `owl:Nothing` and bottom properties. The checker recognises
+  explicit `owl:Thing` and `owl:Nothing` assertions. Duplicate complement triples
+  on a blank node describe the same complement. A named subject of
   `owl:complementOf` states a stronger equivalence and remains uncaptured. The checker
   shares hash indexes across violation queries. Each has its own CQ limit. If one
   exceeds it, expect `Unknown(QlConsistencyGap::RewritingTooLarge)` unless another
@@ -936,7 +951,7 @@ the whole graph, never a partial extraction):
 |---|---|---|
 | Named classes; ⊤/⊥; ⊓/⊔/¬; ∃R.C/∀R.C over a named property; GCIs; SubProperty; domain/range; ground ABox (`ClassAssertion`, `ObjectPropertyAssertion`) | Accepted | — |
 | Cardinality (min/max/exact/qualified) | Refused | `OutOfFragment` |
-| Nominals (`owl:oneOf`, `owl:hasValue`, `owl:hasSelf`); inverse properties (`owl:inverseOf`); property characteristics (Transitive/Functional/IFP/Sym/Asym/Refl/Irr) | Refused | `OutOfFragment` |
+| Nominals (`owl:oneOf`, `owl:hasValue`, `owl:hasSelf`); inverse properties (`owl:inverseOf`); property characteristics (Functional/IFP/Sym/Asym/Refl/Irr, Transitive without `dl_transitive`) | Refused | `OutOfFragment` |
 | `owl:sameAs` / `owl:differentFrom`; property chains; keys; `owl:disjointUnionOf` | Refused | `OutOfFragment` |
 | Datatypes / data properties / data-range restrictions; a bare datatype-map IRI (`xsd:*`, `rdfs:Literal`, `owl:real`/`rational`) in ANY class position incl. an `rdfs:range`/`rdfs:domain` object (sq-pbz04.4.9) | Refused | `DataConstruct` |
 | Malformed RDF list (unterminated, cyclic, branching, empty, orphan cell, `rdf:nil` as list cell) | Refused | `MalformedList` |
@@ -1183,12 +1198,13 @@ for t in &closure { println!("{} {} {} .", dict.term(t[0]), dict.term(t[1]), dic
 **3. Incremental RDFS maintenance** (data updates cost time ∝ the change, not a full re-materialize):
 
 ```rust
+use sparq_core::dict::Id;
 use sparq_reason::MaterializedGraph;
 let mut g = MaterializedGraph::new(&mut dict, &base_triples);
 g.insert(&[[alice, ty, person]]);   // closure updated incrementally (one sweep over the delta)
 g.delete(&[[alice, ty, person]]);   // exact-count retraction; a still-derivable fact survives
 assert!(g.contains(&[alice, ty, agent]));   // entailed via subClassOf
-let materialized: Vec<[u64; 3]> = g.closure();   // feed back into Graph::from_parts to query
+let materialized: Vec<[Id; 3]> = g.closure();   // feed back into Graph::from_parts to query
 ```
 
 > Note: an `insert`/`delete` touching a **TBox** triple (`subClassOf`/`subPropertyOf`/`domain`/`range`, and the OWL schema predicates) triggers a full rematerialize — watch `g.full_rebuilds()`. Keep ABox edits and schema edits separate when you care about incremental cost.
@@ -1235,7 +1251,8 @@ let closure = reason_n3_terms_with_resolver(src, Some("http://ex/"), Some(&resol
 
 **Same-box materialization comparison (sparq vs Jena / VLog / Nemo).** To compare
 sparq's closure materialization against other reasoners on the LUBM `(ABox+TBox)`
-corpus, run `scripts/bench/materialize-same-box.sh` (`ONLY=sparq LUBM_UNIVS=1 …`
+corpus, install a JDK, Perl and `rapper` (raptor2-utils). The first run downloads the generator.
+Run `scripts/bench/materialize-same-box.sh` (`ONLY=sparq LUBM_UNIVS=1 scripts/bench/materialize-same-box.sh`
 for the fast self-check; supply `VLOG=`/`NEMO=` binary paths for those columns).
 The oracle is the **closure size** (pinned at `univ=1`: `owl=150589`,
 `rdfs=126732`). The VLog and Nemo columns run **validated Datalog encodings**

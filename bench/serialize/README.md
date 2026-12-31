@@ -10,7 +10,7 @@ against **serd** (`serdi`), **Redland Raptor** (`rapper`), **Apache Jena**
 [`research/gap-serialize-2026-07.md`](../../research/gap-serialize-2026-07.md).
 
 No standard serialization suite exists, so the honest form is corpus-based
-throughput with a **round-trip gate**: every emitted document must re-parse to
+throughput with a **round-trip gate**: the document checked for each writer must re-parse to
 exactly the store it came from (triple count + exact canonical N-Quads line
 match) **before** its timing row is trusted. The generated corpus is
 blank-node-free by construction so the gate is an exact set comparison, not
@@ -48,7 +48,8 @@ Peers are gather-time only — never committed dependencies. `serdi` / `rapper` 
 A competitor whose output fails the gate gets a recorded `red(rc=4)` outcome
 and NO timing row (e.g. rapper's Turtle writer rewrites `xsd:double` literals
 into bare decimal syntax, which re-parses as `xsd:decimal`). Only a *sparq*
-gate failure reds the panel.
+round-trip failure makes the panel fail. The pipeline checks one output before timing.
+A failed timed rerun aborts the script for any engine.
 
 The comparison panel leaves JSON-LD to `jsonld-bench`. The cross-commit
 series below includes both JSON-LD and RDF/XML.

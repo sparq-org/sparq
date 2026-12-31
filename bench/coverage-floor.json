@@ -18,6 +18,10 @@
     "sparq-arrow": {
       "floor": 84
     },
+    "sparq-attest": {
+      "floor": 0,
+      "seed_pending": true
+    },
     "sparq-canon": {
       "floor": 93,
       "note": "[OPUS-4.8] sq-qcnn.14: RDFC-1.0 / RDF Dataset Canonicalization crate. Measured with DEFAULT features (lib.rs public API surface: parse_nquads, issue_quads_with, canonicalize_quads_with, issue_triples, graph_triples, canonicalize_graph_content + helpers). sq-qcnn.14 added DIRECT, EXACT-VALUE unit tests over all previously-uncovered public functions and integration tests in tests/rdf12_triple_term_canon.rs covering the rdf12-triple-terms profile (canonicalize_graph_content_rdf12, canonicalize_graph_content_rdf12_with::<Sha384>, empty graph). Lifted measured line% 79.04 -> 95.03; floor = floor(measured) - 2 margin = 93. Conservative work-box seed; CI's --check-robust is the ratchet of record. The rdf12.rs module is gated behind the `rdf12-triple-terms` cargo feature and is measured separately under the nightly mutation lane (see bench/mutants-baseline.json sparq-canon entry)."
@@ -181,6 +185,10 @@
       "floor": 90,
       "note": "[OPUS-4.8] sq-qcnn.26: mutation-directed DIRECT unit tests on the Shamir share/reconstruct algebra (enumerated via cargo mutants -p sparq-mpc -f shamir.rs -f robust.rs). Added value-asserting tests for the robust Berlekamp-Welch helpers (eval_poly / trim_trailing_zeros / poly_mul_linear / poly_divmod / lagrange_at_zero(_poly) / solve_linear_system / for_each_combination / check_distinct_points / disagreeing_points / berlekamp_welch) and for the degree-reduce fail-closed precondition (deficient n<2t+1 via with_unchecked_threshold), the degree-2t equality-open per-operator security boundary and the malicious_security no-redundancy (n<=t+1) arm, dealer accessors, ShamirDealer/MacSession Debug redaction, and extract_single_integer shape guards — killing surviving comparison-flip / numeric-arithmetic / &&-||-guard-flip / default-body mutants the end-to-end round-trips missed. Measured line% 94.42 (default features, cargo llvm-cov -p sparq-mpc); floor 88->90 per the bead (conservative, >2 margin). Provably-equivalent survivors LEFT (no test can distinguish; documented, not gamed): (1) reconstruct_robust_attributed 'n==degree+1' -> 'n==degree' is unreachable given the earlier n>=degree+1 guard, and the BW e=0 path returns the identical secret/cheaters; (2) any arithmetic mutation of the e_max bound (n-degree-1)/2 that enlarges the correction budget (the -degree, -1 and /2 variants) is masked because berlekamp_welch returns None for every e where n<degree+2e+1, so the enlarged budget is never usable; (3) the berlekamp_welch rem-exactness check == flip is masked by the authoritative downstream disagreeing_points all-points re-verification (and vacuous on the empty-rem exact-division path); (4) the best_effort_suspects '<'->'<=' tie-break only reorders equally-good reference subsets on the best-effort (documented non-sound) abort-path attribution, and in the one guaranteed regime (the first abort band, which IS tested) all minimum-disagreement subsets are all-honest and yield the identical cheater set; (5) the MacSession Drop alpha-zeroize is memory hygiene with no observable in safe Rust. Semi-honest scope only; NO MPC security/soundness claim (sq-qhy4 gates that)."
     },
+    "sparq-mpc-wasm": {
+      "floor": 0,
+      "seed_pending": true
+    },
     "sparq-n3-patch": {
       "floor": 0,
       "seed_pending": true
@@ -311,14 +319,15 @@
       "floor": 89
     },
     "sparq-zk": {
-      "floor": 90,
-      "note": "[OPUS-4.8] sq-qcnn.25: raised 88 -> 90 (encoding/commitment DETERMINISM; measured with DEFAULT features, matching the ratchet's `cargo llvm-cov -p sparq-zk`). Enumerated FIRST with `cargo mutants -p sparq-zk` scoped to encode/field/commit/poseidon2/canon (113 mutants: 100 caught, 9 unviable, 4 survivors) + scripts/coverage.sh. Added DIRECT value-asserting tests: encode_term exact-composition pins (IRI type-code + h_s layering, literal canonical-N-Triples token, salted two-layer bnode), encode_triple = h_3(s,p,o) with position-sensitivity, RDF-1.2 triple-term fail-closed (None), salt_from_bytes = field_from_hash_bytes; commit leaf_index_map direct map (kills `leaf_index_map -> HashMap::new()`), CommitError Display/From exact strings (kills `fmt -> Ok(Default::default())`), commit_graph_content == commit_triples equivalence, C(G) == Poseidon2 sponge over encode_triple leaves with byte-level determinism; poseidon2 empty-input final-permutation branch. Lifted commit.rs 85.81% -> 99.52%, encode.rs -> 100%; measured crate line% 93.94 (floor(measured) - 2 = 91; floor set to the bead target 90 for a conservative work-box margin, CI --check-robust is the ratchet of record). Two survivors are PROVABLY EQUIVALENT under the DEFAULT feature build and left documented rather than contorted: `CommitmentMethod::is_production_selectable -> true` (the only variant returning false, `ValueOnlyV1`, is behind the OFF-by-default `commitment-value-only` feature) and `delete match arm ZK_SCHEME_POSEIDON2_VALUEHOOK_V1 in from_scheme_iri` (that arm is `#[cfg(feature = \"commitment-value-only\")]`, compiled out by default) — both observable only with `commitment-value-only` ON, which this ratchet does not measure. Tests only, NO crypto-logic change, NO soundness/privacy claim (sq-qhy4)."
+      "floor": 94,
+      "note": "Measured with the features that scripts/coverage.sh names (#3975): the dual-leaf encoding, the value-only commitment, the W3C bridge and the annotations of the methods."
     },
     "sparq-zk-acir": {
       "floor": 88
     },
     "sparq-zk-compose": {
-      "floor": 85
+      "floor": 90,
+      "note": "Measured with the dual-leaf circuits and the extended query fragment (#3975). The tests that need nargo and bb skip here. zk-toolchain.yml runs them."
     },
     "sparq-zk-exact": {
       "floor": 0,

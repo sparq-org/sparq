@@ -239,6 +239,7 @@ PER_COMMIT_CRATES=(
   # is feature-gated have a case arm in measure().
   sparq-acbench
   sparq-arrow
+  sparq-attest
   sparq-conformance-floors
   sparq-control-name
   sparq-crdt
@@ -269,6 +270,7 @@ PER_COMMIT_CRATES=(
   sparq-mcp
   sparq-merkle-suite
   sparq-metamorph
+  sparq-mpc-wasm
   sparq-n3-patch
   sparq-prov-wasm
   sparq-query-protocol
@@ -354,6 +356,7 @@ SHARD_GROUPS=(
     sparq-jsonld-registry
     sparq-metamorph
     sparq-mpc
+    sparq-mpc-wasm
     sparq-n3-patch
     sparq-nlq
     sparq-policy
@@ -395,6 +398,7 @@ SHARD_GROUPS=(
     sparq-algos
     sparq-canon
     sparq-control-name
+    sparq-attest
     sparq-crdt
     sparq-e2ee-ng
     sparq-e2ee-ng-broker
@@ -901,6 +905,15 @@ measure() {
     sparq-wrapper)
       cargo_args+=(--features proposed-async-events,proposed-async-node,proposed-codecs,proposed-distinct,proposed-graph-scope-events,proposed-json,proposed-typed-focus)
       features+=("proposed-async-events" "proposed-async-node" "proposed-codecs" "proposed-distinct" "proposed-graph-scope-events" "proposed-json" "proposed-typed-focus") ;;
+    # #3975: the second encoding and its circuits, the longer queries and the W3C bridge are
+    # off by default. `successful-results` of sparq-zk-compose isn't measured: most of its
+    # tests need nargo and bb, which this job doesn't have.
+    sparq-zk)
+      cargo_args+=(--features dual-leaf,commitment-value-only,vc-bridge,secprop-annotations)
+      features+=("dual-leaf" "commitment-value-only" "vc-bridge" "secprop-annotations") ;;
+    sparq-zk-compose)
+      cargo_args+=(--features dual-leaf,extended-fragment)
+      features+=("dual-leaf" "extended-fragment") ;;
     sparq-zk-query)
       cargo_args+=(--features ordered-json,provekit)
       features+=("ordered-json" "provekit") ;;

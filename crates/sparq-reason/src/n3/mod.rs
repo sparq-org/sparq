@@ -106,6 +106,8 @@ pub mod compiled;
 #[cfg(any(feature = "compiled-rules", feature = "datalog", feature = "rif-core"))]
 pub(crate) mod kernel;
 mod join_order;
+#[cfg(feature = "n3-shuttle")]
+pub mod generated;
 mod model;
 pub mod parser;
 // [OPUS-5] sq-xqchl.2 (GH #3143) — the crate's single N3 writer (terms, statements, and

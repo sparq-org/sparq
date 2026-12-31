@@ -1,0 +1,28 @@
+{
+  "id": "requests/local-requests",
+  "requirements": ["BR-1"],
+  "why": "These requests have the words service or load in a name, a text or a comment. None asks another endpoint, so a client evaluates them. Refusing them would mean that it searches the text of a request instead of reading its structure.",
+  "cases": [
+    {"query": "SELECT ?SERVICE WHERE { ?SERVICE ?LOAD ?o }", "expect": "evaluated"},
+    {
+      "query": "SELECT * WHERE { ?s ?p 'SERVICE <https://other.example/sparql> { ?s ?p ?o }' }",
+      "expect": "evaluated"
+    },
+    {
+      "query": "SELECT * WHERE { ?s ?p ?o } # SERVICE <https://other.example/sparql> { ?s ?p ?o }",
+      "expect": "evaluated"
+    },
+    {
+      "query": "PREFIX service: <https://a.example/service/> SELECT * WHERE { ?s service:load ?o }",
+      "expect": "evaluated"
+    },
+    {
+      "update": "INSERT DATA { <https://a.example/SERVICE> <https://a.example/LOAD> 'LOAD <https://other.example/data>' }",
+      "expect": "evaluated"
+    },
+    {
+      "update": "PREFIX load: <https://a.example/> DELETE { ?s load:service ?o } INSERT { ?s load:load ?o } WHERE { ?s load:service ?o }",
+      "expect": "evaluated"
+    }
+  ]
+}

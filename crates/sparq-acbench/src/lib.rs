@@ -44,6 +44,10 @@ pub mod consortium;
 pub mod workload;
 pub mod oracle;
 
+use std::collections::{BTreeMap, BTreeSet};
+
+pub use oracle::{BENCH_EVAL_INSTANT, BENCH_GRANTED_PURPOSE};
+
 // ── GenParams ───────────────────────────────────────────────────────────────────────
 
 /// The single parameter vector shared by all four use-case generators.
@@ -225,7 +229,7 @@ pub enum Audience {
     Owner,
     /// A specific named agent IRI.
     Agent(String),
-    /// A named group (resolved via group-closure at oracle evaluation time).
+    /// A named group. Who is in it stands in the [`GroupMemberships`].
     Group(String),
     /// Any unauthenticated or authenticated agent (public).
     Public,
@@ -238,7 +242,7 @@ pub enum Audience {
         /// The client application IRI (ACP `acp:client`; WAC approximation via `acl:origin`).
         client: String,
     },
-    /// All agents EXCEPT a named set. ODRL / ACP native; WAC inexpressible if unbounded.
+    /// All agents EXCEPT a named set. ODRL / ACP native; WAC inexpressible.
     AllExcept(Vec<String>),
 }
 
@@ -313,14 +317,14 @@ pub enum Effect {
 pub enum Expressibility {
     /// The intent is natively expressible in the model.
     Native,
-    /// Expressible only via an expansion (e.g. WAC all-except → enumerated allows).
+    /// Expressible only via an expansion (e.g. an ACP group → one matcher value per member).
     /// The `usize` is the blowup factor (number of generated rules vs 1).
     Expansion(usize),
     /// The model can only approximate the intent (e.g. WAC `acl:origin` for ACP
     /// `acp:client`).
     Approximation,
-    /// The intent is structurally inexpressible in the model (e.g. WAC all-except
-    /// with unbounded exclusion set, or any `Condition ≠ None` in WAC/ACP).
+    /// The intent is structurally inexpressible in the model (e.g. all-except or a deny
+    /// in WAC, or any `Condition ≠ None` in WAC/ACP).
     Unsupported,
 }
 
@@ -430,9 +434,8 @@ pub struct CompiledPolicy {
 ///   the intent names. Emitting both is the standard Solid container-authorization pattern and
 ///   is what makes `Scope::Subtree` mean "this container **and** everything under it" under
 ///   the nearest-ACL-document-wins resolution the WAC oracle implements (bead `sq-o4orz`).
-/// - `Audience::AllExcept(excl)` → enumerated `acl:agent` for all agents not in `excl`.
-///   If `excl` is unbounded (empty = placeholder), returns [`Expressibility::Unsupported`]
-///   and no triples.
+/// - `Audience::AllExcept` → [`Expressibility::Unsupported`] and no triples. WAC can only
+///   name the agents that it allows, and an [`IntentRow`] doesn't say who all the others are.
 /// - `Condition ≠ None` → [`Expressibility::Unsupported`] (WAC has no usage conditions).
 /// - `Effect::Deny` → [`Expressibility::Unsupported`] (WAC has no deny).
 /// - `Audience::ClientRestricted` → approximated via `acl:origin` → [`Expressibility::Approximation`].
@@ -453,7 +456,8 @@ pub fn compile_wac(row: &IntentRow) -> CompiledPolicy {
             expressibility: Expressibility::Unsupported,
         };
     }
-    if row.effect == Effect::Deny {
+    // So is an exclusion: WAC can only name agents to allow, and nobody here knows them all.
+    if row.effect == Effect::Deny || matches!(row.audience, Audience::AllExcept(_)) {
         return CompiledPolicy {
             model: AcModel::Wac,
             nquads: vec![],
@@ -461,8 +465,9 @@ pub fn compile_wac(row: &IntentRow) -> CompiledPolicy {
         };
     }
 
-    // Named inside the ACL document, which may describe only its own nodes.
-    let auth_id = format!("<{}.acl#wac-auth>", row.resource_uri);
+    // Named inside the ACL document, which may describe only its own nodes, and for this
+    // row alone: agents and modes of two rows on one node would all belong together.
+    let auth_id = format!("<{}.acl#wac-{}>", row.resource_uri, row_key(row));
     let resource = format!("<{}>", row.resource_uri);
     let mut triples: Vec<String> = Vec::new();
     let mut expressibility = Expressibility::Native;
@@ -547,25 +552,7 @@ pub fn compile_wac(row: &IntentRow) -> CompiledPolicy {
             ));
             expressibility = Expressibility::Approximation;
         }
-        Audience::AllExcept(excl) => {
-            if excl.is_empty() {
-                // Unbounded exclusion set → inexpressible.
-                return CompiledPolicy {
-                    model: AcModel::Wac,
-                    nquads: vec![],
-                    expressibility: Expressibility::Unsupported,
-                };
-            }
-            // Bounded: enumerate allows (blowup = excl.len() + 1 rules conceptually,
-            // but WAC has no deny so we emit a placeholder allow for "others not listed").
-            // The oracle evaluates compiled semantics exactly for this model.
-            for agent in excl {
-                triples.push(format!(
-                    "{auth_id} <http://www.w3.org/ns/auth/acl#agent> <{agent}> ."
-                ));
-            }
-            expressibility = Expressibility::Expansion(excl.len());
-        }
+        Audience::AllExcept(_) => unreachable!("returned above as inexpressible"),
     }
 
     CompiledPolicy { model: AcModel::Wac, nquads: triples, expressibility }
@@ -581,7 +568,7 @@ pub fn compile_wac(row: &IntentRow) -> CompiledPolicy {
 /// must follow the chain the engine's N3 rules (`rules/acp-a.n3`) consume:
 ///
 /// ```text
-/// <resource.acr> acp:accessControl  <resource.acr#c>        # or memberAccessControl
+/// <resource.acr> acp:accessControl  <resource.acr#c>        # and memberAccessControl
 /// <resource.acr#c> acp:apply        <resource.acr#acp-policy>
 /// <resource.acr#acp-policy> acp:allow   acl:Read                 # note: acl:, NOT acp:
 /// <resource.acr#acp-policy> acp:anyOf   <resource.acr#acp-matcher>
@@ -598,23 +585,24 @@ pub fn compile_wac(row: &IntentRow) -> CompiledPolicy {
 /// `?acr acp:memberAccessControl ?c . ?c acp:apply ?pol` (inherited; [`Scope::Subtree`]).
 ///
 /// Other semantics:
-/// - `Scope::Subtree` → `acp:memberAccessControl` on the ACR document.
-/// - `Audience::AllExcept` → `acp:deny`-shaped policy.
-/// - `Audience::Group(g)` → per-member `acp:agent` matchers (blowup). The group IRI
-///   is used as a placeholder; full expansion requires the group-closure table from
-///   the generator (passed as `group_members`).
+/// - `Scope::Subtree` → `acp:accessControl` for the container and `acp:memberAccessControl`
+///   for all below it, both on the ACR document.
+/// - `Audience::AllExcept` → a matcher for everyone, and the excluded agents in `acp:noneOf`.
+/// - `Audience::Group(g)` → per-member `acp:agent` matchers (blowup), from the group closure
+///   of the generator. Without members it is a matcher for the
+///   IRI of the group, which nobody has.
 /// - `Effect::Deny` → `acp:deny` policy.
 /// - `Condition ≠ None` → [`Expressibility::Unsupported`] (ACP has no usage conditions;
 ///   these compile only to ODRL).
 ///
 /// # Invariants
-/// - Output is deterministic given the same `row` and `group_members` slice.
+/// - Output is deterministic given the same `row` and `groups`.
 /// - No dependency on any sparq crate.
 /// - The oracle and the live driver both call this function, so alignment here
 ///   makes the ACP oracle and engine agree on the authorization shape.
 #[must_use]
 #[allow(clippy::too_many_lines)]
-pub fn compile_acp(row: &IntentRow, group_members: &[String]) -> CompiledPolicy {
+pub fn compile_acp(row: &IntentRow, groups: &GroupMemberships) -> CompiledPolicy {
     if row.condition != Condition::None {
         return CompiledPolicy {
             model: AcModel::Acp,
@@ -626,34 +614,10 @@ pub fn compile_acp(row: &IntentRow, group_members: &[String]) -> CompiledPolicy 
     // The ACR document IRI is <resource.acr>; the engine's loader derives
     // `<resource> solidx:ownAcr <resource.acr>` from this naming convention.
     //
-    // Policy and matcher IDs are distinguished by an FNV-1a hash of the intent's
-    // (audience key, scope, effect) so that multiple compile_acp calls for the SAME
-    // resource URI (one per intent row) produce DISTINCT IRIs — otherwise all matchers
-    // would accumulate on a single shared policy node, causing over-grant.
-    // FNV-1a is simple, dependency-free, and deterministic across platforms.
-    let aud_key = match &row.audience {
-        Audience::Public => "pub".to_string(),
-        Audience::Authenticated => "auth".to_string(),
-        Audience::Owner => "own".to_string(),
-        Audience::Agent(a) => format!("ag:{a}"),
-        Audience::Group(g) => format!("gr:{g}"),
-        Audience::ClientRestricted { agent, client } => format!("cl:{agent}:{client}"),
-        Audience::AllExcept(excl) => format!("ex:{}", excl.join(",")),
-    };
-    let scope_byte: u8 = match row.scope { Scope::Resource => b'r', Scope::Subtree => b's' };
-    let effect_byte: u8 = match row.effect { Effect::Allow => b'a', Effect::Deny => b'd' };
-
-    // FNV-1a 32-bit: offset-basis 2166136261, prime 16777619.
-    let mut h: u32 = 2_166_136_261u32;
-    for &b in aud_key.as_bytes() {
-        h ^= u32::from(b);
-        h = h.wrapping_mul(16_777_619u32);
-    }
-    h ^= u32::from(scope_byte);
-    h = h.wrapping_mul(16_777_619u32);
-    h ^= u32::from(effect_byte);
-    h = h.wrapping_mul(16_777_619u32);
-    let frag = format!("acp-{h:08x}");
+    // Policy and matcher IRIs hold the key of the row, so that several rows for the SAME
+    // resource get nodes of their own. On one shared policy node all matchers would add up
+    // and grant too much.
+    let frag = format!("acp-{}", row_key(row));
 
     let acr_iri = format!("{}.acr", row.resource_uri);
     let policy_id = format!("<{acr_iri}#{frag}-pol>");
@@ -701,11 +665,17 @@ pub fn compile_acp(row: &IntentRow, group_members: &[String]) -> CompiledPolicy 
     // So we need <acr> acp:accessControl|memberAccessControl <acr#c> and
     //            <acr#c> acp:apply <policy>  — NOT <resource> acp:accessControl <policy>.
     // sq-kvvcl defect-1 fix.
-    let ac_link_pred = match row.scope {
-        Scope::Resource => "<http://www.w3.org/ns/solid/acp#accessControl>",
-        Scope::Subtree => "<http://www.w3.org/ns/solid/acp#memberAccessControl>",
-    };
-    triples.push(format!("{acr} {ac_link_pred} {ac_node} ."));
+    //
+    // `memberAccessControl` reaches what is in a container, `accessControl` the container
+    // itself, and a subtree is both.
+    triples.push(format!(
+        "{acr} <http://www.w3.org/ns/solid/acp#accessControl> {ac_node} ."
+    ));
+    if row.scope == Scope::Subtree {
+        triples.push(format!(
+            "{acr} <http://www.w3.org/ns/solid/acp#memberAccessControl> {ac_node} ."
+        ));
+    }
     triples.push(format!(
         "{ac_node} <http://www.w3.org/ns/solid/acp#apply> {policy_id} ."
     ));
@@ -743,21 +713,19 @@ pub fn compile_acp(row: &IntentRow, group_members: &[String]) -> CompiledPolicy 
         }
         Audience::Group(group_iri) => {
             // ACP has no group matcher: expand to per-member acp:agent triples.
-            if group_members.is_empty() {
-                // Placeholder (group closure not yet resolved): emit the group IRI
-                // as a single matcher and mark as expansion(0) pending resolution.
+            let members: Vec<&String> = groups.get(group_iri).into_iter().flatten().collect();
+            for member in &members {
+                triples.push(format!(
+                    "{matcher_id} <http://www.w3.org/ns/solid/acp#agent> <{member}> ."
+                ));
+            }
+            if members.is_empty() {
+                // A matcher for the IRI of the group itself, which lets nobody in.
                 triples.push(format!(
                     "{matcher_id} <http://www.w3.org/ns/solid/acp#agent> <{group_iri}> ."
                 ));
-                expressibility = Expressibility::Expansion(0);
-            } else {
-                for member in group_members {
-                    triples.push(format!(
-                        "{matcher_id} <http://www.w3.org/ns/solid/acp#agent> <{member}> ."
-                    ));
-                }
-                expressibility = Expressibility::Expansion(group_members.len());
             }
+            expressibility = Expressibility::Expansion(members.len());
         }
         Audience::ClientRestricted { agent, client } => {
             triples.push(format!(
@@ -767,13 +735,25 @@ pub fn compile_acp(row: &IntentRow, group_members: &[String]) -> CompiledPolicy 
                 "{matcher_id} <http://www.w3.org/ns/solid/acp#client> <{client}> ."
             ));
         }
-        Audience::AllExcept(_) => {
-            // ACP deny-shaped policy handles all-except natively.
-            // The Effect::Deny above already selects `acp:deny`.
-            // Emit a PublicAgent matcher (grants to all, then the deny restricts).
+        Audience::AllExcept(excl) => {
+            // Everyone matches, and a second matcher takes the excluded agents out again.
             triples.push(format!(
                 "{matcher_id} <http://www.w3.org/ns/solid/acp#agent> <http://www.w3.org/ns/solid/acp#PublicAgent> ."
             ));
+            if !excl.is_empty() {
+                let except_id = format!("<{acr_iri}#{frag}-except>");
+                triples.push(format!(
+                    "{except_id} <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <http://www.w3.org/ns/solid/acp#Matcher> ."
+                ));
+                triples.push(format!(
+                    "{policy_id} <http://www.w3.org/ns/solid/acp#noneOf> {except_id} ."
+                ));
+                for agent in excl {
+                    triples.push(format!(
+                        "{except_id} <http://www.w3.org/ns/solid/acp#agent> <{agent}> ."
+                    ));
+                }
+            }
         }
     }
 
@@ -785,6 +765,7 @@ pub fn compile_acp(row: &IntentRow, group_members: &[String]) -> CompiledPolicy 
 /// # ODRL semantics
 /// - Conditions compile to `odrl:constraint` values.
 /// - `Audience::Group(g)` → `odrl:PartyCollection` with `odrl:source <g>`.
+/// - `Audience::AllExcept(excl)` → no assignee, and `odrl:recipient odrl:isNoneOf excl`.
 /// - `Effect::Allow` → `odrl:Permission`; `Effect::Deny` → `odrl:Prohibition`.
 /// - All intents with any [`Condition`] variant are natively expressible in ODRL only.
 ///
@@ -795,7 +776,10 @@ pub fn compile_acp(row: &IntentRow, group_members: &[String]) -> CompiledPolicy 
 #[must_use]
 #[allow(clippy::too_many_lines)]
 pub fn compile_odrl(row: &IntentRow) -> CompiledPolicy {
-    let policy_id = format!("<{}#odrl-policy>", row.resource_uri);
+    // A policy for each row, with its own rule, party and constraints. On nodes shared by
+    // the rows of one resource all of these would add up.
+    let node = format!("{}#odrl-{}", row.resource_uri, row_key(row));
+    let policy_id = format!("<{node}-policy>");
     let resource = format!("<{}>", row.resource_uri);
     let mut triples: Vec<String> = Vec::new();
 
@@ -806,16 +790,17 @@ pub fn compile_odrl(row: &IntentRow) -> CompiledPolicy {
     triples.push(format!(
         "{policy_id} <http://www.w3.org/ns/odrl/2/uid> {policy_id} ."
     ));
-    triples.push(format!(
-        "{policy_id} <http://www.w3.org/ns/odrl/2/target> {resource} ."
-    ));
 
-    let rule_id = format!("<{}#odrl-rule>", row.resource_uri);
+    let rule_id = format!("<{node}-rule>");
     let rule_type = match row.effect {
         Effect::Allow => "<http://www.w3.org/ns/odrl/2/permission>",
         Effect::Deny => "<http://www.w3.org/ns/odrl/2/prohibition>",
     };
     triples.push(format!("{policy_id} {rule_type} {rule_id} ."));
+    // On the rule, not on the policy: a rule is read on its own.
+    triples.push(format!(
+        "{rule_id} <http://www.w3.org/ns/odrl/2/target> {resource} ."
+    ));
 
     // action: sparql:read / write / control (custom sparq:acl namespace)
     if row.mode.read {
@@ -857,7 +842,7 @@ pub fn compile_odrl(row: &IntentRow) -> CompiledPolicy {
             ));
         }
         Audience::Group(g) => {
-            let party_id = format!("<{}#odrl-party>", row.resource_uri);
+            let party_id = format!("<{node}-party>");
             triples.push(format!(
                 "{party_id} <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <http://www.w3.org/ns/odrl/2/PartyCollection> ."
             ));
@@ -873,7 +858,7 @@ pub fn compile_odrl(row: &IntentRow) -> CompiledPolicy {
                 "{rule_id} <http://www.w3.org/ns/odrl/2/assignee> <{agent}> ."
             ));
             // client constraint
-            let cst_id = format!("<{}#odrl-client-cst>", row.resource_uri);
+            let cst_id = format!("<{node}-client-cst>");
             triples.push(format!(
                 "{cst_id} <http://www.w3.org/ns/odrl/2/leftOperand> <http://www.w3.org/ns/odrl/2/systemDevice> ."
             ));
@@ -886,90 +871,134 @@ pub fn compile_odrl(row: &IntentRow) -> CompiledPolicy {
             triples.push(format!("{rule_id} <http://www.w3.org/ns/odrl/2/constraint> {cst_id} ."));
         }
         Audience::AllExcept(excl) => {
-            // ODRL Prohibition naturally expresses all-except.
-            for agent in excl {
+            // The rule is for everyone (no assignee), unless the recipient is one of
+            // the excluded agents. As assignees they would be the ones it applies to.
+            if !excl.is_empty() {
+                let cst_id = format!("<{node}-except-cst>");
                 triples.push(format!(
-                    "{rule_id} <http://www.w3.org/ns/odrl/2/assignee> <{agent}> ."
+                    "{cst_id} <http://www.w3.org/ns/odrl/2/leftOperand> <http://www.w3.org/ns/odrl/2/recipient> ."
                 ));
+                triples.push(format!(
+                    "{cst_id} <http://www.w3.org/ns/odrl/2/operator> <http://www.w3.org/ns/odrl/2/isNoneOf> ."
+                ));
+                for agent in excl {
+                    triples.push(format!(
+                        "{cst_id} <http://www.w3.org/ns/odrl/2/rightOperand> <{agent}> ."
+                    ));
+                }
+                triples.push(format!("{rule_id} <http://www.w3.org/ns/odrl/2/constraint> {cst_id} ."));
             }
         }
     }
 
     // conditions → odrl:constraint
-    match &row.condition {
-        Condition::None => {}
-        Condition::Temporal { start, end } => {
-            let cst_start = format!("<{}#odrl-cst-start>", row.resource_uri);
-            let cst_end = format!("<{}#odrl-cst-end>", row.resource_uri);
-            triples.push(format!(
-                "{cst_start} <http://www.w3.org/ns/odrl/2/leftOperand> <http://www.w3.org/ns/odrl/2/dateTime> ."
-            ));
-            triples.push(format!(
-                "{cst_start} <http://www.w3.org/ns/odrl/2/operator> <http://www.w3.org/ns/odrl/2/gteq> ."
-            ));
-            triples.push(format!(
-                "{cst_start} <http://www.w3.org/ns/odrl/2/rightOperand> \"{start}\"^^<http://www.w3.org/2001/XMLSchema#dateTime> ."
-            ));
-            triples.push(format!(
-                "{cst_end} <http://www.w3.org/ns/odrl/2/leftOperand> <http://www.w3.org/ns/odrl/2/dateTime> ."
-            ));
-            triples.push(format!(
-                "{cst_end} <http://www.w3.org/ns/odrl/2/operator> <http://www.w3.org/ns/odrl/2/lt> ."
-            ));
-            triples.push(format!(
-                "{cst_end} <http://www.w3.org/ns/odrl/2/rightOperand> \"{end}\"^^<http://www.w3.org/2001/XMLSchema#dateTime> ."
-            ));
-            triples.push(format!("{rule_id} <http://www.w3.org/ns/odrl/2/constraint> {cst_start} ."));
-            triples.push(format!("{rule_id} <http://www.w3.org/ns/odrl/2/constraint> {cst_end} ."));
-        }
-        Condition::Purpose(purpose) => {
-            let cst_id = format!("<{}#odrl-cst-purpose>", row.resource_uri);
-            triples.push(format!(
-                "{cst_id} <http://www.w3.org/ns/odrl/2/leftOperand> <http://www.w3.org/ns/odrl/2/purpose> ."
-            ));
-            triples.push(format!(
-                "{cst_id} <http://www.w3.org/ns/odrl/2/operator> <http://www.w3.org/ns/odrl/2/eq> ."
-            ));
-            triples.push(format!(
-                "{cst_id} <http://www.w3.org/ns/odrl/2/rightOperand> <{purpose}> ."
-            ));
-            triples.push(format!("{rule_id} <http://www.w3.org/ns/odrl/2/constraint> {cst_id} ."));
-        }
-        Condition::Count(n) => {
-            let cst_id = format!("<{}#odrl-cst-count>", row.resource_uri);
-            triples.push(format!(
-                "{cst_id} <http://www.w3.org/ns/odrl/2/leftOperand> <http://www.w3.org/ns/odrl/2/count> ."
-            ));
-            triples.push(format!(
-                "{cst_id} <http://www.w3.org/ns/odrl/2/operator> <http://www.w3.org/ns/odrl/2/lteq> ."
-            ));
-            triples.push(format!(
-                "{cst_id} <http://www.w3.org/ns/odrl/2/rightOperand> \"{n}\"^^<http://www.w3.org/2001/XMLSchema#integer> ."
-            ));
-            triples.push(format!("{rule_id} <http://www.w3.org/ns/odrl/2/constraint> {cst_id} ."));
-        }
-        Condition::And(a, b) => {
-            // Compound constraint: emit both sub-conditions as separate constraints.
-            // Full nested-and encoding is left for B6 (workload/oracle engine).
-            let sub_a = IntentRow {
-                condition: *a.clone(),
-                ..row.clone()
-            };
-            let sub_b = IntentRow {
-                condition: *b.clone(),
-                ..row.clone()
-            };
-            let compiled_a = compile_odrl(&sub_a);
-            let compiled_b = compile_odrl(&sub_b);
-            triples.extend(compiled_a.nquads);
-            triples.extend(compiled_b.nquads);
-        }
-    }
+    odrl_constraints(
+        &row.condition,
+        &rule_id,
+        &format!("{node}-cst"),
+        &mut triples,
+    );
 
     CompiledPolicy { model: AcModel::Odrl, nquads: triples, expressibility: Expressibility::Native }
 }
 
+/// Emit `condition` as constraints of the rule `rule_id`. The constraint nodes start with
+/// `node`; the two halves of a compound condition get longer names, so that two conditions
+/// of one kind don't share a node. All constraints of a rule must hold, which is the `and`.
+fn odrl_constraints(condition: &Condition, rule_id: &str, node: &str, triples: &mut Vec<String>) {
+    let mut constraint = |name: &str, left: &str, operator: &str, right: &str| {
+        let id = format!("<{node}-{name}>");
+        for (predicate, object) in [
+            (
+                "leftOperand",
+                format!("<http://www.w3.org/ns/odrl/2/{left}>"),
+            ),
+            (
+                "operator",
+                format!("<http://www.w3.org/ns/odrl/2/{operator}>"),
+            ),
+            ("rightOperand", right.to_owned()),
+        ] {
+            triples.push(format!(
+                "{id} <http://www.w3.org/ns/odrl/2/{predicate}> {object} ."
+            ));
+        }
+        triples.push(format!(
+            "{rule_id} <http://www.w3.org/ns/odrl/2/constraint> {id} ."
+        ));
+    };
+    match condition {
+        Condition::None => {}
+        Condition::Temporal { start, end } => {
+            let instant = |t: &str| format!("\"{t}\"^^<http://www.w3.org/2001/XMLSchema#dateTime>");
+            constraint("start", "dateTime", "gteq", &instant(start));
+            constraint("end", "dateTime", "lt", &instant(end));
+        }
+        Condition::Purpose(purpose) => {
+            constraint("purpose", "purpose", "eq", &format!("<{purpose}>"));
+        }
+        Condition::Count(n) => {
+            let count = format!("\"{n}\"^^<http://www.w3.org/2001/XMLSchema#integer>");
+            constraint("count", "count", "lteq", &count);
+        }
+        Condition::And(a, b) => {
+            odrl_constraints(a, rule_id, &format!("{node}-a"), triples);
+            odrl_constraints(b, rule_id, &format!("{node}-b"), triples);
+        }
+    }
+}
+
+/// A name for `row` among all rows of the same resource, the same in every run: a 64-bit
+/// FNV-1a hash of everything else that the row says. Compiled nodes carry it, because rows
+/// that share a node would share their agents, modes and conditions too.
+fn row_key(row: &IntentRow) -> String {
+    fn condition(c: &Condition) -> String {
+        match c {
+            Condition::None => "-".to_owned(),
+            Condition::Temporal { start, end } => format!("time {start} {end}"),
+            Condition::Purpose(purpose) => format!("purpose {purpose}"),
+            Condition::Count(n) => format!("count {n}"),
+            Condition::And(a, b) => format!("({}) and ({})", condition(a), condition(b)),
+        }
+    }
+    let audience = match &row.audience {
+        Audience::Public => "public".to_owned(),
+        Audience::Authenticated => "authenticated".to_owned(),
+        Audience::Owner => "owner".to_owned(),
+        Audience::Agent(agent) => format!("agent {agent}"),
+        Audience::Group(group) => format!("group {group}"),
+        Audience::ClientRestricted { agent, client } => format!("client {agent} {client}"),
+        Audience::AllExcept(excluded) => format!("except {}", excluded.join(" ")),
+    };
+    let text = format!(
+        "{audience}\n{}\n{}\n{} {} {}\n{}",
+        if row.scope == Scope::Subtree {
+            "subtree"
+        } else {
+            "resource"
+        },
+        if row.effect == Effect::Deny {
+            "deny"
+        } else {
+            "allow"
+        },
+        row.mode.read,
+        row.mode.write,
+        row.mode.control,
+        condition(&row.condition),
+    );
+    let hash = text.bytes().fold(0xcbf2_9ce4_8422_2325_u64, |hash, byte| {
+        (hash ^ u64::from(byte)).wrapping_mul(0x0000_0100_0000_01b3)
+    });
+    format!("{hash:016x}")
+}
+
 // ── Decision Oracle ──────────────────────────────────────────────────────────────────
+
+/// Each group IRI with all its members, nested groups resolved.
+///
+/// The oracle asks it who an [`Audience::Group`] means. A group that isn't in it is empty.
+pub type GroupMemberships = BTreeMap<String, BTreeSet<String>>;
 
 /// A request tuple for the by-construction oracle.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1020,26 +1049,129 @@ pub struct ExpectedDecision {
 /// Shared by all four use-case generators. Each fixture bundles the query, the
 /// agent under whose authorization it runs, the model, and the closed-form expected
 /// result set.
+///
+/// The query runs over the generated data, in which each statement is in the graph of its
+/// subject. The agent sees only the graphs of resources that it may read. The union of these
+/// is the default graph.
+///
+/// A row is written as the values of the selected variables in their order, as N-Triples
+/// terms with a space between them.
 #[derive(Debug, Clone)]
 pub struct QueryFixture {
     /// The W2 query class.
     pub class: QueryClass,
     /// SPARQL query string.
     pub sparql: String,
-    /// Expected result rows as sorted N-Quads strings (one per solution).
+    /// Every solution over all the data, whoever asks. For [`QueryClass::Aggregate`] these
+    /// are the solutions that the query counts.
+    pub solutions: Vec<QuerySolution>,
+    /// The rows that the agent gets, sorted.
     pub expected_rows: Vec<String>,
-    /// The requesting agent this query is evaluated under.
+    /// The requesting agent this query is evaluated under. Empty: nobody is signed in.
     pub agent: String,
     /// The access-control model to use for evaluation.
     pub model: AcModel,
 }
+
+/// One solution of a query, before anybody asks who may see it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct QuerySolution {
+    /// The solution as a row.
+    pub row: String,
+    /// The resources whose graphs it is found in. Who can't read one of them must not get it.
+    pub resources: Vec<String>,
+}
+
+impl QuerySolution {
+    /// A solution with these values, found in the graphs of these resources.
+    pub(crate) fn new<const N: usize, const M: usize>(
+        values: [&str; N],
+        resources: [&str; M],
+    ) -> Self {
+        QuerySolution {
+            row: values.join(" "),
+            resources: resources.map(str::to_owned).to_vec(),
+        }
+    }
+}
+
+impl QueryFixture {
+    /// Fixtures for `queries`, each a class, the query, the agent who asks and all solutions:
+    /// one for each of the three models, with the rows that it lets the agent see.
+    pub(crate) fn for_all_models(
+        queries: [(QueryClass, String, &str, Vec<QuerySolution>); 4],
+        intents: &[IntentRow],
+        groups: &GroupMemberships,
+    ) -> Vec<Self> {
+        let mut fixtures = Vec::new();
+        for (class, sparql, agent, solutions) in queries {
+            for model in [AcModel::Wac, AcModel::Acp, AcModel::Odrl] {
+                let mut fixture = QueryFixture {
+                    class: class.clone(),
+                    sparql: sparql.clone(),
+                    solutions: solutions.clone(),
+                    expected_rows: Vec::new(),
+                    agent: agent.to_owned(),
+                    model,
+                };
+                let check = fixture.check(intents, groups, Vec::new());
+                fixture.expected_rows = check.expected_rows();
+                fixtures.push(fixture);
+            }
+        }
+        fixtures
+    }
+
+    /// The check of `produced_rows`, an engine's answer to this query, against the rows that
+    /// the oracle lets the agent see.
+    #[must_use]
+    pub fn check(
+        &self,
+        intents: &[IntentRow],
+        groups: &GroupMemberships,
+        produced_rows: Vec<String>,
+    ) -> workload::W2QueryCheck {
+        let mut readable: BTreeMap<&str, bool> = BTreeMap::new();
+        let mut may_read = |resource| {
+            *readable.entry(resource).or_insert_with(|| {
+                let request = Request {
+                    agent: self.agent.clone(),
+                    client: None,
+                    resource: resource.to_owned(),
+                    mode: AccessMode::read_only(),
+                };
+                oracle::evaluate(&self.model, &request, intents, groups) == Decision::Allow
+            })
+        };
+        let authorized = self
+            .solutions
+            .iter()
+            .filter(|s| s.resources.iter().all(|r| may_read(r)));
+        workload::W2QueryCheck {
+            class: self.class.clone(),
+            model: self.model.clone(),
+            authorized_rows: authorized.map(|s| s.row.clone()).collect(),
+            candidate_rows: self.solutions.iter().map(|s| s.row.clone()).collect(),
+            produced_rows,
+        }
+    }
+}
+
+/// One statement of the data as a line of N-Quads. It is in the graph of its subject, so that
+/// who may read a resource decides who sees what is said about it.
+pub(crate) fn statement(subject: &str, predicate: &str, object: &str) -> String {
+    format!("<{subject}> <{predicate}> {object} <{subject}> .")
+}
+
+pub(crate) const RDF_TYPE: &str = "http://www.w3.org/1999/02/22-rdf-syntax-ns#type";
+pub(crate) const LDP_CONTAINS: &str = "http://www.w3.org/ns/ldp#contains";
 
 /// W2 query class (§2.1 workload W2).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum QueryClass {
     /// Q-point: explicit `GRAPH` lookup for a known resource.
     Point,
-    /// Q-scan: container listing via `FROM <…#union-default-graph>`.
+    /// Q-scan: a listing over the graphs of many resources.
     Scan,
     /// Q-join: cross-pod / cross-container join.
     Join,
@@ -1051,15 +1183,16 @@ pub enum QueryClass {
 /// by-construction procedural oracle for WAC semantics.
 ///
 /// This oracle is **structurally independent** of sparq's N3 rule engine and
-/// `AclIndex` — it reads only the intent table and applies WAC semantics directly.
+/// `AclIndex` — it reads only the intent table and the group memberships, and applies WAC
+/// semantics directly.
 ///
 /// **Fail-closed**: returns [`Decision::Deny`] if no matching `Allow` intent is found,
 /// even if an explicit `Deny` is also absent.
 ///
-/// **Determinism**: pure function of `request` and `intents`; no random, no time.
+/// **Determinism**: pure function of its arguments; no random, no time.
 #[must_use]
-pub fn oracle_wac(request: &Request, intents: &[IntentRow]) -> Decision {
-    oracle::evaluate_wac(request, intents)
+pub fn oracle_wac(request: &Request, intents: &[IntentRow], groups: &GroupMemberships) -> Decision {
+    oracle::evaluate_wac(request, intents, groups)
 }
 
 /// Evaluate one [`Request`] against a slice of [`IntentRow`]s using the
@@ -1068,8 +1201,8 @@ pub fn oracle_wac(request: &Request, intents: &[IntentRow]) -> Decision {
 /// ACP semantics: any explicit `Deny` overrides any `Allow` (deny-wins).
 /// Fail-closed: no matching rule → [`Decision::Deny`].
 #[must_use]
-pub fn oracle_acp(request: &Request, intents: &[IntentRow]) -> Decision {
-    oracle::evaluate_acp(request, intents)
+pub fn oracle_acp(request: &Request, intents: &[IntentRow], groups: &GroupMemberships) -> Decision {
+    oracle::evaluate_acp(request, intents, groups)
 }
 
 /// Evaluate one [`Request`] against a slice of [`IntentRow`]s using the
@@ -1079,8 +1212,12 @@ pub fn oracle_acp(request: &Request, intents: &[IntentRow]) -> Decision {
 /// Permission is a deny. Usage conditions are evaluated procedurally.
 /// Fail-closed: no matching rule → [`Decision::Deny`].
 #[must_use]
-pub fn oracle_odrl(request: &Request, intents: &[IntentRow]) -> Decision {
-    oracle::evaluate_odrl(request, intents)
+pub fn oracle_odrl(
+    request: &Request,
+    intents: &[IntentRow],
+    groups: &GroupMemberships,
+) -> Decision {
+    oracle::evaluate_odrl(request, intents, groups)
 }
 
 #[cfg(test)]

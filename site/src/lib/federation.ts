@@ -307,8 +307,10 @@ export function patternPredicate(patternIdx: number): string {
 
 /** `foaf:name` → its full IRI. */
 function expand(name: string): string {
-  const [prefix, local] = name.split(":");
-  return PREFIXES[prefix as keyof typeof PREFIXES] + local;
+  const colon = name.indexOf(":");
+  const prefix = name.slice(0, colon);
+  if (colon < 0 || !Object.hasOwn(PREFIXES, prefix)) return name;
+  return PREFIXES[prefix as keyof typeof PREFIXES] + name.slice(colon + 1);
 }
 
 /** The request `FederationPlanner.explain` takes, with every prefixed name expanded. */
@@ -345,6 +347,7 @@ export function inputProblem(sources: FedSource[], options: PlanOptions): string
   const whole = "must be a whole number, zero or more";
   const amount = "must be a number, zero or more";
   for (const s of sources) {
+    if (!isCount(s.totalTriples)) return `${s.label}: total triples ${whole}.`;
     for (const p of s.partitions) {
       for (const [name, n] of [
         ["triples", p.triples],
@@ -357,7 +360,10 @@ export function inputProblem(sources: FedSource[], options: PlanOptions): string
     for (const c of s.charSets) {
       const set = `{${c.predicates.join(", ")}}`;
       if (!isCount(c.subjects)) return `${s.label}: ${set} subjects ${whole}.`;
-      const bad = c.avgMultiplicity.findIndex((m) => !isAmount(m));
+      if (c.avgMultiplicity.length > c.predicates.length) {
+        return `${s.label}: ${set} has extra multiplicities.`;
+      }
+      const bad = c.predicates.findIndex((_, i) => !isAmount(c.avgMultiplicity[i]));
       if (bad >= 0) return `${s.label}: ${set} ${c.predicates[bad]} per subject ${amount}.`;
     }
   }

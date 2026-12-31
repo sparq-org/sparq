@@ -164,8 +164,7 @@ pub fn statement(
 /// The text of a table's query without its base. The GRAPH block leaves out the graph that names the
 /// issuers.
 ///
-/// The proof reads the text again. The printer leaves out brackets, for example those in
-/// `(?a + ?b) * ?c`, so a query that does not survive this is refused.
+/// The proof reads the text again, so a query that printing and parsing would change is refused.
 fn without_issuers(mut query: Query) -> Result<String, Rejected> {
     let unknown = Rejected("the query of a table is not a SELECT query over one GRAPH block");
     let Query::Select {

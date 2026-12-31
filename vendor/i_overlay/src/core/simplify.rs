@@ -188,6 +188,10 @@ impl Overlay {
 
                 return;
             }
+            if self.segments.is_empty() {
+                flat_buffer.clear_and_reserve(0, 0);
+                return;
+            }
         } else {
             self.add_flat_buffer(flat_buffer, ShapeType::Subject);
             self.split_solver.split_segments(&mut self.segments, &self.solver);

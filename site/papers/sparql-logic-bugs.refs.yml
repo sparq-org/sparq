@@ -3,6 +3,9 @@
 # Every entry was verified against its publisher/author page or the project's
 # search-verified paper-selection record (research/paper-selection.md §3.3/§3.7) on
 # 2026-07-04. Bug counts cited in the paper come from these papers' own abstracts.
+# Checked again on 2026-12-29 (#3116, #3122): PQS reports 121 unique bugs in all. NoREC reports
+# 159, 51 of them optimization bugs, and TLP reports 175, 77 of them logic bugs: the paper cites
+# the two class counts. GDsmith detected 28, of which developers confirmed 23.
 
 sparql11-query:
   type: reference

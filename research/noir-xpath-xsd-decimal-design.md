@@ -284,10 +284,10 @@ not `noir_XPath == sparq`.
 
 ### 4.4 Non-vacuity
 
-Unchanged and non-negotiable: every new generated `#[test]` registers a fault site, appears in
-`--list-fault-sites`, and gets its own `--inject-fault-in` variant whose `nargo test` **must
-fail**. A new test function that registers no site makes generation panic — that guard already
-exists and must not be relaxed for these.
+Unchanged and non-negotiable: every new generated `#[test]` registers a fault site, **must fail**
+in the `--inject-fault` run at its wrong value, and must compile to a circuit (its values go
+through `input`, and `--check-circuit` counts the opcodes). A new test function that registers
+no site makes generation panic — that guard already exists and must not be relaxed for these.
 
 ---
 

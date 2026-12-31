@@ -72,7 +72,8 @@ use sparq_policy::{default_policy_limits_for, parse_policy_metered};
 
 fn main() -> Result<(), String> {
     let graph = Graph::load_str(
-        "<urn:p> <http://www.w3.org/ns/odrl/2/permission> <urn:r> .",
+        "@prefix odrl: <http://www.w3.org/ns/odrl/2/> .
+         <urn:p> odrl:permission [ odrl:action odrl:read ] .",
         "turtle",
     )?;
     let limits = default_policy_limits_for(&graph, None);
@@ -107,7 +108,8 @@ This calibration selects an operand-count ceiling. Different atom sizes have
 separate elapsed costs; the calibration does not specify a runtime bound.
 
 Read refusals with `constraint_budget_refusal(&err)`, including wrapped errors.
-The human-readable prefix stays `CONSTRAINT_BUDGET_REFUSAL`. Tags are:
+The prefix `CONSTRAINT_BUDGET_REFUSAL` is `ODRL constraint-assembly budget exceeded`.
+The tag identifies the limit.
 
 | Kind | Tag |
 |---|---|

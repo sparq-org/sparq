@@ -4,12 +4,12 @@
 # OWASP ASVS L1/L2 — control table
 
 One row per **applicable** requirement, scoped to `sparq-server` + the parsers (see
-[`README.md`](./README.md) for chapter applicability and the B3 boundary). Status:
+[`README.md`](../README.md) for chapter applicability and the B3 boundary). Status:
 **PASS** (implemented & verified) / **AUDIT-READY** / **GAP** / **N/A (reason)**.
 Evidence paths are repo-relative; `crates/<crate>/src/…` enforces, `crates/<crate>/tests/…`
 or an in-module `#[test]` regresses, `.github/workflows/<wf>.yml` gates. Full re-run commands
-+ line ranges are in [`evidence.md`](./evidence.md); open items are in
-[`gap-register.md`](./gap-register.md). Owner = **sparq** unless marked **operator**.
++ line ranges are in [`evidence.md`](../evidence.md); open items are in
+[`gap-register.md`](../gap-register.md). Owner = **sparq** unless marked **operator**.
 
 > ASVS requirement IDs reference v4.0.3. Where a chapter is largely N/A, the table records
 > the *applicable residual* requirements and the N/A rationale for the rest.
@@ -132,7 +132,7 @@ or an in-module `#[test]` regresses, `.github/workflows/<wf>.yml` gates. Full re
 | V14.3.x | No secrets/credentials in source or config; secure defaults | **PASS** | Auth token + service allowlist come from env/flags, never source. **Secure defaults:** loopback bind, deny-all federation, 1 MiB body cap, all DoS caps on. | sparq |
 | V14.4.x | Security headers on HTTP responses (nosniff, frame-options, CSP) | **GAP** | No `X-Content-Type-Options: nosniff` / `X-Frame-Options` / CSP / HSTS set anywhere in `crates/`. For a JSON API the residual risk is low (no HTML sink), but ASVS V14.4 expects at least `nosniff`. Tracked **GAP ASVS-G1** + bead. | sparq |
 | V14.5.1 | HTTP method/verb tampering rejected | **PASS** | 405 on unlisted methods (V13.1.3). | sparq |
-| V14.5.3 | CORS configured to a trusted origin allowlist (not `*`) | **PASS (by absence) / operator** | **No CORS layer** is present (no `Access-Control-Allow-Origin` emitted), so the browser same-origin policy applies and no cross-origin reads are granted. If the operator needs browser cross-origin access, CORS is configured at the fronting gateway. Documented as an explicit decision, **GAP ASVS-G2** if a first-party allowlist is later wanted. | sparq + operator |
+| V14.5.3 | CORS configured to a trusted origin allowlist (not `*`) | **PASS** | By default the server emits no CORS header, so the browser same-origin policy applies. `--cors-allow-origin` allowlists exact origins; a listed one is reflected (never `*`, never with credentials) — `crates/sparq-server/src/cors_config.rs`, `crates/sparq-server/tests/cors.rs` (ASVS-G2, `sq-o7o0`, resolved). The operator chooses the list. | sparq + operator |
 | V14.* (machine-discoverable disclosure pointer) | RFC 9116 `security.txt` | **PASS** | `.well-known/security.txt` (RFC 9116; Contact/Expires/Policy/Canonical) — `/.well-known/security.txt`, also referenced from `CONTRIBUTING.md` + `SECURITY.md`. | sparq |
 
 ## ASVS-control regression coverage (the "ASVS test job")
@@ -162,8 +162,7 @@ The ASVS input-validation / DoS-limit / auth / SSRF / error-hygiene controls abo
 - **N/A (operator gateway, B3):** the V2/V3/V4 authentication-session-access-control
   lifecycle, V6/V8 stored-crypto/data-classification — assigned to the operator with
   rationale.
-- **GAP:** V14.5.3 first-party CORS allowlist (ASVS-G2, a documented safe-default decision).
-  ASVS-G1 (V14.4 security headers, sq-cmvh), ASVS-G3 (V7.1.1 engine-error-string leakage
-  verification — [OPUS-4.8] sq-kfel) and ASVS-G4 (V5.5.2 parse-depth bound, sq-53s1) are now
-  **Resolved**. All in [`gap-register.md`](./gap-register.md) with beads.
+- **GAP:** none open. ASVS-G1 (V14.4 security headers, sq-cmvh), ASVS-G2 (V14.5.3 first-party
+  CORS allowlist, sq-o7o0), ASVS-G3 (V7.1.1 engine-error-string leakage verification —
+  [OPUS-4.8] sq-kfel) and ASVS-G4 (V5.5.2 parse-depth bound, sq-53s1) are **Resolved**. All in [`gap-register.md`](../gap-register.md) with beads.
 - **EXCLUDED (not a control):** the ZK/MPC estate — **remediated but NOT externally audited**, no production guarantee until external sign-off (`sq-qhy4`), per `SECURITY.md`. <!-- [OPUS-4.8] reconciled with post-remediation re-audit (sq-gbp4); see ZK-verdict cross-ref sweep -->
