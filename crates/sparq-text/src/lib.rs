@@ -5,9 +5,11 @@
 #![forbid(unsafe_code)] // sq-emay: crate has zero `unsafe`
 
 pub mod complete;
+mod dataset;
 #[cfg(feature = "fuzzy")]
 pub mod fuzzy;
 pub mod index;
+mod postings;
 #[cfg(feature = "rank")]
 pub mod rank;
 #[cfg(feature = "engine")]
@@ -20,13 +22,17 @@ pub use complete::{
     Candidate, CandidateKind, CompletionConfig, CompletionIndex, CompletionQuery,
     CompletionScores, MAX_COMPLETION_EDITS,
 };
+pub use dataset::DatasetIndex;
 #[cfg(feature = "fuzzy")]
 pub use fuzzy::{FuzzyError, FuzzyHit, DEFAULT_MAX_DISTANCE, MAX_DISTANCE};
 pub use index::{Hit, TermStats, TextIndex};
 #[cfg(feature = "rank")]
 pub use rank::{importance, Scores};
 #[cfg(feature = "engine")]
-pub use rewrite::{prepare_text, query_text, query_text_with_budget, rewrite_query};
+pub use rewrite::{
+    prepare_text, query_text, query_text_with_budget, rewrite_query, rewrite_query_with_budget,
+    uses_text, Indexes,
+};
 #[cfg(feature = "highlight")]
 pub use snippet::{snippet, Snippet};
 pub use tokenize::Analyzer;

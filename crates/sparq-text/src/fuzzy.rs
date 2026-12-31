@@ -71,6 +71,14 @@ pub(crate) struct FuzzyTerms {
 }
 
 impl FuzzyTerms {
+    pub(crate) fn of(terms: impl IntoIterator<Item = impl AsRef<str>>) -> Self {
+        let mut all = Self::default();
+        for term in terms {
+            all.insert(term.as_ref());
+        }
+        all
+    }
+
     pub(crate) fn insert(&mut self, term: &str) {
         for signature in deletion_signatures(term, MAX_DISTANCE) {
             let terms = self
@@ -175,5 +183,96 @@ mod tests {
             vec![("quaxly", 2), ("quickly", 1)]
         );
         assert!(terms.candidates("quikly", 0).is_empty());
+    }
+
+    /// The index is only as good as its signatures: with one that every term shares, results
+    /// stay right, but each query compares itself with the whole dictionary.
+    #[test]
+    fn signatures_are_the_term_without_up_to_that_many_characters() {
+        let signatures = |term, distance| -> Vec<String> {
+            deletion_signatures(term, distance).into_iter().collect()
+        };
+        assert_eq!(signatures("café", 0), ["café"]);
+        assert_eq!(signatures("café", 1), ["afé", "caf", "café", "caé", "cfé"]);
+        assert_eq!(signatures("see", 1), ["ee", "se", "see"]);
+        assert_eq!(
+            signatures("abc", 2),
+            ["a", "ab", "abc", "ac", "b", "bc", "c"]
+        );
+        assert_eq!(signatures("a", 2), ["", "a"]);
+    }
+
+    /// Every pair of words of up to four letters over `a`, `b` and `é`.
+    #[test]
+    fn the_bounded_distance_is_the_textbook_distance() {
+        fn textbook(a: &[char], b: &[char]) -> usize {
+            match (a, b) {
+                ([], rest) | (rest, []) => rest.len(),
+                ([x, a_rest @ ..], [y, b_rest @ ..]) if x == y => textbook(a_rest, b_rest),
+                ([_, a_rest @ ..], [_, b_rest @ ..]) => {
+                    1 + textbook(a_rest, b_rest)
+                        .min(textbook(a_rest, b))
+                        .min(textbook(a, b_rest))
+                }
+            }
+        }
+        let mut words = vec![String::new()];
+        let mut from = 0;
+        for _ in 0..4 {
+            let to = words.len();
+            for at in from..to {
+                for letter in ['a', 'b', 'é'] {
+                    words.push(format!("{}{letter}", words[at]));
+                }
+            }
+            from = to;
+        }
+        assert_eq!(words.len(), 1 + 3 + 9 + 27 + 81);
+        for a in &words {
+            for b in &words {
+                let chars = |word: &str| word.chars().collect::<Vec<_>>();
+                let distance = textbook(&chars(a), &chars(b));
+                for cap in 0..=MAX_DISTANCE {
+                    let expected = (distance <= usize::from(cap)).then_some(distance as u8);
+                    assert_eq!(
+                        bounded_levenshtein(a, b, cap),
+                        expected,
+                        "{a:?} {b:?} {cap}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn heap_bytes_counts_signatures_and_their_terms() {
+        let mut terms = FuzzyTerms::default();
+        assert_eq!(terms.heap_bytes(), 0);
+        for term in ["ab", "ac"] {
+            terms.insert(term);
+        }
+        for list in terms.signatures.values_mut() {
+            list.shrink_to_fit();
+        }
+        // "ab" and "ac" stand for one term each, "b" and "c" too, "a" and "" for both.
+        let signatures = 2 + 2 + 1 + 1 + 1;
+        let lists = 4 + 2 * 2;
+        let expected = signatures + lists * (2 + std::mem::size_of::<Box<str>>());
+        assert_eq!(terms.heap_bytes(), expected);
+    }
+
+    #[test]
+    fn errors_name_what_is_wrong_with_the_query() {
+        for (error, names) in [
+            (FuzzyError::ExpectedSingleToken { found: 3 }, "found 3"),
+            (FuzzyError::PrefixNotSupported, "`*`"),
+            (
+                FuzzyError::DistanceTooLarge { requested: 7 },
+                "at most 2, got 7",
+            ),
+        ] {
+            let message = error.to_string();
+            assert!(message.contains(names), "{message}");
+        }
     }
 }

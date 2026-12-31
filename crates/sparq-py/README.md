@@ -69,9 +69,8 @@ g.ask("PREFIX ex: <http://ex/> ASK { ex:alice ex:knows ex:bob }")   # -> True
 - **Opt-in BM25 full-text search** — `g.text_search("ali*")` (ranked
   `[(Term, score), …]`; `any=True` for OR, `limit=n` for top-n) and the `text:`
   magic predicates inside plain SPARQL via `g.query_text(...)` (`text:matches` AND,
-  `text:matchesAny` OR, `*`-suffix prefixes, `text:score` binds BM25). The index
-  covers the **default graph's** string literals, is built lazily, cached, and
-  invalidated by every mutating call.
+  `text:matchesAny` OR, `text:phrase`, `*`-suffix prefixes, `text:score` binds BM25), also
+  inside `GRAPH`. The index is built lazily, cached, and invalidated by every mutating call.
 - **Cheap structural copy + persistence.** `g.copy()` is a logically-independent
   Arc-shared snapshot (O(pending delta), not O(triples)); the original and copy
   mutate separately. `g.save("./mydb")` / `sparq.Graph.open("./mydb")` persist and
