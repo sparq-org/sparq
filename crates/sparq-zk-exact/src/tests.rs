@@ -1303,6 +1303,7 @@ fn calendar_agreement() {
 
 pub(crate) mod bags;
 mod checks;
+mod damaged;
 #[path = "../tests/differential/mod.rs"]
 mod differential;
 

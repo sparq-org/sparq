@@ -1,7 +1,8 @@
 //! Random queries of every kind: what the method proves is what the engine
-//! answers. `RANDOM_QUERIES=1000..5000` in the environment tries those seeds.
+//! answers, and no other answer has a proof. `RANDOM_QUERIES=1000..5000` or
+//! `WRONG_ANSWERS=1000..5000` in the environment tries those seeds.
 use super::*;
-use crate::tests::registry;
+use crate::{artifacts::Template, tests::registry};
 use rand::{rngs::StdRng, seq::SliceRandom, Rng, SeedableRng};
 use std::{collections::BTreeSet, ops::Range};
 
@@ -356,6 +357,75 @@ fn one_label(rows: &Rows) -> Rows {
         .collect()
 }
 
+/// The credentials of a holder and the issuers that the verifier lists.
+struct Wallet {
+    pq: bool,
+    slots: u8,
+    issuers: Vec<Issuer>,
+    credentials: Vec<Imported>,
+}
+
+impl Wallet {
+    fn new(docs: &[Credential], pq: bool) -> Self {
+        let (issuers, credentials) = if pq {
+            let texts = docs.iter().map(|d| d.document.clone());
+            registry::wallet(columns::SCHEMA, &(1..).zip(texts).collect::<Vec<_>>())
+        } else {
+            let credentials = docs.iter().map(|d| Imported::import(d).unwrap()).collect();
+            (req("", 1).issuers, credentials)
+        };
+        Self {
+            pq,
+            slots: docs.len() as u8,
+            issuers,
+            credentials,
+        }
+    }
+
+    /// The query of a seed with the honest answer, if the method accepts it,
+    /// and the query for its sort keys.
+    fn exchange(&self, r: &mut StdRng) -> Option<(Request, Relation, Option<String>)> {
+        let (text, keys) = query(r);
+        let mut r = req(&format!("{XSD}{text}"), self.slots);
+        r.issuers.clone_from(&self.issuers);
+        // Post-quantum proofs are larger, and so are their requests.
+        r.max_bytes = 1 << 21;
+        r.max_results = 32;
+        spargebra::SparqlParser::new().parse_query(&r.query).ok()?;
+        let mut plan = r.admit(r.verification_key);
+        if let Err(Error::NeededConditions(needed)) = &plan {
+            r.checks.conditions = needed.to_vec();
+            plan = r.admit(r.verification_key);
+        }
+        let inputs = Inputs {
+            min_registry: 1,
+            ..Default::default()
+        };
+        let credentials: Vec<_> = self.credentials.iter().collect();
+        match Relation::select(&r, &plan.ok()?, &credentials, &inputs) {
+            Ok(p) => Some((r, p, keys)),
+            // A blank key, a text that is too long, or too many rows.
+            Err(Error::OutsideConditions(_) | Error::TooManyRows) => None,
+            Err(e) => panic!("{e:?} {text}"),
+        }
+    }
+
+    fn template(&self, r: &Request) -> std::sync::Arc<Template> {
+        let shape = r.shape().unwrap();
+        if self.pq {
+            crate::artifacts::pq_template(&shape).unwrap().1.into()
+        } else {
+            local(shape)
+        }
+    }
+}
+
+/// Whether the circuit accepts the statement with its hints.
+fn holds(t: &Template, p: Relation) -> bool {
+    p.assign_with(t.variables, false)
+        .is_ok_and(|z| t.check(&z).is_ok())
+}
+
 /// How many of the queries the method accepts. Each has the engine's answer,
 /// and the circuit of every `every`-th one accepts the honest prover.
 fn accepted(seeds: Range<u64>, docs: &[Credential], pq: bool, every: usize) -> usize {
@@ -366,52 +436,15 @@ fn accepted(seeds: Range<u64>, docs: &[Credential], pq: bool, every: usize) -> u
         .map(|q| format!("{q} .\n"))
         .collect();
     let graph = sparq_core::Graph::load_dataset(&nquads, "nquads").unwrap();
-    let (issuers, wallet) = if pq {
-        let texts = docs.iter().map(|d| d.document.clone());
-        registry::wallet(columns::SCHEMA, &(1..).zip(texts).collect::<Vec<_>>())
-    } else {
-        let wallet = docs.iter().map(|d| Imported::import(d).unwrap()).collect();
-        (req("", 1).issuers, wallet)
-    };
-    let wallet: Vec<_> = wallet.iter().collect();
-    let inputs = Inputs {
-        min_registry: 1,
-        ..Default::default()
-    };
+    let wallet = Wallet::new(docs, pq);
     let mut accepted = 0;
     for seed in seeds {
-        let (text, keys) = query(&mut StdRng::seed_from_u64(seed));
-        let text = format!("{XSD}{text}");
-        let mut r = req(&text, docs.len() as u8);
-        r.issuers = issuers.clone();
-        // Post-quantum proofs are larger, and so are their requests.
-        r.max_bytes = 1 << 21;
-        r.max_results = 32;
-        if spargebra::SparqlParser::new()
-            .parse_query(&r.query)
-            .is_err()
-        {
+        let Some((r, p, keys)) = wallet.exchange(&mut StdRng::seed_from_u64(seed)) else {
             continue;
-        }
-        let mut plan = r.admit(r.verification_key);
-        if let Err(Error::NeededConditions(needed)) = &plan {
-            r.checks.conditions = needed.to_vec();
-            plan = r.admit(r.verification_key);
-        }
-        let Ok(plan) = plan else { continue };
-        let p = match Relation::select(&r, &plan, &wallet, &inputs) {
-            Ok(p) => p,
-            // A blank key, a text that is too long, or too many rows.
-            Err(Error::OutsideConditions(_) | Error::TooManyRows) => continue,
-            Err(e) => panic!("{seed}: {e:?} {text}"),
         };
+        let text = &r.query;
         if accepted % every == 0 {
-            let holds = if pq {
-                registry::satisfied_pq(p.clone())
-            } else {
-                valid(&local(r.shape().unwrap()), p.clone())
-            };
-            assert!(holds, "{seed}: {text}");
+            assert!(holds(&wallet.template(&r), p.clone()), "{seed}: {text}");
         }
         accepted += 1;
         let release = &p.statement.release;
@@ -419,7 +452,7 @@ fn accepted(seeds: Range<u64>, docs: &[Credential], pq: bool, every: usize) -> u
             compare_expressions(&r, &graph, &p);
             continue;
         };
-        let plain = answer(&graph, &r.query);
+        let plain = answer(&graph, text);
         let rows = one_label(&select.rows);
         let Some(keys) = keys else {
             assert_eq!(bag(&rows), bag(&plain), "{seed}: {text}");
@@ -438,6 +471,128 @@ fn accepted(seeds: Range<u64>, docs: &[Credential], pq: bool, every: usize) -> u
         }
     }
     accepted
+}
+
+/// Another table than the honest one, with terms of its own and of `pool`.
+fn change_rows(r: &mut StdRng, honest: &Rows, columns: usize, pool: &[Term]) -> Rows {
+    let mut rows = honest.clone();
+    let n = rows.len();
+    let cell = |r: &mut StdRng| r.gen_bool(0.7).then(|| pool.choose(r).unwrap().clone());
+    if n == 0 || r.gen_bool(0.1) {
+        let row = (0..columns).map(|_| cell(r)).collect();
+        rows.insert(r.gen_range(0..=n), row);
+        return rows;
+    }
+    let (i, j) = (r.gen_range(0..n), r.gen_range(0..n));
+    match r.gen_range(0..8) {
+        0 => drop(rows.remove(i)),
+        1 => rows.insert(i, honest[i].clone()),
+        2 => rows[i].clone_from(&honest[j]),
+        3 => rows.swap(i, j),
+        k if columns > 0 => {
+            let c = r.gen_range(0..columns);
+            rows[i][c] = match k {
+                4 => None,
+                5 => honest[j][c].clone(),
+                _ => cell(r),
+            };
+        }
+        _ => (),
+    }
+    rows
+}
+
+/// The statement with another answer, if a verifier would read that answer.
+/// The labels stay those of the honest one.
+fn claim(r: &mut StdRng, honest: &Relation, pool: &[Term]) -> Option<Relation> {
+    let program = honest.statement.shape.program.as_ref()?;
+    let release = &honest.statement.release;
+    let mut p = honest.clone();
+    if let Some(select) = &release.select {
+        let mut select = select.clone();
+        select.rows = change_rows(r, &select.rows, select.variables.len(), pool);
+        // Without ORDER BY the verifier wants its own order.
+        let tries = if program.ordered_result() { 1 } else { 100 };
+        p.statement.release = (0..tries).find_map(|_| {
+            let release = program.release(Some(select.clone())).ok();
+            select.rows.shuffle(r);
+            release
+        })?;
+    } else if let Some(graph) = &release.graph {
+        let mut lines: Vec<String> = graph.nquads().lines().map(Into::into).collect();
+        let subject = ["_:c14n0", "<urn:s0>", "<urn:s1>"].choose(r).unwrap();
+        let predicate = ["account", "amount", "category"].choose(r).unwrap();
+        let line = match lines.choose(r) {
+            Some(line) if r.gen_bool(0.7) => {
+                let mut words = line.splitn(3, ' ').map(Into::into).collect::<Vec<String>>();
+                if r.gen() {
+                    words[0] = (*subject).into();
+                } else {
+                    words[2] = format!("{} .", pool.choose(r).unwrap());
+                }
+                words.join(" ")
+            }
+            _ => format!(
+                "{subject} <urn:payments:{predicate}> {} .",
+                pool.choose(r).unwrap()
+            ),
+        };
+        if !lines.is_empty() && r.gen_bool(0.7) {
+            lines.remove(r.gen_range(0..lines.len()));
+        }
+        if r.gen_bool(0.7) {
+            lines.push(line);
+        }
+        lines.sort();
+        lines.dedup();
+        let text: String = lines.iter().map(|line| format!("{line}\n")).collect();
+        let graph = crate::Construct::from_nquads(&text).ok()?;
+        p.statement.release = program.checked(None, Some(graph)).ok()?;
+    } else {
+        p.statement.answer = !p.statement.answer;
+        return Some(p);
+    }
+    let changed = &mut p.statement;
+    changed.release.labels.clone_from(&release.labels);
+    changed.answer = match (&changed.release.select, &changed.release.graph) {
+        (Some(select), _) => !select.rows.is_empty(),
+        (_, graph) => graph.as_ref().is_some_and(|g| !g.is_empty()),
+    };
+    let same = match (&release.select, &changed.release.select) {
+        (Some(a), Some(b)) if program.ordered_result() => a.rows == b.rows,
+        (Some(a), Some(b)) => bag(&a.rows) == bag(&b.rows),
+        _ => release.graph == changed.release.graph,
+    };
+    (!same).then_some(p)
+}
+
+/// How many wrong answers the circuits of the queries refuse.
+fn refused(seeds: Range<u64>, docs: &[Credential], pq: bool, each: usize) -> usize {
+    let graph = sparq_core::Graph::load_str(&docs[0].document, "nt").unwrap();
+    let mut pool: Vec<Term> = answer(&graph, "SELECT DISTINCT ?v { ?s ?p ?v }")
+        .into_iter()
+        .flatten()
+        .flatten()
+        .collect();
+    pool.extend((0..8).map(|n| Term::from(oxrdf::Literal::from(n))));
+    let wallet = Wallet::new(docs, pq);
+    let mut refused = 0;
+    for seed in seeds {
+        let random = &mut StdRng::seed_from_u64(seed);
+        let Some((r, p, _)) = wallet.exchange(random) else {
+            continue;
+        };
+        let t = wallet.template(&r);
+        for _ in 0..each {
+            let Some(changed) = claim(random, &p, &pool) else {
+                continue;
+            };
+            let shown = format!("{:?}", changed.statement.release.select);
+            assert!(!holds(&t, changed), "{seed}: {} {shown}", r.query);
+            refused += 1;
+        }
+    }
+    refused
 }
 
 /// Every datatype that the method reads, some of them in one column.
@@ -501,4 +656,21 @@ fn random_queries_have_the_engines_answer() {
     assert!(accepted(150..250, &two, false, 10) > 30);
     assert!(accepted(250..400, &one, true, 10) > 50);
     assert!(accepted(400..500, &two, true, 10) > 30);
+}
+
+#[test]
+fn a_wrong_answer_is_refused() {
+    let (one, two) = (vec![mixed()], vec![mixed(), payments(2, 3)]);
+    if let Ok(range) = std::env::var("WRONG_ANSWERS") {
+        let (from, to) = range.split_once("..").unwrap();
+        let seeds = from.parse().unwrap()..to.parse().unwrap();
+        for (docs, pq) in [(&one, false), (&two, false), (&one, true), (&two, true)] {
+            let n = refused(seeds.clone(), docs, pq, 8);
+            println!("{} credentials, post-quantum {pq}: {n}", docs.len());
+        }
+        return;
+    }
+    assert!(refused(0..40, &one, false, 2) > 20);
+    assert!(refused(40..60, &two, false, 2) > 5);
+    assert!(refused(60..100, &one, true, 2) > 20);
 }
