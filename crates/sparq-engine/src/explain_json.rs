@@ -314,6 +314,9 @@ fn plan_from_pattern(
     cap: Option<usize>,
 ) -> Result<PlanNode, String> {
     use spargebra::algebra::GraphPattern as G;
+    if let Some(plan) = exec::filter_before_bind(p) {
+        return plan_from_pattern(graphs, &plan, None);
+    }
     if exec::is_conjunctive(p) {
         let mut operator = exec::trace_label(p, true);
         let estimated = match graphs.active {

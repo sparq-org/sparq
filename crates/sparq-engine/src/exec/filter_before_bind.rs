@@ -1,0 +1,244 @@
+//! Move independent FILTER conjuncts into the BGP below a chain of BINDs.
+//! Execution and both planning-only EXPLAIN formats use the same rewrite.
+
+use super::*;
+
+/// A FILTER accepts a row exactly when every top-level conjunct has true EBV.
+/// False and expression errors both drop the row. Whole-query failures are
+/// different: skipping a BIND or changing short-circuit order could hide one.
+/// Check every expression, including the ones that will stay above BIND.
+pub(crate) fn filter_before_bind(pattern: &GraphPattern) -> Option<GraphPattern> {
+    use GraphPattern::{Bgp, Extend, Filter};
+
+    let Filter { expr, inner } = pattern else {
+        return None;
+    };
+    if !matches!(inner.as_ref(), Extend { .. })
+        || trace::enabled()
+        || !filter_reordering_allowed()
+        || budget::working_set_limited()
+        || !can_skip_expression(expr)
+    {
+        return None;
+    }
+    #[cfg(feature = "read-trace")]
+    if view::trace().is_some() {
+        return None;
+    }
+
+    let mut base = inner.as_ref();
+    let mut binds = Vec::new();
+    while let Extend {
+        inner,
+        variable,
+        expression,
+    } = base
+    {
+        if !can_skip_expression(expression) {
+            return None;
+        }
+        binds.push((variable, expression));
+        base = inner;
+    }
+    // Don't fuse a pre-existing filter that might have side effects, or
+    // cross any scope boundary. Only variables of this BGP are available.
+    let Bgp { .. } = base else {
+        return None;
+    };
+    let mut available = FxHashSet::default();
+    collect_pattern_vars(base, &mut available);
+    for (variable, _) in &binds {
+        available.remove(*variable);
+    }
+
+    let conjuncts = split_and(expr);
+    // A balanced boolean expression can be much wider than it is deep.
+    // Bound the extra operator depth when turning its leaves into filters.
+    if conjuncts.len() > 64 {
+        return None;
+    }
+    let (early, late): (Vec<_>, Vec<_>) = conjuncts
+        .into_iter()
+        .partition(|e| filter_scope_ok(e, &available));
+    if early.is_empty() {
+        return None;
+    }
+
+    // Separate filters let the existing scan planner recognise each comparison.
+    // Rebuilding from the inside out preserves the order of dependent BINDs.
+    let filter = |inner, expr: &Expression| Filter {
+        expr: expr.clone(),
+        inner: Box::new(inner),
+    };
+    let mut plan = early.into_iter().fold(base.clone(), filter);
+    for (variable, expression) in binds.into_iter().rev() {
+        plan = Extend {
+            inner: Box::new(plan),
+            variable: variable.clone(),
+            expression: expression.clone(),
+        };
+    }
+    Some(late.into_iter().fold(plan, filter))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{explain, explain_analyze, query, QueryBudget};
+    use spargebra::Query;
+
+    const QUERY: &str = r#"SELECT * WHERE {
+        ?s <urn:v> ?n
+        BIND(CONCAT(STR(?s), "x") AS ?m)
+        FILTER(?n = 5)
+    }"#;
+
+    fn data() -> Graph {
+        Graph::load_str(
+            "<urn:a> <urn:v> 4 . <urn:b> <urn:v> 5 . <urn:c> <urn:v> 6 .",
+            "turtle",
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn only_matching_rows_reach_bind() {
+        let graph = data();
+        let parsed = crate::PreparedQuery::parse(QUERY).unwrap();
+        let Query::Select { pattern, .. } = parsed.query() else {
+            unreachable!()
+        };
+        let mut local = LocalVocab::for_dataset(&graph);
+        let rows = eval_graph_pattern(&graph, &mut local, pattern).unwrap();
+        assert_eq!(rows.rows.len(), 1);
+        // Interned terms record the actual BIND output, including values
+        // the old plan discarded. No timing or test-only optimizer switch.
+        assert_eq!(
+            local.terms,
+            [Term::Literal(Literal::new_simple_literal("urn:bx"))]
+        );
+        let plan = explain(&graph, QUERY).unwrap();
+        assert!(plan.contains("filter ?n = 5 pushed into scan"), "{plan}");
+        let analyzed = explain_analyze(&graph, QUERY).unwrap();
+        assert!(analyzed.contains("Extend (BIND ?m)  rows=3"), "{analyzed}");
+    }
+
+    #[test]
+    fn mixed_conjuncts_keep_bind_dependencies_and_unbound_values() {
+        let graph = data();
+        let text = r#"SELECT ?s ?m ?k WHERE {
+            ?s <urn:v> ?n
+            BIND(?n - 4 AS ?m)
+            BIND(1 / ?m AS ?k)
+            FILTER((!BOUND(?k) || ?k = 1) && ?n <= 5 && ?m >= 0)
+        } ORDER BY ?s"#;
+        let result = query(&graph, text).unwrap();
+        assert_eq!(result.rows.len(), 2);
+        assert!(result.rows[0][2].is_none());
+        assert!(result.rows[1][2].is_some());
+        let plan = explain(&graph, text).unwrap();
+        assert!(plan.contains("filter ?n <= 5 pushed into scan"), "{plan}");
+        assert!(
+            plan.find("Filter ").unwrap() < plan.find("Extend / BIND").unwrap(),
+            "{plan}"
+        );
+    }
+
+    #[cfg(feature = "explain-json")]
+    #[test]
+    fn structured_explain_shows_the_same_order() {
+        let plan = crate::explain_plan(&data(), QUERY).unwrap();
+        let bind = &plan.children[0];
+        assert_eq!(bind.operator, "Extend (BIND ?m)");
+        assert!(bind.children[0].operator.contains("1 filters"));
+        let analyzed = crate::explain_plan_analyze(&data(), QUERY).unwrap();
+        assert_eq!(analyzed.children[0].operator, "Filter");
+        assert_eq!(analyzed.children[0].children[0].actual, Some(3));
+    }
+
+    #[test]
+    fn multiple_early_filters_preserve_duplicate_solutions() {
+        let graph =
+            Graph::load_str("<urn:a> <urn:v> 5, 6, 7 . <urn:b> <urn:v> 5 .", "turtle").unwrap();
+        let text = r#"SELECT ?m WHERE {
+            ?s <urn:v> ?n
+            BIND(CONCAT(STR(?s), "x") AS ?m)
+            FILTER(?n >= 5 && ?n < 7 && STRSTARTS(STR(?s), "urn:a"))
+        }"#;
+        let rows = query(&graph, text).unwrap().rows;
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0], rows[1]);
+        assert_eq!(
+            rows[0][0],
+            Some(Term::Literal(Literal::new_simple_literal("urn:ax")))
+        );
+        let plan = explain(&graph, text).unwrap();
+        assert!(plan.contains("filter ?n >= 5 pushed into scan"), "{plan}");
+    }
+
+    #[test]
+    fn aborts_are_not_hidden() {
+        for body in [
+            "BIND(<urn:missing>(?n) AS ?m) FILTER(?n = 0)",
+            "BIND(?n AS ?m) FILTER(<urn:missing>(?m) && ?n = 0)",
+            "BIND(?n AS ?m) FILTER(?n = 0 && <urn:missing>(?m))",
+        ] {
+            let text = format!("SELECT * {{ ?s <urn:v> ?n {body} }}");
+            let plan = explain(&data(), &text).unwrap();
+            assert!(!plan.contains("pushed into scan"), "{plan}");
+            if !body.contains("0 &&") {
+                let error = query(&data(), &text).unwrap_err();
+                assert!(error.contains("urn:missing"), "{error}");
+            }
+        }
+    }
+
+    #[test]
+    fn volatile_calls_exists_and_dependent_disjunction_stay_put() {
+        for body in [
+            "BIND(RAND() AS ?m) FILTER(?n = 5)",
+            "BIND(?n AS ?m) FILTER(?n = 5 && RAND() > 0)",
+            "BIND(?n AS ?m) FILTER(?n = 5 && EXISTS { ?s <urn:v> ?m })",
+            "BIND(?n AS ?m) FILTER(?n = 5 || ?m = 4)",
+            "BIND(?n AS ?m) FILTER(BOUND(?m))",
+        ] {
+            let text = format!("SELECT * {{ ?s <urn:v> ?n {body} }}");
+            let plan = explain(&data(), &text).unwrap();
+            assert!(
+                plan.find("Filter ").unwrap() < plan.find("Extend / BIND").unwrap(),
+                "{plan}"
+            );
+        }
+    }
+
+    #[test]
+    fn capacity_and_canonical_settings_keep_the_original_plan() {
+        let graph = data();
+        for budget in [
+            QueryBudget {
+                strict_numeric_capacity: true,
+                ..Default::default()
+            },
+            QueryBudget {
+                temporal_year_range: Some((1900, 2100)),
+                ..Default::default()
+            },
+            QueryBudget {
+                max_rows: Some(1),
+                ..Default::default()
+            },
+            QueryBudget {
+                max_bytes: Some(1024),
+                ..Default::default()
+            },
+            #[cfg(feature = "canonical-answers")]
+            QueryBudget {
+                canonical_answers: true,
+                ..Default::default()
+            },
+        ] {
+            let plan = budget::with_budget(&budget, || explain(&graph, QUERY)).unwrap();
+            assert!(!plan.contains("pushed into scan"), "{plan}");
+        }
+    }
+}

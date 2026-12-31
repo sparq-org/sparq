@@ -2814,6 +2814,11 @@ pub(super) fn eval_pattern_to(
     sink: Option<&mut Sink>,
 ) -> Result<Bindings, String> {
     budget::check(0)?; // coarse cooperative cancellation: once per operator entry
+    if !local.substitute_exists_domains && local.correlation.is_empty() {
+        if let Some(plan) = filter_before_bind(p) {
+            return eval_graph_pattern(graph, local, &plan);
+        }
+    }
     if !local.substitute_exists_domains && is_conjunctive(p) {
         let mut patterns = Vec::new();
         let mut filters = Vec::new();

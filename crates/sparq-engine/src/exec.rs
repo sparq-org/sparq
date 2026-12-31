@@ -77,7 +77,6 @@ fn ordered_reads_allowed(graph: &Graph) -> bool {
 
 /// Filter pushdown can change which operands are evaluated. Each caller
 /// checks the working-set policy once it has a plan.
-#[cfg(any(feature = "algebra-rewrite", feature = "value-join", feature = "spatial-join"))]
 fn filter_reordering_allowed() -> bool {
     #[cfg(feature = "zk")]
     if crate::zk::enabled() {
@@ -678,6 +677,9 @@ use sjoin::{key_hash, JOIN_PARTS};
 /// Bag equivalence, physical scan counts, and real-query reachability for bind joins.
 #[cfg(test)]
 mod bind_join_run_grouping;
+
+mod filter_before_bind;
+pub(crate) use self::filter_before_bind::filter_before_bind;
 
 mod compose;
 use self::compose::*;
