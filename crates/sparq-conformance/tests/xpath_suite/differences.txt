@@ -128,12 +128,12 @@ fn/substring.xml K-SubstringFunc-11
 fn/substring.xml K-SubstringFunc-13
 fn/substring.xml K-SubstringFunc-14
 
-# SUM and AVG take only numbers, and AVG of nothing is 0 (SPARQL 1.1 §18.5.1).
-fn/avg.xml fn-avg-mix-args-002
+# AVG of nothing is 0 (SPARQL 1.1 §18.5.1).
 fn/avg.xml fn-avg-mix-args-003
 fn/avg.xml fn-avg-2
-fn/avg.xml cbcl-avg-004
-fn/avg.xml cbcl-avg-006
+
+# So many years are out of range, and AVG passes over a member without a value.
+fn/avg.xml cbcl-avg-003
 
 # MIN and MAX compare values of different types by the order of ORDER BY (SPARQL 1.1 §18.5.1.5).
 fn/max.xml K-SeqMAXFunc-21
@@ -227,6 +227,8 @@ op/duration-equal.xml K-DurationEQ-59
 op/duration-equal.xml K-DurationEQ-60
 
 # A sum of durations with months and with days is an xsd:duration. XPath has a type error.
+fn/sum.xml fn-sum-7
+fn/sum.xml fn-sum-9
 op/subtract-yearMonthDurations.xml K-YearMonthDurationSubtract-4
 op/subtract-yearMonthDurations.xml K-YearMonthDurationSubtract-5
 op/subtract-yearMonthDurations.xml K-YearMonthDurationSubtract-6
