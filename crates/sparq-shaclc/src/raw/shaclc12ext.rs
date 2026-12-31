@@ -292,10 +292,17 @@ fn esc_str_short(s: &str) -> Cow<'_, str> {
 }
 
 fn esc_str_long(s: &str) -> String {
-    let mut out = s.replace('\\', "\\\\").replace("\"\"\"", "\\\"\"\"");
-    if out.ends_with('"') {
-        out.pop();
-        out.push_str("\\\"");
+    let mut out = String::with_capacity(s.len() + 8);
+    let mut chars = s.chars().peekable();
+    let mut after_quote = false;
+    while let Some(c) = chars.next() {
+        // no two bare quotes in a row, and none before the closing ones
+        let escape = c == '\\' || (c == '"' && (after_quote || chars.peek().is_none()));
+        if escape {
+            out.push('\\');
+        }
+        after_quote = c == '"' && !escape;
+        out.push(c);
     }
     out
 }
@@ -1820,6 +1827,8 @@ struct Machine<'i, F: FnMut(Triple)> {
     is_final: bool,
     tk: u16,
     ts: usize,
+    /// start of the token before the current one
+    last_ts: usize,
     te: usize,
     t_esc: bool,
     t_m0: isize,
@@ -1916,6 +1925,7 @@ impl<'i, F: FnMut(Triple)> Machine<'i, F> {
             is_final: true,
             tk: 0,
             ts: 0,
+            last_ts: 0,
             te: 0,
             t_esc: false,
             t_m0: -1,
@@ -2036,7 +2046,11 @@ impl<'i, F: FnMut(Triple)> Machine<'i, F> {
     }
 
     fn perr(&self, code: &'static str) -> PErr {
-        let (l, c) = self.line_col(self.ts);
+        self.perr_at(self.ts, code)
+    }
+
+    fn perr_at(&self, at: usize, code: &'static str) -> PErr {
+        let (l, c) = self.line_col(at);
         PErr::Syntax(SyntaxError { message: format!("parse error at line {l}:{c}"), line: l, column: c, code: Some(code) })
     }
 
@@ -2080,6 +2094,7 @@ fn next_token(&mut self) -> Result<(), PErr> {
         { let e = m_SKIP_COMMENT(inp, self.pos, &mut fl); if e > self.pos as isize { self.pos = e as usize; continue; } }
         break;
     }
+    self.last_ts = self.ts;
     self.ts = self.pos;
     if self.pos >= len {
         if !self.is_final { return Err(PErr::Incomplete); }
@@ -3095,13 +3110,13 @@ T_ATPNAME_LN => {
 let a_0: Rc<str> = Rc::from(&self.inp[self.ts + 1..(self.t_m0 as usize) - 1]);
 let a_1: Rc<str> = if self.t_esc { rc_from_string(unesc_local(&self.inp[(self.t_m0 as usize)..self.te])) } else { Rc::from(&self.inp[(self.t_m0 as usize)..self.te]) };
 self.next_token()?;
-if !(self.env_prefixes.contains_key(a_0.as_ref())) { return Err(self.perr("UNDECLARED_PREFIX")); }
+if !(self.env_prefixes.contains_key(a_0.as_ref())) { return Err(self.perr_at(self.last_ts, "UNDECLARED_PREFIX")); }
 _v = expand_pn(&self.env_prefixes, a_0.as_ref(), a_1.as_ref());
 }
 T_ATPNAME_NS => {
 let a: Rc<str> = Rc::from(&self.inp[self.ts + 1..self.te - 1]);
 self.next_token()?;
-if !(self.env_prefixes.contains_key(a.as_ref())) { return Err(self.perr("UNDECLARED_PREFIX")); }
+if !(self.env_prefixes.contains_key(a.as_ref())) { return Err(self.perr_at(self.last_ts, "UNDECLARED_PREFIX")); }
 _v = expand_pn(&self.env_prefixes, a.as_ref(), "");
 }
 _ => {
@@ -3568,13 +3583,13 @@ T_PNAME_LN => {
 let n_0: Rc<str> = Rc::from(&self.inp[self.ts..(self.t_m0 as usize) - 1]);
 let n_1: Rc<str> = if self.t_esc { rc_from_string(unesc_local(&self.inp[(self.t_m0 as usize)..self.te])) } else { Rc::from(&self.inp[(self.t_m0 as usize)..self.te]) };
 self.next_token()?;
-if !(self.env_prefixes.contains_key(n_0.as_ref())) { return Err(self.perr("UNDECLARED_PREFIX")); }
+if !(self.env_prefixes.contains_key(n_0.as_ref())) { return Err(self.perr_at(self.last_ts, "UNDECLARED_PREFIX")); }
 _v = expand_pn(&self.env_prefixes, n_0.as_ref(), n_1.as_ref());
 }
 T_PNAME_NS => {
 let n: Rc<str> = Rc::from(&self.inp[self.ts..self.te - 1]);
 self.next_token()?;
-if !(self.env_prefixes.contains_key(n.as_ref())) { return Err(self.perr("UNDECLARED_PREFIX")); }
+if !(self.env_prefixes.contains_key(n.as_ref())) { return Err(self.perr_at(self.last_ts, "UNDECLARED_PREFIX")); }
 _v = expand_pn(&self.env_prefixes, n.as_ref(), "");
 }
 _ => {
