@@ -282,12 +282,12 @@ impl McpServer {
         })
     }
 
-    /// The `tools/list` result: every advertised tool's `name`/`description`/
-    /// `inputSchema`. `update` appears here only when update is enabled.
+    /// The `tools/list` result: every advertised tool's `name`/`description`/`inputSchema`,
+    /// and whether it only reads. `update` appears here only when update is enabled.
     fn tools_list_result(&self) -> Value {
         let tools: Vec<Value> = tools::advertised(self)
             .iter()
-            .map(|t| t.to_json())
+            .map(|t| t.listing(!(self.allow_update() && tools::can_write(t.name))))
             .collect();
         json!({ "tools": tools })
     }

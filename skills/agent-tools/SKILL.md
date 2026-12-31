@@ -320,7 +320,9 @@ leak — the same class the Solid Notifications reconnect contract asks clients 
 reconcile by re-reading). v1 requires a subscribed topic to exist at subscribe time.
 
 Every tool ships a proper MCP `inputSchema` (JSON-Schema). `tools/list` returns
-`name` / `description` / `inputSchema` per tool. A `tools/call` result is the MCP
+`name` / `description` / `inputSchema` per tool, and `annotations.readOnlyHint`: `true` for
+each tool that cannot change data, so that a client need not ask before each call. A
+`tools/call` result is the MCP
 `CallToolResult` shape (`content` text item + `isError`); a bad SPARQL string is an MCP
 **tool error** (`isError: true`), not a JSON-RPC protocol error, so the agent can read it
 and retry.

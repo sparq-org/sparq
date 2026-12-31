@@ -254,6 +254,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **sparq-mcp:** an invalid request is answered under its own id, and a request with the id
   `null` is no longer taken for a notification. Text that is not JSON has the error code
   `-32700`, and a response gets no answer. (#2874)
+- **sparq-mcp:** `tools/list` says which tools only read (`readOnlyHint`). Without this hint,
+  clients take every tool for one that may delete data, and ask before each call. (#2874)
 - **sparq-mcp, feature `solid`:** `resource_put` and `container_create` refuse names with a
   fragment or with `.` and `..` segments, and names that differ only in the last slash from an
   existing resource. Blank nodes with the same label in two documents are no longer one node
