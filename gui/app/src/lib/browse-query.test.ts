@@ -7,6 +7,7 @@ import assert from "node:assert/strict";
 
 import {
   classFacetQuery,
+  entityTableQuery,
   entityBlankNodesQuery,
   expandPrefixedName,
   hasFilter,
@@ -129,4 +130,15 @@ test("blank nodes are found through what names them", () => {
   assert.ok(nested.includes("?b1 ?q2 ?s . FILTER(isBlank(?s))"));
   // The result and both steps are distinct, so each node is read once.
   assert.equal(nested.match(/SELECT DISTINCT/g)?.length, 3);
+});
+
+test("the table counts a statement shared by several graphs once", () => {
+  assert.match(entityTableQuery({ kind: "all" }, "urn:a"), /^SELECT DISTINCT \?p \?o WHERE/);
+});
+
+test("value filters treat language tag case as insignificant", () => {
+  const value = (language: string): BrowseFilter => ({
+    kind: "value", predicate: "urn:p", value: { type: "literal", value: "hi", "xml:lang": language },
+  });
+  assert.deepEqual(toggleFilter([value("en-US")], value("en-us")), []);
 });

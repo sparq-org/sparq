@@ -24,12 +24,11 @@ use sparq_core::Graph;
 
 let local = Graph::default();
 // Strict mode: only the listed host is dialled; every other host is refused.
-// (`with_service_egress_allow` only blocks private addresses, so it is not enough
-// for untrusted queries.)
+// `with_service_egress_allow` alone still permits public endpoints.
 let out = with_service_egress_policy(true, ["sparql.example.org".to_string()], || {
     query(&local, "SELECT * WHERE { SERVICE <https://sparql.example.org/> { ?s ?p ?o } }")
 });
-// (`out` is a transport error here — there is no live endpoint in the doctest.)
+// Replace the example host in both places with your endpoint.
 let _ = out;
 ```
 
@@ -49,21 +48,19 @@ let _ = out;
   join variables are already bound, a *block* of those bindings is pushed as a `VALUES`
   clause so the remote returns only rows that can survive the local join (brTPF/FedX bound
   join). Result-preserving; falls back to the bare pattern when it does not apply.
-- **SSRF egress policy** — a deny-by-default allowlist enforced on the **resolved** IP
-  (DNS-rebinding-safe, via a ureq `Resolver` wrapper) and mirrored as a pure
-  `allowlist_entry_permits` predicate the server + federation client reuse. The agent
+- **SSRF egress policy** — the engine allows public addresses by default. The server
+  uses strict allowlist mode. The ureq `Resolver` checks resolved addresses, and
+  the federation client reuses `allowlist_entry_permits` for host and port matching. The agent
   ignores proxy environment variables (`HTTP_PROXY`, `HTTPS_PROXY`, `ALL_PROXY`), so the
   address the resolver vets is always the address it dials.
-- **`service`** *(feature, off by default)* — gates the whole client. When off, the crate
-  compiles **empty** and pulls in **zero** dependencies, so the default and wasm builds of
-  `sparq-engine` are byte-identical to before the split.
+- **`service`** *(feature, off by default)* — gates the whole client. When off, the
+  crate exports no client. Its dependencies on `sparq-core` and `oxrdf` remain.
 
 ### Opt-in by construction
 
-Nothing in sparq's default native build or the wasm artifact compiles this crate:
-`sparq-engine` pulls it in only behind its off-by-default `service` feature, as an optional
-dependency, and the ureq HTTP client is additionally `cfg(not(wasm32))`-gated so no HTTP/TLS
-stack ever enters the browser bundle. The crate is `#![forbid(unsafe_code)]`.
+The workspace builds this crate by default with the client off. `sparq-engine` pulls
+it in only through `service`. The ureq HTTP client is excluded on `wasm32`.
+The crate is `#![forbid(unsafe_code)]`.
 
 ## 📚 Learn more
 

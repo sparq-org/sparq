@@ -7,9 +7,9 @@ trusts, exchanged for an access token.
 ## 🚀 Quickstart
 
 ```bash
-# Trusted identity providers: entity id -> PEM certificate, PEM public key or public JWK
-echo '{"https://idp.example/": "-----BEGIN CERTIFICATE-----..."}' > idps.json
-SOLID_SERVER_LWS_SAML_IDPS_FILE=idps.json cargo run -p sparq-lws-core --features authn-saml
+# Map each trusted entity ID to a PEM certificate, PEM public key or public JWK string in idps.json.
+SOLID_SERVER_PROTOCOL=lws SOLID_SERVER_LWS_SAML_IDPS_FILE=idps.json \
+  cargo run -p sparq-lws-core --features authn-saml
 cargo test -p sparq-lws-authn-saml
 ```
 
@@ -18,7 +18,7 @@ cargo test -p sparq-lws-authn-saml
 - `Saml::new` takes the trusted identity providers and checks every key at start-up.
 - `Saml::from_env` reads them from the JSON file `SOLID_SERVER_LWS_SAML_IDPS_FILE` names.
 - In `sparq-lws-core`, the `authn-saml` feature builds the suite in and offers it when that
-  file is set.
+  file contains a nonempty JSON object and the suite is selected.
 
 ## 📚 Learn more
 

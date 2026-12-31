@@ -88,7 +88,7 @@ export function graphTermLabel(t: RdfTerm, depth = 0): string {
 }
 
 function isReification(st: RdfStatement): boolean {
-  return st.p.kind === "iri" && st.p.value === RDF_REIFIES && st.o.kind === "triple";
+  return st.p.kind === "iri" && unescapeNT(st.p.value) === RDF_REIFIES && st.o.kind === "triple";
 }
 
 /** What is on screen already, and so stays there. */
