@@ -95,9 +95,11 @@ export function pushRecentQuery(
  */
 export function previewQuery(query: string, max = 64): string {
   const oneLine = query.replace(/\s+/g, " ").trim();
-  if (oneLine.length <= max) return oneLine;
+  if (max <= 0) return "";
+  const chars = Array.from(oneLine);
+  if (chars.length <= max) return oneLine;
   // Reserve one char for the ellipsis so the visible width stays <= `max`.
-  return `${oneLine.slice(0, Math.max(0, max - 1))}…`;
+  return `${chars.slice(0, max - 1).join("")}…`;
 }
 
 /**

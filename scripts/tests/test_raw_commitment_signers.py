@@ -15,10 +15,9 @@ import tempfile
 import unittest
 from pathlib import Path
 
-import yaml
-
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import _side_checks  # noqa: E402
+from _yaml_seam import yaml_or_local_skip  # noqa: E402
 
 REPO_ROOT = Path(__file__).resolve().parent.parent.parent
 SCRIPT = REPO_ROOT / "scripts" / "check-raw-commitment-signers.py"
@@ -184,6 +183,7 @@ class TestInventory(unittest.TestCase):
 
 class TestWorkflow(unittest.TestCase):
     def test_audit_and_self_test_run_on_every_pr(self):
+        yaml = yaml_or_local_skip(whole_file=False)
         workflow = yaml.safe_load((REPO_ROOT / ".github/workflows/docs-quality.yml").read_text())
         for command in ("python3 scripts/check-raw-commitment-signers.py",
                         "python3 scripts/tests/test_raw_commitment_signers.py"):

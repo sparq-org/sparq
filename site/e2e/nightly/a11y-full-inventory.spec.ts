@@ -1,5 +1,5 @@
 // [SONNET-4.6] sq-izpab — NIGHTLY full-inventory AXE sweep: axe on EVERY site route in its
-// default load state (advisory, nightly lane only, never per-PR).
+// default load state, at desktop and phone width (advisory, nightly lane only, never per-PR).
 //
 // WHAT IT GUARDS. The P1 interactive-surface axe harness (e2e/a11y.spec.ts) covers key UI
 // states of the home hero + /download surfaces in their per-PR scan. This nightly companion
@@ -8,10 +8,8 @@
 // route is loaded in its DEFAULT render state (no interaction required) and scanned with
 // @axe-core/playwright pinned to the WCAG 2.1 A+AA rule tags.
 //
-// GATE SHAPE. Two-tier, matching a11y.spec.ts §3.1:
-//   * ZERO tier — serious + critical = HARD FAIL AT ZERO (unconditional, same as P1 spec).
-//   * MODERATE/MINOR counts are LOGGED per route (ratchet is a planned follow-up bead; first
-//     nightly run calibrates the ceiling — seed with A11Y_NIGHTLY_SEED=1, see below).
+// GATE SHAPE. Any finding fails, whatever its severity. No route had a moderate or minor one when
+// this was set (#3132), so there is no list of allowed counts to keep, unlike a11y.spec.ts §3.1.
 //
 // NIGHTLY LANE. Lives in e2e/nightly/ — only the `nightly-a11y` Playwright project (defined
 // only when SPARQ_NIGHTLY_A11Y=1, set by .github/workflows/nightly-full-sweep.yml) picks it
@@ -24,179 +22,57 @@
 // this spec run in smoke mode (--list) and in any environment without the bundle.
 //
 // NON-VACUITY. A dedicated test injects an unlabelled icon-button and asserts axe catches it
-// — if axe were silently disabled, every ZERO-tier check above would pass vacuously.
+// — if axe were silently disabled, every check above would pass vacuously. It also injects a
+// moderate finding, so the gate cannot go back to the severe ones only.
 //
-// ROUTE INVENTORY. Sourced from the same data modules as e2e/surface-sweep.spec.ts (PAPERS /
-// SPECS); the filesystem guard tests in surface-sweep validate the BENCHMARK_FAMILY_KEYS /
-// DEEP_SURFACE_SLUGS / SHOWCASE_SLUGS constants — those guard tests are NOT duplicated here.
-// When a new route is added to surface-sweep.spec.ts, add it to the inventory below too.
-// [SONNET-4.6] sq-yk2ho — /assurance, /assurance/served-conformance, /dogfooding added.
-//
-// NEXT STEPS (follow-up bead). Add moderate/minor ratchet: run once with A11Y_NIGHTLY_SEED=1
-// to populate bench/a11y-nightly-baseline.json, review the seeded counts, commit, then wire
-// the ceiling check alongside the existing ZERO tier.
+// ROUTE INVENTORY. ALL_ROUTES (support/routes.ts), the same list as surface-sweep.spec.ts, whose
+// guard tests compare it with src/app/.
 //
 // Design of record: research/web-gui-test-program.md §3.1 + §6.2.
 import { existsSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { AxeBuilder } from "@axe-core/playwright";
 import { test, expect, gotoAppReady, expectRunnerState } from "../support";
-import { WCAG_TAGS, formatViolations, countByImpact } from "../support/a11y";
-import { PAPERS } from "../../src/data/papers";
-import { SPECS } from "../../src/data/specs";
+import { WCAG_TAGS, formatViolations } from "../support/a11y";
+import { ALL_ROUTES } from "../support/routes";
 import type { Page } from "@playwright/test";
 
 // ── WASM presence check (same as a11y.spec.ts) ───────────────────────────────────────────
 const WASM_BUNDLE = fileURLToPath(new URL("../../public/wasm/sparq_wasm_bg.wasm", import.meta.url));
 const WASM_PRESENT = existsSync(WASM_BUNDLE);
 
-// ── Route inventory ───────────────────────────────────────────────────────────────────────
-// Each entry: path relative to the /sparq/ baseURL (include trailing slash), human name.
-// NOTE: keep in sync with surface-sweep.spec.ts when routes are added/removed (guard tests
-// for the inventory constants live in surface-sweep.spec.ts, NOT duplicated here).
+// ── Axe helper ────────────────────────────────────────────────────────────────────────────
 
-interface RouteEntry {
-  path: string;
-  name: string;
+/** Everything the WCAG 2.1 A+AA rules of axe find on the page. */
+async function findViolations(page: Page) {
+  return (await new AxeBuilder({ page }).withTags([...WCAG_TAGS]).analyze()).violations;
 }
 
-// Benchmark family keys — must stay in sync with BENCHMARK_FAMILY_KEYS in surface-sweep.spec.ts.
-const BENCHMARK_FAMILY_KEYS = [
-  "sparql",
-  "shacl",
-  "geo",
-  "fts",
-  "vector",
-  "reasoning",
-  "core",
-  "zk",
-  "solid",
-  "hdt",
-  "update",
-  "rsp",
-  "genai",
-  "gpu",
-] as const;
-
-// Surface deep-page slugs — must stay in sync with DEEP_SURFACE_SLUGS in surface-sweep.spec.ts.
-const DEEP_SURFACE_SLUGS = [
-  "sparql",
-  "data-formats",
-  "javascript-wasm",
-  "shacl",
-  "inference",
-] as const;
-
-// Showcase slugs — must stay in sync with SHOWCASE_SLUGS in surface-sweep.spec.ts.
-const SHOWCASE_SLUGS = [
-  "mpc-100k",
-  "solid-pairs",
-  "verifiable-credentials",
-  "zk-car-hire",
-] as const;
-
-// ── Static top-level routes ───────────────────────────────────────────────────────────────
-const STATIC_ROUTES: RouteEntry[] = [
-  { path: "", name: "/ (home, idle)" },
-  { path: "capabilities/", name: "/capabilities" },
-  { path: "app/", name: "/app" },
-  { path: "download/", name: "/download" },
-  { path: "examples/", name: "/examples" },
-  // [SONNET-4.6] sq-yk2ho — previously-unlinked content routes now in inventory.
-  { path: "assurance/", name: "/assurance" },
-  { path: "assurance/served-conformance/", name: "/assurance/served-conformance" },
-  { path: "assurance/jsonld-conformance/", name: "/assurance/jsonld-conformance" },
-  { path: "assurance/packages/", name: "/assurance/packages" },
-  { path: "capabilities/shacl-forms/", name: "/capabilities/shacl-forms" },
-  { path: "compare/", name: "/compare" },
-  { path: "deploy/", name: "/deploy" },
-  { path: "genai-retrieval/", name: "/genai-retrieval" },
-  { path: "dogfooding/", name: "/dogfooding" },
-];
-
-// ── Papers routes ─────────────────────────────────────────────────────────────────────────
-const PAPERS_ROUTES: RouteEntry[] = [
-  { path: "papers/", name: "/papers (index)" },
-  ...PAPERS.map((p) => ({ path: `papers/${p.slug}/`, name: `/papers/${p.slug}` })),
-];
-
-// ── Specs routes ──────────────────────────────────────────────────────────────────────────
-const SPECS_ROUTES: RouteEntry[] = [
-  { path: "specs/", name: "/specs (index)" },
-  ...SPECS.map((s) => ({ path: `specs/${s.slug}/`, name: `/specs/${s.slug}` })),
-];
-
-// ── Benchmarks routes ─────────────────────────────────────────────────────────────────────
-const BENCHMARKS_ROUTES: RouteEntry[] = [
-  { path: "benchmarks/", name: "/benchmarks (index)" },
-  ...BENCHMARK_FAMILY_KEYS.map((key) => ({
-    path: `benchmarks/${key}/`,
-    name: `/benchmarks/${key}`,
-  })),
-];
-
-// ── Surface deep-page routes ──────────────────────────────────────────────────────────────
-const SURFACE_ROUTES: RouteEntry[] = DEEP_SURFACE_SLUGS.map((slug) => ({
-  path: `surface/${slug}/`,
-  name: `/surface/${slug}`,
-}));
-
-// ── Showcase routes ───────────────────────────────────────────────────────────────────────
-const SHOWCASE_ROUTES: RouteEntry[] = SHOWCASE_SLUGS.map((slug) => ({
-  path: `showcase/${slug}/`,
-  name: `/showcase/${slug}`,
-}));
-
-// ── Complete inventory ────────────────────────────────────────────────────────────────────
-const ALL_ROUTES: RouteEntry[] = [
-  ...STATIC_ROUTES,
-  ...PAPERS_ROUTES,
-  ...SPECS_ROUTES,
-  ...BENCHMARKS_ROUTES,
-  ...SURFACE_ROUTES,
-  ...SHOWCASE_ROUTES,
-];
-
-// ── Axe helper: ZERO-tier check + count logging ───────────────────────────────────────────
-
-/** Run the WCAG 2.1 A+AA axe scan and HARD-FAIL on any serious/critical violation. */
-async function assertNoSeriousCritical(page: Page, routeName: string): Promise<void> {
-  const { violations } = await new AxeBuilder({ page })
-    .withTags([...WCAG_TAGS])
-    .analyze();
-
-  const blocking = violations.filter((v) => v.impact === "serious" || v.impact === "critical");
-  const counts = countByImpact(violations);
-
-  // Log moderate/minor for informational tracking (no ratchet in this first version).
-  if (counts.moderate > 0 || counts.minor > 0) {
-    // eslint-disable-next-line no-console
-    console.log(
-      `[a11y-inventory] ${routeName}: moderate=${counts.moderate} minor=${counts.minor} ` +
-        `(zero-tier green; moderate/minor ratchet is a follow-up bead)`,
-    );
-  }
-
+async function expectNoViolations(page: Page, routeName: string): Promise<void> {
+  const violations = await findViolations(page);
   expect(
-    blocking,
-    `\n[a11y-inventory ${routeName}] serious/critical WCAG 2.1 AA violation(s) — must be ZERO:\n` +
-      `${formatViolations(blocking)}\n`,
+    violations,
+    `\n[a11y-inventory ${routeName}] WCAG 2.1 AA violation(s):\n${formatViolations(violations)}\n`,
   ).toHaveLength(0);
 }
 
-// ── Parametrized full-inventory ZERO-tier sweep ───────────────────────────────────────────
+// ── Parametrized full-inventory sweep ─────────────────────────────────────────────────────
 
 for (const entry of ALL_ROUTES) {
-  test(`[a11y-inventory] ${entry.name} — ZERO serious/critical WCAG 2.1 AA`, async ({ page }) => {
+  test(`[a11y-inventory] ${entry.name} — no WCAG 2.1 AA violations`, async ({ page }) => {
     await gotoAppReady(page, entry.path);
-    await assertNoSeriousCritical(page, entry.name);
+    await entry.artifact?.(page);
+    await expectNoViolations(page, entry.name);
+    // On a phone, code and tables scroll sideways that fit on a wide screen.
+    await page.setViewportSize({ width: 390, height: 844 });
+    await expectNoViolations(page, `${entry.name} (phone)`);
   });
 }
 
 // ── Engine-gated state: home:results (WASM-computed) ─────────────────────────────────────
 // The per-PR a11y spec already covers home:results when WASM is present. This nightly entry
 // adds it to the full-inventory scan. Skip when the lean wasm bundle is absent.
-test("[a11y-inventory] / (home, WASM results state) — ZERO serious/critical WCAG 2.1 AA", async ({
+test("[a11y-inventory] / (home, WASM results state) — no WCAG 2.1 AA violations", async ({
   page,
 }) => {
   test.skip(!WASM_PRESENT, "wasm bundle absent — home:results needs the in-tab engine (build with npm run sync-wasm)");
@@ -208,36 +84,27 @@ test("[a11y-inventory] / (home, WASM results state) — ZERO serious/critical WC
   // [data-runner-surface='home'][data-runner-state='results'] never existed in the component,
   // so this test timed out ("element(s) not found") even though the engine reached results.
   await expectRunnerState(page, "home", "results");
-  await assertNoSeriousCritical(page, "/ (home, WASM results)");
+  await expectNoViolations(page, "/ (home, WASM results)");
 });
 
-// ── Non-vacuity: the scanner must CATCH a deliberately unlabelled icon-button ─────────────
-// Mirrors the non-vacuity check in e2e/a11y.spec.ts. If axe were silently disabled, every
-// ZERO-tier test above would pass vacuously.
-test("[a11y-inventory] harness non-vacuity — injected unlabelled icon-button is caught", async ({
+// ── Non-vacuity: the gate must CATCH a severe and a moderate finding ──────────────────────
+// Mirrors the non-vacuity check in e2e/a11y.spec.ts. If axe were silently disabled, every test
+// above would pass vacuously.
+test("[a11y-inventory] harness non-vacuity — an unlabelled button and a language mismatch are caught", async ({
   page,
 }) => {
   await gotoAppReady(page, "");
+  await expectNoViolations(page, "/ (before the probes)");
 
   await page.evaluate(() => {
     const probe = document.createElement("div");
-    probe.id = "a11y-nightly-nonvacuity-probe";
     probe.innerHTML =
       '<button type="button"><svg aria-hidden="true" width="16" height="16"></svg></button>';
     document.body.appendChild(probe);
+    document.documentElement.setAttribute("xml:lang", "fr");
   });
 
-  const { violations } = await new AxeBuilder({ page })
-    .withTags([...WCAG_TAGS])
-    .include("#a11y-nightly-nonvacuity-probe")
-    .analyze();
-
-  const buttonName = violations.find((v) => v.id === "button-name");
-  expect(
-    buttonName,
-    "axe did not catch the injected unlabelled icon-button — the nightly a11y harness is VACUOUS/misconfigured",
-  ).toBeTruthy();
-  expect(
-    buttonName && (buttonName.impact === "serious" || buttonName.impact === "critical"),
-  ).toBe(true);
+  const found = (await findViolations(page)).map((v) => `${v.impact} ${v.id}`);
+  expect(found.sort()).toEqual(["critical button-name", "moderate html-xml-lang-mismatch"]);
+  await expect(expectNoViolations(page, "/ (with the probes)")).rejects.toThrow(/button-name/);
 });
