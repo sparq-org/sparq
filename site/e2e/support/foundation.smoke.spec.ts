@@ -67,7 +67,7 @@ test.describe("E2E foundation (determinism harness + hermetic network)", () => {
   test("app-ready waits out a reload that is pending on a claimed document", async ({ page }) => {
     // Hold the shim's reload, so that the outgoing document stays claimed for as long as we look.
     await page.addInitScript("window.coi = { doReload: () => {} };");
-    await page.goto("", { waitUntil: "domcontentloaded" });
+    await page.goto("showcase/zk-car-hire/", { waitUntil: "domcontentloaded" });
     let ready = false;
     const barrier = waitForAppReady(page).then(() => (ready = true));
     await page.waitForFunction(() => navigator.serviceWorker.controller != null);

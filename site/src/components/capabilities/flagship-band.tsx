@@ -6,10 +6,10 @@
 // real /showcase/<slug> route. The lead card gets extra glow + a span. NO fabricated metrics:
 // the card shows only the honest blurb + tier badge; the proof itself runs on the linked page.
 
-import Link from "next/link";
 import { ArrowRight, Star } from "lucide-react";
 
 import { cn } from "@/lib/utils";
+import { Link } from "@/components/link";
 import { Badge } from "@/components/ui/badge";
 import { FLAGSHIPS, TIER_LABEL, TIER_VARIANT } from "@/data/surfaces";
 

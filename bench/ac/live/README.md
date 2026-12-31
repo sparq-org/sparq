@@ -10,24 +10,24 @@ It links `sparq-solid` (with `odrl-bridge` ON) and runs the real WAC/ACP/ODRL en
 
 - **W2 live**: builds a `PodStore` from the generator's intent table, materializes the auth
   view (WAC/ACP statically, ODRL through `materialize_odrl_policy` on a FRESH store per
-  request), and runs `query_as` for each expected decision. Hard fail-closed gates: any
-  over-share (oracle=Deny but engine returns rows) exits non-zero immediately, and an ODRL
-  lane that materializes zero allow-rows FAILS as vacuous.
+  request), and runs `query_as` for each expected decision under the mode of its request
+  (ODRL: the read requests). Hard fail-closed gates: any over-share (oracle=Deny but engine
+  returns rows) and, for WAC and ACP, any under-share (oracle=Allow but no rows) exits
+  non-zero, and an ODRL lane that materializes zero allow-rows FAILS as vacuous.
 - **W4 concurrent**: wraps the `PodStore` in `Arc` and spawns N threads that concurrently
   call `decide_batch` + `query_as` via the `&self` read-side, asserting consistency.
 - **Anti-vacuity**: a `PodStore` with no policy must deny all queries.
 
 ## Honest scope boundary
 
-Under-share (oracle=Allow, engine=Deny) is logged as advisory, not a failure. For WAC the
-`sparq-acbench` oracle evaluates all matching intents while the engine uses "nearest ACL
-document wins" (bead sq-kvvcl.2). For ODRL the driver supplies group membership from the generators
-as explicit request evidence. It supplies no world-state evidence for subtree / temporal /
-purpose / count intents — see the translation contract at the top of
-`src/main.rs` (issue #4415) for why each rewrite is faithful or narrowing. The
-security-critical check (over-share) is fully fail-closed for all three models. The bridge
-also refuses to persist non-lasting grants, including membership-dependent evaluator
-allows; these remain under-share advisories.
+For WAC and ACP the engine must agree with the oracle on every request. For ODRL,
+under-share (oracle=Allow, engine=Deny) is logged as advisory, not a failure: the driver
+supplies group membership from the generators as explicit request evidence, but no
+world-state evidence for subtree / temporal / purpose / count intents — see the translation
+contract at the top of `src/main.rs` (issue #4415) for why each rewrite is faithful or
+narrowing. The bridge also refuses to persist non-lasting grants, including
+membership-dependent evaluator allows; these remain under-share advisories. The
+security-critical check (over-share) is fully fail-closed for all three models.
 
 ## Running
 

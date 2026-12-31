@@ -21,6 +21,7 @@ from __future__ import annotations
 import importlib.util
 import json
 import os
+import re
 import sys
 import tempfile
 import unittest
@@ -631,6 +632,101 @@ class G6Test(unittest.TestCase):
         missing = sorted(code_flags - documented)
         self.assertGreaterEqual(len(code_flags), 20, "expected the back-catalogue flags")
         self.assertEqual(missing, [], f"undocumented back-catalogue flags: {missing}")
+
+    LWS_SRC = REPO_ROOT / "crates/sparq-lws-core/src"
+    LWS_LIMITS = REPO_ROOT / "skills/solid-lws-server/references/limits-and-tuning.md"
+
+    def test_every_solid_server_variable_is_documented(self):
+        # The same back-catalogue rule for the environment variables of the Solid server.
+        read = {
+            m
+            for rs in self.LWS_SRC.rglob("*.rs")
+            for m in re.findall(
+                r'"(SOLID_SERVER_[A-Z0-9_]*[A-Z0-9])"', rs.read_text(encoding="utf-8")
+            )
+        }
+        missing = sorted(read - g6.documented_on_disk())
+        self.assertGreaterEqual(len(read), 80, "expected the back-catalogue variables")
+        self.assertEqual(missing, [], f"undocumented variables: {missing}")
+
+    def test_documented_solid_server_defaults_match_the_code(self):
+        # The reference states numbers, so a changed default must change it too.
+        constants = {
+            "MAX_CONCURRENCY": ("overload.rs", "DEFAULT_MAX_CONCURRENCY"),
+            "REQUEST_TIMEOUT_SECS": ("overload.rs", "DEFAULT_REQUEST_TIMEOUT_SECS"),
+            "MAX_BODY_BYTES": ("body_limit.rs", "DEFAULT_MAX_BODY_BYTES"),
+            "RATE_LIMIT_PER_IP": ("rate_limit.rs", "DEFAULT_RATE_PER_IP"),
+            "RATE_LIMIT_BURST": ("rate_limit.rs", "DEFAULT_BURST"),
+            "MAX_CONNECTIONS": ("transport.rs", "DEFAULT_MAX_CONNECTIONS"),
+            "MAX_CONNECTIONS_PER_IP": ("transport.rs", "DEFAULT_MAX_CONNECTIONS_PER_IP"),
+            "HANDSHAKE_TIMEOUT_SECS": ("transport.rs", "DEFAULT_HANDSHAKE_TIMEOUT_SECS"),
+            "HEADER_READ_TIMEOUT_SECS": ("transport.rs", "DEFAULT_HEADER_READ_TIMEOUT_SECS"),
+            "KEEP_ALIVE_TIMEOUT_SECS": ("transport.rs", "DEFAULT_KEEP_ALIVE_TIMEOUT_SECS"),
+            "IDLE_TIMEOUT_SECS": ("transport.rs", "DEFAULT_IDLE_TIMEOUT_SECS"),
+            "MAX_REQUESTS_PER_CONN": ("transport.rs", "DEFAULT_MAX_REQUESTS_PER_CONN"),
+            "H2_MAX_CONCURRENT_STREAMS": ("transport.rs", "DEFAULT_H2_MAX_CONCURRENT_STREAMS"),
+            "TLS_SESSION_CACHE_SIZE": ("tls.rs", "DEFAULT_TLS_SESSION_CACHE_SIZE"),
+            "TOKEN_CACHE_CAPACITY": ("auth_cache.rs", "DEFAULT_CACHE_CAPACITY"),
+            "ACL_CACHE_CAPACITY": ("acl_cache.rs", "DEFAULT_ACL_CACHE_CAPACITY"),
+            "BODY_CACHE_BYTES": ("store/body_cache.rs", "DEFAULT_BODY_CACHE_BYTES"),
+        }
+        rows = dict(
+            re.findall(
+                r"^\| `SOLID_SERVER_([A-Z0-9_]+)` \| `(\d+)`",
+                self.LWS_LIMITS.read_text(encoding="utf-8"),
+                re.M,
+            )
+        )
+        # Two rows have no constant: the proxy count and the key lifetime are literals in the code.
+        self.assertEqual(set(rows) - set(constants), {"TRUSTED_PROXY", "JWKS_CACHE_TTL_SECS"})
+        for name, (source, constant) in constants.items():
+            with self.subTest(name):
+                value = re.search(
+                    rf"\bconst {constant}: \w+ = ([\d_. *]+);",
+                    (self.LWS_SRC / source).read_text(encoding="utf-8"),
+                )
+                product = 1
+                for factor in value.group(1).replace("_", "").split("*"):
+                    product *= float(factor)
+                self.assertEqual(int(rows[name]), product)
+
+    def test_env_token_is_a_whole_variable(self):
+        # A name that ends in `_` is a prefix in a comment or a `strip_prefix`, not a setting.
+        for extract in (g6.code_knob_tokens, g6.doc_knob_tokens):
+            self.assertEqual(extract("SOLID_SERVER_CRYPT_* or SPARQ_X_"), set())
+            self.assertEqual(
+                extract("`SOLID_SERVER_BIND` and SPARQ_ADDR"),
+                {"SOLID_SERVER_BIND", "SPARQ_ADDR"},
+            )
+
+    def test_new_solid_server_variable_needs_docs(self):
+        path = "crates/sparq-lws-core/src/transport.rs"
+        for documented in (set(), {"SOLID_SERVER_NEW"}):
+            ok, _ = g6.evaluate(
+                [path],
+                labels=[],
+                base="main",
+                code_knobs={path: g6.scan_added_knobs(['+const X: &str = "SOLID_SERVER_NEW";'])},
+                doc_added=documented,
+                doc_disk=set(),
+            )
+            self.assertEqual(ok, bool(documented))
+
+    def test_a_reference_of_a_skill_is_a_docs_surface(self):
+        added = {
+            "skills/solid-lws-server/references/limits-and-tuning.md": True,
+            "skills/solid-lws-server/SKILL.md": True,
+            "crates/sparq-lws-core/README.md": True,
+            "crates/sparq-core/README.md": False,
+            "research/references/a.md": False,
+        }
+        original = g6.git_added_knobs
+        g6.git_added_knobs = lambda path, _base, _extractor: {path}
+        try:
+            found = g6.git_doc_added_knobs(list(added), "main")
+        finally:
+            g6.git_added_knobs = original
+        self.assertEqual(found, {path for path, counts in added.items() if counts})
 
     def test_scan_added_knobs_net_diff(self):
         # A pure relocation (same flag removed once + added once) cancels; a

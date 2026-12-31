@@ -1225,7 +1225,7 @@ checksum = "3244542535d5de959d90ec55d1b5ff0fd2bb7b1310223907d5f11932847f7b59"
 
 [[package]]
 name = "sparq-canon"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "base16ct",
  "digest 0.10.7",
@@ -1242,7 +1242,7 @@ dependencies = [
 
 [[package]]
 name = "sparq-core"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "hashbrown 0.17.2",
  "memchr",
@@ -1257,7 +1257,7 @@ dependencies = [
 
 [[package]]
 name = "sparq-engine"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "md-5",
  "oxiri",
@@ -1276,11 +1276,11 @@ dependencies = [
 
 [[package]]
 name = "sparq-jsonld"
-version = "0.2.0"
+version = "0.2.1"
 
 [[package]]
 name = "sparq-merkle-suite"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "ark-ff",
  "ed25519-dalek",
@@ -1312,7 +1312,7 @@ dependencies = [
 
 [[package]]
 name = "sparq-substrate"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "hashbrown 0.17.2",
  "oxrdf 0.3.3",
@@ -1323,7 +1323,7 @@ dependencies = [
 
 [[package]]
 name = "sparq-zk"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "ark-bn254",
  "ark-ec",
