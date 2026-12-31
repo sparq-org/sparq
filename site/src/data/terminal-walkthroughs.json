@@ -60,58 +60,5 @@
         "Bob"
       ]
     }
-  ],
-  "python": [
-    {
-      "id": "load",
-      "summary": "Load a file, or pass the RDF text itself.",
-      "transcript": [
-        ">>> import sparq",
-        ">>> g = sparq.Graph.load(\"people.ttl\")",
-        ">>> len(g)",
-        "6"
-      ]
-    },
-    {
-      "id": "query",
-      "summary": "Rows are dictionaries of RDF terms.",
-      "transcript": [
-        ">>> people = \"\"\"",
-        "...     PREFIX ex: <http://example.org/>",
-        "...     SELECT ?name WHERE { ?who a ex:Person ; ex:name ?name } ORDER BY ?name\"\"\"",
-        ">>> [row[\"name\"].value for row in g.query(people)]",
-        "['Bob']"
-      ]
-    },
-    {
-      "id": "reason",
-      "summary": "Derive what the data implies, in place. The return value is the number of new triples.",
-      "transcript": [
-        ">>> g.reason(\"rdfs\")",
-        "1",
-        ">>> [row[\"name\"].value for row in g.query(people)]",
-        "['Alice', 'Bob']"
-      ]
-    },
-    {
-      "id": "update",
-      "summary": "Change the graph with SPARQL Update.",
-      "transcript": [
-        ">>> g.update(\"\"\"",
-        "...     PREFIX ex: <http://example.org/>",
-        "...     INSERT DATA { ex:carol a ex:Person ; ex:name \"Carol\" }\"\"\")",
-        ">>> g.ask(\"ASK { ?who <http://example.org/name> 'Carol' }\")",
-        "True"
-      ]
-    },
-    {
-      "id": "save and open",
-      "summary": "Save to a directory, then reopen it without loading it all into memory.",
-      "transcript": [
-        ">>> g.save(\"people-db\")",
-        ">>> [row[\"name\"].value for row in sparq.Graph.open(\"people-db\").query(people)]",
-        "['Alice', 'Bob', 'Carol']"
-      ]
-    }
   ]
 }

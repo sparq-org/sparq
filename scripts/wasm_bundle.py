@@ -37,8 +37,12 @@ BUNDLES = {
     "vectors": ("sparq-vectors-wasm", "release-wasm", "js", "build:vectors-wasm", ("crates/sparq-vectors-wasm/pkg",)),
     "policy": ("sparq-policy-wasm", "release-wasm", "js", "build:policy-wasm", ("crates/sparq-policy-wasm/pkg",)),
     "eye": ("sparq-reason-wasm", "release", "packages/eyereasoner-compat", "build:wasm", ("packages/eyereasoner-compat/wasm",)),
+    "python": ("sparq-py", "python-release", "js", "build:python-wheel", ("crates/sparq-py/pyodide",)),
     "lws": ("sparq-lws-wasm", "release-wasm", "packages/solid-server", "build:lws-wasm", ("packages/solid-server/wasm",)),
 }
+
+# Where cargo's dep-info lies under target/, if not where wasm-pack's builds have it.
+DEP_INFO = {"python": "wasm32-unknown-emscripten/python-release/sparq.d"}
 
 # What every bundle's build reads besides its crates and its npm package's scripts.
 RECIPE = (
@@ -85,6 +89,8 @@ def closure(root: Path, crate: str) -> list[str]:
 def inputs(root: Path, bundle: str) -> list[str]:
     crate, _, package, _, _ = BUNDLES[bundle]
     recipe = [*RECIPE, f"{package}/package.json"]
+    if bundle == "python":
+        recipe.append(".github/requirements/python-pyodide.txt")
     if (root / package / "scripts").exists():
         recipe.append(f"{package}/scripts")
     return closure(root, crate) + recipe
@@ -125,7 +131,8 @@ def uncovered(root: Path, bundle: str, dep_info: str) -> list[str]:
 def build(root: Path, bundle: str) -> None:
     crate, profile, package, script, _ = BUNDLES[bundle]
     subprocess.run(["npm", "run", script], cwd=root / package, check=True)
-    dep_info = root / "target/wasm32-unknown-unknown" / profile / f"{crate.replace('-', '_')}.d"
+    usual = f"wasm32-unknown-unknown/{profile}/{crate.replace('-', '_')}.d"
+    dep_info = root / "target" / DEP_INFO.get(bundle, usual)
     missed = uncovered(root, bundle, dep_info.read_text(encoding="utf-8"))
     if missed:
         raise SystemExit(f"wasm-bundle: the {bundle} key does not cover {', '.join(missed)}")

@@ -96,7 +96,7 @@ const BENCHMARK_FAMILY_KEYS = [
 
 // ── Surface deep-page constant (guarded against filesystem drift) ──────────────────────
 
-// The 5 surface routes that keep a hand-built deep page at /surface/<slug>.
+// The surface routes that keep a hand-built deep page at /surface/<slug>.
 // Source: src/data/capabilities.ts DEEP_PAGE_SLUGS (not re-imported to avoid pulling in
 // lucide-react via surfaces.ts). Guard test below asserts every slug has a page.tsx.
 const DEEP_SURFACE_SLUGS = [
@@ -105,6 +105,7 @@ const DEEP_SURFACE_SLUGS = [
   "javascript-wasm",
   "shacl",
   "inference",
+  "python",
 ] as const;
 
 // Surface slugs with their own folder but serving redirect stubs (not deep pages).
@@ -422,7 +423,7 @@ test.describe("surface-sweep route guards", () => {
       .readdirSync(SURFACE_APP_DIR, { withFileTypes: true })
       .filter((d) => d.isDirectory())
       .map((d) => d.name)
-      // [slug] is the catch-all for remaining slugs (cli, python); not a named constant route.
+      // [slug] is the catch-all for remaining slugs (cli, policy); not a named constant route.
       .filter((n) => n !== "[slug]");
 
     const knownSlugs: Set<string> = new Set([

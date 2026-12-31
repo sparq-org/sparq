@@ -33,4 +33,6 @@ test("the nightly e2e job builds every bundle a spec is gated on", () => {
     const script = BUILD_SCRIPT[bundle];
     assert.match(job, new RegExp(`npm run ${script}$`, "m"), `${bundle} needs ${script}`);
   }
+  // python-notebook.spec.ts looks for its files outside public/wasm/.
+  assert.match(job, /^ +bundle: python$[^]*^ +npm run sync-python$/m);
 });

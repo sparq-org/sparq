@@ -173,6 +173,13 @@ jobs:
         with:
           bundle: policy
 
+      # sparq for Python as a wheel for Pyodide, for the notebook on /surface/python. The site's
+      # prebuild puts it beside Pyodide itself (site/scripts/sync-python.mjs).
+      - name: Provide the wheel for Python in the browser
+        uses: ./.github/actions/wasm-bundle
+        with:
+          bundle: python
+
       # sq-gum8 — install the Typst CLI so the paper-factory build step
       # (site/scripts/build-papers.mjs, run by `prebuild`) can compile site/papers/*.typ
       # into the downloadable PDFs + the in-site HTML renders. Pinned to a release tag +

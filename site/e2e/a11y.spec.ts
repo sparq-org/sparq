@@ -114,18 +114,13 @@ test.describe("a11y · /download", () => {
 
 // ── /capabilities with a recorded terminal session open. ZERO tier. ─────────────────────────────
 test.describe("a11y · /capabilities", () => {
-  for (const { slug, tile, lastStep } of [
-    { slug: "cli", tile: /sparq-cli/, lastStep: "query-mmap session" },
-    { slug: "python", tile: /import sparq/, lastStep: "save and open session" },
-  ]) {
-    test(`${slug} session open — WCAG 2.1 AA`, async ({ page }) => {
-      const capabilities = new BasePage(page);
-      await capabilities.goto("capabilities/");
-      await page.getByRole("button", { name: tile }).click();
-      await expect(page.getByRole("group", { name: lastStep })).toBeVisible();
-      await assertA11y(page, `capabilities:${slug}-open`);
-    });
-  }
+  test("CLI session open — WCAG 2.1 AA", async ({ page }) => {
+    const capabilities = new BasePage(page);
+    await capabilities.goto("capabilities/");
+    await page.getByRole("button", { name: /sparq-cli/ }).click();
+    await expect(page.getByRole("group", { name: "query-mmap session" })).toBeVisible();
+    await assertA11y(page, "capabilities:cli-open");
+  });
 });
 
 // ── Non-vacuity: the scanner must CATCH a deliberately unlabelled icon-button (§3.1). ────────────

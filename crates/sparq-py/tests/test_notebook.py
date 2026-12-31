@@ -7,6 +7,7 @@ the import test runs.
 
 import http.server
 import json
+import pathlib
 import subprocess
 import sys
 import threading
@@ -24,6 +25,7 @@ ex:bob   ex:name "Bob"@en .
 """
 
 
+@pytest.mark.skipif(sys.platform == "emscripten", reason="Pyodide has no processes")
 def test_import_does_not_need_ipython():
     code = (
         "import sys; sys.modules['IPython'] = None; import sparq; "
@@ -396,3 +398,20 @@ def test_target_and_option_mistakes(ip):
     assert "not a valid URL" in message and "pass" not in message
     for seconds in ("0", "-1", "inf", "nan", "1e300", "soon"):
         assert "--timeout" in fails(ip, f"%%sparq http://localhost/ --timeout {seconds}\nASK {{}}")
+
+
+def test_the_example_gives_its_recorded_outputs(ip, capsys):
+    example = pathlib.Path(__file__).parents[1] / "examples" / "rivers.ipynb"
+    cells = [c for c in json.loads(example.read_text("utf-8"))["cells"] if c["cell_type"] == "code"]
+    ip.extension_manager.loaded.clear()  # the example loads sparq itself
+    for cell in cells:
+        value = run(ip, "".join(cell["source"]))
+        printed = capsys.readouterr().out
+        shown = {}
+        if value is not None:
+            printed = printed.partition("Out[")[0].rstrip("\n")  # the shell prints the value too
+            shown = ip.display_formatter.format(value)[0]
+        recorded = {out["output_type"]: out for out in cell["outputs"]}
+        assert printed == "".join(recorded.get("stream", {}).get("text", ""))
+        assert shown == {k: "".join(v) for k, v in recorded.get("execute_result", {}).get("data", {}).items()}
+    assert len(cells) == 7

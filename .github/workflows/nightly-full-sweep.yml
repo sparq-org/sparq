@@ -227,9 +227,17 @@ jobs:
       - name: Build W-text wasm bundle
         if: needs.config.outputs.mode == 'full'
         run: cd ../js && npm run build:text-wasm
-      - name: Sync wasm bundle into site/public/wasm/
+      # Without it, the notebook on /surface/python only shows its recorded outputs.
+      - name: Provide the wheel for Python in the browser
         if: needs.config.outputs.mode == 'full'
-        run: npm run sync-wasm
+        uses: ./.github/actions/wasm-bundle
+        with:
+          bundle: python
+      - name: Sync wasm bundles into site/public/
+        if: needs.config.outputs.mode == 'full'
+        run: |
+          npm run sync-wasm
+          npm run sync-python
       - name: Install Playwright Chromium (+ OS deps)
         if: needs.config.outputs.mode == 'full'
         run: npx playwright install --with-deps chromium

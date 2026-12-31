@@ -1,6 +1,6 @@
-// The CLI and Python walkthroughs on /capabilities. The static site has no backend, so both
-// replay recorded sessions. Tests in crates/sparq-cli and crates/sparq-py run every command
-// in terminal-walkthroughs.json and compare its output.
+// The CLI walkthrough on /capabilities. The static site has no backend, so it replays a recorded
+// session. A test in crates/sparq-cli runs every command in terminal-walkthroughs.json and
+// compares its output.
 
 import walkthroughs from "@/data/terminal-walkthroughs.json";
 import { cn } from "@/lib/utils";
@@ -11,7 +11,7 @@ interface Step {
   transcript: string[];
 }
 
-const PROMPT = /^(?:\$|>>>|>|\.\.\.) /;
+const PROMPT = /^(?:\$|>) /;
 
 const PRE_CLASS =
   "min-w-0 overflow-x-auto rounded-lg border bg-muted/40 p-3 font-mono text-[12.5px] leading-relaxed focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50";
@@ -74,15 +74,6 @@ export function CliWalkthrough() {
     <TerminalWalkthrough
       intro="A recorded session. Progress messages, which the CLI writes to stderr, are left out."
       steps={walkthroughs.cli}
-    />
-  );
-}
-
-export function PythonWalkthrough() {
-  return (
-    <TerminalWalkthrough
-      intro="A recorded session in the Python prompt. Each step continues from the one before."
-      steps={walkthroughs.python}
     />
   );
 }

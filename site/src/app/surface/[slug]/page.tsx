@@ -6,12 +6,12 @@ import { notFound } from "next/navigation";
 // single /capabilities gallery). Static export cannot 301 (research §7 must_fix), so each old
 // path prerenders a tiny stub that client-redirects to /capabilities#<theme>.
 //
-// The 5 retained live deep pages (sparql / data-formats / javascript-wasm / shacl / inference)
+// The live deep pages (sparql / data-formats / javascript-wasm / shacl / inference / python)
 // keep their hand-built /surface/<slug>/page.tsx, which take precedence over this catch-all (no
 // generateStaticParams collision). The other surfaces that had their OWN hand-built folder
 // (geosparql, full-text, vector, genai, http-server, streaming-rsp, zk, mpc) ship their own
 // per-folder stub; this catch-all covers the remaining removed slugs that never had a folder
-// (cli, python, policy), so every inbound /surface/* link resolves.
+// (cli, policy), so every inbound /surface/* link resolves.
 import { RedirectStub } from "@/components/redirect-stub";
 import { GROUPS } from "@/data/surfaces";
 import { DEEP_PAGE_SLUGS, capabilityAnchor } from "@/data/capabilities";

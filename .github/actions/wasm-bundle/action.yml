@@ -39,6 +39,23 @@ runs:
       with:
         version: v0.15.0
 
+    # crates/sparq-py/pyodide.sh says which versions belong together. The commit is emsdk's tag
+    # 5.0.3; it names the hash of the compiler that it downloads.
+    - if: steps.cache.outputs.cache-hit != 'true' && inputs.bundle == 'python'
+      shell: bash
+      env:
+        EMSDK_COMMIT: a620cf1d71c62dfdfbb0c01fe0a371e2af2dda6c
+      run: |
+        rustup target add wasm32-unknown-emscripten
+        pip install --require-hashes --target "$RUNNER_TEMP/maturin" -r .github/requirements/python-pyodide.txt
+        git init -q "$RUNNER_TEMP/emsdk"
+        cd "$RUNNER_TEMP/emsdk"
+        git fetch -q --depth 1 https://github.com/emscripten-core/emsdk "$EMSDK_COMMIT"
+        git checkout -q FETCH_HEAD
+        ./emsdk install 5.0.3
+        ./emsdk activate 5.0.3
+        printf '%s\n' "$RUNNER_TEMP/maturin/bin" "$PWD/upstream/emscripten" >> "$GITHUB_PATH"
+
     - if: steps.cache.outputs.cache-hit != 'true'
       shell: bash
       env:

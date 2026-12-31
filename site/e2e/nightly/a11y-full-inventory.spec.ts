@@ -84,6 +84,7 @@ const DEEP_SURFACE_SLUGS = [
   "javascript-wasm",
   "shacl",
   "inference",
+  "python",
 ] as const;
 
 // Showcase slugs — must stay in sync with SHOWCASE_SLUGS in surface-sweep.spec.ts.

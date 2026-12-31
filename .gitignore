@@ -56,6 +56,8 @@
 # What `maturin develop` leaves in the package folder.
 /crates/sparq-py/python/sparq/*.so
 /crates/sparq-py/python/sparq/*.pyd
+# The wheel for Pyodide (crates/sparq-py/pyodide.sh).
+/crates/sparq-py/pyodide/
 __pycache__/
 # roborev snapshots
 /.roborev/

@@ -81,6 +81,10 @@ g.ask("PREFIX ex: <http://ex/> ASK { ex:alice ex:knows ex:bob }")   # -> True
   table, and `-o name` keeps them. Updates need `--update`. `pip install sparq-rdf[notebook]`
   adds IPython; `import sparq` never needs it. See the
   [notebook section](../../skills/python/SKILL.md#notebooks).
+- **In a web page** — the same package runs in [Pyodide](https://pyodide.org/), so also in
+  JupyterLite. Try it in [the notebook on the website](https://sparq.jeswr.org/surface/python/);
+  the [skill](../../skills/python/SKILL.md#in-a-web-page) says how to install it and what is
+  missing there.
 - **GIL-friendly.** Long-running calls (load, query, update, reason, text search)
   release the GIL. `Graph.load` treats a `str` as a **file path** only when a file
   with that name exists and the string has no newline; `os.PathLike` is always a
@@ -104,7 +108,8 @@ g.ask("PREFIX ex: <http://ex/> ASK { ex:alice ex:knows ex:bob }")   # -> True
 - **Develop** — `maturin develop` (debug build into the venv) + `pytest tests`.
   Release wheels: `maturin build --profile python-release` (release with unwinding
   panics — the workspace default `release` profile is `panic = "abort"`, which would
-  turn a Rust panic into a hard interpreter abort).
+  turn a Rust panic into a hard interpreter abort). The wheel for Pyodide:
+  [`pyodide.sh`](pyodide.sh), tested by `node tests/pyodide.mjs`.
 - **Contribute** — [`AGENTS.md`](../../AGENTS.md).
 
 ## License

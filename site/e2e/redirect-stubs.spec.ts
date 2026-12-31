@@ -30,7 +30,6 @@ const SURFACE_REDIRECTS: { from: string; theme: string }[] = [
   { from: "surface/streaming-rsp/", theme: "serve-embed" },
   { from: "surface/federation/", theme: "serve-embed" },
   { from: "surface/cli/", theme: "serve-embed" },
-  { from: "surface/python/", theme: "serve-embed" },
 ];
 
 for (const { from, theme } of SURFACE_REDIRECTS) {
@@ -64,10 +63,10 @@ test("the removed /try playground hard-redirects to /app", async ({ page }) => {
   await expect(page.getByRole("heading", { name: "App", level: 1 })).toBeVisible();
 });
 
-test("the 5 retained deep pages are NOT redirected (they keep their own route)", async ({
+test("the deep pages are NOT redirected (they keep their own route)", async ({
   page,
 }) => {
-  for (const slug of ["sparql", "shacl", "inference", "data-formats", "javascript-wasm"]) {
+  for (const slug of ["sparql", "shacl", "inference", "data-formats", "javascript-wasm", "python"]) {
     await gotoSettled(page, `surface/${slug}/`);
     // Still on the deep page — not bounced to /capabilities.
     expect(new URL(page.url()).pathname).toContain(`/surface/${slug}`);

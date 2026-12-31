@@ -157,6 +157,15 @@ SELECT ?s ?age WHERE { ?s ex:age ?age }
 - For an endpoint: `--token NAME` names the variable that holds a bearer token, and `--timeout SECONDS` changes the 60-second limit for the whole reply. Redirects are reported and not followed.
 - One line, options first: `people = %sparq g SELECT ?s { ?s ?p ?o }`.
 
+#### In a web page
+
+The package also runs in [Pyodide](https://pyodide.org/), Python compiled to WebAssembly. [This notebook](https://sparq.jeswr.org/surface/python/) needs no installation, and its example is [`rivers.ipynb`](../../crates/sparq-py/examples/rivers.ipynb). The website also has the wheel, whose exact address stands under the notebook, for JupyterLite (`%pip install ADDRESS`) and for Pyodide itself (`await micropip.install("ADDRESS")`). The wheel fits one platform version of Pyodide (PEP 783), which is in its name; to build another, see [`pyodide.sh`](../../crates/sparq-py/pyodide.sh).
+
+What differs there:
+
+- `Graph.save`, `Graph.open` and `Graph.open_read_only` raise `OSError`, because Pyodide has no file locks. `Graph.load` and `serialize` work.
+- `%%sparq` asks an endpoint through the browser. So the endpoint has to allow requests from other sites (CORS), and a page that came over https can't ask an http endpoint on another machine. The browser follows a redirect by itself; the magic then reports the new address in place of a result.
+
 For graph-explorer and graph-notebook on a `sparq-server`, see [the recipes](../http-server/references/graph-explorer-and-notebook.md).
 
 Reasoning (RDFS / OWL-RL / N3) and consistency:
