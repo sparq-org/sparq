@@ -1,0 +1,14 @@
+{
+ "pr": 8379,
+ "sha": "f7ff6a29c008d8f9f263c1fb3f03e077cbff24ee",
+ "title": "docs(research): record which compiler techniques help queries and rules",
+ "message": "",
+ "thread": "cmsg_01SxfworQBfyevnJT75QXMSG1eH9hu65K2E2Lm3Wht84tR",
+ "joined": "2026-12-31T04:49:57.452655+00:00",
+ "hold_from": "2026-12-31T04:49:57.452655+00:00",
+ "reruns": 0,
+ "built_with": "",
+ "fixes_main": "",
+ "note": "",
+ "side_check_ok": ""
+}
