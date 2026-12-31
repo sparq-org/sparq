@@ -39,8 +39,7 @@ JavaScript/WASM.
 > [`inference-conformance-report.md`](inference-conformance-report.md)).
 > SPARQL `SERVICE` federation ships behind the opt-in `service` cargo feature (off in the
 > default build); when built in it is default-DENY-all egress, allowlisted per host as an SSRF
-> guard (see [`crates/sparq-server/README.md`](crates/sparq-server/README.md) and
-> [`research/roadmap.md`](research/roadmap.md)).
+> guard (see [`crates/sparq-server/README.md`](crates/sparq-server/README.md)).
 <!-- ANCHOR_END: status-caveat -->
 
 ## 🚀 Quickstart
@@ -225,10 +224,10 @@ See [`AGENTS.md`](AGENTS.md) for the full crate map and what each one does.
   the router pointing at the per-surface usage skill (Rust, CLI, HTTP, Python, JS/WASM, plus
   reasoning, SHACL, full-text, vector, GeoSPARQL, RSP-QL, ZK query proofs). In Claude Code:
   `/plugin marketplace add sparq-org/sparq` then `/plugin install sparq@sparq-tools`.
-- **Design** — [`research/ARCHITECTURE.md`](research/ARCHITECTURE.md) (how the code works),
-  [`research/roadmap.md`](research/roadmap.md) and its
-  [completion audit](research/roadmap-completion-audit.md). The `research/` tree holds the design
-  notes and measured verdicts for the engine internals.
+- **Design** — [`research/ARCHITECTURE.md`](research/ARCHITECTURE.md) (how the code works). The
+  `research/` tree holds the design notes and measured verdicts for the engine internals, also the
+  [plan of June 2026](research/roadmap.md) and
+  [what became of it](research/roadmap-completion-audit.md).
 - **Performance** — numbers are **not baked into the docs** (they drift). Live per-commit metrics
   are at the [benchmarks dashboard](https://sparq.jeswr.org/dev/bench); the registry and
   exact invocations are in [`bench/benchmarks.d/`](bench/benchmarks.d/) and
