@@ -30,9 +30,9 @@ divergences by `sparq-conformance`). This file holds ready-to-submit PR
 descriptions for oxigraph/oxigraph and issue drafts for w3c/rdf-tests; § D
 tracks the maintainer-namespace (`jeswr/*`) SHACL-CS submissions, which are
 already filed and awaiting maintainer review; **§ E (added 2026-07-28, bead
-sq-tonhr.12) holds two unfiled `oxttl` RDF 1.2 Turtle parser issues** found by
-the Shuttle generate-mode harvest — unlike § A they are NOT fixed on oxigraph
-main, and they affect sparq's default Turtle path. Every item in § A and § B was
+sq-tonhr.12) holds six unfiled `oxttl` RDF 1.2 parser issues** — unlike
+§ A they are in no release, up to 0.2.6. sparq repairs them in its own copy,
+`vendor/oxttl/SPARQ-PATCHES.md`. Every item in § A and § B was
 verified against w3c/rdf-tests @ `f25dbc092c654d792974848e81bb519d7328f0e8`;
 sparq's full run is 1224 pass + 5 documented divergences / 0 fail / 0 skip over
 the 1229-test scope.
@@ -320,6 +320,29 @@ rows, source edits and unrelated errors remain failures. Neither upstream result
 bytes, the strict comparator nor the ratchet is changed. This proposal is local;
 no upstream report has been submitted.
 
+### Issue 6 — `rdf12/rdf-turtle` and `rdf12/rdf-trig`: valid forms without a test
+
+**Title**: RDF 1.2 Turtle: no test for `~ []`, for long strings in triple terms, and for a second annotation block after a reifier
+
+**Body**:
+
+> A parser can pass every test of `rdf/rdf12/rdf-turtle` and `rdf/rdf12/rdf-trig` (at
+> `d50a26826f57e04c356d5c30f47fc03125d2a370`) and still refuse the first two of these, or give
+> wrong triples for the third:
+>
+> ```turtle
+> PREFIX : <http://example/>
+> :s :p :o ~ [] {| :q 1 |} .
+> :s :p <<( :a :b """x""" )>> .
+> :s :p :o ~ :r {| :q 1 |} {| :q 2 |} .
+> ```
+>
+> In the third one, the end of the first annotation block clears the reifier, so the second
+> block belongs to a fresh blank node. `turtle12-eval-annotation-10` has two blocks, but no
+> reifier before them. We can send the tests as a pull request.
+
+sparq's own tests for these are in `crates/sparq-conformance/tests/rdf12_turtle_forms.rs`.
+
 ## C. Status
 
 | item | where fixed locally | upstream action |
@@ -335,6 +358,8 @@ no upstream report has been submitted.
 | agg-sum-distinct expected file | divergence allowlist (runner) | comment with evidence on open rdf-tests#58 |
 | divide-numbers-cast expected file | divergence allowlist (runner) | comment with evidence on open rdf-tests#58 |
 | agg-min-02 expected selected term | pinned source and diagnostic guard (runner) | Issue 5 (rdf-tests) — local proposal only |
+| RDF 1.2 Turtle forms without a W3C test | own tests in `sparq-conformance` | Issue 6 (rdf-tests) — local proposal only |
+| four faults of `oxttl` | vendor/oxttl (patches 1 to 4) | § E — unreported |
 
 ---
 
@@ -410,17 +435,19 @@ sparq's own coverage.
 
 ---
 
-## E. oxigraph/oxigraph issues (`oxttl`, RDF 1.2 Turtle parser) — epic sq-tonhr, bead sq-tonhr.12
+## E. oxigraph/oxigraph issues (`oxttl`, RDF 1.2 parsers) — epic sq-tonhr, bead sq-tonhr.12
 
-**Not filed; ready to submit.** Both were found by the interim Shuttle generate-mode harvest
-(`scripts/shuttle-generate-harvest.mjs`) and are recorded, with the method and its limits, in
-[`research/shuttle-generate-mode-harvest-2026-07.md`](../research/shuttle-generate-mode-harvest-2026-07.md).
-Each was reduced to a minimal repro, checked against the W3C grammar
-(<https://www.w3.org/TR/rdf12-turtle/>, fetched 2026-07-28), and **confirmed in `oxttl`'s source**
-rather than inferred from behaviour. Both reproduce on the newest release (`oxttl 0.2.3`; crates.io
-has nothing above it) and are **still present on oxigraph `main`** (`lib/oxttl/src/terse.rs`, read
-2026-07-28). sparq is affected on its default Turtle path, which is `oxttl` (`Cargo.lock`:
-`oxigraph 0.5.9 → oxrdfio 0.2.5 → oxttl 0.2.3`).
+**Not filed; ready to submit.** Issues 1 and 2 were found by the interim Shuttle generate-mode
+harvest (`scripts/shuttle-generate-harvest.mjs`) and are recorded, with the method and its limits,
+in [`research/shuttle-generate-mode-harvest-2026-07.md`](../research/shuttle-generate-mode-harvest-2026-07.md).
+Issues 3 and 4 were found while writing `crates/sparq-conformance/tests/rdf12_turtle_forms.rs`,
+and 5 and 6 by comparing the parser with random texts made from the grammars.
+Each was checked against the grammar and the text of
+[RDF 1.2 Turtle](https://www.w3.org/TR/rdf12-turtle/), and confirmed in `oxttl`'s source rather than
+inferred from behaviour. All six reproduce on 0.2.3, the version that sparq uses, and are still in
+the source of 0.2.6, the newest release on 2026-12-30. sparq repairs them in its own copy; the
+changes are in [`vendor/oxttl/SPARQ-PATCHES.md`](../vendor/oxttl/SPARQ-PATCHES.md), and each is a few
+lines that can be sent as a pull request.
 
 ### Issue 1 — Turtle 1.2: `~ []` (anonymous blank node as reifier) is rejected
 
@@ -475,3 +502,85 @@ has nothing above it) and are **still present on oxigraph `main`** (`lib/oxttl/s
 >
 > Fix shape: widen that arm to `N3Token::String(value) | N3Token::LongString(value)`, matching the
 > ordinary object state.
+
+### Issue 3 — Turtle 1.2: a second annotation block gets the reifier of the first
+
+**Title**: oxttl: a second annotation block after a reifier is attached to the wrong node
+
+**Body**:
+
+> "Finishing the `annotationBlock` production clears the value of the *curReifier*", so in
+>
+> ```turtle
+> PREFIX ex: <http://example.org/>
+> ex:s ex:p ex:o ~ ex:r {| ex:q 1 |} {| ex:q 2 |} .
+> ```
+>
+> the second block belongs to a fresh blank node that reifies the triple as well. `oxttl` gives
+> `ex:r ex:q 2` instead. If the first block has reifiers of its own, the second one can even get one
+> of those: `ex:s ex:p ex:o ~ ex:r {| ex:q ex:x ~ ex:a ~ ex:b |} {| ex:q 2 |} .` gives
+> `ex:a ex:q 2`.
+>
+> `TriGState::AnnotationEnd` goes back to `AnnotationBlock` with the same `with_reifier`, and a `~`
+> after another one leaves the first reifier on `cur_reifier`.
+>
+> Fix shape: take the reifier off `cur_reifier` when a block starts, go back to `AnnotationBlock`
+> with `with_reifier: false`, and drop the old reifier when another `~` follows.
+
+### Issue 4 — Turtle: the end of an escaped name is lost at the end of the input
+
+**Title**: oxttl: a prefixed name with an escape right before the last dot of a document is cut
+
+**Body**:
+
+> ```turtle
+> PREFIX ex: <http://example.org/>
+> ex:s ex:p ex:a\~b.
+> ```
+>
+> is refused if nothing follows the last dot, not even a line end. In
+> `recognize_optional_pn_local`, the branch for a character that ends the name adds the bytes after
+> the last escape to the buffer; the branch for `is_ending` doesn't.
+>
+> Fix shape: do the same in both branches.
+
+### Issue 5 — TriG 1.2: a reified triple at the end of a graph needs a dot
+
+**Title**: <code>oxttl: { &lt;&lt; … &gt;&gt; } is rejected in TriG</code>
+
+**Body**:
+
+> `triplesBlock ::= triples ('.' triplesBlock?)?` and
+> `triples ::= … | reifiedTriple predicateObjectList?`, so the last reified triple of a graph
+> needs neither a predicate nor a dot:
+>
+> ```trig
+> PREFIX ex: <http://example.org/>
+> ex:g { << ex:s ex:p ex:o >> }     # "} is not a valid predicate"
+> ```
+>
+> Controls that parse today: `ex:g { << ex:s ex:p ex:o >> . }` and `ex:g { [ ex:p ex:o ] }`.
+>
+> `TriGState::MaybePredicateObjectList` looks only for `.` before it expects a predicate.
+>
+> Fix shape: look for `.` or `}`, as `SubjectBlankNodePropertyListAfter` does.
+
+### Issue 6 — N-Triples 1.2 and N-Quads 1.2: `VERSION` is rejected
+
+**Title**: oxttl: read `VERSION "1.2"` in N-Triples and N-Quads
+
+**Body**:
+
+> The Turtle and TriG parsers read the version of RDF 1.2, the N-Triples and N-Quads parsers
+> don't: `statement ::= directive | triple` with
+> `versionDirective ::= 'VERSION' versionSpecifier`.
+>
+> ```ntriples
+> VERSION "1.2"
+> <http://example.org/s> <http://example.org/p> <http://example.org/o> .
+> ```
+>
+> gives "The subject of a triple must be an IRI or a blank node".
+>
+> Fix shape: in `NQuadsState::ExpectSubject`, outside of a triple term, take the keyword
+> `VERSION` and expect a string and the end of the line.

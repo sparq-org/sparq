@@ -1278,27 +1278,23 @@ mod tests {
                 .map(|v| v.len())
                 .ok()
         };
-        let check = |doc: &str, quad: bool, version: bool, n_ok: Option<usize>| {
+        let check = |doc: &str, quad: bool, n_ok: Option<usize>| {
             let nt_expect = if quad { None } else { n_ok };
             assert_eq!(fast_nt(doc), nt_expect, "parse_chunk on {doc:?}");
             #[cfg(feature = "parallel")]
             assert_eq!(fast_nq(doc), n_ok, "parse_quads_chunk on {doc:?}");
-            // The serial parser predates `VERSION`; it must agree on every other form.
-            if !version {
-                assert_eq!(serial_nt(doc), nt_expect, "serial N-Triples on {doc:?}");
-                assert_eq!(serial_nq(doc), n_ok, "serial N-Quads on {doc:?}");
-            }
+            assert_eq!(serial_nt(doc), nt_expect, "serial N-Triples on {doc:?}");
+            assert_eq!(serial_nq(doc), n_ok, "serial N-Quads on {doc:?}");
         };
         for &(form, quad, version) in forms {
             let first = usize::from(!version);
             for &(sep, ok) in seps {
                 let doc = format!("{form}{sep}{next}");
                 let n = if ok { Some(first + 1) } else { None };
-                // A separator carrying `VERSION` is outside the serial parser's grammar.
-                check(&doc, quad, version || sep.contains("VERSION"), n);
+                check(&doc, quad, n);
             }
             for eof in eofs {
-                check(&format!("{form}{eof}"), quad, version, Some(first));
+                check(&format!("{form}{eof}"), quad, Some(first));
             }
         }
 
@@ -1328,16 +1324,16 @@ mod tests {
             ),
         ];
         for &(doc, ok) in split {
-            check(doc, false, false, ok.then_some(1));
+            check(doc, false, ok.then_some(1));
         }
         let quad_split = [
             "<urn:s> <urn:p> <urn:o>\n<urn:g> .\n",
             "<urn:s> <urn:p> <urn:o> <urn:g>\n.\n",
         ];
         for doc in quad_split {
-            check(doc, true, false, None);
+            check(doc, true, None);
         }
-        check("VERSION\n\"1.2\"\n", false, true, None);
+        check("VERSION\n\"1.2\"\n", false, None);
     }
 
     /// Language tags are well-formed BCP47 and directions are exactly `ltr` / `rtl`, on both
