@@ -131,16 +131,21 @@ export function activateVectors(info: ReturnType<typeof inspectVectors>, source:
     // Validate the original text before JSON.parse can overwrite duplicate keys.
     stats = dataset.loadVectors(json);
     choices = [];
+    let lookupError: unknown;
     for (const iri of Object.keys(JSON.parse(json))) {
       if (choices.length === CHOICE_LIMIT || choices.length === stats.loaded) break;
       if (stats.notInData) {
         try {
           dataset.nearest(iri, 0); // checks membership without running the scan
-        } catch {
+        } catch (error) {
+          lookupError = error;
           continue;
         }
       }
       choices.push({ iri, label: names.get(iri) });
+    }
+    if (choices.length < Math.min(CHOICE_LIMIT, stats.loaded)) {
+      throw lookupError ?? new Error("Some loaded vectors could not be found.");
     }
   }
   return { choices, stats, dataset };
@@ -173,8 +178,9 @@ export function vectorSummary({ loaded, dimension, notInData }: VectorStats, lab
 }
 
 export function parseK(text: string) {
-  const value = Number(text);
-  if (!Number.isInteger(value) || value < 1 || value > MAX_K) {
+  // Only digits: `Number` rounds a fraction such as 1.00000000000000001 away.
+  const value = /^[0-9]+$/.test(text.trim()) ? Number(text) : NaN;
+  if (!(value >= 1 && value <= MAX_K)) {
     throw new Error(`Choose a whole number from 1 to ${MAX_K}.`);
   }
   return value;
