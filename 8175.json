@@ -1,0 +1,14 @@
+{
+ "pr": 8175,
+ "sha": "b93a8b2796064b0d73f914a6ce8093c75eac7336",
+ "title": "fix(jsonld): repair faults found by comparing random documents with jsonld.js (#8175)",
+ "message": "",
+ "thread": "cmsg_01SxfworQBfyevnJT75QXMSGL9gACpFFdbaPf7Su5M5tex",
+ "joined": "2026-12-31T01:15:00.498915+00:00",
+ "hold_from": "2026-12-31T01:15:00.498915+00:00",
+ "reruns": 0,
+ "built_with": "",
+ "fixes_main": "",
+ "note": "",
+ "side_check_ok": ""
+}
