@@ -27,12 +27,36 @@ const ABSENT: Rejected = Rejected("the input proof does not cover absent weights
 /// # Errors
 /// Rejects openings outside the single-join format and sizes that do not fit the guest.
 pub fn opening(engine: EngineOpening) -> Result<Opening, Rejected> {
+    convert_opening(engine, false)
+}
+
+/// Opt-in, unaudited host conversion with space for all fact bins reserved up front.
+///
+/// Use in place of [`opening`] when building a witness. Every validated entry
+/// contributes exactly one bin. Only the vector capacity changes, which is
+/// private to the host and never serialized. The guest and statement are unchanged.
+///
+/// # Errors
+/// Applies the same table, ordering and size checks as [`opening`].
+pub fn opening_presized(engine: EngineOpening) -> Result<Opening, Rejected> {
+    convert_opening(engine, true)
+}
+
+fn convert_opening(engine: EngineOpening, presize: bool) -> Result<Opening, Rejected> {
     let placement = match (engine.table, engine.placement.as_slice()) {
         (0, []) => vec![],
-        (1, [entries]) if entries.windows(2).all(|w| w[0].0 < w[1].0) => entries
-            .iter()
-            .map(|&(_, bin)| small(bin))
-            .collect::<Result<_, _>>()?,
+        (1, [entries]) if entries.windows(2).all(|w| w[0].0 < w[1].0) => {
+            let bins = entries.iter().map(|&(_, bin)| small(bin));
+            if presize {
+                let mut placement = Vec::with_capacity(entries.len());
+                for bin in bins {
+                    placement.push(bin?);
+                }
+                placement
+            } else {
+                bins.collect::<Result<_, _>>()?
+            }
+        }
         _ => return Err(Rejected("invalid table opening")),
     };
     Ok(Opening {
