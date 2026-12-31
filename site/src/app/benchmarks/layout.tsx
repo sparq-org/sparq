@@ -17,7 +17,7 @@ export default function BenchmarksLayout({
 
   return (
     <div className="flex flex-col gap-8 lg:flex-row lg:gap-10">
-      <aside className="lg:w-56 lg:shrink-0">
+      <aside className="lg:w-60 lg:shrink-0">
         <div className="lg:sticky lg:top-24">
           <h2 className="px-2 pb-1 text-xs font-medium uppercase tracking-wide text-muted-foreground/80">
             Benchmark types

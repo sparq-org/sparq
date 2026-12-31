@@ -36,7 +36,7 @@ tracks the lean Cargo build separately.
   multi-frame zstd from sparq's `CompressedSink`) via pure-JS `fzstd`, and
   `.gz` via the platform.
 - Dictionary-fetch protocol client (`SparqDictionaryClient`): zstd
-  vocabulary-dictionary negotiation with a sparq server — content-addressed
+  vocabulary-dictionary negotiation with a compatible endpoint — content-addressed
   dictionary caching, background warm-up, pluggable dict-capable decoder.
 - Results as RDF/JS Query-spec `Bindings` (Map-like, `.get(variable)`), terms as
   spec-compliant RDF/JS `Term`s (typed against `@rdfjs/types`); an
@@ -92,21 +92,21 @@ directly — that path skips `pretest`:
 node --test test/store.test.mjs
 ```
 
-### Pinning a git build (before the npm release)
+### Pinning a git build
 
-Until `@sparq-org/sparq` is published to npm under its settled name, depend on it by
-**pinning a git build**. The package's `prepare` script compiles the wasm engine
-+ TypeScript on install, so a git pin yields a working binding (the registry
-tarball ships those prebuilt). Add to the consumer's `package.json`:
+To use a specific revision, check it out and pack the `js` workspace. A git
+dependency on the repository root selects the private monorepo package.
+Run these commands from the repo root to build the tarball.
 
-```jsonc
-"dependencies": {
-  // pin an immutable commit; `directory: "js"` is read from this package.json
-  "@sparq-org/sparq": "github:sparq-org/sparq#<commit-sha>"
-}
+```sh
+npm ci
+npm pack --workspace @sparq-org/sparq
 ```
 
-A git-pinned install needs the Rust → wasm toolchain on the build machine
+Run `npm install /path/to/the-package.tgz` in the consumer project using the
+tarball printed by `npm pack`. It includes the compiled wasm and TypeScript output.
+
+Building from source needs the Rust → wasm toolchain on the build machine
 (`rustup target add wasm32-unknown-unknown` + `cargo install wasm-pack --locked
 --version =0.15.0`); without it `prepare` fails loudly with the install command
 rather than silently shipping an engine-less binding. Name that version rather
@@ -116,7 +116,7 @@ requirement — a bare `0.15.0` means the `^0.15.0` range.) After install, verif
 the engine actually landed:
 
 ```sh
-node -e "import('@sparq-org/sparq').then(m=>m.SparqStore.fromString('<a> <b> <c> .','ntriples')).then(s=>{s.free?.();console.log('ok')})"
+node -e "import('@sparq-org/sparq').then(m=>m.SparqStore.fromString('<urn:a> <urn:b> <urn:c> .','ntriples')).then(s=>{s.free?.();console.log('ok')})"
 ```
 
 `npm run check:package` verifies the install hook and packed files. It also
@@ -209,7 +209,7 @@ const fromQuads = await SparqStore.fromQuads([
   DF.quad(DF.namedNode('http://ex/s'), DF.namedNode('http://ex/p'), DF.literal('o')),
 ]);
 
-// SPARQL Update (the engine rebuilds its immutable index; the handle swaps in place)
+// SPARQL Update (applied in place through the delta overlay)
 store.update('PREFIX ex: <http://ex/> INSERT DATA { ex:carol ex:name "Carol" }');
 
 // Oxigraph-compatible SELECT results: an array of plain Map<string, Term>
@@ -383,7 +383,8 @@ the OWL 2 map and object/data property punning currently answer
 `consistent: 'unknown'` with reason `OutOfFragment`** and the offending input triples (as
 N-Triples lines). A graph
 the OWL 2 RDF mapping cannot read also resolves `'unknown'` (reason `Malformed`,
-`Unsupported`, …); only a parse error rejects. Full result shape:
+`Unsupported`, …). Parse errors, invalid options and bundle load failures
+reject the promise. Full result shape:
 [`skills/javascript-wasm/references/owl-dl.md`](../skills/javascript-wasm/references/owl-dl.md).
 
 ### Usage control with ODRL policies: `openOdrlPolicy`
@@ -415,10 +416,9 @@ and what they mean:
 
 ### Talking to a sparq server: dictionary-fetch protocol
 
-Sparq servers compress small SPARQL responses with shared zstd *vocabulary
-dictionaries* (markedly smaller on small bodies) — but only when the client proves
-it already holds the dictionary, so no request ever waits on one.
-`SparqDictionaryClient` wraps `fetch` with the whole negotiation:
+`SparqDictionaryClient` wraps `fetch` to negotiate shared zstd vocabulary
+dictionaries with endpoints that support the protocol. The current
+`sparq-server` does not serve these dictionaries.
 
 ```js
 import { SparqDictionaryClient } from '@sparq-org/sparq';
@@ -426,7 +426,7 @@ import { SparqDictionaryClient } from '@sparq-org/sparq';
 const client = new SparqDictionaryClient({
   // fzstd cannot decode dictionary frames — supply a dict-capable decoder
   // (zstd-wasm in the browser; node:zlib in Node). Without it the client
-  // simply never advertises dictionaries and responses stay plain zstd.
+  // never advertises dictionaries.
   decodeWithDictionary: (body, dict) => zstdDecompressSync(body, { dictionary: Buffer.from(dict) }),
 });
 const { body, dictionary } = await client.fetch('https://host/sparql?query=…');
@@ -444,9 +444,10 @@ verified warm-up from `GET /dictionary/{dict-id}` for the *next* request.
   with `compressed` yet.
 - Federated (`SERVICE`) queries are not exposed at the JS wrapper layer (tracked in beads — `bd list -l area:js`).
 - `validate()` (SHACL) runs in-process and is best for small documents
-  (~10–100 triples); for large data graphs validate server-side via the
-  `sparq-server` HTTP `validate` path. It needs a `--features shacl` bundle
-  (shipped by default; `build:wasm:lean` omits it — see *Install / build*).
+  and needs a `--features shacl` bundle (shipped by default,
+  omitted by `build:wasm:lean`). To validate the server's loaded data, build
+  `sparq-server` with `--features shacl`, start it with `--shacl` and send the
+  shapes graph to `POST /shacl/validate`.
 - `REGEX`/`REPLACE`, the hash functions (`MD5`, `SHA1`, `SHA256`, `SHA384`,
   `SHA512`) and `NOW`/`RAND`/`UUID`/`STRUUID` ship in the published bundles but
   are compiled out of `build:wasm:lean` (the `regex`, `digest` and

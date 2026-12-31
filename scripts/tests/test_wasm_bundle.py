@@ -12,11 +12,13 @@ import json
 import os
 import shutil
 import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
 
-import yaml
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from _yaml_seam import running_in_ci, yaml_or_local_skip  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[2]
 ACTION = "./.github/actions/wasm-bundle"
@@ -146,6 +148,7 @@ class Wiring(unittest.TestCase):
                 self.assertEqual(tracked, "")
 
     def test_the_action_restores_only_the_exact_key_and_saves_only_from_main(self) -> None:
+        yaml = yaml_or_local_skip(whole_file=False)
         steps = yaml.safe_load((ROOT / ACTION / "action.yml").read_text())["runs"]["steps"]
         by_use = {step["uses"].split("@")[0]: step for step in steps if "uses" in step}
         exact = {"path": "${{ steps.bundle.outputs.paths }}", "key": "${{ steps.bundle.outputs.key }}"}
@@ -161,6 +164,7 @@ class Wiring(unittest.TestCase):
         self.assertFalse([step for step in steps if "continue-on-error" in step])
 
     def test_installers_ship_every_optional_bundle(self) -> None:
+        yaml = yaml_or_local_skip(whole_file=False)
         sync = (ROOT / "gui/app/scripts/sync-wasm.mjs").read_text()
         listing = sync.split("for (const [dir, tool] of ", 1)[1].split(") {", 1)[0]
         bundles = {name for name, _ in ast.literal_eval(listing)}
@@ -195,6 +199,7 @@ class Wiring(unittest.TestCase):
             self.assertNotIn("if", step)
             self.assertNotIn("continue-on-error", step)
 
+    @unittest.skipUnless(running_in_ci() or shutil.which("node"), "The installer requires Node.js")
     def test_installer_sync_rejects_missing_bundle(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -214,6 +219,7 @@ class Wiring(unittest.TestCase):
                 self.assertEqual(result.returncode, int(strict))
 
     def test_consumers(self) -> None:
+        yaml = yaml_or_local_skip(whole_file=False)
         used = {}
         for path in sorted((ROOT / ".github/workflows").glob("*.y*ml")):
             for job in yaml.safe_load(path.read_text(encoding="utf-8"))["jobs"].values():

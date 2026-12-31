@@ -35,15 +35,14 @@
 //! **Only bead `sq-i6du2.2` edits this file.**
 //! All other beads in the `sq-i6du2` family leave it untouched.
 
-use std::collections::{BTreeMap, BTreeSet};
-
 use rand::rngs::SmallRng;
 use rand::{Rng, SeedableRng};
 
 use crate::{
     compile_acp, compile_odrl, compile_wac, oracle_acp, oracle_odrl, oracle_wac, AcModel,
     AccessMode, Audience, CompiledPolicy, Condition, Decision, Effect, ExpectedDecision,
-    Expressibility, GenParams, IntentRow, QueryClass, QueryFixture, Request, Scope,
+    Expressibility, GenParams, GroupMemberships, IntentRow, QueryClass, QueryFixture, Request,
+    Scope,
 };
 
 // ── Pod resource categories ─────────────────────────────────────────────────────────
@@ -90,7 +89,7 @@ struct Group {
 /// All fields are deterministic for a given [`GenParams`] (same seed, same output).
 pub struct PersonalDataset {
     /// Group IRIs mapped to their resolved agent members, including nested membership.
-    pub group_memberships: BTreeMap<String, BTreeSet<String>>,
+    pub group_memberships: GroupMemberships,
     /// N-Quads lines forming the data graph (resources, containers, metadata).
     pub data_nquads: Vec<String>,
     /// Compiled WAC policy graph.
@@ -289,7 +288,7 @@ pub fn generate(params: &GenParams) -> PersonalDataset {
     }
 
     // Resolve the nesting chain from leaves to parents; export agent members only.
-    let mut group_memberships: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    let mut group_memberships = GroupMemberships::new();
     for group in groups.iter().rev() {
         let members = group_memberships.entry(group.uri.clone()).or_default();
         members.extend(group.members.iter().cloned());
@@ -299,19 +298,12 @@ pub fn generate(params: &GenParams) -> PersonalDataset {
         }
     }
 
-    // ── Group closure map ─────────────────────────────────────────────────────────
-    // Build a closure: set of agents allowed by group membership (for ACP expansion).
-    let friend_group_members: Vec<String> = groups
-        .first()
-        .map(|g| g.members.clone())
-        .unwrap_or_default();
-
     // ── Compile per-model policies ────────────────────────────────────────────────
     let wac_policy: Vec<CompiledPolicy> = intents.iter().map(compile_wac).collect();
 
     let acp_policy: Vec<CompiledPolicy> = intents
         .iter()
-        .map(|row| compile_acp(row, &friend_group_members))
+        .map(|row| compile_acp(row, &group_memberships))
         .collect();
 
     let odrl_policy: Vec<CompiledPolicy> = intents.iter().map(compile_odrl).collect();
@@ -367,9 +359,9 @@ pub fn generate(params: &GenParams) -> PersonalDataset {
         for model in [AcModel::Wac, AcModel::Acp, AcModel::Odrl] {
             let evaluate = |req: &Request| -> Decision {
                 match model {
-                    AcModel::Wac => oracle_wac(req, &intents),
-                    AcModel::Acp => oracle_acp(req, &intents),
-                    AcModel::Odrl => oracle_odrl(req, &intents),
+                    AcModel::Wac => oracle_wac(req, &intents, &group_memberships),
+                    AcModel::Acp => oracle_acp(req, &intents, &group_memberships),
+                    AcModel::Odrl => oracle_odrl(req, &intents, &group_memberships),
                 }
             };
 
@@ -402,7 +394,13 @@ pub fn generate(params: &GenParams) -> PersonalDataset {
     }
 
     // ── W2 query fixtures ─────────────────────────────────────────────────────────
-    let queries = build_query_fixtures(&resources, &owner_uri, &friend_agent, &intents);
+    let queries = build_query_fixtures(
+        &resources,
+        &owner_uri,
+        &friend_agent,
+        &intents,
+        &group_memberships,
+    );
 
     PersonalDataset {
         group_memberships,
@@ -590,6 +588,7 @@ fn build_query_fixtures(
     owner_uri: &str,
     friend_agent: &str,
     intents: &[IntentRow],
+    groups: &GroupMemberships,
 ) -> Vec<QueryFixture> {
     let mut fixtures: Vec<QueryFixture> = Vec::new();
 
@@ -635,7 +634,7 @@ fn build_query_fixtures(
                 resource: r.uri.clone(),
                 mode: AccessMode::read_only(),
             };
-            oracle_wac(&req, intents) == Decision::Allow
+            oracle_wac(&req, intents, groups) == Decision::Allow
         })
         .map(|r| format!("<{}>", r.uri))
         .collect();
@@ -659,7 +658,7 @@ fn build_query_fixtures(
                 resource: r.uri.clone(),
                 mode: AccessMode::read_only(),
             };
-            oracle_wac(&req, intents) == Decision::Allow
+            oracle_wac(&req, intents, groups) == Decision::Allow
         })
         .map(|r| format!("<{}>", r.uri))
         .collect();
@@ -707,11 +706,10 @@ pub fn wac_expressibility(row: &IntentRow) -> Expressibility {
 
 /// Return the [`Expressibility`] classification for a given intent row in the ACP model.
 ///
-/// For `Audience::Group`, `group_members` must be the resolved member list; an empty
-/// slice marks the entry as `Expansion(0)` (pending resolution).
+/// An `Audience::Group` that `groups` doesn't hold is empty: `Expansion(0)`.
 #[must_use]
-pub fn acp_expressibility(row: &IntentRow, group_members: &[String]) -> Expressibility {
-    compile_acp(row, group_members).expressibility
+pub fn acp_expressibility(row: &IntentRow, groups: &GroupMemberships) -> Expressibility {
+    compile_acp(row, groups).expressibility
 }
 
 /// Return the [`Expressibility`] classification for a given intent row in the ODRL model.

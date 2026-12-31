@@ -1,0 +1,238 @@
+/* ===================================================================
+ * n3.shuttle: Notation3 in Shuttle
+ *
+ * The grammar of the W3C Notation3 Community Group plus what the
+ * hand-written parser (src/n3/parser.rs) also reads: @forAll, @forSome,
+ * the triple terms << s p o >> and <<( s p o )>>, the explicit words
+ * @a @is @of @has @true @false, the label "_:", variables such as ?1,
+ * casts on a variable (?v@de, ?v^^dt), and [ id <iri> ] without a verb.
+ *
+ * One token of lookahead decides every choice.
+ *
+ * Shuttle's own terms have no formula, variable or list. So the grammar
+ * emits events instead of triples: `emit <kind> a b`, a kind and up to
+ * two texts, in the order of the text. src/n3/generated/mod.rs builds the
+ * terms from them.
+ *
+ * Not here: @keywords. It decides at run time which bare words are names,
+ * so no fixed token rules can describe it.
+ *
+ * After a change run scripts/regen-shuttle-parsers.sh.
+ * =================================================================== */
+
+grammar n3 ;
+target rdf-1.1 ;
+spec-ref "Notation3, W3C Community Group grammar, https://w3c.github.io/N3/spec/" ;
+start n3Doc ;
+emits triples ;
+profile n3 ;
+import core-terms ;
+
+token WS      : unit ::= [\u0020\u0009\u000D\u000A]+ ;
+token COMMENT : unit ::= '#' [^\u000A\u000D]* ;
+
+token AT_PREFIX : unit ::= '@prefix' ;
+token AT_BASE   : unit ::= '@base' ;
+token AT_FORALL  : unit ::= '@forAll' ;
+token AT_FORSOME : unit ::= '@forSome' ;
+token AT_A     : unit ::= '@a' ;
+token AT_IS    : unit ::= '@is' ;
+token AT_OF    : unit ::= '@of' ;
+token AT_HAS   : unit ::= '@has' ;
+token AT_TRUE  : unit ::= '@true' ;
+token AT_FALSE : unit ::= '@false' ;
+token KW_PREFIX : unit ::= [Pp][Rr][Ee][Ff][Ii][Xx] ;
+token KW_BASE   : unit ::= [Bb][Aa][Ss][Ee] ;
+
+token IRIREF : string
+  ::= '<' ([^\u0000-\u0020<>"{}|^`\\] | UCHAR)* '>'
+  => unescapeU(body)
+  unparse s = '<' escapeU(s) '>' ;
+token PNAME_NS : string ::= PN_PREFIX? ':' => prefixLabel(body) unparse p = p ':' ;
+token PNAME_LN : (string, string)
+  ::= PNAME_NS PN_LOCAL
+  => (prefixLabel(ns), unescapeLocal(local))
+  unparse (p, l) = p ':' escapeLocal(l) ;
+token BLANK_NODE_LABEL : string
+  ::= '_:' ((PN_CHARS_U | [0-9]) ((PN_CHARS | '.')* PN_CHARS)?)?
+  => labelPart(body)
+  unparse l = '_:' l ;
+token QUICK_VAR : string
+  ::= '?' PN_CHARS+
+  => labelPart(body)
+  unparse v = '?' v ;
+token LANGTAG : string
+  ::= '@' [a-zA-Z]+ ('-' [a-zA-Z0-9]+)*
+  => langCanon(body)
+  unparse l = '@' l ;
+
+token INTEGER : string ::= [+-]? [0-9]+            => body unparse n = n ;
+token DECIMAL : string ::= [+-]? [0-9]* '.' [0-9]+ => body unparse n = n ;
+token DOUBLE  : string
+  ::= [+-]? ( [0-9]+ '.' [0-9]* EXPONENT | '.' [0-9]+ EXPONENT | [0-9]+ EXPONENT )
+  => body unparse n = n ;
+token EXPONENT : string ::= [eE] [+-]? [0-9]+ ;
+
+token STRING_LITERAL_QUOTE : string
+  ::= '"' ([^\u0022\u005C\u000A\u000D] | ECHAR | UCHAR)* '"'
+  => unescapeString(body, dquote) unparse s = '"' escapeString(s, dquote) '"' ;
+token STRING_LITERAL_SINGLE_QUOTE : string
+  ::= "'" ([^\u0027\u005C\u000A\u000D] | ECHAR | UCHAR)* "'"
+  => unescapeString(body, squote) unparse s = "'" escapeString(s, squote) "'" ;
+token STRING_LITERAL_LONG_QUOTE : string
+  ::= '"""' (('"' | '""')? ([^\u0022\u005C] | ECHAR | UCHAR))* '"""'
+  => unescapeString(body, longDquote) unparse s = '"""' escapeString(s, longDquote) '"""' ;
+token STRING_LITERAL_LONG_SINGLE_QUOTE : string
+  ::= "'''" (("'" | "''")? ([^\u0027\u005C] | ECHAR | UCHAR))* "'''"
+  => unescapeString(body, longSquote) unparse s = "'''" escapeString(s, longSquote) "'''" ;
+
+token UCHAR : string ::= '\u' HEX HEX HEX HEX | '\U' HEX HEX HEX HEX HEX HEX HEX HEX ;
+token ECHAR : string ::= '\' [tbnrf"'\\] ;
+token HEX   : string ::= [0-9A-Fa-f] ;
+token PN_CHARS_BASE : string
+  ::= [A-Za-z\u00C0-\u00D6\u00D8-\u00F6\u00F8-\u02FF\u0370-\u037D\u037F-\u1FFF\u200C-\u200D\u2070-\u218F\u2C00-\u2FEF\u3001-\uD7FF\uF900-\uFDCF\uFDF0-\uFFFD\U00010000-\U000EFFFF] ;
+token PN_CHARS_U : string ::= PN_CHARS_BASE | '_' ;
+token PN_CHARS   : string ::= PN_CHARS_U | '-' | [0-9\u00B7\u0300-\u036F\u203F-\u2040] ;
+token PN_PREFIX  : string ::= PN_CHARS_BASE ((PN_CHARS | '.')* PN_CHARS)? ;
+token PN_LOCAL   : string
+  ::= (PN_CHARS_U | ':' | [0-9] | PLX) ((PN_CHARS | '.' | ':' | PLX)* (PN_CHARS | ':' | PLX))? ;
+token PLX        : string ::= PERCENT | PN_LOCAL_ESC ;
+token PERCENT    : string ::= '%' HEX HEX ;
+token PN_LOCAL_ESC : string ::= '\' [_~.\-!$&'()*+,;=/?#@%] ;
+
+n3Doc : graph [emits] ::= docItem* ;
+
+docItem : graph [emits]
+  ::= sparqlDirective
+    | n3Statement '.'
+  ;
+
+n3Statement : graph [emits]
+  ::= n3Directive
+    | triples
+  ;
+
+n3Directive : graph [emits]
+  ::= AT_FORALL { emit <all> "" "" } iri { emit <quantify> "" "" } ( ',' iri { emit <quantify> "" "" } )*
+    | AT_FORSOME { emit <some> "" "" } iri { emit <quantify> "" "" } ( ',' iri { emit <quantify> "" "" } )*
+    | AT_PREFIX ns=PNAME_NS i=IRIREF { emit <prefix> ns i }
+    | AT_BASE i=IRIREF               { emit <base> i "" }
+  ;
+
+sparqlDirective : graph [emits]
+  ::= KW_PREFIX ns=PNAME_NS i=IRIREF { emit <prefix> ns i }
+    | KW_BASE i=IRIREF               { emit <base> i "" }
+  ;
+
+triples : graph [emits]
+  ::= expression predicateObjectList? { emit <end-subject> "" "" } ;
+
+predicateObjectList : graph [emits]
+  ::= verbObjects ( ';' verbObjects? )* ;
+
+verbObjects : graph [emits]
+  ::= verb object ( ',' object )* { emit <end-verb> "" "" } ;
+
+object : graph [emits] ::= expression { emit <object> "" "" } ;
+
+verb : graph [emits]
+  ::= ('a' | AT_A)         { emit <type> "" "" ; emit <verb> "" "" }
+    | ('has' | AT_HAS) expression { emit <verb> "" "" }
+    | ('is' | AT_IS) expression ('of' | AT_OF) { emit <inverse> "" "" }
+    | '<-' expression      { emit <inverse> "" "" }
+    | '='                  { emit <same> "" "" ; emit <verb> "" "" }
+    | '=>'                 { emit <implies> "" "" ; emit <verb> "" "" }
+    | '<='                 { emit <implied-by> "" "" ; emit <verb> "" "" }
+    | expression           { emit <verb> "" "" }
+  ;
+
+expression : graph [emits] ::= pathItem pathStep* ;
+
+pathStep : graph [emits]
+  ::= '!' pathItem { emit <forward> "" "" }
+    | '^' pathItem { emit <backward> "" "" }
+  ;
+
+/* A formula passes eight productions per level, so this admits the 64
+ * levels of `PARSE_DEPTH` (src/n3/bounded.rs) for every construct and
+ * keeps the recursion inside a small stack. */
+pathItem : graph [emits] @maxdepth(520)
+  ::= iri                { emit <node> "" "" }
+    | l=BLANK_NODE_LABEL { emit <blank> l "" }
+    | v=QUICK_VAR { emit <var> v "" } ( LANGTAG | '^^' iri )?
+    | literal
+    | collection
+    | propertyList
+    | formula
+    | tripleTerm
+  ;
+
+iri : graph [emits]
+  ::= i=IRIREF   { emit <iri> i "" }
+    | n=PNAME_LN { emit <pname> fst(n) snd(n) }
+    | n=PNAME_NS { emit <pname> n "" }
+  ;
+
+literal : graph [emits]
+  ::= lex=String ( l=langTag { emit <lang> lex l }
+                 | '^^' iri  { emit <typed> lex "" }
+                 |           { emit <string> lex "" } )
+    | n=INTEGER  { emit <integer> n "" }
+    | n=DECIMAL  { emit <decimal> n "" }
+    | n=DOUBLE   { emit <double> n "" }
+    | ('true' | AT_TRUE)   { emit <boolean> "true" "" }
+    | ('false' | AT_FALSE) { emit <boolean> "false" "" }
+  ;
+
+/* A tag such as @is is also a word of the grammar, and the word's token wins. */
+langTag : string
+  ::= l=LANGTAG { value = l }
+    | AT_A      { value = "a" }
+    | AT_IS     { value = "is" }
+    | AT_OF     { value = "of" }
+    | AT_HAS    { value = "has" }
+    | AT_TRUE   { value = "true" }
+    | AT_FALSE  { value = "false" }
+    | AT_PREFIX { value = "prefix" }
+    | AT_BASE   { value = "base" }
+    | AT_FORALL  { value = "forall" }
+    | AT_FORSOME { value = "forsome" }
+  ;
+
+String : string
+  ::= s=STRING_LITERAL_QUOTE             { value = s }
+    | s=STRING_LITERAL_SINGLE_QUOTE      { value = s }
+    | s=STRING_LITERAL_LONG_QUOTE        { value = s }
+    | s=STRING_LITERAL_LONG_SINGLE_QUOTE { value = s }
+  ;
+
+collection : graph [emits]
+  ::= '(' { emit <open-list> "" "" } expression* ')' { emit <close-list> "" "" } ;
+
+/* The Community Group's token IPLSTART is '[' WS* 'id', which also reads
+ * `[ id:p ...]` and `[ identity:p ...]`. The word is a token of its own here. */
+propertyList : graph [emits]
+  ::= '[' { emit <open-node> "" "" }
+      ( { emit <fresh> "" "" } predicateObjectList
+      | 'id' iri { emit <named> "" "" } predicateObjectList?
+      | { emit <fresh> "" "" } )
+      ']' { emit <close-node> "" "" } ;
+
+tripleTerm : graph [emits]
+  ::= '<<' { emit <open-node> "" "" } expression expression expression '>>'
+      { emit <close-node> "" "" ; emit <triple> "" "" }
+    | '<<(' { emit <open-node> "" "" } expression expression expression ')' '>>'
+      { emit <close-node> "" "" ; emit <triple> "" "" }
+  ;
+
+/* The last dot may be missing, and a SPARQL directive has none. `dotted`
+ * says whether the statement before is closed: a rule for this shape without
+ * the variable would need more than one token of lookahead. */
+formula : graph [emits]
+  ::= '{' { emit <open-formula> "" "" }
+      thread dotted : string = "yes" in
+      ( { require dotted == "yes" else error MISSING_DOT } n3Statement { dotted := "no" }
+      | { require dotted == "no" else error EXTRA_DOT } '.'            { dotted := "yes" }
+      | { require dotted == "yes" else error MISSING_DOT } sparqlDirective
+      )*
+      '}' { emit <close-formula> "" "" } ;

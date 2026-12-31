@@ -132,6 +132,36 @@ def test_empty_result_keeps_schema():
     assert pa.types.is_struct(table.schema.field("s").type)
 
 
+@pytest.mark.parametrize("query, rows", [
+    ("SELECT * WHERE {}", 1),
+    ("SELECT * WHERE { FILTER(false) }", 0),
+])
+def test_no_projected_variables(query, rows):
+    graph = _graph()
+    assert graph.query(query).rows == [{}] * rows
+    table = graph.query_arrow(query)
+    assert table.column_names == []
+    assert table.num_rows == rows
+
+
+def test_empty_dataframe_keeps_projection():
+    pytest.importorskip("pandas")
+    table = _graph().query_arrow("SELECT ?z ?a WHERE { ?s <urn:missing> ?z }")
+    frame = table.to_pandas()
+    assert frame.shape == (0, 2)
+    assert list(frame.columns) == ["z", "a"]
+
+
+def test_directional_literal_and_empty_string():
+    graph = sparq.Graph.load('<urn:a> <urn:p> "مرحبا"@ar--rtl ; <urn:q> "" .')
+    row, = graph.query_arrow("SELECT ?x ?y ?z { ?s <urn:p> ?x ; <urn:q> ?y }").to_pylist()
+    assert row["x"] == {
+        "kind": "literal", "value": "مرحبا", "language": "ar", "direction": "rtl", "datatype": None,
+    }
+    assert row["y"]["value"] == "" and row["y"]["datatype"] == XSD_STRING
+    assert row["z"] is None
+
+
 def test_matches_query_json_rows():
     """The Arrow rows agree with `query_json` (the native projection) value-for-value."""
     import json
