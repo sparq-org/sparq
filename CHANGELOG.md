@@ -11,6 +11,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **sparq-vectors:** `VectorCollection` holds vectors in memory under keys of the caller's
+  choice, with replacement and deletion. `merge_nearest` joins the results of many collections
+  into the exact ranking over all, and refuses results of another query or another
+  `EmbeddingProvenance` (#2948).
 - **OWL 2 EL, QL and RL membership** on the full structural model in `sparq-reason-dl`.
   `owl2dl::check_profiles` combines the OWL 2 DL report with the profile grammars and
   EL property chain restrictions. It reports violations with source triple indices,

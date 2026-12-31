@@ -533,6 +533,33 @@ let fused = hybrid_search(&query, 10, RRF_K, &mut [
 ]);
 ```
 
+### 5a. One ranking over many collections
+
+`VectorCollection` holds vectors in memory under keys of your choice, such as one collection for
+each user or data store. Each one searches alone, and `merge_nearest` gives the exact ranking over
+all of them:
+
+```rust
+use sparq_vectors::{
+    merge_nearest, EmbeddingMetric, EmbeddingProvenance, Normalization, QueryVector, VectorCollection,
+};
+
+let model = EmbeddingProvenance::new("my-model", EmbeddingMetric::Cosine, Normalization::L2);
+let mut ann = VectorCollection::new(model.clone(), 384)?;
+ann.insert("ann/1", vector)?;                       // replaces the vector of a known key
+ann.remove(&"ann/0");                               // false if there was none
+
+let query = QueryVector { provenance: model, vector: question };
+let best = merge_nearest([ann.nearest(&query, 10)?, ben.nearest(&query, 10)?], 10)?;  // Vec<(key, cosine)>
+```
+
+- Each part has to give its best `limit` only. If a key is in several, its largest cosine counts,
+  and equal cosines are ordered by the key.
+- Vectors of another model, version or way of writing the text are an error, both in `nearest` and
+  in `merge_nearest`. So are results for another query vector.
+- For words instead of vectors, see `Collection` in [`full-text-search`](../full-text-search/SKILL.md).
+  Fuse the two rankings with `fuse_rrf`, after each was merged over all collections.
+
 ### 6. Out-of-RAM build / filesystem-less open
 
 ```rust
