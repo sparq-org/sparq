@@ -260,6 +260,9 @@ class TestDetachedSuppliers(unittest.TestCase):
             ("sparq-zk-answers", "proof-methods/tee", None),
             ("sparq-vcq-tee-holder", "proof-methods/answers", None),
             ("sparq-vcq-tee", "proof-methods/other", None),
+            ("sparq-vcq-tee-vbs", "proof-methods/tee/vbs/host", "Jesse Wright"),
+            ("sparq_vcq_tee_vbs_request", "proof-methods/tee/vbs/request", "Jesse Wright"),
+            ("sparq-vcq-tee-vbs", "proof-methods/tee", None),
             ("sparq-vcq-other", "proof-methods/tee", None),
         ]
         raw = {"components": [{"name": name, "bom-ref": f"path+file:///build/{path}#0.1.0"}
@@ -275,6 +278,28 @@ class TestDetachedSuppliers(unittest.TestCase):
             ["jq", "-f", str(REPO_ROOT / "scripts/sbom-normalize.jq")], input=output,
         )
         self.assertEqual(output, twice)
+
+    def test_every_package_of_the_detached_workspaces_has_a_supplier(self):
+        """A new package there fails here, not in the supply-chain run after the merge."""
+        if not shutil.which("jq"):
+            self.skipTest("jq not available")
+        workspaces = [REPO_ROOT / "proof-methods", REPO_ROOT / "zk/sparql-evaluator"]
+        directories = []
+        for root in workspaces:
+            members = tomllib.loads((root / "Cargo.toml").read_text())["workspace"]["members"]
+            directories += [root / member for member in members]
+        directories += [m.parent for m in REPO_ROOT.glob("zk/sparql-evaluator/methods/guest*/Cargo.toml")]
+        raw = {"components": [
+            {"name": tomllib.loads((d / "Cargo.toml").read_text())["package"]["name"],
+             "bom-ref": f"path+file:///build/{d.relative_to(REPO_ROOT)}#0.1.0"}
+            for d in directories]}
+        normalized = json.loads(subprocess.check_output(
+            ["jq", "-f", str(REPO_ROOT / "scripts/sbom-normalize.jq")],
+            input=json.dumps(raw).encode(),
+        ))
+        self.assertGreater(len(directories), 10)
+        self.assertEqual(
+            [c["name"] for c in normalized["components"] if "supplier" not in c], [])
 
     @staticmethod
     def _git_suppliers(urls):

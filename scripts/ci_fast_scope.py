@@ -170,6 +170,7 @@ _FULL_TIER: list[tuple[str, str]] = [
     # the blob planes and their key grammar, the e1 envelope's key providers, the wasm
     # surface and the room relay. Every one of them is auth, crypto, storage or network.
     ("crates/sparq-lws-*/**", "the Linked Web Storage estate: authn, blob storage, keys"),
+    ("crates/sparq-attest/**", "the attestation verifiers that key release and TEE proofs rely on"),
     ("crates/sparq-e2ee-ng/**", "the opt-in end-to-end-encryption profile's primitives"),
     ("crates/sparq-e2ee-ng-broker/**", "the encrypted-block broker: its network protocol and store"),
     ("crates/sparq-e2ee-sync/**", "the encrypted sync client: keys, stored bytes and its broker link"),

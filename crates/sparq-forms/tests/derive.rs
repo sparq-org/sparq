@@ -378,3 +378,20 @@ fn role_is_echoed_and_focus_without_shapes_is_all_other() {
     assert_eq!(form.groups[0].kind, GroupKind::Other);
     assert!(form.groups[0].fields.iter().all(|f| !f.editable));
 }
+
+#[test]
+fn deriving_a_form_stops_when_the_enclosing_budget_runs_out() {
+    let (data, shapes) = (g(ALICE), g(PERSON_SHAPES));
+    let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let budget = sparq_engine::QueryBudget { cancel: Some(cancel.clone()), ..Default::default() };
+    let mut forms = Vec::new();
+    let result = sparq_shacl::with_query_budget(budget, |_| {
+        for stop in [false, true] {
+            cancel.store(stop, std::sync::atomic::Ordering::Relaxed);
+            forms.push(derive_form(&data, &shapes, &iri("alice"), &FormOptions::default()));
+        }
+    });
+    assert!(result.is_err());
+    assert!(forms[0].validation.is_empty() && !forms[0].groups.is_empty());
+    assert!(forms[1].validation.len() == 1 && forms[1].groups.is_empty());
+}

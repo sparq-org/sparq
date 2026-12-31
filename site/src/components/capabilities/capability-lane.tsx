@@ -36,7 +36,7 @@ export function CapabilityLane({
     <section
       id={group.id}
       // scroll-mt clears the sticky h-16 shell header when an in-page #anchor is targeted.
-      className="scroll-mt-24 grid gap-7 border-t py-8 lg:grid-cols-[232px_1fr]"
+      className="scroll-mt-24 grid grid-cols-1 gap-7 border-t py-8 lg:grid-cols-[232px_1fr]"
     >
       {/* Sticky numbered spine — the lane's identity. The outer cell ends with the tile grid, so
           the spine cannot stick over an open demo body in the row below. */}

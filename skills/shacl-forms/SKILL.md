@@ -69,11 +69,14 @@ if !review.refusals.is_empty() {
 - **Stale edits**: with `before` set, an edit is refused when the data no longer
   derives those values. `rebase: true` instead carries what the person changed
   over to the data as it is now. Read-only fields still cause a refusal.
-  Edits whose fields disappeared are left out of the update and listed in
-  `review.unavailable` as `{label, value}` with the typed text, or just `{label}`
-  for a removal. The list is omitted when empty. Keep the original draft visible
-  and ask before accepting a partial result.
-  A carried repair is stale if a triple it needs to remove has disappeared.
+  Edits whose field disappeared, and annotations of a value that did, are left out of
+  the update and listed once in `review.unavailable` as `{label, value}` with the typed
+  text. A row is just `{label}` when nothing was typed: for a removal, or an empty new
+  part. A new unnamed part is listed by its own fields. Fields are matched by path and
+  `property_shape`. The list is omitted when empty. Keep the original draft visible and
+  ask before accepting a partial result.
+  A repair's removal that is already done is left out, with a note. The edit is stale if
+  that removal belongs to a replacement.
 - **Guard mode** validates the whole graph before and after against all shapes.
   Only a *new* result blocks: focus, path, value, shape, constraint and severity
   together identify one. Blocking severities are those of
@@ -83,8 +86,8 @@ if !review.refusals.is_empty() {
 - **`dash:composite true`**: removing such a value also deletes the triples of
   the part, and in turn of its composite parts. Which links lead to parts comes from
   the `sh:node` shape of the field above and from targets. The cascade always spares the
-  form's focus and any sub-form still connected to it after the direct removals,
-  including through inverse paths. It keeps parts with other references, including mentions in
+  form's focus and any sub-form still connected to it after the removals,
+  including through inverse and longer paths. It keeps parts with other references, including mentions in
   triple terms or named graphs, and reports this in `review.notes`. Working copies
   and the removed link's own annotations do not count as other references.
 - **Annotations** are edited in place in `values[].annotations`: add a form with a new
@@ -198,10 +201,12 @@ What the description carries (all serde `Serialize + Deserialize`):
   the rest go to the (sub-)form's own `validation`. Each `ValidationHint`
   carries the source-component IRI, selected shape message (or generated
   fallback), optional offending value, severity and suggestions. Plain
-  `derive_form` and `derive_form_with_model` leave these vectors empty.
+  `derive_form` and `derive_form_with_model` leave these vectors empty, except as below.
   Forms enable `sparq-shacl/query-budget`. The row cap includes validation results.
-  On exhaustion, `derive_form_validated` adds a form-level `urn:sparq:forms:QueryBudget`
-  violation. Both review functions return a refusal with `query budget exceeded (…)`.
+  A form also has a limited number of parts (values, constraint terms and shapes).
+  On exhaustion, the derive functions return what they have with a form-level
+  `urn:sparq:forms:QueryBudget` violation. Fields can then be missing, so don't treat
+  such a form as complete. Both review functions return a refusal with the same message.
 - **`values[].nested`** — `sh:node` values recurse into nested sub-forms
   (`dash:DetailsEditor`), `max_depth`-limited and cycle-safe. Parts that link to each
   other can still multiply, so there is a total limit too; `sub_forms_cut` on the
