@@ -30,6 +30,12 @@ named graph IRIs to describe the actual inputs. These declarations do not trace 
 triple to an input. Only **Add to workspace** writes the result into the entity's
 named graph and the PROV-O record into the default graph.
 
+**Missing answer**, below it in the same tool, takes a query and values of an answer that you
+expect, such as `?name = "Alice"`, and shows the reason why the query lacks it. Without values
+it says why the query returns nothing. The module's
+`explainMissing(data, "nquads", query, JSON.stringify({ name: '"Alice"' }))` returns that text,
+or `undefined` if the answer is there. See [the Rust function](#missing-answer-explanation-why-not-feature).
+
 ## Add the dependency
 
 ```toml
@@ -290,7 +296,8 @@ a proof tree — derivation provenance at the rule/premise level).
 The non-default `why-not` feature answers "why is this not in the result?".
 
 `explain_missing(&Graph, &str, &HashMap<Variable, Term>)` takes a whole query and any part
-of an expected answer. It returns `None` if the answer is there, else a `Reason`:
+of an expected answer. It returns `None` if the answer is there, else a `Reason`. An empty
+map asks why the query returns nothing at all.
 
 ```rust
 use std::collections::HashMap;
@@ -316,7 +323,7 @@ assert_eq!(
 
 | `Reason` | Meaning |
 |---|---|
-| `NoMatch` | nothing matches a triple pattern or path; `unused` names terms that no triple has there (a misspelt predicate), `instead` the closest match |
+| `NoMatch` | nothing matches a triple pattern or path; `unused` names terms that no triple has there (a misspelt predicate), `instead` a match in another graph (data in a named graph, but no `GRAPH` in the query) or else the closest one |
 | `NoneTogether` | each pattern has matches, but they do not fit together; `lacks` is the one match that a solution of the others lacks |
 | `Every`, `EveryBranch` | several reasons that are each enough; one reason for each branch of a `UNION` |
 | `Optional` | the part before `OPTIONAL` is fine, and why the `OPTIONAL` does not add the values |
@@ -329,6 +336,10 @@ assert_eq!(
   an explanation takes longer than the query itself. Use `explain_missing_with` to set a
   `QueryBudget`, and to pass extension functions: the ones installed with
   `sparq_engine::with_functions` are not seen.
+- `parse_answer(query, [("name", "\"Alice\""), ("person", ":alice")])` reads the values from
+  text, with the prefixes of the query. `_:b0` is the blank node of the graph with that label.
+- On the command line: `sparq-cli why-not data.ttl turtle "$query" '?name="Alice"'` (build
+  `sparq-cli` with `--features why-not`).
 - A query with `SERVICE` is refused with `ExplainError::Service`.
 - Values are compared as terms: `1` and `1.0` are different.
 

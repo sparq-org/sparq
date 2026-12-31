@@ -247,7 +247,7 @@ fn optional_and_union() {
             (
                 optional,
                 &[("p", ":alice"), ("m", "a@e")],
-                "the OPTIONAL does not give it: FILTER (!(?m = \"a@e\")) rejects every solution \
+                "the OPTIONAL does not give it: FILTER (?m != \"a@e\") rejects every solution \
                  that reaches it, for example ?m = \"a@e\"",
             ),
             (
@@ -546,7 +546,24 @@ fn named_graphs() {
             (
                 "SELECT * { GRAPH :g { ?p :mail ?m } }",
                 &[("p", ":alice")],
-                "nothing matches GRAPH :g { :alice :mail ?m . }; no triple has the predicate :mail",
+                "nothing matches GRAPH :g { :alice :mail ?m . }; there is :alice :mail \"a@e\"",
+            ),
+            // A match in another graph is closer than one with other values.
+            (
+                "SELECT * { ?p :age ?a }",
+                &[("p", ":alice")],
+                "nothing matches :alice :age ?a; there is GRAPH :g { :alice :age 17 . }",
+            ),
+            (
+                "SELECT * { GRAPH :h { ?p :age ?a } }",
+                &[("a", "40")],
+                "nothing matches GRAPH :h { ?p :age 40 . }; there is GRAPH :g { :bob :age 40 . }",
+            ),
+            (
+                "SELECT * { GRAPH ?g { ?p :mail ?m } }",
+                &[("g", ":g"), ("m", "b@e")],
+                "nothing matches GRAPH :g { ?p :mail \"b@e\" . }; no triple has the predicate :mail; \
+                 no triple has the object \"b@e\"",
             ),
             // Both patterns have matches, but not in the same graph.
             (
@@ -581,6 +598,19 @@ fn named_graphs() {
                 &[("g", ":h")],
                 "there is no named graph :h",
             ),
+        ],
+    );
+}
+
+#[test]
+fn data_without_named_graphs() {
+    let data = graph(":alice :age 17 .");
+    let query = "SELECT * { GRAPH ?g { ?p :age ?a } }";
+    check(
+        &data,
+        &[
+            (query, &[], "there are no named graphs"),
+            (query, &[("g", ":g")], "there is no named graph :g"),
         ],
     );
 }
@@ -870,15 +900,19 @@ fn reasons_of_random_queries_are_true() {
     let mut dice = Dice(0x9E37_79B9_7F4A_7C15);
     let mut seen = HashMap::new();
     let mut found = 0;
-    for _ in 0..3000 {
+    for _ in 0..4000 {
         let mut data = String::from(PREFIX);
         for _ in 0..4 + dice.roll(12) {
             let subject = dice.pick(&[":a", ":b", ":c"]);
             let predicate = dice.pick(&[":p", ":q", ":r"]);
             let object = dice.pick(&[":a", ":b", ":c", "1", "2"]);
-            data.push_str(&format!("{subject} {predicate} {object} .\n"));
+            let triple = format!("{subject} {predicate} {object}");
+            data.push_str(&match dice.roll(8) {
+                0 => format!(":g {{ {triple} }}\n"),
+                _ => format!("{triple} .\n"),
+            });
         }
-        let data = Graph::load_str(&data, "turtle").unwrap();
+        let data = Graph::load_dataset(&data, "trig").unwrap();
         let query = format!("{PREFIX}SELECT * {{ {} }}", random_group(&mut dice, 2));
 
         let rows = sparq_engine::query(&data, &query).unwrap();

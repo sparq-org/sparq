@@ -86,9 +86,13 @@ pub use reason::{prov_from_proof, prov_ntriples, ProvProofConfig};
 // sq-lsp7k.17: exact missing-conjunct explanation, opt-in so the
 // default public API remains unchanged.
 #[cfg(feature = "why-not")]
+mod answer;
+#[cfg(feature = "why-not")]
 mod explain_missing;
 #[cfg(feature = "why-not")]
 mod why_not;
+#[cfg(feature = "why-not")]
+pub use answer::parse_answer;
 #[cfg(feature = "why-not")]
 pub use explain_missing::{
     explain_missing, explain_missing_with, Condition, ExplainError, Position, Reason,

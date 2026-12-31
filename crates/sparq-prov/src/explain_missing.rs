@@ -44,7 +44,8 @@ pub enum Reason {
         /// The terms of a triple pattern that no triple has in that position, for example a
         /// predicate with a spelling mistake.
         unused: Vec<(Position, Term)>,
-        /// A match that differs from the pattern in one wanted value only.
+        /// A match in another graph, or one that differs from the pattern in one wanted value
+        /// only.
         instead: Option<String>,
     },
     /// Each of these patterns has matches, but no solution fits all of them. Without any
@@ -173,9 +174,9 @@ impl std::error::Error for ExplainError {}
 
 /// Explains why `query` has no answer with the values in `answer`.
 ///
-/// `answer` may name only some of the variables that the query returns. The result is `None`
-/// if there is such an answer. For `ASK` and `CONSTRUCT` the question is about the solutions
-/// of the pattern after `WHERE`.
+/// `answer` may name only some of the variables that the query returns. An empty one asks why
+/// the query has no answers at all. The result is `None` if there is such an answer. For `ASK`
+/// and `CONSTRUCT` the question is about the solutions of the pattern after `WHERE`.
 ///
 /// Values are compared as terms: `1` and `1.0` are different. A blank node in `answer` means
 /// the node of `graph` with that label.
@@ -582,9 +583,17 @@ impl Explainer<'_> {
     }
 
     /// Explains a triple pattern or a property path without a match.
-    fn no_match(&self, part: &GraphPattern, wanted: &Wanted) -> Result<Reason, ExplainError> {
-        let nothing = wanted.only(|_| false);
+    fn no_match(&mut self, part: &GraphPattern, wanted: &Wanted) -> Result<Reason, ExplainError> {
+        let elsewhere = self.elsewhere(part, wanted)?;
+        if elsewhere.is_some() {
+            return Ok(Reason::NoMatch {
+                pattern: self.with_values(part, wanted),
+                unused: Vec::new(),
+                instead: elsewhere,
+            });
+        }
 
+        let nothing = wanted.only(|_| false);
         let mut unused = Vec::new();
         if let GraphPattern::Bgp { patterns } = &substitute(part, wanted) {
             for triple in patterns {
@@ -597,23 +606,11 @@ impl Explainer<'_> {
         }
 
         let mut instead = None;
-        let graphs = self.graphs.iter().filter_map(|name| match name {
-            NamedNodePattern::Variable(variable) => Some(variable),
-            NamedNodePattern::NamedNode(_) => None,
-        });
-        for variable in changeable(part).into_iter().chain(graphs) {
-            if !wanted.values.contains_key(variable) {
-                continue;
+        for variable in changeable(part) {
+            if wanted.values.contains_key(variable) {
+                instead = self.one_match(part, &wanted.without(variable))?;
             }
-            let others = wanted.without(variable);
-            let variables: Vec<Variable> = self.scope(part).into_iter().collect();
-            let example = self.example(part, &others, variables)?;
-            if !example.is_empty() {
-                let found = Wanted {
-                    values: example.into_iter().collect(),
-                    bound: BTreeSet::new(),
-                };
-                instead = Some(self.with_values(part, &found));
+            if instead.is_some() {
                 break;
             }
         }
@@ -622,6 +619,42 @@ impl Explainer<'_> {
             unused,
             instead,
         })
+    }
+
+    /// A match in the default graph or a named graph, wherever the query looks for it.
+    fn elsewhere(
+        &mut self,
+        part: &GraphPattern,
+        wanted: &Wanted,
+    ) -> Result<Option<String>, ExplainError> {
+        let scope = scope_of(part);
+        let wanted = wanted.only(|variable| scope.contains(variable));
+        let any = NamedNodePattern::Variable(Variable::new_unchecked("sparq_graph"));
+        let graphs = std::mem::take(&mut self.graphs);
+        let mut found = self.one_match(part, &wanted)?;
+        if found.is_none() {
+            self.graphs.push(any);
+            found = self.one_match(part, &wanted)?;
+        }
+        self.graphs = graphs;
+        Ok(found)
+    }
+
+    /// The text of a triple pattern or a property path with the values of one match.
+    fn one_match(
+        &self,
+        part: &GraphPattern,
+        wanted: &Wanted,
+    ) -> Result<Option<String>, ExplainError> {
+        let variables = self.scope(part).into_iter().collect();
+        let example = self.example(part, wanted, variables)?;
+        Ok((!example.is_empty()).then(|| {
+            let found = Wanted {
+                values: example.into_iter().collect(),
+                bound: BTreeSet::new(),
+            };
+            self.with_values(part, &found)
+        }))
     }
 
     fn explain_filter(
@@ -670,7 +703,7 @@ impl Explainer<'_> {
         for condition in blamed {
             used.extend(used_in(condition));
             texts.push(Condition {
-                text: self.text(condition),
+                text: self.condition(condition),
                 because: self.explain_exists(condition, inner, wanted)?.map(Box::new),
             });
         }
@@ -684,6 +717,16 @@ impl Explainer<'_> {
                 .map(|(variable, value)| (self.text(&variable), value))
                 .collect(),
         })
+    }
+
+    /// The text of a condition. The parser reads `a != b` as `!(a = b)`.
+    fn condition(&self, condition: &Expression) -> String {
+        if let Expression::Not(negated) = condition {
+            if let Expression::Equal(left, right) = &**negated {
+                return self.text(&format!("({left} != {right})"));
+            }
+        }
+        self.text(condition)
     }
 
     /// Why the pattern of an `EXISTS` has no match, if it is simple enough for a join to mean
@@ -1416,6 +1459,9 @@ impl Reason {
                     write!(f, " OFFSET {offset}")?;
                 }
                 f.write_str(" leaves it out")
+            }
+            Self::NoGraph { name } if name.starts_with('?') => {
+                f.write_str("there are no named graphs")
             }
             Self::NoGraph { name } => write!(f, "there is no named graph {name}"),
             Self::NoSolution { pattern } => write!(f, "this part has no such solution: {pattern}"),

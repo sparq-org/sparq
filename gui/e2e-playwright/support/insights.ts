@@ -72,6 +72,36 @@ export async function lineageJourney(page: Page, host: "web" | "desktop") {
 
   const loads = async () => (await readIpcLog(page)).filter((item) => item.cmd === "load_text");
   if (host === "desktop") expect(await loads()).toHaveLength(0);
+  // Everything here reads the workspace and changes nothing in it.
+  const missing = panel.getByRole("region", { name: "Missing answer" });
+  const reason = missing.locator("[data-missing-reason]");
+  const explain = missing.getByRole("button", { name: "Explain" });
+  await explain.click();
+  await expect(reason).toHaveText(
+    'nothing matches ?s ?p ?o; there is GRAPH <urn:g> { <urn:s> <urn:p> "Draft" . }',
+  );
+  await missing.locator("[data-missing-query]").fill("SELECT * { GRAPH ?g { ?s ?p ?o } }");
+  await expect(reason).toHaveCount(0);
+  await explain.click();
+  await expect(reason).toHaveText(/^The query returns answers/);
+  await missing.locator("[data-missing-query]").fill('SELECT * { GRAPH ?g { ?s ?p ?o } FILTER(?o != "Draft") }');
+  const values = missing.getByLabel(/^Expected values/);
+  await values.fill("<urn:s>");
+  await explain.click();
+  await expect(missing.getByRole("alert")).toContainText("line 1");
+  await values.fill("?s = <urn:s>");
+  await explain.click();
+  await expect(reason).toHaveText(
+    'FILTER (?o != "Draft") rejects every solution that reaches it, for example ?o = "Draft"',
+  );
+  await values.fill("?s = <urn:t>");
+  await expect(reason).toHaveCount(0);
+  await missing.locator("[data-missing-query]").fill("SELECT * { GRAPH ?g { ?s ?p ?o } }");
+  await values.fill('?g = <urn:g>\n?o = "Draft"');
+  await missing.locator("[data-missing-query]").press("Control+Enter");
+  await expect(reason).toHaveText("The query returns this answer.");
+  await expect(turtle).toContainText("urn:extra");
+
   const add = panel.getByRole("button", { name: "Add to workspace" });
   await expect(add).toBeEnabled();
   await add.click();

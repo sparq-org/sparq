@@ -83,9 +83,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   endpoint, and `Term.n3()` returns a term in N-Triples syntax.
 
 - **sparq-prov:** `explain_missing` (feature `why-not`) says why a query does not return an
-  expected answer: the pattern without a match and the closest match, the `FILTER` that
-  rejects it, each branch of a `UNION`, an `OPTIONAL`, `MINUS`, an aggregate with another
-  value, `LIMIT` and more.
+  expected answer, or nothing at all: the pattern without a match, with a match in another
+  graph or a close one, the `FILTER` that rejects it, each branch of a `UNION`, an `OPTIONAL`,
+  `MINUS`, an aggregate with another value, `LIMIT` and more. `parse_answer` reads the expected
+  values from text. The workbench shows the same under **Lineage → Missing answer**, and
+  `sparq-cli why-not` (feature `why-not`, workspace builds) prints it.
 
 ### Changed
 

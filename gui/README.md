@@ -197,6 +197,9 @@ input IRIs and optionally name an agent. The PROV-O graph and downloadable Turtl
 name those inputs without attributing individual triples. The activity label gives the
 query form and its associated plan holds the query text. **Add to workspace** imports the
 derived triples into the graph named by the entity IRI and the record into the default graph.
+**Missing answer** in the same tool explains why a query returns nothing, or lacks an answer you
+expect. Enter the query and any values of that answer, one per line, such as `?name = "Alice"`.
+Both use `sparq-prov-wasm`.
 
 **Plan explorer → Federated plan** explains one SELECT basic graph pattern with FILTERs,
 ORDER BY and LIMIT. Edit the three-source example or add SPARQL, brTPF and TPF sources.

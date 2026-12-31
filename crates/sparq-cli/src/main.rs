@@ -15,6 +15,8 @@ mod reason_profile;
 mod tabular;
 #[cfg(feature = "serialize-rdf")]
 mod jsonld_dump;
+#[cfg(feature = "why-not")]
+mod why_not;
 
 // T1.0 scaling lever: replace the system allocator (whose per-thread arena locks contend under
 // rayon's many-worker per-row allocation) with mimalloc (sharded, lock-light). Compile-time;
@@ -387,6 +389,8 @@ fn main() {
         // subcommand is absent.
         #[cfg(feature = "tabular")]
         Some("tabular") => tabular::cmd_tabular(&args),
+        #[cfg(feature = "why-not")]
+        Some("why-not") => why_not::cmd_why_not(&args),
         _ => {
             eprintln!("usage:\n  {QUERY_USAGE}\n  sparq-cli bench <data-file> <format> <queries-dir> [iters]\n  sparq-cli memstat <data-file> <format> [compressed]  # deterministic memory-composition breakdown (B/triple) + RSS\n  sparq-cli ingest <file[.gz|.bz2|.zst]> [parse|intern|full] [max_millions]\n  sparq-cli save <data-file> <format> <dir> [compressed]  # build + persist indexes to disk\n  sparq-cli recompress <src-dir> <dst-dir>          # re-persist with block-compressed indexes\n  sparq-cli compact <persist-dir>                   # WAL compact/vacuum: physically purge erased data (offline)\n  sparq-cli query-mmap <dir> <sparql> [--format <table|tsv|csv|xml|json|ntriples>] [--count] [--shapes <shapes-file>]  # query with indexes MEMORY-MAPPED (out-of-core)\n\n  env SPARQ_STORE_PROFILE=raw|compressed selects the in-RAM store profile on the shared load path (query/bench/reason/scaling); unset=raw; unknown value is a hard error");
             std::process::exit(2);

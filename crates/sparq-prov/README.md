@@ -84,7 +84,7 @@ let nt      = d.prov_ntriples();    // …or canonical N-Triples
   SPARQL query and any part of an expected answer, and says why the query does not
   return it: the pattern without a match and the closest match, the `FILTER` that
   rejects it, each branch of a `UNION`, an `OPTIONAL`, `MINUS`, an aggregate with
-  another value, `LIMIT` and more. Every statement is an answer of the engine.
+  another value, `LIMIT` and more. `parse_answer` reads the expected values from text.
 - **Missing triples as RDF** (`why-not` feature) — `why_not` takes one basic graph pattern
   (BGP) plus a fully-ground target binding and reports each absent triple.
   `why_not_report_ntriples` / `why_not_report_turtle` turn that into RDF 1.2: a `prov:Entity`
