@@ -218,8 +218,20 @@ async fn it_is_off_by_default() {
     assert!(!ServerConfig::default().text_search);
     let data = "<urn:a> <http://sparq.dev/text#matches> \"fox\" .";
     let state = AppState::new(Graph::load_str(data, "turtle").unwrap());
+    let app = router(state);
     let query = "SELECT ?s { ?s text:matches \"fox\" }";
-    assert_eq!(rows(&router(state), "/sparql", query).await, ["urn:a"]);
+    assert_eq!(rows(&app, "/sparql", query).await, ["urn:a"]);
+    let subscribe = get("/subscriptions/sse", query, "text/event-stream");
+    let mut events = (app.clone().oneshot(subscribe).await.unwrap())
+        .into_body()
+        .into_data_stream();
+    event(&mut events).await;
+    let (_, first) = event(&mut events).await;
+    assert!(first.to_string().contains("urn:a"), "{first}");
+    let operation = "PREFIX text: <http://sparq.dev/text#>
+        DELETE WHERE { ?s text:matches \"fox\" }";
+    assert_eq!(update(&app, operation).await.0, 204);
+    assert!(rows(&app, "/sparql", query).await.is_empty());
 }
 
 /// A refusal does not repeat what the client sent, as for a query that does not parse.
