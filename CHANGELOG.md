@@ -121,6 +121,10 @@ Only container images were published. Use 0.2.1.
 - **sparq-wasm, @sparq-org/sparq:** `SparqStore.fromStream` loads a document from the
   chunks of a stream, `compact()` frees the space of deleted triples and unused terms,
   and `serializeFramed` writes framed JSON-LD.
+- **sparq-zk (opt-in `vc-bridge`):** `vc_bridge_json::parse_sd_vc_json` splits a derived
+  `bbs-2023` or `ecdsa-sd-2023` credential in JSON-LD, with its `u` (base64url)
+  `proofValue`, into the presentation for the host's verifier.
+  `RegistryEntry::from_commitment` records the method of the commitment it is given.
 - **sparq-jsonld:** `to_rdf::to_rdf_sink` hands each quad to a caller's `RdfSink`, and
   `rdf_text::TripleTermNesting` checks a document that arrives in chunks.
 - **sparq-fedclient:** `Select::stream` runs a planned SELECT over several endpoints. It
