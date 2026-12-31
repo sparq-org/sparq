@@ -205,7 +205,7 @@ Derive the access plan solely from QR (#col("COL-30"), #mreq("VCQ-DAT-4")). Comb
   [#rref("EXACT-10") Date case],[Date column],
 )
 
-#rid("EXACT-12") Compilation MUST reject excess with saturating arithmetic. Charge each node its bound plus the extra work. The #dfn[live bound] limits the rows that can be live at once. The capacity c of a scan is that of its page, or 8 for a directory group.
+#rid("EXACT-12") Compilation MUST reject excess with saturating arithmetic. Charge each node its bound plus the extra work. The #dfn[live bound] limits the rows that can be live at once. The capacity c of a scan is that of its page, or 8 for a directory group or a compacted scan (#rref("EXACT-53")). Each distinct predicate of compacted scans adds 4S times the capacity of page 0 to the work.
 
 #table(columns: (28%,1fr),
   table.header([Quantity],[Limit or notation]),
@@ -213,7 +213,7 @@ Derive the access plan solely from QR (#col("COL-30"), #mreq("VCQ-DAT-4")). Comb
   [Rows],[8,192 potential occurrences per node],
   [Parameters],[256],
   [Work],[100,000 units],
-  [Merge],[`c²S(S−1)/2≤100,000` once if the plan reads page 0],
+  [Merge],[`(q+64k)S(S−1)/2≤100,000`, where q is the square of the capacity of page 0 if the plan reads it for more than compacted scans and otherwise 0, and k the number of distinct predicates of compacted scans],
   [Artifact],[128 MiB in the encoding of #rref("EXACT-18")],
   [a,b and a′,b′],[Bounds and live bounds of the children],
   [w,n],[Output width, and the bound of an expression (normally a)],
@@ -238,7 +238,7 @@ Derive the access plan solely from QR (#col("COL-30"), #mreq("VCQ-DAT-4")). Comb
   [EXISTS],[n],[—],[Multiply nested work by max(n,1).],
 )
 
-I and N recompute the live bound of the body, with the live bound of each node as a maximum. For I a scan counts S, or 0 if its constant predicate is not `vcq:verifiedIssuer`. For N it counts its page capacity.
+I and N recompute the live bound of the body, with the live bound of each node as a maximum. For I a scan counts S, or 0 if its constant predicate is not `vcq:verifiedIssuer`. For N it counts its capacity c.
 
 J is the lesser of `maxResultSize` and the live bound of the root for SELECT and CONSTRUCT, and 0 for ASK. Refuse J above 256. If a CONSTRUCT query reads a page or contains GRAPH, also refuse `J·(576+max(1152,128+6p))>131,072`, where the longest parameter has p bytes in N-Triples syntax. An answer of more than J rows is refused, never shortened. For a query that reads neither a page nor GRAPH this happens at compilation.
 
@@ -332,18 +332,24 @@ The #dfn[integer range] is −2⁶³ to 2⁶³−1. Refuse SUM and AVG of intege
   [Blank],[Possible for graph variables, template blanks, variable endpoints of a zero-length path, and subjects and objects of triple patterns except those of pages 2–4, of pages 1, 6 and 7 under `NUMERIC4` and objects of page 5 and `schema:birthDate`. COALESCE and IF inherit it from operands.],
 )
 
-#rid("EXACT-53") If compilation fails for a query that reads credential data or GRAPH, both parties MUST compile it again with #dfn[data conditions]. In this second pass, each rule in the table that the domains break is replaced there by the condition of its row, and domain analysis assumes this condition from that point on. Q needs the conditions used in a second pass that succeeds, and none otherwise. Refuse an entry whose `dataConditions` differ from them.
+#rid("EXACT-53") #dfn[Data conditions] are requirements on the data that take the place of compilation rules. For a query that reads credential data or GRAPH, both parties MUST find the conditions that Q needs as follows.
+
++ Compile Q without conditions.
++ If this fails, compile Q again. Each rule in the table, except that of `few-rows`, that the domains break is replaced there by the condition of its row, and domain analysis assumes this condition from that point on.
++ If both fail or the artifact for the shape of the request exceeds its limit (#rref("EXACT-12")), run steps 1 and 2 once more with compacted scans. This attempt fails if Q has no such scan or the new artifact also exceeds the limit. The size of the artifact counts in this step alone.
+
+A #dfn[compacted scan] is a scan outside fixed GRAPH with a constant predicate for which #rref("EXACT-11") gives page 0. It reads only the rows of page 0 with this predicate. Q needs the conditions used in the compilation that these steps accept, and `few-rows` if it has compacted scans. Refuse an entry whose `dataConditions` differ from them.
 
 #table(columns: (17%,38%,1fr),
   table.header([Condition],[Rule replaced],[Requirement on the data]),
-  [`few-rows`],[The capacity of page 0 in scans with a constant predicate that has no page of its own, except scans of the issuer graph. A compilation uses this condition only if it fails without it or its key is too large, also with the other conditions.],[For each of these predicates, every used credential has at most 8 statements, even if evaluation reads none of them.],
+  [`few-rows`],[The capacity of page 0 in compacted scans],[The credential of every live slot has at most 8 statements with each predicate of a compacted scan.],
   [`no-blank-key`],[Possible blanks in the keys of an ORDER BY of more than one row, in the columns of rows that a Slice cuts or the parties sort themselves (#rref("EXACT-46")) and in the operands of MIN, MAX and SAMPLE],[None of these values is a blank. For SAMPLE only the chosen value counts.],
   [`short-iri`],[The limit of 30 bytes on IRIs as keys of ORDER BY, MIN and MAX],[No such key is an IRI above 30 bytes.],
   [`short-text`],[The limit of 12 bytes on inputs and outputs of text functions, `<`, `>`, `<=`, `>=`, GROUP_CONCAT and keys, and the exclusion of family 9 there. The second and third argument of SUBSTR keep both rules.],[All these texts have at most 12 bytes, and none of these values is in family 9.],
   [`total-range`],[The bounds on SUM and AVG],[The total of each group, after DISTINCT and before the division of AVG, has a scaled magnitude below 2¹²⁵. It lies in the integer range if all its inputs are in family 3. SUM returns the exact total, in family 10 if an input of family 3 is outside the integer range.],
 )
 
-The relation MUST enforce the requirements for the operands that evaluation reads in live rows, where IF and COALESCE read only the branch that they select. A Slice is checked on its whole input. If the data does not meet a condition, H MUST refuse as for any other failure of Create 8.
+The relation MUST enforce `few-rows` for all live slots, even if evaluation reads none of these rows. If only compacted scans read page 0, recompute its root over all rows and `n` and apply the other rules for its rows (#col("COL-26"), #rref("EXACT-50")) to those that the scans keep. The relation MUST enforce the other requirements for the operands that evaluation reads in live rows, where IF and COALESCE read only the branch that they select. A Slice is checked on its whole input. If the data does not meet a condition, H MUST refuse as for any other failure of Create 8.
 
 #rid("EXACT-15") Compilation MUST preserve path nullability (permission for zero length).
 
@@ -521,7 +527,7 @@ The relation multiplies both sides of the equation between its result and the pu
 
 #table(columns: (28%,1fr),
   table.header([Artifact order],[Encoding with `[x]ⱼ` denoting generator multiplication]),
-  [Header],[`u8(S)‖u8(holderPresent+2·p+4·c)‖u8(flags)` #linebreak() `‖u16(queryBytes)‖u16(limit)‖query`. Use template source and limit max(1,J) for algebra (#rref("EXACT-12")). Set length and limit to zero for specialization. p is 1 with `pseudonym`, else 0. c adds 1, 2, 4 and 8 for the data conditions in the order of #rref("EXACT-53"). `flags` adds 1 for `statusPolicy` or a signed suspension list, 128 for `signedStatus`, 2 for the linkable method, 8 for the Credential subject age case and 0, 4, 16, 32, 64 or 80 for the schema words in COL Table 3 order.],
+  [Header],[`u8(S)‖u8(holderPresent+2·p+4·c)‖u8(flags)` #linebreak() `‖u16(queryBytes)‖u16(limit)‖query`. Use template source and limit max(1,J) for algebra (#rref("EXACT-12")). Set length and limit to zero for specialization. p is 1 with `pseudonym`, else 0. c adds 16 for `few-rows` and 1, 2, 4 and 8 for the other data conditions in the order of #rref("EXACT-53"). `flags` adds 1 for `statusPolicy` or a signed suspension list, 128 for `signedStatus`, 2 for the linkable method, 8 for the Credential subject age case and 0, 4, 16, 32, 64 or 80 for the schema words in COL Table 3 order.],
   [Proving key],[VK (`ICᵢ=[tᵢ/γ]₁` for i=0…ℓ), β₁,δ₁],
   [Query vectors],[`A₁=[aᵢ]₁,B₁=[bᵢ]₁,B₂=[bᵢ]₂` (length v each), `H₁=[τ^j·Z/δ]₁` (j=0…N−2), `L₁=[tᵢ/δ]₁` (i=ℓ+1…v−1)],
   [Auxiliary],[Vector `Tᵢ=[τ^i]₁` (i=0…N), `D=[τ]₂,E=[τ^N]₂`],
@@ -1112,5 +1118,5 @@ The tail reads every core column whose variable occurs in one of its expressions
 
 #references((
   ("ZKSPARQL-SECURITY", [The sparq project. #emph[Security Analysis of the ZK-SPARQL Specifications]. `zksparql-security`.]),
-  ("ENGINE", [The sparq project. `sparq-zk-exact` and `sparq-merkle-suite`, revision `72746aa439c2db291b23ca93f8b6e568b37d8aea`.]),
+  ("ENGINE", [The sparq project. `sparq-zk-exact` and `sparq-merkle-suite`, revision `1affdd309b0e1baaea96950674db22978c134197`.]),
 ))
