@@ -179,3 +179,54 @@ test('an error that nobody listens for is thrown, as in Node, and not lost', asy
   assert.throws(() => incoming.emit('error', new Error('broken source')), /broken source/);
   target.free();
 });
+
+test("with a 'readable' listener only read() reads, and the 'data' listeners get the same items", async () => {
+  // Node's own stream is the measure.
+  for (const stream of [new QuadStream(quads), Readable.from(quads)]) {
+    const [data, taken] = [[], []];
+    const drain = () => {
+      for (let quad; (quad = stream.read()) !== null; ) taken.push(quad);
+    };
+    stream.on('data', (quad) => data.push(quad)).on('readable', drain);
+    await once(stream, 'end');
+    assert.equal(taken.length, COUNT);
+    assert.deepEqual(data, taken);
+  }
+  // Without it the stream flows again.
+  const stream = new QuadStream(quads);
+  const data = [];
+  const listener = () => {};
+  stream.on('data', (quad) => data.push(quad)).on('readable', listener);
+  await later(5);
+  assert.equal(data.length, 0);
+  stream.off('readable', listener);
+  await once(stream, 'end');
+  assert.equal(data.length, COUNT);
+});
+
+test('a listener for one event gets one, also when read() is called during that event', async () => {
+  for (const stream of [new QuadStream(quads.slice(0, 2)), Readable.from(quads.slice(0, 2))]) {
+    const got = [];
+    stream.once('data', () => stream.read());
+    stream.once('data', (quad) => got.push(quad));
+    stream.resume();
+    await once(stream, 'end');
+    assert.equal(got.length, 1);
+  }
+});
+
+test('an error in the data stops a change, also when others read the stream', async () => {
+  function* broken() {
+    yield quads[0];
+    throw new Error('cut off');
+  }
+  const source = (await SparqStore.empty({ dataset: true })).asSource();
+  const input = new QuadStream(broken());
+  const change = source.import(input);
+  input.read();
+  input.read();
+  input.read();
+  const [error] = await once(change, 'error');
+  assert.match(error.message, /cut off/);
+  assert.equal(source.store.size, 0);
+});

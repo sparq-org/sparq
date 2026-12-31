@@ -111,6 +111,13 @@ test('without a dict-capable decoder the client never advertises (stays plain)',
   assert.deepEqual(log.filter(e => e === 'dict-compressed'), []);
 });
 
+test('a client keeps the fetch that it was made with', async () => {
+  const options = { fetch: async () => new Response('first') };
+  const client = new SparqDictionaryClient(options);
+  options.fetch = async () => new Response('second');
+  assert.equal(dec.decode((await client.fetch('https://sparq.example/sparql')).body), 'first');
+});
+
 test('a corrupted dictionary fails content verification and is never trusted', async () => {
   const { fetchImpl } = await mockOrigin({ corruptDictionary: true });
   const client = new SparqDictionaryClient({ fetch: fetchImpl, decodeWithDictionary: dictAwareDecoder });

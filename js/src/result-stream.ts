@@ -7,7 +7,8 @@
  * `pause` / `resume` / `destroy`.
  *
  * As in Node, a stream waits for its reader: nothing is read before there is a `data` listener or a
- * call of `read()` or `resume()`. So a listener that is attached late misses nothing.
+ * call of `read()` or `resume()`. So a listener that is attached late misses nothing. While there is
+ * a `readable` listener, only `read()` reads.
  */
 import type * as RDF from '@rdfjs/types';
 
@@ -49,7 +50,7 @@ export class ResultStream<T> implements SparqResultStream<T> {
    * `data` listeners get it as well, so that they see every item exactly once.
    */
   read(): T | null {
-    if (this.#terminal || !this.#source) return null;
+    if (this.#terminal || this.#completionScheduled || !this.#source) return null;
     let item: T;
     try {
       const next = this.#next(this.#source);
@@ -88,7 +89,11 @@ export class ResultStream<T> implements SparqResultStream<T> {
   }
 
   #onceOnly(event: EventName, listener: StreamListener): StreamListener {
+    let called = false;
     const wrapper: StreamListener = (...args) => {
+      // An event during this one can have been faster.
+      if (called) return;
+      called = true;
       this.removeListener(event, wrapper);
       listener.apply(this, args);
     };
@@ -124,6 +129,7 @@ export class ResultStream<T> implements SparqResultStream<T> {
       }
     }
     if (listeners.length === 0) this.#listeners.delete(event);
+    this.#schedulePump();
     return this;
   }
 
@@ -134,6 +140,7 @@ export class ResultStream<T> implements SparqResultStream<T> {
   removeAllListeners(event?: EventName): this {
     if (event === undefined) this.#listeners.clear();
     else this.#listeners.delete(event);
+    this.#schedulePump();
     return this;
   }
 
@@ -224,13 +231,18 @@ export class ResultStream<T> implements SparqResultStream<T> {
     });
   }
 
+  /** Whether items go to the `data` listeners without a call of `read()`. */
+  get #pumping(): boolean {
+    return this.#flowing === true && !this.#terminal && !this.#completionScheduled && !this.#listeners.has('readable');
+  }
+
   #schedulePump(): void {
     const source = this.#source;
-    if (!source || this.#terminal || this.#pumpScheduled) return;
+    if (!source || !this.#pumping || this.#pumpScheduled) return;
     this.#pumpScheduled = true;
     queueMicrotask(() => {
       this.#pumpScheduled = false;
-      while (this.#flowing && !this.#terminal) {
+      while (this.#pumping) {
         let next: IteratorResult<T>;
         try {
           next = this.#next(source);

@@ -422,8 +422,8 @@ verified warm-up from `GET /dictionary/{dict-id}` for the *next* request.
 
 - Named graphs are folded into the default graph **unless** the store is
   loaded with `options.dataset`; `size`/`heapBytes` always report the default
-  graph (use `countQuads()` for dataset totals). `dataset` is not combinable
-  with `compressed` yet.
+  graph (use `countQuads()` for dataset totals). `dataset` goes with
+  `compressed` only for Turtle and N-Triples, which have no graph names.
 - Federated (`SERVICE`) queries are not exposed at the JS wrapper layer (tracked in beads — `bd list -l area:js`).
 - `validate()` (SHACL) runs in-process and is best for small documents
   (~10–100 triples); for large data graphs validate server-side via the

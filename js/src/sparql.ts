@@ -369,7 +369,9 @@ const PN_CHARS_BASE =
   + '\\u200C-\\u200D\\u2070-\\u218F\\u2C00-\\u2FEF\\u3001-\\uD7FF\\uF900-\\uFDCF\\uFDF0-\\uFFFD'
   + '\\u{10000}-\\u{EFFFF}';
 const PN_CHARS = `${PN_CHARS_BASE}_:\\-0-9\\u00B7\\u0300-\\u036F\\u203F-\\u2040`;
-const BLANK_NODE_LABEL = new RegExp(`^[${PN_CHARS_BASE}_:0-9](?:[${PN_CHARS}.]*[${PN_CHARS}])?$`, 'u');
+const LABEL = `[${PN_CHARS_BASE}_:0-9](?:[${PN_CHARS}.]*[${PN_CHARS}])?`;
+const BLANK_NODE_LABEL = new RegExp(`^${LABEL}$`, 'u');
+const BLANK_NODE_LABEL_AT = new RegExp(LABEL, 'uy');
 const LANGTAG = /^[a-zA-Z]+(?:-[a-zA-Z0-9]+)*$/;
 
 function noLoneSurrogate(value: string, what: string): string {
@@ -551,10 +553,10 @@ function parseTerm(line: string, pos: number): { term: RDF.Term; next: number } 
     return { term: new NamedNode(value), next: next + 1 };
   }
   if (c === '_' && line[pos + 1] === ':') {
-    let i = pos + 2;
-    // PN_CHARS-ish run: stop at whitespace or the line terminator dot.
-    while (i < line.length && !/[\s]/.test(line[i]!)) i++;
-    return { term: new BlankNode(line.slice(pos + 2, i)), next: i };
+    BLANK_NODE_LABEL_AT.lastIndex = pos + 2;
+    const label = BLANK_NODE_LABEL_AT.exec(line)?.[0];
+    if (label === undefined) throw new Error(`expected a blank node label, got ${JSON.stringify(line.slice(pos, pos + 20))}`);
+    return { term: new BlankNode(label), next: pos + 2 + label.length };
   }
   if (c === '"') {
     const { value, next } = unescapeNT(line, pos + 1, '"');
@@ -585,15 +587,19 @@ function parseTerm(line: string, pos: number): { term: RDF.Term; next: number } 
  * IRIs, canonical literal escapes) into RDF/JS {@link Quad}s in the default
  * graph. An RDF 1.2 triple term `<<( s p o )>>` becomes a `Quad` as well. Blank-node labels are preserved verbatim (the engine freshens
  * template bnodes per solution, so labels are already globally unique). Blank
- * lines are skipped; a malformed line throws.
+ * lines and comments are skipped; a malformed line throws.
  */
 export function parseNTriples(nt: string): Quad[] {
   const quads: Quad[] = [];
-  for (const raw of nt.split('\n')) {
+  for (const raw of nt.split(/[\r\n]/)) {
     const line = raw.trim();
-    if (line === '') continue;
+    if (line === '' || line[0] === '#') continue;
     const { terms, next } = parseTerms(line, 0);
     if (line[next] !== '.') throw new Error(`expected "." after an N-Triples triple, got ${JSON.stringify(line.slice(next, next + 20))}`);
+    const end = skipSpace(line, next + 1);
+    if (end < line.length && line[end] !== '#') {
+      throw new Error(`expected a new line after an N-Triples triple, got ${JSON.stringify(line.slice(end, end + 20))}`);
+    }
     quads.push(tripleTerm(...terms));
   }
   return quads;

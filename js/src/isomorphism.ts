@@ -134,7 +134,8 @@ export function sameUpToLabels(left: Iterable<RDF.Quad>, right: Iterable<RDF.Qua
     const alike = parts.get(part.signature) ?? [];
     const match = alike.findIndex((other) => isomorphic(part, other, limit));
     if (match < 0) return false;
-    alike.splice(match, 1);
+    alike[match] = alike.at(-1)!;
+    alike.pop();
   }
   return true;
 }
@@ -272,14 +273,21 @@ export function mapsInto(pattern: Iterable<RDF.Quad>, data: Iterable<RDF.Quad>):
   return components(wanted).every((rows) => new Search(rows, wanted.isTriple, index, limit).run());
 }
 
-/** Finds the rows that have some given cells. */
+/** What a row has to have in common with its counterpart: its predicate, and where which kind of node stands. */
+function shapeOf(row: Row, isTriple: readonly boolean[]): string {
+  const kind = (cell: Cell): string => (typeof cell === 'string' ? '-' : isTriple[cell] ? 't' : 'b');
+  return `${POSITIONS.map((position) => kind(row[position])).join('')} ${row[1]}`;
+}
+
+/** Finds the rows of one shape that have some given cells. */
 class Index {
   readonly #lists = new Map<string, Row[]>();
   readonly #keys: Set<string>;
 
   constructor(readonly rows: Rows) {
     for (const row of rows.open) {
-      for (const key of [`${row[1]}`, ...POSITIONS.map((position) => `${row[1]} ${position} ${row[position]}`)]) {
+      const shape = shapeOf(row, rows.isTriple);
+      for (const key of [shape, ...POSITIONS.map((position) => `${shape} ${position} ${row[position]}`)]) {
         const list = this.#lists.get(key);
         if (list) list.push(row);
         else this.#lists.set(key, [row]);
@@ -289,13 +297,13 @@ class Index {
   }
 
   /** The shortest list that has all rows with these cells; `undefined` stands for any cell. */
-  candidates([s, p, o, g]: readonly [Cell | undefined, string, Cell | undefined, Cell | undefined]): readonly Row[] {
+  candidates(shape: string, [s, p, o, g]: readonly [Cell | undefined, string, Cell | undefined, Cell | undefined]): readonly Row[] {
     if (s !== undefined && o !== undefined && g !== undefined) {
       return this.#keys.has(`${s} ${p} ${o} ${g}`) ? [[s, p, o, g]] : [];
     }
-    let shortest = this.#lists.get(p) ?? [];
+    let shortest = this.#lists.get(shape) ?? [];
     for (const [position, cell] of [[0, s], [2, o], [3, g]] as const) {
-      const list = cell === undefined ? shortest : (this.#lists.get(`${p} ${position} ${cell}`) ?? []);
+      const list = cell === undefined ? shortest : (this.#lists.get(`${shape} ${position} ${cell}`) ?? []);
       if (list.length < shortest.length) shortest = list;
     }
     return shortest;
@@ -308,6 +316,7 @@ class Search {
   /** For each node, the rows it stands in. */
   readonly #around = new Map<number, number[]>();
   readonly #done: boolean[] = [];
+  readonly #shapes: string[];
   readonly #limit: Limit;
 
   constructor(
@@ -317,6 +326,7 @@ class Search {
     limit: Limit,
   ) {
     this.#limit = limit;
+    this.#shapes = rows.map((row) => shapeOf(row, isTriple));
     rows.forEach((row, r) => {
       for (const position of POSITIONS) {
         const cell = row[position];
@@ -342,7 +352,7 @@ class Search {
       const row = this.#next(last);
       if (row === undefined) return true;
       this.#done[row] = true;
-      choices.push({ row, candidates: this.index.candidates(this.#known(row)), next: 0, bound: [] });
+      choices.push({ row, candidates: this.#candidates(row), next: 0, bound: [] });
       for (;;) {
         const choice = choices.at(-1);
         if (!choice) return false;
@@ -381,6 +391,10 @@ class Search {
     return true;
   }
 
+  #candidates(row: number): readonly Row[] {
+    return this.index.candidates(this.#shapes[row]!, this.#known(row));
+  }
+
   #known(row: number): [Cell | undefined, string, Cell | undefined, Cell | undefined] {
     const cell = (value: Cell): Cell | undefined => (typeof value === 'number' ? this.#counterpart.get(value) : value);
     const [s, p, o, g] = this.rows[row]!;
@@ -394,7 +408,7 @@ class Search {
     const consider = (row: number): boolean => {
       if (this.#done[row]) return false;
       this.#limit.spend(1);
-      const count = this.index.candidates(this.#known(row)).length;
+      const count = this.#candidates(row).length;
       if (count < fewest) {
         best = row;
         fewest = count;

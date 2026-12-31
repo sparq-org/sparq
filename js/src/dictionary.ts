@@ -113,7 +113,8 @@ export class SparqDictionaryClient {
 
   constructor(options: SparqDictionaryClientOptions = {}) {
     // Called as a plain function: browsers refuse their `fetch` as a method of another object.
-    this.#fetch = (input, init) => (options.fetch ?? fetch)(input, init);
+    const { fetch: given } = options;
+    this.#fetch = (input, init) => (given ?? fetch)(input, init);
     this.#decodeWithDictionary = options.decodeWithDictionary;
     this.#dictionaryUrl = options.dictionaryUrl ?? ((origin, id) => `${origin}/dictionary/${encodeURIComponent(id)}`);
   }

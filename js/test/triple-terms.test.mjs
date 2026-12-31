@@ -81,6 +81,15 @@ test('N-Triples text and terms agree in both directions', () => {
   assert.throws(() => parseNTriples('<http://e/a> <http://e/p> "x" <http://e/g> .'), /expected "\."/);
 });
 
+test('N-Triples: a blank node ends before the punctuation, and a line holds one triple', () => {
+  const [quad] = parseNTriples('_:a.b <http://e/p> <<( _:c <http://e/p> _:d)>>.');
+  assert.equal(quad.subject.value, 'a.b');
+  assert.equal(quad.object.object.value, 'd');
+  assert.equal(parseNTriples('# a comment\r\n_:a <http://e/p> _:b. # another\r_:a <http://e/p> _:c .').length, 2);
+  assert.throws(() => parseNTriples('_:a <http://e/p> "1" . _:a <http://e/p> "2" .'), /expected a new line/);
+  assert.throws(() => parseNTriples('_: <http://e/p> "1" .'), /blank node label/);
+});
+
 test('a quad that is no triple term is refused where it is written, and matches nothing', async (t) => {
   const store = await SparqStore.fromQuads(quads, { dataset: true });
   t.after(() => store.free());

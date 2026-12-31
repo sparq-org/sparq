@@ -72,6 +72,17 @@ test('blank nodes in triple terms, graph names and beside text with a direction 
   assert.ok(!given.contains([DF.quad(b('x'), n('says'), b('y'))]));
 });
 
+test('many blank nodes that look alike, or stand beside many literals, are compared at once', () => {
+  const copies = (label) => Array.from({ length: 100_000 }, (_, i) => DF.quad(b(`${label}${i}`), n('p'), DF.literal('x')));
+  const started = performance.now();
+  assert.ok(dataset(copies('a')).equals(copies('b')));
+  assert.ok(performance.now() - started < 5_000, 'equals');
+
+  const leaves = Array.from({ length: 3_200 }, (_, i) => DF.quad(b('root'), n(`p${i}`), b(`leaf${i}`)));
+  const literals = leaves.map((quad) => DF.quad(quad.subject, quad.predicate, DF.literal('x')));
+  assert.ok(dataset([...leaves, ...literals]).contains(leaves));
+});
+
 test('a comparison that would not end throws', () => {
   const complete = (size, label) =>
     nodes.slice(0, size).flatMap((i) => nodes.slice(0, size).filter((j) => i !== j).map((j) => edge(`${label}${i}`, `${label}${j}`)));

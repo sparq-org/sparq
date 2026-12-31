@@ -246,7 +246,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **@sparq-org/sparq:** RDF 1.2 triple terms work in both directions, as a `Quad` in the
   default graph. Before, `match()`, `query()` and reading a `Dataset` failed on a store that
   held one, and `queryQuads()` returned a wrong address in its place. The type
-  `SparqlJsonTerm` now has the triple term as well.
+  `SparqlJsonTerm` now has the triple term as well. `parseNTriples()` refuses a second
+  triple on a line, which it left out before, and reads comments.
 - **@sparq-org/sparq:** `match()`, `countQuads()` and `Dataset.has()` find nothing for a term
   that the store cannot hold, such as a relative address or a literal as the predicate, instead
   of failing with a syntax error. A lookup of one whole quad no longer reads every quad with
