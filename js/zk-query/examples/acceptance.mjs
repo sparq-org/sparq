@@ -86,3 +86,12 @@ export function acceptanceStore(db, request) {
     },
   };
 }
+
+// Keep the request and the store bound to one snapshot across async verification.
+// Import lazily so provisioning does not load the proof backend.
+export async function verifyOnce(db, { request, presentation }) {
+  const stored = structuredClone(request);
+  const seenNonces = acceptanceStore(db, stored);
+  const { verify } = await import('../index.js');
+  return verify({ request: stored, presentation, seenNonces });
+}
