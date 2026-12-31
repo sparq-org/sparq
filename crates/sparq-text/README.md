@@ -102,9 +102,8 @@ let r = query_text(&graph, r#"
   truth. Boot rebuilds with `TextIndex::build`; a warm index is brought current in
   `O(new terms)` by `index.reconcile(&graph)`. Check `needs_rebuild(&graph)` first.
   It only tests whether the dictionary shrank. If so, rebuild because `reconcile` would panic.
-- **Lean browser bundle** — [`sparq-text-wasm`](../sparq-text-wasm/README.md) ships the
-  BM25 index + `text:` rewrite to the browser with `features = ["engine"]` only (no
-  rayon/regex/digest).
+- **Lean browser bundle** — [`sparq-text-wasm`](../sparq-text-wasm/README.md) ships BM25
+  and the `text:` rewrite with only the `engine` feature (no rayon/regex/digest).
 
 ## 📚 Learn more
 
