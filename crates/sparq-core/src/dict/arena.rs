@@ -108,6 +108,24 @@ impl TermArena {
         self.slots.reserve_exact(extra);
     }
 
+    /// A copy with room for `extra` more terms. It goes on filling the last shared chunk, so
+    /// that copies of copies don't end up with a small chunk each.
+    pub(super) fn copy_with_room(&self, extra: usize) -> Self {
+        let mut copy = self.clone();
+        copy.slots.reserve_exact(extra);
+        let size = copy.chunk_size();
+        if let Some(open) = copy.chunks.get_mut(copy.open) {
+            open.reserve_exact(size.saturating_sub(open.len()));
+        }
+        copy
+    }
+
+    /// The size of the next shared chunk.
+    fn chunk_size(&self) -> usize {
+        let most = (self.shared / MANY).clamp(CHUNK, MAX_CHUNK);
+        self.shared.clamp(MIN_CHUNK, most)
+    }
+
     pub(super) fn shrink_to_fit(&mut self) {
         self.slots.shrink_to_fit();
         self.shrink_text();
@@ -180,8 +198,7 @@ impl TermArena {
                 .get(self.open)
                 .map_or(0, |c| c.capacity().min(MAX_CHUNK).saturating_sub(c.len()));
             if room < text.len() {
-                let most = (self.shared / MANY).clamp(CHUNK, MAX_CHUNK);
-                let size = self.shared.clamp(MIN_CHUNK, most).max(text.len());
+                let size = self.chunk_size().max(text.len());
                 self.open = self.chunks.len();
                 self.chunks.push(Vec::with_capacity(size));
             }
@@ -446,6 +463,25 @@ mod tests {
                 matches!(get(4), StoredRef::Triple(ids) if ids == [map(i as u32), map(Id::MAX), map(1 << 31)])
             );
         }
+    }
+
+    #[test]
+    fn a_copy_goes_on_filling_the_last_chunk() {
+        let texts: Vec<String> = (0..2 * CHUNK / 100).map(|i| format!("{i:0100}")).collect();
+        let mut arena = TermArena::default();
+        for (i, text) in texts.iter().enumerate() {
+            let mut copy = arena.copy_with_room(1);
+            copy.push(&StoredRef::Blank(text));
+            assert_eq!(copy.capacity(), i + 1);
+            copy.shrink_to_fit();
+            arena = copy;
+        }
+        for (i, text) in texts.iter().enumerate() {
+            assert!(matches!(arena.read(arena.slot(i).unwrap()), StoredRef::Blank(l) if l == text));
+        }
+        let mut at_once = TermArena::default();
+        texts.iter().for_each(|text| at_once.push(&StoredRef::Blank(text)));
+        assert!(arena.chunks.len() <= at_once.chunks.len());
     }
 
     #[test]

@@ -23,6 +23,9 @@ is not on npm or PyPI. 0.2.1 is the first complete release with the changes list
   works when the index directory is a mount point. In Rust, `Graph::compact_named_slot`
   (sparq-core) and `EmbeddedSparqClient::compact_graph` (sparq-lws-core) fold the log of one
   named graph and leave the other graphs alone. (#7189)
+- **sparq-core:** `Graph::compact` and `Graph::vacuum` open the named graphs of a store on
+  several threads. A store opens each graph on first use, so a whole compaction has to open
+  all that were not used yet.
 
 - **sparq-jsonld:** documents that name the same context by URL share the parsed and processed
   context, as long as the loader returns the same text. The loader is still asked for each
@@ -168,6 +171,8 @@ Only container images were published. Use 0.2.1.
   keys, signatures and proofs keep their byte formats.
   `sparq_lws_authn::jose::sign_es256` takes a `p256::ecdsa::SigningKey` and
   produces the same deterministic signature as `EcKey::sign`.
+- **sparq-core** takes much less memory for a named graph that a store has on disk and that
+  nobody has read yet. A Solid server has such a graph for every resource after a start.
 - **sparq-reason** now shares one id-level rules kernel across the opt-in
   `compiled-rules`, `datalog` and `rif-core` features. RIF-Core evaluates ordinary
   rules directly and reuses N3's fast path for transitive rules. Newly derived
@@ -218,6 +223,10 @@ Only container images were published. Use 0.2.1.
   `ServerConfig::max_stale_streams` permits (`--max-stale-streams`, `SPARQ_MAX_STALE_STREAMS`,
   default 4) or is truncated with reason `snapshot-pressure`. A client that keeps accepting
   bytes is not cut off by this, however slow.
+- **sparq-serve, sparq-server:** a commit with the change log on (feature `change-stream`), and an
+  incremental backup, no longer write both states of the dataset out as text to find what changed.
+  They compare the pending changes, or the triples as numbers after a compaction. In Rust,
+  `Graph::changes_since` of `sparq-core` gives the changes.
 
 - **sparq-cli, sparq-server:** default builds read RDF/XML files. The streaming and external
   loaders of `sparq-core` read it too, where they took such a file for N-Triples.
@@ -230,6 +239,9 @@ Only container images were published. Use 0.2.1.
   maintained by delete-and-rederive, and recomputed only when a change takes out a
   large share of their facts. A rule that reads an unbound builtin input now runs in
   fallback mode. (#2895)
+- **sparq-core:** `Graph::compact` of a graph in memory merges the pending changes into the
+  indexes, instead of sorting all triples again, and copies the dictionary with its lookup
+  table, instead of hashing all terms again. In `sparq-server` it runs during a commit.
 - **JSON-LD loading (minor release):** every loader now uses sparq's own JSON-LD 1.1
   processor: `Graph::load_str`, `load_file`, `load_dataset`, `load_reader`, `load_metered` and their variants with a base, and with them the CLI, the server, Python, MCP and wasm.
   Valid documents that lost or misread statements, such as node objects in `@type`
@@ -259,9 +271,15 @@ Only container images were published. Use 0.2.1.
   `Graph::check_writable`, `commit_txn_ops` and the update entry points return an error
   until the store is reopened, which recovers the frame. A caller that commits a frame
   itself must call `finish_txn` before the next commit or update.
+- **sparq-core, sparq-server:** a commit to a store with many named graphs no longer copies
+  part of each of them. `Graph::fork` and `Graph::snapshot` of a dataset in memory share its
+  named graphs until one side changes them, and `Graph::compact` leaves a graph in memory
+  without pending changes as it is.
 
 - **sparq-core:** a journaled commit that creates named graphs is refused before it is
   written when the store has almost no graph slot ids left; `save` renumbers them.
+- **sparq-core:** deleting a named graph from a stored index no longer visits every other
+  named graph, so a delete costs about the same in a small and in a large store. (#7274)
 
 - **sparq-solid:** `PodStore::new` over a directory-backed store that must be reopened
   first keeps that store and refuses every request, instead of serving an in-memory fork.
@@ -401,6 +419,15 @@ Only container images were published. Use 0.2.1.
   agree or a projected variable to equal a constant. Branch filters and VALUES see
   the restored bindings. SELECT counts each projected tuple once. Inverse and range
   rewrites preserve the RDF subject restriction on literals.
+- **sparq-serve, sparq-server:** the change log (feature `change-stream`) no longer loses the
+  records that follow a failed write, such as one on a full disk, after it was rebased. It also
+  opens again after a crash in the moment when a new segment file was created, and the name of a
+  new segment file now survives a power failure.
+
+- **sparq-serve:** `NatsSink` (feature `change-sink`) stops using a connection after an error.
+  Before, a late answer of the broker could confirm messages that it had never received, and a
+  message that was sent only in part could damage the next one.
+
 - **sparq-server, sparq-cli:** XML and TSV results keep the base direction of a literal
   (`its:dir` and `@en--rtl`). They dropped it.
 
