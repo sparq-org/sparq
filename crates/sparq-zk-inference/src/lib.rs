@@ -31,7 +31,8 @@
 //! The triple follows from the committed graph by the rules of RDFS, or by the committed
 //! or named rules. Not that every triple that follows was shown, and nothing about `owl:sameAs`,
 //! which has circuits of its own. Nothing here has to be trusted by the party that checks a
-//! proof: the circuit repeats every check. The circuits are not externally audited (sq-qhy4).
+//! proof: the circuit repeats every check. Who signed the graph and the rules is not a part of
+//! the proof, and [`answer::admit`] checks it. The circuits are not externally audited (sq-qhy4).
 
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
@@ -46,6 +47,7 @@ use sparq_zk::encode::encode_term;
 use sparq_zk::field::{field_to_hex, Fr};
 use sparq_zk_compose::n3::N3SubsetError;
 
+pub mod answer;
 pub mod n3;
 pub mod owl;
 pub mod rdfs;

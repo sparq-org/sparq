@@ -513,6 +513,13 @@ subset, and turns a `ProofTree` of `sparq-reason` into the inputs. It does not t
 order in which the reasoner lists the premises: it finds the substitution again, by
 matching the patterns with the facts of the step and repeating each calculation.
 
+**Whose rules and whose facts.** The proof shows two commitments and says nothing about who
+made them. `sparq_zk_inference::answer::admit` is the check for a single conclusion outside the
+manifest: the issuer's signature over the graph (the same message as in `verify_manifest`), the
+status list, the holder's signature over the challenge, and for the rules either the ones of a
+standard, whose commitment the verifier computes, or the signature of an author that the policy
+trusts, over a message with a tag of its own. The challenge contains the name of the verifier.
+
 **What is NOT built (do not read the above as more than it says):** any
 `ProofManifest` / `CircuitId` / `verify_manifest` dispatch that would bind such a
 proof. Nothing here makes the composition verifier sound, and the whole member

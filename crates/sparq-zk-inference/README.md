@@ -21,6 +21,9 @@ let inputs = n3::inputs(&graph, &rules, &proof, challenge)?;
 // By rules of OWL 2 RL. The verifier needs the names of the ones that were used.
 let proof = owl::explain(&graph, &conclusion)?.expect("the triple follows");
 let (inputs, names) = owl::inputs(&graph, &proof, challenge)?;
+
+// The verifier: whose facts, whose rules, not revoked, from the holder, for this question.
+answer::admit(&policy, &answer, "https://shop.example", &nonce, &seen_nonces, proof_holds)?;
 ```
 
 `inputs.program` names the package in `zk/compose`, `inputs.prover_toml` is its `Prover.toml`, and
@@ -35,6 +38,10 @@ let (inputs, names) = owl::inputs(&graph, &proof, challenge)?;
   `Rules::parse` refuses every rule that they do not prove, and says why.
 - `owl`: the rules of OWL 2 RL about properties, classes and restrictions that fit into the circuits
   `n3_*`, by their names in the recommendation. A proof shows which rules were used, not on what.
+- `answer`: the check of the verifier. A proof alone says that the conclusion follows from *some* graph
+  by *some* rules. `answer::admit` accepts it only if an issuer that the verifier trusts signed the graph,
+  the graph is not revoked, its holder answers this very question, and the rules are those of a standard
+  or were signed by an author that the verifier trusts.
 - The smallest circuit with room is chosen. An error says what there is too much of.
 
 ## 🔒 Limits
@@ -45,8 +52,10 @@ let (inputs, names) = owl::inputs(&graph, &proof, challenge)?;
   documentation of `owl` names them.
 - `owl:sameAs` has circuits of its own (`sameas_*`), for which `sparq_zk_compose::sameas` prepares the
   table of names.
-- `verify_manifest` of `sparq-zk-compose` does not accept these proofs yet. Whoever checks one compares
-  the public inputs and the verification key.
+- `verify_manifest` of `sparq-zk-compose` does not accept these proofs yet. `answer::admit` checks them,
+  one conclusion at a time and apart from the answer to a query.
+- The verifier learns the commitment, the salt and the holder's key of a graph. They are the same in each
+  answer, so two verifiers can see that they talked to the same holder.
 - Research code. The circuits are not externally audited (sq-qhy4).
 
 ## 📚 Learn more
