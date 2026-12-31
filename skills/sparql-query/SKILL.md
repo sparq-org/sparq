@@ -230,6 +230,13 @@ per-comparison reparsing. Forks start with an empty memo; dictionary appends ext
 initialized entries only for new temporal IDs. Cold mmap lookup still scans temporal
 flags and parses all cached temporal literals; selective cold-read performance remains
 unmeasured. See [cache work and benchmark scope](temporal-cache-work.md).
+
+`xsd:time`, the three duration datatypes and the Gregorian ones (`xsd:gYear`, ...) also
+compare by value, outside that cache: `"PT60M"^^xsd:duration = "PT1H"^^xsd:duration`.
+The order is the partial one of XSD, so `<` between `P1M` and `P30D` is an error, as is
+any comparison of a time with a zone against one without at most 14 hours away. `ORDER BY`,
+`MIN` and `MAX` place such pairs deterministically. Durations of all three datatypes sort
+together. `xsd:hexBinary` and `xsd:base64Binary` still compare by their text.
 SECONDS preserves all validated
 fractional digits as an xsd:decimal result; this does not expand finite decimal
 arithmetic. See [exact temporal scope](../zk-query-proofs/references/exact-temporals.md).
@@ -268,7 +275,8 @@ Each alias must be fresh, including when the existing column is unbound.
 Use `GROUP BY ?x` to group on the original variable directly.
 The parser's default-off `sep-0002-algebra` feature exposes the ADJUST
 enum variant for visitors. Parsing that extension requires `sep-0002`,
-which is also off by default. The engine does not evaluate ADJUST.
+which is also off by default. The engine's feature `sep-0002` turns it on
+and evaluates ADJUST (see "Dates, times and durations" below).
 
 For incremental rule evaluation, `query_bgp_with_pattern_source(graph, patterns,
 (index, store), input, budget)` evaluates a basic graph pattern with one
@@ -555,9 +563,35 @@ This follows SPARQL's declared integer argument signature; the linked XPath
 SPARQL signature interpretation rather than a claim about all XPath calls.
 Its integer arguments clip
 its original one-based interval, so `SUBSTR("abcd", -1, 3)` yields `"a"`.
-Date accessors require typed dateTime operands, and calendar/timezone validation
-is shared with stored comparison caches. Valid `24:00:00` exposes next-day
-components and hour zero. Ill-typed or malformed Unicode literals
+
+**Dates, times and durations** can be calculated with if the cargo feature `sep-0002` is on.
+It is off in the library, and on in `sparq-cli`, `sparq-server` and the Python package. It
+follows SEP-0002, a proposal of the SPARQL community group, and the rules of XPath behind it.
+SPARQL 1.1 leaves room for such operators (§17.3.1), so another engine may report an error.
+
+| Expression | Result |
+| --- | --- |
+| `"2024-01-31"^^xsd:date + "P1M"^^xsd:yearMonthDuration` | `2024-02-29`, the last day of the shorter month |
+| `?end - ?start`, both `xsd:dateTime`, `xsd:date` or `xsd:time` | an `xsd:dayTimeDuration` such as `P1DT2H` |
+| `"PT2H"^^xsd:dayTimeDuration * 1.5`, also `/ 1.5` | `PT3H` |
+| `"P1D"^^xsd:dayTimeDuration / "PT1H"^^xsd:dayTimeDuration` | `24.0`, an `xsd:decimal` |
+| `YEAR`, `MONTH`, `DAY`, `TIMEZONE`, `TZ` of an `xsd:date` | as for an `xsd:dateTime` |
+| `HOURS`, `MINUTES`, `SECONDS`, `TIMEZONE`, `TZ` of an `xsd:time` | as for an `xsd:dateTime` |
+| `ADJUST("10:00:00Z"^^xsd:time, "PT2H"^^xsd:dayTimeDuration)` | `12:00:00+02:00`, the same instant in that time zone |
+| `xsd:time(?dateTime)` | the time of day |
+| `xsd:duration(?x)`, `xsd:dayTimeDuration(?x)`, `xsd:yearMonthDuration(?x)` | the duration in a string, or the part of a duration that the datatype can hold |
+
+A point of time keeps its time zone. `?end - ?start` is an error if only one of them has a time
+zone. An `xsd:duration` can be added to a point of time or to another duration, which XPath does
+not allow, but not multiplied. `P1M` minus `P1D` is an error, because a duration has one sign.
+`ADJUST` gives its time zone to a value without one, and takes whole minutes up to 14 hours.
+`SUM` and `AVG` take numbers or durations, but not both in one group: `SUM(?end - ?start)`
+is the total time. Of nothing they are `0`, as without the feature. `canonical_answers` keeps
+all of this an error, and so do proofs, which follow SPARQL 1.1.
+
+Date accessors require typed dateTime operands (or dates and times, as above), and
+calendar/timezone validation is shared with stored comparison caches. Valid `24:00:00`
+exposes next-day components and hour zero. Ill-typed or malformed Unicode literals
 fail soft. These controls target the published SPARQL 1.1 Recommendation and
 the current snapshot's datatype rules; they do not establish complete builtin conformance.
 Numeric integer facets retain XSD 1.1 sign handling (including `+1` and `-0` for
@@ -844,6 +878,10 @@ other literals. It compares numeric values exactly when their floating-point ima
 so numeric keys with equal values compare equal across lexical spellings and numeric
 datatypes. Other literals, including ill-typed numerics, compare by datatype, language tag,
 and lexical form.
+
+`SUM` and `AVG` over a window calculate as the plain aggregates do: integers and decimals stay
+exact, and a value that can't be added, such as the string `"5"`, leaves the frame without an
+answer. Unbound cells don't count, and `AVG` of a frame without values is unbound.
 
 ```rust
 use sparq_engine::window::{apply_window, SortKey, WindowFunction, WindowSpec};
