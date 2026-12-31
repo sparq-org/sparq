@@ -1,15 +1,14 @@
 {
  "pr": 8137,
- "sha": "890d555ad4ba9fd552282e9edbe64bf9787ee027",
+ "sha": "b9eafafa3b7cfdcaf5693d7a9aa593dc035ce035",
  "title": "fix(vectors): answer vec: requests anywhere in a query, and rank vectors by direction alone",
  "message": "",
  "thread": "cmsg_01SxfworQBfyevnJT75QXMSG8NvQaoVBi7pt9vVBok1HbC",
  "joined": "2026-12-31T00:12:03.053837+00:00",
- "hold_from": "2026-12-31T00:12:03.053837+00:00",
+ "hold_from": "2026-12-31T00:13:42.411263+00:00",
  "reruns": 0,
  "built_with": "",
  "fixes_main": "",
- "note": "conflicts with main, resolve it and get the new head reviewed",
- "side_check_ok": "",
- "state": "stuck"
+ "note": "",
+ "side_check_ok": ""
 }
