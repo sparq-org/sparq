@@ -250,15 +250,35 @@ impl<S> GenerationRing<S> {
     where
         I: IntoIterator<Item = PodId>,
     {
+        self.publish_with(snapshot, |epochs| {
+            let mut seen: FxHashSet<PodId> = FxHashSet::default();
+            for pod in touched {
+                if seen.insert(pod.clone()) {
+                    epochs.bump(pod);
+                }
+            }
+        })
+    }
+
+    /// A restore replaces the whole snapshot without naming individual pods.
+    pub(crate) fn publish_replacement(&self, snapshot: S) -> Arc<Generation<S>> {
+        self.publish_with(snapshot, |_epochs| {
+            #[cfg(feature = "result-cache")]
+            {
+                _epochs.restore_seq += 1;
+            }
+        })
+    }
+
+    fn publish_with(
+        &self,
+        snapshot: S,
+        advance: impl FnOnce(&mut PodEpochs),
+    ) -> Arc<Generation<S>> {
         let mut inner = self.inner.lock().expect("generation ring poisoned");
         let prev = self.current.load();
         let mut epochs = prev.epochs.clone();
-        let mut seen: FxHashSet<PodId> = FxHashSet::default();
-        for pod in touched {
-            if seen.insert(pod.clone()) {
-                epochs.bump(pod);
-            }
-        }
+        advance(&mut epochs);
         let now = (self.clock)();
         let next = Arc::new(Generation {
             number: prev.number + 1,

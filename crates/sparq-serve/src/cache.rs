@@ -33,7 +33,9 @@
 //!   stale miss and evicts the entry. A query whose footprint is *unbounded* (it
 //!   could read graphs we cannot statically enumerate) records the **global
 //!   generation** number and is invalidated by ANY write — the conservative,
-//!   answer-safe choice.
+//!   answer-safe choice. A successful [`Writer::restore`](crate::Writer::restore) invalidates
+//!   all graph-dependent answers using a private counter in the live ring. Use a separate
+//!   cache for each ring, including a new ring seeded from a backup.
 //!
 //! ## Why scope keying is correctness, not privacy (honest boundary)
 //!
@@ -249,8 +251,11 @@ struct CacheKey {
 #[derive(Clone, Debug)]
 enum Validity {
     /// Bounded footprint: each touched pod and the epoch it had when cached. Fresh
-    /// while every recorded epoch equals the live generation's epoch for that pod.
-    Pods(Vec<(PodId, Epoch)>),
+    /// until a recorded epoch changes or a restore replaces the graphs.
+    Pods {
+        recorded: Vec<(PodId, Epoch)>,
+        restore_seq: u64,
+    },
     /// Unbounded footprint: the global generation number when cached. Fresh while
     /// the live generation number is unchanged.
     Generation(u64),
@@ -260,9 +265,14 @@ impl Validity {
     /// Is an entry recorded with this validity still fresh against the live state?
     fn is_fresh(&self, epochs: &PodEpochs, generation: u64) -> bool {
         match self {
-            Validity::Pods(recorded) => recorded
-                .iter()
-                .all(|(pod, e)| epochs.epoch(pod) == *e),
+            Validity::Pods {
+                recorded,
+                restore_seq,
+            } => {
+                recorded.is_empty()
+                    || (*restore_seq == epochs.restore_seq
+                        && recorded.iter().all(|(pod, e)| epochs.epoch(pod) == *e))
+            }
             Validity::Generation(g) => *g == generation,
         }
     }
@@ -279,23 +289,36 @@ struct Entry {
 
 /// A single-flight lease slot: present while a leader is executing the key.
 struct Lease {
-    /// Set by the leader when it fulfills; waiters read it. `None` while in flight,
-    /// `Some(Err)` if the leader dropped without fulfilling (it must re-execute).
-    result: Mutex<Option<Bytes>>,
+    /// The state of the store that the leader saw. A request that sees a later write
+    /// must not wait for this answer.
+    validity: Validity,
+    state: Mutex<LeaseState>,
     /// Waiters block here until the leader publishes (or abandons).
     ready: Condvar,
-    /// True once the leader has finished (fulfilled or abandoned); distinguishes
-    /// "no result yet, keep waiting" from "leader gone, you lead now".
-    done: Mutex<bool>,
+}
+
+/// How far the execution behind a [`Lease`] is.
+enum LeaseState {
+    Running,
+    Fulfilled(Bytes),
+    /// The leader is gone without a result. The first waiter that sees this takes over
+    /// and sets the state back to `Running`.
+    Abandoned,
 }
 
 impl Lease {
-    fn new() -> Arc<Lease> {
+    fn new(validity: Validity) -> Arc<Lease> {
         Arc::new(Lease {
-            result: Mutex::new(None),
+            validity,
+            state: Mutex::new(LeaseState::Running),
             ready: Condvar::new(),
-            done: Mutex::new(false),
         })
+    }
+
+    /// Ends the current execution and wakes all waiters.
+    fn finish(&self, state: LeaseState) {
+        *self.state.lock().expect("lease poisoned") = state;
+        self.ready.notify_all();
     }
 }
 
@@ -324,9 +347,16 @@ pub struct ResultCache {
     admission_rejects: AtomicU64,
 }
 
+/// Keep the slot while any leader or waiter owns it. Promotion transfers a guard
+/// without inserting a slot, so a flush or replacement permanently detaches it.
+struct Slot {
+    lease: Arc<Lease>,
+    guards: usize,
+}
+
 struct Inner {
     map: FxHashMap<CacheKey, Entry>,
-    leases: FxHashMap<CacheKey, Arc<Lease>>,
+    leases: FxHashMap<CacheKey, Slot>,
     /// Sum of `bytes.len()` over `map` — the live byte budget usage.
     bytes_used: usize,
 }
@@ -339,33 +369,37 @@ pub enum LeaseOutcome {
     /// [`LeadGuard::fulfill`] with the bytes (or drop the guard to abandon, which
     /// wakes waiters to elect a new leader).
     Lead(LeadGuard),
-    /// Another caller is already executing this exact key; block on
-    /// [`WaitGuard::wait`] to receive their bytes (or be promoted to leader if they
-    /// abandon).
+    /// Another caller is already executing this exact key against data that is still
+    /// current for this request; block on [`WaitGuard::wait`] to receive their bytes (or
+    /// be promoted to leader if they abandon).
     Wait(WaitGuard),
 }
 
 /// Handle for the single-flight leader. On [`LeadGuard::fulfill`] the bytes are
 /// inserted (subject to admission) and all waiters are woken with them. Dropping
-/// without fulfilling abandons the lease (waiters re-elect a leader).
+/// without fulfilling abandons the lease (one waiter becomes the new leader).
 pub struct LeadGuard {
-    cache: Arc<ResultCache>,
-    key: CacheKey,
-    lease: Arc<Lease>,
+    guard: WaitGuard,
     footprint: Footprint,
     fulfilled: bool,
 }
 
 impl LeadGuard {
     /// Publishes `bytes` as the result for this key: records the freshness against
-    /// the live `epochs`/`generation`, inserts under the byte budget (admission may
-    /// reject an oversize body — the bytes are still returned and shared with
-    /// waiters), and wakes all waiters. Returns the same `bytes` for the caller's
-    /// own use (so the caller writes its response from the shared `Arc`).
+    /// `epochs`/`generation`, which have to be those of the generation that the query
+    /// was executed on, not of a newer one; inserts under the byte budget (admission may
+    /// reject an oversize body, and an answer is not kept once a request that sees a
+    /// later write leads — the bytes are still returned and shared with waiters), and
+    /// wakes all waiters. Returns the same `bytes` for the caller's own use (so the
+    /// caller writes its response from the shared `Arc`).
     pub fn fulfill(mut self, bytes: Bytes, epochs: &PodEpochs, generation: u64) -> Bytes {
-        let validity = self.cache.validity_for(&self.footprint, epochs, generation);
-        self.cache
-            .complete_lease(&self.key, &self.lease, bytes.clone(), Some((validity, &bytes)));
+        let guard = &self.guard;
+        let validity = guard
+            .cache
+            .validity_for(&self.footprint, epochs, generation);
+        guard
+            .cache
+            .complete_lease(&guard.key, &guard.lease, bytes.clone(), validity);
         self.fulfilled = true;
         bytes
     }
@@ -375,7 +409,7 @@ impl Drop for LeadGuard {
     fn drop(&mut self) {
         if !self.fulfilled {
             // Abandon: wake waiters with no result so one of them re-leads.
-            self.cache.abandon_lease(&self.key, &self.lease);
+            self.guard.lease.finish(LeaseState::Abandoned);
         }
     }
 }
@@ -385,6 +419,20 @@ pub struct WaitGuard {
     cache: Arc<ResultCache>,
     key: CacheKey,
     lease: Arc<Lease>,
+}
+
+impl Drop for WaitGuard {
+    fn drop(&mut self) {
+        let mut inner = self.cache.inner.lock().expect("result cache poisoned");
+        if let Some(slot) = inner.leases.get_mut(&self.key) {
+            if Arc::ptr_eq(&slot.lease, &self.lease) {
+                slot.guards -= 1;
+                if slot.guards == 0 {
+                    inner.leases.remove(&self.key);
+                }
+            }
+        }
+    }
 }
 
 /// What a waiter gets when it stops waiting.
@@ -397,27 +445,29 @@ pub enum WaitOutcome {
 }
 
 impl WaitGuard {
-    /// Blocks until the leader fulfills (returns [`WaitOutcome::Bytes`]) or abandons
-    /// (returns [`WaitOutcome::Promoted`] — you must now execute and fulfill).
+    /// Blocks until the leader fulfills (returns [`WaitOutcome::Bytes`]) or abandons. Then
+    /// exactly one waiter gets [`WaitOutcome::Promoted`] and must execute and fulfill; the
+    /// others go on waiting, now for that one.
     pub fn wait(self, footprint: Footprint) -> WaitOutcome {
-        // Scope the `done` guard so it is dropped before we move `self.lease` below.
+        // Release the state lock before transferring the guard to the new leader.
         {
-            let mut done = self.lease.done.lock().expect("lease poisoned");
-            while !*done {
-                done = self.lease.ready.wait(done).expect("lease poisoned");
+            let mut state = self.lease.state.lock().expect("lease poisoned");
+            loop {
+                match &*state {
+                    LeaseState::Running => {
+                        state = self.lease.ready.wait(state).expect("lease poisoned");
+                    }
+                    LeaseState::Fulfilled(bytes) => return WaitOutcome::Bytes(bytes.clone()),
+                    LeaseState::Abandoned => break,
+                }
             }
+            *state = LeaseState::Running;
         }
-        let result = self.lease.result.lock().expect("lease poisoned").clone();
-        match result {
-            Some(bytes) => WaitOutcome::Bytes(bytes),
-            None => WaitOutcome::Promoted(LeadGuard {
-                cache: Arc::clone(&self.cache),
-                key: self.key,
-                lease: self.lease,
-                footprint,
-                fulfilled: false,
-            }),
-        }
+        WaitOutcome::Promoted(LeadGuard {
+            guard: self,
+            footprint,
+            fulfilled: false,
+        })
     }
 }
 
@@ -502,8 +552,10 @@ impl ResultCache {
     /// - [`LeaseOutcome::Hit`] if a fresh body is cached (no execution);
     /// - [`LeaseOutcome::Lead`] if this caller should execute (and then
     ///   [`LeadGuard::fulfill`]);
-    /// - [`LeaseOutcome::Wait`] if another caller is already executing the same key
-    ///   (block on [`WaitGuard::wait`]).
+    /// - [`LeaseOutcome::Wait`] if another caller is already executing the same key and
+    ///   nothing in the footprint was written since it started, as far as this caller's
+    ///   `epochs`/`generation` say (block on [`WaitGuard::wait`]). After such a write this
+    ///   caller leads instead, and later callers wait for it.
     ///
     /// The leader/waiter handshake converts a request stampede on a hot, uncached
     /// key into one execution + N waiters (§5 verdict 1).
@@ -522,27 +574,33 @@ impl ResultCache {
         if let Some(bytes) = self.lookup_locked(&mut inner, &key, epochs, generation) {
             return LeaseOutcome::Hit(bytes);
         }
-        // Existing lease ⇒ wait. New lease ⇒ lead.
-        if let Some(lease) = inner.leases.get(&key) {
-            let lease = Arc::clone(lease);
-            drop(inner);
-            LeaseOutcome::Wait(WaitGuard {
+        // Existing lease on the same data ⇒ wait. Otherwise ⇒ lead.
+        let running = inner.leases.get_mut(&key);
+        if let Some(slot) = running.filter(|s| s.lease.validity.is_fresh(epochs, generation)) {
+            slot.guards += 1;
+            return LeaseOutcome::Wait(WaitGuard {
                 cache: Arc::clone(self),
+                lease: Arc::clone(&slot.lease),
                 key,
-                lease,
-            })
-        } else {
-            let lease = Lease::new();
-            inner.leases.insert(key.clone(), Arc::clone(&lease));
-            drop(inner);
-            LeaseOutcome::Lead(LeadGuard {
-                cache: Arc::clone(self),
-                key,
-                lease,
-                footprint,
-                fulfilled: false,
-            })
+            });
         }
+        let lease = Lease::new(self.validity_for(&footprint, epochs, generation));
+        inner.leases.insert(
+            key.clone(),
+            Slot {
+                lease: Arc::clone(&lease),
+                guards: 1,
+            },
+        );
+        LeaseOutcome::Lead(LeadGuard {
+            guard: WaitGuard {
+                cache: Arc::clone(self),
+                key,
+                lease,
+            },
+            footprint,
+            fulfilled: false,
+        })
     }
 
     /// Look up `key` under the held lock; on a fresh hit bump LRU + hit counter and
@@ -584,45 +642,42 @@ impl ResultCache {
     /// Derives the [`Validity`] record for a footprint against the live state.
     fn validity_for(&self, footprint: &Footprint, epochs: &PodEpochs, generation: u64) -> Validity {
         match footprint {
-            Footprint::Pods(pods) => Validity::Pods(
-                pods.iter()
-                    .map(|p| (p.clone(), epochs.epoch(p)))
-                    .collect(),
-            ),
+            Footprint::Pods(pods) => Validity::Pods {
+                recorded: pods.iter().map(|p| (p.clone(), epochs.epoch(p))).collect(),
+                restore_seq: epochs.restore_seq,
+            },
             Footprint::Unbounded => Validity::Generation(generation),
         }
     }
 
-    /// Completes a lease: optionally insert the body (admission + LRU), then publish
-    /// to waiters and remove the lease. `payload` is `Some((validity, &bytes))` to
-    /// insert, `None` to abandon (no insert, waiters re-lead).
+    /// Completes a lease: insert the body (admission + LRU) and publish it to waiters.
     fn complete_lease(
         &self,
         key: &CacheKey,
         lease: &Arc<Lease>,
         bytes: Bytes,
-        payload: Option<(Validity, &Bytes)>,
+        validity: Validity,
     ) {
         let mut inner = self.inner.lock().expect("result cache poisoned");
-        if let Some((validity, _)) = payload {
+        // Without the slot this answer is older than another one, or was flushed.
+        if Self::release_locked(&mut inner, key, lease) {
             self.insert_locked(&mut inner, key, bytes.clone(), validity);
         }
-        inner.leases.remove(key);
         drop(inner);
-        // Publish to waiters: set the result, mark done, wake all.
-        *lease.result.lock().expect("lease poisoned") = Some(bytes);
-        *lease.done.lock().expect("lease poisoned") = true;
-        lease.ready.notify_all();
+        lease.finish(LeaseState::Fulfilled(bytes));
     }
 
-    /// Abandons a lease without a result: remove it and wake waiters with `None`
-    /// (one of them is promoted to leader by [`WaitGuard::wait`]).
-    fn abandon_lease(&self, key: &CacheKey, lease: &Arc<Lease>) {
-        let mut inner = self.inner.lock().expect("result cache poisoned");
-        inner.leases.remove(key);
-        drop(inner);
-        *lease.done.lock().expect("lease poisoned") = true; // result stays None
-        lease.ready.notify_all();
+    /// Removes `lease` from the slot of `key`, unless another one took its place.
+    /// Returns whether it still held the slot.
+    fn release_locked(inner: &mut Inner, key: &CacheKey, lease: &Arc<Lease>) -> bool {
+        let held = inner
+            .leases
+            .get(key)
+            .is_some_and(|slot| Arc::ptr_eq(&slot.lease, lease));
+        if held {
+            inner.leases.remove(key);
+        }
+        held
     }
 
     /// Inserts a body under the byte budget. Admission: an oversize body is dropped
@@ -630,7 +685,7 @@ impl ResultCache {
     /// waiters, just not retained. On insert, LRU-evict until the new total fits.
     fn insert_locked(&self, inner: &mut Inner, key: &CacheKey, bytes: Bytes, validity: Validity) {
         let len = bytes.len();
-        if len > self.config.max_entry_bytes {
+        if len > self.config.max_entry_bytes.min(self.config.max_bytes) {
             self.admission_rejects.fetch_add(1, Ordering::Relaxed);
             return;
         }
@@ -638,17 +693,10 @@ impl ResultCache {
         if let Some(old) = inner.map.remove(key) {
             inner.bytes_used -= old.bytes.len();
         }
-        // Evict LRU until this body fits within the budget. A single entry can
-        // never exceed max_bytes here because max_entry_bytes <= max_bytes is the
-        // sane config; if mis-configured we still stop when the map is empty.
-        while inner.bytes_used + len > self.config.max_bytes && !inner.map.is_empty() {
+        // Evict LRU until this body fits within the budget. An empty map holds any body
+        // that was admitted above.
+        while inner.bytes_used + len > self.config.max_bytes {
             self.evict_one_locked(inner);
-        }
-        if inner.bytes_used + len > self.config.max_bytes {
-            // Even an empty cache can't hold it (max_entry_bytes > max_bytes
-            // mis-config): refuse admission rather than overflow the budget.
-            self.admission_rejects.fetch_add(1, Ordering::Relaxed);
-            return;
         }
         let tick = self.tick.fetch_add(1, Ordering::Relaxed);
         inner.map.insert(
@@ -709,11 +757,33 @@ impl ResultCache {
         }
     }
 
-    /// Empties the cache (bodies and leases). For tests and explicit flushes.
+    /// Empties the cache (bodies and leases). For tests and explicit flushes. An
+    /// execution that runs meanwhile still answers its waiters, but is not kept.
     pub fn clear(&self) {
         let mut inner = self.inner.lock().expect("result cache poisoned");
         inner.map.clear();
         inner.leases.clear();
         inner.bytes_used = 0;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Two requests can store the same key one after the other, when the first one took over
+    /// an execution that was given up.
+    #[test]
+    fn a_replaced_body_gives_its_bytes_back() {
+        let cache = ResultCache::new();
+        let key = cache.key("ASK {}", ScopeKey::unrestricted(), "json");
+        let mut inner = cache.inner.lock().unwrap();
+        for body in ["first body", "second", "the third body"] {
+            let bytes = Bytes::from(body.as_bytes());
+            cache.insert_locked(&mut inner, &key, bytes.clone(), Validity::Generation(0));
+            assert_eq!(inner.bytes_used, body.len());
+            assert_eq!(inner.map[&key].bytes, bytes);
+        }
+        assert_eq!(inner.map.len(), 1);
     }
 }

@@ -7,6 +7,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- **sparq-serve:** with the optional `result-cache` feature, two queries that differ only after a
+  `#` inside an IRI, such as `<http://example.org/n#a>` and `<http://example.org/n#b>`, no longer
+  share a cache entry. Before, the second query could get the answer of the first one. The same
+  holds for queries with an apostrophe in an IRI, a `\#` or `\'` in a prefixed name, or a comment
+  that ends with a carriage return.
+
+- **sparq-serve:** with the optional `result-cache` feature, a request that already sees a write no
+  longer waits for the answer of an execution that started before the write; it executes the query
+  itself. When an execution is given up, one waiting request takes over instead of all of them.
+
+- **sparq-serve:** after `Writer::restore`, the optional `result-cache` feature discards answers
+  that read the old store, even for graphs with no recorded epoch. The public graph epochs and
+  backup formats stay unchanged. A waiting request that takes over an abandoned query cannot
+  repopulate a cleared cache or overwrite a newer answer.
+
 ## [0.2.1] - 2026-12-31
 
 0.2.0 was tagged, but its release build stopped, because the native Solid server did not

@@ -64,9 +64,20 @@ impl fmt::Display for PodId {
 /// Immutable once published (it is reachable only through an `Arc<Generation>`);
 /// the ring derives generation N+1's vector by cloning N's and bumping the touched
 /// pods. Pods absent from the map implicitly have epoch `0`.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, Eq)]
 pub struct PodEpochs {
     map: FxHashMap<PodId, Epoch>,
+    /// Counts replacements in this live ring only. The cache needs to distinguish
+    /// two snapshots even when no pod has an explicit epoch. This counter is
+    /// outside the public epoch vector and neither backup format persists it.
+    #[cfg(feature = "result-cache")]
+    pub(crate) restore_seq: u64,
+}
+
+impl PartialEq for PodEpochs {
+    fn eq(&self, other: &Self) -> bool {
+        self.map == other.map
+    }
 }
 
 impl PodEpochs {

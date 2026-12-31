@@ -21,7 +21,7 @@ use std::sync::{Arc, Barrier};
 use std::thread;
 
 use sparq_serve::{
-    Bytes, CacheConfig, LeaseOutcome, PodEpochs, PodId, ReadFootprint, ResultCache, ScopeKey,
+    Bytes, CacheConfig, LeadGuard, LeaseOutcome, PodEpochs, PodId, ReadFootprint, ResultCache, ScopeKey,
     WaitOutcome,
 };
 
@@ -392,6 +392,166 @@ fn abandoned_lease_promotes_a_waiter() {
     assert_eq!(&*cache.get(q, scope, FMT, &epochs, 0).expect("now cached"), b"RECOVERED");
 }
 
+/// Takes the lease, or fails the test.
+fn lead(outcome: LeaseOutcome) -> LeadGuard {
+    match outcome {
+        LeaseOutcome::Lead(guard) => guard,
+        other => panic!("expected Lead, got {}", outcome_name(&other)),
+    }
+}
+
+/// A request that sees a write must not get the answer of an execution that started
+/// before the write, also while that execution still runs.
+#[test]
+fn a_request_after_a_write_does_not_wait_for_an_older_execution() {
+    let q = "SELECT * WHERE { ?s ?p ?o }";
+    let scope = ScopeKey::unrestricted();
+    let bounded = ReadFootprint::Pods(vec![PodId::from("g")]);
+    let (before, after) = (epochs_with(&[("g", 1)]), epochs_with(&[("g", 2)]));
+    let elsewhere = epochs_with(&[("g", 1), ("h", 1)]);
+    for footprint in [bounded.clone(), ReadFootprint::Unbounded] {
+        let cache = ResultCache::new();
+        let old = lead(cache.lease(q, scope, FMT, footprint.clone(), &before, 1));
+        let new = lead(cache.lease(q, scope, FMT, footprint.clone(), &after, 2));
+        // The older execution ends first, and the newer one stays the one to wait for.
+        old.fulfill(b("OLD"), &before, 1);
+        assert!(cache.get(q, scope, FMT, &after, 2).is_none());
+        let waiter = match cache.lease(q, scope, FMT, footprint.clone(), &after, 2) {
+            LeaseOutcome::Wait(waiter) => waiter,
+            other => panic!("expected Wait, got {}", outcome_name(&other)),
+        };
+        new.fulfill(b("NEW"), &after, 2);
+        match waiter.wait(footprint) {
+            WaitOutcome::Bytes(bytes) => assert_eq!(&*bytes, b"NEW"),
+            WaitOutcome::Promoted(_) => panic!("the leader did not abandon"),
+        }
+        assert_eq!(cache.get(q, scope, FMT, &after, 2).as_deref(), Some(&b"NEW"[..]));
+    }
+    // Ending last, the older execution does not replace the newer answer.
+    let cache = ResultCache::new();
+    let old = lead(cache.lease(q, scope, FMT, bounded.clone(), &before, 1));
+    let new = lead(cache.lease(q, scope, FMT, bounded.clone(), &after, 2));
+    new.fulfill(b("NEW"), &after, 2);
+    old.fulfill(b("OLD"), &before, 1);
+    assert_eq!(cache.get(q, scope, FMT, &after, 2).as_deref(), Some(&b"NEW"[..]));
+    // A write to a pod that the query does not read changes nothing for it.
+    let cache = ResultCache::new();
+    let _leader = lead(cache.lease(q, scope, FMT, bounded.clone(), &before, 1));
+    let outcome = cache.lease(q, scope, FMT, bounded, &elsewhere, 2);
+    assert_eq!(outcome_name(&outcome), "Wait");
+}
+
+/// A flush drops the bodies, and also what is still executing.
+#[test]
+fn clear_forgets_bodies_and_running_executions() {
+    let cache = ResultCache::new();
+    let scope = ScopeKey::unrestricted();
+    let epochs = PodEpochs::default();
+    let request = |q| cache.lease(q, scope, FMT, ReadFootprint::Unbounded, &epochs, 0);
+    lead(request("ASK {}")).fulfill(b("BODY"), &epochs, 0);
+    let running = lead(request("ASK { ?s ?p ?o }"));
+    assert_eq!((cache.len(), cache.bytes_used(), cache.is_empty()), (1, 4, false));
+    cache.clear();
+    assert_eq!((cache.len(), cache.bytes_used(), cache.is_empty()), (0, 0, true));
+    assert_eq!(outcome_name(&request("ASK {}")), "Lead");
+    assert_eq!(&*running.fulfill(b("LATE"), &epochs, 0), b"LATE");
+    assert!(cache.is_empty());
+}
+
+/// A promoted waiter can finish its own request, but cannot reclaim a detached slot.
+#[test]
+fn promotion_after_clear_or_replacement_cannot_publish() {
+    for clear in [true, false] {
+        let cache = ResultCache::new();
+        let epochs = PodEpochs::default();
+        let scope = ScopeKey::unrestricted();
+        let q = "ASK {}";
+        let request =
+            |generation| cache.lease(q, scope, FMT, ReadFootprint::Unbounded, &epochs, generation);
+        let old = lead(request(0));
+        let LeaseOutcome::Wait(waiter) = request(0) else {
+            panic!("expected a waiter");
+        };
+        drop(old);
+        if clear {
+            cache.clear();
+        } else {
+            lead(request(1)).fulfill(b("NEW"), &epochs, 1);
+        }
+        let WaitOutcome::Promoted(promoted) = waiter.wait(ReadFootprint::Unbounded) else {
+            panic!("expected a successor");
+        };
+        promoted.fulfill(b("OLD"), &epochs, 0);
+        if clear {
+            assert!(cache.is_empty());
+        } else {
+            assert_eq!(cache.get(q, scope, FMT, &epochs, 1), Some(b("NEW")));
+        }
+    }
+}
+
+#[test]
+fn abandoning_the_last_waiter_releases_the_slot() {
+    let cache = ResultCache::new();
+    let epochs = PodEpochs::default();
+    let request = || {
+        cache.lease(
+            "ASK {}",
+            ScopeKey::unrestricted(),
+            FMT,
+            ReadFootprint::Unbounded,
+            &epochs,
+            0,
+        )
+    };
+    let leader = lead(request());
+    let waiter = request();
+    drop(leader);
+    assert!(matches!(request(), LeaseOutcome::Wait(_)));
+    drop(waiter);
+    assert!(matches!(request(), LeaseOutcome::Lead(_)));
+}
+
+/// When a leader gives up, one of its waiters executes and the others wait for that one,
+/// as do requests that arrive later.
+#[test]
+fn an_abandoned_lease_has_one_new_leader() {
+    let cache = ResultCache::new();
+    let scope = ScopeKey::unrestricted();
+    let epochs = PodEpochs::default();
+    let footprint = ReadFootprint::Unbounded;
+    let request = || cache.lease("ASK {}", scope, FMT, footprint.clone(), &epochs, 0);
+    let leader = lead(request());
+    let waiters: Vec<_> = (0..8)
+        .map(|_| match request() {
+            LeaseOutcome::Wait(waiter) => waiter,
+            other => panic!("expected Wait, got {}", outcome_name(&other)),
+        })
+        .collect();
+    let executions = AtomicU64::new(0);
+    thread::scope(|s| {
+        for waiter in waiters {
+            let (footprint, epochs) = (footprint.clone(), &epochs);
+            let (request, executions) = (&request, &executions);
+            s.spawn(move || {
+                let bytes = match waiter.wait(footprint) {
+                    WaitOutcome::Bytes(bytes) => bytes,
+                    WaitOutcome::Promoted(guard) => {
+                        executions.fetch_add(1, Ordering::SeqCst);
+                        assert_eq!(outcome_name(&request()), "Wait");
+                        thread::sleep(std::time::Duration::from_millis(20));
+                        guard.fulfill(b("SECOND"), epochs, 0)
+                    }
+                };
+                assert_eq!(&*bytes, b"SECOND");
+            });
+        }
+        drop(leader);
+    });
+    assert_eq!(executions.load(Ordering::SeqCst), 1);
+    assert_eq!(outcome_name(&request()), "Hit");
+}
+
 /// Byte-budget LRU: with a tiny budget, inserting past it evicts the
 /// least-recently-used entry; a recently-touched entry survives.
 #[test]
@@ -426,6 +586,92 @@ fn lru_eviction_under_byte_budget() {
     assert!(cache.get("Q2", scope, FMT, &epochs, 0).is_none(), "Q2 (LRU) was evicted");
     assert!(cache.stats().evictions >= 1);
     assert!(cache.bytes_used() <= 250, "never exceeds the byte budget");
+}
+
+/// The byte budget and the counters follow every way a body comes and goes.
+#[test]
+fn bytes_and_counters_are_exact() {
+    let cache = ResultCache::with_config(CacheConfig {
+        max_bytes: 100,
+        max_entry_bytes: 60,
+        rename_variables: false,
+    });
+    let scope = ScopeKey::unrestricted();
+    let epochs = PodEpochs::default();
+    let put = |q: &str, len: usize, generation| {
+        let footprint = ReadFootprint::Unbounded;
+        let guard = lead(cache.lease(q, scope, FMT, footprint, &epochs, generation));
+        guard.fulfill(b(&"x".repeat(len)), &epochs, generation);
+    };
+    let has = |q: &str, generation| cache.get(q, scope, FMT, &epochs, generation).is_some();
+
+    // The largest body and the full budget are allowed, one byte more is not.
+    put("Q1", 60, 0);
+    put("Q2", 40, 0);
+    assert_eq!((cache.len(), cache.bytes_used()), (2, 100));
+    put("Q3", 61, 0);
+    put("Q3", 500, 0);
+    assert_eq!((cache.len(), cache.bytes_used()), (2, 100));
+    assert!(has("Q1", 0));
+    // One byte over the budget: the least recently used body goes, and only that one.
+    put("Q4", 1, 0);
+    assert_eq!((cache.len(), cache.bytes_used()), (2, 61));
+    assert!(has("Q1", 0) && !has("Q2", 0) && has("Q4", 0));
+    // A stale body gives its bytes back, also when nothing replaces it.
+    assert!(!has("Q1", 1));
+    assert_eq!((cache.len(), cache.bytes_used()), (1, 1));
+    // An answer can replace a body of the same key.
+    let guard = lead(cache.lease("Q4", scope, FMT, ReadFootprint::Unbounded, &epochs, 1));
+    guard.fulfill(b("four"), &epochs, 1);
+    assert_eq!((cache.len(), cache.bytes_used()), (1, 4));
+
+    let stats = cache.stats();
+    assert_eq!(stats.hits, 3);
+    // Five leases of keys without a body, and Q2 after it was evicted.
+    assert_eq!(stats.misses, 6);
+    assert_eq!(stats.stale, 2);
+    assert_eq!(stats.inserts, 4);
+    assert_eq!(stats.evictions, 1);
+    assert_eq!(stats.admission_rejects, 2);
+}
+
+/// A body that no budget can hold is refused, and nothing is evicted for it.
+#[test]
+fn a_body_over_the_whole_budget_is_not_admitted() {
+    let cache = ResultCache::with_config(CacheConfig {
+        max_bytes: 10,
+        max_entry_bytes: 60,
+        rename_variables: false,
+    });
+    let scope = ScopeKey::unrestricted();
+    let epochs = PodEpochs::default();
+    for (q, len, held) in [("Q1", 10, 10), ("Q2", 11, 10), ("Q3", 9, 9), ("Q4", 2, 2)] {
+        let guard = lead(cache.lease(q, scope, FMT, ReadFootprint::Unbounded, &epochs, 0));
+        guard.fulfill(b(&"x".repeat(len)), &epochs, 0);
+        assert_eq!(cache.bytes_used(), held, "after {q}");
+    }
+    assert_eq!(cache.stats().admission_rejects, 1);
+}
+
+/// The renaming form is a choice of the caller, off by default.
+#[test]
+fn renamed_variables_share_an_entry_only_when_asked() {
+    assert!(!CacheConfig::default().rename_variables);
+    let scope = ScopeKey::unrestricted();
+    let epochs = PodEpochs::default();
+    for rename_variables in [false, true] {
+        let cache = ResultCache::with_config(CacheConfig { rename_variables, ..CacheConfig::default() });
+        let guard = lead(cache.lease("ASK { ?a ?b ?c }", scope, FMT, ReadFootprint::Unbounded, &epochs, 0));
+        guard.fulfill(b("true"), &epochs, 0);
+        let other = cache.get("ASK { ?x ?y ?z }", scope, FMT, &epochs, 0);
+        assert_eq!(other.is_some(), rename_variables);
+    }
+}
+
+#[test]
+fn default_bounds() {
+    let config = CacheConfig::default();
+    assert_eq!((config.max_bytes, config.max_entry_bytes), (67_108_864, 262_144));
 }
 
 /// Admission: a body larger than `max_entry_bytes` is never cached (oversize /

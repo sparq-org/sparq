@@ -715,8 +715,8 @@ fn run<A: ApplyUpdates, H>(
 /// (sq-ft7u) Run a durable RESTORE on the writer thread and PUBLISH the restored
 /// snapshot as a new generation so the ring serves it. The applier's
 /// [`restore_durable`](ApplyUpdates::restore_durable) performs the crash-safe on-disk swap and
-/// returns the snapshot to publish; on its `Err` nothing is published. The publish uses an empty epoch-touched set: a full-store restore
-/// invalidates everything, and the generation bump alone re-evaluates active subscriptions.
+/// returns the snapshot to publish; on its `Err` nothing is published. A restore replaces the
+/// whole store, so the result cache invalidates answers even for pods with no recorded epoch.
 ///
 /// (sq-bdaw5) A restore publish deliberately does NOT fire the commit hook: the
 /// restored snapshot does not share the predecessor's writer lineage, so a lineage-diffing
@@ -728,7 +728,7 @@ fn run_restore<A: ApplyUpdates>(
     ack: SyncSender<Result<u64, String>>,
 ) {
     let result = match applier.restore_durable(fresh) {
-        Ok(snapshot) => Ok(ring.publish(snapshot, std::iter::empty::<PodId>()).number()),
+        Ok(snapshot) => Ok(ring.publish_replacement(snapshot).number()),
         Err(e) => Err(e),
     };
     let _ = ack.send(result);

@@ -32,11 +32,10 @@
 //! label-unsafe unless the consumer re-labels), and the cache defaults to the
 //! **label-safe** whitespace-only form. The renaming form is opt-in per call so the
 //! measured hit-rate delta (§6.3 "measure before going deeper") can be evaluated
-//! without risking a wrong column label. Comments, string-literal contents, and
-//! IRIs are preserved verbatim — we never reach inside a quoted literal (a `?x`
-//! inside a string is data, not a variable). This is intentionally conservative: a
-//! missed canonicalization only costs a cache miss (re-execution), never a wrong
-//! answer.
+//! without risking a wrong column label. String literals and IRIs are copied as
+//! written: a `?x` or a `#` inside them is data, not a variable or a comment. This is
+//! intentionally conservative: a missed canonicalization only costs a cache miss
+//! (re-execution), never a wrong answer.
 //!
 //! Prefix normalization (rewriting `PREFIX`/`@prefix` declarations to a canonical
 //! order, or expanding prefixed names) is the named next rung; it needs lexical
@@ -67,14 +66,20 @@ pub fn canonicalize_renamed(query: &str) -> String {
     rewrite(query, true)
 }
 
-/// One linear pass. `rename` toggles alpha-renaming. State machine over three
-/// lexical contexts the cheap pass must distinguish to stay sound:
+/// One linear pass. `rename` toggles alpha-renaming. The lexical contexts the cheap pass
+/// must distinguish to stay sound:
 /// - normal query text (collapse whitespace; rename variables),
-/// - inside a string literal (verbatim — a `?x` here is data),
+/// - inside a string literal or an IRI (verbatim — a `?x` or `#` here is data),
+/// - an escaped character of a prefixed name (`ex:a\#b`, verbatim),
 /// - inside a comment (`# ... <eol>` — dropped; a `?x` in a comment must not
 ///   consume a rename slot or it would desync two queries that differ only in a
 ///   comment).
 fn rewrite(query: &str, rename: bool) -> String {
+    // A codepoint escape stands for its character before the text is read as tokens, so
+    // it can be a quote, a `#` or whitespace anywhere. Such a query is its own key.
+    if query.contains("\\u") || query.contains("\\U") {
+        return query.to_owned();
+    }
     let mut out = String::with_capacity(query.len());
     let mut renamer = Renamer::default();
     let bytes = query.as_bytes();
@@ -86,46 +91,43 @@ fn rewrite(query: &str, rename: bool) -> String {
 
     while i < bytes.len() {
         let b = bytes[i];
+        let start = i;
         match b {
-            // String literals: copy the whole literal verbatim, quotes included.
-            b'"' | b'\'' => {
-                flush_space(&mut out, &mut pending_space);
-                let (lit, next) = scan_string(query, i);
-                out.push_str(lit);
-                i = next;
-            }
-            // Line comment: `# ... ` to end of line. Dropped entirely (treated as
-            // whitespace), so two queries differing only in a comment canonicalize
-            // equal.
+            // Line comment: `# ... ` to end of line. Dropped entirely, so two queries
+            // differing only in a comment canonicalize equal. The line end itself is
+            // handled as whitespace next loop.
             b'#' => {
-                while i < bytes.len() && bytes[i] != b'\n' {
+                while i < bytes.len() && !matches!(bytes[i], b'\n' | b'\r') {
                     i += 1;
                 }
-                // The trailing newline (if any) is handled as whitespace next loop.
+                continue;
             }
-            // Variable: `?name` or `$name`.
-            b'?' | b'$' => {
-                flush_space(&mut out, &mut pending_space);
-                let (var, next) = scan_var(query, i);
-                if rename {
-                    out.push_str(&renamer.rename(var));
-                } else {
-                    out.push_str(var);
-                }
-                i = next;
-            }
-            _ if b.is_ascii_whitespace() => {
-                // Collapse: remember we owe a single space if anything precedes it.
+            // The four characters that SPARQL takes as whitespace. Collapse: remember we
+            // owe a single space if anything precedes it.
+            b' ' | b'\t' | b'\n' | b'\r' => {
                 pending_space = !out.is_empty();
                 i += 1;
+                continue;
             }
-            _ => {
-                flush_space(&mut out, &mut pending_space);
-                // Copy this UTF-8 scalar verbatim (handles multi-byte IRIs/literals).
-                let ch_len = utf8_len(b);
-                out.push_str(&query[i..i + ch_len]);
-                i += ch_len;
-            }
+            b'"' | b'\'' => i = scan_string(query, i),
+            b'<' => i = scan_angle(bytes, i),
+            b'?' | b'$' => i = scan_var(bytes, i),
+            // `\` escapes the next character of a prefixed name.
+            b'\\' => i = (i + 2).min(bytes.len()),
+            _ => i += 1,
+        }
+        // Never inside a character: only ASCII ends a token, and an escape is followed
+        // by one or more whole characters.
+        while !query.is_char_boundary(i) {
+            i += 1;
+        }
+        flush_space(&mut out, &mut pending_space);
+        let token = &query[start..i];
+        // A sigil without a name is the path operator `?`, not a variable.
+        if rename && matches!(b, b'?' | b'$') && token.len() > 1 {
+            out.push_str(&renamer.rename(token));
+        } else {
+            out.push_str(token);
         }
     }
     out
@@ -139,70 +141,59 @@ fn flush_space(out: &mut String, pending: &mut bool) {
     }
 }
 
-/// UTF-8 sequence length from a leading byte (1..=4). Defensive: a stray
-/// continuation byte is treated as length 1 so we never index past a boundary (the
-/// input is `&str`, so it is valid UTF-8 — this is belt-and-braces).
-fn utf8_len(lead: u8) -> usize {
-    match lead {
-        0x00..=0x7F => 1,
-        0xC0..=0xDF => 2,
-        0xE0..=0xEF => 3,
-        0xF0..=0xF7 => 4,
-        _ => 1,
+/// Scans from a `<` and returns the index just past the token: the whole IRI, or the
+/// `<` alone where it is an operator. The longest token wins in SPARQL, so a text that
+/// reads as an IRI is one, also in `?a<?b&&?c>?d`.
+fn scan_angle(bytes: &[u8], start: usize) -> usize {
+    let len = bytes[start + 1..].iter().position(|&b| {
+        b <= b' '
+            || matches!(
+                b,
+                b'<' | b'>' | b'"' | b'{' | b'}' | b'|' | b'^' | b'`' | b'\\'
+            )
+    });
+    match len.map(|len| start + 1 + len) {
+        Some(end) if bytes[end] == b'>' => end + 1,
+        _ => start + 1,
     }
 }
 
-/// Scans a SPARQL string literal starting at `start` (a quote byte). Returns the
-/// literal slice (quotes included) and the index just past it. Handles long quotes
-/// (`"""`/`'''`) and backslash escapes; an unterminated literal scans to EOF
-/// (conservative — the engine's parser will reject it, we only need a stable key).
-fn scan_string(query: &str, start: usize) -> (&str, usize) {
+/// Scans a SPARQL string literal starting at `start` (a quote byte) and returns the
+/// index just past it. Handles long quotes (`"""`/`'''`) and backslash escapes; an
+/// unterminated literal scans to EOF (conservative — the engine's parser will reject
+/// it, we only need a stable key).
+fn scan_string(query: &str, start: usize) -> usize {
     let bytes = query.as_bytes();
     let quote = bytes[start];
-    // Long-quote form: three identical quote bytes.
-    let long = start + 2 < bytes.len() && bytes[start + 1] == quote && bytes[start + 2] == quote;
-    let mut i = if long { start + 3 } else { start + 1 };
+    let long = [quote; 3];
+    let close = if bytes[start..].starts_with(&long) {
+        &long[..]
+    } else {
+        &long[..1]
+    };
+    let mut i = start + close.len();
     while i < bytes.len() {
-        let b = bytes[i];
-        if b == b'\\' {
+        if bytes[i] == b'\\' {
             i += 2; // skip the escaped char
-            continue;
-        }
-        if b == quote {
-            if long {
-                if i + 2 < bytes.len() && bytes[i + 1] == quote && bytes[i + 2] == quote {
-                    i += 3;
-                    return (&query[start..i], i);
-                }
-                i += 1;
-            } else {
-                i += 1;
-                return (&query[start..i], i);
-            }
+        } else if bytes[i..].starts_with(close) {
+            return i + close.len();
         } else {
             i += 1;
         }
     }
-    (&query[start..], bytes.len())
+    bytes.len()
 }
 
-/// Scans a variable token starting at `start` (a `?` or `$`). Returns the token
-/// (sigil + name, the name as written) and the index just past it. The SPARQL
-/// `VARNAME` grammar is approximated by "name continues over alphanumerics, `_`,
-/// and non-ASCII"; any byte that cannot be in a name ends the token. A bare sigil
-/// with no name is left as just the sigil (a parse error the engine will catch).
-fn scan_var(query: &str, start: usize) -> (&str, usize) {
-    let bytes = query.as_bytes();
-    let mut i = start + 1; // past the sigil
-    while i < bytes.len() {
-        let b = bytes[i];
-        if b == b'_' || b.is_ascii_alphanumeric() || b >= 0x80 {
-            i += 1;
-        } else {
-            break;
-        }
-    }
-    (&query[start..i], i)
+/// Scans a variable token starting at `start` (a `?` or `$`) and returns the index just
+/// past it. The SPARQL `VARNAME` grammar is approximated by "name continues over
+/// alphanumerics, `_`, and non-ASCII"; any byte that cannot be in a name ends the token.
+fn scan_var(bytes: &[u8], start: usize) -> usize {
+    let name = &bytes[start + 1..];
+    let len = name
+        .iter()
+        .position(|&b| !(b == b'_' || b.is_ascii_alphanumeric() || b >= 0x80))
+        .unwrap_or(name.len());
+    start + 1 + len
 }
 
 /// First-occurrence positional renamer: each distinct variable token (by its
@@ -328,5 +319,179 @@ mod tests {
             let once = canonicalize_renamed(query);
             assert_eq!(canonicalize_renamed(&once), once, "query: {query:?}");
         }
+    }
+
+    /// What the parser makes of a query, as text, or `None` for a syntax error.
+    fn parsed(query: &str) -> Option<String> {
+        let parser = spargebra::SparqlParser::new().with_base_iri("http://e/");
+        Some(format!(
+            "{:?}",
+            parser.expect("a valid base").parse_query(query).ok()?
+        ))
+    }
+
+    /// [`parsed`] with the variables numbered in the order they appear.
+    fn parsed_up_to_names(query: &str) -> Option<String> {
+        const NAME: &str = "Variable { name: \"";
+        let text = parsed(query)?;
+        let mut parts = text.split(NAME);
+        let mut out = parts.next().unwrap_or_default().to_string();
+        let mut seen = Vec::new();
+        for part in parts {
+            let (name, rest) = part.split_once('"').expect("a closing quote");
+            let number = seen.iter().position(|s| s == name).unwrap_or(seen.len());
+            if number == seen.len() {
+                seen.push(name.to_string());
+            }
+            out.push_str(&format!("{NAME}{number}\"{rest}"));
+        }
+        Some(out)
+    }
+
+    #[test]
+    fn queries_that_differ_in_data_differ_in_the_key() {
+        for (a, b) in [
+            // The part of an IRI after `#` is not a comment.
+            ("ASK { ?s a <http://e/n#A> }", "ASK { ?s a <http://e/n#B> }"),
+            (
+                "PREFIX e: <http://e/n#> ASK { ?s a e:A }",
+                "PREFIX e: <http://e/n#> ASK { ?s a e:B }",
+            ),
+            ("ASK { ?s a <#A> }", "ASK { ?s a <#B> }"),
+            // An apostrophe in an IRI or in a name does not open a string.
+            (
+                "ASK { <http://e/o'b> ?p 'x  y' }",
+                "ASK { <http://e/o'b> ?p 'x y' }",
+            ),
+            (
+                "PREFIX e: <http://e/> ASK { e:o\\'b ?p 'x  y' }",
+                "PREFIX e: <http://e/> ASK { e:o\\'b ?p 'x y' }",
+            ),
+            // An escaped `#` in a name is not a comment.
+            (
+                "PREFIX e: <http://e/> ASK { ?s ?p e:a\\#b }",
+                "PREFIX e: <http://e/> ASK { ?s ?p e:a\\#c }",
+            ),
+            // A comment ends at a carriage return as well.
+            ("# c\rASK { ?s ?p 1 }", "# c\rASK { ?s ?p 2 }"),
+            // The parser rejects the second one: a form feed is not whitespace.
+            ("ASK { ?s ?p 1 }", "ASK { ?s ?p \x0C1 }"),
+        ] {
+            assert_ne!(parsed(a), parsed(b), "{a:?} and {b:?}");
+            assert_ne!(canonicalize(a), canonicalize(b));
+            assert_ne!(canonicalize_renamed(a), canonicalize_renamed(b));
+        }
+        // `?` and `$` in an IRI are not variables.
+        for (a, b) in [
+            (
+                "ASK { ?s ?p <http://e/?a=$x> }",
+                "ASK { ?s ?p <http://e/?b=$y> }",
+            ),
+            ("ASK { ?s ?p <?a> }", "ASK { ?s ?p <?b> }"),
+            ("ASK { ?s ?p <$a> }", "ASK { ?s ?p <$b> }"),
+        ] {
+            assert_ne!(
+                parsed_up_to_names(a),
+                parsed_up_to_names(b),
+                "{a:?} and {b:?}"
+            );
+            assert_ne!(canonicalize_renamed(a), canonicalize_renamed(b));
+        }
+    }
+
+    #[test]
+    fn iris_and_escapes_keep_the_normalization_around_them() {
+        for (query, plain, renamed) in [
+            (
+                "ASK  { ?s  a <http://e/n#A?b='c'> # comment\n }",
+                "ASK { ?s a <http://e/n#A?b='c'> }",
+                "ASK { ?v0 a <http://e/n#A?b='c'> }",
+            ),
+            (
+                "ASK  { ?s  <#f>  <> }",
+                "ASK { ?s <#f> <> }",
+                "ASK { ?v0 <#f> <> }",
+            ),
+            (
+                "ASK  { ?s  e:a\\#b\\?c  \"é  ü\"@de }",
+                "ASK { ?s e:a\\#b\\?c \"é  ü\"@de }",
+                "ASK { ?v0 e:a\\#b\\?c \"é  ü\"@de }",
+            ),
+            // A string ends at the first quote that is not escaped, a long one at three.
+            (
+                "ASK  { 'x'  ?p  \"a\\\"  ?b\\\\\"  ,  '''c'  ?d'''  }",
+                "ASK { 'x' ?p \"a\\\"  ?b\\\\\" , '''c'  ?d''' }",
+                "ASK { 'x' ?v0 \"a\\\"  ?b\\\\\" , '''c'  ?d''' }",
+            ),
+            // An optional path step and a comparison are not variables or IRIs.
+            (
+                "ASK  { ?s  e:p?  ?o FILTER(?o  <  5 && 5  >  ?o) }",
+                "ASK { ?s e:p? ?o FILTER(?o < 5 && 5 > ?o) }",
+                "ASK { ?v0 e:p? ?v1 FILTER(?v1 < 5 && 5 > ?v1) }",
+            ),
+            (
+                "ASK  { ?été  ?p  \\é }  ",
+                "ASK { ?été ?p \\é }",
+                "ASK { ?v0 ?v1 \\é }",
+            ),
+            ("ASK  \\", "ASK \\", "ASK \\"),
+            ("ASK  {}  # to the end", "ASK {}", "ASK {}"),
+            // A codepoint escape can stand for a quote or a `#`, so nothing is touched.
+            (
+                "ASK  { ?s ?p \\u0022 }",
+                "ASK  { ?s ?p \\u0022 }",
+                "ASK  { ?s ?p \\u0022 }",
+            ),
+            (
+                "ASK  { ?s ?p \\U00000022 }",
+                "ASK  { ?s ?p \\U00000022 }",
+                "ASK  { ?s ?p \\U00000022 }",
+            ),
+        ] {
+            assert_eq!(canonicalize(query), plain);
+            assert_eq!(canonicalize_renamed(query), renamed);
+        }
+    }
+
+    /// The characters that end the scan of an IRI: none of them can be in one.
+    #[test]
+    fn no_iri_holds_a_character_that_ends_the_scan() {
+        assert!(parsed("ASK { ?s ?p <http://e/#a'b?c$d%20e> }").is_some());
+        for c in ['<', '"', '{', '}', '|', '^', '`', '\\', ' ', '\n', '\0'] {
+            let query = format!("ASK {{ ?s ?p <http://e/{c}a> }}");
+            assert_eq!(parsed(&query), None, "{query:?}");
+        }
+    }
+
+    /// Every text of up to four pieces after a value: equal keys mean the same query, and
+    /// no key is shared by a valid and an invalid one.
+    #[test]
+    fn equal_keys_mean_equal_queries() {
+        const PIECES: [&str; 10] = ["<", ">", "#", "'", "\"", " ", "\n", "1", "?a", "?b"];
+        let mut keys = std::collections::HashMap::new();
+        let mut renamed_keys = std::collections::HashMap::new();
+        let mut valid = 0;
+        for length in 1..=4 {
+            for mut n in 0..PIECES.len().pow(length) {
+                let mut text = String::new();
+                for _ in 0..length {
+                    text.push_str(PIECES[n % PIECES.len()]);
+                    n /= PIECES.len();
+                }
+                let query = format!("ASK{{?a?b?c FILTER(?a{text}\n)}}");
+                let meaning = parsed(&query);
+                valid += usize::from(meaning.is_some());
+                let first = keys
+                    .entry(canonicalize(&query))
+                    .or_insert_with(|| meaning.clone());
+                assert_eq!(*first, meaning, "{query:?}");
+                let meaning = meaning.and_then(|_| parsed_up_to_names(&query));
+                let first = renamed_keys
+                    .entry(canonicalize_renamed(&query))
+                    .or_insert_with(|| meaning.clone());
+                assert_eq!(*first, meaning, "{query:?}");
+            }
+        }
+        assert!(valid > 100, "only {valid} valid queries");
     }
 }
