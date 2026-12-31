@@ -88,6 +88,8 @@ fn filter_reordering_allowed() -> bool {
 
 #[path = "numeric_capacity.rs"]
 mod numeric_capacity;
+mod binary_data;
+use binary_data::Binary;
 #[cfg(feature = "sep-0002")]
 mod date_arithmetic;
 #[cfg(feature = "sep-0002")]
