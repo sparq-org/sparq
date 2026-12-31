@@ -497,7 +497,6 @@ impl Parser<'_> {
                 }
                 b'{' | b'[' => open += 1,
                 b'}' | b']' => open = open.checked_sub(1)?,
-                b',' if open == 0 => return None,
                 _ if open == 0 => {
                     // A number or literal; its last byte is consumed below.
                     let more = |b: &u8| !matches!(b, b',' | b'}' | b']' | b' ' | b'\t' | b'\n' | b'\r');
@@ -564,7 +563,6 @@ impl Parser<'_> {
         match self.peek() {
             Some(b'0') => self.pos += 1,
             Some(b'1'..=b'9') => {
-                self.pos += 1;
                 while matches!(self.peek(), Some(b'0'..=b'9')) {
                     self.pos += 1;
                 }
@@ -695,15 +693,10 @@ impl Parser<'_> {
     /// Reads the four hex digits of a `\u` escape. `self.pos` is at `u`; on return it is
     /// positioned just past the fourth hex digit.
     fn read_hex4_after_u(&mut self) -> Result<u32, JsonParseError> {
-        let start = self.pos + 1;
-        let end = start + 4;
-        if end > self.bytes.len() {
-            return Err(self.error("truncated \\u escape"));
-        }
-        let hex = std::str::from_utf8(&self.bytes[start..end])
-            .map_err(|_| self.error("invalid \\u escape"))?;
-        let cp = u32::from_str_radix(hex, 16).map_err(|_| self.error("invalid \\u escape"))?;
-        self.pos = end;
+        let digits = self.bytes.get(self.pos + 1..self.pos + 5);
+        let digits = digits.ok_or_else(|| self.error("truncated \\u escape"))?;
+        let cp = hex4(digits).ok_or_else(|| self.error("invalid \\u escape"))?;
+        self.pos += 5;
         Ok(cp)
     }
 
@@ -768,6 +761,11 @@ impl Parser<'_> {
             }
         }
     }
+}
+
+/// The number that the hex digits of a `\u` escape stand for.
+pub(crate) fn hex4(digits: &[u8]) -> Option<u32> {
+    digits.iter().try_fold(0, |number, &digit| Some(number * 16 + char::from(digit).to_digit(16)?))
 }
 
 /// Up to this many members, a key is looked up by scanning.
@@ -884,6 +882,15 @@ mod tests {
     }
 
     #[test]
+    fn a_nesting_check_knows_the_deepest_level() {
+        for (text, deepest) in [("1", 0), ("[]", 1), ("[[],[],{}]", 2), (r#"{"a":[[1]],"b":[]}"#, 3)] {
+            let mut check = NestingCheck::new(9);
+            check.feed(text.as_bytes()).unwrap();
+            assert_eq!(check.deepest(), deepest, "{text}");
+        }
+    }
+
+    #[test]
     fn check_nesting_ignores_brackets_inside_strings() {
         let deep_text = format!("{{\"p\":\"{}\"}}", "{[".repeat(10_000));
         assert_eq!(check_nesting(deep_text.as_bytes(), 1), Ok(()));
@@ -959,6 +966,59 @@ mod tests {
     }
 
     #[test]
+    fn same_value_ignores_only_the_order_of_members() {
+        let values = [
+            r#"{"a":1,"b":[1,{"c":2,"d":3}]}"#,
+            r#"{"a":1,"b":[1,{"c":2,"d":4}]}"#,
+            r#"{"a":1,"b":[1,{"c":2,"e":3}]}"#,
+            r#"{"a":1,"b":[{"c":2,"d":3},1]}"#,
+            r#"{"a":1,"b":[1]}"#,
+            r#"{"a":1,"b":[]}"#,
+            r#"{"a":1}"#,
+            "{}",
+            "[]",
+            "[1,2]",
+            "[2,1]",
+            "1",
+            r#""1""#,
+        ]
+        .map(|text| Json::parse(text).unwrap());
+        for (i, a) in values.iter().enumerate() {
+            for (j, b) in values.iter().enumerate() {
+                assert_eq!(a.same_value(b), i == j, "{a:?} and {b:?}");
+            }
+        }
+        let reordered = Json::parse(r#"{"b":[1,{"d":3,"c":2}],"a":1}"#).unwrap();
+        assert!(reordered.same_value(&values[0]) && values[0].same_value(&reordered));
+        assert!(!reordered.same_value(&values[1]));
+    }
+
+    #[test]
+    fn sizes_count_what_a_value_holds() {
+        // Four values, a key of two bytes, and scalars of one and three.
+        let value = Json::parse(r#"{"ab":[1,"xyz"]}"#).unwrap();
+        assert_eq!(value.size(), 4 + 2 + 1 + 3);
+        for (text, nesting) in
+            [("1", 0), (r#""[[""#, 0), ("[]", 1), ("{}", 1), (r#"[[],{"a":[1],"b":2},3]"#, 3)]
+        {
+            assert_eq!(Json::parse(text).unwrap().nesting(), nesting, "{text}");
+        }
+        // Many tiny values cost more memory than text, and each of them the same.
+        let zeros = |n: usize| Json::Arr(vec![Json::Raw("0".into()); n]);
+        let held = |n| zeros(n).held();
+        assert_eq!(held(1000) - held(0), 1000 * Json::Raw("0".into()).held());
+        assert!(held(1) - held(0) > std::mem::size_of::<Json>());
+        assert_eq!(zeros(1000).copy_size(), held(1000) / 8);
+        // A member holds its key, a string of the same size as a value's text, besides the value.
+        let key = std::mem::size_of::<String>() + Json::Str("abc".into()).held() - std::mem::size_of::<Json>();
+        let object = Json::Obj(vec![("abc".into(), Json::Raw("0".into())); 1000]);
+        assert_eq!(object.held() - Json::obj().held(), 1000 * (key + Json::Raw("0".into()).held()));
+        let text = Json::Str("x".repeat(1000));
+        assert_eq!(text.copy_size(), text.size());
+        assert_eq!(text.held() - Json::Str(String::new()).held(), 1000);
+    }
+
+    #[test]
     fn default_is_empty_object() {
         assert_eq!(Json::default(), Json::Obj(Vec::new()));
         assert!(Json::default().is_obj());
@@ -998,6 +1058,88 @@ mod tests {
         assert_eq!(o.get("missing"), None);
         // get() on a non-object is None.
         assert_eq!(Json::Str("x".into()).get("k"), None);
+    }
+
+    #[test]
+    fn get_mut_and_items_give_the_values_themselves() {
+        let mut value = Json::parse(r#"{"a":1,"b":[2,3]}"#).unwrap();
+        *value.get_mut("b").unwrap() = Json::Raw("4".into());
+        assert_eq!(value, Json::parse(r#"{"a":1,"b":4}"#).unwrap());
+        assert_eq!(value.get_mut("c"), None);
+        assert_eq!(Json::Arr(vec![value.clone()]).get_mut("a"), None);
+        assert_eq!(value.items(), [value.clone()]);
+        assert_eq!(Json::Arr(vec![value.clone(), Json::null()]).items(), [value, Json::null()]);
+    }
+
+    /// The context and the items of `text`, read one by one.
+    fn read_items(text: &str) -> Result<(Option<Json>, Vec<Json>), &'static str> {
+        let mut array = ArrayItems::new(text).ok_or("another form")?;
+        let mut items = Vec::new();
+        while let Some(item) = array.next().map_err(|_| "not JSON")? {
+            items.push(item);
+        }
+        Ok((array.context, items))
+    }
+
+    #[test]
+    fn array_items_are_those_of_the_whole_document() {
+        for text in [
+            "[]",
+            " [ ] ",
+            "[1]",
+            "\n[ 1 ,\t{\"a\":[2]},\"]\" ]\r\n",
+            r#"{"@context":{"a":"]}"},"@graph":[1,[2]]}"#,
+            r#" { "@context" : "\\\"," , "@graph" : [ ] } "#,
+            r#"{"@context":[{"a":1},null],"@graph":[{"b":"\\"},"\"]"]}"#,
+            r#"{"@context":true ,"@graph":[true ,false]}"#,
+            r#"{"@context":-12.5e3,"@graph":[1]}"#,
+        ] {
+            let whole = Json::parse(text).unwrap();
+            let context = whole.get("@context").cloned();
+            let expected = whole.get("@graph").unwrap_or(&whole).items().to_vec();
+            assert_eq!(read_items(text), Ok((context, expected)), "{text}");
+        }
+        for text in [
+            "",
+            "1",
+            "{}",
+            r#"{"@context":1}"#,
+            r#"{"@graph":[]}"#,
+            r#"{"@graph":[],"@context":1}"#,
+            r#"{"@context":1,"@graph":{}}"#,
+            r#"{"@context":1,"@graph":"["}"#,
+            r#"{"@context":1,"@graph":[],"a":1}"#,
+            r#"{"@context":1,"@graph":[]} 1"#,
+            r#"{"@context":1,"@graph":[]"#,
+            // Not JSON, for the parser of whole documents to report.
+            r#"{"@context":,"@graph":[]}"#,
+            r#"{"@context":1 2,"@graph":[]}"#,
+            r#"{"@context":tru,"@graph":[]}"#,
+            r#"{"@context":[1},"@graph":[]}"#,
+            r#"{"@context"1,"@graph":[]}"#,
+            r#"{"@context":1 "@graph":[]}"#,
+            r#"{"@context":"\"#,
+        ] {
+            assert_eq!(read_items(text), Err("another form"), "{text}");
+        }
+        for text in
+            ["[", "[1", "[1,", "[1,]", "[,1]", "[1 2]", "[1}", "[1]]", "[1]}", "[] 1", r#"{"@context":1,"@graph":[1,]}"#]
+        {
+            assert_eq!(read_items(text), Err("not JSON"), "{text}");
+            assert!(Json::parse(text).is_err(), "{text}");
+        }
+    }
+
+    #[test]
+    fn array_items_may_nest_as_deeply_as_in_the_whole_document() {
+        for (before, after) in [("", ""), (r#"{"@context":null,"@graph":"#, "}")] {
+            for depth in MAX_DEPTH - 3..=MAX_DEPTH + 1 {
+                let text = format!("{before}{}{}{after}", "[".repeat(depth), "]".repeat(depth));
+                let read = read_items(&text);
+                assert_ne!(read, Err("another form"));
+                assert_eq!(read.is_ok(), Json::parse(&text).is_ok(), "{depth} in {before}");
+            }
+        }
     }
 
     #[test]
@@ -1122,6 +1264,11 @@ mod tests {
             Json::parse("\"\\uD83D\\uDE00\"").unwrap(),
             Json::Str("\u{1F600}".into())
         );
+        assert_eq!(Json::parse(r#"" \b\f\r""#).unwrap(), Json::Str(" \u{8}\u{c}\r".into()));
+        // An escape that the text cuts off.
+        for text in [r#""\"#, r#""\u"#, r#""\u00"#, r#""\u00e9"#, r#""\ud83d\u"#] {
+            assert!(Json::parse(text).is_err(), "{text}");
+        }
         // A lone (unpaired) high surrogate is rejected.
         assert!(Json::parse("\"\\uD83D\"").is_err());
     }
@@ -1174,6 +1321,14 @@ mod tests {
         assert!(Json::parse("\"nl\nhere\"").is_err()); // literal newline
         // The escaped forms remain accepted.
         assert_eq!(Json::parse("\"\\t\"").unwrap(), Json::Str("\t".into()));
+    }
+
+    #[test]
+    fn parse_wants_four_hex_digits_in_a_unicode_escape() {
+        assert_eq!(Json::parse(r#""\u00e9""#).unwrap(), Json::Str("é".into()));
+        for text in [r#""\u+0e9""#, r#""\u-0e9""#, r#""\u0e9""#, r#""\ud83d\u+E00""#, r#""\u 0e9""#] {
+            assert!(Json::parse(text).is_err(), "{text}");
+        }
     }
 
     #[test]

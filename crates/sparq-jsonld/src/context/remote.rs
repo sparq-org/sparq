@@ -32,8 +32,8 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 
 impl Kept {
     /// The context that may come from `doc`. Its text is still to be compared.
-    fn candidate(&mut self, url: &str, import: bool, doc: &RemoteDocument) -> Option<Arc<RemoteContext>> {
-        let i = self.0.iter().position(|context| context.source.resembles(url, import, doc))?;
+    fn candidate(&mut self, url: &str, doc: &RemoteDocument) -> Option<Arc<RemoteContext>> {
+        let i = self.0.iter().position(|context| context.source.resembles(url, doc))?;
         self.0[i..].rotate_left(1);
         self.0.last().cloned()
     }
@@ -44,7 +44,7 @@ impl Kept {
         if size > MAX_TEXT {
             return;
         }
-        self.0.retain(|kept| !kept.source.names(&context.source.url, context.source.import));
+        self.0.retain(|kept| kept.source.url != context.source.url);
         let mut total: usize = self.0.iter().map(|kept| kept.source.text.len()).sum();
         while self.0.len() == MAX_KEPT || total + size > MAX_TEXT {
             total -= self.0.remove(0).source.text.len();
@@ -57,7 +57,6 @@ impl Kept {
 #[derive(Debug)]
 pub(crate) struct Source {
     pub(crate) url: String,
-    pub(crate) import: bool,
     pub(crate) document_url: String,
     pub(crate) content_type: Option<String>,
     pub(crate) text: String,
@@ -65,15 +64,11 @@ pub(crate) struct Source {
 
 impl Source {
     /// Whether `doc` may be the same source: all but its text is, and that is as long.
-    fn resembles(&self, url: &str, import: bool, doc: &RemoteDocument) -> bool {
+    fn resembles(&self, url: &str, doc: &RemoteDocument) -> bool {
         self.text.len() == doc.document.len()
-            && self.names(url, import)
+            && self.url == url
             && self.document_url == doc.document_url
             && self.content_type == doc.content_type
-    }
-
-    fn names(&self, url: &str, import: bool) -> bool {
-        self.url == url && self.import == import
     }
 }
 
@@ -107,9 +102,9 @@ struct First {
 
 impl RemoteContext {
     /// The kept context that `doc`, the loader's answer for `url`, was read as before.
-    pub(crate) fn find(url: &str, import: bool, doc: &RemoteDocument) -> Result<Option<Arc<Self>>, JsonLdError> {
+    pub(crate) fn find(url: &str, doc: &RemoteDocument) -> Result<Option<Arc<Self>>, JsonLdError> {
         // Comparing long texts would hold up other threads.
-        let candidate = lock(&KEPT).candidate(url, import, doc);
+        let candidate = lock(&KEPT).candidate(url, doc);
         let Some(candidate) = candidate.filter(|context| context.source.text == doc.document) else {
             return Ok(None);
         };
@@ -200,7 +195,6 @@ mod tests {
         Arc::new(RemoteContext {
             source: Source {
                 url: url.into(),
-                import: false,
                 document_url: url.into(),
                 content_type: None,
                 text: " ".repeat(size),
@@ -225,8 +219,7 @@ mod tests {
             kept.insert(context(&format!("urn:{i}"), 1));
         }
         let first = RemoteDocument::new(" ", "urn:0");
-        assert!(kept.candidate("urn:0", false, &first).is_some());
-        assert!(kept.candidate("urn:0", true, &first).is_none());
+        assert!(kept.candidate("urn:0", &first).is_some());
         kept.insert(context("urn:new", 1));
         assert_eq!(kept.0.len(), MAX_KEPT);
         assert_eq!(urls(&kept)[..2], ["urn:2", "urn:3"]);

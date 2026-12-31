@@ -7,6 +7,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- **sparq-jsonld:** remote contexts and HTML pages are read as the JSON-LD 1.1 specification says. (#2874)
+  - A context in an HTML page comes from the script with the profile
+    `http://www.w3.org/ns/json-ld#context`, if there is one. The first JSON-LD script was used
+    before, also when it held the data of the page.
+  - A context to `@import` can be in an HTML page, and its media type is checked as for others.
+  - A context that is no readable JSON fails with `loading remote context failed`, not with
+    `invalid remote context`. The latter means that `@context` is missing.
+  - White space around the URL of `<base href>` is ignored, and so is a byte order mark at the start of
+    a loaded document.
+  - `expand_context` with `"@propagate": false` no longer hides the document's own `@context` from
+    the nodes in its top-level `@graph` in conversions to RDF that read a text directly.
+  - An escape such as `\u+041` in a JSON string is an error.
+- **sparq-jsonld:** `from_rdf` with `rdfDirection: compound-literal` takes time in proportion to the number of
+  such literals, not to its square. (#2625)
+
 ## [0.2.1] - 2026-12-31
 
 0.2.0 was tagged, but its release build stopped, because the native Solid server did not

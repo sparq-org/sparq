@@ -270,6 +270,35 @@ fn native_types_cover_the_full_xsd_lexical_edge_set() {
     );
 }
 
+#[test]
+fn a_double_becomes_a_number_in_each_form_that_xsd_allows() {
+    let mut opts = FromRdfOptions::default();
+    opts.use_native_types = true;
+    let convert = |lexical: &str| {
+        let double = RdfTerm::typed_literal(lexical, xsd("double"));
+        let doc = render(&[q(RdfTerm::iri("urn:s"), RdfTerm::iri("urn:p"), double)], &opts);
+        let value = doc.strip_prefix(r#"[{"@id":"urn:s","urn:p":[{"@value":"#).unwrap();
+        value.strip_suffix("}]}]").unwrap().to_string()
+    };
+    for (lexical, number) in [
+        ("3", "3"),
+        ("+3.", "3"),
+        ("-.5", "-0.5"),
+        ("03.50", "3.5"),
+        ("3e2", "300"),
+        ("3.5E+1", "35"),
+        ("-25e-1", "-2.5"),
+    ] {
+        assert_eq!(convert(lexical), number, "{lexical}");
+    }
+    for lexical in
+        ["", ".", "+", "-.", "e2", ".e2", "3e", "3e+", "3e2.5", "3 ", " 3", "3f", "0x3", "3,5", "inf", "infinity", "nan"]
+    {
+        let expected = format!(r#""{lexical}","@type":"{}""#, xsd("double"));
+        assert_eq!(convert(lexical), expected);
+    }
+}
+
 // ── @json literals ──────────────────────────────────────────────────────────────
 
 #[test]
@@ -359,6 +388,22 @@ fn i18n_datatype_decodes_language_and_direction() {
             RdfTerm::iri("http://e/c"),
             RdfTerm::typed_literal("x", "https://www.w3.org/ns/i18n#en"),
         ),
+        // Nor with a direction or a language that a value object can't have.
+        q(
+            s.clone(),
+            RdfTerm::iri("http://e/d"),
+            RdfTerm::typed_literal("x", "https://www.w3.org/ns/i18n#en_up"),
+        ),
+        q(
+            s.clone(),
+            RdfTerm::iri("http://e/e"),
+            RdfTerm::typed_literal("x", "https://www.w3.org/ns/i18n#1a_rtl"),
+        ),
+        q(
+            s.clone(),
+            RdfTerm::iri("http://e/f"),
+            RdfTerm::typed_literal("x", "https://www.w3.org/ns/i18n#en-123456789_rtl"),
+        ),
     ];
     assert_eq!(
         render(&quads, &opts),
@@ -366,7 +411,10 @@ fn i18n_datatype_decodes_language_and_direction() {
             r#"[{"@id":"http://e/s","#,
             r#""http://e/a":[{"@value":"en-US","@language":"en-us","@direction":"rtl"}],"#,
             r#""http://e/b":[{"@value":"no language","@direction":"rtl"}],"#,
-            r#""http://e/c":[{"@value":"x","@type":"https://www.w3.org/ns/i18n#en"}]}]"#,
+            r#""http://e/c":[{"@value":"x","@type":"https://www.w3.org/ns/i18n#en"}],"#,
+            r#""http://e/d":[{"@value":"x","@type":"https://www.w3.org/ns/i18n#en_up"}],"#,
+            r#""http://e/e":[{"@value":"x","@type":"https://www.w3.org/ns/i18n#1a_rtl"}],"#,
+            r#""http://e/f":[{"@value":"x","@type":"https://www.w3.org/ns/i18n#en-123456789_rtl"}]}]"#,
         )
     );
 }
@@ -618,6 +666,98 @@ fn cross_graph_shared_cell_stays_plain() {
 }
 
 #[test]
+fn a_blank_node_with_another_use_is_no_cell_and_no_compound_literal() {
+    let (s, p, g) = (RdfTerm::iri("http://e/s"), RdfTerm::iri("http://e/p"), RdfTerm::iri("http://e/G"));
+    let mut opts = FromRdfOptions::default();
+    opts.rdf_direction = RdfDirection::CompoundLiteral;
+    let mut list = vec![q(s.clone(), p.clone(), RdfTerm::blank("n"))];
+    list.extend(cell("n", RdfTerm::literal("a"), rdf("nil")));
+    let literal = [
+        q(s.clone(), p.clone(), RdfTerm::blank("n")),
+        q(RdfTerm::blank("n"), rdf("value"), RdfTerm::literal("a")),
+        q(RdfTerm::blank("n"), rdf("direction"), RdfTerm::literal("rtl")),
+    ];
+    for quads in [&list[..], &literal[..]] {
+        assert!(!render(quads, &opts).contains(r#""_:n""#), "collapses without another use");
+        for other in [
+            qg(s.clone(), p.clone(), RdfTerm::literal("b"), RdfTerm::blank("n")),
+            q(RdfTerm::iri("http://e/t"), rdf("type"), RdfTerm::blank("n")),
+            qg(RdfTerm::blank("n"), p.clone(), RdfTerm::literal("b"), g.clone()),
+        ] {
+            // The order of the quads makes no difference.
+            for i in 0..=quads.len() {
+                let mut quads = quads.to_vec();
+                quads.insert(i, other.clone());
+                let out = render(&quads, &opts);
+                assert!(out.contains(r#""http://e/p":[{"@id":"_:n"}]"#), "{other:?} at {i}: {out}");
+                assert!(out.contains(r#""@value":"a""#), "{other:?} at {i}: {out}");
+            }
+        }
+    }
+}
+
+#[test]
+fn a_cell_or_compound_literal_with_more_in_it_stays_a_node() {
+    let link = q(RdfTerm::iri("http://e/s"), RdfTerm::iri("http://e/p"), RdfTerm::blank("n"));
+    let mut opts = FromRdfOptions::default();
+    opts.rdf_direction = RdfDirection::CompoundLiteral;
+    let about = |property: RdfTerm, value: RdfTerm| q(RdfTerm::blank("n"), property, value);
+    let extra = about(RdfTerm::iri("http://e/p"), RdfTerm::literal("b"));
+    let typed = about(rdf("type"), RdfTerm::iri("http://e/T"));
+    let list = |others: &[&RdfQuad]| {
+        let mut quads = cell("n", RdfTerm::literal("a"), rdf("nil"));
+        quads.push(link.clone());
+        quads.extend(others.iter().map(|&other| other.clone()));
+        quads
+    };
+    let literal = |value: RdfTerm, others: &[&RdfQuad]| {
+        let direction = about(rdf("direction"), RdfTerm::literal("rtl"));
+        let mut quads = vec![link.clone(), about(rdf("value"), value), direction];
+        quads.extend(others.iter().map(|&other| other.clone()));
+        quads
+    };
+    let is_list = about(rdf("type"), rdf("List"));
+    for quads in [list(&[]), list(&[&is_list]), literal(RdfTerm::literal("a"), &[])] {
+        assert!(!render(&quads, &opts).contains("_:n"), "{quads:?}");
+    }
+    for quads in [
+        list(&[&extra]),
+        list(&[&typed]),
+        list(&[&typed, &is_list]),
+        literal(RdfTerm::literal("a"), &[&extra]),
+        literal(RdfTerm::literal("a"), &[&typed]),
+        literal(RdfTerm::lang_literal("a", "en"), &[]),
+        literal(RdfTerm::typed_literal("1", xsd("integer")), &[]),
+    ] {
+        let out = render(&quads, &opts);
+        assert!(out.contains(r#""http://e/p":[{"@id":"_:n"}]"#), "{out}");
+    }
+}
+
+#[test]
+fn a_property_keeps_its_lists_among_other_values() {
+    let (s, p) = (RdfTerm::iri("http://e/s"), RdfTerm::iri("http://e/p"));
+    let mut quads = Vec::new();
+    for (i, object) in
+        [RdfTerm::literal("x"), RdfTerm::blank("l"), RdfTerm::literal("y"), RdfTerm::blank("m"), rdf("nil")]
+            .into_iter()
+            .enumerate()
+    {
+        if let RdfTerm::BlankNode(label) = &object {
+            quads.extend(cell(label, RdfTerm::literal(i.to_string()), rdf("nil")));
+        }
+        quads.push(q(s.clone(), p.clone(), object));
+    }
+    assert_eq!(
+        render_default(&quads),
+        concat!(
+            r#"[{"@id":"http://e/s","http://e/p":[{"@value":"x"},{"@list":[{"@value":"1"}]},"#,
+            r#"{"@value":"y"},{"@list":[{"@value":"3"}]},{"@list":[]}]}]"#
+        )
+    );
+}
+
+#[test]
 fn same_graph_duplicate_reference_still_collapses() {
     // fromRdf/0022: the duplicate quad is deduplicated (a dataset is a SET), so the
     // cell is still referenced exactly once and the list collapses.
@@ -764,7 +904,9 @@ fn deeply_nested_lists_stay_shallow() {
             _ => 0,
         }
     }
-    assert!(depth(&doc) < 100, "depth {}", depth(&doc));
+    // 16 lists in one another, each an object and an array. Around them stand the document,
+    // a node and the values of its property, and inside them the value "x".
+    assert_eq!(depth(&doc), 16 * 2 + 4);
     // Every cell is either collapsed into a list or emitted as a node: count rdf:first.
     let out = render_default(&quads);
     let firsts = out.matches(&format!("{RDF_NS}first")).count();

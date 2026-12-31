@@ -264,10 +264,10 @@ struct MeteredLoader<'a> {
     contexts: RefCell<KeptContexts>,
 }
 
-/// The contexts loaded so far, by URL and whether one was imported.
+/// The contexts loaded so far, by URL.
 #[derive(Default)]
 struct KeptContexts {
-    entries: BTreeMap<(String, bool), LoadedContext>,
+    entries: BTreeMap<String, LoadedContext>,
     bytes: usize,
 }
 
@@ -308,12 +308,11 @@ impl DocumentLoader for MeteredLoader<'_> {
         Ok(response)
     }
 
-    fn load_context(&self, url: &str, import: bool) -> Result<LoadedContext, JsonLdError> {
-        let key = (url.to_string(), import);
-        if let Some(loaded) = self.contexts.borrow().entries.get(&key) {
+    fn load_context(&self, url: &str) -> Result<LoadedContext, JsonLdError> {
+        if let Some(loaded) = self.contexts.borrow().entries.get(url) {
             return Ok(loaded.clone());
         }
-        let loaded = crate::context::process::load_context(self, url, import)?;
+        let loaded = crate::context::process::load_context(self, url)?;
         let bytes = loaded.0.held;
         if bytes <= MAX_CONTEXTS {
             let mut kept = self.contexts.borrow_mut();
@@ -321,7 +320,7 @@ impl DocumentLoader for MeteredLoader<'_> {
                 *kept = Default::default();
             }
             kept.bytes += bytes;
-            kept.entries.insert(key, loaded.clone());
+            kept.entries.insert(url.to_string(), loaded.clone());
         }
         Ok(loaded)
     }

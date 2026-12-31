@@ -75,9 +75,50 @@ fn documents_share_a_context_as_long_as_its_text_stays() {
     assert_eq!(changed.base_iri(), None);
 
     web.change(url, |doc| doc.content_type = Some("text/plain".into()));
-    assert_eq!(process(&web, url, None).unwrap_err().code(), E::InvalidRemoteContext);
+    assert_eq!(process(&web, url, None).unwrap_err().code(), E::LoadingRemoteContextFailed);
     // The loader decides, for each document.
     assert_eq!(process(&Web::default(), url, None).unwrap_err().code(), E::LoadingRemoteContextFailed);
+}
+
+/// A context by its URL, and one that imports it.
+fn references(url: &str) -> [Json; 2] {
+    [Json::Str(url.into()), Json::parse(&format!(r#"{{"@import":"{url}"}}"#)).unwrap()]
+}
+
+#[test]
+fn a_document_that_cannot_be_read_is_no_loaded_context() {
+    let (web, url) = (Web::default(), "http://unreadable.example/context");
+    for (text, media, expected) in [
+        (r#"{"@context":{"p":"http://ex/p"}"#, None, E::LoadingRemoteContextFailed),
+        (r#"{"@context":{"p":"http://ex/p"}}"#, Some("text/plain"), E::LoadingRemoteContextFailed),
+        (r#"{"p":"http://ex/p"}"#, None, E::InvalidRemoteContext),
+        (r#"[{"@context":{"p":"http://ex/p"}}]"#, None, E::InvalidRemoteContext),
+    ] {
+        web.put(url, text);
+        web.change(url, |doc| doc.content_type = media.map(Into::into));
+        for context in references(url) {
+            let error = ActiveContext::new(None)
+                .process(&context, None, &web, &JsonLdOptions::default())
+                .unwrap_err();
+            assert_eq!(error.code(), expected, "{text} as {media:?}");
+        }
+    }
+}
+
+#[test]
+fn a_byte_order_mark_is_skipped_in_what_a_loader_returns() {
+    let (web, url) = (Web::default(), "http://marked.example/context");
+    web.put(url, "\u{feff}{\"@context\":{\"p\":\"http://ex/p\"}}");
+    for context in references(url) {
+        let context = ActiveContext::new(None)
+            .process(&context, None, &web, &JsonLdOptions::default())
+            .unwrap();
+        assert_eq!(definition(&context).iri(), Some("http://ex/p"));
+    }
+    let document = "http://marked.example/document";
+    web.put(document, "\u{feff}{\"http://ex/p\":1}");
+    let expanded = expand(&Json::Str(document.into()), &JsonLdOptions::default(), &web).unwrap();
+    assert_eq!(text(&expanded), r#"[{"http://ex/p":[{"@value":1}]}]"#);
 }
 
 #[test]

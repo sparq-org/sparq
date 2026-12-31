@@ -196,6 +196,18 @@ mod tests {
         assert_eq!(e.code(), JsonLdErrorCode::InvalidTypedValue);
     }
 
+    #[test]
+    fn the_first_error_is_the_one_reported() {
+        let error = |datatypes: [&str; 2]| {
+            let values = datatypes.map(|iri| format!(r#"{{"@value":"x","@type":"{iri}"}}"#));
+            parse(&format!(r#"{{"urn:p":[{}]}}"#, values.join(","))).unwrap_err()
+        };
+        let [opening, closing] = ["https://ex/a[b", "https://ex/a]b"];
+        assert_eq!(error([opening, closing]), error([opening, opening]));
+        assert_eq!(error([closing, opening]), error([closing, closing]));
+        assert_ne!(error([closing, opening]), error([opening, closing]));
+    }
+
     /// Each of the statements repeats one long IRI that the document holds once.
     #[test]
     fn text_far_beyond_the_size_of_the_document_is_refused() {

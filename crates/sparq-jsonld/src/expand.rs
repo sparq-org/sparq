@@ -140,6 +140,10 @@ pub(crate) fn expand_items(
     };
     let _object = context.map(|_| crate::context::budget::nest()).transpose()?;
     if let Some(local) = context {
+        // The object is a node, so a context that does not propagate ends at it, as in `expand_map`.
+        if let Some(previous) = active_context.previous_context.take() {
+            active_context = Arc::unwrap_or_clone(previous);
+        }
         let (local, mode) = (Local::Embedded(local), Mode::new(false, true));
         active_context = ctx.memo.apply(&active_context, local, base.as_ref(), mode, loader, options)?;
     }

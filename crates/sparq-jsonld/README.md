@@ -70,8 +70,8 @@ that expand. `RemoteDocument` supplies raw text, final document URL, content typ
 context URL and optional profile. The loader handles redirects, status errors,
 alternate selection and multiple context links. The processor applies context
 links for JSON media types other than `application/ld+json`; it ignores them for
-JSON-LD and HTML/XHTML. Unsupported types and invalid JSON raise
-`loading document failed`. Missing content type preserves the JSON-LD default.
+JSON-LD and HTML/XHTML. Unsupported types and invalid JSON raise `loading document failed`,
+or `loading remote context failed` in a context. A missing content type means JSON-LD.
 
 ### Context reuse
 
@@ -91,11 +91,11 @@ The `html` Cargo feature is **off by default**. It uses html5ever's tokenizer an
 HTML document order and script-data rules, and quick-xml for XHTML. The default JSON and lean wasm
 builds do not link these dependencies.
 
-Loaded `text/html` and `application/xhtml+xml` documents select the first JSON-LD
-script by default. `extract_all_scripts` defaults to false; true merges all scripts
-and flattens their outer arrays. A percent-decoded URL fragment selects a matching
-script id regardless of that option. The first base element supplies the extracted
-content's base, resolved against the final document URL or explicit base fallback.
+Loaded `text/html` and `application/xhtml+xml` documents select the first JSON-LD script by default,
+contexts the first with the profile `http://www.w3.org/ns/json-ld#context` if there is one.
+`extract_all_scripts` merges all scripts of a document and flattens their outer arrays. A percent-decoded
+URL fragment selects a matching script id regardless of that. The first base element supplies the
+extracted content's base, resolved against the final document URL or explicit base fallback.
 
 Missing targets or scripts raise `loading document failed`; extracting all scripts
 from a document with none returns an empty array. Invalid script JSON raises
