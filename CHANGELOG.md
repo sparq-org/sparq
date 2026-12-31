@@ -311,6 +311,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   update make count too, and against its row and byte limits. Functions over long strings stop at the
   query's deadline; only one single search inside one string still runs to its end.
 
+- **sparq-lws-core (LWS):** every `Accept` line of a request counts, not only the first. JSON-LD
+  with the LWS profile is served unless the client gives another format more weight. An event
+  stream opens however the client writes `text/event-stream`.
 - **sparq-lws-core:** a query on the Solid surface holds back writes for at most half a second
   by default, as in the LWS mode, and is then answered with `503` and `Retry-After`.
   `SOLID_SERVER_LWS_SPARQL_BARRIER_MS` changes the limit.

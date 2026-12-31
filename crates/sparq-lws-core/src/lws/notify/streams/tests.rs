@@ -2448,3 +2448,22 @@ async fn stream_subscription_expiry_defaults_and_overrides() {
     let webhook = h.subscribe(WEBHOOK, OWNER, &[&root]).await;
     assert!(webhook.get("expires").is_none());
 }
+
+#[tokio::test]
+async fn an_event_stream_is_named_in_any_accept_line() {
+    let h = Harness::new().await;
+    let doc = h.subscribe(SSE, OWNER, &[&h.create("r").await]).await;
+    let source = doc["source"].as_str().unwrap();
+    for (accept, status) in [
+        (&["text/event-stream"][..], StatusCode::OK),
+        (&["text/html", "Text/Event-Stream ;q=0.5"], StatusCode::OK),
+        (&["text/html, text/event-stream"], StatusCode::OK),
+        (&["text/event-stream;q=0"], StatusCode::NOT_ACCEPTABLE),
+        (&["text/html", "*/*"], StatusCode::NOT_ACCEPTABLE),
+        (&[], StatusCode::NOT_ACCEPTABLE),
+    ] {
+        let headers: Vec<_> = accept.iter().map(|line| ("accept", *line)).collect();
+        let response = h.call(Method::GET, source, None, &headers, "").await;
+        assert_eq!(response.status(), status, "{accept:?}");
+    }
+}

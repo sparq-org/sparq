@@ -347,15 +347,18 @@ pub(in crate::lws) async fn connect<S: Store + 'static>(
         Some(false) => return problem(StatusCode::NOT_FOUND, None),
         None => return retry(),
     }
+    let accepts_events = |line: &header::HeaderValue| {
+        line.to_str().is_ok_and(|line| {
+            crate::accept::media_ranges(line)
+                .any(|range| range.essence == "text/event-stream" && range.q > 0.0)
+        })
+    };
     if kind == SubscriptionKind::Sse
         && !req
             .headers()
-            .get(header::ACCEPT)
-            .and_then(|h| h.to_str().ok())
-            .is_some_and(|h| {
-                h.split(',')
-                    .any(|v| v.trim().split(';').next() == Some("text/event-stream"))
-            })
+            .get_all(header::ACCEPT)
+            .iter()
+            .any(accepts_events)
     {
         return problem(
             StatusCode::NOT_ACCEPTABLE,

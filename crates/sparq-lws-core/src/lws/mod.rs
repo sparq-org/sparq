@@ -1264,6 +1264,14 @@ impl LwsRequest {
             .join(", ")
     }
 
+    /// The `Accept` header, every line of it (a list may be sent on several lines, RFC 9110
+    /// §5.3), or `None` without one.
+    pub(crate) fn accept(&self) -> Option<String> {
+        self.headers
+            .contains_key(header::ACCEPT)
+            .then(|| self.header_all(header::ACCEPT))
+    }
+
     pub fn query_param(&self, name: &str) -> Option<String> {
         let q = self.query.as_deref()?;
         url::form_urlencoded::parse(q.as_bytes())
@@ -2897,7 +2905,7 @@ pub fn service_listing(
     version: &str,
 ) -> Response {
     // Negotiated as a stored container's listing is.
-    let Some(media_type) = resources::negotiate_container(req.header(header::ACCEPT)) else {
+    let Some(media_type) = resources::negotiate_container(req.accept().as_deref()) else {
         return problem(StatusCode::NOT_ACCEPTABLE, None);
     };
     let size = cfg.page_size.max(1);
@@ -5335,6 +5343,8 @@ mod tests {
             get("", &[("accept", "text/turtle")]).status(),
             StatusCode::NOT_ACCEPTABLE
         );
+        let lines = get("", &[("accept", "text/turtle"), ("accept", JSON)]);
+        assert_eq!(lines.headers()[header::CONTENT_TYPE], JSON);
         // Review finding: a request for ld+json with the LWS profile, refusing lws+json, got
         // lws+json. It gets what it asked for, as from a stored container.
         let ld = get(

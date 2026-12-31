@@ -555,7 +555,7 @@ async fn handle_within<S: Store + 'static>(
     // lws+json or ld+json, negotiated by quality and specificity (lws+json on a tie, or without
     // Accept); a range with q=0 refuses its type. The response varies on Accept (section 7.2).
     let Some(media_type) =
-        super::resources::negotiate(req.header(header::ACCEPT), &[LWS_JSON, LD_JSON])
+        super::resources::negotiate(req.accept().as_deref(), &[LWS_JSON, LD_JSON])
     else {
         return problem(StatusCode::NOT_ACCEPTABLE, None);
     };
@@ -1759,6 +1759,12 @@ mod tests {
             ld
         );
         assert_eq!(served(Some("text/turtle")).await, None);
+        // On two lines, the second counts as well.
+        let lines = [("accept", "text/turtle"), ("accept", LD_JSON)];
+        let get = test_store::request(Method::GET, TYPE_INDEX_PATH, &lines, "");
+        let r = handle(&state, &get, &Agent::anonymous()).await;
+        assert_eq!(r.status(), StatusCode::OK);
+        assert_eq!(r.headers()[header::CONTENT_TYPE], LD_JSON);
         assert_eq!(served(Some("application/lws+json;q=0")).await, None);
         assert_eq!(served(Some("*/*;q=0")).await, None);
     }
