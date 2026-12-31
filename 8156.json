@@ -1,0 +1,14 @@
+{
+ "pr": 8156,
+ "sha": "ff8ecc0348ae23ae042d9589d8f19bfa63a2abae",
+ "title": "fix(spargebra): group solutions in every query form, not inside patterns",
+ "message": "",
+ "thread": "cmsg_01SxfworQBfyevnJT75QXMSGC1w4MnhD8pu33AoSaq7Mke",
+ "joined": "2026-12-31T00:36:40.529705+00:00",
+ "hold_from": "2026-12-31T00:36:40.529705+00:00",
+ "reruns": 0,
+ "built_with": "",
+ "fixes_main": "",
+ "note": "",
+ "side_check_ok": ""
+}
