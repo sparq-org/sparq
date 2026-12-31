@@ -1,0 +1,14 @@
+{
+ "pr": 8273,
+ "sha": "d0ae0205b5956df6ba6ff5f452b1c3e27ad05012",
+ "title": "fix(client): save results as standard CSV and TSV, and repair the editor's prefix hints",
+ "message": "",
+ "thread": "cmsg_01SxfworQBfyevnJT75QXMSGX6rERL2sndo3byws5Axapj",
+ "joined": "2026-12-31T02:53:37.407677+00:00",
+ "hold_from": "2026-12-31T02:53:37.407677+00:00",
+ "reruns": 0,
+ "built_with": "",
+ "fixes_main": "",
+ "note": "",
+ "side_check_ok": ""
+}
