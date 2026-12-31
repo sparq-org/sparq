@@ -1,15 +1,14 @@
 {
  "pr": 8154,
- "sha": "def93f557ab3b6443d72a88bd649dc78fb7d8c3a",
+ "sha": "a86a608b37873f328c516b3e83fe1d24bfcc2ebd",
  "title": "feat(engine): LOAD over HTTP from allowed hosts, off by default",
  "message": "",
  "thread": "cmsg_01SxfworQBfyevnJT75QXMSGYKgvZMFGGRm4EsQyYrRpTu",
  "joined": "2026-12-31T00:35:43.709774+00:00",
- "hold_from": "2026-12-31T02:21:06.222890+00:00",
+ "hold_from": "2026-12-31T05:55:22.776370+00:00",
  "reruns": 0,
  "built_with": "",
  "fixes_main": "",
- "note": "waits for #7960, which is before it: both change crates/sparq-server/",
- "side_check_ok": "",
- "state": "waiting"
+ "note": "",
+ "side_check_ok": ""
 }
