@@ -1,4 +1,6 @@
-//! Checked numeric consumers for an explicitly bounded evaluation.
+//! Checked numeric consumers for an explicitly bounded evaluation, and the integers of
+//! [canonical answers](crate::QueryBudget::canonical_answers), which end at `i64`
+//! ([`Num::narrow`]).
 
 use super::{budget, xsd, ArithOp, Dec, Literal, Num};
 
@@ -17,7 +19,10 @@ pub(super) fn operand(literal: &Literal) -> Option<Num> {
     {
         return miss();
     }
-    result
+    match result {
+        Some(n @ Num::Big(_)) if budget::canonical_answers() => Some(n.narrow()),
+        _ => result,
+    }
 }
 
 pub(super) fn binop(left: Num, right: Num, op: ArithOp) -> Option<Num> {
@@ -25,17 +30,23 @@ pub(super) fn binop(left: Num, right: Num, op: ArithOp) -> Option<Num> {
     if budget::strict_numeric()
         && left.rank() < 2
         && right.rank() < 2
-        && matches!(result, Some(Num::Float(_) | Num::Double(_)))
+        && matches!(result, Some(Num::Big(_) | Num::Float(_) | Num::Double(_)))
     {
         return miss();
+    }
+    if matches!(result, Some(Num::Big(_))) && budget::canonical_answers() {
+        return left.narrow_binop(right, op);
     }
     result
 }
 
-pub(super) fn unary(value: Num, operation: impl FnOnce(Num) -> Num) -> Option<Num> {
+pub(super) fn unary(value: Num, operation: impl Fn(Num) -> Num) -> Option<Num> {
     let result = operation(value);
-    if budget::strict_numeric() && value.rank() < 2 && result.rank() >= 2 {
+    if budget::strict_numeric() && value.rank() < 2 && (result.rank() >= 2 || matches!(result, Num::Big(_))) {
         return miss();
+    }
+    if matches!(result, Num::Big(_)) && budget::canonical_answers() {
+        return Some(operation(Num::Double(value.f64())));
     }
     Some(result)
 }
@@ -56,6 +67,21 @@ pub(super) fn decimal_cast(lexical: &str) -> Option<Dec> {
     let result = valid.then(|| Dec::parse_lexical(lexical)).flatten();
     if budget::strict_numeric() && valid && result.is_none() {
         return miss();
+    }
+    result
+}
+
+/// The `xsd:integer` that a cast gives, where `None` is one that `i128` can't hold. Canonical
+/// answers have none beyond `i64`.
+pub(super) fn integer(value: Option<i128>) -> Option<Num> {
+    let result = value.map(Num::integer);
+    if !matches!(result, Some(Num::Int(_))) {
+        if budget::strict_numeric() {
+            return miss();
+        }
+        if budget::canonical_answers() {
+            return None;
+        }
     }
     result
 }

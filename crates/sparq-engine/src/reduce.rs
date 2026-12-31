@@ -42,9 +42,8 @@ pub(crate) fn reduce_sum(ids: &[Id]) -> Option<i128> {
 /// Narrow an exact i128 SUM result to `i64`, returning `None` on overflow.
 ///
 /// `columnar_aggregate` calls this instead of `sum_i128 as i64` (which silently
-/// wraps in release builds). On `None` the caller declines to the scalar path, which
-/// promotes through `Num::Double` — the same value and datatype the scalar
-/// `sum_values` / `Num::Int::checked_add` fall-through produces.
+/// wraps in release builds). On `None` the caller declines to the scalar path, whose
+/// `sum_values` adds larger integers too.
 ///
 /// Extracted as a separate `pub(crate)` function so the overflow-decline invariant
 /// is unit-testable without constructing a group large enough to overflow i64 at the

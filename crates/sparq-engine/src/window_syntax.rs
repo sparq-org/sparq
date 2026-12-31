@@ -1715,7 +1715,7 @@ mod tests {
         assert_eq!(eng(&query_over(&g(), &mk("COUNT")).unwrap()), 3); // 3 eng rows
         assert_eq!(eng(&query_over(&g(), &mk("MIN")).unwrap()), 20); // min eng sales
         assert_eq!(eng(&query_over(&g(), &mk("MAX")).unwrap()), 30); // max eng sales
-        // AVG eng = (30+30+20)/3 = 26.666… → a non-integer double.
+        // AVG eng = (30+30+20)/3 = 26.666…, a decimal.
         let avg = query_over(&g(), &mk("AVG")).unwrap();
         let v: f64 = avg
             .rows

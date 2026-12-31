@@ -1,4 +1,16 @@
 use super::*;
+use crate::QueryBudget;
+
+/// `None` if canonical answers are left out of the build.
+fn budget_for(canonical: bool) -> Option<QueryBudget> {
+    if !canonical {
+        return Some(QueryBudget::unlimited());
+    }
+    #[cfg(feature = "canonical-answers")]
+    return Some(QueryBudget { canonical_answers: true, ..QueryBudget::unlimited() });
+    #[cfg(not(feature = "canonical-answers"))]
+    None
+}
 
 fn decimal_term(lexical: &str) -> Term {
     Term::Literal(Literal::new_typed_literal(lexical, xsd::DECIMAL))
@@ -59,23 +71,27 @@ fn decimal_underflow_filter_agrees_with_bind() {
 
 #[test]
 fn signed_minimum_negation_matches_bound_comparisons() {
-    for (min, max) in [
-        (i128::from(i64::MIN), i128::from(i64::MAX)),
-        (i128::MIN, i128::MAX),
+    for (min, max, canonical, rounded) in [
+        (i128::from(i64::MIN), i128::from(i64::MAX), false, false),
+        (i128::from(i64::MIN), i128::from(i64::MAX), true, true),
+        (i128::MIN, i128::MAX, false, true),
+        (i128::MIN, i128::MAX, true, true),
     ] {
+        let Some(budget) = budget_for(canonical) else { continue };
         let graph = Graph::load_str(&format!("<urn:s> <urn:v> {min} ."), "turtle").unwrap();
         for threshold in [
             max.to_string(),
             format!(r#""{max}"^^<http://www.w3.org/2001/XMLSchema#decimal>"#),
         ] {
-            // Negating either minimum promotes to double, where the maximum
-            // rounds to the same value. Adding zero also exercises eval_dec.
-            for (op, expected) in [("=", 1), (">", 0)] {
+            // Negating the minimum of i128 promotes to double, where the maximum
+            // rounds to the same value. In canonical answers this holds for i64
+            // too. Adding zero also exercises eval_dec.
+            for (op, expected) in [("=", usize::from(rounded)), (">", usize::from(!rounded))] {
                 let run = |lhs: &str| {
                     let q = format!(
                         "SELECT ?n WHERE {{ ?s <urn:v> ?v BIND(-?v AS ?n) FILTER({lhs} {op} {threshold}) }}"
                     );
-                    crate::query(&graph, &q).unwrap().rows
+                    crate::query_with_budget(&graph, &q, &budget).unwrap().rows
                 };
                 let bound = run("?n");
                 assert_eq!(bound.len(), expected, "{min}, ?n {op} {threshold}");
@@ -92,14 +108,19 @@ fn interpreted_negation_respects_the_operand_tier() {
     let graph = Graph::load_str("", "turtle").unwrap();
     let local = LocalVocab::default();
     let bindings = Bindings::unsorted(Vec::new(), Vec::new());
-    for (min, datatype, equal) in [
-        (i128::MIN, xsd::INTEGER, true),
-        (i128::from(i64::MIN), xsd::INTEGER, true),
+    for (min, datatype, canonical, equal) in [
+        (i128::MIN, xsd::INTEGER, false, true),
+        (i128::MIN, xsd::INTEGER, true, true),
+        // Beyond i64 the negation is exact, except in canonical answers.
+        (i128::from(i64::MIN), xsd::INTEGER, false, false),
+        (i128::from(i64::MIN), xsd::INTEGER, true, true),
         // The same digits as an xsd:decimal fit after negation.
-        (i128::from(i64::MIN), xsd::DECIMAL, false),
+        (i128::from(i64::MIN), xsd::DECIMAL, true, false),
         // A nearby integer shares the minimum's image but negates exactly.
-        (i128::MIN + 2, xsd::INTEGER, false),
+        (i128::MIN + 2, xsd::INTEGER, false, false),
+        (i128::MIN + 2, xsd::INTEGER, true, false),
     ] {
+        let Some(budget) = budget_for(canonical) else { continue };
         let literal =
             |n: i128, dt| Expression::Literal(Literal::new_typed_literal(n.to_string(), dt));
         let neg = Box::new(Expression::UnaryMinus(Box::new(literal(min, datatype))));
@@ -110,7 +131,7 @@ fn interpreted_negation_respects_the_operand_tier() {
             (Expression::Greater(neg, rhs.clone()), !equal),
             (Expression::Equal(Box::new(sum), rhs), equal),
         ] {
-            let value = eval_expr(&graph, &local, &bindings, &[], &expr).unwrap();
+            let value = budget::with_budget(&budget, || eval_expr(&graph, &local, &bindings, &[], &expr).unwrap());
             assert!(
                 matches!(value, Value::Bool(b) if b == expected),
                 "{expr:?}: {value:?}"
