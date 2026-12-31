@@ -1,15 +1,14 @@
 {
  "pr": 8135,
- "sha": "3d69ff755e17fffa3507a168d50a28687f5f21f6",
+ "sha": "bfa26df28fd8773595b1adc3af77861533892e95",
  "title": "fix(engine): cast doubles to strings as XPath defines it",
  "message": "",
  "thread": "cmsg_01SxfworQBfyevnJT75QXMSGUgFCYPSuFPKjt5TC4qePxg",
  "joined": "2026-12-31T00:11:27.225481+00:00",
- "hold_from": "2026-12-31T14:06:20.424447+00:00",
+ "hold_from": "2026-12-31T22:29:04.704312+00:00",
  "reruns": 0,
  "built_with": "",
  "fixes_main": "",
- "note": "conflicts with main, resolve it and get the new head reviewed",
- "side_check_ok": "",
- "state": "stuck"
+ "note": "",
+ "side_check_ok": ""
 }
