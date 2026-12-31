@@ -1,5 +1,5 @@
-use sparq_codec::{open, split_extension, Codec, Reader, Writer};
-use std::io::{Cursor, ErrorKind, Read, Write};
+use sparq_codec::{from_open_file, open, split_extension, Codec, Reader, Writer};
+use std::io::{Cursor, ErrorKind, Read, Seek, SeekFrom, Write};
 
 const TEXT: &[u8] = b"<http://ex/s> <http://ex/p> <http://ex/o> .\n";
 const CODECS: [Codec; 3] = [Codec::Gzip, Codec::Bzip2, Codec::Zstd];
@@ -203,6 +203,26 @@ fn only_open_accepts_zstd_windows_above_the_default_limit() {
         .unwrap()
         .read_to_end(&mut out)
         .is_err());
+}
+
+#[test]
+fn an_open_file_is_read_from_its_position() {
+    let mut encoder = zstd::stream::write::Encoder::new(Vec::new(), 3).unwrap();
+    encoder.window_log(28).unwrap();
+    encoder.write_all(TEXT).unwrap();
+    let packed = encoder.finish().unwrap();
+    let path = std::env::temp_dir().join(format!("sparq-codec-open-{}", std::process::id()));
+    for (content, codec) in [(TEXT, None), (&packed, Some(Codec::Zstd))] {
+        std::fs::write(&path, [b"prefix", content].concat()).unwrap();
+        let mut file = std::fs::File::open(&path).unwrap();
+        file.seek(SeekFrom::Start(6)).unwrap();
+        let mut reader = from_open_file(file).unwrap();
+        assert_eq!(reader.codec(), codec);
+        let mut text = Vec::new();
+        reader.read_to_end(&mut text).unwrap();
+        assert_eq!(text, TEXT);
+    }
+    std::fs::remove_file(&path).unwrap();
 }
 
 #[test]
