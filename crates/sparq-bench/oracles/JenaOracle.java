@@ -69,8 +69,10 @@ public class JenaOracle {
         // Dataset state (including the named graph catalogue) belongs to one case.
         Dataset data = DatasetFactory.create();
         try {
-            RDFParser.fromString(request.get("data").getAsString(), Lang.TURTLE)
-                .parse(data.getDefaultModel());
+            var named = request.get("named");
+            var model = named == null || named.isJsonNull()
+                ? data.getDefaultModel() : data.getNamedModel(named.getAsString());
+            RDFParser.fromString(request.get("data").getAsString(), Lang.TURTLE).parse(model);
             try (var exec = QueryExecution.create(query, data)) {
                 if (query.isSelectType()) {
                     reply.add("solutions", solutions(exec.execSelect()));

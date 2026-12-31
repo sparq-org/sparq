@@ -9,6 +9,7 @@
 mod functions;
 mod jena;
 mod oracle;
+mod paths;
 pub(crate) mod replay;
 mod review;
 mod run;
@@ -46,20 +47,64 @@ impl Rng {
 /// keep their first graphs and queries.
 const PINNED: std::ops::Range<u64> = 4695..6895;
 
+struct Case {
+    data: String,
+    query: String,
+    oxigraph: Option<String>,
+    jena: Option<String>,
+    named: Option<&'static str>,
+}
+
+impl Case {
+    fn jena_query(&self) -> &str {
+        self.jena.as_deref().unwrap_or(&self.query)
+    }
+
+    fn oxi_query(&self) -> &str {
+        self.oxigraph.as_deref().unwrap_or(&self.query)
+    }
+}
+
+#[cfg(test)]
+fn case(seed: u64, category: &str) -> (String, String) {
+    let input = generate(seed, category);
+    (input.data, input.query)
+}
+
 /// The graph and the query of a seed.
 ///
 /// `Rng::new` puts all seeds on one long stream, a step apart, so `seed + 1` reads the numbers
 /// of `seed` from the second one on. Graphs of neighbouring seeds then often end at the same
 /// place of that stream, and give the same query: a thousand seeds of `strfn` had 95 different
 /// ones. So a seed starts at a random place instead (#8086).
-fn case(seed: u64, category: &str) -> (String, String) {
+fn inputs(seed: u64, category: &str) -> (String, &str, Rng) {
     let mut rng = Rng::new(seed);
     if !(matches!(category, "equality" | "filter") && PINNED.contains(&seed)) {
         rng = Rng(rng.next());
     }
-    let graph = gen_graph(&mut rng);
-    let query = gen_query(&mut rng, category);
-    (graph, query)
+    // Choose the category at the same point in the stream as the original generator.
+    let data = gen_graph(&mut rng);
+    let cat = if category == "all" {
+        CATEGORIES[rng.below(CATEGORIES.len() as u64) as usize]
+    } else {
+        category
+    };
+    (data, cat, rng)
+}
+
+fn generate(seed: u64, category: &str) -> Case {
+    let (data, cat, mut rng) = inputs(seed, category);
+    // Keep a fifth of the original path cases, including replay seeds 0 and 4695.
+    if cat == "path" && !seed.is_multiple_of(5) {
+        return paths::generate(&mut rng);
+    }
+    Case {
+        data,
+        query: gen_query(&mut rng, cat),
+        oxigraph: None,
+        jena: None,
+        named: None,
+    }
 }
 
 /// A random graph. `ex:age` is ALWAYS a canonical non-negative `xsd:integer`
@@ -358,14 +403,8 @@ const CATEGORIES: &[&str] = &[
 /// Its argument is always `STR(…)`-wrapped: `fn:concat` takes strings, and the engines
 /// disagree about coercing a non-string (sparq coerces, Oxigraph errors the aggregate to
 /// UNBOUND), which is a divergence about the argument, not about the aggregate.
-fn gen_query(rng: &mut Rng, category: &str) -> String {
+fn gen_query(rng: &mut Rng, cat: &str) -> String {
     let pfx = "PREFIX ex: <http://ex/>\nPREFIX xsd: <http://www.w3.org/2001/XMLSchema#>\n";
-    // Pick an effective category (when "all", choose one at random).
-    let cat = if category == "all" {
-        CATEGORIES[rng.below(CATEGORIES.len() as u64) as usize]
-    } else {
-        category
-    };
     if let Some(query) = functions::query(rng, cat) {
         return format!("{pfx}{query}");
     }
@@ -1312,9 +1351,12 @@ ex:n4 ex:val "s2" .
     fn every_category_is_evaluable_by_both_engines() {
         for cat in CATEGORIES {
             for seed in 0..60u64 {
-                let (ttl, q) = case(seed, cat);
-                let store = oxi_store(&ttl);
-                let g = sparq_core::Graph::load_str(&ttl, "turtle").unwrap();
+                let input = generate(seed, cat);
+                let store = Oxigraph::store(&input.data, input.named).unwrap();
+                let g = input
+                    .dataset(sparq_core::Graph::load_str(&input.data, "turtle").unwrap())
+                    .unwrap();
+                let q = input.query;
                 match expected_form(cat) {
                     Form::Select => {
                         oxi_count(&store, &q).unwrap_or_else(|e| {
@@ -1368,8 +1410,11 @@ ex:n4 ex:val "s2" .
             let mut non_empty = 0u64;
             let (mut asked_true, mut asked_false) = (0u64, 0u64);
             for seed in 0..SEEDS {
-                let (ttl, q) = case(seed, cat);
-                let g = sparq_core::Graph::load_str(&ttl, "turtle").unwrap();
+                let input = generate(seed, cat);
+                let g = input
+                    .dataset(sparq_core::Graph::load_str(&input.data, "turtle").unwrap())
+                    .unwrap();
+                let q = input.query;
                 match expected_form(cat) {
                     Form::Select => {
                         if sparq_engine::query(&g, &q).map(|r| r.len()).unwrap_or(0) > 0 {
@@ -1419,6 +1464,35 @@ ex:n4 ex:val "s2" .
                 (0..1000).map(|seed| case(seed, cat).1).collect();
             assert!(queries.len() > 300, "{cat}: {} queries", queries.len());
         }
+    }
+
+    #[test]
+    fn path_seeds_exercise_nested_graph_patterns() {
+        let queries: std::collections::BTreeSet<_> =
+            (0..1024).map(|seed| case(seed, "path").1).collect();
+        for shape in [
+            "ex:q",
+            "!(ex:p|^ex:q)",
+            "/^(",
+            ")?/",
+            "?s (",
+            " ?s }",
+            "ex:n0",
+            "ex:n3",
+            "?anchor ex:p ?o",
+            "?s ex:p ?anchor",
+            "OPTIONAL",
+            " UNION ",
+            " MINUS ",
+            "FILTER EXISTS",
+            "{ SELECT",
+            "GRAPH ?g",
+            "GRAPH <http://ex/routes>",
+        ] {
+            assert!(queries.iter().any(|q| q.contains(shape)), "{shape}");
+        }
+        assert!(queries.len() > 300, "{} distinct queries", queries.len());
+        assert!((0..1024).any(|seed| generate(seed, "all").query.contains("ex:q")));
     }
 
     /// The oracle-safety invariants documented on `gen_query`. They are what keeps
@@ -2364,7 +2438,10 @@ ex:n2 ex:dbl "NaN"^^xsd:double . ex:n3 ex:dbl "1.5E3"^^xsd:double .
         for cat in CATEGORIES {
             let mut compared = 0;
             for seed in 0..60u64 {
-                let (_, q) = case(seed, cat);
+                // Keep all the original query shapes on the typed fixture. Random
+                // paths additionally run with their own edges and graph scope.
+                let (_, category, mut rng) = inputs(seed, cat);
+                let q = gen_query(&mut rng, category);
                 let native = sparq_answer(&g, &q).unwrap();
                 let oxi = Oxigraph::query(&store, &q).unwrap();
                 let (pairs, verdict) =

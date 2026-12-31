@@ -46,6 +46,68 @@ def jobs(matrix):
     return planned
 
 
+PATH_GRAPH = "http://ex/routes"
+PATH_SELECT = "PREFIX ex: <http://ex/>\nSELECT "
+
+
+def path_scope(query, *, reference):
+    """Read only the outer wrappers emitted by fuzz/paths.rs, not arbitrary SPARQL."""
+    require(isinstance(query, str) and query.startswith(PATH_SELECT) and query.endswith(" }"),
+            "expected generated path query")
+    projection, where, body = query[len(PATH_SELECT):-2].partition(" WHERE { ")
+    require(where and body, "missing path pattern")
+    variable = projection.startswith("?g ")
+    hit = "(1 AS ?hit)"
+    if reference and projection == f"(<{PATH_GRAPH}> AS ?g) {hit}":
+        # Only a ground path can replace ?g with the sole graph IRI.
+        variable = True
+        projection = hit
+    elif variable:
+        projection = projection[3:]
+        require(not (reference and projection == hit), "expected constant graph projection")
+    require(projection in ("?s", "?o", "?s ?o", hit), "unexpected path projection")
+    named = variable or body.startswith("GRAPH ")
+    if named:
+        term = "?g" if variable and not (reference and projection == hit) else f"<{PATH_GRAPH}>"
+        wrapper = f"GRAPH {term} {{ "
+        require(body.startswith(wrapper) and body.endswith(" }"), "wrong path graph")
+        body = body[len(wrapper):-2]
+    # The generated patterns have no quoted strings or comments. Reject a
+    # second scope or a pattern outside the single outer GRAPH block.
+    require(body and "GRAPH" not in body.upper(), "unexpected graph in path body")
+    depth = 0
+    for char in body:
+        depth += (char == "{") - (char == "}")
+        require(depth >= 0, "unexpected closing brace")
+    require(depth == 0, "unclosed path pattern")
+    return [PATH_GRAPH] if named else [], variable, projection
+
+
+def validate_dataset(job, data):
+    require(data["format"] == "turtle" and isinstance(data["query"], str)
+            and isinstance(data["dataset"], str), "input dataset contract")
+    # Every fifth path seed uses the original default dataset. Other categories
+    # (notably graph) may query absent named graphs in a default-only dataset.
+    query = data["query"]
+    reference = data.get("oxigraph_query")
+    generated_path = job["category"] == "path" or (
+        job["category"] == "all" and query.startswith(PATH_SELECT))
+    expected = []
+    if job["category"] == "path" and "oxigraph_query" not in data:
+        # Original v1 path records predate separate reference queries at every seed.
+        legacy = ("PREFIX ex: <http://ex/>\nPREFIX xsd: <http://www.w3.org/2001/XMLSchema#>\n"
+                  "SELECT * WHERE { ")
+        require(query.startswith(legacy) and query.endswith(" }") and "GRAPH" not in query.upper(),
+                "legacy path scope")
+    elif generated_path and job["seed"] % 5:
+        expected, variable, projection = path_scope(query, reference=False)
+        require(path_scope(reference, reference=True) == (expected, variable, projection),
+                "path scope differs")
+    elif generated_path:
+        require("GRAPH" not in query.upper() and reference == query, "legacy path scope")
+    require(data["named_graph_catalog"] == expected, "input dataset contract")
+
+
 def validate_record(job, record, registry_path):
     require(record["schema"] == "sparq.engine-seed-replay.v1", "record schema")
     for key in ("seed", "category", "storage"):
@@ -56,8 +118,7 @@ def validate_record(job, record, registry_path):
         "public_statement_sha256": None, "private_witness_sha256": None, "reuse_allowed": False,
     }, "native result cannot authorize proof reuse")
     require(Path(record["divergence_registry"]["source"]).resolve() == registry_path.resolve(), "wrong oracle registry")
-    require(record["input"]["format"] == "turtle" and record["input"]["named_graph_catalog"] == [], "input dataset contract")
-    require(isinstance(record["input"]["query"], str) and isinstance(record["input"]["dataset"], str), "missing original input")
+    validate_dataset(job, record["input"])
     status = record["comparison"]["status"]
     require(status in GAPS | {"agreement", "mismatch"}, "unknown comparison status")
     if record["native_error"] is not None or record["reference_error"] is not None:

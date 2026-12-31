@@ -34,6 +34,16 @@ observation, never automatically an independent normative proof golden.
 `observed_ntriples` is separately labelled native materialization, not a rewrite
 of the retained original input or an independent commitment oracle.
 
+For generated path cases, native replay loads the Turtle through the selected
+storage mode first. A named case then uses those triples as the sole graph
+`http://ex/routes` with an empty default graph. The controller checks the
+catalog against the outer scope of both queries, including Oxigraph's direct
+projection of the graph IRI for ground paths. This tests query scope after
+loading. It establishes neither named graph persistence nor eligibility for
+proof replay. The fixed matrix retains its original default-graph path seeds.
+Older v1 path records can omit the reference query only with the original
+two-prefix `SELECT *` wrapper, no GRAPH clause and an empty catalog.
+
 The existing comparator preserves bags, sort-key equivalence classes and global
 blank-node isomorphism. Arbitrary window row choice, isomorphism exhaustion,
 adjudicated count-only differences and unclassified errors remain non-agreement.

@@ -13,7 +13,7 @@ use sparq_difftest::numeric::fold_derived_integer;
 use sparq_difftest::Term;
 
 use super::oracle::{Evaluation, Oracle, OracleError};
-use super::{query_form, Form};
+use super::{query_form, Case, Form};
 
 const STARTUP: Duration = Duration::from_secs(30);
 const TIMEOUT: Duration = Duration::from_secs(10);
@@ -66,7 +66,7 @@ impl Jena {
                 .map_err(|e| format!("cannot launch java for --jena: {e}"))?,
         );
         // The source launcher can start successfully with an unusable classpath.
-        match self.request("", "ASK {}", STARTUP) {
+        match self.request("", "ASK {}", None, STARTUP) {
             Ok(Answer::Boolean(true)) => Ok(()),
             other => Err(format!(
                 "Jena startup failed (check java and JENA_HOME): {other:?}"
@@ -74,10 +74,16 @@ impl Jena {
         }
     }
 
-    fn request(&mut self, data: &str, query: &str, timeout: Duration) -> Evaluation {
+    fn request(
+        &mut self,
+        data: &str,
+        query: &str,
+        named: Option<&str>,
+        timeout: Duration,
+    ) -> Evaluation {
         let id = self.next_id;
         self.next_id += 1;
-        let mut line = json!({"id":id, "data":data, "query":query})
+        let mut line = json!({"id":id, "data":data, "query":query, "named":named})
             .to_string()
             .into_bytes();
         line.push(b'\n');
@@ -94,7 +100,7 @@ impl Oracle for Jena {
         "jena"
     }
 
-    fn eval(&mut self, data: &str, query: &str) -> Evaluation {
+    fn eval_case(&mut self, case: &Case) -> Evaluation {
         if self.worker.is_none() {
             if self.exhausted() {
                 return Err(OracleError::failed("Jena restart limit reached"));
@@ -105,7 +111,7 @@ impl Oracle for Jena {
                 return Err(OracleError::Failed(error));
             }
         }
-        let result = self.request(data, query, self.timeout);
+        let result = self.request(&case.data, case.jena_query(), case.named, self.timeout);
         if matches!(result, Err(OracleError::Failed(_))) {
             // Never retry the failed seed or reuse a pipe that could hold a late reply.
             self.worker = None;

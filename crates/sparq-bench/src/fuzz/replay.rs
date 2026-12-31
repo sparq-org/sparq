@@ -10,7 +10,7 @@ use sparq_core::Graph;
 use super::oracle::Oxigraph;
 use super::review::{derive, Class, DivergenceAllowlist, Review};
 use super::triage::{assess, Verdict};
-use super::{case, query_form, sparq_answer, Form, CATEGORIES};
+use super::{generate, query_form, sparq_answer, Case, Form, CATEGORIES};
 use sparq_difftest::answer::{Answer, Compared};
 
 const MODES: &[&str] = &[
@@ -170,15 +170,13 @@ fn verdict(result: Verdict) -> Value {
     }
 }
 
-fn compare(
-    graph: &Graph,
-    store: &Store,
-    data: &str,
-    query: &str,
-    allow: &DivergenceAllowlist,
-) -> Value {
-    let (Ok(native), Ok(reference)) = (sparq_answer(graph, query), Oxigraph::query(store, query))
-    else {
+fn compare(graph: &Graph, store: &Store, case: &Case, allow: &DivergenceAllowlist) -> Value {
+    let data = case.data.as_str();
+    let query = case.query.as_str();
+    let (Ok(native), Ok(reference)) = (
+        sparq_answer(graph, query),
+        Oxigraph::query(store, case.oxi_query()),
+    ) else {
         if query_form(query) == Form::Select {
             return json!({"status":"unclassified-execution", "reason":"cardinality-evaluation-failed"});
         }
@@ -243,23 +241,22 @@ pub(crate) fn run(args: &[String]) -> Result<(), String> {
     }
     let output = Path::new(&args[3]);
     std::fs::create_dir(output).map_err(diagnostic)?;
-    let (ttl, query) = case(seed, category);
-    std::fs::write(output.join("data.ttl"), &ttl).map_err(diagnostic)?;
-    std::fs::write(output.join("query.rq"), &query).map_err(diagnostic)?;
+    let case = generate(seed, category);
+    std::fs::write(output.join("data.ttl"), &case.data).map_err(diagnostic)?;
+    std::fs::write(output.join("query.rq"), &case.query).map_err(diagnostic)?;
     let path = output.join("store");
-    let graph = storage(&ttl, mode, &path)?;
+    let graph = storage(&case.data, mode, &path)?;
     let data = dataset(&graph);
-    let store = Store::new().map_err(diagnostic)?;
-    store
-        .load_from_reader(oxigraph::io::RdfFormat::Turtle, ttl.as_bytes())
-        .map_err(diagnostic)?;
+    let graph = case.dataset(graph)?;
+    let store = Oxigraph::store(&case.data, case.named)?;
     let allow = DivergenceAllowlist::load()?;
-    let native = native_result(&graph, &query);
-    let reference = oracle_result(&store, &query);
-    let comparison = compare(&graph, &store, &ttl, &query, &allow);
+    let native = native_result(&graph, &case.query);
+    let reference = oracle_result(&store, case.oxi_query());
+    let comparison = compare(&graph, &store, &case, &allow);
     let record = json!({
         "schema":"sparq.engine-seed-replay.v1", "seed":seed, "category":category, "storage":mode,
-        "input":{"query":query, "dataset":ttl, "format":"turtle", "named_graph_catalog":[]},
+        "input":{"query":case.query, "oxigraph_query":case.oxi_query(), "dataset":case.data,
+            "format":"turtle", "named_graph_catalog":case.named.as_slice()},
         "observed_ntriples":data, "native_result":native.as_ref().ok(), "reference_result":reference.as_ref().ok(),
         "native_error":native.as_ref().err(), "reference_error":reference.as_ref().err(),
         "comparison":comparison, "divergence_registry":{
@@ -294,6 +291,7 @@ pub(crate) fn run(args: &[String]) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::fuzz::case;
 
     #[test]
     fn gaps_never_become_full_result_agreement() {
@@ -305,6 +303,47 @@ mod tests {
             assert_ne!(verdict(compared)["status"], "agreement");
         }
         assert_eq!(verdict(Verdict::SparqMismatch)["status"], "mismatch");
+    }
+
+    #[test]
+    fn path_replay_records_the_reference_query_and_graph_scope() {
+        let base =
+            std::env::temp_dir().join(format!("sparq_path_replay_test_{}", std::process::id()));
+        std::fs::create_dir(&base).unwrap();
+        for named in [false, true] {
+            let (seed, case) = (0..512)
+                .map(|seed| (seed, generate(seed, "path")))
+                .find(|(_, c)| {
+                    if named {
+                        c.named.is_some()
+                    } else {
+                        c.oxigraph.is_some()
+                    }
+                })
+                .expect("path generator includes named graphs and reference queries");
+            let mode = if named { "dict-spill" } else { "dense" };
+            let output = base.join(mode);
+            run(&[
+                seed.to_string(),
+                "path".into(),
+                mode.into(),
+                output.display().to_string(),
+            ])
+            .unwrap();
+            let record: Value =
+                serde_json::from_slice(&std::fs::read(output.join("record.json")).unwrap())
+                    .unwrap();
+            assert_eq!(record["input"]["query"], case.query);
+            assert_eq!(record["input"]["oxigraph_query"], case.oxi_query());
+            assert_eq!(
+                record["input"]["named_graph_catalog"],
+                json!(case.named.as_slice())
+            );
+            assert_eq!(record["comparison"]["status"], "agreement");
+            assert_eq!(record["comparison"]["comparator"], "multiset");
+            assert!(!record["observed_ntriples"].as_array().unwrap().is_empty());
+        }
+        std::fs::remove_dir_all(base).unwrap();
     }
 
     #[test]
