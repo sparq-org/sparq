@@ -1,15 +1,14 @@
 {
  "pr": 8116,
- "sha": "c023df41b33d877b1c635fef87d5e383fb4385bb",
+ "sha": "9bedf8f621790cec99b40523decd96f3d84f4a57",
  "title": "fix(server): keep the named graphs of the data file",
  "message": "",
  "thread": "cmsg_01SxfworQBfyevnJT75QXMSGG78DbmPZBSmit8y7Npk7jP",
  "joined": "2026-12-30T23:45:55.355646+00:00",
- "hold_from": "2026-12-31T02:21:06.222890+00:00",
+ "hold_from": "2026-12-31T05:45:47.867574+00:00",
  "reruns": 0,
  "built_with": "",
  "fixes_main": "",
- "note": "waits for #7960, which is before it: both change crates/sparq-server/",
- "side_check_ok": "",
- "state": "waiting"
+ "note": "",
+ "side_check_ok": ""
 }
