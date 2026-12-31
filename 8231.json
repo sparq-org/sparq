@@ -1,0 +1,14 @@
+{
+ "pr": 8231,
+ "sha": "bd5426373a9eedc79c2b0151d79d24d3d27ff85a",
+ "title": "ci(lws): publish the Solid server's image only from a tag or on purpose",
+ "message": "",
+ "thread": "cmsg_01SxfworQBfyevnJT75QXMSGNHYNnUxLEctS3Hgm5rL7by",
+ "joined": "2026-12-31T02:24:48.109949+00:00",
+ "hold_from": "2026-12-31T02:24:48.109949+00:00",
+ "reruns": 0,
+ "built_with": "",
+ "fixes_main": "",
+ "note": "",
+ "side_check_ok": ""
+}
