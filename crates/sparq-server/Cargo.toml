@@ -154,7 +154,8 @@ audit-log = ["server"]
 # text (the #241 / sq-toze.34 redaction posture). Without the feature the module + every call
 # site is `#[cfg]`-stripped, so a request pays exactly ZERO. Needs `server` (it hooks the async
 # enforcement seam) and reuses the already-present `serde_json` for the JSON-Lines records.
-access-audit = ["server"]
+# `--access-audit-graphs` additionally records which graphs each query reads (`read-trace`).
+access-audit = ["server", "sparq-engine/read-trace"]
 # (sq-7cxr, gh-44) `server` turns on `sparq-core/mmap` so the binary can use the
 # engine's durable directory-backed `Graph` (`Graph::open`/`save` + the per-graph write-ahead
 # log + named-graph persistence) behind the `--persist <DIR>` flag — the QLever `--persist-updates`

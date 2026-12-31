@@ -3,7 +3,7 @@
 //! one-sided seeds is used for the checked computation.
 
 use super::super::math::Stream;
-use super::super::party::{random_seed, Party, Round};
+use super::super::party::{Party, Round};
 use super::super::proof::{hash, Coins, Element, Hash, Hashing};
 use super::wire::{edge, exchange, next, prev, Board};
 use crate::partial::MpcError;
@@ -23,7 +23,7 @@ impl Session {
     ) -> Result<(Self, Board), MpcError> {
         let id = party.id;
         let peers = [next(id), prev(id)];
-        let local = [random_seed()?, random_seed()?];
+        let local = [party.seed()?, party.seed()?];
         let commit = |a: usize, b: usize, seed: &Hash| {
             hash(b"contribution", &[&digest, &[a as u64, b as u64], seed])
         };
