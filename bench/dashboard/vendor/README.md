@@ -10,14 +10,8 @@ This mirrors the repo's "SHA-pin with a readable comment" convention (see how Gi
 are pinned by SHA): the exact version + source + integrity hash are recorded below so future
 bumps are legible and verifiable.
 
-> **Publishing follow-up (out of scope for sq-9xgq).** The local copy works when the dashboard
-> is opened from this directory. For the **published** Pages dashboard, the `Seed Pages dashboard
-> onto benchmark-data` step in `.github/workflows/bench.yml` currently copies a fixed flat file
-> list (`index.html dashboard.js dashboard.css metric-labels.json`) into `dev/bench/` — it does
-> **not** yet copy `vendor/Chart.min.js`, so the live page would 404 on the script until that step
-> learns to copy this subdirectory (add `vendor/Chart.min.js` to the loop, `mkdir -p` the
-> per-file dirname, and add it to the final `git add`). That workflow change lives outside
-> `bench/dashboard/` and is left as a separate task.
+> The dashboard publishing step in `.github/workflows/bench.yml` copies
+> `vendor/Chart.min.js` into `dev/bench/vendor/` alongside the other page assets.
 
 ## `Chart.min.js`
 
@@ -31,8 +25,7 @@ bumps are legible and verifiable.
 | size         | 172810 bytes |
 | referenced by| `../index.html` (`<script src="vendor/Chart.min.js">`), used by `../dashboard.js` |
 
-> Note: Chart.js 2.x ships its UMD build as `Chart.min.js` (capital C). The `chart.umd.min.js`
-> filename only exists for Chart.js 3.x and later — do not rename this file when re-vendoring 2.x.
+> Note: Chart.js 2.x ships its UMD build as `Chart.min.js` (capital C). Keep that filename for 2.x.
 
 ## How to re-vendor (bump the version)
 
@@ -42,8 +35,7 @@ bumps are legible and verifiable.
    # Chart.js 2.x:
    curl -fsSL "https://cdn.jsdelivr.net/npm/chart.js@X.Y.Z/dist/Chart.min.js" \
      -o bench/dashboard/vendor/Chart.min.js
-   # Chart.js 3.x+ uses a different dist path/name (chart.umd.min.js) and a different API —
-   # treat a major bump as a code change to dashboard.js, not a drop-in swap.
+   # Check the distribution path and dashboard API before a major upgrade.
    ```
 
 2. Record the new version, source URL, byte size, and integrity hash here:
@@ -53,7 +45,7 @@ bumps are legible and verifiable.
    wc -c     bench/dashboard/vendor/Chart.min.js
    ```
 
-3. If the filename changes (e.g. moving to `chart.umd.min.js` on a 3.x bump), update the
+3. If the filename changes, update the
    `<script src="...">` reference in `../index.html` **and** the file list in the
    `Seed Pages dashboard onto benchmark-data` step of `.github/workflows/bench.yml`, so the
    published `dev/bench/` copy picks it up.

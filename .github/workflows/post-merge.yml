@@ -1,4 +1,4 @@
-# Each run shares one runner across starts, alerts and retries. The hourly
+# Each run shares one runner across starts, alerts, retries and the release clock. The hourly
 # run catches work that was not due yet at the last merge.
 # ci/post-merge.toml lets a suite cover several merges in one run.
 #
@@ -74,3 +74,9 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: python3 scripts/retry_unstarted.py
+      - name: Start the release train if its schedule is late
+        if: ${{ !cancelled() }}
+        timeout-minutes: 5
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 scripts/release_clock.py

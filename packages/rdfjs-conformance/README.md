@@ -49,12 +49,13 @@ Run the same suites against the sparq WASM engine (`@sparq-org/sparq`) — anyth
 that exposes an RDF/JS `DataFactory` / `DatasetCore` works the same way:
 
 ```js
-import { DataFactory, Store } from '@sparq-org/sparq';
+import { DataFactory, datasetFactory, init } from '@sparq-org/sparq';
 import { runAll } from '@rdfjs-test/conformance';
 
+await init();
 await runAll({
   factory: DataFactory,
-  datasetFactory: (quads) => new Store(quads ? [...quads] : undefined),
+  datasetFactory: (quads) => datasetFactory.dataset(quads),
   label: '@sparq-org/sparq',
 });
 ```

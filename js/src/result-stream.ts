@@ -1,5 +1,5 @@
 /**
- * [GPT-5] sq-7lk: the RDF/JS event streams of this package, over a pull iterator. {@link ResultStream}
+ * sq-7lk: the RDF/JS event streams of this package, over a pull iterator. {@link ResultStream}
  * carries query results, and `QuadStream` in `source.ts` quads.
  *
  * The RDF/JS types extend Node's `EventEmitter`, but importing `node:events` at runtime would

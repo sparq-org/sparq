@@ -104,7 +104,7 @@ export class QuadStream extends ResultStream<RDF.Quad> implements RDF.Stream<RDF
   }
 
   /**
-   * [SONNET-4.6] sq-y9v8n: the stream that a mutation returns (`import` / `remove` /
+   * sq-y9v8n: the stream that a mutation returns (`import` / `remove` /
    * `removeMatches` / `deleteGraph`). It carries no quads, and it emits `end` or `error` only when
    * the mutation says so, once the delta is actually applied. If nobody listens for `end` by then,
    * the first listener that comes later still gets it.

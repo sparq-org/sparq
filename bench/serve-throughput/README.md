@@ -6,7 +6,7 @@
 The sparq HTTP surface had **no throughput metric** anywhere in `bench/`, so every
 HTTP-lane optimisation (sq-7d3dj.10 / .12 / .13) was unmeasurable. This harness is the
 **prerequisite** that unblocks that lane. It stands up the **real** in-process server —
-`sparq_server::serve` + `router` + `AppState`, the exact stack the `sparq` binary runs —
+`sparq_server::serve` + `router` + `AppState`, the exact stack the `sparq-server` binary runs —
 on an ephemeral `127.0.0.1:0` loopback port over a small fixed synthetic corpus, drives
 concurrent SPARQL SELECT/ASK queries against it with a dependency-free keep-alive HTTP/1.1
 client, and reports **{req/s, p50/p99 latency (ms), peak RSS, p50/p99 TTFB (time-to-first-byte) ms}**.
@@ -31,8 +31,12 @@ comment line (`# …`) on the text summary, and as a top-level `"note"` field (p
 | series | what | why |
 |---|---|---|
 | throughput | a fixed small SELECT (bound-subject point query) + an ASK, at concurrency **1/8/32** (the server's default `max_concurrent` is 32), closed-loop | req/s + p50/p99 ms per concurrency level — the HTTP-lane baseline |
-| TTFB (time-to-first-byte) | p50/p99 ms from request-sent to first response body byte, collected across all queries + concurrency levels | measures latency of the first-byte streaming path, critical for the pull-streaming beads (sq-7d3dj.12 / .13) — a declared win metric (trend-only, non-canonical like throughput) |
-| peak RSS | process `VmHWM` high-water mark while serving one **large** SELECT (full-graph scan, whole result materialised) | captures the whole-result materialisation cost the streaming beads (sq-7d3dj.12 / .13) target |
+| TTFB (time-to-first-byte) | p50/p99 ms from request-sent to first socket read (including the status line), per query and concurrency level | measures latency of the first-byte streaming path, critical for the pull-streaming beads (sq-7d3dj.12 / .13) — a declared win metric (trend-only, non-canonical like throughput) |
+| peak RSS | process `VmHWM` after a final cell repeating a full-graph SELECT at the highest requested concurrency capped at 8 | includes earlier cells and the client, zero if unavailable |
+
+The default run warms up once with a single connection and the point SELECT.
+Throughput includes completed non-200 responses. Check `errs` and `non200`
+even on exit 0.
 
 Closed-loop (each connection fires back-to-back) measures the server's **saturation
 throughput** at a concurrency level; latency is interpreted relative to that level (the
@@ -52,13 +56,13 @@ cargo run --release --bin serve_throughput -- --triples 200000 --conns 1,8,32 --
 
 # from the repo root — builds + runs + optional --json emit
 scripts/serve-throughput-bench.sh                         # default run
-scripts/serve-throughput-bench.sh --smoke                 # fast tiny CI-gate run
+scripts/serve-throughput-bench.sh --smoke                 # short local run
 scripts/serve-throughput-bench.sh --json /tmp/st.json     # + machine-readable emit
 ```
 
-Flags: `--triples N` (corpus size), `--conns a,b,c` (concurrency levels), `--duration S`
-(seconds per measured cell), `--warmup S`, `--json PATH` (strictly-additive,
-dependency-free document; STDOUT is unchanged), `--label TAG`, `--smoke` (fast gate run).
+Flags: `--triples N` (default 40000), `--conns a,b,c` (concurrency levels), `--duration S`
+(default 3 seconds per cell), `--warmup S` (default 0.5), `--json PATH` (strictly-additive,
+dependency-free document; STDOUT is unchanged), `--label TAG`, `--smoke` (short run).
 
 ## Registration
 

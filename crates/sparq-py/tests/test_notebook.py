@@ -86,7 +86,7 @@ def endpoint():
                 self.send_header(name, value)
             self.end_headers()
             if not self.server.drip:
-                self.wfile.write(text.encode())
+                self.wfile.write(text if isinstance(text, bytes) else text.encode())
                 return
             try:
                 for byte in text.encode():
@@ -318,6 +318,39 @@ def test_endpoint_ask_and_graph(ip, endpoint):
     endpoint.reply = (200, "text/turtle; charset=utf-8", turtle)
     assert run(ip, f"%%sparq {endpoint.url}\nCONSTRUCT WHERE {{ ?s ?p ?o }}") == turtle
     assert "text/turtle" in endpoint.seen[1][1]["Accept"]
+
+
+@pytest.mark.parametrize("query, kind, body", [
+    ("SELECT ?x {}", "application/sparql-results+json",
+     b'{"head":{"vars":["x"]},"results":{"bindings":[{"x":{"type":"literal","value":"\xff"}}]}}'),
+    ("CONSTRUCT WHERE { ?s ?p ?o }", "text/turtle", b'<urn:s> <urn:p> "\xff" .'),
+])
+def test_endpoint_rejects_invalid_utf8(ip, endpoint, query, kind, body):
+    endpoint.reply = (200, kind, body)
+    assert "UTF-8" in fails(ip, f"%%sparq {endpoint.url} -o answer\n{query}")
+    assert "answer" not in ip.user_ns
+
+
+@pytest.mark.parametrize("query, body", [
+    ("SELECT ?x {}", '{"head":{},"boolean":false}'),
+    ("ASK {}", results({})),
+    ("SELECT ?x {}", '{"head":{"vars":["x"]},"results":{"bindings":{}}}'),
+])
+def test_endpoint_rejects_wrong_result_shape(ip, endpoint, query, body):
+    endpoint.reply = (200, "application/sparql-results+json", body)
+    assert "not a SPARQL JSON result" in fails(ip, f"%%sparq {endpoint.url}\n{query}")
+
+
+@pytest.mark.parametrize("obj", ['"hello"@EN-us', '"hi"@EN--rtl', r'<<( <urn:s> <urn:p> "a\tb" )>>'])
+def test_endpoint_term_identity(ip, endpoint, obj):
+    query = "SELECT ?x { ?s ?p ?x }"
+    graph = sparq.Graph.load(f"<urn:a> <urn:b> {obj} .")
+    local = graph.query(query)[0]["x"]
+    body = graph.query_json(query).replace('"en-us"', '"EN-us"').replace('"en"', '"EN"')
+    endpoint.reply = (200, "application/sparql-results+json", body)
+    remote = run(ip, f"%%sparq {endpoint.url}\n{query}")[0]["x"]
+    assert remote == local
+    assert hash(remote) == hash(local)
 
 
 def test_token_comes_from_a_variable(ip, endpoint):
