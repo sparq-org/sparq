@@ -179,6 +179,11 @@ Only container images were published. Use 0.2.1.
 
 ### Changed
 
+- **Indexed GeoSPARQL joins** choose between the spatial index and direct checks by
+  the size of the geometries. Up to four rows against a large layer always skipped the
+  index before. Now they use it when the checks would be expensive, for example to find
+  what lies in one detailed region. One row that covers the whole layer no longer
+  switches the index off for the other rows (#7964).
 - **sparq-engine, sparq-server, sparq-mcp:** the triples of a `CONSTRUCT` or `DESCRIBE`
   now count against the row and byte limits. `--max-results`, `--max-query-rows` and
   `--max-query-bytes` can therefore refuse a graph result that passed before.
