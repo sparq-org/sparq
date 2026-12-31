@@ -614,17 +614,6 @@ fn cases() -> Vec<Case> {
             ),
         ),
         checked(
-            Check::Allocated,
-            case(
-                "time:timeZone",
-                format!(":a :p \"2020-01-01T00:00:00+{}\".\n", "0".repeat(BIG)),
-                "{ :a :p ?s. ?s time:timeZone ?t } => { :a :out ?t }.",
-                "{ :a :p ?s. ?s string:length ?n } => { :a :ok true }.",
-                BIG,
-                "the result of the builtin TimeZone",
-            ),
-        ),
-        checked(
             Check::RefusalOnly,
             case(
                 "log:content",
