@@ -6675,7 +6675,25 @@ dependencies = [
  "sparq-spargebra",
  "sparq-trust",
  "subtle",
+ "web-time",
  "zeroize",
+]
+
+[[package]]
+name = "sparq-mpc-wasm"
+version = "0.2.0"
+dependencies = [
+ "getrandom 0.3.4",
+ "getrandom 0.4.2",
+ "oxrdf 0.3.3",
+ "oxttl 0.2.3",
+ "serde",
+ "serde_json",
+ "sparq-core",
+ "sparq-engine",
+ "sparq-mpc",
+ "wasm-bindgen",
+ "wasm-bindgen-test",
 ]
 
 [[package]]
