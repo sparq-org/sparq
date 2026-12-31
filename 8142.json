@@ -9,7 +9,7 @@
  "reruns": 0,
  "built_with": "",
  "fixes_main": "",
- "note": "waits for #8079, which is before it: both change crates/sparq-zk-compose/",
+ "note": "head moved, get the new head reviewed and add it again",
  "side_check_ok": "",
- "state": "waiting"
+ "state": "stuck"
 }
