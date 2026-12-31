@@ -307,13 +307,13 @@ than bolt on a foreign vector DB.
 
 sparq already assigns every term a monotonic `ValueId` (u32 in M1, tagged u64 later),
 with contiguous lexicographic sections **SO / S-only / O-only / P**
-(ARCHITECTURE §3.1). **Store exactly one vector per id, in id order, as a flat
+(blueprint §3.1). **Store exactly one vector per id, in id order, as a flat
 fixed-stride array.** Then:
 
 - vector for id `i` lives at byte offset `header + i·stride` — **O(1), no hash, no side
   index**;
 - the array is **mmap'd and zero-copy cast** (`bytemuck`/`zerocopy`) exactly like a
-  permutation block (ARCHITECTURE §6, `rust-04-mmap-zerocopy`);
+  permutation block (blueprint §6, `rust-04-mmap-zerocopy`);
 - only entities (SO + S + O sections) get vectors; predicates (P section) get relation
   embeddings in a tiny separate array — the section boundaries make this a trivial
   range split;
@@ -400,7 +400,7 @@ query-understanding and ranking.
 ### 5.3 WASM
 
 - **Vectors:** ship a **quantized** (`i8`/PQ) `.spqv` blob fetched separately, mirroring
-  the exact engine's "small wasm + separately-fetched index blob" split (ARCHITECTURE
+  the exact engine's "small wasm + separately-fetched index blob" split (blueprint
   §6). At browser scale (≤ a few M vectors) an **in-RAM HNSW** is fine.
 - **Index:** **`usearch`** compiles to wasm32 and supports mmap-view + quantized
   vectors; **`candle`** compiles to wasm32 to embed the *query* text in-browser (so NL
@@ -452,7 +452,7 @@ gains depend on how much vector geometry actually correlates with lexical id ord
 
 DiskANN builds Vamana by inserting points and α-pruning their candidate edges. **Key
 the adjacency list by dict `ValueId` and build it with sparq's existing external
-merge-sort / paired-permutation builder** (ARCHITECTURE §3.2 "external merge-sort"):
+merge-sort / paired-permutation builder** (blueprint §3.2 "external merge-sort"):
 the graph is "for each id, a sorted list of neighbour ids" — *structurally identical to
 a permutation relation* (leading column = source id, payload = neighbour ids), so it
 can be stored in the **same column-major, optionally-ZSTD'd block format** with the
@@ -468,9 +468,9 @@ relaxed here by design.
 Reuse features sparq **already computes** for the planner as a cheap, GPU-free,
 *incrementally maintainable* embedding:
 - **degree signatures** (in/out degree per node — free from 1-prefix counts,
-  ARCHITECTURE §3.2 aggregated indexes);
+  blueprint §3.2 aggregated indexes);
 - **characteristic-set membership** — sparq already builds
-  `HashMap<BTreeSet<PredId>, stats>` for star cardinality (ARCHITECTURE §3.4); a node's
+  `HashMap<BTreeSet<PredId>, stats>` for star cardinality (blueprint §3.4); a node's
   predicate-set is a sparse high-signal structural descriptor;
 - **predicate-context Roaring bitmaps** — the dense-predicate tier (`bit-level` P1)
   already has per-predicate subject/object bitmaps; a node's "which dense predicates
@@ -626,7 +626,7 @@ arroy / hannoy
 **Internal cross-references.**
 `research/data-structures.md` (§R6/R7 embeddings rejected for exact BGP; §S7 GNCE
 answer-safe cardinality; §B6 static-core + append-delta; §4.1 bandwidth-bound /
-pointer-chasing regime), `research/ARCHITECTURE.md` (§3.1 dictionary + SO/S/O/P
+pointer-chasing regime), `research/architecture-blueprint.md` (§3.1 dictionary + SO/S/O/P
 sections + tagged ValueId; §3.2 permutations + external merge-sort + aggregated
 indexes; §3.4 characteristic sets; §6 WASM engine + index-blob split),
 `research/bit-level-encoding.md` (Roaring dense-predicate tier P1; KG-embedding

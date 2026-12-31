@@ -51,8 +51,12 @@ pub mod http;
 #[cfg(feature = "jsonld")]
 pub use jsonld::JsonLdDocuments;
 #[cfg(feature = "server")]
+mod partial;
+#[cfg(feature = "server")]
 mod small_query;
 
+#[cfg(feature = "server")]
+mod graph_reads;
 #[cfg(feature = "server")]
 mod slow_query;
 
@@ -104,7 +108,7 @@ pub mod descriptors;
 /// paging, the `hydra:search` template). Pure (no async); the async handler is in
 /// [`http`] (`tpf_endpoint`). Compiled only behind the `tpf` feature, and served only when
 /// [`ServerConfig::tpf`] is also set (`--tpf` / `SPARQ_TPF=1`) — the same double-opt-in as
-/// [`descriptors`]. See the module docs.
+/// `descriptors`. See the module docs.
 #[cfg(feature = "tpf")]
 pub mod tpf;
 

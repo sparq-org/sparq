@@ -11,6 +11,8 @@ Runs under mimalloc + fat LTO to match the shipped `sparq-cli ingest` environmen
 ## Datasets (`data/`, gitignored)
 
 ```sh
+cd bench/parse
+mkdir -p data
 cargo build --release
 
 # Real data: first 1.5 M lines (~173 MB) of the Wikidata truthy dump.
@@ -46,7 +48,7 @@ bzcat /path/to/truthy.nt.bz2 | head -n 1500000 > data/wikidata-slice.nt
 Each number is the median of 3 runs, wall clock. MB/s is over the
 *decompressed* input bytes. Run on an otherwise idle machine.
 
-Any subcommand also accepts a trailing `--json <path>` that writes the SAME
+Each `parse-baseline` measurement above also accepts a trailing `--json <path>` that writes the SAME
 measured rows as a dependency-free JSON document (the machine-readable
 results-emit, sq-ghjc) — STDOUT is the unchanged markdown either way:
 

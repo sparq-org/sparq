@@ -17,8 +17,8 @@ use sparq_acbench::workload::{
     W3ChurnScript, W4Config, W4_QUERY_SKIP_REASON,
 };
 use sparq_acbench::{
-    AcModel, AccessMode, Audience, Condition, Decision, Effect, IntentRow, QueryClass, Request,
-    Scope,
+    AcModel, AccessMode, Audience, Condition, Decision, Effect, GroupMemberships, IntentRow,
+    QueryClass, Request, Scope,
 };
 
 // ── Fixture builders (public IR only — no generator dependency) ───────────────────────
@@ -55,6 +55,7 @@ fn req(agent: &str, resource: &str) -> Request {
     }
 }
 
+const NO_GROUPS: GroupMemberships = GroupMemberships::new();
 const ALICE: &str = "https://alice.example/card#me";
 const BOB: &str = "https://bob.example/card#me";
 const RES: &str = "https://alice.example/docs/notes.ttl";
@@ -72,8 +73,20 @@ const WINDOW_EXPIRED_END: &str = "2021-01-01T00:00:00Z";
 /// oracle for `model` agrees with `want`, and a *failure* proves it disagrees. This is the
 /// lever that makes the ODRL oracle arm actually get DISPATCHED (Finding 1): W1's `model`
 /// field routes `oracle::evaluate` through the arm under test.
-fn w1_single(model: AcModel, intents: Vec<IntentRow>, request: Request, want: Decision) -> RunOutcome {
-    W1DecisionBatch { requests: vec![request], expected: vec![want], model, intents }.run_oracle()
+fn w1_single(
+    model: AcModel,
+    intents: Vec<IntentRow>,
+    request: Request,
+    want: Decision,
+) -> RunOutcome {
+    W1DecisionBatch {
+        requests: vec![request],
+        expected: vec![want],
+        model,
+        intents,
+        groups: NO_GROUPS,
+    }
+    .run_oracle()
 }
 
 // ── RunOutcome helpers (retained from scaffold) ───────────────────────────────────────
@@ -113,6 +126,7 @@ fn w1_passes_when_expected_matches_oracle() {
         expected: vec![Decision::Allow, Decision::Deny],
         model: AcModel::Wac,
         intents,
+        groups: NO_GROUPS,
     };
     let outcome = batch.run_oracle();
     assert!(outcome.is_pass(), "W1 must pass when expected matches the oracle: {outcome:?}");
@@ -128,6 +142,7 @@ fn w1_wiring_bug_length_mismatch_fails() {
         expected: vec![], // deliberately wrong length
         model: AcModel::Wac,
         intents: vec![agent_allow(ALICE, RES)],
+        groups: NO_GROUPS,
     };
     assert!(batch.run_oracle().is_failure(), "length mismatch must fail-closed");
 }
@@ -144,6 +159,7 @@ fn anti_vacuity_wrong_expected_fails_harness() {
         expected: vec![Decision::Allow],
         model: AcModel::Wac,
         intents,
+        groups: NO_GROUPS,
     };
     let outcome = batch.run_oracle();
     assert!(
@@ -172,6 +188,7 @@ fn anti_vacuity_wrong_deny_fails_harness() {
         expected: vec![Decision::Deny], // WRONG: Alice is granted.
         model: AcModel::Wac,
         intents,
+        groups: NO_GROUPS,
     };
     assert!(batch.run_oracle().is_failure(), "wrong Deny expectation must fail");
 }
@@ -188,6 +205,7 @@ fn anti_vacuity_miscompiled_deny_intent_cannot_grant() {
         expected: vec![Decision::Allow],
         model: AcModel::Wac,
         intents: vec![deny],
+        groups: NO_GROUPS,
     };
     assert!(
         batch.run_oracle().is_failure(),
@@ -324,6 +342,7 @@ fn w3_temporal_embargo_flip_produces_allow_delta() {
     let future = agent_allow_temporal(ALICE, RES, "2099-01-01T00:00:00Z", "2100-01-01T00:00:00Z");
     let opened = agent_allow_temporal(ALICE, RES, WINDOW_VALID_START, WINDOW_VALID_END);
     let script = W3ChurnScript {
+        groups: NO_GROUPS,
         initial_intents: vec![future.clone()],
         // Revoke the still-embargoed grant, then grant the now-open window.
         writes: vec![AclWrite::Revoke(future), AclWrite::Grant(opened)],
@@ -380,7 +399,7 @@ fn w2_over_share_fails() {
 fn w2_under_share_fails() {
     // Engine dropped an authorized row — an under-share MUST fail too.
     let check = W2QueryCheck {
-        class: QueryClass::Aggregate,
+        class: QueryClass::Join,
         model: AcModel::Odrl,
         candidate_rows: vec!["<r1> <p> <o1> .".to_string(), "<r2> <p> <o2> .".to_string()],
         authorized_rows: vec!["<r1> <p> <o1> .".to_string(), "<r2> <p> <o2> .".to_string()],
@@ -392,6 +411,30 @@ fn w2_under_share_fails() {
     assert!(outcome.mismatch().unwrap().contains("missing"));
 }
 
+/// An aggregate is checked by its count: of the authorized rows, not of all.
+#[test]
+fn w2_count_covers_only_authorized_rows() {
+    let rows = |names: &[&str]| -> Vec<String> { names.iter().map(|n| format!("<{n}>")).collect() };
+    let outcome = |count: u8| {
+        let check = W2QueryCheck {
+            class: QueryClass::Aggregate,
+            model: AcModel::Wac,
+            candidate_rows: rows(&["r1", "r2", "r3"]),
+            authorized_rows: rows(&["r1", "r3"]),
+            produced_rows: vec![format!(
+                "\"{count}\"^^<http://www.w3.org/2001/XMLSchema#integer>"
+            )],
+        };
+        W2QueryLane {
+            checks: vec![check],
+        }
+        .run_oracle()
+    };
+    assert!(outcome(2).is_pass());
+    assert!(outcome(3).is_failure());
+    assert!(outcome(1).is_failure());
+}
+
 // ── W3: ACL-write + invalidation churn ────────────────────────────────────────────────
 
 #[test]
@@ -399,6 +442,7 @@ fn w3_revoke_produces_deny_after_step() {
     // Start: Alice granted. Step 1: revoke. Probe before revoke = Allow; after = Deny.
     let grant = agent_allow(ALICE, RES);
     let script = W3ChurnScript {
+        groups: NO_GROUPS,
         initial_intents: vec![grant.clone()],
         writes: vec![AclWrite::Revoke(grant.clone())],
         probes: vec![
@@ -415,6 +459,7 @@ fn w3_revoke_produces_deny_after_step() {
 fn w3_grant_then_probe_allows() {
     let grant = agent_allow(BOB, RES);
     let script = W3ChurnScript {
+        groups: NO_GROUPS,
         initial_intents: vec![],
         writes: vec![AclWrite::Grant(grant)],
         probes: vec![
@@ -432,6 +477,7 @@ fn w3_grant_then_probe_allows() {
 fn w3_stale_grant_after_revoke_fails() {
     let grant = agent_allow(ALICE, RES);
     let script = W3ChurnScript {
+        groups: NO_GROUPS,
         initial_intents: vec![grant.clone()],
         writes: vec![AclWrite::Revoke(grant)],
         // WRONG: after the revoke the truth is Deny, but claim the (stale) grant survives.
@@ -450,6 +496,7 @@ fn w3_stale_grant_after_revoke_fails() {
 #[test]
 fn w3_probe_past_end_is_wiring_failure() {
     let script = W3ChurnScript {
+        groups: NO_GROUPS,
         initial_intents: vec![],
         writes: vec![],
         probes: vec![ChurnProbe {
@@ -472,6 +519,7 @@ fn w4_decision_lane_concurrent_passes() {
         expected: vec![Decision::Allow, Decision::Deny],
         model: AcModel::Wac,
         intents,
+        groups: NO_GROUPS,
     };
     let cfg = W4Config { n_threads: 4, batches_per_thread: 8, model: AcModel::Wac, sf: 1 };
     let outcome = cfg.run(&batch);
@@ -494,6 +542,7 @@ fn w4_decision_lane_propagates_a_mismatch() {
         expected: vec![Decision::Allow], // WRONG: Bob is Deny.
         model: AcModel::Wac,
         intents,
+        groups: NO_GROUPS,
     };
     let cfg = W4Config { n_threads: 3, batches_per_thread: 2, model: AcModel::Wac, sf: 1 };
     let outcome = cfg.run(&batch);
@@ -513,6 +562,7 @@ fn w4_query_sublane_skipped_with_accurate_reason() {
         expected: vec![],
         model: AcModel::Wac,
         intents: vec![],
+        groups: NO_GROUPS,
     };
     let outcome = cfg.run(&batch);
     assert!(

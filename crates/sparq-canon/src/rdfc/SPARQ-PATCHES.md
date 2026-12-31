@@ -20,6 +20,9 @@ Changes to the base, apart from the patches below:
 - The `#[cfg(feature = "log")]` blocks stay verbatim. `sparq-canon` defines no `log`
   feature, so they never compile (a `check-cfg` entry in its `Cargo.toml` allows them).
   `canon.rs` allows two clippy lints that fire only on upstream code.
+- Lists are sorted through `sparq_jsonld::sort`, which orders them as the standard
+  library does but adds less code to browser builds. `issued_in_order` sorts a list
+  instead of building a map.
 
 Retire this module once crates.io publishes an `rdf-canon` release that passes
 `crates/sparq-canon/tests/bnode_relabel_regression.rs` and the W3C suite. As of

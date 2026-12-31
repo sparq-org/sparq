@@ -27,12 +27,14 @@ on:
       - docs
       - deploy-lint
       - docs-quality
+      - feature-docs
       - feature-matrix
       - formal-verification
       - fuzz
       - gui
       - js
       - kani
+      - LWS container release
       - lws-conformance
       - lws-flip-drill
       - metamorph

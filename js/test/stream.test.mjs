@@ -527,6 +527,16 @@ test('SparqlJsonRowsParser is chunk-boundary-agnostic (split mid-row, mid-head)'
   assert.equal(ask.boolean, true);
 });
 
+test('SparqlJsonRowsParser reads results with whitespace, as other endpoints write them', () => {
+  const doc = JSON.stringify({ head: { vars: ['s'] }, results: { bindings: [{ s: { type: 'uri', value: 'http://ex/a' } }] } }, null, 2)
+    .replace('"bindings": [', '"bindings" :\r\n  [');
+  for (let split = 0; split <= doc.length; split++) {
+    const parser = new SparqlJsonRowsParser();
+    const rows = [...parser.push(doc.slice(0, split)), ...parser.push(doc.slice(split))];
+    assert.deepEqual(rows, [{ s: { type: 'uri', value: 'http://ex/a' } }], `split=${split}`);
+  }
+});
+
 test('SparqlJsonRowsParser decodes complete batches and falls back on split rows', (t) => {
   const rows = [
     {},

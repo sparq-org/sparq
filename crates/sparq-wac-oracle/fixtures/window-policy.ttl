@@ -1,8 +1,6 @@
-# [SONNET-4.6] sq-x1ayt — the ODRL policy whose bridged grant carries a LIVE-CLOCK
-# validity window. `odrl:recipient eq carol` maps to the grant's agent head; the two
-# `odrl:dateTime` bounds map faithfully to `auth:notBefore` (gteq, inclusive) and
-# `auth:notAfter` (lteq, inclusive), which the session layer re-checks against
-# `Session::now` PER REQUEST rather than freezing at materialization time.
+# sq-x1ayt — a permission for carol with a validity window: two inclusive `odrl:dateTime`
+# bounds. The ODRL bridge of `sparq-solid` stores no grant for it, because a stored grant is
+# never checked against the clock again.
 @prefix odrl: <http://www.w3.org/ns/odrl/2/> .
 @prefix xsd:  <http://www.w3.org/2001/XMLSchema#> .
 

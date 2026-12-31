@@ -142,18 +142,48 @@ fn generate_u4_embargoed_dataset_external_agent_is_deny_odrl() {
                 "Embargoed dataset must deny external agent in ODRL model (fail-closed)"
             );
         }
-        // If the external agent is not in expected_decisions, the test is vacuous —
-        // the generator is expected to cover external agents for every dataset, but
-        // verify at least that the oracle call itself is consistent.
-        let oracle_dec = sparq_acbench::oracle_odrl(&ext_req, &ds.intents);
-        // We do not assert Allow/Deny here because the scaffold oracle treats
-        // Temporal as always-satisfied; for embargoed datasets the U4 oracle
-        // (embed in the generator) evaluates against the pinned epoch — the
-        // key invariant is just that we do not panic.
-        let _ = oracle_dec;
+        // The oracle says the same of an agent that no decision was computed for.
+        let oracle_dec = sparq_acbench::oracle_odrl(&ext_req, &ds.intents, &ds.group_memberships);
+        assert_eq!(oracle_dec, Decision::Deny);
     }
     // If no embargoed dataset found: vacuous pass (RNG may produce only public
     // datasets for some seeds, though smoke() seed=42 is chosen to include embargoes).
+}
+
+/// While the embargo runs, a member of the consortium may read the dataset in ODRL, and the
+/// shared oracle agrees with the generator on that and on every other decision.
+#[test]
+fn generate_u4_decisions_agree_with_the_shared_oracle() {
+    use sparq_acbench::{
+        consortium, oracle_acp, oracle_odrl, oracle_wac, AcModel, Audience, Condition, Decision,
+        GenParams,
+    };
+    let ds = consortium::generate(&GenParams::smoke());
+    let mut embargoed_reads = 0;
+    for ed in &ds.expected_decisions {
+        let oracle = match ed.model {
+            AcModel::Wac => oracle_wac,
+            AcModel::Acp => oracle_acp,
+            AcModel::Odrl => oracle_odrl,
+        };
+        assert_eq!(
+            oracle(&ed.request, &ds.intents, &ds.group_memberships),
+            ed.decision,
+            "{:?}: {:?}",
+            ed.model,
+            ed.request
+        );
+        embargoed_reads += usize::from(
+            ed.decision == Decision::Allow
+                && ds.intents.iter().any(|row| {
+                    row.resource_uri == ed.request.resource
+                        && matches!(row.condition, Condition::Temporal { .. })
+                        && matches!(&row.audience, Audience::Group(g)
+                    if ds.group_memberships[g].contains(&ed.request.agent))
+                }),
+        );
+    }
+    assert!(embargoed_reads > 0, "no member read an embargoed dataset");
 }
 
 /// Expressibility matrix: temporal ODRL intents are Unsupported in WAC and ACP.
@@ -166,9 +196,9 @@ fn generate_u4_temporal_intents_are_odrl_only() {
 
     for row in &ds.intents {
         if matches!(&row.condition, Condition::Temporal { .. }) {
-            let wac_exp = expressibility_for(row, &AcModel::Wac);
-            let acp_exp = expressibility_for(row, &AcModel::Acp);
-            let odrl_exp = expressibility_for(row, &AcModel::Odrl);
+            let wac_exp = expressibility_for(row, &AcModel::Wac, &ds.group_memberships);
+            let acp_exp = expressibility_for(row, &AcModel::Acp, &ds.group_memberships);
+            let odrl_exp = expressibility_for(row, &AcModel::Odrl, &ds.group_memberships);
             assert_eq!(
                 wac_exp,
                 Expressibility::Unsupported,
@@ -295,5 +325,52 @@ fn generate_u4_embargo_flip_descriptions_non_empty() {
             !flip.description.is_empty(),
             "Each churn step must have a non-empty description"
         );
+    }
+}
+
+/// A dataset is public or under an embargo that still lasts: one that is over would keep
+/// everybody out. Each embargo can end, and there is always one.
+#[test]
+fn generate_u4_datasets_are_public_or_under_a_lasting_embargo() {
+    use sparq_acbench::{consortium, Audience, Condition, GenParams, BENCH_EVAL_INSTANT};
+    for seed in 0..50 {
+        let mut params = GenParams::smoke();
+        params.seed = seed;
+        let ds = consortium::generate(&params);
+        let rows = |uri: &str| {
+            let rows = ds.intents.iter().filter(|row| row.resource_uri == uri);
+            rows.collect::<Vec<_>>()
+        };
+        let mut datasets: Vec<&str> = ds
+            .intents
+            .iter()
+            .map(|row| row.resource_uri.as_str())
+            .filter(|uri| uri.contains("/datasets/"))
+            .collect();
+        datasets.dedup();
+        assert_eq!(datasets.len(), 12);
+        let mut embargoes = 0;
+        for dataset in datasets {
+            let rows = rows(dataset);
+            let public = rows.iter().any(|row| row.audience == Audience::Public);
+            let ends: Vec<&str> = rows
+                .iter()
+                .filter_map(|row| match &row.condition {
+                    Condition::Temporal { start, end } => {
+                        assert_eq!(start, BENCH_EVAL_INSTANT);
+                        Some(end.as_str())
+                    }
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(ends.len(), usize::from(!public), "{dataset}");
+            assert!(
+                ends.iter().all(|end| *end > BENCH_EVAL_INSTANT),
+                "{dataset}"
+            );
+            embargoes += ends.len();
+        }
+        assert!(embargoes > 0, "seed {seed}");
+        assert_eq!(ds.embargo_flips.len(), embargoes, "seed {seed}");
     }
 }

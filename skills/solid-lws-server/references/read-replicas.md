@@ -170,8 +170,8 @@ LWS mode and an attached ODRL gate are refused.
    Bootstrap installs the `root-replica` role before copying graph data.
    It does not contact the writer. A partial installation cannot open as
    a writer. Retry into another empty directory. A completed replica can
-   restart in place using its original settings. It refuses writer mode
-   and `restore-snapshot`.
+   restart in place using its original settings. It refuses writer mode,
+   `restore-snapshot` and `forget-snapshot`.
    On graceful shutdown it folds the local journal into the index without
    changing the applied position. On restart it pulls from that position.
 3. Check `GET /readyz` before adding this host to the proxy. Repeat for
@@ -239,5 +239,6 @@ Use the resulting handle's `query_deadline()` when checking the reclaim delay.
 `Lifecycle::is_replica` identifies this role. `Drain::draining()` lets
 background workers stop at handoff. Expose `ServerError::BytesUnavailable`
 as a retryable refusal. Use `ldp::cors::decorate_common` for refusals outside
-the normal CORS layer. `EmbeddedSparqClient::compact` is safe on either role.
+the normal CORS layer. `EmbeddedSparqClient::compact` and `compact_graph` are safe on
+either role.
 A replica refuses `save`. The native binary wires these checks together.
