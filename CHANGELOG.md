@@ -21,11 +21,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
-- **Which graphs a query reads.** `sparq_engine::with_read_trace` (feature `read-trace`)
-  reports the graphs that queries read, across worker threads and under a `DatasetView`.
-  `sparq-server --access-audit-graphs` (feature `access-audit`) writes them to the
-  access-audit sink for each query on `/sparql` (#3376).
-
 - **sparq-engine, sparq-cli, sparq-server, sparq-py:** dates, times and durations as the SPARQL
   community group proposes them in SEP-0002. `+`, `-`, `*` and `/` work with them, by the rules
   of XPath: `?end - ?start` is an `xsd:dayTimeDuration`. `YEAR`, `MONTH`, `DAY`, `TIMEZONE` and
@@ -33,7 +28,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `SUM` and `AVG` add up durations. New are `ADJUST`, which changes the time zone, and casts to
   `xsd:time`, `xsd:duration`, `xsd:dayTimeDuration` and `xsd:yearMonthDuration`. In the library
   this is the opt-in feature `sep-0002`. Before, all of this was an error.
-
+- **Which graphs a query reads.** `sparq_engine::with_read_trace` (feature `read-trace`)
+  reports the graphs that queries read, across worker threads and under a `DatasetView`.
+  `sparq-server --access-audit-graphs` (feature `access-audit`) writes them to the
+  access-audit sink for each query on `/sparql` (#3376).
 - **OWL 2 EL, QL and RL membership** on the full structural model in `sparq-reason-dl`.
   `owl2dl::check_profiles` combines the OWL 2 DL report with the profile grammars and
   EL property chain restrictions. It reports violations with source triple indices,

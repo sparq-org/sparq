@@ -29,7 +29,7 @@ fn integer_tiers_on_private_rows() {
     ] {
         let doc = issue(1, &[("a", first, ty), ("b", second, ty)]);
         let p = evaluate(&r, &[&Imported::import(&doc).unwrap()]);
-        compare(&r, &reference(&[&doc]), &p);
+        compare_expressions(&r, &reference(&[&doc]), &p);
         assert!(valid(&t, p.clone()));
         let s = p.statement.release.select.clone().unwrap();
         assert!(valid(&t, repack(&p, s.clone())));
@@ -45,7 +45,7 @@ fn integer_tiers_on_private_rows() {
 #[test]
 fn double_conversion_precedes_the_operation() {
     // The sum of the exact operands rounds differently from the sum of
-    // the rounded operands. The latter is the default engine's overflow result.
+    // the rounded operands. The latter is the overflow result of canonical answers.
     let r = request_for("(?v + 1025 AS ?n) (?v - 1025 AS ?m)");
     let doc = issue(
         1,
@@ -55,7 +55,7 @@ fn double_conversion_precedes_the_operation() {
         ],
     );
     let p = evaluate(&r, &[&Imported::import(&doc).unwrap()]);
-    compare(&r, &reference(&[&doc]), &p);
+    compare_expressions(&r, &reference(&[&doc]), &p);
     let t = local(r.shape().unwrap());
     assert!(valid(&t, p.clone()));
     let s = p.statement.release.select.clone().unwrap();
@@ -150,7 +150,7 @@ fn private_numeric_proof_binds_truncation_error_and_promoted_result() {
         let rows = &ev.select.as_ref().unwrap().rows;
         assert_eq!(
             bag(rows),
-            bag(&sparq_engine::query(&reference(&[&doc]), &r.query)
+            bag(&sparq_engine::query_with_budget(&reference(&[&doc]), &r.query, &canonical())
                 .unwrap()
                 .rows)
         );
@@ -213,7 +213,7 @@ fn promoted_peers_retain_whole_decimals_in_both_orders() {
         let doc = issue(1, &[("a", value, "integer")]);
         let imported = Imported::import(&doc).unwrap();
         let p = evaluate(&r, &[&imported]);
-        compare(&r, &reference(&[&doc]), &p);
+        compare_expressions(&r, &reference(&[&doc]), &p);
         let s = p.statement.release.select.as_ref().unwrap();
         assert_eq!(s.rows, [expected]);
         assert!(valid(&t, p.clone()));
@@ -306,7 +306,7 @@ fn arithmetic_cost_includes_negation_and_repetition() {
     assert_ne!(a.shape().unwrap(), b.shape().unwrap());
     let doc = payments(1, 1);
     let p = evaluate(&a, &[&Imported::import(&doc).unwrap()]);
-    compare(
+    compare_expressions(
         &a,
         &sparq_core::Graph::load_str(&doc.document, "ntriples").unwrap(),
         &p,

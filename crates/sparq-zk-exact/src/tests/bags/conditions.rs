@@ -64,6 +64,14 @@ pub(super) fn issue(schema: u64, salt: u8, name: &str, facts: &str) -> Credentia
 }
 
 pub(super) fn check(r: &Request, docs: &[&Credential]) -> Relation {
+    check_with(r, docs, compare)
+}
+
+fn check_with(
+    r: &Request,
+    docs: &[&Credential],
+    compare: fn(&Request, &sparq_core::Graph, &Relation),
+) -> Relation {
     let graph = windows::reference(docs);
     let wallet = docs
         .iter()
@@ -493,7 +501,7 @@ fn only_exact_group_totals_count() {
     let mixed = windows::issue(3, &[high, ("b", "1.0", "decimal")]);
     let wide = windows::issue(4, &[("a", "9223372036854775808", "integer"), low]);
     for doc in [&mixed, &wide] {
-        check(&r, &[doc]);
+        check_with(&r, &[doc], compare_expressions);
     }
     let repeated = windows::issue(5, &[high, ("b", high.1, high.2)]);
     for q in [
@@ -502,7 +510,7 @@ fn only_exact_group_totals_count() {
         "SELECT (SUM(?x) AS ?t) { ?s :p ?x FILTER(?s = <urn:a>) }",
     ] {
         let r = admitted(q, 1, NUMERIC_SCHEMA, &[TotalRange]);
-        check(&r, &[&repeated]);
+        check_with(&r, &[&repeated], compare_expressions);
     }
 }
 
