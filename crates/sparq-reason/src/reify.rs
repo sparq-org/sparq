@@ -358,6 +358,16 @@ mod tests {
     }
 
     #[test]
+    fn occurs_needs_a_triple_and_not_only_an_interned_name() {
+        let mut d = Dict::default();
+        let (a, p, b) = (iri(&mut d, "a"), iri(&mut d, "p"), iri(&mut d, "b"));
+        let v = ReifyVocab::intern(&mut d);
+        assert!(!occurs(&d, &[[a, p, b]]));
+        assert!(!occurs(&d, &[]));
+        assert!(occurs(&d, &[[a, p, b], [a, v.object, b]]));
+    }
+
+    #[test]
     fn destructure_recovers_components_and_types_the_reifier() {
         let mut d = Dict::default();
         let (s, p, o, r) = (
@@ -552,6 +562,52 @@ mod tests {
         );
         let q = tt(&mut d, "s", "p", "o");
         assert!(triples.contains(&[r, v.reifies, q]));
+    }
+
+    /// Rules can derive a triple with a literal subject. It exists, so only its kind keeps it
+    /// from being quoted. A blank subject is quoted, a blank predicate is not.
+    #[test]
+    fn construct_quotes_an_existing_triple_only_if_its_terms_fit() {
+        let integer = "http://www.w3.org/2001/XMLSchema#integer";
+        let string = "http://www.w3.org/2001/XMLSchema#string";
+        let mut d = Dict::default();
+        let (s, p, o, r) = (
+            iri(&mut d, "s"),
+            iri(&mut d, "p"),
+            iri(&mut d, "o"),
+            iri(&mut d, "r"),
+        );
+        let blank = d.intern(&Term::BlankNode(oxrdf::BlankNode::new_unchecked("b")));
+        let (five, text) = (
+            d.intern_lit("5", integer, None),
+            d.intern_lit("five", string, None),
+        );
+        assert!(is_inline(five) && !is_inline(text));
+        let v = ReifyVocab::intern(&mut d);
+        for (s, p, quoted) in [
+            (s, p, true),
+            (blank, p, true),
+            (five, p, false),
+            (text, p, false),
+            (s, blank, false),
+            (s, five, false),
+            (s, text, false),
+        ] {
+            let mut triples = vec![
+                [s, p, o],
+                [r, v.subject, s],
+                [r, v.predicate, p],
+                [r, v.object, o],
+            ];
+            let added = step(&mut d, &mut triples, ReifyMode::Bridge);
+            assert_eq!(added, usize::from(quoted));
+            if quoted {
+                let TermParts::Triple(parts) = d.term_parts(triples[4][2]) else {
+                    panic!("not a triple term")
+                };
+                assert_eq!(parts, [s, p, o]);
+            }
+        }
     }
 
     /// sq-afun3: DestructureOnly recovers exactly the reif-dtr conclusions

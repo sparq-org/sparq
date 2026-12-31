@@ -802,6 +802,24 @@ mod tests {
         ))
     }
 
+    /// The three temporal datatypes compare by instant; a date and a date-time never meet,
+    /// and neither do a value with a timezone and one without.
+    #[test]
+    fn temporal_values_are_keyed_by_instant() {
+        let xsd = |local: &str| format!("{XSD}{local}");
+        let eq = |a: (&str, &str), b: (&str, &str)| d_value_eq(a.0, &xsd(a.1), b.0, &xsd(b.1));
+        let noon = ("2024-03-14T12:00:00Z", "dateTime");
+        assert!(eq(noon, ("2024-03-14T13:00:00+01:00", "dateTime")));
+        assert!(eq(noon, ("2024-03-14T13:00:00+01:00", "dateTimeStamp")));
+        assert!(!eq(noon, ("2024-03-14T12:00:01Z", "dateTimeStamp")));
+        assert!(!eq(noon, ("2024-03-14T12:00:00", "dateTime")));
+        assert!(eq(("2024-03-14Z", "date"), ("2024-03-14+00:00", "date")));
+        assert!(!eq(("2024-03-14Z", "date"), ("2024-03-15Z", "date")));
+        assert!(!eq(("2024-03-14Z", "date"), ("2024-03-14T00:00:00Z", "dateTime")));
+        // A date-time stamp needs a timezone.
+        assert!(d_value_key("2024-03-14T12:00:00", &xsd("dateTimeStamp")).is_none());
+    }
+
     /// The load-bearing invariant: integer/decimal value-space equality across
     /// lexical forms, using the CORRECT TYPED (canonical-decimal) comparison — NOT
     /// an f64 fast path.

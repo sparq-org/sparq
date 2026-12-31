@@ -9,8 +9,8 @@ use oxrdf::{NamedNode, Term as OTerm};
 use sparq_core::dict::{Dict, Id};
 use sparq_core::Graph;
 use sparq_reason_dl::owl2dl::model::{
-    AnnotationTarget, Axiom, ClassExpression as CE, DataRange as DR, EntityKind, Individual,
-    Literal, ObjectProperty as OP,
+    AnnotationTarget, AnnotationValue, Axiom, ClassExpression as CE, DataRange as DR, EntityKind,
+    Individual, Literal, ObjectProperty as OP,
 };
 use sparq_reason_dl::owl2dl::{check_dl, extract, ExtractErrorKind, Ontology, ViolationKind};
 
@@ -1787,4 +1787,712 @@ fn an_annotated_deprecation_reads_the_same_with_and_without_the_property_in_the_
     // A reification of an owl:Annotation node still cannot be referenced elsewhere.
     let nested = ":o a owl:Ontology ; rdfs:label \"l\" . _:x a owl:Annotation ; owl:annotatedSource :o ; owl:annotatedProperty rdfs:label ; owl:annotatedTarget \"l\" ; rdfs:comment \"c\" . :i rdfs:seeAlso _:x .";
     assert_eq!(err(nested).kind, ExtractErrorKind::Malformed);
+}
+
+fn refused(body: &str, kind: ExtractErrorKind, detail: &str) {
+    let e = err(&with_decls(body));
+    assert_eq!(e.kind, kind, "{body}: {e}");
+    assert!(e.detail.contains(detail), "{body}: {e}");
+}
+
+#[test]
+fn a_refusal_says_its_kind_and_its_triple() {
+    for (body, text) in [
+        (":a rdfs:foo :b .", "unparsed triple: "),
+        (":A rdfs:subClassOf \"x\" .", "malformed OWL structure: "),
+        (":p rdfs:subPropertyOf :d .", "ambiguous property kind: "),
+        (
+            ":A rdfs:subClassOf <<( :a :p :b )>> .",
+            "unsupported construct: ",
+        ),
+    ] {
+        let e = err(&with_decls(body)).to_string();
+        assert!(e.starts_with(text), "{e}");
+        assert!(e.contains(" <http://ex/"), "{e}");
+    }
+}
+
+// ============================== kinds of undeclared properties ==============================
+
+/// How the undeclared `:u` was read, from its assertion `:a :u :b`.
+fn kind_of_u(body: &str) -> &'static str {
+    let (d, _, o) = ok(&with_decls(&format!("{body} :a :u :b .")));
+    let u = ex(&d, "u");
+    let mut kinds = o.axioms.iter().filter_map(|r| match r.axiom {
+        Axiom::ObjectPropertyAssertion(OP::Named(p), ..) if p == u => Some("object"),
+        Axiom::DataPropertyAssertion(p, ..) if p == u => Some("data"),
+        Axiom::AnnotationAssertion(p, ..) if p == u => Some("annotation"),
+        _ => None,
+    });
+    let kind = kinds.next().expect("an assertion");
+    assert_eq!(kinds.next(), None);
+    assert_eq!(o.notes.len(), usize::from(kind == "annotation"), "{body}");
+    kind
+}
+
+/// A logical axiom about an undeclared property makes its assertions logical, whatever the
+/// axiom is.
+#[test]
+fn any_logical_use_makes_an_assertion_logical() {
+    for body in [
+        ":u rdfs:domain :A .",
+        ":u rdfs:range :B .",
+        ":u rdfs:range :undeclared .",
+        ":u rdfs:subPropertyOf :w .",
+        ":w rdfs:subPropertyOf :u .",
+        ":u owl:equivalentProperty :w .",
+        ":w owl:equivalentProperty :u .",
+        ":u owl:propertyDisjointWith :w .",
+        ":w owl:propertyDisjointWith :u .",
+        ":u owl:inverseOf :w .",
+        ":w owl:inverseOf :u .",
+        ":u owl:propertyChainAxiom ( :p :q ) .",
+        ":p owl:propertyChainAxiom ( :q :u ) .",
+        ":u a owl:FunctionalProperty .",
+        ":u a owl:InverseFunctionalProperty .",
+        ":u a owl:TransitiveProperty .",
+        ":u a owl:SymmetricProperty .",
+        ":u a owl:AsymmetricProperty .",
+        ":u a owl:ReflexiveProperty .",
+        ":u a owl:IrreflexiveProperty .",
+        ":A rdfs:subClassOf [ a owl:Restriction ; owl:onProperty :u ; owl:maxCardinality 1 ] .",
+        "[ a owl:NegativePropertyAssertion ; owl:sourceIndividual :a ; owl:assertionProperty :u ;
+           owl:targetIndividual :c ] .",
+    ] {
+        // `:w` is in the same position, so something has to settle it too.
+        let w = if body.contains(":w") {
+            ":a :w :b ."
+        } else {
+            ""
+        };
+        assert_eq!(kind_of_u(&format!("{body} {w}")), "object", "{body}");
+    }
+    for body in ["", ":u a :A .", ":u rdfs:label \"u\" .", ":u :p :b ."] {
+        assert_eq!(kind_of_u(body), "annotation", "{body}");
+    }
+    // The object of the assertion decides.
+    let (d, _, o) = ok(&with_decls(":u a owl:FunctionalProperty . :a :u 1 ."));
+    let u = ex(&d, "u");
+    assert!(logical(&o).contains(&Axiom::FunctionalDataProperty(u)));
+}
+
+/// The filler of a restriction, or a range, settles the kind of an undeclared property.
+#[test]
+fn fillers_and_ranges_settle_the_kind_of_a_property() {
+    let classes = [
+        ":A",
+        "owl:Thing",
+        "owl:Nothing",
+        "[ a owl:Class ; owl:unionOf ( :A :B ) ]",
+        "[ owl:complementOf :A ]",
+        "[ owl:oneOf ( :a :b ) ]",
+        "[ a owl:Restriction ; owl:onProperty :p ; owl:hasSelf true ]",
+    ];
+    let ranges = [
+        "xsd:integer",
+        "rdfs:Literal",
+        "[ a rdfs:Datatype ; owl:unionOf ( xsd:integer xsd:string ) ]",
+        "[ owl:datatypeComplementOf xsd:integer ]",
+        "[ owl:onDatatype xsd:integer ; owl:withRestrictions ( [ xsd:minInclusive 1 ] ) ]",
+        "[ owl:oneOf ( 1 2 ) ]",
+        "[ a owl:DataRange ; owl:oneOf ( 1 2 ) ]",
+        "[ a owl:DataRange ; owl:oneOf () ]",
+    ];
+    let restriction = |p: &str, f: &str| {
+        format!(":A rdfs:subClassOf [ a owl:Restriction ; owl:onProperty :u ; {p} {f} ] .")
+    };
+    for (fillers, object) in [(&classes[..], true), (&ranges[..], false)] {
+        for filler in fillers {
+            let on = if object {
+                "owl:onClass"
+            } else {
+                "owl:onDataRange"
+            };
+            for body in [
+                restriction("owl:someValuesFrom", filler),
+                restriction("owl:allValuesFrom", filler),
+                restriction("owl:maxQualifiedCardinality 1 ;", &format!("{on} {filler}")),
+                format!(":u rdfs:range {filler} ."),
+            ] {
+                let (d, _, o) = ok(&with_decls(&body));
+                let u = ex(&d, "u");
+                let named = OP::Named(u);
+                let read = match &logical(&o)[..] {
+                    [Axiom::SubClassOf(
+                        _,
+                        CE::SomeValuesFrom(p, _)
+                        | CE::AllValuesFrom(p, _)
+                        | CE::MaxCardinality(1, p, _),
+                    )] => *p == named && object,
+                    [Axiom::SubClassOf(
+                        _,
+                        CE::DataSomeValuesFrom(p, _)
+                        | CE::DataAllValuesFrom(p, _)
+                        | CE::DataMaxCardinality(1, p, _),
+                    )] => *p == u && !object,
+                    [Axiom::ObjectPropertyRange(p, _)] => *p == named && object,
+                    [Axiom::DataPropertyRange(p, _)] => *p == u && !object,
+                    _ => false,
+                };
+                assert!(read, "{body}: {:?}", logical(&o));
+            }
+        }
+    }
+    for body in [
+        restriction("owl:hasValue", ":a"),
+        restriction("owl:hasSelf", "true"),
+        restriction("owl:hasValue", "1"),
+    ] {
+        ok(&with_decls(&body));
+    }
+    // Each of the two properties of an inverse gets its kind from the other.
+    for pair in [":u owl:inverseOf :w .", ":w owl:inverseOf :u ."] {
+        let (_, _, o) = ok(&with_decls(&format!(
+            "{pair} {}",
+            restriction("owl:maxCardinality", "1")
+        )));
+        assert_eq!(logical(&o).len(), 2);
+    }
+    // These settle nothing.
+    for filler in [
+        ":undeclared",
+        "\"x\"",
+        "[ a owl:Thing ]",
+        "[ owl:oneOf ( :a 1 ) ]",
+    ] {
+        for body in [
+            restriction("owl:someValuesFrom", filler),
+            format!(":u rdfs:range {filler} ."),
+        ] {
+            let e = err(&with_decls(&body));
+            assert_eq!(e.kind, ExtractErrorKind::Ambiguous, "{body}: {e}");
+        }
+    }
+}
+
+/// Every characteristic that only object properties have gives the kind on to a subproperty.
+#[test]
+fn characteristics_settle_the_kind_of_other_properties() {
+    for class in [
+        "Asymmetric",
+        "Reflexive",
+        "Irreflexive",
+        "InverseFunctional",
+        "Transitive",
+        "Symmetric",
+    ] {
+        let (d, _, o) = ok(&format!(
+            ":u a owl:{class}Property . :w rdfs:subPropertyOf :u ."
+        ));
+        let sub = Axiom::SubObjectPropertyOf(vec![OP::Named(ex(&d, "w"))], OP::Named(ex(&d, "u")));
+        assert!(logical(&o).contains(&sub), "{class}");
+    }
+    // Written or implied, a declaration is there once.
+    for class in ["InverseFunctional", "Transitive", "Symmetric"] {
+        for written in ["", ", owl:ObjectProperty"] {
+            let (d, _, o) = ok(&format!(":u a owl:{class}Property {written} ."));
+            let declaration = Axiom::Declaration(EntityKind::ObjectProperty, ex(&d, "u"));
+            let n = o.axioms.iter().filter(|r| r.axiom == declaration).count();
+            assert_eq!(n, 1, "{class} {written}");
+        }
+    }
+}
+
+#[test]
+fn properties_of_two_kinds_are_not_related() {
+    let ap = ":n a owl:AnnotationProperty . ";
+    for axiom in [
+        "rdfs:subPropertyOf",
+        "owl:equivalentProperty",
+        "owl:propertyDisjointWith",
+    ] {
+        for (a, b) in [(":p", ":d"), (":p", ":n"), (":d", ":n")] {
+            for (a, b) in [(a, b), (b, a)] {
+                let body = format!("{ap} {a} {axiom} {b} .");
+                refused(&body, ExtractErrorKind::Ambiguous, "different kinds");
+            }
+        }
+        let body = format!(":u {axiom} :w .");
+        refused(
+            &body,
+            ExtractErrorKind::Ambiguous,
+            "neither property's kind",
+        );
+    }
+    // The domain and range of an annotation property are names.
+    for body in [
+        ":n rdfs:domain _:b .",
+        ":n rdfs:range _:b .",
+        ":n rdfs:range \"x\" .",
+    ] {
+        refused(
+            &format!("{ap} {body}"),
+            ExtractErrorKind::Malformed,
+            "two IRIs",
+        );
+    }
+    let (_, _, o) = ok(&with_decls(&format!(
+        "{ap} :n rdfs:domain :A ; rdfs:range :x ."
+    )));
+    assert!(logical(&o).is_empty());
+}
+
+// ============================== shapes of nodes ==============================
+
+#[test]
+fn restrictions_are_refused_when_their_parts_do_not_fit() {
+    use ExtractErrorKind::{Malformed, Unsupported};
+    for (parts, kind, detail) in [
+        (
+            ":p ; owl:someValuesFrom :A , :B",
+            Malformed,
+            "two values on the same node",
+        ),
+        (
+            ":p ; owl:someValuesFrom :A ; owl:onClass :B",
+            Malformed,
+            "require a qualified cardinality",
+        ),
+        (
+            ":d ; owl:maxCardinality 1 ; owl:onDataRange xsd:integer",
+            Malformed,
+            "require a qualified cardinality",
+        ),
+        (
+            ":d ; owl:maxQualifiedCardinality 1 ; owl:onClass :A",
+            Malformed,
+            "owl:onClass on a data property restriction",
+        ),
+        (
+            ":p ; owl:maxQualifiedCardinality 1 ; owl:onDataRange xsd:integer",
+            Malformed,
+            "owl:onDataRange on an object property restriction",
+        ),
+        (
+            ":d ; owl:someValuesFrom :A",
+            Malformed,
+            "where a data range is required",
+        ),
+        (
+            ":p ; owl:maxCardinality 1000001",
+            Unsupported,
+            "above the supported maximum",
+        ),
+        (
+            ":p ; owl:maxCardinality 4294967297",
+            Unsupported,
+            "above the supported maximum",
+        ),
+    ] {
+        let body = format!(":A rdfs:subClassOf [ a owl:Restriction ; owl:onProperty {parts} ] .");
+        refused(&body, kind, detail);
+    }
+    let (d, _, o) = ok(&with_decls(
+        ":A rdfs:subClassOf [ a owl:Restriction ; owl:onProperty :p ; owl:maxCardinality 1000000 ] .",
+    ));
+    let p = OP::Named(ex(&d, "p"));
+    let most = CE::MaxCardinality(1_000_000, p, Box::new(CE::Thing));
+    assert_eq!(
+        logical(&o),
+        [Axiom::SubClassOf(CE::Class(ex(&d, "A")), most)]
+    );
+    refused(
+        ":A rdfs:subClassOf [ a owl:Restriction ; owl:someValuesFrom :A ;
+             owl:onProperty [ owl:inverseOf :p , :q ] ] .",
+        Unsupported,
+        "multiple owl:inverseOf",
+    );
+}
+
+#[test]
+fn has_self_takes_the_boolean_true() {
+    for (value, read) in [
+        ("true", true),
+        ("\"1\"^^xsd:boolean", true),
+        ("false", false),
+        ("\"0\"^^xsd:boolean", false),
+        ("\"true\"", false),
+        ("1", false),
+        ("\"TRUE\"^^xsd:boolean", false),
+    ] {
+        let body = with_decls(&format!(
+            ":A rdfs:subClassOf [ a owl:Restriction ; owl:onProperty :p ; owl:hasSelf {value} ] ."
+        ));
+        if read {
+            let (d, _, o) = ok(&body);
+            let own = CE::HasSelf(OP::Named(ex(&d, "p")));
+            assert_eq!(
+                logical(&o),
+                [Axiom::SubClassOf(CE::Class(ex(&d, "A")), own)]
+            );
+        } else {
+            assert_eq!(err(&body).kind, ExtractErrorKind::Malformed, "{value}");
+        }
+    }
+}
+
+#[test]
+fn facets_and_list_cells_are_blank_nodes() {
+    use ExtractErrorKind::{Malformed, Unparsed, Unsupported};
+    let range = |facet: &str| {
+        format!(
+            ":d rdfs:range [ a rdfs:Datatype ; owl:onDatatype xsd:integer ;
+                 owl:withRestrictions ( {facet} ) ] ."
+        )
+    };
+    ok(&with_decls(&format!(
+        "{} _:f xsd:minInclusive 1 .",
+        range("_:f")
+    )));
+    for (body, kind) in [
+        (
+            format!("{} :f xsd:minInclusive 1 .", range(":f")),
+            Malformed,
+        ),
+        (range("[]"), Malformed),
+        (range("\"f\""), Malformed),
+        (
+            range("[ xsd:minInclusive 1 ; xsd:maxInclusive 2 ]"),
+            Unsupported,
+        ),
+    ] {
+        let e = err(&with_decls(&body));
+        assert_eq!(e.kind, kind, "{body}: {e}");
+    }
+    // A list with a name in it isn't a list, even if its triples are all there.
+    for (cells, list) in [
+        (":l rdf:first :B ; rdf:rest ( :C ) .", ":l"),
+        (
+            "_:l rdf:first :B ; rdf:rest :m . :m rdf:first :C ; rdf:rest () .",
+            "_:l",
+        ),
+        ("", "\"x\""),
+    ] {
+        let body = format!(":A owl:equivalentClass [ owl:unionOf {list} ] . {cells}");
+        refused(&body, Malformed, "is not a blank node");
+    }
+    refused(":a a rdf:List .", Unparsed, "an rdf:List typing");
+    // Typings on their own are parts that no axiom uses.
+    for body in [
+        "[] a owl:Restriction .",
+        "[] a owl:DataRange .",
+        "[] a rdfs:Datatype .",
+    ] {
+        refused(body, Unparsed, "structural triple");
+    }
+}
+
+/// An OWL 1 file defines a class by putting the parts on its name.
+#[test]
+fn a_named_class_can_be_defined_in_place() {
+    for (definition, class) in [
+        ("owl:intersectionOf ( :B :C )", 0),
+        ("owl:unionOf ( :B :C )", 1),
+        ("owl:complementOf :B", 2),
+        ("owl:oneOf ( :b :c )", 3),
+    ] {
+        let (d, _, o) = ok(&with_decls(&format!(":A {definition} .")));
+        let [b, c] = ["B", "C"].map(|n| CE::Class(ex(&d, n)));
+        let class = match class {
+            0 => CE::IntersectionOf(vec![b, c]),
+            1 => CE::UnionOf(vec![b, c]),
+            2 => CE::ComplementOf(Box::new(b)),
+            _ => CE::OneOf(["b", "c"].map(|n| Individual::Named(ex(&d, n))).to_vec()),
+        };
+        let expected = Axiom::EquivalentClasses(vec![CE::Class(ex(&d, "A")), class]);
+        assert_eq!(logical(&o), [expected], "{definition}");
+    }
+}
+
+/// The kind of the property and the kind of the target go together.
+#[test]
+fn negative_assertions_need_the_right_target() {
+    let not = |p: &str, target: &str| {
+        with_decls(&format!(
+            "[ a owl:NegativePropertyAssertion ; owl:sourceIndividual :a ;
+               owl:assertionProperty {p} ; {target} ] ."
+        ))
+    };
+    ok(&not(":p", "owl:targetIndividual :b"));
+    ok(&not(":d", "owl:targetValue 1"));
+    for (p, target) in [
+        (":p", "owl:targetValue 1"),
+        (":d", "owl:targetIndividual :b"),
+    ] {
+        let e = err(&not(p, target));
+        assert_eq!(e.kind, ExtractErrorKind::Ambiguous, "{p} {target}: {e}");
+    }
+}
+
+/// Names of the reserved vocabularies that mean nothing as a property.
+#[test]
+fn only_facets_of_the_xsd_vocabulary_are_no_properties() {
+    let (d, _, o) = ok(&with_decls(":a xsd:integer 5 ."));
+    assert_eq!(o.notes.len(), 1);
+    assert!(check_dl(&d, &o)
+        .violations
+        .iter()
+        .any(|v| v.kind == ViolationKind::ReservedVocabulary));
+    for p in ["xsd:minInclusive", "owl:foo", "rdf:foo", "rdfs:foo"] {
+        let e = err(&with_decls(&format!(":a {p} 5 .")));
+        assert_eq!(e.kind, ExtractErrorKind::Unparsed, "{p}");
+    }
+}
+
+/// Expressions can be nested about 64 deep, in every way of nesting them, and whether a part
+/// is used once or often.
+#[test]
+fn every_nesting_counts_towards_the_depth() {
+    let wraps = [
+        ("[ a owl:Class ; owl:complementOf ", " ]"),
+        ("[ a owl:Class ; owl:unionOf ( :B ", " ) ]"),
+        ("[ a owl:Class ; owl:intersectionOf ( :B ", " ) ]"),
+        ("[ a owl:Restriction ; owl:onProperty :p ; owl:someValuesFrom ", " ]"),
+        ("[ a owl:Restriction ; owl:onProperty :p ; owl:allValuesFrom ", " ]"),
+        (
+            "[ a owl:Restriction ; owl:onProperty :p ; owl:maxQualifiedCardinality 1 ; owl:onClass ",
+            " ]",
+        ),
+    ];
+    let data = [
+        ("[ a rdfs:Datatype ; owl:datatypeComplementOf ", " ]"),
+        ("[ a rdfs:Datatype ; owl:unionOf ( xsd:string ", " ) ]"),
+        (
+            "[ a rdfs:Datatype ; owl:intersectionOf ( xsd:string ",
+            " ) ]",
+        ),
+    ];
+    let nest = |(open, close): (&str, &str), n: usize, inner: &str| {
+        format!("{}{inner}{}", open.repeat(n), close.repeat(n))
+    };
+    let check = |body: String, fits: bool| {
+        let (d, t) = parse(&with_decls(&body));
+        match extract(&d, &t) {
+            Ok(_) => assert!(fits, "{body}"),
+            Err(e) => {
+                assert!(!fits, "{body}: {e}");
+                assert_eq!(e.kind, ExtractErrorKind::Unsupported);
+                assert!(e.detail.contains("nested too deeply"), "{e}");
+            }
+        }
+    };
+    let on_d = "[ a owl:Restriction ; owl:onProperty :d ; owl:someValuesFrom ";
+    for (n, fits) in [(60, true), (70, false), (75, false)] {
+        for wrap in wraps {
+            check(
+                format!(":A rdfs:subClassOf {} .", nest(wrap, n, ":C")),
+                fits,
+            );
+            // Half of it is read before, twice.
+            check(
+                format!(
+                    ":A rdfs:subClassOf _:s . :B rdfs:subClassOf _:s . _:s owl:complementOf {} .
+                     :C rdfs:subClassOf {} .",
+                    nest(wrap, 29, ":C"),
+                    nest(wrap, n - 30, "_:s"),
+                ),
+                fits,
+            );
+        }
+        for wrap in data {
+            let inner = format!("{on_d} {} ]", nest(wrap, 30, "xsd:integer"));
+            check(
+                format!(":A rdfs:subClassOf {} .", nest(wraps[0], n - 31, &inner)),
+                fits,
+            );
+            check(
+                format!(":d rdfs:range {} .", nest(wrap, n, "xsd:integer")),
+                fits,
+            );
+            check(
+                format!(
+                    ":d rdfs:range _:s . :e rdfs:range _:s .
+                     _:s a rdfs:Datatype ; owl:datatypeComplementOf {} . :d rdfs:range {} .",
+                    nest(wrap, 29, "xsd:integer"),
+                    nest(wrap, n - 30, "_:s"),
+                ),
+                fits,
+            );
+        }
+    }
+}
+
+// ============================== the ontology and its annotations ==============================
+
+#[test]
+fn two_headers_are_both_named() {
+    let (d, t) = parse(":x a :A . :o a owl:Ontology . :o rdfs:label \"o\" . :o2 a owl:Ontology .");
+    let e = extract(&d, &t).unwrap_err();
+    assert_eq!(e.kind, ExtractErrorKind::Malformed);
+    assert_eq!(e.triples, [1, 3]);
+}
+
+/// Only the typing of a redundant header is dropped.
+#[test]
+fn a_redundant_header_keeps_its_other_triples() {
+    let (d, _, o) = ok(&with_decls(
+        ":o a owl:Ontology ; :w :o2 . :w a owl:OntologyProperty .
+         :o2 a owl:Ontology , :A ; :p :b .",
+    ));
+    let o2 = Individual::Named(ex(&d, "o2"));
+    let b = Individual::Named(ex(&d, "b"));
+    let axioms = logical(&o);
+    assert_eq!(axioms.len(), 2);
+    assert!(axioms.contains(&Axiom::ClassAssertion(CE::Class(ex(&d, "A")), o2)));
+    let p = OP::Named(ex(&d, "p"));
+    assert!(axioms.contains(&Axiom::ObjectPropertyAssertion(p, o2, b)));
+}
+
+#[test]
+fn reification_nodes_are_named_only_by_their_annotations() {
+    let why = "[ a owl:Axiom ; owl:annotatedSource :A ; owl:annotatedProperty rdfs:subClassOf ;
+                 owl:annotatedTarget :B ; rdfs:comment \"why\" ]";
+    let named = why.replacen("[", "_:why", 1).replace(" ]", " .");
+    let base = format!(":A rdfs:subClassOf :B . {named}");
+    ok(&with_decls(&base));
+    ok(&with_decls(&format!(
+        "{base} [ a owl:Annotation ; owl:annotatedSource _:why ; owl:annotatedProperty rdfs:comment ;
+                  owl:annotatedTarget \"why\" ; rdfs:label \"l\" ] ."
+    )));
+    for (class, source, target) in [
+        ("Axiom", "_:why", "\"why\""),
+        ("Annotation", ":A", "_:why"),
+        ("Axiom", ":A", "_:why"),
+    ] {
+        refused(
+            &format!(
+                "{base} [ a owl:{class} ; owl:annotatedSource {source} ;
+                          owl:annotatedProperty rdfs:comment ; owl:annotatedTarget {target} ;
+                          rdfs:label \"l\" ] ."
+            ),
+            ExtractErrorKind::Unsupported,
+            "referenced outside its annotations",
+        );
+    }
+}
+
+/// Table 6 supplies some declarations, and a reification can name one of those.
+#[test]
+fn reifications_of_implicit_declarations_are_unsupported() {
+    use ExtractErrorKind::{Malformed, Unsupported};
+    let on = |class: &str| {
+        format!(
+            "[ a owl:Axiom ; owl:annotatedSource :u ; owl:annotatedProperty rdf:type ;
+               owl:annotatedTarget owl:{class} ; rdfs:comment \"c\" ] ."
+        )
+    };
+    for (typing, class, kind) in [
+        ("TransitiveProperty", "ObjectProperty", Unsupported),
+        ("SymmetricProperty", "ObjectProperty", Unsupported),
+        ("InverseFunctionalProperty", "ObjectProperty", Unsupported),
+        ("AsymmetricProperty", "ObjectProperty", Malformed),
+        ("TransitiveProperty", "DatatypeProperty", Malformed),
+        ("TransitiveProperty", "AnnotationProperty", Malformed),
+        ("OntologyProperty", "AnnotationProperty", Unsupported),
+        ("OntologyProperty", "ObjectProperty", Malformed),
+        ("OntologyProperty", "Class", Malformed),
+        ("Class", "AnnotationProperty", Malformed),
+    ] {
+        let e = err(&format!(":u a owl:{typing} . {}", on(class)));
+        assert_eq!(e.kind, kind, "{typing} {class}: {e}");
+        assert_eq!(e.triples.len(), 4);
+    }
+    // Another property than rdf:type declares nothing.
+    let e = err(
+        ":u a owl:TransitiveProperty . [ a owl:Axiom ; owl:annotatedSource :u ;
+         owl:annotatedProperty rdfs:seeAlso ; owl:annotatedTarget owl:ObjectProperty ] .",
+    );
+    assert_eq!(e.kind, Malformed);
+}
+
+/// Annotations of annotations are found in whatever order their nodes come.
+#[test]
+fn annotations_nest_in_any_order() {
+    let n = 4;
+    let node = |i: usize| {
+        let source = if i == 0 {
+            ":a".into()
+        } else {
+            format!("_:n{}", i - 1)
+        };
+        let target = if i == 0 {
+            "c".into()
+        } else {
+            format!("l{}", i - 1)
+        };
+        let p = if i == 0 { "rdfs:comment" } else { "rdfs:label" };
+        format!(
+            "_:n{i} a owl:Annotation ; owl:annotatedSource {source} ; owl:annotatedProperty {p} ;
+                    owl:annotatedTarget \"{target}\" ; rdfs:label \"l{i}\" ."
+        )
+    };
+    for backwards in [false, true] {
+        let mut nodes: Vec<String> = (0..n).map(node).collect();
+        if backwards {
+            nodes.reverse();
+        }
+        let body = format!(
+            ":x a :A . :a rdfs:label \"a\" . :a rdfs:comment \"c\" . {}",
+            nodes.concat()
+        );
+        let (d, t, o) = ok(&with_decls(&body));
+        assert_eq!(o.annotations.len(), n);
+        let label = |i: usize| {
+            let text = format!("l{i}");
+            o.annotations
+                .iter()
+                .position(|a| matches!(&a.value, AnnotationValue::Literal(l) if l.lexical == text))
+                .expect("read")
+        };
+        let AnnotationTarget::Axiom(j) = o.annotations[label(0)].target else {
+            panic!("an annotation of the assertion");
+        };
+        let comment = iri(&d, "http://www.w3.org/2000/01/rdf-schema#comment");
+        assert_eq!(t[j][..2], [ex(&d, "a"), comment]);
+        for i in 1..n {
+            let target = &o.annotations[label(i)].target;
+            assert_eq!(*target, AnnotationTarget::Annotation(label(i - 1)));
+        }
+        // One that names nothing, next to others that do.
+        refused(
+            &format!("{body} {}", node(9)),
+            ExtractErrorKind::Malformed,
+            "an annotation that is not in the graph",
+        );
+    }
+    // An assertion of an object property is no annotation, nor is a missing triple one.
+    for (p, target) in [(":p", ":b"), ("rdfs:comment", "\"other\"")] {
+        refused(
+            &format!(
+                ":a :p :b ; rdfs:comment \"c\" .
+                 [ a owl:Annotation ; owl:annotatedSource :a ; owl:annotatedProperty {p} ;
+                   owl:annotatedTarget {target} ; rdfs:label \"l\" ] ."
+            ),
+            ExtractErrorKind::Malformed,
+            "an annotation that is not in the graph",
+        );
+    }
+}
+
+/// The axioms about individuals are the assertions, positive and negative.
+#[test]
+fn assertions_are_told_from_other_axioms() {
+    let not = |p: &str, target: &str| {
+        format!(
+            "[ a owl:NegativePropertyAssertion ; owl:sourceIndividual :a ;
+               owl:assertionProperty {p} ; {target} ] ."
+        )
+    };
+    let (_, _, o) = ok(&with_decls(&format!(
+        ":a a :A ; owl:sameAs :b ; owl:differentFrom :c ; :p :b ; :d 1 . {} {}",
+        not(":p", "owl:targetIndividual :c"),
+        not(":d", "owl:targetValue 2"),
+    )));
+    let assertions = o.axioms.iter().filter(|r| r.axiom.is_assertion());
+    assert_eq!(assertions.count(), 7);
+    assert_eq!(logical(&o).len(), 7);
+    let (_, _, o) = ok(&with_decls(
+        ":A rdfs:subClassOf :B . :p rdfs:subPropertyOf :q . :a rdfs:label \"a\" .",
+    ));
+    assert!(o.axioms.len() > 3 && o.axioms.iter().all(|r| !r.axiom.is_assertion()));
 }

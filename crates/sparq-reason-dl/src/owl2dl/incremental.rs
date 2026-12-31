@@ -271,4 +271,59 @@ mod tests {
         }
         assert_eq!(c.dict.len(), size);
     }
+
+    /// Ids that have no counterpart take their entries with them, and nothing else.
+    #[test]
+    fn a_mapped_answer_drops_what_has_no_counterpart() {
+        let c = Classification {
+            unsatisfiable: vec![1, 2, 3],
+            subsumptions: vec![(1, 2), (2, 3), (3, 1), (3, 4)],
+            inferred: vec![(2, 3), (3, 4)],
+        };
+        let without_two = remap(&c, &mut |i| if i == 2 { NO_ID } else { 10 - i });
+        assert_eq!(without_two.unsatisfiable, [7, 9]);
+        assert_eq!(without_two.subsumptions, [(7, 6), (7, 9)]);
+        assert_eq!(without_two.inferred, [(7, 6)]);
+    }
+
+    /// What the last answer says about the old axioms isn't worked out again.
+    #[test]
+    fn an_extension_takes_fewer_steps() {
+        let mut body = String::from(":C0 a owl:Class .");
+        for i in 1..12 {
+            body += &format!(
+                ":C{i} a owl:Class ; rdfs:subClassOf [ a owl:Class ;
+                     owl:intersectionOf ( :C{} [ a owl:Class ; owl:unionOf ( :A :B ) ] ) ] .",
+                i - 1
+            );
+        }
+        let (d, o) = read(&body);
+        let (d2, o2) = read(&format!("{body} :D a owl:Class ; rdfs:subClassOf :C3 ."));
+        let decided = |known: bool, max_steps| {
+            let mut c = IncrementalChecker::new();
+            if known {
+                c.check(&d, &o, Budget::default());
+            }
+            let budget = Budget {
+                max_steps,
+                ..Budget::default()
+            };
+            c.check(&d2, &o2, budget).0.classification.is_some()
+        };
+        // The least number of steps that is enough.
+        let steps = |known| {
+            let (mut few, mut enough) = (0, 1 << 20);
+            while few < enough {
+                let middle = (few + enough) / 2;
+                if decided(known, middle) {
+                    enough = middle;
+                } else {
+                    few = middle + 1;
+                }
+            }
+            enough
+        };
+        let (known, fresh) = (steps(true), steps(false));
+        assert!(known < fresh, "{known} {fresh}");
+    }
 }

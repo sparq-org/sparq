@@ -1274,6 +1274,89 @@ mod tests {
         assert_eq!(outer.next(), None);
     }
 
+    #[cfg(any(feature = "datalog", feature = "rif-core"))]
+    #[test]
+    fn a_probe_without_a_predicate_checks_subject_and_object() {
+        let mut store = super::FactStore::default();
+        let rows = [[1, 2, 3], [1, 4, 5], [6, 4, 3], [1, 4, 3]];
+        for row in rows {
+            assert!(store.insert(row));
+        }
+        let found = |s, o| store.probe([s, None, o]).copied().collect::<Vec<_>>();
+        assert_eq!(found(None, None), rows);
+        assert_eq!(found(Some(1), None), [rows[0], rows[1], rows[3]]);
+        assert_eq!(found(None, Some(3)), [rows[0], rows[2], rows[3]]);
+        assert_eq!(found(Some(1), Some(3)), [rows[0], rows[3]]);
+        assert!(found(Some(6), Some(5)).is_empty());
+    }
+
+    #[cfg(feature = "datalog")]
+    #[test]
+    fn atoms_that_share_only_an_outer_variable_are_searched_apart() {
+        use super::{CTerm, NotGroup};
+        let atom = |s, o| [CTerm::Var(s), CTerm::Const(0), CTerm::Var(o)];
+        let outer = [0].into_iter().collect();
+        let sizes = |atoms: &[[CTerm; 3]]| -> Vec<usize> {
+            let parts = NotGroup::split(atoms.to_vec(), &outer);
+            parts.iter().map(|part| part.pats.len()).collect()
+        };
+        assert_eq!(sizes(&[atom(0, 1), atom(0, 2)]), [1, 1]);
+        assert_eq!(sizes(&[atom(0, 1), atom(1, 2)]), [2]);
+        assert_eq!(sizes(&[atom(0, 1), atom(0, 2), atom(2, 1)]), [3]);
+    }
+
+    #[cfg(feature = "compiled-rules")]
+    #[test]
+    fn ids_without_a_record_have_no_components_and_only_names_and_literals_a_term() {
+        use super::{model_term, triple_components};
+        use crate::n3::Term;
+        use sparq_core::dict::{is_inline, Dict, NO_ID};
+        const XSD: &str = "http://www.w3.org/2001/XMLSchema#";
+
+        let mut dict = Dict::new();
+        let name = oxrdf::NamedNode::new_unchecked("http://ex/a");
+        let a = dict.intern_iri("http://ex/a");
+        let five = dict.intern_lit("5", &format!("{XSD}integer"), None);
+        let text = dict.intern_lit("five", &format!("{XSD}string"), None);
+        let tagged = oxrdf::Literal::new_language_tagged_literal_unchecked("five", "en");
+        let tagged = dict.intern(&oxrdf::Term::Literal(tagged));
+        let quoted = oxrdf::Triple::new(name.clone(), name.clone(), name);
+        let quoted = dict.intern(&oxrdf::Term::Triple(Box::new(quoted)));
+        let blank = oxrdf::BlankNode::new_unchecked("b");
+        let blank = dict.intern(&oxrdf::Term::BlankNode(blank));
+
+        assert!(is_inline(five));
+        for id in [NO_ID, a, five, text, blank] {
+            assert_eq!(triple_components(&dict, id), None);
+        }
+        assert_eq!(triple_components(&dict, quoted), Some([a; 3]));
+
+        let lit = |value: &str, datatype: String, language: Option<&str>| {
+            Some(Term::Lit(
+                value.into(),
+                datatype,
+                language.map(str::to_owned),
+            ))
+        };
+        let lang = "http://www.w3.org/1999/02/22-rdf-syntax-ns#langString";
+        assert_eq!(model_term(&dict, a), Some(Term::Iri("http://ex/a".into())));
+        assert_eq!(
+            model_term(&dict, five),
+            lit("5", format!("{XSD}integer"), None)
+        );
+        assert_eq!(
+            model_term(&dict, text),
+            lit("five", format!("{XSD}string"), None)
+        );
+        assert_eq!(
+            model_term(&dict, tagged),
+            lit("five", lang.into(), Some("en"))
+        );
+        for id in [blank, quoted] {
+            assert_eq!(model_term(&dict, id), None);
+        }
+    }
+
     #[cfg(feature = "rif-core")]
     #[test]
     fn rif_recursion_visits_linear_candidates() {

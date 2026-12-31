@@ -384,3 +384,160 @@ fn probe_deletion(
     }
     Some(None)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::super::model::ClassExpression as C;
+    use super::*;
+    use std::cell::Cell;
+
+    /// Axioms `Cᵢ ⊑ Cᵢ`, each told apart by its class, with a declaration after every third.
+    fn ontology(n: usize) -> Ontology {
+        let mut onto = Ontology::default();
+        for i in 0..n as Id {
+            let class = || C::Class(i);
+            let mut axioms = vec![Axiom::SubClassOf(class(), class())];
+            if i % 3 == 2 {
+                axioms.push(Axiom::Declaration(EntityKind::Class, i));
+            }
+            onto.axioms
+                .extend(axioms.into_iter().map(|axiom| AxiomRecord {
+                    axiom,
+                    source: vec![i as usize],
+                }));
+        }
+        onto
+    }
+
+    fn left(onto: &Ontology) -> Vec<usize> {
+        onto.logical_axioms().map(|a| a.source[0]).collect()
+    }
+
+    /// Minimizes `n` axioms of which only `needed` matter, with at most `checks` checks for
+    /// this goal and `goals - 1` more. Returns the axioms left and the checks used.
+    fn run(n: usize, needed: &[usize], checks: usize, goals: usize) -> (Option<Vec<usize>>, usize) {
+        let mut onto = ontology(n);
+        let declared = onto.axioms.len() - n;
+        let (mut remaining, probes) = (checks, Cell::new(0));
+        let done = minimize(&mut onto, &mut remaining, goals, NO_ID, |onto| {
+            probes.set(probes.get() + 1);
+            let left = left(onto);
+            assert!(left.len() < n, "the whole ontology needs no check");
+            Some(needed.iter().all(|i| left.contains(i)))
+        });
+        // Declarations are never removed, and every check is counted.
+        assert_eq!(onto.axioms.len(), left(&onto).len() + declared);
+        assert_eq!(checks - remaining, probes.get());
+        (done.map(|()| left(&onto)), probes.get())
+    }
+
+    #[test]
+    fn only_the_needed_axioms_stay_whatever_the_limit_is() {
+        for n in 1..=24 {
+            for needed in [vec![0], vec![n - 1], vec![n / 2], vec![0, n / 3, n - 1]] {
+                let mut needed = needed;
+                needed.dedup();
+                for checks in 0..=n + 2 {
+                    for goals in [1, 2, 5] {
+                        let (found, used) = run(n, &needed, checks, goals);
+                        assert!(used <= checks);
+                        match found {
+                            Some(found) => assert_eq!(found, needed, "{n} {checks} {goals}"),
+                            // A single goal with a check for each axiom always ends.
+                            None => assert!(checks < n || goals > 1, "{n} {needed:?} {checks}"),
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// With fewer checks than axioms, whole groups are removed at once.
+    #[test]
+    fn groups_make_a_small_limit_enough() {
+        for (n, needed, limit) in [
+            (64, &[0][..], 8),
+            (64, &[63], 9),
+            (64, &[31], 9),
+            (64, &[5, 40], 22),
+            (100, &[7], 8),
+            (200, &[7, 8, 9], 12),
+        ] {
+            let least = (0..=n).find(|&checks| run(n, needed, checks, 1).0.is_some());
+            assert!(
+                least.is_some_and(|l| l <= limit),
+                "{n} {needed:?}: {least:?}"
+            );
+        }
+    }
+
+    /// A deletion that the probe can't decide is tried again when others are gone.
+    #[test]
+    fn undecided_deletions_are_tried_again() {
+        // The probe decides only while the missing axioms are the first ones of 0, 1, 2, 3.
+        let probe = |needed: &'static [usize]| {
+            move |onto: &Ontology| {
+                let left = left(onto);
+                let gone = |i| !left.contains(&i);
+                (0..5)
+                    .all(|i| !gone(i + 1) || gone(i))
+                    .then(|| needed.iter().all(|i| left.contains(i)))
+            }
+        };
+        let run = |needed, checks| {
+            let mut onto = ontology(6);
+            let mut remaining = checks;
+            minimize(&mut onto, &mut remaining, 1, NO_ID, probe(needed)).map(|()| left(&onto))
+        };
+        // 6 + 5 + 4 + 3 + 2 + 1 checks, one axiom goes in each round.
+        assert_eq!(run(&[], 21), Some(vec![]));
+        assert_eq!(run(&[], 20), None);
+        // Axiom 3 can't go, so nobody decides about 4 and 5.
+        assert_eq!(run(&[3], 1_000), None);
+        assert_eq!(run(&[5], 1_000), Some(vec![5]));
+        assert_eq!(run(&[4, 5], 1_000), None);
+    }
+
+    /// Goals that wait get an equal share of the checks, each with one for its replay. A goal
+    /// whose axioms fit in its share deletes them one at a time, others remove groups first.
+    #[test]
+    fn a_goal_stays_within_its_share_of_the_checks() {
+        // 100 checks and a replay for four goals: 24 deletions and a replay each.
+        for (n, one_by_one) in [
+            (23, true),
+            (24, true),
+            (25, false),
+            (30, false),
+            (64, false),
+        ] {
+            let (found, used) = run(n, &[0], 100, 4);
+            assert_eq!(found, Some(vec![0]));
+            assert_eq!(used == n, one_by_one, "{n}: {used}");
+            assert!(used <= 24, "{n}: {used}");
+        }
+        // A share of two is kept to. A smaller one is no use, so the goal may use them all.
+        assert!(run(64, &[0], 100, 33).1 < 64);
+        assert_eq!(run(64, &[0], 100, 34), (Some(vec![0]), 64));
+    }
+
+    /// Deleting a datatype definition can take four more checks to find a countermodel.
+    #[test]
+    fn a_datatype_definition_reserves_checks_for_its_witnesses() {
+        let used = |definitions: usize, checks: usize| {
+            let mut onto = ontology(12);
+            for (i, record) in onto.axioms.iter_mut().take(definitions).enumerate() {
+                record.axiom = Axiom::DatatypeDefinition(i as Id, DataRange::TopLiteral);
+            }
+            assert_eq!(onto.logical_axioms().count(), 12);
+            let mut remaining = checks;
+            let needs_last = |onto: &Ontology| Some(left(onto).contains(&11));
+            minimize(&mut onto, &mut remaining, 1, NO_ID, needs_last).expect("enough checks");
+            assert_eq!(left(&onto), [11]);
+            checks - remaining
+        };
+        for (definitions, checks) in [(0, 12), (1, 16), (2, 20)] {
+            assert_eq!(used(definitions, checks), 12, "{definitions}");
+            assert!(used(definitions, checks - 1) < 12, "{definitions}");
+        }
+    }
+}

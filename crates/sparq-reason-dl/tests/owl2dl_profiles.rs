@@ -944,3 +944,54 @@ fn inherited_repeated_uses_are_grouped_per_axiom() {
         assert_ne!(inherited[0].source, inherited[1].source);
     }
 }
+
+/// The same constructor can be forbidden on one side of an axiom and allowed on the other.
+#[test]
+fn a_construct_allowed_after_a_violation_is_not_reported_again() {
+    let some = "[ a owl:Restriction ; owl:onProperty :p ; owl:someValuesFrom :A ]";
+    let r = grammar(&format!("{some} rdfs:subClassOf {some} ."), "E--");
+    // QL allows it as a superclass, RL as a subclass.
+    for (check, side) in [(&r.ql, "a subclass"), (&r.rl, "a superclass")] {
+        assert_eq!(check.violations.len(), 1, "{check:?}");
+        assert!(check.violations[0].message.contains(side), "{check:?}");
+    }
+}
+
+#[test]
+fn a_facet_is_one_violation_and_its_restriction_no_second_one() {
+    let r = grammar(
+        ":d rdfs:range [ a rdfs:Datatype ; owl:onDatatype xsd:integer ;
+             owl:withRestrictions ( [ xsd:minInclusive 1 ] [ xsd:maxInclusive 9 ] ) ] .",
+        "---",
+    );
+    for check in [&r.el, &r.ql, &r.rl] {
+        let mut messages: Vec<_> = check.violations.iter().map(|v| &*v.message).collect();
+        messages.sort_unstable();
+        assert_eq!(messages.len(), 2, "{messages:?}");
+        assert!(messages[0].contains("facet") && messages[0].contains("maxInclusive"));
+        assert!(messages[1].contains("facet") && messages[1].contains("minInclusive"));
+    }
+}
+
+/// A property that is below another in two ways is below it once.
+#[test]
+fn el_ranges_follow_every_path_of_a_diamond() {
+    let chain = ":r owl:propertyChainAxiom ( :p :q ) .";
+    let diamond = |bottom: &str| {
+        format!(
+            "{bottom} rdfs:subPropertyOf :s , :t . :s rdfs:subPropertyOf :u . :t rdfs:subPropertyOf :u .
+             :u a owl:ObjectProperty ; rdfs:range :A ."
+        )
+    };
+    // The range of :u reaches :r, and nothing gives it to :q.
+    grammar(&format!("{chain} {}", diamond(":r")), "--R");
+    // Here :q has it from :u.
+    grammar(
+        &format!("{chain} :r rdfs:range :A . {}", diamond(":q")),
+        "E-R",
+    );
+    // Two superproperties with the same range.
+    let twice = ":q rdfs:subPropertyOf :s , :t . :s rdfs:range :A . :t rdfs:range :A .";
+    grammar(&format!("{chain} :r rdfs:range :A . {twice}"), "E-R");
+    grammar(&format!("{chain} :r rdfs:range :B . {twice}"), "--R");
+}

@@ -79,6 +79,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   variable, `rdf:first` or `rdf:rest`, and backward rules are allowed when they conclude
   none of the premise's predicates. The refusals that remain (builtin operands, quoted
   values, scoped clauses, blank constants) are unchanged. (#6882)
+- **sparq-reason:** the opt-in feature `n3-shuttle` adds a second N3 parser,
+  `n3::generated`, generated from a grammar. Tests compare it with the hand-written parser,
+  which stays in use everywhere. (#3041)
 - **sparq-core:** `Graph::load_jsonld_with_loader` loads JSON-LD whose contexts
   are given by URL, from a caller's `DocumentLoader`.
 - **sparq-jsonld:** `JsonLdError::limit_message` names the processor limit that a document
@@ -395,6 +398,43 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **sparq-fedclient:** a brTPF binding restricts the position its variable has in the
   pattern, whatever the variable is called, and `BrTpfSource::solutions` returns each match
   once. `encode_bindings_text` takes the pattern as its first argument.
+
+- **sparq-reason:** the RIF/XML importer reads the superclass of a `<Subclass>` formula from
+  `<super>`, as the recommendation has it. Before, it refused such a document and wanted
+  `<sup>`. The strict Turtle reader no longer takes N3's `@true` and `@false`.
+- **sparq-reason (N3):** the parser reads tokens that stand side by side or apart as the grammar
+  says. `"1" ^^xsd:integer` became a plain string, `:p"o"`, `:p<o>`, `:a=:b` and `:-2` were one name
+  each, a local name could start with a dot, and `.5` after a directive or a `;` lost its dot. These
+  were refused: white space before `@en`, a prefix such as `base:` or `true.z:`, `a[`, the predicates
+  `<=p>` and `<=>`, and `PREFIX` and `BASE` inside a formula. The strict Turtle reader had some of
+  the same faults. A second datatype on a literal was ignored and is now an error. (#3041)
+- **sparq-reason (OWL 2 RL):** the rules and the consistency check use an RDF list only
+  when it is whole, that is, when it ends in `rdf:nil`. A list that broke off gave an
+  `owl:intersectionOf` too many instances, and a circular one made an `owl:AllDifferent` or
+  `owl:AllDisjointClasses` axiom inconsistent by itself. The check now also reads lists of
+  more than 10,000 members to their end.
+- **OWL 2 EL classification** missed subsumptions that follow from property axioms, without
+  saying so. `sparq-reason-el` now applies `rdfs:domain`, `rdfs:range`,
+  `owl:ReflexiveProperty` and `owl:AllDisjointClasses`. With `rbox` it also applies every
+  `owl:propertyChainAxiom` of a property (it kept only one), `owl:equivalentProperty`, and the
+  domain and range of a super-property. A property axiom that is not applied, such as a
+  functional or symmetric property, counts in `Report::skipped_axioms` if a class uses the
+  property. The Gene Ontology with all its imports now gives the same subsumptions as ELK
+  (#3228).
+- **sparq-shacl:** every SHACL-SPARQL query follows the pre-binding rules, not only
+  `sh:sparql` constraints and component validators. (#3408)
+  - A query in `sh:targetNode`, `sh:values` or another node expression that has MINUS or
+    binds `$this` itself is a failure of `validate_strict`.
+  - `$this` in the query of `sh:targetNode` is the shape, as in SHACL 1.2. It was a free
+    variable, so a query that selects `?this` now has to use another name.
+  - Component validators read `$currentShape` and `$shapesGraph`. ASK validators reported
+    violations that were none, and SELECT validators missed some.
+  - `sh:SPARQLRule` binds `$this` in every part of the query and for blank focus nodes.
+    Rules that read `$this` in a nested filter or a sub-SELECT inferred too little or too
+    much. A rule that breaks the pre-binding rules is listed in the new field
+    `Inference::failures`.
+  - `validate` leaves out a rejected query or component and adds a diagnostic with
+    component `sh:failure`. It said nothing.
 
 ### Merged changes
 

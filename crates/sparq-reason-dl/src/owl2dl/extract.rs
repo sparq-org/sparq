@@ -2799,4 +2799,61 @@ mod tests {
         assert!(x.class_cache[&top].is_none());
         assert!(x.class_cache[&shared].is_some());
     }
+
+    /// A copy costs its nodes, its members and its height.
+    #[test]
+    fn sizes_count_nodes_and_members() {
+        use ClassExpression as C;
+        use DataRange as D;
+        let lit = |i: i32| Literal {
+            lexical: i.to_string(),
+            datatype: format!("{XSD}integer"),
+            lang: None,
+        };
+        let p = || ObjectProperty::Named(1);
+        let ones = |n: u32| (0..n).map(Individual::Named).collect::<Vec<_>>();
+        let range = D::UnionOf(vec![
+            D::Datatype(3),
+            D::ComplementOf(Box::new(D::OneOf(vec![lit(1), lit(2), lit(3)]))),
+            D::IntersectionOf(vec![
+                D::Restriction(3, vec![(4, lit(1)), (5, lit(2))]),
+                D::TopLiteral,
+            ]),
+        ]);
+        // 1 + (1 + (3 + 1)) + (1 + (2 + 1) + 1), and the union itself.
+        assert_eq!(range_size(&range), (12, 3));
+        assert_eq!(range_size(&D::TopLiteral), (1, 1));
+        for (class, size) in [
+            (C::Thing, (1, 1)),
+            (C::HasValue(p(), Individual::Named(2)), (1, 1)),
+            (C::OneOf(ones(5)), (6, 1)),
+            (C::ComplementOf(Box::new(C::OneOf(ones(5)))), (7, 2)),
+            (C::DataSomeValuesFrom(1, range.clone()), (13, 4)),
+            (C::DataExactCardinality(9, 1, range), (13, 4)),
+            (
+                C::IntersectionOf(vec![
+                    C::Class(1),
+                    C::SomeValuesFrom(p(), Box::new(C::ComplementOf(Box::new(C::Class(2))))),
+                    C::UnionOf(vec![C::Class(1), C::HasSelf(p())]),
+                ]),
+                (8, 4),
+            ),
+        ] {
+            assert_eq!(class_size(&class), size, "{class:?}");
+        }
+    }
+
+    /// The limits belong to what is still allowed.
+    #[test]
+    fn a_limit_is_reached_before_it_is_passed() {
+        let (dict, triples) = (Dict::new(), [[NO_ID; 3]]);
+        let mut x = Extractor::new(&dict, &triples, DatatypeMap::Owl2).unwrap();
+        x.charge(MAX_EXPANSION - 3, 0, 0).unwrap();
+        x.charge(3, MAX_DEPTH, 0).unwrap();
+        for height in [MAX_DEPTH + 1, MAX_DEPTH + 2, 2 * MAX_DEPTH] {
+            assert!(x.charge(0, height, 0).is_err(), "{height}");
+        }
+        assert!(x.charge(1, 0, 0).is_err());
+        assert!(x.charge(0, 0, 0).is_err());
+    }
 }

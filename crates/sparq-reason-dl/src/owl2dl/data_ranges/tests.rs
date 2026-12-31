@@ -805,3 +805,212 @@ fn small_ranges_list_their_values() {
     let listed = one_of([half.clone(), int(2)]);
     assert_eq!(list(&[listed], &[int(2)], 3), Some(vec![half]));
 }
+
+/// Every facet and every kind of end, against a comparison of the values themselves.
+#[test]
+fn ordered_ranges_hold_the_values_that_compare_so() {
+    use std::cmp::Ordering;
+    let double = |x: f64| Value::Double(if x.is_nan() { f64::NAN } else { x }.to_bits());
+    let float = |x: f32| Value::Float(if x.is_nan() { f32::NAN } else { x }.to_bits());
+    let doubles = [
+        f64::NAN,
+        f64::NEG_INFINITY,
+        f64::MIN,
+        -1.5,
+        -1.0,
+        -f64::from_bits(1),
+        -0.0,
+        0.0,
+        f64::from_bits(1),
+        1.0,
+        1.5,
+        f64::MAX,
+        f64::INFINITY,
+    ];
+    let facets = [
+        ("minInclusive", [false, true, true]),
+        ("minExclusive", [false, false, true]),
+        ("maxInclusive", [true, true, false]),
+        ("maxExclusive", [true, false, false]),
+    ];
+    for (facet, admits) in facets {
+        for bound in doubles {
+            let single = bound as f32;
+            for x in doubles {
+                let want = |o: Option<Ordering>| {
+                    Tri::from(o.is_some_and(|o| admits[(o as i8 + 1) as usize]))
+                };
+                let range = restrict("double", &[(facet, double(bound))]);
+                let got = contains(&range, &double(x));
+                assert_eq!(got, want(x.partial_cmp(&bound)), "{x} {facet} {bound}");
+                let range = restrict("float", &[(facet, float(single))]);
+                let got = contains(&range, &float(x as f32));
+                assert_eq!(
+                    got,
+                    want((x as f32).partial_cmp(&single)),
+                    "{x} {facet} {single}"
+                );
+            }
+        }
+    }
+    // Neighbouring doubles have nothing between them, and one double above has one.
+    let between = |a: f64, b: f64| {
+        restrict(
+            "double",
+            &[("minExclusive", double(a)), ("maxExclusive", double(b))],
+        )
+    };
+    for x in [f64::MIN, -1.5, f64::from_bits(1), 1.0] {
+        let next = x.next_up();
+        assert_eq!(is_empty(&between(x, next)), Tri::Yes, "{x}");
+        let two = between(x, next.next_up());
+        assert_eq!(contains(&two, &double(next)), Tri::Yes, "{x}");
+        assert_eq!(has_at_least(&two, 2), Tri::No, "{x}");
+    }
+    // Around zero there are two.
+    let zeros = between(-f64::from_bits(1), f64::from_bits(1));
+    assert_eq!(
+        subset(zeros.clone(), one_of([double(0.0), double(-0.0)])),
+        Tri::Yes
+    );
+    assert_eq!(has_at_least(&zeros, 2), Tri::Yes);
+    let all = u64::MAX - 2 * ((1 << 52) - 1) + 2;
+    assert_eq!(has_at_least(&dt("double"), all), Tri::Yes);
+    assert_eq!(has_at_least(&dt("double"), all + 1), Tri::No);
+    assert_eq!(
+        has_at_least(&one_of([double(1.0), double(2.0), v("1", "float")]), 3),
+        Tri::Yes
+    );
+    // Two spellings of NaN in the bits are one value.
+    let odd = Value::Double(f64::NAN.to_bits() | 1);
+    assert_eq!(contains(&one_of([double(f64::NAN)]), &odd), Tri::Yes);
+    assert_eq!(contains(&one_of([double(1.0)]), &odd), Tri::No);
+}
+
+#[test]
+fn a_dense_interval_with_an_end_in_it_is_infinite() {
+    for (lo, hi) in [
+        ("minInclusive", "maxInclusive"),
+        ("minInclusive", "maxExclusive"),
+        ("minExclusive", "maxInclusive"),
+    ] {
+        for d in ["decimal", "owl:rational", "owl:real"] {
+            let r = restrict(d, &[(lo, v("0", "integer")), (hi, v("1", "integer"))]);
+            assert_eq!(has_at_least(&r, 1_000), Tri::Yes, "{d} {lo} {hi}");
+        }
+        let day = |t: &str| v(&format!("2000-01-01T{t}"), "dateTime");
+        let r = restrict("dateTime", &[(lo, day("00:00:00")), (hi, day("00:00:01"))]);
+        assert_eq!(has_at_least(&r, 1_000), Tri::Yes, "{lo} {hi}");
+    }
+    // One local time is one value, and no value with a time zone is surely the same.
+    let noon = v("2000-01-01T12:00:00.5", "dateTime");
+    let point = restrict(
+        "dateTime",
+        &[
+            ("minInclusive", noon.clone()),
+            ("maxInclusive", noon.clone()),
+        ],
+    );
+    assert_eq!(subset(point.clone(), one_of([noon])), Tri::Yes);
+    assert_eq!(has_at_least(&point, 1), Tri::Yes);
+    assert_eq!(has_at_least(&point, 2), Tri::No);
+}
+
+/// The window of 14 hours between times with and without a time zone, with fractions.
+#[test]
+fn fractions_of_a_second_count_at_the_edge_of_the_window() {
+    let t = |lex: &str| v(lex, "dateTime");
+    let from = restrict(
+        "dateTime",
+        &[("minExclusive", t("2000-01-01T00:00:00.25Z"))],
+    );
+    let until = restrict(
+        "dateTime",
+        &[("maxExclusive", t("2000-01-02T00:00:00.25Z"))],
+    );
+    for (lex, after, before) in [
+        ("2000-01-01T13:59:59.25", false, false),
+        ("2000-01-01T14:00:00.25", false, false),
+        ("2000-01-01T14:00:00.26", true, false),
+        ("2000-01-01T10:00:00.24", false, false),
+        ("1999-12-31T10:00:00.24", false, true),
+        ("2000-01-02T14:00:00.26", true, false),
+        ("2000-01-01T00:00:00.26Z", true, true),
+        ("2000-01-01T00:00:00.25Z", false, true),
+        ("2000-01-02T00:00:00.25Z", true, false),
+    ] {
+        assert_eq!(contains(&from, &t(lex)), after.into(), "{lex}");
+        let day_before = lex.starts_with("1999") || lex == "2000-01-01T10:00:00.24";
+        assert_eq!(
+            contains(&until, &t(lex)),
+            (before || day_before).into(),
+            "{lex}"
+        );
+    }
+}
+
+#[test]
+fn length_facets_count_characters_and_octets() {
+    let n = |x: i64| v(&x.to_string(), "integer");
+    for len in 0..5_i64 {
+        let text = "é".repeat(len as usize);
+        let hex = "0A".repeat(len as usize);
+        for k in 0..5 {
+            for (facet, want) in [
+                ("length", len == k),
+                ("minLength", len >= k),
+                ("maxLength", len <= k),
+            ] {
+                let c = |d: &str, x: Value| contains(&restrict(d, &[(facet, n(k))]), &x);
+                assert_eq!(c("string", s(&text)), want.into(), "{len} {facet} {k}");
+                assert_eq!(
+                    c("rdf:PlainLiteral", lang(&text, "en")),
+                    want.into(),
+                    "{len} {facet} {k}"
+                );
+                assert_eq!(
+                    c("anyURI", v(&text, "anyURI")),
+                    want.into(),
+                    "{len} {facet} {k}"
+                );
+                assert_eq!(
+                    c("hexBinary", v(&hex, "hexBinary")),
+                    want.into(),
+                    "{len} {facet} {k}"
+                );
+            }
+        }
+    }
+    let two = restrict("hexBinary", &[("length", n(2))]);
+    assert_eq!(has_at_least(&two, 1 << 16), Tri::Yes);
+    assert_eq!(has_at_least(&two, (1 << 16) + 1), Tri::No);
+    // A length is a non-negative integer.
+    for d in ["string", "hexBinary", "base64Binary", "anyURI"] {
+        for bad in [v("1.5", "decimal"), v("-1.5", "decimal"), n(-1), s("1")] {
+            for facet in ["length", "minLength", "maxLength"] {
+                let r = restrict(d, &[(facet, bad.clone())]);
+                assert_eq!(is_empty(&r), Tri::Unknown, "{d} {facet} {bad:?}");
+            }
+        }
+    }
+}
+
+#[test]
+fn limits_are_reached_before_they_are_passed() {
+    let nest = |n: usize| (0..n).fold(dt("integer"), |r, _| not(r));
+    assert_eq!(is_empty(&nest(MAX_DEPTH)), Tri::No);
+    assert_eq!(is_empty(&nest(MAX_DEPTH + 1)), Tri::Unknown);
+    let long = |n: usize| is_empty(&restrict("string", &[("pattern", s(&"a".repeat(n)))]));
+    assert_eq!(long(4096), Tri::No);
+    assert_eq!(long(4097), Tri::Unknown);
+    // A string among the values is counted, so the list isn't complete.
+    let int = |x: i64| v(&x.to_string(), "integer");
+    let mixed = one_of([int(1), int(2), int(3), s("a")]);
+    for max in 0..6 {
+        assert_eq!(
+            conjunction_values(std::slice::from_ref(&mixed), &[], max),
+            None,
+            "{max}"
+        );
+    }
+}

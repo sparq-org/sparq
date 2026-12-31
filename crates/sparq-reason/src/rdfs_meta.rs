@@ -516,4 +516,26 @@ mod tests {
             assert_eq!(b.len(), want.len());
         }
     }
+
+    /// A class or property hierarchy fact that loses one of two paths is derived again from
+    /// the other, although nothing on that path was touched.
+    #[test]
+    fn a_hierarchy_fact_survives_the_loss_of_one_of_two_paths() {
+        let mut dict = sparq_core::dict::Dict::new();
+        let v = Vocab::intern(&mut dict);
+        let [a, b, c, d] = ["a", "b", "c", "d"].map(|x| dict.intern_iri(&format!("http://ex/{x}")));
+        for r in [v.sub_class, v.sub_prop] {
+            let mut base: FxHashSet<T> = [[a, r, b], [b, r, d], [a, r, c], [c, r, d]]
+                .into_iter()
+                .collect();
+            let mut m = MetaClosure::build(&base, &v);
+            for (gone, left) in [([a, r, b], true), ([c, r, d], false)] {
+                assert!(m.facts.contains(&[a, r, d]));
+                base.remove(&gone);
+                m.delete(&[gone], &base, &v);
+                assert_eq!(m.facts.contains(&[a, r, d]), left);
+                assert_eq!(m.facts, MetaClosure::build(&base, &v).facts);
+            }
+        }
+    }
 }

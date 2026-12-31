@@ -104,5 +104,8 @@ mod tests {
             q(i128::MAX, 1).add(&q(i128::MAX, 1)),
             Rat::int(BigInt::from(i128::MAX) * 2)
         );
+        assert_eq!(q(1, 2).add(&q(1, 3)), q(5, 6));
+        assert_eq!(q(3, 4).add(&q(-5, 6)), q(-1, 12));
+        assert_eq!(q(1, 4).add(&q(3, 4)), q(1, 1));
     }
 }

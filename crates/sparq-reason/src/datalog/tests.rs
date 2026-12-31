@@ -3,7 +3,7 @@
 //! them red), and the DIFFERENTIAL harness against the independent naive oracle
 //! (`super::oracle`) on fixed programs × seed-randomised graphs.
 
-use super::{eval, oracle, parse_program, souffle, stratify};
+use super::{eval, oracle, parse_program, souffle, stratify, DTerm};
 use rustc_hash::FxHashSet;
 use sparq_core::dict::{Dict, Id};
 
@@ -54,6 +54,79 @@ fn parse_basics_and_a_sugar() {
     let ty = d.intern_iri("http://www.w3.org/1999/02/22-rdf-syntax-ns#type");
     assert_eq!(p.rules[0].head[0].pred, Some(ty));
     assert_eq!(p.rules[0].positive[0].pred, Some(ty));
+}
+
+#[test]
+fn parse_constants() {
+    let mut d = Dict::new();
+    let prefixes = format!(
+        "{P}@prefix a: <http://a/> .\n@prefix an: <http://an/> .\n@prefix a_b: <http://ab/> .\n\
+         @prefix : <http://ex/> .\n\
+         @prefix xsd: <http://www.w3.org/2001/XMLSchema#> .\n"
+    );
+    let ty = d.intern_iri("http://www.w3.org/1999/02/22-rdf-syntax-ns#type");
+    let (seven, dashed) = (int(&mut d, 7), iri(&mut d, "one-two.three"));
+    let (under, base) = (iri(&mut d, "_u"), iri(&mut d, ""));
+    let [a, an, a_b] = ["http://a/x", "http://an/x", "http://ab/x"].map(|x| d.intern_iri(x));
+    let [many, plus, neg] = ["1024", "+30", "-30"]
+        .map(|n| d.intern_lit(n, "http://www.w3.org/2001/XMLSchema#integer", None));
+    for (term, expected) in [
+        ("a", ty),
+        ("a:x", a),
+        ("an:x", an),
+        ("a_b:x", a_b),
+        ("ex:one-two.three", dashed),
+        ("<http://ex/one-two.three>", dashed),
+        ("ex:_u", under),
+        ("ex:", base),
+        (":", base),
+        (":one-two.three", dashed),
+        ("7", seven),
+        ("1024", many),
+        ("+30", plus),
+        ("-30", neg),
+        ("\"7\"^^xsd:integer", seven),
+        ("\"7\"^^<http://www.w3.org/2001/XMLSchema#integer>", seven),
+    ] {
+        let src = format!("{prefixes}[?x, ex:p, {term}] :- [?x, ex:q, ?x] .");
+        let p = parse_program(&mut d, &src).unwrap_or_else(|e| panic!("{term}: {e}"));
+        assert_eq!(p.rules[0].head[0].t[2], DTerm::Const(expected), "{term}");
+    }
+    // A name does not end in a dot, and nothing after the dot joins it.
+    for term in ["ex:o.", "ex:o..", "ex:o.]"] {
+        let dotted = format!("{P}[?x, ex:p, {term}] :- [?x, ex:q, ?x] .");
+        assert!(parse_program(&mut d, &dotted).is_err(), "{term}");
+    }
+    for no_term in ["", "_:b", "'a'", "."] {
+        let src = format!("{P}[?x, ex:p, {no_term}] :- [?x, ex:q, ?x] .");
+        let e = parse_program(&mut d, &src).unwrap_err();
+        assert!(e.contains("expected a term"), "{no_term:?}: {e}");
+    }
+}
+
+#[test]
+fn keywords_are_whole_words_and_a_comment_may_end_the_text() {
+    let mut d = Dict::new();
+    let body = |b: &str| format!("{P}[?x, ex:p, \"y\"] :- [?x, ex:q, ?x], {b} . # the end");
+    for good in ["NOT [?x, ex:r, ?x]", "NOT EXISTS[?x, ex:r, ?x]"] {
+        assert!(parse_program(&mut d, &body(good)).is_ok(), "{good}");
+    }
+    for bad in ["NOTE", "NOT_", "NOT1", "NOTEXISTS", "NOT_EXISTS"] {
+        assert!(parse_program(&mut d, &body(&format!("{bad} [?x, ex:r, ?x]"))).is_err());
+    }
+    let one = body("[?x, ex:r, ?x]");
+    let two = format!("{one}\n[?x, ex:s, ?y] :- [?x, ex:q, ?y] . #");
+    assert_eq!(parse_program(&mut d, &two).unwrap().n_rules(), 2);
+}
+
+#[test]
+fn a_parse_error_names_its_line() {
+    let mut d = Dict::new();
+    let first = parse_program(&mut d, "oops").unwrap_err();
+    assert!(first.contains("(line 1)"), "{first}");
+    let src = format!("{P}[?x, ex:p, ?y] :- [?x, ex:q, ?y] .\n# comment\n[?x, ex:p ?y] .\n\n");
+    let fourth = parse_program(&mut d, &src).unwrap_err();
+    assert!(fourth.contains("(line 4)"), "{fourth}");
 }
 
 #[test]
@@ -260,6 +333,19 @@ fn stratify_co_head_predicates_share_a_stratum() {
     .unwrap();
     let s = stratify(&d, &p).unwrap();
     assert_eq!(s.rule_stratum, vec![1, 0]);
+    // A rule that raises one head raises the other: `u` reads q through a NOT and so needs a
+    // stratum above p's, although nothing but the shared rule links q to p.
+    let p = parse_program(
+        &mut d,
+        &format!(
+            "{P}[?x, ex:p, \"y\"], [?x, ex:q, \"y\"] :- [?x, a, ex:N] .\n\
+             [?x, ex:p, \"y\"] :- [?x, a, ex:M], NOT [?x, ex:r, \"y\"] .\n\
+             [?x, ex:r, \"y\"] :- [?x, ex:base, \"y\"] .\n\
+             [?x, ex:u, \"y\"] :- [?x, a, ex:N], NOT [?x, ex:q, \"y\"] ."
+        ),
+    )
+    .unwrap();
+    assert_eq!(stratify(&d, &p).unwrap().rule_stratum, vec![1, 1, 0, 2]);
 }
 
 #[test]
@@ -1632,7 +1718,9 @@ fn incr_naf_flips_under_insert_and_delete() {
     let mut m = MaterializedProgram::new(&mut d, &[[a, ty, node]], program).unwrap();
     assert!(m.contains(&[a, orphan, y]), "a starts orphaned");
     // Insert a child edge: the NAF derivation must RETRACT.
-    m.insert(&mut d, &[[p, child, a]]);
+    let mut stats = UpdateStats::default();
+    m.update_with_stats(&mut d, &[[p, child, a]], &[], &mut stats);
+    assert_eq!(stats.recomputed_strata, 1);
     assert!(
         !m.contains(&[a, orphan, y]),
         "insert must retract the NAF fact"
@@ -1717,6 +1805,29 @@ fn incr_chain_delete_retracts_dependent_cone() {
         "the 1→2→3 cone is untouched"
     );
     assert_eq!(mat_set(&m), scratch_set(&mut d, &facts[1..], &src));
+}
+
+/// Two facts that come back in the same round after a delete can be the only premises of a
+/// third one.
+#[test]
+fn incr_facts_reinstated_together_join_with_each_other() {
+    let mut d = Dict::new();
+    let join = "[?x, ex:both, ?y] :- [?x, ex:left, ?y], [?x, ex:right, ?y] .";
+    let later = "[?x, ex:top, ?y] :- [?x, ex:one, ?y] .\n\
+         [?x, ex:top, ?y] :- [?x, ex:two, ?y] .\n\
+         [?x, ex:left, ?y], [?x, ex:right, ?y] :- [?x, ex:top, ?y] .";
+    let first = "[?x, ex:left, ?y], [?x, ex:right, ?y] :- [?x, ex:one, ?y] .\n\
+         [?x, ex:left, ?y], [?x, ex:right, ?y] :- [?x, ex:two, ?y] .";
+    let [a, one, two, both] = ["a", "one", "two", "both"].map(|x| iri(&mut d, x));
+    let facts = [[a, one, a], [a, two, a]];
+    for rules in [later, first] {
+        let src = format!("{P}{rules}\n{join}");
+        let program = parse_program(&mut d, &src).unwrap();
+        let mut m = MaterializedProgram::new(&mut d, &facts, program).unwrap();
+        assert_eq!(m.delete(&mut d, &facts[..1]), 1);
+        assert!(m.contains(&[a, both, a]), "{rules}");
+        assert_eq!(mat_set(&m), scratch_set(&mut d, &facts[1..], &src));
+    }
 }
 
 /// A deleted BASE fact that is still derivable must STAY in the closure (it
@@ -1831,6 +1942,30 @@ fn incr_skips_unaffected_strata() {
     m.update_with_stats(&mut d, &[], &[[a, p, b]], &mut stats);
     assert_eq!(stats.recomputed_strata, 0);
     assert_eq!(mat_set(&m), scratch_set(&mut d, &[[a, ty, node]], &src));
+}
+
+/// A fact that is asserted and derived stays when either support goes, and nothing above it
+/// has to run again.
+#[test]
+fn incr_a_fact_that_changes_its_support_is_no_change() {
+    let mut d = Dict::new();
+    let src = format!(
+        "{P}[?x, ex:q, ?y] :- [?x, ex:p, ?y] .\n\
+         [?x, ex:t, \"y\"] :- [?x, a, ex:Node], NOT [?x, ex:q, ?z] ."
+    );
+    let ty = d.intern_iri("http://www.w3.org/1999/02/22-rdf-syntax-ns#type");
+    let (node, p, q) = (iri(&mut d, "Node"), iri(&mut d, "p"), iri(&mut d, "q"));
+    let (a, b) = (iri(&mut d, "a"), iri(&mut d, "b"));
+    let (derived, asserted) = ([a, p, b], [a, q, b]);
+    let program = parse_program(&mut d, &src).unwrap();
+    let mut m = MaterializedProgram::new(&mut d, &[[a, ty, node], derived], program).unwrap();
+    let before = mat_set(&m);
+    for (ins, del) in [(vec![asserted], vec![]), (vec![], vec![asserted])] {
+        let mut stats = UpdateStats::default();
+        let changed = m.update_with_stats(&mut d, &ins, &del, &mut stats);
+        assert_eq!((changed, stats.recomputed_strata), ((0, 0), 0), "{ins:?} {del:?}");
+        assert_eq!(mat_set(&m), before);
+    }
 }
 
 /// The point of the phase, deterministically: on a 30-node chain transitive

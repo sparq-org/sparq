@@ -1167,3 +1167,141 @@ fn verdicts_match_the_models_over_two_elements() {
     // Neither verdict is rare, so both directions were really compared.
     assert!(yes > 50 && no > 50, "{yes} entailed, {no} not entailed");
 }
+
+/// What the premise says of a term is known when the conclusion uses it without a declaration.
+#[test]
+fn the_conclusion_takes_its_declarations_from_the_premise() {
+    for (premise, conclusion) in [
+        // A kind that the premise only implies.
+        (
+            ":u a owl:TransitiveProperty . :a :u :b . :b :u :c .",
+            ":a :u :c .",
+        ),
+        // A kind that only its use in the premise shows.
+        (
+            ":u rdfs:range :A . :A a owl:Class . :a :u :b .",
+            ":a :u :b .",
+        ),
+        // An annotation property says nothing, so it is no reason to refuse the rest.
+        (
+            ":note a owl:AnnotationProperty . :a a :A .",
+            ":a a :A ; :note \"x\" .",
+        ),
+        // Properties of the vocabulary are not declared a second time.
+        (
+            ":a owl:topObjectProperty :b .",
+            ":b owl:topObjectProperty :a .",
+        ),
+        (
+            ":p rdfs:subPropertyOf owl:bottomObjectProperty .",
+            ":p rdfs:subPropertyOf owl:bottomObjectProperty .",
+        ),
+        // Nor its datatypes, but those of the ontology are.
+        (
+            ":T a rdfs:Datatype ; owl:equivalentClass [ a rdfs:Datatype ; owl:oneOf ( 1 2 ) ] .
+             :d rdfs:range :T .",
+            ":A rdfs:subClassOf [ a owl:Restriction ; owl:onProperty :d ; owl:allValuesFrom :T ] .",
+        ),
+        (
+            ":d rdfs:range xsd:byte .",
+            ":A rdfs:subClassOf [ a owl:Restriction ; owl:onProperty :d ;
+                                  owl:allValuesFrom xsd:integer ] .",
+        ),
+    ] {
+        let found = entail(premise, conclusion);
+        assert_eq!(found, Entailment::Entailed, "{premise} |= {conclusion}");
+    }
+}
+
+/// Negative assertions about somebody the conclusion doesn't name.
+#[test]
+fn negative_assertions_about_blank_nodes_are_existential() {
+    let not = |from: &str, p: &str, to: &str| {
+        let target = if p == ":d" {
+            "targetValue"
+        } else {
+            "targetIndividual"
+        };
+        format!(
+            "[ a owl:NegativePropertyAssertion ; owl:sourceIndividual {from} ;
+               owl:assertionProperty {p} ; owl:{target} {to} ] ."
+        )
+    };
+    let none =
+        |p: &str| format!("[ a owl:Restriction ; owl:onProperty {p} ; owl:maxCardinality 0 ]");
+    let only =
+        |i: &str| format!("owl:Thing owl:equivalentClass [ a owl:Class ; owl:oneOf ( {i} ) ] .");
+    let inverse = "[ owl:inverseOf :p ]";
+    let towards_a = "owl:Thing rdfs:subClassOf [ a owl:Restriction ; owl:onProperty :p ; owl:hasValue :a ] .
+        :a a [ a owl:Restriction ; owl:onProperty :p ; owl:maxCardinality 1 ] ; owl:differentFrom :b .";
+    for (premise, conclusion, entailed) in [
+        // Nothing has a :p from or to :a, so there is an element without one.
+        (
+            format!(":a a {} .", none(":p")),
+            not(":a", ":p", "_:x"),
+            true,
+        ),
+        (
+            format!(":a a {} .", none(inverse)),
+            not("_:x", ":p", ":a"),
+            true,
+        ),
+        (
+            format!(":a a {} .", none(":d")),
+            not("_:x", ":d", "1"),
+            true,
+        ),
+        (":a :d 1 .".into(), not("_:x", ":d", "1"), false),
+        (":a a :A .".into(), not(":a", ":p", "_:x"), false),
+        // The only element is related to itself.
+        (
+            format!("{} :a :p :a .", only(":a")),
+            not(":a", ":p", "_:x"),
+            false,
+        ),
+        (
+            format!("{} :a :p :a .", only(":a")),
+            not("_:x", ":p", ":a"),
+            false,
+        ),
+        // Everybody has :a at the other end, and :a has nobody else.
+        (towards_a.into(), not(":a", ":p", "_:x"), true),
+        (towards_a.into(), not("_:x", ":p", ":a"), false),
+    ] {
+        let want = if entailed {
+            Entailment::Entailed
+        } else {
+            Entailment::NotEntailed
+        };
+        assert_eq!(
+            entail(&premise, &conclusion),
+            want,
+            "{premise} |= {conclusion}"
+        );
+    }
+    // Between two blank nodes there is no such class.
+    unencoded(":a a :A .", &not("_:x", ":p", "_:y"));
+}
+
+/// A blank node is no individual to name in a class, so nothing is said about such classes.
+#[test]
+fn blank_nodes_in_classes_of_the_conclusion_get_no_verdict() {
+    for class in [
+        "[ a owl:Class ; owl:oneOf ( _:x ) ]",
+        "[ a owl:Class ; owl:oneOf ( :a _:x ) ]",
+        "[ a owl:Restriction ; owl:onProperty :p ; owl:hasValue _:x ]",
+        "[ a owl:Class ; owl:unionOf ( [ a owl:Class ; owl:oneOf ( _:x ) ] :A ) ]",
+        "[ a owl:Class ; owl:unionOf ( [ a owl:Class ; owl:oneOf ( _:x ) ] [ a owl:Class ; owl:oneOf ( :b ) ] ) ]",
+        "[ a owl:Class ; owl:unionOf ( [ a owl:Class ; owl:oneOf ( _:x ) ] [ a owl:Class ; owl:oneOf ( _:y ) ] ) ]",
+    ] {
+        unencoded(":a :p :b .", &format!(":a a {class} . _:x a owl:Thing . _:y a owl:Thing ."));
+    }
+    // Two literals without a value are no better than one.
+    let has = |l: &str| {
+        format!("[ a owl:Restriction ; owl:onProperty :d ; owl:hasValue \"{l}\"^^xsd:integer ]")
+    };
+    unencoded(
+        ":a :d 1 .",
+        &format!("{} rdfs:subClassOf {} .", has("one"), has("two")),
+    );
+}
