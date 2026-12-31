@@ -457,6 +457,9 @@ Only container images were published. Use 0.2.1.
   update make count too, and against its row and byte limits. Functions over long strings stop at the
   query's deadline; only one single search inside one string still runs to its end.
 
+- **sparq-lws-core:** a stop signal that arrives as soon as the server is ready lets it finish its
+  requests, like a later one. Before, it could end the process at once.
+
 - **sparq-lws-core:** a query on the Solid surface holds back writes for at most half a second
   by default, as in the LWS mode, and is then answered with `503` and `Retry-After`.
   `SOLID_SERVER_LWS_SPARQL_BARRIER_MS` changes the limit.
