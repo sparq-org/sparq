@@ -1,15 +1,14 @@
 {
  "pr": 8098,
- "sha": "890b5015a4dcf6a6151b9a0498883476e6f310eb",
+ "sha": "c232667d07b1c347a504eff69379b2879f540ea8",
  "title": "fix(prov): put the generation time of a proof on the generated fact",
  "message": "",
  "thread": "cmsg_01SxfworQBfyevnJT75QXMSGNDRnoou2gtdF51g3ZaPv6U",
  "joined": "2026-12-30T23:30:02.288386+00:00",
- "hold_from": "2026-12-31T14:06:20.424447+00:00",
+ "hold_from": "2026-12-31T16:27:39.930348+00:00",
  "reruns": 0,
  "built_with": "",
  "fixes_main": "",
- "note": "conflicts with main, resolve it and get the new head reviewed",
- "side_check_ok": "",
- "state": "stuck"
+ "note": "",
+ "side_check_ok": ""
 }
