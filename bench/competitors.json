@@ -957,7 +957,7 @@
       "pinned_version": "oxigraph 0.5.9 (npm; pinned at the first gather run, sq-hmd7l.17 — tarball sha256 f1f449efd747a7355840bc78bddfda10d1a859d22949153eee6a37c814bbbb99)",
       "version_source": "the resolved npm version in bench/wasm-compare/browser/node_modules (latency) / the `npm pack oxigraph@<pin>` tarball (bundle bytes), recorded in the results envelope",
       "install_recipe": "`npm install --no-save oxigraph@0.5.9` in bench/wasm-compare/browser/ at gather time. gather-only — NOT a committed dependency (the bundle stage needs no install: it `npm pack`s the pinned tarball into a scratch dir).",
-      "run_recipe": "bash bench/wasm-compare/run.sh --bundle-only (deterministic bundle bytes); node bench/wasm-compare/browser/compare.mjs --runtime node,chromium --lib sparq,oxigraph (latency; per-query expected-row-count oracle + cross-library agreement check gate every timing row).",
+      "run_recipe": "bash bench/wasm-compare/run.sh --bundle-only (deterministic bundle bytes); node bench/wasm-compare/browser/compare.mjs --runtime node,chromium --lib sparq,oxigraph [--corpus sp2b|watdiv] (latency; per-query expected-row-count oracle + cross-library agreement check gate every timing row).",
       "comparable_suites": [
         {
           "sparq_suite": "wasm-compare",
@@ -976,7 +976,7 @@
       "pinned_version": "n3 2.1.1 + quadstore 15.4.1 + quadstore-comunica 6.3.1 + memory-level 3.1.0 (npm; pinned at the first gather run, sq-hmd7l.17)",
       "version_source": "the resolved npm versions in bench/wasm-compare/browser/node_modules, recorded in the results envelope",
       "install_recipe": "`npm install --no-save n3@2.1.1 quadstore@15.4.1 quadstore-comunica@6.3.1 memory-level@3.1.0` in bench/wasm-compare/browser/ at gather time. gather-only — NOT a committed dependency. memory-level (in-memory backend) rather than classic-level (on-disk LevelDB) so the stack is not charged disk I/O the in-memory wasm engines do not pay.",
-      "run_recipe": "node bench/wasm-compare/browser/compare.mjs --runtime node --lib n3js-quadstore (SPARQL via quadstore-comunica, the Comunica engine over quadstore; per-query expected-row-count oracle + cross-library agreement check gate every timing row). Node runtime ONLY: browser use of the quadstore stack needs a bundler — compare.mjs skips it in chromium WITH NOTICE.",
+      "run_recipe": "node bench/wasm-compare/browser/compare.mjs --runtime node --lib n3js-quadstore [--corpus sp2b|watdiv] (SPARQL via quadstore-comunica, the Comunica engine over quadstore; per-query expected-row-count oracle + cross-library agreement check gate every timing row). Node runtime ONLY: browser use of the quadstore stack needs a bundler — compare.mjs skips it in chromium WITH NOTICE.",
       "comparable_suites": [
         {
           "sparq_suite": "wasm-compare",

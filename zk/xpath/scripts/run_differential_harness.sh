@@ -1,32 +1,28 @@
 #!/usr/bin/env bash
-# [SONNET-4.6] run_differential_harness.sh — PROOF M1 (sq-3x7dl.14.2).
+# run_differential_harness.sh — PROOF M1 (sq-3x7dl.14.2).
 #
-# Drives the XPath differential oracle harness:
-#   1. Run the Rust harness's own unit tests (the F&O references, the CPython
-#      codepoint-slicing cross-check of the fn:substring window, the codepoint->byte
-#      boundary-conversion property test (sq-hjvte), the oracle-matches-F&O guards on
-#      the edges the engine once got wrong, the per-test-function fault-injection coverage checks).
-#   2. Build the harness (zk/xpath/differential/).
-#   3. Generate the oracle Noir test file — every expected value read back from sparq's
-#      own Rust SPARQL/XSD scalar evaluator, cross-checked bit-for-bit against native f64
-#      (doubles) and against an explicit XPath F&O 3.1 sec. 5.4.3 fn:substring window.
-#   4. Create a temporary Nargo package depending on the RELEASED noir_XPath face repo.
-#   5. Run `nargo test` — every differential test function must pass.
-#   6. SELF-TEST: for EACH generated test function, re-generate the file with one
-#      corrupted expected value in that function alone (--inject-fault-in) and assert
-#      `nargo test` FAILS. A pass there means that test function is VACUOUS (not wired to
-#      the circuit) and this script exits non-zero. One variant per function, because a
-#      single run over an all-faults file yields ONE exit status: nonzero there says only
-#      that SOME test failed, so nine dead sections would hide behind one live one.
+# Compares the noir_XPath circuits with sparq's own Rust SPARQL/XSD scalar evaluator:
+#   1. Run the unit tests of the harness (zk/xpath/differential/) and build it.
+#   2. Generate the oracle Noir test file, every expected value read back from the
+#      evaluator, and compare it with the committed one.
+#   3. `nargo test` that file against the RELEASED noir_XPath: every test must pass.
+#   4. SELF-TEST, one compile each for all test functions together:
+#      - `nargo test` the same file with one wrong expected value in every test function.
+#        Every test must FAIL, at that value. The JSON events of nargo say so per test.
+#      - `nargo info` the same tests as one program. Every test must be a circuit with
+#        constraints, and not something the compiler worked out from literals.
+#   5. Look for a new substring function in noir_XPath that could make the generator's
+#      codepoint->byte conversion superfluous (#5347).
 #
 # Usage:
 #   ./scripts/run_differential_harness.sh                     # full run (normal CI)
-#   ./scripts/run_differential_harness.sh --oracle-only       # skip the fault self-test
-#   ./scripts/run_differential_harness.sh --generate-only     # no nargo; oracle file only
-#   ./scripts/run_differential_harness.sh --update-committed  # refresh the committed golden
+#   ./scripts/run_differential_harness.sh --oracle-only       # stop after step 3
+#   ./scripts/run_differential_harness.sh --generate-only     # stop after step 2; no nargo
+#   ./scripts/run_differential_harness.sh --update-committed  # step 1, then rewrite the
+#                                                             # committed file; no nargo
 #
-# --generate-only exists because the ORACLE half needs only cargo. CI runs it on every
-# PR as a cheap drift guard; the nargo half is gated on the pinned Noir toolchain.
+# The first two steps need only cargo, so an engine change that moves an expected value is
+# found without the Noir toolchain.
 #
 # The noir_XPath source is NOT in this repo — it was externalized to the
 # sparq-org/noir_XPath face repo (sq-5reoy / #1599). Override the pinned dependency with:
@@ -34,7 +30,7 @@
 #   XPATH_DIRECTORY=xpath                       # the PACKAGE inside that repo's workspace
 #   XPATH_PATH=/local/checkout/xpath            # a local path dep instead of the git dep
 #
-# Requirements: cargo always; nargo unless --generate-only (see
+# Requirements: cargo always; nargo for steps 3 to 5 (see
 # .github/workflows/zk-toolchain.yml for the pinned toolchain install).
 #
 # This is VERIFICATION, not proof — see zk/xpath/differential/README.md for the TCB.
@@ -70,16 +66,16 @@ if ! command -v cargo &> /dev/null; then
     echo "ERROR: cargo not found — install the Rust toolchain first" >&2
     exit 1
 fi
-if [ "${GENERATE_ONLY}" = "false" ] && ! command -v nargo &> /dev/null; then
+if [ "${GENERATE_ONLY}" = "false" ] && [ "${UPDATE_COMMITTED}" = "false" ] && ! command -v nargo &> /dev/null; then
     echo "ERROR: nargo not found — see .github/workflows/zk-toolchain.yml for the pinned install," >&2
-    echo "       or pass --generate-only to run just the oracle half." >&2
+    echo "       or pass --generate-only or --update-committed, which need only cargo." >&2
     exit 1
 fi
 
 # The harness's OWN tests gate everything below: they pin the F&O reference
 # implementations, assert the oracle still agrees with them on the edges sparq-engine
-# once got wrong (#4275, #4276), and prove --inject-fault corrupts
-# exactly one LIVE assertion. Deliberately NOT --locked: the harness path-deps on
+# once got wrong (#4275, #4276), and cover the checks of the self-test below.
+# Deliberately NOT --locked: the harness path-deps on
 # in-repo crates whose manifests bump on lanes that never run this script, so a pinned
 # lock drifts silently on main and would fail an innocent PR (the sq-q134e lesson).
 echo "[xpath-differential] Running harness unit tests..."
@@ -92,7 +88,9 @@ HARNESS_BIN="${HARNESS_DIR}/target/release/sparq-xpath-differential"
 if [ "${UPDATE_COMMITTED}" = "true" ]; then
     echo "[xpath-differential] Updating the committed oracle: ${COMMITTED_ORACLE}"
     "${HARNESS_BIN}" --output "${COMMITTED_ORACLE}"
-    echo "[xpath-differential] Committed oracle updated (stage and commit the change)."
+    echo "[xpath-differential] Committed oracle updated. Run this script without options to compare it"
+    echo "[xpath-differential] with the circuits, then commit the change."
+    exit 0
 fi
 
 if [ "${GENERATE_ONLY}" = "true" ]; then
@@ -127,11 +125,12 @@ trap cleanup EXIT
 write_nargo_toml() {
     local pkg_dir="$1"
     local pkg_name="$2"
+    local pkg_type="${3:-lib}"
     mkdir -p "${pkg_dir}/src"
     {
         echo "[package]"
         echo "name = \"${pkg_name}\""
-        echo "type = \"lib\""
+        echo "type = \"${pkg_type}\""
         echo "authors = [\"\"]"
         echo
         echo "[dependencies]"
@@ -177,69 +176,40 @@ if [ "${ORACLE_ONLY}" = "true" ]; then
 fi
 
 # ---------------------------------------------------------------------------
-# Step 2: self-test (inject-fault) — prove EACH generated test function can fail.
-# A deliberately corrupted expected value MUST make nargo test fail. If it passes, the
-# generated file is not actually exercising the circuit and every green run is worthless.
-#
-# ONE VARIANT PER TEST FUNCTION, not one all-faults file. A `nargo test` run reports ONE
-# exit status for the whole file, so a single run over a file with ten faults proves only
-# that SOME test failed — nine sections that had quietly stopped being able to fail (a corpus
-# that emptied, an expected value derived from the very call it asserts) would hide behind
-# the one that still works. Each variant here is byte-identical to the oracle file that
-# just ran GREEN except for one corrupted value inside one test function, so its failure
-# is attributable to that function. That attribution assumes generation and `nargo test`
-# are deterministic — generation is pinned by a generator unit test, and the clean run
-# immediately above is the control.
+# Step 2: self-test. A green run is worthless for a test function that can't fail, or that
+# the compiler decided without a circuit. Both checks judge every test function by itself:
+# the exit status of `nargo test` alone says only that SOME test failed.
 # ---------------------------------------------------------------------------
+echo "[xpath-differential] Self-test: a wrong expected value in every test function..."
 FAULT_DIR="${TMPDIR_BASE}/fault"
 write_nargo_toml "${FAULT_DIR}" "sparq_xpath_differential_fault"
-
-# The generator names the test functions it emits. Looping over ITS list, rather than one
-# hard-coded here, means a renamed or dropped section changes the loop instead of silently
-# shrinking the set of functions this self-test proves anything about.
-FAULT_TESTS=()
-while IFS= read -r fault_test; do
-    # `if`, not `[ … ] && …`: under `set -e` a failing AND-list as the last command of the
-    # loop body would abort the script on a blank line rather than skip it.
-    if [ -n "${fault_test}" ]; then
-        FAULT_TESTS+=("${fault_test}")
-    fi
-done < <("${HARNESS_BIN}" --list-fault-sites)
-
-# Cross-check against the file that just ran green: every test function it contains must
-# get a variant, or that function's green run stands unproven.
-ORACLE_TESTS=()
-while IFS= read -r oracle_test; do
-    if [ -n "${oracle_test}" ]; then
-        ORACLE_TESTS+=("${oracle_test}")
-    fi
-done < <(sed -n 's/^fn \(differential_oracle_[A-Za-z0-9_]*\)() {$/\1/p' "${ORACLE_DIR}/src/lib.nr")
-
-if [ "${#FAULT_TESTS[@]}" -eq 0 ]; then
-    echo "ERROR: the generator reported no fault sites — the self-test would be a no-op." >&2
-    exit 1
-fi
-if [ "${FAULT_TESTS[*]:-}" != "${ORACLE_TESTS[*]:-}" ]; then
-    echo "ERROR: the fault-site list does not match the test functions in the oracle file:" >&2
-    echo "       sites:  ${FAULT_TESTS[*]:-}" >&2
-    echo "       oracle: ${ORACLE_TESTS[*]:-}" >&2
-    echo "       a test that just ran green would go unproven." >&2
+"${HARNESS_BIN}" --inject-fault "${FAULT_DIR}/src/lib.nr"
+# This run has to fail; --check-fault-run judges how.
+(cd "${FAULT_DIR}" && nargo test --format json) > "${TMPDIR_BASE}/fault.json" 2> "${TMPDIR_BASE}/fault.log" || true
+if ! "${HARNESS_BIN}" --check-fault-run "${TMPDIR_BASE}/fault.json"; then
+    tail -n 40 "${TMPDIR_BASE}/fault.log" >&2
     exit 1
 fi
 
-echo "[xpath-differential] Self-test: ${#FAULT_TESTS[@]} single-fault variants, each MUST fail..."
-for fault_test in "${FAULT_TESTS[@]}"; do
-    "${HARNESS_BIN}" --inject-fault-in "${fault_test}" "${FAULT_DIR}/src/lib.nr" \
-        2> "${TMPDIR_BASE}/inject.log" || { cat "${TMPDIR_BASE}/inject.log" >&2; exit 1; }
-    if (cd "${FAULT_DIR}" && nargo test) > "${TMPDIR_BASE}/nargo.log" 2>&1; then
-        cat "${TMPDIR_BASE}/nargo.log" >&2
-        echo "ERROR: nargo test PASSED with a deliberately corrupted expected value in" >&2
-        echo "       ${fault_test} — that test function is VACUOUS: it is not wired to the" >&2
-        echo "       Noir circuit, so its green run in oracle mode proves nothing." >&2
-        exit 1
-    fi
-    echo "[xpath-differential]   ${fault_test}: fault detected."
-done
+echo "[xpath-differential] Self-test: the size of every circuit..."
+CIRCUIT_DIR="${TMPDIR_BASE}/circuit"
+write_nargo_toml "${CIRCUIT_DIR}" "sparq_xpath_differential_circuit" bin
+"${HARNESS_BIN}" --circuit "${CIRCUIT_DIR}/src/main.nr"
+if ! (cd "${CIRCUIT_DIR}" && nargo info --json) > "${TMPDIR_BASE}/circuit.json" 2> "${TMPDIR_BASE}/circuit.log" \
+    || ! "${HARNESS_BIN}" --check-circuit "${TMPDIR_BASE}/circuit.json"; then
+    tail -n 40 "${TMPDIR_BASE}/circuit.log" >&2
+    exit 1
+fi
 
-echo "[xpath-differential] Self-test PASSED: every generated test function failed on its own fault."
-echo "[xpath-differential] The differential harness is non-vacuous and wired to noir_XPath."
+# ---------------------------------------------------------------------------
+# Step 3: does noir_XPath have a substring that counts codepoints by now (#5347)?
+# nargo keeps a git dependency below ~/nargo, by host, repository and tag.
+# ---------------------------------------------------------------------------
+if [ -n "${XPATH_PATH}" ]; then
+    XPATH_LIB="${XPATH_PATH}/src/lib.nr"
+else
+    XPATH_LIB="${HOME}/nargo/${XPATH_GIT#*://}/${XPATH_TAG}/${XPATH_DIRECTORY}/src/lib.nr"
+fi
+"${HARNESS_BIN}" --check-exports "${XPATH_LIB}"
+
+echo "[xpath-differential] Self-test PASSED: every test function runs a circuit and fails on a wrong value."

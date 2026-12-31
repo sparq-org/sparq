@@ -84,9 +84,9 @@ const selected = Reasoner.reasonN3Query(dataN3, queryN3);
 
 - **Status** — this crate delivers the wasm-compatibility changes, the `Reasoner`
   entry points, the `why()` proof-tree binding (opt-in), and a headless
-  `wasm-pack test --node` smoke suite. The npm wrapper packaging and the GitHub Pages
-  deploy wiring are tracked separately (the inference page bead sq-0po6 and the Pages
-  workflow).
+  `wasm-pack test --node` smoke suite. The site's `/surface/inference` page and the desktop
+  app load this bundle, and the npm package
+  [`@sparq-org/eyereasoner-compat`](../../packages/eyereasoner-compat/README.md) contains it.
 - **Contribute** — [`AGENTS.md`](../../AGENTS.md).
 
 ## License

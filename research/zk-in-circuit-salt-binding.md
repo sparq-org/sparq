@@ -21,7 +21,9 @@ separate open beads** and MUST NOT be duplicated under sq-hyhj:
   path. Has its own design record (`research/zk-statuslist-hide-iri-version.md`) and a
   dependent bead. **Owns the revocation IRI/version residual.**
 - **`sq-93h` (P3)** — per-graph salt disclosed on the hidden-only attestation path.
-  **Owns the hidden-path salt-disclosure residual.**
+  **Owns the hidden-path salt-disclosure residual.** Since assessed NO-BUILD
+  (`research/zk-hidden-path-salt-disclosure.md`): the salt stays a known, accepted
+  disclosure, and hiding it alone is not the remedy.
 
 So the genuinely-unique, still-open core of sq-hyhj is **in-circuit salt binding** for
 the scan commitment (this document). The revocation half is delegated to sq-6qe/sq-93h.

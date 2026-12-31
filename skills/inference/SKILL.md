@@ -9,7 +9,7 @@ description: Use when you need RDFS, OWL 2 RL, or Notation3/EYE-rule entailment 
 
 ## Quickstart
 
-Add the dep (native targets only — see Gotchas):
+Add the dependency. For wasm, disable default features on both crates (see Gotchas).
 
 ```toml
 [dependencies]
@@ -36,20 +36,26 @@ let g = Graph::from_parts(dict, triples);
 # Ok::<(), String>(())
 ```
 
-CLI equivalent (materialize and optionally dump the closure as N-Triples):
+From the workspace root, materialize and optionally dump the closure as N-Triples.
+The examples below create or replace the named files.
 
 ```bash
+printf '%s\n' '@prefix : <urn:ex:> .' '@prefix rdfs: <http://www.w3.org/2000/01/rdf-schema#> .' \
+  '@prefix owl: <http://www.w3.org/2002/07/owl#> .' ':a a :A .' ':A rdfs:subClassOf :B .' \
+  ':B rdfs:subClassOf :D .' \
+  ':A rdfs:subClassOf [ owl:onProperty :p ; owl:someValuesFrom owl:Thing ] .' > ontology.ttl
 cargo run --release -p sparq-cli -- reason ontology.ttl turtle rdfs            # rdfs | owl | n3
 cargo run --release -p sparq-cli -- reason ontology.ttl turtle owl out.nt      # write full closure
-cargo run --release -p sparq-cli -- query data.ttl turtle 'SELECT ...' --reason rdfs  # reason then query
+cargo run --release -p sparq-cli -- query ontology.ttl turtle 'SELECT ?x { ?x a <urn:ex:D> }' --reason rdfs
 
 # OWL 2 EL classification — the class hierarchy RL cannot reach (opt-in `el` feature). Complete
 # for E1+E2 only: the CLI omits `cdomain`, so concrete-domain axioms land in `skipped_axioms`.
 cargo run --release -p sparq-cli --features el -- classify ontology.ttl turtle lattice.nt
-cargo run --release -p sparq-cli --features el -- query ontology.ttl turtle 'SELECT ...' --reason el
+cargo run --release -p sparq-cli --features el -- query ontology.ttl turtle --reason el \
+  'SELECT ?c { <urn:ex:A> <http://www.w3.org/2000/01/rdf-schema#subClassOf> ?c }'
 
 # OWL 2 QL uses the ontology and assertions in the same default graph.
-cargo run --release -p sparq-cli --features ql -- query data.ttl turtle --reason ql \
+cargo run --release -p sparq-cli --features ql -- query ontology.ttl turtle --reason ql \
   'PREFIX : <urn:ex:> SELECT ?x ?y { ?x :p ?z . ?y :p ?z }' --format tsv
 ```
 
@@ -96,6 +102,8 @@ pub fn reason_n3_proof(dict: &mut Dict, src: &str)
     -> Result<(Vec<[Id;3]>, Vec<ProofStep>), String>;          // EYE --proof analogue; each step also carries conclusion_key / premise_keys (N3 statement_keys, taken before list expansion + interning)
 pub fn reason_n3_proof_run(dict: &mut Dict, src: &str) -> Result<N3ProofRun, String>; // { closure, closure_keys (every fact, asserted too), steps } — for explain::n3_proof_tree
 pub fn reason_n3_terms(src: &str, base: Option<&str>) -> Result<N3Closure, String>; // term-level, no Dict
+#[cfg(feature = "n3-shuttle")] // a second parser, generated from grammar/n3.shuttle, to check n3::parser
+pub fn n3::generated::parse_with_base(src: &str, base: &str) -> Result<n3::parser::Parsed, String>; // no @keywords
 // N3Closure { facts, derived, n_rules, n_backward_rules, warnings: Vec<String> } — `warnings`
 // carries the stratification diagnostic of an opted-in negation cycle (see below).
 // Every N3 entry point STRATIFIES store-scoped negation automatically (GH #6201): a rule whose
@@ -577,15 +585,18 @@ change; its per-update set/index bookkeeping is O(affected visible input) — th
 incrementality win is delta-driven RULE-FIRING work (deterministic counters), not set
 ops. <!-- sq-citho / sq-a7bmo --> <!-- sq-4foq0 -->
 
-**CLI surface** (`sparq-cli --features datalog`; sq-p4zci). The rules live in a file,
+**CLI surface** (enable the `datalog` Cargo feature on `sparq-cli`). The rules live in a file,
 because unlike `rdfs`/`owl` a Datalog program is user-supplied, so the reasoning profile carries an
 argument — `datalog:<rules.dlog>`, split on the first `:`:
 
 ```bash
+printf '%s\n' '<http://ex/a> <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <http://ex/Node> .' > graph.nt
+printf '%s\n' '@prefix ex: <http://ex/> .' \
+  '[?x, a, ex:Leaf] :- [?x, a, ex:Node], NOT [?x, ex:edge, ?y] .' > rules.dlog
 # Materialize the closure to N-Triples...
-sparq-cli reason graph.nt ntriples datalog:rules.dlog closure.nt
+cargo run -p sparq-cli --features datalog -- reason graph.nt ntriples datalog:rules.dlog closure.nt
 # ...or reason-then-query in one shot; derived facts are ordinary triples, so this is plain BGP
-sparq-cli query graph.nt ntriples 'SELECT ?x WHERE { ?x a <http://ex/Leaf> }' \
+cargo run -p sparq-cli --features datalog -- query graph.nt ntriples 'SELECT ?x WHERE { ?x a <http://ex/Leaf> }' \
   --reason datalog:rules.dlog
 ```
 
@@ -732,6 +743,7 @@ let rows = sparq_engine::query_prepared(&graph, &prepared)?;
   outside the answer tuple. Reduction can equate projected columns or bind them to
   constants. BIND restores each column before its branch's VALUES and FILTER. Original
   subjects cannot become literals. SELECT deduplicates after projection.
+  With no visible variables, a matching `SELECT *` returns one empty row.
 - **Size limit.** Each rewriting allows `MAX_REWRITING_CQS` (100,000 distinct CQs)
   across all branches before minimisation or pruning. Branches with identical filters
   and VALUES share saturation. An overflow returns `CqError::TooLarge` without answers.
@@ -752,7 +764,8 @@ let rows = sparq_engine::query_prepared(&graph, &prepared)?;
   `pruned_inclusion`, `pruned_disjoint` and `skipped_axioms`.
 - **Extraction.** Ignore domain and range declarations on an `owl:AnnotationProperty`
   and subproperty axioms with one on either side, unless the property also has an
-  object or datatype property declaration. If a declared object or datatype property
+  object or datatype property declaration. Built-in annotations such as `rdfs:label`
+  need no declaration. If a declared object or datatype property
   is a subproperty of an annotation-only property, the ignored axiom counts once
   toward `skipped_axioms`. Multiple distinct `owl:onProperty` values
   or fillers of the same kind make each axiom using the restriction a counted skip.
@@ -761,7 +774,9 @@ let rows = sparq_engine::query_prepared(&graph, &prepared)?;
   such as `owl:FunctionalProperty`. The checker also requires no unchecked literals or
   uncaptured negative axioms. `consistency_relevant == neg_incl.len() + consistency_uncaptured`.
   The captured negatives include class and property disjointness, subclass-of-complement
-  and the emptiness of `owl:Nothing` and bottom properties. A named subject of
+  and the emptiness of `owl:Nothing` and bottom properties. The checker recognises
+  explicit `owl:Thing` and `owl:Nothing` assertions. Duplicate complement triples
+  on a blank node describe the same complement. A named subject of
   `owl:complementOf` states a stronger equivalence and remains uncaptured. The checker
   shares hash indexes across violation queries. Each has its own CQ limit. If one
   exceeds it, expect `Unknown(QlConsistencyGap::RewritingTooLarge)` unless another
@@ -936,7 +951,7 @@ the whole graph, never a partial extraction):
 |---|---|---|
 | Named classes; ⊤/⊥; ⊓/⊔/¬; ∃R.C/∀R.C over a named property; GCIs; SubProperty; domain/range; ground ABox (`ClassAssertion`, `ObjectPropertyAssertion`) | Accepted | — |
 | Cardinality (min/max/exact/qualified) | Refused | `OutOfFragment` |
-| Nominals (`owl:oneOf`, `owl:hasValue`, `owl:hasSelf`); inverse properties (`owl:inverseOf`); property characteristics (Transitive/Functional/IFP/Sym/Asym/Refl/Irr) | Refused | `OutOfFragment` |
+| Nominals (`owl:oneOf`, `owl:hasValue`, `owl:hasSelf`); inverse properties (`owl:inverseOf`); property characteristics (Functional/IFP/Sym/Asym/Refl/Irr, Transitive without `dl_transitive`) | Refused | `OutOfFragment` |
 | `owl:sameAs` / `owl:differentFrom`; property chains; keys; `owl:disjointUnionOf` | Refused | `OutOfFragment` |
 | Datatypes / data properties / data-range restrictions; a bare datatype-map IRI (`xsd:*`, `rdfs:Literal`, `owl:real`/`rational`) in ANY class position incl. an `rdfs:range`/`rdfs:domain` object (sq-pbz04.4.9) | Refused | `DataConstruct` |
 | Malformed RDF list (unterminated, cyclic, branching, empty, orphan cell, `rdf:nil` as list cell) | Refused | `MalformedList` |
@@ -994,8 +1009,11 @@ unchecked rather than definite.
 `owl2dl::check(&dict, &onto, Budget::default())` is the reasoner: a hypertableau (Motik,
 Shearer and Horrocks) over DL-clauses, with pairwise anywhere blocking, merging and
 dependency-directed backjumping; an at-most restriction counts the neighbours it applies to
-rather than listing their subsets. `Budget` bounds the work deterministically: the same input
-and budget give the same answer, though the steps an input takes may change between versions.
+rather than listing their subsets. The tests of a classification go on from one growing model,
+and every model found rules out subsumptions. `Budget` bounds the work deterministically: the
+same input and budget give the same answer, though the steps an input takes may change between
+versions. An ontology that is too hard uses all of it: pass a smaller `max_steps` than the
+default where a quick `Unknown(ResourceBudget)` is worth more than a chance of an answer.
 It returns a `DlReport` with the profile report,
 `consistency` (`Consistent`, `Inconsistent`, or `Unknown(reason)`) and, when consistent, a
 `Classification` (unsatisfiable named classes, every entailed named subsumption, and the
@@ -1183,12 +1201,13 @@ for t in &closure { println!("{} {} {} .", dict.term(t[0]), dict.term(t[1]), dic
 **3. Incremental RDFS maintenance** (data updates cost time ∝ the change, not a full re-materialize):
 
 ```rust
+use sparq_core::dict::Id;
 use sparq_reason::MaterializedGraph;
 let mut g = MaterializedGraph::new(&mut dict, &base_triples);
 g.insert(&[[alice, ty, person]]);   // closure updated incrementally (one sweep over the delta)
 g.delete(&[[alice, ty, person]]);   // exact-count retraction; a still-derivable fact survives
 assert!(g.contains(&[alice, ty, agent]));   // entailed via subClassOf
-let materialized: Vec<[u64; 3]> = g.closure();   // feed back into Graph::from_parts to query
+let materialized: Vec<[Id; 3]> = g.closure();   // feed back into Graph::from_parts to query
 ```
 
 > Note: an `insert`/`delete` touching a **TBox** triple (`subClassOf`/`subPropertyOf`/`domain`/`range`, and the OWL schema predicates) triggers a full rematerialize — watch `g.full_rebuilds()`. Keep ABox edits and schema edits separate when you care about incremental cost.
@@ -1235,7 +1254,8 @@ let closure = reason_n3_terms_with_resolver(src, Some("http://ex/"), Some(&resol
 
 **Same-box materialization comparison (sparq vs Jena / VLog / Nemo).** To compare
 sparq's closure materialization against other reasoners on the LUBM `(ABox+TBox)`
-corpus, run `scripts/bench/materialize-same-box.sh` (`ONLY=sparq LUBM_UNIVS=1 …`
+corpus, install a JDK, Perl and `rapper` (raptor2-utils). The first run downloads the generator.
+Run `scripts/bench/materialize-same-box.sh` (`ONLY=sparq LUBM_UNIVS=1 scripts/bench/materialize-same-box.sh`
 for the fast self-check; supply `VLOG=`/`NEMO=` binary paths for those columns).
 The oracle is the **closure size** (pinned at `univ=1`: `owl=150589`,
 `rdfs=126732`). The VLog and Nemo columns run **validated Datalog encodings**
@@ -1264,7 +1284,7 @@ the profile.
 - **The RL materializer is COMPLETE for the assertion-style RL/RDF rules — the W3C OWL-RL conformance row is at the RL ceiling (sq-350ms).** Every rule with a positive-assertion head in Profiles §4.3 Tables 5/6/9 is implemented (the `owl.rs` per-rule status table + `research/inference-completeness-audit.md` §2/§2b are the per-rule proof). The 13 documented OWL-RL conformance divergences are PROVABLY outside the RL profile, **not** missing rules: TBox-axiom conclusions, invented class expressions (`owl:complementOf`/`unionOf`), reified `owl:AllDifferent` structures, the `prp-pdw`/`prp-fp`/`prp-ifp` **contrapositives** (RL has NO rule producing `owl:differentFrom` between INDIVIDUALS — `dt-diff` emits it only between unequal-value literals, otherwise it appears only in clash bodies), `owl:ReflexiveObjectProperty` (EXCLUDED from the RL grammar — there is no `prp-rfx`), and datatype-range INTERSECTION. They stay documented divergences (closing them would be unsound or beyond-profile); the inference ratchet HOLDS — see `inference-conformance-report.md` and the central scoreboard (`scoreboard::SUITES`, CI job `inference-conformance`) for the current pinned count. Multi-round assertion-rule completeness and the prp-pdw/prp-fp soundness boundary are pinned by in-crate guards in `owl.rs::tests`; the per-divergence disposition pass (sq-pbz04.1.3) re-audited all 13 from the raw export premises/conclusions (verdict: 13/13 PERMANENT, zero in-profile fixes), tagged every report-facing rationale `PERMANENT — …` with its rule-level grounding, and pinned tag+grounding with an in-crate disposition test in `owl_suite.rs`.
 - **OWL incremental fallback is silent.** `MaterializedOwlGraph` drops to `OwlMode::Fallback` (re-materializes via `materialize_owl_rl` every mutation, still correct) when the base uses `owl:sameAs`, Functional/InverseFunctional, property chains, restrictions, cardinality, hasKey, oneOf, intersection/union — and on any TBox mutation. Check `.mode()` / `.full_rebuilds()` if incremental cost matters. These usually live in a static TBox, so the mode is decided once at load.
 - **`MaterializedN3Graph` keeps the caller's blank nodes apart from every other blank (GH #6775).** A caller's `Term::Blank(l)` (in `new`'s base, `insert`, `delete`, `contains`, `why`) is the caller's own node, never one of the rules document's blanks (the parser's `[]` labels `_b1`, `_b2`, … or a written `_:x`) nor one minted at run time. `closure()` and `why()` show caller labels unchanged and every other blank in the reserved `N3_GRAPH_BLANK` space (`__d.` + its label: the document's `_:x` is `_:__d.x`), so output terms are distinct exactly when the nodes are and `contains(t)` holds for every `t` in `closure()`. A label `__d.<label>` passed in names that graph node. A `__d.` label that `closure()` could never return is refused: `new` returns `Err`, while `insert`, `delete` and `contains` ignore the fact. Documents parsed at run time (`log:parsedAsN3`, `log:semantics`) get their blanks standardized apart by the engine as `__rp{k}_<key>_<label>`, in every entry point including `reason_n3_query`, so their text cannot spell a blank of the source, the query or the caller's. `key` is specified: the first 8 bytes (16 hex digits) of SHA-256 over `"sparq-n3-runtime-doc\0"`, then the text and the base, each preceded by its byte length as a big-endian `u64`; so a label depends only on the document, is the same on every build, and is stable in exported proof keys. Two documents with one key fail the run. A runtime-document table (a run's, or a `MaterializedN3Graph`'s for its whole life) keeps a constant-size entry per distinct document (SHA-256 digest and label prefix, not the text) and takes at most 100,000 documents; one more fails the run (`runtime-document limit exceeded`, recorded as a cut). A source blank spelled exactly as a runtime blank (`__rp{k}_<16 hex>_<label>`), whether an exported closure or a person wrote it, names that runtime document's blank and does not move `k`, so `reason_n3_pass_all` over its own output stays a fixed point and an annotation on an exported runtime blank joins the reparsed node. A `MaterializedN3Graph` keeps its runtime-document table (and `k`) for its whole life, shared by rebuilds and `why()`, so a returned runtime blank can be annotated through its `__d.` label and stays the same node. `why_document_with(fact, opts)` explains the graph's closure as `why_with` does (same lifetime runtime-document table, `None` for a fact outside that closure) but takes and shows blanks in the rules document's own labels, as `reason_n3` prints them. For a standalone document (no graph) `why_n3_document(src, fact, opts)` (feature `explain`) is a batch evaluation of `src` exactly as `reason_n3` runs it, and returns `None` for every fact, asserted ones included, when that evaluation fails (e.g. an unstratifiable negation cycle); the WASM `whyN3` uses it, and it is tested to explain every triple `reasonN3New` derives from document blanks and from runtime texts spelling `_:__bs0_x`, with and without a later `log:notIncludes` rule.
-- **N3 incremental qualification is narrow.** `MaterializedN3Graph` only runs `N3Mode::Counting` (truly incremental) for this rule fragment: forward rules with ground-IRI predicates and at least one join atom, no conclusion blank nodes, builtins limited to the parity whitelist (`log:uri`, `log:equalTo`/`notEqualTo`, `string:concatenation`/`scrape`/`encodeForUri`) with their inputs bound by the premise, and negation only via the store-scoped `?x log:notIncludes { … }` idiom. **Negation over derived predicates is maintained (GH #2895)** whenever it is stratified, and so is a change to a negated input predicate: an insert below a negation can retract facts above it, a delete can add some, and neither rebuilds. Rules that read nothing they conclude are maintained by exact counting; recursive ones by delete-and-rederive, or by recomputing the component once a change takes out a large share of its facts. `log:collectAllIn` / `log:forAllIn`, other builtins, variable predicates, `<=` rules and rules that derive rules stay in fallback. Base facts containing formula values with variables (including inside lists or triple terms) also use the checked fallback: counting emission requires recursive groundness, while batch preserves formula-scoped variables. `insert` accepts these values and switches to fallback under the same `ClosureLimits`; deleting them allows counting to resume. Ground formula values remain eligible, and base facts with variables outside formulas are still ignored, both by `insert` and by `new` / `with_limits`. Anything else → `N3Mode::Fallback`; always consult `.fallback_reason()` (`None` ⇔ counting active). `MaterializedN3Graph::new` refuses a rules document that negates through a dependency cycle; if a later rematerialization is refused (e.g. a nested closure over a cyclic formula), the closure fails closed to the base facts and `.stratification_warning()` says why. The full *batch* N3 engine (`reason_n3`) supports the much larger `math:`/`string:`/`list:`/`time:`/`log:` builtin set and goal-directed `<=` rules.
+- **N3 incremental qualification is narrow.** `MaterializedN3Graph` only runs `N3Mode::Counting` (truly incremental) for this rule fragment: forward rules with ground-IRI predicates and at least one join atom, no conclusion blank nodes, builtins limited to the parity whitelist (`log:uri`, `log:equalTo`/`notEqualTo`, `string:concatenation`/`scrape`/`encodeForUri`) with their inputs bound by the premise, and negation only via the store-scoped `?x log:notIncludes { … }` idiom, where the rule uses `?x` for nothing else (several scopes may share it). **Negation over derived predicates is maintained (GH #2895)** whenever it is stratified, and so is a change to a negated input predicate: an insert below a negation can retract facts above it, a delete can add some, and neither rebuilds. Rules that read nothing they conclude are maintained by exact counting; recursive ones by delete-and-rederive, or by recomputing the component once a change takes out a large share of its facts. `log:collectAllIn` / `log:forAllIn`, other builtins, variable predicates, `<=` rules and rules that derive rules stay in fallback. Base facts containing formula values with variables (including inside lists or triple terms) also use the checked fallback: counting emission requires recursive groundness, while batch preserves formula-scoped variables. `insert` accepts these values and switches to fallback under the same `ClosureLimits`; deleting them allows counting to resume. Ground formula values remain eligible, and base facts with variables outside formulas are still ignored, both by `insert` and by `new` / `with_limits`. Anything else → `N3Mode::Fallback`; always consult `.fallback_reason()` (`None` ⇔ counting active). `MaterializedN3Graph::new` refuses a rules document that negates through a dependency cycle; if a later rematerialization is refused (e.g. a nested closure over a cyclic formula), the closure fails closed to the base facts and `.stratification_warning()` says why. The full *batch* N3 engine (`reason_n3`) supports the much larger `math:`/`string:`/`list:`/`time:`/`log:` builtin set and goal-directed `<=` rules.
 - **N3 `math:` comparisons follow XPath numeric type promotion by DATATYPE (GH #6745).** `math:greaterThan` / `lessThan` / `notGreaterThan` / `notLessThan` / `equalTo` / `notEqualTo`, and the check a functional `math:` builtin runs against an already-bound object (`(1 2) math:sum 3`), promote both operands as XPath `op:numeric-*` does: an integer (any derived integer type) or `xsd:decimal` pair compares EXACTLY on its digits via the substrate's `cmp_plain_decimal` (arbitrary precision — `9007199254740993 math:equalTo 9007199254740992` does NOT fire, nor do values past `i128`); with an `xsd:float` and no `xsd:double` both sides are promoted to `xsd:float` (`0.1 math:equalTo "0.1"^^xsd:float` fires); with an `xsd:double` both are promoted to `xsd:double`. `NaN` is unordered, so every comparison but `notEqualTo` is false. A bare N3 numeral takes its datatype from its lexical form (`1` integer, `1.0` decimal, `1e0` double); a literal of a non-numeric datatype (a string) is still coerced by lexical shape, as EYE does; an ill-typed operand (`"1.5"^^xsd:integer`, `"-1"^^xsd:positiveInteger`) never matches. A typed numeric literal gets XSD `whiteSpace=collapse` (`" 3"^^xsd:integer` is 3; `"3 4"^^xsd:integer` stays ill-typed); a string operand is trimmed in the bound-object check (`(1 2) math:sum " 3"` fires) but not in the six comparisons. The one non-XSD form read is `"inf"` / `"-inf"` / `"NaN"`^^xsd:decimal — how a non-finite f64 fallback result is rendered (`(0.5 -1024) math:exponentiation ?x`) — which reads as ±INF / NaN, so such a result still matches a bound `"INF"^^xsd:double` and later comparisons on `?x`. Arithmetic RESULT datatypes and lexical forms are unchanged (EYE-compat rules below).
 - **N3 `math:` exact arithmetic is on the SHARED substrate tower (`sq-pbz04.5.1`, seam 2).** The chainer's exact add / subtract / multiply / negate / abs core (and the scale-aligned comparison the max/min and value-equality paths use) DELEGATES to `sparq-substrate::numeric::Dec` — a base, non-optional `numeric`-slice dependency, the SAME exact fixed-point `mant * 10^-scale` decimal the SPARQL engine's FILTER/BIND path drives — so the reasoner and the engine can never diverge on exact-decimal arithmetic (`0.1 + 0.2` is exactly `0.3`; `('2.7' '2') math:difference` is exactly `0.7`). The private `NumVal` enum stays a thin EYE-compat ADAPTER over that core: EYE's own edges are byte-identical and stay adapter-resident — lexical-shape string coercion, the `numval_term` result rendering (whole-`f64` → `xsd:integer`), `math:remainder`'s divisor-sign integer semantics, `math:integerQuotient`'s floor, `math:quotient`'s scale-34 exactness rule (non-terminating → `f64`, exact integer/integer → `xsd:integer`, NOT substrate `Dec::checked_div`'s always-decimal scale-18 rounding), integer `math:exponentiation`, and the `Int`-collapse rendering of floor/ceiling. The i128↔i64 wrinkle: the chainer `Int` tier is `i128` while substrate `Num::Int` is `i64`, so an out-of-`i64`-range integer is carried as substrate `Dec { mant, scale: 0 }` (exact for the full `i128` range; a mantissa overflow falls back to `f64` exactly as before). N3/EYE differential + expressivity floors and `RIF_CORE_FLOOR` are all byte-identical (the closure is unchanged; a direct old-`NumVal`-vs-substrate differential over the `>i64::MAX` / `0.1+0.2` / INF-NaN / `2.7-2` matrix pins it).
 - **An N3 forward closure that never reaches a fixpoint is refused (GH #6757).** Each forward closure (one document's fixpoint over all its strata, and each nested `log:conclusion` closure on its own) may run `ClosureLimits::max_rounds` rounds (default 1,000,000) and hold `ClosureLimits::max_facts` facts, asserted and derived (default 50,000,000). Past either limit the call returns `Err("n3: forward closure limit exceeded …")` and records a cut, so no entry point returns the truncated closure, and `MaterializedN3Graph` fails closed as it does for any refused rematerialization. A semi-naive closure needs about one round per step of its longest derivation chain, so a linear walk over N edges needs about N + 2 rounds. Raise the limits with `reason_n3_with_limits` / `reason_n3_terms_with_limits` for longer finite walks, or lower them to fail faster. Rules whose **terms** grow (a string or list that doubles each round) are caught by `ClosureLimits::max_term_bytes` instead (GH #6771, default 16 MiB). In the **text engine**, the terms it builds are sized from borrowed inputs and charged to the run's limit **before** they are built:
