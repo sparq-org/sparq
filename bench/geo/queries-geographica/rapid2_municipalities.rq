@@ -1,0 +1,16 @@
+# Geographica rapid mapping scenario, "QUERY 2 - Get_municipalities" (macro_rapidmapping.lst,
+# geographica2.di.uoa.gr).
+# Changed from upstream (bench/geo/README.md): no GRAPH wrapper, a count instead of the rows.
+PREFIX geof: <http://www.opengis.net/def/function/geosparql/>
+PREFIX geo: <http://www.opengis.net/ont/geosparql#>
+PREFIX gag: <http://geo.linkedopendata.gr/gag/ontology/>
+PREFIX rdf: <http://www.w3.org/1999/02/22-rdf-syntax-ns#>
+PREFIX rdfs: <http://www.w3.org/2000/01/rdf-schema#>
+SELECT (COUNT(?boundary) AS ?n) WHERE {
+  ?g rdf:type gag:Δήμος ;
+     rdfs:label ?gLabel ;
+     gag:hasGeometry ?gGeo .
+  ?gGeo gag:asWKT ?gGeoWKT .
+  FILTER(geof:sfIntersects(?gGeoWKT, "POLYGON((20.7858013633644 36.9947301001973,20.6070018260972 40.8452031365591,26.111857027467 40.875795540161,26.0004221014641 37.02141161985,20.7858013633644 36.9947301001973))"^^geo:wktLiteral))
+  BIND(geof:boundary(?gGeoWKT) AS ?boundary)
+}

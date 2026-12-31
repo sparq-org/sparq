@@ -68,54 +68,23 @@
 //! the differential tests below pin it across all 24 relations and
 //! `geof:relate`.
 
-use crate::crossings::{check_prepared, check_relation_of, Operand};
 use crate::geof::{self, Unit};
 use crate::literal::GeoGeometry;
+use crate::relation::{self, Prepared};
 use crate::vocab::{GEOF_NS, GML_LITERAL, WKT_LITERAL};
 use crate::GeoError;
 use geo::relate::IntersectionMatrix;
-use geo::{PreparedGeometry, Relate};
+#[cfg(feature = "geof_accessors")]
 use geo_types::Geometry;
 use oxrdf::{Literal, NamedNode, Term};
 use sparq_engine::FunctionRegistry;
 use std::rc::Rc;
 
-/// An OWNING prepared form of a parsed geometry for repeated DE-9IM relates
-/// (sq-hq8t5).
-///
-/// `geo`'s `Relate` rebuilds a noded topology graph (edge R*-tree +
-/// self-intersection nodes) for BOTH operands on EVERY call; against a large
-/// constant polygon that rebuild dominates the per-row cost (the Geographica
-/// q09/q13/q16/q17 shape — Jena caches prepared geometries for exactly this
-/// reason). [`geo::PreparedGeometry`] hoists that per-operand work out of the
-/// relate: it is built ONCE here and its graph is reused by every subsequent
-/// relate via `Relate::geometry_graph`. Owning (`Geometry<f64>`, not a
-/// borrow) so it can live in the per-thread `geom_cache` alongside the parsed
-/// geometry with no self-reference.
-///
-/// The CRS lives on the parsed [`GeoGeometry`] the cache entry pairs this
-/// with ([`RelateArg`] always carries both), so compatibility checking is
-/// unchanged.
-struct PreparedGeoGeometry {
-    prepared: PreparedGeometry<'static, Geometry<f64>, f64>,
-    /// What the limits on relations need.
-    operand: Operand,
-}
-
-impl PreparedGeoGeometry {
-    /// Indexes `g` once (edge R*-tree build + self-noding) for repeated
-    /// relates. It is an error if the geometry is too complex for that.
-    fn new(g: &GeoGeometry) -> Result<Self, GeoError> {
-        let operand = check_prepared(&g.geometry)?;
-        Ok(Self { prepared: PreparedGeometry::from(g.geometry.clone()), operand })
-    }
-}
-
 /// One relate operand: the parsed geometry plus, when it came from a WARM
 /// cache entry, its prepared form (sq-hq8t5).
 struct RelateArg {
     geom: Rc<GeoGeometry>,
-    prepared: Option<Rc<PreparedGeoGeometry>>,
+    prepared: Option<Rc<Prepared>>,
 }
 
 /// The DE-9IM intersection matrix of `a` vs `b`, reusing a prepared side
@@ -123,8 +92,8 @@ struct RelateArg {
 ///
 /// # Why the prepared path is result-identical (the load-bearing property)
 ///
-/// All four arms run the same `geo` `RelateOperation` over the same robust
-/// predicates; a prepared operand only substitutes a PRECOMPUTED
+/// [`relation::matrix`] runs the same `geo` `RelateOperation` over the same robust
+/// predicates in all cases; a prepared operand only substitutes a PRECOMPUTED
 /// `GeometryGraph` (edge index + self-nodes) for the one a plain relate
 /// would build fresh from the identical geometry — `geo`'s own tests pin
 /// graph equality (`swap_arg_index`) and matrix equality
@@ -135,16 +104,8 @@ struct RelateArg {
 /// behaviour is unchanged too.
 fn de9im_matrix(a: &RelateArg, b: &RelateArg) -> Result<IntersectionMatrix, String> {
     geof::ensure_compatible(&a.geom, &b.geom).map_err(|e| e.to_string())?;
-    let of_a = a.prepared.as_ref().map(|p| &p.operand);
-    let of_b = b.prepared.as_ref().map(|p| &p.operand);
-    check_relation_of((&a.geom.geometry, of_a), (&b.geom.geometry, of_b))
-        .map_err(|e| e.to_string())?;
-    Ok(match (&a.prepared, &b.prepared) {
-        (Some(pa), Some(pb)) => pa.prepared.relate(&pb.prepared),
-        (Some(pa), None) => pa.prepared.relate(&b.geom.geometry),
-        (None, Some(pb)) => a.geom.geometry.relate(&pb.prepared),
-        (None, None) => a.geom.geometry.relate(&b.geom.geometry),
-    })
+    let [a, b] = [a, b].map(|arg| (&arg.geom.geometry, arg.prepared.as_deref()));
+    relation::matrix(a, b).map_err(|e| e.to_string())
 }
 
 /// How a relation family decides `true`/`false` from the DE-9IM matrix.
@@ -194,7 +155,7 @@ fn arity(name: &str, args: &[Term], n: usize) -> Result<(), String> {
 /// `Send + Sync` with no locking, and it is bounded both by entry count and by
 /// total key bytes so a long-lived process cannot grow it without bound.
 mod geom_cache {
-    use super::{GeoError, GeoGeometry, PreparedGeoGeometry};
+    use super::{GeoError, GeoGeometry, Prepared};
     use std::cell::RefCell;
     use std::rc::Rc;
 
@@ -227,7 +188,7 @@ mod geom_cache {
         /// its second row and reused for every row after. Evicted together
         /// with the entry, so the byte bound below caps prepared structures
         /// too (their size is proportional to the same lexical form).
-        prepared: Option<Rc<PreparedGeoGeometry>>,
+        prepared: Option<Rc<Prepared>>,
     }
 
     /// Entry cap. The hot shape is ONE constant + a stream of per-row
@@ -273,7 +234,7 @@ mod geom_cache {
     pub(super) fn parse_prepared(
         kind: LexKind,
         lex: &str,
-    ) -> Result<(Rc<GeoGeometry>, Option<Rc<PreparedGeoGeometry>>), GeoError> {
+    ) -> Result<(Rc<GeoGeometry>, Option<Rc<Prepared>>), GeoError> {
         lookup(kind, lex, true)
     }
 
@@ -283,7 +244,7 @@ mod geom_cache {
         kind: LexKind,
         lex: &str,
         prepare_on_hit: bool,
-    ) -> Result<(Rc<GeoGeometry>, Option<Rc<PreparedGeoGeometry>>), GeoError> {
+    ) -> Result<(Rc<GeoGeometry>, Option<Rc<Prepared>>), GeoError> {
         // Lookup phase (borrow released before any parsing runs; the prepared
         // build is pure CPU over the entry's own geometry — no re-entry).
         let hit = CACHE.with(|cell| {
@@ -297,7 +258,7 @@ mod geom_cache {
                 if prepare_on_hit && entry.prepared.is_none() {
                     #[cfg(test)]
                     PREPARE_COUNT.with(|c| c.set(c.get() + 1));
-                    entry.prepared = PreparedGeoGeometry::new(&entry.geom).ok().map(Rc::new);
+                    entry.prepared = Prepared::new(&entry.geom.geometry).ok().map(Rc::new);
                 }
                 (entry.geom.clone(), entry.prepared.clone())
             })
@@ -1168,7 +1129,7 @@ mod tests {
     /// touching, overlap, disjoint, crossing, a hole, 0/1/2-dimensional and
     /// multi-part operands. Self-pairs and both orders are exercised by the
     /// differential tests' full pair loop.
-    const RELATE_CORPUS: [&str; 9] = [
+    const RELATE_CORPUS: [&str; 12] = [
         "POLYGON((0 0, 4 0, 4 4, 0 4, 0 0))",
         "POLYGON((1 1, 3 1, 3 3, 1 3, 1 1))",
         "POLYGON((4 0, 8 0, 8 4, 4 4, 4 0))",
@@ -1178,6 +1139,10 @@ mod tests {
         "LINESTRING(-1 -1, 5 5)",
         "POINT(1 1)",
         "MULTIPOINT((1 1), (9 9))",
+        // The exact calculation: lines that cross, and a collection.
+        "MULTILINESTRING((0 1, 3 3), (0 3, 2 0), (0 0, 9 1))",
+        "LINESTRING(0 1, 3 3)",
+        "GEOMETRYCOLLECTION(POLYGON((0 0, 2 0, 2 2, 0 2, 0 0)), POLYGON((2 0, 4 0, 4 2, 2 2, 2 0)))",
     ];
 
     #[test]
@@ -1219,16 +1184,16 @@ mod tests {
 
     #[test]
     fn de9im_matrix_arms_all_equal_plain_relate() {
-        use geo::Relate as _;
         // Every (prepared?, prepared?) dispatch arm must produce the exact
         // matrix of a plain relate — for every ordered corpus pair.
         for la in RELATE_CORPUS {
             for lb in RELATE_CORPUS {
                 let (a, b) = (parse(la), parse(lb));
-                let plain = format!("{:?}", a.geometry.relate(&b.geometry));
+                let plain = relation::matrix((&a.geometry, None), (&b.geometry, None)).unwrap();
+                let plain = format!("{plain:?}");
                 let arg = |g: &GeoGeometry, prepared: bool| RelateArg {
                     geom: Rc::new(g.clone()),
-                    prepared: prepared.then(|| Rc::new(PreparedGeoGeometry::new(g).unwrap())),
+                    prepared: prepared.then(|| Rc::new(Prepared::new(&g.geometry).unwrap())),
                 };
                 for (pa, pb) in [(false, false), (true, false), (false, true), (true, true)] {
                     let m = de9im_matrix(&arg(&a, pa), &arg(&b, pb)).unwrap();
@@ -1246,7 +1211,7 @@ mod tests {
         let expected = geof::sf_equals(&a, &b).unwrap_err().to_string();
         let pa = RelateArg {
             geom: Rc::new(a.clone()),
-            prepared: Some(Rc::new(PreparedGeoGeometry::new(&a).unwrap())),
+            prepared: Some(Rc::new(Prepared::new(&a.geometry).unwrap())),
         };
         let pb = RelateArg { geom: Rc::new(b), prepared: None };
         assert_eq!(de9im_matrix(&pa, &pb).unwrap_err(), expected);

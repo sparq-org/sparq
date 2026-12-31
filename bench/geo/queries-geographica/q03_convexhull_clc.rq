@@ -1,0 +1,9 @@
+# Geographica micro nontopological, "QUERY 3 - ConvexHull_CLC" (micro_nontopological.lst,
+# geographica2.di.uoa.gr).
+# Changed from upstream (bench/geo/README.md): no GRAPH wrapper, a count instead of the rows.
+# COUNT(?ret) counts the rows in which the function gave a result.
+PREFIX geof: <http://www.opengis.net/def/function/geosparql/>
+SELECT (COUNT(?ret) AS ?n) WHERE {
+  ?s1 <http://geo.linkedopendata.gr/corine/ontology#asWKT> ?o1 .
+  BIND(geof:convexHull(?o1) AS ?ret)
+}

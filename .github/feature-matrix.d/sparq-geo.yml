@@ -56,6 +56,13 @@
   features: "geof_accessors"
   test: true
 
+# The GeoSPARQL 1.1 spatial aggregates (geof:aggBoundingBox/aggConvexHull/aggUnion) and
+# tests/aggregates.rs compile only with this default-OFF feature.
+- name: "sparq-geo (geof_aggregates)"
+  crate: "sparq-geo"
+  features: "geof_aggregates"
+  test: true
+
 # Also exercise GeoSPARQL preparation with the engine's algebra optimizer.
 # Shared comparator tests always run; the external corpus is fixture-gated.
 - name: "sparq-geo (geosparql-benchmark)"

@@ -21,6 +21,8 @@
 )]
 #![forbid(unsafe_code)] // sq-emay: crate has zero `unsafe`
 
+#[cfg(feature = "geof_aggregates")]
+pub mod aggregates;
 mod crossings;
 pub mod geof;
 pub mod gml; // sq-zy0: GML-SF geometry parser (geo:gmlLiteral)
@@ -31,6 +33,7 @@ pub mod metadata; // sq-mzmh: geo:dimension/isEmpty/isSimple/… metadata (OGC R
 pub mod provider;
 #[cfg(feature = "engine")]
 pub mod registry;
+mod relation;
 #[cfg(feature = "reproject")]
 pub mod reproject;
 // sq-9g58: GeoSPARQL query-rewrite extension (topology property forms).
@@ -41,6 +44,8 @@ pub mod reproject;
 #[cfg(feature = "geosparql_rewrite")]
 pub mod rewrite;
 
+#[cfg(feature = "geof_aggregates")]
+pub use aggregates::geof_aggregate_registry;
 pub use geof::Unit;
 pub use gml::parse_gml_literal; //
 pub use index::GeoIndex;

@@ -44,13 +44,11 @@
 //! O(n log n) rebuild. Deltas apply to the DEFAULT graph (sparq's
 //! `Graph::apply_delta` semantics); named-graph entries are untouched.
 
-#[cfg(feature = "topology_index")]
-use crate::crossings::{check_prepared, check_relation_of};
 use crate::literal::GeoGeometry;
+#[cfg(feature = "topology_index")]
+use crate::relation::{matrix, Prepared};
 use crate::{geof, vocab};
 use geo::{BoundingRect, CoordsIter, Intersects};
-#[cfg(feature = "topology_index")]
-use geo::{PreparedGeometry, Relate};
 use geo_types::Point;
 use oxrdf::{NamedNode, Term};
 use rstar::{Envelope, PointDistance, RTree, RTreeObject, SelectionFunction, AABB};
@@ -919,20 +917,19 @@ impl GeoIndex {
         // candidate still contributes its own geometry graph, but never rebuilds
         // the region's topology graph.
         // A relation that is an error is not `within`.
-        let Ok(operand) = check_prepared(&region.geometry) else {
+        let Ok(prepared) = Prepared::new(&region.geometry) else {
             return Vec::new();
         };
-        let prepared_region = PreparedGeometry::from(region.geometry.clone());
+        let region = (&region.geometry, Some(&prepared));
         let window = AABB::from_corners([rect.min().x, rect.min().y], [rect.max().x, rect.max().y]);
         let out = self
             .tree
             .locate_in_envelope_intersecting(window)
             .filter_map(|item| {
                 let entry = self.slots[item.idx as usize].as_ref().expect("live slot");
-                let geometry = &entry.geometry.geometry;
-                (check_relation_of((geometry, None), (&region.geometry, Some(&operand))).is_ok()
-                    && geometry.relate(&prepared_region).is_within())
-                .then(|| entry.literal.clone())
+                matrix((&entry.geometry.geometry, None), region)
+                    .is_ok_and(|m| m.is_within())
+                    .then(|| entry.literal.clone())
             })
             .collect();
         dedupe(out)
