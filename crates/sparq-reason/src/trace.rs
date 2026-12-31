@@ -157,3 +157,23 @@ impl Trace<'_> {
     #[inline(always)]
     pub(crate) fn round(&mut self, _: usize) {}
 }
+
+#[cfg(all(test, feature = "profile"))]
+mod tests {
+    use super::Trace;
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn a_restart_leaves_the_time_before_it_uncharged() {
+        let mut profiler = crate::profile::Profiler::new();
+        let mut trace = Trace::new(&mut profiler);
+        std::thread::sleep(Duration::from_millis(100));
+        let restart = Instant::now();
+        trace.start();
+        trace.record("rule", 1, 1);
+        let since = restart.elapsed();
+        let report = profiler.finish();
+        let charged = report.stats()[0].wall_time;
+        assert!(charged <= since, "{charged:?} charged, {since:?} passed");
+    }
+}

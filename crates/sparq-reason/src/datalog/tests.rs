@@ -61,18 +61,30 @@ fn parse_constants() {
     let mut d = Dict::new();
     let prefixes = format!(
         "{P}@prefix a: <http://a/> .\n@prefix an: <http://an/> .\n@prefix a_b: <http://ab/> .\n\
+         @prefix : <http://ex/> .\n\
          @prefix xsd: <http://www.w3.org/2001/XMLSchema#> .\n"
     );
     let ty = d.intern_iri("http://www.w3.org/1999/02/22-rdf-syntax-ns#type");
     let (seven, dashed) = (int(&mut d, 7), iri(&mut d, "one-two.three"));
+    let (under, base) = (iri(&mut d, "_u"), iri(&mut d, ""));
     let [a, an, a_b] = ["http://a/x", "http://an/x", "http://ab/x"].map(|x| d.intern_iri(x));
+    let [many, plus, neg] = ["1024", "+30", "-30"]
+        .map(|n| d.intern_lit(n, "http://www.w3.org/2001/XMLSchema#integer", None));
     for (term, expected) in [
         ("a", ty),
         ("a:x", a),
         ("an:x", an),
         ("a_b:x", a_b),
         ("ex:one-two.three", dashed),
+        ("<http://ex/one-two.three>", dashed),
+        ("ex:_u", under),
+        ("ex:", base),
+        (":", base),
+        (":one-two.three", dashed),
         ("7", seven),
+        ("1024", many),
+        ("+30", plus),
+        ("-30", neg),
         ("\"7\"^^xsd:integer", seven),
         ("\"7\"^^<http://www.w3.org/2001/XMLSchema#integer>", seven),
     ] {
@@ -81,8 +93,30 @@ fn parse_constants() {
         assert_eq!(p.rules[0].head[0].t[2], DTerm::Const(expected), "{term}");
     }
     // A name does not end in a dot, and nothing after the dot joins it.
-    let dotted = format!("{P}[?x, ex:p, ex:o.]] :- [?x, ex:q, ?x] .");
-    assert!(parse_program(&mut d, &dotted).is_err());
+    for term in ["ex:o.", "ex:o..", "ex:o.]"] {
+        let dotted = format!("{P}[?x, ex:p, {term}] :- [?x, ex:q, ?x] .");
+        assert!(parse_program(&mut d, &dotted).is_err(), "{term}");
+    }
+    for no_term in ["", "_:b", "'a'", "."] {
+        let src = format!("{P}[?x, ex:p, {no_term}] :- [?x, ex:q, ?x] .");
+        let e = parse_program(&mut d, &src).unwrap_err();
+        assert!(e.contains("expected a term"), "{no_term:?}: {e}");
+    }
+}
+
+#[test]
+fn keywords_are_whole_words_and_a_comment_may_end_the_text() {
+    let mut d = Dict::new();
+    let body = |b: &str| format!("{P}[?x, ex:p, \"y\"] :- [?x, ex:q, ?x], {b} . # the end");
+    for good in ["NOT [?x, ex:r, ?x]", "NOT EXISTS[?x, ex:r, ?x]"] {
+        assert!(parse_program(&mut d, &body(good)).is_ok(), "{good}");
+    }
+    for bad in ["NOTE", "NOT_", "NOT1", "NOTEXISTS", "NOT_EXISTS"] {
+        assert!(parse_program(&mut d, &body(&format!("{bad} [?x, ex:r, ?x]"))).is_err());
+    }
+    let one = body("[?x, ex:r, ?x]");
+    let two = format!("{one}\n[?x, ex:s, ?y] :- [?x, ex:q, ?y] . #");
+    assert_eq!(parse_program(&mut d, &two).unwrap().n_rules(), 2);
 }
 
 #[test]
@@ -1771,6 +1805,29 @@ fn incr_chain_delete_retracts_dependent_cone() {
         "the 1→2→3 cone is untouched"
     );
     assert_eq!(mat_set(&m), scratch_set(&mut d, &facts[1..], &src));
+}
+
+/// Two facts that come back in the same round after a delete can be the only premises of a
+/// third one.
+#[test]
+fn incr_facts_reinstated_together_join_with_each_other() {
+    let mut d = Dict::new();
+    let join = "[?x, ex:both, ?y] :- [?x, ex:left, ?y], [?x, ex:right, ?y] .";
+    let later = "[?x, ex:top, ?y] :- [?x, ex:one, ?y] .\n\
+         [?x, ex:top, ?y] :- [?x, ex:two, ?y] .\n\
+         [?x, ex:left, ?y], [?x, ex:right, ?y] :- [?x, ex:top, ?y] .";
+    let first = "[?x, ex:left, ?y], [?x, ex:right, ?y] :- [?x, ex:one, ?y] .\n\
+         [?x, ex:left, ?y], [?x, ex:right, ?y] :- [?x, ex:two, ?y] .";
+    let [a, one, two, both] = ["a", "one", "two", "both"].map(|x| iri(&mut d, x));
+    let facts = [[a, one, a], [a, two, a]];
+    for rules in [later, first] {
+        let src = format!("{P}{rules}\n{join}");
+        let program = parse_program(&mut d, &src).unwrap();
+        let mut m = MaterializedProgram::new(&mut d, &facts, program).unwrap();
+        assert_eq!(m.delete(&mut d, &facts[..1]), 1);
+        assert!(m.contains(&[a, both, a]), "{rules}");
+        assert_eq!(mat_set(&m), scratch_set(&mut d, &facts[1..], &src));
+    }
 }
 
 /// A deleted BASE fact that is still derivable must STAY in the closure (it
