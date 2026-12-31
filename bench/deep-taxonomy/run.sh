@@ -73,8 +73,9 @@ for DEPTH in $DEPTHS; do
   closure_s="$(grep -oE 'in [0-9.]+s' "$TMP/r.err" | head -1 | grep -oE '[0-9.]+' | head -1)"
 
   # ---- 3. run query.rq over the closure (count mode, min-of-ITERS) ----------------------
-  "$CLI" bench "$CLOSURE" ntriples "$QDIR" "$ITERS" count 2>/dev/null > "$TMP/q.tsv" || true
-  IFS=$'\t' read -r _qname qrows qus < "$TMP/q.tsv"
+  "$CLI" bench "$CLOSURE" ntriples "$QDIR" "$ITERS" count 2>/dev/null > "$TMP/q.tsv"
+  result="$(awk -F'\t' '$1=="q_membership"{print $2"\t"$3; n++} END{exit n != 1}' "$TMP/q.tsv")"
+  IFS=$'\t' read -r qrows qus <<< "$result"
 
   # ---- emit metric TSV lines (harvested by the ci-bench deeptax hook) -------------------
   [ -n "${closure_s:-}" ] && printf 'deeptax_d%s_closure_s\t%s\ts\n'        "$DEPTH" "$closure_s"
@@ -96,9 +97,10 @@ for DEPTH in $DEPTHS; do
     echo "[deeptax] ERROR: depth $DEPTH query rows=${qrows:-MISSING} expected=$exp_rows (reasoner regression)" >&2
     fail=1
   fi
-done
+done > "$TMP/checked.tsv"
 
 if [ "$fail" = 0 ]; then
+  cat "$TMP/checked.tsv"
   echo "[deeptax] OK: all closure sizes + query rows match expected.tsv ($DEPTHS)" >&2
 else
   echo "[deeptax] FAILED: closure size or query rows diverged from expected.tsv" >&2

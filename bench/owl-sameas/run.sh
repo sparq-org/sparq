@@ -83,9 +83,9 @@ for TIER in $TIERS; do
   # `bench` prints one `<name>\t<rows>\t<us>` line per *.rq (sorted by name). Pick the
   # q_membership line BY NAME rather than reading line 1 — robust to any extra/stale line that
   # would otherwise sort ahead of it and false-fail the gate. [OPUS-4.8] sq-f4ps
-  "$CLI" bench "$CLOSURE" ntriples "$QDIR" "$ITERS" count 2>/dev/null > "$TMP/q.tsv" || true
-  qrows=""; qus=""
-  IFS=$'\t' read -r qrows qus < <(awk -F'\t' '$1=="q_membership"{print $2"\t"$3; exit}' "$TMP/q.tsv")
+  "$CLI" bench "$CLOSURE" ntriples "$QDIR" "$ITERS" count 2>/dev/null > "$TMP/q.tsv"
+  result="$(awk -F'\t' '$1=="q_membership"{print $2"\t"$3; n++} END{exit n != 1}' "$TMP/q.tsv")"
+  IFS=$'\t' read -r qrows qus <<< "$result"
 
   # ---- emit metric TSV lines (harvested by the ci-bench sameas hook) --------------------
   [ -n "${closure_s:-}" ] && printf 'sameas_size%s_closure_s\t%s\ts\n'            "$TIER" "$closure_s"
@@ -107,9 +107,10 @@ for TIER in $TIERS; do
     echo "[sameas] ERROR: tier N=$TIER query rows=${qrows:-MISSING} expected=$exp_rows (owl:sameAs regression)" >&2
     fail=1
   fi
-done
+done > "$TMP/checked.tsv"
 
 if [ "$fail" = 0 ]; then
+  cat "$TMP/checked.tsv"
   echo "[sameas] OK: all closure sizes + query rows match expected.tsv ($TIERS)" >&2
 else
   echo "[sameas] FAILED: closure size or query rows diverged from expected.tsv" >&2

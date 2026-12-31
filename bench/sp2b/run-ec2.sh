@@ -21,7 +21,7 @@ run_query() {
   got="$(awk -F '\t' -v query="$query" '$1 == query { print $2 }' "$output")"
   us="$(awk -F '\t' -v query="$query" '$1 == query { print $3 }' "$output")"
   expected="$(awk -F '\t' -v scale="$scale" -v query="$query" '$1 == scale && $2 == query { print $3 }' "$EXPECTED")"
-  if [ -z "$got" ] || [ "$got" = ERROR ] || [ -z "$us" ]; then
+  if [ "$(awk 'END{print NR}' "$output")" != 1 ] || [ -z "$got" ] || [ "$got" = ERROR ] || [ -z "$us" ]; then
     echo "ERROR: sp2b scale=$scale query=$query produced malformed output" >&2; return 1
   fi
   if [ -z "$expected" ] || [ "$got" != "$expected" ]; then
@@ -35,6 +35,9 @@ for source in bench/sp2b/queries-heavy/*.rq; do
   query="$(basename "$source" .rq)"; run_query 250000 "$corpus" "$query" "$source"
 done
 for scale in $SCALES; do
+  if ! awk -F '\t' -v scale="$scale" '$1==scale{found=1} END{exit !found}' "$EXPECTED"; then
+    echo "ERROR: no SP2Bench queries for scale=$scale" >&2; exit 1
+  fi
   corpus="$($GEN "$scale")"
   while IFS=$'\t' read -r expected_scale query _; do
     case "$expected_scale" in \#*|"") continue ;; esac

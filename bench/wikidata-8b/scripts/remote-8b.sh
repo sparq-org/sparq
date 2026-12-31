@@ -21,7 +21,17 @@ DRY="${DRY_RUN:-0}"
 X() { if [ "$DRY" = 1 ]; then echo "DRY+ $*"; else eval "$*"; fi; }
 
 R="$HOME/r"; mkdir -p "$R"
-[ "$DRY" = 1 ] || exec > >(tee -a "$R/driver.log") 2>&1
+finish() {
+  local rc=$?
+  if [ "$rc" -ne 0 ]; then
+    echo "ABORT: driver failed (exit $rc)" | tee -a "$R/abort.txt"
+  fi
+  touch "$HOME/DONE"
+}
+if [ "$DRY" != 1 ]; then
+  trap finish EXIT
+  exec > >(tee -a "$R/driver.log") 2>&1
+fi
 echo "=== wd8b driver start $(date -u +%FT%TZ) sha=$SHA_PIN chunk=${CHUNK_MILLIONS}M dry=$DRY ==="
 step() { echo; echo "== $1 == $(date -u +%FT%TZ)"; }
 
@@ -50,21 +60,29 @@ GIBS=$(( (EXPECTED + 1073741823) / 1073741824 ))
 step "download full dump ($GIBS GiB, $DL_WORKERS ranged workers) — background"
 X "mkdir -p '$HOME/dl'"
 download() {
-  cd "$HOME/dl"; local t0=$SECONDS
+  cd "$HOME/dl" || return 1
+  local t0=$SECONDS pid failed=0
+  local workers=()
   for w in $(seq 0 $((DL_WORKERS-1))); do
     ( i=$w
       while [ "$i" -lt "$GIBS" ]; do
         for try in 1 2 3 4 5; do
-          curl -sS --retry 3 --retry-delay 5 \
+          curl -fsS --retry 3 --retry-delay 5 \
             -r $((i*1073741824))-$(( (i+1)*1073741824 - 1 )) \
             -o "part$(printf %05d "$i")" "$DUMP_URL" && break
+          [ "$try" -lt 5 ] || exit 1
           sleep 20
         done
         i=$((i+DL_WORKERS))
       done ) &
+    workers+=("$!")
   done
-  wait
-  cat part* > truthy.nt.gz && rm -f part*
+  for pid in "${workers[@]}"; do
+    wait "$pid" || failed=1
+  done
+  [ "$failed" = 0 ] || return 1
+  cat part* > truthy.nt.gz || return 1
+  rm -f part*
   local SZ; SZ=$(stat -c%s truthy.nt.gz)
   echo "download done in $((SECONDS-t0)) s, size: $SZ (expected $EXPECTED)" | tee "$HOME/dl/download.time"
   [ "$SZ" = "$EXPECTED" ] || { echo "DOWNLOAD SIZE MISMATCH" | tee -a "$HOME/dl/download.time"; return 1; }
@@ -169,6 +187,6 @@ fi
 [ "$DRY" = 1 ] || kill "${SAMPLER:-0}" 2>/dev/null
 step "package results"
 X "df -h / | tail -1 > '$R/disk-final.txt'"
-X "tar -C '$HOME' -czf '$HOME/results.tgz' r"
+X "tar -C '$HOME' -czf '$HOME/results.tgz' r" || exit 1
 echo "=== wd8b driver done $(date -u +%FT%TZ) rc=$RC ==="
-X "touch '$HOME/DONE'"
+exit "$RC"

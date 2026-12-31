@@ -52,6 +52,10 @@ trap 'rm -rf "$TMP"' EXIT
 "$BIN" bench "$CORPUS" "$ITERS" > "$TMP/geo.tsv"
 
 # ---- 3. assert each COUNT vs expected.tsv (exit 1 on any mismatch) -----------------------
+awk -F'\t' 'NF != 3 || /(^|\t)(\t|$)/ || seen[$1]++ {
+  print "ERROR: malformed or duplicate row: " $0 > "/dev/stderr"; exit 1
+}' "$TMP/geo.tsv"
+
 fail=0
 seen=0
 while IFS=$'\t' read -r name count us; do
@@ -71,7 +75,7 @@ while IFS=$'\t' read -r name count us; do
   seen=$((seen+1))
   # ---- 4. forward the 3-column hook contract on STDOUT ----
   printf '%s\t%s\t%s\n' "$name" "$count" "$us"
-done < "$TMP/geo.tsv"
+done < "$TMP/geo.tsv" > "$TMP/checked.tsv"
 
 # Every committed workload must have run (a vanished workload is itself a regression).
 exp_workloads=$(grep -cvE '^#|^$' "$EXP")
@@ -80,6 +84,7 @@ if [ "$seen" != "$exp_workloads" ]; then
 fi
 
 if [ "$fail" = 0 ]; then
+  cat "$TMP/checked.tsv"
   echo "[geo] OK: all $seen workloads match expected.tsv (result-set sizes + compliance pass; counts-not-coords)" >&2
 else
   echo "[geo] FAILED: one or more counts diverged from expected.tsv" >&2

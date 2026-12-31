@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 # [FABLE-5] Output parser + fixture gate + envelope writer for bench/reason-deletion
 # (bead sq-31fza). Invoked by run.sh with:
+#   RD_FAILED     set to 1 if a requested tier failed before parsing
 #   RD_TMP        dir holding <tier>.out driver transcripts
 #   RD_EXP        expected.tsv path
 #   RD_TIERS      space-separated tier names that ran green (driver exit 0)
@@ -54,11 +55,15 @@ def parse_tier(path):
             line = line.rstrip("\n")
             m = RE_PARSED.match(line)
             if m:
+                if out["abox"] is not None:
+                    raise ValueError(f"{path}: duplicate ABox count")
                 out["abox"] = int(m.group(1))
                 continue
             m = RE_SECTION.match(line)
             if m:
                 wl = WL_OF_SECTION.get(m.group(1))  # None for the N3/WAC section
+                if wl in out["workloads"]:
+                    raise ValueError(f"{path}: duplicate workload {wl}")
                 if wl:
                     out["workloads"][wl] = {"deltas": []}
                 continue
@@ -67,6 +72,8 @@ def parse_tier(path):
             w = out["workloads"][wl]
             m = RE_INCR.match(line)
             if m:
+                if "closure" in w:
+                    raise ValueError(f"{path}: duplicate closure for {wl}")
                 w["incr_build_s"] = float(m.group(1))
                 w["closure"] = int(m.group(2))
                 w["base"] = int(m.group(3))
@@ -99,7 +106,7 @@ def main():
                 "owlfix": int(fix),
             }
 
-    fail = 0
+    fail = int(os.environ.get("RD_FAILED", "0"))
     tiers_json = []
     for tier in TIERS:
         exp = expected.get(tier)
@@ -107,7 +114,12 @@ def main():
             print(f"[reasondel] ERROR: tier {tier} missing from expected.tsv", file=sys.stderr)
             fail = 1
             continue
-        parsed = parse_tier(os.path.join(TMP, f"{tier}.out"))
+        try:
+            parsed = parse_tier(os.path.join(TMP, f"{tier}.out"))
+        except ValueError as exc:
+            print(f"ERROR: {exc}", file=sys.stderr)
+            fail = 1
+            continue
         if parsed["abox"] != exp["abox"]:
             print(
                 f"[reasondel] ERROR: tier {tier} ABox={parsed['abox']} expected={exp['abox']}"

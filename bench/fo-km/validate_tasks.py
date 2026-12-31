@@ -41,7 +41,16 @@ def run(overlay_path, sparql):
 
 def scalar(data):
     """Single COUNT value from a one-row result."""
-    return int(data[0].strip()) if data else 0
+    if len(data) != 1 or not data[0].strip().isdigit():
+        raise ValueError("expected one integer COUNT result")
+    return int(data[0].strip())
+
+
+def answer_size(query, data):
+    upper = query.upper()
+    if upper.count("COUNT(") == 1 and "GROUP BY" not in upper:
+        return scalar(data)
+    return len(data)
 
 
 def main():
@@ -60,10 +69,7 @@ def main():
             queries = q if isinstance(q, dict) else {"_": q}
             for part, sub in queries.items():
                 data = run(OVERLAY[arm], sub)
-                rows = len(data)
-                # A COUNT query has one row whose value is the count; a SELECT has `rows` rows.
-                is_count = "COUNT(" in sub.upper() and rows == 1 and data and data[0].strip().lstrip("-").isdigit()
-                answered = scalar(data) if is_count else rows
+                answered = answer_size(sub, data)
                 if answered == 0:
                     failures.append(f"{tid}/{arm}/{part}: FO arm returned EMPTY (expected non-empty)")
                 # For a single-list-gold scalar/row task, every FO arm with a query must
@@ -74,8 +80,7 @@ def main():
         # --- 2. the no-FO arm must NOT be able to answer (0 rows / can't) ---
         nofo = t["no_fo"]
         data = run(OVERLAY["no-fo"], nofo)
-        is_count = "COUNT(" in nofo.upper()
-        nofo_ans = scalar(data) if (is_count and data and data[0].strip().lstrip("-").isdigit()) else len(data)
+        nofo_ans = answer_size(nofo, data)
         # ER01 is the closed-vs-open discriminator: the no-FO arm here is the SAME query but
         # the discrimination is closure (no overlay needed); it is a shared FO lever, so the
         # no-FO arm WITHOUT closure is the real baseline. We document it rather than assert 0.

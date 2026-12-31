@@ -43,6 +43,10 @@ trap 'rm -rf "$TMP"' EXIT
 
 # ---- 2. assert the DETERMINISTIC count-unit metrics vs expected.tsv (exit 1 on mismatch) -
 # ---- 3. forward the 3-column hook contract on STDOUT (advisory rows pass through) --------
+awk -F'\t' 'NF != 3 || /(^|\t)(\t|$)/ || seen[$1]++ {
+  print "ERROR: malformed or duplicate row: " $0 > "/dev/stderr"; exit 1
+}' "$TMP/hdt.tsv"
+
 fail=0
 seen=0
 while IFS=$'\t' read -r metric value unit; do
@@ -61,7 +65,7 @@ while IFS=$'\t' read -r metric value unit; do
   esac
   # Forward EVERY metric (deterministic counts + advisory timings) to the hook.
   printf '%s\t%s\t%s\n' "$metric" "$value" "$unit"
-done < "$TMP/hdt.tsv"
+done < "$TMP/hdt.tsv" > "$TMP/checked.tsv"
 
 # Every expected metric must have been emitted (a vanished gate metric is a regression).
 exp_rows=$(grep -cvE '^#|^$' "$EXP")
@@ -70,6 +74,7 @@ if [ "$seen" != "$exp_rows" ]; then
 fi
 
 if [ "$fail" = 0 ]; then
+  cat "$TMP/checked.tsv"
   echo "[hdt] OK: all $seen load-and-decode counts match expected.tsv (snikmeta triples/terms/predicates + direct==upstream oracle)" >&2
 else
   echo "[hdt] FAILED: one or more load-and-decode counts diverged from expected.tsv" >&2

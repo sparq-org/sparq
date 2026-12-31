@@ -243,6 +243,12 @@ jobs:
           # needs: tools Cargo.lock bench/** crates/** gui/** js/** packages/** site/** zk/**
           python3 scripts/tests/test_e2e_guard_wiring.py
 
+          # The benchmark runners stop on missing, repeated or wrong results.
+          # needs: tools bench/**
+          python3 scripts/tests/test_bench_reports.py
+          python3 scripts/tests/test_bench_rows.py
+          python3 scripts/tests/test_bench_status.py
+
           # needs: tools bench/dashboard/**
           python3 scripts/tests/test_bench_dashboard_publish.py
           python3 scripts/check-dashboard-publish-wiring.py --self-test

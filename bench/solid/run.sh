@@ -58,18 +58,26 @@ trap 'rm -rf "$TMP"' EXIT
 # capture ends `|| true` so that under `set -euo pipefail` a NON-matching grep (format drift)
 # yields an empty var + a LOUD expected.tsv failure below, instead of a silent `set -e` abort
 # of the whole script with no diagnostic (the exact bug this file hit after #1629, sq-yxtkm).
-emit() { printf '%s\t%s\t%s\n' "$1" "$2" "count" >> "$TMP/solid.tsv"; }
+emit() {
+  if [[ "$2" == *$'\n'* ]]; then
+    echo "ERROR: duplicate metric $1" >&2; exit 1
+  fi
+  printf '%s\t%s\t%s\n' "$1" "$2" "count" >> "$TMP/solid.tsv"
+}
 : > "$TMP/solid.tsv"
 
 # "WAC fixture: <G> named graphs, <Q> quads"
-wac_graphs=$(grep -oE 'WAC fixture: [0-9]+ named graphs' "$TMP/solid.out" | grep -oE '[0-9]+' | head -1 || true)
-wac_quads=$(grep -oE 'WAC fixture: [0-9]+ named graphs, [0-9]+ quads' "$TMP/solid.out" | grep -oE '[0-9]+ quads' | grep -oE '[0-9]+' | head -1 || true)
+wac_graphs=$(grep -oE 'WAC fixture: [0-9]+ named graphs' "$TMP/solid.out" | grep -oE '[0-9]+' || true)
+wac_quads=$(grep -oE 'WAC fixture: [0-9]+ named graphs, [0-9]+ quads' "$TMP/solid.out" | grep -oE '[0-9]+ quads' | grep -oE '[0-9]+' || true)
 # The first "auth view: <T> triples" line is the WAC materialisation; the second is ACP.
 mapfile -t auth_triples < <(grep -oE 'auth view: [0-9]+ triples' "$TMP/solid.out" | grep -oE '[0-9]+' || true)
+if [ "${#auth_triples[@]}" -gt 2 ]; then
+  echo "ERROR: extra auth view" >&2; exit 1
+fi
 wac_auth=${auth_triples[0]:-}
 acp_auth=${auth_triples[1]:-}
 # "alice readable graphs: <N>"
-alice_graphs=$(grep -oE 'alice readable graphs: [0-9]+' "$TMP/solid.out" | grep -oE '[0-9]+' | head -1 || true)
+alice_graphs=$(grep -oE 'alice readable graphs: [0-9]+' "$TMP/solid.out" | grep -oE '[0-9]+' || true)
 # The FULL-dataset GRAPH-?g query row count (first "rows: <N>" line) and the authorized-subset
 # row count (the "rows: <N> (authorized subset...)" line — v1 and v2 assert-equal in the
 # example). The parenthetical may carry a trailing annotation (e.g. "(authorized subset,
@@ -100,7 +108,7 @@ while IFS=$'\t' read -r metric value unit; do
   fi
   seen=$((seen+1))
   printf '%s\t%s\t%s\n' "$metric" "$value" "$unit"
-done < "$TMP/solid.tsv"
+done < "$TMP/solid.tsv" > "$TMP/checked.tsv"
 
 # Every expected metric must have been emitted (a vanished count = a parse break or regression).
 exp_rows=$(grep -cvE '^#|^$' "$EXP")
@@ -109,6 +117,7 @@ if [ "$seen" != "$exp_rows" ]; then
 fi
 
 if [ "$fail" = 0 ]; then
+  cat "$TMP/checked.tsv"
   echo "[solid] OK: all $seen WAC/ACP auth-view counts match expected.tsv (graphs/quads/auth-triples/authorized-rows)" >&2
 else
   echo "[solid] FAILED: one or more auth-view counts diverged from expected.tsv" >&2

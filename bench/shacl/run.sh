@@ -29,7 +29,8 @@ if [ ! -x "$BIN" ]; then
 fi
 
 # ---- 1. ensure data + locate shapes (gen.sh emits two lines: data.nt then shapes-dir) ----
-mapfile -t ARTS < <("$GEN" 1 0)
+generated=$("$GEN" 1 0)
+mapfile -t ARTS <<< "$generated"
 DATA="${ARTS[0]}"
 SHAPES="${ARTS[1]}"
 echo "[shacl] data=$DATA  shapes=$SHAPES" >&2
@@ -40,6 +41,10 @@ trap 'rm -rf "$TMP"' EXIT
 "$BIN" "$DATA" ntriples "$SHAPES" "$ITERS" > "$TMP/shacl.tsv"
 
 # ---- 3. assert the DETERMINISTIC columns vs expected.tsv (exit 1 on any mismatch) --------
+awk -F'\t' 'NF != 6 || /(^|\t)(\t|$)/ || seen[$1]++ {
+  print "ERROR: malformed or duplicate row: " $0 > "/dev/stderr"; exit 1
+}' "$TMP/shacl.tsv"
+
 fail=0
 seen=0
 while IFS=$'\t' read -r name violations validate_us conforms focus_nodes _load_us; do
@@ -62,7 +67,7 @@ while IFS=$'\t' read -r name violations validate_us conforms focus_nodes _load_u
   seen=$((seen+1))
   # ---- 4. forward the 3-column hook contract on STDOUT (count = #violations) ----
   printf '%s\t%s\t%s\n' "$name" "$violations" "$validate_us"
-done < "$TMP/shacl.tsv"
+done < "$TMP/shacl.tsv" > "$TMP/checked.tsv"
 
 # Every committed workload must have run (a vanished workload is itself a regression).
 exp_workloads=$(grep -cvE '^#|^$' "$EXP")
@@ -71,6 +76,7 @@ if [ "$seen" != "$exp_workloads" ]; then
 fi
 
 if [ "$fail" = 0 ]; then
+  cat "$TMP/checked.tsv"
   echo "[shacl] OK: all $seen workloads match expected.tsv (violations + conforms + focus_nodes)" >&2
 else
   echo "[shacl] FAILED: one or more values diverged from expected.tsv" >&2

@@ -28,7 +28,7 @@ chmod +x "$DIR/cwm"
 
 # One rule, one match: the conclusion must name the matched terms.
 printf '@prefix : <http://example.org/> .\n{ ?x :p ?y } => { ?y :q ?x } .\n:a :p :b .\n' > "$DIR/check.n3"
-derived="$("$DIR/cwm" "$DIR/check.n3" --think --ntriples)" || true
+derived="$("$DIR/cwm" "$DIR/check.n3" --think --ntriples)"
 if ! grep -Eq '/b> +<[^>]*/q> +<[^>]*/a>' <<< "$derived"; then
   echo "error: $DIR/cwm did not derive the conclusion of $DIR/check.n3" >&2
   exit 1

@@ -17,8 +17,8 @@ fi
 # The answer gate consumes the complete output before any timing report is rendered.
 awk -F '\t' '
   NR==FNR { if (FNR > 1) expected[$1]=$2; next }
-  FNR==1 { next }
-  { seen[$1]=1; if (!($1 in expected) || $2 != expected[$1]) bad=1 }
+  FNR==1 { if ($1!="case") bad=1; next }
+  { if (seen[$1]++ || !($1 in expected) || $2 != expected[$1]) bad=1 }
   END {
     for (id in expected) if (!(id in seen)) bad=1
     if (bad) exit 1
@@ -32,8 +32,8 @@ ontop_file="${ONTOP_RESULTS:-}"
 if [[ -n "$ontop_file" ]]; then
   awk -F '\t' '
     NR==FNR { if (FNR > 1) expected[$1]=$2; next }
-    FNR==1 { next }
-    { seen[$1]=1; if (!($1 in expected) || $2 != expected[$1]) bad=1 }
+    FNR==1 { if ($1!="case") bad=1; next }
+    { if (seen[$1]++ || !($1 in expected) || $2 != expected[$1]) bad=1 }
     END { for (id in expected) if (!(id in seen)) bad=1; if (bad) exit 1 }
   ' "$here/expected.tsv" "$ontop_file" || {
     echo "FAIL: Ontop answer-set sizes differ from expected.tsv; timing suppressed" >&2

@@ -13,7 +13,7 @@ SSHO="-i $STATE/key -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null 
 [ -n "$SPARQ_SHA" ] || { echo "REFUSING: SPARQ_SHA unset (dict-spill merge gate, RUNBOOK §0)" >&2; [ "$DRY" = 1 ] || exit 1; SPARQ_SHA='<UNSET>'; }
 
 X "scp driver + sampler" \
-  scp $SSHO "$SCRIPTS_DIR/remote-8b.sh" "$SCRIPTS_DIR/mem-sampler.sh" "ubuntu@$IP:"
+  scp $SSHO "$SCRIPTS_DIR/remote-8b.sh" "$SCRIPTS_DIR/mem-sampler.sh" "ubuntu@$IP:" || exit 1
 
 # [OPUS-4.8] roborev 2013: the idempotency check must NOT use `pgrep -f
 # remote-8b.sh`. This whole inline command runs in a remote shell whose own
@@ -30,7 +30,7 @@ XS "start driver under nohup (idempotent: skips if already running/done)" "
     nohup bash remote-8b.sh \"$SPARQ_SHA\" \"$CHUNK_MILLIONS\" \"$DEADMAN_MIN\" \
       \"$BUILD_TIMEOUT_S\" \"$SWAP_ABORT_MIB\" \"$DISK_ABORT_FREE_GB\" \"$PARSE_CHECKPOINT_S\" \
       \"$DUMP_URL\" \"$DL_WORKERS\" \"$DICT_SPILL_ENV\" \"$CARGO_FEATURES\" \
-      >/dev/null 2>&1 & echo \$! > driver.pid; echo started'"
+      >/dev/null 2>&1 & echo \$! > driver.pid; echo started'" || exit 1
 
 # Poll loop: every 60 s print elapsed, last step marker, last sampler line, abort flag.
 # Supervisor-side budget stop at 30 h (RUNBOOK §9) — warns loudly, never auto-extends.
@@ -51,7 +51,7 @@ while true; do
   if grep -q '^ABORT:' <<< "$MARK"; then
     echo "DRIVER ABORTED — collect.sh then terminate.sh NOW"; exit 3
   fi
-  if ssh $SSHO "ubuntu@$IP" "test -f DONE" 2>/dev/null; then
+  if ssh $SSHO "ubuntu@$IP" "test -f DONE && test ! -s r/abort.txt" 2>/dev/null; then
     echo "driver DONE — run collect.sh then terminate.sh"; exit 0
   fi
   if [ "$EL_H" -ge 30 ]; then

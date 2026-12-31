@@ -27,7 +27,7 @@ CORPUS="$(bash "$GEN" "$PC")"
 echo "[bsbm] corpus: $CORPUS ($(wc -l < "$CORPUS") triples)" >&2
 
 TMP="$(mktemp -d)"; trap 'rm -rf "$TMP"' EXIT
-"$CLI" bench "$CORPUS" ntriples "$QDIR" "$ITERS" materialize | tee "$TMP/out.tsv"
+"$CLI" bench "$CORPUS" ntriples "$QDIR" "$ITERS" materialize > "$TMP/out.tsv"
 
 # Differential: every query's result size must equal the committed expected size.
 fail=0
@@ -41,11 +41,16 @@ while IFS=$'\t' read -r q exp; do
 done < "$EXP"
 
 # Also fail if any query errored (rows column == ERROR).
-if awk -F'\t' '$2=="ERROR"{exit 0} END{exit 1}' "$TMP/out.tsv"; then
+if awk -F'\t' '$2=="ERROR"{bad=1} END{exit !bad}' "$TMP/out.tsv"; then
   echo "ERROR: one or more bsbm queries returned ERROR" >&2
   awk -F'\t' '$2=="ERROR"{print "  "$0}' "$TMP/out.tsv" >&2
   fail=1
 fi
+
+if [ "$(awk 'END{print NR}' "$TMP/out.tsv")" != "$(grep -cvE '^#|^$' "$EXP")" ]; then
+  echo "ERROR: unexpected number of bsbm rows" >&2; fail=1
+fi
+if [ "$fail" = 0 ]; then cat "$TMP/out.tsv"; fi
 
 echo "[bsbm] free space on /tmp after run:" >&2; df -h /tmp 2>/dev/null | tail -1 >&2 || true
 [ "$fail" = 0 ] && echo "[bsbm] OK — all $(grep -cvE '^#|^$' "$EXP") Explore queries match expected sizes." >&2

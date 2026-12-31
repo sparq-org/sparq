@@ -30,27 +30,24 @@ CORPUS="$(bash "$GEN" "$SF")"
 echo "[watdiv] corpus: $CORPUS ($(wc -l < "$CORPUS") triples)" >&2
 
 # Smoke materialize + json (catches serialization-path regressions; output discarded).
-"$CLI" bench "$CORPUS" ntriples "$QDIR" 3 materialize >/dev/null 2>&1 || true
-"$CLI" bench "$CORPUS" ntriples "$QDIR" 3 json        >/dev/null 2>&1 || true
+for mode in materialize json count; do
+  COUNTS="$("$CLI" bench "$CORPUS" ntriples "$QDIR" 3 "$mode")"
+  # JSON measures bytes. Only count mode is compared to the pinned counts.
+  awk -F'\t' -v mode="$mode" '
+    NR==FNR { if (NF && $1 !~ /^#/) expected[$1]=$2; next }
+    NF != 3 || !($1 in expected) || seen[$1]++ || $2 !~ /^[0-9]+$/ ||
+        (mode=="count" && "x" $2 != "x" expected[$1]) {
+      print "ERROR: unexpected, duplicate or incorrect " mode " row: " $0; bad=1
+    }
+    END {
+      for (q in expected) if (!(q in seen)) {
+        print "ERROR: missing " mode " query " q; bad=1
+      }
+      exit bad
+    }
+  ' "$EXP" - <<< "$COUNTS" >&2
+done
 
-# Count mode is the correctness gate.
 echo "[watdiv] count-mode results (name<TAB>rows<TAB>min_us):" >&2
-COUNTS="$("$CLI" bench "$CORPUS" ntriples "$QDIR" 3 count 2>/dev/null)"
 echo "$COUNTS"
-
-# HARD differential: every count-mode solution count must equal the committed expected size.
-fail=0
-while IFS=$'\t' read -r q exp; do
-  case "$q" in \#*|"") continue;; esac
-  got="$(printf '%s\n' "$COUNTS" | awk -F'\t' -v k="$q" '$1==k{print $2}')"
-  if [ "${got:-MISSING}" != "$exp" ]; then
-    echo "ERROR: watdiv $q rows=${got:-MISSING} expected=$exp (correctness regression)" >&2
-    fail=1
-  fi
-done < "$EXP"
-
-if [ "$fail" = 0 ]; then
-  echo "[watdiv] OK — all $(grep -cvE '^\s*#|^\s*$' "$EXP") per-commit queries match expected-rows.tsv" >&2
-else
-  exit 1
-fi
+echo "[watdiv] OK — all $(grep -cvE '^\s*#|^\s*$' "$EXP") per-commit queries match expected-rows.tsv" >&2
