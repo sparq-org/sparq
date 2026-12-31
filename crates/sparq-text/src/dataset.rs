@@ -42,7 +42,7 @@ pub struct DatasetIndex {
 #[derive(Debug, Clone)]
 struct Indexed {
     index: TextIndex,
-    /// The hash of all documents, see [`hash`].
+    /// The hash of all documents, see [`DatasetIndex::hash`].
     documents: u64,
 }
 

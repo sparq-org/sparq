@@ -6,7 +6,7 @@ use crate::rewrite::DEFAULT_SLOP;
 use oxrdf::{Literal, NamedNode, Term, Variable};
 use rustc_hash::FxHashSet;
 use spargebra::algebra::{Expression, Function, GraphPattern, QueryDataset};
-use spargebra::term::{GroundTerm, NamedNodePattern, TermPattern, TriplePattern};
+use spargebra::term::{GroundTerm, NamedNodePattern};
 use sparq_core::dict::{is_inline, Id, TermParts};
 use sparq_core::Graph;
 use sparq_engine::QueryBudget;
