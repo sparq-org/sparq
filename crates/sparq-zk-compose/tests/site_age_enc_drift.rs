@@ -1,7 +1,7 @@
 //! The website proves `age >= 25` in the browser against the committed `filter_int_d2`
 //! circuit. The public input `operand_enc` binds the age to `"<age>"^^xsd:integer`. The
 //! browser has no Rust, so the site ships that value for a few ages in one JSON file, which
-//! `site/src/lib/zk-prover.ts` and `site/scripts/capture-zk-manifest.mjs` read.
+//! `site/src/lib/zk-prover.ts` reads.
 //!
 //! If the encoding changes and the file doesn't, the circuit refuses every proof in the
 //! browser. This test fails first.
@@ -24,8 +24,7 @@ fn site_age_operand_enc_matches_native_encoder() {
             *enc,
             encode_int_literal(*age).0,
             "the encoding of age {age} is out of date. Run \
-             `cargo run -p sparq-zk-compose --example site_age_operand_enc`, then \
-             `node scripts/capture-zk-manifest.mjs` in site/"
+             `cargo run -p sparq-zk-compose --example site_age_operand_enc`"
         );
     }
 }
