@@ -1,0 +1,14 @@
+{
+ "pr": 8390,
+ "sha": "5aa405f767565b693440d3842e5d046d8292d302",
+ "title": "feat(gui): import from a Solid pod",
+ "message": "",
+ "thread": "cmsg_01SxfworQBfyevnJT75QXMSGQgwnDCRQ5XWC68w4ZypPqX",
+ "joined": "2026-12-31T05:02:19.098048+00:00",
+ "hold_from": "2026-12-31T05:02:19.098048+00:00",
+ "reruns": 0,
+ "built_with": "",
+ "fixes_main": "",
+ "note": "",
+ "side_check_ok": ""
+}
