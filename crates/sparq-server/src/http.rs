@@ -350,8 +350,8 @@ pub struct ServerConfig {
     /// Peak heap is roughly `max_query_rows × (per-row term cost)`, so it is a *cardinality*
     /// ceiling, not a hard byte guarantee: a query that materialises few but very wide rows
     /// (many projected vars, or huge string literals) can still use more memory than the row
-    /// count suggests, and the engine's non-row allocations (dictionary growth on UPDATE, a
-    /// CONSTRUCT template, sort/group scratch) are outside this bound. It is also approximate
+    /// count suggests, and the engine's non-row allocations (dictionary growth on UPDATE,
+    /// sort/group scratch) are outside this bound. It is also approximate
     /// in *time*: the budget is checked at coarse sites (operator entry / per outer loop
     /// iteration), so a single uninstrumented stretch can transiently exceed it before the
     /// next check. Treat it as a blunt anti-OOM circuit-breaker, NOT an RSS quota. `None`
@@ -361,8 +361,8 @@ pub struct ServerConfig {
     /// Distinct from `max_results`: this caps the working set on *all* forms, whereas
     /// `max_results` is folded into the budget only on the paths that pass
     /// `make_budget(_, true)` — SELECT (the final projection) AND CONSTRUCT/DESCRIBE (their
-    /// WHERE-pattern solution count) AND EXPLAIN ANALYZE. It is NOT applied on the
-    /// `make_budget(_, false)` paths — ASK and GSP-read — nor to UPDATE (`update_budget`,
+    /// WHERE-pattern solutions and their triples, each on its own) AND EXPLAIN ANALYZE. It is
+    /// NOT applied on the `make_budget(_, false)` paths — ASK and GSP-read — nor to UPDATE (`update_budget`,
     /// which has no projection). When both apply, the effective cap is the tighter of the two.
     pub max_query_rows: Option<usize>,
     /// (sq-s5is) **Byte-accounted memory cap.** The byte-accounted companion to
@@ -389,6 +389,9 @@ pub struct ServerConfig {
     /// width/literal-aware than the row cap, not a hardware-enforced quota. `None` (the
     /// default) disables it; it composes with `--max-query-rows` and `--max-results`
     /// (whichever ceiling trips first aborts).
+    ///
+    /// Without this cap the engine still bounds the strings a query COMPUTES
+    /// ([`QueryBudget::max_bytes`]), with the same 413. Setting it replaces those defaults.
     pub max_query_bytes: Option<usize>,
     /// (sq-ebii) **Decompression-ratio cap (zip-bomb guard).** When a request
     /// body arrives `Content-Encoding: gzip` (the GSP write / RDF-load path), the server
@@ -4713,7 +4716,7 @@ async fn tpf_endpoint(
     let fmt = negotiate_tpf(headers.get(header::ACCEPT).and_then(|v| v.to_str().ok()));
     // sq-oy1f.1: route through the shared graph serialiser so the JSON-LD arm is
     // covered uniformly (and the match stays exhaustive when the `jsonld` feature is on).
-    match serialise_graph_triples(&triples, fmt) {
+    match serialise_graph_within(&triples, fmt, &QueryBudget::unlimited()) {
         Ok(body) => text_response(StatusCode::OK, fmt.content_type(), body, head_only),
         Err(e) => execution_error(&e, state.config().redact_logs),
     }
@@ -4773,9 +4776,25 @@ async fn shacl_validate_endpoint(
         negotiate_shacl_report_turtle(headers.get(header::ACCEPT).and_then(|v| v.to_str().ok()));
     let gen = state.current();
     // Validation is CPU-bound (index scans over the whole store + any `sh:sparql`), so run it
-    // on the blocking pool under the same wall-clock cap the query paths use.
+    // on the blocking pool under the same wall-clock cap the query paths use. The budget makes
+    // the worker itself stop there, and applies the row and byte caps of a query.
+    let config = state.config().clone();
+    let budget = make_budget(&config, false);
     let task = tokio::task::spawn_blocking(move || {
-        let report = sparq_shacl::validate(gen.snapshot(), &shapes);
+        let report = match sparq_shacl::with_query_budget(budget, |_| {
+            let model = sparq_shacl::ShapesModel::parse(&shapes);
+            (!model.is_incomplete())
+                .then(|| sparq_shacl::validate_with_model(gen.snapshot(), &model))
+        }) {
+            Ok(Some(report)) => report,
+            Ok(None) => {
+                return json_error(
+                    StatusCode::PAYLOAD_TOO_LARGE,
+                    "the shapes use the same lists, texts, paths or queries too often to validate with all of them",
+                )
+            }
+            Err(e) => return engine_error_response(&e, &config, false),
+        };
         if turtle {
             text_response(
                 StatusCode::OK,
@@ -7174,8 +7193,8 @@ async fn run_query_pinned(
         // CONSTRUCT / DESCRIBE (T16): an RDF graph result, negotiated between
         // `application/n-triples` (default) and `text/turtle` (the N-Triples body is a
         // syntactic subset of Turtle). DESCRIBE returns concise bounded descriptions.
-        // The engine's row budget applies to the WHERE-pattern solutions, the deadline
-        // to the whole evaluation — same guard semantics as SELECT.
+        // The engine's row budget applies to the WHERE-pattern solutions and to the triples, the
+        // deadline to the whole evaluation — same guard semantics as SELECT.
         QueryForm::Construct | QueryForm::Describe => {
             // sq-406acc: same Oxigraph-parity strictness for the RDF-graph result — a
             // PRESENT-but-unsatisfiable `Accept` (no supported RDF media type and no wildcard) is
@@ -7229,7 +7248,7 @@ async fn run_query_pinned(
                     sparq_engine::construct_or_describe_with_budget(gen.snapshot(), &query, &budget)
                 }) {
                     Ok(triples) => {
-                        match output.render(&triples) {
+                        match output.render(&triples, &budget) {
                             Ok(body) => vary_by_negotiation(text_response(
                                 StatusCode::OK,
                                 output.content_type(),
@@ -7257,8 +7276,8 @@ async fn run_query_pinned(
 /// (SELECT/ASK/CONSTRUCT/DESCRIBE/GSP-read), so a join blow-up aborts (413) instead of
 /// OOMing. `--max-results` is the narrower result/solution cap: callers pass
 /// `apply_max_results = true` on SELECT (the final projection), CONSTRUCT/DESCRIBE (their
-/// WHERE-pattern solution count) and EXPLAIN ANALYZE; `false` on ASK and GSP-read (which
-/// have no projection to cap). Both map onto the single engine `max_rows` budget, so the
+/// WHERE-pattern solutions and their triples, each on its own) and EXPLAIN ANALYZE; `false` on
+/// ASK and GSP-read (which have no projection to cap). Both map onto the single engine `max_rows` budget, so the
 /// effective ceiling on a path where both apply is their min.
 pub(crate) fn make_budget(config: &ServerConfig, apply_max_results: bool) -> QueryBudget {
     let results_cap = if apply_max_results {
@@ -8291,6 +8310,15 @@ impl ChunkSink {
         })
     }
 
+    /// Fails, and records why, once the deadline has passed or the query is cancelled.
+    #[cfg(feature = "jsonld")]
+    fn check(&mut self) -> std::io::Result<()> {
+        self.limits.check().map(drop).map_err(|stop| {
+            self.stopped = Some(stop);
+            std::io::Error::other(stop.message())
+        })
+    }
+
     /// Hands over the trailing partial chunk. The caller then drops the sink; dropping its
     /// sender is what closes the response stream.
     fn finish(&mut self) -> std::io::Result<()> {
@@ -8588,6 +8616,58 @@ mod chunk_sink_tests {
             out.push(b.to_vec());
         }
         out
+    }
+
+    #[test]
+    fn a_buffered_graph_stops_with_the_query() {
+        let node = |i: usize| oxrdf::NamedNode::new_unchecked(format!("urn:{i}"));
+        let triples: Vec<_> = (0..5_000).map(|i| oxrdf::Triple::new(node(i), node(i), node(i))).collect();
+        let cancelled = QueryBudget::cancelled_by(Arc::new(true.into()));
+        let late = QueryBudget {
+            deadline: std::time::Instant::now().checked_sub(TIMEOUT_GRACE * 2),
+            ..QueryBudget::unlimited()
+        };
+        for format in [GraphFormat::NTriples, GraphFormat::Turtle, GraphFormat::RdfXml] {
+            for (budget, reason) in [(&cancelled, "(cancelled)"), (&late, "(timeout)")] {
+                let error = serialise_graph_within(&triples, format, budget).unwrap_err();
+                assert!(error.contains(&format!("query budget exceeded {reason}")), "{error}");
+            }
+        }
+        let text = serialise_graph_within(&triples, GraphFormat::NTriples, &QueryBudget::unlimited());
+        assert_eq!(text.unwrap(), sparq_engine::triples_to_ntriples(&triples));
+    }
+
+    /// A context or frame is applied to the whole document before its first byte.
+    #[cfg(feature = "jsonld")]
+    #[test]
+    fn applying_a_context_or_frame_stops_with_the_query() {
+        let iri = "http://ex/template";
+        let mut documents = crate::jsonld::JsonLdDocuments::default();
+        documents.add(iri, r#"{"@context": {"@vocab": "urn:"}}"#.into()).unwrap();
+        let node = |i: usize| oxrdf::NamedNode::new_unchecked(format!("urn:{i}"));
+        let triples: Vec<_> = (0..500).map(|i| oxrdf::Triple::new(node(0), node(i), node(i))).collect();
+        for (profile, link) in [("compacted", "context"), ("framed", "frame")] {
+            let ns = "http://www.w3.org/ns/json-ld#";
+            let accept = format!("application/ld+json;profile=\"{ns}{profile}\"");
+            let links = [format!("<{iri}>; rel=\"{ns}{link}\"").into()];
+            let document = crate::jsonld::JsonLdOutput::negotiate(Some(&accept), &links, &documents).unwrap();
+            let output = GraphOutput { format: GraphFormat::JsonLd, document };
+
+            let flag = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let budget = QueryBudget::cancelled_by(flag.clone());
+            let text = output.render(&triples, &budget).unwrap();
+            let (mut streamed, rx) = sink();
+            output.write_to(&triples, &mut streamed).unwrap();
+            streamed.finish().unwrap();
+            assert_eq!(drain(rx).concat(), text.as_bytes());
+
+            flag.store(true, std::sync::atomic::Ordering::Release);
+            assert_eq!(output.render(&triples, &budget).unwrap_err(), "query budget exceeded (cancelled)");
+            let (tx, _rx) = tokio::sync::mpsc::channel(64);
+            let mut stopped = ChunkSink::new(tx, SendLimits::for_budget(&budget));
+            assert!(output.write_to(&triples, &mut stopped).is_err());
+            assert_eq!(stopped.stopped, Some(SendStop::Cancelled));
+        }
     }
 
     #[test]
@@ -9169,7 +9249,13 @@ pub(crate) fn engine_error_response(e: &str, config: &ServerConfig, apply_max_re
     // (sq-s5is) the byte-accounted cap tripped — an honest 413, same class as the
     // row cap, naming the byte knob (this path applies on EVERY form, so no `--max-results`).
     if e.contains("query budget exceeded (max-bytes)") {
-        let max = config.max_query_bytes.unwrap_or(0);
+        let Some(max) = config.max_query_bytes else {
+            // No byte cap is set, so the engine's own bound on computed strings refused it.
+            return json_error(
+                StatusCode::PAYLOAD_TOO_LARGE,
+                "the query computes strings beyond the server's default byte limit; shorten them (e.g. a CONCAT, REPLACE or GROUP_CONCAT result, or a computed REGEX pattern), or set --max-query-bytes (memory cap) to choose the limit",
+            );
+        };
         return json_error(
             StatusCode::PAYLOAD_TOO_LARGE,
             &format!("result exceeds the server's working-set byte limit ({max} bytes, --max-query-bytes (memory cap)); narrow the query (e.g. project fewer variables, add LIMIT) or raise the limit"),
@@ -9921,7 +10007,7 @@ async fn serialise_graph(
     let cfg = config.clone();
     let task = tokio::task::spawn_blocking(move || {
         match graph_dump_triples(gen.snapshot(), &graph, &budget) {
-            Ok(triples) => match output.render(&triples) {
+            Ok(triples) => match output.render(&triples, &budget) {
                 Ok(body) => vary_by_negotiation(text_response(
                     StatusCode::OK,
                     output.content_type(),
@@ -10015,30 +10101,32 @@ impl GraphOutput {
         self.format.content_type()
     }
 
-    fn write_to<W: std::io::Write>(
-        &self,
-        triples: &[oxrdf::Triple],
-        w: &mut W,
-    ) -> std::io::Result<()> {
+    fn write_to(&self, triples: &[oxrdf::Triple], w: &mut ChunkSink) -> std::io::Result<()> {
         #[cfg(feature = "jsonld")]
         if let Some(document) = &self.document {
-            let text = document
-                .write(triples)?
+            let limits = w.limits.clone();
+            let written = document.write(triples, move || limits.check().is_err())?;
+            w.check()?;
+            let text = written
                 .map_err(|e| std::io::Error::other(format!("{JSONLD_FORM_PREFIX}{e}")))?;
-            return w.write_all(text.as_bytes());
+            return std::io::Write::write_all(w, text.as_bytes());
         }
         serialise_graph_triples_to(triples, self.format, w)
     }
 
-    fn render(&self, triples: &[oxrdf::Triple]) -> Result<String, String> {
+    fn render(&self, triples: &[oxrdf::Triple], budget: &QueryBudget) -> Result<String, String> {
         #[cfg(feature = "jsonld")]
         if let Some(document) = &self.document {
-            return document
-                .write(triples)
-                .map_err(|e| format!("starting a thread to write the result: {e}"))?
+            let limits = SendLimits::for_budget(budget);
+            let stopped = limits.clone();
+            let written = document
+                .write(triples, move || stopped.check().is_err())
+                .map_err(|e| format!("starting a thread to write the result: {e}"))?;
+            limits.check().map_err(|stop| stop.engine_reason().unwrap_or(stop.message()))?;
+            return written
                 .map_err(|e| format!("serialising the result: {JSONLD_FORM_PREFIX}{e}"));
         }
-        serialise_graph_triples(triples, self.format)
+        serialise_graph_within(triples, self.format, budget)
     }
 }
 
@@ -10050,15 +10138,43 @@ impl GraphOutput {
 /// sq-0kq6k: implemented BY [`serialise_graph_triples_to`] over an in-memory buffer,
 /// so the buffered response body and the streamed one are the same bytes by construction.
 ///
-/// The in-memory writer cannot fail, but the serialiser can refuse the graph (RDF/XML cannot
+/// It ends with the engine's budget error soon after the query is cancelled or its deadline
+/// passes, like the streamed form. The serialiser can also refuse the graph (RDF/XML cannot
 /// encode some predicates); that is an `Err`, never a truncated document.
-fn serialise_graph_triples(triples: &[oxrdf::Triple], gfmt: GraphFormat) -> Result<String, String> {
-    let mut out: Vec<u8> = Vec::with_capacity(triples.len() * 64);
+fn serialise_graph_within(
+    triples: &[oxrdf::Triple],
+    gfmt: GraphFormat,
+    budget: &QueryBudget,
+) -> Result<String, String> {
+    let limits = SendLimits::for_budget(budget);
+    let mut out = LimitedBuffer { text: Vec::with_capacity(triples.len() * 64), checked: 0, limits };
     serialise_graph_triples_to(triples, gfmt, &mut out).map_err(|e| format!("serialising the graph result: {e}"))?;
-    String::from_utf8(out).map_err(|e| format!("serialising the graph result: {e}"))
+    String::from_utf8(out.text).map_err(|e| format!("serialising the graph result: {e}"))
 }
 
-/// sq-0kq6k: the sink-shaped twin of [`serialise_graph_triples`] — renders the graph
+/// A buffer that looks at `limits` each time it has grown by [`GRAPH_STREAM_CHUNK_BYTES`].
+struct LimitedBuffer {
+    text: Vec<u8>,
+    checked: usize,
+    limits: SendLimits,
+}
+
+impl std::io::Write for LimitedBuffer {
+    fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
+        self.text.extend_from_slice(data);
+        if self.text.len() - self.checked >= GRAPH_STREAM_CHUNK_BYTES {
+            self.checked = self.text.len();
+            self.limits.check().map_err(|stop| std::io::Error::other(stop.engine_reason().unwrap_or(stop.message())))?;
+        }
+        Ok(data.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+/// sq-0kq6k: the sink-shaped twin of [`serialise_graph_within`] — renders the graph
 /// in the negotiated syntax straight into `w` instead of into a `String`. Feeding it a
 /// [`ChunkSink`] is what makes a large CONSTRUCT / DESCRIBE a chunked-transfer response whose
 /// first bytes reach the socket before the last triple is rendered.
@@ -13074,6 +13190,16 @@ mod budget_envelope_tests {
         let body = body_of(resp).await;
         assert!(body.contains("1000 bytes"), "expected '1000 bytes' in: {}", body);
         assert!(body.contains("--max-query-bytes"), "expected '--max-query-bytes' in: {}", body);
+    }
+
+    /// Without a configured byte cap the engine's own string bound can still trip.
+    #[tokio::test]
+    async fn default_string_bound_produces_413_without_a_made_up_limit() {
+        let resp = engine_error_response("query budget exceeded (max-bytes)", &ServerConfig::default(), true);
+        assert_eq!(resp.status(), StatusCode::PAYLOAD_TOO_LARGE);
+        let body = body_of(resp).await;
+        assert!(body.contains("byte limit") && body.contains("--max-query-bytes"), "{body}");
+        assert!(!body.contains("0 bytes"), "{body}");
     }
 
     #[tokio::test]

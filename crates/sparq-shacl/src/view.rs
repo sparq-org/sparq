@@ -57,17 +57,17 @@ impl<'g> GraphView<'g> {
             return Vec::new();
         };
         let scan = self.g.store().scan(&pattern);
-        scan.rows
-            .iter()
-            .map(|r| {
-                let [s, p, o] = scan.to_spo(r);
-                [
-                    self.g.dict().term(s),
-                    self.g.dict().term(p),
-                    self.g.dict().term(o),
-                ]
-            })
-            .collect()
+        // Only nodes can be shared; a scan without one reads the graph once.
+        let counted = s.is_some() && crate::expansion::counts_text();
+        let mut out = Vec::with_capacity(scan.rows.len());
+        for r in scan.rows.iter() {
+            let triple = scan.to_spo(r).map(|id| self.g.dict().term(id));
+            if counted && !crate::expansion::take_text(self, &triple) {
+                return Vec::new();
+            }
+            out.push(triple);
+        }
+        out
     }
 
     // ---- id-level twins (sq-7d3dj.33.4) --------------------------------
@@ -214,6 +214,38 @@ impl<'g> GraphView<'g> {
             }
         }
         out
+    }
+
+    /// [`Self::list`] with whether [`Self::list_strict`] accepts it, and how many
+    /// triples it read. `None` for a list of more than `max` triples.
+    pub(crate) fn list_within(&self, head: &Term, max: usize) -> Option<(Vec<Term>, bool, usize)> {
+        let mut out = Vec::new();
+        let mut well_formed = !matches!(head, Term::Literal(_));
+        let mut read = 0;
+        let mut seen: FxHashSet<Term> = FxHashSet::default();
+        let mut cur = head.clone();
+        loop {
+            let firsts = self.objects(&cur, RDF_FIRST);
+            let rests = self.objects(&cur, RDF_REST);
+            read += firsts.len() + rests.len();
+            if read > max {
+                return None;
+            }
+            if matches!(&cur, Term::NamedNode(n) if n.as_str() == RDF_NIL) {
+                well_formed &= firsts.is_empty() && rests.is_empty();
+                break;
+            }
+            well_formed &= firsts.len() == 1 && rests.len() == 1 && !seen.contains(&cur);
+            let Some(first) = firsts.into_iter().next().filter(|_| seen.insert(cur)) else {
+                break;
+            };
+            out.push(first);
+            match rests.into_iter().next() {
+                Some(rest) => cur = rest,
+                None => break,
+            }
+        }
+        Some((out, well_formed, read))
     }
 
     /// (sq-vg3y) The members of `head` iff it is a WELL-FORMED SHACL

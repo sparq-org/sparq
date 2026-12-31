@@ -79,7 +79,13 @@ pub fn odrl_preview(
     requesters: Vec<String>,
     query: String,
 ) -> Result<OdrlPreview, String> {
-    run_odrl_preview(&dataset, &format, &policy, &action, &target, requesters, &query)
+    let run =
+        || run_odrl_preview(&dataset, &format, &policy, &action, &target, requesters, &query);
+    // A preview sends no requests, also in a build whose engine can evaluate SERVICE.
+    #[cfg(feature = "federation")]
+    return sparq_engine::with_service_egress_policy(true, [], run);
+    #[cfg(not(feature = "federation"))]
+    run()
 }
 
 /// The command body, factored out so it is unit-testable without a Tauri runtime (the same
@@ -486,6 +492,19 @@ mod tests {
             }
         }
         assert!(preview(&rules[5]).refused, "an odrl:perm strategy is refused");
+    }
+
+    /// The preview refuses every SERVICE endpoint before a request, public hosts included.
+    #[test]
+    #[cfg(all(feature = "odrl", feature = "federation"))]
+    fn service_is_refused() {
+        let query = "SELECT ?v WHERE { SERVICE <https://sparql.example.org/> { ?s ?p ?v } }";
+        let err = odrl_preview(
+            DATASET_TRIG.into(), "trig".into(), POLICY_PERMIT_ALL.into(), ODRL_READ.into(),
+            "http://example.org/secret".into(), vec![ALICE.into()], query.into(),
+        )
+        .expect_err("SERVICE must not run");
+        assert!(err.contains(sparq_engine::SERVICE_EGRESS_REFUSED_MARKER), "{err}");
     }
 
     /// Lean build (feature OFF): the stub fails LOUDLY with the actionable rebuild hint —

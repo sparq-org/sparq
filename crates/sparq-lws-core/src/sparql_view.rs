@@ -62,13 +62,14 @@ pub struct SparqlLimits {
     pub timeout: Option<std::time::Duration>,
     /// Maximum time a query may keep changes waiting while it assembles its view (503 past it),
     /// its own wait for the change in progress included. Must be positive and shorter than the
-    /// two-second mutation admission wait of the LWS mode, whose default is 500 ms. `None`, the
-    /// Solid default, leaves it to `timeout`; the LWS mode and read replicas refuse it.
+    /// two-second mutation admission wait of the LWS mode. The default is 500 ms in every mode.
+    /// `None` leaves it to `timeout`, so one query can hold every change until its deadline; the
+    /// LWS mode and read replicas refuse it.
     #[cfg(not(target_arch = "wasm32"))]
     pub barrier_budget: Option<std::time::Duration>,
 }
 
-/// The default of [`SparqlLimits::barrier_budget`] where there is one.
+/// The default of [`SparqlLimits::barrier_budget`].
 #[cfg(not(target_arch = "wasm32"))]
 const BARRIER_BUDGET: std::time::Duration = std::time::Duration::from_millis(500);
 
@@ -82,7 +83,7 @@ impl Default for SparqlLimits {
             timeout: Some(std::time::Duration::from_secs(
                 crate::overload::DEFAULT_REQUEST_TIMEOUT_SECS,
             )),
-            barrier_budget: None,
+            barrier_budget: Some(BARRIER_BUDGET),
         }
     }
 }
@@ -104,7 +105,6 @@ impl SparqlLimits {
         Self {
             max_resources: Some(10_000),
             max_bytes: Some(64 << 20),
-            barrier_budget: Some(BARRIER_BUDGET),
             ..Self::default()
         }
     }
@@ -709,13 +709,14 @@ mod tests {
         }
     }
 
-    /// The Solid defaults: the deadline alone bounds an evaluation.
+    /// The Solid defaults: the deadline alone bounds an evaluation, the barrier budget how long
+    /// a query holds changes.
     fn assert_defaults(limits: SparqlLimits) {
         assert_eq!(limits.max_resources, None);
         assert_eq!(limits.max_bytes, None);
         assert_eq!(limits.max_working_bytes, None);
         assert_eq!(limits.timeout, Some(Duration::from_secs(30)));
-        assert_eq!(limits.barrier_budget, None);
+        assert_eq!(limits.barrier_budget, Some(Duration::from_millis(500)));
     }
 
     #[test]

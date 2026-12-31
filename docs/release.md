@@ -110,6 +110,8 @@ notes give the usable image tag.
 
 The committed changelog records the offline package plan and links to the
 release. The registry decisions and reasons appear in the workflow summaries.
+Entries that a pull request adds under a version after its tag move to the next
+version when that one is prepared.
 The package changelog in the GitHub Release records the verified published and
 retained versions, including corrections from a partial retry. That is the
 installation reference if a registry missed an earlier publication. The tagged
@@ -295,6 +297,10 @@ Keep hand-written notes under `## [Unreleased]`. Preparation moves them intact
 under the dated version heading, appends merged changes with breaking entries
 first and updates compare links. Manual PRs should preserve the same structure.
 The version entries below are historical records.
+
+### v0.2.0
+
+See the [changelog](../CHANGELOG.md) and [changes since v0.1.10](https://github.com/sparq-org/sparq/compare/v0.1.10...v0.2.0).
 
 ### v0.1.10
 
