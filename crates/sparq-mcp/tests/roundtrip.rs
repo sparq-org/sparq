@@ -602,6 +602,32 @@ fn arguments_that_do_not_fit_the_schema_are_refused() {
     assert_eq!(left_out, call_tool(&mut server, "introspect", json!({})).0);
 }
 
+#[test]
+fn construct_returns_the_triples_of_the_query() {
+    let mut server = McpServer::new(graph());
+    let mut construct =
+        |sparql: &str| call_tool(&mut server, "construct", json!({ "sparql": sparql }));
+    let (text, is_error) =
+        construct("CONSTRUCT { ?s <http://ex/called> ?n } WHERE { ?s <http://ex/name> ?n }");
+    assert!(!is_error, "{text}");
+    let mut triples: Vec<&str> = text.lines().collect();
+    triples.sort_unstable();
+    assert_eq!(
+        triples,
+        [
+            r#"<http://ex/alice> <http://ex/called> "Alice" ."#,
+            r#"<http://ex/bob> <http://ex/called> "Bob" ."#,
+        ]
+    );
+    let (text, is_error) = construct("DESCRIBE <http://ex/bob>");
+    assert!(
+        !is_error && text.contains(r#"<http://ex/name> "Bob" ."#),
+        "{text}"
+    );
+    let (text, is_error) = construct("SELECT * { ?s ?p ?o }");
+    assert!(is_error, "{text}");
+}
+
 /// The IRI goes into every triple of the descriptor.
 #[test]
 fn void_refuses_a_dataset_that_is_not_an_iri() {

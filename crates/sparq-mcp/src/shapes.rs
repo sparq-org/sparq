@@ -357,7 +357,8 @@ ex:bob a ex:Person ; ex:name "Bob", "Bobby" .
 ex:alice a ex:Person ; ex:value "a", "b"@en, "c" ; ex:part ex:hand, ex:foot, ex:hat, [] .
 ex:bob a ex:Person ; ex:part ex:hand, <<( ex:a ex:b ex:c )>> .
 ex:hand a ex:Limb . ex:foot a ex:Limb . ex:hat a ex:Cap, [] .
-ex:sensor a ex:Sensor ; ex:value 12 ; ex:part ex:chip, "text" . ex:chip a ex:Chip .
+ex:sensor a ex:Sensor ; ex:value 12 ; ex:part ex:chip, ex:lid, [], [], "a", "b", "c",
+    <<( ex:a ex:b 1 )>>, <<( ex:a ex:b 2 )>>, <<( ex:a ex:b 3 )>> .
 "#;
         let graph = Graph::load_str(data, "turtle").unwrap();
         let shape = class_shape(&graph, "http://ex/Person").unwrap();
@@ -386,8 +387,11 @@ ex:sensor a ex:Sensor ; ex:value 12 ; ex:part ex:chip, "text" . ex:chip a ex:Chi
         );
         let sensor = class_shape(&graph, "http://ex/Sensor").unwrap();
         let part = predicate(&sensor, "http://ex/part");
-        assert_eq!(part["literal_fraction"], 0.5);
-        assert_eq!(part["object_kinds"]["literal"], 1);
+        assert_eq!(
+            part["object_kinds"],
+            json!({"iri": 2, "literal": 3, "blank": 2, "triple_term": 3})
+        );
+        assert_eq!(part["literal_fraction"], 0.3);
     }
 
     #[test]
@@ -395,7 +399,18 @@ ex:sensor a ex:Sensor ; ex:value 12 ; ex:part ex:chip, "text" . ex:chip a ex:Chi
         let err = class_shape(&graph(), "http://ex/Nonexistent").unwrap_err();
         assert!(err.contains("no class"), "{err}");
         // It lists the classes that DO exist so the client can self-correct.
-        assert!(err.contains("http://ex/Person"), "{err}");
+        assert!(err.ends_with("uses: http://ex/Person"), "{err}");
+    }
+
+    #[test]
+    fn an_unknown_class_lists_at_most_twenty_others() {
+        let data: String = (10..32)
+            .map(|n| format!("<http://ex/i> a <http://ex/C{n}> .\n"))
+            .collect();
+        let graph = Graph::load_str(&data, "turtle").unwrap();
+        let err = class_shape(&graph, "http://ex/Other").unwrap_err();
+        assert_eq!(err.matches("http://ex/C").count(), 20, "{err}");
+        assert!(err.contains("http://ex/C29 (+2 more"), "{err}");
     }
 
     #[test]

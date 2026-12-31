@@ -13,7 +13,7 @@
 
 use serde_json::Value;
 use sparq_core::Graph;
-use sparq_mcp::McpServer;
+use sparq_mcp::{McpServer, ServerConfig};
 
 /// A dataset with a default graph and two named graphs, so "read the RIGHT graph" is
 /// actually witnessed (a single-graph fixture could not distinguish them).
@@ -155,6 +155,21 @@ fn resources_read_of_an_unserved_uri_is_resource_not_found() {
     );
     assert_eq!(resp["error"]["code"].as_i64(), Some(-32002), "{}", resp);
     assert!(resp.get("result").is_none(), "{}", resp);
+}
+
+/// The graph is there, but it is larger than what one call may return.
+#[test]
+fn resources_read_past_the_row_limit_is_an_internal_error() {
+    let config = ServerConfig {
+        max_rows: Some(1),
+        ..ServerConfig::default()
+    };
+    let graph = Graph::load_dataset(TRIG, "trig").expect("load trig");
+    let mut s = McpServer::with_config(graph, config);
+    let uri = serde_json::json!({"uri": "urn:sparq:graph:default"});
+    let resp = call(&mut s, &request(6, "resources/read", uri));
+    assert_eq!(resp["error"]["code"], -32603, "{resp}");
+    assert_eq!(resp["result"], Value::Null);
 }
 
 #[test]

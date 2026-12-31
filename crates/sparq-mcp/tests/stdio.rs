@@ -196,6 +196,38 @@ fn serve_rejects_an_oversized_request_line_and_keeps_serving() {
     assert!(resp.get("error").is_none(), "{resp}");
 }
 
+/// Fails once with `Interrupted` before each successful read, as a signal can do.
+struct Interrupted<'a>(&'a [u8], bool);
+
+impl std::io::Read for Interrupted<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        self.1 = !self.1;
+        if self.1 {
+            return Err(std::io::ErrorKind::Interrupted.into());
+        }
+        self.0.read(buf)
+    }
+}
+
+#[test]
+fn a_line_that_arrives_in_pieces_is_measured_and_read_as_a_whole() {
+    let ping = r#"{"jsonrpc":"2.0","id":1,"method":"ping"}"#;
+    let input = format!("{ping}\n");
+    for (spare, accepted) in [(0, true), (1, false)] {
+        let config = sparq_mcp::ServerConfig {
+            max_request_bytes: Some(ping.len() - spare),
+            ..Default::default()
+        };
+        let mut server = McpServer::with_config(Graph::default(), config);
+        let pieces = Interrupted(input.as_bytes(), false);
+        let reader = std::io::BufReader::with_capacity(16, pieces);
+        let mut out = Vec::new();
+        sparq_mcp::serve(&mut server, reader, &mut out).expect("serve loop");
+        let answer: Value = serde_json::from_slice(&out).unwrap();
+        assert_eq!(answer.get("error").is_none(), accepted, "{answer}");
+    }
+}
+
 #[test]
 fn the_default_config_caps_requests() {
     assert_eq!(

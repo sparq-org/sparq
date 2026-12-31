@@ -131,6 +131,9 @@ fn facets_reject_arguments_that_would_silently_match_nothing() {
         let error = tool(&mut server, "facets", arguments.clone()).unwrap_err();
         assert!(error.contains(message), "{arguments}: {error}");
     }
+    let most = json!({"predicates": &too_many[..50], "top_k": 50});
+    let facets = tool(&mut server, "facets", most).unwrap();
+    assert_eq!(facets["values"].as_array().unwrap().len(), 50);
 }
 
 #[cfg(feature = "text")]

@@ -2,17 +2,16 @@
 //! MCP dispatch (`McpServer::handle_message`). This suite ONLY compiles/runs with the
 //! `nlq` feature (`#![cfg(feature = "nlq")]`), so it covers the feature-ON state.
 //!
-//! NO live network call: the only path reachable end-to-end through the public MCP server
-//! WITHOUT a configured backend is the **clean degrade** path — the load-bearing
-//! fail-closed invariant. The REAL NL→SPARQL loop (with a scripted in-process backend) is
-//! covered by the `nlq::tests` unit suite in src/nlq.rs, which can inject a stub `Llm`.
-//! Here we assert that with the feature ON but NO backend configured:
+//! NO live network call: one test answers for the model on a local port. The details of the
+//! NL→SPARQL loop are covered by the `nlq::tests` unit suite in src/nlq.rs, which can
+//! inject a stub `Llm`. The load-bearing fail-closed invariant is the **clean degrade**
+//! path. Here we assert that with the feature ON but NO backend configured:
 //!   - the `ask` tool is NOT advertised in `tools/list` (degrade by absence); and
 //!   - a direct `tools/call` for `ask` returns a clear "not configured" TOOL error
 //!     (`isError: true`) — never a fabricated answer, never a panic / protocol error.
 #![cfg(feature = "nlq")]
 
-use serde_json::Value;
+use serde_json::{json, Value};
 use sparq_core::Graph;
 use sparq_mcp::McpServer;
 
@@ -115,6 +114,97 @@ fn ask_call_with_no_backend_returns_a_clean_not_configured_error_not_an_answer()
             "an unconfigured ask must NEVER return a fabricated answer: {msg}"
         );
     });
+}
+
+/// Answers every chat completion with `sparql` until the test ends, and gives its base URL.
+fn model_that_writes(sparql: &'static str) -> String {
+    use std::io::{BufRead, BufReader, Read, Write};
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}/v1", listener.local_addr().unwrap());
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let mut stream = stream.unwrap();
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            let (mut line, mut length) = (String::new(), 0);
+            while reader.read_line(&mut line).unwrap() > 2 {
+                let header = line.to_ascii_lowercase();
+                if let Some(value) = header.strip_prefix("content-length:") {
+                    length = value.trim().parse().unwrap();
+                }
+                line.clear();
+            }
+            reader.read_exact(&mut vec![0; length]).unwrap();
+            let content = format!("```sparql\n{sparql}\n```");
+            let body = json!({"choices": [{"message": {"content": content}}]}).to_string();
+            let length = body.len();
+            write!(
+                stream,
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n\
+                 Content-Length: {length}\r\nConnection: close\r\n\r\n{body}"
+            )
+            .unwrap();
+        }
+    });
+    url
+}
+
+#[test]
+fn both_tools_are_advertised_and_use_the_configured_backend() {
+    const SPARQL: &str = "SELECT ?name WHERE { <http://ex/alice> <http://ex/name> ?name }";
+    let url = model_that_writes(SPARQL);
+    with_env(
+        &[
+            ("SPARQ_NLQ_ENDPOINT_URL", &url),
+            ("SPARQ_NLQ_ENDPOINT_MODEL", "test-model"),
+        ],
+        || {
+            let mut server = McpServer::new(graph());
+            let list = r#"{"jsonrpc":"2.0","id":1,"method":"tools/list"}"#;
+            let list = call(&mut server, list);
+            let tools = list["result"]["tools"].as_array().unwrap();
+            let mut use_tool = |name: &str| -> Value {
+                assert!(tools.iter().any(|tool| tool["name"] == name), "{list}");
+                let request = json!({
+                    "jsonrpc": "2.0", "id": 2, "method": "tools/call",
+                    "params": {"name": name, "arguments": {"question": "What is Alice's name?"}}
+                });
+                let answer = call(&mut server, &request.to_string());
+                assert_eq!(answer["result"]["isError"], false, "{answer}");
+                let text = answer["result"]["content"][0]["text"].as_str().unwrap();
+                serde_json::from_str(text).unwrap()
+            };
+            let answer = use_tool("ask");
+            assert_eq!(answer["sparql"], SPARQL);
+            assert_eq!(answer["result"]["rows"], json!([{"name": "\"Alice\""}]));
+            let translation = use_tool("nl_query");
+            assert_eq!(translation["sparql"], SPARQL);
+            assert_eq!(translation["executed"], false);
+            assert_eq!(translation["result"], Value::Null);
+        },
+    );
+}
+
+#[test]
+fn a_backend_is_configured_by_its_whole_set_of_variables() {
+    let url = ("SPARQ_NLQ_ENDPOINT_URL", "http://127.0.0.1:1/v1");
+    let model = ("SPARQ_NLQ_ENDPOINT_MODEL", "test-model");
+    let key = ("ANTHROPIC_API_KEY", "test-key");
+    let cases: [(&[_], bool); 6] = [
+        (&[url, model], true),
+        (&[key], true),
+        (&[url], false),
+        (&[model], false),
+        (&[url, ("SPARQ_NLQ_ENDPOINT_MODEL", "")], false),
+        (&[("ANTHROPIC_API_KEY", "")], false),
+    ];
+    for (set, configured) in cases {
+        with_env(set, || {
+            let list = r#"{"jsonrpc":"2.0","id":1,"method":"tools/list"}"#;
+            let list = call(&mut McpServer::new(graph()), list);
+            let offered = list.to_string().contains(r#""name":"nl_query""#);
+            assert_eq!(offered, configured, "{set:?}");
+        });
+    }
 }
 
 #[test]
