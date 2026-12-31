@@ -95,6 +95,23 @@ fn a_constant_decides_for_all_focus_nodes() {
     }
 }
 
+/// One statement can have several annotations, and one of them is enough.
+#[test]
+fn one_of_several_annotations_switches_a_constraint_off() {
+    for (annotations, off) in [
+        ("{| sh:deactivated true |} {| sh:deactivated true |}", true),
+        ("{| sh:deactivated true |} {| sh:deactivated false |}", true),
+        (
+            "{| sh:deactivated false |} {| sh:deactivated false |}",
+            false,
+        ),
+    ] {
+        let shapes = format!("ex:S {TARGETS} ; sh:in () {annotations} .");
+        let (nodes, records) = checked(&shapes);
+        assert_eq!((nodes.is_empty(), records), (off, 0), "{shapes}");
+    }
+}
+
 /// Only `true` as the sole output node switches a constraint off.
 #[test]
 fn a_query_decides_for_each_focus_node() {

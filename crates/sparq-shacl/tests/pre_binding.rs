@@ -71,6 +71,41 @@ const REJECTED: [(&str, &str); 3] = [
     ("?y ex:v ?x BIND (ex:b AS ?this)", "BIND"),
 ];
 
+/// SHACL 1.0 allows no `VALUES` anywhere in a query. SHACL 1.2 allows it for other variables.
+#[test]
+fn shacl_1_0_finds_values_in_every_part_of_a_query() {
+    let values = "VALUES ?x { 1 }";
+    for (body, legacy) in [
+        ("$this ex:v ?x", true),
+        ("$this ex:v ?x FILTER EXISTS { PART }", false),
+        (
+            "$this ex:v ?x FILTER (EXISTS { PART } && EXISTS { ?y ex:v ?x })",
+            false,
+        ),
+        (
+            "$this ex:v ?x FILTER (EXISTS { ?y ex:v ?x } && EXISTS { PART })",
+            false,
+        ),
+        (
+            "$this ex:v ?x FILTER (EXISTS { PART } && EXISTS { PART })",
+            false,
+        ),
+        ("{ $this ex:v ?x PART } UNION { $this ex:v ?x }", false),
+        ("{ $this ex:v ?x } UNION { $this ex:v ?x PART }", false),
+        ("$this ex:v ?x OPTIONAL { PART }", false),
+        ("GRAPH ?g { $this ex:v ?x PART }", false),
+    ] {
+        let body = expand(&body.replace("PART", values));
+        let shapes = graph(&format!(
+            "ex:S a sh:NodeShape ; sh:targetNode ex:a ; sh:sparql [ sh:select \"SELECT $this {{ {body} }}\" ] ."
+        ));
+        let data = graph(DATA);
+        assert!(validate_strict(&data, &shapes).is_ok(), "{body}");
+        let strict = validate_strict_shacl10(&data, &shapes);
+        assert_eq!(strict.is_ok(), legacy, "{body}");
+    }
+}
+
 /// SPARQL text with the `ex:` names written out.
 fn expand(query: &str) -> String {
     let mut out = String::new();

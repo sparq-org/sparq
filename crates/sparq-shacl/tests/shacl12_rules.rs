@@ -630,3 +630,147 @@ fn missing_focus_and_expression_errors_follow_the_draft() {
     let bad=graph("ex:S sh:targetNode ex:a ; sh:rule [a sh:TripleRule ; sh:predicate ex:p ; sh:object ex:b ; sh:condition [sh:sparql [sh:select 'SELECT $this WHERE {MINUS {?s ?p ?o}}']]] .");
     assert!(rules12::apply_rules(&graph(""), &bad, None).is_err());
 }
+
+/// The objects of the triples that a rule for `ex:a` with this `sh:object` infers.
+fn objects(data: &str, object: &str) -> Result<Vec<String>, String> {
+    let shapes = format!(
+        "@prefix sparql: <http://www.w3.org/ns/sparql#> .
+         ex:R a sh:TripleRule ; sh:subject ex:a ; sh:predicate ex:p ; sh:object {object} ."
+    );
+    let out = rules12::apply_rules(&graph(data), &graph(&shapes), None)?;
+    Ok(out.triples.iter().map(|t| t.object.to_string()).collect())
+}
+
+#[test]
+fn rule_objects_can_be_instances_and_products() {
+    let data = "ex:x a ex:T . ex:y a ex:U . ex:U rdfs:subClassOf ex:T . ex:z a ex:V .";
+    let objects = |object: &str| objects(data, object);
+    let integer = |n: i64| {
+        vec![format!(
+            "\"{n}\"^^<http://www.w3.org/2001/XMLSchema#integer>"
+        )]
+    };
+    assert_eq!(
+        objects("[ shnex:instancesOf ex:T ]").unwrap(),
+        ["<urn:ex:x>", "<urn:ex:y>"]
+    );
+    let both = objects("[ shnex:instancesOf (ex:T ex:V) ]").unwrap();
+    assert_eq!(both, ["<urn:ex:x>", "<urn:ex:y>", "<urn:ex:z>"]);
+    assert!(objects("[ shnex:instancesOf 'T' ]").is_err());
+    assert_eq!(objects("[ sparql:multiply (6 7) ]").unwrap(), integer(42));
+    assert_eq!(objects("[ sparql:multiply ([] 7) ]").unwrap(), [""; 0]);
+    assert_eq!(objects("[ sparql:multiply (6 []) ]").unwrap(), [""; 0]);
+    for arguments in ["(6)", "(6 7 8)", "((6 7) 8)", "(8 (6 7))", "((6 7) [])"] {
+        let object = format!("[ sparql:multiply {arguments} ]");
+        assert!(objects(&object).is_err(), "{arguments}");
+    }
+}
+
+#[test]
+fn rule_expressions_nest_to_a_fixed_depth() {
+    let nested = |levels: usize| {
+        let object = format!(
+            "{}ex:b{}",
+            "[ shnex:count ".repeat(levels),
+            " ]".repeat(levels)
+        );
+        objects("", &object)
+    };
+    assert_eq!(nested(1).unwrap().len(), 1);
+    assert_eq!(nested(63).unwrap().len(), 1);
+    assert!(nested(64).is_err());
+    assert!(nested(70).is_err());
+}
+
+#[test]
+fn rule_order_and_layer_must_be_decimal_numbers() {
+    let rule = |property: &str| {
+        let shapes = format!(
+            "@prefix xsd: <http://www.w3.org/2001/XMLSchema#> .
+             ex:R a sh:TripleRule ; sh:subject ex:a ; sh:predicate ex:p ; sh:object ex:b ;
+               {property} ."
+        );
+        rules12::apply_rules(&graph(""), &graph(&shapes), None).map(|out| out.triples.len())
+    };
+    for name in ["order", "layer"] {
+        for good in ["1", "-1.5", "'1'^^xsd:decimal"] {
+            assert_eq!(rule(&format!("sh:{name} {good}")), Ok(1), "{name} {good}");
+        }
+        for bad in ["'1'", "1e0", "'one'^^xsd:integer", "'one'", "ex:one"] {
+            assert!(rule(&format!("sh:{name} {bad}")).is_err(), "{name} {bad}");
+        }
+    }
+}
+
+/// `sh:entailment` can name rule sets. Validation then applies only their rules.
+#[test]
+fn entailment_by_a_rule_set_leaves_other_rules_out() {
+    let conforms = |entailment: &str| {
+        let shapes = graph(&format!(
+            "ex:G sh:entailment {entailment} .
+             ex:S sh:targetNode ex:a ; sh:property [ sh:path ex:p ; sh:maxCount 1 ] ;
+               sh:property [ sh:path ex:p ; sh:minCount 1 ] .
+             ex:One a sh:RuleSet ; sh:hasRule ex:R1 . ex:Other a sh:RuleSet ; sh:hasRule ex:R2 .
+             ex:R1 a sh:TripleRule ; sh:subject ex:a ; sh:predicate ex:p ; sh:object 1 .
+             ex:R2 a sh:TripleRule ; sh:subject ex:a ; sh:predicate ex:p ; sh:object 2 ."
+        ));
+        sparq_shacl::validate_strict(&graph(""), &shapes)
+            .unwrap()
+            .conforms
+    };
+    assert!(conforms("ex:One"));
+    assert!(conforms("ex:Other"));
+    assert!(!conforms("ex:One, ex:Other"));
+    assert!(!conforms("sh:RulesEntailment"));
+}
+
+/// A rule of a shape gets its focus node as `$this`, so its query must not bind it. A rule
+/// without a shape has no focus node.
+#[test]
+fn only_shape_rules_reserve_this() {
+    let query = |body: &str| {
+        let construct = "CONSTRUCT { ?this <urn:ex:p> <urn:ex:b> } WHERE";
+        format!("a sh:SPARQLRule ; sh:construct '{construct} {{ {body} }}'")
+    };
+    let result = |shapes: String| {
+        rules12::apply_rules(&graph("ex:x ex:q 1 ."), &graph(&shapes), None).map(|o| o.triples)
+    };
+    let of_shape = |body: &str| {
+        result(format!(
+            "ex:S sh:targetNode ex:a ; sh:rule ex:R . ex:R {} .",
+            query(body)
+        ))
+    };
+    let global = |body: &str| result(format!("ex:R {} .", query(body)));
+    let binds = "BIND(<urn:ex:x> AS ?this)";
+    assert!(has(&of_shape("").unwrap(), "a", "p", "b"));
+    assert!(of_shape(binds).is_err());
+    assert!(of_shape("VALUES ?this { <urn:ex:x> }").is_err());
+    assert!(has(&global(binds).unwrap(), "x", "p", "b"));
+    assert!(has(
+        &global("VALUES ?this { <urn:ex:x> }").unwrap(),
+        "x",
+        "p",
+        "b"
+    ));
+}
+
+/// Every layer adds the rounds that it took.
+#[test]
+fn iterations_count_the_rounds_of_every_layer() {
+    let rounds = |layers: usize| {
+        let step = "CONSTRUCT { ?a <urn:ex:p> ?c } WHERE { ?a <urn:ex:p> ?b . ?b <urn:ex:p> ?c }";
+        let rules: String = (0..layers)
+            .map(|i| format!("ex:R{i} a sh:SPARQLRule ; sh:layer {i} ; sh:construct '{step}' .\n"))
+            .collect();
+        let data = graph("ex:a ex:p ex:b . ex:b ex:p ex:c . ex:c ex:p ex:d . ex:d ex:p ex:e .");
+        rules12::apply_rules(&data, &graph(&rules), None)
+            .unwrap()
+            .iterations
+    };
+    // Paths of two and then of four steps, and a round that finds nothing.
+    assert_eq!(rounds(1), 3);
+    // The second layer finds nothing at once.
+    assert_eq!(rounds(2), 4);
+    assert_eq!(rounds(3), 5);
+}

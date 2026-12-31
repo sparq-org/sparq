@@ -800,11 +800,6 @@ impl Func {
     }
 }
 
-/// Whether a literal is a well-formed XSD numeric, independent of arithmetic capacity.
-fn is_numeric(l: &Literal) -> bool {
-    l.language().is_none() && sparq_core::numeric_literal_valid(l.value(), l.datatype().as_str())
-}
-
 fn int_literal(n: i128) -> Term {
     Term::Literal(Literal::new_typed_literal(
         n.to_string(),
@@ -827,9 +822,6 @@ fn sum_literal(vals: &[Term]) -> Option<Term> {
     let mut all_int = true;
     for v in vals {
         let Term::Literal(l) = v else { return None };
-        if !is_numeric(l) {
-            return None;
-        }
         all_int &= sparq_core::is_integer_datatype(l.datatype().as_str());
         total = total.binop(Num::of_literal(l)?, ArithOp::Add)?;
     }

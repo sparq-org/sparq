@@ -112,6 +112,21 @@ fn a_validator_that_cannot_run_is_on_record() {
     }
 }
 
+/// A validator that breaks the pre-binding rules is a failure of its component. The others
+/// don't run instead of it.
+#[test]
+fn a_failure_in_one_validator_stops_the_component() {
+    let minus = SELECT.replace("FILTER", "MINUS { $this ?none $value } FILTER");
+    let shapes = graph(&component(&format!(
+        "sh:validator [{ASK}]; sh:propertyValidator [{minus}]"
+    )));
+    let data = graph("ex:x ex:p 1, 2 .");
+    let report = validate(&data, &shapes);
+    assert_eq!((report.results.len(), report.diagnostics.len()), (0, 1));
+    let failure = validate_strict(&data, &shapes).unwrap_err();
+    assert_eq!((failure.ill_formed.len(), failure.pre_binding.len()), (0, 1));
+}
+
 #[test]
 fn a_validator_of_the_other_kind_runs_but_is_on_record() {
     let kind = "sh:validator is for ASK queries, sh:nodeValidator and sh:propertyValidator are for SELECT queries";
@@ -196,6 +211,7 @@ fn the_variable_path_is_a_predicate_and_nothing_else() {
     }
     for body in [
         "$PATH ?p ?v",
+        "$PATH ?p $PATH",
         "$this ?p $PATH",
         "$this ?p ?v FILTER(?p = $PATH)",
         "$this ?p ?v FILTER EXISTS { ?s ?PATH ?o . $this ?p $PATH }",
@@ -212,6 +228,17 @@ fn the_variable_path_is_a_predicate_and_nothing_else() {
         assert_eq!(record, format!("select: {message}"), "{body}");
         let (_, record) = one(&component(&format!("sh:propertyValidator [{sparql}]")));
         assert_eq!(record, format!("propertyValidator: {message}"), "{body}");
+    }
+    // A component can't put the path of a shape there.
+    for body in [
+        "$this ?p ?v BIND(1 AS ?PATH)",
+        "VALUES ?PATH { 1 } $this ?p ?v",
+        "$this ?p ?v { SELECT ?s { ?s ?PATH ?o } GROUP BY ?s ?PATH }",
+        "$this ?p ?v { SELECT (COUNT(?o) AS ?PATH) { ?s ?p ?o } }",
+    ] {
+        let sparql = format!("sh:select '''SELECT $this {{ {body} }}'''");
+        let (_, record) = one(&constraint(false, &sparql));
+        assert_eq!(record, format!("select: {message}"), "{body}");
     }
     for body in [
         "$this ?p $PATH",

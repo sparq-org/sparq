@@ -350,6 +350,31 @@ mod tests {
     }
 
     #[test]
+    fn a_context_ends_with_its_validation() {
+        let data = Graph::new();
+        let inside = || shapes_graph().is_some();
+        assert!(!inside());
+        let ((), _) = with_validation(&data, &data, SeverityPolicy::Shacl12, || {
+            let outer = shapes_graph();
+            assert!(outer.is_some());
+            let (inner, _) = with_validation(&data, &data, SeverityPolicy::Shacl12, shapes_graph);
+            assert_ne!(inner, outer);
+            assert_eq!(shapes_graph(), outer);
+        });
+        assert!(!inside());
+    }
+
+    /// The function that binds blank nodes takes a key, which a query can't know.
+    #[test]
+    fn the_key_for_blank_nodes_is_different_on_every_thread() {
+        let here = binding_token();
+        assert_eq!(here, binding_token());
+        let there = std::thread::spawn(binding_token).join().unwrap();
+        assert_ne!(here, there);
+        assert!(here.len() > 8 && there.len() > 8);
+    }
+
+    #[test]
     #[cfg(feature = "shacl-af")]
     fn legacy_rules_build_one_function_context_per_pass() {
         let targets = (0..40)

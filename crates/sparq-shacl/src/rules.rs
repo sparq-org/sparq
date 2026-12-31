@@ -1158,6 +1158,42 @@ mod tests {
         assert!(!crate::validate_with_domain(&data, &shapes, domain).conforms);
     }
 
+    /// Long prefix declarations count once for each query, so they leave no rule out.
+    #[test]
+    fn a_rule_can_have_long_prefixes() {
+        let data = g("ex:a ex:p ex:b .");
+        let run = |namespace: usize| {
+            let namespace = "x".repeat(namespace);
+            let shapes = g(&format!(
+                "ex:O sh:declare [ sh:prefix 'long' ; sh:namespace 'http://ex/{namespace}'^^xsd:anyURI ] .
+                 ex:S a sh:NodeShape ; sh:targetNode ex:a ; sh:rule [
+                   a sh:SPARQLRule ; sh:prefixes ex:O ;
+                   sh:construct 'CONSTRUCT {{ $this <http://ex/q> 1 }} WHERE {{ $this ?p ?o }}' ] ."
+            ));
+            let inferred = apply_rules(&data, &shapes);
+            (inferred.triples.len(), inferred.capped)
+        };
+        assert_eq!(run(10), (1, false));
+        assert_eq!(run(100_000), (1, false));
+    }
+
+    #[test]
+    fn a_target_where_selects_the_nodes_that_conform() {
+        let data = g("ex:a a ex:N ; ex:p ex:b , ex:c . ex:b a ex:N . ex:c ex:p ex:c .");
+        let shapes = g(r#"
+            ex:S a sh:NodeShape ; sh:targetWhere [ a sh:NodeShape ; sh:class ex:N ] ;
+              sh:rule [ a sh:TripleRule ; sh:subject sh:this ;
+                        sh:predicate ex:found ; sh:object ex:yes ] .
+        "#);
+        let mut found: Vec<_> = apply_rules(&data, &shapes)
+            .triples
+            .iter()
+            .map(|t| t.subject.to_string())
+            .collect();
+        found.sort();
+        assert_eq!(found, ["<http://example.org/a>", "<http://example.org/b>"]);
+    }
+
     #[test]
     fn nonterminating_rule_is_capped() {
         // A CONSTRUCT that mints a FRESH blank node each pass never reaches a

@@ -233,8 +233,12 @@ pub(crate) fn take(parts: usize) -> bool {
 
 #[cfg(test)]
 mod tests {
+    use super::LONG_TEXT;
     use crate::validate_strict;
+    use crate::view::GraphView;
+    use oxrdf::Term;
     use sparq_core::Graph;
+    use std::cell::Cell;
 
     /// `shapes` shapes that all name one list of `members` with `predicate`.
     fn sharing(predicate: &str, member: &str, shapes: usize, members: usize) -> Graph {
@@ -288,6 +292,138 @@ mod tests {
         let many = parse(many);
         let failure = validate_strict(&many, &many).unwrap_err();
         assert!(failure.ill_formed.iter().any(|i| i.message.contains("long texts")));
+        assert!(!crate::ShapesModel::parse(&few).is_incomplete());
+        assert!(crate::ShapesModel::parse(&many).is_incomplete());
+    }
+
+    #[test]
+    fn the_length_of_a_term_counts_all_its_texts() {
+        use oxrdf::{BlankNode, Literal, NamedNode, Triple};
+        let text = |n: usize| "x".repeat(n);
+        let iri = |n: usize| NamedNode::new_unchecked(text(n));
+        let counted = |term: Term| super::long_text(&term);
+        let string = NamedNode::from(oxrdf::vocab::xsd::STRING).as_str().len();
+        let lang_string = NamedNode::from(oxrdf::vocab::rdf::LANG_STRING)
+            .as_str()
+            .len();
+
+        assert_eq!(counted(iri(LONG_TEXT).into()), 0);
+        assert_eq!(counted(iri(LONG_TEXT + 1).into()), LONG_TEXT + 1);
+        assert_eq!(counted(BlankNode::new_unchecked(text(300)).into()), 300);
+        assert_eq!(
+            counted(Literal::new_simple_literal(text(300)).into()),
+            300 + string
+        );
+        let tagged = Literal::new_language_tagged_literal(text(300), "en-GB").unwrap();
+        assert_eq!(counted(tagged.into()), 300 + lang_string + 5);
+        let object = Literal::new_typed_literal(text(30), iri(4));
+        let triple = Triple::new(iri(300), iri(2_000), object.clone());
+        assert_eq!(counted(triple.into()), 2_334);
+        let triple = Triple::new(BlankNode::new_unchecked(text(1)), iri(300), object);
+        assert_eq!(counted(triple.into()), 335);
+    }
+
+    #[test]
+    fn texts_count_only_while_a_shapes_graph_is_read() {
+        let long = "x".repeat(1_000);
+        let g = Graph::load_str(&format!("<urn:s> <urn:p> '{long}', 1 ."), "turtle").unwrap();
+        let g = GraphView::new(&g);
+        let left = || super::TEXT_LEFT.with(Cell::get).map(|(left, _)| left);
+        assert!(!super::counts_text());
+        super::shared(&g, || {
+            assert!(super::counts_text());
+            let before = left().unwrap();
+            // A scan of the whole graph reads each text once, so it is free.
+            assert_eq!(g.triples(None, None, None).len(), 2);
+            assert_eq!(left(), Some(before));
+            // Different shapes can look up the same node.
+            let s = oxrdf::NamedNode::new_unchecked("urn:s").into();
+            assert_eq!(g.triples(Some(&s), None, None).len(), 2);
+            assert!(left().unwrap() <= before - long.len());
+        });
+        assert!(!super::counts_text());
+    }
+
+    #[test]
+    fn the_prefixes_of_a_resource_are_put_together_once_for_each_graph() {
+        let load = |text: &str| Graph::load_str(text, "turtle").unwrap();
+        let (a, b) = (load("<urn:s> <urn:p> 1 ."), load("<urn:s> <urn:p> 2 ."));
+        let (a, b) = (GraphView::new(&a), GraphView::new(&b));
+        let root = [oxrdf::NamedNode::new_unchecked("urn:s").into()];
+        let assembled = Cell::new(0);
+        let block = |g: &GraphView, roots: &[Term], text: &str| {
+            let assemble = || {
+                assembled.set(assembled.get() + 1);
+                text.to_string()
+            };
+            super::prefixes(g, roots, assemble).to_string()
+        };
+        super::shared(&a, || {
+            assert_eq!(block(&a, &root, "one"), "one");
+            assert_eq!(block(&a, &root, "new"), "one");
+            assert_eq!(assembled.get(), 1);
+            assert_eq!(block(&a, &[], "two"), "two");
+            // Another graph can declare other prefixes for the same resource.
+            assert_eq!(block(&b, &root, "three"), "three");
+            assert_eq!(block(&a, &root, "new"), "one");
+        });
+        assert_eq!(assembled.get(), 3);
+        assert_eq!(block(&a, &root, "four"), "four");
+    }
+
+    /// Queries are parsed, which costs more than reading their prefixes. Long prefixes
+    /// alone don't use up the allowance.
+    #[test]
+    fn long_prefix_declarations_cost_no_more_than_their_length() {
+        let declare = |resource: &str, prefix: &str| {
+            let (prefix, namespace) = (prefix.repeat(20_000), "n".repeat(80_000));
+            format!(
+                "ex:{resource} sh:declare [ sh:prefix '{prefix}' ; sh:namespace 'http://{namespace}/' ] ."
+            )
+        };
+        let validator = "sh:prefixes ex:Own ; sh:select 'SELECT $this { $this $PATH $max }'";
+        let shapes = format!(
+            "{PREFIXES} {} {}
+            ex:C a sh:ConstraintComponent ; sh:prefixes ex:Shared ; sh:parameter [ sh:path ex:max ] ;
+              sh:nodeValidator [ sh:prefixes ex:Own ; sh:select 'SELECT $this {{ $this ?p $max }}' ] ;
+              sh:propertyValidator [ {validator} ] .
+            ex:S sh:targetNode ex:x ; ex:max 1 ; sh:property ex:P .
+            ex:P sh:path ex:p ; ex:max 1 ; sh:sparql [ sh:prefixes ex:Own, ex:Shared ;
+              sh:select 'SELECT $this {{ $this $PATH 1 }}' ] .",
+            declare("Shared", "s"),
+            declare("Own", "o"),
+        );
+        let shapes = Graph::load_str(&shapes, "turtle").unwrap();
+        let model = crate::ShapesModel::parse(&shapes);
+        assert!(!model.is_incomplete(), "{:?}", model.ill_formed());
+        let data = Graph::load_str(&format!("{PREFIXES} ex:x ex:p 1 ."), "turtle").unwrap();
+        assert_eq!(crate::validate(&data, &shapes).results.len(), 3);
+    }
+
+    /// A shape whose list of classes was left out has no class constraint.
+    #[test]
+    fn a_class_list_that_was_left_out_constrains_nothing() {
+        let shapes = 500;
+        let mut graph = sharing("class", "ex:c", shapes, 100);
+        let targets: String = (0..shapes)
+            .map(|i| {
+                format!(
+                    "<http://example.org/s{i}> <{}> <urn:x> .\n",
+                    crate::model::sh("targetNode")
+                )
+            })
+            .collect();
+        graph.apply_delta_nquads(&targets, "").unwrap();
+        let left_out = validate_strict(&graph, &graph)
+            .unwrap_err()
+            .ill_formed
+            .len();
+        assert!((400..500).contains(&left_out), "{left_out}");
+        let data = Graph::load_str("<urn:x> <urn:p> 1 .", "turtle").unwrap();
+        assert_eq!(
+            crate::validate(&data, &graph).results.len(),
+            shapes - left_out
+        );
     }
 
     #[test]

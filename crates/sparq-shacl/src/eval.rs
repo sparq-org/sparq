@@ -4564,6 +4564,30 @@ mod tests {
         assert_indexed_report(&data, literals, 0, 4);
     }
 
+    /// Values are compared with one term instead of all, where that gives the same answer.
+    #[test]
+    fn the_least_of_several_terms() {
+        let least = |terms: &str| {
+            let g = ttl(&format!("ex:s ex:p ({terms}) ."));
+            let view = GraphView::new(&g);
+            let subject = oxrdf::NamedNode::new_unchecked("urn:ex:s").into();
+            let list = view.objects(&subject, "urn:ex:p").remove(0);
+            super::least(&view.list(&list)).map(|t| match t {
+                Term::Literal(l) => l.value().to_string(),
+                other => other.to_string(),
+            })
+        };
+        for terms in ["3 1.0 2", "1.0 2 3", "3 2 1.0", "1.0 1 2"] {
+            assert_eq!(least(terms).as_deref(), Some("1.0"), "{terms}");
+        }
+        assert_eq!(least("'b' 'a' 'c'").as_deref(), Some("a"));
+        // One term, terms that can't be compared, and numbers that are rounded.
+        let float = "3 '1'^^<http://www.w3.org/2001/XMLSchema#float> 2";
+        for terms in ["1", "1 'a'", "1 2 ex:a", "1 2e0", "2e0 1", float] {
+            assert_eq!(least(terms), None, "{terms}");
+        }
+    }
+
     #[test]
     fn indexed_properties_only_resolve_foci_for_reports() {
         let data = ttl(

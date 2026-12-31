@@ -647,6 +647,43 @@ mod tests {
     }
 
     #[test]
+    fn json_separates_results_and_diagnostics() {
+        let one = |name: &str| {
+            result(
+                iri(&format!("{EX}{name}")),
+                None,
+                None,
+                "MinCountConstraintComponent",
+                "Violation",
+                vec![],
+            )
+        };
+        let note = |message: &str| ShapeDiagnostic {
+            source_shape: iri(&format!("{EX}Shape")),
+            source_component: format!("{EX}pattern"),
+            message: message.into(),
+        };
+        let report = ValidationReport::with_diagnostics(
+            vec![one("a"), one("b"), one("c")],
+            vec![note("first"), note("second"), note("third")],
+            SeverityPolicy::Shacl12,
+            None,
+        );
+        let json: serde_json::Value = serde_json::from_str(&report.to_json()).unwrap();
+        let texts = |list: &str, key: &str| -> Vec<String> {
+            let items = json[list].as_array().unwrap().iter();
+            items
+                .map(|item| item[key].as_str().unwrap().replace(EX, ""))
+                .collect()
+        };
+        assert_eq!(texts("results", "focusNode"), ["a", "b", "c"]);
+        assert_eq!(
+            texts("diagnostics", "message"),
+            ["first", "second", "third"]
+        );
+    }
+
+    #[test]
     fn json_omits_absent_path_value_and_diagnostics() {
         let report = ValidationReport::new(vec![result(
             iri(&format!("{EX}bob")),
