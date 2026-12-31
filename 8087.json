@@ -5,11 +5,19 @@
  "message": "",
  "thread": "cmsg_01SxfworQBfyevnJT75QXMSGG78DbmPZBSmit8y7Npk7jP",
  "joined": "2026-12-30T23:11:17.559357+00:00",
- "hold_from": "2026-12-31T14:06:20.424447+00:00",
- "reruns": 0,
+ "hold_from": "2026-12-31T15:48:15.273690+00:00",
+ "reruns": 1,
  "built_with": "",
  "fixes_main": "",
- "note": "waits for #7973, which is before it: both change crates/sparq-nlq/",
+ "note": "main changed crates/sparq-cli/ crates/sparq-nlq/ scripts/tests/feature-matrix-legnames.golden.txt since the green run, so ci-fast and docs-quality were started again.",
  "side_check_ok": "",
- "state": "waiting"
+ "state": "waiting",
+ "requested": [
+  52859528778,
+  1
+ ],
+ "requested_docs": [
+  52859528822,
+  1
+ ]
 }
