@@ -36,6 +36,7 @@
 //! parallel. The lazy build likewise runs outside the lock; the write guard is taken only for
 //! the `HashMap` insert.
 
+use crate::simd::has_direction;
 use crate::store::VectorStore;
 #[cfg(feature = "approx-ann")]
 use instant_distance::{Builder, HnswMap, Point, Search};
@@ -55,12 +56,12 @@ pub fn cosine(a: &[f32], b: &[f32]) -> f32 {
 
 /// **Exact** top-`k` by cosine similarity: a full scan of the store. The ground-truth
 /// baseline the HNSW recall gate measures against, and a fine default below ~10⁵
-/// vectors. Ties break on ascending id, so results are deterministic. An all-zero
-/// `query` has no direction (cosine is undefined), so it returns no results — stored
-/// vectors are never zero ([`VectorStore::put`] rejects them), and `VectorIndex`
-/// treats a zero query the same way, so exact and HNSW agree on the degenerate case.
+/// vectors. Ties break on ascending id, so results are deterministic. A `query` that is all
+/// zero, or has a `NaN` or an infinite number, has no direction (cosine is undefined), so it
+/// returns no results — [`VectorStore::put`] rejects such vectors, and `VectorIndex` treats
+/// such a query the same way, so exact and HNSW agree on the degenerate case.
 pub fn nearest_exact(store: &VectorStore, query: &[f32], k: usize) -> Vec<(Id, f32)> {
-    if query.iter().all(|&v| v == 0.0) {
+    if !has_direction(query) {
         return Vec::new();
     }
     let mut scored: Vec<(Id, f32)> =
@@ -105,7 +106,7 @@ pub fn nearest_term_exact(
 ) -> Vec<(Term, f32)> {
     let Some(id) = graph.id_of(term) else { return Vec::new() };
     let Some(query) = store.get(id) else { return Vec::new() };
-    nearest_exact(store, query, k + 1)
+    nearest_exact(store, query, k.saturating_add(1))
         .into_iter()
         .filter(|&(n, _)| n != id)
         .take(k)
@@ -142,7 +143,7 @@ pub fn nearest_term_exact(
 /// admitted unconditionally (after the domain check); ties strictly inside the top-k need no
 /// rule (the solution multiset is unordered). `exclude` drops one id from the candidate pool
 /// before ranking — the seed-self-exclusion of a query-by-node search (`None` for a
-/// query-by-vector search). `k = 0` and an all-zero `query` yield no results, exactly as
+/// query-by-vector search). `k = 0` and a `query` without direction yield no results, exactly as
 /// [`nearest_exact`].
 ///
 /// Like [`nearest_term_exact`], this does NOT verify `store` matches `graph`; run
@@ -154,7 +155,7 @@ pub fn nearest_exact_tiebreak(
     k: usize,
     exclude: Option<Id>,
 ) -> Result<Vec<(Id, f32)>, String> {
-    if k == 0 || query.iter().all(|&v| v == 0.0) {
+    if k == 0 || !has_direction(query) {
         return Ok(Vec::new());
     }
     let mut scored: Vec<(Id, f32)> = store
@@ -371,13 +372,12 @@ impl Point for NPoint {
     }
 }
 
-/// L2-normalizes `v`; `None` for an all-zero vector (no direction). Stored vectors are
-/// never zero ([`VectorStore::put`] rejects them), so `None` only arises for queries.
+/// L2-normalizes `v`; `None` if it has no direction. Stored vectors always have one
+/// ([`VectorStore::put`] rejects the others), so `None` only arises for queries.
 /// (sq-jk7w7) Returns the shared-ownership `Arc<[f32]>` form [`NPoint`] wraps.
 #[cfg(feature = "approx-ann")]
 pub(crate) fn normalized(v: &[f32]) -> Option<Arc<[f32]>> {
-    let norm = v.iter().map(|x| x * x).sum::<f32>().sqrt();
-    (norm > 0.0).then(|| v.iter().map(|x| x / norm).collect())
+    crate::simd::normalized(v).map(Iterator::collect)
 }
 
 /// An in-RAM HNSW index over a [`VectorStore`], for approximate top-`k` at scales
@@ -590,7 +590,7 @@ impl VectorIndex {
     ) -> Vec<(Term, f32)> {
         let Some(id) = graph.id_of(term) else { return Vec::new() };
         let Some(query) = store.get(id) else { return Vec::new() };
-        self.nearest(query, k + 1)
+        self.nearest(query, k.saturating_add(1))
             .into_iter()
             .filter(|&(n, _)| n != id)
             .take(k)

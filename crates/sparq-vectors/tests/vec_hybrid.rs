@@ -312,6 +312,12 @@ SELECT ?node ?score ?rank ?prov WHERE {
         .query_embedder(Box::new(|_t: &str, _l: &str| Ok(vec![1.0, 0.0, 0.0])));
     let err = query_vec_hybrid(&g, TEXT_Q, &store, &wrong).unwrap_err();
     assert!(err.contains("3 dims but the store has 2"), "got: {}", err);
+
+    // So is one whose vector has no direction.
+    let broken =
+        HybridConfig::new().query_embedder(Box::new(|_t: &str, _l: &str| Ok(vec![1.0, f32::NAN])));
+    let err = query_vec_hybrid(&g, TEXT_Q, &store, &broken).unwrap_err();
+    assert!(err.contains("component 2 is NaN"), "got: {}", err);
 }
 
 #[test]
@@ -384,6 +390,10 @@ fn the_subject_list_is_prefix_optional_and_validated() {
         (
             "SELECT ?n WHERE { ( ?n ?s ?r ?p ?x ) vec:hybrid ( \"1,0\" 2 ) }",
             "1- to 4-element list",
+        ),
+        (
+            "SELECT ?n WHERE { ( ?n ?s ?r ?s ) vec:hybrid ( \"1,0\" 2 ) }",
+            "?s twice",
         ),
         (
             "SELECT ?n WHERE { ( ?n ?s ) vec:hybrid ( \"1,0\" ) }",

@@ -168,7 +168,7 @@ pub fn nearest_exact_filtered(
     mask: &IdMask,
     k: usize,
 ) -> Vec<(Id, f32)> {
-    if mask.is_empty() || query.iter().all(|&v| v == 0.0) {
+    if mask.is_empty() || !crate::simd::has_direction(query) {
         return Vec::new();
     }
     let mut scored: Vec<(Id, f32)> = mask

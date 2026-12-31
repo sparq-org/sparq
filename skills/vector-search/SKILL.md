@@ -626,8 +626,10 @@ The argument lists `( … )` are ordinary SPARQL RDF collections (spargebra lowe
 `rdf:first`/`rdf:rest`, which the rewrite walks). Hard query errors (not silent mismatches):
 the neighbour position(s) must be variables; `query`/`k` must be constants; the object list must
 be exactly `( query k )` and the `vec:search` subject exactly `( ?node ?score )`; a query-vector
-literal's dimension must match the store; any other `vec:` IRI is unknown. An absent/unembedded
-seed IRI yields no rows. By default the unfiltered search is the **exact** full scan
+literal's dimension must match the store and its numbers must be finite; a subject list must not
+name a variable twice; any other `vec:` IRI is unknown; and a `vec:` predicate can't be part of a
+property path. An absent/unembedded seed IRI yields no rows. A request may stand wherever a
+pattern may, also in the `EXISTS` of a `FILTER`, a `BIND` or an `ORDER BY`. By default the unfiltered search is the **exact** full scan
 (deterministic, answer-exact — a fine default below ~10⁵ vectors), with top-k membership at a
 boundary score tie decided by ascending N-Triples codepoint order (VG-TIE-1, sq-tb9p0) so two
 answer-exact implementations return the same top-k set on the same store. The rule is fail-closed
@@ -667,7 +669,13 @@ The constraint is the **join-connected sub-BGP** of the neighbour variable (sq-3
 patterns that *directly mention* it, but every pattern reachable from it through shared variables
 — so the mask honours **transitive / multi-variable** constraints. A direct-mention-only BGP is a
 special case of this (the connected component is just those patterns), so the single-variable
-behaviour from sq-bvmd is unchanged.
+behaviour from sq-bvmd is unchanged. A blank node (`?node ex:owns [ a ex:Vehicle ]`) joins like a
+variable, and a pattern may name `?node` inside a triple term.
+
+The candidates come from the graphs that the patterns are matched against: the `FROM` clauses of
+the query, and the `GRAPH` around the request. Under `GRAPH ?g` they are the candidates of all
+those graphs together, so one graph can keep fewer than `k` of them. Inside `SERVICE` the
+patterns belong to another server and choose no candidates.
 
 ```rust
 // Direct (single-variable): ?node is the neighbour AND is itself a :Car —

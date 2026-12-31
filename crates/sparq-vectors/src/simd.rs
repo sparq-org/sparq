@@ -53,7 +53,50 @@ const _: () = assert!(LANES == 8);
 #[inline]
 pub(crate) fn cosine(a: &[f32], b: &[f32]) -> f32 {
     assert_eq!(a.len(), b.len(), "cosine over mismatched dims");
-    ordered::<true>(a, b)
+    let cosine = ordered::<true>(a, b);
+    if cosine.is_nan() {
+        return wide_cosine(a, b);
+    }
+    cosine
+}
+
+/// [`cosine`] in `f64`, which holds the square of every finite `f32`. 0 if either is zero.
+#[cold]
+fn wide_cosine(a: &[f32], b: &[f32]) -> f32 {
+    let (mut value, mut aa, mut bb) = (0.0, 0.0, 0.0);
+    for (&x, &y) in a.iter().zip(b) {
+        let (x, y) = (f64::from(x), f64::from(y));
+        value += x * y;
+        aa += x * x;
+        bb += y * y;
+    }
+    if aa == 0.0 || bb == 0.0 {
+        return 0.0;
+    }
+    (value / (aa.sqrt() * bb.sqrt())) as f32
+}
+
+/// Whether `v` points anywhere: not all zero, and without `NaN` or an infinite number. Nothing
+/// is near a vector that doesn't, so a search by one has no results.
+#[inline]
+pub(crate) fn has_direction(v: &[f32]) -> bool {
+    v.iter().all(|x| x.is_finite()) && v.iter().any(|&x| x != 0.0)
+}
+
+/// `v` scaled to length one, or `None` if it has no direction.
+pub(crate) fn normalized(v: &[f32]) -> Option<impl Iterator<Item = f32> + '_> {
+    let squares = v.iter().map(|x| x * x).sum::<f32>();
+    let norm = if squares.is_normal() {
+        f64::from(squares.sqrt())
+    } else {
+        // The squares of large or small numbers don't fit in an `f32`.
+        v.iter()
+            .map(|&x| f64::from(x) * f64::from(x))
+            .sum::<f64>()
+            .sqrt()
+    };
+    // Dividing in `f64` rounds to the same `f32` as dividing in `f32`.
+    (norm.is_finite() && norm > 0.0).then(|| v.iter().map(move |&x| (f64::from(x) / norm) as f32))
 }
 
 /// Squared distance for Vamana and PQ, including unnormalised subvectors.
@@ -106,6 +149,7 @@ impl Sums {
         }
     }
 
+    /// The cosine is `NaN` where a sum of squares left the range in which `f32` is precise.
     #[inline]
     fn finish<const COSINE: bool>(mut self, a_tail: &[f32], b_tail: &[f32]) -> f32 {
         for (&x, &y) in a_tail.iter().zip(b_tail) {
@@ -117,10 +161,10 @@ impl Sums {
         }
         let aa = self.aa.iter().sum::<f32>();
         let bb = self.bb.iter().sum::<f32>();
-        if aa == 0.0 || bb == 0.0 {
-            0.0
-        } else {
+        if aa.is_normal() && bb.is_normal() {
             value / (aa.sqrt() * bb.sqrt())
+        } else {
+            f32::NAN
         }
     }
 }
@@ -385,11 +429,14 @@ mod tests {
             LAST_KERNEL.set(None);
             let cosine = crate::cosine(a, b);
             assert_eq!(LAST_KERNEL.take(), Some(kernel));
-            assert_eq!(
-                cosine.to_bits(),
-                ordered_scalar::<true>(a, b).to_bits(),
-                "cosine dim {dim}"
-            );
+            // Without a dimension there is no length to divide by, which `cosine` answers.
+            if dim > 0 {
+                assert_eq!(
+                    cosine.to_bits(),
+                    ordered_scalar::<true>(a, b).to_bits(),
+                    "cosine dim {dim}"
+                );
+            }
             assert_eq!(
                 cosine.to_bits(),
                 expected.to_bits(),

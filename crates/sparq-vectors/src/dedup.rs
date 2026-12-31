@@ -161,7 +161,7 @@ impl ConceptAnnIndex {
         let Some(&p) = self.pos.get(&id) else {
             return Vec::new();
         };
-        let mut hits = self.search_point(&self.points[p].clone(), k + 1);
+        let mut hits = self.search_point(&self.points[p].clone(), k.saturating_add(1));
         hits.retain(|&(n, _)| n != id);
         hits.truncate(k);
         hits

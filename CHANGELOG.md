@@ -205,6 +205,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **`vec:` search inside SPARQL** (`sparq-vectors`, features `vec-predicate` and
+  `filtered-ann`). A request inside the `EXISTS` of a `FILTER`, a `BIND`, an `ORDER BY`, a
+  `HAVING` or the condition of an `OPTIONAL` was ignored, so it matched nothing; now it is
+  answered. A collection such as `ex:colors ( "red" "green" )` beside a request stays a
+  condition. The candidates of a filtered search now also follow blank nodes and triple terms,
+  and come from the graphs that `GRAPH` and `FROM` name. A `vec:` predicate in a property
+  path, a query vector with `NaN` or an infinite number, and a subject list that names a
+  variable twice are errors (#2874).
+- **Vectors with very large or very small numbers** (`sparq-vectors`). Above about 1e19 or below
+  about 1e-19, cosine similarity was 0 or not a number, an index over such vectors could not be
+  built, and quantization lost their direction. They now rank like the same vectors of ordinary
+  length. A query vector with `NaN` or an infinite number returns no results from the search
+  functions, like an all-zero one (#2874).
 - **sparq-reason (N3):** `log:notEqualTo` no longer holds between a universal variable of
   the document and a term that one of its values equals. A rule filtered by it could
   conclude a universal statement that also covered the excluded value. Such a filter is

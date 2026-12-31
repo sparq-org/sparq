@@ -18,7 +18,7 @@
 
 use oxrdf::{NamedNode, Term};
 use sparq_core::Graph;
-use sparq_vectors::{query_vec, QueryResult, VectorStore};
+use sparq_vectors::{query_vec, rewrite_query, QueryResult, VectorStore};
 
 fn tmp_path(name: &str) -> std::path::PathBuf {
     let mut p = std::env::temp_dir();
@@ -323,4 +323,91 @@ fn seed_form_filtered_excludes_self_and_non_candidates() {
         vec!["http://ex/c".to_string()],
         "neighbours of a, restricted to Cars, exclude self (a) and the Boat f → c: {r:?}"
     );
+}
+
+/// The candidates come from the patterns as the query itself matches them: joined through
+/// `[]` and inside triple terms, and against the graphs that the query names. The store holds
+/// `a`, `b` and `c`, from the nearest to `1,0` to the farthest.
+#[test]
+fn candidates_are_what_the_query_itself_would_match() {
+    let g = Graph::load_dataset(
+        r#"PREFIX ex: <http://ex/>
+        ex:a ex:kind ex:Car ; ex:owns ex:x .
+        ex:b ex:kind ex:Car ; ex:owns ex:y .
+        ex:c ex:kind ex:Boat ; ex:owns ex:y .
+        ex:x ex:kind ex:Wheel .
+        ex:y ex:kind ex:Sail .
+        ex:r ex:states <<( ex:b ex:kind ex:Car )>> .
+        ex:g1 { ex:a ex:in ex:there . ex:b ex:in ex:here . ex:c ex:in ex:here }
+        ex:g2 { ex:c ex:in ex:here }
+        "#,
+        "trig",
+    )
+    .unwrap();
+    let id = |name: &str| {
+        let iri = NamedNode::new(format!("http://ex/{name}")).unwrap();
+        g.id_of(&Term::NamedNode(iri)).unwrap()
+    };
+    let mut store = VectorStore::create(tmp_path("candidates"), 2).unwrap();
+    store.put(id("a"), &[1.0, 0.0]).unwrap();
+    store.put(id("b"), &[0.9, 0.1]).unwrap();
+    store.put(id("c"), &[0.0, 1.0]).unwrap();
+
+    const NEAREST: &str = "?node vec:nearest ( \"1,0\" 1 ) .";
+    for (query, want) in [
+        (
+            format!("{{ {NEAREST} ?node ex:owns [ ex:kind ex:Sail ] }}"),
+            "b",
+        ),
+        (
+            format!("{{ {NEAREST} ex:r ex:states <<( ?node ex:kind ex:Car )>> }}"),
+            "b",
+        ),
+        (
+            format!("{{ GRAPH ex:g1 {{ {NEAREST} ?node ex:in ex:here }} }}"),
+            "b",
+        ),
+        (
+            format!("{{ GRAPH ex:g2 {{ {NEAREST} ?node ex:in ex:here }} }}"),
+            "c",
+        ),
+        (
+            format!("{{ GRAPH ?g {{ {NEAREST} ?node ex:in ex:here }} }}"),
+            "b",
+        ),
+        (
+            format!("FROM ex:g2 {{ {NEAREST} ?node ex:in ex:here }}"),
+            "c",
+        ),
+        (
+            format!("FROM NAMED ex:g2 {{ GRAPH ?g {{ {NEAREST} ?node ex:in ex:here }} }}"),
+            "c",
+        ),
+        // In an expression too, whose pattern is matched inside the same graph.
+        (
+            format!(
+                "{{ GRAPH ex:g1 {{
+                     ?node ex:in ?place FILTER EXISTS {{ {NEAREST} ?node ex:in ex:here }} }} }}"
+            ),
+            "b",
+        ),
+    ] {
+        let query = format!("{PFX} PREFIX ex: <http://ex/> SELECT ?node {query}");
+        let result = query_vec(&g, &query, &store).unwrap();
+        assert_eq!(iris(&result, 0), [format!("http://ex/{want}")], "{query}");
+    }
+}
+
+/// Another server matches the patterns of a `SERVICE`. What this graph has for them says
+/// nothing about it, so the hits that are sent along are the plain nearest ones.
+#[test]
+fn patterns_of_another_server_are_no_candidates_here() {
+    let (g, store) = fixture("service");
+    let query = format!(
+        "{PFX} SELECT ?node WHERE {{ SERVICE <http://other/sparql> {{
+           ?node vec:nearest ( \"1,0\" 1 ) . ?node <http://ex/kind> <http://ex/Boat> }} }}"
+    );
+    let query = spargebra::SparqlParser::new().parse_query(&query).unwrap();
+    let rewritten = rewrite_query(query, &g, &store).unwrap().to_string();
+    assert!(rewritten.contains("( <http://ex/a> )"), "{rewritten}");
 }

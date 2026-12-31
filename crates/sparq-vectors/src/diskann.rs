@@ -157,11 +157,10 @@ impl Default for VamanaConfig {
     }
 }
 
-/// L2-normalizes `v`; `None` for an all-zero vector (no direction). Stored vectors are never
-/// zero ([`VectorStore::put`] rejects them), so `None` only arises for a degenerate query.
+/// L2-normalizes `v`; `None` if it has no direction. Stored vectors always have one
+/// ([`VectorStore::put`] rejects the others), so `None` only arises for a degenerate query.
 fn normalized(v: &[f32]) -> Option<Vec<f32>> {
-    let norm = v.iter().map(|x| x * x).sum::<f32>().sqrt();
-    (norm > 0.0).then(|| v.iter().map(|x| x / norm).collect())
+    crate::simd::normalized(v).map(Iterator::collect)
 }
 
 fn splitmix64(state: &mut u64) -> u64 {
@@ -1000,7 +999,7 @@ impl DiskAnnIndex {
     ) -> Vec<(Term, f32)> {
         let Some(id) = graph.id_of(term) else { return Vec::new() };
         let Some(query) = store.get(id) else { return Vec::new() };
-        self.nearest(query, k + 1)
+        self.nearest(query, k.saturating_add(1))
             .into_iter()
             .filter(|&(n, _)| n != id)
             .take(k)

@@ -31,7 +31,7 @@
 //! ## The rewrite
 //!
 //! [`rewrite_query`] walks the parsed spargebra algebra; in every basic graph
-//! pattern, each magic triple pattern
+//! pattern, also those of an `EXISTS` inside an expression, each magic triple pattern
 //!
 //! - `?node vec:nearest ( <query> <k> )` — bind `?node` to the `<k>` nearest
 //!   neighbours (best first) of the query;
@@ -147,12 +147,18 @@ use crate::vocab;
 use crate::diskann::DiskAnnIndex;
 use oxrdf::{Literal, NamedNode, Term};
 use rustc_hash::FxHashMap;
-use spargebra::algebra::GraphPattern;
+#[cfg(feature = "filtered-ann")]
+use rustc_hash::FxHashSet;
+use spargebra::algebra::{
+    AggregateExpression, Expression, GraphPattern, OrderExpression, PropertyPathExpression,
+    QueryDataset,
+};
 use spargebra::term::{GroundTerm, NamedNodePattern, TermPattern, TriplePattern, Variable};
 use spargebra::Query;
 use sparq_core::dict::{is_inline, Id, NO_ID};
 use sparq_core::Graph;
 use sparq_engine::{PreparedQuery, QueryBudget, QueryResult};
+use std::cell::Cell;
 
 // (sq-bvmd, epic sq-3183) Filtered-ANN BGP→IdMask wiring: when a `vec:`
 // request shares its neighbour variable with ordinary patterns in the SAME BGP, those
@@ -450,51 +456,185 @@ fn rewrite_query_with(
     searcher: &dyn UnfilteredSearch,
     hybrid: Option<&HybridConfig<'_>>,
 ) -> Result<Query, String> {
-    let pattern = match &mut query {
-        Query::Select { pattern, .. }
-        | Query::Construct { pattern, .. }
-        | Query::Describe { pattern, .. }
-        | Query::Ask { pattern, .. } => pattern,
+    let (Query::Select {
+        pattern, dataset, ..
+    }
+    | Query::Construct {
+        pattern, dataset, ..
+    }
+    | Query::Describe {
+        pattern, dataset, ..
+    }
+    | Query::Ask {
+        pattern, dataset, ..
+    }) = &mut query;
+    let scope = Scope {
+        dataset: dataset.as_ref(),
+        place: Place::DefaultGraph,
     };
-    rewrite_pattern(pattern, graph, store, searcher, hybrid)?;
+    rewrite_pattern(pattern, scope, graph, store, searcher, hybrid)?;
     Ok(query)
 }
 
-/// Recursively rewrites the magic patterns inside `p`.
+/// What the patterns next to a `vec:` request are matched against. The candidates that they
+/// leave for the search come from there too.
+#[derive(Clone, Copy)]
+#[cfg_attr(not(feature = "filtered-ann"), allow(dead_code))]
+struct Scope<'a> {
+    /// The `FROM` clauses of the query.
+    dataset: Option<&'a QueryDataset>,
+    place: Place<'a>,
+}
+
+#[derive(Clone, Copy)]
+#[cfg_attr(not(feature = "filtered-ann"), allow(dead_code))]
+enum Place<'a> {
+    DefaultGraph,
+    /// Inside `GRAPH`.
+    Graph(&'a NamedNodePattern),
+    /// Inside `SERVICE`: another server matches the patterns.
+    Service,
+}
+
+/// Rewrites the magic patterns inside `pattern`, also those in the expressions of a filter,
+/// an `OPTIONAL`, a `BIND`, an aggregate or an `ORDER BY`, which reach them through `EXISTS`.
 fn rewrite_pattern(
-    p: &mut GraphPattern,
+    pattern: &mut GraphPattern,
+    scope: Scope<'_>,
     graph: &Graph,
     store: &VectorStore,
     searcher: &dyn UnfilteredSearch,
     hybrid: Option<&HybridConfig<'_>>,
 ) -> Result<(), String> {
-    match p {
-        GraphPattern::Bgp { patterns } => {
-            let patterns = std::mem::take(patterns);
-            *p = rewrite_bgp(patterns, graph, store, searcher, hybrid)?;
+    use Expression as E;
+    use GraphPattern as P;
+
+    // What is still to visit. A stack of its own, because a long `&&` or `UNION` is as deep
+    // as it is long.
+    let mut patterns = vec![(pattern, scope)];
+    let mut expressions: Vec<(&mut Expression, Scope<'_>)> = Vec::new();
+    loop {
+        while let Some((expression, scope)) = expressions.pop() {
+            let mut visit = |e| expressions.push((e, scope));
+            match expression {
+                E::Exists(inner) => patterns.push((inner, scope)),
+                E::Or(a, b)
+                | E::And(a, b)
+                | E::Equal(a, b)
+                | E::SameTerm(a, b)
+                | E::Greater(a, b)
+                | E::GreaterOrEqual(a, b)
+                | E::Less(a, b)
+                | E::LessOrEqual(a, b)
+                | E::Add(a, b)
+                | E::Subtract(a, b)
+                | E::Multiply(a, b)
+                | E::Divide(a, b) => {
+                    visit(a);
+                    visit(b);
+                }
+                E::UnaryPlus(a) | E::UnaryMinus(a) | E::Not(a) => visit(a),
+                E::If(a, b, c) => {
+                    visit(a);
+                    visit(b);
+                    visit(c);
+                }
+                E::In(a, list) => {
+                    visit(a);
+                    list.iter_mut().for_each(visit);
+                }
+                E::Coalesce(list) | E::FunctionCall(_, list) => list.iter_mut().for_each(visit),
+                E::NamedNode(_) | E::Literal(_) | E::Variable(_) | E::Bound(_) => {}
+            }
         }
-        GraphPattern::Join { left, right }
-        | GraphPattern::LeftJoin { left, right, .. }
-        | GraphPattern::Union { left, right }
-        | GraphPattern::Minus { left, right }
-        | GraphPattern::Lateral { left, right } => {
-            rewrite_pattern(left, graph, store, searcher, hybrid)?;
-            rewrite_pattern(right, graph, store, searcher, hybrid)?;
+        let Some((p, scope)) = patterns.pop() else {
+            return Ok(());
+        };
+        match p {
+            P::Bgp { patterns } => {
+                let patterns = std::mem::take(patterns);
+                *p = rewrite_bgp(patterns, scope, graph, store, searcher, hybrid)?;
+            }
+            P::LeftJoin {
+                left,
+                right,
+                expression,
+            } => {
+                patterns.push((left, scope));
+                patterns.push((right, scope));
+                expressions.extend(expression.as_mut().map(|e| (e, scope)));
+            }
+            P::Join { left, right }
+            | P::Union { left, right }
+            | P::Minus { left, right }
+            | P::Lateral { left, right } => {
+                patterns.push((left, scope));
+                patterns.push((right, scope));
+            }
+            P::Filter {
+                inner,
+                expr: expression,
+            }
+            | P::Extend {
+                inner, expression, ..
+            } => {
+                patterns.push((inner, scope));
+                expressions.push((expression, scope));
+            }
+            P::OrderBy { inner, expression } => {
+                patterns.push((inner, scope));
+                for OrderExpression::Asc(e) | OrderExpression::Desc(e) in expression {
+                    expressions.push((e, scope));
+                }
+            }
+            P::Group {
+                inner, aggregates, ..
+            } => {
+                patterns.push((inner, scope));
+                for (_, aggregate) in aggregates {
+                    if let AggregateExpression::FunctionCall { expr, .. } = aggregate {
+                        expressions.push((expr, scope));
+                    }
+                }
+            }
+            P::Graph { name, inner } => {
+                let place = Place::Graph(name);
+                patterns.push((inner, Scope { place, ..scope }));
+            }
+            P::Service { inner, .. } => {
+                let place = Place::Service;
+                patterns.push((inner, Scope { place, ..scope }));
+            }
+            P::Project { inner, .. }
+            | P::Distinct { inner }
+            | P::Reduced { inner }
+            | P::Slice { inner, .. } => patterns.push((inner, scope)),
+            P::Path { path, .. } => check_path(path)?,
+            P::Values { .. } => {}
         }
-        GraphPattern::Filter { inner, .. }
-        | GraphPattern::Graph { inner, .. }
-        | GraphPattern::Extend { inner, .. }
-        | GraphPattern::OrderBy { inner, .. }
-        | GraphPattern::Project { inner, .. }
-        | GraphPattern::Distinct { inner }
-        | GraphPattern::Reduced { inner }
-        | GraphPattern::Slice { inner, .. }
-        | GraphPattern::Group { inner, .. }
-        | GraphPattern::Service { inner, .. } => {
-            rewrite_pattern(inner, graph, store, searcher, hybrid)?
+    }
+}
+
+/// A `vec:` predicate in a property path has no rows to inline, and as an ordinary predicate
+/// it would match nothing without a word. A negated one is no request.
+fn check_path(path: &PropertyPathExpression) -> Result<(), String> {
+    use PropertyPathExpression as Path;
+
+    let mut paths = vec![path];
+    while let Some(path) = paths.pop() {
+        match path {
+            Path::NamedNode(p) if p.as_str().starts_with(vocab::VEC_NS) => {
+                return Err(format!(
+                    "vec: <{}> can't be part of a property path",
+                    p.as_str()
+                ));
+            }
+            Path::NamedNode(_) | Path::NegatedPropertySet(_) => {}
+            Path::Sequence(a, b) | Path::Alternative(a, b) => paths.extend([&**a, &**b]),
+            Path::Reverse(a) | Path::ZeroOrMore(a) | Path::OneOrMore(a) | Path::ZeroOrOne(a) => {
+                paths.push(a)
+            }
         }
-        // No BGPs inside: property paths and inline VALUES pass through.
-        GraphPattern::Path { .. } | GraphPattern::Values { .. } => {}
     }
     Ok(())
 }
@@ -548,6 +688,7 @@ struct HybridReq {
 /// lists are consumed by the rewrite and removed from the surviving BGP.
 fn rewrite_bgp(
     patterns: Vec<TriplePattern>,
+    #[cfg_attr(not(feature = "filtered-ann"), allow(unused_variables))] scope: Scope<'_>,
     graph: &Graph,
     store: &VectorStore,
     searcher: &dyn UnfilteredSearch,
@@ -565,10 +706,9 @@ fn rewrite_bgp(
     // Blank-node-subject rdf:first/rdf:rest cells are the lowered
     // form of `( … )` argument lists. They are only an implementation detail of
     // a `vec:` predicate, so we *defer* the decision to drop them: they are
-    // consumed (removed) ONLY if this BGP actually contains a `vec:` request.
-    // If no `vec:` predicate is present the BGP passes through unchanged —
-    // including any legitimate RDF-collection query — and these deferred cells
-    // are restored into `rest` below. User-authored `rdf:first`/`rest` patterns
+    // consumed (removed) ONLY if the arguments of a `vec:` request run through
+    // them. The cells of every other collection are restored into `rest` below.
+    // User-authored `rdf:first`/`rest` patterns
     // with variable/IRI subjects are never deferred (they fall through to
     // `rest` like any other ordinary pattern).
     let mut deferred_lists: Vec<&TriplePattern> = Vec::new();
@@ -627,13 +767,22 @@ fn rewrite_bgp(
         rest.extend(deferred_lists.into_iter().cloned());
         return Ok(GraphPattern::Bgp { patterns: rest });
     }
+    rest.extend(
+        deferred_lists
+            .into_iter()
+            .filter(|cell| !lists.is_argument(cell))
+            .cloned(),
+    );
 
     // (sq-bvmd) The ordinary patterns that survive this BGP are also the
     // patterns that *constrain* each `vec:` neighbour variable: the subjects they admit
     // are the candidate id-set for a filtered ANN search. Derive that set from `rest`
     // BEFORE it is moved into the output (the borrow ends with `mask_constraint`).
     #[cfg(feature = "filtered-ann")]
-    let mask_constraint = rest.clone();
+    let mask_constraint = Constraint {
+        patterns: rest.clone(),
+        scope,
+    };
 
     // Join the hit tables onto the remaining ordinary patterns.
     let mut out = GraphPattern::Bgp { patterns: rest };
@@ -737,9 +886,8 @@ fn join_values(out: GraphPattern, values: GraphPattern) -> GraphPattern {
 /// a `( … )` collection. The blank-node-subject restriction is
 /// load-bearing: it means user-authored collection patterns with variable or
 /// IRI subjects (e.g. `?x rdf:first ?y`) are NOT treated as argument-list cells
-/// and survive into the engine. (Combined with the caller only dropping these
-/// when a `vec:` predicate is present, a query with no `vec:` pattern is left
-/// entirely unchanged.)
+/// and survive into the engine. The caller drops only the
+/// cells that the arguments of a `vec:` predicate run through.
 fn is_list_cell(tp: &TriplePattern) -> bool {
     matches!(&tp.subject, TermPattern::BlankNode(_))
         && matches!(&tp.predicate, NamedNodePattern::NamedNode(p) if p.as_str() == RDF_FIRST || p.as_str() == RDF_REST)
@@ -748,8 +896,8 @@ fn is_list_cell(tp: &TriplePattern) -> bool {
 /// The `rdf:first`/`rdf:rest` cells of every collection in a BGP, keyed by the
 /// list-cell blank node, so an argument list can be walked from its head.
 struct ListCells<'a> {
-    /// blank-node id → (first element, rest cell)
-    cells: FxHashMap<&'a str, (&'a TermPattern, &'a TermPattern)>,
+    /// blank-node id → (first element, rest cell, whether it was read as an argument)
+    cells: FxHashMap<&'a str, (&'a TermPattern, &'a TermPattern, Cell<bool>)>,
 }
 
 impl<'a> ListCells<'a> {
@@ -775,9 +923,23 @@ impl<'a> ListCells<'a> {
         }
         let cells = firsts
             .iter()
-            .filter_map(|(&b, &first)| rests.get(b).map(|&rest| (b, (first, rest))))
+            .filter_map(|(&b, &first)| {
+                rests
+                    .get(b)
+                    .map(|&rest| (b, (first, rest, Cell::new(false))))
+            })
             .collect();
         ListCells { cells }
+    }
+
+    /// Whether [`elements`](Self::elements) ran through `cell`.
+    fn is_argument(&self, cell: &TriplePattern) -> bool {
+        let TermPattern::BlankNode(b) = &cell.subject else {
+            return false;
+        };
+        self.cells
+            .get(b.as_str())
+            .is_some_and(|(_, _, argument)| argument.get())
     }
 
     /// Walks the collection whose head is `head` into its element [`TermPattern`]s.
@@ -792,11 +954,12 @@ impl<'a> ListCells<'a> {
             match cur {
                 TermPattern::NamedNode(n) if n.as_str() == RDF_NIL => return Ok(out),
                 TermPattern::BlankNode(b) => {
-                    let Some(&(first, rest)) = self.cells.get(b.as_str()) else {
+                    let Some((first, rest, argument)) = self.cells.get(b.as_str()) else {
                         return Err(
                             "vec: malformed argument list (dangling rdf:rest cell)".to_string()
                         );
                     };
+                    argument.set(true);
                     out.push(first);
                     cur = rest;
                 }
@@ -838,6 +1001,7 @@ fn parse_search(tp: &TriplePattern, lists: &ListCells) -> Result<KnnReq, String>
     };
     let node = require_var(node, "the first vec:search subject element")?;
     let score = require_var(score, "the second vec:search subject element")?;
+    require_distinct(&[&node, &score])?;
     let (query, k) = parse_obj_args(&tp.object, lists)?;
     Ok(KnnReq {
         node,
@@ -874,6 +1038,7 @@ fn parse_hybrid(tp: &TriplePattern, lists: &ListCells) -> Result<HybridReq, Stri
     for (t, what) in subj.iter().zip(names) {
         vars.push(require_var(t, what)?);
     }
+    require_distinct(&vars.iter().collect::<Vec<_>>())?;
     let mut vars = vars.into_iter();
     let node = vars.next().expect("the list is non-empty");
     let (query, k) = parse_hybrid_obj_args(&tp.object, lists)?;
@@ -965,6 +1130,7 @@ fn parse_vector_literal(l: &Literal) -> Result<Vec<f32>, String> {
     if v.is_empty() {
         return Err("vec: the query vector literal is empty".to_string());
     }
+    check_finite(&v, "the query literal")?;
     Ok(v)
 }
 
@@ -988,6 +1154,14 @@ fn require_var(t: &TermPattern, what: &str) -> Result<Variable, String> {
     match t {
         TermPattern::Variable(v) => Ok(v.clone()),
         other => Err(format!("vec: {what} must be a variable, got {other}")),
+    }
+}
+
+/// Requires each position of a subject list to have a variable of its own: a node is no score.
+fn require_distinct(vars: &[&Variable]) -> Result<(), String> {
+    match (1..vars.len()).find(|&i| vars[..i].contains(&vars[i])) {
+        Some(i) => Err(format!("vec: the subject list names {} twice", vars[i])),
+        None => Ok(()),
     }
 }
 
@@ -1028,7 +1202,7 @@ fn run_knn(
     graph: &Graph,
     store: &VectorStore,
     searcher: &dyn UnfilteredSearch,
-    #[cfg(feature = "filtered-ann")] constraint: &[TriplePattern],
+    #[cfg(feature = "filtered-ann")] constraint: &Constraint<'_>,
 ) -> Result<Vec<(Id, f32)>, String> {
     // Derive the candidate id-set (IdMask) from the patterns that constrain `req.node`.
     // `None` => no constraining pattern => fall through to the unfiltered path.
@@ -1075,7 +1249,7 @@ fn run_knn(
             // Approximate backend: over-fetch by one and drop the seed itself (recall < 1 —
             // no true boundary exists to tie-break at).
             Ok(searcher
-                .search(query, req.k + 1)
+                .search(query, req.k.saturating_add(1))
                 .into_iter()
                 .filter(|&(n, _)| n != id)
                 .take(req.k)
@@ -1145,7 +1319,7 @@ fn run_hybrid(
     store: &VectorStore,
     searcher: &dyn UnfilteredSearch,
     cfg: &HybridConfig<'_>,
-    #[cfg(feature = "filtered-ann")] constraint: &[TriplePattern],
+    #[cfg(feature = "filtered-ann")] constraint: &Constraint<'_>,
 ) -> Result<Vec<FusedHit>, String> {
     let candidates = cfg.candidates(req.k);
 
@@ -1167,6 +1341,7 @@ fn run_hybrid(
         HybridQueryArg::Text(t, lang) => {
             let v = cfg.embed_query(t, lang)?;
             check_dim(v.len(), store.dim(), "the configured query embedder")?;
+            check_finite(&v, "the vector of the configured query embedder")?;
             (
                 QueryArg::Vector(v.clone()),
                 None,
@@ -1313,7 +1488,7 @@ fn run_aux_arms(
     query: &ArmQuery<'_>,
     candidates: usize,
     node: &Variable,
-    constraint: &[TriplePattern],
+    constraint: &Constraint<'_>,
 ) -> Result<Vec<ArmRanking>, String> {
     if cfg.arm_count() == 0 {
         // Nothing to restrict, so do not pay the constraining sub-BGP evaluation for it.
@@ -1412,6 +1587,26 @@ fn check_dim(got: usize, want: usize, what: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// Rejects a query vector with an infinite component or a NaN: it has no direction, so every
+/// ranking by it would be arbitrary. `1e40` is infinite as an `f32` too.
+fn check_finite(v: &[f32], what: &str) -> Result<(), String> {
+    match v.iter().position(|x| !x.is_finite()) {
+        Some(i) => Err(format!(
+            "vec: {what} must have finite 32-bit numbers, component {} is {}",
+            i + 1,
+            v[i]
+        )),
+        None => Ok(()),
+    }
+}
+
+/// The ordinary patterns next to a `vec:` request, and what they are matched against.
+#[cfg(feature = "filtered-ann")]
+struct Constraint<'a> {
+    patterns: Vec<TriplePattern>,
+    scope: Scope<'a>,
+}
+
 /// (sq-3tjd, epic sq-3183) Builds the candidate [`IdMask`] for `node` from the
 /// surrounding BGP `constraint` patterns — the dictionary ids of every binding `node` takes
 /// when the **join-connected** constraining sub-BGP is evaluated against `graph`, then
@@ -1439,28 +1634,42 @@ fn check_dim(got: usize, want: usize, what: &str) -> Result<(), String> {
 ///
 /// The connected sub-BGP is evaluated through the standard engine (the same seam the outer
 /// query uses), so shared join variables are honoured correctly: the mask is exactly the set
-/// the engine binds to `node` for that component.
+/// the engine binds to `node` for that component. It is evaluated where the outer query
+/// evaluates it: against the graphs of its `FROM` clauses, and inside the `GRAPH` around it
+/// (for a variable, the candidates of all those graphs together). Inside `SERVICE` another
+/// server matches the patterns, so they leave no candidates here to choose from.
 #[cfg(feature = "filtered-ann")]
 fn derive_mask(
     node: &Variable,
-    constraint: &[TriplePattern],
+    constraint: &Constraint<'_>,
     graph: &Graph,
 ) -> Result<Option<IdMask>, String> {
     // The connected component of the BGP join-graph that contains `node`: every pattern
     // join-reachable from `node` through shared variables. A direct-mention-only BGP yields
     // exactly the same patterns the old single-variable rule did (strict no-regression).
-    let sub = connected_component(node, constraint);
+    let sub = connected_component(node, &constraint.patterns);
     if sub.is_empty() {
         return Ok(None);
+    }
+    let mut inner = GraphPattern::Bgp { patterns: sub };
+    match constraint.scope.place {
+        Place::DefaultGraph => {}
+        Place::Graph(name) => {
+            inner = GraphPattern::Graph {
+                name: name.clone(),
+                inner: Box::new(inner),
+            }
+        }
+        Place::Service => return Ok(None),
     }
 
     // SELECT ?node WHERE { <connected sub-BGP> } — evaluate the constraint through the engine
     // and collect the ids it binds to `node`. Projecting `node` discards the intermediate
     // join variables (e.g. `?x` above), so the mask is precisely the eligible neighbour set.
     let select = Query::Select {
-        dataset: None,
+        dataset: constraint.scope.dataset.cloned(),
         pattern: GraphPattern::Project {
-            inner: Box::new(GraphPattern::Bgp { patterns: sub }),
+            inner: Box::new(inner),
             variables: vec![node.clone()],
         },
         base_iri: None,
@@ -1479,41 +1688,22 @@ fn derive_mask(
     Ok(Some(mask))
 }
 
-/// (sq-3tjd) The connected component of the BGP join-graph containing `node`.
-///
-/// Models the BGP as a graph whose nodes are *variables* and whose edges link the variables
-/// that co-occur in a triple pattern; the component is every pattern reachable from `node`
-/// through shared variables. Implemented as a worklist over a frontier of "live" variables:
-/// seed with `node`, and repeatedly admit any not-yet-taken pattern that mentions a live
-/// variable, adding that pattern's own variables to the frontier — a transitive closure that
-/// terminates because each pass either consumes a pattern or grows no further.
-///
-/// Returns the patterns in the component (empty iff no pattern mentions `node`, i.e. `node`
-/// is unconstrained). The order mirrors the input BGP for determinism.
+/// (sq-3tjd) The connected component of the BGP join-graph containing `node`: every pattern
+/// that `node` reaches through shared variables and blank nodes (`[]` in a query joins like a
+/// variable), in the order of the BGP. Empty iff no pattern mentions `node`.
 #[cfg(feature = "filtered-ann")]
 fn connected_component(node: &Variable, patterns: &[TriplePattern]) -> Vec<TriplePattern> {
-    // Live variables whose patterns are (transitively) part of the component.
-    let mut live: Vec<Variable> = vec![node.clone()];
-    // `taken[i]` once pattern `i` has been pulled into the component.
+    let mut live = FxHashSet::from_iter([Name::Variable(node.as_str())]);
     let mut taken = vec![false; patterns.len()];
-
+    // Each pass takes a pattern or is the last one.
     loop {
         let mut grew = false;
-        for (i, tp) in patterns.iter().enumerate() {
-            if taken[i] {
-                continue;
-            }
-            let vars = pattern_vars(tp);
-            if vars.iter().any(|v| live.contains(v)) {
-                taken[i] = true;
-                grew = true;
-                // Promote this pattern's other variables into the live frontier so the
-                // closure follows the join transitively.
-                for v in vars {
-                    if !live.contains(&v) {
-                        live.push(v);
-                    }
-                }
+        for (tp, taken) in patterns.iter().zip(&mut taken) {
+            let mut names = Vec::new();
+            pattern_names(tp, &mut names);
+            if !*taken && names.iter().any(|n| live.contains(n)) {
+                (*taken, grew) = (true, true);
+                live.extend(names);
             }
         }
         if !grew {
@@ -1529,21 +1719,29 @@ fn connected_component(node: &Variable, patterns: &[TriplePattern]) -> Vec<Tripl
         .collect()
 }
 
-/// (sq-3tjd) The variables `tp` mentions, in any term position (subject,
-/// predicate, object).
+/// What two patterns are joined on.
 #[cfg(feature = "filtered-ann")]
-fn pattern_vars(tp: &TriplePattern) -> Vec<Variable> {
-    let mut out = Vec::with_capacity(3);
-    if let TermPattern::Variable(v) = &tp.subject {
-        out.push(v.clone());
-    }
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+enum Name<'a> {
+    Variable(&'a str),
+    BlankNode(&'a str),
+}
+
+/// (sq-3tjd) Collects the variables and blank nodes of `tp`, in any position, also inside its
+/// triple terms.
+#[cfg(feature = "filtered-ann")]
+fn pattern_names<'a>(tp: &'a TriplePattern, out: &mut Vec<Name<'a>>) {
     if let NamedNodePattern::Variable(v) = &tp.predicate {
-        out.push(v.clone());
+        out.push(Name::Variable(v.as_str()));
     }
-    if let TermPattern::Variable(v) = &tp.object {
-        out.push(v.clone());
+    for term in [&tp.subject, &tp.object] {
+        match term {
+            TermPattern::Variable(v) => out.push(Name::Variable(v.as_str())),
+            TermPattern::BlankNode(b) => out.push(Name::BlankNode(b.as_str())),
+            TermPattern::Triple(inner) => pattern_names(inner, out),
+            TermPattern::NamedNode(_) | TermPattern::Literal(_) => {}
+        }
     }
-    out
 }
 
 #[cfg(all(test, feature = "filtered-ann"))]

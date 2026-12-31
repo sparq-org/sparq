@@ -162,7 +162,7 @@ pub fn nearest_filtered_overfetch(
     k: usize,
     max_rounds: usize,
 ) -> Vec<(Id, f32)> {
-    if mask.is_empty() || k == 0 || query.iter().all(|&v| v == 0.0) || backend.is_empty() {
+    if mask.is_empty() || k == 0 || !crate::simd::has_direction(query) || backend.is_empty() {
         return Vec::new();
     }
     let backend_len = backend.len();

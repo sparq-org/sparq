@@ -646,3 +646,162 @@ mod declared_metric {
         assert_eq!(iris(&r, 0), vec!["http://ex/a".to_string()], "{r:?}");
     }
 }
+
+/// `vec:` requests that a query reaches only through an expression: they are asked like any
+/// other, wherever the expression stands. `a` and `c` are the two nearest to `1,0`.
+#[test]
+fn requests_inside_expressions_are_answered() {
+    let (g, store) = fixture("in_expressions");
+    const NEAR: &str = "EXISTS { ?node vec:nearest ( \"1,0\" 2 ) }";
+    let ask = |query: String| {
+        let query = format!("PREFIX vec: <http://sparq.dev/vec#> PREFIX ex: <http://ex/> {query}");
+        query_vec(&g, &query, &store).unwrap_or_else(|e| panic!("{e}\n{query}"))
+    };
+
+    // Each query returns the nodes that are near.
+    for query in [
+        format!("SELECT ?node WHERE {{ ?node ex:label ?l FILTER {NEAR} }}"),
+        format!("SELECT ?node WHERE {{ ?node ex:label ?l FILTER(!(NOT {NEAR})) }}"),
+        format!("SELECT ?node WHERE {{ ?node ex:label ?l FILTER(?l = \"x\" || {NEAR}) }}"),
+        format!("SELECT ?node WHERE {{ ?node ex:label ?l FILTER(IF({NEAR}, true, false)) }}"),
+        format!("SELECT ?node WHERE {{ ?node ex:label ?l FILTER(COALESCE(?no, {NEAR})) }}"),
+        format!("SELECT ?node WHERE {{ ?node ex:label ?l FILTER({NEAR} IN (true)) }}"),
+        format!("SELECT ?node WHERE {{ ?node ex:label ?l FILTER(true IN (1, {NEAR})) }}"),
+        format!("SELECT ?node WHERE {{ ?node ex:label ?l FILTER(STR({NEAR}) = \"true\") }}"),
+        format!("SELECT ?node WHERE {{ ?node ex:label ?l BIND({NEAR} AS ?near) FILTER(?near) }}"),
+        format!("SELECT ?node WHERE {{ ?node ex:label ?l }} ORDER BY DESC({NEAR}) ?node LIMIT 2"),
+        format!("SELECT ?node WHERE {{ ?node ex:label ?l }} ORDER BY ASC(!{NEAR}) ?node LIMIT 2"),
+        format!("SELECT ?node WHERE {{ ?node ex:label ?l }} GROUP BY ?node HAVING({NEAR})"),
+        format!(
+            "SELECT ?node WHERE {{ ?node ex:label ?l }}
+             GROUP BY ?node HAVING(SUM(IF({NEAR}, 1, 0)) = 1)"
+        ),
+        format!(
+            "SELECT ?node WHERE {{
+               ?node ex:label ?l OPTIONAL {{ ?node ex:label ?m FILTER {NEAR} }} FILTER(BOUND(?m)) }}"
+        ),
+        // An expression inside the pattern of another one.
+        format!(
+            "SELECT ?node WHERE {{
+               ?node ex:label ?l FILTER EXISTS {{ ?node ex:label ?m FILTER {NEAR} }} }}"
+        ),
+    ] {
+        let mut near = iris(&ask(query.clone()), 0);
+        near.sort();
+        assert_eq!(near, ["http://ex/a", "http://ex/c"], "{query}");
+    }
+
+    let rest = ask(format!(
+        "SELECT ?node WHERE {{ ?node ex:label ?l FILTER(NOT {NEAR}) }}"
+    ));
+    let mut rest = iris(&rest, 0);
+    rest.sort();
+    assert_eq!(rest, ["http://ex/b", "http://ex/d", "http://ex/e"]);
+}
+
+/// A faulty request is an error inside an expression too, not a condition that never holds.
+#[test]
+fn faulty_requests_inside_expressions_are_errors() {
+    let (g, store) = fixture("in_expressions_faulty");
+    for (request, message) in [
+        ("vec:nearest ( \"1,0,0\" 2 )", "3 dims"),
+        ("vec:nearby ( \"1,0\" 2 )", "vec#nearby"),
+    ] {
+        let query = format!(
+            "PREFIX vec: <http://sparq.dev/vec#>
+             SELECT ?node WHERE {{ ?node ?p ?o FILTER NOT EXISTS {{ ?node {request} }} }}"
+        );
+        let error = query_vec(&g, &query, &store).unwrap_err();
+        assert!(error.contains(message), "{error}");
+    }
+}
+
+/// A property path can't ask a `vec:` request, so one that names it is an error and not a
+/// path that matches nothing. A negated `vec:` predicate asks for nothing.
+#[test]
+fn a_vec_predicate_in_a_property_path_is_an_error() {
+    let (g, store) = fixture("in_path");
+    let ask = |path: &str| {
+        let query = format!(
+            "PREFIX vec: <http://sparq.dev/vec#> PREFIX ex: <http://ex/>
+             SELECT ?node WHERE {{ ?node {path} ?o }}"
+        );
+        query_vec(&g, &query, &store)
+    };
+    for path in [
+        "vec:nearest*",
+        "vec:nearest+",
+        "vec:nearest?",
+        "(ex:label|vec:nearest)",
+        "(vec:nearest|ex:label)",
+        "(ex:label/vec:nearest*)",
+        "(^vec:nearest)*",
+        "(ex:label|^vec:nearest)",
+    ] {
+        let error = ask(path).expect_err(path);
+        assert!(error.contains("property path"), "{path}: {error}");
+    }
+    assert_eq!(ask("!vec:nearest").unwrap().rows.len(), 5);
+    assert_eq!(ask("(ex:label|ex:name)").unwrap().rows.len(), 5);
+}
+
+/// A condition of many parts is walked without a call for each.
+#[test]
+fn a_long_condition_does_not_need_a_deep_stack() {
+    let (g, store) = fixture("long_condition");
+    let query = format!(
+        "PREFIX vec: <http://sparq.dev/vec#>
+         SELECT ?node WHERE {{ ?node <http://ex/label> ?l FILTER({} EXISTS {{
+           ?node vec:nearest ( \"1,0\" 2 ) }}) }}",
+        "?l != \"x\" && ".repeat(300)
+    );
+    assert_eq!(query_vec(&g, &query, &store).unwrap().rows.len(), 2);
+}
+
+/// Only the argument lists of a request leave the query. Another collection next to it stays
+/// a condition.
+#[test]
+fn a_collection_beside_a_request_still_counts() {
+    let g = Graph::load_str(
+        r#"PREFIX ex: <http://ex/>
+        ex:a ex:colors ( "red" "blue" ) .
+        ex:b ex:colors ( "red" "green" ) ."#,
+        "turtle",
+    )
+    .unwrap();
+    let id = |s: &str| {
+        g.id_of(&Term::NamedNode(NamedNode::new(s).unwrap()))
+            .unwrap()
+    };
+    let mut store = VectorStore::create(tmp_path("collection"), 2).unwrap();
+    store.put(id("http://ex/a"), &[1.0, 0.0]).unwrap();
+    store.put(id("http://ex/b"), &[0.9, 0.1]).unwrap();
+    let r = query_vec(
+        &g,
+        "PREFIX vec: <http://sparq.dev/vec#> PREFIX ex: <http://ex/>
+         SELECT ?node WHERE {
+           ( ?node ?score ) vec:search ( \"1,0\" 2 ) .
+           ?node ex:colors ( \"red\" \"green\" ) }",
+        &store,
+    )
+    .unwrap();
+    assert_eq!(iris(&r, 0), ["http://ex/b"]);
+}
+
+/// A query vector without a direction can't rank anything, and a variable can't hold a node
+/// and its score.
+#[test]
+fn arguments_that_no_answer_fits_are_errors() {
+    let (g, store) = fixture("no_answer_fits");
+    for (request, message) in [
+        ("?node vec:nearest ( \"NaN,0\" 2 )", "component 1 is NaN"),
+        ("?node vec:nearest ( \"0,-inf\" 2 )", "component 2 is -inf"),
+        ("?node vec:nearest ( \"1e40,0\" 2 )", "component 1 is inf"),
+        ("( ?node ?node ) vec:search ( \"1,0\" 2 )", "?node twice"),
+    ] {
+        let query =
+            format!("PREFIX vec: <http://sparq.dev/vec#> SELECT ?node WHERE {{ {request} }}");
+        let error = query_vec(&g, &query, &store).expect_err(request);
+        assert!(error.contains(message), "{request}: {error}");
+    }
+}
