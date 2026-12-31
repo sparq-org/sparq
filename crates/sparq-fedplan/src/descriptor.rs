@@ -524,7 +524,10 @@ impl SourceDescriptor {
         let mut classes: Vec<(bool, ClassPartition)> = Vec::new();
 
         for (node, props) in &nodes {
-            let part = parts.contains(node);
+            // A subset can carry void:property or void:class directly. Only an explicit
+            // partition link can also make that subset a partition of the dataset.
+            let part =
+                parts.contains(node) || (subsets.contains(node) && !partitions.contains(node));
             // --- void:propertyPartition: keyed by void:property.
             if let Some(p) = props.get(&v("property")).and_then(|o| first_iri(o)) {
                 let partition = PredPartition {
@@ -1168,6 +1171,48 @@ _:st2 <http://sparq.dev/ns/cs#avgMultiplicity> "2.0"^^<http://www.w3.org/2001/XM
         );
         assert_eq!(d.predicates().count(), 0);
         assert_eq!(d.char_sets()[0].predicates, ["http://ex/p"]);
+    }
+
+    #[test]
+    fn direct_subset_declarations_cannot_prune_other_properties_or_classes() {
+        use crate::{select_sources, Bgp, Term, TriplePattern, Var};
+
+        let d = parse_short(
+            "ex:data void:subset ex:part
+             ex:part void:property ex:p
+             ex:data void:subset _:group
+             _:group void:class ex:C",
+        );
+        let subject = Term::Var(Var::new("s"));
+        let bgp = Bgp::new(vec![
+            TriplePattern::new(
+                subject.clone(),
+                Term::Iri("http://ex/q".into()),
+                Term::Var(Var::new("o")),
+            ),
+            TriplePattern::new(
+                subject,
+                Term::Iri(RDF_TYPE.into()),
+                Term::Iri("http://ex/D".into()),
+            ),
+        ]);
+        let selected = select_sources(&bgp, &[d]);
+        assert_eq!(selected[0].candidates.len(), 1);
+        assert_eq!(selected[1].candidates.len(), 1);
+    }
+
+    #[test]
+    fn direct_subset_link_does_not_hide_an_explicit_dataset_partition() {
+        let d = parse_short(
+            "ex:data void:subset _:own
+             ex:data void:propertyPartition _:own
+             _:own void:property ex:p
+             _:own void:triples 20
+             ex:data void:subset ex:part
+             ex:part void:property ex:p
+             ex:part void:triples 90",
+        );
+        assert_eq!(counts(&d, "http://ex/p"), Some((20, 0, 0)));
     }
 
     #[test]
