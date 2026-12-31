@@ -33,6 +33,7 @@ pub mod metadata; // sq-mzmh: geo:dimension/isEmpty/isSimple/… metadata (OGC R
 pub mod provider;
 #[cfg(feature = "engine")]
 pub mod registry;
+mod relation;
 #[cfg(feature = "reproject")]
 pub mod reproject;
 // sq-9g58: GeoSPARQL query-rewrite extension (topology property forms).

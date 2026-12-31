@@ -64,7 +64,7 @@ const MAX_NEAREST_WORK: usize = 25_000_000;
 /// The most pairs of points for two sets of points, which `geo` compares directly.
 const MAX_POINT_PAIRS: usize = 1_000_000_000;
 
-fn too_complex() -> GeoError {
+pub(crate) fn too_complex() -> GeoError {
     GeoError::Unsupported(
         "geometries with this many segments, or with segments that meet this often".to_string(),
     )
@@ -640,16 +640,9 @@ fn splits(p: Line<f64>, q: Line<f64>) -> bool {
             .any(|c| *c == p.start || *c == p.end)
 }
 
-/// Checks that `geo` can compute the relation of `a` and `b`. It compares each pair of
-/// segments with touching bounding boxes, and keeps a node with its edges wherever a
-/// segment of one operand crosses another of the same operand or ends inside any other.
-pub(crate) fn check_relation(a: &Geometry<f64>, b: &Geometry<f64>) -> Result<(), GeoError> {
-    check_relation_of((a, None), (b, None))
-}
-
 /// What the check of a relation needs of one operand.
 pub(crate) struct Operand {
-    lines: Vec<Line<f64>>,
+    pub(crate) lines: Vec<Line<f64>>,
     /// How many nodes and paths are located in the other operand, and the work to locate
     /// one of the other's in this one.
     parts: usize,
@@ -659,7 +652,7 @@ pub(crate) struct Operand {
 }
 
 impl Operand {
-    fn new(g: &Geometry<f64>) -> Self {
+    pub(crate) fn new(g: &Geometry<f64>) -> Self {
         let mut lines = Vec::new();
         let (parts, visit) = relation_lines(g, &mut lines);
         let nodes = 0;
@@ -672,8 +665,10 @@ impl Operand {
     }
 }
 
-/// [`check_relation`] for operands that may be prepared: then the result of
-/// [`check_prepared`] goes with them.
+/// Checks that `geo` can compute the relation of `a` and `b`. It compares each pair of
+/// segments with touching bounding boxes, and keeps a node with its edges wherever a
+/// segment of one operand crosses another of the same operand or ends inside any other.
+/// An operand may be prepared: then the result of [`check_prepared`] goes with it.
 pub(crate) fn check_relation_of(
     (a, prepared_a): (&Geometry<f64>, Option<&Operand>),
     (b, prepared_b): (&Geometry<f64>, Option<&Operand>),
@@ -722,6 +717,64 @@ pub(crate) fn check_prepared(g: &Geometry<f64>) -> Result<Operand, GeoError> {
     let mut operand = Operand::new(g);
     operand.nodes = count_nodes(&operand.lines, operand.lines.len())?;
     Ok(operand)
+}
+
+/// Calls `visit(i, j)`, with `i < j`, for each pair of `lines` whose bounding boxes touch.
+/// `visit` returns whether they meet other than at their ends, which is limited.
+pub(crate) fn touching_pairs(
+    lines: &[Line<f64>],
+    visit: impl FnMut(usize, usize) -> bool,
+) -> Result<(), GeoError> {
+    let max = MAX_CROSSINGS.saturating_add(lines.len());
+    sweep_up_to(max, Near::Boxes(NEAR_PAIR_RELATION_WORK), lines, visit).map(drop)
+}
+
+/// The places where two of `lines` meet although neither of them ends there. Each is a bit
+/// larger than the error of the intersection that `geo` computes.
+pub(crate) fn self_crossings(lines: &[Line<f64>]) -> Result<Vec<Rect<f64>>, GeoError> {
+    let mut found = Vec::new();
+    touching_pairs(lines, |i, j| {
+        let before = found.len();
+        match line_intersection(lines[i], lines[j]) {
+            Some(LineIntersection::SinglePoint {
+                intersection: c,
+                is_proper: true,
+            }) => {
+                // The error grows as the directions of the segments come closer.
+                let [p, q] = [i, j].map(|k| lines[k].delta());
+                let sine = cross(p, q).abs() / (p.x.hypot(p.y) * q.x.hypot(q.y));
+                let reach = c.x.abs().max(c.y.abs()) * (1e-10 + 1e-14 / sine);
+                let by = Coord { x: reach, y: reach };
+                found.push(Rect::new(c - by, c + by));
+            }
+            Some(LineIntersection::Collinear { intersection }) => {
+                found.push(intersection.bounding_rect());
+            }
+            _ => {}
+        }
+        found.len() > before
+    })?;
+    Ok(found)
+}
+
+/// Whether one of `lines` runs through one of `places`.
+pub(crate) fn any_through(places: &[Rect<f64>], lines: &[Line<f64>]) -> Result<bool, GeoError> {
+    if places.is_empty() || lines.is_empty() {
+        return Ok(false);
+    }
+    let diagonals = places.iter().map(|r| Line::new(r.min(), r.max()));
+    let all: Vec<_> = diagonals.chain(lines.iter().copied()).collect();
+    let mut found = false;
+    // The first one ends the sweep.
+    let near = Near::Boxes(NEAR_PAIR_RELATION_WORK);
+    let result = sweep_up_to(0, near, &all, |i, j| {
+        found = i < places.len() && j >= places.len() && places[i].intersects(&all[j]);
+        found
+    });
+    if found {
+        return Ok(true);
+    }
+    result.map(|_| false)
 }
 
 /// Counts the nodes of a relation, where the first `of_a` lines are one operand.

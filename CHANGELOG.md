@@ -15,6 +15,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   nothing. Lines clipped at a polygon keep their decimal ordinates. A point where two parts
   of a `MULTILINESTRING` or a `MULTIPOLYGON` meet counts as part of it. `geof:convexHull`
   returns a `POINT` or a `LINESTRING` instead of an invalid polygon (#2874).
+- **sparq-geo:** the relations are right for lines that cross each other or themselves, and
+  for a `GEOMETRYCOLLECTION`. `geof:sfWithin` said that a road was not within its own road
+  network if another road crossed it without a common vertex. `geof:sfIntersects` said that
+  a point on the common border of two parts of a collection was outside (#2874).
 
 ## [0.2.0] - 2026-12-30
 

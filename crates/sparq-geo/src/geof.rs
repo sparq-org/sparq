@@ -10,7 +10,7 @@
 //!   sq-lk3aw.3
 //! - the eight simple-features relations (`geof:sfEquals`, `sfDisjoint`,
 //!   `sfIntersects`, `sfTouches`, `sfCrosses`, `sfWithin`, `sfContains`,
-//!   `sfOverlaps`) — DE-9IM intersection matrices via `geo`'s `Relate` — plus
+//!   `sfOverlaps`) — DE-9IM intersection matrices from `crate::relation` — plus
 //!   the generic [`relate`] (`geof:relate`, arbitrary DE-9IM pattern) and the
 //!   Egenhofer (`geof:eh*`) and RCC8 (`geof:rcc8*`) families (the GeoSPARQL
 //!   1.0 Req 25/26 matrix patterns over the same machinery).
@@ -42,7 +42,7 @@
 //! `--no-default-features` rustdoc. sq-wo5jw)
 
 use crate::crossings::{
-    check_buffer, check_clip, check_distance, check_overlay, check_relation, near_lines, overlay,
+    check_buffer, check_clip, check_distance, check_overlay, near_lines, overlay,
     planar_distance, ring_lines, share_near_vertices, sweep, GridRings,
 };
 use crate::literal::{in_range, Crs, GeoGeometry};
@@ -52,7 +52,7 @@ use geo::relate::IntersectionMatrix;
 use geo::{
     Area, BoundingRect, Buffer, Centroid, Closest, Contains, ConvexHull, CoordsIter,
     Distance, Euclidean, HasDimensions, Haversine, HaversineClosestPoint, Intersects, Length,
-    LineIntersection, MapCoords, Relate, Winding,
+    LineIntersection, MapCoords, Winding,
 };
 use geo_types::{
     Coord, Geometry, GeometryCollection, LineString, MultiLineString, MultiPoint, MultiPolygon,
@@ -502,15 +502,18 @@ pub fn centroid(g: &GeoGeometry) -> Result<GeoGeometry, GeoError> {
     GeoGeometry { crs: g.crs.clone(), geometry: Geometry::Point(point) }.checked()
 }
 
-// ---- Simple-features relations (DE-9IM via geo's Relate) -------------------------
+// ---- Simple-features relations (DE-9IM) -------------------------
+
+fn matrix(a: &GeoGeometry, b: &GeoGeometry) -> Result<IntersectionMatrix, GeoError> {
+    crate::relation::matrix((&a.geometry, None), (&b.geometry, None))
+}
 
 macro_rules! sf_relation {
     ($(#[$doc:meta])* $name:ident, $pred:ident) => {
         $(#[$doc])*
         pub fn $name(a: &GeoGeometry, b: &GeoGeometry) -> Result<bool, GeoError> {
             ensure_compatible(a, b)?;
-            check_relation(&a.geometry, &b.geometry)?;
-            Ok(a.geometry.relate(&b.geometry).$pred())
+            Ok(matrix(a, b)?.$pred())
         }
     };
 }
@@ -557,9 +560,7 @@ sf_relation!(
 /// matches `pattern` (nine of `T` / `F` / `*` / `0` / `1` / `2`).
 pub fn relate(a: &GeoGeometry, b: &GeoGeometry, pattern: &str) -> Result<bool, GeoError> {
     ensure_compatible(a, b)?;
-    check_relation(&a.geometry, &b.geometry)?;
-    a.geometry
-        .relate(&b.geometry)
+    matrix(a, b)?
         .matches(pattern)
         .map_err(|e| GeoError::Parse(format!("invalid DE-9IM pattern {pattern:?}: {e}")))
 }
@@ -593,8 +594,7 @@ macro_rules! de9im_relation {
             $(if !$applies(a, b) {
                 return Ok(false);
             })?
-            check_relation(&a.geometry, &b.geometry)?;
-            Ok(matrix_matches_any(&a.geometry.relate(&b.geometry), $patterns))
+            Ok(matrix_matches_any(&matrix(a, b)?, $patterns))
         }
     };
 }
