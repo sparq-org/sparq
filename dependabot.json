@@ -3,14 +3,14 @@
   "7797": {
    "cargo": true,
    "failed": {
-    "at": "2026-12-31T15:48:15.273690+00:00",
+    "at": "2026-12-31T16:30:51.939838+00:00",
     "note": "ci-fast ended as failure"
    },
    "message": "This updates quick-xml.\n",
    "note": "ci-fast ended as failure",
    "reason": "",
    "rules": "d259eeceed25f03b127ff40688cf64f563df113553f962faf216f8ad6f9d4a36",
-   "sha": "081709b55e262b8508412b285e4b8fffbbed57f6"
+   "sha": "d8ff265817f22ae2d5e2eae1788446df61c1761c"
   },
   "7798": {
    "cargo": true,
