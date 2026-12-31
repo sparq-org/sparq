@@ -220,6 +220,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   maintained by delete-and-rederive, and recomputed only when a change takes out a
   large share of their facts. A rule that reads an unbound builtin input now runs in
   fallback mode. (#2895)
+- **sparq-core:** `Graph::compact` of a graph in memory merges the pending changes into the
+  indexes, instead of sorting all triples again, and copies the dictionary with its lookup
+  table, instead of hashing all terms again. In `sparq-server` it runs during a commit.
 - **JSON-LD loading (minor release):** every loader now uses sparq's own JSON-LD 1.1
   processor: `Graph::load_str`, `load_file`, `load_dataset`, `load_reader`, `load_metered` and their variants with a base, and with them the CLI, the server, Python, MCP and wasm.
   Valid documents that lost or misread statements, such as node objects in `@type`
