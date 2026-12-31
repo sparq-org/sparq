@@ -123,11 +123,11 @@ def parse_status_lines(lines: list[str]) -> tuple[list[str], list[str]]:
 
     Each line is either "<STATUS>\t<path>" (or "<STATUS>\t<old>\t<new>" for
     renames/copies) or a bare path (a generic change, NOT provably added).
-    `A` (added) and `C` (copied) both materialise a NEW destination path."""
+    Adds, copies and renames all create a destination path."""
     changed: list[str] = []
     added: list[str] = []
     for raw in lines:
-        line = raw.rstrip("\n")
+        line = raw.rstrip("\r\n")
         if not line.strip():
             continue
         m = _STATUS_RE.match(line)
@@ -135,7 +135,7 @@ def parse_status_lines(lines: list[str]) -> tuple[list[str], list[str]]:
             status, rest = m.group(1), m.group(2)
             path = rest.split("\t")[-1]  # rename/copy dest is the last field
             changed.append(path)
-            if status in ("A", "C"):
+            if status in ("A", "C", "R"):
                 added.append(path)
         else:
             changed.append(line)
@@ -159,7 +159,7 @@ def git_diff(base: str) -> tuple[list[str], list[str]]:
     ref = _normalize_base(base)
     try:
         out = subprocess.run(
-            ["git", "diff", "--name-status", f"{ref}...HEAD"],
+            ["git", "diff", "--name-status", "-z", f"{ref}...HEAD"],
             cwd=REPO_ROOT,
             capture_output=True,
             text=True,
@@ -168,7 +168,17 @@ def git_diff(base: str) -> tuple[list[str], list[str]]:
     except subprocess.CalledProcessError as e:  # pragma: no cover - CI-only path
         sys.stderr.write(f"error: git diff failed: {e.stderr}\n")
         sys.exit(2)
-    return parse_status_lines(out.splitlines())
+    # With -z, a rename or copy has two path fields. Keep the destination.
+    fields = iter(out.rstrip("\0").split("\0") if out else [])
+    changed, added = [], []
+    for status in fields:
+        if status[0] in ("C", "R"):
+            next(fields)
+        path = next(fields)
+        changed.append(path)
+        if status[0] in ("A", "C", "R"):
+            added.append(path)
+    return changed, added
 
 
 def git_base_bench_suites(base: str) -> set[str]:
@@ -180,16 +190,17 @@ def git_base_bench_suites(base: str) -> set[str]:
     ref = _normalize_base(base)
     try:
         out = subprocess.run(
-            ["git", "ls-tree", "-r", "--name-only", f"{ref}", "bench/"],
+            ["git", "ls-tree", "-r", "-z", "--name-only", f"{ref}", "bench/"],
             cwd=REPO_ROOT,
             capture_output=True,
             text=True,
             check=True,
         ).stdout
-    except subprocess.CalledProcessError:  # pragma: no cover - CI-only path
-        return set()
+    except subprocess.CalledProcessError as e:
+        sys.stderr.write(f"error: git ls-tree failed: {e.stderr}\n")
+        sys.exit(2)
     suites: set[str] = set()
-    for line in out.splitlines():
+    for line in out.split("\0"):
         m = re.match(rf"^bench/({_SUITE_TOKEN})/", line)
         if m:
             suites.add(m.group(1))
@@ -274,7 +285,10 @@ def block_for_id(
 def dashboard_featured_text(text: str) -> str:
     """The FEATURED_SUITES array body, lowercased (matched textually — the file
     is JS, not data we should eval). '' if the block is absent."""
-    m = re.search(r"FEATURED_SUITES\s*=\s*\[(.*?)\];", text, re.DOTALL)
+    # Keep quoted strings intact, including URLs inside them.
+    text = re.sub(r"""'(?:\\.|[^'\\])*'|"(?:\\.|[^"\\])*"|//[^\n]*|/\*.*?\*/""",
+                  lambda m: " " if m[0].startswith("/") else m[0], text, flags=re.S)
+    m = re.search(r"\bFEATURED_SUITES\s*=\s*\[(.*?)\];", text, re.DOTALL)
     return (m.group(1) if m else "").lower()
 
 
@@ -360,7 +374,6 @@ def evaluate(
     ) -> None:
         if label in seen:
             return
-        seen.add(label)
         missing: list[str] = []
         if not registered:
             missing.append(
@@ -378,6 +391,7 @@ def evaluate(
                     f"bench/benchmarks.d/ entry if it is intentionally unfeatured"
                 )
         if missing:
+            seen.add(label)
             violations.append((label, missing))
 
     # (T2) New bench/<suite>/ directories.

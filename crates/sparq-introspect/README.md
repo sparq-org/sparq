@@ -66,8 +66,8 @@ println!("{}", f.to_json());
 - **VoID export** (`to_void`) — a [W3C VoID](https://www.w3.org/TR/void/) description as
   N-Triples (parses as Turtle too — no serializer dep), with exact `void:triples`,
   `void:entities`, `void:distinctSubjects`, `void:classes`, `void:properties`, and a
-  `void:classPartition`/`void:propertyPartition` each. `void:distinctObjects` is **not**
-  emitted — omitted rather than misleading (no global de-duplicated count kept).
+  `void:classPartition`/`void:propertyPartition` each. Property partitions have
+  `void:distinctSubjects` and `void:distinctObjects` too, the dataset only the former.
 - **VoID + characteristic-set source stats** (`to_void_with_cs`, federation A3/Z2) — a strict
   superset of `to_void` plus the mined sets under a documented sparq extension vocab `scs:`
   (`<http://sparq.dev/ns/cs#>`); the served federation-descriptor surface that primes a remote

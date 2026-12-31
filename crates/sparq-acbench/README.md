@@ -29,9 +29,9 @@ assert_eq!(oracle_wac(&request, &[], &GroupMemberships::new()), Decision::Deny);
 
 ## ✨ Features
 
-- **Seeded determinism**: all four generators seed `SmallRng` from `GenParams::seed`.
-  Repeat runs with the same parameters and build reproduce the corpus. The random
-  sequence can differ between 32-bit and 64-bit targets.
+- **Seeded determinism**: `SplitMix64` throughout — same `GenParams` → byte-identical
+  N-Quads, intent tables, and expected decisions on every run and platform
+  (`tests/corpus.rs` pins their hashes).
 - **Intent-table IR**: model-agnostic `(audience, scope, mode, condition, effect)` rows
   with three per-model compilers (WAC / ACP / ODRL) and an expressibility matrix.
 - **By-construction oracle**: WAC, ACP, and ODRL evaluators structurally independent of

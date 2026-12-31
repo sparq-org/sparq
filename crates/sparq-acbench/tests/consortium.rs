@@ -327,3 +327,50 @@ fn generate_u4_embargo_flip_descriptions_non_empty() {
         );
     }
 }
+
+/// A dataset is public or under an embargo that still lasts: one that is over would keep
+/// everybody out. Each embargo can end, and there is always one.
+#[test]
+fn generate_u4_datasets_are_public_or_under_a_lasting_embargo() {
+    use sparq_acbench::{consortium, Audience, Condition, GenParams, BENCH_EVAL_INSTANT};
+    for seed in 0..50 {
+        let mut params = GenParams::smoke();
+        params.seed = seed;
+        let ds = consortium::generate(&params);
+        let rows = |uri: &str| {
+            let rows = ds.intents.iter().filter(|row| row.resource_uri == uri);
+            rows.collect::<Vec<_>>()
+        };
+        let mut datasets: Vec<&str> = ds
+            .intents
+            .iter()
+            .map(|row| row.resource_uri.as_str())
+            .filter(|uri| uri.contains("/datasets/"))
+            .collect();
+        datasets.dedup();
+        assert_eq!(datasets.len(), 12);
+        let mut embargoes = 0;
+        for dataset in datasets {
+            let rows = rows(dataset);
+            let public = rows.iter().any(|row| row.audience == Audience::Public);
+            let ends: Vec<&str> = rows
+                .iter()
+                .filter_map(|row| match &row.condition {
+                    Condition::Temporal { start, end } => {
+                        assert_eq!(start, BENCH_EVAL_INSTANT);
+                        Some(end.as_str())
+                    }
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(ends.len(), usize::from(!public), "{dataset}");
+            assert!(
+                ends.iter().all(|end| *end > BENCH_EVAL_INSTANT),
+                "{dataset}"
+            );
+            embargoes += ends.len();
+        }
+        assert!(embargoes > 0, "seed {seed}");
+        assert_eq!(ds.embargo_flips.len(), embargoes, "seed {seed}");
+    }
+}

@@ -51,7 +51,7 @@ fn policy_limits_and_scope_framing() {
     let r = scoped();
     let policy = r.checks.pseudonym.as_ref().unwrap();
     assert_eq!(
-        policy.scope(&r.domain),
+        policy.scope(&r.domain, false),
         [
             Fr::from(0xd243f6a5e8b6906b4800103f32c367dc_u128),
             Fr::from(0xf62f87807b15445185b7eae8ac64b6a0_u128),
@@ -63,14 +63,16 @@ fn policy_limits_and_scope_framing() {
         index: Fr::from(1),
     };
     assert_eq!(
-        hex(&field_bytes(opening.value(policy.scope(&r.domain)))),
+        hex(&field_bytes(
+            opening.value(policy.scope(&r.domain, false), false)
+        )),
         "2ede99029e33e488518c663fbbcef3d313059fd73d5b2c8432a137a3b087a379"
     );
     let mut changed = policy.clone();
     changed.label = policy.label[1..].into();
     assert_ne!(
-        changed.scope(&format!("{}v", r.domain)),
-        policy.scope(&r.domain)
+        changed.scope(&format!("{}v", r.domain), false),
+        policy.scope(&r.domain, false)
     );
     for label in ["", "bad\n", "a\t", "\x7f", "é", &"a".repeat(129)] {
         changed.label = label.into();
@@ -130,7 +132,7 @@ fn scalar_and_use_ranges_are_constraints() {
         let cs = ConstraintSystem::new_ref();
         let w = Opening { secret, index };
         let scope = [Fr::from(11), Fr::from(13)];
-        let words = [scope[0], scope[1], Fr::from(allowed), w.value(scope)]
+        let words = [scope[0], scope[1], Fr::from(allowed), w.value(scope, false)]
             .map(|v| Wire::new_input(cs.clone(), || Ok(v)).unwrap());
         let point = w.enforce(&cs, &words);
         if ok {
@@ -189,7 +191,7 @@ fn every_live_slot_binds_the_same_canonical_scalar() {
         let mut changed = good.clone();
         changed.pseudonym.secret = secret;
         let [hi, lo, _, n] = changed.statement.pseudonym.as_mut().unwrap();
-        *n = changed.pseudonym.value([*hi, *lo]);
+        *n = changed.pseudonym.value([*hi, *lo], false);
         assert_ne!(changed.statement.pseudonym, good.statement.pseudonym);
         assert!(!valid(&t, changed));
     }

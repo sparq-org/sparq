@@ -443,7 +443,8 @@ subset), so it re-parses with either parser:
 let void_nt = Introspection::build(&graph).to_void("http://ex.org/dataset");
 // void:Dataset with void:triples / void:entities / void:distinctSubjects /
 // void:classes / void:properties, plus one classPartition per class and one
-// propertyPartition per predicate. NOTE: void:distinctObjects is NOT emitted.
+// propertyPartition per predicate (void:triples, void:distinctSubjects,
+// void:distinctObjects). The dataset itself has no void:distinctObjects.
 ```
 
 **4b. Bootstrap SHACL shapes from the effective schema.** Each characteristic set becomes

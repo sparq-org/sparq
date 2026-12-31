@@ -22,12 +22,12 @@ import subprocess
 
 rules = json.loads(Path("scripts/honesty-phrases.json").read_text(encoding="utf-8"))
 marker = rules["allowMarker"]
-allow = re.compile(re.escape(marker) + r":\s*(?!-->)\S", re.I)
+allow = re.compile(r"(?<![\w-])" + re.escape(marker) + r":\s*(?!-->|\*/)\S", re.I)
 absolute = re.compile("|".join(rules["absoluteForbiddenPatterns"]), re.I)
 negation = re.compile(rules["directNegation"], re.I)
 citation = re.compile(rules["citationTitle"], re.I)
 citable = re.compile(rules["citablePhrase"], re.I)
-predicate = re.compile(rules["soundnessArtifact"] + "s?" + rules["soundnessCopula"], re.I)
+predicate = re.compile(rules["soundnessArtifact"] + "s?" + rules["soundnessCopula"] + r"\b", re.I)
 hedge = re.compile(rules["negatorHedge"], re.I)
 prefix = re.compile(rules["predicatePrefix"], re.I)
 suffix = re.compile(rules["predicateSuffix"], re.I)

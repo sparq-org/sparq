@@ -87,6 +87,8 @@ let r = query_text(&graph, r#"
   `complete(&graph, &query)` supports typo tolerance, language preferences and caller-supplied scores.
   For PageRank, enable `rank` and pass `importance(&graph)` via `CompletionQuery::scores`.
   Call `apply_delta` for every batch of inserts and deletes or rebuild. Refresh scores after updates.
+- **One ranking over many collections** — `Collection` indexes documents under any key and can delete
+  them. Many collections add up their word counts and then score as one common index would.
 - **Index metrics / phrase positions** — `len`, `token_count`, and `total_postings` count documents, distinct tokens, and token/document posting pairs. The cheap default (`TextIndex::build`) stores **no**
   positions (8 B per pair); `build_with_positions` enables `phrase` /
   `phrase_near`. A phrase query against a positionless index is a **hard query error**
@@ -110,9 +112,8 @@ let r = query_text(&graph, r#"
   (the full predicate table, tokenizer/scoring semantics, and the durability contract). Text rewrites preserve query VERSION announcements and explicit evaluator conflicts; see the [EBV dialect contract](../../skills/sparql-query/ebv-dialects.md).
 - **API reference** — `cargo doc -p sparq-text --open` (not on crates.io / docs.rs: `publish = false`).
 - **Benchmark** — `cargo run --release -p sparq-text --example bench_text` (no figures
-  baked in here; query cost is dominated by hits scored — a short prefix over the
-  synthetic Zipf vocabulary is a worst case by construction). Tracked figures on the
-  [benchmarks dashboard](https://sparq.jeswr.org/dev/bench).
+  baked in here; a short prefix over the synthetic Zipf vocabulary is a worst case by
+  construction). Tracked figures: [benchmarks dashboard](https://sparq.jeswr.org/dev/bench).
 - **Contribute** — [`AGENTS.md`](../../AGENTS.md).
 
 ## License

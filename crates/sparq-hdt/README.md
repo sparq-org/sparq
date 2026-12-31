@@ -63,7 +63,7 @@ export direction over `save` (sq-8ju74).
   wasm build (this crate is native-only and not in the wasm graph).
 - **Header access**: `header()` / `header_reader()` decode just the dataset
   metadata triples (the "H" in HDT) into a queryable `Graph` without touching
-  the dictionary/triples sections.
+  the dictionary/triples sections. Lines that are not N-Triples are left out.
 - **Filtered loading and stats** (opt-in `load-filter` feature,
   sq-lsp7k.24 / sq-obhf1): `load_reader_filtered(reader, &pattern)` loads matches;
   `stats_reader_filtered(reader, &pattern)` counts them without constructing a
@@ -76,8 +76,8 @@ export direction over `save` (sq-8ju74).
   are interoperable standard HDT v1.0; the PFC dictionary and the BitmapTriples payload are
   byte-for-byte identical to the upstream builder's output (proven in
   `tests/write_roundtrip.rs`). HDT carries a single default graph, so named graphs are
-  ignored; an RDF 1.2 quoted-triple term cannot be written (standard HDT has no
-  representation for it) and `save` returns `Error::Term`.
+  ignored. HDT can't hold a triple term or the character U+0000: `save` then returns
+  `Error::Term` and leaves an existing file as it was.
 
 ## Validation
 
