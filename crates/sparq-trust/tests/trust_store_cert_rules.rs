@@ -509,3 +509,102 @@ fn mutation_evidence_version_differs_across_cert_sets() {
          different policy_version — if this fails, the implementation is broken"
     );
 }
+
+#[test]
+fn unrelated_container_rules_leave_the_server_rule_unchanged() {
+    let key = public_key_to_hex(&keypair(1).1);
+    let server = policy_rules("urn:server", GOV, &key, SCHEMA_AGE, POD, "P30D");
+    let mut local = policy_rules("urn:name", GOV, &key, "http://schema.org/name", DOCS, "P1D");
+    local.extend(policy_rules(
+        "urn:sibling",
+        GOV,
+        &key,
+        SCHEMA_AGE,
+        "https://pod.ex/docs/y",
+        "P1D",
+    ));
+    let layer = TrustLayer::Container(iri(DOCS));
+    let doc = TrustDocument::new(layer.clone(), 7, local, gate());
+    assert_eq!(doc.layer().anchor(), Some(&iri(DOCS)));
+    assert_eq!(doc.version(), 7);
+
+    let mut store = TrustStore::new();
+    store
+        .put(TrustDocument::new(
+            TrustLayer::ServerWide,
+            1,
+            server,
+            gate(),
+        ))
+        .unwrap();
+    store.put(doc).unwrap();
+    let err = store
+        .put(TrustDocument::new(layer, 4, vec![], gate()))
+        .unwrap_err();
+    let message = err.to_string();
+    assert!(message.contains('4') && message.contains('7'));
+
+    let rules = store.effective_rules_at(&iri(RES_X), 100);
+    assert_eq!(rules.len(), 1);
+    assert_eq!(rules[0].scope.as_str(), POD);
+    assert_eq!(rules[0].fresh_within_secs, 30 * 86_400);
+}
+
+#[test]
+fn effective_rules_uses_the_current_time_for_certifications() {
+    let (sk, pk) = keypair(1);
+    let server = policy_rules(
+        "urn:server",
+        GOV,
+        &public_key_to_hex(&pk),
+        SCHEMA_AGE,
+        POD,
+        "P30D",
+    );
+    let expired = signed_cert(GOV, &sk, CERTIFIED, keypair(2).1, -1, 1);
+    let mut store = TrustStore::new();
+    store
+        .put(TrustDocument::with_certifications(
+            TrustLayer::ServerWide,
+            1,
+            server,
+            vec![expired],
+            gate(),
+        ))
+        .unwrap();
+    let target = iri(RES_X);
+    assert_eq!(store.effective_rules_at(&target, 0).len(), 2);
+    assert_eq!(store.effective_rules(&target).len(), 1);
+}
+
+#[test]
+fn shared_property_paths_do_not_make_different_targets_the_same_type() {
+    let key = public_key_to_hex(&keypair(1).1);
+    let server = policy_rules("urn:server", GOV, &key, SCHEMA_AGE, POD, "P30D");
+    let mut local = policy_rules("urn:local", GOV, &key, SCHEMA_AGE, DOCS, "P1D");
+    let target = local[0]
+        .shape
+        .triples
+        .iter_mut()
+        .find(|t| t.predicate.as_str() == sparq_trust::vocab::SH_TARGET_SUBJECTS_OF)
+        .unwrap();
+    target.object = iri("urn:birthdate").into();
+    let mut store = TrustStore::new();
+    store
+        .put(TrustDocument::new(
+            TrustLayer::ServerWide,
+            1,
+            server.clone(),
+            gate(),
+        ))
+        .unwrap();
+    store
+        .put(TrustDocument::new(
+            TrustLayer::Container(iri(DOCS)),
+            1,
+            local,
+            gate(),
+        ))
+        .unwrap();
+    assert_eq!(store.effective_rules_at(&iri(RES_X), 100), server);
+}
