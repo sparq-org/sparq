@@ -1,0 +1,31 @@
+[workspace]
+
+[package]
+name = "oxttl"
+version = "0.2.3"
+authors = ["Tpt <thomas@pellissier-tanon.fr>"]
+edition = "2024"
+rust-version = "1.87"
+license = "MIT OR Apache-2.0"
+readme = "README.md"
+description = "oxttl 0.2.3 with the changes listed in SPARQ-PATCHES.md"
+repository = "https://github.com/oxigraph/oxigraph/tree/master/lib/oxttl"
+publish = false
+
+[features]
+default = []
+rdf-12 = ["oxrdf/rdf-12"]
+async-tokio = ["dep:tokio"]
+
+[dependencies]
+memchr = "2.5"
+oxilangtag = "0.1"
+oxiri = "0.2.11"
+oxrdf = "=0.3.3"
+thiserror = "2"
+tokio = { version = "1.29", optional = true, features = ["io-util"] }
+
+[dev-dependencies]
+rayon = "1.8.1"
+tempfile = "3.1"
+tokio = { version = "1.29", features = ["rt", "macros"] }

@@ -275,6 +275,8 @@ use sparq_core::Graph;
 //   `parse_to_triples`, or through `load_reader` / `build_external`, which read it whole first;
 //   serial-only (XML is not line-delimited). The `sparq-cli` and `sparq-server` BINARIES enable
 //   it by DEFAULT.
+//   A document that ends too early is an `Err`, never a smaller graph. The first version of
+//   RDF/XML is read too (`about` for `rdf:about`), except `rdf:aboutEach` and `rdf:bagID`.
 //   A document that would expand to far more text than it contains (`<!ENTITY>` definitions, a long
 //   namespace or value used many times) or that nests triple terms more than 128 or elements
 //   more than 2,048 deep, or has more than 1,000 attributes on an element or 1,000 namespace
@@ -351,16 +353,25 @@ Enable `overlay-deleted-projections` on `sparq-core` to cache on first use.
 pub fn load_str(text: &str, format: &str) -> Result<Graph, String>
 pub fn load_str_with_base(text: &str, format: &str, base: &str) -> Result<Graph, String>
 
-// With mmap, read a whole UTF-8 file. Same format aliases and folding of named
+// With mmap, load a UTF-8 file. Same format aliases and folding of named
 // graphs as load_str. Invalid UTF-8 and RDF return std::io::ErrorKind::InvalidData.
-// On Unix with parallel enabled, large regular files can be read in parallel.
+// On Unix with mmap and parallel, regular files of at least 8 MiB can load in chunks.
+// N-Triples works on any number of threads. Turtle requires one thread, native-ttl off
+// and one statement per line after any leading directives. The first Turtle statement
+// must end within the first 2 MiB. Other layouts, VERSION directives and invalid input
+// fall back to buffering the whole file. Each line is held in full, so a
+// file without newlines is one chunk. Two batches of partial dictionaries and rows can
+// coexist with the growing graph. If the row reservation fails, the vector grows as needed.
 pub fn load_file(path: impl AsRef<std::path::Path>, format: &str) -> std::io::Result<Graph>
 
-// Dataset load (N-Quads / TriG) preserving NAMED GRAPHS as separate sub-graphs
-// (so `GRAPH ?g {…}` works). Other formats defer to load_str. In-memory only.
-// N-Quads is parallel-chunked (per-graph routing + sharded-dict merge) when the
-// `parallel` feature is on (default native); TriG uses the serial path. Named
-// graphs come out in first-occurrence document order (deterministic).
+// Try only the chunks, leaving the cursor unchanged. None means an ineligible file,
+// a nonzero offset, invalid input, a read error or a change in length, mtime or ctime.
+// On None, load_reader_parallel can stream N-Triples and report any error.
+pub fn load_file_in_chunks(file: &std::fs::File, format: &str) -> Option<Graph>
+
+// Dataset load preserves named graphs in first-occurrence order. With parallel,
+// N-Quads and eligible TriG documents can split into chunks. Turtle and TriG with
+// VERSION directives and TriG with compound graph labels use the serial parser.
 pub fn load_dataset(text: &str, format: &str) -> Result<Graph, String>
 
 // sq-tonhr.2 — load_dataset with a base IRI for the document's relative
@@ -388,7 +399,7 @@ pub fn load_reader_parallel<R: std::io::Read + Send>(reader: R, format: &str) ->
 // (full PN_CHARS ranges; a label may abut the next term, `_:s<p>`), string ECHAR/UCHAR and
 // no raw line breaks, LANGTAG (direction ltr/rtl), IRI-only predicates and no literal
 // subjects, one statement per line (no line break inside a statement; only WS and a comment
-// after its `.`), and it accepts RDF 1.2 `VERSION "..."` directives. The
+// after its `.`), and it accepts RDF 1.2 `VERSION "..."` directives, as the serial path does. The
 // OPT-IN `iri-fast` feature on `sparq-core` (OFF by default) turns that validation on for the
 // byte parser — subject, predicate, object, datatype and graph IRIs alike — via a
 // prefix-memoized fast path IN FRONT of `oxiri` — a last-N validated
@@ -558,7 +569,9 @@ pub fn split_extension(path: &str) -> (&str, Option<Codec>)               // "a.
 
 // READ: the codec is detected by content. `open` also takes `zstd --long` frames, and reports
 // an empty or cut-off file as truncated when its name says it is compressed.
+// `from_open_file` reads an open file, such as standard input, from its position.
 pub fn open(path: impl AsRef<Path>) -> io::Result<Reader<File>>
+pub fn from_open_file(file: File) -> io::Result<Reader<File>>
 impl<R: Read> Reader<R> { pub fn new(inner: R) -> io::Result<Self>; pub fn codec(&self) -> Option<Codec> }
 
 // WRITE: `None` passes bytes through. `finish` writes the trailer.
@@ -1402,6 +1415,6 @@ syntax errors resume streaming at the incomplete statement, preserving the prior
 charges and original diagnostic locations. Bulk refusals restore the checkpoint
 and retain streaming refusal order. The existing store cutoff is
 shared by the path-selection regression. A line that only the ordinary loader's
-grammar accepts (an IRI with a malformed percent escape, a `VERSION` directive) is
+grammar accepts (an IRI with a malformed percent escape) is
 accepted at every input size, for N-Quads datasets and for N-Triples. The source
 limit must be finite when using this path for request ingestion.

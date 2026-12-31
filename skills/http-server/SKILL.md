@@ -427,8 +427,9 @@ Unlike the SELECT stream, the status is **never** committed early: the engine ma
 whole result graph before serialisation starts, so a budget / deadline / evaluation failure is
 always known before the first byte and is always a clean `413` / `503` / `500`. Two things can
 still stop a graph body that has started streaming, and both **abort the chunked body** (no
-terminating chunk) rather than end it as if complete: the RDF/XML writer refusing a predicate it
-cannot encode (e.g. `rdf:about`), and a client that stops reading past the read deadline.
+terminating chunk) rather than end it as if complete: the RDF/XML writer refusing what it cannot
+encode (a predicate such as `rdf:about` or `http://ex/1`, whose end is no XML name, or a literal with
+a control character), and a client that stops reading past the read deadline.
 
 **Stalled readers are bounded.** A streamed body (any SELECT format, or CONSTRUCT / DESCRIBE) hands
 chunks to a small bounded channel. A client that stops reading without disconnecting makes the
