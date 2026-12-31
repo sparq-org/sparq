@@ -233,4 +233,31 @@ if (p["node_modules/helper"]?.version !== "1.2.0" ||
 }
 NODE
 
+# The linked sibling needs the hoisted helper whichever dependency comes first.
+for first in helper link; do
+  node - "$PROJ/package-lock.json" "$first" <<'NODE'
+const fs = require("fs");
+const lock = JSON.parse(fs.readFileSync(process.argv[2]));
+const p = lock.packages;
+delete p.mbr.devDependencies["@synthetic/cli"];
+p.mbr.dependencies = process.argv[3] === "helper"
+  ? { helper: "^1.0.0", "@synthetic/cli": "*" }
+  : { "@synthetic/cli": "*", helper: "^1.0.0" };
+p["pkgs/cli"].dependencies = { helper: "^2.0.0" };
+p["node_modules/helper"].dependencies = { child: "^3.0.0" };
+p["node_modules/helper/node_modules/child"] = { version: "3.1.0" };
+fs.writeFileSync(process.argv[2], JSON.stringify(lock));
+NODE
+  node "$PROJ/scripts/derive-workspace-member-lock.mjs" mbr "$OUT_LOCK"
+  node - "$OUT_LOCK" "$first" <<'NODE'
+const p = require(process.argv[2]).packages;
+if (p["node_modules/helper"]?.version !== "1.2.0" ||
+    p["pkgs/cli/node_modules/helper"]?.version !== "2.0.0" ||
+    p["pkgs/cli/node_modules/helper/node_modules/child"]?.version !== "3.1.0") {
+  console.error("FAIL: lost a helper or its nested child with " + process.argv[3] + " first");
+  process.exit(1);
+}
+NODE
+done
+
 echo "All derive-workspace-member-lock workspace-link self-tests passed."

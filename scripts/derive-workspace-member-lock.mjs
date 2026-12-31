@@ -133,25 +133,10 @@ const materializeLinkTarget = (linkNode, seenKeys) => {
   if (seenKeys.has(tgtKey)) return;
   seenKeys.add(tgtKey);
   out.packages[tgtKey] = tgt;
-  // BFS the target's own closure, resolving each edge FROM the target's directory (so a nested,
-  // version-conflicting dep keeps its nested key and does not collide with a hoisted top-level one).
-  const q = declared(tgt).map((n) => ({ from: tgtKey, name: n }));
-  while (q.length) {
-    const { from, name } = q.shift();
-    const r = resolveFrom(from, name);
-    if (!r) {
-      console.error(`ERROR: dependency "${name}" of workspace-link target "${tgtKey}" is not present in the root lock`);
-      unresolved++;
-      continue;
-    }
-    if (seenKeys.has(r.key)) continue;
-    seenKeys.add(r.key);
-    out.packages[r.key] = r.node;
-    if (r.node.link === true && r.node.resolved) {
-      materializeLinkTarget(r.node, seenKeys); // chained workspace link.
-    } else {
-      for (const d of declared(r.node)) q.push({ from: r.key, name: d });
-    }
+  // Queue linked dependencies after the member's direct dependencies. Both
+  // paths then use the same rules for placing conflicting versions.
+  for (const name of declared(tgt)) {
+    queue.push({ direct: false, from: tgtKey, name, outFrom: tgtKey });
   }
 };
 

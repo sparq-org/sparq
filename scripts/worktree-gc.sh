@@ -198,7 +198,8 @@ wt_head_reachable_from_remote() {
 # load-bearing guard for the completed-reclaim path: an in-flight agent that is momentarily
 # CLEAN and fully PUSHED (between commits) must not be reclaimed out from under it.
 #
-# Check both current directories and open files in /proc.
+# Check both current directories and open files in /proc. Without root, that covers the
+# processes of this user only: those of others can't be read, and don't keep a tree.
 # Fallback: if /proc is unavailable but `lsof` is, use `lsof +D <wt>` — broader still, it
 # catches any OPEN FILE HANDLE under the tree, not just a cwd. If NEITHER is available we cannot
 # tell ⇒ report IN USE (return 0) so we KEEP — a false "in use" only forgoes a reclaim (safe);
