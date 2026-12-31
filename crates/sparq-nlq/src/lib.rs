@@ -9,7 +9,7 @@ use std::path::Path;
 
 use serde::{Deserialize, Serialize};
 use sparq_core::Graph;
-use sparq_engine::query_with_budget;
+use sparq_engine::{query_with_budget, PreparedQuery};
 use sparq_introspect::Introspection;
 
 // Re-exported so callers configuring the loop need only this crate's namespace.
@@ -371,6 +371,26 @@ pub enum TurnOutcome {
     Forbidden(Vec<guard::Forbidden>),
 }
 
+impl TurnOutcome {
+    /// Why the query was refused, in words for the person who asked. `None` for an accepted one.
+    pub fn problem(&self) -> Option<String> {
+        Some(match self {
+            Self::Ok { .. } => return None,
+            Self::NoSparql => "the reply has no SPARQL query".into(),
+            Self::ParseError(e) => format!("not valid SPARQL: {e}"),
+            Self::ExecError(e) => format!("it failed: {e}"),
+            Self::UngroundedTerms(terms) => {
+                let terms: Vec<_> = terms.iter().map(|t| format!("<{}>", t.iri)).collect();
+                format!("the data does not contain {}", terms.join(", "))
+            }
+            Self::Forbidden(found) => {
+                let found: Vec<_> = found.iter().map(guard::Forbidden::message).collect();
+                found.join("; ")
+            }
+        })
+    }
+}
+
 /// One generate→validate(→execute) round, kept verbatim for auditability — the
 /// transcript IS the provenance of the answer.
 #[derive(Debug, Clone)]
@@ -440,6 +460,18 @@ impl Answer {
     ) -> qualify::AnswerQualification {
         qualify::qualify_result(graph, &self.result, config)
     }
+}
+
+/// A query that passed the checks of the loop and did not run. Returned by
+/// [`Nlq::translate`].
+#[derive(Debug, Clone)]
+pub struct Translation {
+    /// The query (post-repair, if any).
+    pub sparql: String,
+    /// How many repair rounds were needed (0 = first completion was good).
+    pub repairs: usize,
+    /// Every round. The last outcome is `Ok` with 0 rows, because nothing was executed.
+    pub transcript: Vec<Turn>,
 }
 
 /// A failed run — carries the full transcript so the failure is diagnosable.
@@ -624,6 +656,38 @@ impl<'g> Nlq<'g> {
     /// question is rejected with an empty transcript, before a single token is spent.
     /// sq-j1wv
     pub fn ask(&self, question: &str) -> Result<Answer, NlqError> {
+        let (query, result) = self.run(question, |sparql| {
+            query_with_budget(self.graph, sparql, &self.execution_budget())
+        })?;
+        Ok(Answer {
+            sparql: query.sparql,
+            result,
+            repairs: query.repairs,
+            transcript: query.transcript,
+        })
+    }
+
+    /// [`ask`](Self::ask) without the execution: the same prompts, checks and repair rounds,
+    /// for a caller who wants to read the query first or to run it without the budget.
+    pub fn translate(&self, question: &str) -> Result<Translation, NlqError> {
+        let (query, _) = self.run(question, |sparql| {
+            if PreparedQuery::parse(sparql)?.is_graph_form() {
+                return Err("only SELECT and ASK queries are supported".into());
+            }
+            Ok(QueryResult {
+                vars: Vec::new(),
+                rows: Vec::new(),
+            })
+        })?;
+        Ok(query)
+    }
+
+    /// The loop of [`ask`](Self::ask). An error of `execute` goes back to the model.
+    fn run(
+        &self,
+        question: &str,
+        execute: impl Fn(&str) -> Result<QueryResult, String>,
+    ) -> Result<(Translation, QueryResult), NlqError> {
         let question = match guard::check_question(question, &self.config.guard) {
             Ok(q) => q,
             Err(e) => {
@@ -691,7 +755,7 @@ impl<'g> Nlq<'g> {
                             } else {
                                 // EXECUTE under the budget. Engine-side failures
                                 // (unsupported form, budget trip) are repairable too.
-                                match query_with_budget(self.graph, &q, &self.execution_budget()) {
+                                match execute(&q) {
                                     Err(e) => {
                                         (Some(q), Some((e.clone(), TurnOutcome::ExecError(e))))
                                     }
@@ -702,12 +766,12 @@ impl<'g> Nlq<'g> {
                                             sparql: Some(q.clone()),
                                             outcome: TurnOutcome::Ok { rows: result.len() },
                                         });
-                                        return Ok(Answer {
+                                        let query = Translation {
                                             sparql: q,
-                                            result,
                                             repairs: round,
                                             transcript,
-                                        });
+                                        };
+                                        return Ok((query, result));
                                     }
                                 }
                             }
@@ -963,6 +1027,48 @@ mod tests {
         assert_eq!(a.transcript[0].outcome, TurnOutcome::Ok { rows: 1 });
         let n = a.result.rows[0][0].as_ref().expect("bound count");
         assert!(n.to_string().contains('2'), "two people, got {n}");
+    }
+
+    /// `translate` refuses what `ask` refuses, and runs nothing.
+    #[test]
+    fn translate_checks_like_ask_and_does_not_execute() {
+        let g = tiny_graph();
+        let replies = |replies: Vec<&str>| {
+            let left = RefCell::new(replies.into_iter().map(str::to_owned).collect::<Vec<_>>());
+            Box::new(FnLlm(move |_| Ok(left.borrow_mut().remove(0))))
+        };
+        let config = NlqConfig {
+            max_repair_rounds: 3,
+            // No query can run in this time.
+            exec_timeout: Some(std::time::Duration::ZERO),
+            ..NlqConfig::default()
+        };
+        let refused = vec![
+            "SELECT * WHERE { ?s ?p",
+            "ASK { SERVICE <http://example.org/> { ?s ?p ?o } }",
+            "PREFIX ex: <http://example.org/> CONSTRUCT WHERE { ?s ex:knows ?o }",
+        ];
+        let accepted = [refused.clone(), vec![COUNT_PEOPLE]].concat();
+        let nlq = Nlq::with_config(&g, replies(accepted), config.clone());
+        let query = nlq.translate("How many people are there?").unwrap();
+        assert_eq!((query.sparql.as_str(), query.repairs), (COUNT_PEOPLE, 3));
+        let outcomes: Vec<_> = query.transcript.into_iter().map(|t| t.outcome).collect();
+        assert!(
+            matches!(
+                &outcomes[..],
+                [
+                    TurnOutcome::ParseError(_),
+                    TurnOutcome::Forbidden(_),
+                    TurnOutcome::ExecError(form),
+                    TurnOutcome::Ok { rows: 0 },
+                ] if form.contains("only SELECT and ASK")
+            ),
+            "{outcomes:?}"
+        );
+
+        let nlq = Nlq::with_config(&g, replies(vec![COUNT_PEOPLE; 4]), config);
+        let err = nlq.ask("How many people are there?").unwrap_err();
+        assert!(err.message.contains("timeout"), "{err}");
     }
 
     #[test]

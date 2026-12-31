@@ -206,12 +206,23 @@ It shows kept and pruned sources, estimated rows and costs, and the requests and
 placement for each source. **No statistics** marks missing counts and any estimates that
 depend on them. It never executes the query.
 
+**Query → Ask** turns a question in plain language into SPARQL with a language model that you
+choose: Anthropic or OpenAI with your own key, or any server with OpenAI's chat completions,
+such as Ollama on your computer. The app comes with no model and no key. The key goes only to
+that service. It stays in the memory of the page and is never saved, so a reload forgets it.
+The service gets your question and a summary of the data with sample values. **Show what is
+sent** shows the exact text before anything leaves the app. A query with an unknown name or a
+syntax error goes back to the model, three requests at most. The query then replaces the text in
+the editor and runs. Read it first: a query can run and still answer another question.
+Ollama refuses web pages until you start it with `OLLAMA_ORIGINS` set to the page's origin.
+
 Build these tools' optional bundles from `js/` before building the GUI.
 
 ```sh
 npm run build:policy-wasm
 npm run build:prov-wasm
 npm run build:fedclient-wasm
+npm run build:nlq-wasm
 ```
 
 For **graph exploration**, the Graph view tool has two sides. *One query* draws a CONSTRUCT / DESCRIBE
