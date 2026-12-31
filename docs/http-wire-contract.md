@@ -83,9 +83,9 @@ same holds for updates below.
 `GET /sparql` with no `query` parameter → `400` (on a build with the opt-in
 `federation-descriptors` feature *and* its runtime flag enabled, it is a SPARQL Service
 Description instead — that variant is [unstable](#explicitly-unstable-surface)).
-A request carries exactly one `query` or `update` parameter; more than one → `400`. A relative
-IRI in a query or an update without a `BASE` resolves against the URL of the endpoint
-(`http://<Host>/sparql`).
+A request carries exactly one `query` or `update` parameter; more than one → `400`, also when one
+is in the URL and one in the body. A relative IRI in a query or an update without a `BASE`
+resolves against the URL of the endpoint (`http://<Host>/sparql`).
 `QUERY` is query-only by contract: an `application/sparql-update` body → `415`; an `update=`
 form field → `400`.
 

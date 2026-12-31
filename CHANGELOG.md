@@ -282,7 +282,8 @@ Only container images were published. Use 0.2.1.
 - **sparq-server:** requests that the SPARQL Protocol and the Graph Store HTTP Protocol describe
   and the server got wrong. The W3C's protocol tests now run against it. (#2874)
   - Relative IRIs resolve against the URL of the endpoint in queries and updates, and against the
-    name of the graph in a Graph Store body.
+    name of the graph in a Graph Store body. The default graph has no name, so there JSON-LD with
+    a relative IRI is a `400`; before, its triples were dropped.
   - A request with more than one `query` or `update` is a `400`; before, one of them ran.
   - Dataset parameters in the URL of a form request are no longer dropped, and a `QUERY` form may
     name graphs in its body.
