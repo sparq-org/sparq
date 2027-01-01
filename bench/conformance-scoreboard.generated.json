@@ -707,6 +707,22 @@
     },
     {
       "ci_job": "service-federation-conformance",
+      "command": "cargo test -p sparq-conformance --features http-protocol --test http_protocol_suite",
+      "family": "W3C SPARQL",
+      "floor_basis": "pass",
+      "is_extension": false,
+      "label": "W3C SPARQL 1.1 Protocol and Graph Store manifests",
+      "note": "the tests of w3c/rdf-tests sparql11/protocol and graph-store-protocol (indirect and direct); three Graph Store tests that expect 404 for a read of a graph that does not exist, where the server answers 200 with no triples, are documented divergences, NOT summed in",
+      "ratchet_floor": 42,
+      "runner": {
+        "crate": "sparq-conformance",
+        "feature": "http-protocol",
+        "kind": "feature-gated-crate-test",
+        "target": "http_protocol_suite"
+      }
+    },
+    {
+      "ci_job": "service-federation-conformance",
       "command": "cargo test -p sparq-conformance --features federation-descriptors --test sd_gsp_suite",
       "family": "W3C SPARQL",
       "floor_basis": "pass",
@@ -806,8 +822,8 @@
       "floor_basis": "pass — classifier + ABox realiser compute the expected outcome (sparq EXTENSION over the EL fragment implemented, NOT a full-OWL-2-EL-conformance claim)",
       "is_extension": true,
       "label": "OWL 2 EL classification (sparq-reason-el)",
-      "note": "EXTENSION ratchet — the W3C OWL 2 EL suite checks classification/subsumption semantics and this runner compares against what sparq-reason-el's classifier + ABox realiser compute over the EL fragment (CR1–CR6 + rbox + cdomain + abox): each premise classified through classify_graph (TBox closure) then realize_graph (ABox rows + inconsistency verdict), then consistency / inconsistency / positive- / negative-entailment via the shared bnode-homomorphism check (output-vocabulary completions: datatypes + equivalentClass + equivalentProperty); the 15 audited permanent divergences (property-chain ABox / reflexive property / annotation propagation / equivalentProperty extraction / unionOf / anonymous individuals / bottomDataProperty / FunctionalProperty) are reported separately, never faked as passes",
-      "ratchet_floor": 72,
+      "note": "EXTENSION ratchet — the W3C OWL 2 EL suite checks classification/subsumption semantics and this runner compares against what sparq-reason-el's classifier + ABox realiser compute over the EL fragment (CR1–CR6 + rbox + cdomain + abox): each premise classified through classify_graph (TBox closure) then realize_graph (ABox rows + inconsistency verdict), then consistency / inconsistency / positive- / negative-entailment via the shared bnode-homomorphism check (output-vocabulary completions: datatypes + equivalentClass + equivalentProperty); the 13 audited permanent divergences (property assertions from a chain or an equivalent property / annotation propagation / unionOf / anonymous individuals / bottomDataProperty / FunctionalProperty) are reported separately, never faked as passes",
+      "ratchet_floor": 74,
       "runner": {
         "crate": "sparq-conformance",
         "feature": "el-suite",

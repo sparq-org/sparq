@@ -11,11 +11,11 @@
 [Exact temporal ordering](../../skills/zk-query-proofs/references/exact-temporals.md) serves `substrate-compare`.
 
 The reasoner forward-chains the closure (RDFS, OWL 2 RL axioms, or
-user-supplied N3 rules — including RDF 1.2 `<< s p o >>` quoted-triple terms in rule
+user-supplied N3 rules — including RDF 1.2 triple terms `<<( s p o )>>` in rule
 bodies and heads) over dictionary-encoded triples and **materializes** the entailed
-facts, so querying stays exactly as fast as before. Reasoning runs over integer ids (joins
+facts for ordinary SPARQL queries. RDFS and OWL-RL run over integer ids (joins
 on fixed-width keys); the closure can be maintained incrementally under inserts/deletes, and
-the non-default `explain` feature answers `why(triple)` with a proof tree. This crate is
+the non-default `explain` feature provides proof trees. This crate is
 **isolated** — depend on it to get reasoning; the core engine and wasm build carry zero cost.
 
 ## 🚀 Quickstart
@@ -36,16 +36,16 @@ let g = Graph::from_parts(dict, triples);
 
 ## ✨ Features
 
-- **RDFS entailment** — the non-explosive subset (rdfs2/3/5/7/9/11), materialized in one pass.
+- **RDFS entailment** — the non-explosive subset (rdfs2/3/5/7/9/11), materialized to a fixpoint.
 - **OWL 2 RL** — property/class axioms over the same fixpoint engine; use `sparq-reason-el`
-  for complete class classification.
+  to classify named classes in the supported EL fragment.
 - **D-entailment** (opt-in `d-entail`) — `Profile::D`: rdfD1 datatype-typing rule under a
   recognized 30-XSD-datatype map (string/normalizedString/token + the
   language/Name/NCName/NMTOKEN pattern-restricted types, boolean, 13 integer types, decimal,
   double, float, date/dateTime/dateTimeStamp, anyURI, hexBinary/base64Binary; plus always-on
   `rdf:langString` and `rdf:dirLangString`) with **correct typed value-space equality** (`"1"^^xsd:integer` =
-  `"1.0"^^xsd:decimal`, never f64). Fail-closed: unmapped datatypes/facet-invalid literals
-  rejected; `xsd:time`, durations, XML datatypes deferred.
+  `"1.0"^^xsd:decimal`, never f64). The typing rule skips unmapped datatypes
+  and invalid literals. The map omits `xsd:time`, durations and XML datatypes.
 - **Notation3** — `{ … } => { … }` rules with EYE-validated builtins and shared exact
   decimal arithmetic. A premise-local `@forAll` requires an independent universal from
   the current document or closure. Inline `log:conclusion` and `log:supports` apply outer
@@ -54,14 +54,14 @@ let g = Graph::from_parts(dict, triples);
   Quantified implications match only asserted rules, including those with an empty premise.
   Use `reason_n3_terms` for universal facts, `reason_n3_query` for projections and
   `reason_n3_pass_all` for closure plus rules. See the [inference guide](../../skills/inference/SKILL.md)
-  for containment, proof trees and `ClosureLimits`.
+  for containment, proof trees and `ClosureLimits`. `n3-shuttle` adds a generated second parser.
 - **[RIF-Core](https://www.w3.org/TR/rif-core/)** (opt-in `rif-core`) — `rif::Document::closure`
   validates range restriction and runs Horn rules on the shared id-level rules kernel.
   Body equality resolves by substitution and numeric value comparison. Builtins use
   the N3 term evaluator. The term chainer handles list-valued facts, structural
   matching and documents with transitivity rules. `to_n3_source()` remains available for export.
 - **Incremental maintenance** — `MaterializedGraph` (and `MaterializedN3Graph` for stratified
-  N3 rules, negation included) follows inserts/deletes; cost scales with the change.
+  N3 rules, negation included) follows inserts/deletes. Some schema changes trigger a full rebuild.
 - **Stratified Datalog** (opt-in `datalog`) — a small native rule dialect (RDFox-parity
   track): single or grouped `NOT { atom, atom }` (negation as failure), `AGGREGATE … BIND
   COUNT(DISTINCT ?v)/SUM/MIN/MAX/AVG(?v) AS ?c`, variable predicates, and numeric `FILTER`
@@ -70,7 +70,7 @@ let g = Graph::from_parts(dict, triples);
   the shared kernel runs each stratum without closure limits and also fires DRed rules.
   Each `NOT` search stops at its first match per outer key. Enable it in the CLI with
   `sparq-cli --features datalog` as `--reason datalog:<rules.dlog>`. <!-- sq-a7bmo, sq-p4zci -->
-- **Quoted-triple inference** (opt-in `quoted-triples`) — RDF 1.2 reifier rules for the
+- **Reifier inference** (opt-in `quoted-triples`) — RDF 1.2 reifier rules for the
   OWL-RL profile: **reif-dtr** destructures `R rdf:reifies <<( s p o )>>` into the classic
   `rdf:subject`/`rdf:predicate`/`rdf:object` view of `R` (so RL rules reason over reifier
   annotations and the recovered components), and **reif-ctr** constructs the reifies
@@ -78,10 +78,10 @@ let g = Graph::from_parts(dict, triples);
   components so the Herbrand base stays **finite** (termination argument in the `reify`
   module docs). Triple terms stay **opaque**: reification never asserts the referent triple,
   and nothing rewrites inside a triple term; `ReifyMode::DestructureOnly` drops reif-ctr for
-  STRICT opacity (batch, or `MaterializedOwlGraph::with_reify_mode`). Off by default — a
-  deliberate, non-normative extension; plain `Profile::OwlRl` closures are unchanged.
-- **Proof trees** (`explain` feature) — `why(triple)` returns which rule fired from which
-  premises, recursively down to asserted facts (a flat, ZK-witness-friendly shape). **Rule costs** (`profile` feature) — `materialize_profiled` reports the time, conclusions and new facts of each RDFS / OWL-RL rule.
+  STRICT opacity (batch, or `MaterializedOwlGraph::with_reify_mode`). Enabling this
+  non-normative extension makes `Profile::OwlRl` use `ReifyMode::Bridge`.
+- **Proof trees** (`explain` feature) — `why(&dict, triple)` for RDFS and OWL-RL or `why(&fact)` for N3 traces rules back to asserted facts.
+- **Rule costs** (`profile` feature) — `materialize_profiled` reports the time, conclusions and new facts of each RDFS / OWL-RL rule.
 - **RIF/XML importer** (opt-in `rif-xml`) — parse the W3C RIF-Core XML presentation
   syntax into a `rif::Document` with Or-split and Exists-flatten desugaring; fail-closed
   taxonomy rejects `Import` directives, non-Core elements, unknown builtins, non-RIF

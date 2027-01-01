@@ -690,7 +690,7 @@ fn parse_xsd_float_single(lex: &str) -> Option<f32> {
 }
 
 /// Canonicalizes a decimal lexical form: returns `None` when ill-formed.
-fn canon_decimal(lex: &str) -> Option<String> {
+pub(super) fn canon_decimal(lex: &str) -> Option<String> {
     let (sign, rest) = match lex.strip_prefix('-') {
         Some(r) => (true, r),
         None => (false, lex.strip_prefix('+').unwrap_or(lex)),

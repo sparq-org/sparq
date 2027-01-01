@@ -1,6 +1,11 @@
 # Concurrent request serving: research, measurements, verdicts, design
 
-**Status: research + design (no production code in this wave).**
+**Status: built.** [`crates/sparq-serve`](../crates/sparq-serve/README.md) holds the generation
+ring, the sequenced writer, the scheduler and the response cache. `sparq-server` uses the ring and
+the writer, and streams its results. No server uses the scheduler or the response cache yet. This
+record keeps the reasons and the measurements of June 2026, and §3 describes the code before the
+change.
+
 Spike harnesses: `bench/serve/` (standalone cargo project; see its README).
 Measurement machine: **Apple M1 (4 performance + 4 efficiency cores), 16 GB, macOS 26.4.1**,
 mimalloc, `--release` + thin LTO, 2026-06-12. Load generator co-located with the server

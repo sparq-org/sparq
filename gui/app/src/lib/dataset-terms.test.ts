@@ -55,3 +55,32 @@ test("prefers the reader's languages, then their base language, then any", () =>
   assert.deepEqual(labelLanguages(["en-US", "de"]), ["en-US", "de", "en", "*"]);
   assert.deepEqual(labelLanguages([]), ["*"]);
 });
+
+test("the size limit is inclusive and completion passes the requested options", async () => {
+  class OptionsIndex {
+    constructor(readonly data: string) {}
+    complete(prefix: string, limit: number, languages: string[], edits: number): string {
+      assert.equal(this.data, "");
+      assert.equal(prefix, "city");
+      assert.equal(limit, 7);
+      assert.equal(languages.at(-1), "*");
+      assert.equal(edits, 1);
+      return "[]";
+    }
+    free() {}
+  }
+  assert.deepEqual(await findDatasetTerms(source(4, "", 100_000), "city", 7, async () => OptionsIndex), []);
+});
+
+test("a late lookup cannot replace the newer index with a previous revision", async () => {
+  let finish!: (index: typeof FakeIndex) => void;
+  const pending = new Promise<typeof FakeIndex>((resolve) => { finish = resolve; });
+  const earlier = findDatasetTerms(source(5, "old"), "x", 1, () => pending);
+  const latest = source(6, "new");
+  assert.equal((await findDatasetTerms(latest, "x", 1, load))[0].iri, "new/x");
+  const before = FakeIndex.log.slice();
+  finish(FakeIndex);
+  await assert.rejects(earlier, /changed/);
+  assert.equal((await findDatasetTerms(latest, "y", 1, load))[0].iri, "new/y");
+  assert.deepEqual(FakeIndex.log, before);
+});

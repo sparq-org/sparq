@@ -176,3 +176,26 @@ test("ruleLabel: leaf vs derived", () => {
   assert.equal(ruleLabel("asserted"), "asserted");
   assert.equal(ruleLabel("rdfs9"), "rdfs9");
 });
+
+test("stats require a profile and whole triple counts", () => {
+  const counts = { baseTriples: 1, closureTriples: 2, entailed: 1 };
+  for (const patch of [{}, { profile: "rdfs", baseTriples: -1 }, { profile: "owl-rl", entailed: 0.5 }]) {
+    assert.throws(() => parseStats(JSON.stringify({ ...counts, ...patch })), /materializeStats/);
+  }
+});
+
+test("invalid proof nodes fail before rendering", () => {
+  const node = { id: 0, conclusion: ["<a>", "<p>", "<b>"], rule: "asserted", premises: [] };
+  for (const tree of [
+    { root: 1, nodes: [node] },
+    { root: 0, nodes: [null] },
+    { root: 0, nodes: [{ ...node, conclusion: ["<a>"] }] },
+    { root: 0, nodes: [{ ...node, premises: ["0"] }] },
+  ]) assert.throws(() => parseProof(JSON.stringify(tree)), /why/);
+});
+
+test("shared derived premises are expanded once in proof order", () => {
+  const nodes = [[], [0], [1, 1]].map((premises, id) => ({ id, premises }));
+  assert.deepEqual(proofRows({ root: 2, nodes }).map(({ node, depth, repeated }) =>
+    [node.id, depth, repeated]), [[2, 0, false], [1, 1, false], [0, 2, false], [1, 1, true]]);
+});

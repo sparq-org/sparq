@@ -121,11 +121,11 @@
 //!   wrong-key, or unresolvable-issuer status-list VC is rejected (treated as
 //!   [`LiveStatus::Unknown`] — deny), **never** trusted. With the `did` feature the
 //!   authority key can be bound from a `did:key`/`did:web` issuer DID
-//!   ([`VerifyingLiveStatusCheck::with_did_issuer`]) instead of a raw key. This is
+//!   (`VerifyingLiveStatusCheck::with_did_issuer`) instead of a raw key. This is
 //!   research-grade and **externally UNAUDITED** (`sq-qhy4`) — a verified issuer
 //!   signature, NOT a privacy/unlinkability guarantee.
 //! - **The justification is an AUDIT record, never an authority.** Like
-//!   [`crate::delegation_prov`], the PROV-O graph is emitted *after* the verdict — feeding
+//!   `crate::delegation_prov`, the PROV-O graph is emitted *after* the verdict — feeding
 //!   it back as input grants nothing (no admission rule trusts a `prov:` triple; the §2.4
 //!   reserved-predicate guard is unchanged).
 //!
@@ -277,7 +277,7 @@ pub struct Flate2GzipDecoder;
 impl GzipDecoder for Flate2GzipDecoder {
     fn inflate(&self, gzipped: &[u8]) -> Result<Vec<u8>, String> {
         use std::io::Read as _;
-        let mut decoder = flate2::read::GzDecoder::new(gzipped);
+        let mut decoder = flate2::read::MultiGzDecoder::new(gzipped);
         let mut out = Vec::new();
         decoder
             .read_to_end(&mut out)
@@ -487,7 +487,7 @@ pub trait VerifiedStatusListResolver {
 /// trusted. Set-bit / stale / out-of-range outcomes are unchanged from [`LiveStatusCheck`].
 ///
 /// The trusted key is supplied by the caller. With the `did` feature it can be bound from
-/// a status-authority issuer DID via [`Self::with_did_issuer`] (the same `did:key`/`did:web`
+/// a status-authority issuer DID via `Self::with_did_issuer` (the same `did:key`/`did:web`
 /// binding the admission gate uses). Research-grade, externally **UNAUDITED** (`sq-qhy4`):
 /// a verified issuer signature, NOT a privacy/unlinkability guarantee.
 pub struct VerifyingLiveStatusCheck<R: VerifiedStatusListResolver, D: GzipDecoder> {
@@ -842,7 +842,7 @@ impl StatusDelta {
 // --- minimal PROV-O justification (the "minimal justification" half of sq-pfae.7) --------
 
 /// A minimal PROV-O justification for a status DECISION over a single grant — an **audit
-/// record, never an authority** (same posture as [`crate::delegation_prov`]: emitted AFTER
+/// record, never an authority** (same posture as `crate::delegation_prov`: emitted AFTER
 /// the verdict; feeding it back grants nothing).
 ///
 /// For an allow it records the grant as live; for a deny (the bead's *minimal denial
@@ -870,7 +870,9 @@ impl StatusJustification {
 /// The activity (a fresh blank node) is a `prov:Activity` (also `trust:StatusCheck`) that
 /// `prov:generated` the grant entity; the activity `prov:used` the named
 /// `statusListCredential` entity and carries the checked index, the purpose, the decision
-/// (`trust:statusDecision` = `live` / the deny reason), and (when supplied) `prov:atTime`.
+/// (`trust:statusDecision` = `live` / the deny reason). A supplied instant sets both
+/// `prov:startedAtTime` and `prov:endedAtTime` to the same UTC `xsd:dateTime`.
+/// Without an instant the activity has neither property.
 /// For a DENY the decision token is the [`LiveStatus::reason`] — the *minimal denial
 /// justification* the bead names.
 ///
@@ -960,13 +962,11 @@ pub fn justify_status_decision(
         trust("grantPredicate"),
         Term::NamedNode(grant.predicate.clone()),
     ));
-    // Optional activity timestamp.
     if let Some(t) = at_time_unix_secs {
-        triples.push(Triple::new(
-            activity,
-            prov("atTime"),
-            Term::Literal(Literal::new_typed_literal(t.to_string(), xsd::INTEGER)),
-        ));
+        let time = Literal::new_typed_literal(sparq_core::civil::format_utc(t), xsd::DATE_TIME);
+        for property in ["startedAtTime", "endedAtTime"] {
+            triples.push(Triple::new(activity.clone(), prov(property), time.clone()));
+        }
     }
     StatusJustification { triples }
 }

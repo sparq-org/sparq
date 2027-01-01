@@ -353,3 +353,68 @@ fn out_of_range_index_denies_fail_closed() {
     );
     assert!(admitted.is_empty());
 }
+
+#[test]
+fn status_audit_records_both_activity_times_only_when_supplied() {
+    let grant = Triple::new(
+        iri(JESSE),
+        iri("https://sparq.dev/ns/auth#read"),
+        iri(RESOURCE_X),
+    );
+    let prov = |name: &str| iri(&format!("http://www.w3.org/ns/prov#{name}"));
+    let expected = Literal::new_typed_literal("2023-11-14T22:13:20Z", oxrdf::vocab::xsd::DATE_TIME);
+    for time in [None, Some(NOW)] {
+        let audit = justify_status_decision(&grant, &status_entry(7), LiveStatus::Stale, time);
+        let triples = audit.triples().to_vec();
+        assert_eq!(audit.into_triples(), triples);
+        let activity = &triples
+            .iter()
+            .find(|t| {
+                t.predicate == oxrdf::vocab::rdf::TYPE
+                    && t.object == Term::NamedNode(prov("Activity"))
+            })
+            .unwrap()
+            .subject;
+        assert!(!triples.iter().any(|t| t.predicate == prov("atTime")));
+        for property in ["startedAtTime", "endedAtTime"] {
+            let times: Vec<_> = triples
+                .iter()
+                .filter(|t| t.predicate == prov(property))
+                .cloned()
+                .collect();
+            let wanted =
+                time.map(|_| Triple::new(activity.clone(), prov(property), expected.clone()));
+            assert_eq!(times, wanted.as_slice());
+        }
+    }
+}
+
+#[test]
+fn snapshot_and_delta_include_both_freshness_endpoints() {
+    use sparq_trust::status_list::{StatusBitstring, StatusDelta};
+    let check = LiveStatusCheck::new(status_list(&[], 1, NOW), IdentityGzipDecoder, 60);
+    let delta = StatusDelta::between(
+        iri(STATUS_LIST),
+        &StatusBitstring::from_bits(vec![0], NOW - 1),
+        &StatusBitstring::from_bits(vec![0], NOW),
+    );
+    for (age, status) in [
+        (-1, LiveStatus::Stale),
+        (0, LiveStatus::Live),
+        (60, LiveStatus::Live),
+        (61, LiveStatus::Stale),
+    ] {
+        assert_eq!(check.check(&status_entry(0), NOW + age), status);
+        assert_eq!(delta.valid_at(NOW + age, 60), status == LiveStatus::Live);
+    }
+    assert!(!delta.valid_at(NOW, 0));
+}
+
+#[test]
+fn base58btc_encoded_list_preserves_leading_zero_bytes() {
+    use sparq_trust::status_list::{decode_encoded_list, StatusBitstring};
+    assert_eq!(
+        decode_encoded_list("z12", &IdentityGzipDecoder, NOW),
+        Some(StatusBitstring::from_bits(vec![0, 1], NOW))
+    );
+}

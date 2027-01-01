@@ -260,7 +260,10 @@ fn a_message_may_come_in_any_pieces() {
 #[test]
 fn a_client_that_breaks_the_protocol_is_told_and_disconnected() {
     const PROTOCOL: u16 = 1002;
-    let addr = serve_ws(Default::default());
+    let addr = serve_ws(ServerConfig {
+        handshake_timeout: 2 * PATIENCE, // not for having said nothing else
+        ..Default::default()
+    });
     let with = |byte: usize, or: u8| {
         let mut f = frame(BINARY, true, &hello());
         f[byte] |= or;

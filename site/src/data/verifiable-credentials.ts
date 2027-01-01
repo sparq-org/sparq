@@ -1,16 +1,8 @@
 // [OPUS-4.8] sq-3p0z (#822) — fixture data for the Verifiable-Credentials import-and-query
 // surface (research/gui-design.md §2b "Verifiable-Credentials workspace").
 //
-// A W3C Verifiable Credential is an RDF document (a JSON-LD doc that maps to RDF, or already
-// Turtle / N-Quads), so "load it into a graph and query it" is JUST the existing in-tab WASM
-// ingest path — `live` today. These samples seed the surface so a reader sees it working
-// before importing their own; the import surface (drag-drop / paste / URL) loads ANY VC.
-//
-// HONESTY. These credentials are *imported and queried* — NOT cryptographically verified.
-// Recognising / querying a VC's claims is distinct from verifying its proof or producing a
-// zero-knowledge proof about it; that is the separate research-grade ZK estate (sparq-zk),
-// which is internally re-audited and NOT externally audited (sq-qhy4). The surface copy says
-// so, and the privacy-claims gate enforces it.
+// The demo imports RDF and JSON-LD and queries the claims in the browser.
+// It does not verify credentials or decode JWT envelopes.
 
 /** The engine format string each sample / import parses as (the wasm `load`/`loadDataset`). */
 export type VcFormat = "jsonld" | "turtle" | "nquads" | "trig" | "ntriples";
@@ -28,12 +20,7 @@ export interface SampleCredential {
   format: VcFormat;
 }
 
-// A W3C VC JSON-LD university-degree credential. JSON-LD maps to RDF via the engine's
-// JSON-LD loader (the lean wasm bundle ships the `jsonld` feature), so this is queryable as triples
-// with no pre-processing. IMPORTANT: the lean in-tab bundle has NO remote-context loader, so
-// the `@context` is fully INLINE here (a credential that references the W3C VC context only by
-// URL would need that context inlined or be supplied as Turtle/N-Quads — see the page caveat).
-// The inline terms expand to the standard cred:/schema: IRIs the example queries match on.
+// This example uses an inline context because the demo does not fetch remote contexts.
 const DEGREE_JSONLD = `{
   "@context": {
     "id": "@id",
@@ -81,7 +68,7 @@ export const SAMPLE_CREDENTIALS: SampleCredential[] = [
   {
     id: "degree",
     label: "University degree (JSON-LD VC)",
-    blurb: "A W3C VC 2.0 university-degree credential, as the holder receives it (JSON-LD).",
+    blurb: "Sample university-degree claims in JSON-LD with an inline context.",
     source: DEGREE_JSONLD,
     format: "jsonld",
   },
@@ -106,8 +93,8 @@ export interface SampleQuery {
 export const SAMPLE_QUERIES: SampleQuery[] = [
   {
     id: "list",
-    label: "List every imported credential",
-    blurb: "Every subject typed as a VerifiableCredential, with its issuer.",
+    label: "List credentials with issuers",
+    blurb: "Credentials in the default graph with a VerifiableCredential type and an issuer.",
     sparql: `PREFIX cred: <https://www.w3.org/2018/credentials#>
 SELECT ?credential ?issuer WHERE {
   ?credential a cred:VerifiableCredential ;
@@ -120,7 +107,10 @@ SELECT ?credential ?issuer WHERE {
     blurb: "The subject's name, degree and alma mater from the JSON-LD credential.",
     sparql: `PREFIX sch: <https://schema.org/>
 PREFIX ex:  <https://example.org/vc#>
+PREFIX cred: <https://www.w3.org/2018/credentials#>
 SELECT ?name ?degree ?alumniOf WHERE {
+  ?credential a ex:UniversityDegreeCredential ;
+              cred:credentialSubject ?subject .
   ?subject sch:name ?name ;
            ex:degree ?degree ;
            sch:alumniOf ?alumniOf .
@@ -128,23 +118,23 @@ SELECT ?name ?degree ?alumniOf WHERE {
   },
   {
     id: "join",
-    label: "Same holder across two credentials (ASK)",
+    label: "Same subject across two credentials (ASK)",
     blurb: "Do the degree (JSON-LD) and the licence (Turtle) describe the same subject DID?",
     sparql: `PREFIX sch: <https://schema.org/>
+PREFIX cred: <https://www.w3.org/2018/credentials#>
+PREFIX ex: <https://example.org/vc#>
 ASK {
-  # the degree credential's subject DID
-  ?degreeSubject sch:name "Ada Lovelace" .
-  BIND("did:example:ebfeb1f712ebc6f1c276e12ec21" AS ?did)
-  FILTER(STR(?degreeSubject) = ?did)
-  # the licence credential's subject, identified by the same DID
+  ?degree a ex:UniversityDegreeCredential ;
+          cred:credentialSubject ?degreeSubject .
+  ?licence a ex:DrivingLicenceCredential ;
+           cred:credentialSubject ?licSubject .
   ?licSubject sch:identifier ?did .
+  FILTER(STR(?degreeSubject) = ?did)
 }`,
   },
 ];
 
-// A subset of the in-tab WASM engine's loadable RDF/JSON-LD formats, for the import format
-// dropdown. JSON-LD is first because it is the canonical VC serialisation. (Kept here, beside
-// the surface that consumes it, rather than re-deriving the REPL's full list.)
+// The import menu defaults to JSON-LD.
 export const VC_FORMAT_OPTIONS: { value: VcFormat; label: string; exts: string[] }[] = [
   { value: "jsonld", label: "JSON-LD VC (.jsonld / .json)", exts: ["jsonld", "json-ld", "json"] },
   { value: "turtle", label: "Turtle (.ttl)", exts: ["ttl", "turtle"] },

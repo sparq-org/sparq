@@ -19,7 +19,7 @@
 //! totalisation), the plain digit-string `"11"` against integers `10`/`2`-adjacent
 //! values (pins the kind-first rank that replaced the intransitive lexical fallback),
 //! inline and stored integer ids, RDF 1.2 triple terms (pins the component-wise recursion),
-//! plus blanks / IRIs / language-tagged / boolean / date / gYear / unknown-datatype
+//! plus blanks / IRIs / language-tagged / boolean / date / gYear / time / duration / unknown-datatype
 //! literals for the class and kind ranks and the string fallback.  Mis-wire any arm and
 //! the two sequences diverge.  The `exact_cmp` collapse-recheck for distinct integers
 //! beyond 2^53 is pinned by the `exact_recheck_orders_big_integers_beyond_2_53` unit
@@ -85,6 +85,16 @@ ex:bob ex:t4 "2024-03-15T13:00:00"^^xsd:dateTime .
 ex:bob ex:d "2024-03-14"^^xsd:date .
 ex:bob ex:y "2020"^^xsd:gYear .
 ex:bob ex:y2 "2021"^^xsd:gYear .
+ex:bob ex:y3 "-0002"^^xsd:gYear .
+ex:bob ex:y4 "-0001"^^xsd:gYear .
+ex:bob ex:l1 "PT40M"^^xsd:duration .
+ex:bob ex:l2 "PT1H"^^xsd:duration .
+ex:bob ex:l3 "P1M"^^xsd:yearMonthDuration .
+ex:bob ex:l4 "P30D"^^xsd:dayTimeDuration .
+ex:bob ex:l5 "P1"^^xsd:duration .
+ex:bob ex:c1 "14:00:00+01:00"^^xsd:time .
+ex:bob ex:c2 "13:30:00Z"^^xsd:time .
+ex:bob ex:hex "0F"^^xsd:hexBinary .
 ex:bob ex:odd "weird"^^ex:custom .
 # Invalid numeric value spaces retain RDF identity and comparator parity.
 ex:bob ex:invalidByte "1200"^^xsd:byte .

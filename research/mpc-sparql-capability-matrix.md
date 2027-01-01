@@ -539,7 +539,9 @@ cardinality instead of the catastrophic full-obliviousness `|L|·|R|`. Bead **sq
 For the aggregate query the result is a fixed-size boolean so L1 is already closed there; the
 moment a query returns a *set*, L1 is live. **Residual-leak honesty:** DP result-size leaks
 the query exists + an (ε,δ)-noised size, and the budget *composes* over repeated queries (must
-track an ε budget) — NOT information-theoretic.
+track an ε budget) — NOT information-theoretic. The noise is for the compute parties: the
+authorised recipient drops the dummies and still learns the true count, as it must for an exact
+result.
 
 ---
 
@@ -642,7 +644,8 @@ wiring is the remaining engineering — was "ASPIRATIONAL, all behind sq-dvuc"):
 - Many-to-many row output of the sort-merge join, and wiring OPTIONAL/MINUS to it — KNOWN
   (ORQ), bead `sq-ujz8`. The unique-key (inner and outer), semi, anti and COUNT/SUM forms are
   built (`sort_merge_join.rs`).
-- DP result-size protection — KNOWN (ShrinkWrap), bead `sq-shk5`.
+- **[RECONCILED 2026-12-30]** DP result-size protection in other operators than the hidden join.
+  The mechanism and its ε budget are **BUILT** (`dp.rs`, bead `sq-shk5`).
 
 **RESEARCH-NOVEL / OPEN (budget as risk, never "seconds"):**
 - In-circuit *unlinkable* attested-source membership over **secret-shared** data — the

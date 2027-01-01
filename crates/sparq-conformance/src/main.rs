@@ -5,8 +5,7 @@
 //! engine; syntax tests exercise the spargebra parser dependency (and thereby
 //! what sparq accepts).
 //!
-//! Informational by default (always exits 0); `--strict` exits 1 on any FAIL
-//! so the pass rate can be ratcheted in CI later.
+//! A failed test exits with status 1 in strict mode. Incomplete runs exit with status 2.
 #![forbid(unsafe_code)] // sq-emay: crate has zero `unsafe`
 
 use sparq_conformance::manifest::{self, EntryKind, TestEntry};
@@ -139,9 +138,8 @@ const DOCUMENTED_DIVERGENCES: &[(&str, &str, &str)] = &[
     (
         "sparql11/cast",
         "xsd:decimal cast",
-        "the expected file rewrites the DATA terms `\"0E1\"^^xsd:double` / \
-         `\"1E0\"^^xsd:double` (cast/data.ttl :n07/:n08) as `\"0.0\"` / `\"1.0\"` in the \
-         data-bound variable ?v — but graph pattern matching binds ?v to the data's RDF \
+        "the expected file rewrites \"0E1\" and \"1E0\" as \"0.0\" and \"1.0\" in ?v for both \
+         xsd:double (:n07/:n08) and xsd:float (:n09/:n10) in cast/data.ttl — but graph pattern matching binds ?v to the data's RDF \
          term, whose lexical form is part of the term (RDF Concepts) and must round-trip \
          verbatim. The xsd:decimal cast RESULTS themselves match; only the echoed data \
          terms differ",
@@ -225,6 +223,8 @@ fn main() {
     let mut groups: ReportGroups = Vec::new();
     let mut other_entries = 0usize;
     let mut total_run = 0usize;
+    let mut incomplete = false;
+    let mut seen = std::collections::HashSet::new();
 
     for (group_label, section_specs) in GROUPS {
         let mut sections: SectionGroups = Vec::new();
@@ -233,6 +233,7 @@ fn main() {
             for top in *tops {
                 let manifest_path = suites_root.join(top);
                 if let Err(e) = manifest::collect(&manifest_path, &suites_root, &mut entries) {
+                    incomplete = true;
                     eprintln!("failed to load {}: {e}", manifest_path.display());
                 }
             }
@@ -246,33 +247,34 @@ fn main() {
                         continue;
                     }
                 }
-                let status = match (&entry.kind, scope) {
-                    // Protocol/CSV-format/… tests are out of scope; count them
-                    // once (every Other-typed entry occurs in exactly one
-                    // Eval-scoped section).
-                    (EntryKind::Other(_), Scope::Eval) => {
+                let applies = match entry.kind {
+                    EntryKind::QueryEval | EntryKind::UpdateEval => *scope == Scope::Eval,
+                    EntryKind::PositiveSyntax { .. } | EntryKind::NegativeSyntax { .. } => {
+                        *scope == Scope::Syntax
+                    }
+                    EntryKind::Other(_) => true,
+                };
+                if !applies || !seen.insert(entry.id.clone()) {
+                    continue;
+                }
+                let status = match &entry.kind {
+                    EntryKind::Other(_) => {
                         other_entries += 1;
                         continue;
                     }
-                    (EntryKind::Other(_), Scope::Syntax) => continue,
-                    // Out-of-scope for this section: run by its sibling section
-                    // walking the same manifests with the other scope.
-                    (EntryKind::QueryEval | EntryKind::UpdateEval, Scope::Syntax) => continue,
-                    (
-                        EntryKind::PositiveSyntax { .. } | EntryKind::NegativeSyntax { .. },
-                        Scope::Eval,
-                    ) => continue,
                     _ if entry.withdrawn => Status::Skip("withdrawn test".into()),
-                    (EntryKind::QueryEval, Scope::Eval) => run::run_query_test(entry),
-                    (EntryKind::UpdateEval, Scope::Eval) => run::run_update_test(entry),
-                    (EntryKind::PositiveSyntax { update }, Scope::Syntax) => {
+                    EntryKind::QueryEval => run::run_query_test(entry),
+                    EntryKind::UpdateEval => run::run_update_test(entry),
+                    EntryKind::PositiveSyntax { update } => {
                         run::run_syntax_test(entry, true, *update)
                     }
-                    (EntryKind::NegativeSyntax { update }, Scope::Syntax) => {
+                    EntryKind::NegativeSyntax { update } => {
                         run::run_syntax_test(entry, false, *update)
                     }
                 };
-                total_run += 1;
+                if !matches!(status, Status::Skip(_)) {
+                    total_run += 1;
+                }
                 if let Some(f) = earl.as_mut() {
                     let verdict = match &status {
                         Status::Pass => Some("passed"),
@@ -287,10 +289,13 @@ fn main() {
                     }
                 }
                 let divergence = match &status {
-                    Status::Fail(reason) => min_fixture_divergence::classify(entry, reason).or_else(|| DOCUMENTED_DIVERGENCES
-                        .iter()
-                        .find(|(suite, name, _)| *suite == entry.suite && *name == entry.name)
-                        .map(|(_, _, rationale)| *rationale)),
+                    Status::Fail(reason) if reason.starts_with("documented lexical mismatch:") => {
+                        DOCUMENTED_DIVERGENCES
+                            .iter()
+                            .find(|(suite, name, _)| *suite == entry.suite && *name == entry.name)
+                            .map(|(_, _, rationale)| *rationale)
+                    }
+                    Status::Fail(reason) => min_fixture_divergence::classify(entry, reason),
                     _ => None,
                 };
                 let stats = suites.entry(entry.suite.clone()).or_default();
@@ -332,6 +337,7 @@ fn main() {
     print!("{report}");
     if let Err(e) = std::fs::write(&report_path, &report) {
         eprintln!("could not write {}: {e}", report_path.display());
+        std::process::exit(1);
     } else {
         eprintln!("\nreport written to {}", report_path.display());
     }
@@ -342,6 +348,10 @@ fn main() {
         .flat_map(|(_, s)| s.values())
         .map(|s| s.fail)
         .sum();
+    if incomplete || total_run == 0 {
+        eprintln!("incomplete conformance run");
+        std::process::exit(2);
+    }
     if strict && total_fail > 0 {
         std::process::exit(1);
     }
@@ -387,7 +397,7 @@ fn render_report(
     );
     let _ = writeln!(
         md,
-        "Pass rate is `pass / (pass + fail)` — skipped tests (unsupported features, \
+        "Pass rate is `(pass + divergence) / (pass + divergence + fail)` — skipped tests (unsupported features, \
          clearly reported below) are excluded from the rate but counted in coverage.\n"
     );
 

@@ -4,24 +4,28 @@
 # Produces, into $OUT_DIR (default: ./sbom):
 #   - sparq-cli-<version>.sbom.cdx.json     CycloneDX SBOM for the released sparq-cli binary
 #   - sparq-server-<version>.sbom.cdx.json  CycloneDX SBOM for the released sparq-server binary
+#   - sparq-lws-core-<version>.sbom.cdx.json
+#                                           CycloneDX SBOM for the released Solid server binary,
+#                                           in the archives and the native npm packages
 #   - sparq-gui-<version>.sbom.cdx.json     CycloneDX SBOM for the Tauri desktop GUI shell
 #                                           (gui/src-tauri; sq-8n1c — the released desktop bundles)
 #   - sparq-<version>.vex.cdx.json          the checked-in VEX (supply-chain/vex.cdx.json) with
 #                                           the released version + a generated timestamp stamped in
 #
-# All three are attached to the GitHub Release by .github/workflows/release.yml (and SLSA-
+# All of them are attached to the GitHub Release by .github/workflows/release.yml (and SLSA-
 # attested there). Each SBOM enumerates that binary's full dependency tree (NTIA minimum
 # elements: supplier, component name, version, unique purl, dependency relationships, author,
 # timestamp). The VEX states the exploitability of every advisory cargo-deny is configured to
 # ignore (kept 1:1 in sync with deny.toml [advisories].ignore).
 #
 # cargo-cyclonedx (`--all`) processes every workspace member and writes <crate>.cdx.json
-# next to each member's Cargo.toml; we collect the two released-binary crates and discard the
+# next to each member's Cargo.toml; we collect the released-binary crates and discard the
 # rest. `--all` is required here: the root is a virtual workspace (no [package]), so a bare
 # `cargo cyclonedx` has no package to resolve. We use the **default** feature set (no
 # --all-features) so each SBOM matches the actually-shipped binary — the release builds
 # (release.yml / Dockerfile) build `-p sparq-cli`/`-p sparq-server` without --all-features,
-# and the CI SBOM job (supply-chain.yml) likewise uses `cargo cyclonedx --all`.
+# and the CI SBOM job (supply-chain.yml) likewise uses `cargo cyclonedx --all`. The Solid
+# server is built with one more feature, so it has a run of its own with that feature.
 #
 # Requires: cargo, cargo-cyclonedx, jq, python3. Usage:
 #   VERSION=v1.2.3 scripts/gen-sbom-vex.sh            # explicit version
@@ -68,7 +72,10 @@ retry_cargo_cyclonedx --all --format json --spec-version 1.5
 # rewriting the dependency graph (component bom-ref + every ref/dependsOn edge) in lock-step
 # so internal references stay consistent. The transform is deterministic and idempotent.
 NORMALIZE_JQ="$REPO_ROOT/scripts/sbom-normalize.jq"
-for crate in sparq-cli sparq-server; do
+# The same features as in build-matrix.yml; scripts/tests/test_sbom_supplier.py compares them.
+retry_cargo_cyclonedx --manifest-path crates/sparq-lws-core/Cargo.toml --features authn-saml \
+  --format json --spec-version 1.5
+for crate in sparq-cli sparq-server sparq-lws-core; do
   src="crates/${crate}/${crate}.cdx.json"
   dst="$OUT_DIR/${crate}-${VERSION}.sbom.cdx.json"
   jq -f "$NORMALIZE_JQ" "$src" > "$dst"

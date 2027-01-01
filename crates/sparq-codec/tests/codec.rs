@@ -1,5 +1,5 @@
-use sparq_codec::{open, split_extension, Codec, Reader, Writer};
-use std::io::{Cursor, ErrorKind, Read, Write};
+use sparq_codec::{from_open_file, open, split_extension, Codec, Reader, Writer};
+use std::io::{Cursor, ErrorKind, Read, Seek, SeekFrom, Write};
 
 const TEXT: &[u8] = b"<http://ex/s> <http://ex/p> <http://ex/o> .\n";
 const CODECS: [Codec; 3] = [Codec::Gzip, Codec::Bzip2, Codec::Zstd];
@@ -206,6 +206,26 @@ fn only_open_accepts_zstd_windows_above_the_default_limit() {
 }
 
 #[test]
+fn an_open_file_is_read_from_its_position() {
+    let mut encoder = zstd::stream::write::Encoder::new(Vec::new(), 3).unwrap();
+    encoder.window_log(28).unwrap();
+    encoder.write_all(TEXT).unwrap();
+    let packed = encoder.finish().unwrap();
+    let path = std::env::temp_dir().join(format!("sparq-codec-open-{}", std::process::id()));
+    for (content, codec) in [(TEXT, None), (&packed, Some(Codec::Zstd))] {
+        std::fs::write(&path, [b"prefix", content].concat()).unwrap();
+        let mut file = std::fs::File::open(&path).unwrap();
+        file.seek(SeekFrom::Start(6)).unwrap();
+        let mut reader = from_open_file(file).unwrap();
+        assert_eq!(reader.codec(), codec);
+        let mut text = Vec::new();
+        reader.read_to_end(&mut text).unwrap();
+        assert_eq!(text, TEXT);
+    }
+    std::fs::remove_file(&path).unwrap();
+}
+
+#[test]
 fn a_missing_file_reports_not_found() {
     let e = open("/nonexistent/a.nt.gz").err().unwrap();
     assert_eq!(e.kind(), ErrorKind::NotFound);
@@ -224,5 +244,55 @@ fn names_split_into_stem_and_codec() {
     ] {
         assert_eq!(split_extension(path), (stem, codec), "{path}");
         assert_eq!(Codec::from_path(path), codec, "{path}");
+    }
+}
+
+#[test]
+fn misnamed_text_can_start_like_bzip2() {
+    for text in ["BZhour,value\n1,2\n", "BZh91AY,b", "BZh9abcdef"] {
+        assert_eq!(
+            via_file("t.csv.bz2", text.as_bytes()).unwrap(),
+            (None, text.as_bytes().to_vec())
+        );
+    }
+}
+
+#[test]
+fn plain_text_as_long_as_the_magic_number_overrides_the_name() {
+    for (name, text) in [("a.gz", "hi"), ("a.bz2", "abc"), ("a.zst", "text")] {
+        assert_eq!(
+            via_file(name, text.as_bytes()).unwrap(),
+            (None, text.as_bytes().to_vec()),
+            "{name}"
+        );
+    }
+}
+
+#[test]
+fn an_empty_bzip2_stream_still_needs_its_end_marker() {
+    let packed = compress(Codec::Bzip2, b"");
+    for len in 4..packed.len() {
+        assert!(via_file("a.bz2", &packed[..len]).is_err(), "cut to {len}");
+    }
+}
+
+#[test]
+fn flush_reports_the_underlying_error() {
+    struct Sink;
+
+    impl Write for Sink {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Err(ErrorKind::BrokenPipe.into())
+        }
+    }
+
+    for codec in CODECS.map(Some).into_iter().chain([None]) {
+        let mut writer = Writer::new(Sink, codec).unwrap();
+        writer.write_all(TEXT).unwrap();
+        assert_eq!(writer.flush().unwrap_err().kind(), ErrorKind::BrokenPipe);
     }
 }
