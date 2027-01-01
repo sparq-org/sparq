@@ -284,6 +284,35 @@ async fn reconcile_streams_beyond_snapshot_limit() {
     assert_eq!(blob.list().await.unwrap().len(), 0);
 }
 
+/// Beside a blob, on an empty store: a key list is created once, read whole, and listed alone.
+async fn key_lists(blob: &ObjectBlobAdapter) {
+    use sparq_lws_blob_object::Error;
+    let key = format!("b1-{}", "7".repeat(32));
+    blob.put(&key, Bytes::from_static(b"body")).await.unwrap();
+    let lists = &blob.0;
+    let list = Bytes::from("b1-key\n".repeat(50_000));
+    for id in ["1767045600000000001", "1767045600000000002"] {
+        lists.put_key_list(id, list.clone()).await.unwrap();
+        lists.put_key_list(id, list.clone()).await.unwrap();
+        let other = lists.put_key_list(id, Bytes::from_static(b"other")).await;
+        assert_eq!(other, Err(Error::AlreadyExists));
+        assert_eq!(lists.key_list(id).await.unwrap(), list);
+        assert_eq!(lists.key_list_ids().await.unwrap(), [id]);
+        assert_eq!(blob.list().await.unwrap().len(), 1);
+        lists.delete_key_list(id).await.unwrap();
+        lists.delete_key_list(id).await.unwrap();
+        assert_eq!(lists.key_list(id).await, Err(Error::NotFound));
+    }
+    assert!(lists.key_list_ids().await.unwrap().is_empty());
+    blob.delete(&key).await.unwrap();
+}
+
+#[tokio::test]
+async fn key_lists_on_the_local_filesystem() {
+    let dir = tempfile::tempdir().unwrap();
+    key_lists(&local(&dir)).await;
+}
+
 fn minio() -> ObjectBlobAdapter {
     let url = std::env::var("LWS_BLOB_TEST_URL")
         .expect("set LWS_BLOB_TEST_URL to a dedicated s3://bucket/unique-prefix");
@@ -311,6 +340,7 @@ fn minio() -> ObjectBlobAdapter {
 #[ignore = "requires a dedicated MinIO bucket and the dependency's aws feature"]
 async fn minio_contract_router_and_orphan_sweep() {
     let blob = minio();
+    key_lists(&blob).await;
     blob_contract::run(&blob).await;
     http_round_trip(blob.clone()).await;
     // The HTTP fixture leaves its root ACL. Remove it before the isolated sweep fixture.

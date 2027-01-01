@@ -130,6 +130,49 @@ fn open_work_does_not_grow_with_the_number_of_named_graphs() {
     );
 }
 
+/// A store lists every named graph it holds, so one that nothing reads has to stay small.
+#[test]
+fn a_closed_named_graph_takes_little_memory() {
+    let listed = std::mem::size_of::<(Term, NamedGraph)>();
+    let pending = std::mem::size_of::<named_slot::PendingSlot>();
+    assert!(
+        (listed + pending) * 4 < std::mem::size_of::<Graph>(),
+        "{listed} bytes in the list and {pending} beside it"
+    );
+
+    let tmp = tempdir();
+    drop(create(&tmp.0, 8));
+    let mut graph = Graph::open(&tmp.0).unwrap();
+    let dirs: Vec<_> = graph
+        .named()
+        .iter()
+        .map(|(_, sub)| &sub.pending().unwrap().named_dir)
+        .collect();
+    assert!(
+        dirs.iter().all(|dir| std::sync::Arc::ptr_eq(dir, dirs[0])),
+        "the closed graphs of a store share the path of their directory"
+    );
+    let named_dir = tmp.0.join("named");
+    assert_eq!(graph.named()[3].1.slot_in(&named_dir), Some(3));
+    assert_eq!(graph.named()[3].1.slot_in(&tmp.0), None, "another store");
+    graph.detach("a reason to freeze");
+    let whys: Vec<_> = graph
+        .named()
+        .iter()
+        .map(|(_, sub)| sub.pending().unwrap().frozen.as_ref().unwrap())
+        .collect();
+    assert!(whys.iter().all(|why| std::sync::Arc::ptr_eq(why, whys[0])));
+}
+
+/// Wrapping loaded graphs must not keep the allocation that held them unwrapped.
+#[test]
+fn a_loaded_dataset_keeps_no_room_for_the_graphs_it_moved() {
+    let graphs: Vec<_> = (0..64).map(|i| (graph_name(i), Graph::new())).collect();
+    let named = wrap_named(graphs);
+    assert_eq!(named.len(), 64);
+    assert!(named.capacity() < 128, "room for {} graphs", named.capacity());
+}
+
 #[test]
 fn a_reopen_after_a_crash_serves_every_lazily_opened_graph() {
     for persist in [1_u64, 7, 42] {

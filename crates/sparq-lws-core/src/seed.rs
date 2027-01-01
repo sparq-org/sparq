@@ -38,6 +38,11 @@ use crate::identity::{reserved_doc_iri, IdentityConfig};
 use crate::ldp::content::{serialize_triples, RdfFormat};
 use crate::store::Store;
 
+#[cfg(all(feature = "acp", not(target_arch = "wasm32")))]
+mod acr;
+#[cfg(all(feature = "acp", not(target_arch = "wasm32")))]
+pub use acr::seed_conformance_acrs;
+
 /// The conformance test users. Each maps to a Keycloak service-account client whose token carries
 /// the matching `webid` claim (`https://<base>/{u}/profile/card#me` in the default posture, or
 /// `https://<identity-host>/{u}#me` in identity mode — see [`seed_conformance_with_identity`]).
@@ -94,10 +99,7 @@ pub async fn seed_conformance_with_identity<S: Store>(
         let test = format!("{base}/{user}/test/");
         let card = format!("{base}/{user}/profile/card");
         // The OWNER WebID every ACL names: the id-host WebID in identity mode, else the in-pod card.
-        let webid = match identity {
-            Some(config) => config.webid(user),
-            None => format!("{card}#me"),
-        };
+        let webid = conformance_webid(&card, user, identity);
 
         // Container tree: /{u}/ ⊂ / ; /{u}/profile/ ⊂ /{u}/ ; /{u}/test/ ⊂ /{u}/.
         ensure_container(store, &pod, Some(&root)).await?;
@@ -168,6 +170,14 @@ pub async fn seed_conformance_with_identity<S: Store>(
     }
 
     Ok(())
+}
+
+/// The WebID of a conformance user: the id-host one in identity mode, else the in-pod card's.
+fn conformance_webid(card: &str, user: &str, identity: Option<&IdentityConfig>) -> String {
+    match identity {
+        Some(config) => config.webid(user),
+        None => format!("{card}#me"),
+    }
 }
 
 /// Create a container's metadata record (so it `exists`) and wire it into `parent`'s containment.
@@ -1125,10 +1135,7 @@ mod tests {
             Decision::Unauthenticated
         );
         // Belt-and-braces: the serialized playground ACL carries NO acl:Control grant at all.
-        let acl = s
-            .read(&format!("{}.acl", fx.playground))
-            .await
-            .unwrap();
+        let acl = s.read(&format!("{}.acl", fx.playground)).await.unwrap();
         let acl_body = String::from_utf8(acl.body.to_vec()).unwrap();
         assert!(
             !acl_body.contains("acl#Control"),

@@ -14,8 +14,8 @@
 //!
 //! - **[`ExactBackend`]** (default, no third-party dep) — wraps `nearest_exact`. `fetch` ≥ the
 //!   store size yields the *complete* ranking, so it is **answer-exact**; recall is `1.0`.
-//! - **[`ApproxBackend`]** (`approx-ann`, wraps the on-disk `DiskAnnIndex` Vamana graph; the
-//!   in-RAM HNSW [`VectorIndex`](crate::VectorIndex) is an equally valid impl) — returns a
+//! - **`ApproxBackend`** (`approx-ann`, wraps the on-disk `DiskAnnIndex` Vamana graph; the
+//!   in-RAM HNSW `VectorIndex` is an equally valid impl) — returns a
 //!   *bounded, approximate* candidate list. Recall is **`< 1.0`** by construction: an approximate
 //!   index can miss true neighbours. We never claim exactness for it; the recall floor is a
 //!   *measured* test assertion (see `tests/overfetch.rs`), not a guarantee.
@@ -38,7 +38,7 @@
 //! # Honesty about recall (the load-bearing caveat)
 //!
 //! Iterative over-fetch fixes **under-fill** (returning fewer than `k` when `k` exist); it does
-//! **not** make an approximate backend exact. Even a full-store fetch from [`ApproxBackend`] is the
+//! **not** make an approximate backend exact. Even a full-store fetch from `ApproxBackend` is the
 //! *approximate* ranking, so a true top-`k` admitted neighbour the index never visits is still
 //! missed: **recall stays `< 1.0`**. Only [`ExactBackend`] is answer-exact. The A1-paper recall
 //! evidence is for the exact / transitive answer-safe path (sq-7hx6); it does **not** transfer to
@@ -149,7 +149,7 @@ impl AnnBackend for ApproxBackend<'_> {
 ///
 /// With [`ExactBackend`] a full-store fetch is the *complete* ranking, so the result equals
 /// [`nearest_exact_filtered`](crate::filter::nearest_exact_filtered) — **exact**. With
-/// [`ApproxBackend`] the candidate list is approximate, so even a full fetch can miss a true
+/// `ApproxBackend` the candidate list is approximate, so even a full fetch can miss a true
 /// admitted neighbour the index never visits: **recall `< 1.0`** (measured floor in
 /// `tests/overfetch.rs`, not claimed as exactness). Over-fetch fixes *under-fill*, not the
 /// approximate index's inherent misses.

@@ -291,3 +291,91 @@ fn the_graph_of_this_repository_is_current_conforms_and_answers() {
         assert!(!rows(turtle, &q.render(None)).is_empty(), "`{}` finds nothing", q.name);
     }
 }
+
+#[test]
+fn freshness_lists_three_paths_then_counts_the_rest() {
+    let dir = Scratch::new("many");
+    assert!(tree::load(&dir.0, &dir.0).is_err());
+    for (extra, summary) in [
+        ("", "a, b, c changed"),
+        ("# file 0 d\n# file 0 e\n", "a, b, c and 2 more changed"),
+    ] {
+        let path = dir.write(
+            "tree.ttl",
+            &format!("# file 0 a\n# file 0 b\n# file 0 c\n{extra}"),
+        );
+        let message = tree::load(&dir.0, &path).unwrap().message().unwrap();
+        assert!(message.contains(summary), "{message}");
+    }
+}
+
+#[test]
+fn help_and_registry_describe_the_query_arguments() {
+    let dir = Scratch::new("help");
+    let out = pkg_query(&dir, &["--help"]);
+    assert!(out.status.success());
+    assert!(String::from_utf8_lossy(&out.stdout).contains("--extra-graph"));
+    let out = pkg_query(&dir, &["--list"]);
+    assert!(out.status.success());
+    let list = String::from_utf8(out.stdout).unwrap();
+    assert!(list.contains("task-blocks"));
+    assert!(list.contains("--arg <bd task id>; default: sq-8thu"));
+}
+
+#[test]
+fn table_truncates_only_long_values_from_the_extra_graph() {
+    let dir = Scratch::new("overlay");
+    let text = "é".repeat(110);
+    dir.write(
+        "overlay.ttl",
+        &format!(r#"<urn:a> <urn:label> "{text}", "{text}x" ."#),
+    );
+    let out = pkg_query(
+        &dir,
+        &[
+            "--no-tree",
+            "--extra-graph",
+            "overlay.ttl",
+            "--sparql",
+            "SELECT ?v WHERE { <urn:a> <urn:label> ?v } ORDER BY ?v",
+        ],
+    );
+    assert!(out.status.success());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("1 extra graph(s) loaded: overlay.ttl"));
+    assert!(String::from_utf8(out.stdout)
+        .unwrap()
+        .ends_with(&format!("{text}\n{text}…\n")));
+}
+
+#[cfg(feature = "close")]
+#[test]
+fn cli_closes_the_extra_graph() {
+    let dir = Scratch::new("close");
+    dir.write("overlay.ttl", "<urn:child> <http://www.w3.org/2000/01/rdf-schema#subClassOf> <urn:parent> . <urn:item> a <urn:child> .");
+    let out = pkg_query(
+        &dir,
+        &[
+            "--no-tree",
+            "--extra-graph",
+            "overlay.ttl",
+            "--close",
+            "rdfs",
+            "--sparql",
+            "SELECT ?s WHERE { ?s a <urn:parent> }",
+        ],
+    );
+    assert!(out.status.success());
+    assert!(String::from_utf8_lossy(&out.stdout).contains("urn:item"));
+}
+
+#[cfg(not(feature = "close"))]
+#[test]
+fn unavailable_closure_is_an_explicit_error() {
+    let dir = Scratch::new("no-close");
+    let out = pkg_query(
+        &dir,
+        &["--no-tree", "--close", "rdfs", "--query", "task-blocks"],
+    );
+    assert!(!out.status.success());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("--features close"));
+}

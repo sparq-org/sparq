@@ -674,6 +674,38 @@ mod tests {
     use crate::{plan_bgp, select_sources, Bgp, PlanOptions, Term, TriplePattern, Var};
 
     #[test]
+    fn every_partition_is_listed_once() {
+        let mut builder = SourceDescriptor::builder(SourceId::new("http://s/"));
+        for (predicate, triples) in [("http://ex/name", 5), ("http://ex/knows", 7)] {
+            builder = builder.predicate(PredPartition {
+                predicate: predicate.into(),
+                triples,
+                distinct_subjects: 3,
+                distinct_objects: 2,
+            });
+        }
+        for (class, entities) in [("http://ex/Person", 5), ("http://ex/Agent", 6)] {
+            builder = builder.class(ClassPartition {
+                class: class.into(),
+                entities,
+            });
+        }
+        let descriptor = builder.build();
+        let mut predicates: Vec<_> = descriptor
+            .predicates()
+            .map(|p| (p.predicate.as_str(), p.triples))
+            .collect();
+        predicates.sort_unstable();
+        assert_eq!(predicates, [("http://ex/knows", 7), ("http://ex/name", 5)]);
+        let mut classes: Vec<_> = descriptor
+            .classes()
+            .map(|c| (c.class.as_str(), c.entities))
+            .collect();
+        classes.sort_unstable();
+        assert_eq!(classes, [("http://ex/Agent", 6), ("http://ex/Person", 5)]);
+    }
+
+    #[test]
     fn char_sets_completeness_is_an_independent_builder_opt_in() {
         let default = SourceDescriptor::builder(SourceId::new("http://s/")).build();
         assert!(!default.char_sets_complete());

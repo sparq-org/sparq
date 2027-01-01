@@ -37,7 +37,9 @@ impl CannedQuery {
     pub fn render(&self, arg: Option<&str>) -> String {
         match self.param {
             Some((_, default)) => {
-                let arg = arg.unwrap_or(default).replace('\\', "\\\\").replace('"', "\\\"");
+                let arg = arg.unwrap_or(default).replace('\\', "\\\\").replace('"', "\\\"")
+                    .replace('\n', "\\n")
+                    .replace('\r', "\\r");
                 self.sparql.replace("{ARG}", &arg)
             }
             None => self.sparql.to_string(),

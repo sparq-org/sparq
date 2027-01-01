@@ -47,18 +47,21 @@ Choose ownership deliberately:
 - `Store::borrowed(&graph)` is read-only and tied to the graph's lifetime.
 - `Store::owned(graph)` and `Store::new()` own the graph and allow
   `insert`/`remove`. Nodes borrow the store, so stop using them before a write
-  and reacquire them afterwards.
+  and reacquire them afterwards. A subject must be an IRI or a blank node:
+  every writing surface of the crate refuses a literal (`LiteralSubject`) and a
+  triple term (`TripleSubject`) before anything is written.
 - Traversal addresses the default graph in M1. Reach named graphs through the
   opt-in `proposed-graph-scope` `GraphScope` (below) or the raw graph.
 
 Typed accessors are strict:
 
-- `as_str()` accepts `xsd:string` and `rdf:langString`.
+- `as_str()` accepts `xsd:string`, `rdf:langString` and `rdf:dirLangString`.
 - `as_i64()` accepts the XML Schema integer family, enforces every derived
   datatype's exact bounds (`byte` through `unsignedLong`), then checks that the
   value is representable as `i64`.
 - `as_bool()` accepts only `xsd:boolean`, including `true/false/1/0`.
-- `as_typed_literal()` returns lexical form, datatype, and language.
+- `as_typed_literal()` returns lexical form, datatype, language, and base
+  direction.
 
 All return `Result<_, AccessError>`; do not silently coerce a mismatched RDF
 datatype.
@@ -102,7 +105,7 @@ into an `AsyncNode` as it arrives: the first node is observable before the
 backend finishes producing, and there is deliberately no `collect`. Building a
 stream polls nothing; dropping one drops the backend stream, so the wrapper
 never polls or drains it again. `NodeStream::next` is cancellation-safe — the
-wrapper buffers nothing of its own.
+wrapper buffers nothing of its own — and keeps returning `None` after the end.
 
 Whether a dropped traversal also stops in-flight *remote* work is the backend's
 half of the contract: `AsyncStoreBackend` requires an implementation to start no
@@ -116,8 +119,8 @@ The crate depends on no async runtime and contains no executor: `TermStream` is
 `std::task` alone, so any executor can drive it and a backend built on the
 async ecosystem forwards to its own stream in one line. A `!Unpin` backend
 stream should be exposed as `Pin<Box<S>>`, which implements `TermStream`.
-`add`/`has`/`delete` validate the subject position synchronously (a literal
-subject is rejected before the backend is asked to do anything) and return the
+`add`/`has`/`delete` validate the subject position synchronously (a literal or
+a triple term is rejected before the backend is asked to do anything) and return the
 backend future, so the call site reads `store.add(s, p, o)?.await?`. `add` /
 `delete` resolve to whether that write changed the store; a backend must decide
 this atomically with the write, not from an earlier `has`.
@@ -253,7 +256,7 @@ without changing the store. <!-- sq-1rg2q.3 -->
 ```rust
 use oxrdf::{Literal, NamedNode, Term};
 use sparq_wrapper::proposed::cardinality::{live_mapped, required};
-use sparq_wrapper::Store;
+use sparq_wrapper::{Node, Store};
 
 let mut store = Store::new();
 let alice = NamedNode::new("http://example.org/alice")?;
@@ -275,7 +278,7 @@ assert_eq!(display_name, "Alice");
         &mut store,
         alice.clone(),
         tag,
-        |node| node.as_str().map(str::to_owned),
+        |node: Node<'_>| node.as_str().map(str::to_owned),
         |value: &String| Ok::<Term, std::convert::Infallible>(
             Literal::new_simple_literal(value).into(),
         ),
@@ -397,7 +400,8 @@ match factory.term(Term::Literal(Literal::new_simple_literal("Alice"))) {
 ```
 
 Every typed focus supports incoming traversal because every RDF term may be an
-object. Outgoing traversal is available only for `SubjectFocus` kinds, so code
+object. Outgoing traversal is available only for `SubjectFocus` kinds (IRIs,
+blank nodes and, for graphs that hold them as subjects, triple terms), so code
 such as `factory.literal(value).out(&predicate)` fails to compile. The
 predicate-wide `subjects()` / `objects()` helpers are available only on the IRI
 focus returned by `NodeFactory::iri`. Match an `AnyNode` variant to recover
