@@ -1,15 +1,14 @@
 {
  "pr": 8201,
- "sha": "784dd61114257e80327fa9e5abff7141456e9d88",
+ "sha": "6f198ad535498b07b7b47ec9c8159b8a09c9abc3",
  "title": "fix(server): report an update that commits while an event stream opens",
  "message": "",
  "thread": "cmsg_01SxfworQBfyevnJT75QXMSG4qjSbLPtj38wduQjo8Kw4q",
  "joined": "2026-12-31T01:43:18.562152+00:00",
- "hold_from": "2026-12-31T14:06:20.424447+00:00",
+ "hold_from": "2027-01-01T00:08:56.732749+00:00",
  "reruns": 0,
  "built_with": "",
  "fixes_main": "",
- "note": "head moved, get the new head reviewed and add it again",
- "side_check_ok": "",
- "state": "stuck"
+ "note": "",
+ "side_check_ok": ""
 }
