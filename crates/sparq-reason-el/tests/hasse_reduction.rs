@@ -440,3 +440,20 @@ fn materializes_every_equivalent_pair_once_in_id_order() {
     assert_eq!(&triples[before..], &[[a, eq, b], [a, eq, c], [b, eq, c]]);
     assert_eq!(classify_hasse_graph(&mut dict, &mut triples), (0, 0));
 }
+
+#[test]
+fn interleaved_equivalence_groups_emit_in_global_id_order() {
+    let mut dict = Dict::new();
+    let [a, b, c, d, e] =
+        ["A", "B", "C", "D", "E"].map(|name| dict.intern_iri(&format!("http://ex/{name}")));
+    let sc = dict.intern_iri("http://www.w3.org/2000/01/rdf-schema#subClassOf");
+    let eq = dict.intern_iri("http://www.w3.org/2002/07/owl#equivalentClass");
+    let mut triples = vec![[a, sc, c], [c, sc, e], [e, sc, a], [b, sc, d], [d, sc, b]];
+    let before = triples.len();
+    assert_eq!(classify_hasse_graph(&mut dict, &mut triples), (0, 4));
+    assert_eq!(
+        &triples[before..],
+        &[[a, eq, c], [a, eq, e], [b, eq, d], [c, eq, e]]
+    );
+    assert_eq!(classify_hasse_graph(&mut dict, &mut triples), (0, 0));
+}
