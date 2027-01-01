@@ -1,0 +1,14 @@
+{
+ "pr": 8494,
+ "sha": "ec2020fffd415d47744ab3793b8dade99c8a0075",
+ "title": "ci(release): open the version PR only when it can land, and hold merges briefly",
+ "message": "The version PR now opens only when a release is due and main is green. Other merges\nwait for it only when one of them overtook it, for at most 90 minutes a day.\n\nClaude-Session: https://claude.ai/code/session_01KLrUev7ok1QbZPZcCGpotc\n",
+ "thread": "",
+ "joined": "2027-01-01T22:44:19.381956+00:00",
+ "hold_from": "2027-01-01T22:44:19.381956+00:00",
+ "reruns": 0,
+ "built_with": "",
+ "fixes_main": "",
+ "note": "",
+ "side_check_ok": ""
+}
