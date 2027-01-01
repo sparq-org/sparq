@@ -24,11 +24,10 @@
 //!      `bitmap_z`, `sequence_y`, `sequence_z`, exactly as the decoder consumes them.
 //!
 //! The upstream `TriplesBitmap` is not used for step 4: building one also builds the
-//! wavelet matrix and the object index that only queries need. The bytes of steps 3 and 4
-//! are the ones that `Hdt::write` produces for the same graph — see
-//! `direct_encode_matches_upstream_builder` in `tests/write_roundtrip.rs` — apart from the
-//! order of the two properties in the control info of the triples, which upstream leaves to
-//! chance. Here it is fixed, so the same graph always gives the same file.
+//! wavelet matrix and the object index that only queries need. The Java fixtures in
+//! `tests/write_roundtrip.rs` cover two differences from the upstream Rust writer:
+//! empty dictionary sections have a final offset and the predicate bitmap reports
+//! its exact bit length. A fixed control property order keeps the output deterministic.
 //!
 //! ## Dictionary partitioning
 //!
@@ -139,40 +138,49 @@ const SUBJECT: u8 = 1;
 const PREDICATE: u8 = 2;
 const OBJECT: u8 = 4;
 
-/// A small number for each term of the graph, to index arrays with: the ids of the
-/// dictionary as they are, then the integers that have no entry there.
+/// Direct slots for dense dictionary IDs, followed by sorted IDs without direct slots.
+/// These are just scratch indices. HDT numbers still come from sorted section text.
 struct Slots {
-    terms: usize,
-    integers: Vec<Id>,
+    direct: usize,
+    indirect: Vec<Id>,
 }
 
 impl Slots {
-    fn new(graph: &Graph, triples: impl Iterator<Item = [Id; 3]>) -> Self {
-        let mut integers: Vec<Id> = triples.flatten().filter(|&id| is_inline(id)).collect();
-        integers.sort_unstable();
-        integers.dedup();
-        Self {
-            terms: graph.dict().len() + 1,
-            integers,
-        }
+    fn new(graph: &Graph, triples: impl ExactSizeIterator<Item = [Id; 3]>) -> Self {
+        // A clear or deletion can leave a large dictionary. At most three IDs per
+        // triple can be live, so above that bound compact all referenced IDs.
+        // An empty scan then needs no slots, even if the dictionary was retained.
+        let terms = graph.dict().len();
+        let direct = if terms > triples.len().saturating_mul(3) || triples.len() == 0 {
+            0
+        } else {
+            terms + 1
+        };
+        let mut indirect: Vec<Id> = triples
+            .flatten()
+            .filter(|&id| direct == 0 || is_inline(id))
+            .collect();
+        indirect.sort_unstable();
+        indirect.dedup();
+        Self { direct, indirect }
     }
 
     fn len(&self) -> usize {
-        self.terms + self.integers.len()
+        self.direct + self.indirect.len()
     }
 
     #[inline]
     fn of(&self, id: Id) -> usize {
-        if is_inline(id) {
-            self.terms + self.integers.partition_point(|&other| other < id)
+        if self.direct == 0 || is_inline(id) {
+            self.direct + self.indirect.partition_point(|&other| other < id)
         } else {
             id as usize
         }
     }
 
     fn id(&self, slot: usize) -> Id {
-        match slot.checked_sub(self.terms) {
-            Some(integer) => self.integers[integer],
+        match slot.checked_sub(self.direct) {
+            Some(index) => self.indirect[index],
             None => slot as Id,
         }
     }
@@ -461,5 +469,42 @@ impl Archive {
         self.triples.write(w)?;
         w.flush()?;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn retained_dictionary_does_not_size_sparse_output() {
+        fn graph(unused: usize) -> Graph {
+            let mut dict = Dict::new();
+            for i in 0..unused {
+                dict.intern_iri(&format!("urn:unused:{i}"));
+            }
+            let s = dict.intern_iri("urn:s");
+            let p = dict.intern_iri("urn:p");
+            let o = dict.intern_iri("urn:o");
+            Graph::from_parts(dict, vec![[s, p, o], [o, p, INLINE_BASE + 7], [s, s, o]])
+        }
+
+        fn bytes(graph: &Graph) -> Vec<u8> {
+            let mut out = Vec::new();
+            Archive::encode(graph).unwrap().write(&mut out).unwrap();
+            out
+        }
+
+        let mut sparse = graph(4096);
+        let mut dense = graph(0);
+        for expected in [4, 0] {
+            let scan = sparse.store().scan(&[None, None, None]);
+            let slots = Slots::new(&sparse, scan.rows.iter().copied());
+            assert_eq!(slots.len(), expected);
+            assert_eq!(bytes(&sparse), bytes(&dense));
+            drop(scan);
+            sparse.clear_default_durable().unwrap();
+            dense.clear_default_durable().unwrap();
+        }
     }
 }
