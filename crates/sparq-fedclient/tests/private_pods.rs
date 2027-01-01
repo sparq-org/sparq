@@ -1,13 +1,10 @@
 //! One query over two private Solid pods, each a real `sparq-lws-core` server in this process.
 //! Each pod has a document that the reader may read and one that only its owner may read.
-#![cfg(feature = "pattern_probe")]
+#![cfg(feature = "federate")]
 
-#[path = "../examples/federate/answer.rs"]
-mod answer;
-
-use answer::{answer, Member};
 use sparq_fedclient::{
-    parse_srj, EgressGuard, FederatedSource, SignedHttp, Storage, SubQuery, UNION_DEFAULT_GRAPH,
+    parse_srj, Answer, EgressGuard, FedError, FederatedSource, Federation, Member, PatternProbeConfig,
+    Relation, SignedHttp, Storage, SubQuery, UNION_DEFAULT_GRAPH,
 };
 use sparq_lws_core::lws::{self, tokens, LwsConfig, LWS_CONTEXT};
 use sparq_lws_core::store::{BodyCache, CompositeStore, InMemoryBlobStore, InMemorySparqClient};
@@ -112,9 +109,8 @@ fn client() -> SignedHttp {
 }
 
 /// The values of all solutions, sorted.
-fn values(srj: &str) -> Vec<String> {
-    let mut rows: Vec<_> = parse_srj(srj)
-        .unwrap()
+fn values(solutions: Relation) -> Vec<String> {
+    let mut rows: Vec<_> = solutions
         .rows
         .iter()
         .map(|row| {
@@ -148,7 +144,11 @@ fn a_query_over_two_private_pods_gives_what_the_reader_may_read() {
                 Member::discover(&url, Arc::new(http.endpoint(url.as_str())), &http).unwrap()
             })
             .into();
-        values(&answer(query, &members, &http).unwrap())
+        let federation = Federation::new(&members).probing(&http, PatternProbeConfig::default());
+        match federation.query(query).unwrap() {
+            Answer::Solutions(solutions) => values(solutions),
+            other => panic!("{other:?}"),
+        }
     };
 
     assert_eq!(ask(READER), ["<urn:lisbon> \"Rio\""]);
@@ -169,11 +169,14 @@ fn a_pod_takes_no_token_of_another_pod() {
     let shared = "<urn:s> <urn:p> <urn:o> .";
     let (alice, bob) = (Pod::start(shared, ""), Pod::start(shared, ""));
     let query = SubQuery::new("SELECT ?s { ?s ?p ?o }");
-    let ask = |http: &SignedHttp, pod: &Pod| http.endpoint(pod.endpoint()).execute(&query);
+    let ask = |http: &SignedHttp, pod: &Pod| {
+        let answer = http.endpoint(pod.endpoint()).execute(&query)?;
+        Ok::<_, FedError>(parse_srj(&answer).unwrap())
+    };
     let http = client().with_storage(alice.storage(READER));
-    assert_eq!(values(&ask(&http, &alice).unwrap()), ["<urn:s>"]);
+    assert_eq!(values(ask(&http, &alice).unwrap()), ["<urn:s>"]);
     // Without a token the answer holds what everybody may read: nothing, and no error.
-    assert_eq!(values(&ask(&http, &bob).unwrap()), [""; 0]);
+    assert_eq!(values(ask(&http, &bob).unwrap()), [""; 0]);
     let wrong = Storage::new(bob.base()).unwrap();
     let http = http.with_storage(wrong.bearer(&alice.token(READER)));
     let error = ask(&http, &bob).unwrap_err().to_string();

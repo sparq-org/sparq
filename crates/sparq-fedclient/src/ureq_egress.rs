@@ -16,6 +16,12 @@
 //! the fedclient resolver ([`EgressFilterResolver`]) and the client built around it
 //! ([`GuardedHttp`]). Native-only; only built when the `fedclient` feature pulls ureq in.
 
+use crate::FedError;
+use spargebra::algebra::GraphPattern;
+use spargebra::{Query, SparqlParser};
+
+type Response = ureq::http::Response<ureq::Body>;
+
 /// True iff any allowlist `entry` permits dialling `host` on `port`, using the engine's shared
 /// SERVICE-egress per-entry rule ([`sparq_engine::allowlist_entry_permits`]). The federation
 /// SSRF resolvers call this instead of a bare `allow.contains(host)`, so a PORT-SCOPED allowlist
@@ -135,7 +141,7 @@ impl GuardedHttp {
     /// for a discovery document. `fragment` names a TPF fragment request in the error text.
     pub(crate) fn read_body(
         &self,
-        response: Result<ureq::http::Response<ureq::Body>, ureq::Error>,
+        response: Result<Response, ureq::Error>,
         url: &str,
         fragment: bool,
     ) -> Result<String, String> {
@@ -146,6 +152,11 @@ impl GuardedHttp {
         };
         let body = if fragment { "fragment" } else { "response" };
         match response {
+            // Virtuoso marks what it found before a timeout so.
+            Ok(r) if r.status() == 206 || header(&r, "X-SQL-State") == Some("S1TAT") => {
+                let why = header(&r, "X-SQL-Message").unwrap_or("it ran out of time");
+                Err(format!("{who}: {server}{url} returned only a part of the answer: {why}"))
+            }
             Ok(mut r) => r
                 .body_mut()
                 .with_config()
@@ -157,6 +168,30 @@ impl GuardedHttp {
             }
             Err(e) => Err(format!("{who}: request to {url} failed: {e}")),
         }
+    }
+}
+
+fn header<'a>(response: &'a Response, name: &str) -> Option<&'a str> {
+    response.headers().get(name)?.to_str().ok()
+}
+
+/// An error if the endpoint says that it left out solutions of `query`. Virtuoso does so with
+/// `X-SPARQL-MaxRows` if it found as many as it returns at most.
+pub(crate) fn check_limit(
+    response: &Result<Response, ureq::Error>,
+    url: &str,
+    query: &str,
+) -> Result<(), FedError> {
+    let most = response.as_ref().ok().and_then(|r| header(r, "X-SPARQL-MaxRows"));
+    let Some(most) = most.and_then(|n| n.trim().parse::<usize>().ok()) else {
+        return Ok(());
+    };
+    match SparqlParser::new().parse_query(query) {
+        Ok(Query::Select {
+            pattern: GraphPattern::Slice { length: Some(length), .. },
+            ..
+        }) if length <= most => Ok(()),
+        _ => Err(FedError::Cut(format!("{url} returns at most {most} of them"))),
     }
 }
 

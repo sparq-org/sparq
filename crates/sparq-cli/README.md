@@ -79,6 +79,8 @@ cargo run --release -p sparq-cli --features ql -- query data.ttl turtle --reason
   `owl:Thing` subject needs another class or role atom in its branch. Unsupported queries,
   rewritings exceeding 100,000 distinct CQs, a missing feature and `reason … ql` exit 2.
   Each consistency query gets a separate limit. Exceeding it leaves that axiom unchecked.
+- **`federate --source <url> … <query | ->`** (opt-in `federate`, workspace builds) answers one query over
+  several SPARQL endpoints as if their data were one dataset. `--explain` lists the requests instead.
 - **`tabular <csv[.gz|.zst|.bz2]> …`** *(opt-in `tabular` feature; sq-lsp7k.8)* —
   **materializing tabular→RDF import**: stream CSV rows through a direct mapping (subject IRI
   template `{col}`/`{_row}` via `--template`, per-column predicates, `xsd` datatype inference,

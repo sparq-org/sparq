@@ -549,7 +549,7 @@ SPARQL engine and ~20 showcase surfaces, and the MVP workbench + server-connect 
 | MPC federation (additive sharing) | Multi-party threshold demo | **`live-sim`** — `mpc-demo.tsx`, `mpc-sim.ts` — a faithful JS illustration, **not** the native `sparq-mpc` protocol, no CSPRNG, **not** live MPC |
 | Access control (Solid WAC/ACP) FROM NAMED restriction | (user, app)-pair → different result sets | **`live`** (engine restriction) — `solid-pairs-demo.tsx`; ACP decision materialized at build time |
 | HTTP server: SPARQL Protocol, GSP, `/metrics`, WS+SSE subscriptions, VoID/Service Description | Connect-to-endpoint mode + live subscription stream + health panel | **`live` (against the user's own server)** — SHIPPED in the GUI/site as endpoint mode (`sq-2mke`, `connect-panel.tsx`), subscriptions (`sq-9ij6`, `subscriptions-view.tsx`), health (`sq-he72`). The static Pages demo of these stays a `walkthrough`; the app drives a real endpoint |
-| Federation client (TPF/brTPF/SPARQL, pushdown) | Source selection, estimated join tree and requests | **`live-new-wasm`** — Plan explorer uses `sparq-fedclient-wasm` to plan locally without executing |
+| Federation client (TPF/brTPF/SPARQL, pushdown) | Steps of a query with source selection, estimated join trees and requests | **`live-new-wasm`** — Plan explorer uses `sparq-fedclient-wasm` to plan locally without executing |
 | Usage-control policy (ODRL) conflict/containment | Rules, conflicts, two-way comparison and per-requester preview | **`live-new-wasm`** — `sparq-policy-wasm` checks the editors on both hosts. Desktop previews use `odrl_preview` |
 | PROV-O lineage of derived data | CONSTRUCT or DESCRIBE and its record | **`live-new-wasm`** — `sparq-prov-wasm`. Adding to the workspace is explicit |
 

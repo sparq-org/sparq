@@ -56,7 +56,7 @@ use crate::stream::{Solution, SolutionSink, SolutionStream};
 use sparq_fedplan::{StreamJoin, StreamJoinOptions, Tuple, Var as FpVar};
 use std::str::FromStr;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::mpsc::{sync_channel, Receiver};
+use std::sync::mpsc::sync_channel;
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 
@@ -179,7 +179,7 @@ impl From<FedError> for InterpError {
 /// `StreamJoin` feeder + the pushed-down bind-join operator are Phase 5. sq-j27p.
 ///
 /// **Blank nodes.** A blank node label means nothing outside its answer. Two patterns that meet
-/// in a blank node are therefore an error, [`FedError::Unsupported`], not a match by label. In
+/// in a blank node are therefore an error, [`FedError::BlankNode`], not a match by label. In
 /// the solutions, blank nodes of different answers have different labels.
 pub fn materialize_single_source(
     resolver: &SourceResolver<'_>,
@@ -277,7 +277,7 @@ where
     };
     for idx in leaf_source_indices(selection, pattern) {
         let mut leaf = fetch(idx, resolver.source(idx)?, tp)?;
-        separate_blanks(&mut leaf, &joined_at(resolver, selection, pattern, idx))?;
+        separate_blanks(&mut leaf, idx, &joined_at(resolver, selection, pattern, idx))?;
         for row in &leaf.rows {
             union.rows.push(rel_row_project(&leaf.vars, row, &vars));
         }
@@ -336,7 +336,7 @@ pub(crate) fn single_source_leaf(
 ) -> Result<Relation, InterpError> {
     single_source_guard(selection, pattern)?;
     let mut leaf = fetch_leaf_relation(source, resolver.pattern(pattern)?)?;
-    separate_blanks(&mut leaf, &joined_vars(resolver, pattern, |_| true))?;
+    separate_blanks(&mut leaf, 0, &joined_vars(resolver, pattern, |_| true))?;
     Ok(leaf)
 }
 
@@ -390,16 +390,19 @@ pub(crate) fn fetch_leaf_relation(
 /// Give the blank nodes of one answer names of their own: a label means nothing outside its
 /// answer (SPARQL 1.1 Query Results JSON Format, 3.2.2). A blank node of a variable in `joined`
 /// is an error, because nobody can tell which nodes of the other answers it is.
-pub(crate) fn separate_blanks(answer: &mut Relation, joined: &[String]) -> Result<(), FedError> {
+/// [`blank_origin`] reads the number of the answer and the index of its `source` back from a name.
+pub(crate) fn separate_blanks(
+    answer: &mut Relation,
+    source: usize,
+    joined: &[String],
+) -> Result<(), FedError> {
     static ANSWERS: AtomicUsize = AtomicUsize::new(0);
-    let scope = ANSWERS.fetch_add(1, Ordering::Relaxed);
+    let scope = format!("a{}s{source}", ANSWERS.fetch_add(1, Ordering::Relaxed));
     for row in &mut answer.rows {
         for (cell, var) in row.iter_mut().zip(&answer.vars) {
             if let Some(term) = cell {
-                if rename_blanks(term, scope) && joined.contains(var) {
-                    return Err(FedError::Unsupported(
-                        "two answers would have to be joined on a blank node".into(),
-                    ));
+                if rename_blanks(term, &scope) && joined.contains(var) {
+                    return Err(FedError::BlankNode);
                 }
             }
         }
@@ -407,11 +410,30 @@ pub(crate) fn separate_blanks(answer: &mut Relation, joined: &[String]) -> Resul
     Ok(())
 }
 
+/// The number of the answer and the index of the source in a name from [`separate_blanks`].
+#[cfg(feature = "federate")]
+pub(crate) fn blank_origin(label: &str) -> Option<(usize, usize)> {
+    let (scope, _) = label.strip_prefix('a')?.split_once('_')?;
+    let (answer, source) = scope.split_once('s')?;
+    Some((answer.parse().ok()?, source.parse().ok()?))
+}
+
+/// Whether the term is a blank node or a triple term with one inside.
+pub(crate) fn has_blank(term: &Term) -> bool {
+    match term {
+        Term::BlankNode(_) => true,
+        Term::Triple(t) => {
+            matches!(t.subject, oxrdf::NamedOrBlankNode::BlankNode(_)) || has_blank(&t.object)
+        }
+        _ => false,
+    }
+}
+
 /// Give the blank nodes of one answer their own names. Returns whether there are any.
-fn rename_blanks(term: &mut Term, scope: usize) -> bool {
+fn rename_blanks(term: &mut Term, scope: &str) -> bool {
     match term {
         Term::BlankNode(b) => {
-            *b = BlankNode::new_unchecked(format!("a{scope}_{}", b.as_str()));
+            *b = BlankNode::new_unchecked(format!("{scope}_{}", b.as_str()));
             true
         }
         Term::Triple(t) => {
@@ -733,8 +755,8 @@ fn tuple_to_solution(t: &Tuple, out_vars: &[String]) -> Result<Solution, FedErro
 /// consumer pulls (the backpressure). The producing pool therefore MUST outlive the returned
 /// stream — joining it on drop would either defeat streaming (block the caller until every
 /// fetch finishes) or deadlock (a worker blocked on `emit` while the only consumer waits for
-/// the call to return). So `Drop` only **closes the queue** (so idle workers exit once it
-/// drains) and lets the running workers finish detached; each terminates when its fetch
+/// the call to return). So dropping it only **closes the queue** (idle workers exit once it
+/// drains) and drops the handles, which lets the running workers finish detached; each terminates when its fetch
 /// completes or its consumer goes away (`emit` → `false`). Threads are query-scoped: every
 /// worker exits once the leaf streams are consumed or dropped. Call [`ScatterPool::join`] to
 /// block for a clean shutdown when you DO want to wait (tests). sq-vtba.
@@ -791,15 +813,6 @@ impl ScatterPool {
         for h in self.workers.drain(..) {
             let _ = h.join();
         }
-    }
-}
-
-impl Drop for ScatterPool {
-    fn drop(&mut self) {
-        // Detached: close the queue so idle workers exit, but DO NOT join (see the type doc —
-        // joining here would block the caller or deadlock against an un-drained consumer).
-        self.tx.take();
-        // `workers` JoinHandles drop un-joined → the threads run detached to completion.
     }
 }
 
@@ -994,7 +1007,7 @@ fn pump(
 /// without an async runtime. It buffers a single look-ahead item pulled with `try_recv` (the
 /// `ready()` probe) and a `done` flag once the channel closes. sq-vtba.
 struct ChannelPeek {
-    rx: Receiver<crate::stream::StreamItem>,
+    stream: SolutionStream,
     look: Option<crate::stream::StreamItem>,
     done: bool,
 }
@@ -1014,7 +1027,7 @@ impl ChannelPeek {
         if self.done {
             return false;
         }
-        match self.rx.try_recv() {
+        match self.stream.rx.try_recv() {
             Ok(item) => {
                 self.look = Some(item);
                 true
@@ -1036,7 +1049,7 @@ impl ChannelPeek {
         if self.done {
             return None;
         }
-        match self.rx.recv() {
+        match self.stream.rx.recv() {
             Ok(item) => Some(item),
             Err(_) => {
                 self.done = true;
@@ -1047,10 +1060,10 @@ impl ChannelPeek {
 }
 
 impl ChannelPeek {
-    /// Wrap a [`SolutionStream`]'s receiver for readiness-multiplexed pulling.
+    /// Wrap a [`SolutionStream`] for readiness-multiplexed pulling.
     fn over(stream: SolutionStream) -> ChannelPeek {
         ChannelPeek {
-            rx: stream.into_rx(),
+            stream,
             look: None,
             done: false,
         }
@@ -1126,7 +1139,7 @@ pub fn stream_single_source(
         single_source_guard(selection, pattern)?;
         let joined = joined_vars(resolver, pattern, |_| true);
         let tp = resolver.pattern(pattern)?;
-        Ok(stream_leaf(tp, vec![(Arc::clone(&source), joined)], &pool, opts))
+        Ok(stream_leaf(tp, vec![(0, Arc::clone(&source), joined)], &pool, opts))
     })?;
     // Project onto the whole-BGP variable set, matching `materialize_single_source`.
     let project = bgp_vars(resolver);
@@ -1216,7 +1229,7 @@ pub fn stream_multi_source(
                         sources: adapters.len(),
                     },
                 ))?;
-                Ok((source, joined_at(resolver, selection, pattern, idx)))
+                Ok((idx, source, joined_at(resolver, selection, pattern, idx)))
             })
             .collect::<Result<Vec<_>, InterpError>>()?;
         Ok(stream_leaf(tp, sources, &pool, opts))
@@ -1234,19 +1247,19 @@ pub fn stream_multi_source(
 /// feeds the join while a slow one is still in flight. sq-vtba / sq-7yf0 / sq-yzca.
 fn stream_leaf(
     tp: &TriplePattern,
-    sources: Vec<(Arc<dyn FederatedSource + Send + Sync>, Vec<String>)>,
+    sources: Vec<(usize, Arc<dyn FederatedSource + Send + Sync>, Vec<String>)>,
     pool: &Arc<ScatterPool>,
     opts: &StreamOptions,
 ) -> StreamNode {
     let vars = pattern_vars(tp);
     let (sink, stream) = SolutionStream::bounded(opts.channel_cap);
-    for (source, joined) in sources {
+    for (index, source, joined) in sources {
         let tp_owned = tp.clone();
         let leaf_vars = vars.clone();
         let job_sink = sink.clone();
         pool.submit(move || {
             let answer = fetch_leaf_relation(source.as_ref(), &tp_owned).and_then(|mut rel| {
-                separate_blanks(&mut rel, &joined)?;
+                separate_blanks(&mut rel, index, &joined)?;
                 Ok(rel)
             });
             match answer {
@@ -2171,13 +2184,13 @@ mod tests {
                 rows: vec![vec![Some(term.clone())]],
             };
             let (mut first, mut second) = (answer(), answer());
-            separate_blanks(&mut first, &["t".into()]).unwrap();
-            separate_blanks(&mut second, &[]).unwrap();
+            separate_blanks(&mut first, 0, &["t".into()]).unwrap();
+            separate_blanks(&mut second, 0, &[]).unwrap();
             let [first, second] = [first, second].map(|r| labels(r.rows[0][0].as_ref().unwrap()));
             assert_eq!([first.len(), second.len()], [count; 2], "{term}");
             // One node stays one node in its answer, and is another one in the next.
             assert!(first.iter().all(|l| *l == first[0] && !second.contains(l)), "{term}");
-            let joined = separate_blanks(&mut answer(), &["s".into()]);
+            let joined = separate_blanks(&mut answer(), 0, &["s".into()]);
             assert_eq!(joined.is_err(), count > 0, "{term}");
         }
     }

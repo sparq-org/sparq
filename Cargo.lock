@@ -5935,6 +5935,7 @@ dependencies = [
  "sparq-core",
  "sparq-engine",
  "sparq-engine-service",
+ "sparq-fedclient",
  "sparq-hdt",
  "sparq-nlq",
  "sparq-reason",
@@ -6752,6 +6753,22 @@ dependencies = [
  "proptest",
  "rayon",
  "zstd",
+]
+
+[[package]]
+name = "sparq-pod-testbed"
+version = "0.2.1"
+dependencies = [
+ "axum",
+ "futures-util",
+ "sparq-core",
+ "sparq-engine",
+ "sparq-fedclient",
+ "sparq-lws-core",
+ "sparq-server",
+ "sparq-spargebra",
+ "tokio",
+ "tower",
 ]
 
 [[package]]

@@ -80,54 +80,58 @@ pub fn select_sources_with_pattern_probes(
     sources: &[ProbeSource<'_>],
     probe: &mut PatternProbeSession<'_>,
 ) -> Vec<PatternSources> {
-    bgp.patterns
-        .iter()
-        .enumerate()
-        .map(|(pattern_index, pattern)| {
-            let mut candidates = Vec::new();
-            for (source_index, source) in sources.iter().enumerate() {
-                let (baseline, has_served_cardinality) = match source.descriptor {
-                    Some(descriptor) => {
-                        let selected = select_sources(
-                            &Bgp::new(vec![pattern.clone()]),
-                            std::slice::from_ref(descriptor),
-                        );
-                        let Some(candidate) = selected[0].candidates.first() else {
-                            // The served capability descriptor definitively excludes this
-                            // source. Preserve fedplan's existing recall-safe prune.
-                            continue;
-                        };
-                        (
-                            candidate.estimated_cardinality,
-                            descriptor_has_cardinality(pattern, descriptor),
-                        )
-                    }
-                    None => (probe.config().fallback_cardinality, false),
-                };
-
-                let outcome = if has_served_cardinality {
-                    PatternProbeOutcome::Unknown
-                } else {
-                    probe.probe(source.endpoint, pattern)
-                };
-                match outcome {
-                    PatternProbeOutcome::Empty => {}
-                    PatternProbeOutcome::Cardinality { observed, .. } => {
-                        candidates.push(SourceCandidate {
-                            source: source_index,
-                            estimated_cardinality: observed as f64,
-                        });
-                    }
-                    PatternProbeOutcome::Unknown => candidates.push(SourceCandidate {
-                        source: source_index,
-                        estimated_cardinality: baseline,
-                    }),
+    // For each pattern the sources that can have triples, with an estimate and whether the
+    // source gave it.
+    let mut kept: Vec<Vec<(SourceCandidate, bool)>> = Vec::new();
+    let mut unknown = Vec::new();
+    for pattern in &bgp.patterns {
+        let mut candidates = Vec::new();
+        for (index, source) in sources.iter().enumerate() {
+            let (estimated_cardinality, served) = match source.descriptor {
+                Some(descriptor) => {
+                    let selected = select_sources(
+                        &Bgp::new(vec![pattern.clone()]),
+                        std::slice::from_ref(descriptor),
+                    );
+                    let Some(candidate) = selected[0].candidates.first() else {
+                        // The served capability descriptor definitively excludes this
+                        // source. Preserve fedplan's existing recall-safe prune.
+                        continue;
+                    };
+                    let served = descriptor_has_cardinality(pattern, descriptor);
+                    (candidate.estimated_cardinality, served)
                 }
+                None => (probe.config().fallback_cardinality, false),
+            };
+            if !served {
+                unknown.push((source.endpoint, pattern));
             }
-            PatternSources {
-                pattern: pattern_index,
-                candidates,
+            let candidate = SourceCandidate {
+                source: index,
+                estimated_cardinality,
+            };
+            candidates.push((candidate, served));
+        }
+        kept.push(candidates);
+    }
+    let mut outcomes = probe.probe_all(&unknown).into_iter();
+    let mut settle = |(mut candidate, served): (SourceCandidate, bool)| {
+        if !served {
+            match outcomes.next()? {
+                PatternProbeOutcome::Empty => return None,
+                PatternProbeOutcome::Cardinality { observed, .. } => {
+                    candidate.estimated_cardinality = observed as f64;
+                }
+                PatternProbeOutcome::Unknown => {}
             }
+        }
+        Some(candidate)
+    };
+    kept.into_iter()
+        .enumerate()
+        .map(|(pattern, candidates)| PatternSources {
+            pattern,
+            candidates: candidates.into_iter().filter_map(&mut settle).collect(),
         })
         .collect()
 }
@@ -919,6 +923,58 @@ mod tests {
             assert_eq!(back.object.to_string(), want.to_string(), "{term:?} -> {}", sub.sparql);
             assert_eq!(back.subject.to_string(), "?s");
             assert_eq!(back.predicate.to_string(), "<http://ex/p>");
+        }
+    }
+
+    #[test]
+    fn escapes_are_found_everywhere() {
+        for (text, expected) in [
+            ("\\u0041", true),
+            ("a\\u0041", true),
+            ("abcde\\u0041", true),
+            ("abcde\\U00000041", true),
+            ("abcde\\U0000004", false),
+            ("abcde\\u004", false),
+            ("a\\n0041", false),
+        ] {
+            assert_eq!(has_code_point_escape(text), expected, "{text}");
+        }
+    }
+
+    #[test]
+    fn a_term_that_cant_be_written_is_named() {
+        for (error, text) in [
+            (RenderError::Var("a b".into()), "a b"),
+            (RenderError::Iri("urn:<".into()), "urn:<"),
+            (RenderError::Literal("'a".into()), "'a"),
+            (RenderError::Values("2 of 3".into()), "2 of 3"),
+        ] {
+            assert!(error.to_string().contains(text), "{error}");
+        }
+    }
+
+    #[cfg(feature = "pattern_probe")]
+    #[test]
+    fn statistics_that_say_something_about_a_pattern() {
+        let descriptor = |total: u64| {
+            let known = sparq_fedplan::PredPartition {
+                predicate: "urn:p".into(),
+                triples: 2,
+                distinct_subjects: 2,
+                distinct_objects: 2,
+            };
+            let builder = SourceDescriptor::builder(sparq_fedplan::SourceId::new("A"));
+            builder.total_triples(total).predicate(known).build()
+        };
+        for (predicate, total, expected) in [
+            (iri("urn:p"), 0, true),
+            (iri("urn:q"), 5, false),
+            (var("p"), 5, true),
+            (var("p"), 0, false),
+        ] {
+            let pattern = TriplePattern::new(var("s"), predicate, var("o"));
+            let found = descriptor_has_cardinality(&pattern, &descriptor(total));
+            assert_eq!(found, expected, "{pattern:?} {total}");
         }
     }
 }
