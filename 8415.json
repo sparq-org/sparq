@@ -9,7 +9,7 @@
  "reruns": 1,
  "built_with": "",
  "fixes_main": "",
- "note": "main changed one of its crates, so ci-fast was started again.",
+ "note": "waits for #8219, which is before it: both change crates/sparq-lws-core/",
  "side_check_ok": "",
  "state": "waiting",
  "requested": [
