@@ -4,12 +4,8 @@
 //!
 //! # Why
 //!
-//! A `.spqv` store is build-once-immutable: [`VectorStore::put`](crate::store::VectorStore::put)
-//! errors after [`finalize`](crate::store::VectorStore::finalize), and there is no remove or
-//! update. So today *any* graph change — one new entity, one deleted entity — forces a full
-//! re-embed and a fresh file. The structural indexes ([`sparq-sim`](https://docs.rs/sparq-sim)
-//! style) track graph mutation for free because the index *is* the data; the vector store does
-//! not, because it is keyed by dictionary id and stored densely.
+//! [`VectorStore::put`](crate::store::VectorStore::put) rejects writes after finalization.
+//! A delta lets you change individual vectors without rewriting the base file.
 //!
 //! # What this adds (the **delta sidecar**)
 //!
@@ -21,8 +17,7 @@
 //! [`iter`](crate::store::VectorStore::iter), [`len`](crate::store::VectorStore::len)) consults
 //! the delta transparently: a tombstoned id reads as absent, an appended/updated id reads its
 //! delta vector (the delta SHADOWS the base for an id present in both), and a plain base id reads
-//! the mmap. Search (`nearest_exact`, the ANN indexes that consume `iter`) therefore unions
-//! base+delta and honours tombstones with no change to the search code itself.
+//! the mmap. Exact search sees these changes. Rebuild existing ANN indexes to include them.
 //!
 //! [`VectorStore::compact`](crate::store::VectorStore::compact) folds the delta back into a fresh
 //! base file: the result is **equivalent to a from-scratch rebuild over the same final vector
@@ -32,20 +27,9 @@
 //! # Generation tie (the staleness guard, sq-32i5)
 //!
 //! A delta is only meaningful against the graph generation it was built against — the ids it
-//! appends/tombstones are that generation's dictionary ids. A [`VectorDelta`] therefore carries
-//! the [`Fingerprint`] of the graph it targets, and [`VectorStore::apply_delta`](crate::store::VectorStore::apply_delta) REJECTS a delta
-//! whose generation does not match the base store's bound fingerprint (gate: a delta tied to
-//! generation N applied to a base of generation M ≠ N is an error, not a silent mis-key). This
-//! reuses the sq-32i5 header fingerprint rather than inventing a second staleness mechanism.
-//!
-//! # Scope (honest boundary)
-//!
-//! The delta is **in-RAM only**: it lives on the open [`VectorStore`](crate::store::VectorStore) handle and is lost when the
-//! handle is dropped (the base `.spqv` on disk is unchanged until
-//! [`compact`](crate::store::VectorStore::compact) writes a new one). A *persisted* delta sidecar
-//! (its own on-disk format, crash-durable across process restarts) is tracked as a follow-up — see
-//! the crate docs / the sq-pi44 follow-up bead. `compact` is the durability path today: it
-//! materializes the delta into a normal, validated `.spqv`.
+//! appends/tombstones are that generation's dictionary ids.
+//! [`VectorStore::apply_delta`](crate::store::VectorStore::apply_delta) compares the optional
+//! fingerprints. Two missing fingerprints match. A match cannot detect reordered ids.
 //!
 //! # (sq-7e50) Persisted on-disk delta sidecar (`.spqd`)
 //!
@@ -75,9 +59,7 @@
 //!
 //! The header carries the **base graph fingerprint** (the [`generation`](VectorDelta::generation)
 //! the delta is keyed against — the sq-32i5 generation tie): on open the persisted fingerprint is
-//! decoded into the delta's `generation`, so replaying it through `apply_delta` REJECTS a delta
-//! whose generation does not match the base store's bound fingerprint — a persisted delta written
-//! against generation N can never be silently mis-keyed onto a base of generation M ≠ N. The
+//! decoded into the delta's `generation`. Replay rejects unequal fingerprints. The
 //! all-zero block decodes to `None` (an unbound/unverified delta), exactly as the `.spqv`
 //! fingerprint block does.
 //!

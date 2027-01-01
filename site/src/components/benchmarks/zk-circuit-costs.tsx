@@ -42,14 +42,11 @@ function ms(value: number | null): string {
   return value == null ? "—" : `${Math.round(value)} ms`;
 }
 
-/** The flat filter gate count (every filter_*_d* member is identical) — derived, not typed. */
-function filterFlatGates(): number | null {
-  const flat = ZK_MEMBERS_BY_GATES.filter(
-    (m) => m.member.startsWith("filter_int") || m.member.startsWith("filter_f64_d"),
-  );
-  if (flat.length === 0) return null;
-  const first = flat[0].gate_count;
-  return flat.every((m) => m.gate_count === first) ? first : null;
+/** The gate counts of the integer filters, from the shortest number to the longest. */
+function filterIntGates(): number[] {
+  return ZK_MEMBERS_BY_GATES.filter((m) => m.member.startsWith("filter_int"))
+    .map((m) => m.gate_count)
+    .reverse();
 }
 
 function CostRow({ m }: { m: ZkCircuitMember }) {
@@ -80,7 +77,7 @@ function CostRow({ m }: { m: ZkCircuitMember }) {
 }
 
 export function ZkCircuitCostBreakdown() {
-  const flatFilter = filterFlatGates();
+  const filterInt = filterIntGates();
   return (
     <section className="space-y-4">
       <header className="space-y-1.5">
@@ -146,37 +143,43 @@ export function ZkCircuitCostBreakdown() {
         <p className="mb-1.5 font-medium">Hotspots</p>
         <ul className="space-y-1 text-muted-foreground">
           <li>
-            <strong className="text-foreground">Scan is the heavy end</strong> —{" "}
+            <strong className="text-foreground">Hashing decides</strong> —{" "}
             <code className="font-mono">{ZK_HEAVIEST.member}</code> is the heaviest in this
             table at{" "}
-            <span className="tabular">{ZK_HEAVIEST.gate_count.toLocaleString()}</span> gates
-            (per-graph Poseidon2 commitment recompute + the completeness double-loop).
+            <span className="tabular">{ZK_HEAVIEST.gate_count.toLocaleString()}</span> gates.
+            The filters hash the text of a number with BLAKE3. A scan, a join and a path
+            compute the commitment of each graph again, with one Poseidon2 hash for each
+            triple that it has room for.
           </li>
           {ZK_ISSUER_MEMBER && (
             <li>
-              <strong className="text-foreground">In-circuit signature verification is expensive</strong>{" "}
+              <strong className="text-foreground">A signature costs less than most filters</strong>{" "}
               — <code className="font-mono">{ZK_ISSUER_MEMBER.member}</code> at{" "}
               <span className="tabular">{ZK_ISSUER_MEMBER.gate_count.toLocaleString()}</span>{" "}
-              gates (four ~251-bit twisted-Edwards scalar muls dominate — <code className="font-mono">s*G</code>{" "}
-              and <code className="font-mono">e*pk</code> for the Schnorr equation, plus the two{" "}
-              <code className="font-mono">[L]*P</code> prime-order-subgroup checks the sq-l15mi
-              torsion-key soundness fix added; the heaviest non-scan operator in this table).
+              gates, the place of the issuer in the verifier&rsquo;s set included. Both
+              multiplications of the Schnorr equation,{" "}
+              <code className="font-mono">s*G</code> and{" "}
+              <code className="font-mono">e*pk</code>, share their doublings, and the prover
+              shows that the key has a prime order by naming an eighth of it.
             </li>
           )}
-          {flatFilter != null && (
+          {filterInt.length > 0 && (
             <li>
-              <strong className="text-foreground">Filter is flat in digit-count</strong> — every{" "}
-              <code className="font-mono">filter_*</code> token-binding member is{" "}
-              <span className="tabular">{flatFilter.toLocaleString()}</span> gates (the
-              blake3 token fits one 64-byte block; <code className="font-mono">D</code>{" "}
-              only changes what leaks).
+              <strong className="text-foreground">Digits hardly count</strong> — the{" "}
+              <code className="font-mono">filter_int_*</code> members take{" "}
+              <span className="tabular">{filterInt[0].toLocaleString()}</span> to{" "}
+              <span className="tabular">
+                {filterInt[filterInt.length - 1].toLocaleString()}
+              </span>{" "}
+              gates, because the text of each number fits one 64-byte block of BLAKE3. The
+              number of digits only changes what leaks.
             </li>
           )}
           <li>
             <strong className="text-foreground">Cheapest</strong> —{" "}
             <code className="font-mono">{ZK_CHEAPEST.member}</code> at{" "}
             <span className="tabular">{ZK_CHEAPEST.gate_count.toLocaleString()}</span> gates
-            (a depth-10 Merkle bit-unset).
+            ({ZK_CHEAPEST.primitive}).
           </li>
         </ul>
       </div>
@@ -199,7 +202,8 @@ export function ZkCircuitCostBreakdown() {
               <span className="tabular text-foreground">
                 {(ZK_CONSTANT_COSTS.proof_bytes_evm_keccak / 1024).toFixed(1)} KB
               </span>{" "}
-              (evm/keccak, still zero-knowledge)
+              (evm/keccak, still zero-knowledge; the size of the browser&rsquo;s proof, and a
+              circuit twice as large adds 0.4 KB)
             </li>
             <li>
               Verifying key:{" "}

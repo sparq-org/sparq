@@ -2,9 +2,9 @@
 //! the answers as they arrive.
 //!
 //! Each request group is one leaf of a left-deep join, in the order that
-//! [`plan_bgp`](sparq_fedplan::plan_bgp) chooses. Where the planner picks a bind join, the
-//! solutions found so far go to the sources as `VALUES` blocks. All other joins run in a
-//! [`StreamingJoin`].
+//! [`plan_bgp`](sparq_fedplan::plan_bgp) chooses. A planned bind join uses `VALUES`
+//! when there are shared variables and every arm supports binding blocks through
+//! SPARQL. Other joins use [`StreamingJoin`].
 
 use crate::operators::{
     bgp_vars, fetch_leaf_relation, natural_join, rel_row_project, separate_blanks,
@@ -34,7 +34,7 @@ type Source = Arc<dyn FederatedSource + Send + Sync>;
 pub struct Answers {
     /// The solutions, as they arrive. Duplicates are kept, and there is no defined order.
     pub solutions: SolutionStream,
-    /// The variables of each solution. Variables that the query does not need are left out.
+    /// Variables in solution order. Intermediate answers can include extra variables.
     pub vars: Vec<String>,
 }
 

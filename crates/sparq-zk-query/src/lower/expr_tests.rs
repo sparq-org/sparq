@@ -115,6 +115,14 @@ fn engine(query: &str, data: &str) -> Vec<Vec<Option<Term>>> {
     sparq_engine::query(&graph, query).unwrap().rows
 }
 pub(super) fn compare_engine(text: &str, exception: Option<&str>) {
+    compare_engine_with(text, exception, |query| engine(query, ""));
+}
+
+pub(super) fn compare_engine_with(
+    text: &str,
+    exception: Option<&str>,
+    run: impl FnOnce(&str) -> Vec<Vec<Option<Term>>>,
+) {
     let query =
         format!("PREFIX xsd:<http://www.w3.org/2001/XMLSchema#> SELECT ({text} AS ?v) {{}}");
     let ir = from_spargebra(&parsed(&query), &slots()).unwrap();
@@ -125,7 +133,7 @@ pub(super) fn compare_engine(text: &str, exception: Option<&str>) {
         Err(Error::Sparql) => None,
         Err(Error::Capacity) => return,
     };
-    let actual = engine(&query, "");
+    let actual = run(&query);
     assert_eq!(actual.len(), 1);
     let actual = actual[0][0].as_ref().map(mirror::normalized);
     if let Some(reason) = exception {

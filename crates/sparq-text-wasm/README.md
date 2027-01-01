@@ -60,11 +60,10 @@ const { docs, tokens, heapBytes, hasPositions } =
   `sparq-text` (it splices index hits into the query as inline `VALUES`); the SPARQL
   engine — planner, executor — is unaware of text search, which is exactly why this
   bundle can reuse the same engine the lean bundle ships. Output for `query` is
-  canonical SPARQL 1.1 JSON via the engine's tested `to_sparql_json` path; this bundle
-  owns no result-serialisation code of its own.
+  SPARQL Results JSON with bindings for SELECT and a boolean for ASK.
 - **Editor completion.** `new TermCompletion(data, format)` indexes a document's IRIs and
   labels and keeps the index; `complete(prefix, limit, languages, maxEdits)` returns the
-  entities the document uses most as JSON
+  entities mentioned in the most triples as JSON
   `[{"iri","kind","label"?,"lang"?,"edits"}]`, one row each. Call `free()` when the
   document changes. The workbench's SPARQL editor uses it.
 - **Single-threaded + pure-Rust.** No `rayon`. The tokenizer's `unicode-segmentation`

@@ -83,7 +83,7 @@ cargo test --manifest-path "${HARNESS_DIR}/Cargo.toml"
 
 echo "[xpath-differential] Building the Rust harness..."
 cargo build --manifest-path "${HARNESS_DIR}/Cargo.toml" --release
-HARNESS_BIN="${HARNESS_DIR}/target/release/sparq-xpath-differential"
+HARNESS_BIN="${CARGO_TARGET_DIR:-${HARNESS_DIR}/target}/release/sparq-xpath-differential"
 
 if [ "${UPDATE_COMMITTED}" = "true" ]; then
     echo "[xpath-differential] Updating the committed oracle: ${COMMITTED_ORACLE}"

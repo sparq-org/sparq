@@ -102,10 +102,9 @@ fn h2(a: Fr, b: Fr) -> Fr {
 }
 
 /// The padding leaf for holder-set slots past the set size: `Fr::from(0)`. A
-/// genuine holder leaf is `holder_key_digest(hpk)` (a domain-separated Poseidon2
-/// digest, never `0` in practice for a non-identity key); the membership proof
-/// additionally binds the index, so a padding slot is never a usable member. Same
-/// discipline as `issuer::padding_leaf`.
+/// genuine holder leaf is a Poseidon2 digest, so only a key whose digest is zero
+/// could use a padding slot. This rests on Poseidon2, no code checks it, the same
+/// as for `issuer::padding_leaf` (see the module docs of [`crate::issuer`]).
 fn padding_leaf() -> Fr {
     Fr::from(0u64)
 }

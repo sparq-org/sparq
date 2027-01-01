@@ -28,7 +28,7 @@ function fetched(
   contentType: string | null,
   effectiveName: string,
 ): FetchedRdfDocument {
-  return { text, contentType, effectiveName, wasDecompressed: false };
+  return { text, contentType, effectiveName, wasDecompressed: false, url: "https://moved.example/d" };
 }
 
 const trackIngest: TrackIngest = (_label, work) => work(() => {});
@@ -94,6 +94,22 @@ test("importUrlDocument: mode, preserveGraphs and the URL reach the importer unc
   assert.equal(req.text, "body");
   // The URL is trimmed before it is fetched AND before it is recorded.
   assert.equal(req.url, "https://example.org/data.ttl");
+  // Relative IRIs resolve against the address it was found at, after redirects.
+  assert.equal(req.base, "https://moved.example/d");
+});
+
+test("importUrlDocument: a web page is refused, but not RDF that calls itself one", async () => {
+  const load = (text: string) => {
+    const { seen, importRdf } = recordingImporter();
+    const fetchDocument = async () => fetched(text, "text/html; charset=utf-8", "data.ttl");
+    const options = { mode: "add", preserveGraphs: true } as const;
+    return importUrlDocument("https://example.org/data.ttl", options, { importRdf, trackIngest, fetchDocument })
+      .then(() => seen.length);
+  };
+  for (const page of ["<!DOCTYPE html><html>", "\n<html lang=en>", "<!-- page --><p>"]) {
+    await assert.rejects(load(page), /web page, not RDF/);
+  }
+  assert.equal(await load("<https://example.org/a> <https://example.org/b> 1 ."), 1);
 });
 
 test("importUrlDocument: the recorded source is re-fetchable and reports the ENGINE's result", async () => {

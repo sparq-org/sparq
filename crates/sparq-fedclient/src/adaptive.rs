@@ -8,8 +8,8 @@
 //! wrong: a source returns far more (or fewer) bindings than its VoID statistics predicted.
 //! This module is the opt-in feedback loop that *reacts* to that — ANAPSID's harder half:
 //!
-//! > As streaming execution proceeds, each completed operator reports its **observed**
-//! > leaf cardinality. When that diverges materially from the estimate the static plan was
+//! > Before joining, the client fetches each leaf and records its row count.
+//! > When that diverges materially from the estimate the static plan was
 //! > built on, the client re-invokes [`sparq-fedplan`](sparq_fedplan)'s planner on the
 //! > **unjoined remainder** (never the already-joined prefix) to choose a cheaper suffix
 //! > plan — bounded to **at most once per operator boundary** so it never thrashes.
@@ -28,8 +28,8 @@
 //! [`FederatedSource`](crate::FederatedSource) adapter, feeds the *real observed row count*
 //! back into [`RuntimeStats`](sparq_fedplan::RuntimeStats), asks the executor whether to
 //! re-plan the remaining stages, and
-//! joins the (possibly re-ordered) suffix with the **same** materialised
-//! [`natural_join`](crate::operators) the static interpreter uses. The observed cardinality is
+//! joins the suffix with the same materialised join as [`crate::operators`].
+//! The observed cardinality is
 //! genuine — you cannot know a leaf's true cardinality until you have drained it, which is
 //! exactly the operator-boundary point ANAPSID re-plans at.
 //!
@@ -66,8 +66,7 @@
 //! (slowest-arm by default,
 //! [`LatencyAggregation::CardinalityWeighted`](sparq_fedplan::LatencyAggregation) opt-in,
 //! `sq-s5kd`) runs on LIVE per-arm observations rather than only planner-level/test-injected
-//! ones. Each
-//! per-stage join is the materialised [`natural_join`](crate::operators).
+//! ones. Each stage uses the materialised join from [`crate::operators`].
 //!
 //! By its nature the observed-cardinality boundary is a **materialisation point** — a leaf must
 //! be drained to be counted — so the adaptive path scans each leaf fully (once) to learn its
@@ -172,7 +171,10 @@ impl AdaptiveOutcome {
 ///
 /// **Load-bearing invariant:** the returned [`AdaptiveOutcome::relation`] carries the SAME
 /// solution multiset as [`materialize_single_source`](crate::operators::materialize_single_source)
-/// over the same plan + source, for ANY divergence. sq-ij5x.
+/// over the same plan and source.
+///
+/// # Panics
+/// Panics if the plan repeats a pattern or re-planning indexes inconsistent inputs.
 #[allow(clippy::too_many_arguments)]
 pub fn execute_adaptive_single_source(
     bgp: &sparq_fedplan::Bgp,
@@ -243,6 +245,9 @@ pub fn execute_adaptive_single_source(
 ///
 /// On `wasm32` (no monotonic clock in `std`) every arm's latency records as `0.0` — the
 /// union semantics and the cardinality-driven re-planning are unaffected.
+///
+/// # Panics
+/// Panics if the plan repeats a pattern or re-planning indexes inconsistent inputs.
 pub fn execute_adaptive_multi_source(
     bgp: &sparq_fedplan::Bgp,
     descriptors: &[SourceDescriptor],

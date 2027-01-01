@@ -129,6 +129,7 @@ pub struct WeightConfig {
     pub default_assurance: f32,
     /// The lower clamp on `w(t)` (`> 0`), so a positive is never *dropped* from the loss (a zero
     /// weight would silently delete it). Default `0.05`.
+    /// A floor above `1.0` panics when the weight is clamped.
     pub floor: f32,
 }
 

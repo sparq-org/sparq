@@ -19,7 +19,8 @@ named graphs available through `GRAPH`. Parse `dataset.query(sparql, false)` wit
 `?a geo:sfWithin ?b`. The workbench exposes this as **Compute topology properties**.
 
 `dataset.shape(value, datatype)` reads WKT or GML and returns a GeoJSON geometry
-in longitude and latitude. It uses the curated `reproject` transforms. Empty or
+in longitude and latitude. Exterior rings run counterclockwise and holes run clockwise.
+It uses the curated `reproject` transforms. Empty or
 invalid shapes, ambiguous or unsupported coordinate systems, and literals over
 1 MiB or 10,000 points throw errors. Call `dataset.free()` when finished.
 

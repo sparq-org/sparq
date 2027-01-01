@@ -97,10 +97,10 @@ impl Parser<'_> {
     }
 
     fn value(&mut self, depth: usize) -> Result<Value, String> {
-        if depth > MAX_DEPTH {
+        self.ws();
+        if depth >= MAX_DEPTH && matches!(self.s.get(self.i), Some(b'[' | b'{')) {
             return Err(self.err("nested too deeply"));
         }
-        self.ws();
         match self.s.get(self.i) {
             None => Err(self.err("unexpected end of input")),
             Some(b'n') => self.keyword("null", Value::Null),
@@ -308,11 +308,17 @@ pub(crate) fn parse_options(input: Option<&str>) -> Result<Options, String> {
         Value::Object(m) => m,
         _ => return Err("options must be a JSON object".into()),
     };
-    for (key, v) in &members {
+    for (i, (key, v)) in members.iter().enumerate() {
+        if members[..i].iter().any(|(k, _)| k == key) {
+            return Err(format!("duplicate option {key:?}"));
+        }
         match (key.as_str(), v) {
             ("budget", Value::Null) => {}
             ("budget", Value::Object(limits)) => {
-                for (name, v) in limits {
+                for (i, (name, v)) in limits.iter().enumerate() {
+                    if limits[..i].iter().any(|(k, _)| k == name) {
+                        return Err(format!("duplicate option budget.{name}"));
+                    }
                     match name.as_str() {
                         "maxSteps" => {
                             if let Some(n) = limit(name, v)? {
@@ -321,8 +327,8 @@ pub(crate) fn parse_options(input: Option<&str>) -> Result<Options, String> {
                         }
                         "maxNodes" => {
                             if let Some(n) = limit(name, v)? {
-                                options.budget.max_nodes = usize::try_from(n)
-                                    .map_err(|_| "options.budget.maxNodes is too large")?;
+                                options.budget.max_nodes = u32::try_from(n)
+                                    .map_err(|_| "options.budget.maxNodes is too large")? as usize;
                             }
                         }
                         "maxJustificationChecks" => {
@@ -379,6 +385,10 @@ mod tests {
     fn escaped_strings_parse_back_to_the_original() {
         let hostile = "\"\\\n\u{0}\u{1}\u{1f} <x> \"lit\"@en é 𝄞 \u{2028}";
         assert_eq!(parse(&esc(hostile)).unwrap(), Value::Str(hostile.into()));
+        assert_eq!(
+            parse(r#""\b\f\n\r\t""#).unwrap(),
+            Value::Str("\u{8}\u{c}\n\r\t".into())
+        );
         let mut out = String::new();
         push_str_array(&mut out, ["a", "b\"c"]);
         assert_eq!(
@@ -413,9 +423,13 @@ mod tests {
             "01",
             "1.",
             "1e",
+            "1e+-3",
             "-",
             "\"\\x\"",
             "\"\\ud834\"",
+            r#""\ud834uDD1E""#,
+            r#""\ud834\DD1E""#,
+            r#""\ud834\u0041""#,
             "\"\\udd1e\"",
             "\"a\nb\"",
             "\"abc",
@@ -457,6 +471,17 @@ mod tests {
             r#"{"budget":3}"#,
         ] {
             assert!(parse_options(Some(bad)).is_err(), "accepted {bad}");
+        }
+    }
+
+    #[test]
+    fn nesting_counts_empty_containers_too() {
+        for (open, close) in [("[", "]"), (r#"{"k":"#, "}")] {
+            for (leaf, limit) in [("[]", 31), ("{}", 31), ("0", 32)] {
+                let nested = |n| format!("{}{leaf}{}", open.repeat(n), close.repeat(n));
+                assert!(parse(&nested(limit)).is_ok());
+                assert!(parse(&nested(limit + 1)).is_err());
+            }
         }
     }
 }

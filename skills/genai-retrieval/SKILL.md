@@ -205,6 +205,7 @@ RecordingLlm::new(inner: L)                               // wraps any Llm; .sav
 Nlq::new(graph: &Graph, llm: Box<dyn Llm>) -> Nlq
 Nlq::with_config(graph: &Graph, llm: Box<dyn Llm>, config: NlqConfig) -> Nlq
 Nlq::ask(&self, question: &str) -> Result<Answer, NlqError>
+Nlq::translate(&self, question: &str) -> Result<Translation, NlqError>  // same checks and repairs, runs nothing
 Nlq::prompt_for(&self, question: &str) -> String          // deterministic; for building fixtures
 Nlq::repair_prompt_for(&self, question, failed_sparql, error) -> String
 
@@ -241,6 +242,7 @@ EntityLinker::build(graph, expand_k, max_links).with_values()   // one object-so
 // prefix, not the whole store.
 
 // Answer { sparql: String, result: QueryResult, repairs: usize, transcript: Vec<Turn> }
+// Translation { sparql: String, repairs: usize, transcript: Vec<Turn> }  // last outcome: Ok { rows: 0 }
 // NlqError { message: String, transcript: Vec<Turn> }  (impls Error/Display)
 // QueryResult { vars: Vec<Variable>, rows: Vec<Vec<Option<Term>>> } — re-exported by sparq-nlq.
 ```
@@ -526,8 +528,10 @@ PR #1074) is a **pre-parse transpiler** layered over this stack: it lets an agen
 conformant SPARQL. It **never** touches the vendored `spargebra` grammar — the engine sees
 standard SPARQL it can inspect ("a convenience that shows its work, not an oracle").
 
-```rust,ignore
-use sparq_terse::{terse_to_sparql, terse_to_sparql_with, ResolveCtx, Method, legend_card};
+Enable the `vectors` feature on `sparq-terse` to run the full example.
+
+```rust
+use sparq_terse::{terse_to_sparql, terse_to_sparql_with, ResolveCtx, Method};
 use sparq_core::Graph;
 
 // Phase 1 (default build, lean: only spargebra). Canonical SPARQL passes through
@@ -545,13 +549,16 @@ let exp = terse_to_sparql("SELECT ?f WHERE { ?f K:type K:Finding ; K:derivedFrom
 assert!(exp.canonical_sparql.contains("<http://www.w3.org/ns/prov#wasDerivedFrom>"));
 
 // Phase 2 (feature = "vectors"). V("phrase") concept resolution, lexical-FIRST.
-let graph = Graph::load_str(turtle, "turtle")?;
+let turtle = r#"<urn:topic> <http://www.w3.org/2000/01/rdf-schema#label> "cardinality estimation" ."#;
+let graph = Graph::load_str(turtle, "turtle").expect("valid example graph");
 let ctx = ResolveCtx::lexical(&graph);                 // no model, no network (the default)
 let exp = terse_to_sparql_with(
     "SELECT ?f WHERE { ?f <http://ex/about> V(\"cardinality estimation\") }",
     &ctx,
     |_phrase| None,                                    // embedder: vector fallback only
 )?;
+assert_eq!(exp.canonical_sparql, "SELECT ?f WHERE { ?f <http://ex/about> <urn:topic> }");
+assert_eq!(exp.resolutions[0].method, Method::Lexical);
 for r in &exp.resolutions {                            // every bind is echoed for the agent
     println!("V(\"{}\") -> <{}>  score {:.3} conf {:.3} via {}",
              r.phrase, r.iri, r.score, r.confidence, r.method.as_str());
@@ -570,6 +577,11 @@ lever-2 anti-pattern); a `K:<name>` clashing with a real `PREFIX K:` is
 `TerseError::KeywordPrefixCollision`. Every expansion is echoed in `Expansion.keywords`.
 The token win is a **caching** property — place `legend_card()` once behind the prompt-cache
 breakpoint, do not re-bill it per turn.
+
+`K:` and `V()` must be standalone tokens. Strings, IRIs and comments pass through unchanged.
+Use SPARQL string escapes in single- or double-quoted phrases. The vector fallback compares
+the two best IRIs even when literals rank higher. A dimension mismatch, an undefined
+similarity or a NaN threshold returns `TerseError::Unresolved`.
 
 The **§6 soundness envelope** is enforced, all opt-in and none silent: always-canonical
 output (the silent-rewrite canary); echo IRI + score + runner-up + confidence + method;
@@ -682,7 +694,8 @@ in `bench/compose/RESULTS.md` and `bench/compose/k4/` (work-box, NON-CANONICAL).
   bring their own cheap-model endpoint (Ollama / vLLM / llama.cpp / OpenAI / …). **Answer
   quality depends ENTIRELY on the user-chosen model** — this crate makes no accuracy claim.
   Unlike `live`, the loopback-stub tests exercise the real request/parse path **offline**
-  (no live network), so this lane gates in the feature matrix.
+  (no live network), so this lane gates in the feature matrix. On the command line it is
+  `sparq-cli ask` (opt-in feature `ask`, see the [`cli`](../cli/SKILL.md) skill).
 - **`citations` feature (sparq-nlq).** OFF by default — without it the `cite` /
   `provenance` modules and `Answer::citations` are not compiled, and the lean loop carries
   zero provenance machinery. The renderer is read-only and **never invents a citation**:

@@ -195,6 +195,10 @@ def _parse_data_js(text: str) -> dict:
     return json.loads(text)
 
 
+def _suite_series(entries: dict, suite: str) -> list:
+    return entries.get(suite) or []
+
+
 def baseline_sha(prev_data_js: str, suite: str) -> str:
     """The commit id of the most-recent published point in `suite` (the last green baseline).
 
@@ -207,7 +211,7 @@ def baseline_sha(prev_data_js: str, suite: str) -> str:
     try:
         data = _parse_data_js(p.read_text(encoding="utf-8"))
         entries = data.get("entries", {})
-        series = entries.get(suite) or (next(iter(entries.values())) if entries else [])
+        series = _suite_series(entries, suite)
         series = sorted((e for e in series if isinstance(e, dict)), key=_entry_date)
         if not series:
             return ""
@@ -233,21 +237,27 @@ def build_comparison(results_path: str, prev_data_js: str | None, suite: str) ->
     current = json.loads(Path(results_path).read_text(encoding="utf-8"))
     cur_rows = current if isinstance(current, list) else current.get("benches", [])
     prev_by_name: dict[str, float] = {}
+    prev_units = {}
     if prev_data_js and Path(prev_data_js).exists():
         try:
             data = _parse_data_js(Path(prev_data_js).read_text(encoding="utf-8"))
             entries = data.get("entries", {})
-            # prefer the named suite; fall back to the only/first suite present.
-            series = entries.get(suite) or (next(iter(entries.values())) if entries else [])
+            series = _suite_series(entries, suite)
             ordered = sorted((e for e in series if isinstance(e, dict)), key=_entry_date)
             for e in ordered:  # later entries overwrite earlier -> most-recent value wins
+                seen = set()
                 benches = e.get("benches", [])
                 for b in (benches if isinstance(benches, list) else []):
                     if not isinstance(b, dict):
                         continue
+                    name = str(b.get("name"))
                     fv = _finite_num(b.get("value"))
-                    if b.get("name") is not None and fv is not None:
-                        prev_by_name[str(b["name"])] = fv
+                    if name in seen or fv is None:
+                        prev_by_name.pop(name, None)
+                    elif b.get("name") is not None:
+                        prev_by_name[name] = fv
+                        prev_units[name] = b.get("unit")
+                    seen.add(name)
         except (json.JSONDecodeError, ValueError, OSError, TypeError, AttributeError) as e:
             log(f"warning: could not parse previous data.js ({e}) — no comparison baseline")
     out = []
@@ -261,10 +271,15 @@ def build_comparison(results_path: str, prev_data_js: str | None, suite: str) ->
         if name is None or val is None:
             dropped += 1
             continue
+        previous = prev_by_name.get(str(name))
+        unit = prev_units.get(str(name))
+        if unit and b.get("unit") and unit != b["unit"]:
+            log(f"warning: unit changed for {name} — no comparison baseline")
+            previous = None
         out.append({
             "name": str(name),
             "current": val,
-            "previous": prev_by_name.get(str(name)),
+            "previous": previous,
             "unit": b.get("unit", ""),
         })
     if dropped:
@@ -300,14 +315,17 @@ def parse_comparison(path: str) -> list[dict]:
         if cur is None or prev is None:
             dropped += 1  # present but bool/NaN/inf/out-of-range — malformed, not "new"
             continue
-        ratio = _to_ratio_pct(cur, prev)
+        if str(name).endswith("_per_s"):
+            ratio = math.inf if prev > 0 and cur == 0 else _to_ratio_pct(prev, cur)
+        else:
+            ratio = _to_ratio_pct(cur, prev)
         if ratio is None:
             continue  # zero previous / overflowing ratio — comparison undefined
         out.append({
             "name": str(name),
             "current": cur,
             "previous": prev,
-            "ratio_pct": round(ratio, 1),
+            "ratio_pct": ratio,
             "unit": r.get("unit", ""),
         })
     if dropped:
@@ -494,7 +512,16 @@ def build_flake_body(suite: str, rows: list[dict], soft: float, hard: float, run
     # the class sentence is derived from the row classes ACTUALLY present —
     # soft-band only, floor-exempt only, or mixed — so the preamble never describes a class
     # the table below does not contain.
-    if tagged_rows and plain_rows:
+    other_reasons = any(not r["note"].startswith("floor-exempt hard-band") for r in tagged_rows)
+    if other_reasons:
+        lines.append(
+            f"Benchmarks in suite {_md_code_cell(suite)} are under review. "
+            "Tagged rows use the median-of-history as the previous value. "
+            "Each note explains why the gate kept the row for review."
+        )
+        if plain_rows:
+            lines.append("Untagged rows crossed the soft threshold against the previous point.")
+    elif tagged_rows and plain_rows:
         # MIXED: merged floor-exempt hard-band rows sit AT/ABOVE the hard ratio (vs their
         # median-of-history) — a "everything below the hard threshold" preamble would lie.
         lines.append(
@@ -544,9 +571,9 @@ def build_flake_body(suite: str, rows: list[dict], soft: float, hard: float, run
         unit = _md_cell(r["unit"])
         lines.append(
             f"| {_md_code_cell(r['name'])}{tag} | {r['previous']:g}{unit} | "
-            f"{r['current']:g}{unit} | {r['ratio_pct']:g}% |"
+            f"{r['current']:g}{unit} | {round(r['ratio_pct'], 1):g}% |"
         )
-    if tagged_rows:
+    if tagged_rows and not other_reasons:
         lines += [
             "",
             "Rows tagged \"floor-exempt hard-band\" come from the median-of-history hard gate "
@@ -600,7 +627,7 @@ def commits_between(baseline_sha: str, head_sha: str) -> list[dict]:
         log(f"warning: git log failed ({e}) — no attribution")
         return []
     commits = []
-    for block in raw.split("\x00\x00"):
+    for block in raw.split("\n\x00"):
         block = block.strip("\x00\n")
         if not block:
             continue
@@ -676,7 +703,7 @@ def build_regression_body(cluster_crates: list[str], rows: list[dict], ranked: l
         unit = _md_cell(r["unit"])
         lines.append(
             f"| {_md_code_cell(r['name'])} | {r['previous']:g}{unit} | "
-            f"{r['current']:g}{unit} | {r['ratio_pct']:g}% |"
+            f"{r['current']:g}{unit} | {round(r['ratio_pct'], 1):g}% |"
         )
     lines += ["", "### Ranked suspect commits", ""]
     if ranked:
@@ -802,6 +829,19 @@ def self_test() -> int:
         assert [r["name"] for r in part["soft"]] == ["geo_within_us"]
         assert [r["name"] for r in part["ok"]] == ["q02_type_person_count_us"]
 
+        cmp.write_text(json.dumps([
+            {"name": "near", "current": 19996, "previous": 10000},
+            {"name": "low", "current": 17496, "previous": 10000},
+            {"name": "slow_per_s", "current": 50, "previous": 100},
+            {"name": "fast_per_s", "current": 200, "previous": 100},
+            {"name": "rsp_x_triples_per_s", "current": 0, "previous": 100},
+            {"name": "idle_per_s", "current": 0, "previous": 0},
+        ]))
+        zones = zone_partition(parse_comparison(cmp), 175, 200)
+        actual = {k: [r["name"] for r in v] for k, v in zones.items()}
+        assert actual == {"ok": ["low", "fast_per_s"], "soft": ["near"],
+                          "hard": ["slow_per_s", "rsp_x_triples_per_s"]}, actual
+
         # flake body is @mention-free + lists the flagged bench.
         fbody = build_flake_body("sparq-geo", part["soft"], 175, 200, "http://run/1")
         assert "@" not in fbody.replace("@-mentioned", "").replace("@-mention", "")
@@ -847,8 +887,20 @@ def self_test() -> int:
         assert all(r["previous"] is None for r in cmp_noprev)
         # baseline_sha returns the newest published commit id (empty when absent / unparseable).
         assert baseline_sha(str(prev), "sparq engine") == "c2"
-        assert baseline_sha(str(prev), "nonexistent suite") == "c2"  # falls back to only suite
+        assert baseline_sha(str(prev), "nonexistent suite") == ""
+        assert all(r["previous"] is None for r in build_comparison(results, prev, "nonexistent suite"))
         assert baseline_sha(str(Path(tdc) / "absent.js"), "sparq engine") == ""
+        point = {"commit": {"id": "old"}, "benches": [{"name": "x", "value": 1, "unit": "s"}]}
+        prev.write_text(json.dumps({"entries": {"other": [point], "empty": []}}))
+        results.write_text(json.dumps([{"name": "x", "value": 10, "unit": "us"}]))
+        empty = build_comparison(results, prev, "empty")
+        changed = build_comparison(results, prev, "other")
+        assert baseline_sha(prev, "empty") == ""
+        assert baseline_sha(prev, "missing") == ""
+        assert empty[0]["previous"] is None and changed[0]["previous"] is None
+        point["benches"] = [{"name": "x", "value": v} for v in (1, 2)]
+        prev.write_text(json.dumps({"entries": {"other": [point]}}))
+        assert build_comparison(results, prev, "other")[0]["previous"] is None
 
     # hardzone floor-exempt hard-band rows: loaded fail-soft, merged into the soft
     # partition (tagged row wins on a name collision), rendered tagged in the flake body.
@@ -905,6 +957,10 @@ def self_test() -> int:
         assert "tiny_query_us" in fe_only
         stripped_fe = fe_only.replace("@-mentioned", "").replace("@-mention", "")
         assert "@" not in stripped_fe, "floor-exempt-only body must not @-mention anyone"
+        for note in ("resolution-exempt hard-band", "NOT REPRODUCED", "same runner"):
+            body = build_flake_body("test", [dict(extra[0], note=note)], 175, 200, "")
+            assert note in body and "floor-exempt" not in body and "median-of-history" in body
+
         # fail-soft: no arg / absent file / unparsable file all -> [] (triage must not break).
         assert load_hardzone_soft_rows(None) == []
         assert load_hardzone_soft_rows(str(Path(td3) / "absent.json")) == []
@@ -955,6 +1011,14 @@ def self_test() -> int:
                      "unit": "us", "note": "ping &#64;someone"}]
         abody = build_flake_body("sparq-engine+sparq-core", amp_note, 175, 200, "http://run/8")
         assert "&#64;" not in abody and "&amp;#64;" in abody, abody
+
+    from unittest.mock import patch
+
+    with patch.object(subprocess, "run") as run:
+        run.return_value.stdout = ("\0abc\0docs\0One\nREADME.md\n\n"
+                                   "\0def\0fix\0Two\ncrates/sparq-geo/a b.rs\nscripts/test.py\n")
+        ranked = rank_suspects({"sparq-geo"}, commits_between("old", "new"))
+        assert [(r["sha"], r["score"]) for r in ranked] == [("def", 11)], ranked
 
     # nightly attribution ranking: overlap with regressed crates ranks first.
     commits = [
@@ -1066,7 +1130,7 @@ def main() -> int:
         extra = load_hardzone_soft_rows(args.hardzone_report)
         if extra:
             part["soft"] = merge_hardzone_rows(part["soft"], extra)
-            log(f"merged {len(extra)} floor-exempt hard-band row(s) from the hardzone report "
+            log(f"merged {len(extra)} watch-only hard-band row(s) from the hardzone report "
                 f"into the soft partition (durable bench-flake trail)")
         file_flake_issues(part, args.soft, args.hard, args.run_url)
     else:  # nightly

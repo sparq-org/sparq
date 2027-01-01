@@ -84,7 +84,26 @@
 //! guarantee. Verifier-side acceptance of path syntax and the manifest/
 //! dispatch wiring are follow-up beads (`sq-3kd2g.3` / `sq-3kd2g.6`).
 
-use crate::hashes::{commit_fold, h3};
+use crate::digits::assert_increasing;
+use crate::graph::{commitment, holds, places_in_use};
+use crate::hashes::h3;
+
+/// Is `term` the subject or the object of a triple in use? As in `graph::holds`, the product of
+/// all differences is zero exactly if one is.
+fn is_node<let N: u32>(enc: [[Field; 3]; N], used: [Field; N], term: Field) -> bool {
+    let mut product = 1;
+    for i in 0..N {
+        let (subject, object) = (enc[i][0] - term, enc[i][2] - term);
+        std::as_witness(subject);
+        std::as_witness(object);
+        let difference = subject * object;
+        // A place out of use counts as one.
+        let factor = 1 + used[i] * (difference - 1);
+        std::as_witness(factor);
+        product *= factor;
+    }
+    product == 0
+}
 
 /// The generic bounded-depth reachability relation; each
 /// `path_reach_d{D}_k{K}_n{N}` bin package is one monomorphisation. See the
@@ -95,65 +114,59 @@ pub fn path_reach_check<let D: u32, let K: u32, let N: u32>(
     src_enc: Field,
     dst_enc: Field,
     allow_zero: bool,
-    depth_bound: u32,
+    depth_bound: Field,
     attribution: [bool; K],
-    path_len: u32,
+    path_len: Field,
     nodes: [Field; D],
-    counts: [u32; K],
+    counts: [Field; K],
     enc: [[[Field; 3]; N]; K],
 ) {
     // 2. Depth-bound disclosure: the public input re-states the compile-time
     //    bound (the VK already IS the bound -- mechanism (a); this pins the
     //    manifest-visible number to it).
-    assert(depth_bound == D, "depth bound does not match the circuit member");
+    assert(depth_bound == D as Field, "depth bound does not match the circuit member");
 
-    assert(path_len <= D, "path length exceeds circuit depth bound");
-    let zero = path_len == 0;
+    // Step `s` is active iff `s < path_len`, and `path_len <= D`.
+    let active = places_in_use::<D>(path_len);
+    let zero = 1 - active[0];
     // `p+` (allow_zero = false) requires at least one step.
-    assert(allow_zero | !zero, "zero-length path not allowed for this operator");
+    assert(allow_zero | (zero == 0), "zero-length path not allowed for this operator");
 
     // 1. Commitment recompute (binds every active slot's encodings).
+    let mut used = [[0; N]; K];
+    let mut leaves = [[0; N]; K];
     for g in 0..K {
-        assert(counts[g] <= N, "graph size exceeds circuit bucket");
-        let mut leaves: [Field; N] = [0; N];
-        for i in 0..N {
-            leaves[i] = h3(enc[g][i][0], enc[g][i][1], enc[g][i][2]);
-        }
-        assert_eq(commit_fold(leaves, counts[g]), commitments[g], "graph commitment mismatch");
+        used[g] = places_in_use::<N>(counts[g]);
+        leaves[g] = enc[g].map(|t| h3(t[0], t[1], t[2]));
+        assert(
+            commitment(leaves[g], used[g], counts[g]) == commitments[g],
+            "graph commitment mismatch",
+        );
     }
 
     // 1b. Distinct-graph strict ordering (same guard as scan_check step 1b).
     for g in 1..K {
-        assert(
-            commitments[g - 1].lt(commitments[g]),
-            "per-graph commitments not strictly increasing (duplicate-inclusion / COUNT forgery)",
-        );
+        assert_increasing(commitments[g - 1], commitments[g]);
     }
 
-    // 3. Chain soundness with inert padding. `contrib[g]` accumulates the
-    //    per-graph source-attribution bits alongside the same sweep.
-    let mut contrib: [bool; K] = [false; K];
+    // 3. Chain soundness with inert padding. `contributions[g]` counts what the
+    //    witnessed chain takes from each graph, alongside the same sweep.
+    let mut contributions = [0; K];
     let mut cur = src_enc;
     for s in 0..D {
-        let active = s < path_len;
+        let step = h3(cur, pred_enc, nodes[s]);
         let mut present = false;
         for g in 0..K {
-            let mut present_g = false;
-            for i in 0..N {
-                let slot_active = i < counts[g];
-                let eq =
-                    (enc[g][i][0] == cur) & (enc[g][i][1] == pred_enc) & (enc[g][i][2] == nodes[s]);
-                present_g |= slot_active & eq;
-            }
+            let present_g = holds(leaves[g], used[g], step);
             // Only ACTIVE steps attribute: an inactive padding row equal to
             // some graph's content must not drag that graph into the
             // attested source set.
-            contrib[g] |= active & present_g;
+            contributions[g] += active[s] * present_g as Field;
             present |= present_g;
         }
-        assert(!active | present, "chain step not in any committed graph");
+        assert(active[s] * (1 - present as Field) == 0, "chain step not in any committed graph");
         // Pass-through padding: inactive steps CANNOT advance the endpoint.
-        cur = if active { nodes[s] } else { cur };
+        cur += active[s] * (nodes[s] - cur);
     }
 
     // 4. Endpoint. For path_len = 0 this is the src == dst equality (req 5).
@@ -164,23 +177,22 @@ pub fn path_reach_check<let D: u32, let K: u32, let N: u32>(
     //    predicate-position occurrence does not count.
     let mut occurs_any = false;
     for g in 0..K {
-        let mut occurs_g = false;
-        for i in 0..N {
-            let slot_active = i < counts[g];
-            occurs_g |= slot_active & ((enc[g][i][0] == src_enc) | (enc[g][i][2] == src_enc));
-        }
+        let occurs_g = is_node(enc[g], used[g], src_enc);
         // The zero-length case attributes every graph the endpoint occurs in
         // (deterministic given the endpoint, unlike the chain-relative bits).
-        contrib[g] |= zero & occurs_g;
+        contributions[g] += zero * occurs_g as Field;
         occurs_any |= occurs_g;
     }
-    assert(!zero | occurs_any, "zero-length endpoint not a node of any committed graph");
+    assert(
+        zero * (1 - occurs_any as Field) == 0,
+        "zero-length endpoint not a node of any committed graph",
+    );
 
     // 6. Source attribution: exact w.r.t. the witnessed chain (chain-relative;
-    //    see module docs), in BOTH directions.
+    //    see module docs), in BOTH directions. A count is at most `D + 1`.
     for g in 0..K {
         assert(
-            attribution[g] == contrib[g],
+            attribution[g] == (contributions[g] != 0),
             "attribution does not match the witnessed chain's source graphs",
         );
     }
