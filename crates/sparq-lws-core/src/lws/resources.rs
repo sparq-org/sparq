@@ -958,7 +958,7 @@ fn negotiate_weighted<'a>(accept: Option<&str>, offered: &[&'a str]) -> Option<(
         let mut q_for: Option<(f32, u8)> = None;
         for r in &ranges {
             if let Some(spec) = r.specificity(offer) {
-                if q_for.is_none_or(|(_, s)| spec > s) {
+                if q_for.is_none_or(|(q, s)| spec > s || (spec == s && r.q > q)) {
                     q_for = Some((r.q, spec));
                 }
             }
@@ -5926,6 +5926,28 @@ mod tests {
         }
         let other = r#"application/ld+json; profile="urn:other""#;
         assert_eq!(negotiate_container(Some(other)).as_deref(), Some(LD_JSON));
+    }
+
+    #[test]
+    fn conneg_json_ld_weights_in_either_order() {
+        let profile = ld_json_lws_profile();
+        for (named, plain, expected) in [
+            ("0.2", "0.9", LD_JSON),
+            ("0.9", "0.2", profile.as_str()),
+            ("0.5", "0.5", profile.as_str()),
+            ("0", "1", LD_JSON),
+            ("1", "0", profile.as_str()),
+        ] {
+            let a = format!("{profile};q={named}");
+            let b = format!("{LD_JSON};q={plain}");
+            for accept in [format!("{a}, {b}"), format!("{b}, {a}")] {
+                assert_eq!(
+                    negotiate_container(Some(&accept)).as_deref(),
+                    Some(expected),
+                    "{accept}"
+                );
+            }
+        }
     }
 
     /// A list may be sent on several lines (RFC 9110 §5.3).
