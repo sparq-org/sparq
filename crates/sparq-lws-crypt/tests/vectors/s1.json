@@ -1,0 +1,26 @@
+{
+  "format": "s1-v1",
+  "about": "Plain byte number i is i mod 251. The data key is 32 bytes 07, wrapped as provider `fixed`, KEK `kek`, payload 40 bytes 01. The context is pod `https://pods.example/`, scheme `snapshot/a`.",
+  "vectors": [
+    {
+      "plain_length": 0,
+      "sealed_length": 90,
+      "sealed_sha256": "01a174d707ab7d3c34c753241de5076f3b4c52568980f47558449deb31471e76"
+    },
+    {
+      "plain_length": 100,
+      "sealed_length": 190,
+      "sealed_sha256": "98fc851bcfdd7116399de31eafe8442c2e1cc0cada9c3419e4913868caa106a7"
+    },
+    {
+      "plain_length": 65536,
+      "sealed_length": 65626,
+      "sealed_sha256": "82ee0a648d1e6a600dc68c190df0ee437ef8170908ee5477f827966e0600f32f"
+    },
+    {
+      "plain_length": 131075,
+      "sealed_length": 131197,
+      "sealed_sha256": "908379829ce2110452335598f23f458e364a22c5620824d873bba56cef6cb708"
+    }
+  ]
+}

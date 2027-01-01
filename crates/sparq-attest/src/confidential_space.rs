@@ -135,9 +135,14 @@ impl Jwks {
                 return Err(Rejected("JSON Web Key lacks kid, n or e"));
             };
             let decode = |text: &str| {
-                URL_SAFE_NO_PAD
+                let bytes = URL_SAFE_NO_PAD
                     .decode(text)
-                    .map_err(|_| Rejected("malformed JSON Web Key"))
+                    .map_err(|_| Rejected("malformed JSON Web Key"))?;
+                // RSA components are positive integers in minimal big-endian form.
+                if matches!(bytes.first(), None | Some(0)) {
+                    return Err(Rejected("malformed JSON Web Key"));
+                }
+                Ok(bytes)
             };
             if keys.iter().any(|known| known.kid == kid) {
                 return Err(Rejected("JSON Web Key Set repeats a key id"));
@@ -423,14 +428,29 @@ pub fn is_image_digest(text: &str) -> bool {
 /// accepted digests from its own policy.
 ///
 /// # Errors
-/// A token without a well-formed image digest.
+/// An oversized token or one without a well-formed image digest.
 pub fn stated_image_digest(token: &[u8]) -> Result<String, Rejected> {
+    #[derive(Deserialize)]
+    struct Report {
+        submods: Modules,
+    }
+    #[derive(Deserialize)]
+    struct Modules {
+        container: Image,
+    }
+    #[derive(Deserialize)]
+    struct Image {
+        image_digest: String,
+    }
+    if token.len() > MAX_TOKEN_BYTES {
+        return Err(Rejected("attestation token capacity"));
+    }
     std::str::from_utf8(token)
         .ok()
         .and_then(|token| token.split('.').nth(1))
         .and_then(|payload| URL_SAFE_NO_PAD.decode(payload).ok())
-        .and_then(|bytes| serde_json::from_slice::<Claims>(&bytes).ok())
-        .and_then(|claims| claims.submods?.container?.image_digest)
+        .and_then(|bytes| serde_json::from_slice::<Report>(&bytes).ok())
+        .map(|report| report.submods.container.image_digest)
         .filter(|digest| is_image_digest(digest))
         .ok_or(Rejected("attestation token states no image digest"))
 }

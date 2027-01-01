@@ -211,3 +211,19 @@ test("captions decode escapes and stay text", () => {
   const [st] = parseNTriples(`${ex("a")} ${ex("p")} "<b>x</b> \\"q\\"" .`).statements;
   assert.equal(graphTermLabel(st.o), '"<b>x</b> "q""');
 });
+
+test("escaped rdf:reifies still attaches the annotation to the described link", () => {
+  const predicate = REIFIES.replace("reifies", "\\u0072eifies");
+  const m = model([`_:r ${predicate} <<( ${ex("a")} ${ex("p")} ${ex("b")} )>>`]);
+  assert.deepEqual(links(m), ["a p b"]);
+  assert.equal(m.edges[0].annotations.length, 1);
+});
+
+test("a self link fits one node and a second predicate exceeds the edge limit", () => {
+  const m = model([
+    `${ex("a")} ${ex("p")} ${ex("a")}`,
+    `${ex("a")} ${ex("q")} ${ex("a")}`,
+  ], { maxNodes: 1, maxEdges: 1 });
+  assert.deepEqual(links(m), ["a p a"]);
+  assert.deepEqual([m.hiddenNodes, m.hiddenEdges], [0, 1]);
+});
