@@ -24,6 +24,21 @@ try {
   const home = `http://127.0.0.1:${server.address().port}/`;
   await page.goto(home);
 
+  // Intercept the fixture locally. The browser still performs the streaming fetch and digest.
+  let downloads = 0;
+  await page.route('https://list.example/issuers', (route) => {
+    downloads++;
+    return route.fulfill({ body: '[]', headers: { 'Access-Control-Allow-Origin': '*' } });
+  });
+  const lists = await page.evaluate(async () => {
+    const { openTrustListCache } = await import('/src/browser.js');
+    const cache = openTrustListCache({ maxBytes: 2 });
+    const load = () => cache.load('https://list.example/issuers', 'uT1PNoYwrqgwDVLtfmj7L5e0Sq02OEbqHPC8RFhICuUU');
+    return [await load(), await load()];
+  });
+  assert.equal(downloads, 1);
+  assert.deepEqual(lists.map((list) => list.content), ['uW10', 'uW10']);
+
   const first = await page.evaluate(async () => {
     const { issue, openHolder, openQueryRecord, openReplayStore, openVerifier } =
       await import('/src/browser.js');
@@ -34,7 +49,7 @@ try {
       seed: seed(),
       documents: [licence('adult', '1990-01-01'), licence('child', '2020-01-01')],
     });
-    const verifier = await openVerifier({ store: await openReplayStore('replay') });
+    const verifier = await openVerifier({ store: await openReplayStore('replay'), maxPending: 1 });
     const record = await openQueryRecord('queries');
     const holder = await openHolder({ record });
     const request = await verifier.request({
@@ -64,11 +79,16 @@ try {
     ]);
     clearInterval(timer);
     const late = now() - releaseAt;
-    const accepted = await verifier.verify(request, presentation);
+    // Both calls start in one task, before a worker reply can arrive.
+    const [accepted, busy] = await Promise.all([
+      verifier.verify(request, presentation),
+      verifier.verify(request, presentation).catch((error) => error.code),
+    ]);
     const queries = await record.queries(credentials[0]);
-    return { request, presentation, accepted, code, late, ticks, queries };
+    return { request, presentation, accepted, busy, code, late, ticks, queries };
   });
   assert.deepEqual(first.accepted, { answer: true });
+  assert.equal(first.busy, 'Busy');
   assert.equal(first.code, 'Refused');
   assert.equal(first.late, 0);
   assert.ok(first.ticks > 100, `${first.ticks} ticks`);

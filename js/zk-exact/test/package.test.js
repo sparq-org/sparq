@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import assert from 'node:assert/strict';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -8,6 +9,7 @@ import {
   openHolder,
   openReplayStore,
   openVerifier,
+  openTrustListCache,
   signStatusList,
 } from '../src/node.js';
 import { BIRTH_DATE, IS_ADULT, ORIGIN, STATUS_URL, licence, now, seed } from './licence.js';
@@ -157,6 +159,20 @@ describe('one request and its answer', () => {
     const presentation = await present(request, { trustList });
     const saved = JSON.parse(JSON.stringify(request));
     assert.deepEqual(await verifier.verify(saved, presentation), { answer: true });
+  });
+
+  test('cached issuer keys produce the same pinned request inputs', async (t) => {
+    const pinned = await verifier.pinIssuers('https://list.example/issuers', issuers);
+    const raw = Buffer.from(pinned.content.slice(1), 'base64url');
+    const digest = 'u' + createHash('sha256').update(raw).digest('base64url');
+    const fetch = t.mock.method(globalThis, 'fetch', async () => new Response(raw));
+    const cache = openTrustListCache({ maxBytes: raw.length });
+    assert.deepEqual(await cache.load(pinned.url, digest), pinned);
+    const trustList = await cache.load(pinned.url, digest);
+    assert.equal(fetch.mock.callCount(), 1);
+    const request = await ask({ trustList });
+    const presentation = await present(request, { trustList });
+    assert.deepEqual(await verifier.verify(request, presentation), { answer: true });
   });
 
   test('the report names what a query needs, and creating a wrong request fails', async () => {

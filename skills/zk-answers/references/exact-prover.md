@@ -86,3 +86,33 @@ Portable tables are bound to the validated key and matching local matrices. The 
 Both paths check every constraint before proving and self-verify before consent. SHAKE256 binds fresh OS entropy to the private assignment hash, public input, verifier pin and complete artifact digest.
 Each Groth16 blinder adds its own independent, rejection-sampled OS field mask to an offset reduced from 64 SHAKE256 bytes. Every hedge output is usable. With ideal OS draws the pair is exactly uniform even given the hedge.
 OS failures and exhausted mask retries abort proving. The hedge alone offers only computational protection under entropy reuse. Restoring all inputs including the OS draws can repeat the blinders.
+
+## Optional ARM64 library cross-build for Android and iOS
+
+From the workspace root on Linux, use the pinned Rust toolchain with Clang and LLVM 19
+(`clang`, `llvm-ar` and `llvm-readobj` on PATH). This smoke check builds Rust archives
+for both device targets without linking an application.
+
+```sh
+rustup target add aarch64-linux-android aarch64-apple-ios
+CRATE_CC_NO_DEFAULTS=1 TARGET_CC=clang TARGET_AR=llvm-ar \
+  CFLAGS_aarch64_linux_android=--target=aarch64-linux-android21 \
+  CFLAGS_aarch64_apple_ios=--target=arm64-apple-ios13.0 \
+  cargo build --locked --lib -p sparq-zk -p sparq-zk-exact --features blake3/pure \
+    --target aarch64-linux-android --target aarch64-apple-ios --keep-going
+
+for target in aarch64-linux-android aarch64-apple-ios; do
+  echo "$target"
+  llvm-readobj --file-headers "target/$target/debug/libsparq_zk_exact.rlib" |
+    grep -E '^(Format|Arch):' | sort -u
+done
+```
+
+Expect AArch64 ELF for Android and arm64 Mach-O for iOS. Selecting `sparq-zk` alongside
+`sparq-zk-exact` lets Cargo enable its direct dependency's existing `blake3/pure` feature for
+this invocation. This avoids the NEON C build that needs target headers. Explicit Clang
+targets replace the SDK-dependent defaults for the remaining SHA-2 assembly. Keep those
+flags local to this archive check. They do not establish minimum OS support.
+
+The archives are Rust inputs to a later build. App linking, platform bindings, signing
+and runtime behavior need separate checks with the platform toolchains.

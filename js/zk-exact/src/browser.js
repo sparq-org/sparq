@@ -1,6 +1,7 @@
 import { parties } from './api.js';
 
 export { ZkExactError } from './engine.js';
+export { openTrustListCache } from './trust-cache.js';
 export { openQueryRecord, openReplayStore } from './browser-stores.js';
 export const { openVerifier, openHolder, issue, signStatusList } = parties((receive, fail) => {
   const worker = new Worker(new URL('./browser-worker.js', import.meta.url), { type: 'module' });

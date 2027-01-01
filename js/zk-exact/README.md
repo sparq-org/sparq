@@ -65,11 +65,42 @@ const { answer, select } = await verifier.verify(session.request, presentation);
 [`index.d.ts`](index.d.ts) describes every option: pinned issuer lists, holder binding, status
 lists, data conditions and pseudonyms.
 
+### Download public issuer keys once
+
+Use trusted application configuration for **both** the HTTPS URL and digest. Never take them
+from an incoming request. Serve the raw bytes decoded from `verifier.pinIssuers(...).content`
+without reformatting. The pin is the SHA-256 of those bytes in multibase `u` (unpadded base64url
+with a leading `u`). Cross-origin servers must allow the page through CORS.
+
+```js
+import { openTrustListCache } from '@sparq-org/zk-exact';
+
+const cache = openTrustListCache({ maxBytes: 64 * 1024 });
+const trustList = await cache.load(config.url, config.digest, signal);
+const request = await verifier.request({ ...template, trustList });
+```
+
+Use a template without inline issuers. The optional signal is an AbortSignal. Rotate the trusted
+pin when the registry changes. Matching entries have no expiry or automatic freshness check.
+This unaudited helper checks byte integrity only. The existing engine still checks the list.
+
+Each cache keeps one in-memory buffer and allows one download at a time. Another miss rejects
+with `Busy`. A replacement uses a second buffer until the digest matches, so a failed refresh
+keeps the previous entry. Each buffer is bounded by the positive integer `maxBytes` up to the
+engine's 128 KiB ceiling. Fetch chunks, digest work space and returned strings are additional.
+No holder secrets or persistent storage are involved.
+
 ## ✨ Features
 
 - **One worker per party.** Proving does not block the page or the server. `close()` ends the
   worker. If the engine stops, for example without memory, open calls fail with the code `Engine`
   and the next call starts a new worker.
+- **Limit concurrent calls on mobile.** Use `await openVerifier({ store, maxPending: 2 })`
+  to bound how many calls this verifier sends to its worker at once. A positive safe integer
+  sets the limit. Omit it for the original unlimited behavior. Excess calls reject with
+  `Busy` before the worker copies their inputs. Wait for an outstanding call to finish before
+  retrying. A replay decision still occupies a slot until the final worker reply.
+  This limits queued copies per verifier, not input bytes, WebAssembly memory or other workers.
 - **One second for every outcome.** `present` settles in the second `releaseAt`, whether the person
   agrees, refuses or does not decide, and whether the credentials fit or not. The verifier then
   learns nothing from the time. Choose the second before you look at the wallet and leave time to
