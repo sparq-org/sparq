@@ -169,6 +169,7 @@ async fn failed_flush_retries_and_keeps_pending_data() {
     let agent = Agent {
         subject: "writer".into(),
         client: None,
+        issuer: None,
         origin: None,
     };
     relay.ticket([1; 32], "room", agent).await.unwrap();
@@ -217,6 +218,7 @@ async fn try_join_writer(relay: &Relay<Memory>, id: u8, subject: &str) -> Result
     let agent = Agent {
         subject: subject.into(),
         client: None,
+        issuer: None,
         origin: None,
     };
     relay.ticket([id; 32], "room", agent).await.unwrap();
@@ -1013,6 +1015,7 @@ async fn join_compacting_room(store: &Memory) -> (Relay<Memory>, Session) {
     let writer = Agent {
         subject: "writer".into(),
         client: None,
+        issuer: None,
         origin: None,
     };
     relay.ticket([72; 32], "room", writer).await.unwrap();
@@ -1403,6 +1406,7 @@ async fn failed_snapshot_confirmation_preserves_folded_files() {
                 Agent {
                     subject: "writer".into(),
                     client: None,
+                    issuer: None,
                     origin: None,
                 },
             )
@@ -1518,6 +1522,7 @@ async fn one_authors_retry_does_not_delay_other_authors() {
                 Agent {
                     subject: subject.into(),
                     client: None,
+                    issuer: None,
                     origin: None,
                 },
             )
@@ -1568,6 +1573,7 @@ async fn repersist_after_snapshot(failed: bool) {
     let agent = Agent {
         subject: "writer".into(),
         client: None,
+        issuer: None,
         origin: None,
     };
     relay.ticket([31; 32], "room", agent.clone()).await.unwrap();
@@ -1656,6 +1662,7 @@ async fn retry_reserves_retained_log_bytes() {
     let agent = Agent {
         subject: "writer".into(),
         client: None,
+        issuer: None,
         origin: None,
     };
     relay.ticket([41; 32], "room", agent.clone()).await.unwrap();
@@ -1725,6 +1732,7 @@ async fn compaction_checks_authority_and_backs_off_until_writer_set_changes() {
     let writer = Agent {
         subject: "writer".into(),
         client: None,
+        issuer: None,
         origin: None,
     };
     relay.ticket([51; 32], "room", writer).await.unwrap();
@@ -1752,6 +1760,7 @@ async fn compaction_checks_authority_and_backs_off_until_writer_set_changes() {
             Agent {
                 subject: "owner".into(),
                 client: None,
+                issuer: None,
                 origin: None,
             },
         )
@@ -1810,6 +1819,7 @@ async fn concurrent_reload_reservation(by_bytes: bool) {
             Agent {
                 subject: "owner".into(),
                 client: None,
+                issuer: None,
                 origin: None,
             },
         )
@@ -1823,6 +1833,7 @@ async fn concurrent_reload_reservation(by_bytes: bool) {
             Agent {
                 subject: "writer".into(),
                 client: None,
+                issuer: None,
                 origin: None,
             },
         )
@@ -1945,6 +1956,7 @@ async fn reload_retains_concurrent_flush_compaction_count() {
             Agent {
                 subject: "writer".into(),
                 client: None,
+                issuer: None,
                 origin: None,
             },
         )
@@ -1988,6 +2000,7 @@ async fn reload_retains_concurrent_flush_compaction_count() {
             Agent {
                 subject: "owner".into(),
                 client: None,
+                issuer: None,
                 origin: None,
             },
         )
@@ -2047,6 +2060,7 @@ async fn compaction_rechecks_authority_after_reload() {
             Agent {
                 subject: "writer".into(),
                 client: None,
+                issuer: None,
                 origin: None,
             },
         )

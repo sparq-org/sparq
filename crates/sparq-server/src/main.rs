@@ -12,6 +12,7 @@
 //!                [--max-subscriptions N] [--max-subscriptions-per-conn N]
 //!                [--complete]
 //!                [--service-allow HOST|*.SUFFIX]... [--service-allow-file PATH]
+//!                [--load-allow HOST|*.SUFFIX]... [--load-max-bytes N]
 //!                [--jsonld-document IRI PATH]...
 //!                [--cors-allow-origin ORIGIN]... [--cors-allow-origin-file PATH]
 //!                [--tls-cert FILE --tls-key FILE]
@@ -34,6 +35,8 @@
 //! `SPARQ_SERVICE_ALLOW` env var (comma/whitespace-separated). This is an SSRF guard: a
 //! `SERVICE` clause turns attacker-controlled query text into an outbound request from this
 //! host. See crates/sparq-server/README.md -> "SERVICE federation (egress allowlist)".
+//! `LOAD <http://…>` (`load-http` build feature) is the same, with a list of its own:
+//! `--load-allow` (repeatable) and `SPARQ_LOAD_ALLOW`.
 //!
 //! CORS (sq-o7o0, ASVS V14.5.3): by default the server emits NO CORS headers — it is a SPARQL
 //! DATA API, so a cross-origin browser `fetch` simply cannot read its responses (the safe
@@ -143,6 +146,10 @@
 //!                             query (the `K:<name>` keyword layer over canonical SPARQL), the server
 //!                             returns the CANONICAL SPARQL it expands to (it never executes it). Off
 //!                             by default                                 [off, env SPARQ_TERSE=1]
+//!   --terse-vectors FILE      (feature `terse-vectors`) the `.spqv` vector store for a
+//!                             `V("phrase")` that no label matches. Needs `--terse` and a
+//!                             `--persist` directory that already holds the database the vectors
+//!                             were built from                  [none, env SPARQ_TERSE_VECTORS]
 //!   --templates               [sq-lsp7k.10] (feature `templates`) serve the OPT-IN named
 //!                             parameterized-template REST surface: `GET /templates` lists,
 //!                             `PUT`/`GET`/`DELETE /templates/{name}` manage one definition,
@@ -577,6 +584,11 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
             // (it never executes it). Off by default (env SPARQ_TERSE=1).
             #[cfg(feature = "terse")]
             "--terse" => config.terse = true,
+            #[cfg(feature = "terse-vectors")]
+            "--terse-vectors" => {
+                let file = args.next().ok_or("--terse-vectors requires a file path")?;
+                config.terse_vectors = Some(file.into());
+            }
             // sq-lsp7k.10: OPT-IN named-parameterized-template REST surface — the
             // /templates store (list / PUT-GET-DELETE one definition / POST-invoke with typed
             // JSON arguments). Query invocations are read-gated; template writes and UPDATE
@@ -620,6 +632,16 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
             "--service-allow-file" => {
                 service_allow_file =
                     Some(args.next().ok_or("--service-allow-file requires a path")?);
+            }
+            // A host that `LOAD <http://…>` may read from. Repeatable, like --service-allow.
+            #[cfg(feature = "load-http")]
+            "--load-allow" => {
+                let host = args.next().ok_or("--load-allow requires a host/pattern")?;
+                config.load_allow.add(&host).map_err(|e| format!("--load-allow: {e}"))?;
+            }
+            #[cfg(feature = "load-http")]
+            "--load-max-bytes" => {
+                config.load_max_bytes = parse_flag(&mut args, "--load-max-bytes")?;
             }
             // A JSON-LD context or frame that requests may name in a Link header. Repeatable.
             #[cfg(feature = "jsonld")]
@@ -701,7 +723,9 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                     ""
                 };
                 // sq-vczh2: surface the OPT-IN terse-transpiler endpoint flag (feature terse).
-                let terse = if cfg!(feature = "terse") {
+                let terse = if cfg!(feature = "terse-vectors") {
+                    " [--terse [--terse-vectors FILE]]"
+                } else if cfg!(feature = "terse") {
                     " [--terse]"
                 } else {
                     ""
@@ -766,6 +790,10 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                      SERVICE <iri> reaches NOTHING unless the host is allowlisted via \
                      --service-allow / --service-allow-file / SPARQ_SERVICE_ALLOW \
                      (exact host or *.suffix wildcard) — an SSRF guard.\n  \
+                     LOAD <http://…> in an update (the `load-http` build feature) reads only \
+                     from the hosts in --load-allow / SPARQ_LOAD_ALLOW, with the same syntax \
+                     and checks, and at most --load-max-bytes (env SPARQ_LOAD_MAX_BYTES) for \
+                     one update.\n  \
                      RESTORE (the `backup` build feature): --restore FILE (env SPARQ_RESTORE) \
                      rehydrates the store from a backup artifact on start. Without --persist it is \
                      in-memory only. With --persist DIR, ADD --restore-persist (env \
@@ -1140,6 +1168,13 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         "SERVICE egress allowlist: {}",
         config.service_allow.display()
     );
+    #[cfg(feature = "load-http")]
+    if config.load_allow.is_empty() {
+        eprintln!("LOAD over HTTP: refused, no --load-allow host");
+    } else {
+        let (hosts, bytes) = (config.load_allow.display(), config.load_max_bytes);
+        eprintln!("LOAD over HTTP: from {hosts}, at most {bytes} bytes for one update");
+    }
     // sq-o7o0: surface the CORS posture at startup. Empty (the default) = no CORS
     // headers; configured = the exact first-party origins a browser may read responses from.
     eprintln!("CORS first-party origin allowlist: {}", config.cors_allow.display());

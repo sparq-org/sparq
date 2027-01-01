@@ -97,7 +97,8 @@ double/float handling may obsolete its in-circuit RNE parser for the *comparison
 (design §10 Q3) — but it was **not** the recorded blocker for the circuit work. The honest
 statement is: the circuit beads depended on the registry for their dispatch input, and any
 soundness reliance waits for the external audit (sq-qhy4); #637 is an adjacent,
-possibly-superseded building block, not a hard prerequisite.
+possibly-superseded building block, not a hard prerequisite. (The parser has since been built:
+`double_literal.nr`, [`zk-field-native-encoding.md`](zk-field-native-encoding.md) §14.2.)
 
 ## 2. The threat model these properties are stated against
 

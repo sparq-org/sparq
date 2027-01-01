@@ -868,17 +868,38 @@ mod tests {
             DeltaEnvelope::decode(&bytes, &admission(), &limits),
             Err(CrdtError::Oversized { .. })
         ));
-        // Item-count bounds too.
-        let limits = Limits { max_adds: 0, ..Limits::default() };
-        assert!(matches!(
-            DeltaEnvelope::decode(&sample().encode(), &admission(), &limits),
-            Err(CrdtError::Oversized { .. })
-        ));
-        let limits = Limits { max_removes: 0, ..Limits::default() };
-        assert!(matches!(
-            DeltaEnvelope::decode(&sample().encode(), &admission(), &limits),
-            Err(CrdtError::Oversized { .. })
-        ));
+        // The other bounds too.
+        let limits = Limits::default();
+        for limits in [
+            Limits { max_adds: 0, ..limits.clone() },
+            Limits { max_removes: 0, ..limits.clone() },
+            Limits { max_dots_per_remove: 0, ..limits.clone() },
+            Limits { max_quad_bytes: 8, ..limits.clone() },
+            Limits { max_clock_entries: 0, ..limits.clone() },
+            Limits { max_cloud_dots: 0, ..limits },
+        ] {
+            assert!(matches!(
+                DeltaEnvelope::decode(&bytes, &admission(), &limits),
+                Err(CrdtError::Oversized { .. })
+            ));
+        }
+    }
+
+    #[test]
+    fn decode_accepts_what_is_exactly_at_the_limits() {
+        let bytes = sample().encode();
+        let quads = sample().adds()[0].quad.as_str().len();
+        let limits = Limits {
+            max_envelope_bytes: bytes.len(),
+            max_adds: 1,
+            max_removes: 1,
+            max_dots_per_remove: 1,
+            max_quad_bytes: quads,
+            max_clock_entries: 1,
+            max_cloud_dots: 1,
+            ..Limits::default()
+        };
+        DeltaEnvelope::decode(&bytes, &admission(), &limits).unwrap();
     }
 
     #[test]

@@ -12,7 +12,7 @@ use oxrdf::{BlankNode, Literal, NamedOrBlankNode, Term, Variable};
 use rustc_hash::FxHashMap;
 use sparq_core::dict::{self, Id, NO_ID};
 use sparq_core::store::Pattern as IdPattern;
-use sparq_core::temporal::{ExactTemporal, ExactTimeline, Temporal};
+use sparq_core::temporal::{ExactTemporal, ExactTimeline, OtherTime, Temporal};
 use sparq_core::Graph;
 // sq-ev41x (epic sq-qonbz): the id-level numeric value tower (`Num` / `Dec` /
 // `ArithOp` / `RoundMode` and the XSD lexical helpers) now lives in the `sparq-substrate`
@@ -88,6 +88,10 @@ fn filter_reordering_allowed() -> bool {
 
 #[path = "numeric_capacity.rs"]
 mod numeric_capacity;
+#[cfg(feature = "sep-0002")]
+mod date_arithmetic;
+#[cfg(feature = "sep-0002")]
+mod date_functions;
 
 // ---- Cooperative query budget (T15 server hardening) -------------------------
 //
@@ -699,12 +703,17 @@ mod bind_join_run_grouping;
 mod compose;
 use self::compose::*;
 
+/// Joins of rows that do not all bind the shared variables.
+mod partial_keys;
+
 mod antijoin;
 use self::antijoin::*;
 
 /// Evaluation seeded from the keys of an already known operand.
 #[cfg(not(target_arch = "wasm32"))]
 mod restrict;
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod restrict_tests;
 #[cfg(not(target_arch = "wasm32"))]
 mod path_walk;
 #[cfg(not(target_arch = "wasm32"))]
@@ -728,6 +737,10 @@ use self::worker::WorkerState;
 
 mod aggregation;
 pub(crate) use self::aggregation::*;
+#[cfg(not(target_arch = "wasm32"))]
+mod integers;
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod integers_tests;
 #[cfg(not(any(target_arch = "wasm32", feature = "vectorized")))]
 mod id_groups;
 /// Whether the differentials of this crate walk every combination of their axes.
@@ -788,6 +801,8 @@ mod computed_tests;
 
 mod compiled;
 pub(crate) use self::compiled::*;
+mod binary_data;
+use self::binary_data::Binary;
 
 /// Whether a unary call to this IRI is an XSD constructor handled by the
 /// engine before consulting the extension function registry.
@@ -840,6 +855,8 @@ use self::terms::*;
 mod exact_decimal_tests;
 #[cfg(test)]
 mod wcoj_tests;
+#[cfg(test)]
+mod compressed_tests;
 #[cfg(test)]
 mod function_tests;
 /// sq-98w7z.1 — per-row builtin memoisation: (A) the REGEX/REPLACE
@@ -977,6 +994,8 @@ mod columnar_filter_seam;
 /// shared variable triggering the compatibility scan with bound-domain-overlap check).
 #[cfg(test)]
 mod minus_bindings_unit;
+#[cfg(test)]
+mod partial_keys_tests;
 /// Direct unit tests for `effective_boolean` / `ebv`: the three-valued logic gate
 /// used by every FILTER application. Pins the SPARQL 3VL contract at the function
 /// level so a mutation that collapses error→false or error→true is caught here.

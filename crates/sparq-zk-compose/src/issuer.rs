@@ -23,10 +23,11 @@
 //! - Leaves are the `2^D` key-set slots; leaf `i` = `key_set_leaf(K[i])`. The set
 //!   is committed in the verifier's chosen, fixed slot order (the RP's KeySet
 //!   iteration order). Slots past `K.len()` are padded with a fixed sentinel leaf
-//!   (`Fr::from(0)`) so a tree of any `2^D >= K.len()` is well-defined; a key can
-//!   never occupy a padding slot because a padding leaf is `0`, not a key hash
-//!   (`Poseidon2([x,y])` is never `0` for an on-curve non-identity key in
-//!   practice, and even if it were the membership proof binds the index).
+//!   (`Fr::from(0)`) so a tree of any `2^D >= K.len()` is well-defined. That no key
+//!   proves membership at a padding slot rests on Poseidon2: such a key needs
+//!   `Poseidon2([x,y]) = 0`, a preimage of zero that nobody can find. Neither the
+//!   host nor the circuit checks for it, and the proof's index doesn't exclude it,
+//!   because the index can't tell two equal leaves apart (#3782).
 //! - Internal node = `h2(left, right)`; fold pairwise up `D` levels to the root.
 //!
 //! # Scope (honest, mirrors `revocation`)
@@ -46,8 +47,7 @@
 //! digest that depends only on the level, not on data. The circuit relation
 //! (`key_set_membership::<D>`) is depth-generic and folds the path identically
 //! whichever host builder produced it — only the dense builder bounded the
-//! registry size. The compiled member is `d4` (16 slots) — see the verifier docs
-//! and the crate `STATUS`.
+//! registry size. The compiled members are `d4` (16 slots) and `d10` (1024 slots).
 
 use sparq_zk::field::{field_to_hex, Fr};
 use sparq_zk::poseidon2;
@@ -61,8 +61,8 @@ fn h2(a: Fr, b: Fr) -> Fr {
 }
 
 /// The padding leaf for key-set slots past `K.len()`: `Fr::from(0)`. A genuine
-/// key leaf is `Poseidon2([pk.x, pk.y])`; the membership proof additionally binds
-/// the index, so a padding slot is never a usable member.
+/// key leaf is `Poseidon2([pk.x, pk.y])`, so only a key that hashes to zero could
+/// use a padding slot. This rests on Poseidon2, no code checks it (see the module docs).
 fn padding_leaf() -> Fr {
     Fr::from(0u64)
 }

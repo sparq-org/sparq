@@ -20,11 +20,8 @@
 //!   deliberately invalid ones) used to dogfood the guardrails.
 //! - [`vocab`] — the `pkg:` IRIs as Rust constants, byte-pinned against the Turtle.
 //!
-//! The crate is `publish = false` and pulls in `sparq-shacl` only as a dev-dependency
-//! for the dogfooding validation test, so it does not change any shipped build (the
-//! ontology files are data, not code). The validation helpers below are gated behind
-//! the default-OFF `validate` feature so the lean default build of this crate is a
-//! pure data + constants crate.
+//! The crate is `publish = false`. The default build contains data and constants.
+//! The opt-in `validate` feature enables the validation helpers and pulls in `sparq-shacl`.
 
 pub mod literature;
 pub mod vocab;
@@ -78,7 +75,8 @@ pub const PKG_TRUST_GRAPH_FINDINGS: &str = include_str!("../ingest/trust-graph-f
 /// cargo feature so the default build of this crate carries no engine/SHACL code.
 #[cfg(feature = "validate")]
 pub mod validate {
-    use oxrdf::Triple;
+    use oxrdf::{BlankNode, NamedOrBlankNode, Term, Triple};
+    use std::collections::HashMap;
     use sparq_core::Graph;
     use sparq_shacl::{validate, ValidationReport};
 
@@ -96,18 +94,43 @@ pub mod validate {
     }
 
     /// Build one [`Graph`] from the concatenation of several Turtle documents
-    /// (each parsed independently so prefix scopes do not leak across documents),
-    /// resolving relative IRIs against `base`.
+    /// (each parsed independently so prefixes do not leak across documents). Relative IRIs
+    /// resolve against `base`. Equal blank node labels across documents identify the same
+    /// node, and duplicate triples collapse. An empty slice yields an empty graph.
+    ///
+    /// # Errors
+    ///
+    /// Returns the parser error for an invalid base or document.
     pub fn graph_from_turtle_docs(docs: &[&str], base: &str) -> Result<Graph, String> {
         let mut triples = Vec::new();
         for d in docs {
-            triples.extend(parse_turtle(d, base)?);
+            let mut local = HashMap::new();
+            for mut triple in parse_turtle(d, base)? {
+                scope_blanks(&mut triple, &mut local);
+                triples.push(triple);
+            }
         }
         Ok(sparq_shacl::graph_from_triples(triples))
     }
 
+    // A blank node label identifies the same node only within one document.
+    fn scope_blanks(triple: &mut Triple, local: &mut HashMap<BlankNode, BlankNode>) {
+        if let NamedOrBlankNode::BlankNode(b) = &mut triple.subject {
+            *b = local.entry(b.clone()).or_default().clone();
+        }
+        match &mut triple.object {
+            Term::BlankNode(b) => *b = local.entry(b.clone()).or_default().clone(),
+            Term::Triple(inner) => scope_blanks(inner, local),
+            _ => {}
+        }
+    }
+
     /// Load the PKG ontology + a set of instance documents into one data graph and
-    /// validate it against the PKG SHACL shapes. Returns the [`ValidationReport`].
+    /// and validate it against the PKG SHACL shapes. Violations appear in the report.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if any document fails to parse.
     pub fn validate_instances(instance_docs: &[&str]) -> Result<ValidationReport, String> {
         let base = "https://sparq.dev/ns/pkg/example#";
         let mut docs = vec![super::PKG_ONTOLOGY];
@@ -159,10 +182,10 @@ pub mod query {
     /// Load the PKG ontology + the ingested instances **plus** any number of
     /// caller-supplied extra Turtle documents into one queryable [`Graph`].
     ///
-    /// Each extra document is appended to the combined Turtle source verbatim, so it
-    /// MUST declare its own `@prefix` lines — Turtle prefix scope is per the running
-    /// parse, and a document that relies on a prefix from an earlier document is not
-    /// self-contained. The `kb:` / `pkg:` instances use absolute IRIs, so no base is
+    /// The loader appends the extra documents in order and parses the combined Turtle once.
+    /// Prefix declarations and blank node labels therefore carry over between documents.
+    /// Declare prefixes locally to keep each document self-contained. The `kb:` and `pkg:`
+    /// instances use absolute IRIs, so no base is
     /// needed. This is the seam the FO-KM benchmark (epic sq-mztg8, Metric 1) uses to
     /// load a foundational-ontology overlay TTL alongside the PKG before querying — the
     /// overlay's `rdfs:subClassOf` axioms then participate in `close`'s OWL-RL / RDFS
@@ -171,9 +194,10 @@ pub mod query {
         load_pkg_with_tree(None, extra_docs)
     }
 
-    /// [`load_pkg_with_extra`] with the graph of the current tree, as [`tree::load`] returns
-    /// it. Where the committed tier and the tree graph both describe a skill or a record,
-    /// the words of the tree graph win.
+    /// [`load_pkg_with_extra`] with optional Turtle from [`tree::TreeGraph::turtle`].
+    /// For every subject in that Turtle, the loader drops all committed `dcterms:title`,
+    /// `dcterms:abstract`, `skos:prefLabel` and `rdfs:comment` values before merging.
+    /// This applies even when the tree supplies no replacement for a value.
     pub fn load_pkg_with_tree(tree: Option<&str>, extra_docs: &[&str]) -> Result<Graph, String> {
         let combined = combine_pkg_docs(tree, extra_docs)?;
         Graph::load_str(&combined, "turtle")
@@ -200,7 +224,12 @@ pub mod query {
         Ok(combined)
     }
 
-    /// Run a SPARQL `SELECT` over the ingested PKG graph and return the result set.
+    /// Run a SPARQL SELECT or ASK query. ASK returns no variables and one empty row
+    /// for true or zero rows for false.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for other query forms or if parsing or evaluation fails.
     pub fn ask_pkg(graph: &Graph, sparql: &str) -> Result<QueryResult, String> {
         query(graph, sparql)
     }
@@ -234,7 +263,7 @@ pub mod query {
         /// axioms are part of the schema the closure saturates, so after this call the
         /// FO-typed `rdf:type` facts (e.g. `?task a fo:Process`) are **entailed** and
         /// directly queryable — the very thing the no-FO arm (which loads no overlay)
-        /// cannot answer. Each extra document must declare its own `@prefix` lines (see
+        /// cannot answer. Documents share prefix declarations (see
         /// [`super::load_pkg_with_extra`]).
         pub fn load_pkg_closed_with_extra(
             profile: Profile,

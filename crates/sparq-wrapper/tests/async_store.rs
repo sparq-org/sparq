@@ -356,16 +356,17 @@ fn wrapper_accessors_expose_the_backend_and_the_focus() {
 
 #[test]
 fn a_boxed_pinned_backend_stream_is_a_term_stream() {
+    fn poll<S: TermStream + Unpin>(stream: &mut S) -> Poll<Option<Result<Term, AsyncStoreError>>> {
+        poll_once(|cx| Pin::new(stream).poll_next(cx))
+    }
+
     let (state, store) = delayed_store(1);
     let stream = store.node(iri("alice")).out(&iri("knows")).into_values();
     // `Pin<Box<S>>` re-implements the trait, which is how a `!Unpin` backend
     // stream is made usable by the wrapper.
     let mut boxed: Pin<Box<dyn TermStream>> = Box::pin(stream);
 
-    assert!(poll_once(|cx| boxed.as_mut().poll_next(cx)).is_pending());
-    assert!(matches!(
-        poll_once(|cx| boxed.as_mut().poll_next(cx)),
-        Poll::Ready(Some(Ok(_)))
-    ));
+    assert!(poll(&mut boxed).is_pending());
+    assert!(matches!(poll(&mut boxed), Poll::Ready(Some(Ok(_)))));
     assert_eq!(state.emitted.get(), 1);
 }

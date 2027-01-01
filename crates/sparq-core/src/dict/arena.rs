@@ -456,6 +456,18 @@ mod tests {
         check(&arena, 0, &texts, |id| id);
         assert!(arena.slot(arena.len()).is_none());
         assert_eq!(arena.langs.entries.len(), 3);
+        let chunks: usize = arena.chunks.iter().map(Vec::capacity).sum();
+        let langs = size_of::<(u32, Box<str>)>() * arena.langs.entries.capacity()
+            + "en".len()
+            + "ar--rtl".len()
+            + arena.langs.ids.allocation_size();
+        assert_eq!(
+            arena.heap_bytes(),
+            16 * arena.slots.capacity()
+                + size_of::<Vec<u8>>() * arena.chunks.capacity()
+                + chunks
+                + langs
+        );
         let copy = arena.clone();
         arena.shrink_to_fit();
         check(&arena, 0, &texts, |id| id);

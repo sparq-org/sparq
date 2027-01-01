@@ -15,16 +15,29 @@ fn strict_parse_reports_predeclared_prefixes_and_default_base() {
     assert_eq!(outcome.base, DEFAULT_BASE);
 }
 
+/// The error points at the name, not at what follows it.
 #[test]
 fn undeclared_prefix_has_stable_code_and_display_position() {
-    let error = parse_strict("shape nope:S {\n}\n", DEFAULT_BASE)
-        .expect_err("strict parser should reject an undeclared prefix");
-
-    assert_eq!(error.code, Some("UNDECLARED_PREFIX"));
-    assert!(
-        error.to_string().contains("line 1"),
-        "position missing from {error}"
-    );
+    for (document, line, column) in [
+        ("shape nope:S {\n}\n", 1, 7),
+        ("shape nope:\n{ }", 1, 7),
+        ("shape <s> {\n  <p> @nope:S .\n}", 2, 7),
+        ("shape <s> {\n  <p> @nope: .\n}", 2, 7),
+        (
+            "shape <s> {\n  <p>\n    nope:C # its class\n    [1..1] .\n}",
+            3,
+            5,
+        ),
+        ("shape <s> {\n  message='é'^^nope:d .\n}", 2, 17),
+    ] {
+        for parse in [parse_strict, parse_extended] {
+            let error = parse(document, DEFAULT_BASE).expect_err(document);
+            assert_eq!(error.code, Some("UNDECLARED_PREFIX"), "{document}");
+            assert_eq!((error.line, error.column), (line, column), "{document}");
+            let shown = format!("line {line}:{column}");
+            assert!(error.to_string().contains(&shown), "{error}");
+        }
+    }
 }
 
 #[test]

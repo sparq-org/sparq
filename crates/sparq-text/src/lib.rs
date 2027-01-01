@@ -71,12 +71,12 @@ pub mod vocab {
     /// exactly `text:phrase "foo bar"`.
     pub const NEAR: &str = "http://sparq.dev/text#near";
     /// `?lit text:slop N` — sets the proximity gap budget for the `text:near`
-    /// on the same subject variable in the same basic graph pattern (a
-    /// non-negative `xsd:integer`). Only meaningful alongside `text:near`.
+    /// on the same subject variable in the same basic graph pattern. The literal’s
+    /// lexical form must parse as a `u32`.
     pub const SLOP: &str = "http://sparq.dev/text#slop";
     /// `?lit text:score ?s` — binds the relevance score of `?lit`'s match: the
-    /// BM25 score for a `text:matches`/`text:matchesAny`, or the proximity score
-    /// for a `text:near` (`1/(1+gap)`). Must accompany exactly one such scored
+    /// BM25 score for `text:matches`, `text:matchesAny` or `text:fuzzy` (with `fuzzy`),
+    /// or `1/(1+gap)` for `text:near`. Must accompany exactly one
     /// match on the same subject variable in the same basic graph pattern. NOT
     /// valid for `text:phrase` (boolean adjacency, unscored).
     pub const SCORE: &str = "http://sparq.dev/text#score";

@@ -41,6 +41,12 @@
   features: "terse"
   test: true
 
+# `V("phrase")` in `terse` with a data file, an index directory and a vector store.
+- name: "sparq-cli (terse-vectors)"
+  crate: "sparq-cli"
+  features: "terse-vectors"
+  test: true
+
 # sq-8ju74: the HDT loader hook (`hdt`) + the `to-hdt` exporter (`hdt-write`,
 # which implies `hdt`). Both suites were SILENT GAPS before this leg: tests/hdt_cli.rs
 # (`#[cfg(feature = "hdt")]`) and tests/hdt_write_cli.rs (`#[cfg(feature = "hdt-write")]`)
@@ -156,4 +162,11 @@
 - name: "sparq-cli (reason-profile — per-rule reasoning cost)"
   crate: "sparq-cli"
   features: "reason-profile"
+  test: true
+
+# The `ask` subcommand. tests/ask_cli.rs takes the model's replies from a server on the loopback
+# address and from recorded files.
+- name: "sparq-cli (ask)"
+  crate: "sparq-cli"
+  features: "ask"
   test: true

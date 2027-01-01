@@ -135,6 +135,10 @@ rayon = "1"
 # tree transitively (via oxttl); promoted to a direct dep behind sparq-core's `parallel`
 # feature so the wasm build (no `parallel`) does not pull it.
 memchr = "2"
+# Everything of the library but `perf-literal`, its search for literal prefixes and its
+# Aho-Corasick automaton. That part only helps with long texts and is a large piece of a
+# browser bundle, so the crates add it for native targets only.
+regex = { version = "1", default-features = false, features = ["std", "unicode", "perf-backtrack", "perf-cache", "perf-dfa", "perf-inline", "perf-onepass"] }
 # Memory-mapped on-disk indexes (out-of-core, native only) — query datasets larger
 # than RAM by letting the OS page in only the working set.
 memmap2 = "0.9"
