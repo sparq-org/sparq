@@ -789,12 +789,21 @@ fn extended_typed_boolean_zero() {
 }
 
 #[test]
-fn extended_typed_negative_zero() {
-    compare_typed_literal(
-        &format!("{PREFIX}SELECT (SUM(?v) = LITERAL AS ?ok) WHERE {{ {FACT} FILTER(?v > 10 && EXISTS {{ ?p :stop :yes }}) }}"),
-        &format!(r#""-0"^^<{INTEGER}>"#),
-        "0",
-    );
+fn extended_typed_integer_zero() {
+    for digits in ["-0", "-00", "-000", "+00", "000"] {
+        let literal = format!(r#""{digits}"^^<{INTEGER}>"#);
+        for op in ["=", "!="] {
+            for expr in [
+                format!("SUM(?v) {op} LITERAL"),
+                format!("LITERAL {op} SUM(?v)"),
+            ] {
+                let template = format!(
+                    "{PREFIX}SELECT ({expr} AS ?ok) WHERE {{ {FACT} FILTER(?v > 10 && EXISTS {{ ?p :stop :yes }}) }}"
+                );
+                compare_typed_literal(&template, &literal, "0");
+            }
+        }
+    }
 }
 
 #[test]
@@ -814,6 +823,13 @@ fn extended_typed_comparisons_require_the_right_datatype_and_value() {
         r#""-0"^^<http://www.w3.org/2001/XMLSchema#decimal>"#.to_owned(),
         format!(r#""-1"^^<{INTEGER}>"#),
         format!(r#""-"^^<{INTEGER}>"#),
+        format!(r#""+"^^<{INTEGER}>"#),
+        format!(r#"""^^<{INTEGER}>"#),
+        format!(r#""--0"^^<{INTEGER}>"#),
+        format!(r#""++0"^^<{INTEGER}>"#),
+        format!(r#""+-0"^^<{INTEGER}>"#),
+        format!(r#""-+0"^^<{INTEGER}>"#),
+        format!(r#""٠"^^<{INTEGER}>"#),
     ] {
         let text = format!(
             "{PREFIX}SELECT (SUM(?v) = {literal} AS ?ok) WHERE {{ {FACT} FILTER EXISTS {{ ?p :stop :yes }} }}"
