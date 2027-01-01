@@ -74,11 +74,11 @@ jobs:
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: 22
-      - name: Install tomlkit (for test_publish_strip.py)
+      - name: Install tomlkit and pyoxigraph for script tests
         if: steps.scope.outputs.tools != 'false'
         run: |
           python3 -m pip install --quiet --target "$RUNNER_TEMP/python" \
-            --require-hashes -r .github/requirements/publish-strip.txt
+            --require-hashes -r .github/requirements/publish-strip.txt -r .github/requirements/mpc-mascot.txt
           echo "PYTHONPATH=$RUNNER_TEMP/python" >> "$GITHUB_ENV"
       - name: Install typos
         if: steps.scope.outputs.docs != 'false'
@@ -197,6 +197,12 @@ jobs:
           # needs: crates/sparq-lws-core/src/** crates/sparq-server/src/** crates/sparq-solid/src/**
           # needs: crates/sparq-zk-exact/src/**
           python3 scripts/tests/test_ci_fast_scope.py
+
+          # Require the RDF dependency so the SELECT cases cannot silently skip.
+          # needs: tools
+          python3 -c "import pyoxigraph"
+          python3 scripts/tests/test_mpc_mascot_preflight.py
+          python3 scripts/tests/test_mpc_mascot_select.py
 
           # SUITES THAT ALSO READ A PART OF THE TREE.
           # needs: tools crates/sparq-geo/** bench/geo/**
