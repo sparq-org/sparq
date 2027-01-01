@@ -638,6 +638,73 @@ mod tests {
     use std::sync::Arc;
     use std::time::Duration;
 
+    /// Only what the trait asks of every store.
+    struct Listed(Vec<BlobEntry>);
+
+    #[async_trait]
+    impl BlobStore for Listed {
+        async fn put(&self, _: &str, _: Bytes) -> Result<(), BlobError> {
+            unreachable!()
+        }
+
+        async fn get(&self, _: &str) -> Result<Bytes, BlobError> {
+            unreachable!()
+        }
+
+        async fn exists(&self, _: &str) -> Result<bool, BlobError> {
+            unreachable!()
+        }
+
+        async fn delete(&self, _: &str) -> Result<(), BlobError> {
+            unreachable!()
+        }
+
+        async fn list(&self) -> Result<Vec<BlobEntry>, BlobError> {
+            Ok(self.0.clone())
+        }
+
+        async fn delete_if_unchanged(&self, _: &str, _: u64) -> Result<bool, BlobError> {
+            unreachable!()
+        }
+    }
+
+    #[tokio::test]
+    async fn a_store_that_only_lists_finds_one_key() {
+        let entry = |key: &str, generation| BlobEntry {
+            key: key.into(),
+            last_modified: None,
+            generation: Some(generation),
+        };
+        let store = Listed(vec![entry("a", 1), entry("b", 2), entry("c", 3)]);
+        let found = store.stat("b").await.unwrap().unwrap();
+        assert_eq!((found.key.as_str(), found.generation), ("b", Some(2)));
+        assert!(store.stat("d").await.unwrap().is_none());
+        let listed = store.list_stream().await.unwrap();
+        let listed: Vec<_> = futures_util::StreamExt::collect(listed).await;
+        assert_eq!(listed.len(), 3);
+    }
+
+    /// What the service pool holds follows a replacement by a smaller or a larger body.
+    #[test]
+    fn the_pool_counts_the_bytes_of_the_newest_body() {
+        let blob = |body: &'static [u8]| StoredBlob {
+            body: Bytes::from_static(body),
+            last_modified: SystemTime::UNIX_EPOCH,
+            generation: 0,
+        };
+        let key = format!("{}k", crate::store::POOLED_BLOB_KEY_MARK);
+        let mut entries = Entries::default();
+        for (body, bytes) in [(&b"1234567"[..], 7), (b"123", 3), (b"12345", 5)] {
+            entries.insert(key.clone(), blob(body));
+            entries.insert("content".into(), blob(body));
+            assert_eq!(entries.pooled(), (1, bytes));
+        }
+        entries.remove("content").unwrap();
+        assert_eq!(entries.pooled(), (1, 5));
+        entries.remove(&key).unwrap();
+        assert_eq!(entries.pooled(), (0, 0));
+    }
+
     #[tokio::test]
     async fn two_writes_acquire_strictly_increasing_generations() {
         // Finding 2 (the write-order contract): each successive write must observe a STRICTLY GREATER

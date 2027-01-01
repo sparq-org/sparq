@@ -468,6 +468,7 @@ mod tests {
         assert!(!store.unsubscribe(subscription));
         store.node(alice).insert(name, literal("silent")).unwrap();
         assert_eq!(seen.borrow().len(), 4);
+        assert_eq!(store.into_graph().len(), 1);
     }
 
     #[test]

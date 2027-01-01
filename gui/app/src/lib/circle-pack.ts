@@ -39,7 +39,7 @@ export function packSiblings(radii: readonly number[], gap: number): Circle[] {
 
 function nearestFreeSpot(placed: readonly Circle[], r: number, gap: number): Circle {
   // The centre of area so far, so a lopsided first pair does not pull the cluster sideways.
-  const area = placed.reduce((sum, c) => sum + c.r * c.r, 0);
+  const area = placed.reduce((sum, c) => sum + c.r * c.r, 0) || 1;
   const cx = placed.reduce((sum, c) => sum + c.x * c.r * c.r, 0) / area;
   const cy = placed.reduce((sum, c) => sum + c.y * c.r * c.r, 0) / area;
   let best: Circle | null = null;

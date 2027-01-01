@@ -85,6 +85,12 @@ pub(super) fn synced_len(path: &Path) -> Option<usize> {
     })
 }
 
+/// Whether this thread records what is synced.
+#[cfg(feature = "parallel")]
+pub(super) fn is_recording() -> bool {
+    IMAGES.with(|images| images.borrow().is_some())
+}
+
 pub(super) fn stop() {
     IMAGES.with(|state| *state.borrow_mut() = None);
 }

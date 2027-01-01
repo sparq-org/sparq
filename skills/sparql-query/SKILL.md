@@ -230,6 +230,13 @@ per-comparison reparsing. Forks start with an empty memo; dictionary appends ext
 initialized entries only for new temporal IDs. Cold mmap lookup still scans temporal
 flags and parses all cached temporal literals; selective cold-read performance remains
 unmeasured. See [cache work and benchmark scope](temporal-cache-work.md).
+
+`xsd:time`, the three duration datatypes and the Gregorian ones (`xsd:gYear`, ...) also
+compare by value, outside that cache: `"PT60M"^^xsd:duration = "PT1H"^^xsd:duration`.
+The order is the partial one of XSD, so `<` between `P1M` and `P30D` is an error, as is
+any comparison of a time with a zone against one without at most 14 hours away. `ORDER BY`,
+`MIN` and `MAX` place such pairs deterministically. Durations of all three datatypes sort
+together. `xsd:hexBinary` and `xsd:base64Binary` still compare by their text.
 SECONDS preserves all validated
 fractional digits as an xsd:decimal result; this does not expand finite decimal
 arithmetic. See [exact temporal scope](../zk-query-proofs/references/exact-temporals.md).
@@ -552,7 +559,10 @@ subtype facets, including `xsd:byte` range, separately from arithmetic capacity.
 A huge valid integer can be numeric while an operation exceeds the existing
 `i64`/`i128` value tower. Integer casts use the existing `i64` output range and
 truncate toward zero; out-of-range casts become expression errors (unbound BIND
-or projected cells, excluded FILTER rows). `SUBSTR` requires valid integer or derived
+or projected cells, excluded FILTER rows). `xsd:string` of a double or float has plain
+digits from 0.000001 up to below 1000000 (`xsd:string(1.5e2)` is `"150"`) and the
+canonical form otherwise (`"1.0E7"`); `STR` keeps the form of the literal. `xsd:dateTime`
+of an `xsd:date` is its midnight. `SUBSTR` requires valid integer or derived
 integer start/length operands, rejecting decimal, float, double and invalid facets.
 This follows SPARQL's declared integer argument signature; the linked XPath
 `substring` function has a wider numeric signature, so this is an explicit
@@ -1027,8 +1037,35 @@ SPARQL Update `USING` identity behavior.
 - **`update` vs `update_in_place` vs `update_in_place_atomic`** — `update` returns a fresh `Graph`
   (input borrowed, untouched, atomic by construction); `update_in_place(&mut g, …)` mutates via the
   delta overlay (call `Graph::compact` periodically) but is NON-atomic on error; `update_in_place_atomic`
-  forks-and-seals so an in-place mutation is all-or-nothing. `LOAD` only resolves `file://`; set the
-  base dir with `with_load_base(path, || update(...))`.
+  forks-and-seals so an in-place mutation is all-or-nothing.
+- <a id="load"></a>**`LOAD`** reads nothing without permission. For `file://`, set the base directory:
+  `with_load_base(path, || update(...))`. For `http://` and `https://`, build with the feature
+  `load-http` (not in the default set, not on wasm) and name the hosts:
+
+  ```rust,ignore
+  use sparq_engine::{update_in_place, with_load_http, LoadHttp};
+  let policy = LoadHttp::new(true, ["data.example.org".to_string()]); // these hosts, and no others
+  with_load_http(policy, || update_in_place(&mut g, "LOAD <https://data.example.org/people.ttl>"))?;
+  ```
+
+  - The entries and address checks are those of `SERVICE` below, for redirects too, but permission
+    for one is none for the other. With `false` instead of `true`, every other host with a public
+    address is allowed too.
+  - When `with_load_http` installs a policy, the engine reads each HTTP document once before
+    the first operation.
+    If a read fails, the update makes no changes unless the failed operation is `LOAD SILENT`,
+    which skips that document. Without a policy or preloaded documents, the engine refuses
+    HTTP `LOAD` when it reaches that operation. In that case, `update_in_place` keeps earlier
+    changes, just as it does when a `file://` read fails.
+  - `max_bytes` (64 MiB) and `timeout` (30 seconds, or less with the deadline of the `QueryBudget`)
+    hold for all documents of an update together. The loaded triples count for `max_rows` and
+    `max_bytes` of the budget.
+  - `Content-Type` decides the format, then the extension, and otherwise it is Turtle. RDF/XML and
+    JSON-LD need the features `rdfxml` and `jsonld` of `sparq-core`. Named graphs in a document are
+    merged, as for a file.
+  - If updates run one at a time, read before it is their turn: `policy.read_documents(sparql,
+    &budget)?` gives `Some(documents)`, or `None` if the update names none, and
+    `with_loaded_documents(&documents, || update_in_place(...))` fetches nothing.
 - **SPARQL `SERVICE` federation** is the non-default `service` cargo feature (pulls `ureq`; off on
   wasm). Internally the SERVICE client (HTTP transport, SPARQL-Results JSON/XML parse, bound-join
   batching, SSRF egress policy) is housed in the `sparq-engine-service` sub-crate (published only to satisfy `sparq-engine`'s
@@ -1037,7 +1074,8 @@ SPARQL Update `USING` identity behavior.
   `…SERVICE_EGRESS_REFUSED_MARKER` / `…allowlist_entry_permits` paths below are unchanged and remain
   the supported surface. The XML results reader matches elements by namespace as well as name: an
   element in another namespace (or with an undeclared prefix) is ignored, and a response with no
-  `xmlns` at all is still read as results XML.
+  `xmlns` at all is still read as results XML. A response that ends early or
+  holds no `<results>` (an HTML page) is an error, not a shorter or empty answer.
   When enabled, outbound `SERVICE` fetches go through a **default-deny SSRF egress filter**:
   an endpoint that resolves to a loopback / RFC1918 / link-local (incl. the `169.254.169.254`
   cloud-metadata IP) / unique-local / unspecified address is refused (checked on the *resolved* IP,

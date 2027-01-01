@@ -162,38 +162,23 @@ pub fn missing_intervals(
         let have_clock = have.clock().get(origin).copied().unwrap_or(0);
         let remote_clock = remote.clock().get(origin).copied().unwrap_or(0);
         // Contiguous part: (remote_clock, have_clock] minus the remote cloud.
-        if have_clock > remote_clock {
-            // `cursor` is the next unaccounted sequence; `None` once it would
-            // exceed u64::MAX (exhausted — no successor exists, so nothing more
-            // can be missing for this origin). `remote_clock < have_clock <=
-            // u64::MAX` here, so the initial `+ 1` cannot overflow.
-            let mut cursor: Option<u64> = Some(remote_clock + 1);
-            for dot in remote.cloud() {
-                if dot.replica() != origin {
-                    continue;
-                }
-                let Some(cur) = cursor else { break };
-                let counter = dot.counter();
-                if counter < cur || counter > have_clock {
-                    continue;
-                }
-                if counter > cur {
-                    push(origin, cur, counter - 1);
-                }
-                // Advance past this remote-known dot; a dot at u64::MAX has no
-                // successor, so the origin is exhausted (skip the trailing
-                // interval rather than wrapping to an invalid `first == 0`).
-                cursor = counter.checked_add(1);
+        let mut held = remote_clock;
+        for dot in remote.replica_cloud(origin) {
+            let counter = dot.counter();
+            if counter > have_clock {
+                break;
             }
-            if let Some(cur) = cursor {
-                if cur <= have_clock {
-                    push(origin, cur, have_clock);
-                }
+            if counter - held > 1 {
+                push(origin, held + 1, counter - 1);
             }
+            held = counter;
+        }
+        if held < have_clock {
+            push(origin, held + 1, have_clock);
         }
         // Sparse part: this side's cloud dots for the origin.
-        for dot in have.cloud() {
-            if dot.replica() == origin && !remote.contains(dot) {
+        for dot in have.replica_cloud(origin) {
+            if !remote.contains(dot) {
                 push(origin, dot.counter(), dot.counter());
             }
         }
@@ -378,6 +363,23 @@ mod tests {
     }
 
     #[test]
+    fn hello_decode_refuses_more_than_its_limit() {
+        let bytes = SyncHello::new(admission().dataset, admission().epoch, summary(&[(b"a", 1)]))
+            .encode();
+        let decode = |max_hello_bytes| {
+            let limits = Limits { max_hello_bytes, ..Limits::default() };
+            SyncHello::decode(&bytes, &admission(), &limits)
+        };
+        assert!(decode(bytes.len()).is_ok());
+        for max in [bytes.len() - 1, 1] {
+            assert!(matches!(
+                decode(max),
+                Err(CrdtError::Oversized { what: "hello bytes", max: m, .. }) if m == max
+            ));
+        }
+    }
+
+    #[test]
     fn hello_decode_rejects_wrong_dataset_epoch_version_and_noncanonical() {
         let bytes = SyncHello::new(dataset(), 3, summary(&[])).encode();
         let other = Admission::new(DatasetId::new("https://example.test/other").unwrap(), 3);
@@ -426,6 +428,21 @@ mod tests {
                 SequenceInterval { origin: rid(b"a"), first: 4, last: 5 },
             ]
         );
+        // A gap of one dot counts, also between larger numbers.
+        let remote = summary(&[(b"a", 1), (b"a", 2), (b"a", 3), (b"a", 5)]);
+        assert_eq!(
+            missing_intervals(&have, &remote),
+            vec![SequenceInterval { origin: rid(b"a"), first: 4, last: 4 }]
+        );
+        // Two in a row leave no gap between them.
+        let remote = summary(&[(b"a", 1), (b"a", 3), (b"a", 4)]);
+        assert_eq!(
+            missing_intervals(&have, &remote),
+            vec![
+                SequenceInterval { origin: rid(b"a"), first: 2, last: 2 },
+                SequenceInterval { origin: rid(b"a"), first: 5, last: 5 },
+            ]
+        );
     }
 
     #[test]
@@ -439,6 +456,15 @@ mod tests {
                 SequenceInterval { origin: rid(b"a"), first: 2, last: 2 },
                 SequenceInterval { origin: rid(b"a"), first: 5, last: 5 },
                 SequenceInterval { origin: rid(b"b"), first: 2, last: 2 },
+            ]
+        );
+        // Sparse dots in a row merge into one interval, those of two origins don't.
+        let have = summary(&[(b"a", 3), (b"a", 4), (b"b", 5)]);
+        assert_eq!(
+            missing_intervals(&have, &remote),
+            vec![
+                SequenceInterval { origin: rid(b"a"), first: 3, last: 4 },
+                SequenceInterval { origin: rid(b"b"), first: 5, last: 5 },
             ]
         );
         // Adjacent contiguous + sparse runs merge into one interval.
