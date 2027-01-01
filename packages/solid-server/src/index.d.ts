@@ -48,7 +48,8 @@ export interface SolidPodOptions {
 export interface DispatchRequest {
   /** HTTP method; defaults to GET. */
   method?: string;
-  /** Origin-form request target including any query string; defaults to "/". */
+  /** Request target including any query string; defaults to "/". Of an absolute URL only the
+   *  path and query are used. */
   url?: string;
   /** Flat name/value pairs; repeated fields stay repeated. Defaults to none. */
   rawHeaders?: readonly string[];
@@ -84,6 +85,19 @@ export interface AuthenticateRequestView {
   headersDistinct: Record<string, string[]>;
 }
 
+/** Resolves to the verified WebID, or to `undefined` for an anonymous request. */
+export type Authenticate = (
+  view: AuthenticateRequestView,
+) => string | undefined | Promise<string | undefined>;
+
+/** A response in wasm memory; `copyWasmResponse` copies and frees it. */
+export interface WasmResponse {
+  readonly status: number;
+  readonly headers: readonly string[];
+  readonly body: Uint8Array;
+  free?(): void;
+}
+
 export interface WasmPod {
   handleRequest(
     method: string,
@@ -91,34 +105,48 @@ export interface WasmPod {
     headers: readonly string[],
     body: Uint8Array,
     authenticatedWebid?: string,
-  ): Promise<unknown>;
+  ): Promise<WasmResponse>;
   free?(): void;
 }
 
 /** Wrap a pod factory in a trap-recovering, transport-agnostic dispatcher. */
 export function createPodDispatcher(
   makePod: () => WasmPod,
-  opts: { authenticate: (view: AuthenticateRequestView) => Promise<string | undefined> },
+  opts: { authenticate: Authenticate },
 ): { dispatch(request: DispatchRequest): Promise<DispatchResult>; free(): void };
 
 /** Attach the trap-recovering dispatcher to a fresh Node `http.Server`. */
 export function attachTrapRecoveryHandler(
   makePod: () => WasmPod,
-  opts: { authenticate: (view: AuthenticateRequestView) => Promise<string | undefined> },
+  opts: { authenticate: Authenticate },
 ): { server: SolidHttpServer; freePod: () => void };
 
 /** True when an error is a `WebAssembly.RuntimeError` trap that poisons the instance. */
 export function isWasmTrap(error: unknown): boolean;
 
 /** The raw wasm pod class (construct only after wasm init — `createSolidPod` handles that). */
-export const SolidServer: new (baseUrl: string, ownerWebid: string) => WasmPod & {
+export class SolidServer implements WasmPod {
+  constructor(baseUrl: string, ownerWebid: string);
+  /** A pod that `snapshot()` can save, restored from an earlier snapshot; empty for a new pod. */
+  static withSnapshot(baseUrl: string, ownerWebid: string, snapshot: Uint8Array): SolidServer;
+  handleRequest(
+    method: string,
+    url: string,
+    headers: readonly string[],
+    body: Uint8Array,
+    authenticatedWebid?: string,
+  ): Promise<WasmResponse>;
+  /** The contents of a `withSnapshot` pod; `undefined` for any other. */
+  snapshot(): Uint8Array | undefined;
+  /** Grows with every change to a `withSnapshot` pod. */
+  snapshotRevision(): number;
   free(): void;
-};
+}
 
 // http.js building blocks (byte-faithful request/response adaptation).
 export const MAX_BODY_BYTES: number;
 export class RequestBodyTooLargeError extends Error {}
 export function flattenRequestHeaders(rawHeaders: readonly unknown[]): string[];
 export function readRequestBody(request: IncomingMessage): Promise<Uint8Array>;
-export function copyWasmResponse(response: unknown): DispatchResult;
+export function copyWasmResponse(response: WasmResponse): DispatchResult;
 export function writeNodeResponse(response: ServerResponse, result: DispatchResult): void;

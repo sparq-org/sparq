@@ -58,7 +58,7 @@ async function main() {
   process.stdout.write(`${JSON.stringify({
     event: 'listening',
     url: `${server.scheme ?? 'http'}://127.0.0.1:${address.port}`,
-    baseUrl: parsed.options.baseUrl ?? `http://127.0.0.1:${address.port}`,
+    baseUrl: new URL(parsed.options.baseUrl ?? `http://127.0.0.1:${address.port}`).origin,
     ...(server.child ? {
       protocol: parsed.options.protocol ?? 'solid',
       auth: 'native',

@@ -4,10 +4,8 @@
 // core package keeps its single runtime dependency. Registered without `fastify-plugin` on
 // purpose: the plugin's content-type parsers and error handler stay encapsulated in its own
 // context and never leak onto sibling application routes.
-import { MAX_BODY_BYTES } from './http.js';
+import { MAX_BODY_BYTES, bodyTooLargeResponse } from './http.js';
 import { createSolidPod } from './index.js';
-
-const TEXT_PLAIN = 'text/plain; charset=utf-8';
 
 /** Group flat name/value response pairs into the object shape `reply.headers()` accepts,
  *  with repeated fields (`Link`, `Vary`, ...) preserved as array values. */
@@ -68,9 +66,23 @@ export async function solidPod(fastify, options = {}) {
     },
   );
 
-  fastify.setErrorHandler((error, _request, reply) => {
+  // Fastify refuses a `content-type` that is not `type/subtype` before any parser runs. The pod
+  // decides about it, from the raw header.
+  fastify.addHook('onRequest', async (request) => {
+    const { headers } = request.raw;
+    if (headers['content-type'] !== undefined) headers['content-type'] = 'application/octet-stream';
+  });
+
+  const send = (reply, result) => {
+    reply.status(result.status);
+    reply.headers(groupResponseHeaders(result.headers));
+    // For an empty buffer Fastify would add a `content-type`.
+    return reply.send(result.body.length === 0 ? undefined : result.body);
+  };
+
+  fastify.setErrorHandler((error, request, reply) => {
     if (error?.code === 'FST_ERR_CTP_BODY_TOO_LARGE') {
-      reply.status(413).header('content-type', TEXT_PLAIN).send('request body too large\n');
+      send(reply, bodyTooLargeResponse(request.raw.rawHeaders));
       return;
     }
     reply.send(error);
@@ -83,9 +95,7 @@ export async function solidPod(fastify, options = {}) {
       rawHeaders: request.raw.rawHeaders,
       url: request.raw.url ?? '/',
     });
-    reply.status(result.status);
-    reply.headers(groupResponseHeaders(result.headers));
-    return reply.send(result.body);
+    return send(reply, result);
   });
 }
 

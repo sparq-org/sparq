@@ -93,6 +93,42 @@ async fn opaque_entity_tags_reach_the_router_but_carriage_returns_are_rejected()
     assert!(get("\"caf\ré\"").await.is_err());
 }
 
+// A client that starts at the storage root must find an empty container, not a 404.
+#[wasm_bindgen_test]
+async fn a_new_pod_has_a_root_container() {
+    let fresh = SolidServer::new(BASE_URL.to_owned(), OWNER.to_owned()).unwrap();
+    let persistent =
+        SolidServer::with_snapshot(BASE_URL.to_owned(), OWNER.to_owned(), Vec::new()).unwrap();
+    let restored = SolidServer::with_snapshot(
+        BASE_URL.to_owned(),
+        OWNER.to_owned(),
+        persistent.snapshot().unwrap(),
+    )
+    .unwrap();
+    for server in [fresh, persistent, restored] {
+        let (status, body) = get_as(&server, "/", OWNER).await;
+        assert_eq!(status, 200);
+        let body = String::from_utf8(body).unwrap();
+        assert!(body.contains("ldp#Container"), "{body}");
+        assert!(!body.contains("ldp#contains"), "{body}");
+        assert_eq!(get_as(&server, "/", INTRUDER).await.0, 403);
+
+        assert_eq!(put(&server, "/card", TURTLE).await, 201);
+        let (_, body) = get_as(&server, "/", OWNER).await;
+        let body = String::from_utf8(body).unwrap();
+        assert!(body.contains("https://pod.example/card"), "{body}");
+    }
+}
+
+#[wasm_bindgen_test]
+async fn a_malformed_target_is_a_client_error() {
+    let server = SolidServer::new(BASE_URL.to_owned(), OWNER.to_owned()).unwrap();
+    for path in ["/<card>", "/a b", "card", "https://pod.example/card", ""] {
+        assert_eq!(get_as(&server, path, OWNER).await.0, 400, "{path:?}");
+    }
+    assert_eq!(get_as(&server, "*", OWNER).await.0, 404);
+}
+
 #[wasm_bindgen_test]
 async fn put_get_round_trip_and_wac_denial_drive_the_real_router() {
     let server = SolidServer::new(BASE_URL.to_owned(), OWNER.to_owned())
