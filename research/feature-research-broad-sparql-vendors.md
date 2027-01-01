@@ -17,7 +17,7 @@ The candidate table at the end uses the **same format as the sibling agents**: e
 ## 0. What sparq already ships (grounding — do NOT re-propose)
 
 Established from `crates/`, the 15 `skills/*/SKILL.md` (plus the root `skills/SKILL.md`),
-and `research/ARCHITECTURE.md`:
+and `research/architecture-blueprint.md`:
 
 - **SPARQL 1.1 query + update**, plus **SPARQL 1.2 / RDF 1.2** triple-terms and
   `langdir`/base-direction (`crates/sparq-engine/src/json.rs` emits SPARQL-1.2 JSON

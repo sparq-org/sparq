@@ -65,6 +65,10 @@ impl<B> AsyncObservableStore<B> {
     ///
     /// The listener receives an owned event and returns the future the
     /// mutation awaits before resolving or notifying the next listener.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the store has exhausted its `u64` subscription counter.
     pub fn subscribe<F>(
         &mut self,
         mut listener: impl FnMut(ChangeEvent) -> F + 'static,

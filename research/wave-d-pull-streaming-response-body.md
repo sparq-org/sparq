@@ -3,16 +3,17 @@
 > 🤖 SPARQ agent — design deliverable for **sq-7d3dj.13** (roadmap item 11 of
 > `research/optimization-audit-2026-07.md`). [OPUS-4.8]
 
-**Status: design + decomposition (no production code in this bead).** This record
-specifies the "Wave D" pull-streaming HTTP response body — the change that stops
-time-to-first-byte (TTFB) and peak response memory from scaling with the *full* result
-size — decomposes it into implementable child beads, and pins the client-visible
-contract changes and the load-bearing correctness invariant it introduces. It refines
-`research/concurrent-serving.md` verdict #5 and §6.6 against the code that has actually
-landed since that document was written (the generation ring, the chunk seam, the
-deadline-only parallel serializer), and is deliberately scoped so that the pieces
-achievable *today* are separated from the pieces that remain blocked on the engine's
-streaming-operator program.
+**Status: built** (D1 to D5 of §9) in `crates/sparq-server/src/http.rs` and
+`query_json_stream_with_budget` of the engine.
+[`lazy-pull-incremental-emission.md`](lazy-pull-incremental-emission.md) covers what became of D6.
+This record specifies the "Wave D" pull-streaming HTTP response body — the change that stops
+time-to-first-byte (TTFB) and peak response memory from scaling with the *full* result size —
+decomposes it into implementable child beads, and pins the client-visible contract changes and the
+load-bearing correctness invariant it introduces. It refines `research/concurrent-serving.md`
+verdict #5 and §6.6 against the code that has actually landed since that document was written (the
+generation ring, the chunk seam, the deadline-only parallel serializer), and is deliberately scoped
+so that the pieces achievable *today* are separated from the pieces that remain blocked on the
+engine's streaming-operator program.
 
 No performance numbers are quoted here as claims; where a measurement is load-bearing it
 is referenced to its source (the `research/concurrent-serving.md` §4.6 spike, measured

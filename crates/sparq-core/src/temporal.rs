@@ -10,15 +10,24 @@
 //! the approximate f64 epoch cache used by representation-oriented consumers.
 //! Neither floating representation is an exact equality/order key: close fractions
 //! and large epochs can alias. Approximate vector encoding remains available;
-//! temporal cache version 3 rejects raw padded lexicals. `xsd:time` is outside these APIs.
+//! temporal cache version 3 rejects raw padded lexicals.
+//!
+//! [`OtherTime`] holds a duration, an `xsd:time` or a Gregorian value such as `xsd:gYear`.
+//! Nothing caches those. [`ClockParts`] and [`DurationParts`] are the numbers for arithmetic.
 
 use crate::civil::days_from_civil;
 use std::cmp::Ordering;
 
 mod exact;
+mod other;
+mod parts;
 pub(crate) use exact::CacheCell as ExactCacheCell;
 #[doc(inline)]
 pub use exact::{ExactTemporal, ExactTimeline, year_within_capacity};
+#[doc(inline)]
+pub use other::OtherTime;
+#[doc(inline)]
+pub use parts::{ClockParts, DurationParts};
 
 /// An xsd:date / xsd:dateTime VALUE: seconds-from-epoch of the local time, fractional
 /// seconds, and timezone offset. Its floating comparisons can round; use
@@ -47,12 +56,21 @@ thread_local! { pub(crate) static EXACT_PARSE_CALLS: std::cell::Cell<usize> = co
 fn parse_datetime_parts(s: &str) -> Option<ParsedDateTime<'_>> {
     #[cfg(test)]
     EXACT_PARSE_CALLS.with(|calls| calls.set(calls.get() + 1));
-    let (date, rest) = s.split_once('T')?;
-    let (time, tz) = match rest.find(['Z', '+', '-']) {
-        Some(i) => (&rest[..i], Some(parse_tz(&rest[i..])?)),
-        None => (rest, None),
-    };
+    let (date, time) = s.split_once('T')?;
     let days = parse_civil_date(date)?;
+    let parsed = parse_time(time)?;
+    let secs = days.checked_mul(86_400)?.checked_add(parsed.secs)?;
+    secs.checked_sub(parsed.tz.unwrap_or(0))?;
+    Some(ParsedDateTime { secs, ..parsed })
+}
+
+/// `hh:mm:ss`, a fraction and a time zone. The seconds count from midnight, up to the
+/// 86,400 of `24:00:00`.
+fn parse_time(s: &str) -> Option<ParsedDateTime<'_>> {
+    let (time, tz) = match s.find(['Z', '+', '-']) {
+        Some(i) => (&s[..i], Some(parse_tz(&s[i..])?)),
+        None => (s, None),
+    };
     let mut t = time.split(':');
     let h = two_digits(t.next()?)?;
     let mi = two_digits(t.next()?)?;
@@ -69,10 +87,8 @@ fn parse_datetime_parts(s: &str) -> Option<ParsedDateTime<'_>> {
     if h > 24 || mi > 59 || whole_sec > 59 || (h == 24 && (mi != 0 || nonzero_second)) {
         return None;
     }
-    let secs = days.checked_mul(86_400)?.checked_add(h * 3600 + mi * 60 + whole_sec)?;
-    secs.checked_sub(tz.unwrap_or(0))?;
     Some(ParsedDateTime {
-        secs,
+        secs: h * 3600 + mi * 60 + whole_sec,
         whole_second: whole_sec,
         second_lexical: sec_lex,
         fraction: fraction.unwrap_or(""),

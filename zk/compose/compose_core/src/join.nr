@@ -30,8 +30,8 @@
 //!      (`commit_fold` over `h3` leaves -- identical to `scan.nr` step 1). This
 //!      binds the witnessed contents to the SAME `C(G)` the scan proofs expose
 //!      and the issuer signed (anti-row-swap, design S2.3 / A2).
-//!   2. `row_a` / `row_b` are genuinely present rows of their committed graphs
-//!      (the `scan.nr:139-149` present-in-graph discipline).
+//!   2. `row_a` / `row_b` are genuinely present rows of their committed graphs:
+//!      the hash of each is one of the leaves of step 1 that are in use.
 //!   3. Select the join slot at the PUBLIC, query-bound positions `slot_a` /
 //!      `slot_b` (in {0,1,2}); the verifier equates these to the query-derived
 //!      positions (design S4.4 slot binding) so the prover cannot pick a
@@ -63,12 +63,15 @@
 //! # Cost note (noir-optimisation S5)
 //! Dominated by the TWO `commit_fold` re-commitments (step 1) -- roughly the
 //! per-graph hashing of two `scan` members at the same `N`. The equality (step
-//! 4) is ~free; the hiding commitment (step 5) is one `h3`. No scalar-muls, no
+//! 4) is ~free; the hiding commitment (step 5) is one `h3`. No number is compared
+//! as 32 bits, which would bring a table of ranges that costs more than the
+//! hashes of two small graphs (see `graph.nr`). No scalar-muls, no
 //! foreign-field, no pairings -- far cheaper than `hidden_issuer_d{D}`. The
 //! actual `bb gates` figure is regression-gated under bead `sq-mj2z` (NOT
 //! asserted here -- repo policy forbids unmeasured numbers).
 
-use crate::hashes::{commit_fold, h3};
+use crate::graph::{commitment, holds, places_in_use};
+use crate::hashes::h3;
 
 // [OPUS-4.8] sq-bwwl: domain tag for the hiding join-value commitment, IDENTICAL
 // to the Rust `sparq_zk::sig::SIG_DOMAIN_JOIN` tag ("ZKSIG_JN" =
@@ -86,33 +89,16 @@ pub fn join_value_commitment(value: Field, blinding: Field) -> Field {
 
 /// Select slot `slot` (in {0,1,2}) of a row WITHOUT a secret-dependent index:
 /// `slot` is a PUBLIC input, so the selection is constrained to a public
-/// position (design S4.4 -- the slot is not secret, only the value is). The
-/// branch is over a public value and `slot` is range-checked to {0,1,2}: an
+/// position (design S4.4 -- the slot is not secret, only the value is). An
 /// out-of-range slot is rejected (a join column must be subject/predicate/object).
-fn select_slot(row: [Field; 3], slot: u32) -> Field {
-    assert(slot < 3, "join slot out of range (must be subject/predicate/object)");
-    let mut out = row[0];
-    if slot == 1 {
-        out = row[1];
-    }
-    if slot == 2 {
-        out = row[2];
-    }
-    out
-}
-
-/// `row` occurs in some active slot of the graph `(enc, count)` -- the
-/// `scan.nr:139-149` present-in-graph discipline. A row not in the graph has no
-/// witness (every active slot is checked; padding slots `i >= count` are
-/// excluded by `slot_active`).
-fn row_present_in<let N: u32>(enc: [[Field; 3]; N], count: u32, row: [Field; 3]) -> bool {
-    let mut present = false;
-    for i in 0..N {
-        let slot_active = i < count;
-        let eq = (enc[i][0] == row[0]) & (enc[i][1] == row[1]) & (enc[i][2] == row[2]);
-        present |= slot_active & eq;
-    }
-    present
+fn select_slot(row: [Field; 3], slot: Field) -> Field {
+    let is_predicate = (slot == 1) as Field;
+    let is_object = (slot == 2) as Field;
+    assert(
+        slot == is_predicate + 2 * is_object,
+        "join slot out of range (must be subject/predicate/object)",
+    );
+    row[0] + is_predicate * (row[1] - row[0]) + is_object * (row[2] - row[0])
 }
 
 /// The generic hidden-join relation; each `join_eq_na{N_A}_nb{N_B}` bin package
@@ -129,39 +115,39 @@ pub fn join_eq_check<let N_A: u32, let N_B: u32>(
     commit_a: Field,
     commit_b: Field,
     join_commitment: Field,
-    slot_a: u32,
-    slot_b: u32,
+    slot_a: Field,
+    slot_b: Field,
     enc_a: [[Field; 3]; N_A],
-    counts_a: u32,
+    counts_a: Field,
     enc_b: [[Field; 3]; N_B],
-    counts_b: u32,
+    counts_b: Field,
     row_a: [Field; 3],
     row_b: [Field; 3],
     blinding: Field,
 ) {
-    assert(counts_a <= N_A, "graph-A size exceeds circuit bucket");
-    assert(counts_b <= N_B, "graph-B size exceeds circuit bucket");
-
     // 1. Re-commit both graphs to their PUBLIC commitments (binds the witnessed
     //    contents to the SAME C(G) the scan proofs expose -- anti-row-swap, A2).
     //    Identical to scan.nr step 1: leaf = h3(s,p,o), fold over first `count`.
-    let mut leaves_a: [Field; N_A] = [0; N_A];
-    for i in 0..N_A {
-        leaves_a[i] = h3(enc_a[i][0], enc_a[i][1], enc_a[i][2]);
-    }
-    assert_eq(commit_fold(leaves_a, counts_a), commit_a, "graph-A commitment mismatch");
+    let used_a = places_in_use::<N_A>(counts_a);
+    let leaves_a = enc_a.map(|t| h3(t[0], t[1], t[2]));
+    assert(commitment(leaves_a, used_a, counts_a) == commit_a, "graph-A commitment mismatch");
 
-    let mut leaves_b: [Field; N_B] = [0; N_B];
-    for i in 0..N_B {
-        leaves_b[i] = h3(enc_b[i][0], enc_b[i][1], enc_b[i][2]);
-    }
-    assert_eq(commit_fold(leaves_b, counts_b), commit_b, "graph-B commitment mismatch");
+    let used_b = places_in_use::<N_B>(counts_b);
+    let leaves_b = enc_b.map(|t| h3(t[0], t[1], t[2]));
+    assert(commitment(leaves_b, used_b, counts_b) == commit_b, "graph-B commitment mismatch");
 
-    // 2. row_a / row_b are genuinely present rows of their committed graphs.
-    //    Because step 1 re-commits the SAME contents, presence here is presence
-    //    in the attested credential -- a row not in G_a has no witness.
-    assert(row_present_in(enc_a, counts_a, row_a), "join row A not present in committed graph A");
-    assert(row_present_in(enc_b, counts_b, row_b), "join row B not present in committed graph B");
+    // 2. row_a / row_b are genuinely present rows of their committed graphs: the
+    //    hash of the row is a leaf in use. Because step 1 re-commits the SAME
+    //    leaves, presence here is presence in the attested credential -- a row not
+    //    in G_a has no witness.
+    assert(
+        holds(leaves_a, used_a, h3(row_a[0], row_a[1], row_a[2])),
+        "join row A not present in committed graph A",
+    );
+    assert(
+        holds(leaves_b, used_b, h3(row_b[0], row_b[1], row_b[2])),
+        "join row B not present in committed graph B",
+    );
 
     // 3. Select the join slot at the PUBLIC, query-bound positions. The slot is
     //    not secret (the query reveals it); making it public lets the verifier

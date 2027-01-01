@@ -58,6 +58,7 @@ export type SafetyLevel = "error" | "warning" | "info";
 /** A stable identifier for each safety finding (so the UI / tests key on it, not prose). */
 export type SafetyCode =
   | "invalid-url"
+  | "credentials-in-url"
   | "token-over-plaintext"
   | "mixed-content"
   | "non-loopback-no-tls"
@@ -79,6 +80,8 @@ export function isLoopbackHost(hostname: string): boolean {
   }
   // 127.0.0.0/8 is entirely loopback.
   if (/^127\.\d{1,3}\.\d{1,3}\.\d{1,3}$/.test(h)) return true;
+  // Browsers resolve every name under `localhost` to this machine (RFC 6761).
+  if (h.endsWith(".localhost")) return true;
   return false;
 }
 
@@ -112,8 +115,12 @@ function pageProtocol(): string | undefined {
  * server's posture (`crates/sparq-server/README.md`) and the browser's transport rules:
  *
  * - `invalid-url` (error): the URL is not a valid absolute http(s) URL.
- * - `mixed-content` (error): an HTTPS page cannot `fetch` a plaintext-`http:` endpoint —
- *   the browser blocks it before any request. A hard block, not advice.
+ * - `credentials-in-url` (error): a browser refuses to `fetch` a URL with a user name or
+ *   password in it. The token has its own field.
+ * - `mixed-content` (error): an HTTPS page cannot `fetch` a plaintext-`http:` endpoint on
+ *   another machine — the browser blocks it before any request. A hard block, not advice.
+ *   For an endpoint on THIS machine it is only a warning: Chrome, Edge and Firefox make an
+ *   exception for loopback addresses, Safari does not.
  * - `token-over-plaintext` (warning): a Bearer token sent over `http:` (not `https:`) to a
  *   NON-loopback host travels in cleartext and can be intercepted. (Loopback `http:` stays
  *   on the machine, so a token there is only an info note, below.)
@@ -142,13 +149,30 @@ export function connectionSafetyWarnings(config: EndpointConfig): SafetyWarning[
     return warnings;
   }
 
+  if (parsed.username !== "" || parsed.password !== "") {
+    warnings.push({
+      level: "error",
+      code: "credentials-in-url",
+      message:
+        "The endpoint URL has a user name or password in it, and browsers refuse such requests. Remove it from the URL. A Bearer token goes in the token field.",
+    });
+  }
+
   const hasToken = (config.token ?? "").trim() !== "";
   const isTls = parsed.protocol === "https:";
   const loopback = isLoopbackHost(parsed.hostname);
   const page = pageProtocol();
 
-  // A browser blocks an HTTPS page from fetching a plaintext http: endpoint outright.
-  if (page === "https:" && parsed.protocol === "http:") {
+  // A browser blocks an HTTPS page from fetching a plaintext http: endpoint outright, unless
+  // the endpoint is on this machine, which only Safari blocks.
+  if (page === "https:" && parsed.protocol === "http:" && loopback) {
+    warnings.push({
+      level: "warning",
+      code: "mixed-content",
+      message:
+        "This page is served over HTTPS and the endpoint is a plaintext http:// server on this machine. Chrome, Edge and Firefox allow that, and may first ask whether this site may reach your local network. Safari blocks it.",
+    });
+  } else if (page === "https:" && parsed.protocol === "http:") {
     warnings.push({
       level: "error",
       code: "mixed-content",
@@ -233,54 +257,51 @@ export type EndpointResult =
  * folds to the four wire shapes: a query is a SELECT/ASK (SPARQL-results body), a
  * CONSTRUCT/DESCRIBE (RDF graph body), or an update (no body, a 204).
  *
- * To find the operative keyword past a PREFIX/BASE prologue, the noise that would
- * otherwise yield spurious word tokens is stripped FIRST — line comments (`#…`), IRIs
- * (`<…>`), and string literals (`"…"` / `'…'`) — so a `PREFIX ex: <http://example.org/>`
- * declaration contributes only the `PREFIX` and `ex` tokens, not `http`/`example`/`org`.
- * A whole `PREFIX <label>` declaration is then skipped. The default is `select` (the
+ * The operative keyword is the first one after the prologue: comments and `PREFIX`, `BASE`
+ * and `VERSION` declarations are skipped whole, so neither a `#` inside a namespace nor a
+ * prefix label (or the lack of one, `PREFIX : <…>`) is misread. The default is `select` (the
  * protocol's query operation); the server's parser remains the source of truth on
  * validity, so an unrecognised lead keyword is treated as a query, never silently an
  * update (which would mis-route a read to the write path).
  */
 export function classifyEndpointForm(sparql: string): EndpointForm {
-  const stripped = sparql
-    .replace(/#[^\n]*/g, " ") // line comments
-    .replace(/<[^>]*>/g, " ") // IRIs
-    .replace(/"(?:\\.|[^"\\])*"/g, " ") // double-quoted literals
-    .replace(/'(?:\\.|[^'\\])*'/g, " "); // single-quoted literals
-  const tokens = stripped.match(/[A-Za-z]+/g) ?? [];
-  for (let i = 0; i < tokens.length; i++) {
-    const kw = tokens[i].toUpperCase();
-    if (kw === "PREFIX") {
-      i += 1; // skip the prefix label token (the IRI was stripped above)
-      continue;
-    }
-    if (kw === "BASE") continue;
-    switch (kw) {
-      case "SELECT":
-        return "select";
-      case "ASK":
-        return "ask";
-      case "CONSTRUCT":
-      case "DESCRIBE":
-        return "graph";
-      case "INSERT":
-      case "DELETE":
-      case "LOAD":
-      case "CLEAR":
-      case "CREATE":
-      case "DROP":
-      case "COPY":
-      case "MOVE":
-      case "ADD":
-      case "WITH":
-        return "update";
-      default:
-        return "select";
-    }
+  let at = 0;
+  for (;;) {
+    PROLOGUE_ITEM.lastIndex = at;
+    if (!PROLOGUE_ITEM.test(sparql)) break;
+    at = PROLOGUE_ITEM.lastIndex;
   }
-  return "select";
+  const keyword = /^[A-Za-z]*/.exec(sparql.slice(at, at + 16))![0].toUpperCase();
+  switch (keyword) {
+    case "ASK":
+      return "ask";
+    case "CONSTRUCT":
+    case "DESCRIBE":
+      return "graph";
+    case "INSERT":
+    case "DELETE":
+    case "LOAD":
+    case "CLEAR":
+    case "CREATE":
+    case "DROP":
+    case "COPY":
+    case "MOVE":
+    case "ADD":
+    case "WITH":
+      return "update";
+    default:
+      return "select";
+  }
 }
+
+// One piece of what may precede the operative keyword: white space (or a byte order mark), a
+// comment, or a whole PREFIX, BASE or VERSION declaration, in which comments may stand too.
+const GAP = "(?:\\s|#[^\\n\\r]*(?:[\\n\\r]|$))*";
+const PROLOGUE_ITEM = new RegExp(
+  `[\\s\\uFEFF]+|#[^\\n\\r]*|PREFIX${GAP}[^\\s:<>#]*:${GAP}<[^<>]*>|BASE${GAP}<[^<>]*>|` +
+    `VERSION${GAP}(?:"[^"\\n\\r]*"|'[^'\\n\\r]*')`,
+  "yi",
+);
 
 // ---------------------------------------------------------------------------
 // Request building (pure — so it is unit-testable without a network).
@@ -398,6 +419,16 @@ async function toEndpointError(resp: Response): Promise<EndpointError> {
   return new EndpointError(message, resp.status);
 }
 
+/** The whole body of a successful answer; an {@link EndpointError} when it breaks off. */
+export async function readAnswer(resp: Response): Promise<string> {
+  try {
+    return await resp.text();
+  } catch (e) {
+    const base = e instanceof Error ? e.message : String(e);
+    throw new EndpointError(`The endpoint's answer broke off (${base}).`, resp.status);
+  }
+}
+
 /**
  * Run a SPARQL operation against the configured endpoint over `fetch`. Classifies the
  * form, builds the request, sends it, and parses the response per form:
@@ -407,8 +438,9 @@ async function toEndpointError(resp: Response): Promise<EndpointError> {
  * - CONSTRUCT/DESCRIBE → `{ kind: "graph", ntriples }` (the N-Triples body).
  * - Update → `{ kind: "update" }` on the server's `204`.
  *
- * Throws an {@link EndpointError} on any non-2xx (with the server's error class) or a
- * transport failure (CORS block, DNS, refused connection) with an honest hint. The bearer
+ * Throws an {@link EndpointError} on any non-2xx (with the server's error class), on a
+ * transport failure (CORS block, DNS, refused connection) with an honest hint, on an answer
+ * that breaks off, and on a 2xx answer that is not a SPARQL-results JSON document. The bearer
  * token is sent only in the `Authorization` header; it is never logged here.
  */
 export async function runEndpointQuery(
@@ -439,15 +471,26 @@ export async function runEndpointQuery(
   if (form === "update") {
     return { kind: "update", status: resp.status };
   }
+  const text = await readAnswer(resp);
   if (form === "graph") {
-    const ntriples = (await resp.text()).trim();
-    return { kind: "graph", ntriples, status: resp.status };
+    return { kind: "graph", ntriples: text.trim(), status: resp.status };
   }
   // SELECT / ASK — a SPARQL-results JSON document.
-  const text = await resp.text();
-  const parsed = JSON.parse(text) as SparqlResults;
-  if (typeof parsed.boolean === "boolean") {
+  let parsed: Partial<SparqlResults> | null;
+  try {
+    parsed = JSON.parse(text) as Partial<SparqlResults> | null;
+  } catch {
+    parsed = null;
+  }
+  if (typeof parsed?.boolean === "boolean") {
     return { kind: "boolean", value: parsed.boolean, status: resp.status };
   }
-  return { kind: "select", results: parsed, status: resp.status };
+  if (!Array.isArray(parsed?.head?.vars) || !Array.isArray(parsed.results?.bindings)) {
+    const type = resp.headers.get("content-type");
+    throw new EndpointError(
+      `The endpoint answered (${resp.status}${type ? `, ${type}` : ""}), but not with SPARQL results in JSON. Check that the URL is that of a SPARQL endpoint.`,
+      resp.status,
+    );
+  }
+  return { kind: "select", results: parsed as SparqlResults, status: resp.status };
 }

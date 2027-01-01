@@ -18,13 +18,13 @@ fn main(
     commit_a: pub Field,             // graph-A commitment C(G_a) == scan-A.commitments[g_a]
     commit_b: pub Field,             // graph-B commitment C(G_b) == scan-B.commitments[g_b]
     join_commitment: pub Field,      // HIDING commitment to the join value (design S2.4)
-    slot_a: pub u32,                 // graph-A join slot in {0,1,2} (== query-derived s_a)
-    slot_b: pub u32,                 // graph-B join slot in {0,1,2} (== query-derived s_b)
+    slot_a: pub Field,               // graph-A join slot in {0,1,2} (== query-derived s_a)
+    slot_b: pub Field,               // graph-B join slot in {0,1,2} (== query-derived s_b)
     // -- private --
     enc_a: [[Field; 3]; 16],         // graph-A per-slot term encodings
-    counts_a: u32,                   // triples in graph A (<= N_A)
+    counts_a: Field,                 // triples in graph A (<= N_A)
     enc_b: [[Field; 3]; 64],         // graph-B per-slot term encodings
-    counts_b: u32,                   // triples in graph B (<= N_B)
+    counts_b: Field,                 // triples in graph B (<= N_B)
     row_a: [Field; 3],               // the joined row of A
     row_b: [Field; 3],               // the joined row of B
     blinding: Field,                 // per-presentation blinder for join_commitment

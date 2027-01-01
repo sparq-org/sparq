@@ -207,8 +207,9 @@ fn rejects_another_key_identifier() {
 fn rejects_a_leaf_index_beyond_the_tree() {
     // Isolate the range check. Comparing the root with SMALL_KEY would
     // independently reject a change to q, which is also in the hash tweaks.
+    // A tree of height 3 ends at leaf 7.
     let mut sig = v::small_signature_5();
-    sig.q = 13;
+    sig.q = 8;
     let _root = lms_root::<4, 64, 3, 67, 3>(v::SMALL_KEY.id, sig, v::SMALL_MESSAGE_5);
 }
 #[test]

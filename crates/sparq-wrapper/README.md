@@ -40,8 +40,8 @@ hatch.
 - `.out(&predicate)` and `.r#in(&predicate)` return exact-size Rust iterators
   of wrapped nodes; `.values()` unwraps a traversal to RDF terms. The raw
   identifier is Rust's required spelling for a method named `in`.
-- `as_str`, `as_i64`, `as_bool`, and `as_typed_literal` validate the RDF
-  datatype and return typed `Result` errors.
+- `as_str`, `as_i64` and `as_bool` check the RDF datatype. `as_typed_literal`
+  accepts any literal and returns its lexical form, datatype and optional language tag.
 - Owned stores expose predicate-typed insert/remove operations; borrowed
   stores reject mutation with `StoreError::Borrowed`.
 - `proposed-distinct` adds distinct dataset helpers based on rdfjs/wrapper

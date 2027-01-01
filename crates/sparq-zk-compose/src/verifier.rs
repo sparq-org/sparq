@@ -336,9 +336,8 @@ impl KeySet {
     /// ([`KeySet::with_hidden_issuer_depth`]), so a relying party with a large or
     /// growing issuer registry can pick a deep tree without the verifier
     /// materialising all `2^depth` leaves. Mirrors `revocation::merkle_root`, whose
-    /// sparse builder is likewise the default (sq-hwe). The matching deeper COMPILED
-    /// circuit member (`hidden_issuer_d{depth}` beyond `d4`) is a follow-up requiring
-    /// the nargo/bb toolchain lane to gate-baseline.
+    /// sparse builder is likewise the default (sq-hwe). The compiled members are
+    /// `hidden_issuer_d4` (16 issuers) and `hidden_issuer_d10` (1024 issuers).
     ///
     /// # What the substitution guarantees (NOT "scaling-only")
     /// The sparse root is **value-equivalent to the dense root wherever the dense
@@ -647,7 +646,7 @@ impl HolderBindingPolicy {
 /// # Honest scope
 /// Accepting `Rdfs`/`Owl` here means "I accept a derivation re-checked against the
 /// disclosed base"; it does NOT (yet) mean an in-circuit closure proof. The
-/// in-circuit single-step relation exists (`compose_core::entail`, sq-g91d,
+/// in-circuit relation exists (`compose_core::derivation`, sq-rsd3v.2,
 /// research-grade / NOT-yet-sound sq-qhy4) but is not yet wired into this policy —
 /// see the `derivation` module docs. A relying party that requires
 /// cryptographic-strength inference keeps the `Simple`-only default. Accepting a
@@ -7599,11 +7598,11 @@ fn encode_iri_hex(iri: &str) -> Option<FieldHex> {
 /// disclosed triple is REJECTED (not assumed). This stage makes the regime claim
 /// non-vacuous and auditable over the disclosed-base fragment, fail-closed.
 ///
-/// The in-circuit single-step privacy upgrade now exists as a research-grade Noir
-/// relation (`zk/compose/compose_core::entail`, sq-g91d — undisclosed antecedents
+/// The in-circuit privacy upgrade exists as a research-grade Noir relation
+/// (`zk/compose/compose_core::derivation`, sq-rsd3v.2 — undisclosed antecedents
 /// proven members of the committed graph); it is NOT-yet-sound (sq-qhy4) and NOT
-/// yet wired into this verifier (no compiled member / manifest variant / dispatch
-/// arm), so until that follow-up lands this path stays disclosed-base only. See
+/// yet wired into this verifier (no manifest variant / dispatch arm), so until that
+/// follow-up lands this path stays disclosed-base only. See
 /// the `crate::derivation` module docs.
 ///
 /// Everything above is SOUNDNESS of derivation ("every derived triple IS

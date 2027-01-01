@@ -193,3 +193,26 @@ test("summariseImportedBatch: sums real bytes; a shared format is kept, else 'mi
     { label: "3 files", format: "mixed", bytes: 106 },
   );
 });
+
+test("a drop counts both files even when their names match", async () => {
+  const results: string[] = [];
+  const { summary } = await runImportBatch(
+    ["bad", "good"], "replace", () => "data.ttl",
+    async (content) => {
+      if (content === "bad") throw new Error("bad syntax");
+      return { added: 3 };
+    },
+    (_, status) => results.push(status.kind),
+  );
+  assert.deepEqual(results, ["error", "ok"]);
+  assert.deepEqual(summary, {
+    okCount: 1, errCount: 1, totalAdded: 3, replaceRequested: true, replaceApplied: true,
+  });
+});
+
+test("a filename matching an object property has a visible row status", async () => {
+  const { statuses } = await runImportBatch(
+    ["__proto__"], "add", (name) => name, async () => ({ added: 2 }),
+  );
+  assert.deepEqual({ ...statuses }, { ["__proto__"]: { kind: "ok", added: 2 } });
+});

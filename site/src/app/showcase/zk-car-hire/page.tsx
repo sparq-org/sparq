@@ -5,6 +5,7 @@ import { ArrowLeft, ExternalLink } from "lucide-react";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { ZkCarHire } from "@/components/zk-car-hire";
+import { isolationScopes, isolationWorkerUrl } from "@/lib/prover-page";
 
 // [OPUS-4.8] sq-13rg / sq-4r4b — the ZK cross-credential car-hire flagship.
 // [OPUS-4.8] sq-vw3ax.6 — rebuilt DEMO-FIRST (research/website-redesign.md §4): minimal header
@@ -22,6 +23,9 @@ const REPO_URL = "https://github.com/sparq-org/sparq";
 export default function ZkCarHirePage() {
   return (
     <div className="space-y-6">
+      {/* Worker threads for the prover: see src/lib/prover-page.ts. React puts this tag into the
+          <head> of the exported page. */}
+      <script async src={isolationWorkerUrl()} data-scopes={isolationScopes().join(" ")} />
       <Button variant="ghost" size="sm" asChild className="-ml-2">
         <Link href="/examples">
           <ArrowLeft className="size-4" aria-hidden="true" />
@@ -49,9 +53,9 @@ export default function ZkCarHirePage() {
 
       {/* One-line caption. */}
       <p className="measure text-sm text-muted-foreground">
-        The age-gate proves <em>age ≥ 25</em> over a hidden date of birth with a real
-        UltraHonk zero-knowledge proof, generated and verified entirely in your browser —
-        the exact age, the licence number, and the holder&rsquo;s identity are never revealed.
+        The age-gate proves <em>age ≥ 25</em> for the age in the credential with a real
+        UltraHonk zero-knowledge proof, generated and verified entirely in your browser. The
+        table &ldquo;What is revealed vs hidden&rdquo; says what the desk could still guess.
       </p>
 
       {/* The full security caveat — behind a closed disclosure. */}
@@ -67,7 +71,8 @@ export default function ZkCarHirePage() {
             <strong className="text-foreground">valid, non-revoked licence</strong>, and that
             both credentials belong to the{" "}
             <strong className="text-foreground">same person</strong> — and nothing else: not
-            the date of birth, not the licence number, not the identity.
+            the date of birth, not the licence number, not the identity. That is the goal: this
+            demo still shows hashes of the age and of the holder, which can be guessed.
           </p>
           <p>
             The proof runs in-tab via the third-party{" "}

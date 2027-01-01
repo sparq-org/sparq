@@ -1,6 +1,6 @@
 //! sparq-wasm: the sparq parser + triplestore + SPARQL engine compiled to
-//! WebAssembly, with a minimal bundle (no threads, no serde — results are
-//! serialised by hand to SPARQL 1.1 JSON).
+//! WebAssembly. The lean default bundle is single-threaded and serialises
+//! query results by hand to SPARQL 1.1 JSON.
 //!
 //! ```js
 //! import init, { Store } from "./sparq_wasm.js";
@@ -39,33 +39,30 @@
 //! **filesystem** and **`mmap`** (`memmap2`), neither of which a browser/edge wasm sandbox
 //! provides. The whole `mmap` Cargo feature is therefore off in this crate's `sparq-core`
 //! dependency, and persistence stays on the native (container) tier. A wasm store is built
-//! fresh each session from an in-memory document via [`Store::load`] /
-//! [`Store::load_compressed`] (the caller already holds the bytes — IndexedDB, `fetch`,
-//! a `File`); to *materialise* a store's contents back out for the host to persist, run a
-//! `CONSTRUCT { ?s ?p ?o } WHERE { ?s ?p ?o }` (or per-graph) through
-//! [`Store::query_quads`] and store the N-Triples. There is no binary snapshot format
+//! fresh each session from RDF text via [`Store::load`] or [`Store::load_compressed`].
+//! To persist the default graph, run `CONSTRUCT { ?s ?p ?o } WHERE { ?s ?p ?o }`
+//! through [`Store::query_quads`] and store the N-Triples. To keep graph names,
+//! use [`Store::load_dataset`] and export TriG with `Store.serialize` (feature
+//! `serialize-rdf`). There is no binary snapshot format
 //! across the boundary.
 //!
 //! # Runtime constraints (the edge tier's envelope)
 //!
 //! - **Single-threaded.** No `rayon` in the bundle (wasm has no threads here), so loads and
 //!   queries run on the one (main) thread; there is no parallel scan/parse.
-//! - **Append-only delta growth.** [`Store::update_in_place`] / [`Store::apply_delta`] apply
-//!   mutations through the engine's delta overlay: the permutation indexes and the dictionary
-//!   grow **append-only** (existing term ids stay valid — never renumbered), and deletes are
-//!   masked rather than reclaimed. Steady-state writing therefore **monotonically grows** the
-//!   footprint until a rebuild — `Store.compact()` (feature `compact`), a re-`load`, or
-//!   [`Store::update`] (which returns a fresh compacted store) — folds the overlay down and
-//!   reclaims deleted space. The wasm tier is read-replica-shaped (load → query), not a long-lived
-//!   mutable primary.
+//! - **Delta growth.** [`Store::update_in_place`] and [`Store::apply_delta`] keep term
+//!   ids stable and mask deleted base triples. Deleting a pending insert retracts it.
+//!   Unused terms can accumulate until `Store.compact()` (feature `compact`), a reload,
+//!   or [`Store::update`] (which returns a rebuilt store). The wasm tier is suited to
+//!   read replicas (load → query).
 //! - **32-bit linear-memory ceiling.** `wasm32` linear memory is **4 GiB** addressable, and a
 //!   real browser tab is happier well under ~2 GiB. That — not CPU — is the binding scale
 //!   limit; [`Store::load_compressed`] (block-compressed indexes + compact dictionary) is the
 //!   lever for fitting a bigger graph under the ceiling, and append-only growth eats into the
-//!   same budget. [`Store::heap_bytes`] reports the current footprint so a host can watch it.
+//!   same budget. [`Store::heap_bytes`] estimates part of the store's memory use.
 //!
-//! See `README.md` (the "Browser memory bound" / persistence sections) for the operational
-//! detail; this audit is tracked as bead sq-0ptd / gh-54.
+//! These bindings target WebAssembly. On native targets, constructing a `JsError`
+//! can panic. Use the underlying Rust APIs for native error handling.
 #![forbid(unsafe_code)] // sq-emay: crate has zero `unsafe`
 
 use sparq_core::Graph;
@@ -117,14 +114,14 @@ mod jsonld_context;
 #[cfg(feature = "canon")]
 pub use canon::canonicalize_nquads;
 
-/// An immutable, dictionary-encoded RDF store queryable with SPARQL.
+/// A mutable, dictionary-encoded RDF store queryable with SPARQL.
 #[wasm_bindgen]
 pub struct Store {
     graph: Graph,
 }
 
 /// The ordered chunk sequence of one query result (see [`Store::query_chunks`]):
-/// concatenating every chunk yields exactly [`Store::query`]'s JSON string. Chunks
+/// concatenating the chunks gives one JSON document in [`Store::query`]'s format. Chunks
 /// split only at solution-row boundaries (~64 KiB flushes), so a consumer can parse
 /// rows incrementally without ever holding the whole result as one JS string.
 #[wasm_bindgen]
@@ -143,13 +140,13 @@ impl QueryChunks {
     }
 }
 
-/// A forward-only **cursor over a SELECT result's solution rows** (see
+/// A forward-only cursor over SELECT or ASK solution rows (see
 /// [`Store::query_cursor`]): each [`next`](Self::next) yields the next *batch* of up to
 /// `batch_size` solutions as a **self-contained** SPARQL 1.1 JSON document — vars in
 /// `head`, just that batch's rows in `results.bindings` — so the consumer can `JSON.parse`
 /// each batch on its own and process (then drop) it before pulling the next. Unlike
-/// [`QueryChunks`], whose chunks are arbitrary byte-cuts of one big JSON string that must
-/// be re-joined before parsing, every cursor batch is independently valid. The result is
+/// [`QueryChunks`], which splits a single JSON document at row boundaries,
+/// every cursor batch is independently valid. The result is
 /// materialised once inside wasm (the engine has no lazy solution iterator at this layer),
 /// but each batch's JSON string is built lazily on demand and never retained, so the heavy
 /// JS-side string copy is bounded to one batch at a time — never the whole result at once.
@@ -210,9 +207,8 @@ impl SolutionCursor {
 /// A forward-only cursor over the N-Triples lines of a CONSTRUCT/DESCRIBE result graph
 /// (see [`Store::query_quads_chunks`]): each [`next`](Self::next) yields the next batch of
 /// up to `batch_size` triples as an N-Triples fragment (which is also valid Turtle —
-/// N-Triples ⊂ Turtle). Concatenating every batch reproduces [`Store::query_quads`]'s full
-/// document. The graph is materialised once inside wasm, but each batch string is built on
-/// demand and not retained, so the JS-side copy is bounded to one batch at a time.
+/// N-Triples ⊂ Turtle). The cursor holds all serialised batches in wasm up front
+/// and transfers one to JS per call. An empty graph yields no batches.
 #[wasm_bindgen]
 pub struct QuadChunks {
     chunks: std::vec::IntoIter<String>,
@@ -231,20 +227,13 @@ impl QuadChunks {
 
 #[wasm_bindgen]
 impl Store {
-    /// sq-ty78o (#1114): a public **empty, mutable** store — the ergonomic
-    /// `new Store()` constructor.
-    ///
-    /// Until now the only way to obtain a `Store` was a static [`load`](Self::load) /
-    /// [`loadDataset`](Self::load_dataset) / [`loadCompressed`](Self::load_compressed)
-    /// factory, so a JS caller who wanted to start from nothing and build the graph up with
-    /// [`updateInPlace`](Self::update_in_place) / [`applyDelta`](Self::apply_delta) had to
-    /// reach for `Store.load("", "turtle")`. This exposes the natural `new Store()` spelling,
-    /// returning an empty graph that is immediately mutable through the engine's delta overlay.
+    /// Creates an empty, mutable store. Use [`updateInPlace`](Self::update_in_place)
+    /// or [`applyDelta`](Self::apply_delta) to add data.
     ///
     /// **Named graphs work out of the box.** The overlay creates a named graph on the first
     /// insert that targets it, so `new Store()` then
-    /// `updateInPlace("INSERT DATA { GRAPH <g> { … } }")` followed by a `GRAPH ?g { … }`
-    /// query returns the inserted rows — no dataset-mode flag is required for an *empty*
+    /// `updateInPlace("INSERT DATA { GRAPH <urn:g> { <urn:s> <urn:p> 1 } }")` followed by
+    /// a `GRAPH ?g { … }` query returns the inserted row. No dataset flag is needed for an empty
     /// store. (Dataset mode matters only when *loading* an existing document whose named
     /// graphs would otherwise be folded into the default graph — use
     /// [`loadDataset`](Self::load_dataset) for that.) Equivalent to `Store.load("", "turtle")`,
@@ -274,8 +263,8 @@ impl Store {
     /// `FROM` / `FROM NAMED` dataset clauses, and SPARQL Updates with `GRAPH`
     /// blocks (including `CLEAR GRAPH` / `DROP GRAPH`) all see the dataset.
     /// Formats without named graphs ("turtle" / "ntriples") load as [`load`](Self::load).
-    /// [`size`](Self::size) / [`heapBytes`](Self::heap_bytes) report the DEFAULT
-    /// graph only (count the dataset with `GRAPH ?g` queries).
+    /// [`size`](Self::size) counts only default graph triples. Use `GRAPH ?g` to query
+    /// named graphs separately.
     #[wasm_bindgen(js_name = loadDataset)]
     pub fn load_dataset(text: &str, format: &str) -> Result<Store, JsError> {
         let graph = Graph::load_dataset(text, format).map_err(|e| JsError::new(&e))?;
@@ -303,35 +292,32 @@ impl Store {
     /// "http://example.org/dir/")` interns `<http://example.org/dir/a>` etc. A document-level
     /// `@base` directive still overrides the supplied `base` (standard Turtle/TriG scoping).
     /// The line-based formats (`"ntriples"` / `"nquads"`) allow only absolute IRIs, so `base`
-    /// has no effect on them. An invalid `base` (not a syntactically valid IRI) is rejected
-    /// with a `JsError`. Calls straight through to `sparq_core::Graph::load_str_with_base`,
+    /// is ignored for both. Formats that use `base` reject an invalid IRI with a
+    /// `JsError`. Calls straight through to `sparq_core::Graph::load_str_with_base`,
     /// so the resolution is byte-identical to the native loader. Named graphs are folded into
-    /// the default graph (as [`load`](Self::load)); there is no dataset-preserving base
-    /// variant at this layer yet.
+    /// the default graph as in [`load`](Self::load). To keep TriG named graphs with a
+    /// base, use `new StoreLoader("trig", base, true)` with the `stream-ingest` feature.
     #[wasm_bindgen(js_name = loadWithBase)]
     pub fn load_with_base(text: &str, format: &str, base: &str) -> Result<Store, JsError> {
         let graph = Graph::load_str_with_base(text, format, base).map_err(|e| JsError::new(&e))?;
         Ok(Store { graph })
     }
 
-    /// The number of (deduplicated) triples in the store.
+    /// The number of distinct triples in the default graph.
     #[wasm_bindgen(getter)]
     pub fn size(&self) -> usize {
         self.graph.len()
     }
 
-    /// A rough estimate of the store's in-memory footprint, in bytes.
+    /// Estimated bytes for the default graph and the named graph index. Excludes the
+    /// individual named graphs' stores.
     #[wasm_bindgen(js_name = heapBytes)]
     pub fn heap_bytes(&self) -> usize {
         self.graph.heap_bytes()
     }
 
-    /// Runs a SELECT query and returns the results as a SPARQL 1.1 JSON string
-    /// (`application/sparql-results+json`). Benefits from the engine's streaming
-    /// optimisations: LIMIT stops the scan early, numeric FILTERs are pushed into
-    /// the scan, OPTIONAL uses a sort-merge join, and COUNT(*) is computed from the
-    /// index without materialising — all of which matter even more in the browser,
-    /// where memory and main-thread time are scarce.
+    /// Runs SELECT or ASK and returns a SPARQL 1.1 JSON string (`application/sparql-results+json`)
+    /// with solution bindings or a `boolean`, respectively. Other query forms throw.
     pub fn query(&self, sparql: &str) -> Result<String, JsError> {
         // Serialise straight from ids to SPARQL-JSON — no intermediate oxrdf::Term per
         // cell (the allocator-bound cost of returning a large result in the browser).
@@ -360,12 +346,9 @@ impl Store {
 
     /// Runs a SELECT (or ASK) query and returns a [`SolutionCursor`] that yields the
     /// solutions in batches of at most `batchSize` rows, each batch a self-contained
-    /// SPARQL 1.1 JSON document the caller can `JSON.parse` on its own. This is the
-    /// row-oriented streaming entry point: pull a batch, surface/drop its rows, pull the
-    /// next — the consumer never holds more than one batch, so peak JS memory is bounded
-    /// by `batchSize` rather than by the whole result. (`queryChunks` streams the *bytes*
-    /// of one JSON string at fixed ~64 KiB cuts that must be re-joined before parsing;
-    /// `queryCursor` streams *parseable solution batches*.) `batchSize` is clamped to at
+    /// SPARQL 1.1 JSON document the caller can `JSON.parse` on its own. ASK yields
+    /// one empty binding for true and no bindings for false, with no projected variables.
+    /// Use [`query`](Self::query) for a JSON `boolean`. `batchSize` is clamped to at
     /// least 1. Caveat: the engine materialises the full result inside wasm before the
     /// first batch — there is no lazy engine-level solution iterator at this layer — so the
     /// bound is on the JS-side string copy, not on wasm working set.
@@ -382,9 +365,8 @@ impl Store {
     /// Runs a **CONSTRUCT or DESCRIBE** query and returns the resulting RDF graph
     /// serialised as **N-Triples** (one `s p o .` line per triple). N-Triples is a
     /// syntactic subset of Turtle, so the returned string is also a valid `text/turtle`
-    /// document. This is the quad-returning entry point: where [`query`](Self::query)
-    /// answers SELECT/ASK with a solution table, `queryQuads` answers the graph-valued
-    /// query forms with their constructed graph. CONSTRUCT instantiates its template once
+    /// document. Each distinct triple appears once, without a graph name.
+    /// CONSTRUCT instantiates its template once
     /// per WHERE solution (template blank nodes are freshened per solution, and triples
     /// with unbound or RDF-illegal terms are dropped per SPARQL §16.2); DESCRIBE returns
     /// the concise bounded description of each described resource. A SELECT/ASK query is
@@ -397,10 +379,10 @@ impl Store {
     /// Like [`queryQuads`](Self::query_quads) but returns a [`QuadChunks`] cursor that
     /// yields the constructed graph in batches of at most `batchSize` triples (each an
     /// N-Triples fragment), so a large constructed/described graph crosses the wasm
-    /// boundary piecewise and the caller holds at most one batch at a time. Concatenating
-    /// every batch reproduces `queryQuads`'s document exactly. `batchSize` is clamped to at
-    /// least 1. Caveat: as with [`queryQuads`](Self::query_quads) the full graph is
-    /// materialised inside wasm before the first batch; the bound is on the JS-side copy.
+    /// boundary piecewise. The cursor builds all fragments in wasm up front.
+    /// Concatenate them to get the document for this execution. A separate call to
+    /// `queryQuads` may generate different blank node labels. `batchSize` is clamped
+    /// to at least 1.
     #[wasm_bindgen(js_name = queryQuadsChunks)]
     pub fn query_quads_chunks(
         &self,
@@ -419,19 +401,16 @@ impl Store {
         })
     }
 
-    /// Counts the solutions of a SELECT query *without* materialising them — for a
-    /// single-pattern scan or a two-pattern join the count is read straight from
-    /// the index (no result rows built). Ideal for "how many?" UI queries on a
-    /// memory-constrained device.
+    /// Counts SELECT solution rows or returns 1 for true and 0 for false on ASK.
+    /// The engine uses index counts when possible and otherwise may materialise rows.
     pub fn count(&self, sparql: &str) -> Result<usize, JsError> {
         sparq_engine::count(&self.graph, sparql).map_err(|e| JsError::new(&e))
     }
 
     /// Answers an **ASK** query as a plain `boolean`, evaluated through the engine's
-    /// NATIVE ask path ([`sparq_engine::ask`]): the pattern is evaluated under an
-    /// implicit `LIMIT 1`, so the scan/join **early-exits at the first solution** and
-    /// nothing is materialised — no SELECT result is built, no SPARQL-JSON string is
-    /// serialised, and no boolean is parsed back out on the JS side. This is the
+    /// native ask path ([`sparq_engine::ask`]). The engine can answer from an index
+    /// count or evaluate with `LIMIT 1`. Intermediate results may still be materialised.
+    /// No JSON string crosses the boundary. This is the
     /// right entry point for an existence check on a memory-constrained device: prefer
     /// it over routing an ASK through [`query`](Self::query) (which would build and
     /// serialise the boolean results document) or, worse, rewriting it to a counted
@@ -441,14 +420,10 @@ impl Store {
         sparq_engine::ask(&self.graph, sparql).map_err(|e| JsError::new(&e))
     }
 
-    /// Like [`ask`](Self::ask) but under a cooperative working-set budget: any
-    /// intermediate or final materialised result exceeding `maxRows` rows aborts the
-    /// query with a `"query budget exceeded (max-rows)"` error rather than running to
-    /// completion. Use it to bound the worst-case memory an adversarial / accidentally
-    /// huge ASK pattern can take in the browser tab. The early-exit still applies, so a
-    /// pattern that finds a solution quickly never approaches the cap. (The engine's
-    /// other budget dimension, a wall-clock deadline, is native-only — `std::time::Instant`
-    /// is unusable on `wasm32` — so only the portable row cap is exposed here.)
+    /// Like [`ask`](Self::ask) with a cooperative row limit. A checked result over
+    /// `maxRows` raises `"query budget exceeded (max-rows)"`. The limit counts rows,
+    /// not bytes. An index count can answer ASK without materialising any rows, even
+    /// with `maxRows` set to zero.
     #[wasm_bindgen(js_name = askWithMaxRows)]
     pub fn ask_with_max_rows(&self, sparql: &str, max_rows: usize) -> Result<bool, JsError> {
         // `QueryBudget`'s fields are cfg-gated: on `wasm32` the struct has
@@ -463,32 +438,31 @@ impl Store {
         sparq_engine::ask_with_budget(&self.graph, sparql, &budget).map_err(|e| JsError::new(&e))
     }
 
-    /// Applies a SPARQL 1.1 Update (`INSERT DATA`, `DELETE DATA`, `CLEAR`,
-    /// `DELETE/INSERT … WHERE` on the default graph) and returns the **new** store —
-    /// the receiver is immutable and remains valid. Mirrors `sparq_engine::update`'s
-    /// rebuild semantics. Prefer [`updateInPlace`](Self::update_in_place), which is
-    /// O(batch) instead of O(store) for the data operations.
+    /// Applies a SPARQL 1.1 Update to the default or named graphs and returns a **new**
+    /// store. The receiver is unchanged even on error. For in-place changes without a
+    /// full rebuild, use [`updateInPlace`](Self::update_in_place).
     pub fn update(&self, sparql: &str) -> Result<Store, JsError> {
         let graph = sparq_engine::update(&self.graph, sparql).map_err(|e| JsError::new(&e))?;
         Ok(Store { graph })
     }
 
     /// Applies a SPARQL 1.1 Update IN PLACE through the store's delta overlay
-    /// (`sparq_engine::update_in_place`): data operations are O(batch) per target
-    /// graph — no index rebuild — and `GRAPH` blocks / graph templates / `CLEAR` /
+    /// (`sparq_engine::update_in_place`). Data operations avoid an index rebuild.
+    /// `GRAPH` blocks / graph templates / `CLEAR` /
     /// `DROP` / `CREATE` address named graphs. The dictionary grows append-only,
-    /// so existing term ids stay valid.
+    /// so existing term ids stay valid. If a later operation fails, earlier operations
+    /// in the same request remain applied.
     #[wasm_bindgen(js_name = updateInPlace)]
     pub fn update_in_place(&mut self, sparql: &str) -> Result<(), JsError> {
         sparq_engine::update_in_place(&mut self.graph, sparql).map_err(|e| JsError::new(&e))
     }
 
-    /// Incremental quad-level delta, mirroring `Graph::apply_delta`: parses
+    /// Applies a quad-level delta with `Graph::apply_delta_nquads`. Parses
     /// `inserts` and `deletes` as N-Quads (N-Triples for default-graph data) and
     /// applies them as ONE batch — deletes first, then inserts, routed per graph
-    /// (named graphs auto-created on first insert) — through the delta overlay:
-    /// O(batch), no rebuild. Blank nodes denote concrete nodes BY LABEL, so bnode
-    /// triples CAN be retracted (impossible via SPARQL `DELETE DATA`).
+    /// (named graphs auto-created on first insert). Duplicate inserts and deletes of
+    /// absent triples have no effect. Blank nodes denote concrete nodes by label, so
+    /// triples with blank nodes can be retracted (unlike SPARQL `DELETE DATA`).
     #[wasm_bindgen(js_name = applyDelta)]
     pub fn apply_delta(&mut self, inserts: &str, deletes: &str) -> Result<(), JsError> {
         self.graph

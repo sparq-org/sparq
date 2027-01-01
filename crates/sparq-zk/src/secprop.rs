@@ -636,6 +636,11 @@ mod tests {
         let prod = production_method_iris();
         let v = completeness_violations(&ann, &prod);
         assert!(v.is_empty(), "completeness violations: {:?}", v);
+        // A scheme without annotations is reported.
+        let v = completeness_violations(&ann, &[prod[0], "urn:scheme"]);
+        assert_eq!(v.len(), 1);
+        assert_eq!(v[0].method, "urn:scheme");
+        assert_eq!(v[0].kind, ViolationKind::MissingAnnotation);
     }
 
     /// **Guard 1 holds**: no positive property is `Proven` while sq-qhy4 is open.
@@ -645,6 +650,60 @@ mod tests {
         let ann = parse_annotations();
         let v = audit_overclaim_violations(&ann);
         assert!(v.is_empty(), "over-claim violations: {:?}", v);
+    }
+
+    /// Guard 1 notices an over-claim: every positive property that is `Proven` is
+    /// reported, and a settled negative one is not.
+    #[test]
+    fn a_proven_positive_property_is_reported() {
+        let claim = |level: Option<&str>, assurance| PropertyAssertion {
+            property: "urn:property".to_owned(),
+            level: level.map(str::to_owned),
+            assurance,
+            audit_status: None,
+            assumption: None,
+            scope: Scope::QueryProofLayer,
+        };
+        let reported = |assertions| {
+            let method = "urn:method".to_owned();
+            let ann = MethodAnnotations { method: method.clone(), assertions };
+            audit_overclaim_violations(&BTreeMap::from([(method, ann)]))
+        };
+        for level in [Some("urn:level"), None] {
+            let found = reported(vec![
+                claim(level, Assurance::Claimed),
+                claim(level, Assurance::Proven),
+                claim(level, Assurance::Conjectured),
+            ]);
+            assert_eq!(found.len(), 1);
+            assert_eq!(found[0].method, "urn:method");
+            assert_eq!(found[0].kind, ViolationKind::ProvenPositiveWhileAuditOpen);
+        }
+        for level in [SECX_PQ_FORGEABLE, SECX_REPLAYABLE, SECX_SCHEME_REVEALED] {
+            assert!(reported(vec![claim(Some(level), Assurance::Proven)]).is_empty());
+        }
+    }
+
+    /// Every term an annotation may use is read, and nothing else.
+    #[test]
+    fn assurance_and_scope_terms_are_read() {
+        let assurances = [
+            (SECX_PROVEN, Some(Assurance::Proven)),
+            (SECX_CLAIMED, Some(Assurance::Claimed)),
+            (SECX_CONJECTURED, Some(Assurance::Conjectured)),
+            (SECX_SOURCE_LAYER_ONLY, None),
+        ];
+        for (iri, value) in assurances {
+            assert_eq!(Assurance::from_iri(iri), value);
+        }
+        let scopes = [
+            (SECX_QUERY_PROOF_LAYER, Some(Scope::QueryProofLayer)),
+            (SECX_SOURCE_LAYER_ONLY, Some(Scope::SourceLayerOnly)),
+            (SECX_PROVEN, None),
+        ];
+        for (iri, value) in scopes {
+            assert_eq!(Scope::from_iri(iri), value);
+        }
     }
 
     /// And the settled NEGATIVE facts ARE `Proven` (the rule is two-sided: negatives
@@ -725,6 +784,9 @@ mod tests {
         );
         assert_eq!(v.len(), 1, "expected exactly one transfer violation: {:?}", v);
         assert_eq!(v[0].kind, ViolationKind::SourceLayerTransfer);
+        // A property that the method does not claim at all is no transfer.
+        let v = source_layer_transfer_violations(&ann, &[(ILLUSTRATIVE_SOURCE, "urn:property", None)]);
+        assert!(v.is_empty(), "{:?}", v);
     }
 
     /// A query-proof-layer property on a real method DOES transfer (the positive

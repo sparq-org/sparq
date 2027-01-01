@@ -4,9 +4,11 @@
 //!
 //! Each module is one self-contained, dependency-free, `forbid(unsafe_code)`
 //! streaming parser with its own term model (`Term` / `Triple` /
-//! `SyntaxError` / `PushParser`). Use these directly for streaming/push
-//! parsing on the generated term model; use the crate root's [`crate::parse`]
-//! family for the `oxrdf`-typed convenience API.
+//! `SyntaxError` / `PushParser`). One-shot `parse` calls back as triples are emitted.
+//! Both push parsers buffer the entire document. `pending` counts all buffered bytes.
+//! Parsing and callbacks start in `end`. Either interface can emit triples before
+//! reporting a later error. Use [`crate::parse`] for validated language tags and
+//! `oxrdf` triples.
 //!
 //! Each module also carries the derived printer (`write_triples`), which
 //! [`crate::write()`] wraps.

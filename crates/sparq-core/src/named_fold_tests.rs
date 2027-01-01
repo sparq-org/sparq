@@ -84,6 +84,8 @@ fn a_fold_rewrites_one_graph_and_leaves_the_others_alone() {
     assert_eq!(log(&dir, 0), 0);
     assert_eq!(unopened(&graph), 5, "another graph was opened");
     let after = files(&dir);
+    // Only on Unix does `files` tell a new directory from the old one.
+    #[cfg(unix)]
     assert_ne!(
         before[&slot], after[&slot],
         "the graph's directory was not replaced"

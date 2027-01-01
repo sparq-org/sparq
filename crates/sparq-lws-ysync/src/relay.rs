@@ -15,9 +15,12 @@ use crate::{load, Fault, LogFile, LogKind};
 
 /// Authenticated request identity, retained without credentials.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
+#[cfg_attr(test, derive(Default))]
 pub struct Agent {
     pub subject: String,
     pub client: Option<String>,
+    /// Who authenticated `subject`.
+    pub issuer: Option<String>,
     pub origin: Option<String>,
 }
 
@@ -1340,3 +1343,7 @@ fn nonce() -> Result<u32, Fault> {
     getrandom::fill(&mut bytes).map_err(|_| Fault::Store)?;
     Ok(u32::from_be_bytes(bytes))
 }
+
+#[cfg(test)]
+#[path = "relay_tests.rs"]
+mod tests;

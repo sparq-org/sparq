@@ -397,6 +397,24 @@ mod tests {
         assert!(c.get("k3", "\"e\"").is_some());
     }
 
+    /// An insertion is newer than every use before it, also of the use directly before.
+    #[test]
+    fn a_body_is_not_displaced_before_one_used_earlier() {
+        for n in 0..32 {
+            let (old, new, next) = (format!("k-old{n:02}"), format!("k-new{n:02}"), "k-nxt00");
+            let charge = 4 + old.len() + 3 + ENTRY_OVERHEAD_BYTES;
+            let c = BodyCache::with_max_entry_bytes(2 * charge, charge);
+            assert!(c.is_enabled());
+            c.insert(&old, "\"e\"", &body("aaaa"));
+            assert!(c.get(&old, "\"e\"").is_some());
+            c.insert(&new, "\"e\"", &body("bbbb"));
+            c.insert(next, "\"e\"", &body("cccc"));
+            assert!(c.get(&old, "\"e\"").is_none(), "{n}");
+            assert!(c.get(&new, "\"e\"").is_some(), "{n}");
+        }
+        assert!(!BodyCache::disabled().is_enabled());
+    }
+
     #[test]
     fn oversize_body_bypasses_and_evicts_nothing() {
         // A body over the per-entry cap is NOT stored and must not displace the existing hot set.

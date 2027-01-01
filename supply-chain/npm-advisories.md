@@ -26,6 +26,20 @@ workflow. Dev-only packages never fail it: Dependabot alerts report them, and th
 records the ones with no reachable fix. The audit has no ignore list; a runtime advisory
 without an upstream fix needs a root `overrides` entry or another dependency.
 
+## Runtime audit coverage
+
+| Scope | Lock file | Reason |
+|---|---|---|
+| Covered | `package-lock.json` | The workspace shares runtime dependencies across the published packages, site and GUI. |
+| Covered | `js/zk-query/package-lock.json` | The query proof package ships its own bundled dependencies. |
+| Covered | `js/zk-result/package-lock.json` | The result proof package ships its own bundled dependencies. |
+| Excluded | `bench/wasm-compare/browser/package-lock.json` | The browser benchmark installs its own comparison engines. |
+| Excluded | `crates/sparq-lws-core/tests/fixtures/crdt-interop/package-lock.json` | Only the interoperability fixture uses these peer clients. |
+| Excluded | `crates/sparq-shacl/tests/diff_fuzz/package-lock.json` | The differential tests use these reference implementations. |
+| Excluded | `packages/comunica-compat/suite/package-lock.json` | Only the test run against Comunica's own tests uses these packages. |
+| Excluded | `scripts/js-sbom/package-lock.json` | The build uses these dependencies to generate software bills of materials. |
+| Excluded | `zk/noir-query/compiler-agreement/package-lock.json` | Only the compiler agreement check uses this installation. |
+
 ## The findings
 
 ### Resolved (2026-10-08)
