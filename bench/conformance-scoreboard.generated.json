@@ -681,7 +681,7 @@
       "is_extension": false,
       "label": "W3C SPARQL 1.1 sparql11/service evaluation",
       "note": "sparql11/service federated SERVICE queries run end-to-end through REAL in-process loopback endpoints (the sq-ushvx harness) + the engine's REAL ureq transport, compared to the .srx oracle",
-      "ratchet_floor": 6,
+      "ratchet_floor": 7,
       "runner": {
         "crate": "sparq-conformance",
         "feature": "service",

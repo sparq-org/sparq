@@ -24,6 +24,25 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **sparq-engine:** `SERVICE` gives the answers of the specification in more cases. Blank nodes of an
+  answer no longer count as local nodes with the same label. `OPTIONAL`, `MINUS`, `BIND` and
+  `FILTER` inside `SERVICE` keep their meaning when bindings are sent along. Inside `EXISTS` the
+  endpoint gets the values of the solution under test. `SERVICE ?endpoint` also works when no other
+  variable is shared, when the endpoint is bound later in the group, and inside `EXISTS`. No request
+  is sent when there is nothing to join.
+
+- **sparq-engine-service:** a redirect no longer loses the query: it is sent again to the new address,
+  which passes the same egress filter.
+
+- **sparq-engine:** `SERVICE` no longer computes with a part of an answer. Virtuoso, for example at
+  DBpedia, cuts an answer off at a limit of solutions or at a timeout and reports a success. That is
+  an error now, which names the limit. A join asks again with fewer bindings first. A pattern with a
+  `LIMIT` of its own up to that of the endpoint works as before.
+
+- **sparq-engine, sparq-fedclient:** an answer of a Virtuoso server that contains a blank node is read
+  now, in `SERVICE` and in the federated client. Its labels, such as `nodeID://b10014`, were refused,
+  and the whole query failed.
+
 - **sparq-server:** requests that the SPARQL Protocol and the Graph Store HTTP Protocol describe
   and the server got wrong. The W3C's protocol tests now run against it. (#2874)
   - Relative IRIs resolve against the URL of the endpoint in queries and updates, and against the

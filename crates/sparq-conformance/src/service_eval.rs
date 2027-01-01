@@ -43,12 +43,12 @@
 //!
 //! The lane reports its results as [`SuiteOutcome`]; the gating test
 //! (`tests/service_eval_suite.rs`) asserts the MEASURED `SERVICE_EVAL_FLOOR` pass count
-//! (the rest is tracked-not-asserted — no skip-laundering). The floor may only RISE.
+//! and no failure. The floor may only RISE.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
-use oxrdf::{NamedOrBlankNode, Term};
+use oxrdf::{NamedNode, NamedOrBlankNode, Term};
 use spargebra::algebra::GraphPattern;
 use spargebra::term::NamedNodePattern;
 use spargebra::{Query, SparqlParser};
@@ -87,7 +87,6 @@ struct ServiceTest {
 pub enum Outcome {
     Pass,
     Fail(String),
-    Skip(String),
 }
 
 /// The result of running the whole service evaluation suite.
@@ -95,7 +94,6 @@ pub enum Outcome {
 pub struct SuiteOutcome {
     pub pass: usize,
     pub fail: usize,
-    pub skip: usize,
     /// `(test name, why)` for every failing test — surfaced by the runner so a
     /// regression is actionable, never silently counted.
     pub failures: Vec<(String, String)>,
@@ -364,43 +362,6 @@ fn find_service_nesting(pattern: &GraphPattern) -> BTreeMap<String, Vec<String>>
     result
 }
 
-/// Classifies a query's SERVICE shape against what THIS in-process loopback
-/// fixture can serve, returning a documented `Skip` reason for the known
-/// out-of-scope shape (an honest tracked-not-asserted divergence — never
-/// skip-laundered into the pass count), or `None` when the test is in scope.
-///
-/// * A **variable** SERVICE endpoint (`SERVICE ?var { … }`, the `service5` test)
-///   is not supported by the engine's federation evaluator (it requires resolving
-///   the endpoint from a binding before the remote call); reported as an explicit
-///   engine "not supported" error, classified here BEFORE the run so it is a Skip,
-///   not a Fail.
-///
-/// A **nested non-SILENT** SERVICE (e.g. the `service3` test, where `SERVICE <ep1>`
-/// contains `OPTIONAL { SERVICE <ep2> { … } }`) is now IN scope: [`run_test`] detects
-/// this topology via [`find_service_nesting`] and configures the outer loopback
-/// endpoint's egress allowlist to include the inner endpoint, so ep1 can reach ep2.
-/// A nested **SILENT** SERVICE (`service6`, `service7`) has always been in scope — the
-/// inner server's strict empty-allowlist refuses it and `SILENT` swallows the refusal.
-fn out_of_scope_reason(pattern: &GraphPattern) -> Option<String> {
-    let mut variable_endpoint = false;
-    walk(pattern, &mut |p| {
-        if let GraphPattern::Service { name, .. } = p {
-            if matches!(name, NamedNodePattern::Variable(_)) {
-                variable_endpoint = true;
-            }
-        }
-    });
-    if variable_endpoint {
-        Some(
-            "variable SERVICE endpoint (`SERVICE ?var`) — engine federation evaluator does not \
-             resolve a bound endpoint (tracked-not-asserted, sq-my8wd child)"
-                .into(),
-        )
-    } else {
-        None
-    }
-}
-
 /// Runs ONE service evaluation test end-to-end through the loopback harness.
 fn run_test(test: &ServiceTest) -> Outcome {
     let expected = match parse_expected(&test.result) {
@@ -422,20 +383,13 @@ fn run_test(test: &ServiceTest) -> Outcome {
     };
     let base = file_iri(&test.query);
 
-    // Classify the query's SERVICE shape up front: a variable endpoint becomes a
-    // documented Skip (tracked-not-asserted, never skip-laundered). We also keep the
-    // parsed pattern for nested-SERVICE topology analysis below.
+    // The parsed pattern is for the nested-SERVICE topology analysis below.
     let parser = match SparqlParser::new().with_base_iri(&base) {
         Ok(p) => p,
         Err(e) => return Outcome::Fail(format!("bad base IRI: {e}")),
     };
     let pattern_opt = match parser.parse_query(&query_text) {
-        Ok(Query::Select { pattern, .. }) => {
-            if let Some(why) = out_of_scope_reason(&pattern) {
-                return Outcome::Skip(why);
-            }
-            Some(pattern)
-        }
+        Ok(Query::Select { pattern, .. }) => Some(pattern),
         Ok(_) => None, // service suite is all SELECT; let the run path report any surprise
         Err(e) => return Outcome::Fail(format!("query parse error: {e}")),
     };
@@ -557,6 +511,14 @@ fn run_test(test: &ServiceTest) -> Outcome {
     }
     let order: Vec<String> = all.into_iter().collect();
     let exp: Vec<Row> = exp_rows.iter().map(|r| align(r, &order)).collect();
+    // A solution may hold an endpoint (`SERVICE ?var`): undo the rewriting.
+    let well_known = |term: Term| match &term {
+        Term::NamedNode(n) => match map.iter().find(|(_, url)| n.as_str() == url.as_str()) {
+            Some((iri, _)) => NamedNode::new_unchecked(iri).into(),
+            None => term,
+        },
+        _ => term,
+    };
     let act: Vec<Row> = res
         .rows
         .iter()
@@ -568,6 +530,7 @@ fn run_test(test: &ServiceTest) -> Outcome {
                         .iter()
                         .position(|av| av == v)
                         .and_then(|i| r.get(i).cloned().flatten())
+                        .map(well_known)
                 })
                 .collect()
         })
@@ -596,7 +559,6 @@ pub fn run_service_suite(root: &Path) -> Result<SuiteOutcome, String> {
     for test in &tests {
         match run_test(test) {
             Outcome::Pass => out.pass += 1,
-            Outcome::Skip(_) => out.skip += 1,
             Outcome::Fail(why) => {
                 out.fail += 1;
                 out.failures.push((test.name.clone(), why));

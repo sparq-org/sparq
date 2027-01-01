@@ -6172,6 +6172,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sparq-core",
+ "sparq-spargebra",
  "ureq",
 ]
 

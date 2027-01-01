@@ -29,13 +29,12 @@
 //! control proves the same loopback endpoint, when reachable, returns the row — so the
 //! SILENT path is genuinely swallowing a real failure, not masking a no-op.
 //!
-//! ## Honest floor + the tracked-not-asserted remainder
+//! ## Honest floor
 //!
 //! `SERVICE_EVAL_FLOOR` is the MEASURED pass count at the pinned rdf-tests revision,
 //! NOT an aspirational target; MIRRORED in `scoreboard::SUITES` and read textually by
-//! `tests/scoreboard_floors.rs`. It may only RISE. Any test below the floor is an honest
-//! engine/federation divergence, tracked-not-asserted (a child of sq-my8wd) and never
-//! skip-laundered to inflate the count; a FAILING test always fails the gate.
+//! `tests/scoreboard_floors.rs`. It may only RISE. No test is skipped, and a FAILING test
+//! always fails the gate.
 //!
 //! ## Feature gating (both states)
 //!
@@ -68,7 +67,7 @@ mod gated {
     /// (`scoreboard::SUITES`) and read textually by the guard test
     /// `tests/scoreboard_floors.rs`. It may only RISE — never lower it. This is the
     /// ACTUAL current pass count, not an aspirational target.
-    pub const SERVICE_EVAL_FLOOR: usize = 6; // sq-my8wd.1: +service3 (nested non-SILENT SERVICE now handled)
+    pub const SERVICE_EVAL_FLOOR: usize = 7; // every test of the manifest
 
     fn rdf_tests_root() -> PathBuf {
         // CARGO_MANIFEST_DIR is crates/sparq-conformance; the data lives at the
@@ -98,8 +97,8 @@ mod gated {
         // `rust/unused-variable` false-positive guard in the shared agent contract.
         println!("\nW3C SPARQL 1.1 sparql11/service evaluation conformance (pinned rdf-tests)");
         println!(
-            "TOTAL service {} {} {} (floor {})",
-            out.pass, out.fail, out.skip, SERVICE_EVAL_FLOOR
+            "TOTAL service {} {} 0 (floor {})",
+            out.pass, out.fail, SERVICE_EVAL_FLOOR
         );
         if !out.failures.is_empty() {
             println!("service evaluation FAILS:");
