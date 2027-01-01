@@ -245,11 +245,31 @@ crates = ["sparq-zk"]
 pattern = "zk/compose/compose_core/src/hashes.nr"
 crates = ["sparq-zk"]
 
+# The examples for the tests of `unlinkable.nr` and `delegated.nr`, compared with new ones by
+# crates/sparq-zk-unlinkable/tests/noir_example.rs.
+[[map]]
+pattern = "zk/compose/compose_core/src/unlinkable_example.nr"
+crates = ["sparq-zk-unlinkable"]
+
+[[map]]
+pattern = "zk/compose/compose_core/src/delegated_example.nr"
+crates = ["sparq-zk-unlinkable"]
+
 # The hash-based signature test vectors, read by sparq-zk's
 # tests/hbs_noir_vectors.rs (the Rust signer and the Noir verifier must agree).
 [[map]]
 pattern = "zk/compose/compose_core/src/hbs_vectors.nr"
 crates = ["sparq-zk"]
+
+# The powers of ten and the test texts for xsd:double, which sparq-zk-compose's
+# tests/double_literal.rs generates and compares.
+[[map]]
+pattern = "zk/compose/compose_core/src/double_powers.nr"
+crates = ["sparq-zk-compose"]
+
+[[map]]
+pattern = "zk/compose/compose_core/src/double_vectors.nr"
+crates = ["sparq-zk-compose"]
 
 # sq-j506: the V2-member unreachability guard
 # (crates/sparq-zk-compose/tests/v2_dual_leaf_members_unreachable.rs) compiles in

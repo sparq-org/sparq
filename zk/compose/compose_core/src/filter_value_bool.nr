@@ -174,6 +174,25 @@ fn accepts_the_degenerate_order_false_lt_true() {
     filter_value_dl_bool(f, OP_NE, 1, true, 0, lexical, dt);
 }
 
+// Both values against both bounds, with every operator.
+#[test]
+fn accepts_every_verdict() {
+    let dt: Field = 0xb001;
+    let lexical: Field = 0xdef;
+    // In the order of the operator numbers: lt, le, gt, ge, eq, ne.
+    let below: [bool; 6] = [true, true, false, false, false, true];
+    let equal: [bool; 6] = [false, true, false, true, true, false];
+    let above: [bool; 6] = [false, false, true, true, false, true];
+    for op in 0..6 {
+        let f = bool_operand_enc(0, dt, lexical);
+        filter_value_dl_bool(f, op, 0, equal[op], 0, lexical, dt);
+        filter_value_dl_bool(f, op, 1, below[op], 0, lexical, dt);
+        let t = bool_operand_enc(1, dt, lexical);
+        filter_value_dl_bool(t, op, 0, above[op], 1, lexical, dt);
+        filter_value_dl_bool(t, op, 1, equal[op], 1, lexical, dt);
+    }
+}
+
 #[test(should_fail_with = "boolean operand outside the bit domain")]
 fn rejects_hook_two() {
     // THE REASON THIS MEMBER EXISTS. A witnessed handle of 2 is inside the

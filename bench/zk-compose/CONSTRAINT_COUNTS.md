@@ -303,6 +303,14 @@ Scaling — pairs differing in exactly one parameter:
 | `d` | 4 (5,497) | 8 (6,180) | k=1, n=16 | +683 | 1.1242 |
 | `k` | 1 (5,497) | 2 (8,322) | d=4, n=16 | +2,825 | 1.5139 |
 
+### `filter_double`
+
+xsd:double FILTER, string lane: any spelling of up to n characters, opened from its term encoding and rounded to the nearest double (n = characters; the proof hides the length).
+
+| member | parameters | `circuit_size` |
+| --- | --- | --- |
+| `filter_double_n24` | n=24 | 14,661 |
+
 ### `filter_int`
 
 xsd:integer FILTER, string lane: operand bound via the canonical decimal-digit token under a blake3 blackbox (d = digit count).
@@ -402,6 +410,55 @@ VALUE lane: FILTER against the committed value handle of the dual-leaf commitmen
 | `filter_value_dl_f64` | datatype=f64 | 4,502 |
 | `filter_value_dl_int` | datatype=int | 3,033 |
 
+## Inference circuits (conclusions from hidden facts; not part of a query proof yet)
+
+### `derivation`
+
+RDFS conclusion from hidden facts of k committed graphs with up to n triples each; m is the number of facts and rule applications together. Says that the conclusion follows, never that no other one does.
+
+| member | parameters | `circuit_size` |
+| --- | --- | --- |
+| `derivation_k1_n16_m4` | k=1, n=16, m=4 | 6,159 |
+| `derivation_k1_n16_m8` | k=1, n=16, m=8 | 8,033 |
+
+Scaling — pairs differing in exactly one parameter:
+
+| parameter | from | to | held fixed | Δ gates | ratio |
+| --- | --- | --- | --- | --- | --- |
+| `m` | 4 (6,159) | 8 (8,033) | k=1, n=16 | +1,874 | 1.3043 |
+
+### `sameas`
+
+A hidden fact with terms replaced along committed owl:sameAs links; u is the number of terms in the table of equal terms.
+
+| member | parameters | `circuit_size` |
+| --- | --- | --- |
+| `sameas_k1_n16_u4` | k=1, n=16, u=4 | 6,170 |
+| `sameas_k1_n16_u8` | k=1, n=16, u=8 | 7,933 |
+
+Scaling — pairs differing in exactly one parameter:
+
+| parameter | from | to | held fixed | Δ gates | ratio |
+| --- | --- | --- | --- | --- | --- |
+| `u` | 4 (6,170) | 8 (7,933) | k=1, n=16 | +1,763 | 1.2857 |
+
+### `n3_join`
+
+Conclusion from hidden facts by r hidden but committed N3 rules with up to p premises, c conclusions and v variables, without calculations.
+
+| member | parameters | `circuit_size` |
+| --- | --- | --- |
+| `n3_k1_n16_r2_p2_c1_m4_v4` | k=1, n=16, r=2, p=2, c=1, m=4, v=4 | 10,630 |
+| `n3_k1_n16_r4_p3_c1_m8_v4` | k=1, n=16, r=4, p=3, c=1, m=8, v=4 | 22,629 |
+
+### `n3_math`
+
+The same with the math: calculations and comparisons over 64-bit integers; o is how many different numbers they use. Each number is hashed once.
+
+| member | parameters | `circuit_size` |
+| --- | --- | --- |
+| `n3_k1_n16_r2_p3_c1_m4_v4_o4` | k=1, n=16, r=2, p=3, c=1, m=4, v=4, o=4 | 39,014 |
+
 ## Credential-layer circuits
 
 ### `holder_pok`
@@ -419,6 +476,37 @@ Holder membership in a registry set of depth d.
 | member | parameters | `circuit_size` |
 | --- | --- | --- |
 | `holder_set_d4` | d=4 | 10,650 |
+
+### `holder_set_once`
+
+Holder membership in a registry set of depth d, with a number that the holder can show once per period.
+
+| member | parameters | `circuit_size` |
+| --- | --- | --- |
+| `holder_set_once_d4` | d=4 | 10,727 |
+| `holder_set_once_d10` | d=10 | 11,197 |
+
+Scaling — pairs differing in exactly one parameter:
+
+| parameter | from | to | held fixed | Δ gates | ratio |
+| --- | --- | --- | --- | --- | --- |
+| `d` | 4 (10,727) | 10 (11,197) | — | +470 | 1.0438 |
+
+### `unlinkable_claims`
+
+c claims from a hidden credential of n facts: issuer, holder, revocation and one use per period in one relation, for 2^i issuers and 2^a lists of 2^d places.
+
+| member | parameters | `circuit_size` |
+| --- | --- | --- |
+| `unlinkable_claims_n16_c4_i4_d10_a4` | n=16, c=4, i=4, d=10, a=4 | 35,045 |
+
+### `unlinkable_delegated`
+
+The same claims, shown by a hidden delegate under the terms that the hidden holder signed.
+
+| member | parameters | `circuit_size` |
+| --- | --- | --- |
+| `unlinkable_delegated_n16_c4_i4_d10_a4` | n=16, c=4, i=4, d=10, a=4 | 55,413 |
 
 ### `revoke_unset`
 
@@ -443,6 +531,13 @@ Issuer attestation against a hidden issuer drawn from a depth-d trusted set.
 | member | parameters | `circuit_size` |
 | --- | --- | --- |
 | `hidden_issuer_d4` | d=4 | 24,452 |
+| `hidden_issuer_d10` | d=10 | 24,922 |
+
+Scaling — pairs differing in exactly one parameter:
+
+| parameter | from | to | held fixed | Δ gates | ratio |
+| --- | --- | --- | --- | --- | --- |
+| `d` | 4 (24,452) | 10 (24,922) | — | +470 | 1.0192 |
 
 ## String lane vs value lane
 
@@ -484,4 +579,4 @@ bench/zk-compose/scripts/constraint_pack.py --write
 bench/zk-compose/scripts/constraint_pack.py --check
 ```
 
-Coverage: 84 of 84 snapshot members across 24 families, 89 single-parameter scaling pairs, 3 invariance facts. The generator **fails** on a snapshot member it cannot classify, so a new circuit family cannot silently drop out of this evaluation.
+Coverage: 97 of 97 snapshot members across 32 families, 93 single-parameter scaling pairs, 3 invariance facts. The generator **fails** on a snapshot member it cannot classify, so a new circuit family cannot silently drop out of this evaluation.

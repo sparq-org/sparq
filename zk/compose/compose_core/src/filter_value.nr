@@ -971,3 +971,95 @@ fn datetime_rejects_unknown_op() {
     let operand_enc = datetime_operand_enc(false, 1_000, dt, lexical);
     filter_value_dl_datetime(operand_enc, 6, false, 1_000, true, false, 1_000, lexical, dt);
 }
+
+// ---- every operator, for values below, equal to and above the bound ----
+
+// The verdicts in the order of the operator numbers: lt, le, gt, ge, eq, ne.
+global BELOW: [bool; 6] = [true, true, false, false, false, true];
+global EQUAL: [bool; 6] = [false, true, false, true, true, false];
+global ABOVE: [bool; 6] = [false, false, true, true, false, true];
+global UNORDERED: [bool; 6] = [false, false, false, false, false, true];
+
+global DT: Field = 0xabc;
+global LEXICAL: Field = 0xdef;
+global U64_MAX: u64 = 0xffffffffffffffff;
+
+fn integer_verdicts(value: u64, bound: u64, verdicts: [bool; 6]) {
+    let hook = value as Field;
+    let enc = h3(h3(hook, DT, LANG_NONE), LEXICAL, TYPE_CODE_LITERAL);
+    for op in 0..6 {
+        filter_value_dl_int(enc, op, bound, verdicts[op], hook, LEXICAL, DT);
+    }
+}
+
+#[test]
+fn integer_every_verdict() {
+    integer_verdicts(17, 18, BELOW);
+    integer_verdicts(18, 18, EQUAL);
+    integer_verdicts(19, 18, ABOVE);
+    integer_verdicts(U64_MAX, U64_MAX, EQUAL);
+    integer_verdicts(U64_MAX, 0, ABOVE);
+}
+
+fn f64_verdicts(bits: u64, bound_bits: u64, verdicts: [bool; 6]) {
+    let enc = f64_operand_enc(bits, DT, LEXICAL);
+    for op in 0..6 {
+        filter_value_dl_f64(enc, op, bound_bits, verdicts[op], bits as Field, LEXICAL, DT);
+    }
+}
+
+#[test]
+fn f64_every_verdict() {
+    let two: u64 = 0x4000000000000000;
+    let three: u64 = 0x4008000000000000;
+    let minus_two: u64 = 0xc000000000000000;
+    let infinity: u64 = 0x7ff0000000000000;
+    let minus_infinity: u64 = 0xfff0000000000000;
+    f64_verdicts(two, three, BELOW);
+    f64_verdicts(three, three, EQUAL);
+    f64_verdicts(three, two, ABOVE);
+    f64_verdicts(minus_two, two, BELOW);
+    // Infinity has the exponent of NaN, but it is ordered.
+    f64_verdicts(infinity, infinity, EQUAL);
+    f64_verdicts(infinity, three, ABOVE);
+    f64_verdicts(minus_infinity, minus_two, BELOW);
+    f64_verdicts(F64_CANONICAL_NAN, three, UNORDERED);
+    f64_verdicts(three, F64_CANONICAL_NAN, UNORDERED);
+    f64_verdicts(F64_CANONICAL_NAN, F64_CANONICAL_NAN, UNORDERED);
+}
+
+#[test(should_fail_with = "unknown comparison operator")]
+fn f64_rejects_unknown_op() {
+    let two: u64 = 0x4000000000000000;
+    let enc = f64_operand_enc(two, DT, LEXICAL);
+    filter_value_dl_f64(enc, 6, two, false, two as Field, LEXICAL, DT);
+}
+
+// The same cases for the two lanes with a sign.
+fn signed_verdicts(neg: bool, value: u64, bound_neg: bool, bound: u64, verdicts: [bool; 6]) {
+    let hook = value as Field;
+    let decimal = decimal_operand_enc(neg, value, DT, LEXICAL);
+    let instant = datetime_operand_enc(neg, value, DT, LEXICAL);
+    for op in 0..6 {
+        let expected = verdicts[op];
+        filter_value_dl_decimal(decimal, op, bound_neg, bound, expected, neg, hook, LEXICAL, DT);
+        filter_value_dl_datetime(instant, op, bound_neg, bound, expected, neg, hook, LEXICAL, DT);
+    }
+}
+
+#[test]
+fn decimal_and_datetime_every_verdict() {
+    signed_verdicts(false, 249, false, 250, BELOW);
+    signed_verdicts(false, 250, false, 250, EQUAL);
+    signed_verdicts(false, 251, false, 250, ABOVE);
+    signed_verdicts(true, 251, true, 250, BELOW);
+    signed_verdicts(true, 250, true, 250, EQUAL);
+    signed_verdicts(true, 249, true, 250, ABOVE);
+    // The same number with another sign.
+    signed_verdicts(true, 250, false, 250, BELOW);
+    signed_verdicts(false, 250, true, 250, ABOVE);
+    // A bound of minus zero is zero.
+    signed_verdicts(false, 0, true, 0, EQUAL);
+    signed_verdicts(false, 0, false, 0, EQUAL);
+    signed_verdicts(true, U64_MAX, false, 0, BELOW);
+}
