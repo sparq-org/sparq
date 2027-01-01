@@ -65,6 +65,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   0.000001, as XPath defines it (`1.0E7`, before `10000000`), and `xsd:dateTime` of an
   `xsd:date` gives its midnight instead of an error.
 
+- **sparq-crdt:** on Unix, opening a journal by bare file name now syncs the current
+  directory. When comparing replicas, `missing_intervals` now scans only the dots of
+  each replica in turn instead of scanning every dot for every replica.
+
 - **sparq-fedplan:** two `StreamJoin`s that run at the same time no longer use the same
   temporary files, so none reads or deletes rows of the other. Values with line breaks or
   control characters come back from such a file as they were, and never make two different
