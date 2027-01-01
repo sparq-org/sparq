@@ -5,11 +5,19 @@
  "message": "",
  "thread": "cmsg_01SxfworQBfyevnJT75QXMSGXpCq5KKW83HUzEep3BL37S",
  "joined": "2027-01-01T22:27:35.859221+00:00",
- "hold_from": "2027-01-01T22:27:35.859221+00:00",
- "reruns": 0,
+ "hold_from": "2027-01-01T22:30:11.916276+00:00",
+ "reruns": 1,
  "built_with": "",
  "fixes_main": "",
- "note": "NOT MERGED #8271: #8435 has the release:landing label",
+ "note": "main changed .github/workflows/docs-quality.yml scripts/tests/test_gates.py since the green run, so ci-fast and docs-quality were started again.",
  "side_check_ok": "",
- "state": "waiting"
+ "state": "waiting",
+ "requested": [
+  52911805017,
+  1
+ ],
+ "requested_docs": [
+  52911805191,
+  1
+ ]
 }
