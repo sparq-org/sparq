@@ -210,18 +210,30 @@ fn sparql_facets(graph: &Graph, req: &FacetRequest, grouped: bool) -> FacetRespo
     }
 }
 
-/// Of values with the same count, a query with a LIMIT may keep others.
-fn without_ties(mut response: FacetResponse) -> FacetResponse {
-    for facet in &mut response.values {
-        let last = facet.values.last().map_or(0, |v| v.count);
-        for value in facet.values.iter_mut().filter(|v| v.count == last) {
-            value.iri.clear();
-        }
-        facet
-            .values
-            .sort_by(|a, b| b.count.cmp(&a.count).then_with(|| a.iri.cmp(&b.iri)));
+/// SPARQL orders terms differently from their N-Triples text. Only a tie spanning
+/// LIMIT permits another selection, and each substitute must be in that tie.
+fn valid_selection(all: &[Counted], selected: &[Counted], limit: usize) -> bool {
+    let expected = &all[..limit.min(all.len())];
+    if selected == expected {
+        return true;
     }
-    response
+    if limit == 0 || limit >= all.len() || selected.len() != limit {
+        return false;
+    }
+    let cutoff = all[limit - 1].count;
+    if all[limit].count != cutoff {
+        return false;
+    }
+    let start = all.partition_point(|v| v.count > cutoff);
+    let end = all.partition_point(|v| v.count >= cutoff);
+    let tied = &all[start..end];
+    selected[..start] == all[..start]
+        && selected[start..]
+            .windows(2)
+            .all(|pair| pair[0].iri < pair[1].iri)
+        && selected[start..].iter().all(|v| {
+            v.count == cutoff && tied.binary_search_by(|other| other.iri.cmp(&v.iri)).is_ok()
+        })
 }
 
 type Facets = fn(&Graph, &FacetRequest) -> FacetResponse;
@@ -239,9 +251,32 @@ const WAYS: [(&str, Facets); 3] = [
 ];
 
 fn check(graph: &Graph, name: &str, request: &FacetRequest) {
-    let [direct, queries, grouped] = WAYS.map(|(_, run)| run(graph, request));
+    let [direct, mut queries, grouped] = WAYS.map(|(_, run)| run(graph, request));
     assert_eq!(direct, grouped, "{name}");
-    assert_eq!(without_ties(direct), without_ties(queries), "{name}");
+    if direct != queries {
+        // A predicate has at most one distinct value per triple. Fetch the full
+        // ranking only on disagreement, outside the timed loop.
+        let mut full = request.clone();
+        full.top_k = graph.len();
+        let all = sparql_facets(graph, &full, true);
+        for ((actual, expected), complete) in queries
+            .values
+            .iter_mut()
+            .zip(&direct.values)
+            .zip(&all.values)
+        {
+            assert_eq!(actual.predicate, complete.predicate, "{name}");
+            let keep = request.top_k.min(complete.values.len());
+            assert_eq!(expected.values, complete.values[..keep], "{name}");
+            assert!(
+                valid_selection(&complete.values, &actual.values, request.top_k),
+                "{name}: invalid selection for {}",
+                actual.predicate
+            );
+            actual.values.clone_from(&expected.values);
+        }
+    }
+    assert_eq!(direct, queries, "{name}");
 }
 
 fn main() {
@@ -272,4 +307,37 @@ fn main() {
             println!("{name}\t{way}\t{found}\t{}", median.as_micros());
         }
     }
+}
+
+#[test]
+fn only_distinct_members_of_a_cutoff_tie_can_replace_values() {
+    let value = |iri: &str, count| Counted {
+        iri: iri.into(),
+        count,
+    };
+    let all = [
+        value("a", 4),
+        value("b", 2),
+        value("c", 2),
+        value("d", 2),
+        value("e", 1),
+    ];
+    let pick = |indices: &[usize], limit| {
+        let selected: Vec<_> = indices.iter().map(|&i| all[i].clone()).collect();
+        valid_selection(&all, &selected, limit)
+    };
+    assert!(pick(&[], 0));
+    assert!(pick(&[0, 2, 3], 3));
+    assert!(pick(&[0, 1, 2, 3, 4], 6));
+    assert!(!pick(&[0, 1, 1], 3));
+    assert!(!pick(&[0, 1, 4], 3));
+    assert!(!pick(&[0, 1], 3));
+    assert!(!valid_selection(&all, &[value("other", 4)], 1));
+    assert!(!valid_selection(&all[..1], &[value("other", 4)], 3));
+    assert!(!valid_selection(
+        &all,
+        &[all[0].clone(), value("other", 2)],
+        2
+    ));
+    assert!(!valid_selection(&all, &[all[0].clone(), value("c", 1)], 2));
 }

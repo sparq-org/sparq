@@ -5,9 +5,11 @@
 ## Evidence now available
 
 `crates/sparq-introspect/examples/facet_bench.rs` compares `facets` with the same counts
-in SPARQL, asked as one query for each distribution and as one query for everything. The
+in SPARQL, asked as one query for each distribution and as a grouped query over property and value. The
 scenarios have no filter, a large class, a small class, several filters, few subjects and
-selected properties. A scenario is timed only after the answers were found to be equal.
+selected properties. The [comparison](../bench/facets/README.md)
+checks counts and rankings before timing, allowing different values only across a tied cutoff.
+It excludes numeric histograms.
 `tests/facets_reference.rs` compares `facets` with counting every triple by hand.
 
 The first run showed that `facets` lost against SPARQL without a filter. It counted every
