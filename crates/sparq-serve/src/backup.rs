@@ -223,7 +223,11 @@ fn write_quads<W: Write>(graph: &Graph, name: &str, text: &mut String, out: &mut
 /// generation/writer-seq, the per-pod epoch vectors, the triple count and the body digest.
 ///
 /// The header comes first and holds the length and digest of the body, so the dataset is
-/// serialised twice, unless its text is short enough to be kept (16 MiB).
+/// serialised twice when its text exceeds 16 MiB. On the second pass the writer
+/// sends the buffered text after a complete line brings it to at least 64 KiB,
+/// then sends any remainder at the end. A long line can exceed that threshold.
+/// For bodies up to and including 16 MiB, the writer sends the retained body
+/// in one [`Write::write_all`] call.
 pub fn export<W: Write>(generation: &Generation<Graph>, out: &mut W) -> Result<(), BackupError> {
     let graph = generation.snapshot();
     graph.open_all_named()?;

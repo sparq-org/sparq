@@ -17,9 +17,14 @@ pub struct GraphChanges {
 
 impl Graph {
     /// What turns `older` into this graph, for each graph of the dataset that differs: the
-    /// default graph first, then the named graphs. Applying the parts to `older`
-    /// ([`apply_delta`](Self::apply_delta), [`apply_delta_to_named`](Self::apply_delta_to_named))
-    /// gives a dataset with the triples of this one.
+    /// default graph first, then the named graphs. Graphs with the same name are compared
+    /// as a union, so the changes describe triples without identifying individual slots.
+    ///
+    /// To replay one part per name, first ensure that each name occurs at most once in
+    /// `older`. Otherwise a deletion applied to one slot can leave a copy in another.
+    /// Use [`apply_delta`](Self::apply_delta) for the default graph. For named graphs,
+    /// resolve or create the slot with [`ensure_named`](Self::ensure_named) and apply
+    /// the part with [`apply_delta_to_named`](Self::apply_delta_to_named).
     ///
     /// Blank nodes are compared by label, so both have to be states of the same data, such as a
     /// graph and an updated [`fork`](Self::fork) of it. A named graph without triples counts as
