@@ -580,7 +580,8 @@ SPARQL 1.1 leaves room for such operators (§17.3.1), so another engine may repo
 | --- | --- |
 | `"2024-01-31"^^xsd:date + "P1M"^^xsd:yearMonthDuration` | `2024-02-29`, the last day of the shorter month |
 | `?end - ?start`, both `xsd:dateTime`, `xsd:date` or `xsd:time` | an `xsd:dayTimeDuration` such as `P1DT2H` |
-| `"PT2H"^^xsd:dayTimeDuration * 1.5`, also `/ 1.5` | `PT3H` |
+| `"PT2H"^^xsd:dayTimeDuration * 1.5` | `PT3H` |
+| `"PT2H"^^xsd:dayTimeDuration / 1.5` | `PT1H20M` |
 | `"P1D"^^xsd:dayTimeDuration / "PT1H"^^xsd:dayTimeDuration` | `24.0`, an `xsd:decimal` |
 | `YEAR`, `MONTH`, `DAY`, `TIMEZONE`, `TZ` of an `xsd:date` | as for an `xsd:dateTime` |
 | `HOURS`, `MINUTES`, `SECONDS`, `TIMEZONE`, `TZ` of an `xsd:time` | as for an `xsd:dateTime` |
