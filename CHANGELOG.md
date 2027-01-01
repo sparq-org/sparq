@@ -39,6 +39,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   The same graph now always gives the same bytes; two properties used to change places at
   random. The feature adds no dependency any more.
 
+- **sparq-introspect:** `facets`, and with it `POST /facets` and the MCP tool, counts a whole
+  graph from the POS index, and builds the text only of values that can be among the most
+  frequent. The benchmark now compares it with the same counts in SPARQL (#2708).
+
 ### Fixed
 
 - **HDT files that other programs can read.** hdt-java refused every file that
