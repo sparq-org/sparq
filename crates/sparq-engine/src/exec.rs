@@ -797,6 +797,8 @@ mod computed_tests;
 
 mod compiled;
 pub(crate) use self::compiled::*;
+mod binary_data;
+use self::binary_data::Binary;
 
 /// Whether a unary call to this IRI is an XSD constructor handled by the
 /// engine before consulting the extension function registry.

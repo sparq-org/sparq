@@ -36,6 +36,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **sparq-engine:** `=` and `<` compare `xsd:hexBinary` and `xsd:base64Binary` values by their bytes. They compared the
+  text, so `"FF"^^xsd:hexBinary` was not equal to `"ff"^^xsd:hexBinary`.
+
 - **sparq-server:** requests that the SPARQL Protocol and the Graph Store HTTP Protocol describe
   and the server got wrong. The W3C's protocol tests now run against it. (#2874)
   - Relative IRIs resolve against the URL of the endpoint in queries and updates, and against the
