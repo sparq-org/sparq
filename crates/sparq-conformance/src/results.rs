@@ -38,14 +38,36 @@ pub enum Expected {
 }
 
 pub fn parse_expected(path: &Path) -> Result<Expected, String> {
-    match path.extension().and_then(|e| e.to_str()).unwrap_or("") {
+    let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("");
+    let result = match ext {
         "srx" => parse_srx(path),
         "srj" => parse_srj(path),
         "tsv" => parse_tsv(path),
         "ttl" | "rdf" | "nt" => parse_rs_graph(path),
-        // .csv is intentionally unsupported: CSV results are lossy (no term
-        // kinds/datatypes), so equality against them is not meaningful here.
         ext => Err(format!("unsupported result format: .{ext}")),
+    }?;
+    if let Expected::Bindings { vars, rows, .. } = &result {
+        if vars.iter().collect::<std::collections::HashSet<_>>().len() != vars.len() {
+            return Err("duplicate result variable".into());
+        }
+        let implicit = vars.is_empty() && matches!(ext, "ttl" | "rdf" | "nt");
+        for row in rows {
+            let mut seen = std::collections::HashSet::new();
+            for (var, _) in row {
+                if !seen.insert(var) || (!implicit && !vars.contains(var)) {
+                    return Err(format!("undeclared or duplicate binding {var}"));
+                }
+            }
+        }
+    }
+    Ok(result)
+}
+
+fn boolean(text: &str) -> Result<bool, String> {
+    match text.trim() {
+        "true" | "1" => Ok(true),
+        "false" | "0" => Ok(false),
+        _ => Err(format!("invalid ASK boolean {text:?}")),
     }
 }
 
@@ -60,28 +82,29 @@ fn parse_tsv(path: &Path) -> Result<Expected, String> {
     let header = lines
         .next()
         .ok_or_else(|| format!("{}: empty TSV", path.display()))?;
-    let vars: Vec<String> = header
-        .split('\t')
-        .map(|v| v.trim().trim_start_matches('?').to_string())
-        .filter(|v| !v.is_empty())
-        .collect();
+    let vars = if header.is_empty() {
+        Vec::new()
+    } else {
+        header
+            .split('\t')
+            .map(|v| {
+                v.strip_prefix('?')
+                    .filter(|name| !name.is_empty())
+                    .map(String::from)
+                    .ok_or("bad TSV variable")
+            })
+            .collect::<Result<Vec<_>, _>>()?
+    };
     let mut rows: Vec<Binding> = Vec::new();
     for (lineno, line) in lines.enumerate() {
-        // An empty cell is an unbound variable, so an all-tabs (or, for a
-        // single variable, empty) line is a row with no bindings — `split`
-        // yields the empty cells; nothing to special-case.
         let mut binding: Binding = Vec::new();
-        for (i, cell) in line.split('\t').enumerate() {
+        if line.split('\t').count() != vars.len() && !(vars.is_empty() && line.is_empty()) {
+            return Err(format!("wrong TSV column count on row {}", lineno + 2));
+        }
+        for (var, cell) in vars.iter().zip(line.split('\t')) {
             if cell.is_empty() {
-                continue; // unbound
+                continue;
             }
-            let var = vars.get(i).ok_or_else(|| {
-                format!(
-                    "{}: row {} has more cells than variables",
-                    path.display(),
-                    lineno + 2
-                )
-            })?;
             binding.push((
                 var.clone(),
                 parse_tsv_term(cell)
@@ -115,29 +138,39 @@ fn parse_tsv_term(cell: &str) -> Result<Term, String> {
 fn parse_srj(path: &Path) -> Result<Expected, String> {
     let text =
         std::fs::read_to_string(path).map_err(|e| format!("read {}: {e}", path.display()))?;
-    let v: serde_json::Value =
-        serde_json::from_str(&text).map_err(|e| format!("{}: {e}", path.display()))?;
-    if let Some(b) = v.get("boolean").and_then(|b| b.as_bool()) {
-        return Ok(Expected::Boolean(b));
+    parse_srj_text(&text)
+}
+
+pub(crate) fn parse_srj_text(text: &str) -> Result<Expected, String> {
+    let v: serde_json::Value = serde_json::from_str(text).map_err(|e| e.to_string())?;
+    let head = v
+        .get("head")
+        .and_then(|v| v.as_object())
+        .ok_or("missing JSON head")?;
+    if let Some(b) = v.get("boolean") {
+        if v.get("results").is_some() {
+            return Err("both boolean and results".into());
+        }
+        return b
+            .as_bool()
+            .map(Expected::Boolean)
+            .ok_or_else(|| "invalid JSON boolean".into());
     }
-    let vars: Vec<String> = v
-        .pointer("/head/vars")
-        .and_then(|a| a.as_array())
-        .map(|a| {
-            a.iter()
-                .filter_map(|s| s.as_str().map(String::from))
-                .collect()
-        })
-        .unwrap_or_default();
+    let vars = head
+        .get("vars")
+        .and_then(|v| v.as_array())
+        .ok_or("missing JSON variables")?
+        .iter()
+        .map(|v| v.as_str().map(String::from).ok_or("invalid JSON variable"))
+        .collect::<Result<_, _>>()?;
     let mut rows: Vec<Binding> = Vec::new();
     for sol in v
         .pointer("/results/bindings")
-        .and_then(|a| a.as_array())
-        .into_iter()
-        .flatten()
+        .and_then(|v| v.as_array())
+        .ok_or("missing JSON bindings")?
     {
         let mut row: Binding = Vec::new();
-        for (var, val) in sol.as_object().into_iter().flatten() {
+        for (var, val) in sol.as_object().ok_or("invalid JSON solution")? {
             row.push((var.clone(), srj_term(val)?));
         }
         rows.push(row);
@@ -153,21 +186,10 @@ fn parse_srj(path: &Path) -> Result<Expected, String> {
 /// `{subject, predicate, object}` (object may nest another triple term).
 fn srj_term(val: &serde_json::Value) -> Result<Term, String> {
     let get = |k: &str| val.get(k).and_then(|s| s.as_str());
+    let value = || get("value").map(String::from).ok_or("missing term value");
     match get("type") {
-        Some("uri") => make_term(
-            "uri",
-            None,
-            None,
-            None,
-            get("value").unwrap_or_default().to_string(),
-        ),
-        Some("bnode") => make_term(
-            "bnode",
-            None,
-            None,
-            None,
-            get("value").unwrap_or_default().to_string(),
-        ),
+        Some("uri") => make_term("uri", None, None, None, value()?),
+        Some("bnode") => make_term("bnode", None, None, None, value()?),
         Some("triple") => {
             let v = val
                 .get("value")
@@ -190,13 +212,14 @@ fn srj_term(val: &serde_json::Value) -> Result<Term, String> {
                 object: part("object")?,
             })))
         }
-        _ => make_term(
+        Some("literal" | "typed-literal") => make_term(
             "literal",
             get("xml:lang").map(String::from),
             get("its:dir").map(String::from),
             get("datatype").map(String::from),
-            get("value").unwrap_or_default().to_string(),
+            value()?,
         ),
+        _ => Err("unknown JSON result term".into()),
     }
 }
 
@@ -204,13 +227,21 @@ fn srj_term(val: &serde_json::Value) -> Result<Term, String> {
 fn parse_srx(path: &Path) -> Result<Expected, String> {
     let text =
         std::fs::read_to_string(path).map_err(|e| format!("read {}: {e}", path.display()))?;
-    let mut reader = Reader::from_str(&text);
-    reader.config_mut().trim_text(false);
+    parse_srx_text(&text)
+}
 
+pub(crate) fn parse_srx_text(text: &str) -> Result<Expected, String> {
+    let mut reader = Reader::from_str(text);
+    reader.config_mut().expand_empty_elements = true;
+    let mut has_results = false;
+    let mut has_head = false;
+    let mut depth = 0usize;
     let mut vars: Vec<String> = Vec::new();
     let mut rows: Vec<Binding> = Vec::new();
     let mut cur_row: Binding = Vec::new();
     let mut cur_var: Option<String> = None;
+    let mut bound_names = std::collections::HashSet::new();
+    let mut has_value = false;
     // Value element currently open: (kind, lang, its:dir, datatype, text).
     #[allow(clippy::type_complexity)]
     let mut cur_val: Option<(
@@ -222,7 +253,8 @@ fn parse_srx(path: &Path) -> Result<Expected, String> {
     )> = None;
     // SPARQL 1.2 `<triple>` nesting: each frame is (active slot, [s, p, o]).
     let mut triple_stack: Vec<(usize, [Option<Term>; 3])> = Vec::new();
-    let mut boolean: Option<bool> = None;
+    let mut answer = None;
+    let mut bool_text = String::new();
     let mut in_boolean = false;
 
     // Routes a finished term either into the enclosing `<triple>` frame's
@@ -247,17 +279,10 @@ fn parse_srx(path: &Path) -> Result<Expected, String> {
     }
 
     loop {
-        match reader
-            .read_event()
-            .map_err(|e| format!("{}: {e}", path.display()))?
-        {
+        match reader.read_event().map_err(|e| e.to_string())? {
             Event::Eof => break,
-            ev @ (Event::Start(_) | Event::Empty(_)) => {
-                let is_empty = matches!(ev, Event::Empty(_));
-                let e = match &ev {
-                    Event::Start(e) | Event::Empty(e) => e,
-                    _ => unreachable!(),
-                };
+            Event::Start(e) => {
+                depth += 1;
                 let name = e.local_name();
                 let name = std::str::from_utf8(name.as_ref()).unwrap_or("").to_string();
                 let attr = |key: &str| -> Option<String> {
@@ -271,19 +296,27 @@ fn parse_srx(path: &Path) -> Result<Expected, String> {
                         }
                     })
                 };
+                if cur_var.is_some() && triple_stack.is_empty() {
+                    if has_value || !matches!(name.as_str(), "uri" | "bnode" | "literal" | "triple")
+                    {
+                        return Err("unexpected XML binding child".into());
+                    }
+                    has_value = true;
+                }
                 match name.as_str() {
-                    "variable" => {
-                        if let Some(v) = attr("name") {
-                            vars.push(v);
+                    "head" if has_head => return Err("duplicate XML head".into()),
+                    "head" => has_head = true,
+                    "results" if has_results => return Err("duplicate XML results".into()),
+                    "results" => has_results = true,
+                    "variable" => vars.push(attr("name").ok_or("missing variable name")?),
+                    "binding" => {
+                        let var = attr("name").ok_or("missing binding name")?;
+                        if !vars.contains(&var) || !bound_names.insert(var.clone()) {
+                            return Err(format!("undeclared or duplicate binding {var}"));
                         }
+                        cur_var = Some(var);
+                        has_value = false;
                     }
-                    "result" => {
-                        cur_row = Vec::new();
-                        if is_empty {
-                            rows.push(Vec::new());
-                        }
-                    }
-                    "binding" => cur_var = attr("name"),
                     "uri" | "bnode" => cur_val = Some((name, None, None, None, String::new())),
                     "literal" => {
                         cur_val = Some((
@@ -301,40 +334,27 @@ fn parse_srx(path: &Path) -> Result<Expected, String> {
                     "boolean" => in_boolean = true,
                     _ => {}
                 }
-                // Self-closing value elements (e.g. `<literal/>`) get no End event:
-                // commit the (empty-text) term right away.
-                if is_empty {
-                    if let Some((kind, lang, dir, dt, text)) = cur_val.take() {
-                        commit(
-                            make_term(&kind, lang, dir, dt, text)?,
-                            &mut triple_stack,
-                            &mut cur_row,
-                            &cur_var,
-                        );
-                    }
-                }
             }
-            Event::Text(t) => {
-                // References are not part of this text: each is a `GeneralRef` of its own.
-                let s = t.decode().map_err(|e| e.to_string())?;
+            ev @ (Event::Text(_) | Event::GeneralRef(_) | Event::CData(_)) => {
+                let s = match ev {
+                    Event::Text(t) => t.decode().map_err(|e| e.to_string())?.into_owned(),
+                    Event::CData(t) => t.decode().map_err(|e| e.to_string())?.into_owned(),
+                    Event::GeneralRef(r) => {
+                        let name = r.decode().map_err(|e| e.to_string())?;
+                        unescape_utf8(format!("&{name};").as_bytes())?
+                    }
+                    _ => unreachable!(),
+                };
                 if in_boolean {
-                    boolean = Some(s.trim() == "true");
+                    bool_text.push_str(&s);
                 } else if let Some(v) = cur_val.as_mut() {
                     v.4.push_str(&s);
-                }
-            }
-            Event::GeneralRef(r) => {
-                if let Some(v) = cur_val.as_mut() {
-                    let name = r.decode().map_err(|e| e.to_string())?;
-                    v.4.push_str(&unescape_utf8(format!("&{name};").as_bytes())?);
-                }
-            }
-            Event::CData(t) => {
-                if let Some(v) = cur_val.as_mut() {
-                    v.4.push_str(&String::from_utf8_lossy(&t));
+                } else if cur_var.is_some() && !s.trim().is_empty() {
+                    return Err("unexpected text in XML binding".into());
                 }
             }
             Event::End(e) => {
+                depth -= 1;
                 let name = e.local_name();
                 match name.as_ref() {
                     b"uri" | b"bnode" | b"literal" => {
@@ -349,30 +369,20 @@ fn parse_srx(path: &Path) -> Result<Expected, String> {
                     }
                     b"triple" => {
                         let Some((_, [s, p, o])) = triple_stack.pop() else {
-                            return Err(format!("{}: stray </triple>", path.display()));
+                            return Err("stray </triple>".into());
                         };
                         let subject = match s {
                             Some(Term::NamedNode(n)) => oxrdf::NamedOrBlankNode::NamedNode(n),
                             Some(Term::BlankNode(b)) => oxrdf::NamedOrBlankNode::BlankNode(b),
-                            other => {
-                                return Err(format!(
-                                    "{}: invalid triple-term subject: {other:?}",
-                                    path.display()
-                                ))
-                            }
+                            other => return Err(format!("invalid triple-term subject: {other:?}")),
                         };
                         let predicate = match p {
                             Some(Term::NamedNode(n)) => n,
                             other => {
-                                return Err(format!(
-                                    "{}: invalid triple-term predicate: {other:?}",
-                                    path.display()
-                                ))
+                                return Err(format!("invalid triple-term predicate: {other:?}"))
                             }
                         };
-                        let object = o.ok_or_else(|| {
-                            format!("{}: triple term without object", path.display())
-                        })?;
+                        let object = o.ok_or("triple term without object")?;
                         commit(
                             Term::Triple(Box::new(oxrdf::Triple {
                                 subject,
@@ -384,9 +394,18 @@ fn parse_srx(path: &Path) -> Result<Expected, String> {
                             &cur_var,
                         );
                     }
+                    // Empty bindings leave the declared variable unbound.
                     b"binding" => cur_var = None,
-                    b"result" => rows.push(std::mem::take(&mut cur_row)),
-                    b"boolean" => in_boolean = false,
+                    b"result" => {
+                        bound_names.clear();
+                        rows.push(std::mem::take(&mut cur_row));
+                    }
+                    b"boolean" => {
+                        in_boolean = false;
+                        if answer.replace(boolean(&bool_text)?).is_some() {
+                            return Err("multiple ASK booleans".into());
+                        }
+                    }
                     _ => {}
                 }
             }
@@ -394,7 +413,10 @@ fn parse_srx(path: &Path) -> Result<Expected, String> {
         }
     }
 
-    if let Some(b) = boolean {
+    if depth != 0 || !has_head || has_results == answer.is_some() {
+        return Err("incomplete or ambiguous XML results".into());
+    }
+    if let Some(b) = answer {
         return Ok(Expected::Boolean(b));
     }
     Ok(Expected::Bindings {
@@ -411,6 +433,9 @@ fn make_term(
     dt: Option<String>,
     text: String,
 ) -> Result<Term, String> {
+    if dir.is_some() && lang.is_none() {
+        return Err("base direction without a language".into());
+    }
     Ok(match kind {
         "uri" => Term::NamedNode(NamedNode::new(text).map_err(|e| e.to_string())?),
         "bnode" => Term::BlankNode(oxrdf::BlankNode::new(text).map_err(|e| e.to_string())?),
@@ -450,45 +475,56 @@ fn make_term(
 fn parse_rs_graph(path: &Path) -> Result<Expected, String> {
     let g = MiniGraph::load(path)?;
     let sets = g.subjects_with_type(&format!("{RS}ResultSet"));
-    let set = sets
-        .first()
-        .ok_or_else(|| format!("{}: no rs:ResultSet node (graph result?)", path.display()))?;
-
-    if let Some(Term::Literal(l)) = g.object(set, &format!("{RS}boolean")) {
-        return Ok(Expected::Boolean(l.value() == "true"));
+    let [set] = sets.as_slice() else {
+        return Err(format!("{}: expected one rs:ResultSet", path.display()));
+    };
+    let solutions = g.objects(set, &format!("{RS}solution"));
+    let booleans = g.objects(set, &format!("{RS}boolean"));
+    if !booleans.is_empty() {
+        let [Term::Literal(l)] = booleans.as_slice() else {
+            return Err("invalid rs:boolean".into());
+        };
+        if !solutions.is_empty() {
+            return Err("both rs:boolean and rs:solution".into());
+        }
+        return boolean(l.value()).map(Expected::Boolean);
     }
-
-    let vars: Vec<String> = g
+    let vars = g
         .objects(set, &format!("{RS}resultVariable"))
         .into_iter()
-        .filter_map(|t| match t {
-            Term::Literal(l) => Some(l.value().to_string()),
-            _ => None,
+        .map(|t| match t {
+            Term::Literal(l) => Ok(l.value().to_string()),
+            _ => Err("invalid rs:resultVariable"),
         })
-        .collect();
+        .collect::<Result<Vec<_>, _>>()?;
 
     // Each rs:solution is a node with rs:binding [rs:variable; rs:value] and optional rs:index.
-    let mut rows: Vec<(Option<f64>, Binding)> = Vec::new();
-    for sol in g.objects(set, &format!("{RS}solution")) {
-        let Some(sol) = as_node(sol) else { continue };
+    let mut rows: Vec<(Option<u128>, Binding)> = Vec::new();
+    for sol in solutions {
+        let sol = as_node(sol).ok_or("invalid rs:solution")?;
         let mut row: Binding = Vec::new();
         for b in g.objects(&sol, &format!("{RS}binding")) {
-            let Some(b) = as_node(b) else { continue };
-            let var = g.str_object(&b, &format!("{RS}variable"));
-            let val = g.object(&b, &format!("{RS}value"));
-            if let (Some(var), Some(val)) = (var, val) {
-                row.push((var, val.clone()));
-            }
+            let b = as_node(b).ok_or("invalid rs:binding")?;
+            let variables = g.objects(&b, &format!("{RS}variable"));
+            let values = g.objects(&b, &format!("{RS}value"));
+            let ([Term::Literal(var)], [value]) = (variables.as_slice(), values.as_slice()) else {
+                return Err("expected one rs:variable and rs:value per binding".into());
+            };
+            row.push((var.value().to_string(), (*value).clone()));
         }
-        let index = match g.object(&sol, &format!("{RS}index")) {
-            Some(Term::Literal(l)) => l.value().parse::<f64>().ok(),
-            _ => None,
+        let index = match g.objects(&sol, &format!("{RS}index")).as_slice() {
+            [Term::Literal(l)] => Some(l.value().parse().map_err(|_| "invalid rs:index")?),
+            [] => None,
+            _ => return Err("invalid rs:index".into()),
         };
         rows.push((index, row));
     }
-    let indexed = !rows.is_empty() && rows.iter().all(|(i, _)| i.is_some());
+    let indexed = rows.iter().any(|(i, _)| i.is_some());
     if indexed {
-        rows.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
+        rows.sort_by_key(|(i, _)| *i);
+        if rows[0].0.is_none() || rows.windows(2).any(|pair| pair[0].0 == pair[1].0) {
+            return Err("missing or duplicate rs:index".into());
+        }
     }
     Ok(Expected::Bindings {
         vars,
@@ -500,6 +536,154 @@ fn parse_rs_graph(path: &Path) -> Result<Expected, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::syntax_suite::tests::Fixture;
+
+    #[test]
+    fn ambiguous_result_graphs_cannot_supply_a_verdict() {
+        let f = Fixture::new();
+        let mut accepted = Vec::new();
+        for body in [
+            "rs:boolean true, false",
+            "rs:boolean true; rs:solution []",
+            "rs:boolean true. [] a rs:ResultSet; rs:boolean false",
+            "rs:resultVariable <urn:x>",
+            "rs:solution [rs:binding [rs:variable 'x'; rs:value 1, 2]]",
+            "rs:solution [rs:binding [rs:variable 'x'; rs:value 1], [rs:variable 'x'; rs:value 2]]",
+            "rs:solution [rs:index 1, 2]",
+        ] {
+            let path = f.write(
+                "answer.ttl",
+                format!("@prefix rs: <{RS}>. [] a rs:ResultSet; {body}."),
+            );
+            if parse_expected(&path).is_ok() {
+                accepted.push(body);
+            }
+        }
+        assert!(accepted.is_empty(), "{accepted:?}");
+    }
+
+    #[test]
+    fn empty_xml_bindings_are_unbound_but_invalid_children_fail() {
+        let parse = |binding: &str| {
+            parse_srx_text(&format!(
+                "<sparql><head><variable name='x'/></head><results><result>{binding}</result></results></sparql>"
+            ))
+        };
+        for binding in ["<binding name='x'/>", "<binding name='x'> </binding>"] {
+            let Expected::Bindings { vars, rows, .. } = parse(binding).unwrap() else {
+                panic!()
+            };
+            assert_eq!(vars, ["x"]);
+            assert_eq!(rows, [Binding::new()]);
+        }
+        for binding in [
+            "<binding name='x'><unknown/></binding>",
+            "<binding name='x'><literal/><literal/></binding>",
+            "<binding name='x'><uri>urn:a</uri><unknown/></binding>",
+            "<binding name='x'>oops</binding>",
+            "<binding name='x'/><binding name='x'/>",
+            "<binding name='y'/>",
+        ] {
+            assert!(parse(binding).is_err(), "{binding}");
+        }
+    }
+
+    #[test]
+    fn xml_requires_one_head_and_one_answer() {
+        let f = Fixture::new();
+        let mut accepted = Vec::new();
+        for body in [
+            "<head/><results/><results/>",
+            "<head/><head/><results/>",
+            "<head/><results/><boolean>false</boolean>",
+            "<head/><boolean>true</boolean><boolean>false</boolean>",
+            "<results/>",
+            "<head/>",
+        ] {
+            if parse_expected(&f.write("answer.srx", format!("<sparql>{body}</sparql>"))).is_ok() {
+                accepted.push(body);
+            }
+        }
+        assert!(accepted.is_empty(), "{accepted:?}");
+    }
+
+    #[test]
+    fn xml_and_json_preserve_nested_terms_and_literal_metadata() {
+        let f = Fixture::new();
+        let json = f.write(
+            "terms.srj",
+            r#"{"head":{"vars":["t","n"]},"results":{"bindings":[{
+            "t":{"type":"triple","value":{
+                "subject":{"type":"bnode","value":"a"},
+                "predicate":{"type":"uri","value":"urn:p"},
+                "object":{"type":"literal","xml:lang":"EN","its:dir":"rtl","value":"a&b"}}},
+            "n":{"type":"literal","datatype":"urn:dt","value":"001"}
+        }]}}"#,
+        );
+        let xml = f.write(
+            "terms.srx",
+            r#"<sparql><head><variable name="t"/><variable name="n"/></head>
+            <results><result><binding name="t"><triple>
+            <subject><bnode>a</bnode></subject>
+            <predicate><uri>urn:p</uri></predicate>
+            <object><literal xml:lang="en" its:dir="rtl">a&amp;b</literal></object>
+            </triple></binding><binding name="n"><literal datatype="urn:dt">001</literal></binding>
+            </result></results></sparql>"#,
+        );
+        let expected = [
+            (
+                "t".to_string(),
+                r#"<<( _:a <urn:p> "a&b"@en--rtl )>>"#.parse::<Term>().unwrap(),
+            ),
+            (
+                "n".to_string(),
+                r#""001"^^<urn:dt>"#.parse::<Term>().unwrap(),
+            ),
+        ];
+        for path in [json, xml] {
+            let Expected::Bindings { rows, vars, .. } = parse_expected(&path).unwrap() else {
+                panic!()
+            };
+            assert_eq!(vars, ["t", "n"]);
+            assert_eq!(rows.len(), 1);
+            assert_eq!(rows[0].len(), 2);
+            for pair in &expected {
+                assert!(rows[0].contains(pair), "{rows:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn implicit_graph_variables_do_not_relax_explicit_headers() {
+        let f = Fixture::new();
+        let binding = "rs:solution [rs:binding [rs:variable 'x'; rs:value 1]]";
+        for (header, ok) in [("", true), ("rs:resultVariable 'y';", false)] {
+            let path = f.write(
+                "result.ttl",
+                format!("@prefix rs: <{RS}>. [] a rs:ResultSet; {header} {binding}."),
+            );
+            assert_eq!(parse_expected(&path).is_ok(), ok);
+        }
+        let json =
+            r#"{"head":{"vars":[]},"results":{"bindings":[{"x":{"type":"uri","value":"urn:a"}}]}}"#;
+        assert!(parse_expected(&f.write("result.srj", json)).is_err());
+    }
+
+    #[test]
+    fn tsv_distinguishes_empty_cells_from_missing_columns() {
+        let f = Fixture::new();
+        for doc in ["?x\n\n", "\n\n", "?x\t?y\n\t\n"] {
+            let Expected::Bindings { rows, .. } =
+                parse_expected(&f.write("result.tsv", doc)).unwrap()
+            else {
+                panic!()
+            };
+            assert_eq!(rows, [Binding::new()]);
+        }
+        for doc in ["?\n\n", "\n1\n", "?x\t?y\n\n"] {
+            assert!(parse_expected(&f.write("result.tsv", doc)).is_err());
+        }
+    }
 
     fn srx_rows(name: &str, results: &str) -> Vec<Binding> {
         let path = std::env::temp_dir().join(format!("sparq-{name}-{}.srx", std::process::id()));
