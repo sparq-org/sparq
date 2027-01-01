@@ -1,0 +1,14 @@
+{
+ "pr": 8271,
+ "sha": "c27d7587f9fb95d9704a6e289a5b74c29208c275",
+ "title": "fix(bench): reject broken readings in the benchmark checks",
+ "message": "",
+ "thread": "cmsg_01SxfworQBfyevnJT75QXMSGXpCq5KKW83HUzEep3BL37S",
+ "joined": "2027-01-01T22:27:35.859221+00:00",
+ "hold_from": "2027-01-01T22:27:35.859221+00:00",
+ "reruns": 0,
+ "built_with": "",
+ "fixes_main": "",
+ "note": "",
+ "side_check_ok": ""
+}
