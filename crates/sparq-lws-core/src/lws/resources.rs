@@ -823,12 +823,22 @@ async fn listing_lock<S: Store + 'static>(
 /// listing shared ([`listing_guard`]): a conditional create there sees no touch between its
 /// check and its create.
 pub(crate) async fn touch_container<S: Store + 'static>(state: &LwsState<S>, container: &str) {
+    // The intents of kept changes waiting on a touch are taken before it starts, so only those
+    // committed before it began are cleared by it.
+    let owed = state.take_owed_touches(container);
+    touch_clearing(state, container, owed).await;
+}
+
+/// [`touch_container`], clearing the intents `owed`, which the caller has taken; they go back
+/// when the touch does not land.
+pub(crate) async fn touch_clearing<S: Store + 'static>(
+    state: &LwsState<S>,
+    container: &str,
+    owed: Vec<String>,
+) {
     // Until a touch lands, the container's listing has no Last-Modified (see
     // [`read_container`]): its own time, and its members', may all be from before the change,
     // and an If-Modified-Since would pass on a listing that changed.
-    // The intents of kept changes waiting on a touch are taken before it starts, so only those
-    // committed before it began are cleared by it; they go back when it does not land.
-    let owed = state.take_owed_touches(container);
     let landed = touch(state, container).await;
     state.touched(container, landed);
     if !landed {
@@ -6404,6 +6414,21 @@ mod tests {
         seen.sort();
         want.sort();
         assert_eq!(seen, want);
+        // Each says where its record went or where it was, as for a resource.
+        for event in got.lock().unwrap().iter() {
+            let activity = match &event["activity"] {
+                Value::Array(all) => &all[0],
+                one => one,
+            };
+            let id = activity["object"]["id"].as_str().unwrap();
+            let container = json!(id[..=id.rfind('/').unwrap()]);
+            let (target, origin) = match activity["type"][0].as_str() {
+                Some("Create") => (container, Value::Null),
+                _ => (Value::Null, container),
+            };
+            assert_eq!(activity["target"], target, "{activity}");
+            assert_eq!(activity["origin"], origin, "{activity}");
+        }
     }
 
     #[tokio::test]
