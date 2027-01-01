@@ -71,6 +71,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   0.000001, as XPath defines it (`1.0E7`, before `10000000`), and `xsd:dateTime` of an
   `xsd:date` gives its midnight instead of an error.
 
+- **sparq-crdt:** on Unix, opening a journal by bare file name now syncs the current
+  directory. When comparing replicas, `missing_intervals` now scans only the dots of
+  each replica in turn instead of scanning every dot for every replica.
+
 - **sparq-fedplan:** two `StreamJoin`s that run at the same time no longer use the same
   temporary files, so none reads or deletes rows of the other. Values with line breaks or
   control characters come back from such a file as they were, and never make two different
@@ -280,6 +284,8 @@ Only container images were published. Use 0.2.1.
   keys, signatures and proofs keep their byte formats.
   `sparq_lws_authn::jose::sign_es256` takes a `p256::ecdsa::SigningKey` and
   produces the same deterministic signature as `EcKey::sign`.
+- **sparq-core** takes much less memory for a named graph that a store has on disk and that
+  nobody has read yet. A Solid server has such a graph for every resource after a start.
 - **sparq-reason** now shares one id-level rules kernel across the opt-in
   `compiled-rules`, `datalog` and `rif-core` features. RIF-Core evaluates ordinary
   rules directly and reuses N3's fast path for transitive rules. Newly derived
@@ -542,6 +548,9 @@ Only container images were published. Use 0.2.1.
 
 - **sparq-lws-core:** with the embedded index, the server looks up the record and the access rules of
   a resource directly instead of through SPARQL queries. Reads, writes and pod queries take less time.
+
+- **sparq-lws-core:** in LWS mode, a request for the last bytes of an empty file
+  (`Range: bytes=-500`) gets the empty file instead of `416`.
 
 - **sparq-solid:** a very long list of triple patterns in a pod query is answered instead of
   overflowing the stack.
